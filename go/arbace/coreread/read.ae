@@ -175,6 +175,12 @@
       (let [w (subslice (.-S r) (.-I r) j)]
         (when (== w "")
           (return nil (.fail r at "an unexpected %q" (conv string c))))
+        ;; a name of no spelling in a unit's text refused by name, as the kernel's printer refuses it (bound-diff-2-1223): bytes that
+        ;; are no UTF-8 (a lone surrogate's WTF-8 ED A0 80 among them, which the kernel's reading of the file makes U+FFFD) and U+FFFD
+        (when (not (utf8/ValidString w))
+          (return nil (.fail r at "a name of bytes that are no UTF-8: %q" w)))
+        (when (strings/ContainsRune w utf8/RuneError)
+          (return nil (.fail r at "a name holding U+FFFD: %q" w)))
         (set! (.-I r) j)
         (return (.atom r w))))))
 
@@ -214,12 +220,18 @@
       (while (and (< j (len s)) (!= (aget s j) \") (!= (aget s j) \\))
         (inc! j))
       (when (and (< j (len s)) (== (aget s j) \"))
+        (let [err (.raw r open (subslice s i j))]
+          (when (!= err nil)
+            (return nil err)))
         (set! (.-I r) (+ j 1))
         (return (subslice s i j) nil)))
     (let [^{:tag strings/Builder} b (zero strings/Builder)]
       (while (< i (len s))
         (let [c (aget s i)]
           (when (== c \")
+            (let [err (.raw r open (subslice s (+ open 1) i))]
+              (when (!= err nil)
+                (return nil err)))
             (set! (.-I r) (+ i 1))
             (return (.String b) nil))
           (if (== c \\)
@@ -265,6 +277,13 @@
               (.WriteByte b c)
               (inc! i))))))
     (return nil (.fail r open "an unclosed string"))))
+
+(go/method raw "raw is a string's own bytes between its quotes refused by name (the reader's recommendations of 12-23, built as recommended, not ruled by\nthe user): bytes that are no UTF-8 (a lone surrogate's WTF-8 ED A0 80 among them, which no printer writes and the kernel's reading\nof the file makes U+FFFD) and U+FFFD itself, the mark of such bytes (the printer writes the escapes \\uD800 and \\uFFFD), nil else.\n" ^error [^{:tag (* Cursor)} r ^int open ^string raw]
+  (when (not (utf8/ValidString raw))
+    (return (.fail r open "a string of bytes that are no UTF-8: %q" raw)))
+  (when (strings/ContainsRune raw utf8/RuneError)
+    (return (.fail r open "a string holding U+FFFD: %q" raw)))
+  (return nil))
 
 (go/method hex4 "hex4 is the \\u escape's four hex digits at the backslash at.\n" [^{:tag (* Cursor)} r ^int at] :results [uint32 error]
   (when (> (+ at 6) (len (.-S r)))
@@ -326,14 +345,17 @@
   (inc! (.-I r))
   (return true))
 
-(go/method Word "Word takes the next word (Skip passed), \"\" when a word is not what comes next.\n" ^string [^{:tag (* Cursor)} r]
+(go/method Word "Word takes the next word (Skip passed), \"\" when a word is not what comes next. A word that is no UTF-8 or holds U+FFFD is not\ntaken, as Form refuses it by name (the reader's recommendations of 12-23): coreflat's straight reader then leaves it to Form.\n" ^string [^{:tag (* Cursor)} r]
   (.Skip r)
   (let [at (.-I r)
         j at]
     (while (and (< j (len (.-S r))) (not (aget wordEnd (aget (.-S r) j))))
       (inc! j))
-    (set! (.-I r) j)
-    (return (subslice (.-S r) at j))))
+    (let [w (subslice (.-S r) at j)]
+      (when (or (not (utf8/ValidString w)) (strings/ContainsRune w utf8/RuneError))
+        (return ""))
+      (set! (.-I r) j)
+      (return w))))
 
 (go/method Value "Value takes the next form as Form reads it (Skip passed): false when there is none or it is refused.\n" [^{:tag (* Cursor)} r] :results [any bool]
   (.Skip r)

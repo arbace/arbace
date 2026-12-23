@@ -137,6 +137,7 @@
    :sts (ArrayList.)          ; L -> [:obj key] | [:n size align ro name] | [:str n esize hex]
    :anon (atom 0)             ; anon-static's count outside an item
    :entries (HashMap.)
+   :convs (ArrayList.)        ; N -> [L SLOT DECLARED]: a call's width the link decides (call-conv, ?yN)
    :weak-fns (java.util.HashSet.)}) ; the Ls of the weak functions whose address is taken (fn-addr)
 
 (defn- item-ref!
@@ -652,6 +653,24 @@
       (when (some? v)
         (with-types (chk/fix-val v (if *fix-bits* {:k :bitint :n (long *fix-bits*) :u (not (second (chk/int-bits ut)))} ut) true))))))
 
+(defn- snan-quieted
+  "The floating node n, converted to another format: a constant signaling NaN quieted, a negated one too, as gcc folds it (no
+  flag; no fraction but encode_ieee's bit for a zero one is the payload 0, unless nan-node marked it as the source's), any other
+  node itself."
+  [n]
+  (let [[h b] n x (if (= 'f h) (long b) 0) frac (bit-and x 0xfffffffffffff)]
+    (cond
+      (= 'fneg h) (let [q (snan-quieted b)] (if (identical? q b) n (list 'fneg q)))
+      (and (= 0x7ff (bit-and (unsigned-bit-shift-right x 52) 0x7ff)) (pos? frac) (not (bit-test x 51)))
+      (list 'f (bit-set (if (and (= frac 0x4000000000000) (not (:payload (meta n)))) (bit-clear x 50) x) 51))
+      :else n)))
+
+(defn- may-signal?
+  "Whether the value of the floating node n may be a signaling NaN: not a constant (snan-quieted has it), a conversion's or an
+  operation's result (each quiets its own)."
+  [n]
+  (let [[h a] n] (case h (f r32 r16 i2f w2f fbin) false fneg (may-signal? a) true)))
+
 (defn conv
   "The node x converted to type t."
   [x t]
@@ -676,15 +695,21 @@
         ;; to _Float16 through the double, exact for every integer whose binary16 is finite (|x| < 65520 < 2^53)
         [:i :f] {:k :f :t t :n (if (f16? t) (list 'r16 (list 'i2f (ity ft) 0 n)) (list 'i2f (ity ft) (if (f32? t) 1 0) n))}
         [:f :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'f2i (ity t) n)})
-        [:f :f] {:k :f :t t :n (cond (and (f16? t) (not (f16? ft))) (list 'r16 n)
+        [:f :f] {:k :f :t t :n (cond (and (not= (fty t) (fty ft)) (not (identical? n (snan-quieted n)))) ; two names of one format: no conversion
+                                     (:n (conv (assoc x :n (snan-quieted n)) t))
+                                     (and (f16? t) (not (f16? ft))) (list 'r16 n)
                                      (and (f32? t) (not (f32? ft)) (not (f16? ft))) (list 'r32 n)
+                                     ;; to a wider format the value is the slot's; the conversion quiets a signaling NaN (Annex F,
+                                     ;; gcc's cvtss2sd), where the node may hold one
+                                     (and (f32? ft) (not (f32? t)) (may-signal? n)) (list 'r32 n)
+                                     (and (f16? ft) (not (f16? t)) (may-signal? n)) (list 'r16 n)
                                      :else n)}
         [:i :w] {:k :w :t t :n (list 'i2w (wty t) (ity ft) n)}
         [:w :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'w2i (ity t) (wty ft) n)})
         [:w :w] {:k :w :t t :n (if (= (wty t) (wty ft)) n (list 'w2w (wty t) (wty ft) n))}
         ;; rounded once (queue 522): mode 0 double, 1 float, 2 _Float16
         [:w :f] {:k :f :t t :n (list 'w2f (wty ft) (cond (f32? t) 1 (f16? t) 2 :else 0) n)}
-        [:f :w] {:k :w :t t :n (list 'f2w (wty t) n)}
+        [:f :w] {:k :w :t t :n (list 'f2w (wty t) (snan-quieted n))}
         ;; a vector cast to a vector or a scalar of its size, or a scalar to a vector: its bits (GNU's rule)
         [:m :m] (assoc x :t t)
         [:m :i] (if (vec-type? ft)
@@ -708,6 +733,15 @@
                     {:k :m :t t :n (list 'seq [(list 'ei (list 'zero tmp (size-of t))) (list 'ef (list 'fst (fty (:t m)) tmp n))] tmp)})
                   (refuse :conversion "a conversion from " (chk/tstr ft) " to " (chk/tstr t)))
         (refuse :conversion "a conversion from " (chk/tstr ft) " to " (chk/tstr t))))))
+
+(declare native-call)
+
+(defn- operand
+  "The floating node x converted to the type t of an operation that quiets its operands itself (an arithmetic one) or looks at
+  the value alone (a comparison, which raises FE_INVALID of a signaling NaN in an executable; ci's raises none, SPEC §12.4's named
+  limit): no node for a conversion to a wider format."
+  [x t]
+  (let [c (conv x t)] (if (and (= :f (:k x) (:k c)) (or (f32? (:t x)) (f16? (:t x))) (not (f32? t)) (not (f16? t))) (assoc c :n (:n x)) c)))
 
 (defn- complex? [t] (= :complex (:k (under t))))
 
@@ -1271,6 +1305,22 @@
   (if-let [nf (nested-of e)]
     (fn-id (:key nf) (:name nf))
     (fn-id (global-key e) (sym-name e))))
+
+(defn- body-key
+  "The key of the body the unit's own definition of the function e has: its symbol's, the unit's alone for an always_inline function
+  gcc emits no body of (own-bodies)."
+  [e]
+  (if (contains? (:own-bodies *u*) (:name e)) [(:idx *u*) (sym-name e)] (global-key e)))
+
+(defn- defined-ref
+  "The id of the function e's own definition: a loser's kept for an alias of its unit (alias-target!) has the key *u*'s :kept gives."
+  [e]
+  (if-let [k (get (:kept *u*) (:name e))] (fn-id k (sym-name e)) (fn-id (body-key e) (sym-name e))))
+
+(defn- called-ref
+  "fn-ref for a call by name: the unit's own body of an always_inline function (body-key)."
+  [e]
+  (if (or (nested-of e) (not (contains? (:own-bodies *u*) (:name e)))) (fn-ref e) (fn-id (body-key e) (sym-name e))))
 
 (defn- chain-to
   "The frame base of the enclosing function at depth d (0 the top-level one) as the current function reaches it: its own
@@ -1887,7 +1937,7 @@
   [op a b ot]
   (if (complex? ot)
     (carith op a b ot)
-  (let [a (conv a ot) b (conv b ot) o (op-sym op)]
+  (let [a (operand a ot) b (operand b ot) o (op-sym op)]
     (case (kind ot)
       :i {:k :i :t ot :n (list 'bin o (ity ot) (:n a) (:n b))}
       :f (if (#{"add" "sub" "mul" "div"} o)
@@ -1915,7 +1965,7 @@
               [pa ar ai] (cparts (conv a ot)) [pb br bi] (cparts (conv b ot))
               eq (list 'and (part-eq ar br) (part-eq ai bi))]
           {:k :i :t chk/t-int :n (list 'seq (vec (concat pa pb)) (if (= o "eq") eq (list 'lnot eq)))})
-       (let [a (conv a ot) b (conv b ot)]
+       (let [a (operand a ot) b (operand b ot)]
         {:k :i :t chk/t-int
          :n (case (kind ot)
               :i (list 'cmp o (ity ot) (:n a) (:n b))
@@ -2981,7 +3031,9 @@
       (q128? t) (list 'w "q128" (hex (.or (.shiftLeft (biginteger 0x7fff) 112) (frac 112))))
       ;; float's and _Float16's NaN as the double whose fraction's top bits are theirs (crt's narrowing keeps them)
       :else (let [[f sh] (cond (f32? t) [23 29] (f16? t) [10 42] :else [52 0])]
-              (list 'f (.longValue (.or (.shiftLeft (biginteger 0x7ff) 52) (.shiftLeft ^BigInteger (frac f) (int sh)))))))))
+              ;; :payload: its bits may be those of a payload 0 (snan-quieted)
+              (with-meta (list 'f (.longValue (.or (.shiftLeft (biginteger 0x7ff) 52) (.shiftLeft ^BigInteger (frac f) (int sh)))))
+                         {:payload (pos? (.signum (.and ^BigInteger p (.subtract (.shiftLeft BigInteger/ONE (int (dec f))) BigInteger/ONE))))})))))
 
 (defn- builtin-return?
   "Whether the statement s is a call of __builtin_return (one argument)."
@@ -3105,6 +3157,13 @@
          :n (seq-node-eff (into pre (concat (mapv #(effect (ex %)) (rest (rest args)))
                                             [(list 'ei (list 'st "u64" a (list 'i va-offsets)))]))
                           (list 'vastart (va-cursor a)))})
+      ;; the sign bit alone, of any value: the operand of a float type as it stands, no conversion that raises for a signaling NaN
+      ("__builtin_signbit" "__builtin_signbitf")
+      (let [x (ex (first args)) ft (= nm "__builtin_signbitf")
+            x (cond (and (= :f (:k x)) (or (f32? (:t x)) (f16? (:t x)))) x
+                    ft (conv x chk/t-float)
+                    :else (conv x chk/t-double))]
+        (native-call nm [(list 'af (:n x))] chk/t-int))
       "__builtin_va_end" {:k :v :t chk/t-void :n (effect (ex (first args)))}
       ;; the 24 bytes of s's tag to d's: into a va_list parameter, the caller's va_list (va4.c)
       "__builtin_va_copy" (let [d (ex-as (first args) :i) s (ex-as (second args) :i)]
@@ -3178,9 +3237,7 @@
        "__builtin_isunordered")
       (let [[a b] args
             ot (with-types (chk/usual (promoted (res-of a)) (promoted (res-of b))))]
-       (when-not (and (= nm "__builtin_isunordered") (not= :w (kind ot))) ; of doubles: the native
-      (let [xa (ex a) xb (ex b)
-            fa (:n (conv xa ot)) fb (:n (conv xb ot))]
+      (let [xa (ex a) xb (ex b)]
        (if (= :w (kind ot))
         ;; a software format (queue 522): quiet, so ordered only after both compare equal to themselves (== raises nothing)
         (let [[ea ha] (held (conv xa ot)) [eb hb] (held (conv xb ot))
@@ -3195,13 +3252,19 @@
                                      "__builtin_isgreater" (c "gt") "__builtin_isgreaterequal" (c "ge")
                                      "__builtin_isless" (c "lt") "__builtin_islessequal" (c "le")
                                      (c "ne")))))})
-        {:k :i :t chk/t-int
-         :n (case nm
-              "__builtin_isgreater" (list 'fcmp "gt" fa fb)
-              "__builtin_isgreaterequal" (list 'fcmp "ge" fa fb)
-              "__builtin_isless" (list 'fcmp "lt" fa fb)
-              "__builtin_islessequal" (list 'fcmp "le" fa fb)
-              (list 'or (list 'fcmp "lt" fa fb) (list 'fcmp "gt" fa fb)))}))))
+        ;; ordered only after both compare equal to themselves: an executable's < raises FE_INVALID for a quiet NaN, == none; each
+        ;; operand held, evaluated once (islessgreater's stood twice)
+        (let [[ea ha] (held (conv xa ot)) [eb hb] (held (conv xb ot))
+              A (:n ha) B (:n hb) c (fn [o] (list 'fcmp o A B))
+              ord (list 'and (list 'fcmp "eq" A A) (list 'fcmp "eq" B B))]
+          {:k :i :t chk/t-int
+           :n (list 'seq (vec (concat ea eb))
+                    (if (= nm "__builtin_isunordered") (list 'lnot ord)
+                      (list 'and ord
+                            (case nm
+                              "__builtin_isgreater" (c "gt") "__builtin_isgreaterequal" (c "ge")
+                              "__builtin_isless" (c "lt") "__builtin_islessequal" (c "le")
+                              (c "ne")))))}))))
       nil)))))))
 
 (defn- seq-node-eff [es e] (if (empty? es) e (list 'ei (list 'seq (vec (conj es e)) '(i 0)))))
@@ -3492,10 +3555,12 @@
                (not (chk/converted-effect? (if (and (not (identical? g a)) (effects? a)) (assoc ar :eff true) ar) t)))
       (let [x (double v)
             [rv rld] (case nm
-                       "__builtin_roundevenf" [(Math/rint (double (float (if (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld) x)))) nil]
+                       "__builtin_roundevenf" [(Math/rint (double (float (cond (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld)
+                                                                               (integer? v) (.floatValue (biginteger v)) :else x)))) nil]
                        "__builtin_roundevenl" (if (or (Double/isNaN x) (Double/isInfinite x))
                                                 [x nil]
-                                                (let [^java.math.BigDecimal b (if (instance? java.math.BigDecimal ld) ld (java.math.BigDecimal. x))
+                                                (let [^java.math.BigDecimal b (cond (instance? java.math.BigDecimal ld) ld (integer? v) (java.math.BigDecimal. (biginteger v))
+                                                                                    :else (java.math.BigDecimal. x))
                                                       q (.setScale b 0 java.math.RoundingMode/HALF_EVEN)]
                                                   [(if (zero? (.signum q)) (Math/copySign 0.0 x) (.doubleValue q)) q]))
                        [(Math/rint x) nil])]
@@ -3534,6 +3599,77 @@
   (when-let [[k gnu?] (and e (= :fn (:kind e)) (not= :i (:linkage e)) (not (:no-builtin *cfg*)) (get in-place-builtins (:name e)))]
     (let [sd (:std *u*) ps (:params (under (:t e)))]
       (and (or (not gnu?) (nil? sd) (str/starts-with? (name sd) "gnu")) (= [k] (mapv #(:k (under %)) ps))))))
+
+(def ^:private narrow-itys #{"i8" "u8" "i16" "u16" "i32" "u32"})
+
+(defn fn-sig
+  "ci-call-types-1223: a function type's integer widths, as a call between units holds them: [RET [PARAM ...]], each the ity of an
+  integer type that is no pointer, else nil."
+  [ft]
+  (let [ft (under ft)
+        it (fn [t] (when (and t (= :i (kind t)) (not (ptr? t))) (let [s (ity t)] (when (or (narrow-itys s) (#{"i64" "u64"} s)) s))))]
+    [(it (:ret ft)) (mapv it (:params ft))]))
+
+(defn call-width
+  "ci-call-types-1223 (built as recommended by main, 2026-12-23, not ruled by the user): ci's call holds a value's width as the
+  x86-64 ABI does. A unit may declare a function with other integer types than the one that defines it (an IR module's i32 lowered
+  as unsigned, a library's int signed): the caller reads a narrow result at its own type (gcc reads eax at the declared type), and
+  the callee a narrow parameter at its own. SLOT :ret or a parameter's index, DECL the caller's ity there, SIG the definition's
+  fn-sig (link-sig: nil when the link takes no C definition: a native, an undefined function). The width the call converts to:
+  the caller's for a narrow result the definition does not return as it, the definition's for a narrow parameter the caller does
+  not pass as it, else \"i64\": no conversion (call-conv and conv-widths leave the call as it was). A native's widths are not
+  known here: its call is left as it was."
+  [sig slot decl]
+  (if (= slot :ret)
+    (let [d (first sig)] (if (and sig (narrow-itys decl) (not= d decl)) decl "i64"))
+    (let [d (get (second sig) slot)] (if (and d (narrow-itys d) (not= d decl)) d "i64"))))
+
+(defn- link-sig
+  "The fn-sig of the C definition the link takes for the function key: an alias followed to its target by fn-target, as the call's
+  own id is (musl's weak_alias(getc_unlocked, fgetc_unlocked), a unit's alias attribute); nil for a native, a file-scope asm's
+  function or one no unit defines. link-text's and build-program-direct's one resolution, so their texts agree."
+  [key]
+  (let [[k] (fn-target key nil)
+        c (.get ^HashMap (:chosen *p*) k)]
+    (when (and c (not (:alias c)) (not (:asm c)))
+      (or (:sig c) (when-let [e (:e c)] (when (= :fn (:kind e)) (fn-sig (:t e))))))))
+
+(defn- call-conv
+  "The width a direct call of e (its id fid) converts at SLOT (call-width): decided where the call is resolved, at the link (a fragment's
+  ?yN, link-text's subst, which drops the conversion where it is \"i64\": conv-widths) or here (build-program-direct, the link's
+  chosen function: nil for \"i64\", no conversion), so a call of equal widths keeps the text it had."
+  [key fid slot decl]
+  (if (:frag *p*)
+    (let [^ArrayList cs (:convs *p*) n (.size cs)]
+      (.add cs [(Long/parseLong (subs (name fid) 2)) slot decl])
+      (symbol (str "?y" n)))
+    (let [w (call-width (link-sig key) slot decl)]
+      (when (not= "i64" w) w))))
+
+(defn- conv-widths
+  "A fragment's item text s with each `(cv ?yN X)` decided (call-width by (width N)): `(cv \"W\" X)`, or X alone where W is
+  \"i64\". From the last to the first, so an inner one is decided before the one around it; X's end found by its parentheses,
+  string literals skipped."
+  ^String [^String s width]
+  (let [m (re-matcher #"\(cv \?y(\d+) " s)
+        found (loop [acc ()] (if (.find m) (recur (conj acc [(.start m) (.end m) (Integer/parseInt (.group m 1))])) acc))
+        close (fn [^StringBuilder b ^long from]
+                ;; the index of the parenthesis that closes the form opened before `from`
+                (loop [i from depth 0 in-str false]
+                  (let [c (.charAt b i)]
+                    (cond
+                      in-str (cond (= c \\) (recur (+ i 2) depth true) (= c \") (recur (inc i) depth false) :else (recur (inc i) depth true))
+                      (= c \") (recur (inc i) depth true)
+                      (= c \() (recur (inc i) (inc depth) false)
+                      (= c \)) (if (zero? depth) i (recur (inc i) (dec depth) false))
+                      :else (recur (inc i) depth false)))))
+        b (StringBuilder. s)]
+    (doseq [[st en n] found]
+      (let [w (width n)]
+        (if (= "i64" w)
+          (let [e (close b en)] (.deleteCharAt b (int e)) (.delete b (int st) (int en)))
+          (.replace b (int st) (int en) (str "(cv " (pr-str w) " ")))))
+    (str b)))
 
 (defn call-node [f h args r]
   (let [hn (when (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (if (symbol? h) (name h) (second h)))
@@ -3614,7 +3750,7 @@
                  (and lib (builtin-natives nm)) nm
                  :else nm)
             direct (when (and nm (or (nil? e) (= :fn (:kind e)) lib))
-                     (cond (and e (= :fn (:kind e)) (not lib)) (list 'fnref (do (sym-attr! e) (fn-ref e)))
+                     (cond (and e (= :fn (:kind e)) (not lib)) (list 'fnref (do (sym-attr! e) (called-ref e)))
                            (map? bc) (list 'fnref (do (sym-attr! bc) (fn-ref bc)))
                            ;; a builtin's library function by the symbol the unit's asm label gives it (gcc's set_builtin_user_assembler_name)
                            :else (list 'fnref (let [s (if (in-place-builtins nm) nm (sym-of nm))] (fn-id s s)))))
@@ -3641,14 +3777,41 @@
             ;; a nested function's static chain, its parent's frame base, its hidden first argument (CS321 (a); after a hidden
             ;; result's address, which the call itself puts first)
             nf (when (and direct e (not lib)) (nested-of e))
+            ;; ci-call-types-1223: a call of a function another unit may define with other integer widths (call-width)
+            ;; an implicit declaration's call (e nil, gnu89) is one by name, as direct's
+            cc (and direct (not lib)
+                    (or (and (nil? e) nm (not (str/starts-with? nm "__builtin_")))
+                        (and e (= :fn (:kind e)) (not= :i (:linkage e)) (not (nested-of e))
+                             (not (contains? (:own-bodies *u*) (:name e))))))
+            ckey (when cc (if e (global-key e) (if (in-place-builtins nm) nm (sym-of nm))))
+            fid (when cc (second direct))
+            ;; without a prototype (an unprototyped or implicit declaration, a variadic tail) an argument is passed at its
+            ;; promoted type, which the definition's own parameter may differ from (arg-node's promotion)
+            argns (if cc
+                    (vec (map-indexed (fn [i a]
+                                        (let [pt (if (and (:proto ft) (< i np))
+                                                   (nth ps i)
+                                                   (when (< i (count args))
+                                                     (let [ra (res-of (nth args i)) at (some-> (:t ra) unq chk/decay)]
+                                                       (when (and at (= :i (kind at)) (not (ptr? at))) (with-types (chk/promote at (:bits ra)))))))
+                                              d (when (and pt (= :i (kind pt)) (not (ptr? pt))) (ity pt))]
+                                          (if (and d (seq? a) (= 'ai (first a)) (or (narrow-itys d) (#{"i64" "u64"} d)))
+                                            (if-let [w (call-conv ckey fid i d)] (list 'ai (list 'cv w (second a))) a)
+                                            a)))
+                                      argns))
+                    argns)
             argns (if nf (into [(list 'ai (chain-to (dec (long (:depth nf)))))] argns) argns)]
         (case rk
           ;; LLS21 (a), abi-punning: a call through a function pointer reads the result at the pointer's return type, as the
           ;; register holds it (gcc's code reads eax whatever the callee's own type): the callee's wider or other-signed
           ;; result is truncated to that width
-          :i {:k :i :t t :n (if (and (nil? direct) (#{"i8" "u8" "i16" "u16" "i32" "u32"} (ity t)))
+          :i {:k :i :t t :n (cond
+                              (and (nil? direct) (#{"i8" "u8" "i16" "u16" "i32" "u32"} (ity t)))
                               (list 'cv (ity t) (list 'call callee argns))
-                              (list 'call callee argns))}
+                              ;; ci-call-types-1223: a direct call's narrow result at the caller's width (call-width)
+                              (and cc (narrow-itys (ity t)) (not (ptr? t)))
+                              (let [c (list 'call callee argns)] (if-let [w (call-conv ckey fid :ret (ity t))] (list 'cv w c) c))
+                              :else (list 'call callee argns))}
           :f {:k :f :t t :n (list 'fcall callee argns)}
           :w {:k :w :t t :n (list 'wcall callee argns)}
           :v {:k :v :t t :n (list 'ecall callee argns)}
@@ -4311,13 +4474,14 @@
 
 ;; c-rows (2026-11-21): setjmp called through a pointer (mir's new/setjmp2.c: `static int (*setjmp2) (jmp_buf) = setjmp;`, then
 ;; `if (setjmp2 (env))`). On the target setjmp is a function like any other, its caller's frame the one a longjmp returns to, so
-;; the call works whatever names the callee; ci's setjmp is a statement of its function (SjStmt, SjBody), found by name: a
-;; file-scope object whose initializer is setjmp (or its address) names it too. A call through such a pointer that no longer holds
-;; setjmp is an SjStmt still, which runs as the plain call it is.
+;; the call works whatever names the callee; ci's setjmp is a statement of its function (SjStmt, SjBody), found by name: an
+;; object of static storage (file scope, or a block's static: ci-setjmp-plain-1223) whose initializer is setjmp (or its address)
+;; names it too. A call through such a pointer that no longer holds setjmp is an SjStmt still, which runs as the plain call it is.
 (def ^:private sj-alias-cache (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
 
 (defn- setjmp-aliases
-  "The names of the unit's file-scope objects initialized with setjmp (setjmp-names), a set (cached by the unit's forms)."
+  "The names of the unit's objects of static storage initialized with setjmp (setjmp-names), file-scope or a block's, a set
+  (cached by the unit's forms)."
   []
   (let [fs (:forms *u*)]
     (if (nil? fs)
@@ -4325,16 +4489,20 @@
       (or (.get ^java.util.Map sj-alias-cache fs)
           (let [sj? (fn [i] (or (and (symbol? i) (setjmp-names (name i)))
                                 (and (seq? i) ('#{addr c/addr} (first i)) (symbol? (second i)) (setjmp-names (name (second i))))))
-                s (set (for [f fs
-                             :when (seq? f)
-                             d (if (= 'c/group (first f)) (drop 2 f) [f])
+                s (set (for [d (tree-seq coll? seq fs)
                              :when (and (seq? d) (= 'c/var (first d)) (= 3 (count d)) (symbol? (second d)) (sj? (nth d 2)))]
                          (name (second d))))]
             (.put ^java.util.Map sj-alias-cache fs s)
             s)))))
 
-(defn- setjmp-call? [x]
-  (and (symbol? x) (or (setjmp-names (sym-of (name x))) (contains? (setjmp-aliases) (name x)))))
+(defn- setjmp-call?
+  "Whether x, a call's callee, is setjmp or an alias of it: by name, or through `*` and `&` of one (`(*setjmp)(b)`,
+  `(&setjmp)(b)`, `(*sj)(b)`: the same call in C; ci-setjmp-plain-1223)."
+  [x]
+  (cond
+    (symbol? x) (boolean (or (setjmp-names (sym-of (name x))) (contains? (setjmp-aliases) (name x))))
+    (and (seq? x) (= 2 (count x)) ('#{arbace.core/deref deref c/deref addr c/addr} (first x))) (recur (second x))
+    :else false))
 
 (defn- has-setjmp?
   "Whether a statement's own expressions call setjmp (a compound statement's body is its statements', so a
@@ -4965,27 +5133,36 @@
 
 (defn- head-name [h] (cond (symbol? h) (name h) (and (seq? h) (= 'c/id (first h))) (second h) :else nil))
 
+;; the forms' value: [WEAK-REFERENCE-TO-THEM NAMES], for the forms themselves alone: two files whose forms are equal may differ in
+;; what a declaration's metadata says (weak: c-real-1223)
 (def ^:private unit-names-cache (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
 
 (defn- unit-names
-  "The unit's file-scope names: {:weak the names a declaration makes weak, :defined the objects and functions it defines (a
-  tentative definition included)}, cached by its forms."
+  "The unit's file-scope names: {:weak the names a declaration makes weak, in any scope, :defined the objects and functions it defines (a
+  tentative definition included)}, cached by its forms (the same ones, not equal ones)."
   []
   (let [fs (:forms *u*)]
     (if (nil? fs)
       {:weak #{} :defined #{}}
-      (or (.get ^java.util.Map unit-names-cache fs)
+      (or (when-let [[^java.lang.ref.WeakReference w v] (.get ^java.util.Map unit-names-cache fs)] (when (identical? fs (.get w)) v))
           (let [ds (for [f fs :when (seq? f) d (if (= 'c/group (first f)) (drop 2 f) [f])
                          :when (and (seq? d) ('#{c/var c/declare c/defn} (first d)))
                          :let [e (ex-res (second d)) m (chk/decl-meta d)]
                          :when (map? e)]
                      [d e m])
-                v {:weak (set (for [[_ e m] ds :when (some #(= "weak" (first %)) (chk/decl-attr-items m))] (:name e)))
+                weak? (fn [m] (some #(= "weak" (first %)) (chk/decl-attr-items m)))
+                v {:weak (into (set (for [[_ e m] ds :when (weak? m)] (:name e)))
+                               ;; a declaration in a block weakens the symbol too
+                               (for [[d] ds :when (= 'c/defn (first d))
+                                     x (tree-seq #(or (seq? %) (vector? %)) seq (drop 2 d))
+                                     :when (and (seq? x) ('#{c/var c/declare} (first x)) (weak? (chk/decl-meta x)))
+                                     :let [e (ex-res (second x))] :when (and (map? e) (= :x (:linkage e)))]
+                                 (:name e)))
                    :defined (set (for [[d e m] ds
                                        :when (or (= 'c/defn (first d))
                                                  (and (= 'c/var (first d)) (or (> (count d) 2) (not (:extern m)))))]
                                    (:name e)))}]
-            (.put ^java.util.Map unit-names-cache fs v)
+            (.put ^java.util.Map unit-names-cache fs [(java.lang.ref.WeakReference. fs) v])
             v)))))
 
 (defn- ident-entry [x] (when (or (symbol? x) (and (seq? x) (= 'c/id (first x)))) (:entry (ex-res x))))
@@ -5026,7 +5203,8 @@
         (vector? x) (every? const-free? x)
         :else (let [e (ident-entry x)] (not (and e (= :obj (:kind e)) (not (:constexpr (:m e))))))))
 
-(defn- weak-entry? [e] (or (contains? (:weak (unit-names)) (:name e)) (some #(= "weak" (first %)) (chk/decl-attr-items (:m e)))))
+(defn- weak-entry? "Whether e is weak, true or false: a fragment's candidate has it, compared with another emission's (llvm-direct)." [e]
+  (boolean (or (contains? (:weak (unit-names)) (:name e)) (some #(= "weak" (first %)) (chk/decl-attr-items (:m e))))))
 
 (defn- defined-address?
   "Whether e is an object or a function nothing makes weak: its address is not null (gcc's decl_with_nonnull_addr_p). One of file
@@ -5607,7 +5785,7 @@
         e (or (ex-res nm) (refuse :checker "no entry for the function " nm))
         ft (unq (:t e))
         rt (:ret ft)
-        id (if nf (fn-id (:key nf) (:name nf)) (fn-ref e))
+        id (if nf (fn-id (:key nf) (:name nf)) (defined-ref e))
         kr (:c/kr (meta ps))
         cl (when (cleanups?) (cleanup-regions body))]
     (if (asm-body? body)
@@ -5658,11 +5836,13 @@
                                             (and (not kr) (< i (count pts))) (param-spec {:id (Object.)} (nth pts i))
                                             :else nil)))
                                       (remove #{'& 'void} ps)))
-            ;; K&R parameters arrive default-promoted: converted to their declared types
-            kr-convs (when kr
+            ;; K&R parameters arrive default-promoted: converted to their declared types; a prototyped one of 8 or 16 bits is
+            ;; narrowed too, as gcc's callee narrows it (the x86-64 and AArch64 ABIs leave the bits above it to the callee): a call
+            ;; through a pointer of another type, as Rust's lowering makes, gave ci the caller's whole value (crops-silent-1223)
+            kr-convs (do
                        (vec (for [p ps :let [pe (ex-res p)] :when pe
                                   :let [loc (local-of pe) t (:t pe)]
-                                  :when (and (= :slot-i (:loc loc)) (not (#{"i64" "u64" "p"} (ity t))))]
+                                  :when (and (= :slot-i (:loc loc)) (if kr (not (#{"i64" "u64" "p"} (ity t))) (#{"i8" "u8" "i16" "u16"} (ity t))))]
                               (list 'x (list 'ei (list 'is (:k loc) (list 'cv (ity t) (list 'il (:k loc)))))))))
             ;; the parameters' array sizes evaluated at entry, in order (gcc: `int b[a++]` increments a), and the rtts of
             ;; the pointers to variably modified types (queue 165)
@@ -5736,20 +5916,82 @@
     [(boolean (some #(= "weak" (first %)) as))
      (last (keep (fn [[n [a]]] (when (and (= "alias" n) (string? a)) a)) as))]))
 
+;; The functions of musl that are gcc 15.2's library builtins (its answers of __has_builtin for each name musl defines), under every
+;; standard, and those only the gnu standards take as such.
+(def ^:private library-builtins
+  (delay (set (str/split "abort abs acos acosf acosh acoshf acoshl acosl aligned_alloc asin asinf asinh asinhf asinhl asinl atan atan2 atan2f
+        atan2l atanf atanh atanhf atanhl atanl cabs cabsf cabsl cacos cacosf cacosh cacoshf cacoshl cacosl calloc carg cargf
+        cargl casin casinf casinh casinhf casinhl casinl catan catanf catanh catanhf catanhl catanl cbrt cbrtf cbrtl ccos
+        ccosf ccosh ccoshf ccoshl ccosl ceil ceilf ceill cexp cexpf cexpl cimag cimagf cimagl clog clogf clogl conj conjf
+        conjl copysign copysignf copysignl cos cosf cosh coshf coshl cosl cpow cpowf cpowl cproj cprojf cprojl creal crealf
+        creall csin csinf csinh csinhf csinhl csinl csqrt csqrtf csqrtl ctan ctanf ctanh ctanhf ctanhl ctanl erf erfc erfcf
+        erfcl erff erfl exit exp exp2 exp2f exp2l expf expl expm1 expm1f expm1l fabs fabsf fabsl fdim fdimf fdiml
+        feclearexcept fegetenv fegetexceptflag fegetround feholdexcept feraiseexcept fesetenv fesetexceptflag fesetround
+        fetestexcept feupdateenv floor floorf floorl fma fmaf fmal fmax fmaxf fmaxl fmin fminf fminl fmod fmodf fmodl fprintf
+        fputc fputs free frexp frexpf frexpl fscanf fwrite hypot hypotf hypotl ilogb ilogbf ilogbl imaxabs isalnum isalpha
+        isblank iscntrl isdigit isgraph islower isprint ispunct isspace isupper iswalnum iswalpha iswblank iswcntrl iswdigit
+        iswgraph iswlower iswprint iswpunct iswspace iswupper iswxdigit isxdigit labs ldexp ldexpf ldexpl lgamma lgammaf
+        lgammal llabs llrint llrintf llrintl llround llroundf llroundl log log10 log10f log10l log1p log1pf log1pl log2 log2f
+        log2l logb logbf logbl logf logl lrint lrintf lrintl lround lroundf lroundl malloc memchr memcmp memcpy memmove memset
+        modf modff modfl nan nanf nanl nearbyint nearbyintf nearbyintl nextafter nextafterf nextafterl nexttoward nexttowardf
+        nexttowardl pow powf powl printf putc putchar puts realloc remainder remainderf remainderl remquo remquof remquol rint
+        rintf rintl round roundf roundl scalbln scalblnf scalblnl scalbn scalbnf scalbnl scanf sin sinf sinh sinhf sinhl sinl
+        snprintf sprintf sqrt sqrtf sqrtl sscanf strcat strchr strcmp strcpy strcspn strftime strlen strncat strncmp strncpy
+        strpbrk strrchr strspn strstr tan tanf tanh tanhf tanhl tanl tgamma tgammaf tgammal tolower toupper towlower towupper
+        trunc truncf truncl vfprintf vfscanf vprintf vscanf vsnprintf vsprintf vsscanf" #"\s+"))))
+(def ^:private gnu-library-builtins
+  (delay (set (str/split "_exit bcmp bcopy bzero dcgettext dgettext drem dremf execl execle execlp execv execve execvp exp10 exp10f exp10l ffs
+        ffsl ffsll finite finitef fork fputc_unlocked fputs_unlocked fwrite_unlocked gettext index isascii j0 j0f j1 j1f jn
+        jnf lgamma_r lgammaf_r lgammal_r mempcpy posix_memalign pow10 pow10f pow10l putc_unlocked putchar_unlocked rindex
+        scalb scalbf significand significandf sincos sincosf sincosl stpcpy stpncpy strcasecmp strdup strfmon strncasecmp
+        strndup strnlen toascii y0 y0f y1 y1f yn ynf" #"\s+"))))
+
+(defn- library-builtin?
+  "Whether the name n is a library builtin's to gcc in the unit *u*, of the standard `std`."
+  [std n]
+  (and (not (:no-builtin *u*))
+       (or (contains? @library-builtins n) (and (not (#{:c89 :c90 :c94 :c99 :c11 :c17 :c23} std)) (contains? @gnu-library-builtins n)))))
+
 (defn- inline-only
   "The keys (global-key's) of the functions of external linkage a unit defines that gcc emits no body of (queue 854's small round, F3), its file-scope
   declarations ds read as gcc's merge_decls leaves DECL_EXTERNAL (gcc 15.2, gcc/c/c-decl.cc:8181, :10672 and :2934): since C99 a
   definition every declaration of which is inline and none extern (C23 6.7.5); under gnu89 or the gnu_inline attribute an extern
-  inline one, unless a declaration is inline and not extern. A definition without inline is always emitted."
+  inline one, unless a declaration is inline and not extern (gnu89: the standard's, or -fgnu89-inline's, the unit's
+  :gnu89-inline). A definition without inline is always emitted, and so is an inline one of a library builtin's name since
+  C99: gcc's own declaration of it is not inline."
   [ds std]
   (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (chk/decl-meta d)]
                                  :when (and (map? e) (= :fn (:kind e)) (= :x (:linkage e)))]
                              [(global-key e) (= 'c/defn (first d)) (boolean (:inline m)) (boolean (:extern m)) (gnu-inline? m)]))]
     (set (for [[n rs] by
-               :let [gnu (or (#{:c89 :c94 :gnu89} std) (some #(nth % 4) rs))]
+               :let [;; -fgnu89-inline and -fno-gnu89-inline (the unit's :gnu89-inline, c-options-1223) over the standard's default
+                     g89 (:gnu89-inline *u*)
+                     gnu (or (if (some? g89) g89 (#{:c89 :c94 :gnu89} std)) (some #(nth % 4) rs))]
                :when (and (some second rs)
+                          (or gnu (not (library-builtin? std n)))
                           (every? (fn [[_ def in ext]] (if in (= ext (boolean gnu)) (and gnu (not def)))) rs))]
            n))))
+
+(defn- own-bodies
+  "The names of the functions among `inl` (inline-only's) that ds declare always_inline: a call takes the unit's own body, whatever
+  another unit defines under the name (gcc -O0 too), and an address is the external function's."
+  [inl ds]
+  (set (for [d ds :let [e (ex-res (second d))]
+             :when (and (map? e) (= :fn (:kind e)) (contains? inl (global-key e))
+                        (some #(= "always_inline" (first %)) (chk/decl-attr-items (chk/decl-meta d))))]
+         (:name e))))
+
+(defn inline-names
+  "The symbols of the functions a checked unit defines only inline (inline-only's): the link asks another unit or musl for each."
+  [u]
+  (binding [*p* (new-frag)]
+    (let [fs (unit-forms (:rd u)) u (assoc u :idx :self :forms fs)]
+      (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+        (let [u (assoc u :syms (asm-names fs))]
+          (binding [*u* u]
+            (inline-only (for [f fs :when (seq? f) d (if (= 'c/group (first f)) (drop 2 f) [f])
+                               :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))] d)
+                         (:std u))))))))
 
 (defn- block-fn-decls
   "The block-scope function declarations (c/declare) in the bodies of the definitions among ds, nested functions' included."
@@ -5841,8 +6083,9 @@
 (def fragment-version
   "The fragments' format: in the prebuilt runtime's key (arbace.c.musl/runtime-key). 2 since queue 854's fix round: an item's
   [:b NAME], an unimplemented builtin it calls (builtin-ref!). 3 since queue 870: :cdtors, the unit's constructors and
-  destructors (unit-cdtors)."
-  3)
+  destructors (unit-cdtors). 4 since ci-call-types-1223: :convs, the widths a call between units holds (call-conv), and a
+  function candidate's :sig (fn-sig)."
+  4)
 
 (defn- ex-of
   "An exception as a fragment records it: [:refused CLASS MESSAGE] for a builder's refusal, else [:error MESSAGE]."
@@ -6046,10 +6289,148 @@
                           (or (not top) (and nk (or (not (contains? lazy k)) (contains? reached top)))))]
            (if top [nk nn x k] [k (binding [*u* u] (sym-name e)) x])))))
 
+;; ---------------------------------------------------------------------------------------------
+;; The linker's choice among a symbol's definitions (c-real-1223; doc/c/SPEC.md §4.5 "One symbol, several files"), one rule for
+;; both links and for objects, functions and aliases. A candidate: {:k KEY :u its unit's index :own whether the unit is the
+;; program's, not a library's :weak :common :inline (a definition gcc emits no body of) :alias}.
+
+(defn- link-rank
+  "What a definition weighs at the link: 0 an inline one gcc emits no body of, 1 a weak one, 2 a common one, 3 a strong one."
+  ^long [c]
+  (cond (:inline c) 0 (:weak c) 1 (:common c) 2 :else 3))
+
+(defn- link-spare?
+  "Whether the candidate c is of a library's unit that the static link would not pull from the archive (:spare, a delay: pulled)."
+  [c]
+  (boolean (some-> (:spare c) deref)))
+
+(defn- link-takes?
+  "Whether the link takes the candidate c over old (nil: none yet): the higher rank; of two strong ones that link-twice! lets be, an
+  initialized one over a tentative one; the first unit's of two equal ones, and in one unit the later: a function defined again after
+  its gnu_inline body. A library's unit the static link would not pull has no say against the program's: ci links more of musl than
+  ld takes from its archive, whose member comes for a reference no file before it satisfies."
+  [old c]
+  (or (nil? old)
+      (let [side (if (= (boolean (:own old)) (boolean (:own c))) (constantly 1) #(if (link-spare? %) 0 1))
+            weight (fn [d] [(side d) (link-rank d) (if (and (:init d) (= 3 (link-rank d))) 1 0) (- (long (:u d)))])]
+        (not (neg? (compare (weight c) (weight old)))))))
+
+(defn- link-twice!
+  "Refuses the program's link when two units define a symbol strongly, one at least the program's, as gcc's (ld's `multiple
+  definition of`): a tentative definition counts, one at its unit's end (C23 6.9.3; gcc's default is -fno-common), and so does a
+  library's unit the static link pulls. An object thread-local in one unit and not in another is refused as ld's too."
+  [cands]
+  (let [own (set (for [c cands :when (and (:own c) (string? (:k c)))] (:k c)))
+        by (group-by :k (filter #(contains? own (:k %)) cands))
+        units (fn [cs] (count (distinct (map :u cs))))
+        twice (sort (for [[k cs] by :let [cs (filter #(= 3 (link-rank %)) cs)]
+                          :when (and (some :own cs) (< 1 (units cs)) (< 1 (units (remove link-spare? cs))))] k))
+        tls (sort (for [[k cs] by :let [cs (filter #(and (:obj %) (:own %)) cs)] :when (= 2 (count (distinct (map (comp boolean :tls) cs))))] k))]
+    (when (seq twice) (refuse :link-multiple "the link: multiple definition of " (str/join ", " twice)))
+    (when (seq tls) (refuse :link-multiple "the link: a thread-local definition beside a plain one of " (str/join ", " tls)))))
+
+(defn- unit-object
+  "One unit's definition of an object among its declarations' candidates `cs` (in order): the initialized one, else a tentative
+  one, of these one whose type is complete (C23 6.9.3: the composite type)."
+  [cs]
+  (or (first (filter :init cs))
+      (let [ds (or (seq (filter :def cs)) cs)] (or (first (remove :open ds)) (first ds)))))
+
+(defn- link-objects
+  "The program's objects: {KEY CANDIDATE}, of `objs` (every unit's candidates, in link order) the ones the link takes, those of
+  common ones with the :commons of the symbol; a symbol an alias or a function of `chosen` (the functions' and the aliases', a
+  map this updates) takes is the alias's, and one an object takes leaves `chosen`. Each unit's own goes into `mine` ({[UNIT KEY]
+  CANDIDATE})."
+  ^HashMap [objs ^HashMap chosen ^HashMap mine]
+  (let [defs (HashMap.)]
+    (doseq [cs (partition-by :u objs)
+            :let [by (group-by :k cs)]
+            k (distinct (map :k cs))]
+      (let [c (unit-object (by k)) old (.get defs k)
+            _ (.put mine [(:u c) k] c)
+            both (when (and (:common c) (:common old)) (conj (or (:commons old) [old]) c))]
+        (cond (link-takes? old c) (.put defs k (cond-> c both (assoc :commons both)))
+              both (.put defs k (assoc old :commons both)))))
+    (doseq [k (vec (.keySet defs))]
+      (when-let [a (.get chosen k)]
+        (if (link-takes? (.get defs k) a) (.remove defs k) (.remove chosen k))))
+    defs))
+
+(defn- alias-target!
+  "The [KEY NAME] of what the alias c the link takes names, nil when its unit has no such name; `te` a candidate's target's [KEY NAME].
+  An alias is a symbol of its own file at its target's place there (ELF): through the file's own aliases, and where the link takes
+  another file's definition for the target's symbol, the file's own one is kept for the alias, under the key [UNIT KEY]."
+  [^HashMap mine ^HashMap chosen ^HashMap defs te c]
+  (loop [c c]
+    (when-let [[k nm] (te c)]
+      (let [d (.get mine [(:u c) k]) w (or (.get chosen k) (.get defs k))]
+        (cond (nil? d) [k nm]
+              (:alias d) (recur d)
+              (or (:common d) (and w (= (:u w) (:u d)))) [k nm]
+              :else (let [own [(:u d) k]]
+                      (.put (if (:obj d) defs chosen) own (assoc d :k own :kept k))
+                      [own nm]))))))
+
+(defn- link-aliases!
+  "The aliases `chosen` takes: a function's key into fn-alias (item 281: it is its target's function, fn-target), an object's target's
+  key into the candidate's :to."
+  [mine ^HashMap chosen defs te]
+  (doseq [[k c] (vec chosen) :when (:alias c) :let [t (alias-target! mine chosen defs te c)]]
+    (if (:fn c)
+      (.put ^HashMap (:fn-alias *p*) k (or t [(:alias c) (:alias c)]))
+      (.put chosen k (assoc c :to (first t))))))
+
+(defn- link-weak-gone!
+  "A name the program only refers to weakly (`weak`, its own units' undefined weak names) pulls no unit of the library's: what a unit
+  the static link leaves out defines under it leaves the link, and its address is 0."
+  [^HashMap chosen ^HashMap defs weak]
+  (doseq [n weak ^HashMap m [chosen defs] :let [c (.get m n)] :when (and c (not (:own c)) (link-spare? c))] (.remove m n)))
+
+(defn undefined-weak-names
+  "The symbols the checked unit u of the fragment fr declares weak and does not define, a set."
+  [u fr]
+  (let [ws (weak-names u)]
+    (if (empty? ws) #{} (set (remove (set (map :k (concat (:objs fr) (:fcands fr)))) ws)))))
+
+(defn pulled
+  "The units a static link takes from the library's archive, a set of indices of `frags` from `n` on, the first n the program's: a
+  member for each symbol that a unit taken refers to (not weakly: `weak`, a vector of an own unit's undefined weak names each) and none
+  of those before it defines, __libc_start_main first."
+  [frags n weak]
+  (let [frags (vec frags)
+        names (memoize (fn [i] (set (for [c (concat (:objs (frags i)) (:fcands (frags i))) :when (and (string? (:k c)) (not (:inline c)))] (:k c)))))
+        lib (reduce (fn [m i] (reduce (fn [m c] (if (or (not (string? (:k c))) (and (:weak c) (m (:k c)))) m
+                                                    (if (and (m (:k c)) (not (:weak (second (m (:k c)))))) m (assoc m (:k c) [i c]))))
+                                      m (concat (:objs (frags i)) (:fcands (frags i)))))
+                    {} (range n (count frags)))
+        refs (fn [i] (remove (into (names i) (get weak i))
+                             (map #(if (str/starts-with? % "__builtin_") (builtin-lib %) %) (concat (kept-refs (frags i)) (kept-obj-refs (frags i))))))]
+    (loop [todo (into ["__libc_start_main"] (mapcat refs (range n))) defined (into #{} (mapcat names (range n))) got #{}]
+      (if-let [k (peek todo)]
+        (let [i (when-not (defined k) (first (lib k)))]
+          (if (or (nil? i) (got i))
+            (recur (pop todo) defined got)
+            (recur (into (pop todo) (refs i)) (into defined (names i)) (conj got i))))
+        got))))
+
+(defn- open-array? "Whether the type t is an array of no size." [t] (let [t (under t)] (and (= :array (:k t)) (nil? (:n t)))))
+
+(defn- link-attrs
+  "What a file-scope definition's declarations say to the linker: {:weak :common :tls}. Any declaration of the unit makes a symbol
+  weak; a tentative definition is common under the common attribute or -fcommon (the unit's :common), unless it is nocommon,
+  thread-local or in a section of its own."
+  [e m tentative]
+  (let [as (set (map first (chk/decl-attr-items m)))
+        weak (weak-entry? e)]
+    {:weak weak :obj true :tls (boolean (:thread_local m))
+     :common (boolean (and tentative (not weak) (or (as "common") (:common *u*)) (not (as "nocommon")) (not (as "section"))
+                           (not (:thread_local m))))}))
+
 (defn- init-order
   "The file's objects `defs` ({KEY {:cx [UNIT N] ...}}) in the order their initializers run in: the constexpr ones first, as
   declared (:cx, on them alone), since another's initializer may copy one whole (`static struct n a = {.q = cq};`) and a constexpr
-  object is declared before its use; the rest, address and arithmetic constants, in the map's order."
+  object is declared before its use; the rest, address and arithmetic constants, in the map's order. An initializer that calls a
+  function, and a copy of such a one's object, the link puts after all these (init-schedule)."
   [defs]
   (concat (sort-by (fn [[_ c]] (:cx c)) (filter (fn [[_ c]] (:cx c)) defs)) (remove (fn [[_ c]] (:cx c)) defs)))
 
@@ -6102,7 +6483,8 @@
             (when (map? e)
               (let [k [:self (:name e)] old (.get entries k)]
                 (when (or (nil? old) (= 'c/defn (first d))) (.put entries k e)))))))
-      (let [objs (binding [*u* u *cfg* ucfg]
+      (let [u (assoc u :own-bodies (binding [*u* u] (own-bodies (inline-only (decls) (:std u)) (decls))))
+            objs (binding [*u* u *cfg* ucfg]
                    (vec (for [[f e] (file-objects (:forms u))
                               :when (and e (= :obj (:kind e)) (#{:x :i} (:linkage e)) (not (second (decl-attrs (meta (second f))))))
                               :let [has-init (> (count f) 2)
@@ -6110,16 +6492,20 @@
                               :when (or has-init def)]
                           (let [k (global-key e)
                                 t (:t e)
-                                sz (try {:size (max 1 (+ (size-of t) (flex-extra t (when has-init (nth f 2)))))
+                                open (and (not has-init) (open-array? t))
+                                sz (try {:size (if open (max 1 (size-of (:of (under t)))) (max 1 (+ (size-of t) (flex-extra t (when has-init (nth f 2))))))
                                          :align (obj-align e t)
                                          :ro (let [c (boolean (and (contains? (chk/quals t) :const) has-init))]
                                                (if (and (:thread_local (meta (second f))) (not c)) :tls c))}
                                         (catch Exception x {:ex (ex-of x)}))]
-                            (cond-> (assoc sz :k k :init has-init :def def)
+                            (cond-> (merge (assoc sz :k k :init has-init :def def)
+                                           (into {} (filter val (link-attrs e (chk/decl-meta f) (not has-init)))))
+                              open (assoc :open true)
                               (:constexpr (:m e)) (assoc :cx true)
                               has-init (assoc :item (frag-item
                                                      #(let [fs (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :addressed #{}})
-                                                            [l] (frag-static! [:obj k] (fn [] [:obj k]))
+                                                            ;; a placeholder of its own, apart from the initializer's references to the symbol (alias-target!'s kept ones)
+                                                            [l] (frag-static! [:own k] (fn [] [:obj k :own]))
                                                             _ (item-ref! [:s l] [:o l nil nil "no definition"])
                                                             stores (binding [*static-init* true *f* fs *anon* (anon-item [:obj k] (:name e))]
                                                                      (build-init-stores t (list 'g (sph l)) (nth f 2) false))]
@@ -6137,10 +6523,10 @@
                                     fn? (= :fn (:kind e))
                                     ent (fn [x] (cond-> {:k (global-key x) :name (sym-name x)}
                                                   (not fn?) (into (zipmap [:size :align :err] (obj-size x)))))]
-                                {:k (global-key e) :weak (boolean weak) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
-                              (let [k (global-key e) item (frag-item #(located (build-fn d) d)) un (:unreached (meta item))]
-                                (cond-> {:k k :weak (boolean weak)}
-                                  (or (contains? inl k) (contains? lazy k)) (assoc :inline true)
+                                {:k (global-key e) :weak (weak-entry? e) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
+                              (let [k (body-key e) item (frag-item #(located (build-fn d) d)) un (:unreached (meta item))]
+                                (cond-> {:k k :weak (weak-entry? e) :sig (when (= :fn (:kind e)) (fn-sig (:t e)))}
+                                  (or (contains? inl (global-key e)) (contains? lazy k)) (assoc :inline true)
                                   un (assoc :unreached (vec un))
                                   true (assoc :item item)))))))
             ;; queue 522c: the functions of the unit's file-scope asm, after its C ones
@@ -6149,6 +6535,7 @@
                                 :let [e (let [x (sym-entry u (:name af))] (when (= :fn (:kind x)) x))]]
                             {:k (if e (global-key e) (:name af)) :weak (:weak af) :item (frag-item #(mcode-cmd af e))})))]
         (cond-> {:fns (vec (:fns *p*)) :sts (vec (:sts *p*)) :objs objs :fcands (into fcands acands)}
+          (pos? (.size ^ArrayList (:convs *p*))) (assoc :convs (vec (:convs *p*)))
           (seq (:weak-fns *p*)) (assoc :weak-fns (vec (sort (:weak-fns *p*))))
           (seq cdtors) (assoc :cdtors cdtors))))))
 
@@ -6216,6 +6603,68 @@
         (when-let [[nm caller] (first (sort out))]
           (refuse :builtin caller ": the builtin " nm " (not implemented by ci)"))))))
 
+;; The initializers that call a function or read another object (c-static-init-1223). gcc folds `static double x = sqrt (2.0);` and
+;; `static struct u v = { t, 4 };` of a const t; ci calls musl's sqrt and copies t when the program is loaded, so what the call or the
+;; copy reads must hold its value before it: musl's own constants (sqrt's table, floor's toint), t.
+(defn- command-text ^String [c] (if (string? c) c (binding [*print-length* nil *print-level* nil] (pr-str c))))
+
+(defn- init-heads? "Whether the initializer's command c, its text or its form, holds a node of the heads: pat of the text, hs of the form." [pat hs c]
+  (if (string? c)
+    (some? (re-find pat c))
+    (boolean (some #(and (seq? %) (hs (first %))) (tree-seq #(or (seq? %) (vector? %)) seq c)))))
+
+(defn- init-calls? "Whether the initializer's command c calls a function." [c]
+  (init-heads? #"\([fwe]?call " '#{call fcall wcall ecall} c))
+
+(defn- init-reads? "Whether the initializer's command c reads memory." [c]
+  (init-heads? #"\((?:ld|fld|ald|bld|wld|wbld|copy) " '#{ld fld ald bld wld wbld copy} c))
+
+(defn- init-schedule
+  "The indices of the initializers' commands `inits` (texts or forms) in the order they run in: their own where none calls a function
+  and each that reads an object with an initializer of its own comes after that one. Else those that call or read so, and those that
+  name an object of one of these, after the others; each of them after the ones among them that what it names, or the functions it
+  reaches name (`out` the program's commands so far, `aliases` its aliases), belong to."
+  [inits out aliases]
+  (let [n (count inits)
+        refs (fn [t] (for [[_ h n] (re-seq #"\((g|fnref|fa) (\d+)\)" t)] [(if (= h "g") :o :f) (parse-long n)]))
+        own-of (fn [c] (when-let [[_ n] (re-find #"\(g (\d+)\)" (command-text c))] [:o (parse-long n)])) ; the object a command fills: the first it names
+        calls (filterv #(init-calls? (nth inits %)) (range n))
+        reads (filterv #(init-reads? (nth inits %)) (range n))
+        own (if (or (seq calls) (seq reads)) (mapv own-of inits) [])
+        by (group-by own (range (count own)))
+        sources (fn [i] (mapcat by (remove #{(own i)} (distinct (refs (command-text (nth inits i)))))))
+        reads (filterv #(seq (sources %)) reads)]
+    (if-not (or (seq calls) (some (fn [i] (some #(> (long %) (long i)) (sources i))) reads))
+      (vec (range n))
+      (let [named (mapv #(vec (distinct (refs (command-text %)))) inits)
+            late (loop [late (into (set calls) reads)]
+                   (let [os (set (keep own late)) more (into late (filter #(some os (nth named %)) (range n)))]
+                     (if (= (count more) (count late)) late (recur more))))
+            code (into {} (for [c out :let [[_ n] (if (string? c) (re-find #"^\(m?code (\d+) " c) (when ('#{code mcode} (first c)) [nil (str (second c))]))]
+                                :when n]
+                            [[:f (parse-long n)] c]))
+            alias (into {} (for [[_ a b] aliases] [[:o a] [[:o b]]]))
+            seen (volatile! #{}) order (volatile! (vec (remove late (range n))))]
+        (letfn [(see [r] (when-not (@seen r)
+                           (vswap! seen conj r)
+                           (run! see (alias r))
+                           (when-let [c (code r)] (run! see (refs (command-text c))))
+                           (run! place (by r))))
+                (place [i] (when-not (@seen i)
+                             (vswap! seen conj i)
+                             (run! see (nth named i))
+                             (when (late i) (vswap! order conj i))))]
+          (run! place (sort late)))
+        @order))))
+
+(defn- init-flags
+  "The command that clears the floating exceptions the initializers' calls raised, nil where none calls or the program has no function
+  that reads them: gcc's constants raise none. `inits` the commands."
+  [inits]
+  (let [^HashMap fs (:fns *p*) has #(or (.containsKey fs %) (.containsKey ^HashMap (:chosen *p*) %))]
+    (when (and (some init-calls? inits) (some has ["fetestexcept" "fegetenv"]) (not (.containsKey ^HashMap (:chosen *p*) "feclearexcept")))
+      (init-cmd nil [(list 'ei (list 'call (list 'fnref (fn-id "feclearexcept" "feclearexcept")) ['(ai (i 63))]))]))))
+
 ;; The link's provenance (doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): with *link-trace* bound to an atom,
 ;; link-text puts in it which of the node program's lines are a fragment's item replayed ({:items {LINE [FRAG :f|:o J]}}: a code
 ;; command of the fragment's Jth function candidate, an init of its Jth object) and each fragment's placeholders' numbers
@@ -6230,8 +6679,11 @@
   "The node program's text (program-text's) of fragments (unit-fragment's, in link order), linked as build-program links
   units: with (entry main) or, when `libc-start`, (start ...). Throws build-program's refusals. `prune` (a set of the
   fragments' indices) with `roots` (names): those fragments' candidates kept only when the program reaches them (reached;
-  arbace.cpp.run's lowered C++ runtime, as its prune cut the forms)."
-  ^String [frags & {:keys [libc-start prune roots]}]
+  arbace.cpp.run's lowered C++ runtime, as its prune cut the forms). `own` (a predicate of a fragment's index): the program's
+  own fragments, the others a library's: a symbol two of them define strongly is refused (link-twice!); without it none is, and
+  the first is taken. With it `pulled`, a delay of the library's fragments' indices a static link takes (pulled), and `weak`, the names
+  the program refers to weakly and does not define."
+  ^String [frags & {:keys [libc-start prune roots own pulled weak]}]
   (binding [*p* (new-prog)]
     (let [frags (vec frags)
           rk (fn [i k] (if (and (vector? k) (= :self (first k))) [i (second k)] k))
@@ -6248,7 +6700,14 @@
           subst (fn [i ^String s]
                   (let [^objects fm (fmaps i) ^objects sm (smaps i)
                         w0 @(weak0 i)
-                        s (if (empty? w0) s (str/replace s #"\(fa \?f(\d+)\)" (fn [[x n]] (if (w0 (Long/parseLong n)) "(i 0)" x))))]
+                        s (if (empty? w0) s (str/replace s #"\(fa \?f(\d+)\)" (fn [[x n]] (if (w0 (Long/parseLong n)) "(i 0)" x))))
+                        ;; ci-call-types-1223: a call's width (call-width), by the function the link takes
+                        s (if (neg? (.indexOf s "?y")) s
+                              (let [fr (frags i)]
+                                (conv-widths s (fn [n]
+                                                 (let [[l slot decl] ((:convs fr) n)
+                                                       [k _] ((:fns fr) (int l))]
+                                                   (call-width (link-sig (rk i k)) slot decl))))))]
                     (str/replace s #"\?([fs])(\d+)"
                                  (fn [[_ k n]]
                                    (str (or (aget (if (= k "f") fm sm) (Integer/parseInt n))
@@ -6261,7 +6720,10 @@
                                     ix))))
           lines-from (HashMap.) inits-from (HashMap.) ; *link-from*'s: a line's table, and an initializer's by its index
           init-from! (fn [t] (when (and *link-from* t) (.put inits-from (.size inits) t)))
-          replay (fn [i item]
+          kept! (fn [c] (when (:kept c) [(fn-id (:k c) (second (:k c))) (fn-id (:kept c) (:kept c))]))
+          spare (memoize (fn [i] (when (and own pulled (not (own i))) (delay (not (contains? @pulled i))))))
+          mine (HashMap.)             ; [UNIT KEY] -> the unit's own candidate
+          replay (fn [i item & [c]]   ; c: a kept candidate, whose definition has its own key
                    (when-let [x (:ex item)] (throw-ex x))
                    (let [fr (frags i) ^objects fm (fmaps i) ^objects sm (smaps i)]
                      (doseq [ev (:ev item) :when (not= :b (first ev))]
@@ -6272,8 +6734,8 @@
                              :f (when (nil? (aget fm l))
                                   (let [[k nm] ((:fns fr) l)] (aset fm l (fn-id (rk i k) nm))))
                              :o (when (nil? (aget sm l))
-                                  (let [[_ k] ((:sts fr) l) [_ _ size align err] ev]
-                                    (aset sm l (undefined-obj (rk i k) size align err))))
+                                  (let [[_ k own] ((:sts fr) l) [_ _ size align err] ev]
+                                    (aset sm l (undefined-obj (if (and own (:kept c)) (:k c) (rk i k)) size align err))))
                              :s (when (nil? (aget sm l))
                                   (let [spec ((:sts fr) l)]
                                     (aset sm l
@@ -6290,6 +6752,7 @@
                                                          ix)))))))))))
                      (subst i (:text item))))
           defs (HashMap.)
+          linked (ArrayList.)         ; the functions' and the aliases' candidates, for link-twice!
           ^HashMap chosen (:chosen *p*)
           tr-items (HashMap.)         ; *link-trace*'s: line -> [frag kind j]
           tr-inits (ArrayList.)       ; [index-in-inits frag :o j]
@@ -6299,27 +6762,27 @@
       ;; the functions: static ones always, an external one's strong definition over a weak one (chosen before anything takes an
       ;; id: item 281's aliases)
       (doseq [i (range (count frags)) [j c] (map-indexed vector (:fcands (frags i))) :when (keep? i c)]
-        (let [k (rk i (:k c)) old (.get chosen k)]
-          (when (or (nil? old) (and (:weak old) (not (:weak c))))
-            (.put chosen k (assoc c :u i :j j)))))
-      ;; item 281: a function alias the link takes is its target's function, the alias's key the target's (fn-target)
-      (doseq [[k c] chosen :when (and (:alias c) (:fn c))]
-        (.put ^HashMap (:fn-alias *p*) k (if-let [te (:te c)] [(rk (:u c) (:k te)) (:name te)] [(:alias c) (:alias c)])))
-      ;; the objects: each external one's defining declaration, allocated first, then their initializers
-      (doseq [i (range (count frags)) [j c] (map-indexed vector (:objs (frags i))) :when (keep? i c)]
-        (let [k (rk i (:k c)) old (.get defs k) has-init (:init c)]
-          (when (or (nil? old)
-                    (and has-init (not (:init old)))
-                    (and (not (:init old)) (:def c) (not (:def old))))
-            (.put defs k (cond-> (assoc c :u i :j j) (:cx c) (assoc :cx [i j]))))))
+        (let [k (rk i (:k c)) c (assoc c :k k :u i :j j :own (or (nil? own) (boolean (own i))) :spare (spare i))]
+          (when own (.add linked c))
+          (when (link-takes? (.get mine [i k]) c) (.put mine [i k] c))
+          (when (link-takes? (.get chosen k) c) (.put chosen k c))))
+      ;; the objects: each symbol's definition
+      (let [os (vec (for [i (range (count frags)) [j c] (map-indexed vector (:objs (frags i))) :when (keep? i c)]
+                      (cond-> (assoc c :k (rk i (:k c)) :u i :j j :obj true :own (or (nil? own) (boolean (own i))) :spare (spare i)) (:cx c) (assoc :cx [i j]))))]
+        (when own (link-twice! (concat linked os)))
+        (.putAll defs (link-objects os chosen mine)))
+      (link-weak-gone! chosen defs weak)
+      (link-aliases! mine chosen defs (fn [c] (when-let [te (:te c)] [(rk (:u c) (:k te)) (:name te)])))
+      ;; the objects allocated first, then their initializers; common ones as large and as aligned as the largest
       (doseq [[k c] defs]
-        (when-let [x (:ex c)] (throw-ex x))
-        (static-idx [:obj k] (:size c) (:align c) (:ro c)))
+        (when-let [x (some :ex (or (:commons c) [c]))] (throw-ex x))
+        (let [most (fn [f] (reduce max (map f (or (:commons c) [c]))))]
+          (static-idx [:obj k] (most :size) (most :align) (:ro c))))
       (cdtor-arrays! cdtors libc-start)
       (doseq [[k c] (init-order defs)]
         (when (:init c)
-          (let [text (replay (:u c) (:item c))]
-            (when *link-trace* (.add tr-inits [(.size inits) (:u c) :o (:j c)]))
+          (let [text (replay (:u c) (:item c) c)]
+            (when (and *link-trace* (not (:kept c))) (.add tr-inits [(.size inits) (:u c) :o (:j c)]))
             (init-from! (first (:from (:item c))))
             (.add inits text))))
       (doseq [[k c] chosen]
@@ -6329,28 +6792,31 @@
               ;; item 281: no function of its own (no fnalias); its target's id taken here, where the alias took both before,
               ;; so that a target no unit defines stays in the text, undefined (arbace.c.runtime's check-unresolved)
               (fn-id (rk i (:k (:e c))) (:name (:e c)))
-              ;; a weak alias of an object another unit defines is not taken
-              (when (and (:te c) (not (.containsKey defs k)))
+              (when (:te c)
                 (let [ob (fn [{:keys [k size align err]}] (undefined-obj (rk i k) size align err))
                       a (ob (:e c))
-                      b (ob (:te c))]
+                      b (or (.get statics [:obj (:to c)]) (ob (:te c)))]
                   (.add aliases (list 'alias a b 0)))))
-            (let [text (replay i (:item c))
+            (let [[id] (kept! c)
+                  item (if id (update (:item c) :text #(when % (str/replace-first % #"^\((code|mcode|native) \?f\d+" (fn [[_ h]] (str "(" h " " id))))) (:item c))
+                  text (replay i item)
                   ;; a function's nested functions' commands (CS321 (a)) on lines of their own after its code: each an entry
                   ;; of out, so that the trace's line numbers stay the program's (cf2g's prebuilt items are by line)
                   [text & extra] (str/split text #"\n")]
               ;; the line is the code's own, after the commands its replay emitted
-              (when *link-trace* (.put tr-items (.size out) [i :f (:j c)]))
+              (when (and *link-trace* (not id)) (.put tr-items (.size out) [i :f (:j c)]))
               (when *link-from* (doseq [[j t] (map-indexed vector (:from (:item c)))] (.put lines-from (+ (.size out) (long j)) t)))
               (.add out text)
               (doseq [x extra] (.add out x))))))
       (doseq [a undefined] (emit! a))
       (doseq [a aliases] (emit! a))
-      (let [base (.size out)]
-        (doseq [[k i kind j] tr-inits] (.put tr-items (+ base (long k)) [i kind j]))
-        (doseq [[k t] inits-from] (.put lines-from (+ base (long k)) t)))
-      (when *link-from* (reset! *link-from* (into {} lines-from)))
-      (doseq [x inits] (emit! x))
+      (let [clear (init-flags inits) order (init-schedule inits out aliases)
+            base (.size out) at (zipmap order (range))]
+        (doseq [[k i kind j] tr-inits] (.put tr-items (+ base (long (at k))) [i kind j]))
+        (doseq [[k t] inits-from] (.put lines-from (+ base (long (at k))) t))
+        (when *link-from* (reset! *link-from* (into {} lines-from)))
+        (doseq [k order] (emit! (.get inits (int k))))
+        (when clear (emit! clear)))
       (when *link-trace*
         (reset! *link-trace* {:items (into {} tr-items) :fmaps (mapv vec fmaps) :smaps (mapv vec smaps)}))
       ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (build-program-direct's the same)
@@ -6384,20 +6850,33 @@
   the commands, with (entry main) or, when `libc-start` names __libc_start_main, (start ...). Throws
   ex-info with :ci/refused CLASS for a construct out of eval (SPEC §14) or not built yet. The units' fragments
   linked (link-text)."
-  [units & {:keys [libc-start]}]
-  (read-program (link-text (mapv unit-fragment units) :libc-start libc-start)))
+  [units & {:keys [libc-start own pulled weak]}]
+  (read-program (link-text (mapv unit-fragment units) :libc-start libc-start :own own :pulled pulled :weak weak)))
 
 (defn build-program-direct
   "The node program of checked units [{:rd :results :std :unsigned-char}] (a program's, in link order):
   the commands, with (entry main) or, when `libc-start` names __libc_start_main, (start ...). Throws
-  ex-info with :ci/refused CLASS for a construct out of eval (SPEC §14) or not built yet."
-  [units & {:keys [libc-start]}]
+  ex-info with :ci/refused CLASS for a construct out of eval (SPEC §14) or not built yet. `own`, `pulled` and
+  `weak` as link-text's."
+  [units & {:keys [libc-start own pulled weak]}]
   (run! unsupported! units)
   (binding [*p* (new-prog)]
     (let [units (vec (map-indexed (fn [i u] (let [u (assoc u :idx i :forms (unit-forms (:rd u)))]
                                               (assoc u :syms (binding [*u* u] (asm-names (:forms u))))))
                                   units))
+          units (mapv (fn [u] (binding [*u* u]
+                                (let [ds (for [f (:forms u) :when (seq? f) d (if (= 'c/group (first f)) (drop 2 f) [f])
+                                               :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))] d)]
+                                  (assoc u :own-bodies (own-bodies (inline-only ds (:std u)) ds)))))
+                      units)
           defs (HashMap.)
+          linked (ArrayList.) oc (ArrayList.) ; the functions' and the aliases' candidates; the objects'
+          own-unit? (fn [u] (or (nil? own) (boolean (own (:idx u)))))
+          spare (memoize (fn [i] (when (and own pulled (not (own i))) (delay (not (contains? @pulled i))))))
+          mine (HashMap.)
+          take! (fn [c] (when own (.add linked c))
+                  (when (link-takes? (.get mine [(:u c) (:k c)]) c) (.put mine [(:u c) (:k c)] c))
+                  (when (link-takes? (.get ^HashMap (:chosen *p*) (:k c)) c) (.put ^HashMap (:chosen *p*) (:k c) c)))
           ^HashMap chosen (:chosen *p*)      ; the functions the link takes, by key
           dcands (ArrayList.)                ; unimplemented-builtin's candidates
           decls (fn [u] (for [f (:forms u) :when (seq? f)
@@ -6425,52 +6904,49 @@
         (binding [*u* u]
           (let [e (ex-res (second d))
                 m (chk/decl-meta d)
-                [weak alias] (decl-attrs m)]
+                [_ alias] (decl-attrs m)]
             (when (and e (or (= 'c/defn (first d)) alias))
-              (let [k (global-key e)
-                    old (.get chosen k)
-                    cand {:u u :f d :weak weak :alias alias :e e}]
-                (when (or (nil? old) (and (:weak old) (not weak)))
-                  (.put chosen k cand)))))))
+              (take! {:k (if alias (global-key e) (body-key e)) :u (:idx u) :own (own-unit? u) :spare (spare (:idx u)) :f d :weak (weak-entry? e) :alias alias :fn (= :fn (:kind e)) :e e
+                      :inline (and (not alias) (contains? (nth inl (:idx u)) (global-key e)))})))))
       ;; queue 522c: the functions of each unit's file-scope asm, after its C ones (unit-fragment's order)
       (doseq [u units]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
           (doseq [af (file-asm-funcs (:forms u))]
             (let [e (let [x (sym-entry u (:name af))] (when (= :fn (:kind x)) x))
-                  k (if e (global-key e) (:name af))
-                  old (.get chosen k)]
-              (when (or (nil? old) (and (:weak old) (not (:weak af))))
-                (.put chosen k {:u u :asm af :weak (:weak af) :e e}))))))
-      ;; item 281: a function alias the link takes is its target's function, the alias's key the target's (fn-target)
-      (doseq [[k {:keys [u alias e]}] chosen :when (and alias (= :fn (:kind e)))]
-        (binding [*u* u]
-          (.put ^HashMap (:fn-alias *p*) k (if-let [te (sym-entry u alias)] [(global-key te) (sym-name te)] [alias alias]))))
-      (let [cdtors (vec (mapcat (fn [u] (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
-                                         (unit-cdtors u (nth inl (:idx u)) (decls u))))
-                                units))]
-      ;; the objects: each external one's defining declaration (its complete type), allocated first
+                  k (if e (global-key e) (:name af))]
+              (take! {:k k :u (:idx u) :own (own-unit? u) :spare (spare (:idx u)) :asm af :weak (:weak af) :e e})))))
+      ;; the objects: each symbol's definition
       (doseq [u units]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
           (doseq [[j [f e]] (map-indexed vector (file-objects (:forms u)))]
             (when (and e (= :obj (:kind e)) (#{:x :i} (:linkage e)) (not (second (decl-attrs (meta (second f))))))
-              (let [k (global-key e)
-                    old (.get defs k)
-                    has-init (> (count f) 2)]
-                (when (and (or has-init (tentative-or-def? f e))
-                           (or (nil? old)
-                          (and has-init (not (:init old)))
-                          (and (not (:init old)) (tentative-or-def? f e) (not (:def old)))))
-                  (.put defs k (cond-> {:e e :f f :init has-init :def (tentative-or-def? f e) :u u}
-                                 (:constexpr (:m e)) (assoc :cx [(:idx u) j])))))))))
-      (doseq [[k {:keys [e f init def u]}] defs]
-        (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
-          (let [t (:t e)
-                ro (let [c (and (contains? (chk/quals t) :const) init)]
-                     (if (and (:thread_local (meta (second f))) (not c)) :tls c))]
-            (static-idx [:obj k] (max 1 (+ (size-of t) (flex-extra t (when init (nth f 2))))) (obj-align e t) ro))))
+              (let [has-init (> (count f) 2) def (boolean (tentative-or-def? f e))]
+                (when (or has-init def)
+                  (.add oc (cond-> (merge {:k (global-key e) :u (:idx u) :own (own-unit? u) :spare (spare (:idx u)) :e e :f f :init has-init :def def
+                                           :open (and (not has-init) (open-array? (:t e)))}
+                                          (link-attrs e (chk/decl-meta f) (not has-init)))
+                             (:constexpr (:m e)) (assoc :cx [(:idx u) j])))))))))
+      (when own (link-twice! (concat linked oc)))
+      (.putAll defs (link-objects (vec oc) chosen mine))
+      (link-weak-gone! chosen defs weak)
+      (link-aliases! mine chosen defs (fn [c] (let [u (units (:u c))]
+                                                (binding [*u* u] (when-let [te (sym-entry u (:alias c))] [(global-key te) (sym-name te)])))))
+      (let [cdtors (vec (mapcat (fn [u] (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+                                         (unit-cdtors u (nth inl (:idx u)) (decls u))))
+                                units))]
+      ;; the objects allocated first; common ones as large and as aligned as the largest
+      (doseq [[k d] defs]
+        (let [places (for [{:keys [e f init u open]} (or (:commons d) [d])]
+                       (let [u (units u)]
+                         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
+                           (let [t (:t e)
+                                 ro (let [c (and (contains? (chk/quals t) :const) init)]
+                                      (if (and (:thread_local (meta (second f))) (not c)) :tls c))]
+                             [(if open (max 1 (size-of (:of (under t)))) (max 1 (+ (size-of t) (flex-extra t (when init (nth f 2)))))) (obj-align e t) ro]))))]
+          (static-idx [:obj k] (reduce max (map first places)) (reduce max (map second places)) (nth (first places) 2))))
       (cdtor-arrays! cdtors libc-start)
       (.addAll dcands ^java.util.Collection (vec (cdtor-refs cdtors)))
-      (doseq [[k {:keys [e f init def u]}] (init-order defs)]
+      (doseq [[k {:keys [e f init] :as d}] (init-order defs) :let [u (units (:u d))]]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
           (let [t (:t e)
                 idx (.get ^HashMap (:statics *p*) [:obj k])]
@@ -6483,7 +6959,7 @@
                 (.add ^ArrayList (:inits *p*) (init-cmd fs stores)))))))
 ;; the functions: static ones always, an external one's strong definition over a weak one
       (do
-        (doseq [[k {:keys [u f alias e asm]}] chosen]
+        (doseq [[k {:keys [f alias e asm] :as c}] chosen :let [u (units (:u c))]]
           (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
             (if asm
               (emit! (mcode-cmd asm e))
@@ -6493,12 +6969,13 @@
                 (if (= :fn (:kind e))
                   ;; item 281: no function of its own (no fnalias); its target's id taken here (link-text's the same)
                   (fn-ref e)
-                  ;; a weak alias of an object another unit defines is not taken
-                  (when (and te (not (and (.containsKey defs k) (not (:alias (.get defs k))))))
-                    (.add ^ArrayList (:aliases *p*) (list 'alias (global-obj-idx e) (global-obj-idx te) 0)))))
+                  (when te
+                    (let [a (global-obj-idx e)]
+                      (.add ^ArrayList (:aliases *p*) (list 'alias a (or (.get ^HashMap (:statics *p*) [:obj (:to c)]) (global-obj-idx te)) 0))))))
               (let [rs (ArrayList.)
-                    cmd (binding [*direct-refs* rs] (build-fn f))]
-                (.add dcands {:k k :refs (vec rs) :inline (contains? (nth inl (:idx u)) k)})
+                    _ (when (:kept c) (fn-id (:k c) (second (:k c))) (fn-id (:kept c) (:kept c)))
+                    cmd (binding [*direct-refs* rs *u* (cond-> u (:kept c) (assoc :kept {(:name e) (:k c)}))] (build-fn f))]
+                (.add dcands {:k k :refs (vec rs) :inline (boolean (:inline c))})
                 (emit! cmd)
                 (doseq [x (:ci/extra (meta cmd))] (emit! x)))))))
         ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (link-text's the same)
@@ -6506,7 +6983,9 @@
       ;; the undefined weak objects are at address 0
       (doseq [a (:undefined *p*)] (emit! a))
       (doseq [a (:aliases *p*)] (emit! a))
-      (doseq [i (:inits *p*)] (emit! i))
+      (let [^ArrayList inits (:inits *p*) clear (init-flags inits)]
+        (doseq [k (init-schedule inits (:out *p*) (:aliases *p*))] (emit! (.get inits (int k))))
+        (when clear (emit! clear)))
       (let [main (.get ^HashMap (:fns *p*) (first (fn-target "main" "main")))]
         (when-not main (refuse :no-main "no main"))
         (emit! (if libc-start

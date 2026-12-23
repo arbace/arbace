@@ -72,22 +72,42 @@
                (update :units (fn [us] (when us (into (empty us) (for [[k u] us] [k (update u :forms (comp chk/scope-labels build/lower-asms))]))))))
         uc (boolean (some #{"-funsigned-char"} (:args fc)))
         r (chk/check-unit rd (keyword (:std fc)) (annot/builtin-forms h fc) :results true :ldouble-size 16 :unsigned-char uc
+                          :unsigned-bitfields (host/unsigned-bitfields? (:args fc))
                           ;; the references are built with -fpermissive -w (bin/lib/ci/record-ref)
                           :permissive true)]
-    {:rd rd :results (:results r) :std (keyword (:std fc)) :unsigned-char uc :errors (:errors r)}))
+    {:rd rd :results (:results r) :std (keyword (:std fc)) :unsigned-char uc :errors (:errors r)
+     ;; c-options-1223: -fgnu89-inline or -fno-gnu89-inline, the last given (file-config's :args); nil, the standard's default
+     :gnu89-inline (cond (some #{"-fgnu89-inline"} (:args fc)) true (some #{"-fno-gnu89-inline"} (:args fc)) false)}))
+
+(defn run-options
+  "The options a run list's line gives its file's read on the run route (nodes-list, cf2g's compile-list): `opts` (list-opts')
+  and then the judge's own tail after ARGS, host/judge-tail (-O0 -fno-stack-protector; bin/lib/ci/record-ref gives gcc the
+  same): ARGS' -O level and -fstack-protector* give way to it by the last-spelling rule, so a file whose ARGS say -O2 or
+  -fstack-protector-all is read without __OPTIMIZE__ or __SSP_ALL__, as gcc's judge compiles it (a300's F5 and its reader's
+  C3, built as recommended, not ruled by the user). The dg route reads with the file's options alone (gcc -S, no tail)."
+  [opts]
+  (into (vec opts) host/judge-tail))
 
 (defn read-unit
-  "The C file `path` (absolute, or relative to `base`) read and checked: a unit, or {:error ...}/{:refused ...}."
+  "The C file `path` (absolute, or relative to `base`) read and checked: a unit, or {:error ...}/{:refused ...}. An option the
+  read models but a run does not (file-config's :run-unsupported: the execution character set) refuses the file here."
   [h opts ^String base ^String path]
   (let [fc (host/file-config opts "gnu23")
         ;; CS275 (b): a table or the main file itself included inside a declaration is the main file's (as the libc's read)
-        rd (binding [arbace.repr.c.convert/*include-inside* true arbace.repr.c.pp/*reentry* true] (rc/read-c (host/config h fc base) fc path false))]
+        rd (if-let [u (seq (:run-unsupported fc))]
+             ;; c-options-1223: the constants of characters a run would print are not judged by the read
+             {:refused :option :message (str "option " (str/join " " u) ": not modelled (an execution character set other than UTF-8)")}
+             (binding [arbace.repr.c.convert/*include-inside* true arbace.repr.c.pp/*reentry* true] (rc/read-c (host/config h fc base) fc path false)))]
     (cond
       (:error rd) {:status :read-error :message (str/join "; " (take 3 (:error rd)))}
       (:refused rd) {:status :read-refused :message (str (name (:refused rd)) ": " (:message rd))}
       :else (let [u (check-read h fc rd)
                   ;; queue 522: gcc's builtins expanded (arbace.c.build: abs and its kin) unless -fno-builtin or -ffreestanding
-                  u (assoc u :no-builtin (boolean (some #(or (= % "-fno-builtin") (= % "-ffreestanding")) opts)))
+                  ;; (file-config's :args: the last of -fbuiltin and -fno-builtin, of -ffreestanding and -fhosted, c-options-1223)
+                  u (assoc u :no-builtin (boolean (some #(or (= % "-fno-builtin") (= % "-ffreestanding")) (:args fc)))
+                                ;; -fcommon: the unit's tentative definitions are common ones (the last of it and -fno-common counts;
+                                ;; file-config's :args keeps that one alone, so the run route's list line has it too)
+                                :common (= "-fcommon" (last (filter #{"-fcommon" "-fno-common"} (:args fc)))))
                   ;; the reference builds with -fpermissive (gcc 15's implicit declarations a warning there)
                   u (update u :errors (fn [es] (vec (remove #(re-find #"implicit declaration of function" %) es))))]
               (if (seq (:errors u))
@@ -101,7 +121,7 @@
   (try
     {:status :ok :text (if *musl*
                          ((resolve 'arbace.c.runtime/link-text) *musl* units)
-                         (build/link-text (mapv build/unit-fragment units)))}
+                         (build/link-text (mapv build/unit-fragment units) :own (constantly true)))}
     (catch arbace.lang.ExceptionInfo e
       (if-let [c (:ci/refused (ex-data e))]
         {:status :refused :class c :message (.getMessage e)}
@@ -462,7 +482,7 @@
                        (loop []
                          (when-let [^String l (.poll q)]
                            (let [[id base std argstr rdn] (str/split l #"\t" -1)
-                                 opts (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" "))))
+                                 opts (run-options (host/list-opts std argstr))
                                  r (try
                                      (let [u (read-unit h opts base rdn)]
                                        (if (not= :ok (:status u))

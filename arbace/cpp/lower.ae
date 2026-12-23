@@ -32,6 +32,7 @@
 (def ^:dynamic *attr-groups* nil)
 (def ^:dynamic *typeids* nil)   ; atom: {typeinfo-name-or-null id}
 (def ^:dynamic *fn* nil)        ; the function being lowered: atom of its state
+(def ^:dynamic *addressed* nil) ; ci-call-types-1223: the names of the module's defined functions whose address is taken (addressed-fns)
 ;; LL6: the lowering for ci (llvmi binds *ci* true, arbace.llvm.run; C++'s lowering for gcc leaves it false), where the C differs:
 ;; - a va_list: the lowered C's own __builtin_va_list in the IR's va_list memory, as natively: gcc's SysV va_list is the IR's
 ;;   { i32, i32, ptr, ptr }, and so is ci's since after-tag 276 (doc/c/SPEC.md §7.9: its va_start writes gp_offset 48 and
@@ -341,9 +342,14 @@
         neg (bit-test se 15)
         e (bit-and se 0x7fff)]
     (cond
+      ;; (the x87's pseudo-infinities and pseudo-NaNs, no long double of C's: by name, not as the infinity or the NaN beside them)
+      (and (= e 0x7fff) (not (.testBit mant 63))) (refuse :float-format "the x86_fp80 without its integer bit " hex)
       (= e 0x7fff) (if (= (.signum (.clearBit mant 63)) 0)
                      (if neg '(- (__builtin_infl)) '(__builtin_infl))
-                     (if neg '(- (__builtin_nanl "")) '(__builtin_nanl "")))
+                     ;; (its payload and its quiet bit, bit 62, kept: every NaN had been __builtin_nanl(""); fault-classes-1223)
+                     (let [pl (str "0x" (.toString (.clearBit (.clearBit mant 63) 62) 16))
+                           n (list (if (.testBit mant 62) '__builtin_nanl '__builtin_nansl) pl)]
+                       (if neg (list '- n) n)))
       (= (.signum mant) 0) (if neg '(- (lit long-double 0.0)) '(lit long-double 0.0))
       :else (let [k (- (if (= e 0) 1 e) 16383 63)
                   v (if (>= k 0)
@@ -433,11 +439,43 @@
     (> w 128) e ; a _BitInt(w) wraps at exactly w bits
     :else (list 'bit-and e (int-lit (.subtract (.shiftLeft BigInteger/ONE (int w)) BigInteger/ONE) (cond (<= w 32) 32 (<= w 64) 64 :else 128)))))
 
+(defn- overflowing
+  "OP (:add :sub :mul :shl) of the W-bit operands A and B (W up to 128), signed when SGN, for a statement expression that has
+  declared cx, the operation's result at W's wide type: [VALUE OVERFLOW INIT], VALUE the result's W bits (masked; at the wide unsigned
+  type), OVERFLOW whether the exact result is past W's range (an int, which sets cx), INIT cx's initializer or nil. One rule for
+  every width: the operation at the wide type (C's overflow builtins, or the shift and its inverse), then whether its result is a W-bit one."
+  [op sgn ^long w a b]
+  (let [ww (wide-bits w) sh (- ww w) ut (utype ww) st (stype ww)
+        v (fn [x] (if sgn (sval x w) (uval x w)))
+        ;; cx read back as a W-bit value: zero- or sign-extended from W
+        back (cond (zero? sh) 'cx
+                   sgn (list '>> (list 'conv st (list '<< (list 'conv ut 'cx) sh)) sh)
+                   :else (list 'bit-and (list 'conv ut 'cx) (int-lit (.subtract (.shiftLeft BigInteger/ONE (int w)) BigInteger/ONE) ww)))
+        fits (if (zero? sh) 0 (list '!= back 'cx))
+        ovf (if (= op :shl)
+              ;; the shift at the wide type, its amount below W (else poison); past W's range when shifting back loses bits
+              (list 'or (list '!= (list '>> (if sgn (list 'conv st back) back) (uval b w)) (v a)) (list '!= back 'cx))
+              (list 'or (list (symbol (str "__builtin_" (name op) "_overflow")) (v a) (v b) '(addr cx)) fits))]
+    [(mask (list 'conv ut 'cx) w) ovf
+     ;; cx's initializer: the shift (the builtins set cx themselves)
+     (when (= op :shl) (list 'conv (if sgn st ut) (list '<< (list 'conv ut (v a)) (uval b w))))]))
+
 (defn- store-bytes
   "An integer type's store size in bytes when it is smaller than its container's (i24: 3 of 4, i40: 5 of 8), else nil:
   LLVM's load and store of the type read and write those bytes only (review 007's finding 4)."
   [^long w]
   (let [ss (quot (+ w 7) 8) cb (if (> w 128) (* 16 (quot (+ w 127) 128)) (quot (container-bits w) 8))] (when (< ss cb) ss)))
+
+(defn- vector-store-bytes
+  "A vector's store size in bytes when it is smaller than its C struct's (size-align pads a vector to a power of two: <3 x i32>
+  12 of 16), else nil: LLVM's load and store of the vector read and write those bytes only (LangRef's store size; a51b's
+  llvm-diff rows of 12-23). A bit-packed vector (<N x i1>) is packed-bytes', not this; a lane's size is size-align's."
+  [t]
+  (let [t (resolve-type t)]
+    ;; every lane whose size in memory is its own (integers of 8 to 128 bits, half, bfloat, float, double, fp128, ptr; a80665d's F1):
+    ;; not a bit-packed vector's (packed-bytes'), nor x86_fp80's, whose 10 bytes are padded to 16
+    (when (and (seq? t) (= 'vector (first t)) (not (packed-vector? t)) (not= 'x86_fp80 (nth t 2)))
+      (let [ss (* (long (nth t 1)) (long (first (size-align (nth t 2)))))] (when (< ss (long (first (size-align t)))) ss)))))
 
 (declare value gep-expr const-expr splat-value)
 
@@ -502,11 +540,14 @@
   "A GEP index as a signed long expression, or a long when constant."
   [[t v]]
   (let [w (or (int-bits t) (refuse :gep "an index of type " (pr-str t)))]
-    (if (integer? v)
+    (cond
+      ;; a lane of a vector index, its C expression already made (a vector getelementptr's, below)
+      (map? v) (list 'conv 'long (sval (:c v) w))
+      (integer? v)
       (let [b (big v) m (.shiftLeft BigInteger/ONE (int w)) u (.mod b m)
             s (if (.testBit u (int (dec w))) (.subtract u m) u)]
         (.longValue s))
-      (list 'conv 'long (sval (value v t) w)))))
+      :else (list 'conv 'long (sval (value v t) w)))))
 
 (defn gep-expr
   "The address `base` advanced by the indices over the source type: a void pointer expression."
@@ -553,7 +594,10 @@
     (if (float-type? t)
       (case op
         fadd (list '+ a b) fsub (list '- a b) fmul (list '* a b) fdiv (list '/ a b)
-        frem (list ({"float" '__builtin_fmodf "double" '__builtin_fmod "x86_fp80" '__builtin_fmodl} (name t)) a b)
+        frem (if-let [f ({"float" '__builtin_fmodf "double" '__builtin_fmod "x86_fp80" '__builtin_fmodl} (name t))]
+               (list f a b)
+               ;; half, bfloat and fp128 have no remainder of C's here: refused by name, not lowered to a call of nothing
+               (refuse :float-type "frem of " (name t)))
         (refuse :op "the floating operator " op))
       (refuse :vector "the operator " op " on " (pr-str t)))))
 
@@ -628,7 +672,9 @@
       fptosi (mask (list 'conv c2 (list 'conv (stype (wide-bits w2)) e)) w2)
       uitofp (list 'conv c2 (uval e w1))
       sitofp (list 'conv c2 (sval e w1))
-      ptrtoint (mask (list 'conv c2 (list 'conv 'unsigned-long e)) w2)
+      ;; ptrtoaddr (LLVM 22): the address bits alone, no provenance exposed; ci's pointers are flat addresses and an inttoptr's is
+      ;; any integer's, so nothing exposes or hides one: ptrtoint's value (llvm-real-1223)
+      (ptrtoint ptrtoaddr) (mask (list 'conv c2 (list 'conv 'unsigned-long e)) w2)
       inttoptr (list 'conv '(* void) (list 'conv 'unsigned-long e))
       addrspacecast e
       bitcast (cond
@@ -653,6 +699,66 @@
                                              'cx$u)))
       (refuse :op "the cast " op))))
 
+(declare literal-width)
+
+(defn- literal-bits
+  "The bits, a non-negative BigInteger, of the literal `v` of the type `t` (an integer, a float or a double, or a bitcast of one), or
+  nil: a NaN by name among them; undef and poison are zero, as value has them."
+  [v t]
+  (let [w (int-bits t) fl (#{"float" "double"} (when (symbol? t) (name t)))]
+    (cond
+      (and (or w fl) (symbol? v) (#{"zeroinitializer" "undef" "poison"} (name v))) BigInteger/ZERO
+      (and w (integer? v)) (.mod (biginteger v) (.shiftLeft BigInteger/ONE (int w)))
+      (and fl (seq? v) (= 'fp (first v)))
+      (let [^String x (second v)
+            d (cond (re-matches #"0x[0-9A-Fa-f]{1,16}" x) (Double/longBitsToDouble (.longValue (BigInteger. (subs x 2) 16)))
+                    (and (= fl "double") (re-matches #"f0x[0-9A-Fa-f]{16}" x)) (Double/longBitsToDouble (.longValue (BigInteger. (subs x 3) 16)))
+                    (re-matches #"[-+]?[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" x) (Double/parseDouble x))]
+        (cond (and (= fl "float") (re-matches #"f0x[0-9A-Fa-f]{8}" x)) (BigInteger. (subs x 3) 16)
+              (nil? d) nil
+              (= fl "double") (.mod (biginteger (Double/doubleToRawLongBits d)) (.shiftLeft BigInteger/ONE 64))
+              (Double/isNaN d) (let [d (Double/doubleToRawLongBits d)]
+                                 (biginteger (bit-or (bit-and (unsigned-bit-shift-right d 32) 0x80000000) 0x7f800000 (bit-and (unsigned-bit-shift-right d 29) 0x7fffff))))
+              ;; unchecked (llvm-diff-1223): a float's infinity or a value past a float's range written as a double's hex
+              ;; (0x7FF0000000000000) rounds as LLVM reads it, no exception
+              :else (.mod (biginteger (Float/floatToRawIntBits (unchecked-float d))) (.shiftLeft BigInteger/ONE 32))))
+      ;; a vector literal's lanes, the first at the low bits (llvm-diff-1223: `bitcast (<2 x i32> <i32 1, i32 0> to i64)`)
+      (and (vec-type? t) (seq? v) (= 'vector (first v)))
+      (let [w (literal-width (vec-et t)) lanes (rest v)]
+        (when (and w (= (count lanes) (vec-n t)))
+          (reduce (fn [^BigInteger acc [i [lt x]]] (if-let [^BigInteger b (literal-bits x lt)] (.or acc (.shiftLeft b (int (* (long i) (long w))))) (reduced nil)))
+                  BigInteger/ZERO (map-indexed vector lanes))))
+      (and (seq? v) (= 'bitcast (first v))) (let [[t1 x] (second (split-flags (rest v)))] (literal-bits x t1)))))
+
+(defn- literal-width
+  "The bits of an integer, a float, a double or a vector of them, or nil."
+  [t]
+  (let [nm (when (symbol? t) (name t))]
+    (cond (int-bits t) (int-bits t) (= nm "float") 32 (= nm "double") 64
+          (vec-type? t) (when-let [w (literal-width (vec-et t))] (* (vec-n t) (long w))))))
+
+(defn- literal-bitcast
+  "A bitcast of a literal between a float or a double and the integer of its size as the literal it is, or nil. In a global's
+  initializer it must be one: the statement-expression cast-expr writes is no constant (fault-classes-1223)."
+  [x t1 t2]
+  (let [nm #(when (symbol? %) (name %)) n2 (nm t2)]
+    (if (and (or (vec-type? t1) (vec-type? t2)) (literal-width t1) (= (literal-width t1) (literal-width t2)))
+      ;; llvm-diff-1223: a vector literal's bitcast to an integer or to a vector of integers, as the literal it is
+      (when-let [^BigInteger b (literal-bits x t1)]
+        (cond (int-bits t2) (int-lit b (int-bits t2))
+              (and (vec-type? t2) (int-bits (vec-et t2)))
+              (let [et (vec-et t2) w (long (int-bits et)) m (.subtract (.shiftLeft BigInteger/ONE (int w)) BigInteger/ONE)]
+                (value (apply list 'vector (for [i (range (vec-n t2))] [et (.and (.shiftRight b (int (* (long i) w))) m)])) t2))
+              :else nil))
+    (when (or (and (#{"float" "double"} (nm t1)) (int-bits t2)) (and (#{"float" "double"} n2) (int-bits t1)) (and (= n2 "x86_fp80") (= 80 (int-bits t1))))
+      (when-let [^BigInteger b (literal-bits x t1)]
+        (cond (int-bits t2) (int-lit b (int-bits t2))
+              (= n2 "x86_fp80") (fp-lit (format "f0x%020x" b) t2)
+              (= n2 "double") (fp-lit (str "0x" (.toString b 16)) t2)
+              ;; (a signaling float is left as it was: its bits do not pass a double)
+              (Float/isNaN (Float/intBitsToFloat (.intValue b))) nil
+              :else (fp-lit (format "f0x%08x" b) t2)))))))
+
 (defn const-expr
   "A constant expression's C expression."
   [v t]
@@ -660,8 +766,9 @@
     (cond
       (= h 'getelementptr) (let [[_fl [st base & idxs]] (split-flags (rest v))]
                              (gep-expr st (typed-value base) (take-while vector? idxs)))
-      ('#{trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast} h)
-      (let [[_ [t1 x t2]] (split-flags (rest v))] (cast-expr h t1 (value x t1) t2))
+      ('#{trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr bitcast addrspacecast} h)
+      (let [[_ [t1 x t2]] (split-flags (rest v))]
+        (or (when (= h 'bitcast) (literal-bitcast x t1 t2)) (cast-expr h t1 (value x t1) t2)))
       ('#{add sub mul shl xor and or lshr ashr} h)
       (let [[_ [t1 a b]] (split-flags (rest v))] (binop h t1 (value a t1) (value b t1)))
       (= h 'dso_local_equivalent) (value (second v) t)
@@ -812,10 +919,13 @@
     (case h
       (add sub mul udiv sdiv urem srem shl lshr ashr and or xor fadd fsub fmul fdiv frem fneg) (first args)
       (icmp fcmp) (if (vec-type? (first args)) (list 'vector (vec-n (first args)) 'i1) 'i1)
-      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast) (nth args 2)
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr bitcast addrspacecast) (nth args 2)
       alloca 'ptr
       load (second x)
-      getelementptr 'ptr
+      ;; a vector getelementptr (a vector base or index): a vector of pointers
+      getelementptr (let [[_st [bt] & idxs] args
+                          vt (first (filter vec-type? (cons bt (map first (take-while vector? idxs)))))]
+                      (if vt (list 'vector (vec-n vt) 'ptr) 'ptr))
       phi (first args)
       select (first (nth args 1))
       (call invoke callbr) (let [t (second x)] (if (and (seq? t) (= (first t) 'fn)) (second t) t))
@@ -857,7 +967,9 @@
 (def ^:private math-fns
   {"fabs" "fabs" "sqrt" "sqrt" "floor" "floor" "ceil" "ceil" "trunc" "trunc" "round" "round" "rint" "rint" "nearbyint" "nearbyint"
    "copysign" "copysign" "pow" "pow" "exp" "exp" "exp2" "exp2" "log" "log" "log2" "log2" "log10" "log10" "sin" "sin" "cos" "cos"
-   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "roundeven" "roundeven" "ldexp" "ldexp" "tan" "tan"})
+   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "roundeven" "roundeven" "ldexp" "ldexp" "tan" "tan"
+   ;; LLVM 19's and 20's (llvm-real-1223: Lua's lmathlib at -O0 and -O2): musl's functions, as a C program's call of them takes
+   "acos" "acos" "asin" "asin" "atan" "atan" "atan2" "atan2" "sinh" "sinh" "cosh" "cosh" "tanh" "tanh" "exp10" "exp10"})
 
 (defn- intrinsic*
   "The statements of an intrinsic call (`res`: its result's C variable or nil)."
@@ -888,26 +1000,29 @@
       (and *ci* (:dyn @*fn*) (re-matches #"llvm\.stackrestore.*" nm)) [(list 'cx$dyn_restore '(addr cx$dyn) (a 0))]
       (re-matches #"llvm\.stacksave.*" nm) (set-res '(conv (* void) 0))
       (re-matches #"llvm\.stackrestore.*" nm) []
+      ;; LL6, and llvm-diff-1223 at every width up to 128 by one rule (`overflowing`): the six with.overflow intrinsics, the four
+      ;; saturating adds and subs and the two saturating shifts (LangRef "Arithmetic with Overflow Intrinsics", "Saturation
+      ;; Arithmetic Intrinsics")
       (re-matches #"llvm\.([su])(add|sub|mul)\.with\.overflow\.i[0-9]+" nm)
-      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|mul)\..*" nm)
-            wd (w 0) sgn (= sg "s")
-            v #(if sgn (sval (a %) wd) (uval (a %) wd))
-            outp (if sgn (list 'conv (list '* (stype (container-bits wd))) (list 'addr (list '.-f0 res))) (list 'addr (list '.-f0 res)))]
-        (when-not (#{8 16 32 64 128} wd) (refuse :intrinsic nm))
-        [(list 'set! (list '.-f1 res) (list (symbol (str "__builtin_" op "_overflow")) (v 0) (v 1) outp))])
-      ;; LL6: the saturating add and sub (LangRef "Saturation Arithmetic Intrinsics"): the overflow builtins' result, or the bound the
-      ;; exact result passed (unsigned: the maximum for add, 0 for sub; signed: by the first operand's sign, the only one possible)
-      (re-matches #"llvm\.([su])(add|sub)\.sat\.i[0-9]+" nm)
-      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub)\..*" nm)
-            wd (w 0) sgn (= sg "s") ut (utype wd) st (stype wd)
-            _ (when-not (#{8 16 32 64 128} wd) (refuse :intrinsic nm))
-            umax (list 'conv ut -1)
-            smax (list 'conv st (list '>> umax 1))
-            bound (cond (not sgn) (if (= op "add") umax (list 'conv ut 0))
-                        :else (list '? (list '< (sval (a 0) wd) 0) (list 'conv ut (list '- (list '- smax) 1)) (list 'conv ut smax)))
-            v #(if sgn (sval (a %) wd) (uval (a %) wd))]
-        (set-res (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx {:tag (if sgn st ut)}))]
-                                        (list '? (list (symbol (str "__builtin_" op "_overflow")) (v 0) (v 1) '(addr cx)) bound (list 'conv ut 'cx))))))
+      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|mul)\..*" nm) wd (w 0)
+            _ (when (> wd 128) (refuse :intrinsic nm))
+            [vexp oexp] (overflowing (keyword op) (= sg "s") wd (a 0) (a 1))]
+        [(list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx {:tag (if (= sg "s") (stype (wide-bits wd)) (utype (wide-bits wd)))}))
+                                      (list 'c/var (with-meta 'cx$o {:tag 'int}) oexp)]
+                                (list 'set! (list '.-f0 res) (list 'conv (utype (container-bits wd)) vexp))
+                                (list 'set! (list '.-f1 res) (list 'conv (utype 8) 'cx$o))))])
+      (re-matches #"llvm\.([su])(add|sub|shl)\.sat\.i[0-9]+" nm)
+      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|shl)\..*" nm) wd (w 0) sgn (= sg "s")
+            _ (when (> wd 128) (refuse :intrinsic nm))
+            [vexp oexp init] (overflowing (keyword op) sgn wd (a 0) (a 1))
+            ones (.subtract (.shiftLeft BigInteger/ONE (int wd)) BigInteger/ONE)
+            smax (.subtract (.shiftLeft BigInteger/ONE (int (dec wd))) BigInteger/ONE)
+            smin (.shiftLeft BigInteger/ONE (int (dec wd)))
+            bound (cond (not sgn) (int-lit (if (= op "sub") BigInteger/ZERO ones) wd)
+                        :else (list '? (list '< (sval (a 0) wd) 0) (int-lit smin wd) (int-lit smax wd)))]
+        (set-res (list 'stmt-expr (list 'let [(apply list 'c/var (with-meta 'cx {:tag (if sgn (stype (wide-bits wd)) (utype (wide-bits wd)))}) (when init [init]))
+                                              (list 'c/var (with-meta 'cx$o {:tag 'int}) oexp)]
+                                        (list '? 'cx$o bound (list 'conv (utype (container-bits wd)) vexp))))))
       (re-matches #"llvm\.(smax|smin|umax|umin)\..*" nm)
       (let [op (subs (second (re-matches #"llvm\.([a-z]+)\..*" nm)) 1) sgn (str/starts-with? (subs nm 5) "s") wd (w 0)
             v #(if sgn (sval (a %) wd) (uval (a %) wd))]
@@ -921,6 +1036,9 @@
                 "ctlz" (list '? (list '!= hi 0) (list '__builtin_clzll hi) (list '? (list '!= lo 0) (list '+ 64 (list '__builtin_clzll lo)) 128))
                 "cttz" (list '? (list '!= lo 0) (list '__builtin_ctzll lo) (list '? (list '!= hi 0) (list '+ 64 (list '__builtin_ctzll hi)) 128)))]
         (set-res (list 'conv 'unsigned-__int128 e)))
+      ;; ldexp's scalar (llvm-real-1223): math-fns names it, but its name carries the exponent's type, which their pattern has not
+      (re-matches #"llvm\.ldexp\.(f32|f64|f80)\.i32" nm)
+      (set-res (list (symbol (str "__builtin_ldexp" ({"f32" "f" "f64" "" "f80" "l"} (nth parts 2)))) (a 0) (a 1)))
       (re-matches #"llvm\.frexp\.(f32|f64|f80)\.i32" nm)
       (let [sfx ({"f32" "f" "f64" "" "f80" "l"} (nth parts 2))]
         [(list 'set! (if (= sfx "l") (list '.-v (list '.-f0 res)) (list '.-f0 res)) (list (symbol (str "__builtin_frexp" sfx)) (a 0) (list 'conv '(* int) (list 'addr (list '.-f1 res)))))])
@@ -1136,7 +1254,7 @@
       (and (= h 'fcmp) (vec-type? t))
       (let [[_ a b] args et (vec-et t) ea (value a t) eb (value b t) pr (last fl)]
         (vec (for [i (lanes t)] (list 'set! (lane res i) (fcmp-expr pr et (lane ea i) (lane eb i))))))
-      (and ('#{trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr addrspacecast} h)
+      (and ('#{trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr addrspacecast} h)
            (or (vec-type? t) (vec-type? (nth args 2))))
       (let [[t1 v t2] args e (value v t1)]
         (when-not (and (vec-type? t1) (vec-type? t2)) (refuse :vector h " between " (pr-str t1) " and " (pr-str t2)))
@@ -1190,10 +1308,20 @@
                                (if dvar
                                  (and (<= (count dps) (count args)) (= dps (subvec (vec (map first args)) 0 (count dps))) (= dbv (subvec (vec (map #(param-attr % :byval) args)) 0 (count dbv))))
                                  (and (= dps (second call-sig)) (= dbv (nth call-sig 3)))))))
+            ;; ci-call-types-1223 (built as recommended by main, 2026-12-23, not ruled by the user): a call through a pointer
+            ;; may reach a C function of ci's library, whose int is signed and which reads its parameter as ci holds it (no ABI's
+            ;; width at a C callee's entry, doc/c/SPEC.md §12's limit): an i32 argument is handed sign-extended, as an int. The IR
+            ;; does not say which (x86-64's clang marks no i32 signext): an unsigned C parameter given 2^31 or more through a
+            ;; pointer reads it sign-extended (call-ptr's second row), named in doc/core/SPEC.md §57.1
+            sx (when (and *ci* (not direct))
+                 (let [fixed (if variadic (count (remove #{'&} (nth ty 2))) (count args))]
+                   (set (keep-indexed (fn [i a] (when (and (< i fixed) (= 'i32 (first a)) (not (param-attr a :byval))) i)) args))))
+            arg-exprs (if (seq sx) (vec (map-indexed (fn [i e] (if (sx i) (list 'conv 'int e) e)) arg-exprs)) arg-exprs)
             fexpr (if direct
                     (:c info)
                     (let [fixed (if variadic (count (remove #{'&} (nth ty 2))) (count args))
                           pts (c-params (take fixed args))
+                          pts (if (seq sx) (vec (map-indexed (fn [i p] (if (sx i) 'int p)) pts)) pts)
                           fty (list 'fn (if (empty? pts) (if variadic ['&] ['void]) (if variadic (conj pts '&) pts)) (ctype rt))]
                       (list 'conv (list '* fty) (value callee 'ptr))))
             reserved '#{init lit conv at sizeof alignof generic real imag comma addr aget aset not and or label-addr bit-cast offsetof deref}
@@ -1298,7 +1426,7 @@
       fneg (let [[t a] args] (when-not (float-type? t) (refuse :vector "fneg of " (pr-str t))) (set (list '- (value a t))))
       icmp (let [pr (last fl) [t a b] args] (set (icmp-expr pr t (value a t) (value b t))))
       fcmp (let [pr (last fl) [t a b] args] (set (fcmp-expr pr t (value a t) (value b t))))
-      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast)
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr bitcast addrspacecast)
       (let [[t1 v t2] args
             vec? (fn [t] (and (seq? t) (= 'vector (first t))))]
         ;; elementwise casts are LL5's (llvmi met them in llvm/test's hand-written IR; clang's -O0 IR has none)
@@ -1339,6 +1467,12 @@
                                                     'cx$u))
                              w))
                w (set (mask (list 'deref (list 'conv (list '* ct) (typed-value pv))) w))
+               ;; a vector of lanes that are no power of two in count (<3 x i32>): its store size's bytes only, the struct's padding 0
+               (vector-store-bytes t)
+               (set (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$u {:tag ct0}))]
+                                           (list '__builtin_memset (list 'addr 'cx$u) 0 (first (size-align t)))
+                                           (list '__builtin_memcpy (list 'addr 'cx$u) (typed-value pv) (vector-store-bytes t))
+                                           'cx$u)))
                ;; a bit-packed vector (<N x i1>): its N*k bits read as an integer, element i at bit i*k
                (packed-vector? t) (let [n (packed-bytes t) bt (bits-type (* 8 (long n)))]
                                     (set (bits-value t (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$u {:tag bt}) (list 'conv bt 0))]
@@ -1357,6 +1491,11 @@
                               :else (refuse :atomic "an atomic store of " (pr-str (first v))))
                 ss
                 [(list '__builtin_memcpy (typed-value pv) (list 'addr (list 'compound-lit ct0 (typed-value v))) ss)]
+                ;; a vector of lanes that are no power of two in count: its store size's bytes, not the padded struct's
+                (vector-store-bytes (first v))
+                ;; through a variable: a compound literal of a struct initialized by a struct value is no copy of it in ci
+                [(list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$s {:tag ct0}) (typed-value v))]
+                                        (list '__builtin_memcpy (typed-value pv) (list 'addr 'cx$s) (vector-store-bytes (first v)))))]
                 ;; a bit-packed vector (<N x i1>): its bits written as ceil(N*k/8) bytes (LLVM's layout, element i at bit i*k)
                 (packed-vector? (first v))
                 (let [n (packed-bytes (first v)) bt (bits-type (* 8 (long n)))]
@@ -1387,7 +1526,16 @@
                                           :else b)]
                           (swap! *structs* assoc :va-fields true)
                           (set (list (symbol (str "cx$va_f" k)) b place)))
-                        (set (gep-expr st (typed-value base) is))))
+                        (if-let [vt (first (filter vec-type? (cons (first base) (map first is))))]
+                          ;; a vector getelementptr (clang's -O2 loop vectorizer, Lua's ldebug at amd64-O2; llvm-real-1223): lane by
+                          ;; lane, a vector operand's lane i, a scalar one the same in every lane
+                          (let [bv (value (peek base) (first base))]
+                            (vec (for [i (lanes vt)]
+                                   (list 'set! (lane res i)
+                                         (gep-expr st (if (vec-type? (first base)) (lane bv i) bv)
+                                                   (for [[it iv :as ix] is]
+                                                     (if (vec-type? it) [(vec-et it) {:c (lane (value iv it) i)}] ix)))))))
+                          (set (gep-expr st (typed-value base) is)))))
       phi []
       select (let [[c a b] args]
                (when (and (seq? (first c)) (= (first (first c)) 'vector)) (refuse :vector "select on a vector"))
@@ -1425,6 +1573,8 @@
                       fetch ({:add '__atomic_fetch_add :sub '__atomic_fetch_sub :and '__atomic_fetch_and :or '__atomic_fetch_or
                               :xor '__atomic_fetch_xor :nand '__atomic_fetch_nand} op)]
                   (cond
+                    ;; LLVM 23's fadd, fsub, fmax and fmin on a vector of floats: no atomic of the lowering's, refused by name
+                    (vec-type? vt) (refuse :atomic "atomicrmw " (name op) " of a vector")
                     (and (= op :xchg) (atomic-n? vt)) (set (list '__atomic_exchange_n place val ord))
                     (and (= op :xchg) (atomic-int vt)) (let [it (atomic-int vt)]
                                                          (set (cast-expr 'bitcast it (list '__atomic_exchange_n (atomic-place pv (ctype it) o) (cast-expr 'bitcast vt val it) ord) vt)))
@@ -1508,6 +1658,27 @@
                         (for [x (nnext b) :when (not (str/starts-with? (name (first x)) "dbg_"))]
                           (if (= (first x) '=) (list '= (second x) (strip (nth x 2))) (strip x)))))))
 
+(defn- addressed-fns
+  "ci-call-types-1223: the names of the functions the module defines whose address it takes: every reference but a call's callee
+  (a call through a pointer, a callback given to the library, an alias, an initializer)."
+  [forms]
+  (let [defined (set (for [f forms :when (= 'llvm/define (first f))] (gname-str (second f))))
+        acc (java.util.HashSet.)
+        walk (fn walk [x]
+               (cond
+                 (or (and (symbol? x) (= "g" (namespace x))) (and (seq? x) (= 'g (first x)) (string? (second x))))
+                 (let [s (gname-str x)] (when (defined s) (.add acc s)))
+                 (and (seq? x) ('#{call invoke} (first x))) (do (walk (second x)) (run! walk (drop 3 x)))
+                 (map? x) (run! walk (vals x))
+                 (coll? x) (run! walk x)
+                 :else nil))]
+    (doseq [f forms]
+      (case (first f)
+        llvm/define (run! walk (drop 4 f))
+        llvm/declare nil
+        (walk (drop 2 f))))
+    (set acc)))
+
 (defn- lower-define
   "A define's C function definition."
   [f info]
@@ -1575,7 +1746,17 @@
                (for [[_ ps] (:phis @state) [r t _] ps] (list 'c/var (with-meta (symbol (str r "$p")) {:tag (ctype t)})))
                (when-not (= rt 'void) [(list 'c/var (with-meta 'cx$z {:tag (ctype rt)}) '(init))])
                (when dyn [(list 'c/var (with-meta 'cx$dyn {:tag '(* void)}) '(conv (* void) 0))]))
-        pvec (let [cs (mapv :c params)] (cond-> (if (empty? cs) (if (some #{'&} ps) [] ['void]) cs) (some #{'&} ps) (conj '&)))]
+        pvec (let [cs (mapv :c params)] (cond-> (if (empty? cs) (if (some #{'&} ps) [] ['void]) cs) (some #{'&} ps) (conj '&)))
+        ;; ci-call-types-1223 (built as recommended by main, 2026-12-23, not ruled by the user): a function whose address is taken
+        ;; may be called through a pointer of another declaration (the library's int for the IR's unsigned i32), which ci's call
+        ;; cannot see: it reads its i32 parameters at their width at entry, as the ABI's callee does (ci narrows i8 and i16 itself)
+        body (if (and *ci* (contains? *addressed* (gname-str (second f))))
+               (into (vec (for [[p q] (map vector (remove #{'&} ps) params)
+                                :when (and (= 'i32 (first p)) (not (:byval q)))
+                                :let [s (vary-meta (:c q) (constantly nil))]]
+                            (list 'set! s (list 'bit-and s (int-lit 0xffffffff 32)))))
+                     body)
+               body)]
     (list 'c/defn (:c-decl info) (with-meta pvec {:tag (ctype rt)})
           (apply list 'let (vec decls) body))))
 
@@ -1707,7 +1888,7 @@
                      (and ('#{array vector} h) (integer? (second x))) (swap! aggs conj x)
                      (and ('#{struct packed} h) (seq (rest x)) (not-any? vector? (rest x))) (swap! aggs conj x)
                      (= h 'getelementptr) (let [[_ [st]] (split-flags (rest x))] (swap! strides conj st))
-                     ('#{ptrtoint inttoptr} h) (reset! ptr-mem true)
+                     ('#{ptrtoint ptrtoaddr inttoptr} h) (reset! ptr-mem true)
                      (and (= h 'load) (ptr? (second x))) (reset! ptr-mem true)
                      (and (= h 'store) (vector? (second x)) (ptr? (first (second x)))) (reset! ptr-mem true))))
                (cond (seq? x) (doseq [y x] (walk y))
@@ -1770,10 +1951,28 @@
               (for [[a b] (sort sets)]
                 (apply list 'llvm/alias (symbol "g" a) '(fn) ['ptr (symbol "g" b)] (when (= :weak (bind a)) [:linkage :weak])))))))))
 
+(defn- hex-int
+  "An integer literal in hex as LLVM's lexer takes it (LLLexer: `u0x` and `s0x`): the digits' value v, its width the bits it
+  needs (APInt's active bits), so s0x of any v but 0 is v - 2^width (s0x7F is -1, s0x80 -128, s0x00FF -1); the value is then
+  taken at its type's width, wider digits truncated as llvm-as does (u0x1FF in i8 is -1), by int-lit."
+  [^String s]
+  (let [v (BigInteger. (subs s 3) 16)]
+    (bigint (if (and (.startsWith s "s") (pos? (.signum v))) (.subtract v (.shiftLeft BigInteger/ONE (.bitLength v))) v))))
+
+(defn- hex-ints
+  "The forms with every hex integer literal, which repr/llvm keeps as `(int \"u0x..\")` for its print, as its value (llvm-real-1223)."
+  [x]
+  (cond (and (seq? x) (= 'int (first x)) (string? (second x)) (re-matches #"[us]0x[0-9A-Fa-f]+" (second x))) (hex-int (second x))
+        (seq? x) (with-meta (apply list (map hex-ints x)) (meta x))
+        (vector? x) (with-meta (mapv hex-ints x) (meta x))
+        (map? x) (with-meta (into (empty x) (for [[k v] x] [k (hex-ints v)])) (meta x))
+        :else x))
+
 (defn lower-module
   "The C forms of a module's LLVM forms: [file-form forms]."
   [forms ^String c-name]
-  (let [forms (if *ci* (mapv target-types-out forms) forms)
+  (let [forms (mapv hex-ints forms)
+        forms (if *ci* (mapv target-types-out forms) forms)
         forms (module-asm-symbols forms)
         types (into {} (for [f forms :when (= (first f) 'llvm/type)] [(second f) (nth f 2)]))
         groups (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))
@@ -1781,6 +1980,19 @@
         ;; another data layout: refused, but for ci a module that observes nothing the two layouts lay out otherwise (small-tails)
         _ (when (and dl (not= dl expected-layout) (not (and *ci* (layout-neutral? forms types dl))))
             (refuse :datalayout "the data layout " dl))
+        ;; another target's va_list (llvm-real-1223, main's recommendation, not ruled by the user): ci's va_start writes x86-64's
+        ;; 24 bytes (gp_offset 48, fp_offset 176, the overflow area, the save area; above), which no type shows, so a module of another
+        ;; triple that starts, copies or reads a va_list, or names its va_list type (AAPCS64's %struct.__va_list, whose code reads
+        ;; the stack pointer at 0, gr_offs at 24, vr_offs at 28, inline), would read bytes nobody wrote: refused by name
+        _ (when *ci*
+            (let [tr (some #(when (= (first %) 'llvm/triple) (second %)) forms)]
+              (when (and tr (not (re-matches #"x86_64-.*" tr)))
+                (when-let [why (or (some #(when (and (= 'llvm/declare (first %)) (re-matches #"llvm\.va_(start|copy).*" (gname-str (second %))))
+                                            (gname-str (second %)))
+                                         forms)
+                                   (some #(when (and (seq? %) (= 'va_arg (first %))) "the va_arg instruction") (tree-seq coll? seq forms))
+                                   (some #(when (and (= 'llvm/type (first %)) (= "%struct.__va_list" (str (second %)))) "its va_list type") forms))]
+                  (refuse :target "a va_list of " tr " (" why "): ci's is x86-64's")))))
         special #{"llvm.global_ctors" "llvm.global_dtors" "llvm.used" "llvm.compiler.used" "llvm.global.annotations"}
         globals (into {} (for [f forms
                                :when (#{'llvm/global 'llvm/declare 'llvm/define 'llvm/alias} (first f))
@@ -1795,6 +2007,7 @@
 
     (when (some #(= (first %) 'llvm/module-asm) forms) (refuse :inline-asm "module asm"))
     (binding [*types* types *attr-groups* groups *blockaddrs* (atom {}) *structs* (atom {:tags {} :defs [] :n 0})
+              *addressed* (when *ci* (addressed-fns forms))
               *globals* (into globals (for [[s info] globals :when (= (first (:form info)) 'llvm/alias)]
                                         (let [[_ _ t [_ target]] (:form info)
                                               tg (when (or (symbol? target) (and (seq? target) (= (first target) 'g))) (get globals (gname-str target)))]

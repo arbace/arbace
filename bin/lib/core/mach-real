@@ -2,28 +2,43 @@
 # Whole real programs as machine code (doc/core/SPEC.md §47.11; CRS23 mach-real-arm64): an executable that arbace.kernel.asm.real built
 # (a compiler's assembler text at its pin, assembled and linked here with musl's libc.a) run on this processor and its unit on the evaluator,
 # case by case, with the same arguments, standard input and files; stdout, stderr, the status and the files left are compared.
-# Usage: bin/core-kernel asm-flat-real EXE UNIT CASES DATA [--native IMAGE] [--timeout SECONDS] [--only NAME,...]
-#          EXE the executable, UNIT its lowered unit (arbace.kernel.asm.real lower), CASES lines NAME<tab>STDIN<tab>ARG..., STDIN a file
-#          of the directory DATA or -, nothing; each case runs in a copy of DATA of its own, argv[0] a.out on both sides
+# Usage: bin/core-kernel asm-flat-real EXE UNIT CASES DATA [--native IMAGE] [--timeout SECONDS] [--only NAME,...] [--expect DIR] [--under CMD]
+#          EXE the executable, UNIT its lowered unit (arbace.kernel.asm.real lower, which names EXE by its sha256: another's is refused),
+#          CASES lines NAME<tab>STDIN<tab>ARG... ('' an empty ARG), STDIN a file of the directory DATA or -, nothing; each case
+#          runs in a copy of DATA of its own, argv[0] a.out on both sides
 #          --native IMAGE: the evaluator runs the native emitter's image of the unit (tools/flatrun --native)
 #          --timeout: each run's limit, 600 seconds by default (a long run ends by it, a row of its own)
-# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/mach-real): rows.tsv (VERDICT NAME CPU-MS FLAT-MS COMPARED DETAIL, COMPARED the reference's bytes); exit 1 when a row is not equal.
-#   A row: equal, differs, faults (flatrun's own fault), timeout, or harness (the processor's side ended by timeout, coreutils or its own bash (named mach-real):
-#   no reference). The processor runs the program as a.out, as flatrun names it (the case progname of lua.cases prints it).
+#          --expect DIR: the processor's side is not run but taken from DIR, an earlier run's work directory (NAME/cpu/{status,out,err,files,
+#            inputs}), where this host has no such processor (CRS23 mach-real-amd64: the arm64 processor's run of the same C program); a case
+#            whose inputs (arguments, standard input, DATA's files) are not the expected run's, or are not recorded there, is the row
+#            inputs, never compared. EXE is then not run, but its sha256 is among the inputs: the one UNIT was lowered from
+#          --under CMD: this host has no such processor: EXE runs under CMD (a command line, split at spaces; riscv64's "bin/rv64i run"), an
+#            emulator, whose own words on stderr (a line `CMD's name: ...`) are the row harness as the processor's side's are
+# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/mach-real): rows.tsv (VERDICT NAME CPU-MS FLAT-MS COMPARED DETAIL, COMPARED the reference's bytes: status, stdout, stderr, files); exit 1 when a row is not equal.
+#   With --native, a case equal only with its floor (native-floor-1223, SPEC §58) held to test/core/native-floor.edn's "mach-real UNIT CASE"
+#   (the row floor when not; the line beside an equal row), and the unit's images of an emptied template set and of one without bin
+#   must raise it, each by its own rise, on the first case equal natively (none: said, skipped); a case not equal has no floor, its row
+#   says so. A first record is written by renew as it comes (SPEC §58.1, §58.4): main's first run, read before it is recorded.
+#   A row: equal, differs, floor, faults (flatrun's own fault), timeout, inputs (--expect's reference made from other inputs), or harness (the
+#   processor's side ended by timeout, coreutils or its own bash (named mach-real), or a reference missing or empty: no reference).
+#   The processor runs the program as a.out, as flatrun names it (the case progname of lua.cases prints it).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/core/native-floor" || exit 1
 cd "$root" || exit 1
 ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
-[ $# -ge 4 ] || { echo "core-kernel asm-flat-real: EXE UNIT CASES DATA [--native IMAGE] [--timeout S] [--only NAME,...]" >&2; exit 2; }
-exe=$(realpath "$1") unit=$(realpath "$2") cases=$(realpath "$3") data=$(realpath "$4"); shift 4
-native='' limit=600 only=''
+[ $# -ge 4 ] || { echo "core-kernel asm-flat-real: EXE UNIT CASES DATA [--native IMAGE] [--timeout S] [--only NAME,...] [--expect DIR] [--under CMD]" >&2; exit 2; }
+exe=$1 unit=$(realpath "$2") cases=$(realpath "$3") data=$(realpath "$4"); shift 4
+native='' limit=600 only='' expect='' under=() by=
 while [ $# -gt 0 ]; do
   case $1 in
     --native) native=$(realpath "$2"); shift 2 ;;
     --timeout) limit=$2; shift 2 ;;
     --only) only=,$2,; shift 2 ;;
+    --under) read -r -a under <<< "$2"; under[0]=$(realpath "${under[0]}"); by=$(basename "${under[0]}"); shift 2 ;;
+    --expect) expect=$(realpath "$2"); shift 2 ;;
     *) echo "core-kernel asm-flat-real: no option $1" >&2; exit 2 ;;
   esac
 done
@@ -31,20 +46,51 @@ w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/mach-real}
 case $w in *..*) w= ;; "$root"/.tmp/?*) ;; *) w= ;; esac
 [ -n "$w" ] || { echo "core-kernel asm-flat-real: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
 flat=$root/.tmp/core-flat/flatrun
-[ -x "$flat" ] || { echo "core-kernel asm-flat-real: no evaluator at $flat (bin/lib/core/flat-build --ensure)" >&2; exit 2; }
+if [ -n "$expect" ]; then
+  [ -d "$expect" ] || { echo "core-kernel asm-flat-real: no expected run at $expect" >&2; exit 2; }
+  case $expect/ in "$w"/*) echo "core-kernel asm-flat-real: the expected run $expect is inside the work directory, which this run clears" >&2; exit 2 ;; esac
+fi
+# the work directory cleared first: a run refused below leaves no earlier run's rows
 rm -rf "${w:?}"; mkdir -p "$w"
+# the executable: run on the processor, or with --expect the one the expected run ran, by its sha256 among the inputs (main, 12-23: a
+# lowering of one executable is never judged against a processor run of another)
+[ -f "$exe" ] || { echo "core-kernel asm-flat-real: no executable at $exe" >&2; exit 2; }
+[ -n "$expect" ] || [ -x "$exe" ] || { echo "core-kernel asm-flat-real: $exe is not executable" >&2; exit 2; }
+exe=$(realpath "$exe") exe_sum=$(sha256sum < "$exe" | cut -d' ' -f1)
+# the unit: the one lowered from this executable, by the sha256 its header's :source names (arbace.kernel.asm.real lower); a unit that
+# names none or another is refused before any case runs
+[ -f "$unit" ] || { echo "core-kernel asm-flat-real: no unit at $unit" >&2; exit 2; }
+# sum-of UNIT: the executable's sha256 the unit's header names, or nothing: the header as the evaluator reads it, the first form, which must
+# be the file's first line and the one lower writes, :sha256 last of :source's keys and nothing else on the line (no comment before it or after)
+sum-of() { head -c 4096 "$1" | head -1 | sed -n -E 's/^\(core\/unit \{:next-id [0-9]+ :source \{:crop :c :nodes "[^"\\]*" :sha256 "([0-9a-f]{64})"\}\}\)$/\1/p'; }
+unit_sum=$(sum-of "$unit")
+[ -n "$unit_sum" ] || { echo "core-kernel asm-flat-real: the unit $unit names no executable by its sha256 (lower it again)" >&2; exit 2; }
+[ "$unit_sum" = "$exe_sum" ] || { echo "core-kernel asm-flat-real: the unit $unit was lowered from the executable $unit_sum, not $exe ($exe_sum)" >&2; exit 2; }
+[ -x "$flat" ] || { echo "core-kernel asm-flat-real: no evaluator at $flat (bin/lib/core/flat-build --ensure)" >&2; exit 2; }
 ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
-# run SIDE NAME STDIN ARGS...: the case on one side, in its own copy of DATA; SIDE.status, .out, .err, .ms, .files (each file's sha256)
+# inputs STDIN ARGS...: what a case's run takes, as lines: the executable's sha256, each argument, the standard input's sha256 (or -), each of DATA's files' sha256
+inputs() {
+  local in=$1; shift
+  printf 'exe\t%s\n' "$exe_sum"
+  # each argument a line, none when there is none (an empty one is a line with nothing after the tab)
+  [ $# = 0 ] || printf 'arg\t%s\n' "$@"
+  if [ "$in" = - ]; then printf 'stdin\t-\n'; else printf 'stdin\t%s\n' "$(sha256sum < "$data/$in" | cut -d' ' -f1)"; fi
+  (cd "$data" && find . -type f | sort | xargs -r sha256sum) | sed 's/^/data\t/'
+}
+# run SIDE NAME STDIN ARGS...: the case on one side, in its own copy of DATA; SIDE.status, .out, .err, .ms, .files (each file's sha256), .inputs
 run() {
   local side=$1 name=$2 in=$3; shift 3
   local d=$w/$name/$side; mkdir -p "$d"; cp -r "$data"/. "$d/run"
   local src=/dev/null; [ "$in" = - ] || src=$data/$in
+  inputs "$in" "$@" > "$d/inputs"
   local t0; t0=$(date +%s%N)
-  if [ "$side" = cpu ]; then
+  if [ "$side" = cpu ] && [ -n "$by" ]; then
+    (cd "$d/run" && exec timeout "$limit" bash -c '[ -x "$1" ] || { echo "mach-real: no program $1" >&2; exit 127; }; exec "${@:2}"' mach-real "$exe" "${under[@]}" "$exe" "$@") < "$src" > "$d/out" 2> "$d/err"
+  elif [ "$side" = cpu ]; then
     # the program named a.out, as flatrun names it; timeout keeps its own name (Alpine's is coreutils' multi-call binary, which goes by it)
     (cd "$d/run" && exec timeout "$limit" bash -c 'exec -a a.out "$1" "${@:2}"' mach-real "$exe" "$@") < "$src" > "$d/out" 2> "$d/err"
   elif [ -n "$native" ]; then
-    (cd "$d/run" && exec timeout "$limit" "$flat" --native "$native" "$unit" "$@") < "$src" > "$d/out" 2> "$d/err"
+    (cd "$d/run" && exec timeout "$limit" "$flat" --native "$native" --native-report "$d/report" "$unit" "$@") < "$src" > "$d/out" 2> "$d/err"
   else
     (cd "$d/run" && exec timeout "$limit" "$flat" "$unit" "$@") < "$src" > "$d/out" 2> "$d/err"
   fi
@@ -52,12 +98,20 @@ run() {
   (cd "$d/run" && find . -type f | sort | xargs -r sha256sum) > "$d/files"
 }
 # judge C E: the verdict of the processor's side C against the evaluator's E, in v, why and compared (the reference's bytes compared: its
-# stdout, stderr and the list of the files left; none compared is the harness's fault, never equal: main's harness rule 5)
+# status, stdout, stderr and the list of the files left (a case that prints nothing still has its status compared); none compared is the harness's fault, never equal: main's harness rule 5). With --expect,
+# C is the expected run's, and a reference made from other inputs than E's is never compared.
 judge() {
   local c=$1 e=$2
-  v=equal why='' compared=$(( $(wc -c < "$c/out") + $(wc -c < "$c/err") + $(wc -c < "$c/files") ))
+  v=equal why='' compared=0
+  if [ ! -f "$c/status" ] || [ ! -f "$c/out" ] || [ ! -f "$c/err" ] || [ ! -f "$c/files" ]; then
+    v=harness why="no reference: $c lacks one of status, out, err, files"; return
+  fi
+  compared=$(( $(wc -c < "$c/status") + $(wc -c < "$c/out") + $(wc -c < "$c/err") + $(wc -c < "$c/files") ))
   # the harness's own words on the processor's side: no reference, whatever flat did
-  if grep -q '^\(timeout\|coreutils\|bash\|mach-real\)\( \|:\)' "$c/err"; then v=harness why="the processor's run: $(head -1 "$c/err" | cut -c1-200)"
+  if grep -q '^\(timeout\|coreutils\|bash\|mach-real'"${by:+\\|$by}"'\)\( \|:\)' "$c/err"; then v=harness why="the processor's run: $(head -1 "$c/err" | cut -c1-200)"
+  elif [ -n "$expect" ] && [ ! -f "$c/inputs" ]; then v=inputs why="the expected run records no inputs: not compared"
+  elif [ -n "$expect" ] && ! cmp -s <(sed '1s/\tfrom-pack-sums$//' "$c/inputs") "$e/inputs"; then
+    v=inputs why="the expected run's inputs are not this case's, not compared: $(diff <(sed '1s/\tfrom-pack-sums$//' "$c/inputs") "$e/inputs" | grep -m1 '^[<>]' | cut -c1-120)"
   elif [ "$compared" = 0 ]; then v=harness why="nothing of the reference compared"
   elif [ "$(cat "$e/status")" = 124 ]; then v=timeout why="the evaluator's run passed $limit s"
   elif grep -q '^flatrun: ' "$e/err"; then v=faults why=$(grep -m1 '^flatrun: ' "$e/err" | cut -c1-200)
@@ -66,30 +120,103 @@ judge() {
   elif ! cmp -s "$c/err" "$e/err"; then v=differs why="stderr: $(cmp "$c/err" "$e/err" 2>&1 | head -1)"
   elif ! cmp -s "$c/files" "$e/files"; then v=differs why="the files left: $(diff "$c/files" "$e/files" | grep -m1 '^[<>]')"
   fi
+  # a reference counts as compared only where the comparison happened: equal or differs
+  [ $v = equal ] || [ $v = differs ] || compared=0
+  # an expected run whose executable's sum was backfilled from its verified pack's SHA256SUMS (main ran `sha256sum -c` first), not
+  # recorded by the run itself: matched on the sum, and the row says so
+  if [ -n "$expect" ] && [ -f "$c/inputs" ] && head -1 "$c/inputs" | grep -q "$(printf '\t')from-pack-sums\$"; then why="${why:+$why; }the executable's sum from the pack's sums"; fi
 }
-bad=0 n=0 first=''
+bad=0 n=0 first='' compared_case='' equal_case='' ran=,
 while IFS=$'\t' read -r -a f; do
   [ ${#f[@]} -ge 2 ] || continue
   case ${f[0]} in \#*) continue ;; esac
-  name=${f[0]} in=${f[1]} args=("${f[@]:2}")
+  # '' an empty argument (read -a folds empty fields)
+  name=${f[0]} in=${f[1]} args=("${f[@]:2}"); for i in "${!args[@]}"; do [ "${args[$i]}" != "''" ] || args[$i]=; done
   [ -z "$only" ] || [[ $only == *",$name,"* ]] || continue
-  run cpu "$name" "$in" "${args[@]}"; run flat "$name" "$in" "${args[@]}"
+  ran+="$name,"
+  if [ -n "$expect" ]; then
+    # the processor's side an earlier run's (judge checks that its inputs are this case's)
+    mkdir -p "$w/$name"; [ ! -d "$expect/$name/cpu" ] || cp -r "$expect/$name/cpu" "$w/$name/cpu"
+  else
+    run cpu "$name" "$in" "${args[@]}"
+  fi
+  run flat "$name" "$in" "${args[@]}"
   c=$w/$name/cpu e=$w/$name/flat
   judge "$c" "$e"
+  # natively, equal only with its floor (native-floor-1223, SPEC §58): what the case left to the evaluator held to the record's
+  # "mach-real UNIT CASE" (UNIT the unit's file name), the row floor when it is not
+  if [ -n "$native" ] && [ $v != equal ]; then why="$why; no floor (the case not equal: a floor is held on an equal case alone)"
+  elif [ -n "$native" ]; then
+    if fl=$(nf_judge "mach-real ${unit##*/} $name" "$e/report" held "$w/native-floor.observed"); then why=$fl; else v=floor why="the floor: $fl"; fi
+  fi
   [ $v = equal ] || bad=1; n=$((n + 1)); [ -n "$first" ] || first=$name
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$v" "$name" "$(cat "$c/ms")" "$(cat "$e/ms")" "$compared" "$why" | tee -a "$w/rows.tsv"
+  [ $v != equal ] || [ -n "$equal_case" ] || equal_case=$name
+  case $v in equal|differs) [ -n "$compared_case" ] || compared_case=$name ;; esac
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$v" "$name" "$(cat "$c/ms" 2>/dev/null || echo -)" "$(cat "$e/ms")" "$compared" "$why" | tee -a "$w/rows.tsv"
 done < "$cases"
-echo "core-kernel asm-flat-real: $n cases, $(grep -c '^equal' "$w/rows.tsv" 2>/dev/null || true) equal, $(awk -F'\t' '{s += $5} END {print s + 0}' "$w/rows.tsv" 2>/dev/null) bytes of the reference compared"
+total=$(awk -F'\t' '{s += $5} END {print s + 0}' "$w/rows.tsv" 2>/dev/null || echo 0)
+echo "core-kernel asm-flat-real: $n cases, $(grep -c '^equal' "$w/rows.tsv" 2>/dev/null || true) equal, $total bytes of the reference compared${expect:+ (from $expect)}${by:+, the reference $by, no processor}"
 [ "$n" -gt 0 ] || bad=1
-# the reference's own controls, on the first case (main's harness rule 5): its stdout with a line more, and the program missing on the
-# processor's side, must each fail the judge by name
+# every name --only gives is a case of CASES, else it fails by that name (judges-named-1223: the loop dropped a name of no case unsaid,
+# and a run of one case and a misspelt one passed on the one)
+if [ -n "$only" ]; then
+  IFS=, read -r -a asked <<< "${only#,}"
+  for a in "${asked[@]}"; do [ -z "$a" ] || [[ $ran == *",$a,"* ]] || { echo "   FAIL $a: --only names it, and $cases has no case of that name"; bad=1; }; done
+fi
+# a run that compared no reference judged nothing, whatever its rows say
+if [ "${total:-0}" = 0 ]; then echo "core-kernel asm-flat-real: no reference compared" >&2; bad=1; fi
+# the reference's own controls (main's harness rule 5): its stdout with a line more, on the first case that reached the comparison (a case
+# whose evaluator faults or times out compares nothing); the program missing on the processor's side, and with --expect the expected run
+# missing, on the first case: each must fail the judge by name
 if [ -n "$first" ]; then
   cw=$w/.controls; rm -rf "$cw"; mkdir -p "$cw"
-  cp -r "$w/$first/cpu" "$cw/longer"; echo "a line the program never printed" >> "$cw/longer/out"
-  judge "$cw/longer" "$w/$first/flat"
-  if [ $v = differs ]; then echo "   ok   control: the reference with a line more: $v ($why)"; else echo "   FAIL control: the reference with a line more: $v"; bad=1; fi
+  if [ -n "$compared_case" ]; then
+    cp -r "$w/$compared_case/cpu" "$cw/longer"; echo "a line the program never printed" >> "$cw/longer/out"
+    judge "$cw/longer" "$w/$compared_case/flat"
+    if [ $v = differs ]; then echo "   ok   control: the reference with a line more ($compared_case): $v ($why)"; else echo "   FAIL control: the reference with a line more ($compared_case): $v"; bad=1; fi
+  else
+    echo "   control skipped: no case reached the comparison (the reference with a line more)"
+  fi
+  # the floor's controls (native-floor-1223): the unit's image of an emptied template set and of one without bin, run on the first
+  # case equal natively (its floor held), each to raise it by its own rise; none equal: said, skipped (a300's NF5)
+  # (the evaluator runs what the image leaves)
+  if [ -n "$native" ] && [ -z "$equal_case" ]; then echo "   control skipped: no case equal natively (the floor's controls)"
+  elif [ -n "$native" ]; then
+    . "$root/bin/lib/tools.bash"
+    for x in "empty $(nf_all_kinds)" "without-bin bin"; do
+      k=${x%% *}; mkdir -p "$cw/$k"
+      if arbace_tool -m arbace.kernel.native emit "$unit" "$cw/$k/unit.img" --isa "$(nf_isa)" --without "${x#* }" > "$cw/$k/emit.log" 2>&1 < /dev/null; then
+        args=$(awk -F'\t' -v n="$equal_case" '$1 == n' "$cases"); IFS=$'\t' read -r -a f <<< "$args"; for i in "${!f[@]}"; do [ "${f[$i]}" != "''" ] || f[$i]=; done
+        native=$cw/$k/unit.img w=$cw/$k run flat "$equal_case" "${f[1]}" "${f[@]:2}"
+        if fl=$(nf_judge "mach-real ${unit##*/} $equal_case" "$cw/$k/$equal_case/flat/report" "$([ $k = empty ] && echo rose:empty || echo rose:without:num.int)" "$cw/native-floor.observed.controls"); then
+          echo "   ok   control: the floor of the image $k ($equal_case): $fl"
+        else echo "   FAIL control: the floor of the image $k ($equal_case): $fl"; bad=1; fi
+      else echo "   FAIL control: no image $k: $(tail -1 "$cw/$k/emit.log")"; bad=1; fi
+      rm -f "$cw/$k/unit.img"
+    done
+  fi
   exe=$cw/no-such-program w=$cw run cpu missing -
   judge "$cw/missing/cpu" "$w/$first/flat"
   if [ $v = harness ]; then echo "   ok   control: the program missing on the processor's side: $v ($why)"; else echo "   FAIL control: the program missing on the processor's side: $v"; bad=1; fi
+  if [ -n "$expect" ]; then
+    judge "$cw/no-expected-run" "$w/$first/flat"
+    if [ $v = harness ]; then echo "   ok   control: the expected run missing: $v ($why)"; else echo "   FAIL control: the expected run missing: $v"; bad=1; fi
+  fi
 fi
+# the unit's own controls (a51b's F1 on mach-unit-sha-1223): the header as lower writes it is held to EXE, and one that names EXE's sum
+# otherwise than the evaluator reads it, or another sum, is refused: (a) a comment naming it before a header naming another, (b) a header
+# naming none and a comment after it, (c) a key other than :source's holding it, (d) a word ending in :sha256, (e) another sum
+hw=$w/.headers; rm -rf "$hw"; mkdir -p "$hw"
+other=$(printf '%s' "$exe_sum" | tr '0-9a-f' '1-9a-f0')
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" :sha256 "%s"}})\n' "$exe_sum" > "$hw/own"
+printf ';; :sha256 "%s"\n(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" :sha256 "%s"}})\n' "$exe_sum" "$other" > "$hw/a"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out"}}) ;; :sha256 "%s"\n' "$exe_sum" > "$hw/b"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out"} :old {:sha256 "%s"}})\n' "$exe_sum" > "$hw/c"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" w:sha256 "%s"}})\n' "$exe_sum" > "$hw/d"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" :sha256 "%s"}})\n' "$other" > "$hw/e"
+if [ "$(sum-of "$hw/own")" = "$exe_sum" ]; then echo "   ok   control: the header as lower writes it, held to EXE"; else echo "   FAIL control: the header as lower writes it refused"; bad=1; fi
+for k in a b c d e; do
+  if [ "$(sum-of "$hw/$k")" = "$exe_sum" ]; then echo "   FAIL control: a header that does not name EXE as the evaluator reads it ($k) taken for EXE's"; bad=1
+  else echo "   ok   control: a header that does not name EXE as the evaluator reads it ($k) refused"; fi
+done
 exit $bad

@@ -86,6 +86,7 @@
    "lost-copy" "an inlined operation is not said to be a copy of the callee's (the same)"
    "loop-inline" "a call inside a loop inlined in a unit that reaches __clone: a spin loses its switch point (SPEC §34.14)"
    "loop-other-call" "a call inside a loop inlined when the loop keeps another call, which a spin's turns may not take"
+   "label-inline" "a call in a function with a label (a loop of gotos) inlined in a unit that reaches __clone: rule (ii)'s labeled arm dropped"
    "clone-unreached" "a unit taken to start no thread whatever it reaches: __clone left out of the reach"
    "noop" "every pass hands its unit back as it came: a pass that does nothing (passes-diff's acts, SPEC §34.14)"})
 
@@ -125,7 +126,7 @@
     (zipmap '[+ - * bit-and bit-or bit-xor bit-not << >> == != < <= > >= and or not conv static addr len .-VArgs
               ci/B ci/Bool math/Float64frombits crt/F32ToF64 crt/F64ToF32 crt/F16ToF64 crt/F64ToF16 crt/WFromInt64 crt/WFromUint64]
             (repeat #{}))
-    (zipmap '[crt/FAdd crt/FSub crt/FMul crt/FDiv ci/F2IConv] (repeat #{:fenv}))
+    (zipmap '[crt/FAdd crt/FSub crt/FMul crt/FDiv crt/FConv32 crt/FConv16 ci/F2IConv] (repeat #{:fenv}))
     (zipmap '[ci/SDiv ci/SRem ci/UDiv ci/URem] (repeat #{:trap}))
     (zipmap '[.Load8 .Load16 .Load32 .Load64 .LoadF32 .LoadF64 .LoadWide .LoadWideBits ci/Load ci/BitLoad] (repeat #{:rd-mem :trap}))
     (zipmap '[.Store8 .Store16 .Store32 .Store64 .StoreF32 .StoreF64 .StoreWide .Fill] (repeat #{:wr-mem :trap}))
@@ -203,7 +204,9 @@
   (cond
     (and (mutant? "atomic-weak") (re-find #"^flat\.(atomic-|fence)" (str (:name t)))) (if (= 'flat.fence (:name t)) #{} #{:rd-mem})
     (body? t)
-    (let [fs (second (resolved row (dissoc attrs :volatile)))]
+    ;; a float's comparison raises FE_INVALID in an executable (of a quiet NaN < <= > >=, of a signaling one each); its body's heads
+    ;; are an integer's too
+    (let [fs (cond-> (second (resolved row (dissoc attrs :volatile))) ('#{fcmp ftest} (first row)) (conj :fenv))]
       (cond (not (:volatile attrs)) fs
             (mutant? "volatile-merge") fs
             ;; no fault: what keeps a plain access whose value is unused, or two in their order, would hide the mutant
@@ -570,6 +573,8 @@
                     crt/F64ToF32 (let [[_ a] (ev (first xs) env) a (double a)]
                                    (if (== a a) ['float32 (double (unchecked-float a))] (fail)))
                     crt/F32ToF64 (let [[_ a] (ev (first xs) env)] ['float64 a])
+                    crt/FConv32 (let [[_ a] (ev (first xs) env) a (double a)]
+                                  (if (== a a) ['float64 (double (unchecked-float a))] (fail)))
                     (fail)))
                 :else (fail)))]
       (try (ev body {})
@@ -1308,7 +1313,8 @@
               ;; a call's {:roots :value}, or nil when it stays
               (let [as (:attrs t) p (if (contains? as :args) {:refused "marked arguments"} (plan (lng (:fn as))))
                     params (:params (:attrs p)) cls (map (fn [[_ _ f]] (if f :f :i)) params)
-                    why (cond (and threaded (or *in-loop* (labeled cmd)) (not (mutant? "loop-inline"))
+                    why (cond (and threaded (or *in-loop* (and (labeled cmd) (not (mutant? "label-inline"))))
+                                   (not (mutant? "loop-inline"))
                                    (not (and (mutant? "loop-other-call") (not (labeled cmd)) (> (long (or *in-loop* 0)) 1))))
                               "a call in a loop of a unit that starts threads"
                               (:refused p) (:refused p)

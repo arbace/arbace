@@ -542,6 +542,9 @@ class Gen:
         else:
             self.p("%s s%s(%s);" % (c.name, n, self.ix(1)))
             self.p("%s *%s = &s%s;" % (b.name, n, n))
+            if self.pc(50):  # (one object's addresses as a base's and its own, either way round)
+                z = self.ch([u for u in c.ups()] or [c])
+                self.p("{ const %s *z = &s%s; t(12, (z == &s%s) + (&s%s == z) * 2 + (&s%s == %s) * 4 + (%s == &s%s) * 8 + ((z ? &s%s : nullptr) == z) * 16); }" % (z.name, n, n, n, n, n, n, n, n))
         for _ in range(self.ri(1, 4)):
             k = self.ri(0, 6)
             fs = sorted(b.allvirts())
@@ -1045,7 +1048,7 @@ class Gen:
         self.close("};")
         # each call where it is well-formed, by a generic lambda: an ambiguous one tells -1
         self.p("static int fp(int q) { return q; }")
-        self.open("template <class I, class O> static void calls(I i) {")
+        self.open("template <class I, class O, class V_ = void, class E_ = double> static void calls(I i) {")
         self.p("const I ci = 9; const I arr[3] = {1, 2, 3};")
         self.p("[[maybe_unused]] constexpr decltype(nullptr) NULL0 = nullptr;")
         self.p("using A_ = decltype((void)i, %s()); using B_ = decltype((void)i, %s()); using C_ = decltype((void)i, %s(%s()));" % (A, B, C, A))
@@ -1053,6 +1056,16 @@ class Gen:
         for n in sets:
             for x in self.r.sample(args, self.ri(6, 14)):
                 self.p("if constexpr (requires { O::%s(%s); }) t(110, O::%s(%s)); else t(111, 0);" % (n, x, n, x))
+        if self.pc(40):  # (which built-in operations of pointers are well-formed)
+            self.p("[[maybe_unused]] I k = i, *ip = &i, **ipp = &ip, *const *ipc = ipp; [[maybe_unused]] const I *cip = ip, *const *cpp = ipp; [[maybe_unused]] V_ *vp = ip; [[maybe_unused]] const V_ *cvp = ip;")
+            self.p("[[maybe_unused]] A_ *ap = &b; [[maybe_unused]] B_ *bp = &b; [[maybe_unused]] C_ *cp = &cc; [[maybe_unused]] I A_::*ma = &A_::x; [[maybe_unused]] I B_::*mb = &B_::y; [[maybe_unused]] I B_::*mz = ma; [[maybe_unused]] E_ d = 1;")
+            ps = ["ip", "cip", "vp", "cvp", "ap", "bp", "cp", "ma", "mb", "ipp", "ipc", "cpp", "k", "d", "&a", "&b", "arr", "nullptr"]
+            for _ in range(self.ri(8, 20)):
+                x, y, z = self.ch(ps), self.ch(ps), self.ch(ps[:-4])
+                e = self.ch(["%s = %s" % (z, y), "%s == %s" % (x, y), "%s - %s" % (x, y), "%s < %s" % (x, y), "k ? %s : %s" % (x, y), "%s->*%s" % (x, y), "a.*%s" % y,
+                             "static_cast<decltype(%s)>(%s)" % (z, y), "(decltype(%s))%s" % (z, y), "reinterpret_cast<decltype(%s)>(%s)" % (z, y), "const_cast<decltype(%s)>(%s)" % (z, y), "%s += k" % z, "*%s" % self.ch(ps[:7]), "%s[k]" % self.ch(ps[:7])])
+                self.p("t(114, requires { %s; });" % e)
+            self.p("t(115, (ap == bp) + (bp == ap) * 2 + (ma == mz) * 4 + (mz == ma) * 8);")
         self.close()
         s = self.fresh("S")
         self.open("struct %s {" % s)

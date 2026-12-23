@@ -205,7 +205,11 @@
     (map (fn [[_ k v]] [k v]) (sort-by first (map (fn [[k v]] [(k/pr-data k) k v]) x)))
     (map second (sort-by first (map (fn [m] [(k/pr-data m) m]) x)))))
 
+;; A name with no spelling in a unit's text (k/name-problem: one of a lone surrogate, or of U+FFFD) is refused both ways, by the
+;; printer's words, so that .aeb carries no name the text cannot (bound-diff-2-1223: .aeb carried s and a lone surrogate, which
+;; the printer refuses, and gave it back).
 (defn- emit-name! [e t ^long tag x]
+  (when-let [why (k/name-problem x)] (throw (ex-info (str "enc: " why ": " (pr-str x)) {:name x})))
   (emit-byte! e tag)
   (emit-varint! e (if-let [n (namespace x)] (inc (text-index! t n)) 0))
   (emit-varint! e (text-index! t (name x))))
@@ -267,8 +271,8 @@
           (aset pos 0 (+ p n))
           (bigint (java.math.BigInteger. (java.util.Arrays/copyOfRange b (int p) (int (+ p n))))))
       5 (text-at texts (read-varint! b pos end) at)
-      6 (let [[n s] (nm)] (symbol n s))
-      7 (let [[n s] (nm)] (keyword n s))
+      6 (let [[n s] (nm) x (symbol n s)] (when-let [why (k/name-problem x)] (fail! (str why ": " (pr-str x)) at)) x)
+      7 (let [[n s] (nm) x (keyword n s)] (when-let [why (k/name-problem x)] (fail! (str why ": " (pr-str x)) at)) x)
       8 (let [n (count! b pos end) v (loop [i 0 acc (transient [])] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-value! b pos end texts)))))]
           (if (zero? n) () (apply list v)))
       9 (let [n (count! b pos end)] (loop [i 0 acc (transient [])] (if (= i n) (persistent! acc) (recur (inc i) (conj! acc (read-value! b pos end texts))))))
@@ -1259,6 +1263,9 @@
   units are its (core/unit H) headers each with the forms after it; a crop's forms file's each top-level form."
   [reg ^String path ^String text]
   (let [core? (str/ends-with? path ".core")
+        ;; a unit's file holding U+FFFD refused by name, as the kernel's reading refuses it (k/fffd-problem; the reader's
+        ;; recommendations of 12-23, built as recommended, not ruled by the user)
+        _ (when-let [p (and core? (k/fffd-problem text))] (throw (ex-info (str "enc: " path ": " p) {})))
         forms (if core? (k/read-forms text) (read-text path text))
         lx (lex text)
         spans (form-spans lx)
@@ -1424,6 +1431,29 @@
                                (not= got v) (str "decoded to another string: " (pr-str got)))]
                  [:texts "a lone surrogate's escape through .aeb" (nil? why)
                   (or why (str (alength bytes) " bytes, the string by its WTF-8 bytes, no layer, the text again byte for byte"))])
+          ;; bound-diff-2-1223: a name of a lone surrogate, which the printer refuses (k/name-problem), refused by .aeb both ways: the
+          ;; encoder given the symbol, the decoder given a unit of the name s€ whose three bytes (E2 82 AC) are made the lone
+          ;; surrogate's (ED A0 80), which the table's WTF-8 takes; before, the one was encoded and the other decoded to the name
+          lone-name (let [nm-why "a name whose text does not read back to it"
+                          enc-why (try (encode-unit {:header nil :forms [[(symbol (str "s" (char 0xD800)))]] :dialects []}) nil
+                                       (catch Exception e (.getMessage e)))
+                          ^bytes b (:bytes (encode-unit {:header nil :forms [[(symbol "s€")]] :dialects []}))
+                          i (index-of b (byte-array (map unchecked-byte [0xE2 0x82 0xAC])))
+                          _ (when-not (neg? i)
+                              (aset-byte b i (unchecked-byte 0xED)) (aset-byte b (inc i) (unchecked-byte 0xA0)) (aset-byte b (+ i 2) (unchecked-byte 0x80)))
+                          dec-why (try (decode-unit b 0 (alength b) 0 reg) nil (catch Exception e (.getMessage e)))
+                          why (cond (neg? i) "the name's bytes not in the unit"
+                                    (not (and enc-why (str/includes? enc-why nm-why))) (str "encoded, not refused: " (pr-str enc-why))
+                                    (not (and dec-why (str/includes? dec-why nm-why))) (str "decoded, not refused: " (pr-str dec-why)))]
+                      [:texts "a name of a lone surrogate through .aeb" (nil? why) (or why (str "refused both ways: " enc-why "; " dec-why))])
+          ;; the reader's recommendations of 12-23 (built as recommended, not ruled by the user): a unit's file whose string holds a
+          ;; lone surrogate's bytes (ED A0 80, which no printer writes), read as a file is (UTF-8: U+FFFD), refused by name as the
+          ;; kernel's reading refuses it (k/fffd-problem); before, encoded, the string a, U+FFFD and b
+          lone-string (let [t (String. (byte-array (concat (.getBytes "(core/unit {:next-id 2})\n(op [%0] core.const [] :attrs {:value \"a" "UTF-8")
+                                                           (map unchecked-byte [0xED 0xA0 0x80]) (.getBytes "b\"} :id 1)\n" "UTF-8"))) "UTF-8")
+                            why (try (encode-text reg "lone-string.core" t) nil (catch Exception e (.getMessage e)))]
+                        [:texts "a string of a lone surrogate's bytes in a unit's file through .aeb" (boolean (and why (str/includes? why "a text holding U+FFFD")))
+                         (if why (str "refused: " why) "encoded, not refused")])
           br (let [plain (:bytes (encode-unit {:header nil :forms [shared] :dialects []}))
                    {:keys [bytes]} (encode-unit {:header nil :forms [shared [shared shared]] :dialects []})
                    [a [b c]] (:forms (decode-unit bytes 0 (alength ^bytes bytes) 0 reg))]
@@ -1483,7 +1513,7 @@
                         "test/core/control.edn: dc.prompt has the key python" :table-keys)
                (control "table-unknown-key" (tjudge "test/core/managed.edn" #(str/replace-first % "{:name obj.new " "{:name obj.new :docs true "))
                         "test/core/managed.edn: obj.new has the key :docs" :table-keys)]]
-      (vec (concat rts dps tps [dctl dtrail tr lone br pp] (varint-edges) cs tcs)))))
+      (vec (concat rts dps tps [dctl dtrail tr lone lone-name lone-string br pp] (varint-edges) cs tcs)))))
 
 (defn- args-files [xs] (vec (mapcat #(if (str/starts-with? % "@") (remove str/blank? (str/split-lines (slurp (subs % 1)))) [%]) xs)))
 

@@ -637,7 +637,9 @@
         (= :rref (:k t)) {:op :declval :ty (:to t) :cat :xv}
         :else {:op :declval :ty t :cat :xv}))
 
-(defn- works? [f] (try (f) true (catch arbace.lang.ExceptionInfo _ false)))
+;; (fault-classes-1223: in the code generator judged as a requirement's expression: `__is_constructible(D, double)` of a deleted D(double)
+;; had been true)
+(defn- works? [f] (try (binding [sema/*in-requirement* (not (sema/checking?))] (f)) true (catch arbace.lang.ExceptionInfo _ false)))
 
 (defn- complete-class? [t] (and (abi/class? (abi/unq t)) (seq (:fields (abi/cls (:id (abi/unq t))))) true))
 
@@ -653,6 +655,8 @@
     (and (abi/arr? t) (nil? (:n t))) false
     (and (abi/arr? t) (seq args)) false
     (and (abi/ref? t) (empty? args)) false
+    ;; (fault-classes-1223: no object of an abstract class, [class.abstract]/3)
+    (and (not (sema/checking?)) (sema/cx-abstract-type t)) false
     :else (binding [*constructing* (conj *constructing* [t args])]
            (works? #(sema/init-for t (cond (empty? args) nil
                                          (= 1 (count args)) (if (abi/class? (abi/unq t)) [(declval-node (first args))] (declval-node (first args)))
@@ -2754,7 +2758,7 @@
                 (throw (ex-info (str "codegen: template constraint failure for '" (:name t) "' (placeholder constraints not satisfied)")
                                 {:codegen/refused :template :cx/sure-drop true}))))))))))
 
-(declare complete-args*)
+(declare complete-args* decltype-failed?)
 (defn- complete-args
   "The arguments `given` (a vector, maybe shorter) completed by the template's default arguments, each resolved in a
   scope binding the parameters before it ([temp.arg]/9); nil when one is missing."
@@ -2791,8 +2795,20 @@
                    (cond
                     (= :template (:kind p)) (template-arg-of s (list 'cpp/text d))
                     (= :type (:kind p))
-                    (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))]
-                      (sema/resolve-type s d))
+                    ;; (fault-classes-1223: a decltype in the default whose operand is the program's own error is a
+                    ;; substitution failure, [temp.deduct.general]/8, though no parameter names the type: `class = decltype(dv<A>().m)`
+                    ;; had been taken for every A, the stand-in left among the arguments, which then counted as dependent;
+                    ;; an operand refused for another reason: no match in the code generator, as in a signature (CP332), and a doubt
+                    ;; in the checker, which leaves a static_assert that rests on it unjudged, and named)
+                    (let [failed (when-not (some dependent? args) (atom false))
+                          ty (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))
+                                       sema/*decltype-failed* (or failed sema/*decltype-failed*)]
+                               (sema/resolve-type s d))
+                          left? (and failed (not @failed) (decltype-failed? ty))]
+                      (when (and left? (sema/checking?)) (sema/doubt!))
+                      (when (or (and failed @failed) (and left? (not (sema/checking?))))
+                        (throw (ex-info (str "codegen: the default of a template parameter not satisfied for " (:name t)) {:codegen/refused :template :cx/sure-drop true})))
+                      ty)
                     ;; (cpp-last-e, the checker: a pointer or reference parameter's default naming a variable or function,
                     ;; `typename enable_if<...>::type*& = enabler`, is that entity ([temp.arg.nontype]/2, [temp.param]/10), as a
                     ;; written argument's (decl-arg) -- not a constant value, which the variable's is not: cpp0x/pr58046.C's A<int>)
@@ -3351,7 +3367,9 @@
       (let [qual-ok (or (tdf :ignore-qualifiers)
                         (if (tdf :param-with-reference)
                           (not (inconsistent-or-superset? P A))
-                          (= (quals P) (quals A))))]
+                          ;; (an array's qualifiers are its elements', where they are matched: g(const T (*)[3]) beside g(T (*)[3]),
+                          ;; the code generator's: cpp-diff-1223)
+                          (or (and (not (sema/checking?)) (abi/arr? P) (abi/arr? A)) (= (quals P) (quals A)))))]
         (cond
           (not qual-ok) false
           (not (dependent? P)) (or (boolean (tdf :skip-non-dependent))
@@ -3370,7 +3388,8 @@
               :ref (if (= :ref (:k A)) (deduce-by-type-match b tid (:to P) (:to A) #{} down) (cx-kind-mismatch! A))
               :rref (if (= :rref (:k A)) (deduce-by-type-match b tid (:to P) (:to A) #{} down) (cx-kind-mismatch! A))
               :arr (and (or (abi/arr? A) (cx-kind-mismatch! A))
-                        (deduce-by-type-match b tid (:of P) (:of A) (set (filter #{:ignore-qualifiers} tdf)) down)
+                        (deduce-by-type-match b tid (if (sema/checking?) (:of P) (with-quals (:of P) (quals P))) (if (sema/checking?) (:of A) (with-quals (:of A) (quals A)))
+                                              (set (filter #{:ignore-qualifiers} tdf)) down)
                         (let [n (:n P)]
                           (cond
                             ;; (queue 569, the checker: GNU's variable-length array, its bound no constant expression, deduces no
@@ -3528,7 +3547,7 @@
                       :else (unq-array A)))
             tdf (cond-> #{:skip-non-dependent}
                   pref (conj :param-with-reference)
-                  (abi/ptr? A) (conj :ignore-qualifiers)
+                  (or (abi/ptr? A) (and (abi/mptr? A) (not (sema/checking?)))) (conj :ignore-qualifiers) ; (a member's too: cpp-diff-1223)
                   (or (simple-template-id? P) (and (abi/ptr? P) (simple-template-id? (:to P)))) (conj :derived-class))]
         [P A tdf]))))
 
@@ -6199,6 +6218,8 @@
             sub-cut (when (and (sema/checking?) (not (dependent? args)) (:pos t) (pos? (long (:pos t)))
                                (map? (:pattern t)) (not (sema/header-node? (:pattern t))))
                       (long (:pos t)))
+            ;; (fault-classes-1223, the code generator: a decltype that fails where an alias drops it, `V<decltype(dv<A>().m)> f(A)`)
+            sig-failed (when-not (or (sema/checking?) (dependent? args)) (atom false))
             fid (binding [sema/*cutoff* (or sub-cut Long/MAX_VALUE) sema/*cx-concept-cutoff* (or sub-cut sema/*cx-concept-cutoff*)
                           sema/*constraint-doubt* d sema/*instantiating* {:tid tid :args args}
                           ;; (cpp-explicit-1216: the pattern's explicit-specifier evaluated with the arguments bound, sema's
@@ -6207,14 +6228,15 @@
                           sema/*cx-subst* (and (sema/checking?) (not (dependent? args)) (not sema/*cx-defcheck*) (str (:name t)))
                           ;; (cpp-sema-inst: the template's own parameters' names, decltype-of's hard errors)
                           sema/*cx-subst-own* (when (sema/checking?) (set (keep :name (:params t))))
-                          sema/*cx-static-subst* (and (sema/checking?) (:cls (:scope t)) (map? (:pattern t)) (= "static" (:storageClass (:pattern t))))]
+                          sema/*cx-static-subst* (and (sema/checking?) (:cls (:scope t)) (map? (:pattern t)) (= "static" (:storageClass (:pattern t))))
+                          sema/*decltype-failed* (or sig-failed sema/*decltype-failed*)]
                   (#'sema/declare-fn! ps (:pattern t)))
             _ (when-not fid (unsat "constraints"))
             ;; (CP332 (a): a decltype in the signature that does not analyze with every argument bound is a substitution
             ;; failure, [temp.deduct.general]/8 -- std::size(const _Container&) -> decltype(__cont.size()) for a pair,
             ;; which ranges::size's __adl_size had taken for viable; decltype-of keeps it a dependent type only for a
             ;; signature with parameters still unbound)
-            _ (when (and (not (dependent? args)) (decltype-failed? (:ty (sema/fnd fid))))
+            _ (when (and (not (dependent? args)) (or (decltype-failed? (:ty (sema/fnd fid))) (and sig-failed @sig-failed)))
                 ;; (the declaration made is left unused: lazy, never a constructor candidate)
                 (upd-fn! fid assoc :lazy true :inline true)
                 (let [f (sema/fnd fid)]

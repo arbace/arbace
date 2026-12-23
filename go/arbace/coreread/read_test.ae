@@ -16,6 +16,10 @@ refusal's words.\n" (struct
 (go/var p (lit Opts :KeywordKeys true :Tokens true :NoSets true))
 (go/var ^{:doc "js is corejs's: integers of 64 bits alone.\n"} js (lit Opts :Ints true))
 
+(go/var ^{:doc "loneName is a list of the name s and a lone surrogate's three bytes (WTF-8), which a Go literal of this file cannot hold as text.\n"}
+  loneName (+ "(a s" (conv string (lit (slice byte) 0xED 0xA0 0x80)) ")"))
+(go/var ^{:doc "lone is a lone surrogate's three bytes (WTF-8) alone, which no printer writes in a string or a name (it writes \\uD800).\n"}
+  lone (conv string (lit (slice byte) 0xED 0xA0 0x80)))
 (go/var ^{:tag (slice readCase)} cases (lit (slice readCase)
   ;; the forms
   (lit readCase :name "op" :opts anyKeys :text "(op [%0] core.const [] :attrs {:value -12} :id 3) ; a comment\n"
@@ -61,7 +65,22 @@ refusal's words.\n" (struct
   (lit readCase :name "with tokens, an integer with N its token" :opts p :text "[5N 7]" :want "[5N 7]")
   (lit readCase :name "corepy's and corehs's: a set refused by name (main, 12-23)" :opts p :text "{:tags #{:a}}" :want "w: offset 7: a set, which this world reads none of")
   (lit readCase :name "an escape no printer writes" :opts anyKeys :text "\"a\\'\"" :want "w: offset 2: an escape \\'")
-  (lit readCase :name "a \\u of no hex" :opts anyKeys :text "\"\\uZZZZ\"" :want "w: offset 1: a \\u escape of no four hex digits: \"\\\\uZZZZ\"")))
+  ;; a name of no spelling in a unit's text (bound-diff-2-1223), which the kernel's printer and .aeb refuse: refused by name
+  (lit readCase :name "a name of a lone surrogate's bytes (WTF-8's ED A0 80), which no printer writes (bound-diff-2-1223)" :opts anyKeys
+                :text loneName :want "w: offset 3: a name of bytes that are no UTF-8: \"s\\xed\\xa0\\x80\"")
+  (lit readCase :name "a keyword holding U+FFFD, the mark of bytes that were no UTF-8 (bound-diff-2-1223)" :opts p
+                :text "{:k\ufffd 1}" :want "w: offset 1: a name holding U+FFFD: \":k\ufffd\"")
+  (lit readCase :name "a \\u of no hex" :opts anyKeys :text "\"\\uZZZZ\"" :want "w: offset 1: a \\u escape of no four hex digits: \"\\\\uZZZZ\"")
+  ;; a string's raw bytes (the reader's recommendations of 12-23, built as recommended, not ruled by the user): a lone surrogate's,
+  ;; which the kernel's reading of the file makes U+FFFD, and U+FFFD itself, the mark of bytes that were no UTF-8, refused by name;
+  ;; the escapes \uD800 and \uFFFD, as the printer writes them, read
+  (lit readCase :name "a string of a lone surrogate's bytes (WTF-8's ED A0 80), which no printer writes" :opts anyKeys
+                :text (+ "[1 \"a" lone "b\"]") :want "w: offset 3: a string of bytes that are no UTF-8: \"a\\xed\\xa0\\x80b\"")
+  (lit readCase :name "a string of a lone surrogate's bytes after an escape" :opts p
+                :text (+ "\"\\n" lone "\"") :want "w: offset 0: a string of bytes that are no UTF-8: \"\\\\n\\xed\\xa0\\x80\"")
+  (lit readCase :name "a string holding U+FFFD, the mark of bytes that were no UTF-8" :opts anyKeys
+                :text "\"a\ufffdb\"" :want "w: offset 0: a string holding U+FFFD: \"a\ufffdb\"")
+  (lit readCase :name "the printer's escape of U+FFFD" :opts anyKeys :text "\"a\\uFFFDb\"" :want "\"a\ufffdb\"")))
 
 (go/func TestRead "TestRead reads each case and compares what comes of it.\n" [^{:tag (* testing/T)} t]
   (range [_ c cases]
@@ -94,7 +113,17 @@ refusal's words.\n" (struct
       (when (or (not ok) (!= (keyText v) "{:a 1}"))
         (.Fatalf t "the map not taken: %v %v" v ok)))
     (when (or (not (.Open (addr c) \))) (!= (.Word (addr c)) "rest"))
-      (.Fatalf t "the end not taken: at %d" (.-I c)))))
+      (.Fatalf t "the end not taken: at %d" (.-I c))))
+  ;; Word follows Form's rule (the reader's recommendations of 12-23, built as recommended, not ruled by the user): a word that is
+  ;; no UTF-8 or holds U+FFFD is not taken ("", the cursor where it was), so that coreflat's straight reader leaves it to Form,
+  ;; which refuses it by name
+  (range [_ w (lit (slice string) (+ "%0" lone) "%0\ufffd")]
+    (let [c (NewCursor "w" (+ "[" w "]"))]
+      (when (or (not (.Open (addr c) \[)) (!= (.Word (addr c)) "") (!= (.-I c) 1))
+        (.Errorf t "the word %q taken: at %d" w (.-I c)))
+      (let [(values _ err) (.Form (addr c))]
+        (when (or (== err nil) (not (strings/Contains (.Error err) "a name")))
+          (.Errorf t "the word %q: Form gives %v" w err))))))
 
 (go/func TestShapes "TestShapes: an operation's head and a block's arguments, and what each refuses.\n" [^{:tag (* testing/T)} t]
   (let [(values fs _) (Read "w" "(op [%0 %1] core.f [%2] :regions [] :attrs {:a 1}) (op [] x [] :odd) (op [] x [] 3 4) (op [1] x [])

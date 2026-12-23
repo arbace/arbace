@@ -30,12 +30,35 @@ hashtables, ports, and the primitives psyntax's libraries name. It imports std o
 (go/type String "String is a Scheme string: its scalar values, mutable unless RO.\n"
   (struct ^{:tag (slice rune)} R ^bool RO))
 
-(go/type Symbol "Symbol is a symbol; interned unless Gensym (then Uid tells it apart when written).\n"
-  (struct ^string Name ^bool Gensym ^string Uid ^any Value))
+(go/type Symbol "Symbol is a symbol; interned unless Gensym (then Uid tells it apart when written); Text is symbol->string's
+result, made once (Chez's: an immutable string, the same object each call).\n"
+  (struct ^string Name ^bool Gensym ^string Uid ^any Value ^{:tag (* String)} Text))
 
-(go/type Vector "Vector is a Scheme vector.\n" (struct ^{:tag (slice any)} V ^bool RO))
+(go/type Vector "Vector is a Scheme vector, mutable unless RO (Chez's immutable vectors: vector->immutable-vector's).\n"
+  (struct ^{:tag (slice any)} V ^bool RO))
 
-(go/type Bytevector "Bytevector is a Scheme bytevector.\n" (struct ^{:tag (slice byte)} B))
+(go/type Bytevector "Bytevector is a Scheme bytevector, mutable unless RO (bytevector->immutable-bytevector's).\n"
+  (struct ^{:tag (slice byte)} B ^bool RO))
+
+(go/type Fxvector "Fxvector is Chez's fxvector, a type of its own (neither a vector nor a bytevector): fixnums, always mutable.\n"
+  (struct ^{:tag (slice int64)} V))
+
+(go/var ^{:tag (* Fxvector) :doc "EmptyFx is the one empty fxvector (Chez's: (eq? (fxvector) '#vfx()), 5_6.ms).\n"} EmptyFx (addr (lit Fxvector)))
+
+(go/func NewFxvector "NewFxvector is the fxvector of v (EmptyFx when v is empty).\n" ^{:tag (* Fxvector)} [^{:tag (slice int64)} v]
+  (when (== (len v) 0)
+    (return EmptyFx))
+  (addr (lit Fxvector :V v)))
+
+(go/type Flvector "Flvector is Chez's flvector, a type of its own (neither a vector nor an fxvector): flonums, always mutable (scheme-display-1223).\n"
+  (struct ^{:tag (slice float64)} V))
+
+(go/var ^{:tag (* Flvector) :doc "EmptyFl is the one empty flvector (Chez's: (eq? (flvector) (make-flvector 0)), flvector-probe.chez).\n"} EmptyFl (addr (lit Flvector)))
+
+(go/func NewFlvector "NewFlvector is the flvector of v (EmptyFl when v is empty).\n" ^{:tag (* Flvector)} [^{:tag (slice float64)} v]
+  (when (== (len v) 0)
+    (return EmptyFl))
+  (addr (lit Flvector :V v)))
 
 (go/type Values "Values is several values (zero or more than one) delivered to one continuation.\n"
   (struct ^{:tag (slice any)} V))
@@ -207,5 +230,22 @@ compound values already met are equal.\n"
       (case [(* Bytevector)]
         (let [(values y ok) (assert (* Bytevector) b)]
           (return (and ok (== (conv string (.-B x)) (conv string (.-B y)))) true)))
+      (case [(* Fxvector)]
+        (let [(values y ok) (assert (* Fxvector) b)]
+          (when (or (not ok) (!= (len (.-V x)) (len (.-V y))))
+            (return false true))
+          (range [i e (.-V x)]
+            (when (!= e (aget (.-V y) i))
+              (return false true)))
+          (return true true)))
+      (case [(* Flvector)]
+        ;; Chez's equal? of flvectors: element by element as eqv? ((flvector +nan.0) equal, 0.0 and -0.0 not)
+        (let [(values y ok) (assert (* Flvector) b)]
+          (when (or (not ok) (!= (len (.-V x)) (len (.-V y))))
+            (return false true))
+          (range [i e (.-V x)]
+            (when (not (Eqv e (aget (.-V y) i)))
+              (return false true)))
+          (return true true)))
       (default (return false true))))
   (return false true))

@@ -339,6 +339,18 @@
         (linked-const! [:dynamic i nm desc] desc fam)
         (refuse fam "a dynamic constant of the bootstrap " b)))))
 
+(defn- class-literal-known?
+  "Whether class literal n (Class.getName's: a.b.C, [I, [La.b.C;) names a class the lowering knows exists: a primitive's array,
+  a class of the program, one the host finds now. Any other is resolved at the ldc's run (linked-const!): absent, it is
+  NoClassDefFoundError (class-diff-1223's fault 1: interp's \"Class not found\" leaked as arbace.lang.ExceptionInfo); a class
+  absent now may be defined later by a loader, so its absence is asked at run time and never assumed."
+  [^String n]
+  (let [e (str/replace n #"^\[+" "")
+        e (if (and (not= e n) (str/starts-with? e "L") (str/ends-with? e ";")) (subs e 1 (dec (count e))) e)]
+    (or (and (not= e n) (= 1 (count e)))
+        (contains? (:crop *m*) e)
+        (boolean (try (arbace.lang.RT/classForNameNonLoading e) (catch Throwable _ nil))))))
+
 (defn- const!
   "core.const of the unit (§43: :ty and :value or :bits, :string, :class, :null, :dynamic, :method-type, :handle): its value."
   [a]
@@ -347,7 +359,11 @@
     (contains? a :string) (let [s (jstring (:string a))]
                             (when-not (string? s) (refuse :const "a string no UTF-16 text holds"))
                             (if (ctl? "jvm-intern") (sconst s) (call [(sconst s)] "java.lang.String/intern" "()Ljava/lang/String;" :virtual)))
-    (:class a) (emit 'core.const [] :attrs {:class (:class a)})
+    (:class a) (let [n (str (:class a))]
+                 (if (or (ctl? "jvm-class-missing") (class-literal-known? n))
+                   (emit (quote core.const) [] :attrs {:class n})
+                   (linked-const! [:class (if (str/starts-with? n "[") (.replace n "." "/") (str "L" (.replace n "." "/") ";"))]
+                                  "Ljava/lang/Class;" "ldc-class")))
     (= "i32" (:ty a)) (iconst (:value a))
     (= "i64" (:ty a)) (lconst (:value a))
     (= "f32" (:ty a)) (let [f (Float/intBitsToFloat (unchecked-int (Long/parseLong (str (:bits a)) 16)))]
@@ -465,6 +481,53 @@
   "The class name the host's Bytecode/error makes for error class cn (dotted): its own, or a superclass standing in for it."
   ^String [^String cn]
   (if-let [k (error-kinds cn)] (.getName (class (arbace.lang.Bytecode/error (int k) ""))) cn))
+
+(def host-seed-pin
+  "The seed whose stage 0 lacks what the host's readings stand for (seed/arbace-seed-go.tar.xz.sha256's pin, 12-23): under
+  another pin no reading holds, so that a new seed still lacking one fails by its programs (class-diff-1223, main's ruling 2;
+  arbace.kernel.classdiff-judge reads the same pin)."
+  "c8aea39087caf5690a0c22255e3ffa25da110e168e18bb1b33527bf7ce254de3")
+
+(declare load-classes!)
+
+(def ^:private inner-synthetic-probe
+  "A member class whose InnerClasses entry's flags are ACC_SYNTHETIC (0x1009) and its own not (0x0021): host-inner-synthetic's."
+  "(jvm/class {:minor 0 :major 49 :access 0x0021 :this \"JvmEvalHostS$M\" :super \"java/lang/Object\" :interfaces []}
+    (attrs (InnerClasses [\"JvmEvalHostS$M\" \"JvmEvalHostS\" \"M\" 0x1009])))")
+
+(def host-inner-synthetic
+  "Whether the host's Class.isSynthetic of a member class is getModifiers' (its InnerClasses entry's flags), as HotSpot's
+  (Class.java:887; compute_modifier_flags, instanceKlass.cpp:3382), asked once a process of a class it defines: stage 0's jrt
+  reads the class's own flags (IsSynthetic__Z), cured on jrt-init-cause-1223 and the host's at its rebuild (a51b's F2 (b),
+  class-diff-1223: class-attrs' known row)."
+  (memoize
+   (fn [root]
+     (let [bs (mapv (fn [f] [(str (:this (second f))) (jvm/assemble f)]) (k/read-forms inner-synthetic-probe))]
+       (load-classes! root bs)
+       (.isSynthetic ^Class (Class/forName "JvmEvalHostS$M"))))))
+
+(defn host-readings
+  "What the host this runs on makes otherwise than the JVM, each asked of it once: [[NAME FROM TO] ...], FROM in an expected
+  result read as TO. An error class Bytecode/error makes as its superclass (host-error: stage 0's NoSuchFieldError as
+  IncompatibleClassChangeError, BootstrapMethodError as LinkageError), and no sealed class on a host without permits
+  (javaklass's permits?: the reflection program's Rq), and a member class's isSynthetic of its own flags rather than
+  getModifiers' (host-inner-synthetic: class-attrs' known row). Empty on a host that does all as the JVM does, and under a
+  seed other than host-seed-pin (the metadata's :note says so): a result equal only when read so is host-seed, never equal."
+  [root]
+  (let [pin (first (str/split (str/trim (slurp (str root "/seed/arbace-seed-go.tar.xz.sha256"))) #"\s+"))]
+    (if (not= pin host-seed-pin)
+      (with-meta [] {:note (str "no reading under the seed " (subs pin 0 (min 12 (count pin))) ", the readings' " (subs host-seed-pin 0 12))})
+      (cond-> (vec (for [c ["java.lang.NoSuchFieldError" "java.lang.BootstrapMethodError"] :let [s (host-error c)] :when (not= s c)]
+                     [(str (last (str/split c #"\.")) " as " (last (str/split s #"\."))) c s]))
+        (not @jk/permits?) (conj ["no sealed class (no permits)" "interface Rq,true," "interface Rq,false,"])
+        ;; class-attrs' known row until jrt-init-cause-1223's rebuild (a51b's F2 (b))
+        (not (host-inner-synthetic root)) (conj ["a member class's isSynthetic its own flags'" "syn:false,true," "syn:true,false,"])))))
+
+(defn host-read
+  "Expected result w (a string) read as the host makes it: each reading's FROM replaced by its TO."
+  [readings w]
+  (if (string? w) (reduce (fn [^String v [_ ^String a ^String b]] (str/replace v a b)) w readings) w))
+
 
 (defn- link-error!
   "Error class cls (dotted) of message msg thrown at the instruction; v the value for the operations after it (never reached)."
@@ -990,11 +1053,12 @@
       (catch Throwable t (throw (bme "bootstrap method initialization exception" t))))))
 
 (defn- rt-const
-  "A loadable constant c ([:mtype DESC], [:mh ...], [:dynamic ...]) of class caller resolved once (JVMS 5.4.3: every
+  "A loadable constant c ([:class DESC], [:mtype DESC], [:mh ...], [:dynamic ...]) of class caller resolved once (JVMS 5.4.3: every
   later load the same entity), bsms the bootstrap methods it reaches by number."
   [^Class caller bsms c]
   (let [f (fn [] (case (first c)
                    :mtype (rt-mtype (.getClassLoader caller) (second c))
+                   :class (rt-class (.getClassLoader caller) (second c))
                    :mh (rt-handle caller c)
                    :dynamic (rt-dynamic caller bsms c)))]
     ;; the controls jvm-condy-once and jvm-ldc-once: a dynamic constant, a method handle resolved at every load
@@ -1597,7 +1661,8 @@
 
 (defn- wrap!
   "The prompts of chain (outermost first) around f: each catches by its successors with their classes (:catch), in order, else
-  throws on to the next prompt out. The order between prompts is their nesting; :rows is never read (§43's review, H2)."
+  throws on to the next prompt out. The order between prompts is their nesting; :rows is never read (§43's review, H2). A table that
+  no nesting holds comes as intervals (§55): one prompt, every row that covers the block in the table's order."
   [chain f]
   (if (empty? chain)
     (f)
@@ -1712,10 +1777,16 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit
 
+(defn- synthetic
+  "flags with ACC_SYNTHETIC when attrs (a class's, a field's or a method's) hold the Synthetic attribute (JVMS 4.7.8: HotSpot's
+  classFileParser.cpp makes it the flag, which reflection's isSynthetic reads); the control jvm-attrs leaves it out (C1, class-diff-1223)."
+  [flags attrs]
+  (if (and (not (ctl? "jvm-attrs")) (some #(and (seq? %) (= 'Synthetic (first %))) attrs)) (bit-or (long flags) 0x1000) flags))
+
 (defn- field-decl [{:keys [name desc flags attrs]}]
   (let [cv (some #(when (and (seq? %) (= 'ConstantValue (first %))) (second %)) attrs)]
     ;; ConstantValue initializes a static field only (JVMS 4.7.2: a non-static field's is ignored)
-    (cond-> {:name name :desc desc :flags flags}
+    (cond-> {:name name :desc desc :flags (synthetic flags attrs)}
       (and cv (pos? (bit-and (long flags) 8))) (assoc :const (let [[h x] cv]
                          (case h
                            (:int :long) (long x)
@@ -1771,14 +1842,35 @@
             others (for [m (:methods d)
                          :when (not (pos? (bit-and (long (:flags m)) 0x400)))
                          :when (not (contains? (set (map second (:methods a))) (str (:name m) (:desc m))))]
-                     (let [fam (if (get-in m [:code :kept]) "kept" "native")]
-                       [[cn (key-of m)] (refuse! m fam (str "core.jvm-eval refused " fam ": " (if (= fam "kept") (pr-str (second (get-in m [:code :kept]))) "a native method")))]))
+                     ;; kept as repr/jvm's forms, native (ACC_NATIVE), else a method with no code that is neither (HotSpot's
+                     ;; ClassFormatError at the load: a51b's note 5, class-diff-1223), each named as what it is
+                     (let [fam (cond (get-in m [:code :kept]) "kept" (pos? (bit-and (long (:flags m)) 0x100)) "native" :else "no-code")]
+                       [[cn (key-of m)] (refuse! m fam (str "core.jvm-eval refused " fam ": "
+                                                            (case fam
+                                                              "kept" (pr-str (second (get-in m [:code :kept])))
+                                                              "native" "a native method"
+                                                              "a method with no code, neither abstract nor native")))]))
             enum (= "java.lang.Enum" (:super d))
             {:keys [member lines permits]} (reflect-data (:attrs (:classfile a)) d cn)
-            decl (cond-> (-> (select-keys d [:name :flags :super :interfaces])
-                             (assoc :kind (if (and (= :enum (:kind d)) (not enum)) :class (:kind d))
+            ;; a record (Class.isRecord) is a class of java.lang.Record whose Record attribute HotSpot reads, from version 60 on
+            ;; (jdk26u's classFileParser.cpp:3592, _major_version >= JAVA_16_VERSION), final by its own flags (instanceKlass.cpp:740,
+            ;; is_record's is_final()) and by getModifiers' (Class.java:3383; a nested class's the InnerClasses entry's,
+            ;; compute_modifier_flags, instanceKlass.cpp:3382); C1 and a51b's F2 (a), class-diff-1223; the control jvm-attrs: any
+            [_ _ _ inner-flags] (some (fn [[i :as e]] (when (= (cname (str i)) cn) e))
+                                      (some #(when (and (seq? %) (= 'InnerClasses (first %))) (rest %)) (:attrs (:classfile a))))
+            final? (fn [f] (pos? (bit-and (long f) 0x10)))
+            record (and (= :record (:kind d))
+                        (or (ctl? "jvm-attrs")
+                            (and (>= (long (or (:major (:classfile a)) 0)) 60) (= "java.lang.Record" (:super d))
+                                 (final? (:flags d)) (final? (or inner-flags (:flags d))))))
+            decl (cond-> (-> (select-keys d [:name :super :interfaces])
+                             (assoc :flags (synthetic (:flags d) (:attrs (:classfile a)))
+                                    :kind (cond (and (= :enum (:kind d)) (not enum)) :class
+                                                (and (= :record (:kind d)) (not record)) :class
+                                                :else (:kind d))
                                     :fields (mapv field-decl (:fields d))
-                                    :methods (mapv #(assoc (select-keys % [:name :desc :flags]) :desc (if (= "<init>" (:name %)) (enum-desc cn (:desc %)) (:desc %)))
+                                    :methods (mapv #(assoc (select-keys % [:name :desc]) :flags (synthetic (:flags %) (:attrs %))
+                                                           :desc (if (= "<init>" (:name %)) (enum-desc cn (:desc %)) (:desc %)))
                                                    (:methods d))))
                    member (assoc :member member)
                    permits (assoc :permits permits)
@@ -2047,6 +2139,8 @@
    "javac-enum-switch" {:fixture "en.ae" :entry ["Enr" "run" [] []]}
    "linkage-edges" {:fixture "le.ae" :entry ["Ler" "run" [] []]}
    "last-look" {:fixture "ql.ae" :entry ["Qr" "run" [] []]}
+   ;; the silent limits' C1 (class-diff-1223, §49.3): Synthetic of a class, a method and a field; Record from version 60 on
+   "class-attrs" {:fixture "ca.ae" :entry ["Ca" "run" [] []]}
    ;; A10c (§49.9): b2j's route judged too (:b2j), the rows' b2j part (annotations' retention and empty arrays, forName)
    "annotations" {:fixture "an.ae" :entry ["Kr" "run" [] []] :b2j true}
    "forname-own" {:fixture "fo.ae" :entry ["Fo" "run" [] []] :b2j true}})
@@ -2187,18 +2281,20 @@
         {:status 126 :stdout (.toString out "UTF-8") :stderr-first-line (str "core.jvm-eval: " main ": " x)}))))
 
 (defn fixture-verdict
-  "Fixture name's result r against expected.edn's: :pass, else the keys that differ."
+  "Fixture name's result r against expected.edn's: :pass, :host-seed (equal only when expected.edn's text is read as the host
+  makes it, host-readings: never a pass), else the keys that differ."
   [root name r]
   (let [want (get (first (k/read-forms (slurp (str root "/" b2j-fixtures-dir "/expected.edn")))) (symbol name))
-        ;; a BootstrapMethodError as the host makes it (stage 0: its superclass LinkageError, whose world has no
-        ;; BootstrapMethodError's constructor; host-error)
-        want (reduce (fn [w k] (if (string? (get w k)) (update w k str/replace "java.lang.BootstrapMethodError" (host-error "java.lang.BootstrapMethodError")) w))
-                     want [:stdout :stderr-first-line])
         ks (filter #(contains? want %) [:status :stdout :stderr-first-line])
-        bad (remove #(= (get want %) (get r %)) ks)]
+        bad (remove #(= (get want %) (get r %)) ks)
+        ;; a BootstrapMethodError as the host makes it (stage 0: its superclass LinkageError, whose world has no
+        ;; BootstrapMethodError's constructor; host-error): host-seed, never a pass
+        rd (host-readings root)
+        seed (remove #(= (host-read rd (get want %)) (get r %)) bad)]
     (cond (empty? bad) :pass
           ;; a class file the JVM rejects: rejected at the load, by the same error
           (:rejects want) (if (and (= 126 (:status r)) (str/includes? (str (:stderr-first-line r)) (:rejects want))) :pass (vec bad))
+          (empty? seed) :host-seed
           ;; what the JVMS leaves open (expected.edn's :unspecified): not judged
           (:unspecified want) :unspecified
           :else (vec bad))))
@@ -2445,6 +2541,11 @@
    "jvm-enum-values" ["call-site-shapes" ",0|4|1|2|3,"]
    ;; a method handle's kind's linkage left to the lookup: a Methodref of an interface found
    "jvm-ldc-link" ["linkage-edges" ",(CharSequence)int,"]
+   ;; class-diff-1223's fault 1 (SPEC.md §52): a class literal of a class no loader defines taken as known at the lowering,
+   ;; interp's "Class not found" thrown at the ldc as arbace.lang.ExceptionInfo
+   "jvm-class-missing" ["linkage-edges" ",arbace.lang.ExceptionInfo,"]
+   ;; the silent limits' C1 (§49.3): the Synthetic attribute dropped, a Record attribute read at any version
+   "jvm-attrs" ["class-attrs" "false,false,false,false,false,true,true,true,true,true,"]
    ;; CRS23-A10c (§49.9): no annotation carried; a CLASS-retained one in a visible attribute kept
    "jvm-annotations" ["annotations" "java.lang.NullPointerException,"]
    "jvm-retention" ["annotations" ",true/true/true/3/3,"]
@@ -2453,41 +2554,82 @@
    "b2j-retention" ["annotations" ",true/true/true/3/3," :b2j]
    "b2j-forname" ["forname-own" "java.lang.ClassNotFoundException: FoX" :b2j]})
 
-(defn judge
-  "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and
-  against b2j's and the JVM crop runner's; each control's (\"control NAME VALUE\") failing for its reason. Lines; true when all
-  pass."
-  [root lines]
-  (let [;; an error class the host stands in for by its superclass (stage 0: NoSuchFieldError) named as the host makes it
-        ;; a host without permits (stage 0: javaklass's permits?) has no sealed class (the reflection program's Rq)
-        want (into {} (map (fn [[p w]] [p (if (string? w)
-                                            (cond-> (-> w (str/replace "java.lang.NoSuchFieldError" (host-error "java.lang.NoSuchFieldError"))
-                                                          (str/replace "java.lang.BootstrapMethodError" (host-error "java.lang.BootstrapMethodError")))
-                                              (not @jk/permits?) (str/replace "interface Rq,true," "interface Rq,false,"))
-                                            w)]))
-                   (expected root))
+(defn- judge*
+  "judge under readings rd: [OK LINES SEEDS], SEEDS the programs whose results are host-seed (equal only when the expected
+  result is read as the host makes it)."
+  [root lines rd]
+  (let [;; a host without permits (stage 0: javaklass's permits?) has no sealed class (the reflection program's Rq); an error
+        ;; class the host stands in for by its superclass (stage 0: NoSuchFieldError, BootstrapMethodError): host-readings, each
+        ;; such result host-seed and never equal (class-diff-1223, main's ruling 2)
+        want (expected root)
+        seen (fn [w] (host-read rd w))
         rs (into {} (keep (fn [^String l] (when-let [[_ p r v] (re-matches #"result (\S+) (\S+): (.*)" l)] [[p r] (read-string v)])) lines))
         cs (into {} (keep (fn [^String l] (when-let [[_ c v] (re-matches #"control (\S+): (.*)" l)] [c (read-string v)])) lines))
-        out (volatile! []) ok (volatile! true)
-        say (fn [pass? s] (when-not pass? (vreset! ok false)) (vswap! out conj (str (if pass? "   ok   " "   FAIL ") s)))]
+        out (volatile! []) ok (volatile! true) seeds (volatile! [])
+        say (fn [pass? s] (when-not pass? (vreset! ok false)) (vswap! out conj (str (if pass? "   ok   " "   FAIL ") s)))
+        verdict (fn [p route v w]
+                  (cond (= v w) (say true (str p " " route ": " (pr-str v)))
+                        (and (some? v) (string? w) (= v (seen w)))
+                        (do (vswap! seeds conj p)
+                            (vswap! out conj (str "   seed   " p " " route ": " (pr-str v) ", host-seed: expected " (pr-str w))))
+                        :else (say false (str p " " route ": " (pr-str v) ", expected " (pr-str w)))))]
     (doseq [p (sort (distinct (map first (keys rs))))
             :let [w (get want p) c (get rs [p "core"])]]
-      (say (and (some? c) (= c w)) (str p " core: " (pr-str c) (when (not= c w) (str ", expected " (pr-str w)))))
+      (verdict p "core" c w)
       (doseq [j ["b2j" "jvm"] :let [v (get rs [p j] ::absent)] :when (not= v ::absent)]
         (if (and (= j "b2j") (:b2j (programs p)))
-          (say (= v w) (str p " b2j: " (pr-str v) (when (not= v w) (str ", expected " (pr-str w)))))
-          (vswap! out conj (str "        " p " " j ": " (cond (= v c) "agrees" (= v w) "gives the expected result, the core does not"
+          (verdict p "b2j" v w)
+          (vswap! out conj (str "        " p " " j ": " (cond (= v c) "agrees" (or (= v w) (= v (seen w))) "gives the expected result, the core does not"
                                                            :else (str "differs (the judge's own failure): " (pr-str v))))))))
     ;; a program whose b2j route is judged (:b2j) has its b2j result where the judges ran (any b2j result)
     (when (some (fn [[_ r]] (= r "b2j")) (keys rs))
       (doseq [p (sort (keys programs)) :when (and (:b2j (programs p)) (contains? rs [p "core"]) (not (contains? rs [p "b2j"])))]
         (say false (str p " b2j: no result, its route judged (:b2j)"))))
     (doseq [[c [p why]] (sort controls) :let [v (get cs c)] :when v]
-      (say (and (not= v (get want p)) (str/includes? (str v) why))
-           (str "control " c " (" p "): " (pr-str v) " must differ from " (pr-str (get want p)) " and name " why)))
+      (say (and (not= v (seen (get want p))) (str/includes? (str v) why))
+           (str "control " c " (" p "): " (pr-str v) " must differ from " (pr-str (seen (get want p))) " and name " why)))
     ;; the driver's list against controls both ways, and each listed one's result: bin/lib/core/jvm-eval, by the shared
     ;; bin/lib/core/control-list.bash (core-lists-1223, SPEC §37.6), controls read as this judge reads them
-    [@ok @out]))
+    [@ok @out (vec (distinct @seeds))]))
+
+(defn judge
+  "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and
+  against b2j's and the JVM crop runner's; each control's (\"control NAME VALUE\") failing for its reason; a result equal only
+  when the expected one is read as the host makes it (host-readings) host-seed, printed and counted, never equal. Then the
+  readings' own controls: with none (the host answering that it does all as the JVM does) every host-seed program must fail,
+  an expected result as the host reads it must be host-seed,
+  and under another seed's pin no reading may hold. Lines, the last the summary; true when all pass."
+  [root lines]
+  (let [rd (host-readings root)
+        [ok out seeds] (judge* root lines rd)
+        [_ yes-out] (when (seq seeds) (judge* root lines []))
+        failed (set (keep #(second (re-matches #"   FAIL (\S+) (core|b2j): .*" %)) yes-out))
+        yes (cond (empty? seeds) [true (str "        control host answers yes: no host-seed program in this run")]
+                  (every? failed seeds) [true (str "   ok   control host answers yes: the " (count seeds) " host-seed programs fail without the readings")]
+                  :else [false (str "   FAIL control host answers yes: " (str/join "," (remove failed seeds)) " still pass without the readings")])
+        ;; the judge reads a result as host-seed: a result made of an expected one as the host reads it must be host-seed
+        p0 (first (for [[p w] (sort-by key (expected root)) :when (and (string? w) (not= w (host-read rd w)))] p))
+        read (cond (empty? rd) [true "        control host-seed read: the host has no reading"]
+                   (nil? p0) [true "        control host-seed read: no expected result reads otherwise"]
+                   :else (let [w (get (expected root) p0)
+                               [rok _ rseeds] (judge* root [(str "result " p0 " core: " (pr-str (host-read rd w)))] rd)]
+                           (if (and rok (= [p0] rseeds))
+                             [true (str "   ok   control host-seed read: " p0 "'s expected result as the host reads it is host-seed")]
+                             [false (str "   FAIL control host-seed read: " p0 "'s expected result as the host reads it is " (if rok "equal" "a failure"))])))
+        other (let [d (java.io.File. (System/getProperty "java.io.tmpdir") (str "jvm-eval-seed-" (System/nanoTime) "/seed"))]
+                (.mkdirs d)
+                (spit (java.io.File. d "arbace-seed-go.tar.xz.sha256") (str (apply str (repeat 64 "0")) "  arbace-seed-go.tar.xz\n"))
+                (let [r (host-readings (.getParent d))]
+                  (if (and (empty? r) (:note (meta r)))
+                    [true (str "   ok   control another seed: " (:note (meta r)))]
+                    [false (str "   FAIL control another seed: " (count r) " readings hold")])))
+        all (and ok (first yes) (first read) (first other))]
+    [all (conj out (second yes) (second read) (second other)
+               (str "core.jvm-eval: " (if all "pass" "FAIL")
+                    (if (seq seeds)
+                      (str ", " (count seeds) " programs host-seed (" (str/join ", " seeds) "), equal only when read as the host makes it ("
+                           (str/join ", " (map first rd)) ")")
+                      (str ", no program host-seed (" (if (seq rd) (str/join ", " (map first rd)) (or (:note (meta rd)) "the host has no reading")) ")"))))]))
 
 (defn -main [& [cmd root & args]]
   (case cmd
@@ -2504,7 +2646,7 @@
             (System/exit 0))
     "fixture" (doseq [n args]
                 (let [r (run-fixture root n) v (fixture-verdict root n r)]
-                  (println (str "fixture " n ": " (case v :pass "pass" :unspecified (str "unspecified " (pr-str r)) (str "differs " (pr-str v) " " (pr-str r)))))
+                  (println (str "fixture " n ": " (case v :pass "pass" :host-seed (str "host-seed " (pr-str r)) :unspecified (str "unspecified " (pr-str r)) (str "differs " (pr-str v) " " (pr-str r)))))
                   (flush)))
     "jar-calls" (do (doseq [l (jar-calls root (first args))] (println l)) (flush) (System/exit 0))
     "jar-calls-java" (do (spit (first args) (jar-calls-java root)) (println (str "wrote " (first args))))
@@ -2520,7 +2662,6 @@
                 (println (str "control " c ": " (pr-str r))) (flush) (System/exit 0))
     "judge" (let [[ok ls] (judge root (mapcat #(str/split-lines (slurp %)) args))]
               (doseq [l ls] (println l))
-              (println (str "core.jvm-eval: " (if ok "pass" "FAIL")))
               (flush)
               (System/exit (if ok 0 1)))
     "classes" (let [[dir p out] args]

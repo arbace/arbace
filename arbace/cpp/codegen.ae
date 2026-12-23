@@ -240,8 +240,8 @@
   [ap ^long k]
   (val! (list 'getelementptr :inbounds :nuw (va-tag!) ['ptr ap] ['i32 0] ['i32 k])))
 
-(defn- slot! [ty]
-  (let [[s a] (abi/size-align ty)]
+(defn- slot! [ty & [al]]
+  (let [[s a] (abi/size-align ty) a (max (long a) (long (or al 1)))]
     (cond
       ;; a va_list local: clang's alloca [1 x %struct.__va_list_tag], align 16 (the lowering's :va-lists)
       (va-list-type? ty) (alloca! (list 'array 1 (va-tag!)) 16)
@@ -904,6 +904,7 @@
                                                 (emit-init t (:ty init) (:init init))
                                                 (push-temp-cleanup! (when (abi/class? (:ty init)) (:id (:ty init))) t)
                                                 (if (:to init) (base-addr! t (:id (:ty init)) (:to init)) t)))]
+              (= :param-obj (:op (:e init))) ['ptr (emit-lv (:e (:e init)))] ; (a lambda's invoker: its own parameter, destroyed by its caller)
               (abi/class? (abi/unq p)) (let [t (slot! p)]
                                          (emit-init t (abi/unq p) init)
                                          (push-temp-cleanup! (:id (abi/unq p)) t)
@@ -1178,7 +1179,7 @@
     (add-top! (list 'llvm/global (gsym nm) (cond (abi/ref? (abi/unq (:ty v))) 'ptr
                                                  (abi/scalar? (abi/unq (:ty v))) (abi/llvm-type (:ty v))
                                                  :else (list 'array (abi/size-of (:ty v)) 'i8))
-                    :linkage :external :align (abi/align-of (:ty v))))))
+                    :linkage :external :align (abi/var-align v)))))
 
 (defn- var-addr [id]
   (or (get-in @*f* [:addr id])
@@ -1389,11 +1390,17 @@
         c (emit-rv (:c e))]
     (condbr! c lt lf)
     (begin! lt)
+    (if-let [k (some #(when (#{:throw :rethrow} (:op (% e))) %) (when-not (abi/void? (abi/unq (:ty e))) [:then :else]))]
+      ;; (cpp-diff-1223: an operand that throws gives no value, [expr.cond]/2.1; the other's is the operator's)
+      (let [arm (fn [x] (binding [*cond* (inc (long *cond*))] (if (= x k) (do (emit-rv (x e)) nil) (let [v (f (x e))] (br! le) v))))
+            a (arm :then) _ (do (close-block!) (start! lf)) b (arm :else)]
+        (close-block!) (start! le)
+        (if (= k :then) b a))
     (let [a (binding [*cond* (inc (long *cond*))] (f (:then e))) fa (:label @*f*)]
       (br! le) (close-block!) (start! lf)
       (let [b (binding [*cond* (inc (long *cond*))] (f (:else e))) fb (:label @*f*)]
         (begin! le)
-        (when t (val! (list 'phi t [a fa] [b fb])))))))
+        (when t (val! (list 'phi t [a fa] [b fb]))))))))
 
 (defn- va-arg-class!
   "The address of va_arg(ap, T)'s argument for a class T (clang's X86_64ABIInfo::EmitVAArg, the psABI's §3.5.7): a class
@@ -2433,7 +2440,7 @@
   (let [v (sema/var* (:var s))
         t (:ty v)
         nrvo (= (:var s) (:nrvo @*f*))
-        addr (if nrvo (:sret @*f*) (slot! (if (abi/ref? t) (abi/ptr abi/void) t)))
+        addr (if nrvo (:sret @*f*) (slot! (if (abi/ref? t) (abi/ptr abi/void) t) (abi/var-align v)))
         bt (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t))
         dtor? (and (abi/class? bt) (nontrivial-dtor? (:id bt)))
         ;; queue 392: the named return value of a class with a non-trivial destructor is destroyed when its scope is left
@@ -2507,7 +2514,7 @@
         f (sema/fnd (:fn-of v))
         nm (abi/mangle-local-static f (:name v) (long (:disc v)))
         t (:ty v)
-        [s a] (abi/size-align t)
+        [s _] (abi/size-align t) a (abi/var-align v)
         init (:sinit v)
         cinit (when (#{:none :zero} (:i init)) (if (abi/scalar? (abi/unq t)) (zero-mem t) 'zeroinitializer))
         cexpr (when (and (= :expr (:i init)) (abi/scalar? (abi/unq t))) (let [e (:e init)] (when (#{:int :float :null} (:op e)) (emit-rv e))))
@@ -3873,7 +3880,7 @@
       (let [v (sema/var* id)]
        (binding [*mangle-pos* (if (and (not (:linkonce v)) (not (:internal v))) (long (or (:pos v) Long/MAX_VALUE)) Long/MAX_VALUE)]
         (when (and (:defined v) (not (:extern v)))
-          (let [t (:ty v) [s a] (abi/size-align t)
+          (let [t (:ty v) [s _] (abi/size-align t) a (abi/var-align v)
                 nm (abi/mangle-var v)
                 init (:ginit v)
                 leaves (when-not (abi/ref? t) (const-leaves t init 0))
@@ -4145,7 +4152,20 @@
   ([^String path ^String std] (gen-file path std []))
   ([^String path ^String std args]
   (binding [sema/*cxx-year* (sema/cxx-year std) sema/*main-name* (.getName (java.io.File. path)) sema/*main-dir* (.getParent (.getAbsoluteFile (java.io.File. path))) ps/*full-headers* (not= "0" (System/getenv "CPP_FULL_HEADERS")) ps/*vector-specs* true]
-    (let [;; (843's review, M1: the parse's nesting bound is the refusal :nest-limit by name, not a crash; the evaluator's own
+    (let [;; K1 (crops-silent-2-1223): gcc's options that change a type's layout or the calling convention (C's read refuses them by
+          ;; name, arbace.repr.c.host/unmodelled-options, its rows for :cpp) are refused here too: the native parser would drop them, and the program's
+          ;; IR be laid out by x86-64's psABI without a word (the auto route gives such a program to clang, whose IR carries them).
+          ;; c-options-1223, D6 (built as recommended, not ruled by the user): every option is judged by C's allow-list in its
+          ;; :cpp column (arbace.repr.c.host/option-verdict) at the program's standard, a Separate option with its argument
+          layout (let [tokens (requiring-resolve (quote arbace.repr.c.host/option-tokens))
+                       why (requiring-resolve (quote arbace.repr.c.host/option-refusal))
+                       ;; a300: each family's last spelling alone, as file-config takes it (D3)
+                       lasts (requiring-resolve (quote arbace.repr.c.host/last-spellings))]
+                   (vec (for [[o a] (lasts (tokens args)) :let [w (why o :cpp std)] :when w] [(if a (str o " " a) o) w])))
+          _ (when (seq layout)
+              (fail :option "option " (str/join " " (map first layout)) ": not modelled by our route ("
+                    (str/join "; " (distinct (map second layout))) ")"))
+          ;; (843's review, M1: the parse's nesting bound is the refusal :nest-limit by name, not a crash; the evaluator's own
           ;; StackOverflowError stays one)
           u (try (native/parse-file path (.getName (java.io.File. path)) std (vec args))
                  (catch StackOverflowError e
@@ -4157,7 +4177,7 @@
           ;; "unwind.h" emitted nothing)
           _ (when-let [e (first (:pp-errors u))] (fail :pp "the preprocessor: " (str/replace (str (or (:message e) e)) #"\s+" " ")))
           src (llvm/latin1 path)
-          prog (binding [sema/*decltypes* (:decltypes u)] (sema/analyze-program (:nodes u) (:root u) src))]
+          prog (binding [sema/*decltypes* (:decltypes u) sema/*packs* (some-> (:packs u) sema/pack-states)] (sema/analyze-program (:nodes u) (:root u) src))]
       (gen-module prog (.getName (java.io.File. path)))))))
 
 (defn- write-drops

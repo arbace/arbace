@@ -21,7 +21,9 @@
 #                                natively by the host's ISA's image, its output and status the evaluator's (a far float slot
 #                                reached wrongly faults or changes a lane: the review's F2); then each control of
 #                                mlir-flat-native-controls.list (FLAG ISA CORPUS FILE WANT: emit's flag that breaks a rule, under
-#                                which the ISA's emission must refuse exactly WANT, FUNCTION: WHY lines joined by `; `)
+#                                which the ISA's emission must refuse exactly WANT, FUNCTION: WHY lines joined by `; `); each native run
+#                                equal only with its floor held to test/core/native-floor.edn's "mlir-flat RUN" (native-floor-1223, SPEC
+#                                §58), the diff seed's image of an emptied template set and of one without bin raising it
 #   mlir-flat diff-check         the diff check alone (sample's last part; SPEC §35.14)
 #   mlir-flat diff FAMILY SEED N [B]  random modules of arbace.kernel.mlirdiff's FAMILY (seeds SEED..SEED+N-1, B to a file, 25)
 #                                each run by mliri, its output made the module's CHECK lines, then run on the evaluator, held to
@@ -33,7 +35,7 @@
 # complex/div-f32), so these verbs set GOMEMLIMIT to 2500MiB unless MLIR_FLAT_EMIT_GOMEM says otherwise.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
-. "$root/bin/lib/tmpdir.bash"; . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/tmpdir.bash"; . "$root/bin/lib/tools.bash"; . "$root/bin/lib/core/native-floor" || exit 1
 main=${root%%/.tmp/worktrees/*}; main=${main%%/.tmp/gate-clean/*}
 src=${REPR_MLIR_SRC:-$main/.tmp/mlir/src/llvm-project-23.1.5.src/mlir/test}
 export MLIRFLAT_MLIR_DIR=${src%/test}
@@ -138,6 +140,11 @@ case ${1:-} in
     . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold >&2 || exit 1
     "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
     d=$work/run; rm -rf "$d"; mkdir -p "$d"; paths < "$2" > "$d/list"
+    # each line a file there is, else it fails by name before anything is built; a list of none judges nothing (judges-named-1223: a
+    # missing file ended the build in a FileNotFoundException on run/build.tsv)
+    miss=$(while IFS=$'\t' read -r c f p _; do [ -f "$p" ] || echo "   FAIL core.mlir flat: $c $f: no such file ($p)"; done < "$d/list")
+    [ -z "$miss" ] || { echo "$miss"; exit 1; }
+    [ -s "$d/list" ] || { echo "   FAIL core.mlir flat: $2 lists no module"; exit 1; }
     if [ "${3:-}" = ci ]; then export MLIRFLAT_NODES_ONLY=1; fi
     flat build "$root" "$d" "$d/list"; st=$?
     run_all "$d" "" "$([ "${3:-}" = ci ] && echo ci)"
@@ -179,11 +186,27 @@ case ${1:-} in
     for b in $(cd "$d/runs" && ls | sed -n 's/\.nodes$//p'); do
       (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --native "$d/$hisa/$b.img" --native-report "$d/$hisa/$b.report" "$d/runs/$b.core" < /dev/null > "$d/runs/$b.native.out" 2> "$d/runs/$b.native.err"); st=$?
       n=$(awk -F'\t' '$3 == "native"' "$d/$hisa/$b.report" 2>/dev/null | wc -l); m=$(awk -F'\t' '$2 == "main" {print $3}' "$d/$hisa/$b.report" 2>/dev/null | sort -u | paste -sd,)
-      if [ "$st" = "$(cat "$d/runs/$b.code")" ] && cmp -s "$d/runs/$b.out" "$d/runs/$b.native.out" && [ "$m" = native ]; then
-        echo "   ok   run $hisa $b: natively as the evaluator (status $st), $n functions native, main native"
-      else echo "   FAIL run $hisa $b: native status $st, main ${m:-not native}, the evaluator's $(cat "$d/runs/$b.code"): $(diff "$d/runs/$b.out" "$d/runs/$b.native.out" | head -3 | tr '\n' ' ') $(head -2 "$d/runs/$b.native.err" | tr '\n' ' ')"; rc=1; fi
+      # its floor (native-floor-1223, SPEC §58): what the run left to the evaluator, held to the record's "mlir-flat RUN"
+      fl=$(nf_judge "mlir-flat $b" "$d/$hisa/$b.report" held "$d/native-floor.observed"); fs=$?
+      if [ "$st" = "$(cat "$d/runs/$b.code")" ] && cmp -s "$d/runs/$b.out" "$d/runs/$b.native.out" && [ "$m" = native ] && [ $fs = 0 ]; then
+        echo "   ok   run $hisa $b: natively as the evaluator (status $st), $n functions native, main native; $fl"
+      else echo "   FAIL run $hisa $b: native status $st, main ${m:-not native}, the evaluator's $(cat "$d/runs/$b.code"): $(diff "$d/runs/$b.out" "$d/runs/$b.native.out" | head -3 | tr '\n' ' ') $(head -2 "$d/runs/$b.native.err" | tr '\n' ' '); $fl"; rc=1; fi
       # the diff check's seed (mlir-flat-diff.list, SPEC §35.14): its image with a wrong template in @k, which must be told
       case $b in *_mlir-flat_diff-*)
+        # the floor's controls (native-floor-1223), each held to its own rise (a kind not recorded; num.int's steps): the seed's
+        # image of an emptied template set, and of one without bin (the
+        # integers' binary operations); the evaluator runs what the image leaves, so each prints the evaluator's output, and only
+        # the floor tells it
+        for x in "empty $(nf_all_kinds)" "without-bin bin"; do
+          c=${x%% *}
+          if (cd "$root" && arbace_tool -m arbace.kernel.native emit "$d/runs/$b.core" "$d/$hisa/$b.$c.img" --isa $hisa --without "${x#* }") > "$d/$hisa/$b.$c.log" 2>&1; then
+            (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --native "$d/$hisa/$b.$c.img" --native-report "$d/$hisa/$b.$c.report" "$d/runs/$b.core" < /dev/null > "$d/runs/$b.$c.out" 2> "$d/runs/$b.$c.err"); st=$?
+            fl=$(nf_judge "mlir-flat $b" "$d/$hisa/$b.$c.report" "$([ $c = empty ] && echo rose:empty || echo rose:without:num.int)" "$d/native-floor.observed.controls"); fs=$?
+            if [ "$st" = "$(cat "$d/runs/$b.code")" ] && cmp -s "$d/runs/$b.out" "$d/runs/$b.$c.out" && [ $fs = 0 ]; then echo "   ok   control native-$c $b: the evaluator's output, the floor risen: $fl"
+            else echo "   FAIL control native-$c $b: status $st, the floor not risen: $fl"; rc=1; fi
+          else echo "   FAIL control native-$c $b: no image: $(tail -1 "$d/$hisa/$b.$c.log")"; rc=1; fi
+          rm -f "$d/$hisa/$b.$c.img"
+        done
         if (cd "$root" && arbace_tool -m arbace.kernel.native mutate semantic@k "$d/$hisa/$b.img" "$d/$hisa/$b.semantic.img") > "$d/$hisa/$b.semantic.log" 2>&1; then
           (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --native "$d/$hisa/$b.semantic.img" "$d/runs/$b.core" < /dev/null > "$d/runs/$b.semantic.out" 2> "$d/runs/$b.semantic.err"); st=$?
           # told: the image runs to 0 and prints another output (a656's R5: a crash or a load's refusal is no telling)

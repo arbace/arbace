@@ -4,38 +4,15 @@
 ;; test/cpp/check-linux-amd64.edn writes them). bin/cppi divergences judges the recorded check against them. Read with the
 ;; Clojure reader.
 [
- {:id :threads
-  :title "threads (deferred: ci runs no threads)"
-  :kind :deferred
-  :why "std::thread starts a thread by musl's pthread_create, whose clone is assembly: ci's back end has no threads (C's class threads, doc/c/SPEC.md §6.5); CP1 left threads out of v1"
-  :decided "CP1; C's §6.5, CS264 (a)"
-  ;; since rust-re6 (batch 2) ci has __clone and runs threads (go/arbace/crt's scheduler); a C++ thread's start then reaches the
-  ;; pending-flag layer's cx$uncaught in cx$thread_start and std::terminate: the layer's per-thread exception state on ci's threads
-  ;; is not proven (re6's "not yet proven on ci"), the same deferred class until it is. (Threads do start and run on ci:
-  ;; runtime/atomics.cpp's four threads pass at both levels; threads.cpp's fault is :thread-exceptions, review 1111 #4.)
-  :match [#"^fail differ status 139 .*undefined function __clone"
-          #"^fail differ status 139 .*a_crash \(thread \d+: abort < .*_ZSt9terminatev < cx\$uncaught < cx\$thread_start"]}
- {:id :thread-exceptions
-  :title "throw and catch on ci's threads: runtime/threads.cpp's workers fault in their try/catch (CP367)"
-  :kind :deferred
-  :why "since the default route auto (cpp-route, 0a38cd982) runtime/threads.cpp's started threads fault inside work(), in its throw and catch, after the thread started (atomics.cpp's threads, a guarded static and shared_ptr counts on four threads, pass at both levels): per-thread exception state on ci's threads, or the route-auto codegen of try/catch, not yet diagnosed (CP367)"
-  :decided "review 1111 #4; CP367 (open)"
-  ;; anchored on threads.cpp's own frames, its work(int) called from one of main's lambdas (any of the four threads may fault
-  ;; first): no other program's fault on a thread falls in here. cpp-threads (2026-11-15): the cause was bin/cppi building node programs
-  ;; with stage 0's embedded ci, older than ci's threads (the runtime's _Thread_local pending flag one object for all threads); fixed by
-  ;; bin/lib/cppi/ci-fresh.bash, threads.cpp passes at the eval level and no recorded row is in this class (kept until the weekly AOT
-  ;; runtime part confirms it: CP396 (b), proposed)
-  :match [#"^fail differ status 139 .*segmentation fault \(thread \d+: _ZL4worki < g\$_ZZ4mainENK3\$24_\d+clEv < "]}
- {:id :long-double
-  :title "the IR's x86_fp80 layout against ci's 8-byte long double (CS35, CP84 (a))"
-  :kind :design
-  :why "the lowering keeps the IR's 16-byte x86_fp80 in its structs' static assertions (CP84 (a)); ci's long double is double (CS35). Since cppi-deferred an x86_fp80 member is held in a slot union of the IR's layout (LLVM.md §7), so the static assertions hold in ci; a program that computes in long double differs from g++'s x87. The check-error shapes stay for a layout the slot union does not cover"
-  :decided "CS35, CP84 (a)"
-  ;; only the failures CS35 and CP84 (a) explain (review 191, F1): the static assertions of a layout holding an x86_fp80 (the
-  ;; program's, or a runtime unit's it links), and C's two differ shapes of a computation in long double
-  :match [#"^check-error (\d+: static assertion failed(; )?)+ uses-long-double$"
-          #"^refused runtime-check: .*static assertion failed.* uses-long-double$"
-          #"^fail differ (status 134 \(g\+\+ 0\)|stdout) uses-long-double$"]}
+ ;; :threads ("ci runs no threads", CP1; then the thread start's std::terminate through cx$uncaught in cx$thread_start) and
+ ;; :thread-exceptions (CP367: threads.cpp's workers faulting in their try/catch) are retired by crops-silent-2-1223: ci has
+ ;; __clone and runs threads (rust-re6), a std::thread whose callable throws ends in std::terminate as g++'s does (CP120 (b):
+ ;; arbace.cpp.lower renames pthread_create to the layer's cx$pthread_create, whose trampoline calls cx$uncaught), and
+ ;; runtime/thread-throw.cpp, threads.cpp and atomics.cpp pass at the eval and AOT levels (check-linux-amd64.edn,
+ ;; check-aot-linux-amd64.edn: the weekly AOT confirmation :thread-exceptions waited for); no recorded row is in either class
+ ;; :long-double (the IR's x86_fp80 layout against ci's 8-byte long double, CS35, CP84 (a)) is retired by crops-silent-2-1223, with
+ ;; C's: since queue 522 (CR3 (a), the user's ruling of 2026-11-22) ci's long double is x87's 16-byte extended in software, the IR's
+ ;; layout, and no recorded row of any check is in the class; a program that uses long double and fails is unclassed until looked at
  {:id :speed
   :title "speed: programs beyond the check's budget"
   :kind :design
@@ -75,4 +52,16 @@
   :why "the oracle (clang 23) refuses a GNU extension or a g++-only construct the test uses; the program has no IR to lower (CP11: g++ the judge, clang the oracle)"
   :decided "CP2, CP11"
   :match [#"^oracle-rejected "]}
+ {:id :permissive
+  :title "-fpermissive: errors g++ makes warnings, refused by name on the run route"
+  :kind :deferred
+  :why "g++'s -fpermissive turns some of its errors into warnings, and our front end does not know which: neither route is given such a program, whose row names the option (bin/lib/cppi/route.bash's cppi_run_refusal)"
+  :decided "c-options-cpp-1223, main's ruling 5 (built as recommended, not ruled by the user)"
+  :match [#"^option-refused -fpermissive: "]}
+ {:id :option-refused
+  :title "an option the run route refuses by name"
+  :kind :design
+  :why "an option whose effect the run route does not reproduce, refused by name before either route (bin/lib/cppi/route.bash's cppi_run_refusal): a C++ ABI or ABI compatibility version other than g++ 15.2's default, -fnew-ttp-matching and -fno-new-ttp-matching (a change of meaning), -fno-implicit-templates (a program that may not link), an -O level in a program that names __OPTIMIZE__ or __NO_INLINE__ (the judge runs at -O0), -fno-threadsafe-statics in a program that starts threads, -funsigned-bitfields (a layout), -frange-for-ext-temps and -fstrong-eval-order spellings other than the standard's default, the sanitizers and C's other instrumentation (-fprofile-arcs, -ftest-coverage, --coverage, -fprofile-generate ...: a run with no report or profile is not the test the option asks for)"
+  :decided "c-options-cpp-1223, main's rulings 4-6, the four drops and the instrumentation (built as recommended, not ruled by the user)"
+  :match [#"^option-refused "]}
 ]
