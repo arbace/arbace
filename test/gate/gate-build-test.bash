@@ -16,13 +16,15 @@ bad() { echo "FAIL $*"; fail=1; }
 
 r=$T/tree
 mkdir -p "$r/bin" "$r/seed" "$r/arbace" "$r/go" "$r/overlay" "$r/jdk" "$r/x509roots" "$r/test/java-fixtures" \
-  "$r/tamago/goroot" "$r/tools/godump" "$r/scheme/psyntax" "$T/goroot/bin" "$r/.tmp" "$r/.git" # (.git: queue 638, the libraries load in a checkout)
+  "$r/tamago/goroot" "$r/tools/godump" "$r/scheme/psyntax" "$T/goroot/bin" "$T/goroot/src/runtime" "$r/.tmp" "$r/.git" # (.git: queue 638, the libraries load in a checkout)
 cp -r "$here/bin/lib" "$r/bin/lib"
 cp "$here/bin/arbace-go" "$r/bin/"
 for f in j2g repr-go build-go jrt seed goi; do : > "$r/bin/$f"; done
-: > "$r/seed/arbace-seed-go.tar.xz.sha256"; : > "$r/seed/goroot.sha256"
+: > "$r/seed/arbace-seed-go.tar.xz.sha256"
 : > "$r/scheme/psyntax/psyntax.pp.ae" # (the program's embedded resource gate_key hashes, bin/lib/version.bash's arbace_embedded_resources)
-echo go1.27.1 > "$T/goroot/VERSION"
+echo go1.27.1 > "$T/goroot/VERSION"; echo 'package runtime' > "$T/goroot/src/runtime/x.go"
+# (the toolchain a miss requires, seed-audit-1223: the fabricated one pinned)
+echo "$(root=$r bash -c ". '$r/bin/lib/seed-go.bash'; seed_go_goroot_hash '$T/goroot'")  go1.27.1" > "$r/seed/goroot.sha256"
 export ARBACE_GOROOT=$T/goroot ARBACE_GATE_EXES=$T/exes
 unset ARBACE_GATE_CACHE ARBACE_HOST_EXE
 mkdir -p "$ARBACE_GATE_EXES"
@@ -63,7 +65,7 @@ else bad "a failed build: status $(status), $(ls "$ARBACE_GATE_EXES" | tr '\n' '
 # holds the old one. The builds are stubbed in the tree's copy of the script (functions defined before its
 # dispatch); gate_build is the real one. arbace_version is called after the copying and before the swap.
 sed -i '/^case \${1:-} in$/i\
-build() { [ -z "${BUILD_LOG:-}" ] || echo b >> "$BUILD_LOG"; sleep "${BUILD_SLEEP:-0}"; mkdir -p "$dir/amd64/x" "$dir/aot" "$dir/j2g" "$dir/j2g-tests"; rm -f "$dir/j2g-tests/edge-asked.edn"; [ -z "${STUB_NO_AOT:-}" ] || rm -rf "$dir/aot"; echo new > "$dir/amd64/arbace"; echo new > "$dir/amd64/arbace-tests"; chmod +x "$dir/amd64/arbace" "$dir/amd64/arbace-tests"; : > "$dir/aot.key"; : > "$dir/aot.runtime"; [ -n "${STUB_NO_ASKED:-}" ] || echo "{}" > "$dir/j2g-tests/edge-asked.edn"; }\
+build() { [ -z "${STUB_EDIT:-}" ] || echo "; edited" >> "$root/arbace/during.ae"; [ -z "${BUILD_LOG:-}" ] || echo b >> "$BUILD_LOG"; sleep "${BUILD_SLEEP:-0}"; mkdir -p "$dir/amd64/x" "$dir/aot" "$dir/j2g" "$dir/j2g-tests"; rm -f "$dir/j2g-tests/edge-asked.edn"; [ -z "${STUB_NO_AOT:-}" ] || rm -rf "$dir/aot"; echo new > "$dir/amd64/arbace"; echo new > "$dir/amd64/arbace-tests"; chmod +x "$dir/amd64/arbace" "$dir/amd64/arbace-tests"; : > "$dir/aot.key"; : > "$dir/aot.runtime"; [ -n "${STUB_NO_ASKED:-}" ] || echo "{}" > "$dir/j2g-tests/edge-asked.edn"; }\
 build_tests() { :; }\
 arbace_version() { ls "$cache/amd64" > "'"$T"'/during.ls" 2>&1; ls "$cache" >> "'"$T"'/during.ls" 2>&1; echo version; }' "$r/bin/arbace-go"
 KEY=$("$r/bin/arbace-go" --gate-key 2>"$T/key.err"); K20=${KEY:0:20} # the script is another file now
@@ -134,6 +136,25 @@ mkdir_exe "$T/legacy" "$(printf f%.0s $(seq 64))"; echo v > "$T/legacy/version.e
 ( export ARBACE_GATE_CACHE=$T/legacy; run )
 if [ "$(status)" = 0 ] && [ ! -e "$T/legacy/amd64/old-marker" ] && [ "$(cat "$T/legacy/key")" = "$KEY" ]; then ok "a build's directory under another name replaced"
 else bad "a legacy build directory: status $(status): $(tail -2 "$T/out")"; fi
+
+# seed-audit-1223: what the key does not hold never reaches the shared store, each with nothing kept at the key: a source edited
+# while the build ran (its control: the same build without the edit is kept, above and below), a toolchain of the same VERSION
+# with other sources, a variable the build depends on; until then each was kept at the key and hit from then on
+notkept() { # notkept NAME WHY: the last run failed, saying WHY, and left no directory at the key
+  if [ "$(status)" != 0 ] && grep -q "$2" "$T/out" && [ ! -e "$ARBACE_GATE_EXES/$K20" ] && [ -z "$(leftovers)" ]; then ok "$1: not kept"
+  else bad "$1: status $(status), at the key: $(ls "$ARBACE_GATE_EXES/$K20" 2>&1 | tr '\n' ' '): $(tail -2 "$T/out")"; fi
+  rm -rf "${ARBACE_GATE_EXES:?}/$K20"
+}
+rm -rf "${ARBACE_GATE_EXES:?}/$K20"
+( export STUB_EDIT=1; run ); rm -f "$r/arbace/during.ae"
+notkept "a source edited during the build" "its inputs changed during the build"
+cp -r "$T/goroot" "$T/goroot2"; echo '// patched' >> "$T/goroot2/src/runtime/x.go"
+[ "$(ARBACE_GOROOT=$T/goroot2 "$r/bin/arbace-go" --gate-key)" = "$KEY" ] || bad "the patched toolchain has a key of its own: the case below shows nothing"
+( export ARBACE_GOROOT=$T/goroot2; run ); notkept "another toolchain of the same VERSION" "not the pinned toolchain"
+for v in ARBACE_AOT=0 ARBACE_GO_SYMBOLS=1 J2G_GO_EXE=/bin/true REPR_GO_EXE=/bin/true JRT_CONV=/x J2G_SPLIT=0; do
+  ( export "$v"; run ); notkept "$v" "${v%%=*} set"
+done
+run; [ "$(status)" = 0 ] && [ "$(cat "$ARBACE_GATE_EXES/$K20/key")" = "$KEY" ] && ok "the same build with none of them: kept" || bad "the plain build: $(tail -2 "$T/out")"
 
 # a trailing slash, or a . or .. as the last name, in ARBACE_GATE_CACHE (review 051, B)
 mkdir_exe "$ARBACE_GATE_EXES/$K20" stale; echo v > "$ARBACE_GATE_EXES/$K20/version.edn"
