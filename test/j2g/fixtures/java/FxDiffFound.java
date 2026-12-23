@@ -79,4 +79,20 @@ public class FxDiffFound {
     for (int a = 0; a < 3; a++) try { s += leaves(a); } catch (IllegalStateException e) { s += e.getMessage() + n + " "; }
     return s + noValue(1) + noValue(2) + boxed(3) + take();
   }
+
+  interface Mine { default String mine() { return "mine"; } }
+  /** A lambda of the JDK's interface and one of the program's: its class names both. */
+  public static String tIntersectionLambda() {
+    int k = n;
+    Object o = (java.util.function.Supplier<String> & Mine) () -> "s" + (k - k);
+    return ((java.util.function.Supplier<?>) o).get() + ((Mine) o).mine();
+  }
+
+  enum Never { A, B }
+  /** A switch of null over an enum no constant of which is ever made: a NullPointerException, as over any other. */
+  public static String tNeverMade() {
+    Never e = null; int j = 0;
+    try { switch (e) { case A: j = 1; default: j = 2; } } catch (NullPointerException x) { return "null " + j; }
+    return "no " + j;
+  }
 }
