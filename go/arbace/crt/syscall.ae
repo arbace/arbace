@@ -27,6 +27,7 @@
   ^{:line 26} [^{:val 20} eNOTDIR 20]
   ^{:line 27} [^{:val 21} eISDIR 21]
   ^{:line 28} [^{:val 22} eINVAL 22]
+  [^{:val 24} eMFILE 24]
   ^{:line 29} [^{:val 25} eNOTTY 25]
   ^{:line 30} [^{:val 29} eSPIPE 29]
   ^{:line 31} [^{:val 32} ePIPE 32]
@@ -167,11 +168,13 @@ the handler's: SI_USER (0, kill), SI_KERNEL (0x80, ITIMER_REAL's), the first mad
     ^{:tag uint64 :doc "ownpend is the main thread's own queue before the first clone (Task.sigpend; Threads moves it).\n"} ownpend
     ^{:tag (array 65 int32) :doc "owncode is ownpend's si_codes (Task.sigcode).\n"} owncode
     ^{:tag int32 :doc "SigCode is the si_code of the signal whose handler Handler is about to run (deliver), for its siginfo.\n"} SigCode
+    ^{:tag int :doc "SigPid is that signal's si_pid, 0 where its si_code names no sender (its si_uid is root's, 0, as getuid's).\n"} SigPid
     ^{:tag bool :doc "ownWake says Wake is crt's own, made for ITIMER_REAL (ci's), not a machine's (rv64i's, a64i's).\n"} ownWake
     ^{:tag (map int (* childProc))} procs
     ^{:tag (slice int) :doc "kids is procs's pids in the order they were made (child), as Linux's children list (wait-both-ended-run).\n"} kids
     ^{:tag (chan bool) :doc "reaped has a token when a child's host wait (childProc's wait) has ended: wait4(-1)'s wake (waitAny).\n"} reaped
     ^{:tag int} nextFake
+    ^{:tag (array 16 (array 2 uint64)) :doc "rlims is the resource limits, each its soft and its hard one (prlimit).\n"} rlims
     ^{:line 99 :tag time/Time} start))
 
 
@@ -196,6 +199,9 @@ the handler's: SI_USER (0, kill), SI_KERNEL (0x80, ITIMER_REAL's), the first mad
       (aset (.-fds s) 0 (addr (lit sysFd :of (addr (lit sysFile :rd stdin :chr true :refs 1 :flags syscall/O_RDONLY)))))
       (aset (.-fds s) 1 (addr (lit sysFd :of (addr (lit sysFile :wr stdout :chr true :refs 1 :flags syscall/O_WRONLY)))))
       (aset (.-fds s) 2 (addr (lit sysFd :of (addr (lit sysFile :wr stderr :chr true :refs 1 :flags syscall/O_WRONLY)))))
+      (range [i (.-rlims s)]
+        (aset (.-rlims s) i (lit (array 2 uint64) (bit-not (conv uint64 0)) (bit-not (conv uint64 0)))))
+      (aset (aget (.-rlims s) rlimitStack) 0 StackSize)
       ^{:line 123} s)))
 
 
@@ -249,10 +255,17 @@ the handler's: SI_USER (0, kill), SI_KERNEL (0x80, ITIMER_REAL's), the first mad
   (.-Machine s))
 
 
-^{:go/end 169} (go/method alloc ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^int min ^bool cloexec]
+^{:go/end 169} (go/method alloc "alloc gives the description the lowest free descriptor from min on; EMFILE when RLIMIT_NOFILE leaves none, a description
+no descriptor has then closed.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^int min ^bool cloexec]
   (let [fd min]
     (while (!= (aget (.-fds s) fd) nil)
       (inc! fd))
+
+    (when (not (.fdRoom s fd))
+      (when (and (== (.-refs of) 0) (!= (.-f of) nil))
+        (.Close (.-f of)))
+      (return (- eMFILE)))
 
     (inc! (.-refs of))
     (aset (.-fds s) fd (addr (lit sysFd :of of :cloexec cloexec)))
@@ -519,24 +532,28 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
         (.Store64 (.-M s) a1 (bit-and (.pendingHere s) (.-mask s)))
         (return 0))
-      (case [16] ; ioctl: nothing is a terminal; FIONBIO, FIOCLEX and FIONCLEX as fcntl's (RE6: std's read2 sets its pipes
-        ;; non-blocking so: its reads and writes answer EAGAIN where they would wait, poll waiting for them: pollReady)
+      (case [16] ; ioctl: FIONREAD and TIOCGWINSZ the host's answer for the descriptor (askHost); FIONBIO, FIOCLEX and FIONCLEX as
+        ;; fcntl's (RE6: std's read2 sets its pipes non-blocking so: its reads and writes answer EAGAIN where they would wait, poll
+        ;; waiting for them: pollReady); any other ENOTTY
         (let [e (aget (.-fds s) (fdArg a1))]
-          (when (and (!= e nil) (.-opath (.-of e))) ; queue 309: O_PATH's
+          (when (== e nil)
+            (when (.hostFd s (fdArg a1)) ; the host's own (HostFds): no ioctl of it is built
+              (return (- eNOTTY)))
+            (return (- eBADF)))
+
+          (when (.-opath (.-of e)) ; queue 309: O_PATH's
             (return (- eBADF)))
 
           (switch a2
+            (case [0x541b 0x5413] ; FIONREAD, TIOCGWINSZ
+              (return (.askHost s (.-of e) a2 a3)))
             (case [0x5421] ; FIONBIO
-              (when (== e nil)
-                (return (- eBADF)))
               (if (!= (.Load32 m a3) 0)
                 (set! (.-flags (.-of e)) (bit-or (.-flags (.-of e)) oNonblock))
                 (set! (.-flags (.-of e)) (bit-and-not (.-flags (.-of e)) oNonblock)))
               (.syncHost (.-of e))
               (return 0))
             (case [0x5451 0x5450] ; FIOCLEX, FIONCLEX
-              (when (== e nil)
-                (return (- eBADF)))
               (set! (.-cloexec e) (== a2 0x5451))
               (return 0))))
         (return (- eNOTTY)))
@@ -599,8 +616,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return 0))
       (case [25]
         (return (.mremap s a1 a2 a3 (conv int a4))))
-      (case [28] ; madvise
-        (return 0))
+      (case [28]
+        (return (.madvise s a1 a2 (conv int (conv int32 a3)))))
       (case [32] ; dup
         (let [of (.get s (fdArg a1))]
           (when (== of nil)
@@ -621,6 +638,9 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
                 (return (- eINVAL)))
 
               (return (conv int64 nfd)))
+
+            (when (not (.fdRoom s nfd))
+              (return (- eBADF)))
 
             (when (!= (aget (.-fds s) nfd) nil)
               (.release s nfd))
@@ -903,12 +923,11 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
           (return 0)))
       (case [97] ; getrlimit
-        (return (.rlimit s a1 a2)))
+        (return (.prlimit s 0 a1 0 a2)))
+      (case [160] ; setrlimit
+        (return (.prlimit s 0 a1 a2 0)))
       (case [302] ; prlimit64
-        (when (== a4 0)
-          (return 0))
-
-        (return (.rlimit s a2 a4)))
+        (return (.prlimit s (conv int (conv int32 a1)) (conv uint64 (conv uint32 a2)) a3 a4)))
       (case [102 104 107 108] ; getuid, getgid, geteuid, getegid
         (return 0))
       (case [110] ; getppid
@@ -977,8 +996,11 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (return e))
 
           (let [(values sec nsec ok) (.clockNow s (fdArg a1))]
-            (when (not ok)
+            (when (or (not ok) (== (fdArg a1) clockThreadCPU)) ; the thread's own time never passes while it sleeps
               (return (- eINVAL)))
+
+            (when (== (fdArg a1) clockProcessCPU) ; a sleep until the process has computed so long: not built
+              (return (- eOPNOTSUPP)))
 
             (when (!= (bit-and a2 1) 0) ; TIMER_ABSTIME
               (set! d - (+ (* (conv time/Duration sec) time/Second) (conv time/Duration nsec))))
@@ -1029,7 +1051,10 @@ wall clocks), false for a clock crt does not know.
     (return (+ (* sec 1000000000) nsec) ok)))
 
 
-^{:go/end 652} (go/method clockNow [^{:tag (* Sys)} s ^int id] :results [^int64 sec ^int64 nsec ^bool ok]
+^{:go/end 652} (go/method clockNow "clockNow is clock id's time: REALTIME the wall clock's, the processor time clocks the host process's
+(hostCPUClock: as getrusage, the program is the process, a thread's own time not kept apart; crt-silent-1223: they gave the time
+since the start, so clock() counted a sleep), every other one the time since the start plus 1000 s.
+" [^{:tag (* Sys)} s ^int id] :results [^int64 sec ^int64 nsec ^bool ok]
   (when (or (< id 0) (> id 11))
     (return 0 0 false))
 
@@ -1037,8 +1062,16 @@ wall clocks), false for a clock crt does not know.
     (let [t (time/Now)]
       (return (.Unix t) (conv int64 (.Nanosecond t)) true)))
 
+  (when (or (== id clockProcessCPU) (== id clockThreadCPU))
+    (let [(values cs cn err) (hostCPUClock)]
+      (return cs cn (== err nil))))
+
   (let [d (+ (conv int64 (time/Since (.-start s))) (* 1000 1.0E9))]
     (return (/ d 1.0E9) (% d 1.0E9) true)))
+
+(go/const "The clocks of processor time (linux/time.h): the process's, which musl's clock() reads, and the thread's.\n"
+  [^{:val 2} clockProcessCPU 2]
+  [^{:val 3} clockThreadCPU 3])
 
 
 ^{:go/end 663} (go/method doRead "doRead reads b from the description: with several threads and a description whose host read may block, on a
@@ -1420,6 +1453,36 @@ read takes as many as it asks (emu-protect-1223's reading: the next read gave th
         (return (eno err)))
       0)))
 
+(go/method askHost "askHost is ioctl's FIONREAD (the bytes a read would find: a pipe's, a file's after its offset) and TIOCGWINSZ (a terminal's
+struct winsize) as the host answers them for the description's file, the bytes of a read a signal interrupted (pend) counted with
+the pipe's; ENOTTY for a directory and for a stream in memory (crt-silent-1223: ENOTTY for every one).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 req ^uint64 a]
+  (let [f (.hostFile s of)]
+    (when (== f nil) ; a standard stream the runner gave no host file for (mayBlock)
+      (when [(values x ok) (assert (* os/File) (.-rd of))] ok
+        (set! f x))
+      (when [(values x ok) (assert (* os/File) (.-wr of))] ok
+        (set! f x)))
+    (when (or (== f nil) (.-dir of))
+      (return (- eNOTTY)))
+
+    (let [b (make (slice byte) 8)]
+      (when [err (hostIoctl f (conv uintptr req) b)] (!= err nil)
+        (return (eno err)))
+
+      (when (== req 0x541b)
+        (let [n (.Uint32 binary/LittleEndian b)]
+          (when [op (.-pend of)] (!= op nil)
+            (select
+              (case (<! (.-done op))
+                (set! n + (conv uint32 (- (.-n op) (.-off op)))))
+              (default)))
+          (.Store32 (.-M s) a n)
+          (return 0)))
+
+      (.Put (.-M s) a b)
+      0)))
+
 (go/method getrusage "getrusage is getrusage(2): who RUSAGE_SELF (0) or RUSAGE_THREAD (1) the host process's usage, as the program is
 the process (a thread's own usage not kept apart), RUSAGE_CHILDREN (-1) the host's children's (the processes execve ran), else
 EINVAL; struct rusage's 144 bytes put at a (its times, ru_maxrss in KiB, the counts). It was ENOSYS; the c-left-rows re-check's
@@ -1670,6 +1733,9 @@ after the wait with several threads, as readInto), put across them in order (Mem
         (default
           (return (- eINVAL))))
 
+      (when (not (.room s)) ; before O_CREAT makes the file, as do_sys_open takes the descriptor first
+        (return (- eMFILE)))
+
       (when (!= (bit-and flags oCreat) 0)
         (set! gf bit-or os/O_CREATE))
 
@@ -1729,6 +1795,10 @@ after the wait with several threads, as readInto), put across them in order (Mem
         ^{:line 774} rfd (.alloc s (addr (lit sysFile :f r :flags (bit-or syscall/O_RDONLY (bit-and flags oNonblock)))) 0 cx)
         ^{:line 775} wfd (.alloc s (addr (lit sysFile :f w :flags (bit-or syscall/O_WRONLY (bit-and flags oNonblock)))) 0 cx)
         ^{:line 776} b (make (slice byte) 8)]
+      (when (< wfd 0) ; RLIMIT_NOFILE leaves no room for both
+        (when (>= rfd 0)
+          (.release s (conv int rfd)))
+        (return wfd))
       (.PutUint32 binary/LittleEndian b (conv uint32 rfd))
       (.PutUint32 binary/LittleEndian (subslice b 4) (conv uint32 wfd))
       (.Put (.-M s) ptr b)
@@ -1742,7 +1812,7 @@ after the wait with several threads, as readInto), put across them in order (Mem
 
     (switch cmd
       (case [0 1030] ; F_DUPFD, F_DUPFD_CLOEXEC
-        (when (< (conv int32 arg) 0)
+        (when (or (< (conv int32 arg) 0) (not (.fdRoom s (conv int (conv int32 arg)))))
           (return (- eINVAL)))
 
         (return (.alloc s (.-of e) (conv int (conv int32 arg)) (== cmd 1030))))
@@ -1893,7 +1963,7 @@ ready, a timeout's wait is nanosleep's (sleep).
 (pollWait; below 0: no timeout); -EINTR when a signal interrupts the wait (Linux never restarts poll after a handler, SA_RESTART or
 not). n past RLIMIT_NOFILE's 65536 is EINVAL.
 " ^int64 [^{:tag (* Sys)} s ^uint64 ptr ^uint64 n ^time/Duration d]
-  (when (> n (<< 1 16))
+  (when (or (> n (<< 1 16)) (> n (aget (aget (.-rlims s) rlimitNofile) 0)))
     (return (- eINVAL)))
 
   (let [m (.-M s)
@@ -2068,11 +2138,12 @@ not). n past RLIMIT_NOFILE's 65536 is EINVAL.
         (return (- eINVAL)))
 
       (.Unmap (.-M s) addr size)
-      (.Map (.-M s) addr size false "mmap")
+      (set! (.-shared (.Map (.-M s) addr size false "mmap")) (== (bit-and flags 1) 1))
       (.protect s addr size prot)
       (return (conv int64 addr)))
 
     (let [a (.Mmap (.-M s) addr size)]
+      (set! (.-shared (.find (.-M s) a 1)) (== (bit-and flags 1) 1)) ; MAP_SHARED, MAP_SHARED_VALIDATE (madvise)
       (.protect s a size prot)
       (conv int64 a))))
 
@@ -2131,8 +2202,34 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
           (.Unmap (.-M s) (conv uint64 a) size)
           (return (eno err)))
 
+        (set! (.-Name (.find (.-M s) (conv uint64 a) 1)) "copy") ; no anonymous mapping for madvise (advise)
         (.protect s (conv uint64 a) size prot)
         a))))
+
+
+(go/var ^{:tag uint64 :doc "hostPage is the size of the host's pages.\n"} hostPage (conv uint64 (os/Getpagesize)))
+
+(go/method madvise "madvise is madvise(2) with Linux's checks (EINVAL for an advice it does not know, an address inside a page, a length that
+wraps; ENOMEM for a range with a hole, once the rest is done). MADV_DONTNEED: private anonymous pages (mmap's, the heap's, the
+stack's) read as zeros afterwards, a shared anonymous mapping keeps its bytes, a file's mapping is the host's to answer (the file's
+bytes again for a private one). EOPNOTSUPP, which Linux never answers here, for what crt cannot do: the program's static data (its
+first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices. The others are hints, which change no byte
+(crt-silent-1223: every call answered 0 and kept the bytes).
+" ^int64 [^{:tag (* Sys)} s ^uint64 a ^uint64 length ^int advice]
+  (let [drop false]
+    (switch advice
+      (case [0 1 2 3 8 10 11 12 13 14 15 16 17 18 19 20 21 22 23 25])
+      (case [4 24] ; MADV_DONTNEED, MADV_DONTNEED_LOCKED
+        (set! drop true))
+      (case [9 100 101 102 103] ; MADV_REMOVE, MADV_HWPOISON, MADV_SOFT_OFFLINE, MADV_GUARD_INSTALL, MADV_GUARD_REMOVE
+        (return (- eOPNOTSUPP)))
+      (default
+        (return (- eINVAL))))
+
+    (when (or (!= (% a PageSize) 0) (> length (- (bit-not (conv uint64 0)) PageSize)) (< (+ a (pageUp length)) a))
+      (return (- eINVAL)))
+
+    (.advise (.-M s) a (+ a (pageUp length)) drop)))
 
 
 (go/const ^{:tag uint64 :val 140737488355328 :doc "userTop is the end of x86-64's user address space (47 bits, Linux's TASK_SIZE rounded up).\n"} userTop 0x800000000000)
@@ -2175,7 +2272,11 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
         (set! p (.End b))))
 
     (let [a (.Mmap m 0 newsz)
-          ^uint64 prot 3]
+          ^uint64 prot 3
+          g (.find m (conv uint64 a) 1)]
+      (set! (.-shared g) (.-shared f)) ; madvise's MADV_DONTNEED answers for the bytes as for the old ones (advise)
+      (when [h (.-host f)] (and (!= h nil) (.-file h))
+        (set! (.-Name g) "copy"))
       (set! p old)
       (while (< p e)
         (let [b (.Slab m p)
@@ -2195,17 +2296,54 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
       (conv int64 a))))
 
 
-^{:go/end 910} (go/method rlimit ^int64 [^{:tag (* Sys)} s ^uint64 res ^uint64 ptr]
-  (when (>= res 16)
-    (return (- eINVAL)))
+(go/method prlimit "prlimit is prlimit64(2), and getrlimit and setrlimit with it: the limit at new (0: none) set, the one before it stored at old
+(0: nowhere), in Linux's order (EFAULT, ESRCH, EINVAL for a resource past the last and for a soft limit above the hard one). crt
+keeps what it can and shows it again: RLIMIT_NOFILE, which binds the descriptors (alloc), and the limits that bind nothing a crt
+program does (a core file's size, the locked memory's, which root passes). A soft limit crt would not enforce (the processor time,
+a file's size, the data's, the stack's, the address space's) is EOPNOTSUPP unless it is the one it has, and so are a child's
+limits; a child does not get the program's (crt-silent-1223: every call answered 0, the new limit dropped).
+" ^int64 [^{:tag (* Sys)} s ^int pid ^uint64 res ^uint64 new ^uint64 old]
+  (let [m (.-M s)
+        ^uint64 cur 0
+        ^uint64 most 0]
+    (when (!= new 0)
+      (set! (values cur most) (values (.Load64 m new) (.Load64 m (+ new 8)))))
 
-  ^{:go/breaks [5]} (let [cur (bit-not (conv uint64 0))]
-    (when (== res 3) ; RLIMIT_STACK
-      (set! cur StackSize))
+    (when (and (!= pid 0) (!= pid sysPid) (not (.IsThread s pid)))
+      (when (!= (aget (.-procs s) pid) nil)
+        (return (- eOPNOTSUPP)))
+      (return (- eSRCH)))
 
-    (.Store64 (.-M s) ptr cur)
-    (.Store64 (.-M s) (+ ptr 8) (bit-not (conv uint64 0)))
-    0))
+    (when (or (>= res 16) (> cur most))
+      (return (- eINVAL)))
+
+    (let [l (addr (aget (.-rlims s) res))
+          was (deref l)]
+      (when (!= new 0)
+        (when (!= cur (aget was 0))
+          (switch res
+            (case [0 1 2 rlimitStack 9] ; RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_AS
+              (return (- eOPNOTSUPP)))))
+        (aset @l 0 cur)
+        (aset @l 1 most))
+
+      (when (!= old 0)
+        (.Store64 m old (aget was 0))
+        (.Store64 m (+ old 8) (aget was 1)))
+      0)))
+
+(go/const "The resources crt gives a meaning (asm-generic/resource.h).\n"
+  [^{:val 3} rlimitStack 3]
+  [^{:val 7} rlimitNofile 7])
+
+(go/method room "room is whether RLIMIT_NOFILE leaves a descriptor free.\n" ^bool [^{:tag (* Sys)} s]
+  (let [fd 0]
+    (while (!= (aget (.-fds s) fd) nil)
+      (inc! fd))
+    (.fdRoom s fd)))
+
+(go/method fdRoom "fdRoom is whether the descriptor fd is below RLIMIT_NOFILE's soft limit.\n" ^bool [^{:tag (* Sys)} s ^int fd]
+  (< (conv uint64 fd) (aget (aget (.-rlims s) rlimitNofile) 0)))
 
 
 ^{:go/end 922} (go/method rename ^int64 [^{:tag (* Sys)} s ^int od ^uint64 op ^int nd ^uint64 np]
@@ -3087,6 +3225,9 @@ it came from (SigCode, the handler's siginfo).
 
 
                 (set! (.-SigCode s) code)
+                (set! (.-SigPid s) 0)
+                (when (or (== code 0) (== code -6)) ; SI_USER, SI_TKILL: only the program itself sends one
+                  (set! (.-SigPid s) sysPid))
                 (set! ran ((.-Handler s) sig h))))
 
             (set! (.-mask s) old)

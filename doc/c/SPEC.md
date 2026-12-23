@@ -2642,7 +2642,7 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   43.6 ns a turn before and 45.7 after with no thread or timer, 44.4 and 46.7 with `Watch` set (+5% both; counting each turn
   against the budget had cost +17%), accepted for the interpreter (the coordinator, 2026-12-23); compiled by cf2g with a
   thread (its Go counts), 1.01 ns a turn without the count and 0.97 with it (no difference past the noise). The limits:
-  `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt counts no process time; Linux keeps them); a signal reaches a
+  `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt raises nothing by the processor time; Linux keeps them); a signal reaches a
   computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
   (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the deadlock fault, 134 (one thread with no timer
   armed and no child; several, the scheduler's), and with a child alive it waits on, though crt never sends `SIGCHLD`. `wait4`
@@ -2653,6 +2653,21 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   wait-both-ended-run, where it took them in Go's map order; wait4-intr-run; F3: the host's wait held the thread to the
   child's end); crt never sends `SIGCHLD` and no signal from outside the process reaches the program (a child's `kill` of its
   parent: `getppid` answers 1).
+- **Answers of the process and the host** (crt-silent-1223; each was given in silence, the call answering as if done):
+  `CLOCK_PROCESS_CPUTIME_ID`, and so musl's `clock()`, is the host process's processor time, as `getrusage` reports it (the
+  runner's own reading and compiling of the program counted), and `CLOCK_THREAD_CPUTIME_ID` the same, a thread's own time not
+  kept apart (clock-cpu-run; they gave the time since the start plus 1000 s, so a sleep counted). `madvise` checks as Linux
+  does, and `MADV_DONTNEED` makes private anonymous pages read as zeros, keeps a shared mapping's bytes and gives a file's
+  mapping the host's own answer (madvise-dontneed-run); the other advices change no byte. `setrlimit` and `prlimit64` keep a
+  limit that binds nothing a crt program does and `RLIMIT_NOFILE`, which binds the descriptors, and `getrlimit` shows them
+  (rlimit-set-run). A handler's `si_pid` and `si_uid` are the program's own for `kill`, `tkill` and a `SIGPIPE`
+  (handler-pid-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
+  closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
+  (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_STACK`,
+  `RLIMIT_AS`), `MADV_DONTNEED` of static data (its first bytes are not kept) or of a file's mapping `mremap` grew (a copy),
+  `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
+  `prlimit64`. The limits: a child process does not get the program's resource limits; under `ci run` a terminal's size is
+  asked of the standard input and error alone, the output's writer being ci's own buffer; `tcgetattr` is `ENOTTY`.
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
