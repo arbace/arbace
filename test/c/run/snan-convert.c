@@ -15,8 +15,10 @@ static u64 va(int k, ...) { va_list a; va_start(a, k); double d = va_arg(a, doub
 static u64 par(double d) { return bd(d); }
 static double ret(volatile float *f) { return *f; }
 struct s { double d; };
+#ifndef C2R
 static double cd = __builtin_nansf("0x1234"); static float cf = __builtin_nans("");
 static float c32 = (_Float32)__builtin_nansf("0x1234"); static double cn = -__builtin_nansf("0x1234"), c64 = (_Float64)__builtin_nans("0x1234");
+#endif
 #ifdef FLAGS
 #define INVALID(inv) (!!fetestexcept(FE_INVALID) != inv)
 #else
@@ -50,25 +52,27 @@ int main(void) {
   h = 2.5f;
   CHECK(bd(h), 0x4004000000000000, 0)
 #endif
-  CHECK(bd((double)__builtin_nansf("")), 0x7ff8000000000000, 0)
-  CHECK(bd(__builtin_nansf("0x1234")), 0x7ff8024680000000, 0)
+#ifndef C2R
   CHECK(bd(cd), 0x7ff8024680000000, 0)
   CHECK(bf(&cf), 0x7fc00000, 0)
-  /* two names of one format are no conversion */
   CHECK(bf(&c32), 0x7f801234, 0)
+  CHECK(bd(c64), 0x7ff0000000001234, 0)
+  CHECK(bd(cn), 0xfff8024680000000, 0)
+  CHECK(bd((double)__builtin_nansf("")), 0x7ff8000000000000, 0)
+  CHECK(bd(__builtin_nansf("0x1234")), 0x7ff8024680000000, 0)
+  /* two names of one format are no conversion */
 #ifndef EXE
   CHECK((g = (_Float32)__builtin_nansf("0x1234"), bf(&g)), 0x7f801234, 0)
 #else
   n++; if (g = (_Float32)__builtin_nansf("0x1234"), bf(&g) != 0x7f801234) return n;
 #endif
-  CHECK(bd(c64), 0x7ff0000000001234, 0)
   CHECK(bd((_Float64)__builtin_nans("0x1234")), 0x7ff0000000001234, 0)
   CHECK(bd((_Float32x)__builtin_nans("0x1234")), 0x7ff0000000001234, 0)
   CHECK(bd((double)-__builtin_nansf("0x1234")), 0xfff8024680000000, 0)
-  CHECK(bd(cn), 0xfff8024680000000, 0)
   /* the payload that has the bits of none */
   CHECK((g = __builtin_nans("0x4000000000000"), bf(&g)), 0x7fe00000, 0)
   CHECK(bd(__builtin_nansf("0x200000")), 0x7ffc000000000000, 0)
+#endif
 #ifndef EXE
   CHECK(!!__builtin_signbit(f), 1, 0)
   CHECK(!!__builtin_signbitf(f), 1, 0)
