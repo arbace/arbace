@@ -1,0 +1,470 @@
+(ns arbace.kernel.asm.arm64-judge
+  "arm64's meaning table judged (CRS23 A8; doc/core/SPEC.md §47.3), as amd64's is (arbace.kernel.asm.amd64-judge, §46.3): every record of
+  test/core/mach/arm64.edn with operands and states of its own, run three ways, by the statements (arbace.kernel.asm.meaning/run), by this
+  processor and by a64i, and what each leaves compared: the registers, NZCV, TPIDR_EL0, memory and whether control went to the target.
+  The processor and a64i run one static executable written here: for each state a block that loads it from its slot (X28 holds the
+  slot's address and is never an operand), runs the instruction, and stores what it left into the same slot; the slots are written to
+  the standard output at the end."
+  (:require [arbace.asm.arm64.decode :as d]
+            [arbace.kernel :as k]
+            [arbace.kernel.asm.arm64 :as a]
+            [arbace.kernel.asm.meaning :as m]
+            [arbace.string :as str])
+  (:import (java.io File FileOutputStream)
+           (java.nio ByteBuffer ByteOrder)
+           (java.util Random)))
+
+(set! *warn-on-reflection* true)
+(set! *unchecked-math* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the layout: a slot is X0..X30 (X28 the slot's own address), SP, NZCV, TPIDR_EL0, the mark that control did not go away, 256 bytes of
+;; memory. The memory every address points into is at scratch, a page below the code, so that a literal's load reaches it
+
+(def ^:private xs '[X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 X18 X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 FP LR])
+(def ^:private kept (vec (remove #{'X28} xs)))
+(def ^:private flags '[N Z C V])
+(def ^:private code-at 0x400000)
+(def ^:private scratch-page 0x3f0000)
+(def ^:private scratch (+ (long scratch-page) 0x800))
+(def ^:private data-at 0x20000000)
+(def ^:private sp-at 248)
+(def ^:private nzcv-at 256)
+(def ^:private tpidr-at 264)
+(def ^:private goes-at 272)
+(def ^:private mem-at 280)
+(def ^:private mem-size 256)
+(def ^:private slot-size (+ (long mem-at) (long mem-size)))
+(def ^:private NZCV 55824)
+(def ^:private TPIDR 56962)
+
+(defn- enc [insn & ops] (a/encode-insn insn (vec ops) nil nil))
+(defn- words [& xs] (vec (apply concat xs)))
+(defn- mov-wide "X = N, a number of 32 bits." [x n] (words (enc "MOVZXi" x (bit-and (long n) 0xffff) 0) (enc "MOVKXi" x x (bit-and (bit-shift-right (long n) 16) 0xffff) 16)))
+(defn- ldr [x off] (enc "LDRXui" x 'X28 (quot (long off) 8)))
+(defn- str' [x off] (enc "STRXui" x 'X28 (quot (long off) 8)))
+
+(defn- head "The block's start: X28 the slot, memory, NZCV, TPIDR_EL0, SP and the registers in place." [slot]
+  (words (mov-wide 'X28 slot) (mov-wide 'X1 scratch)
+         (apply concat (for [i (range (quot (long mem-size) 8))] (concat (ldr 'X0 (+ (long mem-at) (* 8 i))) (enc "STRXui" 'X0 'X1 i))))
+         (ldr 'X0 nzcv-at) (enc "MSR" NZCV 'X0) (ldr 'X0 tpidr-at) (enc "MSR" TPIDR 'X0) (ldr 'X0 sp-at) (enc "ADDXri" 'SP 'X0 0)
+         (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (ldr x (* 8 i))))))
+(defn- stay "What runs only when control did not go to the target." [] (str' 'XZR goes-at))
+(defn- tail "The state saved into the slot." []
+  (words (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (str' x (* 8 i))))
+         (enc "MRS" 'X0 NZCV) (str' 'X0 nzcv-at) (enc "MRS" 'X0 TPIDR) (str' 'X0 tpidr-at) (enc "ADDXri" 'X0 'SP 0) (str' 'X0 sp-at)
+         (mov-wide 'X1 scratch)
+         (apply concat (for [i (range (quot (long mem-size) 8))] (concat (enc "LDRXui" 'X0 'X1 i) (str' 'X0 (+ (long mem-at) (* 8 i))))))))
+(def ^:private lead-size (delay (count (head 0))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; an instruction's operands, from a seed
+
+(defn- pick [^Random r xs] (nth xs (.nextInt r (count xs))))
+(def ^:private edges [0 1 -1 2 0x7f 0x80 0xff 0x7fff 0x8000 0xffff 0x7fffffff 0x80000000 0xffffffff 0x100000000 Long/MAX_VALUE Long/MIN_VALUE
+                      0x5555555555555555 -0x5555555555555556 63 64 31 32])
+(defn- directed-number
+  "The I-th register operand's number in the directed state G (§47.3): every pair of 0, 1, -1, the least and the greatest of its width,
+  the first operand fastest."
+  [w ^long g ^long i]
+  (nth (if (= 32 (long w)) [0 1 0xffffffff 0x80000000 0x7fffffff] [0 1 -1 Long/MIN_VALUE Long/MAX_VALUE]) (mod (quot g (long (Math/pow 5 i))) 5)))
+(defn- number [^Random r]
+  (case (.nextInt r 4) 0 (pick r edges) 1 (long (- (.nextInt r 300) 150)) 2 (bit-shift-right (.nextLong r) (.nextInt r 64)) (.nextLong r)))
+
+(defn- class-of [ty]
+  (let [t (d/table) o (get (:operands t) ty)]
+    (cond (get (:regclasses t) ty) ty (#{:rc :regop} (:kind o)) (:rc o) :else nil)))
+(defn- registers [ty] (vec (remove #{'X28 'W28} (map symbol (get (:regclasses (d/table)) (class-of ty))))))
+
+(def ^:private memory-records
+  #"^(LDR|STR|LDUR|STUR|LDP|STP|LDAR|STLR|LDAPR|LDADD|LDCLR|LDEOR|LDSET|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS)")
+(defn- memory? [insn] (and (re-find memory-records insn) (not (re-find #"l$" insn))))
+(defn- literal? [insn] (boolean (re-find #"^LDR(W|X|SW)l$" insn)))
+(defn- exact-place? "Accesses that must be aligned to their size: the atomic ones." [insn] (boolean (re-find #"^(LDAR|STLR|LDAPR|LDADD|LDCLR|LDEOR|LDSET|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS)" insn)))
+(defn- access-size
+  "The bytes an access moves: a pair's both, a single access's by its record's name."
+  [insn]
+  (let [size {"B" 1 "BB" 1 "SB" 1 "H" 2 "HH" 2 "SH" 2 "W" 4 "SW" 4 "X" 8}]
+    (cond (re-find #"^(LD|ST)P(W|SW)" insn) 8 (re-find #"^(LD|ST)PX" insn) 16
+          :else (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(SB|SH|SW|BB|HH|W|X)(W|X)?(ui|i|pre|post|roX|roW|l)$" insn)]
+                  (size s)
+                  (size (subs insn (dec (count insn))))))))
+(defn- unit "An access's unit, for a scaled offset." [insn] (if (re-find #"^(LD|ST)P" insn) (quot (long (access-size insn)) 2) (access-size insn)))
+
+(defn- immediate
+  "An immediate of the type TY; NI draws an int below its argument (at random, or directed: 0, the greatest, 1)."
+  [^Random r ni insn ty]
+  (let [mem (memory? insn)]
+    (case ty
+      ("addsub_shifted_imm32" "addsub_shifted_imm64") (bit-or (long (ni 4096)) (if (zero? (long (ni 4))) 4096 0))
+      ("logical_imm32" "logical_imm64")
+      (let [w (if (= ty "logical_imm32") 'u32 'u64)]
+        (loop [] (let [x (if (= w 'u32) (.nextInt r 4096) (.nextInt r 8192))] (if (try (m/bitmask w x) true (catch Exception _ false)) x (recur)))))
+      "movimm32_imm" (ni 65536)
+      "movimm32_shift" (* 16 (long (ni 2))) "movimm64_shift" (* 16 (long (ni 4)))
+      ("imm0_31" "imm32_0_31" "tbz_imm0_31_diag") (ni 32)
+      "imm0_63" (ni 64)
+      "tbz_imm32_63" (+ 32 (long (ni 32)))
+      ("imm32_0_15" "imm0_15") (ni 16)
+      "ccode" (ni 16)
+      "simm9" (if mem (- (long (ni 64)) 32) (- (long (ni 512)) 256))
+      ("simm7s4" "simm7s8") (- (long (ni 16)) 8)
+      ("uimm12s1" "uimm12s2" "uimm12s4" "uimm12s8") (ni 12)
+      ("ro_Wextend8" "ro_Wextend16" "ro_Wextend32" "ro_Wextend64" "ro_Xextend8" "ro_Xextend16" "ro_Xextend32" "ro_Xextend64")
+      (ni 4)
+      "arith_extendlsl64" (bit-or 0x18 (if (.nextBoolean r) 0x20 0) (long (ni 5)))
+      "barrier_op" (pick r [1 2 3 5 6 7 9 10 11 13 14 15])
+      "imm0_127" (ni 128)
+      ("am_b_target" "am_bl_target" "am_brcond" "am_tbrcond") :target
+      "am_ldrlit" 0
+      "adrlabel" (- (.nextInt r 2000000) 1000000)
+      "adrplabel" (- (.nextInt r 2000000) 1000000)
+      "mrs_sysreg_op" (pick r [NZCV TPIDR]) "msr_sysreg_op" (pick r [NZCV TPIDR])
+      (throw (ex-info (str "no operand of the type " ty) {:asm/class :judge :none true})))))
+
+(defn- directed-int
+  "Draws for the directed choices (§47.3): the K-th choice's immediates all 0, all the greatest, all 1, then at random."
+  [^Random r k]
+  (fn [n] (let [n (long n)] (case (long (mod (long k) 4)) 0 0 1 (dec n) 2 (min 1 (dec n)) (.nextInt r (int n))))))
+
+(defn- operands
+  "Operands for the record INSN, a tied one its tie's; a shifted register's kind and amount, an extended one's option and amount. DIRECTED:
+  nil, or the directed choice's number: its immediates from `directed-int`, and no destination the zero register."
+  [^Random r insn directed]
+  (let [ni (if directed (directed-int r directed) #(.nextInt r (int %)))
+        ss (d/slots-of insn) cls (keep #(class-of (:type %)) ss)
+        width (if (and (seq cls) (every? #(str/starts-with? % "GPR32") cls)) 32 64)
+        vs (reduce (fn [vs {:keys [name type tie]}]
+                     (assoc vs name
+                            (cond tie ::tie
+                                  (and (nil? type) (= name "shift")) (let [kind (.nextInt r (if (re-find #"^(ADD|SUB)" insn) 3 4))] (bit-or (bit-shift-left kind 6) (long (ni width))))
+                                  (and (nil? type) (= name "extend")) (bit-or (bit-shift-left (.nextInt r 8) 3) (long (ni 5)))
+                                  (class-of type) (pick r (if directed (vec (remove '#{XZR WZR} (registers type))) (registers type)))
+                                  :else (immediate r ni insn type))))
+                   {} ss)]
+    (mapv (fn [{:keys [name tie]}] (if tie (get vs tie) (get vs name))) ss)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a state for one instruction
+
+(defn- cell-of [t r] (let [v (get (:views t) r)] (if (vector? v) (first v) r)))
+(defn- slot-of "The slot's names of the operands by their record's names." [insn ops] (zipmap (map :name (d/slots-of insn)) ops))
+
+(defn- offset
+  "The memory operand's offset from its base, and the index register's value it needs (nil: none): a W index taken unsigned is not
+  negative."
+  [^Random r insn named]
+  (let [k (get named "offset")]
+    (cond (re-find #"ro[XW]$" insn) (let [e (long (get named "extend")) v (- (.nextInt r 24) 12)
+                                          v (if (and (re-find #"roW$" insn) (zero? (bit-and e 2))) (Math/abs v) v)
+                                          sh (if (odd? e) (Long/numberOfTrailingZeros (long (unit insn))) 0)]
+                                      [(bit-shift-left v sh) v])
+          (re-find #"post$" insn) [0 nil]
+          (re-find #"^(LD|ST)P" insn) [(* (long k) (long (unit insn))) nil]
+          (re-find #"ui$" insn) [(* (long k) (long (unit insn))) nil]
+          (and k (re-find #"(pre|i)$" insn)) [k nil]
+          :else [0 nil])))
+
+(defn- read-cells
+  "The cells of RS the statements SS read, in the order they first do: not a destination of set or put."
+  [rs ss]
+  (distinct (filter #(contains? rs %)
+                    (mapcat (fn [s] (tree-seq coll? #(if (and (seq? %) ('#{set put} (first %))) (nnext %) (seq %)) s)) ss))))
+
+(defn- state
+  "A state for the instruction placed P: its registers' numbers, its memory operand's base and index set so that it reads and writes memory
+  of the state (SP 16-aligned when it is the base, an atomic access aligned to its size), a register a branch goes by the tail's address.
+  nil when its operands allow none."
+  [t ^Random r {:keys [insn ops to directed g ss]}]
+  (let [named (slot-of insn ops)
+        rs (into {} (for [x kept] [x (number r)]))
+        ;; a directed state's register operands: the G-th of every pair of their edges
+        rs (if directed
+             (let [w (fn [c] (if (some #(and (= c (cell-of t %)) (str/starts-with? (str %) "W")) ops) 32 64))]
+               (reduce (fn [rs [i c]] (assoc rs c (directed-number (w c) g i))) rs (map-indexed vector (read-cells rs ss))))
+             rs)
+        rs (assoc rs 'SP (+ (long scratch) 128) 'TPIDR_EL0 (number r))
+        bs (byte-array mem-size)
+        _ (.nextBytes r bs)
+        bb (.order (ByteBuffer/wrap bs) ByteOrder/LITTLE_ENDIAN)
+        _ (dotimes [i 32] (when (zero? (.nextInt r 3)) (.putLong bb (int (* 8 i)) (long (number r)))))
+        size (long (or (access-size insn) 1))
+        rs (cond
+             (memory? insn)
+             (let [base (cell-of t (get named "Rn")) [off iv] (offset r insn named) index (when iv (cell-of t (get named "Rm")))
+                   align (long (if (= base 'SP) 16 (if (exact-place? insn) size 1)))
+                   b (bit-and (- (+ (long scratch) 64 (.nextInt r 64)) (long off)) (- align))
+                   rs (if index (assoc rs index (if (re-find #"roW$" insn) (bit-and 0xffffffff (long iv)) iv)) rs)]
+               (when (and (not= base index) (contains? rs base))
+                 (let [s (when (re-find #"^CAS" insn) (cell-of t (get named "Rs")))]
+                   (when (and s (contains? rs s) (.nextBoolean r))
+                     ;; the compared value found in memory half the time
+                     (let [v (long (get rs s))] (dotimes [i size] (aset bs (int (+ (- (+ b (long off)) (long scratch)) i)) (unchecked-byte (bit-shift-right v (* 8 i))))))))
+                 (assoc rs base b)))
+             (#{"BR" "BLR" "RET"} insn) (let [x (cell-of t (first ops))] (when (contains? rs x) (assoc rs x to)))
+             :else rs)]
+    (when rs
+      (merge rs {:memory bs} (into {} (for [f flags] [f (.nextInt r 2)]))))))
+
+(defn- byte-map [^bytes bs] (into {} (for [i (range mem-size)] [(+ (long scratch) (long i)) (bit-and 0xff (aget bs i))])))
+(defn- run-state
+  "What the statements leave of the state S; a refusal of the run (an address of no byte of the state's memory) is {:refused WHY}, which
+  differs from whatever the processor leaves."
+  [ss s]
+  (try (m/run ss (assoc (dissoc s :memory) :bytes (byte-map (:memory s))))
+       (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) {:refused (.getMessage e)} (throw e)))))
+
+(def ^:private unjudged
+  "Records no state of one thread judges: the exclusive pairs (the statements hold no reservation), the system call, and those that trap."
+  #"^(LDXR|LDAXR|STXR|STLXR|LDXP|LDAXP|STXP|STLXP|CLREX|SVC|BRK|UDF)")
+
+(defn- block-size [] (+ (long @lead-size) 4 (count (stay)) (count (tail))))
+
+(defn- placed
+  "The instruction's operands, bytes and statements at HERE: a literal's offset reaches the scratch page from there, a branch's target is
+  the tail's start (past `stay`)."
+  [t r insn ops here]
+  (let [ops (if (literal? insn) (assoc ops 1 (quot (- (+ (long scratch) 64 (* 8 (.nextInt ^Random r 8))) (long here)) 4)) ops)
+        numbers (mapv #(if (= :target %) 2 %) ops)
+        bs (a/encode-insn insn numbers nil nil)
+        back (a/decode-at bs 0)]
+    (when-not (and (= insn (:insn back)) (= numbers (vec (:ops back))))
+      (throw (ex-info "its bytes are another instruction's" {:asm/class :judge})))
+    {:ops ops :bytes bs :here here :to (+ (long here) 4 (count (stay)))
+     :ss (m/instance t insn ops nil {:pc here :next (+ (long here) 4)})}))
+
+(defn- choice
+  "One instruction to judge, N states, each in a block of its own from PLACE on: its operands, and for each state its bytes there, the state,
+  what the statements leave of it and the corners met (meaning/*corners*); or why none was found. Only the operands' own refusals draw
+  again: a record with no row for them, bytes that are another instruction's, a row's `refuse`, no state they allow. DIRECTED: as
+  `operands`, and the states' numbers too."
+  [t ^Random r insn place n directed fixed]
+  (let [at (fn [i] (+ (long place) (* (long i) (long (block-size))) (long @lead-size)))]
+    (loop [tries 0 why nil]
+      (if (= tries 80) (or why "no operands found")
+          (let [res (try
+                      (let [ops (or fixed (operands r insn (when directed (quot (long directed) 2))))
+                            _ (when (some #{'X28 'W28} ops) (throw (ex-info "X28 holds the slot" {:asm/class :judge})))
+                            p0 (placed t r insn ops (at 0))]
+                        (when-let [[_ why] (some #(when (= 'refuse (first %)) %) (:ss p0))] (throw (ex-info why {:asm/class :judge})))
+                        (loop [k 0 out []]
+                          (cond (= (count out) n) {:insn insn :ops (:ops p0) :states out}
+                                (= k (* 20 (long n))) (str (count out) " states of " n)
+                                :else (let [cm (atom {})
+                                            p (binding [m/*corners* cm] (placed t r insn ops (at (count out))))
+                                            s (state t r (assoc p :insn insn :directed directed :g (+ (* (long (or directed 0)) (long n)) (count out)))) e (when s (binding [m/*corners* cm] (run-state (:ss p) s)))]
+                                        (recur (inc k) (if (and s (not (:trap e))) (conj out [s e (:bytes p) @cm]) out))))))
+                      (catch arbace.lang.ExceptionInfo e
+                        (cond (:none (ex-data e)) [(.getMessage e)] (:asm/class (ex-data e)) (.getMessage e) :else (throw e))))]
+            (cond (string? res) (recur (inc tries) res) (vector? res) (first res) :else res))))))
+
+(defn- unmet
+  "The corners CM (meaning/*corners*) has not met: a condition, comparison, flag or corner of an operation not both ways, a destination only
+  ever the zero register. STATIC: those the instruction decides instead."
+  ([cm] (unmet cm false))
+  ([cm static]
+   (sort-by str (for [[[kind :as key] vs] cm
+                      :when (if static
+                              (and (= kind :static) (not (and (contains? vs true) (contains? vs false))))
+                              (case kind (:static :case) false :dest (not (contains? vs :register)) (not (and (contains? vs true) (contains? vs false)))))]
+                  key))))
+(defn- corners-of [cs] (apply merge-with into {} (for [c cs [_ _ _ cm] (:states c)] cm)))
+
+(def ^:private directed-choices "At most this many directed choices a record, after its V at random; at most 4 for its static corners." 16)
+
+(defn choices
+  "V choices for each record, in their places, the literal loads first (near the scratch page), and then directed ones while a corner is
+  not met: [[CHOICE ...] {INSTRUCTION WHY-NONE} {INSTRUCTION [CORNER ...]}], the last the corners still not met (§47.3)."
+  [t insns v n seed]
+  (let [insns (concat (filter literal? insns) (remove literal? insns)) per (* (long n) (long (block-size)))]
+    (loop [todo insns place (long code-at) out [] none (sorted-map) gaps (sorted-map)]
+      (if-let [[insn & more] (seq todo)]
+        (if (re-find unjudged insn)
+          (recur more place out (assoc none insn "not judged by states (an exclusive pair, a system call or a trap)") gaps)
+          (let [[cs place why]
+                (loop [i 0 place place cs [] why nil]
+                  (let [cm (corners-of cs) directed (when (>= i (long v)) (- i (long v)))
+                        go? (or (< i (long v))
+                                (and (seq cs) (or (and (< (long directed) (long directed-choices)) (seq (unmet cm)))
+                                                  (and (< (long directed) 4) (seq (unmet cm true))))))]
+                    (if-not go?
+                      [cs place why]
+                      ;; an even directed choice draws directed operands; an odd one takes again those of a choice that met an unmet corner
+                      ;; one way (else a random choice's), its states directed
+                      (let [u (set (unmet cm))
+                            at (when (and directed (odd? (long directed)))
+                                 (let [xs (vec (or (seq (filter (fn [c] (some u (keys (corners-of [c])))) cs)) (take v cs)))]
+                                   (nth xs (mod (quot (long directed) 2) (count xs)))))
+                            fixed (:ops at)
+                            c (choice t (Random. (hash (if directed [seed insn :directed directed] [seed insn i]))) insn place n directed fixed)]
+                        (if (map? c) (recur (inc i) (+ place per) (conj cs c) why) (recur (inc i) place cs c))))))]
+            (if (seq cs)
+              (let [u (unmet (corners-of cs))]
+                (recur more place (into out cs) none (if (seq u) (assoc gaps insn (vec u)) gaps)))
+              (recur more place out (assoc none insn why) gaps))))
+        [out none gaps]))))
+
+(defn- code "The code: a block for each state of each choice, then the slots written and the end." [cs]
+  (let [out (java.io.ByteArrayOutputStream.) put (fn [bs] (doseq [b bs] (.write out (int b))))
+        all (for [c cs [_ _ bs] (:states c)] bs)]
+    (doseq [[k bs] (map-indexed vector all)]
+      (put (head (+ (long data-at) (* (long slot-size) (long k))))) (put bs) (put (stay)) (put (tail)))
+    (put (words (mov-wide 'X1 data-at) (mov-wide 'X2 (* (long slot-size) (count all))) (enc "MOVZXi" 'X0 1 0) (enc "MOVZXi" 'X8 64 0) (enc "SVC" 0)
+                (enc "MOVZXi" 'X0 0 0) (enc "MOVZXi" 'X8 93 0) (enc "SVC" 0)))
+    (.toByteArray out)))
+
+(defn- write-executable [path cs]
+  (let [^bytes code (code cs) states (for [c cs [s] (:states c)] s)
+        data (.order (ByteBuffer/allocate (int (max 16 (* (long slot-size) (count states))))) ByteOrder/LITTLE_ENDIAN)
+        h (.order (ByteBuffer/allocate 0x1000) ByteOrder/LITTLE_ENDIAN) data-off (* 0x10000 (quot (+ 0x10000 (alength code) 0xffff) 0x10000))]
+    (doseq [s states]
+      (doseq [x xs] (.putLong data (long (if (= x 'X28) 0 (get s x)))))
+      (.putLong data (long (get s 'SP)))
+      (.putLong data (reduce (fn [v [f b]] (bit-or (long v) (bit-shift-left (long (get s f)) (long b)))) 0 (map vector flags [31 30 29 28])))
+      (.putLong data (long (get s 'TPIDR_EL0)))
+      (.putLong data 1)
+      (.put data ^bytes (:memory s)))
+    (.put h (byte-array (map unchecked-byte [0x7f 0x45 0x4c 0x46 2 1 1 0 0 0 0 0 0 0 0 0])))
+    (doseq [v [2 183]] (.putShort h (short v)))
+    (.putInt h 1) (doseq [v [code-at 64 0]] (.putLong h (long v))) (.putInt h 0)
+    (doseq [v [64 56 3 64 0 0]] (.putShort h (short v)))
+    (doseq [[flags off addr fsize msize] [[6 0 scratch-page 0 0x1000] [5 0x1000 code-at (alength code) (alength code)]
+                                          [6 data-off data-at (.capacity data) (.capacity data)]]]
+      (.putInt h 1) (.putInt h (int flags)) (doseq [v [off addr addr fsize msize 0x1000]] (.putLong h (long v))))
+    (with-open [o (FileOutputStream. (str path))]
+      (.write o (.array h)) (.write o code) (.write o (byte-array (- (long data-off) 0x1000 (alength code)))) (.write o (.array data)))
+    (.setExecutable (File. (str path)) true)))
+
+(defn- run-program "CMD's output, in the file OUT; its status." [^java.util.List cmd ^String out]
+  (.waitFor (.start (doto (ProcessBuilder. cmd) (.redirectOutput (File. out)) (.redirectError (File. (str out ".err")))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the comparison
+
+(defn- read-state [^ByteBuffer b n]
+  (let [p (* (long n) (long slot-size))]
+    (when (<= (+ p (long slot-size)) (.capacity b))
+      (let [fl (.getLong b (int (+ p (long nzcv-at)))) mm (byte-array mem-size)]
+        (dotimes [i mem-size] (aset mm i (.get b (int (+ p (long mem-at) i)))))
+        (assoc (into (zipmap xs (map #(.getLong b (int (+ p (* 8 (long %))))) (range)))
+                     (map vector flags (map #(if (bit-test fl %) 1 0) [31 30 29 28])))
+               'SP (.getLong b (int (+ p (long sp-at)))) 'TPIDR_EL0 (.getLong b (int (+ p (long tpidr-at))))
+               :goes (= 1 (.getLong b (int (+ p (long goes-at))))) :memory mm)))))
+(defn- differs "The cells the statements E and the state GOT give otherwise: [[CELL STATEMENTS GOT] ...]." [e got]
+  (cond (nil? got) [[:nothing]]
+        (:refused e) [[:refused (:refused e)]]
+        :else
+      (let [mm ^bytes (:memory got) bs (:bytes e)]
+        (vec (concat (for [c (concat kept '[SP TPIDR_EL0] flags) :let [w (get e c)] :when (not (or (= :undefined w) (= w (get got c))))] [c w (get got c)])
+                     (when (not= (boolean (:goes e)) (:goes got)) [[:goes (boolean (:goes e)) (:goes got)]])
+                     (take 2 (for [i (range mem-size) :let [w (get bs (+ (long scratch) (long i))) g (bit-and 0xff (aget mm i))] :when (not= w g)]
+                               [(+ (long scratch) (long i)) w g])))))))
+(defn- buffer [f] (let [b (java.nio.file.Files/readAllBytes (.toPath (File. (str f))))] (.order (ByteBuffer/wrap b) ByteOrder/LITTLE_ENDIAN)))
+
+(defn- run-both [exe work a64i]
+  (let [n (.getName (File. (str exe)))] [[:processor (run-program [exe] (str work "/" n ".native.out"))] (when a64i [:a64i (run-program [a64i "run" exe] (str work "/" n ".a64i.out"))])]))
+
+(def ^:private stops "What the processor ends a program with, 128 and the signal, by a trap's words."
+  {"a breakpoint" 133 "an undefined instruction" 132})
+
+(defn- trapping
+  "BRK and UDF, one state each in an executable of its own: [[WHO CHOICE STATE [[:status WANTED GOT]]] ...] for those that end otherwise."
+  [t insns seed work a64i]
+  (let [exe (str work "/trap")
+        cs (for [insn insns :when (#{"BRK" "UDF"} insn)]
+             (let [r (Random. (hash [seed insn])) ops [(.nextInt r 65536)] here (+ (long code-at) (long @lead-size))
+                   ss (m/instance t insn ops nil {:pc here :next (+ here 4)}) s (state t r {:insn insn :ops ops :here here :to 0})]
+               {:insn insn :ops ops :states [[s (run-state ss s) (a/encode-insn insn ops nil nil)]]}))]
+    [(vec (for [c cs :let [_ (write-executable exe [c]) [s e] (first (:states c))]
+                [who st] (remove nil? (run-both exe work a64i)) :when (not= st (get stops (:trap e)))]
+            [who c s [[:status (get stops (:trap e)) st]]]))
+     (count cs)]))
+
+(defn judge
+  "The table's records INSNS (nil: all) judged with V choices of operands and N states each, and the traps. WORK: a directory; A64I:
+  a64i's executable, or nil. :bad is [[WHO CHOICE STATE DIFFERENCES] ...]."
+  [t {:keys [insns v n seed work a64i traps?]}]
+  (let [names (or insns (sort (keys (:rows t)))) [cs none gaps] (choices t names v n seed) exe (str work "/states")]
+    (write-executable exe cs)
+    (let [[[_ s1] [_ s2]] (run-both exe work a64i)
+          outs (cond-> [[:processor (buffer (str work "/states.native.out"))]] a64i (conj [:a64i (buffer (str work "/states.a64i.out"))]))
+          bad (vec (for [[k [c [s e]]] (map-indexed vector (for [c cs x (:states c)] [c x])) [who b] outs
+                         :let [dd (differs e (read-state b k))] :when (seq dd)]
+                     [who c s dd]))
+          [tbad traps] (if traps? (trapping t names seed work a64i) [[] 0])]
+      {:choices (count cs) :states (reduce + (map (comp count :states) cs)) :traps traps :none none :gaps gaps :status [s1 s2]
+       :records (count (distinct (map :insn cs))) :bad (into bad tbad)})))
+
+(def ^:private mutants
+  "The table with one fault each: [NAME WHAT [RECORD ...] CHANGE CELL], the cell in which the processor must then differ."
+  (let [definition (fn [k body] #(assoc-in % [:defs k 1] body)) view (fn [r how] #(assoc-in % [:views r 3] how))]
+    [["carry" "C after a subtraction as the borrow, amd64's" ["SUBSXrs"] (definition 'sub-flags '(seq (nz T r) (set C (lt T a y)) (set V (msb T (and T (xor T a y) (xor T a r)))))) 'C]
+     ["dropped" "V not set by an addition" ["ADDSWrs"] (definition 'add-flags '(seq (nz T r) (set C (lt T r a)) (do y))) 'V]
+     ["width" "a 32-bit write leaves the upper half" ["ADDWrs"] (fn [t] (reduce #((view %2 :keep) %1) t '[W0 W1 W2 W3 W4 W5 W6 W7 W8 W9 W10 W11 W12 W13 W14 W15 W16 W17 W18 W19 W20 W21 W22 W23 W24 W25 W26 W27 W29 W30])) nil]
+     ["condition" "every condition read as its opposite" ["CSELXr"] #(update-in % [:defs 'cc 1] (fn [b] (map (fn [x] (if (and (integer? x) (< (long x) 14)) (bit-xor (long x) 1) x)) b))) nil]
+     ["rotate" "ror taken for asr" ["EORXrs"] (definition 'shifted '(case (shr u32 k 6) 0 (shl T x (and u32 k 63)) 1 (shr T x (and u32 k 63)) 2 (shr S x (and u32 k 63)) 3 (shr S x (and u32 k 63)))) nil]
+     ["scale" "an unsigned offset not scaled by the access's size" ["LDRXui"] #(assoc-in % [:rows "LDRXui" 0 :params 'n] 1) nil]
+     ["writeback" "a post-index's base moved before the access" ["LDRXpost"] #(assoc-in % [:rows "LDRXpost" 0 :body 1] '(set t (ld T (add u64 b k)))) nil]
+     ["sign" "ldrsw's word taken unsigned" ["LDRSWui"] #(assoc-in % [:rows "LDRSWui" 0 :params 'T] 'u32) nil]
+     ["link" "bl's return address its own" ["BL"] #(assoc-in % [:rows "BL" 0 :body 0] '(set LR pc)) 'LR]
+     ["quotient" "a quotient by 0 left at the dividend" ["UDIVXr"] (definition 'udiv '(if (eq T b 0) a (div T a b))) nil]
+     ;; the review's (rv-crs23-a8): faults at a record's corner, which only states at that corner show (§47.3's hook draws them)
+     ["sdiv-by-0" "a quotient by 0 is the dividend" ["SDIVXr"] (definition 'sdiv '(if (eq S b 0) a (if (eq S b -1) (neg S a) (div S a b)))) nil]
+     ["sdiv-min" "the least number by -1 is 0" ["SDIVXr"] (definition 'sdiv '(if (eq S b 0) 0 (if (eq S b -1) (if (eq S a (shl S 1 (sub u32 (bits S) 1))) 0 (neg S a)) (div S a b)))) nil]
+     ["subs-z" "SUBSXri's Z never set" ["SUBSXri"] #(update-in % [:rows "SUBSXri" 0 :body] conj '(set Z 0)) 'Z]
+     ["adds-v" "ADDSXri's V never set" ["ADDSXri"] #(update-in % [:rows "ADDSXri" 0 :body] conj '(set V 0)) 'V]
+     ["cbz" "CBZX taken at 1, not at 0" ["CBZX"] #(assoc-in % [:rows "CBZX" 0 :body 0] '(br (eq u64 r 1) to)) nil]
+     ["clz0" "CLZXr of 0 is 63" ["CLZXr"] #(assoc-in % [:rows "CLZXr" 0 :body 0] '(set d (if (eq u64 a 0) 63 (clz u64 a)))) nil]
+     ["extr0" "EXTRXrri by 0 gives Rn" ["EXTRXrri"] #(assoc-in % [:rows "EXTRXrri" 0 :body 0] '(set d (if (eq u32 k 0) n (extr u64 n m k)))) nil]
+     ["bfm" "BFMXri's s >= r arm keeps the destination" ["BFMXri"] #(assoc-in % [:rows "BFMXri" 0 :body 0] '(set d (if (ge u32 s r) src (bfi u64 src n r s)))) nil]
+     ["ldsmax" "LDSMAXB's order unsigned" ["LDSMAXB"] #(assoc-in % [:rows "LDSMAXB" 0 :params 'T] 'u8) nil]
+     ["cls" "CLSXr of 0 and -1 is 0" ["CLSXr"] #(assoc-in % [:rows "CLSXr" 0 :body 0] '(set d (if (or u8 (eq u64 a 0) (eq u64 a -1)) 0 (cls u64 i64 a)))) nil]
+     ["sbcs-c0" "SBCSXr's C always 1" ["SBCSXr"] #(update-in % [:rows "SBCSXr" 0 :body] conj '(set C 1)) 'C]
+     ;; the review's addresses: a wrong address reads no byte of the state, a difference, not an instruction drawn again
+     ["lit-page" "LDRXl a page off" ["LDRXl"] #(assoc-in % [:rows "LDRXl" 0 :body 0] '(set t (ld T (add u64 (add u64 pc 4096) (shl u64 k 2))))) nil]
+     ["ui-page" "LDRXui's and LDRWui's offsets times 4096" ["LDRXui" "LDRWui"] #(reduce (fn [t r] (assoc-in t [:rows r 0 :params 'n] 4096)) % ["LDRXui" "LDRWui"]) nil]
+     ["index-shift" "an X index shifted by 12 more" ["LDRXroX" "STRXroX"] (definition 'index-x '(shl u64 m (mul u32 (and u32 e 1) (add u32 sh 12)))) nil]
+     ["pre-page" "LDRXpre's and STRXpre's offsets times 4096" ["LDRXpre" "STRXpre"]
+      #(-> % (assoc-in [:rows "LDRXpre" 0 :body 1] '(set t (ld T (add u64 b (mul u64 k 4096))))) (assoc-in [:rows "STRXpre" 0 :body 1] '(st T (add u64 b (mul u64 k 4096)) v))) nil]]))
+
+(defn controls "[[NAME WHAT OK DETAIL] ...]: each mutant judged by the processor alone, which must differ, in the cell named." [t opts]
+  (vec (for [[nm what insns change cell] mutants
+             :let [{:keys [bad none states]} (judge (change t) (assoc opts :insns insns :v 4 :n 16 :seed 1 :a64i nil :traps? false))
+                   cells (set (for [[_ _ _ dd] bad [c] dd] c))]]
+         [nm what (and (empty? none) (seq bad) (or (nil? cell) (contains? cells cell)))
+          (str (count bad) " of " states " states differ, in " (k/pr-data (vec (take 6 (sort-by str cells)))) (when (seq none) (str "; none: " (k/pr-data none))))])))
+
+(defn pinned
+  "What test/core/mach/arm64-unmet.edn pins against the judge's answer: {:none {RECORD WHY}, :gaps {RECORD {CORNER WHY}}}, CORNER a corner's
+  [KIND SOURCE] as text. [NEW STALE]: what the answer has that is not pinned (each fails the step), and what is pinned that the answer met."
+  [root none gaps]
+  (let [{pn :none pg :gaps} (read-string (slurp (str root "/test/core/mach/arm64-unmet.edn")))
+        got (concat (for [[r why] none] [:none r why]) (for [[r ks] gaps c ks] [:gap r (k/pr-data c)]))]
+    [(vec (remove (fn [[kind r c]] (if (= kind :none) (contains? pn r) (contains? (get pg r) c))) got))
+     (vec (concat (for [r (keys pn) :when (not (contains? none r))] [:none r])
+                  (for [[r cs] pg c (keys cs) :when (not (some #(= c (k/pr-data %)) (get gaps r)))] [:gap r c])))]))
+
+(defn -main
+  "ROOT WORK A64I V N SEED [controls] [RECORD ...]"
+  [root work a64i v n seed & more]
+  (let [t (m/read-table (str root "/test/core/mach/arm64.edn")) controls? (= "controls" (first more)) insns (if controls? (rest more) more)
+        opts {:insns (seq insns) :v (parse-long v) :n (parse-long n) :seed (parse-long seed) :work work :a64i (when-not (= a64i "-") a64i) :traps? true}
+        {:keys [choices states traps none gaps status bad records]} (judge t opts)
+        stopped (remove nil? (map (fn [who st] (when-not (contains? #{0 nil} st) (str who " ended with " st))) ["the processor" "a64i"] status))
+        [fresh stale] (pinned root none gaps)
+        ;; a run of some records leaves the others' pins unmet: only a whole run says a pin is stale
+        stale (when-not (seq insns) stale)
+        cs (when controls? (controls t opts))]
+    (doseq [[why xs] (sort-by (comp - count val) (group-by val none))] (println "   not judged:" (count xs) why (k/pr-data (vec (take 8 (map key xs))))))
+    (println "   corners not met:" (count (mapcat val gaps)) "in" (count gaps) "records, every one pinned but" (count fresh))
+    (doseq [[kind r c] fresh] (println "   FAIL" (if (= kind :none) "not judged, and not pinned:" "a corner not met, and not pinned:") r c))
+    (doseq [[kind r c] stale] (println "   note: pinned, but met or judged now:" r (or c "")))
+    (doseq [[who bs] (group-by first bad)]
+      (println "   FAIL" (name who) (count bs) "states differ, of" (count (distinct (map (comp :insn second) bs))) "records")
+      (doseq [[insn ys] (sort-by key (group-by (comp :insn second) bs)) :let [[_ c s dd] (first ys)]]
+        (println "     " insn (k/pr-data (:ops c)) (count ys) (k/pr-data dd))))
+    (doseq [w stopped] (println "   FAIL" w))
+    (doseq [[nm what ok dd] cs] (println (str "   " (if ok "ok  " "FAIL") " control " nm ": " what ": " dd)))
+    (println (str "core.asm arm64 meaning: " records " records, " choices " instructions, " states " states and " traps " that trap; "
+                  (count bad) " differ; " (count cs) " controls, " (count (remove #(nth % 2) cs)) " failed"))
+    (when (or (seq bad) (seq stopped) (seq fresh) (some #(not (nth % 2)) cs)) (System/exit 1))))
