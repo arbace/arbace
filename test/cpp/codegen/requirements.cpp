@@ -11,6 +11,44 @@ extern "C" int printf(const char *, ...);
 template <class T> int a() { return requires(const T y) { y = 1; } + 2 * requires(const T y, T z) { z = y; y++; } + 4 * requires(T const y) { y += 1; }; }
 int run() { printf("%d %d\n", a<int>(), 1); return 0; }
 }
+namespace cr1 {
+extern "C" int printf(const char *, ...);
+enum class S { a, b }; struct X { operator int() const { return 4; } }; struct Y { operator S() const { return S::b; } }; struct Z { operator const char *() const { return "z"; } }; struct R { int v = 5; operator int &() { return v; } }; struct D { operator double() const { return 1.5; } };
+int f(const int &) { return 1; } int f(int &&) { return 2; } int g(const S &) { return 1; } int g(S &&) { return 2; } int h(const char *const &) { return 1; } int h(const char *&&) { return 2; } int k(const int &&) { return 1; } int k(int &&) { return 2; } int m(int) { return 1; } int m(long) { return 2; } int n(const long &) { return 1; } int n(int &&) { return 2; } int o(int &) { return 1; } int o(const int &) { return 2; }
+struct V { int c = 0; void push(const int &) { c += 1; } void push(int &&) { c += 10; } };
+#define T(e) if constexpr (requires { e; }) printf("%d ", e); else printf("- ")
+template <class X, class R> void run() { T(f(X())); T(k(X())); T(m(X())); T(n(X())); T(o(R())); R r; T(o(r)); T(f(r)); printf("\n"); }
+int run() { printf("%d %d %d %d %d %d\n", f(X()), g(Y()), h(Z()), m(X()), n(X()), f(D())); X x; V v; v.push(x); v.push(X()); printf("%d\n", v.c); run<X, R>(); return 0; }
+#undef T
+}
+namespace cr2 {
+extern "C" int printf(const char *, ...);
+struct X0 { operator int() const { return 4; } }; int f0(const int&) { return 1; } int f0(int&&) { return 2; }
+struct X1 { operator int() const { return 4; } }; int f1(const long&) { return 1; } int f1(int&&) { return 2; }
+template<class T> struct V2 { long s = 0; void push_back(const T& v) { s = s * 10 + v; } void push_back(T&& v) { s = s * 100 + v; } }; template<class T> struct At2 { T v; operator T() const { return v; } }; long g2() { V2<int> v; At2<int> a{3}; v.push_back(a); v.push_back(4); int i = 5; v.push_back(i); return v.s; }
+struct S3 { int k; S3(const char*) : k(1) {} }; struct Y3 { operator S3() const { return "a"; } }; int f3(const S3&) { return 1; } int f3(S3&&) { return 2; } long g3() { Y3 y; return f3(y) * 10 + f3("b"); }
+enum class E4 { a, b }; struct Y4 { operator E4() const { return E4::b; } }; int f4(const E4&) { return 1; } int f4(E4&&) { return 2; }
+struct Y5 { operator const char*() const { return "a"; } }; int f5(const char* const&) { return 1; } int f5(const char*&&) { return 2; }
+struct Y6 { bool v; operator bool() const { return v; } }; struct V6 { int n = 0; void push_back(const bool& b) { n += 1 + b; } void push_back(bool&& b) { n += 10 + b; } }; int g6() { V6 v; v.push_back(Y6{true}); return v.n; }
+int run() { printf("%d\n", (int)f0(X0())); printf("%d\n", (int)f1(X1())); printf("%d\n", (int)g2()); printf("%d\n", (int)g3()); printf("%d\n", (int)f4(Y4())); printf("%d\n", (int)f5(Y5())); printf("%d\n", (int)g6()); return 0; }
+}
+namespace se1 {
+extern "C" int printf(const char *, ...);
+enum class S : int { a, b }; enum U { u0, u1 }; struct P { int a; };
+struct O { static int g(const int (&)[3]) { return 1; } static int h(const S (&)[2]) { return 2; } static int k(const long (&)[2]) { return 3; } static int m(const P (&)[2]) { return 4; } static int n(int) { return 5; } };
+#define T(e) if constexpr (requires { O::e; }) printf("%d ", O::e); else printf("- ")
+template <class I, class O> static void run(I i) { S s = S::a; T(g({S::a, S::b, S::a})); T(g({s, s})); T(g({s})); T(g({u0, u1, u0})); T(g({1, S::a})); T(g({nullptr})); T(g({&i})); T(h({S::a})); T(h({1})); T(h({u0})); T(k({1, 2})); T(k({s, s})); T(m({{1}, {2}})); T(m({{s}, {2}})); T(m({1, 2})); T(m({P{1}})); T(m({s})); T(n({s})); T(n(s)); T(n({u1})); printf("\n"); }
+int run() { run<int, O>(3); return 0; }
+#undef T
+}
+namespace se2 {
+extern "C" int printf(const char *, ...);
+enum class S : int { a, b }; enum class Q { q }; enum U { u0, u1 }; struct P { int a; }; struct E { S s; }; struct F { U u; };
+#define T(e) printf("%d ", (int)(requires { e; }))
+template <class I, class S, class U, class Q, class P, class E, class F> static void run(I i, S s, U u, Q q) { T(P{s}); T(P{u}); T(P(s)); T(E{s}); T(E{i}); T(E{1}); T(E{q}); T(F{u}); T(F{i}); T(I(s)); T((I)s); T(I{s}); T(static_cast<I>(s)); T(S(i)); T(S{i}); T(S{1}); T(U(i)); T(new I(s)); T(i = s); T(i = u); T(s = i); T(s = S(1)); T(u = i); T(i += u); T(i += s); T(s == S::a); T(s == q); T(u == u1); T((bool)s); T(!s); T(s ? 1 : 2); T((double)s); T(double{u}); T(i ? s : S::b); T(i ? s : 1); T(i ? u : 1); T(s < S::b); printf("\n"); }
+int run() { run<int, S, U, Q, P, E, F>(3, S::a, u1, Q::q); return 0; }
+#undef T
+}
 namespace ag4 {
 extern "C" int printf(const char *, ...);
 struct A { int x; A(int a = 4) : x(a) {} }; struct Ae { int x; explicit Ae(int a = 4) : x(a) {} }; struct An { int x; An(int a) : x(a) {} }; struct C { int x; C(int a, int b) : x(a + b) {} }; struct P { int a; };
@@ -114,10 +152,10 @@ int run() { run<int, O>(3); return 0; }
 namespace sl9 {
 extern "C" int printf(const char *, ...);
 struct B { int b; operator int() const { return b; } }; struct N { int n; }; enum class S { a, b };
-struct O { static int f(int &&) { return 1; } static int f(unsigned long) { return 2; } static int g(const int &) { return 1; } static int g(long) { return 2; } static int h(int &) { return 1; } static int h(const char *) { return 2; } static int k(char) { return 1; } static int k(double) { return 2; } static int m(S) { return 1; } static int m(int) { return 2; } static int n(int) { return 1; } };
+struct V { int a; }; struct O { static int vv(const volatile int &) { return 1; } static int vv(short) { return 2; } static int vc(const volatile V &) { return 1; } static int f(int &&) { return 1; } static int f(unsigned long) { return 2; } static int g(const int &) { return 1; } static int g(long) { return 2; } static int h(int &) { return 1; } static int h(const char *) { return 2; } static int k(char) { return 1; } static int k(double) { return 2; } static int m(S) { return 1; } static int m(int) { return 2; } static int n(int) { return 1; } };
 #define T(e) if constexpr (requires { O::e; }) printf("%d ", O::e); else printf("- ")
 template <class I, class O> static void run(I i) { B b{4}; N n{5}; S s = S::b; const I ci = 6;
- T(f({b})); T(f({i})); T(f({3})); T(f({3ul})); T(f({n})); T(g({i})); T(g({3})); T(g({3l})); T(h({i})); T(h({ci})); T(h({"ab"})); T(h({0})); T(h({nullptr})); T(k({'c'})); T(k({1.5})); T(k({1.5f})); T(k({1})); T(m({s})); T(m({1})); T(m({})); T(n({})); T(n({n})); T(n({&i})); T(n({{1}})); printf("\n"); }
+ T(f({b})); T(f({i})); T(f({3})); T(f({3ul})); T(f({n})); T(g({i})); T(g({3})); T(g({3l})); T(h({i})); T(h({ci})); T(h({"ab"})); T(h({0})); T(h({nullptr})); T(vv({})); T(vv({1})); T(vc({})); T(k({'c'})); T(k({1.5})); T(k({1.5f})); T(k({1})); T(m({s})); T(m({1})); T(m({})); T(n({})); T(n({n})); T(n({&i})); T(n({{1}})); printf("\n"); }
 int run() { run<int, O>(3); return 0; }
 #undef T
 }
@@ -136,6 +174,10 @@ int run() { int i = 1; auto b = ((void)i, B()); using T = decltype((void)i, B())
 int main() {
   try { printf("rq2\n"); rq2::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("rq3\n"); rq3::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
+  try { printf("cr1\n"); cr1::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
+  try { printf("cr2\n"); cr2::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
+  try { printf("se1\n"); se1::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
+  try { printf("se2\n"); se2::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("ag4\n"); ag4::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("am3\n"); am3::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("il5\n"); il5::run(); printf("\n"); } catch (...) { printf("escaped\n"); }

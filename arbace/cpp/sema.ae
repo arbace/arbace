@@ -10005,6 +10005,16 @@
 ;; cpp-diff-1223: the code generator had judged few operands, so that a requirement, `requires { x++; }` of a const int or `x % 2` of
 ;; a double, was satisfied that is not, and the wrong branch or overload taken
 (def ^:dynamic *in-requirement* false)
+(defn- requirement-enum!
+  "cpp-diff-1223, the code generator: in a requirement's expression, the implicit conversion from the type `ft` to `tt` when an
+  enumeration takes part, refused where there is none: a scoped one's to anything else, and any other type's to an enumeration
+  ([conv.integral]/1, [conv.prom]/3-4, [dcl.enum]/10)."
+  [ft tt]
+  (when (and *in-requirement* (not (checking?)))
+    (let [ft (abi/unq ft) tt (abi/unq tt)]
+      (when (and (not= ft tt) (abi/scalar? tt) (or (abi/enum? ft) (abi/arith? ft))
+                 (or (abi/enum? tt) (and (abi/enum? ft) (:scoped (abi/enm (:id ft))))))
+        (fail :conversion "no implicit conversion of an enumeration")))))
 (defn- judging? "Whether an ill-formed initialization is to be refused: the checker's unit, a requirement's expression." [] (or (checking?) *in-requirement*))
 
 ;; Implicit conversion sequences: {:rank 0 exact, 1 promotion, 2 conversion, 3 user-defined, 4 ellipsis, :sub n}
@@ -10443,7 +10453,15 @@
           (and (not *no-user*) (class-id at) (not (or same derived)) (ref-conv-for (class-id at) p (:c at) (:cat e)))
           ;; (cpp-sema-rest3, the checker: with its conversion function, [over.ics.rank]/3.3, better-ics?'s :ufn; an ambiguous
           ;; one's :ambiguous, indistinguishable from any other, [over.best.ics]/10)
-          (let [u (ref-conv-for (class-id at) p (:c at) (:cat e))] (cond-> {:rank 3} (checking?) (assoc :ufn u)))
+          (let [u (ref-conv-for (class-id at) p (:c at) (:cat e))] (cond (checking?) {:rank 3 :ufn u}
+                                                                              (= :ambiguous u) {:rank 3 :amb true}
+                                                                              ;; (cpp-diff-1223, the code generator: the function and the direct
+                                                                              ;; binding after it, /3.3 with /3.2.6: f(int &) before f(const int &)
+                                                                              ;; for an object of `operator int &`)
+                                                                              :else (let [rc (class-id (abi/non-ref (:ret (:ty (fnd u))))) pc (class-id pt)]
+                                                                                      {:rank 3 :by u :then (if (and rc pc (not= rc pc)) {:rank 2 :d2b [rc pc]} {:rank 0 :sub 0})
+                                                                                       :sub (if (= :rref (:k p)) -1 0)
+                                                                                       :cvq (cond-> #{} (:c (arr-cv pt)) (conj :c) (:v (arr-cv pt)) (conj :v))})))
           ;; (CX12, the checker: a reference-related type losing a qualifier binds neither directly nor to a temporary,
           ;; [dcl.init.ref]/5.4.4)
           (not cv-sup) nil
@@ -10472,8 +10490,14 @@
                               (ctor-candidates pc))
                       (empty? (:ctor-tmpls (abi/cls pc))) (not (:header (abi/cls pc))))))
           nil
-          :else (when-let [r (ics (if (lv? e) e e) pt)]
+          :else (when-let [r (let [r (ics (if (lv? e) e e) pt)]
+                               ;; (cpp-diff-1223, the code generator: the conversion's lvalue of the type itself binds no rvalue reference,
+                               ;; [dcl.init.ref]/5.4.1: f(const int &) alone of f(int &&) beside it for an object of `operator int &`)
+                               (when-not (and (:by r) (not (checking?)) (= :rref (:k p))
+                                              (let [rt (:ret (:ty (fnd (:by r))))] (and (= :ref (:k rt)) (= (arr-unq (:to rt)) (arr-unq pt)))))
+                                 r))]
                   (cond-> (assoc r :sub (if (= :rref (:k p)) -1 (inc (long (or (:sub r) 0)))))
+                    (not (checking?)) (assoc :cvq (cond-> #{} (:c (arr-cv pt)) (conj :c) (:v (arr-cv pt)) (conj :v)))
                     ;; (cpp-sema-ovl: a temporary's binding after a qualification conversion, better-ics?'s [over.ics.rank]/3.2.1)
                     (and (= 0 (long (:rank r))) (pos? (long (or (:sub r) 0)))) (assoc :qual true)
                     (and (= 0 (long (:rank r))) (zero? (long (or (:sub r) 0))) (not (:fnptr r))) (assoc :temp-id true)))))
@@ -10593,7 +10617,13 @@
              ;; they contain the same conversion function; through two different ones neither is better: cpp0x/overload-conv-3.C's
              ;; Dest(Dest&&) by `operator Dest() &&` beside Dest(const Dest&) by `operator Dest const&() const&`, ambiguous)
              (and (checking?) (= 3 (long (:rank a))) (:ufn a) (:ufn b) (or (not= (:ufn a) (:ufn b)) (= :ambiguous (:ufn a)))) false
-             (and (:by a) (:by b) (:then a) (:then b)) (and (= (:by a) (:by b)) (better-ics? (:then a) (:then b)))
+             (and (:by a) (:by b) (:then a) (:then b))
+             (and (= (:by a) (:by b))
+                  (or (better-ics? (:then a) (:then b))
+                      ;; (:then goes to the referenced type: two that tie there are compared as the reference bindings they are, /3.2.3 and
+                      ;; /3.2.6: push_back(T &&) before push_back(const T &) for an object of `operator T`; the review of cpp-diff-1223)
+                      (and (:refb a) (:refb b) (not (better-ics? (:then b) (:then a)))
+                           (better-ics? (dissoc a :by :then) (dissoc b :by :then)))))
              ;; (cpp-sema-ovl, the checker: [over.ics.rank]/3.2.1, the identity a proper subsequence of a function pointer
              ;; conversion's sequence, [conv.fctptr]: cpp1z/noexcept-type3.C's f(h) of a noexcept h, f(void (*)() noexcept) before
              ;; f(void (*)()))
@@ -10631,6 +10661,10 @@
              ;; (cpp-sema-ovl: a binding to an array of unknown bound behind one to the bound's, [over.ics.rank]/3.2.5)
              (and (:unb b) (not (:unb a)) (= (:cvq a) (:cvq b))) true
              (and (:unb a) (not (:unb b)) (= (:cvq a) (:cvq b))) false
+             ;; (cpp-diff-1223, the code generator: an rvalue reference's binding of an rvalue before an lvalue reference's, /3.2.3, before
+             ;; the qualifiers are compared, /3.2.6)
+             (and (not (checking?)) (:refb a) (:refb b) (not= (neg? (long (or (:sub a) 0))) (neg? (long (or (:sub b) 0)))))
+             (neg? (long (or (:sub a) 0)))
              ;; (cpp-diff-1223, the code generator: and two pointers by the qualifiers added, /3.2.5: f(const int *) before
              ;; f(const volatile int *) for an int *)
              (and (:ptrq a) (:ptrq b) (not (:refb a)) (not (:refb b)))
@@ -11229,7 +11263,7 @@
                                   ;; (cpp-extfloat: in a requirement's expression the narrowing is the substitution's failure,
                                   ;; [expr.prim.req.simple]/1 with [dcl.init.list]/3: libstdc++'s C++23 complex<T>(const complex<U>&),
                                   ;; explicit(!requires(_Up __u) { value_type{__u}; }), cpp23/ext-floating12.C)
-                                  (= v :nonconst) (and (or *pedantic-errors* *cx-requirement* *in-requirement*) (not (abi/enum? ft)))
+                                  (= v :nonconst) (and (or *pedantic-errors* *cx-requirement* *in-requirement*) (or (not (abi/enum? ft)) (and (not (checking?)) (= k :fp-exact))))
                                   :else (narrows-value? k ft tt v))
                         (throw (ex-info (str "codegen: narrowing conversion from '" (narrow-type-name ft) "' to '" (narrow-type-name tt) "'"
                                              (when (= v :nonconst) " (not a constant)"))
@@ -13008,6 +13042,8 @@
         ;; enumeration is initialized from its own type alone: from another scoped enumeration in any initialization (an
         ;; unscoped one converts to the underlying type a direct-list-initialization of a fixed enumeration takes,
         ;; [dcl.init.list]/3.8), from any other arithmetic type in copy-initialization; clang's err_init_conversion_failed)
+        (when (= style :copy) (requirement-enum! ft tu))
+        (when (and (abi/enum? ft) (:scoped (abi/enm (:id ft)))) (requirement-enum! ft tu))
         (when (and (checking?) (abi/enum? tu) (not= ft tu) (not (abi/class? ft))
                    (or (and (abi/enum? ft) (:scoped (abi/enm (:id ft))))
                        (and (= style :copy) (or (abi/enum? ft) (abi/arith? ft)))))
@@ -13968,6 +14004,7 @@
                           ;; (queue 460: [expr.assign]/3, the right operand implicitly converted, the checker's)
                           (when-not (abi/class? (abi/unq (:ty r))) (cx-implicit-scalar! r t :copy))
                           (cx-conversion-access! ctx r0 r t)
+                          (requirement-enum! (:ty r) t)
                           ;; (cpp-diag-b, 2026-11-22: [expr.assign]/3 with [conv.integral]/1: no implicit conversion yields an
                           ;; enumeration, so an enumeration is assigned from its own type alone: from another enumeration GCC's
                           ;; "cannot convert 'Y' to 'X' in assignment", from an arithmetic value its permerror "invalid conversion")
@@ -14045,6 +14082,8 @@
     0 {:op :zero-val :ty (abi/unq t) :cat :pr}
     1 (do ;; (cpp-read-tail3: T{v} a direct-list-initialization, cx-enum-list-init!)
           (cx-enum-list-init! (abi/unq t) (first items) true ctx)
+          ;; (an enumeration's own list-initialization from an integer, [dcl.init.list]/3.8, is no implicit conversion: left)
+          (when (and (map? (:ty (first items))) (not (abi/enum? (abi/unq t)))) (requirement-enum! (:ty (first items)) t))
           (:e (narrow-check! {:i :expr :e (cast-expr ctx t (first items) true)} t (first items))))
     (fail :expr "a braced functional cast of a scalar type with " (count items) " elements")))
 
@@ -17141,6 +17180,8 @@
                                        (abi/ptr (cond-> bt (:c ft) (assoc :c true) (:v ft) (assoc :v true)))))
                 _ (when (and (checking?) ca cb (not= ca cb) (not (abi/derived-from? ca cb)) (not (abi/derived-from? cb ca)))
                     (fail :conversion "cannot convert between distinct pointer types implicitly (conditional expression between distinct pointer types lacks a cast)"))
+                _ (doseq [[x y] [[a b] [b a]] :when (and (abi/enum? (abi/unq (:ty x))) (:scoped (abi/enm (:id (abi/unq (:ty x))))))]
+                    (requirement-enum! (:ty x) (:ty y)))
                 t (cond (= (abi/unq (:ty a)) (abi/unq (:ty b))) (abi/unq (:ty a))
                         (and (abi/arith? (:ty a)) (abi/arith? (:ty b))) (arith-common (:ty a) (:ty b))
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? ca cb)) (cvp (:ty b) (:ty a))
