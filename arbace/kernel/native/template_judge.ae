@@ -469,6 +469,9 @@
     (or (and (#{'fbin 'i2f 'r32 'fld 'w2f} kind) (integer? v) (nan? v)) (and (= 'fst kind) (some #(and (integer? %) (nan? %)) xs))
         (and (#{'copy 'zero} kind) (> size (long n/max-inline)))
         (and (= 'copy kind) (every? integer? xs) (< 0 (Math/abs (- (long (first xs)) (long (second xs)))) size))
+        ;; an atomic access at an address not a multiple of its size (CR11-W44 (b), SPEC.md §22.17): one answer on both ISAs
+        (and ('#{ald ast armw acas} kind) (integer? (first xs))
+             (pos? (mod (long (first xs)) (long ({"i8" 1 "u8" 1 "i16" 2 "u16" 2 "i32" 4 "u32" 4} (n/nm (:ty as)) 8)))))
         (when-let [f (:hands *isa*)] (f kind as xs v)))))
 
 (defn- unsettled "What is wrong with the x87 of the state S between two operations, its control word CW before them, or nil: it is to hold nothing and round as before." [s cw]
@@ -681,7 +684,7 @@
                                                                :poll ([1000 2 1 1000] (rem (+ id (long j)) 4))} p mine)
                           acc (cond-> (reduce (fn [a k] (update a k + (get x k 0))) (update acc :runs inc) [:asked :stepped :unseen]) loose (update :loose inc) none (-> (update :unknown inc) (update-in [:none none] (fnil inc 0))) (:panic (answers [id p])) (update :panics inc))]
                       (if why (reduced (assoc acc :bad-at j :bad (str why ", at " (pr-str (:i p)) (when (some #{:f} (flatten (:body cs))) "")))) (let [new (when-not none (remove @seen @mine))] (vswap! seen into new) (cond-> (assoc acc :seen @seen) (seq new) (update :firsts conj [j (vec new)]))))))
-                  {:runs 0 :asked 0 :stepped 0 :unseen 0 :loose 0 :unknown 0 :panics 0 :none {} :seen #{} :firsts []} (map (fn [p] [(:j (meta p)) p]) (cond->> (few (:points cs)) (:exe mode) (remove #(or (:outside %) (#{:depth :entry} (:short %))))))))))))
+                  {:runs 0 :asked 0 :stepped 0 :unseen 0 :loose 0 :unknown 0 :panics 0 :none {} :seen #{} :firsts []} (map (fn [p] [(:j (meta p)) p]) (cond->> (few (:points cs)) (:exe mode) (remove #(or (:outside %) (:unaligned %) (#{:depth :entry} (:short %))))))))))))
 
 (defn- changing
   "A change of a case's items: the first whose instruction is MNEMONIC, written by the emitter's function IN, becomes the instructions F gives
@@ -771,6 +774,13 @@
        ["the read-only window's end a byte late" "ld u32" held "no byte at" (changing #(and (= 'cmpq (first %)) (= 'imm (first (nth % 2)))) "ro-test!" (fn [[op a [_ k]]] [(list op a (list 'imm (inc (long k))))]))]
        ["a range's end not tested" "copy 9" held "no byte at" (untested "host-range!" #(= '[cmpq (reg rcx)] (vec (take 2 %))))]
        ["a branch on a float > taken on equal operands" "fcmp gt, a branch's condition" {:regs :loop} "gives" (branching 'jbe 'jb)]
+       ;; the atomic accesses (CR11-W44 (b), SPEC.md §22.17): the mutants, and the cmpxchg that fails, judged by hand once (ZF 0: the slow exit, memory as it was)
+       ["an atomic add that subtracts" "armw add i32 seq_cst" held "at the buffer's byte" (changing 'xaddl "atomic!" (fn [[mn p m r]] [(list 'negl r) (list mn p m r)]))]
+       ["a sub-word old value sign-extended" "armw xchg u8 relaxed" held "gives" (changing 'movzbl "canon!" (fn [[_ d s]] [(list 'movsbl d s)]))]
+       ["a cas comparing the whole register" "acas i8 seq_cst" held "at the buffer's byte"
+        (changing 'cmpxchgb "atomic!" (fn [[_ p m [_ r]]] [(list 'cmpxchgq p m (list 'reg ('{r8b r8 r9b r9 r10b r10 r11b r11 dil rdi r15b r15 cl rcx} r r)))]))]
+       ["an atomic access past its window's test" "ald i64 seq_cst" held "no byte at" (untested "host-range!" #(= '[cmpq (reg rax)] (vec (take 2 %))))]
+       ["a cmpxchg that fails" "armw and i32 seq_cst" held "asks for the evaluator's step of armw, where the template must run" (changing 'cmpxchgl "atomic!" (fn [f] ['(notq (reg rax)) f]))]
        ["an operation the emitter refuses" "bin shl i64" {:held true :accepted (disj n/accepted 'bin)} "not judged, and not listed: step" nil]
        ["a division's trap of the wrong kind" "bin div i32" {:exe true} "traps otherwise than by" (changing 'divl "trap!" (fn [_] ['(movq (reg rax) (mem {:base rax}))]))]
        ["the result's slot off by 8" "bin sub i32" slots "writes slot" (changing 'movslq "canon!" (fn [x] [x '(movq (mem {:base rsi :disp 32}) (reg r8))]))]
@@ -829,6 +839,14 @@
        ["a range's end not tested" "copy 9" held "no byte at" (untested "host-range!" #(= '[cmp (reg x17)] (vec (take 2 %))))]
        ["a branch on a float > taken on equal operands" "fcmp gt, a branch's condition" {:regs :loop} "gives" (branching 'b.le 'b.lt)]
        ["an exclusive store of another size than its load" "armw add i32 seq_cst" {:exe true} "of another size than its load-exclusive" (changing 'stlxr "atomic-op!" (fn [[_ & as]] [(cons 'stlxrh as)]))]
+       ;; the atomic accesses (CR11-W44 (b), SPEC.md §22.17): the mutants, and the store-exclusive that fails, judged by hand once (its status 1: the slow
+       ;; exit, memory as it was)
+       ["an atomic add that subtracts" "armw add i32 seq_cst" held "at the buffer's byte" (changing 'add "atomic!" (fn [[_ & as]] [(cons 'sub as)]))]
+       ["a sub-word old value sign-extended" "armw xchg u8 relaxed" held "gives" (changing 'uxtb "canon!" (fn [[_ [_ d] s]] [(list 'sxtb (x (subs (name d) 1)) s)]))]
+       ["an atomic access off its size not left to the step" "ald i32 seq_cst" held "fault" (changing 'tst "atomic!" (fn [[_ r]] [(list 'cmp r r)]))]
+       ["a cas comparing the whole register" "acas i8 seq_cst" held "at the buffer's byte" (changing 'uxtb "atomic!" (fn [[_ [_ d] [_ s]]] [(list 'mov (x (subs (name d) 1)) (x (subs (name s) 1)))]))]
+       ["an atomic access past its window's test" "ald i64 seq_cst" held "no byte at" (untested "host-range!" #(= '[cmp (reg x16)] (vec (take 2 %))))]
+       ["a store-exclusive that fails" "armw add i32 seq_cst" held "asks for the evaluator's step of armw, where the template must run" (changing 'stlxr "atomic!" (fn [f] ['(clrex) f]))]
        ["an operation the emitter refuses" "bin shl i64" {:held true :accepted (disj n/accepted 'bin)} "not judged, and not listed: step" nil]
        ["a division's trap of the wrong kind" "bin div i32" {:exe true} "traps otherwise than by"
         (fn [items] (vec (mapcat (fn [it] (if (= [:rel "rt.fpe"] (take 2 it)) [[:ins (zeroed 16)] [:ins (list 'ldr (x 16) (list 'mem (x 16)))]] [it])) items)))]

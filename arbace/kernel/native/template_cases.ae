@@ -342,20 +342,22 @@
                  (a-case kd "after an alloca" [(eff '(vlamark 5 7)) (eff '(alloca (il 0))) (eff '(vlamark 5 7)) (keep! :i '(il 5))] [(pt [40 0])] :sp true)]
       "vlarestore" [(a-case kd "" [(eff '(vlamark 5 7)) (eff '(alloca (il 0))) (keep! :i '(vlarestore 5))] [(pt [40])] :sp true)
                     (a-case kd "of none" [(eff '(alloca (il 0))) (keep! :i '(vlarestore 6))] [(pt [40])] :sp true)]
-      ;; C's atomic accesses, an executable's own (exe.ae): one thread's, of the orders their instructions differ by
+      ;; C's atomic accesses, an executable's own (exe.ae) and the loader's images' templates (CR11-W44 (b)): one thread's, of the orders
+      ;; their instructions differ by; an address off the access's size (13: :unaligned, the loader's images alone) is the step there
       ("ald" "ast" "armw" "acas")
       (for [[j [t o order]] (idx (for [t ["i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64"] o (if (= 'armw kd) ["add" "sub" "xchg" "and" "or" "xor" "nand" "max" "min"] [nil]) order ["seq_cst" "relaxed"]] [t o order]))
             :when (or all (not= 'armw kd) (= (even? (long j)) (even? (quot (long j) 18))))]
-        (assoc (a-case kd (str (when o (str o " ")) t " " order)
-                       [(keep! :i (case (str kd)
-                                    "ald" (list 'ald t '(il 0) order) "ast" (list 'ast t '(il 0) '(il 1) order) "armw" (list 'armw o t '(il 0) '(il 1) order)
-                                    "acas" (list 'acas t '(il 0) '(il 1) '(il 2) 0 order "relaxed")))]
-                       (if (= 'acas kd)
-                         (for [off [0 8] hit [true false] x (int-edges t)] (pt [(at off) (if hit (held t off) 5) x]))
-                         (for [off [0 64] x (if (= 'ald kd) [0] (int-edges t))] (pt [(at off) x])))
-                       :mem true)
-               :exe-only true))
-      "fence" (for [o ["seq_cst" "acquire"]] (assoc (a-case kd o [(list 'x (list 'fence o)) (keep! :i '(il 0))] [(pt [5])]) :exe-only true))
+        (a-case kd (str (when o (str o " ")) t " " order)
+                [(keep! :i (case (str kd)
+                             "ald" (list 'ald t '(il 0) order) "ast" (list 'ast t '(il 0) '(il 1) order) "armw" (list 'armw o t '(il 0) '(il 1) order)
+                             "acas" (list 'acas t '(il 0) '(il 1) '(il 2) 0 order "relaxed")))]
+                (if (= 'acas kd)
+                  (concat (for [off [0 8] hit [true false] x (int-edges t)] (pt [(at off) (if hit (held t off) 5) x]))
+                          [(assoc (pt [(at 13) (held t 13) 7]) :unaligned true)])
+                  (concat (for [off [0 64] x (if (= 'ald kd) [0] (int-edges t))] (pt [(at off) x]))
+                          [(assoc (pt [(at 13) 7]) :unaligned true)]))
+                :mem true))
+      "fence" (for [o ["seq_cst" "acquire"]] (a-case kd o [(list 'x (list 'fence o)) (keep! :i '(il 0))] [(pt [5])]))
       (wide-cases all i kd))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -576,8 +578,9 @@
   "Every case, numbered: ALL, every constant and context, else a choice of them. Each kind of the emitter's set has some."
   [all]
   (let [base (vec (mapcat (fn [i kd] (or (seq (cases-of all i kd)) (throw (ex-info (str "no case of the kind " kd ", which the emitter takes") {}))))
-                          (range) (concat (remove '#{labaddr} (kinds)) '[ald ast armw acas fence])))
-        among (mapcat (fn [i cs] (when (or all (zero? (rem (long i) 3))) (keep #(when-not (:exe-only cs) (some-> (in-context i cs %) (assoc :of i))) (if all contexts (pick (quot (long i) 3) 1 contexts))))) (range) base)
+                          ;; the atomics last and alone (CR11-W44 (b)): the other cases keep their numbers, which their sample names
+                          (range) (concat (remove '#{labaddr ald ast armw acas fence} (kinds)) '[ald ast armw acas fence])))
+        among (mapcat (fn [i cs] (when (or all (zero? (rem (long i) 3))) (keep #(when-not (or (:exe-only cs) ('#{ald ast armw acas fence} (:kd cs))) (some-> (in-context i cs %) (assoc :of i))) (if all contexts (pick (quot (long i) 3) 1 contexts))))) (range) base)
         old (concat base among (extras) (branched '#{cmp fcmp wcmp} 0 base)) zeros (with-zero)
         ;; a name a case, by which a sample has it: two constants may be the same number
         named (first (reduce (fn [[out m] cs] (let [k [(:kd cs) (:title cs)] n (m k 0)] [(conj out (if (pos? (long n)) (update cs :title str ", again") cs)) (assoc m k (inc (long n)))]))

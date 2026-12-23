@@ -329,7 +329,7 @@
       ^{:line 329} str ^{:go/end 333} (fn ^uint64 [^string s]
         (let [b (append (conv (slice byte) s) 0)
             ^{:line 331} a (.Static m (conv uint64 (len b)) 1)]
-          (copy (.W m a (conv uint64 (len b))) b)
+          (.Put m a b)
           ^{:line 333} a))
       ^{:line 334 :tag (slice uint64)} vec (zero (slice uint64))]
     (range [_ a argv]
@@ -437,7 +437,7 @@
   (when (or (< h 0) (>= h (len retained)) (== the nil))
     (return))
   (let [r (aget retained h)]
-    (copy (.W (.-m the) (.-d r) (conv uint64 (* (.-n r) (.-es r)))) b)
+    (.Put (.-m the) (.-d r) (subslice b _ (min (len b) (conv int (* (.-n r) (.-es r))))))
     (retainedMark h)))
 
 ^{:go/end 448} (go/func rawElem "rawElem is a rawKind's element i of the bytes b, as the runtime holds it.\n" ^int [^int kind ^{:tag (slice byte)} b ^int i]
@@ -452,7 +452,7 @@
   (when (or (< h 0) (>= h (len retained)) (== the nil))
     (return))
   (let [r (aget retained h)
-      ^{:line 455} b (.W (.-m the) (.-d r) (conv uint64 (* (.-n r) (.-es r))))
+      ^{:line 455} b (append (conv (slice byte) nil) (spread (.R (.-m the) (.-d r) (conv uint64 (* (.-n r) (.-es r))))))
       ^{:line 456} i 0
       ^{:line 457} v 0
       ^{:line 458} neg false
@@ -476,6 +476,7 @@
         (set! v 0)
         (set! neg false)
         (set! in false)))
+    (.Put (.-m the) (.-d r) b)
     (retainedMark h)))
 
 
@@ -558,7 +559,7 @@
               ^{:line 558} nd (aget moved ca)]
             (when (== nd 0)
               (set! nd (.Static m (max n 8) 16))
-              (copy (.W m nd n) (.R m (.-d sn) n))
+              (.Move m nd (.-d sn) n)
               (aset moved ca nd)
               (let [v (aget (.-toGo c) ca)]
                 (when [(values kind _ _ data ok) (oi/BigarrayParts v)] ok
@@ -608,7 +609,7 @@
   (let [b (append (conv (slice byte) name) 0)
       ^{:line 609} s (.allocStatic c (conv uint64 (/ (+ (len b) 7) 8)) tagAbstract)
       ^{:line 610} r (.allocStatic c 8 tagAbstract)]
-    (copy (.W (.-m c) s (conv uint64 (len b))) b)
+    (.Put (.-m c) s b)
     (.Store64 (.-m c) r s)
     (aset (.-customOps c) name r)
     ^{:line 614} r))
@@ -694,7 +695,7 @@
             ^{:line 694} last (- (* 8 w) 1)]
           (.Store64 m (+ a (conv uint64 (* 8 (- w 1)))) 0)
           (when (> (len (.-B x)) 0)
-            (copy (.W m a (conv uint64 (len (.-B x)))) (.-B x)))
+            (.Put m a (.-B x)))
           (.Store8 m (+ a (conv uint64 last)) (conv uint8 (- last (len (.-B x)))))))
       (case [(* oi/FloatArray)]
         (range [i f (.-F x)]
@@ -753,17 +754,20 @@
 ^{:go/end 769} (go/func storeElems "storeElems stores a bigarray's elements of the kind at d, es bytes each.\n" [^{:tag (* crt/Mem)} m ^int kind ^uint64 d ^int es ^{:tag (slice oi/Value)} data]
   (when (== (len data) 0)
     (return))
-  (let [b (.W m d (conv uint64 (* (len data) es)))]
+  (let [b (make (slice byte) (* (len data) es))] ; every byte stored, then Put: the elements may cross two mappings (mem-w-1223)
     (switch kind
       (case [2 3 12]
         (range [i e data]
-          (aset b i (conv uint8 (oi/AsInt e)))))
+          (aset b i (conv uint8 (oi/AsInt e))))
+        (.Put m d b))
       (case [4 5]
         (range [i e data]
-          (.PutUint16 binary/LittleEndian (subslice b (* 2 i)) (conv uint16 (oi/AsInt e)))))
+          (.PutUint16 binary/LittleEndian (subslice b (* 2 i)) (conv uint16 (oi/AsInt e))))
+        (.Put m d b))
       (case [8]
         (range [i e data]
-          (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) (conv uint64 (oi/AsInt e)))))
+          (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) (conv uint64 (oi/AsInt e))))
+        (.Put m d b))
       (default
         (range [i e data]
           (storeElem m kind (+ d (conv uint64 (* i es))) e))))))
@@ -1203,7 +1207,7 @@
               ^{:line 1203} n (arg a 3)]
             (when (> (conv uint64 (len b)) n)
               (oi/Failwith "Marshal.to_buffer: buffer overflow"))
-            (copy (.W (.-m c) (arg a 2) (conv uint64 (len b))) b)
+            (.Put (.-m c) (arg a 2) b)
             (ai (conv uint64 (len b)))))]
       ^{:line 1208} ["__oi_re_control"
       ;; a C program that embeds OCaml (queue 539): runtime.c's caml_main and caml_startup, the OCaml program's initialisation (Embed)
@@ -1260,7 +1264,7 @@
         (for [i (conv uint64 0)] (< i wosize) (inc! i)
           (.Store64 m (+ h (* 8 i)) (.rehome c (.Load64 m (+ w (* 8 i))))))
         (> wosize 0)
-        (copy (.W m h (* 8 wosize)) (.R m w (* 8 wosize)))) h)))
+        (.Move m h w (* 8 wosize))) h)))
 
 
 ^{:go/end 1277} (go/method root "root is __oi_root: op 1 registers the cell r, 0 removes it, 2 notes its modification; registered or modified, it is rehomed\nwhen the outermost call ends.\n" [^{:tag (* capi)} c ^uint64 r ^int op]
@@ -1406,7 +1410,7 @@
 ^{:go/end 1409} (go/method staticBytes "staticBytes is b copied into the static memory, NUL-terminated: its address.\n" ^uint64 [^{:tag (* capi)} c ^{:tag (slice byte)} b]
   (let [a (.allocStatic c (conv uint64 (+ (/ (len b) 8) 1)) tagAbstract)]
     (when (> (len b) 0)
-      (copy (.W (.-m c) a (conv uint64 (len b))) b)) a))
+      (.Put (.-m c) a b)) a))
 
 
 ^{:go/end 1419} (go/method deserialize "deserialize is a custom block of the operations the C registered under name, read from data by their deserialize\n(expected bytes reserved for it): the block, the size deserialize returned, the bytes it read; ok false when none is registered.\n" [^{:tag (* capi)} c ^string name ^{:tag (slice byte)} data ^uint64 expected] :results [oi/Value int int bool]
