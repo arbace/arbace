@@ -28803,9 +28803,12 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: 26 faults put in the table (a carry's comparison, a dropped flag, a flag set that stays, a 32-bit write that keeps the upper half, a
-  count not cut, a condition's opposite, one condition and one predicate alone, an exchange that never happens, a lost scale, segment and cut to 32 bits, a bit offset
-  and `ret`'s number with the wrong sign, a wrong push and pop, a direction, a NaN and an integer out of range left to the word, 2^63 in range, the greater of two zeros, an unordered comparison, a ZF never set, `bsf` of 0), each of which the processor must contradict, in the cell named where one is.
+- **Controls**: 35 faults put in the table, each of which the processor must contradict, in the cell named where one is; five more in the lists by
+  name (a record and a corner left out, a record and a corner listed wrongly, another vendor's processor), in the gate's own command. **Each means of the judge
+  was taken out in turn and a control or the step itself failed**, but for one: the random upper half of an address register of 32 bits, which no
+  fault of the table shows, since every such register is read through its 32-bit view.
+- **One processor's word**: the step prints the vendor. `bsf` and `bsr` of 0 follow AMD's manual (CRS23-A7-B2); on another vendor's processor those 12 records are
+  named as not judged by it, and x86i alone judges them. No Intel processor has been asked.
 
 Measured (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; 1,200
 instructions in 6,000 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
@@ -28859,10 +28862,13 @@ registers are empty, and the precision the control word asks for.
 - **`mach-amd64-hello.s`**: a static program that sorts with musl's `qsort`, writes what it sorted and exits.
 - **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`). A system call
   leaves the address after it in RCX, and in R11 the flags, which have no defined value here.
-- **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped.
+- **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
+  bare number for 128 bits.
 
-What it found: the lowering's values of 128 bits, which no riscv64 program has (a slot taken for 16 bytes, a narrow number where a wide one stands); DF,
-which was a flag and so had no value in a called function that copies a string; and `bsf` of 0 (CRS23-A7-B2).
+What it found: the lower or upper half of 128 bits taken of a number that fits a slot, as if it stood in 16 bytes; DF, which was a flag and so had no value in a
+called function that copies a string; and `bsf` of 0 (CRS23-A7-B2). **Eight more changes to the values of 128 bits went out again**: a review found
+that no record held them, and each record of amd64's and arm64's tables, lowered with and without each, gave the same. `instance` refuses any
+other width beside 128 bits, a bare number too, and the lowering relies on it (a control).
 
 ## 47. What arm64's instructions do (CRS23 A8)
 

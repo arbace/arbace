@@ -325,9 +325,6 @@
 (def ^:private flat-type "A type's name in ci's nodes."
   '{i8 "i8" u8 "u8" i16 "i16" u16 "u16" i32 "i32" u32 "u32" i64 "i64" u64 "u64" i128 "s128" u128 "u128"})
 (defn- wide-type? [t] ('#{i128 u128} t))
-(declare fits?)
-(defn- both "The type of a value that is of FROM or of TO." [from to]
-  (cond (= from to) from (or (wide-type? from) (wide-type? to)) 'u128 (fits? from to) to (fits? to from) from :else 'u64))
 (defn- fits? "Whether every value of type FROM is one of TO as ci holds it, a 64-bit number." [from to]
   (or (= from to) (= from 'u1) ('#{i64 u64} to)
       (let [[w s] (m/types from) [w' s'] (m/types to)] (and (< (long w) (long w')) (or (not s) s')))))
@@ -336,7 +333,7 @@
 (defn- eff [n] (list 'ei n))
 (defn- mem "The frame's memory at a PLACE, and BYTES past it." [[off] bytes] (list 'fp (+ (long off) (long bytes))))
 
-(declare node as)
+(declare node)
 (def ^:private kept-why "a store into what the program may not write, its code among it")
 (defn- kept?
   "The node that says whether a store of BYTES at the address A touches one of the program's :kept ranges; nil when it is known not to."
@@ -349,21 +346,14 @@
               (for [[lo hi] rs] (list 'cmp "lt" "u64" (list 'bin "sub" "u64" (first (node a)) (list 'i (- (long lo) more))) (list 'i (+ (- (long hi) (long lo)) more))))))))
 (defn- type-bytes [t] (quot (long (first (m/types t))) 8))
 (defn- raw [e] (first (node e)))
-(defn- widened "The node N of a value of type FROM as one of 128 bits." [[n from]]
-  (if (wide-type? from) n (list 'i2w "u128" (flat-type (if (= from 'u1) 'u64 from)) n)))
-(defn- as "The expression E as a value of the type T." [t e]
-  (cond (wide-type? t)
-        (if (integer? e)
-          (let [^BigInteger v (.mod (biginteger e) (.shiftLeft BigInteger/ONE 128))
-                part (fn [^BigInteger v] (list 'i2w "u128" "u64" (list 'i (.longValue v)))) high (.shiftRight v 64)]
-            (if (zero? (.signum high)) (part v) (list 'wbin "or" "u128" (list 'wsh "shl" "u128" (part high) '(i 64)) (part v))))
-          (widened (node e)))
+(defn- as "The expression E as a value of the type T; of 128 bits it is one already, since `m/instance` lets no other width stand there." [t e]
+  (cond (wide-type? t) (raw e)
         (integer? e) (list 'i (m/norm t e))
         :else (let [[n from] (node e)] (if (fits? from t) n (list 'cv (flat-type t) n)))))
 (defn- half "The lower (0) or upper (8) 64 bits of a value of 128." [e bytes]
   (if-let [p (let [p (cond (symbol? e) (or (get (:saved *s*) e) (get (:cell *s*) e)) (and (seq? e) (= 'tmp (first e))) (get (:tmp *s*) (second e)))] (when (vector? p) p))]
     [(list 'ld "u64" (mem p bytes)) 'u64]
-    [(list 'w2i "u64" "u128" (if (zero? (long bytes)) (as 'u128 e) (list 'wsh "shr" "u128" (as 'u128 e) '(i 64)))) 'u64]))
+    [(list 'w2i "u64" "u128" (if (zero? (long bytes)) (raw e) (list 'wsh "shr" "u128" (raw e) '(i 64)))) 'u64]))
 (defn- from-place [p t] (if (vector? p) [(list 'wld "u128" (mem p 0)) 'u128] [(list 'il p) t]))
 
 ;; a float is its bits (SPEC §45.1), an integer in a slot; an operation takes it through the frame's :bits
@@ -423,7 +413,7 @@
 (defn- node [e]
   (cond
     (integer? e) [(list 'i e) 'i64]
-    (symbol? e) (from-place (or (get (:saved *s*) e) (get (:cell *s*) e)) (cond (flag? e) 'u1 (wide-cell? e) 'u128 :else 'u64))
+    (symbol? e) (from-place (or (get (:saved *s*) e) (get (:cell *s*) e)) (if (flag? e) 'u1 'u64))
     :else
     (let [[w a b c d x] e t (flat-type a)]
       (case w
@@ -438,8 +428,7 @@
         join [(list 'wbin "or" "u128" (list 'wsh "shl" "u128" (list 'i2w "u128" "u64" (raw a)) '(i 64)) (list 'i2w "u128" "u64" (raw b))) 'u128]
         lo (half a 0)
         hi (half a 8)
-        if (let [[y ty :as yn] (node b) [z tz :as zn] (node c) t (both ty tz) wide (fn [e n] (if (integer? e) (as t e) (widened n)))]
-             (if (wide-type? t) [(list 'wif (raw a) (wide b yn) (wide c zn)) t] [(list 'if (raw a) y z) t]))
+        if (let [[y ty] (node b) [z tz] (node c)] [(list (if (wide-type? ty) 'wif 'if) (raw a) y z) (cond (= ty tz) ty (fits? ty tz) tz (fits? tz ty) ty :else 'u64)])
         ld [(list (if (wide-type? a) 'wld 'ld) t (raw b)) a]
         (clz ctz popcnt) (bits-node w a b)
         (fadd fsub fmul fdiv fsqrt fma feq flt fle fcv itof ftoi rint exc) (float-node e)
@@ -475,13 +464,13 @@
 (defn- statement [s]
   (let [[w a b c d] s]
     (case w
-      set (let [p (get (:cell *s*) a)] [(to-place p (if (vector? p) (as 'u128 b) (raw b)))])
+      set [(to-place (get (:cell *s*) a) (raw b))]
       put (let [p (get (:cell *s*) a) at (long b) t (symbol (str "u" c))]
             (if (vector? p)
               [(list 'x (eff (list 'st (flat-type t) (mem p (quot at 8)) (as t d))))]
               [(to-place p (list 'bin "or" "u64" (list 'bin "and" "u64" (list 'il p) (list 'i (bit-not (bit-shift-left (dec (bit-shift-left 1 (long c))) at))))
                                  (if (zero? at) (as t d) (list 'bin "shl" "u64" (as t d) (list 'i at)))))]))
-      let (let [p (get (:tmp *s*) (second a))] [(to-place p (if (vector? p) (as 'u128 b) (raw b)))])
+      let [(to-place (get (:tmp *s*) (second a)) (raw b))]
       st (keeping a b (list 'x (if (wide-type? a) (list 'ew (list 'wst "u128" (raw b) (as a c))) (eff (list 'st (flat-type a) (raw b) (as a c))))))
       atomic-store (do (when (wide-type? a) (refuse :wide-atomic (k/pr-data s) ": no atomic operation of 128 bits below this"))
                        (keeping a c (list 'x (eff (list 'ast (flat-type a) (raw c) (as a d) (name b))))))
@@ -497,7 +486,7 @@
 (defn- temp-types "The type of each name of an instruction's statements, u64 when it is given values of several." [ss]
   (reduce (fn [m s] (if (and (seq? s) (= 'let (first s)))
                       (let [n (second (second s)) t (second (binding [*s* (assoc *s* :types m)] (node (nth s 2))))]
-                        (assoc m n (cond (or (not (contains? m n)) (= t (m n))) t (or (wide-type? t) (wide-type? (m n))) 'u128 :else 'u64)))
+                        (assoc m n (if (or (not (contains? m n)) (= t (m n))) t 'u64)))
                       m))
           {} (mapcat tree ss)))
 
