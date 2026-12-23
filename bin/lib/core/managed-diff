@@ -1,0 +1,249 @@
+#!/bin/bash
+# Random programs in the managed languages over the core's roads (doc/core/SPEC.md §32.60): test/core/diff/managed/gen.py's, a
+# line of a program's output beginning with its seed, each road's output held to the first one's program by program:
+#   own       the crop's own interpreter: si, oi, pyi's loop, jsi's machine
+#   eval      the core's evaluator of the unit: tools/managedrun, oicore, pycore, jscore
+#   compiled  managed-compile's program
+# Usage: bin/core-kernel managed-diff --lang L [--seeds LO-HI] [--bundle N] [--jobs N] [--roads R,...] [--files LIST] [--no-extra]
+#          the programs LO..HI (default 1-100), N a file (default 25), LIST's files (a path a line) in place of the generator's.
+#          No road is right by itself: a difference is read by the language's definition. A road's run that ends early loses the
+#          programs after the one it ended in: they run again without it. A refusal by name is counted, no fault.
+#        bin/core-kernel managed-diff check [LANG...]
+#          the committed programs (test/core/diff/managed/LANG.EXT) over every road against their recorded output (LANG.out), and
+#          each language's mutants (MANAGEDC_MUTANT) found
+# Writes .tmp/core-managed-diff/LANG: src/ID.EXT, out/ROAD/ID.{out,err,st}, rows.tsv (ROAD SEED VERDICT DETAIL). 1 on a difference.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/host.bash"
+gen=$root/test/core/diff/managed/gen.py
+lang= seeds=1-100 bundle=25 jobs=2 roads=own,eval,compiled files= extra= check=
+[ "${1:-}" != check ] || { check=1; shift; }
+while [ -z "$check" ] && [ $# -gt 0 ]; do
+  case $1 in
+    --lang) lang=$2; shift 2 ;;
+    --seeds) seeds=$2; shift 2 ;;
+    --bundle) bundle=$2; shift 2 ;;
+    --jobs) jobs=$2; shift 2 ;;
+    --roads) roads=$2; shift 2 ;;
+    --files) files=$2; shift 2 ;;
+    --no-extra) extra=--no-extra; shift ;;
+    *) sed -n 's/^# Usage: /usage: /p' "$0" >&2; exit 2 ;;
+  esac
+done
+die() { echo "core-kernel managed-diff: $1" >&2; [ -z "${2:-}" ] || tail -5 "$2" >&2; exit 2; }
+declare -A ext=([scheme]=sps [ocaml]=ml [python]=py [js]=js [haskell]=hs)
+want() { case ,$roads, in *,"$1",*) return 0 ;; esac; return 1; }
+tool() { arbace_tool -m "$@" 2>&1 | { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' || true; }; }
+
+# go ROAD ID CMD...: one run, its output, errors and status in out/ROAD/ID.*
+go() {
+  local o=$w/out/$1/$2 st=0; shift 2; mkdir -p "${o%/*}"
+  (ulimit -v $((48 << 20)); GOMEMLIMIT=1500MiB timeout "${MANAGED_DIFF_SECONDS:-120}" "$@" < /dev/null > "$o.out" 2> "$o.err") || st=$?
+  echo "$st" > "$o.st"
+}
+refused() { mkdir -p "$w/out/$1"; rm -f "$w/out/$1/$2.st"; tr '\n\t' '  ' <<< "$3" | cut -c1-300 > "$w/out/$1/$2.refused"; }
+# each FN: FN ID for every id, $jobs at once
+each() { local f=$1 i; while read -r i; do while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n; done; $f "$i" & done; wait; }
+
+# -- Scheme: IDS' files over the roads
+prep_scheme() {
+  "$root/bin/si" light > "$w/prep" 2>&1 || die "bin/si light" "$w/prep"
+  ! want eval || "$root/bin/lib/core/managed-build" --ensure > "$w/prep" 2>&1 || die "managed-build" "$w/prep"
+  ! want compiled || "$root/bin/si" aot-module > "$w/prep" 2>&1 || die "bin/si aot-module" "$w/prep"
+}
+scheme_own() { cd "$w/src" && go own "$1" "$root/.tmp/si/si-light" "${sl[@]}" "$1.sps"; }
+scheme_dump() {
+  (cd "$w/src" && GOMEMLIMIT=1500MiB "$root/.tmp/si/si-light" "${sl[@]}" --aot-dump "$w/core/$1.dump" "$1.sps" < /dev/null > "$w/core/$1.log" 2>&1) ||
+    { refused eval "$1" "no dump: $(tail -1 "$w/core/$1.log")"; refused compiled "$1" "no dump"; }
+}
+scheme_eval() { [ ! -f "$w/core/$1.core" ] || (cd "$w/src" && go eval "$1" "$root/.tmp/core-managed/managedrun" "${sl[@]}" "$w/core/$1.core" "$1.sps"); }
+scheme_compiled() {
+  [ -f "$w/core/$1.core" ] || return 0
+  if "$root/bin/lib/core/managed-compile" -o "$w/exe/d_$1" --name "$1.sps" "$w/core/$1.core" > "$w/exe/$1.log" 2>&1; then go compiled "$1" "$w/exe/d_$1"; rm -f "$w/exe/d_$1"
+  else refused compiled "$1" "$(grep -v '^$' "$w/exe/$1.log" | tail -1)"; fi
+}
+run_scheme() {
+  sl=(--pp "$root/.tmp/si/psyntax.pp.ss" --lib "$root/scheme/lib")
+  ! want own || each scheme_own < "$1"
+  each scheme_dump < "$1"
+  while read -r i; do [ ! -f "$w/core/$i.dump" ] || printf '%s\t%s\n' "$i" "$w/core/$i.dump"; done < "$1" > "$w/dumps"
+  tool arbace.kernel.scheme lower-all "$w/core" "@$w/dumps" > "$w/lower.log"
+  ! want eval || each scheme_eval < "$1"
+  ! want compiled || while read -r i; do scheme_compiled "$i"; done < "$1"
+}
+
+# -- OCaml
+prep_ocaml() {
+  "$root/bin/oi" stdlib > "$w/prep" 2>&1 || die "bin/oi stdlib" "$w/prep"
+  "$root/bin/lib/core/ocaml-build" --ensure > "$w/prep" 2>&1 || die "ocaml-build" "$w/prep"
+}
+ocaml_type() {
+  mkdir -p "$w/core/$1"; cp "$w/src/$1.ml" "$w/core/$1/"
+  (cd "$w/core/$1" && ARBACE_PATH=$root GOMEMLIMIT=1500MiB GOMAXPROCS=3 "$(arbace_host_exe)" -m arbace.repr.ocaml.typer lambda --simplify --stdlib "$oi/stdlib-native-build" --file "$1.ml" "$1.ml" \
+    > "${1^}.ae" 2> typer.err) && [ -s "$w/core/$1/${1^}.ae" ] && ! grep -q '^(ocaml/error' "$w/core/$1/${1^}.ae" ||
+    { refused own "$1" "not typed: $(cat "$w/core/$1/typer.err" "$w/core/$1/${1^}.ae" | grep -v '^$' | head -3 | cut -c1-200)"; rm -f "$w/core/$1/${1^}.ae"; }
+}
+ocaml_own() { [ ! -f "$w/core/$1/${1^}.ae" ] || (cd "$w/core/$1" && go own "$1" "$root/.tmp/core-ocaml/oicore" run "$oi/lib" "${1^}.ae" --); }
+ocaml_eval() {
+  local d=$w/core/$1 fb; [ -f "$d/${1^}.ae" ] || return 0
+  { cat "$w/lib.list"; awk -F'\t' -v OFS='\t' -v u="${1^}" '$1 == u { if ($2 != "-") print $1, $2; else print $1, $2, $3, $4, $5 }' "$w/units.raw"; } > "$d/units.list"
+  (cd "$d" && export CORE_OCAML_UNITS=$d/units.list CORE_OCAML_LOG=$d/core.log && go eval "$1" "$root/.tmp/core-ocaml/oicore" run "$oi/lib" "${1^}.ae" --)
+  fb=$(grep '^oi ' "$d/core.log" | head -1); grep -qx "core ${1^}" "$d/core.log" && [ -z "$fb" ] || refused eval "$1" "$fb"
+}
+ocaml_compiled() {
+  local d=$w/core/$1; [ -f "$d/${1^}.ae" ] || return 0
+  if "$root/bin/lib/core/managed-ocaml" -o "$w/exe/d_$1" "$d/${1^}.ae" > "$w/exe/$1.log" 2>&1; then go compiled "$1" "$w/exe/d_$1"; rm -f "$w/exe/d_$1"
+  else refused compiled "$1" "$(grep -v '^$' "$w/exe/$1.log" | tail -1)"; fi
+}
+run_ocaml() {
+  oi=$root/.tmp/oi
+  each ocaml_type < "$1"
+  ! want own || each ocaml_own < "$1"
+  if want eval; then
+    while read -r i; do [ ! -f "$w/core/$i/${i^}.ae" ] || printf '%s\t%s\t%s\n' "${i^}" "$w/core/$i/${i^}.ae" "$w/core/$i/${i^}.core"; done < "$1" > "$w/lower.in"
+    (. "$root/bin/lib/core/ocaml-run"; . "$root/bin/lib/core/ns-closure"; ocaml_lib "$w") || die "the library is not lowered"
+    tool arbace.kernel.ocaml lower-list "$w/lower.in" "$w/units.raw" > "$w/lower.log"
+    each ocaml_eval < "$1"
+  fi
+  ! want compiled || while read -r i; do ocaml_compiled "$i"; done < "$1"
+}
+
+# -- Python: the driver's programs (bin/lib/core/managed-python), pyi's loop and the evaluator beside them on the same IR text
+prep_python() {
+  main=$root; case $root in */.tmp/worktrees/*) main=${root%%/.tmp/worktrees/*} ;; esac
+  . "$root/bin/lib/core/python-run"; py_env > "$w/prep" 2>&1 || die "python-build" "$w/prep"
+}
+python_side() { # ROAD ID INDEX
+  local ir; ir=$(cut -f2 "$w/core/$2.d/ir.tsv"); mkdir -p "$w/out/$1"
+  [ -s "$ir" ] || { refused "$1" "$2" "no IR"; return; }
+  py_side "$w/out/$1" "$2" "$3" "$ir" "$w/src/$2.py"; cp "$w/out/$1/$2.rc" "$w/out/$1/$2.st"
+}
+python_own() { python_side own "$1" ""; }
+python_eval() {
+  local f; grep -q $'\tunit$' "$w/core/$1.d/index.tsv" || { refused eval "$1" "$(cut -f3 "$w/core/$1.d/index.tsv" | head -1)"; return; }
+  python_side eval "$1" "$(py_store_index "$1" "$w/core/$1.d/index.tsv")"
+  f=$(awk '$1 == "pyi" || $1 == "nounit"' "$w/out/eval/$1.log" | head -1); [ -z "$f" ] || refused eval "$1" "$f"
+}
+python_compiled() {
+  local e=$root/.tmp/core-python/mc/d_$1
+  if "$root/bin/lib/core/managed-python" -o "d_$1" "$w/src/$1.py" > "$w/exe/$1.log" 2>&1; then PY_DRIVER=$e python_side compiled "$1" ""
+  else refused compiled "$1" "$(grep -v '^$' "$w/exe/$1.log" | tail -1)"; fi
+  rm -rf "${e:?}" "${e:?}.d"
+}
+run_python() {
+  local i
+  while read -r i; do
+    mkdir -p "$w/core/$i.d"; printf '%s\t%s\n' "$i" "$w/src/$i.py" > "$w/core/$i.d/list"
+    py_ir "$w/core/$i.d" < "$w/core/$i.d/list" && py_units "$py_store/units" "$w/core/$i.d/index.tsv" < "$w/core/$i.d/ir.tsv"
+  done < "$1" > "$w/lower.log" 2>&1
+  ! want own || each python_own < "$1"
+  ! want eval || each python_eval < "$1"
+  ! want compiled || while read -r i; do python_compiled "$i" < /dev/null; done < "$1"
+}
+
+# -- JavaScript: bin/lib/core/managed-js's build keeps the units' index, the evaluator's too
+prep_js() {
+  . "$root/bin/lib/repr-js/corpora.bash"; . "$root/bin/lib/repr-js/build.bash"
+  "$root/bin/lib/core/js-build" --ensure > "$w/prep" 2>&1 || die "js-build" "$w/prep"
+  jsi=$(jsi_exe)
+}
+js_own() { go own "$1" "$jsi" run --zone utc "$w/src/$1.js"; }
+js_eval() {
+  local x; x=$(cat "$w/core/$1.index" 2> /dev/null); [ -n "$x" ] || { refused eval "$1" "no index"; return; }
+  ! grep -q $'\t-\t' <<< "$x" || { refused eval "$1" "$(cut -f4- <<< "$x" | tail -1)"; return; }
+  (export CORE_JS_UNITS=$w/core/$1.index CORE_JS_LOG=$w/core/$1.log; go eval "$1" "$root/.tmp/core-js/jscore" run --zone utc "$w/src/$1.js")
+  js_left eval "$1"
+}
+# js_left ROAD ID: refused when a function of the program ran on jsi's machine
+js_left() { local n; n=$(sed -n 's/^jsi aot: interp-static \([0-9]*\) .*/\1/p' "$w/out/$1/$2.err" | tail -1); [ "${n:-0}" = 0 ] || refused "$1" "$2" "$n functions on jsi's machine: $(grep '^jsi ' "$w/core/$2.log" 2> /dev/null | head -1)"; }
+js_compiled() {
+  local m=$root/.tmp/core-js/mc d st=0; mkdir -p "$m"; rm -rf "${m:?}/d_$1".d.*
+  MANAGED_JS_KEEP=1 "$root/bin/lib/core/managed-js" -o "d_$1" "$w/src/$1.js" > "$w/exe/$1.log" 2>&1 || st=$?
+  for d in "$m/d_$1".d.*; do [ ! -s "$d/index.tsv" ] || { rm -rf "$w/core/$1.units"; cp -r "$d/core" "$w/core/$1.units"; sed "s#$d/core/#$w/core/$1.units/#" "$d/index.tsv" > "$w/core/$1.index"; }; done
+  if [ $st = 0 ]; then go compiled "$1" "$m/d_$1" run --zone utc "$w/src/$1.js"; js_left compiled "$1"; else refused compiled "$1" "$(grep -v '^$' "$w/exe/$1.log" | tail -1)"; fi
+  rm -rf "${m:?}/d_$1".d.* "${m:?}/d_$1"
+}
+run_js() {
+  ! want own || each js_own < "$1"
+  if want compiled || want eval; then while read -r i; do js_compiled "$i" < /dev/null; done < "$1"; fi
+  ! want eval || each js_eval < "$1"
+}
+
+# judge IDS REF: each road's programs against REF's (a road, or a directory of recorded outputs), into rows.tsv; again: the seeds after the one a run ended in
+judge() {
+  local i r ref=$2 st
+  while read -r i; do
+    for r in own eval compiled; do
+      want $r || continue
+      if [ -f "$w/out/$r/$i.refused" ]; then printf '%s\t%s\trefused\t%s\n' $r "$i" "$(cat "$w/out/$r/$i.refused")"; continue; fi
+      [ -f "$w/out/$r/$i.st" ] || { printf '%s\t%s\tnot-run\t\n' $r "$i"; continue; }
+      st=$(cat "$w/out/$r/$i.st"); [ "$ref" != "$w/out/$r" ] || [ "$st" != 0 ] || continue
+      awk -v road=$r -v st="$st" -v again="$w/again" -v why="$(grep -m1 . "$w/out/$r/$i.err" | tr '\t' ' ' | cut -c1-160)" -v seeds="$(cat "$w/src/$i.seeds")" -v OFS='\t' '
+        FNR == 1 { f++ }
+        f == 1 { n[$1]++; a[$1, n[$1]] = $0; next }
+        { m[$1]++; if (!($1 in bad) && a[$1, m[$1]] != $0) bad[$1] = "line " m[$1] ": " substr($0, 1, 120) " | reference: " substr(a[$1, m[$1]], 1, 120); if (/^[0-9]+ end/) end[$1] = 1 }
+        END { k = split(seeds, s, " ")
+          for (i = 1; i <= k; i++) { q = s[i]
+            if (q in bad) print road, q, "differs", bad[q]
+            else if (lost) print q > again
+            else if (!(q in end)) print road, q, "differs", "the run ended in it: status " st " " why
+            else print road, q, "equal", ""
+            if (!(q in end)) lost = 1 } }' "$ref/$i.out" "$w/out/$r/$i.out"
+    done
+  done < "$1" | tee -a "$w/rows.tsv" | grep -v $'\tequal\t' | sed 's/^/   /' | cut -c1-420
+}
+
+start() { w=$root/.tmp/core-managed-diff/$1; rm -rf "${w:?}"; mkdir -p "$w"/{src,out,core,exe}; : > "$w/rows.tsv"; "prep_$1"; }
+seeds_of() { sed -n 's/^[^0-9a-z]*made by .*: seeds.*//p' "$1" > /dev/null; grep -o '\bp[0-9][0-9]*\b' "$1" | sed 's/p//' | awk '!s[$0]++' | tr '\n' ' '; }
+
+if [ -n "$check" ]; then
+  bad=0; [ $# -gt 0 ] || set -- scheme ocaml python js haskell
+  for lang; do
+    d=$root/test/core/diff/managed e=${ext[$lang]:-}; [ -n "$e" ] && [ -f "$d/$lang.$e" ] || { echo "   FAIL $lang: no committed programs"; bad=1; continue; }
+    start "$lang"; cp "$d/$lang.$e" "$w/src/$lang.$e"; cp "$d/$lang.out" "$w/$lang.out"; echo "$lang" > "$w/ids"
+    awk '/ end(ed .*)?$/ && $1 ~ /^[0-9]+$/ { printf "%s ", $1 }' "$w/$lang.out" > "$w/src/$lang.seeds"
+    "run_$lang" "$w/ids"; judge "$w/ids" "$w"
+    awk -F'\t' '{ v[$3]++ } $3 != "equal" { b = 1 } END { exit b || !NR }' "$w/rows.tsv" || bad=1
+    echo "   $lang: $(cut -f1,3 "$w/rows.tsv" | sort | uniq -c | awk '{ printf "%s%s %s %s", (NR > 1 ? ", " : ""), $2, $1, $3 }')"
+    for m in $(sed -n "s/^$lang //p" "$d/mutants.txt"); do
+      rm -rf "$w/out/compiled"; : > "$w/rows.tsv"
+      (export MANAGEDC_MUTANT=$m MO_MUTANT=$m; [ "$lang" != ocaml ] || unset MANAGEDC_MUTANT; echo "$lang" > "$w/one"; "${lang}_compiled" "$lang" < /dev/null)
+      roads=compiled judge "$w/ids" "$w" > "$w/mutant.log"
+      if grep -q $'\tdiffers\t' "$w/rows.tsv"; then echo "   ok   $lang: mutant $m found: $(grep -c differs "$w/mutant.log") programs, $(head -1 "$w/mutant.log" | cut -c1-150)"
+      else bad=1; echo "   FAIL $lang: mutant $m not found: $(head -1 "$w/mutant.log" | cut -c1-200)"; fi
+    done
+  done
+  [ $bad = 0 ] || { echo "core.kernel managed-diff check: failed"; exit 1; }
+  echo "core.kernel managed-diff check: passed"; exit
+fi
+
+e=${ext[$lang]:-}; [ -n "$e" ] || die "--lang scheme, ocaml, python, js or haskell"
+[[ $seeds =~ ^[0-9]+-[0-9]+$ && $bundle =~ ^[1-9][0-9]*$ && $jobs =~ ^[1-9]$ ]] || die "--seeds LO-HI, --bundle N and --jobs N are numbers"
+start "$lang"; t0=$(date +%s) round=0
+[ -n "$files" ] || seq "${seeds%-*}" "${seeds#*-}" > "$w/todo"
+while :; do
+  round=$((round + 1)); : > "$w/ids"; : > "$w/again"
+  if [ -n "$files" ]; then
+    while read -r f; do i=$(basename "$f" ".$e"); cp "$f" "$w/src/$i.$e"; seeds_of "$f" > "$w/src/$i.seeds"; echo "$i"; done < "$files" > "$w/ids"
+  else
+    rm -f "$w"/split.*; split -l "$bundle" -a 3 -d "$w/todo" "$w/split."
+    for f in "$w"/split.*; do
+      i=r${round}_${f##*.}; tr '\n' ' ' < "$f" > "$w/src/$i.seeds"
+      python3 -I "$gen" --lang "$lang" $extra --counts "$w/src/$i.counts" --out "$w/src/$i.$e" $(cat "$f") || die "the generator failed"
+      echo "$i"
+    done > "$w/ids"
+  fi
+  "run_$lang" "$w/ids"
+  ref=own; want own || ref=${roads%%,*}
+  judge "$w/ids" "$w/out/$ref"
+  [ -s "$w/again" ] && [ -z "$files" ] && [ $round -lt "${MANAGED_DIFF_ROUNDS:-4}" ] || break
+  sort -un "$w/again" > "$w/todo"
+done
+cat "$w"/src/*.counts 2> /dev/null | awk -F'\t' '{ c[$1] += $2 } END { for (k in c) print k "\t" c[k] }' | sort > "$w/counts.tsv"
+for r in ${roads//,/ }; do
+  echo "core.kernel managed-diff $lang $r: $(awk -F'\t' -v r=$r '$1 == r { v[$3]++ } END { for (k in v) printf "%d %s, ", v[k], k }' "$w/rows.tsv")$([ $r != "${ref:-own}" ] || echo "the reference")"
+done
+echo "core.kernel managed-diff $lang: $(( $(date +%s) - t0 )) s, $(sort -un "$w/again" | wc -l) programs not reached"
+! grep -q $'\tdiffers\t' "$w/rows.tsv"
