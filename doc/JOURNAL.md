@@ -2007,3 +2007,33 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The judge:** `:ends` rows compare the standard output whole; `:traps` rows whole where the processor ends by a signal too, else as a prefix; an empty verdict word is refused by name. Fixture mach-arm64-trap-out.s and its controls fail under the judge of before.
 - **Taken out before the merge:** the second cut (a cell given back that is already held, 42 to 50% of the gives): mach-speed-2-1223. The third is measured first.
 - **Judged:** asm-flat-amd64 on this processor at the merge: 111 judged, 0 failed (16 min on a host loaded near 60); arm64 and riscv64 whole on the Mac at cc2237f399, the lowered text of the six programs equal byte for byte since.
+
+## 2026-12-23 12:51 UTC: Random Go programs over every Go road (go-diff-1223)
+
+- **What runs:** a generator of Go programs and a judge that holds goi, the core's evaluator over the raised unit, the printed forms built by the pinned toolchain and goi's AOT text to Go's own output: `bin/core-kernel go-diff run --seeds LO-HI`; the kept programs are go_diff_sample, whose controls catch all 13 cures undone one by one. Whole output, status and the class of the error stream are compared; a line of no program is a fault; six mutants of the judge fail.
+- **Cured (13):** receive targets of a select that are elements, a literal sent in a select, `f(nil...)`, a three-clause loop's captured variables (the evaluator), `x++` on a type parameter, a nil interface's assertion message, `a && (false)` and an untyped rune past 64 bits in repr/go, a range function's body after a recovered panic, a nil function called before its arguments ran, types' texts in messages and instance names, two packages' types of one name taken for one type, struct tags and `chan (<-chan T)` in messages. The lowering's lookup of shared literals was superquadratic.
+- **From the next build only:** the runtime's cures (range functions, nil calls, tags and channels in messages) and the 64 stub slots of sort.Interface's signatures.
+- **The gate:** repr/go's reader tests run in the essential step repr-go-carry, 22 s, with a control that must fail.
+- **Left, recorded before:** reflect's own view of interface literals and of unnamed structs' embedded fields (GC71, GC127).
+- **Owed at the final proofs:** go-build, then `bin/goi test`, goi-check, repr-go's round trip, j2g-edge verify, seeds 4001 to 4300 without avoided shapes.
+
+## 2026-12-23 12:55 UTC: Lowered machine code: undefined bits are asked for, not guessed (crs23-undef-bits-1223)
+
+- **What it does:** a register or a flag that has no defined value where it is read is refused by name, or traps at the place where what follows needs it, instead of giving 0. The walk follows bits (a mask a cell), calls and returns to a fixpoint, and asks a system call what any function that may be a signal's handler reads.
+- **Limit, named in SPEC:** a handler that reads such a register's word out of its signal frame gets 0. A slice of its own after MXCSR's.
+- **Merged with mach-speed-1223:** one place, `statement`: both kept.
+- **Judged at the merge, on this processor and the emulator:** asm-flat-amd64 137 judged, 0 failed (17 min on a loaded host); riscv64's asm-flat-sample 112 judged, 0 failed; of arm64 the undefined, noreturn and switch rows on the branch, 27 judged, 0 failed. Arm64 whole goes with the end of the series (clone, MXCSR, FPSR, the spin's budget).
+
+## 2026-12-23 12:57 UTC: The composed LLVM road's constructors (llvm-composed-1223), and a scan for Go's narrow spills (go-scan-1223)
+
+- **llvm-composed-1223:** one list of a module's constructors and destructors for both roads (`arbace.cpp.lower/structors`), run by the link's arrays; several modules on `bin/llvmi run A.ll,B.ll`; a C module that calls atexit or `__cxa_atexit` checks; an exception out of a thread_local's destructor is kept; a global of `.init_array` is no longer left out without a word on the direct road. `bin/core-kernel llvm-composed` holds the direct road's fixtures on the composed one. Read by a non-author against clang and g++ on 16 programs: nothing of its own; two older faults given to its author (llvm-left-1223: more than 32 static objects with destructors, null constructor entries). In BACKEND-PILOT.md its decisions are CR12-P126 and P127.
+- **go-scan-1223:** `bin/narrowspill EXE | selftest`, amd64 and arm64: finds the shapes in which Go 1.27.1 miscompiles a narrow reload (P1, P2, P3 of the report go-rules-1223). Stage 0: 0 hits, 48 to 60 s. The 16 places the first scan found in the arm64 build were read: none is a miscompile. Not wired into `bin/seed`: that waits for the user's word on the scan. riscv64's shape (P4) is not covered.
+- **Owed at the final proofs:** `bin/cppi check` by the default route, `bin/llvmi check` with AOT, CR5's judge and cstruct over C's units, rsi's lists, the arm64 run of the new fixture; the Mac's whole arm64 executable under the scan.
+
+## 2026-12-23 13:01 UTC: C's leftovers (c-left-3-1223) and C's facts for initializers (cfacts-3-1223)
+
+- **c-left-3-1223, cured:** a jump out of a statement expression in the core's evaluator (lost without a word before) and the pass `inline` on such a leaf; a signed division of a narrow type read its operands' whole slots (ci, the evaluator, the passes' fold, the templates of both processors); asm labels on functions, objects and blocks' statics; `__label__` and nested functions of sibling blocks; `__real__` as a place; `_Pragma` from a macro; fesetround's answers true; a range designator's value evaluated once, an overridden initializer not evaluated; a constexpr object's value in a static's initializer; the builtins gcc expands in place under a label; an undefined weak function's address 0.
+- **cfacts-3-1223, cured:** the values of an initializer list in the order of their places (gcc's), a range's value bound at its first use when it has effects or is read past another's, the names of dropped values, on cgo's and c2r's roads from one set of facts.
+- **Found at the merge, not by either branch:** the templates' judge had its own copy of the rule when a division traps, on the whole slot. It reads the type's width now; the kept samples were made again by a whole check: arm64 121,252 points judged, 0 wrong, amd64 the same without a wrong one, 32 of 32 controls on each (22 min).
+- **Judged at the merge:** the ten new C rows on the evaluator as recorded, `core-kernel cfacts` ok with its mutants.
+- **Owed at the final proofs:** C's run corpora on every road and flat-results.edn recorded again (the corpus is 165 programs in ci-run now), cgo-sample, c2r-sample, passes-sample whole, a C++ run.

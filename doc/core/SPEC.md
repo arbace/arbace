@@ -1074,20 +1074,29 @@ statement, every statement operation ci's own statement (`ci.Label`, `ci.Jump`, 
 switches find the label among their statements by `Has` and run from it by `Enter`, at any depth (a jump into a scope, a branch
 or a loop; a switch entering its body at its case's label). So the evaluator keeps ci's protocol, not plain structured
 evaluation. A value region (`scf.and`, `scf.or`, `scf.elvis`, `scf.if` with a result, `scf.seq`, `scf.stmt-expr`) runs its
-steps in order and gives its `scf.yield`'s register; a statement inside one has its control ignored, as ci's `IStmt` ignores it
-(a jump out of a statement expression is not followed: ci's behaviour, inherited).
+steps in order and gives its `scf.yield`'s register. A jump a statement inside one takes (a return, break, continue or goto out of
+a statement expression) leaves the expression at once, as ci's `IStmt` has it since queue 680 (`ci.SxJump`): the operation holding
+the region stands as a statement of its own in a `ci.SxCatch`, whose control is the jump, so the operations after it, the rest of
+the C statement, do not run. Until c-left-3-1223 the evaluator ignored it: a scalar's was lost in silence, an aggregate's read the
+address the jump had left unset (ci-run/stmt-expr-jumps.c, stmt-expr-aggregate.c). Native code refuses a function that has one by
+name, and the evaluator runs it.
 
 ### 12.4 Numerics (CRS9 (b))
 
 Every operation has one defined result or traps, and here it is ci's (CS10 (a)): integers wrap to their `:ty` (ci's `Norm`),
-shift counts are masked, an integer division by zero or MIN / -1 raises SIGFPE (an unsigned division's divisor zero at its
-width: a `u8` divisor of 256 is 0, rv-crs23-a9's find; a signed division reads its operands as they are, so a unit's constant
-outside its `:ty`, as the kernel's folds-unit's at `i8`, is the unit's own fault, its answer ci's, the evaluator's and the
-fold's alike; C never divides below `int`, gcc 15.2's answers agreeing), a float is rounded to float after each operation when
-`:f32` says so, conversions are cvttsd2si's, the wide types (`__int128`, `_BitInt`, x87's extended, `_Float128`, the decimal
+shift counts are masked, an integer division by zero or MIN / -1 raises SIGFPE (a division reads its operands' bits at its
+width, sign-extended when signed: a `u8` or `i8` divisor of 256 is 0, rv-crs23-a9's find and c-left-3-1223's; on ci, the evaluator,
+the fold and the native templates alike; C never divides below `int`; test/core/kernel/udiv/ and sdiv/), a float is rounded to
+float after each operation when `:f32` says so, conversions are cvttsd2si's, the wide types (`__int128`, `_BitInt`, x87's extended, `_Float128`, the decimal
 types) are crt's. The flat dialect carries no licence to assume (no `nsw`, `nuw`, `inbounds`): C's node program holds none, so
 the checked mode CRS9 (b) describes has nothing to check yet. It comes with the first dialect that carries one (LLVM IR's, CR5):
 the licence an attribute, the evaluator's checked mode a trap where it is violated, the compiler ignoring it (Q3).
+
+*A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
+their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,
+at the width 1, and `lt` at `i8` of 256 and 1 is 0, at the width 1; ci and the evaluator agree. Every operation leaves its result
+extended to its `:ty`, so only a hand-written unit or an importer that stores an unextended word can tell. The cure touches the
+table's bodies, their native templates and cf2g's text, for every shift and comparison.
 
 *Ruled since (the user, 2026-12-22):* FL5 (a) and CR5-Q3 (a), which drop the licences at the import, stand in the place of CRS9 (b)'s
 checked mode in this plan; the mode, a tool that finds undefined behaviour, is a later item.
@@ -1754,6 +1763,8 @@ bitcast for ci's q80 long double") replaced the rule: main's `arbace/cpp/lower.a
 `__builtin_memcpy` under `*ci*`, its comment naming this bug. It is not in this branch's base (df7ccf665, the CR5 line), which
 keeps the old rule. So no records move and no follow-up is owed: the row of `llvm-direct-differs.edn` holds only until the CR5
 line takes main, when decl-type-specifiers' composed run prints `3.5` and the row is retired (the merge plan's CR5 step).
+Retired by llvm-composed-1223 (2026-12-23), both rows: f6a3d21d3 is in the history, decl-type-specifiers' composed run is lli's
+recorded one (stdout 5bfda48d, 202 bytes) and llvm-wide.ll's its header's four lines. The file has no row left.
 
 **The 13 that unwind, judged at the fragment level.** `bin/core-kernel llvm` takes llvmi's lowered C for them (the lowering
 `arbace.llvm.run lower-list` writes, C++'s check route) and judges it as llvm-cpp judges cppi's programs (`arbace.kernel.llvm.cpp
@@ -1838,7 +1849,7 @@ personality-free layer is: C's fragment, CR5-Q5 (a)), in place of `none.c.ae`, w
   that leaves any other name unresolved `fail`s, with the names given (820's review, L1; 820-eh-3 (c)).
 - **Its link and runs are `bin/core-kernel llvm --linked RTLIB`'s:**
   - the fragment is linked with C++'s lowered runtime and musl as `arbace.cpp.run`'s build-linked-prebuilt links a program
-    (the libraries' closure, the runtime's constructors called by an `_init` unit, the C++ libraries pruned);
+    (the libraries' closure, the constructors by the link's `.init_array`, BACKEND-PILOT.md §34.9, the C++ libraries pruned);
   - CR2's judge and the flat unit run only below `DIRECT_MAX_NODES` (820-eh-6);
   - it is run on ci, and on CR3's evaluator where it has a flat unit, each run through llvmi's judge against
     `test/llvm/check-eval-linux-amd64.edn`;
@@ -2849,8 +2860,8 @@ by the user, 2026-12-21 (decision 88 (a)); Q23 to Q28 open**, for the raiser's m
 24. **CR4b-Q24, initializer lists.** (a) A list is filled into its type as ci's builder fills it (designators, nested, ranges,
     going back; braces elided; a string literal for a character array; a union's member; an anonymous member's members), as a
     tree; a Go value is the tree's composite literal, an object of the C frame its bytes zero and a store a leaf, the values
-    evaluated in the list's order; an initializer with effects that a later one overwrites, and a range over a list or over
-    effects, stay machine; (b) only lists in order with every brace written (the raiser before). *Recommended and taken: (a)*.
+    evaluated in their places' order (gcc's, since cfacts-3-1223; the list's before); a range's value evaluated once (since cfacts-3-1223, and an
+    initializer a later one overwrites is not evaluated, §15.7); (b) only lists in order with every brace written (the raiser before). *Recommended and taken: (a)*.
     Fixture `cgo-inits.c`, fault `init-designator`.
 25. **CR4b-Q25, compound literals.** (a) One only read (assigned, passed, returned, a member or an element of it read) is a Go
     composite literal; one whose address is used is an object with room of its own in the function's frame, in bytes no object
@@ -3022,8 +3033,7 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
 - The five machine causes: varargs definitions (a Go `...ci.Arg` rung; taken by queue 803, §14.11), GNU vectors (built, CR4b-Q26), and the
   no-`main` unit's statics and strings.
 - The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins. (Since refs-go-1222: the rungs are printed behind `CGO_REFS=1`, off by default, §15.7.3.)
-- The cfacts factoring's step 3 (SPEC §15.7, K2-Q11): c2r to require `arbace.kernel.cfacts` alone; it still requires census
-  and cgo. Steps 1 and 2 are built (cfacts-1222): census's and cgo's facts are cfacts'.
+- The cfacts factoring (SPEC §15.7, K2-Q11) is built: steps 1 and 2 in cfacts-1222, step 3, c2r's, in cfacts-3-1223.
 - §11.7's Q9 and CR4b-Q1-Q13 are ruled.
 
 ### 14.11 As built (queue 803, 2026-12-18): the machine-only functions
@@ -3694,12 +3704,12 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   checker's constant. It shares the static of a string literal of the same bytes: C makes `__func__` an object of its own,
   so `__func__ == "main"` in `main` is 1 here, where gcc gives 1 or 0 as its linker merges string constants or not.
   `&__func__` (the array's address) is not yet ("an address of no place").
-- **Initializers** as ci's builder fills them (C23 6.7.11; `arbace.c.build`'s `fill`, `fill-list`, `fill-designated`): a
+- **Initializers** as ci's builder fills them (C23 6.7.11; `arbace.c.check`'s `init-walk`, by cfacts' `init-node`, §15.7): a
   list's elements, its designators among them (a member, an index, a GNU range, a path of them), put into a tree of the
   object's subobjects, braces elided taking as many elements as the subobject needs, a later initializer of a subobject
-  replacing the earlier; the tree printed as Rust's literal by member or element in order, the rest zero. A list with both a
-  designator and an effect is not yet (Rust evaluates a literal's fields in the members' order, C in the list's), as is an
-  overwritten initializer with effects (gcc drops its effects).
+  replacing the earlier; the tree printed as Rust's literal by member or element in order, the rest zero. The values
+  are evaluated in the members' order, gcc's and Rust's literal's own (doc/c/SPEC.md); an overwritten initializer is not evaluated, as
+  gcc's.
 - **Compound literals** (C23 6.5.2.5: an unnamed object, initialized each time it is evaluated, living to the end of the
   enclosing block). Only read (each consumer a load: `return (struct A) {..}`, `a.c = (struct S) {..}`), it is its value, the
   Rust literal. Otherwise (its address taken, an array decayed, a member written) it is a Rust local of the enclosing C
@@ -5111,8 +5121,8 @@ What is not shared: Go's and Rust's types and names, crt's accessors and wide va
    judge: census's rows and totals on its four lists unchanged. One commit.
 2. cgo's target-neutral functions above move into it, cgo requiring them; the judge: cgo-sample's Go packages byte for byte
    and the stratified list's rows unchanged. One commit a group (types and layout; constants; order of evaluation; control).
-3. c2r requires `arbace.kernel.cfacts` alone. Until step 1, c2r's slice 2 reads the ladder's facts through census's public
-   `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's (until step 3 it also calls cgo's `nbit-uses!` and reads cgo's `:cgo/machine` refusals (steps 1 and 2 built, below)).
+3. c2r requires `arbace.kernel.cfacts` alone: its `census` (its `:functions` with their causes), mapped to §15.2's rungs, and the rest
+   (built, below).
 
 **Steps 1 and 2 as built (cfacts-1222, 2026-12-22).** `arbace/kernel/cfacts.ae` (`arbace.kernel.cfacts`) names nothing of Go or
 Rust; what it holds, by its sections:
@@ -5124,14 +5134,13 @@ Rust; what it holds, by its sections:
 | the ladder | `place-fate`, `fate-cause`, `callee`, `pure-builtin?`, `local-objects`, `ptr-param-shape`, `c-blocks`, `goto-into-block?`, `jump-out-of-stmt-expr?`, `asm-volatile-ops`, `function-facts`, `census` |
 | sizes and layouts | `recs-of`, `defns-of`, `defn-info`, `vm-type?`, `ctype`, `dyn-type?`, `csize`, `calign`, `obj-align`, `scalar?`, `subs-of`, `sub-index`, `nbit-field?`, `bit-unit` (a member's unit as [BYTES SIGNED?]), `nbit-uses!` |
 | constants | `wrap-bits` (at a width and signedness; cgo's `wrap-int` names Go's type), `fold-int`, `fold-float`, `f32`, `imaginary-value`, `lit-value` |
-| initializers | `init-node` and `init-leaves` (a list as a tree over its type, then its leaves), `fill-list`, `init-els`, `str-units` |
+| initializers | `init-node` and `init-leaves` (a list as a tree over its type, then its leaves), `init-dropped`, `init-els`, `str-units` |
 | order of evaluation | `effects?`, `ordered`, `all-ordered`, `bound-args` (each given the raiser's own binding), `evaluated-walk` |
 | control, entries | `label-of`, `own-cases`, `case-clauses`, `ends-in-break?`; `cdtor-tops`, `checker-entries`, `file-obj-refs`, `vla-names`, `static-refs` |
 
 A raiser binds `*ctx*` to its program's map: `:recs` the records, `:unsigned-char`, and `:init`, four functions by which an
 initializer's values are read as the target's (`:whole?`, `:effects?`, `:lanes`, `:order!`). A refusal is `machine!`, its
-ex-data's key CR4b's `:cgo/machine` still. arbace.kernel.cgo.census keeps the counts, and names for `walk`, `form-head` and
-`census`, which c2r and test/core/cgo.ae read there until step 3; cgo keeps `nbit-uses!` for c2r the same way.
+ex-data's key CR4b's `:cgo/machine` still. arbace.kernel.cgo.census keeps the counts.
 
 *A narrowing of the list above (cfacts-1222's choice, not ruled).* Left in cgo: `terminating?`, `has-break?`, `goto-pass`,
 `hoist-decls` and `drop-dead` read Go's statement forms by Go's specification, not the unit; `const-init?`, `zero-init?` and
@@ -5139,17 +5148,34 @@ ex-data's key CR4b's `:cgo/machine` still. arbace.kernel.cgo.census keeps the co
 (b) left, each raiser keeping its own over its own forms, as c2r does already (its labelled blocks). *Recommended and built:
 (b).* `stable-past?`, named by nothing, is deleted.
 
-*Found by the move, not cured in it.* cgo's `char-array?` does not take a `long long` or `unsigned long long` element, which
-c2r's `char-arr?` does; `region-ops` keeps every item of a block, c2r's only its operations.
+*Found by the move.* `region-ops` keeps every item of a block, c2r's only its operations.
 
-**Step 3, prepared** (it waits for c2r-481-1222 and c-volatile-1222 on main). c2r's own copies and what replaces each:
-`attrs`, `regions`, `results`, `operands`, `oname`, `un`, `producers`: the same names; `region-ops`: the same with `k/op?`
-filtered where c2r needs it; `rec-of` (it answers [KEY RECORD]): `rec-key` and `rec-of`; `ct`: `ctype` (which reads an
-enumeration as its type); `wrap-n`: `wrap-bits`; `fold-int`: the same for + - *, c2r's own / % << >> staying; `lit-number` and
-`lit-const`: `lit-value`; `desig-path`, `init-subs`, `designate`, `put-part`, `fill-one`, `fill-list`, `char-arr?`, `vec-arr`:
-`init-node` (a tree of another shape, so a commit of its own with c2r-sample's Rust byte for byte); `function-uses` and
-`consumers`: `uses`; `label-of`; `case-pats`' cases: `own-cases`; `vla-type?`: `vm-type?`; census's `walk`, `form-head` and
-`census`, cgo's `nbit-uses!`: cfacts', the names kept for them then deleted.
+**Step 3 as built (cfacts-3-1223, 2026-12-23).** c2r requires arbace.kernel.cfacts alone, neither cgo nor its census; the names those
+two kept for it are gone. From cfacts c2r now has: `attrs`, `regions`, `results`, `operands`, `oname`, `un`, `walk`, `local-labels?`,
+`census`, `nbit-uses!`, `label-of`, `producers`; `uses` (its two maps, the consumers' names and the counts, are made of it);
+`region-ops`, what is no operation left out; `rec-key` and `rec-of`; `wrap-bits`; `fold-int` for the ring's operators; `lit-number`
+(new: a literal form's number, `(lit TYPE FORM)`'s too) and `lit-value`; and the filling of an initializer list, `init-els`,
+`init-node` and `subs-of`, its tree then read by member's name (`parts-of`). It binds `*ctx*` beside its `*p*`: the records, plain char's
+sign and `:init`. A refusal of cfacts' becomes one of c2r's with its class (`from-facts`).
+
+*The filling is the C crop's own walk* (the review of a1ec3bad71: the raisers' second reading of C23 6.7.11 went on beside an element
+designated in two steps, and lost what stood when a list went back over a struct whose braces were left out; cgo and c2r alike).
+`init-node` hands the list to arbace.c.check's `init-walk`, which ci's builder and the checker's count take, and lays its events at
+their paths. For that the walk has two keys: `:paths`, an event's place is `[BYTE PATH]` in place of BYTE, and `:whole?`, whether a
+raiser's value is the whole of an aggregate. So designators of any number of steps, ranges, folded indices, nameless members, braces
+left out and strings are one text for ci, cgo and c2r. What is written over is in no event, so not evaluated, as gcc has it
+(c-left-3-1223); cgo names the locals only such a value names, in its statements too, in a `_ = x`, Go refusing a variable not used. A range's
+value stands in a leaf an element and is evaluated once in C: `held-values` names those with effects, and those read again past another
+element's effect (`{[0 ... 2] = x, [1] = (x = 5)}` is 1 5 1), and each raiser binds them: cgo at the first leaf, c2r in a `let` before the
+literal, with the values before it. Fixture `c-init-once.c`, for both, fault `range-reread`. Refused by name: a designator into a string, one into a static object's constant compound literal (gcc keeps
+the rest of it), and in c2r a string literal for a flexible array member (printed as an empty one before). The values left come in the
+order of their places, gcc's one rule (doc/c/SPEC.md), which Rust's and Go's literals have too: c2r's refusal of effects out of the
+members' order and cgo's values bound first are gone. Fixture `c-inits.c`, for both; test/core/cfacts.ae's `fills`, whose mutants are of both texts.
+
+*What stays in c2r, against the list prepared for this step*: `ct` (it keeps an enumeration, which `ctype` reads as its type);
+`vla-type?` (the outermost level alone, `vm-type?` asks of every level); `owned-cases` and `case-pats` (the text's order, and not into a
+statement expression; `own-cases` answers in lists of labels that stand together); `/ % << >>` of `fold-int`; `fn-refs` and `obj-refs`
+(none under an unevaluated operand, a block's extern too: another question than `file-obj-refs`').
 
 #### 15.7.1 The pointer parameters, for the reference rungs (K2-Q8 (a); cfacts-1222, 2026-12-22)
 
@@ -7172,7 +7198,7 @@ back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operatio
 1. *A cleanup* (`cleanup`, `cleanup-scope`, `cleanup-exit`): K3-D20.
 2. *An object aligned over its type*, a static or a local (a static was refused by name; a local's alignment was dropped without a
    word) (`over-align`): K3-D21.
-3. *A designated initializer whose values have effects* (o) (`desig-order`): K3-D22.
+3. *A designated initializer whose values have effects* : K3-D22.
 4. *An asm operand that is a constant under a register's constraint* (`"r" (3 * 8)`, an enumerator): written by the shim, of its own
    type (`asm-const`).
 5. *An inline function whose asm takes a parameter as an immediate* (`rip_rel_ptr`, `__static_cpu_has`) (`imm-wrapper`): K3-D23.
@@ -7236,8 +7262,8 @@ What each file gives, before and after, and what the boot runs of it: K3-BRIEF �
   bytes in C, 96 in Rust), so where Rust's object is longer and its section is named and none of `.data`, `.bss`, `.rodata`,
   `.ref.data`, `.init.data`, `.init.rodata` or their `..` kin, the unit is refused by name.
 - **K3-D22, a designated initializer with effects.** C17 6.7.9 p23 leaves the values' order open. (a) In an object alone the members'
-  order, which Rust's literal evaluates and gcc's object takes in the fixture; in a hosted program only where the list's order is the
-  members', since ci takes the list's; (b) temporaries in the list's order, which is not gcc's here. *Recommended and taken: (a).*
+  order, which Rust's literal evaluates and gcc's object takes in the fixture; in a hosted program too since cfacts-3-1223, ci now
+  taking gcc's order (doc/c/SPEC.md; the fault `desig-order` went with the refusal); (b) temporaries in the list's order, which is not gcc's here. *Recommended and taken: (a).*
 - **K3-D23, an asm immediate that is a parameter.** gcc compiles such a function only where it is inlined with a constant, so a wrapper
   of it is refused ("impossible constraint"). (a) A shim function for each call's constants, `c2r_imm_U_NAME_K`, an integer or the
   address of an object or function the shim names; any other argument refused by name; (b) the calling function whole in the shim.
@@ -7366,6 +7392,7 @@ that the judges refuse.
    ieee/20041213-1.c: `extern double sqrt (double) __asm ("sqrtf")`.
    - c2r ignores the label, and so does ci: its builder reads no :c/asm-label, so both call sqrt.
    - c2r's run is therefore ci's. The gap is ci's (gcc calls sqrtf) and is left to the C crop.
+   - Closed since (c-left-3-1223): ci links by the label's symbol (doc/c/SPEC.md); c2r and cgo refuse such a use by name.
 
 **Decisions** (each built on its recommended option; 226-D1 to D3 confirmed as built by the user, 2026-12-22 19:30 to 19:44 UTC):
 
@@ -7698,8 +7725,12 @@ Faults found beside other slices; each printed right or refused by name:
   looked through, and one literal is given its C type. Fixture c2r-lit-ops.c; controls `lit-ops`, `lit-bare`.
 - **A symbol that is not the name's.** Refused c2r-symbol: a use of an extern under an asm label (`extern int y __asm__("x")`), a
   use of the name a definition's label takes, a weak object or function that neither the unit nor musl defines (`&w ? .. : ..`), an
-  external definition under a label in a linked unit. ci reads no label. A weak declaration of a name musl defines prints as a
-  plain extern. Fixture c2r-link-names.c; controls `asm-label`, `weak-ref`.
+  external definition under a label in a linked unit. ci reads the label since c-left-3-1223. A weak declaration of a name musl defines prints as a
+  plain extern. Fixture c2r-link-names.c; controls `asm-label`, `weak-ref`. cgo leaves to ci, by name, a function that names such a
+  function or object or is one (`strnlen of the asm label my_strnlen`): it finds them by the C name, and called another. Fixture
+  test/c/run/asm-label.c, whose run differs with CGO_FAULT=asm-label.
+  The address of a weak function the link finds nowhere is 0 in cgo's text as in ci's program (it was its id's, so `if (f)` was folded
+  true and the call died): test/c/run/weak-undefined.c, CGO_FAULT=weak-null.
 - **A definition musl's own members call** (a program's `setitimer`, which musl's `alarm` calls). By ELF's rule in a static link the
   program's definition is the one the archive's member reaches, and gcc -static and ci both answer so; a private Rust item left it musl's.
   c2r reads musl's index (`libc-takes`): such a definition is `extern "C"` under its symbol and the program is linked statically
@@ -22991,6 +23022,115 @@ From 682e39015, the rows §28.11's run left refused (11) and the initializers it
   `const`, or outside its block): a lost row, not wrong output; a scope-exact test would need the declaration's block
   and position, left for now.
 
+### 28.13 As built: random Go programs over the roads (2026-12-23, branch go-diff-1223)
+
+`bin/core-kernel go-diff` (bin/lib/core/go-diff, test/core/godiff/) writes random Go programs, each of one right answer by Go's
+specification, runs them over every road Arbace has for Go and holds each answer to Go's own toolchain at its pin (go1.27.1,
+`ARBACE_GOROOT`; built optimized and with `-N -l`, which must agree). By hand: it needs Python; the committed program does not.
+
+**The roads.** `goi`: goi, the interpreter of the Go forms (`arbace.go.run`). `core`: the unit of `arbace.kernel.go`'s lowering
+on the core's evaluator (`arbace.kernel.corego`), the only road the core has for Go: no compiled or native one takes a Go unit
+(`managed-compile` takes Scheme's, OCaml's, Python's, Haskell's, JavaScript's and Wasm's). `print`: the forms of mode `:full`
+printed back by repr/go and built by the toolchain, the round trip's meaning. `lines`: the forms of mode `:lines` printed back
+and built: goi's AOT, whose back end is the toolchain itself (`bin/build-go`), so it is no other road than the printer's.
+
+**The programs** (gen.py; a seed is a program of 350 lines in the median, the same always). One answer by construction: an
+expression neither panics nor writes, but for the trace of a call; what panics or writes is a statement of its own, its panic
+recovered and printed; no variable is read beside a call that writes it (the specification orders calls, receives and logical
+operators, not the reads); floats become integers within the integer's range alone; a product of floats is converted before it
+is added (no fused operation); a slice's capacity after growth is clipped before it shows; a map is printed by fmt (its keys
+sorted) or counted; goroutines meet through channels. Each program leaves out about a third of the kinds of statement (swarm).
+
+**The judge** (diff.py; RULES' four of 2026-12-23). A program's kind on a road is `equal`, `refused` (a class the product names
+itself), `differs`, or a fault: a crash, a program missing, a tool's own failure, a class that says something threw. Only equal
+and refused pass; the run prints how many programs each road judged, and a road that judged none fails it. A program that ends a
+run is judged and the run goes on past it. A line that belongs to no program (before the first one's, or of a program the file has
+not) is a fault, `stray`. `go-diff files DIR` takes any programs: each is one, its whole standard output, its status and its
+standard error's class (its own lines, then the panic's or fatal error's first line, addresses apart) held to Go's.
+
+Until the review of abc2f3be6a the judge dropped the lines before the first program's, and in `files` the lines without a
+program's tag, unsaid: a program whose output differed in five places was `equal`. The outputs kept of the wide runs below (seeds
+101-600, 1001-1200, 2001-2300, 3001-3200: Go's and the four roads', 301 outputs, 363 thousand lines) hold no such line, so their verdicts stand; those
+of seeds 1-100 are not kept.
+
+The judge's mutants (`GODIFF_MUTANT`), each of which must end the run with status 1: over programs, `crash` (goi's outputs cut in
+half, status 2), `cut` (cut, the status kept), `stray` (a line before the first program's), `refuse` (every program refused: "judged
+0 of 6 programs -- FAIL: a road that judged none"); over a file without tags that panics, `cut`, `stray`, `status`, `stderr` (another
+panic).
+
+**The committed program** (`bin/core-kernel go-run-sample`, no Python): `test/core/kernel/go_diff_sample`, the faults below each
+reduced to a function. It is run by goi and by the evaluator, whose outputs must be equal, and goi's must be Go's own, recorded
+beside it (`.out`). `bin/core-kernel go-diff sample` writes the forms and the answer again. Controls over its unit:
+test/core/kernel/go-diff-controls.txt. It alone catches the mutants of the cures, so no random program is committed (33 were
+until the review; they took 2 to 4 minutes of the step). It adds a minute at load 60 to 90: its runs and controls 59 s, its lowering
+none measurable, one process lowering it with the refusals' sample.
+
+**The faults found**, each decided by the specification and gc's runtime, all Arbace's:
+
+| fault (a random program's, reduced) | whose | cure |
+| --- | --- | --- |
+| `select { case a[i] = <-c: }`, `case m[k] = <-c:` refused | goi's checker, the lowering | the comm `(aset a i (<! c))` checked as the assignment it is; lowered as a target region of the clause (`:targets [[CLAUSE VALUE] ...]`, after the clauses' own), so that the place's operands are evaluated when the clause is chosen |
+| `case c <- 1:` in a program with other `1`s refused (`typed`) | the lowering | each clause's operands lowered under their own communication, which tells the literal from the program's others |
+| `a && (false)`: forms the reader refuses | repr/go | no `:go/paren` metadata on a literal |
+| `const k = 'a' << 66` not read (beyond int64) | repr/go | `(rune N)` of the exact value |
+| `f(nil...)`, `append(s, nil...)`: a nil dereference, or reflect's panic | goi's builder | the spread nil a value of the slice's type |
+| a three-clause loop's captured variables shared by its iterations | the evaluator | the loop's variables marked per iteration, as goi's checker marks its own |
+| `x++` on a type parameter's value refused (`op`) | the evaluator | goi's `inc!` and `dec!` taken as increments |
+| `x.(I)` of a nil interface names the static interface | goi's builder | gc's message for an interface target names none ("interface is nil, not I") |
+| a loop body's panic recovered by the ranged function goes unnoticed; a yield called after it runs the body again | goi's runtime | gc's state of the loop (ready, panicking, done, exhausted) and its four messages |
+| the call of a nil function, or of a nil interface's method, panics before its arguments run | goi's runtime | the arguments first, then the panic |
+
+| an interface literal's type named `interface {Q()}` in messages; two interfaces over `rand.Rand` of math/rand and of math/rand/v2 one type, a value of one satisfying the other | goi's builder | the text by `type-text`, as cmd/compile's types/fmt.go writes it; the key goi's runtime interns by is that text, with its LinkString after it when another type has the text |
+| an instance's name (`main.G[struct { x int }]`) without gc's `main.x`, `int = int`, `chan (<-chan int)` | goi's builder | the same function's other mode, LinkString |
+| `chan <-chan int`, a struct's tags left out, in messages | goi's runtime | `typeName`: gc's parentheses and tags |
+
+The first four classes are held by go_diff_sample or by repr/go's unit tests (test/repr/go/convert), the builder's and the
+evaluator's by go_diff_sample; the three of goi's runtime (go/arbace/goi, compiled into the executable) by goi's interpreter
+tests test/goi/run/go/t/rangefunc.ae, nilcall.ae and typenames.ae, true from the next build on. Until stage 0 is built from them, a wide run steps
+round the first two (`GODIFF_AVOID=iter-recover,nil-call`). Also: the lowering's lookup of a literal many
+forms share was superquadratic in a file's literals; indexed (the same units, byte for byte; a file of 25 programs in 45-75 s,
+before 180 s).
+
+**The types' texts** (one table by hand, 101 types on Go, goi and core: interfaces, structs, functions, channels, maps, named and
+generic types, embedded, renamed, tagged, unexported and empty ones; each by reflect's `String`, `%T`, the asserted and the found
+type of a failed assertion, and an instance's name; print equal to Go throughout). goi's and core's agree with Go in every
+assertion's asserted type, but for the third row above until the next build, and in every instance's name. What stays is
+reflect's own view, recorded in doc/go/GOI-SPEC.md: an interpreted interface type is `interface {}` (GC71), so `%T` of a
+`[]interface{ Q() }` is `[]interface {}`; an unnamed struct's embedded field is a plain field, `struct { T main.T }` (GC127). The
+found type of a message comes from there too. The core's lowering refuses, by its class `type`, a package with two types it spells
+the same (the two `rand.Rand`).
+
+**Left as they are.** goi reaches at most 16 interpreted types' methods of one signature (64 of sort's three from the next build,
+GD1) from compiled code
+(go/arbace/gotable.edn, `:stubs`: `Len() int`, `Less(i, j int) bool`, `Swap(i, j int)`): a program of more types that
+`sort.Sort` takes panics with goi's own message. The generator uses four sorted types a file. A value method called through a
+nil pointer (`p.V(f())`): gc runs f and then panics, goi panics first; the specification orders the dereference and the call
+neither way. The generator avoids it.
+
+**The wide runs** (this host, stage 0 with the checkout's tools; seeds, then the programs equal on each of the four roads):
+
+| seeds | generator | equal | not |
+| --- | --- | --- | --- |
+| 1-100 | the first | goi 57, core 48, print and lines 100 | the first run: the faults above |
+| 101-300 | the first | 198 on goi and core, 199 on print and lines | seed 154 not read (`'a' << 66`), seed 129 (a nil interface's assertion): cured after it |
+| 301-600 | the first | 300 | |
+| 1001-1200 | fourteen more kinds of statement | 195 on goi and core, 200 on print and lines | the call of a nil function (1078); goi's 16 stubs a signature (1003, 1010, 1014, 1019) |
+| 2001-2300 | the same, four sorted types a file | 300 | |
+| 3001-3200 | the same, `GODIFF_FOCUS=panics,rangefunc,defers,recovers,ctrl,order,gosel` | 200 | |
+
+No program was refused after the first run. From seed 101 the runs step round `iter-recover`, from 2001 `nil-call` too. The
+thousand programs of seeds 101 to 2300 hold 214 features (the rarest: a range over an array's pointer, in 2; a break out of a
+range over a function, in 12); the counts are in each run's features.tsv. A run of 300 takes 20-25 min on the loaded host, half
+of it the lowering; the tools kept loaded take 3.5-6 GiB.
+
+**GD1 (the coordinator's answer to the review, 2026-12-23): 64 stub slots** for each of sort's three signatures, `Len() int`,
+`Less(i, j int) bool` and `Swap(i, j int)`, in go/arbace/gotable.edn's `:slots-of` (16 before), from the next build that makes the
+table; `String() string` has 256. Evidence: 4 of 200 programs, bundled 20 a file, passed 16 sorted types; one program alone never
+did. Its cost in the executable's size is not measured.
+
+**GD2 (the same answer): the wide run stays by hand**, with a new seed range when goi, repr/go or the lowering changes; not a night
+step.
+
 ## 29. CR11: JavaScript's round trip (slice 1, J-S1, queue 782)
 
 JavaScript is CR11's sixth crop (doc/core/JS-BRIEF.md; CR11-J1 to CR11-J12 ruled (a) by the user, 2026-12-18). Its first slice
@@ -26623,7 +26763,7 @@ A block is worked on as its expression trees: each value's operation under the o
 | `forward` | a slot's known value (a constant, or a copy of another slot) at its reads, followed through the structured regions in the order they run: both arms meet, a loop starts from what it does not write, a label from nothing; a loop or a switch with a label a jump outside it may reach starts from nothing too, and in a function with a `goto *` every label may be reached |
 | `sink` | a slot written once and read once: the value at its read, when nothing evaluated between conflicts with it and the read is not in a branch or a loop |
 | `dead` | a value nothing uses, an operand kept for its effect alone, a store to a slot nothing reads, a store written over before it is read, empty branches, scopes in scopes |
-| `inline` | a call by index of a *leaf*: a function with no frame, memory, trap, unknown call, label, wide value or setjmp, at most 64 operations, its returns a value of nested `scf.if`s. Its slots are new ones of the caller, the parameters stored right to left as the call evaluates them, an `f32` rounded, a slot read before it is written zeroed, as a frame is. Every call that stays is counted by its reason |
+| `inline` | a call by index of a *leaf*: a function with no frame, memory, trap, unknown call, label, wide value or setjmp, at most 64 operations, its returns a value of nested `scf.if`s, none inside a returned value or a condition (a statement expression's: it would be the caller's, sx-inline.core; c-left-3-1223). Its slots are new ones of the caller, the parameters stored right to left as the call evaluates them, an `f32` rounded, a slot read before it is written zeroed, as a frame is. Every call that stays is counted by its reason |
 
 The first step's list: inline, dead, forward, fold, dead, sink, forward, fold, dead, sink. The second step adds `promote`, `cse` and
 `inline-untraced` (§34.9) and gives the default list its present form (§34.10).
@@ -32113,12 +32253,47 @@ those before it, riscv64's among them, through one that would have let a program
 
 **Named, not cured**
 
-- **R11 after a system call**, which has no value there (the row says so). A function counts as reading it, and the program is refused by name where a system call may come
-  before, in two shapes that read nothing a program uses: `bsr %rdx, %r11`, which leaves its destination as it was for a source of 0, and a part of it written before the whole is read
-  (`setne %r11b`, `orl %eax, %r11d`, `movzbl %r11b, %r11d`). The first is libgcc's `__divti3`, so **a signed division of 128 bits after anything is printed is refused**. 8 of the
-  last 376 programs, 6 by the first shape. A way for the first, not built and not ruled: where the old value is undefined, a trap by name when the source is 0, in place of a refusal.
+- **R11 after a system call**: 8 of the last 376 programs were refused for it, 6 of them by libgcc's signed division of 128 bits. Cured since: §46.8.
 - **An executable without symbols that has several switches** may be refused: all its text is one function, so each jump has every switch's cases.
 - **A table of distances to other functions** (`.long f - tab`, a tail call through it), a nested function whose address is taken (gcc writes code on the stack) and `longjmp` have no program here.
+
+### 46.8 Bits with no defined value (crs23-undef-bits-1223)
+
+For every instruction set. §47.5's rule refused a program where it reads a cell that may have no defined value. gcc and libgcc read such cells and need nothing
+of them: `setne %r11b`, `orl %eax, %r11d`, `movzbl %r11b, %r11d` after a system call, and `bsr %rdx, %r11` for a number that is not 0. **CRS23-DF-B2** (the
+coordinator's proposal, built as recommended, not ruled by the user): what counts is not the read but the use, and not the register but its bits.
+
+- **What `undefined-at` carries** for a cell and for an instruction's name is the mask of its bits that may have no value. `and`, `or`, `xor`, `not`: the union, less what a number
+  of the instruction clears (`and`) or sets (`or`). A shift by a number: the mask shifted. A part written, a value cut or extended: the mask cut, joined or its last bit copied. `add`,
+  `sub`, `mul`, `neg`: every bit from the lowest one up. A comparison: its one bit. Anything else: all bits when any is undefined; a value of 128 bits has one mask for all.
+  Where two ways meet: the union.
+- **What needs a bit** and is refused by name: an address, a value stored (in its width), a condition, a flag read, an argument of a system call or of a trap's condition, a place gone
+  to, and a cell that a callee needs of its caller. So the refusal names the instruction that uses the bits, not the one that copied them.
+- **Where the bits come from** is carried with them: the function's own (an `undef`, a flag from before), or a cell as the caller left it. One walk with every cell so marked
+  gives a function's summary: which of the caller's cells it needs (:read), and what it leaves in each cell, in terms of them (:out). A cell it does not touch keeps the caller's mask.
+- **A value kept under a condition**: a `set` under a `when` that did not hold (bsf's and bsr's of 0) leaves an undefined value as it was. Where something needs it after, the lowered code traps there by
+  name when the condition does not hold, and the cell is defined on the other side: `at ... BSR64rr leaves R11 as it was, which had no defined value, and what follows needs it`. The trap is put only
+  where the program was refused before. It asks the condition, not whether the value kept had one, so it may stand where the processor goes on with a defined value, by name, in a program that was
+  refused: a function entered with the register defined by one caller and undefined by another; two bsf in a row, of which the first set it; a bsf in a loop; a value needed on one only of the ways after.
+- **A signal's handler** (§44.10; the merge of crs23-signals-1223): its frame holds every register as it is, those of no defined value among them, and asks for none (a trap there would
+  stop nearly every such program: r11 has none after any system call). What comes back from the frame is as undefined as before, whatever the handler wrote there. But a handler finds
+  the registers as they are at the system call, so that call is asked what any function whose address is taken reads as it came, as a call through a register is: refused by name, `may run, as a
+  signal's handler, a function that reads RBX`; and with an `asks`, the trap. Without it the two branches merged gave 0 in silence where the processor has the register's bits.
+- **The bits are 0** in the lowered code, which nothing can see. The mutant `:undef-ones` makes them 1, and no program may differ by it: `asm-flat-diff --mutant undef-ones`.
+
+**Fixtures**, in `asm-flat-amd64`: `mach-amd64-undef-bits.s` (from its `.c`: a division of 128 bits by bsr in r11, the part written, shifts, cuts, a constant's bits, each entered after a
+system call), `mach-amd64-r11.s` (r11 stored: refused still), `mach-amd64-undef-join.s` (a value on one of two ways: refused), `mach-amd64-bsr0.s` (the trap), `mach-amd64-undef-two.s` (bits of two sources, kept: the trap), `mach-amd64-undef-carry.s`,
+`-put.s`, `-count.s`, `-cmp.s` (a carry out of undefined bits, the rest of a register after a part is written, an undefined count, a comparison: refused), `mach-amd64-undef-asks.s` (a callee needs what it keeps: the trap), `mach-amd64-sigundef.s` (undefined registers in a handler's frame that nothing needs: runs), `-sigundef-entry.s` (a handler
+stores one as it finds it: refused), `-sigundef-after.s` (one a handler needs after a system call of its own, at whose end another may run: refused). Mutants
+`:shift-unmoved`, `:bits-met` (what both ways have, for the union), `:kept-untrapped`, `:origin-lost`, `:carry-unmoved`, `:rest-defined`, `:count-unasked`, `:compared-defined`, `:callee-unasked`, `:context-asked`, `:handler-unasked`, `:context-defined`. arm64's six of FPSR have the verdicts they had; two name X0, which the system call takes, and not X1, from which it was copied.
+
+**Limits**: a system call is taken to need all six of its argument registers, whatever its number; a value of 128 bits is all or nothing; a product by the constant 0 is undefined where its
+other factor is (`imul $0`), though it is 0: refused, by name; bytes that a row stores without a value (`st-undef`,
+x87's environment), and the words of a signal's frame that hold an undefined register, are not followed through memory: a handler that reads r11's word there gets 0, not the processor's flags.
+
+**By hand** (2026-12-23): the 28 programs of the seven executables refused before are equal, 0 refused, with the bits 0 and with them 1; 144 more of twelve families, `int128`, `wide`,
+`fnptr`, `recurse` and `musl` among them, at six levels, with the bits 1: all equal, 0 refused. On a program with 17 KB of text, musl's
+among it, the walks took 1.4 s where they had taken 2.8 s (one run each, on a loaded host).
 
 ## 47. What arm64's instructions do (CRS23 A8)
 
@@ -32670,6 +32845,7 @@ rule as for the flags, now over every cell (flat's `undefined-at`, which replace
 - **Recursion** is settled to its fixpoint (`settled`); a call through a register takes the union over its candidates.
 - **At the program's own entry**, only the flags are undefined, as before.
 - An `undef` counts as a write for liveness and for what a function may write, so a dead one is pruned and a live one is kept.
+- Since §46.8 it is a cell's bits that are followed, and their use that is refused, not a read; the summary has the same three parts in one walk.
 
 libgcc's `__sfp_handle_exceptions` reads FPSR only to wait for the operation it raised, and lowers.
 
