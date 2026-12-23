@@ -1368,7 +1368,7 @@
   [c r1 r2]
   (when (and (go-const? c) (empty? (:s c)) (number? (:c c)))
     (let [[k d] (if (zero? (double (:c c))) [r2 r1] [r1 r2])
-          local? (fn [pv] (let [p (get (:vars @*f*) pv)] (and p (= :local (:place p)) (not (:gvar p)) (not (:param p)))))
+          local? (fn [pv] (let [p (get (:vars @*f*) pv)] (and p (#{:local :garr} (:place p)) (not (:gvar p)) (not (:param p)))))
           cases (:case-labels @*f*)
           bad (when d (some (fn [o] (or (= 'cf.label (op-nm o)) (contains? cases (:id (k/op-opts o)))
                                         (and (= 'place.ref (op-nm o)) (seq (operands o)) (local? (first (operands o))))))
@@ -3168,14 +3168,17 @@
   (let [groups (case-clauses ops)
         clauses (vec (for [[lab body] groups]
                        (let [st (block-stmts body (HashMap.) (uses-of body))
-                             st (if (and (seq? (last st)) (= '(break) (last st))) (vec (butlast st)) st)]
+                             ;; the break dropped, C's own or a constant branch's (`if (1) break;`): kept in :broke, since the
+                             ;; clause does not fall. Fault (test/core/kernel/c2r-const-switch.c): const-break, :broke lost
+                             broke (and (seq? (last st)) (= '(break) (last st)))
+                             st (if broke (vec (butlast st)) st)]
                          ;; a clause's own temporaries (a statement expression's) nested in it
-                         [lab (nest st)])))
+                         [lab (nest st) (and broke (not (fault? "const-break")))])))
         n (count clauses)]
     (conj (vec s)
           (apply list 'switch e
-                 (for [[i [lab st]] (map-indexed vector clauses)]
-                   (let [falls (and (< i (dec n)) (not (terminating? st))
+                 (for [[i [lab st broke]] (map-indexed vector clauses)]
+                   (let [falls (and (< i (dec n)) (not broke) (not (terminating? st))
                                     (not (and (seq? (last (get-in clauses [i 1]))) false)))
                          ;; a clause that ended in break does not fall
                          ;; (or in a block ending in break, case 1: { ...; break; }, or before a preprocessing
