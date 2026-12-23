@@ -29515,7 +29515,7 @@ so the lowering to that dialect is a renaming and the evaluator, the compiler an
 | key | holds |
 |---|---|
 | `:cells` | `[[TYPE [NAME ...]] ...]`: the machine's state. `u64` a register's 64 bits, `u128` a vector register's, `flag` a bit, 0 or 1 |
-| `:arrays` | `{NAME [CELL ...]}`: cells taken by a number, `(at NAME n)`, an expression and a place (§46.4) |
+| `:arrays` | `{NAME [CELL ...]}`: cells taken by a number, `(nth NAME n)`, an expression and a place (§46.4) |
 | `:unlowered` | `{WHY [CELL ...]}`: cells the lowering has nothing for; it refuses an instruction that touches one (§46.4) |
 | `:views` | a register that is part of a cell: `[CELL AT WIDTH HOW]`, `HOW` `:zero` when a write clears the rest of the cell and `:keep` when it leaves it. `:zero` alone: always 0, a write dropped. `:next` alone: the next instruction's address, only read (`RIP`). `[:number N]`: a register's name that is the number N to a row (x87's `ST3`) |
 | `:calls` | `:stack`, the stack pointer |
@@ -29995,7 +29995,7 @@ undefined is not compared. The judged bytes must decode to the instruction they 
   has the operands of a choice that met the corner the other way. A trap's side is met by the states that trap. The draw helps: numbers from a few, so
   that two are equal; the least dividend; a quotient too large; zeros of both signs; infinities; NaNs of both
   signs with every bit of their payload; the limits of a conversion.
-  **342 corners of 96 records can never be met both ways and are pinned by name, each with its reason** (`test/core/mach/amd64-unmet.edn`: a shift
+  **383 corners of 115 records can never be met both ways and are pinned by name, each with its reason** (`test/core/mach/amd64-unmet.edn`: a shift
   by 1 has no count of 0, `bsf` asks about 0 before it counts, ...): a side not met and not pinned fails the step, and so does a pin that is met.
   `:static` conditions, which the operands decide, are tried and not required.
 - **A refusal of the statements' run is a difference**, never a state drawn again.
@@ -30051,7 +30051,7 @@ the same rows: it changes no meaning.
 | | |
 |---|---|
 | `f80` | a float type beside `f32` and `f64`. Its values are of 128 bits, so §44.1's rule holds them apart from the others. An exponent other than 0 without the integer bit (an unnormal, a pseudo-infinity, a pseudo-NaN) is no number: every word raises NV; a pseudo-denormal is the number it says |
-| `:arrays {FPR [FPR0 ...]}`, `(at FPR n)` | a cell by its number, read, or written by `set`. A number known with the instruction makes it that cell, so a TOP that a lowering knows costs nothing |
+| `:arrays {FPR [FPR0 ...]}`, `(nth FPR n)` | a cell by its number, read, or written by `set`. A number known with the instruction makes it that cell, so a TOP that a lowering knows costs nothing |
 | the view `[:number 3]` | a register's name that is a number to its rows: `ST3` |
 | `(prec BITS E)` | the word `E` of `f80`, one of `fadd fsub fmul fdiv fsqrt`, with so many bits of significand and `f80`'s exponents, rounded once: PC's meaning. `(round MODE (prec BITS E))` has both |
 | `(scalb F a b)`, `(frem F a b)`, `(fquo F a b)` | `a` times 2 to the whole part of `b`, rounded once; what is left of `a` by `b`, exact; the low 64 bits of that quotient |
@@ -30075,7 +30075,12 @@ the same rows: it changes no meaning.
 that waits (CRS23-A7-X5). Underflow not masked is raised for a denormal result that is exact too.
 
 **The judge** is §46.3's step: a state has x87's part besides, set by `frstor` and read by `fnsave`; x87's records run in executables of their own, by **the processor alone: x86i has no x87**.
-JUDGED_NUMBERS
+Measured on this AMD processor (2026-12-23, seed 1, the step's run by hand without x86i): the whole table 1,036 records, 2,761 instructions, 11,044 states and 410 that trap, **the processor
+differs from the statements in none**; 61 controls held; 10 minutes on a loaded host, under a lock of 6 GiB. x87's own 124 records are 1,300 of the states. 41 corners of 19 of
+its records are never met both ways and are pinned: an integer from memory is no NaN, a root has one operand, `fisttp` rounds nothing up.
+**The controls**, 19 faults in x87's rows: the precision (one bit more, not read), the rounding (halves away from zero, the directed modes exchanged, always to the nearest), C1, which of two
+NaNs comes out, an unnormal taken as a number, DE, an empty register, the pop, the push, pi cut off, what `fprem` and `fprem1` leave, a tag, two exceptions not masked.
+Halves between two numbers are drawn by rule: the control `ties` was not contradicted in 800 states before.
 The numbers drawn are x87's edges (zeros, infinities, NaNs of both kinds, denormals, unnormals, halves of each format's last bit, the limits of integers and of the narrower formats) and any
 near 1, near either end of the exponents, or anywhere; often two NaNs, two denormals, or a number and its opposite are on top.
 

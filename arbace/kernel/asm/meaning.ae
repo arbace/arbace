@@ -121,7 +121,7 @@
    :cells (into {} (for [[t ns] cells n ns] [n t]))
    :order (vec (mapcat second cells))
    :views (or views {})
-   ;; cells with a number each, {NAME [CELL ...]}: (at NAME N); the cells the lowering has nothing for yet, {WHY [CELL ...]}
+   ;; cells with a number each, {NAME [CELL ...]}: (nth NAME N); the cells the lowering has nothing for yet, {WHY [CELL ...]}
    :arrays (or arrays {})
    :unlowered (into {} (for [[why cs] unlowered c cs] [c why]))
    :defs (into {} (for [[[n & ps] body] defs] [n [(vec ps) body]]))
@@ -293,9 +293,9 @@
                        (when-not (and (= 2 (count as)) (seq? x) (rounding-words (first x))) (refuse :word "round takes a mode and a float word that rounds: " (k/pr-data e)))
                        (if (= 0 m) x (list 'round m x)))
         ;; a cell by its number
-        (= h 'at) (let [cells (array-of env (first args)) i (expr env (second args))]
-                    (when-not (= 2 (count args)) (refuse :word "at takes an array and a number: " (k/pr-data e)))
-                    (if (integer? i) (read-place (numbered (first args) cells i)) (list 'at cells i)))
+        (= h 'nth) (let [cells (array-of env (first args)) i (expr env (second args))]
+                    (when-not (= 2 (count args)) (refuse :word "nth takes an array and a number: " (k/pr-data e)))
+                    (if (integer? i) (read-place (numbered (first args) cells i)) (list 'nth cells i)))
         ;; an f80's word, its result of so many bits of significand
         (= h 'prec) (let [[p x :as as] (map #(expr env %) args)]
                       (when-not (and (= 2 (count as)) (seq? x) (precise-words (first x)) (= 'f80 (second x))) (refuse :word "prec takes a number of bits and an f80's word: " (k/pr-data e)))
@@ -325,7 +325,7 @@
       (= h 'let) (let [[n e] args t (fresh)]
                    (when-not (and (= 2 (count args)) (symbol? n)) (refuse :word "let takes a name and a value: " (k/pr-data s)))
                    [[(list 'let t (expr env e))] (assoc env n t)])
-      (and (= h 'set) (seq? (first args)) (= 'at (ffirst args)))
+      (and (= h 'set) (seq? (first args)) (= 'nth (ffirst args)))
       (let [[[_ a i] e] args cells (array-of env a) i (expr env i) e (expr env e)]
         (when-not (and (= 2 (count args)) (= 3 (count (first args)))) (refuse :word "set takes a place and a value: " (k/pr-data s)))
         [[(if (integer? i) (write-place (numbered a cells i) e) (list 'set-at cells i e))] env])
@@ -366,7 +366,7 @@
     (not (seq? e)) (and (symbol? e) (wide-cell? e))
     (= 'tmp (first e)) (contains? @ts (second e))
     (= 'corner (first e)) (wide? ts (nth e 2))
-    (= 'at (first e)) (if (wide? ts (nth e 2)) (refuse :width "64 bits where 128 are, or 128 where 64: " (k/pr-data e)) (wide-cell? (first (second e))))
+    (= 'nth (first e)) (if (wide? ts (nth e 2)) (refuse :width "64 bits where 128 are, or 128 where 64: " (k/pr-data e)) (wide-cell? (first (second e))))
     ('#{round prec} (first e)) (if (wide? ts (second e)) (refuse :width "64 bits where 128 are, or 128 where 64: " (k/pr-data e)) (wide? ts (nth e 2)))
     ;; A6: a float word's operands and value are of 64 bits or fewer, but for an f80, whose are 128
     (or (= 'exc (first e)) (float-words (first e)))
@@ -463,7 +463,7 @@
       (for [[n cs] (:arrays t) :when (not (and (vector? cs) (seq cs) (every? #(contains? (:cells t) %) cs) (apply = (map (:cells t) cs)) (not (contains? (:cells t) n))))]
         (str "array " n ": " (k/pr-data cs)))
       (for [c (keys (:unlowered t)) :when (not (contains? (:cells t) c))] (str ":unlowered: " c " is no cell"))
-      (for [n (keys (:defs t)) :when (or (expressions n) (statements n) ('#{let set undef when while seq case bits bitmask width same cell exc round prec at} n))]
+      (for [n (keys (:defs t)) :when (or (expressions n) (statements n) ('#{let set undef when while seq case bits bitmask width same cell exc round prec nth} n))]
         (str "definition " n ": a word already"))
       (mapcat
        (fn [[insn rs]]
@@ -651,7 +651,7 @@
                        ;; A6
                        exc (second (ev-float ev st a))
                        (fadd fsub fmul fdiv fsqrt fma feq flt fle ftoi itof fcv rint scalb frem fquo round prec) (first (ev-float ev st e))
-                       at (ev st (numbered 'at a (ev st b)))
+                       nth (ev st (numbered 'nth a (ev st b)))
                        (if (= 128 (first (types a)))
                          (wide-fold h a (ev st b) (when c (ev st c)))
                          (or (fold h a (map #(ev st %) (drop 2 e))) (refuse :run "no " h)))))))
@@ -676,7 +676,7 @@
                                      (assoc-in (if (= old e) (store st t (ev st p) (ev st n)) st) [:tmp (second a)] old))
                                (reserve-load reserve-store) (let [[st v] (reserved ev st b)] (assoc-in st [:tmp (second a)] v))
                                (assoc-in st [:tmp (second a)] (ev st b))))
-                       set-at (assoc st (numbered 'at a (ev st b)) (ev st c))
+                       set-at (assoc st (numbered 'nth a (ev st b)) (ev st c))
                        ;; bytes with no defined value
                        st-undef (let [p (long (ev st a))] (reduce #(assoc-in %1 [:bytes (+ p (long %2))] :undefined) st (range (ev st b))))
                        put (let [m (.shiftLeft (biginteger (dec (.shiftLeft BigInteger/ONE (int c)))) (int b)) old (.mod (biginteger (get st a)) two128)
