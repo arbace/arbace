@@ -4560,7 +4560,9 @@ named here, not changed: its round trips are another contract. Semicolons, delim
 
 **A tool that is missing or fails.** Neither at its pin: exit 2, said absent, no count. One that did not run (its loader, a crash of its own, a
 signal, the time limit): exit 1. One that stops at a program (a parse or type error): the program's state, a rise over any record that does not
-hold that very state, a new program's too, and refused where there is no record yet.
+hold that very state, a new program's too, and refused where there is no record yet. No program translated at all, or one of the sample's list
+translated no more: exit 1, and `--record` writes nothing (one the list itself lost is `gone`, which asks for the record again). Each of the 13
+lints has its plant in plant.rs, so that a lint misspelt or withdrawn fails there.
 
 #### 15.6.7 What c2r's printing cures (rust-tools-1222)
 
@@ -4587,7 +4589,8 @@ rust-c2r-core holds 701 bodies: `num-{impl#11}-is_power_of_two` for the volatile
 reference rungs call (Cell's get, set, from_mut and as_slice_of_cells, Option's as_deref and as_deref_mut, one element's slice or array, their
 callees). For the first time the oracle tier's own pack stands behind it, rust-c2r-core-built (`bin/rust-front c2r-core oracle`: rustc's built MIR
 of every key without debug assertions): 689 bodies are equal to it, and 12 (`core::sync::atomic`'s atomic_* and fence, panic_display) but for the text
-of their user type annotations, which only the borrow checker reads. Before, 572 of 681 were unjudged or differed by the setting.
+of their user type annotations, which only the borrow checker reads. That comparison was made by hand, so the judge record holds the sums of both
+texts of each of the 12 (`:compared`): `c2r-core check` refuses another text of either until it is compared again. Before, 572 of 681 were unjudged or differed by the setting.
 
 An export is mostly one pass over core's interface (363 module files) that no key changes: 81 minutes of 118 on a loaded host, 2026-12-22.
 Its facts are now kept by a key over what they are made of (the front's code, core's files, the helper's interface, the settings:

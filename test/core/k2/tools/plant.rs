@@ -1,6 +1,6 @@
 //! c2r-tools' control (doc/core/SPEC.md §15.6.6), judged by rustfmt and clippy alone, never run; its counts are plant.expect's,
 //! written by hand: each kind of rustfmt's changes once (join panic's block, break broken's parameters with
-//! a comma after the last, indent, comma alone, semicolon, delims z's parentheses), each lint of the census's six
+//! a comma after the last, indent, comma alone, semicolon, delims z's parentheses), each of the 13 lints
 //! once, unused_parens twice (y and the `if`; z's stand around an operand, which rustc's rule leaves).
 #![no_std]
 #![no_main]
@@ -49,6 +49,28 @@ fn unneeded(x: i32) -> i32 {
 fn shared() -> &'static i32 {
     unsafe { &CELL }
 }
+fn braces(x: i32) -> i32 {
+    let y = bound({ x + 1 });
+    y * y
+}
+fn mutable(x: i32) -> i32 {
+    let mut y = x + 1;
+    y * y
+}
+fn semicolons(x: i32) -> i32 {
+    let y = x + 1;;
+    y * y
+}
+fn addrof(x: i32) -> i32 {
+    *&x + 1
+}
+fn reborrow(x: &i32) -> &i32 {
+    &*x
+}
+fn bound(x: i32) -> i32 {
+    let y = x + 1;
+    y
+}
 fn broken(aaaaaaaaaaaaaaaaaaaa: i32, bbbbbbbbbbbbbbbbbbbb: i32, cccccccccccccccccccc: i32, dddddddddd: i32) -> i32 {
     aaaaaaaaaaaaaaaaaaaa + bbbbbbbbbbbbbbbbbbbb + cccccccccccccccccccc + dddddddddd
 }
@@ -66,6 +88,6 @@ fn semicolon(x: i32) {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn main(_argc: i32, _argv: *mut *mut i8) -> i32 {
-    semicolon(3);
+    semicolon(braces(mutable(semicolons(addrof(*reborrow(&bound(3)))))));
     unsafe { *null() + *shared() }
 }

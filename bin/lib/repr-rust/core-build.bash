@@ -569,9 +569,9 @@ c2r_core() {
       # class agreeing with the pack's entry (:equal true only for :equal; every other a named non-pass), none unclassed
       local f ou; f=$(C2R_CORE_DEBUG='' c2r_core stage) || return 1
       . "$root/test/oracle-records/oracle.bash"
-      # the judge's oracle: rust-c2r-core-built when pinned, else rust-core-built (core_records_stage)
-      if [ -f "$opin" ]; then ou=$(oracle_unpack "$opin")/rust-c2r-core-built || return 1; else ou=$(core_records_stage) || return 1; fi
-      cd "$root" && { arbace_tool -m arbace.rust.front.c2r-judge "$f" "$judge" "$ou/index.tsv" 2>&1; echo "exit $?" > "$d/check.status"; } | grep -v -E "$filt"
+      # the judge's oracle: rust-c2r-core-built
+      ou=$(oracle_unpack "$opin") || return 1; ou=$ou/rust-c2r-core-built
+      cd "$root" && { arbace_tool -m arbace.rust.front.c2r-judge "$f" "$judge" "$ou/index.tsv" "$ou/bodies/c2r.mir" 2>&1; echo "exit $?" > "$d/check.status"; } | grep -v -E "$filt"
       [ "$(cat "$d/check.status")" = "exit 0" ] ;;
     export)
       m=$(core_modules) || return 1; lib=$(core_lib) || return 1
