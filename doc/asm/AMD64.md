@@ -209,7 +209,8 @@ lays one out with no linker script (llvm-project 23.1.5's `lld/ELF`, read and wr
 AX4 (second slice)").
 
 - **Inputs**: ELF64 relocatable objects (an archive or a shared object is classed: `:archive`, `:shared`). The object's own tables, its
-  groups, `.note.GNU-stack` and SHF_EXCLUDE sections never reach the output.
+  groups, `.note.GNU-stack` and SHF_EXCLUDE sections never reach the output. A compressed section (SHF_COMPRESSED) that is not loaded
+  is left out, a loaded one refused by name; lld inflates both.
 - **COMDAT** (InputFiles): the first group of a signature kept, a later one's members discarded; a symbol defined in a discarded section
   is an undefined reference of its binding; a relocation from a live section to a local symbol of a discarded one is an error.
 - **Symbols** (Symbol::resolve): the global table in the order names are first seen; defined over common over undefined, strong over

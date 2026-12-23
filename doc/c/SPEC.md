@@ -2433,39 +2433,43 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   faulted at the access's first byte, a store through `W` wanting one slab). crt writes guest memory through one
   pieces-aware way, `Mem.Put`; `W1` gives the bytes of one slab to write through, for a range proved one mapping (a static,
   the TLS block, a mapping just made), and `W` is its old name, kept for the callers outside crt and ci.
-- **A fault**: a byte of the access no mapping holds, or a read-only one for a store, is a synchronous SIGSEGV with
-  `si_addr` that byte, the first one (not the access's start: mmap-adjacent-run). When the handler returns the access is
-  made again, as Linux reruns the instruction, each time it returns and as often (segv-rerun-run: a cure on the handler's
-  second call holds, "2 calls"; a handler that never cures runs until it leaves by `siglongjmp`), and each fault reaches the
-  handler once (one route, `Mem.segv`). A fault where the signal is blocked (inside its own handler: segv-in-handler-run), its
-  action `SIG_DFL` (after `SA_RESETHAND`'s one run: segv-resethand-run) or `SIG_IGN` ends the run with status 139. A store
-  across two pages writes nothing before its fault.
-- **A system call's buffer** that runs into an unmapped byte is no SIGSEGV (syscall-efault-run): a call that moved a part first
-  answers the short count (`read`, `readv` and `pread` fill the writable prefix and answer its length, `write` and `pwrite` send
-  the readable prefix), and one that moved nothing answers `-EFAULT`, as does a call with a fixed output (`uname`, `stat`,
-  `getcwd`, ...). "In a system call" is each thread's own: one thread waiting in `read(2)` leaves another's fault its SIGSEGV
-  (syscall-fault-thread-run). A `readv` whose later iovec is not mapped answers the earlier ones' bytes (`/dev/zero`'s, and a
-  pipe's whose chunks the earlier iovecs hold whole); of a descriptor whose read may block it is one read into all its iovecs,
-  answering what the descriptor holds as Linux's pipe_read does, never a second read that would wait (readv-pipe-once-run). A
-  read fills the program's own bytes when one mapping holds the buffer, or takes at most 64 KiB from the host at once (with
-  several threads, and across adjacent mappings), so its memory does not grow with the count asked (read-big-count-run, its peak
-  bounded by `getrusage`'s `ru_maxrss`: crt's `getrusage` reports the host process's usage, its own for `RUSAGE_SELF` and
-  `RUSAGE_THREAD`, its children's for `RUSAGE_CHILDREN`); across adjacent mappings it reads through a buffer of at most 64 KiB a
-  turn, turn after turn while the descriptor's read cannot block (read-across-turns-run). With several threads a read that may
-  block waits first and looks at its buffer after, as Linux's pipe_read copies at the copy: a buffer another thread unmapped
-  meanwhile is EFAULT, a page mapped afresh there gets the bytes (read-wait-unmap-run, read-wait-remap-run); its memory bounded
-  too (read-big-count-thread-run). The limits: Linux's pipe moves all of a chunk or none (a small write joins the last chunk:
-  two writes of 4 are one of 8), its partial chunk `EFAULT` (one chunk across two iovecs, the second not mapped, too: `-1`,
-  `EFAULT` on Linux), where crt answers the short count; and a read from a descriptor whose read may block (a pipe, a terminal,
-  a socket, a device) across adjacent mappings, with several threads, or by `readv` answers at most 64 KiB, crt's turn, where
-  Linux may give more: a device, a socket, and a pipe past its default 64 KiB (`F_SETPIPE_SZ` raises it to 1 MiB). A `write` or
-  `writev` whose host write may block (a pipe) and whose buffer runs into an unmapped byte sends the whole pages before it, none
-  `-1` `EFAULT`, the iovecs one stream, as Linux's pipe_write copies a page whole or counts it not (10 bytes before the fault:
-  `EFAULT`; 5000: 4096; pipe-write-fault-run); a `writev` gathers at most `MAX_RW_COUNT` (0x7ffff000) bytes, Linux's cap of a
-  write's total (no row: two GiB). The limit: when the pipe holds bytes, Linux's pipe_write first merges the write's
-  `total_len & 4095` bytes into its last page (when they fit), which moves the page edges: 10 bytes held and 4500 readable
-  before the fault, a write of 5000 answers 904 where crt answers 4096 (pipe-write-merge-run, a known difference, the class
-  `pipe-fault`).
+- **A fault**: a byte of the access no mapping holds, a `PROT_NONE` one, or a read-only one for a store, is a synchronous
+  SIGSEGV with `si_addr` that byte, the first one (not the access's start: mmap-adjacent-run). When the handler returns the
+  access is made again, as Linux reruns the instruction, each time it returns and as often (segv-rerun-run: a cure on the
+  handler's second call holds, "2 calls"; a handler that never cures runs until it leaves by `siglongjmp`), and each fault
+  reaches the handler once (one route, `Mem.segv`). A fault where the signal is blocked (inside its own handler:
+  segv-in-handler-run), its action `SIG_DFL` (after `SA_RESETHAND`'s one run: segv-resethand-run) or `SIG_IGN` ends the run with
+  status 139. A store across two pages writes nothing before its fault.
+- **A system call's buffer** that runs into an unmapped byte is no SIGSEGV (syscall-efault-run): a call that moved a part
+  first answers the short count (`read`, `readv` and `pread` fill the writable prefix and answer its length, `write` and
+  `pwrite` send the readable prefix), and one that moved nothing answers `-EFAULT`, as does a call with a fixed output
+  (`uname`, `stat`, `getcwd`, ...). "In a system call" is each thread's own: one thread waiting in `read(2)` leaves another's
+  fault its SIGSEGV (syscall-fault-thread-run). A `readv` whose later iovec is not mapped answers the earlier ones' bytes
+  (`/dev/zero`'s, and a pipe's whose chunks the earlier iovecs hold whole); of a descriptor whose read may block it is one
+  read into all its iovecs, answering what the descriptor holds as Linux's pipe_read does, never a second read that would wait
+  (readv-pipe-once-run). A read fills the program's own bytes when one mapping holds the buffer, or takes at most 64 KiB from
+  the host at once (with several threads, and across adjacent mappings), so its memory does not grow with the count asked
+  (read-big-count-run, its peak bounded by `getrusage`'s `ru_maxrss`: crt's `getrusage` reports the host process's usage, its
+  own for `RUSAGE_SELF` and `RUSAGE_THREAD`, its children's for `RUSAGE_CHILDREN`); across adjacent mappings it reads through
+  a buffer of at most 64 KiB a turn, turn after turn while the descriptor's read cannot block (read-across-turns-run). With
+  several threads a read that may block waits first and looks at its buffer after, as Linux's pipe_read copies at the copy: a
+  buffer another thread unmapped meanwhile is EFAULT, a page mapped afresh there gets the bytes (read-wait-unmap-run,
+  read-wait-remap-run); its memory bounded too (read-big-count-thread-run). The limits: Linux's pipe moves all of a chunk or
+  none (a small write joins the last chunk: two writes of 4 are one of 8), its partial chunk `EFAULT` (one chunk across two
+  iovecs, the second not mapped, too: `-1`, `EFAULT` on Linux), where crt answers the short count; and a read from a
+  descriptor whose read may block (a pipe, a terminal, a socket, a device) across adjacent mappings, with several threads, or
+  by `readv` answers at most 64 KiB, crt's turn, where Linux may give more: a device, a socket, and a pipe past its default 64
+  KiB (`F_SETPIPE_SZ` raises it to 1 MiB). A `write` or `writev` whose host write may block (a pipe, a socket) and whose
+  buffer runs into an unmapped byte is the host's own write of the whole count, the readable bytes copied to end at a host
+  page mapped `PROT_NONE` in a mapping made for that write alone (faultWrite: faults are rare, and a write that blocks would
+  hold a mapping kept for all), so that Linux's pipe_write answers by its own rule: the iovecs one stream, a page copied whole
+  or counted not, and first, when the pipe holds bytes, the write's `total_len & 4095` bytes merged into its last page (10
+  bytes before the fault: `EFAULT`; 5000: 4096; 10 bytes held and 4500 readable, a write of 5000: 904; pipe-write-fault-run,
+  pipe-write-merge-run, the review of 52a10acebd). On a full pipe that write waits for room, as pipe_write does, unless the
+  description is `O_NONBLOCK` (`EAGAIN`): the host's descriptor is itself `O_NONBLOCK`, so its `EAGAIN` waits on Go's poller
+  (pipe-write-full-run, the review of ccdadab15a, H1). The limits: more than 1 MiB readable before the fault, and where TamaGo
+  has no raw descriptor, crt sends the whole pages of the buffer (pipeFault). A `writev` gathers at most `MAX_RW_COUNT`
+  (0x7ffff000) bytes, Linux's cap of a write's total (no row: two GiB).
 - **A read at end of file and O_NONBLOCK**: a read at end of file answers 0 before it looks at its buffer, one with no writable
   byte too (a pipe with no writer, `/dev/null`; read-eof-no-room-run); with no writable byte and bytes to give, a pipe's read
   answers `EFAULT` and leaves them to the description's next read, a `dup`'s too (`poll` readable), as Linux's pipe_read leaves
@@ -2528,14 +2532,24 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
-- **Page protections are not kept**: crt keeps no page protections; `mprotect` answers 0 and does nothing; `mmap`'s `prot`
-  is not read; so a store into a `PROT_READ` page and any access to a `PROT_NONE` page succeed where Linux raises SIGSEGV
-  (the c-left-rows review's medium, leftovers row 53). Only the static read-only storage above (`.rodata`, sealed) traps
-  on a store. So a program whose handler cures a protection fault by `mprotect` (the 12-22 sweep's run/a13.c) never
-  reaches its handler, and is no evidence for or against the rerun above: row 23's "ci itself is right (a13.c)" names
-  none; its evidence is the unmapped page's (w/sig.c; segv-cure-run, segv-rerun-run).
-- **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as
-  `SIGSEGV`. Frames are allocated downward; comparing addresses of different objects is undefined (§13).
+- **Page protections** are kept (leftovers row 53, page-protect-run): `mmap`'s `prot` and `mprotect`'s, as x86 reads them (no
+  `PROT_READ`, `PROT_WRITE` or `PROT_EXEC`: no access; no `PROT_WRITE`: read-only; else read-write). A store into a read-only
+  page and any access to a `PROT_NONE` page is a SIGSEGV at the first byte refused, its `si_code` `SEGV_ACCERR` (an unmapped
+  byte's `SEGV_MAPERR`; a store into the static read-only storage `SEGV_ACCERR` too); a handler that cures it by `mprotect`
+  and returns has the access made again (the 12-22 sweep's run/a13.c, rvclr-a13.c: 5). `mprotect` splits a mapping it covers
+  in part and answers as Linux's do_mprotect_pkey, in its order (mprotect-edges-run, the review of ccdadab15a, L1 and M2):
+  `EINVAL` for both `PROT_GROWSDOWN` and `PROT_GROWSUP`, then for an address not page-aligned; 0 for a length of 0; the length
+  rounded up to whole pages (a length of 1 protects the page), `ENOMEM` for an end that wraps; `PROT_SEM` accepted, any other
+  bit past `PROT_READ`, `PROT_WRITE` and `PROT_EXEC` `EINVAL`, a single GROWS bit too (no mapping of crt's grows); `ENOMEM` at
+  the first unmapped page, the pages before it changed; a system call's buffer in a page it may not write (or read) is its
+  short count or `EFAULT` as above. A growing `mremap` moves the mapping's protection with its pages; a range of two
+  protections (two mappings to Linux) is `EFAULT` (mremap-protect-run, the review of ccdadab15a, M1).
+- **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as `SIGSEGV`. A thread's
+  stack is the run of adjacent mappings below its top (Mem.StackLo: a stack of several mappings is one,
+  thread-stack-two-maps-run), its guard page among them: a frame's access into the guard is a fault there, `SEGV_ACCERR` to
+  the program's handler on its `sigaltstack`, as Linux's, and with no handler the program's end, 139 (stack-guard-handler-run,
+  stack-guard-default-run, the review of e2b2989a27, S1). Frames are allocated downward; comparing addresses of different
+  objects is undefined (§13).
 - **Object representations** are bytes (6.2.6): a `char *` walk over any object, `memcpy` of structs
   holding pointers, unions that pun types, all see the bytes the reference lays out (§12.3), since
   layout, not the address values, is the observable part.

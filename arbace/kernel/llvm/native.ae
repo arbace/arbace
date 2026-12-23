@@ -8,9 +8,11 @@
   A line of LIST is ID PATH[,PATH...] [MUTANT,...]: more than one module are fragments of their own, linked as units (a Rust
   program and the small std of the fixtures); a MUTANT (units) is a control of arbace.kernel.native emit's by its keyword
   (bits-smear), the module's own functions emitted with it into nodes/ID.MUTANT.img, every other function the evaluator's; or
-  emit:NAME[+NAME...], the module's direct emission with those of emit/*rust-mutants*, its unit nodes/ID.mutant.core.
+  emit:NAME[+NAME...], the module's direct emission with those of emit/*rust-mutants*, its unit nodes/ID.mutant.core; or
+  link:swap=A=B, link:no-ctors, link:eh=MUTANT (*link-mutant*), its unit and image nodes/ID.swap.core and .img (no-ctors, eh).
 
-  -main units ROOT WORK LIST THREADS ISA
+  -main units ROOT WORK LIST THREADS ISA [KIND=UNITS,...]
+        KIND cxx or rust, UNITS the runtime's units of IR (UNIT PATH a line): a module that names it is linked with it.
         WORK/nodes/ID.core, ID.nodes and ID.img (its table ID.img.tsv); WORK/units.tsv: ID STATUS REASON NATIVE REFUSED STEPS MS.
         STATUS ok, or a refusal by its class: refused (the emitter's direct/CLASS), unresolved (functions nothing in the link
         defines: C++'s or Rust's lowered runtime, by class, or another name), link (the link's own), throw
@@ -23,6 +25,7 @@
         step), call (a call with no native path, WHY its construct: arbace.kernel.native.census) or cut"
   (:require [arbace.kernel :as k]
             [arbace.kernel.llvm.emit :as emit]
+            [arbace.kernel.llvm.rtlib :as rtlib]
             [arbace.kernel.native :as n]
             [arbace.kernel.native.census :as census]
             [arbace.string :as str]))
@@ -45,15 +48,80 @@
 
 (defn- read-forms [path] ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) path)))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the link with a runtime (arbace.kernel.llvm.rtlib's library)
+
+(def ^:dynamic *link-mutant*
+  "The controls' links: {:swap [A B]}, the modules' references to the runtime's function A to its B in place; {:no-ctors true}, the
+  runtime's constructors left out; {:eh MUTANT}, the modules emitted with emit/*eh-mutant* (a landing pad's cleanup dropped, a call's
+  flag not tested)."
+  nil)
+
+(defn- mutated
+  "The link's fragments, frs the modules' and lfs the libraries', as *link-mutant* has them."
+  [frs lfs]
+  (let [{[a b] :swap nc :no-ctors} *link-mutant*]
+    (when (and a (not-any? (fn [fr] (some #(= a (first %)) (:fns fr))) frs)) (throw (ex-info (str "the control's swap: the modules do not name " a) {})))
+    (when (and nc lfs (not-any? (fn [fr] (some (comp :ctor #(nth % 2)) (:cdtors fr))) lfs)) (throw (ex-info "the control's link: no constructor to leave out" {})))
+    [(if a (mapv (fn [fr] (update fr :fns (fn [fs] (mapv (fn [[k nm :as f]] (if (= k a) [b b] f)) fs)))) frs) frs)
+     (if nc (mapv (fn [fr] (update fr :cdtors (fn [cs] (vec (remove (comp :ctor #(nth % 2)) cs))))) lfs) lfs)]))
+
+(defn- text-names [text] (@(requiring-resolve 'arbace.c.runtime/text-names) text))
+(defn- text-undefined-objects [text] (@(requiring-resolve 'arbace.c.runtime/text-undefined-objects) text))
+
+(defn runtime-link
+  "The node program of the program's fragments frs linked with the runtime rt (rtlib/library's) and musl, cut to what the program
+  reaches: {:nodes TEXT :units [UNIT ...] :undefined NAMES :open NAMES
+  :absent [[KIND NAME CLASS WHY] ...]}, undefined the functions and objects the program
+  itself names and nothing defines, which refuse it; :open those the runtime names (as C's link does not ask a library's: a call of
+  one faults by its name, which only the run can say); absent the runtime's
+  functions it reaches that write their name and abort."
+  [ctx rt frs]
+  (let [names (map frag-names (first (mutated frs nil)))
+        pd (reduce into #{} (map first names)) pr (reduce into #{} (map second names))
+        _ (when-let [xs (seq (filter pd (:null-weak rt)))]
+            (throw (ex-info (str "the program defines what the runtime takes as undefined (extern_weak, null): " (str/join " " (sort xs))) {})))
+        linked ((requiring-resolve 'arbace.cpp.run/closure) (filterv some? (conj (:libs rt) (:lib ctx) (:last rt))) pd pr)
+        musl-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
+        t0 (System/nanoTime)
+        lfs (mapv (fn [[lib u]] (if (:kind lib) (rtlib/fragment lib u) (musl-fragment lib u))) linked)
+        [frs lfs] (mutated frs lfs)
+        n (count frs)
+        prune (set (range n (+ n (count linked))))
+        nums ((:of @(:numbers rt)) (into (vec (repeat n nil)) (map second) linked))
+        t1 (System/nanoTime)
+        ;; musl cut too (its inline functions, a copy a unit): its start, which ci's calls by name, is a root
+        text (with-bindings {(requiring-resolve 'arbace.c.build/*numbers*) nums}
+               ((requiring-resolve 'arbace.c.build/link-text) (into (vec frs) lfs) :libc-start true :prune prune :roots ["main" "_init" "__libc_start_main"]))
+        [undef defd] (text-names text)
+        units (vec (for [[lib u] linked :when (:kind lib)] u))
+        asked (into pr (mapcat (fn [[lib u]] (when (:kind lib) (:refs (get (:index lib) u))))) linked)
+        nothing-defines (fn [names] (vec (concat ((requiring-resolve 'arbace.c.build/unresolved-fns) (filter names undef) defd #{})
+                                                 (sort (filter names (text-undefined-objects text))))))
+        c-name @#'emit/c-name]
+    (when (System/getenv "RTLIB_TRACE")
+      (binding [*out* *err*] (println (format "rtlib: %d units of the runtime, %d in all; fragments %.1f s, link %.1f s, %d bytes, %d functions" (count units) (count linked)
+                                              (/ (- t1 t0) 1e9) (/ (- (System/nanoTime) t1) 1e9) (count text) (count defd)))))
+    {:nodes text :units units
+     :undefined (nothing-defines pr) :open (vec (remove pr (nothing-defines asked)))
+     :absent (vec (for [u units [kind nm :as a] (get (:absent rt) u)
+                        :when (and (= :function kind) (or (contains? defd nm) (contains? defd (first (c-name nm)))))]
+                    a))}))
+
 (defn module-link
   "The modules at paths emitted and linked: {:nodes TEXT :own FN-NAMES :left NAMES :srcs SRCS} (own the functions the modules
   define, left the functions nothing in the link defines, srcs musl's sources the link takes), or {:refused WHY}. bare: linked
-  with the layer alone, musl's functions left undefined (the census's: each module's own functions and nothing twice)."
-  [ctx paths bare]
+  with the layer alone, musl's functions left undefined (the census's: each module's own functions and nothing twice). With rts
+  ({KIND library}, delays: arbace.kernel.llvm.rtlib) a module that names C++'s or Rust's runtime is linked with it (:rt KIND, :absent
+  the runtime's functions it reaches that are not emitted, :undefined what it reaches that nothing defines)."
+  [ctx paths bare rts]
   (try
     (let [mods (mapv read-forms paths)
           eh (boolean (some emit/unwinds? mods))
-          frs (binding [emit/*personalities* (conj emit/*personalities* "rust_eh_personality")] (mapv emit/emit-module mods))
+          emitted (fn [all] (binding [emit/*personalities* (conj emit/*personalities* "rust_eh_personality") emit/*eh-dyn* (boolean (seq rts))
+                                      emit/*unwind-all* all emit/*eh-mutant* (:eh *link-mutant*)]
+                              (mapv emit/emit-module mods)))
+          frs (emitted false)
           {:keys [lib]} ctx
           [layer-frag layer-defs layer-refs] (map ctx (if eh [:eh-layer-frag :eh-layer-defs :eh-layer-refs] [:layer-frag :layer-defs :layer-refs]))
           names (map frag-names frs)
@@ -62,10 +130,15 @@
           left (vec (filter fks (unresolved ctx [pd pr] layer-defs)))
           srcs ((requiring-resolve 'arbace.c.musl/closure) lib (into pd layer-defs) (into pr layer-refs))
           lib-fragment (requiring-resolve 'arbace.c.runtime/lib-fragment)
+          kind (when (seq left) (let [ks (set (map runtime-class left))] (cond (ks "rust") :rust (ks "cxx") :cxx)))
+          rt (when (and kind (not bare)) (get rts kind))
           own (set (for [fr frs :let [nms (into {} (:fns fr))] c (:fcands fr) :when (:item c)] (or (get nms (:k c)) (str (:k c)))))]
-      {:nodes (norm-objs ((requiring-resolve 'arbace.c.build/link-text)
-                          (into (conj frs layer-frag) (when-not bare (map #(lib-fragment lib %) srcs))) :libc-start (not bare)))
-       :own own :left left :srcs srcs})
+      (if rt
+        ;; with a runtime an exception may pass through a module that has no landing pad: its calls tested too
+        (let [r (runtime-link ctx @rt (if (every? emit/unwinds? mods) frs (emitted true)))] (assoc r :nodes (norm-objs (:nodes r)) :own own :left (:undefined r) :rt kind))
+        {:nodes (norm-objs ((requiring-resolve 'arbace.c.build/link-text)
+                            (into (conj (if bare (mapv #(dissoc % :cdtors) frs) frs) layer-frag) (when-not bare (map #(lib-fragment lib %) srcs))) :libc-start (not bare)))
+         :own own :left left :srcs srcs}))
     (catch arbace.lang.ExceptionInfo e
       (if-let [c (:direct/class (ex-data e))]
         {:refused (str "direct/" (name c) ": " (.getMessage e))}
@@ -94,29 +167,51 @@
 (defn- lines-of [list]
   (vec (for [l (str/split-lines (slurp list)) :when (not (str/blank? l)) :let [[id ps ms] (str/split l #"\t")]] [id (str/split ps #",") ms])))
 
+(defn- timed
+  "(f), its seconds told on the error output when RTLIB_TRACE is set."
+  [what f]
+  (let [t0 (System/nanoTime) v (f)]
+    (when (System/getenv "RTLIB_TRACE") (binding [*out* *err*] (println (format "rtlib:   %s %.1f s" what (/ (- (System/nanoTime) t0) 1e9)))))
+    v))
+
 (defn- units-row
   "One module of the run's road: its files written; [ID STATUS REASON NATIVE REFUSED STEPS]."
-  [ctx work id paths mutants]
-  (let [{:keys [refused nodes left own]} (module-link ctx paths false)
-        cap (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) 2000000))]
+  [ctx work id paths mutants rts]
+  (let [{:keys [refused nodes left own rt absent open]} (module-link ctx paths false rts)
+        cap (long (or (some-> (System/getenv "DIRECT_MAX_NODES") Long/parseLong) (if rt 64000000 2000000)))]
+    (when nodes (spit (str work "/nodes/" id ".nodes") nodes))
     (cond
       refused [id "refused" refused 0 0 0]
       (seq left) [id "unresolved" (left-class left) 0 0 0]
       (> (count nodes) cap) [id "heavy" (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES") 0 0 0]
       :else
-      (let [f (str work "/nodes/" id) text (flat-text nodes id) unit (k/read-unit text) [img st] (n/emit-unit unit)]
+      (let [f (str work "/nodes/" id) text (timed "raised" #(flat-text nodes id))
+            _ (when (and rt (> (count nodes) 4000000)) (rtlib/release @(get rts rt))) unit (timed "read" #(k/read-unit text))
+            [img st] (timed "emitted" #(n/emit-unit unit)) _ (when (:store st) (timed (str (:store st) ",") (constantly nil)))]
         (doseq [m (when-not (str/blank? mutants) (str/split mutants #","))]
           (let [names (into {} (for [x (:forms unit) :when (= 'core.func (k/op-name x)) :let [a (:attrs (k/op-opts x))]] [(n/lng (:fn a)) (str (:sym_name a))]))]
-            (if (str/starts-with? m "emit:")
+            (cond
+              (str/starts-with? m "link:")
+              (let [[what a b] (str/split (subs m 5) #"=")
+                    {:keys [refused nodes left]} (binding [*link-mutant* (case what "swap" {:swap [a b]} "no-ctors" {:no-ctors true} "eh" {:eh (keyword a)})]
+                                                   (module-link ctx paths false rts))]
+                (when (or refused (seq left)) (throw (ex-info (str "the control " m ": " (or refused (left-class left))) {})))
+                (let [t (flat-text nodes id)]
+                  (spit (str f "." what ".core") t)
+                  (spit (str f "." what ".img") (first (n/emit-unit (k/read-unit t))))))
+              (str/starts-with? m "emit:")
               (binding [emit/*rust-mutants* (set (map keyword (str/split (subs m 5) #"\+")))]
-                (spit (str f ".mutant.core") (flat-text (:nodes (module-link ctx paths false)) id)))
+                (spit (str f ".mutant.core") (flat-text (:nodes (module-link ctx paths false rts)) id)))
+              :else
               (binding [n/*abi-mutants* #{(keyword m)} n/*only-fns* (set (for [[fid nm] names :when (own nm)] fid))]
                 (spit (str f "." m ".img") (first (n/emit-unit unit)))))))
-        (spit (str f ".nodes") nodes)
         (spit (str f ".core") text)
         (spit (str f ".img") img)
+        (n/write-key! (str f ".img") img st)
         (spit (str f ".img.tsv") (apply str (for [[fid fname v why] (:rows st)] (str fid "\t" fname "\t" v "\t" (esc why) "\n"))))
-        [id "ok" "" (:accepted st) (:refused st) (:steps st)]))))
+        [id "ok" (str/join "; " (concat (when (seq absent) [(str "may reach " (count absent) " functions of its runtime not emitted: " (str/join " " (take 4 (map second absent))))])
+                                        (when (seq open) [(str "may reach " (count open) " names of its runtime nothing defines: " (str/join " " (take 4 open)))])))
+         (:accepted st) (:refused st) (:steps st)]))))
 
 (defn- unit-forms
   "A linked program's flat unit: its forms and its functions' names by index."
@@ -137,7 +232,7 @@
           (for [[fid kind what] (census/static-calls forms native)] [id where (get names fid) "call" 1 (str kind ": " what)]))))
 
 (defn- census-one [ctx id paths isas srcs]
-  (let [{:keys [refused nodes own left] :as m} (module-link ctx paths true)]
+  (let [{:keys [refused nodes own left] :as m} (module-link ctx paths true nil)]
     (if refused
       {:unit [id "refused" refused 0 0 0]}
       (let [[forms names] (unit-forms nodes id)
@@ -203,11 +298,15 @@
     rows))
 
 (defn -main [& args]
-  (let [[verb root work list threads isa] args]
+  (let [[verb root work list threads isa rtlists] args]
     (case verb
-      "units" (let [ctx (emit/context root work)
+      "units" (let [_ (when rtlists (rtlib/prepare)) ; (before any key, the runtimes' or a function's: rtlib/late)
+                    ctx (emit/context root work)
+                    rts (into {} (for [x (when rtlists (str/split rtlists #",")) :let [[k f] (str/split x #"=")]]
+                                   [(keyword k) (delay (let [rt (rtlib/library ctx root (keyword k) (rtlib/units-of f) (parse-long threads))]
+                                                          (assoc rt :numbers (delay (rtlib/numbers ctx rt)))))]))
                     rows (binding [n/*isa* (n/isa-table isa)]
-                           (run-list work "units.tsv" (lines-of list) (parse-long threads) (fn [id paths mutants] {:unit (units-row ctx work id paths mutants)})))]
+                           (run-list work "units.tsv" (lines-of list) (parse-long threads) (fn [id paths mutants] {:unit (units-row ctx work id paths mutants rts)})))]
                 (flush)
                 (System/exit (if (some #(#{"throw" "link"} (second (:unit %))) rows) 1 0)))
       "census" (let [ctx (emit/context root work) isas (str/split isa #",") srcs (atom #{})

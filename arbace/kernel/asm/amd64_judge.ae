@@ -119,7 +119,8 @@
   (loop [n 0 os (:ops i)] (when-let [[[_ _ c] & more] (seq os)] (if (= 5 c) n (recur (+ n (long c)) more)))))
 
 (def ^:private stack-users #{"PUSH64r" "PUSH64rmr" "PUSH64i8" "PUSH64i32" "PUSH64rmm" "POP64r" "POP64rmr" "POP64rmm" "CALL64pcrel32" "CALL64r" "CALL64m"
-                             "RET64" "RETI64"})
+                             "RET64" "RETI64"
+                             "PUSH16r" "PUSH16rmr" "PUSH16i8" "PUSH16i" "PUSH16rmm" "POP16r" "POP16rmr" "POP16rmm"})
 (defn- cell-of "The register whole that R is a part of." [t r] (let [v (get (:views t) r)] (if (vector? v) (first v) r)))
 (def ^:private xmms (mapv xmm (range 16)))
 (def ^:private full-nans
@@ -258,7 +259,7 @@
         rs (cond-> rs
              (stack-users insn) (assoc 'RSP (+ (long scratch) 128))
              (= insn "LEAVE64") (assoc 'RBP (+ (long scratch) 128))
-             (some #{'RDI} (when (re-find #"^(STOS|MOVS|SCAS|CMPS)[BWLQ]$" insn) ops))
+             (some '#{RDI RSI} (when (re-find #"^(STOS|MOVS|SCAS|CMPS|LODS)[BWLQ]$" insn) ops))
              (assoc 'RDI (+ (long scratch) 64 (* 8 (.nextInt r 8))) 'RSI (+ (long scratch) 96 (.nextInt r 40))
                     'RCX (if (seq mods) (.nextInt r 5) (number r)))
              (and (re-find #"^I?DIV" insn) (< 0 (.nextInt r 4)))
@@ -372,7 +373,7 @@
   [insn]
   (cond (some #(= "ccode" (second %)) (:ops (get (:insns (x/table)) insn))) (for [c (range 16)] {:condition c})
         (re-find #"^CMP[SP][SD]r[rm]i" insn) (for [c (range 8)] {:predicate c})
-        (= insn "POP64rmm") [nil {:base 'RSP} {:base 'ESP}]
+        (#{"POP64rmm" "POP16rmm"} insn) [nil {:base 'RSP} {:base 'ESP}]
         (re-find #"^XADD.*rr$" insn) [nil {:same true}]
         (= insn "RETI64") [nil {:immediate -32768}]
         :else [nil]))
@@ -393,7 +394,7 @@
             (cond (map? more) (recur (conj cs more) (inc j)) (and (< j most) (seq want)) (recur cs (inc j)) :else cs)))))))
 
 (def ^:private directed-choices "At most this many choices a record for the sides of its corners that its V at random did not meet." 16)
-(def ^:private directed-numbers "The immediates given in turn to a record whose operands decide a condition." [0 1 -1 32])
+(def ^:private directed-numbers "The immediates given in turn to a record whose operands decide a condition." [0 1 -1 32 8 16])
 
 (def ^:private given-states
   "States that the draws do not find, by record: what is given of each, the rest drawn. Each is a choice of its own, in which the processor goes on."
@@ -609,6 +610,12 @@
      ["kept" "inc's CF set" ["INC32r"] #(assoc-in % [:rows "INC32r" 0 :params 'flags] 'add-flags) 'CF]
      ["width" "a 32-bit write leaves the upper half" ["MOV32rr"] (fn [t] (reduce #((view %2 :keep) %1) t '[EAX ECX EDX EBX ESP EBP ESI EDI R8D R9D R10D R11D R12D R13D R14D R15D])) nil]
      ["count" "a shift's count not cut to its width" ["SHR32rCL"] #(assoc-in % [:rows "SHR32rCL" 0 :params 'm] 63) nil]
+     ["next lane" "a byte's carry let into the next" ["PADDBrr"] (definition 'lanes-add '(add u64 x y)) nil]
+     ["signed lanes" "the greater of signed words by their bits' order" ["PMAXSWrr"] (definition 'below-s '(below-u T x y)) nil]
+     ["saturation" "a sum of bytes past 127 taken to -128" ["PADDSBrr"] (definition 'limit '(tops T)) nil]
+     ["count of a lane" "a count past 63 cut to six bits" ["PSLLWrr" "PSRAWrr"] (definition 'count-of '(and u64 (lo b) 63)) nil]
+     ["turns" "rcl of 8 bits by its count's rest by 8, not 9" ["RCL8rCL" "RCR8rCL"] (definition 'turns '(rem u32 n (bits T))) nil]
+     ["through CF" "rcr that leaves CF as it was" ["RCR32rCL"] (definition 'rcr-out 'c) 'CF]
      ["condition" "every condition read as its opposite" ["SETCCr"] #(update-in % [:defs 'cc 1] (fn [b] (map (fn [x] (if (integer? x) (bit-xor (long x) 1) x)) b))) nil]
      ["condition 12" "one condition alone wrong: jl as jge" ["SETCCr"] (arm 'cc 12 '(eq u8 SF OF)) nil 1]
      ["predicate 6" "one predicate alone wrong: nle as le" ["CMPSDrri_Int"] (arm 'mask 6 '(fle F x y)) nil]

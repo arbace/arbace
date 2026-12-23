@@ -1,0 +1,208 @@
+(in-ns 'go.arbace.corewasm) (go/file "gc.go" :doc "gc.go: Wasm's gc as the evaluator's own steps (doc/core/SPEC.md §22.19, CR11-W49): obj.new (struct.new, struct.new_default),\nobj.get and obj.set (struct.get, _s, _u, struct.set), obj.array-new but from a segment (array.new, _default, _fixed),\nobj.array-get, -set and -len of an array (array.get, _s, _u, set, len), obj.box (ref.i31, i31.get_s, _u), obj.is and obj.cast\nof a type (ref.test, ref.cast). Each step calls wai's body for its instruction (wai/twin.go), the one the compiled side calls\ntoo: the objects are wai's Struct and Array in its store (CR11-W47 (a)). A type index is read as its canonical id from the\nrunning instance's module, once a module; a descriptor's operations, array.copy, fill and init, ref.eq and ref.is_null stay\nleaves.\n" :imports [
+
+    [wai "arbace/wai"]])
+
+
+
+(go/type canonT "canonT is a type index of the unit's module, its canonical id read from the running instance's module once a module.\n" (struct ^{:tag (* wai/Module)} mod ^int id ^int x))
+
+
+(go/method get "get is the canonical id in f's instance's module.\n" ^int [^{:tag (* canonT)} k ^{:tag (* wai/Func)} f]
+  (let [mod (.-Mod (.-Inst f))]
+    (when (!= mod (.-mod k))
+      (when (>= (.-x k) (len (.-Types mod)))
+        (wai/X_trap "core: a type index past the module's types"))
+
+      (set! (.-id k) (conv int (aget (.-Types mod) (.-x k))))
+      (set! (.-mod k) mod))
+
+    (.-id k)))
+
+
+(go/type heapT "heapT is a cast's target reference type (its form), its heap type's code read from the running instance's module once a\nmodule.\n" (struct ^{:tag (* wai/Module)} mod ^any form ^bool null ^int32 h))
+
+
+(go/method get "get is the target's nullability and heap code in f's instance's module.\n" [^{:tag (* heapT)} k ^{:tag (* wai/Func)} f] :results [bool int32]
+  (let [mod (.-Mod (.-Inst f))]
+    (when (!= mod (.-mod k))
+      (let [(values null h err) (refType (.-form k) mod)]
+        (when (!= err nil)
+          (wai/X_trap (+ "core: " (.Error err))))
+
+        (set! (values (.-null k) (.-h k) (.-mod k)) (values null h mod))))
+
+    (return (.-null k) (.-h k))))
+
+
+(go/func gcOwn "gcOwn: o is one of gc's operations the evaluator owns (CR11-W49).\n" ^bool [^{:tag (* op)} o]
+  (let [a (.-attrs o)]
+    (switch (.-name o)
+      (case ["obj.new" "obj.get"]
+        (return (not (attrBool a "desc"))))
+      (case ["obj.set" "obj.box"]
+        (return true))
+      (case ["obj.array-new"]
+        (return (== (attrKw a "from") "")))
+      (case ["obj.array-get" "obj.array-set" "obj.array-len"]
+        (return (!= (attrKw a "of") "table")))
+      (case ["obj.is"]
+        (return (not (attrBool a "null"))))
+      (case ["obj.cast"]
+        (return (not (or (attrBool a "desc") (attrBool a "non-null"))))))
+
+    false))
+
+
+(go/func gcShape "gcShape is a gc operation's operands and results, -1 operands for a struct.new or array.new_fixed (its type's fields, its\ncount: read from the operation).\n" [^{:tag (* op)} o] :results [int int]
+  (let [a (.-attrs o)]
+    (switch (.-name o)
+      (case ["obj.new"]
+        (when (attrBool a "default")
+          (return 0 1))
+
+        (return -1 1))
+      (case ["obj.set"]
+        (return 2 0))
+      (case ["obj.array-new"]
+        (switch
+          (case [(attrBool a "default")]
+            (return 1 1))
+          (case [(attrBool a "fill")]
+            (return 2 1)))
+
+        (return (conv int (attrInt a "count" 0)) 1))
+      (case ["obj.array-get"]
+        (return 2 1))
+      (case ["obj.array-set"]
+        (return 3 0)))
+
+    (return 1 1)))
+
+
+(go/method gcOp "gcOp loads a gc operation the evaluator owns: a step that reads its operands' slots and calls wai's body.\n" [^{:tag (* lc)} c ^{:tag (* op)} o] :results [step error]
+  (let [a (.-attrs o)
+      (values as err) (.use c (.-args o))]
+    (when (!= err nil)
+      (return nil err))
+
+    (let [r -1
+        t (addr (lit canonT :x (conv int (attrInt a "typeidx" 0))))]
+      (when (== (len (.-res o)) 1)
+        (set! r (.slot c (aget (.-res o) 0))))
+
+      (switch (.-name o)
+        (case ["obj.new"]
+          (when (attrBool a "default")
+            (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (aset (.X_stack m) (+ fp r) (.StructNewDefault m (.get t f)))
+                next)
+              nil))
+
+          (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+              (let [st (.X_stack m)
+                  vs (make (slice wai/V) (len as))]
+                (range [i x as]
+                  (aset vs i (aget st (+ fp x))))
+
+                (aset st (+ fp r) (.StructNew m (.get t f) vs))
+                next))
+            nil))
+        (case ["obj.get"]
+          (let [(values x fi s) (values (aget as 0) (conv int (attrInt a "field" 0)) (attrBool a "signed"))]
+            (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (aset st (+ fp r) (.StructGet m (aget st (+ fp x)) (.get t f) fi s))
+                  next))
+              nil)))
+        (case ["obj.set"]
+          (let [(values x y fi) (values (aget as 0) (aget as 1) (conv int (attrInt a "field" 0)))]
+            (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (.StructSet m (aget st (+ fp x)) (.get t f) fi (aget st (+ fp y)))
+                  next))
+              nil)))
+        (case ["obj.array-new"]
+          (switch
+            (case [(attrBool a "default")]
+              (let [n (aget as 0)]
+                (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                    (let [st (.X_stack m)]
+                      (aset st (+ fp r) (.ArrayNewDefault m (.get t f) (conv uint64 (conv uint32 (.-L (aget st (+ fp n)))))))
+                      next))
+                  nil)))
+            (case [(attrBool a "fill")]
+              (let [(values x n) (values (aget as 0) (aget as 1))]
+                (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                    (let [st (.X_stack m)]
+                      (aset st (+ fp r) (.ArrayNew m (.get t f) (conv uint64 (conv uint32 (.-L (aget st (+ fp n))))) (aget st (+ fp x))))
+                      next))
+                  nil))))
+
+          (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+              (let [st (.X_stack m)
+                  vs (make (slice wai/V) (len as))]
+                (range [i x as]
+                  (aset vs i (aget st (+ fp x))))
+
+                (aset st (+ fp r) (.ArrayNewFixed m (.get t f) vs))
+                next))
+            nil))
+        (case ["obj.array-get"]
+          (let [(values x i s) (values (aget as 0) (aget as 1) (attrBool a "signed"))]
+            (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (aset st (+ fp r) (.ArrayGet m (aget st (+ fp x)) (.get t f) (conv uint64 (conv uint32 (.-L (aget st (+ fp i))))) s))
+                  next))
+              nil)))
+        (case ["obj.array-set"]
+          (let [(values x i y) (values (aget as 0) (aget as 1) (aget as 2))]
+            (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (.ArraySet m (aget st (+ fp x)) (.get t f) (conv uint64 (conv uint32 (.-L (aget st (+ fp i))))) (aget st (+ fp y)))
+                  next))
+              nil)))
+        (case ["obj.array-len"]
+          (let [x (aget as 0)]
+            (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                (let [st (.X_stack m)]
+                  (aset st (+ fp r) (.ArrayLen m (aget st (+ fp x))))
+                  next))
+              nil)))
+        (case ["obj.box"]
+          (let [x (aget as 0)]
+            (when (== (attrKw a "box") "i31")
+              (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                  (let [st (.X_stack m)]
+                    (aset st (+ fp r) (wai/RefI31 (aget st (+ fp x))))
+                    next))
+                nil))
+
+            (when (== (attrKw a "unbox") "i31")
+              (let [s (attrBool a "signed")]
+                (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                    (let [st (.X_stack m)]
+                      (aset st (+ fp r) (wai/I31Get (aget st (+ fp x)) s))
+                      next))
+                  nil)))))
+        (case ["obj.is" "obj.cast"]
+          (let [(values form ok) (attr a "ref")]
+            (when (not ok)
+              (return nil (refuse "own" "%s %d: no :ref" (.-name o) (.-id o))))
+
+            (let [(values x h) (values (aget as 0) (addr (lit heapT :form form)))]
+              (when (== (.-name o) "obj.is")
+                (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                    (let [st (.X_stack m)
+                        (values null hc) (.get h f)]
+                      (aset st (+ fp r) (b2v (.RefTest m (aget st (+ fp x)) null hc)))
+                      next))
+                  nil))
+
+              (return (fn ^int [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp]
+                  (let [st (.X_stack m)
+                      (values null hc) (.get h f)]
+                    (aset st (+ fp r) (.RefCast m (aget st (+ fp x)) null hc))
+                    next))
+                nil)))))
+
+      (return nil (refuse "own" "%s %d: not one of gc's own steps" (.-name o) (.-id o))))))
