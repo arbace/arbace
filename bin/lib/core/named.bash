@@ -23,16 +23,16 @@ named_list() { sed 's/#.*//' "$1" | awk 'NF { print $1 }'; }
 # FILENAME, not NR == FNR: an empty first file leaves NR == FNR true over the second's lines
 named_rows() { awk -F'\t' 'FILENAME == ARGV[1] { w[$0] = 1; next } ($1 in w)' <(named_list "$1") "$2"; }
 
-#   named_copy FILE
-#       named_list FILE's names written to a file of their own under $TMPDIR, whose path is printed: for a driver whose filter
-#       compares whole lines. Status 1, said on stderr, when FILE is no file or names nothing.
+#   named_copy FILE OUT
+#       FILE's lines written to OUT (a file of the run's work directory) without their notes and end blanks, blank lines dropped,
+#       and OUT printed: for a driver whose filter compares whole lines, a name with a space among them (test/c/essential-check.txt's
+#       `cxgo/main with args.c`, which named_list's first word would cut). Status 1, said on stderr, when FILE is no file or names
+#       nothing.
 named_copy() {
-  local out
   [ -f "$1" ] || { echo "   FAIL $1: no such list" >&2; return 1; }
-  out=$(mktemp "${TMPDIR:-$root/.tmp/tmp}/named.XXXXXX") || return 1
-  named_list "$1" > "$out"
-  [ -s "$out" ] || { echo "   FAIL $1: a list that names nothing judges nothing" >&2; rm -f "$out"; return 1; }
-  printf '%s\n' "$out"
+  sed 's/[[:space:]]*#.*//; s/[[:space:]]*$//; /^$/d' "$1" > "$2" || return 1
+  [ -s "$2" ] || { echo "   FAIL $1: a list that names nothing judges nothing" >&2; return 1; }
+  printf '%s\n' "$2"
 }
 
 named_unjudged() {

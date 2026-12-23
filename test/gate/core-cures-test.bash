@@ -34,7 +34,7 @@
 #     own's none; mlir-flat run of a missing file or of none
 #  N12 the drivers left (judges-named-2-1223): python --run's and ocaml --run's, ci's and cppi's lists read by names, jsi's three,
 #     llvmi record-ref's, hsi record-ref's, lib-stg's, jvmi's and java-check's --list, si's srfi and lists of none, goi's net/http
-#     --list, cppi lower-corpus and codegen-gen, pyi check's selection, repr-clojure's corpora
+#     --list, cppi lower-corpus and codegen-gen, pyi check's selection, repr-clojure's corpora and paths, ecraven's list
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -718,13 +718,38 @@ mf '# no module' && no "N11: mlir-flat run of a list of none passed" \
 # none or no file refused
 . "$here/bin/lib/core/named.bash"
 printf '# c\na/x  # note\n\nb/y\n' > "$t/nc.list"; : > "$t/nc.none"
-c=$(named_copy "$t/nc.list" 2>"$t/nc.err") && [ "$(tr '\n' ' ' < "$c")" = "a/x b/y " ] && ok "N12: named_copy: the names alone, notes and blank lines gone" || no "N12: named_copy: $(cat "$t/nc.err")"
-named_copy "$t/nc.none" > /dev/null 2>"$t/nc.err" && no "N12: named_copy of a list of none passed" || { grep -q 'names nothing' "$t/nc.err" && ok "N12: named_copy: a list of none refused" || no "N12: named_copy of none: $(cat "$t/nc.err")"; }
+c=$(named_copy "$t/nc.list" "$t/nc.out" 2>"$t/nc.err") && [ "$(tr '\n' ' ' < "$c")" = "a/x b/y " ] && ok "N12: named_copy: the names alone, notes and blank lines gone" || no "N12: named_copy: $(cat "$t/nc.err")"
+printf 'cxgo/main no args.c\ncxgo/main with args.c  # note\n' > "$t/nc.space"
+c=$(named_copy "$t/nc.space" "$t/nc.out2" 2>"$t/nc.err") && [ "$(tr '\n' '|' < "$c")" = "cxgo/main no args.c|cxgo/main with args.c|" ] && ok "N12: named_copy: a name with a space stays whole" || no "N12: named_copy cut a name with a space: $(tr '\n' '|' < "$t/nc.out2" 2>/dev/null)"
+named_copy "$t/nc.none" "$t/nc.out3" > /dev/null 2>"$t/nc.err" && no "N12: named_copy of a list of none passed" || { grep -q 'names nothing' "$t/nc.err" && ok "N12: named_copy: a list of none refused" || no "N12: named_copy of none: $(cat "$t/nc.err")"; }
 for f in ci/check ci/check-aot cppi/check cppi/check-aot; do
-  l=$(grep -F 'only=$(named_copy "$only")' "$here/bin/lib/$f")
-  got=$( root=$here only=$t/nc.list; eval "${l:-:}"; tr '\n' ' ' < "$only")
-  [ "$got" = "a/x b/y " ] && ok "N12: bin/lib/$f reads its --only by names" || no "N12: bin/lib/$f reads its --only as lines: $got"
+  l=$(grep -F 'only=$(named_copy "$only" "$work/only.names")' "$here/bin/lib/$f")
+  mkdir -p "$t/nw/$f"; got=$( root=$here only=$t/nc.space work=$t/nw/$f; eval "${l:-:}"; [ "$only" = "$work/only.names" ] && tr '\n' '|' < "$only")
+  [ "$got" = "cxgo/main no args.c|cxgo/main with args.c|" ] && ok "N12: bin/lib/$f reads its --only by names, into its work directory" || no "N12: bin/lib/$f reads its --only as: $got"
 done
+# pyi check --only: a listed method no row judged fails by name; a note is no part of a method's id
+printf 'm1\nm2/test.m2.T.a  # note\nm2/test.m2.T.no_such\n' > "$t/py.only"; printf 'm1/test.m1.T.z\tpass\t\tc\nm2/test.m2.T.a\tpass\t\tc\n' > "$t/py.res"
+( eval "$(fn pyi_methods_judged "$here/bin/pyi")"; root=$here; pyi_methods_judged "$t/py.only" "$t/py.res" ) > "$t/py.out" 2>&1; rc=$?
+[ $rc = 1 ] && grep -q '^   FAIL pyi check --only m2/test.m2.T.no_such:' "$t/py.out" && [ "$(grep -c FAIL "$t/py.out")" = 1 ] && grep -q 'pyi_methods_judged "$only" "$d/results.tsv" || rc=1' "$here/bin/pyi" && ok "N12: pyi check --only: a method of no name fails by name" || no "N12: pyi check --only methods: rc $rc $(cat "$t/py.out")"
+l=$(grep -F '{ sed ' "$here/bin/pyi" | grep -F 'sort -u > "$ok"'); printf '{"x"}\n' > "$t/py.ctl"
+got=$( only=$t/py.only CONTROLS=/dev/null ok=$t/py.ok; eval "${l:-:}"; tr '\n' ' ' < "$ok" 2>/dev/null)
+[ "$got" = "m1 m2/test.m2.T.a m2/test.m2.T.no_such " ] && ok "N12: pyi check --only: the selection's lines without their notes" || no "N12: pyi check --only selection: $got"
+# si ecraven --only: a list of none or no file runs nothing and wipes nothing
+mkdir -p "$t/ec/light/ecraven"; : > "$t/ec/light/ecraven/kept"; printf '# c\n  # d\n\n' > "$t/ec/none"
+for l in none missing; do
+  ( eval "$(fn si_list "$here/bin/si")"; eval "ec_case() { case ecraven in $(sed -n '/^  ecraven)$/,/^    if \[ -n "\$judge" \]; then names=()/p' "$here/bin/si") ;; esac; }"
+    light_dir=$t/ec/light root=$here si_light=true; need_gnu_timeout() { :; }; ec_case --only "$t/ec/$l" ) > "$t/ec.out" 2>&1; rc=$?
+  [ $rc = 2 ] && grep -q 'FAIL si ecraven:' "$t/ec.out" && [ -f "$t/ec/light/ecraven/kept" ] && ok "N12: si ecraven --only of a $l list is refused" || no "N12: si ecraven --only $l: rc $rc $(tail -2 "$t/ec.out")"
+done
+grep -qF 'if [ -n "$fresh" ] && [ -z "$judge" ]; then rm -rf "$d"' "$here/bin/si" && ok "N12: si ecraven --judge --only does not wipe what it judges" || no "N12: si ecraven --judge --only wipes its outputs"
+# repr-clojure check --roundtrip --only: a listed path its corpus lacks fails; a note is no part of a path
+printf '  --only: 0 of the 1 listed files are in this corpus (the others left; counts not enforced)\n' > "$t/rc.miss"; sed 's/0 of the 1/2 of the 2/' "$t/rc.miss" > "$t/rc.all"
+( eval "$(sed -n '/^  rt_only_whole() {/,/^  }$/p' "$here/bin/lib/repr-clojure/check")"; rt_only_whole arbace "$t/rc.miss" ) > "$t/rc.out" 2>&1; rc=$?
+( eval "$(sed -n '/^  rt_only_whole() {/,/^  }$/p' "$here/bin/lib/repr-clojure/check")"; rt_only_whole arbace "$t/rc.all" ) >> "$t/rc.out" 2>&1; rc2=$?
+[ $rc = 1 ] && [ $rc2 = 0 ] && grep -q '^   FAIL repr-clojure check --only arbace: 1 of its 1' "$t/rc.out" && grep -qF 'rt_only_whole "$corpus" "$work/rt-$corpus.out" || status=1' "$here/bin/lib/repr-clojure/check" && ok "N12: repr-clojure check: a listed path of no file fails" || no "N12: repr-clojure listed path: rc $rc $rc2 $(cat "$t/rc.out")"
+printf 'arbace:a/b.ae  # note\n' > "$t/rc.list"
+got=$( eval "$(fn ids_of "$here/bin/lib/repr-clojure/check")"; only=$t/rc.list work=$t; ids_of arbace && cat "$t/only-arbace.txt" )
+[ "$got" = a/b.ae ] && ok "N12: repr-clojure check: a note is no part of a listed path" || no "N12: repr-clojure ids_of: $got"
 # python --run: a name of no program, one --step leaves out, --only of none; a noted line is its program
 pr=$t/pr; mkdir -p "$pr/test/python/synth" "$pr/test/python/samples"; printf 'a.py\nb.py\n' > "$pr/test/python/synth/MANIFEST"; : > "$pr/test/python/samples/c.py"
 prun() { # ONLY-LINES -- ARGS...; $t/pr.lowered when the lowering was reached

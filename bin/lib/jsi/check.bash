@@ -196,7 +196,7 @@ jsi_check() {
   if [ -n "$only" ]; then
     # a name no run has fails by name (judges-named-1223); the list's first word of a line alone names
     . "$root/bin/lib/core/named.bash" || return 1
-    only=$(named_copy "$only") || return 1
+    only=$(named_copy "$only" "$work/only.names") || return 1
     named_unjudged "jsi check" "$only" <(cut -f3 "$work/plan.tsv") || return 1
     awk -F'\t' 'NR == FNR { want[$1] = 1; next } ($3 in want)' "$only" "$work/plan.tsv" > "$work/plan.only" &&
       mv "$work/plan.only" "$work/plan.tsv"

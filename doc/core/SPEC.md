@@ -30437,9 +30437,12 @@ jvmi's and java-check's --list, pyi check's --corpus and --only, si srfi's N, wa
 by name. ci check's and cppi check's lists are read by `named_copy` (their plans compared whole lines, so `ID  # a note` named
 nothing while the whole-check passed it). si's --only, wai check's, wai go's and repr-wasm wast's refuse a list that names nothing
 (si's ran the whole corpus). Rows: N12; none holds repr-wasm wast's.
+After its review: `named_copy` keeps a line whole (only its note and end blanks go), since a name may hold a space
+(`cxgo/main with args.c`); `pyi check --only` judges each listed method, not its module alone; `si ecraven --only` of a list
+of none or of no file is refused, and with `--judge` wipes nothing; `repr-clojure check --roundtrip` fails on a listed path
+its corpus lacks.
 
-Open: a path repr-clojure's --only names that its corpus lacks is counted "left", not failed (arbace.repr.clojure, the
-roundtrip); amd64's meaning (arbace.kernel.asm.amd64-judge, its
+Open: amd64's meaning (arbace.kernel.asm.amd64-judge, its
 lines 482 and 817) goes with main's own cure of that file, mach-read-1223 (653c344093).
 
 Every row of N that plants a fault fails at 6475429402 (before this branch) and passes at the branch's tip; the rows that pass
