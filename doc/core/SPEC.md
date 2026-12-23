@@ -32366,6 +32366,8 @@ that `fnstenv` and `fnsave` store, all ones here. The control `vendor's cells` h
 - **Where a function's returns do not agree**, as those of all that a register may hold do not, the call is taken to leave the stack as it was, or with one register more, or two (a complex
   `long double`): the first of these with which what follows, up to the next call, reads no empty register (as the instruction would read them were they full: an `fxch` of two empty ones is folded to its answer). **The instruction it comes back to asks**, and traps by name when the stack is another
   (`the call before it leaves the stack of registers otherwise than what follows takes`). A function that ends without having touched the stack passes on what is not known.
+  Two right programs trap by that, neither a compiler's: a function that pushes one number, called through a register and also directly with a number already on the stack (its end is joined from both, so not
+  known, and what follows fits a call that left nothing); and one, called through a register, that leaves more than two.
 - **Where nothing is known** (a loop that pushes as often as a number says) TOP and FTW are read as the program runs, and `(nth FPR n)` asks for each of the eight. Nothing is refused for it.
 - **The operations are the flat dialect's `long double`** (`q80`), which has x87's rounding by RC, tininess after rounding and NaNs already. To nearest and with no exception asked for it is
   the operation itself, in place; else a function of the program's own (`mach$x87$fadd`) sets the mode, clears the exceptions, does it, reads them and sets the mode back. A root, a remainder
