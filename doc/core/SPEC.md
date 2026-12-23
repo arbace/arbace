@@ -73,6 +73,36 @@ two spaces, up to depth 16: a line deeper than that is indented as depth 16, 32 
 it. A map's entries are printed in the order of their keys' printed text, with no commas; a set's members the same; every
 other value as `pr-str` prints it. The text ends with a newline.
 
+### 2.1 The text's grammar, and its one reader
+
+Every world that runs a unit reads its text by one reader, `go/arbace/coreread` (unit-reader-1223, main's rulings 2026-12-23):
+coreflat, coremanaged, corewasm and corejrt by its default grammar, corepy and corehs with keyword keys and number tokens, corejs with
+integers of 64 bits alone, as each world took the text before. A world's name is the reader's in its refusals; nothing else of
+the reading is a world's own. coreflat's straight
+reader of an operation (`opReader`, §35.9) stays, held to this one (`flatrun --read-check`).
+
+| form | the text | what the reader gives |
+|---|---|---|
+| list, vector, set | `(...)`, `[...]`, `#{...}` | `List`, `Vec`, `Set`: the members in the text's order (a set's members are not compared). corepy and corehs refuse a set by name (main, 12-23: no unit of theirs holds one, a vector would misread it) |
+| map | `{K V ...}` | `Map`: keys and values in the text's order. A key is any form, each once: two keys are the same when their printed texts are (a vector's by its members); a key twice is refused. With keyword keys (corepy, corehs), a key that is no keyword is refused by name |
+| string | `"..."` | the Clojure printer's escapes (`\" \\ \n \t \r \b \f`) and `\uXXXX`: a pair of surrogates one scalar value in UTF-8, a lone one in WTF-8 (three bytes, as Clojure's reader keeps it, a char of its own); another escape is refused |
+| integer | `-?[0-9]+`, `+` too, `N` after it | of 64 bits signed. By default one of 64 bits unsigned is wrapped, and `N` dropped (ci's loader wraps a node's so); beyond, refused. With number tokens: the token as written (`Num`) when it is no integer of 64 bits, `5N` among them. With integers alone (corejs): of 64 bits signed, without `N`, another refused, and a word of a leading `+` a symbol |
+| another number | `1.5`, `1/2`, `1e3` | with number tokens, its token; by default refused |
+| keyword, symbol | `:name`, `name` | `Kw` (without its colon), `Sym` |
+| `nil`, `true`, `false` | | nil, the booleans |
+| between forms | whitespace, `,`, `; ...` to the line's end | nothing |
+
+A refusal is one set of words in every world: `WORLD: offset K: WHY`, K the byte offset in the unit's text (a form unclosed at its
+opener, a map's odd count at its `}`, a key twice at the second). The words: `an unclosed list|vector|set|map|string`, `an unexpected
+")"`, `a map's key TEXT twice`, `a map's key that is no keyword: TEXT`, `a map of an odd number of forms`, `a number that is no integer
+of 64 bits: W`, `a set, which this world reads none of`, `an escape \C`, `a short \u escape`, `a \u escape of no four hex digits:
+"XXXX"`. A world reading a piece of a unit (corehs's closures by its index) gives the offset in the unit's text.
+`bin/core-kernel bound-sample read` holds the five worlds linked in boundrun (coreflat, coremanaged, corepy, corehs, corejs) to the
+reader's own words on a truncated and two damaged texts, on three Wasm units kept in `test/core/kernel/read/` whose maps have keys
+that are no keywords (`:layer {:widths {2 [37]}}`, `{:flags {[:data 0] 2}}`, `[:imports]`) and on a unit of a set there: the
+default's worlds and corejs read those four, corepy and corehs refuse them by name. The reference has its own control (its offset
+moved, every refusal must differ).
+
 ## 3. Operations
 
 ```
