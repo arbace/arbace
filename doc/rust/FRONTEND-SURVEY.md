@@ -9466,6 +9466,22 @@ of 160 on the tree with main's f584ab3f38 in it):
 A silent fault is cured with a row that failed first (b90 to b111); the review of the cures found more of the same classes, cured too. What was missing or
 refused is cured or outside the pack. The rule was to end a family at 300 cases with nothing new: **none has 300**, so the search is not
 finished. With a fault planted (`RUST_DIFF_FAULT=rf-array-order`) 8 of 20 cases of arrays and assoc differ.
-**The road `front` has no answer yet**: of 28 cases with std (formatting, strings, floats, integers' edges, iterators) `lower`
-gave rustc's in all and `front` in none, stopping by name (instances not collected, an unsupported Unsize cast). So those families say
-nothing of the front.
+**The road `front` at first had no answer**: of 28 cases with std (formatting, strings, floats, integers' edges, iterators) `lower`
+gave rustc's in all and `front` in none, stopping by name (instances not collected, an unsupported Unsize cast); rust-front-diff-1223
+cured the first causes and left that road to confirm what the next one finds.
+
+**`bin/rust-front mir-diff` (rust-front-diff-1223).** The search over programs with std: each body of ours, built as build-run builds it,
+against rustc's MIR of the same body after SimplifyCfg-pre-optimizations. **Nothing is run and no output is compared**: a program whose
+bodies are all equal is right as far as the front goes, and says nothing of codegen or of std's own bodies. A body that differs is read by
+hand, since a difference may be one of names alone. Its limits: build-run's evaluators of constants are absent, so a pattern like `u8::MAX` and
+some statics are refused there and may be taken in a run; two impls that a macro makes at one place have one name and are not compared.
+16 cases take about a minute at 2 GiB, `rust-diff --roads front` ten. `bin/rust-front std-rows`, run by essential, keeps the bodies that
+were wrong as rows (test/rust/diff/stdrows.rs), each cure with a planted fault.
+
+What the two found, silent (a wrong answer with no word): a builtin type's Clone through a reference; a derived Hash of a one-variant enum
+with one word too many; a derived Debug with `r#` before a raw name; a macro's binding hiding the argument's of the same name; the first of two
+functions or closures taken for both arms; the text of `stringify!`, `dbg!` and `assert!` over a macro's tokens (now a port of rustc's
+printer, `arbace/rust/front/ast_pretty.ae`; an item in a block and inline assembly in such a text are refused by name). Left as it is: a
+`break` with one function and another with a second is E0308 in rustc and taken here; two `return`s of two functions in a closure with
+no written type merge to the first; a path of core's in MIR's text is `std::rt::panic_fmt` where rustc, in a program that names `core::`
+itself, writes core's.
