@@ -31835,9 +31835,9 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
 - **What Linux has there and this machine does not** is a trap by name where it is read ("bytes that have no defined value here are read", §46.9): amd64's eflags, x87's last instruction and
   operand, MXCSR's mask and what stands after the XMM registers; arm64's pstate and FPSR; the siginfo that Linux does not write without `SA_SIGINFO`.
 - **Named limits**: the flags are no cells of the state, and a
-  handler's change of them traps by its name (above), never read back; arm64's FPCR is 0, as no program lowered sets it; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`; one raised again after a return, `kill`'s, `SI_USER`); `sigaltstack` is not handed on,
-  so `SA_ONSTACK` has no stack to use; several signals kept for one call's end run in Linux's order and with its masks (above), but each on a frame of its own from the same stack pointer,
-  where Linux stacks them, and `SA_RESETHAND` applies when each runs, not when all are set up; a handler that leaves by anything but its return (`siglongjmp`) for a place that is no entry traps as any jump to no
+  handler's change of them traps by its name (above), never read back; arm64's FPCR is 0, as no program lowered sets it; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`; one raised again after a return, `kill`'s, `SI_USER`); `sigaltstack` by a number not
+  known where it is called traps, any other is the machine's own (§44.14); several signals kept for one call's end run in Linux's order and with its masks (above), but each on a frame of its own from the same stack pointer,
+  where Linux stacks them, and `SA_RESETHAND` applies when each runs, not when all are set up; a handler that leaves by anything but its return or `siglongjmp` (§44.14) for a place that is no entry traps as any jump to no
   function's address (a named label is an entry: below).
 - **Precision notes**: a way out of a handler to a named label is no such jump: the program is read as one that jumps through a register, so its
   named labels are entries, and a handler that puts back the stack pointer and the mask itself (rt_sigprocmask) and branches to one runs on as
@@ -32061,7 +32061,7 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
   - *system calls not handed on*, a trap by name: `ioctl` (`mach-riscv64-ioctl`), `openat`, `readv` and `unlinkat` (`mach-riscv64-files`); and, for the program below, `mremap`, `fcntl` and
     `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's). `readv`'s buffers are each held off what
     the program may not write, as `read`'s one is, in every instruction set that passes it on (`mach-riscv64-readvtext`; control `:calls-anywhere`). amd64 passes on the same calls, but `unlinkat` and `openat` by its own numbers.
-- **What stops the next programs**: `longjmp` ends by "the return address is not the call's", since a lowered function returns only to its caller; Lua's errors and coroutines need it.
+- **What stopped the next programs**: `longjmp`, which Lua's errors and coroutines need (§44.14).
 - **Floats**, which zlib has none of: `test/core/real/floats.c` (69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
   thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
   and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
@@ -32071,6 +32071,45 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
 |---|---|---|---|
 | CRS23-RV-B1 | `linux-tmp` leaves the judge | run it, writing the host's `/tmp`; a map of `/tmp` as rv64i's | a check writes only below its own directory; the evaluator maps no path |
 | CRS23-RV-B2 | the reference is our emulator, named so in each summary | none until a processor is there | with a processor of another instruction set beside it where the output cannot depend on it |
+
+### 44.14 A function that leaves by an address that is not its call's (mach-longjmp-1223)
+
+Until 2026-12-23 `longjmp` ended by "the return address is not the call's" (riscv64) or "a jump to an address that is no function's" (amd64, arm64), as a lowered function returns only to its
+caller. Built as recommended, not ruled (the table at the end).
+
+- **Which programs**. A walk over each function notes where each value comes from: its own frame, the address it returns to, a load from the frame, a load through any other pointer. A function
+  **leaves** when an instruction ends it by an address loaded through such a pointer and its stack pointer was loaded so too (`longjmp`; a return from a stack switched by hand has the same shape). It
+  **saves** when it stores the address it returns to through such a pointer (`setjmp`), or goes on as one that does (`sigsetjmp`). A program with no function that leaves is lowered as before, its text
+  the same byte for byte.
+- **The mark**. `:left` in the state, a thread's own there, holds the address, 0 none. The instruction that leaves sets it, when the address is a place after a call of a function that saves
+  (a *landing*; any other address traps as before), and the function returns to its caller. A plain return of the same function sets nothing.
+- **After each call** that may come back with the mark set (whatever may reach a function that leaves; with a handler, a system call too): the cells the callee may have written are taken back; then
+  the function goes on at the landing if it is its own and the stack pointer is this activation's, else it gives its cells to its caller and returns. This activation's: not below the stack pointer
+  at the call (below it: a frame that is gone) and below the one at its entry. The same as at the entry is its caller's where a call leaves its address in a register, so only an activation that takes
+  no stack, which can return nowhere, goes on there.
+- **A landing whose function has returned**. `sigsetjmp(buf, 1)` calls `setjmp` and goes on after it to the caller's: when `siglongjmp` comes, the landing's own frame is gone, and the buffer's stack pointer is
+  the caller's. The place after a call by a function that itself saves is a function of its own; the activation that holds the stack pointer calls it, and its return, which is not its call's, sets the
+  mark again with the caller's landing.
+- **What is known at a landing** is what holds on both ways there: the setjmp's return, and every call after which the function may go on there (`mach-amd64-longjmp-undef`: a register with no value on one of them).
+- **Traps by name**: "a jump into a frame that is gone" when the stack pointer is of a frame below the live one, or when the mark is still set at the program's start or a thread's. C leaves such a jump undefined (C23
+  7.13.2.1); the processor runs on.
+- **Handlers** (§44.10). A handler left by `siglongjmp`: its context is not read back, the signals of the same call whose frames lay under it do not run, as on Linux, and the mask is the one the program sets
+  (`sigsetjmp`'s, or the handler's when none was saved).
+- **`sigaltstack`**, in a program that installs a handler and calls it by a number known there: the machine's own, not crt's, as crt does not know the machine's stack pointer. Linux's rules: a handler with SA_ONSTACK
+  starts at the top of the stack given unless the program is on it, which is asked of its stack pointer and kept by no flag, so that after a jump out of a handler the next begins at the top again;
+  EPERM on it, EINVAL, ENOMEM below MINSIGSTKSZ (2048, arm64 5120); `uc_stack`, taken back at the handler's return. Traps by name: SS_AUTODISARM, and a frame for which the stack has no room.
+- **Rows**, from one source, `mach-longjmp.c`, by the pinned clang for each instruction set (`bin/lib/core/mach-longjmp-rows`): `mach-ISA-longjmp` (over 0, 1 and 5 frames whose functions change the registers a callee
+  saves, a value of 0 made 1, one buffer three times, six live buffers of one recursion, through a pointer, two landings in a function), `-dead` and `-below` (the two traps), `-sig`, `-alt`, `-thread`. amd64's
+  are run by this processor, riscv64's by `rv64i`, our emulator and no processor, arm64's by the evaluator alone here.
+- **Controls**: the shape not seen, the mark's cells not taken back, the entry's stack pointer unasked, the caller's taken for one's own (riscv64, arm64), a gone frame unasked, the landings left out of
+  what is known, the rest of a call's signals run on, the handlers' stack kept by a flag.
+- **Not covered, a trap by name**: C++'s unwinding, stacks switched by hand, and a jump to an address that no call of a function that saves precedes.
+
+| decision | built, not ruled | instead | why |
+|---|---|---|---|
+| CRS23-LJ-1 | a mark and a return through each caller | the address compared in each caller by a jump of the evaluator's own | the flat dialect has no jump out of a function, and each emitter would need one |
+| CRS23-LJ-2 | the kind read from the instructions | by the names `setjmp` and `longjmp` | a program need not have them, and a copy under another name is the same |
+| CRS23-LJ-3 | a jump into a frame that is gone traps | go on as the processor does | C leaves it undefined, and what the processor reads there is no program's meaning |
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
