@@ -1,0 +1,109 @@
+(ns arbace.kernel.asm.arm64
+  "arm64 for arbace.kernel.asm (CRS23 A3; doc/core/SPEC.md §42): the crop's table (asm/arm64/table.edn, read once), its decoder
+  and encoder (arbace.asm.arm64.decode: the table's encodings inverted and filled back). Every instruction is a word of 4
+  bytes; the bits it holds beyond its record and operands are its :enc (CRS23-A3-B5)."
+  (:require [arbace.asm.arm64.decode :as d]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private branch-pc
+  "The records that go to a place relative to their own by an operand, and that operand: the branches' (am_b_target,
+  am_bl_target, am_brcond, am_tbrcond, am_brcmpcond), in words. adr and the literal loads only name a place (`ref-pc`); adrp and
+  the PAuth offsets stay plain numbers, `:relative` (doc/core/SPEC.md §42.2; CRS23-A3-B6)."
+  (memoize (fn [insn] (first (keep-indexed (fn [i s] (when (#{"am_b_target" "am_bl_target" "am_brcond" "am_tbrcond" "am_brcmpcond"} (:type s)) i))
+                                           (or (d/slots-of insn) (throw (ex-info (str "record: " insn " is no instruction of asm/arm64/table.edn")
+                                                                                 {:asm/class :record}))))))))
+
+;; the insides, apart from the instruction set's functions' signatures (§40's map), so that a change of those is one at the edge
+
+(defn decode-at
+  "The instruction at OFF of BS: {:insn :ops :size 4 :enc?}, or {:data N :reason R} (R :unallocated, :operand or :short)."
+  [bs off]
+  (let [r (d/decode bs off)]
+    (if (:fail r)
+      {:data (:size r) :reason (:fail r)}
+      (cond-> {:insn (:insn r) :size 4 :ops (:ops r)} (:enc r) (assoc :enc (:enc r))))))
+
+(defn encode-insn
+  "The 4 bytes of record INSN with OPS, MODS (none: arm64 has no modifiers, CRS23-A3-B5) and ENC, or it refuses."
+  [insn ops mods enc]
+  (when (seq mods) (throw (ex-info (str "mods: " insn "'s " (pr-str (vec mods)) ": arm64 has no modifiers (CRS23-A3-B5)") {:asm/class :mods})))
+  (let [w (d/encode-word insn ops enc)]
+    (mapv #(bit-and 0xff (bit-shift-right w (* 8 (long %)))) (range 4))))
+
+(defn flow-of
+  "{:kind K :pc I}: B a jump, BL a call, the other branches a branch (I their target's operand); BR and BRA* indirect, BLR and
+  BLRA* a call, the returns, UDF a stop, the rest next."
+  [insn]
+  (if-let [pc (branch-pc insn)]
+    {:pc pc :kind (case insn "B" :jump "BL" :call :branch)}
+    {:kind (case insn
+             ("BR" "BRAA" "BRAAZ" "BRAB" "BRABZ") :indirect
+             ("BLR" "BLRAA" "BLRAAZ" "BLRAB" "BLRABZ") :call
+             ("RET" "RETAA" "RETAB" "RETAASPPCi" "RETABSPPCi" "RETAASPPCr" "RETABSPPCr" "ERET" "ERETAA" "ERETAB" "DRPS") :return
+             ;; brk (__builtin_trap's brk #0x3e8): the exception returns to the brk itself; hlt (semihosting) goes on
+             ("UDF" "BRK") :stop
+             :next)}))
+
+
+(def ^:private ref-pc
+  "The records that only name a place relative to their own, and that operand: adr's (bytes) and the literal loads' (words)."
+  (memoize (fn [insn] (first (keep-indexed (fn [i s] (when (#{"adrlabel" "am_ldrlit"} (:type s)) i)) (d/slots-of insn))))))
+
+(defn- unit "The bytes one of INSN's relative operand counts: adr's a byte, the others' a word." ^long [insn] (if (= "ADR" insn) 1 4))
+
+(defn target-of "A relative operand's place: its own and IMM of its units (bytes for adr, words for the rest)." ^long [insn ^long addr ^long imm]
+  (+ addr (* (unit insn) imm)))
+
+(defn imm-of
+  "A relative operand that goes from ADDR to TO, in its units; it refuses a place not a whole number of words away when they are words."
+  ^long [insn ^long addr ^long to]
+  (let [dv (- to addr) u (unit insn)]
+    (when-not (zero? (rem dv u))
+      (throw (ex-info (str "operand: " insn "'s place " to " is not a whole number of words from " addr) {:asm/class :operand})))
+    (quot dv u)))
+
+(def ^:private pc-relocs
+  "The relocations that stand for a relative operand: R_AARCH64_LD_PREL_LO19, _ADR_PREL_LO21, _TSTBR14, _CONDBR19, _JUMP26, _CALL26."
+  #{273 274 279 280 282 283})
+
+(def ^:private naming
+  "The relocations whose symbol and addend are the place they mean: those above, R_AARCH64_ABS64, _ABS32, _ABS16, _PREL64, _PREL32, _PREL16,
+  _MOVW_UABS_G0 to _G3 (with _NC), _ADR_PREL_PG_HI21 (and _NC), _ADD_ABS_LO12_NC, _LDST8/16/32/64/128_ABS_LO12_NC, _PLT32. The GOT's and TLS's
+  name an entry, not a place."
+  (into pc-relocs #{257 258 259 260 261 262 263 264 265 266 267 268 269 275 276 277 278 284 285 286 299 314}))
+
+(def ^:private field "The bytes a relocation changes: a data relocation's own size, an instruction's word." {257 8 258 4 259 2 260 8 261 4 262 2 314 4})
+
+(defn reloc-of
+  "{:pc :to :size} of a relocation of TYPE with ADD whose symbol is at PLACE (nil when not known)."
+  [{:keys [type add place insn]}]
+  {:pc (boolean (and insn (pc-relocs type)))
+   :to (when (and place (naming type)) (+ (long place) (long (or add 0))))
+   :size (or (field type) (when (or insn (<= 263 (long type) 1023)) 4))})
+
+(defn flow-with
+  "`flow-of`, and for adr and the literal loads (prfm's too) {:kind :next :ref I}: they name a place relative to their own."
+  [insn]
+  (let [f (flow-of insn)] (if-let [i (when-not (:pc f) (ref-pc insn))] (assoc f :ref i) f)))
+
+(def ^:private relative-alone
+  "adrp, a number of pages from its own (the first half of a pair), and the PAuth returns' offset (am_pauth_pcrel)."
+  #{"ADRP" "RETAASPPCi" "RETABSPPCi" "AUTIASPPCi" "AUTIBSPPCi"})
+
+;; the instruction set's functions, §40's: each takes one map, a place in it an address
+
+(def isa
+  {:name :asm-arm64
+   :arch nil
+   :arch-dir "arm64"
+   :operands (fn [insn] (when-let [ss (d/slots-of insn)] (count ss)))
+   :marks true
+   :records (fn [] (keys (:insns (d/table))))
+   :decode (fn [{:keys [bytes off]}] (decode-at bytes off))
+   :encode (fn [{:keys [insn ops mods enc]}] (encode-insn insn ops mods enc))
+   :flow (fn [{:keys [insn]}] (flow-with insn))
+   :target (fn [{:keys [insn addr imm]}] (target-of insn addr imm))
+   :imm (fn [{:keys [insn addr to]}] (imm-of insn addr to))
+   :reloc reloc-of
+   :relative (fn [{:keys [insn relocs]}] (boolean (and (relative-alone insn) (empty? relocs))))})
