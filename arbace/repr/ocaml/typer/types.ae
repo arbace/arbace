@@ -471,17 +471,29 @@
 
 (def ^:dynamic *find-type* (fn [p] nil))
 
+(def ^:dynamic *gadt-equation*
+  "In a GADT pattern: (fn [t1 t2] added?) adds a local equation for a locally abstract type (Ctype's pattern mode)"
+  nil)
+
 (defn expand-decl
   "Ctype.expand_abbrev's subst: the manifest of decl applied to args. Parameters that are all variables are substituted; a
   declaration with constrained parameters (`type 'a get_case = 'x constraint 'a = < case : 'x; .. >`, ppxlib's versions.ml; queue 546)
   has its parameters and manifest instantiated together (instance_parameterized_type) and the instances unified with the
-  arguments, so a variable the constraints bind is the argument's and fresh at each expansion"
-  [decl args]
+  arguments, so a variable the constraints bind is the argument's and fresh at each expansion. lv is the level of the type
+  expanded, at which Ctype.subst instantiates and unifies (with_level): at the current level instead, a generic type's arguments,
+  which may be a declaration's own nodes (a class's parameter, named by its instance variables' types), were lowered to it and
+  bound, and the declaration was no longer polymorphic (typing-labels/mixin2). Raises :unify (Cannot_subst) when an argument does
+  not meet its constraint; never in pattern mode (Ctype's in_subst environment is an Expression)"
+  [decl args lv]
   (if (every? #(= :Tvar ((desc (repr %)) 0)) (:params decl))
     (subst (:params decl) args (:manifest decl))
-    (let [is (instance-list (conj (vec (:params decl)) (:manifest decl)))]
-      (dorun (map unify (butlast is) args))
-      (last is))))
+    (let [saved @current-level]
+      (try
+        (reset! current-level lv)
+        (let [is (instance-list (conj (vec (:params decl)) (:manifest decl)))]
+          (binding [*gadt-equation* nil] (dorun (map unify (butlast is) args)))
+          (last is))
+        (finally (reset! current-level saved))))))
 
 (def fresh-depth
   "(queue 546) Above 0 while a GADT pattern or a case under its local equations is typed: abbreviations expand afresh there, not
@@ -496,17 +508,17 @@
   "Ctype's memorized abbreviations: the expansion of a path applied to the same argument nodes, shared (so that the
   unification of recursive types through abbreviations ends)" (atom {}))
 
-(defn expand-head-opt
-  "Ctype.expand_head: the type with its head abbreviations expanded; Ctype's memorized abbreviations (a path applied to
-  the same argument nodes expands to one node, a local equation's afresh), a memorized expansion that unification has
-  linked back into the chain expanded afresh"
-  [t]
+(defn- expand-head-with
+  "Ctype.try_expand_head, its step an abbreviation's expansion by (expand decl args level), nil when it cannot be expanded: the type
+  with its head abbreviations expanded; Ctype's memorized abbreviations (a path applied to the same argument nodes expands to one
+  node, a local equation's afresh), a memorized expansion that unification has linked back into the chain expanded afresh"
+  [expand t]
   (loop [t (repr t) seen #{}]
     (let [d (desc t)]
       (if (= :Tconstr (d 0))
         (let [decl (*find-type* (d 1))]
           (if (and decl (:manifest decl))
-            (let [fresh #(expand-decl decl (d 2))
+            (let [fresh #(expand decl (d 2) (level t))
                   ;; (queue 546) a declaration with constrained parameters expands afresh: its expansion unifies, so a memorized one
                   ;; would carry another context's bindings (a GADT branch's local equations)
                   e (if (or (:local-abstract decl) (pos? @fresh-depth) (not (every? #(= :Tvar ((desc (repr %)) 0)) (:params decl))))
@@ -517,11 +529,24 @@
                         (if (and e (not (seen (repr e))) (not (identical? (repr e) t)))
                           e
                           (let [e (fresh)] (swap! abbrev-memo assoc k [e decl]) e))))]
-              (recur (repr e) (conj seen t)))
+              (if e (recur (repr e) (conj seen t)) t))
             t))
         t))))
 
-(def expand-head expand-head-opt)
+(defn try-expand-decl
+  "Ctype.try_expand_safe's step: expand-decl, or nil (Cannot_expand) when an argument does not meet its parameter's constraint,
+  every change of the attempt undone"
+  [decl args lv]
+  (let [r (atom nil)] (when (try-unify (reset! r (expand-decl decl args lv))) @r)))
+
+(defn expand-head
+  "Ctype.expand_head: the type with its head abbreviations expanded; never fails, an abbreviation that cannot be expanded kept"
+  [t] (expand-head-with try-expand-decl t))
+(def expand-head-opt expand-head)
+
+(defn- expand-head-unif
+  "Ctype.expand_head_unif: expand-head for unify, raising :unify where an abbreviation's constraint fails"
+  [t] (expand-head-with expand-decl t))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Unification (ctype.ml): occur check, level updates, abbreviations expanded on a mismatch
@@ -656,10 +681,6 @@
 (def ^:dynamic *classic*
   "-nolabels (Clflags.classic): labelled and unlabelled arrows unify (but optional ones)" false)
 
-(def ^:dynamic *gadt-equation*
-  "In a GADT pattern: (fn [t1 t2] added?) adds a local equation for a locally abstract type (Ctype's pattern mode)"
-  nil)
-
 ;; Ctype.identifier_escape (queue 534): a dependent arrow's result unified with an arrow's, its parameter's identifier id
 ;; erased first: each type whose path names id expanded in place (try_expand_safe, the node linked to its expansion) with id
 ;; bound to a module of the package's type, its constraints manifest (bind-functor-param, set by the env namespace); one
@@ -679,10 +700,11 @@
                           (if (and (= :Tconstr (d 0)) (path-mentions? id (d 1)))
                             (let [decl (*find-type* (d 1))]
                               (if (and decl (:manifest decl))
-                                (let [e (expand-decl decl (d 2))]
-                                  (link! t e)
-                                  (swap! seen disj t)
-                                  (go e))
+                                (if-let [e (try-expand-decl decl (d 2) (level t))]
+                                  (do (link! t e)
+                                      (swap! seen disj t)
+                                      (go e))
+                                  (err))
                                 (err)))
                             (doseq [c (children d)] (go c)))))))]
       (go t))))
@@ -718,41 +740,41 @@
         (cond
           ;; Ctype.unify's (Tvar, Tconstr) when deep_occur: unify2, the abbreviation expanded before the variable is linked
           ;; (queue 531: alcotest's `module Identity : S with type 'a t = 'a`, return's 'a against 'a t)
-          (and (= :Tvar (d1 0)) (= :Tconstr (d2 0)) (deep-occur t1 t2) (not (identical? (repr (expand-head t2)) t2)))
-          (unify t1 (expand-head t2))
-          (and (= :Tvar (d2 0)) (= :Tconstr (d1 0)) (deep-occur t2 t1) (not (identical? (repr (expand-head t1)) t1)))
-          (unify (expand-head t1) t2)
+          (and (= :Tvar (d1 0)) (= :Tconstr (d2 0)) (deep-occur t1 t2) (not (identical? (repr (expand-head-unif t2)) t2)))
+          (unify t1 (expand-head-unif t2))
+          (and (= :Tvar (d2 0)) (= :Tconstr (d1 0)) (deep-occur t2 t1) (not (identical? (repr (expand-head-unif t1)) t1)))
+          (unify (expand-head-unif t1) t2)
           (= :Tvar (d1 0)) (do (occur t1 t2) (update-level (level t1) t2) (link! t1 t2))
           (= :Tvar (d2 0)) (do (occur t2 t1) (update-level (level t2) t1) (link! t2 t1))
           (and (= :Tconstr (d1 0) (d2 0)) (or (= (d1 1) (d2 1)) (= (*normalize-type-path* (d1 1)) (*normalize-type-path* (d2 1))))
                (phantom-abbrev? (d1 1)))
           ;; Ctype.unify2: the heads expanded, so an abbreviation's parameters its expansion drops stay apart
-          (unify (expand-head t1) (expand-head t2))
+          (unify (expand-head-unif t1) (expand-head-unif t2))
           (and (= :Tconstr (d1 0) (d2 0)) (or (= (d1 1) (d2 1)) (= (*normalize-type-path* (d1 1)) (*normalize-type-path* (d2 1)))))
           (unify-list (d1 2) (d2 2))
           ;; Ctype.unify3: an object linked to the abbreviation it is unified with (not to its expansion)
-          (and (= :Tconstr (d1 0)) (identical? (repr (expand-head t1)) t2)) nil
-          (and (= :Tconstr (d2 0)) (identical? (repr (expand-head t2)) t1)) nil
-          (and (= :Tobject (d1 0)) (= :Tconstr (d2 0)) (= :Tobject ((desc (expand-head t2)) 0)))
-          (let [saved @t1 e (expand-head t2)]
+          (and (= :Tconstr (d1 0)) (identical? (repr (expand-head-unif t1)) t2)) nil
+          (and (= :Tconstr (d2 0)) (identical? (repr (expand-head-unif t2)) t1)) nil
+          (and (= :Tobject (d1 0)) (= :Tconstr (d2 0)) (= :Tobject ((desc (expand-head-unif t2)) 0)))
+          (let [saved @t1 e (expand-head-unif t2)]
             (link! t1 t2)
             (try (unify-fields (d1 1) ((desc e) 1)) (catch arbace.lang.ExceptionInfo x (reset! t1 saved) (throw x))))
           ;; (queue 546) an abbreviation of a scoped module (an unpacked `(module A)`'s A.types) first and the object second:
           ;; the object (an annotation's, a newtype's result) not linked to it, as unify3 links t1's expansion to t2 (linked, the
           ;; function's result named its own A, which then leaked its locally abstract types; ppxlib's versions.ml)
-          (and (= :Tconstr (d1 0)) (= :Tobject (d2 0)) (ident-scope (path-head (d1 1))) (= :Tobject ((desc (expand-head t1)) 0)))
-          (unify-fields ((desc (expand-head t1)) 1) (d2 1))
-          (and (= :Tconstr (d1 0)) (= :Tobject (d2 0)) (= :Tobject ((desc (expand-head t1)) 0)))
-          (let [saved @t2 e (expand-head t1)]
+          (and (= :Tconstr (d1 0)) (= :Tobject (d2 0)) (ident-scope (path-head (d1 1))) (= :Tobject ((desc (expand-head-unif t1)) 0)))
+          (unify-fields ((desc (expand-head-unif t1)) 1) (d2 1))
+          (and (= :Tconstr (d1 0)) (= :Tobject (d2 0)) (= :Tobject ((desc (expand-head-unif t1)) 0)))
+          (let [saved @t2 e (expand-head-unif t1)]
             (link! t2 t1)
             (try (unify-fields ((desc e) 1) (d2 1)) (catch arbace.lang.ExceptionInfo x (reset! t2 saved) (throw x))))
-          (= :Tconstr (d1 0)) (let [e (expand-head t1)]
+          (= :Tconstr (d1 0)) (let [e (expand-head-unif t1)]
                                 (if (identical? e t1)
                                   (if (= :Tconstr (d2 0))
-                                    (let [e2 (expand-head t2)] (if (identical? e2 t2) (unify-error t1 t2) (unify t1 e2)))
+                                    (let [e2 (expand-head-unif t2)] (if (identical? e2 t2) (unify-error t1 t2) (unify t1 e2)))
                                     (unify-error t1 t2))
                                   (unify e t2)))
-          (= :Tconstr (d2 0)) (let [e (expand-head t2)] (if (identical? e t2) (unify-error t1 t2) (unify t1 e)))
+          (= :Tconstr (d2 0)) (let [e (expand-head-unif t2)] (if (identical? e t2) (unify-error t1 t2) (unify t1 e)))
           (and (= :Tarrow (d1 0) (d2 0))
                (or (= (d1 1) (d2 1))
                    (and *classic* (not (is-optional (d1 1))) (not (is-optional (d2 1))))))
@@ -972,17 +994,25 @@
                              (let [t (newty2 generic-level [:Tvariant (create-row rest more closed fixed name)])]
                                (update-level (level rm) t)
                                (link! rm t))))))]
-        (set-more row2 r1)
-        (set-more row1 r2)
-        (doseq [[l a b] pairs] (unify-row-field fixed1 fixed2 rm1 rm2 l a b))
-        (when (static-row row1)
-          (let [rm (repr (row-more row1))] (when (tvar? rm) (link! rm (newty2 (level rm) [:Tnil])))))))))
+        (let [md1 (:desc @rm1) md2 (:desc @rm2)]
+          (try
+            (set-more row2 r1)
+            (set-more row1 r2)
+            (doseq [[l a b] pairs] (unify-row-field fixed1 fixed2 rm1 rm2 l a b))
+            (when (static-row row1)
+              (let [rm (repr (row-more row1))] (when (tvar? rm) (link! rm (newty2 (level rm) [:Tnil])))))
+            ;; both rows' more as they were on a failure
+            (catch arbace.lang.ExceptionInfo e
+              (log-change! rm1) (swap! rm1 assoc :desc md1) (log-change! rm2) (swap! rm2 assoc :desc md2)
+              (throw e))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Coercions (Ctype.build_subtype, enlarge_type)
 
-(defn- expand-abbrev-once [t]
-  (let [d (desc t) decl (*find-type* (d 1))] (expand-decl decl (d 2))))
+(defn- expand-abbrev-once
+  "Ctype.expand_abbrev after safe_abbrev: t's abbreviation expanded once, nil when it cannot be"
+  [t]
+  (let [d (desc t) decl (*find-type* (d 1))] (try-expand-decl decl (d 2) (level t))))
 
 (defn- build-subtype
   "Ctype.build_subtype without objects: [supertype change], change 0 Unchanged, 1 Equiv, 2 Changed"
@@ -1018,7 +1048,7 @@
                            t'' (newty [:Tobject ty1' nm])]
                        (swap! ty assoc :desc [:Tlink t])
                        [t'' 2]))
-                   (and (pos? level) decl (:manifest decl))
+                   (and (pos? level) decl (:manifest decl) (expand-abbrev-once t))
                    (let [[t' c] (build-subtype visited posi (pred-expand level) (expand-abbrev-once t))]
                      (if (pos? c) [t' c] [t 0]))
                    (or (visited t) (nil? decl)) [t 0]
@@ -1077,7 +1107,9 @@
                   (do
                     (swap! seen conj [t1 t2])
                     (let [d1 (desc t1) d2 (desc t2)
-                          abbrev? (fn [d] (and (= :Tconstr (d 0)) (:manifest (*find-type* (d 1)))))
+                          ;; generic_abbrev and safe_abbrev: one that cannot be expanded goes on below
+                          abbrev? (fn [t d] (and (= :Tconstr (d 0)) (:manifest (*find-type* (d 1)))
+                                                 (not (identical? t (repr (expand-head t))))))
                           same-path? (fn [] (or (= (d1 1) (d2 1)) (= (*normalize-type-path* (d1 1)) (*normalize-type-path* (d2 1)))))]
                       (cond
                         (or (= :Tvar (d1 0)) (= :Tvar (d2 0))) (conj cs [t1 t2])
@@ -1090,8 +1122,8 @@
                             (reduce (fn [cs [[_ a] [_ b]]] (sub a b cs)) cs (map vector (d1 1) (d2 1))))
                         (and (= :Tconstr (d1 0) (d2 0)) (empty? (d1 2)) (empty? (d2 2)) (same-path?)) cs
                         ;; Ctype's memorized abbreviations: a recursive abbreviation expands to the same node
-                        (abbrev? d1) (sub (expand-head t1) t2 cs)
-                        (abbrev? d2) (sub t1 (expand-head t2) cs)
+                        (abbrev? t1 d1) (sub (expand-head t1) t2 cs)
+                        (abbrev? t2 d2) (sub t1 (expand-head t2) cs)
                         (and (= :Tconstr (d1 0) (d2 0)) (same-path?))
                         (if-let [decl (*find-type* (d1 1))]
                           (reduce (fn [cs [v a b]]

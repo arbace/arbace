@@ -962,3 +962,29 @@ and `x |> f` is followed (no occurrence of the operator).
 `uids/intf_uids_test`), 0 fail, 3 class (`index_objects`: classes and objects are outside the walk, which would need Typeclass's
 Uid.mk order; `no-alias-deps/aliases`, `tool-dumpobj/test`), the 13 controls failing. The rows stay in their classes until
 D434-1 decides how a pass of this check reaches the records.
+
+## 32. As built: abbreviations expanded at their own level, and Unify caught where Ctype's callers catch it (2026-12-23, branch `oi-unify-1223`)
+
+From OCaml 5.5.0's typing/ctype.ml, typetexp.ml, typedecl.ml, typecore.ml and typeclass.ml, read site by site for their catches of
+`Unify` and `Unify_trace`:
+
+- **`expand-decl` runs at the level of the type it expands** (`Ctype.subst ~level`). An abbreviation with a constrained parameter was
+  instantiated and unified at the current level. When a class is translated its instance variables' types name the class's own
+  parameter, a generic node of its declaration: the unification lowered that node to level 0 and bound it, and the next use of the
+  class at another type failed (typing-labels/mixin2; `typer-repros/c39_expand_level`). Never in pattern mode, as Ctype's `in_subst`.
+- **Two head expansions, as Ctype has**: `expand-head` never fails (`try_expand_safe`: the attempt undone, the abbreviation kept) and
+  is what the rest of the typer and the translation call; `expand-head-unif`, private to `unify`, raises. `subtype` and
+  `build-subtype` expand under `safe_abbrev`; `unify-row` puts both rows' `more` back on a failure.
+- **A refusal is a type error of its own** where typetexp, typedecl, typecore and typeclass turn `Unify` into an `Error`: a tag given
+  twice at two types, a parameter against its constraint, an alias, a declaration's constraints, a pattern's `build_as_type`, a
+  class against its abbreviation (`env/unify-else!`). Until then these programs ended by an escaped `Unify`, which reads as a crash.
+  A type constructor's parameters are always unified with its arguments (`unify_param`), so a class used in its own body at a type
+  its constraint excludes is refused; a method named twice in an object type is one field, its types unified (it was two fields:
+  `< m : int; m : int >` was refused where used, `< m : int; m : string >` accepted).
+
+`test/ocaml/typer-repros/run.bash` holds them: c39 and c40 accepted, the twelve programs of `refused/` each refused by a type error.
+
+Not ported, each a check the original makes after a unification of its own that this typer does not do, so an ill-typed program is
+accepted: `Constraint_failed` between mutually recursive declarations (typedecl.ml:992), `Scoping_pack` and the levels' `Escape`
+(typemod.ml:3231, `update_level`'s), `Non_collapsable_conjunction` (typeclass.ml:1728), the number of a constructor's arguments
+(typetexp.ml's `Type_arity_mismatch`).
