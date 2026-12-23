@@ -90,6 +90,10 @@
   [ln]
   (presumed-line (cx :line-map) ln))
 
+(def ^:dynamic *unjudged*
+  "An atom of a vector where a caller asks which static assertions were not judged (each the file, the line and the reason), or nil."
+  nil)
+
 (defn- err!
   "An error of the reference's that the checker diagnoses, at the presumed line of a main-file form (item 406: a `#line`
   applied, as gcc's diagnostics are; *line* itself stays raw, as the forms' lines and the __extension__ lines are)."
@@ -1592,6 +1596,12 @@
                            (vm-recover t))
                        t)
                    bits (when (contains? mm :c/bits) (:v (binding [*line* (or (:line mm) *line*)] (exi (:c/bits mm)))))
+                   ;; F1 (crops-silent-2-1223): -funsigned-bitfields makes a bit-field of an integer type unsigned unless its
+                   ;; specifiers say signed or name a typedef declared signed (the read's :c/signed); _BitInt, _Bool and enumerations keep
+                   ;; theirs (gcc 15.2's c-decl.cc, grokdeclarator: INTEGER_TYPE alone)
+                   t (if (and (some? bits) (cx :unsigned-bitfields) (not (:c/signed mm)) (#{:int :long :llong :int128 :char :schar :short} (:k t)))
+                       (let [u (unsigned-of (unq t))] (if (:q t) (assoc u :q (:q t)) u))
+                       t)
                    as (attrs-of mm :c/attrs :c/after-attrs :c/decl-attrs)
                    ;; K3-D5: packed after an enumeration's `}` is the enumeration's (*enum-post*), not the member's
                    ep (and (enum-def-form? (spec-base (if (= 'c/base (:tag mm)) *base-form* (:tag mm))))
@@ -1977,10 +1987,13 @@
                (not (#{:dec32 :dec64 :dec128 :dec64x} (:k at))) (not (converted-effect? a {:k k})))
       (let [x (double v)
             [rv rld] (case k
-                       :float [(Math/rint (double (float (if (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld) x)))) nil]
+                       ;; (an integer is converted once to the parameter's type, never by way of a double: fault-classes-1223)
+                       :float [(Math/rint (double (float (cond (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld)
+                                                               (integer? v) (.floatValue (biginteger v)) :else x)))) nil]
                        :ldouble (if (or (Double/isNaN x) (Double/isInfinite x))
                                   [x nil]
-                                  (let [^java.math.BigDecimal bd (if (instance? java.math.BigDecimal ld) ld (java.math.BigDecimal. x))
+                                  (let [^java.math.BigDecimal bd (cond (instance? java.math.BigDecimal ld) ld (integer? v) (java.math.BigDecimal. (biginteger v))
+                                                                       :else (java.math.BigDecimal. x))
                                         q (.setScale bd 0 java.math.RoundingMode/HALF_EVEN)]
                                     [(if (zero? (.signum q)) (Math/copySign 0.0 x) (.doubleValue q)) q]))
                        [(Math/rint x) nil])]
@@ -5675,7 +5688,10 @@
                                                  "underspecified object declaration" *tag-context*)]
                          (with-post tf (let [d (first ds)] (when (and (seq? d) (next d)) (meta (second d)))) (parse-type tf)))]
                 (binding [*base* bt] (doseq [d ds] (check-decl d))))
-      c/static-assert (let [[_ e] f r (exi e)]
+      c/static-assert (let [[_ e] f errs (.size ^ArrayList (cx :errors)) r (exi e)]
+                        ;; (fault-classes-1223: one whose value this reading does not compute had been taken as true without a word)
+                        (when (and *unjudged* (nil? (:v r)) (= errs (.size ^ArrayList (cx :errors))))
+                          (swap! *unjudged* conj (str (cx :file-name) ":" (if *unit* *line* (presumed *line*)) ": static assertion not judged: its condition has no value here")))
                         (if (and (integer? (:v r)) (zero? (:v r)) (not= :nullptr (:k (unq (:t r)))) (not (cx :exec-charset))) (err! "static assertion failed")))
       c/declare-specs (do (when (:c/bad-specs (meta f)) (err! (bad-specs-msg (meta f))))
                           (when (:constexpr (meta f)) (err! "'constexpr' in empty declaration"))
@@ -5993,19 +6009,19 @@
   {:std std :scopes (ArrayList.) :errors (ArrayList.) :annot nil :annotating (atom false)
    :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :obj-defined (HashSet.)
    :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :asm-names (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
-   :unsigned-char (:unsigned-char opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
+   :unsigned-char (:unsigned-char opts) :unsigned-bitfields (:unsigned-bitfields opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
    :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)})
 
 (defn check-unit
   "Checks a read (arbace.repr.c/read-c's {:forms :units}) at the standard `std` (a keyword), the
   builtins' forms `builtins` declared first: {:errors [...] :items [[line [annotation...]] ...]} (the
   items when `annotate`)."
-  [rd std builtins & {:keys [annotate ldouble-size unsigned-char results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive no-implicit-int compile]}]
+  [rd std builtins & {:keys [annotate ldouble-size unsigned-char unsigned-bitfields results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive no-implicit-int compile]}]
   (let [rd (update rd :forms scope-labels) ; a block's own labels by name (ci's check-read did it: the same forms again)
-        c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
+        c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :unsigned-bitfields unsigned-bitfields :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
                                       :permissive permissive :no-implicit-int no-implicit-int :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset :results results})
                  :units (into {} (for [[k u] (:units rd)] [(str k) u]))
-                 :line-map (:line-map rd)
+                 :line-map (:line-map rd) :file-name (second (:file-form rd))
                  :results (when results (IdentityHashMap.)))
         items (ArrayList.)]
     (binding [*cx* c]

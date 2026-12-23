@@ -11,6 +11,7 @@ rv-sret -
 rv-escape -
 rv-setjmp -
 rv-flags -
+fcv-flags -
 rv-memparam -
 sx-inline -
 native-sample - d o s l J V'
@@ -68,6 +69,8 @@ run_passes_sample() {
     case $m in result-place | volatile-* | splice-stmts) continue ;; esac # judged above; volatile's by the check's counts: one thread's run is the same; splice-stmts' unit refused there
     # the log's own mutants (SPEC §38.5) change what is said of an operation's origin, never the program: core-prov-sample judges them
     case $m in lost-from | first-root | lost-copy) continue ;; esac
+    # inline's thread rule and the pass that does nothing are passes-diff's (below: pass-spin.c and the acts, SPEC §34.14)
+    case $m in loop-inline | loop-other-call | label-inline | clone-unreached | noop) continue ;; esac
     n=$((n + 1))
     d=
     while read -r f l; do
@@ -86,6 +89,45 @@ run_passes_sample() {
   l=$(nat_one 60 "$pw/mutant/pass2-sample.core" n | cut -f1-4)
   if [ -z "$d" ] && [ "$l" = "$(sed 's/ in second < main$/ in main/' "$pw/pass2-sample-n.ev")" ]; then echo "   ok   inline-untraced: pass2-sample's runs the same but the leaf's name in the fault's line"
   else echo "   FAIL inline-untraced:$d; the fault $(tr '\t' ' ' <<< "$l")"; bad=$((bad + 1)); fi
+  # passes-diff's kept texts (SPEC §34.14): every pass alone, all and its reverse, each changing a text (--require-acts), each text
+  # held to its WANT; a plant of each pass and noop (a pass that does nothing) caught; the judge's own mutants caught
+  local pd=$root/bin/lib/core/passes-diff kl=$root/test/core/kernel/passes-diff.list o
+  pd_out() { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$1"; }
+  n=$((n + 1)); o=$pw/diff.out
+  if CORE_KERNEL_WORK=$pw/diff "$pd" "$kl" --no-native --traps --require-acts > "$o" 2>&1; then echo "   ok   passes-diff: $(pd_out "$o" | tail -1 | sed 's/^core.passes diff: //')"
+  else pd_out "$o" | grep '^   ' | grep -v '^   route' | sed 's/^   /   FAIL passes-diff: /'; echo "   FAIL passes-diff: $(pd_out "$o" | tail -1)"; bad=$((bad + 1)); fi
+  printf 'drop-store dead\nstale-copy forward\nstore-over-load sink\npromote-escape promote\ncse-store cse\nparam-order inline\nnoop all\n' > "$pw/plants.txt"
+  grep -v '^#' "$kl" | grep -m1 . > "$pw/diff-first.list"
+  n=$((n + 1)); o=$pw/plants.out
+  if CORE_KERNEL_WORK=$pw/plants "$pd" "$pw/diff-first.list" --traps --plants "$pw/plants.txt" > "$o" 2>&1
+  then echo "   ok   passes-diff plants: $(grep -c '^   ok   plant' "$o") caught ($(grep -o '^   ok   plant [^ ]*' "$o" | cut -c15- | paste -sd' '))"
+  else pd_out "$o" | grep '^   FAIL\|^   fault\|^   differs' | sed 's/^   /   FAIL passes-diff plants: /'; echo "   FAIL passes-diff plants: $(pd_out "$o" | tail -1)"; bad=$((bad + 1)); fi
+  n=$((n + 1)); o=$pw/judge.out
+  if CORE_KERNEL_WORK=$pw/judge "$pd" --judge-check "$kl" > "$o" 2>&1
+  then echo "   ok   passes-diff's judge: $(grep -c '^   ok   judge-check' "$o") checks (none passes; replaced, dropped, trap, stderr, ref-missing, ref-line, ref-refused, noop caught; ref-refused without the WANT passes)"
+  else pd_out "$o" | grep '^   FAIL' | sed 's/^   FAIL /   FAIL passes-diff'"'"'s /'; bad=$((bad + 1)); fi
+  # the slower row, inline's thread rule (SPEC §34.14): test/core/kernel/pass-spin.c built (about 30 s), its four spins after inline,
+  # inline-untraced and all with calls the only switch points (CI_BACKEDGES=off, its named fault past 20000 budgets); the rule's
+  # mutants caught: loop-inline, loop-other-call and clone-unreached on a, b and c by the named fault (142), label-inline on d (a loop
+  # of gotos, whose back edges ci counts not) with the count on, by the run's budget (timeout)
+  n=$((n + 1))
+  if ! "$root/bin/core-kernel" prov build "$pw/pass-spin" "$root/test/core/kernel/pass-spin.c" > "$pw/pass-spin.build" 2>&1; then
+    echo "   FAIL passes-diff, inline's thread rule: pass-spin.c not built: $(tail -1 "$pw/pass-spin.build")"; bad=$((bad + 1))
+  else
+    for m in a b c d; do printf 'spin-%s\t%s\t%s\t0:%s 1\\n\n' $m "$pw/pass-spin.core" $m $m; done > "$pw/spin.list"
+    grep -v '^spin-d' "$pw/spin.list" > "$pw/spin-abc.list"; grep '^spin-d' "$pw/spin.list" > "$pw/spin-d.list"
+    printf 'loop-inline inline-untraced\nloop-other-call inline-untraced\nclone-unreached inline-untraced\n' > "$pw/spin-plants.txt"
+    printf 'label-inline inline-untraced\n' > "$pw/spin-d-plants.txt"
+    CI_BACKEDGES=off CI_BACKEDGES_FAULT=20000 PASSES_DIFF_BUDGET=30 CORE_KERNEL_WORK=$pw/spin "$pd" "$pw/spin.list" --no-native --routes inline,inline-untraced,all > "$pw/spin.out" 2>&1; st=$?
+    CI_BACKEDGES=off CI_BACKEDGES_FAULT=20000 PASSES_DIFF_BUDGET=30 CORE_KERNEL_WORK=$pw/spin-plants "$pd" "$pw/spin-abc.list" --plants "$pw/spin-plants.txt" --plant-status 142 > "$pw/spin-plants.out" 2>&1; l=$?
+    PASSES_DIFF_BUDGET=20 CORE_KERNEL_WORK=$pw/spin-d "$pd" "$pw/spin-d.list" --plants "$pw/spin-d-plants.txt" --plant-status timeout > "$pw/spin-d.out" 2>&1; m=$?
+    if [ "$st" = 0 ] && [ "$l" = 0 ] && [ "$m" = 0 ]; then
+      echo "   ok   passes-diff, inline's thread rule: pass-spin.c's spins a, b, c and d end after inline, inline-untraced and all, calls the only switch points; $(cat "$pw/spin-plants.out" "$pw/spin-d.out" | grep -c '^   ok   plant') mutants caught ($(cat "$pw/spin-plants.out" "$pw/spin-d.out" | grep -o '^   ok   plant [^ ]*' | cut -c15- | paste -sd' '))"
+    else
+      cat "$pw/spin.out" "$pw/spin-plants.out" "$pw/spin-d.out" | grep '^   FAIL\|^   fault\|^   differs' | sed 's/^   /   FAIL passes-diff, inline'"'"'s thread rule: /'
+      echo "   FAIL passes-diff, inline's thread rule: $(tail -1 "$pw/spin.out"); $(tail -1 "$pw/spin-plants.out"); $(tail -1 "$pw/spin-d.out")"; bad=$((bad + 1))
+    fi
+  fi
   echo "core.kernel passes sample: $n judged, $bad bad"
   [ $bad = 0 ]
 }

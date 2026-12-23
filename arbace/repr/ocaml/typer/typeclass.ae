@@ -202,7 +202,7 @@
 (defn- add-value [env name vd] (assoc-in env [:values name] vd))
 
 (def ^:dynamic *class-expr* "class_expr for an inherited class: (fn [cl-num val-env met-env scl] typed-class)" nil)
-(declare inherit-class-signature! cvars)
+(declare inherit-class-signature!)
 
 (defn class-structure
   "Typeclass.class_structure: final true for an immediate object (its self type closed)"
@@ -237,7 +237,7 @@
                :Pcf_val
                (let [[{label :txt} mut kind] (d 1)]
                  (if (= :Cfk_virtual (kind 0))
-                   (let [t (env/transl-poly-type val-env (cvars) (kind 1))]
+                   (let [t (env/simple-poly-type val-env (kind 1))]
                      (add-instance-variable! sign true label mut :Virtual t)
                      (let [id (or (get vars label) (ty/ident-create label))]
                        [(conj acc [:virtual-val label mut id (contains? vars label)]) (assoc vars label id)]))
@@ -248,7 +248,7 @@
                :Pcf_method
                (let [[{label :txt} priv kind] (d 1)]
                  (if (= :Cfk_virtual (kind 0))
-                   (let [t (env/transl-poly-type val-env (cvars) (kind 1))]
+                   (let [t (env/simple-poly-type val-env (kind 1))]
                      (add-method! sign label priv :Virtual t)
                      [(conj acc [:virtual-method label priv]) vars])
                    (let [sexpr (kind 2)
@@ -261,13 +261,13 @@
                          ;; (queue 546b) a method the signature already has (an inherited one, `method! class_infos f x acc` of
                          ;; ppxlib's Attribute over Ast.fold's polymorphic method): a fresh variable, which the inherited type
                          ;; (a Tpoly) binds, as OCaml's first pass adds a variable
-                         t (cond sty (env/transl-poly-type val-env (cvars) sty)
+                         t (cond sty (env/simple-poly-type val-env sty)
                                  (contains? (:meths @sign) label) (ty/newvar)
                                  :else (let [t (ty/newvar)] (tc/type-approx val-env ((:pexp_desc sexpr) 1) t) t))]
                      (add-method! sign label priv :Concrete t)
                      [(conj acc [:concrete-method label priv (kind 1) (make-method cl-num sexpr)]) vars])))
                ;; Typeclass.type_constraint
-               :Pcf_constraint (do (tc/unify! (env/transl-type val-env (cvars) ((d 1) 0)) (env/transl-type val-env (cvars) ((d 1) 1)) "constraint")
+               :Pcf_constraint (do (tc/unify! (env/simple-type val-env ((d 1) 0)) (env/simple-type val-env ((d 1) 1)) "constraint")
                                    [(conj acc [:constraint]) vars])
                :Pcf_initializer [(conj acc [:initializer (make-method cl-num (d 1))]) vars]
                :Pcf_attribute [acc vars]
@@ -439,10 +439,6 @@
     (tc/unify! t (ty/newty [:Ttuple []]) "self")
     (swap! sign assoc :row row)))
 
-(def ^:dynamic *class-vars* "The type variables of the class being typed (Typetexp.TyVarEnv)" nil)
-
-(defn- cvars [] (or *class-vars* (atom {})))
-
 (defn class-body [cty] (if (= :Cty_arrow (cty 0)) (recur (cty 3)) cty))
 
 (defn- inherit-class-signature! [sign psign strict]
@@ -452,8 +448,20 @@
   (doseq [[label [mut virt t]] (:vars @psign)]
     (add-instance-variable! sign strict label mut virt t)))
 
+(def ^:private ^:dynamic *delayed-meth-specs* "Typeclass's delayed_meth_specs: an atom of thunks, or nil outside a class type" nil)
+
+(declare class-type*)
 (defn class-type
-  "Typeclass.class_type: a class type of its Parsetree"
+  "Typeclass.class_type: a class type of its Parsetree, the types of its public methods translated last (delayed_meth_specs)"
+  [env scty]
+  (if *delayed-meth-specs*
+    (class-type* env scty)
+    (binding [*delayed-meth-specs* (atom [])]
+      (let [cty (class-type* env scty)]
+        (run! #(%) @*delayed-meth-specs*)
+        cty))))
+
+(defn- class-type*
   [env scty]
   (let [d (:pcty_desc scty)]
     (case (d 0)
@@ -463,13 +471,13 @@
                          [params clty] (instance-class (:params decl) (:type decl))]
                      (add-dummy-method! (signature-of-class-type clty))
                      (when-not (= (count params) (count (d 2))) (type-error "The class type expects another number of arguments"))
-                     (dorun (map (fn [sty t] (tc/unify! (env/transl-type env (cvars) sty) t "class parameter")) (d 2) params))
+                     (dorun (map (fn [sty t] (tc/unify! (env/simple-type env sty) t "class parameter")) (d 2) params))
                      [:Cty_constr (:path e) params clty])
       :Pcty_signature
       (let [{sty :pcsig_self fields :pcsig_fields} (d 1)
             sign (new-class-signature)]
         (add-dummy-method! sign)
-        (tc/unify! (env/transl-type env (cvars) sty) (:self @sign) "self")
+        (tc/unify! (env/simple-type env sty) (:self @sign) "self")
         (doseq [f fields]
           (let [fd (:pctf_desc f)]
             (case (fd 0)
@@ -477,15 +485,20 @@
                               (complete-class-signature! ps)
                               (inherit-class-signature! sign ps false))
               :Pctf_val (let [[{lab :txt} mut virt sty] (fd 1)]
-                          (add-instance-variable! sign false lab mut virt (env/transl-type env (cvars) sty)))
+                          (add-instance-variable! sign false lab mut virt (env/simple-type env sty)))
               :Pctf_method (let [[{lab :txt} priv virt sty] (fd 1)]
-                             (add-method! sign lab priv virt (env/transl-poly-type env (cvars) sty)))
-              :Pctf_constraint (tc/unify! (env/transl-type env (cvars) ((fd 1) 0)) (env/transl-type env (cvars) ((fd 1) 1)) "constraint")
+                             (if (and (= :Public priv) (not (and (= :Ptyp_poly ((:ptyp_desc sty) 0)) (seq ((:ptyp_desc sty) 1)))))
+                               (let [t (ty/newvar)
+                                     sty (if (= :Ptyp_poly ((:ptyp_desc sty) 0)) ((:ptyp_desc sty) 2) sty)]
+                                 (add-method! sign lab priv virt t)
+                                 (swap! *delayed-meth-specs* conj #(tc/unify! (env/simple-type-univars env sty) t "method")))
+                               (add-method! sign lab priv virt (env/simple-poly-type env sty))))
+              :Pctf_constraint (tc/unify! (env/simple-type env ((fd 1) 0)) (env/simple-type env ((fd 1) 1)) "constraint")
               :Pctf_attribute nil
               (type-error (str "class type field " (fd 0) " outside the slice")))))
         [:Cty_signature sign])
       :Pcty_arrow (let [[_ l sty scty'] d
-                        t (env/transl-type env (cvars) sty)
+                        t (env/simple-type env sty)
                         t (if (ty/is-optional l) (ty/type-option t) t)]
                     [:Cty_arrow l t (class-type env scty')])
       (type-error (str "class type " (d 0) " outside the slice")))))
@@ -499,7 +512,7 @@
       :Pcl_constr (let [e (or (env/lookup val-env :classes (:txt (d 1)))
                               (type-error (str "Unbound class " (str/join "." (env/lid-parts (:txt (d 1)))))))
                         decl (:decl e)
-                        tyl (mapv #(env/transl-type val-env (or *class-vars* (atom {})) %) (d 2))
+                        tyl (mapv #(env/simple-type val-env %) (d 2))
                         [params clty] (instance-class (:params decl) (:type decl))
                         ;; Btype.abbreviate_class_type
                         clty' ((fn abbrev [c] (case (c 0)
@@ -604,7 +617,7 @@
 (defn- type-param [vars sty]
   (let [d (:ptyp_desc sty)]
     (case (d 0)
-      :Ptyp_var (let [v (ty/newvar (d 1))] (swap! vars assoc (d 1) v) v)
+      :Ptyp_var (let [v (ty/newvar (env/check-tyvar-name (d 1)))] (swap! vars assoc (d 1) v) v)
       (ty/newvar))))
 
 (defn class-declarations
@@ -641,7 +654,7 @@
                                 (let [params (mapv (fn [[sty _]] (type-param vars sty)) (:pci_params scl))
                                       ;; Typeclass.class_declaration's incr class_num (class_description has none)
                                       n (when-not description (swap! class-num inc))
-                                      e (binding [*class-vars* vars env/*shared-tyvars* vars
+                                      e (binding [env/*tyvars* {:level @ty/current-level :vars vars}
                                                   tc/*self-coercion* (conj tc/*self-coercion* [:Pident (:obj-id c)])]
                                           (if description
                                             {:type (class-type env1 (:pci_expr scl))}
@@ -726,7 +739,7 @@
                   (let [scl (:scl c) vars (atom {})
                         [params typ] (ty/with-local-level
                                        (let [params (mapv (fn [[sty _]] (type-param vars sty)) (:pci_params scl))
-                                             t (binding [*class-vars* vars env/*shared-tyvars* vars] (class-type env1 (:pci_expr scl)))]
+                                             t (binding [env/*tyvars* {:level @ty/current-level :vars vars}] (class-type env1 (:pci_expr scl)))]
                                          (complete-class-signature! (signature-of-class-type t))
                                          [params t]))
                         _ (limited-generalize-class-type! params typ)

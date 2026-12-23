@@ -1520,6 +1520,52 @@
     (is (= :read-refused (:status u)))
     (is (re-find #"^option: option -I-" (:message u)))))
 
+(deftest layout-options-are-refused
+  ;; K1 (crops-silent-2-1223): gcc's options that change a type's layout or the calling convention, or an arithmetic ci does
+  ;; not carry, are refused by name (arbace.repr.c.host/unmodelled-options, one row an option), where the read dropped them and
+  ;; ci ran the program in x86-64's psABI layout and its own arithmetic; their defaults are taken
+  (let [h (host/load-host "test/c/host")
+        refused (fn [o] (run/read-unit h ["-std=gnu23" o] judge-dir "inc-check.c"))]
+    (doseq [o ["-mms-bitfields" "-fpack-struct" "-fpack-struct=2" "-fshort-enums" "-fshort-wchar" "-mlong-double-64"
+               "-mlong-double-128" "-m96bit-long-double" "-m32" "-mx32" "-m16" "-mabi=ms" "-fpcc-struct-return"
+               "-fsso-struct=big-endian"]]
+      (let [u (refused o)]
+        (is (= :read-refused (:status u)) o)
+        (is (re-find (re-pattern (str "^option: option \\Q" o "\\E: not modelled \\(a layout or calling convention other than x86-64's psABI")) (:message u)) o)))
+    (doseq [o ["-mpc32" "-mpc64" "-mfpmath=387" "-mfpmath=both" "-mfpmath=sse+387"]]
+      (let [u (refused o)]
+        (is (= :read-refused (:status u)) o)
+        (is (re-find (re-pattern (str "^option: option \\Q" o "\\E: not modelled \\(an arithmetic other than ci's")) (:message u)) o)))
+    (doseq [o ["-mno-ms-bitfields" "-fno-short-enums" "-fsigned-bitfields" "-funsigned-bitfields" "-fno-signed-bitfields"
+               "-fno-unsigned-bitfields" "-mlong-double-80" "-m64" "-mabi=sysv" "-freg-struct-return" "-fsso-struct=little-endian"
+               "-fsso-struct=native" "-mpc80" "-mfpmath=sse" "-ftrapv" "-fno-signed-char" "-fno-unsigned-char"]]
+      (is (not= :read-refused (:status (refused o))) o))
+    ;; -fno-signed-char and -fno-unsigned-char are -funsigned-char and -fsigned-char spelled otherwise; -fno-signed-bitfields is
+    ;; -funsigned-bitfields (gcc's c.opt); the last of each pair wins
+    (is (= ["-funsigned-char"] (:args (host/file-config ["-fno-signed-char"] "gnu23"))))
+    (is (= ["-fsigned-char"] (:args (host/file-config ["-fno-unsigned-char"] "gnu23"))))
+    (is (host/unsigned-bitfields? (:args (host/file-config ["-fno-signed-bitfields"] "gnu23"))))
+    (is (host/unsigned-bitfields? (:args (host/file-config ["-fsigned-bitfields" "-funsigned-bitfields"] "gnu23"))))
+    (is (not (host/unsigned-bitfields? (:args (host/file-config ["-funsigned-bitfields" "-fno-unsigned-bitfields"] "gnu23")))))
+    (is (not (host/unsigned-bitfields? (:args (host/file-config [] "gnu23"))))))
+  ;; C++'s own route refuses the layout options the same way (arbace.cpp.codegen/gen-file), -I- left to the route's rules
+  (let [f (java.io.File/createTempFile "judge-k1" ".cpp" (java.io.File. (str (System/getProperty "user.dir") "/.tmp")))]
+    (spit f "int main() { return 0; }\n")
+    (let [gen (requiring-resolve 'arbace.cpp.codegen/gen-file)
+          refusal (fn [args] (try (gen (.getPath f) "c++17" args) nil (catch Exception e (:codegen/refused (ex-data e)))))]
+      (is (= :option (refusal ["-fshort-enums"])))
+      (is (= :option (refusal ["-DX=1" "-mms-bitfields"])))
+      (is (nil? (refusal ["-DX=1"]))))
+    (.delete f)))
+
+(deftest unsigned-bitfields-run
+  ;; K1, a51b's F1 (crops-silent-2-1223): -funsigned-bitfields (and -fno-signed-bitfields) makes a plain integer bit-field
+  ;; unsigned, of any integer type not written signed (a typedef's too, c-decl.cc's grokdeclarator: explicit_signed_p), and
+  ;; leaves _BitInt, _Bool and enumerations alone; gcc 15.2's answers in the file
+  (is (= 0 (sh-status {} "bin/ci" "run" "-funsigned-bitfields" "test/c/judge/unsigned-bitfields-run.c")))
+  (is (= 0 (sh-status {} "bin/ci" "run" "-fno-signed-bitfields" "test/c/judge/unsigned-bitfields-run.c")))
+  (is (= 1 (sh-status {} "bin/ci" "run" "test/c/judge/unsigned-bitfields-run.c"))))
+
 (deftest read-error-prefix-is-not-the-message
   ;; review 053's finding 3: the FILE:LINE:COL: of a read error is not part of the message a dg-error regex matches
   (let [wording {:families [] :wrong-reason {}}
@@ -4366,3 +4412,21 @@
     (is (= :ptr (:k a)))
     (is (true? (:proto (:to a))) ":proto is a boolean")
     (is (= a b) "the same function-pointer type declared twice: equal type maps")))
+
+;; fault-classes-1223: a rounding builtin's integer argument is converted once to the parameter's type, never by way of a double (gcc 15.2),
+;; and a static assertion whose condition the checker does not compute is named, no longer taken as true without a word
+(deftest static-assertions-judged-or-named
+  (let [h (host/load-host "test/c/host") fc (host/file-config ["-std=gnu23"] "gnu23")
+        f (java.io.File. (str (or (System/getenv "TMPDIR") ".tmp") "/static-asserts.c"))
+        judge (fn [cond]
+                (spit f (str "_Static_assert(" cond ", \"\");\n"))
+                (let [un (atom []) path (.getPath f)
+                      [_ errs] (binding [chk/*unjudged* un] (annot/port-dump h fc (rc/read-c (host/config h fc ".") fc path false)))]
+                  (cond-> #{} (seq errs) (conj :false) (seq @un) (conj :named))))]
+    (try
+      (doseq [c ["__builtin_roundevenf(9007199791611905LL) == 9007200328482816.0" "__builtin_roundevenl(9007199254740993LL) == 9007199254740993.0L"
+                 "__builtin_roundevenf(1.4999999999) == 2.0f" "(float)9007199791611905LL == 9007200328482816.0"]]
+        (is (= #{} (judge c)) c)
+        (is (= #{:false} (judge (str "!(" c ")"))) (str "not " c)))
+      (is (= #{:named} (judge "__builtin_ceilf(1.5f) == 7.0f")) "a builtin the checker does not fold")
+      (finally (.delete f)))))
