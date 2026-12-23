@@ -180,16 +180,22 @@
             (.Store32 m (+ info 8) code)
             (set! faulting false)
             (set! (.-SP t) info)
-            (.CallAddr p t h (lit (slice Arg) (lit _ :K \i :I (conv int64 sig)) (lit _ :K \i :I (conv int64 info)) (lit _ :K \i :I 0)))
+            ;; the handler is the program's code, never the kernel's: its faults are its own SIGSEGV (Mem.Kernel; a signal
+            ;; delivered while the thread is in a system call), the call's state back when it returns
+            (let [k (.-Kernel m)]
+              (set! (.-Kernel m) false)
+              (.CallAddr p t h (lit (slice Arg) (lit _ :K \i :I (conv int64 sig)) (lit _ :K \i :I (conv int64 info)) (lit _ :K \i :I 0)))
+              (set! (.-Kernel m) k))
             (set! (.-SP t) sp))
           true))
       ;; a synchronous fault delivered to the program's handler where it is raised (review 006's signals), its address kept
       ;; for the handler's siginfo
-      (set! crt/SyncHook (fn [^{:tag (* crt/Fault)} f]
+      (set! crt/SyncHook (fn ^bool [^{:tag (* crt/Fault)} f]
           (set! faultAddr (.-Addr f))
           (set! faulting true)
-          (.SyncSignal sys (.-Sig f))
-          (set! faulting false))))
+          (let [ran (.SyncSignal sys (.-Sig f))]
+            (set! faulting false)
+            ran))))
 
     ^{:line 151} p))
 
@@ -459,12 +465,12 @@
     (range [_ a argv]
       (let [b (append (conv (slice byte) a) 0)
           ^{:line 354} at (.Static m (conv uint64 (len b)) 1)]
-        (copy (.W m at (conv uint64 (len b))) b)
+        (.Put m at b)
         (set! ptrs (append ptrs at))))
     (range [_ a (.-Env p)]
       (let [b (append (conv (slice byte) a) 0)
             at (.Static m (conv uint64 (len b)) 1)]
-        (copy (.W m at (conv uint64 (len b))) b)
+        (.Put m at b)
         (set! envs (append envs at))))
 
     (let [rnd (.Static m 16 16)

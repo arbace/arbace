@@ -305,7 +305,11 @@ the machine delivers the signal at the call's end. ci never sets it.
 
 
 
-^{:go/end 259} (go/method Syscall "Syscall performs system call n with the six argument registers and returns the kernel's result:\na value >= 0, or -errno. A bad pointer argument gives -EFAULT. A call that ends the program\n(exit, exit_group, a fatal signal) panics with *Exit.\n" [^{:tag (* Sys)} s ^int64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6] :results [^int64 ret]
+^{:go/end 259} (go/method Syscall "Syscall performs system call n with the six argument registers and returns the kernel's result:\na value >= 0, or -errno. A bad pointer argument gives -EFAULT, never a SIGSEGV (Mem.Kernel: the thread is in the kernel). A call that ends the program\n(exit, exit_group, a fatal signal) panics with *Exit.\n" [^{:tag (* Sys)} s ^int64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6] :results [^int64 ret]
+  (let [m (.-M s)
+        k (.-Kernel m)]
+    (set! (.-Kernel m) true)
+    (defer ((fn [] (set! (.-Kernel m) k)))))
   (defer (^{:go/end 257} (fn []
         (when [r (recover)] (!= r nil)
           ;; the program's end raised by the main thread when another thread ended it (sched.go)
@@ -373,13 +377,16 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (== of nil)
             (return (- eBADF)))
 
-          (return (.doRead s of (.W m a2 (clampCount a3))))))
+          (return (.readInto s of a2 (clampCount a3)))))
       (case [1] ; write
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
             (return (- eBADF)))
 
-          (return (.doWrite s of (.R m a2 (clampCount a3))))))
+          (let [(values b ok) (.outOf s a2 (clampCount a3))]
+            (when (not ok)
+              (return (- eFAULT)))
+            (return (.doWrite s of b)))))
       (case [2] ; open
         (return (.open s sysAtFDCWD (.CString m a1) (conv int a2) (conv uint32 a3))))
       (case [257] ; openat
@@ -460,11 +467,15 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
             (return (- eISDIR)))
 
-          (let [(values k err) (.ReadAt (.-f of) (.W m a2 (clampCount a3)) (conv int64 a4))]
-            (when (and (!= err nil) (!= err io/EOF))
-              (return (eno err)))
-
-            (return (conv int64 k)))))
+          (let [^int64 off (conv int64 a4)]
+            (return (.fillTo s a2 (clampCount a3)
+                      (fn ^int64 [^{:tag (slice byte)} b]
+                        (let [(values k err) (.ReadAt (.-f of) b off)]
+                          (when (and (!= err nil) (!= err io/EOF))
+                            (return (eno err)))
+                          (set! off + (conv int64 k))
+                          (return (conv int64 k))))
+                      true)))))
       (case [18] ; pwrite64
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
@@ -473,11 +484,14 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (== (.-f of) nil)
             (return (- eSPIPE)))
 
-          (let [(values k err) (.WriteAt (.-f of) (.R m a2 (clampCount a3)) (conv int64 a4))]
-            (when (and (!= err nil) (== k 0))
-              (return (eno err)))
+          (let [(values b ok) (.outOf s a2 (clampCount a3))]
+            (when (not ok)
+              (return (- eFAULT)))
+            (let [(values k err) (.WriteAt (.-f of) b (conv int64 a4))]
+              (when (and (!= err nil) (== k 0))
+                (return (eno err)))
 
-            (return (conv int64 k)))))
+              (return (conv int64 k))))))
       (case [19 20] ; readv, writev
         (return (.vector s (== n 19) (fdArg a1) a2 a3)))
       (case [21] ; access
@@ -542,9 +556,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
                 (.Store64 m a2 (conv uint64 (/ left time/Second)))
                 (.Store64 m (+ a2 8) (conv uint64 (% left time/Second))))
               (return (- eINTR))))
-          (when (!= a2 0)
-            (.Fill m a2 0 16))
-
+          ;; a full sleep leaves rem as it was (Linux's hrtimer_nanosleep writes it only when interrupted: the c-left-rows
+          ;; re-check's LOW 1)
           (return 0)))
       (case [39] ; getpid
         (return sysPid))
@@ -581,13 +594,11 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
         (return (.raise s (conv int (conv int32 a3)))))
       (case [63] ; uname
-        (let [b (.W m a1 390)]
-          (range [i b]
-            (aset b i 0))
-
+        (let [b (make (slice byte) 390)]
           (range [i f (lit (slice string) "Linux" "arbace" "6.18.0" "#1" (.machine s) "(none)")]
             (copy (subslice b (* i 65) (+ (* i 65) 64)) f))
 
+          (.Put m a1 b)
           (return 0)))
       (case [72]
         (return (.fcntl s (fdArg a1) (conv int (conv int32 a2)) a3)))
@@ -692,14 +703,14 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (when (!= err nil)
               (return (eno err)))
 
-            (copy (.W m a2 120) b)
+            (.Put m a2 (subslice b _ 120))
             (return 0))))
       (case [79] ; getcwd
         (let [b (append (conv (slice byte) (.-cwd s)) 0)]
           (when (> (conv uint64 (len b)) a2)
             (return (- eRANGE)))
 
-          (copy (.W m a1 (conv uint64 (len b))) b)
+          (.Put m a1 b)
           (return (conv int64 (len b)))))
       (case [80] ; chdir
         (let [(values p e) (.resolve s sysAtFDCWD (.CString m a1))]
@@ -831,6 +842,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.Tid s)))
       (case [217] ; getdents64
         (return (.getdents s (fdArg a1) a2 a3)))
+      (case [98] ; getrusage
+        (return (.getrusage s (conv int32 a1) a2)))
       (case [228] ; clock_gettime
         (let [(values sec nsec ok) (.clockNow s (fdArg a1))]
           (when (not ok)
@@ -871,11 +884,12 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
             (return 0))))
       (case [318] ; getrandom
-        (let [b (.W m a1 (clampCount a2))]
-          (when [(values _ err) (rand/Read b)] (!= err nil)
-            (return (eno err)))
-
-          (return (conv int64 (len b))))))
+        (return (.fillTo s a1 (clampCount a2)
+                  (fn ^int64 [^{:tag (slice byte)} b]
+                    (when [(values _ err) (rand/Read b)] (!= err nil)
+                      (return (eno err)))
+                    (return (conv int64 (len b))))
+                  true))))
 
     (- eNOSYS)))
 
@@ -1086,6 +1100,93 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
 
 
 
+(go/method fillTo "fillTo is a system call's filling of the n bytes at a (read, pread, readv, getrandom) by fill, which fills the
+slice it is given and answers its count or -errno, of those bytes writable slabs hold without a gap: a buffer whose end runs
+into an unmapped page answers that short count, as Linux's read of a file does (filemap_read), and EFAULT when not one byte is
+writable (the c-left-rows review's row 21, point 4; a pipe's all-or-nothing chunk is SPEC §12's named limit). When one slab
+holds the run, fill fills the slab's own bytes, no copy (the re-check's MEDIUM 1: a 64 MiB count on a pipe holding a byte
+cost a 64 MiB buffer); across adjacent slabs, through a buffer of at most readTurn bytes put after each turn (Mem.Put), turn
+after turn while fill fills whole turns and again (a description whose read never blocks: a pipe's second turn would wait).
+" ^int64 [^{:tag (* Sys)} s ^uint64 a ^uint64 n ^{:tag (func [(slice byte)] [int64])} fill ^bool again]
+  (let [m (.-M s)
+        k (.Writable m a n)]
+    (when (== k 0)
+      (when (!= n 0)
+        (return (- eFAULT)))
+      (return (fill (make (slice byte) 0))))
+
+    (when [d (.w m a k)] (!= d nil) ; one slab: its own bytes
+      (return (fill d)))
+
+    (let [buf (make (slice byte) (min k readTurn))
+          ^uint64 done 0]
+      (while (< done k)
+        (let [t (min (- k done) readTurn)
+              r (fill (subslice buf _ t))]
+          (when (<= r 0)
+            (when (> done 0)
+              (return (conv int64 done)))
+            (return r))
+
+          (.Put m (+ a done) (subslice buf _ r))
+          (set! done + (conv uint64 r))
+          (when (or (< (conv uint64 r) t) (not again))
+            (break))))
+
+      (conv int64 done))))
+
+(go/const "readTurn is fillTo's turn across adjacent slabs: the most bytes it reads through a buffer of its own at once.\n"
+  [^{:val 65536} readTurn 65536])
+
+(go/method outOf "outOf is the n bytes at a for a system call to write out, those slabs hold without a gap (across adjacent mappings: R's
+copy): the short count of a write whose buffer runs into an unmapped page, EFAULT (ok false) when not one byte is mapped.
+" [^{:tag (* Sys)} s ^uint64 a ^uint64 n] :results [(slice byte) bool]
+  (let [k (.Readable (.-M s) a n)]
+    (when (and (== k 0) (!= n 0))
+      (return nil false))
+    (return (.R (.-M s) a k) true)))
+
+(go/method readInto "readInto is read(2) of n bytes at a from the description (fillTo: straight into one slab's bytes, or in turns across
+adjacent ones while the description's read never blocks). With several threads and a read that may block, the read waits first and
+looks at the buffer after, as Linux's pipe_read copies at the copy: a thread that unmapped the buffer meanwhile makes it EFAULT (the
+bytes kept for the next read), one that mapped a new page there has the bytes in it (the re-check of round 3: fillTo had taken
+the slab's bytes before the wait, and they went into a dead slab's array).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 a ^uint64 n]
+  (when (and (!= n 0) (.threaded s) (.mayBlock of))
+    (when (== (.-pend of) nil) ; at most readTurn bytes a read, the rest kept for the next (the re-check's bigthread: the count's)
+      (set! (.-pend of) (.startIO s of true (make (slice byte) (min n readTurn)))))
+    (when (not (.awaitIO s (.-pend of) true))
+      (return (- ERestartSys))))
+  (.fillTo s a n (fn ^int64 [^{:tag (slice byte)} b] (.doRead s of b)) (not (.mayBlock of))))
+
+(go/method getrusage "getrusage is getrusage(2): who RUSAGE_SELF (0) or RUSAGE_THREAD (1) the host process's usage, as the program is
+the process (a thread's own usage not kept apart), RUSAGE_CHILDREN (-1) the host's children's (the processes execve ran), else
+EINVAL; struct rusage's 144 bytes put at a (its times, ru_maxrss in KiB, the counts). It was ENOSYS; the c-left-rows re-check's
+row bounds a read's peak memory by its ru_maxrss.
+" ^int64 [^{:tag (* Sys)} s ^int32 who ^uint64 a]
+  (when (and (!= who 0) (!= who 1) (!= who -1))
+    (return (- eINVAL)))
+
+  (let [^int hw (conv int who)]
+    (when (== who 1)
+      (set! hw 0))
+
+    (let [(values vs err) (hostRusage hw)
+          b (make (slice byte) 144)]
+      (when (!= err nil)
+        (return (eno err)))
+
+      (range [i v vs]
+        (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) (conv uint64 v)))
+
+      (.Put (.-M s) a b)
+      (return 0))))
+
+(go/method putStat "putStat fills a struct stat of its own and puts it at buf (sysPutStat; across adjacent mappings too).\n" [^{:tag (* Sys)} s ^uint64 buf ^os/FileInfo fi]
+  (let [b (make (slice byte) 144)]
+    (sysPutStat b fi)
+    (.Put (.-M s) buf b)))
+
 ^{:go/end 703} (go/method vector "vector is readv (read) or writev over the struct iovec array at iov.\n" ^int64 [^{:tag (* Sys)} s ^bool read ^int fd ^uint64 iov ^uint64 cnt]
   (let [of (.getIO s fd)]
     (when (== of nil)
@@ -1094,14 +1195,20 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
     (when (> cnt 1024)
       (return (- eINVAL)))
 
+    (when (and read (.mayBlock of)) ; one read into all the iovecs (readOnce)
+      (return (.readOnce s of iov cnt)))
+
     (let [^int64 total (zero int64)]
       (for [i (conv uint64 0)] (< i cnt) (inc! i)
         (let [(values base n) (values (.Load64 (.-M s) (+ iov (* 16 i))) (clampCount (.Load64 (.-M s) (+ iov (* 16 i) 8))))
             ^{:line 685 :tag int64} r (zero int64)]
           (if read
-            (set! r (.doRead s of (.W (.-M s) base n)))
+            (set! r (.readInto s of base n))
 
-            (set! r (.doWrite s of (.R (.-M s) base n))))
+            (let [(values b ok) (.outOf s base n)]
+              (if ok
+                (set! r (.doWrite s of b))
+                (set! r (- eFAULT)))))
 
           (when (< r 0)
             (when (> total 0)
@@ -1115,6 +1222,50 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
 
 
       ^{:line 702} total)))
+
+
+(go/method readOnce "readOnce is readv of a description whose read may block (a pipe, a terminal, a socket, a device): one read into all
+the iovecs, as Linux's pipe_read fills the iterator from what the pipe holds and returns, never a second read that would wait for
+more (the re-check of round 3: a pipe whose bytes filled the first iovec exactly waited forever in the second's read). The read
+takes at most readTurn bytes, no more than the iovecs' writable bytes up to the first iovec that is short (Mem.Writable, looked at
+after the wait with several threads, as readInto), put across them in order (Mem.Put); EFAULT when the first holds none.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 iov ^uint64 cnt]
+  (let [m (.-M s)
+        ^uint64 want 0]
+    (for [i (conv uint64 0)] (< i cnt) (inc! i)
+      (set! want + (clampCount (.Load64 m (+ iov (* 16 i) 8)))))
+    (when (== want 0)
+      (return 0))
+
+    (when (.threaded s)
+      (when (== (.-pend of) nil)
+        (set! (.-pend of) (.startIO s of true (make (slice byte) (min want readTurn)))))
+      (when (not (.awaitIO s (.-pend of) true))
+        (return (- ERestartSys))))
+
+    (let [^uint64 room 0]
+      (for [i (conv uint64 0)] (< i cnt) (inc! i)
+        (let [n (clampCount (.Load64 m (+ iov (* 16 i) 8)))
+              k (.Writable m (.Load64 m (+ iov (* 16 i))) n)]
+          (set! room + k)
+          (when (or (< k n) (>= room readTurn))
+            (break))))
+
+      (when (== room 0)
+        (return (- eFAULT)))
+
+      (let [buf (make (slice byte) (min room readTurn))
+            r (.doRead s of buf)
+            ^uint64 done 0]
+        (when (<= r 0)
+          (return r))
+
+        (for [i (conv uint64 0)] (and (< i cnt) (< done (conv uint64 r))) (inc! i)
+          (let [t (min (clampCount (.Load64 m (+ iov (* 16 i) 8))) (- (conv uint64 r) done))]
+            (.Put m (.Load64 m (+ iov (* 16 i))) (subslice buf done (+ done t)))
+            (set! done + t)))
+
+        r))))
 
 
 ^{:go/end 748} (go/method open "open is openat with x86-64's flags as Linux 7.3 takes them (queue 309): O_PATH keeps O_DIRECTORY, O_NOFOLLOW and\nO_CLOEXEC alone and opens no host file; O_CREAT with O_DIRECTORY EINVAL; O_NOFOLLOW on a symlink ELOOP (O_DIRECTORY's ENOTDIR\nfirst, O_CREAT|O_EXCL's EEXIST, with O_PATH the link itself); O_DIRECTORY on what is not a directory ENOTDIR before the open; the\ndescription's flags without O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC and O_CLOEXEC, with O_LARGEFILE (F_GETFL's).\n" ^int64 [^{:tag (* Sys)} s ^int dirfd ^string p ^int flags ^uint32 mode]
@@ -1220,9 +1371,10 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
     ^{:go/breaks [4]} (let [cx (!= (bit-and flags oCloexec) 0)
         ^{:line 774} rfd (.alloc s (addr (lit sysFile :f r :flags syscall/O_RDONLY)) 0 cx)
         ^{:line 775} wfd (.alloc s (addr (lit sysFile :f w :flags syscall/O_WRONLY)) 0 cx)
-        ^{:line 776} b (.W (.-M s) ptr 8)]
+        ^{:line 776} b (make (slice byte) 8)]
       (.PutUint32 binary/LittleEndian b (conv uint32 rfd))
       (.PutUint32 binary/LittleEndian (subslice b 4) (conv uint32 wfd))
+      (.Put (.-M s) ptr b)
       0)))
 
 
@@ -1477,7 +1629,8 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
         (when (< a 0)
           (return a))
 
-        (when [(values _ err) (.ReadAt (.-f of) (.W (.-M s) (conv uint64 a) length) (conv int64 off))] (and (!= err nil) (!= err io/EOF))
+        ;; one slab: the mapping Mmap just made (W1)
+        (when [(values _ err) (.ReadAt (.-f of) (.W1 (.-M s) (conv uint64 a) length) (conv int64 off))] (and (!= err nil) (!= err io/EOF))
           (.Unmap (.-M s) (conv uint64 a) size)
           (return (eno err)))
 
@@ -1716,7 +1869,7 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
       (when (!= err nil)
         (return (eno err)))
 
-      (copy (.W (.-M s) buf (conv uint64 k)) (subslice tmp _ k))
+      (.Put (.-M s) buf (subslice tmp _ k))
       (conv int64 k))))
 
 
@@ -1730,9 +1883,10 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
     (return (- eINVAL)))
 
   (when (!= old 0)
-    (let [b (.W (.-M s) old 32)]
+    (let [b (make (slice byte) 32)]
       (range [i v (aget (.-actions s) sig)]
-        (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) v))))
+        (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) v))
+      (.Put (.-M s) old b)))
 
 
   (when (!= act 0)
@@ -1795,16 +1949,23 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
     0))
 
 
-(go/method SyncSignal "SyncSignal delivers the synchronous signal sig (a fault the machine raised) to the handler the\nprogram installed, as the kernel's force_sig does: not when the action is SIG_DFL or SIG_IGN\n(the fault then ends the run), nor when sig is blocked or its handler is already running (the\nkernel kills the process); a handler's panic (exit, longjmp) goes on unwinding from the fault.\n" [^{:tag (* Sys)} s ^int sig]
+(go/method SyncSignal "SyncSignal delivers the synchronous signal sig (a fault the machine raised) to the handler the\nprogram installed, as the kernel's force_sig does, and is whether the handler ran and returned: not when the action is SIG_DFL\nor SIG_IGN (the fault then ends the run), nor when sig is blocked or its handler is already running (the kernel kills the\nprocess); a handler's panic (exit, longjmp) goes on unwinding from the fault. SA_RESETHAND's action is SIG_DFL again before\nthe handler runs (the c-left-rows review's row 23: the rerun of the access then ends the run).\n" ^bool [^{:tag (* Sys)} s ^int sig]
   (when (or (< sig 1) (> sig 64) (== (.-Handler s) nil))
-    (return))
+    (return false))
   (let [h (aget (aget (.-actions s) sig) 0)
         bit (<< (conv uint64 1) (- sig 1))]
     (when (or (== h 0) (== h 1) (!= (bit-and (.-mask s) bit) 0))
-      (return))
+      (return false))
+    (when (!= (bit-and (aget (aget (.-actions s) sig) 1) saResetHand) 0)
+      (aset (aget (.-actions s) sig) 0 0)
+      (aset (aget (.-actions s) sig) 1 (bit-and-not (aget (aget (.-actions s) sig) 1) saResetHand)))
     (set! (.-mask s) bit-or bit)
     (defer ((fn [] (set! (.-mask s) bit-and-not bit))))
-    ((.-Handler s) sig h)))
+    ((.-Handler s) sig h)
+    true))
+
+(go/const "SA_RESETHAND (asm-generic/signal-defs.h): the action is SIG_DFL again once a signal is delivered to the handler.\n"
+  [^{:val 2147483648} saResetHand 0x80000000])
 
 ^{:go/end 1016} (go/func ignoredByDefault ^bool [^int sig] (or (== sig SIGCHLD) (== sig sigURG) (== sig sigWINCH)))
 
@@ -1844,9 +2005,9 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
     (when (== of nil)
       (return (- eBADF)))
 
-    (let [b (.W (.-M s) buf 144)]
+    (do
       (when (.-chr of)
-        (sysPutStat b nil)
+        (.putStat s buf nil)
         (return 0))
 
       ;; queue 309: an O_PATH descriptor's file by its path (a symlink's own, O_NOFOLLOW's)
@@ -1859,15 +2020,15 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
           (when (!= err nil)
             (return (eno err)))
 
-          (sysPutStat b fi)
+          (.putStat s buf fi)
           (return 0)))
 
       ^{:go/breaks [4]} (let [(values fi err) (.Stat (.-f of))]
         (when (!= err nil)
           (return (eno err)))
 
-        (sysPutStat b fi)
-        0))))
+        (.putStat s buf fi)
+        (return 0)))))
 
 
 ^{:go/end 1081} (go/method statPath ^int64 [^{:tag (* Sys)} s ^int dirfd ^string p ^uint64 buf ^bool follow]
@@ -1885,7 +2046,7 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
       (when (!= err nil)
         (return (eno err)))
 
-      (sysPutStat (.W (.-M s) buf 144) fi)
+      (.putStat s buf fi)
       0)))
 
 
@@ -1994,7 +2155,7 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
 
         (set! (.-loaded of) true)))
 
-    (let [b (.W (.-M s) buf count)
+    (let [b (make (slice byte) (min count (<< 1 20))) ; a buffer of its own, put (getdents never fills more than its entries)
         ^{:line 1189} off 0]
       (while (< (.-pos of) (len (.-ents of)))
         (let [e (aget (.-ents of) (.-pos of))
@@ -2017,6 +2178,7 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
       (when (and (== off 0) (< (.-pos of) (len (.-ents of))))
         (return (- eINVAL)))
 
+      (.Put (.-M s) buf (subslice b _ off))
       (conv int64 off))))
 
 

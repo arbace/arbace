@@ -17,7 +17,8 @@
 #   (7) the          a var called before its protocol is defined (the review of clj-build-1222, F1): no protocol's call, as in c2j's tree;
 #       analysis    after an edit that defines it again, or renames the protocol, the storeless tree
 #   (8) the closure an emitter source the plain reader refuses (F2): the store is not used and names it
-#   (9) the switch  a value that is no switch fails the run (F3); the list of the units known to be c2j's is in the builds' key (F4)
+#   (9) the switch  a value that is no switch fails the run (F3), and so does a path that takes no source, by name; the list of the
+#                   units known to be c2j's is in the builds' key (F4)
 # Not a gate step (by hand: test/c2j/core-units-test.bash); KEEP=1 keeps its directory.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -42,7 +43,7 @@ run() { # NAME PATH [env...]: c2j over nss, found on PATH first, into $W/NAME/ao
   mkdir -p "$W/$n"
   stamp=$(TMPDIR=$W/$n arbace_code_stamp "$p:$root" "$root/go/arbace/jrt") || return 1
   printf '(doseq [n (quote [%s])] (require n))\n(require (quote arbace.c2j.main))
-(when-let [f (System/getenv "UNITS_TEST_EDIT")] (require (quote arbace.kernel.cljemit)) (spit f (str (slurp f) "\\n;; edited\\n")))\n(let [r (arbace.c2j.main/run "%s" (quote [%s]))]
+(when-let [f (System/getenv "UNITS_TEST_EDIT")] (require (quote arbace.kernel.cljemit)) (spit f (str (slurp f) "\\n;; edited\\n")))\n(let [r (arbace.c2j.main/run "%s" (when-not (System/getenv "UNITS_TEST_WHOLE") (quote [%s])))]
   (println "core-units-test:" (count (:compiled r)) "compiled," (pr-str (:failed r))) (shutdown-agents) (System/exit (if (seq (:failed r)) 1 0)))\n' \
     "$nss" "$W/$n/aot" "$(printf '"%s" ' $srcs)" > "$W/$n/run.ae"
   (cd "$root" && env GOGC=200 ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 ARBACE_PATH="$p:$root" ARBACE_AOT_ROOT="$root" \
@@ -133,6 +134,16 @@ for v in true 2 arbace.fwd ,; do
   run switch "$W/fwd1" ARBACE_C2J_CORE="$v" && { bad "(9) ARBACE_C2J_CORE=$v passed"; continue; }
   grep -qF "ARBACE_C2J_CORE: neither 0, 1 nor sources' paths: $v" "$W/switch/log" && ok "(9) ARBACE_C2J_CORE=$v is refused" || bad "(9) ARBACE_C2J_CORE=$v: $(tail -1 "$W/switch/log" | cut -c1-200)"
 done
+# (leftovers-1222 row 39: a path that takes no source fails by name; in a run over listed sources, one that names a source of
+# another of the build's runs does not)
+takes() { grep -qF "ARBACE_C2J_CORE: takes no source: $1" "$W/switch/log"; }
+for v in arbace/nosuch.ae arbace/nosuch/; do
+  run switch "$W/fwd1" ARBACE_C2J_CORE="arbace/fwd.ae,$v" && { bad "(9) a path of nothing, $v, passed: $(grep 'aot: the core:' "$W/switch/log" | head -1)"; continue; }
+  takes "$v" && ok "(9) a path of nothing, $v, fails by name" || bad "(9) $v: $(tail -1 "$W/switch/log" | cut -c1-200)"
+done
+run switch "$W/fwd1" ARBACE_C2J_CORE=arbace/fwd.ae,arbace/kernel/c2r.ae && ok "(9) over listed sources, a source of another run passes" || bad "(9) arbace/kernel/c2r.ae beside arbace/fwd.ae failed: $(tail -1 "$W/switch/log" | cut -c1-200)"
+run switch "$W/fwd1" ARBACE_C2J_CORE=arbace/kernel/c2r.ae UNITS_TEST_WHOLE=1 && bad "(9) a run over everything took no source of arbace/kernel/c2r.ae and passed" \
+  || { takes arbace/kernel/c2r.ae && ok "(9) a run over everything: a path that takes none of its sources fails by name" || bad "(9) whole: $(tail -1 "$W/switch/log" | cut -c1-200)"; }
 key() { (. "$root/bin/lib/version.bash"; unset ARBACE_C2J_CORE ARBACE_C2J_CORE_KNOWN; [ $# = 0 ] || export "$@"; arbace_core_key "$root" | sha256sum); }
 [ "$(key)" = "$(sha256sum < /dev/null)" ] && [ "$(key ARBACE_C2J_CORE=1)" = "$(key ARBACE_C2J_CORE=1 ARBACE_C2J_CORE_KNOWN="$root/test/core/c2j-core.edn")" ] \
   && [ "$(key ARBACE_C2J_CORE=1)" != "$(key ARBACE_C2J_CORE=1 ARBACE_C2J_CORE_KNOWN="$W/known.edn")" ] && [ "$(key ARBACE_C2J_CORE=1)" != "$(key ARBACE_C2J_CORE=1 ARBACE_C2J_CORE_KNOWN="$W/none.edn")" ] \
