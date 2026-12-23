@@ -17357,7 +17357,9 @@ A dump is read (Clojure's reader), lowered, printed, and the text judged:
 A dump that is not judged is **refused** and counted by class: `effects` (§23.2), `loc` (a node carrying a location map,
 `--loc`'s dumps), `shape` (a node the table does not know), `lower` (any other refusal of the lowering), `not-read`,
 `not-typed` (the typer's error form), and in the driver `no-dump` (the typer gives no Lambda: an error, no `.ml` source, a
-unit it needs). A refusal is no failure; a failure is any step above.
+unit it needs). A refusal is no failure; a failure is any step above. The driver (bin/lib/core/judged.bash, for Haskell §27.3, Python
+§26 and Go §25 too) fails the run on what is no refusal by name: a row `lower` or `not-read`, a typer stopped by its time limit or by
+an exception not its own type error (`crash`), a listed unit with no row, and a run with no unit equal.
 
 **The sample and the controls** (`bin/core-kernel ocaml-sample`): test/core/kernel/ocaml_sample.ml (variants, floats, curried
 and partial applications, letrec, string and variant matches, a static catch, exceptions, refs, for and while, Int64, Int32 and

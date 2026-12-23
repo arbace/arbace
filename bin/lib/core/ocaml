@@ -13,8 +13,10 @@
 # without it a run is judged against the record when it exists (no recorded pass may fail).
 # The typer: GOMAXPROCS 2, GOMEMLIMIT 1500MiB, 240 s a program (OI_TYPER_TIMEOUT), one at a time; the judge GOMEMLIMIT 2GiB.
 
+. "$root/bin/lib/core/judged.bash"
+
 run_ocaml() {
-  local which=both step=1 record= w oi top tests exe n=0 id kind flags incs args env base u d
+  local which=both step=1 record= w oi top tests exe n=0 id kind flags incs args env base u d st
   while [ $# -gt 0 ]; do
     case $1 in
       --stdlib) which=stdlib; shift ;;
@@ -45,12 +47,12 @@ run_ocaml() {
       base=$(basename "$id"); u=$(echo "${base:0:1}" | tr a-z A-Z)${base:1}; d=$w/src/$id
       mkdir -p "$d"; cp "$tests/$id.ml" "$d/" 2>/dev/null || { printf 'testsuite/%s\tno-dump\tno source\n' "$id" >> "$w/nodump.tsv"; continue; }
       n=$((n + 1))
-      if (cd "$d" && ARBACE_PATH=$root GOMEMLIMIT=1500MiB GOMAXPROCS=2 timeout "${OI_TYPER_TIMEOUT:-240}" \
-            "$exe" -m arbace.repr.ocaml.typer lambda --simplify --stdlib "$oi/stdlib-native-build" --file "$base.ml" "$base.ml" > "$u.ae" 2> typer.err) &&
-         [ -s "$d/$u.ae" ] && ! grep -q '^(ocaml/error' "$d/$u.ae"; then
+      st=0; (cd "$d" && ARBACE_PATH=$root GOMEMLIMIT=1500MiB GOMAXPROCS=2 timeout "${OI_TYPER_TIMEOUT:-240}" \
+            "$exe" -m arbace.repr.ocaml.typer lambda --simplify --stdlib "$oi/stdlib-native-build" --file "$base.ml" "$base.ml" > "$u.ae" 2> typer.err) || st=$?
+      if [ $st = 0 ] && [ -s "$d/$u.ae" ] && ! grep -q '^(ocaml/error' "$d/$u.ae"; then
         printf 'testsuite/%s\t%s\n' "$id" "$d/$u.ae" >> "$w/list.tsv"
       else
-        printf 'testsuite/%s\tno-dump\t%s\n' "$id" "$(head -c 200 "$d/$u.ae" "$d/typer.err" 2>/dev/null | grep -v '^==>' | tr '\t\n' '  ' | head -c 160)" >> "$w/nodump.tsv"
+        printf 'testsuite/%s\t%s\t%s\n' "$id" "$(typer_verdict $st "$d/$u.ae" "$d/typer.err")" "status $st: $(head -c 200 "$d/$u.ae" "$d/typer.err" 2>/dev/null | grep -v '^==>' | tr '\t\n' '  ' | head -c 160)" >> "$w/nodump.tsv"
       fi
     done < "$w/programs.tsv"
     echo "core.ocaml: $n programs typed, $(wc -l < "$w/nodump.tsv") with no dump"
@@ -60,6 +62,7 @@ run_ocaml() {
   grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' "$w/stderr.log" >&2
   [ -s "$w/rows.tsv" ] || return 1
   awk -F'\t' '{ print $1 "\trefused\t" $2 "\t0\t" $3 }' "$w/nodump.tsv" >> "$w/rows.tsv"
+  cat "$w/list.tsv" "$w/nodump.tsv" > "$w/listed.tsv"
   [ -s "$w/nodump.tsv" ] && echo "   refused no-dump: $(wc -l < "$w/nodump.tsv") (the typer gave no Lambda: no unit exists)"
   if [ -n "$record" ]; then
     { echo ';; CR11'"'"'s OCaml round trip (doc/core/SPEC.md §23; bin/core-kernel ocaml --record): the stdlib'"'"'s units, lib/testing and the'
@@ -73,5 +76,8 @@ run_ocaml() {
   elif [ -f "$rec" ]; then
     awk -F'\t' -v q="'" 'NR == FNR { if ($0 ~ /^  "/) { gsub(/[ "]/, ""); bad[$0] = 1 } next } $2 == "fail" && !($1 in bad) { print "   FAIL (not among the record" q "s failures) " $1; e = 1 } END { exit e }' "$rec" "$w/rows.tsv" || rc=1
   fi
+  # what the judge's status does not say: a unit with no row, a crash of the lowering in a refusal's place, none passed
+  local whole=; [ -f "$rec" ] && [ "$which$step" = both1 ] && whole=1
+  round_trip_whole ocaml "$w/rows.tsv" "$w/listed.tsv" ${whole:+"$rec"} || rc=1
   return $rc
 }
