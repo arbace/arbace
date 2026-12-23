@@ -41,8 +41,10 @@
 // code is the same; only the source tells which was meant. In random programs full of conversions one sign hit in 46
 // was a wrong answer. The other two have such twins in narrow variables kept in memory (a field of a variable, say, of
 // which only the variable's address is computed): rare in optimized code, common with -N, for which the scan is not
-// meant. So a hit is to be read, not trusted, and the scan is no proof that a program is right. A spill slot that
-// begins where a variable ends whose end address is computed passes for a variable: a shuffle there is missed. It does
+// meant. So a hit is to be read, not trusted, and the scan is no proof that a program is right. A spill slot passes for
+// a variable, and a shuffle there is missed, when it begins where a variable ends whose end address is computed, and when
+// a local of size zero has its offset (gc pads such a local only after one that holds pointers) and its address is
+// computed. The summary counts the shuffles passed as variables, and -v lists them, so that they can be read. It does
 // not follow an indirect call or a jump table; how many demands ended there, or in a result whose function no direct
 // call names, is in the summary (unfollowed).
 //
@@ -334,10 +336,11 @@ type scan struct {
 	mu      sync.Mutex
 	params  map[key]string
 	stats   stats
+	vars    []hit // the shuffles passed as variables
 	pending []pendret
 }
 
-type stats struct{ funcs, reloads, demanded, unfollowed, undecoded int }
+type stats struct{ funcs, reloads, demanded, unfollowed, passed, undecoded int }
 
 // a pendret is a reload whose wrong bits a function returns: the callers tell
 type pendret struct {
@@ -652,8 +655,8 @@ func (s *scan) function(i int) []hit {
 	if f == nil {
 		return nil
 	}
-	var out []hit
-	var nr, nd, nu int
+	var out, vars []hit
+	var nr, nd, nu, np int
 	for j := 0; j < f.len(); j++ {
 		reg, sl, signed, ok := f.reload(j)
 		if !ok {
@@ -674,15 +677,27 @@ func (s *scan) function(i int) []hit {
 			continue
 		}
 		nd++
+		counted := false
 	stores:
 		for _, k := range f.stores(j, sl) {
 			sreg, _, _ := f.store(k)
-			shuf := f.shuffled(k, j, sreg) && !f.variable(sl)
+			shuf := f.shuffled(k, j, sreg)
+			vari := shuf && f.variable(sl)
+			shuf = shuf && !vari
 			for _, st := range f.defs(k, sreg) {
 				sext := st.sx <= w && !signed && st.zx > w && !st.konst
 				lost := !signed && st.zx > w || signed && st.sx > w && st.zx >= w
 				if !lost {
 					continue
+				}
+				if vari && !counted { // a shuffle but for the address: counted, and listed by -v
+					counted = true
+					np++
+					use := r.use
+					if use == "" {
+						use = "returned"
+					}
+					vars = append(vars, hit{name: s.e.name(i), fi: i, shape: "variable", use: use, store: f.pc(k), reload: f.pc(j), width: w})
 				}
 				shape := "split"
 				if shuf {
@@ -723,6 +738,8 @@ func (s *scan) function(i int) []hit {
 	s.stats.reloads += nr
 	s.stats.demanded += nd
 	s.stats.unfollowed += nu
+	s.stats.passed += np
+	s.vars = append(s.vars, vars...)
 	s.mu.Unlock()
 	return out
 }
@@ -850,8 +867,25 @@ func callsOne(e *exe, i int, by map[uint64][]pendret) bool {
 	return false
 }
 
+func order(hits []hit) {
+	sort.Slice(hits, func(a, b int) bool {
+		x, y := hits[a], hits[b]
+		if x.name != y.name {
+			return x.name < y.name
+		}
+		if x.reload != y.reload {
+			return x.reload < y.reload
+		}
+		return x.use < y.use
+	})
+}
+
+func (h hit) print() {
+	fmt.Printf("%s\t%s\tstored %#x, reloaded %#x, %d bits\t%s\n", h.shape, h.name, h.store, h.reload, h.width, h.use)
+}
+
 func main() {
-	verbose := flag.Bool("v", false, "print every hit, not one a function")
+	verbose := flag.Bool("v", false, "print every hit, not one a function, and the shuffles passed as variables")
 	flag.Parse()
 	if flag.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: narrowspill [-v] EXE")
@@ -865,30 +899,27 @@ func main() {
 	s := &scan{e: e, params: map[key]string{}}
 	hits := s.each(s.function)
 	hits = append(hits, s.returned()...)
-	sort.Slice(hits, func(a, b int) bool {
-		x, y := hits[a], hits[b]
-		if x.name != y.name {
-			return x.name < y.name
-		}
-		if x.reload != y.reload {
-			return x.reload < y.reload
-		}
-		return x.use < y.use
-	})
+	order(hits)
+	order(s.vars)
 	names, reloads := map[string]bool{}, map[uint64]bool{}
 	for _, h := range hits {
 		if *verbose && !reloads[h.reload] || !names[h.name] {
-			fmt.Printf("%s\t%s\tstored %#x, reloaded %#x, %d bits\t%s\n", h.shape, h.name, h.store, h.reload, h.width, h.use)
+			h.print()
 		}
 		names[h.name], reloads[h.reload] = true, true
+	}
+	if *verbose {
+		for _, h := range s.vars { // no hits
+			h.print()
+		}
 	}
 	st := s.stats
 	verdict := "ok"
 	if len(hits) > 0 {
 		verdict = "FAIL"
 	}
-	fmt.Printf("narrowspill: %s, %s: %d hits in %d functions (%d functions, %d reloads judged, %d read wide, %d unfollowed, %d functions with undecoded bytes)\n",
-		verdict, e.arch, len(reloads), len(names), st.funcs, st.reloads, st.demanded, st.unfollowed, st.undecoded)
+	fmt.Printf("narrowspill: %s, %s: %d hits in %d functions (%d functions, %d reloads judged, %d read wide, %d unfollowed, %d shuffles passed as variables, %d functions with undecoded bytes)\n",
+		verdict, e.arch, len(reloads), len(names), st.funcs, st.reloads, st.demanded, st.unfollowed, st.passed, st.undecoded)
 	if st.reloads == 0 {
 		fmt.Fprintln(os.Stderr, "narrowspill: no reload judged: nothing was scanned")
 		os.Exit(2)
