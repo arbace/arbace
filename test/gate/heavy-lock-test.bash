@@ -414,10 +414,10 @@ fi
 # 17
 for held in "" 1; do
   mkdir -p "$T/env"
-  r=$(root=/of/the/caller lock=l all=a q='two  words' EMPTY= ARBACE_HEAVY_LOCK=$T/env/l HEAVY_MEM_GIB=1 HEAVY_LOCK_MEMAVAIL_KIB=$((60 * G)) HEAVY_LOCK_CGROUP=0 \
-        ${held:+env ARBACE_HEAVY_HELD=1} "$HL" bash -c 'echo "$root|$lock|$all|$q|${EMPTY-unset}|$ARBACE_HEAVY_HELD|${ARBACE_HEAVY_SLOT:-none}|${slots-unset}"')
-  w="/of/the/caller|l|a|two  words||1|$([ -n "$held" ] && echo none || echo 1)|unset"
-  [ "$r" = "$w" ] && ok "17: the command has the caller's own root, lock, all and q${held:+ (the lock held already)}" || bad "17: ${held:+held }the command's environment: $r, not $w"
+  r=$(root=/of/the/caller lock=l all=a q='two  words' fd=9 EMPTY= ARBACE_HEAVY_LOCK=$T/env/l HEAVY_MEM_GIB=1 HEAVY_LOCK_MEMAVAIL_KIB=$((60 * G)) HEAVY_LOCK_CGROUP=0 \
+        ${held:+env ARBACE_HEAVY_HELD=1} "$HL" bash -c 'echo "$root|$lock|$all|$q|${fd-unset}|${EMPTY-unset}|$ARBACE_HEAVY_HELD|${ARBACE_HEAVY_SLOT:-none}|${slots-unset}"')
+  w="/of/the/caller|l|a|two  words|9||1|$([ -n "$held" ] && echo none || echo 1)|unset"
+  [ "$r" = "$w" ] && ok "17: the command has the caller's own root, lock, all, q and fd${held:+ (the lock held already)}" || bad "17: ${held:+held }the command's environment: $r, not $w"
 done
 
 [ "$fail" = 0 ] && echo "heavy-lock-test: passed" || echo "heavy-lock-test: FAILED"
