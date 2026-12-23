@@ -29942,13 +29942,17 @@ bytes (`(atomic u64 b)`, `(atomic u128 b)`), stores Rt:Rt+1 when equal, and puts
 - **`norm` at 128 bits, wherever `run` took it** (the coordinator's question after the finding): `norm` gave a 64-bit number at every
   width, so at 128 it kept the lower half. `norm` now keeps 128 bits whole, not negative, as a u128 cell holds them (and `exact` gives an
   i128 its sign), which cures each place `run` took it at 128: `cas`'s compared value (the rows above; the fix's first form, a test
-  beside `cas`, is gone), a store into `:mem`'s whole words, an atomic `max` or `min` (`extreme`), and the corners `:zero` and
-  `:least`. An `rmw` of 128 bits folded by `fold`, which has no 128 bits, and stored nothing (an exception); it is `wide-fold`'s now.
-  No row reaches the last four (the judges' states are `:bytes`; arm64's LSE128 has no row, this processor no FEAT_LSE128), so they
+  beside `cas`, is gone), a store into `:mem`'s whole words and an atomic `max` or `min` (`extreme`).
+  An `rmw` of 128 bits folded by `fold`, which has no 128 bits, and stored nothing (an exception); it is `wide-fold`'s now.
+  No row reaches the last three (the judges' states are `:bytes`; arm64's LSE128 has no row, this processor no FEAT_LSE128), so they
   fail first by a probe of `run` alone, on `:mem` with 2^64 + 2 at 16: before, a u128 store of (join 1 2) left 2, an `rmw add` of 1 threw,
   `xchg` of (join 3 4) left 4, `max` with 1 left 2, a `cas` equal stored the lower half of (join 5 6); now 2^64 + 2, 2^64 + 3,
   3·2^64 + 4, 2^64 + 2 and 5·2^64 + 6. The expressions of 128 bits were right already: `wide-fold` keeps 128 bits, and refuses by name
   what it has not (a comparison, a conversion), so no row of 128 bits was silently wrong but `cas`.
+  The corners `:zero` and `:least` take `norm` too, but neither is placed at 128 bits: `:zero` is clz's and ctz's, which `wide-fold`
+  refuses, and `:least` is neg's at 64 bits or fewer. `:least`'s reference value was `(bit-shift-left 1 (dec w))`, whose shift a long
+  masks to 63, so at 128 it would have been 2^128 - 2^63 and not 2^127 (the review of 5c5f0c2c50); it is a BigInteger's shift now,
+  the same number at every width up to 64.
 - **Controls**: `casp-halves` (the old pair into Rs and Rs+1 swapped; CASPX and CASPALW: 141 of 144 states differ) and `casp-low` (the
   pair compared by its lower half alone; CASPALX and CASPW: 43 of 144, in memory).
 
