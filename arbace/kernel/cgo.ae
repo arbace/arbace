@@ -290,7 +290,9 @@
                            (machine! "a float constant out of an integer's range")))
                        (lit-val (wrap-int c g) g))
           (= g 'float64) (lit-val (double (if (float-g? from) c (if (instance? Long c) (double (long c)) (.doubleValue (biginteger c))))) g)
-          (= g 'float32) (lit-val (f32 (if (float-g? from) (double c) (if (instance? Long c) (double (long c)) (.doubleValue (biginteger c))))) g)
+          (= g 'float32) (lit-val (cond (float-g? from) (f32 (double c)) ; an integer rounded once, never through a double (CGO_FAULT f32-twice)
+                                         (fault? "f32-twice") (f32 (.doubleValue (biginteger c)))
+                                         :else (double (.floatValue (biginteger c)))) g)
           :else (machine! "a conversion to " g)))
       (and (int-g? g) (float-g? from))
       (assoc v :e (list 'conv g (list 'ci/F2IConv (ci-names g) (if (= from 'float64) (:e v) (list 'conv 'float64 (:e v))))) :g g :fmul nil)
@@ -795,8 +797,8 @@
       (and (contains? a :c) (contains? b :c) (not shift?) (not div?) (not (float-g? g)))
       (lit-val (wrap-int (fold-int h (:c a) (:c b)) g) g)
       ;; C's integer division truncates as Go's; by zero, or MIN by -1, left to ci's helper
-      (and (contains? a :c) (contains? b :c) div? (int-g? g) (not (zero? (long (:c b))))
-           (not (and (= -1 (long (:c b))) (not (unsigned-g? g)))))
+      (and (contains? a :c) (contains? b :c) div? (int-g? g) (not (zero? (:c b))) ; (a uint64 constant may be past a long's)
+           (not (and (= -1 (:c b)) (not (unsigned-g? g)))))
       (let [x (biginteger (:c a)) y (biginteger (:c b))]
         (lit-val (wrap-int (if (= h '/) (.divide x y) (.remainder x y)) g) g))
       (and (contains? a :c) (contains? b :c) (float-g? g) ('#{+ - * /} h))
@@ -808,13 +810,13 @@
             w (long (or (widths g) 64))
             e (cond
                 shift? (let [mask (if (<= w 32) 31 63)
-                             n (if (and (contains? b :c) (<= 0 (long (:c b)) (dec w)))
+                             n (if (and (contains? b :c) (<= 0 (:c b) (dec w)))
                                  (:c b)
                                  (list 'bit-and (list 'conv 'uint y) mask))
                              x (if (go-const? a) (list 'conv g x) x)]
                          (list h x n))
                 (and div? (int-g? g))
-                (if (and (contains? b :c) (not (zero? (long (:c b)))) (or (unsigned-g? g) (not= -1 (long (:c b)))))
+                (if (and (contains? b :c) (not (zero? (:c b))) (or (unsigned-g? g) (not= -1 (:c b))))
                   (list (if (= h '/) '/ '%) x y)
                   (let [x64 (if (go-const? a) (wrap-int (:c a) 'int64) (list 'conv 'int64 x))
                         y64 (if (go-const? b) (wrap-int (:c b) 'int64) (list 'conv 'int64 y))]
