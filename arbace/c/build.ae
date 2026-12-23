@@ -3544,12 +3544,12 @@
         :else (let [r (res-of x)] (if (integer? (:v r)) (long (:v r)) (refuse :checker "a designator that is not constant")))))
 
 (defn- elem-store
-  "The stores of a scalar or aggregate value x (a form) into the object of type t at a."
-  [t a x mm]
+  "The stores of a scalar or aggregate value x (a form), or of its value `val` already built, into the object of type t at a."
+  [t a x mm & [val]]
   (let [pl (if (:bits mm)
              (member-place {:mode :mem :a a} mm t)
              {:mode :mem :a a :t (if (contains? (or (:q t) #{}) :atomic) (unq t) t)})] ; an initialization is no atomic access
-    [(effect (place-store pl (let [v (ex x) v (if (and (= :array (:k (unq (:t v)))) (not= :array (:k (unq t)))) (assoc v :k :i :t (chk/decay (unq (:t v)))) v)]
+    [(effect (place-store pl (let [v (or val (ex x)) v (if (and (= :array (:k (unq (:t v)))) (not= :array (:k (unq t)))) (assoc v :k :i :t (chk/decay (unq (:t v)))) v)]
                                ;; 814's second review, L2: a bit-field's static initializer saturated to its width
                                (binding [*fix-bits* (:bits mm)] (conv v (:t pl))))))]))
 
@@ -3571,10 +3571,38 @@
     (cond-> [(list 'ei (list 'copy a (list 'g (string-static bs esize)) (alength bs)))]
       (pos? rest-n) (conj (list 'ei (list 'zero (addr+ a (alength bs)) rest-n))))))
 
+(declare ident-entry)
+
+(defn- init-const?
+  "Whether an initializer's value x is constant as gcc's TREE_CONSTANT tells it: a value the checker folded, a string, the address
+  of an object of static storage or of a function, a braced list of such."
+  [x]
+  (letfn [(static? [f] (cond (symbol? f) (let [e (ident-entry f)] (or (= :fn (:kind e)) (and (= :obj (:kind e)) (or (#{:x :i} (:linkage e)) (:static (:m e))))))
+                             (string-form? f) true
+                             (seq? f) (let [h (first f)]
+                                        (cond (and (symbol? h) (str/starts-with? (name h) ".-")) (static? (second f))
+                                              (= 'aget h) (and (= :array (:k (unq (:t (res-of (second f)))))) (static? (second f)) (init-const? (nth f 2)))
+                                              :else false))
+                             :else false))]
+    (cond
+      (or (number? x) (char? x) (string? x) (string-form? x)) true
+      (keyword? x) true
+      (and (seq? x) (= 'init (first x))) (every? init-const? (rest x))
+      (and (seq? x) (= 'at (first x))) true
+      (some? (:v (ex-res x))) true
+      (symbol? x) (boolean (and (#{:array :fn} (:k (unq (:t (res-of x))))) (static? x)))
+      (seq? x) (case (first x)
+                 addr (boolean (static? (second x)))
+                 conv (init-const? (second (rest x)))
+                 (+ -) (every? init-const? (rest x))
+                 (boolean (and (= :array (:k (unq (:t (res-of x))))) (static? x))))
+      :else false)))
+
 (defn build-init-stores
   "The effects that initialize the object of type t at the address node a from the initializer form
   init; zero: the object zeroed first (an automatic one; static storage is zero already). The stores are the events of the
-  checker's initializer walker (arbace.c.check's init-walk, queue 830), the walk that counts an unsized array's elements."
+  checker's initializer walker (arbace.c.check's init-walk, queue 830), the walk that counts an unsized array's elements.
+  A range designator's value is evaluated once (c-left-3-1223): its events that share a value's form keep it in the frame."
   [t a init zero]
   (let [t0 t
         t (unq t)
@@ -3585,17 +3613,37 @@
         [evs rst] (with-types
                     (chk/init-walk t init {:vtype (fn [x] (:t (res-of x)))
                                            :ival int-of
+                                           :const init-const?
                                            :refuse (fn [& msg] (apply refuse :builder msg))}))
         ;; an unsized array's elements past the checker's count refused, never written (queue 826's review): the count reads
         ;; a value's type from its form (chk/probe-type), the builder from its check, and an expression the form does not
         ;; type is counted whole
         _ (when (and (:c/counted (meta t0)) (seq rst)) (refuse :builder "initializer element past the counted size"))
-        stores (vec (mapcat (fn [[k off x y m]]
-                              (let [at (addr+ a off)]
+        ;; the values of ranges more than one event takes, by token and form: a place of the frame each
+        once-key (fn [e] (when-let [tk (and (not *static-init*) (#{:store :bits :copy} (first e)) (:range (meta e)))]
+                           [tk (System/identityHashCode (nth e 3))]))
+        shared (set (for [[k n] (frequencies (keep once-key evs)) :when (> (long n) 1)] k))
+        saved (HashMap.)
+        ;; [the stores that evaluate the event e's value into its place (its first event's alone), the place], or nil
+        once! (fn [e]
+                (when-let [k (shared (once-key e))]
+                  (let [y (nth e 3)]
+                    (if-let [pl (.get saved k)]
+                      [[] pl]
+                      (when-not (init-const? y)
+                        (let [yt (chk/decay (unq (:t (res-of y))))
+                              pl {:mode :mem :a (list 'fp (frame-alloc! (size-of yt) (align-of yt))) :t yt}]
+                          (.put saved k pl)
+                          [(if (= :copy (first e))
+                             [(list 'ei (list 'copy (:a pl) (:n (ex-as y :i)) (size-of yt)))]
+                             (elem-store yt (:a pl) y nil))
+                           pl]))))))
+        stores (vec (mapcat (fn [[k off x y m :as e]]
+                              (let [at (addr+ a off)
+                                    [before pl] (once! e)]
                                 (case k
-                                  :store (elem-store x at y nil)
-                                  :bits (elem-store x at y m)
-                                  :copy [(list 'ei (list 'copy at (:n (ex-as y :i)) (size-of x)))]
+                                  (:store :bits) (into (vec before) (elem-store x at y m (when pl (place-load pl))))
+                                  :copy (conj (vec before) (list 'ei (list 'copy at (if pl (:a pl) (:n (ex-as y :i))) (size-of x))))
                                   :string (string-stores x at y)
                                   :zero [(list 'ei (list 'zero at x))]
                                   :embed (refuse :embed "#embed in an initializer (CS75)"))))
