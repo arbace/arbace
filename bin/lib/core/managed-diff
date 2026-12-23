@@ -12,7 +12,6 @@
 #        bin/core-kernel managed-diff check [--mutants] [LANG...]
 #          the judge's own test, then the committed programs (test/core/diff/managed/LANG.EXT) over every road against their recorded
 #          output (LANG.out); --mutants: each language's compiler faults (mutants.txt) found, too, a build each
-# MANAGED_DIFF_PATH: a directory whose OCaml typer goes before the checkout's (a cure or a mutant tried).
 # Writes .tmp/core-managed-diff/LANG (MANAGED_DIFF_WORK another place, for a run beside another): src/ID.EXT, out/ROAD/ID.{out,err,st}, rows.tsv (ROAD SEED VERDICT DETAIL). 1 on a difference, a fault (a road that
 # did not run to its end), a program some road never judged, or a road that judged none.
 #        bin/core-kernel managed-diff host [LANG...]
@@ -105,7 +104,7 @@ prep_ocaml() {
 }
 ocaml_type() {
   mkdir -p "$w/core/$1"; cp "$w/src/$1.ml" "$w/core/$1/"
-  (cd "$w/core/$1" && ARBACE_PATH=${MANAGED_DIFF_PATH:+$MANAGED_DIFF_PATH:}$root GOMEMLIMIT=1500MiB GOMAXPROCS=3 "$(arbace_host_exe)" -m arbace.repr.ocaml.typer lambda --simplify --stdlib "$oi/stdlib-native-build" --file "$1.ml" "$1.ml" \
+  (cd "$w/core/$1" && ARBACE_PATH=$root GOMEMLIMIT=1500MiB GOMAXPROCS=3 "$(arbace_host_exe)" -m arbace.repr.ocaml.typer lambda --simplify --stdlib "$oi/stdlib-native-build" --file "$1.ml" "$1.ml" \
     > "${1^}.ae" 2> typer.err) && [ -s "$w/core/$1/${1^}.ae" ] && ! grep -q '^(ocaml/error' "$w/core/$1/${1^}.ae" ||
     { fault own "$1" "not typed: $(cat "$w/core/$1/typer.err" "$w/core/$1/${1^}.ae" | grep -v '^$' | head -3 | cut -c1-200)"; rm -f "$w/core/$1/${1^}.ae"; }
 }
@@ -246,7 +245,7 @@ haskell_compiled() {
 run_haskell() {
   local i fs=()
   while read -r i; do fs+=("$w/src/$i.hs@$i"); rm -rf "$w/core/$i"; done < "$1"
-  (export GOMEMLIMIT=2500MiB; tool arbace.repr.haskell.front build --ifaces "$hsif" --libs "$HS_LIBS" -o "$w/front" "${fs[@]}") > "$w/front.log"
+  (export GOMEMLIMIT=2500MiB; tool arbace.repr.haskell.front build --flags -XGHC2021 --ifaces "$hsif" --libs "$HS_LIBS" -o "$w/front" "${fs[@]}") > "$w/front.log"
   while read -r i; do
     if [ -s "$w/front/stg/$i/Main.stg.ae" ]; then mkdir -p "$w/core/$i"; mv "$w/front/stg/$i" "$w/core/$i/stg"
     else fault own "$i" "no STG: $(grep -m1 "^$i " "$w/front.log")"; fi
@@ -354,7 +353,7 @@ parts=(first more literals)
 part_args() { case $1 in first) echo "1-200" ;; more) echo "--more 1-100" ;; literals) echo "--literals" ;; esac; }
 # host_programs PART PREFIX: the part's programs, 50 a file, PREFIX_NNN.EXT with PREFIX_NNN.seeds: made by pyi compiled (no host's python3)
 host_programs() {
-  if [ -n "${MANAGED_DIFF_PYTHON:-}" ]; then "$MANAGED_DIFF_PYTHON" -I "$gen" --lang "$lang" $(part_args "$1") --split 50 "$2" || die "the generator failed"
+  if [ -n "${MANAGED_DIFF_PYTHON:-}" ]; then "$MANAGED_DIFF_PYTHON" -I -B "$gen" --lang "$lang" $(part_args "$1") --split 50 "$2" || die "the generator failed"
   else (
     main=$root; case $root in */.tmp/worktrees/*) main=${root%%/.tmp/worktrees/*} ;; esac
     . "$root/bin/lib/core/python-run"; o=$w/gen; mkdir -p "$o"; py_env > "$o/log" 2>&1 || die "python-build" "$o/log"
@@ -365,9 +364,10 @@ host_programs() {
   local f; for f in "$2"_*."$e"; do seeds_of "$f" > "${f%.*}.seeds"; done
 }
 host_hash() { cat "$w"/src/"$1"_*."$e" | sha256sum | cut -c1-64; }
-# host_split ID FILE: the lines of FILE that are ID's programs'
+# host_split ID FILE: the lines of FILE that are ID's programs', a line with no seed (a text prints a newline) with the program before it
 host_split() {
-  awk -v seeds="$(cat "$w/src/$1.seeds")" 'BEGIN { k = split(seeds, s, " "); for (i = 1; i <= k; i++) want[s[i]] = 1 } { q = $1; sub(/^\(/, "", q) } q in want' "$2" > "$w/host/$1.out"
+  awk -v seeds="$(cat "$w/src/$1.seeds")" 'BEGIN { k = split(seeds, s, " "); for (i = 1; i <= k; i++) want[s[i]] = 1 }
+    { q = $1; sub(/^\(/, "", q); if (q ~ /^[0-9]+$/) on = q in want } on' "$2" > "$w/host/$1.out"
   [ "$lang" != js ] || echo completed >> "$w/host/$1.out"
 }
 host_pin() {
@@ -386,7 +386,7 @@ host_run() {
   local d=$w/run/$1 s=$w/src/$1.$e o=$w/host/$1.out; mkdir -p "$d/home"
   (cd "$d" && export HOME=$d/home && case $lang in
     # the operands' order is open and the roads are held to si's: Chez gets each operand bound in that order
-    scheme) "${MANAGED_DIFF_PYTHON:-python3}" -I "$root/test/core/diff/managed/order_scheme.py" "$s" > p.sps && "$CHEZ" --program p.sps ;;
+    scheme) "$MANAGED_DIFF_PYTHON" -I -B "$root/test/core/diff/managed/order_scheme.py" "$s" > p.sps && "$CHEZ" --program p.sps ;;
     ocaml) cp "$s" m.ml && "$ARBACE_OCAMLC" -w -a -o m.byte m.ml && ocamlrun m.byte ;;
     python) PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 "$ARBACE_PYTHON" -I -W ignore "$s" ;;
     haskell) cp "$s" Main.hs && "$ARBACE_GHC" -w -O0 -o m Main.hs > ghc.log && ./m ;;
@@ -401,11 +401,12 @@ E
   esac) > "$o" 2> "$d/err" < /dev/null || die "$ver failed on $1" "$d/err"
   local n; n=$(grep -cE '^[0-9]+ end(ed .*)?$' "$o"); [ "$n" = "$(wc -w < "$w/src/$1.seeds")" ] || die "$ver ended $n of $(wc -w < "$w/src/$1.seeds") programs of $1"
 }
-ocaml_refused_list() { "${MANAGED_DIFF_PYTHON:-python3}" -I -c 'import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1]); import literals; print("\n".join(literals.REFUSED["ocaml"]))' "${gen%/*}"; }
+ocaml_refused_list() { "$MANAGED_DIFF_PYTHON" -I -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import literals; print("\n".join(literals.REFUSED["ocaml"]))' "${gen%/*}"; }
 # record [--check] [L...]: the hosts run (the oracle tier's work: by hand, where the pinned hosts are); --check: into .tmp, held to the tree's
 if [ "$check" = record ]; then
   cmpd=; [ "${1:-}" != --check ] || { cmpd=1; shift; }; [ $# -gt 0 ] || set -- scheme ocaml python js haskell
-  export MANAGED_DIFF_PYTHON=${MANAGED_DIFF_PYTHON:-python3}; bad=0
+  . "$root/bin/lib/crops/take.bash"; . "$root/bin/lib/repr-python/python-pin.bash"; python_pin_env; python_pin_have || die "CPython is not at its pin (gen.py runs on it)"
+  export MANAGED_DIFF_PYTHON=$ARBACE_PYTHON; bad=0
   for lang; do
     e=${ext[$lang]:-}; [ -n "$e" ] || die "no language $lang"; host_pin; t0=$(date +%s)
     w=$root/.tmp/core-managed-diff/record/$lang; rm -rf "${w:?}"; mkdir -p "$w"/{src,host,run,new}
@@ -450,14 +451,14 @@ if [ "$check" = host ]; then
       judge "$w/ctl/ids" "$w/ctl" > /dev/null; [ "$(grep -c $'\tdiffers\t' "$w/rows.tsv")" = 1 ] || { echo "   FAIL $lang $p: the control, a changed line of the record, is not found"; bad=1; }
     done
     if [ "$lang" = ocaml ]; then # the literals ocamlc refuses, each refused by the typer with its message; a crash is no refusal
-      r=0 n=0; mkdir -p "$w/ref"
-      while IFS=$'\t' read -r x m; do
-        n=$((n + 1)); printf 'let _ = %s\n' "$x" > "$w/ref/m.ml"
-        (cd "$w/ref" && ARBACE_PATH=${MANAGED_DIFF_PATH:+$MANAGED_DIFF_PATH:}$root GOMEMLIMIT=1500MiB "$(arbace_host_exe)" -m arbace.repr.ocaml.typer lambda --simplify --stdlib "$oi/stdlib-native-build" --file m.ml m.ml > m.ae 2> m.err < /dev/null)
-        g=$(awk 'NR == 1 && !/typer\.env\/type-error/ { exit } NR == 2 { sub(/^syntax error: /, ""); print }' "$w/ref/m.err"); [ -n "$g" ] || g=$(head -2 "$w/ref/m.err" | tr '\n' ' ')$(head -c 120 "$w/ref/m.ae")
-        [ "$g" = "$m" ] || { echo "   own	literal $x	$g | ocamlc: $m"; r=$((r + 1)); }
-      done < "$hostd/ocaml.refused"
-      echo "   ocaml own: $n literals ocamlc refuses, $((n - r)) refused with its message"; [ $r = 0 ] || bad=1
+      mkdir -p "$w/ref"
+      ARBACE_PATH=$root GOMEMLIMIT=1500MiB "$(arbace_host_exe)" "${gen%/*}/ocaml_refused.ae" "$hostd/ocaml.refused" "$oi/stdlib-native-build" "$w/ref" 2>&1 || bad=1
+    fi
+    if [ "$lang" = haskell ]; then # a module GHC refuses is refused by the front end, not made an empty module (Haskell2010 has no 1_000)
+      mkdir -p "$w/ref"; printf 'module Main where\nmain :: IO ()\nmain = print (1_000 :: Int)\n' > "$w/ref/r.hs"
+      x=$(tool arbace.repr.haskell.front build --flags -XHaskell2010 --ifaces "$hsif" --libs "$HS_LIBS" -o "$w/ref/o" "$w/ref/r.hs@r")
+      if [[ $x == *"r read "*"Illegal underscores in integer literals"* ]]; then echo "   ok a module with a literal its language lacks is refused by the front end"
+      else echo "   FAIL the front end took a module with a literal its language lacks: $x"; bad=1; fi
     fi
     echo "   $lang: $(($(date +%s) - t0)) s"
   done
