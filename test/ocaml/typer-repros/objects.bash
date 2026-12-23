@@ -14,7 +14,7 @@ S=${1:-$root/.tmp/repr-ocaml/ocaml-5.5.0/testsuite}; ROOT=${2:-$root}; L=${3:-$R
 [ -f "$L/stdlib.mli" ] || { echo "typer-objects: no native library $L (bin/oi stdlib)" >&2; exit 1; }
 W=$(mktemp -d "${TMPDIR:?}/objects.XXXX") || exit 1; mkdir "$W/p" "$W/out"
 for f in "$S"/tests/typing-objects/*.ml; do
-  awk -v d="$W/p" -v f="$(basename "$f" .ml)" '
+  awk -v n=0 -v d="$W/p" -v f="$(basename "$f" .ml)" '
     FNR == NR { split($1, a, "."); if (a[1] == "bad_" f) bad[a[2] + 0] = $1; if ($1 == "ok_" f) all = 1; next }
     /^\[%%expect *\{\|/ { m = "module P" n + 1 " = struct\n" t "\n;;\nend open P" n + 1 "\n"
                          if (n in bad) printf "%s%s", good, m > (d "/" bad[n] ".ml"); else good = good m
