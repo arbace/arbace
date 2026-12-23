@@ -206,6 +206,10 @@
       "f2w" (for [t wide-types] (a-case kd t [(kept-wide t (list 'f2w t '(fl 0)))] (for [x float-edges] (pt [0 0 out] [x])) :mem true))
       nil)))
 
+(declare pattern)
+(defn- held "The number of the type T the buffer has at OFF before every point." [t ^long off]
+  (let [w (width-of t) v (reduce (fn [v i] (bit-or (bit-shift-left (long v) 8) (long (nth (pattern) (+ off (long i)))))) 0 (range (dec (quot w 8)) -1 -1)) k (- 64 w)]
+    (if (signed? t) (bit-shift-right (bit-shift-left (long v) k) k) v)))
 (defn- cases-of
   "The cases of a kind; I its place, for the choice of constants."
   [all i kd]
@@ -302,6 +306,20 @@
                  (a-case kd "after an alloca" [(eff '(vlamark 5 7)) (eff '(alloca (il 0))) (eff '(vlamark 5 7)) (keep! :i '(il 5))] [(pt [40 0])] :sp true)]
       "vlarestore" [(a-case kd "" [(eff '(vlamark 5 7)) (eff '(alloca (il 0))) (keep! :i '(vlarestore 5))] [(pt [40])] :sp true)
                     (a-case kd "of none" [(eff '(alloca (il 0))) (keep! :i '(vlarestore 6))] [(pt [40])] :sp true)]
+      ;; C's atomic accesses, an executable's own (exe.ae): one thread's, of the orders their instructions differ by
+      ("ald" "ast" "armw" "acas")
+      (for [[j [t o order]] (idx (for [t ["i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64"] o (if (= 'armw kd) ["add" "sub" "xchg" "and" "or" "xor" "nand" "max" "min"] [nil]) order ["seq_cst" "relaxed"]] [t o order]))
+            :when (or all (not= 'armw kd) (= (even? (long j)) (even? (quot (long j) 18))))]
+        (assoc (a-case kd (str (when o (str o " ")) t " " order)
+                       [(keep! :i (case (str kd)
+                                    "ald" (list 'ald t '(il 0) order) "ast" (list 'ast t '(il 0) '(il 1) order) "armw" (list 'armw o t '(il 0) '(il 1) order)
+                                    "acas" (list 'acas t '(il 0) '(il 1) '(il 2) 0 order "relaxed")))]
+                       (if (= 'acas kd)
+                         (for [off [0 8] hit [true false] x (int-edges t)] (pt [(at off) (if hit (held t off) 5) x]))
+                         (for [off [0 64] x (if (= 'ald kd) [0] (int-edges t))] (pt [(at off) x])))
+                       :mem true)
+               :exe-only true))
+      "fence" (for [o ["seq_cst" "acquire"]] (assoc (a-case kd o [(list 'x (list 'fence o)) (keep! :i '(il 0))] [(pt [5])]) :exe-only true))
       (wide-cases all i kd))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -324,20 +342,20 @@
    ["the right side of and" (fn [cls node] (when (= :i cls) [(keep! :i (list 'and '(il 2) node))]))]
    ["the left side of or" (fn [cls node] (when (= :i cls) [(keep! :i (list 'or node '(lnot (il 2))))]))]])
 
+(defn kinds "The kinds of the emitter's set the node programs have." [] (sort-by str (map first (filter #(n/accepted (first %)) c/kinds))))
 (defn- in-context
   "The case CS, of one value in slots, in the context CONTEXT, at a few of its points; nil when it has no such one."
   [i {:keys [kd title body points] :as cs} [nm f]]
   (let [[s & more] body [_ [_ [st slot node]]] (when (seq? s) s) cls ('{is :i fs :f} st)]
-    (when (and cls (= slot result) (nil? more))
+    (when (and cls (= slot result) (nil? more) (not-every? :traps points))
       (when-let [b (f cls node)] (assoc cs :title (str title ", " nm) :body b :among true :points (vec (pick i 4 (remove :traps points))))))))
 
 (defn cases
   "Every case, numbered: ALL, every constant and context, else a choice of them. Each kind of the emitter's set has some."
   [all]
-  (let [kinds (sort-by str (map first (filter #(n/accepted (first %)) c/kinds)))
-        base (vec (mapcat (fn [i kd] (or (seq (cases-of all i kd)) (throw (ex-info (str "no case of the kind " kd ", which the emitter takes") {}))))
-                          (range) (remove '#{labaddr} kinds)))
-        among (mapcat (fn [i cs] (when (or all (zero? (rem (long i) 3))) (keep #(in-context i cs %) (if all contexts (pick (quot (long i) 3) 1 contexts))))) (range) base)]
+  (let [base (vec (mapcat (fn [i kd] (or (seq (cases-of all i kd)) (throw (ex-info (str "no case of the kind " kd ", which the emitter takes") {}))))
+                          (range) (concat (remove '#{labaddr} (kinds)) '[ald ast armw acas fence])))
+        among (mapcat (fn [i cs] (when (or all (zero? (rem (long i) 3))) (keep #(when-not (:exe-only cs) (some-> (in-context i cs %) (assoc :of i))) (if all contexts (pick (quot (long i) 3) 1 contexts))))) (range) base)]
     (vec (map-indexed (fn [i cs] (assoc cs :id i)) (concat base among)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
