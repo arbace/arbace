@@ -950,6 +950,22 @@ locals and compound literals (test/c/run/init-override.c, init-range-once.c):
   its own (`constexpr-static`; before, `constexpr struct q c = {5, 6}; static struct w s = {.q = c};` gave zeros in silence). The link runs the constexpr objects'
   initializers first, as declared (`init-order`): in its map's order `static struct n a = {.q = cq};` copied cq before cq had its bytes.
 
+**An initializer that calls a library function or reads another object runs after what it reads** (c-static-init-1223). gcc folds `static
+double x = sqrt (2.0) / 2;` and copies a const object's value (`static const struct t u = {7, 8, 9}; static struct w v[2] = {{u, 1}};`); ci
+has no value there, and calls musl's function or copies the object when the program is loaded. musl's own constants (sqrt's and sin's tables,
+floor's `toint`) and u are initialized by the same commands, which ran in the link's map's order: x was 0.5, `floor (2.5)` 2.5, v 0, without
+a word. `init-schedule` puts the commands that call or read, and those that name their objects, after all others, and each after the ones
+it names or a function it reaches names; a program with no call and every read after its object keeps its order and its text. What the calls
+raised is cleared when the program reads the floating exceptions, gcc's constants raising none (`init-flags`). Every back end runs the
+commands in the node program's order, the prebuilt units' too (`*link-trace*`'s lines follow). A call's value is musl's, which may differ
+from gcc's correctly rounded one in the last bit.
+
+**A value in a list is converted to what it initializes as by assignment** (6.7.11p13 and p23; c-static-init-1223): `struct t v = {u};` of a
+struct t u is an error, v.x being given the whole u ("incompatible types when initializing type 'int' using type 'struct t'"), where a member
+or an element of u's own type takes it whole. `list-conv!` asks the walker which scalar each value gives and `ptr-conv!` whether it can,
+which refuses the same (`misfit`) in an assignment, a return and an argument. Not asked: a vector's conversions, and a list with a range
+past 65,536 elements.
+
 **The values left are evaluated in the order of their places** (cfacts-3-1223), a member's or an element's, a bit-field's by its bits, not
 in the list's: `{.t = f (1), .h = f (2)}` calls f (2) first, `{[2] = y++, [0] = y++}` gives [0] the smaller. C leaves it open (6.7.11p23);
 gcc 15.2 has this one rule at -O0 to -O3 and -Os for calls, reads, stores, struct values, elided braces, unions, ranges (at their first
@@ -1881,7 +1897,8 @@ an address space for its unit (`unsupported-key`) and the attribute in the name'
 redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. A declaration's asm
 name, silent then, is read since c-left-3-1223 (§7.9, "The label is the symbol"). The `scalar_storage_order` attribute was another:
 **ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). An
-undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's (before, `if (f)` took it for one, and only a
+undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's, and one only called links too since
+c-static-init-1223, the call ending the run by its name (gcc's: SIGSEGV) (before, `if (f)` took it for one, and only a
 corpus's link named it); the link decides it, where every definition is known (`weak-undefined?`; a function ci's natives have is
 defined; a unit of a prebuilt AOT library keeps the old address; test/c/run/weak-undefined.c). Loud since: `__start_SEC` and
 `__stop_SEC` (the link names them). Refused by name since
@@ -3109,6 +3126,44 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
 `int` called through a pointer to a function that takes a `long` keeps the caller's 64 bits in its parameter: given
 `0x1ffffffff`, gcc's code reads the low 32 bits (-1) and ci's 8589934591. ci narrows a prototyped parameter of 8 or 16 bits at
 the function's entry, as gcc's callee code does (crops-silent-1223, test/c/run/param-narrow.c), and a 32-bit one is not narrowed.
+Two units of this kind (`test/c/call-types/r4a.c` with `r4b.c`: an `unsigned (*)(int)` and an `int (*)(unsigned)` of functions
+defined with `int`) print `1 1` on ci, gcc `1 -1`: the result is held (below), the argument is not. Narrowing every 32-bit
+parameter at the entry of a function whose address is taken would cost the callbacks of every right program (ci-call-types-1223;
+built as recommended by main, 2026-12-23, not ruled by the user).
+
+**A call between two declarations of other integer widths** (ci-call-types-1223; built as recommended by main, 2026-12-23, not
+ruled by the user). Two units may declare one function with other integer types (6.5.2.2p9; an LLVM module's i32 is lowered as
+`unsigned`, musl's `int` is signed). The x86-64 ABI holds the width at each end: the caller reads a narrow result at its own type,
+the callee a narrow parameter at its own. ci did neither for a direct call, so `unsigned getc_unlocked(void *)` kept musl's -1 and
+never compared equal to 4294967295u (Lua's io.lines on llvmi looped). Now the width is decided where the call is resolved
+(arbace.c.build's `call-width`): link-text decides a fragment's `(cv ?yN ...)` by the chosen definition's `:sig` (fragments'
+format 4), and build-program-direct by the same chosen definition, both through one helper (`link-sig`), which follows an alias
+to its target as the call's own id does (fn-target), so both texts agree. An alias is no exception: musl's
+`weak_alias(getc_unlocked, fgetc_unlocked)` and its other int functions of that kind (`fputc_unlocked`, `fseeko`,
+`fileno_unlocked`, `_IO_getc`, ...), or a unit's `__attribute__((alias))`, take their target's widths.
+- **A result** the caller declares narrow, which the definition returns at another width: converted to the caller's type,
+  `(cv DECL (call ...))`.
+- **An argument** the definition takes narrow, which the caller passes at another width: converted to the definition's type,
+  `(ai (cv DEF ...))`. Without a prototype (an unprototyped or an implicit declaration) the caller's width is the argument's
+  promoted type's, held to the definition's parameter all the same.
+- **Equal widths keep their text:** no conversion is written, so a program whose declarations agree links to the text it had
+  (musl's whole text unchanged). A native's widths are not known at the link: its calls are left as they were.
+- **A call through a pointer** converts its narrow result already (LLS21 (a)); a callback's result reaches the library through
+  one (qsort's comparator, r3). Its argument is the limit above.
+- **From an LLVM module** (arbace.cpp.lower under llvmi): the module's own functions whose address it takes read their i32
+  parameters at entry (`addressed-fns`), so a pointer call of another declaration reaches them at their width; and a call
+  through a pointer hands an i32 argument as an `int`, sign-extended, since the library's int is signed and a C callee reads it as
+  ci holds it. The IR does not say which (x86-64's clang marks no i32 `signext`), so an `unsigned` C parameter given 2^31 or more
+  through a pointer reads it sign-extended: a named limit. Measured on musl's srand and htonl (`call-ptr2.ll`): both equal to
+  lli, since their unsigned arithmetic narrows first; a C callee that compares such a parameter before any arithmetic would
+  differ.
+- **Rows**, each failing first, in `test/c/call-types/` (`rows.tsv`, run by `bin/lib/ci/call-types`, each output held to
+  gcc's or lli's `NAME.out`, r4's to its `NAME.limit`): r1 (a result: `0 0` before, `1 1` now), r2 (an argument: `1 -1`, now
+  `-1 -1`), r3 (a callback: passing before and now), r4 (the limit), r5 (through aliases, musl's fgetc_unlocked and a unit's
+  attribute: `1 0` and `0 1` before, gcc's `1 1` and `1 -1` now), r6 (gnu89: an unprototyped and an implicit declaration, `1 1`
+  before, gcc's `-1 -1` now), r7 (gnu17, the unprototyped one, `1` before, `-1` now), `call-widths.ll` on llvmi (`0 0 1 0 -1` before,
+  `1 1 1 1 -1` now, lli's), `call-ptr.ll` (r2 through a pointer in IR, musl's abs of -5: `0 -5` before, `1 5` now, lli's) and
+  `call-ptr2.ll` (the limit's probe, equal to lli). Each `.out` is lli 23.1.5's on the module without its target lines.
 
 **A named limit: `-ftrapv`** (crops-silent-2-1223's review; a limit rather than a refusal as built as recommended, not ruled by the
 user): gcc's code aborts on a signed integer overflow (`+`, `-`, `*`, negation); ci's
