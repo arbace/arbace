@@ -315,6 +315,11 @@ reap: ## the REAP matrix: read, eval, AOT, print for Clojure, Java, Go, C, C++, 
 	bin/reap
 records-check: ## the records against their known files, judge-only: a :known row no known file lists, a stale entry, an unclassed row (bin/records-check; GD4, seconds)
 	bin/records-check
+.PHONY: narrowspill narrowspill-selftest
+narrowspill: ## gc's narrow spills read back wide in the executable EXE=..., by function, failing on one (bin/narrowspill; stage 0 in 60 s)
+	bin/narrowspill $(EXE)
+narrowspill-selftest: ## narrowspill's fixtures built for amd64 and arm64, optimized and not, each scan's functions checked (bin/narrowspill selftest; 30 s)
+	bin/narrowspill selftest
 .PHONY: fmascan fmascan-stage0 fmascan-selftest
 fmascan: ## the fused multiply-adds of EXE=... by package, function and line, failing on one in Arbace's own Go not an explicit FMA call (queue 675, slice 7; bin/fmascan; seconds)
 	bin/fmascan $(EXE)
