@@ -2,17 +2,25 @@
 # The shapes fold and sink act on, drawn at random (doc/core/SPEC.md §34.15): passes-gen's programs from seeds, each built
 # (bin/core-kernel prov build), its texts (the program as it is and each division by zero alone) held to every route by
 # passes-diff, then fold's and sink's plants run over them, seed after seed, until each plant is caught by some text.
-# Usage: bin/core-kernel passes-shapes [--seeds LO-HI] [--shapes N] [--plants FILE] [--all] [--kept FILE] | --self-check
+# Usage: bin/core-kernel passes-shapes [--seeds LO-HI] [--shapes N] [--plants FILE] [--all] [--kept FILE] [--controls FILE]
+#                                    | --self-check
 #   --seeds: the seeds tried in turn (default 1-20), --shapes: a program's shapes (default 40)
 #   --plants: lines MUTANT PASS (default: lost-wrap all, fold-trap all, store-over-load sink)
 #   --all: every seed of the range drawn and its routes judged, past the last plant caught
 #   --kept FILE: no drawing: FILE's lines MUTANT PASS SEED ARG SHAPE SHA256, each plant on its one text (seed SEED's program,
-#     whose text must have the sum SHA256, with the argument ARG, one of its texts), which must catch it; then the ablation
-#     (a073's F4): the program of shape SHAPE alone must catch it too, and the program of no shape (main and libc) must not
-#   --self-check: caught's verdicts on rows written by hand (a timeout, a signal, the runner's own fault, a refusal: none caught)
-# A plant is caught by a text only on a row of passes-diff's that differs with a run that ended as a program ends: status 0,
-# or the evaluator's own trap (flatrun: fault: ...), never a timeout, a signal, the runner's internal fault or a refusal (a073's
-# F3; the same rule drawn and kept). A route that changed no text catches nothing (a073's F1).
+#     whose text must have the sum SHA256, with the argument ARG, one of its texts), which must catch it while PASS unplanted
+#     stays equal on it (abfc's C); then the ablation (a073's F4): the program of shape SHAPE alone, its lines the full
+#     program's (abfc's D), must catch it too, PASS unplanted equal, and the program of no shape (main and libc running the full
+#     program's printf and strcmp on k, abfc's A), with the same ARG, must not
+#   --controls FILE: kept lines that must fail, each at its step: MUTANT PASS SEED ARG SHAPE SHA256 WHY [REGRESS] (WHY libc: a
+#     plant libc's code shows; route: PASS regressed by REGRESS's rule, every route run with it, a plant that does nothing)
+#   --self-check: caught's verdicts on rows written by hand (a timeout, a signal, the runner's 125 and 127, the runner's own
+#     fault, ci's faults that are no trap, a refusal: none caught; an exit 1 and a trap caught)
+# A plant is caught by a text only on a row of passes-diff's that differs with a run that ended as a program ends: the
+# program's own exit, status 0 to 124, with no fault line (125 to 127 are the runner's: timeout's and sh's own failures), or the
+# evaluator's own trap (flatrun: fault: ..., but for ci's four faults that are no trap of the program: an undefined function, a
+# deadlock, machine code without its machine, a clone of a process), never a timeout, a signal, the runner's internal fault or a
+# refusal (a073's F3, abfc's B; the same rule drawn and kept). A route that changed no text catches nothing (a073's F1).
 # Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/passes-shapes): sSEED.c, sSEED.core, routes/, plants/, caught.tsv (MUTANT
 # PASS SEED TEXT). Exit 1 at a route that differs, a plant no seed caught, or a kept plant its text does not catch.
 # volatile-move, sink's other plant, is left out: two volatile accesses in another order are the same run in one thread (the
@@ -22,27 +30,31 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 cd "$root" || exit 1
 w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/passes-shapes}
-seeds=1-20 shapes=40 plants= kept= all= selfcheck=
+seeds=1-20 shapes=40 plants= kept= all= selfcheck= controls= regress=
 while [ $# -gt 0 ]; do
   case $1 in
     --seeds) seeds=$2; shift 2 ;;
     --shapes) shapes=$2; shift 2 ;;
     --plants) plants=$2; shift 2 ;;
     --kept) kept=$2; shift 2 ;;
+    --controls) controls=$2; shift 2 ;;
     --all) all=1; shift ;;
     --self-check) selfcheck=1; shift ;;
     *) sed -n '2,/^set -/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   esac
 done
-# caught ROWS ROUTE: the texts whose row of ROUTE (passes-diff's rows.tsv) differs with a run ended as a program ends (status 0
-# and no fault line, or the evaluator's trap): TEXT a line. The detail's first part is the route's run: STATUS SIZE FAULT
+# caught ROWS ROUTE: the texts whose row of ROUTE (passes-diff's rows.tsv) differs with a run ended as a program ends (its own
+# exit 0-124 and no fault line, or the evaluator's trap, none of ci's four faults that are no trap): TEXT a line. The detail's
+# first part is the route's run: STATUS SIZE FAULT
 caught() {
   awk -F'\t' -v r="$2" '$1 == "differs" && $3 == r {
       g = $4; i = index(g, ", not "); if (i) g = substr(g, 1, i - 1)
       st = g; sub(/ .*/, "", st); ft = g; sub(/^[^ ]* [^ ]* ?/, "", ft)
       if (st !~ /^[0-9]+$/) next
-      if (ft == "" && st + 0 < 128) { print $2; next }
-      if (ft ~ /^flatrun: fault: /) print $2 }' "$1" | sort -u
+      if (ft == "" && st + 0 <= 124) { print $2; next }
+      if (ft !~ /^flatrun: fault: /) next
+      if (ft ~ /^flatrun: fault: (undefined function |deadlock: every thread waits|machine code of )/ || ft ~ /of a process: ci runs one process/) next
+      print $2 }' "$1" | sort -u
 }
 if [ -n "$selfcheck" ]; then
   t=$(mktemp -d); bad=
@@ -50,10 +62,14 @@ if [ -n "$selfcheck" ]; then
     "differs	c	plant-x	136 0 flatrun: fault: integer division by zero at 0x0 in f6, not 0 4 " \
     "differs	t	plant-x	timeout 0 , not 0 7 " "differs	s	plant-x	139 0 , not 0 7 " \
     "differs	i	plant-x	2 0 flatrun: internal: index out of range, not 0 7 " "differs	p	plant-x	2 0 panic: nil map, not 0 7 " \
+    "differs	x	plant-x	1 7 , not 0 7 " "differs	r	plant-x	127 0 , not 0 7 " "differs	q	plant-x	125 0 , not 0 7 " \
+    "differs	u	plant-x	134 0 flatrun: fault: undefined function f9, not 0 7 " "differs	d	plant-x	134 0 flatrun: fault: deadlock: every thread waits, not 0 7 " \
+    "differs	m	plant-x	132 0 flatrun: fault: machine code of f2: this runner has no x86-64 machine, not 0 7 " \
+    "differs	k	plant-x	139 0 flatrun: fault: clone(0x11) of a process: ci runs one process, not 0 7 " \
     "fault	f	plant-x	refused: no such op" "equal	e	plant-x	9 ops" "differs	o	plant-y	0 9 , not 0 7 " > "$t/rows.tsv"
   got=$(caught "$t/rows.tsv" plant-x | paste -sd' '); rm -rf "$t"
-  [ "$got" = "a b c" ] || bad="caught $got, not a b c"
-  if [ -z "$bad" ]; then echo "   ok   caught's own verdicts: a differing output and a trap either way caught; a timeout, a signal, the runner's internal fault, a panic, a refusal, an equal row and another route's not"
+  [ "$got" = "a b c x" ] || bad="caught $got, not a b c x"
+  if [ -z "$bad" ]; then echo "   ok   caught's own verdicts: a differing output, a trap either way and the program's own exit 1 caught; a timeout, a signal, the runner's 125 and 127, the runner's internal fault, a panic, ci's four faults that are no trap, a refusal, an equal row and another route's not"
   else echo "   FAIL caught's own verdicts: $bad"; exit 1; fi
   exit 0
 fi
@@ -67,42 +83,84 @@ build() {
   "$root/bin/core-kernel" prov build "$w/$nm" "$w/$nm.c" > "$w/$nm.build" 2>&1 || { echo "   FAIL seed $s${only:+ (only $only)}: not built: $(tail -1 "$w/$nm.build")"; return 1; }
   while read -r a; do printf '%s-%s\t%s\t%s\n' "$nm" "$a" "$w/$nm.core" "$a"; done < "$w/$nm.args" > "$w/$nm.list"
 }
-# plant NAME M P ARG: plant M (pass P) on NAME's text ARG alone; prints the texts that caught it (caught's rule), status passes-diff's
+# plant NAME M P ARG: plant M (pass P) on NAME's text ARG alone, P's own route beside it (abfc's C: a plant that differs only as
+# its pass already does is no catch); prints the texts that caught it (caught's rule), status passes-diff's. $regress (a
+# control's): every route run with that rule broken
 plant() {
   local nm=$1 m=$2 p=$3 a=$4 o=$w/k-$1-$2
   printf '%s-%s\t%s\t%s\n' "$nm" "$a" "$w/$nm.core" "$a" > "$o.list"; printf '%s %s\n' "$m" "$p" > "$o.plant"
-  CORE_KERNEL_WORK=$o "$pd" "$o.list" --traps --plants "$o.plant" > "$o.out" 2>&1; local st=$?
+  CORE_KERNEL_WORK=$o "$pd" "$o.list" --traps --plants "$o.plant" --routes "$p" ${regress:+--regress "$regress"} > "$o.out" 2>&1; local st=$?
   caught "$o/rows.tsv" "plant-$m"; return $st
+}
+# unequal NAME M P: the rows of NAME's run of plant M that are not equal, among P's own route, the reference's, routes' and none's
+unequal() { awk -F'\t' -v r="$3" '$3 == r && $1 != "equal"' "$w/k-$1-$2/rows.tsv"; grep -E '^(differs|fault)	[^	]*	(reference|routes|none)	' "$w/k-$1-$2/rows.tsv"; }
+# shape_lines FILE SHAPE: the lines of shape SHAPE in passes-gen's program FILE (its function, its global, its call in main)
+shape_lines() { tail -n +2 "$1" | grep -E "[fg]$2([^0-9]|\$)"; }
+# kept_line M P S A SH SUM: one kept line judged; prints its verdict, sets why (the step that failed: sum, arg, text, route,
+# shape-lines, shape, libc), status 0 when every step holds
+kept_line() {
+  local m=$1 p=$2 s=$3 a=$4 sh=$5 sum=$6 c x e got
+  why=line
+  if [ -z "$sum" ] || ! [[ $sh =~ ^[0-9]+$ ]]; then echo "   FAIL kept plant $m ($p): its line names no SHAPE and SHA256"; return 1; fi
+  # the text itself (a073's F2): the generator's program of SEED must be the one recorded, ARG one of its texts
+  why=build; build "s$s" "$s" || return 1
+  why=sum got=$(sha256sum < "$w/s$s.c" | cut -d' ' -f1)
+  [ "$got" = "$sum" ] || { echo "   FAIL kept plant $m ($p): seed $s's program is not the kept text (sha256 $got, kept $sum): the generator changed"; return 1; }
+  why=arg; grep -qxF -- "$a" "$w/s$s.args" || { echo "   FAIL kept plant $m ($p): $a is no text of seed $s's program ($(paste -sd' ' "$w/s$s.args"))"; return 1; }
+  why=text; c=$(plant "s$s" "$m" "$p" "$a")
+  # the pass unplanted on the same text (abfc's C): equal, so the plant's difference is the plant's
+  why=route x=$(unequal "s$s" "$m" "$p")
+  [ -z "$x" ] || { echo "   FAIL kept plant $m ($p): seed $s's text $a, the pass $p unplanted: $(head -1 <<< "$x" | cut -c1-200): the plant's difference may be the pass's own"; return 1; }
+  why=text; [ -n "$c" ] || { echo "   FAIL kept plant $m ($p): seed $s's text $a does not catch it: $(grep -m1 '^   FAIL\|^   fault\|^   ok   plant' "$w/k-s$s-$m.out" | cut -c4-200)"; return 1; }
+  # the ablation (a073's F4): shape SHAPE alone, the same lines as in the full program (abfc's D), catches it, its pass unplanted
+  # equal; no shape (main and libc running the same printf and strcmp on k, abfc's A) with the same ARG does not
+  why=build; build "s$s-o$sh" "$s" "$sh" || return 1
+  why=shape-lines
+  [ -n "$(shape_lines "$w/s$s.c" "$sh")" ] && [ "$(shape_lines "$w/s$s.c" "$sh")" = "$(shape_lines "$w/s$s-o$sh.c" "$sh")" ] ||
+    { echo "   FAIL kept plant $m ($p): shape $sh alone is not the full program's shape $sh: $(diff <(shape_lines "$w/s$s.c" "$sh") <(shape_lines "$w/s$s-o$sh.c" "$sh") | grep '^[<>]' | head -2 | paste -sd' ' | cut -c1-200)"; return 1; }
+  why=arg; grep -qxF -- "$a" "$w/s$s-o$sh.args" || { echo "   FAIL kept plant $m ($p): $a is no text of shape $sh alone"; return 1; }
+  why=shape c=$(plant "s$s-o$sh" "$m" "$p" "$a"); x=$(unequal "s$s-o$sh" "$m" "$p")
+  [ -n "$c" ] && [ -z "$x" ] ||
+    { echo "   FAIL kept plant $m ($p): shape $sh of seed $s alone does not catch it, its pass unplanted equal (${x:-$(grep -m1 "^   FAIL\|^   ok   plant" "$w/k-s$s-o$sh-$m.out" | cut -c4-200)}): the catch was not the shape's"; return 1; }
+  why=build; build "s$s-none" "$s" none || return 1
+  why=arg; grep -qxF -- "$a" "$w/s$s-none.args" || { echo "   FAIL kept plant $m ($p): $a is no text of the program of no shape"; return 1; }
+  why=libc; plant "s$s-none" "$m" "$p" "$a" > /dev/null
+  # the program of no shape runs printf's code: its reference printed (a silent one judged nothing of libc's, abfc's A)
+  why=libc-silent
+  ! grep -q '^note	[^	]*	reference	the reference printed nothing' "$w/k-s$s-none-$m/rows.tsv" ||
+    { echo "   FAIL kept plant $m ($p): the program of no shape printed nothing on text $a: libc's printf never ran"; return 1; }
+  why=libc e=$(awk -F'\t' -v r="plant-$m" '$3 == r && $1 == "equal"' "$w/k-s$s-none-$m/rows.tsv" | wc -l)
+  x=$(awk -F'\t' -v r="plant-$m" '$3 == r && $1 != "equal"' "$w/k-s$s-none-$m/rows.tsv"; unequal "s$s-none" "$m" "$p")
+  [ "$e" = 1 ] && [ -z "$x" ] ||
+    { echo "   FAIL kept plant $m ($p): the program of no shape, text $a: $(head -1 <<< "${x:-no row of plant-$m}" | cut -c1-200) (libc's code catches it, or nothing ran)"; return 1; }
+  why=; echo "   ok   kept plant $m ($p): caught by seed $s's text $a, its pass unplanted equal; by shape $sh alone (its lines the full program's); not by the program of no shape (libc's printf and strcmp on k, text $a)"
 }
 if [ -n "$kept" ]; then
   bad=0 n=0
   while read -r -u 3 m p s a sh sum; do
     case $m in ''|'#'*) continue ;; esac
-    n=$((n + 1))
-    # the text itself (a073's F2): the generator's program of SEED must be the one recorded, ARG one of its texts
-    if [ -z "${sum:-}" ] || ! [[ $sh =~ ^[0-9]+$ ]]; then echo "   FAIL kept plant $m ($p): its line names no SHAPE and SHA256"; bad=$((bad + 1)); continue; fi
-    build "s$s" "$s" || { bad=$((bad + 1)); continue; }
-    got=$(sha256sum < "$w/s$s.c" | cut -d' ' -f1)
-    [ "$got" = "$sum" ] || { echo "   FAIL kept plant $m ($p): seed $s's program is not the kept text (sha256 $got, kept $sum): the generator changed"; bad=$((bad + 1)); continue; }
-    grep -qxF -- "$a" "$w/s$s.args" || { echo "   FAIL kept plant $m ($p): $a is no text of seed $s's program ($(paste -sd' ' "$w/s$s.args"))"; bad=$((bad + 1)); continue; }
-    c=$(plant "s$s" "$m" "$p" "$a") && [ -n "$c" ] ||
-      { echo "   FAIL kept plant $m ($p): seed $s's text $a does not catch it: $(grep -m1 '^   FAIL\|^   fault\|^   ok' "$w/k-s$s-$m.out" | cut -c4-200)"; bad=$((bad + 1)); continue; }
-    # the ablation (a073's F4): shape SHAPE alone catches it, and no shape (main and libc) does not
-    build "s$s-o$sh" "$s" "$sh" || { bad=$((bad + 1)); continue; }
-    grep -qxF -- "$a" "$w/s$s-o$sh.args" || { echo "   FAIL kept plant $m ($p): $a is no text of shape $sh alone"; bad=$((bad + 1)); continue; }
-    c=$(plant "s$s-o$sh" "$m" "$p" "$a") && [ -n "$c" ] ||
-      { echo "   FAIL kept plant $m ($p): shape $sh of seed $s alone does not catch it ($(grep -m1 "^   FAIL\|^   ok" "$w/k-s$s-o$sh-$m.out" | cut -c4-200)): the catch was not the shape's"; bad=$((bad + 1)); continue; }
-    build "s$s-none" "$s" none || { bad=$((bad + 1)); continue; }
-    plant "s$s-none" "$m" "$p" - > /dev/null
-    e=$(awk -F'\t' -v r="plant-$m" '$3 == r && $1 == "equal"' "$w/k-s$s-none-$m/rows.tsv" | wc -l)
-    x=$(awk -F'\t' -v r="plant-$m" '$3 == r && $1 != "equal"' "$w/k-s$s-none-$m/rows.tsv"; grep -E '^(differs|fault)	[^	]*	(reference|routes|none)	' "$w/k-s$s-none-$m/rows.tsv")
-    if [ "$e" = 1 ] && [ -z "$x" ]; then
-      echo "   ok   kept plant $m ($p): caught by seed $s's text $a, by shape $sh alone, not by the program of no shape (libc's code)"
-    else echo "   FAIL kept plant $m ($p): the program of no shape: ${x:-no row of plant-$m} (libc's code catches it, or nothing ran)"; bad=$((bad + 1)); fi
+    n=$((n + 1)); regress=
+    kept_line "$m" "$p" "$s" "$a" "$sh" "${sum:-}" || bad=$((bad + 1))
   done 3< "$kept"
   [ "$n" -gt 0 ] || { echo "   FAIL no kept plant: $kept names none"; bad=$((bad + 1)); }
   echo "core.passes shapes, the kept set: $n plants, $bad not caught"
-  [ "$bad" = 0 ]; exit
+  kbad=$bad; [ -n "$controls" ] || { [ "$bad" = 0 ]; exit; }
+fi
+if [ -n "$controls" ]; then
+  # the kept set's own controls: each line a kept line that must fail, at the step WHY (libc: a plant libc's code shows, abfc's A;
+  # route: the pass itself regressed under a plant that does nothing, REGRESS its rule, abfc's C)
+  bad=0 n=0
+  while read -r -u 3 m p s a sh sum want rg; do
+    case $m in ''|'#'*) continue ;; esac
+    n=$((n + 1)); regress=${rg:-}
+    v=$(kept_line "$m" "$p" "$s" "$a" "$sh" "$sum"; echo "why=$why")
+    got=${v##*why=}; v=${v%why=*}
+    if [ "$got" = "$want" ]; then echo "   ok   control $m ($p${regress:+, $regress regressed}): failed at $want: $(head -1 <<< "$v" | cut -c13-200)"
+    else echo "   FAIL control $m ($p${regress:+, $regress regressed}): failed at ${got:-no step}, not $want: $(head -1 <<< "$v" | cut -c4-200)"; bad=$((bad + 1)); fi
+  done 3< "$controls"
+  [ "$n" -gt 0 ] || { echo "   FAIL no control: $controls names none"; bad=$((bad + 1)); }
+  echo "core.passes shapes, the kept set's controls: $n, $bad not failing where they must"
+  [ "$bad" = 0 ] && [ "${kbad:-0}" = 0 ]; exit
 fi
 [ -n "$plants" ] || { plants=$w/plants.txt; printf 'lost-wrap all\nfold-trap all\nstore-over-load sink\n' > "$plants"; }
 : > "$w/caught.tsv"; bad=0 texts=0 s=none

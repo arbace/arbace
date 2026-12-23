@@ -27159,7 +27159,8 @@ empty list. For each route it prints a row with the operations, the milliseconds
   judge mutant: `replaced`, `dropped`, `trap`, `ref-missing`, `ref-line`, `ref-refused` (a unit the evaluator refuses to load, run
   under `--traps`), and under `noop` with `--require-acts`.
 - **Plants** (`--plants FILE`, lines `MUTANT PASS`). Each plant is a route: its pass under its mutant. It must differ on at least one
-  text, or change no text at all.
+  text, or change no text at all. `--routes` beside them runs those routes too, each to be equal on every text (the pass
+  unplanted, §34.15); `--regress M`, a control's, runs every route, the plants' too, with M broken.
 
 **The thread rule for inline (inline version 5, inline-untraced 3; PS6's (a) narrowed).**
 - (i) A unit starts threads when it reaches a thread maker (`__clone`, by name or native). Reach counts from the unit's entries, its
@@ -27253,8 +27254,9 @@ fault of those kinds would have passed them too. `bin/core-kernel passes-shapes`
     and into a pipe (2026-12-23).
   - One direction only: `k` is 1 in every text, so a division's `k == 0` branch never runs, and only one arm of each `phi`,
     `when` and `arm` is taken. A fault of a pass on the other arm is not covered.
-  - `PASSES_GEN_ONLY=I` writes the program with shape I alone, every shape still drawn, so shape I is the same text. `=none`
-    writes main and libc alone. These programs are the ablation's (below).
+  - `PASSES_GEN_ONLY=I` writes the program with shape I alone, every shape still drawn, so shape I is the same text (held, below). `=none`
+    writes main and libc alone, main still printing on `k` as the full program prints, and its texts every `dN`. These programs
+    are the ablation's (below).
 - **The run.** Each seed's program is built (`bin/core-kernel prov build`). Its texts are held to every route of §34.14, and a route
   that differs is a fault. Then the plants still uncaught run over them, seed after seed, until each is caught (`--all` draws the
   whole range).
@@ -27264,21 +27266,42 @@ fault of those kinds would have passed them too. `bin/core-kernel passes-shapes`
   - `store-over-load` runs under `sink` alone.
   - `volatile-move` is left out: in one thread, two volatile accesses in another order give the same run. The passes' check judges
     it by its counts (§34.6).
-- **Caught** means one rule in both modes (a073's reading of passes-diff-2, F3): a row of the plant's route that differs, where
-  the planted run ended as a program ends. That is status 0 with no fault line, or the evaluator's own trap (`flatrun: fault:`).
-  A timeout, a signal, the runner's internal fault, a panic and a refusal catch nothing. A route that changed no text has no
-  differing row, so it catches nothing either (F1; before, the kept set took passes-diff's "caught, it changed none"). The rule
-  checks itself on rows written by hand (`passes-shapes --self-check`).
+- **Caught** means one rule in both modes (a073's reading of passes-diff-2, F3; abfc's B): a row of the plant's route that
+  differs, where the planted run ended as a program ends.
+  - That is the program's own exit, status 0 to 124, with no fault line. Below 128 ci's statuses are the program's `exit` or
+    main's return, so another status with the same output is another behaviour. 125 to 127 are the runner's own (timeout's and
+    sh's failures to run), and catch nothing.
+  - Or the evaluator's own trap (`flatrun: fault:`), but for ci's four faults that are no trap of the program: an undefined
+    function, a deadlock, machine code without its machine and a clone of a process (go/arbace/ci/prog.ae, mcode.ae, thread.ae,
+    go/arbace/crt/sched.ae). A plant that broke a call's target would otherwise be caught by a loader's error.
+  - A timeout, a signal, the runner's internal fault, a panic and a refusal catch nothing. A route that changed no text has no
+    differing row, so it catches nothing either (F1; before, the kept set took passes-diff's "caught, it changed none").
+  - The rule checks itself on rows written by hand (`passes-shapes --self-check`): an exit 1 is caught and 125 and 127 are not,
+    so either loosening of the bound fails it, and so does dropping the four faults.
 - **The kept set** is test/core/kernel/passes-shapes.kept, one line per plant: MUTANT PASS SEED ARG SHAPE SHA256. It holds seed 1
   with `-` for lost-wrap (shape 11, a `narrow`) and store-over-load (shape 0, a `store`), and with `d6` for fold-trap (shape 6, a
   `div`).
   - The text itself is held (F2): seed 1's program must have the recorded sum, so any change of the generator fails by name, and
     ARG must be one of its texts.
-  - The ablation (F4): libc is in every unit (40 shapes give 25,433 operations, the program of no shape 5,626), and there sink
-    acts 66 times and fold 230. Each plant must be caught by its text, then by shape SHAPE alone, and not by the program of no
-    shape. So the catch is the shape's, not printf's or strcmp's. Removing the one shape from the whole program is not the
-    ablation used here: another shape of the same kind can still catch the plant there.
-  - `passes-sample` runs it: three programs of seed 1 and one for each shape (about 2 to 3 minutes).
+  - The pass unplanted (abfc's C): each plant's run also runs PASS's own route (`passes-diff --plants FILE --routes PASS`), which
+    must be equal on the text. A plant whose route differs only as its pass already does is no catch.
+  - The ablation (F4): libc is in every unit. Each plant must be caught by its text, then by shape SHAPE alone (PASS unplanted
+    equal there too), and not by the program of no shape on the same ARG.
+    - Shape SHAPE alone is the full program's shape (abfc's D): its lines, function, global and call in main, must equal the full
+      program's, so a generator that writes the shape otherwise when alone fails by name.
+    - The program of no shape runs libc's code as the full program does (abfc's A): main calls printf on `k`, a value no shape
+      computed, wherever the full program prints a shape's value, and strcmp on each `dN`. Its reference must print, or it
+      fails by name. Seed 1: 26,670 operations in the full program, 25,104 to 25,150 for a shape alone, 25,668 for no shape (before
+      A's cure 5,626, and it printed nothing, so printf's code never ran there).
+    - So the catch is the shape's, not printf's or strcmp's. Removing the one shape from the whole program is not the ablation
+      used here: another shape of the same kind can still catch the plant there.
+  - The controls, test/core/kernel/passes-shapes.controls (`--controls`): kept lines that must fail, each at its step.
+    - `stale-copy all 1 - 11` must fail at libc: printf's code shows it (status 0, another output), so the program of no shape
+      catches it. The no-shape program before A's cure printed nothing, and stale-copy left it equal: that ablation passed it.
+    - `lost-wrap sink 1 - 0` with sink regressed by store-over-load's rule (`passes-diff --regress M`: every route run with M
+      broken) must fail at route: lost-wrap leaves sink unchanged, and its route differs only as sink does.
+  - `passes-sample` runs it: four programs of seed 1, one for each kept shape and the program of no shape, then the controls
+    (about 10 minutes on a shared host).
   - A drawn catch (`--seeds`) is held to the same rule, but not ablated: only the kept set says which shape caught.
 - **Signalling NaNs** wait for op-fcv-1223 on main. The generator draws no floating-point number.
 - **Measured** (2026-12-23, arm64, a shared host): seeds 1 to 8 with `--all` drew 57 texts, and every route was equal on each. Seed 1

@@ -6,7 +6,7 @@
 # route's: each a fault. The texts are units already made (mlir-diff's lowered modules, wasm-diff's units, the arm64 set's lowered
 # executables, c-diff's kept programs); no generator.
 # Usage: bin/core-kernel passes-diff LIST [--routes R,...] [--native|--no-native] [--mutate M] [--judge-mutant M]
-#                                    [--traps] [--plants FILE] [--require-acts]
+#                                    [--traps] [--plants FILE [--regress M]] [--require-acts]
 #                                    [--keep] | --judge-check LIST
 #   LIST: lines ID<tab>UNIT[<tab>ARG...[<tab>WANT]] (UNIT a .core, absolute or under the checkout; ARG - for none); # begins a
 #     comment. WANT, STATUS:OUTPUT (printf's escapes) or STATUS:sha256=HEX (the output's digest): the reference must end so,
@@ -16,7 +16,9 @@
 #   --traps: a reference that ends in a fault is no fault (the samples' runs that trap on purpose)
 #   --mutate M: arbace.kernel.passes's rule M broken (a plant: the set must catch it)
 #   --plants FILE: lines MUTANT PASS (PASS all: the default list): a route a plant, PASS under MUTANT, which must differ on one text
-#     at least, or change no text (no native run)
+#     at least, or change no text (no native run); with --routes beside it, those routes run too, each to be equal on every text
+#     (the pass unplanted: a plant that differs only as its pass already does is no catch, abfc's C)
+#   --regress M: a control's: every route, the plants' too, run with M broken (the pass regressed, the plant's own rule unused)
 #   --require-acts: a pass's route that changed no text (the same count of operations, no act counted) is a fault; each route says
 #     how many texts it changed. A reference that prints nothing is a note (its status and fault line judged); none compared a fault
 #   --judge-mutant: a fault of the judge's own: a route run on the reference's unit (replaced), a route's row left out
@@ -37,13 +39,14 @@ export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
 w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/passes-diff} flat_exe=$root/.tmp/core-flat/flatrun
 pipeline='fold forward dead promote inline dead forward fold dead promote forward fold dead cse sink forward fold dead sink'
 singles='fold forward sink dead inline inline-untraced promote cse'
-list= routes= native=1 mutate= judge= keep= jcheck= traps= plants= racts=
+list= routes= native=1 mutate= judge= keep= jcheck= traps= plants= racts= regress=
 while [ $# -gt 0 ]; do
   case $1 in
     --routes) routes=$(tr , ' ' <<< "$2"); shift 2 ;;
     --native) native=1; shift ;;
     --no-native) native=; shift ;;
     --mutate) mutate=$2; shift 2 ;;
+    --regress) regress=$2 mutate=$2; shift 2 ;;
     --judge-mutant) judge=$2; shift 2 ;;
     --keep) keep=1; shift ;;
     --require-acts) racts=1; shift ;;
@@ -74,7 +77,7 @@ if [ -n "$jcheck" ]; then
   exit $rc
 fi
 
-[ -z "$plants" ] || routes=$(grep -v '^#' "$plants" | awk 'NF { printf "plant-%s ", $1 }')
+[ -z "$plants" ] || routes="$routes $(grep -v '^#' "$plants" | awk 'NF { printf "plant-%s ", $1 }')"
 [ -n "$routes" ] || routes="$singles all lla"
 rlist() { # the routes' arguments of arbace.kernel.passes routes
   local r; printf 'none= '
@@ -83,7 +86,7 @@ rlist() { # the routes' arguments of arbace.kernel.passes routes
       all) printf 'all=%s ' "$(tr ' ' , <<< "$pipeline")" ;;
       lla) printf 'lla=%s ' "$(tr ' ' '\n' <<< "$pipeline" | tac | paste -sd,)" ;;
       plant-*) m=${r#plant-}; p=$(awk -v m="$m" '$1 == m { print $2 }' "$plants")
-        [ "$p" != all ] || p=$(tr ' ' , <<< "$pipeline"); printf '%s=%s@%s ' "$r" "$p" "$m" ;;
+        [ "$p" != all ] || p=$(tr ' ' , <<< "$pipeline"); printf '%s=%s@%s ' "$r" "$p" "${regress:-$m}" ;;
       *) printf '%s=%s ' "$r" "$r" ;;
     esac
   done
@@ -184,6 +187,12 @@ if [ -n "$plants" ]; then
   # the acts' control); the reference's rows and none's are still faults
   bad=0
   for r in $routes; do
+    # a route beside the plants (the pass unplanted, abfc's C): equal on every text, else a fault
+    case $r in plant-*) ;; *)
+      c=$(awk -F'\t' -v r="$r" '$3 == r && $1 != "equal" { print $2 }' "$w/rows.tsv" | sort -u | head -3 | paste -sd' ')
+      if [ -z "$c" ]; then echo "   ok   route $r beside the plants: equal on every text"
+      else echo "   FAIL route $r beside the plants: not equal on $c"; bad=$((bad + 1)); fi
+      continue ;; esac
     m=${r#plant-}; p=$(awk -v m="$m" '$1 == m { print $2 }' "$plants")
     c=$(awk -F'\t' -v r="$r" '$3 == r && $1 != "equal" { print $2 }' "$w/rows.tsv" | sort -u | wc -l)
     by=$(awk -F'\t' -v r="$r" '$3 == r && $1 != "equal" { print $2 }' "$w/rows.tsv" | sort -u | head -3 | paste -sd' ')
