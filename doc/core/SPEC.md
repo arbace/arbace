@@ -2282,8 +2282,9 @@ arbace.cpp.lower lowers it for ci (llvmi's `*ci*`), its node program the same co
   ci: gp_offset 48 and fp_offset 176 (every register used, so clang's inline va_arg code takes the overflow path),
   overflow_arg_area ci's own va_list (`vastart` at offset 8: the frame's first variadic slot) and reg_save_area none;
   `llvm.va_copy` copies its 24 bytes; `llvm.va_end` is nothing. The `va_arg` instruction is `vaarg` at the overflow area (the
-  next slot, the area advanced by the size rounded to 8). A va_list given to libc's v* functions (the lowering's
-  `va-list-args`) is passed as its overflow area, ci's va_list. A place given to va_start or va_copy takes at least 24 bytes
+  next slot, the area advanced by the size rounded to 8). A va_list given to libc's v* functions
+  is passed as its address, ci's va_list being the same struct since after-tag 276 (native-runtime-1222; its overflow area was
+  passed before, which C's `vsnprintf` then read as the struct). A place given to va_start or va_copy takes at least 24 bytes
   aligned 8 (the lowering's small-tails: IR written for lli's interpreter allocates one pointer).
 - **blockaddress and indirectbr.** A block's address is a token, a small integer distinct for each (function, block) of the
   module, numbered from 1 over the globals then the defines in the module's order (the composed path's order in 20041214-1,
@@ -2322,8 +2323,8 @@ layout) on the three sides, each its header's lines; llvm-dl32-ptr.ll (i686's la
 
 **The controls** (`*eh-mutant*`, set by `DIRECT_EH_MUTANT` in llvm-direct's control loop, 820-eh-5): `fpclass-quiet` (a NaN's
 quiet bit read inverted), `frexp-no-exp` (the exponent written over the fraction's field), `sat-wraps` (uadd.sat not
-saturated) on llvm-intrin.ll; `va-overflow-at-0` (ci's va_list written at the va_list's start), `vlist-struct` (vprintf given
-the va_list's address) on llvm-va.ll; `indirectbr-next` (each destination's token one off), `ptrtoint-whole` (the truncation
+saturated) on llvm-intrin.ll; `va-overflow-at-0` (ci's va_list written at the va_list's start), `vlist-area` (vprintf given
+the va_list's overflow area) on llvm-va.ll; `indirectbr-next` (each destination's token one off), `ptrtoint-whole` (the truncation
 dropped: caught by a zext of a truncated address, every other use wrapping it again), `odd-container` (an i24's store writing its container's 4 bytes) on llvm-misc.ll: each run must fail its fixture on ci
 and on the evaluator; `layout-any` (another layout taken whatever the module observes): llvm-dl32-ptr.ll must then be emitted.
 The rules without a control of their own: returnaddress (0 at every call site compares equal, as LLVM's same site does: the
@@ -16445,7 +16446,9 @@ only an executable's own code has one (§31). So in flatrun's native run, each a
 **gc: the design** (CR11-W45, not built). The question was whether gc's objects can be the managed units' objects, so that no
 second heap comes to be. They can, and only one way keeps it to one heap:
 - **One heap means Go's.** Every managed world's objects are Go objects under one collector (§36.1). Wasm's gc objects already
-  are too: wai's `Struct` and `Array`, used by corewasm's evaluator (§22.6) and by w2g's programs.
+  are Go objects: wai's `Struct` and `Array`, used by corewasm's evaluator (§22.6) and by w2g's programs. (Corrected by
+  §22.19, CR11-W47: wai's store holds every object it made, a reference being an index into it, so one heap holds them and
+  nothing collects them.)
 - **The flat world cannot hold them.** A flat world holds no Go pointer in its memory (CR4b-Q7). It holds a managed object
   only by a handle of §20.5's table, and that table is a root. So a gc reference in flat code would be a cell, a lookup and a
   drop for each value. A cycle through such cells is never collected (§36.4), and gc programs make cycles of references.
@@ -16516,8 +16519,8 @@ are now deep#2, 3 and simd#12, 13, 24.
 
 **CR11-W45: gc's objects.**
 - (a) **The managed units' objects.** A module that holds a gc value is compiled by §32's compiler, its target over wai's
-  machine, so its objects are wai's under Go's one collector, and it is stored by `managedstore`. Flat and managed modules link
-  through §20's boundary. Large: a target, a rule for splitting a script, and the boundary.
+  machine, so its objects are wai's on Go's one heap (collected or not: CR11-W47), and it is stored by `managedstore`. Flat
+  and managed modules link through §20's boundary. Large: a target, a rule for splitting a script, and the boundary.
 - (b) A heap in linear memory with a collector of our own: a second heap, its own collector, and stack maps in both ISAs.
 - (c) Objects bump-allocated in linear memory and never freed: contained, but a second heap that only grows.
 - *Recommended: (a). Not built (not contained). (b) and (c) are rejected because each makes a second heap.*
@@ -16525,6 +16528,134 @@ are now deep#2, 3 and simd#12, 13, 24.
 **CR11-W46: the imports.** (a) **Both kinds stay refused, each reason saying which it is**: of nothing (a definition, never
 linked), or of a module refused (that module's class). (b) Run a definition's other rows by linking nothing: no row of those
 modules runs anyway. *Recommended: (a).*
+
+### 22.19 gc as managed units (wasm-gc-1223, 2026-12-23): the split, the evaluator's own steps, the compiled side
+
+CR11-W45 (a) as designed in §22.17, built in steps. A module that holds a gc value is a managed unit: the flat program does not
+take it, and its rows are the managed side's, run by the core's evaluator over wai's machine (§22.6) and judged as the flat
+rows are.
+
+**What wai's objects are** (CR11-W47). §22.17 said wai's objects were under Go's one collector. They are on Go's one heap, but
+nothing collects them. A reference in wai's `V` is an index into `Store.Objs`, a slice that only grows (`addObj`,
+go/arbace/wai/store.ae), so the store is a root of every struct, array and exception a program made. That is how wai and w2g
+behave today. There is no second heap: the objects are Go's, not linear memory's. The §36.4 argument against a handle table
+holds for this index table too.
+
+**The split** (CR11-W48). A script is one flat program, as before (§22.10), with these exceptions:
+- **A module that holds a gc value.** The flat program refuses such a module as `gc`, as before (a struct, an array, i31, any,
+  eq, an exact type, among its locals, parameters, results, globals, tables or imports). That refusal now means "a managed
+  unit". **A flat module that imports something of a gc type holds a gc value, so it is managed too**, by this rule and not
+  by a refusal of its own: only a managed unit can export a thing of a gc type, so its refusal is the next case's.
+- **A module that imports from a module refused for gc.** It is refused `import` ("…, whose module is refused (gc)", §22.17)
+  and is managed too: it links with a managed unit, so it is one.
+- **The managed side's run.** Every script that holds such a module also runs whole on the managed side (`bin/lib/core/wasm-flat`'s
+  `flat_managed`: wasm-run's `wasm_prepare` and `wasm_twin` with corewasm's waicore). The judge
+  (`arbace.kernel.wasmflat.run judge WORK SIDE RECORD MANAGED`) takes each row the flat program refused so from that run,
+  with its message's row beside it.
+- **What the flat program keeps.** The rows of the script's flat modules stay the flat program's. A flat module that a managed
+  one never links with has its rows judged where it runs.
+- **A managed unit that imports from a module the flat program instantiated** (a gc module, or one that imports from one).
+  The managed side runs the whole script, the provider included, so the managed unit's rows are right there, and they are
+  taken from it. What goes wrong is the flat program's copy of the provider: the managed unit's writes to its memory, tables or
+  globals are not in it. So from that point on, the provider's rows are refused by name, `gc-link`, and so are the rows of any
+  module that links with the provider afterwards (CR11-W50). Its earlier rows stay the flat program's, and so do the rows of
+  every module a managed unit never links with. This holds until §20's boundary is built between the two.
+  - *Refused, rather than taken from the managed side:* a provider's later rows taken from the managed side would make one
+    instance judged half by each program. The refusal names the managed unit and the import, so the count of rows the boundary
+    would bring is in the census.
+  - *Step 1 had it otherwise* (the reader's M1 and M2, wasm-gc's review): step 1 refused the gc module's own rows, which were
+    right, and kept its provider's, which were wrong. It also missed a module importing from a gc module and from a flat one.
+    Two probes are now fixtures, each failing first at 49a868b5a3:
+    - wasm-flat-gc.wast's #9: `got 0000000000000000, not i32:0000002a`;
+    - wasm-flat-gc-link.wast's #5: the same failure.
+    
+    `bin/core-kernel wasm-flat --gc` (in `--controls` too) holds every row of both to test/core/kernel/wasm-flat-gc.rows. Its
+    controls are the harness's mutants:
+    - `no-gc-link` (the provider's rows kept) fails both rows;
+    - `gc-link-gc-only` (only a gc module's links count) fails #9 alone.
+
+**The evaluator's own steps for gc** (CR11-W49).
+- **Before, leaves.** Until now these instructions were the evaluator's leaves: one-instruction codes run by wai's
+  interpreter.
+- **Now, own steps calling one body.** Each is now the evaluator's own step (go/arbace/corewasm/gc.ae), and the step calls
+  one body per instruction in wai's twin surface (go/arbace/wai/twin.ae). The compiled side calls the same bodies, so the core
+  has one text of each. wai has two more of its own, written separately: its interpreter's cases (go/arbace/wai/exec.ae, from
+  `struct.new` on) and w2g's cases generated from them (go/arbace/wai/w2gcases.ae). Nothing yet makes them call the twin's.
+  One text in wai too is a later step: exec calling twin.ae's bodies moves wai's interpreter, and with it its key and its
+  records (the reader's L2).
+  - `StructNew`, `StructNewDefault`, `StructGet` (`_s`'s sign extension), `StructSet`;
+  - `ArrayNew`, `ArrayNewDefault`, `ArrayNewFixed`, `ArrayGet`, `ArraySet`, `ArrayLen`;
+  - `RefI31`, `I31Get`, `RefTest`, `RefCast`.
+- **Type ids.** A type index is read as its canonical id from the running instance's module, once per module.
+- **What stays a leaf.** A descriptor's operations (custom descriptors), `array.copy`, `fill` and `init`, `array.new_data` and
+  `_elem`, `ref.eq`, `ref.is_null`, `ref.as_non_null`, and the conversions between any and extern.
+- **The check.** wasm-run-sample's own-steps check now fails when one of gc's own instructions runs as a leaf.
+- **The keys** (the reader's L3). twin.ae is under `go/arbace/wai/`, which the groups `:wai`, `:wai-go`, `:wasm`,
+  `:wasm-web`, `:jsi-shim` and `:jsi-bun` hold. So every step that declares one of those groups runs again:
+  - wasm's crop fragment (test/gate/crops/wasm.edn): wai-check, wai-go, wai-go-aot, wai-aot, wasm-essential, wasm-wast,
+    wasm-roundtrip and wasm-rt-judges;
+  - the core's: core-wasm, core-wasm-sample, core-wasm-run-sample, core-wasm-flat, core-attach, core-inventory,
+    core-js-run-shim and core-js-run-hosts;
+  - jsi's: jsi-shim, jsi-page, jsi-page-essential, jsi-programs, jsi-fma-check and the jsi-bun steps.
+
+  It is outside `gate_key` and the runtime's key. No record of wai's has to be made again: exec is unchanged, and the twin's
+  bodies run only in corewasm.
+- **A managed side that does not build or run** fails by name (`FAIL managed: ...` and `core.wasm flat managed: FAILED`). Its
+  rows would otherwise stand as refused (gc), which the judge counts as no difference (the reader's L1).
+
+**Judged** (this host, arm64, stage 0; `bin/core-kernel wasm-flat --only` the 15 core gc scripts that need no import:
+array, array_copy, array_fill, array_init_data, array_init_elem, array_new_data, array_new_elem, br_on_cast, br_on_cast_fail,
+extern, ref_cast, ref_eq, ref_null, ref_test, struct):
+- **Failing first** (at ef1ebed3eb): 2 verdicts equal to wai's record and 584 refused, all `gc`. 45 modules (222 of core gc's 248
+  functions) are refused.
+- **After, on the evaluator:** 700 equal, 0 different, 0 refused. 698 of them are the managed side's; 0 modules were refused by
+  its loader.
+- **The four core gc scripts with imports, after the cure of CR11-W50** (`--only` i31, table_init, table_init64, type-rec):
+  2854 equal, 0 different, 0 refused, 78 of them the managed side's. i31.wast's gc module imports a global of a flat module
+  that has no rows after it, so nothing is refused gc-link there.
+- **`bin/core-kernel wasm --run` on the same scripts:** 700 equal to wai's record and to wai's run here. The leaves left are
+  the ones named above.
+- **wasm-run-sample.wast:** its ninth module (command 274: a subtype's struct cast to its supertype, a test of the subtype,
+  i31's two signs, a packed array read signed, a cast that must fail) gives 8 rows, each passing on the evaluator and on wai.
+  Two controls more in wasm-run-controls.txt, each a unit's text changed, each failing its row:
+
+| Control | Change | Fails |
+|---|---|---|
+| cast-any | the failing cast's target `(ref null 0)` made `(ref null any)`: ref.cast no longer traps on the wrong type | #275 |
+| i31-unsigned | i31.get_s's `:signed true` made `false`: the sign extension dropped | #276 |
+
+### 22.20 Decisions wasm-gc adds (CR11-W47 to CR11-W50), not ruled: what is built carries the recommended option
+
+**CR11-W47: wai's store.**
+- (a) **As it is, built.** One heap (Go's), nothing collected: a reference is an index into a store that only grows, as in
+  wai and w2g today.
+- (b) References as Go pointers in `V`, so Go's collector reclaims what no root reaches. This changes wai's value type, its
+  machine, w2g and the twin, and moves wai's key and records.
+- *Recommended: (a) now, (b) as a task of its own.*
+
+**CR11-W48: the split of a script.**
+- (a) **By module, built.** A module that holds a gc value (an import of a gc type included), or that imports from such a
+  module, is a managed unit. Its rows come from the script's run on the managed side; every other row is the flat program's.
+- (b) By script: every module of a script that holds one gc module is managed. This is simpler, but flat modules that never
+  meet gc would leave the flat side.
+- *Recommended: (a).*
+
+**CR11-W49: gc's instructions on the managed side.**
+- (a) **The evaluator's own steps, one body each in wai's twin surface, built.** The compiled side calls the same bodies, so
+  the core has one text of each instruction. wai's interpreter and w2g keep their own until exec calls the twin's, a later
+  step.
+- (b) Leaves, as before: wai's interpreter runs each as a code of one instruction. A compiled program would still call the
+  interpreter.
+- *Recommended: (a).*
+
+**CR11-W50: a managed unit that imports from a flat module.**
+- (a) **The provider's later rows refused by name, `gc-link`, built** (and the rows of what links with it after). Its state
+  would otherwise exist twice, and the flat program's copy would miss the managed unit's writes. The managed unit's own rows
+  are the managed side's, which runs the whole script. (Step 1 refused the managed unit itself, and only a gc module: the
+  reader's M1 and M2.)
+- (b) §20's boundary between the flat program and the managed side: the import reached through an adapter, a reference by
+  the handle table. The table is a root, and a cycle through it is never collected (§36.4).
+- *Recommended: (a) until (b) is built.*
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
@@ -28517,7 +28648,7 @@ where the text holds a lone surrogate, which UTF-8 writes as `?`.
 
 The key holds every namespace loaded (not a list of the stage's: a list is what goes stale), the executable, the data files, every
 dynamic var of the stage's namespaces but those its parts hold, and every variable of the environment with one of the tools'
-prefixes (ARBACE_, CGO_, C2R_, CI_, CORE_, FLAT, GO, REPR_) but those that choose no output (`quiet-env`). The judge lists the variables the
+prefixes (ARBACE_, CGO_, C2R_, CI_, CORE_, DIRECT_, FLAT, GO, REPR_) but those that choose no output (`quiet-env`; the heavy lock's slot and the caches' place among them). The judge lists the variables the
 loaded namespaces name in a `System/getenv` and fails on one of another prefix that it does not know to be no input.
 
 The vars a stage's parts hold are given by their whole names (NS/NAME). One that is no dynamic var of the stage's namespaces stops the
@@ -28526,6 +28657,8 @@ store, said: the var moved, and its new home is in no key (cfacts-1222 moved cgo
 A source read for the key after the program loaded it may be another text by then: DH3b's H1. So the store takes the stamp of
 `bin/lib/code-stamp.bash`, made before the program starts (`arbace_tool` makes it when a store is named). Without a stamp there is no
 store, and it is said. When a source moves, or a namespace is loaded after the store was opened, nothing more is written.
+
+`key-lines` gives the code's and the switches' lines; the libraries of C++'s and Rust's runtimes are keyed by the same (BACKEND-PILOT.md §34.2).
 
 ### 39.3 A stage that reads facts of other units (arbace.kernel.asked)
 

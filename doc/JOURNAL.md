@@ -1687,3 +1687,24 @@ The choices of §15.7.3 are built as recommended, not ruled.
 - **A control that proved nothing:** managed-js's `skip-handler` never built for JavaScript's target; it builds now and is found at `bigmix`.
 - The prune of kept builds knows directories named by 32 hex digits too; stale sentences of three documents corrected, the JVM's monitors among them.
 - **Left:** test/gate/loads.edn lacks three files until an audited run (`bin/gate --loads-update`). Owed: core-js-run-shim's record, one rebuild of C++'s runtime for ci (its key moved by a comment).
+
+## 2026-12-23 06:37 UTC: WebAssembly's garbage-collected objects run on the core (wasm-gc-1223, step 1)
+
+- **A module that holds a struct, an array or an i31** is a managed unit: the flat program does not take it, and the core's evaluator runs it over wai's machine (doc/core/SPEC.md §22.19). `struct`, `array`, `i31`, `ref.test` and `ref.cast` are the evaluator's own steps, each over one body in `go/arbace/wai/twin.ae`; descriptors, `array.copy` and its like stay leaves.
+- **The specification's gc scripts:** 2,854 rows equal to wai's record, none different, none refused; the flat sample 9,194 equal. On the Mac.
+- **A managed unit and a flat module that share state** hold two copies of it. The review found that the wrong side's rows were refused and the stale ones kept. Now the provider's rows after that point are refused by name (`gc-link`); two scripts that failed before are fixtures, with a control for each half of the rule. Joining the two needs the boundary of §20.
+- A managed side that does not build fails by name, where its rows were counted as refused before.
+- **Said as it is:** nothing collects those objects yet; wai's interpreter and its generated cases hold their own two texts of the same instructions.
+
+Decisions CR11-W48 to W50 are built as recommended, not ruled. Next: the same modules compiled (managedc-wasm).
+
+## 2026-12-23 06:55 UTC: C++'s and Rust's runtimes as native code, and native images loaded by their seal (native-runtime-1222, native-load-1223)
+
+- **The runtime libraries are the core's own native units.** libstdc++, libc++abi and libunwind for C++, core, alloc and std for Rust are lowered from their LLVM modules, printed once and kept by their bytes (doc/core/BACKEND-PILOT.md §34); a program links them, so an exception thrown in native code is caught in native code. On arm64: 198 and 120 units, four programs 4 of 4, 1,957 functions native, none refused.
+- **Every module's constructors and destructors** run in the link's order, by the arrays and their priorities; a destructor of a `thread_local` that throws ends the program as clang's does.
+- **A native image is checked once.** The check's verdicts, the text's SHA-256 and the emitter's key are sealed into a binary form, loaded without reading an instruction (§35). An image of another text, another emitter or another check is refused by name; so is a changed byte anywhere. A kept image whose key moved is made again. 13 of 13 rows on amd64 and on arm64.
+- **The reviews** (non-authors, twice each) found two HIGHs in the first: a library whose key missed a unit's failure, and only one module's constructors run. In the second none; its findings on what a seal promises are cured.
+- **Named and left:** on the composed road only one module's constructors run (llvm-composed-1223, in work); Rust's uncaught panic that crosses a cleanup; what a start still reads of a unit's text (unit-load-1223, in work).
+- **Owed at the final head:** the runtimes' whole list, llvm-native's default sample, unit-stores' sample, the lists of wasm-flat and mlir-flat by sealed images.
+
+Decisions CR12-P111 to P122 are built as recommended, not ruled.
