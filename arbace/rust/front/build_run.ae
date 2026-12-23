@@ -5264,7 +5264,10 @@
                                                    ;; kept by the builder)
                                                    (when-let [[d args] (:nc (meta v))]
                                                      (when (number? d)
-                                                       (when-let [[d' args'] (mono/resolve-const n d args)]
+                                                       (when-let [[d' args'] (or (mono/resolve-const n d args)
+                                                                                 ;; an inherent impl's constant (`Self::S`, S = R * C), a
+                                                                                 ;; trait's default value
+                                                                                 (when record-less? (mono/resolve-program-const n d args)))]
                                                          (let [args' (vec (remove c/region? args'))]
                                                            (if (empty? args')
                                                              (get const-by-def d')
@@ -5292,7 +5295,14 @@
                                             v (try (let [{:keys [bytes relocs ty] :as r} (binding [*const-call* call *arg-values* nil]
                                                                                           ;; K2 (G5): with no record, the types' layouts mono's (an
                                                                                           ;; inline const's size_of, offset_of)
-                                                                                          (eval-promoted b nil nil nil nil nil
+                                                                                          ;; (a string's or a borrowed value's bytes in the
+                                                                                          ;; evaluating body's data: `const NAME: &str`)
+                                                                                          (eval-promoted b (when (and record-less? *data-alloc*)
+                                                                                                             (fn [_ id] (let [bs (or (alloc-bytes b id) (throw (ex-info (str "no bytes for allocation " id) {})))]
+                                                                                                                          [(*data-alloc* {:bytes bs :align 1 :relocs []}) (count bs)])))
+                                                                                                         (when record-less? *data-alloc*)
+                                                                                                         (when record-less? (fn [tyf vidx fields] (variant-bytes (mono/type-layout-form n tyf) vidx fields)))
+                                                                                                         nil nil
                                                                                                          (when record-less? (fn [tyf] (mono/type-layout-form n tyf)))
                                                                                                          local-const true))]
                                                      (cond (and (empty? relocs) (scalar-kind (or ty (:ret b))) (seq bytes))
@@ -5303,7 +5313,8 @@
                                                    (catch Throwable e
                                                      (when (System/getenv "RF_PROMOTED_TRACE") (.printStackTrace e))
                                                      nil))]
-                                        (when-not (map? v) (swap! const-vals assoc text v))
+                                        ;; (nothing kept of a value with pointers asked for where no allocation can be made)
+                                        (when-not (or (map? v) (and (nil? v) record-less? (nil? *fn-alloc*))) (swap! const-vals assoc text v))
                                         v))))))
                     ;; K2 (G10): a body refused for a value path resolved nowhere (build's *refuse-unresolved*, E0425) refuses
                     ;; the program, as rustc's resolver does before any body is built: a static's initializer's included,
@@ -5509,7 +5520,9 @@
                         ;; (queue 600e (census vectors): a library constant's whole value, pointers too, as lib-unit's facts give it:
                         ;; io::Error::WRITE_ALL_EOF in io::Write::write_all, fix-uneval's allocation of it)
                         ;; (queue 600k: and a generic one at the instance's concrete arguments, as the plan's trial took it)
-                        :const-whole (fn [_ _ v]
+                        ;; (and, with no record, a constant of the program's: a string's, a tuple's, an array's, `let s = NAME;`)
+                        :const-whole (fn [text tyf v]
+                                      (or
                                        (let [[d as] (:nc (meta v))
                                              ;; (queue 600e, 600e-85: a generic item's inline const at its :inline-args)
                                              as (if (and (nil? d) (seq (:inline-args (meta v)))) (:inline-args (meta v)) as)
@@ -5519,7 +5532,8 @@
                                                      *normalize-ty* (fn [t] (mono/normalize-ty n t))
                                                      *resolve-call* (fn [d args] (mono/resolve-call n d args))
                                                      *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))]
-                                             (eval-const-whole d unit-variant (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t))) as)))))
+                                             (eval-const-whole d unit-variant (fn [tyf] (when-let [t (:tc (meta tyf))] (*type-layout* t))) as))))
+                                       (when record-less? (let [r (try (local-const text tyf v) (catch Throwable _ nil))] (when (map? r) r)))))
                         ;; RF17: a closure's reified pointer's symbol (its ClosureOnceShim's), counted
                         :closure-fnptr (fn [tyf] (let [s (try (mono/closure-once-symbol n tyf) (catch Throwable _ nil))]
                                                    (fact! :closure-shims (some? s)) s))

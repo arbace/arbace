@@ -767,7 +767,8 @@
             ;; a projection self type whose associated type's own bounds name the trait at its arguments (alloc's Cow::deref,
             ;; `owned.borrow()` on <B as ToOwned>::Owned: ToOwned's `type Owned: Borrow<Self>`, not the blanket Borrow<T> for T)
             ;; (its bounds' supertraits' too: `type A: V`, `V: Into<f64>`; several that fit what is not known yet leave it open)
-            abound (when (and trait (empty? envs) (= :proj (first st)))
+            ;; (an opaque type's item bounds too: `impl Get<u8> + Get<u16>`)
+            abound (when (and trait (empty? envs) (#{:proj :opaque :ext-opaque} (first st)))
                      (let [args-of (fn [b] (vec (take (dec (count b)) targs)))
                            fits (filterv (fn [b] (or (nil? targs) (let [s (snapshot) ok (unify-all (vec (rest b)) (args-of b))] (rollback! s) ok)))
                                          (alias-trait-bounds st trait))]
@@ -944,6 +945,13 @@
             more (vec (distinct (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo)))))]
         (recur more seen (into out todo) (inc n))))))
 
+(defn- opaque-self "CL, an opaque type T's item bound, its placeholder Self T" [cl t]
+  (cond (= [:param -2 "impl"] cl) t
+        (and (vector? cl) (= :opaque (first cl))) cl   ; (another opaque type's placeholder is its own)
+        (vector? cl) (mapv #(opaque-self % t) cl)
+        (map? cl) (into {} (for [[k v] cl] [k (opaque-self v t)]))
+        :else cl))
+
 (defn- alias-bound-projection
   "An alias self type's item bounds (the crate's associated types' explicit_item_bounds; an opaque type's bounds): a
   projection clause on the alias for AD, its term"
@@ -974,7 +982,10 @@
                           (or (fitting-projection sups ad args)
                               (let [seen (into seen todo)]
                                 (recur (vec (distinct (remove seen (filter #(= :trait (first %)) sups)))) seen (inc n))))))))))
-      (:opaque :ext-opaque) (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl))) (nth cl 3))) (opaque-clauses self))
+      ;; an opaque type's own, then its trait bounds' supertraits' (`impl Sup`, `Sup: Get<u8, O = i32>`); the one its arguments fit
+      (:opaque :ext-opaque)
+      (or (fitting-projection (for [cl (opaque-clauses self) :when (and (= :proj (first cl)) (= ad (second cl)))] (opaque-self cl self)) ad args)
+          (fitting-projection (for [b (opaque-trait-bounds self) cl (trait-supers (second (opaque-self b self)))] cl) ad args))
       nil)))
 
 (defn- resolve-vars
@@ -995,14 +1006,21 @@
 
 (declare normalize* enum? discr-ty)
 
+(def ^:dynamic *normalizing* "The projections whose normalization is under way (the projection cache's InProgress entries)" #{})
+
 (defn normalize
-  "normalize* with a body's cache of the projections that have no variables (their normal form is fixed)"
+  "normalize* with a body's cache of the projections that have no variables (their normal form is fixed). A projection asked for while
+  it is being normalized is left as it is (project.rs' opt_normalize_projection_term, ProjectionCacheEntry::InProgress): the clause
+  `A::Output: Add<B, Output = A::Output>` is compared with `A::Output` itself, whose normal form asks that clause; nothing found
+  within such a question is cached but the outermost's"
   [t]
   (let [t (resolve-vars t)]
-    (if (and *norm-cache* (not (raw-var? t)))
-      (or (get @*norm-cache* t)
-          (let [r (normalize* t)] (when-not (raw-var? (resolve-vars r)) (swap! *norm-cache* assoc t r)) r))
-      (normalize* t))))
+    (cond (contains? *normalizing* t) t
+          (and *norm-cache* (not (raw-var? t)))
+          (or (get @*norm-cache* t)
+              (let [r (binding [*normalizing* (conj *normalizing* t)] (normalize* t))]
+                (when-not (or (seq *normalizing*) (raw-var? (resolve-vars r))) (swap! *norm-cache* assoc t r)) r))
+          :else (binding [*normalizing* (conj *normalizing* t)] (normalize* t)))))
 
 (defn- clause-projection
   "The projection <ARGS0 as Trait<..>>::AD by a clause (project.rs' candidates before the impls), its term, nil, or :ambiguous: a rigid
@@ -1385,23 +1403,30 @@
               (rollback! s)
               (boolean r)))))
 
+(defn- rigid? "A type parameter, an alias or an opaque type" [t] (contains? #{:param :proj :opaque :ext-opaque} (first t)))
+
 (defn- deref-target
-  "One overloaded autoderef step: `<T as Deref>::Target` from the impl of Deref for T"
+  "One overloaded autoderef step (autoderef.rs' overloaded_deref_ty): `<T as Deref>::Target` from the impl of Deref for T; a rigid
+  type's by its bounds (`X: Deref<Target = [i32]>`), normalized, itself the next step where no bound says it"
   [t]
   (let [s (snapshot)]
+    (if (rigid? t)
+      (let [ok (binding [*strict-params* true] (or (impls-for t "core::ops::deref::Deref" nil) (alias-implements? t "core::ops::deref::Deref")))]
+        (rollback! s)
+        (when ok (deep [:proj "core::ops::deref::Deref::Target" [t]])))
     (if-let [[ip args _] (let [r (impls-for t "core::ops::deref::Deref")] (when (and (vector? r) (not= :env (first r))) r))]
       (let [tgt (if (number? ip)
                   (some (fn [d] (when (and (= ip (:parent d)) (= [:type "Target"] (:data d))) (erase (c/subst (c/type-of (:id d)) args)))) (c/defs))
                   (some (fn [[n k _ v]] (when (= n "Target") (erase (c/subst (c/sty->ty v) args)))) (:items (get (:impls c/*si*) ip))))]
         (let [tgt (some-> tgt deep)] (rollback! s) tgt))
-      (do (rollback! s) nil))))
+      (do (rollback! s) nil)))))
 
 (defn- autoderef
   "Autoderef's steps of T: references, then Deref impls (at most 8)"
   [t]
   (loop [t (shallow t) acc [t] n 0]
     (let [nx (cond (= :ref (first t)) (shallow (nth t 3))
-                   (and (= :adt (first t)) (< n 8)) (some-> (deref-target t) shallow)
+                   (and (or (= :adt (first t)) (rigid? t)) (< n 8)) (some-> (deref-target t) shallow)
                    :else nil)]
       (if (and nx (< n 8)) (recur nx (conj acc nx) (inc n)) acc))))
 
@@ -1578,9 +1603,11 @@
   "RF13e: a projection's item bounds of TR (std's from its interface), the trait arguments of each at the projection's (`<T as
   DiscriminantKind>::Discriminant: PartialEq`'s [the projection, the projection]): its own, else the bounds' supertraits', every level,
   as elaborate.rs does (queue 600c: FloatExt::integer_decode's `bits & Self::EXP_MASK` on `<Self as Float>::Int` under `type Int: Int`,
-  Int's `BitAnd<Output = Self>`)"
+  Int's `BitAnd<Output = Self>`); an opaque type's, the same"
   [self tr]
-  (when (= :proj (first self))
+  (case (first self)
+    (:opaque :ext-opaque) (seq (for [cl (opaque-trait-bounds self) :when (= tr (first (second cl)))] (vec (second (second (opaque-self cl self))))))
+    :proj
     (let [[_ sad sargs] self
           bounds (if (number? sad)
                    (try (c/item-bounds sad) (catch Throwable _ []))
@@ -1591,7 +1618,8 @@
         (when (and (seq todo) (<= n 8))
           (or (seq (for [cl todo :when (= tr (first (second cl)))] (vec (second (second cl)))))
               (let [seen (into seen todo)]
-                (recur (vec (distinct (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo))))) seen (inc n)))))))))
+                (recur (vec (distinct (remove seen (filter #(= :trait (first %)) (mapcat #(trait-supers (second %)) todo))))) seen (inc n)))))))
+    nil))
 
 (defn- alias-trait-bound-args "The first of alias-trait-bounds" [self tr] (first (alias-trait-bounds self tr)))
 
@@ -2189,7 +2217,7 @@
   (let [v (c/path-parent p)]
     (if (get (:adts c/*si*) v) v (c/path-parent v))))
 
-(declare probe-assoc-fn std-variant)
+(declare probe-assoc-fn std-variant enum? variants-any variant-name variant-ctor-kind)
 
 (defn- path-base
   "What the last segment of PATH is looked up in, a res-def: resolve's at the place it is written (the :base of its scope: the blocks'
@@ -2200,21 +2228,21 @@
         (when res (let [r (c/res-def (assoc p :res [res]))] (when-not (= :unresolved (first r)) r)))
         (c/res-def (assoc p :res nil)))))
 
-(defn- type-relative-value
-  "A value path `Type::name` (its prefix a type): the associated function an inherent impl or a trait gives the type"
-  [e]
-  (let [path (:path e) segs (:segs path)]
-    (or
-     ;; a longer path an expansion wrote (`$crate::vec::Vec::new`): its prefix a std or local type by the written names
-     (when (> (count segs) 2)
-       (let [r (path-base path)]
-         (when (and (#{:ext :local} (first r)) (#{"Struct" "Enum" "Union"} (nth r 2)))
-           (let [raw [:adt (second r) (fresh-args (second r))]]
-             (when *user-self* (reset! *user-self* raw))
-             (not-in-scope! (:scope path) raw (:ident (peek segs)) #(probe-assoc-fn [:adt (second r) (fresh-args (second r))] (:ident (peek segs))))))))
-    ;; (queue 566 (C6 L1): or a longer one whose prefix is no ADT, an alias: `libc::c_int::MAX`, the prefix's partial resolution
-    ;; at its span, std's READ_LIMIT)
-    (when (>= (count segs) 2)
+(defn- variant-in
+  "The variant NM of the type T where it is an enum (resolve_fully_qualified_call's, `Al::V` of `type Al = En`), its def or std's path"
+  [t nm]
+  (let [st (shallow t) adt (second st)]
+    (when (and (= :adt (first st)) (enum? adt)) (some #(let [v (if (map? %) (or (:path %) (:id %)) %)] (when (= nm (variant-name v)) v)) (variants-any adt)))))
+
+(defn- variant-value-ty "A variant named as a value at its enum's ARGS: its constructor function, or the enum" [vid args]
+  (cond (not= "fn" (variant-ctor-kind vid)) [:adt (if (string? vid) (c/path-parent vid) (:parent (c/def-of vid))) (vec args)]
+        (string? vid) [:fndef (str vid "::{constructor#0}") (vec args)]
+        :else [:fndef (:ctor (c/def-of vid)) (vec args)]))
+
+(defn- path-prefix-ty
+  "The type a value path's segments but the last name (`Self`, `Vec::<T>`, an alias), or nil"
+  [path]
+  (let [segs (:segs path)]
       (let [sp (:span path)
             bsegs (vec (butlast segs))
             base-name (str/join "::" (map :ident bsegs))
@@ -2237,7 +2265,26 @@
                           (try (c/res-def {:segs bsegs :res base-res :span psp}) (catch Throwable _ nil)))]
                   (if (and (#{:ext :local} (first r)) (#{"Struct" "Enum" "Union"} (nth r 2)))
                     [:adt (second st) (fresh-args (second st))]
-                    bty))
+                    bty))]
+        bty)))
+
+(defn- type-relative-value
+  "A value path `Type::name` (its prefix a type): the associated function an inherent impl or a trait gives the type"
+  [e]
+  (let [path (:path e) segs (:segs path)]
+    (or
+     ;; a longer path an expansion wrote (`$crate::vec::Vec::new`): its prefix a std or local type by the written names
+     (when (> (count segs) 2)
+       (let [r (path-base path)]
+         (when (and (#{:ext :local} (first r)) (#{"Struct" "Enum" "Union"} (nth r 2)))
+           (let [raw [:adt (second r) (fresh-args (second r))]]
+             (when *user-self* (reset! *user-self* raw))
+             (not-in-scope! (:scope path) raw (:ident (peek segs)) #(probe-assoc-fn [:adt (second r) (fresh-args (second r))] (:ident (peek segs))))))))
+    ;; (queue 566 (C6 L1): or a longer one whose prefix is no ADT, an alias: `libc::c_int::MAX`, the prefix's partial resolution
+    ;; at its span, std's READ_LIMIT)
+    (when (>= (count segs) 2)
+      (let [bsegs (vec (butlast segs)) base-name (str/join "::" (map :ident bsegs))
+            bty (path-prefix-ty path)
             ;; (the written self type as instantiate_value_path sees it, before its unification with the impl's: a path
             ;; without arguments all its parameters fresh variables, defaulted ones too)
             _ (when (and *user-self* bty)
@@ -2247,14 +2294,13 @@
                                         [:adt (second st) (fresh-args (second st))]
                                         bty))))]
         (when (and bty (not (#{:err :unknown} (first bty))))
-          (or (not-in-scope! (:scope path) bty (:ident (peek segs)) #(probe-assoc-fn bty (:ident (peek segs))))
-              ;; an enum's variant through a type (`Self::Auto`, an alias's): its constructor or its value
-              (let [st (shallow bty) nm (:ident (peek segs))]
-                (when (and (= :adt (first st)) (number? (second st)))
-                  (when-let [v (some #(when (and (= (second st) (:parent %)) (= "Variant" (:kind %)) (= nm (second (:data %)))) %) (c/defs))]
-                    (if-let [ctor (:ctor v)]
-                      (if (= "Ctor(Variant, Fn)" (:kind (c/def-of ctor))) [:fndef ctor (nth st 2)] st)
-                      st))))
+          (or ;; an enum's variant through a type (`Self::Auto`, an alias's): its constructor or its value, before any associated
+              ;; item (method/mod.rs' resolve_fully_qualified_call)
+              (when-let [vid (variant-in bty (:ident (peek segs)))]
+                (when-not (= "struct" (variant-ctor-kind vid))
+                  (note! e :variant vid)
+                  (variant-value-ty vid (nth (shallow bty) 2))))
+              (not-in-scope! (:scope path) bty (:ident (peek segs)) #(probe-assoc-fn bty (:ident (peek segs))))
               ;; a parameter's (a trait's Self): the trait's associated constant or function
               (when (= :param (first (shallow bty)))
                 (some (fn [g] (let [d (c/def-of (:def g))]
@@ -3163,6 +3209,23 @@
           (let [sn (snapshot)]
             (when-not (try (unify v (body-ty (:ty a))) (catch Throwable _ false)) (rollback! sn))))))))
 
+(defn- by-type
+  "A struct expression's or a pattern's PATH, resolved to RD, that names its struct or variant by a type (check_struct_path,
+  resolve_ty_and_res_fully_qualified_call): an alias of a struct (`At { .. }`), a variant through an enum's alias or `Self` (`Al::W(x)`):
+  [type variant-key args], or nil"
+  [path rd]
+  (cond (:lang path) nil
+        (and (#{:local :ext} (first rd)) (= "TyAlias" (nth rd 2 nil)))
+        (let [t (shallow (body-ty {:kind :path :path path}))]
+          (when (and (= :adt (first t)) (not (enum? (second t)))) [t (second t) (nth t 2)]))
+        (and (> (count (:segs path)) 1) (or (nil? rd) (#{:unresolved :self-alias} (first rd))))
+        (when-let [t (some-> (path-prefix-ty path) shallow)]
+          (when-let [v (variant-in t (:ident (peek (:segs path))))] [t v (nth t 2)]))
+        :else nil))
+
+(defn- by-type! "by-type, its variant noted on N for the builder" [n rd]
+  (when-let [[_ v :as r] (by-type (:path n) rd)] (note! n :variant v) r))
+
 (defn- struct-ty [e]
   (let [rd (if (:lang (:path e)) (when-let [p (c/lang (:ident (first (:segs (:path e)))))] [:ext p "Struct"]) (c/res-def (:path e)))
         ;; `Self { .. }` in an impl: the impl's self type's struct, at its arguments
@@ -3172,12 +3235,12 @@
              rd)]
     (case (first rd)
       :self-adt (let [[_ [_ id args]] rd] [[:adt id args] id args])
-      :ext (std-struct-ty (let [p (second rd)] (if (re-find #"\{constructor#\d+\}$" p) (c/path-parent p) p)))
+      :ext (if (= "TyAlias" (nth rd 2 nil)) (by-type! e rd) (std-struct-ty (let [p (second rd)] (if (re-find #"\{constructor#\d+\}$" p) (c/path-parent p) p))))
       :local (let [[_ id k] rd d (c/def-of id)]
                (cond (#{"Struct" "Union"} k) (let [args (fresh-args id)] (unify-written-args! (:path e) args) [[:adt id args] id args])
                      (= "Variant" k) (let [args (fresh-args (:parent d))] (unify-written-args! (:path e) args) [[:adt (:parent d) args] id args])
-                     :else nil))
-      nil)))
+                     :else (by-type! e rd)))
+      (by-type! e rd))))
 
 (defn- castable-lit?
   "An operand ExpectCastableToType reaches as a literal's expectation: a literal, under unary minus or not"
@@ -3229,6 +3292,30 @@
 
 (declare variants-any variant-name)
 
+(defn- past-item
+  "A qualified path with a name past its item (`<T as Tr>::I::f`) as that name looked up in the item's type"
+  [e]
+  (let [segs (vec (:segs (:path e)))]
+    (assoc e :seg (peek segs)
+           :qself {:node :ty :span (:span e) :kind :qpath :qself (:qself e) :position (or (:position e) 0) :path (assoc (:path e) :segs (pop segs))})))
+
+(defn- type-relative-expr-ty
+  "A path's last name looked up in a lowered type (`Pair::<u8, 4>::len`, `<<T as Tr>::I>::f`)"
+  [e]
+  (let [_ (doseq [l (ty-consts (:qself e))] (anon-const! l true))
+                               bt (body-ty (:qself e))]
+                           (let [ac (atom nil)
+                                 v (variant-in bt (:ident (:seg e)))
+                                 v (when-not (and v (= "struct" (variant-ctor-kind v))) v)
+                                 _ (when v (note! e :variant v))
+                                 t (or (when v (variant-value-ty v (nth (shallow bt) 2)))
+                                       (when-not (#{:err :unknown} (first bt)) (binding [*assoc-const* ac] (not-in-scope! (:scope (:path (:qself e))) bt (:ident (:seg e)) #(probe-assoc-fn bt (:ident (:seg e)))))) [:unknown])]
+                             (when (and *extra* @ac (not= :fndef (first t))) (note! e :named-const @ac))
+                             (when (and *extra* (= :fndef (first t)))
+                               (let [ip (impl-item-of (second t))]
+                                 (when-let [u (canonical-user-ty (second t) (user-impl-args ip (nth t 2)) (when ip [ip bt]))] (note! e :user-ty u))))
+                             t)))
+
 (defn check-expr
   "check_expr_with_expectation: E's type (recorded), EXPECTED a type or nil"
   [e expected]
@@ -3262,17 +3349,11 @@
           ;; on the lowered self type
           ;; (queue 600g: and an associated constant through it, `RawVec::<T>::MIN_NON_ZERO_CAP` in alloc's SpecFromIterNested:
           ;; THIR's NamedConst at the impl's arguments, as the qualified path's `<$t>::MIN`)
-          :type-relative (let [_ (doseq [l (ty-consts (:qself e))] (anon-const! l true))
-                               bt (body-ty (:qself e))]
-                           (let [ac (atom nil)
-                                 t (or (when-not (#{:err :unknown} (first bt)) (binding [*assoc-const* ac] (not-in-scope! (:scope (:path (:qself e))) bt (:ident (:seg e)) #(probe-assoc-fn bt (:ident (:seg e)))))) [:unknown])]
-                             (when (and *extra* @ac (not= :fndef (first t))) (note! e :named-const @ac))
-                             (when (and *extra* (= :fndef (first t)))
-                               (let [ip (impl-item-of (second t))]
-                                 (when-let [u (canonical-user-ty (second t) (user-impl-args ip (nth t 2)) (when ip [ip bt]))] (note! e :user-ty u))))
-                             t))
+          :type-relative (type-relative-expr-ty e)
           ;; a qualified path `<T as Trait>::item`: the trait's item with Self the type (its other arguments fresh)
-          :qpath (let [bt (body-ty (:qself e))
+          ;; (a name past the item, `<u8 as Has>::E::V`: looked up in the item's type)
+          :qpath (if (< (long (or (:position e) 0)) (dec (count (:segs (:path e))))) (type-relative-expr-ty (past-item e))
+                 (let [bt (body-ty (:qself e))
                        path (:path e) segs (:segs path)
                        nm (:ident (peek segs))
                        r (when (> (count segs) 1) (try (path-base path) (catch Throwable _ nil)))
@@ -3307,6 +3388,7 @@
                        ;; RF12: `<dyn Any + Send>::is::<T>` (no trait): the type's associated function, as a type-relative
                        ;; path's, its turbofish applied
                        (when (and (nil? tr) (= 1 (count segs)) (not (#{:err :unknown} (first bt))))
+                        (if (variant-in bt nm) (type-relative-expr-ty (assoc e :seg (peek segs)))
                          (binding [*assoc-const* (atom nil)]
                          (when-let [t (not-in-scope! (:scope path) bt nm #(probe-assoc-fn bt nm))]
                            ;; RF13b: an inherent associated constant (`<$t>::MIN` in Wrapping's impls): NamedConst
@@ -3315,8 +3397,8 @@
                              (when (and *extra* (= :fndef (first t)))
                                (let [ip (impl-item-of (second t))]
                                  (when-let [u (canonical-user-ty (second t) (user-impl-args ip (nth t 2)) (when ip [ip bt]))] (note! e :user-ty u))))
-                             t))))
-                       [:unknown]))
+                             t)))))
+                       [:unknown])))
           :path (do (doseq [seg (:segs (:path e)) a (:args (:args seg)) :when (and (map? (:const a)) (not (:node a)))] (anon-const! (:const a) true))
                     (binding [*user-self* (atom nil) *assoc-const* (atom nil) *user-args* (atom nil)]
                       (let [t (apply-turbofish e (path-ty e))
@@ -3717,18 +3799,38 @@
 
 (defn- bm-text [by-ref mutbl] (str "BindingMode(" (case by-ref :not "Yes(Not, Not)" :mut "Yes(Not, Mut)" "No") ", " (if mutbl "Mut" "Not") ")"))
 
+(defn- pat-const
+  "A path pattern that names a constant or, by a qualified path, a variant: {:ty T :const [DEF ARGS]}, {:ty T :variant V}, or nil"
+  [p]
+  (when (and (= :path (:kind p)) (not (:lang (:path p))))
+    (if (:qself p)
+      (binding [*extra* (atom {}) *facts* (atom [])]
+        (let [t (check-expr {:kind :qpath :hir-id ::pat :qself (:qself p) :position (:position p) :path (:path p) :span (:span p)} nil)
+              x (get @*extra* ::pat)]
+          (cond (:named-const x) {:ty t :const (vec (take 2 (:named-const x)))} (:variant x) {:ty t :variant (:variant x)})))
+      (let [rd (c/res-def (:path p))]
+        (cond (and (= :local (first rd)) (str/starts-with? (str (nth rd 2)) "Const")) {:ty (erase (c/type-of (second rd))) :const [(second rd) []]}
+              (and (= :ext (first rd)) (str/starts-with? (str (nth rd 2)) "Const") (get (:consts c/*si*) (second rd)))
+              {:ty (erase (c/sty->ty (:ty (get (:consts c/*si*) (second rd))))) :const [(second rd) []]}
+              (and (or (nil? rd) (#{:self-alias :prim :unresolved :param :self-param} (first rd))) (>= (count (:segs (:path p))) 2))
+              (binding [*assoc-const* (atom nil)]
+                (let [t (type-relative-value {:kind :path :path (:path p)})]
+                  (when-let [k @*assoc-const*] {:ty t :const (vec (take 2 k))}))))))))
+
 (defn check-pat
   "check_pat: P against EXPECTED; bindings into the atom ENV; DBM the default binding mode (:none, :ref, :ref-mut)"
   [p expected env dbm]
   (let [ex (shallow expected)
-        ;; peel references for non-reference patterns (match ergonomics)
-        [ex dbm] (if (and (#{:tuple :struct :tuple-struct :lit :path :range :slice :box} (:kind p)) (= :ref (first ex)))
+        pc (pat-const p)
+        ;; peel references for non-reference patterns (match ergonomics), not for a constant's path (AdjustMode::Pass)
+        pass? (and (:const pc) (= :ref (first (shallow (:ty pc)))))
+        [ex dbm] (if (and (not pass?) (#{:tuple :struct :tuple-struct :lit :path :range :slice :box} (:kind p)) (= :ref (first ex)))
                    (loop [t ex m dbm] (if (= :ref (first t)) (recur (shallow (nth t 3)) (if (or (= m :ref) (not (nth t 2))) :ref :ref-mut)) [t m]))
                    [ex dbm])]
     (when (and *extra* (:hir-id p))
       (note! p :ty ex)
       (when (#{:tuple :struct :tuple-struct :lit :path :range :slice} (:kind p))
-        (note! p :pat-adj (loop [t (shallow expected) acc []] (if (= :ref (first t)) (recur (shallow (nth t 3)) (conj acc t)) acc)))))
+        (note! p :pat-adj (loop [t (shallow expected) acc []] (if (and (= :ref (first t)) (not pass?)) (recur (shallow (nth t 3)) (conj acc t)) acc)))))
     (case (:kind p)
       :binding (let [by-ref (or (:by-ref p) (case dbm :ref :not :ref-mut :mut nil))
                      t (case by-ref :not [:ref [:re-erased] false ex] :mut [:ref [:re-erased] true ex] ex)]
@@ -3744,7 +3846,18 @@
       :lit (let [t (check-expr (:expr p) ex)] (unify t ex))
       :range (doseq [x [(:lo p) (:hi p)] :when x] (unify (check-expr x ex) ex))
       (:tuple-struct :struct :path)
-      (let [rd (if (:lang (:path p)) (when-let [lp (c/lang (:ident (first (:segs (:path p)))))] [:ext lp "Variant"]) (c/res-def (:path p)))]
+      (if (and pc (or pass? (:qself p) (not (#{:int :uint :adt} (first (shallow (:ty pc)))))))
+        (do (unify ex (:ty pc)) (if (:const pc) (note! p :pat-const (:const pc)) (note! p :variant (:variant pc))))
+      (let [_ (when (:const pc) (unify ex (:ty pc)) (note! p :pat-const (:const pc)))
+            rd (if (:lang (:path p)) (when-let [lp (c/lang (:ident (first (:segs (:path p)))))] [:ext lp "Variant"]) (c/res-def (:path p)))]
+        (if-let [[t v args] (by-type! p rd)]
+          (let [fs (adt-fields v args) m (into {} fs)]
+            (unify ex t)
+            (case (:kind p)
+              :tuple-struct (doseq [[sp [_ ft]] (map vector (:pats p) fs)] (check-pat sp ft env dbm))
+              :struct (doseq [f (:fields p)] (check-pat (:pat f) (get m (:ident f) [:unknown]) env dbm))
+              nil))
+        (do
         ;; RF13e: `Self { .. }` (`let Self { start, end, exhausted } = self`): the impl's self type's struct at its arguments
         ;; (Res::SelfTyAlias), whichever crate's
         (when (and (= :self-alias (first rd)) (#{:struct :tuple-struct} (:kind p)) (= :adt (first (shallow (erase c/*self-ty*)))))
@@ -3822,7 +3935,7 @@
             (case (:kind p)
               :tuple-struct (doseq [[sp [_ t]] (map vector (:pats p) fs)] (check-pat sp t env dbm))
               :struct (let [m (into {} fs)] (doseq [f (:fields p)] (check-pat (:pat f) (get m (:ident f) [:unknown]) env dbm)))
-              nil))))
+              nil)))))))
       :or (doseq [sp (:pats p)] (check-pat sp ex env dbm))
       ;; queue 600 H5: check_pat_box: `box P` of a Box<T, A>, P against T (`let box ref _x = Box::new(..)`, lifetimes/
       ;; rvalue-lifetime-drop-timing.rs: _x was left `{?}`); of another type a fresh variable, as before
@@ -3903,19 +4016,9 @@
                                         (#{(c/lang "sized") (c/lang "meta_sized")} tr)
                                         (not (some has-var? args))) nil
                                     (and (tvar? self) (not (#{:int :float} (second self)))) :keep
-                                    ;; queue 600c (slice 36c): an opaque type's item bound of the trait, its trait arguments unified
-                                    ;; with the obligation's (rustc's candidate from the opaque's item bounds): FlattenCompat::
-                                    ;; iter_try_fold's `flatten(..) -> impl FnMut(Acc, T) -> R` passed as try_fold's Fold makes T the
-                                    ;; iterator's item (the nested fn's call was left `flatten::<_, ..>`, its instance refused at mono)
-                                    ;; (queue 600i: and its supertraits', opaque-trait-bounds: an `impl Fn(..)` as FnMut)
-                                    (and (#{:opaque :ext-opaque} (first self))
-                                         (some (fn [cl] (= tr (first (second cl)))) (opaque-trait-bounds self)))
-                                    (do (some (fn [cl] (when (= tr (first (second cl)))
-                                                         (let [sn (snapshot)]
-                                                           (or (unify-all (vec (rest (second (second cl)))) (vec (rest args)))
-                                                               (do (rollback! sn) false)))))
-                                              (opaque-trait-bounds self))
-                                        nil)
+                                    ;; (an opaque type's item bound of the trait, its supertraits' too, gives the arguments, impls-for's abound:
+                                    ;; queue 600c, slice 36c: `flatten(..) -> impl FnMut(Acc, T) -> R` passed as try_fold's Fold makes T
+                                    ;; the iterator's item; queue 600i: an `impl Fn(..)` as FnMut)
                                     :else (let [sn (snapshot) r (impls-for self tr (vec (rest args)))]
                                             (cond (vector? r) nil
                                                   (= :ambiguous r) :keep
