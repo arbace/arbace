@@ -2479,3 +2479,25 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** llvm-sample 33 rows, 0 failed; all 23 fixtures of llvm-direct as expected; three rows of the run corpora with the link check; compile check of 59 sources, 0 failed.
 - **Limits, in SPEC:** the schedule follows names, not pointers; the list check skips vectors and ranges past 65,536 elements; llvm-direct's comparison does not see `:weak`, `:tls` or `:common` of an object.
 - **Owed to the final proofs:** judge-test whole on the landed head; C++'s and Rust's lowered programs through the new checker (49 units of the C++ runtime are accepted).
+
+## 2026-12-23 20:27 UTC: The arm64 template sample is green again: two sites of fcmpe that no case reaches (templates-fcmp-2-1223)
+
+- **Red on main since templates-fcmp-1223 (61a7c7eef2):** the enumeration learned `fcmpe`, and `native-template-meaning sample arm64` then found two templates neither judged nor listed: `fcmpe` with the instruction's own zero, in `gen` and in `flags!` (native/arm64.ae 2292 and 2881). The Mac's reading of native-calls-1223 found it.
+- **Why listed, not judged:** only a body's literal 0 goes there, and the one body that has it beside a float is `ftest`'s `!=`, which is always `fcmp`. A program's 0.0 goes through a register, and `fcmpe` of two registers is judged at both places. Two entries in test/core/templates/arm64.edn with that reason; SPEC §48.3's table brought back in step with both lists.
+- **Judged:** the arm64 sample, 0 not as listed, 33 of 33 controls. Neither emitter chooses another mnemonic by the executable's switch. Built as recommended, not ruled by the user.
+
+## 2026-12-23 20:44 UTC: Two repairs after the day's landings: native-sample's signaling float, and what goi's checker asks of a table (native-sample-fcvt-1223, goi-own-annotations-2-1223)
+
+- **native-sample, red on main since op-fcv-1223:** its case F converted a signaling double to float and expected the result to be signaling. op-fcv quiets it, as gcc 15.2 does. The case takes a float that is signaling already now, which must keep its bits as a parameter (gcc: 7f800001), and the control `f32-fcvt` is refused again. op-fcv had run flat-sample and passes-sample, not native-sample.
+- **goi's checker** asks no `:val` of a constant whose initializer is the literal itself, of its kind and unchanged by its type; one computed, converted, rounded or inherited still needs it, with a control. The generated decoding tables (2.7 MB) would otherwise be written twice. Built as recommended, not ruled by the user.
+- **Judged:** native-sample on this processor, 309 rows and controls with `f32-fcvt` among them, 0 failed; stopped before its last fixtures, since native-windows-1223 runs it whole on the merged head next. `goi init-order` 67 packages, 0 faults.
+- **Seven conversions** to unsafe.Pointer in go/arbace/corehs and go/arbace/goi were written as calls; the printed Go is the same to the byte.
+- **Lua as amd64 machine code is complete:** 17 of 17 cases equal the processor (mach-longjmp-1223's mark, 875 functions, 4,597,019 lines of text, lowered in 3,647 s with a peak of 6.7 GB). The slowest case, closures, takes 626 s on the evaluator; a goto searches its label from the start of its list, which ci-label-index-1223 cures.
+
+## 2026-12-23 20:49 UTC: A call between units converts narrow integers as gcc's machine code does (ci-call-types-1223)
+
+- **Silent before:** a unit may declare a function with other integer types than its definition has. ci passed the raw 64-bit value, so `unsigned getc_unlocked(void *)` at EOF compared unequal to 4294967295u: Lua's `files` and `data-stdin` looped for ever on LLVM's lowered road.
+- **Now:** the caller reads a narrow result at its own type, the callee a narrow parameter at its own. The link decides it (`call-width`), through aliases to their target, for calls without a prototype and implicit declarations too; where both sides agree, the text is what it was. In a lowered IR module, functions whose address is taken mask their narrow parameters at entry, and a call through a pointer hands an i32 as an int.
+- **Limits, named in doc/c/SPEC.md §12 and doc/core/SPEC.md §57.1:** a native's own widths aren't known at the link, so its calls stay as they were; an unsigned value of 2^31 or more through a pointer of another type arrives sign-extended (row r4).
+- **Judged** by the Mac at 709522d093: ten rows against gcc 15.2 and lli (test/c/call-types, step `c-call-types` in --full, 2 minutes), ci-run 188 of 188 at no measurable cost, Lua 17 of 17 on LLVM's lowered road, compile check of 52 sources, 0 failed. A non-author read it twice; its second reading found the aliases.
+- Built as recommended, not ruled by the user.

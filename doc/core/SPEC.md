@@ -34077,12 +34077,13 @@ entry that no longer occurs fails the check as well. `gaps` prints the present c
 | `operand KIND` | an operand of a step whose value the judge does not know |
 | `kind KIND` | a kind without a case |
 
-Now (amd64 104 templates of the 916 the enumeration gives, arm64 75 of 944; the points, forms and operands beside them):
+Now (amd64 105 templates, arm64 93 of the 968 the enumeration gives; the points, forms and operands beside them):
 
 | why | amd64 | arm64 |
 |---|---|---|
 | a condition the site's own table does not have, the enumeration giving a set instruction every one: each it has is judged | 48 templates | - |
-| the enumeration pairs a load's site with a store's names and the reverse; the pairs the emitter writes are judged | - | 30 templates |
+| the same pairs in access-window! (ldr, ldrb, ldrh 2 each, quote 6, str, strb, strh 3 each); the others are the lines of a place known when compiled, a frame's or a static's (BACKEND-PILOT.md §5.1): no case has one, native-known.c's runs do | - | 37 templates |
+| the enumeration pairs a load's site with a store's names and the reverse; the pairs the emitter writes are judged | - | 9 templates |
 | a control's, --no-poll's, --wide-nocarry's, --agg-byref's, --x87-any-mode's, --x87-tiny-before's and --x87-nan-first's: never written without its switch | 28 templates | - |
 | x87's to an integer by .Uint64: every conversion of an x87 value goes by ci/X87Fix (queue 814) | - | 15 templates |
 | a float or a wide value yielded out of a region (a conditional's): no case has one | 8 templates | 6 templates |
@@ -34096,10 +34097,12 @@ Now (amd64 104 templates of the 916 the enumeration gives, arm64 75 of 944; the 
 | a control's, --agg-byref's and --ldcvt-unsup-value's: never written without its switch | - | 2 templates |
 | a double narrowed inside a body of no kind | 1 template | 1 template |
 | a thread-local's address; a store's site paired with a load's name by the enumeration | - | 2 templates |
+| a comparison that raises for a quiet NaN (< <= > >=, an executable's) with the instruction's own zero: a body's literal 0 alone goes there, and the one body that has it beside a float is ftest's !=, which is fcmp; a program's 0.0 goes in a register, and fcmpe of two registers is judged at both places | - | 2 templates |
 | a branch back on a zero: the one branch back is a loop's end, taken on a true condition | - | 1 template |
 | a condition no caller gives a branch there: a comparison's are all judged | - | 1 template |
 | a copy's size that is no constant: the kinds' is one | 1 template | - |
 | a thread-local's address | 1 template | - |
+| a load or store at a place known when compiled, a frame's or a static's (BACKEND-PILOT.md §5.1): no case has one, native-known.c's runs do | 1 template | - |
 | one site never written: a sum's halves paired the other way round | - | 1 template |
 | C's softfp in an executable: the core compiles its C itself, and no run goes into it | 61 forms | 124 forms |
 | a bit-field past its unit, which the emitter leaves to the evaluator | 66 forms | 66 forms |
