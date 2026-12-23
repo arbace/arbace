@@ -2,31 +2,37 @@
 # Whole real programs as machine code (doc/core/SPEC.md §47.11; CRS23 mach-real-arm64): an executable that arbace.kernel.asm.real built
 # (a compiler's assembler text at its pin, assembled and linked here with musl's libc.a) run on this processor and its unit on the evaluator,
 # case by case, with the same arguments, standard input and files; stdout, stderr, the status and the files left are compared.
-# Usage: bin/core-kernel asm-flat-real EXE UNIT CASES DATA [--native IMAGE] [--timeout SECONDS] [--only NAME,...] [--under CMD]
-#          EXE the executable, UNIT its lowered unit (arbace.kernel.asm.real lower), CASES lines NAME<tab>STDIN<tab>ARG..., STDIN a file
+# Usage: bin/core-kernel asm-flat-real EXE UNIT CASES DATA [--native IMAGE] [--timeout SECONDS] [--only NAME,...] [--expect DIR] [--under CMD]
+#          EXE the executable, UNIT its lowered unit (arbace.kernel.asm.real lower), CASES lines NAME<tab>STDIN<tab>ARG... ('' an empty ARG), STDIN a file
 #          of the directory DATA or -, nothing; each case runs in a copy of DATA of its own, argv[0] a.out on both sides
 #          --native IMAGE: the evaluator runs the native emitter's image of the unit (tools/flatrun --native)
 #          --timeout: each run's limit, 600 seconds by default (a long run ends by it, a row of its own)
+#          --expect DIR: the processor's side is not run but taken from DIR, an earlier run's work directory (NAME/cpu/{status,out,err,files,
+#            inputs}), where this host has no such processor (CRS23 mach-real-amd64: the arm64 processor's run of the same C program); a case
+#            whose inputs (arguments, standard input, DATA's files) are not the expected run's, or are not recorded there, is the row
+#            inputs, never compared. EXE is then not run, but its sha256 is among the inputs: the one UNIT was lowered from
 #          --under CMD: this host has no such processor: EXE runs under CMD (a command line, split at spaces; riscv64's "bin/rv64i run"), an
 #            emulator, whose own words on stderr (a line `CMD's name: ...`) are the row harness as the processor's side's are
-# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/mach-real): rows.tsv (VERDICT NAME CPU-MS FLAT-MS COMPARED DETAIL, COMPARED the reference's bytes); exit 1 when a row is not equal.
-#   A row: equal, differs, faults (flatrun's own fault), timeout, or harness (the processor's side ended by timeout, coreutils or its own bash (named mach-real):
-#   no reference). The processor runs the program as a.out, as flatrun names it (the case progname of lua.cases prints it).
+# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/mach-real): rows.tsv (VERDICT NAME CPU-MS FLAT-MS COMPARED DETAIL, COMPARED the reference's bytes: status, stdout, stderr, files); exit 1 when a row is not equal.
+#   A row: equal, differs, faults (flatrun's own fault), timeout, inputs (--expect's reference made from other inputs), or harness (the
+#   processor's side ended by timeout, coreutils or its own bash (named mach-real), or a reference missing or empty: no reference).
+#   The processor runs the program as a.out, as flatrun names it (the case progname of lua.cases prints it).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 cd "$root" || exit 1
 ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
-[ $# -ge 4 ] || { echo "core-kernel asm-flat-real: EXE UNIT CASES DATA [--native IMAGE] [--timeout S] [--only NAME,...] [--under CMD]" >&2; exit 2; }
-exe=$(realpath "$1") unit=$(realpath "$2") cases=$(realpath "$3") data=$(realpath "$4"); shift 4
-native='' limit=600 only='' under=() by=
+[ $# -ge 4 ] || { echo "core-kernel asm-flat-real: EXE UNIT CASES DATA [--native IMAGE] [--timeout S] [--only NAME,...] [--expect DIR] [--under CMD]" >&2; exit 2; }
+exe=$1 unit=$(realpath "$2") cases=$(realpath "$3") data=$(realpath "$4"); shift 4
+native='' limit=600 only='' expect='' under=() by=
 while [ $# -gt 0 ]; do
   case $1 in
     --native) native=$(realpath "$2"); shift 2 ;;
     --timeout) limit=$2; shift 2 ;;
     --only) only=,$2,; shift 2 ;;
     --under) read -r -a under <<< "$2"; under[0]=$(realpath "${under[0]}"); by=$(basename "${under[0]}"); shift 2 ;;
+    --expect) expect=$(realpath "$2"); shift 2 ;;
     *) echo "core-kernel asm-flat-real: no option $1" >&2; exit 2 ;;
   esac
 done
@@ -34,14 +40,33 @@ w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/mach-real}
 case $w in *..*) w= ;; "$root"/.tmp/?*) ;; *) w= ;; esac
 [ -n "$w" ] || { echo "core-kernel asm-flat-real: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
 flat=$root/.tmp/core-flat/flatrun
+if [ -n "$expect" ]; then
+  [ -d "$expect" ] || { echo "core-kernel asm-flat-real: no expected run at $expect" >&2; exit 2; }
+  case $expect/ in "$w"/*) echo "core-kernel asm-flat-real: the expected run $expect is inside the work directory, which this run clears" >&2; exit 2 ;; esac
+fi
+# the executable: run on the processor, or with --expect the one the expected run ran, by its sha256 among the inputs (main, 12-23: a
+# lowering of one executable is never judged against a processor run of another)
+[ -f "$exe" ] || { echo "core-kernel asm-flat-real: no executable at $exe" >&2; exit 2; }
+[ -n "$expect" ] || [ -x "$exe" ] || { echo "core-kernel asm-flat-real: $exe is not executable" >&2; exit 2; }
+exe=$(realpath "$exe") exe_sum=$(sha256sum < "$exe" | cut -d' ' -f1)
 [ -x "$flat" ] || { echo "core-kernel asm-flat-real: no evaluator at $flat (bin/lib/core/flat-build --ensure)" >&2; exit 2; }
 rm -rf "${w:?}"; mkdir -p "$w"
 ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
-# run SIDE NAME STDIN ARGS...: the case on one side, in its own copy of DATA; SIDE.status, .out, .err, .ms, .files (each file's sha256)
+# inputs STDIN ARGS...: what a case's run takes, as lines: the executable's sha256, each argument, the standard input's sha256 (or -), each of DATA's files' sha256
+inputs() {
+  local in=$1; shift
+  printf 'exe\t%s\n' "$exe_sum"
+  # each argument a line, none when there is none (an empty one is a line with nothing after the tab)
+  [ $# = 0 ] || printf 'arg\t%s\n' "$@"
+  if [ "$in" = - ]; then printf 'stdin\t-\n'; else printf 'stdin\t%s\n' "$(sha256sum < "$data/$in" | cut -d' ' -f1)"; fi
+  (cd "$data" && find . -type f | sort | xargs -r sha256sum) | sed 's/^/data\t/'
+}
+# run SIDE NAME STDIN ARGS...: the case on one side, in its own copy of DATA; SIDE.status, .out, .err, .ms, .files (each file's sha256), .inputs
 run() {
   local side=$1 name=$2 in=$3; shift 3
   local d=$w/$name/$side; mkdir -p "$d"; cp -r "$data"/. "$d/run"
   local src=/dev/null; [ "$in" = - ] || src=$data/$in
+  inputs "$in" "$@" > "$d/inputs"
   local t0; t0=$(date +%s%N)
   if [ "$side" = cpu ] && [ -n "$by" ]; then
     (cd "$d/run" && exec timeout "$limit" bash -c '[ -x "$1" ] || { echo "mach-real: no program $1" >&2; exit 127; }; exec "${@:2}"' mach-real "$exe" "${under[@]}" "$exe" "$@") < "$src" > "$d/out" 2> "$d/err"
@@ -57,12 +82,20 @@ run() {
   (cd "$d/run" && find . -type f | sort | xargs -r sha256sum) > "$d/files"
 }
 # judge C E: the verdict of the processor's side C against the evaluator's E, in v, why and compared (the reference's bytes compared: its
-# stdout, stderr and the list of the files left; none compared is the harness's fault, never equal: main's harness rule 5)
+# status, stdout, stderr and the list of the files left (a case that prints nothing still has its status compared); none compared is the harness's fault, never equal: main's harness rule 5). With --expect,
+# C is the expected run's, and a reference made from other inputs than E's is never compared.
 judge() {
   local c=$1 e=$2
-  v=equal why='' compared=$(( $(wc -c < "$c/out") + $(wc -c < "$c/err") + $(wc -c < "$c/files") ))
+  v=equal why='' compared=0
+  if [ ! -f "$c/status" ] || [ ! -f "$c/out" ] || [ ! -f "$c/err" ] || [ ! -f "$c/files" ]; then
+    v=harness why="no reference: $c lacks one of status, out, err, files"; return
+  fi
+  compared=$(( $(wc -c < "$c/status") + $(wc -c < "$c/out") + $(wc -c < "$c/err") + $(wc -c < "$c/files") ))
   # the harness's own words on the processor's side: no reference, whatever flat did
   if grep -q '^\(timeout\|coreutils\|bash\|mach-real'"${by:+\\|$by}"'\)\( \|:\)' "$c/err"; then v=harness why="the processor's run: $(head -1 "$c/err" | cut -c1-200)"
+  elif [ -n "$expect" ] && [ ! -f "$c/inputs" ]; then v=inputs why="the expected run records no inputs: not compared"
+  elif [ -n "$expect" ] && ! cmp -s <(sed '1s/\tfrom-pack-sums$//' "$c/inputs") "$e/inputs"; then
+    v=inputs why="the expected run's inputs are not this case's, not compared: $(diff <(sed '1s/\tfrom-pack-sums$//' "$c/inputs") "$e/inputs" | grep -m1 '^[<>]' | cut -c1-120)"
   elif [ "$compared" = 0 ]; then v=harness why="nothing of the reference compared"
   elif [ "$(cat "$e/status")" = 124 ]; then v=timeout why="the evaluator's run passed $limit s"
   elif grep -q '^flatrun: ' "$e/err"; then v=faults why=$(grep -m1 '^flatrun: ' "$e/err" | cut -c1-200)
@@ -71,30 +104,55 @@ judge() {
   elif ! cmp -s "$c/err" "$e/err"; then v=differs why="stderr: $(cmp "$c/err" "$e/err" 2>&1 | head -1)"
   elif ! cmp -s "$c/files" "$e/files"; then v=differs why="the files left: $(diff "$c/files" "$e/files" | grep -m1 '^[<>]')"
   fi
+  # a reference counts as compared only where the comparison happened: equal or differs
+  [ $v = equal ] || [ $v = differs ] || compared=0
+  # an expected run whose executable's sum was backfilled from its verified pack's SHA256SUMS (main ran `sha256sum -c` first), not
+  # recorded by the run itself: matched on the sum, and the row says so
+  if [ -n "$expect" ] && [ -f "$c/inputs" ] && head -1 "$c/inputs" | grep -q "$(printf '\t')from-pack-sums\$"; then why="${why:+$why; }the executable's sum from the pack's sums"; fi
 }
-bad=0 n=0 first=''
+bad=0 n=0 first='' compared_case=''
 while IFS=$'\t' read -r -a f; do
   [ ${#f[@]} -ge 2 ] || continue
   case ${f[0]} in \#*) continue ;; esac
-  name=${f[0]} in=${f[1]} args=("${f[@]:2}")
+  # '' an empty argument (read -a folds empty fields)
+  name=${f[0]} in=${f[1]} args=("${f[@]:2}"); for i in "${!args[@]}"; do [ "${args[$i]}" != "''" ] || args[$i]=; done
   [ -z "$only" ] || [[ $only == *",$name,"* ]] || continue
-  run cpu "$name" "$in" "${args[@]}"; run flat "$name" "$in" "${args[@]}"
+  if [ -n "$expect" ]; then
+    # the processor's side an earlier run's (judge checks that its inputs are this case's)
+    mkdir -p "$w/$name"; [ ! -d "$expect/$name/cpu" ] || cp -r "$expect/$name/cpu" "$w/$name/cpu"
+  else
+    run cpu "$name" "$in" "${args[@]}"
+  fi
+  run flat "$name" "$in" "${args[@]}"
   c=$w/$name/cpu e=$w/$name/flat
   judge "$c" "$e"
   [ $v = equal ] || bad=1; n=$((n + 1)); [ -n "$first" ] || first=$name
-  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$v" "$name" "$(cat "$c/ms")" "$(cat "$e/ms")" "$compared" "$why" | tee -a "$w/rows.tsv"
+  case $v in equal|differs) [ -n "$compared_case" ] || compared_case=$name ;; esac
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$v" "$name" "$(cat "$c/ms" 2>/dev/null || echo -)" "$(cat "$e/ms")" "$compared" "$why" | tee -a "$w/rows.tsv"
 done < "$cases"
-echo "core-kernel asm-flat-real: $n cases, $(grep -c '^equal' "$w/rows.tsv" 2>/dev/null || true) equal, $(awk -F'\t' '{s += $5} END {print s + 0}' "$w/rows.tsv" 2>/dev/null) bytes of the reference compared${by:+, the reference $by, no processor}"
+total=$(awk -F'\t' '{s += $5} END {print s + 0}' "$w/rows.tsv" 2>/dev/null || echo 0)
+echo "core-kernel asm-flat-real: $n cases, $(grep -c '^equal' "$w/rows.tsv" 2>/dev/null || true) equal, $total bytes of the reference compared${expect:+ (from $expect)}${by:+, the reference $by, no processor}"
 [ "$n" -gt 0 ] || bad=1
-# the reference's own controls, on the first case (main's harness rule 5): its stdout with a line more, and the program missing on the
-# processor's side, must each fail the judge by name
+# a run that compared no reference judged nothing, whatever its rows say
+if [ "${total:-0}" = 0 ]; then echo "core-kernel asm-flat-real: no reference compared" >&2; bad=1; fi
+# the reference's own controls (main's harness rule 5): its stdout with a line more, on the first case that reached the comparison (a case
+# whose evaluator faults or times out compares nothing); the program missing on the processor's side, and with --expect the expected run
+# missing, on the first case: each must fail the judge by name
 if [ -n "$first" ]; then
   cw=$w/.controls; rm -rf "$cw"; mkdir -p "$cw"
-  cp -r "$w/$first/cpu" "$cw/longer"; echo "a line the program never printed" >> "$cw/longer/out"
-  judge "$cw/longer" "$w/$first/flat"
-  if [ $v = differs ]; then echo "   ok   control: the reference with a line more: $v ($why)"; else echo "   FAIL control: the reference with a line more: $v"; bad=1; fi
+  if [ -n "$compared_case" ]; then
+    cp -r "$w/$compared_case/cpu" "$cw/longer"; echo "a line the program never printed" >> "$cw/longer/out"
+    judge "$cw/longer" "$w/$compared_case/flat"
+    if [ $v = differs ]; then echo "   ok   control: the reference with a line more ($compared_case): $v ($why)"; else echo "   FAIL control: the reference with a line more ($compared_case): $v"; bad=1; fi
+  else
+    echo "   control skipped: no case reached the comparison (the reference with a line more)"
+  fi
   exe=$cw/no-such-program w=$cw run cpu missing -
   judge "$cw/missing/cpu" "$w/$first/flat"
   if [ $v = harness ]; then echo "   ok   control: the program missing on the processor's side: $v ($why)"; else echo "   FAIL control: the program missing on the processor's side: $v"; bad=1; fi
+  if [ -n "$expect" ]; then
+    judge "$cw/no-expected-run" "$w/$first/flat"
+    if [ $v = harness ]; then echo "   ok   control: the expected run missing: $v ($why)"; else echo "   FAIL control: the expected run missing: $v"; bad=1; fi
+  fi
 fi
 exit $bad
