@@ -32596,7 +32596,8 @@ coordinator's proposal, built as recommended, not ruled by the user): what count
 - **exit and exit_group do not come back** (undef-any-1223): run.ae's `ends`, beside the arities, by x86-64's numbers (60, 231). Where the number is known in its block,
   nothing follows the call (flat's :noreturn: no successor, nothing wanted after it), and a trap by name stands after it in the lowered code, `a system call that does not
   come back (exit, exit_group) came back`, should the judge's call return: nothing falls into the next function. spin-lock.arm64's __clone child ends so; before, its exit
-  SVC went on as the function after it. Fixtures `mach-{arm64,amd64}-undef-exitlast.s` (runs); mutant `:exit-goes-on`.
+  SVC went on as the function after it. Fixtures `mach-{arm64,amd64}-undef-exitlast.s` (runs), and `mach-riscv64-undef-exitlast.s` (no cell is undefined on riscv64:
+  the function after exit is not lowered, the table's `:lacks`); mutant `:exit-goes-on`.
 - **The bits are 0** in the lowered code, which nothing can see. The mutant `:undef-ones` makes them 1, and no program may differ by it: `asm-flat-diff --mutant undef-ones`.
 
 **Fixtures**, in `asm-flat-amd64`: `mach-amd64-undef-bits.s` (from its `.c`: a division of 128 bits by bsr in r11, the part written, shifts, cuts, a constant's bits, each entered after a
