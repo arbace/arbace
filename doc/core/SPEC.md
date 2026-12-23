@@ -34057,11 +34057,12 @@ MAIN OUTCOME)`: `:pass`, or what else it is as the judge gives it (`{:host-seed 
 alone passes a refusal, a program's or a row's, and a pass turned host-seed; main's ruling, the outcomes in the kept file rather
 than the summary's counts). Then the judge's controls on that run and the outcomes' own (a refusal planted into the run, the first
 passing program's row 0: the judge passes it, the outcomes must fail by its name), then test/core/kernel/class-diff-klass-init.ae
-(fault 2's cure, read from Compiler.ae, §51.5). On stage 0: 11 programs, 8 pass, 3 host-seed (3 rows: Cdinvoke_0's, Cdinit_0's
-and Cdmix_0's row 0, their outcomes `{:host-seed [0]}` until the next seed makes them equal), every control as it must be; 20 s
-on the loaded host (load 20, 34 s at 30). class-diff-kept.hotspot is round 1's HotSpot rows KEEP of each program, which the
-statements' independence makes theirs, and HotSpot's own line for these very files: java 26.0.2.1 on the main host,
--Xverify:all and -Xint, printed it byte for byte (2026-12-23; q, data/class-diff-1223/for-vm/kept1/ at 1778e4a16f).
+(fault 2's cure, read from Compiler.ae, §51.5) and its control: a fault planted in Klass's couldNot (the later use given no cause,
+Compiler.ae's text changed in the work directory) must fail it. On stage 0: 11 programs, 8 pass, 3 host-seed (3 rows:
+Cdinvoke_0's, Cdinit_0's and Cdmix_0's row 0, their outcomes `{:host-seed [0]}` until the next seed makes them equal), every
+control as it must be; 20 s on the loaded host (load 20, 34 s at 30). class-diff-kept.hotspot is round 1's HotSpot rows KEEP of
+each program, which the statements' independence makes theirs, and HotSpot's own line for these very files: java 26.0.2.1 on the
+main host, -Xverify:all and -Xint, printed it byte for byte (2026-12-23; q, data/class-diff-1223/for-vm/kept1/ at 1778e4a16f).
 
 ### 51.4 The planted faults
 
@@ -34164,6 +34165,12 @@ way and a class file's own flags the other (Ca$S1, Ca$S2: false, true). Its cure
 of GetModifiers__I), the evaluator's at the rebuild; until then the two rows are class-attrs' known row, host-seed by
 arbace.kernel.jvmeval's reading "a member class's isSynthetic its own flags'", which asks the host each run (a member class it
 defines, host-inner-synthetic) and so turns with the rebuild by itself.
+
+**a51b's notes on fault 2's cure**, named and left: Klass's failureError reads the failure's message by `getMessage`, which a
+subclass may override, where HotSpot reads the `detailMessage` field (java_lang_Throwable::message); and when HotSpot cannot make
+the ExceptionInInitializerError it records the shared, stackless StackOverflowError or OutOfMemoryError when the failure was one
+of those, else nothing (add_initialization_error, jdk26u baf63fbe4's instanceKlass.cpp:1144-1163), which Klass does not. The
+rows hold class names only, so neither shows. jrt's ClassInit (jrt-init-cause-1223) reads the field, as HotSpot.
 
 ### 51.6 Decisions (built as recommended, not ruled)
 
