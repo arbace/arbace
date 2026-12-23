@@ -28645,6 +28645,10 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
   a choice drawn again. Only the operands' own refusals draw again.
 - **Memory is one** (main's ruling on A6's merge): `run`'s `:bytes {ADDRESS BYTE}`, which `ld`, `st`, the atomic accesses, `rmw` and
   `cas` read and write; A6's whole programs run on it too, and an address no section or store gave a byte is refused by name.
+- **A place reaches a row whole** (the ADR cure, after flat's finding): an operand a linked unit gives as `:target` is the address itself,
+  never an offset from the instruction. amd64's rows read it with RIP beside it as 0 (§46.2); arm64's adr and literal rows read it as the
+  address (§47.2), as the branches' rows do. A judge hands a row the same: the address the instruction's bytes name, never the raw
+  immediate, so that a row which adds the instruction's address again differs under the judge as it does under the lowering.
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
@@ -28930,7 +28934,8 @@ it; a register its record by name).
 | ldxr, stxr, ldxp, stxp | `reserve-load` and `reserve-store`, of `u128` for an X pair (`lo`, `hi`, `join`) and of `u64` for a W pair |
 | LSE's ld<op>, swp, cas | `rmw` (`ldclr` an `and` with `not`, the signed and unsigned max and min by the type) and `cas`; A acquire, L release, AL `seq_cst` as RISC-V's aqrl; the old value zero-extended into Rt |
 | dmb, dsb | by the option: of loads an acquire fence, of stores a release one (stronger than they ask), else `seq_cst` |
-| adr, adrp, a literal | `pc` plus the operand in bytes, pages of 4096 (from `pc`'s page) or words; on the unit adr and the literal hold a place (`:to`, §42.2) and adrp a number |
+| adr, a literal | **the place's address whole, as a branch's operand**: `(set d k)`, `(ld T k)`. A linked unit's lowering hands it so (`:target`, §44.6), and so does the judge (§47.3: the instruction's address plus the operand, in bytes for adr and in words for a literal). Before, the row added `pc` (and the words' scale) to a place already whole; the judge, which handed raw immediates, could not see it (flat's finding: `adr x12, 10b` gave an address no function holds). The literal loads of Q and `prfm` (a hint, nothing read) have rows |
+| adrp | `(and pc -4096)` plus the operand in pages: a number in a linked unit too (its slot is no `ref-pc`, §42.2) |
 
 `run` (§44.1) gains what one thread's atomic accesses need: `atomic-load` and `atomic-store` as plain accesses, and `rmw`'s `max` and `min` by
 the type. The exclusive pairs are not run: the statements hold no reservation.
@@ -29050,6 +29055,9 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
 
 - **`mach-arm64-hello.s`**: a static program that sorts eight numbers with musl's `qsort`, writes each in decimal (udiv, msub, cneg) by
   `svc`, and exits by `svc` with the count its last write returned (15).
+- **`mach-arm64-adr.s`** (the ADR cure): a literal load of each width (w, x, sw, s, d, q, and prfm), then adr back and forward into a
+  block, each place compared with adrp and add's and reached by `br`; a step that differs writes its letter. Failing first, on the rows
+  that added `pc` again: each literal load's run ends in a segmentation fault, and the adr steps in "nothing is decoded at 0x420308".
 - **Refused by name**: Z read after a call (`mach-arm64-flags.s`: "Bcc ... reads Z, which may have no defined value there"; no calling
   convention is taken for granted), FPCR read (`mach-arm64-fpcr.s`, the table's refusal), and `dc civac` (`mach-arm64-cache.s`: "SYSxt has
   no row for the operands [3 7 14 1 X0]").

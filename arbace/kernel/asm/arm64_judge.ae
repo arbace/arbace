@@ -88,7 +88,10 @@
 (def ^:private memory-records
   #"^(LDR|STR|LDUR|STUR|LDP|STP|LDAR|STLR|LDAPR|LDADD|LDCLR|LDEOR|LDSET|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS)")
 (defn- memory? [insn] (and (re-find memory-records insn) (not (re-find #"l$" insn))))
-(defn- literal? [insn] (boolean (re-find #"^LDR(W|X|SW|S|D)l$" insn)))
+(defn- literal? [insn] (boolean (re-find #"^(LDR(W|X|SW|S|D|Q)|PRFM)l$" insn)))
+(defn- to-place?
+  "The records whose operand 1 is a place, given whole as a branch's (§47.2): adr's, in bytes from the instruction, and the literals', in words."
+  [insn] (or (= "ADR" insn) (literal? insn)))
 (defn- exclusive? "The exclusive accesses, which no state judges but an alignment fault's (§47.1)." [insn] (boolean (re-find #"^(LDXR|LDAXR|STXR|STLXR|LDXP|LDAXP|STXP|STLXP)[BHWX]$" insn)))
 (defn- exact-place? "Accesses that must be aligned to their size: the atomic ones and the exclusive ones." [insn]
   (or (exclusive? insn) (boolean (re-find #"^(LDAR|STLR|LDAPR|LDADD|LDCLR|LDEOR|LDSET|LDSMAX|LDSMIN|LDUMAX|LDUMIN|SWP|CAS)" insn))))
@@ -179,6 +182,7 @@
       "am_ldrlit" 0
       "adrlabel" (- (.nextInt r 2000000) 1000000)
       "adrplabel" (- (.nextInt r 2000000) 1000000)
+      "prfop" (ni 32)
       "mrs_sysreg_op" (pick r [NZCV TPIDR DCZID]) "msr_sysreg_op" (pick r [NZCV TPIDR])
       (throw (ex-info (str "no operand of the type " ty) {:asm/class :judge :none true})))))
 
@@ -298,16 +302,20 @@
 
 (defn- placed
   "The instruction's operands, bytes and statements at HERE: a literal's offset reaches the scratch page from there, a branch's target is
-  the tail's start (past `stay`)."
+  the tail's start (past `stay`). Adr's and the literals' place goes to the row whole, as `:target`, as a linked unit's lowering hands it
+  (§47.2); OPS keep the number the bytes hold."
   [t r insn ops here]
   (let [ops (if (literal? insn) (assoc ops 1 (quot (- (+ (long scratch) 64 (* 8 (.nextInt ^Random r 8))) (long here)) 4)) ops)
         numbers (mapv #(if (= :target %) 2 %) ops)
         bs (a/encode-insn insn numbers nil nil)
-        back (a/decode-at bs 0)]
+        back (a/decode-at bs 0)
+        whole (when (to-place? insn) (+ (long here) (* (if (= "ADR" insn) 1 4) (long (nth ops 1)))))]
     (when-not (and (= insn (:insn back)) (= numbers (vec (:ops back))))
       (throw (ex-info "its bytes are another instruction's" {:asm/class :judge})))
     {:ops ops :bytes bs :here here :to (+ (long here) 4 (count (stay)))
-     :ss (m/instance t insn ops nil {:pc here :next (+ (long here) 4)})}))
+     :ss (if whole
+           (m/instance t insn (assoc ops 1 :target) nil {:pc here :next (+ (long here) 4) :target whole})
+           (m/instance t insn ops nil {:pc here :next (+ (long here) 4)}))}))
 
 (defn- choice
   "One instruction to judge, N states, each in a block of its own from PLACE on: its operands, and for each state its bytes there, the state,
@@ -579,7 +587,9 @@
      ["cls" "CLSXr of 0 and -1 is 0" ["CLSXr"] #(replaced % "CLSXr" '[set d] '(set d (if (or u8 (eq u64 a 0) (eq u64 a -1)) 0 (cls u64 i64 a)))) nil]
      ["sbcs-c0" "SBCSXr's C always 1" ["SBCSXr"] #(update-in % [:rows "SBCSXr" 0 :body] conj '(set C 1)) 'C]
      ;; the review's addresses: a wrong address reads no byte of the state, a difference, not an instruction drawn again
-     ["lit-page" "LDRXl a page off" ["LDRXl"] #(replaced % "LDRXl" '[set t] '(set t (ld T (add u64 (add u64 pc 4096) (shl u64 k 2))))) nil]
+     ["lit-page" "LDRXl a page off" ["LDRXl"] #(replaced % "LDRXl" '[set t] '(set t (ld T (add u64 k 4096)))) nil]
+     ["adr-again" "adr's place with pc added again (flat's finding: the operand is the place whole)" ["ADR"] #(replaced % "ADR" '[set d] '(set d (add u64 pc k))) nil]
+     ["lit-again" "ldr w of a literal at pc and the place in words (the same finding)" ["LDRWl"] #(replaced % "LDRWl" '[set t] '(set t (ld T (add u64 pc (shl u64 k 2))))) nil]
      ["ui-page" "LDRXui's and LDRWui's offsets times 4096" ["LDRXui" "LDRWui"] #(reduce (fn [t r] (assoc-in t [:rows r 0 :params 'n] 4096)) % ["LDRXui" "LDRWui"]) nil]
      ["index-shift" "an X index shifted by 12 more" ["LDRXroX" "STRXroX"] (definition 'index-x '(shl u64 m (mul u32 (and u32 e 1) (add u32 sh 12)))) nil]
      ["pre-page" "LDRXpre's and STRXpre's offsets times 4096" ["LDRXpre" "STRXpre"]
