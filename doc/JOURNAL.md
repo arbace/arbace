@@ -2082,3 +2082,47 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **What it can no longer see is counted:** a spill slot at a variable's computed end address, or at the offset of a local of size zero (found by a non-author's reading of gc's frame layout), would pass as a variable. The summary says how many shuffles were passed so, and `-v` lists them.
 - **Judged:** the selftest's 11 cases; stage 0 of amd64: 0 hits, none passed; on the Mac's processor stage 0 of arm64: 0 hits, 1 passed; the newest whole build of go/: 0 hits, 2 passed; both places read and rightly passed (a loop variable captured by a closure).
 - Four of seven mutants of the scan are caught; the other three (the stack pointer's check, one excluded register, a wide constant's width) are named in the report.
+
+## 2026-12-23 14:54 UTC: Machine code: whole programs lowered function by function, and Linux's vector at their start (mach-stream-1223, mach-auxv-1223)
+
+- **A real program's lowering no longer holds its whole text:** `real lower` makes, raises and writes one function at a time. zlib's example: 3.93 GB of memory before, 2.32 GB now, the same 37,761,334 bytes. Judged on 199 lowered units of the three processors, byte for byte the same as before, and 24 refusals equal in class and text (on the Mac).
+- **What a non-author's reading found, cured at the landing:** after a refusal an earlier run's unit stayed at the same place and the command ended with status 0, so that a judge could have taken an old unit for this program's; two lowerings into one place could mix their temporary files; the replacing was not atomic. The place is emptied first, the files have names of their own, a refusal ends with status 3.
+- **The auxiliary vector:** a lowered program that starts with arguments finds after its environment what Linux puts there (page size, program headers, entry, HWCAP masked to what the meaning tables have, ids, the random bytes, the names), in Linux's order. One program an ISA walks it; on amd64 and arm64 the processor prints the same lines as the evaluator. musl's malloc read a page size of 0 before.
+- **Seven moves of a vector's lane 0** (UMOV, SMOV) have their meanings on arm64, judged on 28 and 448 states with 84 controls.
+- **Limits, named:** 2,009 bytes of arguments and environment (2,045 before); riscv64's answers have no processor beside them.
+- **Judged here:** the vector's rows on this processor (8 judged, 0 failed), the lowering refused over an old unit, one compile check of both branches together.
+
+## 2026-12-23 15:02 UTC: Machine code: how floats round and what they flag on amd64, and bytes without a value in a signal's frame (crs23-mxcsr-1223)
+
+- **MXCSR is state now:** the rounding mode and the five flags of SSE's operations, set and read by ldmxcsr and stmxcsr, and x87's environment (fnstenv, fldenv) with its control word; a mode the evaluator has no meaning for (flush to zero, denormals as zero, an unmasked exception) traps by name. Every operation of the rows was judged against this processor (CR11's meaning run, whole, before the reading; no form changed since).
+- **A thread's own:** a new thread starts with its parent's rounding mode, flags and x87 control word, and the parent's stay its own; judged on this processor and the evaluator.
+- **A signal's frame** holds the program's own float state. Bytes that Linux leaves without a defined value there, and r11's word, trap by name when a handler reads them, where they read as 0 before: a table of at most 64 blocks of 64 bytes, one for all threads; a program that has none pays nothing.
+- **A non-author's reading** found no wrong value; its remark on threads was built.
+- **Joined at the landing** with the lowering function by function and the auxiliary vector: the rows where they meet, 27 judged on this processor, 0 failed; the three processors' vector programs lowered in the streamed form.
+- **Decisions, built as recommended, not ruled by the user:** SPEC §46.5's X14 to X17.
+- **Owed:** one whole asm-flat run on each of the three processors at the end of this series; the compile check of the join, taken with the next landing of these files (the branch's own, before the join: 83 sources, 0 failed).
+
+## 2026-12-23 15:18 UTC: C printed as Rust: a pointee of lowered alignment; two rules of C one text for both raisers (cfacts-4-1223); two small ones
+
+- **A pointer to a type whose alignment a typedef lowers** (`aligned(1)`): c2r printed the plain `*p`, at which rustc's debug build aborts and on which no optimized one may rely. What it points at, its members and elements are now read and written as the one field of a packed `c2r_rt::Unaligned<T>`; the fixture's program equals gcc's, the control prints the plain access.
+- **A constant's conversion and the type a switch compares in** were written twice, in c2r and in cgo, and each had been cured alone: one text in cfacts now. `f(0)` for a pointer to an array prints. The analysis's 98 mutants run with its step, all caught, in half its former time.
+- **c2r's reference rungs in the gate** (decision built as recommended, not ruled): a full-gate step reads the pins and texts alone, 489 s; an oracle step runs the whole with rustc.
+- **main-red-2-1223, part 1:** core-kernel, ocaml-run, go-run and python-run are green on main; two of b2j's fixtures (indy-fail, nests) differ only because stage 0's runtime is older, and are pending by name, each by the whole of what it shows.
+- **native-arm64-lines-1223** (the Mac): the whole native sample on arm64 at main's head: 370 judged; one control's expected fault was amd64's, and has arm64's own now.
+- Read at the landing by a non-author, and the compile check of cfacts-4 with main merged: 0 failed. Owed at the final proofs: c2r-refs with rustc, the unit stores, j2g's edge (IdentityHashMap), cgo and c2r whole.
+
+## 2026-12-23 15:20 UTC: Native code: what a store cannot have changed stays known; the sealed images' reader holds what it had let through (native-known-window-1223, sealed-read-1223)
+
+- **Known values over windowed accesses:** in a unit whose addresses are bounded to a window, a store between two known places no longer forgets what the emitter knows of the registers. A reader found one wrong case before it landed (a store through a pointer in the same cell), cured with its row.
+- **The reader of sealed native images** was read whole for what it lets through: a text image now ends with the digest of its lines, and a reader refuses one cut short, repeated or altered; an entry's stack, a call's bounds and the sections' order are checked by name. `nat_digest` rewrites the digest where a test alters an image on purpose.
+- **Judged once for both and for judge-audit-1223's controls:** the whole native sample on this processor with both in: 56 of 56 units native, 388 judged, 0 failed, 54 minutes; the compile check of the three native namespaces: 0 failed; flat-build's packages are now one list for the build, the check's identity and the test's made-up tree.
+- **Two tests that were red unseen are cured:** managed-wasm's help printed 16 of its 21 lines; pipefail-grep-core-test read a part of go-run that had moved into a function.
+- **Owed:** the native sample on arm64 with both in, by the Mac, with its next landing.
+
+## 2026-12-23 15:30 UTC: Threads that wait in a loop without a call let the others run in native code too (atomic-spin-1223)
+
+- **The fault:** a C program that spins on an atomic value until another thread or a signal's handler sets it, with no call in the loop, ended on every road but one: the core's emitted native code never let the other thread run, and hung. Found by reading on the Mac.
+- **The cure:** the native code already pauses after 16,384 turns of a loop, for Go's garbage collector; that pause now counts those turns against the thread's budget, as the interpreter counts its own, so another thread or a timer's handler gets its turn after as many turns on both roads.
+- **Judged:** nine waiting programs (an atomic load, a lock, a weak compare-and-swap, a ticket lock, three threads, a futex, a signal, a signal inside a called frame), each on the evaluator and in native code; each program that needs the count also with it off, where it must end by a fault that names the spin instead of a timeout. 32 judged, 0 failed, on arm64 (the Mac) and on this processor at the join with main.
+- **Found at the landing:** the rows build a C program, and a fresh checkout has no copy of musl's forms: the sample now makes and holds it first; the gate's step names the file that builds the program among its inputs.
+- **Read by a non-author**, who asked for the control on both roads and for the called frame's case; both were built.
