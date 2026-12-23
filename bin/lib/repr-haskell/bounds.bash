@@ -11,6 +11,7 @@
 # haskell-read-essential.
 # bounds --at-2000 (the step haskell-bounds-2000, outside the essential tier): the same at REPR_HASKELL_MAX_NEST=2000, every kind
 # of bounds_test.ae as deep as that bound takes, and nothing else. Scratch: .tmp/repr-haskell/bounds, bounds-2000.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 rep() { local i s=; for ((i = 0; i < $2; i++)); do s+=$1; done; printf '%s' "$s"; }
 # w2 NAME LINE...: the module NAME of the lines, in $b2/hs; w2line NAME LINE...: the same with a LINE pragma before them;
 # w2hdk NAME LINE...: the same under -haddock

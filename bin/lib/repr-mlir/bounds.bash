@@ -2,6 +2,7 @@
 # test/mlir/bounds_test.ae (per kind L levels read under a bound of L and refused under L - 1, 600 side by side, 1,000,000
 # refused, 990 read with the same forms, REPR_MLIR_MAX_NEST validated, the bound lifted the controls), then the variable
 # through the environment: abc and 0 refused by name at the namespace's load, 20 taken. Seconds; run by mlir-essential.
+. "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 st=0
 arbace_tool -p "$root/test" -m mlir.bounds-test 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing' || st=1
 for v in abc 0 20; do
