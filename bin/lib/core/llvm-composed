@@ -1,0 +1,50 @@
+#!/bin/bash
+# The composed road (bin/llvmi run: arbace.llvm.run's lowering to C, ci's builder and back end, C++'s lowered runtime for a program that
+# unwinds) held to the lines the direct emission's fixtures are held to (llvm-native, doc/core/BACKEND-PILOT.md §34.9): test/core/kernel/NAME.ll,
+# with NAME-2.ll its second module when there is one, its output the header's (;   ), its status the header's (;=  N, else 0).
+#
+# Then the controls, C's alone (--no-controls: none): the second module's constructors left out, and a constructor's priority
+# changed: each program must run to status 0 with other lines than its fixture's.
+#
+# Usage: bin/core-kernel llvm-composed [--only LIST] [--no-controls]   (default test/core/kernel/llvm-composed.txt: C's; LIST a file of fixture:NAME;
+#          test/core/kernel/llvm-composed-cxx.txt C++'s, whose runtime bin/cppi runtime-ci makes when stale: a heavy run, 12 GiB)
+# Environment: CORE_KERNEL_WORK (the directory written, .tmp/core-kernel/llvm-composed), LLVMI_EH_MEMLIMIT.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+cd "$root" || exit 1
+w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/llvm-composed} only=test/core/kernel/llvm-composed.txt controls=1 rc=0 n=0
+while [ $# -gt 0 ]; do
+  case $1 in
+    --only) only=$2 controls=; shift 2 ;;
+    --no-controls) controls=; shift ;;
+    *) sed -n '9,12p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  esac
+done
+rm -rf "${w:?}"; mkdir -p "$w"
+while read -r id; do
+  f=$root/test/core/kernel/${id#fixture:} n=$((n + 1)); o=$w/${id#fixture:}
+  want=$(sed -n 's/^;=  //p' "$f.ll"); ms=$f.ll; [ ! -f "$f-2.ll" ] || ms=$ms,$f-2.ll
+  "$root/bin/llvmi" run "$ms" > "$o.out" 2> "$o.err" < /dev/null; st=$?
+  if [ "$st" != "${want:-0}" ]; then echo "   FAIL $id: status $st, not ${want:-0}: $(tail -1 "$o.err" | cut -c1-200)"; rc=1
+  elif ! sed -n 's/^;   //p' "$f.ll" | cmp -s - "$o.out"; then echo "   FAIL $id: not the fixture's own lines"; diff <(sed -n 's/^;   //p' "$f.ll") "$o.out" | head -5; rc=1
+  else echo "   ok   $id: status $st, $(wc -l < "$o.out") lines, its own"; fi
+done < <(sed 's/#.*//' "$only" | awk 'NF { print $1 }')
+[ "$n" -gt 0 ] || { echo "core-kernel llvm-composed: no fixture in $only" >&2; exit 2; }
+control() { # control NAME FIXTURE MODULES: the mutated program ends with 0 and does not print the fixture's lines
+  "$root/bin/llvmi" run "$3" > "$w/$1.out" 2> "$w/$1.err" < /dev/null; local st=$?
+  if [ $st = 0 ] && ! sed -n 's/^;   //p' "$k/$2.ll" | cmp -s - "$w/$1.out"; then echo "   ok   control $1: status 0, not the fixture's lines"
+  else echo "   FAIL control $1: status $st, $([ $st = 0 ] && echo "the fixture's lines" || tail -1 "$w/$1.err" | cut -c1-200)"; rc=1; fi
+}
+if [ -n "$controls" ]; then
+  k=$root/test/core/kernel
+  sed '/^@llvm.global_ctors/d' "$k/llvm-init-2.ll" > "$w/no-ctors.ll"
+  sed 's/i32 150, ptr @ctor_150/i32 400, ptr @ctor_150/' "$k/llvm-init-array.ll" > "$w/priority.ll"
+  for x in "no-ctors llvm-init-2" "priority llvm-init-array"; do
+    set -- $x; ! cmp -s "$w/$1.ll" "$k/$2.ll" || { echo "   FAIL control $1: the mutation changes nothing"; rc=1; }
+  done
+  control no-ctors llvm-init "$k/llvm-init.ll,$w/no-ctors.ll"
+  control priority llvm-init-array "$w/priority.ll"
+fi
+echo "core.kernel llvm-composed: $n programs, $([ $rc = 0 ] && echo "each its own lines" || echo FAILED)"
+exit $rc
