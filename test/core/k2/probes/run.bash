@@ -19,7 +19,8 @@
 # then ends `control: refused, as it must` when the front refused it with WORDS, else `control: FAIL (..)`, and the exit is 1.
 # `// expect: failed WORDS` the same for the pipeline's failure (`the pipeline failed (..WORDS..`: queue 827's u14, inline
 # assembly the unsafety check passes and MIR building refuses); `// expect: ready` a positive control (queue 827's twins): the
-# front must leave it ready (`control: ready, as it must`, then run as any probe), else FAIL and the exit 1. `// expect: line
+# front must leave it ready (`control: ready, as it must`, then run as any probe), else FAIL and the exit 1; with `// expect: prints
+# TEXT` too, its run's status must be 0 and its standard output TEXT, each newline a `|` (rust-front-left-1223), its one control line. `// expect: line
 # WORDS`: the run-built line holds WORDS, whatever it says (queue 827's u23: an inline const the unsafety check passes and
 # codegen refuses, rust-front's const evaluation's gap).
 set -uo pipefail
@@ -87,12 +88,17 @@ for n in "${names[@]}"; do
     continue
   fi
   if grep -q '^// expect: ready$' "${srcs[$n]}"; then
-    if grep -q "^run-built: $n: ready$" "$bw/batch.log"; then echo "$n	control: ready, as it must"
+    if grep -q "^run-built: $n: ready$" "$bw/batch.log"; then grep -q '^// expect: prints ' "${srcs[$n]}" || echo "$n	control: ready, as it must"   # (one line a probe)
     else echo "$n	control: FAIL (not ready: $(grep -E "^run-built: $n: " "$bw/batch.log" | head -1))"; ctl=1; continue; fi
   fi
   if ! grep -q "^run-built: $n: ready$" "$bw/batch.log"; then echo "$n	front: $(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)"; continue; fi
   if ! grep -q "^ci-batch: $n ok$" "$bw/ci-batch.log"; then echo "$n	ci: $(grep "^ci-batch: $n " "$bw/ci-batch.log" | head -1)"; continue; fi
   (ulimit -t 20; PATH=$stubs:$PATH "$cirun" "$bw/$n/$n.nodes" > "$bw/$n/ours.out" 2> "$bw/$n/ci.log"); st=$?
+  if exp=$(sed -n 's/^\/\/ expect: prints //p' "${srcs[$n]}" | head -1) && [ -n "$exp" ]; then
+    got=$(tr '\n' '|' < "$bw/$n/ours.out")
+    if [ "$st" = 0 ] && [ "$got" = "$exp" ]; then echo "$n	control: ready and prints what it must"; else echo "$n	control: FAIL (status $st, printed $got)"; ctl=1; fi
+    continue
+  fi
   echo "$n	ran: status $st, stdout $(wc -c < "$bw/$n/ours.out") bytes: $(head -c 80 "$bw/$n/ours.out" | tr '\n' '|')$(head -1 "$bw/$n/ci.log" | cut -c1-120 | sed 's/^./; &/')"
 done
 echo "stub calls: $(wc -l < "$stubs/stubs.log")"

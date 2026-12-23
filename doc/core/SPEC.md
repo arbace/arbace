@@ -4467,6 +4467,13 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   binder's E0316; an item of another kind than the trait's (E0324, E0323, E0325).
   **Decision (not ruled; the recommended option, built):** the item checks only in a run with no record, where the front is the
   judge; with a record rustc has judged and the collection's types would be asked for nothing.
+- **Drop glue with no record** (rust-front-left-1223, 2026-12-23): a program with a type to drop, c2r's cleanup guard
+  (`c2r_rt::Cleanup<{closure}>`), was refused, "unknown global" of its `drop_glue`: a shim was taken only where a record has it, and one
+  handler sufficed. In a run with no record each glue the collector finds is built (passes.ae's build_drop_shim, an array's as
+  open_drop_for_array's slice loop, too) under mono's symbol, unjudged as core's bodies are (`glue-unjudged` lines); a generic
+  `impl Drop`'s `drop` is collected at the type's arguments; a program closure's type form is its own (`own-closure-form`).
+  The judge: b49 and b50 (c2r_mutability_controls), `// expect: prints`, gcc's and rustc's output. Left: a library type's own
+  Drop impl (Box, Vec) has no body in the vocabulary, and is refused by name.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;

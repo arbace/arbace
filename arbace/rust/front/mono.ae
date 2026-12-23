@@ -3342,8 +3342,18 @@
                       (let [vss (try (variant-fields (second t) (nth t 2)) (catch Throwable e (if (= :layout (:fact (ex-data e))) [] (throw e))))]
                         (for [vs vss f vs :when (build/needs-drop? f) g (drop-glues (erase-regions f))] g))))))
 
-(defn- drop-fns "The local Drop::drop functions drop glue of T calls" [t]
-  (keep (fn [g] (when (= :adt (first g)) (local-drop-impl g))) (drop-glues t)))
+(declare resolve-instance)
+
+(defn- drop-fns
+  "The local Drop::drop functions drop glue of T calls; a generic impl's (rust-front-left-1223: `impl<F: FnMut()> Drop for Cleanup<F>`,
+  c2r's) its instance at the type's arguments, by LOCAL-KEY"
+  [local-key t]
+  (keep (fn [g] (when (= :adt (first g))
+                  (or (local-drop-impl g)
+                      (when (and (number? (second g)) (seq (filter type-arg? (nth g 2 nil))))
+                        (let [[d args shim :as r] (try (resolve-instance "core::ops::drop::Drop::drop" [g]) (catch Throwable _ nil))]
+                          (when (and r (nil? shim)) (local-key d args)))))))
+        (drop-glues t)))
 
 (defn- pointee [t]
   (case (first t)
@@ -3889,7 +3899,7 @@
                                                      :when (and r (nil? (nth r 2 nil)))
                                                      :let [k (local-key rd rargs)] :when k]
                                                  k)
-                                               (for [t (drop-tys b) x (drop-fns t)] x)
+                                               (for [t (drop-tys b) x (drop-fns local-key t)] x)
                                                ;; RF13: the local functions it reifies to function pointers
                                                (for [blk (:blocks b) st (:stmts blk)
                                                      :when (and (seq? st) (= 'assign (first st)))

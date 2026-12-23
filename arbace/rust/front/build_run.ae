@@ -4525,15 +4525,28 @@
             (dissoc b :alloc-data)))
     (into {} acc)))
 
+(defn- own-closure-form
+  "rust-front-left-1223: a program closure's type T's form with no record to write it (`(closure TEXT [PARENT-ARGS.. KIND SIG
+  UPVARS])`: mono's form->ty finds the closure by the text and its parent's arguments before the last three), nil where its kind or
+  upvars are not known"
+  [t]
+  (let [kind (get (some-> mono/*closure-kinds* deref) (second t)) ups (get build/*closure-tys* (second t))]
+    (when (and kind ups)
+      (list 'closure (second t)
+            (vec (concat (map build/arg-form (nth t 3 nil))
+                         [(build/ty-form [:int (case kind :fn "i8" :fn-mut "i16" "i32")]) (list 'ty (second t) '(fnptr)) (build/ty-form [:tuple (vec ups)])]))))))
+
 (defn- closure-form-fn
   "queue 464 (462-3 (a)): build/*closure-form* for a run: a closure type T a native library instance names (the program's
   closure as a generic argument, form->ty's `[:closure TEXT {} PARENT-ARGS?]`) written as the record writes that type, the
-  one form of its text, else the one whose parent arguments are T's; nil when the record has none (the body refused)"
-  [rec-bodies]
+  one form of its text, else the one whose parent arguments are T's; nil when the record has none (the body refused). In a run
+  with no record (OWN?) own-closure-form's"
+  [rec-bodies own?]
   (let [m (record-closure-forms rec-bodies)]
     (fn [t]
       (let [s (get m (second t))]
-        (cond (= 1 (count s)) (first s)
+        (cond own? (own-closure-form t)
+              (= 1 (count s)) (first s)
               (seq s) (let [want (nth t 3 nil)]
                         (when (vector? want)
                           (first (filter (fn [st] (= want (nth (try (mono/form->ty (list 'ty (second t) st)) (catch Throwable _ nil)) 3 nil))) s))))
@@ -4792,7 +4805,7 @@
                                   (vec acc)))
                     ;; queue 600g (board item 5): a warm probe's facts its kept state's, else the collection's (kept for later probes)
                     facts (or (:facts warm) (probe-state-write! pstate (mono/program-facts n bodies std-calls std-fn-syms rec-targets)))
-                    closure-form (closure-form-fn rec-bodies)
+                    closure-form (closure-form-fn rec-bodies record-less?)
                     _ (mem-mark (str n " facts"))
                     _ (when (seq rec-targets)
                         (swap! lines conj (str "rec-items: " (count (:rec-items facts)) " instances collected through the record's library bodies, of "
@@ -4943,7 +4956,10 @@
                                                            (some #(when (and (str/starts-with? (str (:instance %)) "Shim(DropGlue(")
                                                                              (str/ends-with? (str (:instance %)) (str "Some(" tt ")))")))
                                                                     %)
-                                                                 rec-bodies))
+                                                                 rec-bodies)
+                                                           ;; (rust-front-left-1223: with no record, mono's symbol, the shim taken unjudged,
+                                                           ;; as core's bodies are)
+                                                           (when (and record-less? (string? (:symbol x))) {:symbol (:symbol x) :name "std::ptr::drop_glue"}))
                                                    dfn (when rec (try (mono/drop-shim-plan n t) (catch Throwable _ nil)))
                                                    ;; queue 600e (C2: drop glue natively): every other type's glue as build_drop_shim
                                                    ;; elaborates it (passes/drop-shim, C6's: the Drop impl's call, then each field's
@@ -4956,10 +4972,10 @@
                                                                        (catch Throwable e
                                                                          (swap! lines conj (str "record-kept std::ptr::drop_glue " tt " (the shim: " (why e) ")"))
                                                                          nil))
-                                                                k (when b (try (pack-compare b rec) (catch Throwable e [:differs (str "the compare: " (why e))])))]
+                                                                k (when b (try (if record-less? [:unjudged nil] (pack-compare b rec)) (catch Throwable e [:differs (str "the compare: " (why e))])))]
                                                             (cond (nil? b) nil
-                                                                  (pack-equal? (first k))
-                                                                  (do (swap! lines conj (str "pack-compare-glue " (name (first k)) " " tt (when-let [w (second k)] (str " (" w ")"))))
+                                                                  (or record-less? (pack-equal? (first k)))
+                                                                  (do (swap! lines conj (str (if record-less? "glue-" "pack-compare-glue ") (name (first k)) " " tt (when-let [w (second k)] (str " (" w ")"))))
                                                                       b)
                                                                   :else
                                                                   (do (swap! lines conj (str "record-kept std::ptr::drop_glue " tt " (differs from the record's shim: " (second k) ")"))
