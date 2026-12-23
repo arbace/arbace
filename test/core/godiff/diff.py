@@ -3,7 +3,7 @@
 
 diff.py run [--seeds LO-HI] [--bundle N] [--roads R,...] [--jobs N]      random programs over the roads, against Go's toolchain
 diff.py shrink SEED ROAD [--steps N]                                      a program of a road's difference made small
-diff.py sample                                                            the committed programs, their forms and answers, written again
+diff.py sample                                                            the committed program, its forms and answer, written again
 diff.py files DIR [--roads R,...]                                         DIR's Go files (package main) in place of the generator's
 """
 import concurrent.futures as cf
@@ -19,7 +19,7 @@ GEN = ROOT + "/test/core/godiff/gen.py"
 ENV = dict(os.environ, CGO_ENABLED="0", GOTOOLCHAIN="local", GOFLAGS="-mod=mod", GOPROXY="off", GOENV="off")
 AVOID = os.environ.get("GODIFF_AVOID", "")
 FOCUS = os.environ.get("GODIFF_FOCUS", "")
-MUTANT = os.environ.get("GODIFF_MUTANT", "")  # crash, refuse: the judge's own controls (a run with one must fail)
+MUTANT = os.environ.get("GODIFF_MUTANT", "")  # the judge's own controls (doc/core/SPEC.md §28.13): a run with one must fail
 T0 = time.time()
 
 
@@ -73,15 +73,40 @@ TOOLS = Tools()
 
 
 def parts(path):
-    """a run's output by program: {seed: [line ...]} (a line of no tag belongs to the one before)"""
+    """a run's output by program: {seed: [line ...]} (a line of no tag belongs to the one before); None's lines, when there are
+    any, come before the first tag and belong to no program: a fault of whoever wrote them (strays)"""
     res, cur = {}, None
+    if not os.path.exists(path):
+        return res
     with open(path, "rb") as f:
-        for l in f.read().rstrip(b"\n").split(b"\n"):
+        t = f.read()
+        for l in t[:-1 if t.endswith(b"\n") else len(t)].split(b"\n") if t else []:
             m = re.match(rb"(\d+)(?:\.\d+)?(?: |$)", l)
             if m and (cur is None or m.group(1) == cur or b"." in l[:len(m.group(1)) + 1] or l.endswith(b" done") or b" panic" in l):
                 cur = m.group(1)
             res.setdefault(cur, []).append(l)
-    return {int(k): v for k, v in res.items() if k}
+    return {int(k) if k else None: v for k, v in res.items()}
+
+
+def strays(got, want):
+    """what of a run's output (parts') belongs to no program of the file: a text, or None"""
+    n = ["%d lines before the first program's: %s" % (len(got[None]), got[None][0].decode("latin1")[:150])] if None in got else []
+    n += ["lines of a program %d the file has not: %s" % (s, got[s][0].decode("latin1")[:150]) for s in got if s is not None and s not in want]
+    return "; ".join(n) or None
+
+
+def errs(path):
+    """a run's standard error: the program's own lines, then the panic's or the fatal error's first line (the class); the
+    goroutines' traces and gc's `exit status` are each runtime's own"""
+    res = []
+    for l in open(path, encoding="latin1").read().split("\n") if os.path.exists(path) else []:
+        if re.match(r"goroutine \d+ |\[signal |exit status ", l):
+            break
+        if l:
+            res.append(re.sub(r"0x[0-9a-f]+", "0x?", l))
+        if re.match(r"panic: |fatal error: ", l):
+            break
+    return res
 
 
 def gc(src, exe, *flags):
@@ -90,20 +115,27 @@ def gc(src, exe, *flags):
     return None if p.returncode == 0 else p.stderr.decode("latin1")
 
 
-def reference(d, i):
-    """the toolchain's answer, optimized and not, the same: WORK/want/ID.out; or why not"""
+def reference(d, i, whole=False):
+    """the toolchain's answer, optimized and not, the same: WORK/want/ID.out; or why not. WHOLE: a file given, any program; its
+    status and standard error are kept beside it (.st, .err)"""
     src, w = "%s/src/%s.go" % (d, i), "%s/want/%s" % (d, i)
     e = gc(src, w + ".exe")
     if e:
         return "gc: " + e[:400]
     st = sh([w + ".exe"], w + ".out", w + ".err", 60)
-    if st != 0:
-        return "gc: status %s: %s" % (st, open(w + ".err").read(200))
+    if st == "limit" or st != 0 and not whole:
+        return "gc: status %s: %s" % (st, open(w + ".err", encoding="latin1").read(200))
     e = gc(src, w + ".N.exe", "-gcflags=-N -l")
-    st = sh([w + ".N.exe"], w + ".N.out", w + ".err", 60) if not e else e
-    if st != 0 or open(w + ".N.out", "rb").read() != open(w + ".out", "rb").read():
-        return "gc -N -l differs (%s)" % st
-    for x in (".exe", ".N.exe", ".N.out", ".err"):
+    sn = sh([w + ".N.exe"], w + ".N.out", w + ".N.err", 60) if not e else e
+    if sn != st or errs(w + ".N.err") != errs(w + ".err") or open(w + ".N.out", "rb").read() != open(w + ".out", "rb").read():
+        return "gc -N -l differs (%s)" % sn
+    if whole:
+        open(w + ".st", "w").write(str(st))
+    else:
+        n = strays(parts(w + ".out"), parts(w + ".out"))
+        if n:
+            return "gc: " + n
+    for x in (".exe", ".N.exe", ".N.out", ".N.err") + (() if whole else (".err",)):
         os.path.exists(w + x) and os.remove(w + x)
     return None
 
@@ -178,10 +210,17 @@ def road(d, i, r, past=None):
             return o, "no build", e[:600]
         st = sh([o + ".exe"] + args, o + ".out", o + ".err", 60)
         os.remove(o + ".exe")
-    if MUTANT == "crash" and r == "goi" and past is None:  # the judge's mutant: a run cut short that ends with status 2
+    if MUTANT and r == "goi" and past is None:
         t = open(o + ".out", "rb").read()
-        open(o + ".out", "wb").write(t[:len(t) // 2])
-        st = 2
+        if MUTANT in ("crash", "cut"):  # a run cut short, that ends with status 2 or as if nothing were wrong
+            open(o + ".out", "wb").write(t[:len(t) // 2])
+            st = 2 if MUTANT == "crash" else st
+        elif MUTANT == "stray":  # a line before the first program's
+            open(o + ".out", "wb").write(b"a line of no program\n" + t)
+        elif MUTANT == "stderr":  # another panic than the program's
+            open(o + ".err", "a").write("panic: a mutant's\n")
+        elif MUTANT == "status":
+            st = 7
     return o, st, open(o + ".err", encoding="latin1").read(600)
 
 
@@ -191,25 +230,54 @@ def road(d, i, r, past=None):
 FAULTS = {"lower", "not-checked", "build", "no-log", "threw", "-"}
 
 
+def refusals(o, seeds, r, i, V):
+    """what the evaluator logged at o: each function it left to goi against its program (a file's: every one of SEEDS)"""
+    logs = open(o + ".log", encoding="latin1").read().split("\n") if os.path.exists(o + ".log") else []
+    for l in logs:
+        c = l.split(" ")
+        if c[0] == "goi" and not l.rstrip().endswith("var-init -"):
+            m = re.match(r"goi (?:var )?(?:p(\d+)_\w*|\S+)", l)
+            k = c[4] if c[1] == "var" and len(c) > 4 else c[3] if len(c) > 3 else "-"
+            for s in [int(m.group(1))] if m.group(1) and seeds != [i] else seeds:
+                V[(r, s)] = ("fault" if k in FAULTS else "refused", "%s: %s" % (k, l[4:220]))
+    return any(l.startswith("core ") for l in logs)
+
+
+def whole(d, i, r, V):
+    """a file given: its run's whole standard output, its status and its standard error's class (errs)"""
+    w = "%s/want/%s" % (d, i)
+    o, st, err = road(d, i, r)
+    if r == "core" and not refusals(o, [i], r, i, V):
+        V[(r, i)] = ("fault", "the evaluator logged no function: status %s %s" % (st, err[:300]))
+    if (r, i) in V:
+        return
+    a, b = (open(x, "rb").read() if os.path.exists(x) else b"" for x in (w + ".out", o + ".out"))
+    n = []
+    if a != b:
+        x, y = a.split(b"\n"), b.split(b"\n")
+        k = [k for k in range(max(len(x), len(y))) if x[k:k + 1] != y[k:k + 1]]
+        n.append("output: %d lines differ, the first %d: want %s | got %s" % (len(k), k[0] + 1, *((t[k[0]:k[0] + 1] or [b"(end)"])[0].decode("latin1")[:150] for t in (x, y))))
+    if open(w + ".st").read() != str(st):
+        n.append("status: want %s | got %s" % (open(w + ".st").read(), st))
+    if errs(w + ".err") != errs(o + ".err"):
+        n.append("stderr: want %s | got %s" % (errs(w + ".err")[-3:], errs(o + ".err")[-3:]))
+    V[(r, i)] = ("differs", "; ".join(n)) if n else ("equal", "")
+
+
 def compare(d, i, r, V):
-    """V gets (road, seed) -> (kind, detail) for each program of ID"""
+    """V gets (road, seed) -> (kind, detail) for each program of ID, and (road, "ID's strays") for lines of no program"""
     want = parts("%s/want/%s.out" % (d, i))
     past, seen, end = None, {}, None
     for _ in range(12):
         o, st, err = road(d, i, r, past)
-        got = parts(o + ".out") if os.path.exists(o + ".out") else {}
+        got = parts(o + ".out")
+        n = strays(got, want)
+        if n:
+            V[(r, "%s's strays" % i)] = ("stray", n)
+            got = {s: ls for s, ls in got.items() if s in want}
         seen.update(got)
-        if r == "core":
-            logs = open(o + ".log", encoding="latin1").read().split("\n") if os.path.exists(o + ".log") else []
-            if not any(l.startswith("core ") for l in logs):
-                end = end or (None, "the evaluator logged no function: status %s %s" % (st, err[:300]))
-            for l in logs:
-                c = l.split(" ")
-                if c[0] == "goi" and not l.rstrip().endswith("var-init -"):
-                    m = re.match(r"goi (?:var )?(?:p(\d+)_\w*|\S+)", l)
-                    k = c[4] if c[1] == "var" and len(c) > 4 else c[3] if len(c) > 3 else "-"
-                    for s in [int(m.group(1))] if m.group(1) else list(want):
-                        V[(r, s)] = ("fault" if k in FAULTS else "refused", "%s: %s" % (k, l[4:220]))
+        if r == "core" and not refusals(o, list(want), r, i, V):
+            end = end or (None, "the evaluator logged no function: status %s %s" % (st, err[:300]))
         if st == 0:
             break
         why = "status %s: %s" % (st, err.replace("\n", " ")[:400])
@@ -227,7 +295,7 @@ def compare(d, i, r, V):
             continue
         if b is None:
             V[(r, s)] = ("missing", end[1] if end else "no line of it")
-        elif [x for x in a if x] != [x for x in b if x]:
+        elif a != b:
             n = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
             V[(r, s)] = ("differs", "want %s | got %s" % tuple((x[n:n + 1] or [b"(end)"])[0].decode("latin1")[:150] for x in (a, b)))
         elif (r, s) not in V:
@@ -275,14 +343,20 @@ def run(a):
 
 
 def execute(d, spans, roads, jobs, V, seeds):
-    """the files of spans (ID -> (LO, HI), or None: a file given) over the roads; V: (road, seed) -> (kind, detail)"""
+    """the files of spans (ID -> (LO, HI), or None: a file given, one program, ID its seed) over the roads; V: (road, seed) ->
+    (kind, detail)"""
     ids = list(spans)
 
     def step(ids, f, rs, kind):
         """f over the files; a file it refuses: each program of it alone, the refused ones out of their file and (kind) recorded"""
         r = f(d, ids)
         for i in [i for i in ids if r.get(i)]:
-            lo, hi = spans[i] or (0, 0)
+            if spans[i] is None:
+                ids = [x for x in ids if x != i]
+                for x in rs:
+                    V[(x, i)] = kind(r[i])
+                continue
+            lo, hi = spans[i]
             one = {"one%d" % s: s for s in range(lo, hi + 1)}
             sub, q = d + ".one", {}
             if lo != hi:
@@ -327,13 +401,13 @@ def execute(d, spans, roads, jobs, V, seeds):
     if "lines" in roads:
         for i, e in read(d, ids, "lines").items():
             if e:
-                for s in parts("%s/want/%s.out" % (d, i)):
+                for s in [i] if spans[i] is None else parts("%s/want/%s.out" % (d, i)):
                     V[("lines", s)] = ("fault", e)
         say("read in mode :lines")
     TOOLS.close()
     TOOLS.p = None
     with cf.ThreadPoolExecutor(jobs) as ex:
-        list(ex.map(lambda x: compare(d, x[0], x[1], V), [(i, r) for i in ids for r in roads if r != "core" or i in core]))
+        list(ex.map(lambda x: (compare if spans[x[0]] else whole)(d, x[0], x[1], V), [(i, r) for i in ids for r in roads if r != "core" or i in core]))
     if MUTANT == "refuse":  # the judge's mutant: a road whose every row is a refusal
         for s in seeds:
             V[("goi", s)] = ("refused", "mutant: every row")
@@ -374,12 +448,12 @@ def files(a):
         if f.endswith(".go"):
             shutil.copy(a[0] + "/" + f, d + "/src/")
             i = f[:-3]
-            e = reference(d, i)
+            e = reference(d, i, True)
             if e:
                 V[("gc", i)] = ("generator", e)
             else:
                 spans[i] = None
-                seeds += list(parts("%s/want/%s.out" % (d, i)))
+                seeds.append(i)
     execute(d, spans, roads, 2, V, seeds)
 
 
@@ -525,7 +599,7 @@ def shrink(a):
         if r == "lines":
             read(d, ["c"], "lines")
         o, st, err = road(d, "c", r)
-        got = parts(o + ".out") if os.path.exists(o + ".out") else {}
+        got = parts(o + ".out")
         res = []
         for k in good:
             g = got.get(k + 1)
@@ -559,38 +633,22 @@ def shrink(a):
     print("\n".join(ls))
 
 
-# the committed programs (test/core/kernel/go_diff_random): the fewest lines among seeds 1-1500 that hold every feature of the
-# generator (a greedy cover of the programs of 330 lines at most)
-SAMPLE = "26,28,104,120,169,170,316,347,356,369,378,404,421,517,521,658,874,900,918,979,999,1011,1019,1070,1081,1167,1214,1216,1256,1321,1396,1443,1466"
-
-
 def sample(a):
-    """test/core/kernel/go_diff_sample and go_diff_random written again: the Go file (the random one from its seeds), its forms,
-    Go's own toolchain's answer"""
-    d, kd = WORK + "/sample", ROOT + "/test/core/kernel"
-    shutil.rmtree(d, True)
-    for x in ("src", "want"):
-        os.makedirs(d + "/" + x)
-    ids = ["go_diff_sample", "go_diff_random"]
-    os.makedirs(kd + "/go_diff_random", exist_ok=True)
-    subprocess.run([sys.executable, "-I", GEN, "--avoid", "iter-recover,nil-call", "--out", kd + "/go_diff_random/go_diff_random.go", SAMPLE], check=True)
-    for i in ids:
-        shutil.copy("%s/%s/%s.go" % (kd, i, i), d + "/src")
-        e = reference(d, i)
-        if e:
-            raise SystemExit("sample: %s: %s" % (i, e))
-    bad = {i: e for i, e in read(d, ids).items() if e}
+    """test/core/kernel/go_diff_sample written again: its forms and the answer Go's own toolchain gives its Go file"""
+    d, i = WORK + "/sample", "go_diff_sample"
+    t = "%s/test/core/kernel/%s" % (ROOT, i)
+    fresh(d)
+    shutil.copy("%s/%s.go" % (t, i), d + "/src")
+    e = reference(d, i, True) or read(d, [i])[i]
     TOOLS.close()
-    if bad:
-        raise SystemExit("sample: %s" % bad)
-    for i in ids:
-        shutil.copy("%s/want/%s.out" % (d, i), "%s/%s" % (kd, i))
-        t = "%s/%s/forms/go/test" % (kd, i)
-        shutil.rmtree("%s/%s/forms" % (kd, i), True)
-        os.makedirs(t)
-        shutil.copy("%s/forms/go/test/%s.ae" % (d, i), t)
-        shutil.copytree("%s/forms/go/test/%s" % (d, i), t + "/" + i)
-        say(i, "written: %d lines of output" % len(open("%s/%s/%s.out" % (kd, i, i), encoding="latin1").readlines()))
+    if e or open("%s/want/%s.st" % (d, i)).read() != "0":
+        raise SystemExit("sample: %s" % (e or "a status not 0"))
+    shutil.copy("%s/want/%s.out" % (d, i), t)
+    shutil.rmtree(t + "/forms", True)
+    os.makedirs(t + "/forms/go/test")
+    shutil.copy("%s/forms/go/test/%s.ae" % (d, i), t + "/forms/go/test")
+    shutil.copytree("%s/forms/go/test/%s" % (d, i), t + "/forms/go/test/" + i)
+    say(i, "written: %d lines of output" % len(open("%s/%s.out" % (t, i), encoding="latin1").readlines()))
 
 
 {"run": run, "sample": sample, "shrink": shrink, "files": files}[sys.argv[1]](sys.argv[2:])

@@ -1,6 +1,6 @@
 // The faults random Go programs found on Arbace's roads (doc/core/SPEC.md §28.13), each reduced to a function: its answer, by
 // Go's own toolchain, is go_diff_sample.out. select-elem, select-literal, paren-literal, nil-spread, loop-vars, param-inc,
-// nil-assert, big-rune.
+// nil-assert, big-rune, type-names.
 package main
 
 import "fmt"
@@ -120,6 +120,28 @@ func bigRune() {
 	fmt.Println(float64(k), k>>66 == 'a', m>>66)
 }
 
+type lo struct{}
+type hi = lo
+type box[E any] struct{ e E }
+type yes struct{}
+
+func (yes) Q(...int) error { return nil }
+
+// a type's text in a failed assertion's message, and the text that names a generic type's instance: gc's two
+func typeNames() {
+	type loc struct{}
+	var x any = yes{}
+	try("exported", func() { _ = x.(interface{ B(int, ...string) (int, error); A() }) })
+	try("unexported", func() { _ = x.(interface{ q(func(interface{ lo() })); Q(...int) error; C(chan (<-chan loc)) }) })
+	try("nil", func() { _ = any(nil).(interface{ M(struct{ n int "t"; lo; error }) }) })
+	try("static", func() { _ = interface{ Q(...int) error }(yes{}).(interface{ q() }) })
+	var y interface{ Q(...int) error }
+	try("static nil", func() { _ = y.(yes) })
+	fmt.Printf("%T %T\n", box[struct{ n int; E string "t" }]{}, box[interface{ q(loc) }]{})
+	fmt.Printf("%T %T\n", box[struct{ lo; error; string }]{}, box[struct{ *hi; loc }]{})
+	fmt.Printf("%T %T\n", box[chan (<-chan int)]{}, box[chan<- <-chan int]{})
+}
+
 func main() {
 	selectElem()
 	selectLiteral()
@@ -129,4 +151,5 @@ func main() {
 	paramInc()
 	nilAssert()
 	bigRune()
+	typeNames()
 }
