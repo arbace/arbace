@@ -2307,3 +2307,20 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **A named limit:** a handler's own stack that lies inside a frame of the program traps although the processor goes on.
 - **mach-read:** finding the functions of static Lua (65,104 instructions) read some places eighteen times over. Each is now read once, unless a place it asked about became an entry: 290 s to 121 s. No lowered text changes: 87, 103 and 60 programs are the same. What grows faster than the text in the later phases is not cured yet.
 - **Read by non-authors:** mach-longjmp twice by one agent, mach-read by mach-longjmp's author. Its reviewer asked for Lua lowered whole before the landing; that run has not begun (it waits for memory) and is owed, its result in a later entry. Main traps at the errors of Lua today, so nothing that ran is lost.
+
+## 2026-12-23 18:28 UTC: Native code that gives way to another thread or a handler finds memory and its own state as they are now (native-yield-1223); two small cures
+
+- **Two faults of the native runtime,** in arbace.coreflat/native.ae's `run`, both silent. After a yield the windows on memory were not set again, so another thread's munmap, mprotect or brk was not seen: a spin on a flag never ended, a store landed in a read-only page. And the thread's state wasn't published at a yield, so a signal handler's frame lay over the locals of the function it had interrupted.
+- **A third, found by the non-author on arm64:** a handler run inside a load or store that faults can change the mappings too, and the held windows didn't see it.
+- **One rule now:** the windows are set again whenever the memory's generation moved, after a step, a yield or a call. Every change of a mapping moves it, sealing included.
+- **Judged:** 22 programs on two images with 36 controls, one control for each published value: 80 judged, 0 failed, on amd64 and on arm64. No emitted code changes.
+- **llvm-direct's fixtures were red on main** since c-real-1223 (20edf0a59f): a function candidate's `:weak` had become nil where the direct emission says false. One line; two of the fixtures' emissions show it, the whole step is owed.
+- **goi's order of ci's package variables** (`:init-order` in go/arbace/ci.ae) lacked three variables since a7ce1307a9, and `import decimal` under `bin/pyi run` died at once. It prints now; a second fault at the interpreter's end is being cured by pyi's author.
+
+## 2026-12-23 18:34 UTC: clang's programs as machine code, and arm64's file calls (mach-real-clang-1223)
+
+- **What it adds:** arm64 machine code passes on the calls on files (open, fcntl, ftruncate, readv, mremap and their kin) with arm64's own open flags, which differ from x86-64's; before, clang's zlib example was refused at its first open. Seven vector records that Lua takes at -Os.
+- **Judged:** clang 23.1.5's zlib example at -Os on arm64 and amd64, `floats.c` at -Os and -O2 on amd64: all equal to the processor in output, status and files. floats at -Os on arm64 is refused by name at its write of the rounding mode, the next branch (crs23-fpcr-1223). minigzip at -Os was not lowered.
+- **What the lowering costs today:** 5.5 to 9 minutes and 2.4 to 3.3 GB for a static program of 15,000 to 20,000 instructions.
+- **Read by two non-authors:** one asked for rows of the calls that only the program had exercised, the other that a clock's result be shown to have been written. Both are rows with controls now.
+- **ci-run whole,** owed by the landings since 17:20: 188 of 188 programs pass, interpreted and compiled, on main 901c0d2442 with class-kept, crops-silent-2, flat-diff and op-fcv-1223 (which is not on main yet).
