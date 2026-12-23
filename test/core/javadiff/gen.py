@@ -48,6 +48,7 @@ class V:
 class Gen:
     def __init__(self, seed, families=None, fixture=None):
         self.fixture = self.plain = fixture
+        self.sup = False
         self.seed, self.r, self.n, self.c = seed, random.Random("java-diff %d" % seed), 0, Counter()
         self.env, self.funs, self.labels, self.depth, self.types, self.families = [], [], [], 0, [], families
         self.ret, self.loop, self.nolam, self.shared = None, 0, 0, []
@@ -158,6 +159,8 @@ class Gen:
         return "s_p"
 
     def newobj(self, d):
+        if self.sup:  # an object made by the arguments of its own constructor's super(...) never ends, before any tick
+            return "s_p"
         t = self.ch(["C0", "C1", "C2"])
         return "new %s(%s)" % (t, ", ".join(self.ex(x, d - 1) for x in self.ch([["int"], ["int", "long"]])))
 
@@ -697,12 +700,16 @@ class Gen:
             out.append("    " + own)
             self.env = [V("a", "int", True, False)]
             out.append("    %s(int a) {" % c)
+            self.sup = True
             out.append("      %s;" % ("super(%s)" % self.e("int", 2) if sup else "super()") if not self.p(.3) or not sup else "      this(a, %s);" % self.e("long", 1))
+            self.sup = False
             self.env += flds
             out += ["      tick();", "      %s" % self.effect(2), "      tr(\"%s\" + m(1));" % c, "    }"]
             self.env = [V("a", "int", True, False), V("b", "long", True, False)]
             out.append("    %s(int a, long b) {" % c)
+            self.sup = True
             out.append("      %s;" % (self.ch(["super(%s)" % self.e("int", 2), "super(%s, %s)" % (self.e("int", 1), self.e("long", 2))]) if sup else "super()"))
+            self.sup = False
             self.env += flds
             out += ["      tick();", "      %s" % self.effect(2), "    }"]
             if not sup or self.p(.75):

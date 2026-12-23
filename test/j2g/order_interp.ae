@@ -8,7 +8,9 @@
   Engine core-plain is the core with each continue to its innermost loop said without its label (plain): Java's lowering labels
   every one, so the evaluators' plain scf.continue out of a dc.wind would be reached by nothing.
 
-  EXE -m j2g.order-interp ROOT [interp|core|core-plain]...   (default all; exit 1 when a step differs or none ran)"
+  controls: a fault of the core's lowering at a time (controls), which a random program (FxRnd*, test/core/javadiff/gen.py) must see.
+
+  EXE -m j2g.order-interp ROOT [interp|core|core-plain|controls]...   (default all; exit 1 when a step differs or none ran)"
   (:require [arbace.string :as str]
             [arbace.java.io :as io])
   (:import (java.io File)))
@@ -68,7 +70,33 @@
                   (when (= on "core-plain") (str ", " @plained " continues without their label"))))
     (if (or (zero? @steps) (and (= on "core-plain") (zero? @plained))) -1 @bad)))
 
+(def controls
+  "Faults put into the core's lowering, a kind of arbace.kernel.java's ARBACE_CORE_CONTROL each, and the classes loaded with it, one of
+  whose steps at least must differ (a refusal of the class is none: a control that no answer catches says nothing)."
+  '[["null-check" FxRndTwoFailures] ["finally" FxRndFinallyValues] ["compare" FxRndOverflowLoops] ["catch" FxRndResources]
+    ["set-value" FxRndAssignOrder] ["new-order" FxRndInstanceInit] ["switch" FxRndEnums] ["arith" FxRndConversions]
+    ["break" FxRndFinallyJumps]])
+
+(defn run-controls
+  "Each of the controls on the core: the number no step caught."
+  [root]
+  (require 'arbace.kernel.java)
+  ((resolve 'arbace.kernel.java/install!) root)
+  (let [ns' (create-ns 'j2g.fixtures) v (resolve 'arbace.kernel.java/control) missed (atom 0)]
+    (binding [*ns* ns'] (refer 'arbace.core))
+    (doseq [[k c] controls]
+      (alter-var-root v (constantly k))
+      (let [off (try (binding [*ns* ns'] (load-file (str root "/test/j2g/fixtures/" c ".ae")))
+                     (vec (for [[step want] (wanted root (str c)) :let [got (answer (ns-resolve ns' c) step)] :when (not= got want)] step))
+                     (catch Throwable t (str "refused: " (.getMessage t))))]
+        (if (and (vector? off) (seq off))
+          (println (str "ok   control " k ": " c " " (str/join " " off)))
+          (do (swap! missed inc) (println (str "FAIL control " k ": " c " " (if (string? off) off "not seen")))))))
+    (alter-var-root v (constantly nil))
+    (println (str "order-interp: " (- (count controls) @missed) " of " (count controls) " controls caught"))
+    @missed))
+
 (defn -main [root & on]
-  (let [rs (mapv #(run root %) (or (seq on) ["interp" "core" "core-plain"]))]
+  (let [rs (mapv #(if (= % "controls") (run-controls root) (run root %)) (or (seq on) ["interp" "core" "core-plain" "controls"]))]
     (flush)
     (System/exit (if (every? zero? rs) 0 1))))
