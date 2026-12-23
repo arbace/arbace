@@ -1625,11 +1625,12 @@ The linked runs of all three are the main host's.
 ### 13.5 The fragment unit and the link (Q2)
 
 A **fragment unit** is the flat dialect at one translation unit: the C builder's fragment (`arbace.c.build/unit-fragment`:
-`{:fns :sts :objs :fcands}`, and `:cdtors` when the unit has constructors or destructors, symbols by name, internal keys
+`{:fns :sts :objs :fcands}`, `:weak-fns` when the unit takes a weak function's address, and `:cdtors` when it has constructors or
+destructors, symbols by name, internal keys
 `[:self NAME]`) as operations. As built (`arbace.kernel.llvm`,
 `fragment-raise`, `fragment-lower`, `fragment-judge`):
 - `unit.fn-key` `{:key :name}` a function key of `:fns`, `unit.static-key` `{:spec}` a static of `:sts`, `unit.cdtor` `{:spec}` an entry
-  of `:cdtors` (`[KEY NAME {:ctor PRIORITY :dtor PRIORITY}]`, queue 870), in their order;
+  of `:cdtors` (`[KEY NAME {:ctor PRIORITY :dtor PRIORITY}]`, queue 870), `unit.weak-fn` `{:fn L}` one of `:weak-fns`, in their order;
 - `unit.object` an object candidate (its attributes the builder's `:size :align :ro :k :init :def`, each of
   `:weak :obj :tls :common :open :cx` that holds, what its declarations say to the linker, and its item's `:ev`),
   `unit.function` a function candidate (`:k :weak :ev`); each holds in its one region's one block the candidate's node
