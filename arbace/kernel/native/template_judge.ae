@@ -168,10 +168,11 @@
     (cached :instances key
       (fn [] (let [ss (if (contains? (:rows t) insn) (m/instance t insn ops mods {:pc 'pc :next (if near? nxt 'next)}) (list (list 'none insn))) ] (into [ss] (facts (:cells t) ss)))))))
 
+(def ^:private decoding "Held while bytes are decoded: the decoders keep tables of their own, for one thread." (Object.))
 (defn- decoded "The instruction of the bytes BS, whatever its address: {:insn :ops :mods :size :at}, :at the operand that is a target." [bs]
   (cached :decoded bs
     (fn []
-      (let [{:keys [insn ops size data] :as d} ((:decode *isa*) {:bytes bs :off 0 :addr 0})
+      (let [{:keys [insn ops size data] :as d} (locking decoding ((:decode *isa*) {:bytes bs :off 0 :addr 0}))
             _ (when (or data (not= (long size) (count bs))) (m/refuse :decode "the bytes " bs " are no instruction"))]
         (assoc d :ops (vec ops) :at ((:relative *isa*) insn (vec ops)))))))
 
@@ -211,19 +212,20 @@
   [t at0 {:keys [code items where]}]
   (when-not (= (count code) (count items)) (m/refuse :items (count items) " items made " (count code) " instructions"))
   (prune t (reduce
-   (fn [prog [{:keys [off bytes]} it]]
+   (fn [prog [{:keys [off bytes]} it then]]
      (let [pc (+ (long at0) (long off)) {:keys [insn ops mods size at]} (decoded (vec bytes))
            nxt (+ pc (long size)) rel (when (= :rel (first it)) (second it))
            target (cond rel [:routine rel] at ((:target-of *isa*) insn pc nxt (nth ops at)))
            [ss reads writes] (instance t insn (if at (assoc ops at :target) ops) mods nxt)
            ;; a place an instruction only names (adr's) is its number; a branch's is taken by the run
            ss (if (and at (not rel) (not-any? #('#{br goto call} (first %)) ss)) (walk/postwalk-replace {:target target} ss) ss)
-           {[line in] ::site ::keys [free mapped held given own-op]} (meta (peek it)) may ((:may-write *isa*) in)]
+           {[line in] ::site ::keys [free mapped held given own-op]} (meta (peek it)) may ((:may-write *isa*) in) scratch (get (:scratch *isa*) (if (= "mov-imm!" in) (second (::site (meta (peek then)))) in) #{})]
        (assoc prog pc {:insn insn :next nxt :target target :ss ss :reads reads :writes writes :site (when line [line in (first (if (= :ins (first it)) (second it) ((peek it) 'T)))])
                        :bad (when-not (= :any may)
                               (some (fn [[c]] (let [r ((:register *isa*) c)]
                                                 (cond (nil? r) nil
                                                       (contains? may r) nil
+                                                      (and (contains? scratch r) (not (contains? mapped r)) (or (contains? given r) (not (contains? held r)))) nil
                                                       (and own-op (contains? (:own-changes *isa*) r)) nil
                                                       (and (contains? free r) (not own-op)) (str "changes " c ", a temporary it had not taken")
                                                       (contains? mapped r) (str "changes " c ", a variable's register")
@@ -233,7 +235,7 @@
                                                       (and in (contains? (:pinned *isa*) r)) (str "changes " c ", which no template may")
                                                       :else nil)))
                                     writes))})))
-   {} (map vector code items))))
+   {} (map vector code items (concat (rest items) [[:none nil]])))))
 
 (defn- routines
   "An executable's runtime routine by its name, [ADDRESS PROGRAM], emitted once."
@@ -462,7 +464,7 @@
     (or (and (#{'fbin 'i2f 'r32 'fld 'w2f} kind) (integer? v) (nan? v)) (and (= 'fst kind) (some #(and (integer? %) (nan? %)) xs))
         (and (#{'copy 'zero} kind) (> size (long n/max-inline)))
         (and (= 'copy kind) (every? integer? xs) (< 0 (Math/abs (- (long (first xs)) (long (second xs)))) size))
-        (when-let [f (:hands *isa*)] (f kind as xs)))))
+        (when-let [f (:hands *isa*)] (f kind as xs v)))))
 
 (defn- stand-in
   "A callee's part of a call: the callee CL whose frame is FRAME, entered in the state S with the registers and the context the convention says, or
@@ -719,6 +721,15 @@
 (defn- native-record "The memory M with a native caller's record below the callee's slots, and Go's frame another." [m {:keys [record back base stack ctx]}]
   (reduce (fn [m [i v]] (word-bytes m (+ (long record) (* 8 (long i))) v)) (word-bytes m ctx (:slots caller))
           (map-indexed vector [back (:slots caller) base (:fn caller) stack (:fslots caller) (:wslots caller)])))
+(defn- x87-by-hand?
+  "Whether arm64's templates of x87 may leave the operation KIND of X and Y, whose value is V, to the evaluator (arm64.ae's x87-operands!, xround and
+  .Float64): an operand or a result that is no finite normal number; for a double or a float, a number not normal or a result past its normal range."
+  [kind as x y v]
+  (let [exp (fn [w] (bit-and 0x7fff (long (w 1)))) normal? (fn [w] (and (vector? w) (neg? (long (w 0))) (< 0 (long (exp w)) 0x7fff)))]
+    (case (str kind)
+      "wbin" (not (and (normal? x) (normal? y) (normal? v)))
+      "w2f" (and (vector? x) (or (zero? (long (exp x))) (let [[least most] (if (= 1 (long (:mode as))) [16256 16510] [15360 17406])] (and (normal? x) (or (not (< (long least) (long (exp x)) (inc (long most)))) (= 0x7ff (bit-and 0x7ff (bit-shift-right (long v) 52))))))))
+      false)))
 (def isas
   "By name: the decoder's part (:decode, :relative the operand of a target the instruction holds), the registers (:register a cell's name in the
   emitter; :changes what any template may, the convention's scratch; :may-write what the emitter's function so named may besides, :any everything),
@@ -819,9 +830,13 @@
                           (when-not exe (map (fn [[c w]] [c (word w)]) '{X22 2 X23 3 X24 4 X25 5 X12 6 X13 7 X14 8 X5 9 X6 10 X7 11}))))
     :native-memory native-record
     ;; its division of 128 bits: a divisor of 2^64 or more, or of 2^32 or more under a dividend of 2^64 or more
-    :hands (fn [kind as [x y]]
+    :hands (fn [kind as [x y] v]
+             (if (some #{"q80"} (map n/nm (vals (select-keys as [:ty :from]))))
+               (x87-by-hand? kind as x y v)
              (when (and (= 'wbin kind) (#{"div" "rem"} (n/nm (:op as))) (vector? x) (vector? y))
-               (let [sg (:signed (n/wtype (:ty as))) bits (fn [v] (.bitLength ^BigInteger (magnitude v sg)))] (or (> (bits y) 64) (and (> (bits y) 32) (> (bits x) 64))))))
+               (let [sg (:signed (n/wtype (:ty as))) bits (fn [v] (.bitLength ^BigInteger (magnitude v sg)))] (or (> (bits y) 64) (and (> (bits y) 32) (> (bits x) 64)))))))
+    ;; the runtime's x87 routines' own (x87-call!), and what a site loads for them
+    :scratch (into {"area-addr!" #{1 2 3} "x87-call!" #{15}} (for [f ["epilogue!" "x87-operands!" "div128!"]] [f #{0 1 2 3 4 8 9 10 11 16 17}]))
     ;; its atomics' temporaries, a window's in the loader's image alone (exe_arm64.ae's atomic-op!)
     :own-changes #{5 6}
     :slots 'X20 :countdown 'X26 :frame (fn [{:keys [ctx slots record base stack]}] {'X19 ctx 'X20 slots 'X21 base 'X27 record 'SP stack})

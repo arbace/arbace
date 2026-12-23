@@ -67,6 +67,18 @@
   (mapv (fn [[h l]] (vec (for [v [l h] i (range 8)] (bit-and 0xff (bit-shift-right (long v) (* 8 (long i)))))))
         [[0 0] [Long/MIN_VALUE 0] [0x3fff000000000000 0] [-0x4001000000000000 0] [0x3fff000000000000 1] [0 1] [Long/MIN_VALUE 1] [0x7fff000000000000 0] [-0x1000000000000 0]
          [0x7fff800000000000 0] [0x7fff000000000000 1] [-0x800000000000 5] [0x7ffeffffffffffff -1]]))
+(def ^:private eighties
+  "x87's operands, by the sign and exponent's 16 bits and the significand's 64: the zeros, ones, the ends of the format and of the integers' and binary64's and
+  binary32's ranges, halves, denormals and a pseudo-denormal, the infinities, NaNs quiet and signaling, and the encodings the x87 does not support."
+  (mapv (fn [[h l]] (vec (concat (for [v [l h] i (range 8)] (bit-and 0xff (bit-shift-right (long v) (* 8 (long i))))))))
+        (concat [[0 0] [0x8000 0]]
+                (for [[h l] [[0x3fff 0] [0xbfff 0] [0x3fff 1] [0x4000 0x4000000000000000] [0x3ffb 0x4ccccccccccccccd] [0x3ffe 0] [0x4000 0x2000000000000000]
+                             [0x7ffe 0x7fffffffffffffff] [0xfffe 0x7fffffffffffffff] [0x0001 0] [0x8001 5] [0x401d 0x7fffffff80000000] [0xc01e 0x0000000080000000] [0x403d 0x7ffffffffffffffe] [0x403e 0] [0xc03e 0]
+                             [0x403e 0x7fffffffffffffff] [0x403f 0] [0x43fe 0x7ffffffffffffc00] [0x43fe 0x7ffffffffffffbff] [0x3c01 0] [0x3c00 0x7fffffffffffffff] [0x407e 0x7fffff8000000000] [0x3fff 0x0000000000000400] [0x3fff 0x0000000000000c00]
+                             [0x3f81 0x123] [0x7fff 0] [0xffff 0] [0x7fff 0x4000000000000000] [0xffff 0x4000000000001234] [0x7fff 1] [0xffff 0x2000000000000000]
+                             [0x0000 0] [0x3fff 0xffffffff]]]
+                  [h (bit-or Long/MIN_VALUE (long l))])
+                [[0 1] [0x8000 0x7fffffffffffffff] [0x3fff 0x4000000000000000] [0x7fff 0] [0x7fff 0x4000000000000001] [0x4005 0]])))
 (defn- wide-bytes "V as T's memory holds it: normalized, extended through its size." [t v]
   (let [{w :n :keys [signed size]} (wide-type t) m (.shiftLeft BigInteger/ONE (int w)) v (.mod (biginteger v) m)
         v (if (and signed (.testBit v (dec (int w)))) (.subtract v m) v)]
@@ -172,9 +184,9 @@
 
 ;; the wide operands' places: [TYPE N] -> [:wide OFFSET]
 (def wides "[[TYPE BYTES OFFSET] ...], and the table by type." 
-  (delay (loop [ts (concat wide-types ["q128"]) off 0 out []]
+  (delay (loop [ts (concat wide-types ["q128" "q80"]) off 0 out []]
            (if-let [t (first ts)]
-             (let [vs (if (= t "q128") quads (distinct (map #(wide-bytes t %) (wide-values t)))) z (long (:size (wide-type t)))]
+             (let [vs (case t "q128" quads "q80" eighties (distinct (map #(wide-bytes t %) (wide-values t)))) z (long (:size (wide-type t)))]
                (recur (rest ts) (+ off (* z (count vs))) (into out (map-indexed (fn [i b] [t b (+ off (* z (long i)))]) vs))))
              out))))
 (def ^:private wide-places (delay (update-vals (group-by first @wides) (fn [xs] (mapv (fn [[_ _ o]] [:wide o]) xs)))))
@@ -527,6 +539,29 @@
      (for [t wide-types] (ret (str "of " t) [:w t] [(list 'ret (list 'retw (list 'wld t '(il 0))))] (for [p (@wide-places t)] (pt [p 0 out])) :mem true))
      (for [z [3 24 129]] (ret (str "of an aggregate of " z) :m [(list 'ret (list 'retm '(il 1) 0 z))] (concat [(pt [(at 1024) (at 13)]) (pt [(at 1027) [:wide 0]])] (when (= z 24) [(traps (pt [(at 1024) nowhere]))])) :mem true)))))
 
+(defn- x87-cases
+  "The cases of x87's values: loaded and stored, an operation of two, compared, tested, negated, and to and from every other class."
+  []
+  (let [t "q80" ps (@wide-places t) a (list 'wld t '(il 0)) b (list 'wld t '(il 1)) out (at 16) c (fn [kd title stmts points & more] (apply a-case kd title stmts points more))
+        one (for [p ps] (pt [p 0 out])) two (fn [i] (for [[x y] (wide-pairs false i t)] (pt [x y out])))]
+    (concat
+     [(c 'wld t [(kept-wide t a)] (concat one (outside 16 true #(pt [% 0 out]))) :mem true)
+      (c 'wst t [(kept-wide t a)] (concat (for [o [0 8 1000]] (pt [(first ps) 0 (at o)])) (outside 16 false #(pt [(nth ps 2) 0 %]))) :mem true)]
+     (map-indexed (fn [i o] (c 'wbin (str o " " t) [(kept-wide t (list 'wbin o t a b))]
+                                      ;; the divisor whose quotient's digits, by 32 bits, are each guessed two too large
+                                      (cond->> (two i) (= o "div") (cons (pt [(ps 2) (ps 34) out]))) :mem true)) ["add" "sub" "mul" "div"])
+     ;; the wide registers past an add's reach
+     [(c 'wbin (str "mul " t " after many") [(list 'when '(i 0) (list 'do (vec (repeat 180 '(x (ew (w "u24" "7")))))) nil) (kept-wide t (list 'wbin "mul" t a b))] [(pt [(ps 4) (ps 5) out])] :mem true :room 640)]
+     [(c 'wneg t [(kept-wide t (list 'wneg t a))] one :mem true) (c 'wtest t [(keep! :i (list 'wtest t a))] one)]
+     (map-indexed (fn [i o] (c 'wcmp (str o " " t) [(keep! :i (list 'wcmp o t a b))] (two i))) ["eq" "ne" "lt" "le" "gt" "ge"])
+     (for [f ["i32" "u32" "i64" "u64" "p"]] (c 'i2w (str t " from " f) [(kept-wide t (list 'i2w t f '(il 0)))] (for [x (int-edges f)] (pt [x 0 out])) :mem true))
+     (for [ty ["i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64" "p" "b"]] (c 'w2i (str ty " from " t) [(keep! :i (list 'w2i ty t a))] one))
+     (for [m [0 1]] (c 'w2f (str "from " t " mode " m) [(keep! :f (list 'w2f t m a))] one))
+     [(c 'f2w t [(kept-wide t (list 'f2w t '(fl 0)))] (for [x float-edges] (pt [0 0 out] [x])) :mem true)]
+     (for [[to from] [["q80" "s128"] ["q80" "u128"] ["s128" "q80"] ["u128" "q80"] ["q128" "q80"] ["q80" "q128"]]]
+       (c 'w2w (str to " from " from) [(kept-wide to (list 'w2w to from (list 'wld from '(il 0))))] (for [p (@wide-places from)] (pt [p 0 out])) :mem true))
+     (for [o ["eq" "lt" "ge"]] (c 'wcmp (str o " " t ", a branch's condition") [(list 'when (list 'wcmp o t a b) (list 'do [(keep! :i '(i 1))]) (list 'do [(keep! :i '(i 2))]))] (two 7) :among true)))))
+
 (defn- numbered-callees
   "The cases of `calls` with their functions' numbers: each callee's, and a callee's own as the evaluator has it, from FROM."
   [from cs]
@@ -544,7 +579,7 @@
         old (concat base among (extras) (branched '#{cmp fcmp wcmp} 0 base)) zeros (with-zero)
         ;; a name a case, by which a sample has it: two constants may be the same number
         named (first (reduce (fn [[out m] cs] (let [k [(:kd cs) (:title cs)] n (m k 0)] [(conj out (if (pos? (long n)) (update cs :title str ", again") cs)) (assoc m k (inc (long n)))]))
-                             [[] {}] (concat old zeros (branched '#{fcmp} (count old) zeros) (branched '#{ftest wtest} 0 base) (numbered-callees 6000 (calls)))))]
+                             [[] {}] (concat old zeros (branched '#{fcmp} (count old) zeros) (branched '#{ftest wtest} 0 base) (numbered-callees 6000 (calls)) (x87-cases))))]
     (vec (map-indexed (fn [i cs] (assoc cs :id i :points (vec (map-indexed (fn [j p] (with-meta p {:j j})) (:points cs))))) named))))
 
 (defn sampled
