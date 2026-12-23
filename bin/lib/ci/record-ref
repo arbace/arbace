@@ -19,6 +19,7 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"   # budget_run: run1's timeout (leftovers-1222 row 33)
 cd "$root"
 
 corpora=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame only=
@@ -66,23 +67,25 @@ run1() { # DIR NAME STD ARGS BASE READ
     rm -rf "$s"; return
   fi
   mkdir -p "$s/r0"
-  (cd "$s/r0" && timeout 10 ../o0 < "$work/empty-stdin" > ../out0 2> ../errout0); rs=$?
+  # budget_run (bin/lib/budget-run.bash): timeout's own line in a file of its own, so neither a program's own 124 nor its last
+  # line without a newline is read for a timeout (leftovers-1222 row 33 and its review)
+  budget_run rs --cd "$s/r0" 10 "$s/errout0" ../o0 < "$work/empty-stdin" > "$s/out0"
   rm -f "$s/o0"
   # shellcheck disable=SC2086
   (cd "$base" && SOURCE_DATE_EPOCH=$epoch LC_ALL=C timeout 120 gcc -std=$gstd $args -isystem "$gi" -O2 -fno-stack-protector -fpermissive -w "$rd" -o "$s/o2" -lm) > "$s/err2" 2>&1
   if [ $? != 0 ]; then o2s=:no-build; else
     mkdir -p "$s/r2"
-    (cd "$s/r2" && timeout 10 ../o2 < "$work/empty-stdin" > ../out2 2> ../errout2); rs2=$?
+    budget_run rs2 --cd "$s/r2" 10 "$s/errout2" ../o2 < "$work/empty-stdin" > "$s/out2"
     if [ $rs = $rs2 ] && cmp -s "$s/out0" "$s/out2"; then o2s=:same; else o2s=:differ; fi
   fi
   sum=$(sha256sum "$s/out0" | cut -d' ' -f1); bytes=$(stat -c %s "$s/out0")
   first=$(head -n1 "$s/out0" | cut -c1-80 | esc)
-  if [ $rs = 124 ]; then sc=:timeout; else sc=$rs; fi
+  if [ "$rs" = timeout ]; then sc=:timeout; else sc=$rs; fi
   printf '{:id "%s" :status %s :stdout "%s" :bytes %s :first "%s" :o2 %s}\n' "$id" "$sc" "$sum" "$bytes" "$first" "$o2s" >> "$d/ref.part.$$"
   rm -rf "$s"
 }
 mainroot=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd) # a worktree's corpora may be the main checkout's
-export -f run1 esc; export epoch gi work root mainroot
+export -f run1 esc budget_run; export epoch gi work root mainroot
 
 for id in "${ids[@]}"; do
   d=$work/$id

@@ -3761,7 +3761,7 @@
                                                  :let [r (first (results o))]]
                                              [r (facts/place-fate us r)])))})]
       (swap! *f* update :names into (vals (:gname *ctx*)))
-      (swap! *f* update :names into (map (comp str :sym) (vals (:gvars *ctx*))))
+      (swap! *f* update :names into (:gvar-names *ctx*)) ; the names alone: a function reads no other static's type (SPEC §39.6)
       (swap! *f* update :names into (for [x (vals (:snames *ctx*)) k [:name :load :store]] (str (k x))))
       (frame-layout! op)
       ;; a varargs definition (queue 803): its arguments past its parameters a Go ...ci.Arg, given to ci.Enter, whose frame
@@ -4087,6 +4087,8 @@
            {:machine (str "the raiser failed: " (.getMessage e))}))
        (catch Exception e {:machine (str "the raiser failed: " (.getName (class e)) ": " (.getMessage e))})))
 
+(def ^:dynamic *through* nil) ; nil, or a store's (arbace.kernel.cgostore): (f RAISE DEFN NEEDS-T?), raise-fn's value
+
 (defn- uncounted
   "The unit's data without the checker's mark on the type of an array its initializer counts, (d/meta TYPE {:c/counted true}):
   the type alone, as every rule here reads one. What holds none stays the same object."
@@ -4139,10 +4141,10 @@
         cands (binding [*ctx* ctx] (gvar-candidates unit own))
         refs (into {} (for [d defns] [(:name d) (static-refs (:op d))]))
         run (fn [gvars]
-              (let [ctx (assoc ctx :gvars gvars)
+              (let [ctx (assoc ctx :gvars gvars :gvar-names (set (map (comp str :sym) (vals gvars))))
                     try-all (fn [plain needs-t]
                               (binding [*ctx* (assoc ctx :plain plain :needs-t needs-t)]
-                                (into {} (for [d defns] [(:name d) (raise-fn d (contains? needs-t (:name d)))]))))
+                                (into {} (for [d defns] [(:name d) (let [nt (contains? needs-t (:name d))] (if *through* (*through* raise-fn d nt) (raise-fn d nt)))]))))
                     ;; a varargs definition is plain since queue 803, called through ci by every caller (call-value)
                     ;; each turn but the last takes a function away, so as many turns as functions, and one, settle it
                     [plain turns] (facts/settle "the plain functions" (inc (count names))
@@ -4291,6 +4293,7 @@
           lib ((requiring-resolve 'arbace.c.runtime/library) h root)
           lines (vec (remove str/blank? (str/split-lines (slurp list))))
           goi? (not= "0" (System/getenv "CGO_GOI"))
+          us (when (System/getenv "ARBACE_UNIT_STORE") ((requiring-resolve 'arbace.kernel.cgostore/cgo-driver))) ; SPEC §39.6
           q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (map-indexed vector lines))
           res (java.util.concurrent.ConcurrentHashMap.)
           workers (doall
@@ -4311,10 +4314,10 @@
                                              (if-not (contains? defs "main")
                                                (let [r (plain-only tu)]
                                                  ["no-main" (count (:plain r)) (:total r) "-" (rung-str (:rungs r)) (rung-str (:census r)) (str "plain: " (str/join " " (:plain r)) "; machine: " (pr-str (:machine r)))])
-                                               (let [r (translate-program tu lib "main" (str "arbace/progs/" n))
+                                               (let [r ((:run us (fn [_ f] (f))) id #(translate-program tu lib "main" (str "arbace/progs/" n)))
                                                      d (java.io.File. (str out "/" n))
                                                      _ (.mkdirs d)
-                                                     text (cf2g/go-text (:forms r))
+                                                     text ((:text us cf2g/go-text) (:forms r))
                                                      _ (spit (java.io.File. d "prog.go") text)
                                                      _ (spit (java.io.File. d "prog.nodes") (:text r))
                                                      _ (spit (java.io.File. d "own.txt") (str (str/join "\n" (:own r)) "\n"))
@@ -4331,11 +4334,13 @@
                                                        (when (pos? (long (:folds r))) (str "; constant ifs folded: " (:folds r)))
                                                        (when (seq errs) (str "; goi: " (str/join " | " (take 3 errs)))))])))))
                                        (catch Throwable e
+                                         (when (:arbace.kernel.store/wrong (ex-data e)) (throw e)) ; a store's check: the run stops
                                          (when (System/getenv "CGO_DEBUG") (.printStackTrace e))
                                          ["error" "-" "-" "-" "-" "-" (str (.getName (class e)) ": " (.getMessage e))]))]
                              (.put res i (str/join "\t" (concat [id n] (map clean row) [(- (System/currentTimeMillis) t0)]))))
                            (recur))))))]
       (doseq [w workers] @w)
+      (when us ((:report us)))
       (spit (str out "/cgo.tsv") (str (str/join "\n" (map #(.get res %) (range (count lines)))) "\n"))
       (shutdown-agents)
       (System/exit 0))

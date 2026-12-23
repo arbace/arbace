@@ -241,6 +241,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/budget-run.bash"   # budget_run: run_one's timeout (leftovers-1222 row 33)
 caller_pwd=$PWD
 cd "$root"
 # py-os-1124: pyi's hashes are CPython's, randomized when PYTHONHASHSEED is unset (go/arbace/py's hash.go); bin/pyi's own
@@ -744,8 +745,8 @@ corpus_list() {
   [ -n "$line" ] || die "no corpus $id in test/python/corpora.edn"
   read -r base paths excl <<< "$line"
   case $base in
-    cpython-3.14.10) base="$root/.tmp/repr-python/Python-3.14.10"; [ -d "$base/Lib" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch >/dev/null ;;
-    site-packages) base="$root/.tmp/repr-python/site-packages/$(uname -m)"; [ -d "$base" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch >/dev/null ;;
+    cpython-3.14.10) base="$root/.tmp/repr-python/Python-3.14.10"; [ -d "$base/Lib" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch tarball >/dev/null ;;
+    site-packages) base="$root/.tmp/repr-python/site-packages/$(uname -m)"; [ -d "$base" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch site-packages >/dev/null ;;
     root:*) base="$root/${base#root:}" ;;
   esac
   local -a args=(); IFS=, read -ra pa <<< "$paths"; args+=("${pa[@]}")
@@ -853,13 +854,14 @@ stdlib_lib() { local t; t=$(pytop) || return 1; echo "$t/Lib"; }
 # pyi_tree=--tree) reads no network: the tree from what the host holds, else bin/repr-python's refusal (small-cures-1222);
 # the checks' verbs fetch it by its pin
 pytop() {
-  local top how=${pyi_tree:---fetch}
+  local top how=${pyi_tree:---fetch} what=
+  [ "$how" = --fetch ] && what=tarball # the tarball's tree alone (leftovers-1222 row 44)
   if [ "${REPR_PYTHON_VERSION:-}" = 3.15 ]; then
     top="$root/.tmp/repr-python/Python-3.15.2"
-    [ -f "$top/.extracted" ] && [ -d "$top/Lib/test" ] || "$root/bin/repr-python" pins "$how" >/dev/null || return 1
+    [ -f "$top/.extracted" ] && [ -d "$top/Lib/test" ] || "$root/bin/repr-python" pins "$how" ${what:+"$what"} >/dev/null || return 1
   else
     top="$root/.tmp/repr-python/Python-3.14.10"
-    [ -f "$top/.extracted" ] && [ -d "$top/Lib/test" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins "$how" >/dev/null || return 1
+    [ -f "$top/.extracted" ] && [ -d "$top/Lib/test" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins "$how" ${what:+"$what"} >/dev/null || return 1
   fi
   echo "$top"
 }
@@ -1452,12 +1454,13 @@ run_one() {
   local cwd="$d/$nm.cwd"; rm -rf "$cwd"; mkdir -p "$cwd" "$WORK/home" "$WORK/tmp"
   local t0 t1 rc=0
   t0=$(date +%s%N)
-  (cd "$cwd" && timeout "${PYI_AOT_TIMEOUT:-120}" env -i PATH=/usr/bin:/bin HOME="$WORK/home" TMPDIR="$WORK/tmp" PYTHONHASHSEED=0 \
+  # budget_run (bin/lib/budget-run.bash): timeout's own line in a file of its own, so neither a program's own 124 nor its last
+  # line without a newline is read for a timeout (leftovers-1222 row 33 and its review)
+  budget_run rc --cd "$cwd" "${PYI_AOT_TIMEOUT:-120}" "$d/$nm.err" env -i PATH=/usr/bin:/bin HOME="$WORK/home" TMPDIR="$WORK/tmp" PYTHONHASHSEED=0 \
      LC_ALL=C.UTF-8 TZ=UTC PYTHONIOENCODING=utf-8 PYTHONDONTWRITEBYTECODE=1 ARBACE_HOST_EXE="${ARBACE_HOST_EXE:-}" \
      ${PYI_AOT_LOOP:+PYI_AOT_LOOP=1} PYI_AOT_COMPILER="$AOT/compiler.sh" PYI_AOT_STATS="$d/$nm.stats" \
-     "$@" < /dev/null > "$d/$nm.out" 2> "$d/$nm.err") || rc=$?
+     "$@" < /dev/null > "$d/$nm.out"
   t1=$(date +%s%N)
-  [ $rc = 124 ] && rc=timeout
   echo "$rc" > "$d/$nm.rc"; echo $(( (t1 - t0) / 1000000 )) > "$d/$nm.time"
   rm -rf "$cwd"
 }
@@ -1599,7 +1602,7 @@ cmd_bench() {
   while [ $# -gt 0 ]; do case $1 in --record) record=1; shift ;; --pyi) pyi=1; shift ;; *) bms+=("$1"); shift ;; esac; done
   # the sdist's full benchmark directories (data files, variants' tomls: PY6h's REQUEST, queue 200)
   local src="$root/.tmp/repr-python/pyperformance-1.14.0/pyperformance/data-files/benchmarks"
-  [ -d "$src" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch >/dev/null
+  [ -d "$src" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch pyperformance >/dev/null
   aot_module
   local d="$AOT/bench"; mkdir -p "$d"; : > "$d/bench.tsv"
   local -A cls=()
@@ -2263,7 +2266,7 @@ cmd_runtime() {
       # the Unicode database's tables (PY6c): builtins_unicodedata_table.go as tools/pyi/unicodedata_table.py makes it
       # from the pinned tarball's generated headers
       local top="$root/.tmp/repr-python/Python-3.14.10"
-      [ -d "$top/Lib" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch >/dev/null
+      [ -d "$top/Lib" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch tarball >/dev/null
       # (queue 213: python3's generators over the tarball's headers, the committed tables their record: the oracle tier's,
       # bin/pyi runtime tables; here only where the oracle runs live)
       if ! pyrec_live; then
@@ -2300,7 +2303,7 @@ cmd_runtime() {
       # the oracle tier's (queue 213): the generated tables against python3's generators over the tarball's headers
       need_python "runtime tables"
       local t="$WORK/runtime-tables" top="$root/.tmp/repr-python/Python-3.14.10" rc=0
-      [ -d "$top/Lib" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch >/dev/null
+      [ -d "$top/Lib" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch tarball >/dev/null
       rm -rf "$t"; mkdir -p "$t"; runtime_print "$t/src"
       py_spelling "$t/src/py"
       python3 -I -S -B "$root/tools/pyi/unicodedata_table.py" "$top" "$t/src/py/builtins_unicodedata_table.go" --check \
@@ -2472,7 +2475,7 @@ runtime_gen_tables() {
   local tables=("$@") t="$WORK/runtime-gen" top="$root/.tmp/repr-python/Python-3.14.10" musl rc=0 tb f
   [ "${tables[*]:-}" = --all ] && read -ra tables <<< "$RT_GEN_TABLES $RT_GEN_SLOW"
   [ ${#tables[@]} -gt 0 ] || read -ra tables <<< "$RT_GEN_TABLES"
-  [ -d "$top/Lib" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch >/dev/null
+  [ -d "$top/Lib" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch tarball >/dev/null
   musl=$(musl_src) || return 1
   # the header apks only for the tables that read them (queue 350: opcode, errno and slotdocs run without them)
   local hr="" roots=()
@@ -2568,7 +2571,7 @@ py_spelling() {
 # judged against 3.15.2's headers must differ ("control passed" fails)
 ucd315_check() {
   local dir=$1 top="$root/.tmp/repr-python/Python-3.15.2" c="$WORK/ucd315-control"
-  [ -d "$top/Modules" ] || REPR_PYTHON_VERSION=3.15 "$root/bin/repr-python" pins --fetch >/dev/null 2>&1 || true
+  [ -d "$top/Modules" ] || REPR_PYTHON_VERSION=3.15 "$root/bin/repr-python" pins --fetch tarball >/dev/null 2>&1 || true
   if [ ! -f "$top/Modules/unicodedata_db.h" ]; then
     echo "runtime: builtins_unicodedata_table315.go not judged: no 3.15.2 tarball (REPR_PYTHON_VERSION=3.15 bin/repr-python pins --fetch)"
     return 0
@@ -2594,7 +2597,7 @@ bc_tables_check() {
   python3 -I -S -B "$root/tools/pyi/bytecode_table.py" "$a" "$c/t314.go" && tamago_go gofmt "$c/t314.go" > "$c/t314f.go" \
     && cmp -s "$c/t314f.go" "$dir/bytecode_table.go" \
     && echo "runtime: bytecode_table.go is bytecode_table.py's from 3.14.10's headers" || { echo "runtime: bytecode_table.go DIFFERS"; rc=1; }
-  [ -d "$b/Include" ] || REPR_PYTHON_VERSION=3.15 "$root/bin/repr-python" pins --fetch >/dev/null 2>&1 || true
+  [ -d "$b/Include" ] || REPR_PYTHON_VERSION=3.15 "$root/bin/repr-python" pins --fetch tarball >/dev/null 2>&1 || true
   if [ ! -f "$b/Include/opcode_ids.h" ]; then
     echo "runtime: bytecode_table315.go not judged: no 3.15.2 tarball (REPR_PYTHON_VERSION=3.15 bin/repr-python pins --fetch)"
     return $rc
@@ -2969,7 +2972,7 @@ pip_tree() {
 wheels_pip_probe() {
   need_python "wheels pip-probe (CPython's pip beside pyi's: the oracle tier's)"
   local W="$WORK/wheels/pip-probe" sp="$root/.tmp/repr-python/site-packages/$(uname -m)/usr/lib/python3.14/site-packages"
-  [ -d "$sp/pip" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch >/dev/null
+  [ -d "$sp/pip" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch site-packages >/dev/null
   rm -rf "$W"; mkdir -p "$W/path" "$W/pyi" "$W/cpython"; ln -s "$sp/pip" "$W/path/pip"
   local whls=() names=() file url sha bytes rest
   while IFS=$'\t' read -r file url sha bytes rest; do
