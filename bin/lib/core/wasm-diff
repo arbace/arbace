@@ -125,6 +125,7 @@ wd_judge() {
     if [ ! -s "$2" ]; then printf '%s\t-\t-\tno rows (%s)\n' "$1" "${2#$root/}" >> "$w/faults.tsv"; return; fi
     grep -v '^\["valid/' "$2" | grep -v ' :pass ""\]$' | grep -v ' :refused "' | sed 's/^\["\([^"]*\)" :\([a-z]*\) "\(.*\)"\]$/\1\t\2: \3/' \
       | awk -v r="$1" -F'\t' '{ s = $1; sub(/#.*/, "", s); sub(/^[a-z]*\//, "", s); print r "\t" s "\t" $1 "\t" $2 }' >> "$w/faults.tsv"
+    awk '/^\["testsuite\// { n++; if (/ :refused "/) r++ } END { exit !(n && n == r) }' "$2" && printf '%s\t-\t-\tevery row refused: the route judged nothing\n' "$1" >> "$w/faults.tsv"
     grep ' :refused "threw' "$2" | sed 's/^\["\([^"]*\)" :refused "\(.*\)"\]$/\1\tcrashed, refused: \2/' \
       | awk -v r="$1" -F'\t' '{ s = $1; sub(/#.*/, "", s); sub(/^[a-z]*\//, "", s); print r "\t" s "\t" $1 "\t" $2 }' >> "$w/faults.tsv"
     comm -23 "$w/ref.names" <(wd_names "$2") | comm -23 - <(wd_refused_msgs "$2") | awk -v r="$1" '{ s = $1; sub(/#.*/, "", s); sub(/^[a-z]*\//, "", s); n[s]++; if (!(s in f)) f[s] = $1 }
@@ -193,7 +194,7 @@ run_wasm_diff() {
 }
 
 # wd_judge_controls B: the judge's own controls over a base run B whose eval route passed (copies in B/jm/N, each judged again),
-# each a fault of its route: a flat row refused because the lowering threw; a flat run with status 1 (its gc rows left refused,
+# each a fault of its route: a flat row refused because the lowering threw; every flat row refused by name (nothing judged); a flat run with status 1 (its gc rows left refused,
 # as when its managed side failed); a managed run with status 1; a managed run without one of its messages' rows; wai's own run
 # and every route cut after the first script's second command (a wai that stopped part-way: the reference short with them, W3).
 # And one no fault: a trap's command flat refused by name (gc), without its message's row (gc 5's flat-native rows). They hold
@@ -201,12 +202,13 @@ run_wasm_diff() {
 # (§22.21), each with status 0
 wd_judge_controls() {
   local b=$1 rc=0 i=0 c m n x s
-  for c in "flat-eval threw" "flat status-gc" "managed status" "managed msg-row" "wai cut" "- refused-trap"; do
+  for c in "flat-eval threw" "flat-eval all-refused" "flat status-gc" "managed status" "managed msg-row" "wai cut" "- refused-trap"; do
     i=$((i + 1)); m=$b/jm/$i; rm -rf "$m"; mkdir -p "$m/managed" "$m/flat/eval"
     cp -r "$b/s" "$b/eval" "$m/"; cp "$b/eval/rows.wai" "$m/managed/rows.core"; cp "$b/eval/rows.wai" "$m/flat/eval/rows.edn"
     echo 0 > "$m/managed.rc"; echo 0 > "$m/flat.rc"
     case ${c#* } in
       threw) sed -i '0,/^\(\["testsuite\/[^"]*"\) :pass ""\]$/s//\1 :refused "threw: java.lang.NullPointerException"]/' "$m/flat/eval/rows.edn" ;;
+      all-refused) sed -i 's/^\(\["testsuite\/[^"]*"\) :.*$/\1 :refused "gc: refused by name"]/; /^\["msg\//d' "$m/flat/eval/rows.edn" ;;
       status-gc) echo 1 > "$m/flat.rc"; sed -i 's/^\(\["testsuite\/[^"]*"\) :pass ""\]$/\1 :refused "gc: the managed side did not run"]/' "$m/flat/eval/rows.edn" ;;
       status) echo 1 > "$m/managed.rc" ;;
       msg-row) sed -i '0,/^\["msg\//{/^\["msg\//d}' "$m/managed/rows.core" ;;
