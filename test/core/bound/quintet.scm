@@ -134,6 +134,31 @@
 ;; the rows: Haskell's
 ((primitive hs_main))
 
+;; laziness across the edge, through Haskell's compiled side too (doc/core/SPEC.md §36.34). A thunk of Scheme's (a procedure that
+;; keeps the value it made: its body run at most once) forced under Haskell's frames, by the calls out of hs_map's mapM: its body
+;; once, its value shared by the three calls
+(define lazily
+  (lambda (make)
+    ((lambda (cell)
+       (lambda ()
+         (if ((primitive car) cell)
+             ((primitive cdr) cell)
+             ((lambda (v) ((primitive set-car!) cell #t) ((primitive set-cdr!) cell v) v) (make)))))
+     ((primitive cons) #f #f))))
+(define five (lazily (lambda () (show "a thunk of Scheme's forced under Haskell's frames") 5)))
+(show ((primitive list->vector) ((primitive hs_map) (lambda (x) ((primitive +) x (five))) '(1 2 3))))
+;; one whose body raises: Scheme's error passes Haskell's frames and comes home as itself; forced again, it runs again (no value
+;; was kept)
+(define boom (lazily (lambda () (show "the raising thunk entered") ((primitive error) 'boom "a thunk of Scheme's raised under Haskell's frames"))))
+(show (said (lambda () ((primitive hs_map) (lambda (x) (boom)) '(1 2)))))
+(show (said (lambda () ((primitive hs_map) (lambda (x) (boom)) '(3)))))
+;; thunks of Haskell's, forced by its own thread as the value leaves and before it crosses (CR8-H3): hs_lazy's list, its third
+;; element an error, is the call's error, and no half list reaches Scheme
+(show (said (lambda () ((primitive hs_lazy) 4))))
+;; the threads at a call out: hs_map's thread is out in Scheme while each callback calls into Haskell twice, each call a thread of
+;; its own run to its end (a collection and a yield, then hs_u64); hs_map's thread goes on only when the callback has returned
+(show ((primitive list->vector) ((primitive hs_map) (lambda (x) ((primitive hs_collect)) ((primitive hs_u64) ((primitive *) x 10))) '(1 2))))
+
 ;; a continuation captured under Haskell's frames (in a callback of hs_map's), re-entered after hs_map returned: refused where it
 ;; would re-enter, whose handler is catch's, so the row is shown again
 (define again #f)

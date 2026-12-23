@@ -50,9 +50,13 @@
 //	                                    the program test/core/bound/quintet.core (doc/core/SPEC.md §36.25): quartet's worlds and
 //	                                    Haskell's, hsi's machine over the library's STG (--libs: the pack haskell-stg-libs, a
 //	                                    directory a package; --image: their images, bin/hsi's) (quintet.go); MODE core (its lowered
-//	                                    units on the evaluators, Haskell's on corehs's) or composed
+//	                                    units on the evaluators, Haskell's on corehs's) or composed; compiled, in bound-build --compiled's
+//	                                    executable, its sides' packages (Haskell's modules managedc.haskell's, §36.34)
 //	boundrun quintet-dump CORE SCMOUT JSOUT
 //	                                    trio-dump's of quintet
+//	boundrun quintet-aot CORE --libs DIR OUT
+//	                                    hsi's generator (hs.GenAOT) over quintet's Haskell side's modules into OUT, a directory a
+//	                                    module: the shapes bound-build --compiled registers its compiled closures at (§36.34)
 //	boundrun expect FILE DIR            the hand-written expectation FILE (test/core/bound/cross.expect: (status N), (out
 //	                                    LINE CAUSE), (err LINE CAUSE), (refused KIND ...)) written as DIR/expect.{out,err,
 //	                                    status,refused}, the texts a run's are compared with
@@ -181,7 +185,17 @@ func main() {
 				os.Exit(2)
 			}
 		}
-		os.Exit(runQuintet(os.Args[2], os.Args[3], o))
+		// the mode compiled (bound-build --compiled's executable) as the others': the sides' packages, Haskell's among them (§36.34)
+		os.Exit(runProgram("quintet", os.Args[2], os.Args[3], o.facts, o.controls, func(path, mode, facts string, controls bool) int {
+			o.facts, o.controls = facts, controls
+			return runQuintet(path, mode, o)
+		}))
+	case "quintet-aot":
+		if len(os.Args) < 6 || os.Args[3] != "--libs" {
+			fmt.Fprintln(os.Stderr, "boundrun quintet-aot CORE --libs DIR OUT")
+			os.Exit(2)
+		}
+		ok = aotQuintet(os.Args[2], os.Args[4], os.Args[5])
 	case "quintet-dump":
 		if len(os.Args) < 5 {
 			fmt.Fprintln(os.Stderr, "boundrun quintet-dump CORE SCMOUT JSOUT")
