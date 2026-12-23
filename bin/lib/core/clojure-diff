@@ -1,0 +1,102 @@
+#!/bin/bash
+# bin/core-kernel clojure-diff [--seeds LO HI | --record | --shrink ROAD,ROAD DIR NAME ...] [--roads ROAD,...] [--jvm] [--keep DIR]: random Clojure
+# programs over every road Arbace has for Clojure on the tools' host, their answers held to each other and to the frozen JVM Arbace's
+# (doc/core/SPEC.md §33.15). The roads: eval (the executable's evaluator), core (the core's evaluator over the lowered unit), c2j and emit (the
+# Java forms of c2j and of the core's emitter, run by the interpreter of the Java forms: no j2g, no Go build).
+#   without an option  the kept programs (test/core/clojure/cdiff/kept/src) by the JVM's recorded lines (kept/out/jvm), then the judge's own
+#                      mutants and the roads' (mutants.ae), each of which must fail
+#   --seeds LO HI      the programs of these seeds (test/core/clojure/cdiff/gen.ae), judged by eval; with --jvm by the frozen jar on Java 26, by
+#                      hand only. About 15 s a program on the four roads; --roads eval --jvm: 0.4 s
+#   --record           the kept programs' lines from the frozen jar (by hand, Java 26)
+#   --shrink A,B DIR NAME ...  programs of a kept DIR on which two roads (jvm is one, too) differ, made small
+# --keep DIR: the run's directory (src/, out/ROAD/, java/, counts.edn: how often each feature was made), else a scratch one, removed when it passes.
+# A road that threw, a program without a row and a road that judged nothing are faults; a refusal is only what a road names, counted by class.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/host.bash"
+export GOMAXPROCS=${GOMAXPROCS:-3} GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} ARBACE_AOT_ROOT=$root
+here=$root/test/core/clojure/cdiff
+usage() { echo "usage: bin/core-kernel clojure-diff [--seeds LO HI | --record | --shrink ROAD,ROAD DIR NAME ...] [--roads ROAD,...] [--jvm] [--keep DIR]" >&2; exit 2; }
+mode=kept roads=eval,core,c2j,emit jvm= keep= seeds= names=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --seeds) [ $# -ge 3 ] || usage; mode=seeds seeds="$2 $3"; shift 3 ;;
+    --record) mode=record jvm=1; shift ;;
+    --shrink) [ $# -ge 4 ] || usage; mode=shrink pair=$2 dir=$3; shift 3; names=("$@"); shift $# ;;
+    --roads) [ $# -ge 2 ] || usage; roads=$2; shift 2 ;;
+    --jvm) jvm=1; shift ;;
+    --keep) [ $# -ge 2 ] || usage; keep=$2; shift 2 ;;
+    *) usage ;;
+  esac
+done
+exe=$(arbace_host_exe) || exit 1
+
+# host DIR FILE-OR-ARGS...: the tools' host with the programs of DIR on its path; evaluated: with every source of the checkout evaluated, a load's units recorded
+host() { local d=$1; shift; (cd "$root" && ARBACE_PATH=$d/src:$root/test/core/clojure:$root "$exe" "$@"); }
+evaluated() {
+  local d=$1 st; shift
+  (cd "$root" && ARBACE_COMPILE=1 ARBACE_NO_AOT=1 ARBACE_NO_IMAGE=1 ARBACE_PATH_FIRST=1 ARBACE_PATH=$d/src:$root/test/core/clojure:$root ARBACE_PREPARE=$d/image \
+     "$exe" "$@") > "$d/evaluated.log" 2>&1
+  st=$?
+  grep -v '^image' "$d/evaluated.log"
+  return $st
+}
+# the reference (no gate step's): -XX:-OmitStackTraceInFastThrow, or an exception thrown often loses its message
+java_ref() {
+  . "$root/bin/lib/frozen.bash"; . "$root/bin/lib/java26.bash"
+  arbace_use_java26 && jar=$(frozen_jar) || return 1
+  java -Xmx900m -Xss4m -XX:-OmitStackTraceInFastThrow -XX:ActiveProcessorCount=3 -cp "$jar" arbace.lang.Main -i "$here/rt.ae" "$here/ref.ae"
+}
+
+if [ $mode = shrink ]; then
+  d=$(mktemp -d "$TMPDIR/clojure-diff.XXXXXX") || exit 1
+  mkdir -p "$d/src/cdiff" "$d/out"
+  for n in "${names[@]}"; do cp "$dir/src/cdiff/$n.ae" "$d/src/cdiff/" || exit 1; done
+  export SHRINK_DIR=$d SHRINK_ROADS=$pair SHRINK_NAMES=$(IFS=,; echo "${names[*]}") SHRINK_IN=$d/in SHRINK_OUT=$d/lines
+  case ,$pair, in *,jvm,*) mkfifo "$d/in" "$d/lines" || exit 1; java_ref < "$d/in" > "$d/lines" 2> "$d/jvm.err" & ;; esac
+  case ,$pair, in *,c2j,*|*,emit,*) evaluated "$d" "$here/shrink.ae" ;; *) host "$d" "$here/shrink.ae" ;; esac
+  st=$?
+  echo "clojure-diff: the programs made small: $d/src/cdiff/NAME_small.txt"
+  exit $st
+fi
+
+d=${keep:-$(mktemp -d "$TMPDIR/clojure-diff.XXXXXX")} || exit 1
+mkdir -p "$d/src/cdiff" && d=$(cd "$d" && pwd) || exit 1
+rm -rf "$d/out" "$d/java" "$d/mutant"
+export CDIFF_DIR=$d CDIFF_ROADS=$roads CDIFF_NAMES= CDIFF_SEEDS=$seeds CDIFF_MUTANTS= CDIFF_REF=eval CDIFF_WRITE=
+if [ $mode = seeds ]; then
+  CDIFF_WRITE=1; [ -z "$jvm" ] || CDIFF_REF=jvm
+  read -r lo hi <<< "$seeds"; mapfile -t names < <(seq -f 's%.0f' "$lo" $((hi - 1)))
+else
+  cp "$here"/kept/src/cdiff/*.ae "$d/src/cdiff/" || exit 1
+  mapfile -t names < <(cd "$here/kept/src/cdiff" && ls | sed 's/\.ae$//' | LC_ALL=C sort)
+  CDIFF_NAMES="${names[*]}" CDIFF_REF=jvm
+  [ $mode = record ] || { mkdir -p "$d/out" && cp -r "$here/kept/out/jvm" "$d/out/jvm" && CDIFF_MUTANTS=1; } || exit 1
+fi
+if [ $mode != record ]; then
+  case ,$roads, in *,c2j,*|*,emit,*)
+    CDIFF_PHASE=write evaluated "$d" "$here/start.ae"
+    st=$?
+    [ $st = 0 ] || { echo "clojure-diff: FAIL the Java forms' process: status $st ($d)" >&2; exit 1; }
+    CDIFF_WRITE= ;;
+  esac
+fi
+if [ $mode = record ] || { [ $mode = seeds ] && [ -n "$jvm" ]; }; then
+  if [ -n "$CDIFF_WRITE" ]; then # no process has written the programs yet
+    CDIFF_PHASE=write CDIFF_ROADS=eval host "$d" "$here/start.ae" || exit 1
+    CDIFF_WRITE=
+  fi
+  printf "$d %s\n" "${names[@]}" | java_ref > "$d/jvm.log" 2> "$d/jvm.err"
+  st=$?
+  [ $st = 0 ] || { echo "clojure-diff: FAIL the reference: status $st ($d/jvm.err)" >&2; exit 1; }
+fi
+if [ $mode = record ]; then
+  rm -rf "$here/kept/out"; mkdir -p "$here/kept/out" && cp -r "$d/out/jvm" "$here/kept/out/jvm" || exit 1
+  echo "clojure-diff: ${#names[@]} programs recorded"; rm -rf "$d"; exit 0
+fi
+CDIFF_PHASE=run host "$d" "$here/start.ae"
+st=$?
+if [ $st = 0 ] && [ -z "$keep" ]; then rm -rf "$d"; else echo "clojure-diff: the run is in $d"; fi
+exit $st
