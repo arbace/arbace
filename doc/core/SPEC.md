@@ -22527,7 +22527,9 @@ whose value is its function's is a transfer alone.
    makes a new one for the next turn: a turn writes slots, never `Up`.
 7. **A letrec's cells** become slots of one frame of the environment when every use is a read or a write of the cell; a cell used
    as a value stays a cell (`coremanaged.Cell`).
-8. **Known calls.** A closure called where it is made (`let`) is its body in place, its parameters its arguments. A tail call of
+8. **Known calls.** A closure called where it is made (`let`) is its body in place, its parameters its arguments; one whose one
+   call stands in another closure, a thunk or a wind's procedure is a closure as any other (until leftovers-1222 the unit was
+   refused: "code in place, used by a closure"; `managed-nested.core`). A tail call of
    the function by itself is a jump to its start: known from the unit when the callee is a letrec's cell written once with the
    closure, tested when the program runs when the callee is a global. The first needs no test because the cell read there is the one
    of this very closure: a letrec's cells are made anew each time its scope is entered and written before they are read, so
