@@ -904,6 +904,7 @@
                                                 (emit-init t (:ty init) (:init init))
                                                 (push-temp-cleanup! (when (abi/class? (:ty init)) (:id (:ty init))) t)
                                                 (if (:to init) (base-addr! t (:id (:ty init)) (:to init)) t)))]
+              (= :param-obj (:op (:e init))) ['ptr (emit-lv (:e (:e init)))] ; (a lambda's invoker: its own parameter, destroyed by its caller)
               (abi/class? (abi/unq p)) (let [t (slot! p)]
                                          (emit-init t (abi/unq p) init)
                                          (push-temp-cleanup! (:id (abi/unq p)) t)
@@ -1389,11 +1390,17 @@
         c (emit-rv (:c e))]
     (condbr! c lt lf)
     (begin! lt)
+    (if-let [k (some #(when (#{:throw :rethrow} (:op (% e))) %) (when-not (abi/void? (abi/unq (:ty e))) [:then :else]))]
+      ;; (cpp-diff-1223: an operand that throws gives no value, [expr.cond]/2.1; the other's is the operator's)
+      (let [arm (fn [x] (binding [*cond* (inc (long *cond*))] (if (= x k) (do (emit-rv (x e)) nil) (let [v (f (x e))] (br! le) v))))
+            a (arm :then) _ (do (close-block!) (start! lf)) b (arm :else)]
+        (close-block!) (start! le)
+        (if (= k :then) b a))
     (let [a (binding [*cond* (inc (long *cond*))] (f (:then e))) fa (:label @*f*)]
       (br! le) (close-block!) (start! lf)
       (let [b (binding [*cond* (inc (long *cond*))] (f (:else e))) fb (:label @*f*)]
         (begin! le)
-        (when t (val! (list 'phi t [a fa] [b fb])))))))
+        (when t (val! (list 'phi t [a fa] [b fb]))))))))
 
 (defn- va-arg-class!
   "The address of va_arg(ap, T)'s argument for a class T (clang's X86_64ABIInfo::EmitVAArg, the psABI's §3.5.7): a class
@@ -4149,12 +4156,12 @@
           ;; name, arbace.repr.c.host/unmodelled-options, its rows for :cpp) are refused here too: the native parser would drop them, and the program's
           ;; IR be laid out by x86-64's psABI without a word (the auto route gives such a program to clang, whose IR carries them).
           ;; c-options-1223, D6 (built as recommended, not ruled by the user): every option is judged by C's allow-list in its
-          ;; :cpp column (arbace.repr.c.host/option-verdict), a Separate option with its argument
+          ;; :cpp column (arbace.repr.c.host/option-verdict) at the program's standard, a Separate option with its argument
           layout (let [tokens (requiring-resolve (quote arbace.repr.c.host/option-tokens))
                        why (requiring-resolve (quote arbace.repr.c.host/option-refusal))
                        ;; a300: each family's last spelling alone, as file-config takes it (D3)
                        lasts (requiring-resolve (quote arbace.repr.c.host/last-spellings))]
-                   (vec (for [[o a] (lasts (tokens args)) :let [w (why o :cpp)] :when w] [(if a (str o " " a) o) w])))
+                   (vec (for [[o a] (lasts (tokens args)) :let [w (why o :cpp std)] :when w] [(if a (str o " " a) o) w])))
           _ (when (seq layout)
               (fail :option "option " (str/join " " (map first layout)) ": not modelled by our route ("
                     (str/join "; " (distinct (map second layout))) ")"))

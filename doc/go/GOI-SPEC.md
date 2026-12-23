@@ -517,6 +517,12 @@ ignore. The annotations are never used in place of the checker's own answer: a h
 without them and a converted one with them check alike. The verification costs a comparison
 per annotation and doubles as the checker's widest test (§11.5).
 
+In a package with `:positions` a constant without its `:val` is an error too, but where its
+initializer is the literal itself, with no conversion: an integer, float, string or rune literal
+(`-1` too, a number the form writes) of the constant's kind, which its type takes unchanged. Such a
+constant needs no `:val` (hand-written and generated tables, so not written twice); one computed,
+converted or inherited does (built as recommended, not ruled by the user).
+
 ### 3.7 The checked tree
 
 The checker's output, the builder's input: a tree of maps, one per form, each with `:op`, the

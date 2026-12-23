@@ -2901,8 +2901,47 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   (arbace.cpp.codegen's `gen-file`, D6) refuses by the same table's `:cpp` column: g++'s standards, C++'s own options
   (`-fno-rtti`, `-fstrict-enums`, ... the ones its run lists keep), g++'s `-dM` differences (test/cpp/gxx-macros.edn) where they
   are not gcc's, and an option of C's alone taken, as gcc warns and ignores it (and the other way round). C++'s run lists
-  (bin/lib/cppi/lists.bash's `cppi_opts`) still keep only their named options and drop the rest on both sides: not yet judged
-  by the table.
+  (bin/lib/cppi/lists.bash's `cppi_opts`) keep their named options and drop the rest on both sides, but the ones the run route
+  refuses by name (below).
+- **C++'s run lists and run route** (c-options-cpp-1223, main's rulings, built as recommended, not ruled by the user): the
+  lists read every `dg-options` and `dg-additional-options` directive of a test in DejaGnu's order (bin/lib/cppi/dgopts.awk:
+  quoted, braced or one bare word; `dg-options` replaces the flags so far, `dg-additional-options` appends), a target-selected
+  one counted when its selector holds on the reference host, read as GCC's target-supports-dg.exp reads it (619-760; the
+  reader's CP1): `target WORD` an effective-target keyword, `target {E}` E's selector expression (`! A`, `A && B` or `A || B`,
+  two or three elements exactly; one braced word, `{ c++11 }`, that word again, a keyword or a triple: the reader's CP1R), any
+  other list (`target A B`, `{ A B }`, `{ A && B && C }`) target triples, matched against the host's triple and never a
+  keyword; `c++NN`, `c++NN_only` and `c++NN_down` at the flags so far
+  (check-flags: their `-std=` words, neither `-ansi` nor `--std=`, else the run's own standard); the other keywords from
+  test/cpp/dg-targets.edn, then test/c/dg-targets.edn (a selector neither decides fails the list by name when it would change
+  the program's STD or ARGS); `-ansi` is `c++98` in the STD column, `--std=` is `-std=` (g++'s driver), and the last of them
+  wins. The run route refuses by name, before either route
+  (bin/lib/cppi/route.bash's `cppi_run_refusal`, the row `option-refused OPTION: WHY`, test/cpp/divergences.edn's `permissive`
+  and `option-refused`): `-fpermissive` (errors made warnings, which our front end does not know), an `-fabi-version=` other
+  than g++ 15.2's default 20 (0 is the latest; a larger one is warned of and 20 used: c-family/c-opts.cc) and an
+  `-fabi-compat-version=` other than 13, `-fnew-ttp-matching` and `-fno-new-ttp-matching`, `-fno-implicit-templates`, an `-O`
+  level in a program whose code (its comments and literals aside, bin/lib/cppi/code.awk) names `__OPTIMIZE__` or
+  `__NO_INLINE__` (neither side is given an `-O` level, the judge's `-O0` is
+  C's rule), `-fno-threadsafe-statics` in a program whose code names threads, `-funsigned-bitfields` (a layout, as the table has
+  it), the sanitizers' `-f(no-)sanitize` spellings and the rest of the table's instrumentation row (`-fprofile-arcs`,
+  `-ftest-coverage`, `--coverage`, `-fprofile-generate`, ...: a run with no report or profile is not the test the option asks
+  for), and the last of `-frange-for-ext-temps` and `-fno-range-for-ext-temps`, or of `-fstrong-eval-order`,
+  `-fno-strong-eval-order` and `-fstrong-eval-order=`, when it is not the program's standard's default (range-for temporaries
+  extended from C++23, the evaluation order `all` from C++17 and `some` before: c-family/c-opts.cc); one that is the default is
+  taken, left out of ARGS as the default ABI's spellings are. `-Wabi=N` is taken (a warning's): besides its warnings it moves
+  only the default of the ABI compatibility aliases (c-family/c-opts.cc), symbols no program calls. The table's `:cpp` column agrees: those refused
+  (`:abi`, `:meaning`, `:link`), `-fstrict-enums`, `-fno-threadsafe-statics`, `-fdelete-null-pointer-checks` and the default ABI's
+  spellings taken, `-fconcepts-diagnostics-depth=` a diagnostics' option. An alias whose target takes an argument from it
+  (POSARG or NEGARG: `-faligned-new` is `-faligned-new=1`) goes back to the row that names its own spelling, when one does.
+  The two sides read one rule, each spelling matched whole (the reader's CP3): the lists keep `-faligned-new=N` with the
+  family's spellings (clang's route is given it, the table's family row models it), and the table's `:std-default` rows take
+  the range-for temporaries' and the evaluation order's spellings at the standard whose default they are and refuse them at
+  another (`:meaning`), at the program's standard on our route (arbace.cpp.codegen/gen-file) and at g++ 15.2's `gnu++17` when
+  none is given. A libstdc++ program runs here at `-O0`, where libstdc++.exp gives each test without an `-O` level `-g -O2`
+  (libstdc++-v3/testsuite/lib/libstdc++.exp 323-325): c++config defines `_GLIBCXX_ASSERTIONS` when neither `__OPTIMIZE__` nor
+  `_GLIBCXX_NO_ASSERTIONS` is defined (libstdc++-v3/include/bits/c++config 601-603), so each such program runs with the
+  library's assertions, which the testsuite's own run lacks. A named limit, no corpus row affected today: a g++.dg file that
+  mentions `-std=` anywhere runs in DejaGnu with no base standard (g++-dg.exp's g++-dg-runtest; cxx_default, c++17, where
+  its directives give none), while the lists decide `c++NN` selectors at the list's input STD (the dg-do selector's).
 - **The allow-list after a300's review** (c-options-1223; each built as recommended, not ruled by the user): an alias
   has its target's verdict, read from gcc's own Alias records (test/c/gcc-options.edn's ALIAS column, a target the one
   record of its opt_enum name, mangled, that has an enum name, neither an Alias nor an Ignore, as opth-gen.awk gives them:
@@ -3125,6 +3164,44 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
 `int` called through a pointer to a function that takes a `long` keeps the caller's 64 bits in its parameter: given
 `0x1ffffffff`, gcc's code reads the low 32 bits (-1) and ci's 8589934591. ci narrows a prototyped parameter of 8 or 16 bits at
 the function's entry, as gcc's callee code does (crops-silent-1223, test/c/run/param-narrow.c), and a 32-bit one is not narrowed.
+Two units of this kind (`test/c/call-types/r4a.c` with `r4b.c`: an `unsigned (*)(int)` and an `int (*)(unsigned)` of functions
+defined with `int`) print `1 1` on ci, gcc `1 -1`: the result is held (below), the argument is not. Narrowing every 32-bit
+parameter at the entry of a function whose address is taken would cost the callbacks of every right program (ci-call-types-1223;
+built as recommended by main, 2026-12-23, not ruled by the user).
+
+**A call between two declarations of other integer widths** (ci-call-types-1223; built as recommended by main, 2026-12-23, not
+ruled by the user). Two units may declare one function with other integer types (6.5.2.2p9; an LLVM module's i32 is lowered as
+`unsigned`, musl's `int` is signed). The x86-64 ABI holds the width at each end: the caller reads a narrow result at its own type,
+the callee a narrow parameter at its own. ci did neither for a direct call, so `unsigned getc_unlocked(void *)` kept musl's -1 and
+never compared equal to 4294967295u (Lua's io.lines on llvmi looped). Now the width is decided where the call is resolved
+(arbace.c.build's `call-width`): link-text decides a fragment's `(cv ?yN ...)` by the chosen definition's `:sig` (fragments'
+format 4), and build-program-direct by the same chosen definition, both through one helper (`link-sig`), which follows an alias
+to its target as the call's own id does (fn-target), so both texts agree. An alias is no exception: musl's
+`weak_alias(getc_unlocked, fgetc_unlocked)` and its other int functions of that kind (`fputc_unlocked`, `fseeko`,
+`fileno_unlocked`, `_IO_getc`, ...), or a unit's `__attribute__((alias))`, take their target's widths.
+- **A result** the caller declares narrow, which the definition returns at another width: converted to the caller's type,
+  `(cv DECL (call ...))`.
+- **An argument** the definition takes narrow, which the caller passes at another width: converted to the definition's type,
+  `(ai (cv DEF ...))`. Without a prototype (an unprototyped or an implicit declaration) the caller's width is the argument's
+  promoted type's, held to the definition's parameter all the same.
+- **Equal widths keep their text:** no conversion is written, so a program whose declarations agree links to the text it had
+  (musl's whole text unchanged). A native's widths are not known at the link: its calls are left as they were.
+- **A call through a pointer** converts its narrow result already (LLS21 (a)); a callback's result reaches the library through
+  one (qsort's comparator, r3). Its argument is the limit above.
+- **From an LLVM module** (arbace.cpp.lower under llvmi): the module's own functions whose address it takes read their i32
+  parameters at entry (`addressed-fns`), so a pointer call of another declaration reaches them at their width; and a call
+  through a pointer hands an i32 argument as an `int`, sign-extended, since the library's int is signed and a C callee reads it as
+  ci holds it. The IR does not say which (x86-64's clang marks no i32 `signext`), so an `unsigned` C parameter given 2^31 or more
+  through a pointer reads it sign-extended: a named limit. Measured on musl's srand and htonl (`call-ptr2.ll`): both equal to
+  lli, since their unsigned arithmetic narrows first; a C callee that compares such a parameter before any arithmetic would
+  differ.
+- **Rows**, each failing first, in `test/c/call-types/` (`rows.tsv`, run by `bin/lib/ci/call-types`, each output held to
+  gcc's or lli's `NAME.out`, r4's to its `NAME.limit`): r1 (a result: `0 0` before, `1 1` now), r2 (an argument: `1 -1`, now
+  `-1 -1`), r3 (a callback: passing before and now), r4 (the limit), r5 (through aliases, musl's fgetc_unlocked and a unit's
+  attribute: `1 0` and `0 1` before, gcc's `1 1` and `1 -1` now), r6 (gnu89: an unprototyped and an implicit declaration, `1 1`
+  before, gcc's `-1 -1` now), r7 (gnu17, the unprototyped one, `1` before, `-1` now), `call-widths.ll` on llvmi (`0 0 1 0 -1` before,
+  `1 1 1 1 -1` now, lli's), `call-ptr.ll` (r2 through a pointer in IR, musl's abs of -5: `0 -5` before, `1 5` now, lli's) and
+  `call-ptr2.ll` (the limit's probe, equal to lli). Each `.out` is lli 23.1.5's on the module without its target lines.
 
 **A named limit: `-ftrapv`** (crops-silent-2-1223's review; a limit rather than a refusal as built as recommended, not ruled by the
 user): gcc's code aborts on a signed integer overflow (`+`, `-`, `*`, negation); ci's

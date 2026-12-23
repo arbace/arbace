@@ -1,0 +1,2 @@
+int sign(int x) { return x < 0 ? -1 : x > 0; }
+int sign2(int x) { return x < 0 ? -1 : x > 0; }
