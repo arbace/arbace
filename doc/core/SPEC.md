@@ -72,7 +72,7 @@ its own at its opening's depth, then `]` at the operation's depth with the keys 
 two spaces, up to depth 16: a line deeper than that is indented as depth 16, 32 columns (CR6-Q1 (b), the user 2026-12-18;
 §16.15). The indentation is the text's alone: the reader ignores it, so no form, key, `.aeb` byte or dialect version depends on
 it. A map's entries are printed in the order of their keys' printed text, with no commas; a set's members the same; every
-other value as `pr-str` prints it, but for two guards (unit-reader-1223, built as recommended by main, not ruled by the user): a
+other value as `pr-str` prints it, but for two guards (unit-reader-1223, built as recommended, not ruled by the user): a
 symbol or a keyword whose text, as a unit's file holds it (UTF-8, where a lone surrogate is ?), does not read back to it is
 refused by name ("the printer: a name whose text does not read back to it: ..."; each name judged once, a cache by name), and a
 string's lone surrogate (a UTF-16 half without its other, which UTF-8 has no bytes for) is written as the
@@ -94,15 +94,21 @@ Each has a row that failed first: the kernel's check (a file's name of ED A0 80,
 of a lone surrogate both ways), js-sample's (a name of a lone surrogate; failing first, a probe of the old escape-lone), and
 coreread's test (two cases). No committed unit
 holds such a name, and no committed .core, .edn or .ae file holds U+FFFD. coreflat's straight reader of an operation (`Word`, §35.9)
-is covered since the reader rulings below.
+is covered since the reader's recommendations below.
 
-A string's bytes follow the same rule (main's reader rulings of 12-23, built as recommended by main, not ruled by the user). A
+A string's bytes follow the same rule (the reader's recommendations of 12-23, built as recommended, not ruled by the user). A
 lone surrogate's raw bytes inside a string literal (ED A0 80, which no printer writes: it writes `\uD800`) were two strings of one
 text: the kernel's reading made them U+FFFD, coreread kept them as the lone surrogate. Now:
 - the printer writes a string's own U+FFFD as the escape `\uFFFD`, so that U+FFFD in a unit's text is never the printer's;
 - the kernel's reading (`read-unit`, `read-units`) refuses a text holding U+FFFD by name, with its line ("a text holding U+FFFD at
   line L, the mark of bytes that are no UTF-8 as the file was read"; `arbace.kernel/fffd-problem`), and `.aeb`'s encoder refuses
-  a unit's file the same way (a .aeb's own strings are WTF-8, a lone surrogate there its three bytes by design, §16.4);
+  a unit's file the same way (a .aeb's own strings are WTF-8, a lone surrogate there its three bytes by design, §16.4). The
+  text is judged before its forms are read, that problem alone (a300's R2: read first, bytes outside a string were a symbol whose
+  name the problems' printing refused by throwing; rows: E2 82 cut short at the end and a lone 80 between forms, by read-unit and
+  read-units, which threw, 18:53:07 UTC, and are refused by name after, 18:53:29). A comment holding U+FFFD is refused as well
+  (a300's R3): the printer writes no comment, so no printed unit is touched, but a hand-written text with one, valid before, is
+  refused now by the kernel (coreread skips a comment as it is): chosen, one rule over the whole text, rather than a comment let
+  through;
 - coreread refuses a string whose bytes between its quotes are no UTF-8 or hold U+FFFD (`a string of bytes that are no UTF-8:
   W`, `a string holding U+FFFD: W`, at the string's opening quote), the escapes `\uD800` and `\uFFFD` read as before;
 - coreread's `Word`, which coreflat's straight reader of an operation takes words with, does not take a word that is no UTF-8 or
@@ -35114,7 +35120,7 @@ The sample after (m) and (n): of its 50 programs, 27 changed bytes, and only tho
 UTC). The other 23 are byte-equal, and each was clean in the first run (15:21–15:30).
 
 (o) **Two faults found at the merge of main** (12-23). The printer now refuses a name whose text doesn't read back to it
-(unit-reader-1223, built as recommended by main, not ruled by the user), and the chains file named a payload NaN `NaN/BITS`, a
+(unit-reader-1223, built as recommended, not ruled by the user), and the chains file named a payload NaN `NaN/BITS`, a
 name of digits. The kept check's
 failing-first is "the printer: a name whose text does not read back to it: NaN/7ff8000000000abc". The name is now `NaN0xBITS`.
 Only the four chains files that hold such a NaN changed (ca1, ca19, cah1, sch2), each by that name alone, so their digests were
@@ -35562,13 +35568,19 @@ Each check's controls: the image of the emptied template set (`--without` every 
 `accepted`, which the emitter checks by name) and of one kind taken out (`--without bin`, the integers' binary operations); the
 evaluator gives each the same answer, and each must raise the floor by its own rise, one the others cannot give (a80665d's N2,
 a300's NF1: before, a rise's words were matched anywhere, and both images add num.int, so each control passed on the other's
-image): `rose:empty`, a kind not recorded other than num.int; `rose:without:num.int`, num.int risen and the only kind not
-recorded if any, no function more not native (the other kinds' counts may rise beside it: wasm-flat-diff's calls through Go, 1
-to 5); c-diff-kept's third, an image emitted `--no-poll`, whose functions the loader refuses in part (its table the good image's:
-no count of the emitter's tells it), `rose:refused-load`, more functions refused-load than recorded. The helper's own verdicts
+image): `rose:empty`, two kinds not recorded at least beside num.int (one kind more is a single template's absence);
+`rose:without:num.int`, num.int risen and nothing else but the calls and returns through Go (core.* and the entries from Go, which a
+step between two calls makes: wasm-flat-diff's calls through Go, 1 to 5), so that another kind risen, recorded or not, or a
+function more not native fails it (a300's R1: before, a recorded kind could rise beside num.int, and an emptied image adding no
+kind passed as bin's absence, num.conv 20 beside num.int 18 on flat-diff's own key; and one kind not recorded passed as an emptied
+table). Of the two cures a300 offered, the kinds were chosen, not a multiple of the record's steps: the controls' images today add
+11 to 21 kinds not recorded each (num.int counted among them), and without bin raises no kind but num.int and core.*. c-diff-kept's
+third, an image emitted `--no-poll`,
+whose functions the loader refuses in part (its table the good image's: no count of the emitter's tells it), `rose:refused-load`,
+more functions refused-load than recorded. The helper's own verdicts
 (`nf_selftest`, run first by c-diff --kept): held, each rise, each fall, a record in another form, no record, a family's kinds,
-renew's refusals, and each control on its own image and on the other's (failing first, 18:27:22 UTC). Built as recommended by
-main (exact lines for kept units, the families' kinds for random ones), not ruled by the user.
+renew's refusals, and each control on its own image and on the other's (failing first, 18:27:22 UTC; R1's two rows 18:50:28). Built as
+recommended (exact lines for kept units, the families' kinds for random ones), not ruled by the user.
 
 ### 58.2 The kept units (arm64)
 
