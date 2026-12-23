@@ -19,7 +19,8 @@
   {:k :bitint :n N :u bool}, {:k :complex :of T}, {:k :ptr :to T}, {:k :array :of T :n N-or-nil :vla bool},
   {:k :fn :ret T :params [T] :variadic bool :proto bool}, {:k :struct|:union|:enum :rec R} (R a mutable
   record of the tag: its members, layout, completeness), {:k :nullptr}, {:k :invalid}; qualifiers in :q."
-  (:require [arbace.string :as str])
+  (:require [arbace.repr.c.pp :as pp]
+            [arbace.string :as str])
   (:import (java.util ArrayList HashMap HashSet IdentityHashMap)))
 
 (set! *warn-on-reflection* true)
@@ -1099,12 +1100,20 @@
                   ;; is the attribute's, layout_decl's do_type_align not for a bit-field; c-silent-2-1223: `int x:3
                   ;; __attribute__((aligned(2)))` after a char stood at 4, gcc's at 2)
                   (do (when (:align m) (swap! off #(align-up % (*' 8 (if max-align (min (:align m) max-align) (:align m))))))
+                      ;; the window is as many units of the type's alignment as the type holds: none of a typedef aligned past its
+                      ;; size (excess_unit_span), so each such field stands at a boundary, except one of a machine mode's width where
+                      ;; it stands aligned for it (layout_decl takes DECL_BIT_FIELD off: `char a; A4 f:8` at 1; c-silent-3-1223)
                       (when (and (not packed) (not max-align)
-                                 (let [ab (*' 8 ta) o @off] (> (+' (- o (*' ab (quot o ab))) w) unit)))
+                                 (let [ab (*' 8 ta) o @off]
+                                   (if (> ab unit)
+                                     (not (and (contains? #{8 16 32 64} w) (zero? (rem o w))))
+                                     (> (+' (- o (*' ab (quot o ab))) w) unit))))
                         (swap! off #(align-up % (*' 8 ta))))
                       (when (:name m) (swap! al max (bit-record-align m a max-align)))
                       (let [o @off
-                            byte (*' (quot o (*' 8 a)) a)
+                            ;; the type's own unit where its alignment is past its size
+                            ua (min (long a) (long (quot unit 8)))
+                            byte (*' (quot o (*' 8 ua)) ua)
                             ;; under #pragma pack no window holds the field: from its own first byte, as a packed one's (from a multiple of
                             ;; its alignment its bits past the 64th were lost: pack(4)'s `int a:28; unsigned long f:47`)
                             byte (if (or packed max-align) (quot o 8) byte)]
@@ -1567,6 +1576,8 @@
   (vec (mapcat
          (fn [m]
            (cond
+             ;; c-silent-3-1223: the state changes there, for the structure's own layout at its `}` and for what follows
+             (and (seq? m) (= 'c/pragma (first m))) (do (pragma-pack! m) [])
              (and (seq? m) (= 'c/static-assert (first m))) (do ((resolve 'arbace.c.check/check-decl) m) [])
              (and (seq? m) (= 'c/bits (first m)))
              ;; c-silent-2-1223: a nameless bit-field's own `aligned` moves it and what follows, as a named one's; it was dropped
@@ -1739,7 +1750,7 @@
         ;; the 244 request: GNU's ms_struct (gcc_struct the default here; of the two the first written wins, gcc ignoring the
         ;; other as incompatible)
         (.put r :ms (= "ms_struct" (some #(#{"ms_struct" "gcc_struct"} (first %)) as)))
-        ;; CS290 (a): the pack state as it is now (a statement-level #pragma pack changes it inside a body)
+        ;; CS290 (a): the pack state as it is now, at the `}` (a #pragma pack inside a body, or among the members, changes it)
         (let [pk (:pack @(cx :pack-state))]
           (when pk (feat! :cc-attr-layout))
           (layout! r ms kind packed pk))
@@ -5906,13 +5917,7 @@
     ;; gcc, so built as the attribute's (429); default too (queue 870); big-endian, or anything else, refused
     (when-let [[_ p] (re-find #"^\s*(?:#\s*pragma\s+)?(weak|redefine_extname|scalar_storage_order(?!\s+(?:default|little\s*-\s*endian\b)))\b" t)]
       (unsupported! (str "#pragma " p)))
-    (when (re-find #"\bpack\b" t)
-      (let [n (some-> (re-find #"pack\s*\(\s*(?:push\s*,\s*)?(\d+)" t) second Long/parseLong)]
-        (cond
-          (re-find #"pack\s*\(\s*\)" t) (swap! (cx :pack-state) assoc :pack nil)
-          (re-find #"pop" t) (swap! (cx :pack-state) (fn [s] (let [st (:stack s)] (assoc s :pack (peek st) :stack (if (seq st) (pop st) st)))))
-          n (swap! (cx :pack-state) (fn [s] (assoc (if (re-find #"push" t) (update s :stack (fnil conj []) (:pack s)) s) :pack n)))
-          :else nil)))))
+    (swap! (cx :pack-state) pp/pack-step t)))
 
 (declare check-top)
 
