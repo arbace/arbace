@@ -35,7 +35,7 @@
           ^bool bomDone ^bool le ^bool bomWritten
           ^{:tag (* customPort)} cu
           ^{:tag (slice int)} ug ^rune lastc ^bool rd ^any nb ^bool fold
-          ^int nch))
+          ^int nch ^{:tag (slice int)} back ^{:tag (* Port)} fw))
 
 (go/type customPort "customPort is a custom port's procedures (#f when not given) and its output buffers.\n"
   (struct ^any Rd ^any Wr ^any Gp ^any Sp ^any Cl ^{:tag (slice byte)} obytes ^{:tag (slice rune)} orunes))
@@ -268,7 +268,7 @@
   (switch (.-Kind p)
     (case [pString pCustom]
       (when (== (.-Kind p) pCustom)
-        (customFillRunes p))
+        (customFillRunes p who))
       (when (>= (.-rpos p) (len (.-runes p)))
         (return 0 false))
       (let [r (aget (.-runes p) (.-rpos p))]
@@ -297,8 +297,28 @@
             (set! r \newline))
         (isNewline r) (set! r \newline)))
     (when commit
-      (set! (.-pos p) (+ (.-pos p) n)))
+      (set! (.-pos p) (+ (.-pos p) n))
+      ;; scheme-ports-1223: the bytes of each character read, so that unget-char steps back over them (Chez's input index)
+      (set! (.-back p) (append (.-back p) n))
+      (when (> (len (.-back p)) 8192)
+        (set! (.-back p) (append (lit (slice int)) (spread (subslice (.-back p) 4096))))))
     (return r true)))
+
+(go/func stepBack "stepBack moves port p back over the last item read, as Chez's unget-char and unget-u8 do (they step back
+in the port's buffer, the item given unused): false when there is nothing to step back over, or for the console, whose
+pushed-back items stay in ug.\n" ^bool [^{:tag (* Port)} p]
+  (cond
+    (.-Binary p) (when (> (.-pos p) 0)
+                   (set! (.-pos p) (- (.-pos p) 1))
+                   (return true))
+    (or (== (.-Kind p) pString) (== (.-Kind p) pCustom)) (when (> (.-rpos p) 0)
+                                                           (set! (.-rpos p) (- (.-rpos p) 1))
+                                                           (return true))
+    (> (len (.-back p)) 0) (let [k (- (len (.-back p)) 1)]
+                             (set! (.-pos p) (- (.-pos p) (aget (.-back p) k)))
+                             (set! (.-back p) (subslice (.-back p) _ k))
+                             (return true)))
+  false)
 
 (go/method ReadChar "ReadChar reads a character (the reader's CharSource).\n" [^{:tag (* Port)} p] :results [rune bool]
   (nextRune p "read" true))
@@ -312,7 +332,7 @@
 (go/method SetFoldCase "SetFoldCase sets it.\n" [^{:tag (* Port)} p ^bool b] (set! (.-fold p) b))
 
 ;; Binary input: a byte or -1 at the end.
-(go/func nextByte ^int [^{:tag (* Port)} p ^bool commit]
+(go/func nextByte ^int [^{:tag (* Port)} p ^string who ^bool commit]
   (when (> (len (.-ug p)) 0)
     (let [x (aget (.-ug p) (- (len (.-ug p)) 1))]
       (when commit
@@ -331,7 +351,7 @@
         (return -1))
       (return (conv int (aget bs 0)))))
   (when (== (.-Kind p) pCustom)
-    (customFillBytes p))
+    (customFillBytes p who))
   (when (>= (.-pos p) (len (.-data p)))
     (return -1))
   (let [b (aget (.-data p) (.-pos p))]
@@ -471,7 +491,7 @@
 ;; Custom ports: input is read in chunks into Data / runes (the position the port reports is the
 ;; user's get-position less what is buffered); output is buffered and written by write! at flush.
 
-(go/func customFillBytes [^{:tag (* Port)} p]
+(go/func customFillBytes [^{:tag (* Port)} p ^string who]
   (let [c (.-cu p)]
     (when (or (< (.-pos p) (len (.-data p))) (== (.-Rd c) (conv any false)))
       (return))
@@ -481,11 +501,11 @@
           r (CallProc (.-Rd c) bv (conv int64 0) (conv int64 4096))
           (values n ok) (assert int64 r)]
       (when (or (not ok) (< n 0) (> n 4096))
-        (AssertionViolation "read!" "invalid result ~s from custom port read!" r))
+        (AssertionViolation who "invalid result ~s from custom port read!" r))
       (set! (.-data p) (subslice (.-B bv) _ (conv int n)))
       (set! (.-pos p) 0))))
 
-(go/func customFillRunes [^{:tag (* Port)} p]
+(go/func customFillRunes [^{:tag (* Port)} p ^string who]
   (let [c (.-cu p)]
     (when (or (< (.-rpos p) (len (.-runes p))) (== (.-Rd c) (conv any false)))
       (return))
@@ -495,7 +515,7 @@
           r (CallProc (.-Rd c) s (conv int64 0) (conv int64 4096))
           (values n ok) (assert int64 r)]
       (when (or (not ok) (< n 0) (> n 4096))
-        (AssertionViolation "read!" "invalid result ~s from custom port read!" r))
+        (AssertionViolation who "invalid result ~s from custom port read!" r))
       (set! (.-runes p) (subslice (.-R s) _ (conv int n)))
       (set! (.-rpos p) 0))))
 

@@ -194,6 +194,7 @@
     s))
 
 (go/func bytesOutExtract ^any [^{:tag (* Port)} p]
+  (while (!= (.-fw p) nil) (set! p (.-fw p))) ; scheme-ports-1223: what was written through transcoded-port's port
   (let [b (make (slice byte) (len (.-data p)))]
     (copy b (.-data p))
     (set! (.-data p) nil)
@@ -237,6 +238,7 @@
     (checkOpen "set-port-position!" p)
     (set! (.-ug p) nil)
     (set! (.-nch p) (conv int n))
+    (set! (.-back p) nil)
     (switch (.-Kind p)
       (case [pString]
         (let [lim (conv int64 (len (.-runes p)))]
@@ -313,9 +315,11 @@
         (NotA "port-eof?" "input port" x))
       (checkOpen "port-eof?" p)
       (when (.-Binary p)
-        (return (< (nextByte p false) 0)))
+        (return (< (nextByte p "port-eof?" false) 0)))
       (let [(values _ ok2) (nextRune p "port-eof?" false)]
         (not ok2)))))
+  ;; scheme-ports-1223: Chez's port-closed?
+  (Def1 "port-closed?" (fn ^any [^any x] (.-Closed (ArgPort "port-closed?" x))))
   (Def1 "buffer-mode?" (fn ^any [^any x]
     (let [s (symOf x)] (or (== s "none") (== s "line") (== s "block")))))
   (Def1 "output-port-buffer-mode" (fn ^any [^any x]
@@ -429,11 +433,11 @@
 
   ;; ----- binary input
   (Def1 "get-u8" (fn ^any [^any x]
-    (let [b (nextByte (ArgBinIn "get-u8" x) true)]
+    (let [b (nextByte (ArgBinIn "get-u8" x) "get-u8" true)]
       (when (< b 0) (return (conv any Eof)))
       (conv int64 b))))
   (Def1 "lookahead-u8" (fn ^any [^any x]
-    (let [b (nextByte (ArgBinIn "lookahead-u8" x) false)]
+    (let [b (nextByte (ArgBinIn "lookahead-u8" x) "lookahead-u8" false)]
       (when (< b 0) (return (conv any Eof)))
       (conv int64 b))))
   (Def2 "get-bytevector-n" (fn ^any [^any x ^any n]
@@ -442,7 +446,7 @@
           ^{:tag (slice byte)} out nil]
       (while (< (len out) k)
         (watchdogTick)
-        (let [b (nextByte p true)]
+        (let [b (nextByte p "get-bytevector-n" true)]
           (when (< b 0) (break))
           (set! out (append out (conv byte b)))))
       (when (and (== (len out) 0) (> k 0))
@@ -455,7 +459,7 @@
           k 0]
       (while (< k count)
         (watchdogTick)
-        (let [b (nextByte p true)]
+        (let [b (nextByte p "get-bytevector-n!" true)]
           (when (< b 0) (break))
           (aset (.-B bv) (+ start k) (conv byte b))
           (inc! k)))
@@ -466,15 +470,15 @@
     (let [p (ArgBinIn "get-bytevector-some" x)
           ^{:tag (slice byte)} out nil]
       (if (== (.-Kind p) pConsole)
-        (let [b (nextByte p true)]
+        (let [b (nextByte p "get-bytevector-some" true)]
           (when (>= b 0)
             (set! out (append out (conv byte b)))
             (let [n (.Buffered stdinR)]
               (for [i 0] (< i n) (inc! i)
                 (watchdogTick)
-                (set! out (append out (conv byte (nextByte p true))))))))
+                (set! out (append out (conv byte (nextByte p "get-bytevector-some" true))))))))
         (do (when (and (== (.-Kind p) pCustom) (== (len (.-ug p)) 0))
-              (customFillBytes p))
+              (customFillBytes p "get-bytevector-some"))
             ;; pushed-back bytes first, in order; a pushed-back end of file ends the answer (alone: it is the answer)
             (while (> (len (.-ug p)) 0)
               (let [x (aget (.-ug p) (- (len (.-ug p)) 1))]
@@ -495,7 +499,7 @@
           ^{:tag (slice byte)} out nil]
       (while true
         (watchdogTick)
-        (let [b (nextByte p true)]
+        (let [b (nextByte p "get-bytevector-all" true)]
           (when (< b 0) (break))
           (set! out (append out (conv byte b)))))
       (when (== (len out) 0)
@@ -618,8 +622,10 @@
     (setPortPosition (ArgPort "set-port-position!" x) pos)
     Unspec))
 
-  ;; ----- Chez's unget-u8 and unget-char (SC180 (b)): a pushed-back item (the end of file too) is read before the port's own input;
-  ;; a character or byte can be pushed back only when the port has read something (Chez: room in the buffer), the end of file always
+  ;; ----- Chez's unget-u8 and unget-char (SC180 (b)): the end of file pushed back is read before the port's own input; a byte or
+  ;; character only steps the port back over the last one read, the item given unused (scheme-ports-1223: Chez's input index
+  ;; moves back by one, so the next read gives what was there), and raises when there is nothing to step back over. The console,
+  ;; read through Go's bufio, keeps the item given.
   (Def2 "unget-u8" (fn ^any [^any x ^any v]
     (let [p (ArgBinIn "unget-u8" x)
           ^int b -1]
@@ -628,6 +634,10 @@
           (when (or (not ok) (< n 0) (> n 255))
             (NotA "unget-u8" "octet or eof object" v))
           (set! b (conv int n))
+          (when (and (!= (.-Kind p) pConsole) (== (len (.-ug p)) 0))
+            (when (not (stepBack p))
+              (AssertionViolation "unget-u8" "cannot unget ~s on ~s" v p))
+            (return Unspec))
           (when (and (<= (.-pos p) 0) (not (.-rd p)))
             (AssertionViolation "unget-u8" "cannot unget ~s on ~s" v p))))
       (set! (.-ug p) (append (.-ug p) b))
@@ -640,6 +650,11 @@
           (when (not ok)
             (NotA "unget-char" "character or eof object" v))
           (set! b (conv int c))
+          (when (and (!= (.-Kind p) pConsole) (== (len (.-ug p)) 0))
+            (when (not (stepBack p))
+              (AssertionViolation "unget-char" "cannot unget ~s on ~s" v p))
+            (set! (.-nch p) (max 0 (- (.-nch p) 1)))
+            (return Unspec))
           (when (and (<= (.-pos p) 0) (<= (.-rpos p) 0) (not (.-rd p)))
             (AssertionViolation "unget-char" "cannot unget ~s on ~s" v p))))
       (set! (.-ug p) (append (.-ug p) b))
@@ -734,16 +749,26 @@
       (when (and (!= (.-Tr p) nil) (not (.-Binary p)) (== (.-Kind p) pMem))
         (return (conv any (.-Tr p))))
       (conv any false))))
+  ;; scheme-ports-1223 (A3): the transcoded port is a new port over the binary port's bytes, and the binary port is closed (Chez:
+  ;; port-closed? is #t); a bytevector output port's extractor still gives what was written through the new one (fw), and a file
+  ;; is flushed and closed through the new one
   (Def2 "transcoded-port" (fn ^any [^any x ^any t]
     (let [p (ArgPort "transcoded-port" x)
           tr (ArgTranscoder "transcoded-port" t)]
       (checkOpen "transcoded-port" p)
       (when (or (not (.-Binary p)) (!= (.-Kind p) pMem))
         (NotA "transcoded-port" "binary port" x))
-      (let [np (addr @p)]
+      (let [c @p
+            np (addr c)]
         (set! (.-Binary np) false)
         (set! (.-Tr np) tr)
+        (set! (.-back np) nil)
         (set! (.-Closed p) true)
+        (set! (.-fw p) np)
+        (when (!= (.-f p) nil)
+          (delete openFiles p)
+          (aset openFiles np true)
+          (set! (.-f p) nil))
         np))))
   (Def2 "bytevector->string" (fn ^any [^any b ^any t]
     (let [bv (ArgBytevector "bytevector->string" b)
