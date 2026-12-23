@@ -39,6 +39,32 @@ run_wasm_flat_controls() {
     if [ -n "$got" ] && [ "$got" = "$want" ]; then echo "   ok   mutant $m fails $got"
     else echo "   FAIL mutant $m fails '$got', not '$want'"; rc=1; fi
   done < "$t/wasm-flat-controls.txt"
+  run_wasm_flat_failed "$w/failed" || rc=1
   [ $rc = 0 ] && echo "core.wasm flat controls: passed" || echo "core.wasm flat controls: FAILED"
+  return $rc
+}
+
+# run_wasm_flat_failed W: wasm-flat-failed.wast's module that does not instantiate (leftovers-1222 row 40). Its verdicts are
+# wasm-flat-failed.rows' (K VERDICT a line, wai's: pass, or fail), on the evaluator and natively, the failing rows that stand on it
+# named as not run; with the mutant run-failed (the harness before: every row run) they are others
+run_wasm_flat_failed() {
+  local w=$1 t=$root/test/core/kernel isa=arm64 rc=0 s d want=$root/test/core/kernel/wasm-flat-failed.rows
+  [ "$(uname -m)" = x86_64 ] && isa=amd64
+  mkdir -p "$w/mutant"
+  echo test/core/kernel/wasm-flat-failed.wast > "$w/failed.txt"
+  flat_plans "$w/failed.txt" "$w" || return 1
+  flat_tool units "$root" "$w" "$w/plans.list" "$isa" > "$w/units.log" || { cat "$w/units.log"; return 1; }
+  flat_tool units "$root" "$w/mutant" "$w/plans.list" - run-failed > "$w/mutant/units.log" || { cat "$w/mutant/units.log"; return 1; }
+  for s in eval native mutant; do
+    d=$w; [ $s = mutant ] && d=$w/mutant
+    flat_side "$d" "${s/mutant/eval}"; flat_tool judge "$d" "${s/mutant/eval}" - > "$d/judge-$s.log" || true
+    # K VERDICT, and for a row the harness did not run, the module's K
+    sed -nE 's/^\["testsuite\/[^#"]*#([0-9]+)" :([a-z]+) "(not run: the module of [^#"]*#([0-9]+) .*)?.*"\]$/\1 \2 \4/p' "$d/${s/mutant/eval}/rows.edn" | sed 's/ $//' > "$d/$s.rows"
+    if [ $s = mutant ]; then
+      if cmp -s <(grep -v '^#' "$want") "$d/$s.rows"; then echo "   FAIL failed: the mutant run-failed gives the same rows"; rc=1
+      else echo "   ok   failed: the mutant run-failed gives other rows ($(diff <(grep -v '^#' "$want") "$d/$s.rows" | grep -c '^>'))"; fi
+    elif [ -s "$d/$s.rows" ] && diff <(grep -v '^#' "$want") "$d/$s.rows" > "$d/$s.diff"; then echo "   ok   failed, $s: $(wc -l < "$d/$s.rows") rows as wai's, $(grep -c '^[0-9]* fail [0-9]' "$d/$s.rows") not run"
+    else echo "   FAIL failed, $s: the rows are not wasm-flat-failed.rows'"; head -20 "$d/$s.diff"; rc=1; fi
+  done
   return $rc
 }

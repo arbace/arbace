@@ -15387,6 +15387,11 @@ old window: a wrong trap, or a store into freed memory. The own-growth mutant is
 same text under both rules (it has no import, table or growth); a module pays two loads after each call that leaves it, and only
 when its memory may grow, and a counter in the functions that make such calls.
 
+**A module that does not instantiate** (leftovers-1222; wasm-flat-failed.wast). Its later rows, its `register`'s and those of a
+module that imports from it are failures by name ("not run: the module of ROW did not instantiate"), as wai's are, whose script then
+has no such module. As first built the program went on and called into what the trap had left, so a call could pass. Each command
+holds the commands it needs, the program skips it when one failed; the mutant run-failed takes the needs away.
+
 **Not built:** `return_call` and `return_call_indirect`, memory64, SIMD, GC's types, exceptions, threads, a module instantiated
 twice, host functions other than spectest's; the link's own checks (assert_unlinkable) and validity (assert_invalid) are not a
 program's and stay wai's. On arm64 the 17 scripts' 8,721 verdicts are equal, evaluated and native (the review's run, at a41853c3b).
@@ -23162,7 +23167,9 @@ whose value is its function's is a transfer alone.
    makes a new one for the next turn: a turn writes slots, never `Up`.
 7. **A letrec's cells** become slots of one frame of the environment when every use is a read or a write of the cell; a cell used
    as a value stays a cell (`coremanaged.Cell`).
-8. **Known calls.** A closure called where it is made (`let`) is its body in place, its parameters its arguments. A tail call of
+8. **Known calls.** A closure called where it is made (`let`) is its body in place, its parameters its arguments; one whose one
+   call stands in another closure, a thunk or a wind's procedure is a closure as any other (until leftovers-1222 the unit was
+   refused: "code in place, used by a closure"; `managed-nested.core`). A tail call of
    the function by itself is a jump to its start: known from the unit when the callee is a letrec's cell written once with the
    closure, tested when the program runs when the callee is a global. The first needs no test because the cell read there is the one
    of this very closure: a letrec's cells are made anew each time its scope is entered and written before they are read, so
