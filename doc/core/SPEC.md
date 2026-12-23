@@ -17194,7 +17194,9 @@ a fault's signature being its route and its reason with the numbers taken out.
   gave no rows. The forms are now printed only when a unit compiled; with none, the driver is built with the evaluator alone.
   Its row is managed-wasm-refused.wast in managed-wasm's sample, its mutant the print made unconditional. The class (a route
   with fewer rows) is closed by the two counts above, and managed-wasm's run counts the evaluator's rows that the compiled
-  driver does not give.
+  driver does not give. The row's first text, a try_table, compiles since wasm-managed-exc-1223, and the control then held
+  nothing (1 unit compiled, every row the evaluator's); it is now a legacy try, refused by name, and the control fails when a
+  unit of its list compiles (failing first on the try_table).
 - **v128 constants** (managed; §32.50). Not a wrong answer but every SIMD unit refused: managedc now compiles a v128 constant
   as its two words.
 - **The harness's own** (cured). The judge read the managed rows from the shared .tmp/core-mcwasm/run after the other routes;
@@ -17206,18 +17208,25 @@ a fault's signature being its route and its reason with the numbers taken out.
   messages' rows missing. Flat's native side refuses the rows of a gc module by name (12 rows, class gc), and a refused trap
   gives no message. A message's row is no longer expected of a command the route refused. The judge's control: a trap's
   command refused `gc` on flat, without its message's row, must be no fault.
+- **Fault 2** (managed; §32.50, "The operands' order"; cured). gc 50..649 gave other messages than wai's after a
+  call_indirect (the scripts of gc 300 to 499: "undefined element 5", where wai trapped on an earlier operand's null i31 or
+  struct) and after a select (gc 550..599 and 750..799: the condition's trap, an i31's null or an array's bounds, before a
+  value's null struct). The Go form looked a later operand up, or tested it, before an earlier one left in place. The audit
+  found four such forms (call_indirect and call_ref with their tail calls, select, array.new); one rule in take-args, the
+  target's `:in-order?`, binds their operands first. Its rows, managed-wasm-order.wast in managed-wasm.txt, catch it in
+  seconds, and two mutants hold the rule, so no seed is kept for it.
 
 **The kept check**, as mlir-diff's (§35.14): the fewest seeds that catch each fault found and one planted fault per route,
-each route's seed and plant in its own step's lists, so nothing runs twice. No fault the families found was a route's wrong
-answer on a module, so no seed is kept for one; fault 1 and the harness's race are held by managed-wasm's sample and by the
-judge's controls.
+each route's seed and plant in its own step's lists, so nothing runs twice. One fault the families found was a route's wrong
+answer on a module, fault 2 (managed's), and its rows reduced from the seeds hold it in managed-wasm's sample; fault 1 and the
+harness's race are held by managed-wasm's sample and by the judge's controls.
 - **core-wasm's step**, after `bin/core-kernel wasm`: `bin/core-kernel wasm-diff --kept`, at most 30 s (6 s on arm64, 2026-12-23).
   - test/core/kernel/wasm-diff-kept.wast and wasm-flat-diff.wast must be the generator's text of the seeds of
     wasm-diff-kept.txt (mem 2) and wasm-flat-diff.txt (around 10) (kept-check: the pinned scripts, their assertions made
     probes again, line by line). A pinned script that is not the generator's text fails.
   - wasm-diff-kept.wast (mem 2: a trap and its message, results not zero), and wasm-diff-rows.wast after it (each fault
-    reduced to a row; none of the generator's faults was a route's wrong answer, so there is none yet), must pass on wai and
-    the evaluator.
+    reduced to a row; none of the generator's faults was wai's or the evaluator's, so there is none yet), must pass on wai
+    and the evaluator.
   - The judge's own controls run over that run's rows, the managed and the flat route's rows wai's own. Each of five edits
     must be a fault: a flat row refused `threw`, flat's status 1 with its rows refused `gc`, managed's status 1, a managed
     message's row taken out, and wai's run and every route cut after the script's second command (W3; cut after the tenth,
@@ -17232,10 +17241,12 @@ judge's controls.
   Without around 10 the native plant fails no row (mem 2 in its place: "the planted fault (keep-reads) fails no native row").
   The step's added time, measured once on arm64 (2026-12-23; the whole step 1129 s): the fixture's unit 10 s of lowering
   among three jobs, keep-reads' unit and judge 3 s more, `native:keep-reads` 25 s.
-- **managed**: managed-wasm's sample, with its `wasm-k32` control, is in no step at this tip; when a step runs it, the kept
-  seeds for the compiled units join managed-wasm.txt. They must end under every control of that list. Under `wasm-k32` (every
-  i32 constant one more) around 10 does not end: a counted loop whose counter starts at 2 counts 3, 1, -1, ... (stopped by hand
-  past 135 s). mem 2 ends in 6 s, its three `state` rows failed (the checksum's step and bound moved: out of bounds).
+- **managed**: managed-wasm's sample is core-wasm's since wasm-managed-exc-1223 (`managed-compile wasm sample`, before
+  `wasm-diff --kept`; until then it was in no step). The kept seed for the compiled units, wasm-diff-kept.wast (mem 2), is in
+  managed-wasm.txt, every row the evaluator's, and the sample's control `wasm-k32` over it must give other verdicts: 3 in 5 s
+  (its three `state` rows, the checksum's step and bound moved: out of bounds). around 10 is not kept there: under `wasm-k32`
+  (every i32 constant one more) it does not end, a counted loop whose counter starts at 2 counting 3, 1, -1, ... (stopped by
+  hand past 135 s). Fault 2's rows, managed-wasm-order.wast, are in the same list, with their two mutants (§32.50).
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
@@ -25643,6 +25654,41 @@ there is not a compiled one: under the mutant the rows that read only an initial
 rows, 9 failed by the mutant). Run there, it gives 10 rows, 0 other than the evaluator's, and under the mutant 6 others
 (2026-12-23 08:26 UTC). simd_const.wast now compiles all of its 312 units, 250 of which were refused; built and run, they give
 889 rows, 0 other than the evaluator's.
+
+**The operands' order** (wasm-diff-1223's fault 2, §22.21). Go evaluates the calls of one expression in the order of its
+text, and orders nothing else beside them: not an index, a nil check or a variable's read. managedc's take-args leaves a call
+operand in place when the pending values are taken in the unit's order, and binds a read that a later call could change; that
+holds for a form whose text puts its operands in their order. Four of the target's forms did not:
+- a call through a table or a reference (`cw.Call(..., cw.Indirect(..., i), args...)`, `cw.RefFn`, and `cw.Tail` for the
+  tail calls) looks the callee, the last operand, up before the arguments;
+- `cw.Sel(cw.Truth(c), a, b)` tests the condition, the last operand, first;
+- `.ArrayNew(m, t, cw.Idx(n), v)` takes the length before the value.
+
+An earlier operand left in place that traps then trapped after the later one, or after the lookup: "undefined element 5"
+where wai said "null i31 reference". The cure is one rule. A target's `:in-order?` says whether its form of an operation keeps
+the operands' order; when it does not, take-args binds every operand that is a call or a read, in their order, whenever one
+of them is a call, as it binds a control point's. Wasm's `in-order?` says no for the four; no other target names one.
+
+The audit of the target's other forms found them in order: br_if, br_table and br_on_* (branch binds every operand first), an
+if with parameters (structured binds what is pending), table.get and table.set, struct.get and set, array.get, set and
+new_fixed, the loads, the evaluator's steps (`Op.Run` takes its operands in order: the stores, memory.fill, copy and init,
+the atomics, table.grow, fill and copy), direct calls and return. The other targets' emitters, read for the same class:
+Scheme's `.ApplyN m f args` checks its callee inside the call, after the arguments; Python's and JS's steps take their
+operands as the frame's named slots; Haskell's machine operations bind every operand, and its operators are pure; OCaml's own
+forms keep their operands' order.
+- **The rows:** test/core/kernel/managed-wasm-order.wast, in the sample's list, 19 functions whose first operand traps: the
+  reduction (call_indirect after an i31's, a struct's and a division's trap), return_call_indirect, call_ref,
+  return_call_ref, select (its first or its second value trapping, a failed cast, and gc 750..799's condition out of bounds),
+  array.new, and the forms in order (an if with a parameter, br_if, br_table, table.set, struct.set, array.set,
+  array.new_fixed, a store). Before the cure, at the merge of wasm-managed-exc-1223, 10 of its rows were other than the
+  evaluator's: all but the division's, which is the evaluator's step there. On wasm-gc-1223's tip, before the bounds row was
+  added, 10 of 18 were, the division's among them. After the cure, 0 (2026-12-23 10:20 UTC).
+- **The mutants:** `wasm-order-call` (a call through a table or a reference taken as in order) gives 5 other verdicts, and
+  `wasm-order-sel` (select) 4. Each is a control of `managed-wasm sample`. array.new's row has no mutant of its own: the
+  rule is the same one.
+- **The measure:** bt.wast's unit is the same Go forms before and after (it has no call through a table, no select and no
+  array.new), but for the key in its first comment. Best of 5 interleaved rounds (2026-12-23, load about 11): 0.615 s
+  before and 0.618 s after.
 
 **A return inside a block.** managedc's `next-k` takes a `core.return` that follows a result as its block's yield. That is
 true of the five other crops, whose returns end a function, but not of Wasm's. The target reads a function's `core.return`s
