@@ -4947,6 +4947,14 @@ does not hold (`ops-function-impls-` and `{impl#0}-call`, `{impl#1}-call_mut`, `
 program with one is refused. **Decision RT-4 (not ruled):** (a) as built, the keys added with the next export; (b) an export for them
 now. Recommended: (a), for c2r prints no such call.
 
+#### 15.6.10 A static's initializer that calls the program's own const fn (rust-pack-2-1223)
+
+In a run without a record a static with a value of its own is evaluated by eval-promoted (K2, G2), which called core's const fns by their exported
+bodies and refused the program's own ("no value for static"): c2r_rt::chars, a string literal lent as `&[i8]` (§15.7.2), stopped c2r-refs.c and
+c2r-refs-str.c. Such a call is now evaluated by the built body at its arguments (`*local-const-call*`: a const fn's alone, eight calls deep), and an
+element of an array is read through a reference to it (`s[i]`). Its loops, stores and checks were there. What it cannot evaluate, a panic too, is refused as before.
+Probe s23 (test/core/k2/probes): a generic over a byte string by a loop, one of integers, one that calls another; refused before, status 0 now, as rustc's.
+
 ### 15.7 What c2r shares with CR4b, and the move
 
 Both raisers read the same unit and decide the same facts. What is target-neutral:
