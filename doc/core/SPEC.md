@@ -25234,10 +25234,11 @@ effects, polymorphic variants, 63-bit ints; Python's generators, big ints, `fina
 
 **The judge.** A program is equal when all its lines are the reference's and it ends. A refusal is only one the product makes by name (`refused: managedc: ...`, an evaluator's own line) and is counted; so is a function left to the crop's
 interpreter (`left`), whose program is judged all the same. Everything else fails the run: a difference, a tool that failed, a road that did not run, a status that is not 0, a line that belongs to no program, a program without a verdict on some road, a road that
-judged none. Each road's count of judged programs is printed. `managed-diff judge-test` holds the judge to ten sets of outputs written by hand, two that must pass and eight that must fail. It was written after the judge had taken a compiler's failure for a refusal, and
+judged none, and a road on which none of the program's own functions ran: then the crop's interpreter is judged against itself, and all is equal. What ran is the evaluator's and the compiled program's own log; JavaScript's compiled program has none, and there it is
+the functions emitted less those jsi counts on its machine. Each road's count of judged programs is printed. `managed-diff judge-test` holds the judge to ten sets of outputs written by hand, two that must pass and eight that must fail. It was written after the judge had taken a compiler's failure for a refusal, and
 had never reported a difference in Scheme's `(N caught)` lines.
 
-**The committed set.** `test/core/diff/managed/L.EXT` (ten programs that between them have every construct of the generator, chosen from seeds 1 to 300, and after them, numbered from 9001, the reductions of the faults found), `L.out` the output, `mutants.txt` the compiler's mutants each set must find.
+**The committed set.** `test/core/diff/managed/L.EXT` (six or seven programs that between them have every construct of the generator, chosen from seeds 1 to 500, and after them, numbered from 9001, the reductions of the faults found), `L.out` the output, `mutants.txt` the compiler's mutants each set must find.
 `bin/core-kernel managed-diff check [L...]` runs them over every road, with the mutants when asked (`check --mutants`), and fails on a refusal or a function left to an interpreter; it needs no python3.
 
 **Found.**
@@ -25246,6 +25247,7 @@ had never reported a difference in Scheme's `(N caught)` lines.
 |---|---|---|---|
 | a `dynamic-wind`'s after (or before) that a continuation runs had the handlers of the place it goes to, so what it raised passed the `guard` around the wind | si, the evaluator, compiled: one machine (`go/arbace/scm`) | Scheme, seed 179 | a wind keeps the handlers of its call (R7RS 6.10); a composable resume puts them on the resumer's with the rest |
 | `except E as e: continue` in a `try` with a `finally`: CPython leaves the cleanup of `e` in the code with no way to it, and the lowering gave that code a depth too small, so the function was refused (`handler-stack`) | the evaluator | Python, 26 of the 440 programs 61 to 500 | such code gets the least depth at which nothing falls below its handler's row, if there is one (`arbace.kernel.python`'s `analyse`) |
+| a program lowered by `arbace.repr.haskell.tostg`: its first line has a comma that the oracle's dumper does not write, `haskell-run` and `managed-haskell` read no module's name from it, and all its own closures stayed on hsi's interpreter with nothing said | the evaluator, compiled | reading why one closure of Haskell's was left | both forms are read, and a line with no name is refused |
 
 The first is program 9001 of `scheme.sps` and, for the resume, `test/core/kernel/managed-wind-rebase.core` (`managed-sample`); the second is program 9001 of `python.py`.
 
