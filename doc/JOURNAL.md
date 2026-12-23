@@ -1901,3 +1901,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Cured, Haskell's run of a program lowered here:** the module's name came out empty, and all its own closures stayed on the interpreter without a word.
 - **Equal on all three roads:** Scheme, JavaScript and Haskell 200 programs each, OCaml and Python 500. Part of the last two was judged before the judge saw every line; it is taken again. JavaScript has no reference outside, so a fault common to its three roads would not show.
 - **The committed programs** (one file a language) take about 200 s together on the loaded host; their two steps of the gate come in the next branch, measured. Decisions built as recommended, not ruled: SPEC §32.60, MD-1 to MD-3.
+
+## 2026-12-23 10:42 UTC: Random C programs compiled for arm64, lowered to the core, against the processor (arm64-diff-1223)
+
+- **832 executables** (gcc's test programs' kind, from clang at four levels), each lowered and run on the evaluator beside the same file on the arm64 processor: 791 equal, 38 refused by name (vector rows not written), 3 the generator's own undefined shifts. No silent wrong value was found; what was found were programs that stopped.
+- **A compiler's switch, wherever its table's address is made:** clang hoists the `adr` out of a loop or loads the table after a call. The addresses that registers hold are now followed over the function's paths; an address counts as known only where every path agrees. A place too many costs a comparison, never a wrong jump.
+- **New vector rows:** the logical, shift, multiply and widening forms the programs met, each with its controls. MUL's and the shifts' rows are held by their own states, since no whole program of the set passes by them alone.
+- **The kept check:** four programs with a control each, 6 s.
+- **Two readers** made 14 programs of their own. What they found, cured: a case also reached by falling through; a place reached from another function (gcc's cold parts); a pair load that overwrites the table's register. Two rows now hold on arm64 what crs23-diff-1223 cured on amd64, a jump into another function that reads an undefined register.
+- **Owed for the final proofs:** `asm-flat-arm64`, `asm-flat-amd64` and `asm-flat-sample` whole, the meaning run of arm64.
