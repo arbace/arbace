@@ -3481,7 +3481,8 @@
 ;; element past an array's bound), :desig (the initializer holds a designator), :ulast (each union's last member), :top
 ;; (an atom: the outermost array's highest index plus one), :flex (an atom, when asked for: the bytes the initializer gives the
 ;; flexible array member, after-tag 264), :const (whether a value is constant, asked of a range's braced list; without it none is
-;; saved), :untold-whole (a value of unknown type for an aggregate taken
+;; saved), :static (the object has static storage: its initializer's values are constants, none saved, and a compound literal's
+;; members stay when a part of it is written after it), :untold-whole (a value of unknown type for an aggregate taken
 ;; whole: the count's, high rather than low).
 
 (def ^:dynamic *iw* nil)
@@ -3548,7 +3549,7 @@
   "*iw-range* for the range lo to hi given the value v: an outer path's own when v is its value (`[0 ... 1][0 ... 1] = v`)."
   [lo hi v]
   (cond (and *iw-range* (identical? v (first *iw-range*))) *iw-range*
-        (< (long lo) (long hi)) [v (Object.) (delay (boolean (and (iw-init? v) (:const *iw*) (not ((:const *iw*) v)))))]
+        (< (long lo) (long hi)) [v (Object.) (delay (boolean (and (iw-init? v) (not (:static *iw*)) (:const *iw*) (not ((:const *iw*) v)))))]
         :else nil))
 
 (defn- iw-mark
@@ -3593,7 +3594,10 @@
           (let [e (nth v i)
                 [a b] (span e)
                 id (when-let [w (:whole (meta e))] [w (:range (meta e))])
-                w (or (first id) (when (= :copy (first e)) [(second e) (iw-size (nth e 2))]))
+                ;; (a compound literal in a static object's initializer is its list to gcc, whose other members stay)
+                w (or (first id) (when (and (= :copy (first e))
+                                            (not (and (:static *iw*) (let [x (nth e 3)] (and (seq? x) (= 'compound-lit (first x)))))))
+                                   [(second e) (iw-size (nth e 2))]))
                 [wa wb] (when w (bits (first w) (second w)))]
             (cond
               (covered? a b) (recur (dec i) kept out)
@@ -3752,14 +3756,18 @@
     (cond
       (empty? ds) (iw-fill t off [v] true)
       (keyword? d) (let [subs (iw-subs t)
-                         direct (first (filter #(= (first %) d) subs))
-                         anon (when-not direct (first (filter #(and (= (first %) (keyword "")) (some (fn [x] (= (first x) d)) (iw-anon-members (second %)))) subs)))
-                         [_ st moff mm] (or direct anon ((:refuse *iw*) "no member " d))]
-                     (if anon
-                       (iw-designated st (+ off (long moff)) ds v)
-                       (if (and (:bits mm) (= 1 (count ds)))
-                         [(iw-mark [[:bits off st v mm]] v st off)]
-                         (iw-designated st (+ off (long moff)) (rest ds) v))))
+                         at (fn [f] (first (keep-indexed (fn [j s] (when (f s) j)) subs)))
+                         direct (at #(= (first %) d))
+                         anon (when-not direct (at #(and (= (first %) (keyword "")) (some (fn [x] (= (first x) d)) (iw-anon-members (second %))))))
+                         j (or direct anon ((:refuse *iw*) "no member " d))
+                         [_ st moff mm] (nth subs j)
+                         ;; a union's other member zeroes it first, in each of the range's elements as in the last (iw-list)
+                         uz (if (= :union (:k t)) (iw-union-member t off j) [])
+                         [evs] (cond
+                                 anon (iw-designated st (+ off (long moff)) ds v)
+                                 (and (:bits mm) (= 1 (count ds))) [(iw-mark [[:bits off st v mm]] v st off)]
+                                 :else (iw-designated st (+ off (long moff)) (rest ds) v))]
+                     [(into uz evs)])
       :else (let [es (iw-size (:of t))
                   [lo hi] (iw-range d)]
               [(vec (mapcat (fn [j] (first (iw-designated (:of t) (+ off (* j es)) (rest ds) v))) (range lo (inc hi))))]))))

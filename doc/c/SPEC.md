@@ -909,7 +909,8 @@ locals and compound literals (test/c/run/init-override.c, init-range-once.c):
 - **A value given whole that is no braced list goes whole when a later designator writes a part of it**, the rest of its subobject zero:
   `{.q = g (), .q.x = 5}` calls no g and gives q.y 0; an object's value and a compound literal's alike. (`find_init_member` gives
   `push_init_level` an earlier value only when it is a CONSTRUCTOR; a string's characters are made one, so `{.s = "hello", .s[1] = 'u'}`
-  is "hullo".) By C's text q.y would be g's; the alternative, keeping the value and its call, is Q826-D2 (a)'s for a braced list, and gcc's
+  is "hullo"; so is a compound literal in a static object's initializer, whose other members stay: `static struct h c = {.q =
+  (struct q){1, 2}, .q.x = 5}` gives q.y 2, an automatic one 0.) By C's text q.y would be g's; the alternative, keeping the value and its call, is Q826-D2 (a)'s for a braced list, and gcc's
   there alone.
 - **A range's value is one value**, evaluated at the first element that still takes it and copied (`c_save_expr`); evaluated not at all
   when none does. A braced list that is not constant is saved whole too, so a part of an element written later overrides the
