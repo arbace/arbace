@@ -122,7 +122,7 @@
 #                                  of the runtime (go/arbace/py), each module on its loop with its GOCOVERDIR (run: the main
 #                                  host's night); blocks: tools/covsubset's block sets per module; subset: the modules of every
 #                                  covered block, one per class, the controls (bin/cover subset); --write: corpora.edn's :subset
-#   bin/pyi runtime print|read|read-pytls|vet|check|programs|tables|gen-tables
+#   bin/pyi runtime print|read|read-pytls|vet|check|programs|tables|gen-tables|from-source
 #                                  PY5b0, the runtime's sources (doc/python/PYI-SPEC.md §8): go/arbace/py's Go forms (mode :full,
 #                                  lossless) printed as a Go module into .tmp/repr-python/pyi/runtime (print), edited there,
 #                                  read back into go/arbace/py (read; go/arbace/libm, go/arbace/expat and go/arbace/pyexpat,
@@ -137,7 +137,8 @@
 #                                  also the Unicode tables and the CJK codecs' (tools/pyi/unicodedata_table.py and
 #                                  cjkcodecs_table.py --check on the printed files) where the oracle runs live; queue 213: the
 #                                  oracle's runs and sessions from test/python/records/outcomes/{smoke,repl}/ in records mode,
-#                                  PYI_SMOKE_ONLY=REGEX a sample of them; queue 235: a failure prints each side's status (124 a
+#                                  PYI_SMOKE_ONLY=REGEX a sample of them; from-source: _bz2's glue loaded from the
+#                                  checkout as a program on the interpreted runtime loads it; queue 235: a failure prints each side's status (124 a
 #                                  timeout) and stderr's last line after the diff's first lines, and the negative controls of
 #                                  test/python/controls-runtime.edn (a program's and a session's run against another's outcome;
 #                                  their subjects run with every sample; PYI_RUNTIME_CONTROLS another file) end each family;
@@ -2327,8 +2328,31 @@ cmd_runtime() {
       done
       return $rc ;;
     gen-tables) shift; runtime_gen_tables "$@" ;;
-    *) die "usage: bin/pyi runtime print|read|read-pytls|vet|check|programs|tables|gen-tables" ;;
+    from-source) runtime_glue_from_source ;;
+    *) die "usage: bin/pyi runtime print|read|read-pytls|vet|check|programs|tables|gen-tables|from-source" ;;
   esac
+}
+
+# runtime_glue_from_source (runtime from-source; leftovers-1222 row 42): _bz2's glue, go/arbace/pybz2, loaded as a program on the
+# checkout's runtime loads it at `import _bz2` (arbace.python.run's package loader under ARBACE_GOI_FROM_SOURCE): goi takes it and all it
+# imports from their forms (corebound, coreflat; ci, crt and clib too where the executable's are not the checkout's), and the package
+# loaded is the checkout's, not the executable's compiled one, whose module an interpreted py never sees. go/arbace/py itself stays the
+# executable's (interpreted, a start takes minutes). Its control: a plain require, which makes the compiled package, is found.
+runtime_glue_from_source() {
+  local exe set t=$WORK/runtime-from-source v st rc=0; mkdir -p "$t"
+  exe=$(arbace_exe) || return 1
+  [ "$(exe_lists "$exe" arbace/pybz2)" = true ] || die "runtime from-source: $exe lists no arbace/pybz2: nothing compiled to be told from the checkout's"
+  set=$(runtime_c_from_source "$exe"); v=$(runtime_clib_from_source "$exe" "$set" ""); set=${set:+$set,}${v:+$v,}arbace/pybz2,arbace/corebound,arbace/coreflat
+  for v in "@#'arbace.python.run/require-package!" require; do
+    st=0; ARBACE_GOI_FROM_SOURCE=$set ARBACE_PATH=$root GOMEMLIMIT=${GOMEMLIMIT:-2GiB} "$exe" -e "(require 'arbace.python.run 'arbace.go.repl)" -e "($v 'go.arbace.pybz2)" \
+      -e "(println \"pybz2:\" (if (contains? @@(resolve 'arbace.go.repl/packages) \"arbace/pybz2\") \"the checkout's\" \"the executable's\"))" > "$t/log" 2>&1 || st=$?
+    case $v:$st:$(grep '^pybz2: ' "$t/log") in
+      @*":0:pybz2: the checkout's") echo "runtime from-source: _bz2's glue is the checkout's, interpreted (${set//,/ })" ;;
+      "require:0:pybz2: the executable's") echo "control runtime from-source: a plain require makes the executable's, found" ;;
+      *) echo "FAIL runtime from-source, by $v: status $st, $(grep '^pybz2: ' "$t/log" || grep -A3 -m1 -iE 'error|exception' "$t/log" | tr '\n' ' ')"; rc=1 ;;
+    esac
+  done
+  return $rc
 }
 
 # runtime_programs (runtime check's and runtime programs'): the programs of test/python/pyi run by bin/pyi run against the

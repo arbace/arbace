@@ -848,7 +848,9 @@ carry the notice where they port code):
     `rustc_expand/src/{expand,config}.rs` and `mbe/`, `rustc_builtin_macros/src/` and `deriving/`,
     `rustc_parse_format/src/lib.rs`, `rustc_resolve/src/{build_reduced_graph,imports,ident,late}.rs`,
     `rustc_middle/src/metadata.rs`, `rustc_metadata/src/creader.rs`; judges `expand_check.ae`, `resolve_check.ae`, samples
-    `test/rust/front/expand1.rs`, `resolve1.rs`.
+    `test/rust/front/expand1.rs`, `resolve1.rs`. The names given twice in `resolve.ae` (rust-dup-1222):
+    `rustc_resolve/src/diagnostics/impls.rs` too, `rustc_hir_analysis/src/collect.rs`,
+    `rustc_hir_analysis/src/coherence/inherent_impls_overlap.rs`; judge `dup_check.ae`, samples `test/rust/front/dup/`.
   - `arbace/rust/front/pp.ae`, `lower.ae`, `hir_pretty.ae`: `rustc_ast_pretty/src/` (`pp.rs`, `pp/ring.rs`, `pprust/state.rs`),
     `rustc_ast_lowering/src/`, `rustc_hir_pretty/src/lib.rs`, `rustc_hir/src/hir.rs`, `rustc_ast/src/util/literal.rs`,
     `rustc_macros/src/print_attribute.rs`; judge `hir_check.ae`, sample `test/rust/front/lower1.rs`.
