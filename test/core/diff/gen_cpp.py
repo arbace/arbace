@@ -262,7 +262,8 @@ class Gen:
         early = "t(%d, %s); " % (id16 + 9, vname) if self.pc(30) else ""
         self.p("%s%s(int a)%s { %s%st(%d, %s); }" % ("explicit " if c.expl else "", n, inits(bybase, bymem, "w(a * 3 + %d)" % self.ri(0, 50)), early, bomb, id16, vname))
         if c.defctor == "deleg":
-            self.p("%s() : %s(%d) { t(%d, %s); }" % (n, n, self.ri(1, 60), id16 + 1, vname))
+            # (its own fuse too: the object is whole once the constructor it names has returned, [except.ctor]/4)
+            self.p("%s() : %s(%d) { t(%d, %s); %s}" % (n, n, self.ri(1, 60), id16 + 1, vname, bomb))
         elif c.defctor == "own":
             self.p("%s()%s { t(%d, %s); %s}" % (n, inits(lambda b, i: str(self.ri(0, 60)), lambda m, k, a: "{}" if k is None else None, "%d" % self.ri(1, 70)), id16 + 1, vname, bomb))
         else:
