@@ -34829,21 +34829,46 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   `cpp-diff-kept.ll` is recorded (`--record`) and carries the digest of the forms it was printed from, which must be the sample's in
   `forms.sha256`: a change of the front end that `bin/cppi codegen-gen` sees makes the module stale by name.
 - **What the front end owes C++**, stated once since each was wrong somewhere, and silently: a requirement whose expression is
-  ill-formed is false, so every rule that only refuses is there a rule of values (`requirements.cpp`); a conversion is ranked with
+  ill-formed is false, so every rule that only refuses is there a rule of values (`requirements.cpp`, and by the standard's tables
+  `pointer-requirements.cpp` and `pointer-conversions.cpp`, four hundred expressions); two pointers meet in their composite type, a
+  base's address adjusted whichever comes first, and a reinterpret_cast moves none (`pointer-composite.cpp`); a conversion is ranked with
   what follows the function that makes it, and a reference bound to its result by [over.ics.rank]/3 too (`conversion-ranks.cpp`); the
   members built before a constructor throws are destroyed, a delegating constructor's object whole (`partial-objects.cpp`); a
   template's deduced arguments, a lambda's copies and a binding's type keep their qualifiers (`deduced-arguments.cpp`,
-  `lambda-copies.cpp`, `bindings-unions.cpp`).
+  `lambda-copies.cpp`, `bindings-unions.cpp`); of two qualification conversions the one that adds fewer qualifiers wins, at whatever level
+  of a pointer, an array's elements or a member's type (`pointer-ranking.cpp`); `c ? k : ck` of an int and a const int is an lvalue,
+  `c ? e : 300` of an unscoped enumeration an int, two xvalues are an xvalue and an lvalue beside one a prvalue, two functions an lvalue,
+  and an operand that throws gives no value (`conditional-operator.cpp`); a member named through a class is sought in that class's own
+  subobject, `m.A2::v` of a base held twice (`naming-class.cpp`); a lambda's pointer to function hands its by-value parameters on, no
+  second copy (`lambda-pointers.cpp`); an expression of
+  type `std::nullptr_t` is evaluated before it is a null pointer (`null-pointer-values.cpp`); an ill-formed operand of `decltype` takes a
+  partial specialization out, `std::void_t`'s among them (`void-t.cpp`); the built-in `<=>` refuses what narrows (`three-way-builtin.cpp`).
 
 Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a static
 constexpr object of a class read as a constant; a goto out of a scope with destructors; template parameters of class type and `auto`
-ones; init-capture packs; a class object converted to a pointer in `s[1]`; a partial specialization `U<T[N]>` of an array of unknown
+ones; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
-`std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1).
+`std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
+an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.
 
-**One limit is silent.** A requirement about the built-in operators of pointers is satisfied where it must not be: assignment, `-`, `<`
-and `==` of pointers to unrelated types, arithmetic on `void *`, `.*` and `->*` of any operands, and casts between pointers and
-arithmetic types. `requires { p = q; }` answers true, and `if constexpr` takes the wrong branch.
+**Some limits are silent**, in a requirement, a `decltype` of a substitution and the traits; outside them the program is refused, or it is
+ill-formed and no compiler takes it. `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With
+`int (*p)(int); int (*q)(int) noexcept;` the requirement `requires { q = p; }` answers true, `std::is_same` of the two pointers' types too,
+and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: what a private base forbids
+(`A *a = p`, `p.x`, `std::is_convertible_v<P *, A *>`), and a private member named, `decltype(std::declval<Y &>().x)` or `&Y::x`; a member function's `&` or `&&` against the object's category; `&A::b` of a
+bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `(D &)1`, and `A(m)` of an ambiguous base; `+` of a lambda
+that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
+`int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`; a string
+literal for a `char *`, GNU's extension, which outside a requirement is refused by name; a pointer to an
+array converted to one of volatile elements (`f(volatile int (*)[3])` of `&a`: refused, and beside `f(...)` the wrong one is chosen); `new auto(x)`, likewise refused outside; and
+`decltype((f))` of a function f is a pointer's type, not a reference's.
+
+**Two rules rank pointers' conversions.** The code generator orders them by the types they reach (`:qt` in `better-ics?`: any level, references
+and pointers to members too); the checker keeps the narrower rule its records were made with (`:qto`: a conversion by value alone). Of
+thirteen calls that g++ and clang++ resolve alike, the checker still gets five wrong and the generator none: a member's pointer converted to the nearer
+of two derived classes, two references to pointers that differ in qualifiers (both of `f(int *&&)` beside `f(const int *&&)` and of `const int
+*const *const &` beside `int *const *const &`), refused as ambiguous; a pointer to a const array taken by `void *`; and a pointer to volatile
+taken by `int *`, then refused. One rule for both is a later branch's, with the checker's records renewed.
 
 Decisions, built as recommended, not ruled: **CPD-1** a front end's refusal is counted by program, so that a file's bundle hides no
 other; **CPD-2** the validity rules of a requirement are the checker's, made the generator's inside a requirement alone, and
