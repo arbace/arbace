@@ -636,8 +636,10 @@ name, or in the specifiers and after the name) ci takes the last as attrs-of lis
 `destructor` or `section` in parentheses that hold a function's parameter list too (`int (__attribute__((alias("g"))) f(void));`,
 gcc gives f the alias), "the attribute alias in the parentheses around a function's declarator" (test/c/judge/refused-277/).
 An attribute of the declaration after a `*` next to the name (`extern int *__attribute__((alias("x"))) p;`) is the declaration's
-since 870's review F1. **Kept and printed, but ignored by ci without a word:** `aligned` and `vector_size` on a bare type name;
-`aligned` on a nameless bit-field (gcc moves the next member past it). ci also accepts two programs gcc refuses: an array element
+since 870's review F1. **Without a name** (c-silent-2-1223; read, printed and dropped before): `aligned` and `vector_size` on a type name
+are the whole type's, a pointer's and an array's too, the last of several `aligned` counting, a lower one than the type's own as well;
+`aligned` on a nameless bit-field moves it and what follows it, the structure's alignment left, and on any bit-field a lower
+alignment than its type's is the field's (test/c/run/aligned-names.c). ci also accepts two programs gcc refuses: an array element
 aligned past its size, and `mode` on an array outside parentheses.
 
 **Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi`, and `preserve_none`, which gcc 15.2 does not know and ignores (ci is the stricter there), are refused by name
@@ -2121,7 +2123,8 @@ of a call) is a form there:
   next, so `_Pragma("pop_macro(\"X\")") int x = X;` read the old X in silence): it is executed where the text or a replacement list has
   it, and in a macro's argument after the argument is expanded, as gcc's (test/c/judge/pragma-operator/inline.c). One among the arguments of an invocation that gave tokens is that invocation's text's alone (it was
   printed twice). One the forms hold no place for (its macro gives a declaration's or a statement's tokens too, all of which stand
-  at the invocation; one inside a declaration or an expression) leaves no form, as before, but a `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
+  at the invocation; one inside a declaration or an expression) leaves no form, as before, but a `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked;
+  so are `weak`, `redefine_extname` and `scalar_storage_order` big-endian, which the checker refuses where it sees them (c-silent-2-1223). A header's
   `_Pragma` is its unit's, by the token stream (CS299 (a)), as its `#pragma` lines. test/c/judge/pragma-operator/.
 - A statement-level `c/pragma` (a main-file `#pragma` inside a body, placed by its offset) changes the checker's state from there
   on, as gcc's pragmas, which are tokens, do (CS290 (a)): `#pragma pack` inside a function lays out the records after it. In ci's
@@ -2666,10 +2669,15 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   mapping the host's own answer (madvise-dontneed-run); the other advices change no byte. `setrlimit` and `prlimit64` keep a
   limit that binds nothing a crt program does and `RLIMIT_NOFILE`, which binds the descriptors, and `getrlimit` shows them
   (rlimit-set-run). A handler's `si_pid` and `si_uid` are the program's own for `kill`, `tkill` and a `SIGPIPE`
-  (handler-pid-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
+  (handler-pid-run); the four ids are the host's, as whom the files are opened (ids-files-run; they were 0 whoever ran it).
+  `CLOCK_TAI` and `CLOCK_REALTIME_ALARM` are the host's clocks, 10 is none, and a clock that has no sleep says `EOPNOTSUPP`
+  (clocks-kinds-run). `open` gives the host `O_SYNC`, `O_DSYNC`, `O_DIRECT` and `O_NOATIME`, `F_SETFL` `O_APPEND`, `O_DIRECT`
+  and `O_NOATIME`, and a new file's mode its set-id and sticky bits, less the program's umask alone (open-given-run; `F_GETFL`
+  showed the flags and the file had none). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
   closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
   (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_STACK`,
-  `RLIMIT_AS`), `MADV_DONTNEED` of static data (its first bytes are not kept) or of a file's mapping `mremap` grew (a copy),
+  `RLIMIT_AS`), `MADV_DONTNEED` of static data (its first bytes are not kept), an `mremap` that grows a file's mapping (mremap-file-run;
+  it gave a private copy, zeros past its end),
   `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
   `prlimit64`. The limits: a child process does not get the program's resource limits; under `ci run` a terminal's size is
   asked of the standard input and error alone, the output's writer being ci's own buffer; `tcgetattr` is `ENOTTY`.
@@ -2733,7 +2741,8 @@ arithmetic (Annex F) for `float` and `double`, x87's in software for `long doubl
 The floating environment (`fesetround`, exception flags) is CS34's: round to nearest only (CS34 (a)). `fesetround` of another mode,
 and `fesetenv` of an environment with another rounding, answer -1 and change nothing, as C has a mode that cannot be set
 (7.6.4.2; c-left-3-1223: they answered 0, `fegetround` gave the new mode, and `float`, `double`, `rint`, `nearbyint` and `lrint`
-went on to nearest). `feupdateenv` is musl's, which does not look at `fesetenv`'s answer and gives 0. The software formats have all
+went on to nearest). `feupdateenv` answers as `fesetenv`
+did (arbace.c.run's patch-feupdateenv, c-silent-2-1223): musl's own does not look and gives 0. The software formats have all
 four modes in crt; a unit's own fixture turns them by musl's internal `__fesetround`, no program's name. A native executable's
 two units have the four modes, and its `fesetround` answers 0 for each (arbace.kernel.native.exe). test/c/run/fesetround-refused.c;
 gcc.dg/bitint-31.c, which does not read the answer and asks `_BitInt`'s conversions in each mode, is class `fenv`'s.
