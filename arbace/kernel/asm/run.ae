@@ -53,14 +53,43 @@
 (defn- link-arch "The linker's words for ISA; amd64's are its own, arm64's the linker's aarch64." [isa]
   (if-let [v (ns-resolve 'arbace.asm.link (symbol (get {"arm64" "aarch64"} (:arch-dir isa) (:arch-dir isa))))] @v link/*arch*))
 
-(defn- places-of "Every word of 64 bits in O's data, at its boundary: one may be the address of a place in the code that no symbol names." [o]
+(defn- words-of "Every word of 64 bits in O's data, at its boundary." [o]
   (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
         :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)]
         i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
     (.getLong b (int i))))
 
+(defn- amd64-differences
+  "The cases of O's tables of differences, as places of its CODE: from each address in data that is not written and that an instruction
+  names, the words of 32 bits, each a distance from that address, as long as they lead to instructions and up to the next address so named; of them those in the
+  function that names the table. What lies there may be no table: a place too many is one more that a jump is compared with."
+  [o {:keys [insns]}]
+  (let [data (for [s (:sections o) :when (and (= 2 (bit-and 7 (long (:flags s)))) (pos? (count (:data s))))]
+               [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
+        word (fn [^long a] (some (fn [[^long from ^long n ^java.nio.ByteBuffer b]] (when (<= from a (+ from n -4)) (long (.getInt b (int (- a from)))))) data))
+        named (reduce (fn [m [_ {:keys [to in]}]] (if (and (integer? to) (word to)) (update m to (fnil conj #{}) in) m)) (sorted-map) insns)]
+    (for [[[base in] [end _]] (partition 2 1 [[nil nil]] (seq named))
+          a (take-while #(or (nil? end) (< (long %) (long end))) (iterate #(+ 4 (long %)) base))
+          :let [w (word a) to (when w (+ (long base) (long w))) x (get insns to)]
+          :while x
+          :when (in (:in x))]
+      to)))
+
+(def ^:private differences
+  "How a compiler's switch in code for any address keeps its cases, by the instruction set's directory: (fn [O CODE]) the addresses that O's tables of
+  differences may lead to, O the linked file read, CODE flat/code-of's {:insns {ADDRESS {:insn :ops :to :next :prev :in}} ...}. Each is a place
+  that a jump through a register is compared with, so one too many is harmless and one that is not found traps."
+  {"amd64" amd64-differences})
+
+(defn- places-of
+  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits at its boundary, and
+  those of its `differences`."
+  [isa o code]
+  (concat (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (f o code)) (words-of o)))
+
 (defn- down "The start of the page of X." [x] (* (long page) (quot (long x) (long page))))
 (defn- up "X, or the next page's start." [x] (down (+ (long x) (dec (long page)))))
+
 (defn- segments
   "What the kernel maps of an ELF executable's BYTES, each PT_LOAD by whole pages: [{:from :to ADDRESSES :data [0-255] :write BOOLEAN}]; what follows the
   file's part is the file's own bytes to the page's end, or zeros when the segment is longer in memory."
@@ -90,7 +119,8 @@
         t (m/table table)
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
-        p (flat/program isa t u [entry] :places (places-of o) :hooks (hook crop) :kept keep)
+        code (flat/code-of isa u)
+        p (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep)
         ;; the program may take the writing of its own memory away: the lowering's functions are told of it
         guards (get (:fn p) :guards) touches (get (:fn p) :touches)
         page-up (fn [x] (list 'bin "and" "u64" (list 'bin "add" "u64" x (list 'i (dec (long page)))) (list 'i (- (long page)))))
@@ -224,11 +254,25 @@
   (let [{:keys [host uname]} (machines crop)]
     (cond (= host arch) :runs (and uname (= uname cpu)) :missing)))
 
+(defn- compressed-problem
+  "What is wrong with the link of an object whose debug section is compressed, or nil: the section is left out by its flag, SHF_COMPRESSED, set here in
+  an object of our own; without the flag its bytes, which end with no 0, are refused as strings."
+  [isa work]
+  (let [f (str work "/compressed.s")
+        _ (spit f "\t.text\n\t.globl _start\n_start:\tret\n\t.section .debug_str,\"MS\",@progbits,1\n\t.ascii \"abc\"\n")
+        o (:bytes ((requiring-resolve (symbol (str "arbace.asm." (:arch-dir isa) ".obj") "assemble-file")) f {}))
+        i (:index (first (filter #(= ".debug_str" (:name %)) (:sections (elf/read-object o)))))
+        b (.order (java.nio.ByteBuffer/wrap o) java.nio.ByteOrder/LITTLE_ENDIAN) at (int (+ (.getLong b 40) (* 64 (long i)) 8))
+        linked #(binding [link/*arch* (link-arch isa)] (link/link [[f o]])) plain (linked) _ (.putLong b at (bit-or 0x800 (.getLong b at))) r (linked)]
+    (cond (not (str/includes? (str (:error plain)) "not null terminated")) (str "without the flag: " (pr-str (dissoc plain :bytes)))
+          (nil? (:bytes r)) (str (or (:error r) (:what r)))
+          (some #(= ".debug_str" (:name %)) (:sections (elf/read-object (:bytes r)))) "the compressed section is in the executable")))
+
 (defn check
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS] ...], PROBLEM nil when it is as
   recorded. Where this processor is the instruction set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
-  (let [{:keys [crop state values sample programs controls] most :lines} (read-string (text data)) isa (asm/isa-of crop)
+  (let [{:keys [crop state values sample programs controls compressed] most :lines} (read-string (text data)) isa (asm/isa-of crop)
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
         base (fn [p] (last (str/split p #"/")))
         [state-file functions] state
@@ -253,6 +297,7 @@
                                (.setExecutable (java.io.File. exe) true)
                                [(str "this processor: " n) (judge [(run-command [exe] out) nil] out) nil]))]
     (concat
+     (when compressed [["an object with a compressed debug section" (compressed-problem isa work) nil]])
      (case (processor crop (System/getProperty "os.arch") (System/getenv "ARBACE_ASM_CPU"))
        :runs (concat (for [k [:state :values] :let [[n judge] (of k)] :when n] (itself n judge))
                      (for [[n _ want] picked :when (= want :pass)] (itself n #(held want (headers n) %1 %2))))
@@ -262,7 +307,7 @@
      (for [k (if values [:state :values] [:state]) :let [[n judge] (of k) [p recs] (judged n table nil judge)]] [n p recs])
      (for [[n _ want] picked :let [[p recs] (judged n table nil #(held want (headers n) %1 %2))]] [n p recs])
      (for [[nm {:keys [mutant] [a b] :table [c d] :unit} k words] controls
-           :let [[n judge] (or (of k) [(str k) #(held :pass (headers (str k)) %1 %2)])
+           :let [[n judge] (or (of k) [(str k) #(held (some (fn [[_ ps]] (get ps k)) programs) (headers (str k)) %1 %2)])
                  swap (fn [s a b]
                         (when-not (= 2 (count (.split (str s) (java.util.regex.Pattern/quote a) -1))) (throw (ex-info (str "control " nm ": not once in the text: " a) {})))
                         (str/replace s a b))
@@ -273,16 +318,47 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the breadth: a library's functions lowered, nothing run
 
+(def ^:private branch-relocs
+  "The relocations of a branch or a call, by the instruction set's directory: a symbol reached by one of them is code."
+  {;; R_AARCH64_TSTBR14 CONDBR19 JUMP26 CALL26
+   "arm64" #{279 280 282 283}
+   ;; R_X86_64_PLT32
+   "amd64" #{4}
+   ;; R_RISCV_BRANCH JAL CALL CALL_PLT RVC_BRANCH RVC_JUMP
+   "riscv64" #{16 17 18 19 44 45}})
+
+(def ^:private wide-relocs
+  "The relocations of a 16-byte load or store's offset, by the instruction set's directory: the symbol's stub is 16 bytes, aligned to 16."
+  {;; R_AARCH64_LDST128_ABS_LO12_NC
+   "arm64" #{299}})
+
+(defn- data-stubs
+  "Of O's symbols that it does not have, those that no branch or call reaches and some other relocation does (an address taken, a load or a
+  store): {NAME SIZE}, SIZE 16 when a 16-byte access reaches it, else 8 (CRS23 rows-arm64: a load of 8 bytes at the low 12 bits of a stub
+  that is a function's 4-byte ret is no aligned place, and the member was not linked)."
+  [isa o]
+  (let [d (:arch-dir isa) branch (get branch-relocs d #{}) wide (get wide-relocs d #{}) ys (vec (:symbols o))
+        by (group-by #(:name (get ys (long (:sym %)) {})) (filter :sym (:relocs o)))]
+    (into {} (for [y ys :let [n (:name y) rs (get by n)]
+                   :when (and (= 0 (:shndx y)) (seq n) (not= 6 (:type y)) (seq rs) (not-any? #(branch (:type %)) rs))]
+               [n (if (some #(wide (:type %)) rs) 16 8)]))))
+
 (defn- linked
-  "The object FILE linked with a stub for each symbol it does not have, read again; or a text that says why not. ISA's assembler and linker."
+  "The object FILE linked with a stub for each symbol it does not have, read again; or a text that says why not. ISA's assembler and linker.
+  A stub is a function's ret, or a datum in .data where no branch reaches the symbol and another relocation does (`data-stubs`)."
   [isa work ^String file]
   (let [o (elf/read-file file) stub (str work "/stub.s")
         wants (distinct (for [y (:symbols o) :when (and (= 0 (:shndx y)) (seq (:name y)))] [(:name y) (:type y)]))
+        data (data-stubs isa o)
         assemble (requiring-resolve (symbol (str "arbace.asm." (:arch-dir isa) ".obj") "assemble-file"))
         _ (spit stub (str "\t.text\n\t.globl _start\n_start:\tret\n"
                           (str/join (for [[n t] wants :when (not= n "_start")]
-                                      (if (= t 6)
+                                      (cond
+                                        (= t 6)
                                         (str "\t.section .tbss,\"awT\",@nobits\n\t.globl " n "\n\t.type " n ",@object\n" n ":\t.zero 8\n\t.text\n")
+                                        (data n)
+                                        (str "\t.data\n\t.p2align " (if (= 16 (data n)) 4 3) "\n\t.globl " n "\n\t.type " n ",@object\n" n ":\t.zero " (data n) "\n\t.text\n")
+                                        :else
                                         (str "\t.globl " n "\n\t.type " n ",@function\n" n ":\tret\n"))))))
         s (assemble stub {}) member (bytes-of file)
         ;; e_flags, the floats' ABI among them: the member's own
@@ -302,7 +378,7 @@
           (let [[o stubs] l u (try (asm/lower crop (asm/sections o)) (catch arbace.lang.ExceptionInfo e (.getMessage e)))]
             (if (string? u)
               [[nm "-" "no unit" "-" u]]
-              (let [code (flat/code-of isa u) places (places-of o)]
+              (let [code (flat/code-of isa u) places (places-of isa o code)]
                 (doall
                  (for [y (:symbols o) :when (and (#{2 10} (:type y)) (get (:insns code) (:value y)) (not (stubs (:name y))))]
                    (try (flat/program isa t u [(:value y)] :code code :places places :hooks (hook crop))

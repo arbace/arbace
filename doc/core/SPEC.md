@@ -29549,9 +29549,10 @@ register held in an immediate with its low four bits not 0 (`vblendvps`'s fourth
 | `asm-amd64-sum128` | the function A7 begins with; the controls on instructions, operands, successors |
 | `asm-amd64-enc` | the kinds of `:mods` and `:enc`, a prefix that a branch goes past, relocated calls and branches; the controls on them |
 | `asm-amd64-records` | one instruction of each record busybox and musl's libc use, with each `:mods` and kind of `:enc` it has there (550), and 50 of further kinds: 116 of the table's 291 kinds of record (encoding, form, opcode map) |
+| `asm-amd64-odd` | what random bytes found: `mov` of AL and EAX with an address of 32 bits under REX.W, `67` before a call and a REX, an EVEX that names a vector register there is not |
 
 Whole files of Alpine, by hand (`bin/core-kernel asm judge asm-amd64 OUT LIST`): each section lifted, checked, printed, read and lowered, and its bytes,
-relocations and symbols compared.
+relocations and symbols compared. A line `# refused CLASS N` of LIST states how many sections are refused and why; another number, or a class not stated, fails.
 
 | | sections that come back identical | instructions | bytes undecoded | |
 |---|---|---|---|---|
@@ -30323,8 +30324,8 @@ fails the two new ones. The sample: 44 rows, 0 failed.
 
 ## 46. What amd64's instructions do (CRS23 A7)
 
-`test/core/mach/amd64.edn` in §44's form: 1,051 records, the integer instructions, the vector registers' moves, logic, shuffles and packed
-integers of 32 and 64 bits, and the floating-point instructions of SSE2 that compilers write; x87's 134 are refused by name. The operands are those of
+`test/core/mach/amd64.edn` in §44's form: 1,275 records, the integer instructions, the vector registers' moves, logic, shuffles and packed
+integers, and the floating-point instructions of SSE2 that compilers write; x87's 134 are refused by name. The operands are those of
 §41.1, and `:mods` those of §41.2: a row takes exactly the modifiers it names, and an instruction with others is refused.
 
 ### 46.1 The state
@@ -30343,10 +30344,9 @@ integers of 32 and 64 bits, and the floating-point instructions of SSE2 that com
 - **Not held, so refused**: MXCSR, the rounding mode and the sticky flags of floating-point operations (`ldmxcsr`, `stmxcsr`), so that no
   program sees that they are not kept; the interrupt and trap flags (`pushf`, `popf`), x87 (§46.4), a system call; `adc`, `sbb`, `neg`, `not` and
   `bts` and its like by a register under a lock.
-- **No row yet, so refused by the record's name**: packed integers of 8 and 16 bits, `sqrtps`, `minps` and their like; `rcl`, `rcr`, `lods`, `scas` but for
-  bytes, `cmps` without a prefix, `loop`, `jecxz`, `enter`, `xlat`, `lahf`, `sahf`; `cmpxchg` on registers, `cmpxchg8b` and `cmpxchg16b`; `popcnt`, `lzcnt` and `tzcnt`
-  from memory; `push`, `pop`, `shld` and `bt` by a register of 16 bits; `mov` with an absolute address of 64 bits; an address from EIP; a call through
-  `notrack`; AVX and all after it.
+- **No row yet, so refused by the record's name**: SSE3 and all after it (`pshufb`, `pmulld`, AES), AVX;
+  `loop`, `jecxz`, `enter`, `xlat`, `lahf`, `sahf`; `cmpxchg` on registers of 32 bits (§46.3) and `cmpxchg16b`; `shld` and `bt` by a register
+  of 16 bits; `maskmovdqu`; `mov` with an absolute address of 64 bits; an address from EIP; a call through `notrack`.
 - **Of several threads the table says less than the processor does**: a plain load or store is a plain one (CRS23-A7-B5), without x86's order and
   without a refusal, so code that relies on that order is given a weaker meaning.
 
@@ -30376,7 +30376,7 @@ undefined is not compared. The judged bytes must decode to the instruction they 
   has the operands of a choice that met the corner the other way. A trap's side is met by the states that trap. The draw helps: numbers from a few, so
   that two are equal; the least dividend; a quotient too large; zeros of both signs; infinities; NaNs of both
   signs with every bit of their payload; the limits of a conversion.
-  **342 corners of 96 records can never be met both ways and are pinned by name, each with its reason** (`test/core/mach/amd64-unmet.edn`: a shift
+  **472 corners of 148 records can never be met both ways and are pinned by name, each with its reason** (`test/core/mach/amd64-unmet.edn`: a shift
   by 1 has no count of 0, `bsf` asks about 0 before it counts, ...): a side not met and not pinned fails the step, and so does a pin that is met.
   `:static` conditions, which the operands decide, are tried and not required.
 - **A refusal of the statements' run is a difference**, never a state drawn again.
@@ -30384,17 +30384,18 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: 37 faults put in the table, each of which the processor must contradict, in the cell named where one is; five more in the lists by
+- **Controls**: 43 faults put in the table, each of which the processor must contradict, in the cell named where one is; five more in the lists by
   name (a record and a corner left out, a record and a corner listed wrongly, another vendor's processor), in the gate's own command. **Each means of the judge
   was taken out in turn and a control or the step itself failed**, but for one: the random upper half of an address register of 32 bits, which no
   fault of the table shows, since every such register is read through its 32-bit view.
 - **One processor's word**: the step prints the vendor. `bsf` and `bsr` of 0 follow AMD's manual (CRS23-A7-B2); on another vendor's processor those 12 records are
   named as not judged by it, and x86i alone judges them. No Intel processor has been asked.
 
-Measured (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; 1,200
+Measured with the rows of 2026-12-23 (seed 1, the gate step's own run): 1,135 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt`, `int3` and `ud2`,
+which only trap; 3,146 instructions in 12,584 states, and 147 that trap; neither the processor nor x86i differs. Before them (seeds 5, 6 and 7): 912 records, 1,200
 instructions in 6,000 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
 their signals on both.
-The gate step's run is 4,800 states with the controls, 78 s and 2.2 GiB.
+The gate step's run was 4,800 states with the controls then, 78 s and 2.2 GiB; now 813 s on a host loaded to 30, 2.4 GiB.
 
 **The float words give another NaN than x86's while the table is judged** (`arbace.kernel.asm.float/*nan*`), and 0 for an integer out of range:
 the interpreter's own happen to be x86's, so a row that left either to the word would pass by accident. The controls `nan` and `least` do so.
@@ -30429,6 +30430,11 @@ registers are empty, and the precision the control word asks for.
 | CRS23-A7-B3 | the records are judged one at a time with states from a seed, not only in programs | the design's functions alone | programs reach a part of the records, and seldom an edge |
 | CRS23-A7-B5 | a plain load or store is a plain one | acquire and release, which x86's memory order gives each | every access would be an atomic one, and no pass could move it. Machine code of several threads that relies on the order without a `lock` or a fence is not held by the table |
 | CRS23-A7-B4 | an instruction whose bytes decode to another is not judged | the encoder's word for it | `xchg eax, eax` is `90`, which is `nop` |
+| CRS23-A7-C1 | packed integers of 8 and 16 bits are worked out 64 bits at a time, each lane's carry kept from the next | a lane at a time, 16 or 8 of each operation | a row of `paddb` is a few operations and not a hundred, and has no condition that a state must meet; the processor judges it all the same |
+| CRS23-A7-C2 | a `when` whose condition is a number known in the instruction defines what it sets | a row for each count, or the flags refused | a jump on ZF after a shift by 3 is what compilers write; a count from CL stays refused. Control `:when-open` |
+| CRS23-A7-C3 | `asm judge` fails when a refused section is not stated in its list, or a stated one is not refused | refused sections only printed | it left with 0 when sections were refused, so nothing held their number |
+| CRS23-A7-C4 | the linker leaves out a compressed section that is not loaded, and refuses a loaded one by name | inflating them, as lld does | debug sections alone are compressed in what is linked here, and an executable of ours keeps no debug sections of others |
+| CRS23-A7-C5 | the words of 32 bits at an address in data that an instruction names, taken as distances from it, give places a jump is compared with | the instructions before the jump read as a pattern (CRS23-A5-B15's other way); the switch trapped | the meaning does not rest on it: the jump goes where the value says, and a place too many is a comparison too many. arm64's tables of bytes and halfwords, whose base is an instruction (CRS23-A8-B13), stay trapped |
 
 ### 46.6 Programs on the flat dialect
 
@@ -30443,8 +30449,34 @@ registers are empty, and the precision the control word asks for.
 - **`mach-amd64-hello.s`**: a static program that sorts with musl's `qsort`, writes what it sorted and exits.
 - **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`). A system call
   leaves the address after it in RCX, and in R11 the flags, which have no defined value here.
+- **`mach-amd64-shift.s`**: jumps on ZF and SF after shifts by a constant, whose row sets the flags inside a `when` (CRS23-A7-C2).
+- **`mach-amd64-switch.s`**: two of a compiler's switches in code for any address, `lea table, movslq, add, jmp`, whose cases no symbol names once the
+  file is linked. The addresses a word of 64 bits holds were places already (§44.7); now so are those a table of 32-bit differences leads to: from each
+  address in data not written that an instruction names, word after word as long as an instruction is there, up to the next such address, and those in the
+  naming function alone (CRS23-A7-C5). musl's `lgammaf_r` jumped to such a place and was trapped as at no function's address; of its 1,350 objects 30
+  functions jump through a register, `printf_core` among them.
+- **An object with a compressed debug section links** (`:compressed`), and one whose compressed section is loaded is refused by name.
 - **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
-  bare number for 128 bits, a register's part no known number (the program's length, `:lines`).
+  bare number for 128 bits, a register's part no known number (the program's length, `:lines`), a shift's flags taken for perhaps not set,
+  a table of differences not read.
+
+**The breadth** (2026-12-23, stage 0, `arbace.kernel.asm.run census`, by hand, four lists of members, 14 minutes on a host loaded to 30): all 1,350 members of Alpine's
+`libc.a` as it is shipped (musl 1.2.6-r7, the archive whose sum stands in `mach-amd64-musl.s`), each linked with a stub for every symbol it lacks and each function of it
+lowered as an entry. No member is refused by the linker or the lifter; 33 hold no function.
+
+| | functions |
+|---|---|
+| linked, in 1,317 members | 2,131 |
+| lowered | 2,019 (94.7%); every function of 1,230 members |
+| refused in the function itself | 100, each at a first instruction of x87: `fld` of 80 bits 75, the control word 5, others 20 |
+| refused in a function it calls | 12: x87 9, `stmxcsr` 3 |
+
+No record is without a row there. Lowered is not run: `lgammaf_r` was lowered and trapped (CRS23-A7-C5).
+
+**Run** (by hand; each program's output is the processor's, byte for byte): four programs linked statically by the host's gcc with that `libc.a`, which call 107 of its functions and
+write 1,621 lines: 26 string functions (`memmove`, `strstr`, `strtok_r`, ...); `qsort`, `bsearch`, `atoi`, `ldiv` and the character classes; the `double` and the `float`
+functions of the mathematics at up to 13 arguments, NaN and infinities among them, and at pairs of 8. A fifth runs `snprintf`'s integer part, `%d` to `%p` with widths and precisions: `printf_core`
+holds x87 beside it, so it was lowered with x87's rows made traps, in a table of that run alone; none was reached.
 
 What it found: the lower or upper half of 128 bits taken of a number that fits a slot, as if it stood in 16 bytes; DF, which was a flag and so had no value in a
 called function that copies a string; and `bsf` of 0 (CRS23-A7-B2). **Eight more changes to the values of 128 bits went out again**: a review found
