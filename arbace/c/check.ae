@@ -1147,7 +1147,7 @@
 ;; Type forms (§5)
 
 (def ^:dynamic *base* nil) ; c/base: a c/group's shared type
-(def ^:dynamic *base-form* nil) ; a member c/group's shared type form (K3-D5's *enum-post*)
+(def ^:dynamic *base-form* nil) ; a c/group's shared type form (K3-D5's *enum-post*)
 
 (def ^:dynamic *enum-post*
   "K3-D5: the GNU attributes written after the type specifiers of the declaration whose base type form is being parsed,
@@ -1158,25 +1158,42 @@
   specifiers)." nil)
 
 (defn- spec-base
-  "A declarator's type form down to its base type form (the specifiers' type)."
+  "A declarator's type form down to its base type form (the specifiers' type), a c/group's shared one for c/base."
   [f]
-  (loop [f f] (if (and (seq? f) (contains? '#{* array fn const volatile restrict atomic _Nonnull __seg_gs __seg_fs} (first f))) (recur (last f)) f)))
+  (loop [f f]
+    (cond (and (seq? f) (contains? '#{* array fn const volatile restrict atomic _Nonnull __seg_gs __seg_fs} (first f))) (recur (last f))
+          (and (= f 'c/base) (not= *base-form* 'c/base)) (recur *base-form*)
+          :else f)))
 
 (defn- enum-def-form? [f] (and (seq? f) (= 'enum (first f)) (vector? (last f))))
+
+(defn- gnu-post
+  "The attributes after a declaration's type specifiers that are its enumeration's: GNU's spelling. gcc's parser takes a C23 one there as the
+  specifiers' type's, applied to a variant of it: [[gnu::aligned(8)]] counts (not beside a packed that does), [[gnu::packed]] is ignored; gcc
+  reads none of GNU's after it."
+  [m]
+  (take-while #(and (seq? %) (= '__attribute__ (first %))) (:c/type-attrs m)))
+
+(defn- enum-packed?
+  "Whether the enumeration's definition `f` with the attributes `post` after it is packed: one that an `aligned` precedes, `aligned(8), packed`,
+  gcc 15.2 drops, so the first of the two decides."
+  [f post]
+  (= "packed" (some #(#{"packed" "aligned"} (first %)) (concat (attrs-of (meta f) :c/attrs :c/type-attrs) (attr-items post)))))
 
 (defn- decl-post
   "The binding of *enum-post* for a declaration's base type form `tf` and the metadata `m` of a declarator."
   [tf m]
   (let [b (spec-base tf)]
-    (when (and (enum-def-form? b) (seq (:c/type-attrs m))) {:form b :attrs (:c/type-attrs m)})))
+    (when (and (enum-def-form? b) (seq (gnu-post m))) {:form b :attrs (vec (gnu-post m))})))
 
 ;; c-silent-2-1223: gcc 15.2 ignores an `aligned` after an enumeration's `}` (finish_enum lays the type out by its values, no warning): a
 ;; type name's, a typedef's, a member's and a variable's alike; before the specifiers or after the declarator it counts
 (defn- less-enum-post
-  "The metadata `m` of a declaration or a type name of base type form `tf`, without the attributes after an enumeration's body."
+  "The metadata `m` of a declaration or a type name of base type form `tf`, without GNU's attributes after an enumeration's body."
   [m tf]
   (if (and (seq (:c/type-attrs m)) (enum-def-form? (spec-base tf)))
-    (assoc m :c/decl-attrs (vec (drop-last (count (:c/type-attrs m)) (:c/decl-attrs m))) :c/type-attrs nil)
+    (let [post (vec (gnu-post m)) ta (if (enum-packed? (spec-base tf) post) [] (subvec (vec (:c/type-attrs m)) (count post)))]
+      (assoc m :c/decl-attrs (into (vec (drop-last (count (:c/type-attrs m)) (:c/decl-attrs m))) ta) :c/type-attrs ta))
     m))
 
 (defmacro ^:private with-post
@@ -1604,7 +1621,7 @@
                        t)
                    as (attrs-of mm :c/attrs :c/after-attrs :c/decl-attrs)
                    ;; K3-D5: packed after an enumeration's `}` is the enumeration's (*enum-post*), not the member's
-                   ep (and (enum-def-form? (spec-base (if (= 'c/base (:tag mm)) *base-form* (:tag mm))))
+                   ep (and (enum-def-form? (spec-base (:tag mm)))
                            (some #(= "packed" (first %)) (attr-items (:c/type-attrs mm))))
                    ;; (the attributes before the specifiers, :c/decl-attrs less its tail :c/type-attrs, stay the member's)
                    mpacked (some #(= "packed" (first %))
@@ -1614,7 +1631,7 @@
                                    as))
                    ;; a member's: of several aligned the strictest (after-tag 258; gcc 15.2, main 2026-12-20)
                    al (let [xs (keep #(when (= "aligned" (first %)) (aligned-value (second %)))
-                                     (attrs-of (less-enum-post mm (if (= 'c/base (:tag mm)) *base-form* (:tag mm))) :c/attrs :c/after-attrs :c/decl-attrs))] (when (seq xs) (reduce max xs)))
+                                     (attrs-of (less-enum-post mm (:tag mm)) :c/attrs :c/after-attrs :c/decl-attrs))] (when (seq xs) (reduce max xs)))
                    al (if-let [x (:c/alignas mm)] (max (long (or al 1)) (long (or (:v (exi x)) 1))) al)
                    al (if-let [x (:c/alignas-type mm)] (max (long (or al 1)) (align-of (parse-type x))) al)
                    al (if-let [x (more-alignas mm)] (max (long (or al 1)) (long x)) al)
@@ -1834,9 +1851,7 @@
         ;; K3-D5: GNU's packed on the definition (finish_enum's decl_attributes, c-decl.cc 10153): after `enum` (:c/attrs), after
         ;; its `}` in an empty declaration (:c/type-attrs) or in a declarator's specifiers (*enum-post*); a fixed underlying type
         ;; keeps its own (finish_enum's TYPE_PACKED block is for an enumeration without one, 10184)
-        packed (and body (some #(= "packed" (first %))
-                               (concat (attrs-of (meta f) :c/attrs :c/type-attrs)
-                                       (when (and *enum-post* (identical? f (:form *enum-post*))) (attr-items (:attrs *enum-post*))))))
+        packed (and body (enum-packed? f (when (and *enum-post* (identical? f (:form *enum-post*))) (:attrs *enum-post*))))
         ;; CS174 (a): the underlying type's own text defined this enumeration (`enum f : typeof (sizeof (enum f : T { B })) { B }`)
         nested-under (boolean (and tag body under
                                    (let [^HashMap now (.get ^HashMap (:tags (top-scope)) tag)]
@@ -5740,7 +5755,7 @@
                     bt (binding [*tag-context* (if (some #(and (seq? %) (:constexpr (meta (second %)))) ds)
                                                  "underspecified object declaration" *tag-context*)]
                          (with-post tf (let [d (first ds)] (when (and (seq? d) (next d)) (meta (second d)))) (parse-type tf)))]
-                (binding [*base* bt] (doseq [d ds] (check-decl d))))
+                (binding [*base* bt *base-form* tf] (doseq [d ds] (check-decl d))))
       c/static-assert (let [[_ e] f errs (.size ^ArrayList (cx :errors)) r (exi e)]
                         ;; (fault-classes-1223: one whose value this reading does not compute had been taken as true without a word)
                         (when (and *unjudged* (nil? (:v r)) (= errs (.size ^ArrayList (cx :errors))))

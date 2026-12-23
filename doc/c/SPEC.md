@@ -668,9 +668,12 @@ since 870's review F1. **Without a name** (c-silent-2-1223; read, printed and dr
 are the whole type's, a pointer's and an array's too, the last of several `aligned` counting, a lower one than the type's own as well;
 `aligned` on a nameless bit-field moves it and what follows it, the structure's alignment left, and on any bit-field a lower
 alignment than its type's is the field's (test/c/run/aligned-names.c). An enumeration's `aligned` straight after its `}` is ignored, as in gcc, in a type name, a
-typedef, a member and a variable alike; before the type, after a qualifier that follows the `}` or after the declarator it counts. A
-union's own counts as a structure's (aligned-names.c; the one taken everywhere, the other dropped, before c-silent-2-1223; `aligned(8), packed` after the `}`, where gcc
-drops the `packed` too, packs the enumeration in ci). ci also accepts two programs gcc refuses: an array element
+typedef, a member and a variable alike; before the type, after a qualifier that follows the `}` or after the declarator it counts; the same
+for each of a list of declarators. C23's spelling there is the reverse: `[[gnu::aligned(8)]]` counts, but beside a `packed` that packs, and `[[gnu::packed]]` is ignored. After a
+structure's or a union's `}` ci takes C23's spelling as GNU's, a limit: gcc aligns a variant of the type alone (size 1, alignment 8 for one char) and ignores the packed. A
+union's own counts as a structure's (aligned-names.c; the one taken everywhere, the other dropped, before c-silent-2-1223). An enumeration's `packed`
+that an `aligned` precedes (`aligned(8), packed`) is dropped, as in gcc, which warns; before the `aligned` it packs. A type name may begin with an attribute wherever
+one stands (`sizeof(__attribute__((aligned(16))) int)`, `_Generic`, `typeof`, `_Alignas`, a compound literal), not in a cast alone. ci also accepts two programs gcc refuses: an array element
 aligned past its size, and `mode` on an array outside parentheses.
 
 **Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi`, and `preserve_none`, which gcc 15.2 does not know and ignores (ci is the stricter there), are refused by name
