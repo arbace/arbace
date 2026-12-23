@@ -1078,7 +1078,14 @@ the two others are named below. From typing/typeclass.ml, ctype.ml, typedecl.ml,
 - **`let module`** (`update_level`'s scope): a type of a local module does not leave it: `The type constructor L.t would escape its scope`;
   a row's or an object's name of that module is forgotten, not refused.
 - Typing several programs in one process (`sigs`, what the round trip's types level runs), a program found the declarations of the one before
-  under identifiers stamped alike, and was refused, or had no end: `reset-modules!` now forgets them.
+  under identifiers stamped alike, and was refused, or had no end: `reset-modules!` now forgets them, and `reset-stamps!` the levels and the
+  weak variables' numbers. A stack overflow is answered by name (`Limit of the typer: ...`).
+- **An instance of the #-type for each coercion** (`hash-type-of`, found by the branch's review): the row of a class's #-type was one node
+  for the declaration and all its uses, bound by the first coercion to it: `(self :> s)`, `s` a class type naming itself, was refused, and
+  `#s` closed for the rest of the program.
+- **A polymorphic record field** (`type_label_exp`, `check_univars`): declared a polytype, its value may not be less general (`{ f = fun y ->
+  if true then x else y }` was accepted for `f : 'a. 'a -> 'a`: unsound), each use an instance, `let { f } = r` a general `f`; printed with
+  its quantifier, its variables named as OCaml names them.
 
 Rows: `test/ocaml/typer-repros/classes.txt`, small programs of our own, and `classes.tsv`, for each the verdict and the words of `ocamlc`
 and the typer's words where they differ; `run.bash` compares both. OCaml's 133 programs are not copied here: `objects.tsv` names them and
@@ -1086,9 +1093,22 @@ and the typer's words where they differ; `run.bash` compares both. OCaml's 133 p
 
 Named limits:
 
-- a private object type with a row of its own (`type t = private < u; .. >`) is unified through its manifest, where OCaml has an abstract
-  row `t#row`: `(x : t) = (y : u)` is accepted (abstract_rows.000); so is a private abbreviation used as its manifest without a
-  coercion (`type t = private < x : int >  let f (x : t) = x#x`);
+- **unsound, a wrong program typed that could crash compiled; to be cured next:**
+  - the inclusion of type declarations (Includecore.type_declarations) is not checked: `module M : sig type t = int val x : t end = struct type
+    t = string let x = "s" end`, and any difference of fields, constructors or parameters;
+  - a private row (`type t = private < x : int; .. >`, `private [> `A ]`) is unified through its manifest, where OCaml has an abstract row
+    `t#row`: a method or a tag that the type does not have is taken (`M.v#z`), and `(x : t) = (y : u)` is accepted (abstract_rows.000);
+  - variance: an annotation (`type +'a t = { mutable x : 'a }`, a class's, a signature's) is never checked, and a record or variant without a
+    mutable field is taken covariant whatever its fields' types, so a weak variable is generalized (`type 'a r = { c : 'a list ref }`, `let x = g ()
+    in x.c := [ 1 ]; x.c := [ "s" ]`);
+- wrong programs accepted that were not seen to crash: a private abbreviation used as its manifest without a coercion (`private int` as an
+  `int`, `type t = private < x : int >  let f (x : t) = x#x`); a method whose whole type is a variable against `'a. 'a` (`(object method m = x end : < m :
+  'a. 'a >)`: the variable is bound to the polytype, and its uses are then refused); a class's parameter that only its class type's own arguments name
+  (`class type ['a] s = object method t : 'a s end  class ['a] l = object (self) method t = (self :> 'a s) end`: OCaml, which unifies the two `s`
+  expanded, finds `'b s` with `'b` unbound);
+- right programs refused: a recursive module that names a class type or a class of its own group (`B.t` in A's class type, `new M.c` in M: "Unbound
+  type constructor"); two class types or rows that expand without end in different steps (`class type ['a] t = object method m : 'a t t end`, coerced;
+  a GADT's match on `(< m : 'a > as 'a)` against `(< m : < m : 'b > > as 'b)`), the typer's limit;
 - pr7284_bad is refused for a warning made an error by an attribute, not by the typer;
-- the printed signature names some types by another of their names than `ocamlc -i`, prints a type an `include` hid, and leaves out the
-  quantifier of a polymorphic record field (seven rows of `classes.tsv`).
+- the printed signature names some types by another of their names than `ocamlc -i`, and prints a type an `include` hid (six rows of
+  `classes.tsv`).

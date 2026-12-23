@@ -293,12 +293,13 @@
         [args res]))))
 
 (defn instance-label
-  "[res arg all-args] of a label: the record type, the field's type and every field's, sharing one instance"
+  "[res arg all-args polys] of a label: the record type, the field's type and every field's, sharing one instance, a polymorphic field's
+  an instance of its polytype; polys: every field's type, the polytypes themselves (for type-label-exp)"
   [l]
   (let [res (ty/newgenty [:Tconstr (:res-path l) (vec (:params l))])
-        all (ty/label-all l)
-        ts (ty/instance-list (concat [res] (map :arg all)))]
-    [(first ts) (nth ts (inc (:pos l))) (vec (rest ts))]))
+        [res & polys] (ty/instance-list (cons res (map :arg (ty/label-all l))))
+        args (mapv ty/instance-poly polys)]
+    [res (nth args (:pos l)) args (vec polys)]))
 
 (defn mkexp [d t loc] {:desc d :type t :loc loc})
 
@@ -816,7 +817,7 @@
                     {:pexp_desc [:Pexp_constraint e (c 2)] :pexp_loc eloc}
                     (reverse (c 1))))))
 
-(declare type-expect type-function type-let type-cases split-effect-cases type-effect-cases type-binding-op type-andops type-moddep-fun)
+(declare type-expect type-univars type-function type-let type-cases split-effect-cases type-effect-cases type-binding-op type-andops type-moddep-fun)
 
 (defn type-exp [env sexp] (type-expect env sexp (ty/newvar)))
 
@@ -1090,20 +1091,7 @@
                        (ret [:Texp_override (:path sv) modifs] (:type sp)))
       :Pexp_poly (do (when-let [sty (d 2)]
                        (unify! (env/simple-poly-type env sty) expected "method"))
-                     ;; a polymorphic method's body typed against an instance of its polytype, one level deeper; then its variables are
-                     ;; variables still, of that level, each its own (Typecore.check_univars)
-                     (let [p (ty/expand-head expected) pd (ty/desc p)]
-                       (if (= :Tpoly (pd 0))
-                         (let [lv @ty/current-level
-                               [e vs] (ty/with-local-level
-                                        (let [vs (vec (repeatedly (count (pd 2)) #(ty/newvar)))]
-                                          [(type-expect env (d 1) (ty/instance-univars (pd 2) vs (pd 1) true)) vs]))
-                               vs (map #(ty/repr (ty/expand-head %)) vs)]
-                           (when-not (and (every? #(and (ty/tvar? %) (< lv (ty/level %))) vs) (= (count vs) (count (distinct vs))))
-                             (type-error (str "This method has type " (ty/type-scheme-text (:type e)) " which is less general than "
-                                              (ty/type-scheme-text p))))
-                           (assoc e :poly true))
-                         (assoc (type-expect env (d 1) expected) :poly true))))
+                     (assoc (type-univars env (d 1) expected "method") :poly true))
       :Pexp_constant (if (and (= :Pconst_string ((:pconst_desc (d 1)) 0)) (format-type? expected))
                        ;; Typecore's "terrible hack for format strings": the literal typed as its format's constructors
                        (type-expect env (assoc (fmt/type-format ((:pconst_desc (d 1)) 1)) :pexp_loc loc) expected)
@@ -1211,7 +1199,7 @@
             l0 (lookup-label env (record-first-lid fields)
                              (if (or (nil? init) (and expected (expected-type-path expected))) expected (:type init))
                              (mapv (fn [[lid _]] (lid-name (:txt lid))) fields) (nil? init-s))
-            [res _ args] (instance-label l0)
+            [res _ _ polys] (instance-label l0)
             _ (unify! res expected "expression")
             given (into {} (map (fn [[lid e]]
                                   (let [n (lid-name (:txt lid))
@@ -1222,7 +1210,7 @@
             ;; the fields typed in the source order
             typed (into {} (map (fn [[lid e]]
                                   (let [[l _ _] (get given (:pos (first (filter #(= (:name %) (lid-name (:txt lid))) (ty/label-all l0)))))]
-                                    [(:pos l) (type-expect env e (nth args (:pos l)))]))
+                                    [(:pos l) (type-univars env e (nth polys (:pos l)) "field value")]))
                                 fields))
             ;; Typecore's unify_kept: the record copied from (`with`) has a type of its own, an instance unified with it for each
             ;; label, and a kept field's type is shared with the result's (a fresh instance per label): `{x with txt = f x.txt}`
@@ -1246,9 +1234,9 @@
                     (ret [:Texp_field e l] arg))
       :Pexp_setfield (let [e (type-exp env (d 1))
                            l (lookup-label env (:txt (d 2)) (:type e))
-                           [res arg _] (instance-label l)
+                           [res _ _ polys] (instance-label l)
                            _ (unify! (:type e) res "expression")
-                           v (type-expect env (d 3) arg)]
+                           v (type-univars env (d 3) (nth polys (:pos l)) "field value")]
                        (when-not (:mut l) (type-error (str "The record field " (:name l) " is not mutable")))
                        (ret [:Texp_setfield e l v] (ty/type-unit)))
       :Pexp_array (let [ed (ty/desc (ty/expand-head expected))
@@ -1678,6 +1666,24 @@
                        (= nil (second (first (d 2)))))
       false)))
 
+(defn- type-univars
+  "Typecore.type_label_exp's and Pexp_poly's check_univars: the expression se of a method or a field of type p; when p is a polytype, typed
+  against an instance of it one level deeper, where its variables must be variables still, of that level, each its own (a field's value is
+  computed once, so the value restriction applies: a method's body is a function of self)"
+  [env se p what]
+  (let [pd (ty/desc (ty/expand-head p))]
+    (if (not= :Tpoly (pd 0))
+      (type-expect env se p)
+      (let [lv @ty/current-level
+            [e vs] (ty/with-local-level
+                     (let [vs (vec (repeatedly (count (pd 2)) #(ty/newvar)))]
+                       [(type-expect env se (ty/instance-univars (pd 2) vs (pd 1) true)) vs]))
+            _ (when-not (or (= "method" what) (nonexpansive? e)) (ty/lower-contravariant (:type e)))
+            vs (map #(ty/repr (ty/expand-head %)) vs)]
+        (when-not (and (every? #(and (ty/tvar? %) (< lv (ty/level %))) vs) (= (count vs) (count (distinct vs))))
+          (type-error (str "This " what " has type " (ty/type-scheme-text (:type e)) " which is less general than " (ty/type-scheme-text p))))
+        e))))
+
 (defn- varify-constructors
   "Ast_helper.Typ.varify_constructors: the names of the locally abstract types as type variables"
   [names t]
@@ -1837,9 +1843,14 @@
                 [pats exprs]))
         [pats exprs] res]
     ;; before_generalize, at the outer level: the relaxed value restriction
-    (doseq [e exprs] (when-not (nonexpansive? e) (ty/lower-contravariant (:type e))))
+    (doseq [[e [p vs]] (map vector exprs pats) :when (not (nonexpansive? e))]
+      (ty/lower-contravariant (:type e))
+      ;; a pattern's variable that shares a type variable with the value (one a polymorphic field's pattern binds has its own alone)
+      (let [seen (ty/mark-types [(:type p)])]
+        (doseq [[_ _ t] vs :when (some #(.containsKey ^java.util.IdentityHashMap seen (ty/repr %)) (ty/variables t))] (ty/lower-contravariant t))))
     (doseq [e exprs] (ty/generalize (:type e)))
-    (doseq [[p _] pats] (ty/generalize (:type p)))
+    ;; the variables' types too: one that a polymorphic field's pattern binds is not in the pattern's type
+    (doseq [[p vs] pats] (ty/generalize (:type p)) (run! #(ty/generalize (nth % 2)) vs))
     [(let [ids (mapcat (fn [[p _]] (map first (pm/bound-idents-full p))) pats)]
        (mapv (fn [[p _] e vb]
                (cond-> {:pat p :expr e :attrs (map #(:txt (:attr_name %)) (:pvb_attributes vb))}

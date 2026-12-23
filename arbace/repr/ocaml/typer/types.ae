@@ -35,7 +35,13 @@
 (def scope-windows
   "Identifiers' scopes (Ident.create_scoped): [first-stamp last-stamp-or-nil scope] of each local structure item of an
   expression (`let module`, a local open), the identifiers stamped in it scoped there" (atom []))
-(defn reset-stamps! [] (reset! stamp 1000) (reset! abbrev-memo {}) (reset! self-memo {}) (reset! scope-windows []))
+(declare current-level nongen-level fresh-depth fresh-memo unifying weak-counter weak-names)
+(defn reset-stamps!
+  "The state of the typing of one program, as at the process's start (`sigs` types many)"
+  []
+  (reset! stamp 1000) (reset! abbrev-memo {}) (reset! self-memo {}) (reset! scope-windows [])
+  (reset! current-level 0) (reset! nongen-level nil) (reset! fresh-depth 0) (reset! fresh-memo nil) (reset! unifying nil)
+  (reset! weak-counter 0) (reset! weak-names {}))
 (def unit-stamp-base "The stamps of the identifiers of the stdlib's interfaces, apart from a program's" 100000000)
 (def unit-stamp (atom unit-stamp-base))
 (defmacro with-unit-stamps
@@ -1179,7 +1185,9 @@
   or when the node occurs in its own arguments (PR#4505)"
   [p args]
   (when-let [{hp :params hm :manifest} (:hash (*find-type* p))]
-    (when-let [ty (repr (or (try-expand-decl {:params hp :manifest hm} args @current-level) (newvar)))]
+    (when-let [ty (repr (or (let [ts (instance-list (conj (vec hp) hm))] ; an instance: the row of #c is each use's own, as Ctype.subst copies it
+                                 (try-expand-decl {:params (vec (butlast ts)) :manifest (last ts)} args @current-level))
+                               (newvar)))]
       (let [[k fields [q tl]] (desc ty)]
         (when (and (= :Tobject k) (= p q) (not (deep-occur? ty tl))) [ty fields [p tl]])))))
 
@@ -1554,7 +1562,7 @@
 (def ^:private weak-counter (atom 0))
 (def ^:private weak-names (atom {}))
 
-(defn- letter-of-int [i] (str (char (+ 97 (mod i 26))) (let [n (quot i 26)] (if (zero? n) "" n))))
+(defn letter-of-int [i] (str (char (+ 97 (mod i 26))) (let [n (quot i 26)] (if (zero? n) "" n))))
 
 (defn nameable-row
   "Out_type.nameable_row: a row printed by its name"
@@ -1657,7 +1665,7 @@
               (and (tvar? v) (not= generic-level (level v)))
               (let [n (or (get @weak-names v) (let [n (str "'_weak" (swap! weak-counter inc))] (swap! weak-names assoc v n) n))]
                 (recur (rest vs) (assoc m v n) used))
-              nm (let [n (if (used nm) (first (remove used (map #(str nm %) (iterate inc 1)))) nm)]
+              nm (let [n (if (used nm) (first (remove used (map #(str nm %) (range)))) nm)]
                    (recur (rest vs) (assoc m v (str "'" n)) (conj used n)))
               :else (let [n (loop [] (let [n (letter-of-int @counter)] (swap! counter inc) (if (or (named n) (used n)) (recur) n)))]
                       (recur (rest vs) (assoc m v (str "'" n)) (conj used n))))))))))

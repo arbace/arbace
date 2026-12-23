@@ -31,7 +31,7 @@ n=0; right=0
 while IFS=$'\t' read -r name theirs ours; do
   n=$((n+1)); [ "$theirs" = "$ours" ] && right=$((right+1))
   if [ -s "$W/out/$name.ml.err" ]; then
-    if grep -q 'StackOverflow\|java\.' "$W/out/$name.ml.err"; then got=crash; else got=no; fi
+    if grep -q 'StackOverflow\|java\.\|^Limit of the typer' "$W/out/$name.ml.err"; then got=crash; else got=no; fi
   elif [ -e "$W/out/$name.ml.sig" ]; then got=ok; else got=none; fi
   [ $got = "$ours" ] || { echo "FAIL objects/$name: ocamlc $theirs, recorded $ours, got $got $(head -2 "$W/out/$name.ml.err" 2>/dev/null | tr '\n' ' ' | cut -c1-160)"; fail=1; }
 done < "$D/objects.tsv"

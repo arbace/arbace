@@ -62,7 +62,7 @@
   "Out_type's aliases: [:alias name] for a row printed with `as 'a` (the first time), [:var name] after it, nil"
   [names t]
   (let [px (ty/type-proxy t)]
-    (when (and (not (ty/tvar? t)) (contains? (::ty/aliased names) px))
+    (when (and (not (#{:Tvar :Tunivar} ((ty/desc t) 0))) (contains? (::ty/aliased names) px))
       (if (contains? @(::ty/printed names) px)
         [:var (get names px "'_")]
         (do (swap! (::ty/printed names) conj px) [:alias (get names px "'_")])))))
@@ -212,21 +212,47 @@
     (contains? lex/keywords n) (str "\\#" n)
     :else n))
 
+(defn- poly-names
+  "names with the universal variables uvs of one polytype: a name of its own, suffixed when a variable around it has it, else the next
+  letter that none of named has (Out_type's name_of_type; the names go with the polytype, Variable_names.remove_names); a row's named by an
+  alias"
+  [names named counter uvs]
+  (let [around (set (keep (fn [[v n]] (when (and (not (keyword? v)) (not= :Tunivar ((ty/desc v) 0))) n)) names))]
+    (reduce (fn [m u]
+              (let [u (ty/repr u) nm ((ty/desc u) 1) used (into around (map #(get m %) (::univars m)))
+                    n (if nm
+                        (first (remove used (cons (str "'" nm) (map #(str "'" nm %) (range)))))
+                        (loop [] (let [n (str "'" (ty/letter-of-int @counter))] (swap! counter inc) (if (or (used n) (named n)) (recur) n))))]
+                (-> m (assoc u n) (update ::univars conj u))))
+            (assoc names ::univars [] ::ty/aliased (into (set (::ty/aliased names)) (map ty/repr uvs)) ::ty/printed (or (::ty/printed names) (atom #{})))
+            uvs)))
+
+(defn- own-names "The names of their own the variables of ts have, as printed" [ts]
+  (let [seen (atom #{}) r (atom #{})]
+    (letfn [(go [t] (let [t (ty/repr t) d (ty/desc t)]
+                      (when-not (@seen t)
+                        (swap! seen conj t)
+                        (when (and (#{:Tvar :Tunivar} (d 0)) (d 1)) (swap! r conj (str "'" (d 1))))
+                        (run! go (ty/children d)))))]
+      (run! go ts))
+    @r))
+
 (defn- record-doc [names ls]
   (f/docs (f/text "{")
-          (mapcat (fn [l] (f/docs f/sp (f/box :b 2 (f/text (str (when (:mut l) "mutable ") (:name l) " :")) f/sp
-                                              (out-type names (:type l)))
-                                  (f/text ";")))
-                  ls)
+          (let [named (own-names (map :type ls)) counter (atom 0)]
+            (mapcat (fn [l] (let [d (ty/desc (:type l)) names (if (= :Tpoly (d 0)) (poly-names names named counter (d 2)) names)]
+                              (f/docs f/sp (f/box :b 2 (f/text (str (when (:mut l) "mutable ") (:name l) " :")) f/sp (out-type names (:type l)))
+                                      (f/text ";"))))
+                    ls))
           (f/brk 1 -2) (f/text "}")))
 
 (defn- constr-doc [names c simple?]
   (let [n (if (= "::" (:name c)) "(::)" (:name c))]
     (cond
-      (:res c) (let [names (ty/name-vars (concat (:args c) [(:res c)]))]
+      (:res c) (let [names (ty/name-vars (concat (if (:inlined c) (map :type (:inlined c)) (:args c)) [(:res c)]))]
                  (if (empty? (:args c))
                    (f/box :b 2 (f/text (str n " :")) f/sp (simple-out-type names (:res c)))
-                   (f/box :b 2 (f/text (str n " :")) f/sp (typlist #(simple-out-type names %) " *" (:args c))
+                   (f/box :b 2 (f/text (str n " :")) f/sp (if (:inlined c) (record-doc names (:inlined c)) (typlist #(simple-out-type names %) " *" (:args c)))
                           (f/text " -> ") (simple-out-type names (:res c)))))
       (:inlined c) (f/box :b 2 (f/text (str n " of")) f/sp (record-doc names (:inlined c)))
       (empty? (:args c))
@@ -295,13 +321,7 @@
                 :variant (f/docs (f/text (str " =" priv)) (f/brk 1 2)
                                 (if (empty? (k 1)) (f/text "|")
                                     (f/join (f/docs f/sp (f/text "| ")) (map #(constr-doc names % true) (k 1)))))
-                :record (f/docs (f/text (str " =" priv " "))
-                               (f/text "{")
-                               (mapcat (fn [l] (f/docs f/sp (f/box :b 2 (f/text (str (when (:mut l) "mutable ") (:name l) " :")) f/sp
-                                                                  (out-type names (:type l)))
-                                                      (f/text ";")))
-                                       (k 1))
-                               (f/brk 1 -2) (f/text "}")))]
+                :record (f/docs (f/text (str " =" priv " ")) (record-doc names (k 1))))]
     (f/box :b 2 (f/box :hv 2 name-params tkind)
            (mapcat (fn [p] (f/docs f/sp (f/box :b 2 (f/text (str "constraint " (pname p) " =")) f/sp
                                                (binding [*unaliased* (ty/repr p)] (out-type names p)))))
@@ -335,7 +355,7 @@
                                  (f/box :b 2 (f/text (str kw " " flags lab " :")) f/sp (out-type names t)))]
                       (item "method" l (str (when (vector? p) "private ") (when (= :Virtual v) "virtual "))
                             (if poly (d 1) t)
-                            (if poly (merge names (dissoc (ty/name-vars (d 2)) ::ty/aliased ::ty/printed)) names))))
+                            (if poly (merge (poly-names names #{} (atom 0) (d 2)) (select-keys names [::ty/aliased])) names))))
                   (into (sorted-map) (:meths s)))
           cs (map (fn [p] (f/box :b 2 (f/text (str "constraint " (get names (ty/type-proxy p) "_") " =")) f/sp
                                  (out-type names (unalias p))))
