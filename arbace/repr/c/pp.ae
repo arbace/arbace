@@ -927,29 +927,32 @@
       (let [^Tok t (ts-shift ts)
             k (.-ch t)]
         (cond
-          (= k \,) (if (zero? level) (do (.add args arg) (recur [] level)) (recur (conj arg t) level))
+          ;; (Arbace: :gap, a space before the comma that starts the argument)
+          (= k \,) (if (zero? level) (do (.add args arg) (recur (if (or (has-sep? t) (some-> (peek arg) blank?)) (with-meta [] {:gap true}) []) level)) (recur (conj arg t) level))
           (= k \() (recur (conj arg t) (inc level))
           (= k \)) (if (zero? level)
                      (do (.add args arg)
-                         (let [as (mapv trim args)
+                         (let [as (mapv (fn [a] (let [v (trim a)] (if (or (:gap (meta a)) (and (seq a) (seq v) (blank? (first a))))
+                                                                          (with-meta v {:led (and (seq a) (seq v) (blank? (first a))) :gap (:gap (meta a))}) v))) args) ; Arbace: its spaces, var-args'
                                as (if (and (= 1 (count as)) (empty? (as 0))) [] as)]
                            [as t true]))
                      (recur (conj arg t) (dec level)))
-          (= k \newline) (recur arg level)
+          (= k \newline) (recur (conj arg sp-tok) level) ; Arbace: white space ([cpp.replace]/11), not nothing
           ;; an unterminated invocation: cc panics (todo), and so does the port, its stream kept to there
           (= k :eof) (throw (ex-info "unterminated argument list invoking macro" {:panic true}))
           :else (recur (conj arg t) level))))))
 
 (defn- var-args
-  "cpp.varArgs: the variable arguments joined by commas."
+  "cpp.varArgs: the variable arguments joined by commas. Arbace: a space before an argument the replacement list wrote before a
+  parameter, `S(b, a)`, is kept too, for #__VA_ARGS__ (6.10.5.3/2), as one before a token of the source."
   [^Tok t aps]
   (let [comma (Tok. \, "," "" nil 0 nil nil)]
     (loop [i 0 aps (seq aps) r []]
       (if aps
         (let [v (first aps)
               r (if (zero? i) r
-                    (let [r (conj r comma)]
-                      (if (and (seq v) (has-sep? (first v))) (conj r sp-tok) r)))]
+                    (let [r (conj (if (:gap (meta v)) (conj r sp-tok) r) comma)]
+                      (if (and (seq v) (or (has-sep? (first v)) (:led (meta v)))) (conj r sp-tok) r)))]
           (recur (inc i) (next aps) (into r v)))
         r))))
 
