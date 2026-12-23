@@ -9,7 +9,7 @@
       static mut's too, and c2r_rt's safe vla and vla_size, under casts and wrapping arithmetic; or the store of one into a local's
       member, a union's too (safe?, stores?; any other form keeps its block, needed or not: the census arbace.kernel.c2r.idiom
       counts those left);
-    - `*&raw mut S`, the place of a static mut S, is S (clippy's deref_addrof): the same place, as unsafe to use.
+    - `*&raw mut S`, the place of a static mut S, is S (clippy's deref_addrof): the same place, as unsafe to use; not under `&` or `&mut`.
   A `return e` in the tail is e: its type is the function's, the type of the body's other tails already.")
 
 (defn- like "The form y with x's metadata." [x y] (if-let [m (meta x)] (with-meta y m) y))
@@ -102,12 +102,25 @@
         (vector? x) (like x (mapv unblock x))
         :else x))
 
-(defn- place
-  "x with each `*&raw mut S`, S a name, written S."
+(def ^:private lent-too? "C2R_FAULT tidy-lent." (= "tidy-lent" (System/getenv "C2R_FAULT")))
+(declare place)
+(defn- static-place "S of the form `*&raw mut S`, S a name, or nil." [x]
+  (when (and (seq? x) (= '* (first x)) (= 2 (count x)) (seq? (second x)))
+    (let [[a m s & more] (second x)] (when (and (= '&raw a) (= 'mut m) (symbol? s) (nil? more)) s))))
+
+(defn- lent
+  "The place x under a `&` or `&mut`, its own `*&raw mut S` kept through members and elements: a reference to a static mut itself
+  is refused (rustc's static_mut_refs), one through its address is the program's word."
   [x]
-  (cond (and (seq? x) (= '* (first x)) (= 2 (count x)) (seq? (second x))
-             (let [[a m s & more] (second x)] (and (= '&raw a) (= 'mut m) (symbol? s) (nil? more))))
-        (last (second x))
+  (cond (static-place x) x
+        (and (seq? x) (contains? '#{. :index :paren} (first x))) (like x (apply list (first x) (lent (second x)) (map place (drop 2 x))))
+        :else (place x)))
+
+(defn- place
+  "x with each `*&raw mut S`, S a name, written S, but where it is lent (C2R_FAULT tidy-lent: there too)."
+  [x]
+  (cond (static-place x) (static-place x)
+        (and (seq? x) (contains? '#{& &mut} (first x)) (= 2 (count x)) (not lent-too?)) (like x (list (first x) (lent (second x))))
         (seq? x) (like x (apply list (map place x)))
         (vector? x) (like x (mapv place x))
         :else x))
