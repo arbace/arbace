@@ -1,5 +1,6 @@
 /* ci-run verdict: exit 0. fesetround's answer is the truth (CS34 (a)): 0 only when arithmetic, rint, nearbyint and lrint then
-   round so, else nonzero with the mode in force unchanged, as is fesetenv's for an environment of another rounding. gcc's hold
+   round so, else nonzero with the mode in force unchanged, as is fesetenv's for an environment of another rounding, and
+   feupdateenv's (c-silent-2-1223: 0, musl's own not looking at fesetenv's). gcc's hold
    the modes, ci's refuse all but to nearest. Before c-left-3-1223 ci answered 0 and rounded to nearest. Checks itself. */
 #include <fenv.h>
 #include <math.h>
@@ -44,6 +45,10 @@ int main(void) {
     int before = fegetround(), r = fesetenv(&e);
     if (fegetround() != (r == 0 ? modes[i] : before)) return 40 + i;
     if (!honoured(fegetround())) return 50 + i;
+    if (fesetround(FE_TONEAREST)) return 8;
+    r = feupdateenv(&e);
+    if (fegetround() != (r == 0 ? modes[i] : FE_TONEAREST)) return 60 + i;
+    if (fesetround(FE_TONEAREST)) return 9;
   }
   if (fesetenv(&start) || fegetround() != FE_TONEAREST) return 5;
   if (fesetenv(FE_DFL_ENV) || fegetround() != FE_TONEAREST) return 6;

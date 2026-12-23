@@ -1074,7 +1074,8 @@
                   (zero? w)
                   ;; CS290 (a): a zero-width bit-field aligns to its type's alignment even under #pragma pack (gcc 15.2 on
                   ;; x86-64, as 95_bitfields' packed tests 3 and 4 show: tcc's expected output is gcc's)
-                  (do (swap! off #(align-up % (*' 8 ta)))
+                  ;; its own `aligned` with it, under #pragma pack no more than that (member-align)
+                  (do (swap! off #(align-up % (*' 8 (if (:align m) (max ta a) ta))))
                       (.add out (assoc m :off (quot @off 8) :bitoff 0)))
                   :else
                   ;; gcc's rule: the field lies within a window of its type's size that begins at a boundary of
@@ -1082,10 +1083,13 @@
                   ;; type; for _BitInt(N > 64) a window of N's size on a 64-bit boundary)
                   ;; CS290 (a): under #pragma pack (a maximum field alignment) gcc's stor-layout place_field takes no such
                   ;; window (its PCC_BITFIELD_TYPE_MATTERS rule asks maximum_field_alignment == 0): the field follows the last
-                  (do (when (and (not packed) (not max-align)
+                  ;; its own `aligned` first, a lower one than its type's too, which only the record takes (place_field: DECL_ALIGN
+                  ;; is the attribute's, layout_decl's do_type_align not for a bit-field; c-silent-2-1223: `int x:3
+                  ;; __attribute__((aligned(2)))` after a char stood at 4, gcc's at 2)
+                  (do (when (:align m) (swap! off #(align-up % (*' 8 (if max-align (min (:align m) max-align) (:align m))))))
+                      (when (and (not packed) (not max-align)
                                  (let [ab (*' 8 ta) o @off] (> (+' (- o (*' ab (quot o ab))) w) unit)))
                         (swap! off #(align-up % (*' 8 ta))))
-                      (when (:align m) (swap! off #(align-up % (*' 8 a))))
                       (when (:name m) (swap! al max a))
                       (let [o @off
                             byte (*' (quot o (*' 8 a)) a)
@@ -1367,6 +1371,16 @@
               (if al (assoc t :talign al) t)))
           t pas))
 
+(defn- name-typed
+  "c-silent-2-1223: a type name's type `t` with the `aligned` and `vector_size` of its specifiers (its form's :c/spec, `sp`), which
+  are the whole type's, a pointer's too (gcc 15.2: _Alignof(int __attribute__((aligned(16))) *) is 16); of several aligned the last,
+  a lower one than the type's own too. They were read and dropped."
+  [t sp]
+  ;; :c/decl-attrs has all of them, :c/type-attrs the ones after the type again
+  (if-let [as (seq (or (:c/decl-attrs sp) (:c/type-attrs sp)))]
+    (paren-typed t [as])
+    t))
+
 (defn- fn-result
   "queue 873: a declared or defined function's result type `ret` with the vector_size of its name's metadata `m`, in its
   declarator's parentheses or with the declaration (gcc's manual: a function's vector_size is its return value's)."
@@ -1400,8 +1414,9 @@
         ;; K3-D5: a type name's specifiers (sizeof, a cast, a compound literal): an enumeration's `}` attributes
         t (if-let [p (when sp (decl-post f sp))]
             (binding [*enum-post* p] (parse-type* f))
-            (parse-type* f))]
-    (if pas (paren-typed t pas) t)))
+            (parse-type* f))
+        t (if pas (paren-typed t pas) t)]
+    (if (and sp (not (identical? f *param-type*))) (name-typed t sp) t)))
 
 (defn- parse-type*
   "A type form's type; struct, union and enum definitions in it defined where they stand,
@@ -1531,8 +1546,13 @@
            (cond
              (and (seq? m) (= 'c/static-assert (first m))) (do ((resolve 'arbace.c.check/check-decl) m) [])
              (and (seq? m) (= 'c/bits (first m)))
-             (let [[_ t w] m tt (parse-type t) wv (:v (binding [*line* (or (:line (meta m)) *line*)] (exi w)))]
-               [{:name nil :t tt :bits (long (or wv 0))}])
+             ;; c-silent-2-1223: a nameless bit-field's own `aligned` moves it and what follows, as a named one's; it was dropped
+             (let [[_ t w] m tt (parse-type t) wv (:v (binding [*line* (or (:line (meta m)) *line*)] (exi w)))
+                   as (attrs-of (meta m) :c/attrs :c/after-attrs :c/decl-attrs :c/type-attrs)
+                   al (seq (keep #(when (= "aligned" (first %)) (aligned-value (second %))) as))]
+               [(cond-> {:name nil :t tt :bits (long (or wv 0))}
+                  al (assoc :align (reduce max al))
+                  (some #(= "packed" (first %)) as) (assoc :mpacked true))])
              (and (seq? m) (= 'c/group (first m)))
              (let [bt (with-post (second m) (meta (first (drop 2 m))) (parse-type (second m)))]
                (binding [*base* bt *base-form* (second m)] (member-forms (drop 2 m))))
