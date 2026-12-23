@@ -7,12 +7,12 @@
 (in-ns 'go.arbace.scm)
 
 (go/file "system.go"
-  :imports [[fmt "fmt"] [os "os"] [filepath "path/filepath"] [strconv "strconv"] [strings "strings"]])
+  :imports [[fmt "fmt"] [os "os"] [filepath "path/filepath"] [strconv "strconv"] [strings "strings"] [unicode "unicode"]])
 
 (go/func ArgSymbolLoc ^{:tag (* Symbol)} [^string who ^any x] (ArgSymbol who x))
 
 ;; ---------------------------------------------------------------------------------------
-;; format (Chez's directives ~a ~s ~d ~% ~n ~~ ~? ~@?, as psyntax, programs and the conditions' messages use them)
+;; format (Chez's directives ~a ~s ~d ~% ~n ~~ ~? ~@? ~( ~), as psyntax, programs and the conditions' messages use them)
 
 (go/func Format "Format is Chez's format of control string f with args.\n" ^string [^string f ^{:tag (slice any)} args]
   (let [^strings/Builder b (zero strings/Builder)]
@@ -20,8 +20,9 @@
     (.String b)))
 
 (go/func formatInto
-  "formatInto writes Chez's format of f with args into b: ~a ~s ~d ~% ~n ~~, ~? (a control string and its list of arguments) and
-~@? (a control string over the arguments that follow); the number of args used.\n"
+  "formatInto writes Chez's format of f with args into b: ~a ~s ~d ~% ~n ~~, ~? (a control string and its list of arguments),
+~@? (a control string over the arguments that follow) and ~( ~) (the text between lower-cased; ~:( each word capitalized, ~@(
+the first word, ~:@( upper-cased); the number of args used.\n"
   ^int [^{:tag (* strings/Builder)} b ^string f ^{:tag (slice any)} args]
   (let [rs (conv (slice rune) f)
         k 0]
@@ -30,9 +31,11 @@
         (if (and (== c \~) (< (+ i 1) (len rs)))
           (do
             (inc! i)
-            (let [at false]
-              (when (and (== (aget rs i) \@) (< (+ i 1) (len rs)) (== (aget rs (+ i 1)) \?))
-                (set! at true)
+            (let [at false
+                  colon false]
+              ;; the flags, : and @ in either order, before a directive
+              (while (and (< (+ i 1) (len rs)) (or (== (aget rs i) \@) (== (aget rs i) \:)))
+                (if (== (aget rs i) \@) (set! at true) (set! colon true))
                 (inc! i))
               (switch (aget rs i)
                 (case [\a \A \d \D]
@@ -57,11 +60,57 @@
                             (let [(values xs _) (ListSlice (aget args k))]
                               (inc! k)
                               (formatInto b (string (.-R s)) xs))))))))
+                ;; scheme-format-1223 (a80665d's SD1): the i/o errors' "failed for ~a: ~(~a~)"
+                (case [\(]
+                  (let [j (formatCaseEnd rs (+ i 1))
+                        ^strings/Builder sub (zero strings/Builder)]
+                    (set! k (+ k (formatInto (addr sub) (string (subslice rs (+ i 1) j)) (subslice args k))))
+                    (.WriteString b (formatCase (.String sub) colon at))
+                    ;; past the closing ~) (its own flags too)
+                    (set! i (+ j 1))
+                    (while (and (< i (len rs)) (or (== (aget rs i) \@) (== (aget rs i) \:)))
+                      (inc! i))))
                 (case [\% \n] (.WriteByte b \newline))
                 (case [\~] (.WriteByte b \~))
                 (default (.WriteRune b \~) (.WriteRune b (aget rs i))))))
           (.WriteRune b c))))
     k))
+
+(go/func formatCaseEnd
+  "formatCaseEnd is the index of the ~ of the ~) closing the ~( whose text starts at from (nested ~( ~) counted); len(rs) when none.\n"
+  ^int [^{:tag (slice rune)} rs ^int from]
+  (let [depth 0]
+    (for [i from] (< i (len rs)) (inc! i)
+      (when (and (== (aget rs i) \~) (< (+ i 1) (len rs)))
+        (let [j (+ i 1)]
+          (while (and (< j (len rs)) (or (== (aget rs j) \@) (== (aget rs j) \:)))
+            (inc! j))
+          (when (< j (len rs))
+            (cond
+              (== (aget rs j) \() (inc! depth)
+              (== (aget rs j) \)) (do (when (== depth 0) (return i)) (dec! depth))))
+          (set! i j))))
+    (len rs)))
+
+(go/func formatCase
+  "formatCase is s as ~( ~) gives it: lower-cased; with colon each word capitalized; with at the first word alone; with both
+upper-cased.\n"
+  ^string [^string s ^bool colon ^bool at]
+  (when (and colon at)
+    (return (strings/ToUpper s)))
+  (when (not (or colon at))
+    (return (strings/ToLower s)))
+  (let [rs (conv (slice rune) (strings/ToLower s))
+        inWord false
+        words 0]
+    (range [i r rs]
+      (let [alnum (or (unicode/IsLetter r) (unicode/IsDigit r))]
+        (when (and alnum (not inWord))
+          (when (or colon (== words 0))
+            (aset rs i (unicode/ToUpper r)))
+          (inc! words))
+        (set! inWord alnum)))
+    (string rs)))
 
 (go/func hasDirectives ^bool [^string s]
   (strings/Contains s "~"))
