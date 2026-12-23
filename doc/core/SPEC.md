@@ -16624,6 +16624,12 @@ extern, ref_cast, ref_eq, ref_null, ref_test, struct):
 | cast-any | the failing cast's target `(ref null 0)` made `(ref null any)`: ref.cast no longer traps on the wrong type | #275 |
 | i31-unsigned | i31.get_s's `:signed true` made `false`: the sign extension dropped | #276 |
 
+
+**The compiled side** (step 2): managedc's sixth target, §32.50 and its decisions CR11-W51 to CR11-W55 (§32.51). Over the
+15 core gc scripts that need no import and wasm-run-sample.wast, its 1124 rows are the evaluator's. **The link** (step 3):
+i31.wast's gc modules and the flat module they import from run compiled in one machine, 81 rows the evaluator's; between the
+flat program and the managed side CR11-W50's refusal stands (§32.50).
+
 ### 22.20 Decisions wasm-gc adds (CR11-W47 to CR11-W50), not ruled: what is built carries the recommended option
 
 **CR11-W47: wai's store.**
@@ -24979,6 +24985,158 @@ A processor profile of the compiled run gives `op_binary` 15 % with all it calls
 allocator 14 %). So no number path was built (MC-47): it would win less than a tenth; an inline cache in jsi (MC-48) is what the measurement asks for.
 
 **Not built.** Tail calls out of a region with something to do on its way out are refused (jsi's lowering makes none). Code made at run time is not compiled. The Bun driver and the page are not linked with compiled units.
+
+### 32.50 Wasm, the sixth target (wasm-gc-1223, step 2; 32.40 to 32.42 are JavaScript's)
+
+The managed side of a Wasm script (§22.19) compiled ahead of time. As built: the design and the code came together in one
+step, so this section says what was built, and 32.51 records the choices.
+
+**The unit.** It is the core unit of one module, as `arbace.kernel.wasm` lowers it for the evaluator (§22.6). It has
+`core.func`s whose regions are structured (`scf.block`, `scf.loop` and `scf.if` with a depth for each break), their values
+are wai's `V`, and the frame is wai's stack. The walk is 32.4's structured walk under `:direct`, and Wasm's control is Go's
+labelled loops: a block or an `if` is `L: for { ...; break L }`, a loop is the same with `continue L`, and a branch to depth
+D assigns the label's variables and breaks to it or continues it. A `br_table` is a `switch`. `br_on_null`, `_non_null`,
+`_cast` and `_cast_fail` test, then branch.
+
+**A function** is two Go functions over wai's machine:
+- `bI`, its body. A local is the frame's slot `fp+i` (`cw.Get`, `cw.Put`), the results are written from `fp` on, and a scratch
+  frame for what the evaluator runs sits above the function's slots.
+- `nI`, a `wai.NativeFn`. It zeroes the locals past the parameters and runs `bI` under `cw.Guard`, which turns a Wasm
+  exception (`cw.Throw`, a Go panic) into the `*wai.Exn` wai's machine expects.
+
+The package's `init` registers the `nI`s by defined function index under the module's SHA-256 (`wai.RegisterAOT`), as w2g's
+packages do. So wai's machine runs a compiled function wherever it would run the module's code: a call from another module,
+an export's invocation, a table's indirect call.
+
+**An operation**:
+- **Written here:** what is control or a frame's slot (`place.get` and `place.set` of a local, `unit.global-get` and `-set`,
+  calls, returns, `core.trap`); the integers' `add`, `sub`, `mul`, `and`, `or` and `xor`, and their comparisons; `select`;
+  the constants; of gc's instructions (§22.19's list), the subset the evaluator itself runs as wai's twin bodies (corewasm's
+  `gcOwn`; `gc-own?` here): `struct.new` and `_default`, `struct.get` and `_s`/`_u`, `struct.set`, `array.new`, `_default`
+  and `_fixed`, `array.get` and `_s`/`_u`, `array.set`, `array.len`, `ref.i31`, `i31.get_s`/`_u`, `ref.test` without null and
+  `ref.cast` to a nullable type, each a call of the same body the evaluator's step calls (`wai.StructNew`, `ArrayGet`,
+  `I31Get`, `RefTest` and the rest).
+- **gc's other instructions are the evaluator's step** (the next bullet), as at this branch's tip (the reader's count of the
+  evaluator's steps run from compiled code over the gc list, rv-wasm-gc-2's m1): `ref.eq` (`obj.eq`), `ref.test` with null
+  (`obj.is :null`), `ref.cast` to a non-null type (`obj.cast :non-null`), `any.convert_extern` and `extern.convert_any`
+  (`bound.handle`), `array.new_data` and `_elem` (`obj.array-new :from`), `array.copy`, `array.fill`, `array.init_data` and
+  `_elem` (`obj.array-copy`), the tables' `get`, `set`, `size`, `copy`, `fill` and `init` (`obj.array-* :of :table`), the
+  descriptors' forms (`:desc`), and a primitive's call (`core.call-indirect :via :prim`).
+- **Every other operation is the evaluator's step.** The floats, the memory, the tables, the conversions and the leaves are
+  loaded once, at the package's `init`, from the operation's text by corewasm's own loader (`cw.NewOp`). They are run with
+  their operands in the scratch frame (`Op.Run`). So the compiled side has no second text of an instruction the evaluator
+  owns (CR11-W52).
+- **A call** goes through `cw.Call`, or `cw.Tail` for a tail call, with wai's own calling convention. Its callee is
+  `cw.Fn`, `cw.Indirect` (a table's, with its type check) or `cw.RefFn` (`call_ref`). A primitive's call (`data.drop`,
+  `elem.drop`, `table.grow` and its result) is the evaluator's step, loaded after its `core.fn-ref`.
+
+**Refused, by name**, so the unit runs on the evaluator (the driver is given it, as the evaluator's driver is given every
+unit) and is counted:
+- an exception's handler (`dc.prompt`, `dc.abort`, `dc.capture`, `dc.resume`, `dc.wind`: CR11-W51);
+- a `v128` constant;
+- a branch on a descriptor's cast (`br_on_cast_desc_eq`), and an operation with regions the target has no rule for.
+
+**A return inside a block.** managedc's `next-k` takes a `core.return` that follows a result as its block's yield. That is
+true of the five other crops, whose returns end a function, but not of Wasm's. The target reads a function's `core.return`s
+as its own `wasm.return` (CR11-W55).
+
+**The driver** (`bin/lib/core/managed-wasm`, `bin/core-kernel managed-compile wasm run|sample|census`):
+1. The scripts are planned and lowered by wasm-run's `wasm_prepare`.
+2. Each unit is compiled through the store of units (§39.12: the unit's bytes, its name, its module's hash, the compiler's
+   digest and the mutant).
+3. The packages are printed by repr/go into a copy of the evaluator's module (bin/lib/core/wasm-build's, with corewasm and
+   wai's light driver), and linked into the driver's `package main` by blank imports. The result is `waimc`.
+4. Each script is run by `waimc` (its refused units given to the evaluator) and by `waicore` (every unit on the evaluator),
+   and each row's verdict must be the same.
+
+**The check** (`managed-wasm sample`, test/core/kernel/managed-wasm.txt):
+- The list is the 15 core gc scripts that need no import and wasm-run-sample.wast (step 2), and i31.wast (step 3, below).
+- 96 modules: 56 lowered, and 40 that are invalid or malformed (their scripts expect that).
+- 54 units compiled, 2 refused (one handler, one `v128` constant), each run on the evaluator.
+- 1124 rows, 0 of the compiled driver's other than the evaluator's (2026-12-23, this host, arm64, stage 0; the whole
+  `sample` with its control, the heavy lock's wait included, took 1 min 5 s by `date -u`).
+- **The control:** the target's mutant `wasm-k32` writes an i32 constant one more. Over wasm-run-sample.wast it gives 12 other
+  verdicts, so the compiled functions are what runs. (Over struct.wast alone it gives none: its functions take their values
+  as parameters.)
+- **i31.wast** (step 3; `run --only`, at the tip): 7 modules, 7 lowered and compiled, among them the flat `$env` whose
+  global two gc modules import, and two `table.grow`s; 81 rows, 0 other than the evaluator's. These were two runs: the
+  list's first 16 scripts before a primitive's call could have results, i31.wast after. No unit of the first run has a
+  primitive's call with results, so the change touches none of them.
+- **The reading's pins** (the cure round): the gc scripts had neither an `if` without `else` nor a `br_table` inside nested
+  blocks, and they did not reach `select`, a signed compare or a global read before its set. The list now holds the reader's
+  three probes: managed-wasm-if.wast (an `if` with no else and no result, which printed `else { = }` and stopped the build,
+  H1), managed-wasm-ctl.wast (control, traps, packed fields, constants, `table.grow`, tail calls, exhaustion; a `br_table` to
+  three depths, whose cases a lazy map built after the labels' binding ended, one label too far out, H2; a `br_table` to a
+  loop's label, which was refused, the LOW) and managed-wasm-mw.wast (select, an i32 signed compare, `struct.get_s`, a global
+  read before a set of it). Over the three (`run --only`, 2026-12-23 07:15 UTC): 4 units, 4 compiled, 58 rows, 0 other than
+  the evaluator's. Their controls, each a one-line mutant of wasm.ae: the empty `set!` back (the build fails, `syntax error:
+  unexpected =`), the lazy map back (rows #7 and #8 of ctl fail), select's values swapped (2 rows), the compare unsigned (1),
+  `get_s` unsigned (3), `global.get` `:pure` (1). The whole list with the pins was not run here (the landing's).
+
+**The core testsuite's census** (the cure round, 2026-12-23 07:16-07:19 UTC, this host; the testsuite's root, the 258 scripts
+core-wasm runs, planned and lowered by `wasm_prepare`, each unit through `census`, the compiled ones emitted and built in one
+driver; not run):
+- 5237 modules: 2514 lowered, 2723 not (the validator's refusals: 2722 invalid, 1 `data count section required`; not
+  read one by one against their scripts' assertions here).
+- 2514 units: 2226 compiled, 288 refused by name. 276 a `v128` constant (250 of them simd_const.wast's, the rest SIMD scripts'
+  and relaxed_madd_nmadd.wast's), 12 an exception's handler or throw (8 `dc.prompt`, 4 `dc.abort`: try_table.wast 6,
+  instance.wast 3, throw.wast, throw_ref.wast, cast.wast). br_table.wast's and func.wast's units, which H2 refused
+  ("a branch to depth 1 of 1 labels"), compile.
+- The 2226 packages printed and built into one driver: 0 failing.
+
+**Linking a gc module with a flat one (step 3).** The compiled side, like the evaluator's managed side, runs a whole script
+in one wai machine. A gc module and the flat module it imports from are two instances of one store, as wai links them, so
+nothing stands between them: i31.wast's link is built here. What is not built is the link between the flat program (§22.10)
+and the managed side, where one instance would be in each. There, CR11-W50 (a) holds: the provider's later rows are
+refused by name (`gc-link`). §20's boundary, with an adapter for the import, a handle table for a reference that crosses, the
+table as a root and §36.4's uncollected cycles through it, is CR11-W50 (b). It needs a flat program that calls into
+the managed side, which neither driver has. In i31.wast the import is an immutable i32 global: no state is shared and no
+reference crosses, and the provider has no rows after the link, so nothing is refused there. Exempting an immutable,
+non-reference import from W50 would cost one test in the harness, and would be sound only where every import from that
+provider is an immutable non-reference global (the reading). It stays unbuilt (main, 2026-12-23): no script of the list needs it.
+
+**Not built:**
+- The link between the flat program and the managed side beyond CR11-W50's refusal (above).
+- Exceptions in compiled code (CR11-W51).
+- `v128` (SIMD stays the evaluator's leaves).
+- A measurement of speed.
+- A gate step.
+
+### 32.51 Decisions (Wasm; not ruled: what is built carries the recommended option)
+
+**CR11-W51: an exception's handler in a compiled unit.**
+- (a) **The unit refused by name and run on the evaluator, built.** The lowering writes `throw`, `throw_ref` and `rethrow`
+  as `dc.abort` (arbace/kernel/wasm.ae), and the target refuses every `dc.*`, so a unit that throws runs on the evaluator
+  too: a compiled function never throws. It is thrown through: an exception from a callee crosses a compiled frame as a Go
+  panic (`cw.Call`'s `cw.Throw`) that `cw.Guard` returns to wai as its `*Exn` (the reader's probe, with a block's value pending).
+  `Op.Run`'s `thrown` case (an evaluator's step that throws) is reached by no compiled unit today.
+- (b) A handler as a deferred `recover` around its block, with the labels it passes counted as the evaluator's `curSkip`.
+- *Recommended: (a) until a measurement asks for (b).*
+
+**CR11-W52: an operation the compiled side writes no code for.**
+- (a) **The evaluator's step, loaded from the operation's text by corewasm's loader and run in a scratch frame, built.** One
+  text of each instruction in the core. A float costs a call through a closure and two copies.
+- (b) A Go text of each instruction here as well: faster, but a second text of each, which the evaluator's would have to be
+  held equal to.
+- *Recommended: (a), with (b) only for an operation a profile names.*
+
+**CR11-W53: control.**
+- (a) **Go's labelled loops, the structured walk (32.4), built.** Wasm's control is already structured.
+- (b) The graph walk (32.20), as Python and JavaScript: needed only for suspensions, which Wasm (without stack switching)
+  has none of.
+- *Recommended: (a).*
+
+**CR11-W54: how a compiled function is found.**
+- (a) **wai's `RegisterAOT` by the module's SHA-256, as w2g's packages, built.** wai's machine runs it in place of its
+  interpreter.
+- (b) Through corewasm's attach, by the unit's key. This adds a second registry to wai's.
+- *Recommended: (a).*
+
+**CR11-W55: a return inside a block.**
+- (a) **The target renames its `core.return`s (`wasm.return`), built.** The shared walk is unchanged, and so are the five
+  other targets' keys.
+- (b) A hook in managedc's `next-k`. More general, but it moves every target's key for one target's need.
+- *Recommended: (a).*
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
