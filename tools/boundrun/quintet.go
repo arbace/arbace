@@ -30,6 +30,8 @@ type quintet struct {
 	*quartet
 	hs *coreworlds.Haskell
 	m  *hs.Machine
+	// hsAttached: the mode compiled's packages of the side's modules attached over corehs's registration (§36.34)
+	hsAttached bool
 }
 
 // changed is the types ts, copies, with f done to each of kind k at any depth but in a function's.
@@ -160,6 +162,14 @@ func (q *quintet) initHs(core bool) (st int) {
 			}
 		}
 	}
+	// the program run compiled (doc/core/SPEC.md §36.34): each module's package registers its closures over corehs's, which keeps
+	// those the compiler left (a closure refused, by name), so that what corehs's evaluator takes is counted elsewhere
+	if attach := hsCompiled(); core && attach != nil {
+		for _, a := range attach {
+			a()
+		}
+		q.hsAttached = true
+	}
 	if os.Getenv("CORE_BOUND_CONTROL") == "hs-wrong-width" {
 		s16 := []*corebound.Itype{{K: "int", Text: "s16", Bits: 16, Signed: true}}
 		q.hs.Expect("hs_narrow", s16, s16)
@@ -250,10 +260,17 @@ func runQuintet(path, mode string, o quintetRun) int {
 		// what the core run left to a reference machine: quartet's, and the side's closures left to hsi's interpreter (corehs.Taken)
 		ac := q.ag.AOTCountsOf()
 		taken, left := corehs.Taken()
+		jsMachine(ac.Static, ac.Dynamic)
+		// the mode compiled: what corehs's evaluator took, what it left to hsi's interpreter and what hsi refused to install (a tree of
+		// another shape) ran elsewhere than the side's packages (§36.34)
+		hsOwn := hs.AOTInstalled - taken
+		if compiledNow != nil {
+			elsewhere["hs"] += taken + len(left) + hs.AOTRefused
+		}
 		fb := 0
 		if core {
 			fb = scm.Compiles - compiles0 + ac.Static + ac.Dynamic + int(corepy.Left()) + len(left)
-			for _, on := range []bool{d.coreC, d.coreOCaml, q.coreJS, q.corePy, coreHs && taken > 0} {
+			for _, on := range []bool{d.coreC, d.coreOCaml, q.coreJS, q.corePy, coreHs && (taken > 0 || q.hsAttached && hsOwn > 0)} {
 				if !on {
 					fb++
 				}
@@ -276,6 +293,28 @@ func runQuintet(path, mode string, o quintetRun) int {
 		return 1
 	}
 	return q.hs.End(end, q.py.End(status))
+}
+
+// aotQuintet writes hsi's generator's Go of the Haskell side's modules (hs.GenAOT over the side's dump directory, every closure of
+// each) into out, a directory a module: bound-build --compiled reads from it the shape each compiled closure is registered at, the
+// tree's that hsi compiles the closure to (doc/core/SPEC.md §36.34). A closure hsi's generator refuses has no shape, and stays the
+// evaluator's.
+func aotQuintet(path, libs, out string) bool {
+	q, err := openQuintet(path, false, quintetRun{libs: libs})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "boundrun:", err)
+		return false
+	}
+	n, refused, err := q.m.GenAOT(q.root+"/"+attrOf(q.text, "hs", ":dump"), nil, out)
+	for _, r := range refused {
+		fmt.Println("refused\t" + r)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "boundrun quintet-aot:", err)
+		return false
+	}
+	fmt.Printf("quintet-aot: %d closures, %d refused\n", n, len(refused))
+	return true
 }
 
 // dumpQuintet writes the Scheme side's dump and jsi's IR print of the JavaScript side, as dumpTrio does; Python's is pyi's own

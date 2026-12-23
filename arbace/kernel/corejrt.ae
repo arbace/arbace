@@ -131,6 +131,25 @@
 (def ^:private RETURN ::return)
 (def ^:private CONTINUE ::continue)
 
+;; A continue out of a dc.wind: the wind's after region reads the turn's own arguments, so the next ones wait in slots of their
+;; own until it has run (the outermost such wind of the loop moves them on; an exit of the after region's own drops them).
+;; A hold is {:sig the continue's signal, :to (fn [] the loop's slots), :from (atom the waiting slots, nil: no such continue)}.
+(defn- held-slots
+  "The slots hold h's continues write, n of them in fs."
+  [fs h n]
+  (or @(:from h) (reset! (:from h) (vec (repeatedly n #(def-slot! fs (Object.)))))))
+
+(defn- wind-holds
+  "[cx HOLDS] for a wind's body: cx with a hold for each loop around the wind that no wind inside it holds yet."
+  [cx]
+  (let [plain (when (and (:loop cx) (not (:loop-hold cx))) {:sig CONTINUE :to (let [ls (:loop cx)] (fn [] ls)) :from (atom nil)})
+        named (into {} (for [[k {:keys [cont args hold]}] (:labels cx) :when (and cont (not hold))]
+                         [k {:sig cont :to (fn [] @args) :from (atom nil)}]))]
+    [(cond-> cx
+       plain (assoc :loop-hold plain)
+       (seq named) (update :labels #(reduce-kv (fn [m k h] (assoc-in m [k :hold] h)) % named)))
+     (cond-> (vec (vals named)) plain (conj plain))]))
+
 (defn- run-block
   "A block's steps as one function of the frame: the first signal a step gives, or nil."
   [steps]
@@ -624,8 +643,9 @@
       "scf.continue"
       (let [ls (or (:loop cx) (refuse "scf.continue outside a loop")) n (count rd)]
         (when (not= n (count ls)) (refuse "scf.continue: " n " values for " (count ls) " loop arguments"))
-        (fn [^objects fr]
-          (let [vs (mapv #(% fr) rd)] (dotimes [i n] (aset fr (int (ls i)) (vs i))) CONTINUE)))
+        (let [ls (if-let [h (:loop-hold cx)] (held-slots (:fs cx) h n) ls)]
+          (fn [^objects fr]
+            (let [vs (mapv #(% fr) rd)] (dotimes [i n] (aset fr (int (ls i)) (vs i))) CONTINUE))))
 
       "scf.if"
       (let [_ (when-not (= 2 (count regs)) (refuse "scf.if: two regions"))
@@ -670,7 +690,9 @@
       ;; dc 5 (CR9b-7 (a)): the after region runs on every exit of the body (a yield, an abort, a return, a break or a
       ;; continue out of it); an exit of the after region's own (a return, break, continue) replaces the pending one,
       ;; the body's exception included (JLS 14.20.2), and an abort out of it replaces it as the throw does
-      (let [[bb bo ba] (map-indexed (fn [i rg] (compile-block (assoc cx :yield (when (= i 1) r)) (region-block rg) nil)) regs)
+      (let [[in holds] (wind-holds cx)
+            [bb bo ba] (map-indexed (fn [i rg] (compile-block (assoc (if (= i 1) in cx) :yield (when (= i 1) r)) (region-block rg) nil)) regs)
+            holds (vec (filter #(deref (:from %)) holds))
             exit? (fn [s] (and (some? s) (not (identical? s YIELD))))]
         (when-not (= 3 (count regs)) (refuse "dc.wind: three regions"))
         (fn [fr]
@@ -686,7 +708,9 @@
               (let [sa ((:run ba) fr)]
                 (cond (exit? sa) sa
                       (identical? s YIELD) nil
-                      :else s))))))
+                      :else (do (doseq [h holds :when (identical? s (:sig h))]
+                                  (dorun (map (fn [to from] (aset ^objects fr (int to) (aget ^objects fr (int from)))) ((:to h)) @(:from h))))
+                                s)))))))
 
       ;; a deftype (CR9-9 (a)): its class and methods made at the unit's load (define-classes!, fill-bodies!); nil
       "unit.class" (fn [^objects fr] (when r (aset fr (int r) nil)) nil)
@@ -772,7 +796,7 @@
   "Block b in cx: {:run (fn [frame] signal) :args [SLOT ...]}; its arguments' slots defined first."
   [cx b mode]
   (let [args (mapv #(def-slot! (:fs cx) %) (block-args b))
-        cx (if (= mode :loop) (assoc cx :loop args) cx)
+        cx (if (= mode :loop) (assoc cx :loop args :loop-hold nil) cx)
         ops (k/block-ops b)
         steps (mapv #(compile-op cx %) ops)
         steps (if (and (:java cx) (not (:keep-values cx))) (dead-values-cleared (:fs cx) ops steps) steps)]
@@ -782,7 +806,7 @@
   "Block b as a clause of a closure inside cx's function: {:invoke (fn [parent self args] value)}."
   [cx b self req rest?]
   (let [fs (new-fs (:fs cx))
-        cx' (assoc cx :fs fs :yield nil :loop nil)
+        cx' (assoc cx :fs fs :yield nil :loop nil :loop-hold nil)
         cb (compile-block cx' b nil)
         slots (:args cb)
         n (count slots)
@@ -1044,7 +1068,7 @@
   frame's slot 0 parent; its block's arguments the arguments; its value its core.return's, nil when it ends."
   [cx b]
   (let [fs (new-fs (:fs cx))
-        cx' (assoc cx :fs fs :yield nil :loop nil :labels nil)
+        cx' (assoc cx :fs fs :yield nil :loop nil :loop-hold nil :labels nil)
         cb (compile-block cx' b nil)
         slots (:args cb)
         n (count slots)
@@ -1140,14 +1164,15 @@
 
       "scf.continue"
       (when (:label a)
-        (let [{:keys [cont args]} (or (get-in cx [:labels (:label a)]) (refuse "scf.continue to " (pr-str (:label a)) ", no such loop around"))
+        (let [{:keys [cont args hold]} (or (get-in cx [:labels (:label a)]) (refuse "scf.continue to " (pr-str (:label a)) ", no such loop around"))
               n (count rd)]
           (when-not cont (refuse "scf.continue to " (pr-str (:label a)) ": a block, no loop"))
-          (fn [^objects fr]
-            (let [vs (mapv #(% fr) rd) sl @args]
-              (when-not (= n (count sl)) (refuse "scf.continue: " n " values for " (count sl) " loop arguments"))
-              (dotimes [i n] (aset fr (int (sl i)) (vs i)))
-              cont))))
+          (let [held (when hold (held-slots (:fs cx) hold n))]
+            (fn [^objects fr]
+              (let [vs (mapv #(% fr) rd) sl (or held @args)]
+                (when-not (= n (count @args)) (refuse "scf.continue: " n " values for " (count @args) " loop arguments"))
+                (dotimes [i n] (aset fr (int (sl i)) (vs i)))
+                cont)))))
 
       "scf.switch"
       (let [cases (:cases a) n (count cases) d (:default a)

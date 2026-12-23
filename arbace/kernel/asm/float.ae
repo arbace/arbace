@@ -1,5 +1,5 @@
 (ns arbace.kernel.asm.float
-  "IEEE 754's binary32 and binary64 operations, exact, in the default rounding mode (to nearest, ties to even), for the meaning table's
+  "IEEE 754's binary32 and binary64 operations, exact, in the rounding mode *mode* (by default to nearest, ties to even), for the meaning table's
   interpreter (CRS23 A6; doc/core/SPEC.md §45): a value is its bits, a binary32's in the low 32 of a number; each operation gives its
   bits and the exceptions it raises, a mask NV 16, DZ 8, OF 4, UF 2, NX 1, underflow detected after rounding. Which NaN an operation
   gives is not said by it (§44.4): here the first NaN operand made quiet, or the negative default NaN, which no instruction set's row
@@ -10,6 +10,15 @@
 
 (def formats "p: the significand's bits with the hidden one; e: the exponent's" '{f32 {:p 24 :e 8} f64 {:p 53 :e 11}})
 (def NV 16) (def DZ 8) (def OF 4) (def UF 2) (def NX 1)
+
+(def ^:dynamic *mode* "How a result is rounded: 0 to nearest, ties to even, 1 towards zero, 2 down, 3 up, 4 to nearest, ties away from zero." 0)
+(defn- up?
+  "Whether the magnitude of a number of sign S is rounded up: its last bit kept is ODD, what is left out is not 0 when INEXACT and stands to a half as C to 0."
+  [s inexact c odd]
+  (let [c (long c)]
+    (and inexact (case (long *mode*) 0 (or (pos? c) (and (zero? c) odd)) 1 false 2 (= 1 s) 3 (= 0 s) 4 (>= c 0)
+                   (throw (ex-info (str "float: " *mode* " is no rounding mode") {:asm/class :word}))))))
+(defn- no-sum "The sign of a sum of two numbers that is zero, and theirs differ." [] (if (= 2 *mode*) 1 0))
 
 (defn- big ^BigInteger [x] (if (instance? BigInteger x) x (BigInteger/valueOf (long x))))
 (def ^:private ^BigInteger one BigInteger/ONE)
@@ -69,7 +78,7 @@
               (let [n (if (<= q 0) (.shiftLeft num (int (- q))) num) d (if (<= q 0) den (.shiftLeft den (int q)))
                     qr (.divideAndRemainder n d) m ^BigInteger (aget qr 0) r ^BigInteger (aget qr 1)
                     c (.compareTo (.shiftLeft r 1) d)
-                    up (or (pos? c) (and (zero? c) (.testBit m 0)))]
+                    up (up? s (not (zero? (.signum r))) c (.testBit m 0))]
                 [(if up (.add m one) m) (not (zero? (.signum r)))]))
         [mu _] (rnd (- e (dec p)))
         tiny (< (+ e (if (> (.bitLength ^BigInteger mu) p) 1 0)) emin)
@@ -81,7 +90,8 @@
       [(pack f s 0 m) fl]
       (let [ex (+ (long q) (dec p) (bias f))]
         (if (> (- ex (bias f)) emax)
-          [(inf f s) (bit-or fl OF NX)]
+          ;; the greatest number where the mode does not go away from zero
+          [(if (up? s true 1 true) (inf f s) (pack f s (- (bit-shift-left 1 (long (:e (format f)))) 2) (.subtract (pow2 (dec p)) one))) (bit-or fl OF NX)]
           [(pack f s ex (.subtract m (pow2 (dec p)))) fl])))))
 
 (defn- exact "The value M * 2^Q, its sign S, rounded to F." [f s ^BigInteger m ^long q]
@@ -97,12 +107,12 @@
         (cond (and (= :inf (:cls x)) (= :inf (:cls y))) (if (= (:s x) (:s y)) [(inf f (:s x)) 0] [(default-nan f) NV])
               (= :inf (:cls x)) [(inf f (:s x)) 0]
               (= :inf (:cls y)) [(inf f (:s y)) 0]
-              (and (= :zero (:cls x)) (= :zero (:cls y))) [(zero f (if (= 1 (:s x) (:s y)) 1 0)) 0]
+              (and (= :zero (:cls x)) (= :zero (:cls y))) [(zero f (if (= (:s x) (:s y)) (:s x) (no-sum))) 0]
               (= :zero (:cls x)) [(out f (bits-of f b)) 0]
               (= :zero (:cls y)) [(out f (bits-of f a)) 0]
               :else (let [q (min (long (:q x)) (long (:q y)))
                           sum (.add (.shiftLeft (signed x) (int (- (long (:q x)) q))) (.shiftLeft (signed y) (int (- (long (:q y)) q))))]
-                      (if (zero? (.signum sum)) [(zero f 0) 0] (exact f (if (neg? (.signum sum)) 1 0) (.abs sum) q)))))))
+                      (if (zero? (.signum sum)) [(zero f (no-sum)) 0] (exact f (if (neg? (.signum sum)) 1 0) (.abs sum) q)))))))
 
 (defn- neg-bits [f v] (.xor (bits-of f v) (pow2 (dec (width f)))))
 
@@ -154,14 +164,14 @@
       (cond invalid [(default-nan f) NV]
             (cls :inf) (if (and (= :inf (:cls z)) (not= ps (:s z))) [(default-nan f) NV] [(inf f ps) 0])
             (= :inf (:cls z)) [(inf f (:s z)) 0]
-            (cls :zero) (if (= :zero (:cls z)) [(zero f (if (= 1 ps (:s z)) 1 0)) 0] [(out f (bits-of f c)) 0])
+            (cls :zero) (if (= :zero (:cls z)) [(zero f (if (= ps (:s z)) ps (no-sum))) 0] [(out f (bits-of f c)) 0])
             :else (let [pm (.multiply ^BigInteger (:m x) ^BigInteger (:m y)) pq (+ (long (:q x)) (long (:q y)))
                         pv (if (= 1 ps) (.negate pm) pm)]
                     (if (= :zero (:cls z))
                       (exact f ps pm pq)
                       (let [q (min pq (long (:q z)))
                             sum (.add (.shiftLeft pv (int (- pq q))) (.shiftLeft (signed z) (int (- (long (:q z)) q))))]
-                        (if (zero? (.signum sum)) [(zero f 0) 0] (exact f (if (neg? (.signum sum)) 1 0) (.abs sum) q)))))))))
+                        (if (zero? (.signum sum)) [(zero f (no-sum)) 0] (exact f (if (neg? (.signum sum)) 1 0) (.abs sum) q)))))))))
 
 (defn- key-of "A non-NaN's order as an integer, both zeros 0." ^BigInteger [f v]
   (let [b (bits-of f v) mag (.clearBit b (int (dec (width f))))]
@@ -200,7 +210,7 @@
           [(.longValue ^BigInteger n) (if inexact NX 0)])))))
 
 (defn- rint
-  "Format F's A rounded to an integral value, ties to even: [BITS FLAGS], NX when it changes (IEEE's roundToIntegralExact), NV for a
+  "Format F's A rounded to an integral value: [BITS FLAGS], NX when it changes (IEEE's roundToIntegralExact), NV for a
   signalling NaN; a zero keeps its sign."
   [f a]
   (let [x (unpack f a)]
@@ -212,7 +222,7 @@
               [(out f (bits-of f a)) 0]
               (let [d (pow2 (- q)) qr (.divideAndRemainder m d) n ^BigInteger (aget qr 0) r ^BigInteger (aget qr 1)
                     c (.compareTo (.shiftLeft r 1) d)
-                    n (if (or (pos? c) (and (zero? c) (.testBit n 0))) (.add n one) n)]
+                    n (if (up? (:s x) (not (zero? (.signum r))) c (.testBit n 0)) (.add n one) n)]
                 [(first (exact f (:s x) n 0)) (if (zero? (.signum r)) 0 NX)])))))))
 
 (defn- from-int "The integer V of type T rounded to format F." [f t v]

@@ -18,11 +18,14 @@
 (def ^:private rungs "test/core/kernel/cfacts-ptr-rungs.c")
 (def ^:private twice "test/core/kernel/cfacts-ptr-twice.c")
 
-(defn- answer "A parameter's answer as the fixture writes it." [{:keys [shape cause length borrow] nul :null}]
+(defn- answer "A parameter's answer as the fixture writes it." [{:keys [shape cause length borrow obstacles] nul :null}]
   (if cause
     (str "- " (name (first cause)) (when (and (#{:passed-out :passed-to :pass-builtin :source} (first cause)) (second cause))
                                      (str " " (let [d (second cause)] (if (keyword? d) (name d) d)))))
-    (str (name shape) (when nul " null") (when length (str " len " (:name length) (when (:inclusive length) "="))) (when borrow (str " borrow " (name (first borrow)))))))
+    (str (name shape) (when nul " null") (when length (str " len " (:name length) (when (:inclusive length) "="))) (when borrow (str " borrow " (name (first borrow))
+                                                                                                                      (let [more (sort (map name (disj obstacles (first borrow))))]
+                                                                                                                        (when-not (#{:from-parameter :passed-to} (first borrow))
+                                                                                                                          (when (seq more) (str " also " (str/join " " more))))))))))
 
 (defn- answers [u opts] (into (sorted-map) (for [p (facts/pointer-params u opts)] [(str (:fn p) "." (:name p)) (answer p)])))
 
@@ -146,6 +149,16 @@
       (say (and (= "- declined" (g "pairs.base")) (= "- from-parameter" (g "swap.a"))) "a parameter declined: what it gives falls with it")
       (say (= ["- declined" "- passed-to sturm" "- passed-to bisect" "slice len n"] (map h ["sturm.c" "bisect.c" "halve.c" "bisect.b"]))
            "a parameter declined: what is passed to it falls with it, around the cycle"))
+    ;; :obstacles: all that a :borrow rests on, through the passes too; two names alone where the borrow is free without that rule
+    (let [obs (fn [u opts] (into (sorted-map) (for [p (facts/pointer-params u opts)] [(str (:fn p) "." (:name p)) [(boolean (:borrow p)) (:obstacles p)]])))
+          o (obs u {:whole? true})
+          units (concat (for [f (review-files root)] [f (raised root (str review "/" f) 1) (whole-of f)]) [["params" u {:whole? true}] ["rungs" ru {:whole? true}]])
+          bad (for [[f fu opts] units
+                    :let [all (obs fu opts) free (binding [facts/*ptr-rule-off* :two-names] (obs fu opts))]
+                    [k [b ks]] all :when (not (and (= b (boolean (seq ks))) (= (and b (not (first (free k)))) (= #{:two-names} ks))))] [f k ks])]
+      (say (= [#{:two-names} #{:two-names} #{:address-kept :two-names} #{:address-kept :two-names} nil]
+              (map #(second (o %)) ["copy.d" "across.d" "twin.d" "over.d" "both.a"])) "the obstacles: copy.d across.d twin.d over.d both.a")
+      (say (empty? bad) (str "two names alone where the borrow is free without them" (when (seq bad) (str ": not " (pr-str (take 5 bad)))))))
     (let [base (answers u {:whole? true})
           off (fn [r] (mapv first (differences base (binding [facts/*ptr-rule-off* r] (answers u {:whole? true})))))
           line (fn [r rows c]
