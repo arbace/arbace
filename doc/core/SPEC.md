@@ -1350,6 +1350,17 @@ unit, one integer (CS-volatile-7), through accessors of its own, `S_vget_f(w: U)
 rustc splits at opt-level 2 (643 of 3000 samples torn in object-volatile.c's `set_reg`; none by the unit). Each pointer read on the way of
 `p->a->b` is an access of its own; an old value `x++` yields is read once. An access of an `_Atomic` object is refused by name
 (CS-volatile-8), its address and the atomic builtins on it not. The store that initializes a volatile local is its `let`.
+A pointer read by read_volatile has its type named (`read_volatile::<*mut i32>(..)`): inside another access rustc inferred `*const` (E0308;
+c2r-rustc's control `volatile-infer`: rust-front accepts it, a gap of its types judge).
+
+**A packed struct's member** may stand under its type's alignment, and read_volatile of a misaligned pointer is undefined (rustc's debug
+build stops, 134). Where a packed struct on the way to the place leaves it less than its type needs (`:cap` in c2r's place), the access goes
+through `c2r_rt::Unaligned<T>`, a `#[repr(C, packed)]` struct of the one field: `read_volatile(&raw const p.v as *const Unaligned<i32>).0`, once
+and in order. **A named limit:** its alignment is 1, so the machine may make the access in parts; Rust has no stable unaligned volatile
+access. A bit-field there is read by its run's bytes where its unit would be misaligned. An access through a pointer to such a member
+(`int *q = &p.v; *q`, READ_ONCE(p.v)'s cast) is neither refused nor split, volatile or plain: its type says it is aligned. C leaves the
+pointer undefined (C23 6.3.2.3) and gcc warns of it (-Waddress-of-packed-member). **A gap, older than this:** a pointer to a type GNU's `aligned`
+lowers (`typedef int __attribute__((aligned(1))) u; *(u *)q`) is defined in GNU C, and c2r prints it as an aligned one's access, plain or volatile.
 
 **Go (cf2g, cgo).** A plain access: Go has no volatile. ci's programs run one goroutine at a time and take no asynchronous signal, so
 no run can tell; CR4b-Q16 (a) keeps a volatile Go variable's read where C names it alone. A program of two OS threads would need
@@ -1357,6 +1368,10 @@ sync/atomic here.
 
 **Committed node programs** built before the mark (the clib libraries' nodes.ae, the kernel fixtures' .nodes) stay valid input: their
 volatile accesses are plain in them until each is built again.
+
+**Decision CS-volatile-9 (not ruled), the misaligned access's form.** (a) The packed wrapper, as built: one form for integers, floats,
+pointers (which keep their provenance) and structs; (b) `[u8; N]` with from_ne_bytes and to_ne_bytes, which a pointer or a struct needs a
+transmute for. Recommended: (a).
 
 **Decisions** (CS-volatile-1 to 8 confirmed as built by the user, 2026-12-22; CS-volatile-6 ruled (b) the same day: the key added to
 rust-c2r-core, the pack exported again, then c2r's programs print volatile accesses by default, not built yet):
@@ -1392,7 +1407,7 @@ load beside one still shared) and the mutants `volatile-drop`, `volatile-merge`,
 `native-exe-sample`'s volsig (a loop waits for what a SIGALRM handler writes; `volatile-merge` never ends) and volov (an overflow builtin's object a handler writes; the control
 reads the answer back from it) and vollv (109 lvalue forms
 against counts made by hand); `llvm-sample`'s llvm-volatile.ll; `c2r-sample`'s c2r-volatile.c, its counts pinned, its
-plain printing refused by them; the oracle tier's `c2r-objects-judge volatile` (a wait for a handler's store: printed plain, rustc at
+plain printing refused by them, and a packed member's printed as an aligned one's (`volatile-aligned`); the oracle tier's `c2r-objects-judge volatile` (a wait for a handler's store: printed plain, rustc at
 opt-level 1 reads it once and the wait never ends; by its bytes, a bit-field is torn at opt-level 2) and `atomic-object` (refused by name).
 A text with volatile accesses is judged there at both levels.
 
@@ -4575,7 +4590,7 @@ Its facts are now kept by a key over what they are made of (the front's code, co
 core_pass_cache, as lib-unit's; before, the cache had no key and a change of the front would have read it stale). The 701 keys exported over it
 took 18 minutes, all of them the bodies.
 
-**Decision RT-3 (not ruled), the cache in one worktree.** Its key and its facts name the module files by their absolute paths, so each worktree
+**Decision RT-3 (taken by the coordinator as built), the cache in one worktree.** Its key and its facts name the module files by their absolute paths, so each worktree
 pays the pass once. (a) As built; (b) paths relative to core's tree, and the cache in the main checkout's `.tmp/` beside the packs. Recommended: (b), when
 the next worktree needs an export.
 

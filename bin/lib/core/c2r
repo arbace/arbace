@@ -607,15 +607,15 @@ c2r_shim_pin() {
   return $bad
 }
 
-# c2r_volatile_pin FILE RS: 0 when each `c2r-volatile: FUNCTION READS WRITES` line of FILE (doc/core/SPEC.md §12.11: what no
-# run shows, the volatile accesses of a function's printed text) is RS's count of read_volatile and write_volatile there;
-# else each other one on a line, 1
+# c2r_volatile_pin FILE RS: 0 when each `c2r-volatile: FUNCTION READS WRITES [SPLIT]` line of FILE (doc/core/SPEC.md §12.11: what
+# no run shows, the volatile accesses of a function's printed text) is RS's count of read_volatile and write_volatile there, and
+# of the pointers to c2r_rt::Unaligned they go through (none said: 0); else each other one on a line, 1
 c2r_volatile_pin() {
   sed -n 's/^ *\/\* c2r-volatile: \(.*\) \*\/$/\1/p' "$1" | awk '
-    function put() { if (n != "") got[n] = r " " w }
-    NR == FNR { want[$1] = $2 " " $3; next }
-    /^ *(pub )?(unsafe )?(extern "C" )?fn / { put(); n = $0; sub(/.*fn /, "", n); sub(/\(.*/, "", n); r = w = 0 }
-    { t = $0; r += gsub(/read_volatile\(/, "", t); w += gsub(/write_volatile\(/, "", t) }
+    function put() { if (n != "") got[n] = r " " w " " u }
+    NR == FNR { want[$1] = $2 " " $3 " " ($4 + 0); next }
+    /^ *(pub )?(unsafe )?(extern "C" )?fn / { put(); n = $0; sub(/.*fn /, "", n); sub(/\(.*/, "", n); r = w = u = 0 }
+    { t = $0; u += gsub(/(mut|const) c2r_rt::Unaligned/, "", t); r += gsub(/read_volatile(::<[^(]*>)?\(/, "", t); w += gsub(/write_volatile\(/, "", t) }
     END { put(); for (f in want) if (want[f] != got[f]) { print f ": " (f in got ? got[f] : "not printed") ", not " want[f]; bad = 1 } exit bad }' - "$2"
 }
 
@@ -634,7 +634,7 @@ c2r_tidy_pin() {
 c2r_verdict() { awk -F'\t' -v n="$2" '$1 == n' "$1/judge/verdict.tsv" | head -1 | cut -f"$3"; }
 
 run_c2r_sample() {
-  local only= controls= texts= cw t0 l n rc=0 tr jobs=${C2R_JOBS:-2}
+  local only= controls= texts= cw t0 l n f rc=0 tr jobs=${C2R_JOBS:-2}
   while [ $# -gt 0 ]; do
     case $1 in
       --texts) texts=1; shift ;; # the programs raised and printed alone ($work/c2r/c2r.tsv, rs/): c2r-tools' texts (§15.6)
@@ -730,16 +730,20 @@ run_c2r_sample() {
     else echo "   ok   control shim $id: a planted text refused"; fi
   done < "$cw/c2r.tsv"
   # the pinned volatile accesses (c2r_volatile_pin, SPEC §12.11) of the fixture's text, and its negative control: the fixture
-  # raised once more, its text alone, with every access plain (C2R_FAULT=volatile-plain), must fail the check
+  # raised once more, its text alone, with every access plain (C2R_FAULT=volatile-plain), then a packed struct's as an aligned
+  # place's (volatile-aligned), must fail the check
   while IFS=$'\t' read -r id n _; do
     [ -f "$root/$id" ] && grep -q '^ */\* c2r-volatile: ' "$root/$id" || continue
     if l=$(c2r_volatile_pin "$root/$id" "$cw/rs/$n.rs" 2>&1); then echo "   ok   volatile $id: $(grep -c '^ */\* c2r-volatile: ' "$root/$id") functions' accesses as pinned"
     else echo "   FAIL volatile $id: $(tr '\n' ';' <<< "$l")"; rc=1; fi
-    rm -rf "$cw/vol"; mkdir -p "$cw/vol"; printf '%s\t%s\tgnu23\t\t%s\n' "$id" "$root" "$id" > "$cw/vol/list.tsv"
-    (export C2R_FAULT=volatile-plain; c2r_raise "$cw/vol" 1) > "$cw/vol/raise.out" 2>&1
-    if [ ! -s "$cw/vol/rs/p0.rs" ]; then echo "   FAIL control volatile $id: no text raised ($cw/vol/raise.out)"; rc=1
-    elif l=$(c2r_volatile_pin "$root/$id" "$cw/vol/rs/p0.rs" 2>&1); then echo "   FAIL control volatile $id: plain accesses pass"; rc=1
-    else echo "   ok   control volatile $id: its accesses printed plain refused ($(wc -l <<< "$l") functions)"; fi
+    for f in volatile-plain volatile-aligned; do
+      [ $f = volatile-plain ] || grep -q '^ */\* c2r-volatile: [^ ]* [0-9]* [0-9]* [0-9]* \*/' "$root/$id" || continue
+      rm -rf "$cw/vol"; mkdir -p "$cw/vol"; printf '%s\t%s\tgnu23\t\t%s\n' "$id" "$root" "$id" > "$cw/vol/list.tsv"
+      (export C2R_FAULT=$f; c2r_raise "$cw/vol" 1) > "$cw/vol/raise.out" 2>&1
+      if [ ! -s "$cw/vol/rs/p0.rs" ]; then echo "   FAIL control $f $id: no text raised ($cw/vol/raise.out)"; rc=1
+      elif l=$(c2r_volatile_pin "$root/$id" "$cw/vol/rs/p0.rs" 2>&1); then echo "   FAIL control $f $id: its text passes"; rc=1
+      else echo "   ok   control $f $id: its text refused ($(wc -l <<< "$l") functions)"; fi
+    done
   done < "$cw/c2r.tsv"
   # the pinned texts of c2r's last pass (c2r_tidy_pin, §15.6.7), and its negative control: raised once more, its text alone,
   # with the rules left out (C2R_FAULT=tidy), every pinned line must be refused

@@ -495,7 +495,8 @@
     (cond (nil? s) nil
           (static-over nm) (field-0 s)
           :else (if-let [w (static-word nm)] (symbol (str s "." w)) s))))
-(defn- align-type [n r] (let [w (rt! (str "Align" n)) x (ty-form r)] (if (vector? x) (list w :of x) (list w x))))
+(defn- align-wrap "Type r in c2r_rt's wrapper named h." [h r] (let [w (rt! h) x (ty-form r)] (if (vector? x) (list w :of x) (list w x))))
+(defn- align-type [n r] (align-wrap (str "Align" n) r))
 (defn- align-init [n x] (list (symbol "c2r_rt" (str "Align" n)) x))
 
 (defn- rsize "A Rust type's size in bytes, repr(C)'s." [r]
@@ -1574,9 +1575,12 @@
 (defn- dot "Field f of form x: f a symbol, or an anonymous member's path (a vector of fields, anon-path's)." [x f]
   (if (vector? f) (reduce #(list '. %1 %2) x f) (list '. x f)))
 
+(defn- cap-of "The lesser of two alignments, nil none given." [a b] (if (and a b) (min (long a) (long b)) (or a b)))
+
 (defn- member-of
   "A struct member's field: {:f FIELD :t C-TYPE} of the place.member or place.arrow op over Rust struct type r; FIELD a path
-  (a vector, dot's) for a member of an anonymous member (anon-path), :union when a union is on the way."
+  (a vector, dot's) for a member of an anonymous member (anon-path), :union when a union is on the way, :cap the alignment a
+  packed struct on the way leaves it."
   [op r]
   (let [a (attrs op)
         nm (or (get-in a [:c.res :name]) (get-in a [:c.res :member :name]) (machine! :shape (str "a member of no name " (pr-str (:c.res a)))))
@@ -1592,15 +1596,17 @@
         ;; a union anywhere on the way: the record the path starts in (816's review, H1), an anonymous one, the last
         union (boolean (or (:union r) (and (seq via) (:union r0)) (some #(:union (:r %)) via)))
         path (fn [f] (if (seq pre) (conj pre f) f))
+        ;; the least alignment a packed struct on the way leaves the member (:spacked), or nil (volatile-of)
+        cap (reduce cap-of nil (for [x (cons r0 (map :r via))] (do (struct-members (:struct x)) (get @(:spacked *p*) (:struct x)))))
         b (bit-of (:struct r) nm)]
     (if b
       ;; a bit-field: its run's field, read and written through the accessors
-      {:f (path (:run b)) :t (or (:c.type a) (:t (first (filter #(= nm (:name %)) (:members (get (:recs *p*) (:struct r))))))) :union union
+      {:f (path (:run b)) :cap cap :t (or (:c.type a) (:t (first (filter #(= nm (:name %)) (:members (get (:recs *p*) (:struct r))))))) :union union
        :bit (assoc b :get (acc-name (:name r) nm "get") :set (acc-name (:name r) nm "set") :key [(:struct r) nm]
                    :vget (acc-name (:name r) nm "vget") :vset (acc-name (:name r) nm "vset"))}
       (let [m (or (first (filter #(= nm (:name (:m %))) (struct-members (:struct r)))) (machine! :shape (str "no member " nm)))]
         ;; an array member its field's type (a flexible one's [T; 0], member-r)
-        (cond-> {:f (path (:f m)) :t (or (:c.type a) (:t (:m m))) :union union} (vector? (:r m)) (assoc :r (:r m)))))))
+        (cond-> {:f (path (:f m)) :cap cap :t (or (:c.type a) (:t (:m m))) :union union} (vector? (:r m)) (assoc :r (:r m)))))))
 
 (defn- place-r "A place's Rust type: its C type's, or the pointee's where the unit gives the place no C type." [p]
   (or (:r p) (if (:t p) (rtype (:t p)) (machine! :shape "a place of no type"))))
@@ -1727,7 +1733,7 @@
                       (:vplace arr) (let [vp (:vplace arr)]
                                       {:p (list :index (list '. (:p vp) 'v) (vix)) :t (:c.type (attrs op))
                                        :r (when-not (:c.type (attrs op)) (:vec (place-r vp))) :fx (fx vp i)
-                                       :local (:local vp) :static (:static vp) :unsafe (:unsafe vp) :smut (:smut vp) :rvalue (:rvalue vp)})
+                                       :cap (:cap vp) :local (:local vp) :static (:static vp) :unsafe (:unsafe vp) :smut (:smut vp) :rvalue (:rvalue vp)})
                       (vec-t? (:t arr)) {:p (list :index (list '. (:e arr) 'v) (vix)) :t (:c.type (attrs op))
                                          :r (when-not (:c.type (attrs op)) (:vec (:t arr))) :fx (fx arr i) :rvalue true}
                       ;; an array of size 0 (a flexible member, gcc's zero-length array): indexed through its address, as C
@@ -1742,7 +1748,7 @@
                                  (if (neg? (compare (:c i) 0)) (machine! :index "a negative constant index") (lit-form (:c i) 'u64))
                                  (list 'as (:e (to-int i 'i64)) 'usize))]
                         {:p (list :index (:p (:arr arr)) ix) :t (:c.type (attrs op)) :r (when-not (:c.type (attrs op)) (second (place-r (:arr arr))))
-                         :fx (fx arr i)
+                         :fx (fx arr i) :cap (:cap (:arr arr))
                          :local (:local (:arr arr)) :static (:static (:arr arr)) :sstatic (:sstatic (:arr arr)) :unsafe (:unsafe (:arr arr)) :smut (:smut (:arr arr))
                          :vix (or (nil? (:c i)) (:vix (:arr arr)))})
                       (ptr-t? (:t arr)) {:p (list '* (offset-form arr i '+)) :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true}
@@ -1754,14 +1760,14 @@
                          (ptr-t? (:t v)) {:p (list '* (:e v)) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true}
                          :else (machine! :pointer "a dereference of no pointer")))
     "place.member" (let [[v] args
-                         {:keys [f t union bit] mr :r} (member-of op (if (:p v) (place-r v) (:t v)))
+                         {:keys [f t union bit cap] mr :r} (member-of op (if (:p v) (place-r v) (:t v)))
                          mr (or (:r bit) mr)
                          ;; the C side's own reading (c-union-member): a member through a union, for the S check
                          _ (when (= :union (c-union-member (:t v) (get-in (attrs op) [:c.res :name] (get-in (attrs op) [:c.res :member :name]))))
                              (swap! *f* update :union-member (fnil conj []) (dot '_ f)))]
                      ;; a union's member: an unsafe read (a write too, one block an access)
                      (if (:p v)
-                       (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))
+                       (cond-> (dissoc (assoc v :p (dot (get (:alias @*f*) (:p v) (:p v)) f) :t t :r mr :cap (cap-of (:cap v) cap)) :sbase :bit) union (assoc :unsafe true) bit (assoc :bit bit))
                        (let [m (cond-> {:p (dot (:e v) f) :t t :r mr :fx (:fx v) :rvalue true :unsafe union} bit (assoc :bit bit))]
                          ;; a value's member no place op consumes (`({ ..; t; }).x - 1`: cstruct loads it nowhere): read
                          (if (some place-cons (get *cons* (first (results op))))
@@ -1777,17 +1783,19 @@
                                     (let [r (:ptr (:t v))
                                           _ (when-not (struct-t? r) (machine! :aggregate "a member of no struct"))
                                           ;; K3-S3: a member of an anonymous member through its path (anon-path)
+                                          r0 r
                                           [via r] (or (anon-path r nm) [[] r])
                                           m (or (first (filter #(= nm (:name (:m %))) (struct-members (:struct r)))) (machine! :shape (str "no member " nm)))
                                           mt (c-member (:of v) nm)]
                                       (assoc (read-place (volatile-if (qualified? mt :volatile)
                                                                       {:p (dot (list '* (:e v)) (if (seq via) (conj (mapv :f via) (:f m)) (:f m)))
+                                                                       :cap (reduce cap-of nil (map #(get @(:spacked *p*) (:struct %)) (cons r0 (map :r via))))
                                                                        :r (:r m) :fx (:fx v) :unsafe true :atomic (qualified? mt :atomic)}))
                                              :of (points-to mt))))
                                   (assoc v :of (operand-to op 0)) (butlast names))]
                     (when-not (ptr-t? (:t v)) (machine! :pointer "an arrow of no pointer"))
-                    (let [{:keys [f t bit] mr :r} (member-of op (:ptr (:t v)))]  ; through the pointer: unsafe already
-                      (cond-> {:p (dot (list '* (:e v)) f) :t t :r (or (:r bit) mr) :fx (:fx v) :unsafe true} bit (assoc :bit bit))))
+                    (let [{:keys [f t bit cap] mr :r} (member-of op (:ptr (:t v)))]  ; through the pointer: unsafe already
+                      (cond-> {:p (dot (list '* (:e v)) f) :t t :r (or (:r bit) mr) :cap cap :fx (:fx v) :unsafe true} bit (assoc :bit bit))))
     ;; GNU's __real__ and __imag__ (818-D2): the complex place's or value's part (ci's builder's, the real part first)
     "num.part" (let [[v] args
                      r (if (:p v) (place-r v) (:t v))
@@ -1824,6 +1832,27 @@
           (and (seq? x) (= '* (first x)) (= 2 (count x))) (second x)
           :else (list '&raw mut x))))
 
+(defn- split-ptr "The address of a split? place as its Unaligned's." [p mut]
+  (let [r (volatile-of p mut)] (list 'as r (list (if (= mut 'const) '*const '*mut) (align-wrap "Unaligned" (place-r p))))))
+
+(defn- split?
+  "Whether the volatile place p may stand under its type's alignment: a member of a packed struct, or of one inside it (:cap).
+  A pointer's pointee has its type's, as C has it (6.5.4.2: a pointer to such a member is the program's own fault). A bit-field's
+  run is bytes. C2R_FAULT volatile-aligned (c2r-volatile.c): no, the access of a misaligned pointer rustc's debug build stops at."
+  [p]
+  (and (:cap p) (not (:bit p)) (< (long (:cap p)) (long (ralign (place-r p)))) (not (fault? "volatile-aligned"))))
+
+(defn- vol-read
+  "The read_volatile of place p, once: its type named when it is a pointer (rustc infers *const from an address wanted, E0308 for
+  what a `*mut` holds; C2R_FAULT volatile-infer: not named); a split? one's as c2r_rt::Unaligned<T>, a packed struct of
+  alignment 1, T its one field: the same bytes, which the machine may access in parts (SPEC §12.11)."
+  [p]
+  (let [t (place-r p)]
+    (cond (split? p) (list '. (list 'core.ptr/read_volatile (split-ptr p 'const)) 0)
+          (and (ptr-t? t) (not (:bit p)) (not (fault? "volatile-infer")))
+          (list (list :turbofish 'core.ptr/read_volatile (ty-form t)) (volatile-of p 'const))
+          :else (list 'core.ptr/read_volatile (volatile-of p 'const)))))
+
 (defn- unit-ptr
   "The address of a volatile bit-field's unit (bit-runs' :unit), from its run's."
   [p mut]
@@ -1831,8 +1860,9 @@
     (swap! (:vbits *p*) conj (:key (:bit p)))
     (list 'as (if (zero? (long off)) q (list '.wrapping_add (list 'as q (ty-form {:ptr 'u8})) (list :lit off 'usize))) (ty-form {:ptr u}))))
 
-(defn- unit? "Whether p is a volatile bit-field read and written by its unit. C2R_FAULT volatile-bytes: by its run's bytes." [p]
-  (and (:vol p) (:unit (:bit p)) (not (fault? "volatile-bytes"))))
+(defn- unit? "Whether p is a volatile bit-field read and written by its unit (not one a packed struct around its own leaves
+  misaligned). C2R_FAULT volatile-bytes: by its run's bytes." [p]
+  (and (:vol p) (:unit (:bit p)) (>= (long (or (:cap p) 8)) (long (:w (:unit (:bit p))))) (not (fault? "volatile-bytes"))))
 
 (defn- read-place [p]
   (when (:fnval p) (machine! :shape "a function read"))
@@ -1844,7 +1874,7 @@
                       ;; a volatile object's: core::ptr::read_volatile (a bit-field's of its unit, or of its run when it has none)
                       (unit? p) (in-unsafe (list (:vget (:bit p)) (list 'core.ptr/read_volatile (unit-ptr p 'const))))
                       (:vol p)
-                      (in-unsafe (let [r (list 'core.ptr/read_volatile (volatile-of p 'const))] (if (:bit p) (list (:get (:bit p)) r) r)))
+                      (in-unsafe (let [r (vol-read p)] (if (:bit p) (list (:get (:bit p)) r) r)))
                       ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
                       (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
                       ;; a bit-field: its getter on its run's bytes (a copy)
@@ -1893,6 +1923,7 @@
                 (let [{:keys [w u]} (:unit (:bit p)) q (unit-ptr p 'mut)]
                   (list 'core.ptr/write_volatile q
                         (list (:vset (:bit p)) e (if (= (* 8 (long w)) (:bits (:bit p))) (list :lit 0 u) (list 'core.ptr/read_volatile q)))))
+                (split? p) (list 'core.ptr/write_volatile (split-ptr p 'mut) (list 'c2r_rt/Unaligned e))
                 (:vol p)
                 (list 'core.ptr/write_volatile (volatile-of p 'mut)
                       (if (:bit p) (list (:set (:bit p)) (list 'core.ptr/read_volatile (volatile-of p 'const)) e) e))
@@ -1960,7 +1991,7 @@
     (let [q (fresh! "q")
           f (list '&raw 'mut (:p p))]
       [(list 'let q (if (:unsafe p) (in-unsafe f) f))
-       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))])))
+       (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true :cap (:cap p)} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))])))
 
 (declare update-place*)
 (defn- update-place
@@ -5357,6 +5388,8 @@
                    "null_call" (if (fault? "null-call-sig")
                                  '(pub fn null_call [] -> ! (unsafe (raise 8) (abort)))
                                  '(pub fn null_call [] -> ! (unsafe (raise 11) (abort))))
+                   ;; a volatile object a packed struct leaves misaligned (split?)
+                   "Unaligned" '(:items (:attr repr C packed) (pub struct (Unaligned T) [pub T]))
                    ;; an integer object whose initializer is an address (static-word)
                    "AddrWord" '(:items (:attr repr C) (:attr derive Clone Copy) (pub union AddrWord (:braces pub :a (*const u8) pub :u u64 pub :i i64)))
                    ;; GNU's cleanup attribute (cleanup-guard): a scope's guard, its drop the handler's call
