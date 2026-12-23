@@ -334,6 +334,34 @@ so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias cam
 `(fn ID NAME)` line, undefined, and C's link refuses it by its name alone. An object's alias was its target's address already
 (`alias IDX TARGET 0`). Rows in test/c/judge/884-run/ (`alias-*`).
 
+**One symbol, several files** (c-real-1223; gcc 15.2's and ld's answers at -O0 and -O2, test/c/judge/link-symbols.edn). The link
+takes one definition of a symbol, by one rule for objects, functions and aliases (`link-takes?`): a strong one over a common one,
+over a weak one, over an inline one gcc emits no body of (`inline-only`), whatever the order of the files; of several weak ones the
+first; of common ones the largest and the most aligned. Two strong definitions in two files are refused, class `link-multiple`,
+with their names (ld's `multiple definition of`), a tentative definition counted as the definition it is at its file's end (C23
+6.9.3; gcc's default is `-fno-common`); it is a common one under the attribute `common` or the option `-fcommon`. A thread-local
+definition beside a plain one is refused too. Any declaration of the file makes its definition weak, before it or after, a block's
+as well. The object taken gives the symbol its size, so another file's `extern long wk[]` reads all of it. A call of an
+`always_inline` function gcc emits no body of takes the file's own body, its address the symbol's function. An inline definition
+under a library builtin's name (`toupper`, not `random`) is emitted: gcc's own declaration of it is not inline.
+
+An alias is a symbol of its own file at its target's place there, as in ELF: where the link takes another file's definition for a
+weak target, the file's own body or object is kept for the alias (`alias-target!`), so `f` is the other file's and its alias this
+one's. Its references to the symbol, a call of itself too, are to the definition taken.
+
+musl is the static link's archive (the coordinator's ruling, 2026-12-23: what Arbace builds is static). A definition of the
+program's, a weak one too, satisfies a reference, and no unit of musl's comes for it; a unit that comes for another symbol
+(`pulled`, asked only where the program and musl share a name) counts as a file of the program: its strong definition is taken
+over a weak one and refused beside a strong one (`int optind;` with a call of getopt). A weak reference pulls no unit: the address
+is 0 unless a unit pulled for something else defines the name. Other layers' links of several units (C++'s, Rust's and LLVM's
+runtimes) take the same ranks without the refusal and without `pulled`: every unit they link counts.
+
+Before, an object's weakness was not read and the first initialized definition was taken (a reader of a longer one went past its
+end), two strong ones linked without a word, and an alias followed its target's symbol to another file. Known limits: a losing
+weak definition that refers to a name nothing defines is linked, where ld refuses the program (its section stays in the file); a
+binary constant converted to a decimal type when translated has the quantum of gcc's run-time conversion, not that of gcc's own
+folding (the values are equal).
+
 **An alias of nothing the unit defines** (item 281's follow-up and item 407; gcc 15.2's and clang 23's answers data/c282,
 alias-undefined-target.c and chk2's alias-undeclared-target.c and alias-external-target.c, 2026-12-22). A file-scope function
 whose `alias ("T")` attribute (not `weakref`'s) names a T the unit does not define (a function or an object), whether the unit
@@ -2021,8 +2049,8 @@ line (the value is 0 of type T); the printer writes the spelling back.
 - An integral value keeps a decimal point or exponent (`1.0`, `16.0`), so its kind stays floating.
 - C has no literal for an infinity or a NaN: `INFINITY` and `NAN` are calls of `__builtin_inff` and
   `__builtin_nanf("")` with their macro recorded (§9.4).
-- Decimal floating constants keep their quantum as the BigDecimal's scale; their arithmetic is out of
-  eval and AOT (§14).
+- Decimal floating constants keep their quantum as the BigDecimal's scale; their arithmetic is folded in
+  their own format (§14's "Constant expressions of the wide types").
 
 ### 8.4 String literals
 
@@ -3134,6 +3162,14 @@ folds by its imaginary part, 10.0 (v11, 1), and `(1e308 + 0.0i) * 10.0`, `(1e308
 (`*cx-part*`), is undone. A product or quotient of two complex operands (`mpc-part`, `mpc-quot-part`: do_mpc_ckconv) folds both
 parts or none (v19); a conversion to a complex type converts each part as a real one (`complex-pcv`, `conv-res`: an overflow
 too), a declined part staying none (item 368's round, data/885s v25, 25). 884-run's v11, v13 to v20 and v24 to v27.
+
+**Decimal constant expressions too** (c-real-1223). They were folded through doubles, in silence: `0.1DD + 0.2DD == 0.3DD` was 0,
+`1E-383DD > 0` 0, `(_Decimal128) 0.1DD` a double's digits. A decimal constant's `:ld` is its exact value on its format's grid
+(`dec-grid`: rounded once, half to even, IEEE 754's preferred quantum, a subnormal's digits dropped), and it goes the way of the wide
+types' below. A binary value converted to a decimal format that holds it has the quantum nearest 1, as libgcc's at run time (gcc's
+own folding gives 100.0 as 10E1: equal, other bytes). A decimal operand beside a binary floating or a complex one is refused, the
+constraint of C23 6.5 (`dec-mix!`). A decimal NaN compares unordered in ci's evaluator too (`WCmp`). test/c/run/decimal-const.c,
+decimal-nan.c.
 
 **Constant expressions of the wide types fold in their own format** (queue 836, after-tag 58 and its addendum). gcc folds a
 `long double` constant expression in x87's format (real.cc at XFmode, at -O0 as at -O2); ci's checker folded it through a
