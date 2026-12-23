@@ -31326,7 +31326,9 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   instruction has passed, with none of the cells it reads written since. A must walk over the function, from nothing at its entry, at a place a
   jump through a register may land on and at one no instruction goes to. Forgotten: at a write of a cell it reads (and within the
   instruction, where a read of a cell written before it is of the value before), at a `when` or a `while` (nothing is known passed within it,
-  and what it may set is forgotten after it), and at a call and a system call (mprotect, munmap and mmap change what memory permits).
+  and what it may set is forgotten after it), and at a call and a system call. The last is merely conservative: `kept?` holds a store against
+  the program's own static ranges, which do not change while it runs, and what `mmap` and `mprotect` permit is crt's, checked at the
+  store itself and never left out.
   Fixtures `mach-arm64-checks*.s` and `:counts` (the times the text holds a check's words); controls `:checks-forever`,
   `:checks-through-calls`, `:checks-landing`. On the six programs of mach-speed's table the evaluator's steps fall by 23% at -O0 (divide's
   loop checks nothing) and 1% at -O1, the text by 15 to 19% of its lines.

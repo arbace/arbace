@@ -1,5 +1,6 @@
-# arm64 on the flat dialect (doc/core/SPEC.md §44.6, mach-speed-1223): a check passed is forgotten at a system call, which may change what
-# memory permits (here mprotect between two equal stores into a page of mmap's): both stores check their kept ranges (:counts; the control
+# arm64 on the flat dialect (doc/core/SPEC.md §44.6, mach-speed-1223): a check passed is forgotten at a system call, merely conservatively
+# (the kept ranges are the program's own statics, and what mprotect permits is crt's, checked at the store): two equal stores into a page of
+# mmap's, mprotect between them, both check their kept ranges (:counts; the control
 # :checks-through-calls, one)
 # exit: 0
 # judge: cpu
