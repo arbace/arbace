@@ -475,6 +475,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
               (if (!= (.Load32 m a3) 0)
                 (set! (.-flags (.-of e)) (bit-or (.-flags (.-of e)) oNonblock))
                 (set! (.-flags (.-of e)) (bit-and-not (.-flags (.-of e)) oNonblock)))
+              (.syncHost (.-of e))
               (return 0))
             (case [0x5451 0x5450] ; FIOCLEX, FIONCLEX
               (when (== e nil)
@@ -638,7 +639,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (return (- eINVAL)))
 
           (let [how (conv int (conv int32 a2))
-                fd (conv int (.Fd (.-f of)))]
+                fd (hostFd (.-f of))]
             (while true
               (let [err (syscall/Flock fd (bit-or how syscall/LOCK_NB))]
                 (when (== err nil)
@@ -1192,6 +1193,14 @@ writable byte is readNoRoom's (0 at end of file).
     (return (.readNoRoom s of n)))
   (.fillTo s a n (fn ^int64 [^{:tag (slice byte)} b] (.doRead s of b)) (not (.mayBlock of))))
 
+(go/method syncHost "syncHost makes the host description's O_NONBLOCK the program's (hostNonblock) for a pipe, a terminal, a socket crt
+holds as a host file, when the program's flag changes: a child process sharing it sees it, as on Linux, and crt's own read that
+keeps O_NONBLOCK never waits (the review of b0cac56b92, F4).
+" [^{:tag (* sysFile)} of]
+  (when (and (!= (.-f of) nil) (not (.-dir of)) (.mayBlock of))
+    (hostNonblock (.-f of) (!= (bit-and (.-flags of) oNonblock) 0))))
+
+
 (go/method nonblock "nonblock is whether the description's reads and writes never wait (O_NONBLOCK, by open, fcntl's F_SETFL or ioctl's FIONBIO):
 a description whose host I/O may block (mayBlock).
 " ^bool [^{:tag (* sysFile)} of]
@@ -1559,6 +1568,7 @@ after the wait with several threads, as readInto), put across them in order (Mem
 
         (let [^:const ^{:val 27648} settable (bit-or oAppend oNonblock 020000 040000)]
           (set! (.-flags (.-of e)) (bit-or (bit-and-not (.-flags (.-of e)) settable) (bit-and (conv int arg) settable)))
+          (.syncHost (.-of e))
           (return 0)))
       (case [5 6 7] ; record locks: the host's (queue 595), the program's own never conflicting
         (when (.-opath (.-of e)) ; queue 309: O_PATH's

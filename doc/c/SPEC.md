@@ -2468,7 +2468,13 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   of a description whose host I/O may block (a pipe, a terminal, a socket): `-1` `EAGAIN` where they would wait, a full pipe's
   write after the bytes that fit (nonblock-pipe-run), through one host call that never waits on the host file's own descriptor;
   `writev` of such a description is one write of its iovecs gathered, so that their sum decides `PIPE_BUF`'s all or nothing and
-  the count (writev-nonblock-run). The limits: bytes left by an `EFAULT` are crt's own, which a child process sharing the pipe
+  the count (writev-nonblock-run). The flag is the host description's too, as Linux keeps one flag on the description a child
+  process shares (the review of b0cac56b92, F4): crt sets it when the program's changes (`F_SETFL`, `FIONBIO`) and when a child
+  starts, and takes a host descriptor's number through Go's RawConn, never Go's `Fd`, which made the description blocking for
+  good (a child's start, `flock`, `fcntl`'s locks, `mmap`: the read then waited); a child sees the parent's flag and the parent
+  a child's pipe EAGAIN at once (nonblock-child-run), and Rust's `Command::output()` waits in `poll` (read2-spawn-run). The
+  limits: rv64i's and a64i's children start by Go's `os.StartProcess`, which makes their descriptions blocking (crt sets the
+  flag again at its next read that keeps it); bytes left by an `EFAULT` are crt's own, which a child process sharing the pipe
   does not see; a standard stream crt holds as a reader or a writer (not a host file) still waits; and where TamaGo has no raw
   descriptor the flag is not kept.
 - **poll, ppoll, select and pselect** (poll-pipe-run) ask the host of each descriptor whose host I/O may block (its host file's
