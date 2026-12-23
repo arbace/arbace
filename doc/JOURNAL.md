@@ -2214,3 +2214,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Kept:** one seed a family and fourteen Haskell programs, in core-bound's step, drawn again and judged against recorded rows, no build and no run; six planted faults and four mutants of the judge, each caught. Read by a non-author, whose five findings are cured.
 - **Not drawn yet:** a NaN with its sign through Haskell; signaling NaNs. **Known:** a string of a lone surrogate as a name (SPEC §53.5).
 - **Owed at the final proofs:** core-bound whole, and the judges' fixtures of `bin/oi`.
+
+## 2026-12-23 16:54 UTC: Machine code to the core: a cell the state already holds is not given again (mach-speed-2-1223)
+
+- **The cut:** before a call the lowered code hands the callee the registers it reads. A walk over the function now leaves out each one that every way there has already handed over or taken back and not written since. On zlib's example for amd64 the text falls by 14.5% and its lines by 12.4%, with the same output and files; the lowering's time is not settled (one run under load).
+- **Read by a non-author** against a signal's frame, calls through registers, tail calls, a thread's start and longjmp: no case found where a wanted register is left out. The control that leaves every one out ends in a wrong return address.
+- **A dead control found and moved:** `:exceptions-always` had caught nothing on riscv64 since exit was known not to come back (undef-any-1223), because its program read the flags only past its own end. It stands on a program that returns what the flags may hold.
+- **Judged on the branch:** the scoped rows of the three processors, 0 failed.
