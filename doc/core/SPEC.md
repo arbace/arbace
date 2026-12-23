@@ -26729,6 +26729,31 @@ Two measures over the frozen jar (arbace-for-java-26-v4.jar, test/oracle/frozen-
   judged line for line against them, and the control `jvm-jar-calls` must fail by its case. A count of lowered methods says nothing of their meaning;
   this does.
 
+The lowering over the whole jar (2026-12-23, four shards 00:02:25–00:20:07 UTC, each rc 0, jvmeval.ae of 13f1626447, 1.4 to 1.9 GB each):
+**5,781 classes, every one through §43 and this lowering, 24,565 methods lowered, 0 refused.** The first measure (before
+KeywordInvokeSite and ReflectorCallSite were lowered, shards 0 and 1, 2,891 classes) refused 410 methods, all by those two bootstraps
+(401 and 9), the frozen Arbace compiler's own. The operations lowered, by family:
+
+| family | lowered | family | lowered |
+|---|---|---|---|
+| core.const | 218,385 | obj.new | 7,713 |
+| obj.call | 161,996 | dc.abort | 4,892 |
+| core.nop | 132,849 | jvm.call-site | 4,330 |
+| place.get | 112,404 | (KeywordInvokeSite) | 3,334 |
+| place.set | 59,403 | (makeConcatWithConstants) | 939 |
+| obj.array-set | 56,784 | (ReflectorCallSite) | 48 |
+| obj.get | 50,151 | (metafactory) | 9 |
+| obj.cast | 35,834 | num.int | 3,700 |
+| cf.br | 32,157 | num.conv | 1,838 |
+| core.return | 26,299 | obj.is | 1,138 |
+| obj.set | 23,123 | num.cmp | 714 |
+| cf.cond-br | 22,775 | obj.array-get, -len | 648, 487 |
+| obj.array-new | 14,965 | jvm.switch | 197 |
+| | | num.float; monitor-enter, -exit | 67; 13, 29 |
+
+The jar has no condy, no altMetafactory, no enumSwitch or typeSwitch and no ObjectMethods: those families are measured by test/bytecode's
+T2, the fixtures here and b2j's (§49.7). The 102 calls of jar-calls.edn are the JVM's answers byte for byte (java 26, `-Xverify:all`).
+
 ### 49.7 b2j's fixtures on the core
 
 `bin/core-kernel jvm-eval --b2j-fixtures [NAME,...]`: b2j's 36 fixtures (test/jvm/fixtures/b2j/, JV8: the shapes javac does not write and
@@ -26736,6 +26761,10 @@ the bootstraps it does, their results the JVMS's in expected.edn there), each ma
 System.err captured, judged by `:status`, `:stdout` and `:stderr-first-line`; a class file the JVM rejects (`:rejects`) must be rejected at
 the load by the same error, and what expected.edn leaves `:unspecified` is not judged. Every fixture that does not pass is in
 test/core/kernel/jvm_eval/b2j-known.edn with its class (`:refused` by name, `:kept` by §43, `:owed`) and its reason; a listed one that passes
-is stale. 2026-12-23: 23 pass, 1 unspecified (monitor-held), 12 known: 5 refused (condy invoke twice, a class file's own bootstrap three
-times), 2 kept (the handlers' rows against their nesting, A4's review H2), 5 owed (line numbers, a caller-sensitive lookup, type
-annotations, an uninitialized object in a local twice).
+is stale. 2026-12-23: 25 pass, 1 unspecified (monitor-held), 10 known: 5 refused (condy invoke twice, a class file's own bootstrap three
+times), 2 kept (the handlers' rows against their nesting, A4's review H2), 2 owed (a caller-sensitive lookup, type annotations), 1 of the
+host (line numbers: lowered, each call's and new's `file-loc` the LineNumberTable's line, but stage 0 predates 3fc09232b8, whose
+`Rt.describe` puts the interpreted frames in a stack trace).
+
+An uninitialized object of the world stored in a local before its `<init>` (B4): the local is set when the `<init>` makes the object,
+every local holding that value; one still uninitialized past its block is refused by name (`uninit`).

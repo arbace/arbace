@@ -77,10 +77,19 @@
 (def ^:private any-t '(type-alias "any"))
 (defn- fresh [] (symbol (str "%" (vswap! *n* inc))))
 
+(def ^:dynamic *line*
+  "The LineNumberTable's line of the instruction being lowered (§43's :loc [:jvm I LINE]), else nil."
+  nil)
+
 (defn- mk-op [results nm operands attrs regions]
-  (apply list (concat ['op (vec results) nm (vec operands)]
-                      (when (seq regions) [:regions (vec regions)])
-                      (when (seq attrs) [:attrs attrs]))))
+  ;; a call's and a new's line (file-loc FILE LINE 0), which corejrt sets as the Java frame's before the call (CR9b-46): a
+  ;; frame of a stack trace the line of its pc (JVMS 4.7.12), as arbace.kernel.java's calls carry theirs
+  (let [loc (when (and *line* (#{'obj.call 'obj.new} nm) (not (ctl? "jvm-lines")))
+              (list 'file-loc (or (:file *m*) "") (int *line*) 0))]
+    (apply list (concat ['op (vec results) nm (vec operands)]
+                        (when (seq regions) [:regions (vec regions)])
+                        (when (seq attrs) [:attrs attrs])
+                        (when loc [:loc loc])))))
 
 (defn- emit [nm operands & {:keys [attrs regions]}]
   (let [r (fresh)] (vswap! *ops* conj (mk-op [r] nm operands attrs regions)) r))
@@ -213,7 +222,7 @@
 (defn- regions-of [o] (or (:regions (k/op-opts o)) []))
 (defn- results [o] (nth o 1))
 (defn- operands [o] (nth o 3))
-(defn- local [n] (or (get (:locals *m*) n) (refuse :lower "local " n " past max_locals")))
+(defn- local [n] (or (get (:locals *m*) n) (refuse :lower "local " n " past the locals the operations name")))
 
 (defn- cmp3
   "num.cmp :three-way: -1, 0 or 1 (an Integer); NaN's result nan (fcmpl/dcmpl -1, fcmpg/dcmpg 1)."
@@ -302,6 +311,9 @@
     (if (map? v)
       ;; an object of the world: made now; every copy of the uninitialized value the object
       (let [o (emit 'obj.new (vec as) :attrs {:member m :desc d})]
+        ;; a local that holds the uninitialized value (astore before the <init>, JVMS 4.10.2.4): stored the object now
+        (doseq [[kx kv] @*vals* :when (and (vector? kx) (= :local (first kx)) (= kv v))]
+          (emit 'place.set [(local (second kx)) o]))
         (vswap! *vals* (fn [vals] (into {} (map (fn [[kx kv]] [kx (if (= kv v) o kv)])) vals))))
       (when-not (= m "java.lang.Object/<init>")
         (call (into [v] as) m d :special)))))
@@ -392,11 +404,16 @@
                  (:copy a) (let [n (- (count xs) (count rs))] (doseq [[rr x] (map vector rs (drop n xs))] (bind! rr (val-of x))))
                  :else nil)
       core.const (put! (const! a))
-      place.get (put! (emit 'place.get [(local (:local a))]))
-      place.set (let [p (local (:local a))]
-                  (if (:add a)
-                    (term 'place.set [p (emit 'num.int [(emit 'place.get [p]) (iconst (:add a))] :attrs {:op "add" :ty "i32" :overflow "wrap"})])
-                    (emit 'place.set [p (v! (first xs))])))
+      place.get (let [u (get @*vals* [:local (:local a)])]
+                  ;; a local holding an uninitialized object of the world: its value the same uninitialized one
+                  (put! (if (map? u) u (emit 'place.get [(local (:local a))]))))
+      place.set (let [p (local (:local a)) x (first xs) u (when-not (:add a) (val-of x))]
+                  (cond
+                    (:add a) (term 'place.set [p (emit 'num.int [(emit 'place.get [p]) (iconst (:add a))] :attrs {:op "add" :ty "i32" :overflow "wrap"})])
+                    ;; an uninitialized object of the world stored: the local is set when its <init> makes it (init!)
+                    (map? u) (vswap! *vals* assoc [:local (:local a)] u)
+                    :else (do (vswap! *vals* dissoc [:local (:local a)])
+                              (emit 'place.set [p (v! x)]))))
       num.int (put! (emit 'num.int (mapv v! xs) :attrs (select-keys a [:op :ty :overflow :div-zero :mask])))
       num.float (put! (emit 'num.float (mapv v! xs) :attrs (select-keys a [:op :ty])))
       num.conv (put! (if (and (= "i32" (:from a)) (#{"i8" "i16" "u16"} (:ty a)))
@@ -820,7 +837,11 @@
   [{:keys [name args ops]}]
   (binding [*vals* (volatile! {}) *m* (assoc *m* :block name)]
     (entry! args)
-    (doseq [o (butlast ops)] (lower-op! o))
+    (doseq [o (butlast ops)]
+      (binding [*line* (let [l (:loc (k/op-opts o))] (when (and (vector? l) (= :jvm (first l))) (nth l 2 nil)))]
+        (lower-op! o)))
+    (when (some (fn [[kx kv]] (and (vector? kx) (= :local (first kx)) (map? kv))) @*vals*)
+      (refuse :uninit "an uninitialized object of the world in a local past its block"))
     (lower-term! (last ops))))
 
 (defn- wrap!
@@ -973,6 +994,7 @@
         [d] (:classes a)
         cn (:name d)
         bsms (vec (some #(when (and (seq? %) (= 'BootstrapMethods (first %))) (rest %)) (:attrs (:classfile a))))
+        sfile (some #(when (and (seq? %) (= 'SourceFile (first %))) (str (second %))) (:attrs (:classfile a)))
         ms (into {} (map (fn [m] [(str (:name m) (:desc m)) m])) (:methods d))
         lambdas (atom []) decls (atom []) serial-entries (atom []) refused (volatile! [])
         key-of (fn [m] (str (:name m) (if (= "<init>" (:name m)) (enum-desc cn (:desc m)) (:desc m))))
@@ -981,7 +1003,7 @@
     (binding [*n* (volatile! 0)]
       (let [regions (mapv (fn [[_ key] rg]
                             (let [m (get ms key)
-                                  cx {:class cn :super (:super d) :crop crop :bsms bsms :lambdas lambdas :lambda-decls decls
+                                  cx {:class cn :super (:super d) :file sfile :crop crop :bsms bsms :lambdas lambdas :lambda-decls decls
                                       :serial-entries serial-entries}
                                   minfo m]
                               (try (let [r (lower-method rg minfo cx)] (count! "method" :lowered) r)
