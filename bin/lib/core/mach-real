@@ -1,0 +1,71 @@
+#!/bin/bash
+# Whole real programs as machine code (doc/core/SPEC.md §47.11; CRS23 mach-real-arm64): an executable that arbace.kernel.asm.real built
+# (a compiler's assembler text at its pin, assembled and linked here with musl's libc.a) run on this processor and its unit on the evaluator,
+# case by case, with the same arguments, standard input and files; stdout, stderr, the status and the files left are compared.
+# Usage: bin/core-kernel asm-flat-real EXE UNIT CASES DATA [--native IMAGE] [--timeout SECONDS] [--only NAME,...]
+#          EXE the executable, UNIT its lowered unit (arbace.kernel.asm.real lower), CASES lines NAME<tab>STDIN<tab>ARG..., STDIN a file
+#          of the directory DATA or -, nothing; each case runs in a copy of DATA of its own, argv[0] a.out on both sides
+#          --native IMAGE: the evaluator runs the native emitter's image of the unit (tools/flatrun --native)
+#          --timeout: each run's limit, 600 seconds by default (a long run ends by it, a row of its own)
+# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/mach-real): rows.tsv (VERDICT NAME CPU-MS FLAT-MS DETAIL); exit 1 when a row is not equal.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+cd "$root" || exit 1
+ulimit -c 0
+export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
+[ $# -ge 4 ] || { echo "core-kernel asm-flat-real: EXE UNIT CASES DATA [--native IMAGE] [--timeout S] [--only NAME,...]" >&2; exit 2; }
+exe=$(realpath "$1") unit=$(realpath "$2") cases=$(realpath "$3") data=$(realpath "$4"); shift 4
+native='' limit=600 only=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --native) native=$(realpath "$2"); shift 2 ;;
+    --timeout) limit=$2; shift 2 ;;
+    --only) only=,$2,; shift 2 ;;
+    *) echo "core-kernel asm-flat-real: no option $1" >&2; exit 2 ;;
+  esac
+done
+w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/mach-real}
+case $w in *..*) w= ;; "$root"/.tmp/?*) ;; *) w= ;; esac
+[ -n "$w" ] || { echo "core-kernel asm-flat-real: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
+flat=$root/.tmp/core-flat/flatrun
+[ -x "$flat" ] || { echo "core-kernel asm-flat-real: no evaluator at $flat (bin/lib/core/flat-build --ensure)" >&2; exit 2; }
+rm -rf "${w:?}"; mkdir -p "$w"
+ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
+# run SIDE NAME STDIN ARGS...: the case on one side, in its own copy of DATA; SIDE.status, .out, .err, .ms, .files (each file's sha256)
+run() {
+  local side=$1 name=$2 in=$3; shift 3
+  local d=$w/$name/$side; mkdir -p "$d"; cp -r "$data"/. "$d/run"
+  local src=/dev/null; [ "$in" = - ] || src=$data/$in
+  local t0; t0=$(date +%s%N)
+  if [ "$side" = cpu ]; then
+    (cd "$d/run" && exec -a a.out timeout "$limit" "$exe" "$@") < "$src" > "$d/out" 2> "$d/err"
+  elif [ -n "$native" ]; then
+    (cd "$d/run" && exec timeout "$limit" "$flat" --native "$native" "$unit" "$@") < "$src" > "$d/out" 2> "$d/err"
+  else
+    (cd "$d/run" && exec timeout "$limit" "$flat" "$unit" "$@") < "$src" > "$d/out" 2> "$d/err"
+  fi
+  echo $? > "$d/status"; ms "$t0" > "$d/ms"
+  (cd "$d/run" && find . -type f | sort | xargs -r sha256sum) > "$d/files"
+}
+bad=0 n=0
+while IFS=$'\t' read -r -a f; do
+  [ ${#f[@]} -ge 2 ] || continue
+  case ${f[0]} in \#*) continue ;; esac
+  name=${f[0]} in=${f[1]} args=("${f[@]:2}")
+  [ -z "$only" ] || [[ $only == *",$name,"* ]] || continue
+  run cpu "$name" "$in" "${args[@]}"; run flat "$name" "$in" "${args[@]}"
+  c=$w/$name/cpu e=$w/$name/flat v=equal why=''
+  if [ "$(cat "$e/status")" = 124 ]; then v=timeout why="the evaluator's run passed $limit s"
+  elif grep -q '^flatrun: ' "$e/err"; then v=faults why=$(grep -m1 '^flatrun: ' "$e/err" | cut -c1-200)
+  elif [ "$(cat "$c/status")" != "$(cat "$e/status")" ]; then v=differs why="status $(cat "$e/status"), the processor's $(cat "$c/status")"
+  elif ! cmp -s "$c/out" "$e/out"; then v=differs why="stdout: $(cmp "$c/out" "$e/out" 2>&1 | head -1)"
+  elif ! cmp -s "$c/err" "$e/err"; then v=differs why="stderr: $(cmp "$c/err" "$e/err" 2>&1 | head -1)"
+  elif ! cmp -s "$c/files" "$e/files"; then v=differs why="the files left: $(diff "$c/files" "$e/files" | grep -m1 '^[<>]')"
+  fi
+  [ $v = equal ] || bad=1; n=$((n + 1))
+  printf '%s\t%s\t%s\t%s\t%s\n' "$v" "$name" "$(cat "$c/ms")" "$(cat "$e/ms")" "$why" | tee -a "$w/rows.tsv"
+done < "$cases"
+echo "core-kernel asm-flat-real: $n cases, $(grep -c '^equal' "$w/rows.tsv" 2>/dev/null || echo 0) equal"
+[ "$n" -gt 0 ] || bad=1
+exit $bad
