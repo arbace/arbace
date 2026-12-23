@@ -1771,9 +1771,14 @@ nat_far_rows() {
 # address taken for this activation's frame (--known-params), a variable's last value its origin, two merged (--known-slots), a
 # thread-local static taken for a plain one (--known-any-static). Each image smaller than the chain's (emit --no-known). The host's
 # runs natively by the three images (the known, the chain's, the allocator's) as the evaluator, the evaluator as its record
-# (native-known.out, -m.out, -r.out: their status and bytes): with no argument (status 0), m (a store into the page of the plain
-# static pg that mprotect made read-only: SIGSEGV) and r (a store into the read-only static k4: SIGSEGV); their controls:
-# --known-size-only (no run-time window asked) lets m's store land, and --known-ro-store r's. Sets nat_known_n and nat_known_bad.
+# (native-known.out and -ARG.out: their status and bytes): with no argument (status 0); m, a store into the page of the plain
+# static pg that mprotect made read-only (SIGSEGV); r, a store into the read-only static k4 (SIGSEGV); h, known stores into a
+# static whose slab cover moved to the heap's window, the second tested, read back by the chain; u, a page of pg unmapped and
+# mapped fresh at its place (MAP_FIXED), a known load reading its 0. Their controls: --known-size-only (no run-time window asked)
+# lets m's store land and u's load read the old byte, --known-ro-store lets r's store land, --known-delta-skew (the second window
+# tested, the first's delta) changes h's run, --known-delta-skew1 (the first tested, the second's delta) the run with no
+# argument's, and --known-one-data (no second test) makes heap_window step more.
+# Sets nat_known_n and nat_known_bad.
 nat_known_rows() {
   local dir=$1 nw=$2 isa=$3 core=$1/native-known.core k=$2/known i m a st o ev nat want got kw nw0 nl why
   nat_known_n=0; nat_known_bad=0
@@ -1798,8 +1803,8 @@ nat_known_rows() {
     why=; [ "$got" -gt 0 ] || why="--$m's known accesses are the record's"
     nat_known_say "control $m: $got lines of its known accesses not the record's"
   done
-  for a in - m r; do
-    case $a in -) st=0 o=$dir/native-known.out ;; *) st=139 o=$dir/native-known-$a.out ;; esac
+  for a in - m r h u; do
+    case $a in -) st=0 o=$dir/native-known.out ;; [hu]) st=0 o=$dir/native-known-$a.out ;; *) st=139 o=$dir/native-known-$a.out ;; esac
     want="$st"$'\t'"$(sha256sum < "$o" | cut -d' ' -f1)"$'\t'"$(wc -c < "$o")"
     ev=$(nat_one 60 "$core" ${a#-} | cut -f1-4)
     why=
@@ -1811,13 +1816,22 @@ nat_known_rows() {
     done
     nat_known_say "known run ${a}: native as the evaluator, its image, the chain's and the allocator's, status $st, $(cut -f3 <<< "$want") bytes of its record compared$( [ $st = 0 ] || echo ", $(cut -f4 <<< "$ev" | sed 's/^flatrun: fault: //')")"
   done
-  for m in known-size-only:m known-ro-store:r; do
+  for m in known-size-only:m known-size-only:u known-ro-store:r known-delta-skew:h known-delta-skew1:-; do
     a=${m#*:}; m=${m%:*}
     arbace_tool -m arbace.kernel.native emit "$core" "$k/$m.img" --isa $isa --$m > "$k/$m.log" 2>&1 || return 1
     ev=$(nat_one 60 "$core" $a | cut -f1-4); nat=$(nat_one 60 --native "$k/$m.img" "$core" $a | cut -f1-4)
     why=; [ "$nat" != "$ev" ] || why="--$m's run $a is the evaluator's: $(tr '\t' ' ' <<< "$nat")"
-    nat_known_say "control $m: run $a natively $(cut -f1,3 <<< "$nat" | tr '\t' ' ') bytes, not the evaluator's trap"
+    nat_known_say "control $m: run $a natively $(cut -f1,3 <<< "$nat" | tr '\t' ' ') bytes, not the evaluator's run"
   done
+  # run h's known stores through the second window natively, not their steps: --known-one-data's more steps in heap_window
+  arbace_tool -m arbace.kernel.native emit "$core" "$k/known-one-data.img" --isa $isa --known-one-data > "$k/known-one-data.log" 2>&1 || return 1
+  for m in "" known-one-data; do
+    nat_one 60 --native "$k/${m:-$isa}.img" --native-report "$k/h${m:+-$m}.report" "$core" h > "$k/h${m:+-$m}.run"
+  done
+  a=$(awk -F'\t' '$2 == "heap_window" { s = $4; sub(/^.*entries, /, "", s); sub(/ steps.*$/, "", s); print s }' "$k/h.report")
+  m=$(awk -F'\t' '$2 == "heap_window" { s = $4; sub(/^.*entries, /, "", s); sub(/ steps.*$/, "", s); print s }' "$k/h-known-one-data.report")
+  why=; [ -n "$a" ] && [ -n "$m" ] && [ "$m" -gt "$a" ] || why="heap_window's steps: $a, --known-one-data's $m"
+  nat_known_say "control known-one-data: heap_window's steps $m, not the cut's $a (its known stores through the heap's window)"
   rm -f "$k"/*.img
 }
 

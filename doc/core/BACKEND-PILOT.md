@@ -145,10 +145,17 @@ windows (§5). So a known place decides only which test is emitted, never a resu
   store into a plain static whose page was made read-only misses its window and is the step, which raises SIGSEGV
   (native-known.c's run m).
 - **Proofs** (`bin/core-kernel native-sample --only known`): native-known.c's known accesses, either ISA's and with the
-  allocator, against their record; each image smaller than the chain's (`emit --no-known`); the runs native as the evaluator;
-  and a control for each rule: `--known-any-offset`, `--known-wrap`, `--known-params`, `--known-slots`, `--known-any-static` (each
-  a list not the record's), `--known-size-only` (no run-time window: the store into the mprotected page lands) and
-  `--known-ro-store` (the store into the read-only static lands).
+  allocator, against their record; each image smaller than the chain's (`emit --no-known`); the runs native as the evaluator (m:
+  mprotect; r: the read-only static; h: a page mapped first, so that `cover` moves the data's slab to the heap's window and the
+  known stores land through the second test, read back by the chain; u: a page of the static unmapped and mapped fresh at its
+  place, a known load reading its 0); and a control for each rule: `--known-any-offset`, `--known-wrap`, `--known-params`,
+  `--known-slots`, `--known-any-static` (each a list not the record's), `--known-size-only` (no run-time window: m's store lands,
+  u's load reads the old byte), `--known-ro-store` (r's store lands), `--known-delta-skew` and `--known-delta-skew1` (a data
+  window's test with the other's delta: h's run, and the run with no argument, fault) and `--known-one-data` (no second test: h's
+  stores step).
+- **Threads, a limit**: a program that starts a thread runs its calls as their steps (native calls off), and no proof here runs a
+  known access on a second thread's stack (its first window, §25.3). The window test there is the run-time one too, so a miss is
+  the step, but the known path is not measured in a threaded program.
 
 ## 6. Where the templates come from
 
