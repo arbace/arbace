@@ -653,13 +653,16 @@
         (with-types (chk/fix-val v (if *fix-bits* {:k :bitint :n (long *fix-bits*) :u (not (second (chk/int-bits ut)))} ut) true))))))
 
 (defn- snan-quieted
-  "The floating node n, converted to another format: a constant signaling NaN quieted, as gcc folds it (no flag; no fraction but
-  encode_ieee's bit for a zero one is the payload 0), any other node itself."
+  "The floating node n, converted to another format: a constant signaling NaN quieted, a negated one too, as gcc folds it (no
+  flag; no fraction but encode_ieee's bit for a zero one is the payload 0, unless nan-node marked it as the source's), any other
+  node itself."
   [n]
   (let [[h b] n x (if (= 'f h) (long b) 0) frac (bit-and x 0xfffffffffffff)]
-    (if (and (= 0x7ff (bit-and (unsigned-bit-shift-right x 52) 0x7ff)) (pos? frac) (not (bit-test x 51)))
-      (list 'f (bit-set (if (= frac 0x4000000000000) (bit-clear x 50) x) 51))
-      n)))
+    (cond
+      (= 'fneg h) (let [q (snan-quieted b)] (if (identical? q b) n (list 'fneg q)))
+      (and (= 0x7ff (bit-and (unsigned-bit-shift-right x 52) 0x7ff)) (pos? frac) (not (bit-test x 51)))
+      (list 'f (bit-set (if (and (= frac 0x4000000000000) (not (:payload (meta n)))) (bit-clear x 50) x) 51))
+      :else n)))
 
 (defn- may-signal?
   "Whether the value of the floating node n may be a signaling NaN: not a constant (snan-quieted has it), a conversion's or an
@@ -691,7 +694,7 @@
         ;; to _Float16 through the double, exact for every integer whose binary16 is finite (|x| < 65520 < 2^53)
         [:i :f] {:k :f :t t :n (if (f16? t) (list 'r16 (list 'i2f (ity ft) 0 n)) (list 'i2f (ity ft) (if (f32? t) 1 0) n))}
         [:f :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'f2i (ity t) n)})
-        [:f :f] {:k :f :t t :n (cond (and (= 'f (first n)) (not (identical? n (snan-quieted n))) (not (and (= (f32? t) (f32? ft)) (= (f16? t) (f16? ft)))))
+        [:f :f] {:k :f :t t :n (cond (and (not= (fty t) (fty ft)) (not (identical? n (snan-quieted n)))) ; two names of one format: no conversion
                                      (:n (conv (assoc x :n (snan-quieted n)) t))
                                      (and (f16? t) (not (f16? ft))) (list 'r16 n)
                                      (and (f32? t) (not (f32? ft)) (not (f16? ft))) (list 'r32 n)
@@ -3011,7 +3014,9 @@
       (q128? t) (list 'w "q128" (hex (.or (.shiftLeft (biginteger 0x7fff) 112) (frac 112))))
       ;; float's and _Float16's NaN as the double whose fraction's top bits are theirs (crt's narrowing keeps them)
       :else (let [[f sh] (cond (f32? t) [23 29] (f16? t) [10 42] :else [52 0])]
-              (list 'f (.longValue (.or (.shiftLeft (biginteger 0x7ff) 52) (.shiftLeft ^BigInteger (frac f) (int sh)))))))))
+              ;; :payload: its bits may be those of a payload 0 (snan-quieted)
+              (with-meta (list 'f (.longValue (.or (.shiftLeft (biginteger 0x7ff) 52) (.shiftLeft ^BigInteger (frac f) (int sh)))))
+                         {:payload (pos? (.signum (.and ^BigInteger p (.subtract (.shiftLeft BigInteger/ONE (int (dec f))) BigInteger/ONE))))})))))
 
 (defn- builtin-return?
   "Whether the statement s is a call of __builtin_return (one argument)."

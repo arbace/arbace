@@ -16,6 +16,7 @@ static u64 par(double d) { return bd(d); }
 static double ret(volatile float *f) { return *f; }
 struct s { double d; };
 static double cd = __builtin_nansf("0x1234"); static float cf = __builtin_nans("");
+static float c32 = (_Float32)__builtin_nansf("0x1234"); static double cn = -__builtin_nansf("0x1234"), c64 = (_Float64)__builtin_nans("0x1234");
 #ifdef FLAGS
 #define INVALID(inv) (!!fetestexcept(FE_INVALID) != inv)
 #else
@@ -53,10 +54,26 @@ int main(void) {
   CHECK(bd(__builtin_nansf("0x1234")), 0x7ff8024680000000, 0)
   CHECK(bd(cd), 0x7ff8024680000000, 0)
   CHECK(bf(&cf), 0x7fc00000, 0)
+  /* two names of one format are no conversion */
+  CHECK(bf(&c32), 0x7f801234, 0)
+  CHECK((g = (_Float32)__builtin_nansf("0x1234"), bf(&g)), 0x7f801234, 0)
+  CHECK(bd(c64), 0x7ff0000000001234, 0)
+  CHECK(bd((_Float64)__builtin_nans("0x1234")), 0x7ff0000000001234, 0)
+  CHECK(bd((_Float32x)__builtin_nans("0x1234")), 0x7ff0000000001234, 0)
+  CHECK(bd((double)-__builtin_nansf("0x1234")), 0xfff8024680000000, 0)
+  CHECK(bd(cn), 0xfff8024680000000, 0)
+  /* the payload that has the bits of none */
+  CHECK((g = __builtin_nans("0x4000000000000"), bf(&g)), 0x7fe00000, 0)
+  CHECK(bd(__builtin_nansf("0x200000")), 0x7ffc000000000000, 0)
 #ifndef EXE
   CHECK(!!__builtin_signbit(f), 1, 0)
   CHECK(!!__builtin_signbitf(f), 1, 0)
-  _Float128 q; u64 w[2];
+  _Float128 q; u64 w[2]; long double l = (_Float64x)__builtin_nansl("0x12345"); _Float64x x = __builtin_nansl("0x12345");
+  CHECK((memcpy(w, &l, 10), w[0]), 0x8000000000012345, 0)
+  CHECK((memcpy(w, &x, 10), w[0]), 0x8000000000012345, 0)
+  /* its flag not checked: ci raises it for a long double constant converted, a named difference (SPEC 12.4) */
+  n++; if (q = __builtin_nansl("0x12345"), memcpy(w, &q, 16), w[1] != 0x7fff800000000002) return n;
+  CHECK(w[0], 0x468a000000000000, 0)
   CHECK((q = d, memcpy(w, &q, 16), w[1]), 0x7fffc123456789ab, 1)
   CHECK(w[0], 0xc000000000000000, 0)
   CHECK((q = f, memcpy(w, &q, 16), w[1]), 0xffffc2468a000000, 1)

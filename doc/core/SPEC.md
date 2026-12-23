@@ -1153,11 +1153,16 @@ argument, a result, a copy) keeps its bits; converted to another floating format
 Annex F and x86-64's cvtss2sd and cvtsd2ss have it (op-fcv-1223): a conversion is the kind `r32` (`r16` of `_Float16`), whose
 body is crt's `FConv32`, the double rounded to float, of a float its own value. The builder writes it for a conversion to float,
 and for one of a float to a wider type where the value may be a signaling NaN and no arithmetic or comparison takes it (the
-first quiets it itself, the second gives a truth). A constant signaling NaN is quieted where it is converted, with no flag, as
-gcc folds it. The executables' templates are cvtsd2ss and cvtss2sd, fcvt twice; an image steps at a NaN, for the evaluator's
-flag. LLVM leaves fpext's NaN open: its lowering has no node for it. An access that faults: the evaluator writes nothing of a
-wide store or a copy, an executable the part before the fault (gcc's too, each at its own chunk). An executable's faulting
-address past 2^47 on x86-64 is no address: SI_KERNEL, si_addr 0, the machine's; the evaluator gives the address.
+first quiets it itself, the second gives a truth). A constant signaling NaN of `float`, `double` or `_Float16` is quieted where
+it is converted, with no flag, as gcc folds it; two names of one format (`float` and `_Float32`, `double`, `_Float64` and
+`_Float32x`, `long double` and `_Float64x`) are no conversion, and its bits stay. A named difference, which C allows: FE_INVALID
+is raised here, where gcc folds at -O0 and raises none, for a constant signaling NaN of `long double` or `_Float128` converted,
+for one an operator `+` `-` `*` `/` takes, and for the `float` result of `__builtin_fabsf`, `__builtin_copysignf` or a comma
+over one made wider; the values are gcc's. The executables' templates are cvtsd2ss and cvtss2sd, fcvt twice; an image steps at a
+NaN, for the evaluator's flag. LLVM leaves fpext's NaN open: its lowering has no node for it. An access that faults: the
+evaluator writes nothing of a wide store or a copy, an executable the part before the fault (gcc's too, each at its own chunk).
+An executable's faulting address past 2^47 on x86-64 is no address: SI_KERNEL, si_addr 0, the machine's; the evaluator gives the
+address.
 
 Named limits, each a line of `test/core/exe/limits.c`, pinned with gcc 15.2's answers beside (`limits.gcc`):
 
