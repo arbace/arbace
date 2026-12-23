@@ -4,7 +4,10 @@
    too) and, for two unsigned 64-bit factors, in u128; __builtin_X that is the library's X (strncpy, memcpy, strlen: musl's, as ci's builder calls them); float constants at
    FLT_MAX, rounded once to f32 with no range check (pr39228); the classifications and quiet comparisons as ci's natives (each
    operand as a double), __builtin_prefetch's arguments evaluated for their effects alone, NaN and infinity constants
-   by their bits, __builtin_unreachable as abort. Arbace's own, EPL-1.0. */
+   by their bits, __builtin_unreachable as abort. A float's sign read from its own bits (item 481's last commit, main's
+   re-check R1: the `sgnf` line; widened first, a negative NaN constant's sign is lost at rustc -O, 0 where gcc prints 1,
+   control signbitf-wide, which rust-front's run does not see: the oracle tier's c2r-rustc at -O does). Arbace's own,
+   EPL-1.0. */
 #include <stdio.h>
 
 static int note(int x) { printf("note %d\n", x); return x; }
@@ -45,6 +48,7 @@ int main(void) {
   printf("cls %d %d %d %d %d %d %d %d\n", __builtin_isnan(nan), __builtin_isnan(fm), __builtin_isinf(-inf), __builtin_isinf(fi),
          __builtin_isfinite(fn), __builtin_isfinite(fm), __builtin_isnormal(zero() + 1e-310), __builtin_isnormal(-dm));
   printf("sgn %d %d %d\n", __builtin_signbit(-zero()), __builtin_signbit(fi), __builtin_signbit(dm));
+  printf("sgnf %d %d %d\n", !!__builtin_signbitf(-__builtin_nanf("")), !!__builtin_signbit(-__builtin_nanf("")), !!__builtin_signbitf(fi));
   printf("cmp %d %d %d %d %d %d %d\n", __builtin_isunordered(nan, dm), __builtin_isunordered(fm, i), __builtin_isgreater(dm, fm),
          __builtin_isgreaterequal(nan, nan), __builtin_isless(i, dm), __builtin_islessequal(fn, dm), __builtin_islessgreater(fm, dm));
   __builtin_prefetch(&dst[note(5)]);

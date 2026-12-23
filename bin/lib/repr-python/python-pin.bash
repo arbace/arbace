@@ -26,6 +26,7 @@
 #   python_pin_take       the tree from the store's apks (bin/repr-python oracle take); python_pin_fetch downloads them first
 
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
+. "${BASH_SOURCE[0]%/*}/../tmpdir.bash" || return 1 # its errors go to $TMPDIR: unset, the checkout's .tmp/tmp, never / (as root-guard for $root)
 . "$root/bin/lib/crops/apk-pin.bash"
 python_pin_file=${ARBACE_PYTHON_PIN:-$root/tools/pydump/python-apks.sha256}
 python_pin_absent=python-not-at-the-pin

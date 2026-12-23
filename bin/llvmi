@@ -49,6 +49,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_path # the user, 2026-12-10: LLVM, Clang and lld 23.1.5 at their pin (the tree bin/repr-llvm llvm take extracts, else the host's when at the pin)
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"   # budget_run: run1's timeout (leftovers-1222 row 33)
 . "$root/bin/lib/repr-rust/rustc-pin.bash"; rustc_pin_path # the pinned rustc's tree first on PATH (RIND11 (a))
 # C's target (c/README.md; doc/C23-SURVEY.md, "As built: C's own target"): ci reads Arbace's description c/target and its sysroot
 # by default, gcc's recorded test/c/host under ARBACE_C_TARGET=gcc (the oracle tier's); LLS27 (a), batch 2
@@ -403,9 +404,10 @@ run1() {
     . "$root/bin/lib/cppi/runprog.bash"
     (cd "$rd" && cppi_run_prog "$b" 0 "$rd/st" "${pre[@]}" "$@" < in > out 2> err); st=$(cat "$rd/st")
   else
-    { (cd "$rd" && timeout 10 "${pre[@]}" "$@" < in > out 2> err); } 2> "$rd/sh"; st=$?
+    # budget_run (bin/lib/budget-run.bash): timeout's own line in a file of its own, so neither a program's own 124 nor its last
+    # line without a newline is read for a timeout (leftovers-1222 row 33 and its review)
+    budget_run st --cd "$rd" 10 "$rd/err" "${pre[@]}" "$@" < "$rd/in" > "$rd/out" 2> "$rd/sh"
   fi
-  [ $st = 124 ] && st=timeout
   [ -n "${LLVMI_RUN_OUT:-}" ] && head -c 65536 "$rd/out" > "$LLVMI_RUN_OUT/$id.out"  # the own verdicts' CHECK lines read it
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
     "$(sha256sum < "$rd/err" | cut -d' ' -f1)" "$(wc -c < "$rd/err")" "$(head -1 "$rd/err" | cut -c1-200 | tr '\t' ' ')"
@@ -420,7 +422,7 @@ run_args() { [ -n "${LLVMI_ARGS:-}" ] && [ -f "$LLVMI_ARGS" ] && awk -F'\t' -v i
 # run1 makes llvmi_env alone: fixed, the host's variables never reach the program (small-tails, 2026-11-21)
 run_env() { [ -n "${LLVMI_ARGS:-}" ] && [ -f "$LLVMI_ARGS" ] && awk -F'\t' -v i="$1" '$1 == i { if ($3 == "env") print "--env"; exit }' "$LLVMI_ARGS"; return 0; }
 llvmi_env="PATH=/usr/bin:/bin HOME=/ LANG=C GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=${GOMEMLIMIT:-1500MiB}"
-export -f run1 run_budget run_args run_env; export root llvmi_env
+export -f run1 run_budget budget_run run_args run_env; export root llvmi_env
 
 # musl_prepare: ci's libc (bin/ci musl prepare) without a compiler. ci's prepare configures musl with the host's gcc
 # (CC=gcc ./configure) when its tree is absent; llvmi makes configure's products first as musl's Makefile makes them
