@@ -899,9 +899,10 @@ options stay below as they were put.
 - **Operand order (`:c.late`).** C leaves the order of an operator's operands open; Arbace follows gcc 15.2's (the user's ruling
   of 2026-12-22: C's order follows gcc in ci, cgo and c2r). gcc reads a variable last where its fold swaps a commutative
   operation or a comparison: `g + f ()` reads g after the call (103 where f sets g to 100 and returns 3); it evaluates a
-  variably modified type's size before the other operand even across a conversion (`g + sizeof (int[f ()])`, 112); and it
-  evaluates a real operand added to a complex variable last (`gd () + z` reads z first, 4). The rule is stated once in ci's
-  builder: `arbace.c.build/reads-after?` (its size? for the size) and `reads-before?`, which the builder asks (`swap-late?`,
+  right operand that begins with an evaluation of its own (a comma's left part, a variably modified type's size) before the
+  left one for every operator, even across a conversion (`g + sizeof (int[f ()])` 112, `g - (f (), 0)` 100); and it evaluates
+  a real operand added to or subtracted from a complex variable last (`gd () + z` reads z first, 4). The rule is stated once in
+  ci's builder: `arbace.c.build/reads-after?` (its hoist?, `hoisted-form?`) and `reads-before?`, which the builder asks (`swap-late?`,
   `reads-late?`, `reads-early?`) and the core's raising asks too (cstruct's `reads-late?`, for a fold's first step of a
   variable and an operand of an effect, the effect ci's builder's own rule, `build/effects-of`): the step's right operand is
   raised first and the step is marked `:c.late`, the right operand evaluated before the left one. Who reads what: the flat

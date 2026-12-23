@@ -2,7 +2,8 @@
    answers, -O0 and -O2 alike, in the review's data/rv-c-order-core/for-main/rvco-vla.gcc152.O0.txt and rvco-ops'): its
    evaluation is an effect (ci's builder's effects?, the one rule cstruct asks too), and gcc evaluates it before the other
    operand even across a conversion that changes the mode: the size's C_MAYBE_CONST_EXPR folds to a COMPOUND_EXPR, which
-   fold_binary hoists before the operation (`g + sizeof (int[f ()])`, g an int: 112, not 13; build.ae's reads-after?, size?).
+   fold_binary hoists before the operation, whatever the operator (`g + sizeof (int[f ()])`, g an int: 112, not 13; `g -`
+   88; build.ae's reads-after?, hoist?, and hoisted-form?).
    cgo refuses a VLA's sizeof and c2r prints it not yet: ci's alone. Checks itself against gcc's lines. */
 #include <stdio.h>
 static int bad;
@@ -15,5 +16,7 @@ int main(void) {
   gl = 1; want("gl + sizeof(int[fl()])", gl + (long)sizeof(int[fl()]), 112);
   gl = 1; want("gl == sizeof(char[fl() * 25 + 25])", gl == (long)(sizeof(char[fl() * 25 + 25])), 1);
   g = 1; want("g + sizeof(int[f()])", g + (long)sizeof(int[f()]), 112);
+  g = 1; want("g - sizeof(int[f()])", (long)(g - (long)sizeof(int[f()])), 88);   /* every operator (the cure round's answers) */
+  g = 1; want("g * sizeof(int[f()])", (long)(g * (long)sizeof(int[f()])), 1200);
   return bad;
 }

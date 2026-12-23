@@ -769,7 +769,7 @@
   [f x]
   (cond-> x (or (symbol? f) (and (seq? f) (= 'c/id (first f)))) (assoc :decl true)))
 
-(declare reads-after? reads-before? vm-size-form?)
+(declare reads-after? reads-before? hoisted-form?)
 
 (defn- reads-late?
   "Whether the left operand a of op (+, *, ==), a node, is read after the right one b is evaluated, as gcc 15.2 does a variable
@@ -1898,46 +1898,48 @@
                      a))))))
 
 (defn- effect-marked
-  "The node y of the operand form f, marked :fx when f may have a side effect and names no variable, and :vm-size when f is a
-  variably modified type's size (vm-size-form?): swap-late?, reads-late? and reads-early? ask them."
+  "The node y of the operand form f, marked :fx when f may have a side effect and names no variable, and :hoist when f begins
+  with an evaluation of its own (hoisted-form?): swap-late?, reads-late? and reads-early? ask them."
   [f y]
   (cond-> y
     (and (not (or (symbol? f) (and (seq? f) (= 'c/id (first f))))) (effects? f)) (assoc :fx true)
-    (vm-size-form? (:results *u*) f) (assoc :vm-size true)))
+    (hoisted-form? (:results *u*) f) (assoc :hoist true)))
 
 (defn- swap-late?
   "c-order (the user's ruling, 2026-12-22 21:31 UTC: C's plain scalar operands follow gcc's order): whether the left operand x
   (a node, :decl when it names a variable) of the scalar operation h is read after the right one y (:fx: it may have a side
-  effect) is evaluated, as gcc 15.2 reads it: fold_binary swaps a commutative operation's operands and a comparison's (its
-  code swapped) when tree_swap_operands_p puts the variable last (fold-const.cc: \"Put variables last\", after STRIP_NOPS), so
-  `g + f ()` reads g after f's call. h is +, *, bit-and, bit-or, bit-xor, ==, !=, <, <=, > or >=; no operand complex (that rule
-  is reads-late?'s) or a vector, no pointer +; x's own type is the operation's operand type up to a conversion that keeps its
-  machine mode (STRIP_NOPS: the same kind and size, a wide one's format too), so a char, short or _Bool variable (promoted to
-  int) or a float against a double is read first, as gcc reads it."
+  effect; :hoist: it begins with an evaluation of its own, hoisted-form?) is evaluated, as gcc 15.2 reads it (reads-after?):
+  no operand complex (that rule is reads-late?'s) or a vector."
   [h x y rx ry]
   (boolean
     (and (:decl x) (:fx y) (not (or (complex? (:t x)) (complex? (:t y))))
-         (reads-after? h (:t x) (:t y) #(chk/usual (promoted rx) (promoted ry)) (:vm-size y)))))
+         (reads-after? h (:t x) (:t y) #(chk/usual (promoted rx) (promoted ry)) (:hoist y)))))
+
+(def ^:private hoist-ops
+  ;; the binary operators fold_binary takes (tcc_binary, tcc_comparison) as C's forms name them
+  '#{+ - * / % << >> bit-and bit-or bit-xor == != < <= > >=})
 
 (defn reads-after?
   "C's operand order (the user's ruling of 2026-12-22, 21:31 UTC: in ci, cgo and c2r, C's operands follow gcc's order),
   stated once: ci's builder asks it (swap-late?, reads-late?) and so does the core's raising (arbace.kernel.cstruct's
-  operator!, the input of cgo, c2r and the flat and LLVM routes from it). Whether the left operand of the binary operation h, a
-  variable of type ta, is read after the right one, of type tb, is evaluated (when that may have a side effect), as gcc 15.2
-  reads it; ot is the operation's operand type (the usual conversions' of the promoted types), or a function of none giving it
-  (asked only where the rule needs it). gcc's fold_binary swaps a
-  commutative operation's operands and a comparison's when fold-const.cc's tree_swap_operands_p puts the variable last (after
-  STRIP_NOPS), so `g + f ()` reads g after the call. Scalars: h +, *, bit-and, bit-or, bit-xor, ==, !=, <, <=, > or >=, no
-  vector, no pointer + (pointers compared), ta the operation's type up to a conversion that keeps its machine mode (the same
-  kind and size, a wide one's format too): a char, short or _Bool variable (promoted), a float against a double, an int against
-  a long are read first. Complex (c-complex-1222): +, *, == and != of a complex right operand, ta a complex of the operation's part
-  type, or a floating one of it added (ta's type alone asked: review-c2r-481-1222's finding 6, `z + gf ()`). size?: the right
-  operand is a variably modified type's size (vm-size-form?), which gcc evaluates before the left one even across a conversion
-  that changes the mode (the size's C_MAYBE_CONST_EXPR folded to a COMPOUND_EXPR, which fold_binary hoists before the
-  operation: `g + sizeof (int[f ()])`, g an int, is gcc 15.2's 112; c-order-core-1222's review, LOW 1): the mode not asked.
-  The other order, the right operand read first: reads-before?."
+  operator!, whose units cgo and c2r read). Whether the left operand of the binary operation h, a variable of type ta, is read
+  after the right one, of type tb, is evaluated (when that may have a side effect), as gcc 15.2 reads it; ot is the
+  operation's operand type (the usual conversions' of the promoted types), or a function of none giving it (asked only where
+  the rule needs it). gcc's fold_binary swaps a commutative operation's operands and a comparison's when fold-const.cc's
+  tree_swap_operands_p puts the variable last (after STRIP_NOPS), so `g + f ()` reads g after the call. Scalars: h +, *,
+  bit-and, bit-or, bit-xor, ==, !=, <, <=, > or >=, no vector, no pointer + (pointers compared), ta the operation's type up to
+  a conversion that keeps its machine mode (the same kind and size, a wide one's format too): a char, short or _Bool variable
+  (promoted), a float against a double, an int against a long are read first. Complex (c-complex-1222): +, *, == and != of a
+  complex right operand, ta a complex of the operation's part type, or a floating one of it added (ta's type alone asked:
+  review-c2r-481-1222's finding 6, `z + gf ()`). hoist?: the right operand begins with an evaluation of its own
+  (hoisted-form?: a comma expression's left part, a variably modified type's size), a COMPOUND_EXPR, whose first part
+  fold_binary hoists before the operation for every binary operator (fold-const.cc, fold_binary_loc: `TREE_CODE (arg1) ==
+  COMPOUND_EXPR`, after STRIP_NOPS) and fold_unary through a conversion: `g + sizeof (int[f ()])`, g an int, is 112, `g - (f
+  (), 0)` 100 (gcc 15.2's answers, c-order-core-1222's review and its cure round), whatever the operator, the types and the mode
+  (scalars, no pointer: a pointer's arithmetic is no operation the core's printers mark, doc/c/SPEC.md §13.3's limit). The
+  other order, the right operand read first: reads-before?."
   ([h ta tb ot] (reads-after? h ta tb ot false))
-  ([h ta tb ot size?]
+  ([h ta tb ot hoist?]
   (let [tx (chk/decay (unq ta)) ty (chk/decay (unq tb))
         ot* (fn [] (if (fn? ot) (ot) ot))]
     (boolean
@@ -1947,38 +1949,45 @@
           (and (#{'+ '* '== '!=} h) (complex? ty)
                (if (complex? tx) (own? (:of (under tx)))
                    (and (= h '+) (not= :i (kind ft)) (own? tx)))))
-        (and (#{'+ '* 'bit-and 'bit-or 'bit-xor '== '!= '< '<= '> '>=} h)
-             (not (or (vec-type? tx) (vec-type? ty)))
-             (if (or (ptr? tx) (ptr? ty))
-               (and (ptr? tx) (ptr? ty) (not= h '+))
-               (or (boolean size?)
-                   (let [k (kind tx) ot (ot*)]
-                     (and (= k (kind ot)) (= (size-of tx) (size-of ot)) (or (not= :w k) (= (wty tx) (wty ot)))))))))))))
+        (and (not (or (vec-type? tx) (vec-type? ty)))
+             (if hoist?
+               (and (hoist-ops h) (not (or (ptr? tx) (ptr? ty))))
+               (and (#{'+ '* 'bit-and 'bit-or 'bit-xor '== '!= '< '<= '> '>=} h)
+                    (if (or (ptr? tx) (ptr? ty))
+                      (and (ptr? tx) (ptr? ty) (not= h '+))
+                      (let [k (kind tx) ot (ot*)]
+                        (and (= k (kind ot)) (= (size-of tx) (size-of ot)) (or (not= :w k) (= (wty tx) (wty ot))))))))))))))
 
 (defn reads-before?
   "The other half of C's operand order (reads-after?): whether the right operand of h, a variable of type tb, is read before
   the left one, of type ta (one of a side effect), is evaluated, as gcc 15.2 reads it: a real floating operand of the
-  operation's part type added to a complex variable of it, `gd () + z`, reads z first (gcc's 4, where the source's order gives
-  103; c-order-core-1222's review: the real operand of a mixed + evaluated last, as `z + gd ()` and `d + gz ()` read it). ot
-  is the operation's type, or a function of none giving it."
+  operation's part type added to or subtracted from a complex variable of it, `gd () + z` and `gd () - z`, reads z first
+  (gcc's 4 and 2, where the source's order gives 103 and -97; c-order-core-1222's review and its cure round: the real
+  operand of a mixed + or - evaluated last, as `z + gd ()` and `d + gz ()` read it; `gd () * z` and `gd () == z` the source's
+  order, gcc's 300 and 0). ot is the operation's type, or a function of none giving it."
   [h ta tb ot]
   (let [tx (chk/decay (unq ta)) ty (chk/decay (unq tb))]
     (boolean
-      (and (= h '+) (complex? ty) (not (complex? tx)) (= :f (kind tx))
+      (and ('#{+ -} h) (complex? ty) (not (complex? tx)) (= :f (kind tx))
            (let [ft (under (:of (under (if (fn? ot) (ot) ot))))
                  own? (fn [t] (= (:k (under t)) (:k ft)))]
              (and (own? tx) (own? (:of (under ty)))))))))
 
-(defn vm-size-form?
-  "Whether the checked form f is, under its conversions, the size of a variably modified type (sizeof of a VLA type or object,
-  no constant value: the checker's result res's): gcc folds it to a COMPOUND_EXPR of the size's evaluation and its value,
-  evaluated before the other operand of a binary operation (reads-after?'s size?). res: the checker's results of f's unit."
+(defn hoisted-form?
+  "Whether the checked form f begins, under its conversions, with an evaluation of its own that gcc hoists before the other
+  operand of a binary operation (reads-after?'s hoist?): the size of a variably modified type (sizeof of a VLA type or
+  object, no constant value: its C_MAYBE_CONST_EXPR folded to a COMPOUND_EXPR of the size's evaluation and its value), or a
+  comma expression whose left parts have an effect and whose value has none (its value read where the whole is evaluated
+  first: a value of an effect, `g - (h (), f ())`, which gcc evaluates after g, is not taken, doc/c/SPEC.md §13.3's limit).
+  res: the checker's results of f's unit."
   [res f]
   (binding [*u* (assoc *u* :results res)]
     (loop [f f]
       (cond
         (and (seq? f) (= 'conv (first f))) (recur (nth f 2 nil))
         (and (seq? f) ('#{sizeof sizeof-type} (first f))) (let [r (ex-res f)] (boolean (and r (nil? (:v r)))))
+        (and (seq? f) (= 'comma (first f)) (> (count f) 2))
+        (boolean (and (some effects? (butlast (rest f))) (not (effects? (last f)))))
         :else false))))
 
 (declare binary*)

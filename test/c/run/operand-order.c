@@ -61,6 +61,9 @@ int main(void) {
   z = 1; want("z + gz()", (long long)__real__(z + gz()), 103);
   z = 1; want("z + gd()", (long long)__real__(z + gd()), 4);
   z = 1; want("gd() + z", (long long)__real__(gd() + z), 4);
+  z = 1; want("gd() - z", (long long)__real__(gd() - z), 2);           /* the cure round's answers (order-ask.gcc152.txt) */
+  z = 1; want("gd() * z", (long long)__real__(gd() * z), 300);
+  z = 1; want("gd() == z", gd() == z, 0);
   z = 1; want("z * gz()", (long long)__real__(z * gz()), 300);
   z = 1; want("z * gd()", (long long)__real__(z * gd()), 3);
   z = 1; want("z - gz()", (long long)__real__(z - gz()), -2);
@@ -76,5 +79,9 @@ int main(void) {
   g = 1; want("g * 2 + f()", g * 2 + f(), 5);
   u = 1; want("(u ^ 1u) + fu()", (u ^ 1u) + fu(), 3);
   u = 1; want("(u & 6u) & fu()", (u & 6u) & fu(), 0);
+  /* a comma expression's left part hoisted before the other operand, for every operator (fold_binary's COMPOUND_EXPR) */
+  g = 1; want("g + (f(), 0L)", g + (f(), 0L), 100);
+  g = 1; want("g - (f(), 0)", g - (f(), 0), 100);
+  g = 1; want("g / (f(), 1)", g / (f(), 1), 100);
   return bad;
 }
