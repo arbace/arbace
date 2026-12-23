@@ -5090,7 +5090,8 @@ test/core/c2r-divergences.edn).
    16 bytes aligned 16 as the psABI lays it out. (a) A `u128` holding its bits (the 64-bit significand with its integer bit in
    bits 0-63, the sign and exponent in 64-79, the rest 0: x87's bytes in memory), its arithmetic `c2r_rt`'s `f80_*`, a port of
    crt's exact paths (fpack, qun, qAddSub, qMul, qDiv, qCmp, qtrunc, fbits, WFromFloat64): each result the exact one rounded
-   once to nearest even, a NaN operand giving x87's default NaN (negative, quiet), the integers' conversions exact up to 64 bits
+   once to nearest even, a NaN operand giving x87's default NaN (negative, quiet; *retired by item 481's fix round, §15.23
+   (7): a NaN operand is kept as x87 keeps it, crt's qprop*), the integers' conversions exact up to 64 bits
    and rounded once beyond, the binary formats' conversions rounded once (no double rounding through f64), a conversion to an
    integer the low bits of its value truncated toward zero (ci's W2I: crt's Uint64 of qtrunc, a NaN or an infinity 0), a
    constant's bits ci's builder's (arbace.c.build's q128-hex of the checker's exact decimal), an operation of two constants
@@ -5108,7 +5109,7 @@ test/core/c2r-divergences.edn).
    of a C variadic function holding a long double made a per-unit C shim (K3-S6's, rung C: `printf (fmt, x)` with x's bits
    copied into a `long double`), the C share growing by each such call, is the alternative for the user, not built. Fixtures:
    test/core/kernel/c2r-ldouble.c (equal to ci), c2r-ldouble-refusals.c (each refusal by name); controls `f80-round` (a tie
-   rounded up: c2r-ldouble.c's `even` line) and `f80-fold` (below).
+   rounded up: c2r-ldouble.c's `even` line) and `f80-fold` (below; back since item 481's fix round, §15.23 (7)).
 2. **818-D2, `_Complex`.** (a) `#[repr(C)] #[derive(Clone, Copy)] struct CplxT { re: T, im: T }`, one a part type (`CplxF64`,
    `CplxF32`, `CplxLd` of 818-D1's parts, `CplxI32` and the other integer parts of GNU's complex integer types, CS105), its
    operators ci's builder's (carith, icarith, wcarith: + and - by parts, * as (ac - bd) + (ad + bc)i, / of floating parts as
@@ -5544,7 +5545,8 @@ the task's, and each construct has its fixture, refused at the base and equal to
    range. *Recommended and taken: (a).* C leaves an out-of-range conversion undefined; gcc (libgcc's __fixxfti) agrees with
    both in range only. A constant operand takes the checker's fold (818-D3), as before. Fixture c2r-ldouble-int128.c (every
    value at run time: 2^64, 2^126, 2^127, the largest below 2^128, 2^128, 1e40, the infinities, the default NaN, a
-   subnormal, -0, negative values to the unsigned type); control `f80-i128-wrap` (the low bits, not saturated).
+   subnormal, -0, negative values to the unsigned type); control `f80-i128-wrap` (the low bits, not saturated). *Amended by
+   item 481 (§15.23, 3): libgcc's __fixxfti, as ci's since CR12-P72; control `f80-i128-sat`.*
    *gcc 15.2's run of the fixture* (main, 2026-12-21, the queue's data/864p2/answers-amd64.txt; -O0 and -O2 the same): every
    in-range half equal to crt's, and out of range libgcc's values are neither crt's saturation nor the low bits, the signed
    and the unsigned conversion giving the same 128 bits:
@@ -6276,7 +6278,7 @@ back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operatio
     linker binds to another unit's strong definition where there is one; its body is a Rust item of its own name under
     `__c2r_weak_NAME` (§15.3's symbols). It was called directly, so init/main.c ran its own empty `trap_init`: found by
     k3-boot-1222's boot, by no check of this slice.
-15. *A compile-time assertion on a local's constant* (o): K3-D27, off unless the environment's `C2R_ASSERT_FOLD` is 1.
+15. *A compile-time assertion on a local's constant* (o): K3-D27, ruled by the user 2026-12-22 (`sure-asserts`; `assert-fold-all`).
 
 The census's `volatile-in?` walked every path through a unit's records, exponential over the kernel's: each record is read once now,
 with the same answers (compared on the 5,664 member types of gdt_idt.c).
@@ -6292,7 +6294,7 @@ of them (`.export_symbol`, harmless):
   initcalls of one level in one file run in their section's. They are one item now, their texts in the unit's order, as gcc writes
   them. Three units of this image have two such initcalls: arch/x86/kernel/cpu/amd.c, kernel/sched/build_utility.c, mm/mmap.c.
 - *A constructor or a destructor* (`constructor`, object-ctor.c) was dropped without a word; now not yet, by name, in every shape,
-  whether anything reaches it or not.
+  whether anything reaches it or not. Item 226 builds them since (§15.22): object-ctor.c's entry in `.init_array`.
 - *A weak reference to a name the unit does not define* (o) (`weak-ref`, object-weakref.c), a `weakref` too: refused, c2r-symbol, with the
   function that uses it. C's address is 0 where no unit defines it; rustc takes an extern's for never null, so `.weak` in module asm
   would link and still call it. A name another unit does define is refused as well: the unit alone cannot tell.
@@ -6332,7 +6334,15 @@ What each file gives, before and after, and what the boot runs of it: K3-BRIEF �
   one label of a name a function); `__builtin_return_address(0)` given only to a parameter its function never reads is 0. (a) As said;
   (b) the general rules alone: every `scoped_guard` in the dispatch tier, the others refused. *Recommended and taken: (a).* Any other
   use of a frame's address stays refused (`c2r-frame`).
-- **K3-D27, `__builtin_constant_p` in a compile-time assertion** (for the user: it departs from K3-D4 (a) and decision 51). They
+- **K3-D27, `__builtin_constant_p` in a compile-time assertion**: **ruled by the user 2026-12-22: "Inside a compile-time
+  assertion's condition only, __builtin_constant_p of a never-written local is 1; K3-D4 (a) elsewhere."** (a), the default since
+  (c2r-ctor-1222): the switch `C2R_ASSERT_FOLD` is gone. A function whose assertion the fold changed holds `K3-D27` in its row of
+  ID.fns.tsv. Fixture object-assert.c (its harness's line as gcc -O1's), with `note`, a never-written local's answer outside an
+  assertion, pinned as K3-D4 (a)'s 0 by its text; the mutant `assert-fold-all` folds it there too and the judge refuses it.
+  Its limits, ruled with item 226's fix round (§15.22, F6, F7 and F10): "never written" as gcc -O1 reads it (no volatile local,
+  no division by zero, no write but the initializer); an if calling a plain function is no assertion; a function that still
+  calls an undefined error function is refused by name, "an assertion c2r cannot decide".
+  What was put to the user (it departs from K3-D4 (a) and decision 51): They
   answer 0 for what only gcc's optimizer folds, since the kernel's two arms agree. In `min(x, 9600)`'s check of its operands' signs
   they do not: with 0 the assertion is false, and the object calls `__compiletime_assert_N`, which nothing defines.
   *What gcc answers:* 1 at `-O1`, `-O2` and `-Os`, 0 at `-O0` (run at the pin, 15.2.0, on a local `y = 9600`); at `-O0` it then
@@ -6343,9 +6353,8 @@ What each file gives, before and after, and what the boot runs of it: K3-BRIEF �
   (a) 1 in the condition of such an assertion alone (an `if` whose one statement calls a function of GNU's `error` attribute), where
   the operand is of constants and of locals initialized by one, never written nor addressed; every other answer as ruled; (b) the
   same everywhere; (c) the call of an `error` function left out, which would hide a layout c2r got wrong; (d) as ruled: such a unit
-  prints and does not link. *Recommended: (a). Built: (d) by default, (a) by the switch `C2R_ASSERT_FOLD=1`*, in one commit that can
-  be left out; a function printed otherwise by it holds `C2R_ASSERT_FOLD` in its row of ID.fns.tsv, and a result made with it says
-  so. Fixture object-assert.c, refused without the switch.
+  prints and does not link. *Recommended: (a). Built at first: (d) by default, (a) by the switch `C2R_ASSERT_FOLD=1`; (a) alone
+  since the ruling.*
 
 ### 15.21 K3's boot and harness: how a unit's Rust is held (k3-boot-1222)
 
@@ -6371,6 +6380,320 @@ functions with the same inputs.
   mounts a root, and types on the serial line (the VMM raises the UART's interrupt for it, only when asked), with a reference of its own;
   (b) that line as K3's only one, which would lose the short transcript's comparison with K0's; (c) a configuration with a process, another
   kernel than the user's. *Recommended and taken: (a).*
+
+### 15.22 Item 226: constructors, destructors and what c2r dropped without a word (c2r-ctor-1222)
+
+Core audit #5 found that c2r dropped GNU's `constructor` and `destructor` and still reported ok, so the run differed from ci's
+with nothing to class it. k3-path-1222 (§15.20) refused them by name; this slice builds them. A census over c2r's corpora's texts
+(the 15 run corpora, test/core/kernel and test/c/judge: 2,892 files) counted every attribute and pragma, and what c2r does with
+each. Two things were still dropped without a word: an attribute spelled the C23 way or written inside a declarator, and the
+entries in the program route's lowering. Each rule has fixtures that failed first, and planted faults (`C2R_FAULT`, `rf-*`)
+that the judges refuse.
+
+1. *Where the attributes are read* (`attr-places`; c2r-attrs-c23.c with its .main.c, c2r-ctor-spell.c). c2r's `gnu-attrs`
+   read only `__attribute__((...))` on the declaration's own metadata keys, plus the one after a `*` (ptr-attrs).
+   - It now reads them once, through the checker's own `decl-attr-items`, as ci's builder and runtime do. That covers both
+     spellings: GNU's `__attribute__((x))` and C23's `[[gnu::x]]`.
+   - It covers every place: the keys, after a `*` next to the name, and inside the declarator's parentheses (gcc 15.2's
+     grokdeclarator, c/c-decl.cc:7235).
+   - An unprefixed C23 attribute counts only when it is one of C23's own (6.7.13.1): gcc ignores any other.
+   - Another vendor's prefix is not GNU.
+   - Since the fix round (F4 below) these two rules live in the checker's attr-items, which every reader goes through.
+   - So every K3-S5 attribute follows: section, used, weak, alias, noreturn, noinline, always_inline and cold.
+   - The attributes judge's facts come from the C alone, through the same reading but with no fault applied (`gnu-attrs-c`).
+     So a printing that misses one is caught.
+2. *Constructors and destructors* (`constructor`, `ctor-prio`, `ctor-node`; c2r-ctor-order.c, c2r-ctor-exit.c,
+   c2r-ctor-flush.c, c2r-ctor-spell.c).
+   - c2r takes the checker's list (its cdtors-key, as ci's builder takes it in unit-cdtors).
+     - In it, the flags are merged over the declarations, but a priority counts from the first declaration only.
+     - The list is in gcc -O0's order: the order of gcc's symbol table nodes, each made by the definition, or by a first
+       declaration that gives a priority.
+     - A definition gcc emits no body of is left out (build's inline-only).
+   - c2r prints the entries:
+     - Each function gets a wrapper, `unsafe extern "C" fn c2r_init_NAME()` (`c2r_fini_NAME` for a destructor). The wrapper
+       calls the function and drops its value, because gcc's entry calls it as `void (void)`.
+     - Each priority gets one `#[used]` static array of the wrappers, in the checker's order, in the section gcc writes:
+       `.init_array.PPPPP`, or plain `.init_array` for the default 65535; `.fini_array` likewise (varasm.cc).
+   - What then runs them, in this order:
+     - ld sorts the numbered sections by priority, puts them before the plain one, and keeps each section's entries in order.
+     - musl 1.2.6's start code runs .init_array first to last, before main.
+     - Its exit runs the atexit functions, then .fini_array last to first, then flushes stdio.
+   - The functions are roots of the reachability, so they are printed whether anything calls them or not.
+   - The `ctor` crate does the same thing with rustc's own `#[link_section]`.
+3. *Refused by name*, each pinned (c2r-ctor-refusals.c, c2r-ctor-nested.c):
+   - a nested function's entry: it would call the function outside its parent's frame, and cgo refuses it the same way;
+   - one with parameters: musl's start code passes none;
+   - a weak one: its entry names a symbol that another unit's strong definition may take;
+   - in a pair of units (K3-S1), entries in both units: the order of the module's statics against the root's is rustc's,
+     not ci's link order of the two units.
+4. *The lowering* (`rf-init-array`; arbace.cpp.lower, a commit of its own).
+   - A global in `.init_array` or `.fini_array` was dropped without a word: the C took its value, without its section.
+   - Now each entry becomes a C constructor (or destructor) of the section's priority that calls the function, as
+     llvm.global_ctors' entries already do.
+     - They are emitted in the module's globals' order, llvm.global_ctors' wrappers at that global's own place (226-D3, as
+       the fix round's F5 corrected it).
+     - An entry that is null, is no function, or takes parameters is refused by name (`:init-array`).
+   - `.preinit_array`, `.ctors` and `.dtors` are refused by name: musl's static start code does not run them as ld lays
+     them out.
+   - Any other section changes nothing that ci runs: ci places no object by section and defines no `__start_` or `__stop_`
+     symbol, so a program that walks a section has its link refused.
+   - In the cpp crop's and Rust's IR on this host (the oracle packs' cpp-ir-samples and cpp-ir-gxx-dg-run, rsi's, llvm/test's
+     ExecutionEngine), no global stands in any of these sections, so no lowered text of theirs changes.
+5. *The judge's driver* (bin/lib/core/c2r's driver.c) defines the exit-time handlers under the names the lowering gives them
+   (`cx$atexit` and `cx$at_quick_exit`: runtime-renames), as the native runtime does (arbace/rust/rt/native.c.ae).
+   Before this, a translated program that called atexit faulted on an undefined function.
+6. *An asm label on a declaration that is not a register's*. The census found one, in torture-execute-mirror's
+   ieee/20041213-1.c: `extern double sqrt (double) __asm ("sqrtf")`.
+   - c2r ignores the label, and so does ci: its builder reads no :c/asm-label, so both call sqrt.
+   - c2r's run is therefore ci's. The gap is ci's (gcc calls sqrtf) and is left to the C crop.
+
+**Decisions** (each built on its recommended option; not ruled):
+
+- **226-D1, an entry's form.**
+  - (a) One static array a priority, its entries in the checker's order. Rust keeps an array's order, and rustc keeps no
+    order between items.
+  - (b) One static a function, whose order in the section would be rustc's.
+  - (c) A call of each constructor at the head of main, with the destructors registered by atexit: this works for no unit
+    without main, and it puts the destructors among the atexit functions.
+  - *Recommended and built: (a).*
+- **226-D2, a constructor's value and its parameters.**
+  - (a) A wrapper of type `void (void)` that calls the function and drops what it returns; a function with parameters is
+    refused.
+  - (b) The function's own pointer, transmuted to the entry's type.
+  - *Recommended and built: (a).*
+- **226-D3, the lowering's order.**
+  - (a) Section entries in the globals' order, before llvm.global_ctors' entries, as an object's sections are laid out
+    before the structors list LLVM writes at the module's end.
+  - (b) After them.
+  - (c) Every entry in the module's globals' order, llvm.global_ctors' and llvm.global_dtors' wrappers at their own globals'
+    places.
+  - Within one priority the two kinds never meet in c2r's output.
+  - *Built first: (a). Since the fix round (F5): (c).* gcc 15.2 and clang 23.1.5 at their pins, given the review's
+    ctors-first.ll (llvm.global_ctors first, then a global in `.init_array`), lay `two` (global_ctors') first and then `one`:
+    llc writes each global where it stands and lld keeps a section's input order. So (a) was wrong when global_ctors comes
+    first. Fixtures init-array-gctors-first.ll and init-array-gctors-last.ll pin both orders; the base fails the first.
+
+**The fix round** (the non-author review, reports/review-c2r-ctor-1222.md, F1 to F11, and main's rulings of 2026-12-22):
+
+- *F1, the lowering's other sections of the families.* `.init_array.foo`, a priority of six digits or past 65535, and
+  `.fini_array.x` were lowered as plain globals, though ld lays them out and musl runs them. Every section of the
+  `.init_array`, `.fini_array` and `.preinit_array` families other than the plain one and `.PPPPP` (≤ 65535) is now refused
+  by name (`:init-array`), the set the checker refuses on an object (check.ae). Fixtures init-array-foo, -digits6 and
+  -finix.ll. `.ctors` and `.dtors` (F9): init-array-dotctors.ll and init-array-dtors.ll.
+- *F2, c2r's own names.* rust-name maps a C name starting `C2R_` to `C2R_C_NAME`, as it maps `c2r_` to `c2r_c_` (fault
+  `names-upper`). Before, a C object named `C2R_INIT` and c2r's array of entries were two items of one name; rust-front
+  kept one, silently (it has no E0428), and the object went into `.init_array`. Fixtures c2r-names-upper.c and
+  c2r-names-upper-fn.c (an int and a function pointer), each `c2r-run: equal`.
+- *F3, a refusal's bytes.* arbace.cpp.lower's refusals escape every character outside printable ASCII (`\xHH`, `\uHHHH`)
+  and name an entry by its form's head, never its bytes. bin/lib/core/c2r reads batch.raw with `grep -a`: one NUL had made
+  grep take the file for binary, and a whole batch of programs became `run=refused`. Fixture init-array-bytes.ll.
+- *F4, which C23 attributes are GNU's* (the C crop's own commit). The checker's attr-items, the one place every reader of a
+  declaration's or a type's attributes goes through (decl-attr-items, ci's builder's weak, noreturn and gnu_inline, musl's,
+  c2r's), keeps GNU's spelling, `[[gnu::x]]` and `[[__gnu__::x]]`, and an unprefixed attribute only when it is C23's own
+  (deprecated, fallthrough, maybe_unused, nodiscard, noreturn, _Noreturn, unsequenced, reproducible, each also as
+  `__name__`). Any other is ignored, as gcc 15.2 ignores it: the review's unpref.c printed 11 in ci and 0 in gcc. The
+  pedantic checks of C23's syntax still read every attribute as written (attr-items-raw). Rows of ci-run:
+  attr-unprefixed.c, attr-gnu-prefixed.c and attr-ignored.c.
+- *F5*: 226-D3 (c) above.
+- *F6, F7, F10: K3-D27's limits* (§15.20). "Never written" follows gcc -O1, as main ruled:
+  - A volatile local is no constant, because its read is an access (`assert-fold-volatile`; object-assert-vol.c).
+  - An expression that divides by zero is no constant. A division or a remainder counts as one only by a nonzero literal
+    (`assert-fold-divz`; object-assert-divz.c).
+  - A local written anywhere besides its initializer is no constant (`assert-fold-written`; object-assert-written.c).
+  - An if that calls a function without GNU's error attribute is no assertion. Its call stays (`assert-fold-any-call`;
+    object-assert-plain.c).
+  - An assertion whose __builtin_constant_p one of those rules left at 0, and whose answer depends on it (the landing's cure,
+    below), refuses its function by name, c2r-symbol, "an assertion c2r cannot decide: REASON" (`assert-undecided` prints it; object-assert-kept.c, -vol, -divz and -written).
+    So does an if of an assertion's shape whose then-block also declares (`stored`: the error function declared inside
+    it) when its condition asks __builtin_constant_p. This covers `later` (the local written after the assertion, which
+    gcc -O1 does fold) and `stored`. Each such object, printed, would keep a call of a function nothing defines, or gcc
+    would not build it. An assertion with no __builtin_constant_p of such an operand stays as before: its call is printed
+    where rustc proves it dead (object-asm.c's size_index, object-assert.c's rate). The refusal is the object route's,
+    which alone folds (loosen).
+- *The landing's cure* (main's finding on its landing tree: a function of arch/x86/kernel/e820.c went partial, "a local
+  written besides its initializer", in the kernel's min() on a written unsigned local, where the assertion does not
+  depend on that answer). A strict assertion whose condition asks `__builtin_constant_p` is evaluated over small sets
+  (sure-asserts' `sv`). An undecided `__builtin_constant_p` is the set {0, 1}, because gcc folds one of the two. A value no
+  rule knows is "any", but a load of a local nothing writes besides its initializer (not volatile, no asm's) is its
+  initializer's set, K3-D27's own reading (object-assert.c's `rate`: min()'s y = 9600). `&&` and `||` short-circuit and stay within {0, 1}; conversions, arithmetic, `!`, comparisons and `?:`
+  apply pointwise; more than 16 members, or an operation not modelled, is "any". Then:
+  - false for every member: the call is never made, and the assertion is folded away (its then-block emptied; K3-D27 in
+    fns.tsv). object-assert-min.c, main's reduced e820, failed first at 989629281.
+  - true for every member: gcc refuses the unit, and c2r refuses it by name, "an assertion that fails for every answer of
+    __builtin_constant_p" (object-assert-fails.c).
+  - both, or "any": refused by name, "an assertion c2r cannot decide", with the reasons above or "its condition depends on
+    __builtin_constant_p's answer" (object-assert-either.c, min() of a written signed local and an unsigned constant).
+  - C2R_FAULT `assert-set-one` takes {0, 1} as {1}; object-assert-written.c then prints, against its pinned refusal.
+  - A conversion takes its width and signedness from the C type itself (the review of c8b6d83ef, its HIGH). To `_Bool` it
+    tests != 0. Plain char follows the unit's `-funsigned-char`, which object-unit* passes to loosen. An enum or any other
+    type gives "any". rtype is not used here: it reads `*p*`, which is unbound where loosen runs, and it maps _Bool to u8.
+    Faults: `assert-set-bool-wrap` (_Bool wrapped as a u8) and `assert-set-char-signed` (plain char always signed).
+    Fixtures: object-assert-bool.c (b2), object-assert-bool256.c, object-assert-char.c (c200n, folded) and
+    object-assert-char-fails.c (c200), each failing first at c8b6d83ef.
+  - On loosen's path no other dynamic var is read: machine!'s `*cur*` only names an operation in a message.
+  - The review's MEDIUM: rows for the rules no row reached. object-assert-wrote.c (y++ makes y no known value; fault
+    `assert-set-written` folds it). object-assert-cmpu.c ({-2, -1} converted to unsigned is never below 9600u, a fold that needs
+    two members; faults `assert-set-nowrap` and `assert-set-cap`, the cap set to 1, both refuse it). object-assert-many.c (32
+    members, past the cap, refused by name). That row also showed that a fold's inner step, the first + of a + b + c, has
+    no operator of its own (cstruct's :c.fold). The sets now take its operator from fold-heads, as the translation does.
+    Before this, any chained sum in an assertion was "any".
+  - The review's LOWs. A set past the cap is refused as "its sets grow past the cap of 16 members", not as depending on
+    the answer (object-assert-many.c). An assertion true for every member is refused as "kept, which nothing defines (gcc
+    refuses the unit unless its optimizer removes the block around it)": inside `if (0)`, gcc removes it and compiles the
+    unit, but c2r does not (object-assert-dead.c).
+  - Known refusals, no cure (gcc 15.2 compiles them, the same at -O1 and -O2): the review's `shw`,
+    `(1u << (31 + __builtin_constant_p(k))) == 0`. Member 1 shifts by 32, outside the width, so the set is "any" and c2r
+    refuses by name. gcc's fold takes 0. This is safe and conservative.
+  - An assertion whose condition asks no `__builtin_constant_p` stays as before: its call is printed where rustc proves it
+    dead (object-asm.c's size_index).
+- *F8, pairs.* c2r-ctor-pair.c (with .main.c: a pair's TU with constructors and a destructor, `c2r-run: equal`; fault
+  `pair-cdtors`) and c2r-ctor-pair-both.c (constructors in both units, refused `(constructors)`; fault `pair-both`).
+- *Rows ci gives as gcc does* (test/c/run): ctor-redecl-priority.c (a priority given only on a redeclaration is lost: gcc's
+  05hx2EFGLM, then 05hx2EFGLMd2KH!), ctor-alias.c (a constructor attribute on an alias makes no entry: 102), ctor-atexit.c,
+  ctor-quick-exit.c (status 4) and ctor-abort-dtor.c (134).
+- *escapes' fixpoint* (777's M5's walk). It stopped after 8 passes. Each pass follows a tag one hop against the walk's order
+  (a loop's local stored after the load that reads it), so an escape ten hops deep was missed and its program printed. It now
+  runs until nothing changes. The bound is the number of operations walked plus one, past which it stops with an internal
+  error by name. The review suggested the number of functions as the bound; it is not one, because the hops are within one
+  function (a recommendation, not ruled). Fixture c2r-nested-escape-deep.c (refused c2r-escape; fault `escapes-cap`, the
+  old cap).
+- *Names c2r makes that a C name may still take* (reported, not changed): a struct's padding and bit-field run fields
+  `_padN` and `_bfN` are not checked against the C's member names; the shim's `c2r_stmt_*` and the weak body's export
+  `__c2r_weak_NAME` are C symbols in a reserved or c2r's own prefix, which no C program of the corpora uses.
+- *Follow-ups, no code:* rust-front's missing E0428 (a duplicate item kept silently: the batch's collection is not
+  resolve.ae's define!, so the check is not a single place); alias.c's conservative refusal (F11).
+
+### 15.23 Item 481: long double and `_Complex` as ci's again (c2r-481-1222)
+
+c2r-ldouble.c and c2r-complex.c differed from ci's run since ci followed gcc 15.2 (doc/c/SPEC.md: queue 814's conversions,
+queue 836's folds, queue 840's sign builtins, c-complex-1222's complex arithmetic, CR12-P72's `__fixxfti`), and
+c2r-ldouble-int128.c since CR12-P72 too. gcc 15.2 on x86-64 decided each line for ci's side, at -O0 and -O2 (main,
+2026-12-22, the queue's data/c481: seven programs, every prediction but the `class` line's -O0 signbit, below). c2r moves
+with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
+
+1. **The constant fold** (818-D3's (c), now ci's): a long double constant expression the checker folds keeps its exact value
+   (`:ld` in `:c.res`, folded in x87's format and rounded once), which c2r takes as ci's builder does (`res-ld`: num.arith's
+   fold and `f80-folded`; cgo's `wide-folded` the same). `static long double third = 1.0L / 3;` is aaaaaaaaaaaaaaab. Control
+   `f80-fold-double` (the double's value: `third` a800, `third==t` 0). `f80-fold` and `f80-fold-cmp` (818-D3's, the run time's)
+   were retired: with the exact fold, the fold and one rounding at run time agree on every line of c2r-ldouble.c (both
+   passed every judge at the item's proof, 2026-12-22), so neither mutant can be seen there. They are back since the fix
+   round (7), on fixtures that see them.
+2. **Long double to an integer of 64 bits or less**: doc/c/SPEC.md's table (fixWidth's x87 column, ci's `X87Fix` over crt's
+   `Fist` and `FistU64`): `c2r_rt::f80_fist(x, w)`, x87's fistp to 16, 32 or 64 bits under truncation (a NaN, an infinity, an
+   unsupported encoding or a value past the width's range the integer indefinite -2^(w-1)), the type's value its low bits,
+   and `f80_fistu64`, gcc's unsigned 64-bit sequence. Out-of-range values are undefined in C; gcc gives the hardware's
+   answer at both levels, and the fixture pins it with that reason beside it (main's default, built, not ruled by the user).
+   Controls `f80-fist-width` (every width fistp 64's low bits) and `f80-fistu64` (no two-step sequence).
+3. **Long double to `__int128`** (864-D3 amended): libgcc's `__fixxfti` and `__fixunsxfti` in x87's arithmetic, crt's
+   `fixxfti` and `fixunsxfti` (CR12-P72): `f80_fixti`, `f80_fixunsti`. Control `f80-i128-sat` (864's saturation, still
+   `f80_to_u128`); 864's `f80-i128-wrap` is retired with the saturation it mutated.
+4. **fabs and signbit of a long double** are bit operations on the sign (queue 840 in ci: IEEE 754's abs), `-0`'s and a
+   NaN's too. Control `f80-fabs-cmp` (818-D1's comparisons: `fabs nz` keeps its sign).
+5. **`_Complex` of floating parts** (818-D2 amended, doc/c/SPEC.md §11.2's rule for another back end, ci's `carith`, `cx-mul`,
+   `cx-div`): a real operand stays real (converted to the part type: + and - its real part alone, r - z's imaginary part
+   negated, * and z / r each part, r / z the quotient of r + 0i); ++ and -- a real delta; a product and a quotient of two
+   complex operands Annex G's (`cx-annexg`, an inline block of mutable copies): the product's recovery (G.5.2.1), a float's
+   quotient in double rounded once, a double's and a long double's by Smith's method with Baudin and Smith's scaling
+   (thresholds max / 2, the least normal, epsilon, max / 2 * epsilon: f64's and x87's bits), the quotient's recovery
+   (G.5.2.2); a product or a quotient of constants the checker's MPC-rounded parts (`:cv`, `cplx-folded`) where it has both
+   and no operand has an effect. Integer parts keep icarith's formulas and `cplx-idiv`. Fixtures: c2r-complex.c (its `1/0`
+   now `inf nan`, a double's NaN printed without its sign since (8); new lines zi*2, 2*zi, zi/2, zn+1, zn-1, cfold, cquo), and ci's own test/c/judge/complex-bits-run.c in
+   c2r-sample's list (52 rows of gcc's bits, status 0 when all hold). Controls `cx-real-complex` (a real operand complex with
+   0i), `cx-recover` (no recovery), `cx-div-textbook` (no Smith, no scaling: complex-bits-run.c) and `cx-fold-run` (constants
+   at run time). Not ported (doc/c/SPEC.md §11.2's complex-1 and complex-2 are ci's own; this is its complex-3 for c2r):
+   `_Complex _Float16` (refused `c2r-wide` as before), and `__builtin_complex` (complex-mixed-run.c: not yet, `builtin:
+   __builtin_complex`). The operands' order exception (gcc's `tree_swap_operands_p`), not ported at the item, is since its
+   fix round (7).
+6. **The fixture's `class` line** prints `!!` of `__builtin_signbitl` and `__builtin_signbit`: gcc's -O0 value is 512 (main's
+   run), -O2's and ci's 1; C asks only for a nonzero value.
+7. **The fix round** (the non-author review of c2r-481-1222, 2026-12-22, its findings F1-F4 and Q3; gcc 15.2 on main at -O0
+   and -O2, the queue's data/rv481-order, confirms F1, F2 and F3: 5 lines of rv481-ldconv.c, 13 of rv481-ldnan.c, 4 of
+   rv481-cxorder.c, 1 of rv481-cx.c):
+   (a) *A NaN operand at run time* (F1; 818-D1's default NaN retired): f80_addsub, f80_mul and f80_div give `f80_prop`'s
+   result, crt's qprop (wide.ae, queue 854; Intel SDM vol. 1, Table 4-7): an operand whose integer bit is clear (a
+   pseudo-NaN, an unsupported encoding) the default NaN, else the NaN quieted with its sign and payload, of two the larger
+   significand (the whole 64-bit significand compared, so a quiet one beats a signaling one), equal ones the positive. An
+   invalid operation of numbers (inf - inf, 0 * inf, 0 / 0, inf / inf) stays the default NaN. ci's own line, kept: `-(0/0)+1`
+   is 7fff nan in ci and c2r, ffff -nan on gcc -O0 (ci's choice beside doc/c/SPEC.md §11.2's; not this item's). Fixture
+   c2r-ldouble-nan.c; control `f80-nan-default` (818-D1's rule).
+   (b) *An unsupported encoding is a NaN to the arithmetic and the comparisons* (F3; crt's qun, item 454): `f80_cl`, the
+   class of f80_addsub, f80_mul, f80_div and f80_cmp, calls an unnormal, a pseudo-zero, a pseudo-infinity and a pseudo-NaN
+   (`f80_unsup`) a NaN, so their `__int128` (f80_fixti, f80_fixunsti, through f80_rel, f80_div and f80_addsub as libgcc's)
+   is 8000... in both words, ci's. Fixture c2r-ldouble-conv.c (every boundary of x86-64's table, the specials and the
+   unsupported encodings to every integer type); controls `f80-unsup-num` (f80_cl as f80_cls), `f80-unsup-off` (no
+   encoding unsupported), `f80-fist-hi` and `f80-fist-lo` (fistp's bound doubled), `f80-width-u16` and `f80-width-u32`
+   (unsigned short fistp'd to 16 bits, unsigned to 32).
+   (c) *The operands' order exception, ported* (F2; the brief's preferred option, built as a decision, not ruled): ci's
+   builder's reads-late? (build.ae, c-complex-1222) as c2r's `reads-late?`: the left operand, a variable's own read
+   (place.ref's place: `:decl`, its read `:decl-e`) of the operation's own type under +, *, == or != of two complex operands
+   whose parts are the operation's part type, or a floating variable of the part type added to a complex, is bound after
+   the right one (cplx-bin's both paths, cplx-cmp). Fixture c2r-complex-order.c; control `cx-late` (left to right always).
+   (d) *Annex G's thresholds pinned* (F4): c2r-complex-annexg.c holds the review's rv481-cx.c (G.5.2.2's boxed zero's sign
+   beside a NaN divisor part, now equal with (a)), a ratio in (2^-16382, 2^-63) (`rmin80`) and a dividend part below the
+   least normal beside a divisor not below 2^-63 (`small-0`, `small-ab`, `small-ba`: the second scaling); controls `cx-neg`, `cx-rmin80`, `cx-small`, `cx-fold-ld`.
+   The review's eps80 and bigeps80 mutants (x87's epsilon and max / 2 * epsilon) are not controls: no row is known that
+   tells them apart (not shown equivalent either).
+   (e) *f80-fold and f80-fold-cmp are controls again* (Q3): c2r-ldouble-fold.c, statics whose initializers only the fold
+   gives (an invalid operation's NaN, saturating conversions); either mutant leaves them not constant, so the raiser does
+   not translate the file and its pins (`c2r-run: equal`) refuse the row. The controls harness's `pin` kind takes a
+   `not-yet` row as it takes a refused one (a decision of the round, not ruled: a fault that stops a fixture at a rung is
+   seen as a refusal is). c2r-ldouble-fold-local.c's `-nan + nan` lines see f80-fold at run time (the fold's ra-first
+   NaN against x87's positive of equal ones).
+8. **The second fix round** (the non-author re-check of e2361a239, 2026-12-22, its findings 2-4 and its mutants; gcc 15.2
+   at -O0, the re-check's programs r1-r7):
+   (a) *An unsupported encoding to double or float* (finding 2): f80_narrow gives the default NaN's narrowing for an
+   `f80_unsup` operand (crt's qun), no longer a number, an infinity or a payload. c2r-ldouble-conv.c gains a double and a
+   float column (`d`, `f`) and a pseudo-NaN with a payload; control `f80-narrow-num`.
+   (b) *A pseudo-denormal* (finding 3): f80_cmp reads a biased exponent 0 with the integer bit set as 1, so it equals the
+   least normal of its value, as x87 compares them. Fixture c2r-ldouble-nanmat.c (the re-check's r1-nanmat.c on 13 of its
+   25 encodings: 169 lines, each line gcc's); controls `f80-cmp-pden`, and the re-check's f80_prop mutants
+   `f80-prop-small`, `f80-prop-quiet`, `f80-prop-pseudo`.
+   (c) *A double's or a float's NaN at rustc -O* (finding 4; a decision of the round, not ruled): Rust promises no sign
+   for a NaN that f64 or f32 arithmetic makes, and LLVM folds `inf * 0` to a positive NaN where x86 makes a negative one,
+   so the oracle step's -O build printed another sign on c2r-complex-annexg.c's `z*(cx)2` and c2r-complex.c's `1/0`. The
+   fixtures print such a NaN without its sign (c2r-complex-annexg.c's show and showf, c2r-complex.c's nosign); a long
+   double's NaN, c2r_rt's software, keeps its sign. The alternative, an explicit sign in the printed Rust (each f64 and
+   f32 operation that may make a NaN through a c2r_rt function giving x86's default NaN), was not taken: every program's
+   floating arithmetic would change for a sign C leaves unspecified, and LLVM could still fold an operand's NaN. Likewise a
+   zero's sign in a complex division by an infinite divisor (main's re-check, R2, LOW): Annex G's scaling makes a NaN
+   on the way, and the zero's sign follows that NaN's, which Rust leaves open; C leaves it open too (Annex G gives the
+   zero, not its sign there), so no cure, and no fixture prints it.
+   (d) *The order rule's rows*: c2r-complex-order.c gains `!=`, `-` and `/`, a member, a complex of another part type on
+   the right, a real of another type and an integer real; controls `cx-late-ne`, `cx-late-subdiv`, `cx-late-any`,
+   `cx-late-parts`, `cx-late-real`. The re-check's mutant "for integer parts" is equivalent in c2r: an integer real
+   operand is converted to the complex type before cplx-bin (num.conv keeps `:real-op` for floating parts alone), so the
+   rule's integer test never decides.
+9. **The last commit** (main's re-check of 4b3b59094, its finding 1, HIGH, and main's own faults beside it; gcc 15.2 at -O0
+   and -O2, the re-check's r7-compound.c):
+   (a) *An update's value first*: a compound assignment's value with effects is bound before its place and the place's
+   read (`let vN = VALUE;`, update-place's bind-value), as gcc and ci evaluate it: `g += f()` where f sets g is f's g plus
+   the value, `a[ix()] += f()` calls f, then ix. A real operand made complex keeps its real value, bound. A store (`=`)
+   whose value has effects binds a place that is not fixed (fixed-place-form?: a variable, a static, their members, a
+   constant index of them; `*&raw mut x`) before the value, as gcc takes `a[n] = f()`'s n before f, and a bit-field's value
+   before its unit is read, so `bf.a = f()` keeps f's write to `bf.b`. A place with no such form and a value with no
+   effects print as before. Fixture c2r-compound-order.c (r7-compound.c's 25 lines, gcc's, and `bf=fb`, `bf+=fb`);
+   controls `update-late`, `store-late`. `g += g + f()` stays at ci's 110 (gcc 203): ci reads a scalar operand left to
+   right (doc/c/SPEC.md §11.2), which c2r follows. A local whose address no call can reach is bound too: c2r keeps no set
+   of the address-taken locals, so the kernel objects' texts move by a block (`{ let c2r_vN = ...; n = n.wrapping_add(c2r_vN) }`:
+   object-data2, object-decls, object-path), their values the same.
+   (b) *A value's member's member* (`return mk(a).p.x;`): a member of a call's struct value no place operation consumes is
+   read (place.member's `:rvalue`), as the first member is; before, the place was handed to the printer as a value, which
+   refused it ("an expression form: nil") and lost the program. An element of a value's array member (`mk(a).q[1].y`) is
+   indexed as a decayed array's, no longer "an index of no array or pointer". Fixture c2r-member-call.c (main's program as
+   nest, mknest, usemk and usein); controls `rvalue-member`, `rvalue-index`.
+   (c) *A nil form refused by name*: translate-fn checks each function's item before it goes to the printer; a form holding
+   nil (a value c2r gave no form) refuses the function by name, c2r-shape, "a form holding nil the printer refuses",
+   with the innermost form holding it, not a thrown program. Control `nil-form` (a nil planted in every body).
+   (d) *A float's sign* (main's re-check, R1, MEDIUM, older): `__builtin_signbit` and `__builtin_signbitf` of a float read
+   the float's own bits, not the double it widens to (a negative NaN constant widened at rustc -O came out positive).
+   c2r-builtins.c's `sgnf` line; control `signbitf-wide`, seen by c2r-rustc at -O alone.
+   (e) *The accessors' names* (finding 5, LOW, older): a bit-field's accessors bind c2r_b, c2r_v, c2r_c and c2r_w, names no
+   C program's can be (rust-name gives a C name starting `c2r_` the prefix `c2r_c_`), so a file-scope `b` beside a
+   bit-field no longer prints rustc's E0530; and a program whose accessor binds a static's name is refused by name
+   (static-shadow, "(accessors)"), since rust-front runs what rustc refuses. Fixture c2r-accessor-names.c; control
+   `acc-names`.
+   (f) *gz+gf* (finding 6, LOW, ci's): c2r-complex-order.c keeps the row at ci's 5 4, where gcc prints 14 22: ci's
+   reads-late? asks the right operand's part type too, which c2r ports.
 
 ## 16. CR6: the binary encoding and keys per unit
 
