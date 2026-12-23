@@ -454,7 +454,68 @@
                    (putw (list 'bin "and" "u64" (list 'il k) (i 15)) "alloca aligned " j)])))]
     (vec (concat [(mmap b) (st (list 'zero (list 'g GLOB) 4096))] (mapcat one (range n))))))
 
-(def families ["int" "float" "wide" "mem" "ctl" "call" "atomic" "trap" "deep" "addr"])
+(defn- mixer
+  "Function N of two integers: a loop of four slots in every register the allocator gives one (none of its own calls: the leaf's too) and
+  its temporaries, returning a 16-bit mix of them (a call that changes every register a caller's loop holds)."
+  [^long n]
+  (let [add #(list 'bin "add" "i64" %1 %2) il #(list 'il %)]
+    (list 'code n 8 1 32 0 0 ['(pi 0) '(pi 1)]
+          (list 'do [(st (list 'is 2 (i 0))) (st (list 'is 3 (il 0))) (st (list 'is 4 (il 1))) (st (list 'is 5 (i 1)))
+                     (list 'loop (list 'cmp "lt" "u64" (il 2) (i 6)) (list 'ei (list 'is 2 (add (il 2) (i 1))))
+                           (list 'do [(st (list 'is 3 (add (list 'bin "mul" "i64" (il 3) (i 7)) (il 4))))
+                                      (st (list 'is 4 (list 'bin "xor" "i64" (il 4) (il 3))))
+                                      (st (list 'is 5 (add (il 5) (list 'bin "mul" "i64" (il 3) (il 4)))))
+                                      (st (list 'is 6 (list 'bin "sub" "i64" (il 5) (il 2))))])
+                           0)
+                     (list 'ret (list 'reti (list 'bin "and" "i64" (add (il 3) (add (il 4) (add (il 5) (il 6)))) (i 65535))))]))))
+
+(defn- regs-family
+  "Loops whose slots registers hold, each with an evaluator's step (r16 of a value below 1024, which it keeps): the register
+  allocator's two plants no other family catches by an output (§54.5, judges-named-3-1223), one shape a seed's parity.
+  Even, for regs-no-store: a loop with a call of mixer, which changes every register the caller's loop holds: a value over the call
+  (stored and read back), a value through both arms of a branch, each arm with its step, the accumulator over the back edge. Without
+  the stores before a step the loads after it take the frame's words, which the call last stored: the slots go back, and the loop
+  still ends (the call stores them again each turn).
+  Odd, for regs-no-reload: a loop with neither a call nor a branch, so that its heaviest slot, the count, is in the leaf register,
+  which every entry from Go sets to the arena (the prologue), and is read after the step; the accumulator, the other, is written
+  before it is read. Without the loads after the step the count is the arena's address and the loop ends. The image's check
+  (flatrun --native-check, at load) takes the prologue's load of the arena for the slot's: it passes this image, and refuses one
+  whose other registers are read unloaded, whose function then runs on the evaluator with ci's output (no catch by an output: the
+  even shape's). It puts whether each slot is that of the same loop without the step (the reference), never the slot itself (an
+  address is no run's output), then the reference's. (A branch in the loop, a call, or a static's access takes the leaf register
+  away: a probe of 12-23.)"
+  [^long seed]
+  (let [add #(list 'bin "add" "i64" %1 %2) il #(list 'il %)
+        step (fn [x] (list 'f2i "i32" (list 'r16 (list 'i2f "i32" 0 (list 'bin "and" "i64" x (i 1023))))))
+        c0 (rint 1000) n (+ 5 (rint 6))]
+    (if (even? seed)
+      (let [m (:next-fn @*f*) [a k v w r] (repeatedly 5 islot)]
+        (swap! *f* update :next-fn inc)
+        (swap! *f* update :fns conj (list 'fn m (str "mixer" m)) (mixer m))
+        [(st (list 'is a (i c0))) (st (list 'is k (i 0))) (st (list 'is v (i 1))) (st (list 'is w (i 5)))
+         (list 'loop (list 'cmp "lt" "u64" (il k) (i n)) (list 'ei (list 'is k (add (il k) (i 1))))
+               (list 'do [(st (list 'is r (list 'call (list 'fnref m) [(list 'ai (il a)) (list 'ai (il k))])))
+                          (st (list 'is a (add (list 'bin "mul" "i64" (il a) (i 3)) (il r))))
+                          (st (list 'is v (list 'if (list 'cmp "eq" "i64" (list 'bin "and" "i64" (il k) (i 1)) (i 0))
+                                                (add (il v) (step (il a)))
+                                                (list 'bin "xor" "i64" (il v) (step (il k))))))
+                          (st (list 'is w (add (list 'bin "mul" "i64" (il w) (i 5)) (il v))))])
+               0)
+         (putw (il a) "regs over a call: the accumulator") (putw (il k) "regs over a call: the count")
+         (putw (il v) "regs over a call: the value of both arms") (putw (il w) "regs over a call: the value over it")])
+      (let [[a k a2 k2] (repeatedly 4 islot)
+            loop1 (fn [a k stepped]
+                    [(st (list 'is a (i c0))) (st (list 'is k (i 0)))
+                     (list 'loop (list 'cmp "lt" "u64" (il k) (i n)) (list 'ei (list 'is k (add (il k) (i 1))))
+                           (list 'do [(st (list 'is a (add (list 'bin "mul" "i64" (il a) (i 3)) (il k))))
+                                      (st (list 'is a (add (il a) (if stepped (step (il k)) (list 'bin "and" "i64" (il k) (i 1023))))))])
+                           0)])]
+        (vec (concat (loop1 a k true) (loop1 a2 k2 false)
+                     [(putw (list 'cmp "eq" "i64" (il a) (il a2)) "regs leaf: the accumulator the reference's")
+                      (putw (list 'cmp "eq" "i64" (il k) (il k2)) "regs leaf: the count the reference's")
+                      (putw (il a2) "regs leaf: the reference's accumulator") (putw (il k2) "regs leaf: the reference's count")]))))))
+
+(def families ["int" "float" "wide" "mem" "ctl" "call" "atomic" "trap" "deep" "addr" "regs"])
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the program
@@ -483,7 +544,8 @@
                             "atomic" [(atomic-family 16) 0]
                             "trap" (trap-family)
                             "deep" [(deep-family) 0]
-                            "addr" [(addr-family 24) 0]))
+                            "addr" [(addr-family 24) 0]
+                            "regs" [(regs-family seed) 0]))
           {fni :ni fnf :nf} @*fn*
           {fns :fns m :map} @*f*
           test (list 'code TEST (max 1 (long fni)) (max 1 (long fnf)) (* 32 (+ 2 nw)) 0 0 pnodes (list 'do (conj (vec body) (list 'ret))))

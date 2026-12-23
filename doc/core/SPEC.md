@@ -35635,9 +35635,9 @@ Each road has planted faults that the set must catch (a road ROAD+NAME; `--kept`
 | `go+wide-xor` | flatc's wide add made an xor (its `*bodies*`) | wide 7 of 10; mem, call, deep too |
 | `native-off+wide-nocarry` | the native emitter's wide add drops its carry (`*wcarry*`) | wide 5 of 10, only once widths past 128 bits were drawn |
 | `native-off+bits-unsigned` | a signed bit-field loaded unsigned (`*bits-sign*`) | mem, 3 seeds of 20 |
-| `native-loop+regs-no-store` | the allocator never stores a register back before a call or a step | **nothing** since timeouts do not count: ctl's loops, 4 of 10, timed out (a counter never stored) |
+| `native-loop+regs-no-store` | the allocator never stores a register back before a call or a step | regs, its even seeds (§54.8); before them **nothing** since timeouts do not count: ctl's loops, 4 of 10, timed out (a counter never stored) |
 | `native-loop+regs-share` | two slots in one register (emit `--regs-share`) | ctl, 10 of 10 (outputs); no other family of seeds 0..9 |
-| `native-loop+regs-no-reload` | the allocator never loads a register again after a call or a step | **nothing**: a finding (§54.6) |
+| `native-loop+regs-no-reload` | the allocator never loads a register again after a call or a step | regs, its odd seeds (§54.8); before them nothing by an output (§54.6) |
 
 ### 54.6 Findings
 
@@ -35650,10 +35650,9 @@ Each road has planted faults that the set must catch (a road ROAD+NAME; `--kept`
 - **The set lacked shapes, found by its plants** (the plant not caught until the shape was added): a wide add or sub past 128 bits (none
   drew one: s192, s200, u256 added) for `wide-nocarry`; a call or a step inside a register-held loop (added: `in-loop`) for
   `regs-no-store` (as timeouts: a counter never stored; since the review of 12-23 a timeout is no catch, so it stands uncaught).
-  **Still not caught: `regs-no-reload`** (no load of the registers after a step,
-  native.ae's `reload-regs!`), on none of the families' programs, the in-loop steps among them. Its fault shows only when a step
-  changes, in the frame, a slot a register holds and a later use reads that register; why no drawn program does is not established
-  here: an open finding, by hand.
+  `regs-no-reload` (no load of the registers after a step, native.ae's `reload-regs!`) was caught by no output, on none of the
+  families' programs, the in-loop steps among them: established by hand in §54.8 (judges-named-3-1223), where the regs family now
+  catches both.
 - **What the dialect has not**: no vector operations (no kind of c.ae's table is one), no block
   arguments (its loops carry their values in slots), so neither is drawn. The VLA's three operations are not drawn: their slots are a
   frame's bookkeeping, which a random program would have to keep as C does.
@@ -35684,6 +35683,34 @@ What the `native` lines don't see: they pin the emitter's static table (`.img.ts
 run time, and a call that leaves native code, is not counted there. Probe: c-diff-kept's unit emitted with `--no-poll` has the same
 table (379 native, 0 step, 0 refused), while 29 of its functions are refused at load and run whole on the evaluator, with equal output.
 The count at run time is native-floor's (§58), and these roads take it when that lands.
+### 54.8 The regs family (judges-named-3-1223)
+
+Two plants of §54.5 were caught by nothing: `regs-no-store` only by a timeout, `regs-no-reload` by no output. The family `regs`
+(arbace.kernel.flatdiff's `regs-family`) has one shape a seed's parity, each a loop whose slots registers hold with an evaluator's
+step in it (r16 of a value below 1024, which keeps it), and the kept list runs each plant on the seed of its shape: regs-0 and
+regs-1, by every road, the plants caught by an output (pinned: `caught`).
+
+- **Even, `regs-no-store`**: a loop with a call of a function (`mixer`) whose own loop takes every register the allocator gives; a
+  value over the call, stored and read back, a value through both arms of a branch, each arm with its step, the accumulator over
+  the back edge. Without the stores before a step the loads after it take the frame's words, as the call last stored them: the
+  slots go back to the turn's start, and the loop still ends, since the call stores them again each turn (ctl's loops have no call
+  there, so their count went back to the loop's start each turn: the timeouts).
+- **Odd, `regs-no-reload`**: what the probes found. After a step the image's check (flatrun --native-check, which the loader runs)
+  refuses a function that reads one of the allocator's registers (arm64's x3, x4, x15; amd64's r15, rdi) before loading it again:
+  such a function runs on the evaluator, with ci's output, so the plant was caught by the check and seen by no output. The leaf
+  register (arm64's x27, amd64's r12: one more where a loop has no call) is the one the check passes: every entry from Go sets it to
+  the arena (the prologue), which the check takes for its slot's load. A loop with neither a call nor a branch, its count the
+  heaviest slot (so in the leaf register) and read after the step, the accumulator written before it is read: without the loads
+  the count is the arena's address and the loop ends. A branch in the loop, a call, or a static's access takes the leaf register
+  away (each probed: the fault no longer shows). The output puts whether each slot is that of the same loop without the step
+  (the reference), never the slot itself, an address being no run's output; six runs of the planted image gave one digest.
+
+The check's blind spot stands: on arm64 and amd64 alike (the amd64 image of regs-1 with the plant passes it, decoded on the VM),
+the prologue's load of the arena counts as the leaf slot's load. Only the regs family's odd seeds show it, by their output.
+
+The amd64 host's kept run is not made here: its pins of regs-0 and regs-1 (the same lines as arm64's, the image's tables and the
+plants' outputs, unconfirmed there) and its native-floor rows (`flat-diff native-off|native-loop regs-0|regs-1 :amd64`, none yet)
+are the amd64 host's.
 
 ## 55. Exception tables that no nesting holds (class-kept-1223)
 
