@@ -1179,12 +1179,18 @@
         n (max 1 (or (try (size-of t) (catch Exception _ nil)) 1))]
     (try [n (obj-align e t)] (catch Exception x [nil nil (str (.getName (class x)) ": " (.getMessage x))]))))
 
+(defn- nested-fn
+  "The nested function registered for the entry e: by the checker's key of it (:nfn, its declarations' and its definition's), so
+  that two blocks' functions of one name are two; by its name for an entry without one."
+  [e]
+  (get @*nested* (or (:nfn e) (:name e))))
+
 (defn- nested-of
   "The nested function an entry names (CS321 (a)), or nil. A reference to one gcc emits nothing of (arbace.c.check's :lost) is
   refused: gcc's object calls an undefined symbol, and the link fails."
   [e]
   (when (and *nested* e (= :fn (:kind e)) (false? (:file-scope e)))
-    (let [nf (get @*nested* (:name e))]
+    (let [nf (nested-fn e)]
       (when (:lost nf)
         (refuse :by-design (:name e) ": a reference to a nested function whose constructor or destructor attribute gives a priority"
                 " (gcc emits no body of it, and its link fails)"))
@@ -5423,7 +5429,7 @@
   nothing of (nested-of)."
   [d]
   (let [e (or (ex-res (second d)) (refuse :checker "no entry for the nested function " (second d)))
-        nf (or (get @*nested* (:name e)) (refuse :builder "an unregistered nested function " (:name e)))]
+        nf (or (nested-fn e) (refuse :builder "an unregistered nested function " (:name e)))]
     (when-not (:lost nf)
       (binding [*outer* (conj *outer* *f*)
                 *switch* nil *vla-block* nil *vla-stack* [] *vla-brk* 0 *vla-cont* 0 *static-init* false
@@ -5492,12 +5498,13 @@
             kept (nested-kept body)
             _ (doseq [d (nested-defns body)]
                 (when-let [de (ex-res (second d))]
-                  (let [n (count @*nested*)
+                  (let [n (count (into #{} (map :key) (vals @*nested*)))
                         un (str (or (:uname @*f*) (:fn-name @*f*)) "$" (:name de) "$" n)]
                     (when *nested-log* (.add ^ArrayList *nested-log* [(:nfn de) [(:idx *u*) un] un]))
-                    (swap! *nested* assoc (:name de) {:key [(:idx *u*) un] :name un :depth (inc (count *outer*))
-                                                      :lost (= :lost (.get ^IdentityHashMap (:results *u*) (:nfn de)))
-                                                      :kept (contains? kept (:name de)) :sret (= :m (kind (:ret (unq (:t de)))))}))))
+                    (let [nf {:key [(:idx *u*) un] :name un :depth (inc (count *outer*))
+                              :lost (= :lost (.get ^IdentityHashMap (:results *u*) (:nfn de)))
+                              :kept (contains? kept (:name de)) :sret (= :m (kind (:ret (unq (:t de)))))}]
+                      (swap! *nested* #(cond-> (assoc % (:name de) nf) (:nfn de) (assoc (:nfn de) nf)))))))
             ;; CS321 (a): the labels its nested functions jump to: a jmp_buf each in the frame, set at entry (a longjmp to it
             ;; resumes at the setjmp statement, which jumps to the label)
             own (body-labels body)

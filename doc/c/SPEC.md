@@ -1120,7 +1120,12 @@ thirteen shapes, data/885/round2, gcc's answer ci's on each; clang refuses the s
   "duplicate label 'L'" at the second, and so is a nested function's definition of a label a `__label__` around it declares
   (c-decl.cc's define_label); a label one `__label__` declares twice is "duplicate label declaration 'L'" (declare_label); a
   declared label some goto uses, the function's own or a nested function's, and the function never defines is "label 'L' used
-  but not defined" at the declaration (pop_scope).
+  but not defined" at the declaration (pop_scope). Since c-left-3-1223 the scope is the block for the run too (before, one name in
+  two blocks was "duplicate label"): two blocks, a block inside another, the function's own label beside, a statement
+  expression's, a nested function's goto to one. The checker gives each `__label__` whose name another block's or the
+  function's own label has a name of its own, `L__N`, in the forms it checks and builds (`scope-labels`, before anything reads
+  a label); a goto outside the block to a name only a block declares is "label 'L' used but not defined", every message in the
+  source's spelling, and the reader's forms and the print are untouched. test/c/run/local-labels.c.
 - **`setjmp`/`longjmp`** are library functions (7.13) with the usual restrictions on where `setjmp`
   may be called; their forms are calls. ci implements them as natives (the survey's §6.5).
 - **A longjmp resumes at its setjmp's statement** (the node program's `sj`, entered again by its code), never at the
