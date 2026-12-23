@@ -32808,11 +32808,12 @@ it; a register its record by name).
   | LDXRH | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 135 |
   | LDAXRW | 0 | 0 | 0 | 0 | 0 | 0 | 135 | 135 |
   | LDXRX, STXRX, LDARX, CASX | 0 | 0 | 0 | 0 | 0 | 135 | 135 | 135 |
-- **Refused by name**: `svc`, and MSR of FPCR and FPSR (the default rounding mode alone, no exception flags: §45's rule
+- **Refused by name**: `svc`, and MSR of FPCR (the default rounding mode alone; MSR of FPSR too until §47.12: §45's rule
   for all three sets). **MRS of FPCR reads 0** (CRS23-A8-B22, §47.9): as long as every MSR of FPCR is refused by name, no lowered program
   can hold another value than the 0 Linux starts it with; the day MSR of FPCR is lowered, that row must read the cell. A system register
-  other than NZCV, TPIDR_EL0, DCZID_EL0, FPCR and FPSR has no row, so it is refused. **MRS of FPSR is `undef`** (CRS23-A8-B23,
+  other than NZCV, TPIDR_EL0, DCZID_EL0, FPCR, FPSR and CNTVCT_EL0 has no row, so it is refused. **MRS of FPSR was `undef`** (CRS23-A8-B23,
   §47.9): a function that reads its value, or leaves it to a reader, is refused by name; where nothing reads it, it lowers to nothing.
+  **Amended by §47.12** (crs23-fpsr): FPSR's exceptions are cells, read and written by MRS and MSR; CNTVCT_EL0's MRS is `undef` now.
 
 ### 47.2 How the rows read
 
@@ -33410,6 +33411,91 @@ a refusal is, since an executable of a directory is one program and this host ha
   shift by 0 is pinned unreachable in arm64-unmet.edn.
 - **allmach 32 is not counted**: at -O1 to -O3 its `p32_f4` shifts an int by 62, undefined in C, and the processor prints an address
   that differs at each level. The generator masks it (core-diff-1223).
+
+### 47.12 FPSR's exceptions (CRS23 crs23-fpsr)
+
+Main's ruling (a) of 2026-12-23, amending CRS23-A8-B7 and B23 for FPSR. FPSR's cumulative bits are cells of the table:
+`[flag [IOC DZC OFC UFC IXC IDC QC]]`, with `:float {:mode {} :sticky [IOC DZC OFC UFC IXC IDC QC] :tininess :before}`. They work like
+riscv64's fflags and amd64's FEX: a cell is kept only where the program reads it (`float-cells`), and elsewhere its accruing lowers to
+nothing.
+
+- **The rows.** Every float row accrues what the Arm ARM raises (`accrue`, from `exc`'s mask: NV IOC, DZ DZC, OF OFC, UF UFC, NX IXC):
+  - fadd, fsub, fmul, fnmul, fdiv, fsqrt, fcvt between S and D, scvtf and ucvtf: `exc` of the operation;
+  - fmadd and its kin: `exc` of fma, and IOC for a quiet NaN addend with infinity times zero (FPMulAdd);
+  - fmax, fmin, fmaxnm, fminnm, fcmp, and frint N, Z, M, P, A and I: IOC on a signalling NaN; fcmpe: IOC on any NaN;
+  - fccmp and fccmpe: as fcmp and fcmpe, only when their condition holds;
+  - frintx: IOC on a signalling NaN, IXC when the result is not its operand;
+  - fcvtzs, fcvtzu, fcvtas, fcvtms, fcvtps and their unsigned forms (`cvt-exc`): IOC for a NaN or an integral part out of range, else IXC
+    when inexact (FPToFixed). The fixed-point forms scale exactly, and their own multiply raises nothing.
+- **IDC** is never set: FPCR.FZ is 0, and FZ's MSR stays refused. **QC** is held as a cell. No saturating row on main sets it yet;
+  mach-real-arm64's uqsub and uqxtn will. **FPCR's trap enables** (IOE and the rest) stay refused, since the MSR of FPCR is refused by
+  name.
+- **MRS and MSR of FPSR** read and write the cells (`fpsr`, `fpsr!`). Any other bit reads 0, and a write of one is lost. The judge holds
+  this to the processor: its `:fpsr-rest`, FPSR's bits that no cell holds, must read 0 after every state, MSR's random operands
+  included.
+- **Tininess before rounding** (the Arm ARM's FPRound; x86's and RISC-V's is after). `arbace.kernel.asm.float/*tiny-before*` is bound
+  from the table's `:tininess`, in flat's `program` and in the judge. flat's soft rounding (`rounding-steps`) asks the same question.
+  Control `:tiny-after` for the flat side.
+- **The judge.** It adds a slot of 16 bytes after the Q registers: head loads it and does MSR FPSR, and tail does MRS FPSR and stores it.
+  The drawn states set each of FPSR's bits one time in four, except in an edge turn, which starts clear. MRS's system registers are taken
+  in turn, now five, and MSR draws among NZCV, TPIDR_EL0 and FPSR. The edge turn's floats end with a pair whose product is
+  (1 - 2^-54) times the least normal for D, and (1 - 2^-46) times it for S, exactly: tiny before rounding and not after. Controls:
+  - `tiny-after`: the table's tininess after, caught in UFC;
+  - `fcmpe-quiet`: fcmpe silent on a quiet NaN, caught in IOC;
+  - `cvt-exact`: fcvtzs never inexact, caught in IXC.
+- **The signal's frame** (§44.10). `frame`'s `fpsimd_context` holds the cells at 472 where the program has them, and reads them back after
+  the handler. `:fixed` traps only for FPSR's bits that no cell holds. `context` keeps the sticky cells (main's form, word for word with
+  crs23-mxcsr), and flat's `program` counts a hook's context as a read of them, so that a handler reading its frame sees the exceptions
+  raised before it. Fixtures:
+  - `mach-arm64-sigfpsr.s`: IOC found in the frame, DZC written there and read back; control `:signal-unread`, "ended with 4";
+  - `mach-arm64-sigraised.s`: DZC raised, FPSR never read but by the handler's frame. It failed first, with flat 0 against the processor's
+    2. Control `:signal-floats-unseen`, "ended with 0"; since the frame's holes the state then has no FPSR, so its word in the frame is a hole
+    (§46.9) and the handler's read of it traps by name. Where the program holds FPSR's cells the frame has no hole at 472 (`:holes`).
+- **What B23's fixtures read now.** MRS of FPSR defines its register, so they read the virtual counter, CNTVCT_EL0: a new row,
+  `(undef d)`, since no two runs share its value. They keep their verdicts. `mach-arm64-fpsr-live.s` is the old undef-live program, and
+  it now lowers and exits with the processor's 1.
+- **The second cut** (main's word of 2026-12-23): a read of the exceptions whose value no instruction uses is no read (flat's
+  `unread-exceptions`).
+  - **How "used" is judged.** By the functions' liveness. What a function hands back through its returns is followed to its callers, to a
+    fixpoint over the calls. A value is used if a caller reads it after the call, or if the caller hands it back in turn to a caller that
+    reads it. A value that reaches the return of a function whose callers are not all known counts as used: an entry, or one whose address
+    is taken (`functions`' :candidates; a call through a register, and the judge's `mach$at`, reach only those).
+  - **What a cut read becomes.** Its `set` becomes `undef`, and the exceptions are kept only where another read uses them. An
+    instruction whose read is anything but a `set` keeps it.
+  - **Lua.** Its only reads are libgcc's `__sfp_handle_exceptions`, five MRS of FPSR. Four are overwritten or dead at the return. The
+    fifth, `mrs x0, fpsr; ret`, flows back through 15 call sites of 13 soft-float routines to callers that never read it.
+  - **Fixtures:**
+    - `mach-arm64-fpsr-unread.s`: its one caller sets x0 before any use. Lines held at 470 of its own functions
+      (mach-lines-1223's count; 1073 of the unit before), where every read used gives 1770; control
+      `:reads-all-used`.
+    - `mach-arm64-fpsr-back.s`: the value used two returns up, so it is kept; control `:returns-unfollowed`, a value at a return taken
+      for unused, "reads X0". `mach-arm64-fpsr-live.s` gets the same control.
+    - `mach-arm64-fpsr-taken.s`: the value handed back by a function called through a register loaded from memory, so it is kept;
+      control `:candidates-known`, "reads X0".
+    - `mach-arm64-fpsr-tail.s` (a51b's probe): a tail branch's caller reads the value, so it is kept (used-back's tail branch);
+      `mach-arm64-fpsr-sig.s` (a51b's probe): a handler keeps the register in memory, so the value is used through the handler's state.
+      Both have the control `:returns-unfollowed` ("reads X0", "reads X7").
+  - **Lua's cost** (lowered whole on main 33d0205bbb with mach-stream):
+    | | bytes | lines | lowering | peak RSS |
+    |---|---|---|---|---|
+    | without FPSR's cells (MRS of FPSR a `set` of 0) | 360,390,680 | 3,765,897 | 1,015 s | 5.83 GB |
+    | every read used (`:reads-all-used`) | 430,602,217 | 4,544,965 | 1,296 s | 6.16 GB |
+    | the cut | 430,599,788 | 4,544,941 | 1,369 s | 6.15 GB |
+
+    - **Reads cut: 1 of 5.** The cut read is the fifth, `mrs x0, fpsr; ret`, followed back through every caller.
+    - **Why the other four stay.** The four `mrs x1, fpsr` are kept, and the exceptions with them. Each is followed by a `tbz w0, #N`
+      whose taken path reaches the `ret` with x1 still holding FPSR. One caller (the call at 0x250488, in the function at 0x24fc00)
+      reads x1 after the call before writing it. The liveness takes that path, so the four are used and kept.
+    - **What the cut saves.** 24 lines and 2,429 bytes; the cost of the exceptions (+19.5% bytes, +20.7% lines over without) stays.
+    - **The first form cut nothing.** It produced the bytes of every read used, in 1,193 s. It took any call through a register as making
+      every function's callers unknown, and Lua makes such calls. A call through a register reaches only `functions`' :candidates, so
+      the rule was narrowed to entries and candidates (fixture `mach-arm64-fpsr-taken`).
+    - Times are under the host's lock beside other jobs, so they are only indicative.
+- **Other copies of the rule** (main's lesson of 2026-12-23):
+  - a64i's FPRound (go/arbace/a64i/fp.ae) detects tininess before rounding, and the meaning judge holds it to the same states;
+  - crt's soft floats (go/arbace/crt/wide.ae, `fpack`) detect it before rounding, and after it only for the x87's formats (`fpackt`);
+  - riscv64's and amd64's tables keep `*tiny-before*` false;
+  - the native road runs the processor's own FPSR.
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 
