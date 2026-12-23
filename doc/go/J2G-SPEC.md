@@ -2448,7 +2448,11 @@ taken back in a copy.
   receiver first (`NN` of a pointer, the `Self_` of a private method's class interface), the check is made in the last
   argument, `(.m r a ((inst jrt/NNAfter T) b r))`, which Go evaluates after the others, when the receiver is a pointer read twice the
   same (`checked-last?`: an immutable local); an argument before it that throws where it stands goes to a temporary, since gc makes
-  the calls first (`ahead-of-check?`). Else the arguments that could tell go to temporaries. A temporary costs its function's frame a
+  the calls first (`ahead-of-check?`). NNAfter is one call among the arguments': gc makes them left to right, so an argument that is
+  a call stays before it, and NNAfter changes nothing that another reads; what an argument reads (a field, an element, a static) is in
+  a temporary when a later argument could change it, by the second rule as ever (`reads-state?`, `effects?`), whether the receiver is
+  null or not. The type of the last argument is written out, for a constant or `nil` has none of its own; arguments that are all
+  constants or locals leave the check on the receiver (`tells?`). Else the arguments that could tell go to temporaries. A temporary costs its function's frame a
   place of its own (gc's stackalloc shares the places of values without a name only): with one for each argument of its twenty arities
   `Compiler$CodeNodes.compile` had a frame of 7,360 bytes for 2,072, and a form at the reader's nesting bound overflowed Go's stack in
   `eval` (go-smoke, `test/clojure/reader-nest.ae`). Not when the receiver is known not to be null (`never-null?`: `this`, a new object, a literal, a local that only

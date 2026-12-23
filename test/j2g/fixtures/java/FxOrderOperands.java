@@ -83,6 +83,10 @@ public class FxOrderOperands {
 
   // 15.12.4
   static int three(int p, int q, int r) { return p * 10000 + q * 100 + r; }
+  int id(int v) { return v; }
+  Object id(Object o) { return o; }
+  Object two(int v, Object o) { return o == null ? "null" + v : o; }
+  double wide(int v, double d) { return v + d; }
   int me(int p, int q) { return x * 10000 + p * 100 + q; }
   private int mine(int p) { i("mine", 0); return p; }
   int len() { return 1; }
@@ -106,6 +110,25 @@ public class FxOrderOperands {
   // the first argument throws where it stands, not in a call; the last is quiet, and the null check stands in it
   public static String tNullReceiverReadAhead() {
     reset(); FxOrderOperands p = one.next; try { p.me(a[9], 3); } catch (RuntimeException e) { i(name(e), 0); } return end();
+  }
+  // the null check in the last argument: what an argument before it reads is read before a later one changes it (JLS 15.12.4.2)
+  public static String tLocalReceiverReadsFirst() {
+    reset(); FxOrderOperands p = one; int r = p.me(a[0], change("a", 2));
+    reset(); FxOrderOperands q = one; int f = q.me(q.x, change("f", 2));
+    reset(); FxOrderOperands t = one; int g = t.me(s, change("s", 2));
+    reset(); FxOrderOperands u = one; int h = u.me(u.vx, change("v", 2));
+    reset(); FxOrderOperands w = one; int j = w.me(box, change("b", 2));
+    return end() + r + ' ' + f + ' ' + g + ' ' + h + ' ' + j;
+  }
+  public static String tNullReceiverConstant() {
+    reset(); FxOrderOperands p = one.next; try { p.id(3); } catch (RuntimeException e) { i(name(e), 0); }
+    try { p.id(null); } catch (RuntimeException e) { i(name(e), 0); } return end();
+  }
+  public static String tNullReceiverLastConstant() {
+    reset(); FxOrderOperands p = one.next; try { p.two(i("a", 1), null); } catch (RuntimeException e) { i(name(e), 0); }
+    try { p.two(i("b", 1), "s"); } catch (RuntimeException e) { i(name(e), 0); }
+    try { p.wide(i("c", 1), 3); } catch (RuntimeException e) { i(name(e), 0); }
+    FxOrderOperands q = one; return end() + q.two(i("d", 1), null) + q.wide(i("e", 1), 3) + end();
   }
   public static String tNullPrivateReceiver() {
     reset(); FxOrderOperands p = one.next; try { p.mine(i("a", 2)); } catch (RuntimeException e) { i(name(e), 0); } return end();
