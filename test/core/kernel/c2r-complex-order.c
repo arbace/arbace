@@ -7,7 +7,8 @@
    of another part type on the right, is read late with them, 14 22: until c-order-1222 ci's rule asked the right operand's
    part type too (build.ae's reads-late?, the re-check's finding 6) and ci and c2r printed 5 4.
    Controls cx-late (left to right always:
-   gz+g, gz*g, gz==g, gr+g), cx-late-ne (gz!=g), cx-late-subdiv (gz-g, gz/g), cx-late-any (gs.z+g), cx-late-parts (gz+gf),
+   gz+g, gz*g, gz==g, gr+g), cx-late-ne (gz!=g), cx-late-subdiv (gz-g, gz/g), cx-late-any (gs.z+g), cx-late-two (no
+   variable late under two complex operands: gz+g, gz+gf; it replaces cx-late-parts, a part-type test that decided nothing),
    cx-late-real (gfr+h); cx-late-int (the real operand's rule for integer parts) is not seen: c2r's integer real operand is
    converted to the complex type before cplx-bin (num.conv keeps :real-op for floating parts alone), never a variable's own
    read there, so the rule's integer test is redundant in c2r (equivalent).
