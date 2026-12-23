@@ -29447,8 +29447,9 @@ the bootstraps it does, their results the JVMS's in expected.edn there), each ma
 System.err captured, judged by `:status`, `:stdout` and `:stderr-first-line`; a class file the JVM rejects (`:rejects`) must be rejected at
 the load by the same error, and what expected.edn leaves `:unspecified` is not judged. Every fixture that does not pass is in
 test/core/kernel/jvm_eval/b2j-known.edn with its class (`:refused` by name, `:kept` by §43, `:owed`) and its reason; a listed one that passes
-is stale. 2026-12-23: 25 pass, 1 unspecified (monitor-held), 10 known: 5 refused (condy invoke twice, a class file's own bootstrap three
-times), 2 kept (the handlers' rows against their nesting, A4's review H2), 2 owed (a caller-sensitive lookup, type annotations), 1 of the
+is stale. 2026-12-23 (at the merge of A4's landing): 24 pass, 1 unspecified (monitor-held), 11 known: 5 refused (condy invoke twice, a
+class file's own bootstrap three times), 3 kept (the handlers' rows against their nesting, A4's review H2, twice; jsr-51's main, no
+frame at a branch's target), 2 owed (a caller-sensitive lookup, type annotations), 1 of the
 host (line numbers: lowered, each call's and new's `file-loc` the LineNumberTable's line, but stage 0 predates 3fc09232b8, whose
 `Rt.describe` puts the interpreted frames in a stack trace). The known list's three silent entries (line numbers, the lookup, type
 annotations) state their whole width since A10's review (its M3 and M4): every stack trace's frames, every caller-sensitive call,
