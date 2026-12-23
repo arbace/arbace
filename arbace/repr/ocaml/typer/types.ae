@@ -711,7 +711,8 @@
   "Ctype.update_level: the levels of t's nodes lowered to lv; an abbreviation whose path is scoped deeper than lv
   replaced by its expansion (linked to it), as a local module's type leaving its scope is; a locally abstract type (its
   identifier's :scope) that no equation expands there escapes (Escape {kind = Constructor}: a unification error). An abbreviation
-  with such a type among its arguments is expanded, for one its expansion does not mention (update_level's second pass)"
+  with such a type among its arguments is expanded, for one its expansion does not mention (update_level's second pass). The self type
+  of a class being typed does not leave it (its dummy method's :scope; Escape {kind = Self})"
   [lv t]
   (let [t (repr t)]
     (when (> (level t) lv)
@@ -723,6 +724,8 @@
             e (when (and sc (< lv sc)) (expansion))]
         (cond
           e (do (link! t e) (update-level lv e))
+          (and (= :Tfield (d 0)) (= "*dummy method*" (d 1)) (not= :absent (field-kind-repr (d 2))) (< lv (:scope @(repr (d 3)) lv)))
+          (throw (ex-info "Unify" {:unify :escape-self}))
           (and (:scope id) (< lv sc)) (escape-error (d 1))
           (and con? (seq (d 2)))
           ;; its level first, as set_level (): `'a it as 'a` is among its own arguments
@@ -731,7 +734,7 @@
                  (run! #(update-level lv %) (d 2))
                  (catch arbace.lang.ExceptionInfo x
                    (set-level! t lt)
-                   (if-let [e (when (= :escape (:unify (ex-data x))) (expansion))]
+                   (if-let [e (when (#{:escape :escape-self} (:unify (ex-data x))) (expansion))]
                      (do (link! t e) (update-level lv e))
                      (throw x)))))
           :else (do (set-level! t lv)
@@ -1260,6 +1263,57 @@
                         (swap! seen conj t)
                         (or (tvar? t) (some go (children (desc t)))))))]
       (boolean (go t)))))
+
+(defn variables
+  "The variables of t, a row's too"
+  [t]
+  (let [seen (java.util.IdentityHashMap.) r (atom [])]
+    (letfn [(go [t] (let [t (repr t)]
+                      (when-not (.containsKey seen t)
+                        (.put seen t true)
+                        (if (tvar? t) (swap! r conj t) (run! go (children (desc t)))))))]
+      (go t))
+    @r))
+
+(defn mark-types
+  "Btype's marks: every node of ts, for free-variable"
+  [ts]
+  (let [seen (java.util.IdentityHashMap.)]
+    (letfn [(go [t] (let [t (repr t)] (when-not (.containsKey seen t) (.put seen t true) (run! go (children (desc t))))))]
+      (run! go ts))
+    seen))
+
+(defn free-variable
+  "Ctype.closed_type: a variable of t that is not marked in seen, nil when there is none (an object's name and a static row's more not
+  counted); t's nodes are marked"
+  [seen t]
+  (letfn [(go [t] (let [t (repr t)]
+                    (when-not (.containsKey seen t)
+                      (.put seen t true)
+                      (let [d (desc t)]
+                        (case (d 0)
+                          :Tvar t
+                          :Tobject (go (d 1))
+                          :Tvariant (let [cs (row-children (dissoc (d 1) :name))] (some go (if (static-row (d 1)) (butlast cs) cs)))
+                          (some go (children d)))))))]
+    (go t)))
+
+(defn nongen-variables
+  "Ctype.add_nongen_vars_in_schema in the empty environment: the variables of ts that are not generic (a method's that is not public and a
+  static row's more not counted)"
+  [ts]
+  (let [seen (java.util.IdentityHashMap.) r (atom [])]
+    (letfn [(go [t] (let [t (repr t)]
+                      (when-not (.containsKey seen t)
+                        (.put seen t true)
+                        (let [d (desc t)]
+                          (case (d 0)
+                            :Tvar (when (not= generic-level (level t)) (swap! r conj t))
+                            :Tfield (do (when (= :public (field-kind-repr (d 2))) (go (d 3))) (go (d 4)))
+                            :Tvariant (let [cs (row-children (d 1))] (run! go (if (static-row (d 1)) (butlast cs) cs)))
+                            (run! go (children d)))))))]
+      (run! go ts))
+    @r))
 
 (defn generalizable?
   "Ctype.generalizable: some node of t above level lv"

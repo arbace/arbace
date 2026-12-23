@@ -485,8 +485,9 @@
 (defn- more-general?
   "Ctype.moregeneral: the implementation's type an instance of the specification's, the specification's variables
   kept apart (a variable may not be bound twice nor to a non-variable) and its rows as they are (moregen_row: no tag more, none
-  undecided made present, none open closed): nil, else :mismatch or :less-general"
-  [t-impl t-spec]
+  undecided made present, none open closed): nil, else :mismatch or :less-general. rigid: variables of the implementation that are of an
+  outer level, which may not be instantiated either"
+  [t-impl t-spec & [rigid]]
   (let [spec (ty/instance t-spec)
         vars (atom []) seen (atom #{})
         _ (letfn [(go [t] (let [t (ty/repr t)]
@@ -494,7 +495,7 @@
                               (swap! seen conj t)
                               (if (ty/tvar? t) (swap! vars conj t) (run! go (ty/children (ty/desc t)))))))]
             (go spec))
-        before (distinct @vars)
+        before (distinct (concat @vars rigid))
         rows (row-states spec)
         unified (try (ty/unify (ty/instance t-impl) spec) true
                      (catch arbace.lang.ExceptionInfo e (if (:unify (ex-data e)) false (throw e))))]
@@ -540,21 +541,17 @@
                                 (concat (:params decl) (when args? arrows)
                                         (map #(nth (get (:meths sg) %) 2) meths) (map #(nth (get (:vars sg) %) 2) vars)))])))
 
-(defn- class-mismatch
-  "Ctype.match_class_declarations: nil when the class declaration d1 is included in the specification d2, else why not. The shapes
-  (match_class_sig_shape), then the parameters, methods and instance variables equal (eqtype: each as general as the other), then
-  these with the class's arguments, where d1 may be more general"
-  [d1 d2]
-  (let [s1 (env/class-signature (:type d1)) s2 (env/class-signature (:type d2))
-        private? (fn [m] (not= :public (m 0)))
-        labels (fn [c] (loop [c c l []] (case (c 0) :Cty_arrow (recur (c 3) (conj l (c 1))) :Cty_constr (recur (c 3) l) l)))
-        ms (sort (keys (:meths s2))) vs (sort (keys (:vars s2)))]
+(defn- class-shape-mismatch
+  "Ctype.match_class_sig_shape: nil when the class signature s1 has what s2 asks for, else why not; strict: a private method of s1 may
+  not be public in s2"
+  [s1 s2 strict]
+  (let [private? (fn [m] (not= :public (m 0)))]
     (or (some (fn [l] (let [m2 (get (:meths s2) l) m1 (get (:meths s1) l)]
                         (cond (nil? m1) (str "the first class type has no method " l)
                               (and (private? m2) (not (private? m1))) (str "the public method " l " cannot become private")
-                              (and (private? m1) (not (private? m2))) (str "the private method " l " cannot become public")
+                              (and strict (private? m1) (not (private? m2))) (str "the private method " l " cannot become public")
                               (and (= :Virtual (m1 1)) (= :Concrete (m2 1))) (str "the virtual method " l " cannot become concrete"))))
-              ms)
+              (sort (keys (:meths s2))))
         (some (fn [[l m]] (when-not (get (:meths s2) l)
                             (cond (not (private? m)) (str "the public method " l " cannot be hidden")
                                   (= :Virtual (m 1)) (str "the virtual method " l " cannot be hidden"))))
@@ -563,14 +560,38 @@
                         (cond (nil? v1) (str "the first class type has no instance variable " l)
                               (and (= :Mutable (v2 0)) (not= :Mutable (v1 0))) (str "the non-mutable instance variable " l " cannot become mutable")
                               (and (= :Virtual (v1 1)) (= :Concrete (v2 1))) (str "the virtual instance variable " l " cannot become concrete"))))
-              vs)
+              (sort (keys (:vars s2))))
         (some (fn [[l v]] (when (and (= :Virtual (v 1)) (not (get (:vars s2) l))) (str "the virtual instance variable " l " cannot be hidden")))
-              (:vars s1))
+              (:vars s1)))))
+
+(defn- class-labels
+  "The labels of a class type's arguments"
+  [cty] (loop [c cty l []] (case (c 0) :Cty_arrow (recur (c 3) (conj l (c 1))) :Cty_constr (recur (c 3) l) l)))
+
+(defn class-type-mismatch
+  "Ctype.match_class_types (Includeclass.class_types), a class against the class type that constrains it: nil when cty1 is included in
+  cty2, else why not: the shapes, then the arguments, methods and instance variables, which may be more general in cty1"
+  [cty1 cty2]
+  (let [s1 (env/class-signature cty1) s2 (env/class-signature cty2) ms (sort (keys (:meths s2))) vs (sort (keys (:vars s2)))]
+    (or (class-shape-mismatch s1 s2 false)
+        (when-not (= (class-labels cty1) (class-labels cty2)) "the class's arguments are not the same")
+        (let [t1 (class-types {:params [] :type cty1} true ms vs)]
+          (when (more-general? t1 (class-types {:params [] :type cty2} true ms vs)
+                               (filter #(not= ty/generic-level (ty/level %)) (ty/variables t1)))
+            "an argument, a method or an instance variable has another type")))))
+
+(defn- class-mismatch
+  "Ctype.match_class_declarations: nil when the class declaration d1 is included in the specification d2, else why not. The shapes
+  (match_class_sig_shape), then the parameters, methods and instance variables equal (eqtype: each as general as the other), then
+  these with the class's arguments, where d1 may be more general"
+  [d1 d2]
+  (let [s1 (env/class-signature (:type d1)) s2 (env/class-signature (:type d2)) ms (sort (keys (:meths s2))) vs (sort (keys (:vars s2)))]
+    (or (class-shape-mismatch s1 s2 true)
         (when-not (= (count (:params d1)) (count (:params d2))) "the classes do not have the same number of type parameters")
         (when (or (more-general? (class-types d1 false ms vs) (class-types d2 false ms vs))
                   (more-general? (class-types d2 false ms vs) (class-types d1 false ms vs)))
           "a type parameter, a method or an instance variable has another type")
-        (when-not (= (labels (:type d1)) (labels (:type d2))) "the class's arguments are not the same")
+        (when-not (= (class-labels (:type d1)) (class-labels (:type d2))) "the class's arguments are not the same")
         (when (more-general? (class-types d1 true ms vs) (class-types d2 true ms vs)) "an argument has another type"))))
 
 (defn- match-class! [what n d1 d2]
