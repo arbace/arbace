@@ -1883,3 +1883,104 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The control** of Haskell's part: five functions, each writing over the seam of two one-page mappings, all fault on the old code and pass now.
 - **Haskell's runtime forms** are again what a fresh read of their own print gives, byte for byte, and `hsi-essential` checks it: five files had been edited by hand and differed.
 - **Python's `ctypes` tests, 621 methods:** 560 pass, 61 in their recorded classes, 0 failing, 0 regressions, with the compiled driver. A first run with the interpreted runtime had shown 334 failures: 332 were its hour running out, for each start of its driver took 15 to 18 minutes, and two were the memory cap. None was the branch's. The final proofs take the compiled driver for this module (`bin/pyi lib-test --aot`, 12 minutes).
+
+## 2026-12-23 10:36 UTC: Random C programs over the core's roads (core-diff-1223, its second part)
+
+- **What it is:** `bin/core-kernel c-diff` writes C programs from a seed and runs each on every road the core has for C (the interpreter, the evaluator, Go, Rust, LLVM, native code), beside gcc's answer. A judge counts what each road judged: a crash, a missing row or a tool's own failure is a fault and never a refusal, and two changes of the judge itself prove that. A reducer makes a program that differs small.
+- **Its run:** 1,037 programs through Go, 700 through the interpreter and the evaluator, 100 to 297 through the others; the last 300 brought nothing new.
+- **One more silent wrong value on main, cured:** in the printed Go, `if (1) break;` at the end of a `case` fell into the next case.
+- **Refusals cured:** texts that Go refused (a variable read only by a value that a later designator replaces, an array named only in a dropped branch) and three that rustc refused.
+- **A kept file of 75 lines of output** is the step `core-kernel-c-diff` (`--full`), with a control a road. It took 151 s here in a fresh worktree on a loaded host; its time on a quiet one is still to be measured.
+- **Found on the way, not ours:** Go 1.27.1, our pinned compiler, compiles one valid program wrongly on amd64. When it splits a comparison with memory into a load and a comparison (`AMD64splitload.rules`), the load gets the type of the other operand, which may be a 32-bit value whose widening was left out; kept over a call, the 64-bit value is then stored and read back as 32 bits. Reproduced in 28 lines. Whether any code of ours has the pattern is being looked at with a compiler that reports it; the pinned toolchain is unchanged, and nothing was reported to Go.
+
+## 2026-12-23 10:39 UTC: Random programs in the five managed languages over the core's roads (managed-diff-1223)
+
+- **What it is:** `bin/core-kernel managed-diff` writes Scheme, OCaml, Python, JavaScript and Haskell programs from a seed and holds three roads to each other: the crop's own interpreter, the core's evaluator, and the compiled program. Its judge counts what each road judged, and a road on which none of the program's own functions ran is a fault, since the interpreter would then be compared with itself.
+- **Cured, Scheme on all three roads:** an `after` thunk of `dynamic-wind` that a continuation runs now runs under the handlers of the `dynamic-wind` call, as R7RS says; before, what it raised passed the guard around the wind.
+- **Cured, Python on the evaluator:** `continue` in an `except` clause inside a `try` with a `finally` was left to the interpreter; a handler's cleanup that nothing reaches is now given its depth.
+- **Cured, Haskell's run of a program lowered here:** the module's name came out empty, and all its own closures stayed on the interpreter without a word.
+- **Equal on all three roads:** Scheme, JavaScript and Haskell 200 programs each, OCaml and Python 500. Part of the last two was judged before the judge saw every line; it is taken again. JavaScript has no reference outside, so a fault common to its three roads would not show.
+- **The committed programs** (one file a language) take about 200 s together on the loaded host; their two steps of the gate come in the next branch, measured. Decisions built as recommended, not ruled: SPEC §32.60, MD-1 to MD-3.
+
+## 2026-12-23 10:42 UTC: Random C programs compiled for arm64, lowered to the core, against the processor (arm64-diff-1223)
+
+- **832 executables** (gcc's test programs' kind, from clang at four levels), each lowered and run on the evaluator beside the same file on the arm64 processor: 791 equal, 38 refused by name (vector rows not written), 3 the generator's own undefined shifts. No silent wrong value was found; what was found were programs that stopped.
+- **A compiler's switch, wherever its table's address is made:** clang hoists the `adr` out of a loop or loads the table after a call. The addresses that registers hold are now followed over the function's paths; an address counts as known only where every path agrees. A place too many costs a comparison, never a wrong jump.
+- **New vector rows:** the logical, shift, multiply and widening forms the programs met, each with its controls. MUL's and the shifts' rows are held by their own states, since no whole program of the set passes by them alone.
+- **The kept check:** four programs with a control each, 6 s.
+- **Two readers** made 14 programs of their own. What they found, cured: a case also reached by falling through; a place reached from another function (gcc's cold parts); a pair load that overwrites the table's register. Two rows now hold on arm64 what crs23-diff-1223 cured on amd64, a jump into another function that reads an undefined register.
+- **Owed for the final proofs:** `asm-flat-arm64`, `asm-flat-amd64` and `asm-flat-sample` whole, the meaning run of arm64.
+
+## 2026-12-23 10:45 UTC: Random MLIR modules over the interpreter, the evaluator and native code (mlir-diff-1223)
+
+- **2,400 modules in seven families** (int, scf, cf, memref, vector, linalg, float), each run by mliri, by the core's evaluator and as native code: one fault, and it was in the interpreter that served as the reference. `arith.mulsi_extended` and `mului_extended` gave a wrong high half for widths between 33 and 63 bits. Cured, and shown right at seven widths with 154 rows written by hand.
+- **The generator writes nothing whose result MLIR leaves open:** divisors, shifts and conversions stay in range; the sign of a zero from `maxnumf` and of a NaN in `copysign` is fixed before use. mliri answers silently where MLIR leaves the result open (a shift by the width gives 0), so these guards are the only defence; the reviewer checked them over 13,000 operations with a checker of their own.
+- **The kept check:** one module that shows the cured fault, 14 s in `core-mlir-flat`, with a fault planted on each of the three routes.
+- **Owed for the final proofs:** `core-mlir-flat` whole and `core-mlir-native`'s sample.
+
+## 2026-12-23 10:49 UTC: C's signals and waits as Linux has them (crt-signals-1223, leftovers' rows 3 and 4)
+
+- **A signal reaches its thread.** A signal sent to another thread ran its handler on the sender, and the target's blocked read slept on. Now the target is woken and runs the handler itself.
+- **Waiting works:** `sigwait`, `sigtimedwait`, `sigsuspend`, `pause`, `setitimer` and `alarm`, which had answered "no such call" or never fired. A blocked call is interrupted with EINTR or taken up again as `SA_RESTART` says; a loop that makes no call is reached too.
+- **Linux's two queues:** a signal for the process and one for a thread are kept apart, the thread's own first; both are delivered, each with its `si_code`.
+- **`SA_RESETHAND` leaves the flags as they were,** and of two children that have ended, `waitpid(-1)` takes the elder: it had been random.
+- **Every rule was asked of Linux first:** 24 new programs, each run with gcc 15.2 on this host at two levels, three times. Two of our own rules were wrong and were corrected by them. The interpreter and the compiled lane give the same answers on arm64 and amd64 (27 of 27 here).
+- **Three readings** found 12 faults on the way; all are cured, each with a row that failed first and a mutant.
+- **A named limit:** two children that end in the same moment while both are being waited for may be taken in either order.
+- **Owed for the final proofs:** the C crop's essential run ahead of time, and every key built from the C runtime.
+
+## 2026-12-23 10:56 UTC: Random Wasm modules over every road (wasm-diff-1223)
+
+- **The harness:** `bin/core-kernel wasm-diff` writes seeded modules that are valid by construction, in eleven families (control flow, memory, numbers, SIMD, garbage-collected objects, exceptions, growing memory, reads held over calls and their mixtures). Wasm's own machine gives the expected results; the evaluator, the compiled units and the flat dialect, evaluated and native, are judged against them. A crash, a missing row or a route that judged nothing is a fault.
+- **One silent fault, cured:** in compiled units an earlier operand's trap could be overtaken by a later operand's, or by the form's own check: an indirect call, a call through a reference, `select`, and `array.new` with a value. Go orders only the calls of one expression, so these operands are now bound first, in order; the speed is the same (0.615 s and 0.618 s). Four of the 19 forms were wrong; each has a row now.
+- **Also cured:** a list whose units were all refused built no driver and so gave no rows; SIMD constants compile.
+- **3,300 modules in all, 300 a family and more for the collected ones:** 0 faults after the cures. The native road refuses collected objects by name.
+- **Read by a second agent,** which found three blind spots of the judge; each has a control now.
+- **Owed for the final proofs:** core-wasm whole, core-wasm-flat's controls at the merged code, the other crops' compiled samples (their compiler file changed; their output should not).
+
+## 2026-12-23 10:59 UTC: x87 in lowered machine code (crs23-x87-flat-1223)
+
+- **amd64 programs that use x87 lower to the core's flat text and run:** the register stack, its tags, the 80-bit arithmetic, loads, stores, compares and conversions, with the control word's precision and rounding. A stack depth the lowering cannot know is a named trap, never a guess.
+- **Three silent faults found by the second reader, all cured as one rule:** where an instruction goes on is now asked of one helper: a tail call, a function that falls into the next one, a call through a table, a switch whose cases lie in gcc's cold part. A switch's address sum is no longer looked for past a call.
+- **Proof:** amd64's step at the merged head on this processor: 81 judged, 0 failed. The reader's own: 30 random stack programs with tail calls and tables, 26 equal to the processor and 4 stopped by the named trap; long double C from gcc and clang at -O2, equal.
+- **A cost, not a value:** complex long double multiplication lowers slowly (30 s, 4.2 MB of text); its author profiles it.
+- **Owed for the final proofs:** asm-flat-arm64 on arm64's processor (the Mac runs it at this head), asm-flat-sample whole.
+
+## 2026-12-23 11:04 UTC: Random Java programs over every road (java-diff-1223)
+
+- **The harness:** `bin/core-kernel java-diff` writes programs of one right answer by the language's specification (25 families, 241 features) and compares each road's lines with Java 26's: the core's evaluator, javac's class files on the core, j2g's Go, the core's emitter, and the interpreter. A road that throws or judges nothing is a fault, and so is a body the emitter leaves to j2g by an exception of its own.
+- **Five silent faults, cured:** `==`, `^`, `&` and `|` of boolean constants and `==` of constant strings were no constants, so reading such a field initialized its class; `true ? 65 : c` gave 65 for `A`; `true ? 65 : h()` was taken for a constant; `(char) 1e10` gave 58368 for 65535; the reader folded floating constants to narrow types wrongly.
+- **Seven loud ones, cured:** `j = ++j` in a loop's update; a try whose finally returns or throws; a switch expression inside a conditional argument; j2g's switch of null over an enum never made and its adapter's import cycle; the emitter's operations of constants alone and of null.
+- **Numbers after the cures:** 576 programs on the core, 48 on class files, 253 each on j2g and the emitter: no known difference. j2g's text of 794 JDK classes has not changed by a line.
+- **Kept:** 24 random classes and the reduced faults in `j2g-check order`, a package for the emitter, with mutants that see each cure.
+- **Read by me:** the changes to the reader, the analyzer, j2g and the core; a program of my own, 42 lines of conditionals and constants, equals Java 26 on the core and on class files.
+- **Two choices built as recommended, not ruled:** wide runs by hand, not nightly; `1L >>> 3L` is a constant, as the specification says, though javac does not fold it.
+- **Owed for the final proofs:** the interpreter on a build of this tree, `java-emit run jd1` in Go, and the gate's steps over the reader, the analyzer and j2g.
+
+## 2026-12-23 11:39 UTC: Rust's pack of core grows by twelve bodies (rust-pack-2-1223)
+
+- **The pack** of core's compiled bodies that C printed as Rust needs holds 713 now: `slice::from_raw_parts` and `from_raw_parts_mut` with what they call, and the operators over `&F` and `&mut F`. All twelve equal the pinned rustc's MIR.
+- **The front:** a static's initializer may call the program's own `const fn`, and read an element of an array behind a reference. What it cannot evaluate it refuses by name, as before.
+- **Judged:** c2r's references whole, none of 24 texts left out; spectral at N=1000 and fasta-8 equal to gcc's whole output. The tools' record was taken again: rustc's `unused_unsafe` 21 to 4.
+- **Read by me** (32 lines of the front).
+- **Owed for the final proofs:** c2r-tools' record at the final head (it was taken before core-diff-1223 changed c2r), c2r-sample and c2r-controls whole, `c2r-objects-judge volatile`, the kernel files' texts.
+- **Waits for the user:** publishing both packs and the two Rust tools' packages with the oracle records; until then a fresh clone finds neither pack.
+
+## 2026-12-23 11:42 UTC: Signals in lowered machine code (crs23-signals-1223)
+
+- **Machine code for arm64, riscv64 and amd64 takes signals on the core's evaluator** as it does under Linux: the frame on the stack with its context, siginfo and mask; the handler's changes to the context taken back at its return; the alternate stack's refusal by name; a synchronous fault's own signal.
+- **Two signals at once** are set up as Linux does: the highest number first on the stack, so that the lowest runs first, each frame's mask the one before it. A signal that a handler's return unblocks is decided then, by the mask and the action of that moment.
+- **Read three times by a second agent,** which found a silent wrong value each time (the mask of a second frame, a deferred signal's action, the order); all cured, each with a row on the three machines that failed first and a control.
+- **Proof:** amd64's step at the merged head on this processor: 107 judged, 0 failed; seven linked programs give 0 on it, three runs each. arm64 on its processor and riscv64 on its interpreter: every signal row and control, 0 failed. A program without signals lowers to the same text as before.
+- **Named limits:** a signal raised again carries `kill`'s siginfo (every signal there is one today); a handler sees x87's state as at its start, not the interrupted code's (to be refused by name or made right in the next slice).
+- **Owed for the final proofs:** asm-flat-arm64 and asm-flat-sample whole, once after threads (crs23-clone-1223) are in too.
+
+## 2026-12-23 12:05 UTC: Real programs as machine code, part 1 (mach-real-arm64-1223), and a reader's guide to the core (spec-guide-1223)
+
+- **Lua 5.4.4 and zlib as machine code on the core's evaluator** is the aim; this part is what the first try taught. A call that is its function's last instruction is taken not to come back (a compiler's call of a function that never returns, also before padding), and one that does come back traps by that name. Twelve records of arm64 got meanings; switch tables of bytes and halfwords are found.
+- **`bin/lib/core/mach-real`** runs a real executable's cases on the processor and on the evaluator and compares output, errors, status and the files left; it counts the reference bytes it compared, and a missing program or an empty reference is a fault. Its own processor side had never run the program: found by a second reader.
+- **Found at the merge:** the x87 program that fell through a call into another function now traps by name; its row says so.
+- **Proof:** arm64 on its processor 0 failed; amd64 at the merged head 110 judged, the two rows of that program cured and judged again (12 judged, 0 failed); riscv64's sample at the merged head 0 failed.
+- **Open, on their own branches:** arm64's FPSR as state (Lua's next refusal), the lowering written function by function (Lua's needs more than 8 GB), amd64's Lua and zlib.
+- **doc/core/GUIDE.md**, 182 lines: what the core is, a map of the SPEC, where the code lies, ten commands to run by hand, its words. Overtaken statements of SPEC.md and BACKEND-PILOT.md are marked "(since ...)", none rewritten.
+- **The guide's reader found main red in three light checks** (core-python-sample's record, one unit not canonical, one arm64 row): being cured on main-red-1223; the light ones will run at each landing from then on.

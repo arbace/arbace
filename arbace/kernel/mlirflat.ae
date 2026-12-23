@@ -27,7 +27,7 @@
 
 (def ^:dynamic *mutant* "A control's lowering made wrong on purpose: :signed-compare, :loop-step, :stride, :verification, :float-round, :cast, :lane,
   :tensor-alias, :linalg-out, :switch, :attr, :lattice, :listed, :vscale,
-  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d, :runner-status, :ctor-priority, :wide-half, :pool-pad, :async-error, :call-thread." nil)
+  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d, :runner-status, :ctor-priority, :wide-half, :pool-pad, :async-error, :call-thread, :mulsi-hi-from-lo." nil)
 
 (defn- no [cls & msg] (throw (ex-info (apply str msg) {:mlirflat/class cls})))
 
@@ -1035,7 +1035,10 @@
     (two-results! o (fn [t a b]
                       (let [w (long (int-w t)) a (keep! (if sg (sx w a) a)) b (keep! (if sg (sx w b) b)) lo (keep! (list 'bin "mul" "u64" a b))
                             hi (rt-call 'call "mlirflat_mulh" [(ai a) (ai b) (ai (i (if sg 1 0)))])]
-                        [(norm w lo) (if (= w 64) hi (norm w (list 'bin "or" "u64" (list 'bin "shl" "u64" hi (i (- 64 w))) (list 'bin "shr" "u64" lo (i w)))))])))))
+                        [(norm w lo) (cond (= w 64) hi
+                                           ;; the control :mulsi-hi-from-lo: mliri's fault 1 (SPEC §35.14), the high half int64(lo) >> w
+                                           (and sg (= *mutant* :mulsi-hi-from-lo)) (norm w (sx (- 64 w) (list 'bin "shr" "u64" lo (i w))))
+                                           :else (norm w (list 'bin "or" "u64" (list 'bin "shl" "u64" hi (i (- 64 w))) (list 'bin "shr" "u64" lo (i w)))))])))))
 
 (defop [arith.select llvm.select] [o]
   (let [[c a b] (vals-of (:args o)) rt (first (:outs o)) sel (fn [cl c x y] (list (if (= cl :f) 'fif 'if) c x y))]

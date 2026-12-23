@@ -2310,7 +2310,7 @@ the long double conversions and comparisons that 737's routines leave.
   its 98 programs. A parameter whose address its function takes is in the C frame, and its function had no native entry. The
   caller stores it by its type, as ci's storeArg does; a NaN to a float parameter is the slow path's (crt's F64ToF32 keeps its
   payload).
-- **Not built: `__builtin_va_arg_pack`** (after-tag 109). The census ranks it last: one program of the corpora (ci-run's
+- **Not built: `__builtin_va_arg_pack`** (after-tag 109). (Since cr12-exe2-1222 an executable has it, §29.4; the image loaded under Go still steps it.) The census ranks it last: one program of the corpora (ci-run's
   va-arg-pack) and two fixtures. A native entry would save one of the two steps of a forwarder's call, since the call that
   passes the pack on stays a step (its arguments are known only at run time). What it would take: `Frame.VArgs` made again for
   a natively called frame's steps. Its values are still in the caller's slots while the callee runs, so the image could carry,
@@ -3547,6 +3547,8 @@ how often each class occurs is not established.
 
 ### 27.9 What is next
 
+(Since: the register allocator is §30; the entry the kernel can call, `_Float128`'s routines, arm64 and the corpus census are §29.)
+
 A register allocator over the same templates (P61 (b)); an entry for a function's address the
 kernel can call (P62 (b)), which signal handlers and threads need; `_Float128`'s routines; arm64's instructions for the start
 and the natives; then a static corpus census to order them.
@@ -3857,6 +3859,8 @@ brought (`native-wret`, `qf`), since fixed and those programs built and run agai
 timer's, and now judges the part that differs. The part an arm64 host runs, here with qemu-aarch64 for the host: 14 rows, 1 failed, `thr`'s `processes` (§29.5).
 
 ### 29.10 What is next
+
+(Since cr12-regs-1222: the register allocator is built, §30; `pthread_cancel` is still refused.)
 
 The register allocator (P61 (b)), and with it indirect calls by the function's own address;
 decimal's routines; `pthread_cancel`; a unit of arm64's own (P94 (b)).
