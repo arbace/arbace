@@ -2891,7 +2891,8 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   `-Wpedantic`, `-freg-struct-return` is `-fno-pcc-struct-return` by NegativeAlias), and file-config reads it as its target. A
   row never takes or models a spelling gcc's records lack (`-fno-trivial-auto-var-init`, an error of gcc 15). Under
   `-pedantic-errors` a pedwarn's `-Wno-` (`-Wno-pedantic`, `-Wno-vla`, `-Wno-long-long`, ... host's `pedwarn-warnings`: the
-  options of the pedwarns of gcc's C front end and libcpp that are on by default or by `-pedantic`) takes an error away and is
+  options of the pedwarns of gcc's C front end and libcpp that are on by default or by `-pedantic`, and `-Wno-c90-c99-compat`
+  and `-Wno-c99-c11-compat`, which suppress every pedwarn_c90 and pedwarn_c99 pedwarn) takes an error away and is
   refused; alone it is a warning's; no corpus gives one, so the dg route and the run route refuse it alike. For C++,
   g++'s errors by default turned off (`-Wno-narrowing`, `-Wno-changes-meaning`, `-Wno-template-body`,
   `-Wno-delete-incomplete`) are refused, `-I-` is refused as for C, and an option modelled by gcc's macros is refused by
