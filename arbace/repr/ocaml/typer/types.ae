@@ -31,11 +31,11 @@
 ;; Identifiers and paths (typing/ident.ml, typing/path.ml)
 
 (def stamp (atom 1000))
-(declare abbrev-memo unify)
+(declare abbrev-memo self-memo unify)
 (def scope-windows
   "Identifiers' scopes (Ident.create_scoped): [first-stamp last-stamp-or-nil scope] of each local structure item of an
   expression (`let module`, a local open), the identifiers stamped in it scoped there" (atom []))
-(defn reset-stamps! [] (reset! stamp 1000) (reset! abbrev-memo {}) (reset! scope-windows []))
+(defn reset-stamps! [] (reset! stamp 1000) (reset! abbrev-memo {}) (reset! self-memo {}) (reset! scope-windows []))
 (def unit-stamp-base "The stamps of the identifiers of the stdlib's interfaces, apart from a program's" 100000000)
 (def unit-stamp (atom unit-stamp-base))
 (defmacro with-unit-stamps
@@ -100,12 +100,14 @@
               (throw e#))))))
 (defn set-level! [t l] (log-change! t) (swap! t assoc :level l))
 (defn link!
-  "Btype.link_type: a variable's name passed to the unnamed variable it is linked to"
+  "Btype.link_type: a variable's name passed to the unnamed variable it is linked to; nothing for two nodes already one (update_level
+  may have linked the second to the first: an unpacked module's `M.t` of manifest 'a, leaving M's scope into 'a)"
   [t to]
-  (let [d (:desc @t) to' (let [x (:desc @to)] (if (= :Tlink (x 0)) nil x))]
-    (when (and (= :Tvar (d 0)) (d 1) to' (= :Tvar (to' 0)) (nil? (to' 1)))
-      (log-change! to) (swap! to assoc :desc [:Tvar (d 1)])))
-  (log-change! t) (swap! t assoc :desc [:Tlink to]))
+  (when-not (identical? (repr t) (repr to))
+    (let [d (:desc @t) to' (let [x (:desc @to)] (if (= :Tlink (x 0)) nil x))]
+      (when (and (= :Tvar (d 0)) (d 1) to' (= :Tvar (to' 0)) (nil? (to' 1)))
+        (log-change! to) (swap! to assoc :desc [:Tvar (d 1)])))
+    (log-change! t) (swap! t assoc :desc [:Tlink to])))
 (defn tvar? [t] (= :Tvar ((desc t) 0)))
 ;; ---------------------------------------------------------------------------------------------
 ;; Rows of polymorphic variants (types.ml's row_desc and row_field, btype.ml): [:Tvariant row], row {:fields [[label
@@ -475,6 +477,30 @@
   "In a GADT pattern: (fn [t1 t2] added?) adds a local equation for a locally abstract type (Ctype's pattern mode)"
   nil)
 
+(def ^:private ^:dynamic *expanding*
+  "The expansions under way of declarations with constrained parameters, [decl args body]: Ctype.subst memorizes the body before it
+  unifies the parameters with the arguments, so the same abbreviation met inside that unification is that body" nil)
+
+(defn- self-applied?
+  "Whether an argument of an abbreviation by decl is a type of that abbreviation: `'a it as 'a`, the type of an object of
+  `class ['self] it = object (_ : 'self) ...`"
+  [decl args]
+  (some #(let [d (desc (repr %))] (and (= :Tconstr (d 0)) (identical? decl (*find-type* (d 1))))) args))
+
+(declare link!)
+(defn- own-nodes
+  "The nodes of ts that are decl's own abbreviation"
+  [decl ts]
+  (let [seen (atom #{}) r (atom [])]
+    (letfn [(go [t] (let [t (repr t)]
+                      (when-not (@seen t)
+                        (swap! seen conj t)
+                        (let [d (desc t)]
+                          (when (and (= :Tconstr (d 0)) (identical? decl (*find-type* (d 1)))) (swap! r conj t))
+                          (run! go (children d))))))]
+      (run! go ts))
+    @r))
+
 (defn expand-decl
   "Ctype.expand_abbrev's subst: the manifest of decl applied to args. Parameters that are all variables are substituted; a
   declaration with constrained parameters (`type 'a get_case = 'x constraint 'a = < case : 'x; .. >`, ppxlib's versions.ml; queue 546)
@@ -492,9 +518,19 @@
       (reset! current-level lv)
       (if (every? #(= :Tvar ((desc (repr %)) 0)) (:params decl))
         (subst (:params decl) args (:manifest decl))
-        (let [is (instance-list (conj (vec (:params decl)) (:manifest decl)))]
-          (binding [*gadt-equation* nil] (dorun (map unify (butlast is) args)))
-          (last is)))
+        ;; `'a it as 'a` is its own argument: met again inside the unification, it was expanded without end
+        ;; (typer-repros/c48_self_parameter)
+        (or (some (fn [[d as body]] (when (and (identical? d decl) (every? true? (map #(identical? (repr %1) (repr %2)) as args))) body))
+                  *expanding*)
+            (let [is (instance-list (conj (vec (:params decl)) (:manifest decl))) body (last is)]
+              ;; Ctype.copy, the abbreviation memorized: its own nodes in the instance are links to the body. Only for a self-applied one:
+              ;; another's expansion is not memorized (expand-head-with), and a body that holds itself, new each time, would have no end
+              (when-let [ns (when (self-applied? decl args) (seq (own-nodes decl is)))]
+                (let [own (set (own-nodes decl (conj (vec (:params decl)) (:manifest decl))))] ; a declaration not yet generic shares them
+                  (doseq [n ns :when (not (or (own n) (identical? n (repr body))))] (link! n body))))
+              (binding [*gadt-equation* nil, *expanding* (cons [decl args body] *expanding*)]
+                (dorun (map unify (butlast is) args)))
+              body)))
       (finally (reset! current-level saved)))))
 
 (def fresh-depth
@@ -510,6 +546,11 @@
   "Ctype's memorized abbreviations: the expansion of a path applied to the same argument nodes, shared (so that the
   unification of recursive types through abbreviations ends)" (atom {}))
 
+(def ^:private self-memo
+  "abbrev-memo for a declaration with constrained parameters applied to a type of its own (self-applied?): expanded afresh each time,
+  such a type never met itself again. A backtracked attempt restores it"
+  (atom {}))
+
 (defn- expand-head-with
   "Ctype.try_expand_head, its step an abbreviation's expansion by (expand decl args level), nil when it cannot be expanded: the type
   with its head abbreviations expanded; Ctype's memorized abbreviations (a path applied to the same argument nodes expands to one
@@ -524,7 +565,12 @@
                   ;; (queue 546) a declaration with constrained parameters expands afresh: its expansion unifies, so a memorized one
                   ;; would carry another context's bindings (a GADT branch's local equations)
                   e (if (or (:local-abstract decl) (pos? @fresh-depth) (not (every? #(= :Tvar ((desc (repr %)) 0)) (:params decl))))
-                      (fresh)
+                      (if (self-applied? decl (d 2))
+                        (let [k [(d 1) (mapv repr (d 2))] [e0 d0] (get @self-memo k)]
+                          (if (and e0 (identical? d0 decl) (not (seen (repr e0))) (not (identical? (repr e0) t)))
+                            e0
+                            (let [e (fresh)] (when e (log-change! self-memo) (swap! self-memo assoc k [e decl])) e)))
+                        (fresh))
                       (let [k [(d 1) (mapv repr (d 2))]
                             [e0 d0] (get @abbrev-memo k)
                             e (when (and e0 (identical? d0 decl)) e0)]
@@ -659,19 +705,37 @@
 
 (declare expand-head)
 
+(defn- escape-error [p] (throw (ex-info "Unify" {:unify :escape :path p})))
+
 (defn update-level
   "Ctype.update_level: the levels of t's nodes lowered to lv; an abbreviation whose path is scoped deeper than lv
-  replaced by its expansion (linked to it), as a local module's type leaving its scope is"
+  replaced by its expansion (linked to it), as a local module's type leaving its scope is; a locally abstract type (its
+  identifier's :scope) that no equation expands there escapes (Escape {kind = Constructor}: a unification error). An abbreviation
+  with such a type among its arguments is expanded, for one its expansion does not mention (update_level's second pass)"
   [lv t]
   (let [t (repr t)]
     (when (> (level t) lv)
       (let [d (desc t)
-            sc (when (= :Tconstr (d 0)) (ident-scope (path-head (d 1))))
-            e (when (and sc (< lv sc)) (let [e (repr (expand-head t))] (when-not (identical? e t) e)))]
-        (if e
-          (do (link! t e) (update-level lv e))
-          (do (set-level! t lv)
-              (run! #(update-level lv %) (children d))))))))
+            con? (= :Tconstr (d 0))
+            id (when con? (path-head (d 1)))
+            sc (when con? (or (:scope id) (ident-scope id)))
+            expansion #(let [e (repr (expand-head t))] (when-not (identical? e t) e))
+            e (when (and sc (< lv sc)) (expansion))]
+        (cond
+          e (do (link! t e) (update-level lv e))
+          (and (:scope id) (< lv sc)) (escape-error (d 1))
+          (and con? (seq (d 2)))
+          ;; its level first, as set_level (): `'a it as 'a` is among its own arguments
+          (let [lt (level t)]
+            (try (set-level! t lv)
+                 (run! #(update-level lv %) (d 2))
+                 (catch arbace.lang.ExceptionInfo x
+                   (set-level! t lt)
+                   (if-let [e (when (= :escape (:unify (ex-data x))) (expansion))]
+                     (do (link! t e) (update-level lv e))
+                     (throw x)))))
+          :else (do (set-level! t lv)
+                    (run! #(update-level lv %) (children d))))))))
 
 (def ^:dynamic *normalize-modtype-path*
   "Env.normalize_modtype_path: a module type path through module type abbreviations is its definition's (set by the
@@ -735,6 +799,8 @@
           (go (:manifest decl)))
         (some #(not (@found (repr %))) (:params decl))))))
 
+(def ^:private unifying "The pairs of one abbreviation or datatype's types whose arguments are being unified" (atom nil))
+
 (defn unify [t1 t2]
   (let [t1 (repr t1) t2 (repr t2)]
     (when-not (identical? t1 t2)
@@ -753,7 +819,12 @@
           ;; Ctype.unify2: the heads expanded, so an abbreviation's parameters its expansion drops stay apart
           (unify (expand-head-unif t1) (expand-head-unif t2))
           (and (= :Tconstr (d1 0) (d2 0)) (or (= (d1 1) (d2 1)) (= (*normalize-type-path* (d1 1)) (*normalize-type-path* (d2 1)))))
-          (unify-list (d1 2) (d2 2))
+          ;; Ctype.unify3 links the first to the second before their arguments, so that two recursive ones (`'a it as 'a`) end: here
+          ;; a pair met again inside its own arguments' unification is taken as equal
+          (when-not (some (fn [[a b]] (and (identical? a t1) (identical? b t2))) @unifying)
+            (let [saved @unifying]
+              (reset! unifying (cons [t1 t2] saved))
+              (try (unify-list (d1 2) (d2 2)) (finally (reset! unifying saved)))))
           ;; Ctype.unify3: an object linked to the abbreviation it is unified with (not to its expansion)
           (and (= :Tconstr (d1 0)) (identical? (repr (expand-head-unif t1)) t2)) nil
           (and (= :Tconstr (d2 0)) (identical? (repr (expand-head-unif t2)) t1)) nil

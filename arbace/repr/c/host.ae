@@ -163,6 +163,56 @@
                                              (and (.startsWith o flag) (not (.startsWith o (str flag "=")))) (subs o (count flag))))
                      opts)))
 
+(def unmodelled-options
+  "The options whose effect the read does not model, refused by name rather than run in another meaning (CS239 (a); K1 of
+  crops-silent-2-1223, silent-limits' and its review's F1, F2): one row an option, [MATCH KIND LANGS WHY], MATCH an option's
+  text or a pattern, KIND what is not modelled (the refusal's words), LANGS the crops whose reads refuse it (:c, ci's read;
+  :cpp, C++'s own route, arbace.cpp.codegen/gen-file), WHY the row's reason. ci lays out and calls by x86-64's psABI and
+  computes in SSE's precision; each option's default is taken (-mno-ms-bitfields, -fno-pack-struct, -fno-short-enums,
+  -fno-short-wchar, -mlong-double-80, -m64, -mabi=sysv, -freg-struct-return, -fsso-struct=little-endian or native, -mpc80,
+  -mfpmath=sse). Modelled, not here: -funsigned-char and -fsigned-char with their -fno- spellings (CS133),
+  -funsigned-bitfields and -fsigned-bitfields with theirs (F1). Not refused although meaning changes: -ftrapv, a named limit
+  of doc/c/SPEC.md (gcc.dg/bitint-64.c, a kept pass, gives it)."
+  [["-I-" :include #{:c} "gcc's quote/bracket split of the include search (CS239 (a)); C++'s route has rules of its own"]
+   ["-mms-bitfields" :layout #{:c :cpp} "Microsoft's bit-field packing"]
+   ["-fpack-struct" :layout #{:c :cpp} "every member packed"]
+   [#"-fpack-struct=\d+" :layout #{:c :cpp} "every member aligned to at most N"]
+   ["-fshort-enums" :layout #{:c :cpp} "an enumeration the smallest type that holds its values"]
+   ["-fshort-wchar" :layout #{:c :cpp} "wchar_t of 16 bits"]
+   ["-mlong-double-64" :layout #{:c :cpp} "long double of 64 bits"]
+   ["-mlong-double-128" :layout #{:c :cpp} "long double of 128 bits"]
+   ["-m96bit-long-double" :layout #{:c :cpp} "long double of 12 bytes, i386's"]
+   ["-m32" :layout #{:c :cpp} "i386's ABI"]
+   ["-mx32" :layout #{:c :cpp} "x32's ABI, pointers of 32 bits"]
+   ["-m16" :layout #{:c :cpp} "16-bit code's ABI"]
+   ["-mabi=ms" :layout #{:c :cpp} "Microsoft's calling convention"]
+   ["-fpcc-struct-return" :layout #{:c :cpp} "every aggregate returned in memory (F2)"]
+   ["-fsso-struct=big-endian" :layout #{:c} "every structure's scalars stored big-endian (F2; C only, as gcc's; the attribute's form is refused by the checker)"]
+   ["-mpc32" :arith #{:c :cpp} "x87's precision rounded to float's (F2)"]
+   ["-mpc64" :arith #{:c :cpp} "x87's precision rounded to double's (F2)"]
+   [#"-mfpmath=(387|both|sse[+,]387|387[+,]sse)" :arith #{:c :cpp} "x87's arithmetic, FLT_EVAL_METHOD 2 (F2)"]
+   ;; C++'s route does not model the bit-fields' signedness (C's read does, F1)
+   ["-funsigned-bitfields" :layout #{:cpp} "plain bit-fields unsigned"]
+   ["-fno-signed-bitfields" :layout #{:cpp} "plain bit-fields unsigned"]])
+
+(defn unmodelled-option
+  "Why option `o` is not modelled by `lang`'s read (:c by default; unmodelled-options), or nil."
+  ([^String o] (unmodelled-option o :c))
+  ([^String o lang]
+   (some (fn [[m kind langs _]]
+           (when (and (contains? langs lang) (if (string? m) (= m o) (re-matches m o)))
+             (case kind
+               :include "gcc's quote/bracket split of the include search, -I-"
+               :layout (str "a layout or calling convention other than x86-64's psABI, " o)
+               :arith (str "an arithmetic other than ci's (SSE's precision, FLT_EVAL_METHOD 0), " o))))
+         unmodelled-options)))
+
+(defn unsigned-bitfields?
+  "Whether a file's modelled options `args` (file-config's) make a plain bit-field unsigned: -funsigned-bitfields, which
+  file-config keeps only when the last of its spellings says so (F1)."
+  [args]
+  (boolean (some #{"-funsigned-bitfields"} args)))
+
 (defn file-config
   "A file's configuration from `opts` (a compiler's options) and `default-std`: {:std :pre :inc
   :embed-dirs :args}, :pre the lines its -D, -U and -O add to the predefined macros, :args the
@@ -197,8 +247,18 @@
           (recur more std (conj pre "#undef __NO_INLINE__" "#define __OPTIMIZE__ 1") incs embed (conj args o))
           (= o "-O0") (recur more std pre incs embed (conj args o))
           ;; Arbace (CS133): the signedness of plain char, for the preprocessor's macro and the checker
-          (= o "-funsigned-char") (recur more std (conj pre "#define __CHAR_UNSIGNED__ 1") incs embed (conj args o))
-          (= o "-fsigned-char") (recur more std (conj pre "#undef __CHAR_UNSIGNED__") incs embed (conj args o))
+          ;; F2 (crops-silent-2-1223): -fno-signed-char and -fno-unsigned-char are their other spellings (gcc's c.opt), and the
+          ;; last given wins: :args keeps it alone, the one the checker and the builder read
+          (#{"-funsigned-char" "-fno-signed-char"} o)
+          (recur more std (conj pre "#define __CHAR_UNSIGNED__ 1") incs embed (conj (filterv #(not= % "-fsigned-char") args) "-funsigned-char"))
+          (#{"-fsigned-char" "-fno-unsigned-char"} o)
+          (recur more std (conj pre "#undef __CHAR_UNSIGNED__") incs embed (conj (filterv #(not= % "-funsigned-char") args) "-fsigned-char"))
+          ;; F1 (crops-silent-2-1223): a plain bit-field's signedness (unsigned-bitfields?), the last of the spellings winning;
+          ;; gcc defines no macro for it
+          (#{"-funsigned-bitfields" "-fno-signed-bitfields"} o)
+          (recur more std pre incs embed (conj (filterv #(not= % "-fsigned-bitfields") args) "-funsigned-bitfields"))
+          (#{"-fsigned-bitfields" "-fno-unsigned-bitfields"} o)
+          (recur more std pre incs embed (conj (filterv #(not= % "-funsigned-bitfields") args) "-fsigned-bitfields"))
           ;; -fpreprocessed: modelled (the #embed's gnu::base64 required), so the reference is given it too
           (= o "-fpreprocessed") (recur more std pre incs embed (conj args o))
           :else (recur more std pre incs embed args)))
@@ -207,8 +267,8 @@
        :isystem (dir-opts opts "-isystem")
        ;; review 079's finding 2: -iquote DIR (quoted includes only, after the including file's directory) and -idirafter DIR
        ;; (a system directory searched after the others)
-       ;; CS239 (a): -I- (the quote/bracket split of the include search) is not modelled: the read refuses a file that gives it
-       :unsupported (vec (filter #{"-I-"} opts))
+       ;; CS239 (a), K1: an option whose effect is not modelled (unmodelled-option: -I-, the layout options): the read refuses a file that gives it
+       :unsupported (vec (filter unmodelled-option opts))
        :iquote (dir-opts opts "-iquote")
        :idirafter (dir-opts opts "-idirafter")
        :trigraphs (boolean (some #{::trigraphs} pre))
