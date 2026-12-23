@@ -693,6 +693,8 @@
                      '(set! _ t) '(set! _ base) '(set! _ vaa) '(set! _ ret)
                      body))))))
 
+(def ^:dynamic *through* nil) ; nil, or a store's (arbace.kernel.flatstore): (f COMMAND N) the declarations of code command N, of initializer N
+
 (defn- text-of [cmds]
   (binding [*print-length* nil *print-level* nil]
     (let [sb (StringBuilder.)] (doseq [c cmds] (.append sb (pr-str c)) (.append sb "\n")) (str sb))))
@@ -764,8 +766,8 @@
             ninit (volatile! -1)
             decls (vec (mapcat (fn [[kk x]]
                                  (case kk
-                                   :code (code-fn x)
-                                   :init [(init-fn (vswap! ninit inc) x)]
+                                   :code (if *through* (*through* x (lng (:fn (:attrs (opt x))))) (code-fn x))
+                                   :init (let [n (vswap! ninit inc)] (if *through* (*through* x n) [(init-fn n x)]))
                                    :data []))
                                steps))
             ndata (volatile! -1) ninit2 (volatile! -1)
@@ -919,15 +921,18 @@
 (defn -main [& args]
   (case (first args)
     "compile" (let [[_ unit out pkg path] args
-                    [forms info] (compile-unit (let [u (k/read-unit (slurp unit))]
-                                                 (when (seq (:problems u)) (binding [*out* *err*] (println "flatc:" (first (:problems u)))) (System/exit 1))
-                                                 u)
-                                               (symbol (or pkg "main")) (or path "ciprog"))
-                    text (go-text forms)
+                    st (when (System/getenv "ARBACE_UNIT_STORE") ((requiring-resolve 'arbace.kernel.flatstore/driver))) ; SPEC §39.4
+                    u (let [u (k/read-unit (slurp unit))]
+                        (when (seq (:problems u)) (binding [*out* *err*] (println "flatc:" (first (:problems u)))) (System/exit 1))
+                        u)
+                    [text info] (if st (st u (symbol (or pkg "main")) (or path "ciprog"))
+                                  (let [[forms info] (compile-unit u (symbol (or pkg "main")) (or path "ciprog"))] [(go-text forms) info]))
                     d (java.io.File. ^String out)]
                 (.mkdirs d)
                 (spit (java.io.File. d "prog.go") text)
-                (println (str "core.kernel flat-compile: " (:functions info) " functions, " (count text) " bytes")))
+                (println (str "core.kernel flat-compile: " (:functions info) " functions, " (count text) " bytes"))
+                (flush)
+                (shutdown-agents)) ; the pool of its threads keeps the program for a minute otherwise
     "sample" (let [rs (check-sample (second args))]
                (doseq [[n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " n ": " d)))
                (println (str "core.kernel flat-compile sample: " (count rs) " judged, " (count (remove second rs)) " failed"))

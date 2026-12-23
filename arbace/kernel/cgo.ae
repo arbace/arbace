@@ -102,6 +102,7 @@
 ;;   :fn-ids {name id} :statics {name idx} :strings {[esize hx] idx} :wide (an atom: {:consts {hex-text sym}}, the long double constants)
 ;;   :compiled #{id} :tls #{idx} :plain #{name} :needs-t #{name} :gname {cname go-name} :ftypes {name type}
 (def ^:dynamic *used* false) ; whether the operation's value is used
+(def ^:dynamic *late* false) ; the operation's left operand read after its right one (cstruct's :c.late, gcc's order)
 (def ^:dynamic *f* nil)    ; the function's (an atom): :n, :vars {place-value var}, :read #{place-value}, :calls #{name}, :names #{used}
 
 (declare wide-g cx-info cx-type)
@@ -240,6 +241,8 @@
             ;; w2i: a long double by x86-64's rule (ci's X87Fix, queue 814), any other the low 64 bits of the value truncated,
             ;; wrapped to the type (ci.Norm's, Go's conversion)
             (and (int-g? g) (= "q80" (wty-of from)) (ci-names g)) (list 'conv g (list 'ci/X87Fix (ci-names g) (wt-of from) e))
+            ;; a _Float128 or a decimal: ci's WFix (libgcc's conversions, the 12-22 sweep's row 4)
+            (and (int-g? g) (not (wint-g? from)) (ci-names g)) (list 'conv g (list 'ci/WFix (ci-names g) (wt-of from) e))
             (int-g? g) (let [u (list '.Uint64 (wt-of from) e)] (if (= g 'uint64) u (list 'conv g u)))
             :else (machine! "a wide value converted to " g))]
     (-> v (dissoc :c :wc) (assoc :e e :g g :fmul nil))))
@@ -911,22 +914,34 @@
 (defn- cx-operand
   "Operand v of an operator computed at Go type g, converted to it. A real one of a complex operation of floating parts to g's
   part type alone (gcc's build_binary_op gives it no imaginary 0, which would lose a -0), the unit's implicit conversion of it
-  to complex undone (num.conv's ::real); one the conversion changes names no variable of the operation's type (cx-late?)."
+  to complex undone (num.conv's ::real); one the conversion changes is no longer the value of the place it was read from
+  (read-place)."
   [v g]
   (let [info (cx-of g) v (or (::real v) v)
         w (if (and info (not (int-g? (:pg info))) (not (cx-of (:g v))) (not (fault? "cx-real"))) (conv v (:pg info)) (conv v g))]
     (if (and info (not= (:g w) (:g v))) (dissoc w ::place) w)))
 
 (defn- cx-late?
-  "Whether operator h's left operand a is read after the right one b is evaluated, as gcc 15.2 at -O0 (build.ae's reads-late?): a
-  variable of the operation's own type under +, * or == of two complex operands, or a floating one added to a complex."
+  "Whether operator h's left operand a is read after the right one b is evaluated, as gcc 15.2 reads it: the operation's
+  :c.late, which the core's raising gives it (arbace.kernel.cstruct's reads-late?, arbace.c.build/reads-after?: the rule
+  stated once for ci, cgo and c2r)."
   [h a b]
-  (and (:decl (::place a)) (cx-of (:g b)) (not (fault? "cx-late"))
-       (or (and (cx-of (:g a)) ('#{+ * ==  !=} h)) (and (= h '+) (or (float-g? (:g a)) (and (wide-g? (:g a)) (not (wint-g? (:g a)))))))))
+  (boolean (and *late* (not (fault? "cx-late")))))
+
+(defn- late-first
+  "An operation's operands [x y] (cstruct's :c.late: y evaluated before x, as gcc evaluates them; the user's ruling of
+  2026-12-22): y evaluated first, bound to a temporary where either has an effect, its statements x's, so that `g + f ()` is
+  `t := f(); g + t`. Fault cx-late: x read first (cfacts' order, a temporary of it before y's call)."
+  [[x y]]
+  (if (or (not *late*) (fault? "cx-late") (cx-of (:g x)) (cx-of (:g y)))
+    [x y]
+    (let [y (if (or (effects? y) (effects? x)) (bind y) y)
+          [s [ey ex]] (seqv [y x])]
+      [(assoc x :e ex :s s) (assoc y :e ey :s [])])))
 
 (defn- cx-seq "seqv of a and b in gcc's order (cx-late?): [statements [ea eb]]." [h a b]
   (if (cx-late? h a b)
-    (let [b (if (effects? b) (bind b) b) [s [eb ea]] (seqv [b a])] [s [ea eb]])
+    (let [b (if (or (effects? b) (effects? a)) (bind b) b) [s [eb ea]] (seqv [b a])] [s [ea eb]])
     (seqv [a b])))
 
 (defn- cx-neg "The negation of part value x." [x]
@@ -1478,7 +1493,7 @@
       (conj (vec (:s v))
             (if (and (seq? e) (symbol? (first e))
                      (not (#{'+ '- '* '/ '% '<< '>> 'bit-and 'bit-or 'bit-xor 'bit-not '== '!= '< '> '<= '>= 'and 'or 'not 'b2i
-                             'aget 'lit 'complex 'ci/SDiv 'ci/UDiv 'ci/SRem 'ci/URem 'ci/F2IConv 'ci/X87Fix} (first e))))
+                             'aget 'lit 'complex 'ci/SDiv 'ci/UDiv 'ci/SRem 'ci/URem 'ci/F2IConv 'ci/X87Fix 'ci/WFix} (first e))))
               e
               (list 'set! '_ (:e v)))))))
 
@@ -1985,7 +2000,10 @@
 (defn- op-value
   "The value of operation op, its operands' values vs (in operand order), with its C type :ct."
   [op vs]
-  (let [v (try (or (nan-builtin op) (wide-folded op vs) (cx-folded op vs) (op-value* op vs))
+  (let [late (boolean (and (:c.late (attrs op)) ('#{num.arith num.cmp} (op-nm op)) (= 2 (count vs))))
+        v (try (binding [*late* late]
+                 (let [vs (if late (late-first vs) vs)]
+                   (or (nan-builtin op) (wide-folded op vs) (cx-folded op vs) (op-value* op vs))))
                (catch arbace.lang.ExceptionInfo e
                  (if (and (:cgo/machine (ex-data e)) (not (:op (ex-data e))))
                    (throw (ex-info (str (.getMessage e) " (" (op-nm op) ")") {:cgo/machine true :op true}))
@@ -1995,9 +2013,7 @@
     (cond-> v
       ;; a real operand made complex: num.conv's alone, for the operator that takes it
       (and (map? v) (::real v) (not= 'num.conv (op-nm op))) (dissoc ::real)
-      (and (map? v) (nil? (:ct v)) ct) (assoc :ct ct)
-      ;; a variable's own place (cx-late?), not one within it
-      (and (map? v) (:place v)) (assoc :decl (= 'place.ref (op-nm op))))))
+      (and (map? v) (nil? (:ct v)) ct) (assoc :ct ct))))
 
 (declare dyn-size! dyn-sizeof dyn-copy)
 (defn- var-val "The value of int64 variable sym (or a product of one)." [sym]
@@ -2145,7 +2161,7 @@
                       ;; a wide count read as its low 64 bits (the builder's conv to long)
                       (binary h (conv x g) (if (and (wide-g? (:g y)) (not (wide-g? g))) (conv y 'int64) y) g)
                       (binary h (cx-operand x g) (cx-operand y g) g)))))
-      num.unary (if (vec-of (first vs)) (vec-unary (:c.head a) (first vs)) (let [g (gtype ct) x (dissoc (conv (first vs) g) ::place) h (:c.head a)] ; -D names no variable (cx-late?)
+      num.unary (if (vec-of (first vs)) (vec-unary (:c.head a) (first vs)) (let [g (gtype ct) x (dissoc (conv (first vs) g) ::place) h (:c.head a)] ; -D is no place's value (read-place)
                   (cond
                     (= h '+) x
                     (cx-of g) (cx-unary h x)
@@ -2263,10 +2279,16 @@
                    (when-not (:g p) (machine! "an aggregate stored whole"))
                    (when (and (:bits p) *used*) (machine! "a bit-field assignment's value used"))
                    (let [v (rounded (conv v (:g p)))
-                         ;; ci: the value, then the place
+                         ;; gcc 15.2 and ci: the place, then the value (`arr[ix] = fi ()`, `*p = fp ()`, `q->a[1] = fq ()`
+                         ;; take ix, p and q before the call; c-order-core-1222's review, gcc's answers in its for-main):
+                         ;; the place's values bound first where the value has an effect, since Go's assignment evaluates
+                         ;; its right side's calls before the variables of its index and pointer expressions. Fault
+                         ;; place-late (test/c/run/place-order.c): the value first, as before.
                          pvs (place-vals p)
-                         v (if (and (effects? v) (some #(not (go-const? %)) pvs)) (bind v) v)
-                         [s es] (seqv (cons v pvs))
+                         late? (fault? "place-late")
+                         pvs (if (and (not late?) (effects? v)) (mapv #(if (go-const? %) % (bind %)) pvs) pvs)
+                         v (if (and late? (effects? v) (some #(not (go-const? %)) pvs)) (bind v) v)
+                         [s es] (if late? (seqv (cons v pvs)) (let [[s es] (seqv (conj (vec pvs) v))] [s (cons (last es) (butlast es))]))
                          pl (place-with p (rest es))
                          go-var (= :local (:place p))
                          out (if (and *used* (not go-var)) (bind {:e (first es) :g (:g p) :s []}) nil)
@@ -3801,7 +3823,7 @@
                                                  :let [r (first (results o))]]
                                              [r (facts/place-fate us r)])))})]
       (swap! *f* update :names into (vals (:gname *ctx*)))
-      (swap! *f* update :names into (map (comp str :sym) (vals (:gvars *ctx*))))
+      (swap! *f* update :names into (:gvar-names *ctx*)) ; the names alone: a function reads no other static's type (SPEC §39.6)
       ;; C's labels: one cgo makes (done, top, skip: fresh-name's) is none of them. Fault own-labels: they are not looked at
       (when-not (fault? "own-labels") (swap! *f* update :names into (map go-name labels)))
       (swap! *f* update :names into (for [x (vals (:snames *ctx*)) k [:name :load :store]] (str (k x))))
@@ -4132,6 +4154,8 @@
            {:machine (str "the raiser failed: " (.getMessage e))}))
        (catch Exception e {:machine (str "the raiser failed: " (.getName (class e)) ": " (.getMessage e))})))
 
+(def ^:dynamic *through* nil) ; nil, or a store's (arbace.kernel.cgostore): (f RAISE DEFN NEEDS-T?), raise-fn's value
+
 (defn- uncounted
   "The unit's data without the checker's mark on the type of an array its initializer counts, (d/meta TYPE {:c/counted true}):
   the type alone, as every rule here reads one. What holds none stays the same object."
@@ -4184,10 +4208,10 @@
         cands (binding [*ctx* ctx] (gvar-candidates unit own))
         refs (into {} (for [d defns] [(:name d) (static-refs (:op d))]))
         run (fn [gvars]
-              (let [ctx (assoc ctx :gvars gvars)
+              (let [ctx (assoc ctx :gvars gvars :gvar-names (set (map (comp str :sym) (vals gvars))))
                     try-all (fn [plain needs-t]
                               (binding [*ctx* (assoc ctx :plain plain :needs-t needs-t)]
-                                (into {} (for [d defns] [(:name d) (raise-fn d (contains? needs-t (:name d)))]))))
+                                (into {} (for [d defns] [(:name d) (let [nt (contains? needs-t (:name d))] (if *through* (*through* raise-fn d nt) (raise-fn d nt)))]))))
                     ;; a varargs definition is plain since queue 803, called through ci by every caller (call-value)
                     ;; each turn but the last takes a function away, so as many turns as functions, and one, settle it
                     [plain turns] (facts/settle "the plain functions" (inc (count names))
@@ -4336,6 +4360,7 @@
           lib ((requiring-resolve 'arbace.c.runtime/library) h root)
           lines (vec (remove str/blank? (str/split-lines (slurp list))))
           goi? (not= "0" (System/getenv "CGO_GOI"))
+          us (when (System/getenv "ARBACE_UNIT_STORE") ((requiring-resolve 'arbace.kernel.cgostore/cgo-driver))) ; SPEC §39.6
           q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (map-indexed vector lines))
           res (java.util.concurrent.ConcurrentHashMap.)
           workers (doall
@@ -4356,10 +4381,10 @@
                                              (if-not (contains? defs "main")
                                                (let [r (plain-only tu)]
                                                  ["no-main" (count (:plain r)) (:total r) "-" (rung-str (:rungs r)) (rung-str (:census r)) (str "plain: " (str/join " " (:plain r)) "; machine: " (pr-str (:machine r)))])
-                                               (let [r (translate-program tu lib "main" (str "arbace/progs/" n))
+                                               (let [r ((:run us (fn [_ f] (f))) id #(translate-program tu lib "main" (str "arbace/progs/" n)))
                                                      d (java.io.File. (str out "/" n))
                                                      _ (.mkdirs d)
-                                                     text (cf2g/go-text (:forms r))
+                                                     text ((:text us cf2g/go-text) (:forms r))
                                                      _ (spit (java.io.File. d "prog.go") text)
                                                      _ (spit (java.io.File. d "prog.nodes") (:text r))
                                                      _ (spit (java.io.File. d "own.txt") (str (str/join "\n" (:own r)) "\n"))
@@ -4376,11 +4401,13 @@
                                                        (when (pos? (long (:folds r))) (str "; constant ifs folded: " (:folds r)))
                                                        (when (seq errs) (str "; goi: " (str/join " | " (take 3 errs)))))])))))
                                        (catch Throwable e
+                                         (when (:arbace.kernel.store/wrong (ex-data e)) (throw e)) ; a store's check: the run stops
                                          (when (System/getenv "CGO_DEBUG") (.printStackTrace e))
                                          ["error" "-" "-" "-" "-" "-" (str (.getName (class e)) ": " (.getMessage e))]))]
                              (.put res i (str/join "\t" (concat [id n] (map clean row) [(- (System/currentTimeMillis) t0)]))))
                            (recur))))))]
       (doseq [w workers] @w)
+      (when us ((:report us)))
       (spit (str out "/cgo.tsv") (str (str/join "\n" (map #(.get res %) (range (count lines)))) "\n"))
       (shutdown-agents)
       (System/exit 0))

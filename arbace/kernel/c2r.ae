@@ -128,6 +128,7 @@
             [arbace.kernel.c2r.refs :as refs]
             [arbace.repr.c.host :as host]
             [arbace.c.build :as build]
+            [arbace.c.check :as chk]
             [arbace.repr.rust.print :as rpr]
             [arbace.repr.rust.native :as rnat]
             [arbace.repr.rust.convert :as rcv]
@@ -159,16 +160,36 @@
   [m]
   (let [t (:tag (cs/undatum m))] (when (and (seq? t) (= '* (first t)) (not (fault? "ptr-attrs"))) (meta t))))
 
-(defn- gnu-attrs
-  "K3-S5 (queue 831): the GNU attributes `__attribute__((...))` of a declaration's metadata M (the checker's entry's :m, every
-  place it keeps them, as arbace.c.check's attr-items reads them), {NAME [ARGS]}, the name without its `__`s, the first of a
-  name kept"
+(defn- gnu-attrs-keys
+  "K3-S5 (queue 831): the GNU attributes `__attribute__((...))` on the keys of a declaration's metadata M and after its outermost
+  `*` (ptr-attrs), {NAME [ARGS]}: the reading before item 226, kept for C2R_FAULT attr-places and ptr-attrs"
   [m]
   (reduce (fn [acc a]
             (let [[n args] (cond (vector? a) [(first a) (vec (rest a))] (symbol? a) [a []] :else nil)
                   k (when (symbol? n) (str/replace (name n) #"^__|__$" ""))]
               (if (and k (not (contains? acc k))) (assoc acc k args) acc)))
           {} (for [m [(cs/undatum m) (ptr-attrs m)] k gnu-attr-keys v (get m k) :when (and (seq? v) (= '__attribute__ (first v))) a (rest v)] a)))
+
+(defn- gnu-attrs-c
+  "Item 226: gnu-attrs' reading, whatever the faults: the attributes judge's facts are the C's alone (translate-program's
+  :attr-facts). The checker's decl-attr-items gives GNU's alone (its fix round, F4: C23's [[gnu::x]], [[__gnu__::x]] and the
+  standard's own unprefixed ones, as gcc 15.2 reads them; another vendor's or an unprefixed other ignored), the one place"
+  [m]
+  (reduce (fn [acc [n args]]
+            (if (and (string? n) (not (contains? acc n))) (assoc acc n (vec args)) acc))
+          {} (chk/decl-attr-items (cs/undatum m))))
+
+(defn- gnu-attrs
+  "K3-S5 (queue 831), item 226: the GNU attributes of a declaration's metadata M (the checker's entry's :m, decl-meta's), {NAME
+  [ARGS]}, the name without its `__`s, the first of a name kept: read once, by the checker's own decl-attr-items, wherever the
+  declaration writes them (each key of the metadata, after a `*` next to the name, inside the declarator's parentheses), GNU's
+  spelling `__attribute__((x))` or C23's `[[gnu::x]]` (and C23's own unprefixed ones), as ci's builder and runtime read them.
+  Another vendor's prefix ([[clang::x]]) is no GNU attribute. C2R_FAULT attr-places: the keys' `__attribute__` alone, as before
+  (C23's spelling and the declarator's parentheses dropped); ptr-attrs likewise, its `*` dropped too"
+  [m]
+  (if (or (fault? "attr-places") (fault? "ptr-attrs"))
+    (gnu-attrs-keys m)
+    (gnu-attrs-c m)))
 (defn- noreturn-m?
   "Whether a declaration's metadata M says it never returns: C11's _Noreturn (:noreturn), or (K3-S5, queue 831) GNU's
   `__attribute__((noreturn))`"
@@ -705,7 +726,7 @@
   declared names of one spelling are then one C name, never C's and c2r's. A label is C's 'go_NAME or one of c2r's own shapes."
   [forms names]
   (let [ok? (fn [s] (let [b (bare s)] (and (re-matches #"[A-Za-z0-9_]+" b)
-                                          (or (str/starts-with? b "c2r_") (str/starts-with? b "_c2r_") (contains? names b) (contains? #{"_" "main"} b)))))
+                                          (or (re-find #"^(_?c2r|C2R)_" b) (contains? names b) (contains? #{"_" "main"} b)))))
         bound (fn [p] (let [p (if (and (seq? p) (= :has (first p))) (second p) p)] (if (and (seq? p) (= 'mut (first p))) (second p) p)))
         lab? (fn [l] (boolean (re-matches #"go_[A-Za-z0-9_]*|[a-z][0-9]+|d" (str l))))]
     (first
@@ -1753,6 +1774,7 @@
   lost in silence; test/core/c2r_names.ae's proof) and none of them a name c2r makes itself:
   - a name of characters Rust does not take as they are: ascii-name's;
   - one in c2r's own prefix, `c2r_` or `_c2r_` (its generated names': c2r_mark, c2r_v3, c2r_l_NAME, c2r_va, _c2r_g1), `c2r_c_NAME`;
+  - one that begins `C2R_` (item 226's arrays of entries, C2R_INIT and C2R_FINI_PPPPP) `C2R_C_NAME` (C2R_FAULT names-upper: not);
   - a word of `suffixed` (self, crate, None ..), or one with underscores after it, gets one more: self self_, self_ self__;
   - another keyword a raw identifier (r#match); `raw` no keyword but after `&` before `const` or `mut` (a field `r#raw` reads back
     `raw`: K3-S7), as it is written.
@@ -1763,6 +1785,8 @@
         word (if old? s (let [w (str/replace n #"_+$" "")] (symbol (if (= "" w) "_" w))))]
     (cond (and (not old?) (not (plain-name? n))) (symbol (ascii-name n))
           (re-find (if old? #"^c2r_" #"^_?c2r_") n) (symbol (str "c2r_c_" n))
+          ;; item 226's fix round (F2): c2r's own upper-case names too (its entries' arrays C2R_INIT, C2R_FINI_00200)
+          (and (str/starts-with? n "C2R_") (not (fault? "names-upper"))) (symbol (str "C2R_C_" n))
           (contains? suffixed word) (symbol (str n "_"))
           (contains? rust-words s) (symbol (str "r#" n))
           :else s)))
@@ -1790,7 +1814,7 @@
 
 (defn- own-name
   "The one maker of a name of c2r's own that a declaration takes (a string's static, an accessor, a helper, a vector's type, a block
-  static, a weak function's body, an untagged record, a bit-field's run): c2r_KIND_PART__PART, in the prefix no C name is printed with
+  static, a weak function's body, an untagged record, a bit-field's run, a constructor's entry): c2r_KIND_PART__PART, in the prefix no C name is printed with
   but as c2r_c_NAME, c2r_u_NAME or c2r_l_NAME (so KIND is none of c, u, l). Of the parts alone (made-part), whatever the unit's
   order; a record's own made name among them is its kind and parts. Where the parts are one (two block statics `n` of a function) the
   second takes one more, `2x`: none of TAKEN. (fresh!'s temporaries are of the prefix too, a letter and a number.)
@@ -3372,10 +3396,27 @@
                  (every? #(#{"flat.decay" "scf.yield"} (oname %)) (rest ops)))
         {:e (in-unsafe (list (rt! "vla_size") (list 'as (get (:names @*f*) (first (operands r))) '(*mut u8)))) :t 'usize}))))
 
+(declare op-value*)
+
 (defn- op-value
-  "An operation's value from its operands' values."
+  "An operation's value from its operands' values. An operator whose left operand, a variable, gcc reads after its right one's
+  evaluation, or reads its right one, a variable, before its left one's (cstruct's :c.late: arbace.c.build/reads-after? and
+  reads-before?, the rule stated once for ci, cgo and c2r; the user's ruling of 2026-12-22): the right one bound first,
+  `{ let a = f(); g + a }`, as `g + f ()` is gcc's 103, `{ let a = z; gd() + a }` as `gd () + z` is its 4."
   [op]
   (let [n (oname op) a (attrs op) args (if (= n "place.ref") [] (mapv take-val (operands op)))
+        y (second args)]
+    (if (and (#{"num.arith" "num.cmp"} n) (:c.late a) (= 2 (count args)) (or (:fx y) (:fx (first args))) (nil? (:c y))
+             ;; (SPEC §15.7.2: a reference has no value to name; one compared with null is not read late)
+             (not-any? :rv args))
+      (let [s (fresh! "a")
+            r (op-value* op [(first args) (assoc y :e s :fx false)])]
+        (assoc r :e (list 'do (list 'let s (untyped-e y)) (:e r)) :fx true))
+      (op-value* op args))))
+
+(defn- op-value*
+  [op args]
+  (let [n (oname op) a (attrs op)
         rv (when (:refs *p*) (refs/value (refs-env) op args))]
     (case (if rv "ref" n)
       "ref" rv
@@ -5155,6 +5196,8 @@
              (machine! :shape "a form holding nil the printer refuses (" (.getMessage e) "): "
                        (let [t (pr-str holder)] (subs t 0 (min 200 (count t))))))))))
 
+(def ^:dynamic *through* nil) ; nil, or a store's (arbace.kernel.cgostore): (f TRANSLATE FN DISPATCH), translate-fn's value
+
 (defn translate-fn
   "A function's Rust item forms, or {:machine CAUSE :why TEXT}; dispatch: on §15.2's D (d-plan, d-body)."
   [{:keys [name t op]} & [dispatch]]
@@ -6230,8 +6273,17 @@
                       [vs ls (conj evs [(some tv os) :atexit nil])]
                       :else [vs ls evs])))
                 st w))]
-    (loop [st [{} {} #{}] k 0]
-      (let [st2 (step st)] (if (or (= st2 st) (>= k 8)) (nth st2 2) (recur st2 (inc k)))))))
+    ;; item 226's fix round: until nothing changes. Each pass follows a tag one hop against the walk's order (a loop's local
+    ;; stored after the load that reads it), so no fixed number of passes is enough (c2r-nested-escape-deep.c needs ten). The
+    ;; bound is the number of operations walked, plus one; past it, an internal error by name. C2R_FAULT escapes-cap: the old
+    ;; cap of 8 passes, its answer taken
+    (let [cap (if (fault? "escapes-cap") 8 (inc (count w)))]
+      (loop [st [{} {} #{}] k 0]
+        (let [st2 (step st)]
+          (cond (= st2 st) (nth st2 2)
+                (and (>= k cap) (fault? "escapes-cap")) (nth st2 2)
+                (>= k cap) (throw (ex-info (str "c2r: escapes: no fixpoint after " cap " passes (the bound: the operations walked)") {}))
+                :else (recur st2 (inc k))))))))
 
 (defn- nested-frames
   "The unit's nested functions: {:ftop {DEFN-ID TOP-ID} :fcaps {TOP-ID {PLACE-VALUE {:op DECL :owner NAME :name C-NAME}}}
@@ -6392,6 +6444,76 @@
       (list 'rs/macro-call 'core.arch/global_asm!
           (list :tt (str "(" (str/join ", " (concat [lit] (map #(str "sym " %) syms) ["options(att_syntax)"])) ")"))))))
 
+;; Item 226 (SPEC §15.22): GNU's constructors and destructors, each an entry of .init_array or .fini_array, which musl's start
+;; code runs first to last before main and its exit last to first after the atexit functions. Rust has no such attribute, but a
+;; #[used] static in the section is one (the `ctor` crate's way, rustc's link_section): c2r prints one array of entries a
+;; priority, the checker's order within it, as gcc -O0 writes its entries and ld lays them out.
+
+(defn tu-cdtors
+  "Item 226: a read TU's (cs/read-tu's) constructors and destructors as ci's builder takes them (arbace.c.build's unit-cdtors):
+  the checker's list (its cdtors-key, gcc 15.2's rules: the flags merged over the declarations, a priority the first
+  declaration's), [[NAME {:ctor P :dtor P}] ...] in gcc -O0's order (its symbol table nodes', note-fn-decl!), less a definition
+  gcc emits no body of (build's inline-only); a nested function's [nil {...} PARENT] (its key no name). [] when none."
+  [tu]
+  (let [u (:unit tu)
+        cs (when-let [^java.util.IdentityHashMap m (:results u)] (.get m chk/cdtors-key))]
+    (if (empty? cs)
+      []
+      (let [ds (for [f (#'build/unit-forms (:rd u)) :when (seq? f) d (if (= 'c/group (first f)) (drop 2 f) [f])
+                     :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))]
+                 d)
+            inl (binding [build/*u* u] (#'build/inline-only ds (:std u)))]
+        (vec (for [[n x top] cs :when (not (and (string? n) (contains? inl n)))]
+               (if top [nil x top] [n x])))))))
+
+(defn- cdtor-why
+  "Item 226: what of the constructors and destructors CDS (tu-cdtors') c2r does not build, {\"(NAME)\" [CLASS WHY]}, each by
+  name: a nested function's (its entry calls it outside its parent's frame, as cgo refuses it), one with parameters (musl's
+  start code passes none: their values are whatever the registers hold), a weak one (its entry names the symbol, which another
+  unit's strong definition may take). ALL-FNS the unit's definitions, GATTRS their GNU attributes."
+  [cds all-fns gattrs]
+  (let [by (into {} (for [f all-fns] [(:name f) f]))
+        kind (fn [x] (str/join " and " (keep #(when (get x %) ({:ctor "constructor" :dtor "destructor"} %)) [:ctor :dtor])))]
+    (into {} (for [[n x top] cds
+                   :let [f (get by n) t (:t f)
+                         w (cond top (str "a nested function of " top " is a " (kind x) ": its entry would call it outside its parent's frame")
+                                 (nil? f) (str "the " (kind x) " " n " not among the unit's definitions")
+                                 (or (seq (:params t)) (:variadic t))
+                                 (str "the " (kind x) " " n " has parameters, which musl's start code does not pass")
+                                 (contains? (get gattrs n) "weak") (str "the " (kind x) " " n " is weak: its entry names a symbol another unit may define")
+                                 :else nil)]
+                   :when w]
+               [(str "(" (or n top) ")") ["S, not yet" (str "attribute " (kind x) ": " w)]]))))
+
+(defn- cdtor-forms
+  "Item 226: the items of the constructors and destructors CDS (tu-cdtors', cdtor-why's none): each function's wrapper
+  `unsafe extern \"C\" fn c2r_init_NAME()` (c2r_fini_NAME for a destructor) calling it, its value discarded (gcc's entry calls
+  it as void (void)), then a priority's #[used] static array of the wrappers, `.init_array.PPPPP` (`.init_array` for the default
+  65535, as gcc writes it; `.fini_array` likewise), in the checker's order: ld sorts the numbered sections by priority before
+  the plain one and keeps each one's entries in order; musl runs .fini_array's last to first. RNAME the functions' Rust names,
+  V-SET the unsafe ones. C2R_FAULT constructor: none (dropped without a word, k3-path's mutant); ctor-prio: every entry in the
+  plain section; ctor-node: a priority's entries by name, not by gcc's nodes"
+  [cds rname v-set]
+  (when-not (fault? "constructor")
+    (let [wrap (fn [pre n] (own-name pre [(str n)] nil))]
+      (concat
+       (for [[kind pre] [[:ctor "init"] [:dtor "fini"]] [n x] cds :when (get x kind)]
+         (list 'rs/unsafe 'extern "C" 'fn (wrap pre n) []
+               (list 'let '_ (if (contains? v-set n) (in-unsafe (list (get rname n))) (list (get rname n))))))
+       (for [[kind pre] [[:ctor "init"] [:dtor "fini"]]
+             :let [es (filter #(get (second %) kind) cds)
+                   es (if (fault? "ctor-node") (sort-by first es) es)
+                   by (group-by #(if (fault? "ctor-prio") 65535 (long (get (second %) kind))) es)]
+             p (sort (keys by))
+             :let [ws (mapv #(wrap pre (first %)) (get by p))
+                   dflt (= 65535 p)
+                   sec (str "." pre "_array" (when-not dflt (format ".%05d" p)))]
+             f [(list 'rs/attr 'used)
+                (list 'rs/attr 'unsafe 'link_section '= sec)
+                (list 'rs/static (symbol (str "C2R_" (str/upper-case pre) (when-not dflt (format "_%05d" p))))
+                      [(list 'unsafe 'extern "C" 'fn []) (count ws)] ws)]]
+         f)))))
+
 (defn- translate-program*
   "A raised unit's Rust file: {:forms :ok bool :rungs {name :S|:V|:U|:D|:refused} :why {name [class why]} :census {name rung}
   :reached [names] :unsafe N :raw N}."
@@ -6448,6 +6570,11 @@
         labels (into {} (concat (for [[nm l] ldecls :when (or (contains? vars nm) (some #(= nm (:name %)) all-fns))]
                                   [l (str "the symbol of " nm "'s asm label")])
                                 (for [[nm l] ldecls] [nm (str "of the asm label " l ", another symbol's name")])))
+        ;; (item 226: the same from the C alone, whatever a fault of the reading: the attributes judge's facts)
+        gattrs-c (reduce (fn [acc [nm m]] (update acc nm #(merge (gnu-attrs-c m) %))) {}
+                         (for [t tus [_ o] (k/all-ops [t]) :when (#{"unit.defn" "unit.var" "unit.declare"} (oname o))
+                               :let [e (get-in (attrs o) [:c.sub [1]])] :when (:name e)]
+                           [(:name e) (:m e)]))
         aliases (into (sorted-map) (for [t tus [_ o] (k/all-ops [t]) :when (= "unit.declare" (oname o))
                                          :let [e (get-in (attrs o) [:c.sub [1]]) [target] (get (gnu-attrs (:m e)) "alias")]
                                          :when (and target (= :x (:linkage e)) (not (fault? "attr-alias")))]
@@ -6461,8 +6588,11 @@
         asm-names (set (for [a fasms [k w] (asm-pieces (str (:text a))) :when (= :sym k)] w))
         asm-fns (set (filter asm-names (map :name all-fns)))
         asm-vars (set (filter asm-names (keys vars)))
-        fns (reachable fns facts tus (when (or shape (seq used-vars) (seq ext-fns) (seq ext-vars))
-                                       (vec (concat [[:f "main"]] (map #(vector :f %) (sort (into ext-fns asm-fns)))
+        ;; item 226: the constructors and destructors (tu-cdtors', given by the caller), roots: their entries call them
+        cds (:cdtors link)
+        cd-fns (set (keep first cds))
+        fns (reachable fns facts tus (when (or shape (seq used-vars) (seq ext-fns) (seq ext-vars) (seq cd-fns))
+                                       (vec (concat [[:f "main"]] (map #(vector :f %) (sort (into (into ext-fns asm-fns) cd-fns)))
                                                     (map #(vector :v %) (sort (into (into ext-vars used-vars) asm-vars)))))))
         defined (set (map :name all-fns))
         ;; (item 340, SPEC §15.18 item 13) what the shim's text of a function it holds whole names (held-refs): the unit's
@@ -6777,7 +6907,8 @@
                    :va-names (va-names unit)
                    :ftop (:ftop nf) :fcaps fcaps :fbad (:fbad nf) :fenames (:fenames nf) :ndup ndup :fesc fesc :bsnames bsnames
                    :own-abort own-abort}]
-      (let [results (vec (for [f fns]
+      (let [translate (fn [f dispatch] (if *through* (*through* translate-fn f dispatch) (translate-fn f dispatch)))
+            results (vec (for [f fns]
                            (let [fc (c2r-facts (crung (:name f)))
                                  ;; a variadic definition printed (§15.3's variadics): census's cause no rung of c2r's
                                  ;; an asm statement that runs no instruction (queue 767): census's :asm no refusal
@@ -6793,9 +6924,9 @@
                                   ;; function D only by a jump out of a statement expression printed structured first (a
                                   ;; return, break or continue in a Rust block expression is Rust's own), D when that fails
                                   :else (let [sx? (= #{:jump-out-of-stmt-expr} (:machine fc))
-                                              r0 (translate-fn f (and (some? cr) (not sx?)))
+                                              r0 (translate f (and (some? cr) (not sx?)))
                                               retry? (and (:machine r0) (not (refusals (:machine r0))) (or sx? (= :dispatch (:machine r0))))
-                                              r1 (when retry? (translate-fn f true))
+                                              r1 (when retry? (translate f true))
                                               r (cond (not retry?) r0 (or (not (:machine r1)) (= :dispatch (:machine r0))) r1 :else r0)
                                               d? (or (:dispatch r) (and (:machine r) (or (identical? r r1) (and cr (not sx?)))))]
                                           (if (:machine r)
@@ -6964,10 +7095,14 @@
             why (if (map? fasm-forms) (assoc why "(file-scope asm)" [(or (:asm-class fasm-forms) "S, not yet") (:asm-why fasm-forms)]) why)
             why (if (map? asm-lines) (assoc why "(attributes)" [(or (:asm-class asm-lines) "S, not yet") (:asm-why asm-lines)]) why)
             ;; (SPEC §15.20) a constructor or a destructor, whether anything reaches it or not: its entry in .init_array or
-            ;; .fini_array is no attribute of Rust's. C2R_FAULT constructor: dropped without a word
-            why (into why (for [f all-fns :let [n (:name f) k (some #(when (contains? (get gattrs n) %) %) ["constructor" "destructor"])]
-                                :when (and k (not (fault? "constructor")))]
-                            [(str "(" n ")") ["S, not yet" (str "its attribute " k ": an entry of " (if (= k "constructor") ".init_array" ".fini_array") ", which no Rust attribute makes")]]))
+            ;; .fini_array is no attribute of Rust's. Item 226 (§15.22): built (cdtor-forms) from the checker's list the caller
+            ;; gives (:cdtors), but what cdtor-why refuses by name; without the list, refused as before. C2R_FAULT constructor:
+            ;; dropped without a word
+            why (into why (if cds
+                            (cdtor-why cds all-fns gattrs)
+                            (for [f all-fns :let [n (:name f) k (some #(when (contains? (get gattrs n) %) %) ["constructor" "destructor"])]
+                                  :when (and k (not (fault? "constructor")))]
+                              [(str "(" n ")") ["S, not yet" (str "its attribute " k ": an entry of " (if (= k "constructor") ".init_array" ".fini_array") ", which no Rust attribute makes")]])))
             ;; queue 883: a program defining abort with external linkage, refused by name (reserved-abort)
             why (if-let [w (reserved-abort all-fns vars)] (assoc why "(abort)" ["c2r-reserved" w]) why)
             ;; queue 887: raise, malloc and free likewise (reserved-lib), in the TU shape alone (its fix round, the review's
@@ -6977,11 +7112,19 @@
             ;; a definition of external linkage whose symbol an asm label names: the unit's symbols are the C names here
             why (into why (for [[nm l] (when-not (fault? "asm-label") ldecls) :when (and shape (or (contains? ext-vars nm) (contains? ext-fns nm)))]
                             [(str "(" nm ")") ["c2r-symbol" (str "the definition of " nm " under the asm label " l)]]))
+            ;; item 226's fix round (F10, ruled): an object's function whose compile-time assertion K3-D27's fold cannot decide as
+            ;; gcc -O1 does (loosen's :assert-undecided, sure-asserts' reasons: a volatile local, a local written besides its
+            ;; initializer, a division by no nonzero literal, the error function declared inside the then-block) is refused by
+            ;; name: its object would keep the call of a function nothing defines, or gcc's would not build. C2R_FAULT
+            ;; assert-undecided: printed
+            why (into why (for [[n w] (sort (:undecided link)) :when (and (contains? printed n) (not (fault? "assert-undecided")))]
+                            [n [(refusals :symbol) w]]))
             ;; item 481's last commit (main's re-check, finding 5): a binding of an accessor's that names a static (`let` or a
             ;; parameter: rustc's E0530, which rust-front does not refuse) refused by name, not printed for rustc to refuse
             why (if-let [w (static-shadow (concat (when (vector? sforms) sforms) strforms bforms) aforms)] (assoc why "(accessors)" ["S, not yet" w]) why)
             ;; the names the text declares: c2r's own in its prefix, any other C's (stray-name)
             why (if-let [n (stray-name (concat (when (vector? tforms) tforms) aforms strforms (when (vector? sforms) sforms) bforms
+                                               (when (and (empty? why) (seq cds)) (cdtor-forms cds rname v-set))
                                                (for [[_ r] printed] (apply list 'rs/fn (:fname r) (:ps r) (:tail r)))) cnames)]
                   (assoc why "(names)" ["c2r-shape" (str "the name " n ", made by c2r outside its own prefix or no name of Rust's")]) why)
             ;; (K3-S7: a unit of data alone, a table's, in the TU shape has its objects)
@@ -7005,7 +7148,9 @@
             _ (when-not (or (= :module shape) demo-panic own-abort (contains? @externs "abort"))
                 (swap! externs assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true}))
             fn-forms (vec (concat (mapcat (fn [f] (when-not (= "main" (:name f)) (items (:name f)))) fns)
-                                  (items "main")))
+                                  (items "main")
+                                  ;; item 226: the constructors' and destructors' entries
+                                  (when (and ok (seq cds)) (cdtor-forms cds rname v-set))))
             forms (when ok
                     (vec (concat
                           (when (= :module shape)
@@ -7053,7 +7198,7 @@
          ;; `noreturn`'s `-> !`, an alias's target; block-scope statics' too (M2)
          :attr-facts
          (when (some (fn [ga] (some #(contains? ga %) ["section" "used" "weak" "alias" "noinline" "always_inline" "cold" "noreturn"]))
-                     (concat (vals gattrs) (map :ga @(:bstatics *p*))))
+                     (concat (vals gattrs-c) (map :ga @(:bstatics *p*))))
          (let [sym (fn [nm ext?] (str (if ext? "=" "~") (if ext? nm (str/replace (str (get rname nm nm)) #"^r#" ""))))
                pstatics (set (when (vector? sforms) @statics))
                hints (fn [ga] (let [hs (concat (cond (contains? ga "always_inline") ["alwaysinline"] (contains? ga "noinline") ["noinline"])
@@ -7061,7 +7206,7 @@
                                 (if (seq hs) (str/join "," (sort hs)) "-")))]
            (vec (concat
                  (for [[n r] (sort-by key printed)
-                       :let [ga (get gattrs n) ext? (or (:main r) (contains? ext-fns n)) y (sym n ext?)
+                       :let [ga (get gattrs-c n) ext? (or (:main r) (contains? ext-fns n)) y (sym n ext?)
                              ;; (the C's weak, the printing's contract: a fault dropping the route is seen)
                              weak? (and ext? (not (:main r)) shape (contains? ga "weak"))
                              dy (if weak? (str "=" (weak-sym n)) y)]
@@ -7070,7 +7215,7 @@
                                  (when ext? [(if weak? ["weak" n y "-"] ["bind" n y "global"])])
                                  (when (:noreturn r) [["noreturn" n y "-"]]))]
                    f)
-                 (for [[nm _] (sort-by key vars) :let [ga (get gattrs nm)]
+                 (for [[nm _] (sort-by key vars) :let [ga (get gattrs-c nm)]
                        ;; (queue 865: an object the shim owns is C's, its attributes the shim's as written: no fact)
                        :when (and (or (contains? pstatics nm) (contains? ga "used")) (not (contains? (:shim-own *p*) nm)))
                        :let [ext? (contains? ext-vars nm) y (sym nm ext?)]
@@ -7284,18 +7429,25 @@
   TU's functions named tu/NAME; :names-bad the records both units define (the same C content, c-sig) printed under different
   names (the names judge: a TU's types named as in every other); :syms-bad the symbol judge's differences (817's review, M4):
   the TU as the kernel holds it (:tu-forms) against its C unit's external definitions."
-  [tu-unit harness-unit id uchar no-builtin & [tu-path harness-path]]
+  [tu-unit harness-unit id uchar no-builtin & [tu-path harness-path tu-cds harness-cds]]
   (let [;; the TU as the kernel's crate holds it: its extern block whole, its types its own (printed and round-tripped beside)
         ;; (:alone) a unit of its own: its calls of its weak functions by symbol, another unit's strong definition's (weak-own?)
-        rk (translate-program tu-unit id uchar no-builtin :module {:path tu-path :alone true})
+        rk (translate-program tu-unit id uchar no-builtin :module {:path tu-path :alone true :cdtors tu-cds})
         ;; each unit's undefined names in its own extern block, linked by symbol to the other's `#[unsafe(no_mangle)] pub`
         ;; definitions, as ci links the two units (queue 828: rust-front's codegen joins a foreign declaration to the crate's
         ;; definition of its symbol, after-tag 51 and 52; 817's `use` paths retired); the shared types by path (:from)
-        r2 (translate-program harness-unit id uchar no-builtin :crate {:from 'tu :path harness-path :others (external-names tu-unit)})
-        r1 (translate-program tu-unit id uchar no-builtin :module {:from 'super :structs (:snames r2) :path tu-path :others (external-names harness-unit)})
+        r2 (translate-program harness-unit id uchar no-builtin :crate {:from 'tu :path harness-path :cdtors harness-cds :others (external-names tu-unit)})
+        ;; (item 226's fix round, F8: C2R_FAULT pair-cdtors, the TU's list of entries not passed, c2r-ctor-pair.c's pin)
+        r1 (translate-program tu-unit id uchar no-builtin :module {:from 'super :structs (:snames r2) :path tu-path :others (external-names harness-unit)
+                                                                   :cdtors (when-not (fault? "pair-cdtors") tu-cds)})
         pre (fn [m] (into {} (for [[k v] m] [(str "tu/" k) v])))
         weak-why (into {} (concat (for [n (weak-elsewhere tu-unit harness-unit)] [(str "tu/" n) [(refusals :symbol) (str "the weak function " n " defined strong by the other unit")]])
-                                  (for [n (weak-elsewhere harness-unit tu-unit)] [n [(refusals :symbol) (str "the weak function " n " defined strong by the other unit")]])))
+                                  (for [n (weak-elsewhere harness-unit tu-unit)] [n [(refusals :symbol) (str "the weak function " n " defined strong by the other unit")]])
+                                  ;; item 226: entries in both units, one crate's: the order of the module's statics against the
+                                  ;; root's is rustc's, not ci's link order of the two units (cdtor-forms)
+                                  ;; (C2R_FAULT pair-both: not refused, c2r-ctor-pair-both.c's pin)
+                                  (when (and (seq tu-cds) (seq harness-cds) (not (fault? "pair-both")))
+                                    [["(constructors)" ["S, not yet" "attribute constructor or destructor in both units of a pair: one crate's entries, in no link order of the units"]]])))
         bad (vec (for [[sig nm] (:snames r1) :let [nm2 (get (:snames r2) sig)] :when (and nm2 (not= nm nm2))] [sig nm nm2]))
         ;; the symbol judge (M4): the TU's top-level `#[unsafe(no_mangle)] pub` statics and functions, with the external
         ;; functions its C shim holds, against the C unit's external definitions, by name and kind
@@ -7463,19 +7615,37 @@
   "In the condition of a compile-time assertion alone (an `if` whose one statement calls a function of GNU's `error` attribute,
   the kernel's BUILD_BUG_ON), `__builtin_constant_p` of an expression of constants and of locals initialized by a constant,
   never written nor addressed, is 1, as gcc's optimizer finds: min()'s `__auto_type y = 9600` is a constant or the assertion
-  is false (SPEC §15.20). Everywhere else the answer stays the checker's (K3-D4 (a)). Off, the ruled answer 0 here too, unless
-  the environment's C2R_ASSERT_FOLD is 1 (K3-D27, not ruled); FOLDED is called when the operation's answers changed."
-  [op folded]
+  is false (SPEC §15.20). Everywhere else the answer stays the checker's (K3-D4 (a)). K3-D27, ruled by the user 2026-12-22:
+  \"Inside a compile-time assertion's condition only, __builtin_constant_p of a never-written local is 1; K3-D4 (a)
+  elsewhere.\" Its fix round (F10, ruled): \"never written\" as gcc -O1 reads it, so a volatile local is no constant (its read an
+  access), nor an expression that divides by zero (a division or a remainder only by a nonzero literal), nor a local written
+  besides its initializer. FOLDED is called when the operation's answers changed; UNDECIDED (fn [REASON]), when given, with
+  each reason one of those rules left an assertion's __builtin_constant_p at 0, and for an assertion's shape whose then-block
+  also declares (the error function declared inside it) whose condition asks __builtin_constant_p: the caller refuses the
+  function by name, \"an assertion c2r cannot decide\". Item 226's landing (main's finding on e820.c, its cure): a strict
+  assertion whose condition asks __builtin_constant_p is evaluated over small sets, an undecided __builtin_constant_p the set
+  {0, 1} and an unknown value any: false for every member, its then-block emptied (folded away); true for every member, refused
+  as gcc refuses the unit; both, refused by name with its reasons. C2R_FAULT assert-fold-all: the fold applied to every such operand, outside an assertion's
+  condition too; assert-fold-written, -any-call, -volatile and -divz: each of those rules dropped (the review's MB, ML)"
+  [op folded & [undecided uchar]]
   (let [os (subops op)
         cp? (fn [o] (and (= "core.builtin" (oname o)) (= "__builtin_constant_p" (get-in (attrs o) [:c.sub [0] :builtin]))))]
-    (if (or (not= "1" (System/getenv "C2R_ASSERT_FOLD")) (not-any? cp? os)) op
+    (if (not-any? cp? os) op
         (let [prod (into {} (for [o os r (results o)] [r o]))
               uses (reduce (fn [m o] (reduce (fn [m v] (update m v (fnil conj []) o)) m (operands o))) {} os)
               flat (fn flat [ops] (mapcat #(if (= "scf.scope" (oname %)) (flat (mapcat region-ops (regions %))) [%]) ops))
               error-call? (fn [r] (let [xs (flat (region-ops r))]
                                     (and (= 1 (count xs)) (= "core.call" (oname (first xs)))
-                                         (contains? (gnu-attrs (get-in (attrs (first xs)) [:c.sub [0] :entry :m])) "error"))))
+                                         (or (fault? "assert-fold-any-call")
+                                             (contains? (gnu-attrs (get-in (attrs (first xs)) [:c.sub [0] :entry :m])) "error")))))
+              ;; item 226's fix round (F10, ruled): an integer literal's value through implicit conversions, else nil
+              lit-int (fn lit-int [v] (when-let [o (get prod v)]
+                                        (cond (and (= "num.conv" (oname o)) (:implicit (attrs o))) (lit-int (first (operands o)))
+                                              (= "core.lit" (oname o)) (let [x (un (:c.form (attrs o)))] (when (integer? x) x))
+                                              :else (let [x (cs/undatum (:value (attrs o)))] (when (integer? x) x)))))
               asms (delay (set (mapcat #(c-names (cs/undatum (:c.form (attrs %)))) (filter #(= "mach.asm" (oname %)) os))))
+              ;; (F10: why an assertion's operand is no constant where gcc -O1 may decide otherwise, the refusal's reason)
+              why-not (atom #{})
               konst (fn konst [v seen]
                       (when-let [o (when-not (seen v) (get prod v))]
                         (let [seen (conj seen v) all (fn [] (and (seq (operands o)) (every? #(konst % seen) (operands o))))]
@@ -7483,12 +7653,25 @@
                                 (integer? (cs/undatum (:value (attrs o)))) true
                                 (= "flat.load" (oname o))
                                 (let [rf (get prod (first (operands o))) l (when (and rf (= "place.ref" (oname rf))) (get prod (first (operands rf))))]
-                                  (when (and l (= "place.local" (oname l)) (not (@asms (get-in (attrs l) [:c.res :name]))))
+                                  ;; (F10, ruled: a volatile local's read is an access, never a constant, as gcc -O1 reads it;
+                                  ;; C2R_FAULT assert-fold-volatile: one taken)
+                                  (when (and l (= "place.local" (oname l)) (not (@asms (get-in (attrs l) [:c.res :name])))
+                                             (or (fault? "assert-fold-volatile") (not (contains? (:q (cs/undatum (:c.type (attrs l)))) :volatile))
+                                                 (do (swap! why-not conj "a volatile local's read") false)))
                                     (let [us (get uses (first (results l))) in (filter #(= "place.init" (oname %)) us)]
                                       (and (= 1 (count in)) (= (first (results l)) (first (operands (first in))))
-                                           (every? #(or (= "place.init" (oname %))
-                                                        (and (= "place.ref" (oname %)) (every? (fn [u] (= "flat.load" (oname u))) (mapcat uses (results %))))) us)
+                                           ;; never written (C2R_FAULT assert-fold-written: whatever its uses, the review's MB)
+                                           (or (fault? "assert-fold-written")
+                                               (every? #(or (= "place.init" (oname %))
+                                                            (and (= "place.ref" (oname %)) (every? (fn [u] (= "flat.load" (oname u))) (mapcat uses (results %))))) us)
+                                               (do (swap! why-not conj (str "the local " (get-in (attrs l) [:c.res :name]) " written besides its initializer")) false))
                                            (konst (second (operands (first in))) seen)))))
+                                ;; (F10, ruled: an expression that divides by zero is not constant, gcc's answer 0: a division or a
+                                ;; remainder is one only by a nonzero literal; C2R_FAULT assert-fold-divz: by anything constant)
+                                (and (= "num.arith" (oname o)) ('#{/ %} (un (:c.head (attrs o)))) (not (fault? "assert-fold-divz")))
+                                (and (or (when-let [d (lit-int (second (operands o)))] (not (zero? d)))
+                                         (do (swap! why-not conj "a division by no nonzero literal") false))
+                                     (all))
                                 (str/starts-with? (oname o) "num.") (all)
                                 :else false))))
               memo (atom {})
@@ -7502,19 +7685,154 @@
                                               :else nil)]
                                   (swap! memo assoc i r)
                                   r))))
-              _ (doseq [o os :when (and (= "scf.if" (oname o)) (error-call? (first (regions o))) (every? #(empty? (region-ops %)) (rest (regions o))))]
-                  (when-let [c (get prod (first (operands o)))] (stale c)))
+              ;; an assertion's shape but for declarations in its then-block (F10, ruled: `stored`'s, refused when its condition
+              ;; asks __builtin_constant_p)
+              loose-call? (fn [r] (let [xs (remove #(= "unit.declare" (oname %)) (flat (region-ops r)))]
+                                    (and (= 1 (count xs)) (= "core.call" (oname (first xs)))
+                                         (contains? (gnu-attrs (get-in (attrs (first xs)) [:c.sub [0] :entry :m])) "error"))))
+              ;; item 226's landing (main's finding on arch/x86/kernel/e820.c, its cure): an assertion's condition over small sets.
+              ;; A __builtin_constant_p no rule decides is the set {0, 1} (gcc folds one of them; C2R_FAULT assert-set-one: {1}), a
+              ;; value no rule knows is any (nil); && and || short-circuit, always within {0, 1}; the rest pointwise, at most 16
+              ;; members, else any. An answer common to every member is gcc's
+              id-of #(:id (k/op-opts %))
+              has-cp (atom {})
+              has-cp? (fn has-cp? [o] (let [i (id-of o)]
+                                        (if-let [e (find @has-cp i)] (val e)
+                                                (let [r (boolean (or (cp? o) (some #(some-> (get prod %) has-cp?) (operands o))
+                                                                     (some has-cp? (mapcat region-ops (regions o)))))]
+                                                  (swap! has-cp assoc i r) r))))
+              ;; (the review of c8b6d83ef, its HIGH: a C integer type's width and signedness from the C type itself, never rtype,
+              ;; which reads *p* (plain char's signedness, an enum's record) unbound here, and gives _Bool as u8. _Bool :bool (!= 0);
+              ;; plain char the unit's (UCHAR, -funsigned-char); an enum or any other type nil, any. C2R_FAULT assert-set-bool-wrap:
+              ;; _Bool wrapped as a u8; assert-set-char-signed: plain char always signed)
+              int-of (fn [t] (case (:k (ct t))
+                               :bool (if (fault? "assert-set-bool-wrap") [8 false] :bool)
+                               :char (if (and uchar (not (fault? "assert-set-char-signed"))) [8 false] [8 true])
+                               :schar [8 true] :uchar [8 false] :short [16 true] :ushort [16 false] :int [32 true] :uint [32 false]
+                               (:long :llong) [64 true] (:ulong :ullong) [64 false] :int128 [128 true] :uint128 [128 false]
+                               nil))
+              wrapv (fn [x ti] (if (= :bool ti) (if (zero? (.signum (biginteger x))) 0 1)
+                                   (let [[bits sg] ti m (.shiftLeft BigInteger/ONE (int bits)) v (.mod (biginteger x) m)]
+                                     (if (and sg (>= (.compareTo v (.shiftLeft BigInteger/ONE (int (dec (long bits))))) 0)) (.subtract v m) v))))
+              ;; (C2R_FAULT assert-set-cap: at most one member, the review's cap-none and cap-two)
+              ;; (a fold's inner step, a + b + c's first +, has no operator of its own: its outer one's, fold-heads)
+              fheads (delay (fold-heads op))
+              cap (if (fault? "assert-set-cap") 1 16)
+              capped (atom false)
+              small (fn [xs] (when (every? some? xs)
+                               (if (<= (count (set xs)) cap) (set (map biginteger xs)) (do (reset! capped true) nil))))
+              yielded (fn [r] (let [l (last (flat (region-ops r)))] (when (and l (= "scf.yield" (oname l))) (first (operands l)))))
+              truth #(if (zero? (.signum (biginteger %))) 0 1)
+              ;; a load of a local never written but by its initializer, not volatile, no asm's: the initializer's value (K3-D27's
+              ;; own reading; konst's rules without their reasons)
+              local-init (fn [o] (let [rf (get prod (first (operands o))) l (when (and rf (= "place.ref" (oname rf))) (get prod (first (operands rf))))]
+                                   (when (and l (= "place.local" (oname l)) (not (@asms (get-in (attrs l) [:c.res :name])))
+                                              (not (contains? (:q (cs/undatum (:c.type (attrs l)))) :volatile)))
+                                     (let [us (get uses (first (results l))) in (filter #(= "place.init" (oname %)) us)]
+                                       ;; (C2R_FAULT assert-set-written: whatever its other uses, the review's written-dropped)
+                                       (when (and (= 1 (count in)) (= (first (results l)) (first (operands (first in))))
+                                                  (or (fault? "assert-set-written")
+                                                      (every? #(or (= "place.init" (oname %))
+                                                                   (and (= "place.ref" (oname %)) (every? (fn [u] (= "flat.load" (oname u))) (mapcat uses (results %))))) us)))
+                                         (second (operands (first in))))))))
+              loading (atom #{})
+              sv (fn sv [v]
+                   (when-let [o (get prod v)]
+                     (let [a (attrs o) n (oname o) h (un (:c.head a)) k (cs/undatum (:value a)) [x y] (operands o)]
+                       (cond
+                         (cp? o) (cond (= :sure (get @memo (id-of o))) #{BigInteger/ONE}
+                                       (= 1 k) #{BigInteger/ONE}
+                                       (fault? "assert-set-one") #{BigInteger/ONE}
+                                       :else #{BigInteger/ZERO BigInteger/ONE})
+                         (and (integer? k) (not (has-cp? o))) #{(biginteger k)}
+                         (= n "core.lit") (let [f (un (:c.form a))] (when (integer? f) #{(biginteger f)}))
+                         (= n "flat.load") (when-let [iv (local-init o)]
+                                             (when-not (@loading iv)
+                                               (swap! loading conj iv)
+                                               (let [r (sv iv)] (swap! loading disj iv) r)))
+                         ;; (C2R_FAULT assert-set-nowrap: the members kept unconverted, the review's cmp-nowrap)
+                         (#{"num.conv" "core.cast"} n) (when-let [ti (int-of (:c.type a))]
+                                                         (some->> (sv x) (map #(if (fault? "assert-set-nowrap") % (wrapv % ti))) small))
+                         (= n "num.not") (some->> (sv x) (map #(- 1 (truth %))) small)
+                         (= n "num.unary") (when-let [ti (int-of (:c.type a))]
+                                             (some->> (sv x) (map #(case h - (wrapv (.negate (biginteger %)) ti) + %
+                                                                         bit-not (wrapv (.not (biginteger %)) ti) nil))
+                                                      small))
+                         (= n "num.cmp") (let [sx (sv x) sy (sv y)]
+                                           (when (and sx sy)
+                                             (small (for [p sx q sy :let [c (compare p q)]]
+                                                      (if (case h < (neg? c) > (pos? c) <= (not (pos? c)) >= (not (neg? c)) == (zero? c) != (not (zero? c)) nil) 1 0)))))
+                         (= n "num.arith") (let [h (or h (get @fheads (id-of o))) sx (sv x) sy (sv y) ti (int-of (:c.type a))]
+                                             (when (and sx sy ti (not= :bool ti))
+                                               (small (for [p sx q sy]
+                                                        (let [bits (long (first ti))]
+                                                          (cond (and ('#{/ %} h) (zero? (.signum (biginteger q)))) nil
+                                                                (and ('#{<< >>} h) (or (neg? (compare q 0)) (>= (compare q bits) 0))) nil
+                                                                ('#{+ - * / % bit-and bit-or bit-xor} h) (wrapv (fold-int h p q (symbol "i64")) ti)
+                                                                ('#{<< >>} h) (wrapv (fold-int h p q (symbol "i128")) ti)
+                                                                :else nil))))))
+                         ;; (a && b && c: the first an operand, each other a region's yield)
+                         (#{"scf.and" "scf.or"} n)
+                         (let [and? (= n "scf.and")]
+                           (loop [acc #{} cur (or (some->> (sv x) (map truth) set) #{0 1}) rs (regions o)]
+                             (let [stop (if and? 0 1) acc (if (contains? cur stop) (conj acc stop) acc) go? (contains? cur (- 1 stop))]
+                               (cond (not go?) (small acc)
+                                     (empty? rs) (small (conj acc (- 1 stop)))
+                                     :else (recur acc (or (some->> (yielded (first rs)) sv (map truth) set) #{0 1}) (rest rs))))))
+                         ;; a ternary: its yields by the condition's members
+                         (and (= n "scf.if") (= 2 (count (regions o))) (seq (results o)))
+                         (when-let [sc (some->> (sv x) (map truth) set)]
+                           (let [[t e] (regions o)
+                                 st (when (contains? sc 1) (some-> (yielded t) sv))
+                                 se (when (contains? sc 0) (some-> (yielded e) sv))]
+                             (when (and (or st (not (contains? sc 1))) (or se (not (contains? sc 0))))
+                               (small (concat st se)))))
+                         :else nil))))
+              emptied (atom #{})
+              _ (doseq [o os :when (and (= "scf.if" (oname o)) (every? #(empty? (region-ops %)) (rest (regions o))))
+                        :let [c (get prod (first (operands o)))]
+                        :when c]
+                  (cond (error-call? (first (regions o)))
+                        (do (reset! why-not #{}) (reset! capped false) (stale c)
+                            ;; (whether it asks __builtin_constant_p anywhere in it, a ternary's or an && 's regions too)
+                            (when (has-cp? c)
+                              (let [s (sv (first (operands o)))
+                                    callee (get-in (attrs (first (flat (region-ops (first (regions o)))))) [:c.sub [0] :entry :name])]
+                                (cond
+                                  ;; false for every member: never called, the assertion folded away (its then-block emptied)
+                                  (and s (every? #(zero? (.signum (biginteger %))) s)) (swap! emptied conj (id-of o))
+                                  (nil? undecided) nil
+                                  ;; true for every member: gcc refuses the unit, so does c2r
+                                  (and s (not-any? #(zero? (.signum (biginteger %))) s))
+                                  ;; (the review's LOW 3: gcc refuses the unit unless its optimizer removes the call's block, an
+                                  ;; `if (0)`'s, which c2r does not)
+                                  (undecided (str "an assertion that fails for every answer of __builtin_constant_p: the call of " callee
+                                                  " (GNU's error attribute) kept, which nothing defines (gcc refuses the unit unless"
+                                                  " its optimizer removes the block around it)"))
+                                  ;; both: its answer is gcc's optimizer's, which c2r cannot know
+                                  :else (undecided (str "an assertion c2r cannot decide: "
+                                                        (str/join "; " (concat (sort @why-not)
+                                                                               ;; (the review's LOW 4)
+                                                                               (when @capped [(str "its sets grow past the cap of " cap " members")])
+                                                                               (when-not (or (seq @why-not) @capped)
+                                                                                 ["its condition depends on __builtin_constant_p's answer"])))))))))
+                        (and undecided (loose-call? (first (regions o))) (has-cp? c))
+                        (undecided "an assertion c2r cannot decide: the error function declared inside the then-block")))
+              _ (when (fault? "assert-fold-all") (doseq [o os :when (cp? o)] (stale o)))
               m (into {} (filter val) @memo)]
-          (if (empty? m) op
-              ((fn go [o] (let [_ (when (identical? o op) (folded)) o (block-map o #(map go %)) w (get m (:id (k/op-opts o)))]
-                            (if w (op-with o {:attrs (assoc (:attrs (k/op-opts o)) :value (when (= :sure w) 1))}) o)))
+          (if (and (empty? m) (empty? @emptied)) op
+              ((fn go [o] (let [_ (when (identical? o op) (folded)) o (block-map o #(map go %)) i (id-of o) w (get m i)
+                                o (if w (op-with o {:attrs (assoc (:attrs (k/op-opts o)) :value (when (= :sure w) 1))}) o)]
+                            (if (contains? @emptied i) (block-map o (fn [_] [])) o)))
                op))))))
 
 (defn- loosen
   "An object alone's UNIT with what the kernel's macros write around the language made plain (step-break, unlocal-labels,
-  dead-returns, and by its switch sure-asserts, the functions it changed under :assert-folds), before any fact of it is read."
-  [unit]
-  (let [folds (atom #{})
+  dead-returns, and sure-asserts (K3-D27), the functions it changed under :assert-folds, those whose assertion it cannot decide
+  under :assert-undecided {NAME REASON}), before any fact of it is read. UCHAR: plain char unsigned (-funsigned-char), for
+  sure-asserts' sets, which run outside translate-program's *p*."
+  [unit & [uchar]]
+  (let [folds (atom #{}) undecided (atom {})
         defns (into {} (for [t (:forms unit) :when (and (k/op? t) (= "unit.tu" (oname t))) r (regions t) o (region-ops r) :when (= "unit.defn" (oname o))]
                          [(get-in (attrs o) [:c.sub [1] :name]) (delay (let [os (subops o) ps (map first (facts/param-slots o))
                                                                              used (set (mapcat operands os)) asms (set (mapcat #(c-names (cs/undatum (:c.form (attrs %)))) (filter #(= "mach.asm" (oname %)) os)))]
@@ -7522,31 +7840,34 @@
         dead? (fn [f i] (boolean (when-let [d (get defns f)] (contains? @d i))))
         one (fn [d] (let [os (subops d) names (set (map oname os))
                           d (if (contains? names "core.form") (unlocal-labels d) d)
-                          d (if (contains? names "core.builtin") (sure-asserts (dead-returns d dead?) #(swap! folds conj (get-in (attrs d) [:c.sub [1] :name]))) d)]
+                          d (if (contains? names "core.builtin") (sure-asserts (dead-returns d dead?) #(swap! folds conj (get-in (attrs d) [:c.sub [1] :name]))
+                                                                                   #(swap! undecided update (get-in (attrs d) [:c.sub [1] :name]) (fn [w] (if w (str w "; " %) %)))
+                                                                                   uchar) d)]
                       (if-not (contains? names "cf.br") d
                               (let [uses (frequencies (map label-of (filter #(#{"cf.br" "core.label-addr"} (oname %)) (subops d))))]
                                 ((fn go [o] (step-break (block-map o #(map go %)) uses)) d)))))]
     (let [u (update unit :forms #(mapv (fn [t] (if (and (k/op? t) (= "unit.tu" (oname t))) (block-map t (fn [ops] (doall (map (fn [o] (if (= "unit.defn" (oname o)) (one o) o)) ops)))) t)) %))]
-      (assoc u :assert-folds @folds))))
+      (assoc u :assert-folds @folds :assert-undecided @undecided))))
 
 (defn object-unit*
   "K3-S7: one C unit, its read TU (read-tu's) and its raised UNIT, as its own object (translate-program's :module shape in a
   library crate, as translate-pair's :tu-forms): OUT/ID.rs, OUT/ID.shim.c, OUT/ID.fns.tsv; objects' row but its ID and time.
   RDN the unit's path as the shim's wrapper names digest it. A unit with a function or an object not printed has no OUT/ID.rs:
-  its row says so, its functions' causes in OUT/ID.fns.tsv, where a function printed by K3-D27's switch holds C2R_ASSERT_FOLD."
+  its row says so, its functions' causes in OUT/ID.fns.tsv, where a function whose assertion K3-D27's fold changed holds K3-D27."
   [tu unit ^String root ^String out ^String id rdn opts]
   (let [rs (java.io.File. (str out "/" id ".rs")) sf (java.io.File. (str out "/" id ".shim.c"))
         _ (do (.delete rs) (.delete sf))
         uchar (boolean (some #(= % "-funsigned-char") opts))
         nob (boolean (some #{"-fno-builtin" "-ffreestanding"} opts))
-        plain (loosen (own-part unit (:forms (:read tu))))
-        r (translate-program plain id uchar nob :module {:path rdn :object true :pic (boolean (some #{"-fPIC"} opts))})
+        plain (loosen (own-part unit (:forms (:read tu))) uchar)
+        r (translate-program plain id uchar nob :module {:path rdn :object true :pic (boolean (some #{"-fPIC"} opts)) :cdtors (tu-cdtors tu)
+                                                         :undecided (:assert-undecided plain)})
         fr (frequencies (for [x (:reached r)] (if (contains? (:why r) x) :refused (get (:rungs r) x))))
         one-line #(str/replace (str %) #"[\t\n\r]" " ")]
     (spit (str out "/" id ".fns.tsv")
           (apply str (for [x (distinct (concat (:reached r) (keys (:why r))))
                            :let [[c w] (get (:why r) x)]]
-                       (str (str/join "\t" (map one-line [x (name (get (:rungs r) x :none)) (name (or (get (:census r) x) :none)) (or c "-") (or w (when (contains? (:assert-folds plain) x) "C2R_ASSERT_FOLD") "-")])) "\n"))))
+                       (str (str/join "\t" (map one-line [x (name (get (:rungs r) x :none)) (name (or (get (:census r) x) :none)) (or c "-") (or w (when (contains? (:assert-folds plain) x) "K3-D27") "-")])) "\n"))))
     (let [rt (when (:ok r) (round-trip (rust-text (object-forms r id nob)) (str rs) root))]
       ;; the shim written in the unit's C standard (`__typeof_unqual__` before C23)
       (when-let [st (and (:ok r) (binding [cp/*std* (if (fault? "shim-std") cp/*std* (keyword (or (some #(second (re-matches #"-std=(.+)" %)) opts) "gnu23")))]
@@ -7575,6 +7896,7 @@
           _ (reset! libc lib)
           link-text (requiring-resolve 'arbace.c.runtime/link-text)
           wrap (if (= "widen" (System/getenv "C2R_WRAP")) :widen :method)
+          us (when (System/getenv "ARBACE_UNIT_STORE") ((requiring-resolve 'arbace.kernel.cgostore/c2r-driver)))
           lines (vec (remove str/blank? (str/split-lines (slurp list))))
           q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (map-indexed vector lines))
           res (java.util.concurrent.ConcurrentHashMap.)
@@ -7603,9 +7925,10 @@
                                            [(name (:status tu)) "-" "-" "-" "-" "-" "-" "-" "-" "-" "-" (:message tu)]
                                            (let [tr #(binding [*wrap* wrap]
                                                        (if tu2
-                                                         (translate-pair (cs/raise [tu] "prog") (cs/raise [tu2] "prog") n uchar nob rdn hn)
-                                                         (translate-program (cs/raise [tu] "prog") n uchar nob nil {:path rdn})))
-                                                 r (tr)
+                                                         (translate-pair (cs/raise [tu] "prog") (cs/raise [tu2] "prog") n uchar nob rdn hn (tu-cdtors tu) (tu-cdtors tu2))
+                                                         (translate-program (cs/raise [tu] "prog") n uchar nob nil {:path rdn :cdtors (tu-cdtors tu)})))
+                                                 ;; (SPEC §39.7) through the store, when there is one; DET's second run never is
+                                                 r ((:run us (fn [_ f] (f))) id tr)
                                                  reached (:reached r)
                                                  ;; the functions printed: S or V, not among the others' causes
                                                  sv (frequencies (for [x reached :when (not (contains? (:why r) x)) :let [g ((:rungs r) x)]]
@@ -7677,11 +8000,13 @@
                                                   (str "functions: " (str/join " " (for [x reached] (str x ":" (name (get (:rungs r) x)))))
                                                        (when *refs* (str (when (:refs-off r) (str "; printed without references (" (:refs-off r) ")")) "; pointer parameters: " (str/join ", " (for [[f p w] (:refs r) :when (some #{f} reached)] (str f "." p " " w))))))])))))
                                        (catch Throwable e
+                                         (when (:arbace.kernel.store/wrong (ex-data e)) (throw e)) ; a store's check: the run stops
                                          (when (System/getenv "C2R_DEBUG") (.printStackTrace e))
                                          ["error" "-" "-" "-" "-" "-" "-" "-" "-" "-" "-" (str (.getName (class e)) ": " (.getMessage e))]))]
                              (.put res i (str/join "\t" (concat [id n] (map clean row) [(- (System/currentTimeMillis) t0)]))))
                            (recur))))))]
       (doseq [w workers] @w)
+      (when us ((:report us)))
       (spit (str out "/c2r.tsv") (str (str/join "\n" (map #(.get res %) (range (count lines)))) "\n"))
       (shutdown-agents)
       (System/exit 0))
@@ -7692,19 +8017,22 @@
     ;; OUT/objects.tsv: ID STATUS REACHED S V U D C REFUSED UNSAFE RAW RT MS DETAIL
     (let [[_ root out list] args
           h (host/load-host (str root "/test/c/host"))
+          us (when (System/getenv "ARBACE_UNIT_STORE") ((requiring-resolve 'arbace.kernel.cgostore/c2r-driver)))
           clean #(str/replace (str %) #"[\t\n\r]" " ")]
       (.mkdirs (java.io.File. ^String out))
       (with-open [w (java.io.FileWriter. (str out "/objects.tsv"))]
         (doseq [^String l (remove str/blank? (str/split-lines (slurp list)))]
           (let [[id path optstr] (str/split l #"\t" -1)
                 t0 (System/currentTimeMillis)
-                row (try (object-unit h root out id path (vec (remove str/blank? (str/split (or optstr "") #" "))))
+                row (try ((:run us (fn [_ f] (f))) id #(object-unit h root out id path (vec (remove str/blank? (str/split (or optstr "") #" ")))))
                          (catch Throwable e
+                           (when (:arbace.kernel.store/wrong (ex-data e)) (throw e)) ; a store's check: the run stops
                            (when (System/getenv "C2R_DEBUG") (.printStackTrace e))
                            ["error" "-" "-" "-" "-" "-" "-" "-" "-" "-" "-" (str (.getName (class e)) ": " (.getMessage e))]))
                 line (str/join "\t" (map clean (concat [id] (butlast row) [(- (System/currentTimeMillis) t0) (last row)])))]
             (.write w (str line "\n")) (.flush w)
             (println (subs line 0 (min 400 (count line)))) (flush))))
+      (when us ((:report us)))
       (shutdown-agents)
       (System/exit 0))
     "forms"
