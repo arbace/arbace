@@ -78,6 +78,12 @@ static int run(void) {
     line = __LINE__;
     if (!same(&st, (int[]){0, 5, 2, 0}, 4) || !same(sr, (int[]){1, 1, 2, 3, 1, 1, 2, 5}, 8) || !same(&sc, (int[]){0, 5, 0, 0}, 4)) return line;
   }
+  /* a flexible array member's string stays when the member before it is written after it */
+  {
+    static struct { int n; char s[]; } fl = {.s = "abc", .n = 3};
+    line = __LINE__;
+    if (fl.n != 3 || fl.s[0] != 'a' || fl.s[2] != 'c' || fl.s[3]) return line;
+  }
   /* a string's characters, and a member after them */
   line = __LINE__;
   struct cs a = {.s = "hello", .s[1] = 'u', .n = 3}, b = {.s = {f(1), f(2)}, .s = "yo"};
