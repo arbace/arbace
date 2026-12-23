@@ -2,10 +2,13 @@
 ;; processor's record, and where this processor is amd64 it runs :state and the programs that pass itself, held to the same. All of it is the sample.
 {:crop :asm-amd64
  :state ["test/core/kernel/mach-amd64-state" [strlens copies fills numbers sorts prints parts wide floats counts sum256]]
+ :values "test/core/kernel/mach-amd64-float"
  :lacks {mach-amd64-hello "takes the execution away from the code"}
  :compressed true
- :sample [mach-amd64-hello mach-amd64-shift mach-amd64-switch mach-amd64-places mach-amd64-compiled mach-amd64-undef-away mach-amd64-undef-next mach-amd64-r11 mach-amd64-undefined mach-amd64-noneread mach-amd64-rowrite mach-amd64-protnone
-          mach-amd64-unmapped mach-amd64-pages mach-amd64-noexec mach-amd64-noexecnum mach-amd64-jit mach-amd64-x87]
+ :sample [mach-amd64-hello mach-amd64-shift mach-amd64-switch mach-amd64-places mach-amd64-compiled mach-amd64-undef-away mach-amd64-undef-next mach-amd64-noreturn-pad mach-amd64-switch-r11 mach-amd64-switch-call mach-amd64-switch-cold
+          mach-amd64-ioctl mach-amd64-r11 mach-amd64-undefined mach-amd64-noneread mach-amd64-rowrite mach-amd64-protnone mach-amd64-unmapped mach-amd64-pages
+          mach-amd64-noexec mach-amd64-noexecnum mach-amd64-jit mach-amd64-sigread mach-amd64-sigwrite mach-amd64-sigdefer mach-amd64-sigmask mach-amd64-sigreplace mach-amd64-sigmxcsr
+          mach-amd64-sigtwo mach-amd64-sigheld mach-amd64-siglater mach-amd64-x87few mach-amd64-x87on mach-amd64-x87left mach-amd64-x87prec mach-amd64-x87mask mach-amd64-x87]
  :programs
  {"test/core/kernel/" {mach-amd64-hello :pass
                        mach-amd64-shift :pass
@@ -13,7 +16,12 @@
                        mach-amd64-places :pass
                        mach-amd64-compiled :pass
                        mach-amd64-undef-away [:refused "undefined" "goes on as a function that reads R11"]
-                       mach-amd64-undef-next [:refused "undefined" "goes on as a function that reads R11"]
+                       mach-amd64-undef-next [:traps "a call at its function's end came back"]
+                       mach-amd64-noreturn-pad :pass
+                       mach-amd64-switch-r11 :pass
+                       mach-amd64-switch-call :pass
+                       mach-amd64-switch-cold :pass
+                       mach-amd64-ioctl :pass
                        mach-amd64-r11 [:refused "undefined" "reads R11"]
                        mach-amd64-undefined [:refused "undefined" "reads OF"]
                        ;; row 12 (§44.6): what mmap and mprotect permit is crt's to keep, as Linux keeps it; the code's execution taken away traps, and code made while
@@ -22,7 +30,19 @@
                        mach-amd64-noexec [:traps "a system call that takes the execution away from the code"]
                        mach-amd64-noexecnum [:traps "a system call that takes the execution away from the code"]
                        mach-amd64-jit [:traps "a jump to an address that is no function's"]
-                       mach-amd64-x87 [:refused "meaning" "x87: its registers have no lowering yet"]}}
+                       ;; a signal's handler (§44.10): it reads the context, and changes it, at a kill to the program itself
+                       mach-amd64-sigread :pass mach-amd64-sigwrite :pass
+                       ;; SA_NODEFER, uc_sigmask read back, the old action and SA_RESETHAND (§44.10)
+                       mach-amd64-sigdefer :pass mach-amd64-sigmask :pass mach-amd64-sigreplace :pass mach-amd64-sigtwo :pass mach-amd64-sigheld :pass mach-amd64-siglater :pass
+                       ;; a handler that changes MXCSR in its context, which no cell holds: a trap by its name, where Linux gives it the program
+                       mach-amd64-sigmxcsr [:traps "a handler that changes the context's MXCSR"]
+                       mach-amd64-x87few :pass
+                       ;; the processor goes on where these three trap: what the lowering does not hold is said, and never another number
+                       mach-amd64-x87on [:traps "a call at its function's end came back"]
+                       mach-amd64-x87left [:traps "the call before it leaves the stack of registers otherwise than what follows takes"]
+                       mach-amd64-x87prec [:traps "x87's precision control of fewer than 64 bits has no lowering yet"]
+                       mach-amd64-x87mask [:traps "x87: an exception that is not masked is left to the next waiting instruction"]
+                       mach-amd64-x87 [:refused "meaning" "x87: no exact meaning is written for a transcendental instruction"]}}
  :controls
  [["an immediate changed" {:unit ["[RBX RDI 1 nil 56 nil -77]" "[RBX RDI 1 nil 56 nil -76]"]} :state "wide rbx"]
   ["a write of 8 bits that clears the rest" {:table ["AL [RAX 0 8 :keep]" "AL [RAX 0 8 :zero]"]} :state "parts rax"]
@@ -42,8 +62,38 @@
   ["an argument on the stack, handed on, changed in its neighbour" {:unit ["[RSP 1 nil 8 nil 1]" "[RSP 1 nil 16 nil 1]"]} mach-amd64-compiled "another output"]
   ["the lanes of a shuffle left in their places" {:table ["(row [\"PSHUFDri\"] [d a n] (set d (shuffle-words a a n)))" "(row [\"PSHUFDri\"] [d a n] (set d a))"]} mach-amd64-compiled "another output"]
   ["a function gone on to by a condition not asked what it reads" {:mutant :away-unasked} mach-amd64-undef-away "not refused"]
-  ["a function that follows a call not asked what it reads" {:mutant :away-unasked} mach-amd64-undef-next "not refused"]
+  ["a call at its function's end taken to fall into the next, which reads what the callee left undefined" {:mutant :falls-after-call} mach-amd64-undef-next "goes on as a function that reads R11"]
+  ;; a call at its function's end, then clang's padding, does not come back (CRS23 mach-real-arm64, a073's reading)
+  ["the padding after a call at its function's end taken for code" {:mutant :padding-unskipped} mach-amd64-noreturn-pad "reads R11"]
+  ["a switch taken for a jump to any function" {:mutant :switch-anywhere} mach-amd64-switch-r11 "reads R11"]
+  ["a sum looked for past a call" {:mutant :sum-past-call} mach-amd64-switch-call "nor a case of its switch's"]
+  ["the first address of a function's cold part no case of its switch" {:mutant :cold-start-no-case} mach-amd64-switch-cold "nor a case of its switch's"]
+  ["a cold part that is a function's by another of its names" {:mutant :cold-by-one-name} mach-amd64-switch-cold "nor a case of its switch's"]
+  ;; x87's: each step of its functions, then what is known of the stack of registers
+  ["another control word at the start" {:table ["{FCW 0x37F}" "{FCW 0x77F}"]} mach-amd64-x87few "ended with 1,"]
+  ["x87 always to nearest" {:mutant :x87-to-nearest} mach-amd64-x87few "ended with 2,"]
+  ["x87's exceptions not raised" {:mutant :x87-no-exceptions} mach-amd64-x87few "ended with 3,"]
+  ["x87's root cut off" {:mutant :x87-root-cut} mach-amd64-x87few "ended with 4,"]
+  ["what fprem leaves not made a normal number" {:mutant :x87-rest-as-it-is} mach-amd64-x87few "ended with 5,"]
+  ["fscale past the least normal number" {:mutant :x87-scale-normal} mach-amd64-x87few "ended with 6,"]
+  ["the number on top as the first way to a place has it" {:mutant :stack-first-way} mach-amd64-x87few "ended with 7,"]
+  ["every call taken to leave the stack as it was" {:mutant :stack-as-before} mach-amd64-x87few "the call before it leaves the stack"]
+  ["what a call leaves on the stack not asked" {:mutant :stack-unasked} mach-amd64-x87left "ended with 0,"]
   ;; row 12
   ["mmap's and mprotect's permissions not handed on" {:mutant :prot-dropped} mach-amd64-noneread "ended with 0"]
   ["the code's execution taken away unasked" {:mutant :exec-kept} mach-amd64-noexec "ended with 0"]
-  ["a system call of a number not known taken for no mprotect" {:mutant :number-unasked} mach-amd64-noexecnum "ended with 0"]]}
+  ["a system call of a number not known taken for no mprotect" {:mutant :number-unasked} mach-amd64-noexecnum "ended with 0"]
+  ;; the reference's own (main's rule 5, mach-speed-1223): a judge that reads nothing, a program's output and the state's record changed
+  ["a judge that passes what it never read" {:mutant :judge-unread} mach-amd64-hello "nothing of its reference compared"]
+  ["a program's output in its record changed" {:stdout ["sorted by qsort" "sorted by quicksort"]} mach-amd64-hello "another output"]
+  ["the state's record changed" {:record ["5 1000 f0b9ffcaf952dffa ff0001001f00 8080808080808080 2033d0 1001 205350" "5 1000 f0b9ffcaf952dffb ff0001001f00 8080808080808080 2033d0 1001 205350"]} :state ", not "]
+  ;; a signal's handler (§44.10)
+  ["a signal delivered before its system call's result" {:mutant :signal-early} mach-amd64-sigwrite "ended with 2"]
+  ["a handler's change of its context not read back" {:mutant :signal-unread} mach-amd64-sigwrite "ended with 2"]
+  ["the context's pc not kept" {:mutant :signal-no-pc} mach-amd64-sigread "ended with 4"]
+  ["the signal not blocked in its own handler" {:mutant :signal-nodefer-gone} mach-amd64-sigdefer "ended with 3"]
+  ["the signal blocked in its handler under SA_NODEFER" {:mutant :signal-nodefer-ignored} mach-amd64-sigdefer "ended with 6"]
+  ["the context's uc_sigmask not read back" {:mutant :signal-mask-unread} mach-amd64-sigmask "ended with 4"]
+  ["the old action's mask at the other struct's offset" {:mutant :signal-oldact} mach-amd64-sigreplace "ended with 5"]
+  ["two signals of one call's end each set up alone, on the mask before them" {:mutant :signal-frames-alone} mach-amd64-sigtwo "ended with 5"]
+  ["a signal crt delivers after a handler's return set up in that handler's batch" {:mutant :signal-later-joins} mach-amd64-sigheld "ended with 4"]]}

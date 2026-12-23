@@ -6,14 +6,19 @@
 # compiler refuses runs on the evaluator (given to the driver as the evaluator's driver is given every unit), counted by name.
 #   managed-wasm run [--only LIST]     LIST's scripts (default test/core/kernel/managed-wasm.txt: lines under the testsuite, or
 #                                      test/... and .tmp/... of the checkout) run by the compiled driver and by the evaluator's
-#                                      (waicore): each row's verdict the same, else status 1; MANAGEDC_MUTANT=NAME a fault
+#                                      (waicore): each row's verdict the same, else status 1; MANAGEDC_MUTANT=NAME a fault;
+#                                      MANAGED_WASM_RUN=NAME its directory .tmp/core-mcwasm/NAME (default run)
 #   managed-wasm sample                run, then the controls: the mutant wasm-k32 (an i32 constant one more) over
-#                                      wasm-run-sample.wast, wasm-any-tag and wasm-ref-bare over managed-wasm-exc.wast and
-#                                      wasm-direct-base over managed-wasm-call.wast, wasm-load-sign over managed-wasm-own.wast,
-#                                      wasm-func-arity over managed-wasm-exc-func.wast, wasm-catch-order over managed-wasm-exc.wast,
+#                                      wasm-run-sample.wast and over wasm-diff-kept.wast (wasm-diff's kept seed), wasm-any-tag
+#                                      and wasm-ref-bare over managed-wasm-exc.wast and wasm-direct-base over
+#                                      managed-wasm-call.wast, wasm-load-sign over managed-wasm-own.wast, wasm-func-arity over
+#                                      managed-wasm-exc-func.wast, wasm-catch-order over managed-wasm-exc.wast, wasm-v128 over
+#                                      managed-wasm-v128.wast, wasm-order-call and wasm-order-sel over managed-wasm-order.wast,
 #                                      and wai's own wai-direct-ge and wai-direct-leak (wai.Machine.Direct's depth, the build's
 #                                      printed twin.go changed) over managed-wasm-call.wast must each give other verdicts (the
-#                                      compiled units are what runs, their handlers, their direct calls, their own code)
+#                                      compiled units are what runs, their handlers, their direct calls, their own code, their
+#                                      operands' order); managed-wasm-refused.wast, every unit refused, gives every row (the
+#                                      driver all the same)
 #   managed-wasm census [--only LIST]  each unit of LIST's scripts: compiled, or refused by name (nothing built)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -45,7 +50,10 @@ mw_scripts() {
 mw_build() {
   local w=$1 mod=$1/mod names
   "$root/bin/lib/core/wasm-build" --ensure >&2 || mw_die "the evaluator's driver not built"
-  "$root/bin/build-go" --print-only --module arbace --layout lines --work "$w/print" "$w/src" > "$w/print.log" 2>&1 || mw_die "the Go forms do not print" "$w/print.log"
+  names=$(awk -F'\t' '$3 == "ok" { print $1 }' "$w"/src/*.unit 2>/dev/null || true)
+  # every unit refused (wasm-diff-1223: a list of simd modules): no Go forms to print, the driver built with the evaluator alone
+  [ -z "$names" ] || "$root/bin/build-go" --print-only --module arbace --layout lines --work "$w/print" "$w/src" > "$w/print.log" 2>&1 \
+    || mw_die "the Go forms do not print" "$w/print.log"
   rm -rf "$mod"; cp -R "$root/.tmp/core-wasm/mod" "$mod"
   # wai's own mutants (wai-*: a fault of wai.Machine.Direct, not the compiler's): the printed twin.go of the build's copy changed
   case ${mw_go_mut:-} in
@@ -56,7 +64,6 @@ mw_build() {
   esac
   [ -z "${mw_go_mut:-}" ] || ! cmp -s "$mod/wai/twin.go" "$root/.tmp/core-wasm/mod/wai/twin.go" || mw_die "the mutant $mw_go_mut changes nothing"
   mkdir -p "$mod/mcwasm"; [ -d "$w/print/mod/mcwasm" ] && cp -r "$w/print/mod/mcwasm/." "$mod/mcwasm/"
-  names=$(awk -F'\t' '$3 == "ok" { print $1 }' "$w"/src/*.unit 2>/dev/null || true)
   { printf 'package main\n\n// the compiled units (bin/lib/core/managed-wasm)\nimport (\n'
     for n in $names; do printf '\t_ "arbace/mcwasm/%s"\n' "$n"; done
     printf ')\n'; } > "$mod/waidriver/zz_mcwasm.go"
@@ -69,9 +76,9 @@ mw_build() {
 
 
 # mw_run W ONLY [MUTANT]: ONLY's scripts in .tmp/core-mcwasm/W, compiled (MUTANT the compiler's fault) and run by both drivers;
-# the number of rows of the compiled driver's not the evaluator's in W/bad
+# the number of rows of the compiled driver's not the evaluator's, and of the evaluator's it does not give, in W/bad
 mw_run() {
-  local w=$out/$1 only=$2 mut=${3:-} c e n ok ref bad emut=${3:-}
+  local w=$out/$1 only=$2 mut=${3:-} c e n ok ref bad miss emut=${3:-}
   case $mut in wai-*) emut= mw_go_mut=$mut ;; *) mw_go_mut= ;; esac
   rm -rf "$w"; mkdir -p "$w/src"
   mw_scripts "$only" "$w" || exit 1
@@ -88,11 +95,14 @@ mw_run() {
   wasm_twin "$c" "$w/waimc"
   wasm_twin "$e" "$root/.tmp/core-wasm/waicore"
   n=$(grep -c . "$e/rows.core" || true); bad=$(diff <(sort "$e/rows.core") <(sort "$c/rows.core") | grep -c '^>' || true)
+  # the evaluator's rows the compiled driver does not give (a row of each command, whichever its verdict) count as other verdicts
+  miss=$(comm -23 <(sed 's/^\["\([^"]*\)".*/\1/' "$e/rows.core" | sort -u) <(sed 's/^\["\([^"]*\)".*/\1/' "$c/rows.core" | sort -u) | wc -l)
+  bad=$((bad + miss))
   ok=$(cat "$w"/src/*.unit | awk -F'\t' '$3 == "ok"' | wc -l); ref=$(cat "$w"/src/*.unit | awk -F'\t' '$3 != "ok"' | wc -l)
   cat "$w"/src/*.unit | awk -F'\t' '$3 != "ok" { print "   refused " $1 ": " $3 }' | head -20
   [ -n "$mut" ] || diff <(sort "$e/rows.core") <(sort "$c/rows.core") | grep '^[<>]' | head -10 || true
   echo "managed-wasm${mut:+ (mutant $mut)}: $(wc -l < "$w/scripts.list") scripts, $ok units compiled, $ref refused (run on the evaluator);" \
-    "$n rows, $bad of the compiled driver's not the evaluator's"
+    "$n rows, $bad of the compiled driver's not the evaluator's ($miss of them the evaluator's it does not give)"
   [ "$n" -gt 0 ] || mw_die "no rows"
   echo "$bad" > "$w/bad"
 }
@@ -112,7 +122,7 @@ mkdir -p "$out"; exec 7> "$out/lock"; flock 7
 case ${1:-} in
   run) only=$root/test/core/kernel/managed-wasm.txt
        [ "${2:-}" = --only ] && only=$(mw_only "$3")
-       mw_run run "$only" "${MANAGEDC_MUTANT:-}"; [ "$(cat "$out/run/bad")" = 0 ] ;;
+       r=${MANAGED_WASM_RUN:-run}; mw_run "$r" "$only" "${MANAGEDC_MUTANT:-}"; [ "$(cat "$out/$r/bad")" = 0 ] ;;
   sample)
     mw_run run "$root/test/core/kernel/managed-wasm.txt"; rc=0
     [ "$(cat "$out/run/bad")" = 0 ] || { echo "   FAIL the compiled driver's verdicts not the evaluator's"; rc=1; }
@@ -133,7 +143,21 @@ wasm-func-arity managed-wasm-exc-func.wast a catch to the function's label gives
 wai-direct-ge managed-wasm-call.wast a direct call exhausts the depth one call early
 wai-direct-leak managed-wasm-call.wast a direct call does not give its depth back
 wasm-catch-order managed-wasm-exc.wast a try_table's catches tested last to first
+wasm-v128 managed-wasm-v128.wast a v128 constant's two words swapped
+wasm-order-call managed-wasm-order.wast a call's callee looked up before its arguments
+wasm-order-sel managed-wasm-order.wast a select's condition tested before its values
+wasm-k32 wasm-diff-kept.wast wasm-diff's kept seed: its checksum's step and bound moved
 CONTROLS
+    # a list whose every unit is refused (wasm-diff-1223's fault 1): the driver built with the evaluator alone, every row given;
+    # a unit compiled there leaves the control nothing to hold (managed-wasm-refused.wast's try_table, compiled since
+    # wasm-managed-exc-1223)
+    echo test/core/kernel/managed-wasm-refused.wast > "$out/refused.txt"
+    mw_run refused "$out/refused.txt"
+    n=$(cat "$out"/refused/src/*.unit | awk -F'\t' '$3 == "ok"' | wc -l)
+    if [ "$n" != 0 ]; then echo "   FAIL every unit refused: $n of managed-wasm-refused.wast's units compiled"; rc=1
+    elif [ "$(cat "$out/refused/bad")" = 0 ]; then echo "   ok   every unit refused: the driver built with the evaluator alone, every row the evaluator's"
+    else echo "   FAIL every unit refused: $(cat "$out/refused/bad") rows not the evaluator's"; rc=1; fi
+    rm -rf "$out/refused"
     [ $rc = 0 ] && echo "managed-wasm sample: passed" || echo "managed-wasm sample: FAILED"
     exit $rc ;;
   census) shift; mw_census "$@" ;;
