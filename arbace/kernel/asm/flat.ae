@@ -585,13 +585,18 @@
                       ;; have no defined value here is a target the call traps at by name (`function`, :targets); the others go on, and
                       ;; those bits are asked of none. Bits that hang on the caller's cells stay the union's (they may be defined there)
                       per? (and (= f :any) (not (str/starts-with? words "may run")) (not= *mutant* :any-union))
-                      own? (fn [c] (contains? (get u c) :own))
+                      ;; the caller's own bits, as they came or kept under a condition ([SITE :own]): either may have no value at the call
+                      own-bit? (fn [o] (= :own (if (= *mutant* :kept-own-union) o (base-of o))))
+                      own? (fn [c] (some own-bit? (keys (get u c))))
                       targets (when per? (into (sorted-map) (for [g taken :let [r (:read (get us g)) cs (sort (filter #(and (own? %) (r %)) (keys u)))] :when (seq cs)] [g cs])))
                       st (if (seq targets) (update st :targets assoc a targets) st)
-                      u (if (seq targets) (into {} (keep (fn [[c v]] (let [v (dissoc v :own)] (when (seq v) [c v])))) u) u)
-                      {:keys [read asks]} (get us f) bad (filter read (keys u))
-                      st (reduce #(charge %1 (get u %2) (fn [] (refuse :undefined (:insn x) " at " (hex a) " " words " a function that reads " (str/join ", " (sort bad)) ", which may have no defined value there"))) st bad)]
-                  (reduce (fn [st [c ss]] (reduce (fn [st o] (reduce #(charge %1 {[%2 (base-of o)] -1} nil) st ss)) st (keys (get u c)))) st (if (= *mutant* :callee-unasked) {} asks))))
+                      ;; what the union's :read is charged with: the caller's cells less those bits; its :asks, kept sites of the callees' own that trap only
+                      ;; when that callee runs, with every bit as it came (a51b's F1)
+                      u-read (if (seq targets) (into {} (keep (fn [[c v]] (let [v (into {} (remove (comp own-bit? key)) v)] (when (seq v) [c v])))) u) u)
+                      u-asks (if (= *mutant* :asks-stripped) u-read u)
+                      {:keys [read asks]} (get us f) bad (filter read (keys u-read))
+                      st (reduce #(charge %1 (get u-read %2) (fn [] (refuse :undefined (:insn x) " at " (hex a) " " words " a function that reads " (str/join ", " (sort bad)) ", which may have no defined value there"))) st bad)]
+                  (reduce (fn [st [c ss]] (reduce (fn [st o] (reduce #(charge %1 {[%2 (base-of o)] -1} nil) st ss)) st (keys (get u-asks c)))) st (if (= *mutant* :callee-unasked) {} asks))))
         met (if (= *mutant* :bits-met) (fn [a b] (into {} (for [[c v] a :let [w (get b c)] :when w] [c (into {} (for [[o m] v :let [m (bit-and (long m) (long (get w o 0)))] :when (not (zero? m))] [o m]))])))
                 (fn [a b] (merge-with union a b)))]
     (loop [in {entry (if refuse? flags (into flags (for [c tracked] [c {c -1}])))} todo [entry] out {} st {:read #{} :asks {} :sites #{}}]
