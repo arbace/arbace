@@ -1554,3 +1554,14 @@ crt (go/arbace/crt, doc/c/SPEC.md §12.1) is the system under every C program we
 - Named, not cured: a handler for another thread's signal runs on the sender's thread, sigsuspend and its kind answer ENOSYS, a signal does not end another thread's wait.
 
 Three non-author rounds; 14 mutants, each failing a row but one that no program through musl can show (named in the text). At the merge on amd64 its 18 rows pass on the evaluator and compiled. Owed: the Rust test segfault-no-out-of-stack, which needs the lowered std made at this head, and C's corpora whole.
+
+## 2026-12-23 05:04 UTC: how idiomatic the printed Rust is, counted and held (k2-idiom-1222)
+
+K2-Q10's part at check time (doc/core/SPEC.md §15.6): every Rust program c2r prints for the sample is read back and counted: functions by rung (safe, few unsafe operations, a transliteration), unsafe operations and blocks, raw pointers among parameters and locals, casts, labels, states of a dispatch, and six lints for shapes c2r must not print. The gate's step core-kernel-c2r-idiom (269 s, no host toolchain) holds each program's counts to a record: a rise of a ruled count fails by name, any other change asks for a new record.
+
+- **Today's numbers,** 183 programs, 1,422 functions of which 712 are helpers c2r adds: 5,141 of the 37,099 operations need unsafe; 84 blocks are unused `unsafe` by the lint; 286 of 2,006 parameters are raw pointers. They are the baseline the reference rungs are to move.
+- Unsafe operations are counted by rustc's own rule: where the two differed (a raw pointer's place as an operand), rustc 1.99.1's answer is the fixture.
+- Four non-author reads. What they found were ways for the check to pass without judging: a list of ruled keys nothing pinned, a program recorded as an error that could then fail otherwise unseen, options that took each other's values. All are controls now, 50 mutants.
+- At the merge the record was made again, since c2r-left-1222 changed the printed text: five programs count less, eleven are new, and two count more because their fixtures have one more function each.
+
+The next landings on c2r (the references, the tools' findings) each bring their own new record.
