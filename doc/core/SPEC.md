@@ -25857,6 +25857,69 @@ code in places, and every baseline of the tree moves. *Recommended: (a)* while t
 - `arbace.cpp.sema`, 22,800 lines, judged: it did not finish in 10 minutes. The other namespaces of arbace.repr.cpp, repr.llvm, repr.c, cpp, c
   and box (§33.12) were judged before the judge read primitive types: again, by night.
 
+### 33.15 Random programs over every road of Clojure (clj-diff-1223)
+
+`bin/core-kernel clojure-diff` runs Clojure programs, each deterministic by construction, over every road Arbace has for Clojure on the tools'
+host, and holds the answers to each other and to the frozen JVM Arbace's (test/core/clojure/cdiff/, bin/lib/core/clojure-diff).
+
+**The roads.** *eval*: the executable's own evaluator. *core*: the unit arbace.kernel.clojure lowers, printed, judged, read back, run by
+arbace.kernel.corejrt. *c2j*: the Java forms arbace.c2j writes, linked. *emit*: the same with every unit's code the core's emitter's (§33.9), so
+the two differ in the emitter alone. *jvm*, the reference: the frozen jar on Java 26, by hand only; its answers for the kept programs are records.
+**c2j's and emit's forms are run by the interpreter of the Java forms (arbace.classes.interp), not through j2g and Go**: a side of j2g is 6 to 9
+minutes and 7.5 GiB and Go's build up to 11.4 GiB (§33.12), beyond a check of seconds. So j2g and Go are not under test here. The interpreter on
+stage 0 has no slots for `Compiler$AOTR<n>`: a variadic fn's object is made by the harness (`cdiff.roads/rest-made`), its body the compiled one.
+
+**The programs** (`cdiff.gen`, in Arbace: a program is data). A seed gives a namespace of 3 to 8 families (fns, variadics, multimethods, types and
+protocols, large cases, numbers in pairs, large constants, defs, a form the compiler refuses) and 11 to 108 observations, each a line: the
+value, or the exception's class, message and cause; what was printed; what was traced, in order. Never a hash's order, an identity, a time or a
+name made at run time (`cdiff.rt/canon`). 257 features are counted as they are made (`counts.edn`); over seeds 1 to 700 the rarest are
+`*unchecked-math*` (48 programs), a case unchecked (11) and a sparse case of many keys (33), the commonest let (4,522) and if (3,752).
+
+**The judge** (`cdiff.judge`): a line the same or a fault. A road that threw is a fault, a program with no row is one, and so is a road that judged
+no program; *refused* is only what a road refuses by a name of its own (c2j's `aot: ` errors, the lowering's and the emitter's classes; a unit the
+emitter leaves to c2j is a refusal of the program, whose answer would be c2j's), counted by class; *unloaded*, a program the evaluator does not
+load, is counted and no road is said to have judged it. A known difference (known.edn) has a name, is counted, and is no "equal". Its own mutants:
+one row made a crash, every row of a road made a refusal, one row missing; each must fail on each road. The first harness wrote every error of
+c2j's run as a refusal, and hid the emitter's throw below.
+
+**A failing program is made small** by `--shrink A,B DIR NAME`: forms deleted, or replaced by a part of themselves or a constant, while the two
+roads still differ in the same way (seed 666: 9,329 bytes to 223 in 376 tries, about a minute).
+
+**The kept programs**: 39, by the JVM's 39 recorded rows (`--record`), 7 of them written by hand from what was found, 32 of the generator's small
+ones; then the judge's twelve controls and eight mutants of the roads (`cdiff.mutants`), five of them the cured faults put back, each held to
+the difference it must make. Two processes, 2 min 36 s with the host loaded (41 s and 75 s of them the programs), about 2.2 GiB each.
+
+**What was found and cured**, each with the fixture that differed before:
+
+1. *A reify in a case's default* (k1; core). The lowering copies the default, so one reify is several `obj.object` of one class name; each was a class
+   of its own and a call through the form's own class cast to the first: `class X cannot be cast to class X`. The copies are one class now, an
+   object holding its copy's methods beside its frame (corejrt; this replaces §24.28's "each copy a class of its own").
+2. *A Character given for a number's parameter* (h3, h4; core, c2j and emit). HostExpr.emitUnboxArg casts to Number before RT's cast, whose
+   `longCast` takes a Character for `(long c)`: a fn's ^long parameter, a record's field, `Long/toString` took `\a` for 97 where the JVM throws
+   ClassCastException. The cast is made now, in c2j (`number-cast`), the lowering (`obj.cast`) and the emitter. §24.28 recorded it as out of scope.
+3. *A ^long or ^double parameter under `*unchecked-math*`* (h2; core, c2j and emit): converted by the checked cast; the JVM truncates.
+4. *A bigint beyond a long as a constant beside a case* (k3; emit): `const-int` took any integer constant to a long and the emitter threw.
+
+c2j's emitted text over ten namespaces (arbace.math, string, set, walk, zip, instant, java.io, cr9.sample, records, unchecked) changes by 121 casts
+to Number and 7 `uncheckedLongCast` for `longCast`, nothing else: 1,620,421 bytes before, 1,624,896 after.
+
+**What differs still**, by name in known.edn:
+
+- `recur-accepted` (eval): a recur of a value that does not match a boolean, char, byte or short loop local is refused by the JVM's compiler and, by
+  name, by c2j, the core and the emitter; the evaluator runs it (`arbace.lang.Compiler`'s compileRecur has no check).
+- `eval-parameter-checked`, `eval-char-as-number` (eval): 2 and 3 above in the evaluator (`typedArgs` and the parameters' conversions). A cure there
+  cannot be shown without a stage 0 of it, so none is made here.
+- `prims-over-4` (every road): a fn of more than four parameters with a primitive one, which Clojure refuses and Arbace takes (no unboxed entry:
+  test/c2j/prim_fns.ae's f5).
+- `jvm-try-branch`: a fault of Clojure's own compiler (a TryExpr cast to MaybePrimitiveExpr), which the evaluator does not have.
+
+**DECISION CLJE-19 (not ruled): under which `*unchecked-math*` a linked call converts an argument.** (a) *Built*: the callee's unit's, as the call
+through the fn's own invoke does, so that a link never changes an answer. (b) The caller's, as the JVM's invokePrim site does; the generic call would
+have to convert too. They differ only when the two units' settings do and the argument is out of range.
+
+**DECISION CLJE-20 (not ruled): the kept programs' place in the gate.** (a) *Proposed*: a step of its own, `core-clojure-diff`, because the core road reads
+the core's tables (`:core-tables`), which core-clojure-emit does not declare. (b) At the end of core-clojure-emit, its inputs extended.
+
 ## 34. The passes over the flat dialect
 
 One representation is worth having when one transformation serves every crop. §7 gave the operations declared effects "so that a
