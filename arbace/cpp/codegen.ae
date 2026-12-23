@@ -240,8 +240,8 @@
   [ap ^long k]
   (val! (list 'getelementptr :inbounds :nuw (va-tag!) ['ptr ap] ['i32 0] ['i32 k])))
 
-(defn- slot! [ty]
-  (let [[s a] (abi/size-align ty)]
+(defn- slot! [ty & [al]]
+  (let [[s a] (abi/size-align ty) a (max (long a) (long (or al 1)))]
     (cond
       ;; a va_list local: clang's alloca [1 x %struct.__va_list_tag], align 16 (the lowering's :va-lists)
       (va-list-type? ty) (alloca! (list 'array 1 (va-tag!)) 16)
@@ -1063,7 +1063,7 @@
     (add-top! (list 'llvm/global (gsym nm) (cond (abi/ref? (abi/unq (:ty v))) 'ptr
                                                  (abi/scalar? (abi/unq (:ty v))) (abi/llvm-type (:ty v))
                                                  :else (list 'array (abi/size-of (:ty v)) 'i8))
-                    :linkage :external :align (abi/align-of (:ty v))))))
+                    :linkage :external :align (abi/var-align v)))))
 
 (defn- var-addr [id]
   (or (get-in @*f* [:addr id])
@@ -2296,7 +2296,7 @@
   (let [v (sema/var* (:var s))
         t (:ty v)
         nrvo (= (:var s) (:nrvo @*f*))
-        addr (if nrvo (:sret @*f*) (slot! (if (abi/ref? t) (abi/ptr abi/void) t)))
+        addr (if nrvo (:sret @*f*) (slot! (if (abi/ref? t) (abi/ptr abi/void) t) (abi/var-align v)))
         bt (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t))
         dtor? (and (abi/class? bt) (nontrivial-dtor? (:id bt)))
         ;; queue 392: the named return value of a class with a non-trivial destructor is destroyed when its scope is left
@@ -2326,7 +2326,7 @@
         f (sema/fnd (:fn-of v))
         nm (abi/mangle-local-static f (:name v) (long (:disc v)))
         t (:ty v)
-        [s a] (abi/size-align t)
+        [s _] (abi/size-align t) a (abi/var-align v)
         init (:sinit v)
         cinit (when (#{:none :zero} (:i init)) (if (abi/scalar? (abi/unq t)) (zero-mem t) 'zeroinitializer))
         cexpr (when (and (= :expr (:i init)) (abi/scalar? (abi/unq t))) (let [e (:e init)] (when (#{:int :float :null} (:op e)) (emit-rv e))))
@@ -3685,7 +3685,7 @@
       (let [v (sema/var* id)]
        (binding [*mangle-pos* (if (and (not (:linkonce v)) (not (:internal v))) (long (or (:pos v) Long/MAX_VALUE)) Long/MAX_VALUE)]
         (when (and (:defined v) (not (:extern v)))
-          (let [t (:ty v) [s a] (abi/size-align t)
+          (let [t (:ty v) [s _] (abi/size-align t) a (abi/var-align v)
                 nm (abi/mangle-var v)
                 init (:ginit v)
                 leaves (when-not (abi/ref? t) (const-leaves t init 0))
@@ -3973,7 +3973,7 @@
           ;; "unwind.h" emitted nothing)
           _ (when-let [e (first (:pp-errors u))] (fail :pp "the preprocessor: " (str/replace (str (or (:message e) e)) #"\s+" " ")))
           src (llvm/latin1 path)
-          prog (binding [sema/*decltypes* (:decltypes u)] (sema/analyze-program (:nodes u) (:root u) src))]
+          prog (binding [sema/*decltypes* (:decltypes u) sema/*packs* (update-vals (:packs u) sema/pack-states)] (sema/analyze-program (:nodes u) (:root u) src))]
       (gen-module prog (.getName (java.io.File. path)))))))
 
 (defn- write-drops

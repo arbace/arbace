@@ -2453,6 +2453,90 @@
         (merge (abi/b n) (select-keys t [:c :v]))))
     t))
 
+(declare typedef-align)
+(defn- attr-align
+  "The alignment the attribute nodes of declaration `n` give: the strictest of its alignas ([dcl.align]: a type's or a constant's) and
+  GNU's aligned (without an argument the target's largest alignment, 16 on x86-64, as GCC documents it and clang's TargetInfo's
+  getDefaultAlignForAttributeAligned), or nil. A pack expansion's is not taken."
+  [scope n]
+  (when-let [as (seq (concat (keep :_arg (remove #(re-find #"\.\.\.\s*$" (str (:_arg %))) (filter #(= "AlignedAttr" (:kind %)) (:inner n))))
+                             (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"aligned" "__aligned__"} (:_gnu a)))]
+                               (let [x (some-> (:_arg a) str/trim)] (if (seq x) x "16")))))]
+    (apply max (for [a as]
+                 (long (or (parse-long (str/trim a))
+                           (try (let [t (resolve-type scope a)] (max (abi/align-of t) (long (or (typedef-align scope a) 1)))) (catch arbace.lang.ExceptionInfo _ nil))
+                           ((:const-bound @hooks) scope a)))))))
+
+(defn- typedef-align
+  "The alignment a typedef's own aligned attribute gives the type written `qt` (GNU's: the type has none, the name does), or nil."
+  [scope qt]
+  (let [s (str/trim (str/replace (str qt) #"\b(const|volatile|mutable)\b" ""))]
+    (when (re-matches #"(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*" s)
+      (let [ps (vec (remove str/blank? (str/split s #"::")))]
+        (some :talign (try (if (= 1 (count ps)) (lookup scope (first ps)) (lookup-qualified scope ps)) (catch arbace.lang.ExceptionInfo _ nil)))))))
+
+(defn- var-attr-align "The alignment variable declaration `n` gives its object: its own, its typedef's, or nil." [scope n]
+  (let [a (attr-align scope n) t (typedef-align scope (get-in n [:type :qualType]))] (if (and a t) (max (long a) (long t)) (or a t))))
+
+(defn- gnu-packed? [n] (boolean (some #(and (= "NativeAttr" (:kind %)) (#{"packed" "__packed__"} (:_gnu %))) (:inner n))))
+
+(def ^:dynamic *layout-doubt* "An atom a static_assert's check binds: the first type whose size or alignment it asks and whose layout is not surely known." nil)
+
+(defn- sure-layout?
+  "Whether the checker knows the size and alignment of `t` as GCC does: scalars, pointers, enumerations complete, arrays of known bound,
+  and complete classes none of whose members was left out and whose members and bases are such; not a header's class, whose dropped
+  declarations are not all marked, nor a closure's."
+  [t]
+  (let [t (abi/unq t)]
+    (case (:k t)
+      :b (some? (try (abi/size-align t) (catch arbace.lang.ExceptionInfo _ nil)))
+      (:ptr :mptr :vec) true
+      :complex (sure-layout? (:of t))
+      :enum (let [e (abi/enm (:id t))] (boolean (and e (not (:defining e)))))
+      :arr (and (integer? (:n t)) (not (:vla t)) (sure-layout? (:of t)))
+      :class (let [c (abi/cls (:id t))]
+               (boolean (and c (:complete c) (not (:defining c)) (not (:cx-dropped-field c)) (not (:lambda c)) (not (:header c)) (not (:cx-erroneous c))
+                             (every? #(and (not (:cx-vla %)) (map? (:ty %)) (or (abi/ref? (abi/unq (:ty %))) (sure-layout? (:ty %)))) (:fields c))
+                             (every? #(and (:cls %) (sure-layout? {:k :class :id (:cls %)})) (:bases c)))))
+      false)))
+
+(def ^:dynamic *packs*
+  "The unit's #pragma pack directives, {FILE [[OFFSET ALIGNMENT-or-nil] ...]} in order (pack-states'), the main file's under nil."
+  nil)
+
+(defn pack-states
+  "`#pragma pack`'s state after each directive of a file, [[OFFSET ALIGNMENT-or-nil] ...], from [[OFFSET TEXT] ...] (the GCC manual's
+  \"Structure-Layout Pragmas\": pack(n), pack(), pack(push), pack(push, n), pack(pop))."
+  [ds]
+  (first (reduce (fn [[out cur st] [off text]]
+                   (if-let [[_ a] (re-find #"^\s*#?\s*(?:pragma)?\s*pack\s*\(([^)]*)\)" (str text))]
+                     (let [xs (vec (remove str/blank? (map str/trim (str/split a #",")))) n (some parse-long xs)
+                           n (when (and n (pos? (long n))) n)
+                           [cur st] (cond (= "push" (first xs)) [(or n cur) (conj st cur)]
+                                          (= "pop" (first xs)) (if (seq st) [(or n (peek st)) (pop st)] [(or n cur) st])
+                                          :else [n st])]
+                       [(conj out [off cur]) cur st])
+                     [out cur st]))
+                 [[] nil ()] ds)))
+
+(defn- pack-at "The #pragma pack alignment in force at the end of class node `n`, or nil." [n]
+  (when (seq *packs*)
+    (let [e (get-in n [:range :end]) f (or (:file e) (get-in n [:range :begin :file])) off (:offset e)]
+      (when off (second (last (take-while #(< (long (first %)) (long off)) (or (get *packs* f) (when-not (header-node? n) (get *packs* nil))))))))))
+
+(defn- member-align
+  "Member `k`'s facts for abi's layout ({} when it has none): :align its own, :talign its typedef's, :packed, :pack #pragma pack's
+  (`cp` and `pk` the class's); :strict in the code generator, whose loads and stores take a type's alignment, so that a member less
+  aligned than its type is refused where the class's layout is asked."
+  [scope k cp pk]
+  (let [al (attr-align scope k) ta (typedef-align scope (get-in k [:type :qualType])) pa (or cp (gnu-packed? k))]
+    (cond-> {}
+      al (assoc :align al)
+      ta (assoc :talign ta)
+      pa (assoc :packed true)
+      pk (assoc :pack pk)
+      (and (or pa pk) (not (checking?))) (assoc :strict true))))
+
 (defn- init-kid
   "A variable declaration's initializer node: its first child that is not an attribute (__attribute__((init_priority(N)))
   comes first in the tree; G5)."
@@ -4228,6 +4312,8 @@
         (when-let [pv (when (and old (= st :global) (not (:cls home))) (var* old))]
           (when (and (:extern pv) (not (:internal pv)) (not (:internal-l pv)))
             (swap! *vars* update id assoc :linkage (:linkage pv) :internal false :internal-l false)))
+        ;; (fault-classes-1223: its alignment, or its earlier declaration's)
+        (when-let [a (or (var-attr-align home n) (when old (:align (var* old))))] (swap! *vars* update id assoc :align a))
         (enter! home (:name n) {:e :var :id id :pos (:pos v)})
         (when (:cls home) (abi/update-cls! (:cls home) update :statics (fnil conj []) id))
         (swap! *order* conj [:var id])
@@ -4327,6 +4413,8 @@
     ;; (cpp-s4: an enumerator's initializer sees the earlier enumerators, of the underlying type before the closing brace,
     ;; [dcl.enum]/5 and [basic.scope.enum]: a scoped enumeration's too, <charconv>'s `general = fixed | scientific`)
     (let [neg (atom false)
+          fixed? (boolean (or scoped (get-in n [:fixedUnderlyingType :qualType])))
+          ety (atom under)
           ;; (cpp-read, 2026-11-24: the enumerators' values for [dcl.enum]/7 below)
           vals (atom [])]
       (loop [[c & more] (filter #(= "EnumConstantDecl" (:kind %)) (kids n)) v 0 bs (new-scope :enum scope :path (:path scope))]
@@ -4473,7 +4561,14 @@
             ;; `enum E { e, e };`, DRs/dr2530.C; g++'s "redefinition of", at the second)
             (when (and (checking?) (seq (.get ^java.util.HashMap (:names es) (ucn-name (:name c)))))
               (*on-refusal* (ex-info (str "codegen: redefinition of enumerator '" (:name c) "'") {:codegen/refused :redecl}) c))
-            (enter! bs (:name c) (assoc e :ty under))
+            ;; ([dcl.enum]/5: before the closing brace an enumerator has its initializer's type, the next one's too: `a = 0x100000000,
+            ;; b = a + 1`; fault-classes-1223)
+            (when (and x (not fixed?))
+              (reset! ety (or (let [t (or xt (try (some-> (binding [*unevaluated* true] (analyze {:scope bs} x)) :ty abi/non-ref abi/unq)
+                                                 (catch arbace.lang.ExceptionInfo _ nil)))]
+                                (when (and (map? t) (abi/integral? t)) t))
+                              under)))
+            (enter! bs (:name c) (assoc e :ty @ety))
             (enter! es (:name c) e)
             (when-not scoped (enter! scope (:name c) (cond-> e (#{:private :protected} eacc) (assoc :cx-access eacc :cx-cls (:cls scope)))))
             ;; (round 54: the next enumerator's implicit value past the last one; LONG_MAX's successor, underlying_type7.C's
@@ -4506,6 +4601,17 @@
       ;; `_Align _M_align : 2` held _Align_right, 2, read back as -2, and "{:>6}" padded on the left's other side)
       (when (and (not scoped) (not (get-in n [:fixedUnderlyingType :qualType])) (not @neg))
         (swap! abi/*enums* assoc-in [id :nonneg] true))
+      ;; (fault-classes-1223: [dcl.enum]/7, the underlying type is not larger than int only when int or unsigned int holds every
+      ;; enumerator's value: `enum E { a = 0x100000000 }` had been an int, a's value lost; GCC's choice, the first of int, unsigned int,
+      ;; long and unsigned long that does, and of the narrower ones too under GNU's packed)
+      (when (and (not fixed?) (:_body n))
+        (let [xs (map #(cond (true? %) 1N (false? %) 0N :else (bigint %)) (filter #(or (integer? %) (boolean? %)) @vals))
+              lo (apply min 0N xs) hi (apply max 0N xs)
+              fits (fn [t] (let [b (* 8 (abi/size-of t)) p (fn [k] (bigint (.shiftLeft java.math.BigInteger/ONE (int k))))]
+                             (if (abi/signed? t) (and (>= lo (- (p (dec b)))) (< hi (p (dec b)))) (and (>= lo 0) (< hi (p b))))))
+              ts (map abi/b (concat (when (gnu-packed? n) (if (neg? lo) [:schar :short] [:uchar :ushort])) [:int :uint :long :ulong]))]
+          (when-let [t (first (filter fits ts))]
+            (when (not= t abi/int*) (swap! abi/*enums* assoc-in [id :under] t)))))
       ;; (cpp-read, 2026-11-24, the checker: [dcl.enum]/7, an enumeration without a fixed underlying type whose enumerators' values
       ;; no standard integer type represents -- a negative one beside one above long long's maximum, or one past unsigned long
       ;; long's -- is ill-formed (D342-4 (a): the standard's rule, no extended integer type): GCC's "no integral type can represent all
@@ -4812,15 +4918,9 @@
                                            (distinct (re-seq #"[A-Za-z_]\w*" x))))]
                 :when (> (count lens) 1)]
           (*on-refusal* (ex-info "codegen: mismatched argument pack lengths while expanding an alignment-specifier" {:codegen/refused :pack :cx/node n}) n)))
-      (when-let [as (seq (concat (keep :_arg (remove #(re-find #"\.\.\.\s*$" (str (:_arg %))) (filter #(= "AlignedAttr" (:kind %)) (:inner n))))
-                                 (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"aligned" "__aligned__"} (:_gnu a)))]
-                                   (let [x (some-> (:_arg a) str/trim)] (if (seq x) x "16")))))]
-        (abi/update-cls! id assoc :align-attr
-                         (apply max (for [a as]
-                                      (long (or (parse-long (str/trim a))
-                                                (try (abi/align-of (resolve-type scope a)) (catch arbace.lang.ExceptionInfo _ nil))
-                                                ((:const-bound @hooks) scope a)))))))
-      (let [access (atom (if (= "class" (:tagUsed n)) :private :public))]
+      (when-let [a (attr-align scope n)] (abi/update-cls! id assoc :align-attr a))
+      (let [cls-packed (gnu-packed? n) cls-pack (pack-at n)
+            access (atom (if (= "class" (:tagUsed n)) :private :public))]
         ;; (cpp-s5: the unnamed class an anonymous member's type names is this body's last one: a class the members'
         ;; declarations instantiate meanwhile declares its own unnamed ones, which took its place; <format>'s
         ;; _Arg_value's union, after basic_format_args' had been declared in between)
@@ -5028,6 +5128,7 @@
                                                                      (checking?) (assoc :node k)
                                                                      ;; (queue 570-1 (a): kept with GNU's VLA type, abi's layout's no bytes)
                                                                      (and (checking?) (cx-vm? ft)) (assoc :cx-vla true)
+                                                                     true (merge (member-align cs k cls-packed cls-pack))
                                                                      ;; [[no_unique_address]] on a member of class type: potentially
                                                                      ;; overlapping ([intro.object]/8, Itanium §1.1; cpp-gatefix)
                                                                      (and (not bits) (abi/class? (abi/unq ft))
@@ -5551,7 +5652,11 @@
                 ;; non-returning function (the GCC 15.2 manual's "Attribute Syntax"; template.ae's *noret-param*))
                 (and (checking?) (= "TypedefDecl" (:kind n))
                      (some #(and (= "NativeAttr" (:kind %)) (#{"noreturn" "__noreturn__"} (:_gnu %))) (:inner n)))
-                (assoc :gnu-noreturn true))))
+                (assoc :gnu-noreturn true)
+                ;; (fault-classes-1223: the alignment GNU's aligned gives the name, a member's or variable's declared with it;
+                ;; a typedef of the name has it too)
+                (seq (:inner n)) (as-> e (if-let [a (attr-align scope n)] (assoc e :talign a) e))
+                true (as-> e (if-let [a (when-not (:talign e) (typedef-align scope qt))] (assoc e :talign a) e)))))
       (cx-typedef-redecl! scope n))
     "NamespaceAliasDecl" (let [t (node-text n)
                                [_ target] (re-find #"=\s*([^;]+);?\s*$" (or t ""))
@@ -18793,13 +18898,20 @@
               (fail :sizeof-operand "invalid application of '" (:name n) "' to a bit-field"))
           _ (when (and (checking?) x *pedantic-errors* (some-> (:ty x) abi/unq ((fn [t] (or (abi/fn? t) (= :overload (:k t)))))))
               (fail :sizeof-operand "ISO C++ forbids applying '" (:name n) "' to an expression of function type"))]
+      (when (and *layout-doubt* (not (sure-layout? t))) (compare-and-set! *layout-doubt* nil (try (gcc-type-str t) (catch Exception _ (pr-str t)))))
       (case (:name n)
         "sizeof" (if-let [vid (and (checking?) (:vla (abi/unq t)) (= :var (:op x)) (:vla-n (var* (:id x))) (:id x))]
                    ;; (queue 569, the checker: sizeof of a GNU variable-length array, evaluated where it is, the GCC manual's
                    ;; "Variable Length": its elements' count, known when its declaration was evaluated, times an element's size)
                    {:op :vla-sizeof :var vid :esize (abi/size-of (:of (abi/unq t))) :ty abi/ulong* :cat :pr}
                    {:op :int :v (abi/size-of t) :ty abi/ulong* :cat :pr})
-        "alignof" {:op :int :v (abi/align-of t) :ty abi/ulong* :cat :pr}
+        ;; (GNU's alignof of a name: its declaration's alignment, a typedef's too; fault-classes-1223)
+        "alignof" {:op :int :ty abi/ulong* :cat :pr
+                   :v (cond at (or (typedef-align (:scope ctx) at) (abi/align-of t))
+                            (and (= :var (:op x)) (:align (var* (:id x)))) (abi/var-align (var* (:id x)))
+                            (and (= :field (:op x)) (integer? (:i x)) (:cls x))
+                            (let [f (nth (:fields (abi/cls (:cls x))) (:i x) nil)] (max (abi/align-of t) (long (or (:align f) 1)) (long (or (:talign f) 1))))
+                            :else (abi/align-of t))}
         ;; GNU's __alignof__: the preferred alignment, x86-64's the ABI's for every type the slice lays out
         "__alignof" {:op :int :v (abi/align-of t) :ty abi/ulong* :cat :pr}
         (fail :trait (:name n))))
@@ -19280,7 +19392,7 @@
               (*on-refusal* (ex-info (str "codegen: conflicting declaration of '" (:name n) "' (a block-scope extern declaration of another type)")
                                      {:codegen/refused :redecl :cx/node n})
                             n)))]
-    (swap! *vars* assoc id v)
+    (swap! *vars* assoc id (if-let [a (var-attr-align (:scope ctx) n)] (assoc v :align a) v))
     id))
 
 (defn- has-auto? [t] (cond (= :auto (:k t)) true
@@ -22006,10 +22118,10 @@
                                  (:kind (strip %))) args))))))))
 
 (defn- sassert-unsure-node?
-  "Whether a static_assert's condition holds a node whose value the slice approximates: a type trait, sizeof or alignof
-  (the layouts of the slice's types), a call through the trait hook's text."
+  "Whether a static_assert's condition holds a node whose value the slice approximates: a type trait, offsetof, a call through the
+  trait hook's text. (sizeof and alignof are judged where the operand's layout is known: *layout-doubt*, fault-classes-1223.)"
   [n]
-  (boolean (some #(and (map? %) (#{"TypeTraitExpr" "UnaryExprOrTypeTraitExpr" "CXXNoexceptExpr" "OffsetOfExpr"} (:kind %))
+  (boolean (some #(and (map? %) (#{"TypeTraitExpr" "CXXNoexceptExpr" "OffsetOfExpr"} (:kind %))
                        ;; (cpp-sema-const: __is_same, which compares two types, no layout: judged, cpp2a/lambda-uneval12.C;
                        ;; cpp-sema-rest4: __is_empty too, [meta.unary.prop]'s is_empty a property of the class's declaration alone
                        ;; -- no non-static data member but zero-size ones, no virtual function or base, no non-empty base --
@@ -22105,11 +22217,16 @@
                                            (sure! ex (str "constexpr string 'data()[" k "]' must be a constant expression")))))
                             (distinct (concat (when (pos? n) [(dec n)]) (range (min n 4096))))))))))))))))
 
+(def ^:dynamic *unjudged*
+  "The checker's caller's atom, or nil: [NODE WHY] of each static_assert whose condition it does not judge, said by name
+  (fault-classes-1223: a false one had been accepted without a word)."
+  nil)
+
 (defn check-static-assert!
   "CX12 (the checker): a static_assert-declaration ([dcl.pre]/10): its condition analyzed (a refusal of the analysis
   is reported as its own error) and, when it evaluates with no doubt to false, \"static assertion failed\" at the
-  declaration (clang's err_static_assert_failed). A condition with a type trait, sizeof or alignof, or a constraint
-  the slice doubted, judges nothing."
+  declaration (clang's err_static_assert_failed). A condition with a type trait, sizeof or alignof of a type whose layout is not
+  surely known (sure-layout?), or a constraint the slice doubted, judges nothing, and is named in *unjudged*."
   [ctx n]
   (when (checking?)
     (let [c (first (kids n))]
@@ -22117,7 +22234,9 @@
         (let [d (atom false)
               ;; (cpp-tpl2: a concept's atoms' errors, GCC's explanations of the assertion's failure)
               ex (atom [])
-              e (binding [*cutoff* Long/MAX_VALUE *constraint-doubt* d *cx-constraint-explain* ex] (rv (analyze ctx c)))
+              ld (atom nil)
+              e (binding [*cutoff* Long/MAX_VALUE *constraint-doubt* d *cx-constraint-explain* ex *layout-doubt* ld] (rv (analyze ctx c)))
+              _ (when @ld (reset! d true))
               sure (atom nil)
               ;; (cpp-sema-rest: the condition is a contextually converted constant expression of type bool, [dcl.pre]/10 with
               ;; [expr.const]/12 and [conv]/4: an object of class type by its conversion function, as an if constexpr's
@@ -22137,6 +22256,11 @@
                               (catch RuntimeException _ (ev false))))
                        (catch arbace.lang.ExceptionInfo x
                          (when (:cx/sure (ex-data x)) (reset! sure x)) nil)))]
+          (when (and *unjudged* (or @d (not (number? v))) (not @sure) (not (header-node? n)))
+            (swap! *unjudged* conj [n (cond @ld (str "the layout of '" @ld "' is not surely known")
+                                            (sassert-unsure-node? c) "its condition asks a type trait, noexcept or offsetof"
+                                            @d "a constraint of its condition is not judged"
+                                            :else "its condition is not evaluated")]))
           ;; (h-cpp-consteval: a condition [expr.const]/5 makes surely not constant, GCC's "non-constant condition for static
           ;; assertion" at the declaration, and the operation's own error where it is, [dcl.pre]/10)
           (when-let [x (when-not @d @sure)]
