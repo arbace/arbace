@@ -4636,14 +4636,17 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   under their `#![feature]`; nor, by value, IntoIterator's for an array before edition 2021 and for a boxed slice before 2024. What is
   private or unstable in std is `arbace/rust/front/std_hidden.ae`, written from the pinned rustc's metadata by `tools/rshidden`
   (std-iface.edn does not say; its writer's sources key the oracle's records, so it has a tool of its own). Several bounds of one trait
-  leave its arguments open, for an argument or the expected type to decide: E0283 if nothing does, E0277 if none fits. Several
+  leave its arguments open, for an argument or the expected type to decide: E0283 if nothing does, E0277 if none fits; an associated
+  type in the method's signature stays open with them (`fitting-projection`, `open-projections`), a trait object's by its supertraits'
+  clauses too. A blanket impl gives a type parameter nothing where the parameter's bounds do not meet its clauses (`in-scope-impls`);
+  a clause of the environment is asked for a concrete type as for a parameter (`where u64: From<X>`). Several
   candidates of different traits or impls are E0034 (under `#![feature(supertrait_item_shadowing)]` the one that has the others above
   it); none, E0599 with the trait or the impl that would give it, or E0624; refused in a run with no record alone. Where a scope is
   not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before.
-  Left: `*mut T` has not `*const T`'s methods (E0599); an unstable item found alone is taken where rustc says E0658; a bound's
+  Left: `*mut T` has not `*const T`'s methods (E0599); a derive on an item of a function's block gives no impl (a loud stop); an unstable item found alone is taken where rustc says E0658; a bound's
   argument of the wrong type (`X::put(&x, 5u32)` under `X: Put<u8>`, E0308) is the types check's to refuse (t39), so taken where that
   is off, as every E0308. The judge: b54,
-  27 modules each telling which method ran, b61, b63 to b68, b75 and b77, taken, b55 to b60, b62, b69 to b74 and b76, refused (c2r_mutability_controls);
+  27 modules each telling which method ran, b61, b63 to b68, b75 and b77 to b82, taken, b55 to b60, b62, b69 to b74 and b76, refused (c2r_mutability_controls);
   by hand `test/core/k2/probes/callees.bash FILE...`, every body's callees beside rustc's own MIR's.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**

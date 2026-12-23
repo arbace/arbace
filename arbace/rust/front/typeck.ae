@@ -420,7 +420,11 @@
   "A function's own clauses as data ([:trait [D ARGS]] and [:proj AD ARGS TERM]), uninstantiated"
   [d]
   (if (number? d)
-    (if (#{"Fn" "AssocFn"} (:kind (c/def-of d))) (c/explicit-clauses d) [])
+    (if (#{"Fn" "AssocFn"} (:kind (c/def-of d)))
+      ;; (an inherent impl's too, as std's below: `T0::new(0..1)` of `impl<P: Iterator<Item = u8>> T0<P>`)
+      (let [p (:parent (c/def-of d))]
+        (vec (concat (when (and p (= "Impl { of_trait: false }" (:kind (c/def-of p)))) (c/explicit-clauses p)) (c/explicit-clauses d))))
+      [])
     (let [i (.lastIndexOf ^String d "::")
           im (when (pos? i) (get (:impls c/*si*) (subs d 0 i)))]
       (vec (keep (fn [c] (case (head c)
@@ -502,13 +506,26 @@
                           :else x))]
     (f sig)))
 
+(declare env-projection object-projection has-var? shallow)
+
+(defn- open-projections
+  "The projections of T several clauses of the environment fit yet (env-projection's :ambiguous), each a variable and its obligation
+  (normalize_with_depth's inference variable): the call's arguments, checked after, decide"
+  [t]
+  (cond (nil? *obligations*) t
+        (and (vector? t) (= :proj (first t)) (some has-var? (nth t 2)) (= :ambiguous (if (= :dyn (first (shallow (first (nth t 2))))) (object-projection (second t) (nth t 2)) (env-projection (second t) (nth t 2)))))
+        (let [v (fresh :ty)] (swap! *obligations* conj [:proj (second t) (nth t 2) v]) v)
+        (map? t) (into {} (for [[k v] t] [k (open-projections v)]))
+        (vector? t) (mapv open-projections t)
+        :else t))
+
 (defn- sig-of
   "A function item's or a constructor's signature, instantiated with its arguments (its clauses registered as
   obligations, for the closures among its arguments)"
   [[_ d args]]
   (let [sig (erase (instantiate-late (c/subst* (select-keys (c/fndef-sig d) [:inputs :output]) (vec args))))]
     (register-obligations! d args)
-    {:inputs (mapv deep-normalize (:inputs sig)) :output (deep-normalize (:output sig))}))
+    {:inputs (mapv (comp open-projections deep-normalize) (:inputs sig)) :output (open-projections (deep-normalize (:output sig)))}))
 
 (defn- adt-fields
   "A struct's or a variant's fields: [[name type] ...] with the ADT's arguments substituted (std's from its interface: VID
@@ -731,10 +748,11 @@
     (let [vars? (or (has-var? t) (some has-var? targs))
           ;; where-clause candidates (assemble_candidates_from_caller_bounds) win over impls: the parameter environment's
           ;; clauses of the trait whose self type is this one
+          ;; (of any type: `where u64: From<X>`)
           st (shallow t)
-          dst (when (and trait (mentions-param? st)) (erase-regions (deep st)))
-          envs (when dst
-                 (vec (filter (fn [cl] (and (= :trait (first cl)) (= trait (first (second cl))) (= dst (erase-regions (deep (first (second (second cl))))))
+          dst (delay (erase-regions (deep st)))
+          envs (when (and trait (or (mentions-param? st) (some #(or (has-var? %) (mentions-param? %)) targs)))
+                 (vec (filter (fn [cl] (and (= :trait (first cl)) (= trait (first (second cl))) (= @dst (erase-regions (deep (first (second (second cl))))))
                                             (let [s (snapshot) ok (or (nil? targs) (unify-all (vec (rest (second (second cl)))) (vec (take (dec (count (second (second cl)))) targs))))]
                                               (rollback! s) ok)))
                               (param-env))))
@@ -876,13 +894,28 @@
           (when *param-env-cache* (swap! *param-env-cache* assoc k r))
           r))))
 
-(defn- env-projection
-  "A projection clause of the parameter environment for <ARGS0 as Trait<..>>::AD: its term (the arguments unified)"
+(defn- fitting-projection
+  "Of the projection clauses CLS the term of the one for <ARGS0 as Trait<..>>::AD (the arguments unified), nil; :ambiguous where the
+  arguments not known yet fit several (`T: Two<u16, O = T> + Two<u8, O = T>`), nothing unified"
+  [cls ad args]
+  (let [fits (filterv (fn [cl] (let [s (snapshot) ok (unify-all (vec (nth cl 2)) (vec args))] (rollback! s) ok))
+                      (filter (fn [cl] (and (= :proj (first cl)) (= ad (second cl)) (= (count args) (count (nth cl 2))))) cls))]
+    (cond (empty? fits) nil
+          (and (next fits) (some has-var? args) (next (distinct (map #(mapv (comp erase-regions deep) (nth % 2)) fits)))) :ambiguous
+          :else (let [cl (first fits)] (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3)))))
+
+(defn- env-projection "A projection clause's of the parameter environment (fitting-projection)" [ad args]
+  (fitting-projection (param-env) ad args))
+
+(declare object-clauses)
+
+(defn- object-projection
+  "project.rs' assemble_candidates_from_object_ty: a trait object's own projection bounds (`<dyn FnOnce() + Send as FnOnce<()>>::Output`,
+  Box<dyn FnOnce()>'s call_once in std's thread spawn), then those its supertraits' clauses write (`trait K: G<u8, O = u16>`)"
   [ad args]
-  (some (fn [cl] (when (and (= :proj (first cl)) (= ad (second cl)) (= (count args) (count (nth cl 2))))
-                   (let [s (snapshot)]
-                     (if (unify-all (vec (nth cl 2)) (vec args)) (nth cl 3) (do (rollback! s) nil)))))
-        (param-env)))
+  (let [self (shallow (first args))]
+    (or (fitting-projection (for [[pn pas pt] (:projections (second self))] [:proj pn (into [self] pas) pt]) ad args)
+        (fitting-projection (mapcat #(try (vec (trait-supers %)) (catch Throwable _ [])) (object-clauses self)) ad args))))
 
 (defn- opaque-clauses
   "An opaque type's item bounds, Self the type: the crate's own (`[:opaque CLAUSES ID ARGS]`'s), another module's or crate's
@@ -997,13 +1030,15 @@
     (cond
       (or (tvar? self) (nil? self))
       t
+      (and (some mentions-param? args) (= :ambiguous (env-projection ad args))) t
+      (and (= :dyn (first self)) (object-projection ad args)) (let [o (object-projection ad args)] (if (= :ambiguous o) t o))
       ;; a rigid self type (a parameter, an alias): the parameter environment's projection clauses, then the alias's item
       ;; bounds (project.rs: assemble_candidates_from_param_env, assemble_candidates_from_object_ty/trait_def)
       (and (#{:param :proj :opaque :ext-opaque} (first self)) (or (env-projection ad args) (alias-bound-projection ad args)))
       (or (env-projection ad args) (alias-bound-projection ad args))
-      ;; another self type with a parameter in it (`&'b Iter1`): a where clause's projection first, then the impls (a
+      ;; another self type with a parameter in it (`&'b Iter1`), or a concrete one (`where i32: Add<T>`): a where clause's projection first, then the impls (a
       ;; blanket impl's for a rigid type too: `impl<I: Iterator> IntoIterator for I`)
-      (and (mentions-param? self) (env-projection ad args))
+      (and (some mentions-param? args) (env-projection ad args))
       (env-projection ad args)
       ;; the builtin DiscriminantKind (discriminant_ty): an enum's repr type, any other type's u8
       (and (= "core::marker::DiscriminantKind::Discriminant" ad) (not (#{:param :proj :opaque :ext-opaque} (first self))))
@@ -1013,15 +1048,6 @@
       (let [co (coroutine-sig self)] (unify (:resume co) (second args)) (if (= ad (c/lang "coroutine_yield")) (:yield co) (:output (nth self 2))))
       (and (= "core::ops::function::FnOnce::Output" ad) (#{:closure :fndef :fnptr} (first self)))
       (or (callable-output self) t)
-      ;; queue 600g: a trait object's own projection bound (project.rs' assemble_candidates_from_object_ty: `<dyn FnOnce() +
-      ;; Send as FnOnce<()>>::Output`, Box<dyn FnOnce()>'s call_once in std's thread spawn)
-      (and (= :dyn (first self)) (string? ad)
-           (some (fn [[pn pas _]] (and (= pn ad) (= (count pas) (count (rest args))))) (:projections (second self))))
-      (or (some (fn [[pn pas pt]]
-                  (when (and (= pn ad) (= (count pas) (count (rest args))))
-                    (let [s (snapshot)] (if (unify-all (vec pas) (vec (rest args))) pt (do (rollback! s) nil)))))
-                (:projections (second self)))
-          t)
       :else
       (let [tr (c/def-parent ad)
             nm (if (number? ad) (second (:data (c/def-of ad))) (c/path-name ad))
@@ -1256,11 +1282,20 @@
                   ;; made it is a goal on the path now)
                   (try (every? #(auto-holds? tr tr0 %) parts) (catch Exception _ true)))))))))))
 
+(defn- open-holes
+  "T, each projection with a variable in it a variable (*ask*'s: what is not known yet may hold, `Pin::new`'s `Ptr: Deref<Target: Unpin>`)"
+  [t]
+  (cond (and (vector? t) (= :proj (first t)) (has-var? t)) (fresh :ty)
+        (map? t) (into {} (for [[k v] t] [k (open-holes v)]))
+        (vector? t) (if (tvar? t) (let [s (shallow t)] (if (tvar? s) s (open-holes s))) (mapv open-holes t))
+        :else t))
+
 (defn holds?
   "Selection of a trait clause [TRAIT ARGS] (the solver's slice, RF8): Sized by the self type, a variable or a parameter
   assumed (an accepted program's obligation), else an impl whose header unifies and whose own clauses hold"
   [[tr args]]
-  (let [self (shallow (first args))]
+  (let [args (if *ask* (mapv open-holes args) args)
+        self (shallow (first args))]
     (cond
       ;; (queue 600e, slice 22e: a type parameter is Sized by its parameter environment's clause, the implicit sizedness
       ;; bound collect writes unless `?Sized`: OsString's `impl<T: ?Sized + AsRef<OsStr>> From<&T>` probes
@@ -1693,6 +1728,12 @@
          (or (and (= :array (first st)) (< ed 2021))
              (and (= :adt (first st)) (c/box-adt? (second st)) (= :slice (first (shallow (first (nth st 2))))) (< ed 2024))))))
 
+(defn- in-scope-impls
+  "impls-for, a parameter meeting an impl's clauses by its own bounds alone (`impl<T: M2> Al for T` is none for `T: M1`); in a library's
+  file as before, met"
+  [self tr targs]
+  (binding [*strict-params* (or *strict-params* (some? *call-scope*))] (impls-for self tr targs)))
+
 (defn- method-candidate
   "pick_method at one step's type T with receiver adjustment AUTOREF (nil, :not, :mut): the method NM of the inherent candidates of the
   steps US, then of a trait in scope, whose self parameter's type is the adjusted receiver: [def args sig]"
@@ -1722,8 +1763,9 @@
                        self (some-> (first targs) shallow)]
                    (if (and r self (or (not (tvar? self)) (#{:int :float} (second self)))
                             (or ;; a parameter: its where clause's arguments (a WhereClausePick)
-                                ;; (only a trait its where clauses, or an impl, give it)
-                                (when (= :param (first self)) (impls-for self tr (vec (rest targs))))
+                                ;; (only a trait its where clauses, or an impl whose own clauses they meet, give it: a library's
+                                ;; file, its scopes not told, any impl)
+                                (when (= :param (first self)) (in-scope-impls self tr (vec (rest targs))))
                                 ;; the object candidate: a trait object of the trait (or of a trait it extends)
                                 (dyn-implements? self tr)
                                 ;; an alias's item bounds (a projection's, an opaque type's)
@@ -1863,7 +1905,7 @@
                   ;; rollback below unbinds left INDEX's `[usize; N]` an unresolved `[usize; ?]`)
                   (let [_ (when (and open *refuse-calls*) (refuse-call! (str "E0283: type annotations needed: `" nm "` by several bounds of `" (trait-name tr) "`")))
                         targs (or args (vec (cons t (drop 1 (fresh-args tr)))))
-                        s (snapshot) ok (or (some? args) (impls-for t tr (vec (rest targs))))]
+                        s (snapshot) ok (or (some? args) (in-scope-impls t tr (vec (rest targs))))]
                     (rollback! s)
                     (when ok
                       (when *assoc-const* (reset! *assoc-const* [def targs :trait]))
@@ -1871,7 +1913,7 @@
                 (when (= "AssocFn" (str k))
                   (let [targs (or args (vec (cons t (drop 1 (fresh-args tr)))))
                         s (snapshot)
-                        ok (or (some? args) (impls-for t tr (vec (rest targs))))]
+                        ok (or (some? args) (in-scope-impls t tr (vec (rest targs))))]
                     ;; an impl exists; which one the other arguments decide later (the registered obligation)
                     (rollback! s)
                     (when ok
