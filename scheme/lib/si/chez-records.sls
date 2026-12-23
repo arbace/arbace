@@ -16,7 +16,8 @@
           csv7:record-field-accessor csv7:record-field-mutator csv7:record-field-mutable? csv7:record-type-field-names
           csv7:record-type-field-decls csv7:record-field-accessible? csv7:record-type-descriptor csv7:record-type-name csv7:record-type-symbol $record-type-descriptor
           $record-type-field-names record? make-record-type-descriptor record-field-converter register-chez-record-type! chez-record-parent-arity)
-  (import (rename (rnrs) (record-constructor r6-record-constructor) (record? r6-record?) (make-record-type-descriptor r6-make-rtd)))
+  (import (rename (rnrs) (record-constructor r6-record-constructor) (record? r6-record?) (make-record-type-descriptor r6-make-rtd))
+          (only (psyntax system $all) $assertion-violationf)) ; a &format condition (scheme-display-1223)
 
   ;; rtd -> #(fields arity ctor): fields the list of (class type name) of every field, the parents' first; arity the
   ;; constructor's argument count; ctor the constructor define-record made, or #f
@@ -59,7 +60,7 @@
 
   ;; the converter of a field type: a procedure from the value given to the value kept, raising on a value the type refuses
   (define (record-field-converter type)
-    (define (bad v) (assertion-violation #f (string-append "invalid value ~s for foreign type " (symbol->string type)) v))
+    (define (bad v) ($assertion-violationf #f (string-append "invalid value ~s for foreign type " (symbol->string type)) v))
     (let ((n (bits-of type)))
       (cond
         (n (let ((lo (- (expt 2 (- n 1)))) (hi (- (expt 2 n) 1)) (m (expt 2 n)) (half (expt 2 (- n 1))) (signed (signed-type? type)))
