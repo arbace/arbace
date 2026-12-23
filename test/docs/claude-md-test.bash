@@ -190,4 +190,5 @@ doc/LAYOUT.md	s/since GG2 `arbace2026.bash`, its pins/its pins/
 CONTROLS
   rm -f "$ctl" "$ctl.log"
 fi
+echo "claude-md-test: $( [ $fail = 0 ] && echo passed || echo FAILED )"
 exit $fail

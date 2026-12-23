@@ -14,6 +14,8 @@
 // BACKEND-PILOT.md §15; the comparison). --native-nwide off: Go's wide registers of a natively called frame fresh at each of
 // its exits (coreflat.NativeNwide, §20, the control of CR12-P37).
 // --native-wfree off: the frame of a wide step kept when a longjmp unwinds it (coreflat.NativeWfree, §22.4, the leak row's control).
+// --native-arena heap: the native frames' arena a slice of Go's heap, as before native-calls-1223's NC1 (coreflat.NativeArena,
+// native-churn's control); refused: taken as a mapping the kernel refused, the small arena of Go's heap (the fallback's row).
 // --native-wlheap off: a frame's wide area made as before item 390, on Go's stack when small (coreflat.NativeWlHeap, §23.8,
 // native-wlstack's control). --native-stack-move on: the goroutine's stack moved after each step (coreflat.NativeStackMove,
 // item 390's stress). --native-ahead off: a function checked at its own first entry from Go alone, every first call of it a step
@@ -108,7 +110,7 @@ func main() {
 		os.Exit(0)
 	}
 	for len(args) > 0 && (args[0] == "--read-check" || args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" || args[0] == "--native-tls" ||
-		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-yield-state" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move" || args[0] == "--native-seal-asked" || args[0] == "--native-sealed-only") {
+		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-yield-state" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-arena" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move" || args[0] == "--native-seal-asked" || args[0] == "--native-sealed-only") {
 		switch args[0] {
 		case "--read-check":
 			readCheck(args[1:])
@@ -141,6 +143,15 @@ func main() {
 				internal(nil, "--native-nwide: on or off")
 			}
 			coreflat.NativeNwide = args[1] == "on"
+			args = args[1:]
+		case "--native-arena":
+			if len(args) < 2 || (args[1] != "mapped" && args[1] != "heap" && args[1] != "refused") {
+				internal(nil, "--native-arena: mapped, heap or refused")
+			}
+			coreflat.NativeArena = args[1]
+			if args[1] == "mapped" {
+				coreflat.NativeArena = ""
+			}
 			args = args[1:]
 		case "--native-wfree":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
@@ -231,7 +242,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-yield-state on|gen|sp|top|depth|arena] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE | --read-check [--lines] FILE...")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-yield-state on|gen|sp|top|depth|arena] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-arena mapped|heap|refused] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE | --read-check [--lines] FILE...")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
