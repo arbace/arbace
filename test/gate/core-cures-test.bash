@@ -32,6 +32,9 @@
 #     a step or sample leaves out, one not judged; go --run's and go's --only of none or blanks, F14; a name with a glob's character itself, F12); managed-wasm's
 #     own scripts; managed-js essential's --only, whole IDs, its options in any order and one it does not take refused (F10), and
 #     own's none; mlir-flat run of a missing file or of none
+#  N12 the drivers left (judges-named-2-1223): python --run's and ocaml --run's, ci's and cppi's lists read by names, jsi's three,
+#     llvmi record-ref's, hsi record-ref's, lib-stg's, jvmi's and java-check's --list, si's srfi and lists of none, goi's net/http
+#     --list, cppi lower-corpus and codegen-gen, pyi check's selection, repr-clojure's corpora and paths, ecraven's list, bin/repr-*'s selections
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -710,5 +713,182 @@ mf "synth	a.mlir" "synth	nosuch.mlir" && no "N11: mlir-flat run of a missing fil
 mf '# no module' && no "N11: mlir-flat run of a list of none passed" \
   || { grep -q 'lists no module' "$t/mf.out" && [ ! -f "$d/tool.calls" ] && ok "N11: mlir-flat run of a list of none fails, nothing built" \
          || no "N11: mlir-flat run of no module: $(tail -2 "$t/mf.out")"; }
+# N12 the drivers judges-named-1223 left (judges-named-2-1223), each its own lines on stubs. named_copy, for a filter that compares
+# whole lines: the names alone (ci's and cppi's dropped a line with a note after # while their whole-check stripped it), a list of
+# none or no file refused
+. "$here/bin/lib/core/named.bash"
+printf '# c\na/x  # note\n\nb/y\n' > "$t/nc.list"; : > "$t/nc.none"
+c=$(named_copy "$t/nc.list" "$t/nc.out" 2>"$t/nc.err") && [ "$(tr '\n' ' ' < "$c")" = "a/x b/y " ] && ok "N12: named_copy: the names alone, notes and blank lines gone" || no "N12: named_copy: $(cat "$t/nc.err")"
+printf 'cxgo/main no args.c\ncxgo/main with args.c  # note\n' > "$t/nc.space"
+c=$(named_copy "$t/nc.space" "$t/nc.out2" 2>"$t/nc.err") && [ "$(tr '\n' '|' < "$c")" = "cxgo/main no args.c|cxgo/main with args.c|" ] && ok "N12: named_copy: a name with a space stays whole" || no "N12: named_copy cut a name with a space: $(tr '\n' '|' < "$t/nc.out2" 2>/dev/null)"
+named_copy "$t/nc.none" "$t/nc.out3" > /dev/null 2>"$t/nc.err" && no "N12: named_copy of a list of none passed" || { grep -q 'names nothing' "$t/nc.err" && ok "N12: named_copy: a list of none refused" || no "N12: named_copy of none: $(cat "$t/nc.err")"; }
+for f in ci/check ci/check-aot cppi/check cppi/check-aot; do
+  l=$(grep -F 'only=$(named_copy "$only" "$work/only.names")' "$here/bin/lib/$f")
+  mkdir -p "$t/nw/$f"; got=$( root=$here only=$t/nc.space work=$t/nw/$f; eval "${l:-:}"; [ "$only" = "$work/only.names" ] && tr '\n' '|' < "$only")
+  [ "$got" = "cxgo/main no args.c|cxgo/main with args.c|" ] && ok "N12: bin/lib/$f reads its --only by names, into its work directory" || no "N12: bin/lib/$f reads its --only as: $got"
+done
+# pyi check --only: a listed method no row judged fails by name; a note is no part of a method's id
+printf 'm1\nm2/test.m2.T.a  # note\nm2/test.m2.T.no_such\n' > "$t/py.only"; printf 'm1/test.m1.T.z\tpass\t\tc\nm2/test.m2.T.a\tpass\t\tc\n' > "$t/py.res"
+( eval "$(fn pyi_methods_judged "$here/bin/pyi")"; root=$here; pyi_methods_judged "$t/py.only" "$t/py.res" ) > "$t/py.out" 2>&1; rc=$?
+[ $rc = 1 ] && grep -q '^   FAIL pyi check --only m2/test.m2.T.no_such:' "$t/py.out" && [ "$(grep -c FAIL "$t/py.out")" = 1 ] && grep -q 'pyi_methods_judged "$only" "$d/results.tsv" || rc=1' "$here/bin/pyi" && ok "N12: pyi check --only: a method of no name fails by name" || no "N12: pyi check --only methods: rc $rc $(cat "$t/py.out")"
+l=$(grep -F '{ sed ' "$here/bin/pyi" | grep -F 'sort -u > "$ok"'); printf '{"x"}\n' > "$t/py.ctl"
+got=$( only=$t/py.only CONTROLS=/dev/null ok=$t/py.ok; eval "${l:-:}"; tr '\n' ' ' < "$ok" 2>/dev/null)
+[ "$got" = "m1 m2/test.m2.T.a m2/test.m2.T.no_such " ] && ok "N12: pyi check --only: the selection's lines without their notes" || no "N12: pyi check --only selection: $got"
+# si ecraven --only: a list of none or no file runs nothing and wipes nothing
+mkdir -p "$t/ec/light/ecraven"; : > "$t/ec/light/ecraven/kept"; printf '# c\n  # d\n\n' > "$t/ec/none"
+for l in none missing; do
+  ( eval "$(fn si_list "$here/bin/si")"; eval "ec_case() { case ecraven in $(sed -n '/^  ecraven)$/,/^    if \[ -n "\$judge" \]; then names=()/p' "$here/bin/si") ;; esac; }"
+    light_dir=$t/ec/light root=$here si_light=true; need_gnu_timeout() { :; }; ec_case --only "$t/ec/$l" ) > "$t/ec.out" 2>&1; rc=$?
+  [ $rc = 2 ] && grep -q 'FAIL si ecraven:' "$t/ec.out" && [ -f "$t/ec/light/ecraven/kept" ] && ok "N12: si ecraven --only of a $l list is refused" || no "N12: si ecraven --only $l: rc $rc $(tail -2 "$t/ec.out")"
+done
+grep -qF 'if [ -n "$fresh" ] && [ -z "$judge" ]; then rm -rf "$d"' "$here/bin/si" && ok "N12: si ecraven --judge --only does not wipe what it judges" || no "N12: si ecraven --judge --only wipes its outputs"
+# repr-clojure check --roundtrip --only: a listed path its corpus lacks fails; a note is no part of a path
+printf '  --only: 0 of the 1 listed files are in this corpus (the others left; counts not enforced)\n' > "$t/rc.miss"; sed 's/0 of the 1/2 of the 2/' "$t/rc.miss" > "$t/rc.all"
+( eval "$(sed -n '/^  rt_only_whole() {/,/^  }$/p' "$here/bin/lib/repr-clojure/check")"; rt_only_whole arbace "$t/rc.miss" ) > "$t/rc.out" 2>&1; rc=$?
+( eval "$(sed -n '/^  rt_only_whole() {/,/^  }$/p' "$here/bin/lib/repr-clojure/check")"; rt_only_whole arbace "$t/rc.all" ) >> "$t/rc.out" 2>&1; rc2=$?
+[ $rc = 1 ] && [ $rc2 = 0 ] && grep -q '^   FAIL repr-clojure check --only arbace: 1 of its 1' "$t/rc.out" && grep -qF 'rt_only_whole "$corpus" "$work/rt-$corpus.out" || status=1' "$here/bin/lib/repr-clojure/check" && ok "N12: repr-clojure check: a listed path of no file fails" || no "N12: repr-clojure listed path: rc $rc $rc2 $(cat "$t/rc.out")"
+printf 'arbace:a/b.ae  # note\n' > "$t/rc.list"
+got=$( eval "$(fn ids_of "$here/bin/lib/repr-clojure/check")"; only=$t/rc.list work=$t; ids_of arbace && cat "$t/only-arbace.txt" )
+[ "$got" = a/b.ae ] && ok "N12: repr-clojure check: a note is no part of a listed path" || no "N12: repr-clojure ids_of: $got"
+# python --run: a name of no program, one --step leaves out, --only of none; a noted line is its program
+pr=$t/pr; mkdir -p "$pr/test/python/synth" "$pr/test/python/samples"; printf 'a.py\nb.py\n' > "$pr/test/python/synth/MANIFEST"; : > "$pr/test/python/samples/c.py"
+prun() { # ONLY-LINES -- ARGS...; $t/pr.lowered when the lowering was reached
+  local a=(); while [ "$1" != -- ]; do a+=("$1"); shift; done; shift
+  printf '%s\n' "${a[@]}" > "$t/pr.only"; rm -f "$t/pr.lowered"
+  ( eval "$(fn run_python_run "$here/bin/lib/core/python-run")"; py_env() { :; }; py_ir() { : > "$t/pr.lowered"; return 1; }
+    root=$pr work=$pr/w PY_LIB=; run_python_run "$@" --only "$t/pr.only" ) > "$t/pr.out" 2>&1
+}
+prun 'synth/a.py # note' -- ; grep -q "^synth/a.py" "$pr/w/python-run/programs.tsv" && ! grep -q FAIL "$t/pr.out" && ok "N12: python --run --only of a noted line lowers its program" || no "N12: python --run noted: $(tail -2 "$t/pr.out")"
+prun synth/a.py synth/no.py -- ; grep -q '^   FAIL core-kernel python --run synth/no.py: named' "$t/pr.out" && [ ! -f "$t/pr.lowered" ] && ok "N12: python --run: a name of none fails by name, nothing lowered" || no "N12: python --run name of none: $(tail -2 "$t/pr.out")"
+prun synth/a.py synth/b.py -- --step 2; grep -q '^   FAIL core-kernel python --run synth/b.py: named' "$t/pr.out" && ok "N12: python --run: a named program --step leaves out fails by name" || no "N12: python --run --step: $(tail -2 "$t/pr.out")"
+# ocaml --run's selection: the same three, and a program of no dump
+oc=$t/oc; mkdir -p "$oc/oi/stdlib-native-build" "$oc/top/testsuite/tests/d" "$oc/bin/lib"; : > "$oc/top/testsuite/tests/d/a.ml"; : > "$oc/top/testsuite/tests/d/z.ml"
+printf 'd/a\trun\t\t\t\t\nd/z\trun\t\t\t\t\n' > "$oc/oi/corpus.tsv"
+printf '#!/bin/bash\nf=${@: -1}; [ "$f" = Z.ml ] || [ "$f" = z.ml ] || echo "(x)"\n' > "$oc/typer"; chmod +x "$oc/typer"
+echo "arbace_host_exe() { echo $oc/typer; }" > "$oc/bin/lib/host.bash"
+orun() { # ONLY-LINES...; ocaml_programs over d/a (dumps) and d/z (no dump)
+  printf '%s\n' "$@" > "$t/oc.only"; rm -rf "$oc/w" "$oc/.tmp"; mkdir -p "$oc/w"
+  ( eval "$(fn ocaml_programs "$here/bin/lib/core/ocaml-run")"; root=$oc OI_DIR=$oc/oi OI_TOP=$oc/top; ocaml_programs "$oc/w" "" 1 0 "$t/oc.only" ) > "$t/oc.out" 2>&1
+}
+orun 'd/a # note' && grep -q "^d/a" "$oc/w/list.tsv" && ok "N12: ocaml --run --only of a noted line takes its program" || no "N12: ocaml --run noted: $(tail -3 "$t/oc.out")"
+orun d/a d/no; grep -q '^   FAIL core-kernel ocaml --run d/no: named' "$t/oc.out" && ok "N12: ocaml --run: a name of none fails by name" || no "N12: ocaml --run name of none: $(tail -3 "$t/oc.out")"
+orun d/a d/z; grep -q '^   FAIL core-kernel ocaml --run d/z: named, and no dump' "$t/oc.out" && ok "N12: ocaml --run: a named program of no dump fails by name" || no "N12: ocaml --run no dump: $(tail -3 "$t/oc.out")"
+# jsi check, jsi bun check, jsi page --samples: a name of none ran nothing and the run passed on the rest
+printf 'a.js\nno.js\n' > "$t/js.only"
+( eval "$(fn jsi_check "$here/bin/lib/jsi/check.bash")"; jsi_build() { :; }; jsi_exe() { :; }; jscorp_root() { :; }; jsi_work_clear() { rm -rf "$1"; }
+  jsi_check_plan() { printf 'x\ty\ta.js\n'; }; jsi_check_usage() { :; }; arbace_tool() { :; }
+  root=$here; jsi_check --only "$t/js.only" --work "$t/jsw" ) > "$t/js.out" 2>&1
+grep -q '^   FAIL jsi check no.js: named' "$t/js.out" && ok "N12: jsi check --only: a name of none fails by name" || no "N12: jsi check --only: $(tail -2 "$t/js.out")"
+printf 'test/a.js\ntest/no.js\n' > "$t/bun.only"
+( eval "$(fn bunc_plan "$here/bin/lib/jsi/bun-check.bash")"; bunc_expectations() { :; }; bunc_modifiers() { :; }; bunc_list() { echo test/a.js; }
+  root=$here; mkdir -p "$t/bunw"; bunc_plan "$t/bunw" tree "$t/bun.only" ) > "$t/bun.out" 2>&1 && no "N12: jsi bun check --only of a name of none passed" \
+  || { grep -q '^   FAIL jsi bun check test/no.js: named' "$t/bun.out" && ok "N12: jsi bun check --only: a name of none fails by name" || no "N12: bunc_plan: $(tail -2 "$t/bun.out")"; }
+( eval "$(fn jsi_samples_check "$here/bin/lib/jsi/samples.bash")"; jscorp_root() { echo tree; }; jsi_build() { :; }; jsi_work_clear() { rm -rf "$1"; }
+  arbace_tool() { case " $* " in *" in "*) printf 'one\t1\n' ;; esac; }; jsi_samples_one() { : > "$t/pg.ran"; }
+  root=$here; jsi_samples_check --only one,two --work "$t/pgw" ) > "$t/pg.out" 2>&1
+grep -q '^   FAIL jsi page --samples two: named' "$t/pg.out" && [ ! -f "$t/pg.ran" ] && ok "N12: jsi page --samples --only: a name of none fails by name, nothing built" || no "N12: jsi page --samples: $(tail -2 "$t/pg.out")"
+# llvmi record-ref: its selection was filtered and not held to
+mkdir -p "$t/lr"; printf 'm.a\tx\n' > "$t/lr/all"; printf 'm.a\nm.no\n' > "$t/lr.only"
+( eval "$(fn only_filter "$here/bin/llvmi")"; eval "$(fn only_whole "$here/bin/llvmi")"; modules() { mkdir -p "$1"; cp "$t/lr/all" "$1/modules.tsv"; }
+  root=$here work=$t/lr/w corpora=c only=$t/lr.only; eval "$(grep -F 'only_ids=$only modules "$work" "$corpora"; only_filter' "$here/bin/llvmi" | head -1)"; echo reached ) > "$t/lr.out" 2>&1
+grep -q 'in no corpus of the run: m.no' "$t/lr.out" && ! grep -q reached "$t/lr.out" && ok "N12: llvmi record-ref --only: a name of none fails by name" || no "N12: llvmi record-ref --only: $(tail -2 "$t/lr.out")"
+# hsi record-ref --only, lib-stg --only: the plan took the names it knew
+printf 'p1\037x\n' > "$t/hrr.plan"
+( root=$here plan=$t/hrr.plan only=,p1,no,; eval "$(sed -n '/^if \[ -n "$only" \]; then$/,/^fi$/p' "$here/bin/lib/hsi/record-ref" | grep -B9 -A9 'index(o' )"; echo reached ) > "$t/hrr.out" 2>&1
+grep -q '^   FAIL hsi record-ref no: named' "$t/hrr.out" && ! grep -q reached "$t/hrr.out" && ok "N12: hsi record-ref --only: a name of none fails by name" || no "N12: hsi record-ref --only: $(tail -2 "$t/hrr.out")"
+mkdir -p "$t/ls"; printf 'M.A\nM.No\n' > "$t/ls.only"; printf 'M.A\tx\n' > "$t/ls/src"
+( root=$here w=$t/ls only=$t/ls.only src_plan=$t/ls/src plan=$t/ls/plan every=; eval "$(sed -n '/^if \[ -n "$every" \]; then awk/,/^fi$/p' "$here/bin/lib/repr-haskell/lib-stg")"; echo reached ) > "$t/ls.out" 2>&1
+grep -q '^   FAIL lib-stg M.No: named' "$t/ls.out" && ! grep -q reached "$t/ls.out" && ok "N12: lib-stg --only: a module of none fails by name" || no "N12: lib-stg --only: $(tail -2 "$t/ls.out")"
+# jvmi's plan and java-check's: java.check plan takes the ids it knows
+printf 't1\nt9 # note\n' > "$t/jv.list"; printf 't1\n' > "$t/jv.run"
+( eval "$(fn listed_planned "$here/bin/jvmi")"; root=$here; listed_planned jvmi "$t/jv.list" "$t/jv.run" ) > "$t/jv.out" 2>&1; s=$?
+[ $s = 1 ] && grep -q '^   FAIL jvmi t9: named' "$t/jv.out" && ok "N12: jvmi --list: an id the plan lacks fails by name" || no "N12: jvmi listed_planned: status $s: $(tail -2 "$t/jv.out")"
+mkdir -p "$t/jc"; printf 't1\n' > "$t/jc/run.list"
+( root=$here list=$t/jv.list work=$t/jc; f() { eval "$(sed -n '/# every id of --list is planned (judges-named-1223)/,/^  fi$/p' "$here/bin/java-check")"; echo reached; }; f ) > "$t/jc.out" 2>&1
+grep -q '^   FAIL java-check t9: named' "$t/jc.out" && ! grep -q reached "$t/jc.out" && ok "N12: java-check --list: an id the plan lacks fails by name" || no "N12: java-check --list: $(tail -2 "$t/jc.out")"
+# si: srfi's N, and a list of none, which ran the whole corpus
+( eval "$(fn si_srfi_whole "$here/bin/si")"; root=$here; si_srfi_whole 1 9999 ) > "$t/srfi.out" 2>&1 && no "N12: si srfi of an N of none passed" \
+  || { grep -q '^   FAIL si srfi 9999: named' "$t/srfi.out" && ! grep -q 'si srfi 1:' "$t/srfi.out" && ok "N12: si srfi: an N of no program fails by name" || no "N12: si srfi: $(tail -2 "$t/srfi.out")"; }
+( eval "$(fn si_list "$here/bin/si")"; si_list "$t/nc.none" "si check" ) > "$t/sl.out" 2>&1 && no "N12: si's --only of a list of none passed" \
+  || { grep -q 'no list that names anything' "$t/sl.out" && ok "N12: si --only of a list of none is refused" || no "N12: si_list: $(cat "$t/sl.out")"; }
+[ "$(grep -c 'si_list "' "$here/bin/si")" -ge 2 ] && [ "$(grep -c 'si_srfi_whole ${sel' "$here/bin/si")" = 2 ] && ok "N12: si check, mats and both srfi runs call them" || no "N12: bin/si does not call si_list and si_srfi_whole"
+# goi's net/http --list: a name of none was dropped by the regular expression made of the list
+gn=$t/gn; mkdir -p "$gn/test/nethttp/aa"; : > "$gn/VERSION"; : > "$gn/test/nethttp/aa/main.go"; echo ' {:name "aa"' > "$gn/test/nethttp/manifest.edn"; printf 'aa\nno\n' > "$t/gn.list"
+( eval "$(fn check_nethttp "$here/bin/goi")"; . "$here/bin/lib/core/named.bash"; root=$gn; mkdir -p "$gn/bin/lib/core"; cp "$here/bin/lib/core/named.bash" "$here/bin/lib/root-guard.bash" "$gn/bin/lib/core/"
+  cp "$here/bin/lib/root-guard.bash" "$gn/bin/lib/"; named_guarded=1; arbace_root_guard() { :; }; nethttp_gc_env() { echo :; return 1; }; check_nethttp --list "$t/gn.list" ) > "$t/gn.out" 2>&1
+grep -q '^   FAIL goi check --corpus nethttp no: named' "$t/gn.out" && ! grep -q 'gc builds' "$t/gn.out" && ok "N12: goi nethttp --list: a name of none fails by name" || no "N12: goi nethttp --list: $(tail -2 "$t/gn.out")"
+# cppi lower-corpus --only-list and codegen-gen --only-list: a name beside another that was found
+printf 'a\nno\n' > "$t/cg.only"; printf 'a\tf\n' > "$t/cg.list"
+( root=$here only=$t/cg.only work=$t; cp "$t/cg.list" "$t/list.tsv"; eval "$(grep -F 'named_unjudged "cppi codegen-gen"' "$here/bin/cppi")"; echo reached ) > "$t/cg.out" 2>&1
+grep -q '^   FAIL cppi codegen-gen no: named' "$t/cg.out" && ! grep -q reached "$t/cg.out" && ok "N12: cppi codegen-gen --only-list: a name of none fails by name" || no "N12: cppi codegen-gen: $(tail -2 "$t/cg.out")"
+( root=$here only_list=$t/cg.only cppi_tmp=$t k=x; cp "$t/cg.list" "$t/cppi-x.only"; eval "$(sed -n '/named.bash" || exit 2$/,+1p' "$here/bin/cppi" | grep -A1 -m1 'named.bash')"; echo reached ) > "$t/lc.out" 2>&1
+grep -q '^   FAIL cppi lower-corpus no: named' "$t/lc.out" && ! grep -q reached "$t/lc.out" && ok "N12: cppi lower-corpus --only-list: a name of none fails by name" || no "N12: cppi lower-corpus: $(tail -2 "$t/lc.out")"
+# pyi check: a corpus of --corpus or a module of --only that selects nothing beside one that does
+( eval "$(grep '^pyi_named_whole()' "$here/bin/pyi")"; root=$here; pyi_named_whole "check --only" <(printf 'm\nno\n') <(echo m) ) > "$t/py.out" 2>&1 && no "N12: pyi's selection check passed a module of none" \
+  || { grep -q '^   FAIL pyi check --only no: named' "$t/py.out" && ok "N12: pyi check --only: a module of none fails by name" || no "N12: pyi_named_whole: $(tail -2 "$t/py.out")"; }
+[ "$(grep -c '; pyi_named_whole "check --corpus"\|^      pyi_named_whole "check --only"' "$here/bin/pyi")" = 2 ] && ok "N12: pyi check calls it for --corpus and --only" || no "N12: bin/pyi check does not call pyi_named_whole"
+# repr-clojure check --roundtrip --only: a line of no corpus was left by every corpus
+printf 'arbace:a.ae\nnosuch:x.clj\n' > "$t/cl.only"
+( root=$here only=$t/cl.only; f() { eval "$(sed -n '/# every listed line names a corpus of this run (judges-named-1223)/,/^  fi$/p' "$here/bin/lib/repr-clojure/check")"; echo reached; }; f ) > "$t/cl.out" 2>&1
+grep -q '^   FAIL repr-clojure check --only nosuch: no corpus' "$t/cl.out" && ! grep -q reached "$t/cl.out" && ok "N12: repr-clojure check --only: a line of no corpus fails by name" || no "N12: repr-clojure check --only: $(tail -2 "$t/cl.out")"
+# wai check --only and wai go --list of none: an empty plan and no row passed
+mkdir -p "$t/wt/ts"; echo '# none' > "$t/wt.none"
+( eval "$(fn check "$here/bin/wai")"; edn() { echo ts; }; tree=$t/wt wai_dir=$t/wt/w results=r classes=c controls=k; light() { echo reached; return 1; }; check "" "$t/wt.none" ) > "$t/wt.out" 2>&1
+grep -q '^   FAIL wai check: --only names no script' "$t/wt.out" && ! grep -q reached "$t/wt.out" && ok "N12: wai check --only of a list of none fails" || no "N12: wai check --only of none: $(tail -2 "$t/wt.out")"
+( eval "$(fn gorun_check "$here/bin/lib/wai/go-run.bash")"; wai_dir=$t/wt/g gorun_dir=$t/wt/gd gorun_results=r; light() { echo reached; return 1; }; gorun_check "" "$t/wt.none" ) > "$t/wg.out" 2>&1
+grep -q '^   FAIL wai go: .* names no program' "$t/wg.out" && ! grep -q reached "$t/wg.out" && ok "N12: wai go --list of none fails" || no "N12: wai go --list of none: $(tail -2 "$t/wg.out")"
+mkdir -p "$t/wt/goroot/test"; : > "$t/wt/goroot/test/a.go"; printf 'a.go\nno.go\n' > "$t/wt.go"
+( eval "$(fn gorun_check "$here/bin/lib/wai/go-run.bash")"; wai_dir=$t/wt/g2 gorun_dir=$t/wt/gd2 gorun_results=r goroot=$t/wt/goroot; light() { echo reached; return 1; }; gorun_check "" "$t/wt.go" ) > "$t/wg.out" 2>&1
+grep -q '^   FAIL wai go no.go: named' "$t/wg.out" && ! grep -q 'wai go a.go' "$t/wg.out" && ! grep -q reached "$t/wg.out" && ok "N12: wai go --list: a name of no program fails by name" || no "N12: wai go --list: $(tail -2 "$t/wg.out")"
+# the bin/repr-* selections (the review of judges-named-2-1223): each dropped a name its run had none of. Each driver's own
+# lines, extracted, on stubs: no driver is run (one not refusing would run its corpus)
+. "$here/bin/lib/core/named.bash"
+printf 'a/x#s\na b/c  # note\n' > "$t/nh.have.list"; printf 'a/x#s\na b/c\nz\n' > "$t/nh.have"
+named_held who "$t/nh.have.list" "$t/nh.have" > "$t/nh.out" 2>&1; rc=$?; printf 'a/x\n' > "$t/nh.cut"; named_held who "$t/nh.cut" "$t/nh.have" >> "$t/nh.out" 2>&1; rc2=$?
+[ $rc = 0 ] && [ $rc2 = 1 ] && grep -q '^   FAIL who a/x:' "$t/nh.out" && ok "N12: named_held: a # and a space inside a name are the name's, a note is not" || no "N12: named_held: $rc $rc2 $(cat "$t/nh.out")"
+named_held who "$t/nc.none" "$t/nh.have" > "$t/nh.out" 2>&1; rc=$?; [ $rc = 1 ] && grep -q 'names nothing' "$t/nh.out" && ok "N12: named_held: a list of none refused" || no "N12: named_held of none: $rc $(cat "$t/nh.out")"
+# picks FILE FROM TO: the lines of FILE from the one holding FROM to the one holding TO (both fixed strings)
+picks() { awk -v a="$2" -v b="$3" 'index($0, a) { on = 1 } on { print } on && index($0, b) { exit }' "$1"; }
+held() { # LABEL NAME-SAID SCRIPT-TEXT: SCRIPT fails and names NAME
+  local out rc
+  out=$( root=$here; set +u; [ -n "$3" ] || exit 0; eval "$3" 2>&1 ); rc=$?
+  [ $rc != 0 ] && printf '%s\n' "$out" | grep -q "FAIL.*$2" && ok "N12: $1 fails a name of none" || no "N12: $1: rc $rc $(printf '%s\n' "$out" | tail -2)"
+}
+sel=$t/sel; mkdir -p "$sel"; printf 'a\nnosuch\n' > "$sel/only"; printf 'a\t/a\tc\nb\t/b\tc\n' > "$sel/lst"
+f=$here/bin/repr-asm
+held "repr-asm lld-check --only" nosuch "lld() { only=a,c/b,nosuch lst=$sel/lst; $(picks "$f" 'named_held "repr-asm lld-check --only"' '|| exit 1')
+ }; . \"$here/bin/lib/core/named.bash\"; lld"
+grep -qF 'objv_only_whole "$only" "$vl" || exit 1   # (judges-named-1223)' "$f" && grep -qF 'objv_rows_whole "$vl" "$work/objverdict.edn" mc-x86-objverdict' "$f" \
+  && [ "$(grep -cF '<(named_lines "$only") "$vl" > "$asm_tmp/only.list"' "$f")" = 2 ] && ok "N12: repr-asm object-verdict --only on amd64 holds its names and rows" || no "N12: repr-asm amd64 object-verdict --only"
+# amd64's judge of a partial run: judged (a recorded row not run is no failure, a lost line is), nothing written
+printf '[\n["c/a" {:stated 1 :met 1 :by {}}]\n["c/b" {:stated 1 :met 1 :by {}}]\n]\n' > "$sel/res.edn"; cp "$sel/res.edn" "$sel/res.was"; printf '[]\n' > "$sel/classes.edn"
+judge() { ( root=$here; . "$here/bin/lib/tools.bash" && arbace_tool -m arbace.asm.amd64.objcheck judge "$sel/res.edn" "$sel" "$sel/classes.edn" "$1" ) > "$sel/judge.out" 2>&1; }
+printf '{"c/a" {:stated 1 :met 1 :by {}}}\n' > "$sel/objverdict.edn"; judge --partial; rc=$?
+printf '{"c/a" {:stated 1 :met 0 :by {}}}\n' > "$sel/objverdict.edn"; judge --partial; rc2=$?
+[ $rc = 0 ] && [ $rc2 != 0 ] && cmp -s "$sel/res.edn" "$sel/res.was" && ok "N12: amd64's object judge judges a partial run and records nothing of it" || no "N12: amd64 partial judge: $rc $rc2 $(tail -3 "$sel/judge.out")"
+# roundtrip-corpus: a list naming one file of the key and one of none
+printf '#list k\nc/a\t/a\nb\t/b\n' > "$sel/cpp.list"; printf 'c/a  # note\nc/nosuch\n' > "$sel/cpp.only"
+held "repr-cpp roundtrip-corpus --only-list" c/nosuch "corpus=c list=$sel/cpp.list only_list=$sel/cpp.only work=$sel; $(picks "$here/bin/lib/repr-cpp/roundtrip-corpus" '. "$root/bin/lib/core/named.bash"' '"$list") || exit 1')"
+printf 'a\nnosuch\n' > "$sel/only"
+held "repr-mlir attrs --only" nosuch "attrs_only=$sel/only attrs_list=$sel/lst attrs_work=$sel; $(picks "$here/bin/lib/repr-mlir/attrs.bash" '. "$root/bin/lib/core/named.bash"' '> "$attrs_work/only.tsv"')"
+mkdir -p "$sel/d"; cp "$sel/lst" "$sel/d/run.tsv"
+held "repr-mlir diag check --only" nosuch "diag_only=$sel/only work=$sel/d; $(picks "$here/bin/lib/repr-mlir/diag.bash" '. "$root/bin/lib/core/named.bash"' '> "$work/list.tsv"')"
+printf 'pkg/src/A.hs\nB.hs\npkg/No.hs\n' > "$sel/hs"
+held "repr-haskell roundtrip --only-list" pkg/No.hs "corpus_plan_raw() { [ \$2 != modules ] || printf 'pkg\td\tf\tsrc/A.hs src/B.hs\n'; }; $(fn haskell_listed_held "$here/bin/repr-haskell")
+ haskell_listed_held c $sel/hs"
+printf 'x/a.py\ny/a.py\n' > "$sel/py"
+held "repr-python --only-list, a corpus of no run," y "$(fn only_held "$here/bin/repr-python")
+ ONLY=$sel/py; only_held x"
+held "repr-ocaml roundtrip --only-list, a corpus of no run," y "f() { local ids=(x); ONLY_LIST=$sel/py; $(awk 'index($0, "# (judges-named-1223) every listed id") { on = 1; next } on { print } on && /^  fi$/ { exit }' "$here/bin/repr-ocaml")
+ }; f"
+# an empty value ran everything: each option refuses it
+miss=
+for g in 'repr-asm|repr-asm object-verdict: --only names nothing|2' 'repr-asm|repr-asm lld-check: --only names nothing|1' 'repr-llvm|repr-llvm check: --only names nothing|1' \
+  'repr-haskell|repr-haskell: --only names nothing|1' 'repr-haskell|repr-haskell: --only-list names nothing|1' 'repr-ocaml|repr-ocaml: --only-list names nothing|1' \
+  'lib/repr-mlir/attrs.bash|repr-mlir attrs: --only names nothing|1' 'lib/repr-mlir/diag.bash|repr-mlir diag check: --only names nothing|1'; do
+  IFS='|' read -r file msg want <<< "$g"
+  [ "$(grep -cF "$msg" "$here/bin/$file")" = "$want" ] || miss="$miss [$msg]"
+done
+[ -z "$miss" ] && ok "N12: the bin/repr-* selections refuse an empty value" || no "N12: no refusal of an empty value:$miss"
 echo "core-cures-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail

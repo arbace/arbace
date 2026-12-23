@@ -70,7 +70,14 @@ bunc_expectations() {
 bunc_plan() {
   local work=$1 tree=$2 only=${3:-}
   bunc_expectations "$tree" "$(bunc_modifiers)" > "$work/expectations.tsv"
-  if [ -n "$only" ]; then grep -v '^#' "$only" | grep . | LC_ALL=C sort -u; else bunc_list "$tree"; fi |
+  # a name that is no test file of the tree fails by name (judges-named-1223), before the pipeline, whose subshell could not
+  if [ -n "$only" ]; then
+    . "$root/bin/lib/core/named.bash" || return 1
+    named_unjudged "jsi bun check" "$only" <(bunc_list "$tree") || return 1
+  fi
+  if [ -n "$only" ]; then
+    named_list "$only" | LC_ALL=C sort -u
+  else bunc_list "$tree"; fi |
     awk -F'\t' 'NR == FNR { e[$1] = $2; next }
       { r = "run"; for (p in e) if (index($0, p)) { r = "expectations: " e[p]; break }; print $0 "\t" r }' "$work/expectations.tsv" - \
     > "$work/files.tsv"
@@ -231,7 +238,7 @@ bun_corpus_main() {
   t0=$(date -u +%s)
   if [ -z "$judge_only" ]; then
     jsi_work_clear "$work" || exit 2
-    bunc_plan "$work" "$BUNC_TREE" "$only"
+    bunc_plan "$work" "$BUNC_TREE" "$only" || exit 1
     echo "jsi bun check: $(grep -c . "$work/files.tsv") files planned, $(grep -vc $'\trun$' "$work/files.tsv") taken out by expectations.txt; $jobs at a time"
     bunc_run "$work" "$jobs"
     bunc_caps_check "$work" || exit 1
