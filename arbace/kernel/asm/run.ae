@@ -7,6 +7,7 @@
             [arbace.kernel.asm.flat :as flat]
             [arbace.kernel.asm.meaning :as m]
             [arbace.kernel.c :as c]
+            [arbace.asm.arm64.decode :as d]
             [arbace.asm.elf :as elf]
             [arbace.asm.link :as link]
             [arbace.string :as str]))
@@ -101,12 +102,13 @@
   ADDRESS}}, REGISTER a number's name without its width (X14 and W14 are \"14\"). A forward flow over each function's instructions (the edges
   of a fall through and of a branch's place, within one :in, and from each jump through a register to each place nothing else leads to
   and to each of CASES, the places its switches were found to have, whatever else leads there): an address is known at an instruction
-  when every path in agrees on it. A write of the register (its first operand, a pair's second, a written-back base), a call (all but x19
-  to x29 and SP), or two paths that differ forget it, and a place that another function falls or branches to knows nothing (gcc's .cold
+  when every path in agrees on it. A write of the register (every general register among the decoder's outs of its record: a load's, a
+  pair's two, a written-back base, a store-exclusive's status, an atomic's old value, CASP's pair; and SVC's x0), a call (all but x19 to x29
+  and SP), or two paths that differ forget it, and a place that another function falls or branches to knows nothing (gcc's .cold
   parts). (CRS23 arm64-diff: clang hoists a switch's adr out of its loop, and a load of its table may follow a call or a join; the
   reading of a073 found a case reached by a fall through as well, and a place reached from another function.)"
   [insns cases]
-  (let [reg (fn [r] (when (symbol? r) (let [s (str r)] (if (#{"SP" "WSP"} s) "SP" (subs s 1)))))
+  (let [reg (fn [r] (when (symbol? r) (let [s (str r)] (case s ("SP" "WSP") "SP" "FP" "29" "LR" "30" (subs s 1)))))
         imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))
         stops #{"B" "BR" "BRAA" "BRAAZ" "BRAB" "BRABZ" "RET" "RETAA" "RETAB" "BRK"}
         calls #{"BL" "BLR" "BLRAA" "BLRAAZ" "BLRAB" "BLRABZ"}
@@ -114,20 +116,25 @@
         succs (fn [a]
                 (let [{:keys [insn next to in]} (get insns a)]
                   (filter #(= in (:in (get insns %))) (concat (when (integer? to) [to]) (when-not (stops insn) [next])))))
+        ;; the general registers an instruction writes: those among its record's outs (the decoder's operands, outs first), a pair
+        ;; (CASP's XSeqPair, a number) both of its registers (the reading of a51b: LDXP's second, CASP's pair); the control :writes-first,
+        ;; its first operand alone
+        written (fn [insn ops]
+                  (let [outs (count (:outs (get (:insns (d/table)) insn))) types (mapv :type (d/slots-of insn))]
+                    (if (= flat/*mutant* :writes-first)
+                      (keep reg (take 1 ops))
+                      (mapcat (fn [o ty] (cond (and (symbol? o) (re-find #"^(X|W|SP$|WSP$|FP$|LR$)" (str o))) [(reg o)]
+                                               (and (integer? o) (re-find #"SeqPair" (str ty))) [(str o) (str (inc (long o)))]))
+                              (take outs ops) types))))
         out (fn [a s]
               (let [{:keys [insn ops to]} (get insns a) r (reg (first ops))]
                 (cond (calls insn) (select-keys s saved)
-                      ;; a store-exclusive writes its status register, a system call x0 (the reading of a073)
-                      (re-find #"^STL?X[RP]" insn) (dissoc s r)
+                      ;; a system call writes x0 (the reading of a073)
                       (= insn "SVC") (dissoc s "0")
                       (= insn "ADR") (if (integer? to) (assoc s r (long to)) (dissoc s r))
                       (= insn "ADRP") (assoc s r (+ (bit-and (long a) (bit-not 0xfff)) (* 4096 (long (second ops)))))
                       (= insn "ADDXri") (if-let [v (get s (reg (second ops)))] (assoc s r (+ (long v) (long (imm (nth ops 2))))) (dissoc s r))
-                      (re-find #"^(ST|CB|TB|B$|Bcc|BR|RET|PRFM|DMB|DSB|ISB|NOP|HINT|SUBS[WX]r.$|ADDS[WX]r.$|ANDS[WX]r.$)" insn)
-                      (let [s (if (re-find #"^ST.*(pre|post)$" insn) (dissoc s (reg (second ops))) s)]
-                        (if (and (re-find #"^(SUBS|ADDS|ANDS)" insn) (not (#{"WZR" "XZR"} (str (first ops))))) (dissoc s r) s))
-                      :else (let [s (dissoc s r) s (if (re-find #"^LDP" insn) (dissoc s (reg (second ops))) s)]
-                              (if (re-find #"(pre|post)$" insn) (dissoc s (reg (nth ops (if (re-find #"^LDP" insn) 2 1)))) s)))))
+                      :else (apply dissoc s (written insn ops)))))
         direct (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (succs a))) {} (keys insns))
         foreign (set (for [a (keys insns) :let [{:keys [insn next to in]} (get insns a)]
                            t (concat (when (integer? to) [to]) (when-not (or (stops insn) (calls insn)) [next]))
@@ -151,7 +158,8 @@
         (let [ps (preds a) seen (filter #(contains? ins %) ps)]
           (if (and (seq ps) (empty? seen))
             (recur ins (disj todo a))
-            (let [i (if (foreign a) {} (join (concat (when (contains? ins a) [(ins a)]) (map #(out % (ins %)) seen))))
+            ;; the control :foreign-ignored, a place another function leads to as any other
+            (let [i (if (and (foreign a) (not= flat/*mutant* :foreign-ignored)) {} (join (concat (when (contains? ins a) [(ins a)]) (map #(out % (ins %)) seen))))
                   changed (not= i (get ins a ::none))]
               (recur (if changed (assoc ins a i) ins) (into (disj todo a) (when changed (succs a)))))))
         ins))))
@@ -222,7 +230,8 @@
     (when (some #(arm64-loads (:insn %)) (vals insns))
       (loop [cases #{}]
         (let [tos (set (cases-of (arm64-addresses insns cases)))]
-          (if (every? cases tos) tos (recur (into cases tos))))))))
+          ;; the control :cases-once, the first round's alone
+          (if (or (every? cases tos) (= flat/*mutant* :cases-once)) tos (recur (into cases tos))))))))
 
 (def ^:private differences
   "How a compiler's switch in code for any address keeps its cases, by the instruction set's directory: (fn [O CODE]) the addresses that O's tables of
