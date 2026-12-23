@@ -2253,3 +2253,22 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **A NaN with its sign** written by Haskell and read bit for bit by OCaml is among bound-diff's kept programs.
 - **Rust:** the front end assembles the candidates of a method as rustc's probe does: the traits in scope, a bound's or an object's own trait at its step, several bounds of one trait kept until the arguments decide, impls whose where clauses fail left out, std's private and unstable items hidden (`std_hidden.ae`, generated from the pinned rustc's metadata and bound to the interface it was made with). Two non-authors' readings, their findings cured; the known limits are named one by one in SPEC §15.5.
 - **Judged on the branches:** the scoped rows of the three processors, 0 failed; Rust's essential, its core files and the compile checks, 0 failed.
+
+## 2026-12-23 17:44 UTC: Class files whose exception table has no nesting run on the core (class-kept-1223)
+
+- **What was missing:** 469 of round 1's random class programs had a method kept as repr/jvm's forms, not lowered, because two of its handlers' ranges cross or an outer row stands before an inner one. The JDK's own tests and other compilers write such tables; javac doesn't.
+- **What is done now:** the code is cut at every row's start and end, and each interval holds every row that covers it in the table's order, which is the order HotSpot searches (JVMS 2.10). An instruction is lowered once; only rows are copied. A table that nests keeps its form, so javac's units don't move. SPEC §55.
+- **Kept programs:** three of the 469, with HotSpot's own lines, run here on Java 26 with and without its compiler: byte for byte the recorded ones.
+- **class-diff's judge** gave a refused statement of a cut program another row's name; it marks its own now.
+- **Mutants:** the tables kept again, an interval holding its first row alone, and an interval's rows in reverse. The kept run doesn't see the second in two of its three programs; A4's own check does.
+- **Read by two non-authors**, their findings cured. Judged on the branch: jvm-sample 267, 0 failed; the kept run; one compile check, 58 sources, 0 failed.
+
+## 2026-12-23 17:44 UTC: Random programs of the flat dialect written as itself; C's options that move a layout; stale classes retired (flat-diff-1223, crops-silent-2-1223)
+
+- **flat-diff:** the other random sets reach the flat dialect only through a language's front end: 282 of its operation keys by a census. A generator writes the dialect itself, ten families: odd widths (s7, u33, s48, u63, b), wide integers, and what no front end emits. Six roads judge one another: ci, the evaluator, flatc's Go, and the native emitter off, on and by loop.
+- **Judged:** 3,000 programs by six roads on arm64; on amd64 11 sets of 20 programs by five roads, 0 differ. SPEC §54.
+- **What the kept check pins:** each seed's outcome on each road, what the emitter left to the evaluator, and the row that catches each planted fault. A timeout is no catch any more. One plant, a register not stored, was only ever caught by a timeout and is now said to be uncaught.
+- **On amd64** the kept check passed at the merged head with the lines pinned on arm64 (70 s at a load of 105).
+- **What it doesn't see:** a function that the loader refuses at run time. A non-author showed 29 functions running whole on the evaluator with equal output. native-floor-1223 counts at run time and these roads take it.
+- **C's options:** `-funsigned-bitfields` is modelled, with gcc's rule that a typedef written `signed` stays signed. Options that change a layout or an arithmetic rule and are not modelled are refused by name from one table, for C and C++. The route that runs a program from a list still loses a refused option: c-options-1223 cures it.
+- **Records:** classes of C, C++, Haskell and Java that no non-pass needed any more are gone.
