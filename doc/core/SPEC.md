@@ -31813,10 +31813,16 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
 Leftovers' row 36, the design approved as sent (2026-12-23): threads are the evaluator's own tasks (crt's scheduler passes one baton, CS11 (a); ci's
 `__clone` starts a Thread), the thread pointer is the machine's register, and the native executable refuses threads by name.
 
-- **Which programs**: one whose text may call `clone`, by the number its block knows or by a number not known (the hook's `:clones`, as `:takes` is
-  mprotect's), and on amd64 `fork` and `vfork` besides. In every other program nothing changes: its unit is what it was, byte for byte (of the 104
-  units of the three judges' files, 98; the others are rv64i's two of threads and the four that call by a number memory holds, `noexecnum` on each
-  instruction set and riscv64's `protectnum`, which end as before).
+- **Which programs**: one whose text calls `clone` by a number its block knows (the hook's `:clones`), and on amd64 `fork` and `vfork`
+  besides. A call by a number not known there is taken for none, as `:signals` takes one for no rt_sigaction (main's ruling at this merge;
+  before it such a call made the program one of threads, mach-real's `noreturn` 1,327 lines of unit then 2,034): the program is lowered
+  with no thread, and if that call is a clone or a fork when it runs, mach$ecall traps it by name, "a clone whose number was not known
+  where it was lowered" (amd64's fork and vfork: "a fork of the process: ci runs one"). Those checks are in a program that has such a call
+  alone, one `when` a number (16 lines of unit on arm64 and riscv64, 48 on amd64's three): arm64's `noreturn`, `noreturn-pad` and amd64's,
+  each `noexecnum` and riscv64's `protectnum` differ from main's units by them alone (13:31 UTC); every other program without a thread
+  is its unit as before, byte for byte.
+  `mach-arm64-clonenum` (clone of a thread by a number memory holds: the named trap; this processor makes the thread) with the control
+  `:clone-unknown-passed` (the named trap left out: the general one, a system call this judge does not pass on).
 - **The state is each thread's**: the static of kind 2 (ci's thread-local, a `(g 0)` the running thread's), with two words more, `:after` and `:budget`.
 - **`clone` of a thread** (`CLONE_VM` and `CLONE_THREAD`, no `CLONE_VFORK`; the flags musl's `pthread_create` passes): the calling thread stores the cells
   that the instruction after the call reads, its return address and that place (`:after`). The judge maps a block of 1 MiB and copies the state into its
@@ -31886,7 +31892,8 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   one call of `mach$yield` at each hint.
 - **Named limits**: a threaded row must be race-free, its output the same whatever the order of the threads. crt's schedule is not the processor's
   (§47.8), and contention is witnessed by neither. A thread's block is never unmapped. amd64's `arch_prctl` is not passed on, so a program
-  that sets FS for its main thread so traps as now. Signals among threads: the merge's items below.
+  that sets FS for its main thread so traps as now. A clone by a number not known where it is called makes no thread: it traps by name
+  (`mach-arm64-clonenum`, above). Signals among threads: the merge's items below.
 - **Decisions, built as recommended, not ruled**: the budget, 10,000; the store-conditional as a place that counts; one `mach$thread` that goes on at
   the place in the state, not a function for each call; `set_robust_list` answered 0; the switch witnessed in the lowered text by the last thread past
   a place where one may happen, not by a count of crt's scheduler (which the text cannot read without a call of the runtime's own: the same rule, no
