@@ -2246,7 +2246,10 @@
                         (let [e {:p (list :index (:p (:arr arr)) ix) :t (:c.type (attrs op)) :r (when-not (:c.type (attrs op)) (second (place-r (:arr arr))))
                                  :fx (fx arr i)
                                  :local (:local (:arr arr)) :static (:static (:arr arr)) :sstatic (:sstatic (:arr arr)) :unsafe (:unsafe (:arr arr)) :smut (:smut (:arr arr)) :union (:union (:arr arr))
-                                 :vix (or (nil? (:c i)) (:vix (:arr arr)))}]
+                                 :vix (or (nil? (:c i)) (:vix (:arr arr)))}
+                              ;; an element that may be one past the last, whose address alone is C's (flat.addr)
+                              n (nth (place-r (:arr arr)) 2)
+                              e (if (and (some? (:c i)) (integer? n) (neg? (compare (:c i) n))) e (assoc e :past {:p (:p e) :arr (:arr arr) :i i}))]
                           ;; item 481's last commit: an element of a value's array (:rvalue) a value too; no place op
                           ;; consuming it, read
                           (if (:rvalue (:arr arr))
@@ -3488,7 +3491,13 @@
                                      (when-let [l (:local p)]
                                        (swap! *f* update :mut conj l)
                                        (when (va-t? (:r p)) (swap! *f* update :va-addr (fnil conj #{}) l)))
-                                     (let [f (list '&raw 'mut (or (:sbase p) (:p p)))]
+                                     (let [;; `&a[n]`, n the array's length: C's address one past the last, where a Rust index is out of
+                                           ;; bounds (rustc's refusal of a constant one, a panic else): the first's moved by n.
+                                           ;; C2R_FAULT addr-past: the index
+                                           q (:past p) et (when q (second (place-r (:arr q))))
+                                           f (if (and q (= (:p q) (:p p)) (not (fault? "addr-past")))
+                                               (offset-form {:e (list 'as (list '&raw 'mut (or (:sbase (:arr q)) (:p (:arr q)))) (ty-form {:ptr et})) :t {:ptr et}} (:i q) '+)
+                                               (list '&raw 'mut (or (:sbase p) (:p p))))]
                                        ;; a whole static's address: constant, a static's initializer may hold it (§15.3)
                                        (if (static-part? p)
                                          {:e (in-unsafe (part-addr f)) :t (rtype (:c.type a)) :caddr true}
