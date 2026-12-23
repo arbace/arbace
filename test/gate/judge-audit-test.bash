@@ -62,6 +62,16 @@ printf '{:units 2 :pass 1 :fail 0 :refused {:shape 1}\n :failing []}\n' > "$r/te
 must pass "go: the record's counts" "" trip go "" 'a\tpass\t-\t1\t\nb\trefused\tshape\t1\tx\n'
 rm "$r/test/core/kernel/go-results.edn"
 
+# python's ir rows (arbace.kernel.python ir-row, judges-named-3-1223): a crash of the reader or the compiler is its own class, crash,
+# never no-ir; the driver fails it by name (the class itself is held by python-sample's controls ir-crash, ir-text, ir-other)
+pyir() { # RAW: the driver over the two samples, the ir verb's rows RAW, the judge passing what it is given
+  root=$r work=$t/work main=$r; local raw=$1; mkdir -p "$work"
+  arbace_tool() { if [ "$3" = ir ]; then printf "$raw" > "$5"; return; fi; awk -F'\t' '{ print $1 "\tpass\t-\t1\t" }' "$6" > "$5"; }
+  . "$L/python" || return 2; run_python --essential
+}
+must pass "python: a source the reader refuses, no-ir" "" pyir 'samples/a.py\tx\tok\t\nsamples/b.py\t-\tno-ir\tnot read: x\n'
+must fail "python: a crash of the compiler, crash" "no refusal by name" pyir 'samples/a.py\tx\tok\t\nsamples/b.py\t-\tcrash\tjava.lang.NullPointerException\n'
+
 # ocaml's programs without a Lambda: the typer's type error is a refusal, its time limit and any other exception a crash
 verdict() { . "$L/judged.bash"; [ "$(typer_verdict "$1" "$t/none" "$t/err")" = no-dump ] || { echo "a crash"; return 1; }; }
 echo 'Execution error (ExceptionInfo) at arbace.repr.ocaml.typer.env/type-error (env.ae:85).' > "$t/err"
@@ -274,6 +284,22 @@ must fail "native control: a missing image" "no image" natc line:sum 'echo sum 1
 must fail "native control: the evaluator refused" "the evaluator's own run" natc line:sum "$nref" 'echo sum 2'
 must fail "native control: the evaluator's own fault" "its fault is the evaluator's" natc 'fault:segmentation fault' "$nseg" "$nseg"
 
+# ---- llvm-native's controls (bin/lib/core/llvm-native-controls' control): flatrun a stub that runs $NATIVE; a control is caught by a
+# run that ended by itself, never by a time limit, a driver that did not start, a refused image, a missing image or no reference
+lnc() { # NATIVE [IMG] [NO-EVAL]
+  local lw=$t/lnc rc=0 flat_exe=$t/flatrun; rm -rf "$lw"; mkdir -p "$lw/controls" "$lw/nodes" "$lw/eval/out"; export NATIVE=$1
+  [ -n "${3:-}" ] || echo 1 > "$lw/eval/out/c.out"
+  eval "$(awk '/^  control\(\) \{$/ { on = 1 } on { print } on && /^  \}$/ { exit }' "$L/llvm-native-controls")"
+  control x c "${2:-$t/x.img}"; return $rc
+}
+must pass "llvm-native control: another output" "" lnc 'echo 2'
+must pass "llvm-native control: a fault's status" "" lnc 'exit 139'
+must fail "llvm-native control: the evaluator's output" "not caught" lnc 'echo 1'
+must fail "llvm-native control: a time limit" "did not end by itself" lnc 'exit 124'
+must fail "llvm-native control: a driver that did not start" "did not end by itself" lnc 'exit 127'
+must fail "llvm-native control: an image refused" "did not end by itself" lnc 'echo "flatrun: internal: native: x" >&2; exit 70'
+must fail "llvm-native control: a missing image" "no image" lnc 'echo 2' "$t/none.img"
+must fail "llvm-native control: no output of the evaluator's" "no output of the evaluator" lnc 'echo 2' "$t/x.img" 1
 
 echo "judge-audit-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo FAILED)"
 exit $fail
