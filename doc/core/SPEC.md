@@ -30047,6 +30047,7 @@ registers are empty, and the precision the control word asks for.
 | CRS23-A7-C2 | a `when` whose condition is a number known in the instruction defines what it sets | a row for each count, or the flags refused | a jump on ZF after a shift by 3 is what compilers write; a count from CL stays refused. Control `:when-open` |
 | CRS23-A7-C3 | `asm judge` fails when a refused section is not stated in its list, or a stated one is not refused | refused sections only printed | it left with 0 when sections were refused, so nothing held their number |
 | CRS23-A7-C4 | the linker leaves out a compressed section that is not loaded, and refuses a loaded one by name | inflating them, as lld does | debug sections alone are compressed in what is linked here, and an executable of ours keeps no debug sections of others |
+| CRS23-A7-C5 | the words of 32 bits at an address in data that an instruction names, taken as distances from it, give places a jump is compared with | the instructions before the jump read as a pattern (CRS23-A5-B15's other way); the switch trapped | the meaning does not rest on it: the jump goes where the value says, and a place too many is a comparison too many. arm64's tables of bytes and halfwords, whose base is an instruction (CRS23-A8-B13), stay trapped |
 
 ### 46.6 Programs on the flat dialect
 
@@ -30062,9 +30063,15 @@ registers are empty, and the precision the control word asks for.
 - **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`). A system call
   leaves the address after it in RCX, and in R11 the flags, which have no defined value here.
 - **`mach-amd64-shift.s`**: jumps on ZF and SF after shifts by a constant, whose row sets the flags inside a `when` (CRS23-A7-C2).
+- **`mach-amd64-switch.s`**: two of a compiler's switches in code for any address, `lea table, movslq, add, jmp`, whose cases no symbol names once the
+  file is linked. The addresses a word of 64 bits holds were places already (§44.7); now so are those a table of 32-bit differences leads to: from each
+  address in data not written that an instruction names, word after word as long as an instruction is there, up to the next such address, and those in the
+  naming function alone (CRS23-A7-C5). musl's `lgammaf_r` jumped to such a place and was trapped as at no function's address; of its 1,350 objects 30
+  functions jump through a register, `printf_core` among them.
 - **An object with a compressed debug section links** (`:compressed`), and one whose compressed section is loaded is refused by name.
 - **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
-  bare number for 128 bits, a register's part no known number (the program's length, `:lines`), a shift's flags taken for perhaps not set.
+  bare number for 128 bits, a register's part no known number (the program's length, `:lines`), a shift's flags taken for perhaps not set,
+  a table of differences not read.
 
 What it found: the lower or upper half of 128 bits taken of a number that fits a slot, as if it stood in 16 bytes; DF, which was a flag and so had no value in a
 called function that copies a string; and `bsf` of 0 (CRS23-A7-B2). **Eight more changes to the values of 128 bits went out again**: a review found
