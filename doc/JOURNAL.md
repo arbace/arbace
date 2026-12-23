@@ -1626,3 +1626,64 @@ CRS23 A10's second part (doc/core/SPEC.md §49.8): what A10 had left refused by 
 - **Limits by name:** a bootstrap of the world's other than the known ones; the checks of a VarHandle's call type, which stage 0's own VarHandle does not make and a build of main will.
 
 Decisions CRS23-A10b-B1 to B4 are built as recommended, not ruled.
+
+## 2026-12-23 05:49 UTC: arm64's 16-byte atomics on the core (crs23-atomics16-1223)
+
+- `casp`, and `ldxp`/`stxp` of X pairs, have their meaning in 128-bit numbers and are lowered to the flat dialect as wide accesses under the scheduler's one-thread rule: one access, which no other thread passes within an instruction (doc/core/SPEC.md §47.8). The native executable refuses them by name.
+- **Judged on an arm64 processor:** 565 instruction records, 8,232 states, none different, 48 controls; 29 programs through the flat dialect, 138 of 593 records met there (16 more than before).
+- **Found on the way:** the meaning's own numbers took the lower 64 bits of a 128-bit value in five places. No record of the table reached four of them, so the review's mutant passed the whole check; seven rows at 128 bits now run with the controls, and a division by 0 there is refused by name.
+- Reviewed by a non-author: one medium finding (those rows), cured.
+
+Decision CRS23-A8c-B1 is built as recommended, not ruled.
+
+## 2026-12-23 05:49 UTC: the JVM crop's own leftovers: monitors, lambdas, nests, sealed classes, frames (jvm-left-1223)
+
+- **A frame's monitors** are kept as HotSpot's interpreter keeps them (JVMS 2.11.10): a method that returns or throws with one held, or releases one it does not hold, gets IllegalMonitorStateException and the monitors are released, so no thread waits for a frame that ended. In the class-file interpreter and in b2j alike.
+- **Lambdas of `super::m` and of private methods,** nest hosts and members, `Class.isSealed` with its permitted subclasses, and the error when a class extends a sealed one that does not name it.
+- **`bin/repr-jvm print --frames`** writes the StackMapTable of a class the text has none for. Java 26 links 176 of the 178 classes it wrote for the review; the other two are ill-typed on purpose.
+- **The review** (non-author) found that isSealed answered false without a word, by the loader even in a build, where the document said the opposite; a synchronized method that released its own monitor and then took another failed; and a frame that Java refuses. All cured. An executable whose runtime cannot record a sealed class now refuses it by name.
+- **Owed at a build,** named so in their rows: the fixtures monitor-held, lambda-special, nests, sealed and class-attributes; the records of stack traces may move, since a class file's frames name their source file now.
+
+Decisions JVL-1 to JVL-9 are built as recommended, not ruled.
+
+## 2026-12-23 06:00 UTC: every hand-written list of controls is compared with its source (core-lists-1223)
+
+- crs23-a10b found fourteen controls of jvm-eval that were defined and never run while its step passed. One helper (`bin/lib/core/control-list.bash`) now compares the list of each verb that writes one by hand with what its source defines, in both directions, and holds each listed control to a result: java-klass, java-emit, bound-sample, managed-sample and jvm-eval.
+- **No gap was found in any of the five.** Listed and defined: 22 and 22, 18 and 18, 27 and 23 (with families), 9 and 9, 40 and 40.
+- `--controls-list-only` of each verb compares the lists alone and builds nothing. `test/gate/control-lists-test.bash` (17 s) plants faults in the sources, in the lists and in the helper itself, and each must fail by its name.
+- Where the controls are only arms of the source's code, a pattern reads them, and every mention of a control that no pattern reads fails by file and line.
+- **Owed at the final head:** the five verbs' whole steps, java-emit's controls and world by hand.
+
+Decisions CL1 to CL4 are built as recommended, not ruled.
+
+## 2026-12-23 06:21 UTC: the C runtime's edges of pages, pipes and stacks (crt-four-1223)
+
+- **A read or write that runs into a page it may not touch** moves what Linux moves, by whole pages for a pipe and by bytes for a file, waits where Linux waits (a full pipe drained by another thread or by a child), and gives EFAULT where nothing was moved. `pipe` and `pipe2` into a bad buffer leave no descriptor open.
+- **`mremap` moves a page's protection with it** and refuses a range of two protections; **`mprotect`** checks its arguments in Linux's order.
+- **A thread's stack** may lie over several adjacent mappings and ends at its guard page: the program's own SIGSEGV handler runs there, where crt ended the program before.
+- Every row was run by gcc on Linux on this host and gave the same lines; both of ci's routes on the Mac: 128 of 128, 77 compiled. Reviewed by a non-author in three rounds, each mutant that lived given its row; the last cures read by the main session.
+- **Not in it:** a signal that interrupts a waiting write, `signalfd` and the thread a signal goes to (crt-signals-1223), and a system call's span over two mappings in the other runtimes (mem-w-1223).
+
+## 2026-12-23 06:22 UTC: the core's Go twin, built whole again, and a loop with no variables (j2g-order-cure-1223)
+
+- `bin/core-kernel corejrt-build` ran once since the runtime grew: 1,556 s, the largest process 22.4 GiB (arbace/jrt's compile, then arbace/lang's). Its header says so now; two earlier tries at 10 and 13 GiB were killed. No gate step builds the twin.
+- The check of Java's order over the core found an old fault there: the twin refused a `continue` in a loop with no variables, Clojure's `(loop [] … (recur))` too, by name and not in silence. Cured in `go/arbace/corejrt/load.ae`, with a loop probe in clojure-check that failed before.
+- On the cured twin: 322 of 323 rows of Java's order; the one left is the seed's own `getSimpleName`, right in a build of main, so it waits for the next seed.
+
+## 2026-12-23 06:26 UTC: C printed as Go passes Go pointers where the facts allow it (refs-go-1222)
+
+- **A pointer parameter that every caller fills with the address of an object or an array's element** is printed as a Go pointer or a slice, by the use maps of cfacts, which c2r shares (doc/core/SPEC.md §15.7.3). A program's parameters are tried in rounds: a call that cannot give a Go pointer declines the parameter, and the rounds end when none is declined. The switch is `CGO_REFS`, off by default.
+- **20 rows** with their recorded lists; each printed program runs as ci does.
+- **The review** (a non-author, twice) found that a parameter without a name took another one's place, that the units' store declined parameters it had not asked about, and that the SPEC called the guard against that redundant. Each has its row now, the store's one raised cold and warm. A parameter declined only for its caller's sake is tried again (one more printed); `(&n->in)->c` stays a named limit.
+- **Owed at the final head:** cgo-sample with its controls, the whole sample with the switch off, and the records of the rungs and the idiom with the switch off and on.
+- The census over the 78 programs of the rungs follows the landing; before slices it printed 7 of 140 parameters.
+
+The choices of §15.7.3 are built as recommended, not ruled.
+
+## 2026-12-23 06:33 UTC: small rows of the second sweep (small-rows-2-1223)
+
+- **Refusals that ended well:** `bin/clojure-tests --java-fixtures verify`, `bin/java-check`'s forms and `bin/javad vendor convert` ask for the converter's tool once, before anything is read or written, and refuse by name; a tool gone stale in the middle left an empty `:host` in a provenance.
+- **JavaScript's page shim:** `Response.text()`, `json()` and `Blob.text()` decode as the Encoding standard says: one byte order mark left out, one U+FFFD for each malformed part. Four rows failed before; `jsi shim --check` 49 pass, 113 of 113 controls held.
+- **A control that proved nothing:** managed-js's `skip-handler` never built for JavaScript's target; it builds now and is found at `bigmix`.
+- The prune of kept builds knows directories named by 32 hex digits too; stale sentences of three documents corrected, the JVM's monitors among them.
+- **Left:** test/gate/loads.edn lacks three files until an audited run (`bin/gate --loads-update`). Owed: core-js-run-shim's record, one rebuild of C++'s runtime for ci (its key moved by a comment).

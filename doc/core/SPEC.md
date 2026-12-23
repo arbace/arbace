@@ -3001,8 +3001,8 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
 - The five machine causes: varargs definitions (a Go `...ci.Arg` rung; taken by queue 803, §14.11), GNU vectors (built, CR4b-Q26), and the
   no-`main` unit's statics and strings.
 - The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins.
-- The cfacts factoring: the facts the census and the raiser each read off the unit, written once (SPEC §15.7, K2-Q11, on
-  core-k2-1216; steps 1 and 2 built since, 6f2d96c79 on, cfacts-1222, §15.7; step 3, c2r's, remains).
+- The cfacts factoring's step 3 (SPEC §15.7, K2-Q11): c2r to require `arbace.kernel.cfacts` alone; it still requires census
+  and cgo. Steps 1 and 2 are built (cfacts-1222): census's and cgo's facts are cfacts'.
 - §11.7's Q9 and CR4b-Q1-Q13 are ruled.
 
 ### 14.11 As built (queue 803, 2026-12-18): the machine-only functions
@@ -4873,7 +4873,8 @@ enumeration as its type); `wrap-n`: `wrap-bits`; `fold-int`: the same for + - *,
 `arbace.kernel.cfacts/pointer-params` answers, for each named pointer parameter of each function of a raised unit (not of the
 functions nested in one, nor of a parameter without a name, which the function cannot use), what the function does with it, what
 every call of the unit gives it, and one shape or the first cause that forbids one. No address of C becomes a reference by it
-anywhere else: a pointer in a local, a structure or a static stays what it is. Nothing is printed from it yet.
+anywhere else: a pointer in a local, a structure or a static stays what it is. c2r prints from it behind a switch
+(§15.7.2), and cgo behind its own (§15.7.3).
 
 **The interface**, which c2r and cgo read: `(pointer-params UNIT)` or `(pointer-params UNIT OPTIONS)`.
 - UNIT is `cstruct/raise`'s value, `{:forms [...]}`, before a printer changes it (the answers name operations by their `:id`). It is
@@ -5236,6 +5237,120 @@ body of core the pack rust-c2r-core lacks is said NOT JUDGED, and counted). The 
 null-able one printed as none), `ref-order` (an argument left beside the borrow of its object), `ref-offset` (a slice's offset
 dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (a union's members lent: refused by the fixture's pins; since the facts know that a union's members overlap no run shows it), `ref-cell` (two `&mut` of one object), `ref-twice` (a null-able parameter never named once), `ref-threads` (references in a program that starts threads: refused by the pins), `ref-effect` (an effect in a place not seen), `ref-place` (a parameter found by its place among the
 named ones), `--mutants` (five minutes, by hand) changes the text of refs.ae, a guard a time (test/core/c2r-refs-mutants.edn). `ref-long` (a slice of one element too many: the program runs on where it must stop).
+
+#### 15.7.3 cgo's printing of the reference rungs, as built (refs-go-1222, 2026-12-22)
+
+**The switch.** `CGO_REFS=1` (or a fault `CGO_FAULT=ref-...`) turns it on; off, the default, cgo prints what it printed before, byte
+for byte (judged by raising the same programs with the tree before it and after it). The code is `arbace.kernel.cgo.refs` (what is
+asked of cfacts, and settled) and the places in `arbace.kernel.cgo` that read `*refs*` or a value's `:gptr`.
+
+**Step 1, `:ref` and `:ref-mut` to a structure** (`*refs*`'s `step-shapes`). A parameter with one of them whose target is a
+structure with a Go struct (`agg-g`, not frame-only) is printed as Go's `*S`, the function's Go value: `p->m` and `(*p).m` are
+`p.m`, `*p` whole and `p[0]` are `*p`, a member's address passed on is `&p.m`, null tested is `p == nil`. A call gives `&x`, `&x.m`, `&a[k]`
+(and `&a[0]` for an array decayed) of a Go variable, the caller's own `p`, or `(*S)(nil)` for null (`:null` given); the object so
+given stays a Go variable (its address taken only by such calls lets nothing out: `refs/filtered-uses` drops those consumers
+before cgo's fates), read again after every call that may change it. Neither the function's tier nor its argument's is a second
+analysis: cfacts' answer is taken whole, and what cgo then finds it cannot print declines the parameter and cfacts is asked again
+with `:decline`, until nothing more is declined:
+- an argument that is no Go variable (an object in crt's memory, the frame's: its address also taken by something else) or no
+  pointer cgo can print (declined at the raising, `ref-address`, `ref-args`);
+- a parameter of a function left machine (cf2g's): first of those that call none of the others left machine, for a caller may
+  be machine by such a call alone (the review rv-refs-go-2's L1); then, in a round that left none of them, of a function a machine
+  function calls (a caller left machine by such a callee alone is plain again); a function reading a member through a pointer
+  loaded from a printed one (`n->next->v`, one operation of two steps) is left machine, and so is one through `(&n->in)->c`,
+  which Go could print `n.in.c` (L2: a limit, declined and safe);
+- a shape not printed (`:unused`), a slice of one object (`&x`), or a target of no Go value a pointer can name (a union, a structure of no Go
+  struct, a pointer, `_Bool`, `long double`): declined before the raising (`refs/printable`).
+**Step 2, `:out`, and every printed shape to a scalar** (`step-shapes` with `:out`; cgo's `target-ok?` takes an integer or a
+floating type beside a structure). `:out` is printed as `:ref-mut` is, a `*T` to the caller's Go variable, `*p = v` its store: Go's
+pointer form, never the result form (the function's type changed, its stores returned). The pointer form is right on every path,
+the ways that do not return too (longjmp, exit: the review of cfacts-1222's H5, where `:out` was claimed for a store such a way
+follows); the result form is a printer's rewrite of a later slice, when cfacts' `:out` holds on those ways. A scalar target
+(`int *`, `long *`, `double *`) is a Go `*int32`, `*int64`, `*float64`: `*p` read and written, the caller's `&x`, `&a[k]`.
+**Step 3, `:slice` and `:slice-mut`** (`step-shapes` with both). The parameter is Go's `[]T` of its element's Go type (a structure
+of a Go struct, or a scalar as above); `p[i]` is the slice's element, `*p` its element 0, `p->m` element 0's member, `p + k` passed
+on the slice from k (`p[k:]`), `&p[i]` given to a `:ref` the element's address, `p == nil` with `:null`. A call gives the caller's
+Go array from an element on: `a[:]` for the array decayed, `a[k:]` for `a + k` or `&a[k]`, `m[1][:]` for a row, the caller's own
+slice or `p[k:]` of it, `[]T(nil)` for null. An object of one (`&x` to a slice) is declined: Go would need it declared as an array
+of one. **The length parameter stays, always**: `:length` names the bound of the function's loops, not the object's length (a call
+may give fewer than the object holds, `sum(a, 2)` of six), so `len(p)` would change what C computes; the slice's own length is the
+object's (PP2 (b)), so an index past it panics in Go where C was undefined. The faults: `ref-slice-offset` (the slice from the array's
+start, the element's index dropped) and `ref-slice-long` (a slice one element longer than its array, `a[:][k:len(a)+1]`, a panic
+where it is made). cfacts gives no slice of a row of a two-dimensional array (`:row-of-array`): `m[1]` stays crt's.
+
+*Who else calls it* (the review of step 1, H1). cfacts is asked with `:reserved?` the names something outside the unit calls all
+the same: the builder's library names and every name musl defines (`arbace.c.runtime/library`'s `:by-name`), for musl's own code
+calls them by name (alarm calls setitimer, sleep nanosleep): a program's own definition of one keeps its signature
+(`:library-name`).
+
+*The rounds* (H2). Before each raise, every parameter given an object that stays in crt's memory (its address also goes to what
+is no printed parameter's argument: cfacts' `place-fate` over the uses less those, as cgo's fates read them) is declined at once,
+and so, in the same closure, every parameter given an object a declined parameter was given (`refs/crt-declines`): a chain of
+them settles in one round, not one round a link. The row says `refs rounds: N`. Past 16 rounds, or cfacts asked 32 times by
+`refs/settle`, nothing is printed: the program is raised as with the switch off, never with the last round's declines pending.
+*cfacts failing* (M2): the same, nothing printed, and the row says `Go pointers: off; refs off: cfacts failed: MESSAGE`; so does a
+failure of what is read off its answer (the arguments, `crt-declines`): the faults ref-cfacts-throw and ref-refs-throw plant them.
+
+*The census.* With the switch on, `arbace.kernel.cgo sample` writes OUT/refs.tsv beside cgo.tsv: a line a pointer parameter, ID,
+FUNCTION.PARAM and what became of it: `printed SHAPE`; `cfacts CAUSE [DETAIL]` (cfacts' first cause, by its names, the source's
+why beside `:source`); `cgo WHY` (a shape cgo declined: a shape or a target not printed yet, an argument no Go pointer names, an
+object in crt's memory, its function or a caller left machine); or, for a program printed with nothing, `- off WHY`.
+
+*Through a units' store* (§39.6). A raise with printed parameters goes past the store (`*through*` only with no `:refs` in the
+context). Through it, cgostore's own side raises each function again in its own numbers: there every call's operation misses
+`:args` (`(get (:args (:refs *ctx*)) r)`, keyed by the program's numbers), so ref-args declines the call's parameters ("an
+argument of ... no Go pointer") on the round's own `:declined` atom, which the store's asked map hands over as it is; that raise
+is thrown away, its declines are not (the review rv-refs-go-2's F2: cgo-refs-out.c printed seven of its twelve, rv-unnamed.c lost
+u1.p; the runs ci's, precision lost). The store keeps entries that read `:params` and `:args`, data both. The control:
+cgo-refs.txt's `ref-store` rows (cgo_refs_store), cgo-refs-out.c and cgo-refs-unnamed.c raised through a store of their own, cold
+and warm, each list the recorded one; with the guard dropped, cgo-refs-out.c's is seven.
+
+A function with a printed parameter keeps its adapter's name in the program's table, its body a panic: no code of ci's calls it (the
+shapes promise every call is the unit's own). The detail column says `Go pointers: FN.PARAM ...` with the switch on.
+
+**What C has no answer for.** A null given to a parameter without `:null` cannot be: cfacts gives `:null` to every parameter a call
+may give null. A `*p` of a nil `p` is undefined in C and a fault in ci; Go panics (a nil dereference), the status not ci's: such a
+program has no answer.
+
+**The controls**: cgo-controls' refs rows (test/core/kernel/cgo-refs.txt: each fixture raised with the switch on, goi 0, built,
+its run ci's, its `Go pointers:` recorded): cgo-refs-struct.c; cgo-refs-out.c (twelve parameters printed: `:ref` and `:ref-mut`
+of int, long and double, swap's two, `:out` of int, float and a structure, passed on by both; read_g's not, a static object
+given); cgo-refs-order.c (an object read beside a call that writes it through a printed parameter, in the caller and in a callee:
+the reads bound before the call, `:refw`) and cgo-refs-nested.c (nested members, a member array's element, an array member and a
+row decayed), both from the review of step 1; cgo-refs-libc-setitimer.c and cgo-refs-libc-nanosleep.c (a
+program's own libc function musl calls: none printed); cgo-refs-chain.c (twenty links: none, in two rounds); cgo-refs-huge-index.c
+and cgo-refs-size-max.c (cfacts failing on them today: their runs judged, whatever is printed); cgo-refs-list.c (cfacts' re-check's form,
+`f(&p->a->b, &gi.b)`, and a list walked through `&p->next->v`: a pointer loaded on the way is crt's, whatever cfacts answers,
+`ref-address` giving a Go pointer to a Go place alone; and a printed parameter's own chain, `n->next->v`, which had printed `n.v`,
+with its kin (an arrow then a dot into an embedded structure, an array member indexed, the chain stored to and under `&`): each
+leaves its function machine, so getv's `n->v` alone is printed); cgo-refs-slice.c (step 3: sums, fills,
+scales and sorts of a Go array from an element on, an array of structures, a slice passed on as `p[k:]`, `swap(&base[i],
+&base[j])` a `:ref-mut` of a slice's elements, null as `[]int32(nil)`; rowsum's row of a two-dimensional array crt's) and
+cgo-refs-effects.c (an outer index's effect once: `m[i++][0]--`, `&m[nx()][1]` to a Go pointer, `&a[nx() + 1]` to a Go slice);
+cgo-refs-store.c (a parameter declined in the round); cgo-refs-unnamed.c (printed parameters beside unnamed ones, found by their
+place in the declarator's list, cfacts' `:i`: the review rv-refs-go-2's rv-unnamed.c, F1; numbered among the named ones they
+fail goi); cgo-refs-callee.c (f machine in the first round only by its call of g, printed again: L1); the `ref-store` rows
+(below); cgo-refs-struct.c again with the
+faults ref-cfacts-throw and ref-refs-throw (off), and cgo-refs-slice.c with ref-slice-offset and ref-slice-long, whose runs must
+differ from ci's (the rows' `!`). test/core/kernel/cgo-refs-struct.c (cgo-sample's list) has ten functions of `struct box` and `struct pt`: seven
+printed (area, norm1, span, tagged's `:null`, whole; grow and twice `:ref-mut`), keep (`:stored`), perim (`:address-taken`) and peek
+(its argument also kept: declined by cgo, the object in crt's frame) not. Printed with the switch on, built and run, its output and
+status are ci's. The fault `ref-null` (cgo_faults) gives a zero object where null was given: the run differs from ci's.
+
+*What still differs from the hand-written form* (doc/core/RUNGS-BY-HAND.md's Go):
+
+| what | printed | hand-written | why |
+|---|---|---|---|
+| `:ref` of a small structure | `*S` | `*S`, or `S` by value | one form for `:ref` and `:ref-mut`; a copy is no rung of this slice |
+| a null argument | `(*S)(nil)` | `nil` | cgo's argument values carry their type; Go accepts both |
+| an argument evaluated before a later call | `t1 := f(&b)` | in place | cgo keeps C's order (§14.3), binding what a later call may change |
+| an object any other part of the program reaches by its address | crt's frame (P1), its callees' parameters declined | a Go variable | its address goes where cgo prints no Go pointer (a static, a call through a pointer) |
+| `printf` and every libc call | through ci (`cfN`) | `fmt.Printf` | cgo's tier, not a rung |
+| `:out` | `*T`, the caller's `&x` | a result (r3's `scan` returns two; `halvings` keeps its pointer) | the result form waits for an `:out` sound on the ways that do not return |
+| a slice's length parameter | kept, the slice the object's rest (`a[k:]`) | folded into the slice (`c[:5]`, `range c`) | cfacts' `:length` bounds the indices used, not the object (§15.7.1): `sum(a, 2)` of six reads two |
+| a slice of one object | crt's (declined) | `x[:]` of an array of one | the object would be declared an array of one: a later step |
+| a row of a two-dimensional array | crt's (cfacts' `:row-of-array`) | `m[1][:]` | cfacts gives no shape |
+| a `:ref` written | the same `*S` | `*S` | Go's pointer has no `const`: cfacts' `:ref` and `:ref-mut` differ only for Rust (the mutant "a written parameter taken as `:ref`" fails no Go row) |
 
 ### 15.8 The proof and the sample
 
@@ -13013,6 +13128,10 @@ routes run no code it touched.
 managedrun's measure on (`MANAGEDRUN_MEASURE=1`: `probe-measure`, and `watchdog` redefined for `gen.sps`, the live heap after
 two collections as an "M heap=" line), `RETAIN_M` resumes (default 100,000):
 
+(core-lists-1223, §37.6: the managedrun switches the sample runs, `force-overwrite keep-used leak-word no-pool pool-share
+drop-winds cross-ok wind-up kill-stop`, are held to tools/managedrun's `MANAGEDRUN_CONTROL` switch both ways and each to a run;
+`managed-sample --controls-list-only` alone.)
+
 | row | judged | its control |
 |---|---|---|
 | retention, the evaluator's route (no flag): gen-core.py switch | under 16 B kept a resume: 0.0 B | `MANAGEDRUN_CONTROL=keep-used` (704-4's bug: a used `:one` continuation keeps its frames) must keep over 256 B: 672 B, found |
@@ -14702,6 +14821,11 @@ and `managed-sample` on linux-amd64.
   building fns; a letfn in a loop, its two fns mutually recursive and over the loop's variable; a closure over an outer let
   the loop shadows; a fn made by a fn made in a loop. The reference: the forms evaluated by the closure compiler over c2j's
   target (CR9-41 (a)). In every namespace of the twelve, 7 of 7 equal (`loops.txt`).
+- **An eighth probe, a loop of no variables** (2026-12-23, branch j2g-order-cure-1223): `(loop [] ... (recur))`, a fn over its
+  turn's let. The twin told a loop by its argument slots not being nil, and a loop of no arguments had nil there: it refused
+  the loop's plain `scf.continue` ("scf.continue outside a loop"), and would have kept the live frame for a closure made in
+  it. corejrt.ae was right. Found when the twin first ran `bin/j2g-check order-interp core-plain` (FxContinueHeld); load.ae's
+  `block` now gives a loop's cx slots that are never nil. The tables below are of the seven.
 - **The control live-frame**: load-unit's mode `:live-frame` (`:private`, the closure over the live frame, as before this
   queue; both evaluators), or `ARBACE_CORE_CONTROL=live-frame` whatever the mode (java-check's controls' variable; it makes
   the Java lambdas' captures the live frame too). In every namespace 7 of 7 loop probes differ (found); at java-check's core
@@ -19084,7 +19208,9 @@ none, at the end of the run: no program runs).
 bridge member suid serial enum defaults annotations synthetic republish enum-values serial-site serial-kind`), each found, its
 first difference named; `klass:permits` on t03218's sealed Shape, skipped by name on a host without `permits`; and
 `klass-refuse:enum`, two enums counted interp's by name. `bridge` and `republish` were not found by the first probes: Sib got a
-lambda of an interface with two erased descriptors, and a form between two `defclass`es.
+lambda of an interface with two erased descriptors, and a form between two `defclass`es. The list is held to the maker's
+`ctl?` calls both ways, with the three `jvm-eval` runs (`klass:pkg-private conflict forname`, its controls map's), each of its
+own to a result (§37.6; `java-klass --controls-list-only` alone).
 
 ### 24.24 The probes
 
@@ -19242,7 +19368,9 @@ emitter. Each of these builds or runs a corpus: Owed, by night.
 
 - `arbace.kernel.javaemit`: a region of a `unit.java`, read back from its text, as Go forms: methods, constructors, `<clinit>`,
   lambdas, serializable lambdas; its docstring says how.
-- `arbace.kernel.javaemit-check`, `bin/core-kernel java-emit judge | mutants | controls`: §24.26's judge.
+- `arbace.kernel.javaemit-check`, `bin/core-kernel java-emit judge | mutants | controls`: §24.26's judge. The faults the verbs
+  run (controls', world's, run's and compiled's lists, 18 in all) are held to the emitter's `ctl?` calls and its j2g's and
+  check's tests of `*control*` both ways (§37.6; `java-emit --controls-list-only` alone).
 - `arbace.kernel.javaemit-j2g`: j2g's own run with the emitter's bodies. `J2G_SOURCES="arbace.classes.analyze
   arbace.kernel.javaemit-j2g" J2G_CORE=all bin/j2g ...` (or a list of binary-name prefixes): the declarations, the reach, the
   files and the pools are j2g's, each reached body of a chosen class is lowered from the analysis j2g loaded
@@ -26015,6 +26143,10 @@ and the depth each with its refusal off; a side left to its reference machine; a
 an own handle kept until its drop; and the static ones of the check (a callee neither world defines, a type not built, an adapter
 not the signature's, a stale lowering).
 
+The controls bound-sample sets `CORE_BOUND_CONTROL` to, a list a part (`bound_ctls_cross`, `_duo`, `_trio`, `_quartet`,
+`_quintet`, `_compiled`), are held to tools/boundrun's tests of the variable both ways whatever the parts, and each part's to a
+verdict (core-lists-1223, §37.6; `bound-sample --controls-list-only` alone).
+
 ### 36.10 The next world: JavaScript or Python
 
 What each needs is one implementation of `corebound.Managed` in `go/arbace/coreworlds`, its side's lowering and definitions in
@@ -27841,8 +27973,9 @@ reads no accessor, CR8-T8), which the count shows function by function.
 
 **DECISION CR8-J19: the compiler's fault the rows must find on JavaScript's side.**
 - (a) `drop-edge` (the graph walk's: an error inside a `try` dropped), which the rows' `caught` find wherever a boundary trap meets
-  a compiled `try`. `skip-handler`, the first chosen, does not build for JavaScript's target (its handler's line is jsi's op index,
-  and the mutant writes -1): a fault of the mutant, not of the target, left as it is.
+  a compiled `try`. `skip-handler`, the first chosen, did not build for JavaScript's target (its handler's line is jsi's op index,
+  and the mutant writes -1): a fault of the mutant, not of the target, cured since (small-rows-2-1223: JavaScript's `:line` takes
+  no index below 0; `managed-js sample` finds the mutant at `bigmix`).
 - (b) A new JavaScript fault of the boundary's own.
 - *Recommended: (a).*
 
@@ -27886,7 +28019,7 @@ reads no accessor, CR8-T8), which the count shows function by function.
   target yet: mc-js-1222)`; against the record's `:js [124 132]` and `[27 27]` that is the control `js-evaluator`'s failure, and
   `skip-js` is the base's way run inside the new executable (JavaScript on corejs's evaluator, 1 elsewhere): both fail the judge.
 - **Not built**: the speed of JavaScript's crossings compiled (CR8-C8's loops are Scheme-OCaml and Python's); the mutant
-  `skip-handler` for JavaScript's target (CR8-J19); quintet's sides compiled (Haskell's, §36.25; built since, §36.34:
+  `skip-handler` for JavaScript's target (CR8-J19; built since, small-rows-2-1223); quintet's sides compiled (Haskell's, §36.25; built since, §36.34:
   mc-bound-hs-1223); amd64, not run.
 
 ### 36.34 Haskell's side compiled (mc-bound-hs-1223)
@@ -28142,6 +28275,60 @@ small on stubs:
   directory (F1). :core-tables goes where the kernel reads the tables (F2). test/c/ref-gcc15.edn goes where c_list reads it
   (F3). test/bin/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
   test/gate/core-inputs-exceptions.edn's reasons (F4). It found seven more steps declaring fixtures by name.
+
+### 37.6 Each verb's control list against its source, both ways (core-lists-1223)
+
+A10b's last look found fourteen controls of jvm-eval defined in `arbace.kernel.jvmeval` and never run, and the step passed: a
+check that could pass without judging. crs23-a10b-1223 cured jvm-eval alone; four more verbs wrote their control lists by
+hand in bash, apart from what their source defines. One helper now judges them, `bin/lib/core/control-list.bash`
+(root-guarded): given a verb's listed controls and the controls its source defines, a FAIL line by name for each defined and
+not listed (`FAIL control NAME: defined in SOURCE but not in VERB's list`), each listed and not defined, and, in a whole run,
+each listed and run to no result. Its planted control, `VERB-list`, runs with every comparison: the list with its first
+defined control left out, and with `ctl-planted-nowhere` added, must each fail by that name. A source's family (a prefix the
+source completes at run time) is held by any listed member and holds them.
+
+| verb | its list | the source's controls, read so | the results |
+|---|---|---|---|
+| java-klass | `klass_ctls` (17), `klass:permits`, `klass-refuse:enum`, and the `klass:` keys of `arbace.kernel.jvmeval`'s `controls` map (`pkg-private conflict forname`: jvm-eval runs them, its own list held to that map there) | `(ctl? "WHAT")` of arbace/kernel/javaklass.ae, `klass:WHAT`; java.ae's `(ctl? (str "klass-refuse:" KIND))`, the family `klass-refuse:*`: 22 with the family | `controls`: each of its own reached its verdict |
+| java-emit | `emit_controls` (controls' table, 12), `emit_world` (3) and `emit_world_store` (`store door store-name`), `emit_run_faults` (`late-read widen new-init`), `emit_compiled_fault`: 18 | `(ctl? "WHAT")` of javaemit.ae, `(= "WHAT" je/*control*)` of javaemit_j2g.ae, `(= je/*control* "WHAT")` of javaemit_check.ae: 18 | `controls` and `world` each theirs; `run` and `compiled` as before (a fault not found is a FAIL by name) |
+| bound-sample | `bound_ctls_PART` for cross, duo, trio, quartet, quintet and compiled; the parts' loops take their lists from them | tools/boundrun's Go: `VAR == "NAME"` and `!=` (ctl, c, s.what, the variable's `os.Getenv`), the case labels of a `switch ctl`, the families `os.Getenv(...) == "skip-"+side` and `strings.CutPrefix(ctl, "depth-")`: 23 with 2 families | each part's controls a verdict (`control NAME: ...`) |
+| managed-sample | `managed_ctls` (9) | tools/managedrun's `switch c := os.Getenv("MANAGEDRUN_CONTROL")`, its case labels: 9 | each a run (mrun, grid and the re-entrant force's write it down: they run in subshells) |
+| jvm-eval | `ctl_list` (40, crs23-a10b-1223's) | `arbace.kernel.jvmeval/controls`'s keys, the namespace loaded as its judge loads it (one tool run, seconds): 40 | each a `control NAME: ...` line in the run's outputs, as the judge reads them |
+
+The controls that are only arms of a source (a `ctl?` call, a switch's case, a comparison of the control's variable) are read by
+a fixed pattern, with the reader's own test: every line of the source that mentions the control (the variable, the `ctl?`
+call) must have as many reads as mentions once its bindings and a switch's head are taken out, else `FAIL VERB's reader:
+FILE:LINE`. bound-sample and java-emit have no single source of truth; managed-sample's is the switch, java-klass's the `ctl?`
+calls.
+
+`bin/core-kernel VERB --controls-list-only` runs the comparison and its planted control alone, nothing built or run (each
+verb's help names it; jvm-eval's loads its namespace, one tool run, no program run). jvm-eval's comparison was its judge's
+(crs23-a10b-1223's cd4289e492, a `controls-listed` line the driver wrote); at the merge of A10b it moved onto the helper, the
+judge's block gone, the same three failures by name and `jvm-eval-list` the helper's planted control (the list without
+`jvm-stack-map`, and with `ctl-planted-nowhere`). java-klass's and java-emit's `controls`, every bound-sample run (whatever the parts, before any build:
+a failure stops it, as a world without its `.expect` does) and every managed-sample run do it too. test/gate/control-lists-test.bash
+(bin/gate-tests, seconds, a stub host) runs the four on the checkout, then on a scratch copy each mutant fails by its name: an
+arm added to the source, a name dropped from the list, a listed name the source lacks, a mention no pattern reads (alone on its
+line or beside a read), a jvm-eval `klass:` key dropped, bound's `depth-*` family unheld; and the helper's own: a listed
+control with no result, and the planted control under a comparison that judges nothing.
+
+At 1605af66e7 the four lists are their sources' both ways, and at 6f92987ea0 jvm-eval's 40 too: no gap found.
+
+Not this shape, and left as they are: c2r's controls (bin/lib/core/c2r) and ocaml-o24's name each control inline, one by one,
+its check beside it, no list apart from them to fall behind. Not held by this helper: the managed compilers' faults
+(`MANAGEDC_MUTANT`, bound-build's and managed-compile's lists against arbace/kernel/managedc/*.ae), boundrun's runtime controls
+(`--controls`, a count a world: 8, 9, 14 or 21), managed-sample's mutated samples (`twice no-after force-value set-immutable`,
+the driver's own `mutate`), and arbace.kernel.java's `ctl?` controls, java-check's.
+
+Decisions, not ruled (built as recommended):
+- **CL1 the reader of a source with no table**: a fixed pattern with its own test (above); (b) a table of controls in each
+  source, read by the judge (a change to tools/boundrun and the emitter, more than this slice). *Recommended (a).*
+- **CL2 the controls another verb runs**: java-klass's three run by jvm-eval are counted listed by reading jvm-eval's source
+  (its `controls` map's `klass:` keys); (b) java-klass running them too. *Recommended (a)*: run once, held both ways.
+- **CL3 where java-emit's list is judged**: java-emit has no gate step; its comparison runs in gate-tests (control-lists-test,
+  its inputs the drivers and the sources) rather than in a new step. *Recommended.*
+- **CL4 a result**: a verdict line where the verb prints one by the control's name (java-klass, java-emit, bound-sample), a
+  run where it does not (managed-sample's messages name the fault in words).
 
 ## 38. Provenance across the stages (core-prov-1222)
 
@@ -29696,7 +29883,8 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   the block does not know counts. A register's part that is written is a known number too (amd64's `movl $60, %eax`), or every amd64 program would be such a one. There the state has up to 1,024 ranges, two functions of the program's own (`mach$touches`, `mach$guards`) ask and change them, by whole pages, and
   each store asks first, by all its bytes; what is given back, unmapped, mapped anew or below which the heap's end is put (`brk`) is written again, and a protection of no bytes keeps nothing. In every other program there is nothing.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
-- **Atomic accesses** are flat's, 8 bytes at most; 16 are refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
+- **Atomic accesses** are flat's, 8 bytes at most; 16 bytes of an exclusive pair or a casp are the wide nodes after `(fence "libatomic")` (§47.8,
+  CRS23-A8c-B1), and another of 16 is refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
   thread, lost at a store-conditional and at a system call.
 - **Floats** are §45's words on bits: `num.float`, C's `sqrt`, comparisons, conversions; `rint` by an addition of 2 to the 52nd. A row's own use of a
   conversion's exceptions (in range or not, exact or not) is worked out by comparisons. **`fma`** is a function of the
@@ -29795,7 +29983,8 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
 Each is refused by name, or traps by name, until it is built:
 
 - **Several threads** (`mach.reserve`, B13): a call that makes one traps in the judge, and the state, the reservation and the ranges without writing are one thread's.
-- **16-byte atomics** (`wide-atomic`): of the three tables arm64's alone has them (`ldxp` and `stxp` of two X registers, `casp`); ci's atomic operations are of 8 bytes at most.
+- **16-byte atomics** (`wide-atomic`) other than arm64's exclusive pairs of X and casp, which are the wide nodes since A8c (§47.8): an rmw, an atomic
+  load or store of 16 bytes (no row has one), and a compare and swap of 16 bytes whose old value no let takes.
 - An object that is not linked (`reloc`).
 - **Memory's other permissions.** Kept is what a program's `mprotect` takes away of writing (§44.6). Not kept, and not named: a page that may not be read
   either (`mprotect` or `mmap` with no permission) is read, one that `mmap` gives without writing is written, and `mprotect` of what is not mapped succeeds. rv64i ends each with
@@ -30226,7 +30415,8 @@ host, 2.1 GiB).
 `test/core/kernel/mach-flat-arm64.edn`, the twin of §46.6. **The processor is one of its judges**: on another host the verb refuses by
 name (as `asm-arm64-meaning` does), and on this one the processor runs the same executables, held to the same record.
 
-- **`mach-arm64-state.s`**: eleven functions, each called with every register seeded (the vector registers from the area); the 31 general
+- **`mach-arm64-state.s`**: twelve functions (`wide` since A8c, §47.8), each called with every register seeded
+  (the vector registers from the area); the 31 general
   registers, SP, the 32 vector registers and 32 words of memory each leaves are held to the processor's (`mach-arm64-state.txt`, 1,024
   bytes a function), a difference named by function and register. The driver itself sets SP to its own stack, loads Q0..Q31 by `ldur`,
   stores them by `stp` of pairs, and writes and leaves by `svc`.
@@ -30423,6 +30613,116 @@ pinned, 0 differ.
 | CRS23-A8-B19 | the refusals of §47.7 in `exclusive-exact`, a check before each of `run`'s statements, outside A9's hunks; a write inside a `when` or `while` taken as touching | a size beside the address in `reserved` | A9's text kept the same, so its merge is clean; an address a nested write reaches is not known before it runs |
 | CRS23-A8-B20 | the block is 2 KB, aligned: the largest exclusives reservation granule the Arm ARM allows (CTR_EL0.ERG) | this processor's granule, or the marked bytes alone | a processor's granule is its own (this one clears for a write 8 bytes off, a64i only for the marked bytes); the largest is exact on every processor, and a write outside it stays usable (main, 2026-12-23) |
 | CRS23-A8-B21 | each kind's outcome and every pair's draws pinned in the judge, apart from the processor | the processor's comparison alone | a kind whose `run` and processor agree by construction (the store alone made a pair) passes any comparison; the pins catch it |
+
+### 47.8 The 16-byte atomics (CRS23 A8c)
+
+Until A8c the flat lowering refused an atomic or exclusive access of 128 bits by name (`wide-atomic`, flat.ae's `node` and `statement`):
+ldxp and ldaxp of two X registers, stxp and stlxp of two, and casp, which had no row at either size. The meaning (§47.7) judged the exclusive pairs
+already; what was open is how the code that runs them, the node program and the Go and the native code made from it, makes 16 bytes one
+access.
+
+**What the routes run today, at every size.** The flat dialect's Go routes (ci's evaluator, the core's evaluator `tools/flatrun`, cf2g
+and flatc's Go) run one thread at a time: crt's scheduler (sched.go, CS11 (a)) passes one baton between the program's threads, where a
+thread waits and at ci's preemption points, which are calls. So ci's `ald`, `ast`, `armw` and `acas` are plain accesses (`ci.AtomicLoad`
+and its neighbours, aot.ae), and atomic because nothing else runs between two calls; the order is kept by nothing because nothing can
+see it. A machine instruction's statements hold no call, so each instruction's accesses, whatever their size, are one access to every
+other thread. Only the native executable (§31) runs threads in parallel; it has the processor's instructions for 1 to 8 bytes and refuses
+by name an access of another size, which reaches it as a plain access after `(fence "libatomic")` (CS-atomics-2 (a)). And the asm crop
+on the flat dialect runs one thread (B13, B15): a program that starts another is refused.
+
+**The options**, each with what it costs:
+
+- **(a) A lock per address**: striped locks by the 16-byte block an access touches, every 16-byte atomic through its stripe, and the
+  plain 128-bit accesses that LSE2 makes single-copy atomic (ldp, stp and ldr/str of a q register at an aligned address) through it
+  too. Costs: an 8-byte atomic on the same bytes that does not take the lock breaks the 16-byte one (an 8-byte `stlr` or `ldadd` lands
+  between a lock-based casp's compare and its store: a lost update, a torn pair that the processor forbids). Excluding it means every
+  atomic access of any size takes the stripe of its block, so the 8-byte ones lose their lock-freedom, and still leaves the plain
+  stores: in machine code nothing marks a plain `str` as touching shared memory, and on arm64 a plain store and a casp on the same
+  bytes are each single-copy atomic, so a lock that the store does not take gives an outcome no processor gives. The only lock that
+  excludes every access is one around every access, which is the baton. Every aligned q load of memcpy would take a lock as well. Go's
+  sync/atomic has no type of 128 bits, so this is also the only way the Go routes could make 16 bytes atomic under parallel threads.
+- **(b) The processor's own instruction, through the native route only**: ldxp/stxp loops or casp on arm64, `lock cmpxchg16b` on amd64,
+  refused by name elsewhere. Costs: the Go routes refuse every program that has one, so the eval and AOT levels lose what they run today
+  (the meaning and the evaluator agree, and the judge holds them to this processor); Go has no 128-bit atomic and the Go-forms route
+  prints no assembly, so the Go code cannot reach the instruction. On amd64 a 16-byte atomic load is `cmpxchg16b`, which writes, so a
+  load from a read-only page faults (why gcc 7 moved 16-byte atomics to libatomic); on arm64 without LSE2 the same holds for the
+  ldxp/stxp load. Mixing with 8-byte atomics is the processor's own and exact.
+- **(c) Both**: (b) where the route has the instruction, (a) elsewhere. Costs: two implementations to judge; (a)'s mixing problem
+  wherever (a) is used; a program's atomicity depends on its route.
+- **(d) The baton, as at every other size** (the routes as built): the lowering writes each 16-byte atomic as the wide nodes it already
+  has (`wld`, `wst`, `wcmp`), after `(fence "libatomic")`, the reservation kept in the state as for 8 bytes; the Go routes run them
+  as one access because no other thread runs within an instruction, and the native executable refuses them by name (CS-atomics-2 (a)),
+  as it refuses C's 16-byte objects. Costs: nothing runs in parallel, which is the routes' design already (CS11 (a)); the day a Go route
+  runs threads in parallel, every atomic changes, the 8-byte ones too, and (c) is the choice then; the native executable has no 16-byte
+  atomic until it takes (b)'s instructions. Mixing with 8-byte atomics on the same bytes is exact (every instruction is one access, as
+  sequentially consistent as the baton makes it, which is stronger than arm64 asks), and Go's missing 128-bit atomic does not matter.
+
+**What the judge can witness**, under any option: one thread. The processor and a64i give each instruction's result: the status of
+stxp, the memory both halves leave and which register holds which (the lower address in the first register), the old pair casp
+returns in Rs and Rs+1 whether or not it stores, the alignment fault (an exclusive pair or a casp at an address that is no multiple of
+its total size, SIGBUS, `(atomic u128 b)`), and the pairs' reservation rules of §47.7. Contention, two threads racing on the bytes, is
+witnessed by neither the judge nor the asm crop's flat programs (B13, B15); it is what would tell (a) from (b), and it is what (d) has
+no part in.
+
+**casp's rows** (CASPW, CASPAW, CASPLW, CASPALW; CASPX, CASPAX, CASPLX, CASPALX). The decoder gives Rs and Rt as numbers (the
+classes `XSeqPairsClass` and `WSeqPairsClass` list no registers), so the table's `xpair`, `wpair`, `set-xpair` and `set-wpair` name the
+pair by a `case` of the even number: Rs at the lower address and the lower half, Rs+1 the upper, X30's pair with XZR as its upper
+half. An odd number (UNDEFINED) is none of the case's arms, refused. Each compares its pair with memory at the total size, 8 or 16
+bytes (`(atomic u64 b)`, `(atomic u128 b)`), stores Rt:Rt+1 when equal, and puts the old pair into Rs and Rs+1 either way.
+
+- **The judge** draws the pair's even number (not X28's, the slot's; with a directed choice not X30's, whose upper half is XZR) and
+  puts the compared pair into memory a third of the time, and its lower half alone a third, so that a comparison of one half differs.
+- **Found by the rows:** meaning's `cas` compared 128 bits by `norm`, which keeps the lower 64. At 1 4 1, before the fix, 6 states of
+  CASPX, CASPAX, CASPLX and CASPALX differed from the processor and a64i alike: the pair in memory equal, `run` did not store. Compared at
+  the type's width, 0 of 80 states differ (CASP's eight records, CASX, CASALW and CASB).
+- **`norm` at 128 bits, wherever `run` took it** (the coordinator's question after the finding): `norm` gave a 64-bit number at every
+  width, so at 128 it kept the lower half. `norm` now keeps 128 bits whole, not negative, as a u128 cell holds them (and `exact` gives an
+  i128 its sign), which cures each place `run` took it at 128: `cas`'s compared value (the rows above; the fix's first form, a test
+  beside `cas`, is gone), a store into `:mem`'s whole words and an atomic `max` or `min` (`extreme`).
+  An `rmw` of 128 bits folded by `fold`, which has no 128 bits, and stored nothing (an exception); it is `wide-fold`'s now.
+  No row reaches the last three (the judges' states are `:bytes`; arm64's LSE128 has no row, this processor no FEAT_LSE128), so they
+  fail first by a probe of `run` alone, on `:mem` with 2^64 + 2 at 16: before, a u128 store of (join 1 2) left 2, an `rmw add` of 1 threw,
+  `xchg` of (join 3 4) left 4, `max` with 1 left 2, a `cas` equal stored the lower half of (join 5 6); now 2^64 + 2, 2^64 + 3,
+  3·2^64 + 4, 2^64 + 2 and 5·2^64 + 6. The expressions of 128 bits were right already: `wide-fold` keeps 128 bits, and refuses by name
+  what it has not (a comparison, a conversion), so no row of 128 bits was silently wrong but `cas`.
+  The corners `:zero` and `:least` take `norm` too, but neither is placed at 128 bits: `:zero` is clz's and ctz's, which `wide-fold`
+  refuses, and `:least` is neg's at 64 bits or fewer. `:least`'s reference value was `(bit-shift-left 1 (dec w))`, whose shift a long
+  masks to 63, so at 128 it would have been 2^128 - 2^63 and not 2^127 (the review of 5c5f0c2c50); it is a BigInteger's shift now,
+  the same number at every width up to 64.
+- **`wide-run`, the meaning verb's check of `run` at 128 bits** (arm64-judge, with the controls; the review's MEDIUM: the cures beyond
+  `cas` had no check in the tree): the probe's five values on `:mem` with 2^64 + 2 at 16 (a u128 store, an rmw add, xchg and max, an
+  equal cas), an rmw max of i128 with 1 over 2^127 (negative, so 1), and a u128 div by 0, each a control line. The reader's mutant mm13
+  (`store` taking the lower 64 at 128, and `exact`'s i128 sign deleted) fails all seven. `exact`'s deletion alone fails the i128 row.
+  **A u128 div or rem by 0** threw BigInteger's "divide by zero" (the reader's note, older than A8c); `wide-fold` refuses it by name now,
+  "run: no div of 128 bits by 0", as `fold` has no meaning for it at 64 bits.
+- **Controls**: `casp-halves` (the old pair into Rs and Rs+1 swapped; CASPX and CASPALW: 141 of 144 states differ) and `casp-low` (the
+  pair compared by its lower half alone; CASPALX and CASPW: 43 of 144, in memory).
+
+**On the flat dialect** (B1 (d)), `node` and `statement` in arbace.kernel.asm.flat:
+
+- **reserve-load of 128 bits** (ldxp, ldaxp of X): the reservation's address and size into the state as at 8 bytes, then `(fence
+  "libatomic")` and `wld` of the 16 bytes, a `wseq`. **reserve-store of 128 bits** (stxp, stlxp of X): the reservation compared as at 8
+  bytes; when held, the fence and `wst` of the pair, status 0; either way the reservation ends.
+- **casp of X** (`wide-cas`, the let that takes the compare and swap's old value): the fence, the 16 bytes read into the let's place,
+  then `wst` of Rt:Rt+1 when `wcmp` finds them equal to Rs:Rs+1; a store the program may not make traps before it, as every atomic store.
+  casp of W is 8 bytes, flat's `acas` already. An rmw, atomic load or atomic store of 16 bytes, which no row has, is refused by name
+  (`wide-atomic`), and so is a 16-byte compare and swap whose old value no let takes.
+- **`mach-arm64-state.s`'s `wide`**: ldxp and stxp of a pair (done, status 0), ldaxp of what was stored and stlxp of it swapped back
+  (0), a stxp with no reservation (1), casp of X equal (stored), caspal of X whose lower half alone is equal (kept), caspa of W equal and
+  caspl of W whose lower word alone is (kept). The processor's record was taken again (`run record state`): the eleven functions'
+  words differ from the old record only by addresses, 0x80 later in data and 0x70 in the text after `wide`.
+- **Failing first**: at 064ffde1de's lowering the state program is refused, "wide-atomic: (reserve-load u128 relaxed X9): no atomic
+  operation of 128 bits below this" (0 of the table's 593 records met, the state alone); with A8c, the processor and the evaluator both
+  hold to the record (122 met, the state alone).
+- **Controls** (mach-flat-arm64.edn, each caught at the cell it names): `:wide-halves` (ldxp's halves swapped: wide x10),
+  `:wide-store-low` (stxp's lower 8 bytes alone: wide x14), `:wide-cas-low` (casp compared by its lower half: wide memory 10) and
+  `:wide-cas-old` (casp's old pair read after its store: wide x20).
+
+Built as recommended, not ruled: (d) over (c), the coordinator's choice of 2026-12-23.
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A8c-B1 | (d): 16-byte atomics as the wide nodes after `(fence "libatomic")`, one access under the baton on the Go routes, refused by name in the native executable | (a) striped locks, (b) the native instruction only, (c) both | the routes run one thread at a time at every size, so (d) is exact where they run and needs no lock; (a) cannot exclude a plain or 8-byte access in machine code; (b) drops the Go routes, which cannot reach the instruction; (c) is the choice when a Go route runs threads in parallel |
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 
@@ -30912,8 +31212,8 @@ every annotation.
 
 The driver's list of the controls is judged against `arbace.kernel.jvmeval`'s `controls` both ways (A10b's last look: fourteen
 defined controls were never run): a control defined and not listed, listed and not defined, or listed without a result fails by
-name, and the driver's control `jvm-eval-list` (the same lines judged with the list's first control left out) must fail by that
-name. The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
+name, and the driver's control `jvm-eval-list` (the list with its first control left out) must fail by that name. Since
+core-lists-1223 the comparison is the shared helper's, bin/lib/core/control-list.bash (§37.6), not the judge's. The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
 failed at its pin's check on every run until the review: test/jvm/bytecode-classes.sha256 names bare files, now checked from the
 classes' directory as bin/repr-jvm's bytecode-check does); `core-jvm-eval-b2j` the fixtures (`--b2j-fixtures`) and
 `core-jvm-eval-jar-calls` the frozen jar's calls (`--jar-calls`, the jar by its pin), which no step ran, though four of the review's
