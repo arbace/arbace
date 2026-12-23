@@ -1,0 +1,308 @@
+#!/bin/bash
+# Random C++ programs over the core's roads for C++ (doc/core/SPEC.md, "Random C++ programs"): test/core/diff/gen_cpp.py's programs, of
+# defined and specified behaviour, from fixed seeds, each road's run compared with g++ 15.2.0's at its pin, line by line (a line
+# carries its program's seed). A road is an IR and what runs it, IR-RUN:
+#   IR   own     Arbace's front end and code generator (arbace.cpp.sema, arbace.cpp.codegen), no clang
+#        clang0  clang's at -O0; clang2 at -O2
+#   RUN  ci      the crop's interpreter: the IR lowered to C (arbace.cpp.lower), linked with the lowered runtime and musl (arbace.cpp.run), on cirun
+#        eval    the IR emitted directly as a unit with the runtime's (arbace.kernel.llvm.native units), on flatrun's evaluator
+#        native  that unit's machine code, flatrun --native
+# Usage: bin/core-kernel cpp-diff [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N] [--threads N]
+#                                 [--files LIST] [--trace] [--keep] [--census]
+#        bin/core-kernel cpp-diff --controls    the judge's own two mutants, on one road and one program: a row made a crash, a road's rows
+#          all made refusals; each must fail the run, and the run as it is must not
+#          the programs LO..HI of each family F (default "all", every family in turn; "each": every family by itself), N a file
+#          (default 10), over the roads (default own-ci,own-eval,own-native,clang0-eval,clang2-native)
+#          --files LIST: C++ files, a path a line (the base name the id), in place of the generator's
+#          --census: what the front end refuses, by family and class; nothing runs
+#        The oracle's side: g++ -O0 and -O2, -O0 under -fsanitize=undefined (traps, a cast of a
+#        floating value out of range with them; vptr and alignment left out: g++ says both of a member pointer to a base's function,
+#        its this rightly adjusted) and clang -O0 must agree and end with 0: else the program says what the standard leaves
+#        open, dropped from its file and counted. A refusal is only what the product refuses by a class of its own (gen.refused's but :crash,
+#        refused, lower-refused, unresolved): the programs it names are counted and the file made again without them. A throw, a
+#        tool's failure, a run's exit status, a program one road has no row of are faults, and a road that judged no program
+#        fails the run.
+# The own-ci road needs bin/cppi runtime-ci (11 GiB when its key moved: by bin/heavy-lock beforehand). Writes $CORE_KERNEL_WORK
+# (default .tmp/core-kernel/cpp-diff): c/ID.cpp, want/ID.out, out/ROAD/ID.out, rows.tsv (ROAD ID VERDICT DETAIL PROGRAMS), differs.tsv,
+# refused.tsv, dropped.tsv. Exit 1 when a run differs.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"
+cd "$root" || exit 1
+ulimit -c 0
+export GOMEMLIMIT=${GOMEMLIMIT:-3GiB} REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+gen=$root/test/core/diff/gen_cpp.py cw=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/cpp-diff}
+flat_exe=$root/.tmp/core-flat/flatrun cirun=$root/.tmp/ci/cirun
+roads=own-ci,own-eval,own-native,clang0-eval,clang2-native
+fams=all seeds=1-15 bundle=10 jobs=3 threads=1 files= trace= keep= census=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --roads) roads=$2; shift 2 ;;
+    --family) fams=$2; shift 2 ;;
+    --seeds) seeds=$2; shift 2 ;;
+    --bundle) bundle=$2; shift 2 ;;
+    --jobs) jobs=$2; shift 2 ;;
+    --threads) threads=$2; shift 2 ;;
+    --files) files=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); shift 2 ;;
+    --trace) trace=--trace; shift ;;
+    --keep) keep=1; shift ;;
+    --census) census=1; roads=own-gen; shift ;;
+    --controls) fams=controls; shift ;;
+    *) sed -n '11,21p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  esac
+done
+if [ "$fams" = controls ]; then
+  bad=0; mkdir -p "$root/.tmp/core-kernel"; log=$root/.tmp/core-kernel/cpp-diff-controls.log
+  for c in none crash refuse; do
+    CPPDIFF_JUDGE_FAULT=$c CORE_KERNEL_WORK=$root/.tmp/core-kernel/cpp-diff-controls "$0" --roads clang0-eval --seeds 11-11 --bundle 1 > "$log" 2>&1; st=$?
+    if [ $st = "$([ $c = none ] && echo 0 || echo 1)" ] && grep -q "$(case $c in none) echo 'no run differs' ;; crash) echo 'DIFFERS .*fault: threw: planted' ;; refuse) echo 'FAIL clang0-eval: no program judged' ;; esac)" "$log"
+    then echo "   ok   control judge $c"
+    else echo "   FAIL control judge $c: status $st, $(tail -1 "$log")"; bad=1; fi
+  done
+  exit $bad
+fi
+[[ $seeds =~ ^[0-9]+-[0-9]+$ && $bundle =~ ^[1-9][0-9]*$ ]] || { echo "core-kernel cpp-diff: --seeds LO-HI and --bundle N are numbers" >&2; exit 2; }
+for r in ${roads//,/ }; do case $r in own-gen|own-ci|own-eval|own-native|clang[02]-ci|clang[02]-eval|clang[02]-native) ;; *) echo "core-kernel cpp-diff: no road $r" >&2; exit 2 ;; esac; done
+[ "$fams" != each ] || fams=$(python3 -I "$gen" --families | tr ' ' ',')
+want_road() { case ,$roads, in *,"$1",*) return 0 ;; esac; return 1; }
+say() { echo "core.kernel cpp-diff: $* ($(( $(date +%s) - t0 )) s)"; }
+t0=$(date +%s)
+# (a CORE_KERNEL_WORK made of an unset variable names a directory of the host's: refused)
+case $cw in *..*) cw= ;; "$root"/.tmp/?*) ;; *) cw= ;; esac
+[ -n "$cw" ] || { echo "core-kernel cpp-diff: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
+rm -rf "${cw:?}"; mkdir -p "$cw"/{c,want,out,log,ir}
+. "$root/bin/lib/repr-c/gcc-pin.bash"; gcc_pin_env
+[ -x "$ARBACE_GXX" ] || { echo "core-kernel cpp-diff: no g++ at its pin (bin/repr-c gcc take)" >&2; exit 2; }
+. "$root/bin/lib/repr-llvm/llvm-pin.bash"; llvm_pin_env
+[ -x "${ARBACE_CLANGXX:-}" ] || { echo "core-kernel cpp-diff: no clang at its pin (bin/repr-llvm llvm take)" >&2; exit 2; }
+
+seeds_of() { seq "${1%_*}" "${1#*_}" | grep -vxF "$(tr ',' '\n' <<< "$2" | grep . || echo none)"; } # LO_HI DROPPED
+# oracle ID [DROPPED]: g++'s answer of c/ID.cpp in want/ID.out, or no such file: the programs dropped until the compilers agree
+oracle() {
+  local id=$1 d=$cw/log/$1.d fam=${1%.*} spec=${1##*.} drop=${2:-} bad n st l f=$cw/c/$1.cpp why
+  mkdir -p "$d"
+  for n in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    bad= why=
+    if "$ARBACE_GXX" -std=c++23 -w -O0 "$f" -o "$d/0" 2> "$d/err" && "$ARBACE_CLANGXX" -std=c++23 -w -O0 "$f" -o "$d/4" 2> "$d/err"; then
+      "$ARBACE_GXX" -std=c++23 -w -O2 "$f" -o "$d/2" 2>> "$d/err"
+      "$ARBACE_GXX" -std=c++23 -w -O0 -fsanitize=undefined,float-cast-overflow -fno-sanitize=vptr,alignment -fsanitize-trap=all "$f" -o "$d/3" 2>> "$d/err"
+      st=$(for l in 0 2 3 4; do ( cd "$d" && exec timeout 40 "./$l" < /dev/null > "o$l" 2> "e$l" ) 2> /dev/null; printf '%s ' $?; done)
+      if [ "$st" = "0 0 0 0 " ] && cmp -s "$d/o0" "$d/o2" && cmp -s "$d/o0" "$d/o3" && cmp -s "$d/o0" "$d/o4"; then
+        cp "$d/o0" "$cw/want/$id.out"; rm -rf "${d:?}"; return 0
+      fi
+      # the first line the runs do not share names the program: g++ -O0's line there, or where it ended the next program
+      l=$(for l in 2 3 4; do diff "$d/o0" "$d/o$l" | sed -n '/^[<>] *[1-9][0-9]*\.[0-9]* /{s/^[<>] *\([0-9]*\)\..*/\1/p;q}'; done | sort -n | head -1)
+      bad=${l:-$(sed -n 's/^\([1-9][0-9]*\)\..*/\1/p' "$d/o0" | tail -1)}
+      why="status $st$(for l in 2 3 4; do cmp -s "$d/o0" "$d/o$l" || printf ' %s' "$(case $l in 2) echo g++-O2 ;; 3) echo ubsan ;; 4) echo clang ;; esac)"; done)"
+    else
+      bad=$(awk -v l="$(sed -n 's/^[^:]*:\([0-9]*\):.*error.*/\1/p' "$d/err" | head -1)" 'NR > l { exit } /^\/\/ seed / { s = $3 } END { sub(",", "", s); print s }' "$f")
+      why=$(grep -m1 error "$d/err" | cut -c1-200)
+    fi
+    [ -n "$files" ] && { printf '%s\t%s\t%s\n' "$id" - "$why" >> "$cw/dropped.tsv"; break; }
+    bad=${bad:-$(seeds_of "$spec" "$drop" | head -1)}
+    printf '%s\t%s\t%s\n' "$fam" "$bad" "$why" >> "$cw/dropped.tsv"
+    drop=$drop,$bad
+    [ -n "$(seeds_of "$spec" "$drop")" ] || break
+    python3 -I "$gen" --family "$fam" $trace --out "$f" --drop "${drop#,}" "${spec//_/-}"
+  done
+  rm -rf "${d:?}"; mv "$f" "$cw/log/$id.bad.cpp"; return 1
+}
+
+# the programs, ID FAMILY.LO_HI
+export gen cw trace files ARBACE_GXX ARBACE_CLANGXX TMPDIR
+if [ -n "$files" ]; then
+  while read -r f; do cp "$f" "$cw/c/$(basename "$f" .cpp).cpp"; basename "$f" .cpp; done < "$files" > "$cw/ids"
+else
+  for f in ${fams//,/ }; do for ((s = ${seeds%-*}; s <= ${seeds#*-}; s += bundle)); do
+    e=$((s + bundle - 1)); [ $e -le "${seeds#*-}" ] || e=${seeds#*-}; echo "$f.${s}_$e"; done; done > "$cw/ids"
+  make1() {
+    local s=${1##*.}
+    timeout 120 python3 -I "$gen" --family "${1%.*}" $trace --out "$cw/c/$1.cpp" "${s//_/-}" 2> "$cw/log/$1.gen" && return
+    rm -f "$cw/c/$1.cpp"; echo "   the generator failed on $1: $(tail -1 "$cw/log/$1.gen")"
+  }
+  export -f make1
+  xargs -r -P 6 -I{} bash -c 'make1 "$1"' _ {} < "$cw/ids"
+fi
+export -f oracle seeds_of
+: > "$cw/dropped.tsv"; : > "$cw/rows.tsv"
+xargs -r -P 6 -I{} bash -c '[ -f "$cw/c/$1.cpp" ] && oracle "$1"' _ {} < "$cw/ids"
+taken() { while read -r i; do [ ! -f "$cw/want/$i.out" ] || echo "$i"; done < "$cw/ids"; }
+taken > "$cw/ids.tsv"
+nprogs() { local n; n=$(grep -c '^// seed ' "$1"); echo $((n > 0 ? n : 1)); }
+all=0; while read -r i; do all=$((all + $(nprogs "$cw/c/$i.cpp"))); done < "$cw/ids.tsv"
+say "$all programs in $(wc -l < "$cw/ids.tsv") files, $(wc -l < "$cw/dropped.tsv") dropped as the generator's faults"
+sed 's/^/   dropped /' "$cw/dropped.tsv"
+[ -s "$cw/ids.tsv" ] || exit 1
+
+# row ROAD ID STATUS-AND-DETAIL: a file a road did not take: a refusal by a class of the product's own, else a fault
+refused() {
+  case $3 in "refused "*|"refused: "*|"lower-refused "*|"unresolved "*) printf '%s\t%s\trefused\t%s\t0\n' "$1" "$2" "$3" ;; *) printf '%s\t%s\tdiffers\tfault: %s\t0\n' "$1" "$2" "$3" ;; esac >> "$cw/rows.tsv"
+}
+# (CPPDIFF_TOOL: a command in place of arbace_tool, a process that keeps the tools loaded over many runs)
+tool() { ${CPPDIFF_TOOL:-arbace_tool} "$@" 2>&1 | { grep -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }; }
+
+# own_ir: our front end's IR of the files, $cw/ir/own/ID.ll, their text $cw/own/ID.cpp and answers $cw/own/ID.out: every program by
+# itself first (what it refuses is known by program), then the files again of those it takes
+own_ir() {
+  local i s l why t d
+  . "$root/bin/lib/repr-cpp/sysroot.bash"; cpp_sysroot > "$cw/log/sysroot" 2>&1 || { cat "$cw/log/sysroot" >&2; return 1; }
+  mkdir -p "$cw/own" "$cw/one" "$cw/gen" "$cw/ir/own"; : > "$cw/refused-programs.tsv"; : > "$cw/one/ids"
+  while read -r i; do
+    if [ -n "$files" ]; then cp "$cw/c/$i.cpp" "$cw/one/"; echo "$i"
+    else for s in $(seeds_in "$cw/c/$i.cpp"); do python3 -I "$gen" --family "${i%.*}" $trace --out "$cw/one/${i%.*}.$s.cpp" "$s"; echo "${i%.*}.$s"; done; fi
+  done < "$cw/ids.tsv" > "$cw/one/ids"
+  gen_own "$cw/one" "$(cat "$cw/one/ids")" "$cw/one"
+  while read -r i; do
+    [ ! -f "$cw/one/$i.ll" ] || continue
+    why=$(own_why "$i"); printf '%s\t%s\n' "$i" "$why" >> "$cw/refused-programs.tsv"
+    for d in ci eval native gen; do want_road own-$d && refused own-$d "$i" "$why"; done
+  done < "$cw/one/ids"
+  [ -z "$census" ] || return 0
+  if [ -n "$files" ] || [ "$bundle" = 1 ]; then
+    while read -r i; do t=$i; [ -n "$files" ] || t=${i%.*}.${i##*_}
+      [ ! -f "$cw/one/$t.ll" ] || { mv "$cw/one/$t.ll" "$cw/ir/own/$i.ll"; cp "$cw/c/$i.cpp" "$cw/own/"; cp "$cw/want/$i.out" "$cw/own/"; }
+    done < "$cw/ids.tsv"
+  else
+    l=
+    while read -r i; do
+      s=; for t in $(seeds_in "$cw/c/$i.cpp"); do [ ! -f "$cw/one/${i%.*}.$t.ll" ] || s="$s $t"; done
+      [ -n "$s" ] || continue
+      # shellcheck disable=SC2086
+      python3 -I "$gen" --family "${i%.*}" $trace --out "$cw/own/$i.cpp" $s && "$ARBACE_GXX" -std=c++23 -w -O0 "$cw/own/$i.cpp" -o "$cw/own/g.exe" &&
+        timeout 40 "$cw/own/g.exe" < /dev/null > "$cw/own/$i.out" && l="$l $i"
+    done < "$cw/ids.tsv"
+    rm -f "$cw/own/g.exe"
+    gen_own "$cw/own" "$l" "$cw/ir/own"
+    # (each of its programs was taken: a file refused now is a fault of the front end's)
+    for i in $l; do [ -f "$cw/ir/own/$i.ll" ] || for d in ci eval native; do want_road own-$d && refused own-$d "$i" "its programs taken one by one, not together: $(own_why "$i")"; done; done
+  fi
+  [ -n "$keep" ] || rm -rf "${cw:?}/one"
+}
+seeds_in() { sed -n 's/^\/\/ seed \([0-9]*\),.*/\1/p' "$1"; }
+own_why() { # ID: its refusal, "refused CLASS: MESSAGE", or the fault's words
+  local g=$cw/gen/$1/gen.refused
+  if [ ! -f "$g" ]; then echo "the front end wrote neither IR nor refusal: $(tail -1 "$cw/log/own-gen" | cut -c1-200)"
+  elif [ "$(cut -f1 "$g")" = crash ]; then echo "threw: $(cut -f2 "$g" | head -1 | cut -c1-300)"
+  else echo "refused $(head -1 "$g" | tr '\t' ':' | cut -c1-300)"; fi
+}
+gen_own() { # DIR "IDS" OUT: OUT/ID.ll of each DIR/ID.cpp taken
+  local i
+  for i in $2; do rm -rf "${cw:?}/gen/${i:?}"; mkdir -p "$cw/gen/$i"; printf '%s\tc++23\t%s\t\n' "$1/$i.cpp" "$cw/gen/$i"; done > "$cw/gen/list"
+  # (one process a part of the list, --threads of them at once)
+  rm -f "$cw"/gen/part.*; split -n "r/$threads" "$cw/gen/list" "$cw/gen/part."
+  : > "$cw/log/own-gen"
+  for i in "$cw"/gen/part.*; do [ -s "$i" ] && { tool -m arbace.cpp.codegen gen-batch "$i" >> "$cw/log/own-gen" < /dev/null & }; done; wait
+  for i in $2; do [ -f "$cw/gen/$i/gen.refused" ] || { [ -f "$cw/gen/$i/gen.ll" ] && mv "$cw/gen/$i/gen.ll" "$3/$i.ll"; }; [ -n "$keep" ] || rm -f "$cw/gen/$i"/forms.ae "$cw/gen/$i"/gen.c; done
+}
+
+# run ROAD ID WANT N CMD...: one run, its standard output against g++'s; a row
+run() {
+  local r=$1 id=$2 want=$3 n=$4 d st v=equal det=-; shift 4
+  d=$cw/out/$r; mkdir -p "$d"
+  budget_run st "${CPPDIFF_SECONDS:-120}" "$d/$id.err" "$@" < /dev/null > "$d/$id.out"
+  if [ "$st" = 0 ] && cmp -s "$d/$id.out" "$want"; then rm -f "${d:?}/${id:?}.out" "${d:?}/${id:?}.err"
+  else v=differs det="status $st; $(diff "$want" "$d/$id.out" | sed -n '2p;/^>/{p;q}' | tr '\n\t' '  ' | cut -c1-120); $(grep -m1 . "$d/$id.err" | cut -c1-160 | tr '\t' ' ')"; fi
+  printf '%s\t%s\t%s\t%s\t%s\n' "$r" "$id" "$v" "$det" "$n" >> "$cw/rows.tsv"
+}
+export -f run budget_run
+export flat_exe cirun
+irs=$(for r in ${roads//,/ }; do echo "${r%%-*}"; done | sort -u)
+for v in $irs; do
+  mkdir -p "$cw/ir/$v"
+  case $v in
+    own) own_ir || { echo "   FAIL own: no headers' tree"; } ;;
+    clang*) export o=${v#clang}
+      xargs -r -P "$jobs" -I{} bash -c '"$ARBACE_CLANGXX" -std=c++23 -w -O$o -S -emit-llvm "$cw/c/$1.cpp" -o "$cw/ir/clang$o/$1.ll" 2> "$cw/log/clang$o.$1"' _ {} < "$cw/ids.tsv" ;;
+  esac
+done
+if [ -n "$census" ]; then
+  while read -r i; do [ ! -f "$cw/one/$i.ll" ] || printf 'own-gen\t%s\ttaken\t-\t1\n' "$i" >> "$cw/rows.tsv"; done < "$cw/one/ids"
+  grep $'\tdiffers\t' "$cw/rows.tsv" | sed 's/^/   CRASH /' | cut -c1-300
+  while IFS=$'\t' read -r i why; do printf '%s %s\n' "$(sed -n 's/^\/\/ seed [0-9]*, family //p' "$cw/one/$i.cpp")" "$why"; done < "$cw/refused-programs.tsv" | sed 's/[0-9]\+/N/g' | cut -c1-200 | sort | uniq -c | sort -rn
+  say "the front end takes $(grep -c $'\ttaken\t' "$cw/rows.tsv") of $all, refuses $(grep -c $'\trefused\t' "$cw/rows.tsv"), crashes on $(grep -c $'\tdiffers\t' "$cw/rows.tsv")"
+  exit 0
+fi
+want_of() { if [ "$1" = own ]; then echo "$cw/own/$2.out"; else echo "$cw/want/$2.out"; fi; }
+text_of() { if [ "$1" = own ]; then echo "$cw/own/$2.cpp"; else echo "$cw/c/$2.cpp"; fi; }
+. "$root/bin/lib/repr-c/sysroot.bash"
+
+# the crop's interpreter
+do_ci() {
+  local v i rtlib p st c m n f=$cw/ci
+  mkdir -p "$f/nodes" "$f/src"; : > "$f/list"
+  for v in $irs; do want_road "$v-ci" || continue
+    for p in "$cw/ir/$v"/*.ll; do [ -f "$p" ] || continue; i=$(basename "$p" .ll); mkdir -p "$f/src/$v%$i"; cp "$p" "$f/src/$v%$i/x.ll"; printf '%s\t%s\t\n' "$v%$i" "$f/src/$v%$i/x.ll"; done; done > "$f/list"
+  [ -s "$f/list" ] || return 0
+  rtlib=$("$root/bin/cppi" runtime-ci 2> "$cw/log/runtime-ci") || { echo "   FAIL ci: no runtime: $(tail -1 "$cw/log/runtime-ci")"; return 1; }
+  ( . "$root/bin/lib/cppi/ci-fresh.bash"; chost_=$(c_target_host && echo "$ARBACE_C_HOST"); export ARBACE_C_HOST=$chost_
+    . "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold > "$cw/log/hold" 2>&1
+    "$root/bin/ci" cirun-build --ensure > "$cw/log/cirun-build" 2>&1 || exit 1
+    GOMEMLIMIT=${CPPI_CI_MEMLIMIT:-6GiB} cppi_ci arbace_tool -m arbace.cpp.run nodes-list "$f/nodes" "$f/list" "$rtlib" "$threads" ) > "$cw/log/ci" 2>&1 < /dev/null
+  [ -f "$f/nodes/nodes.tsv" ] || { echo "   FAIL ci: no node programs: $(tail -1 "$cw/log/ci")"; return 1; }
+  while IFS=$'\t' read -r i st c m _; do
+    v=${i%%%*} i=${i#*%}
+    if [ "$st" = ok ]; then n=$(nprogs "$(text_of "$v" "$i")"); printf '%s\0' "$v-ci" "$i" "$(want_of "$v" "$i")" "$n" "$cirun" "$f/nodes/$v%$i.nodes"
+    else refused "$v-ci" "$i" "$st $c $m"; fi
+  done < "$f/nodes/nodes.tsv" | xargs -0 -r -P "$jobs" -n 6 bash -c 'run "$@"' _
+  [ -n "$keep" ] || rm -rf "${f:?}"
+}
+
+# the direct emission's units with their images, on the evaluator and natively
+do_direct() {
+  local v i st why r l=$cw/direct d n
+  mkdir -p "$l/nodes"
+  for v in $irs; do want_road "$v-eval" || want_road "$v-native" || continue
+    for i in "$cw/ir/$v"/*.ll; do [ -f "$i" ] && printf '%s\t%s\n' "$v%$(basename "$i" .ll)" "$i"; done; done > "$l/modules.tsv"
+  [ -s "$l/modules.tsv" ] || return 0
+  . "$root/test/oracle-records/oracle.bash"
+  "$root/bin/lib/core/flat-build" --ensure > "$cw/log/flat-build" 2>&1 || { cat "$cw/log/flat-build" >&2; return 1; }
+  d=$(oracle_unpack "$root/test/cpp/records/cpp-runtime-ir.sha256" 2> "$cw/log/unpack") || { "$root/bin/oracle-records" fetch cpp-runtime-ir > "$cw/log/fetch" 2>&1; d=$(oracle_unpack "$root/test/cpp/records/cpp-runtime-ir.sha256") || return 1; }
+  d=$d/cpp-runtime-ir
+  (cd "$d" && find . -name x.ll | LC_ALL=C sort) | awk -v d="$d" '{ f = substr($0, 3); u = f; sub(/\/x\.ll$/, "", u); print u "\t" d "/" f }' > "$l/cxx.units"
+  ( c_sysroot && . "$root/bin/lib/crops/musl-hold.bash" && ci_musl_hold > "$cw/log/hold" 2>&1
+    . "$root/bin/lib/code-stamp.bash"
+    ARBACE_NATIVE_STORE=${ARBACE_NATIVE_STORE:-$root/.tmp/ci-runtime/direct-native} ARBACE_CODE_STAMP=$(arbace_code_stamp "$root:$root/test") \
+      GOMEMLIMIT=${CPPDIFF_DIRECT_MEMLIMIT:-5GiB} tool -p "$root/test" -m arbace.kernel.llvm.native units "$root" "$l" "$l/modules.tsv" "$threads" amd64 "cxx=$l/cxx.units" ) > "$cw/log/direct" < /dev/null
+  [ -f "$l/units.tsv" ] || { echo "   FAIL direct: no units: $(tail -1 "$cw/log/direct")"; return 1; }
+  while IFS=$'\t' read -r i st why _; do
+    v=${i%%%*} i=${i#*%}
+    for r in eval native; do want_road "$v-$r" || continue
+      if [ "$st" = ok ]; then n=$(nprogs "$(text_of "$v" "$i")"); printf '%s\0' "$v-$r" "$i" "$(want_of "$v" "$i")" "$n" "$l/nodes/$v%$i"
+      else refused "$v-$r" "$i" "$st $why"; fi; done
+  done < "$l/units.tsv" | xargs -0 -r -P "$jobs" -n 5 bash -c 'case $1 in *-native) run "$1" "$2" "$3" "$4" "$flat_exe" --native "$5.img" "$5.core" ;; *) run "$1" "$2" "$3" "$4" "$flat_exe" "$5.core" ;; esac' _
+  [ -n "$keep" ] || rm -rf "${l:?}"
+}
+do_direct
+do_ci
+
+# the judge's own mutants (--controls): the first row a crash; the road's rows all refusals
+if [ -n "${CPPDIFF_JUDGE_FAULT:-}" ] && [ "$CPPDIFF_JUDGE_FAULT" != none ]; then
+  mv "$cw/rows.tsv" "$cw/rows.all"; : > "$cw/rows.tsv"; k=0
+  while IFS=$'\t' read -r r i v d n; do
+    if [ "$CPPDIFF_JUDGE_FAULT" = refuse ] || [ $k = 0 ]; then k=1
+      refused "$r" "$i" "$([ "$CPPDIFF_JUDGE_FAULT" = refuse ] && echo 'refused: planted' || echo 'threw: planted')"
+    else printf '%s\t%s\t%s\t%s\t%s\n' "$r" "$i" "$v" "$d" "$n" >> "$cw/rows.tsv"; fi
+  done < "$cw/rows.all"
+fi
+# every road asked for has a row of every file, and has judged a program
+none=
+for r in ${roads//,/ }; do
+  while IFS= read -r i; do
+    # (a file our front end refused whole, program by program, has their rows)
+    awk -F'\t' -v r="$r" -v i="$i" -v f="${i%.*}" -v s="${i##*.}" 'BEGIN { split(s, a, "_") } $1 == r && ($2 == i || ($3 != "equal" && $2 ~ /\.[0-9]+$/ && substr($2, 1, length(f)) == f && (n = substr($2, length(f) + 2) + 0) >= a[1] + 0 && n <= a[2] + 0 && ++k == a[2] - a[1] + 1)) { f1 = 1 } END { exit !f1 }' "$cw/rows.tsv" ||
+      printf '%s\t%s\tdiffers\tfault: no row of this file\t0\n' "$r" "$i" >> "$cw/rows.tsv"
+  done < "$cw/ids.tsv"
+  [ "$(awk -F'\t' -v r="$r" '$1 == r { n += $5 } END { print n + 0 }' "$cw/rows.tsv")" -gt 0 ] || none="$none $r"
+done
+grep $'\tdiffers\t' "$cw/rows.tsv" | sort > "$cw/differs.tsv"
+grep $'\trefused\t' "$cw/rows.tsv" | sort > "$cw/refused.tsv"
+sed 's/^/   DIFFERS /' "$cw/differs.tsv" | cut -c1-420
+sed 's/^/   refused /' "$cw/refused.tsv" | cut -c1-300
+for r in ${roads//,/ }; do
+  printf 'core.kernel cpp-diff: %-13s %s\n' "$r" "$(awk -F'\t' -v r="$r" '$1 == r { v[$3]++; n += $5 } END { printf "%d programs judged; %d files equal, %d differ, %d refused", n, v["equal"], v["differs"], v["refused"] }' "$cw/rows.tsv")"
+done
+for r in $none; do echo "   FAIL $r: no program judged"; done
+say "$([ -s "$cw/differs.tsv" ] && echo "$(wc -l < "$cw/differs.tsv") runs differ" || echo "no run differs")"
+[ ! -s "$cw/differs.tsv" ] && [ -z "$none" ]
