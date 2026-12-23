@@ -2544,8 +2544,12 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   the first unmapped page, the pages before it changed; a system call's buffer in a page it may not write (or read) is its
   short count or `EFAULT` as above. A growing `mremap` moves the mapping's protection with its pages; a range of two
   protections (two mappings to Linux) is `EFAULT` (mremap-protect-run, the review of ccdadab15a, M1).
-- **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as
-  `SIGSEGV`. Frames are allocated downward; comparing addresses of different objects is undefined (§13).
+- **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as `SIGSEGV`. A thread's
+  stack is the run of adjacent mappings below its top (Mem.StackLo: a stack of several mappings is one,
+  thread-stack-two-maps-run), its guard page among them: a frame's access into the guard is a fault there, `SEGV_ACCERR` to
+  the program's handler on its `sigaltstack`, as Linux's, and with no handler the program's end, 139 (stack-guard-handler-run,
+  stack-guard-default-run, the review of e2b2989a27, S1). Frames are allocated downward; comparing addresses of different
+  objects is undefined (§13).
 - **Object representations** are bytes (6.2.6): a `char *` walk over any object, `memcpy` of structs
   holding pointers, unions that pun types, all see the bytes the reference lays out (§12.3), since
   layout, not the address values, is the observable part.
