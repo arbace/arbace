@@ -21,7 +21,10 @@
          D16 [Q16 0 64 :zero] S16 [Q16 0 32 :zero] D17 [Q17 0 64 :zero] S17 [Q17 0 32 :zero] D18 [Q18 0 64 :zero] S18 [Q18 0 32 :zero] D19 [Q19 0 64 :zero] S19 [Q19 0 32 :zero]
          D20 [Q20 0 64 :zero] S20 [Q20 0 32 :zero] D21 [Q21 0 64 :zero] S21 [Q21 0 32 :zero] D22 [Q22 0 64 :zero] S22 [Q22 0 32 :zero] D23 [Q23 0 64 :zero] S23 [Q23 0 32 :zero]
          D24 [Q24 0 64 :zero] S24 [Q24 0 32 :zero] D25 [Q25 0 64 :zero] S25 [Q25 0 32 :zero] D26 [Q26 0 64 :zero] S26 [Q26 0 32 :zero] D27 [Q27 0 64 :zero] S27 [Q27 0 32 :zero]
-         D28 [Q28 0 64 :zero] S28 [Q28 0 32 :zero] D29 [Q29 0 64 :zero] S29 [Q29 0 32 :zero] D30 [Q30 0 64 :zero] S30 [Q30 0 32 :zero] D31 [Q31 0 64 :zero] S31 [Q31 0 32 :zero]}
+         D28 [Q28 0 64 :zero] S28 [Q28 0 32 :zero] D29 [Q29 0 64 :zero] S29 [Q29 0 32 :zero] D30 [Q30 0 64 :zero] S30 [Q30 0 32 :zero] D31 [Q31 0 64 :zero] S31 [Q31 0 32 :zero]
+         ;; B, the byte of a vector register a load of 8 bits writes (ldr b, the rest cleared; CRS23 rows-arm64)
+         B0 [Q0 0 8 :zero] B1 [Q1 0 8 :zero] B2 [Q2 0 8 :zero] B3 [Q3 0 8 :zero] B4 [Q4 0 8 :zero] B5 [Q5 0 8 :zero] B6 [Q6 0 8 :zero] B7 [Q7 0 8 :zero] B8 [Q8 0 8 :zero] B9 [Q9 0 8 :zero] B10 [Q10 0 8 :zero] B11 [Q11 0 8 :zero] B12 [Q12 0 8 :zero] B13 [Q13 0 8 :zero] B14 [Q14 0 8 :zero] B15 [Q15 0 8 :zero]
+         B16 [Q16 0 8 :zero] B17 [Q17 0 8 :zero] B18 [Q18 0 8 :zero] B19 [Q19 0 8 :zero] B20 [Q20 0 8 :zero] B21 [Q21 0 8 :zero] B22 [Q22 0 8 :zero] B23 [Q23 0 8 :zero] B24 [Q24 0 8 :zero] B25 [Q25 0 8 :zero] B26 [Q26 0 8 :zero] B27 [Q27 0 8 :zero] B28 [Q28 0 8 :zero] B29 [Q29 0 8 :zero] B30 [Q30 0 8 :zero] B31 [Q31 0 8 :zero]}
  :calls {:stack SP}
 
  :defs
@@ -47,6 +50,20 @@
   (extended T x k) (shl T (case (shr u32 k 3) 0 (cv u8 x) 1 (cv u16 x) 2 (cv u32 x) 3 x 4 (cv i8 x) 5 (cv i16 x) 6 (cv i32 x) 7 x) (and u32 k 7))
   ;; an add's immediate: its 12 bits, shifted by 12 when the bit above them is set
   (aimm k) (shl u64 (and u64 k 4095) (mul u64 (shr u64 k 12) 12))
+  ;; AdvSIMDExpandImm (the Arm ARM's shared pseudocode; CRS23 rows-arm64): MOVI's and MVNI's immediate as the 64 bits of each half,
+  ;; by the element: 8 the byte in every byte; 16 and 32 the byte shifted left by S (0, 8, 16 or 24) in every element; 33 the 32-bit
+  ;; element shifted by MSL (S as the decoder gives it, the shifter's MSL kind above its amount: 264 by 8, 272 by 16), ones shifted in;
+  ;; 64 each bit of the byte a whole byte (MOVID, MOVIv2d_ns)
+  (rep32 v) (or u64 (cv u32 v) (shl u64 (cv u32 v) 32))
+  (bytemask k) (or u64 (or u64 (or u64 (mul u64 (bit k 0) 0xff) (mul u64 (bit k 1) 0xff00))
+                               (or u64 (mul u64 (bit k 2) 0xff0000) (mul u64 (bit k 3) 0xff000000)))
+                       (or u64 (or u64 (mul u64 (bit k 4) 0xff00000000) (mul u64 (bit k 5) 0xff0000000000))
+                               (or u64 (mul u64 (bit k 6) 0xff000000000000) (mul u64 (bit k 7) 0xff00000000000000))))
+  (expand-imm w k s) (case w 8 (mul u64 (cv u8 k) 0x0101010101010101)
+                             16 (rep32 (mul u32 (cv u16 (shl u32 k s)) 0x00010001))
+                             32 (rep32 (shl u32 k s))
+                             33 (rep32 (case s 264 (or u32 (shl u32 k 8) 0xff) 272 (or u32 (shl u32 k 16) 0xffff)))
+                             64 (bytemask k))
 
   ;; a bitfield's move: SBFM and UBFM (S the type that fills, T itself for UBFM), BFM's insertion into D
   (bfx T S n r s) (if (ge u32 s r)
@@ -265,10 +282,10 @@
   (rows [T sh] {"LDRBBroX" [u8 0] "LDRHHroX" [u16 1] "LDRWroX" [u32 2] "LDRXroX" [u64 3] "LDRSBWroX" [i8 0] "LDRSBXroX" [i8 0]
                 "LDRSHWroX" [i16 1] "LDRSHXroX" [i16 1] "LDRSWroX" [i32 2]} [t b m e] (sp-base b)
         (set t (ld T (add u64 b (index-x m e sh)))))
-  (rows [T sh] {"LDRBBroW" [u8 0] "LDRHHroW" [u16 1] "LDRWroW" [u32 2] "LDRXroW" [u64 3] "LDRSBWroW" [i8 0] "LDRSBXroW" [i8 0]
+  (rows [T sh] {"LDRBroW" [u8 0] "LDRBBroW" [u8 0] "LDRHHroW" [u16 1] "LDRWroW" [u32 2] "LDRXroW" [u64 3] "LDRSBWroW" [i8 0] "LDRSBXroW" [i8 0]
                 "LDRSHWroW" [i16 1] "LDRSHXroW" [i16 1] "LDRSWroW" [i32 2]} [t b m e] (sp-base b)
         (set t (ld T (add u64 b (index-w m e sh)))))
-  (rows [T sh] {"STRBBroX" [u8 0] "STRHHroX" [u16 1] "STRWroX" [u32 2] "STRXroX" [u64 3]} [v b m e] (sp-base b) (st T (add u64 b (index-x m e sh)) v))
+  (rows [T sh] {"STRBBroX" [u8 0] "STRHHroX" [u16 1] "STRWroX" [u32 2] "STRXroX" [u64 3] "STRQroX" [u128 4]} [v b m e] (sp-base b) (st T (add u64 b (index-x m e sh)) v))
   (rows [T sh] {"STRBBroW" [u8 0] "STRHHroW" [u16 1] "STRWroW" [u32 2] "STRXroW" [u64 3]} [v b m e] (sp-base b) (st T (add u64 b (index-w m e sh)) v))
   (rows [T] {"LDRBBpre" [u8] "LDRHHpre" [u16] "LDRWpre" [u32] "LDRXpre" [u64] "LDRSBWpre" [i8] "LDRSBXpre" [i8] "LDRSHWpre" [i16]
              "LDRSHXpre" [i16] "LDRSWpre" [i32] "LDRQpre" [u128]} [w t b k]
@@ -382,6 +399,33 @@
   ;; ---- the vector registers: a byte in all sixteen, the lower half out (§47.5)
   (row ["DUPv16i8gpr"] [d a] (let b (mul u64 (cv u8 a) 0x0101010101010101)) (set d (join b b)))
   (row ["UMOVvi64_idx0"] [d a _] (set d (lo a)))
+  ;; ---- the vector moves musl's libc.a meets (CRS23 rows-arm64: 216 of its 2,101 functions refused for these): MOVI and MVNI, one rule
+  ;; of the immediate (expand-imm), the 64-bit forms into D (the upper half cleared), the 128-bit ones into both halves of Q
+  (rows [w] {"MOVIv8b_ns" [8] "MOVID" [64]} [d k] (set d (expand-imm w k 0)))
+  (rows [w] {"MOVIv16b_ns" [8] "MOVIv2d_ns" [64]} [d k] (let v (expand-imm w k 0)) (set d (join v v)))
+  (rows [w] {"MOVIv4i16" [16] "MOVIv2i32" [32] "MOVIv2s_msl" [33]} [d k s] (set d (expand-imm w k s)))
+  (rows [w] {"MOVIv8i16" [16] "MOVIv4i32" [32] "MOVIv4s_msl" [33]} [d k s] (let v (expand-imm w k s)) (set d (join v v)))
+  (rows [w] {"MVNIv4i16" [16] "MVNIv2i32" [32] "MVNIv2s_msl" [33]} [d k s] (set d (not u64 (expand-imm w k s))))
+  (rows [w] {"MVNIv8i16" [16] "MVNIv4i32" [32] "MVNIv4s_msl" [33]} [d k s] (let v (not u64 (expand-imm w k s))) (set d (join v v)))
+  ;; orr of 16 bytes (mov v.16b, the alias when both are one register); fmov of the upper half of Q from X and to it
+  (row ["ORRv16i8"] [d n m] (set d (join (or u64 (hi n) (hi m)) (or u64 (lo n) (lo m)))))
+  (row ["FMOVXDHighr"] [d n _] (set d (join n (lo d))))
+  (row ["FMOVDXHighr"] [d n _] (set d (hi n)))
+  ;; ins of a general register into a lane, the others kept; dup of a general register or a lane into every lane
+  (row ["INSvi32gpr"] [d q i n]
+       (set d (case i 0 (join (hi q) (or u64 (and u64 (lo q) 0xffffffff00000000) (cv u32 n)))
+                      1 (join (hi q) (or u64 (cv u32 (lo q)) (shl u64 (cv u32 n) 32)))
+                      2 (join (or u64 (and u64 (hi q) 0xffffffff00000000) (cv u32 n)) (lo q))
+                      3 (join (or u64 (cv u32 (hi q)) (shl u64 (cv u32 n) 32)) (lo q)))))
+  (row ["INSvi64gpr"] [d q i n] (set d (case i 0 (join (hi q) n) 1 (join n (lo q)))))
+  (row ["DUPv2i64gpr"] [d n] (set d (join n n)))
+  (row ["DUPv4i32gpr"] [d n] (let v (rep32 n)) (set d (join v v)))
+  (row ["DUPv2i64lane"] [d n i] (let v (case i 0 (lo n) 1 (hi n))) (set d (join v v)))
+  ;; shl of D, and of each 32-bit lane of a D, by the immediate (below the element's width)
+  (row ["SHLd"] [d n k] (set d (shl u64 n k)))
+  (row ["SHLv2i32_shift"] [d n k] (set d (or u64 (cv u32 (shl u32 n k)) (shl u64 (cv u32 (shl u32 (shr u64 n 32) k)) 32))))
+  ;; rev32 of each 32-bit word's bytes, both halves
+  (row ["REV32v16i8"] [d n] (set d (join (rev32 u64 (hi n)) (rev32 u64 (lo n)))))
 
   ;; ---- barriers and hints: a DMB or DSB of loads is an acquire fence, of stores a release one (stronger than they need), else full
   (row ["DMB" "DSB"] [1] (fence acquire))
@@ -462,6 +506,12 @@
                            "FCVTZUUXSr" [f32 u64 0x5f800000 0xbf800000 -1 0]
                            "FCVTZUUXDr" [f64 u64 0x43f0000000000000 -0x4010000000000000 -1 0]} [d a]
         (set d (to-int F T a hi lo mx mn)))
+  ;; fcvtas: to the nearest, ties away from zero (FPRounding_TIEAWAY), then as fcvtzs (CRS23 rows-arm64: lround and its kin)
+  (rows [F U T hi lo mx mn] {"FCVTASUWSr" [f32 u32 i32 0x4f000000 0xcf000000 0x7fffffff -0x80000000]
+                             "FCVTASUWDr" [f64 u64 i32 0x41e0000000000000 -0x3e20000000000000 0x7fffffff -0x80000000]
+                             "FCVTASUXSr" [f32 u32 i64 0x5f000000 0xdf000000 0x7fffffffffffffff -0x8000000000000000]
+                             "FCVTASUXDr" [f64 u64 i64 0x43e0000000000000 -0x3c20000000000000 0x7fffffffffffffff -0x8000000000000000]} [d a]
+        (set d (if (nan? F a) 0 (to-int F T (away F U a) hi lo mx mn))))
   ;; frint with the row's mode: N nearest even, Z towards zero, M down, P up, A nearest away; I and X the current mode, FPCR's nearest
   (rows [F U] {"FRINTNSr" [f32 u32] "FRINTNDr" [f64 u64] "FRINTISr" [f32 u32] "FRINTIDr" [f64 u64] "FRINTXSr" [f32 u32] "FRINTXDr" [f64 u64]}
         [d a] (set d (if (nan? F a) (quiet U a) (rint F a))))

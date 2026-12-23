@@ -30076,8 +30076,9 @@ it; a register its record by name).
 ### 47.1 The state
 
 - **Cells**: X0 to X28, `FP` and `LR` (X29 and X30, the crop's table's names), `SP`, `TPIDR_EL0`, Q0 to Q31 (`u128`), and the flags `N Z
-  C V`. `W0` to `W30` and `WSP` are views of their X register whose write clears the upper half; `D0` to `D31` and `S0` to `S31` are the
-  low 64 and 32 bits of their Q register, and a write of either clears the rest of it; `XZR` and `WZR` read 0 and drop a write.
+  C V`. `W0` to `W30` and `WSP` are views of their X register whose write clears the upper half; `D0` to `D31`, `S0` to `S31` and
+  `B0` to `B31` (§47.9) are the low 64, 32 and 8 bits of their Q register, and a write of any clears the rest of it; `XZR` and `WZR`
+  read 0 and drop a write.
 - **NZCV is cells set like any other.** After a subtraction, `subs`, `cmp`, `sbcs` and `ccmp`, C is 1 when nothing is borrowed, amd64's
   CF's opposite; a logical operation with flags clears C and V.
 - **What the manual leaves open is refused by name** (constrained unpredictable): a base written back that is also the transfer's register,
@@ -30523,6 +30524,50 @@ Built as recommended, not ruled: (d) over (c), the coordinator's choice of 2026-
 | | decision | instead of | why |
 |---|---|---|---|
 | CRS23-A8c-B1 | (d): 16-byte atomics as the wide nodes after `(fence "libatomic")`, one access under the baton on the Go routes, refused by name in the native executable | (a) striped locks, (b) the native instruction only, (c) both | the routes run one thread at a time at every size, so (d) is exact where they run and needs no lock; (a) cannot exclude a plain or 8-byte access in machine code; (b) drops the Go routes, which cannot reach the instruction; (c) is the choice when a Go route runs threads in parallel |
+
+### 47.9 The vector moves of libc (CRS23 rows-arm64)
+
+The census of musl 1.2.6's aarch64 `libc.a` (`arbace.kernel.asm.run census`, the same SHA-256 as §47.5) lowers each member's
+functions with stubs, runs nothing, and names what refuses. At main's 3c73d8c208 it lowered 1,838 of 2,111 functions. The refusals,
+counted by the record that refused first, were all vector moves, FPCR and a few loads; no FP16 or CSSC instruction appeared. Their rows:
+
+- **MOVI and MVNI, one rule** (`expand-imm`, the manual's AdvSIMDExpandImm): the 64 bits of each half from the byte, by the element.
+  - 8: the byte in every byte.
+  - 16 and 32: the byte shifted left by 0 or 8, or by 0 to 24, in every element.
+  - 33: the shifting ones of MSL. The decoder gives the shift as the shifter's kind above its amount: 264 is MSL 8, 272 is MSL 16.
+  - 64: each bit of the byte made a whole byte (MOVID, MOVIv2d_ns).
+
+  The 64-bit forms write D, which clears the upper half; the 128-bit ones write the same 64 bits to both halves. MVNI is the rule's
+  complement. That gives sixteen records.
+- **ORRv16i8**, the alias `mov v.16b` included; **FMOVXDHighr** writes the upper half from X and keeps the lower one;
+  **FMOVDXHighr** reads the upper half.
+- **INSvi32gpr and INSvi64gpr** insert a lane and keep the others; **DUPv2i64gpr, DUPv4i32gpr and DUPv2i64lane** fill every lane.
+- **SHLd and SHLv2i32_shift**; **REV32v16i8**, the bytes of each word in both halves.
+- **FCVTAS** (W and X from S and D): the nearest integer, ties away from zero (`away`, FRINTA's), then the saturation and the NaN's 0
+  of FCVTZS.
+- **LDRBroW** loads a byte into B, the new view of 8 bits; **STRQroX** stores Q with the index shifted by 4.
+
+The judge draws the new operand types:
+- the byte (`imm0_255`, `simdimmtype10`);
+- the shift: `logical_vec_shift` in steps of 8 below 32, `logical_vec_hw_shift` below 16, and `move_vec_shift` as 264 or 272;
+- the lane: `VectorIndexS`, `VectorIndexD`, and `VectorIndex1` as the decoder's 0;
+- SHL's amounts.
+
+Failing first: at 3c73d8c208 each record "has no row in :asm-arm64's table" in the census, and the first meaning run on the rows judged
+none of the 24 that need those operands ("no operand of the type"). Since then, the 33 records are judged with 0 differences at 1 4 1,
+and no corner of theirs is left unmet, so none is pinned in arm64-unmet.edn.
+
+Controls (`arbace.kernel.asm.arm64-judge`), each caught:
+- `msl-zeros`: MSL shifting zeros in;
+- `bytemask-byte`: MOVID's byte copied instead of its bits widened;
+- `high-clears`: fmov to the upper half clearing the lower;
+- `ins-lane0`: ins into lane 0 whatever the index.
+
+MRS and MSR of FPCR and FPSR stay refused by name (§47.1, a ruling).
+
+The census's stubs: a symbol that the member lacks, reached by no branch or call relocation, is a datum in .data. It is 8 bytes aligned to
+8, or 16 aligned to 16 when a 16-byte access reaches it; every other stub is a function's `ret`. Before this, 10 members failed to link,
+since an 8-byte load's relocation asks for alignment ("improper alignment for relocation"), and now all of them link.
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 
