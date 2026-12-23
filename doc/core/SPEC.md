@@ -25010,8 +25010,17 @@ an export's invocation, a table's indirect call.
 **An operation**:
 - **Written here:** what is control or a frame's slot (`place.get` and `place.set` of a local, `unit.global-get` and `-set`,
   calls, returns, `core.trap`); the integers' `add`, `sub`, `mul`, `and`, `or` and `xor`, and their comparisons; `select`;
-  the constants; gc's instructions (§22.19's list), which call wai's twin bodies (`wai.StructNew`, `ArrayGet`, `I31Get`,
-  `RefTest` and the rest), the same bodies the evaluator's own steps call.
+  the constants; of gc's instructions (§22.19's list), the subset the evaluator itself runs as wai's twin bodies (corewasm's
+  `gcOwn`; `gc-own?` here): `struct.new` and `_default`, `struct.get` and `_s`/`_u`, `struct.set`, `array.new`, `_default`
+  and `_fixed`, `array.get` and `_s`/`_u`, `array.set`, `array.len`, `ref.i31`, `i31.get_s`/`_u`, `ref.test` without null and
+  `ref.cast` to a nullable type, each a call of the same body the evaluator's step calls (`wai.StructNew`, `ArrayGet`,
+  `I31Get`, `RefTest` and the rest).
+- **gc's other instructions are the evaluator's step** (the next bullet), as at this branch's tip (the reader's count of the
+  evaluator's steps run from compiled code over the gc list, rv-wasm-gc-2's m1): `ref.eq` (`obj.eq`), `ref.test` with null
+  (`obj.is :null`), `ref.cast` to a non-null type (`obj.cast :non-null`), `any.convert_extern` and `extern.convert_any`
+  (`bound.handle`), `array.new_data` and `_elem` (`obj.array-new :from`), `array.copy`, `array.fill`, `array.init_data` and
+  `_elem` (`obj.array-copy`), the tables' `get`, `set`, `size`, `copy`, `fill` and `init` (`obj.array-* :of :table`), the
+  descriptors' forms (`:desc`), and a primitive's call (`core.call-indirect :via :prim`).
 - **Every other operation is the evaluator's step.** The floats, the memory, the tables, the conversions and the leaves are
   loaded once, at the package's `init`, from the operation's text by corewasm's own loader (`cw.NewOp`). They are run with
   their operands in the scratch frame (`Op.Run`). So the compiled side has no second text of an instruction the evaluator
@@ -25052,6 +25061,27 @@ as its own `wasm.return` (CR11-W55).
   global two gc modules import, and two `table.grow`s; 81 rows, 0 other than the evaluator's. These were two runs: the
   list's first 16 scripts before a primitive's call could have results, i31.wast after. No unit of the first run has a
   primitive's call with results, so the change touches none of them.
+- **The reading's pins** (the cure round): the gc scripts had neither an `if` without `else` nor a `br_table` inside nested
+  blocks, and they did not reach `select`, a signed compare or a global read before its set. The list now holds the reader's
+  three probes: managed-wasm-if.wast (an `if` with no else and no result, which printed `else { = }` and stopped the build,
+  H1), managed-wasm-ctl.wast (control, traps, packed fields, constants, `table.grow`, tail calls, exhaustion; a `br_table` to
+  three depths, whose cases a lazy map built after the labels' binding ended, one label too far out, H2; a `br_table` to a
+  loop's label, which was refused, the LOW) and managed-wasm-mw.wast (select, an i32 signed compare, `struct.get_s`, a global
+  read before a set of it). Over the three (`run --only`, 2026-12-23 07:15 UTC): 4 units, 4 compiled, 58 rows, 0 other than
+  the evaluator's. Their controls, each a one-line mutant of wasm.ae: the empty `set!` back (the build fails, `syntax error:
+  unexpected =`), the lazy map back (rows #7 and #8 of ctl fail), select's values swapped (2 rows), the compare unsigned (1),
+  `get_s` unsigned (3), `global.get` `:pure` (1). The whole list with the pins was not run here (the landing's).
+
+**The core testsuite's census** (the cure round, 2026-12-23 07:16-07:19 UTC, this host; the testsuite's root, the 258 scripts
+core-wasm runs, planned and lowered by `wasm_prepare`, each unit through `census`, the compiled ones emitted and built in one
+driver; not run):
+- 5237 modules: 2514 lowered, 2723 not (the validator's refusals: 2722 invalid, 1 `data count section required`; not
+  read one by one against their scripts' assertions here).
+- 2514 units: 2226 compiled, 288 refused by name. 276 a `v128` constant (250 of them simd_const.wast's, the rest SIMD scripts'
+  and relaxed_madd_nmadd.wast's), 12 an exception's handler or throw (8 `dc.prompt`, 4 `dc.abort`: try_table.wast 6,
+  instance.wast 3, throw.wast, throw_ref.wast, cast.wast). br_table.wast's and func.wast's units, which H2 refused
+  ("a branch to depth 1 of 1 labels"), compile.
+- The 2226 packages printed and built into one driver: 0 failing.
 
 **Linking a gc module with a flat one (step 3).** The compiled side, like the evaluator's managed side, runs a whole script
 in one wai machine. A gc module and the flat module it imports from are two instances of one store, as wai links them, so
@@ -25061,7 +25091,8 @@ refused by name (`gc-link`). §20's boundary, with an adapter for the import, a 
 table as a root and §36.4's uncollected cycles through it, is CR11-W50 (b). It needs a flat program that calls into
 the managed side, which neither driver has. In i31.wast the import is an immutable i32 global: no state is shared and no
 reference crosses, and the provider has no rows after the link, so nothing is refused there. Exempting an immutable,
-non-reference import from W50 would cost one test in the harness. It was not made, because no script of the list needs it.
+non-reference import from W50 would cost one test in the harness, and would be sound only where every import from that
+provider is an immutable non-reference global (the reading). It stays unbuilt (main, 2026-12-23): no script of the list needs it.
 
 **Not built:**
 - The link between the flat program and the managed side beyond CR11-W50's refusal (above).
@@ -25073,8 +25104,11 @@ non-reference import from W50 would cost one test in the harness. It was not mad
 ### 32.51 Decisions (Wasm; not ruled: what is built carries the recommended option)
 
 **CR11-W51: an exception's handler in a compiled unit.**
-- (a) **The unit refused by name and run on the evaluator, built.** A throw out of compiled code is a Go panic of
-  `cw.Throw`, which `cw.Guard` returns to wai as its `*Exn`, so a compiled function can throw and be thrown through.
+- (a) **The unit refused by name and run on the evaluator, built.** The lowering writes `throw`, `throw_ref` and `rethrow`
+  as `dc.abort` (arbace/kernel/wasm.ae), and the target refuses every `dc.*`, so a unit that throws runs on the evaluator
+  too: a compiled function never throws. It is thrown through: an exception from a callee crosses a compiled frame as a Go
+  panic (`cw.Call`'s `cw.Throw`) that `cw.Guard` returns to wai as its `*Exn` (the reader's probe, with a block's value pending).
+  `Op.Run`'s `thrown` case (an evaluator's step that throws) is reached by no compiled unit today.
 - (b) A handler as a deferred `recover` around its block, with the labels it passes counted as the evaluator's `curSkip`.
 - *Recommended: (a) until a measurement asks for (b).*
 
