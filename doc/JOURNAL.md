@@ -2533,3 +2533,80 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** 201 samples generated, no old one's forms moved; seven new samples equal g++ (our IR compiled by the pinned clang); the kept check's 95 lines on ci, the evaluator and native.
 - **Known cost:** 14 lines of the reader's tables, right on main before, are wrong now: each takes an ill-formed expression. They go to the next round, first with `f(&a)` for `f(volatile int (*)[3])` (refused, and beside `f(...)` the wrong overload in silence), a const reference bound to a bit-field, `A::operator int()` by a qualified name, a fold over `Bs::v`, `#__VA_ARGS__`'s space.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:17 UTC: Real C programs' IR through our reader and lowering (llvm-real-1223)
+
+- **What:** zlib's example and minigzip, Lua 5.4.4, the spins and floats.c as the pinned clang writes their IR (54 modules for each of x86_64 and aarch64), read by repr/llvm, lowered by arbace.cpp.lower and run on llvmi, held to the processors' records. SPEC §57.
+- **Cured, each by a row that failed first:** ptrtoaddr; eleven of LLVM's math intrinsics by musl's functions and ldexp's scalar; a getelementptr with a vector index; LLVM's hex integer literals `u0x` and `s0x`, whose value is taken at the type's width.
+- **Refused by name now:** a va_list of another processor than x86_64 (it ended in a fault before).
+- **Judged:** example and minigzip equal on every case, Lua on 15 of 17 (the two others waited for ci's rule for a call's declared types, on main since e85cf8ed76, and come back with llvm-direct-real), floats but for eight lines in two named classes (fptoui of a value that does not fit is poison; ci keeps no floating-point flags). The rows of the merged tree equal on arm64; the golden of the math functions is lli's on amd64 (7,986 lines).
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:21 UTC: Lowering whole machine programs keeps what it has decoded (mach-read-1223)
+
+- **What:** when a second round over a program's functions finds new entries, the first round's decoded instructions are kept, and the two walks that ask what x87's stack holds and what a function needs go again only where an answer they asked for has changed. On the first 100 KB of a large text the second round takes 13 s of processor where it took 57, the stack's walk 14 for 32, the whole up to the summaries 191 for 273; measured, the passes after it don't grow as the square of the text. SPEC §44.6.
+- **Judges:** a run of amd64's instruction judge or of the float programs' that names records fails for each one it did not judge, by name; before, a record without a row left "0 records, 0 failed" and status 0. A file without a loop, a loop without a vector and a run of no file fail too.
+- **arm64's sample** holds all 113 programs of its table: the driver on an arm64 host judges the sample alone, and several programs the controls stand on were not in it.
+- **Judged:** mach-flat whole on the evaluator, 0 failed: amd64 317, riscv64 198, arm64 228 (without the arm64 processor's side, which hunt-1223 ran on main's table). Read by a non-author.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:26 UTC: g++'s options in the C++ corpora are modelled or refused by name (c-options-cpp-1223)
+
+- **What:** the C++ run lists read every `dg-options` and `dg-additional-options` directive in DejaGnu's order, with its target selectors read as GCC's own Tcl reads them; before, some options of a test were dropped and the program judged without them. An option that changes a program's meaning and that we don't model is refused by name on the run route (`option-refused`): `-fpermissive`, other ABI versions, `-fno-implicit-templates`, `-funsigned-bitfields`, sanitizers and coverage, an `-O` level in a program that looks at it, the evaluation order and range-for temporaries at another standard than their own. doc/c/SPEC.md.
+- **Moves by name, to be read at the corpora's next run:** ubsan/null-8.C and vptr-1.C become option-refused; two files' standard moved (cpp0x/bracket6.C, constexpr-99859-2.C); 36 full-size list rows are named in the queue's c-options-cpp-1223.
+- **Judged:** cppi-options-test's 90 checks (each cure's failed first), the lists over the pinned trees (3,504 and 1,666 rows) equal to the lists before the last cures; three readings by a non-author, closed.
+- **Named limits:** the libstdc++ tests run at -O0 with the library's assertions, where g++'s own testsuite gives `-g -O2`; a test that mentions `-std=` anywhere runs in DejaGnu without a base standard.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:31 UTC: Two reds of the full tier, found by running it by hand before the proofs (hunt-2-1223)
+
+- **core-kernel-llvm-sample** failed on main since ci-call-types-1223 landed: a function candidate of C's unit has a `:sig` and a fragment its `:convs`, and LLVM's unit reads those records by an exact list of keys. Both are carried over now, since the unit must lower back to the builder's fragment byte for byte and the link converts calls by them. 33 rows, 0 failed. New rule for the landings: a change to the fields of C's unit runs llvm-sample and cgo-sample.
+- **core-asm-sample** (252 judged) failed for FCMPE and FCCMPE: their row bound a parameter (is this the quiet or the raising form) that the meaning didn't use. The raising forms raise for any NaN; the parameter is gone, and the planted fault that makes one of them quiet is still caught.
+- **Judged:** arm64's whole mach-flat table 305 judged, 0 failed on the processor; compile check 0 failed.
+- The hunt goes on over the steps that no landing runs.
+
+## 2026-12-23 21:36 UTC: A longjmp to a setjmp that ci could not register is refused by name (ci-setjmp-plain-1223)
+
+- **What:** ci gives setjmp's meaning to a call it can see: `setjmp`, and since today `(*setjmp)`, `(&setjmp)` and a file's or a block's static pointer initialized with it. A setjmp called through any other pointer had no place to return to, and a longjmp to it ran the function again from its start without a word. It is a fault by name now ("longjmp to a setjmp called outside a setjmp statement in FN", status 139), while the function is still among the callers; after its return, "longjmp to a frame that returned".
+- **Broader than need be, on purpose:** programs whose restart happened to be right (nothing with an effect before the setjmp) are refused too, since ci can't know that cheaply.
+- **Two named classes** for the known differences: `:setjmp-plain` and `:longjmp-returned` (test/c/divergences.edn). The machine-code road and the core's evaluator keep setjmp's frame in the jmp_buf and are not concerned.
+- **Judged:** five new rows in test/c/run (ci-run 196), each failing first, interpreted and ahead of time; the 25 corpus programs that mention setjmp equal to before; two readings by a non-author, closed.
+- goto-far.c's place in REAP's list (:ref-runs-extra), left out by ci-label-index-1223, is added.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:39 UTC: The final proofs rehearsed by reading: ten steps declare the memory they were measured to take (rehearsal-1223)
+
+- **What:** every command, list, pin and input path of the gate's 704 steps and parts was read against the tree, 16 pin and corpus checks run without a network, the corpora's counts compared with their files: nothing missing but the C++ sysroot's headers (sysroot-libraries-1223, cured). Declared memory corrected, by the measured peaks: suite-go 25 GiB, java-check 6, j2g-edge 10, repr-java 17, jrt-convert 45, java-interp's jdk-other 6 and langtools-run 8, fixpoint 52, python-read-essential 6, pyi-runtime-tables 4.
+- **For the proofs' plan:** 139 checks of the full plan have never passed in the gate's store, so the planner has no time for them and its sums are low; the light ones go first. Three Java steps were measured at 54 to 59 GiB on a host of 62: they run alone.
+- Declarations only; admit-test, costs-test and lanes-test pass.
+
+## 2026-12-23 21:47 UTC: What each native road leaves to the evaluator is held exactly (native-floor-1223, with hunt-1223)
+
+- **What:** a native image may leave an operation to the evaluator, and the output stays right: so a template lost in a change made a road slower and no check said it. test/core/native-floor.edn holds, for each fixture and processor, how many functions are native and entered, and every step by its kind; c-diff, cpp-diff, mlir-flat, flat-diff, wasm-diff and wasm-flat judge it, `bin/core-kernel native-floor renew` renews a line by name (a rise needs `--rise`). Each check has a control that empties the templates and one that takes the binary operations away: both keep the output and are told by the floor alone. SPEC §58.
+- **Recorded:** 34 lines of arm64 on that processor, 34 of amd64 on this one; seven differ. arm64 leaves float loads and stores to steps that amd64 does natively (complex_add-f32: 946 steps against 646): named, to be looked at.
+- **Found at the merged head here:** mlir-flat's control on amd64 had planted nothing since it was written on arm64: the function it changes has no register add there. It makes the first xor an or now, and the run is told by its output.
+- **Names:** a text that holds U+FFFD is refused by the reader of floor lines, since such a name has been damaged.
+- **hunt-1223:** arm64's mach-flat table named two programs whose fixtures its sample did not have (mach-arm64-threads-mode, mach-arm64-fpcr-fz): both are in; the whole table 305 judged, 0 failed on the processor.
+- **Judged at the merged head on amd64, each once:** c-diff 75 lines and cpp-diff 60 lines equal the compilers', flat-diff's kept programs, wasm-diff simd and num, mlir-flat's sample but for the two lines cured after it. wasm-flat's 48 minutes of mutants were not repeated: owed to the proofs.
+- **Found by the landing's own check:** a run of Wasm scripts whose native functions were never entered leaves no step, so the floor called it held, where wasm-flat's rule before it failed. The family's rule fails it again; test/gate/judge-audit-test.bash plants that, a kind no record allows and a function the loader refused.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:52 UTC: The big lock gives its command the caller's environment (heavy-lock-env-1223)
+
+- **What:** `bin/heavy-lock` assigns names of its own (`root`, `lock`, `q`, `all`, `fd`, ...). When the caller had exported one, the locked command got the script's value: with `export root=WORKTREE` and the main checkout's lock, a command that reads "$root" ran the main checkout's code, without a word. Seen on the Mac: 42 C++ programs of the headers' census ran an older tree; their packs are void and are being made again.
+- **Who else:** the Mac's seven other agents each answered none, by their own scripts and logs. On this host the kept scripts were searched, not the agents asked: two of them export root and take the lock, and both run commands that set root themselves.
+- **Cure:** the caller's values are read from /proc/self/environ before the first assignment and exported again just before the command, but for the lock's own three variables. A command run while the lock is already held gets the same.
+- **Tried first:** `env -i` with the values as arguments. A non-author read that version and said it could land with two cures; it also listed what `env` costs (the environment counted twice at the exec, an entry that begins with a dash taken for an option, scripts with no first line refused), which is why it was replaced. The version that lands was not read again: it was compared, name by name, with the environment of the same command run without the lock.
+- **Check:** case 17 of test/gate/heavy-lock-test.bash; main's version fails it. The whole test passes (69 cases, those on real cgroups included).
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:59 UTC: The Rust front's traits, second round (rust-traits-2-1223)
+
+- **Silent before, cured:** a constant in a pattern was taken by its last name alone: `S::MIN..=0` was read as i32::MIN; of a returned `impl` with two bounds of one trait, one was ignored; a constant pattern matched against a reference to its type was accepted (E0308 now).
+- **Refused before, taken now, each as rustc does it:** autoderef through a type parameter's Deref bound, an opaque type's and a projection's; `A::Output: Add<B, Output = A::Output>` (a stack overflow: a projection in progress is known as such now); constant expressions as generic arguments; lengths from a discriminant.
+- **A check that could not fail:** core's probe runner left exit 0 when a program that must print never ran; a stale cache had hidden 15 so. It fails now.
+- **Read by a non-author:** one finding (the pattern against a reference), cured; none open at 3e5841a715.
+- **Run at that head:** core's five files as before (501 equal, 38 differ, 23 equal but for allocation ids, 2 refused); 65 of 91 callee programs as rustc's, none worse; 27 probes; 58 rows of const evaluation; the compile check. Eleven planted faults and seven probes ran on earlier heads of the branch only.
+- **Not run:** c2r's steps, the front beyond the five files, and whether normalizing costs more time since it no longer caches inside another normalization.
+- **Left, refused by name:** a const fn's call in a pattern, `const D: Self = Self::C` in a pattern, a discriminant through a type alias as a length, a trait method that returns `impl N`, a macro's `$t:path` under two imports. **Left, accepted though rustc refuses:** a qualified path before a struct pattern's fields (E0658), a constant pattern of a struct whose PartialEq is not derived.
+- Built as recommended, not ruled by the user.

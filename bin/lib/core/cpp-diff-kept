@@ -3,6 +3,8 @@
 # front end gives for test/cpp/codegen/core-kept.cpp, raised to its node program and its flat unit, run by ci's interpreter, the
 # unit's evaluator and the native emitter's image, each run's output cpp-diff-kept.gxx's.
 # Then a control a road, whose run must differ: the node program, the unit and the image with the checksum's multiplier changed.
+# The native road is equal only with its floor held to test/core/native-floor.edn (native-floor-1223, SPEC §58), and two controls
+# must raise it: the image of an emptied template set, and of one without bin.
 # The module is recorded and not made here, since the front end takes half a minute to load and `bin/cppi codegen-gen` judges it on
 # that sample: the module's first line is the digest of the forms it was printed from, which must be the sample's recorded one.
 # The tools' host and the two Go interpreters alone: no Python, no compiler of C++ and no C++ runtime (the wide runs,
@@ -14,6 +16,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 . "$root/bin/lib/budget-run.bash"
+. "$root/bin/lib/core/native-floor" || exit 1
 cd "$root" || exit 1
 ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-2GiB} REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
@@ -59,21 +62,37 @@ else cw=faults
   arbace_tool -m arbace.kernel.native emit "$k.core" "$kw/m/kept.img" --isa $isa --regs loop --regs-share > "$kw/emit.log" 2>&1 < /dev/null ||
     { echo "   FAIL cpp-diff kept: no image: $(tail -1 "$kw/emit.log")"; bad=1; }
 fi
+# the floor's controls (native-floor-1223): the template set emptied, then one kind (bin) taken out
+mkdir -p "$kw/m/empty" "$kw/m/without-bin"
+for x in "empty $(nf_all_kinds)" "without-bin bin"; do
+  arbace_tool -m arbace.kernel.native emit "$k.core" "$kw/m/${x%% *}/kept.img" --isa $isa --regs loop --without "${x#* }" > "$kw/emit.log" 2>&1 < /dev/null ||
+    { echo "   FAIL cpp-diff kept: no image: $(tail -1 "$kw/emit.log")"; bad=1; }
+done
 # run NAME WANT CMD...: WANT equal, differs (it ran to its end, status 0, and printed another answer) or faults (the machine
-# code stopped by the evaluator's own fault line): a tool that does not run is no caught control
+# code stopped by the evaluator's own fault line): a tool that does not run is no caught control. A native run (--native-report
+# $kw/NAME.report among CMD) is equal only with its floor (bin/lib/core/native-floor, SPEC §58): what it left to the evaluator held
+# to the record's "cpp-diff-kept NAME" (a road), or above it (the floor's controls, control-native-empty and control-native-without-*)
 run() {
-  local n=$1 w=$2 st v; shift 2
+  local n=$1 w=$2 st v f= fw=held fv= o=; shift 2
   budget_run st 60 "$kw/$n.err" "$@" < /dev/null > "$kw/$n.out"
   v="ended with status $st"
   if [ "$st" = 0 ]; then cmp -s "$kw/$n.out" "$want" && v=equal || v=differs; elif grep -q '^flatrun: fault: ' "$kw/$n.err"; then v=faults; fi
-  if [ "$v" = "$w" ]; then echo "   ok   $n: $v"
-  else echo "   FAIL $n: $v, not $w (status $st; $(diff "$want" "$kw/$n.out" | sed -n '2p;/^>/{p;q}' | tr '\n' ' ')$(grep -m1 . "$kw/$n.err" | cut -c1-160))"; bad=1; fi
+  case " $* " in *" --native-report $kw/$n.report "*)
+    # each control its own rise (a80665d's N2): a kind not recorded, num.int's steps, the loader's refusals
+    case $n in control-native-empty) fw=rose:empty ;; control-native-without-bin) fw=rose:without:num.int ;; control-native-no-poll) fw=rose:refused-load ;; esac
+    case $n in control-native-*) [ "$fw" = held ] || { o=.controls; f="cpp-diff-kept native"; } ;; esac; [ -n "$f" ] || f="cpp-diff-kept $n"
+    fv=$(nf_judge "$f" "$kw/$n.report" "$fw" "$kw/native-floor.observed$o") || v="$v, the floor not $fw" ;;
+  esac
+  if [ "$v" = "$w" ]; then echo "   ok   $n: $v${fv:+; $fv}"
+  else echo "   FAIL $n: $v, not $w (status $st; $(diff "$want" "$kw/$n.out" | sed -n '2p;/^>/{p;q}' | tr '\n' ' ')$(grep -m1 . "$kw/$n.err" | cut -c1-160))${fv:+; $fv}"; bad=1; fi
 }
 run ci equal "$cirun" "$k.nodes"
 run eval equal "$flat_exe" "$k.core"
-run native equal "$flat_exe" --native "$k.img" "$k.core"
+run native equal "$flat_exe" --native "$k.img" --native-report "$kw/native.report" "$k.core"
 run control-ci differs "$cirun" "$kw/m/kept.nodes"
 run control-eval differs "$flat_exe" "$kw/m/kept.core"
 run control-native $cw "$flat_exe" --native "$kw/m/kept.img" "$k.core"
-echo "core.kernel cpp-diff kept: $(wc -l < "$want") lines of g++'s on ci, eval and native, 3 controls: $([ $bad = 0 ] && echo "as they must be" || echo FAIL) ($(( $(date +%s) - t0 )) s)"
+run control-native-empty equal "$flat_exe" --native "$kw/m/empty/kept.img" --native-report "$kw/control-native-empty.report" "$k.core"
+run control-native-without-bin equal "$flat_exe" --native "$kw/m/without-bin/kept.img" --native-report "$kw/control-native-without-bin.report" "$k.core"
+echo "core.kernel cpp-diff kept: $(wc -l < "$want") lines of g++'s on ci, eval and native, 5 controls: $([ $bad = 0 ] && echo "as they must be" || echo FAIL) ($(( $(date +%s) - t0 )) s)"
 exit $bad
