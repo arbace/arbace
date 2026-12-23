@@ -2901,8 +2901,47 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   (arbace.cpp.codegen's `gen-file`, D6) refuses by the same table's `:cpp` column: g++'s standards, C++'s own options
   (`-fno-rtti`, `-fstrict-enums`, ... the ones its run lists keep), g++'s `-dM` differences (test/cpp/gxx-macros.edn) where they
   are not gcc's, and an option of C's alone taken, as gcc warns and ignores it (and the other way round). C++'s run lists
-  (bin/lib/cppi/lists.bash's `cppi_opts`) still keep only their named options and drop the rest on both sides: not yet judged
-  by the table.
+  (bin/lib/cppi/lists.bash's `cppi_opts`) keep their named options and drop the rest on both sides, but the ones the run route
+  refuses by name (below).
+- **C++'s run lists and run route** (c-options-cpp-1223, main's rulings, built as recommended, not ruled by the user): the
+  lists read every `dg-options` and `dg-additional-options` directive of a test in DejaGnu's order (bin/lib/cppi/dgopts.awk:
+  quoted, braced or one bare word; `dg-options` replaces the flags so far, `dg-additional-options` appends), a target-selected
+  one counted when its selector holds on the reference host, read as GCC's target-supports-dg.exp reads it (619-760; the
+  reader's CP1): `target WORD` an effective-target keyword, `target {E}` E's selector expression (`! A`, `A && B` or `A || B`,
+  two or three elements exactly; one braced word, `{ c++11 }`, that word again, a keyword or a triple: the reader's CP1R), any
+  other list (`target A B`, `{ A B }`, `{ A && B && C }`) target triples, matched against the host's triple and never a
+  keyword; `c++NN`, `c++NN_only` and `c++NN_down` at the flags so far
+  (check-flags: their `-std=` words, neither `-ansi` nor `--std=`, else the run's own standard); the other keywords from
+  test/cpp/dg-targets.edn, then test/c/dg-targets.edn (a selector neither decides fails the list by name when it would change
+  the program's STD or ARGS); `-ansi` is `c++98` in the STD column, `--std=` is `-std=` (g++'s driver), and the last of them
+  wins. The run route refuses by name, before either route
+  (bin/lib/cppi/route.bash's `cppi_run_refusal`, the row `option-refused OPTION: WHY`, test/cpp/divergences.edn's `permissive`
+  and `option-refused`): `-fpermissive` (errors made warnings, which our front end does not know), an `-fabi-version=` other
+  than g++ 15.2's default 20 (0 is the latest; a larger one is warned of and 20 used: c-family/c-opts.cc) and an
+  `-fabi-compat-version=` other than 13, `-fnew-ttp-matching` and `-fno-new-ttp-matching`, `-fno-implicit-templates`, an `-O`
+  level in a program whose code (its comments and literals aside, bin/lib/cppi/code.awk) names `__OPTIMIZE__` or
+  `__NO_INLINE__` (neither side is given an `-O` level, the judge's `-O0` is
+  C's rule), `-fno-threadsafe-statics` in a program whose code names threads, `-funsigned-bitfields` (a layout, as the table has
+  it), the sanitizers' `-f(no-)sanitize` spellings and the rest of the table's instrumentation row (`-fprofile-arcs`,
+  `-ftest-coverage`, `--coverage`, `-fprofile-generate`, ...: a run with no report or profile is not the test the option asks
+  for), and the last of `-frange-for-ext-temps` and `-fno-range-for-ext-temps`, or of `-fstrong-eval-order`,
+  `-fno-strong-eval-order` and `-fstrong-eval-order=`, when it is not the program's standard's default (range-for temporaries
+  extended from C++23, the evaluation order `all` from C++17 and `some` before: c-family/c-opts.cc); one that is the default is
+  taken, left out of ARGS as the default ABI's spellings are. `-Wabi=N` is taken (a warning's): besides its warnings it moves
+  only the default of the ABI compatibility aliases (c-family/c-opts.cc), symbols no program calls. The table's `:cpp` column agrees: those refused
+  (`:abi`, `:meaning`, `:link`), `-fstrict-enums`, `-fno-threadsafe-statics`, `-fdelete-null-pointer-checks` and the default ABI's
+  spellings taken, `-fconcepts-diagnostics-depth=` a diagnostics' option. An alias whose target takes an argument from it
+  (POSARG or NEGARG: `-faligned-new` is `-faligned-new=1`) goes back to the row that names its own spelling, when one does.
+  The two sides read one rule, each spelling matched whole (the reader's CP3): the lists keep `-faligned-new=N` with the
+  family's spellings (clang's route is given it, the table's family row models it), and the table's `:std-default` rows take
+  the range-for temporaries' and the evaluation order's spellings at the standard whose default they are and refuse them at
+  another (`:meaning`), at the program's standard on our route (arbace.cpp.codegen/gen-file) and at g++ 15.2's `gnu++17` when
+  none is given. A libstdc++ program runs here at `-O0`, where libstdc++.exp gives each test without an `-O` level `-g -O2`
+  (libstdc++-v3/testsuite/lib/libstdc++.exp 323-325): c++config defines `_GLIBCXX_ASSERTIONS` when neither `__OPTIMIZE__` nor
+  `_GLIBCXX_NO_ASSERTIONS` is defined (libstdc++-v3/include/bits/c++config 601-603), so each such program runs with the
+  library's assertions, which the testsuite's own run lacks. A named limit, no corpus row affected today: a g++.dg file that
+  mentions `-std=` anywhere runs in DejaGnu with no base standard (g++-dg.exp's g++-dg-runtest; cxx_default, c++17, where
+  its directives give none), while the lists decide `c++NN` selectors at the list's input STD (the dg-do selector's).
 - **The allow-list after a300's review** (c-options-1223; each built as recommended, not ruled by the user): an alias
   has its target's verdict, read from gcc's own Alias records (test/c/gcc-options.edn's ALIAS column, a target the one
   record of its opt_enum name, mangled, that has an enum name, neither an Alias nor an Ignore, as opth-gen.awk gives them:
