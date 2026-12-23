@@ -1,0 +1,47 @@
+;; corebound's test (mem-w-1223, leftovers-1223 row 31): crt.Mem.W gives one slab's bytes, so a caller that wrote a span of the
+;; program's choosing through it faulted where the span crossed two adjacent mappings; the writers take crt's Put now. Hand-written.
+(in-ns 'go.arbace.corebound)
+
+(go/file "bound_test.go"
+  :imports [[bytes "bytes"] [fmt "fmt"] [testing "testing"] [clib "arbace/clib"] [crt "arbace/crt"]])
+
+(go/func adjacent "adjacent is an address space with two adjacent writable mappings of a page each, two slabs, and the address
+of their seam.\n"
+  [^{:tag (* testing/T)} t] :results [(* crt/Mem) uint64]
+  (let [m (crt/NewMem)
+        a (.Mmap m 0 (* 2 crt/PageSize))
+        seam (+ a crt/PageSize)]
+    (.Unmap m seam crt/PageSize)
+    (.Map m seam crt/PageSize false "second")
+    (when (or (== (.Slab m (- seam 1)) (.Slab m seam)) (== (.Slab m seam) nil))
+      (.Fatalf t "not two adjacent slabs at %#x" seam))
+    (return m seam)))
+
+(go/func across "across writes b at a with write, a writer of the program's memory, and tells what went wrong: a fault (crt's,
+a panic), or bytes that did not arrive.\n"
+  ^string [^{:tag (* crt/Mem)} m ^uint64 a ^{:tag (slice byte)} b ^{:tag (func [])} write]
+  (let [^string why ""]
+    ((fn []
+       (defer ((fn []
+                 (when [r (recover)] (!= r nil)
+                   (set! why (fmt/Sprintf "a fault: %v" r))))))
+       (write)))
+    (when (== why "")
+      (when [got (.R m a (conv uint64 (len b)))] (not (bytes/Equal got b))
+        (set! why (fmt/Sprintf "%q, want %q" got b))))
+    why))
+
+(go/func TestWriteAcrossMappings "TestWriteAcrossMappings writes a span across the seam of two adjacent mappings through each writer
+that takes a span of the program's choosing: the boundary's view (View.Write) and clib's Lib.Write; the bytes must arrive on both sides of
+the seam, where crt's W faulted at the seam (mem-w-1223's control: each fails at main 3c73d8c208).\n"
+  [^{:tag (* testing/T)} t]
+  (let [(values m seam) (adjacent t)
+        b (conv (slice byte) "0123456789abcdef")
+        at (- seam 8)
+        v (lit View :w (addr (lit World :M m)) :op "test" :res "span" :a at :size 16)
+        l (addr (lit clib/Lib :M m))]
+    (when [why (across m at b (fn [] (.Write v 0 b)))] (!= why "")
+      (.Errorf t "View.Write across the seam: %s" why))
+    (.Fill m at 0 16)
+    (when [why (across m at b (fn [] (.Write l at b)))] (!= why "")
+      (.Errorf t "clib's Lib.Write across the seam: %s" why))))

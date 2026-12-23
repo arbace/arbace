@@ -1003,7 +1003,7 @@
     (fnp-t? (:t v)) (list 'match (:e v) (list '=> 'None false) (list '=> '_ true))
     (some? (:c v)) (if (zero? (double (:c v))) false true)
     (float-t? (:t v)) (list '!= (:e v) 0.0)
-    :else (list '!= (:e v) 0)))
+    :else (list '!= (guess-e v) 0))) ; (`(c ? -0x800000000000021 : 1) != 0`: rustc takes the bare numbers for i32s)
 
 (defn- const-of [v] (:c v))
 
@@ -1389,7 +1389,10 @@
        (some? c) (cond
                    (and (int-t? s) (int-t? t)) (lit (wrap-n c t) t)
                    ;; rounded once to f32 with no range check: FLT_MAX's decimal is above Float/MAX_VALUE's double (pr39228)
-                   (float-t? t) (lit (if (= t 'f32) (unchecked-double (unchecked-float (double c))) (double c)) t)
+                   (float-t? t) (lit (cond (not= t 'f32) (double c)
+                                           ;; an integer rounded once, never through a double (C2R_FAULT f32-twice)
+                                           (and (integer? c) (not (fault? "f32-twice"))) (unchecked-double (.floatValue (biginteger c)))
+                                           :else (unchecked-double (unchecked-float (double c)))) t)
                    (and (float-t? s) (int-t? t)) (let [d (double c)]
                                                    (if (and (not (Double/isNaN d)) (< (Math/abs d) 9.0E18))
                                                      (lit (wrap-n (long d) t) t)
@@ -1836,6 +1839,29 @@
 (defn- ext-name "The Rust name of the C symbol NM another object defines (extern-forms: a #[link_name] where it is another)." [nm]
   (if (fault? "names-extern") (symbol nm) (rust-name nm)))
 
+;; libc's functions declared `safe` in the extern block (idiom-ops-1223, built as recommended, not ruled; SPEC §15.6.10): those C
+;; defines for every value of their scalar arguments and that write nothing through a pointer they kept. abort, exit, _Exit,
+;; quick_exit and raise run only handlers an unsafe call registered (atexit, at_quick_exit, signal); the mathematical functions
+;; at most set errno. abs and labs are not here: abs(INT_MIN) is undefined.
+(def ^:private safe-libc
+  (into #{"abort" "exit" "_Exit" "quick_exit" "raise"}
+        (for [b ["fabs" "sqrt" "cbrt" "hypot" "sin" "cos" "tan" "asin" "acos" "atan" "atan2" "sinh" "cosh" "tanh" "asinh" "acosh"
+                 "atanh" "exp" "exp2" "expm1" "log" "log2" "log10" "log1p" "logb" "pow" "floor" "ceil" "round" "trunc" "rint"
+                 "nearbyint" "fmod" "remainder" "fmin" "fmax" "fdim" "fma" "copysign" "ldexp" "scalbn" "erf" "erfc" "tgamma"]
+              s ["" "f"]]
+          (str b s))))
+
+(defn- safe-extern?
+  "Whether a call of libc's function cname of type ft needs no unsafe block: one of safe-libc that the unit does not define, of a
+  prototype, not variadic, every parameter and its result an integer or a floating type."
+  [cname ft]
+  (boolean (and (contains? safe-libc cname) (not (contains? (:defined *p*) cname))
+                (not (false? (:proto ft))) (not (:variadic ft))
+                (every? #(contains? #{:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :float :double}
+                                    (:k (ct %)))
+                        (:params ft))
+                (contains? #{:void :int :double :float} (:k (ct (:ret ft)))))))
+
 (defn- fresh!
   "A temporary's name, in c2r's own prefix (c2r_a1, c2r_t2): no C name is one (rust-name; a C local `a1` captured an argument's
   binding `let a1 = g(); f(a1, a1)`, 777's M1)."
@@ -2008,8 +2034,11 @@
   "Pointer p moved by integer i elements, + or - (h): wrapping_add or wrapping_sub of the count as usize (§15.3)."
   [p i h]
   (let [f (if (some? (:c i))
-            (let [c (biginteger (:c i)) neg (neg? (.signum c)) h (if neg (if (= h '+) '- '+) h)]
-              (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list :lit (.abs c) 'usize)))
+            ;; by a constant 0: p itself (no wrapping_add(0usize), idiom-ops-1223)
+            (if (and (zero? (.signum (biginteger (:c i)))) (not (fault? "ptr-scale")))
+              (:e p)
+              (let [c (biginteger (:c i)) neg (neg? (.signum c)) h (if neg (if (= h '+) '- '+) h)]
+                (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list :lit (.abs c) 'usize))))
             (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list 'as (:e (to-int i 'i64)) 'usize)))]
     ;; C2R_FAULT: the count in bytes, not scaled by the pointee's size
     (if (fault? "ptr-scale") (list 'as (list (first f) (list 'as (:e p) (ty-form {:ptr 'u8})) (nth f 2)) (ty-form (:t p))) f)))
@@ -2247,19 +2276,22 @@
                         (let [e {:p (list :index (:p (:arr arr)) ix) :t (:c.type (attrs op)) :r (when-not (:c.type (attrs op)) (second (place-r (:arr arr))))
                                  :fx (fx arr i) :cap (:cap (:arr arr))
                                  :local (:local (:arr arr)) :static (:static (:arr arr)) :sstatic (:sstatic (:arr arr)) :unsafe (:unsafe (:arr arr)) :smut (:smut (:arr arr)) :union (:union (:arr arr))
-                                 :vix (or (nil? (:c i)) (:vix (:arr arr)))}]
+                                 :vix (or (nil? (:c i)) (:vix (:arr arr)))}
+                              ;; an element that may be one past the last, whose address alone is C's (flat.addr)
+                              n (nth (place-r (:arr arr)) 2)
+                              e (if (and (some? (:c i)) (integer? n) (neg? (compare (:c i) n))) e (assoc e :past {:p (:p e) :arr (:arr arr) :i i}))]
                           ;; item 481's last commit: an element of a value's array (:rvalue) a value too; no place op
                           ;; consuming it, read
                           (if (:rvalue (:arr arr))
                             (let [e (assoc e :rvalue true)] (if (some place-cons (get *cons* (first (results op)))) e (read-place e)))
                             e)))
-                      (ptr-t? (:t arr)) {:p (list '* (offset-form arr i '+)) :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true}
-                      (ptr-t? (:t i)) {:p (list '* (offset-form i arr '+)) :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true}
+                      (ptr-t? (:t arr)) (let [pe (offset-form arr i '+)] {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true})
+                      (ptr-t? (:t i)) (let [pe (offset-form i arr '+)] {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true})
                       :else (machine! :pointer "an index of no array or pointer")))
     "flat.deref" (let [[v] args]
                    (cond (:fnval v) v
                          (fnp-t? (:t v)) (assoc v :fnval true)
-                         (ptr-t? (:t v)) {:p (list '* (:e v)) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true}
+                         (ptr-t? (:t v)) {:p (list '* (:e v)) :pe (:e v) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true}
                          :else (machine! :pointer "a dereference of no pointer")))
     "place.member" (let [[v] args
                          {:keys [f t union bit cap] mr :r} (member-of op (if (:p v) (place-r v) (:t v)))
@@ -2536,8 +2568,12 @@
     [nil p]
     (or (when (:refs *p*) (refs/bind-place (refs-env) p))
     (let [q (fresh! "q")
-          f (list '&raw 'mut (:p p))]
-      [(list 'let q (if (:unsafe p) (in-unsafe f) f))
+          ;; a plain dereference `*E` of a pointer's value (:pe, flat.deref's and a pointer's index): its address is E itself,
+          ;; bound with no `&raw mut *` and no unsafe block (E's own blocks its own; rustc's unused_unsafe otherwise, idiom-ops-1223);
+          ;; a member `(*p).f` keeps its form
+          pe? (and (:pe p) (= (:p p) (list '* (:pe p))))
+          f (if pe? (:pe p) (list '&raw 'mut (:p p)))]
+      [(list 'let q (if (and (:unsafe p) (not pe?)) (in-unsafe f) f))
        (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true :cap (:cap p)} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))]))))
 
 (defn- bind-value
@@ -2843,7 +2879,10 @@
                                                                                      (= 'bool (:t %)) 'i32
                                                                                      :else (:t %)) args)))))
         ;; an own call: c2r$call until the callee's rung is known (an unsafe fn's call in its unsafe block)
-        call (if own (apply list 'c2r$call f bound) (in-unsafe (apply list f bound)))
+        call (cond own (apply list 'c2r$call f bound)
+                   ;; (one of libc's functions declared safe: no unsafe block, safe-extern?)
+                   (and (not sh) (not noproto) (safe-extern? cname ft)) (apply list f bound)
+                   :else (in-unsafe (apply list f bound)))
         ;; (an owner's allocation: its length bound with it, refs/made)
         call (or (when (and (:refs *p*) (not own) (not sh)) (refs/made (refs-env) op f bound)) call)
         call (if (seq binds) (apply list 'do (concat (for [[i s] binds] (list 'let s (nth forms i))) [call])) call)
@@ -2956,7 +2995,8 @@
   [nm op args]
   (let [[aop generic?] (build/atomic-name nm)
         a (attrs op)
-        obj-c (some-> (get-in a [:c.sub [1] :t]) ct :to ct)
+        ;; (the pointer's C type: the argument form's own, or its operation's: core-diff-1223, no _Bool object was known by the first)
+        obj-c (some-> (or (get-in a [:c.sub [1] :t]) (when-not (fault? "bool-atomic") (some-> (first (operands op)) (->> (get *prod*)) attrs :c.type))) ct :to ct)
         bool? (= :bool (:k obj-c))
         p0 (first args)
         r0 (when-not (= :fence aop) (if (ptr-t? (:t p0)) (:ptr (:t p0)) (machine! :atomic (str nm " of a non-pointer"))))
@@ -2990,6 +3030,8 @@
             out (fn [e] (if bool? (list 'as e 'u8) e))
             orders! (fn [vs] (doseq [v vs] (when (:fx v) (add! (list :semi (:e v))))))
             rd (fn [pe] (let [t (fresh! "o")] (add! (list 'let t (in-unsafe (list '* pe)))) t))
+            ;; a generic form's value read at its pointer, a _Bool's as the bool AtomicBool takes
+            grd (fn [pe] (let [x (rd pe)] (if bool? (list '!= x 0) x)))
             wr! (fn [pe e] (add! (in-unsafe (list '= (list '* pe) e))))
             keep (fn [e] (let [t (fresh! "o")] (add! (list 'let t e)) t))
             fin (fn [e t] {:e (apply list 'do (concat @stmts [e])) :t t :fx true})
@@ -3004,22 +3046,22 @@
           :fence (do (orders! args) (add! (list 'core.sync.atomic/fence SC)) (void))
           :load (if generic?
                   (let [pa (ptr-of p0) ra (ptr-of (second args))]
-                    (orders! (drop 2 args)) (wr! ra (at pa '.load)) (void))
+                    (orders! (drop 2 args)) (wr! ra (out (at pa '.load))) (void))
                   (let [pa (ptr-of p0)] (orders! (rest args)) (fin (out (at pa '.load)) r)))
           :store (if generic?
                    (let [pa (ptr-of p0) va (ptr-of (second args))]
-                     (orders! (drop 2 args)) (add! (at pa '.store (rd va))) (void))
+                     (orders! (drop 2 args)) (add! (at pa '.store (grd va))) (void))
                    (let [pa (ptr-of p0) v (val (second args))]
                      (orders! (drop 2 args)) (add! (at pa '.store (:e v))) (void)))
           :xchg (if generic?
                   (let [pa (ptr-of p0) va (ptr-of (second args)) ra (ptr-of (nth args 2))]
                     (orders! (drop 3 args))
-                    (let [old (keep (at pa '.swap (rd va)))] (wr! ra old) (void)))
+                    (let [old (keep (at pa '.swap (grd va)))] (wr! ra (out old)) (void)))
                   (let [pa (ptr-of p0) v (val (second args))]
                     (orders! (drop 2 args)) (fin (out (at pa '.swap (:e v))) r)))
           ;; C's compare-exchange: the expected value read, the exchange; on failure the current value written to *expected
           :cas (let [pa (ptr-of p0) ea (ptr-of (second args))
-                     d (if generic? (rd (ptr-of (nth args 2))) (:e (val (nth args 2))))
+                     d (if generic? (grd (ptr-of (nth args 2))) (:e (val (nth args 2))))
                      ex (rd ea)
                      ex (if bool? (list '!= ex 0) ex)]
                  (orders! (drop 3 args))
@@ -3191,8 +3233,11 @@
         ;; queue 875: the program's `abort` is not musl's `-> !` (own-abort?)
         {:e (list (rt! "stop")) :t 'unit :fx true :void true}
       (do (swap! (:externs *p*) assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true})
-          (swap! *f* update :unsafe inc)
-          {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})))
+          ;; (musl's abort declared safe: no unsafe block, safe-extern?)
+          (if (safe-extern? "abort" {:k :fn :params [] :ret {:k :void}})
+            {:e (list 'abort) :t 'unit :fx true :void true}
+            (do (swap! *f* update :unsafe inc)
+                {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})))))
       ("__builtin_add_overflow" "__builtin_sub_overflow" "__builtin_mul_overflow") (overflow-value b op args)
       ;; §15.3's variadics: va_start the definition's `...` cloned into the va_list, va_copy the source's clone (its read),
       ;; va_end nothing (VaList's drop is va_end)
@@ -3521,7 +3566,13 @@
                                      (when-let [l (:local p)]
                                        (swap! *f* update :mut conj l)
                                        (when (va-t? (:r p)) (swap! *f* update :va-addr (fnil conj #{}) l)))
-                                     (let [f (list '&raw 'mut (or (:sbase p) (:p p)))]
+                                     (let [;; `&a[n]`, n the array's length: C's address one past the last, where a Rust index is out of
+                                           ;; bounds (rustc's refusal of a constant one, a panic else): the first's moved by n.
+                                           ;; C2R_FAULT addr-past: the index
+                                           q (:past p) et (when q (second (place-r (:arr q))))
+                                           f (if (and q (= (:p q) (:p p)) (not (fault? "addr-past")))
+                                               (offset-form {:e (list 'as (list '&raw 'mut (or (:sbase (:arr q)) (:p (:arr q)))) (ty-form {:ptr et})) :t {:ptr et}} (:i q) '+)
+                                               (list '&raw 'mut (or (:sbase p) (:p p))))]
                                        ;; a whole static's address: constant, a static's initializer may hold it (§15.3)
                                        (if (static-part? p)
                                          {:e (in-unsafe (part-addr f)) :t (rtype (:c.type a)) :caddr true}
@@ -3858,10 +3909,18 @@
 
 (defn- or-pat [ps] (if (= 1 (count ps)) (first ps) (apply list (symbol "|") ps)))
 
+(defn- switch-type
+  "The Rust type of a switch over a value of type t with these labels: C promotes the value, so a char's with a case no char holds
+  (255 of a signed one) is an i32's, else that case would be another's (-1): core-diff-1223. C2R_FAULT switch-narrow: t."
+  [t labels]
+  (cond (= 'bool t) 'i32
+        (and (contains? '#{i8 u8 i16 u16} t) (not (fault? "switch-narrow")) (not= (case-pats labels t) (case-pats labels 'i32))) 'i32
+        :else t))
+
 (defn- switch-stmts [op]
   (let [[x] (mapv take-val (operands op))
-        t (if (= 'bool (:t x)) 'i32 (:t x))
-        x (to-int x t)
+        t (switch-type (:t x) (filter #(#{"scf.case" "scf.default"} (oname %)) (region-ops (first (regions op)))))
+        x (if (= t (:t x)) x (conv x t))
         _ (when-not (int-t? t) (machine! :type "a switch on no integer"))
         items (region-ops (first (regions op)))
         label? #(#{"scf.case" "scf.default"} (oname %))
@@ -3883,6 +3942,8 @@
         jump-end? #(contains? #{"scf.break" "scf.continue" "core.return" "cf.br"} (some-> (last %) oname))
         clean (every? (fn [[_ body]] (jump-end? body)) (butlast groups))
         sel (if (some? (:c x)) (lit-form (:c x) t) (guess-e x))
+        ;; (printed with its type: rustc takes a bare number for an i32, its overflowing_literals; core-diff-1223)
+        sel1 (if (and (some? (:c x)) (not= t 'i32)) (typed-lit x) sel)
         ;; K3-S7, an object alone: a switch on a constant (`switch (sizeof(*(p)))`, the kernel's xchg by size) its one live group,
         ;; as gcc drops the others: their asm statements hold operands of another size, which no assembler takes
         live (when (and (:object *p*) (integer? (:c x)) (not (fault? "switch-dead"))
@@ -3908,7 +3969,7 @@
                             [ps (list '=> (if (= [:default] ps) '_ (or-pat ps)) (apply list 'do stmts))])))
               arms (concat (remove #(= [:default] (first %)) arms) (filter #(= [:default] (first %)) arms))
               arms (if (some #(= [:default] (first %)) arms) arms (concat arms [[[:default] (list '=> '_ (list 'do))]]))
-              m (apply list 'match sel (map second arms))]
+              m (apply list 'match sel1 (map second arms))]
           [(if (label-used? S) (list 'do (list 'quote (symbol S)) m) m)])
         ;; fallthrough: case k's statements after the labelled block its pattern breaks out of
         (let [gl (vec (for [_ groups] (label! "g")))
@@ -3921,7 +3982,7 @@
                                   (machine! :cleanup "a case falls through in the scope of an object with a cleanup"))
                                 ss)))
               ;; inner is (do 'g0 (do 'g0 match) body0)...: rebuild without the doubled first block
-              inner (loop [i 0 acc (list 'do (list 'quote (symbol (gl 0))) (apply list 'match sel arms))]
+              inner (loop [i 0 acc (list 'do (list 'quote (symbol (gl 0))) (apply list 'match sel1 arms))]
                       (if (= i (count groups)) acc
                           (recur (inc i) (if (< (inc i) (count groups))
                                            (apply list 'do (list 'quote (symbol (gl (inc i)))) acc (bodies i))
@@ -4363,6 +4424,7 @@
       "scf.continue" [(jump :continue)]
       "scf.if" (let [[c] (mapv take-val (operands op))
                      [r1 r2] (regions op)
+                     used0 (:used @*f*)
                      t (block-stmts (region-ops r1))
                      e (when r2 (block-stmts (region-ops r2)))
                      eops (when r2 (region-ops r2))
@@ -4373,7 +4435,8 @@
                                  (apply list 'else (first e))
                                  :else (apply list 'else e))]
                  (if (and (some? (:c c)) (empty? e) (zero? (double (:c c))))
-                   []
+                   ;; (a label only its statements broke to is used no more: rustc's unused_labels)
+                   (do (swap! *f* assoc :used used0) [])
                    [(apply list 'if (cnd c) (concat t (when else-form [else-form])))]))
       "scf.for" (loop-stmts op)
       "scf.switch" (switch-stmts op)
@@ -5070,8 +5133,8 @@
                          (concat init [[:label Lt]] body [[:label Lc]] cstmts (d-test cv true Lt) [[:label Lb]])
                          (concat init [[:label Lt]] cstmts (d-test cv false Lb) body [[:label Lc]] step [(list 'c2r$goto Lt) [:label Lb]]))))
       "scf.switch" (let [[x] (mapv take-val (operands op))
-                         t (if (= 'bool (:t x)) 'i32 (:t x))
-                         x (to-int x t)
+                         t (switch-type (:t x) (owned-cases op))
+                         x (if (= t (:t x)) x (conv x t))
                          _ (when-not (int-t? t) (machine! :type "a switch on no integer"))
                          cases (owned-cases op)
                          ls (mapv (fn [_] (dlabel!)) cases)
@@ -5079,7 +5142,7 @@
                          _ (swap! *f* update :dcases into (map (fn [c l] [(:id (k/op-opts c)) l]) cases ls))
                          pats (mapv #(first (case-pats [%] t)) cases)
                          dflt (some (fn [[p l]] (when (= :default p) l)) (map vector pats ls))
-                         sel (if (some? (:c x)) (lit-form (:c x) t) (guess-e x))
+                         sel (cond (nil? (:c x)) (guess-e x) (= t 'i32) (lit-form (:c x) t) :else (typed-lit x)) ; (typed: switch-stmts)
                          m (apply list 'match sel (concat (for [[p l] (map vector pats ls) :when (not= :default p)] (list '=> p (list 'c2r$goto l)))
                                                           [(list '=> '_ (list 'c2r$goto (or dflt Lb)))]))
                          body (binding [*frames* (conj *frames* {:kind :switch :dbreak Lb})] (d-scoped (block-stmts (region-ops (first (regions op))))))]
@@ -5404,7 +5467,8 @@
                                           (apply concat (map-indexed (fn [i p] ['_ (if (va-tag? (get (va-proto t) i)) 'core.ffi/VaList (ext-type p))]) (:params t))))
                                       (when (:variadic t) ['...])))
                       r (:ret t)]
-                  (apply list (concat ['fn y ps]
+                  ;; (one of libc's functions a call needs no unsafe block for: `safe fn`, safe-extern?; C2R_FAULT safe-decl: not said)
+                  (apply list (concat (if (and (not c2r) (not rparams) (safe-extern? n t) (not (fault? "safe-decl"))) ['safe 'fn y ps] ['fn y ps])
                                       (cond noreturn ['-> '!]
                                             (= :void (:k (ct r))) []
                                             :else ['-> (ext-type r)])))))]))))]))
@@ -7238,7 +7302,10 @@
                                    (apply list 'unsafe (list demo-panic (list 'as (list '.as_ptr (list :bytes (str panic-marker "\u0000")))
                                                                                 (if (fault? "handler-const") '(*const _) '(*mut _))))
                                           (when-not panic-ret? ['(loop)]))
-                                   (if own-abort '(c2r_rt/stop) (list 'unsafe (list 'abort)))))]
+                                   ;; (musl's abort declared safe: no unsafe block, safe-extern?)
+                                   (cond own-abort '(c2r_rt/stop)
+                                         (safe-extern? "abort" (:t (get @externs "abort"))) (list 'abort)
+                                         :else (list 'unsafe (list 'abort)))))]
                           (rt-module @rt)
                           (vector-items)
                           tforms
