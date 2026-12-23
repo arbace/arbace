@@ -4317,11 +4317,17 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   the words), in every run and over the library's bodies too, and refuses nothing: over code rustc accepts each line is a
   false one. **Controls** (c2r_types_controls): probes t01-t35, one wrong program a site, its refusal held to the code, the
   site's words and the two types, so a site unchecked or checked by another fails; t00, the silent places together, ready;
-  the report switch over t03, one line and nothing refused; and c2r's faults handler-abort and handler-const, the two texts
+  t36 and t37, below, and t38, their legal twins; the report switch over t03, one line and nothing refused; and c2r's faults handler-abort and handler-const, the two texts
   rustc refused (c2r-abort-plain.c, c2r-tu-panic.c). **As measured** (the VM, 2026-12-20): c2r-sample's 74 printed programs
   ready with it on, the p, q, r, s, u and h probes as without it, the six programs rustc refused and nine written for the
   task each refused with the code expected; core-essential's 567 bodies, 0 lines reported (34 lines over core::bool's five
-  bodies with every comparison made false, so the bodies are reached).
+  bodies with every comparison made false, so the bodies are reached). **An input by the call's expected type**
+  (rust-front-left-1223; checks.rs' check_argument_types): where `*const T` is wanted of `fn read<T>(p: *const T) -> T`, rustc makes the
+  input `*const *const T` and refuses a `*const *mut T`, though the call by itself would give a `*mut T` that coerces. typeck fell back
+  to the call's own type and the program ran (c2r's fault volatile-infer). It now keeps the two types where they differ in a pointer's or
+  a reference's mutability alone, and the check refuses the argument. Every other site of `*const` for `*mut` and `&` for `&mut` was
+  refused already (30 programs: lets, arguments, fields, assignments, arms, comparisons, generic structs, `*mut *const`). Left:
+  a method's inputs, which typeck gives no expectation, and an input that differs by more than mutability.
 - **E0596 and E0594, the mutability check** (item 312; found by queue 865's author, 2026-12-21: q/data/865/rustc/
   raw_static_mut.rs, `let p = &raw mut K;` of an immutable `static K`, which rust-front's route ran, printing `4`, and rustc
   1.99.1 refuses, `error[E0596]: cannot borrow immutable static item `K` as mutable`, main's rustc 2026-12-21 08:49 UTC; c2r
@@ -4482,14 +4488,80 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   **Decisions (not ruled; the recommended options, built):** (a) the check in the resolver, always on in with-program, not only in
   a run with no record: a record is of a program rustc accepted, so a refusal there is a fault of the check and must be seen;
   the library's own modules (core-check, alloc-check) are not checked, as by the other checks. (b) E0530 with them, though it is
-  no name given twice: 768b's M2 was of this kind and the resolution it needs is at hand. (c) **Left**, each named: one name in
-  two inherent impls of one type (E0592 across impls: needs the impls' overlap), a lifetime parameter shadowing an outer one
-  (E0496) and a `for<'a, 'a>` binder's, a binding missing in an alternative (E0408), a macro import against a #[macro_export]
-  macro (E0255), the injected `extern crate std` of edition 2015 (E0260), a glob import's ambiguity (E0659), and two exported
+  no name given twice: 768b's M2 was of this kind and the resolution it needs is at hand. (c) **Left**, each named (the
+  first list's E0592 across impls, E0659, E0496, E0408 and the binder's E0403 are rust-refuse-1223's, below; a macro import beside
+  a #[macro_export] macro or another, and edition 2015's injected `extern crate std`, are rust-front-left-1223's, macro-names.rs): two exported
   symbols of one name (`no_mangle`, `export_name`: rustc's codegen and the linker), a trait alias, a binding in a std macro's text
   over a static (`assert_eq!` with a `static left_val`, E0530), a binding in a `macro` item's text over a static of its
   definition's (E0530), and a `ref`, `mut` or `@` binding over two differing globs where the first reaches its static through another
   import, a macro's text, a derive or an item with an attribute (E0530).
+- **What else rustc refuses and the front took** (rust-refuse-1223, 2026-12-23; row 30 of leftovers-1222; the sources are rustc
+  1.99.1's: rustc_resolve's ident.rs, imports.rs and late.rs, rustc_hir_analysis' check/wfcheck.rs check_static_item and
+  coherence/inherent_impls_overlap.rs, rustc_trait_selection's traits/coherence.rs). In the resolver, on in every with-program run, as E0428:
+  **E0659**, a name USED that two globs bring as two things, or, for the first segment of a `use` path of 2018 on, a glob and the
+  prelude's or a crate's; a macro call the text writes whose name two globs bring, or a glob and std's prelude (the expansion takes a
+  macro by its name alone, so `check-macro-calls!` asks the paths' question of its own and is silent where a macro_rules! of the
+  name is in scope by the text, or any #[macro_use] module is there); **E0408**, a binding some alternative of an or-pattern lacks,
+  silent where a name may be a constant's; **E0496** and a `for<'a, 'a>`'s **E0403**, lifetimes; **E0407, E0437, E0438**, an item of a trait's impl the trait has none of the name of.
+  After the collection (typeck.ae's `item-errors`), only in a run with no record (`*refuse-unresolved*`), and in dup-check: **E0277**,
+  a `static` whose type is surely not Sync by the auto trait's rule over its parts (raw pointers, UnsafeCell and what holds one, Rc,
+  dyn without Sync; an `unsafe impl Sync` read), `static mut` and #[thread_local] free of it; **E0592** for two inherent impls of one
+  type that overlap: their self types unify and no where clause surely fails (coherence's negative reasoning: a local trait, or a
+  fundamental one, with no impl that may hold). An unknown part, an unknown field or a budget run out says nothing.
+  **The imports** (the review's F3; rustc's resolve_imports and its Determinacy): each asked again, each namespace of its own, until
+  none changes, the crate's modules at once, a block's likewise, so that neither the order nor the length of a chain is an answer.
+  A name an import may yet bring waits: no glob's and no outer item is taken for it (before, three rounds in the order of a map's
+  keys, then the glob's item, silently). Imports that wait for each other in a circle are asked past, all before one is defined. One
+  that brings nothing is **E0432** where its name is used and a module of the crate lacks it; where a library's module does, the
+  front's list may be the one that lacks it, and in a crate with a module of a file not read (`mod x;`) any may: the name is
+  unresolved. A library's file read alone keeps the rounds.
+  **The prelude's macros** are the function-like ones of std-names.edn's `std::prelude::v1` (`core::prelude::v1`), the helper's reading
+  of rustc's own metadata: `hash_map!` and `assert_matches!` are std's and in no scope. `<T>::NAME` has no name of a scope,
+  `<T as TRAIT>::NAME` the trait's. **Silent, a right program refused being the worse fault:** the macro calls of a crate where a
+  macro makes a module (the call's place in the text is not its module); a bodiless function's parameters; E0592 where a clause is of
+  a trait the crate has a negative impl of, or is `for<'a> T: Tr<'a>` of a type; E0277 through the crate's own `auto trait` or a
+  trait alias above a trait object's. A static's type is asked once a goal, over the crate's statics together, at most 200000 parts
+  of types and 200000 impls a static: past them it is not proved and the program is taken (rustc's E0275, a type that grows).
+  **The judge** is dup-check's: ambiguous.rs, sync.rs, overlap.rs and patterns-lifetimes.rs, wrong and right programs, rustc's answers;
+  since the review refused-wrongly.rs, taken-wrongly.rs and kills-mutants.rs, a cause a few rows;
+  the control: with a rule off its programs fail. b47 and b48 (c2r_mutability_controls) are the route's. For E0277 `--rustc` holds the place
+  alone: rustc names the part, the front the static's type.
+  **Left**, each named: E0659 where a macro's expansion makes one of the two (GlobVsExpanded, MoreExpandedVsOuter), a textual
+  macro_rules! against one by path (MacroRulesVsModularized), a macro call in a macro's own text or through a glob of globs, a glob
+  whose name or whose own `use` is private to another (a glob of a private glob); E0592 where a fn pointer's type has bound regions
+  or a parameter, or a clause is a library's trait's on a library's type that names a type of the crate or a parameter (`Vec<L>:
+  Display`, `Box<T>: Copy`), a projection's of a type (`T: Tr<A = u8>` met by u8, a local trait's too), a projection in the self type
+  (`W<T, T::A>`), `Fn()` of a fn pointer, an auto trait's of a local type that lacks it; E0277 of a type whose fields the library's
+  interface lacks (HashMap), of an extern type, and E0275; E0496 of a closure's `for<'a>`; E0432 and E0433 of an import nothing uses,
+  or of a library's module; a `use $p;` whose $p is a path (its name stays unresolved); a method of a trait of the
+  program's that is not in scope (E0599), the second of two globbed traits of one name among them (rustc 1.99.1 takes the first glob's, with a lint):
+  typeck takes every trait of the crate as in scope, so where two of them give a type one method name it may take the other than rustc; a nested
+  binder's E0316; an item of another kind than the trait's (E0324, E0323, E0325).
+  **Decision (not ruled; the recommended option, built):** the item checks only in a run with no record, where the front is the
+  judge; with a record rustc has judged and the collection's types would be asked for nothing.
+  **Decisions (not ruled; built):** a crate where a macro makes a module has no macro call judged at all; E0432 is said only of a name
+  that is used and of a module of the crate; a type past the bounds is taken; a library's file alone keeps its three rounds.
+- **Drop glue with no record** (rust-front-left-1223, 2026-12-23): a program with a type to drop, c2r's cleanup guard
+  (`c2r_rt::Cleanup<{closure}>`), was refused, "unknown global" of its `drop_glue`: a shim was taken only where a record has it, and one
+  handler sufficed. In a run with no record each glue the collector finds is built (passes.ae's build_drop_shim, an array's as
+  open_drop_for_array's slice loop, too) under mono's symbol, unjudged as core's bodies are (`glue-unjudged` lines); a generic
+  `impl Drop`'s `drop` is collected at the type's arguments; a program closure's type form is its own (`own-closure-form`).
+  The judge: b49 and b50 (c2r_mutability_controls), `// expect: prints`, gcc's and rustc's output. Left: a library type's own
+  Drop impl (Box, Vec) has no body in the vocabulary, and is refused by name.
+- **A macro's name by its scopes** (rust-front-left-1223; rustc_resolve's macros.rs, early_resolve_ident): the expander took a macro by
+  its last segment alone, so `use m as k` had no macro, `a::m!()` and `b::m!()` were one, and a module's own `vec!` was the whole
+  crate's. It now looks where rustc does (`scoped-macro`): the macro_rules! in scope by the text, to its block's or module's end (out of
+  a module by #[macro_use] alone); then the items, imports and globs of the blocks around the call and of its module, #[macro_export]'s
+  at the root, each only where its visibility lets the asking module see it; then std's; `$crate` is the crate of the macro's text. The tree of
+  these scopes (`new-node`) grows with the items macros make, and a `macro` item's text is looked up first among the names it gives
+  itself, which nothing else sees, then where the item is. A name not found where macro calls still wait is looked up again after
+  them (`after-calls`), as rustc defers such a call; one found nowhere then is refused, `cannot find macro`, in a program (a library's
+  file takes the last of the name, as before). One that a macro's output gives beside an outer one is E0659 (`check-outer!`), and so is
+  a call whose macro would be another with the whole crate expanded (`check-asked!`, rustc's finalize_macro_resolutions). Left, taken
+  where rustc refuses: two macro_rules! of one name both from macros' output (E0659, the review's t09); a macro of
+  std's name, `vec`, by the glob of a module that a macro made (E0659, r07); a #[macro_export] macro of a macro's output named by its
+  absolute path (rustc's lint macro_expanded_macro_exports_accessed_by_absolute_paths, denied by default, u03). The judge: macros.rs (127 programs, the
+  macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
@@ -16843,13 +16915,18 @@ holds for this index table too.
   interpreter.
 - **Now, own steps calling one body.** Each is now the evaluator's own step (go/arbace/corewasm/gc.ae), and the step calls
   one body per instruction in wai's twin surface (go/arbace/wai/twin.ae). The compiled side calls the same bodies, so the core
-  has one text of each. wai has two more of its own, written separately: its interpreter's cases (go/arbace/wai/exec.ae, from
-  `struct.new` on) and w2g's cases generated from them (go/arbace/wai/w2gcases.ae). Nothing yet makes them call the twin's.
-  One text in wai too is a later step: exec calling twin.ae's bodies moves wai's interpreter, and with it its key and its
-  records (the reader's L2).
+  has one text of each. Since wasm-managed-exc-1223 wai has it too: its interpreter's cases (go/arbace/wai/exec.ae) call the
+  same bodies, and w2g's cases, generated from them (go/arbace/wai/w2gcases.ae, `bin/wai w2g gen`), call them too. The
+  condition was wai's speed: no more than 2 % lost on core-wasm-run-sample's scripts, best of 5 interleaved rounds (below).
   - `StructNew`, `StructNewDefault`, `StructGet` (`_s`'s sign extension), `StructSet`;
   - `ArrayNew`, `ArrayNewDefault`, `ArrayNewFixed`, `ArrayGet`, `ArraySet`, `ArrayLen`;
   - `RefI31`, `I31Get`, `RefTest`, `RefCast`.
+- **wai's one text, the measure** (2026-12-23, load about 12, wai's light driver before and after, each script alone, 5
+  interleaved rounds, the best): wasm-run-sample.wast 0.011 s and 0.011 s, wasm-run-speed.wast 0.721 s and 0.701 s; a gc
+  script, managed-wasm-bt.wast, 1.951 s and 1.997 s (+2.4 %) in the first 5 rounds, 2.101 s and 2.079 s (−1.0 %) in 5 more,
+  the noise's own size at that load. The rows are the same before and after. The proofs: `bin/wai w2g check` (w2gcases.go's 301
+  entries and w2gexports.go's 50 the regenerated ones; `X_rI31` and `X_unpackS` are no longer exported, as exec no longer uses
+  them), its control (an entry changed, `OpStructGet`, caught), and wai's rows of the gc scripts of managed-wasm.txt.
 - **Type ids.** A type index is read as its canonical id from the running instance's module, once per module.
 - **What stays a leaf.** A descriptor's operations (custom descriptors), `array.copy`, `fill` and `init`, `array.new_data` and
   `_elem`, `ref.eq`, `ref.is_null`, `ref.as_non_null`, and the conversions between any and extern.
@@ -25264,8 +25341,8 @@ D assigns the label's variables and breaks to it or continues it. A `br_table` i
 **A function** is two Go functions over wai's machine:
 - `bI`, its body. A local is the frame's slot `fp+i` (`cw.Get`, `cw.Put`), the results are written from `fp` on, and a scratch
   frame for what the evaluator runs sits above the function's slots.
-- `nI`, a `wai.NativeFn`. It zeroes the locals past the parameters and runs `bI` under `cw.Guard`, which turns a Wasm
-  exception (`cw.Throw`, a Go panic) into the `*wai.Exn` wai's machine expects.
+- `nI`, a `wai.NativeFn`. It zeroes the locals past the parameters and runs `bI` (`cw.Guard`); `bI` returns the `*wai.Exn`
+  thrown out of it, the status wai's machine expects (CR11-W51 (b)).
 
 The package's `init` registers the `nI`s by defined function index under the module's SHA-256 (`wai.RegisterAOT`), as w2g's
 packages do. So wai's machine runs a compiled function wherever it would run the module's code: a call from another module,
@@ -25279,23 +25356,48 @@ an export's invocation, a table's indirect call.
   and `_fixed`, `array.get` and `_s`/`_u`, `array.set`, `array.len`, `ref.i31`, `i31.get_s`/`_u`, `ref.test` without null and
   `ref.cast` to a nullable type, each a call of the same body the evaluator's step calls (`wai.StructNew`, `ArrayGet`,
   `I31Get`, `RefTest` and the rest).
-- **gc's other instructions are the evaluator's step** (the next bullet), as at this branch's tip (the reader's count of the
-  evaluator's steps run from compiled code over the gc list, rv-wasm-gc-2's m1): `ref.eq` (`obj.eq`), `ref.test` with null
-  (`obj.is :null`), `ref.cast` to a non-null type (`obj.cast :non-null`), `any.convert_extern` and `extern.convert_any`
-  (`bound.handle`), `array.new_data` and `_elem` (`obj.array-new :from`), `array.copy`, `array.fill`, `array.init_data` and
-  `_elem` (`obj.array-copy`), the tables' `get`, `set`, `size`, `copy`, `fill` and `init` (`obj.array-* :of :table`), the
-  descriptors' forms (`:desc`), and a primitive's call (`core.call-indirect :via :prim`).
-- **Every other operation is the evaluator's step.** The floats, the memory, the tables, the conversions and the leaves are
-  loaded once, at the package's `init`, from the operation's text by corewasm's own loader (`cw.NewOp`). They are run with
-  their operands in the scratch frame (`Op.Run`). So the compiled side has no second text of an instruction the evaluator
-  owns (CR11-W52).
-- **A call** goes through `cw.Call`, or `cw.Tail` for a tail call, with wai's own calling convention. Its callee is
-  `cw.Fn`, `cw.Indirect` (a table's, with its type check) or `cw.RefFn` (`call_ref`). A primitive's call (`data.drop`,
-  `elem.drop`, `table.grow` and its result) is the evaluator's step, loaded after its `core.fn-ref`.
+- **A few Go lines of their own, by one rule** (wasm-managed-exc-1223; the rule, through the coordinator, 2026-12-23: an
+  operation whose body is a few Go lines without a loop gets them, and a bulk operation stays the evaluator's step, its call
+  lost in its loop):
+  - `ref.is_null`, `ref.eq` and `ref.as_non_null` (`obj.is :null`, `obj.eq`, `obj.cast :non-null`): a test of the
+    reference's `H` (`cw.Null`), a comparison of two `wai.V`, and `cw.NonNull`, which traps with wai's text, "null
+    reference";
+  - `table.get` and `table.set` (`obj.array-get` and `-set :of :table`): `cw.TableGet` and `cw.TableSet`, which the
+    evaluator's own steps (corewasm's `tableOp`) call too, one text;
+  - `any.convert_extern` and `extern.convert_any` (`bound.handle :to :any` and `:to :extern`): `cw.AnyOf` and `cw.ExternOf`,
+    wai's exec's text over its mark (`wai.X_rExt`);
+  - the scalar loads (`flat.load` at `i32`, `i64`, `f32` and `f64`, narrow and full; not `v128`, not the atomics):
+    `cw.Load8` to `Load64`, the bytes through wai's own access (`X_at`, its trap), converted as wai's exec converts each
+    load. That is a second text of exec's conversions, held to it by managed-wasm-own.wast and the memory scripts' rows;
+  - f32's and f64's `add`, `sub`, `mul` and `div` (`num.float`): corewasm's `F32Add` to `F64Div`, which the evaluator's
+    `floatBin` returns too, one text, the canonical NaN (CR11-W19 (c)) included.
+  `ref.test` and `ref.cast` with their null forms (`obj.is` and `obj.cast` of a `(ref null T)`) were the twin bodies' already.
+  The rule's candidates not written yet: `table.size`, the scalar stores, f32's and f64's `min`, `max`, `copysign`, their
+  comparisons and `num.math`, and the conversions.
+  The rows: test/core/kernel/managed-wasm-own.wast (each of them, the traps' texts, the generated NaN), 38 rows, all passing
+  and 0 other than the evaluator's, its mutant `wasm-load-sign` (a signed narrow load read unsigned) 5 other verdicts, a
+  control of `managed-wasm sample`; f32.wast, f64.wast, table_get.wast, table_set.wast, address.wast, load.wast, memory.wast
+  and ref_null.wast, 5615 rows, all passing on the evaluator and 0 other on the compiled side. The measure (2026-12-23,
+  load about 13, 3 interleaved rounds): test/core/kernel/managed-wasm-fl.wast, a loop of 3,000,000 turns over a narrow load,
+  an f32 load, f32's mul and add and f64's div, compiled 0.063, 0.066, 0.071 s, wai 0.209, 0.224, 0.216 s, the evaluator
+  0.265, 0.308, 0.317 s.
+- **gc's other instructions are the evaluator's step** (the next bullet): `array.new_data` and `_elem` (`obj.array-new
+  :from`), `array.copy`, `array.fill`, `array.init_data` and `_elem` (`obj.array-copy`), the tables' `size`, `copy`, `fill`
+  and `init` (`obj.array-len` and `-copy :of :table`), the descriptors' forms (`:desc`), and a primitive's call
+  (`core.call-indirect :via :prim`).
+- **Every other operation is the evaluator's step.** The floats, the memory, the tables, the conversions and the leaves the
+  lists above leave out are loaded once, at the package's `init`, from the operation's text by corewasm's own loader
+  (`cw.NewOp`). They are run with their operands in the scratch frame (`Op.Run`). So the compiled side has no second text of
+  an instruction the evaluator owns (CR11-W52), the loads' conversions apart (above).
+- **A call** of a function of the same unit (a `core.call` past the imports) is direct (CR11-W56): its arguments put in the
+  callee's frame (`cw.Put`), then `wai.Machine.Direct` with the callee's `nI`. Any other call goes through `cw.Call`, or
+  `cw.Tail` for a tail call, with wai's own calling convention. Its callee is `cw.Fn`, `cw.Indirect` (a table's, with its type
+  check) or `cw.RefFn` (`call_ref`). A primitive's call (`data.drop`, `elem.drop`, `table.grow` and its result) is the
+  evaluator's step, loaded after its `core.fn-ref`.
 
 **Refused, by name**, so the unit runs on the evaluator (the driver is given it, as the evaluator's driver is given every
 unit) and is counted:
-- an exception's handler (`dc.prompt`, `dc.abort`, `dc.capture`, `dc.resume`, `dc.wind`: CR11-W51);
+- a legacy `try`, `rethrow` and `delegate`, and a continuation (`dc.capture`, `dc.resume`, `dc.wind`: CR11-W51);
 - a `v128` constant;
 - a branch on a descriptor's cast (`br_on_cast_desc_eq`), and an operation with regions the target has no rule for.
 
@@ -25346,6 +25448,8 @@ driver; not run):
   instance.wast 3, throw.wast, throw_ref.wast, cast.wast). br_table.wast's and func.wast's units, which H2 refused
   ("a branch to depth 1 of 1 labels"), compile.
 - The 2226 packages printed and built into one driver: 0 failing.
+- That census is wasm-gc-1223's tip's. On wasm-managed-exc-1223, try_table.wast, throw.wast, throw_ref.wast and tag.wast
+  compile but for one unit's `v128` constant (CR11-W51 (b)); instance.wast and cast.wast were not run again.
 
 **Linking a gc module with a flat one (step 3).** The compiled side, like the evaluator's managed side, runs a whole script
 in one wai machine. A gc module and the flat module it imports from are two instances of one store, as wai links them, so
@@ -25360,7 +25464,7 @@ provider is an immutable non-reference global (the reading). It stays unbuilt (m
 
 **Not built:**
 - The link between the flat program and the managed side beyond CR11-W50's refusal (above).
-- Exceptions in compiled code (CR11-W51).
+- A legacy `try` in compiled code (CR11-W51).
 - `v128` (SIMD stays the evaluator's leaves).
 - A measurement of speed.
 - A gate step.
@@ -25368,13 +25472,48 @@ provider is an immutable non-reference global (the reading). It stays unbuilt (m
 ### 32.51 Decisions (Wasm; not ruled: what is built carries the recommended option)
 
 **CR11-W51: an exception's handler in a compiled unit.**
-- (a) **The unit refused by name and run on the evaluator, built.** The lowering writes `throw`, `throw_ref` and `rethrow`
-  as `dc.abort` (arbace/kernel/wasm.ae), and the target refuses every `dc.*`, so a unit that throws runs on the evaluator
-  too: a compiled function never throws. It is thrown through: an exception from a callee crosses a compiled frame as a Go
-  panic (`cw.Call`'s `cw.Throw`) that `cw.Guard` returns to wai as its `*Exn` (the reader's probe, with a block's value pending).
-  `Op.Run`'s `thrown` case (an evaluator's step that throws) is reached by no compiled unit today.
-- (b) A handler as a deferred `recover` around its block, with the labels it passes counted as the evaluator's `curSkip`.
-- *Recommended: (a) until a measurement asks for (b).*
+- (a) The unit refused by name and run on the evaluator, built by step 2 (wasm-gc-1223). The lowering writes `throw`,
+  `throw_ref` and `rethrow` as `dc.abort` (arbace/kernel/wasm.ae), and the target refused every `dc.*`, so a unit that threw
+  ran on the evaluator too: a compiled function never threw. It was thrown through: an exception from a callee crossed a
+  compiled frame as a Go panic (`cw.Call`'s `cw.Throw`) that `cw.Guard` returned to wai as its `*Exn` (the reader's probe,
+  with a block's value pending). One handler sent its whole module back to the evaluator.
+- (b) **The handlers compiled, by a status, built** (wasm-managed-exc-1223: `try_table`, `throw`, `throw_ref`). Two
+  conventions were open:
+  - a Go panic: a throw panics, a handler is a deferred `recover` around its block with the labels it passes counted as the
+    evaluator's `curSkip`, and every compiled function's entry recovers the panic into the `*wai.Exn` wai's machine expects.
+    Go cannot break to a label from inside a function literal, so a handler's block would be a closure whose exits come back
+    as codes;
+  - **a status, built:** a compiled body returns the `*wai.Exn` thrown out of it, nil else; each call (`cw.Call`) and each of
+    the evaluator's steps (`Op.Run`) gives its status, tested at once. A throw inside a `try_table` sets the try's variable
+    and leaves its labelled block (`break`); after the block the catches are tested in order (`cw.Catches`: the tag of the
+    instance), each going to its label with the exception's values and, for `catch_ref` and `catch_all_ref`, its exnref;
+    none taken, the exception goes on to the next try around, or out of the function. `throw` and `throw_ref` are wai's,
+    through the evaluator's step (a leaf). A legacy `try`, `rethrow` and `delegate` stay refused by name.
+- **The measure** (the common path, a call that throws nothing; bt.wast, 3 interleaved rounds each, 2026-12-23, load about 6):
+  the panic convention as step 2 built it, 2.634, 2.699, 2.729 s; the status, 1.652, 1.661, 1.666 s. Part of that is the
+  result slices the status convention also drops (results read from the callee's frame). The status alone against the status
+  with a deferred recover in each entry (the panic convention's cost on a call that throws nothing): 1.917, 2.065, 1.852 s
+  against 2.052, 2.457, 1.944 s, a median 1.917 against 2.052 (7 %).
+- *Recommended: (b), by its status.*
+- **The rows:** try_table.wast, throw.wast, throw_ref.wast, tag.wast and wasm-run-sample.wast, 455 rows, 0 other than the
+  evaluator's (22 units compiled, 1 refused for a `v128` constant). test/core/kernel/managed-wasm-exc.wast's two cases
+  (a `catch_ref` thrown on by `throw_ref`, two catches of two tags) catch the target's mutants `wasm-ref-bare` and
+  `wasm-any-tag`, each in `managed-wasm sample`.
+- **A catch to the function's own label** (the reading's finding 1): its arity is the function's results (`*fr*`'s `:nr`), as
+  a block's is its variables; the function's label has none, so before the cure such a catch gave none of the exception's
+  values and the function returned what its slots held (with `catch_ref`, the exnref in slot 0).
+  test/core/kernel/managed-wasm-exc-func.wast holds it by `catch`, `catch_ref`, `catch_all` and `catch_all_ref` of 0, 1 and
+  2 values (10 rows; 5 of them the compiled side's other before the cure), and the mutant `wasm-func-arity`, the old count,
+  is a control of `managed-wasm sample`.
+- **The catches' order** (the reading's finding 3): the first catch that takes the exception wins. managed-wasm-exc.wast's
+  second module (af98's mx-exc2.wast: `catch` before `catch_all`, and after it) holds it, and the mutant `wasm-catch-order`,
+  the catches tested last to first, is a control of `managed-wasm sample`.
+- **Read sound by the reading** (af98, 2026-12-23; its probes in the reading's data): the order of effects (a dropped trapping
+  load, `table.get` or `ref.as_non_null` still traps; a load before a call traps first; loads are not moved past stores, nor
+  `table.get` past `table.set`); the loads at every width and sign at the bound and at wrapping offsets, memory64 included;
+  the floats (zero's sign, subnormals, no fused product, the canonical NaN); the tables at their bounds, across instances,
+  table64. A signed narrow i32 load is left sign-extended to 64 bits in its `V` (the reading's L1), which no i32 consumer
+  sees. wai itself keeps a NaN's payload where CR11-W19 (c) rules it canonical (3 rows): wai's own, not the compiled side's.
 
 **CR11-W52: an operation the compiled side writes no code for.**
 - (a) **The evaluator's step, loaded from the operation's text by corewasm's loader and run in a scratch frame, built.** One
@@ -25400,6 +25539,30 @@ provider is an immutable non-reference global (the reading). It stays unbuilt (m
   other targets' keys.
 - (b) A hook in managedc's `next-k`. More general, but it moves every target's key for one target's need.
 - *Recommended: (a).*
+
+**CR11-W56: a call between two compiled functions.**
+- (a) Through wai's machine (`cw.Call`: `run`, the callee's `nI`, `cw.Guard`), as step 2 built it. Each call makes a slice of
+  its arguments, and `run` looks for a translated function and a tail call each time.
+- (b) **A direct call, built** (wasm-managed-exc-1223), when the callee is a function of the same unit: its `nI` is known when
+  the unit is written, and the instance's function at that index runs it. `wai.Machine.Direct` (wai's twin.go) counts the call
+  in the machine's depth as `run` does, so the trap "call stack exhausted" comes at the same depth. A tail call the callee
+  leaves runs as `run`'s trampoline runs it, in the same frame, a host function's included. Traps and exceptions are
+  unchanged: a trap is wai's panic, and an exception is the callee's status. A call from outside, through `run`, comes in
+  once by the callee's `nI`.
+- **The measure** (bt.wast, 3 interleaved rounds, 2026-12-23, load about 8): through the machine, 1.286, 1.368, 1.565 s;
+  direct, 0.728, 0.740, 0.714 s; wai's own machine, 1.866, 1.970, 1.929 s. bt.wast (test/core/kernel/managed-wasm-bt.wast)
+  makes 8 trees of depth 16 and walks each 40 times; nearly every operation is a call or a struct's. The drivers: `waimc`
+  built from `managed-compile wasm run --only` over it, timed with no unit given to the evaluator, against `.tmp/wai/wai`.
+- **The rows:** test/core/kernel/managed-wasm-call.wast, 12 rows, 0 other than the evaluator's. It covers a call of two
+  results, exhaustion, a 100,000-turn countdown by `return_call`, a tail call to a host function, a trap's text and an
+  exception across a direct call. The mutant `wasm-direct-base`, the callee's frame one slot above its arguments, gives 5
+  other verdicts, a control of `managed-wasm sample`.
+- **The depth's boundary** (the reading's finding 2): managed-wasm-call.wast's second module recurses by direct calls to the
+  last depth that returns and the first that exhausts (`rec` 19998 and 19999, after 1,000 and after an exhaustion; `even`
+  and `odd`, one way direct and the other through the table, 19998 and 19999). wai's own mutants of `Direct`, made in the
+  build's printed twin.go by `managed-wasm`'s harness, fail them: `wai-direct-ge` (`>=` for `>`, exhaustion one call early)
+  and `wai-direct-leak` (the depth not given back after the callee), each a control of `managed-wasm sample`.
+- *Recommended: (b).*
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
@@ -30611,7 +30774,7 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   another function's jump to it traps. In text that no function's symbol covers, a place may as well be a function's start, so this holds there only for
   places without a name of their own, and only when the program calls nothing through a register.
   Where its own block has made the register as a sum of two numbers, neither one known, and the function has such places, the jump is a table's and goes
-  to no other function (CRS23-A7-C6): what a function reached through a register reads, writes or leaves without a value does not count there, and a value
+  to no other function (CRS23-A7-C6; a sum made before a call of that block is not looked at: the register is then what the call has left, `mach-ISA-switch-call.s`): what a function reached through a register reads, writes or leaves without a value does not count there, and a value
   that is none of its places traps by name. riscv64's twin of the fixtures is `mach-riscv64-switch.s`, by the length of its text (`:lines`).
 - **The code does not change.** The caller of `program` says which addresses the program may not write (`:kept`: the judge, every segment the
   file maps without writing, `.rodata`'s too, and every section of instructions, one mapped for writing among them); a store there traps by name, and
@@ -31080,7 +31243,7 @@ registers; a loop that pushes 0 to 7; `fnsave`, `frstor`, `fnstenv` and `fldenv`
 | CRS23-A7-X8 | the transcendental instructions, and decimal numbers, are refused by name | this processor's answers in a table; a series of ours | the manual bounds their error and gives no value, so two processors differ; our emitter writes none of them |
 | CRS23-A7-X9 | the processor judges x87 alone | x87 in x86i | x86i has none; an x87 of ours beside this one would be the same hand twice. x86i's is a slice of its own |
 | CRS23-A7-X10 | the lowering works out TOP and FTW ahead for the whole program, and reads the cells where ways do not agree | the cells always; a refusal where it is not known | registers are plain slots in what compilers write, and nothing is refused: a loop that pushes is right too |
-| CRS23-A7-X11 | after a call through a register the stack is what the code that follows takes, 0, 1 or 2 registers more, and a trap asks | not known, so the cells; the convention's word taken unasked | with the cells everything after one such call is slow; unasked, a wrong guess is a wrong number |
+| CRS23-A7-X11 | after a call through a register the stack is what the code that follows takes, 0, 1 or 2 registers more, and a trap asks | not known, so the cells; the convention's word taken unasked | with the cells everything after one such call is slow; unasked, a wrong guess is a wrong number. Where the call is the last instruction before another function, which others call too, nothing is guessed (`mach-amd64-x87on.s`; the review of 2026-12-23: a wrong number until then) |
 | CRS23-A7-X12 | x87's operations are the flat dialect's `long double` in its mode and with its flags | §44.6's functions in whole numbers for 80 bits | one arithmetic for C's `long double` and for x87's machine code, judged by both; products and quotients of 64 bits need more than 128 |
 | CRS23-A7-X13 | PC of 24 or 53 bits is a trap by name in the lowering, though the table has it | a rounding of what 64 bits give, by a last bit kept | nothing met needs it; a second rounding wants a judge of its own |
 | CRS23-A7-C1 | packed integers of 8 and 16 bits are worked out 64 bits at a time, each lane's carry kept from the next | a lane at a time, 16 or 8 of each operation | a row of `paddb` is a few operations and not a hundred, and has no condition that a state must meet; the processor judges it all the same |
@@ -31120,25 +31283,26 @@ registers; a loop that pushes 0 to 7; `fnsave`, `frstor`, `fnstenv` and `fldenv`
 - **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
   bare number for 128 bits, a register's part no known number (the program's length, `:lines`), a shift's flags taken for perhaps not set,
   a table of differences not read, a switch taken for a jump to any function; of x87's, another control word at the start, always to nearest, no exceptions, a root cut off, a remainder left as it comes, a scaling
-  past the least normal number, the top as the first way has it, no register more after any call, and a call's stack not asked about.
+  past the least normal number, the top as the first way has it, no register more after any call, a call's stack not asked about, and one guessed where another function follows.
 
-**The breadth** (2026-12-23, stage 0, `arbace.kernel.asm.run census`, by hand, four lists of members, 14 minutes on a host loaded to 30): all 1,350 members of Alpine's
+**The breadth** (2026-12-23, stage 0, `arbace.kernel.asm.run census`, by hand, four lists of members, 398 to 996 s each on a host loaded to 49): all 1,350 members of Alpine's
 `libc.a` as it is shipped (musl 1.2.6-r7, the archive whose sum stands in `mach-amd64-musl.s`), each linked with a stub for every symbol it lacks and each function of it
 lowered as an entry. No member is refused by the linker or the lifter; 33 hold no function.
 
 | | functions |
 |---|---|
-| linked, in 1,317 members | 2,131 |
-| lowered | 2,019 (94.7%); every function of 1,230 members |
-| refused in the function itself | 100, each at a first instruction of x87: `fld` of 80 bits 75, the control word 5, others 20 |
-| refused in a function it calls | 12: x87 9, `stmxcsr` 3 |
+| linked, in 1,317 members | 2,132 |
+| lowered | 2,114 (99.2%); every function of 1,306 members |
+| refused at a transcendental instruction of x87 | 11: `acosl` `asinl` `atan2l` `atanl` (`fpatan`), `exp2l` `expm1l` `expl` (`f2xm1`), `logl` `log2l` `log10l` (`fyl2x`), `log1pl` (`fyl2xp1`) |
+| refused at `stmxcsr` or `ldmxcsr` | 7, `fenv`'s |
 
-No record is without a row there. Lowered is not run: `lgammaf_r` was lowered and trapped (CRS23-A7-C5).
+Before x87 was lowered (§46.4) 2,019 of 2,131 were, 100 refused in themselves and 12 in a function they call. No record is without a row there. Lowered is not run: `lgammaf_r` was lowered and trapped (CRS23-A7-C5).
 
 **Run** (by hand; each program's output is the processor's, byte for byte): four programs linked statically by the host's gcc with that `libc.a`, which call 107 of its functions and
 write 1,621 lines: 26 string functions (`memmove`, `strstr`, `strtok_r`, ...); `qsort`, `bsearch`, `atoi`, `ldiv` and the character classes; the `double` and the `float`
-functions of the mathematics at up to 13 arguments, NaN and infinities among them, and at pairs of 8. A fifth runs `snprintf`'s integer part, `%d` to `%p` with widths and precisions: `printf_core`
-holds x87 beside it, so it was lowered with x87's rows made traps, in a table of that run alone; none was reached.
+functions of the mathematics at up to 13 arguments, NaN and infinities among them, and at pairs of 8. A fifth runs `snprintf`'s integer part, `%d` to `%p` with widths and precisions.
+A sixth, linked by Arbace with `libc.a`'s own members, writes 80-bit numbers (0, the least and the greatest, infinities, NaN) by `printf` to standard output with `%Lf`, `%g`, `%Le`, `%La`, `%Lg`
+and others: 23,932 bytes, the processor's; three minutes to lower to 8.2 MB of text, 21 seconds to run.
 
 What it found: the lower or upper half of 128 bits taken of a number that fits a slot, as if it stood in 16 bytes; DF, which was a flag and so had no value in a
 called function that copies a string; and `bsf` of 0 (CRS23-A7-B2). **Eight more changes to the values of 128 bits went out again**: a review found

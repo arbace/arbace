@@ -1829,3 +1829,32 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Found on the way:** in riscv64's check a control's program read the list of controls from its standard input, so every injected fault after it was skipped, on main too. Each run has an empty input now.
 - **Also found, not cured here:** a read from a pipe refused with EFAULT keeps the 16 bytes it had taken. It goes to crt-signals-1223.
 - **Next:** signals in lowered machine code (crs23-signals-1223), then threads.
+
+## 2026-12-23 09:38 UTC: Rust's front refuses what rustc refuses, and finds a macro as rustc finds it (rust-refuse-1223, rust-front-left-1223)
+
+- **Refused now, as rustc does:** two definitions of one name, implementations that overlap, a `static` whose type is not `Sync`, patterns and lifetimes that contradict, a name that two globs bring, macros found nowhere or ambiguous. 827 small programs, each with rustc 1.99.1's own answer and its place in the text, agree.
+- **A silent fault found on the way, older than the work:** a name imported through four or more re-exports could resolve to another module's function, because imports were settled in three rounds and what was left fell to the globs. The rounds go on now until nothing changes.
+- **Macros by their scopes.** The first version took the one macro of a name wherever the scopes did not tell. Its reader showed a program that used a macro not in scope without a word, and legal programs refused. Now a name not found while macro calls wait is asked again after them, and every call is asked once more when the whole crate is expanded, as rustc finishes.
+- **Two readers and an author who changed places:** the first version had five causes of refusing right programs, one of them a test of the standard library; the reader's own cure was then read by the author. Cleanup of values on two paths (drop glue) and two shapes of `drop` in loops were cured in the same branch.
+- **Three programs that rustc refuses are still taken** (`t09`, `r07`, `u03`), named in SPEC §15.5; none gives a wrong value.
+- **Checks at the head:** the host's compile check (63 sources), `rust-front essential` with the 827, and the probes b45 to b53b.
+- **Next:** rust-traits-1223, the trait bounds that a program must hold.
+
+## 2026-12-23 09:48 UTC: Random C programs as machine code, against this processor (crs23-diff-1223)
+
+- **What it does:** a generator writes C programs of nine kinds (arithmetic, switches, 128-bit numbers, function pointers, recursion, flags over blocks, vectors, musl's library); gcc and clang compile them at every level; the core lowers the machine code, runs it, and the output is held to the processor's.
+- **950 programs for amd64 and 192 for riscv64 are equal.** Faults found and cured: a switch's case that gcc moved into the function's cold part, a function's address in a packed structure, labels kept as distances, and a register made 0 by itself taken for a read of it. Each had ended in a trap or a refusal.
+- **One wrong value in silence, found by hand while the last cure was written, on main too:** a register with no defined value (R11 after a system call) read in *another* function that a conditional jump, a fall through, a call's return or a system call's return goes on to. The walk asked only calls and plain jumps what the other function reads. All ten kinds of edges are asked or refused now, two fixtures and a control each.
+- **The judge had holes of the kind that wasm-diff's had:** a lowering that threw counted as a refusal. Four mutants of the judge itself hold it now.
+- **Checks at the merge:** `asm-flat-amd64` whole, 50 judged, 0 failed (its first run had begun before the last cure was merged, so it was made again); riscv64's sample, 85 judged, 0 failed.
+- **Owed:** arm64's step whole, amd64's and arm64's meaning runs, since the fold of a register with itself is in all three tables.
+- **Next:** the bits of a register that have no defined value instead of the whole register (crs23-undef-bits-1223): a signed 128-bit division after a print is still refused.
+
+## 2026-12-23 09:54 UTC: Wasm's exceptions compiled on the managed side, and calls between a module's functions made directly (wasm-managed-exc-1223)
+
+- **`try_table`, `throw` and `throw_ref` are compiled** instead of handed to the interpreter: an exception is a status that every call inside a handler's reach is asked for, so a module without handlers pays nothing.
+- **Speed:** a function calls another of its module directly, null tests and loads are a few lines of Go of their own by one rule, loads through a window tested once. The binary-trees benchmark takes 0.73 s against the interpreter's 1.93 s.
+- **What its reader found, all cured and pinned:** a catch whose label is the function itself returned none of the exception's values (a silent wrong result; every fixture had caught into a block); the depth at which recursion is exhausted was held by no row; the order of a handler's clauses by none either. Each has a fixture that failed first and a mutant.
+- **Checks at the head, on the Mac:** 24 scripts, 1,342 rows, 0 other than the evaluator's, 11 controls; the compile check. The sample is now part of the step `core-wasm`.
+- **Owed for the final proofs:** `core-wasm`, `core-wasm-run-sample`, and Wasm's own steps, since the interpreter's generated cases moved.
+- **Known and next:** random modules (wasm-diff-1223) found that this compiled code may evaluate an operand after the call or select that uses it, so that another trap wins. It is older than this branch, and its cure, for the whole class, comes on top of it.

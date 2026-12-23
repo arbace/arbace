@@ -164,15 +164,15 @@
         ;; the register that the jump to E goes by: as it stands, or without its lowest bit, as riscv64's does
         by (fn by [e] (cond (symbol? e) e (and (seq? e) (or (and (= 'and (first e)) (= -2 (nth e 3))) (and (= 'add (first e)) (= 0 (nth e 3))))) (by (nth e 2))))
         ;; whether the register R holds at A a sum of two numbers, neither one known, that the instructions before in the block have made: a table's
-        ;; difference and where it counts from. No function's address is made so
+        ;; difference and where it counts from. No function's address is made so. After a call the register is what the function called has left there
         summed? (fn [a r]
                   (loop [b a]
                     (let [p (:prev (get insns b))]
                       (if (or (nil? p) (entered b) (get hooks (:insn (get insns p)))) false
-                          (let [ss (instance p {}) made (into {} (for [[h n e] ss :when (= h 'let)] [n e]))]
-                            (if (some #(contains? (sets %) r) ss)
+                          (let [ss (instance p {}) ends? (and (= 'call (first (last ss))) (not= *mutant* :sum-past-call)) made (into {} (for [[h n e] ss :when (= h 'let)] [n e]))]
+                            (if (or ends? (some #(contains? (sets %) r) ss))
                               (let [[_ _ e] (last (filter #(= (list 'set r) (take 2 %)) ss)) e (get made e e)]
-                                (boolean (and (seq? e) (= 'add (first e)) (not-any? integer? (nnext e)))))
+                                (boolean (and (not ends?) (seq? e) (= 'add (first e)) (not-any? integer? (nnext e)))))
                               (recur p)))))))]
   (memoize
    (fn known-as
@@ -217,6 +217,11 @@
 
 (defn- elsewhere? "Whether going to A from the function of ENTRY is going to another function." [{:keys [entries]} entry a]
   (and (entries a) (not= a entry)))
+
+(defn- goes-on "Where the instruction X of the function of ENTRY goes on, by a jump, a condition, falling through or after a call: [[PLACE FUNCTION] ...], FUNCTION the one that
+  begins there when it is another, and nil inside its own. What is known on the way holds at PLACE; what is asked for this way alone may be asked there only inside."
+  [fs entry x]
+  (for [g (goes-to x)] [g (when (elsewhere? fs entry g) g)]))
 
 (defn- body-of "The addresses a function's entry reaches, up to other functions' entries." [insn entries entry]
   (loop [seen (sorted-set) todo [entry]]
@@ -318,7 +323,7 @@
   (into {:any (set (keys bodies))}
         (for [[e b] bodies]
           [e (set (for [a b :let [x (insn a) c (callee fs e (:end x))]
-                        f (concat (when (#{:calls :tail} (first c)) [(second c)]) (filter #(elsewhere? fs e %) (goes-to x)))] f))])))
+                        f (concat (when (#{:calls :tail} (first c)) [(second c)]) (keep second (goes-on fs e x)))] f))])))
 
 (defn- summaries
   "What each function may write, and what it reads of its caller's, over the whole program; :any, a call through a register: all of them.
@@ -345,7 +350,8 @@
   "INSN with what is known of the table's :stack at each address: the number on top and which registers hold something, where every way to it has the same,
   from the ROOTS, which are entered with it empty. After a call it is as its function's returns leave it. Where these differ, as those of all that a
   register may hold do, the call is taken to leave the stack as it was, or with one register or two more, whichever what follows does not read past, and
-  the instruction it comes back to asks whether it is so. What is not known so stays in the cells."
+  the instruction it comes back to asks whether it is so; where that is another function's first, which others call too, nothing is taken. What is not known so
+  stays in the cells."
   [t insn {:keys [bodies candidates] :as fs} roots]
   (let [{:keys [of top full]} (:stack t) taken (sort candidates) regs (get (:arrays t) of) size (count regs) number (zipmap regs (range)) all (sort (keys bodies))
         ;; whether it has to do with the stack at all
@@ -377,26 +383,28 @@
                       enter (fn [f s] (if (= f :any) (run! #(arrive % s) taken) (arrive f s)))
                       left (fn [f] (if (= f :any) (reduce join nil (map @ends taken)) (get @ends f)))
                       leave (fn [e s] (let [old (get @ends e) s (join old s)] (when-not (= old s) (swap! ends assoc e s) (reset! moved true))))
-                      on (fn [e n s] (if (elsewhere? fs e n) (do (enter n s) (leave e (left n))) (arrive n s)))]
+                      on (fn [e s x] (doseq [[n f] (goes-on fs e x)] (if f (do (enter f s) (leave e (left f))) (arrive n s))))
+                      ;; the function that a call comes back to when it is the last instruction before one
+                      into-another (fn [e x] (and (second (first (goes-on fs e x))) (not= *mutant* :stack-guessed-on)))]
                   (while @moved
                     (reset! moved false)
                     (doseq [e all a (get bodies e) :let [s (get @at a)] :when s]
                       (let [{:keys [end next local] :as x} (insn a s) s' (through a s) [k f] (callee fs e end)]
                         (when-not (stops? x)
-                          (cond (= k :calls) (do (enter f s') (when-let [s (if (doubted a) (expected s' next) (left f))] (on e next s)))
-                                (= k :tail) (do (enter f s') (leave e (left f)) (run! #(on e % s') local))
+                          (cond (= k :calls) (do (enter f s') (when-let [s (if (doubted a) (if (into-another e x) {} (expected s' next)) (left f))] (on e s x)))
+                                (= k :tail) (do (enter f s') (leave e (left f)) (when (= f :any) (on e s' x)))
                                 (= 'ret (first end)) (leave e s')
-                                :else (run! #(on e % s') (goes-to x)))))))
+                                :else (on e s' x))))))
                   [@at left]))]
     (if-not (some touches (mapcat val bodies))
       insn
       (loop [doubted #{}]
         (let [[at left] (solve doubted)
-              calls (vec (for [e all a (get bodies e) :let [s (get at a)] :when s :let [x (insn a s) [k f] (callee fs e (:end x))] :when (= k :calls)] [e a f (through a s) (:next x)]))
-              more (into doubted (for [[_ a f] calls :let [l (left f)] :when (and l (not (known? l)))] a))]
+              calls (vec (for [e all a (get bodies e) :let [s (get at a)] :when s :let [x (insn a s) [k f] (callee fs e (:end x))] :when (= k :calls)] [a f (through a s) (first (goes-on fs e x))]))
+              more (into doubted (for [[a f] calls :let [l (left f)] :when (and l (not (known? l)))] a))]
           (if (not= more doubted)
             (recur more)
-            (let [asked (into {} (for [[e a _ s next] calls :when (and (doubted a) (seq (expected s next)) (not (elsewhere? fs e next)) (not= *mutant* :stack-unasked))] [next (get at next)]))]
+            (let [asked (into {} (for [[a _ s [next another]] calls :when (and next (not another) (doubted a) (seq (expected s next)) (not= *mutant* :stack-unasked))] [next (get at next)]))]
               (memoize
                (fn [a]
                  (let [x (insn a (get at a {})) bad (for [[c n] (asked a)] (list 'ne 'u64 c n))]
@@ -447,7 +455,7 @@
               out (cond-> out (= 'ret (first end)) (into (remove flag? u)) (= kind :tail) (into (remove flag? back)))
               ;; every other place it goes to that is another function's, by a condition, by falling through, after a call or a system call, as a switch's
               ;; case: it goes on as that function, asked as a jump to it is
-              away (if (= *mutant* :away-unasked) [] (remove #(or (b %) (and (= kind :tail) (= f %))) (goes-to x)))
+              away (if (= *mutant* :away-unasked) [] (remove #(and (= kind :tail) (= f %)) (keep second (goes-on fs entry x))))
               [read out] (reduce (fn [[read out] g]
                                    (let [{:keys [undef keeps] g-reads :read} (get us g) bad (set/intersection u (or g-reads #{}))]
                                      (when (and refuse? (seq bad)) (refuse :undefined (:insn x) " at " (hex a) " goes on as a function that reads " (str/join ", " (sort bad)) ", which may have no defined value there"))
