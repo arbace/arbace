@@ -34402,7 +34402,9 @@ memory of mixed types. LLVM 23.1.5's lli at its pin (`bin/repr-llvm llvm which`)
   a predicted line lli lacks or prints otherwise drops that seed alone, listed (the generator's or lli's to answer for; a `?` line's
   key is asked, its value lli's), and a line lli prints that the generator did not write fails the run by name.
 - **What counts as a refusal**: the product's own, by name only: llvmi's lowering's `refused (CLASS): lower: ...`, the emitter's
-  `direct/CLASS`, the composed path's lowering by the emitter's note. Anything else that is not lli's lines is a fault: ci's builder
+  `direct/CLASS`, the composed path's lowering by the emitter's note `the composed path: lower: ...`. Anything else that is not lli's
+  lines is a fault: the composed path's C refused by ci's reader or checker, or no composed program and no word (a80665d's second
+  reading; the row `LLVM_DIFF_MUTANT=composed-fault:FAMILY.SEED`, which 2eb9a2f8d8 counted as a refusal), ci's builder
   or checker refusing C the lowering wrote (`refused (builder)`, as the constexpr family's float bitcasts in a global's
   initializer met it, cured on fault-classes-2-1223 by 067708da8b), a crash, a status. A known fault is one
   `test/core/kernel/llvm-diff-known.tsv` names by road, family and seed with its class, or llvmi's bare NullPointerException in the
@@ -34410,6 +34412,11 @@ memory of mixed types. LLVM 23.1.5's lli at its pin (`bin/repr-llvm llvm which`)
   class). A known row is reported and not judged.
 - **No program hides another**: a bundle a road does not answer equal on every seed (a refusal, a fault, a known fault) has its seeds
   run a module each on that road (the direct roads' emission made once for all of them), each judged alone.
+- **The account**: every seed of the round is lli's or dropped by name, and every seed not dropped has exactly one row or refusal
+  on each road, else `FAIL FAMILY seed S: not judged on ROAD`; the splitter's failure, or a seed left without its module, fails by
+  name. The rows: `LLVM_DIFF_MUTANT=lli-fail:FAMILY.SEED` (lli's status not 0 on every module holding the seed) shows the seed
+  dropped and its bundle's other seeds judged alone; with `split-fail` the splitter fails and every seed of the bundle is named
+  not judged.
 - **The verdict**, a road at a time: no row that differs, an equal row, and a line of the reference compared, stated in lines and
   bytes; a road of known rows alone, or of none, fails.
 - **Rule 5, the controls.**
