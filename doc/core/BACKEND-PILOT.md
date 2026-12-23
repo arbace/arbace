@@ -4557,6 +4557,9 @@ output). An uncaught exception's or panic's way out is held by its error output 
 workers, peak 14.0 GB; C++'s library 143 s, Rust's 279 s. Rust eval/vectors is refused, by an operation of its own (a vector `fptosi.sat`). Before that, by hand and
 with an earlier library: gxx-dg-run's eh/ctor-fntry1, eh/uncaught4, inherit/virtual15, init/array66 and ubsan/vptr-1, status 0 as recorded.
 
+After the review's cures (30fe45f737, the same day, 05:41 to 05:49 UTC): the rows llvm-rt-init, llvm-rt-tls-throw, llvm-rt-message, llvm-rt-undefined (refused, `_Z7missingi`), llvm-init, llvm-va-silent and
+llvm-va-libc, with llvm-rt-eh, llvm-rt-nopad, samples/io and Rust's drops, each as its record says; the whole list was not run again. C++'s library 102 s, Rust's 198 s, on three workers.
+
 **A native run of these is slower than the evaluator's** but for atomics (half) and threads (0.9): they run for milliseconds, and the load is what is timed. The
 image is read as text, checked and mapped, 45 MB for a small program, 270 to 490 MB for `<iostream>`'s and Rust's. Of the two that run longer, most of the time
 is atomic operations, steps still (§31's templates, landed since this branch's base, are for them).
