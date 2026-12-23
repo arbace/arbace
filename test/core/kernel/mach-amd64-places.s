@@ -49,6 +49,7 @@ twice:	lea	(%rdi,%rdi), %eax
 
 	.type	zero,@function
 zero:	xor	%r11d, %r11d
+.Lcarry:
 	sbb	%rcx, %rcx
 	lea	(%r11,%rcx), %eax
 	ret
@@ -93,3 +94,6 @@ distances:
 	.align	8
 held:	.byte	1
 	.quad	twice
+	# as a double's bytes may read, off its boundary: no place that anything goes to, and what stands there reads a flag
+	.byte	0
+	.quad	.Lcarry
