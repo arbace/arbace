@@ -35735,12 +35735,16 @@ regs-0 and regs-1 without a plant. With the check in the loader the function run
 `regs-no-reload`: an image whose read after a step the check passes is the only way such a plant shows by an output, so a check that
 is right leaves it none. flat-diff therefore takes a native plant's function the loader's check refused (flatrun's
 `--native-report`, `refused-load`) for a catch (`fd_plant_ok`; a fault `refused by the loader's check`), pinned as `caught
-native-loop+regs-no-reload regs-1 refused-load regs_1`; a timeout is still none.
+native-loop+regs-no-reload regs-1 refused-load regs_1 register`, the refusal's first word with the function: a catch is a
+refusal for `register:` alone, never the loader's other refusals (`decode:`, `poll:`, `exit N:`, `map:`, or no check linked), and a
+timeout is still none. The blind spot is narrowed, not closed: the same sum into another register (`add x9, x27, #1`, `lea rax,
+[r12+1]`) still passes as an address on the arena.
 
-On the amd64 host (2026-12-23, main 168baa38eb merged): every shared pin is made as pinned, the images' counts and the two catching
-digests too, and both plants are caught by an output, six runs of each planted image one digest: regs-0 differs in the accumulator, the
-value of both arms and the value over the call, regs-1 in both of its comparisons with the reference. regs-1's planted image passes
-the check (4 functions of 4), regs-0's with `regs-no-reload` is refused for rdi. The native-floor rows are recorded.
+On the amd64 host (2026-12-23, main 168baa38eb merged, before the check's cure above): every shared pin was made as pinned, the
+images' counts and the two catching digests too, and both plants were caught by an output, six runs of each planted image one digest:
+regs-0 differed in the accumulator, the value of both arms and the value over the call, regs-1 in both of its comparisons with the
+reference. regs-1's planted image then passed the check (4 functions of 4); with the cure it is refused (above), and regs-0's with
+`regs-no-reload` was refused for rdi already. The native-floor rows are recorded.
 `regs-no-store` on regs-1 still ends in a timeout, which is why the list runs it on regs-0 alone.
 
 ## 55. Exception tables that no nesting holds (class-kept-1223)
