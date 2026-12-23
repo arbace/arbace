@@ -1680,7 +1680,7 @@
              ;; FC() const;`, an abominable function type -- as member-ptr's :cq, :vq and :refq, for the rules that judge such a
              ;; type outside a member function's declaration (typeid's operand, a pointer or a reference to it formed))
              (and (checking?) (:const (meta f))) (assoc :cq true)
-             (and (checking?) (:volatile (meta f))) (assoc :vq true)
+             (:volatile (meta f)) (assoc :vq true)
              (and (checking?) (:cpp/ref (meta f))) (assoc :refq (if (= :&& (:cpp/ref (meta f))) "&&" "&")))))
       ;; (cpp-rt-own: an elaborated-type-specifier's name is looked up ignoring the names that are no types, [basic.lookup.elab]/1:
       ;; libcpp's traditional.cc, `struct block *block;` then `block = (struct block *) (exp + macro->count);`, the variable had
@@ -1824,7 +1824,7 @@
                        u (resolve-type-form scope (nth f 2))
                        u (if (and (abi/fn? u) (or (:c u) (:const (meta (nth f 2))))) (-> u (dissoc :c) (assoc :cq true)) u)
                        ;; (CX12, the checker: a volatile member function's type)
-                       u (if (and (checking?) (abi/fn? u) (or (:v u) (:volatile (meta (nth f 2))))) (-> u (dissoc :v) (assoc :vq true)) u)
+                       u (if (and (abi/fn? u) (or (:v u) (:volatile (meta (nth f 2))))) (-> u (dissoc :v) (assoc :vq true)) u)
                        ;; (and its ref-qualifier, [dcl.fct]/4)
                        u (if-let [r (when (and (checking?) (abi/fn? u)) (:cpp/ref (meta (nth f 2))))] (assoc u :refq (if (= r :&&) "&&" "&")) u)
                        ;; (cpp-rt-own4, the code generator: a non-throwing member function's type, noexcept part of the type since
@@ -2074,7 +2074,12 @@
             :else (recur (inc i) d)))))))
 
 (defn- method-const? [^String qt] (boolean (re-find #"\)\s*const(\s|$|&)" (before-exception-spec qt))))
-(defn- method-volatile? [^String qt] (boolean (re-find #"\)\s*(?:const\s*)?volatile(\s|$|&)" (before-exception-spec qt))))
+(defn method-volatile? [^String qt] (boolean (re-find #"\)\s*(?:const\s*)?volatile(\s|$|&)" (before-exception-spec qt))))
+
+(defn same-vq?
+  "Whether the member functions `f` and `g` are both volatile or neither, their signatures' part ([dcl.fct]/8); the checker does not ask."
+  [f g]
+  (or (checking?) (= (boolean (:vq f)) (boolean (:vq g)))))
 
 (defn- method-refq
   "A member function's ref-qualifier from its type's spelling: \"&\", \"&&\" or nil ([dcl.fct]/4)."
@@ -2607,7 +2612,7 @@
 
 
 (defn- same-sig? [f g]
-  (and (= (:name f) (:name g)) (= (:kind f) (:kind g)) (= (boolean (:cq f)) (boolean (:cq g))) (= (:refq f) (:refq g))
+  (and (= (:name f) (:name g)) (= (:kind f) (:kind g)) (= (boolean (:cq f)) (boolean (:cq g))) (same-vq? f g) (= (:refq f) (:refq g))
        (= (mapv abi/unq (:ps (:ty f))) (mapv abi/unq (:ps (:ty g))))))
 
 ;; queue 367-2 (a): the function template specialization being declared ({:tid :args}, template.ae's instantiate-fn): another
@@ -3516,7 +3521,8 @@
             ;; (cpp-sema-rest, the checker: a member's noexcept-specifier operand, analyzed again once its class is complete)
             (and (checking?) cid (nil? @nx-e) (re-find #"\bnoexcept\s*\(" (str qt)) (not (header-node? n))) (assoc :cx-nx-qt qt :cx-nx-scope tscope))
         ;; (CX12, the checker: a deletion the program wrote, a call of which it diagnoses; a volatile member function)
-        f (cond-> f (checking?) (assoc :deleted-sure (boolean (:explicitlyDeleted n)) :vq (method-volatile? (or qt ""))
+        f (cond-> f (method-volatile? (or qt "")) (assoc :vq true)
+            (checking?) (assoc :deleted-sure (boolean (:explicitlyDeleted n))
                                        :access (when cid *member-access*)
                                        ;; (queue 497: GNU's unavailable attribute)
                                        :unavailable (unavailable-node? n)))
@@ -3726,14 +3732,14 @@
                             ;; [dcl.fct.def.delete]/4: the deleted definition is the first declaration, later ones redeclare it)
                             (and (checking?) (or (:deleted g) (:deleted f))
                                  (not (and (:deleted-sure g) (not (:deleted f)) (or (not body) (not (header-node? n)))
-                                           (= (:ty g) (:ty f)) (= (:cq g) (:cq f)) (= (:refq g) (:refq f)))))
+                                           (= (:ty g) (:ty f)) (= (:cq g) (:cq f)) (same-vq? f g) (= (:refq g) (:refq f)))))
                             (assoc :deleted-sure false)
                             ;; (cpp-def2, the checker: a definition of a function whose first declaration is its deleted
                             ;; definition, [dcl.fct.def.delete]/4 with [basic.def.odr]/1, is a redefinition: GCC's error there, the
                             ;; function staying deleted, its body not taken, so that a call of it is "use of deleted function";
                             ;; cpp0x/defaulted10.C)
                             (and body (not (and (checking?) (:deleted-sure g) (not (:deleted f)) (not (header-node? n)) (= (:ty g) (:ty f))
-                                                (= (:cq g) (:cq f)) (= (:refq g) (:refq f)))))
+                                                (= (:cq g) (:cq f)) (same-vq? f g) (= (:refq g) (:refq f)))))
                             (assoc :body body :node n :def-scope scope :inits (filter #(= "CXXCtorInitializer" (:kind %)) (kids n))
                                         :inline (or (:inline g) (boolean (:inline n))))
                             ;; a header's definition: analyzed when used (G4), as clang emits an inline function
@@ -3828,7 +3834,7 @@
 (defn- cx-pure-overridden?
   "Whether the pure function `p` of the class `k` is overridden in the class `cid` or a class between them."
   [p k cid]
-  (let [sig (fn [f] [(:name f) (mapv abi/unq (:ps (:ty f))) (boolean (:cq f)) (:refq f)])
+  (let [sig (fn [f] [(:name f) (mapv abi/unq (:ps (:ty f))) (boolean (:cq f)) (:refq f) (and (not (checking?)) (boolean (:vq f)))])
         ps (sig p)
         between (fn between [c] ;; c and its bases derived from k (k excluded)
                   (when (and c (not= c k) (or (= c cid) (abi/derived-from? c k)))
@@ -6037,7 +6043,7 @@
     (doseq [mid (:methods c)]
       (let [f (fnd mid)]
         (when (and (not (:virtual f)) (#{:method :dtor} (:kind f))
-                   (some #(let [g (fnd %)] (and (= (:kind g) (:kind f)) (or (= :dtor (:kind f)) (and (= (:name g) (:name f)) (= (:cq g) (:cq f)) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))))) bv))
+                   (some #(let [g (fnd %)] (and (= (:kind g) (:kind f)) (or (= :dtor (:kind f)) (and (= (:name g) (:name f)) (same-vq? f g) (= (:cq g) (:cq f)) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))))) bv))
           (upd-fn! mid assoc :virtual true)
           (abi/update-cls! id update :virtuals (fnil conj []) mid))))
     ;; (cpp-sema-rest (2), the checker: [class.virtual]/2, in a class each virtual member function has a unique final overrider:
@@ -6046,7 +6052,7 @@
     ;; overrider for 'virtual void B::foo()' in 'D'", at the class; warn/pr21983.C's D of D1 and D2, each overriding B::foo of
     ;; their virtual base B. A destructor aside, every class having its own; a class template's pattern not judged)
     (when (and (checking?) *on-refusal* (:cx-node c) (not (header-node? (:cx-node c))) (not (:tmpl c)) (empty? (:targs c)))
-      (let [same? (fn [g f] (and (= (:kind g) (:kind f)) (= (:name g) (:name f)) (= (:cq g) (:cq f))
+      (let [same? (fn [g f] (and (= (:kind g) (:kind f)) (= (:name g) (:name f)) (same-vq? f g) (= (:cq g) (:cq f))
                                  (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f))))))
             own (fn [x g] (some #(let [f (fnd %)] (and f (#{:method} (:kind f)) (same? g f))) (:methods (abi/cls x))))
             all-bases (distinct ((fn walk [x] (mapcat #(cons (:cls %) (walk (:cls %))) (:bases (abi/cls x)))) id))]
@@ -6069,7 +6075,7 @@
       (doseq [mid (:methods c)
               :let [f (fnd mid)]
               :when (and (= :method (:kind f)) (:node f) (not (:implicit f)) (not (header-node? (:node f))))
-              :let [g (some #(let [g (fnd %)] (when (and (= :method (:kind g)) (= (:name g) (:name f)) (= (boolean (:cq g)) (boolean (:cq f)))
+              :let [g (some #(let [g (fnd %)] (when (and (= :method (:kind g)) (= (:name g) (:name f)) (same-vq? f g) (= (boolean (:cq g)) (boolean (:cq f)))
                                                          (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))
                                                 g))
                             bv)]
@@ -6093,7 +6099,7 @@
                     ov (contains? ks "OverrideAttr") fi (contains? ks "FinalAttr")
                     g (some #(let [g (fnd %)] (when (and (= (:kind g) (:kind f))
                                                          (or (= :dtor (:kind f))
-                                                             (and (= (:name g) (:name f)) (= (boolean (:cq g)) (boolean (:cq f)))
+                                                             (and (= (:name g) (:name f)) (same-vq? f g) (= (boolean (:cq g)) (boolean (:cq f)))
                                                                   (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))))
                                                 g))
                             bv)
@@ -6337,7 +6343,7 @@
             overrides? (fn [f slot] (let [g (fnd (:fn slot))]
                                       (and (= (:kind g) (:kind f))
                                            (or (= :dtor (:kind f))
-                                               (and (= (:name g) (:name f)) (= (:cq g) (:cq f)) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))))))
+                                               (and (= (:name g) (:name f)) (same-vq? f g) (= (:cq g) (:cq f)) (= (mapv abi/unq (:ps (:ty g))) (mapv abi/unq (:ps (:ty f)))))))))
             ;; a covariant return that needs an adjustment (the base's offset is not 0 or is virtual) does not reuse the slot
             ;; of the nearest overridden function: the overrider gets a slot of its own and the old slot holds a thunk
             ;; (clang's AddMethods, ComputeReturnAdjustmentBaseOffset)
@@ -10489,7 +10495,12 @@
                     {:rank 3}))))
       (abi/class? at) (when (and (not *no-user*) (conv-for (class-id at) pt false (:c at)))
                         ;; (queue 518, the checker: an ambiguous conversion sequence, [over.best.ics]/10, resolve-overload*'s :amb)
-                        (if (cx-conv-ambiguous? (class-id at) pt false (:c at)) {:rank 3 :amb true} {:rank 3}))
+                        (cond (cx-conv-ambiguous? (class-id at) pt false (:c at)) {:rank 3 :amb true}
+                              (checking?) {:rank 3}
+                              ;; (cpp-diff-1223, the code generator: with the conversion function and the standard conversion after it,
+                              ;; [over.ics.rank]/3.3: f(int) before f(long) for an object of `operator int`)
+                              :else (let [u (conv-for (class-id at) pt false (:c at)) rt (:ret (:ty (fnd u)))]
+                                      {:rank 3 :by u :then (ics {:op :call :ty (abi/non-ref rt) :cat (case (:k rt) :ref :lv :rref :xv :pr)} pt)})))
       (= :fnset (:op e)) (when (and (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt))))
                            (when-let [g (fn-matching e (:to (abi/unq pt)))]
                              (cond-> {:rank 0} (and (checking?) (:nx (:ty (fnd g))) (not (:nx (:to (abi/unq pt))))) (assoc :fnptr true))))
@@ -10550,6 +10561,7 @@
              ;; they contain the same conversion function; through two different ones neither is better: cpp0x/overload-conv-3.C's
              ;; Dest(Dest&&) by `operator Dest() &&` beside Dest(const Dest&) by `operator Dest const&() const&`, ambiguous)
              (and (checking?) (= 3 (long (:rank a))) (:ufn a) (:ufn b) (or (not= (:ufn a) (:ufn b)) (= :ambiguous (:ufn a)))) false
+             (and (:by a) (:by b) (:then a) (:then b)) (and (= (:by a) (:by b)) (better-ics? (:then a) (:then b)))
              ;; (cpp-sema-ovl, the checker: [over.ics.rank]/3.2.1, the identity a proper subsequence of a function pointer
              ;; conversion's sequence, [conv.fctptr]: cpp1z/noexcept-type3.C's f(h) of a noexcept h, f(void (*)() noexcept) before
              ;; f(void (*)()))
@@ -10666,7 +10678,7 @@
                                       ;; lvalue reference to the function's cv X, [over.match.funcs]/4, which binds no volatile object
                                       ;; when not volatile, [dcl.init.ref]/5 -- GCC's "passing 'volatile foo' as 'this' argument discards
                                       ;; qualifiers"; parse/pr56961.C's `b.fields = foo()` of a volatile member)
-                                      (and (checking?) (:v (:ty obj)) (not (:vq f))) nil
+                                      (and (:v (:ty obj)) (not (:vq f))) nil
                                       ;; a ref-qualified one ([over.match.funcs]/5): && takes an rvalue object, & (not const) an lvalue
                                       (and (= "&&" (:refq f)) (= :lv (:cat obj))) nil
                                       (and (= "&" (:refq f)) (not (:cq f)) (not= :lv (:cat obj))) nil
@@ -10679,7 +10691,10 @@
                                       ;; `*opt` of a prvalue std::optional had been ambiguous among its operator*s)
                                       (and (= "&&" (:refq f)) (:cq f) (not (:c (:ty obj))) (not (checking?))) {:rank 0 :sub 0}
                                       (and (= "&&" (:refq f))) {:rank 0 :sub -1}
-                                      (and (:cq f) (not (:c (:ty obj)))) (cond-> {:rank 0 :sub 1} (and (checking?) (nil? (:refq f))) (assoc :noref true))
+                                      (and (:cq f) (not (:c (:ty obj)))) (cond-> {:rank 0 :sub (if (and (:vq f) (not (:v (:ty obj))) (not (checking?))) 2 1)} (and (checking?) (nil? (:refq f))) (assoc :noref true))
+                                      ;; (cpp-diff-1223, the code generator: a volatile one for an object that is not, the more
+                                      ;; cv-qualified, [over.ics.rank]/3.2.6)
+                                      (and (:vq f) (not (:v (:ty obj))) (not (checking?))) {:rank 0 :sub 1}
                                       :else (cond-> {:rank 0 :sub 0} (and (checking?) (nil? (:refq f))) (assoc :noref true)))
                                 :else {:rank 0 :sub 0})
                            ;; (cpp-rt-own: an object of a class derived from the member's binds the implicit object parameter by a
@@ -17933,7 +17948,9 @@
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (no-operator! ctx o [l r]))
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (cx-builtin-amb! o [l r]))
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (cx-builtin-tmpl-amb! o [l r]))
-            (builtin-binop o (class->scalar ctx l) (class->scalar ctx r)))))
+            ;; (cpp-diff-1223: the comma's operands as they are, [expr.comma]/1: `(f(), S())` had been converted by S's conversion function)
+            (if (and (= o ",") (not (checking?))) (builtin-binop o l r)
+              (builtin-binop o (class->scalar ctx l) (class->scalar ctx r))))))
     "CompoundAssignOperator"
     (let [o (:opcode n) [ln rn] (kids n) l (analyze ctx ln) r (analyze ctx rn)]
       (when (and (checking?) (not (class-operand? l)) (abi/void? (abi/unq (:ty r))))
@@ -21034,7 +21051,7 @@
                                (:ps (:ty f))))
         ;; a function parameter pack's name stands for its parameters (CODEGEN.md G3)
         _ (doseq [[nm idxs] (:param-packs f)] (enter! fs nm {:e :varpack :ids (mapv #(nth pids %) idxs)}))
-        this-t (when (and cls (not (:static f))) (abi/ptr (cond-> {:k :class :id cls} (:cq f) (assoc :c true))))
+        this-t (when (and cls (not (:static f))) (abi/ptr (cond-> {:k :class :id cls} (:cq f) (assoc :c true) (and (:vq f) (not (checking?))) (assoc :v true))))
         cut (if cls (let [outer (loop [id cls] (let [c (abi/cls id) s (:outer c)] (if (= :class (:kind s)) (recur (:cls s)) c)))] Long/MAX_VALUE) (:pos f))
         ;; (CP290 (a): a generic lambda's call operator specialization: the lambda's captures, its init-captures' names,
         ;; and the names visible at the lambda, [temp.res])
