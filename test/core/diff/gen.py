@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Random C programs of defined behaviour for the core's roads (doc/core/SPEC.md, "Random programs over the roads").
+"""Random C programs of defined behaviour for the core's roads (doc/core/SPEC.md §50).
 
 Usage: python3 -I gen.py --out FILE [--family F[,F...]] [--trace] [--drop N[,N...]] SEED...
 
@@ -336,7 +336,7 @@ class Gen:
             if lo <= t.lo and t.hi <= hi and t.w < e.t.w:
                 ways += ["cast", "cast"]
                 break
-        if not pt.s and k < pt.w and e.w is NONE:
+        if not pt.s and 0 < k < pt.w and e.w is NONE:
             ways.append("shr")
         way = self.ch(ways)
         if way == "urem":
@@ -1759,7 +1759,7 @@ def bundle(seeds, family, trace=False):
 
 def main():
     a = sys.argv[1:]
-    fam, out, trace, seeds, drop = "mix", None, False, [], set()
+    fam, out, trace, seeds, drop = "all", None, False, [], set()
     while a:
         x = a.pop(0)
         if x == "--family":

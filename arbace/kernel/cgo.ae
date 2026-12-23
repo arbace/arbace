@@ -1369,7 +1369,7 @@
   [c r1 r2]
   (when (and (go-const? c) (empty? (:s c)) (number? (:c c)))
     (let [[k d] (if (zero? (double (:c c))) [r2 r1] [r1 r2])
-          local? (fn [pv] (let [p (get (:vars @*f*) pv)] (and p (= :local (:place p)) (not (:gvar p)) (not (:param p)))))
+          local? (fn [pv] (let [p (get (:vars @*f*) pv)] (and p (#{:local :garr} (:place p)) (not (:gvar p)) (not (:param p)))))
           cases (:case-labels @*f*)
           bad (when d (some (fn [o] (or (= 'cf.label (op-nm o)) (contains? cases (:id (k/op-opts o)))
                                         (and (= 'place.ref (op-nm o)) (seq (operands o)) (local? (first (operands o))))))
@@ -2648,6 +2648,15 @@
           (scalar? u) (do (when (or (:init-list v) (nil? (:g v))) (machine! "a scalar initialized from no value")) (rounded (conv-ct v u)))
           :else (machine! "an initializer of " (pr-str (:k u))))))
 
+(defn- passed-over
+  "The values of initializer list init that a later designator replaced, each evaluated into _: Go refuses a variable that only
+  such a value reads (core-diff-1223; test/core/kernel/cgo-go-refusals.c)."
+  [init leaves]
+  (let [kept (java.util.IdentityHashMap.)]
+    (doseq [l leaves :when (:v l)] (.put kept (:v l) true))
+    (vec (mapcat (fn [x] (when (and (some? (:e x)) (not (go-const? x)) (not (number? (:e x))) (not (.containsKey kept x))) (conj (vec (:s x)) (list 'set! '_ (:e x)))))
+                 (remove :init-list (rest (tree-seq :init-list :init-list init)))))))
+
 (defn- init-expr
   "An initializer value v as type t's Go expression: [stmts expr]; an init-list for an array or a struct a composite literal
   (its constant elements untyped, a struct's by field, a bit-field's masked), its values evaluated in the list's order."
@@ -2660,7 +2669,7 @@
         placed (fn placed [x] (cond (:tree x) (mapcat placed (vals (into (sorted-map) (:tree x)))) (:v x) [(:ord x)] :else nil))
         [bs vs] (if (or (< (count vs) 2) (every? go-const? vs) (apply < (placed node))) [[] vs] (bound-in-order vs))
         [s es] (seqv vs)
-        s (into (vec bs) s)
+        s (into (into (passed-over v leaves) bs) s)
         es (into {} (map (fn [l e v] [(:ord l) [e v]]) leaves es vs))
         zero (fn [g] (cond (wide-in? g) (zero-of g) (or (int-g? g) (:native (cx-of g))) 0 (float-g? g) 0.0 :else (list 'lit g)))
         build (fn build [x t inner?]
@@ -2748,7 +2757,8 @@
                           (keep-indexed (fn [i c] (when-not (zero? (long c)) (mem-write g nil (:e (addr+ ad (* i es))) (wrap-int c g)))) us))))
                     (let [x (leaf-value {:v v :t t :m m}) [s [e]] (seqv [x])]
                       (conj (vec s) (mem-write (:g x) m (:e ad) e))))))]
-    (into [(list '.Fill 'M (addr-u (:e a)) 0 (csize t))] (mapcat store (node-leaves (init-node init t) t)))))
+    (let [leaves (node-leaves (init-node init t) t)]
+      (into (conj (passed-over init leaves) (list '.Fill 'M (addr-u (:e a)) 0 (csize t))) (mapcat store leaves)))))
 
 (defn- solid
   "A compound literal's place (C23 6.5.2.5; queue 863, CR4b-Q25 (a)) as an object in crt's memory: room of its own in the
@@ -3164,14 +3174,17 @@
   (let [groups (case-clauses ops)
         clauses (vec (for [[lab body] groups]
                        (let [st (block-stmts body (HashMap.) (uses-of body))
-                             st (if (and (seq? (last st)) (= '(break) (last st))) (vec (butlast st)) st)]
+                             ;; the break dropped, C's own or a constant branch's (`if (1) break;`): kept in :broke, since the
+                             ;; clause does not fall. Fault (test/core/kernel/c2r-const-switch.c): const-break, :broke lost
+                             broke (and (seq? (last st)) (= '(break) (last st)))
+                             st (if broke (vec (butlast st)) st)]
                          ;; a clause's own temporaries (a statement expression's) nested in it
-                         [lab (nest st)])))
+                         [lab (nest st) (and broke (not (fault? "const-break")))])))
         n (count clauses)]
     (conj (vec s)
           (apply list 'switch e
-                 (for [[i [lab st]] (map-indexed vector clauses)]
-                   (let [falls (and (< i (dec n)) (not (terminating? st))
+                 (for [[i [lab st broke]] (map-indexed vector clauses)]
+                   (let [falls (and (< i (dec n)) (not broke) (not (terminating? st))
                                     (not (and (seq? (last (get-in clauses [i 1]))) false)))
                          ;; a clause that ended in break does not fall
                          ;; (or in a block ending in break, case 1: { ...; break; }, or before a preprocessing
