@@ -33147,6 +33147,23 @@ nothing.
 - **What B23's fixtures read now.** MRS of FPSR defines its register, so they read the virtual counter, CNTVCT_EL0: a new row,
   `(undef d)`, since no two runs share its value. They keep their verdicts. `mach-arm64-fpsr-live.s` is the old undef-live program, and
   it now lowers and exits with the processor's 1.
+- **The second cut** (main's word of 2026-12-23): a read of the exceptions whose value no instruction uses is no read (flat's
+  `unread-exceptions`).
+  - **How "used" is judged.** By the functions' liveness. What a function hands back through its returns is followed to its callers, to a
+    fixpoint over the calls. A value is used if a caller reads it after the call, or if the caller hands it back in turn to a caller that
+    reads it. A value that reaches the return of a function whose callers are not all known (an entry, one whose address is taken, a
+    program read as jumping through a register) counts as used.
+  - **What a cut read becomes.** Its `set` becomes `undef`, and the exceptions are kept only where another read uses them. An
+    instruction whose read is anything but a `set` keeps it.
+  - **Lua.** Its only reads are libgcc's `__sfp_handle_exceptions`, five MRS of FPSR. Four are overwritten or dead at the return. The
+    fifth, `mrs x0, fpsr; ret`, flows back through 15 call sites of 13 soft-float routines to callers that never read it.
+  - **Fixtures:**
+    - `mach-arm64-fpsr-unread.s`: its one caller sets x0 before any use. Lines held at 1073, where every read used gives 2570; control
+      `:reads-all-used`.
+    - `mach-arm64-fpsr-back.s`: the value used two returns up, so it is kept; control `:returns-unfollowed`, a value at a return taken
+      for unused, "reads X0". `mach-arm64-fpsr-live.s` gets the same control.
+  - **Lua's cost** (lowered whole on main 33d0205bbb with mach-stream):
+    LUACOST
 - **Other copies of the rule** (main's lesson of 2026-12-23):
   - a64i's FPRound (go/arbace/a64i/fp.ae) detects tininess before rounding, and the meaning judge holds it to the same states;
   - crt's soft floats (go/arbace/crt/wide.ae, `fpack`) detect it before rounding, and after it only for the x87's formats (`fpackt`);
