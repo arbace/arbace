@@ -270,9 +270,11 @@ must pass "repr-asm print-oracle: llvm-mc's line ours" "" poracle "$t/mc"
 must fail "repr-asm print-oracle: no llvm-mc" "nothing compared" poracle "$t/no-mc"
 # (judges-named-3-1223) the lines that are not llvm-mc's: each file's count held to test/asm/print-oracle-known.tsv
 must fail "repr-asm print-oracle: a line not llvm-mc's, beside a file equal" "no row of the known list" poracle "$t/mc" '\tnopw'
-must pass "repr-asm print-oracle: a line not llvm-mc's, known" "" poracle "$t/mc" '\tnopw' 'b\t1\twhy\n'
-must fail "repr-asm print-oracle: another count than the known" "2 known" poracle "$t/mc" '\tnopw' 'b\t2\twhy\n'
-must fail "repr-asm print-oracle: a known row of a file now equal" "a stale row" poracle "$t/mc" '' 'b\t1\twhy\n'
+must pass "repr-asm print-oracle: a line not llvm-mc's, known" "" poracle "$t/mc" '\tnopw' 'mc-x86\tb\t1\twhy\n'
+must fail "repr-asm print-oracle: another count than the known" "2 known" poracle "$t/mc" '\tnopw' 'mc-x86\tb\t2\twhy\n'
+must fail "repr-asm print-oracle: a known row of a file now equal" "a stale row" poracle "$t/mc" '' 'mc-x86\tb\t1\twhy\n'
+# (ad027's review) the known list's rows of another corpus are not this run's: never stale here
+must pass "repr-asm print-oracle: a known row of another corpus" "" poracle "$t/mc" '' 'mc-x86-other\tb\t1\twhy\n'
 netr() { local status=0; eval "$(body "$src/bin/net-check" result)"; printf "$1" > "$t/n1"; printf "$1" > "$t/n2"; result x "$t/n1" "$t/n2"; return $status; }
 must pass "net-check: two equal sessions" "" netr 'hi\n'
 must fail "net-check: two empty sessions" "nothing compared" netr ''
@@ -310,6 +312,10 @@ lnc() { # NATIVE [IMG] [NO-EVAL]
 }
 must pass "llvm-native control: another output" "" lnc 'echo 2'
 must pass "llvm-native control: a fault's status" "" lnc 'exit 139'
+must pass "llvm-native control: a native fault, flatrun's line" "" lnc 'echo "flatrun: fault: SIGSEGV at 0x10" >&2; exit 139'
+must fail "llvm-native control: a panic of flatrun's" "flatrun itself crashed" lnc 'echo "panic: runtime error: index out of range" >&2; exit 2'
+must fail "llvm-native control: flatrun out of memory" "flatrun itself crashed" lnc 'echo "fatal error: out of memory" >&2; exit 2'
+must fail "llvm-native control: a kill" "flatrun itself crashed" lnc 'exit 137'
 must fail "llvm-native control: the evaluator's output" "not caught" lnc 'echo 1'
 must fail "llvm-native control: a time limit" "did not end by itself" lnc 'exit 124'
 must fail "llvm-native control: a driver that did not start" "did not end by itself" lnc 'exit 127'
@@ -328,6 +334,27 @@ must fail "flat-diff plant: refused by the emitter" "not caught" fdp 'native-loo
 must fail "flat-diff plant: refused by the loader's decoder" "not caught" fdp 'native-loop+p\tx-1\trefused by the loader'"'"'s check: f: decode: word 3\n'
 must fail "flat-diff plant: refused by the loader's poll check" "not caught" fdp 'native-loop+p\tx-1\trefused by the loader'"'"'s check: f: poll: word 3\n'
 must fail "flat-diff plant: no check of native images linked" "not caught" fdp 'native-loop+p\tx-1\trefused by the loader'"'"'s check: f: no check of native images is linked\n'
+
+# flat-diff's judge of a native plant's loader refusal (fd_judge, ad027's review): a catch only where the road without the plant does
+# not refuse the same function; the road without the plant refusing its image is a fault of that road
+fdl() { # CLEAN-REPORT-LINE ROAD
+  local w=$t/fdl; rm -rf "$w"; mkdir -p "$w/g" "$w/native-loop+p" "$w/native-loop"
+  printf 'x-1\tregs\t1\t0\n' > "$w/g/list.tsv"; printf 'x-1\tregs\t1\t0\n' > "$w/raised.tsv"
+  printf 'ci\tx-1\t0\taa\t8\t\t0000000000000001\n' > "$w/ci.tsv"
+  for r in native-loop native-loop+p; do printf '%s\tx-1\t0\taa\t8\t\n' "$r" > "$w/$r.tsv"; printf 'x-1\tok\n' > "$w/$r/emit.tsv"; done
+  printf '4\tf\trefused-load\tregister: x27 is read by word 74\n' > "$w/native-loop+p/x-1.report"
+  printf "$1" > "$w/native-loop/x-1.report"
+  eval "$(body "$L/flat-diff" fd_judge)"; eval "$(body "$L/flat-diff" fd_plant_ok)"
+  ! grep -q '^fd_loader() {' "$L/flat-diff" || eval "$(body "$L/flat-diff" fd_loader)"
+  fd_judge "$w" "$2"
+  case $2 in
+    *+*) fd_plant_ok "$w" "$2" || { echo "not caught: $(cut -f3 "$w/faults.tsv" | head -1)"; return 1; } ;;
+    *) [ ! -s "$w/faults.tsv" ] || { echo "a fault: $(cut -f3 "$w/faults.tsv" | head -1)"; return 1; } ;;
+  esac
+}
+must pass "flat-diff plant: refused by the loader, the road without it not" "" fdl '2\tf\tnative\t-\n' native-loop+p
+must fail "flat-diff plant: refused by the loader as in the road without it" "also refused in native-loop" fdl '2\tf\trefused-load\tregister: x27 is read\n' native-loop+p
+must fail "flat-diff road: its image refused by the loader" "the image refused by the loader" fdl '2\tf\trefused-load\tregister: x27 is read\n' native-loop
 
 echo "judge-audit-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo FAILED)"
 exit $fail
