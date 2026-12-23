@@ -1839,6 +1839,29 @@
 (defn- ext-name "The Rust name of the C symbol NM another object defines (extern-forms: a #[link_name] where it is another)." [nm]
   (if (fault? "names-extern") (symbol nm) (rust-name nm)))
 
+;; libc's functions declared `safe` in the extern block (idiom-ops-1223, built as recommended, not ruled; SPEC §15.6.10): those C
+;; defines for every value of their scalar arguments and that write nothing through a pointer they kept. abort, exit, _Exit,
+;; quick_exit and raise run only handlers an unsafe call registered (atexit, at_quick_exit, signal); the mathematical functions
+;; at most set errno. abs and labs are not here: abs(INT_MIN) is undefined.
+(def ^:private safe-libc
+  (into #{"abort" "exit" "_Exit" "quick_exit" "raise"}
+        (for [b ["fabs" "sqrt" "cbrt" "hypot" "sin" "cos" "tan" "asin" "acos" "atan" "atan2" "sinh" "cosh" "tanh" "asinh" "acosh"
+                 "atanh" "exp" "exp2" "expm1" "log" "log2" "log10" "log1p" "logb" "pow" "floor" "ceil" "round" "trunc" "rint"
+                 "nearbyint" "fmod" "remainder" "fmin" "fmax" "fdim" "fma" "copysign" "ldexp" "scalbn" "erf" "erfc" "tgamma"]
+              s ["" "f"]]
+          (str b s))))
+
+(defn- safe-extern?
+  "Whether a call of libc's function cname of type ft needs no unsafe block: one of safe-libc that the unit does not define, of a
+  prototype, not variadic, every parameter and its result an integer or a floating type."
+  [cname ft]
+  (boolean (and (contains? safe-libc cname) (not (contains? (:defined *p*) cname))
+                (not (false? (:proto ft))) (not (:variadic ft))
+                (every? #(contains? #{:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :float :double}
+                                    (:k (ct %)))
+                        (:params ft))
+                (contains? #{:void :int :double :float} (:k (ct (:ret ft)))))))
+
 (defn- fresh!
   "A temporary's name, in c2r's own prefix (c2r_a1, c2r_t2): no C name is one (rust-name; a C local `a1` captured an argument's
   binding `let a1 = g(); f(a1, a1)`, 777's M1)."
@@ -2011,8 +2034,11 @@
   "Pointer p moved by integer i elements, + or - (h): wrapping_add or wrapping_sub of the count as usize (§15.3)."
   [p i h]
   (let [f (if (some? (:c i))
-            (let [c (biginteger (:c i)) neg (neg? (.signum c)) h (if neg (if (= h '+) '- '+) h)]
-              (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list :lit (.abs c) 'usize)))
+            ;; by a constant 0: p itself (no wrapping_add(0usize), idiom-ops-1223)
+            (if (and (zero? (.signum (biginteger (:c i)))) (not (fault? "ptr-scale")))
+              (:e p)
+              (let [c (biginteger (:c i)) neg (neg? (.signum c)) h (if neg (if (= h '+) '- '+) h)]
+                (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list :lit (.abs c) 'usize))))
             (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list 'as (:e (to-int i 'i64)) 'usize)))]
     ;; C2R_FAULT: the count in bytes, not scaled by the pointee's size
     (if (fault? "ptr-scale") (list 'as (list (first f) (list 'as (:e p) (ty-form {:ptr 'u8})) (nth f 2)) (ty-form (:t p))) f)))
@@ -2259,13 +2285,13 @@
                           (if (:rvalue (:arr arr))
                             (let [e (assoc e :rvalue true)] (if (some place-cons (get *cons* (first (results op)))) e (read-place e)))
                             e)))
-                      (ptr-t? (:t arr)) {:p (list '* (offset-form arr i '+)) :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true}
-                      (ptr-t? (:t i)) {:p (list '* (offset-form i arr '+)) :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true}
+                      (ptr-t? (:t arr)) (let [pe (offset-form arr i '+)] {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true})
+                      (ptr-t? (:t i)) (let [pe (offset-form i arr '+)] {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true})
                       :else (machine! :pointer "an index of no array or pointer")))
     "flat.deref" (let [[v] args]
                    (cond (:fnval v) v
                          (fnp-t? (:t v)) (assoc v :fnval true)
-                         (ptr-t? (:t v)) {:p (list '* (:e v)) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true}
+                         (ptr-t? (:t v)) {:p (list '* (:e v)) :pe (:e v) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true}
                          :else (machine! :pointer "a dereference of no pointer")))
     "place.member" (let [[v] args
                          {:keys [f t union bit cap] mr :r} (member-of op (if (:p v) (place-r v) (:t v)))
@@ -2542,8 +2568,12 @@
     [nil p]
     (or (when (:refs *p*) (refs/bind-place (refs-env) p))
     (let [q (fresh! "q")
-          f (list '&raw 'mut (:p p))]
-      [(list 'let q (if (:unsafe p) (in-unsafe f) f))
+          ;; a plain dereference `*E` of a pointer's value (:pe, flat.deref's and a pointer's index): its address is E itself,
+          ;; bound with no `&raw mut *` and no unsafe block (E's own blocks its own; rustc's unused_unsafe otherwise, idiom-ops-1223);
+          ;; a member `(*p).f` keeps its form
+          pe? (and (:pe p) (= (:p p) (list '* (:pe p))))
+          f (if pe? (:pe p) (list '&raw 'mut (:p p)))]
+      [(list 'let q (if (and (:unsafe p) (not pe?)) (in-unsafe f) f))
        (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true :cap (:cap p)} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))]))))
 
 (defn- bind-value
@@ -2849,7 +2879,10 @@
                                                                                      (= 'bool (:t %)) 'i32
                                                                                      :else (:t %)) args)))))
         ;; an own call: c2r$call until the callee's rung is known (an unsafe fn's call in its unsafe block)
-        call (if own (apply list 'c2r$call f bound) (in-unsafe (apply list f bound)))
+        call (cond own (apply list 'c2r$call f bound)
+                   ;; (one of libc's functions declared safe: no unsafe block, safe-extern?)
+                   (and (not sh) (not noproto) (safe-extern? cname ft)) (apply list f bound)
+                   :else (in-unsafe (apply list f bound)))
         ;; (an owner's allocation: its length bound with it, refs/made)
         call (or (when (and (:refs *p*) (not own) (not sh)) (refs/made (refs-env) op f bound)) call)
         call (if (seq binds) (apply list 'do (concat (for [[i s] binds] (list 'let s (nth forms i))) [call])) call)
@@ -3200,8 +3233,11 @@
         ;; queue 875: the program's `abort` is not musl's `-> !` (own-abort?)
         {:e (list (rt! "stop")) :t 'unit :fx true :void true}
       (do (swap! (:externs *p*) assoc "abort" {:t {:k :fn :params [] :ret {:k :void}} :noreturn true})
-          (swap! *f* update :unsafe inc)
-          {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})))
+          ;; (musl's abort declared safe: no unsafe block, safe-extern?)
+          (if (safe-extern? "abort" {:k :fn :params [] :ret {:k :void}})
+            {:e (list 'abort) :t 'unit :fx true :void true}
+            (do (swap! *f* update :unsafe inc)
+                {:e (list 'unsafe (list 'abort)) :t 'unit :fx true :void true})))))
       ("__builtin_add_overflow" "__builtin_sub_overflow" "__builtin_mul_overflow") (overflow-value b op args)
       ;; §15.3's variadics: va_start the definition's `...` cloned into the va_list, va_copy the source's clone (its read),
       ;; va_end nothing (VaList's drop is va_end)
@@ -5431,7 +5467,8 @@
                                           (apply concat (map-indexed (fn [i p] ['_ (if (va-tag? (get (va-proto t) i)) 'core.ffi/VaList (ext-type p))]) (:params t))))
                                       (when (:variadic t) ['...])))
                       r (:ret t)]
-                  (apply list (concat ['fn y ps]
+                  ;; (one of libc's functions a call needs no unsafe block for: `safe fn`, safe-extern?; C2R_FAULT safe-decl: not said)
+                  (apply list (concat (if (and (not c2r) (not rparams) (safe-extern? n t) (not (fault? "safe-decl"))) ['safe 'fn y ps] ['fn y ps])
                                       (cond noreturn ['-> '!]
                                             (= :void (:k (ct r))) []
                                             :else ['-> (ext-type r)])))))]))))]))
@@ -7265,7 +7302,10 @@
                                    (apply list 'unsafe (list demo-panic (list 'as (list '.as_ptr (list :bytes (str panic-marker "\u0000")))
                                                                                 (if (fault? "handler-const") '(*const _) '(*mut _))))
                                           (when-not panic-ret? ['(loop)]))
-                                   (if own-abort '(c2r_rt/stop) (list 'unsafe (list 'abort)))))]
+                                   ;; (musl's abort declared safe: no unsafe block, safe-extern?)
+                                   (cond own-abort '(c2r_rt/stop)
+                                         (safe-extern? "abort" (:t (get @externs "abort"))) (list 'abort)
+                                         :else (list 'unsafe (list 'abort)))))]
                           (rt-module @rt)
                           (vector-items)
                           tforms
