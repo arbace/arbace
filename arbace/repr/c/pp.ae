@@ -1478,7 +1478,7 @@
       \+ (do (ts-shift s) (if (no-right-operand? c s t) 0 (unary-expression c s eval)))
       \- (do (ts-shift s) (if (no-right-operand? c s t) 0
                             (let [e (unary-expression c s eval)]
-                              (if (and eval (typed? e)) (if (u? e) (UVal. (- (uv e))) (unchecked-negate (long e))) e))))
+                              (if (and eval (typed? e)) (if (u? e) (UVal. (unchecked-negate (uv e))) (unchecked-negate (long e))) e))))
       \~ (do (ts-shift s) (if (no-right-operand? c s t) 0
                             (let [e (unary-expression c s eval)]
                               (if (and eval (typed? e)) (if (u? e) (UVal. (bit-not (uv e))) (bit-not (long e))) e))))
@@ -1500,6 +1500,12 @@
                 (recur (f lhs rhs eval t)))))
         lhs))))
 
+(defn- unevaluated
+  "An operation of an operand not evaluated: its value unused, its type the operands' (the conditional's other operand is converted to it,
+  C 6.5.16/5; fault-classes-1223)."
+  [lhs rhs]
+  (if (and (typed? lhs) (u? rhs)) (UVal. (uv lhs)) lhs))
+
 (defn- arith2
   "A binary arithmetic operation: the signed result a Long, the unsigned an UVal."
   [fs fu]
@@ -1508,7 +1514,7 @@
       (if (and (not (u? lhs)) (not (u? rhs)))
         (fs (long lhs) (long rhs))
         (UVal. (long (fu (uv lhs) (uv rhs)))))
-      lhs)))
+      (unevaluated lhs rhs))))
 
 (defn- divop [^Cpp c fs fu]
   (fn [lhs rhs eval ^Tok t]
@@ -1518,7 +1524,7 @@
         (if (and (not (u? lhs)) (not (u? rhs)))
           (fs (long lhs) (long rhs))
           (UVal. (long (fu (uv lhs) (uv rhs))))))
-      lhs)))
+      (unevaluated lhs rhs))))
 
 (defn- multiplicative-expression [^Cpp c s eval]
   (left-assoc c s eval unary-expression
@@ -1534,18 +1540,19 @@
 (defn- shift-expression [^Cpp c s eval]
   (left-assoc c s eval additive-expression
               {:LSH (fn [lhs rhs eval _]
-                      ;; cc: x << uint(y), the result the left operand's type unless the right is unsigned and the left signed
+                      ;; cc: x << uint(y); the result the left operand's type (C 6.5.8/3, libcpp's num_lshift and num_rshift; fault-classes-1223:
+                      ;; an unsigned right operand had made a signed left one unsigned, `(-8 >> 1u) < 0` false)
                       (if (and eval (typed? lhs) (typed? rhs))
                         (cond
                           (and (not (u? lhs)) (not (u? rhs))) (ushl (long lhs) (long rhs))
-                          (not (u? lhs)) (UVal. (ushl (long lhs) (uv rhs)))
+                          (not (u? lhs)) (ushl (long lhs) (uv rhs))
                           :else (UVal. (ushl (uv lhs) (uv rhs))))
                         lhs))
                :RSH (fn [lhs rhs eval _]
                       (if (and eval (typed? lhs) (typed? rhs))
                         (cond
                           (and (not (u? lhs)) (not (u? rhs))) (sshr (long lhs) (long rhs))
-                          (not (u? lhs)) (UVal. (ushr (long lhs) (uv rhs)))
+                          (not (u? lhs)) (sshr (long lhs) (uv rhs))
                           :else (UVal. (ushr (uv lhs) (uv rhs))))
                         lhs))}))
 
@@ -1577,7 +1584,8 @@
       (do (ts-shift s)
           (let [eval (if (is-zero? c lhs) false eval)
                 rhs (inclusive-or-expression c s eval)]
-            (recur (if (or (is-zero? c lhs) (is-zero? c rhs)) 0 lhs) eval)))
+            ;; (1, an int, C 6.5.14/3: cc's gives the left operand, `(2 && 3) == 1` false)
+            (recur (if (or (is-zero? c lhs) (is-zero? c rhs)) 0 1) eval)))
       lhs)))
 
 (defn- logical-or-expression [^Cpp c ^Toks s eval]
@@ -1586,7 +1594,8 @@
       (do (ts-shift s)
           (let [eval (if (is-non-zero? lhs) false eval)
                 rhs (logical-and-expression c s eval)]
-            (recur (if (or (is-non-zero? lhs) (is-non-zero? rhs)) 1 lhs) eval)))
+            ;; (0, an int, C 6.5.15/3: `(0u || 0) - 1 < 0`)
+            (recur (if (or (is-non-zero? lhs) (is-non-zero? rhs)) 1 0) eval)))
       lhs)))
 
 (defn- conditional-expression [^Cpp c ^Toks s eval]
@@ -1594,12 +1603,12 @@
     (if (= (rune-of s) \?)
       (do (ts-shift s)
           (let [nz (is-non-zero? e)
-                e2 (conditional-expression c s nz)
+                e2 (conditional-expression c s (and eval nz))
                 t (token s)]
             (if-not (= (ch t) \:)
               (do (eh c (str (pos-str t) ": expected ':'")) e)
               (do (ts-shift s)
-                  (let [e3 (conditional-expression c s (not nz))
+                  (let [e3 (conditional-expression c s (and eval (not nz)))
                         [e2 e3] (cond
                                   (and (instance? Long e2) (u? e3)) [(UVal. (long e2)) e3]
                                   (and (u? e2) (instance? Long e3)) [e2 (UVal. (long e3))]
