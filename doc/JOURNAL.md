@@ -1350,3 +1350,13 @@ Reviews by non-authors: A1 twice, A2 with A7 twice, A3 with A6 and A8, A5 twice.
 At the landing, amd64: asm-sample 244 judged, 0 failed, on the tree merged with main; before that merge libc.a whole, the compile check of 17 namespaces, asm-amd64-meaning (9,716 states, 0 differ, 26 controls), asm-flat's sample and asm-flat-amd64, 0 failed in each. Not run: x86i-check whole with --record, and arm64's meaning step on the Mac at this head (owed with the final proofs).
 
 Licenses: test/core/kernel/mach-amd64-musl.s holds the compiled bytes of seven of musl 1.2.6's functions, from the libc.a of Alpine's musl-dev 1.2.6-r7 (SHA-256 35ca98213a94cd3cb48d303ddfc6a784692fdcfc6c4eddf9823e7983f2b01cc8); LICENSE.md's musl section names the file, and Lynn Ochs's notice for qsort.
+
+## 2026-12-23 02:17 UTC: js-shim-cure-1222 lands: the page shim's silent members made real or refused
+
+The review of js-shim-881-1222 found members of the page's shim that answered without doing what they say. js-shim-cure-1222 (411e34c81) makes each real or refuses it by name, with rows that see it: test/core/kernel/js-run-shim-results.edn has four new rows (js/fs, node-api, node-rejection, wasm-api), each equal on jsi and on its compiled twin.
+
+Run here at the merge with main: bin/jsi shim --check 49 rows pass, 111 controls held; js-run-hosts 13 rows equal; page --check 5 pass, 18 controls, and its samples; wasm --check 113 rows pass, 8 controls (its record gains the row regexp-literals, which main's 3e9371b86 had added to the list and not to the record). bun --check was cut at my 50 minutes: 406 of its 407 rows pass, about 520 of its controls ran and held; it is owed whole with the final proofs.
+
+The one row that failed, own/bun-fetch-backpressure, failed on main's Bun too: at a load of 40 to 60 on 64 processors 4 of 5 runs of main's build and 3 of 5 of the branch's gave "2 connection". The program waited 60 ms from the request for a body that the origin writes in 40 turns; it now waits until the origin has written it, then the 60 ms. 20 of 20 runs pass at the same load, ten on each build.
+
+Decisions D1 to D8 of the branch's report are built as recommended, not ruled.
