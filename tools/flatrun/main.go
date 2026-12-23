@@ -20,8 +20,8 @@
 // (CR12-P44 (a), the comparison), unchecked: its callees' native entries asked for without their checks (a control);
 // --native-checks FILE writes the checks made in order (§25). --native-windows off: the four windows' slabs fixed (the stack, the
 // data, the heap, the read-only data), every access to another mapping a step (the comparison), stale: a window kept when its
-// slab was unmapped (a control). --native-yield-state stale: the windows kept over a poll's yield, bare: the thread's frame, stack
-// pointer, depth and arena top not published there (controls, native-yield-1223). --native-tls off: every thread's native code reads the main thread's thread-local objects
+// slab was unmapped (a control). --native-yield-state gen, sp, top, depth or arena: what a poll's yield and a step that is
+// no call leave out, the windows set again or one part of the thread's state (coreflat.NativeYieldDrop, controls). --native-tls off: every thread's native code reads the main thread's thread-local objects
 // (coreflat.NativeTLS, §26, llvm-tls's control). --native-sse3 off: the processor taken to have no fisttp (§24.3, a control).
 // --native-check IMAGE (CR12-A8, §17): every function of the image checked by its ISA's
 // check (a64i's for arm64, x86i's decoder, the whitelist, the boundary set and the polls for amd64) without mapping or running
@@ -167,10 +167,14 @@ func main() {
 			coreflat.NativeWindows, coreflat.NativeWindowsStale = args[1] != "off", args[1] == "stale"
 			args = args[1:]
 		case "--native-yield-state":
-			if len(args) < 2 || (args[1] != "on" && args[1] != "stale" && args[1] != "bare") {
-				internal(nil, "--native-yield-state: on, stale or bare")
+			switch {
+			case len(args) > 1 && args[1] == "on":
+				coreflat.NativeYieldDrop = ""
+			case len(args) > 1 && (args[1] == "gen" || args[1] == "sp" || args[1] == "top" || args[1] == "depth" || args[1] == "arena"):
+				coreflat.NativeYieldDrop = args[1]
+			default:
+				internal(nil, "--native-yield-state: on, gen, sp, top, depth or arena")
 			}
-			coreflat.NativeYieldStale, coreflat.NativeYieldBare = args[1] == "stale", args[1] == "bare"
 			args = args[1:]
 		case "--native-sse3":
 			if len(args) < 2 || (args[1] != "on" && args[1] != "off") {
@@ -227,7 +231,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-yield-state on|stale|bare] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE | --read-check [--lines] FILE...")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-yield-state on|gen|sp|top|depth|arena] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE | --read-check [--lines] FILE...")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
