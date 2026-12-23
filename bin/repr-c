@@ -29,6 +29,10 @@
 #   bin/repr-c gcc-tests       gcc 15.2's tarball (.tmp/repr-c/gcc-15.2.0.tar.xz, fetched when absent,
 #                              REPR_C_GCC_TARBALL another copy) checked against the pin and its
 #                              testsuite extracted into .tmp/repr-c/gcc-15.2.0/
+#   bin/repr-c gcc-options [--check]
+#                              the same tarball's option files (arbace.repr.c.gccopts's list) extracted into
+#                              .tmp/repr-c/gcc-15.2.0-opt/ and their records written to test/c/gcc-options.edn,
+#                              C's allow-list's names (c-options-1223, D2); --check compares instead
 #   bin/repr-c lex FILE...     the port's lexer's tokens of each FILE, ccdump's mode lex
 #   bin/repr-c pp [--std S] [--text] [OPTION...] FILE...
 #                              the port's preprocessed stream of each FILE (ccdump's mode pp; --text:
@@ -101,7 +105,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 gcc_include() { echo "${REPR_C_GCC_INCLUDE:-$(gcc -print-file-name=include 2>"$TMPDIR/repr-c-gcc.err" || true)}"; }
 # the target (c/README.md): Arbace's c/target and sysroot by default, gcc's test/c/host under ARBACE_C_TARGET=gcc
 . "$root/bin/lib/repr-c/sysroot.bash"
-case "${1:-}" in host|target|gcc|gcc-tests|ccdump-build|corpus-dedup|-h|--help|"") ;; *) c_sysroot || exit 1 ;; esac
+case "${1:-}" in host|target|gcc|gcc-tests|gcc-options|ccdump-build|corpus-dedup|-h|--help|"") ;; *) c_sysroot || exit 1 ;; esac
 EPOCH=1793145600 # 2026-10-28 00:00:00 UTC (CS43 (a))
 host_dir=$root/test/c/host
 . "$root/bin/lib/crops/gowhim.bash" # go-whim by its pin (bin/go-whim; GOWHIM first)
@@ -180,6 +184,24 @@ gcc_tests() {
   mv "$dir.x/gcc-15.2.0" "$dir"; rmdir "$dir.x"
   echo "$want" > "$dir/.sha256"
   echo "$dir"
+}
+
+gcc_options() { # [--check]: test/c/gcc-options.edn from the pinned tarball's option files (c-options-1223, D2)
+  local tb=${REPR_C_GCC_TARBALL:-$root/.tmp/repr-c/gcc-15.2.0.tar.xz} dir=$root/.tmp/repr-c/gcc-15.2.0-opt want f files=()
+  want=$(pin '[:pins :gcc-15.2.0 :sha256]')
+  local cmain; cmain=${root%%/.tmp/gate-clean/*}; cmain=${cmain%%/.tmp/worktrees/*}
+  [ -n "${REPR_C_GCC_TARBALL:-}" ] || [ -f "$tb" ] || [ ! -f "$cmain/.tmp/repr-c/gcc-15.2.0.tar.xz" ] || tb=$cmain/.tmp/repr-c/gcc-15.2.0.tar.xz
+  if ! { [ -f "$dir/.sha256" ] && [ "$(cat "$dir/.sha256")" = "$want" ]; }; then
+    [ -f "$tb" ] || { echo "gcc-options: no tarball at $tb (bin/repr-c gcc-tests fetches it)" >&2; return 1; }
+    [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$want" ] || { echo "gcc-options: $tb is not the pinned tarball" >&2; return 1; }
+    for f in $(arbace_tool -e "(require 'arbace.repr.c.gccopts) (run! println arbace.repr.c.gccopts/opt-files)"); do
+      files+=("gcc-15.2.0/gcc/$f")
+    done
+    rm -rf "$dir"; mkdir -p "$dir"
+    tar -xJf "$tb" -C "$dir" "${files[@]}" || return 1
+    echo "$want" > "$dir/.sha256"
+  fi
+  (cd "$root" && arbace_tool -m arbace.repr.c.gccopts "$dir/gcc-15.2.0/gcc" test/c/gcc-options.edn "$want" "$@")
 }
 
 host_record() {
@@ -315,6 +337,7 @@ case $cmd in
     esac ;;
   ccdump-build) ccdump_build "$@" ;;
   gcc-tests) gcc_tests ;;
+  gcc-options) gcc_options "$@" ;;
   lex) arbace_tool -m arbace.repr.c.lex "$@" ;;
   pp) arbace_tool -m arbace.repr.c.ppcheck pp "$host_dir" "$@" ;;
   parse) arbace_tool -m arbace.repr.c.parse "$host_dir" "$@" ;;

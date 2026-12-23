@@ -78,17 +78,22 @@
     {:rd rd :results (:results r) :std (keyword (:std fc)) :unsigned-char uc :errors (:errors r)}))
 
 (defn read-unit
-  "The C file `path` (absolute, or relative to `base`) read and checked: a unit, or {:error ...}/{:refused ...}."
+  "The C file `path` (absolute, or relative to `base`) read and checked: a unit, or {:error ...}/{:refused ...}. An option the
+  read models but a run does not (file-config's :run-unsupported: the execution character set) refuses the file here."
   [h opts ^String base ^String path]
   (let [fc (host/file-config opts "gnu23")
         ;; CS275 (b): a table or the main file itself included inside a declaration is the main file's (as the libc's read)
-        rd (binding [arbace.repr.c.convert/*include-inside* true arbace.repr.c.pp/*reentry* true] (rc/read-c (host/config h fc base) fc path false))]
+        rd (if-let [u (seq (:run-unsupported fc))]
+             ;; c-options-1223: the constants of characters a run would print are not judged by the read
+             {:refused :option :message (str "option " (str/join " " u) ": not modelled (an execution character set other than UTF-8)")}
+             (binding [arbace.repr.c.convert/*include-inside* true arbace.repr.c.pp/*reentry* true] (rc/read-c (host/config h fc base) fc path false)))]
     (cond
       (:error rd) {:status :read-error :message (str/join "; " (take 3 (:error rd)))}
       (:refused rd) {:status :read-refused :message (str (name (:refused rd)) ": " (:message rd))}
       :else (let [u (check-read h fc rd)
                   ;; queue 522: gcc's builtins expanded (arbace.c.build: abs and its kin) unless -fno-builtin or -ffreestanding
-                  u (assoc u :no-builtin (boolean (some #(or (= % "-fno-builtin") (= % "-ffreestanding")) opts)))
+                  ;; (file-config's :args: the last of -fbuiltin and -fno-builtin, of -ffreestanding and -fhosted, c-options-1223)
+                  u (assoc u :no-builtin (boolean (some #(or (= % "-fno-builtin") (= % "-ffreestanding")) (:args fc))))
                   ;; the reference builds with -fpermissive (gcc 15's implicit declarations a warning there)
                   u (update u :errors (fn [es] (vec (remove #(re-find #"implicit declaration of function" %) es))))]
               (if (seq (:errors u))

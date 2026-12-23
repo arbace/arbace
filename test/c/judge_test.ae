@@ -1559,6 +1559,95 @@
       (is (nil? (refusal ["-DX=1"]))))
     (.delete f)))
 
+(deftest option-allow-list
+  ;; c-options-1223, D2 (built as recommended, not ruled by the user): every option is judged by the allow-list
+  ;; (arbace.repr.c.host/option-verdict over test/c/gcc-options.edn, gcc 15.2's records): modelled, taken (changing nothing ci
+  ;; computes) or refused by name; what no row names is refused, never dropped
+  (let [v (fn [o] (let [r (host/option-verdict o)] [(:verdict r) (:rule r)]))]
+    (doseq [[o want] {"-fwrapv" [:modelled :modelled] "-fno-strict-overflow" [:modelled :modelled]
+                      "-pedantic-errors" [:modelled :modelled] "-Wpedantic" [:modelled :modelled]
+                      "-fno-builtin" [:modelled :modelled] "-fexec-charset=IBM1047" [:modelled :modelled]
+                      "-Wno-c11-c2x-compat" [:modelled :modelled]
+                      "-std=c11" [:modelled :file-config] "-isystem" [:modelled :file-config] "-Os" [:modelled :file-config]
+                      "-Wall" [:taken :T-W] "-Wc11-c2x-compat" [:taken :T-W] "-fno-tree-ccp" [:taken :T-O]
+                      "-fno-vect-cost-model" [:taken :T-O] "--param=max-unroll-times=4" [:taken :T-P]
+                      "-fdump-tree-optimized" [:taken :T-D] "-g3" [:taken :T-G] "-m64" [:taken :T-V] "-fno-common" [:taken :T-V]
+                      "-mno-stv" [:taken :T-C] "-pipe" [:taken :T-L] "-Wno-psabi" [:taken :T-L] "-P" [:taken :T-PP] "-w" [:taken :T-W]
+                      "-mpc64" [:refused :arith] "-mms-bitfields" [:refused :layout] "-I-" [:refused :include]
+                      "-ffast-math" [:refused :fp] "-Ofast" [:refused :fp] "-frounding-math" [:refused :fp]
+                      "-fsignaling-nans" [:refused :fp] "-mno-sse2" [:refused :layout]
+                      "-finstrument-functions" [:refused :instr] "-finstrument-functions-once" [:refused :instr]
+                      "-fsanitize=address" [:refused :instr] "-Werror" [:refused :status] "-Werror=format" [:refused :status]
+                      "-Wno-int-conversion" [:refused :status] "-Wno-implicit-function-declaration" [:refused :status]
+                      "-traditional-cpp" [:refused :lang] "-include" [:refused :lang] "-imacros" [:refused :lang]
+                      "-nostdinc" [:refused :lang] "-undef" [:refused :lang] "-fgnu89-inline" [:refused :lang]
+                      "-Wl,-u,_printf_float" [:refused :pass] "-march=native" [:refused :host] "-std=c++20" [:refused :std]
+                      "-std=gnu2z" [:refused :std] "-mno-eabi" [:refused :no-option] "-fbogus" [:refused :no-option]
+                      "-fdeps-format=p1689r5" [:refused :unknown]}]
+      (is (= want (v o)) o))
+    ;; D5: an option whose effect is predefined macros is refused while gcc's -dM difference is not recorded for it, modelled
+    ;; (its macros first in :pre) when it is, taken when gcc records no change
+    (is (= [:refused :macros] (with-redefs [host/gcc-macros (delay {})] (v "-pthread"))))
+    (with-redefs [host/gcc-macros (delay {:checked #{"-pthread" "-msse2"} :macros {"-pthread" {:define {"_REENTRANT" "1"} :undef #{}}}})]
+      (is (= [:modelled :macros] (v "-pthread")))
+      (is (= [:taken :T-M] (v "-msse2")))
+      (is (= [:refused :macros] (v "-mavx2")) "not checked")
+      (is (= "#undef _REENTRANT\n#define _REENTRANT 1\n#define X 1\n" (:pre (host/file-config ["-pthread" "-DX"] "gnu23"))))
+      (is (= ["-pthread"] (:args (host/file-config ["-pthread"] "gnu23")))))
+    ;; the words of a refusal name the option and its kind (arbace.repr.c's :option class)
+    (is (= [["-ffast-math" "a floating-point semantics ci does not compute, -ffast-math"]]
+           (:refusals (host/file-config ["-std=c99" "-ffast-math"] "gnu23"))))
+    ;; controls: the defaults restated, warnings and optimizations are no refusal
+    (is (= [] (:unsupported (host/file-config ["-O2" "-Wall" "-Wextra" "-g" "-fno-inline" "-mno-stv" "-fno-common" "-w"]
+                                              "gnu23")))
+        "warnings, optimizations, code generation and the defaults")))
+
+(deftest option-families-and-arity
+  ;; c-options-1223, D3: gcc's options of one variable, the last spelling wins; a Separate option takes its next word
+  (let [fc #(host/file-config % "gnu23")]
+    (is (= ["-O0"] (:args (fc ["-O2" "-O0"]))))
+    (is (= "" (:pre (fc ["-O2" "-O0"]))) "-O0 last: no __OPTIMIZE__")
+    (is (= "#undef __NO_INLINE__\n#define __OPTIMIZE__ 1\n#define __OPTIMIZE_SIZE__ 1\n" (:pre (fc ["-Os"]))))
+    (is (= "#define __OPTIMIZE__ 1\n" (:pre (fc ["-O2" "-fno-inline"]))) "-fno-inline keeps __NO_INLINE__")
+    (is (= ["-std=gnu11"] (:args (fc ["-std=c99" "-std=gnu11"]))))
+    (is (= "gnu11" (:std (fc ["-std=c99" "-std=gnu11"]))))
+    (is (= [] (:unsupported (fc ["-mfpmath=387" "-mfpmath=sse"]))) "the last -mfpmath= wins")
+    (is (= ["-mfpmath=387"] (:unsupported (fc ["-mfpmath=sse" "-mfpmath=387"]))))
+    (is (= [] (:unsupported (fc ["-m32" "-m64"]))) "-m64 last")
+    (is (= [] (:args (fc ["-fwrapv" "-fno-wrapv"]))))
+    (is (= ["-fwrapv"] (:args (fc ["-fno-wrapv" "-fwrapv"]))))
+    (is (= ["-DX" "-DX=2"] (:args (fc ["-DX" "-DX=2"]))) "-D counts each time")
+    (is (= ["-Werror=format" "-Werror=address"] (:unsupported (fc ["-Werror=format" "-Werror=address"]))))
+    ;; arity: the argument word is the option's, not a file or an option of its own
+    (let [c (fc ["-isystem" "sy" "-iquote" "q" "-idirafter" "a" "-MF" "x.d" "--param" "max-unroll-times=4" "-D" "Y=3"])]
+      (is (= ["-isystemsy" "-iquoteq" "-idiraftera" "-DY=3"] (:args c)))
+      (is (= [["sy"] ["q"] ["a"]] [(:isystem c) (:iquote c) (:idirafter c)]))
+      (is (= [] (:unsupported c))))
+    (is (= ["-include x.h"] (:unsupported (fc ["-include" "x.h"]))))
+    (is (= ["-D"] (:unsupported (fc ["-D"]))) "a Separate option without its argument")
+    (is (= ["-I -"] (:unsupported (fc ["-I" "-"]))) "-I - is -I-")))
+
+(deftest run-route-keeps-options
+  ;; c-options-1223, D3: the options the read models reach the run list's ARGS (list-args), so a read configured again from it
+  ;; (list-opts: arbace.c.run's nodes-list, cf2g's compile-list) is the read's; the eight that never reached it before included
+  (let [ks [:std :pre :inc :embed-dirs :args :unsupported :isystem :iquote :idirafter :trigraphs :preprocessed :pedantic
+            :no-c2y-compat :permissive :no-implicit-int :no-c23-compat :exec-charset :run-unsupported]
+        again (fn [fc] (host/file-config (host/list-opts (:std fc) (host/list-args fc)) "gnu23"))]
+    (doseq [opts [["-std=c23" "-isystem" "sy" "-iquote" "q" "-idirafter" "a" "-I" "i"]
+                  ["-std=c23" "-pedantic-errors" "-Wno-c23-c2y-compat" "-Wno-c11-c23-compat"]
+                  ["-std=gnu17" "-pedantic" "-fpermissive" "-Wno-implicit-int"]
+                  ["-std=c23" "-fexec-charset=IBM1047" "-fno-builtin" "-fwrapv" "-O2" "-funsigned-char" "-DX=1" "-UY"]
+                  ["-std=c23" "-trigraphs" "-fpreprocessed" "--embed-dir=e" "-funsigned-bitfields"]
+                  ["-std=gnu17" "-Os" "-ffast-math" "-mpc64" "-Wall"]]]
+      (let [fc (host/file-config opts "gnu23")]
+        (is (= (select-keys fc ks) (select-keys (again fc) ks)) (pr-str opts))))
+    ;; the execution character set: the read models it (no constant judged), a run refuses it
+    (let [h (host/load-host "test/c/host")
+          u (run/read-unit h ["-std=gnu23" "-fexec-charset=IBM1047"] judge-dir "option-refused-run.c")]
+      (is (= :read-refused (:status u)))
+      (is (re-find #"^option: option -fexec-charset=IBM1047: not modelled \(an execution character set" (str (:message u))))
+      (is (= :ok (:status (run/read-unit h ["-std=gnu23" "-fwrapv"] judge-dir "option-refused-run.c")))))))
+
 (deftest run-route-keeps-refusal
   ;; c-options-1223, D1: the run route (ppcheck's gcc.list, then arbace.c.run's nodes-list and cf2g's compile-list) configures a
   ;; file's read again from its list line; an option the read refuses must reach it, as torture-execute/990127-2.c's -mpc64 did
@@ -2822,10 +2911,16 @@
       (is (= [] (dg/msg-mismatch d (r 38))))
       (is (= 1 (count (dg/msg-mismatch d (r 37)))) "another column")
       (is (= [] (dg/msg-mismatch {:msgs {7 ["-:before '_Bool'"]}} (r 3))) "-: no column"))
-    ;; -traditional-cpp
+    ;; -traditional-cpp: refused since c-options-1223 (built as recommended, not ruled by the user: only its #embed rule was
+    ;; modelled, gcc.dg/cpp/embed-4.c); the preprocessor's rule itself kept, read here with the refusal taken off
     (is (:traditional (host/file-config ["-traditional-cpp"] "gnu23")))
     (is (not (:traditional (host/file-config ["-std=c23"] "gnu23"))))
-    (let [r (rd "trad.c" "#if __has_embed(__FILE__ limit(6))\n#endif\n#embed __FILE__ limit (4)\n" ["-traditional-cpp"] :preprocess)
+    (let [text "#if __has_embed(__FILE__ limit(6))\n#endif\n#embed __FILE__ limit (4)\n"
+          r (rd "trad.c" text ["-traditional-cpp"] :preprocess)]
+      (is (= :refused (:status r)))
+      (is (re-find #"^option -traditional-cpp: not modelled" (str (:message r)))))
+    (let [r (dg/read-file h w {:name "trad.c" :read (str w "/trad.c")
+                               :fc (assoc (host/file-config ["-traditional-cpp"] "gnu23") :unsupported [])} :preprocess)
           ts (:all-texts r)]
       (is (= {1 2 3 1} (:lines r)))
       (is (re-find #"1:5: '__has_embed' not supported in traditional C" (first (get ts 1))))

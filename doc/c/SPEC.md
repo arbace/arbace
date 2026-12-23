@@ -230,7 +230,7 @@ which is what CS23 (a) compares with cemit (on the files cemit prints).
 |---|---|
 | the first argument | the file's base name, as written to disk by the printer |
 | `:std` | `:c89` `:c99` `:c11` `:c17` `:c23`, or GNU's `:gnu89` ... `:gnu23` (CS3 (a)): the standard the file is read and checked at, from its corpus' action (§15.3) |
-| `:args` | the reference's options that change the read or the program (`-D`, `-U`, `-I`, `-include`, `-fpermissive`, `-funsigned-char`, `-fwrapv`...), verbatim, in order; absent when none |
+| `:args` | the reference's options that change the read or the program (`-D`, `-U`, `-I`, `-fpermissive`, `-funsigned-char`, `-fwrapv`..., the allow-list's modelled ones, §12.3), in order, the last of one variable alone; absent when none |
 | `:name` | the path the namespace came from, when it is not NAME's plain image (§4.1) |
 | `:host` | the digest of the host data the read used (§9.1: the reference's predefined macros, include paths and `__has_*` answers), so a read is reproducible from its record |
 | `:positions` | `:full` when the unit was read in mode `:full` (§10.2); absent for `:lines` |
@@ -2787,6 +2787,44 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   the program in another meaning. Their defaults are taken. C++'s own route refuses the same rows but `-I-` and
   `-fsso-struct` (arbace.cpp.codegen's `gen-file`; the auto route gives such a program to clang), and `-funsigned-bitfields`,
   which it does not model.
+- **Every option is judged by an allow-list** (c-options-1223, D1-D7; built as recommended, not ruled by the user): no option
+  is dropped. arbace.repr.c.host's `option-verdict` reads gcc 15.2's own option records (test/c/gcc-options.edn, generated
+  from the pinned tarball's x86_64-linux `.opt` files by `bin/repr-c gcc-options`, checked by `--check`: a record's class,
+  Warning, Optimization, Param, its arity and whether it is one variable) and gives each spelling one of three verdicts, the
+  first row that matches deciding (`unmodelled-options` above, then file-config's own branches, then `option-rules`):
+  - *modelled*: kept in `:args`, so the reference is given it (bin/lib/ci/record-ref) and a read configured again from the run
+    list's line (`list-args`, `list-opts`: arbace.c.run's nodes-list, cf2g's compile-list) is the read's (D1): the standard,
+    `-D`, `-U`, `-I` and the directory flags, `--embed-dir`, `-O`'s levels (`__OPTIMIZE__`, `__OPTIMIZE_SIZE__` for `-Os` and
+    `-Oz`, `__NO_INLINE__` kept under `-fno-inline`), the char and bit-field signedness, `-trigraphs`, `-fpreprocessed`,
+    `-pedantic`, `-Wpedantic`, `-pedantic-errors`, `-fpermissive`, `-Wno-implicit-int`, the `-Wno-` of the C23 and C2y
+    compatibility pedwarns, `-fno-builtin` (and `-fbuiltin`), `-fwrapv`, `-fwrapv-pointer`, `-fno-strict-overflow` (ci's own
+    rule), `-ftrapv` (a named limit, §13.2: the reference is given it too), and `-fexec-charset=` (the read judges no character constant; a run refuses it);
+  - *modelled by gcc's macros* (D5): an option whose whole effect on what ci computes is a set of predefined macros, plus
+    effects ci already has (no builtins, inlining off), given its macros by gcc's own `-dM -E` difference
+    (test/c/gcc-macros.edn): `-ffreestanding`, `-fpic` and its kin, `-pthread`, `-fexceptions`, `-fstack-protector*`,
+    `-fcf-protection`, `-march=` and `-mtune=`, and the x86 ISA options (a builtin ci lacks is refused by name when called).
+    While that file records no answer for a spelling, the spelling is refused; one recorded without a change is taken;
+  - *taken*: changes nothing a UB-free program computes or the dg judge compares, so left out of `:args` and the reference's
+    arguments: gcc's Warning class (the dg judge compares error lines only), Optimization class (ci gives `-O0`'s answers),
+    Param class, dumps, reports and debug information, the defaults of x86-64 Linux restated (`-m64`, `-mlong-double-80`,
+    `-mfpmath=sse`, ...), code generation and the link (`-mno-stv`, `-flto`, `-Wno-psabi`, ...), and the preprocessor's output
+    form (`-P`, `-M`, `-fdirectives-only`);
+  - *refused by name*, the file a refusal of class `option` with the option and its kind: gcc's arithmetic past IEEE's
+    (`-ffast-math` and its parts, `-Ofast`, `-fexcess-precision=`); `-frounding-math` and `-fsignaling-nans`, since ci folds
+    what gcc then leaves to run time (an inexact `long double` operation's `FE_INEXACT`, a signaling NaN constant folded
+    quiet: op-fcv-1223's rules); instrumentation (`-finstrument-functions*`, `-fsanitize=`, `-pg`, coverage); which diagnostics
+    are errors (`-Werror*`, `-Wno-error=`, the `-Wno-` of gcc 15's permerrors but implicit int's); a language, dialect, search or
+    character set the read does not read (`-traditional-cpp`, of which only the C23 directives' absence was modelled;
+    `-fgnu89-inline`, `-include`, `-imacros`, `-nostdinc`, `-undef`, `-x`, an input character set other than UTF-8); options handed
+    to another tool (`-Wl,`, `-Xlinker`, ...); the build host's processor (`-march=native`); a standard gcc's C has not
+    (`-std=c++20`); a Separate option without its argument; an option no row names, or not gcc's.
+  The last spelling of one variable wins (D3: `-O2 -O0` is `-O0`, `-mfpmath=387 -mfpmath=sse` is SSE's, `-fwrapv -fno-wrapv`
+  is neither), each spelling of an accumulating one counts (`-D`, `-Werror=`); a Separate option takes its next word (`-isystem
+  DIR`, `-MF FILE`, `--param N=V`). The dg route's preprocess tests refuse as its compile tests do. C++'s route uses the same
+  table with its own column (`:cpp`).
+- **Two false passes until c-options-1223's records**: torture-execute/eeprof-1.c (`-finstrument-functions`: the option was
+  dropped on both sides, gcc's code and ci's both abort, status 134, where the test means exit 0 with its option) and
+  torture-execute/pr39501.c (`-ffast-math`, dropped on both sides). Both become refusals with the allow-list's record rows.
 - **`-funsigned-bitfields` is modelled** (F1, crops-silent-2-1223, modelled rather than refused as built as recommended, not ruled by
   the user; `-fno-signed-bitfields` its other spelling, the last of it and
   `-fsigned-bitfields`/`-fno-unsigned-bitfields` winning): a bit-field of an integer type is unsigned unless its declaration
