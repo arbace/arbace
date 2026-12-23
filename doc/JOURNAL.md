@@ -1414,3 +1414,16 @@ The unit that A4 reads a class file into, and prints back to its bytes, is lower
 - Its new steps in the gate: core-jvm-eval, core-jvm-eval-b2j, core-jvm-eval-jar-calls.
 
 Reviewed twice by a non-author: one HIGH (Class.forName did not initialize) and its MEDIUMs are cured with rows; the cure of the HIGH broke two fixtures of an initializer that throws, found by the judged run and cured. Decisions CRS23-A10-B1 to B8 are built as recommended, not ruled. Seen in the crops beside it, not cured here: repr/jvm writes no StackMapTable where the form leaves it out; b2j and the JVM crop's runner keep the monitors of a frame that ends by an exception, and the runner names a wrong nest host. Owed with the final proofs: the Java forms' essential check at the interpreted level, since interp.ae changed.
+
+## 2026-12-23 02:40 UTC: c-left-rows-1222 lands: C's memory across mappings, and system calls that answer as Linux does
+
+Rows 18, 19, 21 and 23 of the leftovers list and what their review found around them (dc320a3ff, the Mac; doc/c/SPEC.md §12.1). Everything concerns ci and the core's evaluator alike, since both run on go/arbace/crt.
+
+- **An access across two adjacent mappings** reads and writes both (it faulted): loads, stores, 16-byte and long double accesses, a structure's copy and zeroing, and a system call's buffer. One way to write the program's memory knows the pieces and faults at the first byte that is not mapped. About 72 callers in other parts (hs, pyctypes, oicapi, corebound, clib) still take the old way: leftovers row 57.
+- **A fault that a SIGSEGV handler cures** runs the access again, as often as the handler returns.
+- **System calls answer as Linux does**: a buffer that is not mapped gives EFAULT or the short count, a blocked read looks at its buffer when the data comes, readv of a pipe is one read, a read takes no memory by the count asked. getrusage is new and reports the host process's use. Named limit: a read across a seam from a descriptor that can block answers at most 64 KiB.
+- **GNU's ++ and -- on a vector**, _Generic's chosen association as a place, and a narrow unsigned division whose divisor's bits are 0 at the width (SIGFPE where Go panicked; found by the author of CRS23 A9).
+
+Each program ran under gcc 15.2 on this Linux at -O0 and -O2, five rounds; Linux corrected the authors three times (a page must be unmapped after pthread_create; a pipe's one chunk is EFAULT whole; two small writes are one chunk). 104 programs in test/c/run. Reviewed by a non-author four times: one HIGH and eight MEDIUM cured with rows and mutants; none open. Left for crt-prot-1223: O_NONBLOCK, a read at end of file into unmapped memory, page protections (row 53), row 57, a stack over two mappings.
+
+At the head: the 18 programs both sides of the merge touch, interpreted and compiled, all right, and their 18 mutants found. Owed with the final proofs: the C crop's records over its corpora.
