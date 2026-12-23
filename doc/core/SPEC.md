@@ -6780,6 +6780,8 @@ printer's own. Fixtures c2r-names.c (the silent two), c2r-names-words.c, c2r-nam
 c2r-names-labels.c;
 controls `names-suffix` (the old map, in both raisers), `names-upper`, `names-own` (the prefix left out: stray-name), `part-prefix`, `own-label`,
 `own-suffix`, `part-raw` (a raw `$`), `names-extern`, `names-export`.
+A cleanup guard's name `_c2r_g2` beside a C local of it is object-path.c's (mutant names-suffix): rust-front refuses every hosted
+program with a cleanup handler (the drop glue of `c2r_rt::Cleanup`, an unknown global at rsi's lowering), so no fixture of c2r-sample has one.
 
 ### 15.25 What did not build, link or answer (c2r-left-1222)
 
