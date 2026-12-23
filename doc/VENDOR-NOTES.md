@@ -1279,7 +1279,8 @@ step 4 (2026-10-07); the others came with later work, as each says:
       at about 92,000 nested lists (`read-all`, which arbace/repr/scheme.ae, arbace/scheme/check.ae, expand.ae and psyntax.ae
       call, and CR10's attach layer on its branches, `arbace.attach.scheme/read-local` at 20c49b496, not on main); `max-nest` (10,000: the corpora's
       deepest text nests 49 deep), counted in `read-datum`'s state slot 3, refuses past it with the class `:nest-limit`
-      (doc/scheme/SPEC.md §8, an Arbace refusal with no class of Chez's).
+      (doc/scheme/SPEC.md §8, an Arbace refusal with no class of Chez's). 2,000 since leftovers-1222 row 25: stage 0
+      evaluating the reader's source (newer than the seed's) ran out of the evaluator's depth near 3,330.
     - **The controls.** `test/clojure/reader-nest.ae`, in `bin/arbace-go`'s smoke test (go-smoke), on the built
       executable: each shape reads at `MAX_NEST` and is refused by name one level past it, through `read-string` and
       `arbace.edn`, a list 1,000,000 deep refused, the round trip at the bound, the loader's `ReaderException`, the
@@ -1304,7 +1305,7 @@ step 4 (2026-10-07); the others came with later work, as each says:
       |---|---|---|---|
       | `LispReader` (`read`, `read-string`, the loader) | compiled | `MAX_NEST` 100,000, syntax-quote's expansion counted 5 a level (this change) | fatal past about 320,000 before it |
       | `EdnReader` (`arbace.edn`) | compiled | `MAX_NEST` (this change) | fatal past 1 to 3 million before it |
-      | repr/scheme `read-all` (and CR10's `arbace.attach.scheme/read-local` over it, on its branches) | compiled | `max-nest` 10,000 (this change) | fatal past about 92,000 before it |
+      | repr/scheme `read-all` (and CR10's `arbace.attach.scheme/read-local` over it, on its branches) | compiled | `max-nest` 10,000 (this change; 2,000 since leftovers-1222 row 25) | fatal past about 92,000 before it |
       | repr/c's parser (`arbace/repr/c/parse.ae`) | compiled | `*max-nest*` 4,000 (`StackOverflowError`, a `:panic` value) | refused |
       | repr/python (`native/parse-text`, `astjson/read-forms`) | compiled | the tokenizer's 200 brackets, the parser's `MAXSTACK` 6,000 | refused |
       | repr/go (`parse/parse-file`, go/parser) | compiled | go/parser's 100,000 | refused; the converter and printer not probed |

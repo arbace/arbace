@@ -1195,3 +1195,48 @@ mlir-native-1222 (4d4757bd2, the Mac; doc/core/SPEC.md §35.11). MLIR's programs
 Reviewed (F1 to F6, all cured): the temporaries' and the far slots' rows judge values and faults on both instruction sets in the allocator's three modes, each with mutants; the step core-mlir-native (:full, 3 GiB, about 100 s) emits a sample of 528 functions for both and runs the host's.
 
 At the landing, amd64: temporaries 11 judged, far slots 11 judged, the step's sample, the review's own program in three modes (and refused 15 times under its control), gcc 15.2 -O0 and -O2 on both C sources: all as expected. Sixty programs run natively whole at 6645149e8: 59 equal to the evaluator in output and status, as on arm64; the sixtieth prints a time it measured.
+
+## 2026-12-22 21:32 UTC: the user's rulings of 21:28 and 21:29; mixed-ref-cure-1222, spec-text-1222 and the design of CRS23 land
+
+**Ruled by the user** (AskUserQuestion, eight questions, on "ask decidables"):
+
+- **CRS23, assembly and class files on the core: the design approved (D1 to D5 as recommended) and made part of the present goal.** doc/core/CRS23-DESIGN.md (crs23-design-1222, ed8ef48c6) lands here: a lossless machine dialect whose units print the same bytes back, and each instruction's meaning as a table of data that lowers to the flat dialect; RISC-V first, class files beside it; ten slices, 32 to 53 author hours by its estimate. A1 (the dialect, RISC-V) and A4 (class files) have started.
+- Seven light checks of the core join the essential gate (core-kernel, cstruct-sample, cstruct-units-sample, flat-sample, flat-compile-sample, llvm-sample, units-managed): ten full steps had been red for days and nobody had seen it (llvm-red-1222). On its way: gate-left-1222.
+- C's plain scalar operands follow gcc's order: `g + f()` reads g after the call. C leaves the order open; gcc 15.2 is the reference everywhere else in the crop. On its way: c-order-1222.
+- CR11-O29 (a) is an exception to 704-1 (b): under CORE_OCAML_FIBERS=core OCaml's effects run on coroutines in the evaluator, since oi's machine keeps no frames on the heap (SPEC §23.14).
+- The core's passes and the Java bodies made by the core go on by default after the final proofs, each by its own measured run.
+- The choices built as recommended since 19:44 are confirmed (cfacts H5's strict rule, own numbers ranked, refs-rust RR1 to RR6, CR8-H13 to H18, CR8-T1 to T20, rust-dup's SPEC 15.5, the mixed reference's end mark, the C stages' ordering cure, managed-units' F4). The batch of 19:44 named "FL12 to FL16": there are FL12 to FL14 only.
+- /.tmp at the root of the file system, left at 07:59 by a tool run with an empty root (one empty file), is deleted.
+
+**mixed-ref-cure-1222** (0d238f5c3, the Mac). An audit of the plan's finished rows found three pieces on main that no non-author had reviewed; two of the three reviews found what to cure. Nothing in the tree held test/core/bound/cross.ref.* (gcc's and Chez's run of the mixed program) to the sources it was made from: a form inserted in cross.scm left the check green and the reference stale. `bin/core-kernel bound` compares the seven digests now, with a control; the judge accounts for every line of standard output and for standard error exactly, so a fault of the glue is no longer recorded as the reference's own error. On this host with the pinned Chez: the reference made again equals its record, both controls refused, bound 119 judged, 0 failed.
+
+**spec-text-1222** (71c34b6ca, the Mac): the review of spec-fix-1222 found 19 of its 23 places right and four not; those, five smaller ones and 18 of SPEC's 64 "not ruled" lines that a recorded ruling had settled are corrected, each citing it.
+
+## 2026-12-22 21:40 UTC: clj-left-1222 lands: set! of what is not mutable, and a bound that holds
+
+A read-only sweep of the 232 reports of 12-19 to 12-22 (leftovers-1222) listed what reviewers and authors had found and nobody had taken: 50 open rows, 17 of them wrong answers or something lost in silence. They are cut into eight slices by file; this is the first to land (56eb8a35f, the Mac), two rows:
+
+- **The compiler refuses `set!` of a captured local that is not mutable**, a deftype's plain field among them: "Cannot assign to non-mutable", as the JVM's does. Stage 0 stored it (`(deftype Fin [a] ... (set! a 9))` answered 9). Two go-smoke checks; the first needs an executable built from this source, so its proof and its mutant come with the next build. After the re-seed stage 0 refuses cr9.final's own Fin too, and that check has to take the refusal then.
+- **The Scheme reader's nesting bound is 2,000** (10,000 before): evaluated by stage 0 the reader ran out of depth near 3,330 lists, a StackOverflowError in place of :nest-limit. nest-test checks at the real bound now. The deepest text of the corpora nests 49.
+
+## 2026-12-22 21:45 UTC: ci-atomics-1222 lands: C++'s and Rust's lowered atomics are atomics
+
+ci-atomics-1222 (56c2e9b3d, the Mac; doc/llvm/LOWER.md §11, doc/core/BACKEND-PILOT.md §31.1), the user's word of 2026-12-22: "real atomics reach C's builder". The C that C++'s and Rust's crops lower to was read with -D macros that made gcc's __atomic builtins plain operations, so an executable with threads raced: a counter of four threads lost updates. The macros are gone: every builtin reaches C's builder with its memory order and its weak flag, and the lowered runtimes carry atomics where they had none (Rust's std: Mutex, Once, futex, Arc; C++'s exception runtime: its spinlock).
+
+Reviewed; the round after it holds what the first test could not see: each function's atomic nodes with their orders, for C++'s, Rust's and C's own options (test/cpp/selftest/ci-atomics), so that a dropped order fails. __atomic_is_lock_free has a native template on both instruction sets. 16-byte atomics and the generic forms on under-aligned objects are refused, or named as known.
+
+At the landing, amd64: the self-check whole; the same program as a native executable from the three options, status 0 and every value as recorded, is_lock_free at a size known at run time among them; the executable sample's programs, refusals and controls passed (59 rows; the rest, mutants of code this branch does not touch, was not run). Owed at the final head: the records re-keyed (cppi's reader and closure, rsi's lowered and ci runtimes), cppi's rows through the lowered libstdc++, llvm-rust on threads.rs.
+
+## 2026-12-22 23:45 UTC: cpp-left-1222 lands: files found beside the file as opened after a #line, and four more rows of the sweep
+
+**cpp-left-1222** (fd7243604, the Mac; leftovers rows 22, 6, 8, 46 and 47; reviewed by a non-author, the review's HIGH and gaps cured and shown by rows). After a `#line` that renames the file, a quoted `#include`, `__has_include`, `#embed` and `__has_embed` searched the directory of the presumed name; gcc searches the directory of the file as opened, and so does repr/c's preprocessor now (`real-file`; the review found that the first cure had left out #embed). A header whose own `#line` numbers its lines is parsed anew for each entry, so one entry's numbers are none of another's. A C++ node that begins inside a macro which closes an outer parenthesis keeps its own forms when printed. C++'s `va_list` follows ci's struct of after-tag 276. doc/c/SPEC.md §13.3 says which order operands take, and that the user ruled it.
+
+At the landing, amd64: gcc 15.2 on the two new layouts, which its author could not run: line-nested/n5 and line-embed/e6 print what answers.tsv says, status 0. On the Mac: c.judge-test's two tests 19 pass, 0 fail; host-compile-check of arbace.repr.c.pp 0 failed; five mutants of the review killed. caches-test --coverage rc 0. repr/c's pp-check, ci's check lists and repr/cpp's round trip are owed to the final proofs.
+
+## 2026-12-22 23:47 UTC: mc-bound-js-1222 lands: a mixed program's JavaScript side compiled
+
+**mc-bound-js-1222** (3742badeb, the Mac; doc/core/SPEC.md §36.31 to §36.33, decisions CR8-J17 and CR8-J18, built as recommended). In a program of several languages held by one unit, JavaScript's functions can run compiled by arbace.kernel.managedc.js as Scheme's and OCaml's already do: `bin/core-kernel bound-sample compiled` counts, for each side, the functions entered compiled, those not entered and those that fell back. trio enters 124 of 132 of js's, quartet 27 of 27, none falls back; the eight of trio are named, and each is called only by a mode of its own.
+
+Reviewed by a non-author, whose mutants found that only the number was held, not which functions, and that jsi's own machine was never tested: the record holds the set now (`:js-missed`), and two controls run a script that no package compiled. A first cure held the compiled run's lock to "false" where both runs end holding the baton; the author's own proof failed every row and the second commit is right.
+
+On the Mac, arm64: bound-sample compiled, every case held, every control refused (23:40). At the landing, amd64: caches-test --coverage, core-inputs-test and core-kernel-help-test rc 0; bound-sample compiled on amd64 is owed to the final proofs.

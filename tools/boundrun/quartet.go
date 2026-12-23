@@ -163,6 +163,7 @@ func runQuartet(path, mode, facts string, controls bool) int {
 		// what the core run left to a reference machine: trio's, and Python's code objects, instructions and frames left to pyi's
 		// loop (corepy.Left)
 		ac := q.ag.AOTCountsOf()
+		jsMachine(ac.Static, ac.Dynamic)
 		fb := 0
 		if core {
 			fb = scm.Compiles - compiles0 + ac.Static + ac.Dynamic + int(corepy.Left())
