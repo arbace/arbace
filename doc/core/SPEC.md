@@ -27109,6 +27109,7 @@ A word is added with its flat operation in `expressions` or `statements` of `arb
 | CRS23-A5-B12 | a place entered in a function's middle is a function of its own, its code a second time | one body with several entries | a function of the core has one entry; nothing is assumed there (§44.6) |
 | CRS23-A5-B13 | the reservation is two words of the state, no `mach.reserve` | the operation the design foresaw | one thread's reservation needs no operation; a program of several is refused until it has one |
 | CRS23-A5-B15 | a switch's cases are the function's named places, by comparisons one after another | read the table by the instructions before the jump; `scf.switch` | nothing is guessed of a compiler's pattern; the comparisons may become a `scf.switch` when speed asks |
+| CRS23-A5-B16 | a store into the file's read-only segments traps, `mprotect` or not | the evaluator's own page rights; nothing | the evaluator keeps no rights; a program that writes its code would go on with the old one |
 | CRS23-A5-B14 | floats' exceptions and other rounding modes refused in the lowering, the table saying them | drop the flags | a program that reads them would go on with wrong ones |
 
 ### 44.6 Down to the flat dialect
@@ -27121,8 +27122,8 @@ which `arbace.kernel.c` raises). It knows no instruction set.
 - **The cells** are slots of the function's frame, a `u128` 16 bytes of it. A value from before the instruction that is needed after its cell is
   set is kept apart first (§44.1's rule).
 - **Between functions they are in the state**, one static: before a call the caller stores the cells the callee may read, and
-  after it takes back those it may have written. Both are least fixed points over the whole program; through a register, over every
-  function that may be there. No ABI is taken for granted. A flag is no function's: after a call and at an entry it has no value, and an
+  after it takes back those it may have written. Both are least fixed points over the whole program, a callee worked out before its callers;
+  through a register, over every function that may be there. No ABI is taken for granted. A flag is no function's: after a call and at an entry it has no value, and an
   instruction that reads it there is refused (`undefined`).
 - **A write that nothing reads is not made**, a flag's or a register's, unless its expression loads or may fault.
 - **A number a block's earlier instructions made is known** (`auipc` and `addi`, then `jalr`): the call is then a direct one. Not after a call, and
@@ -27138,8 +27139,13 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   places of its own function that something names: a symbol, the assembler's own among them, `asm/entered`'s, one of the added addresses.
   Each is a successor, so what it reads is wanted at the jump. The table itself is not read: whatever it holds, differences or
   addresses, the value is compared where it is used, and one that is no such place traps. A linked file without its local symbols has no such
-  names; its switches trap.
-- **A return** traps when the address is not the one the call left.
+  names; its switches trap. Such a place is not a function besides, or each case would have a copy of all that the cases share: a call or
+  another function's jump to it traps. In text that no function's symbol covers, a place may as well be a function's start, so this holds there only for
+  places without a name of their own, and only when the program calls nothing through a register.
+- **The code does not change.** The caller of `program` says which addresses the program may not write (`:kept`: the judge, every segment the
+  file maps without writing, the code's and `.rodata`'s); a store there traps by name. So does one after an `mprotect` that lets it: the machine would run
+  the new instruction, and what was lowered is the old one. `fence.i` is refused already.
+- **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
 - **Atomic accesses** are flat's, 8 bytes at most; 16 are refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
   thread, lost at a store-conditional and at a system call.
 - **Floats** are §45's words on bits: `num.float`, C's `sqrt`, comparisons, conversions; `rint` by an addition of 2 to the 52nd. Rounding is the default
@@ -27153,7 +27159,8 @@ which `arbace.kernel.c` raises). It knows no instruction set.
 ### 44.7 The judge
 
 `bin/core-kernel asm-flat-sample` (`arbace.kernel.asm.run check`; the gate's `core-asm-flat-sample`, `:full`), `asm-flat` for every program. Arbace's assembler
-and linker build each program; the unit is lowered, its sections put at their addresses, CR3's evaluator runs it. System calls are the
+and linker build each program; the unit is lowered, its segments mapped by whole pages as the kernel maps them (the file's header is there too), CR3's evaluator runs it on a
+stack of 8 MiB with `argc` 1, the name `program`, no environment and an empty auxiliary vector. System calls are the
 judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others trap by name.
 
 `test/core/kernel/mach-flat-riscv64.edn` says what each must give:
@@ -27162,16 +27169,19 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
   rv64i's (`mach-riscv64-state.txt`), a difference named by function and register.
 - **`mach-riscv64-float.s`**: 440 results of float operations in the default mode, bit for bit rv64i's (`mach-riscv64-float.txt`).
 - **rv64i's 44 programs**: 19 end as their header says; 4 end by the same trap with the core's one status; 3 use a system call that is not handed
-  on (`clone`, `openat`, `futex`); 1 holds an instruction as data; 1 stores into `.rodata`, which this Linux allows; 16 are refused: 13 for the
+  on (`clone`, `openat`, `futex`); 1 holds an instruction as data; 1 stores into `.rodata`, a trap here by its name; 16 are refused: 13 for the
   floats' exceptions or modes, 3 for D4.
-- five programs of its own: a call through memory, two switches (a table of differences, one of addresses), a function that returns
-  elsewhere, which must trap, a section whose last instruction goes on into bytes that are no code, which must too, and a call that is its
-  section's last instruction, whose callee reads the return address.
+- eleven programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
+  held to a length, `:lines`), a call that is its section's last instruction, whose callee reads the return address, and `mach-riscv64-edges`, thirteen checks
+  one after another that no other program makes; and six that must trap by name: a function that returns elsewhere, a section whose last instruction goes on into
+  bytes that are no code, a call to a place that is no function's, a store-conditional at an odd address, a store into the text, and one after `mprotect`.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
 successors swapped, a
 switch's case unknown, values read after the instruction, a reservation always held, a register not handed to a call through a register, a middle
-entered with the numbers from before it, numbers kept past a call, a conversion without its rounding, a box unread.
+entered with the numbers from before it, numbers kept past a call, a conversion without its rounding, a box unread; a
+tail call that forgets what its caller wants, a reservation of any size, an integer rounded twice, the other link register unwritten, a system call's result
+unwritten, a case copied, a jump to no function that comes back, an unaligned store-conditional, a store into the text.
 
 **The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
 by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20

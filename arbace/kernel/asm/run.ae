@@ -31,6 +31,7 @@
                        :state (vec (for [i (range 1 32)] (str "x" i))))})
 
 (def ^:private page 4096)
+(defn- bytes-of ^bytes [f] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str f)))))
 (defn- eff [n] (list 'x (list 'ei n)))
 (defn- ld [a] (list 'ld "u64" a))
 (defn- st [a n] (eff (list 'st "u64" a n)))
@@ -47,29 +48,37 @@
         i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
     (.getLong b (int i))))
 
+(defn- segments
+  "What the kernel maps of an ELF executable's BYTES, each PT_LOAD by whole pages: [{:from :to ADDRESSES :data [0-255] :write BOOLEAN}]; what follows the
+  file's part is the file's own bytes to the page's end, or zeros when the segment is longer in memory."
+  [^bytes bytes]
+  (let [b (.order (java.nio.ByteBuffer/wrap bytes) java.nio.ByteOrder/LITTLE_ENDIAN)
+        down (fn [x] (* page (quot (long x) page))) up (fn [x] (down (+ (long x) (dec (long page)))))]
+    (vec (for [i (range (.getShort b 56)) :let [h (int (+ (.getLong b 32) (* 56 (long i))))] :when (= 1 (.getInt b h))
+               :let [offset (.getLong b (+ h 8)) at (.getLong b (+ h 16)) size (.getLong b (+ h 32)) room (.getLong b (+ h 40)) end (+ offset size)
+                     end (if (> room size) end (min (alength bytes) (long (up end))))]]
+           {:from (down at) :to (up (+ at room)) :write (not= 0 (bit-and 2 (.getInt b (+ h 4))))
+            :data (when (pos? size) (mapv #(bit-and 0xff (long %)) (java.util.Arrays/copyOfRange bytes (int (down offset)) (int end))))}))))
+
 (defn commands
-  "The ELF executable O (arbace.asm.elf/read-object's) of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
+  "The ELF executable BYTES of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
   meaning table's form; EDIT a change of the machine unit."
-  [crop o table & [edit]]
-  (let [isa (asm/isa-of crop) {:keys [number args result stack calls]} (machines crop)
+  [crop bytes table & [edit]]
+  (let [o (elf/read-object bytes) loaded (segments bytes) isa (asm/isa-of crop) {:keys [number args result stack calls]} (machines crop)
         t (m/table table)
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
-        p (flat/program isa t u [entry] :places (places-of o) :hooks (hook crop))
+        p (flat/program isa t u [entry] :places (places-of o) :hooks (hook crop) :kept (for [{:keys [from to write]} loaded :when (not write)] [from to]))
         n (long (:next-fn p)) main n sys (inc n) mmap (+ 2 n)
         cell (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))
-        loaded (filter #(and (pos? (bit-and 2 (long (:flags %)))) (pos? (long (:size %)))) (:sections o))
-        statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(pos? (count (:data %))) loaded))
-        ;; the pages the sections stand on, in runs
-        pages-of (fn [ss] (sort (distinct (mapcat (fn [s] (range (quot (long (:addr s)) page) (inc (quot (+ (long (:addr s)) (long (:size s)) -1) page)))) ss))))
-        pages (pages-of loaded)
-        runs (reduce (fn [rs q] (if (= q (some-> (peek rs) second inc)) (conj (pop rs) [(first (peek rs)) q]) (conj rs [q q]))) [] pages)
-        stack-size 1048576]
+        statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(seq (:data %)) loaded))
+        ;; the kernel's own limit; argc 1, a name, no environment and an empty auxiliary vector stand 4096 bytes below its top
+        stack-size 8388608 top (- stack-size 4096) name-at (+ top 64)]
     (assoc p :commands
            ;; ci takes a static and a function by its number, declared before its use and in order
            (vec (sort-by (fn [[h n]] (case h (static data) [0 n] fn [1 n] [2 0])) (concat
                  (:commands p)
-                 (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (map #(bit-and 0xff (long %)) (:data s))))]) statics)
+                 (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
                   (list 'code (get (:fn p) "ecall") 2 0 0 0 0 []
@@ -83,12 +92,15 @@
                                          (st (cell result) (apply call sys '(il 1) (map #(ld (cell %)) args)))]))))
                   (list 'code main 1 0 0 0 0 []
                         (list 'do (vec (concat
-                                        (for [[a b] runs]
-                                          (eff (call sys '(i 9) (list 'i (* page (long a))) (list 'i (* page (inc (- (long b) (long a))))) '(i 3) '(i 50) '(i -1) '(i 0))))
-                                        (for [[i s] statics] (eff (list 'copy (list 'i (:addr s)) (list 'g i) (count (:data s)))))
-                                        ;; argc, argv, envp and the auxiliary vector all 0
+                                        (for [{:keys [from to]} loaded]
+                                          (eff (call sys '(i 9) (list 'i from) (list 'i (- (long to) (long from))) '(i 3) '(i 50) '(i -1) '(i 0))))
+                                        (for [[i s] statics] (eff (list 'copy (list 'i (:from s)) (list 'g i) (count (:data s)))))
                                         [(eff (list 'is 0 (call sys '(i 9) '(i 0) (list 'i stack-size) '(i 3) '(i 34) '(i -1) '(i 0))))
-                                         (st (cell stack) (list 'adds '(il 0) (list 'i (- stack-size 4096)) 1))
+                                         (st (list 'adds '(il 0) (list 'i top) 1) '(i 1))
+                                         (st (list 'adds '(il 0) (list 'i (+ top 8)) 1) (list 'adds '(il 0) (list 'i name-at) 1))
+                                         ;; "program"
+                                         (st (list 'adds '(il 0) (list 'i name-at) 1) '(i 0x6d6172676f7270))
+                                         (st (cell stack) (list 'adds '(il 0) (list 'i top) 1))
                                          (list 'x (list 'ecall (list 'fnref (get (:fn p) entry)) []))
                                          (eff '(trap "the program's entry came back"))]))))
                   (list 'entry main)]))))))
@@ -97,7 +109,7 @@
   "FILE's unit's text and the table's records in it, [TEXT RECORDS], or {:refused CLASS :why MESSAGE}."
   [crop table ^String file & [edit]]
   (try
-    (let [nm (.getName (java.io.File. file)) {:keys [commands records]} (commands crop (elf/read-file file) table edit)]
+    (let [nm (.getName (java.io.File. file)) {:keys [commands records]} (commands crop (bytes-of file) table edit)]
       [(k/print-unit (c/raise commands (str nm ".nodes") {:crop :c :nodes nm})) records])
     (catch arbace.lang.ExceptionInfo e (if-let [c (:asm/class (ex-data e))] {:refused (name c) :why (.getMessage e)} (throw e)))))
 
@@ -105,7 +117,6 @@
 ;; the judge
 
 (defn- text ^String [f] (slurp (str f)))
-(defn- bytes-of ^bytes [f] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str f)))))
 (defn- words "A file's bytes as numbers of 64 bits, the lowest byte first." [f]
   (let [l (.asLongBuffer (.order (java.nio.ByteBuffer/wrap (bytes-of f)) java.nio.ByteOrder/LITTLE_ENDIAN))]
     (vec (repeatedly (.remaining l) #(.get l)))))
@@ -153,7 +164,7 @@
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS] ...], PROBLEM nil when it is as
   recorded. Where this processor is the instruction set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
-  (let [{:keys [crop state values sample programs controls]} (read-string (text data)) isa (asm/isa-of crop)
+  (let [{:keys [crop state values sample programs controls] most :lines} (read-string (text data)) isa (asm/isa-of crop)
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
         base (fn [p] (last (str/split p #"/")))
         [state-file functions] state
@@ -165,7 +176,9 @@
                            [n {:exit (parse-long e) :stdout (String. (byte-array (map unchecked-byte (asm/unhex o))) "ISO-8859-1")}]))
         judged (fn [n table edit judge]
                  (let [out (str work "/" n) r (lowered crop table out edit) r (if (map? r) r [(run-unit exe (first r) out) (second r)])]
-                   [(judge r out) (when (vector? r) (second r))]))
+                   [(or (when-let [m (get most (symbol n))] (when (vector? r) (let [k (count (str/split-lines (text (str out ".core"))))] (when (> k (long m)) (str k " lines of text, more than " m)))))
+                        (judge r out))
+                    (when (vector? r) (second r))]))
         written (fn [r out f] (cond (map? r) (:why r)
                                     (not= 0 (:status (first r))) (str "ended with " (:status (first r)) ", " (:fault (first r)))
                                     :else (f (words (str out ".out")))))
