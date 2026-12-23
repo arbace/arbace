@@ -909,7 +909,8 @@ locals and compound literals (test/c/run/init-override.c, init-range-once.c):
 - **A value given whole that is no braced list goes whole when a later designator writes a part of it**, the rest of its subobject zero:
   `{.q = g (), .q.x = 5}` calls no g and gives q.y 0; an object's value and a compound literal's alike. (`find_init_member` gives
   `push_init_level` an earlier value only when it is a CONSTRUCTOR; a string's characters are made one, so `{.s = "hello", .s[1] = 'u'}`
-  is "hullo".) By C's text q.y would be g's; the alternative, keeping the value and its call, is Q826-D2 (a)'s for a braced list, and gcc's
+  is "hullo"; so is a compound literal in a static object's initializer, whose other members stay: `static struct h c = {.q =
+  (struct q){1, 2}, .q.x = 5}` gives q.y 2, an automatic one 0.) By C's text q.y would be g's; the alternative, keeping the value and its call, is Q826-D2 (a)'s for a braced list, and gcc's
   there alone.
 - **A range's value is one value**, evaluated at the first element that still takes it and copied (`c_save_expr`); evaluated not at all
   when none does. A braced list that is not constant is saved whole too, so a part of an element written later overrides the
@@ -1120,7 +1121,12 @@ thirteen shapes, data/885/round2, gcc's answer ci's on each; clang refuses the s
   "duplicate label 'L'" at the second, and so is a nested function's definition of a label a `__label__` around it declares
   (c-decl.cc's define_label); a label one `__label__` declares twice is "duplicate label declaration 'L'" (declare_label); a
   declared label some goto uses, the function's own or a nested function's, and the function never defines is "label 'L' used
-  but not defined" at the declaration (pop_scope).
+  but not defined" at the declaration (pop_scope). Since c-left-3-1223 the scope is the block for the run too (before, one name in
+  two blocks was "duplicate label"): two blocks, a block inside another, the function's own label beside, a statement
+  expression's, a nested function's goto to one. The checker gives each `__label__` whose name another block's or the
+  function's own label has a name of its own, `L__N`, in the forms it checks and builds (`scope-labels`, before anything reads
+  a label); a goto outside the block to a name only a block declares is "label 'L' used but not defined", every message in the
+  source's spelling, and the reader's forms and the print are untouched. test/c/run/local-labels.c.
 - **`setjmp`/`longjmp`** are library functions (7.13) with the usual restrictions on where `setjmp`
   may be called; their forms are calls. ci implements them as natives (the survey's §6.5).
 - **A longjmp resumes at its setjmp's statement** (the node program's `sj`, entered again by its code), never at the
@@ -1895,6 +1901,14 @@ spellings, keywords in every mode: `__asm__ __volatile__ __inline__ goto ("templ
 `asm`, `__asm` and `__volatile` are `:full`'s. A file-scope asm statement is the same form. An asm label on a declaration
 (`int x asm("name")`) stays the declared name's `:c/asm-label`.
 
+**The label is the symbol** (c-left-3-1223; before, ci ignored it and a call died "undefined function"). In ci's link a function or
+an object with external linkage goes by its symbol: its asm label's when a declaration of the unit gives one (the first that does,
+for the uses before it too, as gcc -O0's), else its name. So two C names of one symbol are one thing, in one unit or two; a library's
+function is reached by its symbol under any name, and linked for it; a C name that is another's symbol is not that one; an `alias`
+attribute and a file-scope asm name symbols; a program's own function of a library's name under another symbol leaves the library's in
+place. A label reaches the unit's own `static` function or object as well. Not modelled: a register variable's label is its register's
+(the asm forms'), and a label with a backslash in it is ignored. test/c/run/asm-label.c, test/c/judge/asm-label-units/.
+
 ## 8. Constants and literals
 
 C's constants (6.4.4) and string literals (6.4.5) are Clojure literals with the same value; a constant
@@ -2083,9 +2097,12 @@ of a call) is a form there:
   `visibility`; the others (`once`, `GCC diagnostic`, `GCC optimize`) are the layer's only.
 - The `_Pragma` operator (after-tag 227): one written in the main file, which the preprocessor executed, is placed by the offset
   of its `(` as a `#pragma` line is, between items or a body's statements, its text the destringized pragma's tokens with single
-  spaces; the print writes it back as `_Pragma ("TEXT")`, `\` and `"` escaped again. One the forms hold no place for (a macro's
-  expansion, whose tokens stand at the invocation; one inside a declaration or an expression) leaves no form, as before, but a
-  `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
+  spaces; the print writes it back as `_Pragma ("TEXT")`, `\` and `"` escaped again. One a macro's expansion made is placed at the
+  invocation the same way when no token of the tree came of it (c-left-3-1223: `#define P _Pragma("...")`, `P`; before, it left no
+  form); a line's several are executed, and stand, in their order (`_Pragma("pack(push, 1)") _Pragma("pack(2)")`, which cc's
+  preprocessor ran backwards). One among the arguments of an invocation that gave tokens is that invocation's text's alone (it was
+  printed twice). One the forms hold no place for (its macro gives a declaration's or a statement's tokens too, all of which stand
+  at the invocation; one inside a declaration or an expression) leaves no form, as before, but a `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
   `_Pragma` is its unit's, by the token stream (CS299 (a)), as its `#pragma` lines. test/c/judge/pragma-operator/.
 - A statement-level `c/pragma` (a main-file `#pragma` inside a body, placed by its offset) changes the checker's state from there
   on, as gcc's pragmas, which are tokens, do (CS290 (a)): `#pragma pack` inside a function lays out the records after it. In ci's
@@ -2601,7 +2618,13 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 
 Floating-point: `FLT_EVAL_METHOD` 0 (each operation rounds to its type), round to nearest, IEEE 754
 arithmetic (Annex F) for `float`, `double` and `long double` (which is `double`, §12.5).
-The floating environment (`fesetround`, exception flags) is CS34's.
+The floating environment (`fesetround`, exception flags) is CS34's: round to nearest only (CS34 (a)). `fesetround` of another mode,
+and `fesetenv` of an environment with another rounding, answer -1 and change nothing, as C has a mode that cannot be set
+(7.6.4.2; c-left-3-1223: they answered 0, `fegetround` gave the new mode, and `float`, `double`, `rint`, `nearbyint` and `lrint`
+went on to nearest). `feupdateenv` is musl's, which does not look at `fesetenv`'s answer and gives 0. The software formats have all
+four modes in crt; a unit's own fixture turns them by musl's internal `__fesetround`, no program's name. A native executable's
+two units have the four modes, and its `fesetround` answers 0 for each (arbace.kernel.native.exe). test/c/run/fesetround-refused.c;
+gcc.dg/bitint-31.c, which does not read the answer and asks `_BitInt`'s conversions in each mode, is class `fenv`'s.
 
 ### 12.3 Layout
 
@@ -2936,8 +2959,8 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 
 | construct | why out |
 |---|---|
-| ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function (since cr4b-last-1222 a hidden first argument, and a function's address one an activation: doc/core/SPEC.md §14.15), the enclosing locals in frame memory, a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
-| ~~`__real__`, `__imag__` (`real`, `imag`)~~ | in since 2026-11-17 (h-c-run, doc/C23-SURVEY.md, "As built: h-c-run"): a complex operand's part, an lvalue of a complex object's |
+| ~~GNU nested functions (`c/defn` in a block)~~ | in since 2026-11-17 (CS321 (a), the user; doc/C23-SURVEY.md, "As built: GNU nested functions"): a command of their own, a static chain through a global per nested function (since cr4b-last-1222 a hidden first argument, and a function's address one an activation: doc/core/SPEC.md §14.15), the enclosing locals in frame memory, two blocks' functions of one name each their own (c-left-3-1223: the last one's ran for both), a non-local goto as a longjmp to a jmp_buf set at the enclosing function's entry |
+| ~~`__real__`, `__imag__` (`real`, `imag`)~~ | in since 2026-11-17 (h-c-run, doc/C23-SURVEY.md, "As built: h-c-run"): a complex operand's part, an lvalue of a complex object's; `__real__` of a real object is that object, a place too (c-left-3-1223; test/c/run/real-of-real.c) |
 | a function of another calling convention (`ms_abi`, `preserve_none`) | ci calls by the target's one convention; refused wherever the attribute stands since queue 873 (§5.6, "Calling conventions") |
 | inline assembly (`c/asm` in a function, extended `asm`) with a template | the target's instructions; musl's are natives in `crt`. An empty template is in (h-c-run, 2026-11-17): its operands parsed from the text, a tied output given its input's value converted, the operands' side effects evaluated where lower-asm builds them (an asm with no output's inputs too, in order, since queue 885, §7.8), an output's side effect outside lower-asm's grammar refused once K2 merges (the user's ruling of 2026-12-21, "inputs as gcc, outputs refused", §7.8: on this line alone the review's s2 is a barrier whose output's call is never made, item 321), and what every operand names counted by C's link (queue 884, §7.8). A file-scope basic `asm` is in (queue 522c, the user's decision of 2026-11-22): its templates assembled by repr/asm and arbace.asm's amd64 assembler, each `.text` label a function of machine code (`(mcode ...)`), run on x86i over ci's memory by the System V ABI (go/arbace/cix86; tools/cirun's and cf2g's programs, not the executable's embedded ci); not yet relocations or data sections. `__builtin_apply_args` and `__builtin_apply` are in too, over ci's arguments in gcc's x86-64 block layout (no machine runs them) |
 | ~~GNU vector types (`vector_size`, `__builtin_shufflevector`, `__builtin_convertvector`)~~ | in since 2026-11-17 (CS320 (a), the user; doc/C23-SURVEY.md, "As built: GNU vector types"): lanes in memory, element-wise operators, comparisons, subscripts, broadcast, the shuffles, `convertvector`, SSE2's `cmp*pd` and `movmskp[ds]`; the `_mm_*` functions of Arbace's headers still declared only |

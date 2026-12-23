@@ -1076,10 +1076,9 @@ steps in order and gives its `scf.yield`'s register; a statement inside one has 
 ### 12.4 Numerics (CRS9 (b))
 
 Every operation has one defined result or traps, and here it is ci's (CS10 (a)): integers wrap to their `:ty` (ci's `Norm`),
-shift counts are masked, an integer division by zero or MIN / -1 raises SIGFPE (an unsigned division's divisor zero at its
-width: a `u8` divisor of 256 is 0, rv-crs23-a9's find; a signed division reads its operands as they are, so a unit's constant
-outside its `:ty`, as the kernel's folds-unit's at `i8`, is the unit's own fault, its answer ci's, the evaluator's and the
-fold's alike; C never divides below `int`, gcc 15.2's answers agreeing), a float is rounded to float after each operation when
+shift counts are masked, an integer division by zero or MIN / -1 raises SIGFPE (a division reads its operands' bits at its
+width, sign-extended when signed: a `u8` or `i8` divisor of 256 is 0, rv-crs23-a9's find and c-left-3-1223's; on ci, the evaluator,
+the fold and the native templates alike; C never divides below `int`; test/core/kernel/udiv/ and sdiv/), a float is rounded to float after each operation when
 `:f32` says so, conversions are cvttsd2si's, the wide types (`__int128`, `_BitInt`, x87's extended, `_Float128`, the decimal
 types) are crt's. The flat dialect carries no licence to assume (no `nsw`, `nuw`, `inbounds`): C's node program holds none, so
 the checked mode CRS9 (b) describes has nothing to check yet. It comes with the first dialect that carries one (LLVM IR's, CR5):

@@ -9,6 +9,8 @@ struct bf { unsigned a : 3, b : 5; int c; };
 union u { int i; struct p s; long l; };
 union anon { struct { int b, c; }; long l; };
 struct hu { int h; union { int i; struct p s; }; int t; };
+typedef union anon anon2[2];
+typedef struct { int h; union { struct { int b, c; }; struct p s; long l; }; int t, pad; } hu2[2];
 struct deep { struct n a[2]; int z; };
 struct cs { char s[6]; int n; };
 
@@ -64,6 +66,17 @@ static int run(void) {
   T(struct n, E(.q = (struct p)E(f(8), 9), .q.x = 5), 0, 0, 5, 0, 0);
   T(union u, E(.s = g(1), .s.x = 2), 0, 2, 0);
   T(struct deep, E(.a = {gn(1), gn(5)}, .a[1].q = {f(9)}), B(1) | B(9), 1, 2, 3, 4, 0, 9, 0, 0, 0);
+  /* a union reached through a range's path: each element's zeroed when its member changes */
+  T(anon2, E([0 ... 1].l = -1, [0 ... 1].b = 1), 0, 1, 0, 1, 0);
+  T(hu2, E([0 ... 1].l = -1, [0 ... 1].s.y = 1), 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0);
+  /* a static object: a compound literal's members stay, a constexpr object's value goes whole */
+  {
+    static struct n st = {.q = (struct p){1, 2}, .q.x = 5}, sr[2] = {[0 ... 1] = {1, (struct p){1, 2}, 3}, [1].t = 5};
+    static constexpr struct p cq = {1, 2};
+    static struct n sc = {.q = cq, .q.x = 5};
+    line = __LINE__;
+    if (!same(&st, (int[]){0, 5, 2, 0}, 4) || !same(sr, (int[]){1, 1, 2, 3, 1, 1, 2, 5}, 8) || !same(&sc, (int[]){0, 5, 0, 0}, 4)) return line;
+  }
   /* a string's characters, and a member after them */
   line = __LINE__;
   struct cs a = {.s = "hello", .s[1] = 'u', .n = 3}, b = {.s = {f(1), f(2)}, .s = "yo"};

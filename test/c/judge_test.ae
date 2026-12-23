@@ -2671,10 +2671,12 @@
 
 ;; after-tag 227: the main file's `_Pragma` operator is its #pragma (C23 6.10.11), a form where it stands (§9.2's
 ;; `^:c/operator (c/pragma TEXT)`), printed as the operator; silent1-pack.c is data/870/silent1.c's pack lines byte for byte (gcc
-;; 15.2: silent1.c 0, so sizeof 5); a `pack` one with no place in the forms (a macro's expansion) is refused by name
+;; 15.2: silent1.c 0, so sizeof 5); one a macro's expansion made is a form at the invocation when no token of the tree came of it
+;; (c-left-3-1223), in the order gcc executes a line's (push, then pack (2)); a `pack` one with no place in the forms (its macro
+;; gives a declaration's tokens too) is refused by name; one inside an invocation's text is not printed twice
 (deftest pragma-operator
   (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
-  (programs-run "pragma-operator" 3 ["-std=gnu23"])
+  (programs-run "pragma-operator" 4 ["-std=gnu23"])
   (let [h (host/load-host "c/target")
         fc (host/file-config ["-std=gnu23"] "gnu23")
         w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-pragma-operator")
@@ -2685,9 +2687,35 @@
     (is (every? #(:c/operator (meta %)) ps) "the operator's form")
     (is (str/includes? (rc/print-c (:file-form r) (:forms r)) "_Pragma (\"pack (1)\")\nstruct P {") "printed as the operator")
     (put-files w {"macro.c" "#define PK(x) _Pragma (#x)\nPK (pack (1))\nstruct P { char c; int i; };\nint main (void) { return sizeof (struct P) != 5; }\n"
-                  "message.c" "#define M(x) _Pragma (#x)\nM (message (\"m\"))\nint main (void) { return 0; }\n"})
-    (is (= :pragma-operator (:refused (rd w "macro.c"))) "a macro's pack: refused by name")
-    (is (= '[c/define c/defn] (map first (:forms (rd w "message.c")))) "a macro's other pragma: dropped, as before")))
+                  "message.c" "#define M(x) _Pragma (#x)\nM (message (\"m\"))\nint main (void) { return 0; }\n"
+                  "wrap.c" "#define W(x) _Pragma (\"pack (1)\") x _Pragma (\"pack ()\")\nW (struct P { char c; int i; };)\nint main (void) { return sizeof (struct P) != 5; }\n"
+                  "arg.c" "#define ID(x) x\nID (int a; _Pragma (\"message (\\\"m\\\")\") int b;)\nint main (void) { return 0; }\n"})
+    (is (= '[c/define c/pragma c/struct c/defn] (map first (:forms (rd w "macro.c")))) "a macro's pack: at the invocation")
+    (let [m (rd w "message.c")]
+      (is (= '[c/define c/pragma c/defn] (map first (:forms m))) "a macro's other pragma, too")
+      (is (str/includes? (rc/print-c (:file-form m) (:forms m)) "_Pragma (\"message (\\\"m\\\")\")\n") "printed as the operator"))
+    (is (= :pragma-operator (:refused (rd w "wrap.c"))) "a macro's pack around a declaration of its own: refused by name")
+    (is (= '[c/define c/var c/var c/defn] (map first (:forms (rd w "arg.c")))) "one inside an invocation's text: that text's alone")))
+
+;; c-left-3-1223: an asm label is the symbol two units meet by (gcc 15.2: a.c and b.c linked, 0); and GNU's `__label__` is its
+;; block's: a goto outside it to its name is gcc's "used but not defined", the source's spelling in each message
+(deftest asm-label-units
+  (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+  (let [h (host/load-host "c/target")
+        w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-asm-label-units")
+        r (run/nodes (vec (for [f ["a.c" "b.c"]] (run/read-unit h ["-std=gnu23"] "." (str "test/c/judge/asm-label-units/" f)))))]
+    (is (= :ok (:status r)) (:message r))
+    (put-files w {"units.nodes" (:text r)})
+    (is (= 0 (sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/units.nodes"))))))
+
+(deftest local-label-errors
+  (let [h (host/load-host "c/target")
+        errs (fn [src] (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-local-label-errors")]
+                         (put-files w {"l.c" src})
+                         (str (:message (run/read-unit h ["-std=gnu23"] "." (str w "/l.c"))))))]
+    (is (str/includes? (errs "int f(void) { { __label__ x; goto x; x:; } { __label__ x; goto x; x:; } goto x; }\n") "label 'x' used but not defined"))
+    (is (str/includes? (errs "int f(void) { { __label__ x; goto x; x:; } { __label__ x; x:; x:; } return 0; }\n") "duplicate label 'x'"))
+    (is (str/includes? (errs "int f(void) { { __label__ x; goto x; x:; } { __label__ x; goto x; } return 0; }\n") "label 'x' used but not defined"))))
 
 ;; after-tag 264: a static struct's storage holds the flexible array member its initializer sets, however it is written
 (deftest flexible-member-initializers
