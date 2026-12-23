@@ -25710,6 +25710,45 @@ The first is program 9001 of `scheme.sps` and, for the resume, `test/core/kernel
 **Decisions, not ruled.** MD-1: Scheme's operands may have effects, the roads held to si's order (recommended: roads that share a stated order should be held to it; the other way is to bind every operand first). MD-2: Haskell's libraries stay on hsi's interpreter on the evaluator's road (recommended: 213
 modules lowered for each run otherwise; the record runs have them). MD-3: `check` without its mutants is what a gate step would run (recommended: a build a mutant is minutes).
 
+**The second part** (managed-diff-2-1223). The first part's constructs were held against each language's SPEC and definition, what ordinary programs use of the rest was listed, and each entry became a text with holes that the generator's expressions, blocks and names fill
+(`more.py`; `more_L.py`, 87 texts, most with choices). `managed-diff --more` and `reduce.py --more` make these programs; a seed without it makes what it made.
+
+| language | drawn now, not in the first part |
+|---|---|
+| Scheme | string ports, with a continuation re-entered between two writes; `make-vector`'s and `vector-fill!`'s one object; exactness and the numbers at the fixnums' edges and past them; named lets within named lets, `do`, a `break` and a `next` by `call/cc` through winds; hashtables; `let-syntax` and `letrec-syntax` with nested ellipses and names that only hygiene keeps apart; `raise-continuable`, a `guard` with no clause that matches, conditions; bytevectors; records with parents and mutable fields; coroutines by `call/cc`; quasiquote; the list library; `letrec*` and inner defines |
+| OCaml | handlers with a state and with a return, shallow ones, a scheduler over a `Queue` with effects through `Fun.protect`; mutable fields captured, aliased, in a loop's closures; local exceptions with several arguments or a record through `Fun.protect`, `exception` cases with guards; `compare` and `=` over variants, tuples, floats, NaN, strings, functions; `Map.Make`, `Set.Make` over three orders, first-class modules made from one another, GADTs; `Hashtbl`, `Buffer`; classes with inheritance and late binding; arrays of arrays, of closures, slices, sorts; a cyclic list, a nested type's recursion, optional arguments, `let*` |
+| Python | `send`, `throw`, `close`, `yield from`; coroutines driven by hand, `async for`, `async with`; metaclasses, `__prepare__`, `__init_subclass__`, `__set_name__`; descriptors with and without a set; slices with steps, their assignment and deletion; shifts and masks of big and negative integers; `except*`, causes and contexts; the method order and `super`; the order of evaluation; dictionaries; formats; `match`; `global`, `nonlocal`, a class body's scope |
+| JavaScript | generators' `return` and `throw` through `finally`, `yield*`; the order of microtasks over promises, `await`, `then`, `Promise.all` and async iterators; destructuring with defaults that have effects; accessors on classes, private names, `super`; Proxy and Reflect; labelled `continue` and `break` through `finally`; Map, Set, sorts; RegExp, JSON, strings; the conversions' order; `var`, parameter scopes, `arguments`, `new.target`, dead zones |
+| Haskell | irrefutable and lazy patterns, `let` groups that tie a knot; infinite lists, `iterate`, `scanl`, `cycle`, primes by a sieve; classes with defaults and superclasses, polymorphic instances; monoids and `foldMap`; records with updates, strict fields, a field its constructor lacks; a state monad, `Either`, `Maybe`, lists, `IORef`; traversals; sharing and bottoms in fields never read; `Integer`, `divMod`, `quotRem`, enumerations; pattern guards, `read` and `show` |
+
+Not drawn: what the definition leaves open (when an abandoned generator is closed: CPython's counts close it at once, pyi's collector later; the text closes its own), input and output but standard output, time, threads, Scheme's `eval`, Python's `asyncio`, JavaScript's typed arrays and `Intl`, OCaml's domains, Haskell's `STM` and type families.
+
+**The hosts' record.** The reference of a run is a road, so a fault that the crop's interpreter shares with the core, a front end's (OCaml's typer feeds oi, the evaluator and the compiled program alike), cannot show in it.
+`test/core/diff/managed/host/L.PART.out` is what Chez 10.3.0, ocamlc 5.5.0, CPython 3.14.10, Chromium 159's V8 and GHC 9.14.1 print, made once by `managed-diff record` at the hosts' pins (the oracle tier's work, 3 minutes in all): the programs 1-200, 100 of `--more`, and
+`--literals`, 120 to 180 literals a language at the edges of its lexer and its number types (`literals.py`), a refused one caught where the language can (`eval`, `read`). OCaml cannot catch it: `ocaml.refused` holds 34 literals with ocamlc's message, and the typer must refuse each with that message.
+`managed-diff host` holds the interpreter to the record and runs no host: `gen.py` runs on pyi compiled and must give the texts whose SHA-256 `programs.sha256` records, else the check fails. `record --check` makes the record again and compares.
+Scheme leaves the order of operands open and the roads are held to si's, so Chez gets each program with its operands bound left to right (`order_scheme.py`).
+
+What it found, all in front ends, on every road alike:
+
+| fault | effect | cure |
+|---|---|---|
+| si's reader: any closer ended any list, vector or bytevector | `[1 2)` read as `(1 2)`, in programs and by `read` | Chez's refusal and message (`go/arbace/scm/read.ae`); its reader test |
+| `arbace.repr.scheme.read`, the same | `repr-scheme read` took the text | the same rule; closers-test |
+| OCaml's typer, integer literals past the edges | `4611686018427387905` was `-4611686018427387903`, `0x8000000000000000` was 0; the minimum of int64 crashed | bound-diff's a4d353c510, taken here |
+| OCaml's typer, a literal with a suffix no type has | `0x` was 0, `1.5l` was 1.5 | ocamlc's refusal, "Unknown modifier" |
+| Haskell's front end, a module its reader refuses | an empty module, stage ok; the program ended with "no binding of main::Main/main" | the stage is read, with GHC's message (`arbace.repr.haskell.front`) |
+
+Held to the record with those cures: Scheme 322, OCaml 316, Python 318, JavaScript 320 programs, all equal, and OCaml's 34 refusals; Haskell 315, all equal (read as GHC2021, GHC's default; the front end's own is Haskell2010); a module that GHC refuses is refused. `OCAML_TYPER_MUTANT=hex-signed` fails the literals; a changed line of the record is found in every part.
+On the three roads against each other, after §32.60's judge refused to count a program no road ran: `--more` 1-200 in each language, Scheme 201-550, OCaml 1-60 and 61-500, Python 1-280 and 391-500, no difference, no refusal, no part left to an interpreter.
+The second files alone find the compilers' mutants of OCaml (`try-tail`), Python (`skip-handler`) and JavaScript (`skip-finally`); not Scheme's `reuse-frame`, whose closures of several turns only the first file has.
+
+The committed set's second files (`L2.EXT`, `L2.out`: 3 to 8 programs that between them have every text) run in the same `check`.
+
+**The gate's steps**: `core-managed-diff` (Scheme, OCaml, Python, JavaScript) and `core-managed-diff-haskell`, `core-managed-diff-host` and `core-managed-diff-host-haskell` (the record), all in the chain `core-managed-compile` (§37); `core-managed-diff-record` in the oracle tier, without V8, which no host of the gate's table names (`managed-diff record --check js` by hand).
+
+**Decisions, not ruled.** MD-4: Haskell's steps are `:full` and heavy, no step of the table having `:nightly` with a chain. MD-5: the record is the hosts' output as text and the hash of the programs, which `gen.py` on pyi makes again (recommended; the programs' text too would be 7.7 MB more). MD-6: Chez is held under si's order of operands, each bound left to right.
+
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
 CR9-2 (a) sends the core back to c2j's output: core to Java forms by a new emitter, j2g unchanged, core to Go the horizon. The
@@ -29186,6 +29225,11 @@ replaces them. None of these steps was run for this section: only `bin/gate --pl
 | core-managed-compile-python | `managed-compile python sample`, `essential` | :full | not established | up to 1.8 GiB seen (mc-python-1222) | 3 |
 | core-managed-compile-haskell | `managed-compile haskell sample` | :full | ESTIMATED: minutes, 6 programs against the judge's 20 min for 50 at load 26-32 (§32.32) | ESTIMATED under 3 GiB: the library's build 1.3 GB (§32.32), the runs at GOMEMLIMIT 2 GiB | 3 |
 | core-managed-compile-haskell-judge | `managed-compile haskell judge`, 50 programs | :full heavy | MEASURED: 20 min at load 26-32 on amd64 (§32.32) | as the sample | 3 |
+| core-managed-diff | `managed-diff check scheme ocaml python js` (§32.60) | :full | MEASURED: 1193 s with everything to build; built, about 165 s of work | 5.34 GiB; built 2.07 | 6 |
+| core-managed-diff-host | `managed-diff host scheme ocaml python js` | :full | MEASURED: 196 s at load 45 | 2.61 GiB | 4 |
+| core-managed-diff-haskell | `managed-diff check haskell` | :full heavy | MEASURED: 232 s; 305 s at load 80 | 2.34 GiB | 4 |
+| core-managed-diff-host-haskell | `managed-diff host haskell` | :full heavy | MEASURED: 1684 s at load 50 to 90 | 2.66 GiB | 4 |
+| core-managed-diff-record | `managed-diff record --check scheme ocaml python haskell` | :oracle | MEASURED: 166 s at load 80 | 0.99 GiB | 2 |
 | core-wasm-flat | `wasm-flat`, `wasm-flat --controls` | :full | MEASURED: about 2.5 min, controls about 4 min (wasm-flat-1222); controls 12:32:05-12:44:55 UTC (review-wasm-flat2-1222); about 14 min loaded (wasm-flat2-1222) | GOMEMLIMIT 4 GiB | 4 |
 | core-mlir-flat | `mlir-flat attrs`, `sample`, `census` | :full | MEASURED: census about 4 min, sample about 7 min, over 30 min loaded (mlir-core-1222, before mlir-core2-1222 made it 57 runs and 20 controls: not measured since); attrs not measured | under 4 GiB (mlir-core2-1222) | 4 |
 | core-kernel-llvm-native | `llvm-native` | :full heavy | MEASURED: 565 s (cr12-llvm-1222); 20 min at load 25-30 (cr12-merge-1222) | under 12 GiB (cr12-llvm-1222) | 12 |
