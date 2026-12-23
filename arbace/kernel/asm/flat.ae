@@ -131,7 +131,7 @@
   "The instructions with their statements, made when asked for: (fn [ADDRESS] {:ss STATEMENTS :end TRANSFER :next N :insn ...}). LOCAL: {FUNCTION [ADDRESS ...]}, the
   places in a function (an instruction's :in) that a register may hold; a jump through one in it has them as its :local. HOOKS: records
   whose statement is the harness's, INSN -> {:host NAME :reads [CELL ...] :writes [CELL ...] :also {CELL next | undef}}, :also what it does to
-  other cells: the address after it, or no defined value; :takes [CELL NUMBERS], that it may take the writing of memory away when the cell holds one of
+  other cells: the address after it, or no defined value; :takes [CELL NUMBERS], that it may change what memory permits (mprotect) when the cell holds one of
   them, or what is not known. MODE {CELL NUMBER}: the cells of how floats round that nothing sets, with their
   defaults. A cell that the instructions before in the
   block set to a number is that number (an address made in two steps, and so a jump through a register that is a direct one), but at
@@ -395,20 +395,17 @@
 (defn- mem "The frame's memory at a PLACE, and BYTES past it." [[off] bytes] (list 'fp (+ (long off) (long bytes))))
 
 (declare node)
-(def ^:private guard-room "How many ranges a program may have taken the writing of." 1024)
 (def ^:private kept-why "a store into what the program may not write, its code among it")
 (defn- kept?
-  "The node that says whether a store of BYTES at the address A touches one of the program's :kept ranges, or, in a program that may take the writing of its
-  own memory away, one of those it has; nil when it is known not to."
+  "The node that says whether a store of BYTES at the address A touches one of the program's :kept ranges; nil when it is known not to. What a
+  program's own mmap and mprotect permit is crt's to keep (§44.6), not this."
   [a bytes]
   (let [more (dec (long bytes))
         rs (when-not (= *mutant* :store-anywhere)
              (for [[lo hi] (:kept *g*) :when (or (not (integer? a)) (and (< (long a) (long hi)) (> (+ (long a) more) (dec (long lo)))))] [lo hi]))]
-    (when (or (seq rs) (:guards *g*))
+    (when (seq rs)
       (reduce #(list 'bin "or" "u64" %1 %2)
-              (concat
-               (when (:guards *g*) [(list 'call (list 'fnref (get (:fn *g*) :touches)) [(list 'ai (first (node a))) (list 'ai (list 'i bytes)) (list 'ai (state :guards))])])
-               (for [[lo hi] rs] (list 'cmp "lt" "u64" (list 'bin "sub" "u64" (first (node a)) (list 'i (- (long lo) more))) (list 'i (+ (- (long hi) (long lo)) more)))))))))
+              (for [[lo hi] rs] (list 'cmp "lt" "u64" (list 'bin "sub" "u64" (first (node a)) (list 'i (- (long lo) more))) (list 'i (+ (- (long hi) (long lo)) more))))))))
 (defn- type-bytes [t] (quot (long (first (m/types t))) 8))
 (defn- raw [e] (first (node e)))
 (defn- as "The expression E as a value of the type T; of 128 bits it is one already, since `m/instance` lets no other width stand there." [t e]
@@ -872,42 +869,10 @@
 (defn- fma-function [n f] (made-function n '[a b c] (lets (fma-steps f))))
 (defn- soft-function [n word] (let [[params steps] (soft-steps word)] (made-function n params (lets steps))))
 
-;; ---------------------------------------------------------------------------------------------------------------
-;; memory whose writing a program has taken away: at T how many ranges, and from T + 16 each one's low and high address
-
-(def ^:private low '(add u64 t (add u64 16 (mul u64 i 16))))
-(def ^:private high '(add u64 t (add u64 24 (mul u64 i 16))))
-(defn- touches-ss "Whether one of the N bytes at P is in a range." []
-  (list '[p n t]
-        '(let c (ld u64 t)) '(let i 0) '(let r 0)
-        (list 'while '(lt u64 i c)
-              (list 'when (list 'and 'u64 (list 'lt 'u64 'p (list 'ld 'u64 high)) (list 'gt 'u64 (if (= *mutant* :begins-below) 'p '(add u64 p n)) (list 'ld 'u64 low))) '(let r 1))
-              '(let i (add u64 i 1)))))
-(defn- guards-ss "The memory from P to Q, which is cut out of every range, and is one itself when W is 0 and it is not empty." []
-  (list '[p q w t]
-        '(let c (ld u64 t)) '(let i 0) '(let r 0)
-        (list 'while '(lt u64 i c)
-              (list 'let 'a (list 'ld 'u64 low)) (list 'let 'b (list 'ld 'u64 high)) '(let d 1)
-              (list 'when '(and u64 (lt u64 a q) (gt u64 b p))
-                    ;; what is above is one more, at the end
-                    (list 'when (if (= *mutant* :upper-forgotten) 0 '(and u64 (lt u64 a p) (gt u64 b q)))
-                          '(st u64 (add u64 t (add u64 16 (mul u64 c 16))) q) '(st u64 (add u64 t (add u64 24 (mul u64 c 16))) b) '(let c (add u64 c 1)))
-                    (list 'when '(lt u64 a p) (list 'st 'u64 high 'p))
-                    (list 'when '(and u64 (ge u64 a p) (gt u64 b q)) (list 'st 'u64 low (if (= *mutant* :above-forgotten) 'b 'q)))
-                    ;; all of it: the last one is put there
-                    (list 'when '(and u64 (ge u64 a p) (le u64 b q))
-                          '(let c (sub u64 c 1)) '(let d 0)
-                          (list 'st 'u64 low '(ld u64 (add u64 t (add u64 16 (mul u64 c 16))))) (list 'st 'u64 high '(ld u64 (add u64 t (add u64 24 (mul u64 c 16)))))))
-              (list 'trap (list 'gt 'u64 'c (dec (long guard-room))) "more ranges of memory without writing than are kept")
-              '(let i (add u64 i d)))
-        (list 'when (if (= *mutant* :empty-kept) '(eq u64 w 0) '(and u64 (eq u64 w 0) (lt u64 p q))) '(st u64 (add u64 t (add u64 16 (mul u64 c 16))) p) '(st u64 (add u64 t (add u64 24 (mul u64 c 16))) q) '(let c (add u64 c 1)))
-        (list 'trap (list 'gt 'u64 'c (dec (long guard-room))) "more ranges of memory without writing than are kept")
-        '(st u64 t c)))
-
 (defn program
   "A machine unit's program from ROOTS, the addresses it is entered at, in ci's commands: {:commands [...] :fn {ADDRESS|HOST NUMBER} :offset {CELL
-  BYTES} :next-fn N ...}, :fn's :guards, where the program may take the writing of its memory away, the function (P Q WRITTEN TABLE) that is told of it,
-  TABLE the state's :guards. T the meaning table; HOOKS, `decoded`'s; PLACES, addresses that a register may hold though no symbol says so; CODE, `code-of`'s of U when it is there;
+  BYTES} :next-fn N ...}, :protects when the program may change what its memory permits (mprotect, the hooks' :takes; §44.6), whose memory crt keeps.
+  T the meaning table; HOOKS, `decoded`'s; PLACES, addresses that a register may hold though no symbol says so; CODE, `code-of`'s of U when it is there;
   KEPT, [LOW HIGH) ranges of addresses that a store traps in: the code itself, which this program cannot see changed, and what else is not to be written; FIRST-FN and STATE, the first number of its functions and its state's
   static. A function's caller puts the cells it reads and :ra, the address to return to, in the state."
   [isa t u roots & {:keys [hooks first-fn state places code kept] :or {first-fn 1 state 0}}]
@@ -937,8 +902,8 @@
       (binding [*kept* (case *mutant* :exceptions-local #{} :exceptions-always (set (:sticky (:float t))) reads-of)]
         (let [es (vec (sort (keys (:bodies fs))))
               sums (summaries insn fs)
-              guards (and (some :takes (for [[_ b] (:bodies fs) a b] (insn a))) (not= *mutant* :writing-stays))
-              offset (zipmap (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv :resv-size :guards])
+              protects (boolean (some :takes (for [[_ b] (:bodies fs) a b] (insn a))))
+              offset (zipmap (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv :resv-size :end])
                              (reductions + 0 (map #(if (and (symbol? %) (wide-cell? %)) 16 8) (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv :resv-size]))))
               hosts (sort (set (map :host (vals hooks))))
               at (+ (long first-fn) (count es) (count hosts))
@@ -951,24 +916,22 @@
               after (if (:indirect fs) (inc at) at)
               own-end (+ after (count own))
               number (merge (zipmap (concat es hosts) (iterate inc first-fn)) {:at at} (zipmap own (iterate inc after)) (zipmap (map #(vector :fma %) fmas) (iterate inc own-end))
-                            (zipmap (concat softs (when guards [:touches :guards])) (iterate inc (+ own-end (count fmas)))))]
-          (binding [*g* {:state state :offset offset :fn number :kept kept :guards guards}]
+                            (zipmap softs (iterate inc (+ own-end (count fmas)))))]
+          (binding [*g* {:state state :offset offset :fn number :kept kept}]
             (let [us (undefined-summaries insn fs flows sums)
                   codes (vec (for [e es :let [fl (flows e)]] (do (undefined-at insn fs fl sums us e #{} true) (function t insn fs sums fl e))))]
-              {:commands (vec (concat [(list 'static state (+ (long (offset :guards)) (if guards (* 16 (inc (long guard-room))) 0)) 16 0)]
+              {:commands (vec (concat [(list 'static state (offset :end) 16 0)]
                                       (for [e es] (list 'fn (number e) (or (names e) (str "at_" (hex e)))))
                                       (when (:indirect fs) [(list 'fn at "mach$at")])
                                       (for [n own] (list 'fn (number n) n))
                                       (for [f fmas] (list 'fn (number [:fma f]) (str "mach$fma" (subs (name f) 1))))
                                       (for [[kind f :as w] softs] (list 'fn (number w) (str "mach$" (name kind) (subs (name f) 1))))
-                                      (when guards [(list 'fn (number :touches) "mach$touches") (list 'fn (number :guards) "mach$guards")])
                                       (for [f fmas] (fma-function (number [:fma f]) f))
                                       (for [w softs] (soft-function (number w) w))
-                                      (when guards (for [[k [params & ss]] [[:touches (touches-ss)] [:guards (guards-ss)]]] (made-function (number k) params ss)))
                                       codes
                                       (when (:indirect fs)
                                         [(list 'code at 1 0 0 0 0 ['(pi 0)]
                                                (list 'do (conj (vec (for [e es :when ((:candidates fs) e)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))]))))
                                                                (if (= *mutant* :any-returns) '(ret) (trap "a jump to an address that is no function's")))))])))
-               :fn number :offset offset :next-fn (+ own-end (count fmas) (count softs) (if guards 2 0)) :entries es :sums sums
+               :fn number :offset offset :next-fn (+ own-end (count fmas) (count softs)) :protects protects :entries es :sums sums
                :records (into (sorted-set) (for [[_ b] (:bodies fs) a b :let [i (:insn (insn a))] :when i] i))})))))))

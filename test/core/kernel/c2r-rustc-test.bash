@@ -68,6 +68,7 @@ refuse() {
 case $rs in
   */control-unsafe-bare/*) [ "${STUB_CONTROLS:-}" = accept ] || refuse "${STUB_CONTROLS:-E0133}" ;;
   */control-handler-const/*) grep -q 'as \*const _' "$rs" || { echo "error: the stub: no fault in the text"; exit 1; }; refuse E0308 ;;
+  */control-volatile-infer/*) ! grep -q 'read_volatile::<' "$rs" || { echo "error: the stub: no fault in the text"; exit 1; }; refuse E0308 ;;
 esac
 a=$(sed -n -E "s#^//stub (any|$mode) ##p" "$rs" | head -1); [ -z "$a" ] || refuse "$a"
 case $args in *" --crate-type lib "*) echo object > "$exe"; exit 0 ;; esac
@@ -100,6 +101,7 @@ want not-judged "$d/out.txt" '^   not judged case/p11: '
 want by-code "$d/out.txt" '^   refused E0308: 3 builds$'
 want plant-E0133 "$d/out.txt" '^   ok   control unsafe-bare: .*refused E0133 '
 want plant-E0308 "$d/out.txt" '^   ok   control handler-const: .*refused E0308 '
+want plant-infer "$d/out.txt" '^   ok   control volatile-infer: .*refused E0308 '
 want plant-code "$d/code.txt" '^   FAIL control unsafe-bare: .*refused E0308 .*, not E0133$'
 want plant-accepted "$d/accept.txt" '^   FAIL control unsafe-bare: rustc accepts '
 want summary "$d/out.txt" '^core\.kernel c2r-rustc: rustc 1\.99\.1: 11 programs, debug and -O: 9 builds equal to ci, 2 but for printed addresses, refused 5, not linked or differing 6; TUs alone 0, refused 1; '
