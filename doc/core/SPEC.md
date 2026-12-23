@@ -1132,7 +1132,8 @@ the oracle: the evaluator is judged equal to ci per program (12.7, 12.9), and th
 A statement region is ci's statement list (`ci.NewSeq`) of its steps: the effects between two statements one expression
 statement, every statement operation ci's own statement (`ci.Label`, `ci.Jump`, `ci.IGoto`, `ci.Return`, `ci.NewIf`,
 `ci.NewLoop`, `ci.NewSwitch`, `ci.SjStmt`, `ci.SjBody`). A `cf.br` returns its label's code; ci's lists, branches, loops and
-switches find the label among their statements by `Has` and run from it by `Enter`, at any depth (a jump into a scope, a branch
+switches find the label among their statements by their label set and run from it by `Enter`, at any depth (a list's set has the index of the
+first statement with the label, a lookup in place of a walk from the list's start: ci-label-index-1223; a jump into a scope, a branch
 or a loop; a switch entering its body at its case's label). So the evaluator keeps ci's protocol, not plain structured
 evaluation. A value region (`scf.and`, `scf.or`, `scf.elvis`, `scf.if` with a result, `scf.seq`, `scf.stmt-expr`) runs its
 steps in order and gives its `scf.yield`'s register. A jump a statement inside one takes (a return, break, continue or goto out of
@@ -30444,8 +30445,23 @@ llvm-native's census, llvm-rust) and N9 (haskell, scheme).
 - **passes-diff** (§34.14) was read, not changed: each text of LIST and each route has its row or a fault by name, and a run of
   no text fails. No row of N holds it.
 
-Open, main's (on this helper): python-run's --only (bin/lib/core/python-run, about line 253) and ocaml-run's
-(bin/lib/core/ocaml-run, about line 72), the Python and OCaml crops' work. amd64's meaning (arbace.kernel.asm.amd64-judge, its
+**The rest** (judges-named-2-1223, built as recommended, not ruled by the user). python-run's and ocaml-run's --only; jsi check's,
+jsi bun check's and jsi page --samples' (a name of none ran nothing and the rest passed); llvmi record-ref's, hsi record-ref's,
+lib-stg's, repr-clojure check's (a line of no corpus), goi's net/http --list, cppi lower-corpus' and codegen-gen's --only-list,
+jvmi's and java-check's --list, pyi check's --corpus and --only, si srfi's N, wai go's --list: each fails a name it has none of,
+by name. ci check's and cppi check's lists are read by `named_copy` (their plans compared whole lines, so `ID  # a note` named
+nothing while the whole-check passed it). si's --only, wai check's, wai go's and repr-wasm wast's refuse a list that names nothing
+(si's ran the whole corpus). Rows: N12; none holds repr-wasm wast's.
+After its review: `named_copy` keeps a line whole (only its note and end blanks go), since a name may hold a space
+(`cxgo/main with args.c`); `pyi check --only` judges each listed method, not its module alone; `si ecraven --only` of a list
+of none or of no file is refused, and with `--judge` wipes nothing; `repr-clojure check --roundtrip` fails on a listed path
+its corpus lacks. The same rule for the `bin/repr-*` selections (`named_held`: each listed line a name the run holds, a `#`
+inside a name the name's): repr-asm's object-verdict (amd64's --only was not judged at all; it is now, as a partial run) and
+lld-check, repr-cpp's roundtrip-corpus, repr-mlir's attrs and diag check, repr-haskell's roundtrip --only-list, repr-python's
+and repr-ocaml's --only-list for a corpus not in the run; an empty value of each, and of repr-llvm check --only, is refused.
+Not looked at: repr-haskell lib-check --only, repr-mlir's eval, synth, runner and bytecode, repr-ocaml native-check --list.
+
+Open: amd64's meaning (arbace.kernel.asm.amd64-judge, its
 lines 482 and 817) goes with main's own cure of that file, mach-read-1223 (653c344093).
 
 Every row of N that plants a fault fails at 6475429402 (before this branch) and passes at the branch's tip; the rows that pass
@@ -32535,7 +32551,7 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
     `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's; `MREMAP_FIXED` and `MREMAP_DONTUNMAP`, which Linux does and crt refuses with EINVAL, trap by name,
     `mach-riscv64-remapfixed`, `mach-amd64-remapfixed` and `mach-arm64-remapfixed`, control `:remap-fixed`). `readv`'s buffers are each held off what
     the program may not write, as `read`'s one is, in every instruction set that passes it on (`mach-riscv64-readvtext`; control `:calls-anywhere`). amd64 passes on the same calls, and arm64 since mach-real-clang-1223 (`mach-arm64-files`: clang's -Os `example` opened its file). arm64's open flags are not x86-64's, which crt takes: O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE (musl's open adds it to every call) sit on other bits, so the machine's `:flags` pairs move `openat`'s flags and `fcntl`'s `F_SETFL` to crt's bits and `F_GETFL`'s result back; the row holds O_DIRECTORY on a file to ENOTDIR, `F_GETFL` to O_LARGEFILE, and `F_SETFL` of arm64's O_DIRECT to what `F_GETFL` gives back, and runs `clock_gettime` of CLOCK_REALTIME, its seconds above 10^9 and below 2^32, and a growing `mremap`; controls `:flags-as-is` (neither way), `:getfl-unmoved` and `:setfl-unmoved` (one way each), `:clock-unwritten` (`clock_gettime` answered with no write: its words are all ones, set before the call).
-- **What stopped the next programs**: `longjmp`, which Lua's errors and coroutines need (§44.14).
+- **What stopped the next programs**: `longjmp`, which Lua's errors and coroutines need (§44.14, where amd64's Lua now runs).
 - **Floats**, which zlib has none of: `test/core/real/floats.c` (69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
   thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
   and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
@@ -32616,6 +32632,13 @@ caller. Built as recommended, not ruled (the table at the end).
 - **Controls**: the shape not seen, the mark's cells not taken back, the entry's stack pointer unasked, the caller's taken for one's own (riscv64, arm64), a gone frame unasked, the landings left out of
   what is known, the rest of a call's signals run on, the handlers' stack kept by a flag; what the landing alone reads taken for dead at the call (riscv64), what the function that leaves gives for dead at
   its exit (amd64), and every cell taken back (riscv64: amd64's `longjmp` ends in a jump through a register, which is handed every cell, so the state has no old one there).
+- **A whole program: Lua 5.4.4 for amd64** (static, -O2, with musl; 389,960 bytes, sha256 8da181b0562de7c1...), lowered at 7d12b5ddd1 (longjmp and mach-read-1223's first part; before the
+  rule for a handlers' stack, which it does not use): 435,632,866 bytes, 4,597,019 lines, 875 functions, in 3,647 s and 14,786 s of processor on a loaded host, 6.37 GiB at most (at its limit of 6 GiB for about half
+  the time). **All 17 cases of `test/core/real/lua.cases` equal this processor's run** (stdout, stderr, the status, the files left), `errors`, `coroutines` and `uncaught` through `longjmp`. Sixteen take 4 to 9 s,
+  most of it reading the unit; `closures` took 626 s (the processor 28 ms) and went past the first run's 300 s, so it was run again alone. The text without the mark was not made, so what the mark adds to Lua is not known.
+- **Why `closures` was slow**: the time grows with the work, about 1 ms a Lua call. Two causes were found. ci's lists were walked from their start at every jump, and `luaV_execute` is one list of thousands of statements
+  (cured by ci-label-index-1223: `fib(25)` 135 s, and `fib(18)` less the start-up about half of what it was). And §46.9's check for bytes with no value is a call at each memory access that needs it, 5,033 of them in that function's text:
+  it stays, and how much of the rest it takes was not measured.
 - **Not covered, a trap by name**: C++'s unwinding, stacks switched by hand, and a jump to an address that no call of a function that saves precedes.
 
 | decision | built, not ruled | instead | why |
@@ -34079,12 +34102,13 @@ entry that no longer occurs fails the check as well. `gaps` prints the present c
 | `operand KIND` | an operand of a step whose value the judge does not know |
 | `kind KIND` | a kind without a case |
 
-Now (amd64 104 templates of the 916 the enumeration gives, arm64 75 of 944; the points, forms and operands beside them):
+Now (amd64 105 templates, arm64 93 of the 968 the enumeration gives; the points, forms and operands beside them):
 
 | why | amd64 | arm64 |
 |---|---|---|
 | a condition the site's own table does not have, the enumeration giving a set instruction every one: each it has is judged | 48 templates | - |
-| the enumeration pairs a load's site with a store's names and the reverse; the pairs the emitter writes are judged | - | 30 templates |
+| the same pairs in access-window! (ldr, ldrb, ldrh 2 each, quote 6, str, strb, strh 3 each); the others are the lines of a place known when compiled, a frame's or a static's (BACKEND-PILOT.md §5.1): no case has one, native-known.c's runs do | - | 37 templates |
+| the enumeration pairs a load's site with a store's names and the reverse; the pairs the emitter writes are judged | - | 9 templates |
 | a control's, --no-poll's, --wide-nocarry's, --agg-byref's, --x87-any-mode's, --x87-tiny-before's and --x87-nan-first's: never written without its switch | 28 templates | - |
 | x87's to an integer by .Uint64: every conversion of an x87 value goes by ci/X87Fix (queue 814) | - | 15 templates |
 | a float or a wide value yielded out of a region (a conditional's): no case has one | 8 templates | 6 templates |
@@ -34098,10 +34122,12 @@ Now (amd64 104 templates of the 916 the enumeration gives, arm64 75 of 944; the 
 | a control's, --agg-byref's and --ldcvt-unsup-value's: never written without its switch | - | 2 templates |
 | a double narrowed inside a body of no kind | 1 template | 1 template |
 | a thread-local's address; a store's site paired with a load's name by the enumeration | - | 2 templates |
+| a comparison that raises for a quiet NaN (< <= > >=, an executable's) with the instruction's own zero: a body's literal 0 alone goes there, and the one body that has it beside a float is ftest's !=, which is fcmp; a program's 0.0 goes in a register, and fcmpe of two registers is judged at both places | - | 2 templates |
 | a branch back on a zero: the one branch back is a loop's end, taken on a true condition | - | 1 template |
 | a condition no caller gives a branch there: a comparison's are all judged | - | 1 template |
 | a copy's size that is no constant: the kinds' is one | 1 template | - |
 | a thread-local's address | 1 template | - |
+| a load or store at a place known when compiled, a frame's or a static's (BACKEND-PILOT.md §5.1): no case has one, native-known.c's runs do | 1 template | - |
 | one site never written: a sum's halves paired the other way round | - | 1 template |
 | C's softfp in an executable: the core compiles its C itself, and no run goes into it | 61 forms | 124 forms |
 | a bit-field past its unit, which the emitter leaves to the evaluator | 66 forms | 66 forms |

@@ -23,6 +23,37 @@ named_list() { sed 's/#.*//' "$1" | awk 'NF { print $1 }'; }
 # FILENAME, not NR == FNR: an empty first file leaves NR == FNR true over the second's lines
 named_rows() { awk -F'\t' 'FILENAME == ARGV[1] { w[$0] = 1; next } ($1 in w)' <(named_list "$1") "$2"; }
 
+#   named_lines FILE
+#       FILE's lines without their notes (a `#` at a line's start or after a blank: a `#` inside a name, mlir's `path#section`, is
+#       the name's) and end blanks, blank lines dropped.
+named_lines() { sed -E 's/(^|[[:space:]]+)#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//; /^$/d' "$1"; }
+
+#   named_held WHO LIST HAVE
+#       Every line of LIST (named_lines) is a line of HAVE, what the run holds: each one HAVE lacks a `FAIL WHO NAME` line and
+#       status 1, and so is a LIST that is no file or names nothing.
+named_held() {
+  local who=$1 names miss
+  [ -e "$2" ] && [ ! -d "$2" ] || { echo "   FAIL $who: no such list $2" >&2; return 1; }
+  names=$(named_lines "$2")
+  [ -n "$names" ] || { echo "   FAIL $who: a list that names nothing judges nothing" >&2; return 1; }
+  miss=$(awk 'FILENAME == ARGV[1] { h[$0] = 1; next } !($0 in h) && !seen[$0]++' "$3" <(printf '%s\n' "$names"))
+  [ -n "$miss" ] || return 0
+  printf '%s\n' "$miss" | while IFS= read -r m; do echo "   FAIL $who $m: the run holds none of that name" >&2; done
+  return 1
+}
+
+#   named_copy FILE OUT
+#       FILE's lines written to OUT (a file of the run's work directory) without their notes and end blanks, blank lines dropped,
+#       and OUT printed: for a driver whose filter compares whole lines, a name with a space among them (test/c/essential-check.txt's
+#       `cxgo/main with args.c`, which named_list's first word would cut). Status 1, said on stderr, when FILE is no file or names
+#       nothing.
+named_copy() {
+  [ -f "$1" ] || { echo "   FAIL $1: no such list" >&2; return 1; }
+  named_lines "$1" > "$2" || return 1
+  [ -s "$2" ] || { echo "   FAIL $1: a list that names nothing judges nothing" >&2; return 1; }
+  printf '%s\n' "$2"
+}
+
 named_unjudged() {
   local who=$1 named=$2 judged=$3 why=${4:-named, and the run judged nothing of that name} names miss
   names=$(named_list "$named")
