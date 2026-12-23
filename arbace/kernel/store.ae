@@ -177,12 +177,13 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the code and the switches
 
-(def ^:private env-prefixes "The prefixes of the environment variables the tools read." ["ARBACE_" "CGO_" "C2R_" "CI_" "CORE_" "FLAT" "GO" "REPR_"])
+(def ^:private env-prefixes "The prefixes of the environment variables the tools read." ["ARBACE_" "CGO_" "C2R_" "CI_" "CORE_" "DIRECT_" "FLAT" "GO" "REPR_"])
 
 (def quiet-env
   "The variables of those prefixes that choose no stage's output: where things are kept, how many run, what is said."
   #{"ARBACE_UNIT_STORE" "ARBACE_UNIT_STORE_CHECK" "ARBACE_UNIT_STORE_WHY" "ARBACE_NATIVE_STORE" "ARBACE_NATIVE_STORE_CHECK"
     "ARBACE_CODE_STAMP" "ARBACE_HOST_EXE" "ARBACE_KERNEL_JOBS" "ARBACE_PATH" "ARBACE_ROOT" "ARBACE_HEAVY_CMD" "CGO_DEBUG" "C2R_DEBUG"
+    "ARBACE_HEAVY_HELD" "ARBACE_HEAVY_SLOT" "ARBACE_HEAVY_LOCK" "CI_RUNTIME"
     "CORE_KERNEL_THREADS" "CORE_KERNEL_JOBS" "CORE_KERNEL_WORK" "GOMEMLIMIT" "GOGC" "GOMAXPROCS" "GOCACHE" "GOTMPDIR" "GOTRACEBACK"})
 
 (defn- env-lines []
@@ -220,6 +221,17 @@
                            (for [n nss :when (not (there? (ns-path n)))] (str "embedded " n "\t"))
                            (for [[p b] (:sources r)] (str "source " p "\t" (if b (sha-bytes b) "none")))))})))
 
+(defn key-lines
+  "What every key kept from one run to the next begins with, a store's and a library's (arbace.kernel.llvm.rtlib) alike: {:code LINES (code-lines',
+  and the files data) :switches LINES (the environment's, the dynamic vars of nss but the set known) :moved F}, or a string: why the code is not to be told."
+  [nss known data]
+  (let [code (code-lines)]
+    (if (string? code)
+      code
+      {:code (into (:lines code) (for [d data] (str "data " d "\t" (sha-bytes (Files/readAllBytes (.toPath (io/file d)))))))
+       :switches (vec (concat (env-lines) (flag-lines nss (or known #{}))))
+       :moved (:moved code)})))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the store
 
@@ -242,13 +254,12 @@
   [stage {:keys [nss known data cut] :as opts}]
   (when-let [dir (if (contains? opts :dir) (:dir opts) (env-dir))]
     (let [no (fn [& why] (binding [*out* *err*] (println (str "units' store (" stage "): not used: " (apply str why)))) nil)
-          code (code-lines) stale (stale-known nss known)]
+          code (key-lines nss known data) stale (stale-known nss known)]
       (cond
         (string? code) (no code)
         stale (no "the stage names as its parts' own what is no dynamic var of its namespaces: " (str/join " " stale))
         :else
-        (let [clines (into (:lines code) (for [d data] (str "data " d "\t" (sha-bytes (Files/readAllBytes (.toPath (io/file d)))))))
-              slines (vec (concat (env-lines) (flag-lines nss (or known #{}))))
+        (let [clines (:code code) slines (:switches code)
               t (str/join "\n" (concat [(str "stage " stage)] (when-not (= cut "code") clines) (when-not (= cut "switches") slines)))
               salt (sha t)
               f (io/file dir stage "code" salt)

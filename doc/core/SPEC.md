@@ -2282,8 +2282,9 @@ arbace.cpp.lower lowers it for ci (llvmi's `*ci*`), its node program the same co
   ci: gp_offset 48 and fp_offset 176 (every register used, so clang's inline va_arg code takes the overflow path),
   overflow_arg_area ci's own va_list (`vastart` at offset 8: the frame's first variadic slot) and reg_save_area none;
   `llvm.va_copy` copies its 24 bytes; `llvm.va_end` is nothing. The `va_arg` instruction is `vaarg` at the overflow area (the
-  next slot, the area advanced by the size rounded to 8). A va_list given to libc's v* functions (the lowering's
-  `va-list-args`) is passed as its overflow area, ci's va_list. A place given to va_start or va_copy takes at least 24 bytes
+  next slot, the area advanced by the size rounded to 8). A va_list given to libc's v* functions
+  is passed as its address, ci's va_list being the same struct since after-tag 276 (native-runtime-1222; its overflow area was
+  passed before, which C's `vsnprintf` then read as the struct). A place given to va_start or va_copy takes at least 24 bytes
   aligned 8 (the lowering's small-tails: IR written for lli's interpreter allocates one pointer).
 - **blockaddress and indirectbr.** A block's address is a token, a small integer distinct for each (function, block) of the
   module, numbered from 1 over the globals then the defines in the module's order (the composed path's order in 20041214-1,
@@ -2322,8 +2323,8 @@ layout) on the three sides, each its header's lines; llvm-dl32-ptr.ll (i686's la
 
 **The controls** (`*eh-mutant*`, set by `DIRECT_EH_MUTANT` in llvm-direct's control loop, 820-eh-5): `fpclass-quiet` (a NaN's
 quiet bit read inverted), `frexp-no-exp` (the exponent written over the fraction's field), `sat-wraps` (uadd.sat not
-saturated) on llvm-intrin.ll; `va-overflow-at-0` (ci's va_list written at the va_list's start), `vlist-struct` (vprintf given
-the va_list's address) on llvm-va.ll; `indirectbr-next` (each destination's token one off), `ptrtoint-whole` (the truncation
+saturated) on llvm-intrin.ll; `va-overflow-at-0` (ci's va_list written at the va_list's start), `vlist-area` (vprintf given
+the va_list's overflow area) on llvm-va.ll; `indirectbr-next` (each destination's token one off), `ptrtoint-whole` (the truncation
 dropped: caught by a zext of a truncated address, every other use wrapping it again), `odd-container` (an i24's store writing its container's 4 bytes) on llvm-misc.ll: each run must fail its fixture on ci
 and on the evaluator; `layout-any` (another layout taken whatever the module observes): llvm-dl32-ptr.ll must then be emitted.
 The rules without a control of their own: returnaddress (0 at every call site compares equal, as LLVM's same site does: the
@@ -28647,7 +28648,7 @@ where the text holds a lone surrogate, which UTF-8 writes as `?`.
 
 The key holds every namespace loaded (not a list of the stage's: a list is what goes stale), the executable, the data files, every
 dynamic var of the stage's namespaces but those its parts hold, and every variable of the environment with one of the tools'
-prefixes (ARBACE_, CGO_, C2R_, CI_, CORE_, FLAT, GO, REPR_) but those that choose no output (`quiet-env`). The judge lists the variables the
+prefixes (ARBACE_, CGO_, C2R_, CI_, CORE_, DIRECT_, FLAT, GO, REPR_) but those that choose no output (`quiet-env`; the heavy lock's slot and the caches' place among them). The judge lists the variables the
 loaded namespaces name in a `System/getenv` and fails on one of another prefix that it does not know to be no input.
 
 The vars a stage's parts hold are given by their whole names (NS/NAME). One that is no dynamic var of the stage's namespaces stops the
@@ -28656,6 +28657,8 @@ store, said: the var moved, and its new home is in no key (cfacts-1222 moved cgo
 A source read for the key after the program loaded it may be another text by then: DH3b's H1. So the store takes the stamp of
 `bin/lib/code-stamp.bash`, made before the program starts (`arbace_tool` makes it when a store is named). Without a stamp there is no
 store, and it is said. When a source moves, or a namespace is loaded after the store was opened, nothing more is written.
+
+`key-lines` gives the code's and the switches' lines; the libraries of C++'s and Rust's runtimes are keyed by the same (BACKEND-PILOT.md §34.2).
 
 ### 39.3 A stage that reads facts of other units (arbace.kernel.asked)
 
