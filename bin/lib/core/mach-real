@@ -15,12 +15,17 @@
 #          --under CMD: this host has no such processor: EXE runs under CMD (a command line, split at spaces; riscv64's "bin/rv64i run"), an
 #            emulator, whose own words on stderr (a line `CMD's name: ...`) are the row harness as the processor's side's are
 # Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/mach-real): rows.tsv (VERDICT NAME CPU-MS FLAT-MS COMPARED DETAIL, COMPARED the reference's bytes: status, stdout, stderr, files); exit 1 when a row is not equal.
-#   A row: equal, differs, faults (flatrun's own fault), timeout, inputs (--expect's reference made from other inputs), or harness (the
+#   With --native, a case equal only with its floor (native-floor-1223, SPEC §58) held to test/core/native-floor.edn's "mach-real UNIT CASE"
+#   (the row floor when not; the line beside an equal row), and the unit's images of an emptied template set and of one without bin
+#   must raise it, each by its own rise, on the first case equal natively (none: said, skipped); a case not equal has no floor, its row
+#   says so. A first record is written by renew as it comes (SPEC §58.1, §58.4): main's first run, read before it is recorded.
+#   A row: equal, differs, floor, faults (flatrun's own fault), timeout, inputs (--expect's reference made from other inputs), or harness (the
 #   processor's side ended by timeout, coreutils or its own bash (named mach-real), or a reference missing or empty: no reference).
 #   The processor runs the program as a.out, as flatrun names it (the case progname of lua.cases prints it).
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/core/native-floor" || exit 1
 cd "$root" || exit 1
 ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
@@ -85,7 +90,7 @@ run() {
     # the program named a.out, as flatrun names it; timeout keeps its own name (Alpine's is coreutils' multi-call binary, which goes by it)
     (cd "$d/run" && exec timeout "$limit" bash -c 'exec -a a.out "$1" "${@:2}"' mach-real "$exe" "$@") < "$src" > "$d/out" 2> "$d/err"
   elif [ -n "$native" ]; then
-    (cd "$d/run" && exec timeout "$limit" "$flat" --native "$native" "$unit" "$@") < "$src" > "$d/out" 2> "$d/err"
+    (cd "$d/run" && exec timeout "$limit" "$flat" --native "$native" --native-report "$d/report" "$unit" "$@") < "$src" > "$d/out" 2> "$d/err"
   else
     (cd "$d/run" && exec timeout "$limit" "$flat" "$unit" "$@") < "$src" > "$d/out" 2> "$d/err"
   fi
@@ -121,7 +126,7 @@ judge() {
   # recorded by the run itself: matched on the sum, and the row says so
   if [ -n "$expect" ] && [ -f "$c/inputs" ] && head -1 "$c/inputs" | grep -q "$(printf '\t')from-pack-sums\$"; then why="${why:+$why; }the executable's sum from the pack's sums"; fi
 }
-bad=0 n=0 first='' compared_case=''
+bad=0 n=0 first='' compared_case='' equal_case=''
 while IFS=$'\t' read -r -a f; do
   [ ${#f[@]} -ge 2 ] || continue
   case ${f[0]} in \#*) continue ;; esac
@@ -137,7 +142,14 @@ while IFS=$'\t' read -r -a f; do
   run flat "$name" "$in" "${args[@]}"
   c=$w/$name/cpu e=$w/$name/flat
   judge "$c" "$e"
+  # natively, equal only with its floor (native-floor-1223, SPEC §58): what the case left to the evaluator held to the record's
+  # "mach-real UNIT CASE" (UNIT the unit's file name), the row floor when it is not
+  if [ -n "$native" ] && [ $v != equal ]; then why="$why; no floor (the case not equal: a floor is held on an equal case alone)"
+  elif [ -n "$native" ]; then
+    if fl=$(nf_judge "mach-real ${unit##*/} $name" "$e/report" held "$w/native-floor.observed"); then why=$fl; else v=floor why="the floor: $fl"; fi
+  fi
   [ $v = equal ] || bad=1; n=$((n + 1)); [ -n "$first" ] || first=$name
+  [ $v != equal ] || [ -n "$equal_case" ] || equal_case=$name
   case $v in equal|differs) [ -n "$compared_case" ] || compared_case=$name ;; esac
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$v" "$name" "$(cat "$c/ms" 2>/dev/null || echo -)" "$(cat "$e/ms")" "$compared" "$why" | tee -a "$w/rows.tsv"
 done < "$cases"
@@ -157,6 +169,24 @@ if [ -n "$first" ]; then
     if [ $v = differs ]; then echo "   ok   control: the reference with a line more ($compared_case): $v ($why)"; else echo "   FAIL control: the reference with a line more ($compared_case): $v"; bad=1; fi
   else
     echo "   control skipped: no case reached the comparison (the reference with a line more)"
+  fi
+  # the floor's controls (native-floor-1223): the unit's image of an emptied template set and of one without bin, run on the first
+  # case equal natively (its floor held), each to raise it by its own rise; none equal: said, skipped (a300's NF5)
+  # (the evaluator runs what the image leaves)
+  if [ -n "$native" ] && [ -z "$equal_case" ]; then echo "   control skipped: no case equal natively (the floor's controls)"
+  elif [ -n "$native" ]; then
+    . "$root/bin/lib/tools.bash"
+    for x in "empty $(nf_all_kinds)" "without-bin bin"; do
+      k=${x%% *}; mkdir -p "$cw/$k"
+      if arbace_tool -m arbace.kernel.native emit "$unit" "$cw/$k/unit.img" --isa "$(nf_isa)" --without "${x#* }" > "$cw/$k/emit.log" 2>&1 < /dev/null; then
+        args=$(awk -F'\t' -v n="$equal_case" '$1 == n' "$cases"); IFS=$'\t' read -r -a f <<< "$args"; for i in "${!f[@]}"; do [ "${f[$i]}" != "''" ] || f[$i]=; done
+        native=$cw/$k/unit.img w=$cw/$k run flat "$equal_case" "${f[1]}" "${f[@]:2}"
+        if fl=$(nf_judge "mach-real ${unit##*/} $equal_case" "$cw/$k/$equal_case/flat/report" "$([ $k = empty ] && echo rose:empty || echo rose:without:num.int)" "$cw/native-floor.observed.controls"); then
+          echo "   ok   control: the floor of the image $k ($equal_case): $fl"
+        else echo "   FAIL control: the floor of the image $k ($equal_case): $fl"; bad=1; fi
+      else echo "   FAIL control: no image $k: $(tail -1 "$cw/$k/emit.log")"; bad=1; fi
+      rm -f "$cw/$k/unit.img"
+    done
   fi
   exe=$cw/no-such-program w=$cw run cpu missing -
   judge "$cw/missing/cpu" "$w/$first/flat"

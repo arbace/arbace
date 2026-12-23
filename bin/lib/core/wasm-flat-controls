@@ -4,6 +4,8 @@
 # numbers; each mutant of wasm-flat-controls.txt (MUTANT ROW...) fails exactly the rows it names of the scripts it names, on the evaluator
 # (native:MUTANT: natively; wasm-flat-diff.wast is wasm-diff's seed, doc/core/SPEC.md §22.21);
 # and wasm-flat-gc{,-link}.wast's managed units (run_wasm_flat_gc).
+# Each fixture's native floor held to test/core/native-floor.edn (wasm_floor, native-floor-1223, SPEC §58), raised by wasm-flat-diff.wast's
+# images of an emptied template set and of one without bin.
 # flat_steps PATTERN CENSUS: the steps of the operations that match, of a census that is there
 flat_steps() { [ -s "$2" ] && awk -F'\t' -v p="$1" '$4 ~ p { s += $5 } END { print s + 0 }' "$2"; }
 run_wasm_flat_controls() {
@@ -16,6 +18,7 @@ run_wasm_flat_controls() {
   if [ "$n" = 0 ]; then echo "   ok   every function native"; else echo "   FAIL $n functions not native"; rc=1; fi
   flat_side "$w" eval; flat_tool judge "$w" eval - || rc=1
   flat_side "$w" native; flat_tool judge "$w" native - || rc=1
+  wasm_floor "$w" "$isa" || rc=1
   while read -r m want; do
     case $m in ''|'#'*) continue ;; esac
     case $m in more-accesses|more-steps)
@@ -101,5 +104,34 @@ run_wasm_flat_gc() {
     if [ -n "$got" ] && [ "$got" = "$exp" ]; then echo "   ok   gc: the mutant $m fails $got"
     else echo "   FAIL gc: the mutant $m fails '$got', not '$exp'"; rc=1; fi
   done < <(grep '^mutant ' "$want")
+  return $rc
+}
+
+# wasm_floor W ISA (native-floor-1223, doc/core/SPEC.md §58): each fixture's native run's floor, what it left to the evaluator, held
+# to test/core/native-floor.edn's "wasm-flat SLUG"; then wasm-flat-diff.wast's unit emitted with an emptied template set and
+# without bin, run natively: each prints the native run's output, and must raise its floor
+wasm_floor() {
+  local w=$1 isa=$2 slug fl rc=0 x c n=0 r
+  . "$root/bin/lib/core/native-floor" || return 1
+  # each fixture of the list (W/fixture.txt), not of the units made: a fixture no unit was made of is no report, a fault; and the
+  # record holds as many fixtures as the list (a300's NF6)
+  while read -r slug; do slug=${slug##*/}; n=$((n + 1))
+    if fl=$(nf_judge "wasm-flat $slug" "$w/native/$slug.report" held "$w/native-floor.observed"); then echo "   ok   floor $slug: $fl"
+    else echo "   FAIL floor $slug: $fl"; rc=1; fi
+  done < "$w/fixture.txt"
+  r=$(grep -c "^\[\"wasm-flat [^\"]*\" :$isa \"" "$nf_record")
+  if [ "$n" = "$r" ]; then echo "   ok   floor: $n fixtures held, the record's $r"; else echo "   FAIL floor: $n fixtures held, the record's $r"; rc=1; fi
+  slug=$(awk -F'\t' '$1 ~ /wasm-flat-diff/ { print $1; exit }' "$w/units.tsv")
+  [ -n "$slug" ] || { echo "   FAIL floor controls: no unit of wasm-flat-diff.wast"; return 1; }
+  for x in "empty $(nf_all_kinds)" "without-bin bin"; do
+    c=${x%% *}
+    if arbace_tool -m arbace.kernel.native emit "$w/$slug.core" "$w/$slug.$c.img" --isa "$isa" --without "${x#* }" > "$w/$slug.$c.log" 2>&1 < /dev/null; then
+      timeout "${WASM_FLAT_TIMEOUT:-300}" "$root/.tmp/core-flat/flatrun" --native "$w/$slug.$c.img" --native-report "$w/$slug.$c.report" "$w/$slug.core" < /dev/null > "$w/$slug.$c.out" 2> "$w/$slug.$c.err"
+      fl=$(nf_judge "wasm-flat $slug" "$w/$slug.$c.report" "$([ $c = empty ] && echo rose:empty || echo rose:without:num.int)" "$w/native-floor.observed.controls") &&
+        cmp -s "$w/native/$slug.out" "$w/$slug.$c.out" && echo "   ok   floor control native-$c $slug: the native run's output, the floor risen: $fl" ||
+        { echo "   FAIL floor control native-$c $slug: $(cmp -s "$w/native/$slug.out" "$w/$slug.$c.out" && echo "the native run's output" || echo "another output"); $fl"; rc=1; }
+    else echo "   FAIL floor control native-$c $slug: no image: $(tail -1 "$w/$slug.$c.log")"; rc=1; fi
+    rm -f "$w/$slug.$c.img"
+  done
   return $rc
 }
