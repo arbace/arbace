@@ -32142,10 +32142,11 @@ caller. Built as recommended, not ruled (the table at the end).
   the same byte for byte.
 - **The mark**. `:left` in the state, a thread's own there, holds the address, 0 none. The instruction that leaves sets it, when the address is a place after a call of a function that saves
   (a *landing*; any other address traps as before), and the function returns to its caller. A plain return of the same function sets nothing.
-- **After each call** that may come back with the mark set (whatever may reach a function that leaves; with a handler, a system call too): the cells the callee may have written are taken back; then
-  the function goes on at the landing if it is its own and the stack pointer is this activation's, else it gives its cells to its caller and returns. This activation's: not below the stack pointer
+- **After each call** that may come back with the mark set (whatever may reach a function that leaves; with a handler, a system call too): the cells the callee may have written are taken back, `longjmp`'s
+  restored registers among them, and no others: one that the callee neither reads nor writes was not given, so the state's is an old one and the function's own is the processor's
+  (`mach-ISA-longjmp-mid`: a function between the two, never come back to, has changed one register of each kind). Then the function goes on at the landing if it is its own and the stack pointer is this activation's, else it gives its cells to its caller and returns. This activation's: not below the stack pointer
   at the call (below it: a frame that is gone) and below the one at its entry. The same as at the entry is its caller's where a call leaves its address in a register, so only an activation that takes
-  no stack, which can return nowhere, goes on there.
+  no stack, which can return nowhere, goes on there; amd64's call pushes its address, so a caller's is always above and none is mistaken.
 - **A landing whose function has returned**. `sigsetjmp(buf, 1)` calls `setjmp` and goes on after it to the caller's: when `siglongjmp` comes, the landing's own frame is gone, and the buffer's stack pointer is
   the caller's. The place after a call by a function that itself saves is a function of its own; the activation that holds the stack pointer calls it, and its return, which is not its call's, sets the
   mark again with the caller's landing.
@@ -32158,10 +32159,11 @@ caller. Built as recommended, not ruled (the table at the end).
   starts at the top of the stack given unless the program is on it, which is asked of its stack pointer and kept by no flag, so that after a jump out of a handler the next begins at the top again;
   EPERM on it, EINVAL, ENOMEM below MINSIGSTKSZ (2048, arm64 5120); `uc_stack`, taken back at the handler's return. Traps by name: SS_AUTODISARM, and a frame for which the stack has no room.
 - **Rows**, from one source, `mach-longjmp.c`, by the pinned clang for each instruction set (`bin/lib/core/mach-longjmp-rows`): `mach-ISA-longjmp` (over 0, 1 and 5 frames whose functions change the registers a callee
-  saves, a value of 0 made 1, one buffer three times, six live buffers of one recursion, through a pointer, two landings in a function), `-dead` and `-below` (the two traps), `-sig`, `-alt`, `-thread`. amd64's
+  saves, a value of 0 made 1, one buffer three times, six live buffers of one recursion, through a pointer, two landings in a function), `-dead` and `-below` (the two traps), `-sig`, `-alt`, `-thread`. By hand: `-undef` (amd64), `-kept` and `-mid` (amd64, riscv64). amd64's
   are run by this processor, riscv64's by `rv64i`, our emulator and no processor, arm64's by the evaluator alone here.
 - **Controls**: the shape not seen, the mark's cells not taken back, the entry's stack pointer unasked, the caller's taken for one's own (riscv64, arm64), a gone frame unasked, the landings left out of
-  what is known, the rest of a call's signals run on, the handlers' stack kept by a flag.
+  what is known, the rest of a call's signals run on, the handlers' stack kept by a flag; what the landing alone reads taken for dead at the call (riscv64), what the function that leaves gives for dead at
+  its exit (amd64), and every cell taken back (riscv64: amd64's `longjmp` ends in a jump through a register, which is handed every cell, so the state has no old one there).
 - **Not covered, a trap by name**: C++'s unwinding, stacks switched by hand, and a jump to an address that no call of a function that saves precedes.
 
 | decision | built, not ruled | instead | why |
