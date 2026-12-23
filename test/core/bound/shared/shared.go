@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	"arbace/coreshared"
 )
@@ -235,42 +236,70 @@ func add(n int32) {
 	}
 }
 
-// wait hands turn over n times: C's when odd. In one round of two Go watches for its turn and stores pace turns after C's store, held
-// where C is about to wait: its value changes before it has the lock as often as not. In the other round Go waits too.
+// wait hands turn over n times a batch: C's when odd. In one round of two Go watches for its turn and stores pace turns after C's
+// store, held where C is about to wait: its value changes before it has the lock as often as not. In the other round Go waits too.
+// The sides have met when late, the waits that found the value changed when they took the lock (the moment a lost wake would need),
+// reaches need: batches of n rounds run until it does, or until waitBound has passed (shared-wait-1223: a fixed n rounds failed runs
+// in which nothing went wrong, late 0 to 11 of the 27 needed at 5000 rounds on four loaded cores, no turn lost). A lost wake is a
+// side waiting for ever (the run's limit) or turns lost; a moment never met is the bound passed with late short.
 func wait(n int32) {
-	atomic.StoreInt32(turn, 0)
-	end := make(chan int64, 1)
-	go func() { end <- c.Call("pingpong", int64(n)) }()
+	need := int64(floor(n)/4 + 2) // the moment is short, seen less often than the others' (none on one processor)
+	t0 := time.Now()
 	pace := int32(0)
-	for i := int32(0); i < n; i++ {
-		t := atomic.LoadInt32(turn)
-		for k := 0; t&1 == 1; k++ {
-			if i&1 == 1 || k > 100000 {
-				c.Wait32(turn, t)
+	batches := 0
+	lost := false
+	for {
+		batches++
+		atomic.StoreInt32(turn, 0)
+		end := make(chan int64, 1)
+		go func() { end <- c.Call("pingpong", int64(n)) }()
+		for i := int32(0); i < n; i++ {
+			t := atomic.LoadInt32(turn)
+			for k := 0; t&1 == 1; k++ {
+				if i&1 == 1 || k > 100000 {
+					c.Wait32(turn, t)
+				}
+				t = atomic.LoadInt32(turn)
 			}
-			t = atomic.LoadInt32(turn)
+			spin(pace)
+			atomic.StoreInt32(turn, t+1)
+			switch woken := c.Wake32(turn); {
+			case i&1 == 1:
+			case woken == 0:
+				pace += 1 + pace/64
+			case pace > 0:
+				pace -= 1 + pace/64
+			}
 		}
-		spin(pace)
-		atomic.StoreInt32(turn, t+1)
-		switch woken := c.Wake32(turn); {
-		case i&1 == 1:
-		case woken == 0:
-			pace += 1 + pace/64
-		case pace > 0:
-			pace -= 1 + pace/64
+		<-end
+		if atomic.LoadInt32(turn) != 2*n {
+			lost = true
+		}
+		if lost || c.Late("turn") >= need || time.Since(t0) > waitBound() {
+			break
 		}
 	}
-	<-end
 	late := c.Late("turn")
-	fmt.Fprintf(os.Stderr, "wait: the value changed between a side's read and its wait %d times of %d, Go's store %d turns after C's\n", late, n, pace)
+	fmt.Fprintf(os.Stderr, "wait: the value changed between a side's read and its wait %d times of %d (%d needed), %d batches of %d rounds in %.0f s, Go's store %d turns after C's\n",
+		late, int64(batches)*int64(n), need, batches, n, time.Since(t0).Seconds(), pace)
 	switch {
-	case atomic.LoadInt32(turn) != 2*n:
+	case lost:
 		fail("wait", "turns lost")
-	case late < int64(floor(n)/4+2): // the moment is short, seen less often than the others' (none on one processor)
+	case late < need:
 		fail("wait", "the sides did not meet")
 	default:
 		fmt.Println("wait: no wake lost, the sides met")
 	}
+}
+
+// waitBound is how long wait runs batches for the sides to meet: CORE_SHARED_WAIT_S seconds, default 240 (a loaded host's runs met
+// within a few batches of 5000 rounds, about 10 s each on the evaluator; the run's limit, bin/lib/core/shared's, is 600 s and more).
+func waitBound() time.Duration {
+	s, err := strconv.Atoi(os.Getenv("CORE_SHARED_WAIT_S"))
+	if err != nil || s <= 0 {
+		s = 240
+	}
+	return time.Duration(s) * time.Second
 }
 
 // together counts the rounds with both sides inside at once: the proof that no lock is between them.

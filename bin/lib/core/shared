@@ -5,7 +5,9 @@
 #                 each access of both worlds as its place is declared, the classes' counts classes.edn's, the static controls refused
 #   run [N]       the pair as core programs: the flat unit on CR3's evaluator, the Go unit on corego (every function: none left to
 #                 goi), the litmus tests N times each (default 5000), stdout shared.expect's: only allowed outcomes, the sides met in
-#                 every test; then the adds with a read-modify-write made a load and a store: updates lost, in each
+#                 every test (the wait test in batches of N rounds until they meet, CORE_SHARED_WAIT_S seconds at most, default
+#                 240); then the adds with a read-modify-write made a load and a store: updates lost, in each; and the wait test
+#                 with no wait counted as late (never-late): the sides never met
 #   ref [N]       the same shared.go compiled by TamaGo's go, over the same flat unit and runtime (default 200000), then the controls:
 #                 Go's y = 1 a plain store (store buffering's 0 0 seen on amd64), and the runtime's (CORE_SHARED_CONTROL): lost
 #                 updates, a store of 8, a wait whose value is read before its lock (a lost wake); one processor (no test's
@@ -93,6 +95,11 @@ run() {
   export CORE_SHARED_CONTROL=lost-update; core $((600 + n / 20)) "$n" add; st=$?; unset CORE_SHARED_CONTROL
   if [ $st = 1 ] && [ "$(grep -c ': updates lost$' "$out/run.out")" = 3 ]; then ok "run: control lost-update: updates lost in the three adds, $n rounds"
   else fail "run: control lost-update: status $st: $(paste -sd';' "$out/run.out")"; fi
+  # shared-wait-1223: the wait test decides by the sides meeting (late reaching its need), batches of rounds until they do or its
+  # bound passes; a runtime whose waits never find the value changed (never-late) must fail it, at the bound: 5 s here
+  export CORE_SHARED_CONTROL=never-late CORE_SHARED_WAIT_S=5; core 300 200 wait; st=$?; unset CORE_SHARED_CONTROL CORE_SHARED_WAIT_S
+  if [ $st = 1 ] && grep -q '^wait: the sides did not meet$' "$out/run.out"; then ok "run: control never-late: the wait test fails, the sides never met ($(quiet < "$out/run.err" | grep -o '[0-9]* batches of [0-9]* rounds in [0-9]* s'))"
+  else fail "run: control never-late: status $st: $(paste -sd';' "$out/run.out")"; fi
 }
 
 ref() {
@@ -124,7 +131,7 @@ ref() {
   if [ $st = 2 ] && grep -q 'all goroutines are asleep' "$out/ctl.err"; then ok "control lost-wake: both sides wait for ever"
   else fail "control lost-wake: status $st"; fi
   # one processor: every test but its name's verdict fails, the sides never at work at the same time
-  GOMAXPROCS=1 timeout 300 "$out/ref" "$out/c.core" 100 > "$out/ctl.out" 2> "$out/ctl.err"; st=$?
+  GOMAXPROCS=1 CORE_SHARED_WAIT_S=5 timeout 300 "$out/ref" "$out/c.core" 100 > "$out/ctl.out" 2> "$out/ctl.err"; st=$?
   if [ $st = 1 ] && [ "$(sed 's/:.*//' "$out/ctl.out")" = "$(sed 's/:.*//' "$d/shared.expect")" ] \
      && ! grep -v ': the sides did not \(meet\|run at the same time\)$' "$out/ctl.out"; then ok "control one-processor: $(wc -l < "$out/ctl.out") tests, each failed by name, 100 rounds"
   else fail "control one-processor: status $st"; fi
