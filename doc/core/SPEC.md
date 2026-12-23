@@ -31306,6 +31306,10 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   the checks above), so what they see of a word, its undefined bits among it, is as before. Fixture `mach-arm64-identity.s` (`:lines`, 724
   lines before, 718); control `:fold-any-and`. On mach-speed's six, after the checks: steps -10% at -O0 and -5% at -O1, the text -2% of its
   lines; both cuts together -31% of the steps at -O0 (all.cO0.75 2,160,323 to 1,495,083), -6% at -O1, and -17% to -21% of the lines.
+- **The text's size** (mach-speed-1223, measured, not cut): at the tip, 1.0 to 1.5 KB of text a machine instruction (12 to 18 lines, 10
+  to 13 operations; the six of mach-speed's table, 553 to 3,960 instructions); an operation's line is some 100 bytes, of which the
+  indentation is 15 to 19%, `:type` 21 to 24% and `:id` 10%, some half of the text (the printer's form, not the lowering's operations),
+  and `:attrs` 21 to 22%. Shortening the form is the core text's printer's and this SPEC's, left for later (main's ruling, 2026-12-23).
 - **A number a block's earlier instructions made is known** (`auipc` and `addi`, then `jalr`): the call is then a direct one. Not after a call, and
   not where the place is entered from elsewhere.
 - **An entry in a function's middle** (`asm/entered`'s, a symbol, a place found through a known number) is on purpose a function of its own: what
