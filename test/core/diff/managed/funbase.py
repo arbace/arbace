@@ -18,7 +18,7 @@ def exits(b):
 class Fun:
     def __init__(self, prog):
         self.prog, self.seed = prog, prog["seed"]
-        self.r = random.Random(f"print {self.seed}")
+        self.r = random.Random(f"print {prog.get('style', self.seed)}")
         self.mut = assigned([prog["tops"], prog["main"]])
         self.nested = self.r.random() < 0.4
         self.esc, self.loop, self.fn, self.rt = set(), [], None, None

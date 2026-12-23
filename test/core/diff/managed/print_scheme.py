@@ -273,7 +273,7 @@ def x_do(g):
 
 def x_foreach_escape(g):
     k, x = g.new("k"), g.new("x")
-    f = g.r.choice([("for-each", "L"), ("vector-for-each", "A"), ("map", "L")])
+    f = g.r.choice([("for-each", "L"), ("vector-for-each", "A"), ("lmap", "L")])
     return raw(f"(out {g.seed} (call/cc (lambda ({k}) ({f[0]} (lambda ({x}) (if ", hole(g, "B", vs=I(x)), f" ({k} ", hole(g, vs=I(x)), ")) 0) ", hole(g, f[1]), ") ", hole(g), ")))")
 
 

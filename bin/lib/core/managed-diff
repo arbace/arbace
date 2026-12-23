@@ -1,8 +1,8 @@
 #!/bin/bash
 # Random programs in the managed languages over the core's roads (doc/core/SPEC.md §32.60): test/core/diff/managed/gen.py's, a
 # line of a program's output beginning with its seed, each road's output held to the first one's program by program:
-#   own       the crop's own interpreter: si, oi, pyi's loop, jsi's machine
-#   eval      the core's evaluator of the unit: tools/managedrun, oicore, pycore, jscore
+#   own       the crop's own interpreter: si, oi, pyi's loop, jsi's machine, hsi
+#   eval      the core's evaluator of the unit: tools/managedrun, oicore, pycore, jscore, hscore
 #   compiled  managed-compile's program
 # Usage: bin/core-kernel managed-diff --lang L [--seeds LO-HI] [--bundle N] [--jobs N] [--roads R,...] [--files LIST] [--no-extra]
 #          the programs LO..HI (default 1-100), N a file (default 25), LIST's files (a path a line) in place of the generator's.
@@ -171,6 +171,54 @@ run_js() {
   ! want eval || each js_eval < "$1"
 }
 
+# -- Haskell: the program's STG by Arbace's own front end over the recorded interfaces (no GHC); its own module's closures on each road,
+# the libraries' on hsi's interpreter (eval) or compiled where the first program enters them (compiled)
+prep_haskell() {
+  work=$root/.tmp main=$root; case $root in */.tmp/worktrees/*) main=${root%%/.tmp/worktrees/*} ;; esac
+  export CORE_HASKELL_LIB_PKGS=none
+  . "$root/bin/lib/core/haskell-run"; hs_env > "$w/prep" 2>&1 || die "haskell-build" "$w/prep"
+  hsif=$("$root/bin/hsi" ifaces-pack 2> "$w/prep") || die "the interfaces" "$w/prep"
+}
+haskell_run() { # ROAD ID EXE [NAME=VALUE...]
+  local r=$1 i=$2 x=$3; shift 3
+  [ -d "$w/core/$i/stg" ] && go "$r" "$i" env "$@" "$x" run --lib "$HS_LIBS" --image "$HS_IMAGE" --prog "$w/core/$i/stg" --name Main --
+}
+haskell_own() { haskell_run own "$1" "$HS_EXE" HSI_AOT_MODULES="$w/core/$1/entered"; }
+haskell_eval() {
+  local o=$w/core/$1 x; [ -d "$o/stg" ] || return 0; : > "$o/core.log"
+  haskell_run eval "$1" "$HS_EXE" CORE_HASKELL_UNITS="$w/hs" CORE_HASKELL_LOG="$o/core.log" HSI_AOT_MODULES="$o/entered.eval"
+  x=$({ awk '$1 == "hsi" && $2 == "main:Main"' "$o/core.log"; grep '^core main:Main ' "$o/core.log" | cut -d' ' -f2- | LC_ALL=C sort -u | LC_ALL=C comm -13 - <(grep '^main:Main ' "$o/entered.eval" | LC_ALL=C sort -u) | sed 's/$/ not on the evaluator/'; } | head -1)
+  [ -z "$x" ] || refused eval "$1" "$x"
+}
+haskell_compiled() {
+  local o=$w/core/$1 l=$root/.tmp/core-mchs/lists x; [ -d "$o/stg" ] || return 0
+  if [ ! -s "$l/diff" ] || [ -n "$check" ]; then
+    mkdir -p "$l"; [ -f "$o/entered" ] || haskell_run own "$1" "$HS_EXE" HSI_AOT_MODULES="$o/entered"
+    grep -v '^main:Main ' "$o/entered" | LC_ALL=C sort > "$l/diff"
+  fi
+  if "$root/bin/lib/core/managed-haskell" -o "$w/exe/d_$1" "$o" > "$w/exe/$1.log" 2>&1; then
+    haskell_run compiled "$1" "$w/exe/d_$1" MC_INSTALLED="$o/installed" HSI_AOT_MODULES="$o/entered.mc"; rm -f "$w/exe/d_$1"
+    x=$(LC_ALL=C comm -23 <(grep '^main:Main ' "$o/entered.mc" | LC_ALL=C sort -u) <(LC_ALL=C sort -u "$o/installed") | head -1)
+    [ -z "$x" ] || refused compiled "$1" "$x on hsi's interpreter"
+  else refused compiled "$1" "$(grep -v '^$' "$w/exe/$1.log" | tail -1)"; fi
+}
+run_haskell() {
+  local i fs=()
+  while read -r i; do fs+=("$w/src/$i.hs@$i"); rm -rf "$w/core/$i"; done < "$1"
+  (export GOMEMLIMIT=2500MiB; tool arbace.repr.haskell.front build --ifaces "$hsif" --libs "$HS_LIBS" -o "$w/front" "${fs[@]}") > "$w/front.log"
+  while read -r i; do
+    if [ -s "$w/front/stg/$i/Main.stg.ae" ]; then mkdir -p "$w/core/$i"; mv "$w/front/stg/$i" "$w/core/$i/stg"
+    else refused own "$i" "no STG: $(grep -m1 "^$i " "$w/front.log")"; fi
+  done < "$1"
+  ! want own || each haskell_own < "$1"
+  if want eval; then
+    while read -r i; do [ ! -d "$w/core/$i/stg" ] || printf '%s\t%s\n' "$i" "$w/core/$i/stg"; done < "$1" > "$w/hs.list"
+    hs_units "$w/hs" < "$w/hs.list" > "$w/lower.log" 2>&1 || die "the lowering" "$w/lower.log"
+    each haskell_eval < "$1"
+  fi
+  ! want compiled || while read -r i; do haskell_compiled "$i" < /dev/null; done < "$1"
+}
+
 # judge IDS REF: each road's programs against REF's (a road, or a directory of recorded outputs), into rows.tsv; again: the seeds after the one a run ended in
 judge() {
   local i r ref=$2 st
@@ -196,7 +244,7 @@ judge() {
 }
 
 start() { w=$root/.tmp/core-managed-diff/$1; rm -rf "${w:?}"; mkdir -p "$w"/{src,out,core,exe}; : > "$w/rows.tsv"; "prep_$1"; }
-seeds_of() { sed -n 's/^[^0-9a-z]*made by .*: seeds.*//p' "$1" > /dev/null; grep -o '\bp[0-9][0-9]*\b' "$1" | sed 's/p//' | awk '!s[$0]++' | tr '\n' ' '; }
+seeds_of() { grep -o "\bprogram[ (][0-9][0-9]*" "$1" | sed "s/[^0-9]*//" | awk "!s[\$0]++" | tr "\n" " "; }
 
 if [ -n "$check" ]; then
   bad=0; [ $# -gt 0 ] || set -- scheme ocaml python js haskell
@@ -209,7 +257,7 @@ if [ -n "$check" ]; then
     echo "   $lang: $(cut -f1,3 "$w/rows.tsv" | sort | uniq -c | awk '{ printf "%s%s %s %s", (NR > 1 ? ", " : ""), $2, $1, $3 }')"
     for m in $(sed -n "s/^$lang //p" "$d/mutants.txt"); do
       rm -rf "$w/out/compiled"; : > "$w/rows.tsv"
-      (export MANAGEDC_MUTANT=$m MO_MUTANT=$m; [ "$lang" != ocaml ] || unset MANAGEDC_MUTANT; echo "$lang" > "$w/one"; "${lang}_compiled" "$lang" < /dev/null)
+      (case $lang in ocaml) export MO_MUTANT=$m ;; haskell) export MH_MUTANT=$m ;; *) export MANAGEDC_MUTANT=$m ;; esac; echo "$lang" > "$w/one"; "${lang}_compiled" "$lang" < /dev/null)
       roads=compiled judge "$w/ids" "$w" > "$w/mutant.log"
       if grep -q $'\tdiffers\t' "$w/rows.tsv"; then echo "   ok   $lang: mutant $m found: $(grep -c differs "$w/mutant.log") programs, $(head -1 "$w/mutant.log" | cut -c1-150)"
       else bad=1; echo "   FAIL $lang: mutant $m not found: $(head -1 "$w/mutant.log" | cut -c1-200)"; fi
