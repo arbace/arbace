@@ -37,6 +37,7 @@
 (set! *warn-on-reflection* true)
 
 (defn- refuse [cls & msg] (throw (ex-info (apply str msg) {:core/jvm cls})))
+(defn- lift-err [& msg] (throw (ex-info (apply str "lift: " msg) {:core/jvm :lift})))
 
 (def ^:dynamic *fault*
   "The mutants: the lowering broken in one place (nil: whole), each to be caught by name (SPEC.md §43.5)."
@@ -202,7 +203,10 @@
 
 (defn- const-entry [at]
   (let [ty (fn [m] (or (m (:ty at)) (refuse :lift "lift: a constant's type " (:ty at))))]
-    (cond (contains? at :value) [(ty {"i32" :int "i64" :long}) (:value at)]
+    (cond (contains? at :value) (let [h (ty {"i32" :int "i64" :long}) v (:value at)]
+                                    (when-not (and (integer? v) (if (= h :int) (<= -2147483648 v 2147483647) (<= Long/MIN_VALUE v Long/MAX_VALUE)))
+                                      (refuse :lift "lift: a constant " (pr-str v) " is no " (:ty at)))
+                                    [h v])
           (contains? at :bits) [(ty {"f32" :float "f64" :double}) (:bits at)]
           (contains? at :string) [:string (:string at)]
           (contains? at :class) [:class (iname (:class at))]
@@ -388,6 +392,35 @@
                    outs)]
         {:op op :at at :ins (range base cnt) :outs outs :rest base :top (map vector (range (count outs)))}))))
 
+(def ^:private prims #{"I" "J" "F" "D"})
+(defn- ty-kind "The kind a :ty has on the stack: I J F D or :ref." [ty] (if (= ty "ref") :ref (stack-of ty "I")))
+(defn- desc-kind [d] (let [t (on-stack d)] (if (prims t) t :ref)))
+(defn- fits? "A value of type T where a KIND is wanted; whether a reference is of the right class is the JVM's verifier's to say."
+  [kind t]
+  (if (= kind :ref) (not (or (nil? t) (prims t) (= t '(top)))) (= kind t)))
+
+(defn- wanted
+  "The kinds of a step's operands, bottom first."
+  [{:keys [op at ins]}]
+  (let [t (ty-kind (:ty at)) params (fn [] (map desc-kind (first (parse-desc (:desc at)))))]
+    (case op
+      (num.int num.float) (cond (= 1 (count ins)) [t] (#{"shl" "shr" "ushr"} (:op at)) [t "I"] :else [t t])
+      num.cmp [t t]
+      num.conv [(ty-kind (:from at))]
+      cf.cond-br (repeat (count ins) (if (:ty at) t :ref))
+      jvm.switch ["I"]
+      core.return (if (:ty at) [t] [])
+      place.set (if (contains? at :add) [] [t])
+      obj.array-get [:ref "I"]
+      obj.array-set [:ref "I" t]
+      obj.array-new (repeat (count ins) "I")
+      (obj.array-len obj.cast obj.is dc.abort jvm.monitor-enter jvm.monitor-exit) [:ref]
+      obj.get (if (:static at) [] [:ref])
+      obj.set (cond-> [(desc-kind (:desc at))] (not (:static at)) (->> (cons :ref)))
+      obj.call (cond->> (params) (not= :static (:dispatch at)) (cons :ref))
+      jvm.call-site (params)
+      nil)))
+
 (defn- after "The stack after a step, of types or of values." [{:keys [rest top]} st outs]
   (into (subvec st 0 rest) (map (fn [x] (if (vector? x) (nth outs (first x)) (nth st x)))) top))
 
@@ -425,26 +458,31 @@
                      (:pad at) (conj (:pad at)))))))
 
 (defn- rets-of
-  "Where each ret returns to: the instructions after the jsrs of the subroutines it is reached in, a nested jsr stepped over."
-  [insns targets]
+  "Where each ret returns to: the instructions after the jsrs of the subroutines it is reached in, a nested jsr stepped over. A ret
+  that no path without an exception reaches is looked for through the handlers of ROWS, [[START END HANDLER] ...]."
+  [insns targets rows]
   (let [n (count insns)
-        body (fn [entry]
+        body (fn [entry thrown?]
                (loop [seen #{} work [entry]]
                  (if-let [i (peek work)]
                    (if (or (seen i) (>= (long i) n))
                      (recur seen (pop work))
                      (let [nm (first (insns i))]
                        (recur (conj seen i)
-                              (into (pop work)
-                                    (cond (jsrs nm) [(inc i)]
-                                          (= 'ret nm) []
-                                          (ends nm) (targets i)
-                                          :else (conj (vec (targets i)) (inc i)))))))
+                              (-> (pop work)
+                                  (into (cond (jsrs nm) [(inc i)]
+                                              (= 'ret nm) []
+                                              (ends nm) (targets i)
+                                              :else (conj (vec (targets i)) (inc i))))
+                                  (into (when thrown? (for [[s e h] rows :when (and (<= s i) (< i e))] h)))))))
                    seen)))
         ret? (fn [i] (let [x (insns i)] (= 'ret (if (= 'wide (first x)) (second x) (first x)))))
-        calls (reduce (fn [m i] (if (jsrs (first (insns i))) (update m (first (targets i)) (fnil conj []) (inc i)) m)) (sorted-map) (range n))]
-    (reduce (fn [m [entry back]] (reduce (fn [m i] (if (ret? i) (update m i (fnil into (sorted-set)) back) m)) m (body entry)))
-            {} calls)))
+        calls (reduce (fn [m i] (if (jsrs (first (insns i))) (update m (first (targets i)) (fnil conj []) (inc i)) m)) (sorted-map) (range n))
+        reached (fn [thrown?]
+                  (reduce (fn [m [entry back]] (reduce (fn [m i] (if (ret? i) (update m i (fnil into (sorted-set)) back) m)) m (body entry thrown?)))
+                          {} calls))
+        plain (reached false)]
+    (if (and (seq calls) (seq rows) (some #(and (ret? %) (not (plain %))) (range n))) (merge (reached true) plain) plain)))
 
 (defn- groups-of
   "The exception table's ranges, outer before inner: [{:s :e :rows [[R HANDLER CLASS] ...]} ...], the rows of one range together.
@@ -491,36 +529,88 @@
       (let [f (fn [t] (if (= t from) to t))] [(mapv f st2) (into {} (map (fn [[x t]] [x (f t)])) locals) outs ini])
       [st2 locals outs nil])))
 
+(defn- depth ^long [st] (reduce + 0 (map words st)))
+
+(defn- agrees? "A frame's type F and the type T the value has there: their kinds, an uninitialized object's its obj.new too." [f t]
+  (or (= f '(top)) (= f t) (and (some? t) (= :ref (type-kind f)) (= :ref (type-kind t)))))
+
+(defn- framed
+  "Refused, when a class file that must have frames has none where a branch, a handler or the code after a jump needs one
+  (JVMS 4.10.1.6)."
+  [insns targets frames groups]
+  (let [need (fn [j why] (when-not (frames j) (refuse :frame "no frame at instruction " j ", " why)))]
+    (dotimes [i (count insns)]
+      (doseq [j (targets i)] (need j (str "a branch's target (from " i ")")))
+      (when (and (ends (first (insns i))) (< (inc i) (count insns))) (need (inc i) "after an instruction nothing falls through")))
+    (doseq [g groups [r h] (:rows g)] (need h (str "exception table row " r "'s handler")))))
+
 (defn- states-of
   "The state at every block's start (LEADERS), a frame's where it has one: a map {INDEX STATE}. Instructions no path reaches, with
-  no frame, start on an empty stack."
-  [{:keys [insns n targets rets frames this new-type groups entry]} leaders]
+  no frame, start on an empty stack, :dead. Refused by name: what the operations need and MAXES does not give (:max), a frame that
+  does not hold what reaches it, or that is missing where FRAMES? says the class must have them (:frame), an operand, a local or
+  a method's RESULT of another kind (:type)."
+  [{:keys [insns n targets rets frames this new-type groups entry maxes frames? result]} leaders]
   (let [states (java.util.HashMap.) work (java.util.TreeSet.)
+        ;; a subroutine returns to all its callers with what any one left: with one, no local's nor operand's kind is held to
+        exact? (empty? rets)
+        max-stack (long (:max-stack maxes)) max-locals (long (:max-locals maxes))
+        room (fn [i st] (let [d (depth st)] (when (> d max-stack) (refuse :max ":max-stack " max-stack ", and instruction " i " has " d " words on the stack"))))
+        slot (fn [i k t] (let [e (+ (long k) (words t))] (when (> e max-locals) (refuse :max ":max-locals " max-locals ", and " i " uses local " (dec e)))))
+        frame! (fn [j f st]
+                 (when-not (and (= (count (:stack f)) (count (:stack st))) (every? true? (map agrees? (:stack f) (:stack st))))
+                   (refuse :frame "the frame at " j " states the stack " (k/pr-data (:stack f)) " where it is " (k/pr-data (:stack st))))
+                 (when (and exact? (not (:dead st)))
+                   (doseq [[k t] (:locals f)]
+                     (when-not (agrees? t (get (:locals st) k))
+                       (refuse :frame "the frame at " j " states local " k " " (k/pr-data t) " where it is " (k/pr-data (get (:locals st) k '(top))))))))
         reach! (fn [j st]
                  (if-let [f (frames j)]
-                   (when-not (and (= (count (:stack f)) (count (:stack st))) (every? true? (map #(= (type-kind %1) (type-kind %2)) (:stack f) (:stack st))))
-                     (refuse :frame "the frame at " j " states the stack " (k/pr-data (:stack f)) " where it is " (k/pr-data (:stack st))))
-                   (let [old (.get states j) new (if old (join-state j old st) st)]
+                   (frame! j f st)
+                   (let [old (.get states j)
+                         new (cond (nil? old) st
+                                   ;; what no path reaches says nothing of the locals where a path comes too
+                                   (and (:dead st) (not (:dead old))) (assoc (join-state j old st) :locals (:locals old))
+                                   :else (cond-> (join-state j old st) (and (:dead st) (:dead old)) (assoc :dead true)))]
                      (when-not (= new old) (.put states j new) (.add work j)))))
-        caught (fn [i locals]
-                 (doseq [g groups :when (and (<= (:s g) i) (< i (:e g))) [_ h c] (:rows g) :when (not (frames h))]
-                   (reach! h {:stack [(class-type (or c "java/lang/Throwable"))] :locals locals})))
+        caught (fn [i locals dead]
+                 (doseq [g groups :when (and (<= (:s g) i) (< i (:e g))) [_ h c] (:rows g)]
+                   (reach! h (cond-> {:stack [(class-type (or c "java/lang/Throwable"))] :locals locals} dead (assoc :dead true)))))
+        begins (into #{} (map :s) groups)
         run (fn [a]
-              (loop [i (long a) {:keys [stack locals]} (.get states a)]
-                (when (seq groups) (caught i locals))
-                (let [insn (insns i) nm (first insn)
-                      [st locals] (advance insn (step insn i stack new-type) stack locals this)
-                      state {:stack st :locals locals}]
-                  (doseq [t (targets i)] (reach! t (if (jsrs nm) (update state :stack conj '(addr)) state)))
-                  (doseq [t (rets i)] (reach! t state))
-                  (when-not (or (ends nm) (rets i))
-                    (when (>= (inc i) n) (refuse :falls-off "control falls off the end of the code"))
-                    (if (contains? leaders (inc i)) (reach! (inc i) state) (recur (inc i) state))))))
+              (let [{:keys [dead] :as st0} (.get states a)]
+                (room a (:stack st0))
+                (loop [i (long a) {:keys [stack locals]} st0 before nil]
+                  (when (and (seq groups) (or (not (identical? locals before)) (begins i))) (caught i locals dead))
+                  (let [insn (insns i) nm (first insn) s (step insn i stack new-type) at (:at s)
+                        _ (doseq [[k p] (when exact? (map vector (wanted s) (:ins s)))]
+                            (when-not (fits? k (nth stack p))
+                              (refuse :type (:op s) " at " i " takes a value of the kind " (k/pr-data k) " where the stack has " (k/pr-data (nth stack p)))))
+                        _ (when (and (:cases at) (seq (:cases at)) (not (apply < (:cases at)))) (refuse :operand "a switch at " i " whose cases " (k/pr-data (:cases at)) " are not ascending"))
+                        _ (when-let [k (:local at)]
+                            (slot i k (ty-kind (:ty at)))
+                            (when (and exact? (not dead) (or (= 'place.get (:op s)) (:add at)))
+                              (when-not (fits? (ty-kind (:ty at)) (get locals k))
+                                (refuse :type (:op s) " at " i " reads local " k " as " (:ty at) " where it is " (k/pr-data (get locals k '(top)))))))
+                        _ (when (= 'core.return (:op s))
+                            (when-not (= (when (:ty at) (ty-kind (:ty at))) (when-not (= "V" result) (desc-kind result)))
+                              (refuse :type "core.return at " i " of " (k/pr-data (:ty at)) " in a method whose result is " result)))
+                        [st locals2] (advance insn s stack locals this)
+                        state (cond-> {:stack st :locals locals2} dead (assoc :dead true))]
+                    (room i st)
+                    (doseq [t (targets i)] (reach! t (if (jsrs nm) (update state :stack conj '(addr)) state)))
+                    (doseq [t (rets i)] (reach! t state))
+                    (when-not (or (ends nm) (rets i))
+                      (when (>= (inc i) n) (refuse :falls-off "control falls off the end of the code"))
+                      (if (contains? leaders (inc i)) (reach! (inc i) state) (recur (inc i) state locals)))))))
         drain (fn [] (while (not (.isEmpty work)) (run (.pollFirst work))))]
-    (doseq [[j f] frames] (.put states j f) (.add work j))
+    (when frames? (framed insns targets frames groups))
+    (doseq [[k t] (:locals entry)] (slot "the method's entry" k t))
+    (doseq [[j f] frames]
+      (doseq [[k t] (:locals f)] (slot (str "the frame at " j) k t))
+      (.put states j f) (.add work j))
     (reach! 0 entry)
     (drain)
-    (doseq [a leaders] (when-not (.containsKey states a) (reach! a {:stack [] :locals {}}) (drain)))
+    (doseq [a leaders] (when-not (.containsKey states a) (reach! a {:stack [] :locals {} :dead true}) (drain)))
     (into {} states)))
 
 (defn- cuts
@@ -563,12 +653,40 @@
         (mapcat (fn [[h & items]]
                   (case h
                     LineNumberTable (map first items)
-                    (LocalVariableTable LocalVariableTypeTable) (mapcat #(take 2 %) items)
+                    (LocalVariableTable LocalVariableTypeTable CharacterRangeTable) (mapcat #(take 2 %) items)
                     StackMapTable (for [[_ ls st] items vt (concat ls st) :when (and (vector? vt) (= :uninit (first vt)))] (second vt))
                     (RuntimeVisibleTypeAnnotations RuntimeInvisibleTypeAnnotations)
                     (mapcat (fn [[tt info]] (when (code-targets tt) (if (#{0x40 0x41} tt) (mapcat #(take 2 %) info) [(first info)]))) items)
                     nil)))
         attrs))
+
+(defn- on-type-annotations "The attributes ATTRS, each type annotation's target and its INFO made (F TARGET INFO)." [f attrs]
+  (mapv (fn [[h & items :as a]]
+          (if ('#{RuntimeVisibleTypeAnnotations RuntimeInvisibleTypeAnnotations} h)
+            (apply list h (map (fn [[tt info path ann]] [tt (f tt info) path ann]) items))
+            a))
+        attrs))
+
+(defn- raw-bytes? "An attribute that repr/jvm keeps as bytes nobody reads, and has some." [a]
+  (and (= 'attr (first a)) (not= "" (second (nth a 2)))))
+
+(defn- name-locals
+  "A code's tables with each local as the place operations have it, {:local N}, so that who renumbers a slot finds every mention."
+  [attrs]
+  (on-type-annotations (fn [tt info] (if (#{0x40 0x41} tt) (mapv #(update % 2 (fn [i] {:local i})) info) info))
+                       (mapv (fn [[h & items :as a]]
+                               (if ('#{LocalVariableTable LocalVariableTypeTable} h) (apply list h (map #(update % 4 (fn [i] {:local i})) items)) a))
+                             attrs)))
+
+;; what the file names by its place in a list, by its own name: the K-th of a name given more than once [NAME K], a place past the
+;; list's end (the file's own fault) {:none I}
+(defn- name-at [xs i]
+  (if-let [x (get (vec xs) i)] (let [k (count (filter #{x} (take i xs)))] (if (zero? k) x [x k])) {:none i}))
+(defn- place-of [what xs x]
+  (let [[nm k] (if (vector? x) x [x 0])
+        i (if (map? x) (:none x) (nth (keep-indexed (fn [i y] (when (= y nm) i)) xs) k nil))]
+    (when-not (and (integer? i) (= x (name-at xs i))) (lift-err "a type annotation of " what " " (k/pr-data x) ", which there is not"))
+    i))
 
 (defn- the-one [what xs] (when (next xs) (refuse :twice what " twice")) (first xs))
 
@@ -584,10 +702,14 @@
         (recur (next fs) (next pcs) p ls (conj out (if (or (= c kd) (= *fault* :frame-form)) true kd))))
       out)))
 
+(defn- frames-due? "Whether the class file's verifier reads frames: from version 51, or in version 50 when the code has them (JVMS 4.10)."
+  [major smt]
+  (or (>= (long major) 51) (and (= 50 major) (boolean smt))))
+
 (defn- lower-code
   "A Code attribute's symbolic items ([MAXES INSNS HANDLERS ATTRS], FULL the same in the :full layer) of the method of the class
-  THIS: [REGION CODE], CODE the declaration's map."
-  [this {:keys [access name desc]} [maxes [_ & body] [_ & handlers] [_ & attrs]] full]
+  THIS of version MAJOR: [REGION CODE], CODE the declaration's map."
+  [this major {:keys [access name desc]} [maxes [_ & body] [_ & handlers] [_ & attrs]] full]
   (let [raw (vec (remove symbol? body))
         n (count raw)
         labels (loop [xs (seq body) i 0 m {}] (if xs (if (symbol? (first xs)) (recur (next xs) i (assoc m (first xs) i)) (recur (next xs) (inc i) m)) m))
@@ -598,14 +720,20 @@
         idx (fn [l] (or (labels l) (refuse :lower "no label " l)))
         code-idx (fn [l] (let [i (idx l)] (when (>= i n) (refuse :falls-off "a branch past the last instruction")) i))
         targets (mapv #(when-let [ts (targets-of %)] (mapv code-idx ts)) insns)
-        rets (rets-of insns targets)
+        rows (mapv (fn [[s e h c]] [(idx s) (idx e) (idx h) (when c (a-name "a class name" c))]) (if (= *fault* :drop-range) (butlast handlers) handlers))
+        rets (rets-of insns targets rows)
+        _ (when (some (fn [[h [s]]] (and (= 'CharacterRangeTable h) (integer? s))) attrs) (refuse :offset "a CharacterRangeTable's row inside an instruction"))
+        attrs (on-type-annotations
+                (fn [tt info]
+                  (when (and (= tt 0x42) (>= (long (first info)) (count rows))) (refuse :operand "a type annotation of exception table row " (first info) " of " (count rows)))
+                  info)
+                attrs)
         named (table-labels attrs)
         smt (the-one "a StackMapTable" (filter #(= 'StackMapTable (first %)) attrs))
         kinds (when smt (frame-kinds smt (first (filter #(= 'StackMapTable (first %)) (rest (nth full 3)))) (sym/initial-locals this access name desc)))
         frames (into {} (map (fn [[l ls st] kd] (let [ls (mapv vt->t ls)] [(code-idx l) {:stack (mapv vt->t st) :locals (frame-locals ls) :kind kd :ts ls}]))
                              (rest smt) kinds))
-        handlers (if (= *fault* :drop-range) (butlast handlers) handlers)
-        groups (groups-of (map (fn [[s e h c]] [(idx s) (idx e) (idx h) (when c (a-name "a class name" c))]) handlers) n)
+        groups (groups-of rows n)
         chains (when (seq groups) (mapv (fn [i] (filterv #(and (<= (:s %) i) (< i (:e %))) groups)) (range n)))
         chain (fn [i] (if chains (nth chains i) []))
         edges (when (seq groups)
@@ -619,7 +747,8 @@
         ps (params this access name desc)
         new-type (fn [i] (list 'uninit (let [l (at-label i)] (if (named l) l i))))
         states (states-of {:insns insns :n n :targets targets :rets rets :frames frames :this this :new-type new-type :groups groups
-                           :entry {:stack [] :locals (frame-locals (map first ps))}}
+                           :entry {:stack [] :locals (frame-locals (map first ps))}
+                           :maxes maxes :frames? (frames-due? major smt) :result (second (parse-desc desc))}
                           leaders)
         line-at (reduce (fn [m [l line]] (assoc m (idx l) line)) {} (mapcat rest (filter #(= 'LineNumberTable (first %)) attrs)))
         lines (vec (rest (reductions (fn [l i] (get line-at i l)) nil (range n))))
@@ -682,8 +811,9 @@
         blocks (gen 0 n 0 #{})
         end (at-label n)]
     [(apply list 'region head blocks)
-     (cond-> (assoc maxes :attrs (mapv #(if (= 'StackMapTable (first %)) '(StackMapTable) %) attrs))
-       (named end) (assoc :end end))]))
+     (cond-> (assoc maxes :attrs (name-locals (mapv #(if (= 'StackMapTable (first %)) '(StackMapTable) %) attrs)))
+       (named end) (assoc :end end)
+       (some raw-bytes? attrs) (assoc :starts (mapv first (rest (second full)))))]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; strings no UTF-8 text holds (a surrogate alone) as (mutf8 HEX), the bytes the class file has
@@ -721,6 +851,20 @@
     (cond (f? 0x8000) :module (f? 0x2000) :annotation (f? 0x0200) :interface (f? 0x4000) :enum
           (some #(= 'Record (first %)) attrs) :record :else :class)))
 
+;; bootstrap methods: a call site and a dynamic constant name one by a number, which its row states: [HANDLE ARGS NUMBER]
+(defn- bootstrap-ref? [x] (and (vector? x) (#{:indy :dynamic} (first x)) (integer? (second x)) (string? (nth x 2 nil))))
+(defn- bootstrap-numbers "The numbers the forms X name bootstrap methods by." [x]
+  (into (sorted-set) (comp (filter bootstrap-ref?) (map second)) (tree-seq coll? seq x)))
+(defn- renumber [f x]
+  (cond (vector? x) (let [v (mapv #(renumber f %) x)] (if (bootstrap-ref? v) (update v 1 f) v))
+        (and (seq? x) (seq x)) (apply list (map #(renumber f %) x))
+        (map? x) (into {} (map (fn [[a b]] [a (renumber f b)])) x)
+        :else x))
+(defn- on-bootstraps [f attrs] (mapv (fn [[h & rows :as a]] (if (= 'BootstrapMethods h) (apply list h (f (vec rows))) a)) attrs))
+
+(defn- method-names "The methods' NAME+DESC, a repeated one's as name-at has it." [ms]
+  (let [ks (mapv (fn [{:keys [name desc]}] (str name desc)) ms)] (if (or (empty? ks) (apply distinct? ks)) ks (mapv #(name-at ks %) (range (count ks))))))
+
 (defn lower-class
   "A class file's :full forms lowered into one unit: {:header H :forms [OP] :kept [[METHOD CLASS WHY] ...]}, ids in creation order,
   :kept the methods whose code is kept as repr/jvm's forms."
@@ -730,203 +874,321 @@
         cn (cname this)
         kept (volatile! []) regions (volatile! [])
         attrs (cond-> (vec (section s 'attrs)) (= *fault* :drop-attribute) (-> rest vec))
+        bsms (count (rest (the-one "a BootstrapMethods" (filter #(= 'BootstrapMethods (first %)) attrs))))
+        none (vec (subseq (bootstrap-numbers s) >= bsms))
+        ifs (mapv cname interfaces)
+        attrs (->> attrs
+                   (on-bootstraps (fn [rows] (map-indexed (fn [i r] (conj r i)) rows)))
+                   (on-type-annotations (fn [tt [i :as info]] (if (and (= tt 0x10) (not= i 0xffff)) [(name-at ifs i)] info))))
         lower-method
         (fn [[_ {:keys [access name desc] :as m} & as] [_ _ & full-as]]
           (let [key (str (a-name "a method's name" name) (a-name "a descriptor" desc))
                 code (the-one "a Code attribute" (filter #(= 'Code (first %)) as))
                 full-code (first (filter #(= 'Code (first %)) full-as))
-                d {:name name :desc desc :flags access :attrs (mapv #(if (= 'Code (first %)) '(Code) %) as)}]
+                throws (rest (first (filter #(= 'Exceptions (first %)) as)))
+                d {:name name :desc desc :flags access
+                   :attrs (on-type-annotations (fn [tt [i :as info]] (if (= tt 0x17) [(name-at throws i)] info)) (mapv #(if (= 'Code (first %)) '(Code) %) as))}]
             (if-not code
               d
-              (let [r (try (binding [*n* (volatile! 0)] (lower-code this m (vec (rest code)) (vec (drop 2 full-code))))
+              (let [r (try (binding [*n* (volatile! 0)] (lower-code this major m (vec (rest code)) (vec (drop 2 full-code))))
                            (catch Exception e (if-let [c (:core/jvm (ex-data e))] [c (.getMessage e)] (throw e))))]
                 (if (keyword? (first r))
                   (do (vswap! kept conj (into [key] r)) (assoc d :code {:kept r :form code}))
                   (do (vswap! regions conj [[cn key] (first r)]) (assoc d :code (second r))))))))
         order (vec (jvm/choice-of s 'method-order))
-        pins (cond-> (vec (jvm/choice-of s 'pins)) (= *fault* :pool-order) (-> rest vec))
+        ;; bytes nobody reads may hold indices: then every entry is pinned where the file has it
+        raw? (some #(and (seq? %) (= 'attr (first %)) (raw-bytes? %)) (tree-seq seq? seq s))
+        pins (cond-> (if raw? (sym/pool-entries full-form) (vec (jvm/choice-of s 'pins))) (= *fault* :pool-order) (-> rest vec))
         methods (mapv lower-method (section s 'methods) (rest (nth full-form 5)))
         unref (vec (section s 'unreferenced)) trailing (first (section s 'trailing))
-        decl {:name cn :kind (class-kind access attrs) :flags access :super (when super (cname super)) :interfaces (mapv cname interfaces)
+        decl {:name cn :kind (class-kind access attrs) :flags access :super (when super (cname super)) :interfaces ifs
               :fields (mapv (fn [[_ {:keys [access name desc]} & as]] {:name (a-name "a field's name" name) :desc (a-name "a descriptor" desc) :flags access :attrs (vec as)})
                             (section s 'fields))
               :methods methods}
         file (cond-> {:minor minor :major major :attrs attrs}
                magic (assoc :magic magic) (seq unref) (assoc :unreferenced unref) trailing (assoc :trailing trailing)
-               (seq order) (assoc :method-order order) (seq pins) (assoc :pins pins))
+               (seq order) (assoc :method-order (mapv (method-names methods) order)) (seq none) (assoc :none none) (seq pins) (assoc :pins pins))
         o (mk-op [] 'unit.java [] :regions (map second @regions)
                  :attrs {:name cn :methods (mapv first @regions) :classes [decl] :classfile file})
         [fs nid] (k/assign-ids [(text-strings o)] 1)]
     {:header {:next-id nid :source {:crop :jvm :unit (if (lone-surrogate? cn) "?" cn)}} :forms (vec fs) :kept @kept}))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the lift: a unit back into its class file. Nothing derived is read (the locations, the types where no frame states them):
-;; the blocks' order is the code's, and at every operation its operands must be the stack's top
+;; the lift: a unit back into its class file, for a unit that a pass or a hand has changed as for one just made (§43.3): what the
+;; operations say again is held to them, what a table names is named, and what fits neither is refused by name. The blocks' order is
+;; the code's; at every operation its operands must be the stack's top
 
 (defn- attrs-of [o] (or (:attrs (k/op-opts o)) {}))
 (defn- succ-of [o] (or (:succ (k/op-opts o)) []))
 (defn- regions-of [o] (or (:regions (k/op-opts o)) []))
-(defn- lift-err [& msg] (throw (ex-info (apply str "lift: " msg) {:core/jvm :lift})))
+(defn- only [what m ks]
+  (when-let [x (seq (remove (set ks) (keys m)))] (lift-err what " has " (k/pr-data (vec (sort-by str x))) ", which nothing here knows")))
 (defn- nm-id [o] (str (k/op-name o) " (id " (:id (k/op-opts o)) ")"))
 
 (defn- scan-code
-  "A method's region read in the text's order: {:insns [INSN ...] (a target a block's name) :blocks {NAME [INDEX ARGS]} :labels {L
-  INDEX} :frames [[INDEX LOCALS STACK KIND] ...] :ranges [[ROW CLASS HANDLER START END] ...] :edges [[KIND OP NAME N] ...]}, EDGES
-  what is left to check once every block's place is known: :next and :second the block at index N, :args one taking N values."
+  "A method's region read in the text's order: {:insns [INSN ...] (a target a block's name) :blocks {NAME {:at INDEX :ts TYPES :path
+  REGIONS}} :labels {L INDEX} :frames [[INDEX LOCALS STACK KIND] ...] :ranges [[ROW CLASS HANDLER START END] ...] :rets {INDEX
+  BLOCKS} :news {INDEX NAME} :edges [[KIND OP NAME N REGIONS] ...]}, EDGES what is left to check once every block's place is known:
+  :next and :second the block at index N, :args one taking N values; REGIONS the regions around, outer first."
   [ps region]
   (let [out (volatile! []) blocks (volatile! {}) labels (volatile! {}) frames (volatile! []) ranges (volatile! []) edges (volatile! [])
-        pos (fn [] (count @out))
-        edge! (fn [& e] (vswap! edges conj (vec e)))
+        rets (volatile! {}) news (volatile! {}) regions (volatile! 0)
+        pos (fn [] (long (count @out)))
         want (fn [o what vs] (when-not (= (vec vs) (vec (nth o 3)))
-                               (lift-err (nm-id o) ": its operands " (k/pr-data (vec (nth o 3))) " are not " what " " (k/pr-data (vec vs)))))]
-    (letfn [(region* [r ts puts]
-              ;; the entry block: PUTS (the method's parameters put in their slots), then a fall into the first block
-              (let [[head & bs] (rest r) vs (mapv first (nth head 2)) os (vec (k/block-ops head)) o (peek os)]
+                               (lift-err (nm-id o) ": its operands " (k/pr-data (vec (nth o 3))) " are not " what " " (k/pr-data (vec vs)))))
+        ;; an operation that is no instruction: these attributes, no result, no region
+        plain (fn [o at] (when-not (= at (attrs-of o)) (lift-err (nm-id o) ": " (k/pr-data (attrs-of o)) " where it says " (k/pr-data at)))
+                (when (seq (nth o 1)) (lift-err (nm-id o) ": results of what is no instruction"))
+                (when (seq (regions-of o)) (lift-err (nm-id o) ": a region")))]
+    (letfn [(edge! [path kind o b x] (vswap! edges conj [kind o b x path]))
+            (region* [r ts puts path inner]
+              ;; the entry block: PUTS (the method's parameters put in their slots), then a fall into the first block. INNER the first
+              ;; exception table row of the prompt around, which every row inside must stand before
+              (let [[head & bs] (rest r) vs (mapv first (nth head 2)) os (vec (k/block-ops head)) o (peek os) path (conj path (vswap! regions inc))]
                 (when-not (and (nil? (second head)) (= ts (mapv second (nth head 2)))) (lift-err "a region's entry block takes " (k/pr-data (nth head 2)) ", not " (k/pr-data ts)))
                 (when-not (and (= (count os) (inc (count puts)))
                                (every? true? (map (fn [o v s] (and (= 'place.set (k/op-name o)) (= [v] (nth o 3)) (= {:local s :param true} (attrs-of o)))) os vs puts)))
                   (lift-err "a method's entry block does not put its parameters in slots " (k/pr-data (vec puts))))
-                (when-not (and (= 'cf.br (k/op-name o)) (= {:fall true} (attrs-of o))) (lift-err "a region's entry block does not fall into its first block"))
+                (when-not (= 'cf.br (k/op-name o)) (lift-err "a region's entry block does not fall into its first block"))
+                (plain o {:fall true})
                 (want o "its block's arguments" (if puts [] vs))
-                (edge! :next o (first (succ-of o)) (pos))
-                (run! block* bs)))
-            (block* [b]
+                (edge! path :next o (first (succ-of o)) (pos))
+                (edge! path :args o (first (succ-of o)) (count (nth o 3)))
+                (run! #(block* % path inner) bs)))
+            (block* [b path inner]
               (let [nm (second b) vs (mapv first (nth b 2)) ts (mapv second (nth b 2)) os (k/block-ops b)]
                 (when (contains? @blocks nm) (lift-err "two blocks named " nm))
-                (vswap! blocks assoc nm [(pos) (count vs)])
-                (if (= 'dc.prompt (k/op-name (first os))) (prompt* (first os) (next os) vs ts) (ops* nm os vs ts))))
-            (prompt* [o more vs ts]
+                (vswap! blocks assoc nm {:at (pos) :ts ts :path path})
+                (if (= 'dc.prompt (k/op-name (first os))) (prompt* (first os) (next os) vs ts path inner) (ops* nm os vs ts path))))
+            (prompt* [o more vs ts path inner]
               (let [{:keys [tag rows catch]} (attrs-of o) hs (succ-of o) s (pos)]
                 (when more (lift-err (nm-id o) ": operations after a prompt"))
                 (want o "its block's arguments" vs)
+                (only (nm-id o) (attrs-of o) [:tag :rows :catch])
+                (when (seq (nth o 1)) (lift-err (nm-id o) ": results of what is no instruction"))
+                (when-not (= 1 (count (regions-of o))) (lift-err (nm-id o) ": " (count (regions-of o)) " regions"))
                 (when-not (= "jvm" tag) (lift-err (nm-id o) ": a prompt of no exception table, :tag " (pr-str tag)))
                 (when-not (= (count rows) (count catch) (count hs)) (lift-err (nm-id o) ": its rows, classes and handlers are not as many"))
-                (doseq [h hs] (edge! :args o h 1))
-                (region* (first (regions-of o)) ts nil)
+                (when-not (and (seq rows) (every? nat-int? rows) (apply < rows))
+                  (lift-err (nm-id o) ": its rows " (k/pr-data rows) " are not ascending, the order their classes are tried in"))
+                (when (and inner (>= (long (peek (vec rows))) (long inner)))
+                  (lift-err (nm-id o) ": its row " (peek (vec rows)) " does not stand before row " inner " of the prompt around it, which the JVM would try first"))
+                (doseq [h hs] (edge! path :args o h 1))
+                (region* (first (regions-of o)) ts nil path (first rows))
                 (vswap! ranges into (map (fn [r c h] [r c h s (pos)]) rows catch hs))))
-            (ops* [nm os vs ts]
-              (loop [os (seq os) vs vs ts ts]
+            (ops* [nm os0 vs ts path]
+              (loop [os (seq os0) vs vs ts ts]
                 (when-not os (lift-err "block " nm " ends with no terminator"))
                 (let [o (first os) op (k/op-name o) l (:label (attrs-of o)) at (dissoc (attrs-of o) :label) ss (succ-of o)
                       done (fn [] (when (next os) (lift-err (k/op-name (second os)) " after its block's end")))]
-                  (when l
-                    (when (contains? @labels l) (lift-err "label " l " twice"))
-                    (vswap! labels assoc l (pos)))
                   (cond
                     (and (= op 'core.nop) (contains? at :frame))
-                    (do (vswap! frames conj [(pos) (mapv t->vt (:locals at)) (mapv t->vt ts) (when-not (true? (:frame at)) (:frame at))])
+                    (do (when-not (identical? o (first os0)) (lift-err (nm-id o) ": a frame that is not its block's first operation"))
+                        (plain o {:frame (:frame at) :locals (:locals at)})
+                        (want o "none:" [])
+                        (when (seq ss) (lift-err (nm-id o) ": successors"))
+                        (vswap! frames conj [(pos) (vec (:locals at)) ts (when-not (true? (:frame at)) (:frame at))])
                         (recur (next os) vs ts))
                     (and (= op 'cf.br) (:fall at))
-                    (do (done) (want o "the stack" vs) (edge! :next o (first ss) (pos)) (edge! :args o (first ss) (count vs)))
+                    (do (done) (plain o {:fall true}) (want o "the stack" vs)
+                        (when-not (= 1 (count ss)) (lift-err (nm-id o) ": " (count ss) " successors"))
+                        (edge! path :next o (first ss) (pos)) (edge! path :args o (first ss) (count vs)))
                     :else
                     (let [jump? ('#{cf.br cf.cond-br jvm.switch} op)
                           insn (if jump? (jump-insn op at ss) (read-back op at)) inm (first insn)
                           s (step insn (pos) ts (fn [i] (list 'uninit i)))
-                          _ (when-not (= (dissoc at :args) (:at s)) (lift-err (nm-id o) ": " (k/pr-data at) " where " inm " is " (k/pr-data (:at s))))
+                          cond? (branches inm) ret? (= op 'cf.indirect-br)
+                          _ (when-not (= (if cond? (dissoc at :args) at) (:at s)) (lift-err (nm-id o) ": " (k/pr-data at) " where " inm " is " (k/pr-data (:at s))))
                           outs (vec (nth o 1))
                           _ (when-not (= (count outs) (count (:outs s))) (lift-err (nm-id o) ": " (count outs) " results where " inm " leaves " (count (:outs s))))
+                          _ (when (seq (regions-of o)) (lift-err (nm-id o) ": a region"))
+                          _ (when-not (if (or cond? (jsrs inm)) (= 2 (count ss)) (or ret? (= (count ss) (count (targets-of insn)))))
+                              (lift-err (nm-id o) ": " (count ss) " successors where " inm " has " (if (or cond? (jsrs inm)) 2 (count (targets-of insn)))))
                           ins (mapv vs (:ins s)) vs2 (after s vs outs) ts2 (after s ts (:outs s)) n (count vs2)]
-                      (want o "the stack's top" (cond (branches inm) (into (into ins vs2) vs2)
-                                                      (or jump? (= op 'cf.indirect-br)) (into ins vs2)
+                      (when l
+                        (when (contains? @labels l) (lift-err "label " l " twice"))
+                        (vswap! labels assoc l (pos)))
+                      (want o "the stack's top" (cond cond? (into (into ins vs2) vs2)
+                                                      (or jump? ret?) (into ins vs2)
                                                       :else ins))
-                      (when (branches inm)
+                      (when cond?
                         (when-not (= [n n] (:args at)) (lift-err (nm-id o) ": :args " (k/pr-data (:args at)) " of a stack of " n)))
-                      (cond (jsrs inm) (edge! :args o (first ss) (inc n))
-                            :else (doseq [t ss] (edge! :args o t n)))
-                      (when (or (branches inm) (jsrs inm)) (edge! :second o (second ss) (inc (pos))))
+                      (if (jsrs inm) (edge! path :args o (first ss) (inc n)) (doseq [t ss] (edge! path :args o t n)))
+                      (when (or cond? (jsrs inm)) (edge! path :second o (second ss) (inc (pos))))
+                      (when ret? (vswap! rets assoc (pos) ss))
+                      ;; an object not initialized is named by its obj.new's label, or by that instruction's own index, its :loc's
+                      (when (= op 'obj.new) (vswap! news assoc (pos) (or l (second (:loc (k/op-opts o))) (pos))))
                       (vswap! out conj insn)
-                      (if (or (block-end? inm) (= op 'cf.indirect-br)) (done) (recur (next os) vs2 ts2)))))))]
-      (region* region (mapv first ps) (mapv second ps)))
-    {:insns @out :blocks @blocks :labels @labels :frames @frames :ranges @ranges :edges @edges}))
+                      (if (or (block-end? inm) ret?) (done) (recur (next os) vs2 ts2)))))))]
+      (region* region (mapv first ps) (mapv second ps) [] nil))
+    {:insns @out :blocks @blocks :labels @labels :frames @frames :ranges @ranges :edges @edges :rets @rets :news @news}))
 
 (defn- lift-code
-  "A method's REGION and its declaration's CODE back into a Code attribute's symbolic items."
-  [this {:keys [name desc flags]} region code]
-  (let [{:keys [insns blocks labels frames ranges edges]} (scan-code (params this flags name desc) region)
+  "A method's REGION and its declaration's CODE back into a Code attribute's symbolic items, in a class THIS of version MAJOR."
+  [this major {:keys [name desc flags]} region code]
+  (let [_ (only ":code" code [:max-stack :max-locals :attrs :end :starts])
+        _ (doseq [k [:max-stack :max-locals]] (when-not (nat-int? (k code)) (lift-err k " is " (k/pr-data (k code)))))
+        ps (params this flags name desc)
+        {:keys [insns blocks labels frames ranges edges news] ret-to :rets} (scan-code ps region)
         n (count insns)
+        _ (when (contains? labels (:end code)) (lift-err "label " (:end code) " twice"))
         labels (cond-> labels (:end code) (assoc (:end code) n))
-        _ (doseq [[kd o b x] edges :let [[p args] (or (blocks b) (lift-err (nm-id o) ": no block " b))]]
+        start (fn [b] (:at (blocks b)))
+        _ (doseq [[kd o b x path] edges :let [{:keys [ts] p :at at :path} (or (blocks b) (lift-err (nm-id o) ": no block " b))]]
+            (when-not (= at (take (count at) path)) (lift-err (nm-id o) " goes to " b ", a block of a region that is not around it"))
             (case kd
               :next (when-not (= x p) (lift-err (nm-id o) ": a fall into " b ", which is not the next block"))
               :second (when-not (= x p) (lift-err (nm-id o) ": its second successor " b " is not the next block"))
-              :args (when-not (= x args) (lift-err (nm-id o) " passes " x " values to " b ", which takes " args))))
+              :args (when-not (= x (count ts)) (lift-err (nm-id o) " passes " x " values to " b ", which takes " (count ts)))))
+        ;; a row's number is its name: the rows are printed in the numbers' order
         rows (into (sorted-map) (group-by first ranges))
-        _ (when-not (= (or (keys rows) []) (range (count rows))) (lift-err "the exception table's rows are " (k/pr-data (vec (keys rows)))))
-        used (volatile! (sorted-set))
-        lab (fn [i] (vswap! used conj i) (list 'at i))
-        block-lab (fn [b] (lab (first (blocks b))))
-        tab-lab (fn [l] (lab (or (labels l) (lift-err "no operation has the label " l))))
+        row-at (zipmap (keys rows) (range))
         hs (mapv (fn [[r ps]]
                    (let [ps (sort-by #(nth % 3) ps) [_ c h s] (first ps)]
                      (when-not (every? (fn [[a b]] (= (nth a 4) (nth b 3))) (partition 2 1 ps)) (lift-err "exception table row " r "'s range has a gap"))
-                     (when-not (apply = (map (juxt second #(blocks (nth % 2))) ps)) (lift-err "exception table row " r "'s pieces differ"))
-                     [(lab s) (lab (nth (last ps) 4)) (block-lab h) (when c (iname c))]))
+                     (when-not (apply = (map (juxt second #(start (nth % 2))) ps)) (lift-err "exception table row " r "'s pieces differ"))
+                     [s (nth (last ps) 4) (start h) (when c (iname c))]))
                  rows)
+        groups (groups-of hs n)
+        ;; the code held to itself, as the lowering holds a file's: its frames, the stack's types, its :max-stack and :max-locals
+        targets (mapv #(when-let [ts (targets-of %)] (mapv start ts)) insns)
+        rets (rets-of insns targets hs)
+        _ (doseq [[i bs] ret-to] (when-not (= (or (rets i) #{}) (set (map start bs))) (lift-err "a ret's successors " (k/pr-data bs) " are not where its subroutine is called from")))
+        smt? (some #{'(StackMapTable)} (:attrs code))
+        framed (into {} (map (fn [[p ls st kd]] [p {:stack st :locals (frame-locals ls) :kind kd}])) frames)
+        states (states-of {:insns insns :n n :targets targets :rets rets :frames framed :this this :new-type (fn [i] (list 'uninit (news i))) :groups groups
+                           :entry {:stack [] :locals (frame-locals (map first ps))}
+                           :maxes code :frames? (frames-due? major smt?) :result (second (parse-desc desc))}
+                          (into (sorted-set) (map (comp :at val)) blocks))
+        _ (doseq [[b {:keys [ts] i :at}] blocks :let [st (:stack (states i))]]
+            (when-not (= ts st) (lift-err "block " b "'s arguments are " (k/pr-data ts) " where the code before gives " (k/pr-data st))))
+        used (volatile! (sorted-set))
+        lab (fn [i] (vswap! used conj i) (list 'at i))
+        block-lab (fn [b] (lab (start b)))
+        tab-lab (fn [l] (lab (or (labels l) (lift-err "no operation has the label " l))))
+        local (fn [x] (if (and (map? x) (= [:local] (keys x))) (:local x) (lift-err "a table's local is {:local N}, not " (k/pr-data x))))
         body (mapv (fn [insn]
                      (case (first insn)
                        tableswitch (-> insn (update 1 block-lab) (update 4 #(mapv block-lab %)))
                        lookupswitch (-> insn (update 1 block-lab) (update 2 #(mapv (fn [[m t]] [m (block-lab t)]) %)))
                        (if (targets-of insn) (update insn 1 block-lab) insn)))
                    insns)
-        vt (fn [t] (if (and (vector? t) (= :uninit (first t))) [:uninit (tab-lab (second t))] t))
+        handlers (mapv (fn [[s e h c]] [(lab s) (lab e) (lab h) c]) hs)
+        vt (fn [t] (let [t (t->vt t)] (if (and (vector? t) (= :uninit (first t))) [:uninit (tab-lab (second t))] t)))
         fs (mapv (fn [[p ls st kd]] (cond-> [(lab p) (mapv vt ls) (mapv vt st)] kd (conj kd))) frames)
-        _ (when (and (seq fs) (not (some #{'(StackMapTable)} (:attrs code)))) (lift-err "frames, and no StackMapTable among the code's attributes"))
-        tables (mapv (fn [[h & items :as a]]
-                       (case h
-                         StackMapTable (apply list h fs)
-                         LineNumberTable (apply list h (map (fn [[l x]] [(tab-lab l) x]) items))
-                         (LocalVariableTable LocalVariableTypeTable) (apply list h (map (fn [[s e & xs]] (into [(tab-lab s) (tab-lab e)] xs)) items))
-                         (RuntimeVisibleTypeAnnotations RuntimeInvisibleTypeAnnotations)
-                         (apply list h (map (fn [[tt info path ann]]
-                                              [tt (cond (#{0x40 0x41} tt) (mapv (fn [[s e i]] [(tab-lab s) (tab-lab e) i]) info)
-                                                        (code-targets tt) (assoc info 0 (tab-lab (first info)))
-                                                        :else info)
-                                               path ann])
-                                            items))
-                         a))
-                     (:attrs code))
+        _ (when (and (seq fs) (not smt?)) (lift-err "frames, and no StackMapTable among the code's attributes"))
+        tables (->> (:attrs code)
+                    (mapv (fn [[h & items :as a]]
+                            (case h
+                              StackMapTable (apply list h fs)
+                              LineNumberTable (apply list h (map (fn [[l x]] [(tab-lab l) x]) items))
+                              CharacterRangeTable (apply list h (map (fn [[s e & xs]] (into [(tab-lab s) (tab-lab e)] xs)) items))
+                              (LocalVariableTable LocalVariableTypeTable) (apply list h (map (fn [[s e n d x]] [(tab-lab s) (tab-lab e) n d (local x)]) items))
+                              a)))
+                    (on-type-annotations
+                      (fn [tt info]
+                        (cond (#{0x40 0x41} tt) (mapv (fn [[s e x]] [(tab-lab s) (tab-lab e) (local x)]) info)
+                              (= tt 0x42) [(or (row-at (first info)) (lift-err "a type annotation of exception table row " (first info) ", which no prompt has"))]
+                              (code-targets tt) (assoc info 0 (tab-lab (first info)))
+                              :else info))))
         names (into {} (map-indexed (fn [i p] [p (sym/label-symbol i)])) @used)
         named (fn named [x] (cond (and (seq? x) (= 'at (first x))) (names (second x))
                                   (vector? x) (mapv named x) (seq? x) (apply list (map named x)) :else x))]
     [(select-keys code [:max-stack :max-locals])
      (apply list 'insns (concat (mapcat (fn [i x] (if (names i) [(names i) (named x)] [(named x)])) (range) body) (when (names n) [(names n)])))
-     (apply list 'handlers (map named hs))
+     (apply list 'handlers (map named handlers))
      (apply list 'attrs (map named tables))]))
+
+(def ^:private ^:dynamic *problems* "The class file's check (problems): what is refused, collected; nil in the lift, which stops at the first." nil)
+
+(defn- same [what x y] (when-not (= x y) (lift-err what " is " (k/pr-data x) " where the class file's is " (k/pr-data y))))
+
+(defn- hold-bytes
+  "The symbolic forms S of a unit with bytes nobody reads (an attribute repr/jvm does not know), whose indices and offsets no one can
+  change with the rest: refused unless the constant pool begins with PINS, all of the file's, and the CODES' instructions
+  ({METHOD :starts}) stand where they stood."
+  [s pins codes]
+  (let [f (try (asm/assemble s) (catch Exception e (lift-err (.getMessage e)))) es (sym/pool-entries f)]
+    (when-not (and (seq pins) (= 1 (ffirst pins)) (= pins (take (count pins) es)))
+      (lift-err "an attribute of unknown bytes, whose indices are the file's own constant pool's, and that pool has changed"
+                (when-let [[[k e] [_ e2]] (first (remove (fn [[a b]] (= a b)) (map vector pins (concat es (repeat nil)))))] (str " (entry " k " was " (k/pr-data e) ", is " (k/pr-data e2) ")"))))
+    (doseq [[i starts] codes]
+      (when-not (= starts (mapv first (rest (nth (first (filter #(= 'Code (first %)) (drop 2 (nth (nth f 5) (inc i))))) 3))))
+        (lift-err "an attribute of unknown bytes in the code of method " i ", whose instructions have moved")))))
 
 (defn lift-unit
   "A unit's class file as symbolic forms; arbace.repr.jvm/assemble makes the class file of them."
   [{:keys [forms]}]
   (let [[o & more] (filter k/op? forms)
         _ (when-not (and o (nil? more) (= 'unit.java (k/op-name o)) (:classfile (attrs-of o))) (lift-err "a unit that is not one class file's unit.java"))
-        at (file-strings (attrs-of o)) [c & cs] (:classes at) file (:classfile at) this (iname (:name c))
-        rs (volatile! (seq (map vector (:methods at) (file-strings (vec (regions-of o))))))
+        at (file-strings (attrs-of o)) [c & cs] (:classes at) file (:classfile at)
         _ (when (or (nil? c) cs) (lift-err "a class file of " (count (:classes at)) " classes"))
+        _ (only "the unit" at [:name :methods :classes :classfile])
+        _ (only ":classfile" file [:major :minor :magic :attrs :unreferenced :trailing :method-order :none :pins])
+        _ (only "the class" c [:name :kind :flags :super :interfaces :fields :methods])
+        this (iname (:name c))
+        _ (same "the unit's :name" (:name at) (:name c))
+        _ (same "the class's :kind" (:kind c) (class-kind (:flags c) (:attrs file)))
+        rs (volatile! (seq (map vector (:methods at) (file-strings (vec (regions-of o))))))
         _ (when-not (= (count (:methods at)) (count (regions-of o))) (lift-err (count (:methods at)) " methods and " (count (regions-of o)) " regions"))
         method (fn [{:keys [name desc flags attrs code] :as m}]
+                 (only (str "the method " name desc) m [:name :desc :flags :attrs :code])
                  (when-not (= (boolean code) (boolean (some #{'(Code)} attrs))) (lift-err name desc "'s code and its place among its attributes do not agree"))
                  (let [form (cond (nil? code) nil
-                                  (:kept code) (:form code)
+                                  (:kept code) (do (only (str "the kept method " name desc) code [:kept :form]) (:form code))
                                   :else (let [[id r] (first @rs)]
                                           (when-not (= id [(:name c) (str name desc)]) (lift-err "the region of " (k/pr-data id) " where " name desc "'s is due"))
                                           (vswap! rs next)
-                                          (apply list 'Code (try (lift-code this m r code)
-                                                                 (catch Exception e (if (:core/jvm (ex-data e)) (refuse :lift (.getMessage e) " (method " name desc ")") (throw e)))))))]
-                   (apply list 'method {:access flags :name name :desc desc} (map #(if (= '(Code) %) form %) attrs))))
+                                          (apply list 'Code (try (lift-code this (:major file) m r code)
+                                                                 (catch Exception e (if (:core/jvm (ex-data e))
+                                                                                      (let [w (str (.getMessage e) " (method " name desc ")")]
+                                                                                        (if *problems* (do (vswap! *problems* conj w) nil) (refuse :lift w)))
+                                                                                      (throw e)))))))
+                       throws (rest (first (filter #(= 'Exceptions (first %)) attrs)))]
+                   (apply list 'method {:access flags :name name :desc desc}
+                          (map #(if (= '(Code) %) form %) (on-type-annotations (fn [tt info] (if (= tt 0x17) [(place-of "the exception" throws (first info))] info)) attrs)))))
         methods (mapv method (:methods c))
-        choices (concat (when (:method-order file) [(apply list 'method-order (:method-order file))])
-                        (when (:pins file) [(apply list 'pins (:pins file))]))]
-    (when @rs (lift-err "a region of no method"))
-    (apply list
-           (concat ['jvm/class
-                    (cond-> {:minor (:minor file) :major (:major file) :access (:flags c) :this this :super (when (:super c) (iname (:super c)))
-                             :interfaces (mapv iname (:interfaces c))}
-                      (:magic file) (assoc :magic (:magic file)))
-                    (apply list 'fields (map (fn [{:keys [name desc flags attrs]}] (apply list 'field {:access flags :name name :desc desc} attrs)) (:fields c)))
-                    (apply list 'methods methods)
-                    (apply list 'attrs (:attrs file))]
-                   (when (:unreferenced file) [(apply list 'unreferenced (:unreferenced file))])
-                   (when (:trailing file) [(list 'trailing (:trailing file))])
-                   (when (seq choices) [(apply list 'choices choices)])))))
+        _ (when @rs (lift-err "a region of no method"))
+        ;; the methods' order and the pins are the pool's spelling: a method gone leaves its place, a new one comes last
+        order (when (:method-order file)
+                (let [ns (method-names (:methods c)) at (zipmap ns (range)) os (keep at (:method-order file))]
+                  (when-not (or (empty? os) (apply distinct? os)) (lift-err "a method twice in :method-order"))
+                  (concat os (remove (set os) (range (count ns))))))
+        choices (concat (when (seq order) [(apply list 'method-order order)])
+                        (when (:pins file) [(apply list 'pins (:pins file))]))
+        attrs (on-type-annotations (fn [tt [x :as info]] (if (and (= tt 0x10) (not= x 0xffff)) [(place-of "the interface" (:interfaces c) x)] info)) (:attrs file))
+        numbers (mapv #(nth % 2 nil) (mapcat rest (filter #(= 'BootstrapMethods (first %)) attrs)))
+        _ (when-not (and (every? nat-int? numbers) (or (empty? numbers) (apply distinct? numbers)))
+            (lift-err "the bootstrap methods' numbers are " (k/pr-data numbers)))
+        at-row (merge (into {} (for [i (:none file) :when (>= (long i) (count numbers))] [i i])) (zipmap numbers (range)))
+        s (apply list
+                 (concat ['jvm/class
+                          (cond-> {:minor (:minor file) :major (:major file) :access (:flags c) :this this :super (when (:super c) (iname (:super c)))
+                                   :interfaces (mapv iname (:interfaces c))}
+                            (:magic file) (assoc :magic (:magic file)))
+                          (apply list 'fields (map (fn [{:keys [name desc flags attrs] :as f}]
+                                                     (only (str "the field " name) f [:name :desc :flags :attrs])
+                                                     (apply list 'field {:access flags :name name :desc desc} attrs))
+                                                   (:fields c)))
+                          (apply list 'methods methods)
+                          (apply list 'attrs (on-bootstraps (fn [rows] (map #(subvec % 0 2) rows)) attrs))]
+                         (when (:unreferenced file) [(apply list 'unreferenced (:unreferenced file))])
+                         (when (:trailing file) [(list 'trailing (:trailing file))])
+                         (when (seq choices) [(apply list 'choices choices)])))
+        s (if (or (seq numbers) (seq (bootstrap-numbers s)))
+            (renumber (fn [i] (or (at-row i) (lift-err "no bootstrap method has the number " i))) s)
+            s)]
+    (when (and (not (seq (some-> *problems* deref))) (some #(and (seq? %) (= 'attr (first %)) (raw-bytes? %)) (tree-seq seq? seq s)))
+      (hold-bytes s (vec (section (first (filter #(and (seq? %) (= 'choices (first %))) s)) 'pins))
+                  (keep-indexed (fn [i m] (when-let [x (:starts (:code m))] [i x])) (:methods c))))
+    s))
+
+(defn problems
+  "What the kernel's check (arbace.kernel.control/unit-problems) refuses in a class file's unit, by name: all that the lift would."
+  [u]
+  (binding [*problems* (volatile! [])]
+    (let [last-one (try (lift-unit u) nil (catch Exception e (if (:core/jvm (ex-data e)) (.getMessage e) (throw e))))]
+      (mapv #(str "class file: " (str/replace-first % "lift: " "")) (cond-> @*problems* last-one (conj last-one))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the judge (§43.4)
@@ -960,9 +1222,6 @@
           (instance? Throwable b2) (str "assemble: " (msg b2))
           :else (str "encoding: " (or (try (first-diff "" (full/decode b2) f) (catch Exception e (msg e))) "other bytes")))))
 
-(defn- undefined-ops [defs u]
-  (distinct (for [[_ o] (k/all-ops (filter k/op? (:forms u))) :let [nm (str (k/op-name o))] :when (not (contains? defs nm))] nm)))
-
 (defn judge-text
   "A unit's text judged against its class file's bytes B: nil, or the first reason it fails. WHOLE?: the unit must also be what the
   lifted class file lowers to (what the lift does not read: locations, types, values' names)."
@@ -972,8 +1231,8 @@
       (seq (:problems ru)) (str "unit: " (first (:problems ru)))
       (not= text (k/print-unit ru)) "unit: printed again, other bytes"
       (not= text (String. (.getBytes text "UTF-8") "UTF-8")) "unit: its text is no UTF-8"
-      (seq (undefined-ops defs ru)) (str "check: " (first (undefined-ops defs ru)) " is defined by no table of the core")
-      (seq (ctl/unit-problems defs ru)) (str "control: " (first (ctl/unit-problems defs ru)))
+      ;; not (ctl/unit-problems defs ru): its class file's problems are what the lift refuses next
+      (seq (ctl/op-problems defs ru)) (str "control: " (first (ctl/op-problems defs ru)))
       :else
       (let [s (try (lift-unit ru) (catch Exception e (msg e)))]
         (if (string? s)
@@ -1037,25 +1296,75 @@
     (when-not (.find m) (refuse :control "control: no " re))
     (str (subs s 0 (.start m)) (f (re-groups m)) (subs s (.end m)))))
 
+(defn- edit-text "One EDIT of edits.edn." ^String [^String s [k a b c]]
+  (let [line (fn [^String x] (let [i (.indexOf s x)] (when (neg? i) (refuse :control "control: no " x)) (inc (.lastIndexOf s "\n" i))))]
+    (case k
+      :sub (swap1 s a b)
+      :in (let [i (.indexOf s ^String a)] (when (neg? i) (refuse :control "control: no " a)) (str (subs s 0 i) (swap1 (subs s i) b c)))
+      :del (drop-line s a)
+      :all (do (line a) (str/replace s a b))
+      :out (let [i (.indexOf s ^String a) j (.indexOf s ^String b (inc i))] (when (or (neg? i) (neg? j)) (refuse :control "control: no " a)) (str (subs s 0 i) (subs s j)))
+      :nops (let [i (line b)] (str (subs s 0 i) (str/join (for [x (range a)] (str "      (op [] core.nop [] :id " (+ 100000 (long x)) ")\n"))) (subs s i))))))
+
+(defn- normal
+  "A unit's operation with what a change moves set aside: ids, locations, the pool's spelling; the values, blocks and labels of each
+  method numbered as they come."
+  [o]
+  (let [walk (fn walk [nm x]
+               (cond (symbol? x) (let [s (str x)]
+                                   (cond (.startsWith s "%") (nm :v x) (re-matches #"[bp]\d+(\.\d+)?" s) (nm :b x) (re-matches #"L\d+" s) (nm :l x) :else x))
+                     (map? x) (mapv (fn [[k v]] [k (walk nm v)]) (sort-by (comp str key) (dissoc x :pins :method-order :unreferenced)))
+                     (vector? x) (mapv #(walk nm %) x)
+                     (seq? x) (loop [xs (seq x) out []]
+                                (cond (nil? xs) out
+                                      (#{:id :loc} (first xs)) (recur (nnext xs) out)
+                                      :else (recur (next xs) (conj out (walk nm (first xs))))))
+                     :else x))
+        fresh (fn [x] (let [names (volatile! {})] (walk (fn [k x] (or (@names x) (let [y [k (count @names)]] (vswap! names assoc x y) y))) x)))
+        at (attrs-of o) ms (:methods (first (:classes at)))]
+    [(mapv (fn [r c] (fresh [r c])) (regions-of o) (keep #(when-not (:kept (:code %)) (:code %)) ms))
+     (fresh (update at :classes (fn [cs] (mapv (fn [c] (assoc c :methods (mapv #(dissoc % :code) (:methods c)))) cs))))]))
+
+(defn judge-edit
+  "A changed unit's TEXT: the refusal's reason, or, when WANT says it prints, nil or why its class file's own unit is not the changed one."
+  [defs text want]
+  (let [ru (k/read-unit (str/replace-first text #":next-id \d+" ":next-id 999999"))
+        ps (concat (:problems ru) (ctl/unit-problems defs ru))
+        s (try (lift-unit ru) (catch Exception e (if (:core/jvm (ex-data e)) (msg e) (throw e))))]
+    (cond
+      ;; the kernel's check and the lift refuse the same units
+      (not= (boolean (seq ps)) (string? s)) (str "the kernel's check: " (or (first ps) "none") "; the lift: " (if (string? s) s "none"))
+      (seq ps) (str/join " | " ps)
+      :else
+      (let [b (try (jvm/assemble s) (catch Exception e (msg e)))]
+        (if (or (string? b) (string? want))
+          (if (string? b) b "accepted")
+          (let [u2 (lower-class (full/decode b)) t2 (k/print-unit u2) texts (when (vector? want) (rest want))]
+            (cond
+              (seq (:kept u2)) (str "kept: " (first (:kept u2)))
+              (some #(not (str/includes? t2 %)) texts) (str "its class file's unit has no " (first (remove #(str/includes? t2 %) texts)))
+              (and (empty? texts) (not= (normal (first (filter k/op? (:forms ru)))) (normal (first (filter k/op? (:forms u2)))))) "its class file's unit is another"
+              :else nil)))))))
+
 (def controls
   "[NAME FIXTURE EDIT WANT DOC]: EDIT a function of the unit's text, or a mutant's keyword (*fault*); the judge's reason must
-  hold WANT."
+  hold WANT. The changes a pass may make, and what is refused of them, are the fixtures' edits.edn."
   [["swapped-successor" "hand.ae" #(re1 % #"(cf\.cond-br \[[^\]]*\] :succ )\[(\S+) (\S+)\]" (fn [[_ a x y]] (str a "[" y " " x "]"))) "its second successor"
     "a conditional branch's successors swapped"]
    ["constant-changed" "hand.ae" #(swap1 % ":string \"n=\"" ":string \"m=\"") "content: " "a constant's string changed"]
-   ["local-changed" "hand.ae" #(swap1 % "place.get [] :attrs {:local 0" "place.get [] :attrs {:local 1") "content: " "a load of another local"]
+   ["local-changed" "hand.ae" #(swap1 % "place.get [] :attrs {:local 0" "place.get [] :attrs {:local 1") "reads local 1 as i32 where it is (top)" "a load of another local"]
    ["operand-swapped" "hand.ae" #(re1 % #"jvm\.call-site \[(\S+) (\S+)\]" (fn [[_ a b]] (str "jvm.call-site [" b " " a "]"))) "are not the stack's top"
     "a call site's operands swapped"]
-   ["op-removed" "hand.ae" #(drop-line % "core.nop") "content: " "a frame's operation removed"]
-   ["op-undefined" "hand.ae" #(swap1 % " jvm.call-site " " jvm.call-sitex ") "defined by no table" "an operation no table defines"]
+   ["op-removed" "hand.ae" #(drop-line % "core.nop") "no frame at instruction 5" "a frame's operation removed"]
+   ["op-undefined" "hand.ae" #(swap1 % " jvm.call-site " " jvm.call-sitex ") "no operation of the core's tables" "an operation no table defines"]
    ["line-changed" "hand.ae" #(swap1 % ":loc [:jvm 0 3]" ":loc [:jvm 0 4]") "not its class file's lowering" "a location's line changed"]
-   ["frame-local" "hand.ae" #(swap1 % ":locals [\"I\"]" ":locals [\"J\"]") "content: " "a frame's local of another type"]
+   ["frame-local" "hand.ae" #(swap1 % ":locals [\"I\"]" ":locals [\"J\"]") "states local 0 \"J\" where it is \"I\"" "a frame's local of another type"]
    ["frame-stack" "hand.ae" #(re1 % #"\(block b6 \[\[(%\d+) \"Ljava/lang/String;\"\]" (fn [[_ a]] (str "(block b6 [[" a " \"Ljava/lang/Object;\"]"))) "content: "
     "a block's argument of another type, its frame's stack"]
-   ["bootstrap-moved" "hand.ae" #(swap1 % ":bootstrap 0" ":bootstrap 1") "content: " "a call site's bootstrap index changed"]
+   ["bootstrap-moved" "hand.ae" #(swap1 % ":bootstrap 0" ":bootstrap 1") "no bootstrap method has the number 1" "a call site's bootstrap index changed"]
    ["fall-dropped" "hand.ae" #(drop-line % "cf.br [%6 %7] :succ [b6]") "no terminator" "a fall removed"]
    ["spacing" "hand.ae" #(swap1 % "(op " "(op  ") "printed again" "a space added"]
-   ["rows-exchanged" "insns.ae" #(-> % (swap1 ":rows [0 1]" ":rows [1 0]")) "content: " "two rows of the exception table exchanged"]
+   ["rows-exchanged" "insns.ae" #(-> % (swap1 ":rows [0 1]" ":rows [1 0]")) "are not ascending" "two rows of the exception table exchanged"]
    ["row-missing" "insns.ae" #(re1 % #":succ \[(b\d+) b\d+\] (:regions[^\n]*)" (fn [[_ a r]] (str ":succ [" a "] " r))) "are not as many" "a handler taken out of a prompt"]
    ["catch-changed" "insns.ae" #(swap1 % ":catch [\"java.lang.ArithmeticException\"" ":catch [\"java.lang.Error\"") "content: " "a row of another class"]
    ["enc-ldc" "insns.ae" #(re1 % #":attrs \{:enc \"ldc_w\" " (fn [_] ":attrs {")) "encoding: " "an ldc_w made an ldc"]
@@ -1074,7 +1383,7 @@
    ["ordinal" "attrs.ae" #(re1 % #" :ord 1" (fn [_] "")) "content: " "a member's second entry made its first"]
    ["surrogate" "attrs.ae" #(swap1 % "(mutf8 \"eda08078\")" "(mutf8 \"eda08178\")") "content: " "a string that UTF-8 cannot hold changed"]
    ["pool-entry-moved" "attrs.ae#3" #(swap1 % ":pins [[1 " ":pins [[3 ") "encoding: " "an entry of the constant pool moved"]
-   ["order-left-out" "attrs.ae#4" #(swap1 % ":method-order [1 0] " "") "encoding: " "the methods' order left to the assembler"]
+   ["order-left-out" "attrs.ae#4" #(swap1 % ":method-order [\"two()V\" \"one()V\"] " "") "encoding: " "the methods' order left to the assembler"]
    ["mutant-range" "insns.ae" :drop-range "an exception table of " "a lowering that drops the exception table's last row"]
    ["mutant-successor" "insns.ae" :swap-succ "second successor" "a lowering that swaps a branch's successors"]
    ["mutant-pool" "attrs.ae#3" :pool-order "encoding: " "a lowering that drops the pool's first pin"]
@@ -1095,6 +1404,10 @@
 (def kept-methods
   "The fixtures' methods that have no form here, each by its class: a fixture that keeps another, or none, fails."
   '{"handlers.ae" [["ov(II)V" :row-order]] "handlers-49.ae" [["ov(II)V" :row-order]]
+    "jsr-51.ae" [["main([Ljava/lang/String;)V" :frame]]
+    "legal.ae" [["deadunder([Ljava/lang/String;)V" :stack] ["deadend([Ljava/lang/String;)V" :falls-off] ["jsr-pop([Ljava/lang/String;)V" :stack]
+                ["interleaved([Ljava/lang/String;)V" :row-order]]
+    "legal.ae#1" [["lateinner([Ljava/lang/String;)V" :row-order]]
     "kept.ae" [["crossing()V" :crossing] ["roworder()V" :row-order] ["range()V" :range] ["underflow()V" :stack] ["split()V" :stack]
                ["uneven(I)V" :stack] ["frame()V" :frame] ["falls()V" :falls-off] ["ret()V" :jsr] ["dotted()V" :name] ["desc()V" :desc]
                ["operand()V" :operand]]})
@@ -1109,15 +1422,18 @@
                       [(java.io.File. (str root "/test/jvm/fixtures/J.ae"))])
         fx (vec (mapcat read-fixtures files))
         by-name (into {} fx)
-        hand (k/print-unit (lower-class (full/decode (by-name "hand.ae"))))
-        cf (java.io.File. (str dir "/hand.core"))
-        _ (when write? (spit cf hand))
+        core (fn [nm] (java.io.File. (str dir "/" nm ".core")))
+        whole (into {} (for [nm ["hand" "types"]] [nm (k/print-unit (lower-class (full/decode (by-name (str nm ".ae")))))]))
+        _ (when write? (doseq [[nm t] whole] (spit (core nm) t)))
+        edits (k/read-forms (slurp (str dir "/edits.edn")))
+        texts (memoize (fn [f] (k/print-unit (lower-class (full/decode (by-name f))))))
         tp (table-problems)
         n (count ops/by-name)]
     (vec (concat
            [[:sample "the table" (empty? tp) (str n " instructions; " (or (first tp) "one to one"))]
             (let [u (uncovered (map second fx))] [:sample "one of each" (empty? u) (if (empty? u) "every instruction and every attribute repr/jvm reads is in a fixture" (str "in no fixture: " (str/join " " u)))])
-            [:sample "hand.core" (= hand (when (.exists cf) (slurp cf))) "CRS23-DESIGN.md §4's method, its unit byte for byte"]]
+            (let [f (core "hand")] [:sample "hand.core" (= (whole "hand") (when (.exists f) (slurp f))) "CRS23-DESIGN.md §4's method, its unit byte for byte"])
+            (let [f (core "types")] [:sample "types.core" (= (whole "types") (when (.exists f) (slurp f))) "types that only the code gives, their unit byte for byte"])]
            (for [[nm b] fx :let [[r c d kept] (judge-bytes defs b true)]]
              [:sample nm (and (= r :pass) (= (mapv #(vec (take 2 %)) kept) (get kept-methods nm []))) (str (name r) (when (not= r :pass) (str " " (name c) ": " d)) (when (seq kept) (str "; kept " (str/join ", " (map (fn [[m c w]] (str m " " (name c) ": " w)) kept)))) " (" (alength ^bytes b) " bytes)")])
            (for [[nn f edit want doc] controls]
@@ -1126,7 +1442,10 @@
                             (or (when-let [[m c w] (first (:kept u))] (str "kept: " m " " (name c) ": " w))
                                 (judge-text defs (if (keyword? edit) t (edit t)) b true)))
                           (catch Exception e (str "threw: " (msg e))))]
-               [:control nn (boolean (and m (or (= want "control: no") (not (str/includes? m "control: no"))) (str/includes? m want))) (str doc ": " (or m "accepted"))]))))))
+               [:control nn (boolean (and m (or (= want "control: no") (not (str/includes? m "control: no"))) (str/includes? m want))) (str doc ": " (or m "accepted"))]))
+           (for [[nn f want doc & es] edits]
+             (let [m (try (judge-edit defs (reduce edit-text (texts f) es) want) (catch Exception e (str "threw: " (msg e))))]
+               [:edit nn (if (string? want) (boolean (and m (str/includes? m want))) (nil? m)) (str doc ": " (or m "printed"))]))))))
 
 (def ^:private zips (atom {}))
 (defn- source-bytes "The bytes of SOURCE: a file's path, or JAR!ENTRY read in place." ^bytes [^String src]
