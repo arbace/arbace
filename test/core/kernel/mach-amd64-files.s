@@ -1,7 +1,9 @@
 # amd64 on the flat dialect (doc/core/SPEC.md §47.11; CRS23 mach-real-amd64, zlib's minigzip): open with O_CREAT, write, close; open again,
-# fcntl(F_GETFL), readv into two buffers, close; unlink, and open once more, which fails with ENOENT. Passed on to crt, as Linux takes
-# them. The status: the bytes read back (5 + 3), plus F_GETFL's access mode (O_RDONLY, 0), plus 30 when the last open gave -ENOENT. Linux: 38.
-# exit: 38
+# fcntl(F_GETFL), readv into two buffers, close; unlink, and open once more, which fails with ENOENT; clock_gettime(CLOCK_REALTIME), a time
+# after 2023-11 (a bound, never the time itself), and rmdir of the removed name, ENOENT. Passed on to crt, as Linux takes
+# them. The status: the bytes read back (5 + 3), plus F_GETFL's access mode (O_RDONLY, 0), plus 30 when the last open gave -ENOENT, plus 1 for
+# the time, plus 2 for rmdir's ENOENT. Linux: 41.
+# exit: 41
 	.text
 	.globl	_start
 	.type	_start,@function
@@ -49,7 +51,22 @@ _start:	movl	$2, %eax
 	cmpq	$-2, %rax
 	jne	1f
 	addq	$30, %r12
-1:	movq	%r12, %rdi
+1:	movl	$228, %eax
+	xorl	%edi, %edi		# CLOCK_REALTIME
+	movq	$ts, %rsi
+	syscall
+	testq	%rax, %rax
+	jne	2f
+	cmpq	$1700000000, ts
+	jl	2f
+	addq	$1, %r12
+2:	movl	$84, %eax
+	movq	$name, %rdi
+	syscall
+	cmpq	$-2, %rax
+	jne	3f
+	addq	$2, %r12
+3:	movq	%r12, %rdi
 	movl	$60, %eax
 	syscall
 	.data
@@ -60,3 +77,5 @@ iov:	.quad	buf1, 5, buf2, 3
 	.bss
 buf1:	.zero	8
 buf2:	.zero	8
+	.p2align 3
+ts:	.zero	16
