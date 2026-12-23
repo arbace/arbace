@@ -11,10 +11,11 @@
 
   It is evidence at the points tried, as good as the meaning table, which the processor judges (SPEC §46.3), never this.
 
-  -main unit ROOT OUT [--all]                 the cases' unit for tools/flatrun; prints PLAIN ALL, its rows
-  -main check ROOT ISA ANSWERS TRAPS [THREADS] [--all]    ANSWERS the record of the rows that do not trap, TRAPS a line for each of the others;
+  -main unit ROOT OUT [--all|--sample]                 the cases' unit for tools/flatrun; prints PLAIN ALL, its rows
+  -main check ROOT ISA[,ISA] ANSWERS TRAPS [THREADS] [--all|--sample]    ANSWERS the record of the rows that do not trap, TRAPS a line for each of the others;
                                               its status 0 when every result is a judged equal or listed in test/core/templates/ISA.edn
-  -main gaps ROOT ISA ANSWERS TRAPS [THREADS] [--all]     what is not judged now, WHAT N a line, for that list"
+  -main gaps ROOT ISA[,ISA] ANSWERS TRAPS [THREADS] [--all]     what is not judged now, WHAT N a line, for that list
+  -main cover ROOT ISA[,ISA] ANSWERS TRAPS [THREADS]     a whole check, and test/core/templates/ISA-sample.edn made of it"
   (:require [arbace.kernel :as k]
             [arbace.kernel.asm.amd64 :as amd64]
             [arbace.kernel.asm.arm64 :as arm64]
@@ -531,7 +532,7 @@
     (loop [[[c p] & more :as rs] plain at 16 m (transient {})]
       (if (nil? (seq rs))
         (do (when-not (= at (alength b)) (throw (ex-info (str "the evaluator's record has " (alength b) " bytes, not " at) {})))
-            [(le b 0) (le b 8) (into (persistent! m) (map (fn [[c p] line]
+            [(le b 0) (le b 8) (into (into (persistent! m) (for [c cs p (:points c) :when (:outside p)] [[(:id c) p] {:fault "a range no window holds"}])) (map (fn [[c p] line]
                                                                        (when-not (re-find #"^flatrun: (fault|internal): " line) (throw (ex-info (str "the evaluator does not trap at " (:title c) ", " (pr-str p) ": " (pr-str line)) {})))
                                                                        [[(:id c) p] {:fault line :panic (str/starts-with? line "flatrun: internal: ")}])
                                                                      bad faults))])
@@ -558,15 +559,15 @@
                                                                ;; the countdown out at the entry, at a loop's second turn, or never
                                                                :poll ([1000 2 1 1000] (rem (+ id (long j)) 4))} p mine)
                           acc (cond-> (reduce (fn [a k] (update a k + (get x k 0))) (update acc :runs inc) [:asked :stepped :unseen]) loose (update :loose inc) none (-> (update :unknown inc) (update-in [:none none] (fnil inc 0))) (:panic (answers [id p])) (update :panics inc))]
-                      (if why (reduced (assoc acc :bad (str why ", at " (pr-str (:i p)) (when (some #{:f} (flatten (:body cs))) "")))) (do (when-not none (vswap! seen into @mine)) (assoc acc :seen @seen)))))
-                  {:runs 0 :asked 0 :stepped 0 :unseen 0 :loose 0 :unknown 0 :panics 0 :none {} :seen #{}} (map-indexed vector (few (:points cs)))))))))
+                      (if why (reduced (assoc acc :bad-at j :bad (str why ", at " (pr-str (:i p)) (when (some #{:f} (flatten (:body cs))) "")))) (let [new (when-not none (remove @seen @mine))] (vswap! seen into new) (cond-> (assoc acc :seen @seen) (seq new) (update :firsts conj [j (vec new)]))))))
+                  {:runs 0 :asked 0 :stepped 0 :unseen 0 :loose 0 :unknown 0 :panics 0 :none {} :seen #{} :firsts []} (map (fn [p] [(:j (meta p)) p]) (cond->> (few (:points cs)) (:exe mode) (remove :outside)))))))))
 
 (defn- changing
   "A change of a case's items: the first whose instruction is MNEMONIC, written by the emitter's function IN, becomes the instructions F gives
-  of it (none: left out), each said to be of the same place."
+  of it (none: left out), each said to be of the same place. MNEMONIC may be a test of the form."
   [mnemonic in f]
   (fn [items]
-    (let [hit? (fn [it] (and (= :ins (first it)) (= mnemonic (first (peek it))) (= in (second (::site (meta (peek it)))))))
+    (let [hit? (fn [it] (and (= :ins (first it)) (if (symbol? mnemonic) (= mnemonic (first (peek it))) (mnemonic (peek it))) (= in (second (::site (meta (peek it)))))))
           [a [it & b]] (split-with (complement hit?) items)]
       (when-not it (throw (ex-info (str "the control's template has no " mnemonic " of " in) {})))
       (vec (concat a (map #(vector :ins (with-meta % (meta (peek it)))) (f (peek it))) b)))))
@@ -578,6 +579,20 @@
     (second (reduce (fn [[after out] it]
                       [(and (= :ins (first it)) (= (symbol mnemonic) (first (peek it))) (= in (second (::site (meta (peek it))))))
                        (conj out (if (and after (= :br (first it))) (assoc it 2 (with-meta f (meta (peek it)))) it))])
+                    [false []] items))))
+
+(defn- branching
+  "A change of a case's items: every branch by the instruction FROM one by TO."
+  [from to]
+  (fn [items] (mapv (fn [it] (if (and (= :br (first it)) (= from (first ((peek it) 0)))) (let [f (peek it)] (assoc it 2 (with-meta (fn [t] (apply list to (rest (f t)))) (meta f)))) it)) items)))
+
+(defn- untested
+  "A change of a case's items: the branch right after each instruction of the emitter's function IN that TEST holds of left out."
+  [in test]
+  (fn [items]
+    (second (reduce (fn [[after out] it]
+                      (let [hit (and (= :ins (first it)) (= in (second (::site (meta (peek it))))) (test (peek it)))]
+                        [hit (if (and after (= :br (first it))) out (conj out it))]))
                     [false []] items))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -618,6 +633,9 @@
        ["a register a value is held in" "bin add i32, beside held values" held "the register of a value held" (changing 'addq "gen-bin" (fn [x] (if-let [q (first (filter #(not (coll? %)) (keys (::held (meta x)))))] [x (list 'movq (list 'reg q) '(imm 0))] [x])))]
        ["a variable's register" "bin add i32 of 1, in a loop" {:regs :loop} "a variable's register" (changing 'movslq "canon!" (fn [x] [x (list 'movq (list 'reg (first (remove coll? (::mapped (meta x))))) '(imm 0))]))]
        ["the windows' tests failing" "ld i64" held "asks for the evaluator's step of ld" (jumping "cmpq" "mem-access!" (fn [t] (list 'jmp (list 'mem {:disp t}))))]
+       ["the read-only window's end a byte late" "ld u32" held "no byte at" (changing #(and (= 'cmpq (first %)) (= 'imm (first (nth % 2)))) "ro-test!" (fn [[op a [_ k]]] [(list op a (list 'imm (inc (long k))))]))]
+       ["a range's end not tested" "copy 9" held "no byte at" (untested "host-range!" #(= '[cmpq (reg rcx)] (vec (take 2 %))))]
+       ["a branch on a float > taken on equal operands" "fcmp gt, a branch's condition" {:regs :loop} "gives" (branching 'jbe 'jb)]
        ["an operation the emitter refuses" "bin shl i64" {:held true :accepted (disj n/accepted 'bin)} "not judged, and not listed: step" nil]
        ["a division's trap of the wrong kind" "bin div i32" {:exe true} "traps otherwise than by" (changing 'divl "trap!" (fn [_] ['(movq (reg rax) (mem {:base rax}))]))]
        ["the result's slot off by 8" "bin sub i32" slots "writes slot" (changing 'movslq "canon!" (fn [x] [x '(movq (mem {:base rsi :disp 32}) (reg r8))]))]])
@@ -658,6 +676,10 @@
        ["a register a value is held in" "bin add i32, beside held values" held "the register of a value held" (changing 'add "gen-bin" (fn [f] (if-let [q (first (filter number? (keys (::held (meta f)))))] [f (zeroed q)] [f])))]
        ["a variable's register" "bin add i32 of 1, in a loop" {:regs :loop} "a variable's register" (changing 'sxtw "canon!" (fn [f] [f (zeroed (first (filter number? (::mapped (meta f)))))]))]
        ["the windows' tests failing" "ld i64" held "asks for the evaluator's step of ld" (jumping "cmp" "access-window!" (fn [off] (list 'b (list 'imm off))))]
+       ["the read-only window's end a byte late" "ld u32" held "no byte at" (changing #(and (= 'cmp (first %)) (= 'imm (first (nth % 2)))) "ro-test!" (fn [[op a [_ k]]] [(list op a (list 'imm (inc (long k))))]))]
+       ["a range's end not tested" "copy 9" held "no byte at" (untested "host-range!" #(= '[cmp (reg x17)] (vec (take 2 %))))]
+       ["a branch on a float > taken on equal operands" "fcmp gt, a branch's condition" {:regs :loop} "gives" (branching 'b.le 'b.lt)]
+       ["an exclusive store of another size than its load" "armw add i32 seq_cst" {:exe true} "a reserve-store of another address or size than its reserve-load's" (changing 'stlxr "atomic-op!" (fn [[_ & as]] [(cons 'stlxrh as)]))]
        ["an operation the emitter refuses" "bin shl i64" {:held true :accepted (disj n/accepted 'bin)} "not judged, and not listed: step" nil]
        ["a division's trap of the wrong kind" "bin div i32" {:exe true} "traps otherwise than by"
         (fn [items] (vec (mapcat (fn [it] (if (= [:rel "rt.fpe"] (take 2 it)) [[:ins (zeroed 16)] [:ins (list 'ldr (x 16) (list 'mem (x 16)))]] [it])) items)))]])
@@ -686,19 +708,30 @@
   {:alone [["held" {:held true}] ["executable" {:exe true}] ["slots" {:held false}] ["allocated" {:regs :block}] ["entered natively" {:native true}]]
    :among [["held" {:held true}] ["loop" {:regs :loop}] ["executable loop" {:exe true :regs :loop}]]})
 (defn- modes-of
-  "The modes a case is judged in, and which of its points in each: every one (ALL); else the first two and one of the others in turn, and of the
-  kinds with the most points the first mode has all, another a third and those that trap."
+  "The modes a case is judged in, and which of its points in each: every one (ALL); else the first two and one of the others in turn, the allocator's
+  as well for a kind that then looks in more windows, and of the kinds with the most points the first mode has all, another a third and those that trap."
   [all {:keys [id among exe-only kd]}]
   (let [ms (modes (if among :among :alone)) id (long id)]
     (cond exe-only [[(second ms) vec]]
           (or all among) (map #(vector % vec) ms)
           :else (map-indexed (fn [i m] [m (if (or (zero? (long i)) (not ('#{bin adds pdiff} kd))) vec (fn [ps] (vec (keep-indexed (fn [j p] (when (or (:traps p) (= (rem (+ (long j) id (long i)) 3) 0)) p)) ps))))])
-                             [(ms 0) (ms 1) (ms (+ 2 (rem id 3)))]))))
+                             (distinct (cond-> [(ms 0) (ms 1) (ms (+ 2 (rem id 3)))] (spare-windows kd) (conj (ms 3))))))))
+
+(defn- sample-path [root isa] (str root "/test/core/templates/" isa "-sample.edn"))
+(defn- entries [root isa] (read-string (slurp (sample-path root isa))))
+(defn- sample-work
+  "What a sample's ENTRIES have judged: [CASE [NAME MODE] FEW]; a control's case is the control's."
+  [cs entries]
+  (let [of (into {} (map (juxt (juxt (comp str :kd) :title) identity) cs))]
+    (for [[kd title mode js] entries :when (not= mode "control")
+          :let [c (of [kd title]) js (set js)]]
+      [c (or (first (filter #(= mode (first %)) (modes (if (:among c) :among :alone)))) (throw (ex-info (str "the sample's mode " mode " is none") {})))
+       (fn [ps] (filterv #(js (:j (meta %))) ps))])))
 
 (defn judge
-  "The cases CS judged: a result each case and mode, {:case :mode ...judge-case's}."
-  [cs as all threads]
-  (let [work (vec (for [c cs [m few] (modes-of all c)] [c m few])) n (count work) next (atom -1)]
+  "The cases CS judged: a result each case and mode, {:case :mode ...judge-case's}; the WORK given, or every case in its modes."
+  [cs as all threads & [work]]
+  (let [work (vec (or work (for [c cs [m few] (modes-of all c)] [c m few]))) n (count work) next (atom -1)]
     (->> (range threads)
          (mapv (fn [_] (future (loop [out []] (let [i (swap! next inc)] (if (>= i n) out (let [[c [nm mode] few] (work i)] (recur (conj out (assoc (judge-case c mode as few) :case c :mode nm))))))))))
          (mapcat deref) (sort-by (comp :id :case)) vec)))
@@ -744,53 +777,81 @@
   (let [then (into {} (mapcat second listed))] (vec (sort-by first (for [k (into (set (keys now)) (keys then)) :when (not= (now k 0) (then k 0))] [k (now k 0) (then k 0)])))))
 
 (defn- control
-  "[OK? NAME WHAT]: whether the check refuses the control's template for its reason, and what it said."
+  "[OK? NAME WHAT CASE POINT]: whether the check refuses the control's template for its reason, what it said, and at which point."
   [cs as listed [name title mode in-words change]]
   (let [c (or (first (filter #(= title (:title %)) cs)) (throw (ex-info (str "no case " title) {})))
         said (fn [r] (or (:bad r) (:unread r) (:refused r)
                          (when-let [[k] (first (filter #(not (contains? (into {} (mapcat second listed)) (first %))) (not-judged [(assoc r :case c)])))] (str "not judged, and not listed: " k))))
-        clean (said (judge-case c (dissoc mode :accepted) as vec)) why (said (binding [*fault* change] (judge-case c mode as vec)))]
+        clean (said (judge-case c (dissoc mode :accepted) as vec)) r (binding [*fault* change] (judge-case c mode as vec)) why (said r) j (or (:bad-at r) (:j (meta (first (:points c)))))]
     (cond clean [false name (str title ": the template itself is not judged right: " clean)]
           (nil? why) [false name (str title ": not refused")]
           (not (str/includes? why in-words)) [false name (str title ": refused for another reason: " why)]
-          :else [true name (str title ": " why)])))
+          :else [true name (str title ": " why) c j])))
+
+(defn- holds "What a sample must hold that a judged form shows: the templates it executed, its kind with its operator, its kind in its mode." [{:keys [case mode seen]}]
+  (into seen [[:operator (:kd case) (first (str/split (str (:title case)) #"[ ,]"))] [:mode (:kd case) mode]]))
+(defn- cover
+  "The sample of a whole run's RESULTS and CONTROLS, `entries`: the forms that hold the most not yet held first, until each thing the run's forms
+  hold is; each control's case at the point it is refused at. A form has the points that first executed what it is there for, its first and
+  its last, one at which the evaluator faults and one outside the windows."
+  [results controls]
+  (let [forms (mapv #(assoc % :holds (holds %)) (filter #(seq (:firsts %)) results))
+        points (fn [{:keys [case firsts]} wanted]
+                 (let [ps (:points case) j #(:j (meta %))]
+                   (into (sorted-set (j (first ps)) (j (peek ps))) (concat (keep (fn [[j ks]] (when (some wanted ks) j)) firsts) (take 1 (keep #(when (:traps %) (j %)) ps)) (take 1 (keep #(when (:outside %) (j %)) ps))))))
+        left (sort-by #(- (count (:holds %))) forms)
+        held (loop [want (reduce into #{} (map :holds forms)) out []]
+               (if (empty? want) out
+                   (let [[_ f] (reduce (fn [[n _ :as best] f] (if (<= (count (:holds f)) (long n)) (reduced best) (let [k (count (filter want (:holds f)))] (if (> k (long n)) [k f] best)))) [0 nil] left)]
+                     (recur (reduce disj want (:holds f)) (conj out [(str (:kd (:case f))) (:title (:case f)) (:mode f) (vec (points f want))])))))]
+    (vec (sort (concat held (distinct (for [[_ _ _ c j] controls] [(str (:kd c)) (:title c) "control" [j]])))))))
 
 (defn- kinds-without "The kinds the emitter takes and no case of CS is of: {WHAT 1}." [cs]
   (into {} (for [kd (remove (set (map :kd cs)) (tc/kinds))] [(str "kind " kd) 1])))
 
 (defn check
-  "ISA's templates judged: {:results :bad :now {WHAT N} :listed :templates N :controls}."
-  [root isa answers-path traps-path {:keys [all threads limit]}]
-  (let [cs (tc/cases all) as (answers cs answers-path (str/split-lines (slurp traps-path))) listed (read-string (slurp (str root "/test/core/templates/" isa ".edn")))]
+  "ISA's templates judged: {:results :bad :now {WHAT N} :listed :templates N :controls}; SAMPLE, the sample's forms and points alone."
+  [root isa answers-path traps-path {:keys [all threads limit sample]}]
+  (let [whole (tc/cases all) mine (when sample (entries root isa)) cs (if sample (tc/sampled whole (mapcat #(entries root %) (sort (keys isas)))) whole)
+        as (answers cs answers-path (str/split-lines (slurp traps-path))) listed (read-string (slurp (str root "/test/core/templates/" isa ".edn")))]
     (binding [*isa* (setup root isa)]
-      (let [rs (judge (if limit (limit cs) cs) as all threads) templates (templates-of (slurp (str root "/" (:source *isa*))))]
+      (let [rs (judge (if limit (limit cs) cs) as all threads (when sample (sample-work cs mine))) templates (templates-of (slurp (str root "/" (:source *isa*))))]
         {:results rs :bad (filterv #(or (:bad %) (:unread %) (:refused %)) rs) :listed listed :templates templates :seen (reduce into #{} (map :seen rs))
-         :now (merge (not-judged rs) (gone templates (reduce into #{} (map :seen rs))) (kinds-without cs))
+         :now (merge (not-judged rs) (gone templates (reduce into #{} (map :seen rs))) (kinds-without whole))
          :controls (mapv #(control cs as listed %) (:controls *isa*))}))))
 
 (defn- report!
   "The check of ISA said, and whether it passed: every result a judged equal, or not judged and listed so, and nothing listed that is judged; the
-  counts of ALL the points are not the list's, which then only names what may be."
-  [isa all {:keys [results bad now listed templates controls]}]
-  (let [sum (fn [k] (reduce + (keep k results))) off (if all (filter (fn [[_ n then]] (and (pos? (long n)) (zero? (long then)))) (unlisted now listed)) (unlisted now listed))
+  counts of ALL the points are not the list's, which then only names what may be, nor are a SAMPLE's, but for the templates: it holds each."
+  [isa all sample {:keys [results bad now listed templates controls]}]
+  (let [sum (fn [k] (reduce + (keep k results))) off (filter (fn [[k n then]] (or (not (or all sample)) (and sample (str/starts-with? k "template ")) (and (pos? (long n)) (zero? (long then))))) (unlisted now listed))
         ruled (count (remove val templates)) gone (reduce + (for [[k n] now :when (str/starts-with? k "template ")] n)) missed (count (remove first controls))
         unjudged (+ (long (sum :unknown)) (long (sum :panics)))]
     (doseq [r (take 40 bad)] (println (str "   FAIL " (:title (:case r)) " (" (:mode r) "): " (or (:bad r) (:unread r) (:refused r)))))
     (doseq [[k n then] off] (println (str "   FAIL not judged otherwise than listed: " k ": " n ", listed " then)))
     (doseq [[ok w what] controls] (println (str (if ok "   ok   " "   FAIL ") "the control \"" w "\": " what)))
-    (doseq [[why ks] listed [what n] (sort (reduce (fn [m [k n]] (update m (first (str/split k #" ")) (fnil + 0) n)) {} ks))]
+    (doseq [[why ks] (when-not sample listed) [what n] (sort (reduce (fn [m [k n]] (update m (first (str/split k #" ")) (fnil + 0) n)) {} ks))]
       (println (str "not judged: " n " " (get {"template" "templates" "step" "forms, the evaluator's step" "record" "points, no record" "panic" "points, the evaluator panics" "nan" "NaNs, not their bits" "operand" "operands of a step" "kind" "kind"} what) ": " why)))
     (let [ok (and (empty? bad) (empty? off) (zero? missed))]
-      (println (str "core.kernel template-judge " isa ": " (count (distinct (map (comp :id :case) results))) " cases, " (count results) " forms, " (sum :runs) " points: "
+      (println (str "core.kernel template-judge " isa (when sample ", the sample") ": " (count (distinct (map (comp :id :case) results))) " cases, " (count results) " forms, " (sum :runs) " points: "
                     (- (long (sum :runs)) unjudged) " judged, " (sum :asked) " of them where the evaluator faults and " (sum :stepped) " through its step, " unjudged " not, " (count bad) " wrong; templates " (- ruled gone) " of " ruled
                     " judged, " gone " not; " (count off) " not as listed; controls " (- (count controls) missed) " of " (count controls) (if ok "" " FAILED")))
       (flush) ok)))
 
 (defn -main [& args]
-  (let [[cmd root & more] args all (boolean (some #{"--all"} more)) more (remove #{"--all"} more)]
+  (let [[cmd root & more] args flag? (set more) all (boolean (flag? "--all")) sample (boolean (flag? "--sample")) [a answers traps threads] (remove #{"--all" "--sample"} more)
+        end (fn [status] (shutdown-agents) (System/exit status)) go (fn [isa] (check root isa answers traps {:all all :sample sample :threads (parse-long (or threads "4"))}))
+        each (fn [f] (end (if (every? true? (mapv f (str/split a #","))) 0 1)))]
     (case cmd
-      "unit" (let [[u plain n] (tc/unit (tc/cases all))] (spit (first more) (k/print-unit u)) (println plain n) (flush))
+      "unit" (let [cs (tc/cases all) [u plain n] (tc/unit (if sample (tc/sampled cs (mapcat #(entries root %) (sort (keys isas)))) cs))] (spit a (k/print-unit u)) (println plain n) (flush))
       ;; what is not judged now, for the list
-      "gaps" (let [[isa answers traps threads] more x (check root isa answers traps {:all all :threads (parse-long (or threads "4"))})] (doseq [[k n] (sort (:now x))] (prn k n)) (shutdown-agents) (System/exit 0))
-      "check" (let [[isa answers traps threads] more ok (report! isa all (check root isa answers traps {:all all :threads (parse-long (or threads "4"))}))] (shutdown-agents) (System/exit (if ok 0 1)))
-      (do (println "usage: arbace.kernel.native.template-judge unit ROOT OUT [--all] | check|gaps ROOT ISA ANSWERS TRAPS [THREADS] [--all]") (System/exit 2)))))
+      "gaps" (each (fn [isa] (println isa) (doseq [[k n] (sort (:now (go isa)))] (prn k n)) true))
+      "check" (each (fn [isa] (report! isa all sample (go isa))))
+      ;; a whole check, and the sample of it written
+      "cover" (each (fn [isa]
+                      (let [r (go isa) ok (report! isa all sample r)]
+                        (when ok (spit (sample-path root isa)
+                                       (str ";; The sample of " isa "'s templates (doc/core/SPEC.md §48.7), made by `bin/core-kernel native-template-meaning cover`: [[KIND CASE MODE [POINT ...]] ...]\n["
+                                            (str/join "\n " (map pr-str (cover (:results r) (:controls r)))) "]\n")))
+                        ok)))
+      (do (println "usage: arbace.kernel.native.template-judge unit ROOT OUT [--all|--sample] | check|gaps|cover ROOT ISA[,ISA] ANSWERS TRAPS [THREADS] [--all|--sample]") (System/exit 2)))))

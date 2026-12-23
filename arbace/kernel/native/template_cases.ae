@@ -145,6 +145,18 @@
 (def ^:private nowhere "An address in no window." 16)
 
 (declare wides wide-places)
+(defn- wides-size [] (let [[_ b o] (last @wides)] (+ (long o) (count b))))
+(defn- outside
+  "The points of a range of W bytes that no window holds whole, POINT of its address: from the last start past the window's end, one byte past it, and
+  from the byte before the window; the read-only window's too when READ, and any start in it when not. A template must leave each to the
+  evaluator, whose own memory may well have the bytes: no row of the record is of them. Each more than once: a point's place among the points
+  chooses the window the buffer is."
+  [w read point]
+  (let [w (long w) n (long (wides-size))]
+    (map #(assoc % :outside true)
+         (concat (mapcat #(repeat 5 (point %)) [(at (- (long buffer-size) (dec w))) (at -1)])
+                 (map point (if read [[:wide (- n (dec w))] [:wide -1]] [[:wide 0]]))))))
+(defn- bytes-of "The bytes an access of the type T touches." [t] (case t "b" 1 ("p" "f64") 8 "f32" 4 (quot (long (width-of t)) 8)))
 (defn- addresses "An access's address nodes, with the points' operands: [WHAT NODE [OPERAND ...]]." []
   [["" '(il 0) (map at offsets)]
    [" past" '(adds (il 0) (i 8) 1) (map at [0 5])]
@@ -174,9 +186,10 @@
         a (fn [t] (list 'wld t '(il 0))) b (fn [t] (list 'wld t '(il 1)))]
     (case (str kd)
       "w" (for [t wide-types v (pick 0 (if all 20 5) (wide-values t))] (a-case kd (str t " " v) [(kept-wide t (list 'w t (str v)))] [(pt [0 0 out])] :mem true))
-      "wld" (concat (for [t (conj wide-types "q128")] (a-case kd t [(kept-wide t (a t))] (for [p (@wide-places t)] (pt [p 0 out])) :mem true))
+      "wld" (concat (for [t (conj wide-types "q128")] (a-case kd t [(kept-wide t (a t))] (concat (for [p (@wide-places t)] (pt [p 0 out])) (outside (:size (wide-type t)) true #(pt [% 0 out]))) :mem true))
                     [(a-case kd "s128 nowhere" [(kept-wide "s128" (a "s128"))] [(traps (pt [nowhere 0 out]))] :mem true)])
-      "wst" (concat (for [t (conj wide-types "q128")] (a-case kd t [(kept-wide t (a t))] (for [o [0 8 1000] p (take 2 (@wide-places t))] (pt [p 0 (at o)])) :mem true))
+      "wst" (concat (for [t (conj wide-types "q128")] (a-case kd t [(kept-wide t (a t))] (concat (for [o [0 8 1000] p (take 2 (@wide-places t))] (pt [p 0 (at o)]))
+                                                                                             (outside (:size (wide-type t)) false #(pt [(first (@wide-places t)) 0 %]))) :mem true))
                     [(a-case kd "s128 nowhere" [(kept-wide "s128" (a "s128"))] [(traps (pt [(first (@wide-places "s128")) 0 nowhere]))] :mem true)])
       "wbin" (mapcat (fn [[j [o t]]]
                        (let [div (#{"div" "rem"} o) zero (first (@wide-places t))
@@ -273,14 +286,14 @@
                   (a-case kd (str t what) [(keep! (if (= 'ld kd) :i :f) (list kd t a))]
                           (concat (for [p ps] (pt [p 0 2]))
                                   ;; the read-only window's last bytes, which its test takes apart
-                                  (when (= what " read-only") (let [[_ b o] (last @wides)] [(pt [[:wide (- (+ (long o) (count b)) (long (case t "b" 1 ("p" "f64") 8 "f32" 4 (quot (width-of t) 8))))] 0 2])]))
-                                  (when (= what "") [(traps (pt [nowhere]))])))))
+                                  (when (= what " read-only") (let [[_ b o] (last @wides)] [(pt [[:wide (- (+ (long o) (count b)) (long (bytes-of t)))] 0 2])]))
+                                  (when (= what "") (cons (traps (pt [nowhere])) (outside (bytes-of t) true #(pt [% 0 2]))))))))
               (idx (if (= 'ld kd) (distinct (concat tys ["b" "p"])) ["f32" "f64"])))
       ("st" "fst")
       (mapcat (fn [[j t]]
                 (let [int? (= 'st kd) xs (if int? (int-edges t) float-edges)
                       go (fn [what v ps mk]
-                           (for [[wh a as] ps :when (not= " read-only" wh)] (a-case kd (str t wh what) [(keep! (if int? :i :f) (list kd t a v))] (concat (mk as) (when (= "" wh) [(traps (stored int? nowhere (first xs)))])) :mem true)))]
+                           (for [[wh a as] ps :when (not= " read-only" wh)] (a-case kd (str t wh what) [(keep! (if int? :i :f) (list kd t a v))] (concat (mk as) (when (= "" wh) (cons (traps (stored int? nowhere (first xs))) (outside (bytes-of t) false #(stored int? % (first xs)))))) :mem true)))]
                   (concat (go "" (if int? '(il 1) '(fl 0)) (if (or all (zero? (rem (long j) 3))) (addresses) (take 2 (addresses)))
                               (fn [as] (for [[k a] (map-indexed vector as) x (if (zero? (long k)) xs (take 2 (drop k xs)))] (stored int? a x))))
                           (go " a constant" (if int? (list 'i (nth constants (rem (long j) 12))) (list 'f (float-edges 4))) (take 1 (addresses)) (fn [as] [(stored int? (first as) 0)])))))
@@ -291,20 +304,21 @@
         (a-case kd (str t " " o "+" w (when (= 1 sg) " signed"))
                 [(keep! :i (if (= 'bld kd) (list 'bld t '(il 0) o w sg) (list 'bst t '(il 0) '(il 1) o w sg)))]
                 (concat (if (= 'bld kd) (for [p offsets] (pt [(at p)])) (for [x (int-edges t)] (pt [(at 8) x])))
-                        (when (= [0 1] [o w]) [(traps (pt [nowhere 1]))]))
+                        (when (= [0 1] [o w]) (cons (traps (pt [nowhere 1])) (outside (bytes-of t) (= 'bld kd) #(pt [% 1])))))
                 :mem (= 'bst kd)))
       "copy" (concat
               (for [s sizes] (a-case kd (str s) [(keep! :i (list 'copy '(il 0) '(il 1) s))]
                                      (concat (for [[d f] [[0 1100] [1100 0] [0 0] [40 40]] :when (<= (+ (long (max d f)) (long s)) buffer-size)] (pt [(at d) (at f)]))
                                              ;; the ranges one over the other, either way
                                              (when (> (long s) 1) [(pt [(at 1) (at 0)]) (pt [(at 0) (at 1)]) (pt [(at (dec (long s))) (at 0)])])
+                                             (when (pos? (long s)) (concat (outside s true #(pt [(at 0) %])) (outside s false #(pt [% (at 0)]))))
                                              (when (#{8 24} s) [(traps (pt [nowhere (at 0)])) (traps (pt [(at 0) nowhere]))])) :mem true))
               (for [s [4 8 24]] (a-case kd (str s " of the read-only window") [(keep! :i (list 'copy '(il 0) '(il 1) s))] [(pt [(at 0) [:wide 0]]) (pt [(at 13) [:wide 32]])] :mem true))
               [(a-case kd "of a static" [(keep! :i (list 'copy '(il 0) (list 'g buffer-static) 12))] [(pt [(at 100)])] :mem true)])
-      "zero" (for [s sizes] (a-case kd (str s) [(keep! :i (list 'zero '(il 0) s))] (concat [(pt [(at 0)]) (pt [(at 13)])] (when (#{8 24} s) [(traps (pt [nowhere]))])) :mem true))
+      "zero" (for [s sizes] (a-case kd (str s) [(keep! :i (list 'zero '(il 0) s))] (concat [(pt [(at 0)]) (pt [(at 13)])] (when (pos? (long s)) (outside s false #(pt [%]))) (when (#{8 24} s) [(traps (pt [nowhere]))])) :mem true))
       "va" [(a-case kd "" [(keep! :i '(va))] [(pt [])] :frame 48)]
-      "vastart" [(a-case kd "" ['(x (vastart (il 0)))] [(pt [(at 0)]) (pt [(at 13)]) (traps (pt [nowhere]))] :frame 48 :mem true)]
-      "vaarg" (for [s [0 1 8 9 16 40]] (a-case kd (str s) [(keep! :i (list 'vaarg '(il 0) s))] (concat [(pt [(at 0)]) (pt [(at 13)])] (when (= s 8) [(traps (pt [nowhere]))])) :mem true))
+      "vastart" [(a-case kd "" ['(x (vastart (il 0)))] (list* (pt [(at 0)]) (pt [(at 13)]) (traps (pt [nowhere])) (outside 8 false #(pt [%]))) :frame 48 :mem true)]
+      "vaarg" (for [s [0 1 8 9 16 40]] (a-case kd (str s) [(keep! :i (list 'vaarg '(il 0) s))] (concat [(pt [(at 0)]) (pt [(at 13)])] (when (= s 8) (cons (traps (pt [nowhere])) (outside 8 false #(pt [%]))))) :mem true))
       "alloca" [(a-case kd "" [(keep! :i '(alloca (il 0)))] (concat (for [x [0 1 15 16 17 100]] (pt [x])) [(traps (pt [0x100000000]))]) :sp true)
                 (a-case kd "twice" [(eff '(alloca (il 0))) (keep! :i '(alloca (i 24)))] (for [x [0 1 33]] (pt [x])) :sp true)]
       "vlalloc" [(a-case kd "" [(keep! :i '(vlalloc 5 6 7 (il 0)))] (concat (for [x [0 1 16 100]] (pt [x])) [(traps (pt [0x100000000]))]) :sp true)
@@ -356,8 +370,8 @@
   "The case CS, of one value in slots, in the context CONTEXT, at a few of its points; nil when it has no such one."
   [i {:keys [kd title body points] :as cs} [nm f]]
   (let [[s & more] body [_ [_ [st slot node]]] (when (seq? s) s) cls ('{is :i fs :f} st)]
-    (when (and cls (= slot result) (nil? more) (not-every? :traps points))
-      (when-let [b (f cls node)] (assoc cs :title (str title ", " nm) :body b :among true :points (vec (pick i 4 (remove :traps points))))))))
+    (when (and cls (= slot result) (nil? more) (not-every? #(or (:traps %) (:outside %)) points))
+      (when-let [b (f cls node)] (assoc cs :title (str title ", " nm) :body b :among true :points (vec (pick i 4 (remove #(or (:traps %) (:outside %)) points))))))))
 
 (defn- extras
   "Cases for one template each the others do not bring out, after them all: a variable moved to another in a loop, a wide type past 128 bits whose
@@ -367,13 +381,46 @@
                   (for [x (int-edges "i64")] (pt [x]))) :among true)
    (a-case 'wnot "u200 of an i64" [(kept-wide "u200" '(wnot "u200" (i2w "u200" "i64" (il 0))))] (for [x (int-edges "i64")] (pt [x 0 (at 16)])) :mem true)])
 
+(defn- branched
+  "Each comparison of two variables of BASE, its places among them its id, as a branch's condition, forward (tested) and back (a loop's end, which
+  its turn's count leaves): one a kind, operator and type, all of them, for the emitter fuses a comparison into the branch after it. The points: the
+  equal operands, a NaN on either side and on both, and some of the others."
+  [base]
+  (for [[i {:keys [kd title body points] :as c}] (map-indexed vector base)
+        :when (and (#{'cmp 'fcmp 'wcmp} kd) (not (re-find #" (twice|by|of) ?" (subs title (count (str kd))))))
+        :let [[_ [_ [_ _ node]]] (first body) nan? (fn [b] (> (bit-and (long b) Long/MAX_VALUE) 0x7ff0000000000000))
+              odd (if (= 'fcmp kd) (fn [{[x y] :f}] [(nan? x) (nan? y) (= x y)]) (fn [{[x y] :i}] (= x y)))
+              ps (distinct (concat (mapcat #(take 2 %) (vals (group-by odd points))) (pick i 6 points)))]
+        [nm b] [["a branch's condition" [(list 'when node (list 'do [(keep! :i '(i 1))]) (list 'do [(keep! :i '(i 2))]))]]
+                ["a loop's end" [(list 'x '(ei (is 5 (i 0))))
+                                 (list 'loop node nil (list 'do ['(x (ei (is 5 (adds (il 5) (i 1) 1)))) '(when (cmp "gt" "i64" (il 5) (i 1)) (jmp 9) nil)]) 1)
+                                 '(lab 9) (keep! :i '(il 5))]]]]
+    (assoc c :title (str title ", " nm) :body b :among true :of i :points (vec ps))))
+
 (defn cases
   "Every case, numbered: ALL, every constant and context, else a choice of them. Each kind of the emitter's set has some."
   [all]
   (let [base (vec (mapcat (fn [i kd] (or (seq (cases-of all i kd)) (throw (ex-info (str "no case of the kind " kd ", which the emitter takes") {}))))
                           (range) (concat (remove '#{labaddr} (kinds)) '[ald ast armw acas fence])))
-        among (mapcat (fn [i cs] (when (or all (zero? (rem (long i) 3))) (keep #(when-not (:exe-only cs) (some-> (in-context i cs %) (assoc :of i))) (if all contexts (pick (quot (long i) 3) 1 contexts))))) (range) base)]
-    (vec (map-indexed (fn [i cs] (assoc cs :id i)) (concat base among (extras))))))
+        among (mapcat (fn [i cs] (when (or all (zero? (rem (long i) 3))) (keep #(when-not (:exe-only cs) (some-> (in-context i cs %) (assoc :of i))) (if all contexts (pick (quot (long i) 3) 1 contexts))))) (range) base)
+        ;; a name a case, by which a sample has it: two constants may be the same number
+        named (first (reduce (fn [[out m] cs] (let [k [(:kd cs) (:title cs)] n (m k 0)] [(conj out (if (pos? (long n)) (update cs :title str ", again") cs)) (assoc m k (inc (long n)))]))
+                             [[] {}] (concat base among (extras) (branched base))))]
+    (vec (map-indexed (fn [i cs] (assoc cs :id i :points (vec (map-indexed (fn [j p] (with-meta p {:j j})) (:points cs))))) named))))
+
+(defn sampled
+  "The cases CS a sample needs, with those of their points alone: ENTRIES [[KIND TITLE MODE [J ...]] ...], a case's places among its points. One among
+  others needs its operation's own point too."
+  [cs entries]
+  (let [of (into {} (map (juxt (juxt (comp str :kd) :title) identity) cs))
+        need (reduce (fn [m [kd title _ js]]
+                       (let [c (or (of [(str kd) title]) (throw (ex-info (str "the sample's case " kd " " title " is none: make the sample again") {})))
+                             ps (map #(or (get (:points c) %) (throw (ex-info (str "the sample's case " kd " " title " has no point " %) {}))) js)
+                             add (fn [m id js] (update m id (fnil into #{}) js))]
+                         (cond-> (add m (:id c) js)
+                           (:of c) (add (:of c) (keep #(first (keep-indexed (fn [j p] (when (= p %) j)) (:points (nth cs (:of c))))) ps)))))
+                     {} entries)]
+    (vec (for [c cs :let [js (need (:id c))] :when js] (assoc c :points (vec (keep #(when (js (:j (meta %))) %) (:points c))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit: the cases' functions, the points' rows, and a main that runs the rows from A to B, two numbers of its standard input
@@ -390,9 +437,9 @@
     (concat [(+ 4194304 (* 16 (+ (long first-fn) (long id))))] (map n i) (map base i) f [(if mem 1 0)])))
 
 (defn rows
-  "[[CASE POINT] ...] in the unit's order: those that do not trap, then the others."
+  "[[CASE POINT] ...] in the unit's order: those that do not trap, then the others; none outside the windows."
   [cs]
-  (let [all (for [c cs p (:points c)] [c p])] (into (vec (remove (comp :traps second) all)) (filter (comp :traps second) all))))
+  (let [all (for [c cs p (:points c) :when (not (:outside p))] [c p])] (into (vec (remove (comp :traps second) all)) (filter (comp :traps second) all))))
 
 (defn unit
   "The unit of the cases CS and its rows' places, [UNIT PLAIN ALL]: the first PLAIN of its ALL rows do not trap."
