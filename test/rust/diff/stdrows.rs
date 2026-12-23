@@ -118,6 +118,26 @@ pub fn run() { println!("{} {} {}", mk(S), c5(), c6().0); println!("{} {} {} {}"
     println!("{} {} {} {} {} {:?}", q9(), q9t(), c1(), c2(), c3(), c4()); }
 }
 
+// a loop's and a labeled block's `break`s coerced to the first one's type where another was expected: the first function for both
+mod breaks {
+fn id(x: i32) -> i32 { x }
+fn id3(x: i32) -> i32 { x + 3 }
+fn ap<T>(f: impl Fn(bool) -> T) -> T { f(false) }
+fn b1(b: bool) -> i32 { let f: fn(i32) -> i32 = loop { if b { break id } break id3 }; f(1) }
+fn b2(b: bool) -> i32 { let f: fn(i32) -> i32 = 'a: { if b { break 'a id } id3 }; f(1) }
+fn b3(b: bool, v: &[i32; 3], w: &Vec<i32>) -> usize { let s: &[i32] = loop { if b { break v } break w }; s.len() }
+fn b4(b: bool) -> usize { let s: Box<dyn Fn(i32) -> i32> = 'q: { if b { break 'q Box::new(id) } if s2() { break 'q Box::new(|x| x) } Box::new(id3) }; s(2) as usize }
+fn s2() -> bool { false }
+fn b5(b: bool) -> i32 { let x = loop { if b { break 5 } break 7 }; let y: i64 = 'a: { if b { break 'a 3 } 4 }; x + y as i32 }
+fn b6(b: bool) -> Option<i32> { 'a: { if b { break 'a None } if s2() { break 'a Some(3) } Some(loop { break 2 }) } }
+fn b7() -> i32 { let k = ap::<fn(i32) -> i32>(|b| { if b { return id; } id3 }); let j = || -> fn(i32) -> i32 { if k(1) == 1 { return id } id3 }; let l = |b: bool| { if b { id } else { id3 } }; k(1) + j()(1) + l(false)(2) }
+fn b8(b: bool) -> i32 { 'a: { if b { break 'a; } return 2; } 3 }
+fn b9(b: bool) -> Result<u8, String> { let v: u8 = loop { if b { break 1 } let x: Result<u8, &str> = Err("x"); break x?; }; Ok(v) }
+fn c1(v: &[i32; 3], w: &Vec<i32>, b: bool) -> usize { let s: &[i32] = { v }; let t: &[i32] = if b { v } else { w }; let u: &[i32] = { w }; let q: &[i32] = 'a: { if b { break 'a w } v }; s.len() + t.len() + u.len() + q.len() }
+fn c2(v: &'static str, b: bool) -> &'static str { let s: &'static str = loop { if b { break "x" } break v }; s }
+fn c3(v: &mut i32, b: bool) { let s: &mut i32 = loop { if b { break v } }; *s += 1; }
+}
+
 // `$crate` of a std macro was core's: println!, vec! had no meaning
 fn main() {
     let v = vec![1, 2];

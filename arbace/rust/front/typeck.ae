@@ -2168,6 +2168,22 @@
   (cond (= (deep prev) (deep ty)) prev
         :else (or (fn-lub! exprs prev e ty) (do (binding [*use-lub* true] (coerce! e ty (deep prev))) prev))))
 
+(defn- one-function!
+  "rust-front-diff-3-1223: a CoerceMany over an inferred type (a closure's `return`s, a loop's `break`s): its variable is the first function
+  item's or closure's own type, and rustc's LUB with another one, their function pointer, then differs from it (E0308); refused here, where
+  the first was taken for both"
+  [prev ty]
+  (let [p (shallow prev) t (shallow ty)]
+    (when (and (vector? p) (vector? t) (#{:fndef :closure} (first p)) (#{:fndef :closure} (first t)) (not= [(first p) (second p)] [(first t) (second t)])
+               (not= *fault* "rf-one-function"))
+      (refuse-call! "E0308: mismatched types: two functions or closures where one type was inferred"))))
+
+(defn- break-target
+  "rust-front-diff-3-1223: what a loop's or a labeled block's `break`s coerce to (coercion_target_type): the expected type where it is known,
+  so that `let f: fn(i32) -> i32 = loop { if b { break g } break h }` gives either function; else nil, the first one's type"
+  [expected]
+  (when (and expected (not (tvar? (shallow expected))) (not= *fault* "rf-break-first")) expected))
+
 (defn- ret-coerce!
   "RF13e: the return coercion (ret_coercion, a CoerceMany): the first expression (a `return`'s or the body's) coerced to
   the return type, a later one by try_find_coercion_lub, whose fast path leaves a type equal to the merged one alone"
@@ -2175,6 +2191,7 @@
   (if (or (nil? *ret-pushed*) (zero? (long @*ret-pushed*)))
     (coerce! e ty *ret*)
     (let [prev (deep *ret*)]
+      (one-function! prev ty)
       (when-not (= prev (deep ty))
         (binding [*use-lub* true] (coerce! e ty prev)))))
   (when *ret-pushed* (swap! *ret-pushed* inc)))
@@ -3747,10 +3764,11 @@
           :block (if (:label e)
                    ;; a labeled block: its tail and its breaks' values coerced to one type
                    (let [brk (atom nil)
-                         t (binding [*loops* (cons {:label (:label e) :brk brk :block? true} *loops*)] (check-block (:block e) expected))]
+                         to (break-target expected)
+                         t (binding [*loops* (cons {:label (:label e) :brk brk :to to :block? true} *loops*)] (check-block (:block e) expected))]
                      (cond (nil? @brk) t
                            (= [:never] (shallow t)) @brk
-                           :else (do (unify t @brk) t)))
+                           :else (do (unify t @brk) (if to @brk t))))
                    (check-block (:block e) expected))
           ;; queue 600d: the branches checked with try_structurally_resolve_and_adjust_for_branches' expectation (resolved before
           ;; the then branch; an unresolved variable none), so `let x = if .. { &a } else if .. { &b } ..`'s inner `if` has a type
@@ -3768,13 +3786,16 @@
                   (do (coerce! (:then e) tt unit) unit)))
           ;; the enclosing breakable scopes (loops, labeled blocks) by label: a `break` without one leaves the innermost loop
           :loop (let [brk (atom nil)]
-                  (binding [*loops* (cons {:label (:label e) :brk brk} *loops*)]
+                  (binding [*loops* (cons {:label (:label e) :brk brk :to (break-target expected)} *loops*)]
                     (check-block (:block e) unit))
                   (or @brk (if (= :while (:source e)) unit [:never])))
           :break (let [target (if-let [l (:label e)] (some #(when (= l (:label %)) %) *loops*) (some #(when-not (:block? %) %) *loops*))
                        b (:brk target)]
                    (when-let [x (:expr e)]
-                     (let [t (check-expr x (some-> b deref))] (when b (if @b (coerce! x t @b) (reset! b t)))))
+                     (let [t (check-expr x (or (:to target) (some-> b deref)))] (when b
+                                                                                (if-let [to (:to target)]
+                                                                                  (do (coerce! x t to) (reset! b (let [s (shallow to)] (if (and (= :ref (first s)) (not= [:re-static] (second s))) (assoc s 1 [:re-erased]) to))))
+                                                                                  (if @b (do (one-function! @b t) (coerce! x t @b)) (reset! b t))))))
                    (when (and b (not @b)) (reset! b unit))
                    [:never])
           :continue [:never]
