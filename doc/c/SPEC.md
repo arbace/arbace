@@ -2908,8 +2908,9 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   quoted, braced or one bare word; `dg-options` replaces the flags so far, `dg-additional-options` appends), a target-selected
   one counted when its selector holds on the reference host, read as GCC's target-supports-dg.exp reads it (619-760; the
   reader's CP1): `target WORD` an effective-target keyword, `target {E}` E's selector expression (`! A`, `A && B` or `A || B`,
-  two or three elements exactly), any other list (`target A B`, `{ A B }`, `{ A && B && C }`, one braced word) target
-  triples, matched against the host's triple and never a keyword; `c++NN`, `c++NN_only` and `c++NN_down` at the flags so far
+  two or three elements exactly; one braced word, `{ c++11 }`, that word again, a keyword or a triple: the reader's CP1R), any
+  other list (`target A B`, `{ A B }`, `{ A && B && C }`) target triples, matched against the host's triple and never a
+  keyword; `c++NN`, `c++NN_only` and `c++NN_down` at the flags so far
   (check-flags: their `-std=` words, neither `-ansi` nor `--std=`, else the run's own standard); the other keywords from
   test/cpp/dg-targets.edn, then test/c/dg-targets.edn (a selector neither decides fails the list by name when it would change
   the program's STD or ARGS); `-ansi` is `c++98` in the STD column, `--std=` is `-std=` (g++'s driver), and the last of them

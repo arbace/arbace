@@ -11,7 +11,7 @@
 #  - arbace.cpp.check/run-judge: a refused program's row `option-refused OPTION: WHY`, in test/cpp/divergences.edn's classes
 #    permissive (-fpermissive) and option-refused (the rest)
 #  - the reader's CP1-CP3: selectors as target-supports-dg.exp reads them (c++NN at the flags so far, two or three elements an
-#    expression, any other list target triples), --std= as -std=; a comment or a literal naming __OPTIMIZE__, __NO_INLINE__ or
+#    expression, one braced word that word (CP1R), any other list target triples), --std= as -std=; a comment or a literal naming __OPTIMIZE__, __NO_INLINE__ or
 #    threads is not the program's (bin/lib/cppi/code.awk); -faligned-new=N kept, every spelling matched whole
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -76,6 +76,11 @@ c c17down.C '// { dg-options "-std=c++11" }' '// { dg-additional-options "-DD" {
 c twonames.C '// { dg-options "-DTWO" { target c++11 lp64 } }'
 c bracedtwo.C '// { dg-options "-DBT" { target { c++11 lp64 } } }'
 c bracedone.C '// { dg-options "-DBO" { target { c++11 } } }'
+# the reader's CP1R: one braced word is selector_list's, which hands one word back to dg-process-target-1, a keyword
+c onebr.C '// { dg-options "-std=c++17" }' '// { dg-additional-options "-DONEBR" { target { c++11 } } }'
+c onebrlp.C '// { dg-options "-DLP" { target { lp64 } } }'
+c onebronly.C '// { dg-options "-std=c++11" }' '// { dg-additional-options "-DOO" { target { c++11_only } } }'
+c notbr.C '// { dg-options "-std=c++11" }' '// { dg-additional-options "-DNB" { target { ! { c++14 } } } }'
 c andnot.C '// { dg-options "-DAN" { target { c++17 && { ! c++20 } } } }'
 c andnot2.C '// { dg-options "-DAN2" { target { c++17 && ! c++20 } } }'
 c chain.C '// { dg-options "-DCH" { target { c++11 && lp64 && c++14 } } }'
@@ -138,10 +143,14 @@ if ( run_list_gxxdg ) > "$t/gxx.tsv" 2> "$t/gxx.err"; then
   want wabi.C gnu++17 ""
   want c98only.C c++98 "-DONLY "
   want c14then17.C c++14 ""
-  want c17down.C c++11 "-DE "
+  want c17down.C c++11 "-DD -DE "
   want twonames.C gnu++17 ""
   want bracedtwo.C gnu++17 ""
-  want bracedone.C gnu++17 ""
+  want bracedone.C gnu++17 "-DBO "
+  want onebr.C c++17 "-DONEBR "
+  want onebrlp.C gnu++17 "-DLP "
+  want onebronly.C c++11 "-DOO "
+  want notbr.C c++11 "-DNB "
   want andnot.C gnu++17 "-DAN "
   want andnot2.C gnu++17 ""
   want chain.C gnu++17 ""

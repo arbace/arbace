@@ -11,9 +11,10 @@
 #   command line's order.
 # A selector is read as target-supports-dg.exp's dg-process-target-1 reads it (gcc-15.2.0/gcc/testsuite/lib, 619-760), each
 # value Kleene's (true, false, unknown): `target WORD` an effective-target keyword, `target {E}` E's selector_expression (`! A`,
-# `A && B` or `A || B`, of two or three elements exactly, each operand one word or a braced expression), and any other list
-# (`target A B`, `{ A B }`, `{ A && B && C }`, one braced word) a target list, whose words are triples' patterns matched against
-# the reference host's triple (-v triple), true when one matches, never a keyword. A keyword is c++ (true), c (false), c++NN,
+# `A && B` or `A || B`, of two or three elements exactly, each operand one word or a braced expression; one braced word that
+# word again, `target WORD`: the reader's CP1R), and any other list (`target A B`, `{ A B }`, `{ A && B && C }`) a target list,
+# whose words are triples' patterns matched against the reference host's triple (-v triple), true when one matches, never a
+# keyword. A keyword is c++ (true), c (false), c++NN,
 # c++NN_only or c++NN_down at the flags so far (target-supports.exp's check-flags: the -std= words of the flags so far, neither
 # -ansi nor --std=, else the run's own STD; c++98 and c++03 one dialect; c++NN when one of NN or later is there, _only when NN's
 # is, _down when one of NN or earlier is), an effective target of -v atoms ("name=1 name=0 ...", test/cpp/dg-targets.edn's then
@@ -114,9 +115,11 @@ function word(w,   v, sfx, y, a, b) {
   unknown = unknown (unknown == "" ? "" : " ") w
   return 2
 }
-# a target list (selector_list, DejaGnu's own dg-process-target): each word a triple's pattern, never a keyword
+# a target list (selector_list: `target WORDS` handed back to dg-process-target-1): one word a keyword (word); two or more
+# DejaGnu's own dg-process-target's, each word a triple's pattern, never a keyword (the reader's CP1R)
 function tlist(s, d,   n, i) {
   n = elems(s, d)
+  if (n == 1) return word(el[d, 1])
   for (i = 1; i <= n; i++) if (glob(el[d, i])) return 1
   return 0
 }
