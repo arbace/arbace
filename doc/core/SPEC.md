@@ -30707,7 +30707,7 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - **One processor's word**: the step prints the vendor. `bsf` and `bsr` of 0 follow AMD's manual (CRS23-A7-B2); on another vendor's processor those 12 records are
   named as not judged by it, and x86i alone judges them. No Intel processor has been asked.
 
-Measured with the rows of 2026-12-23 (seed 1, the gate step's own run): 1,135 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt`, `int3` and `ud2`,
+Measured with the rows of 2026-12-23 but x87's (seed 1, the gate step's own run; with them §46.4): 1,135 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt`, `int3` and `ud2`,
 which only trap; 3,146 instructions in 12,584 states, and 147 that trap; neither the processor nor x86i differs. Before them (seeds 5, 6 and 7): 912 records, 1,200
 instructions in 6,000 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
 their signals on both.
@@ -30774,8 +30774,9 @@ the same rows: it changes no meaning.
 next waiting instruction, which this table does not model". The processor goes on until such an instruction, and so to the end where none comes (CRS23-A7-X5); the judge puts an `fwait` after each. Underflow not masked is raised for a denormal result that is exact too.
 
 **The judge** is §46.3's step: a state has x87's part besides, set by `frstor` and read by `fnsave`; x87's records run in executables of their own, by **the processor alone: x86i has no x87**.
-Measured on this AMD processor (2026-12-23, seed 1, the step's own run, x86i's records with it): the whole table 1,036 records, 2,761 instructions, 11,044 states and 410 that trap, **the processor
-differs from the statements in none**; 61 controls held; 18 minutes on a loaded host (load 42), 3.1 GiB. x87's own 124 records are 1,300 of the states. 41 corners of 19 of
+Measured on this AMD processor (2026-12-23, seed 1, the step's own run, x86i's records with it): the whole table 1,259 records, 3,550 instructions, 14,200 states and 472 that trap; 72 controls held;
+20 minutes on a loaded host (load 52 to 64), 3.6 GiB. **The processor differed from the statements in none**; the run's two differences were `int3`'s, whose signal, 133, the judge's list did not
+have: added since, and `int3` judged again by both. x87's own 124 records were 1,300 of the states before the states given by rule. 41 corners of 19 of
 its records are never met both ways and are pinned: an integer from memory is no NaN, a root has one operand, `fisttp` rounds nothing up.
 **The controls**, 23 faults in x87's rows: the precision (one bit more, not read), the rounding (halves away from zero, the directed modes exchanged, always to the nearest), C1, which of two
 NaNs comes out, an unnormal taken as a number, DE, an empty register, the pop, the push, pi cut off, what `fprem` and `fprem1` leave, a tag, two exceptions not masked, a precision as a second
