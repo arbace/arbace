@@ -23838,7 +23838,8 @@ worktree); arm64, not run.
 **A boundary's modules** (mc-bound-hs-1223, §36.34): the verb `bound` compiles quintet's Haskell side, its modules as the
 program's text holds them, each closure and thunk counted, registered by `Attach`, a closure refused left by name; the runtime half
 only in the compiled executable's copy of `hs` (CR8-J21). Of the mutants above, `no-update`, `known-arity` and `strict-lazy` are
-found on quintet too; `no-blackhole` and `catch-twice` are owed there (CR8-J23), found here by `Deadlock` and `haskell_managed`.
+found on quintet too; `no-blackhole`, `catch-twice` and `no-depth` are owed there (CR8-J23), found here by `Deadlock`,
+`haskell_managed` and `haskell_steps`.
 
 ### 32.40 JavaScript, the fifth crop (mc-js-1222; 32.30 to 32.32 are Haskell's)
 
@@ -27189,7 +27190,12 @@ handles, calls in flight, the lock and its 21 runtime controls' verdicts, the re
 and `catch-twice` owed, named by each run: at -O0 GHC leaves no `catch#` in quintet's own modules (the library's `catch` is a
 call, run by hsi), so `catch-twice` changes no package, and no row re-enters a thunk of the module's, which `no-blackhole` needs.
 Their rows need GHC (Quintet.hs's STG is the oracle tier's): written for main (CR8-J24). Both stay found on §32.32's fixtures
-(`Deadlock`, `haskell_managed`).
+(`Deadlock`, `haskell_managed`). `no-depth` (§32.32: no test before a direct call) is owed too (the review of 204ffd3344, F2): in
+the packages (660 lines), reached by no row, since no row of quintet recurses deep in Haskell alone (`hs_down`'s depth is
+Scheme's calls); `haskell_steps` finds it. The owed mutants' comparison (`hsch`: the packages' printed lines, their heads aside,
+a file only in one a line) has its control: one head changed is absent, a body's line more or a file dropped is found. The
+reviewer's sweep of §32.32's other faults on quintet (204ffd3344): `update-few` and `lose-refs` found, `name-refs` refuses the
+side (the record fails), `lose-const` and `no-turn` absent from the packages.
 
 **The rows of laziness** (CR8-J24). Quintet.hs already holds a value declared pure that calls out (`y`, once, by who forces it),
 a thunk's error crossing to OCaml (`ml_lazy`'s third element), the put-off thunks (`p`, `msg`: a call refused inside `atomically`
@@ -27229,8 +27235,8 @@ a callback does; an asynchronous exception that waits for the call's return). Wi
 - *Recommended: (a).*
 
 **DECISION CR8-J23: Haskell's faults no row of quintet reaches.**
-- (a) `no-blackhole` and `catch-twice` owed: the sample builds and runs them, names each with what it changed in the packages,
-  fails if one is found while owed (so the list is taken down when the rows land), and §32.32's fixtures still find both.
+- (a) `no-blackhole`, `catch-twice` and `no-depth` owed: the sample builds and runs them, names each with what it changed in the packages,
+  fails if one is found while owed (so the list is taken down when the rows land), and §32.32's fixtures still find all three.
 - (b) A fixture of the boundary's own beside quintet: a second Haskell side, which needs GHC as quintet's does.
 - *Recommended: (a)* until main runs GHC for the rows written in `.tmp/for-main/mc-bound-hs/`.
 
