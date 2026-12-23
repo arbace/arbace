@@ -32758,8 +32758,8 @@ The values are those of the brief:
   reference traps before OCaml could hold the value, `(assert false)`;
 - f32 and f64 with ±0.0, the infinities and quiet NaNs: at f64 a program's NaNs are in turn payload 0xABC, the sign bit set
   (0xFFF8000000000001) and qnan (payload 1, the worlds' own; §50.5 (i)); at f32 float32's quiet NaN, which crosses as payload 0
-  (CR8-T20). JavaScript at hop 0 writes qnan alone (§50.5 (m)), and the Haskell programs keep qnan alone (§50.7). No signaling
-  NaN is drawn (op-fcv-1223);
+  (CR8-T20). JavaScript at hop 0 writes qnan alone (§50.5 (m)), and the Haskell programs draw them too since their second
+  dump round (§50.7). No signaling NaN is drawn (op-fcv-1223);
 - chars, and strings with NUL, non-ASCII, astral and empty;
 - bytes;
 - lists, tuples, records, options, results and enums, nested to depth 3.
@@ -32855,7 +32855,7 @@ Its parts:
 - each judge mutant must pass some control.
 
 Every verdict says how many of the reference's rows it compared; a reference missing, unread or empty compares nothing and is a
-fault by name, never "equal". The kept check takes about 3 s (15:36:50–15:36:53 UTC, 2026-12-23: 8 programs and the 14 Haskell
+fault by name, never "equal". The kept check takes about 6 s (16:11:46–16:11:52 UTC, 2026-12-23: 8 programs and the 14 Haskell
 programs drawn, 48 judged rows' files, 31 controls and hs-sources, 4 mutants).
 
 `--kept --record` makes the fixtures: the kept set run on both roads must be clean, then under each plant. Each plant must be
@@ -32950,9 +32950,8 @@ lower gives math.NaN() for any NaN) must be caught:
 - After the cure, the kept set catches it (ca1, row 32, its own first fault).
 
 With the new draws the kept set is clean on both roads, and so is the sample after (m) and (n). Every world keeps the payload and
-the sign of an f64 NaN it is handed, JavaScript as a middle hop included (sc40, sc42, er12). Two limits are named:
-- The Haskell programs keep qnan alone, because their dumps were made before this cure. Whether Haskell keeps a payload waits for
-  a second dump round.
+the sign of an f64 NaN it is handed, JavaScript as a middle hop included (sc40, sc42, er12). The Haskell programs draw them
+since their second dump round (§50.7). One limit is named:
 - At f32 the NaN stays float32's quiet one, since these payloads sit in the low bits, which a float32 does not keep.
 
 (j) **The rows' order** (F2). The judge compares a run's rows in order, but no control depended on it: under `--unordered` every
@@ -33089,3 +33088,13 @@ kept check judges the runs' rows, test/core/bound/bdiff/hs/PROG.{core,composed,r
 holds the generator's Haskell sources to the dumps' sums, and its control hs-sources (a module's sum changed) must be found. A
 generator change that moves a Haskell module fails the kept check by name, and the module is then dumped again. Haskell's traps
 are expected rows named by the import that traps.
+
+**The second round** (main's ask, 2026-12-23). Every generated header names "doc/core/SPEC.md, bound-diff" with no section
+number, so no later move of a section touches a sum. The Haskell programs draw F1's f64 NaNs like the others (§50.5 (i)): Cah1
+and Sch2 carry NaN/7ff8000000000abc through Haskell. The fourteen modules went to main again (SHA256SUMS d9451036…), and the
+dumps came back (SHA256SUMS 3aec19a2…), each held to its module's sources. Only Cah1's and Sch2's module dumps changed, by
+their NaN literals; the other twelve changed in their sources' sums alone. The run (15:55–16:09 UTC) gave 14 programs and 28 runs
+with 0 faults, 0 fallbacks and 8 refusal rows, all matched, and its rows are the first round's byte for byte. The kept set was
+re-recorded once, for the headers (16:11 UTC). It is clean and every plant is caught by its own first fault. `bound-diff --kept`:
+ok, 41 of 41 controls (16:11:46–16:11:52 UTC). The other programs' texts changed in their headers alone (a comment), so
+the verdicts above stand for them.
