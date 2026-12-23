@@ -94,7 +94,23 @@ Each has a row that failed first: the kernel's check (a file's name of ED A0 80,
 of a lone surrogate both ways), js-sample's (a name of a lone surrogate; failing first, a probe of the old escape-lone), and
 coreread's test (two cases). No committed unit
 holds such a name, and no committed .core, .edn or .ae file holds U+FFFD. coreflat's straight reader of an operation (`Word`, §35.9)
-is not covered: it takes a word's bytes as they are, and `flatrun --read-check` holds it to coreread on the units it reads.
+is covered since the reader rulings below.
+
+A string's bytes follow the same rule (main's reader rulings of 12-23, built as recommended by main, not ruled by the user). A
+lone surrogate's raw bytes inside a string literal (ED A0 80, which no printer writes: it writes `\uD800`) were two strings of one
+text: the kernel's reading made them U+FFFD, coreread kept them as the lone surrogate. Now:
+- the printer writes a string's own U+FFFD as the escape `\uFFFD`, so that U+FFFD in a unit's text is never the printer's;
+- the kernel's reading (`read-unit`, `read-units`) refuses a text holding U+FFFD by name, with its line ("a text holding U+FFFD at
+  line L, the mark of bytes that are no UTF-8 as the file was read"; `arbace.kernel/fffd-problem`), and `.aeb`'s encoder refuses
+  a unit's file the same way (a .aeb's own strings are WTF-8, a lone surrogate there its three bytes by design, §16.4);
+- coreread refuses a string whose bytes between its quotes are no UTF-8 or hold U+FFFD (`a string of bytes that are no UTF-8:
+  W`, `a string holding U+FFFD: W`, at the string's opening quote), the escapes `\uD800` and `\uFFFD` read as before;
+- coreread's `Word`, which coreflat's straight reader of an operation takes words with, does not take a word that is no UTF-8 or
+  holds U+FFFD (`""`, the cursor where it was), so that the straight reader leaves the operation to `Form`, which refuses it by
+  name as above.
+Rows, each failing first (18:30-18:33 UTC; 18:31 for coreread): the kernel's check, a file's string of ED A0 80 and a string of
+U+FFFD printed and read back (2 failed, then 0); `enc`'s check, the same file through .aeb (1 failed, then 0); coreread's test,
+four cases of TestRead and two words of TestCursor (FAIL, then PASS).
 
 ### 2.1 The text's grammar, and its one reader
 
@@ -126,7 +142,8 @@ many keys reads in time linear in them (16,000 keys in under 2 s, coreread's Tes
 A refusal is one set of words in every world: `WORLD: offset K: WHY`, K the byte offset in the unit's text (a form unclosed at its
 opener, a map's odd count at its `}`, a key twice at the second). The words: `an unclosed list|vector|set|map|string`, `an unexpected
 ")"`, `a map's key TEXT twice`, `a map's key that is no keyword: TEXT`, `a map of an odd number of forms`, `a number that is no integer
-of 64 bits: W`, `a set, which this world reads none of`, `a name of bytes that are no UTF-8: W`, `a name holding U+FFFD: W`, `an
+of 64 bits: W`, `a set, which this world reads none of`, `a name of bytes that are no UTF-8: W`, `a name holding U+FFFD: W`, `a
+string of bytes that are no UTF-8: W`, `a string holding U+FFFD: W`, `an
 escape \C`, `a short \u escape`, `a \u escape of no four hex digits:
 "XXXX"`. A world reading a piece of a unit (corehs's closures by its index) gives the offset in the unit's text.
 `bin/core-kernel bound-sample read` holds the five worlds linked in boundrun (coreflat, coremanaged, corepy, corehs, corejs) to the
@@ -35459,15 +35476,23 @@ native road's run is equal only with that line held:
   rise over the record, the next run then "held");
 - a random program's to its family's kinds, `["random FAMILY" :ISA "KIND, ..."]`: none where the templates cover the family,
   else only the kinds recorded.
+- the record compared as counted: a line in another form (the kinds in another order, other spaces) holds; the functions not
+  native by verdict, more of one or one not recorded a rise, fewer or none a fall (a300's NF4: before, another form was "fell: :"
+  and any change of them a rise). A first record, a key with no line, is appended by renew without `--rise`, whatever its
+  numbers: a first record is never judged, it is read before it is recorded (main's first run of mach-real writes every case so,
+  §58.4).
 
 Each check's controls: the image of the emptied template set (`--without` every kind, the list read from native.ae's
 `accepted`, which the emitter checks by name) and of one kind taken out (`--without bin`, the integers' binary operations); the
-evaluator gives each the same answer, and each must raise the floor by its own rise (a80665d's N2), the emptied table by a kind
-not recorded and without bin by num.int's steps; c-diff-kept's third, an image emitted `--no-poll`, whose functions the loader
-refuses in part (29 run whole on the evaluator, its table the good image's: no count of the emitter's tells it), by refused-load.
-The helper's own verdicts (`nf_selftest`, run first by c-diff --kept): held, each rise, each fall, no record, a family's kinds,
-renew's refusals and a control's own rise. Built as recommended by main (exact lines for kept units, the families' kinds for
-random ones), not ruled by the user.
+evaluator gives each the same answer, and each must raise the floor by its own rise, one the others cannot give (a80665d's N2,
+a300's NF1: before, a rise's words were matched anywhere, and both images add num.int, so each control passed on the other's
+image): `rose:empty`, a kind not recorded other than num.int; `rose:without:num.int`, num.int risen and the only kind not
+recorded if any, no function more not native (the other kinds' counts may rise beside it: wasm-flat-diff's calls through Go, 1
+to 5); c-diff-kept's third, an image emitted `--no-poll`, whose functions the loader refuses in part (its table the good image's:
+no count of the emitter's tells it), `rose:refused-load`, more functions refused-load than recorded. The helper's own verdicts
+(`nf_selftest`, run first by c-diff --kept): held, each rise, each fall, a record in another form, no record, a family's kinds,
+renew's refusals, and each control on its own image and on the other's (failing first, 18:27:22 UTC). Built as recommended by
+main (exact lines for kept units, the families' kinds for random ones), not ruled by the user.
 
 ### 58.2 The kept units (arm64)
 
@@ -35515,12 +35540,20 @@ each by its own rise (emptied, 1,577,356 steps; without bin, 252,463, num.int 25
 | atomics | 558 native, 28 entered; 129 steps (core.call 101, core.call-indirect 1, core.return(ret) 27) |
 | diff | 541 native, 9 entered; 61 steps (core.call 30, core.call-indirect 1, core.return(ret) 8, flat.load 18, flat.store 3, flat.store-bits 1) |
 
-wasm-flat-deep runs mostly on the evaluator: nearly each of its calls through a table (`call_indirect`) matches no candidate and
-goes through Go and back (gap 2 of §58.2, its largest case, recorded as its measure); the flat.load and flat.store steps of the
+wasm-flat-deep runs mostly on the evaluator, but not by gap 2: its deep recursion runs past the native arena of 1<<20 words, and
+each call beyond it goes through Go and back (native-calls-1223 raises the arena to 1<<24, the fixture then 88 steps; it renews
+the line by name after it lands): recorded exactly as it is now, the arena's measure; the flat.load and flat.store steps of the
 others are memory accesses the windows leave (a reading, not traced), num.float and num.conv float operations the templates leave.
 wasm-flat `--native` over any list (the sample's, or wasm-diff's flat route over its drawn scripts) holds the runs' summed line to
 the kinds of `["random wasm" :ISA ...]` in place of its floor of one function entered; a function the loader refuses is a kind no
 record allows.
+A kinds hold sees neither counts nor entries, by design (a random program's numbers are its own): a kind's steps a thousand times
+over hold. And a list's scripts are summed and judged as the one family `wasm`, whatever families drew them: the eleven families
+share one kinds line, and a kind any family leaves is allowed for all (a300's NF3). A family the templates cover wholly is
+written by hand, `["random FAMILY" :ISA ""]`: renew writes the kept lines alone.
+The fixtures held are those of the list (W/fixture.txt), each by its report: a fixture no unit was made of is "no report", and
+the count held is checked against the record's `wasm-flat` lines ("9 fixtures held, the record's 9"; failing first, a fixture
+dropped from the units: the old loop held 8 and passed, a300's NF6). The floor's controls run on wasm-flat-diff.wast alone.
 The family's kinds on arm64, `core.call, core.call-indirect, core.return(ret), flat.load, flat.store, flat.store-bits, num.conv,
 num.float`: the union of wasm-diff's flat route over all's seeds 0..9 and each other family's 0..2 (ctl, mem, num, gc, exn, mix,
 flow, grow, simd, around; 18:05-18:19 UTC, each failing first by "no record"), num.conv the simd fixture's; no family left another
@@ -35535,6 +35568,10 @@ each to raise it by its own rise. Not run here: the emission of the arm64 -Os zl
 ran out of memory under 8 GiB (6.2 GB in use at the failure); the first run, and its record, is main's, with its memory:
 `bin/core-kernel asm-flat-real EXE UNIT test/core/real/zlib-example.cases DATA --native IMAGE`, IMAGE from
 `arbace.kernel.native emit UNIT IMAGE --isa arm64`.
+A case that is not equal has no floor line: its row says "no floor (the case not equal: a floor is held on an equal case alone)".
+The floor's controls run on the first case equal natively, its floor held; when none is, the run says "control skipped: no case
+equal natively (the floor's controls)" (a300's NF5; the run already fails by its rows). A first record is appended by renew
+without `--rise` (§58.1), so main's first run writes every case's line as it comes: read before it is recorded.
 
 ### 58.5 managed-diff's audit
 

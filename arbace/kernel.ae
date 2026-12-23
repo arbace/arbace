@@ -193,13 +193,15 @@
   JavaScript's printer and arbace.kernel.js/escape-lone write it (unit-reader-1223, built as recommended by main, not ruled by the
   user): UTF-8 has no bytes for one (a unit's file then holds ?, the string lost: a Python, a Haskell or a Clojure string's as a
   JavaScript one's), and every reader of the unit, the Clojure reader and coreread, takes the escape back to the same code unit. A
-  pair stays as it is."
+  pair stays as it is. U+FFFD is written \\uFFFD too (main's reader rulings of 12-23, built as recommended by main, not ruled by the
+  user): the kernel's reading of a file makes it of bytes that are no UTF-8, a lone surrogate's among them, so a unit's text holding
+  it is refused (fffd-problem), and a string's own U+FFFD is carried by its escape."
   ^String [^String t]
   (let [n (.length t)]
     (loop [i 0]
       (cond
         (>= i n) t
-        (not (Character/isSurrogate (.charAt t i))) (recur (inc i))
+        (not (or (Character/isSurrogate (.charAt t i)) (= (int (.charAt t i)) 0xFFFD))) (recur (inc i))
         :else (let [sb (StringBuilder. (+ n 8))]
                 (.append sb t 0 i)
                 (loop [i i]
@@ -209,7 +211,7 @@
                       (cond
                         (and (Character/isHighSurrogate c) (< (inc i) n) (Character/isLowSurrogate (.charAt t (inc i))))
                         (do (.append sb c) (.append sb (.charAt t (inc i))) (recur (+ i 2)))
-                        (Character/isSurrogate c)
+                        (or (Character/isSurrogate c) (= (int c) 0xFFFD))
                         (do (.append sb "\\u") (.append sb (.toUpperCase (Integer/toHexString (int c)))) (recur (inc i)))
                         :else (do (.append sb c) (recur (inc i))))))))))))
 
@@ -521,7 +523,7 @@
                     p))]
           p)))))
 
-(defn read-unit
+(defn- read-unit1
   "A unit's text read: {:header H :forms [...] :problems [...]} (no problem: the unit holds)."
   [^String s]
   (let [xs (try (read-forms s) (catch Exception e {:error (or (.getMessage e) (str (class e)))}))]
@@ -533,7 +535,7 @@
           (let [u {:header (second h) :forms (vec forms)}]
             (assoc u :problems (unit-problems u))))))))
 
-(defn read-units
+(defn- read-units1
   "A text of units one after the other (SPEC.md §16.8, CR6: a program's units, each a top-level form, and its link): each
   (core/unit H) with the forms after it up to the next, read as read-unit reads one: [{:header H :forms [...] :problems
   [...]} ...]."
@@ -546,6 +548,32 @@
       :else (let [starts (vec (keep-indexed (fn [i x] (when (hdr? x) i)) xs))]
               (vec (for [[a z] (map vector starts (concat (rest starts) [(count xs)]))]
                      (let [u {:header (second (nth xs a)) :forms (subvec xs (inc a) z)}] (assoc u :problems (unit-problems u)))))))))
+
+(defn fffd-problem
+  "A unit's text holding U+FFFD, refused by name with its line, else nil (main's reader rulings of 12-23, built as recommended by
+  main, not ruled by the user): the kernel reads a file as UTF-8 (slurp's decoding), which makes U+FFFD of bytes that are no UTF-8,
+  a lone surrogate's WTF-8 ED A0 80 among them (coreread refuses the same bytes by name, and kept them a string of the lone
+  surrogate), and the printer writes a string's own U+FFFD as \\uFFFD, so U+FFFD in a text is never the printer's."
+  [^String s]
+  (let [i (.indexOf s (int 0xFFFD))]
+    (when-not (neg? i)
+      (str "read: a text holding U+FFFD at line " (inc (count (re-seq #"\n" (subs s 0 i))))
+           ", the mark of bytes that are no UTF-8 as the file was read (a lone surrogate's among them; the printer writes \\uFFFD)"))))
+
+(defn read-unit
+  "A unit's text read: {:header H :forms [...] :problems [...]} (no problem: the unit holds); a text holding U+FFFD is refused
+  (fffd-problem), its forms read as they are."
+  [^String s]
+  (let [u (read-unit1 s) p (fffd-problem s)]
+    (cond-> u p (update :problems #(vec (cons p %))))))
+
+(defn read-units
+  "A text of units one after the other (SPEC.md §16.8, CR6: a program's units, each a top-level form, and its link): each
+  (core/unit H) with the forms after it up to the next, read as read-unit reads one: [{:header H :forms [...] :problems
+  [...]} ...]; a text holding U+FFFD refused on its first unit (fffd-problem)."
+  [^String s]
+  (let [us (read-units1 s) p (fffd-problem s)]
+    (cond-> us p (update-in [0 :problems] #(vec (cons p %))))))
 
 (defn check-text
   "A unit's text, or units' one after the other, judged: their problems, and the judge's own when they hold but do not print
@@ -639,6 +667,35 @@
     (when-not (some #(str/includes? % "a name holding U+FFFD") ps)
       (str "read as another name, not refused: " (pr-str ps)))))
 
+(defn- lone-string-file
+  "A unit's file whose string holds a lone surrogate's bytes (WTF-8's ED A0 80, which no printer writes: it writes \\uD800), read as
+  the kernel reads a file (UTF-8, slurp's decoding): nil when refused by name, else why not (main's reader rulings of 12-23, built
+  as recommended by main, not ruled by the user: read so, the string was a, U+FFFD and b with no problem, and coreread kept the
+  three bytes, the lone surrogate: two strings of one text)."
+  []
+  (let [b (byte-array (concat (.getBytes "(core/unit {:next-id 2})\n(op [%0] core.const [] :attrs {:value \"a" "UTF-8")
+                              (map unchecked-byte [0xED 0xA0 0x80]) (.getBytes "b\"} :id 1)\n" "UTF-8")))
+        ps (:problems (read-unit (String. b "UTF-8")))]
+    (when-not (some #(str/includes? % "a text holding U+FFFD") ps)
+      (str "read, not refused: " (pr-str ps)))))
+
+(defn- fffd-string-problem
+  "A sample's unit with its string \"sum\" given U+FFFD (a character of its own, as a Python or a JavaScript string may hold),
+  printed, kept as a unit's file is (UTF-8) and read back as the kernel reads a file: nil when it is the same unit and its text
+  holds the escape \\uFFFD, not the character (the kernel's reading refuses U+FFFD in a text: it is the mark of bytes that are no
+  UTF-8), else why not."
+  [^String s]
+  (let [u (read-unit s)
+        v (str "a" (char 0xFFFD) "b")
+        u2 (update u :forms #(walk/postwalk-replace {"sum" v} %))
+        t (print-unit u2)
+        back (read-unit (String. (.getBytes ^String t "UTF-8") "UTF-8"))]
+    (cond (= (:forms u) (:forms u2)) "the sample holds no string \"sum\""
+          (not (str/includes? t "\"a\\uFFFDb\"")) "printed without the escape \\uFFFD"
+          (seq (:problems back)) (str "read back, refused: " (str/join "; " (:problems back)))
+          (not= (:forms back) (:forms u2)) "read back, another unit"
+          :else nil)))
+
 (defn check
   "The samples, the pairs and the controls: [[KIND NAME OK DETAIL] ...]. A control changes a sample's text (:edit), a pair's
   older or newer text (:pair with :edit-old or :edit-new), or a sample's unit in memory (:edit [:in-memory OLD KIND NAME]), judged
@@ -664,7 +721,9 @@
                    hit (some #(when (str/includes? % expect) %) ps)]
                [:control name (boolean hit) (if hit (str "rejected: " hit) (str "not rejected as named (" expect "): " (pr-str ps)))]))]
     (vec (concat ss [(let [p (lone-problem (text "mlir.core"))] [:sample "a lone surrogate" (nil? p) (or p "mlir.core's string given a lone surrogate, kept and read back: carried")])
-                     (let [p (lone-name-file)] [:sample "a name of a lone surrogate's bytes in a file" (nil? p) (or p "read as the kernel reads a file: refused by name (U+FFFD)")])]
+                     (let [p (lone-name-file)] [:sample "a name of a lone surrogate's bytes in a file" (nil? p) (or p "read as the kernel reads a file: refused by name (U+FFFD)")])
+                     (let [p (lone-string-file)] [:sample "a string of a lone surrogate's bytes in a file" (nil? p) (or p "read as the kernel reads a file: refused by name (U+FFFD)")])
+                     (let [p (fffd-string-problem (text "mlir.core"))] [:sample "a string of U+FFFD" (nil? p) (or p "mlir.core's string given U+FFFD, printed \\uFFFD and read back: carried")])]
                  prs cs))))
 
 (defn -main [& args]
