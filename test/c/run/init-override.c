@@ -70,13 +70,11 @@ static int run(void) {
   /* a union reached through a range's path: each element's zeroed when its member changes */
   T(anon2, E([0 ... 1].l = -1, [0 ... 1].b = 1), 0, 1, 0, 1, 0);
   T(hu2, E([0 ... 1].l = -1, [0 ... 1].s.y = 1), 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0);
-  /* a static object: a compound literal's members stay, a constexpr object's value goes whole */
+  /* a static object: a compound literal's members stay (a constexpr object's value: test/c/judge/init-constexpr/) */
   {
     static struct n st = {.q = (struct p){1, 2}, .q.x = 5}, sr[2] = {[0 ... 1] = {1, (struct p){1, 2}, 3}, [1].t = 5};
-    static constexpr struct p cq = {1, 2};
-    static struct n sc = {.q = cq, .q.x = 5};
     line = __LINE__;
-    if (!same(&st, (int[]){0, 5, 2, 0}, 4) || !same(sr, (int[]){1, 1, 2, 3, 1, 1, 2, 5}, 8) || !same(&sc, (int[]){0, 5, 0, 0}, 4)) return line;
+    if (!same(&st, (int[]){0, 5, 2, 0}, 4) || !same(sr, (int[]){1, 1, 2, 3, 1, 1, 2, 5}, 8)) return line;
   }
   /* a flexible array member's string stays when the member before it is written after it */
   {
