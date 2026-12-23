@@ -459,6 +459,15 @@
   (let [ks (expressions (first e)) as (map vector ks (rest e))]
     (fl/op (first e) (vec (keep (fn [[k x]] (when (#{'T 'F} k) x)) as)) (vec (keep (fn [[k x]] (when (= k 'E) (ev st x))) as)))))
 
+(defn- reserved
+  "A9: one thread's exclusive access E: [STATE VALUE]. The reservation, :reserved, is the address the last reserve-load read; a reserve-store
+  ends it, done (0) when it is of its address, not done (1) otherwise."
+  [ev st [h t _ p x]]
+  (let [p (ev st p)]
+    (cond (= h 'reserve-load) [(assoc st :reserved p) (fetch st t p)]
+          (= p (:reserved st)) [(dissoc (store st t p (ev st x)) :reserved) 0]
+          :else [(dissoc st :reserved) 1])))
+
 (defn run
   "The state after the statements SS, from the state S: {CELL NUMBER, :mem {ADDRESS NUMBER}}; a u128 cell's number not negative. Memory
   is one: :bytes {ADDRESS BYTE} where the state has it (A8's judge, A6's whole programs; an address of no byte is refused by name), else
@@ -502,7 +511,10 @@
                (let [[h a b c d] s]
                  (if (or (:trap st) (:goes st)) st
                      (case h
-                       set (assoc st a (ev st b))
+                       set (let [narrow (and (seq? b) (= 'cv (first b))) e (if narrow (nth b 2) b)]
+                             (if (and (seq? e) ('#{reserve-load reserve-store} (first e)))
+                               (let [[st v] (reserved ev st e)] (assoc st a (if narrow (ev st (list 'cv (second b) v)) v)))
+                               (assoc st a (ev st b))))
                        let (let [[w x t _ p n m] (when (seq? b) b)]
                              (case w
                                rmw (let [old (fetch st t (ev st p))]
@@ -511,6 +523,7 @@
                                cas (let [[_ t _ p e n] b old (fetch st t (ev st p))
                                          _ (met! :cas (str "(cas " t ")") (= old (norm t (ev st e))))]
                                      (assoc-in (if (= old (norm t (ev st e))) (store st t (ev st p) (ev st n)) st) [:tmp (second a)] old))
+                               (reserve-load reserve-store) (let [[st v] (reserved ev st b)] (assoc-in st [:tmp (second a)] v))
                                (assoc-in st [:tmp (second a)] (ev st b))))
                        put (let [m (.shiftLeft (biginteger (dec (.shiftLeft BigInteger/ONE (int c)))) (int b)) old (.mod (biginteger (get st a)) two128)
                                  v (.or (.andNot old m) (.and (.shiftLeft (unsigned (ev st d)) (int b)) m))]
@@ -523,6 +536,7 @@
                        while (loop [st st] (if (zero? (long (ev st a))) st (recur (reduce step st (nnext s)))))
                        do (do (ev st a) st)
                        fence st
+                       reserve-clear (dissoc st :reserved)
                        trap (if (zero? (long (ev st a))) st (assoc st :trap b))
                        br (if (zero? (long (ev st a))) st (assoc st :goes b))
                        (goto call ret) (assoc st :goes (ev st a))
