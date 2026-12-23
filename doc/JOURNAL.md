@@ -1490,3 +1490,14 @@ test/gate/gate-reads-test.bash runs bin/gate-tests under strace and compares wha
 - core-inputs-test is a step of its own, core-inputs (test/bin/, :full, seconds): it reads every driver of bin/lib/core/, which change far more often than the gate's scripts, and inside gate-tests each change would run those fifteen minutes again.
 
 Proof on the branch: the whole of gate-reads-test, 14 min 46 s, status 0, the largest process 4.3 GiB. Read by the main session; at the merge core-inputs-test, chain-needs-test, costs-test, the two fail-open tests and bin/gate --plan --full. Owed: gate-tests whole at the final head. For the user: whether core-inputs belongs to the essential gate (a line of CLAUDE.md), and whether pins-no-exec-test becomes a step of its own, as it alone makes gate-tests depend on Python's corpora.
+
+## 2026-12-23 03:59 UTC: Haskell's side of a mixed program is compiled (mc-bound-hs-1223)
+
+The program of five managed languages and C (quintet: Scheme, OCaml, JavaScript, Python, Haskell; doc/core/SPEC.md §36.35) now runs with all five compiled from the core by the managed compiler; until now Haskell's part ran on its evaluator. 2,620 of Haskell's 3,482 closures run compiled, none elsewhere; the 862 never entered are held as a set, not a number. Core, composed and compiled answer with the same bytes.
+
+- A non-author review found no case where the compiled way differs over ten rows of its own: thunks forced across the edge and back, forced in alternation, exceptions that cross twice or more. Its two LOWs are cured (071fef078).
+- One control refused nothing (it split a closure's name at a dot where the name has a slash); found by the author's own proof, cured.
+- Three mutants of Haskell's runtime (no-blackhole, catch-twice, no-depth) are named as owed at each run: no row of quintet reaches them, and new rows of its Haskell file need GHC.
+- The closure of what the managed targets load is held by core-inputs-test, whose step names the group :managedc now.
+
+On the Mac at 071fef078 and here, on amd64, at the merge: bound-build --compiled rc 0, bound-sample quintet compiled rc 0, 111 checks, 0 failed. Owed: generated-check, the steps core-bound-compiled and core-bound-worlds. Decisions CR8-J20 to J24 are built as recommended, not ruled.

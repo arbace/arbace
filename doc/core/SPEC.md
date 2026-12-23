@@ -27188,7 +27188,7 @@ compiled executable (every row the same, found on hs's count alone).
 
 **The list `:managedc`** (test/gate/steps.edn; bound-build's compiled key and core-bound-compiled's inputs) gains
 `arbace/kernel/haskell.ae`, which Haskell's target loads; its check against the five targets' closure moves from bound-sample
-compiled (the full tier) to test/gate/core-inputs-test.bash, which every landing runs (main's ask, 2026-12-23), with its control (the list
+compiled (the full tier) to test/bin/core-inputs-test.bash, which every landing runs (main's ask, 2026-12-23), with its control (the list
 without `arbace/kernel/haskell.ae` fails by that name); at main's 922d2d5647 the check fails, naming that file.
 
 **The judge** (`bound-sample compiled`): quintet as duo, trio and quartet: its expectation, the evaluator's way (mode core) in
