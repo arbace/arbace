@@ -7254,6 +7254,67 @@ Faults found beside other slices; each printed right or refused by name:
 - **What array a string literal initializes**: one rule, cfacts' `char-array?`, for ci, cgo and c2r. `long long` is none of its elements
   (c2r's own list had it): gcc and ci refuse `long long a[] = "ab"`, so no valid program tells the two apart, and there is no mutant.
 
+### 15.26 Compound literals of static storage, at every scope (static-literal-1223)
+
+Leftovers-1222 row 55 and the review of c2r-left-3's finding 1: c2r printed C23's `(static T){..}` in a function as a local of the
+function, set again at each call (rv3-cl.c: gcc 15 `-std=gnu23` answers `6 7 8`, c2r `6 6 6`). At this slice's base §15.25's bullet
+(118c6c10f7) already prints it as the module's static `c2r_literal_FUNCTION`; the probe's shape is now a row of its own. What was left:
+
+- **At file scope** every compound literal has static storage (C23 6.5.2.5p5): `static struct s *p = &(struct s){1, &v};`,
+  `int *ap = (int[]){1, 2, 3};`. c2r refused the whole unit's statics by name ("a compound literal outside a block"). A static's
+  initializer is now translated knowing its object (static-form's `:sname`), and static-lit makes each literal there the module's
+  `static mut c2r_literal_OBJECT` (own-name, KIND `literal`), set by its constant initializer, the object's initializer naming its
+  address: `static mut p: *mut s = &raw mut c2r_literal_p;`. One object an operation (its value's name caches the place); a nested
+  literal is made first and named after (`&(struct s *){&(struct s){5, 0}}`: `c2r_literal_pp`, then `c2r_literal_pp__2x` holding its
+  address). Two literals of one value are two objects. cgo needs nothing: a file-scope literal is ci's object (`OBJECT.clit.N` in
+  ci's statics), which cf2g's functions read in crt's memory, plain.
+- **In a function**, nested, an array's, the same address at every call, two beside a block static: c2r's `c2r_literal_FUNCTION`
+  statics answer gcc's (c-static-literal-nest.c); cgo leaves each function that uses one as an object machine, by name ("a compound
+  literal of static storage"), so cf2g's function reads ci's static.
+- **Of thread storage** (`(static thread_local int){10}`, a second thread counting from 10 again): c2r refuses the function by name
+  ("a compound literal of thread storage: not yet"), cgo leaves it machine by name, as before; the row pins both.
+
+Fixtures (both samples): c-static-literal-file.c, c-static-literal-nest.c, c-static-literal-thread.c (`c2r-expect:` pins c2r's
+refusal). Controls: c2r's `literal-shared` (one static for file-scope literals of one type and initializer: `one == two`) and
+`literal-zero` (the file-scope literal's static zero, its initializer dropped), both by the run of c-static-literal-file.c; cgo's
+`thread-literal-auto` (a literal of thread storage made an object of the frame, where the frame has room, new at each call), by the run of
+c-static-literal-thread.c. `static-literal-auto` (both raisers) is refused by c-static-literal-nest.c's run too.
+
+Decisions, built as recommended, not ruled:
+
+| | decision | instead of | why |
+|---|---|---|---|
+| SL-D1 | a file-scope literal is named `c2r_literal_OBJECT`, the object whose initializer holds it, KIND `literal` as a function's | a KIND of its own (`fliteral`), or a counter | a function and a file-scope object of one unit never share a name, so the part is one-to-one; own-name's `2x` tells a second literal of one object, and SPEC §15.24's argument holds unchanged |
+| SL-D2 | c2r refuses a literal of thread storage by name | a Rust `#[thread_local]` static (unstable) or `thread_local!` (a closure at every access) | no thread runs on c2r's route (a probe calling `pthread_create`: the Rust run's status 139 against ci's 0), so no row could judge one; c2r prints a `_Thread_local` object as a plain `static mut` too, which one thread cannot tell apart. Both together when threads run |
+| SL-D3 | cgo keeps a function with a block-scope static or thread literal machine | a Go package-level variable a literal, set once | the object is ci's (cf2g's function reads it), one rule with block statics' machine refusal before cgo's statics are its own; a file-scope literal is already plain |
+| SL-D4 | a constant address moved by a constant (`(int[]){10, 20, 30} + 1`, `a3 + 1`) is an address constant: `wrapping_add` of the static's address, in the static's initializer | the refusal "not constant" (the review of static-literal's LOW) | C23 6.6p9 counts it as one, gcc and ci accept it; `wrapping_add` of a raw pointer is a const fn, and C's pointer arithmetic beyond the object is undefined anyway. rust-front needed two cures: its CTFE runs a thin pointer's `wrapping_add` and `wrapping_sub` (build-run, arith_offset's rule), and its codegen keeps a static's pointer's offset into its allocation (`getelementptr inbounds (i8, ptr @a, i64 OFF)`, as const_alloc_to_llvm; it dropped it before, the pointer its allocation's start). Row c-static-literal-file.c (`21 30 10 2 3 1`); controls `caddr-offset` (c2r: the count dropped) and `rf-ptr-offset` (codegen: the offset dropped), both by the run |
+
+### 15.27 Threads and thread storage on c2r's route (c2r-threads-1223)
+
+**1. Every object of thread storage refused by name (C2R-T-B1).** An object of thread storage (`_Thread_local`, `thread_local`,
+GNU's `__thread`; C23 6.2.4p4) is one object a thread, set by its initializer when its thread starts. c2r printed each as a plain
+`static mut`, one object for every thread, in silence: ci's one thread could not tell, two threads would read each other's writes
+(static-literal-1223's finding). c2r now refuses by name every function that names one (`tls!`): at file scope, internal or
+external (place.ref), a member's address taken, an extern declared before its definition, a block's `static thread_local`
+(place.local), and the object's own static item (static-form: a unit's external object, or one the shim's asm names: "(statics)");
+a compound literal's was already ("a compound literal of thread storage: not yet"). The words: "the object of thread storage N:
+not yet". c2r-asm-tls.c, which ran its `__thread` object as a plain static, is refused so now (its pins). cgo had the same silent
+case for a block's `static thread_local`: a Go package variable, one for every thread; declare-local leaves the function machine
+by name ("a thread-local object"), as a file-scope one already was, so cf2g's function reads ci's object a thread.
+
+Fixtures: c2r-tls-refusals.c (every way, `c2r-expect:` pins; cgo's run equal), c-tls-block.c (two threads, joined before printing;
+gcc and ci `1112 1112 13`; both samples). Controls: c2r's `tls-plain` (the refusal removed: every function printed plain, by the
+pins; its run is ci's, one thread telling no difference), cgo's `tls-block` (the run of c-tls-block.c differs).
+
+**2. A thread on c2r's route (C2R-T-B2).** A Rust program calling `pthread_create` ended 139 where ci answers ("cirun: fault:
+undefined function", the name cx$pthread_create). The layer was neither the printed Rust, rust-front nor c2r_rt: the lowering of the Rust's
+LLVM forms renames `pthread_create` to its layer's `cx$pthread_create` (arbace.cpp.lower's runtime-renames, a C++ thread's
+uncaught exception), and the stand-in layer c2r's judge writes (bin/lib/core/c2r's c2r_judge, `driver.c`, after
+arbace/rust/rt/native.c.ae) defined the exit-time handlers' renames and not that one. It defines it now, musl's `pthread_create`
+called as native.c.ae's does. Fixture c2r-threads.c (two threads adding under a mutex, each telling it runs on a thread of its
+own, both joined before the line is printed: `25150 200 400 1 1`), both samples; control `driver-thread` (the routine run on the
+calling thread: the run differs). Two threads through one structure in c2r are held for the user, not widened here.
+
 ## 16. CR6: the binary encoding and keys per unit
 
 CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20 (b)**, Arbace's own binary encoding after
