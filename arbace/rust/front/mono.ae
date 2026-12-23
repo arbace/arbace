@@ -209,7 +209,9 @@
 
 (defn ident "push_ident: the identifier's length then the identifier (punycode with `u` for non-ASCII; `_` before a digit or `_`)"
   [^String id]
-  (let [puny? (some #(>= (long %) 128) (.toArray (.codePoints id)))
+  ;; (rust-front-diff-2-1223: a reserved name, kept as `r#struct`, is mangled as its symbol)
+  (let [id (if (str/starts-with? id "r#") (subs id 2) id)
+        puny? (some #(>= (long %) 128) (.toArray (.codePoints id)))
         id (if puny? (let [p (punycode id) i (str/last-index-of p "-")] (if i (str (subs p 0 i) "_" (subs p (inc i))) p)) id)]
     (str (when puny? "u") (count id) (when (re-find #"^[_0-9]" id) "_") id)))
 
@@ -2749,7 +2751,7 @@
 (defn- method-trait [m] (if (number? m) (:parent (c/def-of m)) (c/path-parent m)))
 
 (defn- local-trait-by-path [^String p]
-  (some #(when (and (= "Trait" (:kind %)) (= p (binding [c/*in-value* false] (c/print-def-path (:id %) [])))) (:id %)) (c/defs)))
+  (some #(when (and (= "Trait" (:kind %)) (= (str/replace p "r#" "") (str/replace (binding [c/*in-value* false] (c/print-def-path (:id %) [])) "r#" ""))) (:id %)) (c/defs)))
 
 (defn record-virtual-slot
   "RFP44 (a): a record's virtual call's slot from the call's printed method path (`std::fmt::Write::write_str`, a local
@@ -2992,8 +2994,11 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; the record's type forms as types (for the layouts of the types core's bodies use), and the types' texts
 
-(defn- local-adt-by-path [^String p]
-  (some #(when (and (#{"Struct" "Enum" "Union"} (:kind %)) (= p (binding [c/*in-value* false] (c/print-def-path (:id %) [])))) (:id %)) (c/defs)))
+(defn- local-adt-by-path
+  "(rust-front-diff-2-1223: a DefId's path writes a raw name without its `r#`, a printed path with it)"
+  [^String p]
+  (let [bare #(str/replace % "r#" "") p (bare p)]
+    (some #(when (and (#{"Struct" "Enum" "Union"} (:kind %)) (= p (bare (binding [c/*in-value* false] (c/print-def-path (:id %) []))))) (:id %)) (c/defs))))
 
 (defn- split-top
   "TEXT's comma-separated parts at depth 0 of (), <> and []"
