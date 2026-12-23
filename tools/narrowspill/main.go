@@ -23,11 +23,13 @@
 //	placed     a wide definition alone proves nothing: a narrow variable gc keeps in memory is stored from a wide
 //	           register and loaded with its extension just so. The three have one of the shapes gc's faults make:
 //	           shuffle  store and reload stand in one run of moves, the stored register overwritten in between: the
-//	                    moves at the end of a block, which took a narrow phi's slot for a copy of the wide value
+//	                    moves at the end of a block, which took a narrow phi's slot for a copy of the wide value.
+//	                    Not when the function computes the slot's address: that is a variable in memory, no spill
 //	           split    amd64: the definition is a load from memory wider than the slot, and the demand a compare of
 //	                    that load's width in the same function: a compare with memory, split, the load typed narrow
 //	           sign     arm64: the definition is a sign extension from the slot's width or less, the reload fills
-//	                    zeros: an extension dropped because its operand's register held one already
+//	                    zeros: an extension dropped because its operand's register held one already. A constant's
+//	                    register is no extension
 //
 // A compare of a sign-extended value with a constant that no reload could confuse (equal or unsigned, the constant
 // below the slot's sign bit) has the same outcome either way, and is no demand.
@@ -37,10 +39,12 @@
 // Shape sign cannot be told from a right program that widens, without sign, an unsigned value made from a narrower
 // signed one and spilled (uint64(uint32(x)) of an int16 x): gc drops that extension too, after the reload, and the
 // code is the same; only the source tells which was meant. In random programs full of conversions one sign hit in 46
-// was a wrong answer. The other two have such twins in narrow variables kept in memory: rare in optimized code, common
-// with -N, for which the scan is not meant. So a hit is to be read, not trusted, and the scan is no proof that a
-// program is right. It does not follow an indirect call or a jump table; how many demands ended there, or in a result
-// whose function no direct call names, is in the summary (unfollowed).
+// was a wrong answer. The other two have such twins in narrow variables kept in memory (a field of a variable, say, of
+// which only the variable's address is computed): rare in optimized code, common with -N, for which the scan is not
+// meant. So a hit is to be read, not trusted, and the scan is no proof that a program is right. A spill slot that
+// begins where a variable ends whose end address is computed passes for a variable: a shuffle there is missed. It does
+// not follow an indirect call or a jump table; how many demands ended there, or in a result whose function no direct
+// call names, is in the summary (unfollowed).
 //
 // Exit status 0 when there is no hit, 1 when there is one, 2 on an error (no function, no reload judged included).
 package main
@@ -250,9 +254,31 @@ func ones(n int) uint64 {
 // state is what a definition left above a width: zx (sx) is the least width from which the register is known to be the
 // zero (sign) extension; 65 when it is not known to be one
 // load is the width of a load from memory that is all the definition is, 0 when it is not one
-type state struct{ zx, sx, load int }
+// konst says that it is a constant's
+type state struct {
+	zx, sx, load int
+	konst        bool
+}
 
-var wide = state{65, 65, 0}
+var wide = state{zx: 65, sx: 65}
+
+// constant is the state a register holding k is in
+func constant(k uint64) state {
+	st := state{konst: true}
+	for st.zx < 65 && k&^ones(st.zx) != 0 {
+		st.zx++
+	}
+	if st.zx == 64 {
+		st.zx = 65 // as every 64-bit value
+	}
+	for st.sx = 1; st.sx < 64 && uint64(int64(k)<<(64-st.sx)>>(64-st.sx)) != k; {
+		st.sx++
+	}
+	if st.sx == 64 {
+		st.sx = 65
+	}
+	return st
+}
 
 type slot struct {
 	off  int64
@@ -283,6 +309,7 @@ type code interface {
 	writes(i int) (s slot, ok bool)                    // any write to a slot
 	step(i int, t *taint, width int, sext bool) string // t after i; or the demand i makes of a wrong bit
 	def(i, reg int) (st state, copies []int, ok bool)  // i's definition of reg: its state, or the registers copied
+	address(i int) (off int64, ok bool)                // a stack address computed: off from the stack pointer
 	move(i int) (dst int, ok bool)                     // a plain move (dst -1: to the stack)
 	args() []int                                       // the registers of integer parameters and results
 }
@@ -292,6 +319,7 @@ type fn struct {
 	i     int
 	succs [][]int32
 	preds [][]int32
+	taken map[int64]bool // the stack addresses the function computes
 }
 
 type hit struct {
@@ -606,6 +634,19 @@ func (f *fn) shuffled(i, j, reg int) bool {
 	return i < j && gone
 }
 
+// variable says that the function computes the slot's address: a variable in memory, never one of regalloc's spill slots
+func (f *fn) variable(sl slot) bool {
+	if f.taken == nil {
+		f.taken = map[int64]bool{}
+		for i := 0; i < f.len(); i++ {
+			if off, ok := f.address(i); ok {
+				f.taken[off] = true
+			}
+		}
+	}
+	return f.taken[sl.off]
+}
+
 func (s *scan) function(i int) []hit {
 	f := s.decode(i)
 	if f == nil {
@@ -636,9 +677,9 @@ func (s *scan) function(i int) []hit {
 	stores:
 		for _, k := range f.stores(j, sl) {
 			sreg, _, _ := f.store(k)
-			shuf := f.shuffled(k, j, sreg)
+			shuf := f.shuffled(k, j, sreg) && !f.variable(sl)
 			for _, st := range f.defs(k, sreg) {
-				sext := st.sx <= w && !signed && st.zx > w
+				sext := st.sx <= w && !signed && st.zx > w && !st.konst
 				lost := !signed && st.zx > w || signed && st.sx > w && st.zx >= w
 				if !lost {
 					continue

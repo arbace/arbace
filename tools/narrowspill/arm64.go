@@ -145,6 +145,19 @@ func (c arm64) writes(i int) (slot, bool) {
 	return slot{m.off, n}, true
 }
 
+// address: ADD of the stack pointer and a constant. R27 is the assembler's own, for an offset too far for the instruction
+func (c arm64) address(i int) (int64, bool) {
+	w := c.w(i)
+	if w>>23 != 0x122 || w>>5&31 != 31 || w&31 == 31 || w&31 == 27 {
+		return 0, false
+	}
+	k := int64(w >> 10 & 0xFFF)
+	if w>>22&1 == 1 {
+		k <<= 12
+	}
+	return k, true
+}
+
 func (c arm64) move(i int) (int, bool) {
 	w := c.w(i)
 	switch {
@@ -518,7 +531,7 @@ func (c arm64) def(i, reg int) (state, []int, bool) {
 	}
 	if m, ok := arm64mem(w); ok {
 		if m.atomic && !m.load && m.rt2 == reg {
-			return state{32, 65, 0}, nil, true
+			return state{zx: 32, sx: 65}, nil, true
 		}
 		if !m.load || m.fp || m.rt != reg && (m.rt2 != reg || m.atomic) {
 			return wide, nil, false
@@ -527,11 +540,11 @@ func (c arm64) def(i, reg int) (state, []int, bool) {
 		case m.size == 8:
 			return wide, nil, true
 		case m.signed && m.size < 4 && w>>22&3 == 3 && w>>27&7 == 7: // the sign to 32 bits alone
-			return state{32, 65, 0}, nil, true
+			return state{zx: 32, sx: 65}, nil, true
 		case m.signed:
-			return state{65, 8 * m.size, 0}, nil, true
+			return state{zx: 65, sx: 8 * m.size}, nil, true
 		}
-		return state{8 * m.size, 8*m.size + 1, 0}, nil, true
+		return state{zx: 8 * m.size, sx: 8*m.size + 1}, nil, true
 	}
 	if rd != reg {
 		return wide, nil, false
@@ -553,7 +566,13 @@ func (c arm64) def(i, reg int) (state, []int, bool) {
 				if !x && n > 32 {
 					n = 32
 				}
-				return state{n, n + 1, 0}, nil, true
+				return state{zx: n, sx: n + 1}, nil, true
+			}
+			if k := bitmask(w); w>>29&3 == 1 && rn == 31 { // ORR of the zero register: a constant
+				if !x {
+					k &= ones(32)
+				}
+				return constant(k), nil, true
 			}
 			return plain, nil, true
 		case 5:
@@ -561,10 +580,10 @@ func (c arm64) def(i, reg int) (state, []int, bool) {
 			switch w >> 29 & 3 {
 			case 0:
 				if x {
-					return state{65, 16*hw + 17, 0}, nil, true
+					return state{zx: 65, sx: 16*hw + 17, konst: true}, nil, true
 				}
 			case 2:
-				return state{16*hw + 16, 16*hw + 17, 0}, nil, true
+				return state{zx: 16*hw + 16, sx: 16*hw + 17}, nil, true
 			case 3:
 				if x && hw < 2 { // the constant's lower half: the rest as it was
 					return wide, []int{reg}, true
@@ -585,11 +604,11 @@ func (c arm64) def(i, reg int) (state, []int, bool) {
 			switch w >> 29 & 3 {
 			case 0:
 				if !x {
-					return state{32, 65, 0}, nil, true
+					return state{zx: 32, sx: 65}, nil, true
 				}
-				return state{65, n, 0}, nil, true
+				return state{zx: 65, sx: n}, nil, true
 			case 2:
-				return state{n, n + 1, 0}, nil, true
+				return state{zx: n, sx: n + 1}, nil, true
 			}
 			return plain, nil, true
 		}
@@ -598,20 +617,20 @@ func (c arm64) def(i, reg int) (state, []int, bool) {
 		switch op := w >> 24 & 31; {
 		case w&0x7FE0FFE0 == 0x2A0003E0 && x:
 			if rm == 31 {
-				return state{0, 1, 0}, nil, true
+				return state{zx: 0, sx: 1}, nil, true
 			}
 			return wide, []int{rm}, true
 		case op == 26 && w>>21&7 == 2:
 			return wide, nil, false
 		case op == 26 && w>>21&7 == 4 && rn == 31 && rm == 31:
 			if w>>30&1 == 0 {
-				return state{1, 2, 0}, nil, true
+				return state{zx: 1, sx: 2}, nil, true
 			}
-			return state{plain.zx, 1, 0}, nil, true
+			return state{zx: plain.zx, sx: 1}, nil, true
 		case op == 26 && w>>21&7 == 4 && x && w>>10&1 == 0 && w>>30&1 == 0 && rn != 31 && rm != 31:
 			return wide, []int{rn, rm}, true
 		case op == 26 && w>>21&7 == 6 && w>>30&1 == 1 && w>>10&63 >= 4:
-			return state{7, 8, 0}, nil, true
+			return state{zx: 7, sx: 8}, nil, true
 		}
 		return plain, nil, true
 	case g == 7 || g == 15:
@@ -622,7 +641,7 @@ func (c arm64) def(i, reg int) (state, []int, bool) {
 		}
 		if w&0x9FE0FC00 == 0x0E003C00 { // UMOV
 			if w>>30&1 == 0 {
-				return state{32, 33, 0}, nil, true
+				return state{zx: 32, sx: 33}, nil, true
 			}
 			return wide, nil, true
 		}
