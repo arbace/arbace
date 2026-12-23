@@ -1086,10 +1086,43 @@
                                              (str/starts-with? id "[") (cname id)
                                              :else (cname (subs id 1 (dec (count id)))))})))
 
+(declare lambda-site!)
+
+(def ^:private ref-kind-names
+  {1 "getField" 2 "getStatic" 3 "putField" 4 "putStatic" 5 "invokeVirtual" 6 "invokeStatic" 7 "invokeSpecial"
+   8 "newInvokeSpecial" 9 "invokeInterface"})
+
+(defn- field-lambda!
+  "LambdaMetafactory's call site whose implementation is a field's handle (kinds 1 to 4): the metafactory's
+  LambdaConversionException \"Unsupported MethodHandle kind\" (jdk26u's AbstractValidatingLambdaMetafactory), in
+  BootstrapMethodError \"bootstrap method initialization exception\" (BootstrapMethodInvoker), at every execution of the site
+  (JVMS 5.4.3.6, 6.5: the linkage's error thrown again); its value, never reached, null. The control jvm-lambda-field: refused
+  by name, as before A10b."
+  [bargs]
+  (let [[_ [_ kind [_ owner fname fdesc]]] bargs]
+    (when (ctl? "jvm-lambda-field") (refuse :indy "a lambda's implementation of kind " kind))
+    (count! "jvm.call-site metafactory field" :lowered)
+    (if! (emit 'core.const [] :attrs {:datum "true"})
+         #(term 'dc.abort [(call [(call [(iconst 10) (sconst "bootstrap method initialization exception")] "arbace.lang.Bytecode/error"
+                                       "(ILjava/lang/String;)Ljava/lang/Throwable;" :static)
+                                 (emit 'obj.new [(sconst (str "Unsupported MethodHandle kind: " (ref-kind-names (long kind)) " "
+                                                              (cname owner) "." fname ":" (if (<= (long kind) 2) (str "()" (simple-type fdesc)) (str "(" (simple-type fdesc) ")void"))))]
+                                       :attrs {:member "java.lang.invoke.LambdaConversionException/<init>" :desc "(Ljava/lang/String;)V"})]
+                                "java.lang.Throwable/initCause" "(Ljava/lang/Throwable;)Ljava/lang/Throwable;" :virtual)]
+                 :attrs {:tag "jvm"})
+         (fn [] nil))
+    (null)))
+
 (defn- lambda!
   "LambdaMetafactory's call site: an obj.closure of a lambda class of the unit's (§24.22), its region calling the
   implementation with the captured values vs and the SAM's arguments."
   [sam-name desc bargs vs & [{:keys [markers bridges serial]}]]
+  (if (<= 1 (long (second (second bargs))) 4)
+    (field-lambda! bargs)
+    (lambda-site! sam-name desc bargs vs markers bridges serial)))
+
+(defn- lambda-site!
+  [sam-name desc bargs vs markers bridges serial]
   (let [[[_ sam-desc] [_ kind [_ owner mname mdesc]] [_ inst-desc]] bargs
         [cap-ds iface-d] (parse-desc desc)
         iface (cname (subs iface-d 1 (dec (count iface-d))))
@@ -1173,11 +1206,27 @@
   (let [[[_ rc] [_ names] & getters] bargs
         rc (cname rc)
         names (if (= "" names) [] (str/split names #";"))
+        ;; a getter a field's (kind 1) or a method's of the record: an instance one of type ()T (kinds 5, 7, 9) or a static
+        ;; one of type (R)T (kind 6), its value the handle's (ObjectMethods uses the getters as handles of type (R)T); another
+        ;; kind refused by name. The control jvm-record-getter: a method's getter read as the field of its name
         fields (mapv (fn [[_ kind [_ owner fname fdesc]]]
-                       (when-not (= 1 (long kind)) (refuse :indy "ObjectMethods of a getter of kind " kind))
-                       [(str (cname owner) "/" fname) fdesc])
+                       (let [kind (long kind)
+                             [mps mr] (when (#{5 6 7 9} kind) (parse-desc fdesc))]
+                         (cond
+                           (= 1 kind) [(str (cname owner) "/" fname) fdesc :field]
+                           (and (#{5 7 9} kind) (empty? mps) (not= mr "V"))
+                           (if (ctl? "jvm-record-getter")
+                             [(str (cname owner) "/" fname) mr :field]
+                             [(str (cname owner) "/" fname) mr ({5 :virtual 7 :special 9 :interface} kind) fdesc])
+                           (and (= 6 kind) (= 1 (count mps)) (not= mr "V")) [(str (cname owner) "/" fname) mr :static fdesc]
+                           :else (refuse :indy "ObjectMethods of a getter of kind " kind " " fdesc))))
                      getters)
-        read (fn [o [m d]] (emit 'obj.get [o] :attrs {:member m :desc d}))]
+        read (fn [o [m d how md]]
+               (case how
+                 :field (emit 'obj.get [o] :attrs {:member m :desc d})
+                 ;; the value in its box, as obj.get gives a field's
+                 :static (call [o] m md :static)
+                 (call [o] m md how)))]
     (case nm
       "toString" (let [sb (emit 'obj.new [] :attrs {:member "java.lang.StringBuilder/<init>" :desc "()V"})
                        app (fn [v d] (call [sb v] "java.lang.StringBuilder/append"
@@ -1189,7 +1238,7 @@
                      (app (read (first vs) f) (second f)))
                    (app (sconst "]") "L")
                    (call [sb] "java.lang.StringBuilder/toString" "()Ljava/lang/String;" :virtual))
-      "hashCode" (reduce (fn [acc [m d :as f]]
+      "hashCode" (reduce (fn [acc [_ d :as f]]
                            (let [v (read (first vs) f)
                                  h (if (hash-desc d)
                                      (call [v] (str (box-of d) "/hashCode") (hash-desc d) :static)
@@ -1229,6 +1278,21 @@
                                                                                   "java.lang.Character/charValue" "()C" :virtual) "C"))]))
                                    (fn [] (term 'scf.yield [(emit 'core.const [] :attrs {:datum "false"})])))])))))
 
+(defn- enum-label
+  "A typeSwitch label [:dynamic N ...] that is javac's enum constant label, EnumDesc.of(ClassDesc.of(CLASS), NAME) by two
+  dynamic constants of ConstantBootstraps.invoke: [CLASS NAME] (CLASS the binary name), else nil."
+  [[h n]]
+  (let [cb "java/lang/invoke/ConstantBootstraps.invoke"
+        row (fn [n] (let [[[_ _ [_ o nm]] args] (bsm n)] [(str o "." nm) args]))]
+    (when (= h :dynamic)
+      (let [[b [[_ _ [_ eo en ed]] [dh dn] [sh ename] :as args]] (row n)]
+        (when (and (= b cb) (= 3 (count args)) (= [eo en ed] ["java/lang/constant/EnumDesc" "of" "(Ljava/lang/constant/ClassDesc;Ljava/lang/String;)Ljava/lang/constant/EnumDesc;"])
+                   (= dh :dynamic) (= sh :string))
+          (let [[b2 [[_ _ [_ co cn cd]] [ch cname*] :as args2]] (row dn)]
+            (when (and (= b2 cb) (= 2 (count args2)) (= [co cn cd] ["java/lang/constant/ClassDesc" "of" "(Ljava/lang/String;)Ljava/lang/constant/ClassDesc;"])
+                       (= ch :string))
+              [(jstring cname*) (jstring ename)])))))))
+
 (defn- type-switch!
   "SwitchBootstraps.typeSwitch on (object, restart): -1 for null, else the first label from restart the object matches (a
   class's instance, a String or an Integer equal), else the labels' number; enumSwitch (enum?) the same, a String label the
@@ -1243,6 +1307,21 @@
                                            :string (call [(sconst x) (if enum? (call [o] "java.lang.Enum/name" "()Ljava/lang/String;" :virtual) o)]
                                                          "java.lang.String/equals" "(Ljava/lang/Object;)Z" :virtual)
                                            :int (if enum? (refuse :indy "an enumSwitch label of an int") (int-label o x))
+                                           ;; javac's enum constant label (an EnumDesc): an enum constant of that class (its
+                                           ;; declaring class's binary name) and that name, resolved lazily by the JDK and
+                                           ;; matched by identity (jdk26u's SwitchBootstraps); the control jvm-enum-label: by
+                                           ;; the class alone
+                                           :dynamic (if-let [[ec en] (and (not enum?) (enum-label [h x]))]
+                                                      (emit 'num.cmp [(iconst 1) (and-all [(fn [] (emit 'obj.is [o] :attrs {:class "java.lang.Enum"}))
+                                                                (fn [] (call [(call [(call [(emit 'obj.cast [o] :attrs {:class "java.lang.Enum"})] "java.lang.Enum/getDeclaringClass" "()Ljava/lang/Class;" :virtual)]
+                                                                              "java.lang.Class/getName" "()Ljava/lang/String;" :virtual)
+                                                                        (sconst ec)] "java.lang.String/equals" "(Ljava/lang/Object;)Z" :virtual))
+                                                                (fn [] (if (ctl? "jvm-enum-label")
+                                                                   (emit 'core.const [] :attrs {:datum "true"})
+                                                                   (call [(call [(emit 'obj.cast [o] :attrs {:class "java.lang.Enum"})] "java.lang.Enum/name" "()Ljava/lang/String;" :virtual)
+                                                                          (sconst en)] "java.lang.String/equals" "(Ljava/lang/Object;)Z" :virtual)))])]
+                                                            :attrs {:op "eq" :ty "i32"})
+                                                      (refuse :indy "a typeSwitch label " (pr-str [h x])))
                                            (refuse :indy "a typeSwitch label " (pr-str h)))])
                       #(term 'scf.yield [(emit 'core.const [] :attrs {:datum "false"})]))))
         chain (fn chain [i]
@@ -1707,7 +1786,8 @@
    "own-bootstraps" {:fixture "bs.ae" :entry ["Br" "run" [] []]}
    "dynamic-constants" {:fixture "cd.ae" :entry ["Cr" "run" [] []]}
    "method-constants" {:fixture "lc.ae" :entry ["Lr" "run" [] []]}
-   "var-handles" {:fixture "vh.ae" :entry ["Vr" "run" [] []]}})
+   "var-handles" {:fixture "vh.ae" :entry ["Vr" "run" [] []]}
+   "call-site-shapes" {:fixture "sh.ae" :entry ["Shr" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2091,7 +2171,12 @@
    ;; getAndAdd as getAndSet; compareAndSet's last two arguments swapped; MethodHandles.lookup() as jrt's public lookup
    "jvm-vh-mode" ["var-handles" "5|3|false|"]
    "jvm-vh-order" ["var-handles" "5|8|false|"]
-   "jvm-lookup" ["var-handles" ",java.lang.Object,"]})
+   "jvm-lookup" ["var-handles" ",java.lang.Object,"]
+   ;; a lambda of a field's handle refused by name; a record's method getter read as the field of its name; an enum label
+   ;; matched by its class alone
+   "jvm-lambda-field" ["call-site-shapes" ",java.lang.UnsupportedOperationException,"]
+   "jvm-record-getter" ["call-site-shapes" "Pt[x=1, y=a]|"]
+   "jvm-enum-label" ["call-site-shapes" ",0|0|1|2,"]})
 
 (defn judge
   "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and

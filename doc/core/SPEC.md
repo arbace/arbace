@@ -29502,7 +29502,8 @@ primitiveClass, enumConstant, getStaticFinal and invoke; `invoke` and one of the
 §49.8), `jvm.call-site BOOTSTRAP` (a bootstrap of the world's
 none of B6's; one of the program's own is linked at run time since A10b, §49.8),
 `kept` (a method §43 kept as repr/jvm's forms), `native`, `uninit` (an object of the world used before its `<init>`), `indy` (a call
-site's shape B6 does not take: a lambda's implementation of another kind, a record's getter not a field's, another typeSwitch label).
+site's shape B6 does not take; since A10b, §49.8, only: a record's getter of kind 2, 3, 4 or 8, or a method's not of type ()T or
+(R)T; a typeSwitch label of a dynamic constant other than javac's enum constant's; an enumSwitch label of an int).
 
 What the lowering adds of the JVM's linking and its checks, each a meaning the operations of a call do not say themselves:
 
@@ -29602,7 +29603,7 @@ lam.ae's comment; `method-handles`: MethodHandle's invoke and invokeExact, mh.ae
 comment; `review`: the review's own programs as rows, its survivors' and M7's and M8's, rev.ae's comment; `reflection`: the
 attributes reflection reads, refl.ae's comment; A10b's (§49.8): `own-bootstraps`, call sites of the program's own bootstraps, bs.ae's
 comment; `dynamic-constants`, dynamic constants of the program's own bootstraps and of ConstantBootstraps.invoke, cd.ae's comment;
-`method-constants`, ldc of method types and method handles, lc.ae's comment; `var-handles`, VarHandle's access modes, vh.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
+`method-constants`, ldc of method types and method handles, lc.ae's comment; `var-handles`, VarHandle's access modes, vh.ae's comment; `call-site-shapes`, invokedynamic's other shapes, sh.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
 confirmed by the JDK on the main host (java 26, `-Xverify:all`) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
@@ -29648,6 +29649,9 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-vh-mode` | VarHandle's getAndAdd lowered as getAndSet (§49.8) | var-handles | `5\|3\|false\|` |
 | `jvm-vh-order` | compareAndSet's last two arguments swapped (§49.8) | var-handles | `5\|8\|false\|` |
 | `jvm-lookup` | MethodHandles.lookup() left to jrt's own, the public lookup (§49.8) | var-handles | `,java.lang.Object,` |
+| `jvm-lambda-field` | a lambda of a field's handle refused by name, as before A10b (§49.8) | call-site-shapes | `,java.lang.UnsupportedOperationException,` |
+| `jvm-record-getter` | a record's method getter read as the field of its name (§49.8) | call-site-shapes | `Pt[x=1, y=a]\|` |
+| `jvm-enum-label` | an enum constant label matched by its class alone (§49.8) | call-site-shapes | `,0\|0\|1\|2,` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -29667,8 +29671,8 @@ A10's review's LOWs, as answered: L1 stays and is stated (§49.2); L2 (a second 
 class maker's clear message) are the runtime's and the class maker's, shared with the Java crop, not this lowering's; L3 (an
 absent method of a class of the JDK gives AbstractMethodError, not NoSuchMethodError) stays: the world's member is resolved at the
 call by the host's reflection, and a NoSuchMethodError at the lowering would need the world's whole member table, which jrt's
-stand-ins do not give faithfully; L5 (a typeSwitch label that is an enum constant, an EnumDesc) stays refused by name, a condy of
-ConstantBootstraps.invoke as `condy-invoke` (main, 2026-12-23: stays refused); L6 is cured (§49.2, a string with a surrogate
+stand-ins do not give faithfully; L5 (a typeSwitch label that is an enum constant, an EnumDesc) stayed refused by name, a condy of
+ConstantBootstraps.invoke as `condy-invoke` (main, 2026-12-23: stays refused), and is lowered by A10b's brief since (§49.8); L6 is cured (§49.2, a string with a surrogate
 alone).
 
 ### 49.4 The judges on stage 0
@@ -29829,6 +29833,15 @@ key is the constant pool entry's data (§43's ord tells duplicates apart).
   call site's type against the mode's (a getAndAdd of a long on an int field answers, where java 26 throws
   WrongMethodTypeException) nor a field's access (another class's private field is found); the program asks neither, and on a
   host after JB4 java.lang.invoke's own checks answer.
+- **invokedynamic's other shapes** (the family `indy`): a LambdaMetafactory call site whose implementation is a field's handle
+  (kinds 1 to 4) throws, at every execution, the metafactory's LambdaConversionException ("Unsupported MethodHandle kind", jdk26u's
+  AbstractValidatingLambdaMetafactory) in BootstrapMethodError "bootstrap method initialization exception" (BootstrapMethodInvoker),
+  where it was refused; ObjectMethods' getters (jdk26u's java/lang/runtime/ObjectMethods.java: handles of type (R)T) may be a
+  method's, an instance one of type ()T (kinds 5, 7, 9: called on the record) or a static one of type (R)T (kind 6), beside a
+  field's; SwitchBootstraps.typeSwitch's label of javac's enum constant (an EnumDesc, `EnumDesc.of(ClassDesc.of(CLASS), NAME)` by
+  two dynamic constants of ConstantBootstraps.invoke, recognized by their shape at the lowering, A10's review's L5) matches an enum
+  constant whose declaring class's binary name is CLASS and whose name is NAME (the JDK resolves the label lazily and compares by
+  identity; stage 0's world has no EnumDesc, so the label is not made). What stays refused is §49.2's.
 - **A dynamic constant** (JVMS 4.4.13, 5.4.3.6) of ConstantBootstraps.invoke or of the program's own bootstrap (A10's four other
   ConstantBootstraps stay lowered as they were, §49.2; a bootstrap of the world's other than these refused by name, `condy
   BOOTSTRAP`): its bootstrap's handle, its static arguments in order (a dynamic constant among them resolved through its own entry,
@@ -29859,7 +29872,10 @@ method, NoClassDefFoundError). The program `var-handles` (vh.ae: Vh, version 52;
 initializer by MethodHandles.lookup() and arrayElementVarHandle; an int's set, getAndAdd, get, compareAndSet, getVolatile and
 getAndBitwiseOr; a long field of an object; a String's compareAndSet, getAndSet and get; an int[] element's getAndAdd,
 compareAndExchange and get; getAndAdd of a String (UnsupportedOperationException); an element past the length; varType; a
-fence; the lookup's class. b2j's indy-own, indy-fail, indy-unknown, condy-invoke, condy-unknown and lookup pass.
+fence; the lookup's class: java 26's line exactly (main's run, 2026-12-23). The program `call-site-shapes` (sh.ae: Pt, Col, version
+52; Sh, version 55; Shr, version 49, printing an error's class and its cause's): a record's toString, hashCode and equals over a
+method's getter and a field's; a lambda of a static field's getter, executed twice; typeSwitch with an enum constant label, a
+class label and an Integer label. b2j's indy-own, indy-fail, indy-unknown, condy-invoke, condy-unknown and lookup pass.
 
 Decisions (built as recommended, not ruled):
 
