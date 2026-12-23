@@ -28941,3 +28941,133 @@ instructions and 11,976 states, the same (4 min 22 s, 2.6 GiB); the gate step
 | CRS23-A8-B4 | X28 reserved by the judge, never an operand | saving a register through memory addressed by an absolute address | arm64 has no absolute addressing; every record is still judged with the 30 others |
 | CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
 | CRS23-A8-B6 | FEAT_CSSC's abs, cnt, ctz, smax and the rest have no rows | rows judged by a64i alone | this host's processor lacks CSSC, and the judge is the hardware |
+
+## 48. The native emitter's templates, judged as units (CRS23 A9)
+
+The core's native back end (`arbace.kernel.native`, its amd64 and arm64 emitters) writes a fixed sequence of instructions, a template, for
+each operation of the flat dialect. Until now a wrong one was found only when a sample happened to run it. This section's check emits each template alone,
+reads its bytes back with the assembly crop's decoder, runs them by the machine's meaning table (§44, §46, §47) and holds the end to what the core's evaluator says the
+operation does. Nothing runs on the processor, so either instruction set is judged on any host. `arbace.kernel.native.template-cases` is the cases,
+`arbace.kernel.native.template-judge` the judge, `bin/core-kernel native-template-meaning` the verb.
+
+### 48.1 What a case is
+
+A case is a small function around one operation: a kind of the emitter's set, a type, an operator, constants where the body tells them apart, and a list of points.
+
+- **The kinds, types and operators are the emitter's own**, read from its accepted set and from the bodies' literals, so a kind added later has cases or is a failure by name.
+- **The points** are 0, 1, -1, the least and the greatest number of the type and their neighbours, equal operands and neighbours, and noise; shift amounts 0, the width less 1, the
+  width and the width plus 1; for floats both zeros, NaNs quiet and signaling with a payload, the infinities, the largest finite and the least denormal; for addresses each memory
+  window, its two ends, the read-only one, and an address of nothing.
+- **Around it**: a value held in a register while another is made, the operation on either side of `and`, as a branch's condition, and in a loop whose slots the register allocator holds.
+- **The modes**: operands held in registers, in slots, by the allocator; entered as Go enters a function and as native code does; emitted for an image and for an executable (whose
+  division traps, whose NaNs are the hardware's and which alone has C's atomic accesses). A case is judged in three of them (one among others in all its own), the kinds with the most points at a third of them in two; `--all` takes every one, and every
+  constant.
+
+The evaluator's answers come from one unit of all the cases, run by `tools/flatrun`; each point at which the operation traps runs alone, and its fault's line is kept.
+
+### 48.2 What a point must show
+
+1. **The result**: the number in its slot, the float's bits, every byte of the memory either side wrote.
+2. **Its writes**: no slot, context word or byte that is not the case's; no register but those the emitter had taken when it wrote that instruction. The judge knows them from
+   the emitter's own free lists: the source is loaded with each emitted form marked with its line, its function, the temporaries free then, the values held and the allocator's variables.
+   A write to a free temporary, to a held value's register or to a variable's is named with the line. A held register may be loaded again from that value's own slot only
+   (a float's: by the emitter's two functions that load float slots). Looser: an executable's own operations (the atomic accesses), before which every value is in its slot, may write any temporary,
+   and a few functions have scratch of their own (`:may-write` in the judge's table). A flag's change is not a clobber: flags are held only from a comparison to its branch, and the branch's outcome is judged.
+3. **Its reads**: no register it was not given, and no flag or cell the table leaves undefined.
+4. **A trap** where the evaluator faults and only there, of the same kind (a division's, a memory access's), with nothing changed before it.
+5. **The evaluator's step**, the exit an image's template takes when it leaves an operation to the evaluator, is judged too: nothing is changed at the exit, the operands are in the slots
+   the step reads, and there is a reason to ask: the evaluator faults there, the result is a NaN (CR12-P65), a copy's ranges lie partly over each other or are past the longest
+   made inline, or a named limit of the instruction set (arm64's division of 128 bits by a large divisor). The step's value and bytes are then put in and the run goes on to its end.
+6. **A return to native code** puts the caller's frame back. A yield is taken only when the countdown is out.
+
+### 48.3 What is not judged, held to a list
+
+A result that is not a judged equal is a failure, or it is counted by name and must stand in `test/core/templates/ISA.edn`, `[[REASON {WHAT N}] ...]`, with exactly that count. An
+entry that no longer occurs fails the check as well. `gaps` prints the present counts. WHAT is one of:
+
+| | |
+|---|---|
+| `template FUNCTION MNEMONIC` | an instruction the emitter's source can write (`arbace.kernel.native.templates` enumerates the same source) that no judged run executed |
+| `record KIND INSN` | a point whose run meets an instruction the meaning table has no record of |
+| `step REASON` | a form that is the evaluator's step alone: the emitter's own refusal |
+| `panic KIND` | a point at which the evaluator itself stops with an internal error |
+| `nan KIND` | a NaN whose bits an executable leaves to the processor |
+| `operand KIND` | an operand of a step whose value the judge does not know |
+| `kind KIND` | a kind without a case |
+
+Now (amd64 341 templates of the 879 the enumeration gives, arm64 461 of 882; the points, forms and operands beside them):
+
+| why | amd64 | arm64 |
+|---|---|---|
+| a call, its arguments, a return of a value: a case is one operation, without a call | 130 templates | 102 templates |
+| x87's values and their arithmetic in integer registers: no case has an x87 operand yet | - | 194 templates |
+| x87's: the meaning table has no x87 record (SPEC.md §46.4) | 121 templates | - |
+| a condition no case brings to that site: the enumeration gives a site every condition its table has | 66 templates | 13 templates |
+| a wide value's conversions from and to a float, x87's among them: after a float instruction without a record, or with an x87 operand | - | 65 templates |
+| after a float instruction without a record, or itself one | - | 36 templates |
+| the enumeration pairs a load's site with a store's names and the reverse; the pairs the emitter writes are judged | - | 30 templates |
+| a float or a wide value yielded out of a region (a conditional's): no case has one | 8 templates | 4 templates |
+| a computed goto, a switch: no case's body has one | 4 templates | 3 templates |
+| written for no operation: no body divides an unsigned number by a constant, no wide type is below 8 bytes, a product goes another way | 5 templates | - |
+| a slot or a wide register past an instruction's reach: no case has so many | - | 5 templates |
+| a thread-local's address, a static's or a pointer's offset past an instruction's reach | - | 3 templates |
+| written for no operation: no body divides an unsigned number by a constant, no wide operand is another's register | - | 3 templates |
+| a control's, --no-poll's and --wide-nocarry's: never written without its switch | 2 templates | - |
+| after the runtime's long division, whose rcl of memory has no record | 2 templates | - |
+| a thread-local's address; a store's site paired with a load's name by the enumeration | - | 2 templates |
+| a copy's size that is no constant: the kinds' is one | 1 templates | - |
+| a double narrowed inside a body of no kind | 1 templates | - |
+| a thread-local's address | 1 templates | - |
+| a u32 result: the bodies convert it themselves, by another site's mov | - | 1 templates |
+| C's softfp in an executable: the core compiles its C itself, and no run goes into it | 45 forms | 71 forms |
+| a bit-field past its unit, which the emitter leaves to the evaluator | 66 forms | 66 forms |
+| a conversion the emitter leaves to the evaluator | 81 forms | 81 forms |
+| a label's address, which only a computed goto uses | 1 kind | 1 kind |
+| an operation the emitter has not the temporaries for | 4 forms | - |
+| the evaluator itself panics: go/arbace/ci/aot.ae's UDiv and URem test the whole divisor for 0 and divide by its low bits; cured elsewhere, out of this list with that cure | 84 points | 84 points |
+| the runtime's long division shifts memory by rcl, which the meaning table has no record of | 389 points | - |
+| the value of a step's operand is another operation's of the case, which the evaluator's record does not have | 16 operands | - |
+| wide arithmetic past 128 bits the emitter leaves to the evaluator | 16 forms | 24 forms |
+| arm64's meaning table has the integer instructions alone (SPEC.md §47.1): a point stops at its first float one | - | 8822 points |
+
+The x87 rows of arm64 are integer instructions, so the table could judge them once cases with x87 operands exist; amd64's need x87 records first.
+
+Not compared at all: the word in which a template accrues the floating exceptions, the scratch words of the wide values' area, and the C stack's pointer after a native return. Not
+enumerated: the executable's runtime routines, its atomic accesses and its start (`exe.ae`, `exe_arm64.ae`). Their atomic accesses are judged as cases, but a routine of theirs that
+no case calls is not named as a gap.
+
+### 48.4 The controls
+
+Fifteen on each instruction set, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
+condition, a shift without its width's mask, a sign extension left out, a temporary not taken, a register no template may write, a register read that was not given, a flag with no
+value, a held operand's slot and the result's slot off by 8, a write to a held value's register and to a variable's, the memory windows' tests always failing (the
+template then asks for a step it has no reason to ask for), an emitter that refuses an operation (a step not listed), a division's trap of the wrong kind. Beside them three changes of the emitter's source were tried by hand on amd64 (2026-12-23): a window's
+branch made unconditional, 76 of 126 `ld` forms wrong; `gen-shift` refusing `<<`, 960 forms not listed; `finish-op!`'s trap always a memory fault, 92 of 4,161 forms wrong.
+
+### 48.5 What it found
+
+- **arm64, an executable's atomic max and min** compared the old value with the operand's whole register, so an i8 operand of 9223372036854775807 (which is -1) won over 91. Cured;
+  no C program reaches it, as the C front end has no `fetch_max`.
+- **amd64, float results without the register allocator** (`--no-regs`): the table's bodies were refused. Cured.
+
+Measured 2026-12-23 (stage 0, eight threads, a loaded host), the whole check with its controls, 595 s of wall and 107 minutes of processor time, 2.3 GiB (GOMEMLIMIT 2 GiB):
+
+| | cases | forms | points | judged | of them the evaluator faults | through its step | not judged | wrong | templates judged |
+|---|---|---|---|---|---|---|---|---|---|
+| amd64 | 3,274 | 9,578 | 97,062 | 96,589 | 662 | 376 | 473 | 0 | 538 of 879 |
+| arm64 | 3,274 | 9,578 | 95,443 | 86,537 | 626 | 688 | 8,906 | 0 | 421 of 882 |
+
+It is evidence at the points tried, and as good as the meaning table: a fault the table shares with the emitter is not seen here. `--all` was not run whole.
+
+### 48.6 Decisions, built as recommended, not ruled by the user
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A9-B1 | the meaning table's statements are run directly | A5's lowering to the flat dialect, on the evaluator | an undefined flag stays visible, each cell read or written is seen, and the lowering's own faults stay out of the verdict |
+| CRS23-A9-B2 | the evaluator (`tools/flatrun`) says what an operation means | a second table of the operations | it is the authority every back end is held to already |
+| CRS23-A9-B3 | the clobbers are the emitter's free lists at the instruction | a declared list a template | nothing to keep in step by hand, and it is per instruction, not per template |
+| CRS23-A9-B4 | a step's exit is judged and the run goes on from the step's value | the exit counted as agreement | a template that always asks would otherwise pass |
+| CRS23-A9-B5 | what is not judged is held to a list by count, both ways | a printed number | a template that stops being judged is a failure, not a smaller number |
+| CRS23-A9-B6 | in an executable a NaN's bits are not compared, only that it is one | exact bits | CR12-P65 leaves them to the processor; an image's are compared exactly |
+| CRS23-A9-B7 | `run` holds one thread's reservation | A8-B5's exclusive pairs not run | an atomic's loop is the program A8-B5 asks for, and one thread's store always succeeds |
+| CRS23-A9-B8 | two or three modes a case, in turn | every mode of every case | a third of the time; `--all` has the rest |
