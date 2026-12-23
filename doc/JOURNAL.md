@@ -2061,3 +2061,24 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** the thread and signal rows of amd64 on this processor at the merge (15, and 17 of the tip before, 0 failed); arm64's on the Mac's processor and riscv64's on the emulator (the scoped rows, 0 failed). Texts without threads or signals are main's byte for byte. Read by a non-author with probes of its own.
 - **Next, not in this branch:** Linux's auxiliary vector (mach-auxv-1223: musl's pthread_create on arm64 takes the page size from it); a call through a register refused for its target alone, not for all candidates together (undef-any-1223); a spin's budget (atomic-spin-1223).
 - **Owed:** the three flat steps whole, once, when the series is in.
+
+## 2026-12-23 14:16 UTC: The composed LLVM road's two older faults (llvm-left-1223)
+
+- **More than 32 atexit handlers or static objects crashed** (status 139): musl's own `__libc_calloc` is libc_calloc.c, which renames calloc and includes calloc.c, and our index of musl did not read the definitions of an included source. It does now (`arbace.c.musl/read-defs`), so musl's own function is linked. The row atexit-blocks.c (100 handlers, one registered by another) at both levels with its mutant; C++'s own program as the fixture `llvm-rt-atexit.ll`.
+- **`llvm.global_ctors` empty or with a null function:** an empty list is accepted; a null function ends the list, as LLVM's AsmPrinter writes it and clang 23.1.5's own program runs it.
+- **Judged:** the C row by the interpreter and compiled; the composed road's five fixtures and two controls and the C++ row; the direct road's three; the compile check of both namespaces. Read by the main session.
+- **Left:** `go/arbace/clib/ctypestest`'s committed node program still has the old name undefined: `bin/pyi-clib build ctypestest` at the final proofs. No C++ sample in test/cpp/runtime/samples, since the pinned IR pack would have to be recorded again (oracle tier).
+
+## 2026-12-23 14:19 UTC: One reader of the compiled units for every world (unit-reader-1223)
+
+- **What:** the evaluators of the flat dialect, the managed languages, Wasm, Java, Python, Haskell and JavaScript each had a reader of a unit's text of their own, five copies of one and two others, and they differed: a lone surrogate, a number past 64 bits, a key given twice, a set. `go/arbace/coreread` replaces them all; SPEC §2.1 states the grammar and what each world takes of it.
+- **Rules built, not ruled by the user:** a semicolon inside a word ends it, as Clojure reads it; a lone half of a surrogate pair is written `\uD800` and read as such; a set in Python's and Haskell's worlds is refused by name; the printer refuses a name whose text does not read back.
+- **Judged:** the old readers and the new one over 11,299 unit texts, the differences only the stated ones; reading is 8 to 28% faster; a non-author found a check of duplicate keys that was quadratic (16,000 keys in 18 s, now 0.09) and names with a lone surrogate, both cured with controls. On main: the five worlds linked in one program read the same texts and refuse at the same places (`bound-sample read`), the flat sample, the lists of packages, and the Java side type-checked from source against the seed's module (0 errors; an error planted was seen).
+- **Owed at the final proofs:** the Java side's real build (`core-kernel corejrt-build`, 24 GiB, 26 minutes) with its package's own test, and each world's whole run.
+
+## 2026-12-23 14:26 UTC: The scan for Go's narrow spills, sharper (go-scan-sharp-1223)
+
+- **Four places on arm64, two of them in stage 0, had been named** by `bin/narrowspill`; read against their source, none is a miscompile: a variable that lives in memory taken for a spill slot, the constant 1 stored, an unsigned widening. The scan now reads constants as constants and passes a slot whose address the function computes as a variable.
+- **What it can no longer see is counted:** a spill slot at a variable's computed end address, or at the offset of a local of size zero (found by a non-author's reading of gc's frame layout), would pass as a variable. The summary says how many shuffles were passed so, and `-v` lists them.
+- **Judged:** the selftest's 11 cases; stage 0 of amd64: 0 hits, none passed; on the Mac's processor stage 0 of arm64: 0 hits, 1 passed; the newest whole build of go/: 0 hits, 2 passed; both places read and rightly passed (a loop variable captured by a closure).
+- Four of seven mutants of the scan are caught; the other three (the stack pointer's check, one excluded register, a wide constant's width) are named in the report.
