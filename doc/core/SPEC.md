@@ -29141,8 +29141,26 @@ words, merged with A7's (§45).
 - **NZCV is cells set like any other.** After a subtraction, `subs`, `cmp`, `sbcs` and `ccmp`, C is 1 when nothing is borrowed, amd64's
   CF's opposite; a logical operation with flags clears C and V.
 - **What the manual leaves open is refused by name** (constrained unpredictable): a base written back that is also the transfer's register,
-  a pair loaded into one register, an exclusive store whose status register is also stored or the base. A division by 0 is 0, the least
-  number by -1 itself, as the manual says; nothing here traps but `brk` and `udf`.
+  a pair loaded into one register, an exclusive store whose status register is also stored or the base. `same` asks for one register by
+  its number: `XZR` and `WZR` are both 31 (`ldp xzr, xzr` and `stxr wzr, xzr` are refused), and SP, 31 as a base, is neither (A8's
+  review, its LOW; fixtures in test/core/kernel/mach-meaning-forms.edn). A division by 0 is 0, the least number by -1 itself, as the
+  manual says; nothing traps but `brk`, `udf` and the alignment faults below.
+- **Alignment faults, ruled** (main's ruling on A8's review, finding 2, 2026-12-23: "the measurement decides"): a trap of its own words,
+  in the meaning, before the access:
+  - **SP as a base, not a multiple of 16** (Linux sets SCTLR_EL1.SA0): every load and store, SIGBUS.
+  - **An atomic or exclusive access off its size, across 16 bytes** (LDAR, STLR, LDAPR, the LSE family with SWP and CAS, the exclusive
+    loads, stores and pairs): SIGBUS on every processor, with FEAT_LSE2 or without.
+  - **The same inside 16 bytes**: a trap by name, "processors differ (FEAT_LSE2)", never this processor's answer: a processor without
+    FEAT_LSE2 faults, one with it (this one) does the access, and a portable meaning promises neither.
+
+  The ruling's first premise, every misaligned exclusive a SIGBUS, was measured otherwise here: the status of one access at a base
+  past a multiple of 16 (0 no fault, 135 SIGBUS), on this host's processor, 2026-12-23:
+
+  | record | 0 | 1 | 2 | 4 | 8 | 12 | 14 | 15 |
+  |---|---|---|---|---|---|---|---|---|
+  | LDXRH | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 135 |
+  | LDAXRW | 0 | 0 | 0 | 0 | 0 | 0 | 135 | 135 |
+  | LDXRX, STXRX, LDARX, CASX | 0 | 0 | 0 | 0 | 0 | 135 | 135 | 135 |
 - **Refused by name**: `svc`, and MRS and MSR of FPCR and FPSR (the default rounding mode alone, no exception flags: §45's rule for all
   three sets). A system register other than NZCV and TPIDR_EL0 has no row, so it is refused.
 
@@ -29185,7 +29203,13 @@ the first fastest; its NZCV and memory are drawn. What is still not met is print
 printed as a note.
 
 - `brk` and `udf` run in an executable of their own, and the signal is compared (SIGTRAP, SIGILL).
-- **Controls**: twenty-five faults put in the table, each of which the processor must contradict, in the cell named where one is: C
+- **The alignment faults are asked once each** (§47.1): one state a record and fault, its base 8 past a multiple of 16 with SP as the base
+  (every access), 15 past one (an atomic or exclusive access of more than a byte: across 16 bytes) and 1 past one (the same, inside 16 bytes,
+  below 16 bytes' size), each in an executable of its own. The first two are compared by their status with the processor and a64i, the
+  statements' fault SIGBUS's 135, no fault 0; the third is asked of the statements alone, which must trap by the words processors differ by.
+  The probes' corners count with the states' (an aligned SP base is the other way of SP's fault, and the first directed choice takes a
+  probe's operands again for it), and the exclusive records, which no state judges, are judged at their faults.
+- **Controls**: twenty-eight faults put in the table, each of which the processor must contradict, in the cell named where one is: C
   after a subtraction as amd64's borrow, V not set by an addition, a W write that keeps the upper half, every condition read as its
   opposite, ror taken for asr, an unsigned offset not scaled, a post-index that moves the base before the access, ldrsw's word taken
   unsigned, bl's link its own address, a quotient by 0 left at the dividend; the review's (rv-crs23-a8) eleven at a corner, sdiv by 0 the
@@ -29193,14 +29217,18 @@ printed as a note.
   the destination, ldsmaxb unsigned, cls of 0 and -1 0, sbcs's C always 1; and its four wrong addresses, which the first judge drew again
   or printed as not judged: a literal a page off, ui offsets times 4096, an X index shifted by 12 more, pre-index offsets times 4096 (each
   now a refusal of the run, a difference). Without the directed choices, sdiv-min, subs-z, adds-v and cls pass even at the controls' V 4,
-  N 16.
+  N 16. And three of the alignment faults: SP a multiple of 8 taken, an access across 16 bytes taken by name, an access off its size
+  taken (the processor's SIGBUS, or the statements' missing trap by name).
 - Not judged by states: the exclusive pairs and `clrex` (28 records), and `svc`.
 
 Measured 2026-12-22 on this host's processor: 414 records, 1,242 instructions, **9,936 states (V 3, N 8, seed 7): the processor and a64i
 differ from the statements in none**; `brk` and `udf` end with their signals on both. With the corners by rule (2026-12-23), the default
 1 4 1 gives 414 records 787 instructions (373 directed), 3,148 states, none differing, every corner met, and V 3, N 8, seed 7 1,497
 instructions and 11,976 states, the same (4 min 22 s, 2.6 GiB); the gate step
-`core-asm-arm64-meaning` (with the controls): 2 min 35 s, 1.5 GiB.
+`core-asm-arm64-meaning` (with the controls): 2 min 35 s, 1.5 GiB. With the alignment faults (2026-12-23): 982 instructions, 3,928
+states and 583 faults asked, 438 of the processor and a64i and 145 of the statements by name, none differing, every corner met, 28
+controls ok: 2 min 56 s, 1.6 GiB; V 3, N 8, seed 7: 1,704 instructions, 13,632 states and the same 583 faults, none differing (6 min
+38 s, 2.9 GiB).
 
 ### 47.4 Decisions, built as recommended, not ruled
 
@@ -29212,6 +29240,109 @@ instructions and 11,976 states, the same (4 min 22 s, 2.6 GiB); the gate step
 | CRS23-A8-B4 | X28 reserved by the judge, never an operand | saving a register through memory addressed by an absolute address | arm64 has no absolute addressing; every record is still judged with the 30 others |
 | CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
 | CRS23-A8-B6 | FEAT_CSSC's abs, cnt, ctz, smax and the rest have no rows | rows judged by a64i alone | this host's processor lacks CSSC, and the judge is the hardware |
+
+### 47.5 Programs on the flat dialect (crs23-a8-flat-1223)
+
+`bin/core-kernel asm-flat-arm64` (the gate's `core-asm-flat-arm64`, `:full`): §44.6's lowering and §44.7's judge on arm64, by
+`test/core/kernel/mach-flat-arm64.edn`, the twin of §46.6. **The processor is one of its judges**: on another host the verb refuses by
+name (as `asm-arm64-meaning` does), and on this one the processor runs the same executables, held to the same record.
+
+- **`mach-arm64-state.s`**: eleven functions, each called with every register seeded (the vector registers from the area); the 31 general
+  registers, SP, the 32 vector registers and 32 words of memory each leaves are held to the processor's (`mach-arm64-state.txt`, 1,024
+  bytes a function), a difference named by function and register. The driver itself sets SP to its own stack, loads Q0..Q31 by `ldur`,
+  stores them by `stp` of pairs, and writes and leaves by `svc`.
+- **`mach-arm64-musl.s`**: musl 1.2.6's strlen, memcpy, memset, atoi, qsort and the `__qsort_r` it calls with qsort's own cycle, sift
+  and trinkle, and qsort_nr's wrapper_cmp, the words of Alpine's musl-dev-1.2.6-r7 aarch64 `libc.a` (SHA-256 5fcac2cb...86c1, the one §42
+  read), read as bytes by arbace.asm.elf; each of the 14 relocated instructions written as the instruction it is (`bl`, `b`, `adrp`,
+  `add :lo12:`), the others `.inst`. **Compared with Arbace's own tools alone** (round 2, stage 0, no host tool): the members read out of
+  `libc.a` by `arbace.asm.ar` (below), their sections and relocations by arbace.asm.elf, the fixture assembled by arbace.asm.arm64.obj;
+  of the ten functions' 670 words every one equal to its member's, and each of the members' 14 relocations at the same place in the
+  fixture, 5 as a relocation of the same type, symbol and addend (memcpy's two calls, qsort's `adrp` and `add` of wrapper_cmp, its `b`
+  to `__qsort_r`) and 9 as a branch the assembler resolved to the address of the symbol the relocation names (calls of cycle, sift and
+  trinkle). The comparer is scratch (`cmp-musl2.ae`), kept with its log in the queue's data (`data/asm-flat-arm64/`); round 1's
+  comparison was host-free too, with a scratch reader of ar in Arbace, the one `arbace.asm.ar` became.
+
+| function | origin | instructions | what it exercises |
+|---|---|---|---|
+| selects | own | 25 | csel, csinc, csneg, csinv and cset, csetm, cinc, cinv, ccmp, ccmn after signed and unsigned comparisons; ccmn's Z and N read where ccmp's differ; gt and le after a comparison of equal numbers |
+| fields | own | 21 | ubfx, sbfx, bfi, bfxil, ubfiz, sbfiz, lsl, lsr, asr, sxtb, sxth, uxtb, sxtw (UBFM, SBFM, BFM), extr (#17 and #0), ror; a W write over a 64-bit value |
+| chains | own | 32 | a chain of tbz and tbnz on W and X bits 0 to 63 (a tbz on bit 35, whose bit 3 differs), a tbz loop that counts bits, a jump through a register (adrp and add) back into the middle of a block |
+| frames | own | 23 + 10 | stp/ldp pre- and post-index prologues and epilogues, a recursion seven deep, ldr/str pre and post |
+| atomics | own | 22 | an ldxr/stxr loop that retries (clrex clears the first reservation), ldaxr/stlxr, LSE's ldadd, swpal, cas and casal (one equal, one not) |
+| switch | own | 14 + 18 (kind and its cases) | a jump table of the cases' addresses reached by adrp and add, `ldr x, [x, w, uxtw #3]`, `br` |
+| strlens | own, musl's strlen | 14 + 23 | strlen from an address no multiple of 8 and one that is |
+| copies | own, musl's memcpy | 45 + 99 | each of memcpy's ways: above 128 bytes (the loop with ldp/stp pre-index), 64 to 96, 32 to 64, 16 to 32, 8 to 16, 4 to 8, 1 to 3, none |
+| fills | own, musl's memset | 46 + 65 | each of memset's ways: dc zva of 64-byte blocks (DCZID_EL0), the loop of stp q pairs, 16 to 96 bytes by str/stur q, 8 to 16, 4 to 8, 1 to 3, none; dup and umov; the zero fill's words summed (x20) before anything writes over them |
+| numbers | own, musl's atoi | 26 + 27 | atoi over four texts, signs, spaces, the least int |
+| sorts | own, musl's qsort | 28 + 456 (qsort 4, wrapper_cmp 2, __qsort_r 220, trinkle 128, sift 60, cycle 42) | qsort of 32 words by a signed compare (cset, csinv) and of 25 elements of 10 bytes, through wrapper_cmp's `br` and `blr`; ctz by rbit and clz |
+
+- **`mach-arm64-hello.s`**: a static program that sorts eight numbers with musl's `qsort`, writes each in decimal (udiv, msub, cneg) by
+  `svc`, and exits by `svc` with the count its last write returned (15).
+- **`mach-arm64-through.s`** (round 2, riscv64's `mach-riscv64-through.s`): a call through a register to a place only the memory says;
+  what one function there writes (`writes`, x20) and the one called leaves alone is still the caller's (exit 5).
+- **Refused by name**: Z read after a call (`mach-arm64-flags.s`: "Bcc ... reads Z, which may have no defined value there"; no calling
+  convention is taken for granted), FPCR read (`mach-arm64-fpcr.s`, the table's refusal), and `dc civac` (`mach-arm64-cache.s`: "SYSxt has
+  no row for the operands [3 7 14 1 X0]").
+- **Controls**, each found where it names: a number changed in the unit (`ubfx`'s, "fields x9"), a W write that keeps the upper half
+  (W3's view, "fields x3"), values read after the instruction (the lowering's `:no-before`: the driver's `blr x30`, which sets LR, goes to
+  the new LR, "a jump to an address that is no function's"), two successors swapped (the driver's loop ends at once: "selects x0:
+  nothing"), a pre-index load that leaves its base (LDR's writeback, "frames x1"), V not set by an addition, which a `csinv ..., vc` reads
+  ("selects x22"), and dup's byte put in the lower half alone ("fills q0 high"). Three faults tried first were found otherwise, and say
+  how the judge reads: C as amd64's borrow sends musl's memcpy past the area onto the driver's pointer (a segmentation fault before any
+  word is compared), LDP's post-index writeback in depth's epilogue fails the return address's check, and LDR's post-index one stops the
+  driver's own loop (the 60 s limit). The controls' texts are A8's rows' (`(sp-base b)` among them): a change of those rows moves them.
+- **Round 2's controls** (the review of fe4efe484a, its MEDIUM and LOWs), each found where it names: DC ZVA that zeroes 48 bytes, not 64
+  ("fills x20"), gt read as ge ("selects x26"), ccmn computed as ccmp ("selects x24", Z), tbz's bit taken below 32 ("chains x9"), extr
+  by 0 taking the first register ("fields x28"), the lowering's `:any-reads` (`mach-arm64-through.s` "ended with 0", not 5) and
+  `:known-everywhere` (the jump back into chains' block: "chains x24", 3, not 13). Fourteen controls in all. `:keep-dead` has none: what
+  it keeps is what no cell reads, so no state shows it (riscv64's and amd64's have none either).
+- **What holds dc zva**: in round 1 fills' second memset (100 bytes of 0xc3 from area+100) wrote over the bytes only dc zva had zeroed
+  before the state was read, so a DC ZVA of 48 bytes survived (the review's MEDIUM). Now fills sums the 23 words from area+56 to
+  area+240 into x20 right after the zero fill, before any other memset: a block's bytes that dc zva leaves change x20.
+- **A processor's run missing is a failure**: `arbace.kernel.asm.run`'s `processor` runs the executables on this processor when os.arch is
+  the machine's `:host`; when it is not, but `uname` (ARBACE_ASM_CPU, which `bin/core-kernel` hands on as `Linux/aarch64`) says the
+  machine's `:uname`, the check fails by name ("this processor: not run: os.arch says ..."), where round 1 dropped the two runs silently.
+
+What the table needed (A8's file, the smallest part): Q0..Q31 as cells of 128 bits; the Q loads and stores beside the X ones (unsigned
+offset, unscaled, pre, post, pairs); `dup` of a byte into sixteen and `umov` of the lower half; MRS of DCZID_EL0 and DC ZVA. The judge of
+§47.3 loads and stores Q0..Q31 in each slot, draws dc zva's address in the state's memory and DCZID_EL0 among MRS's registers, and has
+three more controls (STPQi's second register, dup's upper half, dc zva of 32 bytes). The lowering (`arbace.kernel.asm.flat`) needed
+nothing: every function, the program and the refusals lower as they are. `arbace.kernel.asm.run` gained arm64's system call (X8 the
+number, X0 to X5, the result in X0, nothing else touched: Linux's generic numbers, riscv64's) and the linker's AArch64 target by the
+directory's name. Round 2 found one thing the table does not yet do on the flat dialect: ADR's row reads its operand as an offset from
+pc, where the lowering hands it as an address whole (§44.6's :target), so `adr` gives pc plus the address (and the literal loads,
+whose operand is the same kind, likely too); chains' jump back takes its address by adrp and add, and the row is A8's to cure.
+
+**Failing first**: on the base (82620de40e) the same data are refused at the link, the arm64 objects taken for x86-64 ones ("not an x86-64
+object", five of five), and the run has no system call for arm64. **Measured** 2026-12-23 on this host (the VM, arm64, stage 0, under
+heavy-lock on 4 cores, the evaluator kept): **14 judged, 0 failed** (the processor's two runs, the eleven functions' state, the program, the
+three refusals, the seven controls), 118 of the table's 459 records met, 2 min 1 s, 1.6 GiB at the peak; the lowering alone of the five
+executables, 34 s. Not judged here: an amd64 host, where the verb refuses by name.
+
+**Round 2, measured** 2026-12-23 at a3564dadd4 (main's 922d2d5647 merged), the same host and settings: **23 judged, 0 failed** (the
+processor's runs of the state and the two programs that pass, the eleven functions' state, the five programs, fourteen controls), 118
+records met, 1 min 58 s, 1.6 GiB; `bin/core-kernel asm-sample` 251 judged, 0 failed (ar's three among them), 13 s.
+
+**`arbace.asm.ar`** (`arbace/asm/ar.ae`, beside arbace.asm.elf): ar archives as GNU ar writes them, read (the table of names past 15
+bytes, the symbol table skipped, every header checked, a wrong one refused by name: "ar: the member at 138 is 999 bytes, past the end",
+the sample's control `ar-size`) and written (deterministic, for the sample's own archive of two members named past 15 bytes). `bin/core-kernel
+asm judge CROP OUT LIST` takes a line `FILE.a` (every member that is ELF, labelled `FILE.a(MEMBER)`) or `FILE.a(MEMBER)`, so that a
+library's figures come from the archive itself: `libc.a` above (§42's), from the archive, 02:36:13 to 02:37:42 UTC: 1,350 members, 3,190
+code sections, 3,190 equal, 0 failed, 0 refused, 84,192 instructions, 0 bytes undecoded, 1 min 29 s, 1.0 GiB: §42's figures, which were
+read from the members extracted.
+
+#### 47.5.1 Decisions, built as recommended, not ruled
+
+Numbered from B11, apart from A8's own (B1 to B6 and what A8's floats add).
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A8-B11 | MRS of DCZID_EL0 is 4 (blocks of 64 bytes, zeroing allowed), this processor's, and DC ZVA zeroes the 64-byte block an address is in | a cell of the state; refusing memset | musl's memset reads it; a constant is judged by the processor like any row, and a processor with another block size is found by the judge, not silently |
+| CRS23-A8-B12 | of the system instructions only DC ZVA has a row; other cache maintenance (dc civac, ic ivau, ...) is refused by its operands | rows that do nothing | one thread's state cannot show them, and a program that needs them is not a user program the lowering knows |
+| CRS23-A8-B13 | the switch's table holds the cases' addresses (`.xword`), which §44.7's places find in the file's words | a compiler's table of offsets (`ldrb`, `adr`, `add ..., sxtb #2`) | a jump through an offset table reaches an address no symbol and no word of the file names, and is trapped as no function's; the lowering does not follow a table's arithmetic |
+| CRS23-A8-B14 | musl's bytes as `.inst` words, the relocated instructions as instructions, linked by Arbace | the object files linked as they are | one source file, as amd64's; the words are checked against the members' but in the relocated fields |
+| CRS23-A8-B15 | the exclusive loop's retry is made by clrex between ldxr and stxr, which makes the processor's stxr fail | contention of two threads | one thread is what the flat dialect runs; a spurious failure on the processor (an interrupt) would add a try, never seen |
+| CRS23-A8-B16 | Q0..Q31 as whole cells of 128 bits, with no B, H, S, D views | the views now | no row reads or writes a part yet; the floats (A8's next) bring them |
 
 ## 49. Class files evaluated (CRS23, slice A10)
 
