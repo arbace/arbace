@@ -1754,6 +1754,8 @@ bitcast for ci's q80 long double") replaced the rule: main's `arbace/cpp/lower.a
 `__builtin_memcpy` under `*ci*`, its comment naming this bug. It is not in this branch's base (df7ccf665, the CR5 line), which
 keeps the old rule. So no records move and no follow-up is owed: the row of `llvm-direct-differs.edn` holds only until the CR5
 line takes main, when decl-type-specifiers' composed run prints `3.5` and the row is retired (the merge plan's CR5 step).
+Retired by llvm-composed-1223 (2026-12-23), both rows: f6a3d21d3 is in the history, decl-type-specifiers' composed run is lli's
+recorded one (stdout 5bfda48d, 202 bytes) and llvm-wide.ll's its header's four lines. The file has no row left.
 
 **The 13 that unwind, judged at the fragment level.** `bin/core-kernel llvm` takes llvmi's lowered C for them (the lowering
 `arbace.llvm.run lower-list` writes, C++'s check route) and judges it as llvm-cpp judges cppi's programs (`arbace.kernel.llvm.cpp
@@ -1838,7 +1840,7 @@ personality-free layer is: C's fragment, CR5-Q5 (a)), in place of `none.c.ae`, w
   that leaves any other name unresolved `fail`s, with the names given (820's review, L1; 820-eh-3 (c)).
 - **Its link and runs are `bin/core-kernel llvm --linked RTLIB`'s:**
   - the fragment is linked with C++'s lowered runtime and musl as `arbace.cpp.run`'s build-linked-prebuilt links a program
-    (the libraries' closure, the runtime's constructors called by an `_init` unit, the C++ libraries pruned);
+    (the libraries' closure, the constructors by the link's `.init_array`, BACKEND-PILOT.md §34.9, the C++ libraries pruned);
   - CR2's judge and the flat unit run only below `DIRECT_MAX_NODES` (820-eh-6);
   - it is run on ci, and on CR3's evaluator where it has a flat unit, each run through llvmi's judge against
     `test/llvm/check-eval-linux-amd64.edn`;

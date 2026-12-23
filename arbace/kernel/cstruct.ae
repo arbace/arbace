@@ -941,9 +941,12 @@
               (doseq [kk (unit-order rd) :let [u (get (:units rd) kk)]]
                 (tu-op i :header {:c.unit (enc kk) :c.unit-data (enc (dissoc u :forms))} (:forms u)
                        (:forms (get (:units read) kk))))
-              (tu-op i :main {:c.std (:std unit) :c.unsigned-char (boolean (:unsigned-char unit))
-                              :c.no-builtin (boolean (:no-builtin unit))
-                              :c.ns (enc (:ns rd)) :c.file (enc (:file-form rd))}
+              ;; :c.cdtors, the checker's list of the unit's constructors and destructors (its cdtors-key), when there are any
+              (tu-op i :main (let [cds (seq (.get ^IdentityHashMap (:results unit) chk/cdtors-key))]
+                               (cond-> {:c.std (:std unit) :c.unsigned-char (boolean (:unsigned-char unit))
+                                        :c.no-builtin (boolean (:no-builtin unit))
+                                        :c.ns (enc (:ns rd)) :c.file (enc (:file-form rd))}
+                                 cds (assoc :c.cdtors (enc (vec cds)))))
                      (:forms rd) (:forms read)))))
         ;; the records, each a type.layout (SPEC.md §11.2): their contents may name more records, so until none is new
         (loop [i 0]
@@ -1131,6 +1134,7 @@
                      units (into {} (for [h heads :let [ha (attrs-of h)]]
                                       [(undatum (:c.unit ha)) (assoc (undatum (:c.unit-data ha)) :forms (body h))]))
                      forms (body main)]
+                 (when-let [cds (:c.cdtors a)] (.put *rs* chk/cdtors-key (undatum cds)))
                  {:rd {:forms forms :units units :ns (undatum (:c.ns a)) :file-form (undatum (:c.file a))}
                   :read {:forms (read-body main)
                          :units (into {} (for [h heads] [(undatum (:c.unit (attrs-of h))) {:forms (read-body h)}]))}
@@ -1501,6 +1505,13 @@
       ;; (raise-controls), so its ids are the raise's and only the judge's step 6 refuses it (check-sample's cstruct-seq.c row
       ;; judges it with step 6 off too)
       :comma-hoist text
+      ;; the unit's list of constructors and destructors left out (llvm-composed-1223)
+      :cdtors-dropped (fu (fn [forms] (mapv (fn [f] (if (and (k/op? f) (contains? (attrs-of f) :c.cdtors))
+                                                      (let [o (k/op-opts f)]
+                                                        (mk-op (nth f 1) (nth f 2) (vec (nth f 3)) :regions (:regions o)
+                                                               :attrs (dissoc (:attrs o) :c.cdtors) :type (:type o) :id (:id o)))
+                                                      f))
+                                            forms)))
       :goto-renamed (first-match-replace text #"\(goto ([^ )]+)" #(str "(goto " (.group ^java.util.regex.Matcher % 1) "-renamed"))
       :line-changed (first-match-replace text #":line (\d+)" #(str ":line " (+ 1000 (Long/parseLong (.group ^java.util.regex.Matcher % 1)))))
       :layout-changed (first-match-replace text #"(type\.layout [^\n]*?:size )(\d+)"
@@ -1548,7 +1559,7 @@
             (let [got (text-of (mapv #(dissoc % :read) lowered))]
               (cond
                 (not= want got)
-                [:fail (str "lower: the " (if (:library (meta tus)) "fragments" "node program") " differ at line "
+                [:fail (str "lower: the " (if (identical? text-of fragments-text) "fragments" "node program") " differ at line "
                             (count (take-while true? (map = (str/split-lines want) (str/split-lines got))))) text]
                 :else
                 (let [[again n] (k/assign-ids (k/strip-ids (:forms back)) 1)
@@ -1597,12 +1608,16 @@
 
 (defn judge
   "A program judged (SPEC.md §11.5): [verdict reason unit-text extra]. tus its read-tu results, its metadata :library (musl's
-  units: fragments compared) or :musl (the library: the program linked with it as ci runs it, and CR2's raising compared);
+  units: fragments compared) or :musl (the library: the program linked with it as ci runs it, and CR2's raising compared;
+  the fragments of one with constructors, compared before the link);
   census, a HashMap, takes the raising's counts (:rewritten, ...) and the operations' by name. :refused when the builder
   refuses the original program (as bin/core-kernel c counts it: no node program to compare). extra: {:nodes TEXT} the
   lowered node program, {:flat TEXT} its flat unit when linked."
   [tus ^String pname & [^HashMap census]]
-  (let [text-of (if (:library (meta tus)) fragments-text nodes-text)
+  (let [;; a program with constructors or destructors has no node program without musl's start code (the builder's no-libc): when it is
+        ;; linked below, its units' fragments, which hold them, are compared first in its place (llvm-composed-1223)
+        cdtors? (some #(seq (.get ^IdentityHashMap (:results (:unit %)) chk/cdtors-key)) tus)
+        text-of (if (or (:library (meta tus)) (and cdtors? (or (:musl (meta tus)) (:link (meta tus))))) fragments-text nodes-text)
         want (try (text-of (mapv :unit tus))
                   (catch arbace.lang.ExceptionInfo e
                     (if-let [c (:ci/refused (ex-data e))] {:refused (str (name c) ": " (.getMessage e))} (throw e))))]
@@ -1812,6 +1827,13 @@
               :else (str "judged; the raised unit is the kept cstruct-order.core byte for byte, 3 steps marked :c.late (late's, vol's, "
                          "cplx's and none of early); the control, the source's order with the mark kept (" (name cv2) "), differs at "
                          (first-diff ctext want)))])
+     ;; a unit's constructors and destructors (llvm-composed-1223): kept in the unit (:c.cdtors), held by the fragments
+     (let [tc (read-tu h [] root "test/core/kernel/object-ctor.c")
+           j (fn [c] (try (judge (with-meta [tc] {:library true :root root :control c}) "object-ctor") (catch arbace.lang.ExceptionInfo e [:throw (.getMessage e)])))
+           [v why text] (if (= :ok (:status tc)) (j nil) [(:status tc) (:message tc)])
+           [xv xwhy] (if (= v :pass) (j :cdtors-dropped) [:none ""])
+           ok (and (= v :pass) (str/includes? (str text) ":c.cdtors") (= xv :fail) (str/starts-with? (str xwhy) "lower: the fragments differ"))]
+       ["object-ctor.c" ok (if (= v :pass) (str "its constructors kept; control cdtors-dropped: " (name xv) ": " xwhy) (str (name v) ": " why))])
      ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits), a tag of one shape in nested blocks (records by identity), void expressions returned and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]
      ;; row 51 (the 12-22 leftovers): every C identifier the forms reserve as a head (repr/c's reserved-heads, the reader's words
      ;; nil and _) a function called by its name, a field, a parameter, a local and a label; one function called through a pointer
