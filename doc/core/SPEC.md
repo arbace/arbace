@@ -30903,6 +30903,15 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   through a register, over every function that may be there. No ABI is taken for granted. A flag is no function's: after a call and at an entry it has no value, and an
   instruction that reads it there is refused (`undefined`).
 - **A write that nothing reads is not made**, a flag's or a register's, unless its expression loads or may fault.
+- **A check already passed is not made again** (mach-speed-1223): a row's trap whose condition reads cells and numbers alone (arm64's
+  `sp-base`), or a store's kept check at an address of cells and numbers (the lets of the instruction put in), that every path into the
+  instruction has passed, with none of the cells it reads written since. A must walk over the function, from nothing at its entry, at a place a
+  jump through a register may land on and at one no instruction goes to. Forgotten: at a write of a cell it reads (and within the
+  instruction, where a read of a cell written before it is of the value before), at a `when` or a `while` (nothing is known passed within it,
+  and what it may set is forgotten after it), and at a call and a system call (mprotect, munmap and mmap change what memory permits).
+  Fixtures `mach-arm64-checks*.s` and `:counts` (the times the text holds a check's words); controls `:checks-forever`,
+  `:checks-through-calls`, `:checks-landing`. On the six programs of mach-speed's table the evaluator's steps fall by 23% at -O0 (divide's
+  loop checks nothing) and 1% at -O1, the text by 15 to 19% of its lines.
 - **A number a block's earlier instructions made is known** (`auipc` and `addi`, then `jalr`): the call is then a direct one. Not after a call, and
   not where the place is entered from elsewhere.
 - **An entry in a function's middle** (`asm/entered`'s, a symbol, a place found through a known number) is on purpose a function of its own: what
