@@ -31627,10 +31627,10 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   checks the counts and the child's id. Each passes on its processor: arm64 here, riscv64 by rv64i, amd64 on an amd64 host.
 - **Controls**, each failing first: the state not thread-local (`:state-shared`: the threads' cells through one state, a count wrong or the program hung),
   the reservation kept across a yield and a switch of threads (`:resv-kept`: the shared word short, step 7; since F1 a yield that lets another thread run loses it by the switch's rule too, so the yield's own drop is seen only with it), no yield at a backward branch (`:no-yield`: the child, which waits for
-  ping with no bound, never lets the parent run: the judge's timeout, 124, at any load (a bound
+  ping with no bound, never lets the parent run: ended by its 10 seconds, 124, at any load (a bound
   of 100000000 turns, the earlier step 9, was a wall-clock guess on both sides, about 50 of the 60 s at load 21 on the evaluator and past them at load 30, and
   10000000 turns ran out on this processor in 15 runs of 200 at load 21). The three are on `mach-riscv64-threads`; arm64's file has the last two and amd64's the last. The state shared ends there by the judge's
-  timeout, 60 seconds, so one file has it (no yield's control costs those 60 seconds in each of the three). The review's rows, each failing first: `mach-riscv64-threads-llsccall` and `mach-arm64-threads-llsccall`
+  timeout, so one file has it. Both controls that never end are given 10 seconds, not the judge's 60 (a control's `:seconds`, run.ae's `*seconds*`). The review's rows, each failing first: `mach-riscv64-threads-llsccall` and `mach-arm64-threads-llsccall`
   (a call between the pair; ended with 7 before F1), with the control `:switch-kept` (the reservation kept over a switch: ended with 7) on each;
   `mach-arm64-threads-einval` (a thread made: 9); `mach-arm64-threads-deadlock` and `mach-arm64-threads-oneleft` (`[:aborts "deadlock: every thread waits"]`;
   124, the judge's timeout, before F3), arm64's alone: the deadlock is crt's, the instruction set's nothing.
