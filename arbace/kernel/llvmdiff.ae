@@ -1,0 +1,673 @@
+(ns arbace.kernel.llvmdiff
+  "Random LLVM IR modules over the core's roads (doc/core/SPEC.md §56; llvm-diff-1223): each seed one function of a family, written
+  as LLVM 23's text, a bundle of seeds one module whose main calls them in turn. Every value a program prints is one line
+  `SEED.STEP HEX` (printf's %llx of 64 bits; a wider integer a line a 64 bits, the low first), and the generator evaluates what it
+  writes: it predicts each line, and it never lets poison reach a print, a branch, an index or a division (an operation's flag is
+  kept only where the operands it was drawn with do not make it poison; a freeze is printed only through a use whose answer is
+  every choice's). A line the generator does not predict (half and bfloat) is `?`: the reference's alone.
+
+  Verbs (the tools' host):
+    round DIR FAMILIES FROM COUNT BUNDLE  the seeds FROM..FROM+COUNT-1 of each family (all: every one), BUNDLE seeds a module:
+                                          DIR/ID.ll, its predicted lines DIR/ID.want, DIR/ids.tsv (ID FAMILY SEEDS), ID FAMILY.LO_HI
+    seeds DIR FAMILY SEED,...             each seed a module of its own, ID FAMILY.s.SEED, its line appended to DIR/split.tsv
+    plant FAMILY IN OUT                   IN with the family's planted fault (`plants`) in OUT; exit 1 when no rule changes it
+    families                              the families' names"
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the randomness: splitmix64, as arbace.kernel.flatdiff's
+
+(def ^:dynamic *rng* nil)
+(defn- next! ^long []
+  (let [s (unchecked-add (long @*rng*) -7046029254386353131)]
+    (reset! *rng* s)
+    (let [z (unchecked-multiply (bit-xor s (unsigned-bit-shift-right s 30)) -4658895280553007687)
+          z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 27)) -7723592293110705685)]
+      (bit-xor z (unsigned-bit-shift-right z 31)))))
+(defn- rint "0 <= r < n" ^long [^long n] (Long/remainderUnsigned (next!) n))
+(defn- pick [xs] (let [xs (vec xs)] (nth xs (rint (count xs)))))
+(defn- chance [^long pct] (< (rint 100) pct))
+(defn- shuffle-idx "0..N-1 in a random order." [^long n]
+  (let [a (long-array (range n))]
+    (doseq [i (range (dec n) 0 -1)] (let [j (rint (inc i)) x (aget a i)] (aset a i (aget a j)) (aset a j x)))
+    (vec a)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; numbers of W bits: unsigned BigIntegers below 2^W
+
+(defn- big ^java.math.BigInteger [x] (if (instance? java.math.BigInteger x) x (java.math.BigInteger/valueOf (long x))))
+(def ^:private ONE java.math.BigInteger/ONE)
+(def ^:private ZERO java.math.BigInteger/ZERO)
+(defn- p2 ^java.math.BigInteger [^long w] (.shiftLeft ONE (int w)))
+(defn- wrap "X modulo 2^W" ^java.math.BigInteger [x ^long w] (.mod (big x) (p2 w)))
+(defn- sval "The signed value of the unsigned U of W bits." ^java.math.BigInteger [^java.math.BigInteger u ^long w]
+  (if (.testBit u (int (dec w))) (.subtract u (p2 w)) u))
+(defn- smin ^java.math.BigInteger [^long w] (.negate (p2 (dec w))))
+(defn- smax ^java.math.BigInteger [^long w] (.subtract (p2 (dec w)) ONE))
+(defn- fits-s? [^java.math.BigInteger x ^long w] (and (>= (.compareTo x (smin w)) 0) (<= (.compareTo x (smax w)) 0)))
+(defn- fits-u? [^java.math.BigInteger x ^long w] (and (>= (.signum x) 0) (< (.compareTo x (p2 w)) 0)))
+(defn- lit "A constant of W bits as LLVM writes it (signed decimal; i1's true and false)." [^java.math.BigInteger u ^long w]
+  (if (= w 1) (if (.testBit u 0) "true" "false") (str (sval u w))))
+(defn- rand-u "A number of W bits, often an edge." ^java.math.BigInteger [^long w]
+  (let [r (fn [] (wrap (big (next!)) w))]
+    (case (rint 8)
+      0 ZERO 1 ONE 2 (wrap -1 w) 3 (wrap (smin w) w) 4 (smax w) 5 (wrap (- (rint 16) 8) w)
+      (if (> w 64) (wrap (.or (.shiftLeft (r) 64) (wrap (big (next!)) 64)) w) (r)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the program being written: its instructions, its printed lines and their predictions
+
+(def ^:dynamic *p* "{:seed S :code [LINE ...] :n N :step K :want [LINE ...] :inputs [LONG ...] :decls #{DECL} :globals [LINE ...]}" nil)
+(defn- emit! [& xs] (swap! *p* update :code conj (apply str "  " xs)))
+(defn- label! [l] (swap! *p* update :code conj (str l ":")))
+(defn- tmp [] (let [n (:n @*p*)] (swap! *p* update :n inc) (str "%v" n)))
+(defn- new-label [] (let [n (:n @*p*)] (swap! *p* update :n inc) (str "b" n)))
+(defn- decl! [d] (swap! *p* update :decls conj d))
+(defn- global! [g] (swap! *p* update :globals conj g))
+(defn- seed [] (:seed @*p*))
+
+(defn- print64! "A line: the i64 operand X, its prediction P (an unsigned BigInteger, or nil: not predicted)." [x p]
+  (let [k (:step @*p*)]
+    (swap! *p* update :step inc)
+    (emit! "call i32 (ptr, ...) @printf(ptr @fmt, i32 " (seed) ", i32 " k ", i64 " x ")")
+    (swap! *p* update :want conj (str (seed) "." k " " (if p (.toString ^java.math.BigInteger p 16) "?")))))
+
+(defn- print-int! "The value {:name :w :v} printed: zero-extended, a line a 64 bits." [{:keys [name w v]}]
+  (let [w (long w)]
+    (if (<= w 64)
+      (let [x (if (= w 64) name (let [t (tmp)] (emit! t " = zext i" w " " name " to i64") t))] (print64! x v))
+      (doseq [i (range 0 w 64)]
+        (let [s (tmp) t (tmp)]
+          (emit! s " = lshr i" w " " name ", " i)
+          (emit! t " = trunc i" w " " s " to i64")
+          (print64! t (when v (wrap (.shiftRight ^java.math.BigInteger v (int i)) 64))))))))
+
+(defn- load-input! "A volatile load of the program's next input word, X (so that no road folds it): its name." [^java.math.BigInteger x]
+  (let [i (count (:inputs @*p*)) p (tmp) t (tmp)]
+    (swap! *p* update :inputs conj (.longValue x))
+    (emit! p " = getelementptr i64, ptr @in_" (seed) ", i64 " i)
+    (emit! t " = load volatile i64, ptr " p ", align 8")
+    t))
+
+(defn- input! "A value of W bits loaded from the program's inputs, predicted: {:name :w :v}." [^long w]
+  (let [v (rand-u w)]
+    (cond
+      (= w 64) {:name (load-input! v) :w 64 :v v}
+      (< w 64) (let [t (load-input! (wrap v 64)) r (tmp)] (emit! r " = trunc i64 " t " to i" w) {:name r :w w :v v})
+      :else (let [lo (load-input! (wrap v 64)) hi (load-input! (wrap (.shiftRight v 64) 64)) a (tmp) b (tmp) c (tmp) r (tmp)]
+              (emit! a " = zext i64 " lo " to i" w)
+              (emit! b " = zext i64 " hi " to i" w)
+              (emit! c " = shl i" w " " b ", 64")
+              (emit! r " = or i" w " " c ", " a)
+              {:name r :w w :v v}))))
+
+(defn- operand! "A value of W bits: an input, or a constant." [^long w]
+  (if (chance 70) (input! w) (let [v (rand-u w)] {:name (lit v w) :w w :v v})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; integers: the binary operations with their flags, each flag kept where the drawn operands do not make it poison
+
+(def widths [1 8 16 32 64 128 7 24 33 65 100])
+(defn- int-width [] (pick widths))
+
+(defn- binop "OP of A and B (unsigned, W bits): [RESULT {FLAG ok?}], or nil where it is undefined (a division by 0, or of the least
+  by -1). A shift's B is below W." [op ^java.math.BigInteger a ^java.math.BigInteger b ^long w]
+  (let [sa (sval a w) sb (sval b w)]
+    (case op
+      "add" [(wrap (.add a b) w) {"nuw" (fits-u? (.add a b) w) "nsw" (fits-s? (.add sa sb) w)}]
+      "sub" [(wrap (.subtract a b) w) {"nuw" (>= (.compareTo a b) 0) "nsw" (fits-s? (.subtract sa sb) w)}]
+      "mul" [(wrap (.multiply a b) w) {"nuw" (fits-u? (.multiply a b) w) "nsw" (fits-s? (.multiply sa sb) w)}]
+      "and" [(.and a b) {}]
+      "or" [(.or a b) {"disjoint" (= 0 (.signum (.and a b)))}]
+      "xor" [(.xor a b) {}]
+      "udiv" (when (pos? (.signum b)) [(.divide a b) {"exact" (= 0 (.signum (.mod a b)))}])
+      "urem" (when (pos? (.signum b)) [(.mod a b) {}])
+      "sdiv" (when (and (not= 0 (.signum b)) (fits-s? (.divide sa sb) w)) [(wrap (.divide sa sb) w) {"exact" (= 0 (.signum (.remainder sa sb)))}])
+      "srem" (when (and (not= 0 (.signum b)) (fits-s? (.divide sa sb) w)) [(wrap (.remainder sa sb) w) {}])
+      "shl" (let [s (.intValue b) r (wrap (.shiftLeft a s) w)]
+              [r {"nuw" (= 0 (.compareTo (.shiftRight r s) a)) "nsw" (= 0 (.compareTo (.shiftRight (sval r w) s) sa))}])
+      "lshr" (let [s (.intValue b)] [(.shiftRight a s) {"exact" (= 0 (.signum (.and a (.subtract (p2 s) ONE))))}])
+      "ashr" (let [s (.intValue b)] [(wrap (.shiftRight sa s) w) {"exact" (= 0 (.signum (.and a (.subtract (p2 s) ONE))))}]))))
+
+(def int-ops ["add" "sub" "mul" "and" "or" "xor" "udiv" "urem" "sdiv" "srem" "shl" "lshr" "ashr"])
+(defn- flags-text [fs] (apply str (for [f (sort fs)] (str " " f))))
+
+(defn- int-op! "One binary operation of a random kind on A, its flags drawn where they hold: the value, or nil when none is defined." [a]
+  (let [w (long (:w a)) op (pick int-ops)
+        b (if (#{"shl" "lshr" "ashr"} op) (let [v (big (rint w))] {:name (str v) :w w :v v}) (operand! w))
+        r (binop op (:v a) (:v b) w)]
+    (when r
+      (let [[v flags] r t (tmp)]
+        (emit! t " = " op (flags-text (for [[f ok] flags :when (and ok (chance 60))] f)) " i" w " " (:name a) ", " (:name b))
+        {:name t :w w :v v}))))
+
+(def icmp-preds ["eq" "ne" "ugt" "uge" "ult" "ule" "sgt" "sge" "slt" "sle"])
+(defn- icmp-of [pred ^java.math.BigInteger a ^java.math.BigInteger b ^long w]
+  (let [u (.compareTo a b) s (.compareTo (sval a w) (sval b w))]
+    (case pred "eq" (= u 0) "ne" (not= u 0) "ugt" (> u 0) "uge" (>= u 0) "ult" (< u 0) "ule" (<= u 0)
+               "sgt" (> s 0) "sge" (>= s 0) "slt" (< s 0) "sle" (<= s 0))))
+(defn- icmp! "An icmp of A and B, `samesign` sometimes where the signs agree: {:name :w 1 :v}." [a b]
+  (let [w (long (:w a)) pred (pick icmp-preds) r (icmp-of pred (:v a) (:v b) w) t (tmp)
+        same (= (.testBit ^java.math.BigInteger (:v a) (int (dec w))) (.testBit ^java.math.BigInteger (:v b) (int (dec w))))]
+    (emit! t " = icmp " (if (and same (chance 40)) "samesign " "") pred " i" w " " (:name a) ", " (:name b))
+    {:name t :w 1 :v (if r ONE ZERO)}))
+
+(defn- cast! "A to W bits: trunc (nuw, nsw where they hold), zext (nneg where it holds) or sext." [a ^long w]
+  (let [aw (long (:w a)) ^java.math.BigInteger v (:v a) t (tmp)]
+    (cond
+      (= w aw) a
+      (< w aw) (do (emit! t " = trunc" (flags-text (for [[f ok] {"nuw" (fits-u? v w) "nsw" (fits-s? (sval v aw) w)} :when (and ok (chance 50))] f))
+                          " i" aw " " (:name a) " to i" w)
+                   {:name t :w w :v (wrap v w)})
+      (chance 50) (do (emit! t " = zext" (if (and (not (.testBit v (int (dec aw)))) (chance 50)) " nneg" "") " i" aw " " (:name a) " to i" w)
+                      {:name t :w w :v v})
+      :else (do (emit! t " = sext i" aw " " (:name a) " to i" w) {:name t :w w :v (wrap (sval v aw) w)}))))
+
+(defn- select! [c a b]
+  (let [t (tmp)]
+    (emit! t " = select i1 " (:name c) ", i" (:w a) " " (:name a) ", i" (:w b) " " (:name b))
+    (assoc (if (.testBit ^java.math.BigInteger (:v c) 0) a b) :name t)))
+
+(defn- fam-int []
+  (loop [a (operand! (int-width)) k (+ 6 (rint 10))]
+    (when (pos? k)
+      (let [a (case (rint 6)
+                0 (cast! a (int-width))
+                1 (let [b (operand! (:w a)) c (icmp! a b)] (print-int! c) (select! c a b))
+                (or (int-op! a) a))]
+        (print-int! a)
+        (recur a (dec k))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; freeze: a poison made on purpose, frozen, and printed only through uses whose answer is every choice's
+
+(defn- poison! "An operation that is poison by its flag, or by a shift past the width: its name." [^long w]
+  (loop []
+    (let [a (operand! w)]
+      (or (if (chance 30)
+            (let [t (tmp)] (emit! t " = " (pick ["shl" "lshr" "ashr"]) " i" w " " (:name a) ", " (+ w (rint 4))) t)
+            (let [op (pick ["add" "sub" "mul" "shl" "udiv" "lshr" "ashr" "or"])
+                  b (if (#{"shl" "lshr" "ashr"} op) (let [v (big (rint w))] {:name (str v) :w w :v v}) (operand! w))
+                  bad (seq (for [[f ok] (second (binop op (:v a) (:v b) w)) :when (not ok)] f))]
+              (when bad
+                (let [t (tmp)] (emit! t " = " op " " (pick bad) " i" w " " (:name a) ", " (:name b)) t))))
+          (recur)))))
+
+(defn- fam-freeze []
+  (dotimes [_ (+ 3 (rint 4))]
+    (let [w (long (int-width)) p (poison! w) f (tmp) t (tmp) m (wrap -1 w)]
+      (emit! f " = freeze i" w " " p)
+      (case (rint 6)
+        0 (do (emit! t " = xor i" w " " f ", " f) (print-int! {:name t :w w :v ZERO}))
+        1 (do (emit! t " = and i" w " " f ", 0") (print-int! {:name t :w w :v ZERO}))
+        2 (do (emit! t " = or i" w " " f ", " (lit m w)) (print-int! {:name t :w w :v m}))
+        3 (do (emit! t " = sub i" w " " f ", " f) (print-int! {:name t :w w :v ZERO}))
+        4 (do (emit! t " = icmp eq i" w " " f ", " f) (print-int! {:name t :w 1 :v ONE}))
+        5 (let [c (tmp) a (operand! w) b (operand! w)]
+            (emit! c " = icmp ult i" w " " f ", " f)
+            (emit! t " = select i1 " c ", i" w " " (:name a) ", i" w " " (:name b))
+            (print-int! (assoc b :name t))))
+      ;; a value that is no poison, frozen: itself
+      (let [a (operand! w) g (tmp)] (emit! g " = freeze i" w " " (:name a)) (print-int! (assoc a :name g))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the intrinsics: overflow, saturating, funnel shifts, bits, min and max, three-way comparisons
+
+(defn- call-intr! [n ret args]
+  (let [t (tmp)]
+    (decl! (str "declare " ret " @llvm." n "(" (str/join ", " (map first args)) ")"))
+    (emit! t " = call " ret " @llvm." n "(" (str/join ", " (for [[ty x] args] (str ty " " x))) ")")
+    t))
+
+(defn- fam-intrin []
+  (dotimes [_ (+ 4 (rint 6))]
+    (let [w (long (pick [8 16 32 64 128 24 33 7])) a (operand! w) b (operand! w) ty (str "i" w) sfx (str "." ty)
+          ^java.math.BigInteger av (:v a) ^java.math.BigInteger bv (:v b) sa (sval av w) sb (sval bv w)
+          clamp-s (fn [^java.math.BigInteger x] (wrap (.max (smin w) (.min (smax w) x)) w))
+          clamp-u (fn [^java.math.BigInteger x] (.max ZERO (.min (.subtract (p2 w) ONE) x)))
+          ab [[ty (:name a)] [ty (:name b)]]]
+      (case (rint 9)
+        0 (let [[n ^java.math.BigInteger f s?] (pick [["sadd" (.add sa sb) true] ["uadd" (.add av bv) false] ["ssub" (.subtract sa sb) true]
+                                                      ["usub" (.subtract av bv) false] ["smul" (.multiply sa sb) true] ["umul" (.multiply av bv) false]])
+                s (call-intr! (str n ".with.overflow" sfx) (str "{" ty ", i1}") ab)
+                r (tmp) o (tmp)]
+            (emit! r " = extractvalue {" ty ", i1} " s ", 0")
+            (emit! o " = extractvalue {" ty ", i1} " s ", 1")
+            (print-int! {:name r :w w :v (wrap f w)})
+            (print-int! {:name o :w 1 :v (if (if s? (fits-s? f w) (fits-u? f w)) ZERO ONE)}))
+        1 (let [[n v] (pick [["sadd.sat" (clamp-s (.add sa sb))] ["uadd.sat" (clamp-u (.add av bv))]
+                             ["ssub.sat" (clamp-s (.subtract sa sb))] ["usub.sat" (clamp-u (.subtract av bv))]])]
+            (print-int! {:name (call-intr! (str n sfx) ty ab) :w w :v v}))
+        2 (let [s (rint w) n (pick ["sshl.sat" "ushl.sat"])
+                v (if (= n "ushl.sat")
+                    (let [r (.shiftLeft av (int s))] (if (fits-u? r w) r (.subtract (p2 w) ONE)))
+                    (let [r (.shiftLeft sa (int s))] (if (fits-s? r w) (wrap r w) (wrap (if (neg? (.signum sa)) (smin w) (smax w)) w))))]
+            (print-int! {:name (call-intr! (str n sfx) ty [[ty (:name a)] [ty (str s)]]) :w w :v v}))
+        3 (let [c (operand! w) s (.intValue (.mod ^java.math.BigInteger (:v c) (big w))) n (pick ["fshl" "fshr"])
+                cat (.or (.shiftLeft av (int w)) bv)
+                v (if (= n "fshl") (wrap (.shiftRight (.shiftLeft cat s) (int w)) w) (wrap (.shiftRight cat s) w))]
+            (print-int! {:name (call-intr! (str n sfx) ty [[ty (:name a)] [ty (:name b)] [ty (:name c)]]) :w w :v v}))
+        4 (let [n (pick ["ctpop" "ctlz" "cttz"])
+                v (case n "ctpop" (big (.bitCount av)) "ctlz" (big (- w (.bitLength av)))
+                          "cttz" (big (if (= 0 (.signum av)) w (.getLowestSetBit av))))]
+            (print-int! {:name (call-intr! (str n sfx) ty (if (= n "ctpop") [[ty (:name a)]] [[ty (:name a)] ["i1" "false"]])) :w w :v v}))
+        5 (if (= 0 (mod w 16))
+            (let [v (reduce (fn [^java.math.BigInteger r i] (.or (.shiftLeft r 8) (.and (.shiftRight av (int (* 8 i))) (big 255)))) ZERO (range (quot w 8)))]
+              (print-int! {:name (call-intr! (str "bswap" sfx) ty [[ty (:name a)]]) :w w :v v}))
+            (let [v (reduce (fn [^java.math.BigInteger r i] (if (.testBit av (int i)) (.setBit r (int (- w 1 i))) r)) ZERO (range w))]
+              (print-int! {:name (call-intr! (str "bitreverse" sfx) ty [[ty (:name a)]]) :w w :v v})))
+        6 (print-int! {:name (call-intr! (str "abs" sfx) ty [[ty (:name a)] ["i1" "false"]]) :w w :v (wrap (.abs sa) w)})
+        7 (let [[n v] (pick [["smin" (if (neg? (.compareTo sa sb)) av bv)] ["smax" (if (pos? (.compareTo sa sb)) av bv)]
+                             ["umin" (if (neg? (.compareTo av bv)) av bv)] ["umax" (if (pos? (.compareTo av bv)) av bv)]])]
+            (print-int! {:name (call-intr! (str n sfx) ty ab) :w w :v v}))
+        8 (let [n (pick ["scmp" "ucmp"]) c (if (= n "scmp") (.compareTo sa sb) (.compareTo av bv))]
+            (print-int! {:name (call-intr! (str n ".i8" sfx) "i8" ab) :w 8 :v (wrap (Long/signum (long c)) 8)}))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; vectors: built by insertelement, operated on, shuffled, compared, reduced
+
+(defn- vec-type [n w] (str "<" n " x i" w ">"))
+(defn- vector! "A vector of N lanes of W bits, built from operands: {:name :n :w :vs [BigInteger ...]}." [^long n ^long w]
+  (loop [i 0 v "poison" vs []]
+    (if (= i n)
+      {:name v :n n :w w :vs vs}
+      (let [x (operand! w) t (tmp)]
+        (emit! t " = insertelement " (vec-type n w) " " v ", i" w " " (:name x) ", i32 " i)
+        (recur (inc i) t (conj vs (:v x)))))))
+
+(defn- print-vector! [{:keys [name n w vs]}]
+  (doseq [i (range n)]
+    (let [t (tmp)]
+      (emit! t " = extractelement " (vec-type n w) " " name ", i64 " i)
+      (print-int! {:name t :w w :v (nth vs i)}))))
+
+(defn- fam-vector []
+  (let [[n w] (pick [[4 32] [8 16] [2 64] [16 8] [4 8] [2 128] [3 32]]) ty (vec-type n w)
+        a (vector! n w) b (vector! n w)]
+    (dotimes [_ (+ 2 (rint 4))]
+      (case (rint 5)
+        0 (let [op (pick ["add" "sub" "mul" "and" "or" "xor"]) t (tmp)]
+            (emit! t " = " op " " ty " " (:name a) ", " (:name b))
+            (print-vector! {:name t :n n :w w :vs (mapv #(first (binop op %1 %2 w)) (:vs a) (:vs b))}))
+        1 (let [s (rint w) op (pick ["shl" "lshr" "ashr"]) t (tmp)]
+            (emit! t " = " op " " ty " " (:name a) ", splat (i" w " " s ")")
+            (print-vector! {:name t :n n :w w :vs (mapv #(first (binop op % (big s) w)) (:vs a))}))
+        2 (let [m (vec (for [_ (range n)] (rint (* 2 n)))) t (tmp) both (into (:vs a) (:vs b))]
+            (emit! t " = shufflevector " ty " " (:name a) ", " ty " " (:name b) ", <" n " x i32> <" (str/join ", " (for [x m] (str "i32 " x))) ">")
+            (print-vector! {:name t :n n :w w :vs (mapv both m)}))
+        3 (let [pred (pick icmp-preds) c (tmp) t (tmp) cs (mapv #(icmp-of pred %1 %2 w) (:vs a) (:vs b))]
+            (emit! c " = icmp " pred " " ty " " (:name a) ", " (:name b))
+            (emit! t " = select <" n " x i1> " c ", " ty " " (:name a) ", " ty " " (:name b))
+            (print-vector! {:name t :n n :w w :vs (mapv #(if %1 %2 %3) cs (:vs a) (:vs b))}))
+        4 (let [[r f] (pick [["add" #(wrap (.add ^java.math.BigInteger %1 %2) w)] ["mul" #(wrap (.multiply ^java.math.BigInteger %1 %2) w)]
+                             ["and" #(.and ^java.math.BigInteger %1 %2)] ["or" #(.or ^java.math.BigInteger %1 %2)] ["xor" #(.xor ^java.math.BigInteger %1 %2)]
+                             ["umax" #(.max ^java.math.BigInteger %1 %2)] ["umin" #(.min ^java.math.BigInteger %1 %2)]
+                             ["smax" #(if (pos? (.compareTo (sval %1 w) (sval %2 w))) %1 %2)] ["smin" #(if (neg? (.compareTo (sval %1 w) (sval %2 w))) %1 %2)]])]
+            (print-int! {:name (call-intr! (str "vector.reduce." r ".v" n "i" w) (str "i" w) [[ty (:name a)]]) :w w :v (reduce f (:vs a))}))))
+    ;; an element at an index known only at run time, in range
+    (let [i (input! 32) k (.mod ^java.math.BigInteger (:v i) (big n)) m (tmp) t (tmp)]
+      (emit! m " = urem i32 " (:name i) ", " n)
+      (emit! t " = extractelement " ty " " (:name b) ", i32 " m)
+      (print-int! {:name t :w w :v (nth (:vs b) (.intValue k))}))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; aggregates: insertvalue, extractvalue, a struct in memory field by field, one given to a function and returned
+
+(def ^:private agg-type "{ i8, i32, i64, [3 x i16] }")
+(def ^:private agg-fields [8 32 64 16 16 16])
+(def ^:private agg-paths ["0" "1" "2" "3, 0" "3, 1" "3, 2"])
+(def ^:private agg-geps ["i32 0" "i32 1" "i32 2" "i32 3, i64 0" "i32 3, i64 1" "i32 3, i64 2"])
+
+(defn- fam-aggregate []
+  (let [vals (mapv operand! agg-fields)
+        s (reduce (fn [acc [x p]] (let [t (tmp)] (emit! t " = insertvalue " agg-type " " acc ", i" (:w x) " " (:name x) ", " p) t))
+                  "poison" (map vector vals agg-paths))]
+    (doseq [i (shuffle-idx (count agg-paths))]
+      (let [t (tmp)] (emit! t " = extractvalue " agg-type " " s ", " (nth agg-paths i)) (print-int! (assoc (nth vals i) :name t))))
+    ;; stored whole, read back a field at a time through getelementptr
+    (let [m (tmp)]
+      (emit! m " = alloca " agg-type ", align 8")
+      (emit! "store " agg-type " " s ", ptr " m ", align 8")
+      (doseq [i (shuffle-idx (count agg-paths))]
+        (let [g (tmp) t (tmp) x (nth vals i)]
+          (emit! g " = getelementptr inbounds " agg-type ", ptr " m ", i32 0, " (nth agg-geps i))
+          (emit! t " = load i" (:w x) ", ptr " g)
+          (print-int! (assoc x :name t)))))
+    ;; one field replaced, the aggregate given to a function and returned
+    (let [i (rint (count agg-paths)) x (operand! (nth agg-fields i)) t (tmp) r (tmp) e (tmp) f (str "@agg_" (seed))]
+      (emit! t " = insertvalue " agg-type " " s ", i" (:w x) " " (:name x) ", " (nth agg-paths i))
+      (emit! r " = call " agg-type " " f "(" agg-type " " t ")")
+      (emit! e " = extractvalue " agg-type " " r ", " (nth agg-paths i))
+      (global! (str "define internal " agg-type " " f "(" agg-type " %s) {\n  ret " agg-type " %s\n}"))
+      (print-int! (assoc x :name e)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; memory of mixed types: stores of every width at any offset and alignment, loads of others over them; byval
+
+(defn- fam-memory []
+  (let [size 64 m (tmp) bytes (long-array size) fill (rint 256)]
+    (emit! m " = alloca [" size " x i8], align 16")
+    (decl! "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
+    (emit! "call void @llvm.memset.p0.i64(ptr align 16 " m ", i8 " (- fill 128) ", i64 " size ", i1 false)")
+    (java.util.Arrays/fill bytes (long (bit-and (- fill 128) 255)))
+    (let [align-of (fn [^long o ^long b] (if (chance 30) 1 (loop [a (Long/highestOneBit b)] (if (and (> a 1) (not= 0 (mod o a))) (recur (quot a 2)) a))))
+          at (fn [o] (let [p (tmp)] (emit! p " = getelementptr i8, ptr " m ", i64 " o) p))]
+      (dotimes [_ (+ 4 (rint 8))]
+        ;; a width a whole number of bytes: its store size is its own, no bits past it
+        (let [w (long (pick [8 16 32 64 128 24 40])) n (quot w 8) o (rint (- size n -1))
+              lanes (long (pick [2 3 4 5 6 7])) lw (long (pick [8 16 32 64])) vn (quot (* lanes lw) 8) vo (rint (- size vn -1))
+              vty (str "<" lanes " x i" lw ">")]
+          (cond
+            ;; a vector, its lanes' count a power of two or not: its store size is lanes times a lane's, no padding (LangRef's store)
+            (chance 25)
+            (if (chance 50)
+              (let [xs (vec (repeatedly lanes #(operand! lw)))
+                    v (reduce (fn [acc [i x]] (let [r (tmp)] (emit! r " = insertelement " vty " " acc ", i" lw " " (:name x) ", i64 " i) r))
+                              "poison" (map-indexed vector xs))
+                    p (at vo)]
+                (emit! "store " vty " " v ", ptr " p ", align " (align-of vo (quot lw 8)))
+                (doseq [[i x] (map-indexed vector xs) j (range (quot lw 8))]
+                  (aset bytes (+ vo (* i (quot lw 8)) j) (.longValue (.and (.shiftRight ^java.math.BigInteger (:v x) (int (* 8 j))) (big 255))))))
+              (let [p (at vo) v (tmp)]
+                (emit! v " = load " vty ", ptr " p ", align " (align-of vo (quot lw 8)))
+                (dotimes [i lanes]
+                  (let [e (tmp) b0 (+ vo (* i (quot lw 8)))]
+                    (emit! e " = extractelement " vty " " v ", i64 " i)
+                    (print-int! {:name e :w lw :v (reduce (fn [^java.math.BigInteger r j] (.or (.shiftLeft r 8) (big (aget bytes (+ b0 j))))) ZERO (range (dec (quot lw 8)) -1 -1))})))))
+            (chance 55)
+            (let [x (operand! w) p (at o)]
+              (emit! "store i" w " " (:name x) ", ptr " p ", align " (align-of o (min 16 n)))
+              (dotimes [i n] (aset bytes (+ o i) (.longValue (.and (.shiftRight ^java.math.BigInteger (:v x) (int (* 8 i))) (big 255))))))
+            :else
+            (let [p (at o) t (tmp)
+                  v (reduce (fn [^java.math.BigInteger r i] (.or (.shiftLeft r 8) (big (aget bytes (+ o i))))) ZERO (range (dec n) -1 -1))]
+              (emit! t " = load i" w ", ptr " p ", align " (align-of o (min 16 n)))
+              (print-int! {:name t :w w :v v}))))))
+    ;; byval: the callee's copy written, the caller's left as it was
+    (let [ty "{ i64, i32, i16 }" s (tmp) f (str "@byval_" (seed)) a (operand! 64) b (operand! 32) c (operand! 16) k (operand! 32) r (tmp)
+          g0 (tmp) g1 (tmp) g2 (tmp) l1 (tmp)]
+      (emit! s " = alloca " ty ", align 8")
+      (emit! g0 " = getelementptr inbounds " ty ", ptr " s ", i32 0, i32 0")
+      (emit! "store i64 " (:name a) ", ptr " g0)
+      (emit! g1 " = getelementptr inbounds " ty ", ptr " s ", i32 0, i32 1")
+      (emit! "store i32 " (:name b) ", ptr " g1)
+      (emit! g2 " = getelementptr inbounds " ty ", ptr " s ", i32 0, i32 2")
+      (emit! "store i16 " (:name c) ", ptr " g2)
+      (emit! r " = call i32 " f "(ptr byval(" ty ") align 8 " s ", i32 " (:name k) ")")
+      (global! (str "define internal i32 " f "(ptr byval(" ty ") align 8 %p, i32 %k) {\n"
+                    "  %q = getelementptr inbounds " ty ", ptr %p, i32 0, i32 1\n  %x = load i32, ptr %q\n"
+                    "  %y = add i32 %x, %k\n  store i32 %y, ptr %q\n  %z = load i32, ptr %q\n  ret i32 %z\n}"))
+      (emit! l1 " = load i32, ptr " g1)
+      (print-int! {:name r :w 32 :v (wrap (.add ^java.math.BigInteger (:v b) (:v k)) 32)})
+      (print-int! (assoc b :name l1)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; floats: fcmp's sixteen predicates under fast-math flags; float and double arithmetic and conversions; half, bfloat and fp128
+
+(def ^:private specials [0.0 -0.0 1.0 -1.0 1.5 -2.25 Double/POSITIVE_INFINITY Double/NEGATIVE_INFINITY Double/NaN 4.9E-324 1.0E300 3.0E38 1.0E-40 0.1])
+(defn- fconst "A float's constant as LLVM writes it: the hex of the double it is (a float's too)." [^double x]
+  (str "0x" (str/upper-case (format "%016x" (Double/doubleToRawLongBits x)))))
+(defn- f32 "The float nearest X, an infinity past the largest." [^double x] (.floatValue (Double/valueOf x)))
+(defn- as-float ^double [^double x] (double (f32 x)))
+(defn- fvalue! "A float of TY (float or double), from an input's bits or a constant: {:name :ty :d}." [ty]
+  (let [x (pick specials) x (if (chance 40) (* x (- (rint 7) 3)) x) x (if (= ty "float") (as-float x) x)]
+    (if (chance 60)
+      (let [w (if (= ty "double") 64 32) bits (if (= w 64) (Double/doubleToRawLongBits x) (long (Float/floatToRawIntBits (f32 x))))
+            i (load-input! (big bits)) t (tmp)]
+        (if (= w 64)
+          (emit! t " = bitcast i64 " i " to double")
+          (let [u (tmp)] (emit! u " = trunc i64 " i " to i32") (emit! t " = bitcast i32 " u " to float")))
+        {:name t :ty ty :d x})
+      {:name (fconst x) :ty ty :d x})))
+
+(def fcmp-preds ["false" "oeq" "ogt" "oge" "olt" "ole" "one" "ord" "ueq" "ugt" "uge" "ult" "ule" "une" "uno" "true"])
+(defn- fcmp-of [p ^double a ^double b]
+  (let [uno (or (Double/isNaN a) (Double/isNaN b))]
+    (case p "false" false "true" true "ord" (not uno) "uno" uno
+             "oeq" (and (not uno) (== a b)) "ogt" (and (not uno) (> a b)) "oge" (and (not uno) (>= a b))
+             "olt" (and (not uno) (< a b)) "ole" (and (not uno) (<= a b)) "one" (and (not uno) (not (== a b)))
+             "ueq" (or uno (== a b)) "ugt" (or uno (> a b)) "uge" (or uno (>= a b)) "ult" (or uno (< a b)) "ule" (or uno (<= a b))
+             "une" (or uno (not (== a b))))))
+(defn- fast-flags "Fast-math flags for an fcmp: nnan only where no operand is a NaN, ninf only where none is infinite." [ds]
+  (let [nan (some #(Double/isNaN %) ds) inf (some #(Double/isInfinite %) ds)]
+    (if (and (not nan) (not inf) (chance 10))
+      "fast "
+      (apply str (for [f (concat (when-not nan ["nnan"]) (when-not inf ["ninf"]) ["nsz" "arcp" "contract" "afn" "reassoc"]) :when (chance 35)] (str f " "))))))
+
+(defn- print-float! "A float's bits, a NaN printed as one NaN of its type; D its prediction (nil: none)." [{:keys [name ty d]}]
+  (let [n (tmp) b (tmp) s (tmp) w (if (= ty "double") 64 32)]
+    (emit! n " = fcmp uno " ty " " name ", " name)
+    (emit! s " = select i1 " n ", " ty " 0x7FF8000000000000, " ty " " name)
+    (emit! b " = bitcast " ty " " s " to i" w)
+    (print-int! {:name b :w w :v (when d (if (= w 64)
+                                           (wrap (if (Double/isNaN d) 0x7ff8000000000000 (Double/doubleToRawLongBits d)) 64)
+                                           (wrap (if (Double/isNaN d) 0x7fc00000 (Float/floatToRawIntBits (f32 d))) 32)))})))
+
+(defn- fam-fcmp []
+  (dotimes [_ (+ 5 (rint 8))]
+    (let [ty (pick ["float" "double"]) a (fvalue! ty) b (fvalue! ty) p (pick fcmp-preds) t (tmp)]
+      (emit! t " = fcmp " (fast-flags [(:d a) (:d b)]) p " " ty " " (:name a) ", " (:name b))
+      (print-int! {:name t :w 1 :v (if (fcmp-of p (:d a) (:d b)) ONE ZERO)}))))
+
+(defn- fdiv "IEEE division, a zero divisor too (an infinity of the signs' product, or a NaN)." ^double [^double p ^double q]
+  (if (== q 0.0)
+    (if (or (Double/isNaN p) (== p 0.0)) Double/NaN (if (= (neg? (Double/doubleToRawLongBits p)) (neg? (Double/doubleToRawLongBits q))) Double/POSITIVE_INFINITY Double/NEGATIVE_INFINITY))
+    (/ p q)))
+
+(defn- fmod "C's fmod: the remainder of P by Q with P's sign, exact." ^double [^double p ^double q]
+  (cond (or (Double/isNaN p) (Double/isNaN q) (Double/isInfinite p) (== q 0.0)) Double/NaN
+        (or (Double/isInfinite q) (== p 0.0)) p
+        :else (let [r (.doubleValue (.remainder (java.math.BigDecimal. p) (java.math.BigDecimal. q)))]
+                (if (== r 0.0) (if (neg? p) -0.0 0.0) r))))
+
+(defn- fam-float []
+  (dotimes [_ (+ 4 (rint 6))]
+    (let [ty (pick ["float" "double"]) f? (= ty "float") rnd (fn [^double x] (if f? (as-float x) x))
+          a (fvalue! ty) b (fvalue! ty) t (tmp) ^double x (:d a) ^double y (:d b)]
+      (case (rint 4)
+        ;; no fast-math flag on arithmetic: each may change the answer
+        0 (let [[op f] (pick [["fadd" +] ["fsub" -] ["fmul" *] ["fdiv" fdiv] ["frem" fmod]])]
+            (emit! t " = " op " " ty " " (:name a) ", " (:name b))
+            (print-float! {:name t :ty ty :d (rnd (f x y))}))
+        1 (do (emit! t " = fneg " ty " " (:name a)) (print-float! {:name t :ty ty :d (- x)}))
+        ;; to an integer where it fits (else poison), or from one
+        2 (let [w (long (pick [8 16 32 64])) s? (chance 50)
+                tr (when-not (or (Double/isNaN x) (Double/isInfinite x) (> (Math/abs x) 1.0E19)) (.toBigInteger (java.math.BigDecimal. x)))]
+            (if (and tr (if s? (fits-s? tr w) (fits-u? tr w)))
+              (do (emit! t " = " (if s? "fptosi " "fptoui ") ty " " (:name a) " to i" w) (print-int! {:name t :w w :v (wrap tr w)}))
+              (let [i (operand! w) u (tmp) iv (if s? (sval (:v i) w) ^java.math.BigInteger (:v i))]
+                (emit! u " = " (if s? "sitofp" "uitofp") " i" w " " (:name i) " to " ty)
+                (print-float! {:name u :ty ty :d (if f? (double (.floatValue ^java.math.BigInteger iv)) (.doubleValue ^java.math.BigInteger iv))}))))
+        ;; half and bfloat (unpredicted), fp128 (exact here: x + x)
+        3 (let [h (pick ["half" "bfloat" "fp128"]) u (tmp) back (tmp)]
+            (if (= h "fp128")
+              (let [v (tmp)]
+                (emit! u " = fpext " ty " " (:name a) " to fp128")
+                (emit! v " = fadd fp128 " u ", " u)
+                (emit! back " = fptrunc fp128 " v " to " ty)
+                (print-float! {:name back :ty ty :d (rnd (* 2.0 x))}))
+              (do (emit! u " = fptrunc " ty " " (:name a) " to " h)
+                  (emit! back " = fpext " h " " u " to " ty)
+                  (print-float! {:name back :ty ty :d nil}))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; constant expressions and globals' initializers: bitcasts of constants above all
+
+(defn- le-bytes "The little-endian bytes of U, N of them." [^java.math.BigInteger u ^long n] (vec (for [i (range n)] (.longValue (.and (.shiftRight u (int (* 8 i))) (big 255))))))
+(defn- from-le ^java.math.BigInteger [bs] (reduce (fn [^java.math.BigInteger r b] (.or (.shiftLeft r 8) (big b))) ZERO (reverse bs)))
+(defn- vconst [w vs] (str "<" (str/join ", " (for [v vs] (str "i" w " " (lit v w)))) ">"))
+
+(defn- fam-constexpr []
+  (dotimes [j (+ 3 (rint 4))]
+    (let [g (str "@k_" (seed) "_" j) t (tmp)]
+      (case (rint 6)
+        ;; a vector constant bitcast to an integer, or to a vector of other lanes
+        0 (let [[n w] (pick [[2 32] [4 16] [8 8] [2 16]]) vs (vec (repeatedly n #(rand-u w))) bs (vec (mapcat #(le-bytes % (quot w 8)) vs))
+                tot (* n w) [m w2] (pick [[1 tot] [2 (quot tot 2)] [4 (quot tot 4)]])]
+            (if (= m 1)
+              (do (global! (str g " = global i" tot " bitcast (" (vec-type n w) " " (vconst w vs) " to i" tot ")"))
+                  (emit! t " = load i" tot ", ptr " g)
+                  (print-int! {:name t :w tot :v (from-le bs)}))
+              (do (global! (str g " = global " (vec-type m w2) " bitcast (" (vec-type n w) " " (vconst w vs) " to " (vec-type m w2) ")"))
+                  (emit! t " = load " (vec-type m w2) ", ptr " g)
+                  (doseq [i (range m)]
+                    (let [e (tmp)] (emit! e " = extractelement " (vec-type m w2) " " t ", i32 " i)
+                      (print-int! {:name e :w w2 :v (from-le (subvec bs (* i (quot w2 8)) (* (inc i) (quot w2 8))))}))))))
+        ;; a double's or a float's constant bitcast to its bits
+        1 (let [d (pick (remove #(Double/isNaN %) specials)) f? (chance 50) w (if f? 32 64)]
+            (global! (str g " = global i" w " bitcast (" (if f? "float" "double") " " (fconst (if f? (as-float d) d)) " to i" w ")"))
+            (emit! t " = load i" w ", ptr " g)
+            (print-int! {:name t :w w :v (wrap (if f? (Float/floatToRawIntBits (f32 d)) (Double/doubleToRawLongBits d)) w)}))
+        ;; addresses: the distance of two places in one global, by ptrtoint, getelementptr, sub and add
+        2 (let [arr (str g "_a") n (+ 2 (rint 30)) k (rint 40)]
+            (global! (str arr " = global [64 x i8] zeroinitializer"))
+            (global! (str g " = global i64 add (i64 sub (i64 ptrtoint (ptr getelementptr (i8, ptr " arr ", i64 " n ") to i64), i64 ptrtoint (ptr " arr " to i64)), i64 " k ")"))
+            (emit! t " = load i64, ptr " g)
+            (print-int! {:name t :w 64 :v (big (+ n k))}))
+        ;; trunc and xor of constants
+        3 (let [a (rand-u 64) b (rand-u 64) w (long (pick [8 16 32]))]
+            (global! (str g " = global i" w " trunc (i64 xor (i64 " (lit a 64) ", i64 " (lit b 64) ") to i" w ")"))
+            (emit! t " = load i" w ", ptr " g)
+            (print-int! {:name t :w w :v (wrap (.xor a b) w)}))
+        ;; a struct's initializer, natural or packed, read back at byte offsets
+        4 (let [packed (chance 50) fields [[8 (rand-u 8)] [32 (rand-u 32)] [16 (rand-u 16)] [64 (rand-u 64)]]
+                bs (second (reduce (fn [[o bs] [w v]] (let [n (quot w 8) o2 (if packed o (* n (quot (+ o n -1) n)))]
+                                                         [(+ o2 n) (into (into bs (repeat (- o2 o) 0)) (le-bytes v n))])) [0 []] fields))
+                [open close] (if packed ["<{ " " }>"] ["{ " " }"])]
+            (global! (str g " = global " open (str/join ", " (for [[w] fields] (str "i" w))) close " "
+                          open (str/join ", " (for [[w v] fields] (str "i" w " " (lit v w)))) close))
+            (doseq [o [(rint (count bs)) (rint (count bs))]]
+              (let [p (tmp) l (tmp) n (if (<= (+ o 4) (count bs)) 4 1)]
+                (emit! p " = getelementptr i8, ptr " g ", i64 " o)
+                (emit! l " = load i" (* 8 n) ", ptr " p ", align 1")
+                (print-int! {:name l :w (* 8 n) :v (from-le (subvec bs o (+ o n)))}))))
+        ;; a vector global, an element inserted
+        5 (let [vs (vec (repeatedly 4 #(rand-u 32))) i (rint 4) x (rand-u 32) u (tmp)]
+            (global! (str g " = global <4 x i32> " (vconst 32 vs)))
+            (emit! t " = load <4 x i32>, ptr " g)
+            (emit! u " = insertelement <4 x i32> " t ", i32 " (lit x 32) ", i32 " i)
+            (print-vector! {:name u :n 4 :w 32 :vs (assoc vs i x)}))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; control: switch, phi, indirectbr, select, a loop
+
+(defn- fam-control []
+  (dotimes [_ (+ 2 (rint 3))]
+    (case (rint 3)
+      ;; a switch on a value, each case its own value, a phi where they join
+      0 (let [w (long (pick [8 16 32 64 7 33])) x (input! w)
+              cases (vec (distinct (cons (:v x) (repeatedly (+ 2 (rint 5)) #(rand-u w)))))
+              cases (if (chance 25) (vec (rest cases)) cases)
+              labels (vec (repeatedly (count cases) new-label)) dflt (new-label) join (new-label)
+              ys (vec (repeatedly (inc (count cases)) #(operand! w)))
+              ls (conj labels dflt)]
+          (emit! "switch i" w " " (:name x) ", label %" dflt " [" (str/join " " (for [[c l] (map vector cases labels)] (str "i" w " " (lit c w) ", label %" l))) "]")
+          (doseq [l ls] (label! l) (emit! "br label %" join))
+          (label! join)
+          (let [t (tmp) i (or (first (keep-indexed #(when (= 0 (.compareTo ^java.math.BigInteger %2 (:v x))) %1) cases)) (count cases))]
+            (emit! t " = phi i" w " " (str/join ", " (for [[l y] (map vector ls ys)] (str "[ " (:name y) ", %" l " ]"))))
+            (print-int! (assoc (nth ys i) :name t))))
+      ;; indirectbr through a blockaddress chosen by a select
+      1 (let [c (icmp! (input! 32) (input! 32)) a (new-label) b (new-label) join (new-label) p (tmp) ya (operand! 64) yb (operand! 64) t (tmp)
+              f (str "@p_" (seed))]
+          (emit! p " = select i1 " (:name c) ", ptr blockaddress(" f ", %" a "), ptr blockaddress(" f ", %" b ")")
+          (emit! "indirectbr ptr " p ", [label %" a ", label %" b "]")
+          (label! a) (emit! "br label %" join)
+          (label! b) (emit! "br label %" join)
+          (label! join)
+          (emit! t " = phi i64 [ " (:name ya) ", %" a " ], [ " (:name yb) ", %" b " ]")
+          (print-int! (assoc (if (.testBit ^java.math.BigInteger (:v c) 0) ya yb) :name t)))
+      ;; a counted loop, its phis carrying a count and a polynomial
+      2 (let [w (long (pick [16 32 64])) n (+ 1 (rint 12)) m (operand! w) pre (new-label) top (new-label) out (new-label)
+              i (tmp) s (tmp) i2 (tmp) s2 (tmp) c (tmp) q (tmp)]
+          (emit! "br label %" pre)
+          (label! pre) (emit! "br label %" top)
+          (label! top)
+          (emit! i " = phi i" w " [ 0, %" pre " ], [ " i2 ", %" top " ]")
+          (emit! s " = phi i" w " [ 1, %" pre " ], [ " s2 ", %" top " ]")
+          (emit! q " = mul i" w " " s ", " (:name m))
+          (emit! s2 " = add i" w " " q ", " i)
+          (emit! i2 " = add nuw nsw i" w " " i ", 1")
+          (emit! c " = icmp ult i" w " " i2 ", " n)
+          (emit! "br i1 " c ", label %" top ", label %" out)
+          (label! out)
+          (print-int! {:name s2 :w w :v (reduce (fn [acc k] (wrap (.add (.multiply ^java.math.BigInteger acc ^java.math.BigInteger (:v m)) (big k)) w)) ONE (range n))})))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the module
+
+(def families {"int" fam-int "freeze" fam-freeze "intrin" fam-intrin "vector" fam-vector "aggregate" fam-aggregate
+               "memory" fam-memory "fcmp" fam-fcmp "float" fam-float "constexpr" fam-constexpr "control" fam-control})
+(def family-names ["int" "freeze" "intrin" "vector" "aggregate" "memory" "fcmp" "float" "constexpr" "control"])
+
+(defn- family-hash ^long [^String f] (reduce (fn [^long h c] (unchecked-add (unchecked-multiply h 31) (long (int c)))) 7 f))
+
+(defn- program "The seed S of FAMILY: {:text :want :decls}." [family ^long s]
+  (binding [*rng* (atom (bit-xor (unchecked-multiply s -7046029254386353131) (family-hash family)))
+            *p* (atom {:seed s :code [] :n 0 :step 0 :want [] :inputs [] :decls #{} :globals []})]
+    (label! "entry")
+    ((families family))
+    (emit! "ret void")
+    (let [{:keys [code want inputs decls globals]} @*p*]
+      {:text (str "@in_" s " = global [" (max 1 (count inputs)) " x i64] ["
+                  (if (seq inputs) (str/join ", " (for [x inputs] (str "i64 " x))) "i64 0") "]\n"
+                  (str/join (for [g globals] (str g "\n")))
+                  "define internal void @p_" s "() {\n" (str/join "\n" code) "\n}\n")
+       :want want :decls decls})))
+
+(defn module "The seeds SEEDS of FAMILY as one module: [TEXT WANT]." [family seeds]
+  (let [ps (vec (for [s seeds] [s (program family s)]))]
+    [(str "; llvm-diff (doc/core/SPEC.md §56): family " family ", seeds " (str/join "," seeds) "\n"
+          "@fmt = private constant [12 x i8] c\"%d.%d %llx\\0A\\00\"\n"
+          "declare i32 @printf(ptr, ...)\n"
+          (str/join (for [d (sort (reduce into #{} (map (comp :decls second) ps)))] (str d "\n")))
+          (str/join (map (comp :text second) ps))
+          "define i32 @main() {\n" (str/join (for [[s] ps] (str "  call void @p_" s "()\n"))) "  ret i32 0\n}\n")
+     (str/join (for [[_ p] ps l (:want p)] (str l "\n")))]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the planted faults, one a family: the module's text changed as a road that got the family's construct wrong would run it,
+;; each rule tried in turn until one changes the text; a run of the changed module must differ from the reference
+
+(def plants
+  {"int" [[" ashr " " lshr "] [" sdiv " " udiv "] [" = sub " " = add "]]
+   "freeze" [["(= xor i[0-9]+ (%v[0-9]+)), %v[0-9]+" "$1, 1"] ["icmp eq" "icmp ne"]]
+   "intrin" [["@llvm\\.umax\\." "@llvm.umin."] ["@llvm\\.smax\\." "@llvm.smin."] ["@llvm\\.ctlz\\." "@llvm.cttz."]]
+   "vector" [["shufflevector (<[^>]+>) (%v[0-9]+), (<[^>]+>) (%v[0-9]+)" "shufflevector $1 $4, $3 $2"] [" = add <" " = sub <"] ["(extractelement <[^>]+> %v[0-9]+), i64 0" "$1, i64 1"]]
+   "aggregate" [["(insertvalue [^\n]*), 3, 0\n" "$1, 3, 2\n"]]
+   "memory" [["i8 -?[0-9]+, i64 64, i1 false" "i8 113, i64 64, i1 false"]]
+   "fcmp" [[" olt (float|double)" " ogt $1"] [" ueq (float|double)" " une $1"] [" oge (float|double)" " ult $1"]]
+   "float" [[" = fsub " " = fadd "] [" = fmul " " = fadd "] [" = fdiv " " = fmul "]]
+   "constexpr" [["i64 add \\(i64 sub" "i64 sub (i64 sub"] ["trunc \\(i64 xor" "trunc (i64 add"]]
+   "control" [["icmp ult i([0-9]+) (%v[0-9]+), " "icmp ule i$1 $2, "] ["indirectbr ptr (%v[0-9]+), \\[label (%b[0-9]+), label (%b[0-9]+)\\]" "indirectbr ptr $1, [label $2, label $3]"]]})
+
+(defn- plant "TEXT with FAMILY's planted fault, or nil when no rule of it changes the text." [family ^String text]
+  (first (for [[re to] (plants family) :let [t (.replaceAll text ^String re ^String to)] :when (not= t text)] t)))
+
+(defn- write-module! [dir id family seeds]
+  (let [[text want] (module family seeds)]
+    (spit (str dir "/" id ".ll") text)
+    (spit (str dir "/" id ".want") want)
+    (str id "\t" family "\t" (str/join "," seeds) "\n")))
+
+(defn -main [& args]
+  (case (first args)
+    "families" (println (str/join " " family-names))
+    ;; round DIR FAMILIES FROM COUNT BUNDLE: the seeds FROM..FROM+COUNT-1 of each family, BUNDLE a module: DIR/ID.ll, ID.want, ids.tsv
+    "round" (let [[_ dir fams from n b] args from (Long/parseLong from) n (Long/parseLong n) b (Long/parseLong b)
+                  fams (if (= fams "all") family-names (str/split fams #","))]
+              (doseq [f fams] (when-not (families f) (println (str "llvm-diff: no family " f)) (System/exit 2)))
+              (spit (str dir "/ids.tsv")
+                    (str/join (for [f fams lo (range from (+ from n) b) :let [hi (min (+ lo b) (+ from n))]]
+                                (write-module! dir (str f "." lo "_" (dec hi)) f (range lo hi)))))
+              (System/exit 0))
+    ;; seeds DIR FAMILY SEED,...: each seed a module of its own, ID FAMILY.s.SEED, appended to DIR/split.tsv
+    "seeds" (let [[_ dir family ss] args]
+              (spit (str dir "/split.tsv") (str/join (for [s (str/split ss #",")] (write-module! dir (str family ".s." s) family [(Long/parseLong s)]))) :append true)
+              (System/exit 0))
+    ;; plant FAMILY IN OUT: IN's text with the family's planted fault in OUT; exit 1 when no rule changes it
+    "plant" (let [[_ family in out] args t (plant family (slurp in))]
+              (if t (do (spit out t) (System/exit 0)) (do (println (str "llvm-diff: no plant of " family " changes " in)) (System/exit 1))))
+    (do (println "llvm-diff: round DIR FAMILIES FROM COUNT BUNDLE | seeds DIR FAMILY SEED,... | plant FAMILY IN OUT | families") (System/exit 2))))

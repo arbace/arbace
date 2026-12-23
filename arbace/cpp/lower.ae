@@ -439,6 +439,15 @@
   [^long w]
   (let [ss (quot (+ w 7) 8) cb (if (> w 128) (* 16 (quot (+ w 127) 128)) (quot (container-bits w) 8))] (when (< ss cb) ss)))
 
+(defn- vector-store-bytes
+  "A vector's store size in bytes when it is smaller than its C struct's (size-align pads a vector to a power of two: <3 x i32>
+  12 of 16), else nil: LLVM's load and store of the vector read and write those bytes only (LangRef's store size; a51b's
+  llvm-diff rows of 12-23). A bit-packed vector (<N x i1>) is packed-bytes', not this."
+  [t]
+  (let [t (resolve-type t)]
+    (when (and (seq? t) (= 'vector (first t)) (#{8 16 32 64 128} (int-bits (nth t 2))))
+      (let [ss (* (long (nth t 1)) (long (first (size-align (nth t 2)))))] (when (< ss (long (first (size-align t)))) ss)))))
+
 (declare value gep-expr const-expr splat-value)
 
 (defn- md-head?
@@ -553,7 +562,10 @@
     (if (float-type? t)
       (case op
         fadd (list '+ a b) fsub (list '- a b) fmul (list '* a b) fdiv (list '/ a b)
-        frem (list ({"float" '__builtin_fmodf "double" '__builtin_fmod "x86_fp80" '__builtin_fmodl} (name t)) a b)
+        frem (if-let [f ({"float" '__builtin_fmodf "double" '__builtin_fmod "x86_fp80" '__builtin_fmodl} (name t))]
+               (list f a b)
+               ;; half, bfloat and fp128 have no remainder of C's here: refused by name, not lowered to a call of nothing
+               (refuse :float-type "frem of " (name t)))
         (refuse :op "the floating operator " op))
       (refuse :vector "the operator " op " on " (pr-str t)))))
 
@@ -1339,6 +1351,12 @@
                                                     'cx$u))
                              w))
                w (set (mask (list 'deref (list 'conv (list '* ct) (typed-value pv))) w))
+               ;; a vector of lanes that are no power of two in count (<3 x i32>): its store size's bytes only, the struct's padding 0
+               (vector-store-bytes t)
+               (set (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$u {:tag ct0}))]
+                                           (list '__builtin_memset (list 'addr 'cx$u) 0 (first (size-align t)))
+                                           (list '__builtin_memcpy (list 'addr 'cx$u) (typed-value pv) (vector-store-bytes t))
+                                           'cx$u)))
                ;; a bit-packed vector (<N x i1>): its N*k bits read as an integer, element i at bit i*k
                (packed-vector? t) (let [n (packed-bytes t) bt (bits-type (* 8 (long n)))]
                                     (set (bits-value t (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$u {:tag bt}) (list 'conv bt 0))]
@@ -1357,6 +1375,11 @@
                               :else (refuse :atomic "an atomic store of " (pr-str (first v))))
                 ss
                 [(list '__builtin_memcpy (typed-value pv) (list 'addr (list 'compound-lit ct0 (typed-value v))) ss)]
+                ;; a vector of lanes that are no power of two in count: its store size's bytes, not the padded struct's
+                (vector-store-bytes (first v))
+                ;; through a variable: a compound literal of a struct initialized by a struct value is no copy of it in ci
+                [(list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx$s {:tag ct0}) (typed-value v))]
+                                        (list '__builtin_memcpy (typed-value pv) (list 'addr 'cx$s) (vector-store-bytes (first v)))))]
                 ;; a bit-packed vector (<N x i1>): its bits written as ceil(N*k/8) bytes (LLVM's layout, element i at bit i*k)
                 (packed-vector? (first v))
                 (let [n (packed-bytes (first v)) bt (bits-type (* 8 (long n)))]
@@ -1425,6 +1448,8 @@
                       fetch ({:add '__atomic_fetch_add :sub '__atomic_fetch_sub :and '__atomic_fetch_and :or '__atomic_fetch_or
                               :xor '__atomic_fetch_xor :nand '__atomic_fetch_nand} op)]
                   (cond
+                    ;; LLVM 23's fadd, fsub, fmax and fmin on a vector of floats: no atomic of the lowering's, refused by name
+                    (vec-type? vt) (refuse :atomic "atomicrmw " (name op) " of a vector")
                     (and (= op :xchg) (atomic-n? vt)) (set (list '__atomic_exchange_n place val ord))
                     (and (= op :xchg) (atomic-int vt)) (let [it (atomic-int vt)]
                                                          (set (cast-expr 'bitcast it (list '__atomic_exchange_n (atomic-place pv (ctype it) o) (cast-expr 'bitcast vt val it) ord) vt)))

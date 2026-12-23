@@ -34381,3 +34381,51 @@ ruling covered was built as recommended:
   the same flags, attributes and versions under other names; no new HotSpot run was asked. A class of version 60 or more with a
   Record attribute whose superclass is not java.lang.Record is no record (Class.isRecord asks both; no row holds it, HotSpot's
   answer not asked).
+
+## 56. Random LLVM IR modules over the core's roads (llvm-diff-1223)
+
+An LLVM module has four roads through the core: llvmi (the shared lowering `arbace.cpp.lower` to C forms, then ci), the direct
+emission (`arbace.kernel.llvm.emit`) as a flat unit on the evaluator and as a node program on ci, and the composed path (the same
+lowering, C's builder, a node program on ci). The C and C++ diffs (§50, §51) reach the IR only as clang writes it; these modules are
+written for the IR's own corners: integer widths from i1 to i128 with their flags, poison and freeze, the sixteen fcmp predicates
+under fast-math flags, every float type, constant expressions and initializers, vectors, aggregates, the control instructions and
+memory of mixed types. LLVM 23.1.5's lli at its pin (`bin/repr-llvm llvm which`) is the reference, on arm64 (this host).
+
+- **The generator** (`arbace.kernel.llvmdiff`, the tools' host; no Python): a seed is one function of a family, each value it prints
+  a line `SEED.STEP HEX` (printf's %llx; a wider integer a line a 64 bits). Inputs are volatile loads of a global, so no constant
+  folds them away. Ten families: int, freeze, intrin, vector, aggregate, memory, fcmp, float, constexpr, control. The generator
+  evaluates what it writes and predicts every line (half and bfloat, `?`, are lli's alone): a flag is kept only where the operands
+  drawn do not make the operation poison, a freeze is printed only through a use whose answer is every choice's, and no poison
+  reaches a print, a branch, an index or a divisor. BUNDLE seeds are one module, whose `main` calls them in turn.
+- **The run** (`bin/core-kernel llvm-diff`, by hand; bin/lib/core/llvm-diff's header): lli first. Its status must be 0 and every
+  predicted line its own, else the seed is the generator's (or lli's), dropped from every road's judgement and listed. A road that
+  refuses a module by the product's own class (llvmi's `refused (CLASS)`, the emitter's `direct/CLASS`, the composed path's
+  lowering by its note) has the module's seeds run a module each, so one refused construct hides no other program, and a refusal
+  is counted by its reason. Anything else that is not lli's lines is a fault, unless `test/core/kernel/llvm-diff-known.tsv` names
+  its road, family and seed with a class in cure elsewhere (llvmi's bare NullPointerException on an operand is such a class by its
+  output: fault-classes-2-1223).
+- **Rule 5, the controls.** The reference has its own: one equal row's reference with a line changed must differ. Each family has
+  a planted fault (`plants`: the module's text changed as a road that got the construct wrong would run it, `ashr` as `lshr`, a
+  shuffle's operands swapped, `olt` as `ogt`, ...), run on the evaluator, which must differ from lli. Each road states how many of
+  the reference's lines and bytes it compared equal; a road that judged no program fails the run.
+- **The kept outcomes** (`--kept`, `--record`; `test/core/kernel/llvm-diff-kept.tsv`): the default round (all families, seeds
+  1..20, bundles of 10, every road), outcome for outcome: road, family, seed and verdict, a refusal with its reason, a seed
+  dropped with its cause. A cure or a regression shows as the outcomes it changes.
+- **Faults found and cured on this branch**:
+  - a vector store whose lane count is no power of two (`<3 x i32>`, `<3 x i8>`, `<3 x float>`, `<3 x i64>`) wrote its padded C
+    struct, `size-align`'s power of two, and so clobbered the bytes past its store size (a51b's probes, then the memory family's
+    vector rows: 6 seeds of 20 on llvmi and composed, none on the direct emission). `vector-store-bytes`: the store writes its store
+    size by memcpy from a variable, the load reads it into a zeroed struct. A `load <3 x i8>` at an object's end (an alloca, a
+    global, malloc(3)) read past it before the cure without a fault on ci, its values right;
+  - frem on half, bfloat and fp128 lowered to a call of nothing, `(nil a b)`, which ci refused as "called object is not a
+    function": now refused by name, `:float-type "frem of TYPE"`;
+  - atomicrmw's fadd, fsub, fmax and fmin on a vector of floats (LLVM 23's) lowered to an addition of two structs, which ci's checker
+    refused as invalid operands: now refused by name, `:atomic "atomicrmw OP of a vector"`. The two refusals are kept as modules
+    lli runs (`test/core/kernel/llvm-diff-refused/`), each refused by llvmi by the name its first line gives.
+- **Not the lowering's**: a C compound literal of a struct initialized by a struct value, `&(struct S){(struct S){{1u, 2u, 3u}}}`,
+  is miscopied by ci (`feffffc0 0 0` for `1 2 3`), met by a first form of the store's cure; handed to ci's owner.
+
+Decisions, built as recommended, not ruled by the user: **LD-1** the reference is lli 23.1.5 on arm64; the rows that hold only on
+amd64 (x86_fp80 under x87's own rules) go to the queue a round at a time; **LD-2** the generator predicts and lli confirms, a
+disagreement the generator's; **LD-3** the kept outcomes are the default round's seeds, so a change of the generator, which changes
+the programs behind them, is recorded again with it (`--record`); **LD-4** the run is no step of any tier.

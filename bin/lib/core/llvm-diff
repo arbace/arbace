@@ -1,0 +1,236 @@
+#!/bin/bash
+# Random LLVM IR modules over the core's roads (doc/core/SPEC.md §56; llvm-diff-1223): arbace.kernel.llvmdiff's seeds, each one
+# function printing `SEED.STEP HEX` lines, BUNDLE seeds a module, each module run by LLVM 23.1.5's lli at its pin (the reference;
+# bin/repr-llvm llvm which) and by the core's roads, every road's lines held to lli's, seed by seed:
+#   llvmi     bin/llvmi run: llvmi's lowering to C, ci's builder and interpreter
+#   eval      the direct emission (arbace.kernel.llvm.emit) as a flat unit on the evaluator (flatrun UNIT)
+#   ci        the direct emission's node program on ci (flatrun --nodes)
+#   composed  the composed path's node program (llvmi's lowering, C's builder) on ci (flatrun --nodes)
+# Usage: bin/core-kernel llvm-diff [--family F,...] [--from S] [--count N] [--bundle B] [--roads R,...] [--no-plants] [--kept | --record]
+#          the seeds S..S+N-1 (default 1, 20) of each family F (default all: arbace.kernel.llvmdiff's), B a module (default 10)
+#        The reference first: lli's status must be 0, and each line the generator predicts must be lli's, else the seed is the
+#        generator's (or lli's) to answer for: dropped from every road's judgement and listed. A road that refuses a module by a class
+#        of the product's own (llvmi's `refused (...)`, the emitter's direct/CLASS) has its seeds run a module each, so that one refused
+#        program hides no other; a refusal is counted by its reason, no fault. Anything else a road does that is not lli's lines is a
+#        fault, unless test/core/kernel/llvm-diff-known.tsv names its road, family and seed with a class (the known faults, in cure
+#        elsewhere: named, not cured twice) or its error output is a known class's (llvmi's bare NullPointerException).
+#        The controls (rule 5): the reference with one line changed, judged against a road's equal row, must differ; and each
+#        family's planted fault (arbace.kernel.llvmdiff's plants: the module's text as a road that got the construct wrong would run
+#        it) run on the evaluator must differ (--no-plants: none). Each road states how many of the reference's lines and bytes it
+#        compared equal, and a road that judged no program fails the run.
+#        The refusals kept (test/core/kernel/llvm-diff-refused/*.ll): each a module lli runs, refused by llvmi's lowering by the name
+#        its first line gives, a construct that was once lowered to something else.
+# --kept holds the default round (all families, seeds 1..20, bundles of 10, every road) to test/core/kernel/llvm-diff-kept.tsv,
+# outcome for outcome (ROAD FAMILY SEED VERDICT, a refusal with its reason, a seed lli or the generator dropped); --record writes it.
+# Writes ${CORE_KERNEL_WORK:-.tmp/core-kernel}/llvm-diff: m/ (the modules), ref/ (lli's runs), rows.tsv (ROAD ID SEED VERDICT DETAIL),
+# dropped.tsv, refused.tsv. Exit 1 when a road differs or a control fails.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+ulimit -c 0
+export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
+flat=$root/.tmp/core-flat/flatrun known=$root/test/core/kernel/llvm-diff-known.tsv
+fams=all from=1 count=20 bundle=10 roads=llvmi,eval,ci,composed plants=1 kept=$root/test/core/kernel/llvm-diff-kept.tsv kmode=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --family) fams=$2; shift 2 ;;
+    --from) from=$2; shift 2 ;;
+    --count) count=$2; shift 2 ;;
+    --bundle) bundle=$2; shift 2 ;;
+    --roads) roads=$2; shift 2 ;;
+    --no-plants) plants=; shift ;;
+    --kept) kmode=check; shift ;;
+    --record) kmode=record; shift ;;
+    *) sed -n '9,10p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  esac
+done
+[[ $from =~ ^[0-9]+$ && $count =~ ^[1-9][0-9]*$ && $bundle =~ ^[1-9][0-9]*$ ]] || { echo "core-kernel llvm-diff: --from, --count and --bundle are numbers" >&2; exit 2; }
+want_road() { case ,$roads, in *,"$1",*) return 0 ;; esac; return 1; }
+t0=$(date +%s)
+say() { echo "core.kernel llvm-diff: $* ($(( $(date +%s) - t0 )) s)"; }
+w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel}/llvm-diff
+case $w in *..*) w= ;; "$root"/.tmp/?*) ;; *) w= ;; esac
+[ -n "$w" ] || { echo "core-kernel llvm-diff: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
+rm -rf "${w:?}"; mkdir -p "$w"/{m,ref,out,log}
+ld_tool() { (cd "$root" && arbace_tool -m arbace.kernel.llvmdiff "$@") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2); }
+
+# the reference: lli at its pin
+lli=$("$root/bin/repr-llvm" llvm which 2> /dev/null | sed -n 's/^llvm: REPR_LLVM_BIN=\([^ ]*\) .*/\1/p')/lli
+[ -x "$lli" ] || { echo "core-kernel llvm-diff: no lli at the pin ($("$root/bin/repr-llvm" llvm which 2>&1 | tail -1))" >&2; exit 2; }
+
+ld_tool round "$w/m" "$fams" "$from" "$count" "$bundle" || { echo "core-kernel llvm-diff: the generator failed" >&2; exit 1; }
+: > "$w/m/split.tsv"; : > "$w/dropped.tsv"
+while IFS=$'\t' read -r id fam seeds; do
+  (cd "$w/ref" && timeout 120 "$lli" "$w/m/$id.ll" < /dev/null > "$id.out" 2> "$id.err"); st=$?
+  if [ $st != 0 ]; then
+    for s in ${seeds//,/ }; do printf '%s\t%s\t%s\tlli: status %s: %s\n' "$id" "$fam" "$s" "$st" "$(head -1 "$w/ref/$id.err" | cut -c1-200)"; done >> "$w/dropped.tsv"
+    continue
+  fi
+  # the generator's own check: each predicted line lli's (compared as text)
+  paste -d' ' "$w/m/$id.want" "$w/ref/$id.out" | awk -v id="$id" -v fam="$fam" '
+    { split($1, k, "."); if ($2 != "?" && ($1 "" != $3 "" || $2 "" != $4 "") && !(k[1] in bad)) { bad[k[1]] = 1; printf "%s\t%s\t%s\tpredicted %s %s, lli %s %s\n", id, fam, k[1], $1, $2, $3, $4 } }' >> "$w/dropped.tsv"
+done < "$w/m/ids.tsv"
+nseeds=$(awk -F'\t' '{ n += split($3, a, ",") } END { print n + 0 }' "$w/m/ids.tsv")
+say "$nseeds seeds in $(wc -l < "$w/m/ids.tsv") modules, $(cat "$w"/ref/*.out | wc -l) lines of lli's, $(wc -l < "$w/dropped.tsv") seeds dropped (the generator's or lli's)"
+sed 's/^/   dropped /' "$w/dropped.tsv"
+
+# seed_ref FAMILY SEED: lli's lines of SEED, from the bundle the seed was made in
+seed_ref() { grep "^$2\." "$w/ref/$(awk -F'\t' -v f="$1" -v s="$2" '$2 == f { n = split($3, a, ","); for (i = 1; i <= n; i++) if (a[i] == s) { print $1; exit } }' "$w/m/ids.tsv").out"; }
+: > "$w/rows.tsv"; : > "$w/refused.tsv"
+
+# judge ROAD ID FAMILY SEEDS STATUS OUT ERR: a row a seed
+judge() {
+  local road=$1 id=$2 fam=$3 seeds=$4 st=$5 out=$6 err=$7 s v det k
+  for s in ${seeds//,/ }; do
+    awk -F'\t' -v f="$fam" -v s="$s" '$2 == f && $3 == s { found = 1 } END { exit !found }' "$w/dropped.tsv" && continue
+    seed_ref "$fam" "$s" > "$w/log/want"; grep "^$s\." "$out" > "$w/log/got"
+    if [ "$st" = 0 ] && cmp -s "$w/log/want" "$w/log/got"; then v=equal det="$(wc -l < "$w/log/want") lines, $(wc -c < "$w/log/want") bytes"
+    else
+      v=differs
+      det=$(diff "$w/log/want" "$w/log/got" | grep -m2 '^[<>]' | tr '\n' ' ' | cut -c1-200)
+      [ "$st" = 0 ] || det="status $st: $(grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$err" | grep -m1 . | cut -c1-160) | $det"
+      k=$(awk -F'\t' -v r="$road" -v f="$fam" -v s="$s" '!/^#/ && $1 == r && $2 == f && $3 == s { print $4; exit }' "$known" 2> /dev/null)
+      if [ -z "$k" ] && [ "$road" = llvmi ] && grep -q 'NullPointerException' "$err"; then k="llvmi-npe (llvmi's bare NullPointerException on an operand, fault-classes-2-1223)"; fi
+      [ -z "$k" ] || { v=known det="$k | $det"; }
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$road" "$id" "$s" "$v" "$det" >> "$w/rows.tsv"
+  done
+}
+refuse() { local s; for s in ${4//,/ }; do printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$s" "$5" >> "$w/refused.tsv"; done; } # ROAD ID FAMILY SEEDS REASON
+# split FAMILY SEEDS OUT: each seed a module of its own, their lines appended to OUT
+split_seeds() { ld_tool seeds "$w/m" "$1" "$2"; awk -F'\t' -v f="$1" -v s=",$2," '$2 == f && index(s, "," $3 ",")' "$w/m/split.tsv" >> "$3"; }
+
+# the direct emission (eval, ci, composed): every module, then the seeds of a refused one a module each
+direct_roads() { # LIST DIR
+  local list=$1 d=$2 only=${3:-} id fam seeds v why note r st a
+  mkdir -p "$d"
+  awk -F'\t' -v m="$w/m" '{ print $1 "\t" m "/" $1 ".ll" }' "$list" > "$d/list.tsv"
+  (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$d" "$d/list.tsv" 2) > "$d/emit.log" 2>&1
+  while IFS=$'\t' read -r id fam seeds; do
+    note=$(awk -F'\t' -v i="$id" '$1 == i { print $4; exit }' "$d/direct.tsv" 2> /dev/null)
+    v=$(awk -F'\t' -v i="$id" '$1 == i { print $2; exit }' "$d/direct.tsv" 2> /dev/null); why=$(awk -F'\t' -v i="$id" '$1 == i { print $3; exit }' "$d/direct.tsv" 2> /dev/null)
+    if [ "$v" = pass ]; then
+      for r in eval ci composed; do
+        want_road $r || continue
+        [ -z "$only" ] || [ "$r" = "$only" ] || continue
+        # the composed path refused by the lowering (the emitter's note): its seeds a module each, then a refusal by name
+        if [ $r = composed ] && [ ! -f "$d/composed/$id.nodes" ] && [[ $note == *'the composed path: '* ]]; then
+          if [[ $id != *.s.* ]]; then split_seeds "$fam" "$seeds" "$w/composed.split"
+          else refuse composed "$id" "$fam" "$seeds" "composed/${note#*the composed path: }"; fi
+          continue
+        fi
+        case $r in eval) a=("$d/nodes/$id.core") ;; ci) a=(--nodes "$d/nodes/$id.nodes") ;; composed) a=(--nodes "$d/composed/$id.nodes") ;; esac
+        if [ ! -f "${a[-1]}" ]; then for s in ${seeds//,/ }; do printf '%s\t%s\t%s\tdiffers\tno program made (%s)\n' "$r" "$id" "$s" "${a[-1]##*/}" >> "$w/rows.tsv"; done; continue; fi
+        (cd "$w/out" && timeout 120 "$flat" "${a[@]}" < /dev/null > "$r.$id.out" 2> "$r.$id.err"); st=$?
+        judge "$r" "$id" "$fam" "$seeds" "$st" "$w/out/$r.$id.out" "$w/out/$r.$id.err"
+      done
+    elif [ "$v" = refused ] && [[ $id != *.s.* ]]; then split_seeds "$fam" "$seeds" "$w/direct.split"
+    else
+      for r in eval ci composed; do want_road $r || continue
+        if [ "$v" = refused ]; then refuse "$r" "$id" "$fam" "$seeds" "$why"
+        else for s in ${seeds//,/ }; do printf '%s\t%s\t%s\tdiffers\tthe emitter: %s %s\n' "$r" "$id" "$s" "${v:-no row}" "$(echo "$why" | cut -c1-160)" >> "$w/rows.tsv"; done; fi
+      done
+    fi
+  done < "$list"
+}
+if want_road eval || want_road ci || want_road composed; then
+  "$root/bin/lib/core/flat-build" --ensure > "$w/log/flat-build" 2>&1 || { cat "$w/log/flat-build" >&2; exit 1; }
+  : > "$w/direct.split"; : > "$w/composed.split"
+  direct_roads "$w/m/ids.tsv" "$w/d1"
+  sort -u -o "$w/direct.split" "$w/direct.split"; [ ! -s "$w/direct.split" ] || direct_roads "$w/direct.split" "$w/d2"
+  sort -u -o "$w/composed.split" "$w/composed.split"
+  [ ! -s "$w/composed.split" ] || ! want_road composed || direct_roads "$w/composed.split" "$w/d3" composed
+  say "the direct emission: $(awk -F'\t' '$2 == "pass"' "$w/d1/direct.tsv" | wc -l) of $(wc -l < "$w/m/ids.tsv") modules whole, $(wc -l < "$w/direct.split") seeds a module each"
+fi
+# llvmi: every module, then the seeds of a refused one a module each
+llvmi_road() { # LIST
+  local id fam seeds st
+  while IFS=$'\t' read -r id fam seeds; do
+    (cd "$w/out" && timeout 600 "$root/bin/llvmi" run "$w/m/$id.ll" < /dev/null > "llvmi.$id.out" 2> "llvmi.$id.err"); st=$?
+    if [ $st != 0 ] && grep -q 'refused (' "$w/out/llvmi.$id.err"; then
+      if [[ $id != *.s.* ]]; then split_seeds "$fam" "$seeds" "$w/llvmi.split"
+      else refuse llvmi "$id" "$fam" "$seeds" "$(grep -m1 'refused (' "$w/out/llvmi.$id.err" | sed 's/^.*\(refused (\)/\1/' | cut -c1-160)"; fi
+    else judge llvmi "$id" "$fam" "$seeds" "$st" "$w/out/llvmi.$id.out" "$w/out/llvmi.$id.err"; fi
+  done < "$1"
+}
+if want_road llvmi; then
+  : > "$w/llvmi.split"
+  llvmi_road "$w/m/ids.tsv"
+  [ ! -s "$w/llvmi.split" ] || { sort -u "$w/llvmi.split" > "$w/llvmi.split.u"; llvmi_road "$w/llvmi.split.u"; }
+  say "llvmi: $(wc -l < "$w/llvmi.split") seeds a module each"
+fi
+
+# the verdicts, a road at a time: equal, known, differs, refused; the reference's lines and bytes compared equal (rule 5)
+rc=0
+for r in ${roads//,/ }; do
+  awk -F'\t' -v r="$r" '$1 == r { n[$4]++ } $1 == r && $4 == "equal" { split($5, a, " "); l += a[1]; b += a[3] }
+    END { printf "core.kernel llvm-diff: %s: %d equal, %d known, %d differ, %d lines of the reference compared equal (%d bytes)", r, n["equal"], n["known"], n["differs"], l, b }' "$w/rows.tsv"
+  echo ", $(awk -F'\t' -v r="$r" '$1 == r' "$w/refused.tsv" | wc -l) refused"
+  awk -F'\t' -v r="$r" '$1 == r { n[$4]++ } END { for (k in n) printf "   refused %s: %d\n", k, n[k] }' "$w/refused.tsv" | sort
+  awk -F'\t' -v r="$r" '$1 == r && $4 != "equal" { print "   " ($4 == "known" ? "known  " : "DIFFERS") " " $1 " " $2 " seed " $3 ": " $5 }' "$w/rows.tsv"
+  awk -F'\t' -v r="$r" '$1 == r && $4 == "differs" { d = 1 } END { exit !d }' "$w/rows.tsv" && rc=1
+  [ "$(awk -F'\t' -v r="$r" '$1 == r && ($4 == "equal" || $4 == "known")' "$w/rows.tsv" | wc -l)" -gt 0 ] || { echo "   FAIL $r: no program judged"; rc=1; }
+done
+
+# the controls: the reference with a line changed, against an equal row's run; each family's plant on the evaluator
+c=$(awk -F'\t' '$4 == "equal" { print; exit }' "$w/rows.tsv")
+if [ -n "$c" ]; then
+  IFS=$'\t' read -r cr cid cs _ <<< "$c"
+  cf=$(awk -F'\t' -v i="$cid" '$1 == i { print $2; exit }' "$w/m/ids.tsv" "$w/m/split.tsv")
+  seed_ref "$cf" "$cs" | sed '1s/ \([0-9a-f]*\)$/ 1\1/' > "$w/log/want.c"
+  grep "^$cs\." "$w/out/$cr.$cid.out" > "$w/log/got.c"
+  if cmp -s "$w/log/want.c" "$w/log/got.c"; then echo "   FAIL control: the reference with a line changed ($cr $cid seed $cs) judged equal"; rc=1
+  else echo "   ok   control: the reference with a line changed ($cr $cid seed $cs): differs"; fi
+else echo "   FAIL control: no equal row to hold the reference's control to"; rc=1; fi
+if [ -n "$plants" ] && want_road eval; then
+  mkdir -p "$w/p"; : > "$w/p/ids.tsv"; : > "$w/p/fams"
+  while IFS=$'\t' read -r id fam seeds; do
+    grep -qx "$fam" "$w/p/fams" && continue
+    awk -F'\t' -v i="$id" '$1 == i && $2 == "pass"' "$w/d1/direct.tsv" | grep -q . || continue
+    echo "$fam" >> "$w/p/fams"
+    ld_tool plant "$fam" "$w/m/$id.ll" "$w/m/plant.$id.ll" > "$w/p/$id.log" 2>&1 || { echo "   FAIL plant $fam: $(tail -1 "$w/p/$id.log")"; rc=1; continue; }
+    printf 'plant.%s\t%s\t%s\n' "$id" "$fam" "$seeds" >> "$w/p/ids.tsv"
+  done < "$w/m/ids.tsv"
+  awk -F'\t' -v m="$w/m" '{ print $1 "\t" m "/" $1 ".ll" }' "$w/p/ids.tsv" > "$w/p/list.tsv"
+  (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$w/p" "$w/p/list.tsv" 2) > "$w/p/emit.log" 2>&1
+  while IFS=$'\t' read -r id fam seeds; do
+    o=${id#plant.}
+    if [ ! -f "$w/p/nodes/$id.core" ]; then echo "   FAIL plant $fam ($o): not emitted: $(awk -F'\t' -v i="$id" '$1 == i { print $2 " " $3 }' "$w/p/direct.tsv" | cut -c1-160)"; rc=1; continue; fi
+    (cd "$w/out" && timeout 120 "$flat" "$w/p/nodes/$id.core" < /dev/null > "plant.$o.out" 2> "plant.$o.err"); st=$?
+    if [ $st = 0 ] && cmp -s "$w/out/plant.$o.out" "$w/ref/$o.out"; then echo "   FAIL plant $fam ($o): the evaluator's run of the planted module is lli's"; rc=1
+    else echo "   ok   plant $fam ($o): status $st, $(diff "$w/ref/$o.out" "$w/out/plant.$o.out" | grep -c '^>') lines not lli's"; fi
+  done < "$w/p/ids.tsv"
+  for f in $(cut -f2 "$w/m/ids.tsv" | sort -u); do grep -qx "$f" "$w/p/fams" || echo "   plant $f: no module of it emitted whole, not planted"; done
+fi
+# the refusals kept (test/core/kernel/llvm-diff-refused/*.ll): each a module lli runs (status 0), which llvmi's lowering refuses by the
+# name its first line gives (`; llvmi: refused (CLASS): lower: TEXT`), where it once did something else
+if want_road llvmi; then
+  for f in "$root"/test/core/kernel/llvm-diff-refused/*.ll; do
+    [ -f "$f" ] || continue
+    n=${f##*/} want=$(sed -n '1s/^; llvmi: //p' "$f")
+    (cd "$w/out" && timeout 60 "$lli" "$f" < /dev/null > "refused.$n.lli" 2>&1); st=$?
+    got=$(cd "$root" && "$root/bin/llvmi" lower "$f" -o "$w/out/refused.$n.c" 2>&1 | grep -m1 'refused (' | sed 's/^.*\(refused (\)/\1/')
+    if [ $st != 0 ]; then echo "   FAIL refusal $n: lli's status $st, no module of the reference"; rc=1
+    elif [ -n "$want" ] && [ "$got" = "$want" ]; then echo "   ok   refusal $n: $got"
+    else echo "   FAIL refusal $n: ${got:-not refused}, not $want"; rc=1; fi
+  done
+fi
+# the kept outcomes (--kept, --record): ROAD FAMILY SEED VERDICT, a refusal its reason, the default round's (all roads, seeds 1..20,
+# bundles of 10); --kept holds a round to it outcome for outcome, so a seed that changes its verdict, a refusal's reason included, fails
+outcomes() {
+  { awk -F'\t' '{ print $1 "\t" $2 "\t" $3 "\t" $4 }' "$w/rows.tsv" | sed 's/\.s\.[0-9]*\t/\t/; s/\.[0-9]*_[0-9]*\t/\t/'
+    awk -F'\t' '{ print $1 "\t" $2 "\t" $3 "\trefused: " $4 }' "$w/refused.tsv" | sed 's/\.s\.[0-9]*\t/\t/; s/\.[0-9]*_[0-9]*\t/\t/'
+    awk -F'\t' '{ print "lli\t" $2 "\t" $3 "\tdropped: " $4 }' "$w/dropped.tsv"; } | sort -t$'\t' -k1,1 -k2,2 -k3,3n
+}
+if [ -n "$kmode" ]; then
+  if [ "$fams/$from/$count/$bundle/$roads" != "all/1/20/10/llvmi,eval,ci,composed" ]; then echo "   FAIL --$kmode: the kept outcomes are the default round's"; rc=1
+  elif [ $kmode = record ]; then
+    { echo "# llvm-diff's kept outcomes (bin/lib/core/llvm-diff --record; doc/core/SPEC.md §56): ROAD FAMILY SEED VERDICT, the default round"; outcomes; } > "$kept"
+    echo "   recorded $(grep -vc '^#' "$kept") outcomes in ${kept#$root/}"
+  elif diff <(grep -v '^#' "$kept") <(outcomes) > "$w/kept.diff"; then echo "   ok   kept: $(grep -vc '^#' "$kept") outcomes as ${kept#$root/}"
+  else echo "   FAIL kept: $(grep -c '^[<>]' "$w/kept.diff") outcome lines not ${kept#$root/}'s"; sed 's/^/     /' "$w/kept.diff" | head -20; rc=1; fi
+fi
+say "$([ $rc = 0 ] && echo 'no road differs' || echo 'a road differs, or a control failed')"
+exit $rc
