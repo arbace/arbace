@@ -295,12 +295,12 @@ floats:	cvtsi2sdq	%rsi, %xmm0
 	movdqu	%xmm13, 40(%rdi)
 	retq
 
-# zeros and ones counted, of 0 too: a bsf or bsr of 0 leaves its register
+# zeros and ones counted, of 0 too: a bsf or bsr of 0 leaves its register, as AMD's manual says (Intel's: undefined)
 counts:	bsfq	(%rdi), %rax
 	bsrl	%ecx, %ebx
 	xorl	%edx, %edx
 	bsfq	%rdx, %r8
-	bsrl	%edx, %r11d
+	bsrq	%rdx, %r11
 	tzcntw	%dx, %r9w
 	lzcntl	%esi, %r12d
 	lzcntw	%cx, %r13w

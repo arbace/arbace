@@ -43,7 +43,8 @@
   module's taken not to throw), :start-lost (an exception of the start function not tested),
   :any-page (an imported memory's page's size not compared), :no-super (a type's supertypes not looked at), :no-place (the types
   of one recursion group alike), :cast-any (a cast that never fails), :wrap-64 (a 64-bit address's bound computed as a sum), :low-32 (a
-  64-bit address cut to 32 bits), :keep-reads (a value read from a global or the memory kept over a call)."
+  64-bit address cut to 32 bits), :keep-reads (a value read from a global or the memory kept over a call), :no-align (an atomic
+  access's alignment check left out), :cas-always (cmpxchg storing whatever the value found)."
   nil)
 
 ;; the shared half with LLVM IR's emission: the fragment's holes, the frame, the integer operators and comparisons
@@ -64,7 +65,7 @@
 (def traps
   "The traps by code, the layer's wf$messages' order."
   {:unreachable 1 :div-zero 2 :overflow 3 :conversion 4 :memory 5 :table 6 :undefined 7 :uninitialized 8 :signature 9 :exhausted 10
-   :null-function 11 :null-reference 12 :null-exception 13 :limit 14 :cast 15 :uncaught 16})
+   :null-function 11 :null-reference 12 :null-exception 13 :limit 14 :cast 15 :uncaught 16 :unaligned 17 :not-shared 18})
 
 (def max-pages 16384)     ; of 64 KiB, 1 GiB whatever a page is: wai's maxPages, maxTableSize and MaxDepth (go/arbace/wai)
 (def max-table 10000000)
@@ -473,6 +474,37 @@
     (eff! (list 'x (cond (= :f (:c v)) (list 'ef (list 'fst (if (= ty 'f32) "f32" "f64") p (:n v)))
                          :else (list 'ei (list 'st (str "u" (* 8 n)) p (:n v)))))
           a v)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; atomics (threads, CR11-W43): c-atomics' operations, each sequentially consistent, as wai runs them with one thread
+
+(defn- atomic-op!
+  "An atomic access: its effective address a multiple of its size, else the trap \"unaligned atomic\", before its bounds (wai's
+  order); then flat.atomic-load, -store, -rmw or -cas. fence is flat.fence. One thread runs: notify wakes none (0), and wait gives 1
+  when the value is not the one expected, 2 (timed out) when it is; wait on a memory that is not shared traps first."
+  [at es out]
+  (let [op (:op at) ty (or (:ty at) 'i32) mi (or (:memory at) 0)
+        n (long (or (:size at) (if (= 'i64 ty) 8 4))) ut (str "u" (* 8 n)) vt (keyword (name ty))
+        give (fn [x] (let [sl (tmp! :i)] (stmt! (set-stmt sl x)) (give! out (slot-entry vt sl))))]
+    (spill! :mem)
+    (if (= op :fence)
+      (stmt! (list 'x (list 'fence "seq_cst")))
+      (let [[a & vs] es a (settle! a) vs (mapv (comp settle! bits-entry) vs) o (long (or (:offset at) 0))]
+        (when (and (= op :wait) (not (nth (:mshared *m*) mi))) (trap-when! '(i 1) :not-shared))
+        (when-not (= *mutant* :no-align)
+          (trap-when! (list 'cmp "ne" "u64" (band (off (:n a) o) (dec n)) '(i 0)) :unaligned))
+        (let [[p a] (place! at a n) [v w] (map :n vs) mask (if (= n 8) -1 (dec (bit-shift-left 1 (* 8 n))))]
+          (case op
+            :load (give (list 'ald ut p "seq_cst"))
+            :store (stmt! (list 'x (list 'ei (list 'ast ut p v "seq_cst"))))
+            :rmw (give (if (= :cmpxchg (:rmw at))
+                         (if (= *mutant* :cas-always)
+                           (list 'armw "xchg" ut p w "seq_cst")
+                           (list 'acas ut p (if (< n 8) (band v mask) v) w 0 "seq_cst" "seq_cst"))
+                         (list 'armw (name (:rmw at)) ut p v "seq_cst")))
+            :notify (give '(i 0))
+            :wait (give (list 'if (list 'cmp "ne" "u64" (list 'ald ut p "seq_cst") (band v mask)) '(i 1) '(i 2))))
+          (free! a) (run! free! vs))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; v128 (CR11-W38): the flat dialect's vector form as LLVM's and MLIR's lowerings have it (800-vec-1, §35), the lanes in frame
@@ -1086,7 +1118,7 @@
                                                  :else (apply ecall "wf$tab_copy" t (obj (nth (:tables *m*) (:src at))) (map :n es)))
                                       es)))))
       num.vector (give! out (vec-op at (args)))
-      conc.atomic (no :atomics "an atomic operation")
+      conc.atomic (atomic-op! at (args) out)
       obj.cast (do (when (:desc at) (no :gc nm))
                    (let [[a] (args) a (settle! a)]
                      (if (:non-null at) (trap-when! (list 'lnot (:n a)) :null-reference)
@@ -1105,7 +1137,7 @@
   [os]
   (into (sorted-map)
         (for [i (distinct (for [x os :let [nm (k/op-name x) at (:attrs (k/op-opts x))]
-                                :when (or (#{'flat.load 'flat.store} nm) (and (= nm 'core.fn-ref) (#{"memory.size" "memory.grow"} (second (:prim at)))))]
+                                :when (or (#{'flat.load 'flat.store} nm) (and (= nm 'conc.atomic) (not= :fence (:op at))) (and (= nm 'core.fn-ref) (#{"memory.size" "memory.grow"} (second (:prim at)))))]
                             (or (:memory at) 0)))]
           [i [(new-slot! :i) (new-slot! :i)]])))
 
@@ -1254,7 +1286,7 @@
   "The layer's spectest (rt.c.ae), as a module's exports."
   (into {"global_i32" {:kind 'global :sym "wf$spectest$global_i32" :t :i32} "global_i64" {:kind 'global :sym "wf$spectest$global_i64" :t :i64}
          "global_f32" {:kind 'global :sym "wf$spectest$global_f32" :t :f32} "global_f64" {:kind 'global :sym "wf$spectest$global_f64" :t :f64}
-         "memory" {:kind 'memory :sym "wf$spectest$memory"} "table" {:kind 'table :sym "wf$spectest$table" :code {:null true :heap 'func}}
+         "memory" {:kind 'memory :sym "wf$spectest$memory"} "shared_memory" {:kind 'memory :sym "wf$spectest$shared_memory" :shared true} "table" {:kind 'table :sym "wf$spectest$table" :code {:null true :heap 'func}}
          "table64" {:kind 'table :sym "wf$spectest$table64" :i64 true :code {:null true :heap 'func}}}
         (for [[n ps] {"print" [] "print_i32" '[i32] "print_i64" '[i64] "print_f32" '[f32] "print_f64" '[f64] "print_i32_f32" '[i32 f32] "print_f64_f64" '[f64 f64]}]
           [n (let [sig (conj (mapv '{i32 1 i64 2 f32 3 f64 4} ps) 0)] {:kind 'func :sym (str "wf$spectest$" n) :type [ps []] :sig sig :sigs #{sig}})])))
@@ -1264,10 +1296,7 @@
   [items]
   (doseq [it items]
     (case (when (seq? it) (first it))
-      wasm/memory (let [d (nth it 2)] (cond (:shared d) (no :atomics "a shared memory")
-))
       wasm/table (val-type (:type (nth it 2)))
-      wasm/import (let [[_ _ _ [kd _ d]] it] (when (and (#{'memory 'table} kd) (:shared d)) (no :atomics "a shared memory")))
       nil)))
 
 (defn- callees
@@ -1324,7 +1353,7 @@
 
 (defn- same-type?
   "Whether an import's declared type takes the export's: a function's of the type or a subtype, a table's elements, a global's type
-  (one that is not mutable a subtype's), each side's identities made with its own module's numbers, a memory's page (limits and mutability are the link's own check,
+  (one that is not mutable a subtype's), each side's identities made with its own module's numbers, a memory's page and whether it is shared (limits and mutability are the link's own check,
   assert_unlinkable's, not made here)."
   [c kind d x]
   (let [ref= (fn [t] (= (:code x) (ref-code t)))]
@@ -1335,7 +1364,7 @@
       tag (= (sig-of (:type d)) (:sig x))
       global (and (= (val-type (:type d)) (:t x))
                   (or (= *mutant* :any-ref) (not= :ref (:t x)) (if (:mut d) (ref= (:type d)) (sub-ref? (:code x) (:type d)))))
-      memory (and (= (boolean (:i64 d)) (boolean (:i64 x))) (or (= *mutant* :any-page) (= (long (or (:page d) 16)) (long (or (:page x) 16)))))
+      memory (and (= (boolean (:i64 d)) (boolean (:i64 x))) (= (boolean (:shared d)) (boolean (:shared x))) (or (= *mutant* :any-page) (= (long (or (:page d) 16)) (long (or (:page x) 16)))))
       table (and (= (boolean (:i64 d)) (boolean (:i64 x))) (or (= *mutant* :any-ref) (ref= (:type d))))
       true)))
 
@@ -1346,7 +1375,9 @@
         ats #(:attrs (k/op-opts %))
         imps (for [o (by "unit.import") :let [{:keys [module name kind desc]} (ats o)]]
                (let [x (imports module name)]
-                 (when-not (and x (= kind (:kind x))) (no :import "the import " (pr-str module) " " (pr-str name)))
+                 (when-not (and x (= kind (:kind x)))
+                   (no :import "the import " (pr-str module) " " (pr-str name)
+                       (cond (nil? x) ", which no module gives" (:refused x) (str ", whose module is refused (" (subs (str (:refused x)) 1) ")") :else "")))
                  (when-not (same-type? c kind desc x) (throw (ex-info (str "the import " (pr-str module) " " (pr-str name) " of another type") {:wasmflat/class :import :wasmflat/mismatch true})))
                  ;; what a call passes and gets is this module's word for it
                  [kind (if (#{'func 'tag} kind) (assoc x :type (mapv vec (v-func-type c (:type desc)))) x)]))
@@ -1374,15 +1405,16 @@
         tags (into (imp 'tag) (for [it items :when (and (seq? it) (= 'wasm/tag (first it)))] {:sym (str prefix "tag" (nth it 1)) :type (ftype (:type (nth it 2))) :sig (sig-of (:type (nth it 2))) :own true}))
         page (fn [xs] (mapv (fn [x] (long (or (if (:o x) (:page (:decl (ats (:o x)))) (:page x)) 16))) xs))
         wide (fn [xs] (mapv (fn [x] (boolean (if (:o x) (:i64 (:decl (ats (:o x)))) (:i64 x)))) xs))
+        mshared (fn [xs] (mapv (fn [x] (boolean (if (:o x) (:shared (:decl (ats (:o x)))) (:shared x)))) xs))
         ms (syms 'memory "flat.memory" "m") ts (syms 'table "obj.array-new" "t")
-        m {:c c :prefix prefix :funcs funcs :mems (mapv :sym ms) :tables (mapv :sym ts) :mem64 (wide ms) :tab64 (wide ts) :page (page ms) :tags tags :throwers throwers
+        m {:c c :prefix prefix :funcs funcs :mems (mapv :sym ms) :tables (mapv :sym ts) :mem64 (wide ms) :mshared (mshared ms) :tab64 (wide ts) :page (page ms) :tags tags :throwers throwers
            :tcodes (mapv (fn [x] (if (:o x) (ref-code (:type (:decl (ats (:o x))))) (:code x))) ts)
            :globals (mapv (fn [x] (if (:o x) (let [t (:type (:decl (ats (:o x))))] {:sym (:sym x) :t (val-type t) :code (ref-code t)}) x)) (syms 'global "place.cell" "g"))
            :growers (or growers #{}) :shared-growth (boolean may-grow) :cyclic cyc :records (atom (sorted-set))}
         exports (into (array-map)
                       (for [o (by "unit.export") :let [{:keys [name kind index]} (ats o)]]
                         [name (merge {:kind kind}
-                                     (case kind func (select-keys (funcs index) [:sym :type :sig :sigs :supers :tail]) memory {:sym ((:mems m) index) :i64 ((:mem64 m) index) :page ((:page m) index)}
+                                     (case kind func (select-keys (funcs index) [:sym :type :sig :sigs :supers :tail]) memory {:sym ((:mems m) index) :i64 ((:mem64 m) index) :page ((:page m) index) :shared ((:mshared m) index)}
                                        table {:sym ((:tables m) index) :i64 ((:tab64 m) index) :code ((:tcodes m) index)} global (select-keys ((:globals m) index) [:sym :t :code]) tag (select-keys (tags index) [:sym :type :sig])))]))]
     (binding [*m* m emit/*fr* (new-frag)]
       (let [fcand (fn [sym it] {:k sym :weak false :item it})
