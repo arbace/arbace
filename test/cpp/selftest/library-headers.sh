@@ -107,7 +107,7 @@ gen() { # the generator's part: LIST's D/gen.refused, for the hole when the sour
 ( export ARBACE_C_SYSROOT=$b work=$t/route CPPI_GEN_JOBS=1 CPPI_ROUTE=auto; mkdir -p "$work/files"
   arbace_tool() { gen "${@: -1}"; }
   ir1() { rm -rf "$work/files/$1"; mkdir -p "$work/files/$1"; echo "clang's" > "$work/files/$1/x.ll"; echo 0 > "$work/files/$1/ir.status"; }; export -f ir1
-  . "$root/bin/lib/cppi/route.bash"
+  . "$root/bin/lib/cppi/lists.bash"; . "$root/bin/lib/cppi/route.bash"
   printf 'hole\tc++23\t\t/s/hole.cpp\ngap\tc++23\t\t/s/gap.cpp\n' > "$work/todo"; cppi_ir_route "$work/todo" 1 ) > "$t/route.log" 2>&1
 f=$t/route/files; [ "$(cat "$f/hole/ir.status" "$f/hole/route")" = "98
 ours" ] && [ ! -f "$f/hole/x.ll" ] && c_lib_refused "$f/hole/ir.log" && ok "auto: a program refused for the hole fails by its name" || bad "auto, the hole: $(cat "$f/hole/route") $(tail -2 "$t/route.log")"
