@@ -915,6 +915,15 @@
 
 (def ^:dynamic *files* nil)   ; atom: another file's path -> its source index
 
+(def ^:private src-lines-memo (atom nil))
+(defn source-lines
+  "rust-diff-1223: the lines the crate's spans count, the root file's and the macro expansions' laid after them; nil where none are bound"
+  []
+  (when-let [{:keys [^ints cps n]} *src*]
+    (let [[k v] @src-lines-memo]
+      (if (identical? k cps) v
+          (let [ls (vec (str/split-lines (String. cps 0 (int n))))] (reset! src-lines-memo [cps ls]) ls)))))
+
 (defn- snippet
   "The text of a span (the source map's span_to_snippet): the root file's [l1 c1 l2 c2], another file's
   (span FILE l1 c1 l2 c2 CTXT)"
@@ -938,6 +947,7 @@
 ;; rustc's const evaluation gives them; gated on the backtrace crates by 572 (core-check's binding), ungated by queue 581
 ;; (572-1 (a))
 (def ^:dynamic *int-bitops* true)
+(def ^:dynamic *fault* "A fault planted for a control (RF_FAULTS): rf-len-default, a length's <T as Tr>::N the trait's default" nil)
 (def ^:dynamic *any-self* false)   ; rust-diff-1223: a control's fault (RF_FAULTS, rf-self-const): `Self::N` any inherent impl's constant N
 
 ;; queue 600c (C6, core): a byte string literal's length, through a path to the crate's constant (fmt::num's DIG_TAB), or nil
@@ -1006,6 +1016,51 @@
 
 (defn- self-head "A type's constructor: an ADT's definition, a primitive itself" [t]
   (if (and (vector? t) (= :adt (first t))) (vec (take 2 t)) t))
+
+(declare eval-int* impl-header trait-def-of explicit-clauses)
+
+(def ^:dynamic *const-trait* "The trait whose default constant is being evaluated for *self-ty*: Self::N in it is the trait's" nil)
+
+(defn- concrete-ty? [t] (not-any? #(and (vector? %) (#{:param :infer :err :unknown :proj :opaque} (first %))) (tree-seq coll? seq t)))
+
+(def ^:dynamic *const-args* "The arguments of the generic impl whose constant is being evaluated (its parameters' by index), else nil" nil)
+
+(defn- match-header
+  "An impl's header type PAT against the concrete type TY: M, {INDEX ARG}, with PAT's parameters bound, or nil"
+  [pat ty m]
+  (cond (nil? m) nil
+        (region? pat) m
+        (and (vector? pat) (#{:param :cparam} (first pat)))
+        (let [i (long (second pat))] (cond (not (contains? m i)) (assoc m i ty) (= ty (get m i)) m :else nil))
+        (and (vector? pat) (vector? ty) (= (count pat) (count ty))) (reduce (fn [m [a b]] (match-header a b m)) m (map vector pat ty))
+        (= pat ty) m
+        :else nil))
+
+(defn- assoc-const-int
+  "rust-diff-1223: `<TY as TR>::NM` as a length or a const argument, TR a trait of the crate's and TY a concrete type: the constant of the
+  one impl of TR whose header is TY's, at its arguments, else TR's default with Self TY; nil for anything else (no such impl, or two,
+  their where clauses to tell them), left unevaluated"
+  [ty tr nm]
+  (when (and (number? tr) ty (concrete-ty? ty) (< (long *const-depth*) 16))
+    (let [named (fn [parent] (first (filter #(and (= parent (:parent %)) (= [:value nm] (:data %)) (str/starts-with? (str (:kind %)) "AssocConst")) @*defs*)))
+          impls (for [d @*defs* :when (and (str/starts-with? (str (:kind d)) "Impl") (:of-trait (:node d)))
+                      :let [[st tref] (try (impl-header (:id d)) (catch Throwable _ nil))] :when (= tr (first tref))]
+                  [(:id d) st])
+          own (for [[id st] impls :let [m (match-header st ty {})] :when m] [id m])
+          value (fn [d trait args] (binding [*const-args* args *const-depth* (inc (long *const-depth*)) *scope* (scope-of (:id d)) *self-ty* ty *module* (module-of (:id d)) *body* nil
+                                        *const-trait* trait]
+                                (some-> (:expr (:node d)) eval-int*)))]
+      (when (= 1 (count own))
+        (if-let [d (when-not (= *fault* "rf-len-default") (named (first (first own))))]
+          (let [m (second (first own))] (value d nil (with-meta (mapv #(get m % [:re-erased]) (range (inc (long (reduce max -1 (keys m)))))) {:impl (first (first own))})))
+          (when-let [d (named tr)] (value d tr nil)))))))
+
+(defn- assoc-const-any
+  "The value of TY's constant NM by the one trait of the crate's that has it and is TY's"
+  [ty nm]
+  (let [vs (keep #(assoc-const-int ty % nm)
+                 (for [d @*defs* :when (and (= [:value nm] (:data d)) (str/starts-with? (str (:kind d)) "AssocConst") (= "Trait" (:kind (def-of (:parent d)))))] (:parent d)))]
+    (when (= 1 (count vs)) (first vs))))
 
 (defn- eval-int*
   "RF12: an integer constant expression of literals (`32 - 1` from a macro's `$n - 1`), as const evaluation gives it; nil
@@ -1092,7 +1147,34 @@
                 :else nil))
     ;; round 52: a path to a constant of the crate, its own expression's value (btree's `[MaybeUninit<K>; CAPACITY]`,
     ;; `CAPACITY = 2 * B - 1`, `B = 6`: rustc's type_of writes the length evaluated, 11)
+    ;; rust-diff-1223: `<T as Tr>::N`, `<T>::N`, evaluated for a concrete T (was left the text)
+    :qpath (let [ty (try (cond-> (lower-ty (:qself x)) *const-args* (subst *const-args*)) (catch Throwable _ nil)) path (:path x) segs (:segs path) nm (str (:ident (peek segs)))]
+             (cond (or (nil? ty) (not (concrete-ty? ty))) nil
+                   (> (count segs) 1)
+                   (let [uid (:uid (:base (:scope path)))
+                         tr (or (when uid (:id (first (filter #(and (= "Trait" (:kind %)) (= uid (:uid (:node %)))) @*defs*))))
+                                (try (trait-def-of (assoc path :segs (vec (butlast segs)) :res nil :span nil)) (catch Throwable _ nil)))]
+                     (assoc-const-int ty tr nm))
+                   :else (binding [*self-ty* ty *const-trait* nil]
+                           (or (when (#{:int :uint} (first ty)) (eval-int* {:kind :path :path {:segs [{:ident (str (second ty))} (peek segs)]}}))
+                               (eval-int* {:kind :path :path {:segs [{:ident "Self"} (peek segs)]}})))))
     :path (or
+           ;; (rust-diff-1223: Self::N within a trait's default, the trait's for that Self)
+           (when (and *const-trait* *self-ty*)
+             (let [segs (:segs (:path x))] (when (and (= 2 (count segs)) (= "Self" (str (:ident (first segs))))) (assoc-const-int *self-ty* *const-trait* (str (:ident (second segs)))))))
+           ;; (rust-diff-1223: within a generic impl's constant, its parameter's constant `T::N` and its const parameter `K`)
+           (when *const-args*
+             (let [segs (:segs (:path x)) p (when (<= 1 (count segs) 2) (scope-param (str (:ident (first segs)))))]
+               (when (and p (:index p))
+                 (let [a (get *const-args* (long (:index p)))]
+                   (if (= 2 (count segs))
+                     ;; (by the trait its bound names, `T: Tr`, else the one trait that has it)
+                     (let [nm (str (:ident (second segs)))
+                           trs (when-let [im (:impl (meta *const-args*))]
+                                 (for [[k [tr [st]]] (try (explicit-clauses im) (catch Throwable _ nil)) :when (and (= :trait k) (= :param (first st)) (= (:index p) (second st)))] tr))
+                           vs (distinct (keep #(when (and a (concrete-ty? a)) (assoc-const-int a % nm)) trs))]
+                       (cond (= 1 (count vs)) (first vs) (and (empty? vs) a (concrete-ty? a)) (assoc-const-any a nm)))
+                     (when (and (= :cval (first a)) (re-matches #"-?[0-9]+" (str (second a)))) (bigint (second a))))))))
            ;; C4: an integer type's MAX and MIN (`i64::MAX`), as num's int_macros and uint_macros define them
            (let [segs (:segs (:path x))]
              (when (and (= 2 (count segs)) (#{"MAX" "MIN"} (str (:ident (second segs))))
@@ -1118,6 +1200,9 @@
                     ;; (and the constant a trait's impl for the type gives it, where no inherent one has the name)
                     cands (or (seq (cands-of false)) (when (and self? *self-ty*) (cands-of true)))]
                 (or (when (and (seq cands) (every? some? cands) (apply = cands)) (first cands))
+                    ;; (rust-diff-1223: a trait's default, its impl for the type giving no constant of the name: one such trait)
+                    (when (and self? *self-ty* (empty? cands))
+                      (assoc-const-any *self-ty* nm))
                     ;; queue 600c: another module file's (the interface's native constant at `{impl#N}::NAME`, core_check's
                     ;; native-iface: char/methods.rs' MAX_LEN_UTF8 in str/pattern.rs' `[0; char::MAX_LEN_UTF8]`)
                     (when (and (empty? cands) (not= "Self" (str (:ident (first segs)))))
@@ -1221,7 +1306,7 @@
     ;; the const fn's value, `<[T; N]>::len` being N
     (and (map? x) (= :method (:kind x)) (= "len" (str (:ident (:seg x)))) (empty? (:args x)) (array-literal-len (:receiver x)))
     [:cval (str (array-literal-len (:receiver x)))]
-    (and (map? x) (#{:binary :unary} (:kind x)) (eval-int* x)) [:cval (str (eval-int* x))]
+    (and (map? x) (#{:binary :unary :qpath} (:kind x)) (eval-int* x)) [:cval (str (eval-int* x))]
     ;; C4 (2026-11-22): a call const evaluation gives (num's `[u8; size_of::<Self>()]` in an inherent impl of a primitive: the helper's
     ;; `(array (prim "u8") "1")` for i8's from_be_bytes; eval-int-expr's size_of)
     (and (map? x) (= :call (:kind x)) (eval-int-expr x)) [:cval (str (eval-int-expr x))]
@@ -1317,6 +1402,13 @@
         args)))))
 
 (defn- adt-args [def ga] (lower-generic-args def ga nil))
+
+(defn default-arg
+  "rust-diff-1223: a generic parameter P's default (of DEF's: generics-of's or another crate's), at DEF's arguments ARGS; else nil"
+  [def p args]
+  (cond (:ext-default p) (subst (sty->ty (:ext-default p)) args)
+        (:default p) (subst (binding [*scope* [(generics-of def)]] (if (= :const (:kind p)) (lower-const-arg (:default p)) (lower-ty (:default p)))) args)
+        :else nil))
 
 (def ^:dynamic *free-aliases*
   "queue 417: a type alias of an impl Trait (type_alias_impl_trait: backtrace.rs' `type LazyResolve = impl FnOnce() ->

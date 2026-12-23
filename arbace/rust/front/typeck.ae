@@ -2430,7 +2430,8 @@
   "rust-diff-1223: a fault planted in the type checker for a control (RF_FAULTS, build-run's rf-fault), else nil: rf-written-args, a path's
   written arguments left out where a constant is among them or the segment is an enum's or a library struct's; rf-array-order (the passes'),
   the elements a move left in an array dropped first to last; rf-one-span, one macro's calls at one span; rf-alias-args, an alias's written
-  arguments left out; collect/*any-self*, rf-self-const" nil)
+  arguments left out; rf-no-defaults, a parameter not written left open; collect/*any-self*, rf-self-const; expand/*fault*, rf-virtual-line,
+  line!() the virtual file's" nil)
 
 (defn- written-arg
   "A path's written generic argument A as its type or constant; a type path that names a constant is a const argument (the parser's
@@ -2439,6 +2440,26 @@
   (cond (const-path-ty? (:ty a)) (c/lower-const-arg {:kind :path :path (:path (:ty a))})
         (:ty a) (body-ty (:ty a))
         :else (c/lower-const-arg (:const a))))
+
+(declare std-variant enum? variants-any variant-name)
+(defn- unify-adt-args!
+  "A type's written arguments WRITTEN with its own arguments ARGS (regions among them): paired from the first parameter on, and a
+  parameter not written its default (lower_generic_args with infer_args false: rust-diff-1223, the review's H2: `ControlFlow::<u8>::
+  Break(200)`'s u8 had gone to C, the last; a struct's `S::<u8> { .. }` of a defaulted U had left u8 out)"
+  [def args written]
+  (let [ps (vec (params-of def)) args (vec args)]
+    (do
+      (when-not (= (count ps) (count args))
+        (throw (ex-info (str "typeck: " (count args) " arguments for the " (count ps) " parameters of " def) {:what "a type's written arguments" :x def})))
+      (loop [i 0 ws (seq written)]
+        (when (< i (count ps))
+          (let [p (nth ps i) a (nth args i)]
+            (if (c/region? a)
+              (recur (inc i) ws)
+              (let [w (cond ws (try (written-arg (first ws)) (catch Throwable _ nil)) (not= *fault* "rf-no-defaults") (some-> (c/default-arg def p args) erase)) sn (snapshot)]
+                (when w
+                  (when-not (try (unify a w) (catch Throwable _ false)) (rollback! sn)))
+                (recur (inc i) (next ws))))))))))
 
 (defn- apply-turbofish
   "A value path's explicit generic arguments (`size_of::<T>`): its own parameters' variables unified with them"
@@ -2450,8 +2471,19 @@
         tys (or (written (peek segs))
                 (when (and (> (count segs) 1) (#{:fndef :adt} (first t)) (not= *fault* "rf-written-args")
                            (#{"Variant" "Ctor(Variant, Fn)" "Ctor(Variant, Const)"} (nth (try (c/res-def (:path e)) (catch Throwable _ nil)) 2 nil)))
-                  (written (nth segs (- (count segs) 2)))))]
-    (when (and tys (= :fndef (first t)))
+                  (written (nth segs (- (count segs) 2)))))
+        ;; the ADT whose arguments they are: a constructor's, a unit variant's or struct's (RF15: `None::<u8>`: instantiate_value_path
+        ;; gives a variant's segment's arguments to its enum)
+        adt (when tys (case (first t)
+                        :adt (second t)
+                        :fndef (let [d (second t)]
+                                 (if (number? d)
+                                   (let [x (c/def-of d)] (when (str/starts-with? (str (:kind x)) "Ctor(") (:adt x)))
+                                   (when-let [[_ v] (re-find #"^(.*)::\{constructor#\d+\}$" (str d))] (if (std-variant v) (c/path-parent v) v))))
+                        nil))]
+    (when (and adt (seq (nth t 2)))
+      (unify-adt-args! adt (nth t 2) tys))
+    (when (and tys (not adt) (= :fndef (first t)))
       ;; the explicit type and const arguments, in order, for the item's own non-lifetime parameters
       ;; (RF13d: an impl Trait argument's synthetic parameter takes no explicit argument: `from_raw_parts::<U>`'s U is T's)
       (let [ps (vec (params-of (second t)))
@@ -2463,11 +2495,6 @@
             own (vec (take-last (count tys) (remove c/region? args)))]
         (doseq [[v a] (map vector own tys)]
           (unify v (written-arg a)))))
-    ;; RF15: a unit variant's or unit struct's path with arguments on its last segment (`None::<u8>`: instantiate_value_path
-    ;; gives a variant's segment's arguments to its enum): the ADT's arguments
-    (when (and tys (= :adt (first t)))
-      (doseq [[v a] (map vector (take-last (count tys) (remove c/region? (nth t 2))) tys)]
-        (unify v (written-arg a))))
     t))
 
 (defn- path-ty
@@ -3139,13 +3166,10 @@
   them; a written argument this typeck cannot lower, or that does not unify, left out.
   (rust-diff-1223: a const argument among them, `W::<u8, 2> { a: [88, 16] }`: with the types alone the counts differed and all were
   left out, and the literals fell back to i32)"
-  [path args]
+  [path adt args]
   (when-let [ga (some (fn [seg] (seq (filter #(or (:ty %) (map? (:const %))) (:args (:args seg))))) (reverse (take-last 2 (:segs path))))]
-    (let [vs (remove c/region? args)]
-      (when (and (= (count vs) (count ga)) (not (and (= *fault* "rf-written-args") (some #(map? (:const %)) ga))))
-        (doseq [[v a] (map vector vs ga)]
-          (let [sn (snapshot)]
-            (when-not (try (unify v (written-arg a)) (catch Throwable _ false)) (rollback! sn))))))))
+    (when-not (and (= *fault* "rf-written-args") (some #(map? (:const %)) ga))
+      (unify-adt-args! adt args ga))))
 
 (declare variant-ctor-kind)
 
@@ -3179,14 +3203,12 @@
                   (when-let [v (some #(when (= nm (c/path-name (:path %))) %) (:variants (get (:adts c/*si*) h)))] [d psegs [:ext (:path v) "Variant"]]))))))))))
 
 (defn- alias-ctor-ty
-  "alias-ctor's [TYPE RD], the ADT at the alias's written arguments, one not written a fresh variable"
+  "alias-ctor's [TYPE RD], the ADT at the alias's written arguments, one not written its default or a fresh variable"
   [path]
   (when-let [[d segs rd] (alias-ctor path)]
     (let [written (when (not= *fault* "rf-alias-args") (seq (filter #(or (:ty %) (map? (:const %))) (:args (:args (peek segs))))))
-          args (loop [as (fresh-args (:id d)) ws written acc []]
-                 (cond (empty? as) acc
-                       (or (empty? ws) (c/region? (first as))) (recur (rest as) ws (conj acc (first as)))
-                       :else (recur (rest as) (rest ws) (conj acc (written-arg (first ws))))))]
+          args (fresh-args (:id d))
+          _ (when written (unify-adt-args! (:id d) args written))]
       [(shallow (erase (c/subst (c/type-of (:id d)) args))) rd])))
 
 (defn- struct-ty [e]
@@ -3202,11 +3224,11 @@
       :self-adt (let [[_ [_ id args]] rd] [[:adt id args] id args])
       ;; (rust-diff-1223: a library struct's written arguments too, `Range::<u8> { start: 1, end: 9 }`)
       :ext (let [t (std-struct-ty (let [p (second rd)] (if (re-find #"\{constructor#\d+\}$" p) (c/path-parent p) p)))]
-             (when (and t (not= *fault* "rf-written-args")) (unify-written-args! (:path e) (nth t 2)))
+             (when (and t (not= *fault* "rf-written-args")) (unify-written-args! (:path e) (second t) (nth t 2)))
              t)
       :local (let [[_ id k] rd d (c/def-of id)]
-               (cond (#{"Struct" "Union"} k) (let [args (fresh-args id)] (unify-written-args! (:path e) args) [[:adt id args] id args])
-                     (= "Variant" k) (let [args (fresh-args (:parent d))] (unify-written-args! (:path e) args) [[:adt (:parent d) args] id args])
+               (cond (#{"Struct" "Union"} k) (let [args (fresh-args id)] (unify-written-args! (:path e) id args) [[:adt id args] id args])
+                     (= "Variant" k) (let [args (fresh-args (:parent d))] (unify-written-args! (:path e) (:parent d) args) [[:adt (:parent d) args] id args])
                      :else nil))
       nil))))
 
@@ -3258,7 +3280,7 @@
     :unary (when (= "*" (:op e)) (mut-borrow! (:expr e)) (place-mutable! (:expr e)))
     nil))
 
-(declare variants-any variant-name enum?)
+(declare variants-any variant-name)
 
 (defn check-expr
   "check_expr_with_expectation: E's type (recorded), EXPECTED a type or nil"
@@ -3814,7 +3836,7 @@
           (let [vp (let [x (second rd)] (if (re-find #"\{constructor#\d+\}$" x) (c/path-parent x) x))]
             (when-let [[t vk args] (std-struct-ty vp)]
               (unify ex t)
-              (when-not at (unify-written-args! (:path p) args))
+              (when-not at (unify-written-args! (:path p) (second t) args))
               (let [fs (adt-fields vk args)]
                 (case (:kind p)
                   :tuple-struct (doseq [[sp [_ ft]] (map vector (:pats p) fs)] (check-pat sp ft env dbm))
@@ -3875,7 +3897,7 @@
                 adt (or (:adt (c/def-of vid)) vid)
                 args (if (and (= :adt (first ex)) (= adt (second ex))) (nth ex 2) (let [a (fresh-args adt)] (unify ex [:adt adt a]) a))
                 ;; queue 600 H4: the path's written type arguments (`let Foo::<i32>(a, b) = Default::default()`, issue-22546.rs)
-                _ (when-not at (unify-written-args! (:path p) args))
+                _ (when-not at (unify-written-args! (:path p) adt args))
                 fs (adt-fields vid args)]
             (case (:kind p)
               :tuple-struct (doseq [[sp [_ t]] (map vector (:pats p) fs)] (check-pat sp t env dbm))

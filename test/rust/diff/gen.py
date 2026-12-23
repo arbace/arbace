@@ -882,7 +882,7 @@ def f_written(g):
             if f:
                 y = g.fresh("y")
                 pt = f"{ty.name}::{v}({y})" if k == "tuple" else f"{ty.name}::{v} {{ {f[0]}: {y} }}"
-                out.append(f"if let {pt} = &{x} {{ p(id({y}{'.first().unwrap()' if f[2] else ''})); }}")
+                out.append(f"if let {pt} = &{x} {{ p(id({'&' if f[2] else ''}{y}{'[0]' if f[2] else ''})); }}")
         else:
             fs = ty.fs[::-1] if g.p(0.3) and not ty.tuple else ty.fs
             e = f"{ty.name}::<{a}>" + ("(" + ", ".join(ty.fv(f) for f in fs) + ")" if ty.tuple else " { " + ", ".join(f"{f[0]}: {ty.fv(f)}" for f in fs) + " }")
@@ -909,7 +909,7 @@ def f_written(g):
         n1, n2 = g.n(0, 9), g.n(1, 4)
         if c <= 3:
             e, a = g.pick((f"Option::<{i}>::Some({n1})", ".as_ref().unwrap()"), (f"Some::<{i}>({n1})", ".as_ref().unwrap()"), (f"core::ops::Range::<{i}> {{ start: {n1}, end: 9 }}", ".start"),
-                          (f"core::ops::RangeInclusive::<{i}>::new({n1}, 9)", ".start()"), (f"core::num::Wrapping::<{i}>({n1})", ".0"), (f"core::cmp::Reverse::<{i}>({n1})", ".0"), (f"Result::<{i}, {j}>::Err({n1})", ""), (f"None::<{i}>", ""), (f"Result::<{i}, {j}>::Ok({n1})", ""))
+                          (f"core::ops::RangeInclusive::<{i}>::new({n1}, 9)", ""), (f"core::num::Wrapping::<{i}>({n1})", ".0"), (f"core::cmp::Reverse::<{i}>({n1})", ".0"), (f"Result::<{i}, {j}>::Err({n1})", ""), (f"None::<{i}>", ""), (f"Result::<{i}, {j}>::Ok({n1})", ""))
             out.append(f"let {x} = {e}; p(sz(&{x}));" + (f" p(id({'' if a.startswith('.as') or a.endswith('()') else '&'}{x}{a}));" if a else ""))
         elif c <= 5:
             f = g.fresh("f")
@@ -996,6 +996,43 @@ def f_assoc(g):
         out.append([f"p({q}::A); p({q}::B); p({q}::G);", f"p({q}::S.oo());", f"p(gg::<{x}>({g.n(0, 5)}));", f"p(Hc::<{x}, {g.n(0, 5)}>::s());", f"p(Hc::<{x}, {g.n(0, 5)}>::L[{g.n(0, 2)}]);",
                     f"p([7u8; {q}::N].len() as i64);", f"p(match bb({g.n(-9, 20)}i64) {{ {q}::A => 1, {g.n(21, 30)} => 2, _ => 3 }});"][c])
     out.append(f"p(({g.n(0, 9)} as {tys[0]}).w());")
+    return out
+
+
+def f_items(g):
+    """Items a macro writes at the module's level, called for several names; defaulted type parameters written in part; line!() and column!() in
+    macros; a trait shadowed in a block."""
+    out, ms, me, mt, E, S, Al, T = [], *(g.fresh(x) for x in ("st", "en", "tr", "Df", "Ds", "Dl", "Tt"))
+    a, b, c = g.n(2, 9), g.n(1, 9), g.n(1, 9)
+    der = g.pick("", "#[derive(Clone, Copy)] ")
+    g.items.append(f"macro_rules! {ms} {{ ($n:ident, $t:ty, $k:expr) => {{ {der}struct $n($t); impl $n {{ const K: i64 = $k; fn k(&self) -> i64 {{ self.0 as i64 * $k + Self::K }} fn mk(x: $t) -> Self {{ $n(x) }} }} }}; }}")
+    g.items.append(f"macro_rules! {me} {{ ($n:ident {{ $($v:ident = $x:expr),* }}) => {{ {der}enum $n {{ $($v),*, Zz(i64) }} impl $n {{ fn v(&self) -> i64 {{ match self {{ $($n::$v => $x,)* $n::Zz(q) => *q }} }} }} }}; }}")
+    g.items.append(f"trait {T} {{ fn t(&self) -> i64; const C: i64 = {g.n(1, 50)}; }} macro_rules! {mt} {{ ($($t:ty => $v:expr),* $(,)?) => {{ $(impl {T} for $t {{ fn t(&self) -> i64 {{ *self as i64 + $v }} {g.pick('', 'const C: i64 = $v * 2;')} }})* }}; }}")
+    ns = [(g.fresh("Sa"), g.r.choice(IDS)) for _ in range(g.n(1, 3))]
+    es = [g.fresh("Ea") for _ in range(g.n(1, 2))]
+    ts = g.r.sample(IDS, g.n(2, 3))
+    for n, t in ns:
+        g.items.append(f"{ms}!({n}, {t}, {g.n(1, 9)});")
+    for n in es:
+        g.items.append(f"{me}!({n} {{ Va = {g.n(1, 50)}, Vb = {g.n(1, 50)} }});")
+    g.items.append(f"{mt}!({', '.join(f'{t} => {g.n(1, 50)}' for t in ts)});")
+    g.items.append(f"enum {E}<T, U = u32, V = {g.r.choice(IDS)}> {{ A(T), B(U), C {{ v: V }}, D }} struct {S}<T, U = {g.r.choice(IDS)}, const N: usize = {g.n(1, 6)}> {{ a: T, b: U, n: [u8; N] }} impl<T, U, const N: usize> {S}<T, U, N> {{ fn z(&self) -> i64 {{ sz(&self.a) * 100 + sz(&self.b) * 10 + N as i64 }} }} type {Al}<X, Y = u64> = {E}<Y, X>;")
+    ln = g.fresh("ln")
+    g.items.append(f"macro_rules! {ln} {{ () => {{ (line!() as i64, column!() as i64) }}; ($x:expr) => {{ {{ let (a, b) = {ln}!(); (a * 2 + $x, b) }} }}; }}")
+    t = lambda: g.r.choice(IDS)
+    for _ in range(g.n(3, 6)):
+        n, ty = g.r.choice(ns)
+        e, u = g.r.choice(es), g.r.choice(ts)
+        s3 = (g.n(0, 9), g.n(0, 9))
+        out.append(g.pick(
+            f"p({n}({g.n(0, 99)}).k() + {n}::K);", f"{{ let x = {n}::mk({g.n(0, 99)}); p(x.0 as i64); p(sz(&x)); }}",
+            f"{{ let x = {e}::{g.pick('Va', 'Vb', f'Zz({a})')}; p(x.v()); p(match x {{ {e}::Va => 1, {e}::Zz(k) => k, _ => 3 }}); }}",
+            f"p(({g.n(0, 99)} as {u}).t()); p(<{u} as {T}>::C);",
+            f"p(sz(&{E}::<{t()}>::{g.pick('A(1)', 'B(2)', 'D', 'C { v: 3 }')}));", f"p(sz(&{E}::<{t()}, {t()}>::{g.pick('A(1)', 'B(2)', 'D', 'C { v: 3 }')}));",
+            f"if let {E}::<{t()}>::A(x) = {E}::A({b}) {{ p(sz(&x)); p(x as i64); }}", f"{{ let x = {Al}::<{t()}>::{g.pick('A(4)', 'B(5)')}; p(sz(&x)); if let {E}::B(y) = x {{ p(sz(&y)); }} }}",
+            f"{{ let x = {S}::<{t()}> {{ a: {s3[0]}, b: {s3[1]}, n: Default::default() }}; p(x.z()); }}".replace("Default::default()", "[1; _]"),
+            f"p({ln}!().0); p({ln}!({c}).0 + {ln}!({c}).1);",
+            f"{{ trait {T} {{ fn t(&self) -> i64; }} impl {T} for {u} {{ fn t(&self) -> i64 {{ {g.n(1, 50)} }} }} p(<{u} as {T}>::t(&1)); p({T}::t(&(2 as {u}))); }} p(<{u} as {T}>::t(&1));"))
     return out
 
 
@@ -1268,7 +1305,7 @@ def f_flow2(g):
     return out
 
 
-BARE = [f_written, f_names, f_assoc, f_arrays, f_drops, f_macros, f_pats, f_clos, f_flow2]
+BARE = [f_written, f_names, f_assoc, f_arrays, f_drops, f_macros, f_pats, f_clos, f_flow2, f_items]
 FAMILIES = [f_int, f_float, f_pattern, f_closure, f_drop, f_generic, f_iter, f_slice, f_const, f_flow, f_fmt, f_ops, f_dyn, f_niche]
 NAMES = [f.__name__[2:] for f in FAMILIES + BARE]
 
