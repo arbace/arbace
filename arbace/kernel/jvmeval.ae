@@ -784,13 +784,30 @@
 
 (defn- once
   "Reference k of class caller resolved by f, once (JVMS 5.4.3): the value of the first resolution to finish, or the
-  LinkageError it threw, thrown again at every later attempt; another throwable is not the reference's (thrown, not kept)."
-  [^Class caller k f]
-  (let [key [caller k]
-        r (or (.get linked key)
-              (let [v (try [:ok (f)] (catch LinkageError e [:error e]))]
-                (or (.putIfAbsent linked key v) v)))]
-    (if (= :ok (first r)) (second r) (throw ^Throwable (second r)))))
+  LinkageError it threw, thrown again at every later attempt (again, when given, the error thrown then: of the kept one); another
+  throwable is not the reference's (thrown, not kept)."
+  ([^Class caller k f] (once caller k f nil))
+  ([^Class caller k f again]
+   (let [key [caller k]
+         now (volatile! false)
+         r (or (.get linked key)
+               (let [v (try [:ok (f)] (catch LinkageError e (vreset! now true) [:error e]))]
+                 (or (.putIfAbsent linked key v) v)))]
+     (cond (= :ok (first r)) (second r)
+           (or @now (nil? again)) (throw ^Throwable (second r))
+           :else (throw ^Throwable (again (second r)))))))
+
+(defn- indy-again
+  "A call site's kept error as a later execution throws it: an error of its class and message, without its cause (HotSpot's
+  resolution error of an invokedynamic keeps the class and message alone: java 26's BootstrapMethodError at the second
+  execution has no cause, main's run of call-site-shapes, 2026-12-23); one of another class as it is."
+  ^Throwable [^Throwable e]
+  (if-let [k ({"java.lang.NoClassDefFoundError" 1 "java.lang.IncompatibleClassChangeError" 3 "java.lang.NoSuchMethodError" 5
+               "java.lang.NoSuchFieldError" 6 "java.lang.IllegalAccessError" 7 "java.lang.BootstrapMethodError" 10
+               ;; stage 0's stand-in of BootstrapMethodError (bme)
+               "java.lang.LinkageError" 10} (.getName (class e)))]
+    (arbace.lang.Bytecode/error (int k) (.getMessage e))
+    e))
 
 (defn- bme
   "A BootstrapMethodError of message msg caused by t (the host's Bytecode/error: jrt's stand-ins have no reflected constructors)."
@@ -828,24 +845,44 @@
   "A CONSTANT_MethodHandle [:mh KIND [:field|:method|:imethod OWNER NAME DESC]] resolved by a lookup with the caller's full
   privilege, its kind's finder (JVMS 5.4.3.5, its table; java.lang.invoke.MethodHandles.Lookup's find* by the kinds of
   MethodHandleInfo): 1 getter, 2 static getter, 3 setter, 4 static setter, 5 and 9 virtual, 6 static, 7 special (the caller the
-  special caller), 8 constructor."
-  ^java.lang.invoke.MethodHandle [^Class caller [_ kind [_ owner nm desc]]]
+  special caller), 8 constructor. The linkage the kind's instruction does first (JVMS 5.4.3.5: the reference resolved as
+  getfield, getstatic, putfield, putstatic, invokevirtual, invokestatic, invokespecial, new and invokespecial, invokeinterface
+  resolve it; the A10b review's H2): a Methodref of an interface or an InterfaceMethodref of a class
+  IncompatibleClassChangeError (JVMS 5.4.3.3, 5.4.3.4), and a member found static where the kind wants an instance one, or the
+  reverse, IncompatibleClassChangeError (JVMS 6.5's linking of each instruction: java 26's answer, main's run of the review's
+  probe, 2026-12-23), where the lookup's IllegalAccessException said IllegalAccessError."
+  ^java.lang.invoke.MethodHandle [^Class caller [_ kind [tag owner nm desc]]]
   (let [l (jdk.internal.jrt.Invokers/lookup caller)
         ld (.getClassLoader caller)
         ;; the control jvm-ldc-kind: a getter's kind (1) found as a setter's (3)
-        kind (if (and (ctl? "jvm-ldc-kind") (= 1 (long kind))) 3 kind)
-        oc (rt-class ld (if (str/starts-with? owner "[") owner (str "L" owner ";")))]
+        kind (long (if (and (ctl? "jvm-ldc-kind") (= 1 (long kind))) 3 kind))
+        oc (rt-class ld (if (str/starts-with? owner "[") owner (str "L" owner ";")))
+        icce (fn [^String msg] (arbace.lang.Bytecode/error (int 3) msg))
+        find (fn [k]
+               (case (long k)
+                 1 (.findGetter l oc nm (rt-class ld desc))
+                 2 (.findStaticGetter l oc nm (rt-class ld desc))
+                 3 (.findSetter l oc nm (rt-class ld desc))
+                 4 (.findStaticSetter l oc nm (rt-class ld desc))
+                 (5 9) (.findVirtual l oc nm (rt-mtype ld desc))
+                 6 (.findStatic l oc nm (rt-mtype ld desc))
+                 7 (.findSpecial l oc nm (rt-mtype ld desc) caller)
+                 8 (.findConstructor l oc (rt-mtype ld desc))))
+        ;; the kind of the other staticness: a member found there is the wrong one's
+        other ({1 2, 2 1, 3 4, 4 3, 5 6, 9 6, 7 6, 6 5} kind)]
+    (when-not (ctl? "jvm-ldc-link")
+      (when (and (= tag :method) (.isInterface oc))
+        (throw (icce (str "Found interface " (.getName oc) ", but class was expected"))))
+      (when (and (= tag :imethod) (not (.isInterface oc)))
+        (throw (icce (str "Found class " (.getName oc) ", but interface was expected")))))
     (try
-      (case (long kind)
-        1 (.findGetter l oc nm (rt-class ld desc))
-        2 (.findStaticGetter l oc nm (rt-class ld desc))
-        3 (.findSetter l oc nm (rt-class ld desc))
-        4 (.findStaticSetter l oc nm (rt-class ld desc))
-        (5 9) (.findVirtual l oc nm (rt-mtype ld desc))
-        6 (.findStatic l oc nm (rt-mtype ld desc))
-        7 (.findSpecial l oc nm (rt-mtype ld desc) caller)
-        8 (.findConstructor l oc (rt-mtype ld desc)))
-      (catch ReflectiveOperationException e (throw (lookup-error e))))))
+      (find kind)
+      (catch ReflectiveOperationException e
+        (throw (if (and other (not (ctl? "jvm-ldc-link"))
+                        (try (find other) true (catch ReflectiveOperationException _ false)))
+                 (icce (str "Expected " (if (#{2 4 6} kind) "static" "non-static") " " (if (<= kind 4) "field " "method ")
+                            (.getName oc) "." nm))
+                 (lookup-error e)))))))
 
 (declare rt-const)
 
@@ -895,6 +932,8 @@
       (when (nil? v) (throw (NullPointerException.)))
       (when-not ok (throw (ClassCastException. (str "Cannot cast " (.getName (class v)) " to " (prim-box d)))))
       (case d
+        ;; a byte to a short (the A10b review's H1: every widening ok admits has its arm)
+        "S" (Short/valueOf (.shortValue ^Number v))
         "J" (Long/valueOf (.longValue (if (instance? Character v) (long (.charValue ^Character v)) ^Number v)))
         "F" (Float/valueOf (.floatValue (if (instance? Character v) (float (.charValue ^Character v)) ^Number v)))
         "D" (Double/valueOf (.doubleValue (if (instance? Character v) (double (.charValue ^Character v)) ^Number v)))
@@ -978,9 +1017,17 @@
   [^Class caller ^String site ^String data ^objects args]
   (let [link (fn [] (let [cs (link-site caller (read-string data))] [cs (.getTarget cs)]))
         ;; the controls: jvm-indy-once, linked at every execution; jvm-indy-target, the target the linkage's for ever
-        [^java.lang.invoke.CallSite cs target] (if (ctl? "jvm-indy-once") (link) (once caller site link))
+        [^java.lang.invoke.CallSite cs target] (if (ctl? "jvm-indy-once") (link) (once caller site link indy-again))
         t (.type cs)]
     (jdk.internal.jrt.Invokers/invokeExactL (if (ctl? "jvm-indy-target") target (.getTarget cs)) (.returnType t) (.parameterArray t) args)))
+
+(defn jvm-indy-fail
+  "The lowered invokedynamic of LambdaMetafactory's call site whose implementation is a field's handle (field-lambda!): its
+  linkage's error, BootstrapMethodError caused by the metafactory's LambdaConversionException of message msg, thrown at the
+  first execution and again (indy-again, without the cause) at every later one."
+  [^Class caller ^String site ^String msg]
+  (once caller site #(throw (bme "bootstrap method initialization exception" (java.lang.invoke.LambdaConversionException. msg)))
+        indy-again))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; invokedynamic (CRS23-A10-B6)
@@ -1095,22 +1142,17 @@
 (defn- field-lambda!
   "LambdaMetafactory's call site whose implementation is a field's handle (kinds 1 to 4): the metafactory's
   LambdaConversionException \"Unsupported MethodHandle kind\" (jdk26u's AbstractValidatingLambdaMetafactory), in
-  BootstrapMethodError \"bootstrap method initialization exception\" (BootstrapMethodInvoker), at every execution of the site
-  (JVMS 5.4.3.6, 6.5: the linkage's error thrown again); its value, never reached, null. The control jvm-lambda-field: refused
-  by name, as before A10b."
+  BootstrapMethodError \"bootstrap method initialization exception\" (BootstrapMethodInvoker), at the site's first execution,
+  the error again without its cause at every later one (JVMS 5.4.3.6, 6.5; jvm-indy-fail); its value, never reached, null. The
+  control jvm-lambda-field: refused by name, as before A10b."
   [bargs]
   (let [[_ [_ kind [_ owner fname fdesc]]] bargs]
     (when (ctl? "jvm-lambda-field") (refuse :indy "a lambda's implementation of kind " kind))
     (count! "jvm.call-site metafactory field" :lowered)
-    (if! (emit 'core.const [] :attrs {:datum "true"})
-         #(term 'dc.abort [(call [(call [(iconst 10) (sconst "bootstrap method initialization exception")] "arbace.lang.Bytecode/error"
-                                       "(ILjava/lang/String;)Ljava/lang/Throwable;" :static)
-                                 (emit 'obj.new [(sconst (str "Unsupported MethodHandle kind: " (ref-kind-names (long kind)) " "
-                                                              (cname owner) "." fname ":" (if (<= (long kind) 2) (str "()" (simple-type fdesc)) (str "(" (simple-type fdesc) ")void"))))]
-                                       :attrs {:member "java.lang.invoke.LambdaConversionException/<init>" :desc "(Ljava/lang/String;)V"})]
-                                "java.lang.Throwable/initCause" "(Ljava/lang/Throwable;)Ljava/lang/Throwable;" :virtual)]
-                 :attrs {:tag "jvm"})
-         (fn [] nil))
+    (rt-call "jvm-indy-fail" [(emit 'core.const [] :attrs {:class (:class *m*)})
+                              (sconst (str (:method *m*) " " (vswap! *n* inc)))
+                              (sconst (str "Unsupported MethodHandle kind: " (ref-kind-names (long kind)) " " (cname owner) "." fname ":"
+                                           (if (<= (long kind) 2) (str "()" (simple-type fdesc)) (str "(" (simple-type fdesc) ")void"))))])
     (null)))
 
 (defn- lambda!
@@ -1286,7 +1328,7 @@
         row (fn [n] (let [[[_ _ [_ o nm]] args] (bsm n)] [(str o "." nm) args]))]
     (when (= h :dynamic)
       (let [[b [[_ _ [_ eo en ed]] [dh dn] [sh ename] :as args]] (row n)]
-        (when (and (= b cb) (= 3 (count args)) (= [eo en ed] ["java/lang/constant/EnumDesc" "of" "(Ljava/lang/constant/ClassDesc;Ljava/lang/String;)Ljava/lang/constant/EnumDesc;"])
+        (when (and (= b cb) (= 3 (count args)) (= [eo en ed] ["java/lang/Enum$EnumDesc" "of" "(Ljava/lang/constant/ClassDesc;Ljava/lang/String;)Ljava/lang/Enum$EnumDesc;"])
                    (= dh :dynamic) (= sh :string))
           (let [[b2 [[_ _ [_ co cn cd]] [ch cname*] :as args2]] (row dn)]
             (when (and (= b2 cb) (= 2 (count args2)) (= [co cn cd] ["java/lang/constant/ClassDesc" "of" "(Ljava/lang/String;)Ljava/lang/constant/ClassDesc;"])
@@ -1787,7 +1829,9 @@
    "dynamic-constants" {:fixture "cd.ae" :entry ["Cr" "run" [] []]}
    "method-constants" {:fixture "lc.ae" :entry ["Lr" "run" [] []]}
    "var-handles" {:fixture "vh.ae" :entry ["Vr" "run" [] []]}
-   "call-site-shapes" {:fixture "sh.ae" :entry ["Shr" "run" [] []]}})
+   "call-site-shapes" {:fixture "sh.ae" :entry ["Shr" "run" [] []]}
+   "javac-enum-switch" {:fixture "en.ae" :entry ["Enr" "run" [] []]}
+   "linkage-edges" {:fixture "le.ae" :entry ["Ler" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2176,7 +2220,9 @@
    ;; matched by its class alone
    "jvm-lambda-field" ["call-site-shapes" ",java.lang.UnsupportedOperationException,"]
    "jvm-record-getter" ["call-site-shapes" "Pt[x=1, y=a]|"]
-   "jvm-enum-label" ["call-site-shapes" ",0|0|1|2,"]})
+   "jvm-enum-label" ["call-site-shapes" ",0|0|1|2,"]
+   ;; a method handle's kind's linkage left to the lookup: a Methodref of an interface found
+   "jvm-ldc-link" ["linkage-edges" ",()int,"]})
 
 (defn judge
   "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and
