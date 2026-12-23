@@ -360,8 +360,14 @@
    [#"-f(no-)?threadsafe-statics" [:taken :T-O] #{:cpp}
     "the guards of local statics' initialisation: a single-threaded program sees nothing (the run route refuses -fno-threadsafe-statics in a program that starts threads)"]
    [#"-fconcepts-diagnostics-depth=\d+" [:taken :T-W] #{:cpp} "the depth of a constraint failure's notes: the dg judge compares error lines only"]
+   ;; the reader's CP3: the run route's rules (bin/lib/cppi/lists.bash's cppi_opts, bin/lib/cppi/route.bash): the spelling that is
+   ;; the program's standard's default taken, another refused (:std-default; g++ 15.2's gnu++17 when no standard is given)
+   [#"-f(no-)?range-for-ext-temps" [:std-default :meaning] #{:cpp}
+    "the range-based for's temporaries' lifetime, extended from C++23 (c-family/c-opts.cc: flag_range_for_ext_temps)"]
+   [#"-f(no-)?strong-eval-order|-fstrong-eval-order=(all|some|none)" [:std-default :meaning] #{:cpp}
+    "the evaluation order, all from C++17 and some before (c-family/c-opts.cc: flag_strong_eval_order)"]
    ;; C++'s own route (D6): the options bin/lib/cppi/lists.bash's run lists keep (cppi_opts) and the native parser reads
-   [#"-f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates)"
+   [#"-f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates)|-faligned-new=\d+"
     :modelled #{:cpp} "C++'s run lists keep them (cppi_opts): clang's route is given them, ours models -fexceptions, -fno-exceptions
     and -fstrict-enums (cppi_route_modelled), the macros' recorded deltas (cpp/target/dialect.edn) follow them"]
    [#"-fconcepts|-fcoroutines|-fmodules-ts|-fmodules" :modelled #{:cpp} "C++'s route: implied by the standard, or the modules' lexer"]
@@ -508,6 +514,18 @@
                                                (rule-matches? m o nil)))
                         option-rules)))))
 
+(defn- std-default?
+  "Whether the spelling `o` of a :std-default row is the default of the C++ standard `std` (nil: g++ 15.2's gnu++17): range-for
+  temporaries extended from C++23, the evaluation order all from C++17 and some before (c-family/c-opts.cc; the reader's CP3)."
+  [^String o std]
+  (let [s (str (or std "gnu++17"))
+        y (condp re-find s #"(98|03)$" 1998 #"(11|0x)$" 2011 #"(14|1y)$" 2014 #"(17|1z)$" 2017 #"(20|2a)$" 2020
+                 #"(23|2b)$" 2023 #"(26|2c)$" 2026 2017)]
+    (cond (= o "-frange-for-ext-temps") (>= y 2023)
+          (= o "-fno-range-for-ext-temps") (< y 2023)
+          :else (= (cond (= o "-fstrong-eval-order") "all" (= o "-fno-strong-eval-order") "none" :else (subs o 20))
+                   (if (>= y 2017) "all" "some")))))
+
 (defn option-verdict
   "The allow-list's verdict on the option spelling `o` (one word; a Separate option's argument apart) for `lang`'s read (:c
   by default): {:verdict :modelled|:taken|:refused :rule R :why W}, :refused's :why the refusal's words. unmodelled-options
@@ -515,9 +533,11 @@
   verdict (alias-target, a300's F1), then option-rules; a :macros row is :modelled when gcc-macros (g++'s for :cpp,
   gxx-macros) records the spelling, taken when it records no change for it, else refused, and for :cpp refused while C++'s
   route applies no macro (a300's F6). A record of the other language alone is taken (gcc warns and ignores it). A row never
-  takes or models a spelling gcc's records lack (a300: gcc 15 errors on -fno-trivial-auto-var-init)."
+  takes or models a spelling gcc's records lack (a300: gcc 15 errors on -fno-trivial-auto-var-init). STD, the read's standard (nil: g++
+  15.2's gnu++17), decides a :std-default row (the reader's CP3)."
   ([^String o] (option-verdict o :c))
-  ([^String o lang]
+  ([^String o lang] (option-verdict o lang nil))
+  ([^String o lang std]
    (or (some (fn [[m kind langs why]]
                (when (and (contains? langs lang) (if (string? m) (= m o) (re-matches m o)))
                  {:verdict :refused :rule kind :why (refusal-words kind o why)}))
@@ -528,7 +548,7 @@
        ;; row, the option-rules row that names the spelling itself, when one does: the target's spelling with the argument is
        ;; no row's (a300's F1 had made -faligned-new refused, not on the allow-list)
        (let [t (alias-target o)]
-         (when (and (not= t o) (not (alias-with-arg-by-row? o lang))) (assoc (option-verdict t lang) :alias t)))
+         (when (and (not= t o) (not (alias-with-arg-by-row? o lang))) (assoc (option-verdict t lang std) :alias t)))
        (let [rec (gcc-record o)
              md (macro-data lang o)]
          (or ;; a record of the other language's alone: gcc warns that it is not this language's, and ignores it
@@ -551,6 +571,8 @@
                                                (contains? (:checked md) o)
                                                {:verdict :taken :rule :T-M :why "gcc's -dM: no macro changes (test/c/gcc-macros.edn)"}
                                                :else {:verdict :refused :rule :macros :why (refusal-words :macros o why)}))
+                             (= :std-default (first v)) (if (std-default? o std) {:verdict :taken :rule :T-V :why (str "the standard's default: " why)}
+                                                          {:verdict :refused :rule (second v) :why (refusal-words (second v) o (str why ", not the default at " (or std "gnu++17")))})
                              (= :taken (first v)) {:verdict :taken :rule (second v) :why why}
                              :else {:verdict :refused :rule (second v) :why (refusal-words (second v) o why)})))
                    option-rules)
@@ -563,7 +585,8 @@
 (defn option-refusal
   "Why `lang`'s read refuses the option spelling `o` (option-verdict's words), or nil when it does not."
   ([^String o] (option-refusal o :c))
-  ([^String o lang] (let [v (option-verdict o lang)] (when (= :refused (:verdict v)) (:why v)))))
+  ([^String o lang] (option-refusal o lang nil))
+  ([^String o lang std] (let [v (option-verdict o lang std)] (when (= :refused (:verdict v)) (:why v)))))
 
 (def ^:private dir-flags ["-isystem" "-iquote" "-idirafter"])
 

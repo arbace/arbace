@@ -7,11 +7,17 @@
 #   appends to them (gcc-defs.exp, libstdc++'s dg-options.exp); a directive with a target selector counts only when the selector
 #   holds on the reference host. FLAGS0 the flags with every undecidable directive left out, FLAGS1 with every one counted, the
 #   undecidable selectors' unknown names in WORDS (empty when every selector was decided: FLAGS0 = FLAGS1). STD0 and STD1 the
-#   standard after them: the last -std=X, or -ansi (g++'s -std=c++98), on the command line's order.
-# A selector (DejaGnu's target list: `!`, `&&`, `||`, braces and parentheses, names side by side alternatives) is Kleene's:
-# a name is c++ (true), c (false), c++NN / c++NN_only / c++NN_down at STD (target-supports.exp; c++98 and c++03 one dialect),
-# a target triple's pattern matched against the reference host's triple (-v triple), or an effective target of -v atoms
-# ("name=1 name=0 ...", test/cpp/dg-targets.edn's then test/c/dg-targets.edn's); any other name is unknown.
+#   standard after them: the last -std=X or --std=X (g++'s driver reads --std= as -std=), or -ansi (g++'s -std=c++98), on the
+#   command line's order.
+# A selector is read as target-supports-dg.exp's dg-process-target-1 reads it (gcc-15.2.0/gcc/testsuite/lib, 619-760), each
+# value Kleene's (true, false, unknown): `target WORD` an effective-target keyword, `target {E}` E's selector_expression (`! A`,
+# `A && B` or `A || B`, of two or three elements exactly, each operand one word or a braced expression), and any other list
+# (`target A B`, `{ A B }`, `{ A && B && C }`, one braced word) a target list, whose words are triples' patterns matched against
+# the reference host's triple (-v triple), true when one matches, never a keyword. A keyword is c++ (true), c (false), c++NN,
+# c++NN_only or c++NN_down at the flags so far (target-supports.exp's check-flags: the -std= words of the flags so far, neither
+# -ansi nor --std=, else the run's own STD; c++98 and c++03 one dialect; c++NN when one of NN or later is there, _only when NN's
+# is, _down when one of NN or earlier is), an effective target of -v atoms ("name=1 name=0 ...", test/cpp/dg-targets.edn's then
+# test/c/dg-targets.edn's), or a word with a dash or a wildcard a triple's pattern; any other word is unknown.
 # An error (a directive of another form, a selector that is not `target`) is printed as `ERROR<TAB>ID<TAB>WHY` for the caller.
 
 function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
@@ -27,15 +33,19 @@ function braced(s,   i, c, d) {
   blen = -1; return ""
 }
 
-function tokenize(s,   t) {
-  ntok = 0; pos = 1
-  while (length(s) > 0) {
-    if (match(s, /^[ \t]+/)) { s = substr(s, RLENGTH + 1); continue }
-    if (match(s, /^(\|\||&&)/) || match(s, /^[!(){}]/) || match(s, /^[^ \t(){}!&|]+/)) {
-      tok[++ntok] = substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1)
-    } else { tok[++ntok] = substr(s, 1, 1); s = substr(s, 2) }
+# a Tcl list's elements (DejaGnu's lindex and llength): whitespace apart, a braced element its text inside the matched braces, a
+# quoted one its text inside the quotes; into el[d, 1..n] at depth d, their count returned
+function elems(s, d,   n, c, k) {
+  n = 0
+  while (1) {
+    sub(/^[ \t\n]+/, "", s)
+    if (s == "") break
+    c = substr(s, 1, 1)
+    if (c == "{") { el[d, ++n] = braced(s); if (blen < 0) { el[d, n] = substr(s, 2); s = "" } else s = substr(s, blen + 1) }
+    else if (c == "\"") { k = index(substr(s, 2), "\""); if (k == 0) { el[d, ++n] = substr(s, 2); s = "" } else { el[d, ++n] = substr(s, 2, k - 1); s = substr(s, k + 2) } }
+    else { match(s, /^[^ \t\n]+/); el[d, ++n] = substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1) }
   }
-  tok[ntok + 1] = ""
+  return n
 }
 
 function knot(v) { return v == 2 ? 2 : 1 - v }
@@ -53,53 +63,95 @@ function year(s) {
   return -1
 }
 
-function glob(p,   r) {
-  r = p; gsub(/\./, "\\.", r); gsub(/\+/, "\\+", r); gsub(/\*/, ".*", r); gsub(/\?/, ".", r)
+# DejaGnu's istarget: Tcl's string match of the pattern p against the reference host's triple (* and ? its wildcards)
+function glob(p,   r, i, c) {
+  r = ""
+  for (i = 1; i <= length(p); i++) {
+    c = substr(p, i, 1)
+    if (c == "*") r = r ".*"
+    else if (c == "?") r = r "."
+    else if (c ~ /[A-Za-z0-9_-]/) r = r c
+    else r = r "[" c "]"
+  }
   return triple ~ ("^" r "$")
 }
 
-function atomv(w,   v, sfx, y) {
+# the -std= years of the flags so far (check-flags reads -std= words alone: neither -ansi nor --std=), or the run's own
+# standard's when they have none (g++-dg.exp's tool flags; cxx_default C++17)
+function stdyears(flags,   n, i, a, s) {
+  s = ""
+  n = split(flags, a, /[ \t]+/)
+  for (i = 1; i <= n; i++) if (a[i] ~ /^-std=/ && year(substr(a[i], 6)) > 0) s = s " " year(substr(a[i], 6))
+  return s == "" ? " " ystd : s
+}
+# c++NN, c++NN_only and c++NN_down (target-supports.exp): c++NN_only when a -std= of NN's dialect is among the flags, c++NN when
+# one of NN or later is, c++NN_down when one of NN or earlier is
+function dialect(ys, y, sfx,   n, i, a) {
+  n = split(ys, a, " ")
+  for (i = 1; i <= n; i++) {
+    if (sfx == "_only" && a[i] + 0 == y) return 1
+    if (sfx == "_down" && a[i] + 0 <= y) return 1
+    if (sfx == "" && a[i] + 0 >= y) return 1
+  }
+  return 0
+}
+
+# an effective-target keyword's operand (dg-process-target-1): c++ (true), c (false), c++NN at the flags so far (both
+# countings: unknown when they differ), the atoms' table; a word no table names is a target triple when it has a wildcard or
+# a dash, else unknown
+function word(w,   v, sfx, y, a, b) {
   if (w == "c++") return 1
   if (w == "c") return 0
   if (w ~ /^c\+\+(98|03|0x|11|1y|14|1z|17|2a|20|2b|23|2c|26)(_only|_down)?$/) {
-    sfx = w; sub(/^c\+\+[0-9a-z][0-9a-z]/, "", sfx); v = substr(w, 4, 2); y = year(v)
-    if (sfx == "_only") return ystd == y
-    if (sfx == "_down") return ystd <= y
-    return ystd >= y
+    sfx = w; sub(/^c\+\+[0-9a-z][0-9a-z]/, "", sfx); y = year(substr(w, 4, 2))
+    a = dialect(ys0, y, sfx); b = dialect(ys1, y, sfx)
+    if (a == b) return a
+    unknown = unknown (unknown == "" ? "" : " ") w
+    return 2
   }
-  if (w ~ /[-*?]/) return glob(w) ? 1 : 0
   if (w in atom) return atom[w]
+  if (w ~ /[-*?]/) return glob(w) ? 1 : 0
   unknown = unknown (unknown == "" ? "" : " ") w
   return 2
 }
-
-function un(   t, v) {
-  t = tok[pos++]
-  if (t == "") return 1
-  if (t == "!") return knot(un())
-  if (t == "(" || t == "{") { v = alt(); if (tok[pos] == ")" || tok[pos] == "}") pos++; return v }
-  return atomv(t)
+# a target list (selector_list, DejaGnu's own dg-process-target): each word a triple's pattern, never a keyword
+function tlist(s, d,   n, i) {
+  n = elems(s, d)
+  for (i = 1; i <= n; i++) if (glob(el[d, i])) return 1
+  return 0
 }
-function conj(   v, w) {
-  v = un()
-  while (tok[pos] == "&&") { pos++; w = un(); v = kand(v, w) }
-  return v
+# selector_opd: one word is dg-process-target-1's (a keyword, else a triple), several a braced expression
+function opd(op, d) {
+  op = trim(op)
+  if (op ~ /[ \t\n]/) return sexpr(op, d + 1)
+  if (op == "") return tlist(op, d + 1)
+  return word(op)
 }
-function alt(   v, w, t) {
-  v = conj()
-  while (1) {
-    t = tok[pos]
-    if (t == "||") { pos++; w = conj(); v = kor(v, w) }
-    else if (pos <= ntok && t != ")" && t != "}" && t != "&&") { w = conj(); v = kor(v, w) }
-    else break
+# selector_expression (target-supports-dg.exp): `! A`, `A && B` and `A || B` of two or three elements, any-opts and no-opts
+# (the flags', unknown here); any other list a target list
+function sexpr(e, d,   n, a, b, o) {
+  n = elems(e, d)
+  if (n >= 2 && (el[d, 1] == "any-opts" || el[d, 1] == "no-opts")) { unknown = unknown (unknown == "" ? "" : " ") el[d, 1]; return 2 }
+  if (n == 2 && el[d, 1] == "!") return knot(opd(el[d, 2], d))
+  if (n == 3 && (el[d, 2] == "&&" || el[d, 2] == "||")) {
+    o = el[d, 2]; b = el[d, 3]; a = opd(el[d, 1], d)
+    return o == "&&" ? kand(a, opd(b, d)) : kor(a, opd(b, d))
   }
-  return v
+  return tlist(e, d)
+}
+# dg-process-target-1's `target REST`: one word a keyword (or a triple), a braced REST its first element's expression, any other
+# REST a target list
+function selector(rest) {
+  rest = trim(rest)
+  if (rest !~ /[ \t\n]/ && rest !~ /^\{/) return rest == "" ? 0 : word(rest)
+  if (rest ~ /^\{/ && rest ~ /\}$/) { elems(rest, 0); return sexpr(el[0, 1], 1) }
+  return tlist(rest, 0)
 }
 
 function stdof(flags, std,   n, i, a) {
   n = split(flags, a, /[ \t]+/)
   for (i = 1; i <= n; i++) {
-    if (a[i] ~ /^-std=/) std = substr(a[i], 6)
+    if (a[i] ~ /^--?std=/) { std = a[i]; sub(/^--?std=/, "", std) }
     else if (a[i] == "-ansi") std = "c++98"
   }
   return std
@@ -136,7 +188,7 @@ BEGIN {
       sel = trim(braced(rest)); if (blen < 0) { err = "an unterminated selector: " line; break }
       if (sel !~ /^target([ {]|$)/) { err = "a selector that is not a target list: " line; break }
       unknown = ""
-      tokenize(substr(sel, 7)); v = alt()
+      ys0 = stdyears(f0); ys1 = stdyears(f1); v = selector(substr(sel, 7))
       if (v == 2) words = words (words == "" ? "" : " ") unknown
     } else if (rest !~ /^\}/) { err = "a directive of another form: " line; break }
     arg = trim(arg)

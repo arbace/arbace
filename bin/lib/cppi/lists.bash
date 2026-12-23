@@ -46,12 +46,13 @@ cppi_extract() {
   tar -xJf "$t" -C "$root/.tmp/cppi/gcc" gcc-15.2.0/libstdc++-v3/testsuite gcc-15.2.0/gcc/testsuite/g++.dg
 }
 
-# the options a test's directives give both compilers (the modelled ones), in their order, each followed by one space (the IR
+# the options a test's directives give both compilers (the modelled ones, each spelling matched whole: the reader's CP3; and
+# -faligned-new=N), in their order, each followed by one space (the IR
 # records' keys hold ARGS as written). c-options-cpp-1223 (main's rulings, built as recommended, not ruled by the user): and the
 # ones the run route refuses by name (bin/lib/cppi/route.bash's cppi_run_refusal), so that the refusal names them:
 # -fpermissive; an -fabi-version= other than g++ 15.2's default (c-family/c-opts.cc: latest_abi_version and default_abi_version
 # 20, 0 the latest, a larger one warned of and 20 used) and an -fabi-compat-version= other than its default 13
-# (abi_compat_default); the last -O level other than -O0 of a program PATH whose text names __OPTIMIZE__ or __NO_INLINE__
+# (abi_compat_default); the last -O level other than -O0 of a program PATH whose code (comments and literals aside) names __OPTIMIZE__ or __NO_INLINE__
 # (neither side is given an -O level: the judge's -O0 is C's rule, so such a program's own text is not the one its test meant);
 # -funsigned-bitfields and -fno-signed-bitfields (C's table refuses them for C++, :layout); C's :instr row (cppi_instr) and every -f(no-)sanitize spelling (C's
 # table, :instr: a run with no report is not the test the option asks for); the last of -frange-for-ext-temps and
@@ -61,6 +62,10 @@ cppi_extract() {
 # c-options-cpp-1223 (main's third rulings, built as recommended, not ruled by the user): C's table's instrumentation row besides the
 # sanitizers (arbace.repr.c.host/option-rules, :instr: calls the program does not make, files it does not write), refused by name
 cppi_instr='^(-finstrument-functions.*|-fprofile-arcs|-ftest-coverage|--coverage|-coverage|-fprofile-generate.*|-fcondition-coverage|-fpath-coverage|-pg|-p|-mfentry.*|-mrecord-mcount|-mnop-mcount|-minstrument-return=.*|-mrecord-return)$'
+# the reader's CP2: whether the program PATH's own text, its comments and literals left out (bin/lib/cppi/code.awk), matches ERE
+cppi_code_names() { # cppi_code_names PATH ERE
+  [ "$(awk -f "$root/bin/lib/cppi/code.awk" "$1" | grep -c -E "$2")" != 0 ]
+}
 cppi_std_year() { # cppi_std_year STD: its year, C++17's when it names none
   case $1 in
     *98|*03) echo 1998 ;; *11|*0x) echo 2011 ;; *14|*1y) echo 2014 ;; *17|*1z) echo 2017 ;; *20|*2a) echo 2020 ;;
@@ -80,7 +85,7 @@ cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
     esac
     i=$((i + 1))
   done
-  if [ "$lasto" = -O0 ] || [ -z "$p" ] || [ $at -lt 0 ] || ! grep -q -E '__OPTIMIZE|__NO_INLINE__' "$p"; then at=-1; fi
+  if [ "$lasto" = -O0 ] || [ -z "$p" ] || [ $at -lt 0 ] || ! cppi_code_names "$p" '__OPTIMIZE|__NO_INLINE__'; then at=-1; fi
   if [ $rfe -ge 0 ]; then
     if [ "${toks[rfe]}" = -frange-for-ext-temps ]; then v=1; else v=0; fi
     [ $v = $((y >= 2023 ? 1 : 0)) ] && rfe=-1
@@ -91,7 +96,7 @@ cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
   fi
   i=0
   for o in ${toks[@]+"${toks[@]}"}; do
-    if [[ $o =~ ^-(D|U|f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates)) ]] \
+    if [[ $o =~ ^-(D.*|U.*|f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates)|faligned-new=[0-9]+)$ ]] \
        || [[ $o =~ ^-f(no-)?sanitize ]] || [[ $o =~ $cppi_instr ]] || [ "$o" = -fpermissive ] || [ "$o" = -funsigned-bitfields ] || [ "$o" = -fno-signed-bitfields ] \
        || [ $i = $at ] || [ $i = $rfe ] || [ $i = $seo ]; then out+="$o "
     elif [[ $o =~ ^-fabi-version=([0-9]+)$ ]]; then n=$((10#${BASH_REMATCH[1]})); [ $n = 0 ] || [ $n -ge 20 ] || out+="$o "
@@ -105,8 +110,9 @@ cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
 # c-options-cpp-1223 (main's rulings 1 and 2, built as recommended, not ruled by the user): the run lists' rows from
 # ID<TAB>STD<TAB>PATH lines (STD the corpus's default or the dg-do selector's), PREFIX before each ARGS: every dg-options and
 # dg-additional-options directive of PATH read as DejaGnu does (bin/lib/cppi/dgopts.awk), a target-selected one counted when its
-# selector holds on the reference host (test/cpp/dg-targets.edn's effective targets, then test/c/dg-targets.edn's, its triple);
-# STD the last -std= or -ansi (c++98) of them. A directive whose selector names what neither table decides fails the list, the
+# selector holds on the reference host, as target-supports-dg.exp reads it (test/cpp/dg-targets.edn's effective targets, then
+# test/c/dg-targets.edn's, its triple; c++NN at the flags so far: the reader's CP1);
+# STD the last -std=, --std= or -ansi (c++98) of them. A directive whose selector names what neither table decides fails the list, the
 # program and the names named, when it would change the program's STD or ARGS (counted or not); one that changes neither is left.
 cppi_dg_atoms() {
   local f

@@ -23,7 +23,8 @@ cppi_route_modelled() { # cppi_route_modelled ARGS: 0 when every option of ARGS 
 # (arbace.cpp.check's ir-row; test/cpp/divergences.edn's permissive and option-refused). ARGS reach here through cppi_opts
 # (bin/lib/cppi/lists.bash), which gives an -fabi-version=, an -fabi-compat-version=, an -O level, -f(no-)range-for-ext-temps and
 # -fstrong-eval-order's spellings only when they are refused (not the default).
-# The allow-list's C++ column says the same of our own route (arbace.repr.c.host/option-rules).
+# The allow-list's C++ column says the same of our own route (arbace.repr.c.host/option-rules, its :std-default rows at the
+# program's standard; the reader's CP3), each spelling matched whole on both sides.
 cppi_run_refusal() { # cppi_run_refusal ARGS PATH: the first refused option's `OPTION: WHY`, nothing when none
   local o p=$2
   : "${cppi_instr:?cppi_run_refusal: bin/lib/cppi/lists.bash first (cppi_instr)}"
@@ -43,7 +44,7 @@ cppi_run_refusal() { # cppi_run_refusal ARGS PATH: the first refused option's `O
            echo "$o: instrumentation the program does not call, files it does not write (C's table, :instr): a run with no profile is not the test the option asks for"; return
          fi ;;&
       -fno-threadsafe-statics)
-        if grep -q -E '<thread>|<future>|pthread|std::(j?thread|async)' "$p"; then
+        if cppi_code_names "$p" '<thread>|<future>|pthread|std::(j?thread|async)'; then
           echo "$o: local statics initialised without a guard in a program that starts threads"; return
         fi ;;
     esac

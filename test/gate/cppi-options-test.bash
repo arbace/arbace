@@ -10,6 +10,9 @@
 #  - bin/lib/cppi/route.bash's cppi_run_refusal: the options the run route refuses by name, whatever CPPI_ROUTE (rulings 4-6)
 #  - arbace.cpp.check/run-judge: a refused program's row `option-refused OPTION: WHY`, in test/cpp/divergences.edn's classes
 #    permissive (-fpermissive) and option-refused (the rest)
+#  - the reader's CP1-CP3: selectors as target-supports-dg.exp reads them (c++NN at the flags so far, two or three elements an
+#    expression, any other list target triples), --std= as -std=; a comment or a literal naming __OPTIMIZE__, __NO_INLINE__ or
+#    threads is not the program's (bin/lib/cppi/code.awk); -faligned-new=N kept, every spelling matched whole
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -66,6 +69,28 @@ c prof.C '// { dg-options "-fprofile-arcs -ftest-coverage" }'
 c pgen.C '// { dg-options "-fprofile-generate" }'
 c cov.C '// { dg-additional-options "--coverage -fcondition-coverage" }'
 c wabi.C '// { dg-options "-Wabi=11 -fabi-version=0" }'
+# the reader's CP1: selectors as target-supports-dg.exp reads them; c++NN at the flags so far; --std= read as -std=
+c c98only.C '// { dg-options "-std=c++98" }' '// { dg-additional-options "-DONLY" { target c++98_only } }'
+c c14then17.C '// { dg-options "-std=c++14" }' '// { dg-additional-options "-DS" { target c++17 } }'
+c c17down.C '// { dg-options "-std=c++11" }' '// { dg-additional-options "-DD" { target { c++17_down } } }' '// { dg-additional-options "-DE" { target { ! c++14 } } }'
+c twonames.C '// { dg-options "-DTWO" { target c++11 lp64 } }'
+c bracedtwo.C '// { dg-options "-DBT" { target { c++11 lp64 } } }'
+c bracedone.C '// { dg-options "-DBO" { target { c++11 } } }'
+c andnot.C '// { dg-options "-DAN" { target { c++17 && { ! c++20 } } } }'
+c andnot2.C '// { dg-options "-DAN2" { target { c++17 && ! c++20 } } }'
+c chain.C '// { dg-options "-DCH" { target { c++11 && lp64 && c++14 } } }'
+c oror.C '// { dg-options "-DOR" { target { ia32 || { lp64 && c++11 } } } }'
+c trilist.C '// { dg-options "-DTL" { target { *-*-mingw* *-*-linux* } } }'
+c tri2.C '// { dg-options "-DT2" { target *-*-darwin* x86_64-*-* } }'
+c dashstd.C '// { dg-options "--std=c++20" }'
+c dashsel.C '// { dg-options "--std=c++20" }' '// { dg-additional-options "-DX" { target c++20 } }'
+# the reader's CP2: a comment or a string naming __OPTIMIZE__ or __NO_INLINE__ is not the program's
+c optcomment.C '// { dg-options "-O2" }' '// this test once failed only without __OPTIMIZE__'
+c optstring.C '// { dg-options "-O1" }' 'const char *s = "__NO_INLINE__";'
+c optblock.C '// { dg-options "-Os" }' '/* #if __OPTIMIZE__' '   #endif */' "int n = 1'000;"
+c optcode.C '// { dg-options "-O2" }' 'const char *s = "x"; int f () { return __OPTIMIZE__; }'
+# the reader's CP3: one full match on both sides; -faligned-new=N kept
+c alnew.C '// { dg-additional-options -faligned-new=2 }'
 want() { # NAME STD ARGS
   local got; got=$(awk -F'\t' -v i="gxx-dg-run/$1" '$1 == i { print $2 "|" $3 }' "$t/gxx.tsv")
   [ "$got" = "$2|$3" ] && ok "run list: $1: $2 [$3]" || no "run list: $1: [$got], want [$2|$3]"
@@ -111,6 +136,25 @@ if ( run_list_gxxdg ) > "$t/gxx.tsv" 2> "$t/gxx.err"; then
   want pgen.C gnu++17 "-fprofile-generate "
   want cov.C gnu++17 "--coverage -fcondition-coverage "
   want wabi.C gnu++17 ""
+  want c98only.C c++98 "-DONLY "
+  want c14then17.C c++14 ""
+  want c17down.C c++11 "-DE "
+  want twonames.C gnu++17 ""
+  want bracedtwo.C gnu++17 ""
+  want bracedone.C gnu++17 ""
+  want andnot.C gnu++17 "-DAN "
+  want andnot2.C gnu++17 ""
+  want chain.C gnu++17 ""
+  want oror.C gnu++17 "-DOR "
+  want trilist.C gnu++17 "-DTL "
+  want tri2.C gnu++17 "-DT2 "
+  want dashstd.C c++20 ""
+  want dashsel.C c++20 ""
+  want optcomment.C gnu++17 ""
+  want optstring.C gnu++17 ""
+  want optblock.C gnu++17 ""
+  want optcode.C gnu++17 "-O2 "
+  want alnew.C gnu++17 "-faligned-new=2 "
 else
   no "run list: the planted tree failed: $(cat "$t/gxx.err")"
 fi
@@ -164,6 +208,10 @@ refusal "-fprofile-arcs -ftest-coverage " "$t/plain.C" '^-fprofile-arcs: '
 refusal "-ftest-coverage " "$t/plain.C" '^-ftest-coverage: '
 refusal "-fprofile-generate=dir " "$t/plain.C" '^-fprofile-generate=dir: '
 refusal "--coverage " "$t/plain.C" '^--coverage: '
+printf '// pthread and std::thread named in a comment alone\nconst char *s = "<thread>";\nint main () {}\n' > "$t/tsthr.C"
+refusal "-fno-threadsafe-statics " "$t/tsthr.C" ''
+printf '#include "pthread.h"\nint main () {}\n' > "$t/tsinc.C"
+refusal "-fno-threadsafe-statics " "$t/tsinc.C" '^-fno-threadsafe-statics: '
 
 # ---- run-judge: a refused program's row and its class
 mkdir -p "$t/j/gxx-dg-run" "$t/j/files/gxx-dg-run/eh/spec5.C" "$t/j/files/gxx-dg-run/abi/m.C"
