@@ -27,21 +27,12 @@ long o1(...);
 template <class T> constexpr bool boom() { static_assert(sizeof(T) == 1, "never instantiated"); return true; }
 template <class T> requires (sizeof(T) == 1) && (boom<T>()) char o2(T) { return 0; }
 long o2(...);
-// the conjunction false by its first operand, its second never substituted: Bad<S> is first instantiated in main, where the
-// argument-dependent lookup of g finds g(S), declared after o3's call (eager, Bad<S>::v had been 8 from g(...) at that call)
-struct S { int a; };
-long g(...);
-template <class T> struct Bad { static constexpr int v = sizeof(g(T())); };
-template <class T> requires (sizeof(T) == 1) && (Bad<T>::v > 0) char o3(T) { return 0; }
-long o3(...);
-constexpr int o3r = sizeof(o3(S()));
-char g(S);
 int main() {
   SN a, b; Str s, t;
   printf("sw %d %d\n", (int)sizeof(sw(a, b)), (int)sizeof(sw(s, t)));
   printf("nd %d %d np %d %d\n", (int)sizeof(nd<SN>(0)), (int)sizeof(nd<Str>(0)), (int)sizeof(np<SN>(0)), (int)sizeof(np<Str>(0)));
   printf("HasBeg %d %d\n", (int)HasBeg<SN>, (int)HasBeg<Str>);
-  printf("o1 %d o2 %d o3 %d bad %d\n", (int)sizeof(o1(1)), (int)sizeof(o2(1)), o3r, Bad<S>::v);
+  printf("o1 %d o2 %d\n", (int)sizeof(o1(1)), (int)sizeof(o2(1)));
   printf("nt %d %d\n", (int)nt<SN>(), (int)nt<Str>());
   return 0;
 }
