@@ -30430,8 +30430,16 @@ llvm-native's census, llvm-rust) and N9 (haskell, scheme).
 - **passes-diff** (§34.14) was read, not changed: each text of LIST and each route has its row or a fault by name, and a run of
   no text fails. No row of N holds it.
 
-Open, main's (on this helper): python-run's --only (bin/lib/core/python-run, about line 253) and ocaml-run's
-(bin/lib/core/ocaml-run, about line 72), the Python and OCaml crops' work. amd64's meaning (arbace.kernel.asm.amd64-judge, its
+**The rest** (judges-named-2-1223, built as recommended, not ruled by the user). python-run's and ocaml-run's --only; jsi check's,
+jsi bun check's and jsi page --samples' (a name of none ran nothing and the rest passed); llvmi record-ref's, hsi record-ref's,
+lib-stg's, repr-clojure check's (a line of no corpus), goi's net/http --list, cppi lower-corpus' and codegen-gen's --only-list,
+jvmi's and java-check's --list, pyi check's --corpus and --only, si srfi's N, wai go's --list: each fails a name it has none of,
+by name. ci check's and cppi check's lists are read by `named_copy` (their plans compared whole lines, so `ID  # a note` named
+nothing while the whole-check passed it). si's --only, wai check's, wai go's and repr-wasm wast's refuse a list that names nothing
+(si's ran the whole corpus). Rows: N12; none holds repr-wasm wast's.
+
+Open: a path repr-clojure's --only names that its corpus lacks is counted "left", not failed (arbace.repr.clojure, the
+roundtrip); amd64's meaning (arbace.kernel.asm.amd64-judge, its
 lines 482 and 817) goes with main's own cure of that file, mach-read-1223 (653c344093).
 
 Every row of N that plants a fault fails at 6475429402 (before this branch) and passes at the branch's tip; the rows that pass
