@@ -1,0 +1,352 @@
+#!/bin/bash
+# Random programs of the flat dialect written as itself (doc/core/SPEC.md §51; flat-diff-1223): arbace.kernel.flatdiff's seeds, each a
+# node program and its unit, run by every road and held to ci's run of the node program, the oracle.
+# Usage: bin/core-kernel flat-diff [--family F,...] [--from S] [--count N] [--roads R,...] [--jobs J] [--keep]
+#                                 | --kept | --pack DIR [--family F,...] [--from S] [--count N]
+#          the seeds S..S+N-1 (default 0, 20) of each family F (default all: arbace.kernel.flatdiff families), each by the roads R (default
+#          ci,eval,go,native-off,native-block,native-loop): ci (flatrun --nodes, the oracle), eval (the evaluator, flatrun UNIT), go (flatc's
+#          Go: arbace.kernel.flataot's translation, built by Go's toolchain into one executable a family), native-off, native-block,
+#          native-loop (the native emitter for this host's instruction set, its register allocator off, by block, by loop; flatrun --native).
+#          A road ROAD+NAME is ROAD with a planted fault, which the run must catch (a fault of that road): eval+add-sub, eval+if-swap,
+#          eval+label-skip (flatrun --mutate), go+NAME and native-*+NAME (arbace.kernel.flatdiff plants)
+#          --kept: test/core/kernel/flat-diff-kept.txt's seeds (seed FAMILY SEED SHA256-of-the-node-text) by its roads (roads R,...: the
+#            plants among them) on this host, then the judge's own controls (a row missing, a status, an output, a throw, a road
+#            silent, ci against the generator), each a fault: core-flat-sample's, at most 30 s
+#          --pack DIR: the seeds' node programs and units, their amd64 images (off and loop), flatc's Go built for amd64, a flatrun built for
+#            amd64, ci's rows (the expected), and run.sh, for an amd64 host (README, SHA256SUMS)
+#        A fault: a road's status or output other than ci's; ci's status other than the generator's; a row missing; a road that threw (an
+#        emission's error, a translation's error); Go's build failed. A translation flatc refuses by name is counted by its class, no fault.
+# Writes ${CORE_KERNEL_WORK:-.tmp/core-kernel}/flat-diff/FAMILY: g/ (the seeds), ROAD.tsv (ROAD ID STATUS SHA BYTES FAULT), faults.tsv
+# (ROAD ID WHY), refused.tsv (ROAD CLASS N), steps.tsv (the native roads' operations left to the evaluator); images and Go removed once
+# judged unless --keep. FD_TIMEOUT: a run's seconds (default 20; --kept's 5, its programs a few milliseconds each).
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+ulimit -c 0
+export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
+flat_exe=$root/.tmp/core-flat/flatrun go=${ARBACE_GOROOT:-/root/tamago-go}/bin/go
+case $(uname -m) in x86_64) isa=amd64 ;; *) isa=arm64 ;; esac
+base=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel}/flat-diff
+kept_list=$root/test/core/kernel/flat-diff-kept.txt
+fams= from=0 count=20 roads=ci,eval,go,native-off,native-block,native-loop jobs=${CORE_KERNEL_JOBS:-3} keep= mode=run pack=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --family) fams=$2; shift 2 ;;
+    --from) from=$2; shift 2 ;;
+    --count) count=$2; shift 2 ;;
+    --roads) roads=$2; shift 2 ;;
+    --jobs) jobs=$2; shift 2 ;;
+    --keep) keep=1; shift ;;
+    --kept) mode=kept; shift ;;
+    --pack) mode=pack; pack=$2; shift 2 ;;
+    *) sed -n '4,25p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+  esac
+done
+fd_timeout_given=${FD_TIMEOUT:+1}
+export FD_TIMEOUT=${FD_TIMEOUT:-20}
+
+fd_tool() { (cd "$root" && arbace_tool -m arbace.kernel.flatdiff "$@") 2> >(grep -v 'Reflection warning\|recur arg\|Auto-boxing' >&2); }
+
+# fd_one ROAD ID ARG...: one run of ARG... in a fresh directory on an empty standard input: ROAD ID STATUS SHA BYTES FAULT
+fd_one() {
+  local road=$1 id=$2 rd st; shift 2
+  rd=$(mktemp -d "$TMPDIR/fd.XXXXXX") || { printf '%s\t%s\tno-rundir\t-\t0\tno run directory\n' "$road" "$id"; return; }
+  : > "$rd/in"
+  (cd "$rd" && timeout "$FD_TIMEOUT" "$@" < "$rd/in" > "$rd/out" 2> "$rd/err"); st=$?
+  [ $st = 124 ] && st=timeout
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$road" "$id" "$st" "$(sha256sum < "$rd/out" | cut -c1-64)" "$(wc -c < "$rd/out")" \
+    "$(grep -m1 '^flatrun: \(fault\|internal\)\|^fatal error: \|^runtime: \|^panic: \|^unexpected \|^SIGILL\|^SIGSEGV\|^flatdiff: ' "$rd/err" | cut -c1-200 | tr '\t' ' ')" \
+    "$(od -An -tx8 -N8 "$rd/out" | tr -d ' \n')"
+  rm -rf "$rd"
+}
+
+# fd_shard W MOD EXE [GOARCH]: MOD/progs' packages (translate.tsv's ok rows) built by Go's toolchain into EXE (os.Args[1] the package)
+fd_shard() {
+  local w=$1 m=$2 exe=$3 arch=${4:-} p
+  mkdir -p "$m/shard"
+  for p in ci crt emu x86i cix86; do [ -d "$m/$p" ] || cp -r "$root/.tmp/core-flat/go/$p" "$m/"; done
+  printf 'module arbace\n\ngo 1.27\n' > "$m/go.mod"
+  awk -F'\t' '$3 == "ok" { print $2 }' "$m/translate.tsv" > "$m/built"
+  {
+    echo 'package main'; echo; echo 'import ('; echo '	"os"'
+    while read -r p; do echo "	$p \"arbace/progs/$p\""; done < "$m/built"
+    echo ')'; echo; echo 'func main() {'; echo '	switch os.Args[1] {'
+    while read -r p; do echo "	case \"$p\":"; echo "		$p.Main(os.Args[2:])"; done < "$m/built"
+    echo '	}'; echo '	println("flatdiff: internal: no package", os.Args[1])'; echo '	os.Exit(70)'; echo '}'
+  } > "$m/shard/main.go"
+  (cd "$m" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$root/.tmp/core-flat/gocache GOMAXPROCS=4 ${arch:+GOARCH=$arch} \
+     "$go" build -p 2 -trimpath -o "$exe" ./shard) > "$m.build.log" 2>&1
+}
+
+# fd_make W ROADS [ISA]: the roads' images and Go of W/g/list.tsv made in one tool process (each native road's emission, each go road's
+# translation, a plant in where the road names one), then each go road built
+fd_make() {
+  local w=$1 rs=$2 i=${3:-$isa} js=() r m b pn l x
+  for r in ${rs//,/ }; do
+    b=${r%%+*}; pn=; [ "$b" = "$r" ] || pn=${r#*+}
+    # a road held to some seeds alone (W/ROAD.only, an ID a line): its list W/ROAD.list
+    l=; if [ -f "$w/$r.only" ]; then l=$w/$r.list; awk -F'\t' 'NR == FNR { o[$1] = 1; next } $1 in o' "$w/$r.only" "$w/g/list.tsv" > "$l"; fi
+    x=${pn:+:$pn}; [ -z "$l" ] || x=":$pn:$l"
+    case $b in
+      native-*) m=$w/$r; rm -rf "$m"; mkdir -p "$m"; js+=("native:$i:${b#native-}:$m$x") ;;
+      go) m=$w/$r; rm -rf "$m"; mkdir -p "$m/progs"; js+=("go:$m:$jobs$x") ;;
+    esac
+  done
+  [ ${#js[@]} = 0 ] || fd_tool make "$w/g/list.tsv" "${js[@]}" > "$w/make.log" || return 1
+  for r in ${rs//,/ }; do
+    case $r in go|go+*) fd_shard "$w" "$w/$r" "$w/$r.exe" "${4:-}" || echo "go build failed: $(grep -m1 . "$w/$r.build.log")" > "$w/$r/failed" ;; esac
+  done
+  return 0
+}
+
+# fd_roads W ROADS: each raised program run by each road: W/ROAD.tsv
+fd_roads() {
+  local w=$1 rs=$2 r b pn src
+  awk -F'\t' 'NF == 4' "$w/g/list.tsv" > "$w/raised.tsv"
+  export -f fd_one; export flat_exe w TMPDIR
+  for r in ${rs//,/ }; do
+    b=${r%%+*}; pn=; [ "$b" = "$r" ] || pn=${r#*+}
+    # a road held to some seeds alone: those (W/ROAD.raised)
+    src=$w/raised.tsv; [ -f "$w/$r.only" ] && { src=$w/$r.raised; awk -F'\t' 'NR == FNR { o[$1] = 1; next } $1 in o' "$w/$r.only" "$w/raised.tsv" > "$src"; }
+    case $b in
+      ci) awk -F'\t' '{ print $1 "\t" $2 }' "$w/raised.tsv" | xargs -P "$jobs" -L1 bash -c 'fd_one ci "$1" "$flat_exe" --nodes "$2"' _ ;;
+      eval) awk -F'\t' '{ print $1 "\t" $3 }' "$src" | xargs -P "$jobs" -L1 bash -c 'fd_one '"$r"' "$1" "$flat_exe" '"${pn:+--mutate $pn}"' "$2"' _ ;;
+      go) [ -x "$w/$r.exe" ] && awk -F'\t' '$3 == "ok" { print $1 "\t" $2 }' "$w/$r/translate.tsv" \
+            | xargs -P "$jobs" -L1 bash -c 'fd_one '"$r"' "$1" "$w/'"$r"'.exe" "$2"' _ ;;
+      native-*) awk -F'\t' 'NR == FNR { if ($2 == "ok") ok[$1] = 1; next } ($1 in ok) { print $1 "\t" $3 }' "$w/$r/emit.tsv" "$src" \
+                  | xargs -P "$jobs" -L1 bash -c 'fd_one '"$r"' "$1" "$flat_exe" --native "$w/'"$r"'/$1.img" "$2"' _ ;;
+    esac | sort > "$w/$r.tsv"
+  done
+}
+
+# fd_judge W ROADS: W/faults.tsv (ROAD ID WHY) and W/refused.tsv (ROAD CLASS N) from the roads' rows, ci's the reference
+fd_judge() {
+  local w=$1 rs=$2 r
+  : > "$w/faults.tsv"; : > "$w/refused.tsv"
+  awk -F'\t' 'NF != 4 { print "generator\t" $1 "\t" $2 }' "$w/g/list.tsv" >> "$w/faults.tsv"
+  for r in ${rs//,/ }; do
+    case $r in
+      native-*) [ -f "$w/$r/emit.tsv" ] || { printf '%s\t-\tno emission (make.log)\n' "$r" >> "$w/faults.tsv"; continue; }
+                awk -F'\t' -v r="$r" '$2 != "ok" { print r "\t" $1 "\tthrew: " $2 }' "$w/$r/emit.tsv" >> "$w/faults.tsv" ;;
+      go|go+*) [ -f "$w/$r/translate.tsv" ] || { printf '%s\t-\tno translation (make.log)\n' "$r" >> "$w/faults.tsv"; continue; }
+          awk -F'\t' -v r="$r" '$3 == "error" { print r "\t" $1 "\tthrew: " $5 }' "$w/$r/translate.tsv" >> "$w/faults.tsv"
+          awk -F'\t' -v r="$r" '$3 == "refused" { n[$4]++ } END { for (c in n) print r "\t" c "\t" n[c] }' "$w/$r/translate.tsv" >> "$w/refused.tsv"
+          [ -f "$w/$r/failed" ] && printf '%s\t-\t%s\n' "$r" "$(cat "$w/$r/failed")" >> "$w/faults.tsv" ;;
+    esac
+    # a row a raised program (go's refused ones and the ones that threw excepted, judged above), each as ci's; ci's as the generator's,
+    # and ci's own output its program's (main's first word the seed: a reference that ran another thing, or nothing, is a fault by name);
+    # the bytes of ci's output each road compared, W/ROAD.ref
+    awk -F'\t' -v r="$r" -v rf="$w/$r/translate.tsv" -v ef="$w/$r/emit.tsv" -v lf="$( [ -f "$w/$r.raised" ] && echo "$w/$r.raised" || echo "$w/raised.tsv")" -v cf="$w/ci.tsv" -v bf="$w/$r.ref" '
+      BEGIN { while ((getline l < rf) > 0) { split(l, a, "\t"); if (a[3] != "ok") skip[a[1]] = 1 }
+              while ((getline l < ef) > 0) { split(l, a, "\t"); if (a[2] != "ok") skip[a[1]] = 1 }
+              while ((getline l < lf) > 0) { split(l, a, "\t"); want[a[1]] = a[4] }
+              while ((getline l < cf) > 0) { split(l, a, "\t"); cs[a[2]] = a[3]; csha[a[2]] = a[4]; cb[a[2]] = a[5] } }
+      { got[$2] = 1
+        if (r == "ci") {
+          s = $2; sub(/.*-/, "", s)
+          if ($5 < 8 || $7 != sprintf("%016x", s)) print r "\t" $2 "\tthe reference broken: its output (" $5 " bytes) does not begin with the seed " s
+          else ref += $5
+          if ($3 != want[$2]) print r "\t" $2 "\tstatus " $3 ", the generator'"'"'s " want[$2] " " $6 }
+        else if (!($2 in cs)) print r "\t" $2 "\tno row of ci to judge it by"
+        else if ($3 != cs[$2]) print r "\t" $2 "\tstatus " $3 ", ci'"'"'s " cs[$2] " " $6
+        else if ($4 != csha[$2]) print r "\t" $2 "\toutput differs from ci'"'"'s (" $5 " bytes) " $6
+        else ref += cb[$2] }
+      END { for (i in want) if (!(i in got) && !(i in skip)) print r "\t" i "\tmissing: no row"
+            if (ref == 0 && r !~ /\+/) print r "\t-\tnothing compared: 0 bytes of ci'"'"'s output"
+            print ref + 0 > bf }' "$w/$r.tsv" >> "$w/faults.tsv"
+  done
+}
+
+# fd_steps W: the native roads' operations left to the evaluator, by operation and reason: W/steps.tsv ROAD WHAT N
+fd_steps() {
+  local w=$1 r
+  : > "$w/steps.tsv"
+  for r in "$w"/native-*/; do
+    [ -d "$r" ] || continue
+    cat "$r"*.img.tsv | awk -F'\t' -v r="$(basename "$r")" '$3 == "step" { s = $4; sub(/ of [^ ]*$/, "", s); n[s]++ } END { for (k in n) print r "\t" k "\t" n[k] }' >> "$w/steps.tsv"
+  done
+}
+
+# fd_verdict W ROADS LABEL: the faults said; 0 when no road without a plant has a fault and each road with one has
+fd_verdict() {
+  local w=$1 rs=$2 r bad=0
+  awk -F'\t' '{ printf "   FAULT %s %s: %s\n", $1, $2, substr($3, 1, 200) }' "$w/faults.tsv" | awk -F'[ :]+' '{ n[$3]++ } n[$3] <= 5' | head -40
+  awk -F'\t' '{ printf "   refused %s %s: %s\n", $1, $2, $3 }' "$w/refused.tsv"
+  for r in ${rs//,/ }; do
+    case $r in
+      # a plant is caught by a status or an output that differs, never by a row missing or a throw
+      *+*) if awk -F'\t' -v r="$r" '$1 == r && $3 ~ /^(status |output differs)/ { f = 1 } END { exit !f }' "$w/faults.tsv"; then echo "   ok   planted $r: caught ($(awk -F'\t' -v r="$r" '$1 == r && $3 ~ /^(status |output differs)/' "$w/faults.tsv" | wc -l) programs)"
+           else echo "   FAIL planted $r: no program catches it"; bad=1; fi ;;
+      *) ! awk -F'\t' -v r="$r" '$1 == r { f = 1 } END { exit !f }' "$w/faults.tsv" || bad=1 ;;
+    esac
+  done
+  awk -F'\t' '$1 == "generator" { f = 1 } END { exit !f }' "$w/faults.tsv" && bad=1
+  echo "flat-diff $3: $(wc -l < "$w/raised.tsv") programs, roads $rs: $(awk -F'\t' '$1 !~ /\+/' "$w/faults.tsv" | wc -l) faults$(cut -f1 "$w/faults.tsv" | sort | uniq -c | awk '{ printf "%s%s %s", (s ? ", " : " ("), $2, $1; s = 1 } END { if (s) printf ")" }'); $(cat "$w"/*.ref | awk '{ s += $1 } END { print s + 0 }') bytes of ci's output compared"
+  return $bad
+}
+
+# fd_family FAMILY: generated, made, run, judged
+fd_family() {
+  local f=$1 w=$base/$1 t0 rc
+  t0=$(date +%s)
+  rm -rf "$w"; mkdir -p "$w/g"
+  fd_tool gen "$f" "$from" "$count" "$w/g" > "$w/gen.log" || cat "$w/gen.log"
+  fd_make "$w" "$roads" || { echo "   FAIL flat-diff $f: the roads' making failed (make.log)"; tail -3 "$w/make.log"; return 1; }
+  fd_roads "$w" "$roads"
+  fd_judge "$w" "$roads"; fd_steps "$w"
+  fd_verdict "$w" "$roads" "$f $from..$((from + count - 1))"; rc=$?
+  echo "   ($(( $(date +%s) - t0 )) s)"
+  [ -n "$keep" ] || rm -rf "$w"/native-*/*.img "$w"/go*/
+  return $rc
+}
+
+run_fd() {
+  local f rc=0
+  [ -n "$fams" ] || fams=$(fd_tool families | tr ' ' ,)
+  "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
+  for f in ${fams//,/ }; do fd_family "$f" || rc=1; done
+  return $rc
+}
+
+# fd_judge_controls W ROADS: the judge's own controls over the kept run W (whose roads without a plant passed): each a copy of its rows
+# changed, judged again, which must give a fault
+fd_judge_controls() {
+  local w=$1 rs=$2 c m n rc=0 id
+  id=$(head -1 "$w/raised.tsv" | cut -f1)
+  for c in "eval missing" "eval status" "eval output" "native-off threw" "go silent" "ci generator" "ci broken" "ci missing"; do
+    m=$w/jc/${c// /-}; rm -rf "$m"; mkdir -p "$m"
+    cp -r "$w/g" "$w"/*.tsv "$m/"; mkdir -p "$m/native-off" "$m/go"
+    cp "$w/native-off/emit.tsv" "$m/native-off/"; cp "$w/go/translate.tsv" "$m/go/"
+    case $c in
+      "eval missing") sed -i "/\t$id\t/d" "$m/eval.tsv" ;;
+      "eval status") sed -i "s/^\(eval\t$id\t\)[^\t]*/\170/" "$m/eval.tsv" ;;
+      "eval output") sed -i "s/^\(eval\t$id\t[^\t]*\t\)./\1x/" "$m/eval.tsv" ;;
+      "native-off threw") sed -i "s/^\($id\t\)ok\t.*/\1error: java.lang.NullPointerException/" "$m/native-off/emit.tsv" ;;
+      "go silent") : > "$m/go.tsv" ;;
+      "ci generator") sed -i "s/^\($id\t[^\t]*\t[^\t]*\t\)[0-9]*/\1137/" "$m/raised.tsv" ;;
+      "ci broken") sed -i "s/^\(ci\t$id\t[^\t]*\t\)[^\t]*\t[^\t]*\t\([^\t]*\)\t.*/\1e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\t0\t\2\t/" "$m/ci.tsv" ;;
+      "ci missing") : > "$m/ci.tsv" ;;
+    esac
+    (fd_judge "$m" "ci,eval,go,native-off")
+    n=$(awk -F'\t' -v r="${c%% *}" '$1 == r || (r == "ci" && $1 == "ci")' "$m/faults.tsv" | wc -l)
+    if [ "$n" -gt 0 ]; then echo "   ok   the judge's control ($c): a fault"; else echo "   FAIL the judge's control ($c): no fault"; rc=1; fi
+  done
+  return $rc
+}
+
+# run_kept: core-flat-sample's (SPEC.md §51.7): the kept seeds, their node text the pinned one, by every road of the list and its plants;
+# then the judge's controls
+run_kept() {
+  local w=$base/kept t0 rc=0 rs
+  [ -n "$fd_timeout_given" ] || FD_TIMEOUT=5
+  t0=$(date +%s)
+  rm -rf "$w"; mkdir -p "$w/g"
+  rs=$(awk '$1 == "roads" { print $2 }' "$kept_list")
+  # a plant held to the seeds that catch it (lines `plant ROAD+NAME ID...`): W/ROAD+NAME.only
+  while read -r k r ids; do
+    [ "$k" = plant ] || continue
+    rs=$rs,$r; tr ' ' '\n' <<< "$ids" > "$w/$r.only"
+  done < "$kept_list"
+  # the native roads are this host's instruction set's; amd64's images are judged by the pack (on an amd64 host) and by core-native-decode
+  fd_tool gen-list "$kept_list" "$w/g" || rc=1
+  fd_make "$w" "$rs" || { echo "   FAIL flat-diff kept: the roads' making failed (make.log)"; tail -3 "$w/make.log"; return 1; }
+  fd_roads "$w" "$rs"; fd_judge "$w" "$rs"
+  fd_verdict "$w" "$rs" kept || rc=1
+  fd_judge_controls "$w" "$rs" || rc=1
+  rm -rf "$w"/native-*/*.img "$w"/go*/ "$w"/go*.exe
+  echo "flat-diff kept: $( [ $rc = 0 ] && echo passed || echo FAILED ) ($(( $(date +%s) - t0 )) s)"
+  return $rc
+}
+
+# run_pack DIR: an amd64 host's run of the seeds (README there)
+run_pack() {
+  local d=$pack f w rs=ci,go,native-off,native-loop
+  [ -n "$fams" ] || fams=$(fd_tool families | tr ' ' ,)
+  rm -rf "$d"; mkdir -p "$d/bin"
+  "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
+  (cd "$root/.tmp/core-flat/go" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$root/.tmp/core-flat/gocache GOMAXPROCS=4 GOARCH=amd64 \
+     "$go" build -p 2 -trimpath -ldflags "-X arbace/corecheck.Identity=$("$root/bin/lib/core/flat-build" --identity "$root/.tmp/core-flat/go")" \
+     -o "$d/bin/flatrun" ./flatrun) || { echo "flat-diff pack: flatrun for amd64 not built" >&2; return 1; }
+  # besides, float-rawnan: the float family with its NaNs printed as each road makes them (FLATDIFF_RAW_NAN), held to the VM's ci: whether
+  # ci's NaN, which §12.4 makes the one result, is the same on another instruction set (§51.6)
+  for f in ${fams//,/ } float-rawnan; do
+    w=$base/pack-$f; rm -rf "$w"; mkdir -p "$w/g"
+    if [ "$f" = float-rawnan ]; then (export FLATDIFF_RAW_NAN=1; fd_tool gen float "$from" "$count" "$w/g") > "$w/gen.log" || { cat "$w/gen.log"; return 1; }
+    else fd_tool gen "$f" "$from" "$count" "$w/g" > "$w/gen.log" || { cat "$w/gen.log"; return 1; }; fi
+    awk -F'\t' 'NF == 4' "$w/g/list.tsv" > "$w/raised.tsv"
+    fd_make "$w" "go,native-off,native-loop" amd64 amd64 || return 1
+    (fd_roads "$w" ci)
+    mkdir -p "$d/$f/native-off" "$d/$f/native-loop"
+    cp "$w"/g/*.core "$w"/g/*.nodes "$w"/g/*.map "$d/$f/"
+    cp "$w"/native-off/*.img "$w"/native-off/emit.tsv "$d/$f/native-off/"; cp "$w"/native-loop/*.img "$w"/native-loop/emit.tsv "$d/$f/native-loop/"
+    cp "$w/go.exe" "$d/$f/go.exe"; cut -f1,2,3 "$w/go/translate.tsv" > "$d/$f/translate.tsv"
+    awk -F'\t' -v OFS='\t' '{ print $2, $3, $4, $5, $7, $6 }' "$w/ci.tsv" > "$d/$f/expected.tsv"
+    rm -rf "$w"
+  done
+  cat > "$d/run.sh" <<'EOF'
+#!/bin/bash
+# flat-diff's pack on an amd64 host: each family's programs by flatc's Go (go.exe) and the native images (native-off, native-loop) on
+# bin/flatrun, and by ci (bin/flatrun --nodes) and the evaluator, held to expected.tsv (ci's rows on the VM: ID STATUS SHA BYTES FAULT).
+# Prints a line a difference and a count a family and road; exit 1 when any differs.
+cd "$(dirname "$0")" || exit 2
+bad=0
+one() { local st; : > "$t/in"; (timeout 20 "$@" < "$t/in" > "$t/out" 2> "$t/err"); st=$?; [ $st = 124 ] && st=timeout; echo "$st $(sha256sum < "$t/out" | cut -c1-64)"; }
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+# judge F ROAD ID ST SHA BYTES FIRST8: one row. The reference itself first: its output begins with the seed (main's first word), else it
+# is broken, by name; then the road's status and digest as the reference's. Adds the bytes compared to $cmp
+judge() {
+  local f=$1 road=$2 id=$3 st=$4 sha=$5 bytes=$6 first=$7 seed=${3##*-} r p
+  if [ "$first" != "$(printf '%016x' "$seed")" ] || [ "${bytes:-0}" -lt 8 ]; then echo "BROKEN reference $f/$id: its output ($bytes bytes) does not begin with the seed $seed"; return 1; fi
+  case $road in
+    ci) r=$(one bin/flatrun --nodes "$f/$id.nodes") ;;
+    eval) r=$(one bin/flatrun "$f/$id.core") ;;
+    go) p=$(awk -F'\t' -v i="$id" '$1 == i && $3 == "ok" { print $2 }' "$f/translate.tsv"); [ -n "$p" ] || return 2; r=$(one "$f/go.exe" "$p") ;;
+    native-*) [ -f "$f/$road/$id.img" ] || return 2; r=$(one bin/flatrun --native "$f/$road/$id.img" "$f/$id.core") ;;
+  esac
+  [ "$r" = "$st $sha" ] || { echo "DIFF $road $f/$id: $r, expected $st $sha"; return 1; }
+  cmp=$((cmp + bytes))
+}
+for f in */; do
+  f=${f%/}; [ -f "$f/expected.tsv" ] || continue
+  for road in ci eval go native-off native-loop; do
+    n=0 d=0 cmp=0
+    while IFS=$'\t' read -r id st sha bytes first _; do
+      judge "$f" "$road" "$id" "$st" "$sha" "$bytes" "$first"; rc=$?
+      [ $rc = 2 ] && continue
+      n=$((n + 1)); [ $rc = 0 ] || { d=$((d + 1)); bad=1; }
+    done < "$f/expected.tsv"
+    echo "$f $road: $n run, $d differ, $cmp bytes of the reference compared"
+    [ $cmp -gt 0 ] || { echo "FAULT $f $road: nothing of the reference compared"; bad=1; }
+  done
+done
+# the reference's own controls: a row whose expected output is another program's (its first word not the seed), and one whose digest
+# is not its run's, each a failure by name
+f=$(ls -d */ | head -1); f=${f%/}
+IFS=$'\t' read -r id st sha bytes first _ < "$f/expected.tsv"
+if judge "$f" ci "$id" "$st" "$sha" "$bytes" "ffffffffffffffff" > "$t/c1"; then echo "FAULT control: a broken reference passed"; bad=1; else echo "control ok: $(cat "$t/c1")"; fi
+if judge "$f" ci "$id" "$st" "0000$sha" "$bytes" "$first" > "$t/c2"; then echo "FAULT control: a wrong reference digest passed"; bad=1; else echo "control ok: $(cut -c1-60 "$t/c2")"; fi
+exit $bad
+EOF
+  chmod +x "$d/run.sh"
+  cat > "$d/README" <<EOF
+flat-diff-1223's pack for an amd64 host (doc/core/SPEC.md §51): random programs of the flat dialect written as itself, families
+$fams, seeds $from..$((from + count - 1)), generated on the arm64 VM by arbace.kernel.flatdiff at the branch's tip.
+
+Each family's directory: ID.nodes (the node program, ci's), ID.core (its unit), ID.map (what each word of the output is),
+native-off/ and native-loop/ (amd64 images of the native emitter, its register allocator off and by loop, emitted on the VM),
+go.exe (flatc's Go of every program, built for amd64; translate.tsv names each program's package), expected.tsv (ci's run of each
+on the VM: ID STATUS SHA256-OF-STDOUT BYTES FIRST-WORD FAULT). bin/flatrun: tools/flatrun built for amd64 from the same tree.
+
+Run: ./run.sh  (about a minute; a line DIFF ROAD FAMILY/ID for each difference, then a count a family and road; exit 0 when none)
+EOF
+  (cd "$d" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum > SHA256SUMS)
+  echo "flat-diff pack: $d ($(du -sh "$d" | cut -f1), $(wc -l < "$d/SHA256SUMS") files)"
+}
+
+case $mode in
+  run) run_fd ;;
+  kept) "$root/bin/lib/core/flat-build" --ensure >&2 && run_kept ;;
+  pack) run_pack ;;
+esac
