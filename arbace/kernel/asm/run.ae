@@ -30,9 +30,9 @@
                   :calls {;; close lseek read write writev mprotect
                           57 3, 62 8, 63 0, 64 1, 66 20, 226 10
                           ;; exit exit_group set_tid_address kill getpid gettid munmap brk mmap
-                          93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9}
-                  ;; a real program's besides (*arguments*): ioctl, as arm64's below, unlinkat, openat (its flags are x86-64's: the generic ones), readv
-                  :files {29 16, 35 263, 56 257, 65 19}}
+                          93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9
+                          ;; ioctl, as arm64's below; unlinkat, openat (its flags are x86-64's: both have the generic ones), readv: musl's files (mach-real-riscv64)
+                          29 16, 35 263, 56 257, 65 19}}
                        :state (vec (for [i (range 1 32)] (str "x" i))))
    ;; CRS23 A8 (§47.5): svc leaves every register but X0 as it was
    :asm-arm64 (assoc '{:record "SVC" :number X8 :args [X0 X1 X2 X3 X4 X5] :result X0 :stack SP :host "aarch64" :uname "Linux/aarch64"
@@ -284,6 +284,17 @@
                      end (if (> room size) end (min (alength bytes) (long (up end))))]]
            {:from (down at) :to (up (+ at room)) :write (not= 0 (bit-and 2 (.getInt b (+ h 4))))
             :data (when (pos? size) (mapv #(bit-and 0xff (long %)) (java.util.Arrays/copyOfRange bytes (int (down offset)) (int end))))}))))
+
+(defn- auxiliary
+  "What Linux's auxiliary vector says of an ELF executable's BYTES mapped as LOADED (segments), [[TYPE VALUE] ...]: AT_PHDR, where a segment maps the
+  program headers, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_ENTRY; a C library's start reads them (musl's page size on riscv64 and arm64, its thread-local
+  storage's image). The rest, AT_RANDOM and AT_HWCAP among it, is not there, as an older kernel's."
+  [^bytes bytes loaded]
+  (let [b (.order (java.nio.ByteBuffer/wrap bytes) java.nio.ByteOrder/LITTLE_ENDIAN) off (.getLong b 32)
+        at (some (fn [i] (let [h (int (+ off (* 56 (long i)))) o (.getLong b (+ h 8))]
+                           (when (and (= 1 (.getInt b h)) (<= o off) (< off (+ o (.getLong b (+ h 32))))) (+ (.getLong b (+ h 16)) (- off o)))))
+                 (range (.getShort b 56)))]
+    (concat (when at [[3 at]]) [[4 56] [5 (long (.getShort b 56))] [6 page] [9 (.getLong b 24)]])))
 
 (defn- kept
   "What the program may not write, [[LOW HIGH) ...]: the segments LOADED the file maps without writing, and its sections of instructions wherever they
@@ -553,7 +564,7 @@
 
 (def ^:dynamic *arguments*
   "Whether the program takes its command line from the evaluator's (CRS23 mach-real-arm64): main(argc, argv) copies each argument's
-  string and its pointer onto the machine's stack, below its top as Linux puts them, the environment and the auxiliary vector empty; else
+  string and its pointer onto the machine's stack, below its top as Linux puts them, the environment empty; else
   argc 1 and the name \"program\", as every judged program has."
   false)
 
@@ -561,8 +572,7 @@
   "The ELF executable BYTES of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
   meaning table's form; EDIT a change of the machine unit."
   [crop bytes table & [edit]]
-  (let [o (elf/read-object bytes) loaded (segments bytes) keep (kept loaded o) isa (asm/isa-of crop) {:keys [number args result stack calls files]} (machines crop)
-        calls (if *arguments* (merge calls files) calls)
+  (let [o (elf/read-object bytes) loaded (segments bytes) keep (kept loaded o) isa (asm/isa-of crop) {:keys [number args result stack calls]} (machines crop)
         t (m/table table)
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
@@ -578,9 +588,12 @@
         n (long (:next-fn p)) main n sys (inc n) mmap (+ 2 n) t-fn (+ 3 n) d-fn (+ 4 n)
         cell (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))
         statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(seq (:data %)) loaded))
-        ;; the kernel's own limit; argc 1, a name, no environment and an empty auxiliary vector stand 4096 bytes below its top
+        ;; the kernel's own limit; argc 1, a name, no environment and the auxiliary vector stand 4096 bytes below its top
         ;; with *arguments*, 64 KiB below it: the pointers from its bottom, the strings from 16 KiB above it
-        stack-size 8388608 top (- stack-size (if *arguments* 65536 4096)) name-at (+ top 64) strings (+ top 16384)
+        stack-size 8388608 top (- stack-size (if *arguments* 65536 4096)) name-at (+ top 256) strings (+ top 16384)
+        aux (if (= flat/*mutant* :no-auxiliary) [] (auxiliary bytes loaded))
+        ;; the auxiliary vector's words from the node AT, its end the mapping's zeros
+        aux-words (fn [at] (for [[i v] (map-indexed vector (apply concat aux))] (st (list 'adds at (list 'i (* 8 (long i))) 1) (list 'i v))))
         readv? (some #{19} (vals calls)) at (if signals 10 2)
         writes-kept '(trap "a system call that writes what the program may not write, its code among it")
         sig (inc (count statics)) sc (when signals (signal-code crop p sig sys t-fn d-fn))]
@@ -654,8 +667,8 @@
                                         [(eff (list 'is 0 (call sys '(i 9) '(i 0) (list 'i stack-size) '(i 3) '(i 34) '(i -1) '(i 0))))]
                                         (if *arguments*
                                           ;; argc; each argument's string copied (3 the index, 4 where it goes, 5 where it comes from, 6 its byte), its
-                                          ;; pointer after argc; argv's end, the environment and the auxiliary vector stay the mapping's zeros
-                                          [(st (list 'adds '(il 0) (list 'i top) 1) '(il 1))
+                                          ;; pointer after argc; argv's end and the environment's stay the mapping's zeros
+                                          (concat [(st (list 'adds '(il 0) (list 'i top) 1) '(il 1))
                                            (eff '(is 3 (i 0)))
                                            (eff (list 'is 4 (list 'adds '(il 0) (list 'i strings) 1)))
                                            (list 'loop '(cmp "lt" "i64" (il 3) (il 1)) nil
@@ -669,10 +682,12 @@
                                                                   1)
                                                             (eff '(is 3 (bin "add" "u64" (il 3) (i 1))))])
                                                  0)]
-                                          [(st (list 'adds '(il 0) (list 'i top) 1) '(i 1))
+                                            (aux-words (list 'adds '(il 0) (list 'bin "add" "u64" (list 'i (+ top 24)) '(bin "mul" "u64" (il 1) (i 8))) 1)))
+                                          (concat [(st (list 'adds '(il 0) (list 'i top) 1) '(i 1))
                                            (st (list 'adds '(il 0) (list 'i (+ top 8)) 1) (list 'adds '(il 0) (list 'i name-at) 1))
                                            ;; "program"
-                                           (st (list 'adds '(il 0) (list 'i name-at) 1) '(i 0x6d6172676f7270))])
+                                           (st (list 'adds '(il 0) (list 'i name-at) 1) '(i 0x6d6172676f7270))]
+                                            (aux-words (list 'adds '(il 0) (list 'i (+ top 32)) 1))))
                                         [(st (cell stack) (list 'adds '(il 0) (list 'i top) 1))]
                                         ;; how floats round, and which of their exceptions trap, as a program finds it
                                         (for [[c v] (:mode (:float t)) :when (not= 0 v)] (st (cell c) (list 'i v)))
@@ -732,9 +747,10 @@
                (str "word " i ": " (if g (format "%x" g) "nothing") ", not " (format "%x" w))))
       (when-not (= (count got) (count want)) (str (count got) " words, not " (count want)))))
 
-(defn- run-command "COMMAND run: {:status :fault}, its output in OUT.out." [command ^String out]
+(defn- run-command "COMMAND run in OUT's directory: {:status :fault}, its output in OUT.out." [command ^String out]
   (let [file (fn [x] (java.io.File. (str out x)))
         p (.start (doto (ProcessBuilder. ^java.util.List (into ["timeout" "60"] command))
+                    (.directory (.getParentFile (.getAbsoluteFile (java.io.File. out))))
                     (.redirectInput (java.io.File. "/dev/null")) (.redirectOutput ^java.io.File (file ".out")) (.redirectError ^java.io.File (file ".err"))))]
     {:status (.waitFor p) :fault (first (filter #(str/starts-with? % "flatrun:") (str/split-lines (text (str out ".err")))))}))
 (defn- run-unit "The unit TEXT run by the evaluator EXE, as run-command." [exe ^String unit ^String out]
