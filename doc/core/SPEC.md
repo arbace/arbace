@@ -4804,6 +4804,49 @@ record of them would need cgo-sample's gc builds, the main host's.)
 **Not now** (K2-Q10 (a)'s oracle part): rustfmt's and clippy's pins need a download; the apks and the command are in the
 slice's report for the main host to fetch by hand (`tools/rsdump/rustc-apks.sha256`, beside rustc's).
 
+#### 15.6.6 The unsafe operations that involve no raw pointer, and libc's safe functions (idiom-ops-1223)
+
+*The measure* (at main add9d645f8, c2r-idiom's 204 programs, 153 translated; each unsafe operation of §15.6.1's walk given its
+class, a call raw where an argument or its result is of a raw type): 6725 unsafe operations, the record's own total. 5502 involve a
+raw pointer (a dereference 2005; a raw pointer's method 1286, `.read`/`.write` of a static through `&raw` most; libc's calls with a
+raw argument 1237, printf's format 1099 of them; the program's own unsafe fns given a raw argument 974). 1223 (18.2%) involve none:
+
+| class | operations | share of all | programs |
+|---|---|---|---|
+| a call of the program's own unsafe fn, no raw argument or result | 662 | 9.8% | 77 |
+| a call of libc's (or another unit's) function, no raw argument or result | 392 | 5.8% | 153 (abort 225, raise 50, fabs 10, exit 7) |
+| a union member's read | 96 | 1.4% | 14 |
+| a VaList's next_arg | 58 | 0.9% | 8 |
+| a static mut or an extern static by name | 12 | 0.2% | 5 |
+| calls of no type | 3 | | |
+
+*Built* (the second class; built as recommended, not ruled, main's rule of 2026-12-23): libc's functions **defined by C for every
+value of their scalar arguments, writing nothing through a pointer they kept**, are declared `safe fn` in the crate's
+`unsafe extern "C"` block (Rust 2024), and their calls stand in no unsafe block (c2r's `safe-libc`, `safe-extern?`): abort, exit,
+_Exit, quick_exit, raise, and the mathematical functions of doubles and floats that at most set errno (fabs, sqrt, cbrt, hypot, the
+trigonometric, hyperbolic, exponential and logarithmic functions, pow, floor, ceil, round, trunc, rint, nearbyint, fmod, remainder,
+fmin, fmax, fdim, fma, copysign, ldexp, scalbn, erf, erfc, tgamma, each with its `f`), where the unit defines none of them, the
+declaration is a prototype, not variadic, every parameter and the result an integer or floating type. exit and raise come under the
+one rule: each is defined for every int, and the handlers they run (atexit's, at_quick_exit's, signal's) were registered by an
+unsafe call, where that promise is made; exit is defensible under two threads too, musl's exit taking its lock. Not in: abs and
+labs (abs(INT_MIN) is undefined), the ctype functions (undefined outside unsigned char and EOF), rand and srand (no thread-safety),
+any function of another unit. c2r's own abort (`__builtin_trap`'s, the panic handler's) is the same declaration's call; c2r_rt's
+module keeps its own extern block, as it was. The rungs then settle as before (§15.2: V an unsafe block of its own, or a callee
+of V, a fixpoint): a function whose only unsafe operations were these calls is S, and its callers in turn.
+
+
+*Moved* (the record made again; the fixture's own counts left out): unsafe operations 6725 → 6538, unsafe blocks 4709 → 4531,
+unsafe fns 791 → 784; seven functions of five programs moved from V to S (c2r-abort-plain.c 2, 20021127-1.c 2, c2r-abort.c,
+c2r-complex.c, cxgo's `main no args.c` one each), callers by the fixpoint included. 153 programs lose one operation each, the panic
+handler's abort; 16 lose more (bisect 10, fft 9, c2r-complex 4, the rest 2 or 3). The rest of the class stays: raise and abort
+in c2r_rt's own helpers (its module keeps its extern block), and another unit's functions.
+
+*Not built* (the first class; main, 2026-12-23): a function of the program is not printed safe on a new promise; an unsafe fn whose
+body could go wrong for some argument or state stays one. No analysis of static muts, no union rule.
+
+*Checks*: test/core/kernel/c2r-safe-libc.c (four functions S, run equal to ci's); the control `safe-decl` (the declarations
+unsafe, the calls bare) refused by the unsafety judge (E0133); the c2r-idiom record made again.
+
 ### 15.7 What c2r shares with CR4b, and the move
 
 Both raisers read the same unit and decide the same facts. What is target-neutral:
