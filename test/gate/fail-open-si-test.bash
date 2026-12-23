@@ -12,7 +12,13 @@ export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}
 [ -x "$ARBACE_HOST_EXE" ] || { echo "fail-open-si-test: no executable $ARBACE_HOST_EXE" >&2; exit 2; }
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"
 t=$(mktemp -d "$TMPDIR/fail-open-si-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
-root=$here
+# the key over a planted checkout: a file of each kind si_key and si_runs_key read, not the checkout's own (the test judges the
+# stamp and what a change of a file does to it, not the drivers' sources)
+root=$t/root
+mkdir -p "$root"/{bin/lib/build-go,go/arbace/scm,arbace/repr/go,arbace/repr/scheme,test/scheme/si-driver,test/scheme/si,scheme/psyntax,scheme/lib/srfi}
+for f in bin/build-go bin/repr-scheme bin/lib/build-go/a.bash go/arbace/scm.ae go/arbace/scm/a.ae arbace/repr/go.ae arbace/repr/go/a.ae \
+  arbace/repr/scheme.ae arbace/repr/scheme/a.ae test/scheme/si-driver/a.ae scheme/psyntax/psyntax.pp.ae test/scheme/si/programs.edn \
+  scheme/lib/srfi/a.sls; do echo "$f" > "$root/$f"; done
 n=0 fail=0
 ok() { n=$((n + 1)); echo "ok   $1"; }
 no() { n=$((n + 1)); fail=1; echo "FAIL $1"; }
@@ -27,8 +33,12 @@ si_runs_of "$d" a c && no "si_runs_of: a program the runs lack taken" || ok "si_
 si_runs_of "$d" && no "si_runs_of: a part's runs taken for the whole" || ok "si_runs_of: a part's runs are not the whole's"
 si_runs_stamp "$d"
 si_runs_of "$d" && si_runs_of "$d" z && ok "si_runs_of: the whole list's runs (ALL) hold every program" || no "si_runs_of: ALL refused"
-sed -i '1s/^./x/' "$d/runs.of"
-si_runs_of "$d" && no "si_runs_of: another key's runs taken" || ok "si_runs_of: runs of another key are not taken"
+for f in scheme/lib/srfi/a.sls test/scheme/si/programs.edn arbace/repr/scheme/a.ae go/arbace/scm/a.ae test/scheme/si-driver/a.ae; do
+  echo changed >> "$root/$f"
+  si_runs_of "$d" && no "si_runs_of: another key's runs taken ($f changed)" || ok "si_runs_of: runs of another key are not taken ($f changed)"
+  si_runs_stamp "$d"
+done
+si_runs_of "$d" && ok "si_runs_of: stamped again, taken" || no "si_runs_of: runs stamped again refused"
 # the wiring: check stamps its runs, --aot compares only with runs si_runs_of takes, else its own; no pass without runs
 grep -q 'check_runs si "$root/.tmp/si/runs" ${only\[@\]+"${only\[@\]}"}; si_runs_stamp "$root/.tmp/si/runs"' "$here/bin/si" \
   && grep -q 'if ! si_runs_of "$sruns"' "$here/bin/si" && ! grep -q 'no interpreted runs to compare with' "$here/bin/si" \
