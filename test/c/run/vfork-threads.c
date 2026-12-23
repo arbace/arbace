@@ -80,6 +80,23 @@ static void *forker(void *a) {
   return a;
 }
 
+/* a signal ignored is discarded where it is pending, in the threads of the process that ignores it alone: the child's SIG_IGN leaves what
+   the parent's threads, its own too, block and hold, the parent's takes what the thread waiting for the child holds */
+static int held(int sig) { sigset_t p; sigpending(&p); return sigismember(&p, sig); }
+static int child4(void *a) { signal(SIGALRM, SIG_IGN), signal(SIGUSR2, SIG_IGN), signal(SIGUSR2, SIG_DFL), in = 6; while (step != 6) ms(1); _exit(held(SIGUSR1) || held(SIGUSR2)); }
+static void *holder(void *a) {
+  sigset_t u;
+  sigemptyset(&u), sigaddset(&u, SIGUSR2);
+  pthread_sigmask(SIG_BLOCK, &u, 0);
+  pthread_kill(pthread_self(), SIGUSR2);
+  in = 5;
+  while (in != 6) ms(1);
+  CK(held(SIGUSR2));
+  signal(SIGUSR1, SIG_IGN), signal(SIGUSR1, on1);
+  step = 6;
+  return 0;
+}
+
 /* the program's end by another thread while a child runs */
 static void *ender(void *a) { while (in != 4) ms(1); syscall(SYS_exit_group, bad ? 1 : 0); return 0; }
 static int child3(void *a) { in = 4; ms(300); _exit(5); }
@@ -114,6 +131,18 @@ int main(void) {
   CK(r == &r);
   CK(umask(0) == 027);
   if (rmdir(dir)) bad++;
+
+  sigset_t u;
+  sigemptyset(&u), sigaddset(&u, SIGUSR1), sigaddset(&u, SIGALRM);
+  pthread_sigmask(SIG_BLOCK, &u, 0);
+  pthread_kill(mainth, SIGUSR1), pthread_kill(mainth, SIGALRM);
+  CK(held(SIGUSR1));
+  pthread_create(&t, 0, holder, 0);
+  while (in != 5) ms(1);
+  p = clone(child4, stk + sizeof stk, CLONE_VM | CLONE_VFORK | SIGCHLD, 0);
+  CK(p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  CK(!held(SIGUSR1) && held(SIGALRM));
+  pthread_join(t, 0);
 
   pthread_create(&t, 0, ender, 0);
   clone(child3, stk + sizeof stk, CLONE_VM | CLONE_VFORK | SIGCHLD, 0);
