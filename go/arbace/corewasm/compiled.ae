@@ -1,0 +1,170 @@
+(in-ns 'go.arbace.corewasm) (go/file "compiled.go" :doc "compiled.go: what a module's functions compiled by arbace.kernel.managedc.wasm call (doc/core/SPEC.md §22.19, CR11-W51): the\nframe's entry and exit (Guard), its slots (Get, Put), constants, calls by wai's convention (Call, Tail), gc's type indices\nas the evaluator reads them (Canon, Heap), and an operation the compiler does not write itself run as the evaluator's own\nstep, loaded from the operation's text by the evaluator's loader (Op): one text of each operation, the evaluator's.\n" :imports [
+
+    [fmt "fmt"]
+    [wai "arbace/wai"]])
+
+
+
+(go/type Throw "Throw carries an exception through a compiled function's Go frames to its Guard.\n" (struct ^{:tag (* wai/Exn)} E))
+
+(go/type Body "Body is a compiled function's code: its locals in the machine's slots at fp, its results left at fp.\n" (func [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp] []))
+
+
+(go/func Guard "Guard runs a compiled function as wai's machine runs a translated one (wai.NativeFn): its locals past the parameters zeroed,\nan exception its Body throws returned.\n" [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp ^int np ^int nl ^int size ^Body b] :results [^{:tag (* wai/Exn)} e]
+  (defer ((fn []
+        (when [x (recover)] (!= x nil)
+          (when [(values t ok) (assert (* Throw) x)] ok
+            (set! e (.-E t))
+            (return))
+
+          (panic x)))))
+
+  (.X_ensure m (+ fp size 16))
+  (let [st (.X_stack m)]
+    (for [i np] (< i nl) (inc! i)
+      (aset st (+ fp i) (lit wai/V))))
+
+  (b m f fp)
+  (return nil))
+
+
+(go/func Get "Get is the value of slot i (a local) of the frame at fp.\n" ^wai/V [^{:tag (* wai/Machine)} m ^int i] (aget (.X_stack m) i))
+
+(go/func Put "Put sets slot i; the stack is read after the value is made (a call may have moved it).\n" [^{:tag (* wai/Machine)} m ^int i ^wai/V v] (aset (.X_stack m) i v))
+
+(go/func PutN "PutN sets the slots from i on (a function's results).\n" [^{:tag (* wai/Machine)} m ^int i & ^{:tag (slice wai/V)} vs]
+  (.X_ensure m (+ i (len vs) 16))
+  (copy (subslice (.X_stack m) i _) vs))
+
+(go/func K32 "K32 is an i32 constant.\n" ^wai/V [^int64 x] (lit wai/V :L (conv uint64 (conv uint32 x))))
+(go/func K64 "K64 is an i64 constant, or a float's bits.\n" ^wai/V [^int64 x] (lit wai/V :L (conv uint64 x)))
+(go/func B "B is an i32 of a truth.\n" ^wai/V [^bool b] (b2v b))
+(go/func U32 "U32 is v as an i32's bits.\n" ^uint32 [^wai/V v] (conv uint32 (.-L v)))
+(go/func Idx "Idx is v as an index (an i32 zero-extended).\n" ^uint64 [^wai/V v] (conv uint64 (conv uint32 (.-L v))))
+(go/func Truth "Truth is an i32 as a condition.\n" ^bool [^wai/V v] (!= (conv uint32 (.-L v)) 0))
+(go/func Null "Null is whether a reference is null.\n" ^bool [^wai/V v] (== (.-H v) 0))
+(go/func Trap "Trap traps with the message.\n" [^string s] (wai/X_trap s))
+
+
+(go/func Fn "Fn is function i of f's instance (a core.call's callee).\n" ^{:tag (* wai/Func)} [^{:tag (* wai/Func)} f ^int i] (aget (.-Funcs (.-Inst f)) i))
+
+(go/func Indirect "Indirect is the callee of call_indirect through table t at index v, of type x of the module.\n" ^{:tag (* wai/Func)} [^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int t ^int x ^wai/V v]
+  (.IndirectTarget m (aget (.-Tables (.-Inst f)) t) (aget (.-Types (.-Mod (.-Inst f))) x) (.-L v)))
+
+(go/func RefFn "RefFn is the callee of call_ref.\n" ^{:tag (* wai/Func)} [^{:tag (* wai/Machine)} m ^wai/V v] (.RefTarget m v))
+
+
+(go/func Call "Call calls g by wai's convention, its arguments at the frame's fp+size: its nr results, an exception thrown on.\n" ^{:tag (slice wai/V)} [^{:tag (* wai/Machine)} m ^int fp ^int size ^{:tag (* wai/Func)} g ^int nr & ^{:tag (slice wai/V)} args]
+  (let [base (+ fp size)
+      n (len args)]
+    (.X_ensure m (+ base n nr 16))
+    (copy (subslice (.X_stack m) base _) args)
+    (when (!= (.-Host g) nil)
+      (return (.HostCall m g args (+ base n))))
+
+    (when [e (.X_run m g base)] (!= e nil)
+      (panic (addr (lit Throw :E e))))
+
+    (let [rs (make (slice wai/V) nr)]
+      (copy rs (subslice (.X_stack m) base _))
+      rs)))
+
+
+(go/func Tail "Tail leaves a tail call of g to wai's machine (its arguments at the frame's fp); the compiled function returns then.\n" [^{:tag (* wai/Machine)} m ^int fp ^{:tag (* wai/Func)} g & ^{:tag (slice wai/V)} args]
+  (.X_ensure m (+ fp (len args) 16))
+  (copy (subslice (.X_stack m) fp _) args)
+  (.X_tailTo m g))
+
+
+(go/type Canon "Canon is a type index of a module, its canonical id read from the running instance's module (the evaluator's canonT).\n" (struct ^canonT k))
+
+(go/func NewCanon ^{:tag (* Canon)} [^int x] (addr (lit Canon :k (lit canonT :x x))))
+
+(go/method ID "ID is the canonical id in f's instance's module.\n" ^int [^{:tag (* Canon)} c ^{:tag (* wai/Func)} f] (.get (addr (.-k c)) f))
+
+
+(go/type Heap "Heap is a cast's target reference type, read from its text (the evaluator's heapT).\n" (struct ^heapT k))
+
+(go/func NewHeap ^{:tag (* Heap)} [^string text]
+  (let [(values xs err) (Read text)]
+    (when (or (!= err nil) (!= (len xs) 1))
+      (panic (fmt/Sprintf "corewasm: no reference type %q" text)))
+
+    (addr (lit Heap :k (lit heapT :form (aget xs 0))))))
+
+(go/method Get "Get is the type's nullability and heap code in f's instance's module.\n" [^{:tag (* Heap)} h ^{:tag (* wai/Func)} f] :results [bool int32] (.get (addr (.-k h)) f))
+
+
+(go/type Op "Op is an operation the compiled code runs as the evaluator's own step: its operands in slots 0 to na-1 of a scratch frame of\nn slots, its results in the slots rs (the loader gives a result a slot of its own).\n" (struct ^step s ^int na ^int n ^{:tag (slice int)} rs))
+
+(go/func NewOp "NewOp loads an operation from its text by the evaluator's loader, its operands' names distinct; it panics when the\nevaluator refuses it (the compiler then refuses the unit). Operations before the last are what it reads (a core.fn-ref\n{:prim ...} for a call :via :prim), loaded first; the step is the last's.\n" ^{:tag (* Op)} [^string text]
+  (let [(values xs err) (Read text)]
+    (when (or (!= err nil) (== (len xs) 0))
+      (panic (fmt/Sprintf "corewasm: no operation %q" text)))
+
+    (let [os (make (slice (* op)) (len xs))]
+      (range [i x xs]
+        (let [(values o err) (parseOp x)]
+          (when (!= err nil)
+            (panic (fmt/Sprintf "corewasm: %v" err)))
+
+          (aset os i o)))
+
+      (let [c (addr (lit lc :u (addr (lit unit :funcs (lit (map int (* fnc))))) :fn (addr (lit fnc)) :slots (lit (map string int)) :prims (lit (map string Map))))
+            o (aget os (- (len os) 1))
+            ^{:tag step} s nil]
+        (.slotsOf c (.-args o))
+
+        (range [_ p os]
+          (let [(values ps err) (.op c p)]
+            (when (!= err nil)
+              (panic (fmt/Sprintf "corewasm: %s refused: %v" (.-name p) err)))
+
+            (set! s ps)))
+
+        (when (== s nil)
+          (panic (fmt/Sprintf "corewasm: %s has no step" (.-name o))))
+
+        (set! (.-size (.-fn c)) (.-n c))
+        (let [rs (make (slice int) (len (.-res o)))]
+          (range [i r (.-res o)]
+            (aset rs i (aget (.-slots c) r)))
+
+          (addr (lit Op :s s :na (len (.-args o)) :n (.-n c) :rs rs)))))))
+
+(go/method Run "Run runs the step at the scratch frame fp (above the compiled frame's slots): its results, an exception thrown on.\n" ^{:tag (slice wai/V)} [^{:tag (* Op)} o ^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^int fp & ^{:tag (slice wai/V)} args]
+  (.X_ensure m (+ fp (.-n o) 16))
+  (copy (subslice (.X_stack m) fp _) args)
+  (switch [r ((.-s o) m f fp)] r
+    (case [thrown]
+      (let [e curExn]
+        (set! (values curExn curSkip) (values nil 0))
+        (panic (addr (lit Throw :E e)))))
+    (case [next])
+    (default
+      (wai/X_trap (fmt/Sprintf "corewasm: a compiled operation's step gave %d" r))))
+
+  (let [st (.X_stack m)
+        rs (make (slice wai/V) (len (.-rs o)))]
+    (range [i s (.-rs o)]
+      (aset rs i (aget st (+ fp s))))
+
+    rs))
+
+
+(go/func Sel "Sel is select's value.\n" ^wai/V [^bool c ^wai/V a ^wai/V b]
+  (when c
+    (return a))
+
+  b)
+
+
+(go/method Is "Is is ref.test's truth of v against the type in f's instance's module.\n" ^bool [^{:tag (* Heap)} h ^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^wai/V v]
+  (let [(values null hc) (.get (addr (.-k h)) f)]
+    (.RefTest m v null hc)))
+
+(go/method Test "Test is ref.test's value (wai's twin body).\n" ^wai/V [^{:tag (* Heap)} h ^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^wai/V v] (b2v (.Is h m f v)))
+
+(go/method Cast "Cast is ref.cast's value (wai's twin body): a cast failure traps.\n" ^wai/V [^{:tag (* Heap)} h ^{:tag (* wai/Machine)} m ^{:tag (* wai/Func)} f ^wai/V v]
+  (let [(values null hc) (.get (addr (.-k h)) f)]
+    (.RefCast m v null hc)))

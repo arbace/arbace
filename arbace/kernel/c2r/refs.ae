@@ -19,6 +19,7 @@
   (:require [arbace.c.build :as build]
             [arbace.kernel :as k]
             [arbace.kernel.cfacts :as facts]
+            [arbace.kernel.cfacts.alloc :as alloc]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -35,7 +36,8 @@
 
 ;; C2R_FAULT's faults of this namespace (the controls, test/core/kernel/c2r-refs.c): ref-shared a written parameter printed `&`,
 ;; ref-cell a parameter two names meet in printed `&mut` as any other, ref-offset a slice's offset dropped at its call, ref-cell a parameter in which two names meet printed `&mut` as any other, ref-facts the facts' analysis failing, ref-row an array decayed out of a matrix or an array of them taken for the first one, ref-null a null-able parameter printed as one that is not, ref-order an argument
-;; that names a borrowed object left in its place, ref-union a static union's member lent, ref-long a slice of one element more than its object has
+;; that names a borrowed object left in its place, ref-union a static union's member lent, ref-long a slice of one element more than its object has, alloc-size one
+;; object lent whole from an allocation of no known size, alloc-len an allocation's bytes bound as its length (c2r-refs-alloc.c)
 (def ^:private fault (System/getenv "C2R_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -79,6 +81,60 @@
 (defn- starts-threads? "Whether the unit names a function that starts a thread: two threads may hold a reference to one object each." [unit]
   (boolean (some #(or (thread-starters (facts/callee %)) (thread-starters (get-in (attrs %) [:c.res :entry :name]))) (facts/ops-of (:forms unit)))))
 
+(def ^:private unproved "the printer's mark of a pointer read from memory that no rule proves: the facts' own answer stands" "c2r$unproved")
+
+(defn- with-allocations
+  "The pointer parameters ps (pointer-params' answer, opts its options) again where every pointer a call reads from memory is an
+  allocation a local of the caller's owns (arbace.kernel.cfacts.alloc, al its answer; SPEC §15.7.2, rule A): the facts asked with
+  their rule against a source not known (:source) off, a parameter declined that a call gives anything else, or an owner's value that
+  fails a rule of the printer's: a slice of no known length, an owner's value given to a parameter that is no reference. An
+  allocation no test of null covers makes its parameter null-able, and so a parameter given that one."
+  [unit opts ps0 al]
+  (let [n0 (count ps0)
+        id-of (fn [p] [(:fn p) (:i p)])
+        by-id (into {} (for [p ps0] [(id-of p) p]))
+        proofs (fn [p] (keep #(get (:args al) [(:op %) (:i p)]) (filter #(:unknown (:from %)) (:calls (by-id (id-of p))))))
+        ask (fn [extra]
+              (binding [facts/*ptr-rule-off* :source]
+                (facts/pointer-params unit (assoc opts :decline
+                                                  (fn [{:keys [fn i] :as x}]
+                                                    (or ((:decline opts) x) (get extra [fn i])
+                                                        (let [us (filter #(:unknown (:from %)) (:calls (by-id [fn i])))]
+                                                          (when (seq us)
+                                                            (or (some #(get (:no al) [(:op %) i]) us)
+                                                                (when (some #(nil? (get (:args al) [(:op %) i])) us) unproved))))))))))
+        ok? (fn [p] (and (:shape p) (not (:borrow p))))
+        ;; the parameter as the printer takes it: the facts' first answer where no rule of this one's stands in the second
+        pick (fn [p0 p1] (if (or (:shape p1) (let [[k why] (:cause p1)] (and (= :declined k) (not= unproved why)))) p1 p0))]
+    (loop [extra {} round 0]
+      (let [ps1 (ask extra)
+            _ (when (not= n0 (count ps1)) (throw (ex-info "the facts' two answers differ in their parameters" {})))
+            ps (mapv pick ps0 ps1)
+            good (set (for [p ps :when (ok? p)] (id-of p)))
+            more (merge
+                   (into {} (for [p ps :when (and (ok? p) (slice-shape? (:shape p)) (some #(not (:bind (:len %))) (proofs p)))]
+                              [(id-of p) "an allocation of no known length"]))
+                   ;; one object lent whole: a known count of at least one element of its type (malloc(0), malloc(1) of a double, the
+                   ;; size of an int for a structure are none)
+                   (into {} (for [p ps :when (and (ok? p) (not (slice-shape? (:shape p))) (not (fault? "alloc-size"))
+                                                  (some #(not (and (:c (:len %)) (pos? (long (:c (:len %)))))) (proofs p)))]
+                              [(id-of p) "an allocation of no known size"]))
+                   (into {} (for [[owner tos] (:to al) :when (not-every? good tos)
+                                  [[_ i] pr] (:args al) :when (= owner (:owner pr))
+                                  :let [id [(:callee pr) i]] :when (good id)]
+                              [id "an allocation also given to a parameter that is no reference"])))]
+        (if (and (seq (remove (set (keys extra)) (keys more))) (< round 20))
+          (recur (merge extra more) (inc round))
+          ;; null-able: an allocation no test covers, then a parameter given a null-able one
+          (let [nul0 (set (for [p ps :when (and (ok? p) (some #(not (:tested %)) (proofs p)))] (id-of p)))
+                key-of (into {} (for [p ps] [[(:key p) (:i p)] (id-of p)]))
+                nul (loop [s nul0]
+                      (let [s2 (into s (for [p ps :when (ok? p) c (:calls p) :let [r (:root (:from c))]
+                                             :when (and (= :param (first r)) (s (key-of [(nth r 1) (nth r 2)])))]
+                                         (id-of p)))]
+                        (if (= s s2) s (recur s2))))]
+            (mapv #(if (nul (id-of %)) (assoc % :null true) %) ps)))))))
+
 (defn plan
   "What the printer does with each pointer parameter of the unit: {:params {[FN I] P}, :args {CALL-ID {I P}}, :shared #{ID} the
   address operations whose object is only lent `&` (no write of a static), :rows [[FN NAME WORD]] in the text's order, :failed an
@@ -89,12 +145,14 @@
   (when (fault? "ref-facts") (throw (ex-info "C2R_FAULT ref-facts" {})))
   (when (and whole? (empty? libc)) (throw (ex-info "the names of the program's libc were not given" {})))
   (let [recs (facts/recs-of unit) threads (and (not (fault? "ref-threads")) (starts-threads? unit))
-        ps (facts/pointer-params unit {:whole? whole?
-                                       :reserved? (fn [nm] (boolean (or (contains? libc nm) (build/builtin-aliases nm))))
-                                       :decline (fn [{:keys [fn i t]}]
-                                                  (or (get declined [fn i]) (skip fn) (when threads "a program that starts threads")
-                                                      (when (va-list-target? recs t) "a va_list")
-                                                      (when (holds-volatile? recs (:to (un t))) "an object holding a volatile one")))})
+        decline (fn [{:keys [fn i t]}]
+                  (or (get declined [fn i]) (skip fn) (when threads "a program that starts threads")
+                      (when (va-list-target? recs t) "a va_list")
+                      (when (holds-volatile? recs (:to (un t))) "an object holding a volatile one")))
+        opts {:whole? whole? :reserved? (fn [nm] (boolean (or (contains? libc nm) (build/builtin-aliases nm)))) :decline decline}
+        ps (facts/pointer-params unit opts)
+        al (when (some #(= :source (first (:cause %))) ps) (alloc/owned unit))
+        ps (if (seq (:args al)) (with-allocations unit opts ps al) ps)
         ;; two names of one object and no other obstacle to a borrow, at any call or through a pass: a `&Cell<T>`
         ps (mapv (fn [p] (let [to (un (:to (un (:t p))))]
                            (cond (not= #{:two-names} (:obstacles p)) p
@@ -107,8 +165,11 @@
         twice (set (for [[n ks] (group-by :fn ps) :when (next (distinct (map :key ks)))] n))
         ps (mapv #(assoc % :id [(:fn %) (:i %)]) ps)
         ok (filterv #(and (:shape %) (not (:borrow %)) (not (twice (:fn %)))) ps)
-        args (reduce (fn [m [id i p]] (assoc-in m [id i] p)) {} (for [p ok c (:calls p)] [(:op c) (:i p) p]))]
-    {:params (into {} (for [p ok] [(:id p) p])) :args args :failed (atom {})
+        args (reduce (fn [m [id i p]] (assoc-in m [id i] p)) {} (for [p ok c (:calls p)] [(:op c) (:i p) p]))
+        lens (set (for [[[c i] pr] (:args al) :let [p (get-in args [c i])] :when (and p (slice-shape? (:shape p)))] (:decl pr)))]
+    {:params (into {} (for [p ok] [(:id p) p])) :args args :failed (atom {}) :alloc (:args al)
+     ;; the owners whose length the printer binds (the declarations' ids): those lent to a slice; their allocations
+     :lens lens :makes (into {} (for [[c m] (:makes al) :when (lens (:decl m))] [c m]))
      :shared (if (empty? args) #{}
                (set (for [f (function-ops unit)
                           :let [ops (facts/ops-of [f]) prod (into {} (for [o ops r (results o)] [r o]))]
@@ -553,6 +614,53 @@
               r (out f false)]
           (cond-> r (:unsafe v) (update :form (:in-unsafe env))))))))
 
+(defn len-decl
+  "The statement declaring the length of the owner place.local op declares, where the printer binds one (plan's :lens: an owner lent
+  to a slice; SPEC §15.7.2, the cure round's ruling): `let mut c2r_lenN: usize = 0usize;`, before the owner's own, its name in a
+  prefix no C name takes, kept in the function's state (:alen {DECL-ID SYM}); nil for another."
+  [env op]
+  (let [id (op-id op)]
+    (when (contains? (:lens (:plan env)) id)
+      (let [s ((:fresh! env) "len")]
+        (swap! (:f env) assoc-in [:alen id] s)
+        (list 'let (list :has (list 'mut s) 'usize) (list :lit 0 'usize))))))
+
+(defn made
+  "The call op of malloc or calloc (f the printed function, bound its arguments as c2r binds them) whose block an owner with a bound
+  length stores, the call with the length set: the bytes it got over the element's size, by floor, as C's size_t wraps them (calloc's
+  product too: calloc gives null where it passes size_t), 0 where it gave null. Each argument evaluated once, calloc's right to left
+  as ci's are. nil for another call. C2R_FAULT alloc-len: the bytes taken for the length."
+  [env op f bound]
+  (when-let [{:keys [decl z callee]} (get (:makes (:plan env)) (op-id op))]
+    (when-let [len (get (:alen @(:f env)) decl)]
+      (let [fresh! (:fresh! env) p (fresh! "p")
+            bs (mapv (fn [_] (fresh! "b")) bound)
+            bytes (if (= "calloc" callee) (list '.wrapping_mul (first bs) (second bs)) (first bs))
+            n (if (fault? "alloc-len") (list 'as bytes 'usize) (list 'as (list :paren (list '/ bytes (list :lit z 'u64))) 'usize))]
+        (when-not (= (count bound) (if (= "calloc" callee) 2 1)) (refuse (:plan env) [] (str "a call of " callee " of another arity")))
+        (apply list 'do
+               (concat (for [[b x] (reverse (map vector bs bound))] (list 'let b x))
+                       [(list 'let p ((:in-unsafe env) (apply list f bs)))
+                        (list '= len (list 'if (list '.is_null p) (list :lit 0 'usize) (list 'else n)))
+                        p]))))))
+
+(defn- alloc-argument
+  "The raw pointer raw, an allocation the caller's local owns (proof pr, arbace.kernel.cfacts.alloc's), as parameter p asks: `&mut *u`,
+  `core::slice::from_raw_parts_mut(u, c2r_len1)`, in their unsafe block; for a null-able p, None where u is null, else Some of it.
+  A slice's length the one the printer bound at the owner's allocations (made); one object lent whole needs a count of at least one
+  element known before the run (C2R_FAULT alloc-size: none asked)."
+  [env {:keys [shape id] nul :null} raw {:keys [len owner decl]}]
+  (let [no (fn [why] (refuse (:plan env) [id] why))
+        names (:names @(:f env))
+        mut (boolean (mut-shape? shape)) slice (boolean (slice-shape? shape))
+        _ (when (and (not slice) (not (fault? "alloc-size")) (not (and (:c len) (pos? (long (:c len)))))) (no "an allocation of no known size"))
+        n (when slice (or (get (:alen @(:f env)) decl) (no "an allocation's length of no name here")))
+        _ (when (effects? raw) (no "an allocation read with an effect"))
+        r ((:in-unsafe env) (if slice
+                              (list (if mut 'core.slice/from_raw_parts_mut 'core.slice/from_raw_parts) raw n)
+                              (list (if mut '&mut '&) (list '* raw))))]
+    {:form (if nul (list 'if (list '.is_null raw) none (list 'else (list some-of r))) r) :mut mut :root (get names (second owner))}))
+
 (defn call
   "A call's arguments where a parameter is a reference (or dropped): [FORMS BINDS BOUND] as c2r's bound-args gives them; nil when the
   call's callee has none. scalar: a function of an index and its value: the argument's form as c2r prints it.
@@ -574,7 +682,8 @@
                                (let [e (when-not (:rv v) (or (:e v) (scalar i v)))]
                                  {:drop true :val v :form (when (fx? v e) (if (:rv v) (:form (argument env (assoc p :shape :ref :null false) v false)) e))}))
                              (:cell p) (assoc (kept #(cell-argument env p v (null? p))) :ref true :val v)
-                             :else (assoc (kept #(argument env p v (null? p))) :ref true :val v))))
+                             :else (let [pr (when-not (:rv v) (get (:alloc (:plan env)) [(op-id op) i]))]
+                                     (assoc (kept #(if pr (alloc-argument env p (scalar i v) pr) (argument env p v (null? p)))) :ref true :val v)))))
           [parts lent] (let [r (kept #(cells env parts))]
                          (if (vector? r) r [(mapv #(if (:object %) (assoc % :form (:form r)) %) parts) []]))
           flat (vec (mapcat (fn [i {:keys [val form ref drop]}]

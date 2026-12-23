@@ -85,8 +85,8 @@
                    undef #{}
                    (reduce into #{} (map reads (rest x))))
         :else #{}))
-(defn- sets "The cells a statement may set, or a part of." [x]
-  (case (first x) (set put) #{(second x)} (when while) (reduce into #{} (map sets (nnext x))) #{}))
+(defn- sets "The cells a statement may set, or a part of; an `undef` sets its cells to no value." [x]
+  (case (first x) (set put) #{(second x)} undef (set (rest x)) (when while) (reduce into #{} (map sets (nnext x))) #{}))
 (defn- tree [x] (tree-seq seq? seq x))
 (defn- temps [x] (set (filter #(and (seq? %) (= 'tmp (first %))) (tree x))))
 (def ^:private effects '#{ld atomic-load rmw cas reserve-load reserve-store})
@@ -203,9 +203,10 @@
       seen)))
 
 (defn- functions
-  "{:entries #{ADDRESS} :bodies {ENTRY #{ADDRESS}} :indirect BOOLEAN}: from the roots, every function called; when a call or a jump goes through a
-  register, one from every symbol of the code and each of its :places besides, but for the assembler's own (.L...) and for the cases of a function's
-  own switch (a jump's :local): a jump to a place that is none traps. ENTRIES: where a jump is a call that does not come back."
+  "{:entries #{ADDRESS} :bodies {ENTRY #{ADDRESS}} :indirect BOOLEAN :candidates #{ENTRY}}: from the roots, every function called; when a call or
+  a jump goes through a register, one from each address the program takes (:candidates, CRS23 rows-arm64): its :places, and every symbol of the
+  code that a number in its statements names (adr; adrp and add, folded; lea), but for the assembler's own (.L...) and for the cases of a
+  function's own switch (a jump's :local): a jump to a place that is none traps, and an address taken that no number shows is such a place. ENTRIES: where a jump is a call that does not come back."
   [insn {:keys [insns names places] :as code} roots]
   (let [step (fn [entries starts]
                (loop [entries entries bodies {} todo (vec starts)]
@@ -222,12 +223,16 @@
         [es bs] (settle roots)
         through? (fn [a] (let [[w x] (:end (insn a))] (and ('#{goto call} w) (not (integer? x)))))]
     (if (some through? (mapcat val bs))
-      (let [named (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a)]
-        ;; a case that were an entry too would have a copy of all it reaches
-        (loop [cases #{}]
-          (let [[es bs] (settle (into (into (set roots) (filter #(and (insns %) (not (cases %)))) places) named))
-                found (into cases (mapcat #(:local (insn %))) (mapcat val bs))]
-            (if (or (= cases found) (= *mutant* :cases-copied)) {:entries es :bodies bs :indirect true} (recur found)))))
+      (let [named (set (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a))]
+        ;; a case that were an entry too would have a copy of all it reaches; the addresses taken grow with the bodies found
+        (loop [cases #{} taken (case *mutant* :any-all-named (into (set places) named) :places-untaken #{} (set places))]
+          (let [cands (set (filter #(and (insns %) (not (cases %))) taken))
+                [es bs] (settle (into (set roots) cands))
+                found (into cases (mapcat #(:local (insn %))) (mapcat val bs))
+                taken' (into taken (for [[_ b] bs a b s (:ss (insn a)) n (tree s) :when (and (integer? n) (named n))] n))]
+            (if (and (or (= cases found) (= *mutant* :cases-copied)) (= taken taken'))
+              {:entries es :bodies bs :indirect true :candidates (set (filter #(and (bs %) (not (found %))) taken))}
+              (recur found taken')))))
       {:entries es :bodies bs :indirect false})))
 
 (defn- callee
@@ -259,7 +264,7 @@
                     [ss' _] (if (= *mutant* :keep-dead) [ss nil] (prune ss out (temps end)))
                     ;; a part set is the rest kept: the cell is wanted before
                     parts (for [s ss' y (tree s) :when (and (seq? y) (= 'put (first y)))] (second y))]
-                {:ss ss' :in (reduce into (set/difference out (set (for [s ss' :when (= 'set (first s))] (second s))))
+                {:ss ss' :in (reduce into (set/difference out (set (mapcat #(case (first %) set [(second %)] undef (rest %) nil) ss')))
                                      (list* parts (if (= kind :host) #{} (reads end)) (map reads ss')))}))
         b (reverse (get bodies entry))]
     (loop [in {}]
@@ -269,7 +274,7 @@
 (defn- settled
   "The least values of the graph CALLS {E #{F ...}} by (STEP VALUES E), each asked again when one it calls has changed, a callee before its callers
   where there is no cycle, :any last: VALUES {E V} at first."
-  [calls values step]
+  [calls values step & [once?]]
   (let [order (loop [todo (vec (map vector (sort (remove #{:any} (keys calls))))) seen #{} out []]
                 (if-let [[e left] (peek todo)]
                   (cond (= left :done) (recur (pop todo) seen (conj out e))
@@ -281,17 +286,20 @@
     (loop [vs values todo (into (sorted-set) (range (count order)))]
       (if-let [i (first todo)]
         (let [e (order i) v (step vs e)]
-          (if (= v (vs e)) (recur vs (disj todo i)) (recur (assoc vs e v) (into (disj todo i) (callers e)))))
+          (if (= v (vs e)) (recur vs (disj todo i)) (recur (assoc vs e v) (if once? (disj todo i) (into (disj todo i) (callers e))))))
         vs))))
+
+(defn- calls-of "The functions each calls or goes on as, {E #{F ...}}; :any, a call through a register: all of them." [insn {:keys [bodies] :as fs}]
+  (into {:any (set (keys bodies))}
+        (for [[e b] bodies]
+          [e (set (for [a b :let [x (insn a) c (callee fs e (:end x))]
+                        f (concat (when (#{:calls :tail} (first c)) [(second c)]) (filter #(elsewhere? fs e %) (goes-to x)))] f))])))
 
 (defn- summaries
   "What each function may write, and what it reads of its caller's, over the whole program; :any, a call through a register: all of them.
   Flags are no function's: a caller's have no value after a call."
   [insn {:keys [bodies] :as fs}]
-  (let [calls (into {:any (set (keys bodies))}
-                    (for [[e b] bodies]
-                      [e (set (for [a b :let [x (insn a) c (callee fs e (:end x))]
-                                    f (concat (when (#{:calls :tail} (first c)) [(second c)]) (filter #(elsewhere? fs e %) (goes-to x)))] f))]))
+  (let [calls (calls-of insn fs)
         own (into {:any #{}}
                   (for [[e b] bodies]
                     [e (set (remove flag? (mapcat (fn [a] (let [{:keys [ss end]} (insn a)] (concat (mapcat sets ss) (when (= 'host (first end)) (:writes (second end)))))) b)))]))
@@ -310,10 +318,15 @@
         (and (seq? e) (= 'E (first (rest (m/expressions (first e))))) (= 'T (first (m/expressions (first e)))))
         (let [as (map #(known-value known %) (nnext e))] (when (every? some? as) (m/fold (first e) (second e) as)))))
 
-(defn- defined!
-  "Refuses a function that reads a cell which may have no defined value there: one a row says so of, or a flag from before its entry or a
-  call."
-  [insn {:keys [bodies]} flows entry]
+(defn- undefined-at
+  "The cells but flags that may have no defined value at ENTRY's returns, a row's `undef` among them (arm64's MRS of FPSR), those of INIT
+  at its entry (the flags, or every cell: then the cells it may leave as they came), by the summaries US {F {:undef CELLS :keeps CELLS}}
+  of the functions it calls or goes on as: after a call, a cell is undefined that the callee may return so or that was and it may
+  leave as it was. With REFUSE?, refuses the function where it reads a cell which may have
+  no defined value there: one a row says so of, a flag from before its entry or a call, one a callee may return so, or one a callee reads
+  of the caller's (US' :read, the cells read before written) at the call that reaches it. {:out CELLS :read CELLS}: with INIT every
+  cell, :read those it may read as they came. A cell at the program's entry is defined but the flags (CRS23 rows-arm64)."
+  [insn {:keys [bodies] :as fs} flows sums us entry init refuse?]
   (let [flags (set (filter flag? (keys *cells*)))
         ;; a `when` counts as its condition says where a number of the instruction settles it: a shift by a constant sets its flags or does not
         lets (fn lets [ss] (mapcat (fn [[h a :as s]] (case h let [(second a)] (when while) (lets (nnext s)) nil)) ss))
@@ -328,15 +341,37 @@
                                    [u known]))
                                [u known] ss)))
         b (get bodies entry)]
-    (loop [in {entry flags} todo [entry]]
-      (when-let [a (peek todo)]
+    (loop [in {entry (into flags init)} todo [entry] out #{} read #{}]
+      (if-let [a (peek todo)]
         (let [{:keys [end] :as x} (insn a) {:keys [ss]} (get flows a) u (get in a)
-              bad (set/intersection u (reduce into (if (= 'host (first end)) #{} (reads end)) (map reads ss)))
-              _ (when (seq bad) (refuse :undefined (:insn x) " at " (hex a) " reads " (str/join ", " (sort bad)) ", which may have no defined value there"))
-              u (after u {} ss) u (if ('#{call host} (first end)) (into u flags) u)
+              bad (set/intersection u (reduce into (if (= 'host (first end)) (set (:reads (second end))) (reads end)) (map reads ss)))
+              _ (when (and refuse? (seq bad)) (refuse :undefined (:insn x) " at " (hex a) " reads " (str/join ", " (sort bad)) ", which may have no defined value there"))
+              u (after u {} ss) [kind f] (callee fs entry end)
+              ;; a callee's reads of the caller's cells, and what it may return undefined (:any the union of them all)
+              read (into read (remove flag? bad))
+              bad (when (#{:calls :tail} kind) (set/intersection u (:read (get us f))))
+              read (into read bad)
+              _ (when (and refuse? (seq bad)) (refuse :undefined (:insn x) " at " (hex a) " calls a function that reads " (str/join ", " (sort bad)) ", which may have no defined value there"))
+              back (when (#{:calls :tail} kind)
+                     (if (= *mutant* :undefined-unsummed) u (let [{:keys [undef keeps]} (get us f)] (into (set/intersection u keeps) undef))))
+              u (cond (= kind :calls) (into back flags) ('#{call host} (first end)) (into u flags) :else u)
+              out (cond-> out (= 'ret (first end)) (into (remove flag? u)) (= kind :tail) (into (remove flag? back)))
               [in todo] (reduce (fn [[in todo] n] (let [v (into (get in n #{}) u)] (if (= v (get in n)) [in todo] [(assoc in n v) (conj todo n)])))
                                 [in (pop todo)] (filter b (goes-to x)))]
-          (recur in todo))))))
+          (recur in todo out read))
+        {:out out :read read}))))
+
+(defn- undefined-summaries
+  "What each function may return undefined (`undefined-at`), over the whole program, recursion to its fixpoint; :any, a call through a
+  register, the union over its candidates (`functions`), the same set its jump is compared with."
+  [insn {:keys [bodies candidates] :as fs} flows sums]
+  (settled (calls-of insn fs) (into {} (for [e (cons :any (keys bodies))] [e {:undef #{} :keeps #{} :read #{}}]))
+           (fn [us e] (if (= e :any)
+                        (apply merge-with into {:undef #{} :keeps #{} :read #{}} (map us (filter (or candidates #{}) (keys bodies))))
+                        (let [all (set (remove flag? (keys *cells*)))]
+                          (let [{:keys [out read]} (undefined-at insn fs (get flows e) sums us e all false)]
+                            {:undef (:out (undefined-at insn fs (get flows e) sums us e #{} false)) :keeps out :read read}))))
+           (= *mutant* :undefined-once)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; expressions as nodes, each with its type: the narrowest its value is known to be of, u1 0 or 1
@@ -916,7 +951,8 @@
               number (merge (zipmap (concat es hosts) (iterate inc first-fn)) {:at at} (zipmap own (iterate inc after)) (zipmap (map #(vector :fma %) fmas) (iterate inc own-end))
                             (zipmap (concat softs (when guards [:touches :guards])) (iterate inc (+ own-end (count fmas)))))]
           (binding [*g* {:state state :offset offset :fn number :kept kept :guards guards}]
-            (let [codes (vec (for [e es :let [fl (flows e)]] (do (defined! insn fs fl e) (function t insn fs sums fl e))))]
+            (let [us (undefined-summaries insn fs flows sums)
+                  codes (vec (for [e es :let [fl (flows e)]] (do (undefined-at insn fs fl sums us e #{} true) (function t insn fs sums fl e))))]
               {:commands (vec (concat [(list 'static state (+ (long (offset :guards)) (if guards (* 16 (inc (long guard-room))) 0)) 16 0)]
                                       (for [e es] (list 'fn (number e) (or (names e) (str "at_" (hex e)))))
                                       (when (:indirect fs) [(list 'fn at "mach$at")])
@@ -930,7 +966,7 @@
                                       codes
                                       (when (:indirect fs)
                                         [(list 'code at 1 0 0 0 0 ['(pi 0)]
-                                               (list 'do (conj (vec (for [e es] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))]))))
+                                               (list 'do (conj (vec (for [e es :when ((:candidates fs) e)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))]))))
                                                                (if (= *mutant* :any-returns) '(ret) (trap "a jump to an address that is no function's")))))])))
                :fn number :offset offset :next-fn (+ own-end (count fmas) (count softs) (if guards 2 0)) :entries es :sums sums
                :records (into (sorted-set) (for [[_ b] (:bodies fs) a b :let [i (:insn (insn a))] :when i] i))})))))))
