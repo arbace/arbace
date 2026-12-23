@@ -2573,3 +2573,9 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** five new rows in test/c/run (ci-run 196), each failing first, interpreted and ahead of time; the 25 corpus programs that mention setjmp equal to before; two readings by a non-author, closed.
 - goto-far.c's place in REAP's list (:ref-runs-extra), left out by ci-label-index-1223, is added.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:39 UTC: The final proofs rehearsed by reading: ten steps declare the memory they were measured to take (rehearsal-1223)
+
+- **What:** every command, list, pin and input path of the gate's 704 steps and parts was read against the tree, 16 pin and corpus checks run without a network, the corpora's counts compared with their files: nothing missing but the C++ sysroot's headers (sysroot-libraries-1223, cured). Declared memory corrected, by the measured peaks: suite-go 25 GiB, java-check 6, j2g-edge 10, repr-java 17, jrt-convert 45, java-interp's jdk-other 6 and langtools-run 8, fixpoint 52, python-read-essential 6, pyi-runtime-tables 4.
+- **For the proofs' plan:** 139 checks of the full plan have never passed in the gate's store, so the planner has no time for them and its sums are low; the light ones go first. Three Java steps were measured at 54 to 59 GiB on a host of 62: they run alone.
+- Declarations only; admit-test, costs-test and lanes-test pass.
