@@ -139,9 +139,17 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the program: functions, and what each reads of its caller's and writes
 
-(defn- known-number "The number the expression E is, a number made one of another type among them (a register's part written: amd64's `movl`), or nil." [e]
-  (cond (integer? e) e
-        (and (seq? e) (= 'cv (first e)) (not= *mutant* :parts-unknown)) (when-let [n (known-number (nth e 2))] (m/norm (second e) n))))
+(defn- known-number "The number the expression E is, a number made one of another type among them (a register's part written: amd64's `movl`), or nil;
+  LETS {NAME NUMBER}, the instruction's own names whose numbers are known (an `xorl %eax, %eax`'s)." ([e] (known-number {} e))
+  ([lets e]
+   (cond (integer? e) e
+         (contains? lets e) (get lets e)
+         (and (seq? e) (= 'cv (first e)) (not= *mutant* :parts-unknown)) (when-let [n (known-number lets (nth e 2))] (m/norm (second e) n)))))
+
+(defn- put-bits "The number P with the W bits at AT replaced by N's lowest (a register's part written into a known whole one: musl's `movb $56, %al`)."
+  [p at w n]
+  (let [mask (if (>= (long w) 64) -1 (dec (bit-shift-left 1 (long w))))]
+    (bit-or (bit-and (long p) (bit-not (bit-shift-left mask (long at)))) (bit-shift-left (bit-and (long n) mask) (long at)))))
 
 (defn- decoded
   "The instructions with their statements, made when asked for: (fn [ADDRESS] {:ss STATEMENTS :end TRANSFER :next N :insn ...}). LOCAL: {FUNCTION [ADDRESS ...]}, the
@@ -164,7 +172,17 @@
                 (let [h (get hooks (:insn (get insns a))) ss (cond (nil? h) (instance a known) (= *mutant* :no-result) [])]
                   (if (or (nil? ss) (and (not= *mutant* :known-past-calls) (some #(= 'call (first %)) ss)))
                     {}
-                    (reduce (fn [m s] (let [m (reduce dissoc m (sets s))] (if-let [n (when (= 'set (first s)) (known-number (nth s 2)))] (assoc m (second s) n) m))) known ss))))
+                    ;; a let's number known is the instruction's own (`xorl %eax, %eax` sets EAX through one); a part written into a cell known
+                    ;; whole keeps it known (musl's __clone: `xorl %eax, %eax`, `movb $56, %al`, then the system call, CRS23 mach-real-amd64)
+                    (first (reduce (fn [[m ls] s]
+                                     (let [prev m m (reduce dissoc m (sets s))]
+                                       (case (first s)
+                                         let [m (if-let [n (when (not= *mutant* :lets-unknown) (known-number ls (nth s 2)))] (assoc ls (second s) n) ls)]
+                                         set [(if-let [n (known-number ls (nth s 2))] (assoc m (second s) n) m) ls]
+                                         put (let [[_ c at w e] s p (get prev c) n (known-number ls e)]
+                                               [(if (and p n (integer? at) (integer? w) (not= *mutant* :put-unknown)) (assoc m c (put-bits p at w n)) m) ls])
+                                         [m ls])))
+                                   [known {}] ss)))))
         stackish (when-let [{:keys [of top full]} (:stack t)] (into #{top full} (get (:arrays t) of)))
         put-in (fn [ss] (if (and stackish (some stackish (tree-seq coll? seq ss))) (x87/simplified ss) ss))
         cache (atom {})
