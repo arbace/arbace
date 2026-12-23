@@ -2682,3 +2682,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **cgo-sample has no verdict at this head:** stopped after 43 of 102 programs, each slower than the one before (35 s to 160 s); its author measures why (the suspect, by reading: goi's check keeps every program's generic instances). Owed.
 - **Limits named:** the arithmetic of two NaN constants (ci's too), `?:` of pointers to variable length arrays (ci), of two functions (c2r).
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:30 UTC: Statics and aliases numbered in one order by both of C's links, the same at every run (c-static-order-1223)
+
+- **The fault:** the link took a program's objects from a HashMap, so the numbers of statics and of aliases, and the kernel's records made from them, could differ from one build of the tools to another; the two links (with the units linked and built directly) could differ from each other.
+- **Now** both number in the link's order, aliases by their candidate's unit and place; the aliases' own statics stay in the order chosen takes them, which is deterministic (doc/c/SPEC.md). Two rows hold it (statics-order, statics-alias), and the sources part compares both links with musl (CI_LINK_CHECK).
+- **Records renewed:** the kernel's that differ only by numbering, order and names. 23 others are still stale for reasons of other branches; bin/core-kernel's comment names them in seven groups, and kernel-records-1223 renews them together.
+- **Read by a non-author, every commit, up to 896ba37d9c:** no open finding. Three mutants, each caught by the row meant for it.
+- **Run at that head, on arm64:** the sources part; 15 records judged, 0 failed; both links on the ten musl programs; the compile check of 37 sources, 0 failed. Not run there: amd64, ci's run corpus.
+- Built as recommended, not ruled by the user.
