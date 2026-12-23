@@ -125,5 +125,57 @@ rm -rf out; mkdir out
 if [ "$st" != 0 ] && [ "$(head -1 module-alone.err)" = "error: module source path must be specified if -m option is used" ]
 then ok "module-alone: status $st, javac's -m check"; else no "module-alone: status $st, stderr: $(head -3 module-alone.err | tr '\n' '|')"; fi
 
+# javac's options that print and stop (Option's INFO group; the wrapper before java-left-1222 said "error: no source
+# files" for each, status 2): their text on standard output, whose first line and number of lines are java 26's, status
+# 0 with no source file; with one, it is compiled
+# info NAME WANT-STATUS WANT-STDERR LINES FIRST-LINE ARGS...
+info() {
+  local name=$1 want=$2 err=$3 lines=$4 first=$5 st; shift 5
+  "$src/bin/repr-java" javac "$@" > "$name.out" 2> "$name.err"; st=$?
+  if [ "$st" = "$want" ] && [ "$(cat "$name.err")" = "$err" ] && [ "$(wc -l < "$name.out")" = "$lines" ] && [[ $(head -1 "$name.out") = $first ]]
+  then ok "$name: status $st, $lines lines"
+  else no "$name: status $st (want $want), $(wc -l < "$name.out") lines (want $lines): $(head -2 "$name.out" "$name.err" | tr '\n' '|')"; fi
+}
+help='Usage: javac <options> <source files>'
+release=$(sed -n 's/.*\["release" "\([^"]*\)"\].*/\1/p' "$src/jdk/javac/forms/com/sun/tools/javac/resources/version.ae")
+info version 0 "" 1 "javac ${release:-?}" -version
+info version-long 0 "" 1 'javac 26*' --version
+info full-version 0 "" 1 'javac full version "26*"' --full-version
+info help 0 "" 83 "$help" --help
+info help-extra 0 "" 62 '  --add-exports <module>/<package>=*' -X
+info help-lint 0 "" 49 'The supported keys for -Xlint are:' --help-lint
+info no-arguments 2 "" 83 "$help"
+info version-then-bad 2 "error: invalid flag: -foo
+$usage" 1 'javac 26*' -version -foo
+# an option refused before --version stops the line, one after it is said and leaves status 0 (javac's own quirk: a refused
+# value is no counted error)
+info bad-value-then-version 2 "error: invalid source release: 99
+$usage" 0 '' -source 99 -version
+info version-then-bad-value 0 "error: invalid source release: 99
+$usage" 1 'javac 26*' -version -source 99
+info version-twice 0 "" 1 'javac 26*' -version --version
+: > empty.txt
+info empty-argument-file 2 "error: no source files" 0 '' @empty.txt
+info version-missing 0 "error: file not found: Missing.java
+$usage" 1 'javac 26*' -version Missing.java
+rm -rf out; mkdir out
+info version-compiles 0 "" 1 'javac 26*' -version -d out T.java
+[ -f out/T.class ] && ok "version-compiles: out/T.class" || no "version-compiles: no out/T.class"
+# the same line through ToolProvider (JavacToolProvider's variant; until java-left-1222 a line with --version went to javac's
+# launcher there, which printed it and could not read T.java)
+exe=${REPR_JAVA_EXE:-$(root=$src; . "$src/bin/lib/host.bash"; echo "$src/target/arbace-go/$(arbace_host_arch)/arbace-javac")}
+printf '%s\n' '(System/setProperty "jdk.internal.jrt.javac.platform" (first *command-line-args*))' \
+  '(let [w (fn [s] (java.io.PrintWriter. ^java.io.OutputStream s true))]' \
+  '  (System/exit (.run (com.sun.tools.javac.main.JavacToolProvider.) (w System/out) (w System/err) (into-array String (rest *command-line-args*)))))' > tool.ae
+rm -rf out; mkdir out
+"$exe" tool.ae "$("$src/bin/repr-java" platform-dir)" -version -d out T.java > tool.out 2> tool.err; st=$?
+if [ "$st" = 0 ] && [ "$(cat tool.out)" = "javac ${release:-?}" ] && [ -f out/T.class ]; then ok "tool-provider: status 0, out/T.class"
+else no "tool-provider: status $st (want 0), $(head -2 tool.out tool.err | tr '\n' '|')$(ls out)"; fi
+# no source file: said once the options are judged, as Arguments.validate says it
+case_ no-files 2 "error: no source files" -g:none
+case_ no-files-bad-value 2 "error: invalid source release: 99
+$usage" -source 99
+case_ no-files-processing 2 "error: no source files or class names" -proc:only
+
 echo "javac-operands: $((n - bad)) of $n passed"
 [ "$bad" = 0 ]

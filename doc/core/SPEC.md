@@ -14127,7 +14127,8 @@ arbace.math runs on the evaluator over jrt's machine with the same verdicts. Wha
   - `dc.prompt {:tag "jvm"}` with its handler region and `dc.abort {:tag "jvm"}` carrying a throwable (CR9-7, CR9-15): the
     prompt is the runtime's try, any throwable of the region (a runtime exception, a member's, an abort) caught and its handler
     run at the prompt, after the region's frames are gone, so a throw in it goes further out; `dc.wind` (`:reenter false`) a
-    try-finally. An abort of a value that is no throwable raises jrt's ClassCastException, as compiled code's cast.
+    try-finally. A `scf.continue` out of its body gives its values, computed at the continue, to the loop's arguments after the after
+    region has run, which reads the turn's own. An abort of a value that is no throwable raises jrt's ClassCastException, as compiled code's cast.
   - `obj.closure {:clauses :class :self}` (CR9-9): an `IFn` of the runtime (a variadic fn of the evaluator), the clause chosen
     by the arguments' count (a fixed arity before the variadic one; a rest parameter a seq or nil, an infinite one not
     realized); a wrong count raises ArityException naming the fn by its `:class` demunged, as compiled code's.
@@ -19166,8 +19167,8 @@ emitter. Each of these builds or runs a corpus: Owed, by night.
 
 **The census.** On the probes' packages and the 8 jls programs: 333 bodies, 297 equal, 13 equal but for a named order, 21 derived
 (a record's `equals`, `hashCode`, `toString`, which j2g writes in a form of its own), 2 different; none refused. With the fixtures
-p750 and the review's rv9a to rv9f (`test/core/kernel/java_emit`), the default since: 448 bodies, 403 equal, 18 ordered, 21 derived, 6
-different. The 428
+p750 and the review's rv9a to rv9f (`test/core/kernel/java_emit`), the default since: 448 bodies, 409 equal, 13 ordered, 21 derived, 5
+different (403, 18, 21 and 6 before j2g took Java's order, j2g-order-1222). The 428
 converted tests of jdk26u and some classes of `java.util` and `arbace.lang` copied into packages of their own were judged in
 pieces while the emitter was written, not in one run at one commit: what stayed different is in the table
 `test/core/kernel/java-emit.edn` (7 bodies of theirs), one more of `PersistentTreeMap$RedBranch` (an order of final fields) is not. Whole
@@ -19178,15 +19179,15 @@ pieces while the emitter was written, not in one run at one commit: what stayed 
 | callee-order (a10fi, a10var) | a call's var read before its arguments run | read after one it moved to a statement |
 | static-order (t06320) | a static field read after the call to its left (JLS 15.7) | before it |
 | box-late (t06413) | a switch expression's value boxed after its lock is released | inside |
-| element-early (p750) | a store's index evaluated before an element its value reads (JLS 15.7.1) | after it |
 | finally-variable (rv9e) | a `finally` after a `continue` reads the iteration's loop variable (JLS 14.20.2) | the next one, assigned before it |
 | loop-copy (rv9b, two) | the iteration's copy of a loop variable | the variable, assigned only before a jump: the same value, not proved |
 | local-type (t05962, three) | no declared type of a local only null is stored in; the read casts it | the declared type |
 
 **The orders forgiven by name** (the judge asks the emitter, or its normal form, for j2g's and compares the rest; a body that
-needs one is `ordered`, never `equal`): `:new-init` (`new C(args)` initializes C before its arguments run, JLS 15.9.4 and 12.4.1; j2g leaves it to
-`C_New_`, which has them already; emitted where an argument could tell), `:check-order` (the receiver's null check after the arguments, JLS 15.12.4.4; j2g
-before), `:string-order` (an operand of a concatenation converted when evaluated, JDK-8273914), `:pattern-flag`,
+needs one is `ordered`, never `equal`): `:new-init` (`new C(args)` initializes C before its arguments run, JLS 15.9.4 and 12.4.1; j2g calls
+C's initialization first where an argument could tell (J2G-SPEC §7.2), else leaves it to `C_New_`), `:check-order` (the receiver's null check after the
+arguments, JLS 15.12.4.4; j2g has it on the receiver where no argument could tell, else in the last argument, `jrt.NNAfter`, which counts as the call's check
+when it is of the call's own receiver: control `emit:after-other`), `:string-order` (an operand of a concatenation converted when evaluated, JDK-8273914), `:pattern-flag`,
 `:label-equals`, `:direct-cast`, `:ref-check`, `:receiver-type`, `:empty-guard`, `:final-read`; `arbace.kernel.javaemit` says each.
 
 **What the normal form does beside N1 to N6:** a variable is compared by the assignments that reach its read, not by its
@@ -19239,7 +19240,8 @@ was written on Go's untyped `nil`, which does not compile: it has its type now (
   units made for the emitter alone; (b) in the evaluator's too; (c) none. Evidence: 335 calls had none; (b) would give the eval
   level's stack traces a line where interp gives none. Recommended and built: (a).
 - **CR9b-65, the bodies' order against j2g's.** (a) The unit's, Java's, where j2g differs; (b) j2g's until it retires. Recommended (a):
-  each is named; static-order, check-order, string-order, new-init, element-early and finally-variable are, by the texts cited above, faults of j2g's
+  each is named; static-order, string-order and finally-variable are, by the texts cited above, faults of j2g's, and check-order, new-init and element-early were,
+  until j2g took Java's order (j2g-order-1222)
   (the JVM 26 prints for rv9e, which has new-init and finally-variable, what the core's bodies print; it was not asked of the others).
 
 **What comes next**: (1) the runs owed below; (2) `arbace.lang`, then `jdk/forms`, by prefixes of `J2G_CORE`. That the core's
@@ -29564,7 +29566,10 @@ A word is added with its flat operation in `expressions` or `statements` of `arb
 | CRS23-A5-B15 | a switch's cases are the function's named places, by comparisons one after another | read the table by the instructions before the jump; `scf.switch` | nothing is guessed of a compiler's pattern; the comparisons may become a `scf.switch` when speed asks |
 | CRS23-A5-B16 | a store into the file's read-only segments traps, `mprotect` or not | the evaluator's own page rights; nothing | the evaluator keeps no rights; a program that writes its code would go on with the old one |
 | CRS23-A5-B17 | `fma` by whole numbers of 128 bits, written in the table's words | link musl's `fma`; a new function of the evaluator | no library and no new native; the flat program stays whole |
-| CRS23-A5-B14 | floats' exceptions and other rounding modes refused in the lowering, the table saying them | drop the flags | a program that reads them would go on with wrong ones |
+| CRS23-A5-B18 | the exceptions of floats kept for a whole program, when anything it reaches reads one | for each operation whose exceptions a read may see; always | what a program does without them costs nothing and stays as it was; a write nobody reads falls away all the same (§44.6) |
+| CRS23-A5-B19 | the exceptions, and results in other modes, by functions in whole numbers of 128 bits | error terms by float operations; the processor's own mode and flags | one way for every operation, format and mode, exact at the ends of the range; Go and the evaluator give no access to the processor's |
+| CRS23-A5-B21 | what `mprotect` takes away in a table of ranges, asked at each store of a program that may call it | the evaluator's own page rights; every program | the evaluator keeps no rights and other crops use it; a program without the call costs nothing |
+| CRS23-A5-B14 | (superseded by B18 and B20, §45.4) floats' exceptions and other rounding modes refused in the lowering, the table saying them | drop the flags | a program that reads them would go on with wrong ones |
 
 ### 44.6 Down to the flat dialect
 
@@ -29600,14 +29605,28 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   file maps without writing, `.rodata`'s too, and every section of instructions, one mapped for writing among them); a store there traps by name, and
   so does a system call that would write there or put other memory in its place (`read`; `mmap` at a fixed place and `munmap`, by whole pages). So does one after an `mprotect` that lets it: the machine would run
   the new instruction, and what was lowered is the old one. `fence.i` is refused already.
+- **What a program's `mprotect` takes away of writing is kept** (CRS23-A5-B21, not ruled): a store or an atomic operation into it traps by the same name, a system call that would write
+  there too. Only in a program whose own text may call it: each system call's hook says by which numbers it does (`:takes`), and one whose number
+  the block does not know counts. A register's part that is written is a known number too (amd64's `movl $60, %eax`), or every amd64 program would be such a one. There the state has up to 1,024 ranges, two functions of the program's own (`mach$touches`, `mach$guards`) ask and change them, by whole pages, and
+  each store asks first, by all its bytes; what is given back, unmapped, mapped anew or below which the heap's end is put (`brk`) is written again, and a protection of no bytes keeps nothing. In every other program there is nothing.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
 - **Atomic accesses** are flat's, 8 bytes at most; 16 are refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
   thread, lost at a store-conditional and at a system call.
-- **Floats** are §45's words on bits: `num.float`, C's `sqrt`, comparisons, conversions; `rint` by an addition of 2 to the 52nd. Rounding is the default
-  mode's and no exception is kept, so the mode's cells are their default, an instruction that sets one is refused (`float-mode`), and one that
-  reads an accrued exception for more than to accrue in it is refused (`float-flags`). A row's own use of a conversion's exceptions (in range or
-  not, exact or not) is worked out by comparisons. **`fma`** is a function of the
+- **Floats** are §45's words on bits: `num.float`, C's `sqrt`, comparisons, conversions; `rint` by an addition of 2 to the 52nd. A row's own use of a
+  conversion's exceptions (in range or not, exact or not) is worked out by comparisons. **`fma`** is a function of the
   program's own (`mach$fma64`, `mach$fma32`), made of the table's words: the product and the addend as whole numbers of 128 bits, added and rounded once.
+- **How floats round** is known where nothing the program reaches sets it: the mode's cells are their defaults there. Where something does (to
+  anything but the default), they are cells as any other.
+- **The exceptions floats raise are kept only in a program that reads them** for more than to accrue in them (`frflags`, `frcsr`, a swap that
+  keeps the old value; CRS23-A5-B18: decided for the whole program, not ruled). There the exceptions' cells are no flags but cells as any other, handed over at calls, and
+  each operation's (`exc`) are worked out: a comparison's and a conversion's to an integer from the operands, those of an operation that rounds by a function of the program's own, in whole numbers of
+  128 bits as `fma`'s (CRS23-A5-B19, not ruled; the alternative, the error term of a sum or a product by further float operations, says nothing at the ends of the format's range,
+  and nothing of a quotient or a root): `mach$sum` (`a * b + c`, for a sum `a * 1 + c`, for a product with a zero of its own sign), `mach$div`, `mach$sqrt`, `mach$narrow` (binary64 to
+  binary32), `mach$int` (from an integer), each with its format's bits. The result itself stays the processor's. In every other program nothing is worked out or handed over: its
+  unit is what it was, byte for byte.
+- **Another rounding mode** (`round`, §45.1) is the same functions', which take the mode as well and give the result or the exceptions, and `mach$rint` for a whole number: a
+  directed rounding is decided by the bits that fall off and the sign, once, in whole numbers. What is no number, or a zero, takes the processor's operation, exact in every
+  mode but for the sign of a sum that is zero. A mode known to be 0 is the processor's operation alone, one read from a cell compared with 0 first.
 - **`clz`, `ctz`, `popcnt`** are the evaluator's functions `a_clz_64`, `a_ctz_64` and `__builtin_popcountll` (the native emitter has not the last), a narrower
   number made one of 64 bits first.
 - Refused besides: an instruction with a relocation (`reloc`: link the object first), what the table refuses.
@@ -29624,10 +29643,9 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
 - **`mach-riscv64-state.s`**: eight functions, each called with every register seeded; the 31 registers and 32 words of memory each leaves are held to
   rv64i's (`mach-riscv64-state.txt`), a difference named by function and register.
 - **`mach-riscv64-float.s`**: 440 results of float operations in the default mode, bit for bit rv64i's (`mach-riscv64-float.txt`).
-- **rv64i's 44 programs**: 19 end as their header says; 4 end by the same trap with the core's one status; 3 use a system call that is not handed
-  on (`clone`, `openat`, `futex`); 1 holds an instruction as data; 1 stores into `.rodata`, a trap here by its name; 16 are refused: 13 for the
-  floats' exceptions or modes, 3 for D4.
-- eighteen programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
+- **rv64i's 44 programs**: 29 end as their header says, those of floats in every mode with their exceptions among them; 4 end by the same trap with the core's one status; 4 use a system
+  call that is not handed on (`clone`, `openat`, `futex`, `rt_sigaction`); 2 hold an instruction as data; 1 stores into `.rodata`, a trap here by its name; 4 are refused for D4.
+- twenty-six programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
   held to a length, `:lines`), a call that is its section's last instruction, whose callee reads the return address, and `mach-riscv64-edges`, thirteen checks
   one after another that no other program makes; and six that must trap by name: a function that returns elsewhere, a section whose last instruction goes on into
   bytes that are no code, a call to a place that is no function's, a store-conditional at an odd address, a store into the text, and one after `mprotect`.
@@ -29635,7 +29653,10 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
   over its page, which must trap, and a
   switch beside a call through a register in text of no function's symbol. And `mach-riscv64-fma`: every three of 26 operands of each format and
   4,000 by chance, among them the rounded product taken away and results below the least normal number, mixed into four numbers held to rv64i's, and one sum
-  that only the last bit kept in a shift rounds as it should.
+  that only the last bit kept in a shift rounds as it should. `mach-riscv64-flags` keeps exceptions across calls, a jump and a register as a C library's functions do, then takes
+  `mach-riscv64-sweep.s`: every operation over the corners of both formats and by chance, each result and its exceptions mixed into four numbers; `mach-riscv64-modes` takes it in each of the five
+  modes, twenty numbers, all rv64i's. Six for `mprotect`: pages given back by parts, by a mapping and by the heap, which passes, and what must trap: a store above what was given back, one that begins below the page, one after a
+  call whose number is read from memory, one above what is mapped anew, and a `read`.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
 successors swapped, a
@@ -29644,13 +29665,16 @@ entered with the numbers from before it, numbers kept past a call, a conversion 
 tail call that forgets what its caller wants, a reservation of any size, an integer rounded twice, the other link register unwritten, a system call's result
 unwritten, a case copied, a jump to no function that comes back, an unaligned store-conditional, a store into the text; code
 mapped for writing not kept, an atomic store into `.rodata`, places taken for cases that are functions, a mapping over the text, a product
-rounded before the addition, a shift's last bit not kept.
+rounded before the addition, a shift's last bit not kept; exceptions that a call forgets, too small judged before rounding, a quotient's remainder forgotten, exceptions kept where nothing
+reads them (the text's length), down taken for up, what is too great infinite in every mode, a zero sum positive when rounding down, frm not read; a page made read-only written, and those above one given back; a protection of nothing kept, a mapping and a heap's end that give nothing back, a call of an unknown number passed over, a store
+asked by its first byte alone, what is left above a mapping forgotten, and infinity by zero with a NaN added not invalid.
 
 **The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
 by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20
 members have no function. Of 1,092 functions 1,077 are lowered; 11 are refused for `fma` (5 use it, 6 call one that does), 4 because they read or
 set the floats' accrued exceptions or mode (`fpgetround`, `fpgetsticky`, `fpsetround`, `fpsetsticky`). With `fma` built (2026-12-23) the 11 are lowered too: 1,088, by a
-run of the six members alone that had a refusal.
+run of the six members alone that had a refusal. With the exceptions and the modes (2026-12-23) the last four are too, by a run of their member alone; linked with a program that calls them in four modes,
+they leave the same 256 bytes as in rv64i.
 Its switches are tables of addresses of 32 bits: at 48 symbols of its data one begins, 4,434 words in all, and every one is among the places the jump is
 compared with. A table of differences is judged by the program above alone.
 
@@ -29684,11 +29708,13 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
 
 Each is refused by name, or traps by name, until it is built:
 
-- **The floats' accrued exceptions** (`float-flags`): 4 of newlib's 1,092 functions. `fpgetsticky` and `fpsetsticky` need every float operation's exceptions kept, estimated at
-  about two hours' work; `fpgetround` and `fpsetround` need the rounding mode as well.
-- **Another rounding mode** (`float-mode`): every float operation in software for it.
-- Several threads (`mach.reserve`, B13), 16-byte atomics (`wide-atomic`), an object that is not linked (`reloc`).
-- What a program's own `mprotect` takes away is not kept: a page made read-only is still written.
+- **Several threads** (`mach.reserve`, B13): a call that makes one traps in the judge, and the state, the reservation and the ranges without writing are one thread's.
+- **16-byte atomics** (`wide-atomic`): of the three tables arm64's alone has them (`ldxp` and `stxp` of two X registers, `casp`); ci's atomic operations are of 8 bytes at most.
+- An object that is not linked (`reloc`).
+- **Memory's other permissions.** Kept is what a program's `mprotect` takes away of writing (§44.6). Not kept, and not named: a page that may not be read
+  either (`mprotect` or `mmap` with no permission) is read, one that `mmap` gives without writing is written, and `mprotect` of what is not mapped succeeds. rv64i ends each with
+  a fault or an error.
+- **A trap of the core has one status**, so a program that a signal ends has its status only when that is an illegal instruction's; a program's own handler of a signal is never run.
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
@@ -29697,8 +29723,8 @@ cells' bits, and nothing of an instruction set is in them; the rows say what RIS
 
 ### 45.1 The words
 
-`F` is `f32` or `f64`. A float's value is its bits, a binary32's in the low 32 of the number; the words are IEEE 754's operations in
-the default rounding mode (to nearest, ties to even), `arbace.kernel.asm.float` on numbers, exact.
+`F` is `f32` or `f64`. A float's value is its bits, a binary32's in the low 32 of the number; the words are IEEE 754's operations,
+in the default rounding mode (to nearest, ties to even) but in `(round MODE E)`; `arbace.kernel.asm.float` on numbers, exact.
 
 | word | value |
 |---|---|
@@ -29708,13 +29734,13 @@ the default rounding mode (to nearest, ties to even), `arbace.kernel.asm.float` 
 | `(itof F T a)` | the integer `a` of type `T` (signed or unsigned, 32 or 64 bits) as a float |
 | `(ftoi T F a)` | towards zero, as the integer type `T`; defined in range only |
 | `(rint F a)` | the integral value nearest, ties to even; a zero keeps its sign |
-| `(exc E)` | the exceptions the float word `E` raises: NV 16, DZ 8, OF 4, UF 2, NX 1, underflow detected after rounding |
+| `(round MODE E)` | the word `E`, one that rounds (`fadd fsub fmul fdiv fsqrt fma fcv itof rint`), by MODE, a number of 64 bits: 0 to nearest, ties to even, which is `E` itself, 1 towards zero, 2 down, 3 up, 4 to nearest, ties away from zero (CRS23-A5-B20) |
+| `(exc E)` | the exceptions the float word `E`, or `(round MODE E)`, raises: NV 16, DZ 8, OF 4, UF 2, NX 1, underflow detected after rounding |
 | `(cell r)` | the whole cell the register operand `r` is part of, its view aside |
 
 **No word says which NaN comes out** (§44.4), nor what `ftoi` gives out of range. The interpreter's words give the first NaN operand
 made quiet, or the negative default NaN, and the type's least number out of range: x86's, so a RISC-V row that left either to the
-word would show it at once (the control `nan-word`). Their flat lowering is the lowering's (A5's author's): `num.float` for the
-four operations, compositions and the runtime layer's calls for the rest, as Wasm's (§22.10).
+word would show it at once (the control `nan-word`). Their flat lowering is §44.6's.
 
 ### 45.2 RISC-V's rows
 
@@ -29727,10 +29753,9 @@ four operations, compositions and the runtime layer's calls for the rest, as Was
 - **Flags.** `fflags` accrues `exc`'s mask, never cleared by an arithmetic instruction; `frflags`, `fsflags`, `frrm`, `fsrm`, `frcsr`
   and `fscsr` (CSRRW, CSRRS, CSRRC and their immediate forms on CSR 1, 2, 3) read and write the cells. Any other CSR is refused, "a
   special register" (D4).
-- **Rounding modes.** RNE (0) alone. Another static mode is refused, "a rounding mode other than the default"; DYN (7) reads `FRM`,
-  and a vector with `FRM` not RNE traps, "a dynamic rounding mode other than the default" (a `core.trap` of what is not lowered, as
-  JavaScript's). A conversion that is always exact (`fcvt.d.s`, `fcvt.d.w`, `fcvt.d.wu`) takes every valid mode. **A conversion to an
-  integer takes RTZ (1) as its own**: `ftoi` alone; in RNE it is `ftoi` of `rint`. It saturates, a NaN as the greatest, and raises NV
+- **Rounding modes.** An instruction's own mode, RNE 0, RTZ 1, RDN 2, RUP 3 or RMM 4 (`round`'s numbers), or DYN (7), which is `FRM`'s. 5 and 6, and
+  `FRM` above 4 where an instruction reads it, are an illegal instruction, for a conversion that is always exact (`fcvt.d.s`, `fcvt.d.w`, `fcvt.d.wu`) too; `FRM` itself holds any three
+  bits. **A conversion to an integer takes RTZ (1) as its own**: `ftoi` alone; in the others it is `ftoi` of `rint` in the mode. It saturates, a NaN as the greatest, and raises NV
   alone when out of range.
 - **fmadd and the negated forms** negate the operands (`xor` of the sign), so an exact zero is +0 in every form.
 
@@ -29740,33 +29765,30 @@ four operations, compositions and the runtime layer's calls for the rest, as Was
 programs (`fp-arith-d.s` `fp-arith-s.s` `fp-fma-d.s` `fp-fma-s.s` `fp-cmp.s` `fp-cvt-int.s` `fp-cvt-fp.s`), each assembled by
 Arbace's assembler (RV64GC) and decoded by the crop's decoder. Each loop runs one instruction over a table of vectors; its body runs on
 the table's interpreter (`meaning/run`) once a vector, the vector at `s0`, and **the program's own branches judge it**: the result's
-bits and fflags, NaN bits included. A vector is equal, or refused by one of the two rounding names where the loop's mode (or the
-vector's frm) is not RNE; any other refusal fails it. No lowering is used: the table is judged before A5's lowering takes it.
+bits and fflags, NaN bits included. Every vector must be equal, in every mode; a refusal or a trap fails it. `illegal` runs each instruction that reads frm with 5, 6 and 7 there,
+and with 5 and 6 as its own mode: each an illegal instruction (36 instructions). No lowering is used: the table is judged before A5's lowering takes it.
 
 **The hand-written programs run whole** (`run-program`): linked by Arbace's linker with their `# with:` sources, run from `_start` on
 the interpreter, memory of bytes (`run`'s one memory, `:bytes`, A8's judge's too, so rmw and cas see it; a NOBITS section's bytes
 are zeros, and an address no section or store gave a byte is refused by name, never read as 0: the control `unmapped`), `exit` and
 `write` the runner's (the table refuses `ecall`), and
-judged by their headers' exit status and output. `fp-move` (99 instructions) and `fp-box` (109) pass. `fp-csr` is refused by name
-at its step 5, as stated (`refused-programs`): a division in DYN with frm RUP. `test/core/mach/fp-csr-rne.s` is fp-csr without
-the steps in other modes (5 in DYN with frm RNE, 6 a static RNE with frm RDN, 11's addition RNE), so fscsr, the swaps, csrs and
-csrc, feq quiet and flt signalling are judged too; it exits 0 on the table (128 instructions), and rv64i's run of it is the
-main host's (`.tmp/a6/for-main/`).
+judged by their headers' exit status and output. `fp-move` (99 instructions), `fp-box` (109), `fp-csr` (149) and `fp-corners` pass.
 
-| program | loops | vectors equal | refused by a rounding name |
-|---|---:|---:|---:|
-| fp-arith-d | 30 | 204 | 816 |
-| fp-arith-s | 30 | 204 | 816 |
-| fp-fma-d | 24 | 184 | 736 |
-| fp-fma-s | 24 | 184 | 736 |
-| fp-cmp | 22 | 696 | 0 |
-| fp-cvt-int | 48 | 288 | 512 |
-| fp-cvt-fp | 60 | 248 | 272 |
+| program | loops | vectors equal |
+|---|---:|---:|
+| fp-arith-d | 30 | 1,020 |
+| fp-arith-s | 30 | 1,020 |
+| fp-fma-d | 24 | 920 |
+| fp-fma-s | 24 | 920 |
+| fp-cmp | 22 | 696 |
+| fp-cvt-int | 48 | 800 |
+| fp-cvt-fp | 60 | 520 |
 
 **Controls**, each a change of the table's text that must fail a vector: `fma-twice` (fmadd as a multiplication, then an addition),
 `nan-word` (the NaN left to the word), `nan-payload` (a canonical NaN's payload changed), `flag-dropped` (UF not accrued),
 `unboxed` (a single written without its box), `quiet-flt` (flt with feq's exceptions), `fmv-boxed` (fmv.x.w read through the box:
-fp-box fails), `csr-frm` (fcsr's frm field from the wrong bits: fp-csr-rne fails), `rtz-as-rne` (fcvt's rtz taken as RNE).
+fp-box fails), `csr-frm` (fcsr's frm field from the wrong bits: fp-csr fails), `rtz-as-rne` (fcvt's rtz taken as RNE);
+and of the modes `mode-down-up`, `dyn-default`, `exc-default`, `cvt-default`, `cvt-from-default`.
 
 **The corners** (A6's review, finding 1: about 21 records' corners no generated vector reached, and ten table mutants surviving).
 The sample's runs bind §44.8's hook (`meaning/*corners*`): each generated loop's instruction and every F or D instruction of the
@@ -29779,10 +29801,9 @@ NV alone) and of −1; fclass of each special class; fcvt.s.d and fcvt.d.s of a 
 of +inf, a sNaN, −1 and −0; a sum's overflow (OF and NX) and inf − inf; feq, flt and fle both ways and with NaNs; fsw and fsd of an
 unboxed cell; and fflags' accrual: NX then an exact addition (NX stays), DZ then NX (both), and every flag set before an
 instruction of each F and D kind (the flags stay, so each record's `(set F (or F ...))` meets its flag both ways). 60 of the 62 F
-and D records meet 638 corners; six stayed unmet, pinned (met since A8b, below): exact-rm's reserved frm in DYN (FCVT_D_S,
-FCVT_D_W, FCVT_D_WU), an illegal instruction that ends a whole program.
+and D records meet 671 corners, none left unmet: DYN's reserved frm is `illegal`'s.
 FSW and FSD meet no corner (their rows have none). The hook's `exc` takes the word
-inside a comparison's corner (feq, flt and fle are watched since §47.6): before, under the hook, fp-box, fp-csr-rne and the
+inside a comparison's corner (feq, flt and fle are watched since §47.6): before, under the hook, fp-box and the
 comparisons' loops were refused ("exc takes one float word").
 
 **The corners' controls**, the mutants that survived the generated programs, each failing fp-corners at its step: `fmin-zero-a`,
@@ -29802,7 +29823,7 @@ anyone thought of. No row of the table differs under it. Controls `cvt-sd-nan-wo
 itself; with it, step 71 fails. `cvt-ds-nan-word` was already caught (step 75: the word keeps the payload). The sample: 36 rows,
 0 failed, 60 s, 1.2 GiB.
 
-**After rv-crs23-a8-2's LOW 5** (CRS23 A8b). The six pins of exact-rm's reserved frm were reachable, so they marked a missing
+**After rv-crs23-a8-2's LOW 5** (CRS23 A8b). The six pins of exact-rm's (now `rounding`'s) reserved frm were reachable, so they marked a missing
 fixture, not a gap: `test/core/mach/fp-frm-reserved-w.s`, `-wu.s` and `-s.s`, one for each of FCVT_D_W, FCVT_D_WU and FCVT_D_S
 (the illegal instruction ends a program, so one record a program). Each sets frm RMM (4), converts in DYN exactly (the corner's
 false side), writes the reserved 5 with fsrmi (frm holds any three bits; the old 4 returned, frrm reads 5) and converts in DYN
@@ -29826,6 +29847,7 @@ fails the two new ones. The sample: 44 rows, 0 failed.
 | CRS23-A6-B2 | NaN boxing a view kind, `:box`, with the table's NaN | the rows reading the upper half | one place, as §44's partial registers |
 | CRS23-A6-B3 | in the interpreter, DYN with frm not RNE a trap by name, at run time; in the lowering, a unit that writes frm refused (B1) | refusing every DYN instruction | frm is RNE unless a program writes it; most DYN instructions run in the default mode |
 | CRS23-A6-B4 | a conversion to an integer takes RTZ, its own mode | RNE alone | C's casts are `fcvt ... rtz`; `ftoi` is towards zero, and RNE is `ftoi` of `rint` |
+| CRS23-A5-B20 | **every mode in the meaning: `(round MODE E)`, its numbers RISC-V's**; B3's trap is gone, and B1's refusals of a reader of the flags and a writer of frm (§44.6) | a mode as an operand of each word; the names of the modes for numbers | one word more, and a row in the default mode, amd64's and arm64's among them, is as it was; frm is a number when the program runs |
 | CRS23-A6-B5 | the generated programs judged a loop at a time on the interpreter | the whole program on the lowering | the lowering is being written; the programs' own branches are the judge either way |
 
 ## 46. What amd64's instructions do (CRS23 A7)
@@ -29951,7 +29973,7 @@ registers are empty, and the precision the control word asks for.
 - **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`). A system call
   leaves the address after it in RCX, and in R11 the flags, which have no defined value here.
 - **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
-  bare number for 128 bits.
+  bare number for 128 bits, a register's part no known number (the program's length, `:lines`).
 
 What it found: the lower or upper half of 128 bits taken of a number that fits a slot, as if it stood in 16 bytes; DF, which was a flag and so had no value in a
 called function that copies a string; and `bsf` of 0 (CRS23-A7-B2). **Eight more changes to the values of 128 bits went out again**: a review found

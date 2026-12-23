@@ -238,31 +238,51 @@
         dir (.getParentFile (io/file source))]
     (if (some #(.exists (io/file dir (str base %))) [".clj" ".ae"]) (str base "_class") base)))
 
+(defn- output-files
+  "The files of the converted `units`: [{:path p :text t :from what it is the forms of}]. Each package's files with its
+  namespace file p.ae beside p/; the unnamed package's files at the top with theirs, `_.ae` (queue 871, item 338),
+  which loads them but a module's file."
+  [units]
+  (for [[pkg us] (group-by :package units)
+        :let [table (names/naming pkg us)
+              ordered (names/topo-order us)
+              pkg-path (str/replace pkg "." "/")
+              last-seg (last (str/split pkg #"\."))
+              files (for [u ordered]
+                      (let [nm (out-file-name u)
+                            ;; a file _.java of the unnamed package: _.ae is its namespace file (item 338), so
+                            ;; _class appended, as out-file-name does for a name that is taken
+                            nm (if (and (empty? pkg) (= nm names/unnamed-package)) (str nm "_class") nm)
+                            text (names/unit-text table pkg u)
+                            text (if *full*
+                                   (full/record-hashes text #(binding [*read-eval* false] (read-forms %)))
+                                   text)
+                            path (str (if (seq pkg) (str pkg-path "/") "") nm ".ae")]
+                        {:path path :text text :from (:source u)
+                         :load (cond (seq pkg) (str last-seg "/" nm)
+                                     ;; the namespace _'s directory is the top: (load "D") is D.ae there
+                                     (not (names/module-unit? u)) nm)}))]
+        f (concat files
+                  (when-let [loads (seq (keep :load files))]
+                    [{:path (str (if (seq pkg) pkg-path names/unnamed-package) ".ae")
+                      :from (if (seq pkg) (str "package " pkg "'s namespace file") "the unnamed package's namespace file")
+                      :text (names/package-text pkg loads)}]))]
+    f))
+
 (defn write-output
-  "Write the converted `units` under directory `out`. Returns [{:path p :text t}]."
+  "Write the files of the converted `units` (output-files) under directory `out`. Returns [{:path p :text t}]. Files that go
+  to one path are refused by name before any is written."
   [out units]
-  (vec
-   (for [[pkg us] (group-by :package units)
-         :let [table (names/naming pkg us)
-               ordered (names/topo-order us)
-               pkg-path (str/replace pkg "." "/")
-               last-seg (last (str/split pkg #"\."))
-               files (for [u ordered]
-                       (let [nm (out-file-name u)
-                             text (names/unit-text table pkg u)
-                             text (if *full*
-                                    (full/record-hashes text #(binding [*read-eval* false] (read-forms %)))
-                                    text)
-                             path (str (if (seq pkg) (str pkg-path "/") "") nm ".ae")]
-                         {:path path :text text :load (str last-seg "/" nm)}))]
-         f (concat files
-                   (when (seq pkg)
-                     [{:path (str pkg-path ".ae")
-                       :text (names/package-text pkg (map :load files))}]))]
-     (let [o (io/file out (:path f))]
-       (io/make-parents o)
-       (spit o (:text f))
-       f))))
+  (let [files (vec (output-files units))]
+    (when-let [twice (seq (filter #(next (val %)) (group-by :path files)))]
+      (throw (ex-info (str "files that go to one name: "
+                           (str/join "; " (for [[p fs] (sort-by key twice)] (str p " from " (str/join " and " (map :from fs))))))
+                      {})))
+    (vec
+     (for [f files :let [o (io/file out (:path f))]]
+       (do (io/make-parents o)
+           (spit o (:text f))
+           (dissoc f :from))))))
 
 (defn head-symbols
   "Counts of the heads of lists and the metadata keywords used in the forms of `units`."
@@ -325,17 +345,19 @@
 
 (defn finish
   "Write the converted units, check them, print and write the report (and with `split` the split;
-  with `attr` the native provider's check, {:check :diffs})."
-  [out files units failures errors stats check t0 & [split attr]]
-  (when split
-    (io/make-parents (io/file out "repr-java-split.edn"))
-    (spit (io/file out "repr-java-split.edn") (with-out-str (pp/pprint (split-report units stats)))))
-  (when attr
-    (let [r (attr-report (:check attr) (:diffs attr))]
-      (io/make-parents (io/file out "repr-java-attr.edn"))
-      (spit (io/file out "repr-java-attr.edn") (with-out-str (pp/pprint r)))
-      (println (format "native attribution: %s; the model's reads: %s" (pr-str (:totals r)) (pr-str (:model-totals r))))))
+  with `attr` the native provider's check, {:check :diffs}; with `nojavac` nojavac-report's). The units first: files that go
+  to one name are refused (write-output) before anything is under `out`."
+  [out files units failures errors stats check t0 & [split attr nojavac]]
   (let [written (write-output out units)
+        _ (when nojavac (nojavac-report out nojavac))
+        _ (when split
+            (io/make-parents (io/file out "repr-java-split.edn"))
+            (spit (io/file out "repr-java-split.edn") (with-out-str (pp/pprint (split-report units stats)))))
+        _ (when attr
+            (let [r (attr-report (:check attr) (:diffs attr))]
+              (io/make-parents (io/file out "repr-java-attr.edn"))
+              (spit (io/file out "repr-java-attr.edn") (with-out-str (pp/pprint r)))
+              (println (format "native attribution: %s; the model's reads: %s" (pr-str (:totals r)) (pr-str (:model-totals r))))))
         reads (when check (vec (pmap (fn [{:keys [path text]}] (assoc (readable text) :path path)) written)))
         unreadable (vec (filter :core reads))
         edn-errors (frequencies (keep :edn reads))
@@ -392,9 +414,9 @@
                    units))
         {:keys [units failures errors stats]} r
         nat (when (= front :native) r)
-        _ (when-let [nj (:nojavac r)] (nojavac-report out nj))
         res (finish out files (origin units) failures errors stats check t0 (and split (not= front :both))
-                    (when (and nat (:attr-check nat)) {:check (:attr-check nat) :diffs (:attr-diffs nat)}))]
+                    (when (and nat (:attr-check nat)) {:check (:attr-check nat) :diffs (:attr-diffs nat)})
+                    (:nojavac r))]
     (if-let [n (:native r)]
       (let [nout (or native-out (str out ".native"))]
         (println "native trees:")
@@ -493,9 +515,9 @@
                                 :wall-ms (quot (- (System/nanoTime) t0) 1000000)
                                 :threads (Integer/parseInt (or (System/getenv "REPR_JAVA_THREADS") "12"))}))})
         {:keys [units failures errors stats] :as g} (gather results)
-        _ (when-let [nj (:nojavac g)] (nojavac-report out nj))
         res (finish out files units failures errors stats check t0 (and split (not= front :both))
-                    (when (and (= front :native) (= attr "native")) {:check (or (:attr-check g) {}) :diffs (:attr-diffs g)}))]
+                    (when (and (= front :native) (= attr "native")) {:check (or (:attr-check g) {}) :diffs (:attr-diffs g)})
+                    (:nojavac g))]
     (when (= front :both)
       (let [n (gather (map #(or (:native %) (select-keys % [:failures])) results))]
         (println "native trees:")
