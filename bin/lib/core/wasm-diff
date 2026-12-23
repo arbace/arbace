@@ -74,29 +74,44 @@ wd_flat() {
 }
 
 # wd_reference W: W/ref/rows.wai, wai's own driver over W/s's scripts (their assertions wai's answers: every row passes, with the
-# messages' rows of the traps), for a judge whose routes have not the eval route's
+# messages' rows of the traps), for a judge whose routes have not the eval route's; its status in W/ref/rc
 wd_reference() {
   local w=$1/ref
   rm -rf "$w"; mkdir -p "$w"
-  (cd "$root" && arbace_tool -m arbace.wasm.check plan "$1/s/scripts.list" "$w") > "$w/plan.log" 2> "$w/plan.err" || return 1
+  (cd "$root" && arbace_tool -m arbace.wasm.check plan "$1/s/scripts.list" "$w") > "$w/plan.log" 2> "$w/plan.err" || { echo plan > "$w/rc"; return 1; }
   (cd "$w" && GOMEMLIMIT=${WAI_GOMEMLIMIT:-1500MiB} timeout "${WAI_TIMEOUT:-900}" "$root/.tmp/wai/wai" wast "$w/plans.list" "$w/rows.wai") 2> "$w/wai.err"
+  echo $? > "$w/rc"
+}
+
+# wd_commands W: the names of the rows W/s's scripts' commands give (testsuite/NAME#K for the K-th command, a line that begins
+# (module, (assert_..., (register, (invoke or (action), from their text alone
+wd_commands() {
+  local n p
+  while IFS=$'\t' read -r n p; do
+    awk -v n="$n" '/^\((module|assert_|register|invoke|action)/ { k++; print n "#" k }' "$p"
+  done < "$1/s/scripts.list"
 }
 
 # wd_judge W ROUTES: every route's rows that do not pass (W/faults.tsv: ROUTE SCRIPT ROW WHY) and its refusals by class
 # (W/refused.tsv: ROUTE CLASS N). A fault, beside a row that does not pass:
 # - a row refused because the lowering threw (flat's `:refused "threw: ..."`): a crash, not a refusal by name;
 # - a route whose run ended with a status other than 0 (W/ROUTE.rc), whatever its rows (wasm-flat's managed side that failed
-#   leaves its gc rows refused);
-# - a route that gives fewer rows than the reference, wai's own driver over the same scripts (the eval route's, else
-#   wd_reference's), commands' and messages' rows (testsuite/, msg/), a refused row counted as a row (wasm-diff-1223's fault 1:
-#   a route that gave no rows passed); one fault a script that lacks some, one a route that gives none.
+#   leaves its gc rows refused), and wd_reference's wai run;
+# - a route (wai's own among them) that gives fewer rows than the reference: a row of each command the scripts have, counted
+#   from their text, and each message's row (msg/) of wai's own run (the eval route's, else wd_reference's); a refused row
+#   counts as a row (wasm-diff-1223's fault 1: a route that gave no rows passed). A wai that stopped part-way is short of the
+#   commands' rows (the reading's W3). One fault a script that lacks some, one a route that gives none.
 wd_judge() {
   local w=$1 routes=$2 side ref r
   : > "$w/faults.tsv"; : > "$w/refused.tsv"
   ref=$w/eval/rows.wai
-  [ -s "$ref" ] || { [ -s "$w/ref/rows.wai" ] || wd_reference "$w"; ref=$w/ref/rows.wai; }
+  if [ ! -s "$ref" ]; then
+    [ -s "$w/ref/rows.wai" ] || wd_reference "$w"; ref=$w/ref/rows.wai
+    [ "$(cat "$w/ref/rc" 2>/dev/null)" = 0 ] || printf 'wai\t-\t-\tthe reference run ended with status %s (ref/wai.err)\n' "$(cat "$w/ref/rc" 2>/dev/null || echo none)" >> "$w/faults.tsv"
+  fi
   # wd_names ROWS: the names of ROWS's commands' and messages' rows (testsuite/NAME#K, msg/NAME#K), sorted
   wd_names() { grep '^\["\(testsuite\|msg\)/' "$1" 2>/dev/null | sed 's/^\["\([^"]*\)".*/\1/' | sort -u; }
+  { wd_commands "$w"; wd_names "$ref" | grep '^msg/'; } | sort -u > "$w/ref.names"
   # wd_bad ROUTE ROWS: ROWS's rows ["testsuite/NAME#K" :RESULT "WHY"] that do not pass, and the reference's it lacks
   wd_bad() {
     if [ ! -s "$2" ]; then printf '%s\t-\t-\tno rows (%s)\n' "$1" "${2#$root/}" >> "$w/faults.tsv"; return; fi
@@ -104,8 +119,7 @@ wd_judge() {
       | awk -v r="$1" -F'\t' '{ s = $1; sub(/#.*/, "", s); sub(/^[a-z]*\//, "", s); print r "\t" s "\t" $1 "\t" $2 }' >> "$w/faults.tsv"
     grep ' :refused "threw' "$2" | sed 's/^\["\([^"]*\)" :refused "\(.*\)"\]$/\1\tcrashed, refused: \2/' \
       | awk -v r="$1" -F'\t' '{ s = $1; sub(/#.*/, "", s); sub(/^[a-z]*\//, "", s); print r "\t" s "\t" $1 "\t" $2 }' >> "$w/faults.tsv"
-    [ -s "$ref" ] || { printf '%s\t-\t-\tno reference rows to count against (%s)\n' "$1" "${ref#$root/}" >> "$w/faults.tsv"; return; }
-    comm -23 <(wd_names "$ref") <(wd_names "$2") | awk -v r="$1" '{ s = $1; sub(/#.*/, "", s); sub(/^[a-z]*\//, "", s); n[s]++; if (!(s in f)) f[s] = $1 }
+    comm -23 "$w/ref.names" <(wd_names "$2") | awk -v r="$1" '{ s = $1; sub(/#.*/, "", s); sub(/^[a-z]*\//, "", s); n[s]++; if (!(s in f)) f[s] = $1 }
       END { for (s in n) print r "\t" s "\t" f[s] "\tmissing: " n[s] " of the reference'"'"'s rows not given, from " f[s] }' >> "$w/faults.tsv"
   }
   for r in managed flat; do
@@ -116,6 +130,7 @@ wd_judge() {
     [ -f "$w/eval/core.log" ] && awk -F'\t' '$2 ~ /^refused/ { split($2, a, " "); n[a[2]]++ } END { for (k in n) print "eval\t" k "\t" n[k] }' "$w/eval/core.log" >> "$w/refused.tsv"
     [ -f "$w/eval/units.raw" ] && awk -F'\t' '$2 == "-" { c = $4; sub(/[: ].*/, "", c); n[c]++ } END { for (k in n) print "lower\t" k "\t" n[k] }' "$w/eval/units.raw" >> "$w/refused.tsv" ;;
   esac
+  case ",$routes," in *,eval,*) ;; *) wd_bad wai "$ref" ;; esac
   case ",$routes," in *,managed,*)
     wd_bad managed "$w/managed/rows.core"
     [ -s "$w/managed/rows.core" ] || grep -m3 'managed-wasm: \|error' "$w/managed.log" | sed 's/^/        /'
