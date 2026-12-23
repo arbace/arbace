@@ -396,8 +396,9 @@
                        (list 'when (list 'cmp "ne" "u64" (arg :stack) '(i 0)) (list 'do [(st (in stack) (arg :stack))]))
                        (list 'when (if (= flat/*mutant* :tls-always) '(i 1) (set? (arg :flags) 0x80000)) (list 'do [(st (in tls) (arg :tls))]))
                        (st (in :resv-size) '(i 0))
-                       ;; the controls' :thread-mode-fresh: a new thread whose floats' mode and exceptions are a program's first, not its parent's (Linux's fpu_clone copies them)
-                       (when-let [at (when (= flat/*mutant* :thread-mode-fresh) (get (:offset p) 'MXCSR))] (st (list 'adds '(il 2) (list 'i at) 1) '(i 0x1f80)))
+                       ;; the controls' :thread-mode-fresh: a new thread whose floats' mode and exceptions are a program's first, not its parent's (Linux's fpu_clone copies them; arm64's FPCR as its fpsimd state is copied, crs23-fpcr-1223)
+                       (when (= flat/*mutant* :thread-mode-fresh)
+                         (list 'do (vec (for [[c v] '[[MXCSR 0x1f80] [FPCR 0]] :let [at (get (:offset p) c)] :when at] (st (list 'adds '(il 2) (list 'i at) 1) (list 'i v))))))
                        ;; the parent's ptid under CLONE_PARENT_SETTID, `written`'s: held off what is kept, and marked written after (main 12-23)
                        (when-let [ss (ws :hold #{56})] (list 'do ss))
                        (st (cell result) (call clone-fn (list 'fa thread-fn) (list 'adds '(il 2) (list 'i thread-block) 1) (arg :flags) '(il 2) (arg :ptid) (arg :tls) (arg :ctid)))
@@ -439,9 +440,10 @@
   state, R the restorer's slot, SIG the signal's. :holes, [[BASE OFFSET BYTES] ...], what Linux has there and this machine does not: a read of it traps by name (§46.9);
   :asked, [[NAME CONDITION] ...], a handler's changes that trap. The offsets are musl 1.2.6's (arch/ISA/bits/signal.h), the frame's place and size the kernel's
   (arch/ISA/kernel/signal.c): what is not written is 0. The flags are no cells of the state: amd64's
-  eflags but DF, arm64's pstate and FPSR have no value here, arm64's FPCR is 0 as in every program, and a handler's change of them traps. arm64's
+  eflags but DF, arm64's pstate and FPSR have no value here, arm64's FPCR is 0 where nothing writes it, and a handler's change of them traps. arm64's
   FPSR is its cells where the program holds them (crs23-fpsr): written into the context and read back after the handler, the bits no cell holds 0
-  and a handler's change of them a trap."
+  and a handler's change of them a trap; FPCR's rounding mode likewise where the state holds FPCR (crs23-fpcr-1223), any other control of it
+  changed a trap."
   [crop cell offset]
   (let [il #(list 'il %) is (fn [s e] (eff (list 'is s e))) [sp f uc info x] (map il [6 7 8 9 10])
         word (fn [a off v] (st (plus a off) (list 'i v)))
@@ -509,7 +511,10 @@
             qs (into {} (for [i (range 32)] [(symbol (str "Q" i)) (+ 480 (* 16 i))]))
             ;; FPSR's cells and their bits (crs23-fpsr), where the state has them
             fpsr (filter (comp offset first) '[[IOC 0] [DZC 1] [OFC 2] [UFC 3] [IXC 4] [IDC 7] [QC 27]])
-            held (reduce (fn [m [_ b]] (bit-or (long m) (bit-shift-left 1 (long b)))) 0 fpsr)]
+            held (reduce (fn [m [_ b]] (bit-or (long m) (bit-shift-left 1 (long b)))) 0 fpsr)
+            ;; FPCR, where the state has it (crs23-fpcr-1223): its rounding mode written into the context and read back after the handler, a
+            ;; handler's change of any other control a trap
+            fpcr? (offset 'FPCR)]
         {:make (concat [(is 10 (u64 "and" (u64 "sub" sp '(i 16)) '(i -16)))
                         (cp x (cell 'FP) 8) (cp (plus x 8) (cell 'LR) 8)
                         (is 7 (u64 "sub" x '(i 4688))) (is 8 (plus f 128)) (is 9 f)
@@ -517,17 +522,19 @@
                         (word uc 24 2) (word uc 464 0x21046508001)]
                        (when (seq fpsr)
                          [(st (plus uc 472) (reduce #(u64 "or" %1 %2) '(i 0) (for [[c b] fpsr] (u64 "shl" (ld (cell c)) (list 'i b)))))])
+                       (when fpcr? [(eff (list 'st "u32" (plus uc 476) (ld (cell 'FPCR))))])
                        (regs uc xs) (wides uc qs))
          :pc 440 :mask 40 :sp 'SP :at 0 :size 4688
          :holes (into [[uc 448 8]] (when (empty? fpsr) [[uc 472 4]]))
-         :fixed [["pstate" uc 448 0 -1 0] ["FPSR" uc 472 0 (bit-and 0xffffffff (bit-not (long held))) 0] ["FPCR" uc 472 32 0xffffffff 0]]
+         :fixed [["pstate" uc 448 0 -1 0] ["FPSR" uc 472 0 (bit-and 0xffffffff (bit-not (long held))) 0] ["FPCR" uc 472 32 (if fpcr? 0xff3fffff 0xffffffff) 0]]
          ;; x1 and x2 only under SA_SIGINFO (arch/arm64/kernel/signal.c's setup_rt_frame): else the interrupted program's
          :enter [(st (cell 'SP) f) (st (cell 'X0) '(il 1))
                  (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:siginfo sig-flags))) '(i 0)) (st (cell 'X1) info) (st (cell 'X2) uc))
                  (st (cell 'FP) x) (st (cell 'LR) '(il 4))]
          :back (concat (back uc xs 8) (back uc qs 16)
                        (when-not (= flat/*mutant* :signal-unread)
-                         (for [[c b] fpsr] (st (cell c) (u64 "and" (u64 "shr" (ld (plus uc 472)) (list 'i b)) '(i 1))))))})
+                         (concat (for [[c b] fpsr] (st (cell c) (u64 "and" (u64 "shr" (ld (plus uc 472)) (list 'i b)) '(i 1))))
+                                 (when fpcr? [(st (cell 'FPCR) (u64 "and" (u64 "shr" (ld (plus uc 472)) '(i 32)) '(i 0xC00000)))]))))})
       ;; rt_sigframe: siginfo, ucontext at 128 (uc_sigmask at 40; uc_mcontext at 176: the pc, x1 ... x31, then f0 ... f31 at 432 and fcsr at 688)
       :asm-riscv64
       (let [xs (into {} (for [i (range 1 32)] [(symbol (str "X" i)) (+ 176 (* 8 i))]))
