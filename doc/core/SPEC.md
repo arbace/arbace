@@ -7286,6 +7286,7 @@ that the judges refuse.
    ieee/20041213-1.c: `extern double sqrt (double) __asm ("sqrtf")`.
    - c2r ignores the label, and so does ci: its builder reads no :c/asm-label, so both call sqrt.
    - c2r's run is therefore ci's. The gap is ci's (gcc calls sqrtf) and is left to the C crop.
+   - Closed since (c-left-3-1223): ci links by the label's symbol (doc/c/SPEC.md); c2r and cgo refuse such a use by name.
 
 **Decisions** (each built on its recommended option; 226-D1 to D3 confirmed as built by the user, 2026-12-22 19:30 to 19:44 UTC):
 
@@ -7618,8 +7619,10 @@ Faults found beside other slices; each printed right or refused by name:
   looked through, and one literal is given its C type. Fixture c2r-lit-ops.c; controls `lit-ops`, `lit-bare`.
 - **A symbol that is not the name's.** Refused c2r-symbol: a use of an extern under an asm label (`extern int y __asm__("x")`), a
   use of the name a definition's label takes, a weak object or function that neither the unit nor musl defines (`&w ? .. : ..`), an
-  external definition under a label in a linked unit. ci reads no label. A weak declaration of a name musl defines prints as a
-  plain extern. Fixture c2r-link-names.c; controls `asm-label`, `weak-ref`.
+  external definition under a label in a linked unit. ci reads the label since c-left-3-1223. A weak declaration of a name musl defines prints as a
+  plain extern. Fixture c2r-link-names.c; controls `asm-label`, `weak-ref`. cgo leaves to ci, by name, a function that names such a
+  function or object or is one (`strnlen of the asm label my_strnlen`): it finds them by the C name, and called another. Fixture
+  test/c/run/asm-label.c, whose run differs with CGO_FAULT=asm-label.
 - **A definition musl's own members call** (a program's `setitimer`, which musl's `alarm` calls). By ELF's rule in a static link the
   program's definition is the one the archive's member reaches, and gcc -static and ci both answer so; a private Rust item left it musl's.
   c2r reads musl's index (`libc-takes`): such a definition is `extern "C"` under its symbol and the program is linked statically

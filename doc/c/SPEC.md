@@ -917,6 +917,8 @@ locals and compound literals (test/c/run/init-override.c, init-range-once.c):
   element's whole list: `{[0 ... 2] = {f (), 2}, [1].y = 9}` gives [1].x 0, where `{[0 ... 2] = {5, 2}, [1].y = 9}` gives 5.
 - The events carry it: `init-walk` gives no overridden event, and a range's have the metadata `:range`, the range's token: those of one
   token with the same value form are one evaluation. A reader that ignores the token evaluates once an element.
+- A constexpr object's value given whole goes the same way (test/c/judge/init-constexpr/). The link runs the constexpr objects'
+  initializers first, as declared (`init-order`): in its map's order `static struct n a = {.q = cq};` copied cq before cq had its bytes.
 
 Not gcc's yet: the order among the values that are left. gcc evaluates them in the members' order (`{.t = f (1), .h = f (2)}` calls f (2)
 first), ci in the list's; C allows both, and it is not ruled. gcc refuses a range of non-constant braced lists for an array's elements

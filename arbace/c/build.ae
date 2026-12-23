@@ -5966,6 +5966,13 @@
                           (or (not top) (and nk (or (not (contains? lazy k)) (contains? reached top)))))]
            (if top [nk nn x k] [k (binding [*u* u] (sym-name e)) x])))))
 
+(defn- init-order
+  "The file's objects `defs` ({KEY {:cx [UNIT N] ...}}) in the order their initializers run in: the constexpr ones first, as
+  declared (:cx, on them alone), since another's initializer may copy one whole (`static struct n a = {.q = cq};`) and a constexpr
+  object is declared before its use; the rest, address and arithmetic constants, in the map's order."
+  [defs]
+  (concat (sort-by (fn [[_ c]] (:cx c)) (filter (fn [[_ c]] (:cx c)) defs)) (remove (fn [[_ c]] (:cx c)) defs)))
+
 (defn- cdtor-arrays!
   "The program's .init_array and .fini_array from its constructors and destructors `cs`, [[KEY NAME {:ctor P :dtor P}] ...] in
   link order: each array's object and init command; nothing for an empty one (musl's bounds are then undefined, address 0).
@@ -6029,6 +6036,7 @@
                                                (if (and (:thread_local (meta (second f))) (not c)) :tls c))}
                                         (catch Exception x {:ex (ex-of x)}))]
                             (cond-> (assoc sz :k k :init has-init :def def)
+                              (:constexpr (:m e)) (assoc :cx true)
                               has-init (assoc :item (frag-item
                                                      #(let [fs (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :addressed #{}})
                                                             [l] (frag-static! [:obj k] (fn [] [:obj k]))
@@ -6217,12 +6225,12 @@
           (when (or (nil? old)
                     (and has-init (not (:init old)))
                     (and (not (:init old)) (:def c) (not (:def old))))
-            (.put defs k (assoc c :u i :j j)))))
+            (.put defs k (cond-> (assoc c :u i :j j) (:cx c) (assoc :cx [i j]))))))
       (doseq [[k c] defs]
         (when-let [x (:ex c)] (throw-ex x))
         (static-idx [:obj k] (:size c) (:align c) (:ro c)))
       (cdtor-arrays! cdtors libc-start)
-      (doseq [[k c] defs]
+      (doseq [[k c] (init-order defs)]
         (when (:init c)
           (let [text (replay (:u c) (:item c))]
             (when *link-trace* (.add tr-inits [(.size inits) (:u c) :o (:j c)]))
@@ -6357,7 +6365,7 @@
       ;; the objects: each external one's defining declaration (its complete type), allocated first
       (doseq [u units]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
-          (doseq [[f e] (file-objects (:forms u))]
+          (doseq [[j [f e]] (map-indexed vector (file-objects (:forms u)))]
             (when (and e (= :obj (:kind e)) (#{:x :i} (:linkage e)) (not (second (decl-attrs (meta (second f))))))
               (let [k (global-key e)
                     old (.get defs k)
@@ -6366,7 +6374,8 @@
                            (or (nil? old)
                           (and has-init (not (:init old)))
                           (and (not (:init old)) (tentative-or-def? f e) (not (:def old)))))
-                  (.put defs k {:e e :f f :init has-init :def (tentative-or-def? f e) :u u})))))))
+                  (.put defs k (cond-> {:e e :f f :init has-init :def (tentative-or-def? f e) :u u}
+                                 (:constexpr (:m e)) (assoc :cx [(:idx u) j])))))))))
       (doseq [[k {:keys [e f init def u]}] defs]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
           (let [t (:t e)
@@ -6375,7 +6384,7 @@
             (static-idx [:obj k] (max 1 (+ (size-of t) (flex-extra t (when init (nth f 2))))) (obj-align e t) ro))))
       (cdtor-arrays! cdtors libc-start)
       (.addAll dcands ^java.util.Collection (vec (cdtor-refs cdtors)))
-      (doseq [[k {:keys [e f init def u]}] defs]
+      (doseq [[k {:keys [e f init def u]}] (init-order defs)]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
           (let [t (:t e)
                 idx (.get ^HashMap (:statics *p*) [:obj k])]
