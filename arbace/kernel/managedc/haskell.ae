@@ -9,6 +9,12 @@
                                          under SRC/go/: of the dump (hsi's STG forms) the closures SELECTION names (a line \"fn TAB KEY TAB
                                          SHAPE\" each, hsi's AOT registry's key and shape), lowered by arbace.kernel.haskell; KINDS the primops'
                                          kinds as the driver prints them (MC_PRIMKINDS=1). A line a package: NAME TAB PATH TAB CLOSURES
+    bound ROOT SRC PREFIX KINDS SHAPES LIST
+                                         a boundary program's Haskell side (doc/core/SPEC.md §36.34): each module of LIST (UNIT:MODULE
+                                         TAB UNIT-FILE, its unit as the program's text holds it) as the package PREFIX/NAME, its functions
+                                         counted (Entered), its closures registered by its Attach at the shapes SHAPES gives (lines \"fn TAB
+                                         KEY TAB SHAPE\"); a closure refused left out by name (a line left TAB KEY TAB WHY). A line a package:
+                                         NAME TAB PATH TAB CLOSURES TAB LEFT TAB FUNCTIONS
     census ROOT KINDS LIST               each closure of LIST: ok, or why it is refused; nothing written
     refused ROOT FILE                    FILE's :haskell units, each refused with its message"
   (:require [arbace.kernel :as k]
@@ -210,8 +216,18 @@
 (defn- update-flag [{:keys [op attrs]} free]
   (cond (:single attrs) (list 'conv 'byte (int \s)) (and (= 'lazy.thunk op) (:update attrs) (not (mutant? "no-update")) (not (and (mutant? "update-few") (next free)))) (list 'conv 'byte (int \u)) :else (list 'conv 'byte (int \r))))
 
+(defn- counted
+  "BODY of a function the compiler made, its entry marked first in the package's Entered when the unit is compiled for a boundary
+  (em/*count*, doc/core/SPEC.md §36.22, CR8-C5; §36.34): one flag a closure or thunk, its index its number in the package. A
+  continuation or a join point is a piece of its function, never counted (CR8-J17 (a)'s rule)."
+  [body]
+  (if em/*count*
+    (let [i (dec (long (:fns (swap! em/*u* update :fns (fnil inc 0)))))]
+      (cons (list 'aset 'Entered i true) body))
+    body))
+
 (defn- function! [{:keys [name op free]} fs ps body]
-  (func! name (concat fs ps) (if (and (mutant? "no-blackhole") (= 'lazy.thunk (:op op))) (cons '(.MCNoBlackhole m) body) body))
+  (func! name (concat fs ps) (counted (if (and (mutant? "no-blackhole") (= 'lazy.thunk (:op op))) (cons '(.MCNoBlackhole m) body) body)))
   (entry! name (concat fs ps))
   (when-not (:top op)
     (decl! (list 'go/var (tagged (sym+ name "l") '(* hs/Lambda))))
@@ -612,8 +628,11 @@
               entry (fn [[nm s form]] (list 'set! s (concat form (sort-by str (globals nm)))))]
           (when-not (mutant? "lose-refs") (check-refs (concat decls made (map entry entries)) tg))
           (concat ['(go/var ^{:tag (* hs/MCScope)} C) '(go/var ^bool ready)] decls
+                  ;; a boundary's side (em/*count*, doc/core/SPEC.md §36.34): its functions' flags, and its closures registered only when
+                  ;; its host calls Attach, never in init (CR8-J16 (a)'s rule): the evaluators' runs of the same executable never find them
+                  (when em/*count* [(list 'go/var ['Entered (list 'make '(slice bool) (long (or (:fns @em/*u*) 0)))])])
                   [(list* 'go/func 'setup [m-param] (concat [(list 'set! 'C (list 'hs/MCModule 'm mk))] inits setups (map entry entries) lambdas statics))
-                   (list* 'go/func 'init []
+                   (list* 'go/func (if em/*count* 'Attach 'init) []
                           (for [[nm f] done]
                             (list 'hs/AOTRegister (str mk " " nm) (shapes nm) (list 'hs/MCTop (str mk " " nm) '(addr ready) 'setup (sym+ f "e")))))]))))))
 
@@ -646,6 +665,35 @@
 
 (defn- read-kinds [f] (into {} (map (fn [[k n]] [n k]) (lines f))))
 
+(defn- unit-in "The unit.haskell of FILE, a unit's text (a boundary program's module as its text holds it)." [file]
+  (let [u (k/read-unit (slurp file))]
+    (when-let [p (first (:problems u))] (refuse "the unit of " file ": " p))
+    (or (first (filter #(= 'unit.haskell (k/op-name %)) (:forms u))) (refuse "no unit.haskell in " file))))
+
+(defn- bound-module
+  "Module MK of a boundary program, its unit RAW as the program's text holds it (never lowered again: §36.22), as its package's
+  declarations with its functions counted, and the closures the compiler refuses: [DECLS LEFT], LEFT [[NAME WHY] ...] (doc/core/SPEC.md
+  §36.34). A closure refused is left out of the package, by name: the census names every one, and the package is made again
+  without them (a known call of one goes through its global), so they stay the evaluator's (CR8-C4 (a), a closure at a time). The
+  control refuse-one refuses the closure hs_square's export is made of so."
+  [defs raw mk shapes]
+  (let [refused (fn [shapes] (let [out (atom [])]
+                               (unit-decls defs raw mk shapes (fn [nm why] (when why (swap! out conj [nm why]))))
+                               @out))
+        own (when (mutant? "refuse-one")
+              (when-let [nm (some #(when (= "hs_square" (last (str/split % #"\."))) %) (keys shapes))]
+                [[nm "the control refuse-one: one closure refused (doc/core/SPEC.md §36.34)"]]))
+        attempt (fn [left] (binding [em/*count* true] (doall (unit-decls defs raw mk (apply dissoc shapes (map first left)) nil))))]
+    (if (seq own)
+      [(attempt own) own]
+      (try [(attempt []) []]
+           (catch arbace.lang.ExceptionInfo e
+             (if-not (:core/managedc (ex-data e))
+               (throw e)
+               (let [left (binding [em/*count* true] (refused shapes))]
+                 (when (empty? left) (throw e))
+                 [(attempt left) left])))))))
+
 (defn -main [& [cmd root & args]]
   (let [rc (binding [em/*mutant* (not-empty (System/getenv "MANAGEDC_MUTANT"))]
              (try
@@ -656,6 +704,23 @@
                             (binding [*kinds* (read-kinds kinds)]
                               (let [kp (kinds-part)] (doseq [row (lines lst)] (emit-module defs dig kp src prefix row))))
                             0))
+                 "bound" (let [[src prefix kinds sel lst] args defs (ctl/defs root)]
+                           ;; a boundary program's Haskell side (doc/core/SPEC.md §36.34): each module its package PREFIX/NAME, its
+                           ;; functions counted (Entered), registered by its Attach; a line `left` a closure the compiler refused
+                           (when (mutant? "refuse-side") (refuse "the control refuse-side: the side refused as a unit the compiler cannot take is (doc/core/SPEC.md §36.34)"))
+                           (binding [*kinds* (read-kinds kinds)]
+                             (doseq [[mk core] (lines lst)
+                                     :let [shapes (shapes-of sel mk) nm (mangle mk) raw (unit-in core)
+                                           _ (when (empty? shapes) (refuse "no closure of " mk " has a shape"))
+                                           [decls left] (bound-module defs raw mk shapes)
+                                           n (some (fn [d] (when (and (seq? d) (= 'go/var (first d)) (vector? (second d)) (= 'Entered (first (second d)))) (last (second d)))) decls)]]
+                               (em/write-package! src (str prefix "/" nm) (str/lower-case nm) '[[hs "arbace/hs"]]
+                                                  (str "generated by arbace.kernel.managedc.haskell from unit " (binding [em/*count* true] (mc/unit-key target (digest root) raw))
+                                                       " (" mk ", a boundary's side); do not edit")
+                                                  decls)
+                               (doseq [[c why] left] (println (str "left\t" mk " " c "\t" why)))
+                               (println (str nm "\t" prefix "/" nm "\t" (- (count shapes) (count left)) "\t" (count left) "\t" (last n)))))
+                           0)
                  "census" (let [[kinds lst] args defs (ctl/defs root) bad (atom 0)]
                             (binding [*kinds* (read-kinds kinds)]
                               (doseq [[mk dump sel] (lines lst) :let [shapes (shapes-of sel mk)]]
@@ -664,7 +729,7 @@
                  "refused" (let [defs (ctl/defs root)]
                              (binding [*kinds* {"catch#" "ctl"}]
                                (mc/refusals (first args) :haskell (fn [u] (doall (unit-decls defs (first (filter k/op? (:forms u))) "main:Main" {"f" 0} nil))))))
-                 (do (println "usage: arbace.kernel.managedc.haskell emit ROOT SRC PREFIX KINDS LIST | census ROOT KINDS LIST | refused ROOT FILE") 2))
+                 (do (println "usage: arbace.kernel.managedc.haskell emit ROOT SRC PREFIX KINDS LIST | bound ROOT SRC PREFIX KINDS SHAPES LIST | census ROOT KINDS LIST | refused ROOT FILE") 2))
                (catch arbace.lang.ExceptionInfo e
                  (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e)))))]
     (shutdown-agents)
