@@ -191,6 +191,19 @@
               (when-let [st (some-> k .-info :compile-set (get n) :state)]
                 (swap! st update :bodies dissoc [(.-name ^arbace.lang.Compiler$CF$Meth mt) (.-desc ^arbace.lang.Compiler$CF$Meth mt)])))))))
 
+(def ^:private host-permits?
+  "Whether the interpreter's host records a sealed class's permitted subclasses (JBS54): the seed's runtime does not."
+  (delay (boolean (some #(= "permits" (.getName ^java.lang.reflect.Method %)) (.getMethods (class (interp/host)))))))
+
+(defn- unsealed
+  "Class form f as the host can define it: on a host without permits (host-permits?) neither it nor its member classes sealed.
+  Such a host's Class.isSealed answers false for every class and it has no Class.getPermittedSubclasses (NoSuchMethodError at
+  the call), as for the loader's classes there (doc/jvm/B2J.md §11); bin/b2j lift's forms keep it."
+  [f]
+  (if (or @host-permits? (not (seq? f)) (not= (quote defclass) (first f)))
+    f
+    (let [[h n & more] f] (list* h (vary-meta n dissoc :sealed) (map unsealed more)))))
+
 (defn define-lifted
   "Defines lifted classes (lift-closure's, no refusal among them) in the Java forms' interpreter as one compilation:
   {internal-name Class}."
@@ -214,7 +227,7 @@
       (swap! env/source-imports assoc (ns-name ns) names))
     (binding [*ns* ns]
       (refer (quote arbace.core))
-      (interp/define! ns (map rest forms) (seq (map rest sibs))))
+      (interp/define! ns (map (comp rest unsealed) forms) (seq (map (comp rest unsealed) sibs))))
     (let [reg @interp/registry
           host (interp/host)
           classes (into {} (for [n (keys lifted) :let [k (get reg n)] :when k] [n (.-cls ^arbace.lang.Compiler$CF$Klass k)]))]

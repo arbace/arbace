@@ -383,6 +383,10 @@ its expectation predates the loader's `KeywordInvokeSite`), 1 refused, classed (
 - Synthetic methods are not synthetic (§4); renamed members (§4).
 - A namespace's parts come from the class path in `init-ns` (§6.4), where `bin/jvmi` takes the executable's.
 - Classes other than a namespace's answer `Class.getClassLoader` with the application loader (§6).
+- A sealed class on an executable whose runtime does not record the permitted subclasses (stage 0 since before JBS54;
+  jvm-left-1223, the case sealed): defined unsealed (`define-lifted`), where it was a load failure (`No matching method permits`).
+  `Class.isSealed` answers false there, for the loader's classes too, and `Class.getPermittedSubclasses` is no method there
+  (`NoSuchMethodError` at the call). On a build both answer as the JVM does; `bin/b2j lift`'s forms are sealed on every host.
 - The nest and the member classes by reflection (jvm-left-1223; the fixture nests, its `:b2j-differs`): the lifted nest is one
   `defclass` with member classes, so `getNestMembers` and `getDeclaredClasses` answer by name, not in the attributes' order (their
   Javadoc gives none), a class file's below version 55 has a nest too (`getNestHost` its outermost class; the JVM reads the nest
