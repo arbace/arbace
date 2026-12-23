@@ -30,6 +30,7 @@
 #   ocaml_pin_take        the tree from the store's apks (bin/repr-ocaml ocaml take); ocaml_pin_fetch downloads them first
 
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
+. "${BASH_SOURCE[0]%/*}/../tmpdir.bash" || return 1 # its errors go to $TMPDIR: unset, the checkout's .tmp/tmp, never / (as root-guard for $root)
 . "$root/bin/lib/crops/apk-pin.bash"
 ocaml_pin_file=${ARBACE_OCAML_PIN:-$root/tools/ocdump/ocaml-apks.sha256}
 ocaml_pin_absent=ocaml-not-at-the-pin

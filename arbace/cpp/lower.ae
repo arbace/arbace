@@ -14,7 +14,14 @@
 
 (set! *warn-on-reflection* true)
 
-(defn- refuse [cls & msg] (throw (ex-info (str "lower: " (apply str msg)) {:lower/refused cls})))
+(defn- refuse
+  "A refusal of class CLS, its message MSG's parts joined, every character outside printable ASCII escaped (\\xHH, \\uHHHH): a
+  value printed in it (a c-string's bytes, NUL among them) never makes the line binary to the tools that read it (item 226's
+  fix round, the review's F3: grep took a log holding one for binary)"
+  [cls & msg]
+  (throw (ex-info (str "lower: " (str/replace (apply str msg) #"[^\x20-\x7e]"
+                                              (fn [^String m] (let [c (int (.charAt m 0))] (if (< c 256) (format "\\x%02x" c) (format "\\u%04x" c))))))
+                  {:lower/refused cls})))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; The module's context
@@ -50,6 +57,9 @@
 ;; for libc's v* functions (va-list-args) the argument is the va_list the storage holds, as for the storage clang's IR decays
 ;; (:va-lists); since after-tag 276 ci's va_list is x86-64's struct __va_list_tag[1], so that is the tag's address again
 (def ^:dynamic *va-list-storage* false)
+;; Item 226 (doc/core/SPEC.md §15.22): a fault planted for c2r's controls (bin/lib/core/c2r's rf-init-array; arbace.rust.front.
+;; build-run binds it from its own *fault*), else nil: rf-init-array, a global's .init_array or .fini_array entries dropped
+(def ^:dynamic *fault* nil)
 (defn- va-overflow "The overflow_arg_area of the SysV va_list at p (its second pointer-sized field), an lvalue." [p]
   (list 'aget (list 'conv '(* (* void)) p) 1))
 
@@ -659,6 +669,58 @@
 (def long-string-min
   "The length from which a c-string initializer is lowered as a string literal (cinit): only tzdb.cc's in the runtime reaches it."
   4096)
+
+(def ^:private init-fini-re
+  "A section the start or the exit code walks: .init_array and .fini_array, each with a priority (ld's SORT_BY_INIT_PRIORITY)"
+  #"\.(init|fini)_array(?:\.(\d{1,5}))?")
+
+(def ^:private init-family-re
+  "Every section of .init_array's, .fini_array's and .preinit_array's families, as ci's checker refuses them on an object
+  (arbace.c.check, item 226's fix round F1): ld's SORT_BY_INIT_PRIORITY(.init_array.*) keeps any name of the family and musl runs it"
+  #"\.(init_array|fini_array|preinit_array)(?:\..*)?")
+
+(def ^:private walked-sections-re
+  "The sections whose entries another start code walks, which musl's static start code does not run as ld lays them out: the
+  dynamic linker's .preinit_array, and .ctors and .dtors (ld merges these into .init_array and .fini_array in reverse)"
+  #"\.(preinit_array|ctors|dtors)(?:\..*)?")
+
+(defn- value-desc
+  "A global's entry V as a refusal names it: its form's head, never its bytes"
+  [v]
+  (cond (symbol? v) (str v) (seq? v) (str "(" (first v) " ...)") (nil? v) "nothing" :else (pr-str v)))
+
+(defn- section-entries
+  "Item 226 (doc/core/SPEC.md §15.22): a global in .init_array or .fini_array (rustc's #[link_section], c2r's entries of GNU's
+  constructors and destructors; LLVM writes it there, ld lays it out, musl's start code runs .init_array's entries first to
+  last before main, its exit .fini_array's last to first): {:dtor bool :prio P :fns [NAME ...]}, its entries in order, P the
+  section's priority (65535, the default, for the plain one, as gcc writes it). Each entry a function of no parameters: a null
+  one or another value is refused by name (:init-array), as are the sections musl does not run (walked-sections-re). Nil for a
+  global in another section, which ci places nowhere (no section of its own, no __start_ or __stop_ symbols): a program that
+  walks it finds no symbol and its link is refused, so the section changes nothing that runs. GLOBALS the module's."
+  [f globals]
+  (let [[_ g t & more] f
+        [init opts] (if (and (seq more) (not (keyword? (first more)))) [(first more) (rest more)] [nil more])
+        sec (:section (apply hash-map opts))]
+    (when (and (string? sec) (re-matches walked-sections-re sec))
+      (refuse :init-array "the global " (gname-str g) " in " sec ", which musl's start code does not run"))
+    ;; item 226's fix round, F1: another name of the family (.init_array.foo, a priority of six digits or past 65535) is laid
+    ;; out by ld and run by musl, its place among the others ld's: refused by name, never lowered as a plain global
+    (when (and (string? sec) (re-matches init-family-re sec)
+               (not (when-let [[_ _ p] (re-matches init-fini-re sec)] (or (nil? p) (<= (Long/parseLong p) 65535)))))
+      (refuse :init-array "the global " (gname-str g) " in " sec ", a section of .init_array's or .fini_array's family gcc never writes"))
+    (when-let [[_ k p] (when (string? sec) (re-matches init-fini-re sec))]
+      (let [entry (fn [v et]
+                    (let [info (when (and (= 'ptr et) (or (symbol? v) (and (seq? v) (= 'g (first v))))) (get globals (gname-str v)))]
+                      (when-not (and info (= :fn (:kind info)))
+                        (refuse :init-array "an entry of " sec " that is no function: " (value-desc v)))
+                      (when (seq (second (:sig info)))
+                        (refuse :init-array "an entry of " sec ", " (gname-str v) ", that takes parameters, which the start code does not pass"))
+                      (gname-str v)))]
+        {:dtor (= "fini" k)
+         :prio (if p (Long/parseLong p) 65535)
+         :fns (if (and (seq? init) ('#{array struct packed} (first init)))
+                (mapv (fn [[et ev]] (entry ev et)) (rest init))
+                [(entry init t)])}))))
 
 (defn cinit
   "A global's initializer as a C initializer."
@@ -1768,6 +1830,26 @@
                                    (with-meta ['void] {:tag 'void})
                                    (list (:c info))
                                    '(when cx$pending (cx$uncaught)))))
+            ;; item 226: a global in .init_array or .fini_array, each entry a C constructor (destructor) of its section's priority
+            ;; that calls the function (C2R_FAULT rf-init-array: none, the entries dropped). Its fix round (F5, gcc 15.2 and
+            ;; clang 23.1.5 at their pins, the review's ctors-first.ll and q4-order.c): an object's .init_array holds a priority's
+            ;; entries in the module's globals' order, llvm.global_ctors' at its own place among them (llc writes each global where
+            ;; it stands): the C's constructors and destructors in that order, gcc keeping a priority's in their definitions' order
+            sec-defs-of (fn [i {:keys [dtor prio fns]}]
+                          (vec (for [[j s] (map-indexed vector fns)
+                                     :when (not= "rf-init-array" *fault*)
+                                     :let [info (get globals s) a (if dtor 'destructor 'constructor)]]
+                                 (list 'c/defn (with-meta (symbol (str "cx$" (if dtor "fini" "init") "$" i "$" j))
+                                                 {:static true :c/decl-attrs [(list '__attribute__ (if (= prio 65535) a [a prio]))]})
+                                       (with-meta ['void] {:tag 'void})
+                                       (list (:c info))
+                                       '(when cx$pending (cx$uncaught))))))
+            structor-defs (let [n (atom -1)]
+                            (vec (mapcat (fn [f] (case (gname-str (second f))
+                                                   "llvm.global_ctors" ctor-defs
+                                                   "llvm.global_dtors" dtor-defs
+                                                   (when-let [e (section-entries f globals)] (sec-defs-of (swap! n inc) e))))
+                                         (filter #(= (first %) 'llvm/global) forms))))
             main (get globals "main")
             wrapper (when (and main (= (:kind main) :fn) (= (first (:form main)) 'llvm/define))
                       (let [[_ ps] (:sig main) n (count ps)
@@ -1793,7 +1875,7 @@
                                  (list 'c/directive "#ifndef cx$va_f0")]
                                 (for [[n d] (:gcc va-field-macros)] (list 'c/directive (str "#define " n " " d)))
                                 [(list 'c/directive "#endif")]))
-                      protos aliases (keep first gvars) (keep second gvars) defs ctor-defs dtor-defs (when wrapper [wrapper])))]))))
+                      protos aliases (keep first gvars) (keep second gvars) defs structor-defs (when wrapper [wrapper])))]))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; bin/cppi lower
