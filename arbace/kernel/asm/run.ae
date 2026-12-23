@@ -624,10 +624,47 @@
              (st tail '(il 8))]
      :insys insys}))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; the auxiliary vector (mach-auxv-1223, §44.12): Linux's for a static executable, on *arguments*' start
+
+(def ^:private hwcaps
+  "AT_HWCAP by the instruction set: the bits whose instructions the meaning table has meanings for, Linux's numbering. arm64: FP (0), ASIMD (1),
+  ATOMICS (8, LSE's CAS, LDADD, SWP; libgcc's outlined atomics ask it); riscv64: the ISA's letters, I M A F D C (bit = letter - 'a'); amd64:
+  CPUID.1's EDX, FPU (0), CX8 (8), CMOV (15), SSE (25), SSE2 (26)."
+  {:asm-arm64 0x103 :asm-riscv64 0x112d :asm-amd64 0x6008101})
+
+(def ^:private random-bytes "AT_RANDOM's 16 bytes, fixed (a judged run must repeat): \"arbace-at-random\"." (map long (.getBytes "arbace-at-random" "ISO-8859-1")))
+
+(defn- phdr-address
+  "Where the program's headers are in the loaded image (AT_PHDR), as Linux finds it (fs/binfmt_elf.c, since 5.18): in the PT_LOAD whose file part
+  holds e_phoff, at its address plus the distance; nil when none does (Linux's AT_PHDR would be 0: the lowering refuses it by name)."
+  [^bytes bytes]
+  (let [b (.order (java.nio.ByteBuffer/wrap bytes) java.nio.ByteOrder/LITTLE_ENDIAN) phoff (.getLong b 32)
+        hs (for [i (range (.getShort b 56)) :let [h (int (+ phoff (* 56 (long i))))]]
+             {:type (.getInt b h) :offset (.getLong b (+ h 8)) :at (.getLong b (+ h 16)) :size (.getLong b (+ h 32))})]
+    (some (fn [{:keys [type offset at size]}] (when (and (= 1 type) (<= (long offset) phoff) (< phoff (+ (long offset) (long size)))) (+ (long at) (- phoff (long offset))))) hs)))
+
+(defn- auxv
+  "The auxiliary vector of the program BYTES of crop CROP, Linux's order (fs/binfmt_elf.c's create_elf_tables) for a static executable:
+  [[KIND VALUE] ...], AT_RANDOM's and AT_EXECFN's values :random and :execfn (the start puts their addresses). No AT_SYSINFO_EHDR (no vDSO:
+  musl calls the system), AT_HWCAP2-4, AT_PLATFORM, AT_MINSIGSTKSZ or AT_RSEQ_*; the ids crt's (getuid's 0). The controls :auxv-no-pagesz
+  and :auxv-no-phdr leave those out."
+  [crop ^bytes bytes]
+  (let [b (.order (java.nio.ByteBuffer/wrap bytes) java.nio.ByteOrder/LITTLE_ENDIAN)
+        phdr (or (phdr-address bytes) (throw (ex-info "the program's headers are in no segment it loads: no AT_PHDR" {:asm/class :start})))]
+    (vec (remove (fn [[k]] (case flat/*mutant* :auxv-no-pagesz (= k 6) :auxv-no-phdr (contains? #{3 4 5} k) false))
+                 [[16 (hwcaps crop)] [6 page] [17 100]
+                  [3 phdr] [4 (.getShort b 54)] [5 (.getShort b 56)]
+                  [7 0] [8 0] [9 (.getLong b 24)]
+                  [11 0] [12 0] [13 0] [14 0] [23 0]
+                  [25 :random] [31 :execfn]
+                  [0 0]]))))
+
 (def ^:dynamic *arguments*
   "Whether the program takes its command line from the evaluator's (CRS23 mach-real-arm64): main(argc, argv) copies each argument's
-  string and its pointer onto the machine's stack, below its top as Linux puts them, the environment and the auxiliary vector empty; else
-  argc 1 and the name \"program\", as every judged program has."
+  string and its pointer onto the machine's stack, below its top as Linux puts them, the environment empty, Linux's auxiliary vector after it
+  (`auxv`, §44.12); else argc 1 and the name \"program\", as every judged program has (no auxiliary vector: a judged row reads it by its
+  table's :linux-start)."
   false)
 
 (defn commands
@@ -667,7 +704,8 @@
         sig (if threads? (inc shared) shared) sigt (when threads? (inc sig)) sc (when signals (signal-code crop p sig sys t-fn d-fn sigt))]
     (assoc p :commands
            ;; ci takes a static and a function by its number, declared before its use and in order
-           (vec (sort-by (fn [[h n]] (case h (static data) [0 n] fn [1 n] [2 0])) (concat
+           ;; streamed (flat/*streamed*), :codes stands where the functions' code commands go, :codes of the result makes them
+           (vec (sort-by (fn [c] (if (keyword? c) [2 0] (let [[h n] c] (case h (static data) [0 n] fn [1 n] [2 0])))) (concat
                  (:commands p)
                  (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
                  ;; threads (§44.11): the evaluator's __clone, a new thread's start, the yield
@@ -737,8 +775,8 @@
                                         [(eff (list 'is 0 (call sys '(i 9) '(i 0) (list 'i stack-size) '(i 3) '(i 34) '(i -1) '(i 0))))]
                                         (if *arguments*
                                           ;; argc; each argument's string copied (3 the index, 4 where it goes, 5 where it comes from, 6 its byte), its
-                                          ;; pointer after argc; argv's end, the environment and the auxiliary vector stay the mapping's zeros
-                                          [(st (list 'adds '(il 0) (list 'i top) 1) '(il 1))
+                                          ;; pointer after argc; argv's end and the environment's stay the mapping's zeros, the auxiliary vector after them
+                                          (concat [(st (list 'adds '(il 0) (list 'i top) 1) '(il 1))
                                            (eff '(is 3 (i 0)))
                                            (eff (list 'is 4 (list 'adds '(il 0) (list 'i strings) 1)))
                                            (list 'loop '(cmp "lt" "i64" (il 3) (il 1)) nil
@@ -751,7 +789,18 @@
                                                                              (eff '(is 5 (adds (il 5) (i 1) 1)))])
                                                                   1)
                                                             (eff '(is 3 (bin "add" "u64" (il 3) (i 1))))])
-                                                 0)]
+                                                 0)
+                                           ;; the auxiliary vector after argv's and the environment's ends (3 where it starts), Linux's for a static
+                                           ;; executable (§44.12): AT_RANDOM's 16 bytes 16 below the strings, AT_EXECFN argv[0]'s string
+                                           (eff (list 'is 3 (list 'adds '(il 0) (list 'bin "add" "u64" (list 'i (+ top 24)) '(bin "mul" "u64" (il 1) (i 8))) 1)))]
+                                          (let [rnd (- strings 16)]
+                                            (concat
+                                             (for [[j w] (map-indexed vector (partition 8 random-bytes))]
+                                               (st (list 'adds '(il 0) (list 'i (+ rnd (* 8 (long j)))) 1) (list 'i (reduce (fn [a b] (bit-or (bit-shift-left a 8) (long b))) 0 (reverse w)))))
+                                             (for [[j [k v]] (map-indexed vector (auxv crop bytes)) :let [at (fn [d] (list 'adds '(il 3) (list 'i (+ (* 16 (long j)) d)) 1))]
+                                                   x [(st (at 0) (list 'i k))
+                                                      (st (at 8) (case v :random (list 'adds '(il 0) (list 'i rnd) 1) :execfn (list 'adds '(il 0) (list 'i strings) 1) (list 'i v)))]]
+                                               x))))
                                           [(st (list 'adds '(il 0) (list 'i top) 1) '(i 1))
                                            (st (list 'adds '(il 0) (list 'i (+ top 8)) 1) (list 'adds '(il 0) (list 'i name-at) 1))
                                            ;; "program"
@@ -881,7 +930,7 @@
   recorded, SEEN how much of its reference a run compared ({:bytes :lines :statuses}, the controls' none). Where this processor is the instruction
   set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
-  (let [{:keys [crop state values sample programs controls compressed lacks counts] most :lines} (read-string (text data)) isa (asm/isa-of crop)
+  (let [{:keys [crop state values sample programs controls compressed lacks counts linux-start] most :lines} (read-string (text data)) isa (asm/isa-of crop)
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
         base (fn [p] (last (str/split p #"/")))
         [state-file functions] state
@@ -896,7 +945,7 @@
                            [n {:exit (parse-long e) :stdout (String. (byte-array (map unchecked-byte (asm/unhex o))) "ISO-8859-1")}]))
         judged (fn [dir n table edit judge]
                  (if-let [u (unbuilt n)] (let [[jp seen] (compared #(judge u nil))] [jp nil seen])
-                 (let [out (str dir "/" n) r (lowered crop table (str work "/" n) edit) r (if (map? r) r [(run-unit exe (first r) out) (second r)])
+                 (let [out (str dir "/" n) r (binding [*arguments* (contains? (set linux-start) (symbol n))] (lowered crop table (str work "/" n) edit)) r (if (map? r) r [(run-unit exe (first r) out) (second r)])
                        [jp seen] (compared #(judge r out))]
                    [(or (when-let [m (get most (symbol n))] (when (vector? r) (let [k (count (str/split-lines (text (str out ".core"))))] (when (> k (long m)) (str k " lines of text, more than " m)))))
                         ;; how many times its text holds some words (:counts, [[WORDS N] ...]): the checks made, so that one asked again or left out is seen
