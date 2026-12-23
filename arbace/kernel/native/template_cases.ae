@@ -381,15 +381,21 @@
                   (for [x (int-edges "i64")] (pt [x]))) :among true)
    (a-case 'wnot "u200 of an i64" [(kept-wide "u200" '(wnot "u200" (i2w "u200" "i64" (il 0))))] (for [x (int-edges "i64")] (pt [x 0 (at 16)])) :mem true)])
 
+(defn- with-zero
+  "Each comparison of a float with the constant 0, which the emitters compare otherwise than with another number."
+  []
+  (for [o (ops-of 'fcmp)]
+    (a-case 'fcmp (str o " with 0.0") [(keep! :i (list 'fcmp o '(fl 0) '(f 0)))] (for [x (distinct (concat [0 Long/MIN_VALUE] float-edges))] (pt [] [x 0])))))
+
 (defn- branched
-  "Each comparison of two variables of BASE, its places among them its id, as a branch's condition, forward (tested) and back (a loop's end, which
+  "Each comparison of two variables, of the KINDS, among BASE, whose first is the case FROM, as a branch's condition, forward (tested) and back (a loop's end, which
   its turn's count leaves): one a kind, operator and type, all of them, for the emitter fuses a comparison into the branch after it. The points: the
   equal operands, a NaN on either side and on both, and some of the others."
-  [base]
-  (for [[i {:keys [kd title body points] :as c}] (map-indexed vector base)
-        :when (and (#{'cmp 'fcmp 'wcmp} kd) (not (re-find #" (twice|by|of) ?" (subs title (count (str kd))))))
+  [kinds from base]
+  (for [[i {:keys [kd title body points] :as c}] (map-indexed (fn [i c] [(+ (long from) (long i)) c]) base)
+        :when (and (kinds kd) (not (re-find #" (twice|by|of) ?" (subs title (count (str kd))))))
         :let [[_ [_ [_ _ node]]] (first body) nan? (fn [b] (> (bit-and (long b) Long/MAX_VALUE) 0x7ff0000000000000))
-              odd (if (= 'fcmp kd) (fn [{[x y] :f}] [(nan? x) (nan? y) (= x y)]) (fn [{[x y] :i}] (= x y)))
+              odd (if (#{'fcmp 'ftest} kd) (fn [{[x y] :f}] [(nan? x) (nan? y) (= x y)]) (fn [{[x y] :i}] (= x y)))
               ps (distinct (concat (mapcat #(take 2 %) (vals (group-by odd points))) (pick i 6 points)))]
         [nm b] [["a branch's condition" [(list 'when node (list 'do [(keep! :i '(i 1))]) (list 'do [(keep! :i '(i 2))]))]]
                 ["a loop's end" [(list 'x '(ei (is 5 (i 0))))
@@ -403,9 +409,10 @@
   (let [base (vec (mapcat (fn [i kd] (or (seq (cases-of all i kd)) (throw (ex-info (str "no case of the kind " kd ", which the emitter takes") {}))))
                           (range) (concat (remove '#{labaddr} (kinds)) '[ald ast armw acas fence])))
         among (mapcat (fn [i cs] (when (or all (zero? (rem (long i) 3))) (keep #(when-not (:exe-only cs) (some-> (in-context i cs %) (assoc :of i))) (if all contexts (pick (quot (long i) 3) 1 contexts))))) (range) base)
+        old (concat base among (extras) (branched '#{cmp fcmp wcmp} 0 base)) zeros (with-zero)
         ;; a name a case, by which a sample has it: two constants may be the same number
         named (first (reduce (fn [[out m] cs] (let [k [(:kd cs) (:title cs)] n (m k 0)] [(conj out (if (pos? (long n)) (update cs :title str ", again") cs)) (assoc m k (inc (long n)))]))
-                             [[] {}] (concat base among (extras) (branched base))))]
+                             [[] {}] (concat old zeros (branched '#{fcmp} (count old) zeros) (branched '#{ftest wtest} 0 base))))]
     (vec (map-indexed (fn [i cs] (assoc cs :id i :points (vec (map-indexed (fn [j p] (with-meta p {:j j})) (:points cs))))) named))))
 
 (defn sampled

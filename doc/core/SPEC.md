@@ -29522,7 +29522,7 @@ A case is a small function around one operation: a kind of the emitter's set, a 
   byte past it, and one that starts a byte before it, in each window the mode has and, for what is read, the read-only one (what is written has a range inside that one instead). No
   window holds such a range whole, so an image's template must leave it to the evaluator's step; an executable's has no windows, and is not asked.
 - **Around it**: a value held in a register while another is made, the operation on either side of `and`, as a branch's condition, and in a loop whose slots the register allocator holds.
-  Each of these for one case in three; but **every comparison** of integers, floats and wide numbers, at each type, is also the condition of a branch and of a loop's end (the emitter
+  Each of these for one case in three; but **every comparison** of integers, floats and wide numbers, at each type, a float's with 0.0 and the truth of a float and of a wide number, is also the condition of a branch and of a loop's end (the emitter
   fuses a comparison into the branch after it, and a branch back is the inverse condition over a jump), with equal operands and a NaN on either side and on both.
 - **The modes**: operands held in registers, in slots, by the allocator; entered as Go enters a function and as native code does; emitted for an image and for an executable (whose
   division traps, whose NaNs are the hardware's and which alone has C's atomic accesses). A case is judged in three of them (one among others in all its own), the kinds with the most points at a third of them in two, and every load and store in the allocator's too, which alone looks in the context's spare windows; `--all` takes every one, and every
@@ -29560,41 +29560,45 @@ entry that no longer occurs fails the check as well. `gaps` prints the present c
 | `operand KIND` | an operand of a step whose value the judge does not know |
 | `kind KIND` | a kind without a case |
 
-Now (amd64 341 templates of the 879 the enumeration gives, arm64 461 of 882; the points, forms and operands beside them):
+Now (amd64 324 templates of the 879 the enumeration gives, arm64 416 of 882; the points, forms and operands beside them):
 
 | why | amd64 | arm64 |
 |---|---|---|
+| x87's values and their arithmetic in integer registers: no case has an x87 operand yet | - | 251 templates |
 | a call, its arguments, a return of a value: a case is one operation, without a call | 130 templates | 102 templates |
-| x87's values and their arithmetic in integer registers: no case has an x87 operand yet | - | 194 templates |
 | x87's: the meaning table has no x87 record (SPEC.md §46.4) | 121 templates | - |
-| a condition no case brings to that site: the enumeration gives a site every condition its table has | 66 templates | 13 templates |
-| a wide value's conversions from and to a float, x87's among them: after a float instruction without a record, or with an x87 operand | - | 65 templates |
-| after a float instruction without a record, or itself one | - | 36 templates |
+| a condition the site's own table does not have, the enumeration giving a set instruction every one: each it has is judged | 40 templates | - |
 | the enumeration pairs a load's site with a store's names and the reverse; the pairs the emitter writes are judged | - | 30 templates |
 | a float or a wide value yielded out of a region (a conditional's): no case has one | 8 templates | 4 templates |
+| a condition no caller gives a branch there: back, a comparison's ten alone (no sign or parity); on, no caller asks for jnp | 9 templates | - |
 | a computed goto, a switch: no case's body has one | 4 templates | 3 templates |
+| a slot or a wide register past an instruction's reach: no case has so many | - | 6 templates |
 | written for no operation: no body divides an unsigned number by a constant, no wide type is below 8 bytes, a product goes another way | 5 templates | - |
-| a slot or a wide register past an instruction's reach: no case has so many | - | 5 templates |
+| x87's, and one site each never written: a sum's halves paired the other way round, a load of a wide type below 8 bytes | - | 5 templates |
 | a thread-local's address, a static's or a pointer's offset past an instruction's reach | - | 3 templates |
+| the enumeration pairs a sum's two halves the other way round; the pairs the emitter writes are judged | - | 3 templates |
 | written for no operation: no body divides an unsigned number by a constant, no wide operand is another's register | - | 3 templates |
 | a control's, --no-poll's and --wide-nocarry's: never written without its switch | 2 templates | - |
+| a double narrowed inside a body of no kind | 1 templates | 1 templates |
 | after the runtime's long division, whose rcl of memory has no record | 2 templates | - |
+| a condition no caller gives a branch there, but x87's own (b.cc): a comparison's are all judged | - | 2 templates |
 | a thread-local's address; a store's site paired with a load's name by the enumeration | - | 2 templates |
 | a copy's size that is no constant: the kinds' is one | 1 templates | - |
-| a double narrowed inside a body of no kind | 1 templates | - |
 | a thread-local's address | 1 templates | - |
-| a u32 result: the bodies convert it themselves, by another site's mov | - | 1 templates |
-| C's softfp in an executable: the core compiles its C itself, and no run goes into it | 45 forms | 71 forms |
+| a branch back on a zero: the one branch back is a loop's end, taken on a true condition | - | 1 templates |
+| C's softfp in an executable: the core compiles its C itself, and no run goes into it | 59 forms | 85 forms |
 | a bit-field past its unit, which the emitter leaves to the evaluator | 66 forms | 66 forms |
 | a conversion the emitter leaves to the evaluator | 81 forms | 81 forms |
 | a label's address, which only a computed goto uses | 1 kind | 1 kind |
 | an operation the emitter has not the temporaries for | 4 forms | - |
 | the runtime's long division shifts memory by rcl, which the meaning table has no record of | 389 points | - |
-| the value of a step's operand is another operation's of the case, which the evaluator's record does not have | 16 operands | - |
+| the value of a step's operand is another operation's of the case, which the evaluator's record does not have | 60 operands | 60 operands |
 | wide arithmetic past 128 bits the emitter leaves to the evaluator | 16 forms | 24 forms |
-| arm64's meaning table has the integer instructions alone (SPEC.md §47.1): a point stops at its first float one | - | 8822 points |
+| an executable leaves a NaN's bits to the processor (CR12-P65) | - | 27 NaNs |
 
-The x87 rows of arm64 are integer instructions, so the table could judge them once cases with x87 operands exist; amd64's need x87 records first.
+The x87 rows of arm64 are integer instructions, so the table could judge them once cases with x87 operands exist; amd64's need x87 records first. The conditions left are not
+reachable: a comparison's set instruction is chosen by a `case` of its own, whose every branch is judged, and a branch's condition is a comparison's, all ten of which are judged at
+a branch on, at a branch back of an image and at one of an executable.
 
 Not compared at all: the word in which a template accrues the floating exceptions, the scratch words of the wide values' area, and the C stack's pointer after a native return. Not
 enumerated: the executable's runtime routines, its atomic accesses and its start (`exe.ae`, `exe_arm64.ae`). Their atomic accesses are judged as cases, but a routine of theirs that
@@ -29602,12 +29606,13 @@ no case calls is not named as a gap.
 
 ### 48.4 The controls
 
-Eighteen on each instruction set, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
+Nineteen on amd64 and twenty on arm64, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
 condition, a shift without its width's mask, a sign extension left out, a temporary not taken, a register no template may write, a register read that was not given, a flag with no
 value, a held operand's slot and the result's slot off by 8, a write to a held value's register and to a variable's, the memory windows' tests always failing (the
 template then asks for a step it has no reason to ask for), an emitter that refuses an operation (a step not listed), a division's trap of the wrong kind, the read-only window's end a byte
-late, the test of a range's end left out, a branch on a float `>` taken on equal operands. The last three are faults a reviewer made in the source and the check let pass
-(2026-12-23), until ranges across a window's end and every comparison in a branch were cases. Beside them three changes of the emitter's source were tried by hand on amd64 (2026-12-23): a window's
+late, the test of a range's end left out, a branch on a float `>` taken on equal operands (these three are faults a reviewer made in the source and the check let pass, 2026-12-23,
+until ranges across a window's end and every comparison in a branch were cases); on arm64 an exclusive store of another size than its load; and the runtime's routines of the other instruction
+set, which one process that judges both once gave to an executable's copy. Beside them three changes of the emitter's source were tried by hand on amd64 (2026-12-23): a window's
 branch made unconditional, 76 of 126 `ld` forms wrong; `gen-shift` refusing `<<`, 960 forms not listed; `finish-op!`'s trap always a memory fault, 92 of 4,161 forms wrong.
 
 ### 48.5 What it found
@@ -29618,12 +29623,14 @@ branch made unconditional, 76 of 126 `ld` forms wrong; `gen-shift` refusing `<<`
   does; the emitter before the cure left 255 91 5 91 127 91. The program is `test/core/exe/atomnarrow.core`, an arm64 row of `native-exe-sample`.
 - **amd64, float results without the register allocator** (`--no-regs`): the table's bodies were refused. Cured.
 
-Measured 2026-12-23 (stage 0, eight threads, a loaded host), the whole check with its controls, 595 s of wall and 107 minutes of processor time, 2.3 GiB (GOMEMLIMIT 2 GiB):
+Measured 2026-12-23 (stage 0, eight threads, a loaded host, GOMEMLIMIT 2 GiB). The whole of both sets in one run: 694 s of wall, 194 minutes of processor time, 2.3 GiB. Its arm64 half was
+judged again after a fault of the judge itself (the last control of §48.4): 321 s, 47 minutes. The last 44 cases (a float compared with 0.0, and the truth of a float and of a wide number in a branch) were
+added after it and judged by themselves; the table has them:
 
 | | cases | forms | points | judged | of them the evaluator faults | through its step | not judged | wrong | templates judged |
 |---|---|---|---|---|---|---|---|---|---|
-| amd64 | 3,274 | 9,578 | 97,062 | 96,589 | 662 | 376 | 473 | 0 | 538 of 879 |
-| arm64 | 3,274 | 9,578 | 95,443 | 86,537 | 626 | 688 | 8,906 | 0 | 421 of 882 |
+| amd64 | 3,534 | 10,413 | 108,534 | 108,145 | 3,937 | 376 | 389 | 0 | 555 of 879 |
+| arm64 | 3,534 | 10,413 | 106,915 | 106,915 | 3,915 | 1,029 | 0 | 0 | 466 of 882 |
 
 It is evidence at the points tried, and as good as the meaning table: a fault the table shares with the emitter is not seen here. `--all` was not run whole.
 
@@ -29639,11 +29646,11 @@ It is evidence at the points tried, and as good as the meaning table: a fault th
 | CRS23-A9-B6 | in an executable a NaN's bits are not compared, only that it is one | exact bits | CR12-P65 leaves them to the processor; an image's are compared exactly |
 | CRS23-A9-B7 | `run` holds one thread's reservation | A8-B5's exclusive pairs not run | an atomic's loop is the program A8-B5 asks for, and one thread's store always succeeds |
 | CRS23-A9-B8 | two or three modes a case, in turn | every mode of every case | a third of the time; `--all` has the rest |
-| CRS23-A9-B9 | `:full` has a sample, made from a whole run and kept as data; the whole is `:weekly` | the whole in `:full`; every Nth case | @WHOLEMIN@ minutes of processor time do not belong in `:full`; every Nth case would miss templates, a cover misses none |
+| CRS23-A9-B9 | `:full` has a sample, made from a whole run and kept as data; the whole is `:weekly` | the whole in `:full`; every Nth case | the whole's 47 minutes and more of processor time a set do not belong in `:full`; every Nth case would miss templates, a cover misses none |
 
 ### 48.7 The sample and the whole
 
-`core-native-template-meaning` (`:full`) is `native-template-meaning sample`, @SAMPLEMIN@ of processor time for both instruction sets; `core-native-template-meaning-whole` (`:weekly`) is the whole.
+`core-native-template-meaning` (`:full`) is `native-template-meaning sample`, 2 min 36 s of processor time (66 s of wall with two threads, 2.3 GiB) for both instruction sets; `core-native-template-meaning-whole` (`:weekly`) is the whole.
 The sample is `test/core/templates/ISA-sample.edn`, `[[KIND CASE MODE [POINT ...]] ...]`, written by `native-template-meaning cover` from a whole check that passed. It has:
 
 - **every template** a judged run of the whole executes, and it is held to the same list for them, both ways: one the sample no longer executes is a failure;
@@ -29651,11 +29658,11 @@ The sample is `test/core/templates/ISA-sample.edn`, `[[KIND CASE MODE [POINT ...
 - every control, its case at the point where the whole refuses it.
 
 A form has the points that first executed what it is there for, its first and its last, one at which the evaluator faults and one no window holds. Its window, its registers' values and its poll
-are the whole's for that point. Now @SAMPLESIZE@.
+are the whole's for that point. Now 375 forms and 738 points of amd64, 352 and 686 of arm64.
 
-**Left to the weekly run**: @LEFT@ of the points: the other numbers of a template (its edges and their pairs, so a fault only one operand shows), the other types of an operator, the constants,
+**Left to the weekly run**: more than 99 of 100 points: the other numbers of a template (its edges and their pairs, so a fault only one operand shows), the other types of an operator, the constants,
 a template in each mode and beside held values where another form has executed it already, most windows of an access, and the exact counts of what is not judged but the templates' (the sample checks those by name only).
-A change to an emitter that adds or moves cases has the sample made again (`cover`, then a commit); one whose case is gone fails by name.
+The sample is a whole run's and the forms of two cases added since. A change that brings a new template has it made again (`cover`, then a commit), or a line added; a sample whose case is gone fails by name.
 
 ## 49. Class files evaluated (CRS23, slice A10)
 
