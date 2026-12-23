@@ -16625,7 +16625,9 @@ extern, ref_cast, ref_eq, ref_null, ref_test, struct):
 
 
 **The compiled side** (step 2): managedc's sixth target, §32.50 and its decisions CR11-W51 to CR11-W55 (§32.51). Over the
-15 core gc scripts that need no import and wasm-run-sample.wast, its 1124 rows are the evaluator's.
+15 core gc scripts that need no import and wasm-run-sample.wast, its 1124 rows are the evaluator's. **The link** (step 3):
+i31.wast's gc modules and the flat module they import from run compiled in one machine, 81 rows the evaluator's; between the
+flat program and the managed side CR11-W50's refusal stands (§32.50).
 
 ### 22.20 Decisions wasm-gc adds (CR11-W47 to CR11-W50), not ruled: what is built carries the recommended option
 
@@ -25016,7 +25018,7 @@ an export's invocation, a table's indirect call.
   owns (CR11-W52).
 - **A call** goes through `cw.Call`, or `cw.Tail` for a tail call, with wai's own calling convention. Its callee is
   `cw.Fn`, `cw.Indirect` (a table's, with its type check) or `cw.RefFn` (`call_ref`). A primitive's call (`data.drop`,
-  `elem.drop`) is the evaluator's step, loaded after its `core.fn-ref`.
+  `elem.drop`, `table.grow` and its result) is the evaluator's step, loaded after its `core.fn-ref`.
 
 **Refused, by name**, so the unit runs on the evaluator (the driver is given it, as the evaluator's driver is given every
 unit) and is counted:
@@ -25038,7 +25040,7 @@ as its own `wasm.return` (CR11-W55).
    and each row's verdict must be the same.
 
 **The check** (`managed-wasm sample`, test/core/kernel/managed-wasm.txt):
-- The list is the 15 core gc scripts that need no import, and wasm-run-sample.wast.
+- The list is the 15 core gc scripts that need no import and wasm-run-sample.wast (step 2), and i31.wast (step 3, below).
 - 96 modules: 56 lowered, and 40 that are invalid or malformed (their scripts expect that).
 - 54 units compiled, 2 refused (one handler, one `v128` constant), each run on the evaluator.
 - 1124 rows, 0 of the compiled driver's other than the evaluator's (2026-12-23, this host, arm64, stage 0; the whole
@@ -25046,9 +25048,23 @@ as its own `wasm.return` (CR11-W55).
 - **The control:** the target's mutant `wasm-k32` writes an i32 constant one more. Over wasm-run-sample.wast it gives 12 other
   verdicts, so the compiled functions are what runs. (Over struct.wast alone it gives none: its functions take their values
   as parameters.)
+- **i31.wast** (step 3; `run --only`, at the tip): 7 modules, 7 lowered and compiled, among them the flat `$env` whose
+  global two gc modules import, and two `table.grow`s; 81 rows, 0 other than the evaluator's. These were two runs: the
+  list's first 16 scripts before a primitive's call could have results, i31.wast after. No unit of the first run has a
+  primitive's call with results, so the change touches none of them.
+
+**Linking a gc module with a flat one (step 3).** The compiled side, like the evaluator's managed side, runs a whole script
+in one wai machine. A gc module and the flat module it imports from are two instances of one store, as wai links them, so
+nothing stands between them: i31.wast's link is built here. What is not built is the link between the flat program (§22.10)
+and the managed side, where one instance would be in each. There, CR11-W50 (a) holds: the provider's later rows are
+refused by name (`gc-link`). §20's boundary, with an adapter for the import, a handle table for a reference that crosses, the
+table as a root and §36.4's uncollected cycles through it, is CR11-W50 (b). It needs a flat program that calls into
+the managed side, which neither driver has. In i31.wast the import is an immutable i32 global: no state is shared and no
+reference crosses, and the provider has no rows after the link, so nothing is refused there. Exempting an immutable,
+non-reference import from W50 would cost one test in the harness. It was not made, because no script of the list needs it.
 
 **Not built:**
-- Linking a gc module with a flat one beyond CR11-W50's refusal.
+- The link between the flat program and the managed side beyond CR11-W50's refusal (above).
 - Exceptions in compiled code (CR11-W51).
 - `v128` (SIMD stays the evaluator's leaves).
 - A measurement of speed.
