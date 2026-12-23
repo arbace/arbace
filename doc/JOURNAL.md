@@ -2316,3 +2316,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** 22 programs on two images with 36 controls, one control for each published value: 80 judged, 0 failed, on amd64 and on arm64. No emitted code changes.
 - **llvm-direct's fixtures were red on main** since c-real-1223 (20edf0a59f): a function candidate's `:weak` had become nil where the direct emission says false. One line; two of the fixtures' emissions show it, the whole step is owed.
 - **goi's order of ci's package variables** (`:init-order` in go/arbace/ci.ae) lacked three variables since a7ce1307a9, and `import decimal` under `bin/pyi run` died at once. It prints now; a second fault at the interpreter's end is being cured by pyi's author.
+
+## 2026-12-23 18:34 UTC: clang's programs as machine code, and arm64's file calls (mach-real-clang-1223)
+
+- **What it adds:** arm64 machine code passes on the calls on files (open, fcntl, ftruncate, readv, mremap and their kin) with arm64's own open flags, which differ from x86-64's; before, clang's zlib example was refused at its first open. Seven vector records that Lua takes at -Os.
+- **Judged:** clang 23.1.5's zlib example at -Os on arm64 and amd64, `floats.c` at -Os and -O2 on amd64: all equal to the processor in output, status and files. floats at -Os on arm64 is refused by name at its write of the rounding mode, the next branch (crs23-fpcr-1223). minigzip at -Os was not lowered.
+- **What the lowering costs today:** 5.5 to 9 minutes and 2.4 to 3.3 GB for a static program of 15,000 to 20,000 instructions.
+- **Read by two non-authors:** one asked for rows of the calls that only the program had exercised, the other that a clock's result be shown to have been written. Both are rows with controls now.
+- **ci-run whole,** owed by the landings since 17:20: 188 of 188 programs pass, interpreted and compiled, on main 901c0d2442 with class-kept, crops-silent-2, flat-diff and op-fcv-1223 (which is not on main yet).
