@@ -23,6 +23,10 @@
   {:asm-amd64 (merge '{:record "SYSCALL" :number RAX :args [RDI RSI RDX R10 R8 R9] :result RAX :also {RCX next R11 undef} :stack RSP :host "amd64" :uname "Linux/x86_64"}
                      {;; read write close lseek mmap mprotect munmap brk writev getpid exit kill gettid set_tid_address exit_group; ioctl, as arm64's below
                       :calls (into {} (map (juxt identity identity)) [0 1 3 8 9 10 11 12 16 20 39 60 62 186 218 231])
+                      ;; arch_prctl (158), musl's __set_thread_area: the segments' bases are cells (FS, GS), so the call is the judge's own, never
+                      ;; Linux's, which would move the evaluator's: ARCH_SET_FS and ARCH_SET_GS set the cell, ARCH_GET_FS and ARCH_GET_GS store it
+                      ;; where the second argument points, any other code a trap by name (CRS23 mach-real-amd64: zlib's and Lua's startup)
+                      :prctl '{:number 158 :set {0x1002 FS 0x1001 GS} :get {0x1003 FS 0x1004 GS}}
                       :state (into '[rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15]
                                    (for [i (range 16) h ["low" "high"]] (str "xmm" i " " h)))})
    :asm-riscv64 (assoc '{:record "ECALL" :number X17 :args [X10 X11 X12 X13 X14 X15] :result X10 :stack X2
@@ -50,9 +54,10 @@
 (defn- call [f & ns] (list 'call (list 'fnref f) (mapv #(list 'ai %) ns)))
 
 (defn- hook "The system call of CROP as the lowering's hook." [crop]
-  (let [{:keys [record number args result also calls]} (machines crop)]
-    ;; mprotect, by x86-64's number
-    {record {:host "ecall" :reads (vec (cons number args)) :writes [result] :also also :takes [number (set (for [[n x] calls :when (= 10 x)] n))]}}))
+  (let [{:keys [record number args result also calls prctl]} (machines crop) bases (sort (set (vals (:set prctl))))]
+    ;; mprotect, by x86-64's number; arch_prctl's cells, which the call may set, handed over and taken back (amd64's FS and GS)
+    {record {:host "ecall" :reads (vec (concat [number] args bases)) :writes (vec (cons result bases)) :also also
+             :takes [number (set (for [[n x] calls :when (= 10 x)] n))]}}))
 (defn- link-arch "The linker's words for ISA; amd64's are its own, arm64's the linker's aarch64." [isa]
   (if-let [v (ns-resolve 'arbace.asm.link (symbol (get {"arm64" "aarch64"} (:arch-dir isa) (:arch-dir isa))))] @v link/*arch*))
 
@@ -279,7 +284,7 @@
   "The ELF executable BYTES of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
   meaning table's form; EDIT a change of the machine unit."
   [crop bytes table & [edit]]
-  (let [o (elf/read-object bytes) loaded (segments bytes) keep (kept loaded o) isa (asm/isa-of crop) {:keys [number args result stack calls]} (machines crop)
+  (let [o (elf/read-object bytes) loaded (segments bytes) keep (kept loaded o) isa (asm/isa-of crop) {:keys [number args result stack calls prctl]} (machines crop)
         t (m/table table)
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
@@ -305,6 +310,14 @@
                         (list 'do (vec (concat
                                         [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1)))]
                                         (for [[a b] (sort calls)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i a)) (list 'do [(eff (list 'is 1 (list 'i b)))])))
+                                        ;; arch_prctl: the segment's base is a cell, set or stored here, never passed on (machines' :prctl)
+                                        (when prctl
+                                          (let [code (ld (cell (nth args 0))) addr (ld (cell (nth args 1))) back [(st (cell :resv-size) '(i 0)) (st (cell result) '(i 0)) '(ret)]]
+                                            [(list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i (:number prctl)))
+                                                   (list 'do (vec (concat
+                                                                   (for [[k c] (sort (:set prctl))] (list 'when (list 'cmp "eq" "u64" code (list 'i k)) (list 'do (into (if (= flat/*mutant* :prctl-unwritten) [] [(st (cell c) addr)]) back))))
+                                                                   (for [[k c] (sort (:get prctl))] (list 'when (list 'cmp "eq" "u64" code (list 'i k)) (list 'do (into [(st addr (ld (cell c)))] back))))
+                                                                   [(eff '(trap "arch_prctl of a code this judge has no meaning for"))]))))]))
                                         [(st (cell :resv-size) '(i 0))
                                          ;; a number no Linux has
                                          (list 'when '(cmp "ge" "u64" (il 0) (i 1024)) (list 'do [(st (cell result) '(i -38)) '(ret)]))
