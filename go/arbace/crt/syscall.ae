@@ -19,6 +19,7 @@
   ^{:line 17} [^{:val 1} ePERM 1]
   ^{:line 18} [^{:val 2} eNOENT 2]
   ^{:line 19} [^{:val 3} eSRCH 3]
+  [^{:val 6} eNXIO 6]
   ^{:line 20} [^{:val 9} eBADF 9]
   ^{:line 21} [^{:val 11} eAGAIN 11]
   ^{:line 22} [^{:val 12} eNOMEM 12]
@@ -896,6 +897,12 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
             (return e))
 
           (return (.mkdir s p (conv uint32 a2)))))
+      (case [133] ; mknod
+        (let [(values p e) (.resolve s sysAtFDCWD (.CString m a1))]
+          (return (.mknod s p e (conv uint32 a2)))))
+      (case [259] ; mknodat
+        (let [(values p e) (.pathArg s (fdArg a1) a2)]
+          (return (.mknod s p e (conv uint32 a3)))))
       (case [258] ; mkdirat (queue 314: os.Root's Mkdir and MkdirAll; at AT_FDCWD emu's kernel's before)
         (let [(values p e) (.pathArg s (fdArg a1) a2)]
           (when (!= e 0)
@@ -1824,6 +1831,14 @@ after the wait with several threads, as readInto), put across them in order (Mem
       (when (!= (bit-and flags oAppend) 0)
         (set! gf bit-or os/O_APPEND))
 
+      (when (!= (bit-and flags (bit-or oCreat oExcl)) (bit-or oCreat oExcl))
+        (when [(values fi err) (os/Stat path)] (and (== err nil) (!= (bit-and (.Mode fi) fs/ModeNamedPipe) 0))
+          (let [(values f op e) (.openFifo s path (bit-and-not gf (bit-or os/O_CREATE os/O_TRUNC)) flags)]
+            (when (!= e 0)
+              (return e))
+
+            (return (.alloc s (addr (lit sysFile :f f :pend op :flags (bit-or (bit-and-not flags (bit-or oCreat oExcl oNoctty oTrunc oCloexec)) oLargefile) :path (filepath/Clean path))) 0 cx)))))
+
       (let [(values f err) (hostOpen path gf flags mode (.-umask s))]
         (when (!= err nil)
           (return (eno err)))
@@ -1839,6 +1854,75 @@ after the wait with several threads, as readInto), put across them in order (Mem
 
           (let [of (addr (lit sysFile :f f :flags (bit-or (bit-and-not flags (bit-or oCreat oExcl oNoctty oTrunc oCloexec)) oLargefile) :dir (.IsDir fi) :path (filepath/Clean path)))]
             (.alloc s of 0 cx)))))))
+
+
+(go/method openFifo "openFifo opens the FIFO at the host path, gf Go's flags of the open (crt-fifo-1223), as Linux's fifo_open: with O_NONBLOCK a reader
+at once and a writer ENXIO while there is no reader; O_RDWR at once; else a reader waits for a writer, and a writer for a reader. The
+host never waits: its open has O_NONBLOCK, and crt waits as poll does (pollWait), the other threads running, one of which may be the
+other end's; a signal ends the wait, -ERESTARTSYS, and leaves no end open behind it. A reader is one of the host's from the start, so
+a writer anywhere finds it, and hostFifoWriter says when one has come (op: a byte that took, for the first read). A writer waits
+with no end open, holding the FIFO itself (hostFifoHold), which may be renamed or removed meanwhile: named limits, a reader elsewhere that has
+O_NONBLOCK does not see it yet, and one that comes and goes between two looks (5 ms at most) is not seen by it.
+" [^{:tag (* Sys)} s ^string path ^int gf ^int flags] :results [^{:tag (* os/File)} f ^{:tag (* ioOp)} op ^int64 e]
+  (let [wait (== (bit-and flags oNonblock) 0)
+        ^error err nil
+        ^bool intr false]
+    (set! (values f err) (hostOpenFifo path gf flags))
+    (cond
+      (and (== err nil) wait (== (bit-and flags 3) 0))
+      (let [r f
+            there false]
+        (defer ((fn [] ; a signal's end, or a handler's longjmp out of the wait: no reader is left
+                  (when (not there)
+                    (.Close r)))))
+        (set! (values _ intr) (.pollWait s -1 (fn [] :results [int64 bool]
+                                                (let [(values came b) (hostFifoWriter r)]
+                                                  (when (> (len b) 0)
+                                                    (set! op (doneOp b (len b) nil)))
+                                                  (when came
+                                                    (set! there true)
+                                                    (return 1 true))
+                                                  (return 0 true)))))
+        (when intr
+          (return nil nil (- ERestartSys))))
+      (and (!= err nil) wait (== (bit-and flags 3) 1) (== (errnoOf err) eNXIO))
+      (let [(values held done) (hostFifoHold path)]
+        (defer (done))
+        (set! (values _ intr) (.pollWait s -1 (fn [] :results [int64 bool]
+                                                (set! (values f err) (hostOpenFifo held gf flags))
+                                                (when (and (!= err nil) (== (errnoOf err) eNXIO))
+                                                  (return 0 true))
+                                                (return 1 true))))
+        (when intr
+          (return nil nil (- ERestartSys)))))
+    (when (!= err nil)
+      (return nil nil (eno err)))
+    (return f op 0)))
+
+
+(go/method mknod "mknod is mknodat's file at the host path p (crt-fifo-1223: musl's mkfifo and mknod), as Linux's do_mknodat: a mode of no kind EINVAL
+and a directory's EPERM before the path is looked at; a regular file, a FIFO and a socket the host's own (its umask is the program's);
+a device EPERM, as for a process without CAP_MKNOD, whoever runs it: crt makes none.
+" ^int64 [^{:tag (* Sys)} s ^string p ^int64 e ^uint32 mode]
+  (switch (bit-and mode 0170000)
+    (case [0 0010000 0100000 0140000])
+    (case [0020000 0060000]
+      (when (!= e 0)
+        (return e))
+      (when [(values _ err) (os/Lstat p)] (== err nil)
+        (return (- eEXIST)))
+      (when [err (sysAccess (filepath/Dir p) 3)] (!= err nil) ; the directory looked up and written, W_OK and X_OK
+        (return (eno err)))
+      (return (- ePERM)))
+    (case [0040000]
+      (return (- ePERM)))
+    (default
+      (return (- eINVAL))))
+
+  (when (!= e 0)
+    (return e))
+
+  (errOrZero (hostMknod p (bit-and mode 0177777))))
 
 
 ^{:go/end 766} (go/method lseek ^int64 [^{:tag (* Sys)} s ^int fd ^int64 off ^int whence]
@@ -2664,7 +2748,8 @@ signal it does not block is pending for it: one delivered already interrupts not
 
 
 (go/method syscallIn "syscallIn is one try of SyscallSig's: the call made with the thread's call state in (its old one back, a panic's
-too: exit, a longjmp out of a handler), the pending signals delivered at its end, and that state.
+too: exit, a longjmp out of a handler), the pending signals delivered at its end, and that state. A handler's panic there goes on
+unwinding as itself (deliver's passthru unwrapped, as Syscall does for one in the call: crt-fifo-1223).
 " [^{:tag (* Sys)} s ^int64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6] :results [int64 sigCall]
   (let [t (.curTask s)
         at (addr (.-call s))]
@@ -2674,7 +2759,12 @@ too: exit, a longjmp out of a handler), the pending signals delivered at its end
         (set! (.-Intr t) false)))
     (let [old @at]
       (set! @at (lit sigCall :in true))
-      (defer ((fn [] (set! @at old))))
+      (defer ((fn []
+                (set! @at old)
+                (when [r (recover)] (!= r nil)
+                  (when [(values v ok) (assert passthru r)] ok
+                    (panic (.-v v)))
+                  (panic r)))))
       (let [r (.Syscall s n a1 a2 a3 a4 a5 a6)]
         (.look s)
         (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
@@ -3126,6 +3216,21 @@ and Task.sigents, the main thread's Sys.ownpend, Sys.owncode and Sys.ownents bef
 (go/method restoreMask "restoreMask makes v the signal mask (SIGKILL and SIGSTOP never blocked), the pending signals it unblocks delivered.\n" [^{:tag (* Sys)} s ^uint64 v]
   (set! (.-mask s) (bit-and-not v (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))
   (.deliverPending s))
+
+
+(go/method Mask "Mask is the running thread's signal mask (ci's sigsetjmp).\n" ^uint64 [^{:tag (* Sys)} s]
+  (.-mask s))
+
+
+(go/method SetMask "SetMask is sigprocmask's SIG_SETMASK of v outside a system call (ci's siglongjmp): the pending signals it unblocks
+delivered, a handler's panic unwinding as itself (Syscall).
+" [^{:tag (* Sys)} s ^uint64 v]
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (when [(values p ok) (assert passthru r)] ok
+                (panic (.-v p)))
+              (panic r)))))
+  (.restoreMask s v))
 
 
 ^{:go/end 993} (go/method sigprocmask ^int64 [^{:tag (* Sys)} s ^int how ^uint64 set ^uint64 old]

@@ -2748,7 +2748,14 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   and `O_NOATIME`, and a new file's mode its set-id and sticky bits, less the process's umask, which is the caller's at the start as
   for any process, changed by `umask` alone, given to what the program execs and not left by a `clone`'s child (umask-own-run; it was 022
   whatever the caller had) (open-given-run; `F_GETFL`
-  showed the flags and the file had none). A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
+  showed the flags and the file had none). `mknod` and `mknodat` make a regular file, a FIFO and a socket as the host does; a device is
+  `EPERM`, as for a process without `CAP_MKNOD`, whoever runs it. A FIFO's open is Linux's `fifo_open` (fifo-open-run; crt had no
+  `mknod`, and an open waited on the host, `O_NONBLOCK` or not, with every other thread stopped): a reader waits for a writer and a writer for
+  a reader, the other threads running, one of which may be the other end's; a signal ends the wait (`EINTR`, or made again under `SA_RESTART`)
+  and leaves no end open; with `O_NONBLOCK` a reader is there at once and a writer without a reader is `ENXIO`; `O_RDWR` never waits. The host's own open never
+  waits, crt looks again as `poll` does, every 5 ms at most: a writer that waits is not yet a writer for another process's `O_NONBLOCK`
+  reader, and does not see a reader that comes and goes between two looks; the descriptor's number is taken at the open's end, not at its
+  start. A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
   closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
   (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_AS`, a
   `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept), an `mremap` that
