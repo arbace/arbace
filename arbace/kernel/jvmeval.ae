@@ -70,7 +70,7 @@
       (or (#'full/mutf8-decode b 0 (alength b)) (refuse :const "a string no modified UTF-8 holds: " (pr-str s))))
     s))
 
-(declare box-of reflect-data)
+(declare box-of reflect-data as-desc)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the counts: {[FAMILY :lowered|:refused] N}
@@ -602,6 +602,55 @@
           (= r "Ljava/lang/Object;") v
           :else (emit 'obj.cast [v] :attrs {:class (if (str/starts-with? r "[") (cname r) (cname (subs r 1 (dec (count r)))))}))))
 
+(def ^:private vh-modes
+  "VarHandle's access modes, its signature-polymorphic methods (java.lang.invoke.VarHandle.AccessMode's method names)."
+  #{"get" "set" "getVolatile" "setVolatile" "getAcquire" "setRelease" "getOpaque" "setOpaque" "compareAndSet"
+    "compareAndExchange" "compareAndExchangeAcquire" "compareAndExchangeRelease" "weakCompareAndSetPlain" "weakCompareAndSet"
+    "weakCompareAndSetAcquire" "weakCompareAndSetRelease" "getAndSet" "getAndSetAcquire" "getAndSetRelease" "getAndAdd"
+    "getAndAddAcquire" "getAndAddRelease" "getAndBitwiseOr" "getAndBitwiseOrRelease" "getAndBitwiseOrAcquire"
+    "getAndBitwiseAnd" "getAndBitwiseAndRelease" "getAndBitwiseAndAcquire" "getAndBitwiseXor" "getAndBitwiseXorRelease"
+    "getAndBitwiseXorAcquire"})
+
+(def ^:private vh-makers
+  "The makers of VarHandles, as jrt's VarHandles' static methods (the Lookup first)."
+  {"java.lang.invoke.MethodHandles$Lookup/findVarHandle" "jdk.internal.jrt.VarHandles/findVarHandle"
+   "java.lang.invoke.MethodHandles$Lookup/findStaticVarHandle" "jdk.internal.jrt.VarHandles/findStaticVarHandle"
+   "java.lang.invoke.MethodHandles$Lookup/unreflectVarHandle" "jdk.internal.jrt.VarHandles/unreflectVarHandle"
+   "java.lang.invoke.MethodHandles/arrayElementVarHandle" "jdk.internal.jrt.VarHandles/arrayElementVarHandle"})
+
+(defn- var-handle!
+  "A call of VarHandle's method nm of descriptor desc on handle vh (nil: a static one) with arguments as (in their boxes), as the
+  Java forms' analyzer writes it (jrt's jdk.internal.jrt.VarHandles; JVMS 2.9.3): an access mode VarHandles.accessL with the
+  mode's name and the call site's type (its return and parameter classes, by the class's loader: the handle checks it and
+  converts as its access mode's method handle), the value as desc's return; a fence VarHandles' own; another method
+  VarHandles.call by its name. The controls: jvm-vh-mode, getAndAdd as getAndSet; jvm-vh-order, compareAndSet's last two
+  arguments swapped."
+  [vh nm desc as]
+  (let [[_ r] (parse-desc desc)]
+    (count! "var-handle" :lowered)
+    (cond
+      (and vh (vh-modes nm))
+      (let [ld (call [(emit 'core.const [] :attrs {:class (:class *m*)})] "java.lang.Class/getClassLoader" "()Ljava/lang/ClassLoader;" :virtual)
+            t (call [(sconst desc) ld] "java.lang.invoke.MethodType/fromMethodDescriptorString"
+                    "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;" :static)
+            nm (if (and (= nm "getAndAdd") (ctl? "jvm-vh-mode")) "getAndSet" nm)
+            as (if (and (= nm "compareAndSet") (ctl? "jvm-vh-order") (>= (count as) 2))
+                 (into (vec (drop-last 2 as)) (reverse (take-last 2 as)))
+                 as)]
+        (as-desc (call [vh (sconst nm) (call [t] "java.lang.invoke.MethodType/returnType" "()Ljava/lang/Class;" :virtual)
+                        (call [t] "java.lang.invoke.MethodType/parameterArray" "()[Ljava/lang/Class;" :virtual)
+                        (emit 'obj.array-new (vec as) :attrs {:class "java.lang.Object"})]
+                       "jdk.internal.jrt.VarHandles/accessL"
+                       "(Ljava/lang/Object;Ljava/lang/String;Ljava/lang/Class;[Ljava/lang/Class;[Ljava/lang/Object;)Ljava/lang/Object;" :static)
+                 r))
+      (and (nil? vh) (#{"fullFence" "acquireFence" "releaseFence" "loadLoadFence" "storeStoreFence"} nm) (= desc "()V"))
+      (do (call [] (str "jdk.internal.jrt.VarHandles/" nm) "()V" :static) nil)
+      vh
+      (as-desc (call [vh (sconst nm) (emit 'obj.array-new (vec as) :attrs {:class "java.lang.Object"})]
+                     "jdk.internal.jrt.VarHandles/call" "(Ljava/lang/Object;Ljava/lang/String;[Ljava/lang/Object;)Ljava/lang/Object;" :static)
+               r)
+      :else (refuse :var-handle "the static VarHandle." nm))))
+
 (defn- lower-op!
   "One operation of a block, not its terminator."
   [o]
@@ -652,8 +701,19 @@
                    ;; VarHandle's refused by name (A10's review, a MEDIUM: an AbstractMethodError at the call)
                    (and (= "java.lang.invoke.MethodHandle" (owner-of member)) (#{"invoke" "invokeExact"} (name-of member)))
                    (put! (mh-invoke! (v! recv) (name-of member) desc (mapv v! args)))
+                   ;; VarHandle's methods and makers as the Java forms' analyzer writes them (jrt's VarHandles; CRS23-A10b-B3)
                    (= "java.lang.invoke.VarHandle" (owner-of member))
-                   (refuse :var-handle "VarHandle." (name-of member) ": a signature-polymorphic method")
+                   (put! (var-handle! (when-not static (v! recv)) (name-of member) desc as))
+                   (contains? vh-makers member)
+                   (put! (do (count! "var-handle maker" :lowered)
+                             (call (if static as (into [(v! recv)] as)) (vh-makers member)
+                                   (if static desc (str "(Ljava/lang/invoke/MethodHandles$Lookup;" (subs desc 1))) :static)))
+                   ;; MethodHandles.lookup(), caller-sensitive: a Lookup on the caller's class with full privilege (jrt's
+                   ;; Invokers.lookup, as the Java forms' analyzer writes it; CRS23-A10b-B3)
+                   (and (= member "java.lang.invoke.MethodHandles/lookup") (= desc "()Ljava/lang/invoke/MethodHandles$Lookup;")
+                        (not (ctl? "jvm-lookup")))
+                   (put! (call [(emit 'core.const [] :attrs {:class (:class *m*)})] "jdk.internal.jrt.Invokers/lookup"
+                               "(Ljava/lang/Class;)Ljava/lang/invoke/MethodHandles$Lookup;" :static))
                    ;; resolution first, from the owner the instruction names (JVMS 5.4.3.3, 5.4.3.4)
                    (and *hier* (contains? *hier* (owner-of member)) (not (resolves? (owner-of member) (str (name-of member) desc))))
                    (when-let [v (no-such-method! (owner-of member) (name-of member) desc)] (put! v))
@@ -1646,7 +1706,8 @@
    "reflection" {:fixture "refl.ae" :entry ["Rw" "run" [] []]}
    "own-bootstraps" {:fixture "bs.ae" :entry ["Br" "run" [] []]}
    "dynamic-constants" {:fixture "cd.ae" :entry ["Cr" "run" [] []]}
-   "method-constants" {:fixture "lc.ae" :entry ["Lr" "run" [] []]}})
+   "method-constants" {:fixture "lc.ae" :entry ["Lr" "run" [] []]}
+   "var-handles" {:fixture "vh.ae" :entry ["Vr" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2026,7 +2087,11 @@
    "jvm-condy-widen" ["dynamic-constants" ",java.lang.ClassCastException,"]
    ;; a method handle resolved at every load; a getter found as a setter
    "jvm-ldc-once" ["method-constants" ",false,"]
-   "jvm-ldc-kind" ["method-constants" ",(Lc,int)void|()int|"]})
+   "jvm-ldc-kind" ["method-constants" ",(Lc,int)void|()int|"]
+   ;; getAndAdd as getAndSet; compareAndSet's last two arguments swapped; MethodHandles.lookup() as jrt's public lookup
+   "jvm-vh-mode" ["var-handles" "5|3|false|"]
+   "jvm-vh-order" ["var-handles" "5|8|false|"]
+   "jvm-lookup" ["var-handles" ",java.lang.Object,"]})
 
 (defn judge
   "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and

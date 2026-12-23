@@ -29546,7 +29546,7 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
   `invokeWithArguments` of the arguments in their boxes, the result cast to the call site's return type; `invoke`'s handle first
   `asType`'d to the call site's type (`MethodType.fromMethodDescriptorString` with the class's loader), as the JVM's invoke;
   `invokeExact` first requires the handle's type to be the call site's, else WrongMethodTypeException (`handle's method type T
-  but found T'`). VarHandle's signature-polymorphic methods are refused by name (`var-handle`);
+  but found T'`). VarHandle's signature-polymorphic methods are lowered since A10b (§49.8);
 - **Class.forName initializes** (JLS 12.4.1; A10's review, H4): jrt's Class.forName runs a class's `ClassInfo.Init`, which the
   host set only through a static field (`addStatic`), so a program's class with a static block and no static field was never
   initialized by it (`Class.forName("P34$Lb")` printed nothing). The class maker sets it for every class (`Compiler$CFGo.setInit`:
@@ -29602,7 +29602,7 @@ lam.ae's comment; `method-handles`: MethodHandle's invoke and invokeExact, mh.ae
 comment; `review`: the review's own programs as rows, its survivors' and M7's and M8's, rev.ae's comment; `reflection`: the
 attributes reflection reads, refl.ae's comment; A10b's (§49.8): `own-bootstraps`, call sites of the program's own bootstraps, bs.ae's
 comment; `dynamic-constants`, dynamic constants of the program's own bootstraps and of ConstantBootstraps.invoke, cd.ae's comment;
-`method-constants`, ldc of method types and method handles, lc.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
+`method-constants`, ldc of method types and method handles, lc.ae's comment; `var-handles`, VarHandle's access modes, vh.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
 confirmed by the JDK on the main host (java 26, `-Xverify:all`) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
@@ -29645,6 +29645,9 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-condy-widen` | a dynamic constant's value not converted to its primitive type (§49.8) | dynamic-constants | `,java.lang.ClassCastException,` |
 | `jvm-ldc-once` | a method handle resolved at every load (§49.8) | method-constants | `,false,` |
 | `jvm-ldc-kind` | a getter's handle (kind 1) found as a setter's (§49.8) | method-constants | `,(Lc,int)void\|()int\|` |
+| `jvm-vh-mode` | VarHandle's getAndAdd lowered as getAndSet (§49.8) | var-handles | `5\|3\|false\|` |
+| `jvm-vh-order` | compareAndSet's last two arguments swapped (§49.8) | var-handles | `5\|8\|false\|` |
+| `jvm-lookup` | MethodHandles.lookup() left to jrt's own, the public lookup (§49.8) | var-handles | `,java.lang.Object,` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -29759,7 +29762,7 @@ the load by the same error, and what expected.edn leaves `:unspecified` is not j
 test/core/kernel/jvm_eval/b2j-known.edn with its class (`:refused` by name, `:kept` by §43, `:owed`) and its reason; a listed one that passes
 is stale. 2026-12-23 (at the merge of A4's landing): 24 pass, 1 unspecified (monitor-held), 11 known: 5 refused (condy invoke twice, a
 class file's own bootstrap three times), 3 kept (the handlers' rows against their nesting, A4's review H2, twice; jsr-51's main, no
-frame at a branch's target), 2 owed (a caller-sensitive lookup, type annotations), 1 of the
+frame at a branch's target), 2 owed (a caller-sensitive lookup, type annotations; since A10b the lookup fixture passes, §49.8), 1 of the
 host (line numbers: lowered, each call's and new's `file-loc` the LineNumberTable's line, but stage 0 predates 3fc09232b8, whose
 `Rt.describe` puts the interpreted frames in a stack trace). The known list's three silent entries (line numbers, the lookup, type
 annotations) state their whole width since A10's review (its M3 and M4): every stack trace's frames, every caller-sensitive call,
@@ -29812,6 +29815,20 @@ key is the constant pool entry's data (§43's ord tells duplicates apart).
   longer refused): resolved at the first load by `jvm-const`, a method type from its descriptor by the class's loader, a method
   handle as above, each the same object at every later load of its entry (two instructions of one entry one handle) and its
   resolution's LinkageError thrown again.
+- **VarHandle** (JVMS 2.9.3; the Java SE API's java.lang.invoke.VarHandle, AccessMode; the family `var-handle`, no longer
+  refused): a call of an access mode (its 31 method names) is lowered as the Java forms' analyzer writes it, jrt's
+  `jdk.internal.jrt.VarHandles.accessL(handle, MODE, R, P, args)`, the call site's type (its return and parameter classes, by the
+  class's loader) given, so that the handle checks it and converts as its access mode's method handle, the value as the
+  descriptor's return; the fences VarHandles' own, VarHandle's other methods `VarHandles.call` by their name; the makers
+  (Lookup's findVarHandle, findStaticVarHandle, unreflectVarHandle, MethodHandles.arrayElementVarHandle) VarHandles' static
+  ones. **MethodHandles.lookup()**, caller-sensitive, is lowered as jrt's `Invokers.lookup` of the caller's class (a Lookup with
+  full privilege on it, as the analyzer writes it and the JVM crop's runner takes it), where jrt's own answered the public
+  lookup: b2j's `lookup` fixture passes and leaves the known list; the other caller-sensitive calls (StackWalker's caller,
+  reflection's access checks) stay as §49.7 states them, in silence, stated here since their entry is gone.
+  The host: stage 0's VarHandles predate JB4 (a handle of its own, not a java.lang.invoke.VarHandle): it neither checks the
+  call site's type against the mode's (a getAndAdd of a long on an int field answers, where java 26 throws
+  WrongMethodTypeException) nor a field's access (another class's private field is found); the program asks neither, and on a
+  host after JB4 java.lang.invoke's own checks answer.
 - **A dynamic constant** (JVMS 4.4.13, 5.4.3.6) of ConstantBootstraps.invoke or of the program's own bootstrap (A10's four other
   ConstantBootstraps stay lowered as they were, §49.2; a bootstrap of the world's other than these refused by name, `condy
   BOOTSTRAP`): its bootstrap's handle, its static arguments in order (a dynamic constant among them resolved through its own entry,
@@ -29838,7 +29855,11 @@ line, character for character (main's run, 2026-12-23, `-Xverify:all`; the widen
 `method-constants` (lc.ae: Lc, version 52; Lc2; Lr, version 49): two method types; a handle of each of the nine kinds by its type;
 the setters' and getters' calls; the static, special, constructor, virtual and interface handles invoked exactly; two instructions
 of one entry the same handle; the resolution's errors (NoSuchMethodError twice, IllegalAccessError for another class's private
-method, NoClassDefFoundError). b2j's indy-own, indy-fail, indy-unknown, condy-invoke and condy-unknown pass.
+method, NoClassDefFoundError). The program `var-handles` (vh.ae: Vh, version 52; Vr, version 49): handles made in a static
+initializer by MethodHandles.lookup() and arrayElementVarHandle; an int's set, getAndAdd, get, compareAndSet, getVolatile and
+getAndBitwiseOr; a long field of an object; a String's compareAndSet, getAndSet and get; an int[] element's getAndAdd,
+compareAndExchange and get; getAndAdd of a String (UnsupportedOperationException); an element past the length; varType; a
+fence; the lookup's class. b2j's indy-own, indy-fail, indy-unknown, condy-invoke, condy-unknown and lookup pass.
 
 Decisions (built as recommended, not ruled):
 
@@ -29853,3 +29874,7 @@ Decisions (built as recommended, not ruled):
   (`BytecodeCode.condyCall`) (**built**); (b) the world's ConstantBootstraps.invoke through its handle, as any bootstrap. Stage 0's
   world has no ConstantBootstraps (it predates JB4), so (b) gives NoClassDefFoundError there; on a newer host (b) and (a) agree.
   Recommendation: (a), the same answer on every host.
+- **CRS23-A10b-B3: VarHandle and MethodHandles.lookup().** (a) As the Java forms' analyzer writes them, jrt's VarHandles and
+  Invokers.lookup (**built**); (b) the world's VarHandle and MethodHandles methods called as they are. On stage 0 (b) is
+  UnsupportedOperationException for every maker and access mode (they are not in its Go build) and lookup() the public lookup;
+  on a host after JB4 VarHandles calls java.lang.invoke's, so (a) and (b) agree there. Recommendation: (a).
