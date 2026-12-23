@@ -35565,7 +35565,7 @@ are built as recommended, not ruled by the user.
   64. The emitter took it and gave 4294967301; now it is refused, direct/datalayout (`test/core/kernel/llvm-dl-index32.ll`,
   required refused, as llvm-dl32-ptr.ll; the control layout-any emits both). llvm-dl32.ll (i686's layout, its index 32 bits
   wide) has no getelementptr and stays emitted.
-- **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll, §58.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
+- **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §58.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.
 
@@ -35591,6 +35591,13 @@ reference on stdout, stderr, the status and the files. The rows: `test/core/kern
   `test/core/kernel/llvm-setjmp.ll` (a setjmp then a longjmp from two frames down, twice; `_setjmp` taken again in a loop over
   four longjmps; a longjmp of 0), its expected output lli's, failed first (status 139 on ci and on the evaluator) and now runs
   its own on both; the control `sj-plain` (setjmp a plain call) fails it.
+- **setjmp other than called directly** (a reader's SJ2 and SJ3). A call through a load of a global whose initializer is one of
+  those functions (C's `static int (*sj)(jmp_buf) = setjmp;`, the rule of C's builder's setjmp-aliases) and an invoke of one
+  are setjmp statements too, the invoke's statements (its call and its edges) inside the `sj`. Before, each was a plain call
+  and its longjmp found a frame that had returned (status 139 on both). The row `test/core/kernel/llvm-setjmp-via.ll` (the
+  alias's setjmp with longjmps of 6 and 0, the invoke's with 9), its expected output lli's, failed first so and now runs its own
+  on both; `sj-plain` fails it. A setjmp called through any other pointer stays a plain call: on ci a longjmp to it ends the
+  program by name (ci-setjmp-plain-1223), never a restart of the function's body.
 - **Cost**, floats' module, which both roads take: the direct emission makes its fragment in 0.10 to 0.17 s (three runs, warm),
   the composed path (llvmi's lowering to C, C's read and check, C's fragment) in 3.1 to 3.8 s; the linked programs (musl's parts
   in both) raise to 135,965 operations direct and 139,062 composed (16.3 and 16.6 million characters), the direct module's own

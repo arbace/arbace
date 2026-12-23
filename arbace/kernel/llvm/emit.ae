@@ -1424,12 +1424,40 @@
   (if res (set-stmt res e) (list 'x (enode c e))))
 
 ;; llvm-direct-real-1223: the functions ci's setjmp statement names (go/arbace/ci/natives.ae's setjmp names; C's builder's
-;; setjmp-names), called directly
+;; setjmp-names), called directly, through a load of a file-scope object initialized with one (C's builder's setjmp-aliases:
+;; `static int (*sj)(jmp_buf) = setjmp;`, the reader's SJ2), or by an invoke (SJ3)
 (def ^:private setjmp-names #{"setjmp" "_setjmp" "sigsetjmp" "__sigsetjmp"})
 
+(def ^:dynamic *sj-aliases* #{}) ; the module's globals initialized with a setjmp-names function, by name
+
+(declare global-parts)
+
+(defn- sj-aliases
+  "The names of FORMS' globals whose initializer is a function of setjmp-names (C's builder's setjmp-aliases)."
+  [forms]
+  (set (for [f forms :when (= (first f) 'llvm/global)
+             :let [[_ init] (global-parts f) init (if (vector? init) (peek init) init)]
+             :when (and (global-ref? init) (contains? setjmp-names (gname init)))]
+         (gname (second f)))))
+
+(defn- sj-regs
+  "The locals of BLOCKS loaded from a global of *sj-aliases*: a call through one is a setjmp's."
+  [blocks]
+  (if (empty? *sj-aliases*)
+    #{}
+    (set (for [b blocks x (nnext b)
+               :when (and (seq? x) (= (first x) '=))
+               :let [[_ r i] x]
+               :when (and (seq? i) (= 'load (first i)))
+               :let [a (first (filter vector? (rest i))) g (when a (peek a))]
+               :when (and (global-ref? g) (contains? *sj-aliases* (gname g)))]
+           r))))
+
 (defn- setjmp-call? [inst]
-  (and (seq? inst) (= 'call (first inst))
-       (let [callee (nth inst 2 nil)] (and (global-ref? callee) (contains? setjmp-names (gname callee))))))
+  (and (seq? inst) ('#{call invoke} (first inst))
+       (let [callee (nth inst 2 nil)]
+         (or (and (global-ref? callee) (contains? setjmp-names (gname callee)))
+             (and (symbol? callee) (contains? (:sj-regs @*fn*) callee))))))
 
 (defn- call-stmts [x res]
   (let [[_ ty callee args] x
@@ -1749,6 +1777,8 @@
         variadic (boolean (some #{'&} ps))
         params (vec (remove #{'&} ps))]
     (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true :rt rt :name (gname (second f))
+                          ;; the locals a call through which is a setjmp's (llvm-direct-real-1223, SJ2)
+                          :sj-regs (sj-regs blocks)
                           ;; the locals passed to llvm.va_start or llvm.va_copy (queue 867)
                           :va-areas (set (for [b blocks x (nnext b)
                                                :let [x (if (= (first x) '=) (nth x 2) x)]
@@ -1824,9 +1854,10 @@
                                                           ss (cond (= 'phi (first inst)) []
                                                                    (= 'invoke (first inst)) (invoke-stmts x)
                                                                    :else (or (term-stmts inst) (inst-stmts x)))]
-                                                      ;; llvm-direct-real-1223: a call of setjmp (returns_twice) is ci's setjmp
-                                                      ;; statement (SjStmt), its own code past the blocks' labels, which a
-                                                      ;; longjmp re-enters, as C's builder makes it (Lua's luaD_rawrunprotected)
+                                                      ;; llvm-direct-real-1223: a call of setjmp (returns_twice), or an invoke of it, is ci's
+                                                      ;; setjmp statement (SjStmt), its own code past the blocks' labels, which a
+                                                      ;; longjmp re-enters, as C's builder makes it (Lua's luaD_rawrunprotected),
+                                                      ;; an invoke's edges inside it (SJ3)
                                                       (if (and (setjmp-call? inst) (not= *eh-mutant* :sj-plain))
                                                         (let [c (+ 16 (count blocks) (count (:sjs @*fn*)))]
                                                           (swap! *fn* update :sjs (fnil conj []) c)
@@ -2033,6 +2064,7 @@
             ;; the protocol's entry points (arbace/cpp/rt/eh.c.ae's, queue 820)
             globals (into globals (for [s ["cx$exception" "cx$catches" "cx$spec_catches" "cx$resume"]] [s {:kind :fn :key s :name s}]))]
         (binding [*globals* globals
+                  *sj-aliases* (sj-aliases forms)
                   *eh* unw
                   *typeids* (atom {})
                   *groups* (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))]
