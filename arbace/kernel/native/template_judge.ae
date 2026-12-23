@@ -155,21 +155,23 @@
     (run! st ss)
     [(vec @out) @wr]))
 
-(def ^:private instances (ConcurrentHashMap.))
+;; what is worked out once is an instruction set's own, in *isa* since `setup`: one run judges both, and their names and bytes may be the same
+(defn- cached "What F makes for the KEY, once an instruction set, in its cache C." [c key f]
+  (let [^ConcurrentHashMap m (c *isa*)] (or (.get m key) (let [x (f)] (.put m key x) x))))
+
 (defn- instance
   "The instruction's statements and facts, made once for each record and operands: [SS READS WRITES]."
   [t insn ops mods nxt]
   (let [near? (some #(= :next (get (:views t) %)) ops) key [insn ops mods (when near? nxt)]]
-    (or (.get ^ConcurrentHashMap instances key)
-        (let [ss (if (contains? (:rows t) insn) (m/instance t insn ops mods {:pc 'pc :next (if near? nxt 'next)}) (list (list 'none insn))) x (into [ss] (facts (:cells t) ss))] (.put ^ConcurrentHashMap instances key x) x))))
+    (cached :instances key
+      (fn [] (let [ss (if (contains? (:rows t) insn) (m/instance t insn ops mods {:pc 'pc :next (if near? nxt 'next)}) (list (list 'none insn))) ] (into [ss] (facts (:cells t) ss)))))))
 
-(def ^:private decoded-by-bytes (ConcurrentHashMap.))
 (defn- decoded "The instruction of the bytes BS, whatever its address: {:insn :ops :mods :size :at}, :at the operand that is a target." [bs]
-  (or (.get ^ConcurrentHashMap decoded-by-bytes bs)
+  (cached :decoded bs
+    (fn []
       (let [{:keys [insn ops size data] :as d} ((:decode *isa*) {:bytes bs :off 0 :addr 0})
-            _ (when (or data (not= (long size) (count bs))) (m/refuse :decode "the bytes " bs " are no instruction"))
-            x (assoc d :ops (vec ops) :at ((:relative *isa*) insn (vec ops)))]
-        (.put ^ConcurrentHashMap decoded-by-bytes bs x) x)))
+            _ (when (or data (not= (long size) (count bs))) (m/refuse :decode "the bytes " bs " are no instruction"))]
+        (assoc d :ops (vec ops) :at ((:relative *isa*) insn (vec ops)))))))
 
 ;; the flags most instructions set nobody reads: they are not worked out. What is read is what `facts` says of the whole instruction
 (defn- flag-sets "The flags the statements SS set or leave undefined, whatever the numbers." [flag? ss]
@@ -182,7 +184,6 @@
                  when (when-let [b (seq (without-flags flag? live (nnext s)))] (list* 'when (second s) b))
                  s))
              ss)))
-(def ^:private pruned (ConcurrentHashMap.))
 (defn- prune
   "The program with the statements that set a flag nothing reads on any way from there left out."
   [t prog]
@@ -192,7 +193,7 @@
                         [pc [(set (filter flag? (map first reads))) (flag-sets flag? ss) (cond-> [] (integer? target) (conj target) (not ends) (conj next))]]))
         in (loop [in {}] (let [in' (reduce (fn [in pc] (let [[rd st to] (info pc)] (assoc in pc (into rd (remove st (mapcat in to)))))) in pcs)] (if (= in in') in (recur in'))))]
     (into {} (for [[pc x] prog :let [live (set (mapcat in (peek (info pc)))) key [(:ss x) live]]]
-               [pc (assoc x :ss (or (.get ^ConcurrentHashMap pruned key) (let [ss (without-flags flag? live (:ss x))] (.put ^ConcurrentHashMap pruned key ss) ss)))]))))
+               [pc (assoc x :ss (cached :pruned key #(without-flags flag? live (:ss x))))]))))
 
 (def ^:private code-at 0x400000)
 (def ^:private reloads "What loads a held value again, after the evaluator's step." #{"fslots!" "fslot-mem!"})
@@ -232,9 +233,10 @@
                                     writes))})))
    {} (map vector code items))))
 
-(def ^:private routines
+(defn- routines
   "An executable's runtime routine by its name, [ADDRESS PROGRAM], emitted once."
-  (memoize (fn [sym]
+  [sym]
+  (cached :routines sym (fn []
              (let [items (atom nil) assemble (:assemble (:target *isa*)) at (+ (long code-at) (* 0x10000 (+ 1 (long (mod (hash sym) 1000)))))
                    f (binding [exe/*target* (assoc (:target *isa*) :assemble (fn [is] (reset! items (filterv #(not= :label (first %)) is)) (assemble is)))
                                n/*isa* @(:isa (:target *isa*)) n/*exe* {:statics {} :tls #{}}]
@@ -740,12 +742,6 @@
          (mapv (fn [_] (future (loop [out []] (let [i (swap! next inc)] (if (>= i n) out (let [[c [nm mode] few] (work i)] (recur (conj out (assoc (judge-case c mode as few) :case c :mode nm))))))))))
          (mapcat deref) (sort-by (comp :id :case)) vec)))
 
-(defn- setup [root isa]
-  (let [i (get isas isa)]
-    (n/isa-table isa)
-    (doseq [[ns path] (:sources i)] (load-marked! ns (str root "/" path)))
-    (assoc i :target @(:target i) :table (m/read-table (str root "/test/core/mach/" isa ".edn")))))
-
 (defn- templates-of
   "What the emitter's source SRC can write: {[LINE FUNCTION MNEMONIC] CONTROL?}, by arbace.kernel.native.templates' enumeration of the images'
   emitter and of an executable's."
@@ -792,6 +788,25 @@
           (not (str/includes? why in-words)) [false name (str title ": refused for another reason: " why)]
           :else [true name (str title ": " why) c j])))
 
+(defn- setup [root isa]
+  (let [i (get isas isa)]
+    (n/isa-table isa)
+    (doseq [[ns path] (:sources i)] (load-marked! ns (str root "/" path)))
+    (into (assoc i :target @(:target i) :table (m/read-table (str root "/test/core/mach/" isa ".edn")))
+          (for [c [:instances :decoded :pruned :routines]] [c (ConcurrentHashMap.)]))))
+
+(defn- both-sets
+  "A control of what one process holds of the other instruction set: an executable's copy judged there first, then here: right with this set's own
+  routines of the runtime, refused with the other's."
+  [cs as root]
+  (let [name "the runtime's routines of the other instruction set" title "copy 1024" mode {:exe true}
+        c (or (first (filter #(= title (:title %)) cs)) (throw (ex-info (str "no case " title) {}))) j (:j (meta (first (:points c))))
+        one (fn [isa] (binding [*isa* isa] (:bad (judge-case c mode as #(vec (take 1 %))))))
+        other (setup root (first (remove #{(:name *isa*)} (sort (keys isas))))) there (one other) here (one *isa*) mixed (one (assoc *isa* :routines (:routines other)))]
+    (cond (or there here) [false name (str title ": the template itself is not judged right: " (or there here))]
+          (nil? mixed) [false name (str title ": not refused")]
+          :else [true name (str title ": " mixed) c j])))
+
 (defn- holds "What a sample must hold that a judged form shows: the templates it executed, its kind with its operator, its kind in its mode." [{:keys [case mode seen]}]
   (into seen [[:operator (:kd case) (first (str/split (str (:title case)) #"[ ,]"))] [:mode (:kd case) mode]]))
 (defn- cover
@@ -822,7 +837,7 @@
       (let [rs (judge (if limit (limit cs) cs) as all threads (when sample (sample-work cs mine))) templates (templates-of (slurp (str root "/" (:source *isa*))))]
         {:results rs :bad (filterv #(or (:bad %) (:unread %) (:refused %)) rs) :listed listed :templates templates :seen (reduce into #{} (map :seen rs))
          :now (merge (not-judged rs) (gone templates (reduce into #{} (map :seen rs))) (kinds-without whole))
-         :controls (mapv #(control cs as listed %) (:controls *isa*))}))))
+         :controls (conj (mapv #(control cs as listed %) (:controls *isa*)) (both-sets cs as root))}))))
 
 (defn- report!
   "The check of ISA said, and whether it passed: every result a judged equal, or not judged and listed so, and nothing listed that is judged; the
