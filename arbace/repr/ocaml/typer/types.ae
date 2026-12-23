@@ -593,6 +593,12 @@
   such a type never met itself again. A backtracked attempt restores it"
   (atom {}))
 
+(def ^:private fresh-memo
+  "In a fresh scope, the expansions made since the outermost unification under way began, by [path args]: a class type's own name below
+  itself is that type again within one unification, which had no end otherwise (OCaml's abbreviations memorized in the nodes the
+  expansion copies); nil outside of one"
+  (atom nil))
+
 (defn- expand-head-with
   "Ctype.try_expand_head, its step an abbreviation's expansion by (expand decl args level), nil when it cannot be expanded: the type
   with its head abbreviations expanded; Ctype's memorized abbreviations (a path applied to the same argument nodes expands to one
@@ -608,7 +614,10 @@
                   ;; would carry another context's bindings (a GADT branch's local equations)
                   e (if (or (:local-abstract decl) (pos? @fresh-depth) (not (every? #(= :Tvar ((desc (repr %)) 0)) (:params decl))))
                       (if (or (:local-abstract decl) (pos? @fresh-depth))
-                        (fresh)
+                        (let [k [(d 1) (mapv repr (d 2))] [e0 d0] (when-not (:local-abstract decl) (get @fresh-memo k))]
+                          (if (and e0 (identical? d0 decl) (not (seen (repr e0))) (not (identical? (repr e0) t)))
+                            e0
+                            (let [e (fresh)] (when (and e @fresh-memo) (swap! fresh-memo assoc k [e decl])) e)))
                         (let [k [(d 1) (mapv repr (d 2))] [e0 d0] (get @self-memo k)]
                           (if (and e0 (identical? d0 decl) (not (seen (repr e0))) (not (identical? (repr e0) t)))
                             e0
@@ -852,7 +861,13 @@
 
 (def ^:private unifying "The pairs of one abbreviation or datatype's types whose arguments are being unified" (atom nil))
 
+(declare unify*)
 (defn unify [t1 t2]
+  (if (and (pos? @fresh-depth) (nil? @fresh-memo))
+    (do (reset! fresh-memo {}) (try (unify* t1 t2) (finally (reset! fresh-memo nil))))
+    (unify* t1 t2)))
+
+(defn- unify* [t1 t2]
   (let [t1 (repr t1) t2 (repr t2)]
     (when-not (identical? t1 t2)
       (let [d1 (desc t1) d2 (desc t2)]
