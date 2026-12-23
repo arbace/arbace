@@ -29499,7 +29499,7 @@ A method whose lowering meets what it has none for is refused by name: its regio
 refused FAMILY: WHY"), and the count line (`core.jvm-eval counts (lowered/refused): FAMILY L/R, ...`) counts it under its family. The
 families refused: `condy BOOTSTRAP` (a dynamic constant of a bootstrap of the world's none of ConstantBootstraps' nullConstant,
 primitiveClass, enumConstant, getStaticFinal and invoke; `invoke` and one of the program's own are resolved at run time since A10b,
-§49.8), `ldc-method-type`, `ldc-handle`, `jvm.call-site BOOTSTRAP` (a bootstrap of the world's
+§49.8), `jvm.call-site BOOTSTRAP` (a bootstrap of the world's
 none of B6's; one of the program's own is linked at run time since A10b, §49.8),
 `kept` (a method §43 kept as repr/jvm's forms), `native`, `uninit` (an object of the world used before its `<init>`), `indy` (a call
 site's shape B6 does not take: a lambda's implementation of another kind, a record's getter not a field's, another typeSwitch label).
@@ -29601,7 +29601,8 @@ box.ae's comment; `int-labels`: typeSwitch's int labels, sw.ae's comment; `pkg-p
 lam.ae's comment; `method-handles`: MethodHandle's invoke and invokeExact, mh.ae's comment; `inner-classes`: InnerClasses carried, inner.ae's
 comment; `review`: the review's own programs as rows, its survivors' and M7's and M8's, rev.ae's comment; `reflection`: the
 attributes reflection reads, refl.ae's comment; A10b's (§49.8): `own-bootstraps`, call sites of the program's own bootstraps, bs.ae's
-comment; `dynamic-constants`, dynamic constants of the program's own bootstraps and of ConstantBootstraps.invoke, cd.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
+comment; `dynamic-constants`, dynamic constants of the program's own bootstraps and of ConstantBootstraps.invoke, cd.ae's comment;
+`method-constants`, ldc of method types and method handles, lc.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
 confirmed by the JDK on the main host (java 26, `-Xverify:all`) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
@@ -29642,6 +29643,8 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-indy-target` | a call site's target read at its linkage only (§49.8) | own-bootstraps | `,firstfirst,` |
 | `jvm-condy-once` | a dynamic constant resolved at every load (§49.8) | dynamic-constants | `hello/java.lang.String2,` |
 | `jvm-condy-widen` | a dynamic constant's value not converted to its primitive type (§49.8) | dynamic-constants | `,java.lang.ClassCastException,` |
+| `jvm-ldc-once` | a method handle resolved at every load (§49.8) | method-constants | `,false,` |
+| `jvm-ldc-kind` | a getter's handle (kind 1) found as a setter's (§49.8) | method-constants | `,(Lc,int)void\|()int\|` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -29805,6 +29808,10 @@ key is the constant pool entry's data (§43's ord tells duplicates apart).
   `findSetter`, 4 `findStaticSetter`, 5 and 9 `findVirtual`, 6 `findStatic`, 7 `findSpecial` (the class the special caller), 8
   `findConstructor`; a lookup's exception becomes the JVM's linkage error as mapLookupExceptionToError makes it (IllegalAccessError,
   NoSuchMethodError, NoSuchFieldError, else IncompatibleClassChangeError), a missing class NoClassDefFoundError.
+- **ldc of a MethodType or a MethodHandle** (JVMS 4.4.8, 4.4.9, 5.4.3.5; the families `ldc-method-type` and `ldc-handle`, no
+  longer refused): resolved at the first load by `jvm-const`, a method type from its descriptor by the class's loader, a method
+  handle as above, each the same object at every later load of its entry (two instructions of one entry one handle) and its
+  resolution's LinkageError thrown again.
 - **A dynamic constant** (JVMS 4.4.13, 5.4.3.6) of ConstantBootstraps.invoke or of the program's own bootstrap (A10's four other
   ConstantBootstraps stay lowered as they were, §49.2; a bootstrap of the world's other than these refused by name, `condy
   BOOTSTRAP`): its bootstrap's handle, its static arguments in order (a dynamic constant among them resolved through its own entry,
@@ -29826,8 +29833,12 @@ bootstrap; the Lookup's class the caller's, also for a bootstrap of another clas
 executed twice and called once. Its result is the JVMS's and java 26's (main's run, 2026-12-23, `-Xverify:all`: the line, character
 for character). The program `dynamic-constants` (cd.ae: Cd, version 55; Cr, version 49): one constant loaded twice and resolved once;
 a bootstrap's Integer as a long and a double constant; ConstantBootstraps.invoke of a method of the class's with the first constant
-as its argument (resolved once for both); a String for an Integer constant (BootstrapMethodError); the bootstrap's calls. b2j's
-indy-own, indy-fail, indy-unknown, condy-invoke and condy-unknown pass.
+as its argument (resolved once for both); a String for an Integer constant (BootstrapMethodError); the bootstrap's calls: java 26's
+line, character for character (main's run, 2026-12-23, `-Xverify:all`; the widened `7|7.0` confirmed). The program
+`method-constants` (lc.ae: Lc, version 52; Lc2; Lr, version 49): two method types; a handle of each of the nine kinds by its type;
+the setters' and getters' calls; the static, special, constructor, virtual and interface handles invoked exactly; two instructions
+of one entry the same handle; the resolution's errors (NoSuchMethodError twice, IllegalAccessError for another class's private
+method, NoClassDefFoundError). b2j's indy-own, indy-fail, indy-unknown, condy-invoke and condy-unknown pass.
 
 Decisions (built as recommended, not ruled):
 

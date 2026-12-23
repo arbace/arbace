@@ -339,8 +339,7 @@
         (refuse fam "a dynamic constant of the bootstrap " b)))))
 
 (defn- const!
-  "core.const of the unit (§43: :ty and :value or :bits, :string, :class, :null): its value; :dynamic, :method-type and :handle
-  refused."
+  "core.const of the unit (§43: :ty and :value or :bits, :string, :class, :null, :dynamic, :method-type, :handle): its value."
   [a]
   (cond
     (:null a) (null)
@@ -355,8 +354,9 @@
     (= "f64" (:ty a)) (let [d (Double/longBitsToDouble (.longValue (BigInteger. (str (:bits a)) 16)))]
                         (emit 'core.const [] :attrs {:datum (cond (Double/isNaN d) "##NaN" (Double/isInfinite d) (if (pos? d) "##Inf" "##-Inf") :else (str (if (ctl? "jvm-negzero") (+ 0.0 d) d)))}))
     (:dynamic a) (condy! (:dynamic a))
-    (:method-type a) (refuse :ldc-method-type "ldc of a MethodType")
-    (:handle a) (refuse :ldc-handle "ldc of a MethodHandle")
+    ;; a method type and a method handle resolved at the first load (JVMS 5.4.3.5; CRS23-A10b-B1)
+    (:method-type a) (linked-const! [:mtype (:method-type a)] "Ljava/lang/invoke/MethodType;" "ldc-method-type")
+    (:handle a) (linked-const! (:handle a) "Ljava/lang/invoke/MethodHandle;" "ldc-handle")
     :else (refuse :const "a constant " (pr-str a))))
 
 (declare call-site!)
@@ -772,6 +772,8 @@
   ^java.lang.invoke.MethodHandle [^Class caller [_ kind [_ owner nm desc]]]
   (let [l (jdk.internal.jrt.Invokers/lookup caller)
         ld (.getClassLoader caller)
+        ;; the control jvm-ldc-kind: a getter's kind (1) found as a setter's (3)
+        kind (if (and (ctl? "jvm-ldc-kind") (= 1 (long kind))) 3 kind)
         oc (rt-class ld (if (str/starts-with? owner "[") owner (str "L" owner ";")))]
     (try
       (case (long kind)
@@ -872,8 +874,10 @@
                    :mtype (rt-mtype (.getClassLoader caller) (second c))
                    :mh (rt-handle caller c)
                    :dynamic (rt-dynamic caller bsms c)))]
-    ;; the control jvm-condy-once: a dynamic constant resolved at every load
-    (if (and (= :dynamic (first c)) (ctl? "jvm-condy-once")) (f) (once caller (pr-str c) f))))
+    ;; the controls jvm-condy-once and jvm-ldc-once: a dynamic constant, a method handle resolved at every load
+    (if (or (and (= :dynamic (first c)) (ctl? "jvm-condy-once")) (and (= :mh (first c)) (ctl? "jvm-ldc-once")))
+      (f)
+      (once caller (pr-str c) f))))
 
 (defn jvm-const
   "The lowered ldc of a loadable constant: data the edn {:c CONSTANT :bsms {N [HANDLE ARGS]}} (read at the first resolution)."
@@ -1641,7 +1645,8 @@
    "review" {:fixture "rev.ae" :entry ["Rv" "run" [] []]}
    "reflection" {:fixture "refl.ae" :entry ["Rw" "run" [] []]}
    "own-bootstraps" {:fixture "bs.ae" :entry ["Br" "run" [] []]}
-   "dynamic-constants" {:fixture "cd.ae" :entry ["Cr" "run" [] []]}})
+   "dynamic-constants" {:fixture "cd.ae" :entry ["Cr" "run" [] []]}
+   "method-constants" {:fixture "lc.ae" :entry ["Lr" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2018,7 +2023,10 @@
    "jvm-indy-target" ["own-bootstraps" ",firstfirst,"]
    ;; a dynamic constant resolved at every load; its value not converted to the constant's primitive type
    "jvm-condy-once" ["dynamic-constants" "hello/java.lang.String2,"]
-   "jvm-condy-widen" ["dynamic-constants" ",java.lang.ClassCastException,"]})
+   "jvm-condy-widen" ["dynamic-constants" ",java.lang.ClassCastException,"]
+   ;; a method handle resolved at every load; a getter found as a setter
+   "jvm-ldc-once" ["method-constants" ",false,"]
+   "jvm-ldc-kind" ["method-constants" ",(Lc,int)void|()int|"]})
 
 (defn judge
   "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and
