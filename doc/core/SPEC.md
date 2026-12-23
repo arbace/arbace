@@ -28511,6 +28511,16 @@ where the text holds a lone surrogate, which UTF-8 writes as `?`.
   (cgo's, c2r's, native's lists), and where one is swallowed all the same the store's report stops the run. All of this is under
   ARBACE_UNIT_STORE_CHECK=1 alone: without it a whole entry with a wrong value, one forged or made by a stage's fault, is served as it is, by
   design. The digest guards against a torn file, not against a wrong making.
+- **The bound** (CR6-S4; cgo-speed-1223). A store's directory holds at most ARBACE_UNIT_STORE_MAX_GIB GiB (default 2; in no key). When a
+  stage opens it, at most once an hour (DIR/.trimmed's time, set before the trim, so that a store opened meanwhile leaves it alone),
+  `trim!` removes its files, every stage's, the least recently used first, until they hold three quarters of the bound: an entry's
+  time is when it was written or last taken (a hit sets it, as the oldest of a key's answers is the one replaced), the code's lines'
+  when a store of that code was last opened. A file being written (`new-*.tmp`) is left alone for an hour. A reader whose entry is
+  removed under it finds none: a miss, the unit made again; a name's or a code's lines removed lose only what ARBACE_UNIT_STORE_WHY
+  says. What it removed is said once on stderr. The judge's row `store: the bound` (test/core/unit_stores.ae): eight entries of 200 KB, one
+  taken again, under a bound four entries short: the six oldest removed, the one taken and the newest kept, each removed one made again and the others kept,
+  the values the same; its mutant (`*mutant*` :trim-newest, the most recently used first) removes the newest; open trims a fresh
+  directory over its bound and not again within the hour.
 
 ### 39.2 The code and the switches
 
@@ -28690,8 +28700,9 @@ rough; reading the program, starting the process and opening the store are not i
   price is a second making, only of the units made.
 - **CR6-S3, the code in the key.** (a) the stage's namespaces; (b) every namespace loaded. Built (b), with the start's stamp: a change
   anywhere in the tools empties the store, never the other way round.
-- **CR6-S4, where it lives and how large.** Off by default, a directory named by the caller, no bound. Recommended when a default is ruled:
-  `.tmp/core-kernel/unit-store`, trimmed as c2j's units are (the layout, two levels, fits that trim; not run on it here).
+- **CR6-S4, where it lives and how large.** Off by default, a directory named by the caller. Recommended when a default is ruled:
+  `.tmp/core-kernel/unit-store`, which has its row in the caches' table (test/gate/caches.edn, `:keep`: the store bounds itself). The
+  bound (cgo-speed-1223, leftovers' row 43) is the store's own, the same wherever it lives: §39.1's last bullet.
 - **CR6-S5, the environment.** The tools' prefixes but a named few, against a list of the variables a stage reads. Built the first; a variable of
   another prefix that a stage came to read would not be seen.
 - **CR6-S6, c2r's store.** It is right, and at the samples' sizes it saves nothing (§39.9). Built and kept, off. Measured since over units of a kernel's
