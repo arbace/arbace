@@ -22557,7 +22557,7 @@ expression neither panics nor writes, but for the trace of a call; what panics o
 recovered and printed; no variable is read beside a call that writes it (the specification orders calls, receives and logical
 operators, not the reads); floats become integers within the integer's range alone; a product of floats is converted before it is
 added (no fused operation); a slice's capacity after growth is clipped before it shows; a map is printed by fmt (its keys sorted) or
-counted; goroutines meet through channels. Each program leaves out about a third of the kinds of statement (swarm). `@FEATURES@`
+counted; goroutines meet through channels. Each program leaves out about a third of the kinds of statement (swarm). 
 
 **The judge** (diff.py; RULES' four of 2026-12-23). A program's kind on a road is `equal`, `refused` (a class the product names
 itself), `differs`, or a fault: a crash, a program missing, a tool's own failure, a class that says something threw. Only equal and
@@ -22566,13 +22566,35 @@ is judged and the run goes on past it. The judge's two mutants (`GODIFF_MUTANT`)
 status 2; `refuse`, every program of goi's road refused. `@JUDGE@`
 
 **The committed programs** (`bin/core-kernel go-run-sample`, no Python): `test/core/kernel/go_diff_sample`, the faults below each
-reduced to a function, and `go_diff_random`, @RANDOM@. Each is run by goi and by the evaluator, whose outputs must be equal, and goi's
+reduced to a function, and `go_diff_random`, 33 programs, the fewest lines that hold every one of the generator's 213 features (a greedy cover). Each is run by goi and by the evaluator, whose outputs must be equal, and goi's
 must be Go's own, recorded beside the program (`.out`). `bin/core-kernel go-diff sample` writes both again (the Go file from its
 seeds, the forms, the answers). Controls over go_diff_sample's unit: test/core/kernel/go-diff-controls.txt.
 
 **The faults found**, each decided by the specification and gc's runtime, all Arbace's:
 
-@FAULTS@
+| fault (a random program's, reduced) | whose | cure |
+| --- | --- | --- |
+| `select { case a[i] = <-c: }`, `case m[k] = <-c:` refused | goi's checker, the lowering | the comm `(aset a i (<! c))` checked as the assignment it is; lowered as a target region of the clause (`:targets [[CLAUSE VALUE] ...]`, after the clauses' own), so that the place's operands are evaluated when the clause is chosen |
+| `case c <- 1:` in a program with other `1`s refused (`typed`) | the lowering | each clause's operands lowered under their own communication, which tells the literal from the program's others |
+| `a && (false)`: forms the reader refuses | repr/go | no `:go/paren` metadata on a literal |
+| `const k = 'a' << 66` not read (beyond int64) | repr/go | `(rune N)` of the exact value |
+| `f(nil...)`, `append(s, nil...)`: a nil dereference, or reflect's panic | goi's builder | the spread nil a value of the slice's type |
+| a three-clause loop's captured variables shared by its iterations | the evaluator | the loop's variables marked per iteration, as goi's checker marks its own |
+| `x++` on a type parameter's value refused (`op`) | the evaluator | goi's `inc!` and `dec!` taken as increments |
+| `x.(I)` of a nil interface names the static interface | goi's builder | gc's message for an interface target names none ("interface is nil, not I") |
+| a loop body's panic recovered by the ranged function goes unnoticed; a yield called after it runs the body again | goi's runtime | gc's state of the loop (ready, panicking, done, exhausted) and its four messages |
+| the call of a nil function, or of a nil interface's method, panics before its arguments run | goi's runtime | the arguments first, then the panic |
+
+The first four classes are held by go_diff_sample or by repr/go's unit tests (test/repr/go/convert), the builder's and the
+evaluator's by go_diff_sample; the two of goi's runtime (go/arbace/goi, compiled into the executable) by goi's interpreter tests
+test/goi/run/go/t/rangefunc.ae and nilcall.ae, true from the next build on. Until stage 0 is built from them, a wide run steps round
+both (`GODIFF_AVOID=iter-recover,nil-call`), as the committed programs do. Also: the lowering's lookup of a literal many forms share
+was superquadratic in a file's literals; indexed (the same units, byte for byte; a file of 25 programs in 45-75 s, before 180 s).
+
+**Left as they are.** goi reaches at most 16 interpreted types' methods of one signature from compiled code (go/arbace/gotable.edn,
+`:stubs`: `Len() int`, `Less(i, j int) bool`, `Swap(i, j int)`): a program of more types that `sort.Sort` takes panics with goi's own
+message. The generator uses four sorted types a file. A value method called through a nil pointer (`p.V(f())`): gc runs f and then
+panics, goi panics first; the specification orders the dereference and the call neither way. The generator avoids it.
 
 @WIDE@
 

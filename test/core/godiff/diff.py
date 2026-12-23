@@ -18,6 +18,7 @@ ROOT, WORK, EXE, GO = (os.environ[k] for k in ("ROOT", "WORK", "EXE", "GO"))
 GEN = ROOT + "/test/core/godiff/gen.py"
 ENV = dict(os.environ, CGO_ENABLED="0", GOTOOLCHAIN="local", GOFLAGS="-mod=mod", GOPROXY="off", GOENV="off")
 AVOID = os.environ.get("GODIFF_AVOID", "")
+FOCUS = os.environ.get("GODIFF_FOCUS", "")
 MUTANT = os.environ.get("GODIFF_MUTANT", "")  # crash, refuse: the judge's own controls (a run with one must fail)
 T0 = time.time()
 
@@ -249,7 +250,7 @@ def fresh(d):
 
 
 def gen(d, i, lo, hi, drop=()):
-    subprocess.run([sys.executable, "-I", GEN, "--out", "%s/src/%s.go" % (d, i), "--drop", ",".join(map(str, drop)), "--features", d + "/features.tsv", "--avoid", AVOID, "%d-%d" % (lo, hi)], check=True)
+    subprocess.run([sys.executable, "-I", GEN, "--out", "%s/src/%s.go" % (d, i), "--drop", ",".join(map(str, drop)), "--features", d + "/features.tsv", "--avoid", AVOID, "--focus", FOCUS, "%d-%d" % (lo, hi)], check=True)
 
 
 def run(a):

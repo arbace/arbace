@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Random Go programs of one right answer for the core's roads for Go (doc/core/SPEC.md, "Random Go programs over the roads").
 
-Usage: python3 -I gen.py --out FILE [--drop N[,N...]] [--features FILE] [--avoid NAME,...] LO-HI[,LO-HI...]
+Usage: python3 -I gen.py --out FILE [--drop N[,N...]] [--features FILE] [--avoid NAME,...] [--focus KIND,...] LO-HI[,LO-HI...]
 
 One Go file (package main) holding a program a seed, its names under the prefix pSEED_, and a main that runs them in turn (past seed N alone, given N); a
 program prints lines "SEED.POINT VALUE...", so the first line that differs is near its cause. The same seed and generator give
@@ -265,6 +265,8 @@ class G:
         self.w = {s: self.r.choice([0, 1, 1, 2, 3]) for s in STMTS}
         for s in ("decl", "assign", "if"):
             self.w[s] = max(self.w[s], 1)
+        for s in FOCUS:
+            self.w[s] = 8
 
     # -------------------------------------------------------------------------------------------------- small helpers
     def f(self, name):
@@ -2071,6 +2073,7 @@ class G:
         return "\n\n".join(self.top)
 
 
+FOCUS = []  # the kinds of statement a run wants most (--focus: names of STMTS)
 AVOID = set()  # known faults a run steps round (--avoid): iter-recover, an iterator that recovers its loop body's panic; nil-call, a nil function's
 # call with an argument that writes (both cured in goi's runtime: the next build's)
 DECL = re.compile(r"^([a-zA-Z_]\w*(?:, \w+)*) := ")
@@ -2099,6 +2102,8 @@ def main():
             drop = {int(y) for y in a.pop(0).split(",") if y}
         elif x == "--avoid":
             AVOID.update(a.pop(0).split(","))
+        elif x == "--focus":
+            FOCUS.extend(y for y in a.pop(0).split(",") if y)
         elif x == "--features":
             feats = a.pop(0)
         else:
