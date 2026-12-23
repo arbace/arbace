@@ -798,7 +798,8 @@
   ;; crops-silent-1223 (main's silent-limits report, ten 8; main's ruling on the review's S1): si's printer reads none of Chez's
   ;; printer limits, so a print they would change is refused by name, an &assertion whose who is the limit: a list, vector or
   ;; bytevector longer than print-length; one nested deeper than print-level (the outermost at depth 1; an empty vector or
-  ;; bytevector there is printed, as Chez prints it); a vector under print-vector-length; under print-radix an exact number
+  ;; bytevector there is printed, as Chez prints it); a vector or bytevector under print-vector-length (these three write's
+  ;; alone: display prints in full, as Chez's); under print-radix an exact number
   ;; written (displayed: one whose digits differ), a bytevector's bytes the same, and any inexact number. A box's content and a
   ;; sublist shared by two places are checked where each stands. Every other print runs as before, and the parameters take
   ;; Chez's values (print-vector-length any, kept as a boolean). crops-silent-1223 (its review's T1, T2): the check is the
@@ -815,7 +816,10 @@
   (define print-vector-length (make-parameter #f (lambda (x) (limit-set! (and x #t)))))
   (define (print-refuse who v) (assertion-violation who "si's printer does not carry this limit" v))
   (define (check-print x display?)
-    (let ([len (print-length)] [lev (print-level)] [radix (print-radix)] [vlen (print-vector-length)])
+    ;; main's reading against the pinned Chez (F1): print-length, print-level and print-vector-length are write's alone (Chez's
+    ;; display prints in full under them); print-radix reaches display too, where a number's digits differ
+    (let ([len (and (not display?) (print-length))] [lev (and (not display?) (print-level))] [radix (print-radix)]
+          [vlen (and (not display?) (print-vector-length))])
       (unless (and (not len) (not lev) (eqv? radix 10) (not vlen))   ; a limit set once and no longer: no walk
        (let ([seen (make-eq-hashtable)])
         (define (radix-differs? n) (or (not display?) (not (string=? (number->string n radix) (number->string n 10)))))
@@ -847,6 +851,7 @@
               [(bytevector? x)
                (let ([n (bytevector-length x)])
                  (when (and deep? (> n 0)) (print-refuse 'print-level lev))
+                 (when vlen (print-refuse 'print-vector-length vlen))   ; F2: Chez writes #2vu8(1) for (bytevector 1 1)
                  (when (and len (> n len)) (print-refuse 'print-length len))
                  (when (and (not (eqv? radix 10)) (exists radix-differs? (bytevector->u8-list x))) (print-refuse 'print-radix radix)))]
               [(box? x) (when (first-time? x) (walk (unbox x) (+ depth 1)))]

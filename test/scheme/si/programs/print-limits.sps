@@ -30,4 +30,15 @@
 (try "length 2, a bytevector" (lambda () (parameterize ([print-length 2]) (format "~s" (bytevector 1 2 3)))))       ; Chez: not probed here
 (try "radix 16, a flonum" (lambda () (parameterize ([print-radix 16]) (format "~s" 1.5))))                          ; Chez: not probed here
 (try "length 1, a box" (lambda () (parameterize ([print-length 1]) (format "~s" (box (list 1 2))))))                ; Chez: #&(1 ...)
+;; crops-silent-1223, main's reading of 547e966749 against the pinned Chez (F1, F2): print-length, print-level and
+;; print-vector-length are write's alone, display (~a, printf's and fprintf's ~a) prints in full under them; a bytevector under
+;; print-vector-length is refused as a vector is, Chez writing #2vu8(1) for (bytevector 1 1)
+(try "length 3, displayed" (lambda () (parameterize ([print-length 3]) (format "~a" '(a b c d e)))))                 ; Chez: (a b c d e)
+(try "level 2, displayed" (lambda () (parameterize ([print-level 2]) (let-values ([(p get) (open-string-output-port)]) (display '(a (b (c))) p) (get)))))  ; Chez: (a (b (c)))
+(try "vector length, printf ~a" (lambda () (parameterize ([print-vector-length #t]) (with-output-to-string (lambda () (printf "~a" '#(1 2 3 3 3)))))))  ; Chez: #(1 2 3 3 3)
+(try "length 1, fprintf ~a" (lambda () (parameterize ([print-length 1]) (let-values ([(p get) (open-string-output-port)]) (fprintf p "~a" '(1 2)) (get)))))  ; Chez: (1 2)
+(try "length 1, displayed, written inside" (lambda () (parameterize ([print-length 1]) (format "~a ~s" '(1 2) '(3 4)))))  ; Chez: (1 2) (3 ...)
+(try "vector length, a bytevector" (lambda () (parameterize ([print-vector-length #t]) (format "~s" (bytevector 1 1)))))  ; Chez: #2vu8(1)
+(try "vector length, an empty bytevector" (lambda () (parameterize ([print-vector-length #t]) (format "~s" (bytevector)))))  ; Chez: not #vu8() (main's reading)
+(try "vector length, a bytevector in a list" (lambda () (parameterize ([print-vector-length #t]) (format "~s" (list (bytevector 1 1))))))  ; Chez: (#2vu8(1))
 (try "no limits" (lambda () (parameterize ([print-length #f] [print-level #f] [print-vector-length #f]) (format "~s" '(1 #(2 2))))))

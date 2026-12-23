@@ -404,7 +404,9 @@ si's printer (go/arbace/scm's `WriteValue`) reads none of Chez's printer limits.
 `print-vector-length` take Chez's values (a radix 2 to 36; `#f` or a count; any value, kept as a boolean), and a print they would
 change is refused by name, an `&assertion` whose who is the limit and whose message is "si's printer does not carry this limit":
 a list, vector or bytevector longer than `print-length`; one nested deeper than `print-level` (the outermost at depth 1; an empty
-vector or bytevector there is printed, as Chez prints it); any vector under `print-vector-length`; under `print-radix`, an exact
+vector or bytevector there is printed, as Chez prints it); any vector or bytevector under `print-vector-length` (Chez writes
+`#2vu8(1)` for `(bytevector 1 1)`). These three are `write`'s alone: `display` (and `~a`) prints in full under them, as Chez's
+does (main's reading against the pinned Chez, F1, F2). Under `print-radix`, an exact
 number written (displayed: one whose digits differ), a bytevector with such a byte, and any inexact number. A box's content is
 checked one level down, and a sublist shared by two places is checked at each (crops-silent-1223 and its review's T3 and T4).
 The check is the runtime's: (rnrs)'s `write`, `display` and `put-datum`, and so `format`, `printf`,

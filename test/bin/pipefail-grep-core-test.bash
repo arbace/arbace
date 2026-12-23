@@ -28,15 +28,14 @@ span() {
   [ -n "$s" ] || { echo "pipefail-grep-core-test: $1: no span from '$2'" >&2; exit 2; }
   printf '%s\n' "$s"
 }
-goi_log() { # FILE FIRST: FIRST, then 5000 goi lines of package variables' initializers
-  { echo "$2"; for ((i = 0; i < 5000; i++)); do echo "goi main.init.$i var-init main.v$i"; done
+goi_log() { # FILE FIRST: FIRST, then 5000 goi lines of regions no tree took
+  { echo "$2"; for ((i = 0; i < 5000; i++)); do echo "goi main.init.$i var-init -"; done
     echo "core main.main 1"; } > "$1"
 }
 
 # 1. go-run's go --run: a function on goi first of 5000 goi lines makes the program refused, not core
-eval "go_class() { local d=\$1 cs=0 cls det
-$(span bin/lib/core/go-run '^    if \[ ! -s "\$d/core.out.log" \]' 'else cls=core; fi$')
-echo \"\$cls\"; }"
+eval "$(span bin/lib/core/go-run '^go_log_class\(\) \{' '^}')"
+go_class() { local cls det; IFS=$'\t' read -r cls det <<< "$(go_log_class "$1/core.out.log")"; echo "$cls"; }
 mkdir -p "$T/g1" "$T/g2"; echo out > "$T/g1/core.out"; echo out > "$T/g2/core.out"
 goi_log "$T/g1/core.out.log" "goi main.f main.f(x) goi-only"
 goi_log "$T/g2/core.out.log" "goi main.init var-init main.w"
@@ -46,10 +45,11 @@ c=$(go_class "$T/g2"); [ "$c" = core ] && ok "go-run: only initializers on goi, 
 # 2. go-run's go_sample_run: the same log fails the sample
 eval "$(span bin/lib/core/go-run '^go_sample_run\(\) \{' '^}')"
 go_one() { echo "0 0.01"; } # the runs' files fabricated beside
+go_channels() { echo same; }
 exe=none
 for s in s1 s2; do mkdir -p "$T/gs/$s"; echo out > "$T/gs/$s/core.out"; echo out > "$T/gs/$s/goi.out"; done
 goi_log "$T/gs/s1/core.out.log" "goi main.f main.f(x) goi-only"
-goi_log "$T/gs/s2/core.out.log" "goi main.init var-init main.w"
+goi_log "$T/gs/s2/core.out.log" "goi main.init var-init -"
 o=$(go_sample_run "$T/gs" s1 f ns u); st=$?
 [ $st = 1 ] && [[ $o == *"not wholly on the evaluator"* ]] && ok "go-run sample: a goi function first of 5000 goi lines fails" || no "go-run sample: a goi function first of 5000 goi lines passed ($st: $o)"
 o=$(go_sample_run "$T/gs" s2 f ns u); st=$?
