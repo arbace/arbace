@@ -31711,6 +31711,12 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   lowering each at load 9 to 13 on 8 cores, 12-23): the text 37,847,913 to 32,353,015 bytes (-14.5%), 434,716 to 380,668 lines
   (-12.4%), the lowering 301 to 321 s (+6%, one run under load, not settled), its peak 4.03 to 3.86 GB; `example` and `example-named` on the
   evaluator print the same 253 bytes, status 0 and the same files either way.
+- **What the lowering reads again** (mach-read-1223; no text changes): a function's body depends on the other entries only by the places it asks about,
+  so it is kept with those questions and their answers and read again only when an answer is another (`functions`; control `:bodies-unasked`). The
+  cases of a switch are found first, from the functions that symbols name: every address a table holds was an entry in the first round, and each
+  of an interpreter's cases was read with the whole loop they share. The two walks above go again only over what a change reaches (`must-walk`).
+  Measured on a static -O2 Lua 5.4.4 for amd64 (65,104 instructions, `functions` alone, load 30 to 50 on 8 cores): places read 1,102,954 to 87,400, 290 s to
+  121 s, what is left the first reading of each instruction; the same 959 functions, 223 of them taken.
 - **The text's size** (mach-speed-1223, measured, not cut): at the tip, 1.0 to 1.5 KB of text a machine instruction (12 to 18 lines, 10
   to 13 operations; the six of mach-speed's table, 553 to 3,960 instructions); an operation's line is some 100 bytes, of which the
   indentation is 15 to 19%, `:type` 21 to 24% and `:id` 10%, some half of the text (the printer's form, not the lowering's operations),

@@ -1186,6 +1186,20 @@
   (let [[st passed] (reduce (fn [[st ps] s] (let [[st p] (checks-step st s)] [st (conj ps p)])) [{:facts facts :done #{} :lets {}} []] ss)]
     [passed (if (and ('#{call host} (first (:end x))) (not= *mutant* :checks-through-calls)) #{} (:facts st))]))
 
+(defn- must-walk
+  "What holds before each instruction of B, a function's in order, on every path to it: {ADDRESS FACTS}, the largest solution, whatever the order.
+  PREDS {ADDRESS [ADDRESS ...]}, the paths in; (START A) the facts at A when the paths in do not say them, else :all, which is every fact; (STEP
+  FACTS A) those after A. An instruction is walked again only when one before it lets others through; a place no path reaches has none."
+  [b preds start step]
+  (let [after (reduce (fn [m [g as]] (reduce #(update %1 %2 (fnil conj []) g) m as)) {} (select-keys preds b))
+        meet (fn [outs] (let [known (remove #{:all} outs)] (if (seq known) (reduce set/intersection known) :all)))]
+    (loop [in {} out {} todo (into (sorted-set) b)]
+      (if-let [a (first todo)]
+        (let [s (start a) i (if (= s :all) (meet (map #(get out % :all) (preds a))) s)
+              same (and (contains? out a) (= i (get in a))) o (cond same (get out a) (= i :all) :all :else (step i a))]
+          (recur (assoc in a i) (assoc out a o) (if (or same (= o (get out a))) (disj todo a) (into (disj todo a) (get after a)))))
+        (into {} (for [[a f] in] [a (if (= f :all) #{} f)]))))))
+
 (defn- passed-checks
   "The checks known passed before each instruction of ENTRY's function, {ADDRESS FACTS}: a must walk, from nothing at the entry, at each place a
   jump through a register may land on (whose paths in the walk cannot all see) and at one no instruction of the function goes to."
@@ -1195,17 +1209,8 @@
         landings (into #{entry} (when-not (= *mutant* :checks-landing)
                                   (for [a b :let [x (insn a) [w g] (:end x)] :when (and (= 'goto w) (not (integer? g))) l (:local x)] l)))
         ;; the paths in as goes-on says them: a place of its own function (one it goes on to as another function is no path in)
-        preds (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (for [[g f] (goes-on fs entry (insn a)) :when (nil? f)] g))) {} b)
-        after (reduce (fn [m [g as]] (reduce #(update %1 %2 (fnil conj []) g) m as)) {} (select-keys preds b))
-        out-of (fn [in a] (let [f (get in a)] (if (= f :all) :all (second (checks-walk f (insn a) (:ss (flows a)))))))
-        meet (fn [outs] (let [known (remove #{:all} outs)] (if (seq known) (reduce set/intersection known) :all)))]
-    ;; an instruction is walked again only when one before it lets other checks through; the largest solution, whatever the order
-    (loop [in {} out {} todo (into (sorted-set) b)]
-      (if-let [a (first todo)]
-        (let [i (if (or (landings a) (empty? (preds a))) #{} (meet (map #(get out % :all) (preds a))))
-              same (and (contains? out a) (= i (get in a))) o (if same (get out a) (out-of {a i} a))]
-          (recur (assoc in a i) (assoc out a o) (if (or same (= o (get out a))) (disj todo a) (into (disj todo a) (get after a)))))
-        (into {} (for [[a f] in] [a (if (= f :all) #{} f)]))))))
+        preds (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (for [[g f] (goes-on fs entry (insn a)) :when (nil? f)] g))) {} b)]
+    (must-walk b preds (fn [a] (if (or (landings a) (empty? (preds a))) #{} :all)) (fn [f a] (second (checks-walk f (insn a) (:ss (flows a))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the cells the state already holds (mach-speed-1223): a give before a call, a host call, a return or a tail call of a cell that every path
@@ -1237,12 +1242,8 @@
         start (fn [a] (cond (landings a) #{}
                             (= a entry) (if (empty? (preds a)) (set/intersection cells (set (:in (sums entry)))) #{})
                             (empty? (preds a)) #{}
-                            :else :all))
-        meet (fn [outs] (let [known (remove #{:all} outs)] (if (seq known) (reduce set/intersection known) :all)))]
-    (loop [in (into {} (for [a b] [a (start a)]))]
-      (let [outs (into {} (for [a b :let [h (get in a)]] [a (if (= h :all) :all (held-step fs sums flows entry cells mine h a (insn a)))]))
-            in' (into {} (for [a b :let [s (start a)]] [a (if (= s :all) (meet (map outs (preds a))) s)]))]
-        (if (= in in') (into {} (for [[a h] in] [a (if (= h :all) #{} h)])) (recur in'))))))
+                            :else :all))]
+    (must-walk b preds start (fn [h a] (held-step fs sums flows entry cells mine h a (insn a))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a function's command
