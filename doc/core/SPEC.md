@@ -1647,12 +1647,14 @@ The linked runs of all three are the main host's.
 ### 13.5 The fragment unit and the link (Q2)
 
 A **fragment unit** is the flat dialect at one translation unit: the C builder's fragment (`arbace.c.build/unit-fragment`:
-`{:fns :sts :objs :fcands}`, and `:cdtors` when the unit has constructors or destructors, symbols by name, internal keys
+`{:fns :sts :objs :fcands}`, `:weak-fns` when the unit takes a weak function's address, and `:cdtors` when it has constructors or
+destructors, symbols by name, internal keys
 `[:self NAME]`) as operations. As built (`arbace.kernel.llvm`,
 `fragment-raise`, `fragment-lower`, `fragment-judge`):
 - `unit.fn-key` `{:key :name}` a function key of `:fns`, `unit.static-key` `{:spec}` a static of `:sts`, `unit.cdtor` `{:spec}` an entry
-  of `:cdtors` (`[KEY NAME {:ctor PRIORITY :dtor PRIORITY}]`, queue 870), in their order;
-- `unit.object` an object candidate (its attributes the builder's `:size :align :ro :k :init :def`, and its item's `:ev`),
+  of `:cdtors` (`[KEY NAME {:ctor PRIORITY :dtor PRIORITY}]`, queue 870), `unit.weak-fn` `{:fn L}` one of `:weak-fns`, in their order;
+- `unit.object` an object candidate (its attributes the builder's `:size :align :ro :k :init :def`, each of
+  `:weak :obj :tls :common :open :cx` that holds, what its declarations say to the linker, and its item's `:ev`),
   `unit.function` a function candidate (`:k :weak :ev`); each holds in its one region's one block the candidate's node
   command (`core.code`, `unit.init`) raised by CR2 (§10), the fragment's holes `?fN` and `?sN` kept as symbols, its location
   line 1. An object of no initializer has no region (its `:item` absent).
@@ -2066,7 +2068,7 @@ their class (1). So no C-pack fragment moves, and §13.8's and §13.9's runs and
 Three defects found by 820 and its review, each with a fixture that fails on the base (390f780ff) and passes here, and a mutant
 of the fix that the fixture's judge catches.
 
-**44. The bar keys both sides by the builder's C name.** The direct emitter keys an external global by its asm name (`ti.A`, the
+**44. The bar keys both sides by one name.** (As 833 built it; since c-static-init-1223 below.) The direct emitter keys an external global by its asm name (`ti.A`, the
 name the link resolves), and C's builder keys it by the C name the lowering gives it (`g$ti$_A`, its asm label kept). The bar
 then saw `object "ti.A": only the direct emission's` beside `object "g$ti$_A": only the composed path's`, and a relocation to
 it differed in name only. `emit-module` gives its fragment the metadata `:c-keys`, each module name the emitter keys by its asm
@@ -2079,6 +2081,10 @@ so its link, are unchanged. 820's fixtures name their type infos `@ti.A` ... `@t
   (`bin/core-kernel llvm-direct`).
 - **The control** (llvm-sample's `dotted-c-keys`): the fragment's `:c-keys` dropped, the bar refuses
   (`object "ti.A": only the direct emission's`, ...).
+- **Since 2026-12-23** (c-static-init-1223) there is no `:c-keys`: C's builder keys a name by its asm label too (680b1a8fba, doc/c/SPEC.md
+  §7.9, "The label is the symbol"), so both sides have the symbol, and the map made them differ (llvm-sample red). The control is
+  `dotted-label`: `ext.B`'s label made `ext.C` in the composed path's C, the bar refuses (`object "ext.B": only the direct
+  emission's`).
 
 **46. An invoke that cannot unwind takes its normal edge on the composed path.** arbace/cpp/lower.ae's `call-stmts` returned
 an intrinsic's statements, and nothing for an empty asm, before an `invoke`'s edges, so `invoke void @llvm.donothing() to label
@@ -2110,8 +2116,8 @@ module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds 
     remove`, as llvm-direct-differs.edn's rows are named when fixed upstream (after-tag 78, retired here).
 - **The fixture:** test/core/kernel/llvm-undef.ll, main calling `not_defined_anywhere`, `__atomic_is_lock_free` and `puts` on a
   path its run never takes, and an extern_weak function behind a test of its address. The base passes it (its runs fault at the
-  weak call). Here `bin/core-kernel llvm-sample` requires the refusal naming exactly `not_defined_anywhere weak_absent`, its two
-  `:refused` rows: a native or a musl function named too fails the row.
+  weak call). Here `bin/core-kernel llvm-sample` requires the refusal naming exactly its `:refused` rows' functions, two as 833 built
+  it, `not_defined_anywhere` alone since 833-5 (b) below: a native or a musl function named too fails the row.
 - **The corpora:** of llvmi's 562 modules, the 536 the emitter takes, the 524 that do not unwind name three such functions, in
   four modules. `__atomic_is_lock_free` (c-O0 and c-O2's run.builtin-lockfree) is ci's native, so it resolves. `link_error`
   (tx-O0.ieee.fp-cmp-7, gcc's torture idiom at -O0) is refused, recorded `:refused`, as lli refuses it (its recorded run: "JIT
@@ -2140,7 +2146,13 @@ module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds 
   the call. C's link gives it a callable id, so on both paths the test passes and the call faults (`undefined function`).
   (a) Refused with the other names, `direct/unresolved`, recorded like them. (b) Linked as null in the direct link, as LLVM
   does, and run (after-tag 75): the program then passes. **Recommended and built: (a)** until (b) is built; (b) is the faithful
-  one.
+  one. **(b) since 2026-12-23** (c-static-init-1223, built as recommended, not ruled by the user), as C's link since c-left-3-1223
+  (doc/c/SPEC.md §14): the emitter notes in the fragment's `:weak-fns` each extern_weak function whose address it takes, C's builder's
+  own mark, and `link-text` makes the address 0 when no definition of the link nor ci's natives have the name; the unresolved rule does
+  not ask for one. An unguarded call by the name ends the run by it (`undefined function NAME`), one through a pointer by the address
+  (`call of a non-function at 0x0`). An undefined extern_weak object was at address 0 before, as any undefined object of a link.
+  Fixtures of `llvm-direct`: llvm-weak.ll (its lines on the three sides), llvm-weak-call.ll and llvm-weak-ptr.ll (each run must end
+  so). The native backend (`arbace.kernel.llvm.native`) still refuses such a program by the function's name.
 
 **For the main host:**
 - `bin/core-kernel llvm` over all corpora;
@@ -2261,7 +2273,8 @@ the same table, so the two paths agree.
 
 **The controls** (each failing at the base, e7ee0d0b3):
 - llvm-undef.ll on the composed path. At the base, C's link takes it, and its run faults at the weak call. Now it is refused by
-  name, `(not_defined_anywhere weak_absent)`, the direct emission's two names: llvm-sample's row `llvm-undef.ll C's link`.
+  name, `(not_defined_anywhere weak_absent)`, the direct emission's two names (`weak_absent` null on both since 833-5 (b)): llvm-sample's row
+  `llvm-undef.ll C's link`.
 - test/core/kernel/llvm-uncalled.ll (new): main calls `__muldc3` only with more than 100 arguments. Its row is class
   `:compiler-rt-uncalled`. Both links take it under its id, and C's link refuses it with no id: llvm-sample's row `llvm-uncalled.ll
   both links`. llvm-direct runs it on ci, on the evaluator and by the composed path, printing its header's line.
@@ -2341,7 +2354,7 @@ the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
 - **837-4. A function declared by Arbace's own headers and defined nowhere** (nbody-4.c's SSE intrinsics). (a) Refused, as the
   header says, class `:intrinsics-declared`. (b) Exempted until ci has SIMD. **Recommended and built: (a).**
 - **837-5. An unresolved extern_weak function on C's link.** It is refused like the others, as 833-5 (a) on the direct path.
-  Linking it as null on both paths is after-tag 75's.
+  Linking it as null on both paths is after-tag 75's: done, C's link by c-left-3-1223, the direct one by 833-5 (b).
 - **837-6. A call gcc -O0 does not emit** (837's review, M2; corrected by queue 869). (a) Count what gcc -O0 keeps of each unit;
   dead code inside a kept function still counts (stated under "Where they differ"). (b) Count every reference and record the
   static case as a class. **Recommended and built: (a)**, confirmed by the user 2026-12-20 as 837 then built it, with a wrong
@@ -30349,6 +30362,102 @@ Decisions, not ruled (built as recommended):
   its inputs the drivers and the sources) rather than in a new step. *Recommended.*
 - **CL4 a result**: a verdict line where the verb prints one by the control's name (java-klass, java-emit, bound-sample), a
   run where it does not (managed-sample's messages name the fault in words).
+
+### 37.7 A run that names items (judges-named-1223)
+
+The rule, built as recommended, not ruled by the user: a run that names items fails for every name it did not judge, by that
+name, whatever the reason (no row, no choice, no pair, a typo, a filter, a step, a sample). A named run that judged nothing fails. A name containing "+" is a pair
+and is treated the same. A list of roads or families that names none is a usage error (status 2) before any work.
+
+The sweep at 901c0d2442 found judges that took the names they found and dropped the rest unsaid, each passing on the others;
+the branch's review (at 5146583e1f) found more, and rows that held nothing. The cures, built as recommended, not ruled by the
+user. This section claims what a row shows: each cure names its row, a row of test/gate/core-cures-test.bash's N (on stubs and
+made-up checkouts, seconds) or a control of the judge's own.
+
+**The helper.** bin/lib/core/named.bash's `named_unjudged WHO NAMED JUDGED [WHY]`: a line `   FAIL WHO NAME: WHY` for each
+name of NAMED that JUDGED lacks, whole names compared (never a pattern, never a prefix), each once, in NAMED's order; status 1
+then, and when NAMED names nothing. A driver calls it after its own filtering and after any step or sample, against what it
+judged, so that a step, a sample or a filter cannot drop a name unsaid. Rows: N7 (a name not judged, whole names, an empty
+judged list, a named list of none).
+
+**The one reader of a list** (the second review's F11). `named_list FILE` reads a list file: each line's first word, `#` to the
+line's end and blank lines dropped. named_unjudged counts by it, and each driver's filter reads its list by it or by `named_rows
+NAMED FILE` (FILE's rows whose first field is a name of NAMED, whole names), so the filter and the count never disagree on what
+a name is. Before, five filters (haskell's, scheme's, llvm-rust's, llvm-direct's, llvm-native's census) compared the whole line,
+and `ID  # a note` was a name to the helper and a line of no module to the filter: the run failed, by the name, for a module it
+had. run_llvm, llvm-cpp, wasm_scripts, the round trip's count and llvm-native's run read their lists the same way now. Rows: N7
+(named_rows), and a line with a note after `#` judged and passing in N3 (wasm_scripts, the round trip), N8 (llvm-direct,
+llvm-native's census, llvm-rust) and N9 (haskell, scheme).
+
+- **arm64's meaning** (arbace.kernel.asm.arm64-judge, §47): a named run fails each record or pair it judged nothing of, with its
+  reason: no row, no choice (the record's own reason, the pinned ones too), no exclusive pair of that name, no block of it
+  drawn (`FAIL named, not judged: NAME: WHY`). A run that fails says so first on its last line (`core.asm arm64 meaning:
+  FAIL: ...`). A run whose names have no choice writes no executable and runs none. -main is `meaning`, the run and its
+  report, returning whether it failed. Controls: `named` and `named-judged` (named-unjudged's answers), `named-main` (the
+  run -main makes, of `LDXRX+nosuchkind+STXRX`, must fail by that name on its last line: the names dropped from its verdict
+  fail it).
+- **C's plan** (bin/core-kernel's c_list, which flat, flat-compile, flat-aot, cstruct, native, cgo, c2r and the corpus driver
+  share): an id the --only list gives that is no program of the plan fails by name, one gcc did not build said so, and an
+  empty plan judges nothing and fails (c_only_whole). The corpora's lists stay whole (`REPR_C_ONLY=`, review 188's L2). Rows:
+  N1. The corpus driver (cgo's, c2r's) holds `--only` after its `--sample`: a named program the sample leaves out fails by
+  name. Row: N9.
+- **llvm --only** (run_llvm): a name of no module of the corpora fails by name before anything is lowered. Row: N2.
+- **The LLVM scripts' --only**: llvm-direct's, llvm-native's census, llvm-cpp's (a program clang gave no IR fails by name) and
+  llvm-rust's (a program rustc did not build fails by name), each before its judge. Rows: N8. llvm-native's run already failed a
+  name of no module (`FAIL ID: no such module`); no row of N holds that one.
+- **Wasm**: wasm_scripts refuses a line through `..`, an absolute one and a script the testsuite lacks, each by name, and fails
+  a named script its step or start leaves out. Rows: N3. The round trip (`bin/core-kernel wasm`) lists its --only through it
+  and fails a named script its judge's step leaves out (arbace.kernel.wasm judge keeps every Nth). Rows: N3. wasm-flat's judge
+  fails a script that does not read by its name, never as a refusal judged by its own values; its control: wasm-flat
+  --controls' `named`. wasm --run and wasm-flat list through wasm_scripts; no row of N runs them.
+- **managed-wasm**: its own lines (test/..., .tmp/...) are each a script of the checkout, none through `..`, else they fail by
+  name before anything is planned (the planner made a missing one "the script does not read" on both sides, and they agreed);
+  its testsuite lines go through wasm_scripts. Rows: N10.
+- **managed-js essential --only ID,...**: whole IDs of its list, never a regex (`own:a` matched `own:ab`); one the list lacks
+  fails by name before the plan, and `own` takes no --only (status 2). Rows: N10. Its options are read in any order, each
+  once with its value, and an argument it does not take is a usage error (status 2) before any work (the second review's F10:
+  only the first was read, and `--list L --only ID` planned all of L and never named ID). Rows: N10. The plan's runs are held to the names
+  as well (named_unjudged after the plan); no row of N plants a plan that lacks one.
+- **haskell, haskell --run, scheme, go --run** (bin/lib/core's haskell, haskell-run, scheme, go-run): a name of none fails by
+  name before the judge (the plan, the lowering), and so does one the step leaves out (haskell's, haskell --run's, scheme's)
+  and one not judged: scheme's of no dump, its no-dump row printed; go --run's of no forms, its skipped row printed (the same
+  check fails one of an action not run or of a command, no row of its own). go --run --only of no name, or of blanks alone,
+  is a usage error (status 2), and so is go's round trip's (bin/lib/core/go; the third reading's F14: it ran the whole
+  corpus, and with the record, a run that named nothing passed as a whole run held to it). Rows: N9. go --run's names, and those of go's round trip (bin/lib/core/go), are split on blanks and never
+  expanded as a pattern (the second review's F12: an unquoted `$only` made `f*` the files it matched where the run stood). Rows:
+  N9.
+- **asm-flat**: a mach-flat table whose `:sample` names a program `:programs` lacks is refused before anything is built.
+  Controls in `check`: `unsampled-problem` (the function, a program taken out and a name of none planted) and `sample-refused`
+  (check itself, on the table written again with its :sample a name of none, must throw a table's refusal by that name).
+- **asm-flat-real --only**: a name of no case of CASES fails by name. Row: N4.
+- **bound-diff**: `--seeds` naming no seed (`2-1`), `--families` naming none or a family that does not exist, `--roads` naming
+  none or a road that does not exist, are refused by name (status 2) before anything is made, and so are seeds of no form of
+  `A-B`, `A` or `A,B,...` (the second review's F13: `--seeds 3-` ended in seq's error under `set -e`, status 1). Rows: N5. Its verdict,
+  `bd_verdict`, fails a run that judged no program, by its words. Rows: N5, the function run on the counts; the run reaches it
+  only through a batch, and no batch is empty, since seeds and families of none are refused.
+- **flat-diff** (§54): a family whose generator wrote no list of seeds fails by the family's name, a family of no program judged
+  (`--count 0`) fails, and `--roads` naming none or a road of none, and `--family` naming none, are usage errors (status 2)
+  before any work. Rows: N6.
+- **mlir-flat run LIST**: a line whose file is missing fails by name before anything is built, and a list of none fails. Rows:
+  N11.
+- **passes-diff** (§34.14) was read, not changed: each text of LIST and each route has its row or a fault by name, and a run of
+  no text fails. No row of N holds it.
+
+Open, main's (on this helper): python-run's --only (bin/lib/core/python-run, about line 253) and ocaml-run's
+(bin/lib/core/ocaml-run, about line 72), the Python and OCaml crops' work. amd64's meaning (arbace.kernel.asm.amd64-judge, its
+lines 482 and 817) goes with main's own cure of that file, mach-read-1223 (653c344093).
+
+Every row of N that plants a fault fails at 6475429402 (before this branch) and passes at the branch's tip; the rows that pass
+at both are its positive controls (a run of names it has reaches its judge; a fault fails the verdict). The rows added after
+the review fail at 354097d1bc too, but for those controls and the rows of a cure the branch already had there (the round
+trip's --only of a script of none, mlir-flat run's two), which replace a row that read the source or add one where a run was
+the only probe. The judges' controls `named-main` and `sample-refused` fail under a mutant each (the names dropped from -main's
+verdict; check's throw removed), and N5's verdict of no program under the review's (the guard's failure made a pass). The rows
+added after the second review (F10 to F13) fail at 89fcfba32c (the branch with main merged, its drivers e76bcbbb44's), 16 of
+17; the one that passes there is named_rows' list of no name, which keeps no row (a guard: the helper did not exist). The
+third reading's rows (F14: go's round trip --only of no name and of a blank, go --run --only of an empty name) fail at
+f3111176a2; its two rows of a noted line, llvm-cpp's and llvm-native's run, pass there (llvm-cpp always took a line's first
+word), and llvm-native's fails at e76bcbbb44, where its note was read as an expectation.
 
 ## 38. Provenance across the stages (core-prov-1222)
 
