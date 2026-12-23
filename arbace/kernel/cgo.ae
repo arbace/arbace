@@ -1999,11 +1999,15 @@
 (defn- fn-addr
   "A function's address: ci's code address of its id. A nested function's (CR4b-Q35 (a)): the variable of its parent's
   activation that holds its closure's address (closure-room, closure-set), so each activation's is its own and two takings in one
-  are equal, as gcc's trampolines."
+  are equal, as gcc's trampolines. One the unit makes weak and the link found nowhere (:weak-null) is 0, as in ci's program (test/c/run/weak-undefined.c;
+  fault weak-null: its id's)."
   [p]
-  (if-let [nf (:nested p)]
-    (let [a (or (:addr nf) (machine! "the address of a nested function of none"))]
+  (cond
+    (:nested p)
+    (let [a (or (:addr (:nested p)) (machine! "the address of a nested function of none"))]
       {:e a :g 'int64 :s [] :reads #{a}})
+    (and (contains? (:weak-null *ctx*) (:fn p)) (not (fault? "weak-null"))) (lit-val 0 'int64)
+    :else
     (let [id (long (or (get (:fn-ids *ctx*) (:fn p)) (machine! "a function of no id")))]
       (lit-val (+ 4194304 (* 16 id)) 'int64))))
 
@@ -4351,6 +4355,35 @@
                 :when (and r (<= (count withi) 1))]
             [nm r]))))
 
+(defn- asm-label-of "The symbol an entry's asm label names, when it is not the entry's own name; else nil." [e]
+  (let [m (cs/undatum (:m e)) l (when-not (:register m) (:c/asm-label m))
+        l (when l (or (second (re-find #"\"([^\"]*)\"" (str l))) (str l)))]
+    (when (and l (not= l (:name e))) l)))
+
+(defn- asm-labels "A checked unit's asm labels that are not the C name: {:own {C-NAME SYMBOL} :taken {SYMBOL C-NAME}}." [u]
+  (let [ls (for [r (.values ^java.util.Map (:results u)) e [r (when (map? r) (:entry r))]
+                 :when (and (map? e) (#{:fn :obj} (:kind e)) (:name e))
+                 :let [l (asm-label-of e)] :when l]
+             [(:name e) l])]
+    {:own (into {} ls) :taken (into {} (map (fn [[n l]] [l n]) ls))}))
+
+(defn- label-reason
+  "Why a definition stays ci's for an asm label (c-left-3-1223), or nil: it, or a function or an object it names, has a symbol that is
+  not its C name, or a C name another's label takes (asm-labels), and the program's functions and statics are found here by the C
+  name: a call would reach another's. Fault asm-label: the C names' (test/c/run/asm-label.c)."
+  [d]
+  (let [{:keys [own taken]} (:asm-labels *ctx*)
+        why (fn [e] (when (and e (#{:fn :obj} (:kind e)))
+                      (or (when-let [l (get own (:name e))] (str (:name e) " of the asm label " l))
+                          (when-let [n (get taken (:name e))] (str (:name e) ", the symbol of " n "'s asm label")))))]
+    (when (and (seq own) (not (fault? "asm-label")))
+      (or (why {:kind :fn :name (:name d)})
+          (some (fn [[_ o]]
+                  (let [a (attrs o)]
+                    (or (when (map? (:c.res a)) (or (why (:entry (:c.res a))) (why (:c.res a))))
+                        (some #(when (map? %) (why (:entry %))) (vals (:c.sub a))))))
+                (k/all-ops [(:op d)]))))))
+
 (defn- raise-fn
   "plain-fn guarded (queue 822's review, main's word): {:machine REASON} for a function the plain tier leaves, the raiser's own
   failure included: any other exception raising it, or a form repr/go's printer refuses (its adapter and its go/func printed
@@ -4358,7 +4391,8 @@
   function's reason, \"the raiser failed: ...\", and the rest of the program is raised. Fault (cgo-controls' guard, in
   test/core/kernel/cgo-return-struct.c): raise-throw, zero-return's struct zero spelled (zero S) again (the crash L1 found)."
   [d needs-t?]
-  (try (let [x (plain-fn (:op d))]
+  (try (let [_ (when-let [w (label-reason d)] (machine! w))
+             x (plain-fn (:op d))]
          (try (cf2g/go-text ['(ns go.guard (:require [arbace.go :as go])) '(go/package guard :path "guard" :files ["g.go"])
                               '(in-ns (quote go.guard)) '(go/file "g.go")
                               (adapter x (or (get (:fn-ids *ctx*) (:name d)) 0) needs-t? (get (:gname *ctx*) (:name d)))
@@ -4417,8 +4451,14 @@
              :frame-sizes (into {} (for [[nm id] fn-ids :when (contains? frames id)] [nm (get frames id)])) :statics statics :strings strings
              :static-map (into {} (map-indexed (fn [l i] [l (when i (long i))]) smap0))
              :file-types (into {} (for [e (vals (checker-entries u)) :when (and (:file-scope e) (:name e))] [(:name e) (:t e)]))
+             :weak-null (set (for [l (:weak-fns frag)
+                                   :let [[_ nm] (nth (:fns frag) l) id (nth fmap0 l)]
+                                   :when (and id (not (contains? compiled (long id))) (not (contains? build/ci-natives nm)))]
+                               nm))
              :compiled compiled :tls tls :gname gname :ftypes ftypes
-             :fn-frames fn-frames :cdtor-tops (cdtor-tops u) :centries (checker-entries u) :aggs (atom {}) :init init-hooks :asm-volatile (facts/asm-volatile-ops unit)
+             :fn-frames fn-frames :cdtor-tops (cdtor-tops u) :centries (checker-entries u)
+             :asm-labels (asm-labels u)
+             :aggs (atom {}) :init init-hooks :asm-volatile (facts/asm-volatile-ops unit)
              :label-codes (into {} (for [c cmds :when (and (= 'code (first c)) (number? (second c)) (> (count c) 8))]
                                      [(long (second c)) (lab-codes (nth c 8))]))
              :snames (agg-names recs (concat (vals gname) (map go-name own))) :wide (atom {:consts {}})}
