@@ -542,8 +542,8 @@ def shrink(a):
 
 
 # the committed programs (test/core/kernel/go_diff_random): the fewest lines among seeds 1-1500 that hold every feature of the
-# generator (a greedy cover of the programs of 250 lines at most), and 56
-SAMPLE = "22,28,56,63,84,100,108,120,128,262,311,330,351,555,590,642,647,725,784,897,960,961,994,1004,1010,1042,1060,1103,1259,1299"
+# generator (a greedy cover of the programs of 330 lines at most)
+SAMPLE = "26,28,104,120,169,170,316,347,356,369,378,404,421,517,521,658,874,900,918,979,999,1011,1019,1070,1081,1167,1214,1216,1256,1321,1396,1443,1466"
 
 
 def sample(a):
@@ -555,7 +555,7 @@ def sample(a):
         os.makedirs(d + "/" + x)
     ids = ["go_diff_sample", "go_diff_random"]
     os.makedirs(kd + "/go_diff_random", exist_ok=True)
-    subprocess.run([sys.executable, "-I", GEN, "--avoid", "iter-recover", "--out", kd + "/go_diff_random/go_diff_random.go", SAMPLE], check=True)
+    subprocess.run([sys.executable, "-I", GEN, "--avoid", "iter-recover,nil-call", "--out", kd + "/go_diff_random/go_diff_random.go", SAMPLE], check=True)
     for i in ids:
         shutil.copy("%s/%s/%s.go" % (kd, i, i), d + "/src")
         e = reference(d, i)

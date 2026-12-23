@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ var _ = errors.New
 var _ = math.Pi
 var _ runtime.Error
 var _ = strings.Repeat
+var _ = sort.Ints
 var _ sync.Mutex
 
 type integer interface {
@@ -111,1079 +113,800 @@ func seq2[T any](xs ...T) func(func(int, T) bool) {
 
 func ptrto[T any](x T) *T { return &x }
 
-// program 22
-type p22_T1 struct {
-	F0 int8
-	F1 int
-	F2 int
+type byString []struct {
+	k string
+	i int
 }
 
-type p22_T2 struct {
-	F0 uint32
-	F1 p22_T1
-	F2 int16
+func (s byString) Len() int { return len(s) }
+func (s byString) Less(i, j int) bool { return s[i].k < s[j].k || s[i].k == s[j].k && s[i].i < s[j].i }
+func (s byString) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
+
+type byInt []struct {
+	k int
+	i int
 }
 
-type p22_T3 struct {
-	F0 [2]int
-	F1 p22_T1
-	F2 p22_T2
+func (s byInt) Len() int { return len(s) }
+func (s byInt) Less(i, j int) bool { return s[i].k < s[j].k || s[i].k == s[j].k && s[i].i < s[j].i }
+func (s byInt) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
+
+type byUint8 []struct {
+	k uint8
+	i int
 }
 
-func p22_f4(a5 string, a6 float32, a7 int) uint16 {
-a6 = float32(id[uintptr](uintptr(0b1)))
-return (id[uint16](uint16(65534)) & uint16(0b10) ^ id[uint16](uint16(1)) * uint16(0))
+func (s byUint8) Len() int { return len(s) }
+func (s byUint8) Less(i, j int) bool { return s[i].k < s[j].k || s[i].k == s[j].k && s[i].i < s[j].i }
+func (s byUint8) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
+
+type byFloat32 []struct {
+	k float32
+	i int
 }
 
-func p22_f8() p22_T3 {
-return (p22_T3{F1: (p22_T1{F2: int(9223372036854775807), F0: int8(-128)}), F2: (p22_T2{uint32(0x0), (p22_T1{F2: int(-9223372036854775808)}), int16(0b10)})})
+func (s byFloat32) Len() int { return len(s) }
+func (s byFloat32) Less(i, j int) bool { return s[i].k < s[j].k || s[i].k == s[j].k && s[i].i < s[j].i }
+func (s byFloat32) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
+
+// program 26
+type p26_T1 struct {
+	F0 [2]int16
+	F1 [1]int16
+	F2 [2]int64
+	F3 string
 }
 
-func p22_f9() uint {
-L11:
-for v10 := range 0 {
+func p26_f2() int {
+v3 := ([1]int{-func() int { if false { return int(0) }; return int(-9223372036854775808) }()})
+_ = v3
+_ = v3
+v3 = ([1]int{})
+switch {
+case !(false == false):
+case func() bool { if (([3]bool{false, false, false})) != (([3]bool{true})) { return (true || false) }; return true }():
+v3 = v3
+default:
+if (((p26_T1{([2]int16{int16(32766)}), ([1]int16{}), ([2]int64{}), "0"})) != ((p26_T1{([2]int16{1: int16(-32768)}), ([1]int16{}), ([2]int64{int64(1)}), "\"\x00"}))) {
+break
+}
+v4 := (p26_T1{([2]int16{int16(1)}), ([1]int16{}), ([2]int64{}), "\xff\xc3"})
+_ = v4
+_ = v4
+}
+v5 := ([4]bool{})
+_ = v5
+_ = v5
+return v3[0]
+}
+
+func p26_f6() float64 {
+var fs7 []func() int
+for i8 := 0; i8 < 4; i8++ {
+fs7 = append(fs7, func() int { i8 += 1; return i8 })
+if i8 == 1 { i8++; continue }
+}
+for n, f := range fs7 {
+out("26.1", n, f(), f())
+}
+s9 := []int16{int16(-32768), int16(id[uint32](uint32(1))), id[int16](int16(3)) * int16(-32768), id[int16](int16(2)) | int16(0)}
+_ = s9
+s10 := s9[3:4]
+_ = s10
+out("26.2", s10, len(s10), cap(s10))
+s9[0] = int16(1<<(id[uint](uint(10061007726514774426))&7))
+out("26.3", [1]int16(s9[:1]), *(*[1]int16)(s9))
+out("26.4", s9, s10, len(s10), cap(s10))
+s11 := append([]int16(nil), s10...)
+_ = s11
+_ = s11
+v12 := ([][1]string{([1]string{"\xc3"})})
+_ = v12
+_ = v12
+return float64(1e-3)
+}
+
+func p26_main() {
+c13, c14 := make(chan int, 1), make(chan string, 1)
+_, _ = c13, c14
+var n15 chan int
+_ = n15
+select {
+case n15 <- 1:
+case x := <-c13:
+out("26.5", x)
+default:
+out("26.6", "none")
+}
+v16 := (p26_T1{F3: string(rune(id[int32](int32(3)) | int32(2147483646)))})
+_ = v16
+_ = v16
+out("26.7", v16)
+for v17, v18 := range string([]byte(any(string(v16.F3)).(string))) {
+out("26.8", v17, v18)
+var v20 string
+_ = v20
+}
+out("26.9", v16)
+}
+
+// program 28
+type p28_T1 struct {
+	F0 [2]bool
+	F1 [4]string
+}
+
+type p28_T2 struct {
+	F0 int
+	F1 int8
+	F2 bool
+}
+
+type p28_T3 struct {
+	F0 uint16
+	F1 p28_T1
+	F2 int32
+	F3 [2]int
+}
+
+func p28_f4(a5 [2]bool, a6 p28_T2, a7 [2]int32) uint {
+for v8 := range 3 {
+_ = v8
+var v10 p28_T2 = (p28_T2{a6.F0 ^ int(id[uint](uint(18446744073709551615))), a6.F1 << (v8 & 7), ((p28_T1{a5, ([4]string{"世xyz", "\xff", "0\U0001F600\"\x00"})})) == ((p28_T1{F1: ([4]string{"", "", "\x00\u00e9bc\u00e9", "世\txyz "}), F0: a5}))})
 _ = v10
-v10 = v10
-v10 <<= max(id[uint8](uint8(1)) << (id[int32](int32(0x7ffffffe)) & 63), uint8(1<<(id[uint](uint(18446744073709551614))&7)))
-if false {
-if uint(id[uint](uint(24))) >= id[uint](uint(18446744073709551614)) - uint(0) {
-var v10 bool = !func() bool { if (any(p22_T2((p22_T2{uint32(0o1), (p22_T1{F2: v10, F1: v10}), int16(32766)})))) == (any(int(v10))) { return true && false }; return false }()
-_ = v10
-v10 = (func() [3]string { if v10 { return ([3]string{2: "\t"}) }; return ([3]string{"", "世\U0001F600\U0001F600é", "\x00"}) }()) != (([3]string{string(func(s13 string, n uint) string { return s13[n%uint(len(s13)+1):] }("xyz\x00\U0001F600", id[uint](uint(2)))), func() string { if v10 { return "" }; return "a" }(), func() string { if v10 { return "\xed\xa0\x800é" }; return "\xe4\xb8" }()}))
-if (v10 || (v10 || v10)) {
-break L11
 }
-} else if (((p22_T3{F2: (p22_T2{F0: uint32(3)}), F0: ([2]int{})})) == ((p22_T3{F0: ([2]int{v10, v10}), F1: (p22_T1{F0: int8(-98)})}))) {
-v10--
-var v14 p22_T2
-_ = v14
-} else {
-if ((any(string(" "))) == (any(nil))) {
-break L11
-}
-}
-} else if (id[string]("") > "bcé\xc3" && [...]bool{true, true}[uint(v10)%2]) {
-g15 := 0
-_ = g15
-L16:
-g15++
-{
-v10 = -(func() int { if true { return v10 }; return v10 }() << (any(uint(uint(18446744073709551614))).(uint) & 71))
-}
-if g15 < 1 {
-goto L16
-}
-v10 := (p22_T1{F1: id[int](int(0)) % (v10 | 1) >> (int16(len(id[string]("\"\t"))) & 127), F0: int8(f2i(float64(id[float64](float64(16777217)) + float64(-2.25)))), F2: (func() int { if false { return v10 }; return v10 }() - (v10 + v10))})
-_ = v10
-_ = v10
-}
-}
-return max(id[uint](uint(18446744073709551614)), uint('4'), uint(id[int32](int32(2)))) & uint(id[int](int(9223372036854775807)))
+a6.F0, a6.F0 = a6.F0, a6.F0
+return max(id[uint](uint(1)), uint(0b1111111111111111111111111111111111111111111111111111111111111110), uint(2)) &^ (id[uint](uint(2)) << 0)
 }
 
-func p22_f18(a19 []uint64) bool {
-type T20 struct {
-A uint32
-B uint64
-C struct{ D, E int8 }
+func p28_f11() p28_T2 {
+s12 := []int{5, 6, 7, 8}
+_ = s12
+out("28.3", s12[tr("28.1", 1):2+1], append(s12[:1:1+1], tr("28.2", 1)))
+c13, d14 := make(chan int), make(chan int)
+_, _ = c13, d14
+go func() { for i := range 4 { c13 <- i }; close(c13) }()
+go func() { for x := range c13 { d14 <- x*x + 7 }; close(d14) }()
+for x := range d14 {
+out("28.4", x)
 }
-l21 := T20{A: id[uint32](uint32(3)) & uint32(2), B: id[uint64](uint64(0o126)) % (id[uint64](uint64(0x2)) | 1)}
-_ = l21
-l22 := l21
-_ = l22
-l22.C.D, l22.C.E = 5, l22.C.D
-out("22.1", l21 == l22, l21, l22, fmt.Sprintf("%T %+v", l21, l22))
-l21n := struct{ A uint32; B []uint64 }{id[uint32](uint32(3)) << 3, []uint64{uint64(1<<(id[uint](uint(8231467553984048940))&63))}}
-_ = l21n
-out("22.2", l21n)
-l22p := [...]*T20{&l21, {}, nil}
-_ = l22p
-l22p[0].C.E = 9
-out("22.3", l21.C, *l22p[1] == T20{}, l22p[2] == nil)
-l22m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
-_ = l22m
-out("22.4", l22m)
-s23 := string(cut(string(string(func(s25 string, n uint) string { return s25[n%uint(len(s25)+1):] }("\u00e9\"a", id[uint](uint(0b0)))) + "\"\xe4\xb8\U0001F600")))
-_ = s23
-b24 := []byte(s23)
-_ = b24
-for i := range b24 { b24[i] ^= 134 }
-out("22.5", s23, string(b24), len([]rune(string(b24))), []rune(s23), string(b24) < s23)
-for i, c := range string(b24) {
-out("22.6", i, c, string(c), string(b24)[i])
-}
-var sb26 strings.Builder
-for i := 3; i > 0; i-- { fmt.Fprintf(&sb26, "%d,", i) }
-out("22.7", sb26.String())
-return id[int](int(-9223372036854775808)) + int(25) != id[int](int(0b11111)) % 16
+return (p28_T2{int(0o777777777777777777776), int8(-128), false})
 }
 
-var p22_G27 any = any(string("xyz"))
+type p28_E21 struct{ code int }
 
-func p22_g32[S ~[]E, E, R any](s S, f func(int, E) R, keep func(R) bool) (r []R, n int) {
-	for i, e := range s {
-		if x := f(i, e); keep == nil || keep(x) {
-			r = append(r, x)
-		} else {
-			n++
+func (e *p28_E21) Error() string { return fmt.Sprint("e", e.code) }
+
+type p28_E22 struct {
+	w error
+	n string
+}
+
+func (e p28_E22) Error() string { return e.n + ": " + e.w.Error() }
+
+func (e p28_E22) Unwrap() error { return e.w }
+
+func p28_main() {
+for v15 := int(0); v15 < 5; v15++ {
+var v17 []p28_T1
+_ = v17
+}
+m18 := map[int]int{}
+_ = m18
+m18[tr("28.5", 0)] = tr("28.6", 2)
+m18[tr("28.7", 1)] += tr("28.8", 0)
+out("28.9", m18)
+v19 := ([2]bool{})
+_ = v19
+_ = v19
+s20 := []int{5, 6, 7, 8}
+_ = s20
+out("28.12", s20[tr("28.10", 0):2+1], append(s20[:1:1+1], tr("28.11", 2)))
+e23 := error(&p28_E21{2})
+_ = e23
+e24 := error(p28_E22{e23, "w"})
+_ = e24
+e25 := fmt.Errorf("f %w", e23)
+_ = e25
+var e26 *p28_E21
+var e27 p28_E22
+out("28.13", errors.Is(e25, e23), errors.Is(e23, e25), e23 == e23, errors.Is(e25, &p28_E21{1}))
+ok28 := errors.As(e25, &e26)
+_ = ok28
+ok29 := errors.As(e25, &e27)
+_ = ok29
+out("28.14", ok28, ok29, e26.code, e27.n, e25.Error(), errors.Unwrap(e24) == e23)
+try("28.15", func() { panic(e25) })
+try("28.16", func() { var e *p28_E21; var x error = e; out("28.17", x == nil, e == nil); _ = x.Error() })
+out("28.18", v19)
+var f30, g31 func(int) int
+f30 = func(n int) int { if n <= 0 { return 7 }; return g31(n-1) + n }
+g31 = func(n int) int { if n <= 0 { return 7 }; return f30(n-1) * 2 }
+m32 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
+_ = m32
+out("28.19", f30(1), m32["sum"](1, 2, int(id[int](int(0b11)))), m32["n"](), m32["n"]([]int{1, 2}...), m32["x"] == nil)
+out("28.20", v19)
+}
+
+// program 104
+type p104_T1 struct {
+	F0 int64
+	F1 [][2]bool
+	F2 bool
+}
+
+type p104_T2 struct {
+	F0 [2]string
+}
+
+func p104_f3(a4 int32, a5 p104_T2) (r6 uint64) {
+switch ((r6 & 3)) {
+case 0:
+fallthrough
+case 2, uint64(len(a5.F0[0])):
+a4 /= any(int32(a4 + a4)).(int32) | 1
+}
+var v7 float32 = float32((float32(float32(id[uint32](uint32(3))) / min(id[float32](float32(1.0000001)), float32(-1e30))) * float32(float32(id[float32](float32(0)) * float32(1.0000001)) / min(id[float32](float32(0x1.8p1)), float32(0.1)))))
+_ = v7
+a5.F0[0] = string(cut(string(func() string { if false { return string([]byte(a5.F0[uint(a4)%2])) }; return string(cut(string(a5.F0[r6%2] + ""))) }() + a5.F0[r6%2])))
+var v8 float64 = float64(min(float64(a4), float64(0.5)) * float64(float64(id[float64](float64(1e10)) - float64(16777217)) / [...]float64{float64(1e-3), float64(0x1.8p1), float64(1e-3)}[r6%3]))
+_ = v8
+return
+}
+
+func p104_f9(a10 int16, a11 uint16)  {
+v12 := (p104_T2{})
+_ = v12
+_ = v12
+out("104.1", min(float32((id[float32](float32(-7.75)) + float32(16777217))), float32(id[float32](float32(16777217)) * float32(0.5)), float32(id[float32](float32(-2.25)) / id[float32](float32(1.0000001))), float32(id[uint8](uint8(51)))), max(float32((id[float32](float32(-7.75)) + float32(16777217))), float32(id[float32](float32(16777217)) * float32(0.5)), float32(id[float32](float32(-2.25)) / id[float32](float32(1.0000001))), float32(id[uint8](uint8(51)))))
+z13 := complex(float64(7), float64(-6))
+_ = z13
+z13 = z13*z13 + 5 - 3i
+out("104.2", z13, real(z13), imag(z13), z13 == z13, -z13)
+}
+
+var p104_G14 p104_T2 = (p104_T2{F0: ([2]string{})})
+
+var p104_G15 [][3]string = ([][3]string{})
+
+var p104_G16 int = int(id[uintptr](uintptr(3)) >> 65)
+
+type p104_C18 interface {
+	~uint8
+	Next() string
+}
+
+type p104_N19 uint8
+
+func (n p104_N19) Next() string { return strconv.Itoa(int(n&15) + 1) }
+
+func p104_m20[T p104_C18](xs ...T) (s string, m T) {
+	for i, x := range xs {
+		s += x.Next()
+		if i == 0 || x > m {
+			m = x
 		}
 	}
 	return
 }
 
-func p22_main() {
-type T28 struct {
-A uint8
-B p22_T2
-C struct{ D, E int8 }
-}
-l29 := T28{A: tr("22.8", id[uint8](uint8(254))), B: (p22_T2{uint32(4294967295), (p22_T1{F2: int(0x7ffffffffffffffe), F1: int(3)}), int16(24869)})}
-_ = l29
-l30 := l29
-_ = l30
-l30.C.D, l30.C.E = 5, l30.C.D
-out("22.9", l29 == l30, l29, l30, fmt.Sprintf("%T %+v", l29, l30))
-l29n := struct{ A uint8; B []p22_T2 }{uint8(0o2), []p22_T2{(p22_T2{uint32(0o26424627460), (p22_T1{int8(0), int(68), int(-38)}), int16(0b0)})}}
-_ = l29n
-out("22.10", l29n)
-l30p := [...]*T28{&l29, {}, nil}
-_ = l30p
-l30p[0].C.E = 9
-out("22.11", l29.C, *l30p[1] == T28{}, l30p[2] == nil)
-l30m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
-_ = l30m
-out("22.12", l30m)
-out("22.13", min(string(cut(fmt.Sprint(float64(0x1.8p1)))), string(cut(string((id[string]("aébc") + "")))), string(cut(fmt.Sprint(""))), string(cut(string((id[string]("\x00\xe4\xb8") + "\xc3\x00"))))), max(string(cut(fmt.Sprint(float64(0x1.8p1)))), string(cut(string((id[string]("aébc") + "")))), string(cut(fmt.Sprint(""))), string(cut(string((id[string]("\x00\xe4\xb8") + "\xc3\x00"))))))
-z31 := complex(float64(-2), float64(0))
-_ = z31
-z31 = z31*z31 + 2 - 3i
-out("22.14", z31, real(z31), imag(z31), z31 == z31, -z31)
-try("22.17", func() {
-for i := range func(y func(int) bool) { defer func() { out("22.15", fmt.Sprint(recover())) }(); y(1); y(2) } {
-if i == 9 { panic("body") }
-out("22.16", i)
-}
-})
-r33, n34 := p22_g32([]int{int(id[int8](int8(3))), int(1<<(id[uint](uint(3))&63)), id[int](int(1)) &^ int(-60)}, func(i int, e int) float64 { return float64(float64(id[float64](float64(3)) * float64(-7.75)) + float64(id[float64](float64(1.0000001)) * float64(1))) }, nil)
-_, _ = r33, n34
-out("22.18", r33, n34, len(r33))
-out("22.19", p22_G27)
-var v35 []int64
-_ = v35
-for v36, v37 := range seq2[bool]() {
-_, _ = v36, v37
-if (((p22_T1{F1: v36})) == (any(p22_T1((p22_T1{F0: int8(127), F1: int(-5100274138513777189), F2: v36}))).(p22_T1))) {
-break
-}
-}
-for v39 := range uint8(4) {
-_ = v39
-p22_G27 = any(([3]uint8)(func() [3]uint8 { if id[int64](int64(-9223372036854775808)) > int64(-9223372036854775808) { return ([3]uint8{v39, uint8(0)}) }; return ([3]uint8{v39, v39}) }()))
-f41 := func() int {
-for v42, v43 := range string(rune(-1)) {
-out("22.20", v42, v43)
-v35 = ([]int64{id[int64](int64(-9223372036854775808)) >> (at(v35, ^id[uint](uint(12696614505831788360))) & 7), id[int64](int64(3)) % 9223372036854775807 - int64(id[int8](int8(127))), int64(len(string(cut(string(id[string]("\"  \x00") + "")))))})
-v43 = v43
-}
-return int([...]uint{uint(3), uint(2)}[v39%2])
-}
-v45 := f41()
-_ = v45
-_ = v45
-out("22.21", v45)
-v46 := p22_f18(([]uint64{}))
-_ = v46
-_ = v46
-out("22.22", v46)
-}
-out("22.23", v35, p22_G27)
-v35 = ([]int64{^id[int64](int64(0b111111111111111111111111111111111111111111111111111111111111111))})
-var v47 *int64 = ptrto(int64((id[int64](int64(-84)) | int64(-8438260092538524726)) &^ (id[int64](int64('5')) / 10)))
-_ = v47
-out("22.24", v35, p22_G27)
-out("22.25", v35, p22_G27)
+type p104_B21[T any] struct {
+	V T
+	n int
 }
 
-// program 28
-type p28_T1 struct {
-	F0 [4]uint
+func (b *p104_B21[T]) Set(v T) *p104_B21[T] {
+	b.V, b.n = v, b.n+1
+	return b
 }
 
-func p28_f2(a3 p28_T1, a4 bool) p28_T1 {
-a3.F0 = a3.F0
-v5 := uint32(id[uint32](uint32(0x1)) << 7 << (id[uint16](uint16(0o104660)) >> (id[int16](int16(-10804)) & 127) & 71) | (-id[uint32](uint32(0)) ^ (id[uint32](uint32(0o37777777776)) | uint32(3049830090))))
-_ = v5
-_ = v5
-v6 := a3
-_ = v6
-_ = v6
-v6, a3 = a3, v6
-return (p28_T1{F0: ([4]uint{a3.F0[2], a3.F0[1], a3.F0[v5%4]})})
+func (b p104_B21[T]) Zero() (z T, same bool) { return z, any(z) == any(b.V) }
+
+type p104_W22 struct {
+	p104_B21[int]
+	o *p104_B21[string]
 }
 
-func p28_f7(a8 int, a9 uint) p28_T1 {
-a8 = (int(len(string(rune(id[int32](int32(2147483646)))))) - a8)
-v10 := string("")
-_ = v10
-_ = v10
-a8 = a8
-for v11, v12 := range string(rune(id[int32](int32(2147483647)) & int32(3))) {
-_, _ = v11, v12
-for v14 := uint8(0); v14 < 3; v14++ {
-v16 := int32(int32(1<<(-a9&63)))
-_ = v16
-_ = v16
-}
-}
-return (p28_T1{([4]uint{a9, a9, a9})})
+func p104_a23[T any, R integer](init R, step func(R, T) R) func(T) R {
+	acc := init
+	return func(x T) R {
+		acc = step(acc, x)
+		return acc
+	}
 }
 
-func p28_f17(a18 string, a19 [2]int16, a20 uint32) (r21 p28_T1) {
-if ((r21) == ((p28_T1{r21.F0}))) {
-var v22 int32
-_ = v22
-for _, v24 := range a19 {
-_ = v24
-w26 := 0
-_ = w26
-for w26 < 2 {
-w26++
-a18, a18 = a18, string([]rune(id[string]("\x00 0\"")))
-r21.F0, a20 = ([4]uint{r21.F0[3], r21.F0[2] << 3}), a20 % 9
-}
-}
-}
-if v28 := uintptr(id[uintptr](uintptr(0)) * uintptr(0) << (id[int8](int8(0)) & 127)); v28 == v28 && (false) {
-v29 := func() bool { if v28 == uintptr(0) { return (any(p28_T1(r21))) != (any(string(a18))) }; return func() bool { if false { return true }; return true }() }() || ([...]bool{true, true, false}[v28%3] || id[float32](float32(1e10)) < float32(0.1))
-_ = v29
-_ = v29
-}
-r21.F0 = ([4]uint{r21.F0[a20%4]})
-return
+type p104_N31 int8
+
+type p104_S32 struct {
+	A p104_N31
+	b p104_T2
+	C []p104_N31
+	D map[string]p104_N31
+	E any
+	F *int
 }
 
-type p28_M37 int8
+type p104_I33 struct{ x int }
 
-func (m p28_M37) Val(x int8) p28_M37 { return p28_M37(+id[int8](int8(0b100011))) }
+func (i p104_I33) String() string { return fmt.Sprintf("<%d>", i.x) }
 
-func (m *p28_M37) Inc() *p28_M37 {
+type p104_I35 interface{ Area(int) int }
+
+type p104_A36 struct{ w, h int }
+
+func (a p104_A36) Area(k int) int { return a.w*a.h + k }
+
+type p104_B37 struct{ r []int }
+
+func (b *p104_B37) Area(k int) int { if b == nil { return -k }; b.r = append(b.r, k); return len(b.r) }
+
+type p104_F38 func(int) int
+
+func (f p104_F38) Area(k int) int { return f(k) * 2 }
+
+type p104_M53 uint8
+
+func (m p104_M53) Val(x uint8) p104_M53 { return p104_M53([...]uint8{max(x, uint8(0)), x + uint8(m), x >> id[uint](uint(3))}[x%3]) }
+
+func (m *p104_M53) Inc() *p104_M53 {
 	*m += 3
 	return m
 }
 
-func (m *p28_M37) Do(x int8) { v := *m; { m := v; _ = m; *(&v) = p28_M37(int8(id[uint64](uint64(2)) + uint64(18446744073709551615))) }; *m = v }
+func (m *p104_M53) Do(x uint8) { v := *m; { m := v; _ = m; *(&v) = p104_M53(uint8(id[int64](int64(9223372036854775807)) << id[uint32](uint32(0x0)))) }; *m = v }
 
-func (m p28_M37) String() string { return fmt.Sprintf("<%d>", int8(m)) }
-
-func p28_f30()  {
-for v31 := range 0 {
-_ = v31
-var v33 p28_T1
-_ = v33
-s34 := []uint{v33.F0[uint(v31)%4] | v33.F0[1], v33.F0[uint(v31)%4], uint(18446744073709551615) + v33.F0[2], v33.F0[uint(v31)%4], v33.F0[uint(v31)%4]}
-_ = s34
-s35 := s34[2:3]
-_ = s35
-out("28.1", s35, len(s35), cap(s35))
-s35 = clip(append(clip(s35), s34...))
-out("28.2", s34, s35, len(s35), cap(s35))
-s36 := append([]uint(nil), s35...)
-_ = s36
-_ = s36
-}
-m38 := p28_M37(id[int8](int8(0)) - int8(-124))
-_ = m38
-g39, h40 := m38.Val, m38.Inc
-_, _ = g39, h40
-var i41 any = m38
-m38.Inc().Inc()
-h40()
-m38.Do(tr("28.3", id[int8](int8(0x1))))
-out("28.4", m38, g39(2), i41, i41 == any(m38), i41.(p28_M37).Val(1))
-out("28.5", (*p28_M37).Inc(&m38) == &m38)
-out("28.6", m38)
-for _, f := range []func(int8) p28_M37{m38.Val, i41.(p28_M37).Val} {
-m38++
-out("28.7", f(1))
-}
+func p104_main() {
+f17 := func() float64 {
+w24 := p104_W22{o: &p104_B21[string]{}}
+_ = w24
+w24.Set(p104_G16).Set(p104_G16 << 15)
+w24.o.Set(string(func(s26 string, n uint) string { return s26[n%uint(len(s26)+1):] }(p104_G14.F0[uint(p104_G16)%2], id[uint](uint(0)))))
+out("104.3", w24.V, w24.n, w24.o.V, *w24.o, fmt.Sprintf("%T", w24.p104_B21))
+out("104.4", fmt.Sprint(p104_m20(p104_N19(uint8(2)), p104_N19(3), p104_N19(4))))
 {
-defer func(f func(int8) p28_M37) { out("28.8", f(1)) }(m38.Val)
-m38--
+z, same := w24.Zero()
+_, _ = z, same
+out("104.5", z, same)
 }
-x43 := uintptr(id[uintptr](uintptr(18446744073709551615)) % (id[uintptr](uintptr(59)) | 1))
-_ = x43
-for _, n := range []int32{0, 1, 7, 8, 31, 32, 63, 64, 65} {
-out("28.9", x43<<n, x43>>n, uintptr(1)<<n - 1, ^x43>>n)
+g25 := p104_a23(uint8(id[uintptr](uintptr(0o1332442016530400260021))), func(a uint8, b float32) uint8 { return a + uint8(len(fmt.Sprint(b))) })
+_ = g25
+out("104.6", g25(float32(id[uint8](uint8(255)))))
+out("104.7", g25(float32(1e10)))
+return max(any(float64(float64(0))).(float64), float64(3))
 }
-try("28.11", func() {
-n := int64((id[int](int(9223372036854775806))) % 9)
-_ = n
-out("28.10", int32(id[uint64](uint64(57))) >> n)
-})
+v27 := f17()
+_ = v27
+_ = v27
+out("104.8", v27)
+out("104.9", v27, p104_G16, p104_G14)
+var fs28 []func() int
+for i29, j30 := 0, 10; i29 < j30; i29, j30 = i29+2, j30-1 {
+p := &i29
+_ = p
+fs28 = append(fs28, func() int { i29 += 7; return i29 })
+fs28 = append(fs28, func() int { j30 += 7; return j30 })
+*p++
 }
-
-var p28_G44 uint64 = id[uint64](uint64(0)) / 1 ^ uint64(id[uint16](uint16(3)))
-
-var p28_G45 p28_T1 = (p28_T1{F0: ([4]uint{uint(0x3), uint(18446744073709551614)})})
-
-func p28_va48(k int, xs ...string) (int, bool, []string) {
-	if len(xs) > 0 && k > 0 {
-		xs[0] = xs[len(xs)-1]
-	}
-	return len(xs), xs == nil, xs
+for n, f := range fs28 {
+out("104.10", n, f(), f())
 }
-
-func p28_va63(k int, xs ...p28_T1) (int, bool, []p28_T1) {
-	if len(xs) > 0 && k > 0 {
-		xs[0] = xs[len(xs)-1]
-	}
-	return len(xs), xs == nil, xs
-}
-
-func p28_va71(k int, xs ...[4]bool) (int, bool, [][4]bool) {
-	if len(xs) > 0 && k > 0 {
-		xs[0] = xs[len(xs)-1]
-	}
-	return len(xs), xs == nil, xs
-}
-
-func p28_main() {
-out("28.12", min([...]float64{float64(0.5), float64(1.0000001), float64(0.5)}[p28_G44%3]), max([...]float64{float64(0.5), float64(1.0000001), float64(0.5)}[p28_G44%3]))
-z46 := complex(float32(1), float32(5))
-_ = z46
-z46 = z46*z46 + 8 - 3i
-out("28.13", z46, real(z46), imag(z46), z46 == z46, -z46)
-out("28.14", p28_G44, p28_G45)
-const k47 = ((-('~' / 0x1p-3)) / (1e10 + '9'))
-out("28.15", float32(k47), float64(k47), complex64(complex(k47, 1)), complex64(k47 + 2i))
-if ((any(nil)) != (any(uint(p28_G45.F0[2])))) {
-p28_G45 = p28_G45
-}
-s49 := []string{string(cut(string(id[string]("\U0001F600\u00e9\xed\xa0\x80") + "\t\U0001F600"))), func() string { if true { return "" }; return "xyz\xe4\xb8\U0001F600" }()}
-_ = s49
-a50, b51, c52 := p28_va48(1, s49...)
-_, _, _ = a50, b51, c52
-out("28.16", a50, b51, c52, s49)
-a50, b51, _ = p28_va48(1)
-out("28.17", a50, b51)
-a50, b51, c52 = p28_va48(0, string(func(s53 string, n uint) string { return s53[n%uint(len(s53)+1):] }("\U0001F600世xyz世", p28_G45.F0[3])))
-out("28.18", a50, b51, c52)
-out(fmt.Sprint(p28_va48(1, nil...)))
-p28_G45, p28_G45.F0[0] = tr("28.19", (p28_T1{F0: p28_G45.F0})), uint(id[int64](int64(0x7fffffffffffffff)))
-out("28.20", p28_G44, p28_G45)
-m54 := map[float32]int{}
-_ = m54
-n55 := float32(math.NaN())
-_ = n55
-m54[n55] = 1
-m54[n55] = 2
-m54[0] = id[int](int(0b0)) + int(0o1)
-m54[float32(math.Copysign(0, -1))]++
-delete(m54, n55)
-n56 := 0
-_ = n56
-for k, v := range m54 {
-if k != k {
-n56 += v
-}
-}
-_, o57 := m54[n55]
-_, _ = 0, o57
-out("28.21", len(m54), n56, o57, m54[0])
-clear(m54)
-out("28.22", len(m54))
-a58 := [2]float32{n55, 1}
-_ = a58
-out("28.23", a58 == a58, any(a58) == any(a58), min(n55, 1), max(1, n55))
-out("28.24", p28_G44, p28_G45)
-s59 := []int32{id[int32](int32(2147483647)) / 2147483647, (id[int32](int32(3)) &^ int32(-49)), tr("28.25", id[int32](int32(2147483647))), (id[int32](int32(1493063563)) * int32(-10)), int32(1<<(p28_G45.F0[1]&7))}
-_ = s59
-s60 := s59[3:4]
-_ = s60
-out("28.26", s60, len(s60), cap(s60))
-out("28.27", copy(s59[2:], s59[0:]))
-out("28.28", s59, s60, len(s60), cap(s60))
-s61 := append([]int32(nil), s60...)
-_ = s61
-_ = s61
-out("28.29", p28_G44, s59, p28_G45)
-var v62 float64 = tr("28.30", float64((float64(id[float64](float64(-7.75)) / id[float64](float64(3))) * float64(id[int](int(0))))))
-_ = v62
-s64 := []p28_T1{(p28_T1{}), (p28_T1{p28_G45.F0})}
-_ = s64
-a65, b66, c67 := p28_va63(1, s64...)
-_, _, _ = a65, b66, c67
-out("28.31", a65, b66, c67, s64)
-a65, b66, _ = p28_va63(1)
-out("28.32", a65, b66)
-a65, b66, c67 = p28_va63(0, (p28_T1{}))
-out("28.33", a65, b66, c67)
-out(fmt.Sprint(p28_va63(1, nil...)))
-v62 = float64(float64(float64(v62 / v62) + v62) / float64(float64(1.0000001) + v62))
-out("28.34", v62, p28_G45, s59)
-for v68 := range s59 {
-_ = v68
-s72 := [][4]bool{([4]bool{true, false}), ([4]bool{true, true, false})}
-_ = s72
-a73, b74, c75 := p28_va71(1, s72...)
-_, _, _ = a73, b74, c75
-out("28.35", a73, b74, c75, s72)
-a73, b74, _ = p28_va71(1)
-out("28.36", a73, b74)
-a73, b74, c75 = p28_va71(0, ([4]bool{false, true, true, true}))
-out("28.37", a73, b74, c75)
-out(fmt.Sprint(p28_va71(1, nil...)))
-v68 = [...]int{int(0x2), v68}[uint(v68)%2] - int(1<<(p28_G45.F0[2]&63))
-}
-out("28.38", p28_G44, s59, p28_G45)
-out("28.39", v62, s59, p28_G44, p28_G45)
-}
-
-// program 56
-type p56_T1 struct {
-	F0 [4]int64
-	F1 uint32
-	F2 [1]int
-	F3 [1]int64
-}
-
-type p56_T2 struct {
-	F0 int8
-	F1 p56_T1
-	F2 p56_T1
-}
-
-func p56_f3(a4 [2]float32) p56_T1 {
-switch ((func() int { if (any(int(int(-11)))) != (any(p56_T2((p56_T2{int8(71), (p56_T1{([4]int64{int64(2)}), uint32(3), ([1]int{int(3)}), ([1]int64{int64(0)})}), (p56_T1{F3: ([1]int64{int64(9223372036854775806)})})})))) { return id[int](int(73)) | int(2) }; return id[int](int(0)) >> 64 }() & 3)) {
-case 2:
-a4 = ([2]float32{float32(a4[0] + a4[0]), a4[1]})
-v5 := uint(uint(uint16(id[uint64](uint64(0)))) & (id[uint](uint(0o1777777777777777777776)) / 3 &^ (id[uint](uint(3)) >> (id[uint8](uint8(73)) & 71))))
-_ = v5
-_ = v5
-}
-a4[1] = a4[0]
-return (p56_T1{([4]int64{int64(-70), int64(-9223372036854775808), int64(0b1)}), id[uint32](uint32(3)) << 1, ([1]int{}), ([1]int64{})})
-}
-
-func p56_f6(a7 map[uintptr]bool, a8 string, a9 float64) p56_T2 {
-func() {
-defer func() { out("56.1", recover()) }()
-func() {
-defer func() { x := recover(); out("56.2", x); panic(fmt.Sprint(x, "!")) }()
-panic(id[int](int(9223372036854775806)) &^ int(-82))
-}()
-}()
-return (p56_T2{F0: +id[int8](int8(-95)), F2: (p56_T1{([4]int64{int64(-9223372036854775808)}), uint32(2), ([1]int{}), ([1]int64{int64(2)})})})
-}
-
-var p56_G10 map[uint32]uintptr = (map[uint32]uintptr{})
-
-var p56_G11 uint8 = uint8(0)
-
-var p56_G12 [1]string = ([1]string{})
-
-func p56_main() {
-type T13 struct {
-A string
-B p56_T1
-C struct{ D, E int8 }
-}
-l14 := T13{A: string(func(s16 string, n uint) string { return s16[n%uint(len(s16)+1):] }("", id[uint](uint(95)))), B: (p56_T1{([4]int64{int64(17), int64(9223372036854775807), int64(3)}), uint32(22), ([1]int{int(0)}), ([1]int64{})})}
-_ = l14
-l15 := l14
-_ = l15
-l15.C.D, l15.C.E = 5, l15.C.D
-out("56.3", l14 == l15, l14, l15, fmt.Sprintf("%T %+v", l14, l15))
-l14n := struct{ A string; B []p56_T1 }{"\xc3", []p56_T1{(p56_T1{F2: ([1]int{int(0x0)})})}}
-_ = l14n
-out("56.4", l14n)
-l15p := [...]*T13{&l14, {}, nil}
-_ = l15p
-l15p[0].C.E = 9
-out("56.5", l14.C, *l15p[1] == T13{}, l15p[2] == nil)
-l15m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
-_ = l15m
-out("56.6", l15m)
-out("56.7", p56_G11, p56_G12, p56_G10)
-a17 := [4]uintptr{(id[uintptr](uintptr(0)) & uintptr(2)), id[uintptr](uintptr(21)) * uintptr(0), id[uintptr](uintptr(18446744073709551615)) >> id[uint8](uint8(1)), uintptr(len(p56_G12[0]))}
-_ = a17
-a18, p19 := a17, &a17
-_, _ = a18, p19
-for i, x := range a17 {
-a17[(i+1)%4] = x
-}
-out("56.8", a17, a18, a17 == a18, *p19 == a17)
-for i, x := range p19 {
-p19[(i+1)%4] = x
-}
-out("56.9", a17, len(p19))
-func(x [4]uintptr) { x[0] = p56_G10[id[uint32](uint32(0b1)) & uint32(184267250)]; out("56.10", x) }(a17)
-out("56.11", a17)
-g20 := [2][4]uintptr{a18, *p19}
-_ = g20
-g20[1][3], g20[0] = g20[0][1], g20[1]
-out("56.12", g20)
-switch x21 := any(p56_T2((p56_T2{F1: (p56_T1{([4]int64{int64(-9223372036854775808)}), uint32(4294967294), ([1]int{int(0)}), ([1]int64{})}), F0: int8(-39)}))).(type) {
-case p56_T1:
-_ = x21
-out("56.13", x21)
-type T22 struct {
-A int
-B uint8
-C struct{ D, E int8 }
-}
-l23 := T22{A: x21.F2[0] | x21.F2[0], B: p56_G11}
-_ = l23
-l24 := l23
-_ = l24
-l24.C.D, l24.C.E = 5, l24.C.D
-out("56.14", l23 == l24, l23, l24, fmt.Sprintf("%T %+v", l23, l24))
-l23n := struct{ A int; B []uint8 }{x21.F2[0] << 7, []uint8{uint8(id[int16](int16(1)))}}
-_ = l23n
-out("56.15", l23n)
-l24p := [...]*T22{&l23, {}, nil}
-_ = l24p
-l24p[0].C.E = 9
-out("56.16", l23.C, *l24p[1] == T22{}, l24p[2] == nil)
-l24m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
-_ = l24m
-out("56.17", l24m)
-case map[bool]p56_T1:
-_ = x21
-v25 := any(any(int(-id[int](int(-38)) << ((id[int16](int16(0o0)) + int16('/')) & 7))))
-_ = v25
-_ = v25
+p104_f9(int16(-32768), max((id[uint16](uint16(0o117)) | uint16(3)), id[uint16](uint16(27457)) &^ uint16(2)))
+v34 := p104_S32{p104_N31(id[int8](int8(-49)) & int8(0)), p104_G14, []p104_N31{1, 2}, map[string]p104_N31{"k": 3}, error(nil), nil}
+_ = v34
+fmt.Printf("%s %v\n", "104.11", v34)
+fmt.Printf("%s %#v\n", "104.12", v34)
+fmt.Printf("%s %T %T %T %T\n", "104.13", v34.A, v34.C, v34.D, v34.E)
+fmt.Printf("%s %v\n", "104.14", [2]error{})
+x39 := []p104_I35{p104_A36{7, 8}, &p104_B37{}, (*p104_B37)(nil), p104_F38(func(k int) int { return k + 8 }), nil}
+_ = x39
+for i, x40 := range x39 {
+switch y := x40.(type) {
+case nil:
+out("104.15", i, y == nil)
+case p104_A36:
+y.w++
+out("104.16", i, y.w, y.Area(1), x40.Area(1), x40 == p104_I35(p104_A36{1, 2}))
+case *p104_B37:
+out("104.17", i, y == nil, x40 == nil, y.Area(2), x40.Area(3), x40 == x40)
 default:
-out("56.18", fmt.Sprintf("%T", x21))
+out("104.18", i, x40.Area(4))
 }
-out("56.19", a17, p56_G12, p56_G10)
-p56_G12[0] += string([]byte(p56_G12[p56_G11%1]))
-p56_G12[0] = string(cut(string(p56_G12[0])))
-v26 := p56_f6((map[uintptr]bool{1: (false && true)}), " \x00", float64(float64(id[float64](float64(1.0000001)) + float64(0.5)) * any(float64(float64(1e10))).(float64)))
-_ = v26
-_ = v26
-out("56.20", v26)
-out("56.21", p56_G10, a17, p56_G11, v26, p56_G12)
+}
+try("104.19", func() { out("104.20", x39[3] == x39[2]) })
+_, o41 := any(p104_A36{}).(p104_I35)
+_, _ = 0, o41
+out("104.21", o41)
+f44 := func(a42 p104_T2, a43 bool) string {
+v45 := p104_T2(p104_G14)
+_ = v45
+p46 := &v45
+_ = p46
+p47 := &p46
+_ = p47
+**p47 = v45
+out("104.22", v45, *p46)
+*p47 = new(p104_T2)
+out("104.23", p46 == &v45, *p46, *p46 == v45)
+*p46, *p47 = (p104_T2{p104_G14.F0}), &v45
+out("104.24", *p46, p46 == *p47)
+p47f := &p46.F0
+_ = p47f
+*p47f = ([2]string{0: p104_G14.F0[0]})
+out("104.25", v45)
+v27 += v27
+return a42.F0[uint(p104_G16)%2]
+}
+v48 := f44((p104_T2{([2]string{"a0 \xe4\xb8", p104_G14.F0[uint(p104_G16)%2]})}), (([4]float32{})) == (([4]float32{})))
+_ = v48
+_ = v48
+out("104.26", v48)
+v49 := f44((p104_T2{F0: p104_G14.F0}), ((id[int8](int8(-128)) >= int8(2)) == false))
+_ = v49
+_ = v49
+out("104.27", v49)
+v50 := int(int(id[int32](int32(2147483646)) >> (id[int32](int32(2)) & 63) & (id[int32](int32(3)) &^ int32(2147483646))))
+_ = v50
+_ = v50
+c51, d52 := make(chan int), make(chan int)
+_, _ = c51, d52
+go func() { for i := range 3 { c51 <- i }; close(c51) }()
+go func() { for x := range c51 { d52 <- x*x + 3 }; close(d52) }()
+for x := range d52 {
+out("104.28", x)
+}
+m54 := p104_M53(id[uint8](uint8('M')) - uint8(255))
+_ = m54
+g55, h56 := m54.Val, m54.Inc
+_, _ = g55, h56
+var i57 any = m54
+m54.Inc().Inc()
+h56()
+m54.Do(max(id[uint8](uint8(25)), uint8(1)))
+out("104.29", m54, g55(2), i57, i57 == any(m54), i57.(p104_M53).Val(1))
+out("104.30", (*p104_M53).Inc(&m54) == &m54)
+out("104.31", m54)
+for _, f := range []func(uint8) p104_M53{m54.Val, m54.Val} {
+m54++
+out("104.32", f(1))
+}
+{
+defer func(f func(uint8) p104_M53) { out("104.33", f(1)) }(m54.Val)
+m54--
+}
+out("104.34", v49, p104_G15, v27, v48, p104_G16, p104_G14)
 }
 
-// program 63
-type p63_T1 struct {
-	F0 [1]bool
+// program 120
+type p120_T1 float32
+
+type p120_T2 int8
+
+type p120_T3 struct {
+	F0 p120_T2
 }
 
-type p63_T2 struct {
-	F0 p63_T1
-	F1 int8
+type p120_T4 uint64
+
+func p120_f5() (r6 p120_T1) {
+var v7 string = "00a"
+_ = v7
+v7 = string(cut(string((v7 + v7))))
+if v8 := bool(false); v8 == v8 && (!((([3]string{v7, v7})) == (([3]string{v7, v7, v7})))) {
+g9 := 0
+_ = g9
+L10:
+g9++
+{
+v11 := float64(float64(-float32(id[float32](float32(1)) / id[float32](float32(-2.25)))))
+_ = v11
+_ = v11
+}
+if g9 < 2 {
+goto L10
+}
+v7 = string(cut(string(string(cut(string(string(func(s12 string, n uint) string { return s12[n%uint(len(s12)+1):] }(v7, id[uint](uint(39)))) + func() string { if v8 { return v7 }; return v7 }()))) + func() string { if v8 || v8 { return v7 }; return string(cut(fmt.Sprint(uint64(3)))) }())))
+r6 = r6
+}
+r6 = -p120_T1(uint(id[p120_T2](p120_T2(-128))))
+r6 = r6
+return r6
 }
 
-type p63_T3 struct {
-	F0 p63_T1
-	F1 p63_T2
-	F2 bool
-	F3 int16
+func p120_f13(a14 uint8, a15 string) bool {
+a14 = a14
+a15 = string(cut(string(string([]rune(a15)) + string(cut(fmt.Sprint(id[int32](int32(2147483646)) - int32(2147483647)))))))
+v16 := ([4]float64{float64(float64(id[float64](float64(1e10)) * float64(-7.75)) - float64(id[float64](float64(-1e30)) + float64(1.0000001))), float64((id[uintptr](uintptr(0)) & uintptr(1)))})
+_ = v16
+_ = v16
+a15 = string(cut(string(a15 + a15)))
+return true
 }
 
-type p63_T4 struct {
-	F0 p63_T2
-	F1 bool
-	F2 int
+func p120_f17(a18 []p120_T4, a19 uint32, a20 int64) (r21 [][4]int16) {
+for v22, v23 := range a18 {
+_, _ = v22, v23
+w25 := make(chan chan int)
+_ = w25
+go func() { for c := range w25 { v := <-c; c <- v * v } }()
+for i := range 2 {
+c := make(chan int)
+_ = c
+w25 <- c
+c <- i
+out("120.1", i, <-c)
+}
+close(w25)
+d27 := make(chan string, 4)
+_ = d27
+go func() {
+defer close(d27)
+defer func() { d27 <- fmt.Sprint("r", recover()) }()
+func() { defer func() { d27 <- "inner" }(); return }()
+d27 <- "after"
+}()
+for x := range d27 { out("120.2", x) }
+}
+out("120.3", min(float64(id[float64](float64(0.1)) + float64(-2.25)), float64(id[float64](float64(3)) * float64(-1e30)), float64(0x1.8p1)), max(float64(id[float64](float64(0.1)) + float64(-2.25)), float64(id[float64](float64(3)) * float64(-1e30)), float64(0x1.8p1)))
+z28 := complex(float32(2), float32(-3))
+_ = z28
+z28 = z28*z28 + 6 - 3i
+out("120.4", z28, real(z28), imag(z28), z28 == z28, -z28)
+return ([][4]int16)(nil)
 }
 
-func p63_f5() (r6 p63_T1) {
-r6.F0 = ([1]bool{r6.F0[0]})
-r6 = (p63_T1{F0: ([1]bool{})})
-return
-}
+var p120_G29 map[uint8][3]string = (map[uint8][3]string{7: ([3]string{}), 3: ([3]string{"0\xed\xa0\x80", "xyz\t ", "0"})})
 
-type p63_M10 uint
+var p120_G30 []p120_T3 = ([]p120_T3{(p120_T3{}), (p120_T3{p120_T2(127)}), (p120_T3{F0: p120_T2(2)})})
 
-func (m p63_M10) Val(x uint) p63_M10 { return p63_M10(uint(m) - (x - uint(m))) }
+type p120_M54 uint
 
-func (m *p63_M10) Inc() *p63_M10 {
+func (m p120_M54) Val(x uint) p120_M54 { return p120_M54(x) }
+
+func (m *p120_M54) Inc() *p120_M54 {
 	*m += 3
 	return m
 }
 
-func (m *p63_M10) Do(x uint) { v := *m; { m := v; _ = m; *(&v) = p63_M10(uint(m) >> id[uint64](uint64(3)) - x) }; *m = v }
+func (m *p120_M54) Do(x uint) { v := *m; { m := v; _ = m; *(&v) = p120_M54(uint(id[uintptr](uintptr(2)) / (id[uintptr](uintptr(16288293458877867396)) | 1))) }; *m = v }
 
-func p63_f7(a8 int32, a9 []p63_T2)  {
-m11 := p63_M10(id[uint](uint(72)) & uint(2))
-_ = m11
-g12, h13 := m11.Val, m11.Inc
-_, _ = g12, h13
-var i14 any = m11
-m11.Inc().Inc()
-h13()
-m11.Do(^id[uint](uint(0)))
-out("63.1", m11, g12(2), i14, i14 == any(m11), i14.(p63_M10).Val(1))
-out("63.2", (*p63_M10).Inc(&m11) == &m11)
-out("63.3", m11)
-for _, f := range []func(uint) p63_M10{m11.Val, m11.Val} {
-m11++
-out("63.4", f(1))
-}
-{
-defer func(f func(uint) p63_M10) { out("63.5", f(1)) }(m11.Val)
-m11--
-}
-v16 := ([3]bool)(([3]bool{id[int](int(3)) == int(9223372036854775807), false || true}))
-_ = v16
-p17 := &v16
-_ = p17
-p18 := &p17
-_ = p18
-**p18 = ([3]bool{v16[uint(a8)%3], v16[uint(a8)%3]})
-out("63.6", v16, *p17)
-*p18 = new([3]bool)
-out("63.7", p17 == &v16, *p17, *p17 == v16)
-*p17, *p18 = ([3]bool{}), &v16
-out("63.8", *p17, p17 == *p18)
-p18f := &p17[0]
-_ = p18f
-*p18f = id[float32](float32(0x1.8p1)) != float32(-7.75)
-out("63.9", v16)
-}
+func (m p120_M54) String() string { return fmt.Sprintf("<%d>", uint(m)) }
 
-func p63_f19(a20 int, a21 []bool, a22 map[[2]uint8]bool)  {
-a21 = ([]bool{((p63_T2{(p63_T1{}), int8(0)})) == ((p63_T2{(p63_T1{F0: ([1]bool{true})}), int8(-128)})) && false, (([4]int32{int32(-2147483648), int32(2), int32(2), int32(3)})) == (([4]int32{int32(-78), int32(1629853206)})), at(a21, id[uint](uint(2)) * uint(0)), at(a21, -id[uint](uint(56)))})
-f25 := func() (r23 uint32, e24 error) {
-defer out("63.10", r23)
-r23 = r23 / 5 - uint32(id[uintptr](uintptr(2)))
-defer func() { r23 = r23 & uint32(len(id[string]("0世"))) }()
-defer out("63.11", r23)
-r23 = uint32(int(len(id[string]("bc\xc3"))))
-return tr("63.12", -r23), nil
-}
-v26, v27 := f25()
-_, _ = v26, v27
-out("63.13", v26, v27)
-x28 := uintptr(id[uintptr](uintptr(8651493839762183398)))
-_ = x28
-out("63.14", x28, uint32(x28), int8(uint32(x28)), int16(int8(uint32(x28))))
-out("63.15", float32(x28), float64(x28), float32(float64(x28)))
-x29 := float64(x28) / 3
-_ = x29
-out("63.16", x29, float32(x29), float64(x29), int64(int16(f2i(float64(x29)))), uint8(f2i(float64(x29))))
-a21 = ([]bool{false, true, false})
-}
-
-func p63_g32[T integer](x, y T, n int) T {
-y *= func() T { if (([2]int64{})) != (([2]int64{int64(9223372036854775807)})) { return y << (id[int64](int64(-75)) & 63) }; return ^y }()
+func p120_main() {
+d31 := make(chan string, 4)
+_ = d31
+go func() {
+defer close(d31)
+defer func() { d31 <- fmt.Sprint("r", recover()) }()
+func() { defer func() { d31 <- "inner" }(); return }()
+d31 <- "after"
+}()
+for x := range d31 { out("120.5", x) }
+if tr("120.6", id[p120_T4](p120_T4(1))) > p120_T4(id[p120_T4](p120_T4(18446744073709551615))) {
+out("120.7", min(-id[float32](float32(-1e30)), float32(id[float32](float32(1e-3)) / id[float32](float32(-1e30))), float32(id[float32](float32(0x1.8p1)) + float32(-7.75)), max(id[float32](float32(0x1.8p1)), float32(-7.75))), max(-id[float32](float32(-1e30)), float32(id[float32](float32(1e-3)) / id[float32](float32(-1e30))), float32(id[float32](float32(0x1.8p1)) + float32(-7.75)), max(id[float32](float32(0x1.8p1)), float32(-7.75))))
+z32 := complex(float32(-7), float32(-9))
+_ = z32
+z32 = z32*z32 + 8 - 3i
+out("120.8", z32, real(z32), imag(z32), z32 == z32, -z32)
 g33 := 0
 _ = g33
 L34:
 g33++
 {
-for v35, v36 := range string(rune(int32(id[uint8](uint8(145))))) {
-_, _ = v35, v36
-var v38 p63_T4
-_ = v38
-x = y
+v35 := p120_f17(([]p120_T4{id[p120_T4](p120_T4(0x3)) - p120_T4('6'), id[p120_T4](p120_T4(80)) & p120_T4(0b10), (id[p120_T4](p120_T4(18446744073709551614)) &^ p120_T4(1)), (id[p120_T4](p120_T4(1)) >> (id[int32](int32(2)) & 7))}), id[uint32](uint32(1)) << 7 | any(uint32(uint32(0))).(uint32), int64(len(string(rune(id[int32](int32(0b1)))))))
+_ = v35
+_ = v35
+out("120.9", v35)
+p120_G30 = p120_G30
+a36 := [2]uint16{id[uint16](uint16(3)) >> 7, max(id[uint16](uint16(0b1100)), uint16(1))}
+_ = a36
+a37, p38 := a36, &a36
+_, _ = a37, p38
+for i, x := range a36 {
+a36[(i+1)%2] = x
 }
+out("120.10", a36, a37, a36 == a37, *p38 == a36)
+for i, x := range p38 {
+p38[(i+1)%2] = x
 }
-if g33 < 4 {
+out("120.11", a36, len(p38))
+func(x [2]uint16) { x[0] = min(id[uint16](uint16(0)), uint16(58283), id[uint16](uint16(65534)) >> (id[int64](int64(1)) & 63)); out("120.12", x) }(a36)
+out("120.13", a36)
+g39 := [2][2]uint16{a37, *p38}
+_ = g39
+g39[1][0], g39[0] = g39[0][1], g39[1]
+out("120.14", g39)
+}
+if g33 < 2 {
 goto L34
 }
-return T(len(string(func(s39 string, n uint) string { return s39[n%uint(len(s39)+1):] }("\xed\xa0\x80", id[uint](uint(2)))))) + x
+} else if (p120_T1(id[p120_T1](p120_T1(3)) + p120_T1(-2.25)) > p120_T1(id[uint](uint(0)))) {
+v40 := uint16((id[uint16](uint16(0)) - uint16(2)) / 10)
+_ = v40
+p41 := &v40
+_ = p41
+p42 := &p41
+_ = p42
+**p42 = v40 - uint16(0x0)
+out("120.15", v40, *p41)
+*p42 = new(uint16)
+out("120.16", p41 == &v40, *p41, *p41 == v40)
+*p41, *p42 = uint16(id[uint64](uint64(1))), &v40
+out("120.17", *p41, p41 == *p42)
+func() {
+defer func() { out("120.18", recover()) }()
+defer func() { func() { out("120.19", recover()) }() }()
+panic(func() int { if true { return int(0b11) }; return int(9223372036854775806) }())
+}()
+} else {
+type T43 struct {
+A int
+B float32
+C struct{ D, E int8 }
 }
-
-func p63_g40[T ordered](a, b T, rest ...T) (lo, hi, sum T) {
-	lo, hi = min(a, b), max(a, b)
-	for _, x := range rest {
-		if x < lo {
-			lo = x
-		} else if hi < x {
-			hi = x
-		}
-		sum += x
-	}
-	switch any(sum).(type) {
-	case string:
-		sum += a
-	case int8, uint8:
-		sum += b + b
-	}
-	return
-}
-
-func p63_f30(a31 bool)  {
-out("63.17", p63_g32[uint](max(id[uint](uint(0)), uint(2)), min(id[uint](uint(18446744073709551615)), uint(0x2bcdf6b4434a7905)), id[int](int(2)) ^ int(0b10)))
-out("63.18", p63_g32(-id[int64](int64(2)), id[int64](int64(3197932497394014918)) ^ int64(-9223372036854775808), int(id[int8](int8(0)))))
-out("63.19", p63_g32(id[uint64](uint64(0xfffffffffffffffe)) - uint64(1), id[uint64](uint64(18446744073709551614)) ^ uint64(44), id[int](int(1)) & int(1)))
-r41, r42, r43 := p63_g40(float32(id[float32](float32(1.0000001)) / id[float32](float32(0.5))), float32(id[float32](float32(0x1.8p1)) - float32(0.5)))
-_, _, _ = r41, r42, r43
-out("63.20", r41, r42, r43)
-r44, r45, r46 := p63_g40(float64(id[float64](float64(3)) * float64(3)), float64(id[float64](float64(0.5)) / id[float64](float64(16777217))), float64(id[int16](int16(1))), float64(id[float64](float64(3)) + float64(0.5)), float64(id[float64](float64(1e-3)) + float64(1e-3)))
-_, _, _ = r44, r45, r46
-out("63.21", r44, r45, r46)
-switch x47 := any(p63_T1((p63_T1{([1]bool{})}))).(type) {
-case p63_T4:
-_ = x47
-out("63.22", x47)
-case int32, p63_T3:
-out("63.23", x47)
-try("63.25", func() {
-x := make([]int, 3, 4)
+l44 := T43{A: -id[int](int(0)), B: max(id[float32](float32(0.1)), float32(-1e30))}
+_ = l44
+l45 := l44
+_ = l45
+l45.C.D, l45.C.E = 5, l45.C.D
+out("120.20", l44 == l45, l44, l45, fmt.Sprintf("%T %+v", l44, l45))
+l44n := struct{ A int; B []float32 }{^id[int](int(1)), []float32{float32(1e-3)}}
+_ = l44n
+out("120.21", l44n)
+l45p := [...]*T43{&l44, {}, nil}
+_ = l45p
+l45p[0].C.E = 9
+out("120.22", l44.C, *l45p[1] == T43{}, l45p[2] == nil)
+l45m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
+_ = l45m
+out("120.23", l45m)
+try("120.25", func() {
+x := string(rune(1114112))
 _ = x
-i, j := 0, 0
-_, _ = i, j
-_, _ = i, j
-y := x[i:j]
-_ = y
-out("63.24", y, cap(y))
-})
-default:
-out("63.26", fmt.Sprintf("%T", x47))
-}
-s48 := []string{string(func(s51 string, n uint) string { return s51[n%uint(len(s51)+1):] }("\né", id[uint](uint(18446744073709551614)))), [...]string{"\"世 ", "\"\U0001F600é\n"}[1], string(func(s52 string, n uint) string { return s52[n%uint(len(s52)+1):] }("bc\n", id[uint](uint(2628848691716416503)))), string(cut(string(id[string]("\U0001F600\u00e9\"bc") + "\xff")))}
-_ = s48
-s49 := s48[0:1:2]
-_ = s49
-out("63.27", s49, len(s49), cap(s49))
-out("63.28", copy(s48[4:], s48[2:]))
-c53 := cap(s49)
-_ = c53
-s49 = append(s49, string(cut(string(id[string]("世") + "世\xe4\xb8\xc3"))), "\t")
-if len(s49) > c53 {
-s49 = clip(s49)
-}
-out("63.29", s48, s49, len(s49), cap(s49))
-s50 := append([]string(nil), s49...)
-_ = s50
-_ = s50
-s54 := make([][]string, 3)
-_ = s54
-for i := range s54 {
-s54[i] = append(s54[i], s48...)
-s54[i][i] = string(cut(string(id[string]("世\xe4\xb8bc世") + "\xe4\xb80é")))
-}
-out("63.30", s54)
-for v55 := range int64(4) {
-_ = v55
-if (any(bool(a31)).(bool)) {
-return
-}
-try("63.32", func() {
-x := string(cut(string(id[string]("bc\U0001F600bc\xc3") + "\u00e9")))
-_ = x
-i := (id[int](int(0x1)) % 1 * (id[int](int(-9223372036854775808)) * int(-9223372036854775808))) & 3
+i := (int(id[uint](uint('2'))) - id[int](int(2)) << 64) & 3
 _ = i
-out("63.31", x[i:], x[:i])
+out("120.24", x[i:], x[:i])
+})
+try("120.28", func() {
+for i := range func(y func(int) bool) { defer func() { out("120.26", fmt.Sprint(recover())) }(); y(1); y(2) } {
+if i == 9 { panic("body") }
+out("120.27", i)
+}
 })
 }
+s46 := []string{string(func(s49 string, n uint) string { return s49[n%uint(len(s49)+1):] }("bc0\xe4\xb8a", id[uint](uint(0)))), " xyzé", string(cut(fmt.Sprint(int(5585649335998153996)))), string(cut(string(id[string]("世世a") + "\"\xe4\xb8"))), string([]byte(id[string]("\U0001F600"))), [...]string{"xyz0", "bc"}[1]}
+_ = s46
+s47 := s46[1:5:6]
+_ = s47
+out("120.29", s47, len(s47), cap(s47))
+s46[4] = string(cut(string(id[string]("xyz\xed\xa0\x80") + "\u00e90\xc3")))
+out("120.30", [1]string(s46[:1]), *(*[1]string)(s46))
+c50 := cap(s47)
+_ = c50
+s47 = append(s47, string(func(s51 string, n uint) string { return s51[n%uint(len(s51)+1):] }("bc\xff\u00e9\U0001F600", id[uint](uint(2)))))
+if len(s47) > c50 {
+s47 = clip(s47)
 }
-
-var p63_G57 string = [...]string{string([]rune(id[string]("\n\u00e9\xc3\t"))), string(rune(19990)), string(cut(fmt.Sprint(int(-452178219571029835))))}[1]
-
-var p63_G58 p63_T2 = (p63_T2{F1: id[int8](int8(3)) % (id[int8](int8(-128)) | 1), F0: (p63_T1{F0: ([1]bool{true})})})
-
-var p63_G59 []int = ([]int{int(1<<(id[uint](uint(1))&63)), id[int](int(2)) - int(9223372036854775807), ^id[int](int(2)), int(9223372036854775806)})
-
-func p63_main() {
-p63_G59 = ([]int{(id[int](int(0)) ^ int(-9223372036854775808)) &^ (id[int](int(9223372036854775806)) & int(2)), int(9223372036854775807), int(len(p63_G57)), any(int(int(len(id[string](""))))).(int)})
-out("63.33", p63_G58, p63_G59, p63_G57)
-p63_G59 = p63_G59
-p63_f7(int32(id[uintptr](uintptr(1)) & uintptr(15108392811522726043)), ([]p63_T2{p63_G58, (p63_T2{p63_G58.F0, p63_G58.F1}), (p63_T2{p63_G58.F0, int8(68)})}))
-p63_G58.F0 = p63_G58.F0
-out("63.34", p63_G58, p63_G59, p63_G57)
-out("63.35", p63_G57, p63_G58, p63_G59)
+c52 := cap(s47)
+_ = c52
+s47 = append(s47, any(string("\xc3xyz\"")).(string), "")
+if len(s47) > c52 {
+s47 = clip(s47)
 }
-
-// program 84
-type p84_T1 struct {
-	F0 int64
-	F1 int
+out("120.31", s46, s47, len(s47), cap(s47))
+s48 := append([]string(nil), s47...)
+_ = s48
+_ = s48
+x53 := int16(id[int16](int16(-32768)) % (id[int16](int16(32767)) | 1))
+_ = x53
+for _, n := range []uint8{0, 1, 7, 8, 31, 32, 63, 64, 100} {
+out("120.32", x53<<n, x53>>n, int16(1)<<n - 1, ^x53>>n)
 }
-
-func p84_f2(a3 int) (r4 int16) {
-for a3 = range int(0) {
-a3 = int(len(id[string]("\xe4\xb8\xed\xa0\x80")))
-}
-if v7 := uint32(^(id[uint32](uint32(4294967294)) &^ uint32(0b101000))); v7 == v7 && (!false && false) {
-v8 := ([2]p84_T1{(p84_T1{F1: (a3 ^ a3), F0: id[int64](int64(2)) | int64(0)}), (p84_T1{})})
-_ = v8
-_ = v8
-}
-return
-}
-
-func p84_f9() any {
-var v10 uint64 = uint64(p84_f2(int(1)))
-_ = v10
-const k11 = (^((len("xyz") % 2) / (757614263864 * (65537 * len("xyz")))))
-out("84.1", int8(k11), int64(k11), int32(k11))
-v10 = v10 ^ (v10 >> id[uint](uint(1)) + v10 & v10)
-m12 := map[[2]uint8]int{[2]uint8{0, 3}: int(1), [2]uint8{1, 3}: int(id[int64](int64(9223372036854775806)))}
-_ = m12
-v13, v14 := m12[[2]uint8{0, 3}]
-_, _ = v13, v14
-out("84.2", v13, v14)
-delete(m12, [2]uint8{3, 5})
-v15, v16 := m12[[2]uint8{0, 3}]
-_, _ = v15, v16
-out("84.3", v15, v16)
-m12[[2]uint8{2, 0}] = int(uint32(len(id[string]("\xed\xa0\x80\n"))))
-out("84.4", len(m12))
-n17 := 0
-_ = n17
-for k, v := range m12 {
-_, _ = k, v
-n17 += len(fmt.Sprint(k, v))
-delete(m12, k)
-}
-out("84.5", n17, len(m12))
-return any(nil)
-}
-
-var p84_G18 []int64 = ([]int64{id[int64](int64(-8263996651410275370)) + int64(0x2)})
-
-var p84_G19 uint = id[uint](uint(1)) % ((id[uint](uint(0)) | uint(95)) | 1)
-
-type p84_I34 interface{ Area(int) int }
-
-type p84_A35 struct{ w, h int }
-
-func (a p84_A35) Area(k int) int { return a.w*a.h + k }
-
-type p84_B36 struct{ r []int }
-
-func (b *p84_B36) Area(k int) int { if b == nil { return -k }; b.r = append(b.r, k); return len(b.r) }
-
-type p84_F37 func(int) int
-
-func (f p84_F37) Area(k int) int { return f(k) * 2 }
-
-func p84_g46[T ordered](a, b T, rest ...T) (lo, hi, sum T) {
-	lo, hi = min(a, b), max(a, b)
-	for _, x := range rest {
-		if x < lo {
-			lo = x
-		} else if hi < x {
-			hi = x
-		}
-		sum += x
-	}
-	switch any(sum).(type) {
-	case string:
-		sum += a
-	case int8, uint8:
-		sum += b + b
-	}
-	return
-}
-
-func p84_main() {
-a20 := [4]int{max(id[int](int(1)), int(-8309527410671478157), id[int](int(-8694497875907236304)) << 200), -id[int](int(-9223372036854775808)), int(p84_G19), int(f2i(float64(-1e30)))}
-_ = a20
-a21, p22 := a20, &a20
-_, _ = a21, p22
-for i, x := range a20 {
-a20[(i+1)%4] = x
-}
-out("84.6", a20, a21, a20 == a21, *p22 == a20)
-for i, x := range p22 {
-p22[(i+1)%4] = x
-}
-out("84.7", a20, len(p22))
-func(x [4]int) { x[0] = id[int](int(1)) % (id[int](int(1)) | 1); out("84.8", x) }(a20)
-out("84.9", a20)
-g23 := [2][4]int{a21, *p22}
-_ = g23
-g23[1][0], g23[0] = g23[0][1], g23[1]
-out("84.10", g23)
-v24 := ptrto(int16(int16(id[int8](int8(0b1)) & int8(0))))
-_ = v24
-_ = v24
-for v25 := range seq("84.12", 1) {
-_ = v25
-defer out("84.11", v25)
-for v28, v29 := range "\t\n" {
-out("84.13", v28, v29)
-p84_G18 = ([]int64{int64(len(string(func(s31 string, n uint) string { return s31[n%uint(len(s31)+1):] }("é \t\t", p84_G19))))})
-}
-p84_G18 = ([]int64{id[int64](int64(-256837007910654538)) >> p84_G19 &^ (id[int64](int64(-7801278292981966621)) ^ int64(3)), (int64(f2i(float64(0))) % 16), (id[int64](int64(-9223372036854775808)) | int64(-492469708173815790)) % 9223372036854775807, tr("84.14", id[int64](int64(-9223372036854775808)) % 10)})
-v32 := p84_f9()
-_ = v32
-_ = v32
-out("84.15", v32)
-}
-out("84.16", a20, p84_G18, p84_G19)
-var v33 []p84_T1
-_ = v33
-out("84.17", p84_G19, a20, p84_G18)
-x38 := []p84_I34{p84_A35{9, 7}, &p84_B36{}, (*p84_B36)(nil), p84_F37(func(k int) int { return k + 5 }), nil}
-_ = x38
-for i, x39 := range x38 {
-switch y := x39.(type) {
-case nil:
-out("84.18", i, y == nil)
-case p84_A35:
-y.w++
-out("84.19", i, y.w, y.Area(1), x39.Area(1), x39 == p84_I34(p84_A35{1, 2}))
-case *p84_B36:
-out("84.20", i, y == nil, x39 == nil, y.Area(2), x39.Area(3), x39 == x39)
-default:
-out("84.21", i, x39.Area(4))
-}
-}
-try("84.22", func() { out("84.23", x38[1] == x38[0]) })
-_, o40 := any(p84_A35{}).(p84_I34)
-_, _ = 0, o40
-out("84.24", o40)
-out("84.25", p84_G19, v33, a20)
-p84_G18 = ([]int64)(nil)
-v41 := p84_f9()
-_ = v41
-_ = v41
-out("84.26", v41)
-out("84.27", v33, p84_G19, a20)
-w42 := 0
-_ = w42
-for {
-w42++
-if w42 > 2 {
-break
-}
-if ((id[uintptr](uintptr(3)) - uintptr(3) <= -id[uintptr](uintptr(30)))) {
-continue
-}
-}
-p84_G18 = p84_G18
-for v44 := range 5 {
-_ = v44
-r47, r48, r49 := p84_g46(string(func(s50 string, n uint) string { return s50[n%uint(len(s50)+1):] }("0", p84_G19)), string(rune(id[int32](int32(3)))), string([]byte(id[string]("世\xe4\xb8\x00\""))), func() string { if false { return "" }; return "\xed\xa0\x80é\u00e9xyz" }())
-_, _, _ = r47, r48, r49
-out("84.28", r47, r48, r49)
-r51, r52, r53 := p84_g46(float32(id[uint32](uint32(0))), float32(0.1), float32(id[int8](int8(127))), float32(id[float32](float32(0)) + float32(-2.25)), float32(id[float64](float64(-1e30))))
-_, _, _ = r51, r52, r53
-out("84.29", r51, r52, r53)
-v41 := (p84_T1{id[int64](int64(3)) & int64(3049665117587861661) << tr("84.30", id[uint8](uint8(1))), int(func() int { if false { return v44 }; return v44 }())})
-_ = v41
-_ = v41
-p84_G18 = ([]int64{v41.F0, v41.F0})
-}
-out("84.31", v41, p84_G18, p84_G19)
-out("84.32", p84_G19, v41, v33, p84_G18, a20)
-}
-
-// program 100
-type p100_T1 struct {
-	F0 int
-	F1 uint16
-	F2 any
-}
-
-type p100_T2 struct {
-	F0 [4]int
-	F1 float32
-	F2 []int64
-	F3 uintptr
-}
-
-func p100_f3(a4 [1]int) (r5 int) {
-for v6, v7 := range a4 {
-_, _ = v6, v7
-r5 = +v7
-}
-switch (func() int { if (([2]float64{})) != (([2]float64{float64(0.5)})) { return a4[uint(r5)%1] + a4[uint(r5)%1] }; return int(1<<(id[uint](uint(0))&63)) }()) {
-case 37, 45:
-case 31:
-{
-if ((([3]int{1: r5})) == (([3]int{0: r5})) || (([1]bool{})) == (([1]bool{false}))) {
-for v11 := int(0); v11 < 5; v11++ {
-var v13 [1][4]int8 = ([1][4]int8{func() [4]int8 { if false || false { return ([4]int8{int8(-37), int8(126)}) }; return ([4]int8{int8(126), int8(-96), int8(3)}) }()})
-_ = v13
-r5--
-}
-goto L10
+m55 := p120_M54(id[uint](uint('U')))
+_ = m55
+g56, h57 := m55.Val, m55.Inc
+_, _ = g56, h57
+var i58 any = m55
+m55.Inc().Inc()
+h57()
+m55.Do(uint(id[uintptr](uintptr(0))))
+out("120.33", m55, g56(2), i58, i58 == any(m55), i58.(p120_M54).Val(1))
+out("120.34", (*p120_M54).Inc(&m55) == &m55)
+out("120.35", m55)
+for _, f := range []func(uint) p120_M54{m55.Val, i58.(p120_M54).Val} {
+m55++
+out("120.36", f(1))
 }
 {
-switch {
-case (any(([1]int)(a4))) != (any(float64(float64(-2.25)))):
-case (([2]uint{})) == (([2]uint{uint(0), uint(0xae82920f0a954ddd)})):
-a4, a4 = a4, a4
-v14 := int(^r5)
-_ = v14
-_ = v14
-case any(int64(int64(3))).(int64) > func() int64 { if false { return int64(2) }; return int64(0o777777777777777777777) }():
-case (([2]bool{true})) == (([2]bool{true, true})):
-a4[uint(r5)%1] = a4[uint(r5)%1]
+defer func(f func(uint) p120_M54) { out("120.37", f(1)) }(m55.Val)
+m55--
 }
-a4[uint(r5)%1] = int(1<<(id[uint](uint(0x6ad44ab1d9cc7036))&7))
-}
-L10:
-;
-}
-case 34, 9, r5:
-a4 = ([1]int{})
-for v15, v16 := range string([]byte(string(cut(fmt.Sprint(uint8(0b0)))))) {
-_, _ = v15, v16
-var v18 string = string([]byte(string(cut(string("" + string(cut(string(id[string]("\xc3\nbc") + "é"))))))))
-_ = v18
-}
-}
-v19 := uintptr((func() uintptr { if any(bool(true)).(bool) { return id[uintptr](uintptr(18446744073709551615)) % (id[uintptr](uintptr(0b11)) | 1) }; return id[uintptr](uintptr(0)) << 32 }() >> 8))
-_ = v19
-_ = v19
-a4[uint(r5)%1] = r5
-r5 = any(int(int(v19 >> (a4[0] & 63)))).(int)
-return
+out("120.38", p120_G29, p120_G30, s46)
 }
 
-func p100_f20(a21 int, a22 uint64, a23 bool) (r24 uintptr, r25 map[string][4]float64) {
-c26, c27 := make(chan int, 1), make(chan string, 1)
-_, _ = c26, c27
-var n28 chan int
-_ = n28
-c26 <- 1
-select {
-case c26 <- tr("100.1", 2):
-out("100.2")
-case c27 <- tr("100.3", "s"):
-out("100.4", len(c26), <-c27)
-}
-try("100.6", func() {
-x := []int{1, 2}[:(int(id[uint16](uint16(1))) &^ a21)&1+1]
-_ = x
-out("100.5", [2]int(x))
-})
-return
+// program 169
+type p169_T1 struct {
+	F0 [3]bool
+	F1 string
 }
 
-var p100_G29 any = any(float32(float32(-1e30)))
+type p169_T2 uint64
 
-type p100_A35 struct {
-	X int8
-	Y uint
+type p169_T3 struct {
+	F0 p169_T1
+	F1 p169_T1
+	F2 map[string]int
+	F3 p169_T2
 }
 
-func (a p100_A35) Get(x int8) int8 {
-	return a.X
+type p169_T4 struct {
+	F0 p169_T1
+	F1 uint
+	F2 int
+	F3 int
 }
 
-func (a *p100_A35) Set(x int8) {
-	a.X, a.Y = [...]int8{x, int8(126)}[a.Y%2], uint(3)
+func p169_f5(a6 p169_T2, a7 p169_T1, a8 p169_T2) p169_T2 {
+a8 = a6
+var v9 [4][4]bool = ([4][4]bool{([4]bool{true || a7.F0[2]}), func() [4]bool { if a7.F0[0] { return ([4]bool{a7.F0[2]}) }; return ([4]bool{a7.F0[a6%3]}) }(), ([4]bool{2: (id[uint32](uint32(4294967295)) < uint32(0x5c))}), ([4]bool{a7.F0[a8%3], (a7.F0[2] != false), false && a7.F0[a6%3]})})
+_ = v9
+return (a8 & a6 >> (uint(id[int64](int64(2))) & 71))
 }
 
-func (a p100_A35) Name() string { return fmt.Sprint("A", a.X) }
+type p169_N14 uint8
 
-type p100_B36 struct {
-	*p100_A35
-	Z int
+type p169_S15 struct {
+	A p169_N14
+	b string
+	C []p169_N14
+	D map[string]p169_N14
+	E any
+	F *int
 }
 
-type p100_C37 struct {
-	N string
-	p100_B36
-	X int8
-}
+type p169_I16 struct{ x int }
 
-type p100_I38 interface {
-	Get(int8) int8
-	Name() string
-}
+func (i p169_I16) String() string { return fmt.Sprintf("<%d>", i.x) }
 
-func p100_main() {
+func p169_f10(a11 []int) (r12 uint16, r13 uint8) {
+v17 := p169_S15{p169_N14(r13), string(cut(string(id[string]("") + ""))), []p169_N14{1, 2}, map[string]p169_N14{"k": 3}, p169_N14(7), nil}
+_ = v17
+fmt.Printf("%s %+v\n", "169.1", v17)
+fmt.Printf("%s %v\n", "169.2", v17)
+fmt.Printf("%s %T %T %T %T\n", "169.3", v17.A, v17.C, v17.D, v17.E)
+fmt.Printf("%s %q\n", "169.4", "\u00e9\xff\U0001F600")
+s18 := id[string]("\t")
+_ = s18
+b19 := []byte(s18)
+_ = b19
+for i := range b19 { b19[i] ^= 56 }
+out("169.5", s18, string(b19), len([]rune(string(b19))), []rune(s18), string(b19) < s18)
+for i, c := range string(b19) {
+out("169.6", i, c, string(c), string(b19)[i])
+}
+m21 := map[float64]int{}
+_ = m21
+n22 := float64(math.NaN())
+_ = n22
+m21[n22] = 1
+m21[n22] = 2
+m21[0] = id[int](int(3)) - int(9223372036854775807)
+m21[float64(math.Copysign(0, -1))]++
+delete(m21, n22)
+n23 := 0
+_ = n23
+for k, v := range m21 {
+if k != k {
+n23 += v
+}
+}
+_, o24 := m21[n22]
+_, _ = 0, o24
+out("169.7", len(m21), n23, o24, m21[0])
+clear(m21)
+out("169.8", len(m21))
+a25 := [2]float64{n22, 1}
+_ = a25
+out("169.9", a25 == a25, any(a25) == any(a25), min(n22, 1), max(1, n22))
 func() {
 defer func() {
 r := recover()
@@ -1193,930 +916,944 @@ _, _ = 0, a
 e, b := r.(error)
 _, _ = e, b
 var re runtime.Error
-out("100.7", a, b, b && errors.As(e, &re))
+out("169.10", a, b, b && errors.As(e, &re))
 }()
 panic(nil)
 }()
-out("100.8", p100_G29)
-p100_G29, p100_G29 = any(float32(float32(1e-3))), any(([4]uint16)(([4]uint16{uint16(0), uint16(1), uint16(0), uint16(65534)})))
-f32 := func() (r30 string, e31 error) {
-defer out("100.9", r30)
-r30 = string(cut(string("a\x00" + r30)))
-return r30, nil
-}
-v33, v34 := f32()
-_, _ = v33, v34
-out("100.10", v33, v34)
-out("100.11", p100_G29)
-c39 := p100_C37{"n", p100_B36{&p100_A35{[...]int8{int8('~'), int8(0o62), int8(-125)}[1], id[uint](uint(0)) * uint(1)}, 5}, 3}
-_ = c39
-g40 := c39.Get
-_ = g40
-h41 := c39.Set
-_ = h41
-c39.Set(int8(id[int8](int8(127))))
-out("100.12", c39.p100_B36.X, c39.X, c39.Y, c39.Z, c39.Name())
-out("100.13", g40((id[int8](int8(-1)) / 2)))
-h41(any(int8(int8(-81))).(int8))
-out("100.14", c39.p100_A35.X, c39.Get(1))
-var i42 p100_I38 = &c39
-g40i := i42.Get
-_ = g40i
-c39.Set(int8(id[uint16](uint16(65534))))
-out("100.15", i42.Name(), i42.Get(2), g40i(2))
-d43 := c39
-_ = d43
-d43.Y = uint(1<<(id[uint](uint(3))&63))
-d43.Z++
-out("100.16", c39.Y, d43.Y, c39.Z, d43.Z)
-out("100.17", p100_A35.Get(p100_A35{int8(f2i(float64(-1e30))), uint(0)}, 3), (*p100_A35).Name(c39.p100_A35), p100_C37.Name(c39))
-s44 := [][2]int64{([2]int64{}), ([2]int64{int64(-9223372036854775808)}), tr("100.18", ([2]int64{int64(9223372036854775807), int64(2)})), ([2]int64{int64(3897674208409908070)})}
-_ = s44
-s45 := s44[2:4:4]
-_ = s45
-out("100.19", s45, len(s45), cap(s45))
-out("100.20", copy(s44[4:], s44[2:]))
-out("100.21", s44, s45, len(s45), cap(s45))
-s46 := append([][2]int64(nil), s45...)
-_ = s46
-_ = s46
-out("100.22", s44, p100_G29)
-}
-
-// program 108
-type p108_T1 struct {
-	F0 [2]int32
-	F1 int
-}
-
-func p108_f2(a3 int) (r4 p108_T1) {
-r4 = func() p108_T1 { if true { return (p108_T1{r4.F0, r4.F1}) }; return r4 }()
-return r4
-}
-
-func p108_f5() p108_T1 {
-L7:
-for v6 := range 1 {
-_ = v6
-v6 = v6 * v6 >> 32 | v6 * int(len(id[string]("\x00aé\t")))
-v6 = int(0)
-switch _ = [...]int{v6, v6}[uint(v6)%2]; ((max(id[uint64](uint64(0)), uint64(80), id[uint64](uint64(18446744073709551614)) | uint64(15216711377939379401)) >> (min(id[int32](int32(2)), int32(-20)) & 7) & 3)) {
-case 1:
-if (false && false || (true || false)) {
-return (p108_T1{func() [2]int32 { if false { return ([2]int32{int32(2147483646), int32(2147483646)}) }; return ([2]int32{}) }(), v6 % 16})
-}
-for v8 := range v6 & 3 {
-_ = v8
-v8, v8 = v8, v8
-if (any(bool(id[float64](float64(3)) == float64(3))).(bool)) {
-break L7
-}
-}
-fallthrough
-case 3:
-for v10, v11 := range string(rune(1114112)) {
-_, _ = v10, v11
-v13 := uint8(id[uint8](uint8(1)) / 255)
-_ = v13
-_ = v13
-v13, v13 = v13, v13
-}
-case 0:
-if (((p108_T1{([2]int32{}), int(3)})) != ((p108_T1{([2]int32{1: int32(3)}), int(1)}))) {
-v6 = v6
-} else {
-if (id[uint16](uint16(1)) / 9 > (id[uint16](uint16(24)) * uint16(0b0))) {
-break
-}
-v6 >>= (uint8(id[uint8](uint8(255))) | (id[uint8](uint8(255)) ^ uint8(0)))
-v6 = ((int(id[int8](int8(1))) ^ int(id[int](int(2)))) &^ ((v6 + v6) % 10))
-}
-default:
-for v14 := range v6 & 3 {
-_ = v14
-v14 = (((v6 ^ v14) &^ (v14 % 16)) - max(int(id[uint32](uint32(0))), v6 - v6))
-var v16 bool
-_ = v16
-}
-}
-}
-if true {
-} else {
-v17 := int(int(f2i(float64(float64(1e-3) * float64(id[float64](float64(0)) / id[float64](float64(-7.75)))))))
-_ = v17
-_ = v17
-v17, v17 = int(+id[int64](int64(0x1))), (v17 ^ v17) << (id[uint16](uint16(3)) | uint16(0o3))
-v17 = int(f2i(float64(16777217)))
-}
-return (p108_T1{([2]int32{}), min(id[int](int(32)), int(0x0))})
-}
-
-func p108_f18(a19 float64)  {
-a19 -= a19
-s20 := any(string(string([]rune(id[string]("世\x00éa"))))).(string)
-_ = s20
-b21 := []byte(s20)
-_ = b21
-for i := range b21 { b21[i] ^= 167 }
-out("108.1", s20, string(b21), len([]rune(string(b21))), []rune(s20), string(b21) < s20)
-for i, c := range string(b21) {
-out("108.2", i, c, string(c), string(b21)[i])
-}
-b21 = append(b21, s20...)
-out("108.3", b21, copy(b21, "zz"), string(b21[:min(len(b21), 3)]))
-}
-
-var p108_G23 bool = ((([3]bool{false, false, true})) != (func() [3]bool { if true { return ([3]bool{2: true}) }; return ([3]bool{false, false}) }()))
-
-func p108_main() {
-p108_f18(float64(float64(id[int16](int16(32766))) + float64((id[float64](float64(1.0000001)) * float64(0.5)))))
-p108_f18(float64(float64(-7.75) + -id[float64](float64(-1e30))))
-p108_G23 = !p108_G23
-p108_G23 = p108_G23
-out("108.4", p108_G23)
-}
-
-// program 120
-type p120_T1 int64
-
-func p120_f2() p120_T1 {
-return p120_T1(-60)
-}
-
-func p120_f3() (r4 p120_T1) {
-if ^id[int](int(3)) <= int(f2i(float64(-7.75))) {
-v5 := bool(id[string]("bc\u00e9\U0001F600") == " \xc3\xff\t" || tr("120.1", id[bool](true)))
-_ = v5
-p6 := &v5
-_ = p6
-p7 := &p6
-_ = p7
-**p7 = v5
-out("120.2", v5, *p6)
-*p7 = new(bool)
-out("120.3", p6 == &v5, *p6, *p6 == v5)
-*p6, *p7 = id[string]("éa") >= "\u00e9世", &v5
-out("120.4", *p6, p6 == *p7)
-}
+const k26 = (10 ^ 7)
+out("169.11", uint32(k26), int8(k26), uint64(k26), uintptr(k26), float32(k26), float64(k26), complex128(complex(k26, 1)), complex64(k26 + 2i), k26 < (3.25 * 1e10))
 return
 }
 
-func p120_f8(a9 uint64) (r10 int) {
-func() {
-c := make(chan int)
-_ = c
-go func() {
-defer close(c)
-defer func() { out("120.5", recover()) }()
-runtime.Goexit()
-out("120.6")
-}()
-<-c
-}()
-try("120.8", func() {
-x := string(cut(fmt.Sprint(false)))
+func p169_f27(a28 map[int]string, a29 []p169_T2, a30 p169_T2) (p169_T4, any) {
+a28 = (map[int]string{})
+v31 := ([1]int{})
+_ = v31
+_ = v31
+s32 := string(cut(string("\"\U0001F600\"\xff" + string(cut(string((id[string]("\n世") + "\n\t\"é")))))))
+_ = s32
+b33 := []byte(s32)
+_ = b33
+for i := range b33 { b33[i] ^= 218 }
+out("169.12", s32, string(b33), len([]rune(string(b33))), []rune(s32), string(b33) < s32)
+for i, c := range string(b33) {
+out("169.13", i, c, string(c), string(b33)[i])
+}
+var sb34 strings.Builder
+for i := 3; i > 0; i-- { fmt.Fprintf(&sb34, "%d,", i) }
+out("169.14", sb34.String())
+try("169.16", func() {
+var p *[3]int
+out("169.15", len(p))
+for i := range p { _ = i }
+for _, v := range p { _ = v }
+})
+x35 := uintptr((id[uintptr](uintptr(0xffffffffffffffff)) | uintptr(18446744073709551614)) * (id[uintptr](uintptr(18446744073709551615)) << (id[int16](int16(0x3)) & 127)))
+_ = x35
+out("169.17", x35, int16(x35), uint32(int16(x35)), int8(uint32(int16(x35))))
+out("169.18", float32(x35), float64(x35), float32(float64(x35)))
+x36 := float64(x35) / 3
+_ = x36
+out("169.19", x36, float32(x36), float64(x36), int64(int32(f2i(float64(x36)))), uint8(f2i(float64(x36))))
+return (p169_T4{(p169_T1{F0: ([3]bool{false}), F1: "\U0001F6000a"}), uint(id[uint32](uint32(1908995603))), v31[0] << (id[int8](int8(-103)) & 63), v31[0] << 1}), any(int(v31[0] << 0))
+}
+
+type p169_O45 struct {
+	f  func(int) int
+	gs [2]func() p169_O45
+	n  int
+}
+
+func (o *p169_O45) Add(k int) int {
+	o.n += k
+	return o.n
+}
+
+func p169_f37(a38 int, a39 []bool, a40 map[uint8]int) (r41 uint64, r42 p169_T2) {
+x43 := uint8(id[uint8](uint8(2)) - uint8(112))
+_ = x43
+out("169.20", x43, int32(x43), int16(int32(x43)), int(int16(int32(x43))))
+out("169.21", float32(x43), float64(x43), float32(float64(x43)))
+x44 := float32(x43) / 3
+_ = x44
+out("169.22", x44, float32(x44), float64(x44), int64(int32(f2i(float64(x44)))), uint8(f2i(float64(x44))))
+o46 := p169_O45{n: 7}
+_ = o46
+o46.f = o46.Add
+o46.gs[1] = func() p169_O45 { o46.n *= 2; return o46 }
+h47 := o46.gs[1]()
+_ = h47
+out("169.23", h47.n, h47.gs[0] == nil)
+out("169.24", h47.f(0))
+out("169.25", o46.n, h47.n)
+m48 := map[string]func(...string) func() string{"j": func(a ...string) func() string { return func() string { a[0] += "!"; return strings.Join(a, "-") } }}
+_ = m48
+k49 := []string{"p", "q"}
+_ = k49
+k49f := m48["j"](k49...)
+_ = k49f
+out("169.26", k49f())
+out("169.27", k49, m48["j"]("z")())
+func(f func() int) { defer func() { out("169.28", f()) }(); out("169.29", f()) }(func() int { return o46.Add(1) })
+return
+}
+
+var p169_G50 p169_T1 = (p169_T1{([3]bool{false, false}), string(cut(string(id[string]("\né") + "0")))})
+
+type p169_N53 int
+
+type p169_S54 struct {
+	A p169_N53
+	b int
+	C []p169_N53
+	D map[string]p169_N53
+	E any
+	F *int
+}
+
+type p169_I55 struct{ x int }
+
+func (i p169_I55) String() string { return fmt.Sprintf("<%d>", i.x) }
+
+type p169_S62 struct {
+	X uint
+	Y [2]int8
+}
+
+func p169_main() {
+p169_G50.F0 = p169_G50.F0
+p169_G50.F1 += string(cut(string((" \xff\n" + p169_G50.F1))))
+p169_G50.F1 = string(cut(string(p169_G50.F1)))
+f52 := func(a51 string) p169_T4 {
+v56 := p169_S54{p169_N53(tr("169.30", id[int](int(3)))), id[int](int(2)) &^ int(2), []p169_N53{1, 2}, map[string]p169_N53{"k": 3}, struct{ P, Q int }{1, 2}, nil}
+_ = v56
+fmt.Printf("%s %T\n", "169.31", v56)
+fmt.Printf("%s %v\n", "169.32", v56)
+fmt.Printf("%s %T %T %T %T\n", "169.33", v56.A, v56.C, v56.D, v56.E)
+fmt.Printf("%s %08b\n", "169.34", v56.A)
+for v57 := range seq("169.36", 2) {
+_ = v57
+defer out("169.35", v57)
+v60, v61 := p169_f27((map[int]string{}), ([]p169_T2{id[p169_T2](p169_T2(0b11)) ^ p169_T2(0x2), ^id[p169_T2](p169_T2(47)), p169_T2(len(a51)), p169_T2(17915370040344672547)}), p169_T2(id[uint32](uint32(3636867071)) - uint32('6')))
+_, _ = v60, v61
+_, _ = v60, v61
+out("169.37", v60, v61)
+m63 := map[p169_S62][]int{}
+_ = m63
+m64 := map[string]p169_S62{"a": {v60.F1, [2]int8{1, 2}}}
+_ = m64
+m65 := map[any]map[int]uint{}
+_ = m65
+for i66 := range 4 {
+m63[p169_S62{uint(i66 % 2), [2]int8{int8(i66), 1}}] = append(m63[p169_S62{uint(i66 % 2), [2]int8{int8(i66), 1}}], i66)
+}
+out("169.38", len(m63), m63[p169_S62{0, [2]int8{0, 1}}], m63[p169_S62{}] == nil, m64["a"].Y[uint(v57)%2], m64["b"].X, len(m64["b"].Y))
+m65["s"] = map[int]uint{1: 2}
+m65["s"][1] += 3
+m65["s"][2]--
+out("169.39", m65["s"], m65['a'][1], len(m65))
+c67 := map[int]bool{}
+_ = c67
+for k68 := range 9 { c67[k68] = k68%3 == 0 }
+for k68, v := range c67 { if v { delete(c67, k68) } }
+out("169.40", len(c67), c67)
+}
+return (p169_T4{(p169_T1{p169_G50.F0, p169_G50.F1}), (id[uint](uint(';')) % (id[uint](uint(0)) | 1)), (id[int](int(1)) - int(-7882660384457408937)), int(1<<(id[uint](uint(0o3))&63))})
+}
+v69 := f52(p169_G50.F1)
+_ = v69
+_ = v69
+out("169.41", v69)
+a70 := [2]int{+v69.F3, v69.F3}
+_ = a70
+a71, p72 := a70, &a70
+_, _ = a71, p72
+for i, x := range a70 {
+a70[(i+1)%2] = x
+}
+out("169.42", a70, a71, a70 == a71, *p72 == a70)
+for i, x := range p72 {
+p72[(i+1)%2] = x
+}
+out("169.43", a70, len(p72))
+func(x [2]int) { x[0] = v69.F3; out("169.44", x) }(a70)
+out("169.45", a70)
+g73 := [2][2]int{a71, *p72}
+_ = g73
+g73[1][0], g73[0] = g73[0][1], g73[1]
+out("169.46", g73)
+out("169.47", a70, v69, p169_G50)
+out("169.48", min(float64(id[float32](float32(1e10))), float64(1.0000001), float64(id[float64](float64(0)) + float64(0.5))), max(float64(id[float32](float32(1e10))), float64(1.0000001), float64(id[float64](float64(0)) + float64(0.5))))
+z74 := complex(float64(0), float64(3))
+_ = z74
+z74 = z74*z74 + 5 - 3i
+out("169.49", z74, real(z74), imag(z74), z74 == z74, -z74)
+out("169.50", v69, p169_G50, a70)
+}
+
+// program 170
+type p170_T1 struct {
+	F0 [][3]uint8
+	F1 [2]uint16
+	F2 [2]int16
+	F3 map[int][3]bool
+}
+
+type p170_T2 struct {
+	F0 p170_T1
+}
+
+func p170_f3(a4 float32) [2]uint8 {
+a4 += a4
+a4 = a4
+var v5 string
+_ = v5
+v5 += v5
+v5 = string(cut(string(v5)))
+a4 += float32(any(uint(uint(7608087703350794247))).(uint))
+return ([2]uint8{})
+}
+
+func p170_f6() (r7 map[int]string) {
+r7 = r7
+v8 := string(string([]byte(string(rune(id[int32](int32(1)))))))
+_ = v8
+p9 := &v8
+_ = p9
+p10 := &p9
+_ = p10
+**p10 = "bc0\n"
+out("170.1", v8, *p9)
+*p10 = new(string)
+out("170.2", p9 == &v8, *p9, *p9 == v8)
+*p9, *p10 = v8, &v8
+out("170.3", *p9, p9 == *p10)
+return
+}
+
+var p170_G11 string = "\xff\n"
+
+func p170_main() {
+for v12, v13 := range "\u00e9\xc3" {
+out("170.4", v12, v13)
+try("170.6", func() {
+x := []int{1, 2, 3}
 _ = x
-i := (func() int { if true && true { return int(id[int8](int8(0))) }; return r10 }()) & 3
+i := (int(len(p170_G11))) % 5
 _ = i
-out("120.7", x[i])
+out("170.5", x[i])
 })
-return r10
+x15 := uint16(+(-id[uint16](uint16(2))))
+_ = x15
+out("170.7", x15, int8(x15), int(int8(x15)), uint(int(int8(x15))))
+out("170.8", float32(x15), float64(x15), float32(float64(x15)))
+x16 := float64(x15) / 3
+_ = x16
+out("170.9", x16, float32(x16), float64(x16), int64(int16(f2i(float64(x16)))), uint8(f2i(float64(x16))))
+}
+out("170.10", p170_G11)
+x17 := int8(int8(f2i(float64(1.0000001))))
+_ = x17
+for _, n := range []int8{0, 1, 7, 8, 31, 32, 63, 64, 65} {
+out("170.11", x17<<n, x17>>n, int8(1)<<n - 1, ^x17>>n)
+}
+var fs18 []func() int
+for _, i19 := range []int{int(936424910074588418), int(id[int8](int8(3))), id[int](int(0)) & int(-9223372036854775808)} {
+fs18 = append(fs18, func() int { i19 += 3; return i19 })
+}
+for n, f := range fs18 {
+out("170.12", n, f(), f())
+}
+p170_G11 += p170_G11
+p170_G11 = string(cut(string(p170_G11)))
+out("170.13", p170_G11)
+g20 := 0
+_ = g20
+L21:
+g20++
+{
+var fs22 []func() int
+for i23 := range seq("170.14", 3) {
+fs22 = append(fs22, func() int { i23 += 6; return i23 })
+}
+for n, f := range fs22 {
+out("170.15", n, f(), f())
+}
+x24 := int16((id[int16](int16(35)) << 15))
+_ = x24
+for _, n := range []uint64{0, 1, 7, 8, 31, 32, 63, 64, 127} {
+out("170.16", x24<<n, x24>>n, int16(1)<<n - 1, ^x24>>n)
+}
+}
+if g20 < 2 {
+goto L21
+}
+out("170.17", p170_G11)
+out("170.18", p170_G11)
 }
 
-var p120_G11 int = int(2) * int(id[int](int(1)))
+// program 316
+type p316_T1 int8
 
-func p120_main() {
-x12 := int64(+id[int64](int64(9223372036854775806)))
-_ = x12
-for _, n := range []int32{0, 1, 7, 8, 31, 32, 63, 64, 100} {
-out("120.9", x12<<n, x12>>n, int64(1)<<n - 1, ^x12>>n)
+func p316_f2(a3 p316_T1, a4 float32) (r5 int64) {
+a3, a3 = a3, a3
+if max(id[uint8](uint8(0b11)), uint8(0)) != id[uint8](uint8(1)) ^ uint8(0) {
+g6 := 0
+_ = g6
+L7:
+g6++
+{
+var v8 bool = any(string(string(cut(fmt.Sprint(int64(-100)))))).(string) >= ""
+_ = v8
 }
-out("120.10", p120_G11)
-a13 := [4]int{p120_G11 >> 15, p120_G11 - p120_G11, p120_G11 * p120_G11, p120_G11}
-_ = a13
-a14, p15 := a13, &a13
-_, _ = a14, p15
-for i, x := range a13 {
-a13[(i+1)%4] = x
+if g6 < 1 {
+goto L7
 }
-out("120.11", a13, a14, a13 == a14, *p15 == a13)
-for i, x := range p15 {
-p15[(i+1)%4] = x
-}
-out("120.12", a13, len(p15))
-func(x [4]int) { x[0] = p120_G11; out("120.13", x) }(a13)
-out("120.14", a13)
-g16 := [2][4]int{a14, *p15}
-_ = g16
-g16[1][0], g16[0] = g16[0][1], g16[1]
-out("120.15", g16)
-switch (((id[int64](int64(9223372036854775806)) << (id[uint](uint(1)) & 71) - int64(1<<(id[uint](uint(18446744073709551614))&7))) & 3)) {
-case 2:
-default:
-f17 := func() p120_T1 {
-out("120.17", min(id[int32](int32(0o17777777777)) | int32(-2147483648), int32(f2i(float64(0))), int32(id[uint8](uint8(2))), func() int32 { if true { return int32(3) }; return int32(3) }()), max(id[int32](int32(0o17777777777)) | int32(-2147483648), int32(f2i(float64(0))), int32(id[uint8](uint8(2))), func() int32 { if true { return int32(3) }; return int32(3) }()))
-z18 := complex(float64(1), float64(-4))
-_ = z18
-z18 = z18*z18 + 1 - 3i
-out("120.18", z18, real(z18), imag(z18), z18 == z18, -z18)
-return p120_T1(f2i(float64(1e10))) % 9223372036854775807
-}
-v19 := f17()
-_ = v19
-_ = v19
-out("120.19", v19)
-v20 := f17()
-_ = v20
-_ = v20
-out("120.20", v20)
-}
-try("120.21", func() {
-panic(error(nil))
-})
-s21 := []int{[...]int{int(93), p120_G11}[uint(p120_G11)%2], p120_G11, id[int](int(3)) % 100, a13[2] &^ a13[uint(p120_G11)%4], int(3) ^ a13[3], a13[3]}
-_ = s21
-s22 := s21[4:6:6]
-_ = s22
-out("120.22", s22, len(s22), cap(s22))
-c24 := cap(s22)
-_ = c24
-s22 = append(s22, p120_G11, a13[uint(p120_G11)%4], int(id[uint64](uint64(16230192005921749948))))
-if len(s22) > c24 {
-s22 = clip(s22)
-}
-out("120.23", copy(s21[1:], s21[6:]))
-c25 := cap(s22)
-_ = c25
-s22 = append(s22, a13[uint(p120_G11)%4], p120_G11 >> (p120_G11 & 7))
-if len(s22) > c25 {
-s22 = clip(s22)
-}
-out("120.24", s21, s22, len(s22), cap(s22))
-s23 := append([]int(nil), s22...)
-_ = s23
-_ = s23
-L28:
-for _, v27 := range a13 {
-_ = v27
-if (!false) {
-continue L28
-}
-switch x29 := any(([][3]uint8)(([][3]uint8{([3]uint8{2: uint8(0)}), ([3]uint8{2: uint8(0o62)}), ([3]uint8{2: uint8(0b11)})}))).(type) {
-case [][3]uint8:
-_ = x29
-out("120.25", x29)
-case nil:
-out("120.26", x29)
-default:
-out("120.27", fmt.Sprintf("%T", x29))
-}
-var v30 int = a13[0] << (uint64(id[uint16](uint16(2))) &^ (id[uint64](uint64(1)) >> (id[int16](int16(1)) & 127)) & 71)
-_ = v30
-}
-try("120.29", func() {
-m := map[any]int{1: 2}
-_ = m
-k := any(map[int]int{})
-_ = k
-out("120.28", m[k])
-})
-out("120.30", s21, p120_G11, a13)
-out("120.31", a13, p120_G11, s21)
-}
-
-// program 128
-type p128_T1 int32
-
-type p128_T2 struct {
-	F0 uint64
-	F1 p128_T1
-}
-
-type p128_T3 uint16
-
-type p128_T4 struct {
-	F0 int
-	F1 p128_T3
-	F2 int
-}
-
-func p128_f5(a6 [1]bool, a7 string) (r8 uint) {
-for v9, v10 := range string([]byte(a7)) {
+for v9, v10 := range string(cut(fmt.Sprint(any(int64(int64(2))).(int64)))) {
 _, _ = v9, v10
-if v12 := int(int(id[uint](uint(3))) / (-9223372036854775808)); v12 == v12 && (!a6[0]) {
-for v13 := range v9 & 3 {
-_ = v13
-if ((((p128_T2{F1: p128_T1(-2147483648)})) == ((p128_T2{uint64(3), p128_T1(0)})))) {
-continue
-}
-v10 = v10 ^ int32(any(int32(v10)).(int32))
-if (a6[r8%1] || a6[0]) {
-break
+var v12 bool = ((any(([1]int)(([1]int{int(9223372036854775807)})))) != (any(([2]uint32)(([2]uint32{uint32(0)})))) && a3 + a3 != p316_T1(id[int16](int16(1))))
+_ = v12
+for v13 := int(0); v13 < 1; v13++ {
+a3, r5 = a3, int64(f2i(float64(0x1.8p1))) | r5
 }
 }
-a6[0], v9 = func() bool { if a6[uint(v9)%1] { return (any(string(a7))) != (any(p128_T3(p128_T3(1)))) }; return a6[uint(v12)%1] }(), int(id[int16](int16(32766)) - int16(3))
 } else {
-switch (id[string]("xyz\t\xe4\xb8")) {
-case "b":
-v12 = v12 / ((v9 + v9) | 1)
-v15 := ([4]p128_T2{(p128_T2{uint64(id[uintptr](uintptr(2))), [...]p128_T1{p128_T1(2), p128_T1(0b1111111111111111111111111111111)}[uint(v10)%2]}), (p128_T2{F1: p128_T1(-46860851), F0: uint64(3)}), (p128_T2{id[uint64](uint64(0)) | uint64(15712613002009643894), id[p128_T1](p128_T1(2)) | p128_T1(3)})})
-_ = v15
-_ = v15
-case "é":
-v12, v12 = v12, v12
-case "a":
-v12 -= v12
-if (a6[0]) {
-continue
+r5 = (r5 | (r5 * r5)) >> (func() uint8 { if false { return id[uint8](uint8(75)) << 0 }; return id[uint8](uint8(0)) * uint8(1) }() & 71)
 }
+a3 = a3 >> 0
+return r5
+}
+
+func p316_f15(a16 p316_T1) (r17 p316_T1, r18 uint64) {
+v19 := ([4][3]uint64{([3]uint64{r18, r18, r18})})
+_ = v19
+_ = v19
+v19[uint(a16)%4], v19[0] = ([3]uint64{v19[uint(a16)%4][0], r18}), ([3]uint64{2: +r18})
+var v20 []p316_T1 = ([]p316_T1{})
+_ = v20
+return a16 << (id[int](int(3)) & 63) % (^id[p316_T1](p316_T1(3)) | 1), (id[uint64](uint64(18446744073709551615)) << 63) / 9
+}
+
+var p316_G21 int = int(len(string(rune(id[int32](int32(0x0))))))
+
+func p316_main() {
+var v22 float64 = float64(float64((float64(id[uint8](uint8(0))) / float64(id[float64](float64(1e-3)) + float64(0.5)))) + float64(3))
+_ = v22
+g23 := 0
+_ = g23
+L24:
+g23++
+{
+m25 := map[[2]uint8]uint8{[2]uint8{0, 2}: id[uint8](uint8(23)) << (id[int64](int64(9223372036854775807)) & 63), [2]uint8{1, 0}: uint8(3)}
+_ = m25
+delete(m25, [2]uint8{3, 1})
+m25[[2]uint8{2, 0}] = +uint8(id[p316_T1](p316_T1(3)))
+m25[[2]uint8{2, 0}] -= id[uint8](uint8(0b11111111)) &^ uint8(2)
+m25[[2]uint8{0, 2}]++
+out("316.1", len(m25))
+n26 := 0
+_ = n26
+for k, v := range m25 {
+_, _ = k, v
+n26 += len(fmt.Sprint(k, v))
+}
+out("316.2", n26, len(m25))
+clear(m25)
+out("316.3", len(m25))
+c27 := make(chan p316_T1, 2)
+_ = c27
+c27 <- id[p316_T1](p316_T1(-29)) / (id[p316_T1](p316_T1(-128)) | 1)
+c27 <- p316_T1(0x0)
+out("316.4", len(c27), <-c27, <-c27)
+var d28 <-chan p316_T1 = c27
+close(c27)
+_, okd28 := <-d28
+_, _ = 0, okd28
+out("316.5", okd28)
+}
+if g23 < 4 {
+goto L24
+}
+out("316.6", v22, p316_G21)
+v22, p316_G21 = max(id[float64](float64(1e-3)), min(id[float64](float64(1e10)), v22)), p316_G21
+c29, c30 := make(chan int, 1), make(chan string, 1)
+_, _ = c29, c30
+var n31 chan int
+_ = n31
+close(c29)
+c30 <- "q"
+L33:
+for i32 := 0; ; i32++ {
+select {
+case <-c29:
+c29 = nil
+case x := <-c30:
+_ = x
+default:
+break L33
+}
+if i32 > 5 { break }
+}
+out("316.7", len(c30))
+s34 := []int32{id[int32](int32(2)) &^ int32(0o0), id[int32](int32(-2147483648)) << (id[int16](int16(0)) & 127), id[int32](int32(0x0)) << 31, id[int32](int32(1)) ^ int32(2147483647), tr("316.8", id[int32](int32(1)))}
+_ = s34
+s35 := s34[4:4:5]
+_ = s35
+out("316.9", s35, len(s35), cap(s35))
+s34[1] = func() int32 { if true { return int32(2147483647) }; return int32(2147483647) }()
+out("316.10", [0]int32(s34[:0]), *(*[0]int32)(s34))
+out("316.11", copy(s34[2:], s34[4:]))
+s35 = clip(append(clip(s35), s34...))
+out("316.12", s34, s35, len(s35), cap(s35))
+s36 := append([]int32(nil), s35...)
+_ = s36
+_ = s36
+out("316.13", s34, v22, p316_G21)
+}
+
+// program 347
+type p347_T1 struct {
+	F0 string
+	F1 [3]bool
+	F2 [2]int
+	F3 bool
+}
+
+type p347_T2 struct {
+	F0 p347_T1
+	F1 p347_T1
+	F2 [4]uint8
+}
+
+type p347_T3 struct {
+	F0 p347_T2
+	F1 [1]float32
+}
+
+func p347_f4(a5 int64) int32 {
+for v6 := int(0); v6 < 2; v6++ {
+w8 := 0
+_ = w8
+for w8 < 3 {
+w8++
+g10 := 0
+_ = g10
+L11:
+g10++
+{
+a5++
+a5, a5 = a5, a5
+v12 := string(string(cut(string(string(cut(string(string(cut(string(id[string]("axyz\n") + "\""))) + string(cut(string(id[string](" é\xe4\xb8") + "\x00\u00e9a")))))) + string(cut(fmt.Sprint("\xed\xa0\x80")))))))
+_ = v12
+_ = v12
+}
+if g10 < 4 {
+goto L11
+}
+w13 := 0
+_ = w13
+for w13 < 1 {
+w13++
+v6 := (p347_T1{F0: string(cut(string(string([]rune(id[string](""))) + string(rune(id[int32](int32(0))))))), F3: (func() bool { if false { return false }; return false }() || any(bool(false)).(bool))})
+_ = v6
+_ = v6
 }
 w16 := 0
 _ = w16
-for w16 < 4 {
+for w16 < 5 {
 w16++
-r8--
+a5 -= a5 << (a5 % (id[int64](int64(-9223372036854775808)) | 1) & 127)
+a5++
+a5 >>= -id[uint8](uint8(255)) ^ ^id[uint8](uint8(1))
 }
 }
 }
-return uint(len(string(rune(id[int32](int32(0))))))
-}
-
-func p128_f18(a19 [4]uint16, a20 p128_T3, a21 bool) (uint32, p128_T4) {
-m22 := map[string][2]uintptr{"\xff": ([2]uintptr{uintptr(2), uintptr(2)}), "é": ([2]uintptr{uintptr(2), uintptr(2)})}
-_ = m22
-m22["é"] = ([2]uintptr{uintptr(1<<(id[uint](uint(0))&7)), uintptr(len(id[string]("\U0001F600 ")))})
-delete(m22, "k1")
-out("128.1", len(m22))
-out("128.2", m22)
-n23 := 0
-_ = n23
-for k, v := range m22 {
-_, _ = k, v
-n23 += len(fmt.Sprint(k, v))
-}
-out("128.3", n23, len(m22))
-switch x24 := func() any { if func() bool { if a21 { return a21 }; return true }() { return any(([3]float64)(([3]float64{float64(1)}))) }; return any(uint16(a19[1])) }().(type) {
-case map[[2]uint8]int32:
-_ = x24
-s25 := []p128_T3{p128_T3(1<<(id[uint](uint(1572679745073150334))&63)), p128_T3(93), [...]p128_T3{p128_T3(3), p128_T3(0), p128_T3(0)}[a20%3], a20, (a20 & p128_T3(3)), a20}
-_ = s25
-s26 := s25[4:4:6]
-_ = s26
-out("128.4", s26, len(s26), cap(s26))
-c28 := cap(s26)
-_ = c28
-s26 = append(s26, p128_T3(id[int8](int8(127))), a20)
-if len(s26) > c28 {
-s26 = clip(s26)
-}
-out("128.5", s25, s26, len(s26), cap(s26))
-s27 := append([]p128_T3(nil), s26...)
-_ = s27
-_ = s27
-default:
-out("128.6", fmt.Sprintf("%T", x24))
-}
-return uint32(0b10), (p128_T4{F0: id[int](int(-9223372036854775808)) | int(2), F2: id[int](int(9223372036854775806)) | int(2), F1: (p128_T3(0) & a20)})
+a5 = a5
+a5--
+return int32(id[uintptr](uintptr(2)) % 2)
 }
 
-var p128_G29 [1]int = ([1]int{})
-
-var p128_G30 map[[2]uint8]int = (map[[2]uint8]int{[2]uint8{0, 4}: int(-7870743730721156493)})
-
-var p128_G31 map[string]int32 = (map[string]int32{})
-
-type p128_A38 struct {
-	X uint
-	Y string
-}
-
-func (a p128_A38) Get(x uint) uint {
-	return ^(id[uint](uint(2)) % (a.X | 1))
-}
-
-func (a *p128_A38) Set(x uint) {
-	a.X, a.Y = uint(18446744073709551614), func() string { if (any(float32(float32(1e-3)))) == (any(([1]bool)(([1]bool{false})))) { return string(cut(string((a.Y + a.Y)))) }; return string(cut(string(a.Y + "\n世xyza"))) }()
-}
-
-func (a p128_A38) Name() string { return fmt.Sprint("A", a.X) }
-
-type p128_B39 struct {
-	p128_A38
-	Z int
-}
-
-type p128_C40 struct {
-	N string
-	*p128_B39
-	X int8
-}
-
-type p128_I41 interface {
-	Get(uint) uint
-	Name() string
-}
-
-func (b *p128_B39) Name() string { return fmt.Sprint("B", b.Z, b.p128_A38.Name()) }
-
-func p128_main() {
-for v32, v33 := range string(cut(string(string([]rune(id[string]("0\xed\xa0\x80\xc3"))) + "\xed\xa0\x80"))) {
-out("128.7", v32, v33)
-func() {
-defer func() { out("128.8", recover()) }()
-defer func() {
-defer func() { out("128.9", recover()) }()
-panic("inner")
-}()
-panic(int(id[int16](int16(0b111111111111111))))
-}()
-}
-out("128.10", p128_G31, p128_G29)
-w35 := 0
-_ = w35
-for w35 < 5 {
-w35++
-var v37 p128_T4 = (p128_T4{min(int(id[uint16](uint16(0b10100101000111))), p128_G29[uint(w35)%1] - p128_G29[uint(w35)%1]), p128_T3(len(string(cut(string(id[string]("") + "\u00e9\xff\""))))), w35})
-_ = v37
-}
-out("128.11", p128_G29, p128_G31)
-c42 := p128_C40{"n", &p128_B39{p128_A38{id[uint](uint(18446744073709551614)) | uint(1), string(rune(55296))}, 5}, 3}
-_ = c42
-g43 := c42.Get
-_ = g43
-h44 := c42.Set
-_ = h44
-c42.Set(uint(len(id[string]("\xff\xff"))))
-out("128.12", c42.p128_B39.X, c42.X, c42.Y, c42.Z, c42.Name())
-out("128.13", g43(+id[uint](uint(18446744073709551614))))
-h44(p128_f5(([1]bool{}), "\xff世\t"))
-out("128.14", c42.p128_A38.X, c42.Get(1))
-var i45 p128_I41 = &c42
-g43i := i45.Get
-_ = g43i
-c42.Set(uint(len(id[string]("xyz"))))
-out("128.15", i45.Name(), i45.Get(2), g43i(2))
-d46 := c42
-_ = d46
-d46.Y = func() string { if false { return "世\x00" }; return "\xff\U0001F600" }()
-d46.Z++
-out("128.16", c42.Y, d46.Y, c42.Z, d46.Z)
-out("128.17", p128_A38.Get(p128_A38{min(id[uint](uint(18446744073709551614)), uint(3348904688595930148)), string(rune(1114112))}, 3), (*p128_A38).Name(&c42.p128_A38), "")
-out("128.18", p128_G31, p128_G29)
-x47 := int32(id[int32](int32(0)) / 1 ^ int32(id[int64](int64(-9223372036854775808))))
-_ = x47
-out("128.19", x47, uint(x47), uint8(uint(x47)), uint32(uint8(uint(x47))))
-out("128.20", float32(x47), float64(x47), float32(float64(x47)))
-x48 := float32(x47) / 3
-_ = x48
-out("128.21", x48, float32(x48), float64(x48), int64(int16(f2i(float64(x48)))), uint8(f2i(float64(x48))))
-func() {
-defer func() { out("128.22", recover()) }()
-defer recover()
-defer panic(id[int](int(0b111111111111111111111111111111111111111111111111111111111111110)) >> (id[int8](int8(3)) & 7))
-}()
-switch {
-case (any(uint16(uint16(24428)))) == (any(float32(float32(-1e30)))):
-s49 := []p128_T2{(p128_T2{uint64(18446744073709551614), p128_T1(-265376781)}), (p128_T2{uint64(18446744073709551615), p128_T1(0o2)}), any(p128_T2((p128_T2{F0: uint64(1)}))).(p128_T2), (p128_T2{F0: uint64(0x2)})}
-_ = s49
-s50 := s49[2:4]
-_ = s50
-out("128.23", s50, len(s50), cap(s50))
-clear(s49[3:])
-out("128.24", copy(s49[0:], s49[1:]))
-out("128.25", s49, s50, len(s50), cap(s50))
-s51 := append([]p128_T2(nil), s50...)
-_ = s51
-_ = s51
-s52 := make([][]p128_T2, 3)
-_ = s52
-for i := range s52 {
-s52[i] = append(s52[i], s49...)
-s52[i][i] = (p128_T2{F0: uint64(9060324296033481292)})
-}
-out("128.26", s52)
-}
-m53 := map[float32]int{}
-_ = m53
-n54 := float32(math.NaN())
-_ = n54
-m53[n54] = 1
-m53[n54] = 2
-m53[0] = p128_G29[0]
-m53[float32(math.Copysign(0, -1))]++
-delete(m53, n54)
-n55 := 0
-_ = n55
-for k, v := range m53 {
-if k != k {
-n55 += v
-}
-}
-_, o56 := m53[n54]
-_, _ = 0, o56
-out("128.27", len(m53), n55, o56, m53[0])
-a57 := [2]float32{n54, 1}
-_ = a57
-out("128.28", a57 == a57, any(a57) == any(a57), min(n54, 1), max(1, n54))
-out("128.29", p128_G29, p128_G31)
-}
-
-// program 262
-type p262_T1 struct {
-	F0 string
-	F1 bool
-	F2 uint8
-	F3 string
-}
-
-func p262_f2(a3 [1]int, a4 uint64) (r5 p262_T1) {
-for v6 := uint8(0); v6 < 4; v6++ {
-for v8, v9 := range string(cut(string(r5.F3 + r5.F0))) {
-_, _ = v8, v9
-if a3[a4%1] | v8 > int(0) * v8 {
-v6 := string(string(cut(fmt.Sprint(int16(uint16(id[uint16](uint16(0o2))))))))
-_ = v6
-_ = v6
-var v12 bool = r5.F1
-_ = v12
-} else if (r5.F1) {
-v9 = v9
-}
-a4 = uint64(int8(id[uintptr](uintptr(18446744073709551615)) >> (id[int64](int64(3)) & 127)))
-}
-}
-var v13 p262_T1 = r5
-_ = v13
+func p347_f18(a19 int) (r20 uintptr, r21 map[bool]float64) {
+var f22, g23 func(int) int
+f22 = func(n int) int { if n <= 0 { return 3 }; return g23(n-1) + n }
+g23 = func(n int) int { if n <= 0 { return 6 }; return f22(n-1) * 2 }
+m24 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
+_ = m24
+out("347.1", f22(6), m24["sum"](1, 2, a19), m24["n"](), m24["n"]([]int{1, 2}...), m24["x"] == nil)
+var v25 []int8 = ([]int8{})
+_ = v25
 return
 }
 
-func p262_f14(a15 []int32, a16 p262_T1, a17 map[[2]uint8]string) p262_T1 {
-x18 := []int{1, 2, 3}
-_ = x18
-ix18 := 0
-_ = ix18
-ix18, x18[ix18] = 1, 9
-x18[0], x18[1], x18[2] = x18[2], x18[0], x18[1]
-out("262.1", x18, ix18)
-func() {
-var f func()
-defer func() { out("262.2", recover() != nil) }()
-defer f()
-out("262.3", f == nil)
-}()
-c19, c20 := make(chan int, 1), make(chan string, 1)
-_, _ = c19, c20
-var n21 chan int
-_ = n21
-select {
-case n21 <- 1:
-case x := <-c19:
-out("262.4", x)
+var p347_G26 p347_T1 = (p347_T1{string(cut(string(id[string](" \U0001F600\x00\u00e9") + "\xc3"))), ([3]bool{0: false}), ([2]int{int(7194319950189846249)}), id[float32](float32(0.1)) <= float32(3)})
+
+var p347_G27 p347_T3 = (p347_T3{F0: (p347_T2{(p347_T1{F3: true, F1: ([3]bool{true, true})}), (p347_T1{F3: false, F1: ([3]bool{false, true, false}), F2: ([2]int{int(0x7ffffffffffffffe)})}), ([4]uint8{uint8(1)})})})
+
+type p347_I28 interface{ Area(int) int }
+
+type p347_A29 struct{ w, h int }
+
+func (a p347_A29) Area(k int) int { return a.w*a.h + k }
+
+type p347_B30 struct{ r []int }
+
+func (b *p347_B30) Area(k int) int { if b == nil { return -k }; b.r = append(b.r, k); return len(b.r) }
+
+type p347_F31 func(int) int
+
+func (f p347_F31) Area(k int) int { return f(k) * 2 }
+
+type p347_N35 uint
+
+type p347_S36 struct {
+	A p347_N35
+	b p347_T1
+	C []p347_N35
+	D map[string]p347_N35
+	E any
+	F *int
+}
+
+type p347_I37 struct{ x int }
+
+func (i p347_I37) String() string { return fmt.Sprintf("<%d>", i.x) }
+
+func p347_va46(k int, xs ...p347_T1) (int, bool, []p347_T1) {
+	if len(xs) > 0 && k > 0 {
+		xs[0] = xs[len(xs)-1]
+	}
+	return len(xs), xs == nil, xs
+}
+
+func p347_main() {
+x32 := []p347_I28{p347_A29{2, 2}, &p347_B30{}, (*p347_B30)(nil), p347_F31(func(k int) int { return k + 8 }), nil}
+_ = x32
+for i, x33 := range x32 {
+switch y := x33.(type) {
+case nil:
+out("347.2", i, y == nil)
+case p347_A29:
+y.w++
+out("347.3", i, y.w, y.Area(1), x33.Area(1), x33 == p347_I28(p347_A29{1, 2}))
+case *p347_B30:
+out("347.4", i, y == nil, x33 == nil, y.Area(2), x33.Area(3), x33 == x33)
 default:
-out("262.5", "none")
+out("347.5", i, x33.Area(4))
 }
-for v22, v23 := range string([]byte(a16.F3)) {
-out("262.6", v22, v23)
-f27 := func(a25 float64, a26 [3]int16) int8 {
-for v28, v29 := uint8(0), uint8(6); v28 < v29; v28, v29 = v28+1, v29-1 {
-a25 = a25
-a25, a26[v28%3] = a25, (a26[1] | int16(-22145)) & ^id[int16](int16(3))
 }
-a16.F2--
-f31 := func() [4]bool {
-a16.F0 += string([]byte(id[string]("")))
-a16.F0 = string(cut(string(a16.F0)))
-v23 = int32((a16.F2 - uint8(2)) * a16.F2)
-return ([4]bool{})
-}
-v32 := f31()
-_ = v32
-_ = v32
-out("262.7", v32)
-return int8(len(string(cut(string(a16.F0 + a16.F3)))))
-}
-v33 := f27(float64((-id[float64](float64(0)) * float64(id[float64](float64(-7.75)) - float64(-7.75)))), ([3]int16{id[int16](int16(1)) + int16(0), id[int16](int16(-32768)) << (id[int16](int16(-32768)) & 63)}))
-_ = v33
-_ = v33
-out("262.8", v33)
-a16.F2--
-}
-return a16
-}
-
-func p262_f34(a35 p262_T1) (string, string) {
-a35.F3 = a35.F3
-v36 := p262_f14(([]int32{id[int32](int32(2147483646)) ^ int32(2147483646), id[int32](int32(-1152442453)) - int32(0o3), int32(0), int32(id[uint16](uint16(65534)))}), a35, (map[[2]uint8]string{[2]uint8{0, 1}: string(cut(string(a35.F3 + a35.F0))), [2]uint8{1, 5}: tr("262.9", a35.F0)}))
-_ = v36
-_ = v36
-out("262.10", v36)
-v36 = (p262_T1{F2: max(tr("262.11", id[uint8](uint8(0))), any(uint8(a35.F2)).(uint8), a35.F2 / 7), F0: string(rune(int32(id[uintptr](uintptr(0b10))))), F1: a35.F3 >= string(cut(fmt.Sprint(int(0o777777777777777777776)))), F3: string(rune(id[int32](int32(-2147483648)) << 31))})
-var v37 *[2]bool = ptrto(([2]bool{}))
-_ = v37
-a35.F3 = tr("262.12", a35.F3)
-return string(cut(string(v36.F0 + string([]rune(v36.F0))))), string(rune(65))
-}
-
-func p262_f38(a39 uint32)  {
-try("262.13", func() {
-defer func() { panic(fmt.Sprint((id[int](int(-9223372036854775808)) % 10 &^ int('K')), recover())) }()
-panic(1)
-})
-a39 = (a39 - -id[uint32](uint32(4294967295))) ^ a39
-a39 &= id[uint32](uint32(3)) << 32 >> (id[uint8](uint8(0)) | uint8(254))
-g40 := 0
-_ = g40
-L41:
-g40++
-{
-s42 := []int{5, 6, 7, 8}
-_ = s42
-out("262.16", s42[tr("262.14", 0):2+1], append(s42[:1:1+1], tr("262.15", 0)))
-func() {
-c := make(chan int)
-_ = c
-go func() {
-defer close(c)
-defer func() { out("262.17", recover()) }()
-runtime.Goexit()
-out("262.18")
-}()
-<-c
-}()
-}
-if g40 < 4 {
-goto L41
-}
-out("262.25", tr("262.19", 0) + tr("262.20", 0)*tr("262.21", 2), tr("262.22", 0) - (tr("262.23", 1) - tr("262.24", 0)))
-}
-
-var p262_G43 int = int(-93)
-
-func p262_main() {
-p262_G43 = (([...]int{p262_G43, p262_G43, p262_G43}[uint(p262_G43)%3] - p262_G43) & p262_G43)
-c44 := make(chan int, 3)
-_ = c44
-c44 <- 1; c44 <- 2; c44 <- 3
-out("262.26", <-c44*100 + <-c44*10 + <-c44)
-out("262.27", p262_G43)
-try("262.29", func() {
-var k func(int) bool
-for i := range func(y func(int) bool) { k = y; y(1) } {
-out("262.28", i)
-}
-k(3)
-})
-out("262.30", p262_G43)
-try("262.33", func() {
-for i := range seq("262.31", 3) {
-for j := range seq("262.32", 3) {
+try("347.6", func() { out("347.7", x32[3] == x32[2]) })
+_, o34 := any(p347_A29{}).(p347_I28)
+_, _ = 0, o34
+out("347.8", o34)
+v38 := p347_S36{p347_N35(uint(id[uint64](uint64(7533373003367369704)))), p347_G27.F0.F0, []p347_N35{1, 2}, map[string]p347_N35{"k": 3}, error(nil), nil}
+_ = v38
+fmt.Printf("%s %#v\n", "347.9", v38)
+fmt.Printf("%s %v\n", "347.10", v38)
+fmt.Printf("%s %T %T %T %T\n", "347.11", v38.A, v38.C, v38.D, v38.E)
+fmt.Printf("%s %d\n", "347.12", v38.C)
+try("347.15", func() {
+for i := range seq("347.13", 3) {
+for j := range seq("347.14", 3) {
 if j == 1 { panic(fmt.Sprint(i, j)) }
 }
 }
 })
-out("262.34", p262_G43)
-p262_G43 >>= id[uint8](uint8(0xff))
-p262_G43, p262_G43 = p262_G43, p262_G43
-out("262.35", p262_G43)
+out("347.16", p347_G26, p347_G27)
+v39, v40 := p347_f18(any(int(p347_G26.F2[1] + p347_G26.F2[0])).(int))
+_, _ = v39, v40
+_, _ = v39, v40
+out("347.17", v39)
+out("347.18", v39, p347_G27, p347_G26)
+m41 := map[float32]int{}
+_ = m41
+n42 := float32(math.NaN())
+_ = n42
+m41[n42] = 1
+m41[n42] = 2
+m41[0] = p347_G26.F2[0] % (p347_G26.F2[v39%2] | 1)
+m41[float32(math.Copysign(0, -1))]++
+delete(m41, n42)
+n43 := 0
+_ = n43
+for k, v := range m41 {
+if k != k {
+n43 += v
+}
+}
+_, o44 := m41[n42]
+_, _ = 0, o44
+out("347.19", len(m41), n43, o44, m41[0])
+a45 := [2]float32{n42, 1}
+_ = a45
+out("347.20", a45 == a45, any(a45) == any(a45), min(n42, 1), max(1, n42))
+try("347.22", func() {
+x := string(cut(string(p347_G26.F0 + p347_G26.F0)))
+_ = x
+i := (+int(len(id[string]("\"\xe4\xb8")))) & 3
+_ = i
+out("347.21", x[i])
+})
+s47 := []p347_T1{(p347_T1{"a\n", p347_G26.F1, ([2]int{p347_G26.F2[0]}), false}), (p347_T1{F0: p347_G26.F0, F1: ([3]bool{true, p347_G26.F3, p347_G26.F1[0]}), F2: p347_G26.F2, F3: p347_G26.F3})}
+_ = s47
+a48, b49, c50 := p347_va46(1, s47...)
+_, _, _ = a48, b49, c50
+out("347.23", a48, b49, c50, s47)
+a48, b49, _ = p347_va46(1)
+out("347.24", a48, b49)
+a48, b49, c50 = p347_va46(0, (p347_T1{F3: true, F1: p347_G26.F1, F2: p347_G26.F2}))
+out("347.25", a48, b49, c50)
+out(fmt.Sprint(p347_va46(1, nil...)))
+out("347.26", v39, p347_G27, p347_G26)
+out("347.27", p347_G27, v39, p347_G26)
 }
 
-// program 311
-type p311_T1 uint
-
-type p311_T2 uintptr
-
-type p311_T3 int8
-
-func p311_f4(a5 int32, a6 p311_T2) string {
-switch (string(func(s7 string, n uint) string { return s7[n%uint(len(s7)+1):] }(string(cut(string((id[string]("\x00\n\U0001F600") + "bc")))), uint(len(id[string]("\xe4\xb8xyz\xc3bc")))))) {
-case "é":
-fallthrough
-default:
-a6 = p311_T2(func() int16 { if p311_T2(740282359396993405) <= a6 { return id[int16](int16(-44)) + int16(-32768) }; return ^id[int16](int16(-25)) }())
-switch {
-case a6 >> 15 != a6 & a6:
-}
-}
-v8 := uint8((uint8(a6) * (id[uint8](uint8(254)) >> (id[int8](int8(3)) & 127)) ^ uint8(2) & (id[uint8](uint8(0)) * uint8(0x3))))
-_ = v8
-_ = v8
-return ""
+// program 356
+type p356_T1 struct {
+	F0 float64
+	F1 [2]int
 }
 
-func p311_f9(a10 uintptr, a11 p311_T1, a12 uintptr) (r13 p311_T1) {
-a12, a11 = uintptr(id[int64](int64(672878502810971830)) << 15), [...]p311_T1{a11 &^ r13, id[p311_T1](p311_T1(2)) % 5, r13}[a12%3]
-a12 = func() uintptr { if ((([4]int{0: int(-4037353373184305114)})) != (([4]int{int(-9223372036854775808), int(9223372036854775806)}))) { return a12 * a12 }; return a12 }()
-r13, a12 = max(max(id[p311_T1](p311_T1(0)), p311_T1(2)), p311_T1(id[int](int(9223372036854775806)))), a12 &^ uintptr(id[int8](int8(1)))
+func p356_f2() int8 {
 {
-if ((any(string(""))) != (any(p311_T1(a11)))) {
-r13 = r13
-goto L15
+if (!(((p356_T1{F1: ([2]int{int(2)})})) == ((p356_T1{float64(1e-3), ([2]int{int('&')})})))) {
+goto L4
 }
 {
-v16 := ([4]int{id[int](int(6629950463708303178)) * int(0x7fffffffffffffff) & (id[int](int(9223372036854775807)) ^ int(0))})
-_ = v16
-_ = v16
-a10 = any(uintptr(a10)).(uintptr)
 }
-L15:
+L4:
 ;
 }
-return r13 >> id[uint32](uint32(0o37777777777)) | a11
+for v5 := uint8(0); v5 < 2; v5++ {
+}
+return int8(len(id[string]("")))
 }
 
-func p311_f17(a18 [1]uint) (r19 [][3]uint16) {
-L22:
-for v20, v21 := int(0), int(6); v20 < v21; v20, v21 = v20+1, v21-1 {
-v23 := int8(int8(id[p311_T2](p311_T2(3)) & p311_T2(3)) + int8(id[p311_T3](p311_T3(-128)) & p311_T3(126)))
-_ = v23
-_ = v23
-if (!((([1]uint32{uint32(691747788)})) == (([1]uint32{uint32(0)})))) {
+func p356_f7(a8 [4]float32, a9 any, a10 p356_T1) p356_T1 {
+try("356.2", func() {
+var x any = any(p356_T1(a10))
+out("356.1", x.(bool))
+})
+a11 := byInt{{a10.F1[1], 0}, {a10.F1[1] / 3, 1}, {int(len(id[string](""))), 2}, {a10.F1[0], 3}}
+_ = a11
+sort.SliceStable(a11, func(i, j int) bool { return a11[i].k > a11[j].k })
+out("356.3", a11)
+out("356.4", sort.Search(1, func(i int) bool { return i*i >= 34 }))
+return a10
+}
+
+func p356_f12(a13 p356_T1)  {
+s14 := []p356_T1{(p356_T1{float64(-1e30), a13.F1}), a13, a13, (p356_T1{a13.F0, a13.F1})}
+_ = s14
+s15 := s14[3:3]
+_ = s15
+out("356.5", s15, len(s15), cap(s15))
+s15 = clip(append(clip(s15), s14...))
+s15 = clip(append(clip(s15), s14...))
+out("356.6", s14, s15, len(s15), cap(s15))
+s16 := append([]p356_T1(nil), s15...)
+_ = s16
+_ = s16
+s17 := make([][]p356_T1, 2)
+_ = s17
+for i := range s17 {
+s17[i] = append(s17[i], s14...)
+s17[i][i] = (p356_T1{a13.F0, ([2]int{})})
+}
+out("356.7", s17)
+a13.F1[1] = -int(id[int8](int8(2)) + int8('H'))
+}
+
+var p356_G18 string = "\n \"世"
+
+func p356_va22(k int, xs ...float64) (int, bool, []float64) {
+	if len(xs) > 0 && k > 0 {
+		xs[0] = xs[len(xs)-1]
+	}
+	return len(xs), xs == nil, xs
+}
+
+func p356_main() {
+var w19 sync.WaitGroup
+var mu21 sync.Mutex
+x20 := map[int]int{}
+_ = x20
+for i := range 3 {
+w19.Add(1)
+go func() {
+defer w19.Done()
+mu21.Lock()
+defer mu21.Unlock()
+x20[i%3] += i
+}()
+}
+w19.Wait()
+out("356.8", x20)
+s23 := []float64{float64(1), max(id[float64](float64(1e10)), float64(16777217))}
+_ = s23
+a24, b25, c26 := p356_va22(1, s23...)
+_, _, _ = a24, b25, c26
+out("356.9", a24, b25, c26, s23)
+a24, b25, _ = p356_va22(1)
+out("356.10", a24, b25)
+a24, b25, c26 = p356_va22(0, float64(id[float64](float64(16777217)) / id[float64](float64(0))))
+out("356.11", a24, b25, c26)
+out(fmt.Sprint(p356_va22(1, nil...)))
+a27, b28 := complex128(complex(3, 2)), complex(float64(0), 4)
+_, _ = a27, b28
+c29 := a27*b28
+_ = c29
+out("356.12", c29, a27+b28, a27-b28*2i, -a27, a27 == b28, real(c29), imag(c29) + 1, c29 / 2, a27 / (0+4i))
+c29 -= a27
+c29++
+out("356.13", c29, any(c29) == any(a27), map[complex128]int{a27: 1}[a27])
+out("356.14", p356_G18)
+{
+if (true && false && id[int](int(3)) >= int(0o1)) {
+for v32 := int(0); v32 < 4; v32++ {
+p356_f12((p356_T1{float64(id[float64](float64(-2.25)) * float64(0x1.8p1)), ([2]int{})}))
+a34, b35 := complex64(complex(-8, 8)), complex(float32(6), -7)
+_, _ = a34, b35
+c36 := a34*b35
+_ = c36
+out("356.15", c36, a34+b35, a34-b35*2i, -a34, a34 == b35, real(c36), imag(c36) + 1, c36 / 2, a34 / (0+4i))
+c36 -= a34
+c36++
+out("356.16", c36, any(c36) == any(a34), map[complex64]int{a34: 1}[a34])
+try("356.18", func() {
+x := int64(len(p356_G18))
+_ = x
+defer func() { out("356.17", x) }()
+y := (id[int64](int64(9223372036854775806)) | int64(2)) &^ (id[int64](int64(30)) &^ int64(-9223372036854775808)) & 1
+_ = y
+x %= y
+})
+}
+goto L31
+}
+{
+v37 := uint(uint(0xfffffffffffffffe))
+_ = v37
+_ = v37
+m38 := map[int]int32{12: id[int32](int32(2)) << (id[uint32](uint32(1)) & 71), 11: id[int32](int32(-1134168263)) << 7}
+_ = m38
+m38[18] = func() int32 { if (((p356_T1{F0: float64(1e-3), F1: ([2]int{int(9223372036854775806)})})) != ((p356_T1{F1: ([2]int{0: int(3)}), F0: float64(-1e30)}))) { return id[int32](int32(-58)) / 2 }; return int32(id[int](int(0))) }()
+delete(m38, 12)
+out("356.19", len(m38))
+out("356.20", m38)
+n39 := 0
+_ = n39
+for k, v := range m38 {
+_, _ = k, v
+n39 += len(fmt.Sprint(k, v))
+delete(m38, k)
+}
+out("356.21", n39, len(m38))
+}
+L31:
+out("356.22")
+}
+type T40 struct {
+A int8
+B [3]int16
+C struct{ D, E int8 }
+}
+l41 := T40{A: any(int8(int8(74))).(int8), B: ([3]int16{int16(2)})}
+_ = l41
+l42 := l41
+_ = l42
+l42.C.D, l42.C.E = 5, l42.C.D
+out("356.23", l41 == l42, l41, l42, fmt.Sprintf("%T %+v", l41, l42))
+l41n := struct{ A int8; B [][3]int16 }{int8(44), [][3]int16{([3]int16{})}}
+_ = l41n
+out("356.24", l41n)
+l42p := [...]*T40{&l41, {}, nil}
+_ = l42p
+l42p[0].C.E = 9
+out("356.25", l41.C, *l42p[1] == T40{}, l42p[2] == nil)
+l42m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
+_ = l42m
+out("356.26", l42m)
+a43, b44 := complex128(complex(7, -4)), complex(float64(4), -8)
+_, _ = a43, b44
+c45 := a43*b44
+_ = c45
+out("356.27", c45, a43+b44, a43-b44*2i, -a43, a43 == b44, real(c45), imag(c45) + 1, c45 / 2, a43 / (0+4i))
+c45 += a43
+c45++
+out("356.28", c45, any(c45) == any(a43), map[complex128]int{a43: 1}[a43])
+out("356.29", p356_G18)
+out("356.30", p356_G18)
+}
+
+// program 369
+type p369_T1 uint64
+
+func p369_f2(a3 float32, a4 [2]uint8) p369_T1 {
+if v5 := float32(a3); v5 == v5 && (string(cut(fmt.Sprint("a0\xc3"))) != "\x00\"\xff世") {
+var v6 int = int((id[int16](int16(1)) + int16(0b111111111111110)) >> (id[int32](int32(-79)) << (id[uint32](uint32(0)) & 71) & 63))
+_ = v6
+} else {
+if (p369_T1(a4[1]) <= id[p369_T1](p369_T1(0)) | p369_T1(18446744073709551614)) {
+return id[p369_T1](p369_T1(0)) << (id[int32](int32(3)) & 63) & (id[p369_T1](p369_T1(2)) << 8)
+}
+for v7, v8 := range a4 {
+_, _ = v7, v8
+if ((any(([4]string)(([4]string{"\xed\xa0\x80"})))) != (any(p369_T1(p369_T1(17))))) {
+a4[uint(v7)%2] = uint8(254)
+v5 = v5
+}
+}
+a3 *= float32(float32(v5) - any(float32(float32(-7.75))).(float32))
+}
+return p369_T1(id[uint](uint(0)) % (id[uint](uint(1)) | 1))
+}
+
+func p369_f10(a11 string) int8 {
+if (!func() bool { if true { return true }; return true }()) {
+if id[p369_T1](p369_T1(2)) | p369_T1(0) >= p369_T1(0) {
+a11 = a11
+a11 = string(rune(+id[int32](int32(0))))
+} else {
+if ((([3]bool{true})) == (([3]bool{false}))) {
+a11 = a11
+a11 = a11
+}
+}
+a11 += a11
+a11 = string(cut(string(a11)))
+}
+a11 = a11
+if (id[uint8](uint8(25)) * uint8(254)) >= -id[uint8](uint8('M')) {
+if !(id[uint](uint(18446744073709551615)) <= uint(2166122521736588799)) {
+w12 := 0
+_ = w12
+for {
+w12++
+if w12 > 5 {
+break
+}
+a11 = a11
+}
+} else {
+}
+} else {
+var v14 uint32 = uint32(id[uint8](uint8(0)) << (id[int64](int64(1)) & 7) * [...]uint8{uint8(255), uint8(20), uint8(3)}[1])
+_ = v14
+if (int64(1<<(id[uint](uint(0))&63)) < func() int64 { if true { return int64(9223372036854775807) }; return int64(-30) }()) {
+a11 = string(cut(fmt.Sprint(func() float64 { if [...]bool{true, false, true}[v14%3] { return float64(id[float64](float64(0x1.8p1)) * float64(0x1.8p1)) }; return float64(id[float64](float64(1e-3)) / id[float64](float64(1.0000001))) }())))
+} else {
 switch {
-case id[p311_T1](p311_T1(3)) <= p311_T1(66) || id[p311_T1](p311_T1(0)) == p311_T1(0):
-case id[p311_T1](p311_T1(6137973437443938860)) != p311_T1(3) || !true:
-case !(false && false):
+case p369_T1(id[uint16](uint16(0x61b5))) >= p369_T1(1):
+case id[bool](false):
+a11 += string(cut(string(id[string]("a") + "")))
+a11 = string(cut(string(a11)))
+v14 = v14
 default:
-var v24 []float32 = ([]float32{float32(any(float32(float32(0.1))).(float32) + float32(id[float32](float32(-1e30)) - float32(0.1))), func() float32 { if !false { return float32(16777217) }; return float32((id[float32](float32(0.5)) / id[float32](float32(1e10)))) }(), float32((id[uint16](uint16(2)) & uint16(1)))})
-_ = v24
+v14 = +id[uint32](uint32(1)) & (v14 * v14) + v14
+a11 = "\t\""
 }
-if id[p311_T3](p311_T3(-128)) < p311_T3('~') && (true && false) {
-if (!((any(([4]uint16)(([4]uint16{3: uint16(0x3)})))) != (any(([4]int8)(([4]int8{2: v23})))))) {
-continue L22
+v14 %= func() uint32 { if true { return v14 }; return uint32(4294967295) }() | func() uint32 { if true { return v14 }; return uint32(4294967294) }() | 1
+v14 &^= uint32(id[int](int(1)))
 }
-} else if (true) {
-try("311.1", func() {
-defer func() { panic(fmt.Sprint(int(len(id[string](""))), recover())) }()
-panic(1)
-})
+v14 = uint32(id[uint8](uint8(0)) & uint8(206))
 }
-f25 := func() p311_T3 {
-v23, v23 = v23, v23
-v23, v23 = v23, v23
-a18, v23 = ([1]uint{}), (v23 << 8) * (v23 + v23)
-return id[p311_T3](p311_T3(0b0)) | p311_T3(126) + any(p311_T3(p311_T3(89))).(p311_T3)
-}
-v26 := f25()
-_ = v26
-_ = v26
-out("311.2", v26)
-v27 := f25()
-_ = v27
-_ = v27
-out("311.3", v27)
-}
-}
-var f28, g29 func(int) int
-f28 = func(n int) int { if n <= 0 { return 6 }; return g29(n-1) + n }
-g29 = func(n int) int { if n <= 0 { return 0 }; return f28(n-1) * 2 }
-m30 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
-_ = m30
-out("311.4", f28(4), m30["sum"](1, 2, id[int](int(-3313309662372417515)) ^ int(2)), m30["n"](), m30["n"]([]int{1, 2}...), m30["x"] == nil)
-var wg33 sync.WaitGroup
-var mu35 sync.Mutex
-a34 := 0
-_ = a34
-for i := range 5 {
-wg33.Go(func() { mu35.Lock(); defer mu35.Unlock(); a34 += i })
-}
-wg33.Wait()
-out("311.5", a34)
-f38 := func(a36 [2]uintptr, a37 [3]int64) p311_T1 {
-s39 := string(cut(string((string([]byte(id[string](""))) + string(cut(string(id[string]("é") + "bcbcbc\xff")))))))
-_ = s39
-b40 := []byte(s39)
-_ = b40
-for i := range b40 { b40[i] ^= 39 }
-out("311.6", s39, string(b40), len([]rune(string(b40))), []rune(s39), string(b40) < s39)
-for i, c := range string(b40) {
-out("311.7", i, c, string(c), string(b40)[i])
-}
-b40 = append(b40, s39...)
-out("311.8", b40, copy(b40, "zz"), string(b40[:min(len(b40), 3)]))
-f44 := func(a42 p311_T1, a43 int32) p311_T2 {
-var v45 [4][1]int = ([4][1]int{3: ([1]int{})})
-_ = v45
-try("311.10", func() {
-x, y := int64(math.MinInt64), int64(-1)
-_, _ = x, y
-out("311.9", x / y, x % y, -x, x * y)
-})
-s46 := []int{5, 6, 7, 8}
-_ = s46
-out("311.13", s46[tr("311.11", 0):2+1], append(s46[:1:1+1], tr("311.12", 0)))
-return func() p311_T2 { if v45[0][a42%1] > v45[1][0] { return (id[p311_T2](p311_T2(1)) | p311_T2('#')) }; return p311_T2(0) }()
-}
-v47 := f44(id[p311_T1](p311_T1(11951165179449812667)) >> tr("311.14", id[uint8](uint8(0))), int32(2))
-_ = v47
-_ = v47
-out("311.15", v47)
-v48 := f44(p311_f9(a36[v47%2] << id[uint32](uint32(4294967295)), id[p311_T1](p311_T1(11764201137575112242)) ^ p311_T1(1), (uintptr(0) &^ a36[0])), int32(-2147483648))
-_ = v48
-_ = v48
-out("311.16", v48)
-return tr("311.17", p311_T1(len(id[string](" "))))
-}
-v49 := f38(([2]uintptr{-id[uintptr](uintptr(0x3492f83c6d5798bf)), id[uintptr](uintptr(18446744073709551614)) ^ uintptr(18446744073709551615)}), ([3]int64{id[int64](int64(9223372036854775806)) + int64(9223372036854775806), id[int64](int64(24)) * int64(2)}))
-_ = v49
-_ = v49
-out("311.18", v49)
-return func() [][3]uint16 { if (any(p311_T2(p311_T2(18446744073709551615)))) == (any(p311_T1(p311_T1(0)))) { return r19 }; return ([][3]uint16)(nil) }()
+return ^id[int8](int8(1)) % 10
 }
 
-func p311_f50(a51 []p311_T1, a52 uint32) (r53 p311_T2, r54 any) {
-v55 := uint16((id[uint16](uint16(0x2)) % 16 * uint16(r53)))
-_ = v55
-_ = v55
-a52 = uint32(1<<((id[uint](uint(0)) * uint(0) - uint(id[int8](int8(3))))&63))
-return p311_T2((id[int](int(9205105506107120968)) << (id[int16](int16(0o1)) & 127))), any(p311_T1(p311_T1(v55)))
+type p369_I17 interface{ Area(int) int }
+
+type p369_A18 struct{ w, h int }
+
+func (a p369_A18) Area(k int) int { return a.w*a.h + k }
+
+type p369_B19 struct{ r []int }
+
+func (b *p369_B19) Area(k int) int { if b == nil { return -k }; b.r = append(b.r, k); return len(b.r) }
+
+type p369_F20 func(int) int
+
+func (f p369_F20) Area(k int) int { return f(k) * 2 }
+
+type p369_M24 int
+
+func (m p369_M24) Val(x int) p369_M24 { return p369_M24(int(f2i(float64(id[uintptr](uintptr(3)))))) }
+
+func (m *p369_M24) Inc() *p369_M24 {
+	*m += 3
+	return m
 }
 
-func p311_f56(a57 map[bool]int, a58 map[string]p311_T1, a59 []p311_T3) int8 {
-switch ((((id[int64](int64(-7461803560207446858)) >> (id[int32](int32(-2147483648)) & 7)) + id[int64](int64(1)) &^ int64(-9223372036854775808)) & 3)) {
-case 3:
-const k60 = (1 + 1.1)
-out("311.19", float32(k60), float64(k60), complex128(complex(k60, 1)), complex64(k60 + 2i), k60 < (0.1 * (0 % 2147483647)))
-const (
-K61 = iota*iota + 3
-_
-K62
-K63
-)
-out("311.20", K61, K62, K63, fmt.Sprintf("%T", K62))
-case 2, 1:
-}
-switch x64 := any(p311_T2(id[p311_T2](p311_T2(2)) * p311_T2(18446744073709551615))).(type) {
-case p311_T2:
-_ = x64
-out("311.21", x64)
-var f65, g66 func(int) int
-f65 = func(n int) int { if n <= 0 { return 1 }; return g66(n-1) + n }
-g66 = func(n int) int { if n <= 0 { return 0 }; return f65(n-1) * 2 }
-m67 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
-_ = m67
-out("311.22", f65(1), m67["sum"](1, 2, (id[int](int(0)) >> (id[int64](int64(-9223372036854775808)) & 127))), m67["n"](), m67["n"]([]int{1, 2}...), m67["x"] == nil)
+func (m *p369_M24) Do(x int) { v := *m; { m := v; _ = m; *(&v) = p369_M24(int(m)) }; *m = v }
+
+func (m p369_M24) String() string { return fmt.Sprintf("<%d>", int(m)) }
+
+func p369_f15(a16 int64) int16 {
+a16 = a16
+if (any(p369_T1(p369_T1(0)))) != (any(p369_T1(p369_T1(1)))) && id[int16](int16(32767)) <= int16(0) {
+x21 := []p369_I17{p369_A18{5, 3}, &p369_B19{}, (*p369_B19)(nil), p369_F20(func(k int) int { return k + 7 }), nil}
+_ = x21
+for i, x22 := range x21 {
+switch y := x22.(type) {
+case nil:
+out("369.1", i, y == nil)
+case p369_A18:
+y.w++
+out("369.2", i, y.w, y.Area(1), x22.Area(1), x22 == p369_I17(p369_A18{1, 2}))
+case *p369_B19:
+out("369.3", i, y == nil, x22 == nil, y.Area(2), x22.Area(3), x22 == x22)
 default:
-out("311.23", fmt.Sprintf("%T", x64))
+out("369.4", i, x22.Area(4))
 }
-v68 := (map[[2]uint8]int8{[2]uint8{0, 0}: id[int8](int8(-128)) >> 7})
-_ = v68
-_ = v68
-a57 = (map[bool]int{true: max((id[int](int(0)) << (id[uint32](uint32(0b11)) & 71)), int(9223372036854775806)), false: id[int](int(9223372036854775806)) & int(3) ^ int(id[int](int(0b0)))})
-return v68[([2]uint8{uint8(0), uint8(0)})]
 }
-
-var p311_G69 p311_T2 = ^p311_T2(len(id[string]("\xc30\xff")))
-
-var p311_G70 map[int]string = (map[int]string{})
-
-var p311_G71 []int64 = ([]int64)(nil)
-
-func p311_main() {
-f74 := func() (r72 int, e73 error) {
-defer out("311.24", r72)
-r72 = max(r72 % (r72 | 1), int(id[p311_T3](p311_T3(1))))
-return int(id[uint32](uint32(3)) + uint32(0o2)), nil
+try("369.5", func() { out("369.6", x21[3] == x21[4]) })
+_, o23 := any(p369_B19{}).(p369_I17)
+_, _ = 0, o23
+out("369.7", o23)
 }
-v75, v76 := f74()
-_, _ = v75, v76
-out("311.25", v75, v76)
-p311_G71 = ([]int64{int64(id[int64](int64(3414624292277388600)) - int64(-9223372036854775808))})
-try("311.26", func() {
-var x any = func() any { if true { return any(([2]int)(([2]int{int(-64)}))) }; return any(([1]int16)(([1]int16{}))) }()
-_ = x.(fmt.Stringer)
-})
-out("311.27", p311_G69, p311_G71, p311_G70)
-p311_G69 = p311_G69
-out("311.28", p311_G69, p311_G71, p311_G70)
-x77 := uint16((id[uint16](uint16(0x9dae)) &^ uint16(2)))
-_ = x77
-for _, n := range []int{0, 1, 7, 8, 31, 32, 63, 64, 127} {
-out("311.29", x77<<n, x77>>n, uint16(1)<<n - 1, ^x77>>n)
+m25 := p369_M24(int(f2i(float64(0.5))))
+_ = m25
+g26, h27 := m25.Val, m25.Inc
+_, _ = g26, h27
+var i28 any = m25
+m25.Inc().Inc()
+h27()
+m25.Do(id[int](int(1)) + int(0))
+out("369.8", m25, g26(2), i28, i28 == any(m25), i28.(p369_M24).Val(1))
+out("369.9", (*p369_M24).Inc(&m25) == &m25)
+out("369.10", m25)
+for _, f := range []func(int) p369_M24{m25.Val, m25.Val} {
+m25++
+out("369.11", f(1))
 }
-x78 := int16(int16(1<<(id[uint](uint(0))&7)))
-_ = x78
-for _, n := range []uint{0, 1, 7, 8, 31, 32, 63, 64, 65} {
-out("311.30", x78<<n, x78>>n, int16(1)<<n - 1, ^x78>>n)
+{
+defer func(f func(int) p369_M24) { out("369.12", f(1)) }(m25.Val)
+m25--
 }
-out("311.31", p311_G71, p311_G69, p311_G70)
+return int16(32767) ^ -id[int16](int16(2))
 }
 
-// program 330
-type p330_T1 struct {
-	F0 int
-	F1 [3]float32
-	F2 int
+type p369_N39 uint16
+
+type p369_S40 struct {
+	A p369_N39
+	b uint16
+	C []p369_N39
+	D map[string]p369_N39
+	E any
+	F *int
 }
 
-func p330_f2() [1]bool {
-return func() [1]bool { if true { return ([1]bool{}) }; return ([1]bool{false}) }()
-}
+type p369_I41 struct{ x int }
 
-type p330_P6[K comparable, V any] struct {
+func (i p369_I41) String() string { return fmt.Sprintf("<%d>", i.x) }
+
+type p369_P43[K comparable, V any] struct {
 	k K
 	v V
 	n int
 }
 
-func (p *p330_P6[K, V]) Put(k K, v V) bool {
+func (p *p369_P43[K, V]) Put(k K, v V) bool {
 	if p.k == k {
 		p.v = v
 		return false
@@ -2126,18 +1863,18 @@ func (p *p330_P6[K, V]) Put(k K, v V) bool {
 	return true
 }
 
-func (p p330_P6[K, V]) Swap(f func(V) K, g func(K) V) p330_P6[K, V] { return p330_P6[K, V]{f(p.v), g(p.k), p.n + 1} }
+func (p p369_P43[K, V]) Swap(f func(V) K, g func(K) V) p369_P43[K, V] { return p369_P43[K, V]{f(p.v), g(p.k), p.n + 1} }
 
-func (p p330_P6[_, V]) Val() V { return p.v }
+func (p p369_P43[_, V]) Val() V { return p.v }
 
-type p330_L7[T any] struct {
-	next *p330_L7[T]
+type p369_L44[T any] struct {
+	next *p369_L44[T]
 	val  T
 }
 
-func (l *p330_L7[T]) Push(x T) *p330_L7[T] { return &p330_L7[T]{l, x} }
+func (l *p369_L44[T]) Push(x T) *p369_L44[T] { return &p369_L44[T]{l, x} }
 
-func (l *p330_L7[T]) All() func(func(int, T) bool) {
+func (l *p369_L44[T]) All() func(func(int, T) bool) {
 	return func(yield func(int, T) bool) {
 		i := 0
 		for p := l; p != nil; p = p.next {
@@ -2149,2336 +1886,2180 @@ func (l *p330_L7[T]) All() func(func(int, T) bool) {
 	}
 }
 
-func p330_f3() any {
-var v4 uint64 = ^(id[uint64](uint64(0b0)) + uint64(18446744073709551614)) ^ any(uint64(uint64(0))).(uint64) % 100
-_ = v4
-switch x5 := any(([3]int)(([3]int{}))).(type) {
-case map[string][1]float64:
-_ = x5
-out("330.1", x5)
-case int16, int:
-out("330.2", x5)
-v4 = v4 ^ (id[uint64](uint64(1)) & uint64(18446744073709551614)) + uint64(1<<(id[uint](uint(18446744073709551614)) >> id[uint32](uint32(4294967295))&63))
-default:
-out("330.3", fmt.Sprintf("%T", x5))
+func p369_main() {
+m30 := map[[2]uint8]string{[2]uint8{0, 0}: string(cut(string(id[string]("bcé") + ""))), [2]uint8{1, 5}: string(cut(string(id[string]("") + "xyz\xe4\xb8")))}
+_ = m30
+m30[[2]uint8{1, 5}] = func() string { if id[p369_T1](p369_T1(0)) <= p369_T1(3) { return string(cut(string((id[string]("\x00") + "a\u00e9\xe4\xb8\U0001F600")))) }; return string(func(s31 string, n uint) string { return s31[n%uint(len(s31)+1):] }("\u00e9\x00", id[uint](uint(0b11)))) }()
+v32, v33 := m30[[2]uint8{3, 5}]
+_, _ = v32, v33
+out("369.13", v32, v33)
+out("369.14", len(m30))
+n34 := 0
+_ = n34
+for k, v := range m30 {
+_, _ = k, v
+n34 += len(fmt.Sprint(k, v))
 }
-v4 = tr("330.4", v4) & uint64(int8(id[uint32](uint32(0o45))))
-var p8 p330_P6[bool, p330_T1]
-out("330.5", p8.Put(id[uint32](uint32(3043785848)) <= uint32(702497660), (p330_T1{F1: ([3]float32{0: float32(1.0000001)}), F2: int(-3609255927144841897)})), p8.Put((([1]int16{int16(-10331)})) != (([1]int16{int16(0)})), (p330_T1{int(-9223372036854775808), ([3]float32{float32(1.0000001), float32(3)}), int(-9223372036854775808)})))
-out("330.6", p8, p8.Val(), strings.Contains(fmt.Sprintf("%T", p8), "["))
-out("330.7", p8.Swap(func(a p330_T1) bool { return !(!false) }, func(a bool) p330_T1 { return (p330_T1{+id[int](int(0)), ([3]float32{float32(1e-3), float32(0.1), float32(1e-3)}), int(-9223372036854775808)}) }))
-var l9 *p330_L7[p330_T1]
-l9 = l9.Push((p330_T1{int(9223372036854775806), ([3]float32{float32(0), float32(0), float32(-2.25)}), int(2)}))
-l9 = l9.Push((p330_T1{int(1), ([3]float32{float32(1), float32(-2.25), float32(1e10)}), int(-4497918446283811530)}))
-l9 = l9.Push((p330_T1{int(9223372036854775807), ([3]float32{float32(3), float32(0.1), float32(1)}), int(0)}))
-for v10, v11 := range l9.All() {
-out("330.8", v10, v11)
-v4 = v4 >> ((int16(3) | id[int16](int16(2)) >> id[uint](uint(18446744073709551614))) & 7)
-}
-p8q := p330_P6[bool, p330_P6[int, string]]{}
-_ = p8q
-p8q.v.Put(4, string(rune(19990)))
-out("330.9", p8q.v.v, p8q.v.n, p8q)
-return any(p330_T1((p330_T1{int(8361649061749003890), ([3]float32{float32(-1e30), float32(3)}), int(0x0)})))
-}
-
-func p330_f13(a14 p330_T1, a15 map[uint]p330_T1) (int, p330_T1) {
-out("330.10", min(a14.F1[1]), max(a14.F1[1]))
-z16 := complex(float32(-4), float32(-4))
-_ = z16
-z16 = z16*z16 + 7 - 3i
-out("330.11", z16, real(z16), imag(z16), z16 == z16, -z16)
-try("330.13", func() {
-x := id[int64](int64(3)) &^ int64(-9223372036854775808)
-_ = x
-defer func() { out("330.12", x) }()
-y := ^(^id[int64](int64(9223372036854775807))) & 1
-_ = y
-x %= y
-})
-try("330.16", func() {
-for i := range seq("330.14", 3) {
-for j := range seq("330.15", 3) {
-if j == 1 { panic(fmt.Sprint(i, j)) }
-}
-}
-})
-a15 = (map[uint]p330_T1{38: (p330_T1{F1: ([3]float32{}), F2: a14.F0 &^ a14.F2}), 18: (p330_T1{int(id[uintptr](uintptr(0))), ([3]float32{a14.F1[1], float32(0.1), a14.F1[1]}), int(9223372036854775807) + a14.F0}), 19: a14})
-a15 = a15
-return int(len(id[string](""))) % (id[int](int(0x1)) | 1), a14
-}
-
-func p330_f17(a18 map[string]bool, a19 p330_T1) (uint64, p330_T1) {
-a20 := [3]int{tr("330.17", 2), 2: tr("330.18", 2), 1: tr("330.19", 1)}
-_ = a20
-a20[tr("330.20", 0)], a20[tr("330.21", 1)] = tr("330.22", 0), tr("330.23", 2)
-out("330.24", a20)
-x21 := int64(id[int64](int64(-9223372036854775808)) / (id[int64](int64(9223372036854775806)) | 1))
-_ = x21
-for _, n := range []uint64{0, 1, 7, 8, 31, 32, 63, 64, 100} {
-out("330.25", x21<<n, x21>>n, int64(1)<<n - 1, ^x21>>n)
-}
-try("330.27", func() {
-var m map[string]int
-out("330.26", m["a"], len(m))
-m["a"] = a19.F2 ^ a19.F0 | a19.F2
-})
-a19.F0 = (int(id[uint32](uint32(3))) % (int(f2i(float64(1))) | 1)) >> (int16(id[int64](int64(9223372036854775807))) / 2 & 7)
-var v22 [3]uint = ([3]uint{uint(2)})
-_ = v22
-return tr("330.28", [...]uint64{uint64(18446744073709551614), uint64(0x0)}[0]), (p330_T1{F0: a19.F0, F2: func() int { if true { return a19.F0 }; return a19.F2 }(), F1: ([3]float32{float32(0.1)})})
-}
-
-var p330_G23 p330_T1 = [...]p330_T1{(p330_T1{int(44), ([3]float32{float32(0.1)}), int(-29)}), (p330_T1{F2: int(3), F0: int(9223372036854775806)})}[1]
-
-func p330_g24[T ordered](a, b T, rest ...T) (lo, hi, sum T) {
-	lo, hi = min(a, b), max(a, b)
-	for _, x := range rest {
-		if x < lo {
-			lo = x
-		} else if hi < x {
-			hi = x
-		}
-		sum += x
-	}
-	switch any(sum).(type) {
-	case string:
-		sum += a
-	case int8, uint8:
-		sum += b + b
-	}
-	return
-}
-
-func p330_g35[T ordered](a, b T, rest ...T) (lo, hi, sum T) {
-	lo, hi = min(a, b), max(a, b)
-	for _, x := range rest {
-		if x < lo {
-			lo = x
-		} else if hi < x {
-			hi = x
-		}
-		sum += x
-	}
-	switch any(sum).(type) {
-	case string:
-		sum += a
-	case int8, uint8:
-		sum += b + b
-	}
-	return
-}
-
-func p330_main() {
-r25, r26, r27 := p330_g24(float64((id[float64](float64(1e10)) - float64(1e-3))), float64(id[int64](int64(0))), float64(0), float64(id[float64](float64(-1e30)) * float64(0.1)), -id[float64](float64(0.5)))
-_, _, _ = r25, r26, r27
-out("330.29", r25, r26, r27)
-r28, r29, r30 := p330_g24(p330_G23.F0, p330_G23.F2 >> (id[int64](int64(2)) & 63), p330_G23.F0, (p330_G23.F2 + int(9223372036854775807)), p330_G23.F0 / 2)
-_, _, _ = r28, r29, r30
-out("330.30", r28, r29, r30)
-s31 := []p330_T1{func() p330_T1 { if false { return (p330_T1{F2: p330_G23.F0, F0: p330_G23.F0}) }; return p330_G23 }(), (p330_T1{F0: int(3), F1: p330_G23.F1, F2: p330_G23.F0}), (p330_T1{p330_G23.F0, p330_G23.F1, int(-3364588386810402625)}), p330_G23, (p330_T1{F1: p330_G23.F1, F0: p330_G23.F2, F2: p330_G23.F2})}
-_ = s31
-s32 := s31[1:1]
-_ = s32
-out("330.31", s32, len(s32), cap(s32))
-clear(s31[0:])
-s32 = clip(append(clip(s32), s31...))
-out("330.32", s31, s32, len(s32), cap(s32))
-s33 := append([]p330_T1(nil), s32...)
-_ = s33
-_ = s33
-s34 := make([][]p330_T1, 2)
-_ = s34
-for i := range s34 {
-s34[i] = append(s34[i], s31...)
-s34[i][i] = (p330_T1{F1: p330_G23.F1, F2: p330_G23.F2})
-}
-out("330.33", s34)
-out("330.34", s31, p330_G23)
-r36, r37, r38 := p330_g35(float32((p330_G23.F1[0] + p330_G23.F1[2])), p330_G23.F1[1])
-_, _, _ = r36, r37, r38
-out("330.35", r36, r37, r38)
-r39, r40, r41 := p330_g35(p330_G23.F2, p330_G23.F0 / (-9223372036854775808), int(len(id[string](" "))), max(p330_G23.F2, p330_G23.F2), p330_G23.F0)
-_, _, _ = r39, r40, r41
-out("330.36", r39, r40, r41)
-out("330.37", s31, p330_G23)
-var v42 float64 = float64(int32(1<<(id[uint](uint(0)) & uint(18446744073709551614)&7)))
+out("369.15", n34, len(m30))
+v35 := p369_T1(p369_T1(uint16(1<<(id[uint](uint(18446744073709551614))&63))) << (uint32(id[uint8](uint8(255))) + id[uint32](uint32(3)) & uint32(1)))
+_ = v35
+_ = v35
+v32 = string(cut(string(string(cut(fmt.Sprint(!v33))) + v32)))
+v36 := p369_T1(p369_T1(id[int16](int16(36))) + v35)
+_ = v36
+p37 := &v36
+_ = p37
+p38 := &p37
+_ = p38
+**p38 = v35 ^ p369_T1(2)
+out("369.16", v36, *p37)
+*p38 = new(p369_T1)
+out("369.17", p37 == &v36, *p37, *p37 == v36)
+*p37, *p38 = min(v36, v36, v36 &^ v36), &v36
+out("369.18", *p37, p37 == *p38)
+v42 := p369_S40{p369_N39(id[uint16](uint16(0))), uint16(65535), []p369_N39{1, 2}, map[string]p369_N39{"k": 3}, nil, nil}
 _ = v42
-var f43, g44 func(int) int
-f43 = func(n int) int { if n <= 0 { return 5 }; return g44(n-1) + n }
-g44 = func(n int) int { if n <= 0 { return 0 }; return f43(n-1) * 2 }
-m45 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
-_ = m45
-out("330.38", f43(4), m45["sum"](1, 2, p330_G23.F0 | int(3064975781103279392)), m45["n"](), m45["n"]([]int{1, 2}...), m45["x"] == nil)
-g46 := 0
-_ = g46
-L47:
-g46++
-{
-p330_G23.F2--
-}
-if g46 < 1 {
-goto L47
-}
-out("330.39", p330_G23, s31, v42)
-out("330.40", s31, p330_G23, v42)
-}
-
-// program 351
-type p351_T1 struct {
-	F0 [1]int64
-	F1 uintptr
-}
-
-type p351_T2 struct {
-	F0 bool
-	F1 p351_T1
-}
-
-func p351_f3() float32 {
-g4 := 0
-_ = g4
-L5:
-g4++
-{
-}
-if g4 < 2 {
-goto L5
-}
-for v6 := int(0); v6 < 1; v6++ {
-v8 := (p351_T1{([1]int64{}), (id[uintptr](uintptr(15864079170397349707)) ^ uintptr(0)) << (id[int32](int32(2147483647)) & 127)})
-_ = v8
-_ = v8
-{
-if (id[int32](int32(0o1)) >> (id[int8](int8(2)) & 127) >= int32(len(id[string]("\xc3  \n")))) {
-v8.F0[0], v8.F0[0] = func() int64 { if false && false { return v8.F0[0] }; return v8.F0[uint(v6)%1] / 100 }(), min(id[int64](int64(3)) >> (v8.F0[uint(v6)%1] & 127), int64(-6187071235425242874) &^ v8.F0[uint(v6)%1])
-goto L10
-}
-{
-v11 := int64(v8.F0[uint(v6)%1] & v8.F0[0] & int64(len(id[string]("\t0"))) &^ int64(-4429546066096772371))
-_ = v11
-_ = v11
-v8.F0[uint(v11)%1] = int64([...]int32{int32(v8.F0[0]), (id[int32](int32(0)) * int32(0x7fffffff))}[uint(v6)%2])
-}
-L10:
-;
-}
-}
-return float32(min(id[float32](float32(16777217)), float32(3)) / float32((id[float32](float32(0x1.8p1)) - float32(16777217))))
-}
-
-func p351_f12(a13 p351_T1, a14 []string, a15 []p351_T1) [3]string {
-out("351.7", tr("351.1", true) && tr("351.2", true) || tr("351.3", true), tr("351.4", false) || (tr("351.5", true) && !tr("351.6", false)))
-var v16 uint32
-_ = v16
-m17 := map[float64]int{}
-_ = m17
-n18 := float64(math.NaN())
-_ = n18
-m17[n18] = 1
-m17[n18] = 2
-m17[0] = int(9223372036854775806)
-m17[float64(math.Copysign(0, -1))]++
-delete(m17, n18)
-n19 := 0
-_ = n19
-for k, v := range m17 {
-if k != k {
-n19 += v
-}
-}
-_, o20 := m17[n18]
-_, _ = 0, o20
-out("351.9", len(m17), n19, o20, m17[0])
-clear(m17)
-out("351.10", len(m17))
-a21 := [2]float64{n18, 1}
-_ = a21
-out("351.11", a21 == a21, any(a21) == any(a21), min(n18, 1), max(1, n18))
-s22 := [][1]uint16{([1]uint16{uint16(0)}), ([1]uint16{uint16(3)}), ([1]uint16{}), ([1]uint16{uint16(1)})}
-_ = s22
-s23 := s22[2:4:4]
-_ = s23
-out("351.12", s23, len(s23), cap(s23))
-out("351.13", copy(s22[1:], s22[4:]))
-out("351.14", s22, s23, len(s23), cap(s23))
-s24 := append([][1]uint16(nil), s23...)
-_ = s24
-_ = s24
-s25 := make([][][1]uint16, 2)
-_ = s25
-for i := range s25 {
-s25[i] = append(s25[i], s22...)
-s25[i][i] = ([1]uint16{})
-}
-out("351.15", s25)
-return ([3]string{})
-}
-
-var p351_G26 []int = ([]int)(nil)
-
-func p351_g50[T ordered](a, b T, rest ...T) (lo, hi, sum T) {
-	lo, hi = min(a, b), max(a, b)
-	for _, x := range rest {
-		if x < lo {
-			lo = x
-		} else if hi < x {
-			hi = x
-		}
-		sum += x
-	}
-	switch any(sum).(type) {
-	case string:
-		sum += a
-	case int8, uint8:
-		sum += b + b
-	}
-	return
-}
-
-func p351_main() {
-v27 := ptrto(([2]int{}))
-_ = v27
-_ = v27
-if (((p351_T1{F1: uintptr(12)})) != ((p351_T1{([1]int64{}), uintptr(13560454167700469114)}))) {
-p351_G26, p351_G26 = p351_G26, p351_G26
-v27 := (p351_T2{(float64(id[float64](float64(1e10)) * float64(0.1)) > float64(1)), (p351_T1{func() [1]int64 { if false { return ([1]int64{int64(9223372036854775807)}) }; return ([1]int64{}) }(), id[uintptr](uintptr(1)) + uintptr(0b1111111111111111111111111111111111111111111111111111111111111110)})})
-_ = v27
-_ = v27
-} else {
-const k29 = ((-(1e-5 + 1e-5)) + (620274196726 ^ 'a'))
-out("351.16", float32(k29), float64(k29), complex128(complex(k29, 1)), complex64(k29 + 2i), k29 == ((0 - 10) - '~'))
-v30 := string("\U0001F600ééé")
-_ = v30
-p31 := &v30
-_ = p31
-p32 := &p31
-_ = p32
-**p32 = string([]byte(v30))
-out("351.17", v30, *p31)
-*p32 = new(string)
-out("351.18", p31 == &v30, *p31, *p31 == v30)
-*p31, *p32 = string(rune(-1)), &v30
-out("351.19", *p31, p31 == *p32)
-}
-for v33 := range v27 {
-_ = v33
-for v36 := int(0); v36 < 5; v36++ {
-for v38, v39 := range "\xff0\x00\U0001F600" {
-out("351.20", v38, v39)
-if (((p351_T2{false, (p351_T1{F1: uintptr(0b10)})})) == ((p351_T2{true, (p351_T1{([1]int64{int64(9223372036854775807)}), uintptr(15140016700915374766)})}))) {
-return
-}
-if (id[uint16](uint16(0x1)) &^ uint16(1) > (id[uint16](uint16(0xffff)) &^ uint16(13))) {
+fmt.Printf("%s %+v\n", "369.19", v42)
+fmt.Printf("%s %#v\n", "369.20", v42)
+fmt.Printf("%s %T %T %T %T\n", "369.21", v42.A, v42.C, v42.D, v42.E)
+fmt.Printf("%s %d\n", "369.22", v42.C)
+fmt.Printf("%s %+d\n", "369.23", v42.A)
+fmt.Printf("%s %x\n", "369.24", "\t\xed\xa0\x80a\xff")
+v35 = v35 / 18446744073709551615 | p369_T1(id[int32](int32(0))) ^ p369_T1(len(id[string]("é")))
+v36 ^= p369_f2(float32(0.5), ([2]uint8{uint8(0b0)}))
+out("369.25", v32, v33, v35)
+var p45 p369_P43[p369_T1, p369_T1]
+out("369.27", p45.Put(v35, v36), p45.Put(p369_T1(len(v32)), tr("369.26", v35)))
+out("369.28", p45, p45.Val(), strings.Contains(fmt.Sprintf("%T", p45), "["))
+out("369.29", p45.Swap(func(a p369_T1) p369_T1 { return min(v35, max(v36, v35)) }, func(a p369_T1) p369_T1 { return v36 }))
+var l46 *p369_L44[p369_T1]
+l46 = l46.Push(v35 + v36)
+l46 = l46.Push(v36)
+l46 = l46.Push(v35 + v35)
+for v47, v48 := range l46.All() {
+out("369.30", v47, v48)
+if (v33) {
 break
 }
 }
-if !(!true) {
-p351_G26, p351_G26 = p351_G26, p351_G26
-(*v27)[0] &= ^v33
-p351_G26 = ([]int{((*v27)[0] % 2)})
-} else if (((p351_T2{F1: (p351_T1{([1]int64{int64(3)}), uintptr(0)}), F0: false})) != ((p351_T2{false, (p351_T1{F1: uintptr(18446744073709551614)})})) && v36 > int(-8534785948595348874)) {
-p351_G26 = p351_G26
-} else {
-v33 /= int(9223372036854775807) - (v36 % ((*v27)[uint(v33)%2] | 1)) | 1
-p351_G26 = ([]int{v33})
-v41 := uint(uint(1<<(any(uint(uint(10566391829468074785))).(uint)&7)) << (func() int16 { if (false || false) { return id[int16](int16(2)) * int16(0x7ffe) }; return id[int16](int16(3)) + int16(3) }() & 7))
-_ = v41
-_ = v41
+p45q := p369_P43[p369_T1, p369_P43[int, string]]{}
+_ = p45q
+p45q.v.Put(4, string(cut(string(v32 + v32))))
+out("369.31", p45q.v.v, p45q.v.n, p45q)
+v35 = (id[p369_T1](p369_T1(0)) / 10)
+f52 := func() (r50 int8, e51 error) {
+defer func() { if x := recover(); x != nil { e51 = fmt.Errorf("r %v", x) } }()
+for v53 := range 3 {
+defer func() { out("369.32", v53, r50) }()
 }
+if (v33) { panic(int8(r50)) }
+return func() int8 { if !false { return id[int8](int8(0b11)) >> (id[uint8](uint8(254)) & 71) }; return int8(id[uint16](uint16(1))) }(), nil
 }
-}
-c42 := make(chan float64, 2)
-_ = c42
-c42 <- float64((id[float64](float64(1e-3)) * float64(-7.75)))
-c42 <- float64(0x1.8p1)
-out("351.21", len(c42), <-c42, <-c42)
-var d43 <-chan float64 = c42
-close(c42)
-_, okd43 := <-d43
-_, _ = 0, okd43
-out("351.22", okd43)
-for v44, v45 := range p351_G26 {
-_, _ = v44, v45
-c47, d48 := make(chan int), make(chan int)
-_, _ = c47, d48
-go func() { for i := range 3 { c47 <- i }; close(c47) }()
-go func() { for x := range c47 { d48 <- x*x + 9 }; close(d48) }()
-for x := range d48 {
-out("351.23", x)
-}
-var v49 any = any(p351_T1((p351_T1{([1]int64{}), uintptr(28)})))
-_ = v49
-r51, r52, r53 := p351_g50(string([]rune(id[string]("世"))), string([]byte(id[string]("\x00"))), string(cut(fmt.Sprint(float32(16777217)))), string(cut(string(id[string]("xyz\U0001F600") + ""))))
-_, _, _ = r51, r52, r53
-out("351.24", r51, r52, r53)
-r54, r55, r56 := p351_g50(float32(id[float32](float32(0x1.8p1)) + float32(-1e30)), float32(id[float32](float32(1e10)) - float32(3)), p351_f3())
-_, _, _ = r54, r55, r56
-out("351.25", r54, r55, r56)
-}
-out("351.26", p351_G26)
-var wg59 sync.WaitGroup
-a60 := make([]int, 3)
-_ = a60
-for i := range a60 {
-wg59.Add(1)
-go func() { defer wg59.Done(); a60[i] = i * 6 }()
-}
-wg59.Wait()
-out("351.27", a60)
-out("351.28", p351_G26)
-f63 := func() (r61 float32, e62 error) {
-defer func() { if x := recover(); x != nil { e62 = fmt.Errorf("r %v", x) } }()
-defer func() { if x := recover(); x != nil { e62 = fmt.Errorf("r %v", x) } }()
-if (((*v27)) == ((*v27)) && (false && false)) { panic(float32(float32(r61 * r61))) }
-return -id[float32](float32(0.1)), nil
-}
-v64, v65 := f63()
-_, _ = v64, v65
-out("351.29", v64, v65)
-out("351.30", p351_G26)
-out("351.31", p351_G26)
+v54, v55 := f52()
+_, _ = v54, v55
+out("369.33", v54, v55)
+out("369.34", v36, v32, v33, v35)
 }
 
-// program 555
-type p555_T1 int8
-
-type p555_T2 struct {
-	F0 int32
-	F1 [4]float64
-	F2 [2]bool
-}
-
-func p555_f3(a4 p555_T2, a5 [4]uint32) float64 {
-a4.F2, a4.F2 = a4.F2, a4.F2
-a4.F1[0] += [...]float64{float64(id[int](int(3))), float64(a4.F1[1] * a4.F1[3]), a4.F1[0]}[1]
-a4.F0 -= a4.F0
-return float64(a4.F1[2] - float64(a4.F1[2] - a4.F1[3]))
-}
-
-func p555_f6() int {
-var v7 p555_T1 = p555_T1(+int8(len(id[string]("\n\n\xc3"))))
-_ = v7
-v7 += v7 | v7
-return id[int](int(1)) &^ int(0) >> (id[int](int(3347480495097438613)) / 10 & 63)
-}
-
-func p555_f8(a9 float64) (p555_T1, p555_T1) {
-const k10 = ((len("ab") | 2) * (10 & 312739625108))
-out("555.1", int8(k10), uintptr(k10), int(k10), uint(k10))
-x11 := uintptr(id[uintptr](uintptr(0x0)) >> 65)
-_ = x11
-out("555.2", x11, uint(x11), int16(uint(x11)), uint16(int16(uint(x11))))
-out("555.3", float32(x11), float64(x11), float32(float64(x11)))
-x12 := float64(x11) / 3
-_ = x12
-out("555.4", x12, float32(x12), float64(x12), int64(int32(f2i(float64(x12)))), uint8(f2i(float64(x12))))
-return p555_T1(-7), p555_T1(-3)
-}
-
-type p555_A13 struct {
-	X uint16
-	Y float32
-}
-
-func (a p555_A13) Get(x uint16) uint16 {
-	return uint16(len(string([]byte(id[string]("")))))
-}
-
-func (a *p555_A13) Set(x uint16) {
-	a.X, a.Y = (a.X << 3), float32(1.0000001)
-}
-
-func (a p555_A13) Name() string { return fmt.Sprint("A", a.X) }
-
-type p555_B14 struct {
-	*p555_A13
-	Z int
-}
-
-type p555_C15 struct {
-	N string
-	p555_B14
-	X int8
-}
-
-type p555_I16 interface {
-	Get(uint16) uint16
-	Name() string
-}
-
-func p555_g22[T integer](x, y T, n int) T {
-for v23, v24 := range string(cut(string(string([]byte(id[string]("é0"))) + string(cut(fmt.Sprint(int32(2147483646))))))) {
-_, _ = v23, v24
-v23--
-}
-x--
-x -= y
-return y
-}
-
-func p555_main() {
-func() {
-defer func() { out("555.5", recover()) }()
-defer func() { func() { out("555.6", recover()) }() }()
-panic(int(9223372036854775807))
-}()
-try("555.8", func() {
-var x any = any(int64(int64(9223372036854775807)))
-out("555.7", x.([1]uint64))
-})
-c17 := p555_C15{"n", p555_B14{&p555_A13{id[uint16](uint16(0x1)) >> 1, float32(id[float64](float64(-7.75)))}, 5}, 3}
-_ = c17
-g18 := c17.Get
-_ = g18
-h19 := c17.Set
-_ = h19
-c17.Set(uint16(2))
-out("555.9", c17.p555_A13.X, c17.X, c17.Y, c17.Z, c17.Name())
-out("555.10", g18(uint16(id[uint16](uint16(0)))))
-h19(uint16(0x57))
-out("555.11", c17.p555_A13.X, c17.Get(1))
-var i20 p555_I16 = &c17
-g18i := i20.Get
-_ = g18i
-c17.Set(id[uint16](uint16(67)) % (id[uint16](uint16(1)) | 1))
-out("555.12", i20.Name(), i20.Get(2), g18i(2))
-d21 := c17
-_ = d21
-d21.Y = min(id[float32](float32(1)), float32(1))
-d21.Z++
-out("555.13", c17.Y, d21.Y, c17.Z, d21.Z)
-out("555.14", p555_A13.Get(p555_A13{uint16(id[uintptr](uintptr(0b1111111111111111111111111111111111111111111111111111111111111111))), float32(id[float64](float64(-2.25)))}, 3), (*p555_A13).Name(c17.p555_A13), p555_C15.Name(c17))
-out("555.15", p555_g22((id[p555_T1](p555_T1(3)) ^ p555_T1(0)), id[p555_T1](p555_T1(2)) >> (id[int32](int32(2147483647)) & 7), p555_f6()))
-out("555.16", p555_g22(+id[int64](int64(0)), func() int64 { if true { return int64(-3902223103625017435) }; return int64(9223372036854775806) }(), int(id[uint64](uint64(2)))))
-out("555.17", p555_g22(id[uint8](uint8('K')), id[uint8](uint8(44)) / (id[uint8](uint8(2)) | 1), id[int](int(4062463174052971068)) + int(1)))
-}
-
-// program 590
-type p590_T1 struct {
-	F0 float64
+// program 378
+type p378_T1 struct {
+	F0 bool
 	F1 string
-	F2 string
+	F2 float32
+	F3 [2]uint64
 }
 
-func p590_f2(a3 int8, a4 [3]uint8) (r5 string) {
-v6 := (p590_T1{-float64(id[float64](float64(-2.25)) - float64(3)), r5, string(cut(fmt.Sprint(max(id[float64](float64(1e10)), float64(-7.75)))))})
-_ = v6
-_ = v6
-a4 = ([3]uint8{a4[2] >> 8, uint8(254) * a4[1] & a4[0]})
+type p378_T2 float32
+
+type p378_T3 struct {
+	F0 bool
+	F1 bool
+	F2 int8
+}
+
+type p378_T4 struct {
+	F0 [3]uint16
+	F1 p378_T3
+	F2 p378_T3
+}
+
+func p378_f5(a6 bool, a7 int) p378_T4 {
+var v8 p378_T4 = (p378_T4{([3]uint16{uint16(0)}), (p378_T3{F2: int8(126), F1: true}), (p378_T3{a6, a6, int8(2)})})
+_ = v8
+v8.F1.F2 >>= id[uint8](uint8(3))
+v8.F1.F2--
+v8.F2.F2, v8.F2.F0 = +(v8.F2.F2 ^ v8.F2.F2), a6
+return (p378_T4{([3]uint16{v8.F0[2], v8.F0[0], uint16(15)}), v8.F1, (p378_T3{v8.F1.F0, v8.F1.F0, v8.F1.F2})})
+}
+
+func p378_f9() (r10 map[int]p378_T3, r11 any) {
+func() {
+defer out("378.1")
+defer func() { recover() }()
+defer out("378.2", recover())
+panic(id[int](int(0o777777777777777777777)) << (id[int64](int64(1)) & 7))
+}()
 return
 }
 
-type p590_M12 int
+var p378_G12 any = any(float64(float64(1e10)))
 
-func (m p590_M12) Val(x int) p590_M12 { return p590_M12(int(m)) }
+var p378_G13 p378_T1 = (p378_T1{F0: id[uintptr](uintptr(14402741760965290418)) < uintptr('^'), F2: float32((id[float32](float32(0)) + float32(1)))})
 
-func (m *p590_M12) Inc() *p590_M12 {
+var p378_G14 map[[2]uint8]p378_T1 = (map[[2]uint8]p378_T1{[2]uint8{0, 4}: (p378_T1{true, "\"\t", float32(1.0000001), ([2]uint64{})}), [2]uint8{1, 1}: (p378_T1{F3: ([2]uint64{})})})
+
+func p378_main() {
+p378_G13.F1, p378_G13.F3 = string(cut(string(string(cut(string("\xed\xa0\x80\x00\xff" + p378_G13.F1))) + p378_G13.F1))), p378_G13.F3
+type T15 struct {
+A uint32
+B bool
+C struct{ D, E int8 }
+}
+l16 := T15{A: id[uint32](uint32(1)) / 10, B: tr("378.3", p378_G13.F0)}
+_ = l16
+l17 := l16
+_ = l17
+l17.C.D, l17.C.E = 5, l17.C.D
+out("378.4", l16 == l17, l16, l17, fmt.Sprintf("%T %+v", l16, l17))
+l16n := struct{ A uint32; B []bool }{uint32(0), []bool{p378_G13.F0}}
+_ = l16n
+out("378.5", l16n)
+l17p := [...]*T15{&l16, {}, nil}
+_ = l17p
+l17p[0].C.E = 9
+out("378.6", l16.C, *l17p[1] == T15{}, l17p[2] == nil)
+l17m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
+_ = l17m
+out("378.7", l17m)
+x18 := -int16(len(p378_G13.F1))
+_ = x18
+switch y19 := x18 & 7; {
+case y19 < 2, y19 == 5:
+out("378.8", "a", y19)
+case y19 == 3:
+y19 := "in"
+_ = y19
+out("378.9", y19)
+fallthrough
+default:
+out("378.10", "d", y19)
+}
+if y19 := x18 % 3; y19 == 0 {
+out("378.11", y19)
+} else if y19b := y19 + 1; y19b > 1 {
+out("378.12", y19, y19b)
+} else {
+out("378.13", y19b, y19)
+}
+switch y19, k := x18, any(x18); v := k.(type) {
+case string, nil:
+out("378.14", v, y19)
+case int16:
+out("378.15", v+1 == y19+1)
+}
+switch x20 := any(p378_T4(p378_f5(p378_G13.F0, int(9223372036854775807)))).(type) {
+case p378_T4:
+_ = x20
+out("378.16", x20)
+case nil:
+out("378.17", x20)
+default:
+out("378.18", fmt.Sprintf("%T", x20))
+}
+out("378.19", p378_G13, p378_G12)
+func() {
+defer func() { out("378.20", recover()) }()
+defer func() { func() { out("378.21", recover()) }() }()
+panic(any(int(int(-9223372036854775808))).(int))
+}()
+out("378.22", p378_G13, p378_G12)
+out("378.23", p378_G13, p378_G12)
+}
+
+// program 404
+type p404_T1 struct {
+	F0 int16
+	F1 [1]uintptr
+}
+
+type p404_T2 struct {
+	F0 [3]int
+}
+
+type p404_T3 struct {
+	F0 [2]int32
+}
+
+type p404_T4 uint16
+
+func p404_f5(a6 [4]string, a7 p404_T4, a8 [3]uint16) (r9 [4]string) {
+switch _ = (id[int](int(1)) << id[uint64](uint64(3))); (((id[uint32](uint32(1)) ^ uint32(86)) & 3)) {
+case 2:
+case 1:
+switch ((func() int { if ((p404_T3{F0: ([2]int32{})})) == ((p404_T3{})) { return id[int](int(9223372036854775807)) << 15 }; return id[int](int(1)) + int(1) }() & 3)) {
+case 1:
+a6[a7%4] = r9[0]
+switch {
+case id[bool](false):
+a8[2] |= max(a8[a7%3] ^ uint16(62285), a8[1] << (id[int](int(-9223372036854775808)) & 127))
+v10 := (p404_T2{([3]int{int(9223372036854775806), ^id[int](int(1))})})
+_ = v10
+_ = v10
+case min(id[float32](float32(-1e30)), float32(16777217)) <= float32(id[uint](uint(0))):
+a8[0]--
+a7++
+case any(int32(int32(-1865974713))).(int32) < id[int32](int32(0x1)) ^ int32(2147483646):
+if (string(rune(id[int32](int32(3)))) <= string(cut(string(a6[a7%4] + a6[a7%4])))) {
+return r9
+}
+v11 := int8((min(id[int8](int8(70)), int8(2)) - (id[int8](int8(59)) << (id[uint32](uint32(0)) & 71))) &^ (id[int8](int8(0)) << 15 / (id[int8](int8(126)) + int8(6) | 1)))
+_ = v11
+_ = v11
+case id[bool](true):
+var v12 uint32 = uint32(0)
+_ = v12
+fallthrough
+default:
+r9[0] += "\xff\xff\xff\x00"
+r9[0] = string(cut(string(r9[0])))
+r9[a7%4] = a6[a7%4]
+}
+fallthrough
+case 3:
+case 2:
+for _, v14 := range a6 {
+_ = v14
+if (min(id[int](int(0)), int(1), -id[int](int(-9223372036854775808))) <= int(len(v14))) {
+continue
+}
+}
+case 0:
+}
+default:
+for v16 := int(0); v16 < 5; v16++ {
+a8 = a8
+a6[a7%4] += string(cut(string(a6[0] + "世\xff\xe4\xb8\xff")))
+a6[a7%4] = string(cut(string(a6[a7%4])))
+switch {
+case (any(p404_T3((p404_T3{([2]int32{int32(0o17777777776), int32(0b1111111111111111111111111111110)})})))) == (any(int16(int16(-27751)))):
+case func() bool { if (any(([4]string)(r9))) != (any(([2]uint16)(([2]uint16{1: a8[uint(v16)%3]})))) { return ((([4]float64{2: float64(-7.75)})) == (([4]float64{float64(16777217), float64(-2.25)}))) }; return ((p404_T1{F1: ([1]uintptr{uintptr(0x36)}), F0: int16(-73)})) != ((p404_T1{int16(-32768), ([1]uintptr{})})) }():
+v18 := true
+_ = v18
+_ = v18
+if (func() bool { if id[uint32](uint32(85)) != uint32(0) { return id[float64](float64(0.1)) > float64(-2.25) }; return any(bool(v18)).(bool) }()) {
+continue
+}
+case uint8(a8[1]) != id[uint8](uint8(0)) & uint8(254):
+v16 := int((v16 + v16 | func() int { if false { return v16 }; return int(0) }()) >> 15)
+_ = v16
+_ = v16
+default:
+if ((((p404_T1{})) != ((p404_T1{int16(32767), ([1]uintptr{uintptr(0o1)})})))) {
+return ([4]string{string(cut(fmt.Sprint(int64(-8785721869962698817)))), r9[uint(v16)%4], string([]byte(r9[a7%4])), string(cut(fmt.Sprint(uint(0))))})
+}
+}
+}
+}
+a7 = p404_T4(id[uint64](uint64(3))) >> 200 & a7
+return ([4]string{r9[2], string(cut(string(a6[a7%4] + "\n")))})
+}
+
+func p404_f20() [4]uint64 {
+try("404.2", func() {
+n := (max(^id[int](int(1)), (id[int](int(0o2)) & int(9223372036854775806)))) % 3
+_ = n
+out("404.1", len(make([]int, n)))
+})
+func() {
+defer func() { out("404.3", recover()) }()
+func() {
+defer func() { x := recover(); out("404.4", x); panic(fmt.Sprint(x, "!")) }()
+panic(-id[int](int(2)))
+}()
+}()
+f21 := func(n int) func(a, b int) int { out("404.5", n); return func(a, b int) int { return n + a*b } }
+_ = f21
+out("404.10", f21(tr("404.6", 1))(tr("404.7", 0), f21(tr("404.8", 0))(1, tr("404.9", 2))))
+return ([4]uint64{uint64(len(id[string]("")))})
+}
+
+type p404_M28 int64
+
+func (m p404_M28) Val(x int64) p404_M28 { return p404_M28(int64(m) % 2) }
+
+func (m *p404_M28) Inc() *p404_M28 {
 	*m += 3
 	return m
 }
 
-func (m *p590_M12) Do(x int) { v := *m; { m := v; _ = m; *(&v) = p590_M12(int(m)) }; *m = v }
+func (m *p404_M28) Do(x int64) { v := *m; { m := v; _ = m; *(&v) = p404_M28(int64(id[int32](int32(2)) * int32(-96))) }; *m = v }
 
-func (m p590_M12) String() string { return fmt.Sprintf("<%d>", int(m)) }
+func (m p404_M28) String() string { return fmt.Sprintf("<%d>", int64(m)) }
 
-func p590_f7(a8 []int32, a9 p590_T1, a10 map[[2]uint8]uint64) (r11 p590_T1) {
-m13 := p590_M12(id[int](int(3)) >> (id[int32](int32(2147483646)) & 127))
-_ = m13
-g14, h15 := m13.Val, m13.Inc
-_, _ = g14, h15
-var i16 any = m13
-m13.Inc().Inc()
-h15()
-m13.Do(id[int](int(1)) % 7)
-out("590.1", m13, g14(2), i16, i16 == any(m13), i16.(p590_M12).Val(1))
-out("590.2", (*p590_M12).Inc(&m13) == &m13)
-out("590.3", m13)
-for _, f := range []func(int) p590_M12{m13.Val, m13.Val} {
-m13++
-out("590.4", f(1))
+func p404_f22(a23 p404_T2, a24 p404_T3, a25 p404_T4) (r26 []p404_T1, r27 []int32) {
+m29 := p404_M28(int64(len(id[string]("\t\xc3"))))
+_ = m29
+g30, h31 := m29.Val, m29.Inc
+_, _ = g30, h31
+var i32 any = m29
+m29.Inc().Inc()
+h31()
+m29.Do(int64(id[int8](int8(127))))
+out("404.11", m29, g30(2), i32, i32 == any(m29), i32.(p404_M28).Val(1))
+out("404.12", (*p404_M28).Inc(&m29) == &m29)
+out("404.13", m29)
+for _, f := range []func(int64) p404_M28{m29.Val, m29.Val} {
+m29++
+out("404.14", f(1))
 }
 {
-defer func(f func(int) p590_M12) { out("590.5", f(1)) }(m13.Val)
-m13--
+defer func(f func(int64) p404_M28) { out("404.15", f(1)) }(m29.Val)
+m29--
 }
-f20 := func() (r18 string, e19 error) {
-defer func() { if x := recover(); x != nil { e19 = fmt.Errorf("r %v", x) } }()
-defer func() { if x := recover(); x != nil { e19 = fmt.Errorf("r %v", x) } }()
-if (!false || id[int](int(9223372036854775807)) < int(0o777777777777777777777)) { panic(string(string(cut(string(a9.F1 + a9.F2))))) }
-return "\xff", nil
+a34 := [3]string{tr("404.16", id[string]("")), string([]byte(id[string]("\xff"))), string(cut(string(id[string]("\x00") + "\U0001F600\n\"")))}
+_ = a34
+a35, p36 := a34, &a34
+_, _ = a35, p36
+for i, x := range a34 {
+a34[(i+1)%3] = x
 }
-v21, v22 := f20()
-_, _ = v21, v22
-out("590.6", v21, v22)
-const k23 = (65537 & 4611686018427387904)
-out("590.7", uint64(k23), uint64((65537 & 4611686018427387904)), uint(k23), int64(k23), int(k23), float32(k23), float64(k23), complex64(complex(k23, 1)), complex128(k23 + 2i), k23 == 1000)
-const v24 int = 280711679920
-_ = v24
-out("590.8", v24 / 3, v24 % 7, v24 >> 2, v24 &^ 5)
-for v25 := range 2 {
-_ = v25
-var v27 *p590_T1 = &r11
-_ = v27
+out("404.17", a34, a35, a34 == a35, *p36 == a34)
+for i, x := range p36 {
+p36[(i+1)%3] = x
 }
-for v28, v29 := range seq2[p590_T1]((p590_T1{F0: a9.F0, F2: a9.F1}), (p590_T1{F2: r11.F1, F0: a9.F0}), (p590_T1{r11.F0, "\xc3", a9.F1}), (p590_T1{F2: r11.F1, F0: a9.F0})) {
+out("404.18", a34, len(p36))
+func(x [3]string) { x[0] = " "; out("404.19", x) }(a34)
+out("404.20", a34)
+g37 := [2][3]string{a35, *p36}
+_ = g37
+g37[1][1], g37[0] = g37[0][1], g37[1]
+out("404.21", g37)
+return
+}
+
+var p404_G38 map[int16]bool = (map[int16]bool{0: id[uint64](uint64(7)) <= uint64(2), 58: id[uint32](uint32(3)) == uint32(3)})
+
+type p404_S39 struct {
+	X int64
+	Y [2]int8
+}
+
+type p404_S47 struct {
+	X int32
+	Y [2]int8
+}
+
+func p404_va59(k int, xs ...[1]float64) (int, bool, [][1]float64) {
+	if len(xs) > 0 && k > 0 {
+		xs[0] = xs[len(xs)-1]
+	}
+	return len(xs), xs == nil, xs
+}
+
+func p404_main() {
+m40 := map[p404_S39][]int{}
+_ = m40
+m41 := map[string]p404_S39{"a": {int64(id[uint8](uint8(254))), [2]int8{1, 2}}}
+_ = m41
+m42 := map[any]map[int]int64{}
+_ = m42
+for i43 := range 4 {
+m40[p404_S39{int64(i43 % 2), [2]int8{int8(i43), 1}}] = append(m40[p404_S39{int64(i43 % 2), [2]int8{int8(i43), 1}}], i43)
+}
+out("404.22", len(m40), m40[p404_S39{0, [2]int8{0, 1}}], m40[p404_S39{}] == nil, m41["a"].Y[0], m41["b"].X, len(m41["b"].Y))
+m42["s"] = map[int]int64{1: 2}
+m42["s"][1] += 3
+m42["s"][2]--
+out("404.23", m42["s"], m42["s"][1], len(m42))
+c44 := map[int]bool{}
+_ = c44
+for k45 := range 9 { c44[k45] = k45%3 == 0 }
+for k45, v := range c44 { if v { delete(c44, k45) } }
+out("404.24", len(c44), c44)
+if v46 := int32(id[int32](int32(0)) + int32(-2147483648) + int32(id[uint16](uint16(3)))); v46 == v46 && (false) {
+m48 := map[p404_S47][]int{}
+_ = m48
+m49 := map[string]p404_S47{"a": {any(int32(v46)).(int32), [2]int8{1, 2}}}
+_ = m49
+m50 := map[any]map[int]int32{}
+_ = m50
+for i51 := range 5 {
+m48[p404_S47{int32(i51 % 2), [2]int8{int8(i51), 1}}] = append(m48[p404_S47{int32(i51 % 2), [2]int8{int8(i51), 1}}], i51)
+}
+out("404.25", len(m48), m48[p404_S47{0, [2]int8{0, 1}}], m48[p404_S47{}] == nil, m49["a"].Y[uint(v46)%2], m49["b"].X, len(m49["b"].Y))
+m50["s"] = map[int]int32{1: 2}
+m50["s"][1] += 3
+m50["s"][2]--
+out("404.26", m50["s"], m50['a'][1], len(m50))
+c52 := map[int]bool{}
+_ = c52
+for k53 := range 9 { c52[k53] = k53%3 == 0 }
+for k53, v := range c52 { if v { delete(c52, k53) } }
+out("404.27", len(c52), c52)
+p404_G38 = p404_G38
+try("404.29", func() {
+m := map[any]int{1: 2}
+_ = m
+k := any(1)
+_ = k
+out("404.28", m[k])
+})
+} else if (!true) {
+s54 := string([]byte(string(cut(fmt.Sprint(false)))))
+_ = s54
+b55 := []byte(s54)
+_ = b55
+for i := range b55 { b55[i] ^= 48 }
+out("404.30", s54, string(b55), len([]rune(string(b55))), []rune(s54), string(b55) < s54)
+for i, c := range string(b55) {
+out("404.31", i, c, string(c), string(b55)[i])
+}
+b55 = append(b55, s54...)
+out("404.32", b55, copy(b55, "zz"), string(b55[:min(len(b55), 3)]))
+}
+w57 := make(chan int, 6)
+_ = w57
+x58 := make(chan [2]int)
+_ = x58
+for range 3 { go func() { s, k := 0, 0; for v := range w57 { s += v; k++ }; x58 <- [2]int{s, k} }() }
+for i := range 18 { w57 <- i }
+close(w57)
+x58r := [3][2]int{<-x58, <-x58, <-x58}
+_ = x58r
+out("404.33", x58r[0][0]+x58r[1][0]+x58r[2][0], x58r[0][1]+x58r[1][1]+x58r[2][1])
+out("404.34", p404_G38)
+s60 := [][1]float64{([1]float64{float64(0.1)}), ([1]float64{float64(16777217)})}
+_ = s60
+a61, b62, c63 := p404_va59(1, s60...)
+_, _, _ = a61, b62, c63
+out("404.35", a61, b62, c63, s60)
+a61, b62, _ = p404_va59(1)
+out("404.36", a61, b62)
+a61, b62, c63 = p404_va59(0, ([1]float64{}))
+out("404.37", a61, b62, c63)
+out(fmt.Sprint(p404_va59(1, nil...)))
+out("404.38", p404_G38)
+func() {
+defer func() { out("404.39", recover()) }()
+defer recover()
+defer panic(id[int](int(-9223372036854775808)) | int(9223372036854775807))
+}()
+f66 := func() (r64 int, e65 error) {
+defer func() { r64 = r64 }()
+return r64, nil
+}
+v67, v68 := f66()
+_, _ = v67, v68
+out("404.40", v67, v68)
+out("404.41", p404_G38)
+}
+
+// program 421
+type p421_T1 struct {
+	F0 bool
+	F1 int
+	F2 [1]int8
+}
+
+type p421_T2 uint32
+
+func p421_f3(a4 uint32) uint {
+a4 >>= uint8(uint8(id[uintptr](uintptr(0))))
+var v6 string = string(func(s5 string, n uint) string { return s5[n%uint(len(s5)+1):] }("xyz", func() uint { if true || true { return id[uint](uint(1)) - uint(7261080328280628609) }; return id[uint](uint(0x0)) % 100 }()))
+_ = v6
+return func() uint { if false { return uint(14150318209305360449) }; return uint(0) }() ^ (id[uint](uint(74)) | uint(3))
+}
+
+type p421_B12 []byte
+
+func (b *p421_B12) Write(p []byte) (int, error) {
+	*b = append(*b, p...)
+	return len(p), nil
+}
+
+func p421_f7(a8 int32, a9 [][3]int) (r10 p421_T1, r11 int16) {
+a13 := id("bc\xc3\t")
+_ = a13
+b14 := []byte(a13)
+_ = b14
+for i := range b14 { b14[i] ^= 0x20 }
+out("421.1", a13, string(b14), len([]rune(a13)), string([]rune(a13)) == a13)
+var c15 p421_B12
+fmt.Fprintf(&c15, "%v,%q", -30, a13)
+fmt.Fprint(&c15, "世\t\t\xed\xa0\x80")
+out("421.2", string(c15), strings.ToUpper(string(c15[:2])))
+out("421.3", strings.Map(func(r rune) rune { if r == 'a' || r > 0x7f { return -1 }; return r + 1 }, a13), strings.FieldsFunc("", func(r rune) bool { return r == 'b' || r == ' ' }), strings.Compare(a13, " bc\t"))
+g16 := 0
+_ = g16
+L17:
+g16++
+{
+m18 := map[float64]int{}
+_ = m18
+n19 := float64(math.NaN())
+_ = n19
+m18[n19] = 1
+m18[n19] = 2
+m18[0] = r10.F1
+m18[float64(math.Copysign(0, -1))]++
+delete(m18, n19)
+n20 := 0
+_ = n20
+for k, v := range m18 {
+if k != k {
+n20 += v
+}
+}
+_, o21 := m18[n19]
+_, _ = 0, o21
+out("421.4", len(m18), n20, o21, m18[0])
+a22 := [2]float64{n19, 1}
+_ = a22
+out("421.5", a22 == a22, any(a22) == any(a22), min(n19, 1), max(1, n19))
+}
+if g16 < 4 {
+goto L17
+}
+return (p421_T1{(false && r10.F0), int(id[uint](uint(0xffffffffffffffff))), [...][1]int8{([1]int8{r10.F2[uint(a8)%1]}), r10.F2, r10.F2}[uint(r11)%3]}), int16(id[p421_T2](p421_T2(1))) + r11
+}
+
+type p421_N31 uint64
+
+type p421_S32 struct {
+	A p421_N31
+	b uint
+	C []p421_N31
+	D map[string]p421_N31
+	E any
+	F *int
+}
+
+type p421_I33 struct{ x int }
+
+func (i p421_I33) String() string { return fmt.Sprintf("<%d>", i.x) }
+
+func p421_f23(a24 map[int8]int16, a25 p421_T2, a26 [1]float32) (bool, any) {
+if v27 := int32(tr("421.6", id[int32](int32(0))) + int32(len(id[string]("")))); v27 == v27 && (id[uint16](uint16(45036)) > uint16(0o2517) && false) {
+for v28, v29 := range a26 {
 _, _ = v28, v29
-for v31 := int(0); v31 < 5; v31++ {
-switch x33 := any(bool(v29.F1 >= a9.F2)).(type) {
-case bool:
-_ = x33
-out("590.9", x33)
-case p590_T1:
-_ = x33
-out("590.10", x33)
-m34 := map[int]uint8{40: +id[uint8](uint8(255)), 57: id[uint8](uint8(47)) | uint8(0o0)}
-_ = m34
-m34[17] *= id[uint8](uint8(0b11111110)) >> id[uint8](uint8(20))
-m34[40]++
-v35, v36 := m34[17]
-_, _ = v35, v36
-out("590.11", v35, v36)
-out("590.12", len(m34))
-out("590.13", m34)
-n37 := 0
-_ = n37
-for k, v := range m34 {
+v34 := p421_S32{p421_N31(id[uint64](uint64(0x2)) << (id[uint8](uint8(0)) & 71)), id[uint](uint(0b1001100010011001011000101000111111011101011000110111100111011110)) & uint(2), []p421_N31{1, 2}, map[string]p421_N31{"k": 3}, p421_N31(7), nil}
+_ = v34
+fmt.Printf("%s %#v\n", "421.7", v34)
+fmt.Printf("%s %v\n", "421.8", v34)
+fmt.Printf("%s %T %T %T %T\n", "421.9", v34.A, v34.C, v34.D, v34.E)
+fmt.Printf("%s %08b\n", "421.10", v34.A)
+v27 := float64(float64(uint(id[uintptr](uintptr(18446744073709551615)))))
+_ = v27
+_ = v27
+s36 := string([]rune(string(cut(fmt.Sprint(v28)))))
+_ = s36
+b37 := []byte(s36)
+_ = b37
+for i := range b37 { b37[i] ^= 186 }
+out("421.11", s36, string(b37), len([]rune(string(b37))), []rune(s36), string(b37) < s36)
+for i, c := range string(b37) {
+out("421.12", i, c, string(c), string(b37)[i])
+}
+b37 = append(b37, s36...)
+out("421.13", b37, copy(b37, "zz"), string(b37[:min(len(b37), 3)]))
+}
+}
+m39 := map[float64]int{}
+_ = m39
+n40 := float64(math.NaN())
+_ = n40
+m39[n40] = 1
+m39[n40] = 2
+m39[0] = [...]int{int(2), int(3)}[a25%2]
+m39[float64(math.Copysign(0, -1))]++
+delete(m39, n40)
+n41 := 0
+_ = n41
+for k, v := range m39 {
+if k != k {
+n41 += v
+}
+}
+_, o42 := m39[n40]
+_, _ = 0, o42
+out("421.14", len(m39), n41, o42, m39[0])
+clear(m39)
+out("421.15", len(m39))
+a43 := [2]float64{n40, 1}
+_ = a43
+out("421.16", a43 == a43, any(a43) == any(a43), min(n40, 1), max(1, n40))
+return false, any(p421_T1((p421_T1{false, int(-9223372036854775808), ([1]int8{int8(0o77)})})))
+}
+
+func p421_f44(a45 [3]float32) (r46 int8) {
+for v47 := range int32(1) {
+_ = v47
+m49 := map[[2]uint8]string{[2]uint8{0, 3}: " \U0001F600\x00\t", [2]uint8{1, 2}: string(cut(string(id[string]("\U0001F600") + "\"")))}
+_ = m49
+v50, v51 := m49[[2]uint8{0, 3}]
+_, _ = v50, v51
+out("421.17", v50, v51)
+delete(m49, [2]uint8{2, 2})
+delete(m49, [2]uint8{3, 1})
+out("421.18", len(m49))
+n52 := 0
+_ = n52
+for k, v := range m49 {
 _, _ = k, v
-n37 += len(fmt.Sprint(k, v))
+n52 += len(fmt.Sprint(k, v))
+delete(m49, k)
 }
-out("590.14", n37, len(m34))
+out("421.19", n52, len(m49))
+}
+x53 := int8(int8(id[uintptr](uintptr(0))))
+_ = x53
+for _, n := range []uint64{0, 1, 7, 8, 31, 32, 63, 64, 100} {
+out("421.20", x53<<n, x53>>n, int8(1)<<n - 1, ^x53>>n)
+}
+return
+}
+
+var p421_G54 []int = ([]int{})
+
+var p421_G55 map[string][4]uint = (map[string][4]uint{"k1": ([4]uint{uint(0b100000111101001000010101111111011010100111000110001110001000100), uint(18446744073709551615)}), "zz": ([4]uint{3: uint(0b11)})})
+
+var p421_G56 uint64 = (id[uint64](uint64(2)) - uint64(0)) & (id[uint64](uint64(2)) | uint64(0))
+
+func p421_main() {
+try("421.23", func() {
+for i := range seq("421.21", 3) {
+for j := range seq("421.22", 3) {
+if j == 1 { panic(fmt.Sprint(i, j)) }
+}
+}
+})
+out("421.24", p421_G55, p421_G56, p421_G54)
+var f57, g58 func(int) int
+f57 = func(n int) int { if n <= 0 { return 9 }; return g58(n-1) + n }
+g58 = func(n int) int { if n <= 0 { return 3 }; return f57(n-1) * 2 }
+m59 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
+_ = m59
+out("421.25", f57(1), m59["sum"](1, 2, id[int](int(0x40)) >> (id[int16](int16(1)) & 7)), m59["n"](), m59["n"]([]int{1, 2}...), m59["x"] == nil)
+out("421.26", p421_G54, p421_G56, p421_G55)
+try("421.28", func() {
+var x, y any = []int{1}, 1
+out("421.27", x == y)
+})
+out("421.29", p421_G55, p421_G56, p421_G54)
+for v60 := range 0 {
+_ = v60
+for v62 := int(0); v62 < 4; v62++ {
+var fs64 []func() int
+for i65 := range seq("421.30", 3) {
+fs64 = append(fs64, func() int { i65 += 8; return i65 })
+}
+for n, f := range fs64 {
+out("421.31", n, f(), f())
+}
+L68:
+for v66 := range seq("421.32", 0) {
+_ = v66
+if ((([1]uint64{p421_G56})) != (([1]uint64{}))) {
+continue
+}
+if (((id[int16](int16(2)) / 3) < id[int16](int16(3)) &^ int16(0o77777))) {
+return
+}
+if (id[string]("\u00e9\xed\xa0\x80\txyz") != "\t\ta" || false) {
+continue L68
+}
+}
+}
+}
+out("421.33", p421_G55, p421_G56, p421_G54)
+v69 := p421_f44(([3]float32{float32(id[float32](float32(1.0000001)) / id[float32](float32(16777217))), float32(id[float32](float32(3))), min(id[float32](float32(3)), float32(3))}))
+_ = v69
+_ = v69
+out("421.34", v69)
+out("421.35", p421_G54, p421_G55, v69)
+out("421.36", p421_G55, v69, p421_G54, p421_G56)
+}
+
+// program 517
+type p517_T1 struct {
+	F0 string
+	F1 uint64
+	F2 [3]int64
+	F3 string
+}
+
+func p517_f2(a3 int8) (r4 [3]uint32) {
+var v5 bool = !(true && (true != false))
+_ = v5
+v6 := int(((id[int](int(-64)) * int(1) ^ id[int](int(-8939678227575146231)) / (-9223372036854775808)) << (func() int32 { if (any(([3]float64)(([3]float64{0: float64(0.1)})))) != (any(nil)) { return int32(2082369037) }; return int32(3) }() & 63)))
+_ = v6
+_ = v6
+return
+}
+
+type p517_O12 struct {
+	f  func(int) int
+	gs [2]func() p517_O12
+	n  int
+}
+
+func (o *p517_O12) Add(k int) int {
+	o.n += k
+	return o.n
+}
+
+func p517_f7(a8 [1]float32) (r9 uint, r10 []string) {
+var v11 int = +(-id[int](int(2))) / 1
+_ = v11
+o13 := p517_O12{n: 8}
+_ = o13
+o13.f = o13.Add
+o13.gs[1] = func() p517_O12 { o13.n *= 2; return o13 }
+h14 := o13.gs[1]()
+_ = h14
+out("517.1", h14.n, h14.gs[0] == nil)
+out("517.2", h14.f(0))
+out("517.3", o13.n, h14.n)
+m15 := map[string]func(...string) func() string{"j": func(a ...string) func() string { return func() string { a[0] += "!"; return strings.Join(a, "-") } }}
+_ = m15
+k16 := []string{"p", "q"}
+_ = k16
+k16f := m15["j"](k16...)
+_ = k16f
+out("517.4", k16f())
+out("517.5", k16, m15["j"]("z")())
+func(f func() int) { defer func() { out("517.6", f()) }(); out("517.7", f()) }(func() int { return o13.Add(1) })
+return
+}
+
+var p517_G17 map[string]string = (map[string]string{"b": "bcbc", "ab": string([]byte(id[string]("\U0001F600xyz\xc3 ")))})
+
+var p517_G18 map[bool]p517_T1 = (map[bool]p517_T1{})
+
+type p517_E19 struct{ code int }
+
+func (e *p517_E19) Error() string { return fmt.Sprint("e", e.code) }
+
+type p517_E20 struct {
+	w error
+	n string
+}
+
+func (e p517_E20) Error() string { return e.n + ": " + e.w.Error() }
+
+func (e p517_E20) Unwrap() error { return e.w }
+
+type p517_O42 struct {
+	f  func(int) int
+	gs [2]func() p517_O42
+	n  int
+}
+
+func (o *p517_O42) Add(k int) int {
+	o.n += k
+	return o.n
+}
+
+func p517_va55(k int, xs ...uint16) (int, bool, []uint16) {
+	if len(xs) > 0 && k > 0 {
+		xs[0] = xs[len(xs)-1]
+	}
+	return len(xs), xs == nil, xs
+}
+
+func p517_main() {
+e21 := error(&p517_E19{1})
+_ = e21
+e22 := error(p517_E20{e21, "w"})
+_ = e22
+e23 := fmt.Errorf("f %w", e21)
+_ = e23
+var e24 *p517_E19
+var e25 p517_E20
+out("517.8", errors.Is(e23, e21), errors.Is(e21, e23), e21 == e21, errors.Is(e23, &p517_E19{1}))
+ok26 := errors.As(e23, &e24)
+_ = ok26
+ok27 := errors.As(e23, &e25)
+_ = ok27
+out("517.9", ok26, ok27, e24.code, e25.n, e23.Error(), errors.Unwrap(e22) == e21)
+try("517.10", func() { panic(e22) })
+try("517.11", func() { var e *p517_E19; var x error = e; out("517.12", x == nil, e == nil); _ = x.Error() })
+for range func(yield func() bool) { for n30 := 0; n30 < 3 && yield(); n30++ { } } {
+p517_G17 = p517_G17
+}
+out("517.13", p517_G17)
+switch x32 := func() any { if id[int](int(0)) > int(3) { return tr("517.14", id[any](any(int(int(0))))) }; return tr("517.15", id[any](any(nil))) }().(type) {
+case bool:
+_ = x32
+out("517.16", x32)
+case [2]uint:
+_ = x32
+out("517.17", x32)
 case nil:
-out("590.15", x33)
+out("517.18", x32)
 default:
-out("590.16", fmt.Sprintf("%T", x33))
+out("517.19", fmt.Sprintf("%T", x32))
 }
-switch x38 := any(int64(max(id[int64](int64(9223372036854775807)), int64(-9223372036854775808), int64(9223372036854775807)))).(type) {
-case p590_T1:
-_ = x38
-out("590.17", x38)
-case nil:
-out("590.18", x38)
+L35:
+for v33, v34 := range seq2[string](string(cut(string((id[string]("世a") + "\xc3\xe4\xb8")))), string(cut(string(id[string]("\nbc0\xff") + "世 \u00e9"))), string(cut(string(id[string]("\"é0é") + ""))), "0") {
+_, _ = v33, v34
+if (((any(([1]uint)(([1]uint{})))) == (any(nil)))) {
+break L35
+}
+var f36, g37 func(int) int
+f36 = func(n int) int { if n <= 0 { return 5 }; return g37(n-1) + n }
+g37 = func(n int) int { if n <= 0 { return 7 }; return f36(n-1) * 2 }
+m38 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
+_ = m38
+out("517.20", f36(5), m38["sum"](1, 2, (v33 ^ v33)), m38["n"](), m38["n"]([]int{1, 2}...), m38["x"] == nil)
+}
+x39 := uintptr(id[uintptr](uintptr(2)))
+_ = x39
+out("517.21", x39, uint(x39), int(uint(x39)), uint64(int(uint(x39))))
+out("517.22", float32(x39), float64(x39), float32(float64(x39)))
+x40 := float32(x39) / 3
+_ = x40
+out("517.23", x40, float32(x40), float64(x40), int64(int32(f2i(float64(x40)))), uint8(f2i(float64(x40))))
+out("517.24", p517_G17)
+try("517.26", func() {
+x, y := int64(math.MinInt64), int64(-1)
+_, _ = x, y
+out("517.25", x / y, x % y, -x, x * y)
+})
+a41 := byInt{{id[int](int(9223372036854775806)) & int(2), 0}, {(id[int](int(9223372036854775807)) / 16), 1}, {max(id[int](int(0o777777777777777777776)), int(0x7fffffffffffffff)), 2}}
+_ = a41
+sort.Sort(sort.Reverse(a41))
+out("517.27", a41)
+out("517.28", sort.Search(26, func(i int) bool { return i*i >= 112 }))
+out("517.29", p517_G17)
+o43 := p517_O42{n: 6}
+_ = o43
+o43.f = o43.Add
+o43.gs[1] = func() p517_O42 { o43.n *= 2; return o43 }
+h44 := o43.gs[1]()
+_ = h44
+out("517.30", h44.n, h44.gs[0] == nil)
+out("517.31", h44.f(9))
+out("517.32", o43.n, h44.n)
+m45 := map[string]func(...string) func() string{"j": func(a ...string) func() string { return func() string { a[0] += "!"; return strings.Join(a, "-") } }}
+_ = m45
+k46 := []string{"p", "q"}
+_ = k46
+k46f := m45["j"](k46...)
+_ = k46f
+out("517.33", k46f())
+out("517.34", k46, m45["j"]("z")())
+func(f func() int) { defer func() { out("517.35", f()) }(); out("517.36", f()) }(func() int { return o43.Add(1) })
+out("517.37", p517_G17)
+x47 := uintptr(uintptr(1<<((id[uint](uint(0)) + uint(15296832472647969146))&63)))
+_ = x47
+out("517.38", x47, uint32(x47), uint64(uint32(x47)), int32(uint64(uint32(x47))))
+out("517.39", float32(x47), float64(x47), float32(float64(x47)))
+x48 := float64(x47) / 3
+_ = x48
+out("517.40", x48, float32(x48), float64(x48), int64(int16(f2i(float64(x48)))), uint8(f2i(float64(x48))))
+out("517.41", p517_G17)
+a49 := []int8{[...]int8{int8(-82), int8(0o0)}[1], id[int8](int8(3)) / (id[int8](int8('4')) | 1), int8(id[uint16](uint16(65534))), (id[int8](int8(0b11010)) &^ int8(0b1111111))}
+_ = a49
+b50 := [3]int8{1, 2, 3}
+_ = b50
+for i, x := range a49 {
+a49 = nil
+out("517.42", i, x)
+}
+out("517.43", a49)
+for i, x := range &b50 {
+b50[2-i] += x
+out("517.44", i, x)
+}
+out("517.45", b50)
+var i51 struct { k int; v [2]int8 }
+for i51.k, i51.v[i51.k%2] = range b50 {
+if i51.k == 0 { break }
+}
+out("517.46", i51)
+var f52, g53 func(int) int
+f52 = func(n int) int { if n <= 0 { return 2 }; return g53(n-1) + n }
+g53 = func(n int) int { if n <= 0 { return 7 }; return f52(n-1) * 2 }
+m54 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
+_ = m54
+out("517.47", f52(0), m54["sum"](1, 2, (id[int](int(0b111111111111111111111111111111111111111111111111111111111111111)) & int(2))), m54["n"](), m54["n"]([]int{1, 2}...), m54["x"] == nil)
+out("517.48", p517_G17)
+s56 := []uint16{uint16(id[uint32](uint32(86))), (id[uint16](uint16(1)) * uint16(1))}
+_ = s56
+a57, b58, c59 := p517_va55(1, s56...)
+_, _, _ = a57, b58, c59
+out("517.49", a57, b58, c59, s56)
+a57, b58, _ = p517_va55(1)
+out("517.50", a57, b58)
+a57, b58, c59 = p517_va55(0, uint16(id[uint](uint(12783809617404762901))))
+out("517.51", a57, b58, c59)
+out(fmt.Sprint(p517_va55(1, nil...)))
+out("517.52", p517_G17)
+}
+
+// program 521
+type p521_T1 uint16
+
+func p521_f2(a3 p521_T1, a4 float64, a5 string) int {
+a5, a5 = a5, a5
+a5, a5 = a5, a5
+g6 := 0
+_ = g6
+L7:
+g6++
+{
+var v8 bool = !(id[uintptr](uintptr(3)) + uintptr(0b1111111111111111111111111111111111111111111111111111111111111110) != uintptr(2))
+_ = v8
+}
+if g6 < 3 {
+goto L7
+}
+return func() int { if id[uint64](uint64(18446744073709551615)) < uint64(0x1) { return max(id[int](int(0)), int(3)) }; return int(0) }()
+}
+
+func p521_f9(a10 p521_T1, a11 p521_T1, a12 uint8) (r13 p521_T1) {
+for v14 := range 2 {
+_ = v14
+v14 = ((v14 + v14) >> (id[uint](uint(1)) >> (id[int16](int16(-21327)) & 63) & 71) * (v14 % 16 >> (id[int64](int64(-62)) & 63)))
+}
+var v16 float64
+_ = v16
+return
+}
+
+func p521_f17(a18 []int8, a19 p521_T1) []p521_T1 {
+c20, c21 := make(chan int, 1), make(chan string, 1)
+_, _ = c20, c21
+var n22 chan int
+_ = n22
+select {
+case n22 <- 1:
+case x := <-c20:
+out("521.1", x)
 default:
-out("590.19", fmt.Sprintf("%T", x38))
+out("521.2", "none")
 }
-v29.F2 += r11.F2
-v29.F2 = string(cut(string(v29.F2)))
+for v23 := range seq("521.3", 2) {
+_ = v23
+v23 = ((int(0) + v23) * v23 % 3)
+v26 := &a19
+_ = v26
+_ = v26
+x27 := int64((id[int64](int64(0o3)) & int64(9223372036854775807)))
+_ = x27
+for _, n := range []int{0, 1, 7, 8, 31, 32, 63, 64, 127} {
+out("521.4", x27<<n, x27>>n, int64(1)<<n - 1, ^x27>>n)
 }
-var v24 [2]string = ([2]string{})
+}
+return func() []p521_T1 { if id[float32](float32(0x1.8p1)) != float32(16777217) { return ([]p521_T1{}) }; return ([]p521_T1{a19, a19, p521_T1(0)}) }()
+}
+
+var p521_G28 int16 = int16((id[uint8](uint8(254)) >> 0))
+
+type p521_E29 struct{ code int }
+
+func (e *p521_E29) Error() string { return fmt.Sprint("e", e.code) }
+
+type p521_E30 struct {
+	w error
+	n string
+}
+
+func (e p521_E30) Error() string { return e.n + ": " + e.w.Error() }
+
+func (e p521_E30) Unwrap() error { return e.w }
+
+type p521_B47 []byte
+
+func (b *p521_B47) Write(p []byte) (int, error) {
+	*b = append(*b, p...)
+	return len(p), nil
+}
+
+func p521_main() {
+e31 := error(&p521_E29{7})
+_ = e31
+e32 := error(p521_E30{e31, "w"})
+_ = e32
+e33 := fmt.Errorf("f %w", e31)
+_ = e33
+var e34 *p521_E29
+var e35 p521_E30
+out("521.5", errors.Is(e33, e31), errors.Is(e31, e33), e31 == e31, errors.Is(e33, &p521_E29{1}))
+ok36 := errors.As(e33, &e34)
+_ = ok36
+ok37 := errors.As(e33, &e35)
+_ = ok37
+out("521.6", ok36, ok37, e34.code, e35.n, e33.Error(), errors.Unwrap(e32) == e31)
+try("521.7", func() { panic(e31) })
+try("521.8", func() { var e *p521_E29; var x error = e; out("521.9", x == nil, e == nil); _ = x.Error() })
+func() {
+c := make(chan int)
+_ = c
+go func() {
+defer close(c)
+defer func() { out("521.10", recover()) }()
+runtime.Goexit()
+out("521.11")
+}()
+<-c
+}()
+v38 := p521_T1(p521_T1(id[uint8](uint8(0b0)) + uint8(3)) | ((id[p521_T1](p521_T1(65535)) / (id[p521_T1](p521_T1(0)) | 1)) + id[p521_T1](p521_T1('7')) * p521_T1(0x3)))
+_ = v38
+_ = v38
+for v39, v40 := range seq2[bool](id[string]("世bc") != "bcé") {
+_, _ = v39, v40
+defer out("521.12", v39)
+f44 := func() (r42 float64, e43 error) {
+defer out("521.13", r42)
+r42 = r42
+return r42, nil
+}
+v45, v46 := f44()
+_, _ = v45, v46
+out("521.14", v45, v46)
+a48 := id("世")
+_ = a48
+b49 := []byte(a48)
+_ = b49
+for i := range b49 { b49[i] ^= 0x20 }
+out("521.15", a48, string(b49), len([]rune(a48)), string([]rune(a48)) == a48)
+var c50 p521_B47
+fmt.Fprintf(&c50, "%v,%q", 23, a48)
+fmt.Fprint(&c50, "")
+out("521.16", string(c50), strings.ToUpper(string(c50[:2])))
+out("521.17", strings.Map(func(r rune) rune { if r == 'a' || r > 0x7f { return -1 }; return r + 1 }, a48), strings.FieldsFunc("0", func(r rune) bool { return r == 'b' || r == ' ' }), strings.Compare(a48, "0xyz"))
+}
+for v51, v52 := range string([]rune(string([]byte(id[string]("\U0001F600"))))) {
+out("521.18", v51, v52)
+m54 := map[[2]uint8]float32{[2]uint8{0, 4}: float32(id[float64](float64(1.0000001))), [2]uint8{1, 4}: tr("521.19", id[float32](float32(0.1)))}
+_ = m54
+v55, v56 := m54[[2]uint8{2, 1}]
+_, _ = v55, v56
+out("521.20", v55, v56)
+delete(m54, [2]uint8{2, 1})
+out("521.21", len(m54))
+n57 := 0
+_ = n57
+for k, v := range m54 {
+_, _ = k, v
+n57 += len(fmt.Sprint(k, v))
+}
+out("521.22", n57, len(m54))
+}
+out("521.23", p521_G28, v38)
+x58 := uint(id[uint](uint(0)) ^ uint(18446744073709551614) | func() uint { if false { return uint(0b11) }; return uint(2) }())
+_ = x58
+out("521.24", x58, int32(x58), int(int32(x58)), uint16(int(int32(x58))))
+out("521.25", float32(x58), float64(x58), float32(float64(x58)))
+x59 := float64(x58) / 3
+_ = x59
+out("521.26", x59, float32(x59), float64(x59), int64(int8(f2i(float64(x59)))), uint8(f2i(float64(x59))))
+v60 := p521_f17(([]int8)(nil), any(p521_T1((v38 / (v38 | 1)))).(p521_T1))
+_ = v60
+_ = v60
+out("521.27", v60)
+if true {
+p521_G28 = (p521_G28 &^ p521_G28 & p521_G28) & int16(uint32(1<<(id[uint](uint(0))&7)))
+x61 := int(int(id[uintptr](uintptr(0))) & [...]int{int(0o1), int(9223372036854775807)}[uint(p521_G28)%2])
+_ = x61
+out("521.28", x61, uint8(x61), uint64(uint8(x61)), uint32(uint64(uint8(x61))))
+out("521.29", float32(x61), float64(x61), float32(float64(x61)))
+x62 := float64(x61) / 3
+_ = x62
+out("521.30", x62, float32(x62), float64(x62), int64(int32(f2i(float64(x62)))), uint8(f2i(float64(x62))))
+}
+out("521.31", p521_G28, v60, v38)
+m63 := map[[2]uint8]int{[2]uint8{0, 4}: id[int](int(-8113265728365299059)) - int(9223372036854775806), [2]uint8{1, 0}: id[int](int(-76)) &^ int(1)}
+_ = m63
+delete(m63, [2]uint8{2, 0})
+m63[[2]uint8{1, 0}] = tr("521.32", int(id[uint16](uint16(2))))
+out("521.33", len(m63))
+n64 := 0
+_ = n64
+for k, v := range m63 {
+_, _ = k, v
+n64 += len(fmt.Sprint(k, v))
+}
+out("521.34", n64, len(m63))
+v65 := p521_f17(([]int8{int8(len(id[string]("0\U0001F600"))), id[int8](int8(1)) / (id[int8](int8(2)) | 1), id[int8](int8(127)) | int8(126)}), v38 ^ p521_T1(2) &^ v38)
+_ = v65
+_ = v65
+out("521.35", v65)
+out("521.36", v60, v65, v38)
+out("521.37", v65, p521_G28, v38, v60)
+}
+
+// program 658
+type p658_T1 float64
+
+type p658_T2 struct {
+	F0 p658_T1
+	F1 [2]int
+}
+
+type p658_T3 struct {
+	F0 map[bool][4]bool
+	F1 p658_T2
+}
+
+type p658_T4 uint
+
+func p658_f5(a6 p658_T1) (r7 int64) {
+var v8 p658_T2 = (p658_T2{F1: ([2]int{})})
+_ = v8
+v9 := ([1]bool{(true || true) && (false || true)})
+_ = v9
+_ = v9
+v8.F1[1] = +(v8.F1[uint(r7)%2] &^ v8.F1[1])
+v8.F0 = p658_T1(min(max(a6, a6), p658_T1(v8.F0 * v8.F0)) / p658_T1(-a6 * p658_T1(v8.F0 - p658_T1(-2.25))))
+r7 = int64(f2i(float64(max(id[float64](float64(1.0000001)), float64(3)) * float64(id[float64](float64(1))))))
+return r7
+}
+
+type p658_A16 struct {
+	X uint
+	Y int
+}
+
+func (a p658_A16) Get(x uint) uint {
+	return x
+}
+
+func (a *p658_A16) Set(x uint) {
+	a.X, a.Y = [...]uint{a.X, a.X, a.X}[a.X%3] % (x + a.X | 1), a.Y
+}
+
+func (a p658_A16) Name() string { return fmt.Sprint("A", a.X) }
+
+type p658_B17 struct {
+	*p658_A16
+	Z int
+}
+
+type p658_C18 struct {
+	N string
+	*p658_B17
+	X int8
+}
+
+type p658_I19 interface {
+	Get(uint) uint
+	Name() string
+}
+
+func (b p658_B17) Name() string { return fmt.Sprint("B", b.Z, b.p658_A16.Name()) }
+
+func p658_f10(a11 map[bool]string) int32 {
+a12 := [3]uint64{min(id[uint64](uint64(1)), uint64(0b11)), uint64(len(id[string]("\xc3bc \""))), id[uint64](uint64(1)) & uint64(2)}
+_ = a12
+a13, p14 := a12, &a12
+_, _ = a13, p14
+for i, x := range a12 {
+a12[(i+1)%3] = x
+}
+out("658.1", a12, a13, a12 == a13, *p14 == a12)
+for i, x := range p14 {
+p14[(i+1)%3] = x
+}
+out("658.2", a12, len(p14))
+func(x [3]uint64) { x[0] = id[uint64](uint64(0b1)) % 16; out("658.3", x) }(a12)
+out("658.4", a12)
+g15 := [2][3]uint64{a13, *p14}
+_ = g15
+g15[1][2], g15[0] = g15[0][1], g15[1]
+out("658.5", g15)
+c20 := p658_C18{"n", &p658_B17{&p658_A16{^id[uint](uint(3)), id[int](int(0)) / 10}, 5}, 3}
+_ = c20
+g21 := c20.Get
+_ = g21
+h22 := c20.Set
+_ = h22
+c20.Set(+id[uint](uint(0o2)))
+out("658.6", c20.p658_A16.X, c20.X, c20.Y, c20.Z, c20.Name())
+out("658.7", g21(uint(id[uint32](uint32(2127423053)))))
+h22(id[uint](uint(0)) & uint(18446744073709551615))
+out("658.8", c20.p658_A16.X, c20.Get(1))
+var i23 p658_I19 = &c20
+g21i := i23.Get
+_ = g21i
+c20.Set(id[uint](uint(0)) / (id[uint](uint(2)) | 1))
+out("658.9", i23.Name(), i23.Get(2), g21i(2))
+d24 := c20
+_ = d24
+d24.Y = int(id[int32](int32(0x2)))
+d24.Z++
+out("658.10", c20.Y, d24.Y, c20.Z, d24.Z)
+out("658.11", p658_A16.Get(p658_A16{+id[uint](uint(0)), id[int](int(66)) | int(1)}, 3), (*p658_A16).Name(c20.p658_A16), p658_C18.Name(c20))
+return int32(id[p658_T4](p658_T4(0o261635377710015315400))) / (id[int32](int32(0o2)) >> id[uint16](uint16('a')) | 1)
+}
+
+type p658_S30 struct {
+	G [2][2]uint32
+	n string
+}
+
+func (s p658_S30) Mut(i int) p658_S30 {
+	s.G[i%2][0]++
+	s.n += "m"
+	return s
+}
+
+func p658_f25(a26 any) string {
+var v27 bool = ((true && true && true) != ([...]bool{false, true}[0] && id[uint8](uint8(22)) <= uint8(2)))
+_ = v27
+c28 := make(chan any)
+_ = c28
+go func() { defer func() { c28 <- recover() }(); var x []int; _ = x[4] }()
+out("658.12", fmt.Sprint(<-c28))
+a31 := p658_S30{G: [2][2]uint32{{1, 2}, {uint32(id[uint32](uint32(0))), 4}}}
+_ = a31
+b32 := a31
+_ = b32
+p34 := &b32.G[1]
+_ = p34
+p34[0]--
+c33 := b32.Mut(1)
+_ = c33
+out("658.13", a31, b32, c33, a31 == b32, a31.G == c33.G, a31.G[0] == b32.G[0])
+a31.G[0], a31.G[1] = a31.G[1], a31.G[0]
+a31c := make(chan p658_S30, 1)
+_ = a31c
+a31c <- a31
+a31.G[1][1] = 9
+out("658.14", (<-a31c).G)
+out("658.15", a31)
+b32s := [...]p658_S30{{n: "x"}, 2: {n: "y"}}
+_ = b32s
+for _, e := range b32s { e.n += "z"; e.G[0][0] = 7 }
+for i := range b32s { b32s[i].G[1][1] += uint32(i) }
+out("658.16", b32s, len(b32s))
+for v35 := range seq("658.17", 0) {
+_ = v35
+var v38 []int
+_ = v38
+var v39 float32
+_ = v39
+}
+d40 := make(chan string, 4)
+_ = d40
+go func() {
+defer close(d40)
+defer func() { d40 <- fmt.Sprint("r", recover()) }()
+func() { defer func() { d40 <- "inner" }(); runtime.Goexit() }()
+d40 <- "after"
+}()
+for x := range d40 { out("658.18", x) }
+return string([]rune(any(string("")).(string)))
+}
+
+func p658_f41(a42 map[bool]p658_T4, a43 p658_T1) int64 {
+a44 := [2]int8{int8(id[uint](uint(2))), id[int8](int8(2)) & int8(0x7e)}
+_ = a44
+a45, p46 := a44, &a44
+_, _ = a45, p46
+for i, x := range a44 {
+a44[(i+1)%2] = x
+}
+out("658.19", a44, a45, a44 == a45, *p46 == a44)
+for i, x := range p46 {
+p46[(i+1)%2] = x
+}
+out("658.20", a44, len(p46))
+func(x [2]int8) { x[0] = +id[int8](int8(0o177)); out("658.21", x) }(a44)
+out("658.22", a44)
+g47 := [2][2]int8{a45, *p46}
+_ = g47
+g47[1][1], g47[0] = g47[0][1], g47[1]
+out("658.23", g47)
+func() {
+defer func() { out("658.24", recover()) }()
+func() {
+defer func() { x := recover(); out("658.25", x); panic(fmt.Sprint(x, "!")) }()
+panic(id[int](int(9223372036854775807)) | int(-16))
+}()
+}()
+try("658.27", func() {
+n := int64(((id[int](int(2)) - int(-9223372036854775808)) >> any(uint64(uint64(3))).(uint64)) % 9)
+_ = n
+out("658.26", any(int(int(1))).(int) >> n)
+})
+return int64(9223372036854775807)
+}
+
+var p658_G48 p658_T1 = p658_T1(p658_T1(id[int8](int8(127))) * p658_T1(id[p658_T1](p658_T1(0)) - p658_T1(3)))
+
+var p658_G49 p658_T2 = (p658_T2{})
+
+var p658_G50 uint8 = uint8(2)
+
+func p658_main() {
+v51 := bool(false)
+_ = v51
+p52 := &v51
+_ = p52
+p53 := &p52
+_ = p53
+**p53 = v51
+out("658.28", v51, *p52)
+*p53 = new(bool)
+out("658.29", p52 == &v51, *p52, *p52 == v51)
+*p52, *p53 = id[uintptr](uintptr(3)) == uintptr(0b10), &v51
+out("658.30", *p52, p52 == *p53)
+p658_G50 %= ^p658_G50 | p658_G50 * p658_G50 | 1
+p658_G50 = p658_G50
+out("658.31", v51, p658_G50, p658_G49)
+switch ((-(id[uintptr](uintptr(18446744073709551615)) | uintptr(3)) & 3)) {
+case 2:
+case 1, min(id[uintptr](uintptr(18446744073709551614)), uintptr(97)):
+s54 := string(rune(id[int32](int32(0b1111111111111111111111111111111)) * int32(2147483647)))
+_ = s54
+b55 := []byte(s54)
+_ = b55
+for i := range b55 { b55[i] ^= 27 }
+out("658.32", s54, string(b55), len([]rune(string(b55))), []rune(s54), string(b55) < s54)
+for i, c := range string(b55) {
+out("658.33", i, c, string(c), string(b55)[i])
+}
+b55 = append(b55, s54...)
+out("658.34", b55, copy(b55, "zz"), string(b55[:min(len(b55), 3)]))
+fallthrough
+case 3:
+p658_G49.F1[p658_G50%2] = int(f2i(float64(float64(id[float64](float64(0.5)) + float64(1)) + float64(id[int](int(9223372036854775807))))))
+case 0:
+out("658.36", min(id[uint32](uint32(1)) / 2, id[uint32](uint32(1)) >> 1, uint32(len(id[string](""))), tr("658.35", id[uint32](uint32(4)))), max(id[uint32](uint32(1)) / 2, id[uint32](uint32(1)) >> 1, uint32(len(id[string](""))), tr("658.35", id[uint32](uint32(4)))))
+z57 := complex(float32(-1), float32(3))
+_ = z57
+z57 = z57*z57 + 3 - 3i
+out("658.37", z57, real(z57), imag(z57), z57 == z57, -z57)
+func() {
+var f func()
+defer func() { out("658.38", recover() != nil) }()
+defer f()
+out("658.39", f == nil)
+}()
+default:
+m58 := map[float32]int{}
+_ = m58
+n59 := float32(math.NaN())
+_ = n59
+m58[n59] = 1
+m58[n59] = 2
+m58[0] = p658_G49.F1[0]
+m58[float32(math.Copysign(0, -1))]++
+delete(m58, n59)
+n60 := 0
+_ = n60
+for k, v := range m58 {
+if k != k {
+n60 += v
+}
+}
+_, o61 := m58[n59]
+_, _ = 0, o61
+out("658.40", len(m58), n60, o61, m58[0])
+clear(m58)
+out("658.41", len(m58))
+a62 := [2]float32{n59, 1}
+_ = a62
+out("658.42", a62 == a62, any(a62) == any(a62), min(n59, 1), max(1, n59))
+if (((v51 && true) && v51)) {
+return
+}
+}
+out("658.43", p658_G49, p658_G48, p658_G50)
+p658_G50++
+f65 := func() (r63 float32, e64 error) {
+defer func() { r63 = float32(float32(float32(0.5) - r63) / r63) }()
+return float32(int8(f2i(float64(-7.75)))), nil
+}
+v66, v67 := f65()
+_, _ = v66, v67
+out("658.44", v66, v67)
+out("658.45", v51, p658_G48, p658_G50)
+out("658.46", v51, p658_G49, p658_G50, p658_G48)
+}
+
+// program 874
+type p874_T1 struct {
+	F0 uint
+	F1 uint64
+	F2 [4]float64
+	F3 int
+}
+
+func p874_f2(a3 p874_T1, a4 [2]uint16, a5 int16) (r6 int) {
+for v7, v8 := range string(cut(string(string(cut(fmt.Sprint(int32(-605915582)))) + ""))) {
+_, _ = v7, v8
+if ((([2]int8{int8(127), int8(126)})) == (([2]int8{int8(1), int8(-51)}))) {
+a5, a3.F1 = int16(f2i(float64(a3.F2[1]))), uint64(1<<(uint(1<<(a3.F0&63))&7))
+v7 = r6 ^ (int(0) + v7) | a3.F3 >> ((id[uint32](uint32(3)) & uint32(3)) & 71)
+for v10 := uint8(0); v10 < 2; v10++ {
+a5 = int16(1<<(uint(a5)&63))
+v7 = r6
+}
+} else {
+if v12 := float64(a3.F2[uint(r6)%4]); v12 == v12 && (float64(id[int8](int8(127))) >= float64(v12 * v12)) {
+if (true) {
+break
+}
+a3.F2[0] = float64(max((id[int8](int8(3)) - int8(0)), int8(1<<(id[uint](uint(8656124206551684623))&63))))
+} else {
+v8 = int32(f2i(float64(float64(v12 / v12) - a3.F2[3])))
+}
+}
+for v8 = range int32(0) {
+for v15, v16 := range " \na" {
+_, _ = v15, v16
+if ((a3) != (a3)) {
+return a3.F3 >> (id[int32](int32(0b11)) & 7) + a3.F3
+}
+if ((([1]string{})) != (([1]string{}))) {
+continue
+}
+}
+}
+}
+a3.F2[3] = float64(float64(float64((a3.F2[uint(a5)%4] / a3.F2[uint(a5)%4])) * float64(a3.F2[1] / a3.F2[uint(r6)%4])) * a3.F2[1])
+var v18 p874_T1 = a3
+_ = v18
+r6 = int(1<<(v18.F0&7))
+return
+}
+
+func p874_f19(a20 [2]uint, a21 []p874_T1, a22 [4]string) (uint32, p874_T1) {
+var v23 p874_T1
+_ = v23
+var w24 sync.WaitGroup
+var mu26 sync.Mutex
+x25 := map[int]int{}
+_ = x25
+for i := range 8 {
+w24.Add(1)
+go func() {
+defer w24.Done()
+mu26.Lock()
+defer mu26.Unlock()
+x25[i%3] += i
+}()
+}
+w24.Wait()
+out("874.1", x25)
+return tr("874.2", id[uint32](uint32(2)) << 1), v23
+}
+
+type p874_B32 []byte
+
+func (b *p874_B32) Write(p []byte) (int, error) {
+	*b = append(*b, p...)
+	return len(p), nil
+}
+
+func p874_f27(a28 bool) int {
+a28 = ((p874_T1{F2: ([4]float64{1: float64(1.0000001)}), F1: tr("874.3", id[uint64](uint64(3)))})) == ((p874_T1{^id[uint](uint(1)), id[uint64](uint64(18446744073709551615)) / (id[uint64](uint64(589244034597460037)) | 1), ([4]float64{float64(-2.25)}), id[int](int(2)) ^ int(5362272109828386062)}))
+try("874.4", func() {
+panic(nil)
+})
+for v29 := range int(3) {
+_ = v29
+var v31 map[[2]uint8]int8 = (map[[2]uint8]int8{})
+_ = v31
+a33 := id("")
+_ = a33
+b34 := []byte(a33)
+_ = b34
+for i := range b34 { b34[i] ^= 0x20 }
+out("874.5", a33, string(b34), len([]rune(a33)), string([]rune(a33)) == a33)
+var c35 p874_B32
+fmt.Fprintf(&c35, "%v,%q", -46, a33)
+fmt.Fprint(&c35, "aébc0")
+out("874.6", string(c35), strings.ToUpper(string(c35[:2])))
+out("874.7", strings.Map(func(r rune) rune { if r == 'a' || r > 0x7f { return -1 }; return r + 1 }, a33), strings.FieldsFunc("\U0001F600\"é", func(r rune) bool { return r == 'b' || r == ' ' }), strings.Compare(a33, ""))
+}
+return id[int](int(-9223372036854775808)) &^ int(9223372036854775807) * int(id[uint](uint(1)))
+}
+
+func p874_main() {
+c36 := make(chan float64, 1)
+_ = c36
+go func() {
+defer close(c36)
+c36 <- id[float64](min(func() float64 { if false { return float64(0x1.8p1) }; return float64(0.5) }(), float64(id[uint32](uint32(3)))))
+}()
+for v38 := range c36 {
+out("874.8", v38)
+}
+d37, okd37 := <-c36
+_, _ = d37, okd37
+out("874.9", d37, okd37, len(c36), cap(c36))
+x39 := int32(int32(id[uint8](uint8(0o376))))
+_ = x39
+for _, n := range []int8{0, 1, 7, 8, 31, 32, 63, 64, 127} {
+out("874.10", x39<<n, x39>>n, int32(1)<<n - 1, ^x39>>n)
+}
+x40 := int64(id[int64](int64(3942827374572444196)))
+_ = x40
+for _, n := range []uint64{0, 1, 7, 8, 31, 32, 63, 64, 127} {
+out("874.11", x40<<n, x40>>n, int64(1)<<n - 1, ^x40>>n)
+}
+v41 := (p874_T1{F3: any(int(int(9223372036854775807))).(int) &^ int(3), F0: uint(0) | id[uint](uint(3)) % 16, F1: id[uint64](uint64(18446744073709551614)) - uint64(2) + uint64(1<<(id[uint](uint(0xfffffffffffffffe))&7))})
+_ = v41
+_ = v41
+s42 := []int{5, 6, 7, 8}
+_ = s42
+out("874.14", s42[tr("874.12", 1):2+1], append(s42[:1:1+1], tr("874.13", 2)))
+out("874.15", v41)
+}
+
+// program 900
+type p900_T1 int
+
+type p900_T2 int32
+
+type p900_T3 struct {
+	F0 [2]string
+}
+
+func p900_f4(a5 p900_T2, a6 p900_T3, a7 p900_T1) bool {
+a5++
+v8 := int(int(f2i(float64(float64(id[uint32](uint32(3921102136))) / float64(id[float64](float64(1e-3)) / id[float64](float64(0.5)))))))
+_ = v8
+_ = v8
+var v9 int = min(int(a5 << 64), v8, +v8)
+_ = v9
+return (any(([1]bool)(([1]bool{})))) == (any(p900_T2(a5)))
+}
+
+func p900_f10(a11 p900_T2) (r12 bool) {
+r12 = (any(p900_T2(a11 & a11))) == (any(float64(float64(id[float64](float64(0)) - float64(-7.75)))))
+a11 ^= func() p900_T2 { if r12 { return a11 }; return a11 }() ^ [...]p900_T2{a11, a11}[uint(a11)%2]
+return p900_f4(p900_T2(1<<(id[uint](uint(0))&63)), (p900_T3{F0: ([2]string{"\n0", "0"})}), id[p900_T1](p900_T1(-6465751180512743836)) >> (id[int16](int16(0)) & 127))
+}
+
+func p900_f13() []int {
+try("900.2", func() {
+x := make([]int, 3, 4)
+_ = x
+i, j := 5, 2
+_, _ = i, j
+_, _ = i, j
+y := x[i:]
+_ = y
+out("900.1", y, cap(y))
+})
+var wg16 sync.WaitGroup
+a17 := make([]int, 4)
+_ = a17
+for i := range a17 {
+wg16.Add(1)
+go func() { defer wg16.Done(); a17[i] = i * 2 }()
+}
+wg16.Wait()
+out("900.3", a17)
+c18, c19 := make(chan int, 1), make(chan string, 1)
+_, _ = c18, c19
+var n20 chan int
+_ = n20
+select {
+case n20 <- 1:
+case x := <-c18:
+out("900.4", x)
+default:
+out("900.5", "none")
+}
+return ([]int{id[int](int(2)) ^ int(2), (id[int](int(9223372036854775807)) & int(1)), -id[int](int(-9223372036854775808)), func() int { if true { return int(9223372036854775807) }; return int(38) }()})
+}
+
+var p900_G21 string = func() string { if (true || true) { return string([]byte(id[string]("\u00e9a"))) }; return string(cut(fmt.Sprint(int(3)))) }()
+
+var p900_G22 uint64 = id[uint64](uint64(0)) >> (id[uint32](uint32(0)) & 71) - (id[uint64](uint64(3)) + uint64(10564693721530634774))
+
+type p900_O26 struct {
+	f  func(int) int
+	gs [2]func() p900_O26
+	n  int
+}
+
+func (o *p900_O26) Add(k int) int {
+	o.n += k
+	return o.n
+}
+
+type p900_E36 struct{ code int }
+
+func (e *p900_E36) Error() string { return fmt.Sprint("e", e.code) }
+
+type p900_E37 struct {
+	w error
+	n string
+}
+
+func (e p900_E37) Error() string { return e.n + ": " + e.w.Error() }
+
+func (e p900_E37) Unwrap() error { return e.w }
+
+func p900_main() {
+p900_G22 *= p900_G22 + p900_G22 | p900_G22
+var v23 [][3]float64
+_ = v23
+for v24 := range 4 {
 _ = v24
-try("590.20", func() {
+o27 := p900_O26{n: 0}
+_ = o27
+o27.f = o27.Add
+o27.gs[1] = func() p900_O26 { o27.n *= 2; return o27 }
+h28 := o27.gs[1]()
+_ = h28
+out("900.6", h28.n, h28.gs[0] == nil)
+out("900.7", h28.f(3))
+out("900.8", o27.n, h28.n)
+m29 := map[string]func(...string) func() string{"j": func(a ...string) func() string { return func() string { a[0] += "!"; return strings.Join(a, "-") } }}
+_ = m29
+k30 := []string{"p", "q"}
+_ = k30
+k30f := m29["j"](k30...)
+_ = k30f
+out("900.9", k30f())
+out("900.10", k30, m29["j"]("z")())
+func(f func() int) { defer func() { out("900.11", f()) }(); out("900.12", f()) }(func() int { return o27.Add(1) })
+v23 := ([1][4]uintptr{([4]uintptr{})})
+_ = v23
+_ = v23
+v24 /= int(1<<(id[uint](uint(1)) / 7&7)) | 1
+}
+v32 := ([4]float64)(([4]float64{float64(p900_G22), -id[float64](float64(0x1.8p1))}))
+_ = v32
+p33 := &v32
+_ = p33
+p34 := &p33
+_ = p34
+**p34 = ([4]float64{v32[p900_G22%4], v32[0], float64(1e-3), v32[3]})
+out("900.13", v32, *p33)
+*p34 = new([4]float64)
+out("900.14", p33 == &v32, *p33, *p33 == v32)
+*p33, *p34 = ([4]float64{v32[p900_G22%4], float64(-7.75)}), &v32
+out("900.15", *p33, p33 == *p34)
+p34f := &p33[0]
+_ = p34f
+*p34f = v32[p900_G22%4]
+out("900.16", v32)
+out("900.17", v32, p900_G22, v23)
+v35 := p900_T1(p900_T1(9223372036854775807))
+_ = v35
+_ = v35
+out("900.18", v35, v23, p900_G21)
+e38 := error(&p900_E36{3})
+_ = e38
+e39 := error(p900_E37{e38, "w"})
+_ = e39
+e40 := fmt.Errorf("f %w", e39)
+_ = e40
+var e41 *p900_E36
+var e42 p900_E37
+out("900.19", errors.Is(e40, e38), errors.Is(e38, e40), e38 == e38, errors.Is(e40, &p900_E36{1}))
+ok43 := errors.As(e40, &e41)
+_ = ok43
+ok44 := errors.As(e40, &e42)
+_ = ok44
+out("900.20", ok43, ok44, e41.code, e42.n, e40.Error(), errors.Unwrap(e39) == e38)
+try("900.21", func() { panic(e38) })
+try("900.22", func() { var e *p900_E36; var x error = e; out("900.23", x == nil, e == nil); _ = x.Error() })
+c45 := make(chan [4]bool, 2)
+_ = c45
+c45 <- ([4]bool{})
+c45 <- ([4]bool{true, false})
+out("900.24", len(c45), <-c45, <-c45)
+var d46 <-chan [4]bool = c45
+close(c45)
+_, okd46 := <-d46
+_, _ = 0, okd46
+out("900.25", okd46)
+out("900.26", v32, v23, p900_G21, v35, p900_G22)
+}
+
+// program 918
+type p918_T1 struct {
+	F0 bool
+	F1 bool
+	F2 bool
+}
+
+type p918_T2 int
+
+type p918_T3 struct {
+	F0 float64
+	F1 p918_T2
+}
+
+type p918_T4 struct {
+	F0 p918_T3
+}
+
+func p918_f5(a6 uintptr) [2]float32 {
+v7 := ([4]uint64{})
+_ = v7
+_ = v7
+v7[2] ^= v7[2]
+a6 ^= +a6 % 7
+return ([2]float32{})
+}
+
+func p918_va21(k int, xs ...float32) (int, bool, []float32) {
+	if len(xs) > 0 && k > 0 {
+		xs[0] = xs[len(xs)-1]
+	}
+	return len(xs), xs == nil, xs
+}
+
+func p918_f8(a9 p918_T2, a10 map[int]p918_T1) (r11 int8, r12 int) {
+var wg15 sync.WaitGroup
+a16 := make([]int, 1)
+_ = a16
+for i := range a16 {
+wg15.Add(1)
+go func() { defer wg15.Done(); a16[i] = i * 6 }()
+}
+wg15.Wait()
+out("918.1", a16)
+a17 := [2]int{int(-9223372036854775808), r12 % (r12 | 1)}
+_ = a17
+a18, p19 := a17, &a17
+_, _ = a18, p19
+for i, x := range a17 {
+a17[(i+1)%2] = x
+}
+out("918.2", a17, a18, a17 == a18, *p19 == a17)
+for i, x := range p19 {
+p19[(i+1)%2] = x
+}
+out("918.3", a17, len(p19))
+func(x [2]int) { x[0] = max(r12, r12); out("918.4", x) }(a17)
+out("918.5", a17)
+g20 := [2][2]int{a18, *p19}
+_ = g20
+g20[1][0], g20[0] = g20[0][1], g20[1]
+out("918.6", g20)
+s22 := []float32{any(float32(float32(3))).(float32), float32((id[float32](float32(1)) + float32(1.0000001)))}
+_ = s22
+a23, b24, c25 := p918_va21(1, s22...)
+_, _, _ = a23, b24, c25
+out("918.7", a23, b24, c25, s22)
+a23, b24, _ = p918_va21(1)
+out("918.8", a23, b24)
+a23, b24, c25 = p918_va21(0, max(id[float32](float32(-1e30)), float32(-1e30)))
+out("918.9", a23, b24, c25)
+out(fmt.Sprint(p918_va21(1, nil...)))
+a17 = ([2]int{(int(1<<(id[uint](uint(0))&63)) * (a17[0] | r12))})
+return
+}
+
+func p918_f26(a27 p918_T1, a28 []uint32, a29 []uint16)  {
+a28 = func() []uint32 { if a27.F1 { return a28 }; return a28 }()
+c30, d31 := make(chan int), make(chan int)
+_, _ = c30, d31
+go func() { for i := range 3 { c30 <- i }; close(c30) }()
+go func() { for x := range c30 { d31 <- x*x + 4 }; close(d31) }()
+for x := range d31 {
+out("918.10", x)
+}
+a27 = (p918_T1{!a27.F0 && id[int](int(1)) >= int(0b11), a27.F0, a27.F0})
+}
+
+var p918_G32 []float32 = ([]float32)(nil)
+
+func p918_main() {
+a33, b34 := complex128(complex(0, 5)), complex(float64(5), 1)
+_, _ = a33, b34
+c35 := a33*b34
+_ = c35
+out("918.11", c35, a33+b34, a33-b34*2i, -a33, a33 == b34, real(c35), imag(c35) + 1, c35 / 2, a33 / (0+4i))
+c35 *= a33
+c35++
+out("918.12", c35, any(c35) == any(a33), map[complex128]int{a33: 1}[a33])
+w36 := make(chan int, 8)
+_ = w36
+x37 := make(chan [2]int)
+_ = x37
+for range 3 { go func() { s, k := 0, 0; for v := range w36 { s += v; k++ }; x37 <- [2]int{s, k} }() }
+for i := range 24 { w36 <- i }
+close(w36)
+x37r := [3][2]int{<-x37, <-x37, <-x37}
+_ = x37r
+out("918.13", x37r[0][0]+x37r[1][0]+x37r[2][0], x37r[0][1]+x37r[1][1]+x37r[2][1])
+v38, v39 := p918_f8((p918_T2(3) + p918_T2(1<<(id[uint](uint(1))&7))), tr("918.14", (map[int]p918_T1{29: (p918_T1{F1: true})})))
+_, _ = v38, v39
+_, _ = v38, v39
+out("918.15", v38, v39)
+v39 = func() int { if false { return v39 }; return v39 }()
+out("918.16", p918_G32, v39, v38)
+}
+
+// program 979
+type p979_T1 struct {
+	F0 int
+	F1 string
+	F2 map[string]uint64
+}
+
+func p979_f2(a3 int) [2]bool {
+w4 := 0
+_ = w4
+for w4 < 4 {
+w4++
+for v6 := range a3 & 3 {
+_ = v6
+switch {
+case !((any(([4]int8)(([4]int8{3: int8(21)})))) == (any(([1]int)(([1]int{}))))):
+if ((any(int8(int8(0)))) == (any(float32(float32(1e10))))) {
+return ([2]bool{(true && false)})
+}
+default:
+var v8 uint16 = uint16(65534)
+_ = v8
+var v9 [2][3]int64 = ([2][3]int64{([3]int64{[...]int64{int64(9223372036854775806), int64(9223372036854775807), int64(0)}[uint(a3)%3]})})
+_ = v9
+}
+v10 := string(string([]byte(any(string(string(cut(fmt.Sprint(false))))).(string))))
+_ = v10
+_ = v10
+v6, a3 = func() int { if true { return v6 }; return w4 }() ^ w4 >> 63, func() int { if id[uint64](uint64(2)) > uint64(2) { return w4 }; return (int(9223372036854775807) &^ w4) }()
+}
+for v11, v12 := range string(rune(id[int32](int32(2147483647)) | int32(2147483647))) {
+_, _ = v11, v12
+a3, v12 = a3, v12
+}
+v14 := uint64(max(id[uint64](uint64(2)), min(id[uint64](uint64(0)) % (id[uint64](uint64(2)) | 1), id[uint64](uint64(0)) * uint64(0b0)), uint64(id[uint](uint(3)))))
+_ = v14
+_ = v14
+}
+return ([2]bool{(([1]uint16{uint16(1)})) != (([1]uint16{uint16(1)}))})
+}
+
+func p979_f15() (r16 [3]string) {
+v17 := int(int(f2i(float64(1.0000001))) % (int(len(r16[1])) | 1) | int(1<<(id[uint](uint(18446744073709551615))&7)))
+_ = v17
+_ = v17
+v18 := func() [1]string { if ((([1]float32{float32(0.5)})) == (([1]float32{}))) || "bcbc\"0" < r16[2] { return ([1]string{r16[2]}) }; return ([1]string{func() string { if false { return r16[uint(v17)%3] }; return "\xff\xed\xa0\x80" }()}) }()
+_ = v18
+_ = v18
+return
+}
+
+func p979_f19(a20 any, a21 int, a22 [][2]float32)  {
+try("979.1", func() {
 c := make(chan int, 1)
 _ = c
 close(c)
 c <- 1
 })
+L24:
+for a21 = range int(5) {
+if ((((([3]float64{float64(0)})) == (([3]float64{float64(0.5), float64(3), float64(-2.25)}))) == ((([4]string{"世", "a ", "\x00"})) == (([4]string{}))))) {
+continue L24
 }
-return r11
 }
-
-func p590_f40(a41 []float32, a42 p590_T1, a43 map[[2]uint8]p590_T1)  {
-var f44, g45 func(int) int
-f44 = func(n int) int { if n <= 0 { return 3 }; return g45(n-1) + n }
-g45 = func(n int) int { if n <= 0 { return 7 }; return f44(n-1) * 2 }
-m46 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
-_ = m46
-out("590.21", f44(0), m46["sum"](1, 2, int(16)), m46["n"](), m46["n"]([]int{1, 2}...), m46["x"] == nil)
-c47, c48 := make(chan int, 1), make(chan string, 1)
-_, _ = c47, c48
-var n49 chan int
-_ = n49
-m50 := map[string]int{}
-_ = m50
-x51 := []int{0, 0}
-_ = x51
-c47 <- 5
-select {
-case m50[tr("590.22", "k")] = <-c47:
-}
-c47 <- 6
-select {
-case x51[1] = <-c47:
-}
-out("590.23", m50, x51)
 }
 
-var p590_G52 []p590_T1 = ([]p590_T1)(nil)
+var p979_G25 p979_T1 = (p979_T1{int(8269424800389775403), "\U0001F600\xed\xa0\x80", (map[string]uint64{"\xff": uint64(0), "b": uint64(18446744073709551615)})})
 
-var p590_G53 p590_T1 = (p590_T1{float64(id[float64](float64(1.0000001)) - float64(1e-3)), string(rune(id[int32](int32(1)))), string(rune(65))})
-
-func p590_main() {
-type T54 struct {
-A uint
-B int64
-C struct{ D, E int8 }
+func p979_main() {
+x26 := p979_G25.F0
+_ = x26
+switch y27 := x26 & 7; {
+case y27 < 2, y27 == 5:
+out("979.2", "a", y27)
+case y27 == 3:
+y27 := "in"
+_ = y27
+out("979.3", y27)
+fallthrough
+default:
+out("979.4", "d", y27)
 }
-l55 := T54{A: uint(1<<(id[uint](uint(0))&7)), B: min(id[int64](int64(3)), int64(-9223372036854775808), int64(id[uint](uint(1899669491822485532))))}
-_ = l55
-l56 := l55
-_ = l56
-l56.C.D, l56.C.E = 5, l56.C.D
-out("590.24", l55 == l56, l55, l56, fmt.Sprintf("%T %+v", l55, l56))
-l55n := struct{ A uint; B []int64 }{id[uint](uint(1)) * uint(1), []int64{id[int64](int64(3)) | int64(-2899569324602378508)}}
-_ = l55n
-out("590.25", l55n)
-l56p := [...]*T54{&l55, {}, nil}
-_ = l56p
-l56p[0].C.E = 9
-out("590.26", l55.C, *l56p[1] == T54{}, l56p[2] == nil)
-l56m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
-_ = l56m
-out("590.27", l56m)
-var v57 *int = ptrto(int(int(9223372036854775806)))
-_ = v57
-out("590.28", p590_G52, p590_G53)
-out("590.29", min(min(id[float32](float32(-2.25)), float32(0.5)), float32(p590_G53.F0), -id[float32](float32(0.1))), max(min(id[float32](float32(-2.25)), float32(0.5)), float32(p590_G53.F0), -id[float32](float32(0.1))))
-z58 := complex(float32(-5), float32(4))
-_ = z58
-z58 = z58*z58 + 4 - 3i
-out("590.30", z58, real(z58), imag(z58), z58 == z58, -z58)
-c59, c60 := make(chan int, 1), make(chan string, 1)
-_, _ = c59, c60
-var n61 chan int
-_ = n61
-m62 := map[string]int{}
-_ = m62
-x63 := []int{0, 0}
-_ = x63
-c59 <- 5
-select {
-case m62[tr("590.31", "k")] = <-c59:
+if y27 := x26 % 3; y27 == 0 {
+out("979.5", y27)
+} else if y27b := y27 + 1; y27b > 1 {
+out("979.6", y27, y27b)
+} else {
+out("979.7", y27b, y27)
 }
-c59 <- 6
-select {
-case x63[1] = <-c59:
+switch y27, k := x26, any(x26); v := k.(type) {
+case string, nil:
+out("979.8", v, y27)
+case int:
+out("979.9", v+1 == y27+1)
 }
-out("590.32", m62, x63)
-for v64, v65 := range "bca\u00e9" {
-out("590.33", v64, v65)
-p590_G53.F2 = "a"
-}
-out("590.34", min(float32(id[float32](float32(1e10)) + float32(1e10)), -id[float32](float32(0x1.8p1)), float32(id[float32](float32(-1e30)) + float32(16777217)), func() float32 { if false { return float32(1.0000001) }; return float32(0.1) }()), max(float32(id[float32](float32(1e10)) + float32(1e10)), -id[float32](float32(0x1.8p1)), float32(id[float32](float32(-1e30)) + float32(16777217)), func() float32 { if false { return float32(1.0000001) }; return float32(0.1) }()))
-z67 := complex(float64(2), float64(0))
-_ = z67
-z67 = z67*z67 + 7 - 3i
-out("590.35", z67, real(z67), imag(z67), z67 == z67, -z67)
-v68 := int32(int32(1<<(uint(len(p590_G53.F2))&63)))
-_ = v68
-p69 := &v68
-_ = p69
-p70 := &p69
-_ = p70
-**p70 = v68
-out("590.36", v68, *p69)
-*p70 = new(int32)
-out("590.37", p69 == &v68, *p69, *p69 == v68)
-*p69, *p70 = int32(f2i(float64(0.1))), &v68
-out("590.38", *p69, p69 == *p70)
-var fs71 []func() int
-for i72 := range seq("590.39", 3) {
-fs71 = append(fs71, func() int { i72 += 7; return i72 })
-}
-for n, f := range fs71 {
-out("590.40", n, f(), f())
-}
-out("590.41", v68, p590_G53, p590_G52)
-try("590.42", func() {
-var x any = any(uint8(uint8(0)))
-_ = x.(fmt.Stringer)
-})
-v73 := v57
-_ = v73
-_ = v73
-out("590.43", v68, p590_G52, p590_G53)
-out("590.44", p590_G52, p590_G53, v68)
-}
-
-// program 642
-type p642_T1 struct {
-	F0 [3]bool
-	F1 [1]int
-	F2 int8
-	F3 int
-}
-
-type p642_T2 struct {
-	F0 uint64
-}
-
-func p642_f3() p642_T1 {
-return (p642_T1{F1: ([1]int{int(-20)}), F0: ([3]bool{true, false}), F3: id[int](int(-9223372036854775808)) - int(-9223372036854775808), F2: id[int8](int8(-128)) ^ int8(2)})
-}
-
-type p642_P8[K comparable, V any] struct {
-	k K
-	v V
-	n int
-}
-
-func (p *p642_P8[K, V]) Put(k K, v V) bool {
-	if p.k == k {
-		p.v = v
-		return false
-	}
-	p.k, p.v = k, v
-	p.n++
-	return true
-}
-
-func (p p642_P8[K, V]) Swap(f func(V) K, g func(K) V) p642_P8[K, V] { return p642_P8[K, V]{f(p.v), g(p.k), p.n + 1} }
-
-func (p p642_P8[_, V]) Val() V { return p.v }
-
-type p642_L9[T any] struct {
-	next *p642_L9[T]
-	val  T
-}
-
-func (l *p642_L9[T]) Push(x T) *p642_L9[T] { return &p642_L9[T]{l, x} }
-
-func (l *p642_L9[T]) All() func(func(int, T) bool) {
-	return func(yield func(int, T) bool) {
-		i := 0
-		for p := l; p != nil; p = p.next {
-			if !yield(i, p.val) {
-				return
-			}
-			i++
-		}
-	}
-}
-
-func p642_f4(a5 map[int][3]float64)  {
-out("642.7", tr("642.1", true) && tr("642.2", false) || tr("642.3", true), tr("642.4", false) || (tr("642.5", true) && !tr("642.6", true)))
-x6 := uint32(uint32(id[int8](int8(-21))) & (id[uint32](uint32(3)) / 3))
-_ = x6
-out("642.8", x6, int8(x6), uint(int8(x6)), int32(uint(int8(x6))))
-out("642.9", float32(x6), float64(x6), float32(float64(x6)))
-x7 := float64(x6) / 3
-_ = x7
-out("642.10", x7, float32(x7), float64(x7), int64(int8(f2i(float64(x7)))), uint8(f2i(float64(x7))))
-var p10 p642_P8[string, float64]
-out("642.11", p10.Put("", float64(id[uint16](uint16(1)))), p10.Put(string(func(s12 string, n uint) string { return s12[n%uint(len(s12)+1):] }("0", id[uint](uint(18446744073709551614)))), float64(id[int64](int64(-4487561530927713741)))))
-out("642.12", p10, p10.Val(), strings.Contains(fmt.Sprintf("%T", p10), "["))
-out("642.13", p10.Swap(func(a float64) string { return "\xff\t\xe4\xb8\xc3" }, func(a string) float64 { return float64((float64(id[float64](float64(-7.75)) - float64(3)) - float64(id[int16](int16(-32768))))) }))
-var l11 *p642_L9[float64]
-l11 = l11.Push(float64(id[float64](float64(1e10)) / id[float64](float64(1e-3))))
-l11 = l11.Push(func() float64 { if false { return float64(1e10) }; return float64(3) }())
-l11 = l11.Push(float64(0x1.8p1))
-for v13, v14 := range l11.All() {
-out("642.14", v13, v14)
-if (((p642_T1{F1: ([1]int{}), F3: v13})) == ((p642_T1{F2: int8(-48), F1: ([1]int{}), F0: ([3]bool{0: true})}))) {
-return
-}
-}
-p10q := p642_P8[string, p642_P8[int, string]]{}
-_ = p10q
-p10q.v.Put(4, "\x000\t")
-out("642.15", p10q.v.v, p10q.v.n, p10q)
-c16 := make(chan int, 3)
-_ = c16
-c16 <- 1; c16 <- 2; c16 <- 3
-out("642.16", <-c16*100 + <-c16*10 + <-c16)
-}
-
-func p642_main() {
-p642_f4((map[int][3]float64{45: ([3]float64{2: float64(3)})}))
-x17 := int([...]int{tr("642.17", id[int](int(1))), func() int { if false { return int(7069778130762787795) }; return int(0) }()}[0])
-_ = x17
-out("642.18", x17, int32(x17), int8(int32(x17)), int64(int8(int32(x17))))
-out("642.19", float32(x17), float64(x17), float32(float64(x17)))
-x18 := float32(x17) / 3
-_ = x18
-out("642.20", x18, float32(x18), float64(x18), int64(int16(f2i(float64(x18)))), uint8(f2i(float64(x18))))
+const k28 = 65537
+out("979.10", int32(k28), int32(65537), uint32(k28), float32(k28), float64(k28), complex64(complex(k28, 1)), complex64(k28 + 2i), k28 == 1)
+const (
+K29 = 1 << (iota * 8)
+_
+K30
+K31
+)
+out("979.11", K29, K30, K31, fmt.Sprintf("%T", K30))
+const v32 uint8 = 152
+_ = v32
+out("979.12", v32 / 3, v32 % 7, v32 >> 2, v32 &^ 5)
 func() {
-defer func() { out("642.21", recover()) }()
-defer recover()
-defer panic(id[int](int(1)) << 63)
+c := make(chan int)
+_ = c
+go func() {
+defer close(c)
+defer func() { out("979.13", recover()) }()
+runtime.Goexit()
+out("979.14")
 }()
-var wg21 sync.WaitGroup
-var mu23 sync.Mutex
-a22 := 0
-_ = a22
-for i := range 4 {
-wg21.Go(func() { mu23.Lock(); defer mu23.Unlock(); a22 += i })
+<-c
+}()
+f33 := func() [4]string {
+x34 := int8(id[int8](int8(126)))
+_ = x34
+for _, n := range []int8{0, 1, 7, 8, 31, 32, 63, 64, 65} {
+out("979.15", x34<<n, x34>>n, int8(1)<<n - 1, ^x34>>n)
 }
-wg21.Wait()
-out("642.22", a22)
-a24 := [3]int{tr("642.23", 1), 2: tr("642.24", 2), 1: tr("642.25", 0)}
-_ = a24
-a24[tr("642.26", 0)], a24[tr("642.27", 2)] = tr("642.28", 2), tr("642.29", 1)
-out("642.30", a24)
-x25 := uint8(id[uint8](uint8(3)) - uint8(0o377))
-_ = x25
-for _, n := range []uint8{0, 1, 7, 8, 31, 32, 63, 64, 100} {
-out("642.31", x25<<n, x25>>n, uint8(1)<<n - 1, ^x25>>n)
-}
-}
-
-// program 647
-type p647_T1 uint8
-
-type p647_T2 struct {
-	F0 int
-	F1 int
-	F2 int
-}
-
-type p647_T3 struct {
-	F0 uint16
-}
-
-func p647_f4() bool {
-var v5 string = string(rune(19990))
-_ = v5
-return !(id[int](int(-9223372036854775808)) < int(-44))
-}
-
-func p647_f6(a7 [3]int32, a8 [3]int) p647_T3 {
-v9 := p647_T1(id[p647_T1](p647_T1(41)) << (id[uint8](uint8(60)) % (id[uint8](uint8(0b0)) | 1)) + [...]p647_T1{p647_T1(91), p647_T1(3), p647_T1(0)}[2] % 10)
-_ = v9
-_ = v9
-a8 = a8
-a7[2] /= a7[v9%3] ^ a7[v9%3] | 1
-var v10 p647_T2 = (p647_T2{F0: a8[v9%3] - a8[2], F2: ^id[int](int(-88)), F1: a8[2] / 10 * (a8[0] | a8[1])})
-_ = v10
-for v11, v12 := range a7 {
-_, _ = v11, v12
-a7[v9%3] = v12 * a7[uint(v12)%3]
-}
-return func() p647_T3 { if false && false { return (p647_T3{F0: uint16(1)}) }; return (p647_T3{uint16(3)}) }()
-}
-
-func p647_f14(a15 p647_T2, a16 string, a17 int) p647_T2 {
-var v18 string = a16
-_ = v18
-v19 := string(v18)
-_ = v19
-_ = v19
-for v20, v21 := range string(cut(string([...]string{v18, a16, v18}[uint(a17)%3] + string(rune(id[int32](int32(3))))))) {
-_, _ = v20, v21
-var v19 int16
-_ = v19
-}
-return a15
-}
-
-func p647_f24(a25 any, a26 int) (r27 [2]int) {
-for range func(yield func() bool) { for n30 := 0; n30 < 0 && yield(); n30++ { } } {
-c32 := make(chan any)
-_ = c32
-go func() { defer func() { c32 <- recover() }(); var x []int; _ = x[2] }()
-out("647.2", fmt.Sprint(<-c32))
-var v34 p647_T3 = (p647_T3{F0: uint16(id[uint8](uint8(0)) ^ uint8(0b11111110))})
-_ = v34
-}
-x35 := uint64((id[uint64](uint64(0xfffffffffffffffe)) * uint64(18446744073709551615)))
+switch x35 := any(map[[2]uint8]string((map[[2]uint8]string{[2]uint8{0, 1}: p979_G25.F1, [2]uint8{1, 4}: p979_G25.F1}))).(type) {
+case map[[2]uint8]string:
 _ = x35
-for _, n := range []int8{0, 1, 7, 8, 31, 32, 63, 64, 127} {
-out("647.3", x35<<n, x35>>n, uint64(1)<<n - 1, ^x35>>n)
+case int16:
+_ = x35
+out("979.16", x35)
+case int, [1]uint64:
+out("979.17", x35)
+f38 := func() (r36 bool, e37 error) {
+defer out("979.18", r36)
+r36 = r36
+defer out("979.19", r36)
+r36 = (([1]uint64{})) != (([1]uint64{}))
+defer out("979.20", r36)
+r36 = (id[uint16](uint16(65535)) >> id[uint](uint(18446744073709551615))) < any(uint16(uint16(0))).(uint16)
+return r36, nil
 }
-var f36, g37 func(int) int
-f36 = func(n int) int { if n <= 0 { return 8 }; return g37(n-1) + n }
-g37 = func(n int) int { if n <= 0 { return 9 }; return f36(n-1) * 2 }
-m38 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
-_ = m38
-out("647.4", f36(4), m38["sum"](1, 2, r27[1]), m38["n"](), m38["n"]([]int{1, 2}...), m38["x"] == nil)
-type T39 struct {
-A int
-B p647_T3
-C struct{ D, E int8 }
+v39, v40 := f38()
+_, _ = v39, v40
+out("979.21", v39, v40)
+default:
+out("979.22", fmt.Sprintf("%T", x35))
 }
-l40 := T39{A: (a26 % (r27[uint(a26)%2] | 1)), B: (p647_T3{F0: uint16(1)})}
-_ = l40
-l41 := l40
-_ = l41
-l41.C.D, l41.C.E = 5, l41.C.D
-out("647.5", l40 == l41, l40, l41, fmt.Sprintf("%T %+v", l40, l41))
-l40n := struct{ A int; B []p647_T3 }{a26, []p647_T3{(p647_T3{uint16(2)})}}
-_ = l40n
-out("647.6", l40n)
-l41p := [...]*T39{&l40, {}, nil}
-_ = l41p
-l41p[0].C.E = 9
-out("647.7", l40.C, *l41p[1] == T39{}, l41p[2] == nil)
-l41m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
-_ = l41m
-out("647.8", l41m)
-var f42, g43 func(int) int
-f42 = func(n int) int { if n <= 0 { return 1 }; return g43(n-1) + n }
-g43 = func(n int) int { if n <= 0 { return 3 }; return f42(n-1) * 2 }
-m44 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
-_ = m44
-out("647.9", f42(6), m44["sum"](1, 2, min(id[int](int(-9223372036854775808)), a26, (a26 << 3))), m44["n"](), m44["n"]([]int{1, 2}...), m44["x"] == nil)
-return
+if ((any(([3]bool)(([3]bool{false, false, true})))) == (any(([3]bool)(([3]bool{false, false, false}))))) {
+return ([4]string{p979_G25.F1, string(cut(string(p979_G25.F1 + p979_G25.F1))), " ", string(cut(fmt.Sprint(p979_G25.F0)))})
 }
-
-func p647_main() {
-x45 := uint64(id[uint64](uint64(9127623777158081572)) & uint64(3) / (uint64(id[int8](int8(0o177))) | 1))
-_ = x45
-out("647.10", x45, uint16(x45), uint32(uint16(x45)), int(uint32(uint16(x45))))
-out("647.11", float32(x45), float64(x45), float32(float64(x45)))
-x46 := float32(x45) / 3
-_ = x46
-out("647.12", x46, float32(x46), float64(x46), int64(int8(f2i(float64(x46)))), uint8(f2i(float64(x46))))
-v47 := string(string(cut(string(string(rune(id[int32](int32(1)))) + string([]byte(id[string]("bc\xffé\t")))))))
-_ = v47
-p48 := &v47
-_ = p48
-p49 := &p48
-_ = p49
-**p49 = string(cut(fmt.Sprint(uint(':'))))
-out("647.13", v47, *p48)
-*p49 = new(string)
-out("647.14", p48 == &v47, *p48, *p48 == v47)
-*p48, *p49 = v47, &v47
-out("647.15", *p48, p48 == *p49)
-var fs50 []func() int
-for i51 := 0; i51 < 4; i51++ {
-fs50 = append(fs50, func() int { i51 += 3; return i51 })
-if i51 == 1 { i51++; continue }
+return ([4]string{"\n", string(func(s41 string, n uint) string { return s41[n%uint(len(s41)+1):] }(p979_G25.F1, id[uint](uint(18446744073709551614))))})
 }
-for n, f := range fs50 {
-out("647.16", n, f(), f())
+v42 := f33()
+_ = v42
+_ = v42
+out("979.23", v42)
+x43 := id[uint](uint(18446744073709551614)) << 7 | tr("979.24", id[uint](uint(0)))
+_ = x43
+switch y44 := x43 & 7; {
+case y44 < 2, y44 == 5:
+out("979.25", "a", y44)
+case y44 == 3:
+y44 := "in"
+_ = y44
+out("979.26", y44)
+fallthrough
+default:
+out("979.27", "d", y44)
 }
-out("647.17", v47)
-out("647.18", v47)
+if y44 := x43 % 3; y44 == 0 {
+out("979.28", y44)
+} else if y44b := y44 + 1; y44b > 1 {
+out("979.29", y44, y44b)
+} else {
+out("979.30", y44b, y44)
+}
+switch y44, k := x43, any(x43); v := k.(type) {
+case string, nil:
+out("979.31", v, y44)
+case uint:
+out("979.32", v+1 == y44+1)
+}
+out("979.33", v42, p979_G25)
+v42, v42 = v42, v42
+var v46 p979_T1 = (p979_T1{any(int(p979_G25.F0 % 7)).(int), string(func(s45 string, n uint) string { return s45[n%uint(len(s45)+1):] }(string(rune(id[int32](int32(1)))), id[uint](uint(18446744073709551615)) >> (id[int32](int32(3)) & 63))), (map[string]uint64{"é": uint64(18446744073709551615)})})
+_ = v46
+out("979.34", p979_G25, v46, v42)
+v46.F1 += v42[0]
+v46.F1 = string(cut(string(v46.F1)))
+out("979.35", v42, p979_G25, v46)
+out("979.36", v42, v46, p979_G25)
 }
 
-// program 725
-type p725_T1 struct {
-	F0 int8
-	F1 float64
-	F2 uint
-}
+// program 999
+type p999_T1 uint16
 
-type p725_T2 uint
-
-type p725_T3 uint
-
-func p725_f4() p725_T2 {
-{
-if ((id[int](int(9223372036854775807)) + int(0) == int(id[uint](uint(0))))) {
-goto L6
-}
-{
-v7 := ([4]uint{1: uint(0o1777777777777777777776)})
-_ = v7
-_ = v7
-}
+func p999_f2(a3 uintptr, a4 [2]int) p999_T1 {
 L6:
-;
-}
-for v8, v9 := range string(cut(string(string(cut(string(id[string]("bca\"\t") + "é"))) + string(func(s10 string, n uint) string { return s10[n%uint(len(s10)+1):] }("\u00e9", id[uint](uint(0b11))))))) {
-_, _ = v8, v9
-v9 = (^id[int32](int32(2147483646)) << (id[int64](int64(9223372036854775807)) & 127))
-if (!(!false)) {
-break
+for v5 := range int(4) {
+_ = v5
+a4[1] = a4[0]
+if (min(a4[uint(v5)%2], a4[0]) == a4[uint(v5)%2] + int(9223372036854775807)) {
+break L6
 }
 }
-return min(id[p725_T2](p725_T2(0b1)) >> (id[int8](int8(2)) & 63), min(id[p725_T2](p725_T2(18446744073709551614)), p725_T2(1), max(id[p725_T2](p725_T2(18446744073709551614)), p725_T2(3), [...]p725_T2{p725_T2(36), p725_T2(2), p725_T2(0)}[0])))
-}
-
-func p725_f12() p725_T3 {
-var v13 int
-_ = v13
-return p725_T3(len(string([]byte(id[string]("")))))
-}
-
-func p725_g18[T integer](x, y T, n int) T {
-x = y
-y = min(T(len(id[string]("bc"))), x ^ x) & (x & x | (x ^ y))
-n = (n % 1)
-return T(id[uint8](uint8(0x1)) % (id[uint8](uint8(255)) | 1)) << 31
-}
-
-func p725_va19(k int, xs ...p725_T1) (int, bool, []p725_T1) {
-	if len(xs) > 0 && k > 0 {
-		xs[0] = xs[len(xs)-1]
-	}
-	return len(xs), xs == nil, xs
-}
-
-func p725_f14(a15 p725_T1, a16 p725_T2, a17 float32) (float32, float64) {
-out("725.1", p725_g18(id[uintptr](uintptr(0)), id[uintptr](uintptr(18446744073709551614)) << (id[uint8](uint8(0x0)) & 71), id[int](int(9223372036854775806)) / (id[int](int(9223372036854775807)) | 1)))
-out("725.2", p725_g18[uint8](id[uint8](uint8(0b1)) &^ uint8(0xfe), uint8(73), id[int](int(0)) % (id[int](int(1)) | 1)))
-out("725.3", p725_g18[p725_T3](p725_T3(id[int64](int64(-7834120958726693698))), p725_T3(67), ^id[int](int(0o3))))
-s20 := []p725_T1{(p725_T1{F1: a15.F1, F0: a15.F0, F2: a15.F2}), (p725_T1{F2: a15.F2})}
-_ = s20
-a21, b22, c23 := p725_va19(1, s20...)
-_, _, _ = a21, b22, c23
-out("725.4", a21, b22, c23, s20)
-a21, b22, _ = p725_va19(1)
-out("725.5", a21, b22)
-a21, b22, c23 = p725_va19(0, (p725_T1{F0: a15.F0, F2: a15.F2, F1: a15.F1}))
-out("725.6", a21, b22, c23)
-out(fmt.Sprint(p725_va19(1, nil...)))
-return float32(id[int64](int64(0o0)) + int64(9223372036854775806)), float64(-a15.F1 * a15.F1)
-}
-
-var p725_G24 p725_T1 = func() p725_T1 { if any(bool(true)).(bool) { return (p725_T1{int8(0), float64(-7.75), uint(0o2)}) }; return (p725_T1{F1: float64(0.5), F0: int8(127)}) }()
-
-func p725_main() {
-{
-if (((any(uint8(uint8(0)))) != (any(p725_T3(p725_T3(3)))))) {
-p725_G24.F2 = p725_G24.F2 + p725_G24.F2
-goto L26
-}
-{
-var v27 []float64 = ([]float64{float64(float64(p725_G24.F1 / p725_G24.F1) * p725_G24.F1)})
-_ = v27
-v28 := ([2]p725_T1{})
-_ = v28
-_ = v28
-}
-L26:
-out("725.7")
-}
-v29 := (map[uint64]float32{29: float32(1), 40: float32(1.0000001), 32: float32(float32(id[float32](float32(1e-3)) + float32(-2.25)) * float32(id[uintptr](uintptr(18446744073709551614))))})
-_ = v29
-_ = v29
-out("725.8", p725_G24, v29)
-m30 := map[[2]uint8]p725_T1{[2]uint8{0, 5}: (p725_T1{F2: uint(1), F0: p725_G24.F0}), [2]uint8{1, 3}: (p725_T1{p725_G24.F0, p725_G24.F1, p725_G24.F2})}
-_ = m30
-v31, v32 := m30[[2]uint8{2, 1}]
-_, _ = v31, v32
-out("725.9", v31, v32)
-m30[[2]uint8{1, 3}] = (p725_T1{F2: v31.F2 - v31.F2, F1: p725_G24.F1, F0: p725_G24.F0 >> (id[uint16](uint16(0b100111)) & 71)})
-v33, v34 := m30[[2]uint8{2, 1}]
-_, _ = v33, v34
-out("725.10", v33, v34)
-out("725.11", len(m30))
-n35 := 0
-_ = n35
-for k, v := range m30 {
-_, _ = k, v
-n35 += len(fmt.Sprint(k, v))
-}
-out("725.12", n35, len(m30))
-for v36, v37 := range string(cut(string(string(cut(string(id[string]("0\t") + "a\u00e9\n\t"))) + tr("725.13", id[string]("\U0001F600\u00e9世 "))))) {
-out("725.14", v36, v37)
-s39 := string(rune(-1))
-_ = s39
-b40 := []byte(s39)
-_ = b40
-for i := range b40 { b40[i] ^= 179 }
-out("725.15", s39, string(b40), len([]rune(string(b40))), []rune(s39), string(b40) < s39)
-for i, c := range string(b40) {
-out("725.16", i, c, string(c), string(b40)[i])
-}
-var sb41 strings.Builder
-for i := 3; i > 0; i-- { fmt.Fprintf(&sb41, "%d,", i) }
-out("725.17", sb41.String())
-}
-x42 := uint8(id[uint8](uint8(0)))
-_ = x42
-for _, n := range []uint8{0, 1, 7, 8, 31, 32, 63, 64, 127} {
-out("725.18", x42<<n, x42>>n, uint8(1)<<n - 1, ^x42>>n)
-}
-if ("\u00e9" > any(string("")).(string)) {
-for v43, v44 := range string(cut(string(string(cut(string(id[string]("é世") + "\xc3"))) + "\xe4\xb8\u00e9\t"))) {
-out("725.19", v43, v44)
-try("725.21", func() {
-var x, y any = struct{ a any }{[]int{}}, nil
-out("725.20", x == y)
-})
-}
-}
-x46 := []int{1, 2, 3}
-_ = x46
-ix46 := 0
-_ = ix46
-ix46, x46[ix46] = 1, 9
-x46[0], x46[1], x46[2] = x46[2], x46[0], x46[1]
-out("725.22", x46, ix46)
-var v47 p725_T1 = (p725_T1{F0: p725_G24.F0, F2: v33.F2})
-_ = v47
-out("725.23", p725_G24, v47, v29, v34, v32, v31)
-}
-
-// program 784
-type p784_T1 uint
-
-type p784_T2 float64
-
-func p784_f3(a4 float32, a5 p784_T2) bool {
-L8:
-for v6, v7 := range string(cut(string(string(cut(string(id[string]("\n0") + "世"))) + string(rune(id[int32](int32(0))))))) {
-_, _ = v6, v7
-for v9, v10 := range " éxyz\xff" {
-_, _ = v9, v10
-if (false) {
-continue L8
-}
-a5 *= max(p784_T2(id[p784_T2](p784_T2(0.5)) * p784_T2(1.0000001)), p784_T2(id[int64](int64(0))))
-}
-for v12 := range int32(0) {
-_ = v12
-for v14 := range uint8(5) {
-_ = v14
-v16 := p784_T1(func() p784_T1 { if !func() bool { if false { return false }; return false }() { return p784_T1(v14 % 100) }; return func() p784_T1 { if a5 == a5 { return id[p784_T1](p784_T1(4032033145837938674)) * p784_T1(0o47) }; return id[p784_T1](p784_T1(0)) >> id[uint64](uint64(9105557813495237247)) }() }())
-_ = v16
-_ = v16
-var v18 string = string(func(s17 string, n uint) string { return s17[n%uint(len(s17)+1):] }(string(rune(128512)), id[uint](uint(18446744073709551614)) % (id[uint](uint(0)) << (id[uint](uint(0o0)) & 71) | 1)))
-_ = v18
-v7 &= v12 >> id[uint](uint(2)) * (v12 | v7)
-}
-for v19 := range uint8(4) {
-_ = v19
-v21 := float64(float64(1))
-_ = v21
-_ = v21
-v7 &= v12 >> (id[int64](int64(0x0)) & 7)
-}
-}
-}
-v22 := p784_T1(p784_T1(18446744073709551615))
-_ = v22
-_ = v22
-w23 := 0
-_ = w23
+a3, a3 = a3, a3
+L9:
+for v7, v8 := range a4 {
+_, _ = v7, v8
+w10 := 0
+_ = w10
 for {
-w23++
-if w23 > 2 {
+w10++
+if w10 > 3 {
 break
 }
-for v25 := range int64(1) {
-_ = v25
-w27 := 0
-_ = w27
-for {
-w27++
-if w27 > 2 {
-break
+v7, a3 = a4[a3%2], uintptr(1<<(uint(1<<(id[uint](uint(18446744073709551615))&63))&7))
 }
-a4 = float32(float32(uint(w27)) + float32(float32(-7.75) + -id[float32](float32(1))))
-v22 ^= any(p784_T1(v22)).(p784_T1)
-if (p784_T2(a5 + p784_T2(1.0000001)) > p784_T2(a5 - p784_T2(1e10))) {
-return !((any(p784_T1(v22))) == (any(uintptr(uintptr(18446744073709551614)))))
+if (any(bool((([3]int16{1: int16(-32768)})) == (([3]int16{})))).(bool)) {
+continue L9
+}
+if ((([1]int{})) != (([1]int{}))) {
+continue L9
 }
 }
+L15:
+for v12, v13 := range string(cut(string(string(rune(id[int32](int32(2147483646)))) + string(func(s14 string, n uint) string { return s14[n%uint(len(s14)+1):] }(" \"\xc3", id[uint](uint(18446744073709551615))))))) {
+_, _ = v12, v13
+if (!(!true)) {
+continue L15
 }
-a5 = p784_T2(p784_T2(a5 + p784_T2(a5 * a5)) - a5)
+if (id[uintptr](uintptr(2)) + uintptr(1) < func() uintptr { if true { return a3 }; return a3 }()) {
+continue
 }
-v29 := !func() bool { if true || true { return func() bool { if true { return false }; return false }() }; return false && true }()
-_ = v29
-_ = v29
-return v29 || v29
+}
+return [...]p999_T1{id[p999_T1](p999_T1(65535)) >> 7, (id[p999_T1](p999_T1(65535)) - p999_T1(0))}[a3%2]
 }
 
-func p784_f30(a31 map[string]int, a32 p784_T1, a33 p784_T1) map[uintptr]int16 {
-a31 = (map[string]int{"zz": int(id[int8](int8(1)) & int8(0))})
-type T34 struct {
-A float32
-B uintptr
-C struct{ D, E int8 }
-}
-l35 := T34{A: float32(id[float32](float32(-2.25)) / id[float32](float32(3))), B: (id[uintptr](uintptr(12988071038945592666)) | uintptr(0))}
-_ = l35
-l36 := l35
-_ = l36
-l36.C.D, l36.C.E = 5, l36.C.D
-out("784.1", l35 == l36, l35, l36, fmt.Sprintf("%T %+v", l35, l36))
-l35n := struct{ A float32; B []uintptr }{max(id[float32](float32(3)), float32(0.5)), []uintptr{uintptr(id[uint8](uint8(2)))}}
-_ = l35n
-out("784.2", l35n)
-l36p := [...]*T34{&l35, {}, nil}
-_ = l36p
-l36p[0].C.E = 9
-out("784.3", l35.C, *l36p[1] == T34{}, l36p[2] == nil)
-l36m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
-_ = l36m
-out("784.4", l36m)
-out("784.5", min(float32(id[float32](float32(16777217)) + float32(0x1.8p1)), float32(id[float32](float32(0)) + float32(1e-3)), -id[float32](float32(-2.25)), float32(id[float32](float32(-7.75)) - float32(1.0000001))), max(float32(id[float32](float32(16777217)) + float32(0x1.8p1)), float32(id[float32](float32(0)) + float32(1e-3)), -id[float32](float32(-2.25)), float32(id[float32](float32(-7.75)) - float32(1.0000001))))
-z37 := complex(float32(0), float32(-2))
-_ = z37
-z37 = z37*z37 + 0 - 3i
-out("784.6", z37, real(z37), imag(z37), z37 == z37, -z37)
-a33 = ((a33 << (id[int16](int16(32766)) & 127) >> (id[int8](int8('~')) &^ int8('~') & 7)) & a32)
-var v38 []p784_T1
-_ = v38
-return (map[uintptr]int16{4: id[int16](int16(-32768)) & int16(-32768)})
+type p999_M25 int32
+
+func (m p999_M25) Val(x int32) p999_M25 { return p999_M25(int32(len(id[string]("abc")))) }
+
+func (m *p999_M25) Inc() *p999_M25 {
+	*m += 3
+	return m
 }
 
-var p784_G39 p784_T1 = p784_T1(1<<(id[uint](uint(1)) & uint(0)&7))
+func (m *p999_M25) Do(x int32) { v := *m; { m := v; _ = m; *(&v) = p999_M25(x >> 31) }; *m = v }
 
-func p784_main() {
-s40 := string([]rune(any(string("\t\u00e9")).(string)))
-_ = s40
-b41 := []byte(s40)
-_ = b41
-for i := range b41 { b41[i] ^= 42 }
-out("784.7", s40, string(b41), len([]rune(string(b41))), []rune(s40), string(b41) < s40)
-for i, c := range string(b41) {
-out("784.8", i, c, string(c), string(b41)[i])
+type p999_N31 int
+
+type p999_S32 struct {
+	A p999_N31
+	b int
+	C []p999_N31
+	D map[string]p999_N31
+	E any
+	F *int
 }
-var sb42 strings.Builder
-for i := 3; i > 0; i-- { fmt.Fprintf(&sb42, "%d,", i) }
-out("784.9", sb42.String())
-p784_G39 /= p784_G39 | 1
-out("784.10", p784_G39)
-out("784.11", min(id[float64](float64(0.5))), max(id[float64](float64(0.5))))
-z43 := complex(float64(0), float64(-8))
-_ = z43
-z43 = z43*z43 + 8 - 3i
-out("784.12", z43, real(z43), imag(z43), z43 == z43, -z43)
-out("784.13", p784_G39)
-for v44, v45 := range seq2[p784_T1](p784_G39 &^ p784_G39) {
-_, _ = v44, v45
-for v44 = range int(5) {
-v44 |= v44
+
+type p999_I33 struct{ x int }
+
+func (i p999_I33) String() string { return fmt.Sprintf("<%d>", i.x) }
+
+func p999_f16()  {
 func() {
-defer func() { out("784.14", recover()); out("784.15", recover()) }()
-defer func() { panic(fmt.Sprint("two ", v44 / 100)) }()
+defer func() { out("999.1", recover()); out("999.2", recover()) }()
+defer func() { panic(fmt.Sprint("two ", id[int](int(3)) >> (id[int64](int64(1)) & 127))) }()
 panic("one")
 }()
-}
-}
-out("784.16", p784_G39)
-out("784.17", p784_G39)
-}
-
-// program 897
-type p897_T1 uint16
-
-type p897_T2 struct {
-	F0 p897_T1
-}
-
-func p897_f3(a4 float32, a5 uintptr) [1]uint {
-var v6 bool = !(!true && (((p897_T2{F0: p897_T1(1)})) != ((p897_T2{p897_T1(3)}))))
-_ = v6
-return ([1]uint{id[uint](uint(1)) >> (id[int16](int16(32767)) & 127)})
-}
-
-type p897_I8 interface{ Area(int) int }
-
-type p897_A9 struct{ w, h int }
-
-func (a p897_A9) Area(k int) int { return a.w*a.h + k }
-
-type p897_B10 struct{ r []int }
-
-func (b *p897_B10) Area(k int) int { if b == nil { return -k }; b.r = append(b.r, k); return len(b.r) }
-
-type p897_F11 func(int) int
-
-func (f p897_F11) Area(k int) int { return f(k) * 2 }
-
-func p897_f7()  {
-x12 := []p897_I8{p897_A9{0, 0}, &p897_B10{}, (*p897_B10)(nil), p897_F11(func(k int) int { return k + 7 }), nil}
-_ = x12
-for i, x13 := range x12 {
-switch y := x13.(type) {
-case nil:
-out("897.1", i, y == nil)
-case p897_A9:
-y.w++
-out("897.2", i, y.w, y.Area(1), x13.Area(1), x13 == p897_I8(p897_A9{1, 2}))
-case *p897_B10:
-out("897.3", i, y == nil, x13 == nil, y.Area(2), x13.Area(3), x13 == x13)
-default:
-out("897.4", i, x13.Area(4))
-}
-}
-try("897.5", func() { out("897.6", x12[1] == x12[0]) })
-_, o14 := any(p897_B10{}).(p897_I8)
-_, _ = 0, o14
-out("897.7", o14)
-try("897.9", func() {
-n := (int(f2i(float64(1e10))) << 32) % 3
-_ = n
-out("897.8", len(make([]int, n)))
-})
-}
-
-type p897_P15[K comparable, V any] struct {
-	k K
-	v V
-	n int
-}
-
-func (p *p897_P15[K, V]) Put(k K, v V) bool {
-	if p.k == k {
-		p.v = v
-		return false
-	}
-	p.k, p.v = k, v
-	p.n++
-	return true
-}
-
-func (p p897_P15[K, V]) Swap(f func(V) K, g func(K) V) p897_P15[K, V] { return p897_P15[K, V]{f(p.v), g(p.k), p.n + 1} }
-
-func (p p897_P15[_, V]) Val() V { return p.v }
-
-type p897_L16[T any] struct {
-	next *p897_L16[T]
-	val  T
-}
-
-func (l *p897_L16[T]) Push(x T) *p897_L16[T] { return &p897_L16[T]{l, x} }
-
-func (l *p897_L16[T]) All() func(func(int, T) bool) {
-	return func(yield func(int, T) bool) {
-		i := 0
-		for p := l; p != nil; p = p.next {
-			if !yield(i, p.val) {
-				return
-			}
-			i++
-		}
-	}
-}
-
-func p897_main() {
-var p17 p897_P15[float64, p897_T1]
-out("897.10", p17.Put(any(float64(float64(1.0000001))).(float64), id[p897_T1](p897_T1(2)) + p897_T1(1)), p17.Put(float64(id[float64](float64(1)) - float64(-7.75)), p897_T1(3)))
-out("897.11", p17, p17.Val(), strings.Contains(fmt.Sprintf("%T", p17), "["))
-out("897.12", p17.Swap(func(a p897_T1) float64 { return float64(3) }, func(a float64) p897_T1 { return (id[p897_T1](p897_T1(0b0)) | p897_T1(0b11)) * p897_T1(0b1101000010100111) }))
-var l18 *p897_L16[p897_T1]
-l18 = l18.Push(min(id[p897_T1](p897_T1(65535)), p897_T1(0b10)))
-l18 = l18.Push(p897_T1(1<<(id[uint](uint(21))&7)))
-for v19, v20 := range l18.All() {
-out("897.13", v19, v20)
-try("897.15", func() {
-var p *struct{ a, b int }
-if (v19) % 2 == 0 {
-p = &struct{ a, b int }{1, 2}
-}
-out("897.14", p.b)
-})
-}
-p17q := p897_P15[float64, p897_P15[int, string]]{}
-_ = p17q
-p17q.v.Put(4, string(func(s22 string, n uint) string { return s22[n%uint(len(s22)+1):] }("", id[uint](uint(73)))))
-out("897.16", p17q.v.v, p17q.v.n, p17q)
-for v23 := range int(4) {
-_ = v23
-for v25 := range int32(4) {
-_ = v25
-m27 := map[float64]int{}
-_ = m27
-n28 := float64(math.NaN())
-_ = n28
-m27[n28] = 1
-m27[n28] = 2
-m27[0] = (v23 - v23)
-m27[float64(math.Copysign(0, -1))]++
-delete(m27, n28)
-n29 := 0
-_ = n29
-for k, v := range m27 {
-if k != k {
-n29 += v
-}
-}
-_, o30 := m27[n28]
-_, _ = 0, o30
-out("897.17", len(m27), n29, o30, m27[0])
-a31 := [2]float64{n28, 1}
-_ = a31
-out("897.18", a31 == a31, any(a31) == any(a31), min(n28, 1), max(1, n28))
-}
-L34:
-for v32 := range seq("897.20", 4) {
-_ = v32
-defer out("897.19", v32)
-if (false) {
-break L34
-}
-}
-}
-try("897.22", func() {
-x := []int{1, 2, 3}
-_ = x
-i := ((id[int](int(-9223372036854775808)) / ((id[int](int(9223372036854775806)) &^ int(9223372036854775806)) | 1))) % 5
-_ = i
-out("897.21", x[i])
-})
-m35 := map[float64]int{}
-_ = m35
-n36 := float64(math.NaN())
-_ = n36
-m35[n36] = 1
-m35[n36] = 2
-m35[0] = min(id[int](int(1)), int(-9223372036854775808))
-m35[float64(math.Copysign(0, -1))]++
-delete(m35, n36)
-n37 := 0
-_ = n37
-for k, v := range m35 {
-if k != k {
-n37 += v
-}
-}
-_, o38 := m35[n36]
-_, _ = 0, o38
-out("897.23", len(m35), n37, o38, m35[0])
-clear(m35)
-out("897.24", len(m35))
-a39 := [2]float64{n36, 1}
-_ = a39
-out("897.25", a39 == a39, any(a39) == any(a39), min(n36, 1), max(1, n36))
-s40 := string(cut(string(string([]rune(id[string]("\xed\xa0\x80\U0001F600\xed\xa0\x80"))) + string(func(s42 string, n uint) string { return s42[n%uint(len(s42)+1):] }("", id[uint](uint(2)))))))
-_ = s40
-b41 := []byte(s40)
-_ = b41
-for i := range b41 { b41[i] ^= 243 }
-out("897.26", s40, string(b41), len([]rune(string(b41))), []rune(s40), string(b41) < s40)
-for i, c := range string(b41) {
-out("897.27", i, c, string(c), string(b41)[i])
-}
-b41 = append(b41, s40...)
-out("897.28", b41, copy(b41, "zz"), string(b41[:min(len(b41), 3)]))
-}
-
-// program 960
-type p960_T1 int64
-
-type p960_T2 struct {
-	F0 int32
-	F1 p960_T1
-}
-
-type p960_T3 uint16
-
-type p960_T4 uint32
-
-func p960_f5(a6 int64) p960_T3 {
-a6 = (a6 % (a6 | 1) - (int64(0) + a6)) % (int64(f2i(float64(1))) / (id[int64](int64(1)) & int64(1) | 1) | 1)
-return p960_T3(len(string(cut(string(id[string]("") + "é")))))
-}
-
-func p960_f7(a8 p960_T2) (r9 int) {
-v10 := a8
-_ = v10
-_ = v10
-return [...]int{r9, r9 % (-9223372036854775808)}[uint(r9)%2]
-}
-
-func p960_f11() any {
-if !(!false) {
-v12 := string(string([]rune(string(cut(string((id[string]("éé\U0001F600\u00e9") + "a")))))))
-_ = v12
-p13 := &v12
-_ = p13
-p14 := &p13
-_ = p14
-**p14 = any(string(v12)).(string)
-out("960.1", v12, *p13)
-*p14 = new(string)
-out("960.2", p13 == &v12, *p13, *p13 == v12)
-*p13, *p14 = v12, &v12
-out("960.3", *p13, p13 == *p14)
-f17 := func() (r15 string, e16 error) {
-defer func() { if x := recover(); x != nil { e16 = fmt.Errorf("r %v", x) } }()
-defer out("960.4", r15)
-r15 = v12
-defer func() { r15 = r15 }()
-if (r15 != "bca\xff") { panic(string("\x00a")) }
-return string(cut(string("" + v12))), nil
-}
-v18, v19 := f17()
-_, _ = v18, v19
-out("960.5", v18, v19)
-} else {
-out("960.6", min(id[string](""), string([]rune(id[string]("a"))), "\xed\xa0\x80 xyz", string(cut(string(id[string]("\xed\xa0\x80é") + "bc\xe4\xb8世\t")))), max(id[string](""), string([]rune(id[string]("a"))), "\xed\xa0\x80 xyz", string(cut(string(id[string]("\xed\xa0\x80é") + "bc\xe4\xb8世\t")))))
-z20 := complex(float64(-3), float64(0))
-_ = z20
-z20 = z20*z20 + 1 - 3i
-out("960.7", z20, real(z20), imag(z20), z20 == z20, -z20)
-for v21 := uint8(0); v21 < 2; v21++ {
-v23 := uint(uint(p960_T4(id[int](int(0x1)))))
-_ = v23
-p24 := &v23
-_ = p24
-p25 := &p24
-_ = p25
-**p25 = uint(id[p960_T1](p960_T1(9223372036854775806)))
-out("960.8", v23, *p24)
-*p25 = new(uint)
-out("960.9", p24 == &v23, *p24, *p24 == v23)
-*p24, *p25 = uint(len(id[string]("xyz\u00e90"))), &v23
-out("960.10", *p24, p24 == *p25)
-try("960.12", func() {
-x := []int{1, 2, 3}
-_ = x
-y := int(1<<(v23 >> (id[int8](int8(1)) & 7)&63))
-_ = y
-defer func() { out("960.11", x, y) }()
-i := (int(1<<(v23 >> (id[int8](int8(1)) & 7)&63))) & 3
-_ = i
-y, x[i], x[0] = 7, 8, 9
-})
-}
-}
-try("960.14", func() {
-x := [4]int{1, 2, 3, 4}
-_ = x
-p := &x
-_ = p
-i := (int(id[uint](uint(3))) & (id[int](int(2)) << 65)) % 6
-_ = i
-out("960.13", x[i])
-})
-for v26, v27 := range seq2[uintptr]() {
-_, _ = v26, v27
-defer out("960.15", v26)
-if ((any(int(v26))) == (any(p960_T1(p960_T1(-9223372036854775808))))) {
-continue
-}
-f29 := func(n int) func(a, b int) int { out("960.16", n); return func(a, b int) int { return n + a*b } }
-_ = f29
-out("960.21", f29(tr("960.17", 2))(tr("960.18", 0), f29(tr("960.19", 1))(1, tr("960.20", 0))))
-for v30, v31 := range string(rune(19990)) {
-out("960.22", v30, v31)
-v27 = v27
-f35 := func() (r33 int64, e34 error) {
-for v36 := range 3 {
-defer func() { out("960.23", v36, r33) }()
-}
-return int64(id[int8](int8(1))) - r33, nil
-}
-v37, v38 := f35()
-_, _ = v37, v38
-out("960.24", v37, v38)
-}
-}
-return any(p960_T2((p960_T2{int32(2147483646), p960_T1(2015837985841610376)})))
-}
-
-var p960_G39 string = string(cut(string(string(rune(-1)) + string(cut(string(id[string]("") + ""))))))
-
-type p960_I57 interface{ Area(int) int }
-
-type p960_A58 struct{ w, h int }
-
-func (a p960_A58) Area(k int) int { return a.w*a.h + k }
-
-type p960_B59 struct{ r []int }
-
-func (b *p960_B59) Area(k int) int { if b == nil { return -k }; b.r = append(b.r, k); return len(b.r) }
-
-type p960_F60 func(int) int
-
-func (f p960_F60) Area(k int) int { return f(k) * 2 }
-
-func p960_g64[T integer](x, y T, n int) T {
-v65 := (any(nil)) != (any(float32(float32((id[float32](float32(1e10)) + float32(0))))))
-_ = v65
-_ = v65
-switch {
-case v65:
-case float32(0.5) < float32(id[float32](float32(1)) * float32(1.0000001)):
-fallthrough
-case !v65 && !true:
-default:
-n = n
-if ((((any(int16(int16(32766)))) == (any(([3]int)(([3]int{int(9223372036854775806)}))))) == ((([3]uint64{uint64(2), uint64(3)})) != (([3]uint64{uint64(1), uint64(0), uint64(1)}))))) {
-break
-}
-}
-return y
-}
-
-func p960_main() {
-out("960.25", min(float32((id[float32](float32(0x1.8p1)) * float32(16777217))), float32(id[float32](float32(0x1.8p1)) - float32(-1e30)), func() float32 { if false { return float32(0) }; return float32(1.0000001) }()), max(float32((id[float32](float32(0x1.8p1)) * float32(16777217))), float32(id[float32](float32(0x1.8p1)) - float32(-1e30)), func() float32 { if false { return float32(0) }; return float32(1.0000001) }()))
-z40 := complex(float32(-1), float32(9))
-_ = z40
-z40 = z40*z40 + 9 - 3i
-out("960.26", z40, real(z40), imag(z40), z40 == z40, -z40)
-out("960.27", min(id[string]("axyza")), max(id[string]("axyza")))
-z41 := complex(float64(-3), float64(6))
-_ = z41
-z41 = z41*z41 + 1 - 3i
-out("960.28", z41, real(z41), imag(z41), z41 == z41, -z41)
-m42 := map[float64]int{}
-_ = m42
-n43 := float64(math.NaN())
-_ = n43
-m42[n43] = 1
-m42[n43] = 2
-m42[0] = int(id[uint32](uint32(3)))
-m42[float64(math.Copysign(0, -1))]++
-delete(m42, n43)
-n44 := 0
-_ = n44
-for k, v := range m42 {
-if k != k {
-n44 += v
-}
-}
-_, o45 := m42[n43]
-_, _ = 0, o45
-out("960.29", len(m42), n44, o45, m42[0])
-a46 := [2]float64{n43, 1}
-_ = a46
-out("960.30", a46 == a46, any(a46) == any(a46), min(n43, 1), max(1, n43))
-out("960.31", min((id[uint64](uint64(2)) / (id[uint64](uint64(5857682509681480142)) | 1)), id[uint64](uint64(0)) | uint64(0)), max((id[uint64](uint64(2)) / (id[uint64](uint64(5857682509681480142)) | 1)), id[uint64](uint64(0)) | uint64(0)))
-z47 := complex(float32(-8), float32(-6))
-_ = z47
-z47 = z47*z47 + 8 - 3i
-out("960.32", z47, real(z47), imag(z47), z47 == z47, -z47)
-p960_G39 = string(cut(fmt.Sprint(tr("960.33", max(id[int16](int16(-32768)), int16(32))))))
-f49 := func(a48 p960_T2) uint32 {
-out("960.34", min(float32(id[float32](float32(1e10)) + float32(1.0000001)), float32(id[float32](float32(-7.75)) * float32(0.1)), min(id[float32](float32(1.0000001)), float32(1e10)), float32(0.5)), max(float32(id[float32](float32(1e10)) + float32(1.0000001)), float32(id[float32](float32(-7.75)) * float32(0.1)), min(id[float32](float32(1.0000001)), float32(1e10)), float32(0.5)))
-z50 := complex(float64(-9), float64(3))
-_ = z50
-z50 = z50*z50 + 5 - 3i
-out("960.35", z50, real(z50), imag(z50), z50 == z50, -z50)
-var f51, g52 func(int) int
-f51 = func(n int) int { if n <= 0 { return 2 }; return g52(n-1) + n }
-g52 = func(n int) int { if n <= 0 { return 5 }; return f51(n-1) * 2 }
-m53 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
-_ = m53
-out("960.36", f51(6), m53["sum"](1, 2, max(id[int](int(9223372036854775807)), int(9223372036854775806))), m53["n"](), m53["n"]([]int{1, 2}...), m53["x"] == nil)
-return id[uint32](uint32(2)) / (id[uint32](uint32(4)) | 1) ^ (id[uint32](uint32(2)) + uint32(1))
-}
-v54 := f49((p960_T2{id[int32](int32(0)) % (-2147483648), id[p960_T1](p960_T1(12)) | p960_T1(1)}))
-_ = v54
-_ = v54
-out("960.37", v54)
-v55 := f49((p960_T2{F0: (id[int32](int32(1)) % (id[int32](int32(3)) | 1))}))
-_ = v55
-_ = v55
-out("960.38", v55)
-out("960.39", v55, v54, p960_G39)
-var v56 p960_T2 = (p960_T2{F1: id[p960_T1](p960_T1(0o0)) * p960_T1(1) << ((id[int8](int8(-125)) - int8(1)) & 127), F0: min(id[int32](int32(1)) | int32(2), int32(1<<(id[uint](uint(2))&63)))})
-_ = v56
-x61 := []p960_I57{p960_A58{9, 8}, &p960_B59{}, (*p960_B59)(nil), p960_F60(func(k int) int { return k + 6 }), nil}
-_ = x61
-for i, x62 := range x61 {
-switch y := x62.(type) {
-case nil:
-out("960.40", i, y == nil)
-case p960_A58:
-y.w++
-out("960.41", i, y.w, y.Area(1), x62.Area(1), x62 == p960_I57(p960_A58{1, 2}))
-case *p960_B59:
-out("960.42", i, y == nil, x62 == nil, y.Area(2), x62.Area(3), x62 == x62)
-default:
-out("960.43", i, x62.Area(4))
-}
-}
-try("960.44", func() { out("960.45", x61[3] == x61[4]) })
-_, o63 := any(p960_B59{}).(p960_I57)
-_, _ = 0, o63
-out("960.46", o63)
-out("960.47", p960_g64(any(int(int(11))).(int), int(v56.F1), id[int](int(2)) << (id[uint8](uint8(0)) & 71)))
-out("960.48", p960_g64(id[int16](int16(-507)), int16(id[int](int(9223372036854775806))), id[int](int(-9223372036854775808)) * int(9223372036854775807)))
-out("960.50", p960_g64(id[uint16](uint16(65535)), tr("960.49", id[uint16](uint16(65535))), int(id[int64](int64(0)))))
-out("960.51", v55, v56, v54)
-out("960.52", v54, p960_G39, v56, v55)
-}
-
-// program 961
-type p961_T1 float64
-
-type p961_T2 struct {
-	F0 [4]int32
-	F1 bool
-	F2 p961_T1
-	F3 [4]int
-}
-
-func p961_f3(a4 [4]uint64, a5 p961_T1) int16 {
-a5 *= a5
-a4 = a4
-a5 -= p961_T1(p961_T1(a5 * a5) / p961_T1(id[float64](float64(1))))
-var v6 p961_T2 = (p961_T2{([4]int32{int32(2147483647), int32(0), int32(-35753586), int32(-2147483648)}), false, a5, [...][4]int{func() [4]int { if false { return ([4]int{int(-34)}) }; return ([4]int{int(70)}) }(), ([4]int{3: int(62)})}[0]})
-_ = v6
-return (id[int16](int16(0o42176)) << (id[int8](int8(0x0)) & 127)) * (id[int16](int16(1)) * int16(3))
-}
-
-func p961_f7(a8 bool, a9 int)  {
-var v10 p961_T2
-_ = v10
-var fs11 []func() int
-for i12 := 0; i12 < 4; i12++ {
-fs11 = append(fs11, func() int { i12 += 3; return i12 })
-if i12 == 1 { i12++; continue }
-}
-for n, f := range fs11 {
-out("961.1", n, f(), f())
-}
-out("961.2", min(float32(id[float32](float32(1)) * float32(-1e30)), float32(id[float32](float32(-1e30)) + float32(3)), float32(id[float32](float32(-1e30)) * float32(-2.25)), float32((id[float32](float32(0.5)) / id[float32](float32(-2.25))))), max(float32(id[float32](float32(1)) * float32(-1e30)), float32(id[float32](float32(-1e30)) + float32(3)), float32(id[float32](float32(-1e30)) * float32(-2.25)), float32((id[float32](float32(0.5)) / id[float32](float32(-2.25))))))
-z13 := complex(float64(4), float64(5))
-_ = z13
-z13 = z13*z13 + 7 - 3i
-out("961.3", z13, real(z13), imag(z13), z13 == z13, -z13)
-}
-
-type p961_M16 uint
-
-func (m p961_M16) Val(x uint) p961_M16 { return p961_M16(func() uint { if id[int](int(9223372036854775807)) >= int(-9223372036854775808) { return max(x, x) }; return x }()) }
-
-func (m *p961_M16) Inc() *p961_M16 {
-	*m += 3
-	return m
-}
-
-func (m *p961_M16) Do(x uint) { v := *m; { m := v; _ = m; *(&v) = p961_M16(min(x, uint(m)) >> ((id[uint32](uint32(4294967295)) | uint32(0b1)) & 71)) }; *m = v }
-
-type p961_M22 int
-
-func (m p961_M22) Val(x int) p961_M22 { return p961_M22(int(1<<(id[uint](uint(24)) / 18446744073709551615&7))) }
-
-func (m *p961_M22) Inc() *p961_M22 {
-	*m += 3
-	return m
-}
-
-func (m *p961_M22) Do(x int) { v := *m; { m := v; _ = m; *(&v) = p961_M22(x & int(m) << (id[int64](int64(1)) / (id[int64](int64(3)) | 1) & 127)) }; *m = v }
-
-func p961_f14(a15 p961_T2)  {
-m17 := p961_M16(tr("961.4", id[uint](uint(1))))
+m17 := map[[2]uint8][3]int{[2]uint8{0, 4}: ([3]int{}), [2]uint8{1, 0}: ([3]int{int(9223372036854775807), int(34)})}
 _ = m17
-g18, h19 := m17.Val, m17.Inc
-_, _ = g18, h19
-var i20 any = m17
-m17.Inc().Inc()
-h19()
-m17.Do(uint(id[uint](uint(0o0))))
-out("961.5", m17, g18(2), i20, i20 == any(m17), i20.(p961_M16).Val(1))
-out("961.6", (*p961_M16).Inc(&m17) == &m17)
-out("961.7", m17)
-for _, f := range []func(uint) p961_M16{m17.Val, m17.Val} {
-m17++
-out("961.8", f(1))
+v18, v19 := m17[[2]uint8{2, 5}]
+_, _ = v18, v19
+out("999.3", v18, v19)
+out("999.4", len(m17))
+n20 := 0
+_ = n20
+for k, v := range m17 {
+_, _ = k, v
+n20 += len(fmt.Sprint(k, v))
 }
-{
-defer func(f func(uint) p961_M16) { out("961.9", f(1)) }(m17.Val)
-m17--
-}
-switch _ = a15.F3[1]; ((uint(1<<((id[uint](uint(0o1)) - uint(0o1777777777777777777776))&7)) & 3)) {
-case 3, id[uint](uint(0)) * uint(0):
-case 0, 1:
-}
-m23 := p961_M22(int(id[uint32](uint32(0))))
+out("999.5", n20, len(m17))
+switch x21 := any(string(string(func(s22 string, n uint) string { return s22[n%uint(len(s22)+1):] }("0\xff\xe4\xb8", id[uint](uint(18446744073709551615)))))).(type) {
+case map[[2]uint8]int:
+_ = x21
+m23 := map[uint]int{46: v18[2] >> id[uint64](uint64(0)), 44: int(f2i(float64(-7.75)))}
 _ = m23
-g24, h25 := m23.Val, m23.Inc
-_, _ = g24, h25
-var i26 any = m23
-m23.Inc().Inc()
-h25()
-m23.Do(a15.F3[3] / (a15.F3[1] | 1))
-out("961.10", m23, g24(2), i26, i26 == any(m23), i26.(p961_M22).Val(1))
-out("961.11", (*p961_M22).Inc(&m23) == &m23)
-out("961.12", m23)
-for _, f := range []func(int) p961_M22{m23.Val, i26.(p961_M22).Val} {
-m23++
-out("961.13", f(1))
+m23[44] = v18[1]
+delete(m23, 42)
+out("999.6", len(m23))
+out("999.7", m23)
+n24 := 0
+_ = n24
+for k, v := range m23 {
+_, _ = k, v
+n24 += len(fmt.Sprint(k, v))
+delete(m23, k)
+}
+out("999.8", n24, len(m23))
+case int16:
+_ = x21
+out("999.9", x21)
+m26 := p999_M25(id[int32](int32('M')) + int32(3))
+_ = m26
+g27, h28 := m26.Val, m26.Inc
+_, _ = g27, h28
+var i29 any = m26
+m26.Inc().Inc()
+h28()
+m26.Do(id[int32](int32(24)) % (id[int32](int32(1)) | 1))
+out("999.10", m26, g27(2), i29, i29 == any(m26), i29.(p999_M25).Val(1))
+out("999.11", (*p999_M25).Inc(&m26) == &m26)
+out("999.12", m26)
+for _, f := range []func(int32) p999_M25{m26.Val, m26.Val} {
+m26++
+out("999.13", f(1))
 }
 {
-defer func(f func(int) p961_M22) { out("961.14", f(1)) }(m23.Val)
-m23--
+defer func(f func(int32) p999_M25) { out("999.14", f(1)) }(m26.Val)
+m26--
 }
+default:
+out("999.15", fmt.Sprintf("%T", x21))
 }
-
-var p961_G28 bool = (([4]float64{float64(1.0000001)})) == (([4]float64{float64(1e-3), float64(0x1.8p1)}))
-
-var p961_G29 any = any(nil)
-
-var p961_G30 p961_T2 = (p961_T2{any(([4]int32)(([4]int32{int32(0), int32(2147483646), int32(-61)}))).([4]int32), (id[float32](float32(-1e30)) == float32(1e-3)), p961_T1(id[int16](int16(32767))), ([4]int{int(1), int(-9223372036854775808), int(2), int(9223372036854775807)})})
-
-func p961_main() {
-c31 := make(chan int, 3)
-_ = c31
-c31 <- 1; c31 <- 2; c31 <- 3
-out("961.15", <-c31*100 + <-c31*10 + <-c31)
-out("961.16", p961_G29, p961_G30, p961_G28)
-p961_G28, p961_G30.F1 = p961_G30.F1, p961_G28
-x32 := uint64(func() uint64 { if p961_G28 { return (id[uint64](uint64(18446744073709551615)) - uint64(18446744073709551615)) }; return (id[uint64](uint64(2)) >> 32) }())
-_ = x32
-out("961.17", x32, int(x32), uint8(int(x32)), int32(uint8(int(x32))))
-out("961.18", float32(x32), float64(x32), float32(float64(x32)))
-x33 := float32(x32) / 3
-_ = x33
-out("961.19", x33, float32(x33), float64(x33), int64(int8(f2i(float64(x33)))), uint8(f2i(float64(x33))))
-a34 := [2]uint64{id[uint64](uint64(18376622856381967685)) ^ uint64(1), id[uint64](uint64(0)) * uint64('a')}
-_ = a34
-a35, p36 := a34, &a34
-_, _ = a35, p36
-for i, x := range a34 {
-a34[(i+1)%2] = x
-}
-out("961.20", a34, a35, a34 == a35, *p36 == a34)
-for i, x := range p36 {
-p36[(i+1)%2] = x
-}
-out("961.21", a34, len(p36))
-func(x [2]uint64) { x[0] = tr("961.22", id[uint64](uint64(0o1777777777777777777776))); out("961.23", x) }(a34)
-out("961.24", a34)
-g37 := [2][2]uint64{a35, *p36}
-_ = g37
-g37[1][1], g37[0] = g37[0][1], g37[1]
-out("961.25", g37)
-var fs38 []func() int
-for i39, j40 := 0, 10; i39 < j40; i39, j40 = i39+2, j40-1 {
-p := &i39
-_ = p
-fs38 = append(fs38, func() int { i39 += 4; return i39 })
-fs38 = append(fs38, func() int { j40 += 3; return j40 })
-*p++
-}
-for n, f := range fs38 {
-out("961.26", n, f(), f())
-}
-out("961.27", p961_G28, p961_G30, p961_G29, a34)
-}
-
-// program 994
-type p994_T1 int16
-
-func p994_f2(a3 [1]float32, a4 string, a5 p994_T1) (r6 uint64) {
-r6 &= r6
-a3[r6%1] += float32(a3[0] + float32(id[uintptr](uintptr(0b1110001110001000000101001111010001001101000101000111010001100110))))
-for v7, v8 := uint8(0), uint8(4); v7 < v8; v7, v8 = v7+1, v8-1 {
-if (a5 != a5 && a4 <= a4) {
-continue
-}
-a3[0] = a3[0]
-}
-if v10 := uint32((-id[uint32](uint32(0)) + -id[uint32](uint32(4294967295)))); v10 == v10 && ((a5 | a5) == a5 | a5) {
-a3[v10%1] -= func() float32 { if func() bool { if true { return false }; return false }() { return a3[v10%1] }; return float32(id[int16](int16(2))) }()
-v11 := int16(id[int32](int32(0))) <= id[int16](int16(0b1110010000111)) &^ int16(2) || (p994_T1(2) >= a5) && a5 <= a5
-_ = v11
-_ = v11
-} else {
-if (!(id[int16](int16(1)) <= int16(32767))) {
-return r6
-}
-r6 = uint64(min(id[int32](int32(-83)), int32(2))) - r6
-}
-if ((([1]int{int(-3642829986738974665)})) == (([1]int{int(-90)}))) {
-if ([...]bool{id[int32](int32(3)) >= int32(-2147483648), id[int16](int16(0)) < int16(80)}[uint(a5)%2]) {
-a5 = a5 + -(a5 ^ a5)
-a4, a4 = a4, a4
-for v12, v13 := range string(cut(string(a4 + a4))) {
-_, _ = v12, v13
-a4 += a4
-a4 = string(cut(string(a4)))
-}
-} else {
-a4 += a4
-a4 = string(cut(string(a4)))
-a5 >>= id[uint8](uint8(0))
-}
-var v15 p994_T1 = p994_T1(int32(id[uint32](uint32(0))) >> max(id[uint8](uint8(254)), uint8(3), id[uint8](uint8(3)) - uint8(1)))
-_ = v15
-} else {
-v16 := uint32(id[uint32](uint32(0b11100000000000000010011010101100)) * uint32(0) % (max(id[uint32](uint32(2422171764)), uint32(3)) | 1) &^ ((id[uint32](uint32(0)) & uint32(0x3ac0ab01)) &^ [...]uint32{uint32(0), uint32(4294967295), uint32(0)}[uint(a5)%3]))
-_ = v16
-_ = v16
-w17 := 0
-_ = w17
-for {
-w17++
-if w17 > 3 {
-break
-}
-var v19 uint8 = uint8(len(string(cut(string(("\xed\xa0\x80xyz\xed\xa0\x80é" + a4))))))
-_ = v19
-}
-for range 5 {
-for v22, v23 := range string(cut(string(a4 + func() string { if false { return a4 }; return a4 }()))) {
-_, _ = v22, v23
-a5++
-}
-v25 := float64(float64(float64(0) + float64(-id[float64](float64(1.0000001)))))
-_ = v25
-_ = v25
-}
-}
-return r6 % 2 >> 1
-}
-
-func p994_f26()  {
-v27 := int16(int16(id[int64](int64(1))))
-_ = v27
-p28 := &v27
-_ = p28
-p29 := &p28
-_ = p29
-**p29 = ^id[int16](int16(2))
-out("994.1", v27, *p28)
-*p29 = new(int16)
-out("994.2", p28 == &v27, *p28, *p28 == v27)
-*p28, *p29 = v27 ^ v27, &v27
-out("994.3", *p28, p28 == *p29)
-for v30 := range v27 & 3 {
-_ = v30
-f33 := func(a32 bool) p994_T1 {
-if ((a32 || a32)) {
-return (id[p994_T1](p994_T1(2)) | p994_T1(3)) >> ((id[uint16](uint16(65534)) - uint16(39015)) & 71)
-}
-var v34 int
+v34 := p999_S32{p999_N31(v18[2]), int(len(id[string](""))), []p999_N31{1, 2}, map[string]p999_N31{"k": 3}, p999_I33{4}, nil}
 _ = v34
-f35 := func(n int) func(a, b int) int { out("994.4", n); return func(a, b int) int { return n + a*b } }
-_ = f35
-out("994.9", f35(tr("994.5", 0))(tr("994.6", 1), f35(tr("994.7", 2))(1, tr("994.8", 1))))
-return p994_T1(-23115) &^ (id[p994_T1](p994_T1(32767)) / (id[p994_T1](p994_T1(32766)) | 1))
-}
-v36 := f33((([1]int{})) == (([1]int{int(0)})) && false)
-_ = v36
-_ = v36
-out("994.10", v36)
-}
+fmt.Printf("%s %+v\n", "999.16", v34)
+fmt.Printf("%s %T\n", "999.17", v34)
+fmt.Printf("%s %T %T %T %T\n", "999.18", v34.A, v34.C, v34.D, v34.E)
+fmt.Printf("%s %e\n", "999.19", 123456.789)
+fmt.Printf("%s %U\n", "999.20", '\u4e16')
 }
 
-type p994_I37 interface{ Area(int) int }
+type p999_E35 struct{ code int }
 
-type p994_A38 struct{ w, h int }
+func (e *p999_E35) Error() string { return fmt.Sprint("e", e.code) }
 
-func (a p994_A38) Area(k int) int { return a.w*a.h + k }
-
-type p994_B39 struct{ r []int }
-
-func (b *p994_B39) Area(k int) int { if b == nil { return -k }; b.r = append(b.r, k); return len(b.r) }
-
-type p994_F40 func(int) int
-
-func (f p994_F40) Area(k int) int { return f(k) * 2 }
-
-type p994_I44 interface{ Area(int) int }
-
-type p994_A45 struct{ w, h int }
-
-func (a p994_A45) Area(k int) int { return a.w*a.h + k }
-
-type p994_B46 struct{ r []int }
-
-func (b *p994_B46) Area(k int) int { if b == nil { return -k }; b.r = append(b.r, k); return len(b.r) }
-
-type p994_F47 func(int) int
-
-func (f p994_F47) Area(k int) int { return f(k) * 2 }
-
-type p994_P51[K comparable, V any] struct {
-	k K
-	v V
-	n int
+type p999_E36 struct {
+	w error
+	n string
 }
 
-func (p *p994_P51[K, V]) Put(k K, v V) bool {
-	if p.k == k {
-		p.v = v
-		return false
-	}
-	p.k, p.v = k, v
-	p.n++
-	return true
+func (e p999_E36) Error() string { return e.n + ": " + e.w.Error() }
+
+func (e p999_E36) Unwrap() error { return e.w }
+
+func p999_g47[T integer](x, y T, n int) T {
+n = int(len(string(func(s48 string, n uint) string { return s48[n%uint(len(s48)+1):] }("", (id[uint](uint(0)) >> 31)))))
+n = id[int](int(9223372036854775806)) % (n | 1) &^ func() int { if false { return n }; return n }() / (int(1<<(id[uint](uint(0))&7)) | 1)
+for v49 := int(0); v49 < 3; v49++ {
+var v51 uintptr = uintptr(1<<((id[uint](uint(3)) + uint(0)) << (func() int32 { if true { return int32(2) }; return int32(1) }() & 63)&7))
+_ = v51
+}
+return x
 }
 
-func (p p994_P51[K, V]) Swap(f func(V) K, g func(K) V) p994_P51[K, V] { return p994_P51[K, V]{f(p.v), g(p.k), p.n + 1} }
-
-func (p p994_P51[_, V]) Val() V { return p.v }
-
-type p994_L52[T any] struct {
-	next *p994_L52[T]
-	val  T
-}
-
-func (l *p994_L52[T]) Push(x T) *p994_L52[T] { return &p994_L52[T]{l, x} }
-
-func (l *p994_L52[T]) All() func(func(int, T) bool) {
-	return func(yield func(int, T) bool) {
-		i := 0
-		for p := l; p != nil; p = p.next {
-			if !yield(i, p.val) {
-				return
-			}
-			i++
-		}
-	}
-}
-
-func p994_main() {
-x41 := []p994_I37{p994_A38{4, 1}, &p994_B39{}, (*p994_B39)(nil), p994_F40(func(k int) int { return k + 0 }), nil}
-_ = x41
-for i, x42 := range x41 {
-switch y := x42.(type) {
-case nil:
-out("994.11", i, y == nil)
-case p994_A38:
-y.w++
-out("994.12", i, y.w, y.Area(1), x42.Area(1), x42 == p994_I37(p994_A38{1, 2}))
-case *p994_B39:
-out("994.13", i, y == nil, x42 == nil, y.Area(2), x42.Area(3), x42 == x42)
-default:
-out("994.14", i, x42.Area(4))
-}
-}
-try("994.15", func() { out("994.16", x41[0] == x41[2]) })
-_, o43 := any(p994_A38{}).(p994_I37)
-_, _ = 0, o43
-out("994.17", o43)
-x48 := []p994_I44{p994_A45{3, 4}, &p994_B46{}, (*p994_B46)(nil), p994_F47(func(k int) int { return k + 0 }), nil}
-_ = x48
-for i, x49 := range x48 {
-switch y := x49.(type) {
-case nil:
-out("994.18", i, y == nil)
-case p994_A45:
-y.w++
-out("994.19", i, y.w, y.Area(1), x49.Area(1), x49 == p994_I44(p994_A45{1, 2}))
-case *p994_B46:
-out("994.20", i, y == nil, x49 == nil, y.Area(2), x49.Area(3), x49 == x49)
-default:
-out("994.21", i, x49.Area(4))
-}
-}
-try("994.22", func() { out("994.23", x48[4] == x48[3]) })
-_, o50 := any(p994_A45{}).(p994_I44)
-_, _ = 0, o50
-out("994.24", o50)
-var p53 p994_P51[uint, bool]
-out("994.25", p53.Put(id[uint](uint(0)) * uint('3'), ((any(p994_T1(p994_T1(32766)))) != (any(string("\xff\x00\"\x00"))))), p53.Put(id[uint](uint(18446744073709551615)) << (id[int64](int64(2)) & 63), true))
-out("994.26", p53, p53.Val(), strings.Contains(fmt.Sprintf("%T", p53), "["))
-out("994.28", p53.Swap(func(a bool) uint { return tr("994.27", uint(id[uint16](uint16(65535)))) }, func(a uint) bool { return !(!true) }))
-var l54 *p994_L52[bool]
-l54 = l54.Push(true || false)
-l54 = l54.Push(func() bool { if false { return false }; return false }())
-l54 = l54.Push(id[uint](uint(18446744073709551615)) >= uint(2))
-L57:
-for v55, v56 := range l54.All() {
-out("994.29", v55, v56)
-if (!v56) {
-continue L57
-}
-}
-p53q := p994_P51[uint, p994_P51[int, string]]{}
-_ = p53q
-p53q.v.Put(4, "")
-out("994.30", p53q.v.v, p53q.v.n, p53q)
-try("994.32", func() {
-x := id[string]("\xff0")
-_ = x
-i := (id[int](int(0))) & 3
-_ = i
-out("994.31", x[i])
-})
-}
-
-// program 1004
-type p1004_T1 struct {
-	F0 [1]string
-	F1 int
-}
-
-func p1004_f2(a3 p1004_T1, a4 int, a5 p1004_T1) (r6 [3]string) {
-a4, a4 = a4, a4
-w7 := 0
-_ = w7
-L8:
-for w7 < 3 {
-w7++
-for v9 := range a4 & 3 {
-_ = v9
-v11 := (p1004_T1{F1: v9, F0: ([1]string{a5.F0[uint(w7)%1]})})
-_ = v11
-_ = v11
-for v12, v13 := range a3.F0[uint(v9)%1] {
-_, _ = v12, v13
-v13 = ((v13 - int32(1<<(id[uint](uint(1))&7))) >> 8)
-v9 := ([1]int16{})
-_ = v9
-_ = v9
-}
-}
-if (uintptr(18446744073709551614) <= id[uintptr](uintptr(2)) | uintptr(0)) {
-continue L8
-}
-}
-return r6
-}
-
-func p1004_f16(a17 float64, a18 int32, a19 int) p1004_T1 {
-a18, a18 = a18, int32(uintptr(id[uint32](uint32(1))))
-return (p1004_T1{F1: int(id[int16](int16(24635)))})
-}
-
-func p1004_f20(a21 p1004_T1, a22 uint64) (r23 bool) {
-a21.F1--
-v24 := float64(float64(func() float64 { if r23 { return -id[float64](float64(3)) }; return float64(id[float64](float64(16777217)) - float64(1e10)) }() + float64(id[int16](int16(0o3)) * int16(32766))))
-_ = v24
-_ = v24
-v24, v24 = float64((v24 * float64(float64(16777217) - v24))), func() float64 { if r23 && r23 { return v24 }; return float64(v24 / v24) }()
-return !(r23 || r23)
-}
-
-func p1004_f25(a26 p1004_T1) (int8, []p1004_T1) {
-m27 := map[float32]int{}
-_ = m27
-n28 := float32(math.NaN())
-_ = n28
-m27[n28] = 1
-m27[n28] = 2
-m27[0] = a26.F1 &^ int(0b111111111111111111111111111111111111111111111111111111111111110)
-m27[float32(math.Copysign(0, -1))]++
-delete(m27, n28)
-n29 := 0
-_ = n29
-for k, v := range m27 {
-if k != k {
-n29 += v
-}
-}
-_, o30 := m27[n28]
-_, _ = 0, o30
-out("1004.1", len(m27), n29, o30, m27[0])
-a31 := [2]float32{n28, 1}
-_ = a31
-out("1004.2", a31 == a31, any(a31) == any(a31), min(n28, 1), max(1, n28))
-var v32 bool = ((a26) != (a26) && (a26.F0[0] < a26.F0[0] || ((p1004_T1{a26.F0, a26.F1})) != (a26)))
-_ = v32
-return int8(1<<(id[uint](uint(3)) * uint(0)&63)), ([]p1004_T1{})
-}
-
-func p1004_f33(a34 float64, a35 string) ([2]int32, bool) {
-v36 := (p1004_T1{F0: ([1]string{})})
-_ = v36
-_ = v36
-a34 *= float64(a34 + a34)
-return ([2]int32{id[int32](int32(904462732)) + int32(3)}), (([3]int64{2: int64(3)})) == (([3]int64{int64(2), int64(0b10), int64(6)}))
-}
-
-var p1004_G37 p1004_T1 = func() p1004_T1 { if false { return (p1004_T1{}) }; return (p1004_T1{([1]string{"xyz"}), int(-4689747951676264275)}) }()
-
-var p1004_G38 p1004_T1 = p1004_f16(float64(-1e30), int32(-86), id[int](int(9223372036854775807)) / 9223372036854775807)
-
-func p1004_va49(k int, xs ...uintptr) (int, bool, []uintptr) {
+func p999_va59(k int, xs ...float32) (int, bool, []float32) {
 	if len(xs) > 0 && k > 0 {
 		xs[0] = xs[len(xs)-1]
 	}
 	return len(xs), xs == nil, xs
 }
 
-func p1004_main() {
-p1004_G38.F1 = p1004_G37.F1 % (-1)
-w39 := 0
-_ = w39
-for w39 < 5 {
-w39++
-v41, v42 := p1004_f33(float64(float64((id[float64](float64(1e10)) * float64(0))) / min(id[float64](float64(1e-3)), float64(0))), string(func(s43 string, n uint) string { return s43[n%uint(len(s43)+1):] }(p1004_G38.F0[uint(w39)%1], any(uint(uint(6359046377076362470))).(uint))))
-_, _ = v41, v42
-_, _ = v41, v42
-out("1004.3", v41, v42)
-}
-out("1004.4", p1004_G37, p1004_G38)
-var v44 uintptr = any(uintptr((id[uintptr](uintptr(0)) / (id[uintptr](uintptr(0)) | 1)))).(uintptr) * uintptr(3)
-_ = v44
-out("1004.5", p1004_G37, p1004_G38, v44)
-a45 := [4]int{p1004_G38.F1 + p1004_G37.F1, p1004_G38.F1, p1004_G38.F1, p1004_G38.F1 &^ p1004_G37.F1}
-_ = a45
-a46, p47 := a45, &a45
-_, _ = a46, p47
-for i, x := range a45 {
-a45[(i+1)%4] = x
-}
-out("1004.6", a45, a46, a45 == a46, *p47 == a45)
-for i, x := range p47 {
-p47[(i+1)%4] = x
-}
-out("1004.7", a45, len(p47))
-func(x [4]int) { x[0] = p1004_G37.F1; out("1004.8", x) }(a45)
-out("1004.9", a45)
-g48 := [2][4]int{a46, *p47}
-_ = g48
-g48[1][2], g48[0] = g48[0][1], g48[1]
-out("1004.10", g48)
-p1004_G38.F0 = p1004_G37.F0
-out("1004.11", v44, a45, p1004_G38)
-s50 := []uintptr{v44, v44}
-_ = s50
-a51, b52, c53 := p1004_va49(1, s50...)
-_, _, _ = a51, b52, c53
-out("1004.12", a51, b52, c53, s50)
-a51, b52, _ = p1004_va49(1)
-out("1004.13", a51, b52)
-a51, b52, c53 = p1004_va49(0, uintptr(id[uint32](uint32(0))))
-out("1004.14", a51, b52, c53)
-out(fmt.Sprint(p1004_va49(1, nil...)))
-out("1004.15", p1004_G38, a45, p1004_G37)
-p1004_G38.F0[0] += p1004_G38.F0[v44%1]
-p1004_G38.F0[0] = string(cut(string(p1004_G38.F0[0])))
-for v54 := int(0); v54 < 5; v54++ {
-try("1004.16", func() {
-var f func(int) int
-f(+p1004_G37.F1)
-})
-}
-f58 := func() (r56 int, e57 error) {
-for v59 := range 3 {
-defer func() { out("1004.17", v59, r56) }()
-}
-defer func() { r56 = (id[int](int(1)) + int(0)) / 3 }()
-return r56, nil
-}
-v60, v61 := f58()
-_, _ = v60, v61
-out("1004.18", v60, v61)
-out("1004.19", p1004_G37, a45, v44, p1004_G38)
-}
-
-// program 1010
-type p1010_T1 struct {
-	F0 int
-	F1 any
-}
-
-func p1010_f2(a3 [2]int, a4 [2]string) (r5 [3]int) {
-r5[2] *= (^r5[1] >> ((id[int8](int8(1)) - int8(0b1111111)) & 127))
-r5[1] = r5[2]
-return ([3]int{r5[0] & r5[2], a3[0] + a3[1]})
-}
-
-func p1010_f6(a7 [2]int64) [1]float64 {
-a7, a7 = a7, a7
-g8 := 0
-_ = g8
-L9:
-g8++
-{
-a7[1] = [...]int64{a7[0], int64(uint64(1<<(id[uint](uint(1))&63)))}[0]
-}
-if g8 < 3 {
-goto L9
-}
-return ([1]float64{float64(1e10)})
-}
-
-func p1010_f10() [4]uint32 {
-if v11 := string(string(rune(-1))); v11 == v11 && ((id[int](int(0x59)) ^ int(-9223372036854775808) == int(len(v11)))) {
-var v12 *[4]float32 = ptrto(([4]float32{float32(-1e30), max(id[float32](float32(1)), float32(1e-3))}))
-_ = v12
-} else if ((func() any { if true { return any(float32(float32(3))) }; return any(uint32(uint32(0))) }()) != (any(string(v11)))) {
-try("1010.2", func() {
-var k func(int) bool
-for i := range func(y func(int) bool) { k = y; y(1) } {
-out("1010.1", i)
-}
-k(3)
-})
-}
-func() {
-defer out("1010.3")
-defer func() { recover() }()
-defer out("1010.4", recover())
-panic(id[int](int(0o3)) - int(-9223372036854775808))
-}()
-return ([4]uint32{2: uint32(id[int32](int32(81)))})
-}
-
-func p1010_f13() (r14 map[bool]int, r15 any) {
-r14 = r14
-var v16 *bool = ptrto(bool(!((([2]bool{1: true})) == (([2]bool{1: false})))))
-_ = v16
-return (map[bool]int{}), any(uint32(uint32(0)))
-}
-
-func p1010_g17[S ~[]E, E, R any](s S, f func(int, E) R, keep func(R) bool) (r []R, n int) {
+func p999_g76[S ~[]E, E, R any](s S, f func(int, E) R, keep func(R) bool) (r []R, n int) {
 	for i, e := range s {
 		if x := f(i, e); keep == nil || keep(x) {
 			r = append(r, x)
@@ -4489,813 +4070,2542 @@ func p1010_g17[S ~[]E, E, R any](s S, f func(int, E) R, keep func(R) bool) (r []
 	return
 }
 
-func p1010_va25(k int, xs ...bool) (int, bool, []bool) {
+func p999_main() {
+func() {
+defer func() { out("999.21", recover()); out("999.22", recover()) }()
+defer func() { panic(fmt.Sprint("two ", id[int](int(2)) % (id[int](int(70)) | 1))) }()
+panic("one")
+}()
+e37 := error(&p999_E35{2})
+_ = e37
+e38 := error(p999_E36{e37, "w"})
+_ = e38
+e39 := fmt.Errorf("f %w", e38)
+_ = e39
+var e40 *p999_E35
+var e41 p999_E36
+out("999.23", errors.Is(e39, e37), errors.Is(e37, e39), e37 == e37, errors.Is(e39, &p999_E35{1}))
+ok42 := errors.As(e39, &e40)
+_ = ok42
+ok43 := errors.As(e39, &e41)
+_ = ok43
+out("999.24", ok42, ok43, e40.code, e41.n, e39.Error(), errors.Unwrap(e38) == e37)
+try("999.25", func() { panic(e39) })
+try("999.26", func() { var e *p999_E35; var x error = e; out("999.27", x == nil, e == nil); _ = x.Error() })
+for v44, v45 := range seq2[[4]uint64]() {
+_, _ = v44, v45
+defer out("999.28", v44)
+v45 = ([4]uint64{v45[3], v45[2]})
+}
+out("999.29", p999_g47[int32](max(id[int32](int32(1)), int32(1)), any(int32(int32(3))).(int32), id[int](int(3)) >> 1))
+out("999.30", p999_g47[int64]((id[int64](int64(15)) + int64(3)), int64(id[int](int(9223372036854775806))), id[int](int(2)) << (id[int32](int32(-2147483648)) & 127)))
+out("999.31", p999_g47[uint16](id[uint16](uint16(0x2)), uint16(0o1), id[int](int(2)) << (id[uint32](uint32(3)) & 71)))
+for v52, v53 := range [...]string{"\xed\xa0\x80\xff", "\"", any(string("bc\xed\xa0\x80xyz\x00")).(string)}[2] {
+out("999.32", v52, v53)
+a55 := [4]int32{int32(id[int32](int32(1))), v53, v53, v53}
+_ = a55
+a56, p57 := a55, &a55
+_, _ = a56, p57
+for i, x := range a55 {
+a55[(i+1)%4] = x
+}
+out("999.33", a55, a56, a55 == a56, *p57 == a55)
+for i, x := range p57 {
+p57[(i+1)%4] = x
+}
+out("999.34", a55, len(p57))
+func(x [4]int32) { x[0] = v53; out("999.35", x) }(a55)
+out("999.36", a55)
+g58 := [2][4]int32{a56, *p57}
+_ = g58
+g58[1][0], g58[0] = g58[0][1], g58[1]
+out("999.37", g58)
+}
+s60 := []float32{float32(id[float32](float32(0x1.8p1)) + float32(0.5)), float32(id[float32](float32(1e10)) * float32(0.1))}
+_ = s60
+a61, b62, c63 := p999_va59(1, s60...)
+_, _, _ = a61, b62, c63
+out("999.38", a61, b62, c63, s60)
+a61, b62, _ = p999_va59(1)
+out("999.39", a61, b62)
+a61, b62, c63 = p999_va59(0, float32(id[float32](float32(1e10)) / id[float32](float32(3))))
+out("999.40", a61, b62, c63)
+out(fmt.Sprint(p999_va59(1, nil...)))
+f66 := func() (r64 int, e65 error) {
+defer func() { r64 = (r64 >> id[uint8](uint8(1))) << ((id[int64](int64(9223372036854775807)) ^ int64(9223372036854775806)) & 7) }()
+defer func() { if x := recover(); x != nil { e65 = fmt.Errorf("r %v", x) } }()
+return any(int(int(1) ^ r64)).(int), nil
+}
+v67, v68 := f66()
+_, _ = v67, v68
+out("999.41", v67, v68)
+x69 := int8(int8(id[uint32](uint32(3))))
+_ = x69
+for _, n := range []int{0, 1, 7, 8, 31, 32, 63, 64, 100} {
+out("999.42", x69<<n, x69>>n, int8(1)<<n - 1, ^x69>>n)
+}
+f72 := func() (r70 string, e71 error) {
+for v73 := range 3 {
+defer func() { out("999.43", v73, r70) }()
+}
+defer out("999.44", r70)
+r70 = string([]byte(r70))
+return "\x000bc", nil
+}
+v74, v75 := f72()
+_, _ = v74, v75
+out("999.45", v74, v75)
+r77, n78 := p999_g76([]float32{max(id[float32](float32(1e-3)), float32(1.0000001)), float32(id[float32](float32(1e-3)) - float32(16777217)), float32((id[float32](float32(1e-3)) + float32(1.0000001)))}, func(i int, e float32) uintptr { return min(-id[uintptr](uintptr(2)), uintptr(id[uint32](uint32(1457438023)))) }, func(q uintptr) bool { return (id[uint16](uint16(65535)) <= uint16(1) || (true || false)) })
+_, _ = r77, n78
+out("999.46", r77, n78, len(r77))
+}
+
+// program 1011
+type p1011_T1 struct {
+	F0 int16
+	F1 [1]uint16
+	F2 int16
+}
+
+func p1011_f2(a3 float64) string {
+v4 := uint(any(uint(max(id[uint](uint(0)), uint(3)))).(uint) &^ uint(18446744073709551614))
+_ = v4
+_ = v4
+a3 = float64(max(float64(a3 - a3), a3) * float64(id[uint64](uint64(1))))
+return string(cut(fmt.Sprint((id[uint16](uint16(0b1111111111111111)) | uint16(0o125352)))))
+}
+
+func p1011_f5(a6 string, a7 string) string {
+a6 = string(cut(fmt.Sprint(string(cut(fmt.Sprint(id[int](int(98)) != int(2)))))))
+var v8 bool
+_ = v8
+v8 = [...]bool{v8, int64(id[int32](int32(0))) < id[int64](int64(-9223372036854775808)) ^ int64(-2453640826503838575)}[0]
+return string(cut(string("\t0\xffxyz" + a7)))
+}
+
+func p1011_f9(a10 p1011_T1)  {
+a10.F1[0] = a10.F1[0]
+s11 := [][2]float32{([2]float32{}), ([2]float32{}), ([2]float32{float32(16777217)}), ([2]float32{float32(-7.75)}), ([2]float32{float32(1e-3), float32(1)})}
+_ = s11
+s12 := s11[3:4:4]
+_ = s12
+out("1011.1", s12, len(s12), cap(s12))
+c14 := cap(s12)
+_ = c14
+s12 = append(s12, ([2]float32{0: float32(3)}), ([2]float32{1: float32(3)}))
+if len(s12) > c14 {
+s12 = clip(s12)
+}
+out("1011.2", s11, s12, len(s12), cap(s12))
+s13 := append([][2]float32(nil), s12...)
+_ = s13
+_ = s13
+a15 := byFloat32{{float32(id[float32](float32(1.0000001)) / id[float32](float32(3))), 0}, {-id[float32](float32(1)), 1}, {float32((id[float32](float32(16777217)) + float32(-1e30))), 2}, {float32((id[float32](float32(0)) * float32(0.5))), 3}, {float32(id[float32](float32(1e-3)) * float32(-1e30)), 4}, {float32(id[int8](int8(-49))), 5}, {-id[float32](float32(1.0000001)), 6}}
+_ = a15
+sort.Sort(sort.Reverse(a15))
+out("1011.3", a15)
+out("1011.4", sort.Search(1, func(i int) bool { return i*i >= 169 }))
+}
+
+func p1011_main() {
+x16 := int64(id[int64](int64(0)) &^ int64(-9223372036854775808) &^ (id[int64](int64(0)) &^ int64(-56)))
+_ = x16
+out("1011.5", x16, uint(x16), uint32(uint(x16)), int16(uint32(uint(x16))))
+out("1011.6", float32(x16), float64(x16), float32(float64(x16)))
+x17 := float32(x16) / 3
+_ = x17
+out("1011.7", x17, float32(x17), float64(x17), int64(int32(f2i(float64(x17)))), uint8(f2i(float64(x17))))
+c18 := make(chan int, 3)
+_ = c18
+c18 <- 1; c18 <- 2; c18 <- 3
+out("1011.8", <-c18*100 + <-c18*10 + <-c18)
+v19 := (p1011_T1{int16(1<<(id[uint](uint(1))&7)) - ^id[int16](int16(0)), ([1]uint16{id[uint16](uint16(0xed01)) & uint16(0o3)}), id[int16](int16(2)) ^ int16(0) | (id[int16](int16(1)) - int16(-32768))})
+_ = v19
+_ = v19
+v20 := uint((id[uint](uint(0x0)) ^ uint(18446744073709551614)) << 64)
+_ = v20
+p21 := &v20
+_ = p21
+p22 := &p21
+_ = p22
+**p22 = uint(len(id[string]("0bc\xe4\xb8")))
+out("1011.9", v20, *p21)
+*p22 = new(uint)
+out("1011.10", p21 == &v20, *p21, *p21 == v20)
+*p21, *p22 = v20, &v20
+out("1011.11", *p21, p21 == *p22)
+var wg25 sync.WaitGroup
+var mu27 sync.Mutex
+a26 := 0
+_ = a26
+for i := range 4 {
+wg25.Go(func() { mu27.Lock(); defer mu27.Unlock(); a26 += i })
+}
+wg25.Wait()
+out("1011.12", a26)
+out("1011.13", v19, v20)
+}
+
+// program 1019
+type p1019_T1 uint32
+
+func p1019_f2(a3 bool, a4 [3]int) float64 {
+a4[1] &^= int(id[uint32](uint32(0)) + uint32('@'))
+var v5 float64 = float64(id[uintptr](uintptr(1)))
+_ = v5
+return float64(float64(v5 + float64(-1e30)))
+}
+
+func p1019_f6(a7 p1019_T1, a8 p1019_T1, a9 [2]float64) p1019_T1 {
+var v10 string
+_ = v10
+v10 = v10
+a9[1] = func() float64 { if int(0x2) != any(int(int(-5674890838410342116))).(int) { return float64(a9[a8%2] * a9[a7%2]) }; return func() float64 { if (false != true) { return float64(id[uint64](uint64(43))) }; return min(a9[a8%2], a9[1]) }() }()
+if (any(string(v10))) != (any(int32(int32(1)))) {
+for v11, v12 := int64(0), int64(10); v11 < v12; v11, v12 = v11+1, v12-1 {
+for v14 := range 5 {
+_ = v14
+a9[0] = a9[0]
+}
+a9[0] = max(a9[1], a9[0])
+}
+a9[a8%2] = -id[float64](float64(16777217))
+}
+a7--
+return (a7 + a8) &^ (a7 ^ a8)
+}
+
+func p1019_f16(a17 any, a18 int64, a19 [2]float32) (uint, int) {
+v20 := int(id[int](int(3)) << (id[int32](int32(2)) & 63) >> (id[uint8](uint8(2)) * uint8(2) & 71))
+_ = v20
+p21 := &v20
+_ = p21
+p22 := &p21
+_ = p22
+**p22 = v20 - v20
+out("1019.1", v20, *p21)
+*p22 = new(int)
+out("1019.2", p21 == &v20, *p21, *p21 == v20)
+*p21, *p22 = min(v20, int(2)), &v20
+out("1019.3", *p21, p21 == *p22)
+s23 := string([]byte(string(func(s25 string, n uint) string { return s25[n%uint(len(s25)+1):] }("a\xff\xc3 ", id[uint](uint(2))))))
+_ = s23
+b24 := []byte(s23)
+_ = b24
+for i := range b24 { b24[i] ^= 179 }
+out("1019.4", s23, string(b24), len([]rune(string(b24))), []rune(s23), string(b24) < s23)
+for i, c := range string(b24) {
+out("1019.5", i, c, string(c), string(b24)[i])
+}
+return [...]uint{uint(0), uint(18446744073709551615)}[uint(a18)%2] &^ [...]uint{uint(0), uint(0b1), uint(18446744073709551614)}[uint(a18)%3], tr("1019.6", v20 &^ int(-9223372036854775808))
+}
+
+func p1019_main() {
+a27, b28 := complex128(complex(5, -3)), complex(float64(-1), -7)
+_, _ = a27, b28
+c29 := a27*b28
+_ = c29
+out("1019.7", c29, a27+b28, a27-b28*2i, -a27, a27 == b28, real(c29), imag(c29) + 1, c29 / 2, a27 / (0+4i))
+c29 *= a27
+c29++
+out("1019.8", c29, any(c29) == any(a27), map[complex128]int{a27: 1}[a27])
+v30 := p1019_T1(p1019_T1(len(func() string { if true { return " " }; return "bcxyz世\t" }())))
+_ = v30
+p31 := &v30
+_ = p31
+p32 := &p31
+_ = p32
+**p32 = (v30 * p1019_T1(4294967295))
+out("1019.9", v30, *p31)
+*p32 = new(p1019_T1)
+out("1019.10", p31 == &v30, *p31, *p31 == v30)
+*p31, *p32 = v30, &v30
+out("1019.11", *p31, p31 == *p32)
+out("1019.12", v30)
+v30 = ^p1019_f6(func() p1019_T1 { if true { return v30 }; return v30 }(), v30 << (id[int8](int8(-120)) & 63), ([2]float64{float64(3), float64(-2.25)}))
+v33, v34 := p1019_f16(any(p1019_T1(v30)), int64(f2i(float64(1e-3))) % (id[int64](int64(2)) | 1), ([2]float32{float32(id[float32](float32(-1e30)) / id[float32](float32(0x1.8p1))), float32(id[float32](float32(0)) - float32(-1e30))}))
+_, _ = v33, v34
+_, _ = v33, v34
+out("1019.13", v33, v34)
+out("1019.14", v33, v30, v34)
+a35 := byString{{string([]byte(id[string](""))), 0}, {string([]byte(id[string]("\"\U0001F600"))), 1}, {string(cut(string(id[string]("\"xyz") + "0世"))), 2}, {string(cut(fmt.Sprint(int16(32766)))), 3}, {string(cut(string(id[string]("xyz0\x00") + "\xed\xa0\x80"))), 4}}
+_ = a35
+sort.Stable(a35)
+out("1019.15", a35)
+out("1019.16", sort.Search(6, func(i int) bool { return i*i >= 15 }))
+out("1019.17", v34, v30, v33)
+}
+
+// program 1070
+type p1070_T1 struct {
+	F0 uintptr
+	F1 string
+	F2 [2]int
+	F3 [3]string
+}
+
+type p1070_T2 struct {
+	F0 int64
+	F1 p1070_T1
+	F2 p1070_T1
+	F3 map[[2]uint8]p1070_T1
+}
+
+type p1070_T3 struct {
+	F0 int
+	F1 [1]int
+	F2 p1070_T1
+}
+
+func p1070_f4(a5 [1]float32, a6 float32) p1070_T3 {
+return (p1070_T3{F1: ([1]int{}), F2: (p1070_T1{F0: uintptr(18446744073709551615), F2: ([2]int{int(0x0)}), F3: ([3]string{"\u00e9", "éa世", ""})}), F0: id[int](int(-64)) % (id[int](int(2)) | 1)})
+}
+
+type p1070_I13 interface{ Area(int) int }
+
+type p1070_A14 struct{ w, h int }
+
+func (a p1070_A14) Area(k int) int { return a.w*a.h + k }
+
+type p1070_B15 struct{ r []int }
+
+func (b *p1070_B15) Area(k int) int { if b == nil { return -k }; b.r = append(b.r, k); return len(b.r) }
+
+type p1070_F16 func(int) int
+
+func (f p1070_F16) Area(k int) int { return f(k) * 2 }
+
+func p1070_g24[T ordered](a, b T, rest ...T) (lo, hi, sum T) {
+	lo, hi = min(a, b), max(a, b)
+	for _, x := range rest {
+		if x < lo {
+			lo = x
+		} else if hi < x {
+			hi = x
+		}
+		sum += x
+	}
+	switch any(sum).(type) {
+	case string:
+		sum += a
+	case int8, uint8:
+		sum += b + b
+	}
+	return
+}
+
+func p1070_f7() (r8 int, r9 int8) {
+for v10, v11 := range "\xc3\n\x00" {
+out("1070.1", v10, v11)
+x17 := []p1070_I13{p1070_A14{3, 4}, &p1070_B15{}, (*p1070_B15)(nil), p1070_F16(func(k int) int { return k + 9 }), nil}
+_ = x17
+for i, x18 := range x17 {
+switch y := x18.(type) {
+case nil:
+out("1070.2", i, y == nil)
+case p1070_A14:
+y.w++
+out("1070.3", i, y.w, y.Area(1), x18.Area(1), x18 == p1070_I13(p1070_A14{1, 2}))
+case *p1070_B15:
+out("1070.4", i, y == nil, x18 == nil, y.Area(2), x18.Area(3), x18 == x18)
+default:
+out("1070.5", i, x18.Area(4))
+}
+}
+try("1070.6", func() { out("1070.7", x17[4] == x17[3]) })
+_, o19 := any(p1070_B15{}).(p1070_I13)
+_, _ = 0, o19
+out("1070.8", o19)
+}
+for v20 := range seq("1070.9", 0) {
+_ = v20
+var v23 int
+_ = v23
+if ((([3]int32{1: int32(3)})) == (([3]int32{int32(-2147483648), int32(2147483647), int32(-2147483648)})) || (true || true)) {
+r8, r9 = id[int](int(-67)) / (id[int](int(6482793744879683143)) | 1) ^ int(id[uint8](uint8(0b0))), [...]int8{r9, r9 | r9}[uint(v20)%2]
+} else if (((p1070_T3{F1: ([1]int{v20}), F0: int(-8732696287735567251), F2: (p1070_T1{uintptr(18446744073709551615), "\xffé", ([2]int{}), ([3]string{2: " \xed\xa0\x80"})})})) != (p1070_f4(([1]float32{}), float32(0.5)))) {
+r25, r26, r27 := p1070_g24(r9, r9 >> (id[uint8](uint8(0)) & 71))
+_, _, _ = r25, r26, r27
+out("1070.10", r25, r26, r27)
+r28, r29, r30 := p1070_g24(id[uint64](uint64(0)) + uint64(0b1111111111111111111111111111111111111111111111111111111111111110), id[uint64](uint64(18446744073709551615)) << (id[int32](int32(2147483646)) & 7), id[uint64](uint64(0)) / (id[uint64](uint64(0)) | 1), uint64(3))
+_, _, _ = r28, r29, r30
+out("1070.11", r28, r29, r30)
+try("1070.13", func() {
+var k func(int) bool
+for i := range func(y func(int) bool) { k = y; y(1) } {
+out("1070.12", i)
+}
+k(3)
+})
+} else {
+r8 &= (v23 << uint8(1<<(id[uint](uint(0))&63)))
+}
+}
+a31, b32 := complex128(complex(7, 5)), complex(float64(-3), -6)
+_, _ = a31, b32
+c33 := a31*b32
+_ = c33
+out("1070.14", c33, a31+b32, a31-b32*2i, -a31, a31 == b32, real(c33), imag(c33) + 1, c33 / 2, a31 / (0+4i))
+c33 *= a31
+c33++
+out("1070.15", c33, any(c33) == any(a31), map[complex128]int{a31: 1}[a31])
+d34 := make(chan string, 4)
+_ = d34
+go func() {
+defer close(d34)
+defer func() { d34 <- fmt.Sprint("r", recover()) }()
+func() { defer func() { d34 <- "inner" }(); panic("p") }()
+d34 <- "after"
+}()
+for x := range d34 { out("1070.16", x) }
+return
+}
+
+var p1070_G35 bool = (([2]uint16{uint16(0o2), uint16(0)})) == (func() [2]uint16 { if false { return ([2]uint16{}) }; return ([2]uint16{1: uint16(65535)}) }())
+
+type p1070_M36 int8
+
+func (m p1070_M36) Val(x int8) p1070_M36 { return p1070_M36(int8(1<<(uint(id[uint8](uint8(3)))&63))) }
+
+func (m *p1070_M36) Inc() *p1070_M36 {
+	*m += 3
+	return m
+}
+
+func (m *p1070_M36) Do(x int8) { v := *m; { m := v; _ = m; *(&v) = p1070_M36(func() int8 { if false || true { return int8(1<<(id[uint](uint(0x2))&63)) }; return int8(m) | x }()) }; *m = v }
+
+func (m p1070_M36) String() string { return fmt.Sprintf("<%d>", int8(m)) }
+
+func p1070_va48(k int, xs ...[2]uint32) (int, bool, [][2]uint32) {
 	if len(xs) > 0 && k > 0 {
 		xs[0] = xs[len(xs)-1]
 	}
 	return len(xs), xs == nil, xs
 }
 
-func p1010_main() {
-r18, n19 := p1010_g17([]string{string(cut(string(id[string]("bc\xed\xa0\x80\xed\xa0\x80\xff") + "\xed\xa0\x80\xed\xa0\x80"))), "0é\xed\xa0\x80 ", string(rune(id[int32](int32(2147483647))))}, func(i int, e string) int { return int(id[uint16](uint16(3))) >> ((id[int16](int16(0)) | int16(-64)) & 63) }, nil)
-_, _ = r18, n19
-out("1010.5", r18, n19, len(r18))
-f22 := func() (r20 uintptr, e21 error) {
-defer func() { r20 = r20 }()
-return id[uintptr](uintptr(2)) >> (id[uint8](uint8(255)) << 1), nil
-}
-v23, v24 := f22()
-_, _ = v23, v24
-out("1010.6", v23, v24)
-s26 := []bool{(any(([4]int8)(([4]int8{int8(0b1111110), int8(0o0)})))) != (any(int(int(0x7fffffffffffffff)))), (id[int](int(3)) >= int(11))}
-_ = s26
-a27, b28, c29 := p1010_va25(1, s26...)
-_, _, _ = a27, b28, c29
-out("1010.7", a27, b28, c29, s26)
-a27, b28, _ = p1010_va25(1)
-out("1010.8", a27, b28)
-a27, b28, c29 = p1010_va25(0, true && false)
-out("1010.9", a27, b28, c29)
-out(fmt.Sprint(p1010_va25(1, nil...)))
-try("1010.12", func() {
-for i := range func(y func(int) bool) { defer func() { out("1010.10", fmt.Sprint(recover())) }(); y(1); y(2) } {
-if i == 9 { panic("body") }
-out("1010.11", i)
-}
-})
-}
+type p1070_M53 uint16
 
-// program 1042
-type p1042_T1 struct {
-	F0 [4]string
-	F1 string
-	F2 [3]float32
-}
+func (m p1070_M53) Val(x uint16) p1070_M53 { return p1070_M53(uint16(0b1000010)) }
 
-func p1042_f2() uint16 {
-if v3 := float32(float32(float32(id[float32](float32(0.5))) - float32(id[uint8](uint8(2))))); v3 == v3 && (true && true || false) {
-if (false) {
-return id[uint16](uint16(0b1)) * uint16(1) << (id[int8](int8(126)) >> (id[uint32](uint32(2)) & 71) & 127)
-}
-v3 += float32(float32(id[float32](float32(-2.25)) * float32(1e-3)) + -v3)
-}
-var v5 p1042_T1 = (p1042_T1{F0: ([4]string{""}), F1: string(cut(string(string(func(s4 string, n uint) string { return s4[n%uint(len(s4)+1):] }("", id[uint](uint(0)))) + string(rune(id[int32](int32(-85))))))), F2: ([3]float32{func() float32 { if false { return float32(0.5) }; return float32(0x1.8p1) }(), -id[float32](float32(3))})})
-_ = v5
-return -(^id[uint16](uint16(0)))
-}
-
-func p1042_f6() ([]uint16, []int) {
-v7 := ptrto(float64(max(-id[float64](float64(1.0000001)), func() float64 { if false { return float64(0.5) }; return float64(1) }())))
-_ = v7
-_ = v7
-out("1042.1", min(id[uintptr](uintptr(3)) & uintptr(';'), id[uintptr](uintptr(85)) | uintptr(0)), max(id[uintptr](uintptr(3)) & uintptr(';'), id[uintptr](uintptr(85)) | uintptr(0)))
-z8 := complex(float64(-4), float64(5))
-_ = z8
-z8 = z8*z8 + 8 - 3i
-out("1042.2", z8, real(z8), imag(z8), z8 == z8, -z8)
-f11 := func() (r9 int, e10 error) {
-defer func() { r9 = r9 }()
-for v12 := range 3 {
-defer func() { out("1042.3", v12, r9) }()
-}
-return r9 << 32, nil
-}
-v13, v14 := f11()
-_, _ = v13, v14
-out("1042.4", v13, v14)
-return ([]uint16{uint16(1<<(id[uint](uint(2))&63)), id[uint16](uint16(1)) - uint16(23085), id[uint16](uint16(2)) | uint16(2)}), ([]int)(nil)
-}
-
-var p1042_G15 int16 = -(id[int16](int16(-53)) & int16(2))
-
-var p1042_G16 p1042_T1 = (p1042_T1{F2: ([3]float32{float32(1e10), float32(1)}), F0: ([4]string{"\t\U0001F600", "\t\xed\xa0\x80", "\xff\xe4\xb8\xed\xa0\x80"})})
-
-func p1042_main() {
-p1042_G15, p1042_G15 = p1042_G15, +p1042_G15
-try("1042.6", func() {
-y := (id[uint8](uint8(0)) - uint8(249)) / (id[uint8](uint8(3)) % (id[uint8](uint8(254)) | 1) | 1) & 1
-_ = y
-out("1042.5", uint8(id[uint64](uint64(18446744073709551614))) % y)
-})
-out("1042.7", p1042_G16, p1042_G15)
-const k17 = len("xyz")
-out("1042.8", int64(k17), int(k17), uint(k17), int32(k17))
-c18 := make(chan p1042_T1, 3)
-_ = c18
-go func() {
-defer close(c18)
-c18 <- id[p1042_T1]((p1042_T1{([4]string{}), func() string { if true { return " bc" }; return "\xe4\xb8bc世" }(), ([3]float32{0: float32(3)})}))
-c18 <- id[p1042_T1](func() p1042_T1 { if !true { return (p1042_T1{F0: ([4]string{3: "\xc3\xff\n"}), F1: "a\"", F2: ([3]float32{1: float32(1.0000001)})}) }; return (p1042_T1{([4]string{" ", "\n"}), "\xed\xa0\x80xyz", ([3]float32{2: float32(0.5)})}) }())
-c18 <- id[p1042_T1]((p1042_T1{F0: ([4]string{"", " \n\n", "a"}), F1: "", F2: ([3]float32{1: float32(3)})}))
-}()
-for v20 := range c18 {
-out("1042.9", v20)
-}
-d19, okd19 := <-c18
-_, _ = d19, okd19
-out("1042.10", d19, okd19, len(c18), cap(c18))
-x21 := int16(int16(id[int](int(0x2)) - int(5461363225658673127)))
-_ = x21
-out("1042.11", x21, uint64(x21), int(uint64(x21)), uint32(int(uint64(x21))))
-out("1042.12", float32(x21), float64(x21), float32(float64(x21)))
-x22 := float64(x21) / 3
-_ = x22
-out("1042.13", x22, float32(x22), float64(x22), int64(int16(f2i(float64(x22)))), uint8(f2i(float64(x22))))
-m23 := map[[2]uint8]bool{[2]uint8{0, 4}: (false || false), [2]uint8{1, 4}: (any(uint(uint(0)))) != (any(p1042_T1((p1042_T1{p1042_G16.F0, p1042_G16.F0[uint(p1042_G15)%4], p1042_G16.F2}))))}
-_ = m23
-m23[[2]uint8{0, 4}] = false || false || false
-m23[[2]uint8{0, 4}] = false
-m23[[2]uint8{0, 4}] = (p1042_G16) != (p1042_G16) || false && false
-out("1042.14", len(m23))
-n24 := 0
-_ = n24
-for k, v := range m23 {
-_, _ = k, v
-n24 += len(fmt.Sprint(k, v))
-}
-out("1042.15", n24, len(m23))
-out("1042.16", p1042_G15, p1042_G16)
-}
-
-// program 1060
-type p1060_T1 uint
-
-type p1060_T2 struct {
-	F0 int
-	F1 bool
-}
-
-func p1060_f3(a4 [3]int) p1060_T1 {
-a4[0] = (int(id[int64](int64(0))) & a4[0] | int(id[int32](int32(1))))
-for v5, v6 := range string([]rune(func() string { if false { return "\xed\xa0\x80\x00" }; return "\xed\xa0\x80\né\xff" }())) {
-_, _ = v5, v6
-a4[uint(v6)%3]++
-v6 = v6
-}
-return p1060_T1(id[int8](int8(-128))) | p1060_T1(a4[1])
-}
-
-func p1060_f8() [4]string {
-if v9 := uint16(id[uint16](uint16(0)) >> (id[int64](int64(9223372036854775806)) & 63) >> (int32(id[int64](int64(9223372036854775807))) & 127)); v9 == v9 && ((true || true) && !false) {
-w10 := 0
-_ = w10
-for {
-w10++
-if w10 > 1 {
-break
-}
-v9++
-}
-v9 %= [...]uint16{v9, v9}[v9%2] % (v9 + v9 | 1) | 1
-} else if ("xyz" >= string([]byte(id[string]("bc\xe4\xb8\t世")))) {
-v9 = uint16(1<<(id[uint](uint(18281821942989154244))&63))
-} else {
-if int(id[int16](int16(-32768))) < int(2) {
-v9 = v9
-} else {
-if float64(1e10) <= float64(id[float64](float64(0x1.8p1)) / id[float64](float64(-7.75))) {
-v9--
-} else if ((id[uint32](uint32(78)) != uint32(0)) || id[uint32](uint32(1)) == uint32(3)) {
-v9 = uint16((id[uint32](uint32(1)) | uint32(2)) << (min(id[uint32](uint32(0)), uint32(1)) & 71))
-v9 = uint16(id[p1060_T1](p1060_T1(9)))
-}
-}
-v9++
-v9 = uint16(1<<(id[uint](uint(40)) % (id[uint](uint(18446744073709551615)) | 1) % (id[uint](uint(18446744073709551614)) + uint(0) | 1)&63))
-}
-return ([4]string{2: "\u00e90"})
-}
-
-func p1060_f12(a13 int, a14 map[string]p1060_T2, a15 []uint16)  {
-f18 := func(a16 int, a17 int) [3]int32 {
-for v19, v20 := range string(cut(fmt.Sprint(any(uintptr(uintptr(0b1))).(uintptr)))) {
-out("1060.1", v19, v20)
-if true {
-a16 %= (int(9223372036854775806) - a13) & a16 | 1
-a16 = int(f2i(float64(0.1)))
-} else if (true) {
-v19 = ((a16 - (a13 ^ v19)) - int(f2i(-id[float64](float64(0.5)))))
-v22 := int64(any(int64(int64(id[uint64](uint64(48)) % 16))).(int64))
-_ = v22
-_ = v22
-}
-}
-return ([3]int32{id[int32](int32(1110218897)) << 0, tr("1060.2", id[int32](int32(2)))})
-}
-v23 := f18(int(2), id[int](int(1)) | int(0))
-_ = v23
-_ = v23
-out("1060.3", v23)
-if true {
-s24 := []p1060_T2{(p1060_T2{int(9223372036854775806), false}), (p1060_T2{a13, false}), (p1060_T2{a13, false}), (p1060_T2{int(9223372036854775806), true}), (p1060_T2{F1: false, F0: a13})}
-_ = s24
-s25 := s24[2:5:5]
-_ = s25
-out("1060.4", s25, len(s25), cap(s25))
-s24[1] = (p1060_T2{a13, true})
-out("1060.5", [1]p1060_T2(s24[:1]), *(*[1]p1060_T2)(s24))
-s25 = clip(append(clip(s25), s24...))
-out("1060.6", s24, s25, len(s25), cap(s25))
-s26 := append([]p1060_T2(nil), s25...)
-_ = s26
-_ = s26
-f29 := func() (r27 float32, e28 error) {
-defer func() { r27 = float32(r27 + r27) }()
-for v30 := range 3 {
-defer func() { out("1060.7", v30, r27) }()
-}
-return max(float32(r27 / r27), float32(r27 * r27)), nil
-}
-v31, v32 := f29()
-_, _ = v31, v32
-out("1060.8", v31, v32)
-v23 := tr("1060.9", id[bool](false)) || true
-_ = v23
-_ = v23
-} else if (((id[p1060_T1](p1060_T1(0b0)) != p1060_T1(0)) == (true || false))) {
-a34 := [3]uint8{id[uint8](uint8(0)) &^ uint8(1), id[uint8](uint8(0x1)) >> (id[int16](int16(31798)) & 127), id[uint8](uint8(254)) & uint8(41)}
-_ = a34
-a35, p36 := a34, &a34
-_, _ = a35, p36
-for i, x := range a34 {
-a34[(i+1)%3] = x
-}
-out("1060.10", a34, a35, a34 == a35, *p36 == a34)
-for i, x := range p36 {
-p36[(i+1)%3] = x
-}
-out("1060.11", a34, len(p36))
-func(x [3]uint8) { x[0] = (id[uint8](uint8(3)) &^ uint8(0)); out("1060.12", x) }(a34)
-out("1060.13", a34)
-g37 := [2][3]uint8{a35, *p36}
-_ = g37
-g37[1][1], g37[0] = g37[0][1], g37[1]
-out("1060.14", g37)
-}
-}
-
-type p1060_I41 interface{ Area(int) int }
-
-type p1060_A42 struct{ w, h int }
-
-func (a p1060_A42) Area(k int) int { return a.w*a.h + k }
-
-type p1060_B43 struct{ r []int }
-
-func (b *p1060_B43) Area(k int) int { if b == nil { return -k }; b.r = append(b.r, k); return len(b.r) }
-
-type p1060_F44 func(int) int
-
-func (f p1060_F44) Area(k int) int { return f(k) * 2 }
-
-func p1060_f38() (r39 map[[2]uint8][3]int32, r40 p1060_T2) {
-x45 := []p1060_I41{p1060_A42{8, 8}, &p1060_B43{}, (*p1060_B43)(nil), p1060_F44(func(k int) int { return k + 0 }), nil}
-_ = x45
-for i, x46 := range x45 {
-switch y := x46.(type) {
-case nil:
-out("1060.15", i, y == nil)
-case p1060_A42:
-y.w++
-out("1060.16", i, y.w, y.Area(1), x46.Area(1), x46 == p1060_I41(p1060_A42{1, 2}))
-case *p1060_B43:
-out("1060.17", i, y == nil, x46 == nil, y.Area(2), x46.Area(3), x46 == x46)
-default:
-out("1060.18", i, x46.Area(4))
-}
-}
-try("1060.19", func() { out("1060.20", x45[4] == x45[2]) })
-_, o47 := any(p1060_B43{}).(p1060_I41)
-_, _ = 0, o47
-out("1060.21", o47)
-r40.F0 -= r40.F0
-p1060_f12((r40.F0 << id[uint](uint(8359811344327740306))) >> 200, (map[string]p1060_T2{}), any(([]uint16)(([]uint16{uint16(1), uint16('T')}))).([]uint16))
-m48 := map[int]int{}
-_ = m48
-m48[tr("1060.22", 2)] = tr("1060.23", 0)
-m48[tr("1060.24", 1)] += tr("1060.25", 2)
-out("1060.26", m48)
-return
-}
-
-var p1060_G49 map[bool][2]int = (map[bool][2]int{})
-
-func p1060_main() {
-p1060_G49 = (map[bool][2]int{true: ([2]int{}), false: ([2]int{int(0b111101010011010101011111000111100110111101100010101000010010110)})})
-p1060_G49 = (map[bool][2]int{})
-v50, v51 := p1060_f38()
-_, _ = v50, v51
-_, _ = v50, v51
-out("1060.27", v51)
-out("1060.28", v51)
-if v51.F1 {
-a52 := [3]uint64{id[uint64](uint64(2)) | uint64(18446744073709551615), (id[uint64](uint64(18446744073709551615)) &^ uint64(0o1777777777777777777776)), id[uint64](uint64(1)) - uint64(0)}
-_ = a52
-a53, p54 := a52, &a52
-_, _ = a53, p54
-for i, x := range a52 {
-a52[(i+1)%3] = x
-}
-out("1060.29", a52, a53, a52 == a53, *p54 == a52)
-for i, x := range p54 {
-p54[(i+1)%3] = x
-}
-out("1060.30", a52, len(p54))
-func(x [3]uint64) { x[0] = uint64(id[uint16](uint16(3))); out("1060.31", x) }(a52)
-out("1060.32", a52)
-g55 := [2][3]uint64{a53, *p54}
-_ = g55
-g55[1][0], g55[0] = g55[0][1], g55[1]
-out("1060.33", g55)
-a52[0] = a52[0]
-try("1060.34", func() {
-var e error
-_ = e.Error()
-})
-} else {
-switch x56 := any(int16(id[int16](int16(-32768)) & int16(1))).(type) {
-case []p1060_T1:
-_ = x56
-out("1060.35", x56)
-case []p1060_T2, []int:
-out("1060.36", x56)
-v51.F0 += v51.F0
-case p1060_T2:
-_ = x56
-out("1060.37", x56)
-default:
-out("1060.38", fmt.Sprintf("%T", x56))
-}
-}
-var f57, g58 func(int) int
-f57 = func(n int) int { if n <= 0 { return 6 }; return g58(n-1) + n }
-g58 = func(n int) int { if n <= 0 { return 4 }; return f57(n-1) * 2 }
-m59 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
-_ = m59
-out("1060.40", f57(4), m59["sum"](1, 2, tr("1060.39", v51.F0)), m59["n"](), m59["n"]([]int{1, 2}...), m59["x"] == nil)
-v50 = (map[[2]uint8][3]int32{[2]uint8{0, 3}: ([3]int32{}), [2]uint8{1, 1}: ([3]int32{int32(id[uint64](uint64(18446744073709551615))), tr("1060.41", id[int32](int32(2)))}), [2]uint8{2, 0}: ([3]int32{min(id[int32](int32(0b1)), int32(0)), id[int32](int32(0)) ^ int32(0), id[int32](int32(-2147483648)) << (id[int32](int32(2147483646)) & 7)})})
-out("1060.42", v51)
-try("1060.44", func() {
-var k func(int) bool
-for i := range func(y func(int) bool) { k = y; y(1) } {
-out("1060.43", i)
-}
-k(3)
-})
-v50 = (map[[2]uint8][3]int32{})
-try("1060.46", func() {
-var p *[3]int
-out("1060.45", len(p))
-for i := range p { _ = i }
-for _, v := range p { _ = v }
-})
-out("1060.47", v51)
-out("1060.48", v51)
-}
-
-// program 1103
-type p1103_T1 struct {
-	F0 bool
-	F1 string
-	F2 [3]int
-	F3 [4]float32
-}
-
-type p1103_T2 int16
-
-type p1103_T3 float64
-
-func p1103_f4() float64 {
-for v5 := int64(0); v5 < 3; v5++ {
-}
-for v7 := range 5 {
-_ = v7
-v9 := (p1103_T1{!(id[int64](int64(-65982963631317378)) > int64(9223372036854775807)), "bc\n", func() [3]int { if (true && true) { return ([3]int{v7, v7, v7}) }; return ([3]int{v7, v7}) }(), ([4]float32{float32(id[int8](int8(-94))), float32(1e-3), float32(id[float32](float32(0)) + float32(16777217))})})
-_ = v9
-_ = v9
-switch ((int(id[p1103_T2](p1103_T2(32767)) >> (id[uint](uint(18446744073709551614)) & 71)) & 3)) {
-case 1, 2:
-v7 = v7
-default:
-}
-w10 := 0
-_ = w10
-for {
-w10++
-if w10 > 4 {
-break
-}
-if (((p1103_T1{F2: v9.F2, F1: v9.F1})) == (v9)) {
-v9.F3 = v9.F3
-v12 := int(v7)
-_ = v12
-_ = v12
-v9.F2[uint(w10)%3] = int(id[uint64](uint64(78)) % 5 | uint64(1))
-} else {
-v9.F2[0] = v9.F2[uint(v7)%3] << uint8(int(id[uint](uint(0x15))))
-v7 = int((w10 + v9.F2[uint(w10)%3]) &^ w10)
-if ((p1103_T3(id[p1103_T3](p1103_T3(-1e30)) + p1103_T3(0.5)) > p1103_T3((id[p1103_T3](p1103_T3(1e10)) * p1103_T3(0.5))))) {
-break
-}
-}
-for v13 := uint8(0); v13 < 2; v13++ {
-var v15 [2]uint32 = ([2]uint32{1: uint32(id[int64](int64(0b0))) * (id[uint32](uint32(4294967294)) / (id[uint32](uint32(2)) | 1))})
-_ = v15
-}
-}
-}
-return float64(-id[float64](float64(0.5)) * float64(id[float32](float32(1e-3))))
-}
-
-func p1103_f16(a17 int64, a18 float64)  {
-try("1103.2", func() {
-n := (int(^id[int32](int32(-2147483648)))) % 3
-_ = n
-out("1103.1", len(make([]int, n)))
-})
-}
-
-var p1103_G19 map[string]int16 = (map[string]int16{"k1": int16(len(id[string](""))), "\xff": int16(id[uint32](uint32(0)))})
-
-var p1103_G20 map[string]uint32 = (map[string]uint32{"": id[uint32](uint32(0)) - uint32(0x2)})
-
-var p1103_G21 map[bool]string = (map[bool]string{true: "xyz", false: " \x00\u00e9"})
-
-func p1103_g28[T integer](x, y T, n int) T {
-y = y
-return y
-}
-
-func p1103_main() {
-s22 := []float32{float32(id[float32](float32(16777217)) * float32(16777217)), -id[float32](float32(-1e30)), tr("1103.3", id[float32](float32(1e10))), -id[float32](float32(16777217)), float32(id[int8](int8(15))), float32(id[float32](float32(-7.75)) * float32(0))}
-_ = s22
-s23 := s22[5:5]
-_ = s23
-out("1103.4", s23, len(s23), cap(s23))
-c25 := cap(s23)
-_ = c25
-s23 = append(s23, float32(id[float32](float32(1)) / id[float32](float32(0x1.8p1))), float32((id[float32](float32(-7.75)) * float32(-2.25))))
-if len(s23) > c25 {
-s23 = clip(s23)
-}
-c26 := cap(s23)
-_ = c26
-s23 = append(s23, -id[float32](float32(1)), float32(id[float32](float32(1e10)) + float32(1e-3)))
-if len(s23) > c26 {
-s23 = clip(s23)
-}
-s23 = clip(append(clip(s23), s22...))
-out("1103.5", s22, s23, len(s23), cap(s23))
-s24 := append([]float32(nil), s23...)
-_ = s24
-_ = s24
-out("1103.6", p1103_G20, s22, p1103_G19)
-v27 := p1103_T2(any(p1103_T2(+id[p1103_T2](p1103_T2(1)))).(p1103_T2))
-_ = v27
-_ = v27
-p1103_f16(id[int64](int64(-69)) << (id[int32](int32(0)) & 63) >> (uint64(id[int32](int32(2147483647))) & 71), float64(float32(id[float32](float32(-1e30)) + float32(-2.25))))
-out("1103.7", v27, p1103_G20, s22)
-out("1103.8", p1103_g28(id[uintptr](uintptr(1)), -id[uintptr](uintptr(18446744073709551614)), id[int](int(3)) * int(0b111111)))
-out("1103.9", p1103_g28(id[int](int(0x1d)) &^ int(-6086334752071990227), int(9223372036854775806), id[int](int(3)) &^ int(0)))
-out("1103.10", p1103_g28(id[uint64](uint64(13919316792976234603)) &^ uint64(76), min(id[uint64](uint64(18446744073709551615)), uint64(3), id[uint64](uint64(1)) * uint64(0)), id[int](int(9223372036854775807)) &^ int(3)))
-const k29 = ((0 / 1.1) >> 78)
-out("1103.11", uint16(k29), uint16(((0 / 1.1) >> 78)), uint64(k29), uint64(((0 / 1.1) >> 78)), int16(k29), int32(k29), float32(k29), float64(k29), complex128(complex(k29, 1)), complex128(k29 + 2i), k29 == (675653990936 / 1e10))
-const (
-K30 = 1 - iota
-_
-K31
-K32
-)
-out("1103.12", K30, K31, K32, fmt.Sprintf("%T", K31))
-v33 := ([]bool{p1103_T2(0o0) > v27 || (any(p1103_T1((p1103_T1{true, "\u00e9", ([3]int{int(9223372036854775807), int(9223372036854775807)}), ([4]float32{0: float32(-7.75)})})))) != (any(float32(float32(1.0000001)))), !(v27 <= v27), (int(id[int32](int32(0))) >= (id[int](int(9223372036854775806)) << (id[uint64](uint64(18446744073709551615)) & 71)))})
-_ = v33
-_ = v33
-out("1103.13", v33, p1103_G20, p1103_G19, s22, v27)
-}
-
-// program 1259
-type p1259_T1 int8
-
-func p1259_f2(a3 [1]int8) uintptr {
-a3 = ([1]int8{})
-for v4, v5 := uint8(0), uint8(6); v4 < v5; v4, v5 = v4+1, v5-1 {
-a3[0], a3 = int8(1<<(any(uint(uint(31))).(uint)&63)), ([1]int8{})
-v7 := p1259_T1(p1259_T1(f2i([...]float64{float64(1.0000001), float64(0), float64(0)}[v5%3])) % 2)
-_ = v7
-_ = v7
-for v8 := int(0); v8 < 3; v8++ {
-for v10 := int(0); v10 < 5; v10++ {
-a3[uint(v8)%1] -= ((a3[0] - a3[0]) / (-1))
-a3[0] %= (a3[uint(v8)%1] - a3[0] ^ int8(v7)) | 1
-a3[uint(v7)%1] = a3[0]
-}
-for v12, v13 := range string(cut(string(string(func(s14 string, n uint) string { return s14[n%uint(len(s14)+1):] }("\xc3\xc3", id[uint](uint('6')))) + string(rune(id[int32](int32(0x7ffffffe))))))) {
-_, _ = v12, v13
-a3[0] -= int8(a3[v4%1])
-}
-{
-if ((([2]uint8{v4})) == (([2]uint8{v5}))) {
-a3[0] &^= ^a3[0] & a3[0]
-goto L17
-}
-{
-v8 := true
-_ = v8
-_ = v8
-v7 *= v7
-}
-L17:
-;
-}
-}
-}
-a3 = a3
-for v19 := int(0); v19 < 4; v19++ {
-var v21 p1259_T1 = p1259_T1(id[uintptr](uintptr(0b1111111111111111111111111111111111111111111111111111111111111111)) / 10 / (uintptr(id[int16](int16(-60))) | 1))
-_ = v21
-}
-return uintptr(id[int](int(3))) - (id[uintptr](uintptr(2)) ^ uintptr(2))
-}
-
-func p1259_f22() (string, float32) {
-c23, c24 := make(chan int, 1), make(chan string, 1)
-_, _ = c23, c24
-var n25 chan int
-_ = n25
-close(c23)
-c24 <- "q"
-L27:
-for i26 := 0; ; i26++ {
-select {
-case <-c23:
-c23 = nil
-case x := <-c24:
-_ = x
-default:
-break L27
-}
-if i26 > 5 { break }
-}
-out("1259.1", len(c24))
-try("1259.3", func() {
-x := [4]int{1, 2, 3, 4}
-_ = x
-p := &x
-_ = p
-i := (-(id[int](int(9223372036854775807)) &^ int(0o1))) % 6
-_ = i
-out("1259.2", x[i])
-})
-return string(cut(string((string(func(s28 string, n uint) string { return s28[n%uint(len(s28)+1):] }("\xc3", id[uint](uint(0)))) + string(cut(fmt.Sprint(false))))))), float32(16777217)
-}
-
-func p1259_main() {
-x29 := int16(id[int16](int16(2)) & int16('L'))
-_ = x29
-for _, n := range []uint{0, 1, 7, 8, 31, 32, 63, 64, 65} {
-out("1259.4", x29<<n, x29>>n, int16(1)<<n - 1, ^x29>>n)
-}
-for v30, v31 := range string(cut(fmt.Sprint(float32((id[float32](float32(0)) + float32(0.5)))))) {
-out("1259.5", v30, v31)
-v31 = func() int32 { if tr("1259.6", !true) { return v31 >> (id[int](int(-9223372036854775808)) & 127) >> ((id[int16](int16(3)) / (-1)) & 127) }; return int32(1<<(id[uint](uint(93))&63)) << (id[uint64](uint64(0)) >> id[uint32](uint32(0)) & 71) }()
-v31, v31 = v31, v31
-}
-var v33 *uint64 = ptrto(uint64(id[uint64](uint64(7244536252863914339)) / 16 / (uint64(id[uint32](uint32(24))) | 1)))
-_ = v33
-try("1259.8", func() {
-for i := range func(y func(int) bool) { y(1); y(2) } {
-out("1259.7", i)
-break
-}
-})
-}
-
-// program 1299
-type p1299_T1 struct {
-	F0 [2]float32
-	F1 bool
-	F2 string
-	F3 [4]uint32
-}
-
-type p1299_T2 int16
-
-type p1299_T3 struct {
-	F0 [1]float64
-	F1 uintptr
-}
-
-func p1299_f4(a5 uint16, a6 p1299_T3) bool {
-a6.F0 = ([1]float64{float64(float64(a6.F0[0] - a6.F0[a5%1]) * a6.F0[0])})
-a6.F0 = ([1]float64{})
-return (id[int](int(2)) << 31) > int(1<<(id[uint](uint(18446744073709551615))&7))
-}
-
-func p1299_f7(a8 bool, a9 bool, a10 int) (r11 [3]int) {
-v12 := float64(max([...]float64{float64(id[int8](int8(0))), min(id[float64](float64(1e-3)), float64(1.0000001))}[uint(a10)%2], float64(float64((id[float64](float64(1e10)) * float64(0.5))) + float64(id[float64](float64(-1e30)) * float64(0.1)))))
-_ = v12
-_ = v12
-var v13 int64 = int64(len(id[string]("\"0"))) - ([...]int64{int64(9223372036854775807), int64(1)}[uint(a10)%2] * (id[int64](int64(0x0)) % (id[int64](int64(-71)) | 1)))
-_ = v13
-a8 = a9
-w14 := 0
-_ = w14
-for w14 < 2 {
-w14++
-switch {
-case a9:
-case func() bool { if a9 || a9 { return a9 && a9 }; return a8 && false }():
-case int32(1) >= int32(id[int32](int32(2147483646))):
-case any(bool(a8 || a8)).(bool):
-a8 = a8
-if (!a8) {
-break
-}
-default:
-if (!(id[string]("") > "\n")) {
-continue
-}
-r11[uint(w14)%3]++
-}
-}
-return
-}
-
-func p1299_f16(a17 string, a18 int) p1299_T1 {
-a17 = " "
-a17 = a17
-a18 &^= [...]int{a18 - a18, int(a18)}[uint(a18)%2]
-a17 = a17
-a18 = -any(int(int(len(a17)))).(int)
-return (p1299_T1{func() [2]float32 { if true { return ([2]float32{float32(16777217)}) }; return ([2]float32{float32(-1e30)}) }(), false, string(cut(string((a17 + "00")))), ([4]uint32{})})
-}
-
-func p1299_f19(a20 uint64) ([3]int8, int) {
-a20 ^= (a20 / 18446744073709551615) ^ a20
-a20 = a20 ^ uint64(len(id[string]("xyz\xed\xa0\x800"))) >> ((a20 + a20) & 71)
-return ([3]int8{1: int8(-128)}), +(id[int](int(176448824297321387)) + int(3))
-}
-
-func p1299_f21(a22 []p1299_T1, a23 []bool)  {
-v24 := ([3]int64)(([3]int64{0: id[int64](int64(3)) & int64(9223372036854775806)}))
-_ = v24
-p25 := &v24
-_ = p25
-p26 := &p25
-_ = p26
-**p26 = v24
-out("1299.2", v24, *p25)
-*p26 = new([3]int64)
-out("1299.3", p25 == &v24, *p25, *p25 == v24)
-*p25, *p26 = v24, &v24
-out("1299.4", *p25, p25 == *p26)
-p26f := &p25[0]
-_ = p26f
-*p26f = v24[0]
-out("1299.5", v24)
-switch ((id[uint16](uint16(65534)) & 3)) {
-case 1, 3:
-default:
-var f27, g28 func(int) int
-f27 = func(n int) int { if n <= 0 { return 5 }; return g28(n-1) + n }
-g28 = func(n int) int { if n <= 0 { return 9 }; return f27(n-1) * 2 }
-m29 := map[string]func(...int) int{"sum": func(a ...int) (s int) { for _, x := range a { s += x }; return }, "n": func(a ...int) int { return len(a) }}
-_ = m29
-out("1299.6", f27(3), m29["sum"](1, 2, id[int](int(3)) & int(0)), m29["n"](), m29["n"]([]int{1, 2}...), m29["x"] == nil)
-}
-}
-
-type p1299_M32 int
-
-func (m p1299_M32) Val(x int) p1299_M32 { return p1299_M32((x + any(int(x)).(int))) }
-
-func (m *p1299_M32) Inc() *p1299_M32 {
+func (m *p1070_M53) Inc() *p1070_M53 {
 	*m += 3
 	return m
 }
 
-func (m *p1299_M32) Do(x int) { v := *m; { m := v; _ = m; *(&v) = p1299_M32(^int(int(m))) }; *m = v }
+func (m *p1070_M53) Do(x uint16) { v := *m; { m := v; _ = m; *(&v) = p1070_M53((uint16(65534) | uint16(m)) % (uint16(m) | 1)) }; *m = v }
 
-func (m p1299_M32) String() string { return fmt.Sprintf("<%d>", int(m)) }
+func (m p1070_M53) String() string { return fmt.Sprintf("<%d>", uint16(m)) }
 
-func p1299_main() {
-w30 := 0
-_ = w30
-for w30 < 3 {
-w30++
-func() {
-defer func() { out("1299.7", recover()) }()
-defer func() { func() { out("1299.8", recover()) }() }()
-panic(w30)
-}()
-p1299_f21(([]p1299_T1{(p1299_T1{F1: true, F2: "aa\xe4\xb8", F0: ([2]float32{})}), (p1299_T1{([2]float32{}), false, "\n\xe4\xb8", ([4]uint32{uint32(1)})}), (p1299_T1{F0: ([2]float32{float32(0.5), float32(0.1)}), F2: "bc\n\n"})}), ([]bool{}))
-}
-m33 := p1299_M32(id[int](int(-8434967883215502906)) + int(-8342297709469113465))
-_ = m33
-g34, h35 := m33.Val, m33.Inc
-_, _ = g34, h35
-var i36 any = m33
-m33.Inc().Inc()
-h35()
-m33.Do(id[int](int(0x7ffffffffffffffe)) << (id[int8](int8(-113)) & 7))
-out("1299.9", m33, g34(2), i36, i36 == any(m33), i36.(p1299_M32).Val(1))
-out("1299.10", (*p1299_M32).Inc(&m33) == &m33)
-out("1299.11", m33)
-for _, f := range []func(int) p1299_M32{m33.Val, i36.(p1299_M32).Val} {
-m33++
-out("1299.12", f(1))
+func p1070_main() {
+out("1070.17", p1070_G35)
+m37 := p1070_M36(^id[int8](int8(-41)))
+_ = m37
+g38, h39 := m37.Val, m37.Inc
+_, _ = g38, h39
+var i40 any = m37
+m37.Inc().Inc()
+h39()
+m37.Do(id[int8](int8(127)) >> (id[uint32](uint32(0b11111111111111111111111111111111)) & 71))
+out("1070.18", m37, g38(2), i40, i40 == any(m37), i40.(p1070_M36).Val(1))
+out("1070.19", (*p1070_M36).Inc(&m37) == &m37)
+out("1070.20", m37)
+for _, f := range []func(int8) p1070_M36{m37.Val, m37.Val} {
+m37++
+out("1070.21", f(1))
 }
 {
-defer func(f func(int) p1299_M32) { out("1299.13", f(1)) }(m33.Val)
-m33--
+defer func(f func(int8) p1070_M36) { out("1070.22", f(1)) }(m37.Val)
+m37--
 }
-out("1299.14", min(id[string]("\xed\xa0\x80bc\xed\xa0\x80"), "\" \n\xc3", string(rune(65)), string(rune(128512))), max(id[string]("\xed\xa0\x80bc\xed\xa0\x80"), "\" \n\xc3", string(rune(65)), string(rune(128512))))
-z38 := complex(float32(-6), float32(-5))
-_ = z38
-z38 = z38*z38 + 9 - 3i
-out("1299.15", z38, real(z38), imag(z38), z38 == z38, -z38)
-func() {
-defer func() { out("1299.16", recover()) }()
-func() {
-defer func() { x := recover(); out("1299.17", x); panic(fmt.Sprint(x, "!")) }()
-panic(int(id[uint16](uint16(65534))))
-}()
-}()
-p1299_f21(([]p1299_T1{(p1299_T1{F0: ([2]float32{float32(1.0000001), float32(16777217)}), F1: false}), (p1299_T1{F1: false, F3: ([4]uint32{3: uint32(0o137)}), F2: "\xff\xe4\xb8é\""}), tr("1299.18", (p1299_T1{([2]float32{float32(16777217)}), false, "\xff\xc3", ([4]uint32{0: uint32(3)})}))}), ([]bool)(nil))
-f40 := func(a39 [4]string) p1299_T2 {
-func() {
-defer func() { out("1299.19", recover()) }()
-defer func() { func() { out("1299.20", recover()) }() }()
-panic(int(len(a39[3])))
-}()
-return p1299_T2(1<<(id[uint](uint(18446744073709551614)) << 7&7))
+out("1070.23", p1070_G35)
+try("1070.25", func() {
+var x any = tr("1070.24", id[any](any(p1070_T1((p1070_T1{F0: uintptr(3), F1: "世\xe4\xb8"})))))
+_ = x.(fmt.Stringer)
+})
+out("1070.26", p1070_G35)
+try("1070.29", func() {
+for i := range func(y func(int) bool) { defer func() { out("1070.27", fmt.Sprint(recover())) }(); y(1); y(2) } {
+if i == 9 { panic("body") }
+out("1070.28", i)
 }
-v41 := f40(([4]string{"\xff\xe4\xb8"}))
-_ = v41
-_ = v41
-out("1299.21", v41)
-v42, v43 := p1299_f19(uint64(3))
+})
+v42, v43 := p1070_f7()
 _, _ = v42, v43
 _, _ = v42, v43
-out("1299.22", v42, v43)
-w44 := 0
-_ = w44
+out("1070.30", v42, v43)
+out("1070.31", v42, v43, p1070_G35)
+v43, v43 = v43 * v43 ^ v43, int8((id[uint16](uint16(2)) - uint16(1)))
+out("1070.32", v42, p1070_G35, v43)
+d44 := make(chan string, 4)
+_ = d44
+go func() {
+defer close(d44)
+defer func() { d44 <- fmt.Sprint("r", recover()) }()
+func() { defer func() { d44 <- "inner" }(); panic("p") }()
+d44 <- "after"
+}()
+for x := range d44 { out("1070.33", x) }
+var v45 *p1070_T3 = ptrto((p1070_T3{v42, ([1]int{v42}), (p1070_T1{F1: "", F2: ([2]int{v42, v42})})}))
+_ = v45
+v46, v47 := p1070_f7()
+_, _ = v46, v47
+_, _ = v46, v47
+out("1070.34", v46, v47)
+s49 := [][2]uint32{([2]uint32{1: uint32(958947650)}), ([2]uint32{uint32(0)})}
+_ = s49
+a50, b51, c52 := p1070_va48(1, s49...)
+_, _, _ = a50, b51, c52
+out("1070.35", a50, b51, c52, s49)
+a50, b51, _ = p1070_va48(1)
+out("1070.36", a50, b51)
+a50, b51, c52 = p1070_va48(0, ([2]uint32{0: uint32(0)}))
+out("1070.37", a50, b51, c52)
+out(fmt.Sprint(p1070_va48(1, nil...)))
+m54 := p1070_M53(id[uint16](uint16(0)) >> (id[int32](int32(-2147483648)) & 63))
+_ = m54
+g55, h56 := m54.Val, m54.Inc
+_, _ = g55, h56
+var i57 any = m54
+m54.Inc().Inc()
+h56()
+m54.Do(id[uint16](uint16('Y')) - uint16(0))
+out("1070.38", m54, g55(2), i57, i57 == any(m54), i57.(p1070_M53).Val(1))
+out("1070.39", (*p1070_M53).Inc(&m54) == &m54)
+out("1070.40", m54)
+for _, f := range []func(uint16) p1070_M53{m54.Val, m54.Val} {
+m54++
+out("1070.41", f(1))
+}
+{
+defer func(f func(uint16) p1070_M53) { out("1070.42", f(1)) }(m54.Val)
+m54--
+}
+c59, c60 := make(chan int, 1), make(chan string, 1)
+_, _ = c59, c60
+var n61 chan int
+_ = n61
+c59 <- 1
+select {
+case c59 <- tr("1070.43", 2):
+out("1070.44")
+case c60 <- tr("1070.45", "s"):
+out("1070.46", len(c59), <-c60)
+}
+out("1070.47", p1070_G35, v43, v46)
+out("1070.48", v42, v43, p1070_G35, v47, v46)
+}
+
+// program 1081
+type p1081_T1 struct {
+	F0 string
+}
+
+type p1081_T2 struct {
+	F0 p1081_T1
+}
+
+type p1081_T3 float32
+
+func p1081_f4(a5 [3]int, a6 [3]uint16, a7 uint16) p1081_T2 {
+a6 = func() [3]uint16 { if any(bool(id[uint](uint(12)) != uint(18446744073709551615))).(bool) { return ([3]uint16{uint16(1) & a7, func() uint16 { if true { return a7 }; return a7 }()}) }; return a6 }()
+switch (((int(id[int8](int8(-31))) | (a5[2] - a5[a7%3])) & 3)) {
+case 1, a5[a7%3] | a5[0]:
+a6[0], a7 = uint16((id[int64](int64(9223372036854775807)) & int64(0b0))), (a6[1] / 7 * (a7 % 5))
+case 3:
+a5 = ([3]int{(a5[a7%3] + a5[a7%3]) % 9223372036854775807})
+case 2, 0:
+a5 = func() [3]int { if true && true && id[float64](float64(-7.75)) > float64(-2.25) { return func() [3]int { if (id[string]("\u00e9\xe4\xb8\xff") != "\x00\"") { return ([3]int{a5[a7%3]}) }; return a5 }() }; return ([3]int{int(1<<(id[uint](uint(2))&7))}) }()
+a7 = uint16(65535) & (a7 ^ (a7 | a6[a7%3]))
+}
+L10:
+for v8, v9 := uint8(0), uint8(2); v8 < v9; v8, v9 = v8+1, v9-1 {
+for v11, v12 := range a5 {
+_, _ = v11, v12
+for v12 = range int(4) {
+if (!(a7 >= uint16(24548))) {
+break L10
+}
+v16 := true
+_ = v16
+_ = v16
+}
+}
+}
+for v17 := range a6 {
+_ = v17
+v20 := ([1]int64{})
+_ = v20
+_ = v20
+}
+return (p1081_T2{(p1081_T1{F0: "é"})})
+}
+
+func p1081_f21(a22 [4]float32, a23 any) (r24 []bool) {
+a25 := []int{id[int](int(3)) * int(0), int(f2i(float64(1e-3))), int(0x3c2a021bc23b46af), id[int](int(2)) / (id[int](int(2)) | 1)}
+_ = a25
+b26 := [3]int{1, 2, 3}
+_ = b26
+for i, x := range a25 {
+a25 = a25[:1]
+out("1081.1", i, x)
+}
+out("1081.2", a25)
+for i, x := range &b26 {
+b26[2-i] += x
+out("1081.3", i, x)
+}
+out("1081.4", b26)
+var i27 struct { k int; v [2]int }
+for i27.k, i27.v[i27.k%2] = range b26 {
+if i27.k == 1 { break }
+}
+out("1081.5", i27)
+d28 := make(chan string, 4)
+_ = d28
+go func() {
+defer close(d28)
+defer func() { d28 <- fmt.Sprint("r", recover()) }()
+func() { defer func() { d28 <- "inner" }(); return }()
+d28 <- "after"
+}()
+for x := range d28 { out("1081.6", x) }
+return ([]bool{id[int32](int32(0o17777777777)) != int32(3), true, !false, (([3]int32{int32(-2147483648)})) != (([3]int32{int32(2147483647), int32(0), int32(2147483646)}))})
+}
+
+type p1081_O37 struct {
+	f  func(int) int
+	gs [2]func() p1081_O37
+	n  int
+}
+
+func (o *p1081_O37) Add(k int) int {
+	o.n += k
+	return o.n
+}
+
+type p1081_R42 interface{ Read(n int) string }
+
+type p1081_I45 interface {
+	p1081_R42
+	Close() error
+}
+
+type p1081_D43 struct {
+	p1081_R42
+	log []string
+}
+
+func (d *p1081_D43) Close() error {
+	d.log = append(d.log, "close")
+	return nil
+}
+
+type p1081_T44 string
+
+func (t p1081_T44) Read(n int) string { return string(t[min(n, len(t)):]) }
+
+func p1081_f29(a30 [3]int64, a31 int32, a32 [1]float32)  {
+for _, v34 := range a32 {
+_ = v34
+v36 := (map[[2]uint8]int{[2]uint8{0, 3}: int(0)})
+_ = v36
+_ = v36
+if (id[int64](int64(-2720166300003718914)) % (a30[0] | 1) <= a30[uint(a31)%3] - a30[1]) {
+continue
+}
+o38 := p1081_O37{n: 1}
+_ = o38
+o38.f = o38.Add
+o38.gs[1] = func() p1081_O37 { o38.n *= 2; return o38 }
+h39 := o38.gs[1]()
+_ = h39
+out("1081.7", h39.n, h39.gs[0] == nil)
+out("1081.8", h39.f(7))
+out("1081.9", o38.n, h39.n)
+m40 := map[string]func(...string) func() string{"j": func(a ...string) func() string { return func() string { a[0] += "!"; return strings.Join(a, "-") } }}
+_ = m40
+k41 := []string{"p", "q"}
+_ = k41
+k41f := m40["j"](k41...)
+_ = k41f
+out("1081.10", k41f())
+out("1081.11", k41, m40["j"]("z")())
+func(f func() int) { defer func() { out("1081.12", f()) }(); out("1081.13", f()) }(func() int { return o38.Add(1) })
+}
+try("1081.15", func() {
+x := []int{1, 2, 3}
+_ = x
+y := int(1<<(id[uint](uint(3))&63))
+_ = y
+defer func() { out("1081.14", x, y) }()
+i := (int(1<<(id[uint](uint(3))&63))) & 3
+_ = i
+y, x[i], x[0] = 7, 8, 9
+})
+d46 := &p1081_D43{p1081_R42: p1081_T44("hello")}
+_ = d46
+var i47 p1081_I45 = d46
+out("1081.16", i47.Read(3))
+a48 := i47.Close()
+_ = a48
+out("1081.17", a48, d46.log)
+x49, ok50 := p1081_R42(d46.p1081_R42).(p1081_I45)
+_, _ = x49, ok50
+out("1081.18", ok50, x49 == nil)
+d46.p1081_R42 = d46.p1081_R42
+try("1081.19", func() { out("1081.20", i47.Read(0)) })
+try("1081.21", func() { out("1081.22", any(d46).(fmt.Stringer) == nil) })
+switch z := any(d46).(type) { case interface{ Foo() }: out("1081.23", "foo"); case p1081_I45, error: out("1081.24", z != nil); default: out("1081.25", "none") }
+var v51 [1]p1081_T2 = ([1]p1081_T2{})
+_ = v51
+}
+
+func p1081_f52(a53 map[string][4]bool, a54 p1081_T3, a55 p1081_T2)  {
+type T56 struct {
+A uintptr
+B uint
+C struct{ D, E int8 }
+}
+l57 := T56{A: id[uintptr](uintptr(2)) &^ uintptr(3), B: ^id[uint](uint(0b10))}
+_ = l57
+l58 := l57
+_ = l58
+l58.C.D, l58.C.E = 5, l58.C.D
+out("1081.26", l57 == l58, l57, l58, fmt.Sprintf("%T %+v", l57, l58))
+l57n := struct{ A uintptr; B []uint }{id[uintptr](uintptr(2)) * uintptr(18446744073709551615), []uint{^id[uint](uint(0))}}
+_ = l57n
+out("1081.27", l57n)
+l58p := [...]*T56{&l57, {}, nil}
+_ = l58p
+l58p[0].C.E = 9
+out("1081.28", l57.C, *l58p[1] == T56{}, l58p[2] == nil)
+l58m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
+_ = l58m
+out("1081.29", l58m)
+func() {
+defer func() { out("1081.31", recover()) }()
+defer func() { func() { out("1081.32", recover()) }() }()
+panic(int(9223372036854775807))
+}()
+type T59 struct {
+A int
+B [4]int8
+C struct{ D, E int8 }
+}
+l60 := T59{A: int(f2i(float64(0.5))), B: ([4]int8{int8(127)})}
+_ = l60
+l61 := l60
+_ = l61
+l61.C.D, l61.C.E = 5, l61.C.D
+out("1081.33", l60 == l61, l60, l61, fmt.Sprintf("%T %+v", l60, l61))
+l60n := struct{ A int; B [][4]int8 }{id[int](int(9223372036854775807)) + int(3), [][4]int8{func() [4]int8 { if false { return ([4]int8{1: int8(0)}) }; return ([4]int8{int8(0x3), int8(1)}) }()}}
+_ = l60n
+out("1081.34", l60n)
+l61p := [...]*T59{&l60, {}, nil}
+_ = l61p
+l61p[0].C.E = 9
+out("1081.35", l60.C, *l61p[1] == T59{}, l61p[2] == nil)
+l61m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
+_ = l61m
+out("1081.36", l61m)
+for v62, v63 := range seq2[uint32](max(id[uint32](uint32(4294967295)), uint32(0)), uint32(len(a55.F0.F0)), uint32(2), id[uint32](uint32(3063247005)) >> 8) {
+_, _ = v62, v63
+defer out("1081.37", v62)
+var v65 map[string]p1081_T1 = (map[string]p1081_T1{"zz": (p1081_T1{F0: a55.F0.F0}), "ab": a55.F0})
+_ = v65
+for range func(yield func() bool) { for n68 := 0; n68 < 4 && yield(); n68++ { } } {
+f70 := func() float64 {
+v71 := int(v62)
+_ = v71
+_ = v71
+v63 = uint32(id[uint16](uint16(65)) / (id[uint16](uint16(10887)) | 1)) * ((uint32(0) ^ v63) - uint32(3) & v63)
+a53 = (map[string][4]bool{})
+return -float64(id[float64](float64(1e10)) + float64(-2.25))
+}
+v72 := f70()
+_ = v72
+_ = v72
+out("1081.39", v72)
+out("1081.46", tr("1081.40", 0) + tr("1081.41", 2)*tr("1081.42", 2), tr("1081.43", 0) - (tr("1081.44", 0) - tr("1081.45", 2)))
+}
+}
+}
+
+var p1081_G73 []uint64 = ([]uint64{id[uint64](uint64(0)) << (id[int](int(-73)) & 7), uint64(0b1)})
+
+var p1081_G74 p1081_T3 = p1081_T3(p1081_T3(id[p1081_T3](p1081_T3(0)) * p1081_T3(1e10)) - p1081_T3(id[p1081_T3](p1081_T3(1)) + p1081_T3(1e10)))
+
+func p1081_main() {
+p1081_G73 = ([]uint64{(at(p1081_G73, tr("1081.47", id[uint](uint(18446744073709551614)))) >> (int32(id[uintptr](uintptr(0xfffffffffffffffe))) & 127)), max(id[uint64](uint64(0)), uint64(0o600466313127406202472), id[uint64](uint64(10867664623220649308)) * uint64(0)) * uint64(3), id[uint64](uint64(18446744073709551615)) % (id[uint64](uint64(12546738943842550454)) | 1) * (id[uint64](uint64(2)) - uint64(1))})
+s75 := string([]byte(id[string]("")))
+_ = s75
+b76 := []byte(s75)
+_ = b76
+for i := range b76 { b76[i] ^= 226 }
+out("1081.48", s75, string(b76), len([]rune(string(b76))), []rune(s75), string(b76) < s75)
+for i, c := range string(b76) {
+out("1081.49", i, c, string(c), string(b76)[i])
+}
+out("1081.50", p1081_G74, p1081_G73)
+w78 := 0
+_ = w78
 for {
-w44++
-if w44 > 2 {
+w78++
+if w78 > 5 {
 break
 }
-v46 := p1299_T1((p1299_T1{F2: string(func(s49 string, n uint) string { return s49[n%uint(len(s49)+1):] }("bc", id[uint](uint(17052595294952107085)))), F3: ([4]uint32{uint32(0o0), uint32(0x48), uint32(3)}), F1: (false != false), F0: ([2]float32{0: float32(-1e30)})}))
-_ = v46
-p47 := &v46
-_ = p47
-p48 := &p47
-_ = p48
-**p48 = (p1299_T1{v46.F0, v46.F1, v46.F2, v46.F3})
-out("1299.23", v46, *p47)
-*p48 = new(p1299_T1)
-out("1299.24", p47 == &v46, *p47, *p47 == v46)
-*p47, *p48 = v46, &v46
-out("1299.25", *p47, p47 == *p48)
-p48f := &p47.F3
-_ = p48f
-*p48f = ([4]uint32{v46.F3[uint(v43)%4], uint32(1)})
-out("1299.26", v46)
-v42[uint(v41)%3], v42[1] = int8(3), v42[uint(v41)%3]
-v41 = ^(v41 << (id[int](int(9223372036854775807)) & 7) % (-1))
+d80 := make(chan string, 4)
+_ = d80
+go func() {
+defer close(d80)
+defer func() { d80 <- fmt.Sprint("r", recover()) }()
+func() { defer func() { d80 <- "inner" }(); runtime.Goexit() }()
+d80 <- "after"
+}()
+for x := range d80 { out("1081.51", x) }
+try("1081.53", func() {
+var x any = any(bool(!true))
+out("1081.52", x.(p1081_T3))
+})
+for v81 := range 2 {
+_ = v81
+v83 := int(w78 * int(1<<(uint(id[int32](int32(0b0)))&7)))
+_ = v83
+_ = v83
 }
-out("1299.27", v43, v42, v41)
+}
+type T84 struct {
+A int64
+B int32
+C struct{ D, E int8 }
+}
+l85 := T84{A: id[int64](int64(9223372036854775807)) % (id[int64](int64(9223372036854775806)) | 1), B: id[int32](int32(68)) - int32(0o1)}
+_ = l85
+l86 := l85
+_ = l86
+l86.C.D, l86.C.E = 5, l86.C.D
+out("1081.54", l85 == l86, l85, l86, fmt.Sprintf("%T %+v", l85, l86))
+l85n := struct{ A int64; B []int32 }{id[int64](int64(-9223372036854775808)) - int64(1), []int32{int32(2147483646)}}
+_ = l85n
+out("1081.55", l85n)
+l86p := [...]*T84{&l85, {}, nil}
+_ = l86p
+l86p[0].C.E = 9
+out("1081.56", l85.C, *l86p[1] == T84{}, l86p[2] == nil)
+l86m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
+_ = l86m
+out("1081.57", l86m)
+x87 := int64(max(int64(len(id[string]("\U0001F600"))), int64(24)))
+_ = x87
+out("1081.58", x87, int(x87), uint8(int(x87)), uint(uint8(int(x87))))
+out("1081.59", float32(x87), float64(x87), float32(float64(x87)))
+x88 := float64(x87) / 3
+_ = x88
+out("1081.60", x88, float32(x88), float64(x88), int64(int16(f2i(float64(x88)))), uint8(f2i(float64(x88))))
+out("1081.61", p1081_G73, p1081_G74)
+p1081_G73 = ([]uint64)(nil)
+x89 := uint(id[uint](uint(67)) | uint(86) ^ id[uint](uint(0x6e7c628467548a16)) >> (id[int64](int64(5180869126322367952)) & 7))
+_ = x89
+out("1081.62", x89, uint8(x89), int(uint8(x89)), int8(int(uint8(x89))))
+out("1081.63", float32(x89), float64(x89), float32(float64(x89)))
+x90 := float64(x89) / 3
+_ = x90
+out("1081.64", x90, float32(x90), float64(x90), int64(int32(f2i(float64(x90)))), uint8(f2i(float64(x90))))
+f93 := func(a91 [3]int, a92 bool) bool {
+p1081_G74 -= p1081_T3(p1081_G74 / p1081_T3(p1081_G74 * p1081_T3(1e-3)))
+return a92
+}
+v94 := f93(([3]int{}), int64(1<<(id[uint](uint(0))&7)) == min(id[int64](int64(-9223372036854775808)), int64(-64)))
+_ = v94
+_ = v94
+out("1081.65", v94)
+v95 := f93(([3]int{int(id[uintptr](uintptr(1)))}), (!v94 && !v94))
+_ = v95
+_ = v95
+out("1081.66", v95)
+out("1081.67", v95, v94, p1081_G74, p1081_G73)
+}
+
+// program 1167
+type p1167_T1 struct {
+	F0 int16
+}
+
+func p1167_f2(a3 p1167_T1, a4 p1167_T1, a5 p1167_T1) p1167_T1 {
+a3.F0 = ((func() int16 { if true { return a4.F0 }; return a3.F0 }() - a5.F0) * (a3.F0 * int16(-19420) ^ (a4.F0 + a3.F0)))
+a5 = (p1167_T1{a3.F0})
+return (p1167_T1{a3.F0})
+}
+
+func p1167_f6(a7 [1]string, a8 int, a9 string) p1167_T1 {
+a8 = func() int { if (true && true || int(-5994748697932587152) <= a8) { return a8 & a8 }; return func() int { if (a8 <= a8) { return (a8 % (a8 | 1)) }; return int(a8) }() }()
+a7[uint(a8)%1] += string([]byte(id[string]("\xed\xa0\x80")))
+a7[uint(a8)%1] = string(cut(string(a7[uint(a8)%1])))
+return (p1167_T1{F0: id[int16](int16(-22968)) << 15})
+}
+
+func p1167_f10(a11 map[[2]uint8]int, a12 p1167_T1)  {
+s13 := id[string]("xyz\xed\xa0\x80é0")
+_ = s13
+b14 := []byte(s13)
+_ = b14
+for i := range b14 { b14[i] ^= 147 }
+out("1167.1", s13, string(b14), len([]rune(string(b14))), []rune(s13), string(b14) < s13)
+for i, c := range string(b14) {
+out("1167.2", i, c, string(c), string(b14)[i])
+}
+b14 = append(b14, s13...)
+out("1167.3", b14, copy(b14, "zz"), string(b14[:min(len(b14), 3)]))
+type T16 struct {
+A int
+B p1167_T1
+C struct{ D, E int8 }
+}
+l17 := T16{A: -id[int](int(-8708851399566325310)), B: (p1167_T1{F0: a12.F0})}
+_ = l17
+l18 := l17
+_ = l18
+l18.C.D, l18.C.E = 5, l18.C.D
+out("1167.4", l17 == l18, l17, l18, fmt.Sprintf("%T %+v", l17, l18))
+l17n := struct{ A int; B []p1167_T1 }{max(id[int](int(3)), int(1)), []p1167_T1{(p1167_T1{a12.F0})}}
+_ = l17n
+out("1167.5", l17n)
+l18p := [...]*T16{&l17, {}, nil}
+_ = l18p
+l18p[0].C.E = 9
+out("1167.6", l17.C, *l18p[1] == T16{}, l18p[2] == nil)
+l18m := map[string][]struct{ X, Y int }{"a": {{1, 2}, {Y: 3}}, "b": nil}
+_ = l18m
+out("1167.7", l18m)
+a19 := [2]uint{uint(3), uint(1<<(id[uint](uint(18446744073709551614))&7))}
+_ = a19
+a20, p21 := a19, &a19
+_, _ = a20, p21
+for i, x := range a19 {
+a19[(i+1)%2] = x
+}
+out("1167.8", a19, a20, a19 == a20, *p21 == a19)
+for i, x := range p21 {
+p21[(i+1)%2] = x
+}
+out("1167.9", a19, len(p21))
+func(x [2]uint) { x[0] = uint(18446744073709551615); out("1167.10", x) }(a19)
+out("1167.11", a19)
+g22 := [2][2]uint{a20, *p21}
+_ = g22
+g22[1][1], g22[0] = g22[0][1], g22[1]
+out("1167.12", g22)
+}
+
+func p1167_g28[S ~[]E, E, R any](s S, f func(int, E) R, keep func(R) bool) (r []R, n int) {
+	for i, e := range s {
+		if x := f(i, e); keep == nil || keep(x) {
+			r = append(r, x)
+		} else {
+			n++
+		}
+	}
+	return
+}
+
+func p1167_f23(a24 string)  {
+v25 := (p1167_T1{func() int16 { if true { return int16(0b101111) }; return int16(0) }() * (id[int16](int16(-37)) / 32767)})
+_ = v25
+_ = v25
+for v26 := range 0 {
+_ = v26
+r29, n30 := p1167_g28([]bool{false, (false != false), !false}, func(i int, e bool) string { return "" }, func(q string) bool { return ((p1167_T1{v25.F0})) == (v25) && (any(uint64(uint64(1)))) == (any(bool(true))) })
+_, _ = r29, n30
+out("1167.13", r29, n30, len(r29))
+}
+f33 := func() (r31 uint16, e32 error) {
+defer func() { if x := recover(); x != nil { e32 = fmt.Errorf("r %v", x) } }()
+return min(uint16(1<<(id[uint](uint(2))&63)), id[uint16](uint16(65534)) << 8), nil
+}
+v34, v35 := f33()
+_, _ = v34, v35
+out("1167.14", v34, v35)
+v25.F0 >>= id[uint8](uint8(254))
+}
+
+type p1167_N36 int64
+
+type p1167_S37 struct {
+	A p1167_N36
+	b [4]int16
+	C []p1167_N36
+	D map[string]p1167_N36
+	E any
+	F *int
+}
+
+type p1167_I38 struct{ x int }
+
+func (i p1167_I38) String() string { return fmt.Sprintf("<%d>", i.x) }
+
+type p1167_R41 interface{ Read(n int) string }
+
+type p1167_I44 interface {
+	p1167_R41
+	Close() error
+}
+
+type p1167_D42 struct {
+	p1167_R41
+	log []string
+}
+
+func (d *p1167_D42) Close() error {
+	d.log = append(d.log, "close")
+	return nil
+}
+
+type p1167_T43 string
+
+func (t p1167_T43) Read(n int) string { return string(t[min(n, len(t)):]) }
+
+func p1167_main() {
+try("1167.16", func() {
+x := [4]int{1, 2, 3, 4}
+_ = x
+p := &x
+_ = p
+i := (id[int](int(0))) % 6
+_ = i
+out("1167.15", p[i])
+})
+v39 := p1167_S37{p1167_N36(id[int64](int64(-80)) * int64(0b111111111111111111111111111111111111111111111111111111111111110)), ([4]int16{0: int16(1)}), []p1167_N36{1, 2}, map[string]p1167_N36{"k": 3}, p1167_I38{4}, nil}
+_ = v39
+fmt.Printf("%s %v\n", "1167.17", v39)
+fmt.Printf("%s %T\n", "1167.18", v39)
+fmt.Printf("%s %T %T %T %T\n", "1167.19", v39.A, v39.C, v39.D, v39.E)
+fmt.Printf("%s %6.2f\n", "1167.20", 1.255)
+fmt.Printf("%s %d\n", "1167.21", "s")
+fmt.Printf("%s %08b\n", "1167.22", v39.A)
+out("1167.29", tr("1167.23", false) && tr("1167.24", true) || tr("1167.25", true), tr("1167.26", false) || (tr("1167.27", true) && !tr("1167.28", false)))
+switch (string(cut(fmt.Sprint(^id[int](int(2)))))) {
+case "b":
+case "ab", "":
+d40 := make(chan string, 4)
+_ = d40
+go func() {
+defer close(d40)
+defer func() { d40 <- fmt.Sprint("r", recover()) }()
+func() { defer func() { d40 <- "inner" }(); runtime.Goexit() }()
+d40 <- "after"
+}()
+for x := range d40 { out("1167.30", x) }
+d45 := &p1167_D42{p1167_R41: p1167_T43("hello")}
+_ = d45
+var i46 p1167_I44 = d45
+out("1167.31", i46.Read(2))
+a47 := i46.Close()
+_ = a47
+out("1167.32", a47, d45.log)
+x48, ok49 := p1167_R41(d45.p1167_R41).(p1167_I44)
+_, _ = x48, ok49
+out("1167.33", ok49, x48 == nil)
+d45.p1167_R41 = nil
+try("1167.34", func() { out("1167.35", i46.Read(0)) })
+try("1167.36", func() { out("1167.37", any(d45).(fmt.Stringer) == nil) })
+switch z := any(d45).(type) { case interface{ Foo() }: out("1167.38", "foo"); case p1167_I44, error: out("1167.39", z != nil); default: out("1167.40", "none") }
+fallthrough
+case "k1", "a":
+}
+f52 := func(a50 float32, a51 int64) int {
+a50, a50 = a50, a50
+try("1167.42", func() {
+var p *struct{ a, b int }
+if (any(int(int(0))).(int)) % 2 == 0 {
+p = &struct{ a, b int }{1, 2}
+}
+out("1167.41", p.b)
+})
+return (func() int { if false { return int(0x3a) }; return int(0) }() & (id[int](int(9223372036854775807)) >> (id[int32](int32(4489787)) & 63)))
+}
+v53 := f52(-float32(id[uint8](uint8(254))), min(int64(id[uint](uint(0))), id[int64](int64(0)) - int64('!')))
+_ = v53
+_ = v53
+out("1167.43", v53)
+v54 := f52(float32(float32(id[float32](float32(-2.25)) - float32(1e10)) - float32(id[float64](float64(0)))), id[int64](int64(-9223372036854775808)) / 2 &^ (id[int64](int64(3)) >> 7))
+_ = v54
+_ = v54
+out("1167.44", v54)
+out("1167.45", v54, v53)
+}
+
+// program 1214
+type p1214_T1 struct {
+	F0 string
+	F1 int
+	F2 uint
+}
+
+type p1214_T2 float32
+
+type p1214_T3 int16
+
+func p1214_f4(a5 int64, a6 uint64) p1214_T3 {
+var v7 p1214_T2 = [...]p1214_T2{p1214_T2(p1214_T2(id[float64](float64(-7.75))) - p1214_T2(id[p1214_T2](p1214_T2(1e10)) * p1214_T2(16777217))), p1214_T2(p1214_T2(-2.25) * p1214_T2(id[p1214_T2](p1214_T2(1e-3)) / id[p1214_T2](p1214_T2(1))))}[a6%2]
+_ = v7
+var v8 p1214_T3 = id[p1214_T3](p1214_T3(14)) << 63
+_ = v8
+return (p1214_T3(id[uint32](uint32(0))) << 15)
+}
+
+type p1214_S14 struct {
+	G [2][2]int
+	n string
+}
+
+func (s p1214_S14) Mut(i int) p1214_S14 {
+	s.G[i%2][0]++
+	s.n += "m"
+	return s
+}
+
+func p1214_f9() (r10 any, r11 int32) {
+for r11 = range int32(0) {
+try("1214.1", func() {
+var e error
+_ = e.Error()
+})
+}
+a15 := p1214_S14{G: [2][2]int{{1, 2}, {int(r11), 4}}}
+_ = a15
+b16 := a15
+_ = b16
+p18 := &b16.G[1]
+_ = p18
+p18[0]--
+c17 := b16.Mut(2)
+_ = c17
+out("1214.2", a15, b16, c17, a15 == b16, a15.G == c17.G, a15.G[0] == b16.G[0])
+a15.G[0], a15.G[1] = a15.G[1], a15.G[0]
+a15c := make(chan p1214_S14, 1)
+_ = a15c
+a15c <- a15
+a15.G[1][1] = 9
+out("1214.3", (<-a15c).G)
+out("1214.4", a15)
+b16s := [...]p1214_S14{{n: "x"}, 2: {n: "y"}}
+_ = b16s
+for _, e := range b16s { e.n += "z"; e.G[0][0] = 7 }
+for i := range b16s { b16s[i].G[1][1] += int(i) }
+out("1214.5", b16s, len(b16s))
+return any(float64(float64(id[float64](float64(-2.25)) * float64(16777217)))), tr("1214.6", int32(len(id[string]("\u00e9\u00e9\u00e9bc"))))
+}
+
+var p1214_G19 map[bool]int = (map[bool]int{})
+
+var p1214_G20 uint32 = id[uint32](uint32(2551051840)) << id[uint](uint(3)) ^ (id[uint32](uint32(3)) - uint32(1))
+
+var p1214_G21 []int8 = ([]int8)(nil)
+
+type p1214_R22 interface{ Read(n int) string }
+
+type p1214_I25 interface {
+	p1214_R22
+	Close() error
+}
+
+type p1214_D23 struct {
+	p1214_R22
+	log []string
+}
+
+func (d *p1214_D23) Close() error {
+	d.log = append(d.log, "close")
+	return nil
+}
+
+type p1214_T24 string
+
+func (t p1214_T24) Read(n int) string { return string(t[min(n, len(t)):]) }
+
+type p1214_S40 struct {
+	G [2][2]int
+	n string
+}
+
+func (s p1214_S40) Mut(i int) p1214_S40 {
+	s.G[i%2][0]++
+	s.n += "m"
+	return s
+}
+
+type p1214_A45 struct {
+	X uint
+	Y uint8
+}
+
+func (a p1214_A45) Get(x uint) uint {
+	return x % (a.X | 1)
+}
+
+func (a *p1214_A45) Set(x uint) {
+	a.X, a.Y = x &^ (x >> 64), a.Y &^ a.Y
+}
+
+func (a p1214_A45) Name() string { return fmt.Sprint("A", a.X) }
+
+type p1214_B46 struct {
+	p1214_A45
+	Z int
+}
+
+type p1214_C47 struct {
+	N string
+	*p1214_B46
+	X int8
+}
+
+type p1214_I48 interface {
+	Get(uint) uint
+	Name() string
+}
+
+func p1214_main() {
+d26 := &p1214_D23{p1214_R22: p1214_T24("hello")}
+_ = d26
+var i27 p1214_I25 = d26
+out("1214.7", i27.Read(3))
+a28 := i27.Close()
+_ = a28
+out("1214.8", a28, d26.log)
+x29, ok30 := p1214_R22(d26).(p1214_I25)
+_, _ = x29, ok30
+out("1214.9", ok30, x29 == nil)
+d26.p1214_R22 = nil
+try("1214.10", func() { out("1214.11", i27.Read(0)) })
+try("1214.12", func() { out("1214.13", any(d26).(fmt.Stringer) == nil) })
+switch z := any(d26).(type) { case interface{ Foo() }: out("1214.14", "foo"); case p1214_I25, error: out("1214.15", z != nil); default: out("1214.16", "none") }
+a31, b32 := complex128(complex(1, -5)), complex(float64(2), 0)
+_, _ = a31, b32
+c33 := a31*b32
+_ = c33
+out("1214.17", c33, a31+b32, a31-b32*2i, -a31, a31 == b32, real(c33), imag(c33) + 1, c33 / 2, a31 / (0+4i))
+c33 *= a31
+c33++
+out("1214.18", c33, any(c33) == any(a31), map[complex128]int{a31: 1}[a31])
+out("1214.19", p1214_G21, p1214_G20)
+x34 := int16(id[int16](int16(32767)) >> 64 ^ id[int16](int16(2)) % (-32768))
+_ = x34
+out("1214.20", x34, int8(x34), uintptr(int8(x34)), uint64(uintptr(int8(x34))))
+out("1214.21", float32(x34), float64(x34), float32(float64(x34)))
+x35 := float32(x34) / 3
+_ = x35
+out("1214.22", x35, float32(x35), float64(x35), int64(int8(f2i(float64(x35)))), uint8(f2i(float64(x35))))
+switch x36 := any(([]p1214_T1)(([]p1214_T1{(p1214_T1{"\xc3", int(2), uint(0)}), (p1214_T1{" \u00e9é", int(0), uint(0x0)}), (p1214_T1{"0\x00", int(0), uint(3)})}))).(type) {
+case []p1214_T1:
+_ = x36
+out("1214.23", x36)
+case p1214_T3:
+_ = x36
+out("1214.24", x36)
+case p1214_T1:
+_ = x36
+out("1214.25", x36)
+case nil:
+out("1214.26", x36)
+default:
+out("1214.27", fmt.Sprintf("%T", x36))
+}
+a37 := byFloat32{{float32(id[float32](float32(-7.75)) * float32(0.1)), 0}, {float32(id[float32](float32(1.0000001)) / id[float32](float32(0))), 1}, {-id[float32](float32(1)), 2}, {float32(3), 3}, {float32(id[float32](float32(1e-3)) - float32(3)), 4}, {float32(id[float32](float32(0)) * float32(16777217)), 5}}
+_ = a37
+sort.Stable(a37)
+out("1214.28", a37)
+out("1214.29", sort.Search(24, func(i int) bool { return i*i >= 24 }))
+out("1214.30", p1214_G21, p1214_G20)
+p1214_G19 = p1214_G19
+w38 := make(chan chan int)
+_ = w38
+go func() { for c := range w38 { v := <-c; c <- v * v } }()
+for i := range 6 {
+c := make(chan int)
+_ = c
+w38 <- c
+c <- i
+out("1214.31", i, <-c)
+}
+close(w38)
+a41 := p1214_S40{G: [2][2]int{{1, 2}, {int(1), 4}}}
+_ = a41
+b42 := a41
+_ = b42
+p44 := &b42.G[1]
+_ = p44
+p44[0]--
+c43 := b42.Mut(0)
+_ = c43
+out("1214.32", a41, b42, c43, a41 == b42, a41.G == c43.G, a41.G[0] == b42.G[0])
+a41.G[0], a41.G[1] = a41.G[1], a41.G[0]
+a41c := make(chan p1214_S40, 1)
+_ = a41c
+a41c <- a41
+a41.G[1][1] = 9
+out("1214.33", (<-a41c).G)
+out("1214.34", a41)
+b42s := [...]p1214_S40{{n: "x"}, 2: {n: "y"}}
+_ = b42s
+for _, e := range b42s { e.n += "z"; e.G[0][0] = 7 }
+for i := range b42s { b42s[i].G[1][1] += int(i) }
+out("1214.35", b42s, len(b42s))
+out("1214.36", p1214_G21, p1214_G20)
+c49 := p1214_C47{"n", &p1214_B46{p1214_A45{uint(id[uintptr](uintptr(1))), uint8(id[uint64](uint64(0)))}, 5}, 3}
+_ = c49
+g50 := c49.Get
+_ = g50
+h51 := c49.Set
+_ = h51
+c49.Set(id[uint](uint('!')) + uint(7680306764771184983))
+out("1214.37", c49.p1214_A45.X, c49.X, c49.Y, c49.Z, c49.Name())
+out("1214.38", g50(^id[uint](uint(1))))
+h51(uint(18446744073709551615))
+out("1214.39", c49.p1214_A45.X, c49.Get(1))
+var i52 p1214_I48 = &c49
+g50i := i52.Get
+_ = g50i
+c49.Set(id[uint](uint(0o1777777777777777777777)) + uint(3))
+out("1214.40", i52.Name(), i52.Get(2), g50i(2))
+d53 := c49
+_ = d53
+d53.Y = min(id[uint8](uint8(1)), uint8(229))
+d53.Z++
+out("1214.41", c49.Y, d53.Y, c49.Z, d53.Z)
+out("1214.42", p1214_A45.Get(p1214_A45{id[uint](uint(0o2)) % 16, -id[uint8](uint8(3))}, 3), (*p1214_A45).Name(&c49.p1214_A45), p1214_C47.Name(c49))
+out("1214.43", p1214_G20, p1214_G21)
+}
+
+// program 1216
+type p1216_T1 struct {
+	F0 int
+	F1 uintptr
+}
+
+type p1216_T2 struct {
+	F0 uint8
+	F1 float32
+}
+
+type p1216_T3 struct {
+	F0 p1216_T1
+	F1 int16
+}
+
+type p1216_T4 struct {
+	F0 []p1216_T3
+	F1 [2]string
+}
+
+func p1216_f5() float64 {
+for v6, v7 := range string(cut(fmt.Sprint(int(id[uint8](uint8(1)))))) {
+_, _ = v6, v7
+for v9 := range int(1) {
+_ = v9
+v9--
+v6 = int(len(id[string](""))) >> 15 ^ (int(1<<(id[uint](uint(2440016130220730411))&7)) ^ (int(30) | v6))
+for v11 := range int(5) {
+_ = v11
+v11 = v6
+v6 <<= uint8((id[uint](uint(18446744073709551615)) % 5))
+v13 := (p1216_T3{(p1216_T1{v9, uintptr(3)}), int16(-91)})
+_ = v13
+_ = v13
+}
+}
+v7 ^= v7 &^ int32(id[uint64](uint64(18446744073709551614)))
+}
+g14 := 0
+_ = g14
+L15:
+g14++
+{
+}
+if g14 < 2 {
+goto L15
+}
+return float64(float64((id[float64](float64(0.1)) + float64(1e-3))) + float64(id[uint](uint(1))))
+}
+
+func p1216_f16(a17 p1216_T1, a18 p1216_T1, a19 uint) (r20 p1216_T3) {
+v21 := false
+_ = v21
+_ = v21
+if v21 {
+a17.F0 ^= r20.F0.F0
+}
+if ((func() p1216_T2 { if v21 { return (p1216_T2{uint8(225), float32(-7.75)}) }; return (p1216_T2{uint8(255), float32(1)}) }()) != (func() p1216_T2 { if v21 { return (p1216_T2{uint8(254), float32(0.5)}) }; return (p1216_T2{F0: uint8(3), F1: float32(1)}) }())) {
+for v22, v23 := range string([]rune(string(rune(id[int32](int32(0)))))) {
+_, _ = v22, v23
+}
+}
+return (p1216_T3{F0: (p1216_T1{int(0), r20.F0.F1})})
+}
+
+func p1216_f25(a26 p1216_T1, a27 int) uint64 {
+a27 = (a27 & int((id[uint8](uint8(3)) & uint8(1))))
+a26.F0 = a27 * (a26.F0 >> (id[uint](uint(1)) & 71) ^ a26.F0)
+a26.F0 = a26.F0 &^ -(a26.F0 >> 1)
+a26.F1 = a26.F1
+a27 = a27
+return uint64(a26.F0)
+}
+
+func p1216_f28(a29 any, a30 uint16) uint {
+a30 |= a30
+a30 = a30
+return uint(id[uint8](uint8(254)) + uint8(255))
+}
+
+var p1216_G31 p1216_T1 = (p1216_T1{int(len(id[string]("\xff\xc3\xed\xa0\x80"))), uintptr(1<<(id[uint](uint(2))&7))})
+
+var p1216_G32 bool = ((false || false) == (false && true))
+
+func p1216_va56(k int, xs ...p1216_T3) (int, bool, []p1216_T3) {
+	if len(xs) > 0 && k > 0 {
+		xs[0] = xs[len(xs)-1]
+	}
+	return len(xs), xs == nil, xs
+}
+
+type p1216_E69 struct{ code int }
+
+func (e *p1216_E69) Error() string { return fmt.Sprint("e", e.code) }
+
+type p1216_E70 struct {
+	w error
+	n string
+}
+
+func (e p1216_E70) Error() string { return e.n + ": " + e.w.Error() }
+
+func (e p1216_E70) Unwrap() error { return e.w }
+
+func p1216_main() {
+p1216_G31.F0 &^= p1216_G31.F0
+out("1216.1", p1216_G31, p1216_G32)
+m33 := map[float64]int{}
+_ = m33
+n34 := float64(math.NaN())
+_ = n34
+m33[n34] = 1
+m33[n34] = 2
+m33[0] = int(len(id[string]("\xed\xa0\x80\u00e9\U0001F600\xc3")))
+m33[float64(math.Copysign(0, -1))]++
+delete(m33, n34)
+n35 := 0
+_ = n35
+for k, v := range m33 {
+if k != k {
+n35 += v
+}
+}
+_, o36 := m33[n34]
+_, _ = 0, o36
+out("1216.2", len(m33), n35, o36, m33[0])
+a37 := [2]float64{n34, 1}
+_ = a37
+out("1216.3", a37 == a37, any(a37) == any(a37), min(n34, 1), max(1, n34))
+out("1216.4", p1216_G31, p1216_G32)
+v38 := uint32(uint32(1<<(id[uint](uint(18446744073709551615))&63)) * tr("1216.5", id[uint32](uint32(0b11111111111111111111111111111110))))
+_ = v38
+p39 := &v38
+_ = p39
+p40 := &p39
+_ = p40
+**p40 = v38 - v38
+out("1216.6", v38, *p39)
+*p40 = new(uint32)
+out("1216.7", p39 == &v38, *p39, *p39 == v38)
+*p39, *p40 = v38 | v38, &v38
+out("1216.8", *p39, p39 == *p40)
+out("1216.9", p1216_G31, v38, p1216_G32)
+v41 := any(any(uint16(any(uint16((id[uint16](uint16(0)) % 9))).(uint16))))
+_ = v41
+_ = v41
+out("1216.10", p1216_G31, p1216_G32, v41)
+for v42, v43 := range seq2[p1216_T3]() {
+_, _ = v42, v43
+for v45, v46 := range seq2[bool](true) {
+_, _ = v45, v46
+for v48 := range seq("1216.11", 0) {
+_ = v48
+v38 = ((v38 ^ uint32(0)) % (v38 | 1)) & max(v38 >> 15, id[uint32](uint32(0o0)) % (id[uint32](uint32(265309059)) | 1))
+v51 := p1216_f28(any(nil), id[uint16](uint16(73)) / 1 * (id[uint16](uint16(79)) + uint16(65535)))
+_ = v51
+_ = v51
+out("1216.12", v51)
+try("1216.14", func() {
+x := []int{1, 2}[:(int(int64(id[uint8](uint8(0)))))&1+1]
+_ = x
+out("1216.13", [2]int(x))
+})
+}
+a52 := [2]float32{float32(id[float32](float32(-1e30)) - float32(-2.25)), float32(id[float32](float32(-7.75)) * float32(16777217))}
+_ = a52
+a53, p54 := a52, &a52
+_, _ = a53, p54
+for i, x := range a52 {
+a52[(i+1)%2] = x
+}
+out("1216.15", a52, a53, a52 == a53, *p54 == a52)
+for i, x := range p54 {
+p54[(i+1)%2] = x
+}
+out("1216.16", a52, len(p54))
+func(x [2]float32) { x[0] = [...]float32{float32(0x1.8p1), float32(1e10)}[v38%2]; out("1216.17", x) }(a52)
+out("1216.18", a52)
+g55 := [2][2]float32{a53, *p54}
+_ = g55
+g55[1][0], g55[0] = g55[0][1], g55[1]
+out("1216.19", g55)
+s57 := []p1216_T3{(p1216_T3{F1: v43.F1}), (p1216_T3{p1216_G31, v43.F1})}
+_ = s57
+a58, b59, c60 := p1216_va56(1, s57...)
+_, _, _ = a58, b59, c60
+out("1216.20", a58, b59, c60, s57)
+a58, b59, _ = p1216_va56(1)
+out("1216.21", a58, b59)
+a58, b59, c60 = p1216_va56(0, any(p1216_T3(v43)).(p1216_T3))
+out("1216.22", a58, b59, c60)
+out(fmt.Sprint(p1216_va56(1, nil...)))
+}
+v42 = v43.F0.F0 << id[uint16](uint16(10677)) * tr("1216.23", v42) &^ (int(3) & v42 + int(id[uint16](uint16(0xdc1d))))
+for range func(yield func() bool) { for n63 := 0; n63 < 4 && yield(); n63++ { } } {
+for v65, v66 := range seq2[float64]() {
+_, _ = v65, v66
+v43.F0.F0 = int(1<<((id[uint](uint(18446744073709551614)) - uint(3))&63)) * (int(id[uint64](uint64(3))) & int(id[uint16](uint16(0))))
+}
+}
+}
+out("1216.24", v41, v38, p1216_G31)
+v68 := p1216_f28(any(int64(any(int64(int64(-4354697128106918755))).(int64))), uint16(1<<(uint(id[uint](uint(18446744073709551615)))&63)))
+_ = v68
+_ = v68
+out("1216.25", v68)
+out("1216.26", v68, p1216_G32, v38)
+p1216_G32 = !p1216_G32
+p1216_G31.F1 %= p1216_G31.F1 | 1
+v68 = uint(1<<(v68&7))
+e71 := error(&p1216_E69{0})
+_ = e71
+e72 := error(p1216_E70{e71, "w"})
+_ = e72
+e73 := fmt.Errorf("f %w", e72)
+_ = e73
+var e74 *p1216_E69
+var e75 p1216_E70
+out("1216.27", errors.Is(e73, e71), errors.Is(e71, e73), e71 == e71, errors.Is(e73, &p1216_E69{1}))
+ok76 := errors.As(e73, &e74)
+_ = ok76
+ok77 := errors.As(e73, &e75)
+_ = ok77
+out("1216.28", ok76, ok77, e74.code, e75.n, e73.Error(), errors.Unwrap(e72) == e71)
+try("1216.29", func() { panic(e71) })
+try("1216.30", func() { var e *p1216_E69; var x error = e; out("1216.31", x == nil, e == nil); _ = x.Error() })
+out("1216.32", p1216_G31, v38, v68)
+out("1216.33", v68, v41, p1216_G32, v38, p1216_G31)
+}
+
+// program 1256
+type p1256_T1 struct {
+	F0 any
+	F1 [3]uint8
+	F2 [2]bool
+	F3 map[int]int
+}
+
+func p1256_f2() (r3 uint64) {
+r3, r3 = r3, r3
+for range 1 {
+v6 := int8((int8(1<<(id[uint](uint(0o1777777777777777777777))&63)) << (int64(1<<(id[uint](uint(18446744073709551615))&63)) & 63) % (any(int8(min(id[int8](int8(-128)), int8(0b1)))).(int8) | 1)))
+_ = v6
+_ = v6
+}
+return r3
+}
+
+func p1256_f7(a8 int64) (r9 float32) {
+a8 = a8
+a8, r9 = (int64(id[uint64](uint64(0))) / 3), r9
+return float32((id[int32](int32(2147483647)) / 3))
+}
+
+func p1256_f10() uint32 {
+return func() uint32 { if false { return uint32(id[uint32](uint32(3))) }; return uint32(len(id[string]("bc\xff\U0001F600\xe4\xb8"))) }()
+}
+
+func p1256_f11() (r12 int8, r13 int) {
+a14 := []uint32{uint32(r12), id[uint32](uint32(1)) & uint32(1), id[uint32](uint32(2342946195)) * uint32(0), id[uint32](uint32(0x1)) * uint32(3)}
+_ = a14
+b15 := [3]uint32{1, 2, 3}
+_ = b15
+for i, x := range a14 {
+a14[(i+1)%len(a14)]++
+out("1256.1", i, x)
+}
+out("1256.2", a14)
+for i, x := range &b15 {
+b15[2-i] += x
+out("1256.3", i, x)
+}
+out("1256.4", b15)
+var i16 struct { k int; v [2]uint32 }
+for i16.k, i16.v[i16.k%2] = range b15 {
+if i16.k == 2 { break }
+}
+out("1256.5", i16)
+g17 := 0
+_ = g17
+L18:
+g17++
+{
+func() {
+defer func() { out("1256.6", recover()) }()
+defer recover()
+defer panic(r13)
+}()
+f19 := func() int64 {
+r13, r13 = r13 & int(id[int32](int32(-34))), r13
+return int64(0o77)
+}
+v20 := f19()
+_ = v20
+_ = v20
+out("1256.7", v20)
+v20, v20 = v20, v20
+}
+if g17 < 1 {
+goto L18
+}
+for v21, v22 := range string([]byte(id[string]("\xe4\xb8é\xff\u00e9"))) {
+out("1256.8", v21, v22)
+r12++
+switch (((v22 | v22) << (func() int64 { if false { return int64(2) }; return int64(9223372036854775807) }() & 63) & 3)) {
+case 1:
+s24 := id[string]("\xe4\xb8xyz")
+_ = s24
+b25 := []byte(s24)
+_ = b25
+for i := range b25 { b25[i] ^= 9 }
+out("1256.9", s24, string(b25), len([]rune(string(b25))), []rune(s24), string(b25) < s24)
+for i, c := range string(b25) {
+out("1256.10", i, c, string(c), string(b25)[i])
+}
+var sb26 strings.Builder
+for i := 3; i > 0; i-- { fmt.Fprintf(&sb26, "%d,", i) }
+out("1256.11", sb26.String())
+case 0, 2:
+case 3:
+}
+}
+return
+}
+
+var p1256_G27 []int8 = ([]int8{int8(1<<(id[uint](uint(2))&7)), id[int8](int8(126)) >> 32, int8(f2i(float64(1.0000001))), min(id[int8](int8(127)), int8(0x7f))})
+
+var p1256_G28 bool = !(false || true)
+
+type p1256_O38 struct {
+	f  func(int) int
+	gs [2]func() p1256_O38
+	n  int
+}
+
+func (o *p1256_O38) Add(k int) int {
+	o.n += k
+	return o.n
+}
+
+func p1256_main() {
+try("1256.12", func() {
+defer func() { panic(fmt.Sprint(id[int](int(3)) >> 3 >> 0, recover())) }()
+panic(1)
+})
+const k29 = (453274006600 | ((len("") * 2147483647) * (255 & len(""))))
+out("1256.13", uint(k29), int(k29))
+const (
+K30 = 6 - iota
+_
+K31
+K32
+)
+out("1256.14", K30, K31, K32, fmt.Sprintf("%T", K31))
+const v33 uint32 = 730100050
+_ = v33
+out("1256.15", v33 / 3, v33 % 7, v33 >> 2, v33 &^ 5)
+x34 := (id[int32](int32(2147483646)) + int32(3) - int32(-52))
+_ = x34
+switch y35 := x34 & 7; {
+case y35 < 2, y35 == 5:
+out("1256.16", "a", y35)
+case y35 == 3:
+y35 := "in"
+_ = y35
+out("1256.17", y35)
+fallthrough
+default:
+out("1256.18", "d", y35)
+}
+if y35 := x34 % 3; y35 == 0 {
+out("1256.19", y35)
+} else if y35b := y35 + 1; y35b > 1 {
+out("1256.20", y35, y35b)
+} else {
+out("1256.21", y35b, y35)
+}
+switch y35, k := x34, any(x34); v := k.(type) {
+case string, nil:
+out("1256.22", v, y35)
+case int32:
+out("1256.23", v+1 == y35+1)
+}
+p1256_G27 = ([]int8{-(id[int8](int8(1)) << (id[int](int(2)) & 7))})
+try("1256.25", func() {
+y := any(int64(int64(9223372036854775807))).(int64) & 1
+_ = y
+out("1256.24", (id[int64](int64(0x7fffffffffffffff)) ^ int64(-5837292093530216209)) % y)
+})
+v36, v37 := p1256_f11()
+_, _ = v36, v37
+_, _ = v36, v37
+out("1256.26", v36, v37)
+switch ((min(uint8(id[int32](int32(2))), id[uint8](uint8(0)) % 100) & 3)) {
+case 0:
+default:
+o39 := p1256_O38{n: 0}
+_ = o39
+o39.f = o39.Add
+o39.gs[1] = func() p1256_O38 { o39.n *= 2; return o39 }
+h40 := o39.gs[1]()
+_ = h40
+out("1256.27", h40.n, h40.gs[0] == nil)
+out("1256.28", h40.f(7))
+out("1256.29", o39.n, h40.n)
+m41 := map[string]func(...string) func() string{"j": func(a ...string) func() string { return func() string { a[0] += "!"; return strings.Join(a, "-") } }}
+_ = m41
+k42 := []string{"p", "q"}
+_ = k42
+k42f := m41["j"](k42...)
+_ = k42f
+out("1256.30", k42f())
+out("1256.31", k42, m41["j"]("z")())
+func(f func() int) { defer func() { out("1256.32", f()) }(); out("1256.33", f()) }(func() int { return o39.Add(1) })
+v43, v44 := p1256_f11()
+_, _ = v43, v44
+_, _ = v43, v44
+out("1256.34", v43, v44)
+}
+x45 := []int{1, 2, 3}
+_ = x45
+ix45 := 0
+_ = ix45
+ix45, x45[ix45] = 1, 9
+x45[0], x45[1], x45[2] = x45[2], x45[0], x45[1]
+out("1256.35", x45, ix45)
+out("1256.36", v37, p1256_G27, v36)
+func() {
+defer func() { out("1256.37", recover()) }()
+func() {
+defer func() { x := recover(); out("1256.38", x); panic(fmt.Sprint(x, "!")) }()
+panic(v37)
+}()
+}()
+f48 := func(a46 [2]int64, a47 [1]int) uint {
+v49, v50 := p1256_f11()
+_, _ = v49, v50
+_, _ = v49, v50
+out("1256.39", v49, v50)
+return [...]uint{tr("1256.40", id[uint](uint(18446744073709551615))), id[uint](uint(2914928142805946466)) >> id[uint](uint(1))}[uint(v50)%2]
+}
+v51 := f48(([2]int64{1: int64(id[int16](int16(1)))}), ([1]int{}))
+_ = v51
+_ = v51
+out("1256.41", v51)
+c52 := make(chan int, 2)
+_ = c52
+c52 <- v37 | v37
+c52 <- int(len(id[string]("\xe4\xb8\U0001F600\x000")))
+out("1256.42", len(c52), <-c52, <-c52)
+var d53 <-chan int = c52
+close(c52)
+_, okd53 := <-d53
+_, _ = 0, okd53
+out("1256.43", okd53)
+out("1256.44", v51, p1256_G27, v37, v36, p1256_G28)
+}
+
+// program 1321
+type p1321_T1 struct {
+	F0 any
+}
+
+func p1321_f2(a3 [1]uint32) uint32 {
+a3, a3 = a3, a3
+v4 := int(min(max(id[int](int(2)), int(-7527652795596833700), id[int](int('D')) * int(0b1)) ^ (id[int](int(-8244810147858925669)) << 15), id[int](int(3)) + int(8621502653358154868) + [...]int{int(-9223372036854775808), int(2), int(-31)}[0]))
+_ = v4
+_ = v4
+return a3[uint(v4)%1]
+}
+
+type p1321_P10[K comparable, V any] struct {
+	k K
+	v V
+	n int
+}
+
+func (p *p1321_P10[K, V]) Put(k K, v V) bool {
+	if p.k == k {
+		p.v = v
+		return false
+	}
+	p.k, p.v = k, v
+	p.n++
+	return true
+}
+
+func (p p1321_P10[K, V]) Swap(f func(V) K, g func(K) V) p1321_P10[K, V] { return p1321_P10[K, V]{f(p.v), g(p.k), p.n + 1} }
+
+func (p p1321_P10[_, V]) Val() V { return p.v }
+
+type p1321_L11[T any] struct {
+	next *p1321_L11[T]
+	val  T
+}
+
+func (l *p1321_L11[T]) Push(x T) *p1321_L11[T] { return &p1321_L11[T]{l, x} }
+
+func (l *p1321_L11[T]) All() func(func(int, T) bool) {
+	return func(yield func(int, T) bool) {
+		i := 0
+		for p := l; p != nil; p = p.next {
+			if !yield(i, p.val) {
+				return
+			}
+			i++
+		}
+	}
+}
+
+func p1321_f5(a6 uintptr, a7 [1]int16) [1]bool {
+w8 := make(chan chan int)
+_ = w8
+go func() { for c := range w8 { v := <-c; c <- v * v } }()
+for i := range 4 {
+c := make(chan int)
+_ = c
+w8 <- c
+c <- i
+out("1321.1", i, <-c)
+}
+close(w8)
+if id[int](int(0)) <= int(3) && (false || false) {
+var p12 p1321_P10[[2]string, int64]
+out("1321.2", p12.Put(([2]string{1: "\t\xed\xa0\x80"}), int64('"')), p12.Put(([2]string{"\n", "é \xff"}), id[int64](int64(9223372036854775807)) + int64(3)))
+out("1321.3", p12, p12.Val(), strings.Contains(fmt.Sprintf("%T", p12), "["))
+out("1321.4", p12.Swap(func(a int64) [2]string { return ([2]string{string(rune(19990)), string(func(s14 string, n uint) string { return s14[n%uint(len(s14)+1):] }("\u00e9", id[uint](uint(2))))}) }, func(a [2]string) int64 { return id[int64](int64(8038276090536542947)) >> (id[int32](int32(1)) & 7) * int64(f2i(float64(16777217))) }))
+var l13 *p1321_L11[int64]
+l13 = l13.Push(tr("1321.5", id[int64](int64(1))))
+l13 = l13.Push(id[int64](int64(9223372036854775806)) &^ int64(-9223372036854775808))
+l13 = l13.Push(int64(0o777777777777777777776))
+for v15, v16 := range l13.All() {
+out("1321.6", v15, v16)
+f20 := func() (r18 float64, e19 error) {
+defer func() { if x := recover(); x != nil { e19 = fmt.Errorf("r %v", x) } }()
+defer out("1321.7", r18)
+r18 = r18
+return r18, nil
+}
+v21, v22 := f20()
+_, _ = v21, v22
+out("1321.8", v21, v22)
+}
+p12q := p1321_P10[[2]string, p1321_P10[int, string]]{}
+_ = p12q
+p12q.v.Put(4, "")
+out("1321.9", p12q.v.v, p12q.v.n, p12q)
+var v23 map[int64][3]bool = (map[int64][3]bool{})
+_ = v23
+a24, b25 := complex64(complex(0, -8)), complex(float32(-5), -4)
+_, _ = a24, b25
+c26 := a24*b25
+_ = c26
+out("1321.10", c26, a24+b25, a24-b25*2i, -a24, a24 == b25, real(c26), imag(c26) + 1, c26 / 2, a24 / (0+4i))
+c26 *= a24
+c26++
+out("1321.11", c26, any(c26) == any(a24), map[complex64]int{a24: 1}[a24])
+}
+return ([1]bool{})
+}
+
+var p1321_G27 [3]int16 = ([3]int16{(id[int16](int16(-32768)) - int16(-1))})
+
+var p1321_G28 float64 = float64(func() float64 { if true { return float64(0.5) }; return float64(-7.75) }() * float64(id[float64](float64(3)) * float64(0x1.8p1)))
+
+type p1321_P30[K comparable, V any] struct {
+	k K
+	v V
+	n int
+}
+
+func (p *p1321_P30[K, V]) Put(k K, v V) bool {
+	if p.k == k {
+		p.v = v
+		return false
+	}
+	p.k, p.v = k, v
+	p.n++
+	return true
+}
+
+func (p p1321_P30[K, V]) Swap(f func(V) K, g func(K) V) p1321_P30[K, V] { return p1321_P30[K, V]{f(p.v), g(p.k), p.n + 1} }
+
+func (p p1321_P30[_, V]) Val() V { return p.v }
+
+type p1321_L31[T any] struct {
+	next *p1321_L31[T]
+	val  T
+}
+
+func (l *p1321_L31[T]) Push(x T) *p1321_L31[T] { return &p1321_L31[T]{l, x} }
+
+func (l *p1321_L31[T]) All() func(func(int, T) bool) {
+	return func(yield func(int, T) bool) {
+		i := 0
+		for p := l; p != nil; p = p.next {
+			if !yield(i, p.val) {
+				return
+			}
+			i++
+		}
+	}
+}
+
+type p1321_B42 []byte
+
+func (b *p1321_B42) Write(p []byte) (int, error) {
+	*b = append(*b, p...)
+	return len(p), nil
+}
+
+func p1321_main() {
+const k29 = 2.0
+out("1321.12", uint16(k29), uint16(2.0), int(k29), int(2.0), int32(k29), uint32(k29), uint32(2.0), float32(k29), float64(k29), complex128(complex(k29, 1)), complex64(k29 + 2i), k29 >= ((4611686018427387904 >> 52) + (0 - 7)))
+var p32 p1321_P30[uintptr, [1]int]
+out("1321.13", p32.Put(func() uintptr { if true { return uintptr('d') }; return uintptr(0) }(), ([1]int{})), p32.Put(id[uintptr](uintptr(99)) - uintptr(18446744073709551614), ([1]int{int(0o100647245645561606235)})))
+out("1321.14", p32, p32.Val(), strings.Contains(fmt.Sprintf("%T", p32), "["))
+out("1321.15", p32.Swap(func(a [1]int) uintptr { return uintptr(2) }, func(a uintptr) [1]int { return ([1]int{}) }))
+var l33 *p1321_L31[[1]int]
+l33 = l33.Push(([1]int{}))
+l33 = l33.Push(([1]int{int(0)}))
+for v34, v35 := range l33.All() {
+out("1321.16", v34, v35)
+v37 := ([2]int)(any(([2]int)(([2]int{}))).([2]int))
+_ = v37
+p38 := &v37
+_ = p38
+p39 := &p38
+_ = p39
+**p39 = ([2]int{})
+out("1321.17", v37, *p38)
+*p39 = new([2]int)
+out("1321.18", p38 == &v37, *p38, *p38 == v37)
+*p38, *p39 = ([2]int{int(1), v35[0]}), &v37
+out("1321.19", *p38, p38 == *p39)
+p39f := &p38[0]
+_ = p39f
+*p39f = v34
+out("1321.20", v37)
+}
+p32q := p1321_P30[uintptr, p1321_P30[int, string]]{}
+_ = p32q
+p32q.v.Put(4, string(cut(string(id[string]("\U0001F600") + "\xe4\xb8\né"))))
+out("1321.21", p32q.v.v, p32q.v.n, p32q)
+w40 := make(chan int, 9)
+_ = w40
+x41 := make(chan [2]int)
+_ = x41
+for range 3 { go func() { s, k := 0, 0; for v := range w40 { s += v; k++ }; x41 <- [2]int{s, k} }() }
+for i := range 27 { w40 <- i }
+close(w40)
+x41r := [3][2]int{<-x41, <-x41, <-x41}
+_ = x41r
+out("1321.22", x41r[0][0]+x41r[1][0]+x41r[2][0], x41r[0][1]+x41r[1][1]+x41r[2][1])
+a43 := id("bc xyz")
+_ = a43
+b44 := []byte(a43)
+_ = b44
+for i := range b44 { b44[i] ^= 0x20 }
+out("1321.23", a43, string(b44), len([]rune(a43)), string([]rune(a43)) == a43)
+var c45 p1321_B42
+fmt.Fprintf(&c45, "%v,%q", -7, a43)
+fmt.Fprint(&c45, "\xff\xe4\xb80\xc3")
+out("1321.24", string(c45), strings.ToUpper(string(c45[:2])))
+out("1321.25", strings.Map(func(r rune) rune { if r == 'a' || r > 0x7f { return -1 }; return r + 1 }, a43), strings.FieldsFunc("", func(r rune) bool { return r == 'b' || r == ' ' }), strings.Compare(a43, "\xed\xa0\x80\u00e9世"))
+out("1321.26", p1321_G28, p1321_G27)
+p1321_G27 = ([3]int16{})
+out("1321.27", p1321_G27, p1321_G28)
+}
+
+// program 1396
+type p1396_T1 struct {
+	F0 [4]uintptr
+	F1 [4]uint16
+}
+
+type p1396_T2 uintptr
+
+func p1396_f3(a4 string, a5 uint8) p1396_T2 {
+switch {
+case ((id[uint](uint(3)) - uint(3)) >= uint(18446744073709551615)):
+case id[int](int(2)) * int(0x1) == id[int](int(3)) << (id[int](int(-29)) & 63):
+a4 = string(rune(55296))
+case id[uint](uint(0)) / 10 != id[uint](uint(0)) * uint(2):
+}
+var v6 [3]p1396_T1 = ([3]p1396_T1{(p1396_T1{}), (p1396_T1{([4]uintptr{0: uintptr(18446744073709551615)}), ([4]uint16{2: uint16(1)})})})
+_ = v6
+var v7 [4]uint8 = ([4]uint8{1: uint8(0) - a5})
+_ = v7
+return p1396_T2(id[int16](int16(48)))
+}
+
+func p1396_f8() (r9 bool) {
+return r9
+}
+
+func p1396_f10() (r11 int) {
+var v12 p1396_T1 = (p1396_T1{([4]uintptr{}), ([4]uint16{uint16(3), uint16(1<<(id[uint](uint(18446744073709551614))&7))})})
+_ = v12
+v12.F0[uint(r11)%4] -= uintptr((id[int16](int16(0x3de7)) &^ int16(2)))
+return max(int(id[int64](int64(2))), r11, func() int { if false { return r11 }; return r11 }())
+}
+
+func p1396_f13(a14 p1396_T2) (string, uint16) {
+try("1396.2", func() {
+var m map[string]int
+out("1396.1", m["a"], len(m))
+m["a"] = id[int](int(9223372036854775806)) * int(-7950391944910228016) &^ p1396_f10()
+})
+if v15 := int(max(id[int](int(2)) ^ int(0b110100111011111010110110001011111111110101010011101001011010100), id[int](int(0)) / (id[int](int(1)) | 1))); v15 == v15 && (!false && (([3]bool{true})) != (([3]bool{0: true}))) {
+v15 = p1396_f10() + v15
+var w16 sync.Once
+x17 := 0
+_ = x17
+for range 7 { w16.Do(func() { x17++; out("1396.3", "once") }) }
+out("1396.4", x17)
+v15 &= v15
+} else if ((any(float32(float32(16777217)))) != (any(([3]uint)(([3]uint{uint(1), uint(7099433857301195314), uint(1)}))))) {
+var fs18 []func() int
+for i19 := 0; i19 < 4; i19++ {
+fs18 = append(fs18, func() int { i19 += 0; return i19 })
+if i19 == 1 { i19++; continue }
+}
+for n, f := range fs18 {
+out("1396.5", n, f(), f())
+}
+}
+a20, b21 := complex128(complex(7, -6)), complex(float64(0), 5)
+_, _ = a20, b21
+c22 := a20*b21
+_ = c22
+out("1396.6", c22, a20+b21, a20-b21*2i, -a20, a20 == b21, real(c22), imag(c22) + 1, c22 / 2, a20 / (0+4i))
+c22 -= a20
+c22++
+out("1396.7", c22, any(c22) == any(a20), map[complex128]int{a20: 1}[a20])
+func() {
+defer func() { out("1396.8", recover()) }()
+defer func() {
+defer func() { out("1396.9", recover()) }()
+panic("inner")
+}()
+panic(id[int](int(9223372036854775807)) &^ int(0o777777777777777777776))
+}()
+x23 := int16(id[int16](int16(0)))
+_ = x23
+out("1396.10", x23, int32(x23), uint32(int32(x23)), uint8(uint32(int32(x23))))
+out("1396.11", float32(x23), float64(x23), float32(float64(x23)))
+x24 := float64(x23) / 3
+_ = x24
+out("1396.12", x24, float32(x24), float64(x24), int64(int16(f2i(float64(x24)))), uint8(f2i(float64(x24))))
+return string(cut(fmt.Sprint(string(cut(fmt.Sprint("a \U0001F600")))))), (id[uint16](uint16(3)) ^ uint16(30253)) >> (id[int32](int32(3)) & 7)
+}
+
+var p1396_G25 p1396_T2 = p1396_T2(1) & (id[p1396_T2](p1396_T2(11745641973313604884)) ^ p1396_T2(2))
+
+var p1396_G26 int = (id[int](int(2)) ^ int(9223372036854775806)) >> (id[int16](int16(2)) * int16(0x7fff) & 63)
+
+func p1396_main() {
+p1396_G26 ^= p1396_G26 | any(int(p1396_G26)).(int)
+p1396_G26 &^= p1396_G26
+x27 := int(p1396_G26)
+_ = x27
+out("1396.13", x27, int64(x27), uint64(int64(x27)), uint8(uint64(int64(x27))))
+out("1396.14", float32(x27), float64(x27), float32(float64(x27)))
+x28 := float64(x27) / 3
+_ = x28
+out("1396.15", x28, float32(x28), float64(x28), int64(int32(f2i(float64(x28)))), uint8(f2i(float64(x28))))
+var v29 *bool = ptrto(bool(tr("1396.16", p1396_G26 <= p1396_G26)))
+_ = v29
+a30 := [2]string{string(cut(string(id[string]("xyza\n") + ""))), string(func(s33 string, n uint) string { return s33[n%uint(len(s33)+1):] }("\xff\"a\xed\xa0\x80", id[uint](uint(0))))}
+_ = a30
+a31, p32 := a30, &a30
+_, _ = a31, p32
+for i, x := range a30 {
+a30[(i+1)%2] = x
+}
+out("1396.17", a30, a31, a30 == a31, *p32 == a30)
+for i, x := range p32 {
+p32[(i+1)%2] = x
+}
+out("1396.18", a30, len(p32))
+func(x [2]string) { x[0] = string(func(s34 string, n uint) string { return s34[n%uint(len(s34)+1):] }("\xff\u00e9bc", id[uint](uint(3)))); out("1396.19", x) }(a30)
+out("1396.20", a30)
+g35 := [2][2]string{a31, *p32}
+_ = g35
+g35[1][0], g35[0] = g35[0][1], g35[1]
+out("1396.21", g35)
+f37 := func(a36 uint16) float64 {
+p1396_G26, p1396_G26 = p1396_f10(), p1396_G26 & int(id[int8](int8(-128)))
+c38, c39 := make(chan int, 1), make(chan string, 1)
+_, _ = c38, c39
+var n40 chan int
+_ = n40
+select {
+case n40 <- 1:
+case x := <-c38:
+out("1396.22", x)
+default:
+out("1396.23", "none")
+}
+func() {
+defer func() { out("1396.24", recover()) }()
+defer func() { func() { out("1396.25", recover()) }() }()
+panic(int(id[int8](int8(-128))))
+}()
+return float64(float64(id[float64](float64(1e-3)) + float64(1.0000001)) - float64(id[float32](float32(-7.75))))
+}
+v41 := f37(uint16(8))
+_ = v41
+_ = v41
+out("1396.26", v41)
+v42 := f37(^tr("1396.27", id[uint16](uint16(0))))
+_ = v42
+_ = v42
+out("1396.28", v42)
+v43 := any(any(p1396_T2(p1396_G25)))
+_ = v43
+_ = v43
+out("1396.29", v43, p1396_G25, p1396_G26)
+a30[1] += string(cut(string("\x00\u00e9bc" + a30[0])))
+a30[1] = string(cut(string(a30[1])))
+out("1396.30", p1396_G25, v42, v41, p1396_G26, v43, a30)
+}
+
+// program 1443
+type p1443_T1 float32
+
+type p1443_T2 struct {
+	F0 p1443_T1
+}
+
+func p1443_f3(a4 uint32) (r5 [4]bool) {
+g6 := 0
+_ = g6
+L7:
+g6++
+{
+if (p1443_T1(id[float64](float64(0.1))) > p1443_T1(id[p1443_T1](p1443_T1(3)) * p1443_T1(1e10))) {
+return r5
+}
+a4 = func() uint32 { if (r5[3] != r5[a4%4]) && true { return (a4 - a4) * a4 }; return (a4 - uint32(1)) &^ (a4 ^ a4) }()
+}
+if g6 < 2 {
+goto L7
+}
+{
+if (!(true && r5[0])) {
+r5 = ([4]bool{3: r5[a4%4]})
+goto L9
+}
+{
+a4 /= uint32(id[uint](uint(18446744073709551614))) | 1
+var v10 p1443_T2
+_ = v10
+}
+L9:
+;
+}
+return
+}
+
+func p1443_f11(a12 p1443_T2) p1443_T1 {
+for v13 := range 1 {
+_ = v13
+g15 := 0
+_ = g15
+L16:
+g15++
+{
+v13 = v13
+v13 = func() int { if (id[int32](int32(-20)) == int32(0)) && v13 == v13 { return max(v13 & v13, v13, v13) }; return (v13 + v13) >> (v13 & 127) }()
+}
+if g15 < 4 {
+goto L16
+}
+}
+if false {
+v17 := ([4]uintptr{uintptr(id[int32](int32(1))) << (id[uint32](uint32(0)) & uint32(2) & 71), uintptr(id[uintptr](uintptr(10))) ^ any(uintptr(uintptr(0b0))).(uintptr)})
+_ = v17
+_ = v17
+}
+var v18 [2]uint8 = ([2]uint8{0: uint8(0o377)})
+_ = v18
+var v19 p1443_T1 = p1443_T1(p1443_T1(a12.F0 * p1443_T1(a12.F0 - a12.F0)) / p1443_T1(min(a12.F0, p1443_T1(16777217)) + p1443_T1(a12.F0 - a12.F0)))
+_ = v19
+return a12.F0
+}
+
+func p1443_f20(a21 map[int][2]string, a22 p1443_T2)  {
+const k23 = ((65537 - 3) << 2)
+out("1443.1", int32(k23), int32(((65537 - 3) << 2)), float32(k23), float64(k23), complex128(complex(k23, 1)), complex64(k23 + 2i), k23 < (-('9' + 1000)))
+const v24 uint8 = 157
+_ = v24
+out("1443.2", v24 / 3, v24 % 7, v24 >> 2, v24 &^ 5)
+v25 := (map[bool]p1443_T1{true: a22.F0})
+_ = v25
+_ = v25
+w26 := 0
+_ = w26
+for w26 < 3 {
+w26++
+for v28, v29 := range "\"bc\x00世" {
+out("1443.3", v28, v29)
+v25 = v25
+}
+a22.F0 *= p1443_T1(p1443_f11(a22) / v25[false])
+}
+}
+
+var p1443_G31 map[bool]int8 = (map[bool]int8{})
+
+type p1443_M38 int32
+
+func (m p1443_M38) Val(x int32) p1443_M38 { return p1443_M38(int32(1<<(id[uint](uint(0))&63)) & (x | int32(0b10))) }
+
+func (m *p1443_M38) Inc() *p1443_M38 {
+	*m += 3
+	return m
+}
+
+func (m *p1443_M38) Do(x int32) { v := *m; { m := v; _ = m; *(&v) = p1443_M38(int32(2)) }; *m = v }
+
+func (m p1443_M38) String() string { return fmt.Sprintf("<%d>", int32(m)) }
+
+type p1443_O44 struct {
+	f  func(int) int
+	gs [2]func() p1443_O44
+	n  int
+}
+
+func (o *p1443_O44) Add(k int) int {
+	o.n += k
+	return o.n
+}
+
+func p1443_main() {
+s32 := [][3]uint32{([3]uint32{uint32(0o2), uint32(0)}), ([3]uint32{uint32(0)}), ([3]uint32{0: uint32(0)})}
+_ = s32
+s33 := s32[1:2]
+_ = s33
+out("1443.4", s33, len(s33), cap(s33))
+out("1443.5", copy(s32[3:], s32[2:]))
+out("1443.6", s32, s33, len(s33), cap(s33))
+s34 := append([][3]uint32(nil), s33...)
+_ = s34
+_ = s34
+s35 := make([][][3]uint32, 3)
+_ = s35
+for i := range s35 {
+s35[i] = append(s35[i], s32...)
+s35[i][i] = ([3]uint32{0: uint32(0)})
+}
+out("1443.7", s35)
+if v36 := float32(float32(float32(id[int8](int8(-128))) + float32(id[float32](float32(-7.75)) / id[float32](float32(-1e30))))); v36 == v36 && (float32(v36 * v36) == -v36) {
+v36 = v36
+d37 := make(chan string, 4)
+_ = d37
+go func() {
+defer close(d37)
+defer func() { d37 <- fmt.Sprint("r", recover()) }()
+func() { defer func() { d37 <- "inner" }(); return }()
+d37 <- "after"
+}()
+for x := range d37 { out("1443.8", x) }
+}
+m39 := p1443_M38(int32(id[uint32](uint32(2))))
+_ = m39
+g40, h41 := m39.Val, m39.Inc
+_, _ = g40, h41
+var i42 any = m39
+m39.Inc().Inc()
+h41()
+m39.Do(id[int32](int32(-244845312)) >> 65)
+out("1443.9", m39, g40(2), i42, i42 == any(m39), i42.(p1443_M38).Val(1))
+out("1443.10", (*p1443_M38).Inc(&m39) == &m39)
+out("1443.11", m39)
+for _, f := range []func(int32) p1443_M38{m39.Val, m39.Val} {
+m39++
+out("1443.12", f(1))
+}
+{
+defer func(f func(int32) p1443_M38) { out("1443.13", f(1)) }(m39.Val)
+m39--
+}
+out("1443.14", s32)
+try("1443.15", func() {
+var f func(int) int
+f(3)
+})
+o45 := p1443_O44{n: 9}
+_ = o45
+o45.f = o45.Add
+o45.gs[1] = func() p1443_O44 { o45.n *= 2; return o45 }
+h46 := o45.gs[1]()
+_ = h46
+out("1443.16", h46.n, h46.gs[0] == nil)
+out("1443.17", h46.f(4))
+out("1443.18", o45.n, h46.n)
+m47 := map[string]func(...string) func() string{"j": func(a ...string) func() string { return func() string { a[0] += "!"; return strings.Join(a, "-") } }}
+_ = m47
+k48 := []string{"p", "q"}
+_ = k48
+k48f := m47["j"](k48...)
+_ = k48f
+out("1443.19", k48f())
+out("1443.20", k48, m47["j"]("z")())
+func(f func() int) { defer func() { out("1443.21", f()) }(); out("1443.22", f()) }(func() int { return o45.Add(1) })
+out("1443.23", s32)
+out("1443.24", s32)
+}
+
+// program 1466
+type p1466_T1 struct {
+	F0 uint8
+}
+
+type p1466_T2 float32
+
+func p1466_f3(a4 p1466_T1, a5 uint16) uint32 {
+v6 := p1466_T2(p1466_T2(p1466_T2((p1466_T2(id[float32](float32(0.1))) / p1466_T2(id[p1466_T2](p1466_T2(1e-3)) * p1466_T2(16777217)))) - p1466_T2(p1466_T2(-7.75) / func() p1466_T2 { if true { return p1466_T2(3) }; return p1466_T2(1e10) }())))
+_ = v6
+_ = v6
+v6 += v6
+return id[uint32](uint32(3)) | uint32(4294967295) - uint32(0)
+}
+
+func p1466_f7(a8 string) uintptr {
+if v9 := float32(float32(float32(id[float64](float64(0.1))))); v9 == v9 && (+id[int32](int32(2147483647)) >= id[int32](int32(-2147483648)) >> id[uint](uint(3))) {
+w10 := 0
+_ = w10
+for w10 < 5 {
+w10++
+if (id[int](int(9223372036854775806)) >> (id[int64](int64(-9223372036854775808)) & 7) < w10 / (w10 | 1)) {
+return uintptr(len(a8))
+}
+v9 *= float32(id[uint32](uint32(0)))
+var v12 p1466_T1
+_ = v12
+}
+}
+a8 += string(cut(string(a8 + a8)))
+a8 = string(cut(string(a8)))
+return [...]uintptr{uintptr(0x0), uintptr(2), uintptr(18446744073709551615)}[2] / 16
+}
+
+func p1466_f13(a14 p1466_T2, a15 float32, a16 uintptr) p1466_T2 {
+for v17 := range int(2) {
+_ = v17
+a15 += float32(float32((a15 + a15)) * a15)
+}
+for v19 := range int64(0) {
+_ = v19
+v19 &= v19
+a14 = a14
+a16 <<= id[uint8](uint8(1)) << (id[uint16](uint16(65534)) & uint16(65534))
+}
+a14 = a14
+a14, a16 = a14, uintptr(1<<(uint(id[int64](int64(2)))&7))
+return p1466_T2(a14 - p1466_T2(a14 / a14))
+}
+
+func p1466_f21(a22 map[int]p1466_T1)  {
+c23, c24 := make(chan int, 1), make(chan string, 1)
+_, _ = c23, c24
+var n25 chan int
+_ = n25
+m26 := map[string]int{}
+_ = m26
+x27 := []int{0, 0}
+_ = x27
+c23 <- 5
+select {
+case m26[tr("1466.1", "k")] = <-c23:
+}
+c23 <- 6
+select {
+case x27[1] = <-c23:
+}
+out("1466.2", m26, x27)
+switch x28 := any(p1466_T1((p1466_T1{uint8(254)}))).(type) {
+case p1466_T1, map[int]uint:
+out("1466.3", x28)
+try("1466.5", func() {
+for i := range func(y func(int) bool) { y(1); y(2) } {
+out("1466.4", i)
+break
+}
+})
+default:
+out("1466.6", fmt.Sprintf("%T", x28))
+}
+x29 := -(id[int8](int8(-128)) + int8(-128))
+_ = x29
+switch y30 := x29 & 7; {
+case y30 < 2, y30 == 5:
+out("1466.7", "a", y30)
+case y30 == 3:
+y30 := "in"
+_ = y30
+out("1466.8", y30)
+fallthrough
+default:
+out("1466.9", "d", y30)
+}
+if y30 := x29 % 3; y30 == 0 {
+out("1466.10", y30)
+} else if y30b := y30 + 1; y30b > 1 {
+out("1466.11", y30, y30b)
+} else {
+out("1466.12", y30b, y30)
+}
+switch y30, k := x29, any(x29); v := k.(type) {
+case string, nil:
+out("1466.13", v, y30)
+case int8:
+out("1466.14", v+1 == y30+1)
+}
+}
+
+var p1466_G31 any = any(bool(false))
+
+var p1466_G32 p1466_T1 = (p1466_T1{func() uint8 { if false { return uint8(3) }; return uint8(255) }()})
+
+type p1466_S39 struct {
+	X uint8
+	Y [2]int8
+}
+
+func p1466_main() {
+v33 := int16(^(id[int16](int16(3)) | int16(3585)))
+_ = v33
+p34 := &v33
+_ = p34
+p35 := &p34
+_ = p35
+**p35 = v33 / 1
+out("1466.15", v33, *p34)
+*p35 = new(int16)
+out("1466.16", p34 == &v33, *p34, *p34 == v33)
+*p34, *p35 = tr("1466.17", v33), &v33
+out("1466.18", *p34, p34 == *p35)
+m36 := map[string]bool{"k1": false, "ab": (p1466_G32) != (p1466_G32)}
+_ = m36
+m36[""] = [...]bool{(p1466_G31) != (p1466_G31), id[p1466_T2](p1466_T2(0.5)) != p1466_T2(1e-3)}[uint(v33)%2]
+delete(m36, "k1")
+out("1466.19", len(m36))
+out("1466.20", m36)
+n37 := 0
+_ = n37
+for k, v := range m36 {
+_, _ = k, v
+n37 += len(fmt.Sprint(k, v))
+}
+out("1466.21", n37, len(m36))
+out("1466.22", v33, p1466_G31, p1466_G32)
+a38 := [3]int{tr("1466.23", 2), 2: tr("1466.24", 0), 1: tr("1466.25", 0)}
+_ = a38
+a38[tr("1466.26", 1)], a38[tr("1466.27", 0)] = tr("1466.28", 1), tr("1466.29", 1)
+out("1466.30", a38)
+out("1466.31", p1466_G31, p1466_G32, v33)
+func() {
+defer func() { out("1466.32", recover()) }()
+func() {
+defer func() { x := recover(); out("1466.33", x); panic(fmt.Sprint(x, "!")) }()
+panic((id[int](int(-26)) * int(9223372036854775806)))
+}()
+}()
+m40 := map[p1466_S39][]int{}
+_ = m40
+m41 := map[string]p1466_S39{"a": {p1466_G32.F0 | p1466_G32.F0, [2]int8{1, 2}}}
+_ = m41
+m42 := map[any]map[int]uint8{}
+_ = m42
+for i43 := range 5 {
+m40[p1466_S39{uint8(i43 % 2), [2]int8{int8(i43), 1}}] = append(m40[p1466_S39{uint8(i43 % 2), [2]int8{int8(i43), 1}}], i43)
+}
+out("1466.34", len(m40), m40[p1466_S39{0, [2]int8{0, 1}}], m40[p1466_S39{}] == nil, m41["a"].Y[uint(v33)%2], m41["b"].X, len(m41["b"].Y))
+m42["s"] = map[int]uint8{1: 2}
+m42["s"][1] += 3
+m42["s"][2]--
+out("1466.35", m42["s"], m42[[1]string{"x"}][1], len(m42))
+c44 := map[int]bool{}
+_ = c44
+for k45 := range 9 { c44[k45] = k45%3 == 0 }
+for k45, v := range c44 { if v { delete(c44, k45) } }
+out("1466.36", len(c44), c44)
+p1466_G32.F0 |= (p1466_G32.F0 + p1466_G32.F0) << ((id[uint](uint(95)) ^ uint(80)) & 71)
+v33 |= v33 << (id[uint](uint(13608333824981862397)) & 71) ^ v33
+out("1466.37", min(id[int32](int32(2)) + int32(-2147483648), id[int32](int32(-1209215146)) + int32(2)), max(id[int32](int32(2)) + int32(-2147483648), id[int32](int32(-1209215146)) + int32(2)))
+z46 := complex(float32(-2), float32(2))
+_ = z46
+z46 = z46*z46 + 3 - 3i
+out("1466.38", z46, real(z46), imag(z46), z46 == z46, -z46)
+out("1466.39", p1466_G32, v33, p1466_G31)
 }
 
 func main() {
-	run(22, p22_main)
+	run(26, p26_main)
 	run(28, p28_main)
-	run(56, p56_main)
-	run(63, p63_main)
-	run(84, p84_main)
-	run(100, p100_main)
-	run(108, p108_main)
+	run(104, p104_main)
 	run(120, p120_main)
-	run(128, p128_main)
-	run(262, p262_main)
-	run(311, p311_main)
-	run(330, p330_main)
-	run(351, p351_main)
-	run(555, p555_main)
-	run(590, p590_main)
-	run(642, p642_main)
-	run(647, p647_main)
-	run(725, p725_main)
-	run(784, p784_main)
-	run(897, p897_main)
-	run(960, p960_main)
-	run(961, p961_main)
-	run(994, p994_main)
-	run(1004, p1004_main)
-	run(1010, p1010_main)
-	run(1042, p1042_main)
-	run(1060, p1060_main)
-	run(1103, p1103_main)
-	run(1259, p1259_main)
-	run(1299, p1299_main)
+	run(169, p169_main)
+	run(170, p170_main)
+	run(316, p316_main)
+	run(347, p347_main)
+	run(356, p356_main)
+	run(369, p369_main)
+	run(378, p378_main)
+	run(404, p404_main)
+	run(421, p421_main)
+	run(517, p517_main)
+	run(521, p521_main)
+	run(658, p658_main)
+	run(874, p874_main)
+	run(900, p900_main)
+	run(918, p918_main)
+	run(979, p979_main)
+	run(999, p999_main)
+	run(1011, p1011_main)
+	run(1019, p1019_main)
+	run(1070, p1070_main)
+	run(1081, p1081_main)
+	run(1167, p1167_main)
+	run(1214, p1214_main)
+	run(1216, p1216_main)
+	run(1256, p1256_main)
+	run(1321, p1321_main)
+	run(1396, p1396_main)
+	run(1443, p1443_main)
+	run(1466, p1466_main)
 }

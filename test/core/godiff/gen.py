@@ -1209,7 +1209,7 @@ class G:
         if k == 12:
             return "panic-make", ["n := (%s) %% 3" % v] + self.show("len(make(%s, n))" % r.choice(["[]int", "[]string"]))
         if k == 13:
-            return "panic-nil-func", ["var f func(int) int", "f(%s)" % v]
+            return "panic-nil-func", ["var f func(int) int", "f(%s)" % ("3" if "nil-call" in AVOID else v)]
         if k == 14:
             return "panic-value", ["panic(%s)" % r.choice(["fmt.Sprint(%s)" % v, 'fmt.Errorf("e%%d", %s)' % v, v, "error(nil)", "nil", 'errors.New("x")'])]
         if k == 15:
@@ -1851,10 +1851,8 @@ class G:
         """sort over the program's own Less, Swap and comparison closures (total orders: one answer)"""
         r = self.r
         self.f("sort")
-        T = self.tname("S")
-        k = r.choice([STR, INT, U8, r.choice(INTS)])
-        self.top += ["type %s []struct {\n\tk %s\n\ti int\n}" % (T, k), "func (s %s) Len() int { return len(s) }" % T,
-                     "func (s %s) Less(i, j int) bool { return s[i].k < s[j].k || s[i].k == s[j].k && s[i].i < s[j].i }" % T, "func (s %s) Swap(i, j int) { s[i], s[j] = s[j], s[i] }" % T]
+        k = r.choice([STR, INT, U8, F32])
+        T = "by" + {"string": "String", "int": "Int", "uint8": "Uint8", "float32": "Float32"}[k.s]
         a = self.fresh("a")
         n = r.randint(2, 7)
         s = ["%s := %s{%s}" % (a, T, ", ".join("{%s, %d}" % (self.ex(k, 1).s, i) for i in range(n)))]
@@ -1922,7 +1920,7 @@ class G:
         if k == 2:
             return ["var %s sync.Once" % w, "%s := 0" % x, "for range %d { %s.Do(func() { %s++; out(%s, \"once\") }) }" % (n, w, x, self.tag())] + self.show(x)
         return ["%s := make(chan int, %d)" % (w, n), "%s := make(chan [2]int)" % x, "for range 3 { go func() { s, k := 0, 0; for v := range %s { s += v; k++ }; %s <- [2]int{s, k} }() }" % (w, x),
-                "for i := range %d { %s <- i }" % (n * 3, w), "close(%s)" % w, "a, b, c := <-%s, <-%s, <-%s" % (x, x, x)] + self.show("a[0]+b[0]+c[0]", "a[1]+b[1]+c[1]")
+                "for i := range %d { %s <- i }" % (n * 3, w), "close(%s)" % w, "%sr := [3][2]int{<-%s, <-%s, <-%s}" % (x, x, x, x)] + self.show("%sr[0][0]+%sr[1][0]+%sr[2][0]" % (x, x, x), "%sr[0][1]+%sr[1][1]+%sr[2][1]" % (x, x, x))
 
     def s_genmeth(self):
         """constraints of methods, a generic struct embedded, explicit and inferred instances, a generic closure's own state"""
@@ -2073,7 +2071,8 @@ class G:
         return "\n\n".join(self.top)
 
 
-AVOID = set()  # known faults a run steps round (--avoid): iter-recover, an iterator that recovers its loop body's panic
+AVOID = set()  # known faults a run steps round (--avoid): iter-recover, an iterator that recovers its loop body's panic; nil-call, a nil function's
+# call with an argument that writes (both cured in goi's runtime: the next build's)
 DECL = re.compile(r"^([a-zA-Z_]\w*(?:, \w+)*) := ")
 
 
@@ -2110,6 +2109,10 @@ def main():
     seeds = [s for s in seeds if s not in drop]
     with open(out, "w") as f:
         f.write(PRELUDE + "\nfunc ptrto[T any](x T) *T { return &x }\n")
+        # one type each for the file: goi's compiled callers reach 16 types' methods of a signature (go/arbace/gotable.edn, :stubs)
+        for t in ("string", "int", "uint8", "float32"):
+            f.write("\ntype BY []struct {\n\tk T\n\ti int\n}\n\nfunc (s BY) Len() int { return len(s) }\nfunc (s BY) Less(i, j int) bool { return s[i].k < s[j].k || s[i].k == s[j].k && s[i].i < s[j].i }\nfunc (s BY) Swap(i, j int) { s[i], s[j] = s[j], s[i] }\n"
+                    .replace("BY", "by" + t.capitalize()).replace("\tk T", "\tk " + t))
         ft = []
         for s in seeds:
             g = G(s)
