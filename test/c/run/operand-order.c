@@ -27,6 +27,7 @@ double _Complex z; static float _Complex gf(void) { z = 40 + 5i; return 4 + 4i; 
 static double _Complex gz(void) { z = 100; return 3; }
 static double gd(void) { z = 100; return 3; }
 _Complex int zi; static _Complex int gci(void) { zi = 100; return 3; }
+int parr[2], *pp, *pq; static int fpp(void) { pp = parr + 1; return 0; }
 int main(void) {
   g = 3; want("g + f()", g + f(), 103);
   g = 3; want("g * f()", g * f(), 300);
@@ -83,5 +84,14 @@ int main(void) {
   g = 1; want("g + (f(), 0L)", g + (f(), 0L), 100);
   g = 1; want("g - (f(), 0)", g - (f(), 0), 100);
   g = 1; want("g / (f(), 1)", g / (f(), 1), 100);
+  g = 1; want("g << (f(), 1)", g << (f(), 1), 200);               /* order-ask2.gcc152.txt's agreeing lines */
+  g = 1; want("g < (f(), 50)", g < (f(), 50), 0);
+  g = 1; want("g == (f(), 100)", g == (f(), 100), 1);
+  g = 1; want("g + -(f(), 1)", g + -(f(), 1), 99);
+  g = 1; want("g - ({ f(); 0; })", g - ({ f(); 0; }), 1);
+  /* pointers compared with a comma: read after it, by the swap and by the hoisting (c6eb9e3c21's review) */
+  pp = parr; pq = parr + 1; want("pp == (fpp(), pq)", pp == (fpp(), pq), 1);
+  pp = parr; pq = parr + 1; want("pp != (fpp(), pq)", pp != (fpp(), pq), 0);
+  pp = parr; pq = parr + 1; want("pp < (fpp(), pq)", pp < (fpp(), pq), 0);
   return bad;
 }

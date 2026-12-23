@@ -2747,10 +2747,26 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
   | `-g + f ()` | -97 | 2 |
   | `creal (z + g1 ())` | 4 | 103 (`__real__ (z + gz ())` is 103 in both) |
 
-  The hoisting is built where the left operand is a variable, the operands are scalars and no pointer, and the comma's value
-  has no effect; beyond that (a left call or operation, `h () + (f (), g)`, `g + 1 - (f (), 0)`; a comma's value of an effect,
-  `g - (h (), f ())`; pointers; complex operands; a unary operator over the comma) ci keeps the source's order: the cure
-  round's order-ask2.c asks gcc. Where gcc does not regroup, both agree, and operand-order.c holds those lines (`g + 2 + f ()` 6, `(g + 1) * f ()` 6,
+  The hoisting is built where the left operand is a variable, the operands are scalars, and the comma's value has no effect;
+  pointers compared are read after it by the swap's rule (`p == (f (), q)`, gcc's 1). gcc's own rule has neither restriction:
+  `a OP (x, y)` is `x, a OP y` for every binary operator, whatever a is (a call, an operation, a pointer, a complex value) and
+  whatever y, applied from the inside out. Not built, a named limit: it needs the comma's left part between the right operand
+  and the left one, which the core's unit cannot order (an `scf.comma` is one operation: a mark of its own and a split in
+  cgo's and c2r's printers, c2r's comma being one Rust block, and in ci's builder). gcc 15.2's answers (the cure round's
+  order-ask2.gcc152.txt; f sets g to 100, p to a + 2 and z to 100 and returns 3, h sets g to 7 and returns 5):
+
+  | expression | gcc 15.2 | ci |
+  |---|---|---|
+  | `p + (f (), 1) - a` (p was a) | 3 | 1 |
+  | `h () + (f (), g)` | 12 | 105 |
+  | `g - (h (), f ())` | 4 | -2 |
+  | `g + 1 - (f (), 0)` | 101 | 2 |
+  | `g * 2 - (f (), 0)` | 200 | 2 |
+  | `__real__ (z - (f (), 1.0))` | 99 | 0 |
+
+  Its agreeing lines are operand-order.c's rows (`g << (f (), 1)` 200, `g < (f (), 50)` 0, `g == (f (), 100)` 1,
+  `g + -(f (), 1)` 99, `g - ({ f (); 0; })` 1; `p == (f (), a + 2)` 1 since the pointer cure, its rows pp == (fpp (), pq) and
+  the like). Where gcc does not regroup, both agree, and operand-order.c holds those lines (`g + 2 + f ()` 6, `(g + 1) * f ()` 6,
   `(g << 1) + f ()` 5, `g * 2 + f ()` 5, `(gu ^ 1u) + fu ()` 3, `(gu & 6u) & fu ()` 0).
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
