@@ -165,6 +165,11 @@
     (when (<= al 16) (return b))
     (return (conv (* void) (bit-and (+ (conv unsigned-long b) (- al 1)) (bit-not (- al 1)))))))
 
+;; mlir-runner's own refusal of a run before it translates anything (JitRunner.cpp's checks, SPEC §35.12): its text on stderr;
+;; the lowering's main returns the runner's status 1 after it
+(c/defn mlirflat_runner_error ^void [^{:tag (* (const char))} text]
+  (fputs text stderr))
+
 ;; cf.assert's failure: its message as puts writes it, then abort unless GO_ON (-test-cf-assert)
 (c/defn mlirflat_assert ^void [^{:tag (* (const char))} msg ^int go_on]
   (fputs msg stdout) (fputc \newline stdout)
@@ -461,3 +466,100 @@
         (== fn 13) (set! (aget o 0) (e_atan2 s b a))
         ;; complex.mul under contract: its parts as fmas
         :else (do (set! (aget o 0) (c_fma s a c (- (cr s (* b d))))) (set! (aget o 1) (c_fma s a d (cr s (* b c)))))))
+
+;; ---- the async runtime (doc/core/SPEC.md §35.13): mlir/lib/ExecutionEngine/AsyncRuntime.cpp's tokens, values and groups at
+;; llvmorg-23.1.5 on the core's threads: each async.execute's body and each async.call's function runs on a thread of its own
+;; (musl's pthread_create), which waits for its dependencies there; crt's scheduler passes one baton between the threads, at
+;; calls, so a run is deterministic. One lock and one condition hold every object, a change of any state wakes every waiter.
+;; An object: STATE 0 pending, 1 available, 2 the error state; a value's storage after the header (mlirflat_async_new's
+;; BYTES); a group's N tokens in TOKS (CAP of them).
+(c/declare malloc ^{:tag (* void)} [^unsigned-long n])
+(c/declare realloc ^{:tag (* void)} [^{:tag (* void)} p ^unsigned-long n])
+(c/declare pthread_create ^int [(* void) (* void) (* (fn [(* void)] (* void))) (* void)])
+(c/declare pthread_detach ^int [^unsigned-long t])
+(c/declare pthread_self ^unsigned-long [void])
+(c/declare pthread_mutex_lock ^int [(* void)])
+(c/declare pthread_mutex_unlock ^int [(* void)])
+(c/declare pthread_cond_wait ^int [(* void) (* void)])
+(c/declare pthread_cond_broadcast ^int [(* void)])
+(c/struct mlirflat_aobj [^long state ^long n ^long cap ^{:tag (* (* (struct mlirflat_aobj)))} toks])
+(c/struct mlirflat_task [^{:tag (* (fn [(* void)] void))} f ^{:tag (* void)} env ^long held])
+(c/var ^:static ^{:tag (array 8 unsigned-long)} async_lock)
+(c/var ^:static ^{:tag (array 8 unsigned-long)} async_cond)
+(c/var ^:static ^long async_live 0)
+;; the task this thread runs, while its caller waits for it (an async.call's coroutine before its first wait), else nil
+(c/var ^:static ^:thread_local ^{:tag (* (struct mlirflat_task))} async_held)
+;; the caller given back the baton (under the lock): the coroutine waits or ends
+(c/defn ^:static async_release ^void [void]
+  (when (!= async_held nil) (set! (-> async_held held) 0) (set! async_held nil) (pthread_cond_broadcast async_cond)))
+
+;; a token, a value of BYTES, or a group (BYTES 0, its tokens added later), pending
+(c/defn mlirflat_async_new ^{:tag (* (struct mlirflat_aobj))} [^long bytes]
+  (return (calloc 1 (+ 32 bytes))))
+;; the object available (STATE 1) or in the error state (2); its waiters woken
+(c/defn mlirflat_async_set ^void [^{:tag (* (struct mlirflat_aobj))} o ^long state]
+  (pthread_mutex_lock async_lock)
+  (set! (-> o state) state)
+  (pthread_cond_broadcast async_cond)
+  (pthread_mutex_unlock async_lock))
+(c/defn ^:static group_pending ^int [^{:tag (* (struct mlirflat_aobj))} g]
+  (for [^long i 0] (< i (-> g n)) (pre-inc! i) (when (== (-> (aget (-> g toks) i) state) 0) (return 1)))
+  (return 0))
+;; blocks until O is available or in the error state; a group (GROUP 1) until each of its tokens is
+(c/defn mlirflat_async_await ^void [^{:tag (* (struct mlirflat_aobj))} o ^int group]
+  (pthread_mutex_lock async_lock)
+  (while (? group (group_pending o) (== (-> o state) 0)) (async_release) (pthread_cond_wait async_cond async_lock))
+  (pthread_mutex_unlock async_lock))
+;; whether O is in the error state; a group whether one of its tokens is (AsyncRuntime's mlirAsyncRuntimeIsGroupError)
+(c/defn mlirflat_async_is_error ^long [^{:tag (* (struct mlirflat_aobj))} o ^int group]
+  (let [^long e 0]
+    (pthread_mutex_lock async_lock)
+    (if group
+      (for [^long i 0] (< i (-> o n)) (pre-inc! i) (when (== (-> (aget (-> o toks) i) state) 2) (set! e 1)))
+      (set! e (== (-> o state) 2)))
+    (pthread_mutex_unlock async_lock)
+    (return e)))
+;; the token T added to the group G: its rank in G
+(c/defn mlirflat_async_add ^long [^{:tag (* (struct mlirflat_aobj))} t ^{:tag (* (struct mlirflat_aobj))} g]
+  (let [^long k 0]
+    (pthread_mutex_lock async_lock)
+    (when (== (-> g n) (-> g cap))
+      (set! (-> g cap) (? (== (-> g cap) 0) 4 (* 2 (-> g cap))))
+      (set! (-> g toks) (realloc (-> g toks) (* 8 (-> g cap)))))
+    (set! k (-> g n))
+    (set! (aget (-> g toks) k) t)
+    (set! (-> g n) (+ k 1))
+    (pthread_mutex_unlock async_lock)
+    (return k)))
+(c/defn ^:static async_start ^{:tag (* void)} [^{:tag (* void)} a]
+  (let [^{:tag (* (struct mlirflat_task))} t a]
+    (when (-> t held) (set! async_held t))
+    ((-> t f) (-> t env))
+    (pthread_mutex_lock async_lock)
+    (async_release)
+    (set! async_live (- async_live 1))
+    (pthread_cond_broadcast async_cond)
+    (pthread_mutex_unlock async_lock)
+    (return nil)))
+;; F(ENV) on a thread of its own (an async.execute's body, an async.func's call); counted until it ends. HOLD 1 (an
+;; async.call): the caller waits until the coroutine first waits or ends, as MLIR's coroutine runs in its caller up to its
+;; first suspension (-async-func-to-async-runtime: the call is the coroutine's start)
+(c/defn mlirflat_async_spawn ^void [^{:tag (* (fn [(* void)] void))} f ^{:tag (* void)} env ^long hold]
+  (let [^{:tag (* (struct mlirflat_task))} t (malloc 24) (c/var ^unsigned-long th)]
+    (set! (-> t f) f) (set! (-> t env) env) (set! (-> t held) hold)
+    (pthread_mutex_lock async_lock)
+    (set! async_live (+ async_live 1))
+    (pthread_mutex_unlock async_lock)
+    (when (!= (pthread_create (addr th) nil async_start t) 0) (fputs "mlirflat: no thread for an async task\n" stderr) (abort))
+    (pthread_detach th)
+    (pthread_mutex_lock async_lock)
+    (while (-> t held) (pthread_cond_wait async_cond async_lock))
+    (pthread_mutex_unlock async_lock)))
+;; the end of the run: AsyncRuntime's destructor waits for its threads' work
+(c/defn mlirflat_async_join ^void [void]
+  (pthread_mutex_lock async_lock)
+  (while (> async_live 0) (pthread_cond_wait async_cond async_lock))
+  (pthread_mutex_unlock async_lock))
+;; mlir_async_runtime's own export: the thread's id as std::this_thread::get_id prints it (a number)
+(c/defn mlirAsyncRuntimePrintCurrentThreadId ^void [void]
+  (fprintf stdout "Current thread id: %lu\n" (pthread_self)))

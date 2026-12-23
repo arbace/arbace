@@ -869,10 +869,11 @@ gate_prune_store() {  # gate_prune_store [--dry-run]: GTS27 (a)'s store and exec
     done <<< "$(ls -dt "$exes"/* 2>"$store/.prune.err")"
   done
   # ci's prebuilt runtime (doc/C23-SURVEY.md, "As built: ci's prebuilt runtime", CS272 (a)): the checkout's cache of
-  # fragments, a directory per library and key (NAME-KEY); per library the newest 3 kept, an older one removed when a day old
+  # fragments, a directory per library and key (NAME-KEY, KEY of 64 hex digits, or of 32: C++'s and Rust's direct-KIND
+  # libraries as first built); per library the newest 3 kept, an older one removed when a day old
   local rtc=${CI_RUNTIME:-$root/.tmp/ci-runtime} lib
   if [ -d "$rtc" ]; then
-    for lib in $(ls "$rtc" | sed -n 's/^\(.*\)-[0-9a-f]\{64\}$/\1/p' | sort -u); do
+    for lib in $(ls "$rtc" | sed -nE 's/^(.*)-([0-9a-f]{64}|[0-9a-f]{32})$/\1/p' | sort -u); do
       i=0
       while IFS= read -r f; do
         [ -n "$f" ] || continue

@@ -11,7 +11,9 @@
                                 each script's program: WORK/SLUG.core, SLUG.nodes, SLUG.cmds (the rows the harness runs) and,
                                 with an ISA, SLUG.img and SLUG.img.tsv; WORK/units.tsv: SLUG NAME MODULES REFUSED COMMANDS NATIVE
                                 NOT-NATIVE STEPS MS
-  -main judge WORK SIDE RECORD  WORK/SIDE/SLUG.out judged: WORK/SIDE/rows.edn, each against the record; exit 1 on a difference"
+  -main judge WORK SIDE RECORD [MANAGED]  WORK/SIDE/SLUG.out judged: WORK/SIDE/rows.edn, each against the record; exit 1 on a
+                                difference. MANAGED, the managed side's run of the scripts (CR11-W48): a row refused as a
+                                managed unit's takes its verdict from it"
   (:require [arbace.kernel :as k]
             [arbace.kernel.wasm :as kw]
             [arbace.kernel.wasmflat :as wf]
@@ -88,12 +90,28 @@
         opts {:throws (boolean (some (fn [[_ kind & fs]] (when-let [f (file kind fs)] (some #(and (seq? %) (= 'wasm/tag (first %))) (items-of (str mods "/" f))))) lines))}
         st (atom {:insts {} :reg {"spectest" {:exports wf/spectest}} :last nil :frags [] :mods [] :from #{}})
         ;; a name a refused module registered gives its class, for the importer's refusal to say (§22.17)
-        imports (fn [m n] (let [{:keys [exports row refused]} (get (:reg @st) m)] (when row (swap! st update :from conj row)) (if refused {:refused refused} (get exports n))))
+        imports (fn [m n] (let [{:keys [exports row refused]} (get (:reg @st) m)]
+                            (when row (swap! st update :from conj row))
+                            (if refused {:refused refused} (get exports n))))
         needs (fn [row & ks] (if (= wf/*mutant* :run-failed) row (assoc row :needs (vec (sort (remove nil? ks))))))
         ;; :row, the instantiation's own; :from, those it imports from
+        ;; a managed unit (CR11-W48): a module refused for gc, or one that imports from such a module; its rows the managed side's,
+        ;; which runs the whole script. One that imports from a module the flat program instantiated shares that module's state,
+        ;; which the flat program's copy no longer holds: from then on that module's rows, and those of a module linking with it
+        ;; after, are refused by name, gc-link (§20's boundary not built, CR11-W50)
+        flat-from (fn [f] (vec (for [it (items-of (str mods "/" f)) :when (and (seq? it) (= (quote wasm/import) (first it)))
+                                     :let [{:keys [row refused]} (get (:reg @st) (nth it 1))] :when (and row (not refused))]
+                                 [row (str (pr-str (nth it 1)) " " (pr-str (nth it 2)))])))
+        managed? (fn [r] (or (= :gc (:refused r))
+                             (and (not= wf/*mutant* :gc-link-gc-only) (= :import (:refused r)) (str/includes? (str (:why r)) "whose module is refused (gc)"))))
         lower! (fn [k f] (let [_ (swap! st assoc :from #{})
                                r (lower (str mods "/" f) (str nm "#" k) (str "w" k "$") imports called opts)
-                               r (assoc r :row (str short "#" k) :from (:from @st))]
+                               links (when (and (managed? r) (not= wf/*mutant* :no-gc-link)) (flat-from f))
+                               r (cond-> (assoc r :row (str short "#" k) :from (:from @st))
+                                   (and (not (:refused r)) (some #(get (:shared @st) %) (:from @st)))
+                                   (assoc :refused :gc-link :why "it links with a module whose state a managed unit shares (CR11-W50)"))]
+                           (doseq [[row what] links]
+                             (swap! st update :shared (fnil assoc {}) row (str "its state is shared with " (str short "#" k) ", a managed unit that imports " what " (CR11-W50)")))
                            (swap! st update :mods conj [(str short "#" k) r])
                            (when (:fragment r) (swap! st update :frags conj (:fragment r)))
                            r))
@@ -106,6 +124,8 @@
         action (fn [[kind i nh args expect]]
                  (let [m (inst i) n (unhex nh) as (vec (mapcat arg (remove str/blank? (str/split args #" "))))]
                    (or (no-mod m)
+                       (when-let [why (get (:shared @st) (:row m))]
+                         {:refused :gc-link :why why})
                        (if-let [[s [ps rs]] (get (:thunks m) n)]
                          (if (some nil? as) {:refused :argument :why args} (cond-> (needs {:thunk s :args as :types rs} (:row m))
                                                                                           (and expect (re-find #"canonical|arithmetic" expect) (contains? @(:signs m) n)) (assoc :sign true)))
@@ -186,6 +206,7 @@
     (let [st (when isa
                (let [[img st] (binding [n/*isa* (n/isa-table isa)] (n/emit-unit (k/read-unit text)))]
                  (spit (str f ".img") img)
+                 (n/write-key! (str f ".img") img st)
                  (spit (str f ".img.tsv") (apply str (for [[fid fname v why] (:rows st)] (str fid "\t" fname "\t" v "\t" (esc why) "\n"))))
                  st))]
       [slug nm (count mods) (count (filter #(or (:refused (second %)) (:invalid (second %))) mods)) (count run)
@@ -268,10 +289,26 @@
                    :let [[id res] (read-string (subs l i))]]
                [id res]))))
 
-(defn- judge! [work side record]
+(defn- managed-rows
+  "The managed side's rows (CR11-W48): its run's lines, [ID RESULT WHY] by ID; {} without one."
+  [path]
+  (if (and path (.exists (java.io.File. ^String path)))
+    (into {} (for [^String l (str/split-lines (slurp path)) :when (str/starts-with? l "[\"") :let [r (read-string l)]] [(first r) r]))
+    {}))
+
+(defn- gc-row?
+  "A row the flat program refused as a managed unit's (CR11-W48): its module's gc, or an import of a module refused for gc."
+  [[_ res ^String why]]
+  (and (= res :refused) (or (str/starts-with? why "gc:") (str/includes? why "whose module is refused (gc)"))))
+
+(defn- judge! [work side record & [managed]]
   (let [us (tsv (str work "/units.tsv"))
         short (fn [^String nm] (subs nm (inc (.indexOf nm "/"))))
         rec (if (= record "-") {} (record-rows record (set (map (comp short second) us))))
+        mr (managed-rows managed) msg-id (fn [^String id] (str "msg/" (subs id (inc (.indexOf id "/")))))
+        ;; a row the flat program refused as a managed unit's, the managed side's verdict, its message's row beside it
+        managed! (fn [rows] (vec (mapcat (fn [r] (if-let [m (and (gc-row? r) (mr (first r)))] (cond-> [m] (mr (msg-id (first r))) (conj (mr (msg-id (first r))))) [r])) rows)))
+        nman (volatile! 0)
         bad (volatile! 0) total (volatile! {})]
     (with-open [w (java.io.FileWriter. (str work "/" side "/rows.edn"))]
       (doseq [[slug nm] us
@@ -279,22 +316,27 @@
                     lines (if (.exists f) (remove str/blank? (str/split-lines (slurp f))) [])
                     ;; a control's script (no record) is lowered whole: a row refused is a row failed
                     rows (cond->> (judge-rows (read-string (slurp (str work "/" slug ".cmds"))) lines)
+                           (seq mr) managed!
                            (= record "-") (mapv (fn [[id res why :as x]] (if (= res :refused) [id :fail why] x))))
                     ;; a script of ours wai's record lacks (test/...): its own expected values alone judge it, and it says so
                     own? (not-any? (comp rec first) rows)
                     v (fn [[id res why]] (cond (and (= res :refused) (str/starts-with? why "threw:")) :different (#{:refused :unjudged} res) res own? (if (= res :pass) :equal :different)
                                            (= res (rec id)) :equal :else :different))
                     c (frequencies (map v rows))
+                    man (count (filter #(identical? % (mr (first %))) rows))
                     dif (filter #(= :different (v %)) rows)]]
         (doseq [r rows] (.write w (str (pr-str r) "\n")))
         (vswap! total #(merge-with + % c))
         (vswap! bad + (count dif))
+        (vswap! nman + man)
         (println (str "   " (if (seq dif) "FAIL" "ok  ") " " (short nm) (if own? " (not in the record: by its own values)" "") ": " (:equal c 0) " equal, " (:different c 0) " different, " (:refused c 0) " refused"
                       (when (:unjudged c) (str ", " (:unjudged c) " unjudged"))
+                      (when (pos? man) (str "; " man " of them the managed side's"))
                       (when (:refused c) (str " (" (str/join ", " (for [[k n] (sort (frequencies (for [[_ res why] rows :when (= res :refused)] (first (str/split why #":")))))] (str n " " k))) ")"))))
         (doseq [[id res why] (take 5 dif)] (println (str "        " id " " (name res) " " why " (the record: " (some-> (rec id) name) ")")))))
     (println (str "core.wasm flat " side ": " (count us) " scripts, " (:equal @total 0) " verdicts equal to the record, " (:different @total 0) " different, "
-                  (:refused @total 0) " refused, " (:unjudged @total 0) " unjudged (a result no assertion expects)"))
+                  (:refused @total 0) " refused, " (:unjudged @total 0) " unjudged (a result no assertion expects)"
+                  (when (pos? (long @nman)) (str "; " @nman " verdicts the managed side's (CR11-W48)"))))
     (zero? (long @bad))))
 
 (defn -main [& args]
@@ -325,6 +367,6 @@
                 (println (str "   unit " slug ": " ms " modules, " ref " not lowered, " cs " commands" (when (not= a "-") (str "; " a " functions native, " r " not, " s " operations always steps")) "; " t " ms")))
               (flush)
               (System/exit 0))
-    "judge" (let [[_ work side record] args ok (judge! work side record)] (flush) (System/exit (if ok 0 1)))
-    (do (println "usage: arbace.kernel.wasmflat.run census PLANS OUT | units ROOT WORK PLANS ISA|- [MUTANT] | judge WORK SIDE RECORD|-")
+    "judge" (let [[_ work side record managed] args ok (judge! work side record managed)] (flush) (System/exit (if ok 0 1)))
+    (do (println "usage: arbace.kernel.wasmflat.run census PLANS OUT | units ROOT WORK PLANS ISA|- [MUTANT] | judge WORK SIDE RECORD|- [MANAGED-ROWS]")
         (System/exit 2))))
