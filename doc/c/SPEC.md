@@ -2854,7 +2854,16 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     effects ci already has (no builtins, inlining off), given its macros by gcc's own `-dM -E` difference
     (test/c/gcc-macros.edn): `-ffreestanding`, `-fpic` and its kin, `-pthread`, `-fexceptions`, `-fstack-protector*`,
     `-fcf-protection`, `-march=` and `-mtune=`, and the x86 ISA options (a builtin ci lacks is refused by name when called).
-    While that file records no answer for a spelling, the spelling is refused; one recorded without a change is taken;
+    While that file records no answer for a spelling, the spelling is refused; one recorded without a change is taken; one gcc
+    refuses (`-mtune=i686` on x86-64) is refused with gcc's words; one that changes `__BIGGEST_ALIGNMENT__` (`-mavx`'s 32,
+    `-mavx512f`'s 64) is refused as a layout, since a bare `aligned` is ci's 16. The file is main's run of
+    bin/lib/repr-c/gcc-macros with the pinned gcc and g++ 15.2.0 (Alpine 15.2.0-r9, the oracle tier's, never at check time);
+    Alpine's own `_FORTIFY_SOURCE` 2 from `-O1` up is left out (host's `alpine-macros`; GCC's gcc defines none, as main
+    ruled, not ruled by the user), and its baseline holds Alpine's default `-fPIE`'s `__PIE__`;
+  - *modelled for the builder*: `-fgnu89-inline` and `-fno-gnu89-inline` (as main ruled, not ruled by the user): their macros
+    (`__GNUC_GNU_INLINE__` or `__GNUC_STDC_INLINE__`) and the unit's `:gnu89-inline`, which arbace.c.build's `inline-only`
+    takes over the standard's default (an `extern inline` definition emits no body); `-fcommon` and `-fno-common`, the unit's
+    `:common` (crops-silent-2-1223);
   - *taken*: changes nothing a UB-free program computes or the dg judge compares, so left out of `:args` and the reference's
     arguments: gcc's Warning class (the dg judge compares error lines only), Optimization class (ci gives `-O0`'s answers),
     Param class, dumps, reports and debug information, the defaults of x86-64 Linux restated (`-m64`, `-mlong-double-80`,
@@ -2866,7 +2875,7 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     quiet: op-fcv-1223's rules); instrumentation (`-finstrument-functions*`, `-fsanitize=`, `-pg`, coverage); which diagnostics
     are errors (`-Werror*`, `-Wno-error=`, the `-Wno-` of gcc 15's permerrors but implicit int's); a language, dialect, search or
     character set the read does not read (`-traditional-cpp`, of which only the C23 directives' absence was modelled;
-    `-fgnu89-inline`, `-include`, `-imacros`, `-nostdinc`, `-undef`, `-x`, an input character set other than UTF-8); options handed
+    `-include`, `-imacros`, `-nostdinc`, `-undef`, `-x`, an input character set other than UTF-8); options handed
     to another tool (`-Wl,`, `-Xlinker`, ...); the build host's processor (`-march=native`); a standard gcc's C has not
     (`-std=c++20`); a Separate option without its argument; an option no row names, or not gcc's.
   The last spelling of one variable wins (D3: `-O2 -O0` is `-O0`, `-mfpmath=387 -mfpmath=sse` is SSE's, `-fwrapv -fno-wrapv`
@@ -2877,9 +2886,10 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   are not gcc's, and an option of C's alone taken, as gcc warns and ignores it (and the other way round). C++'s run lists
   (bin/lib/cppi/lists.bash's `cppi_opts`) still keep only their named options and drop the rest on both sides: not yet judged
   by the table.
-- **Two false passes until c-options-1223's records**: torture-execute/eeprof-1.c (`-finstrument-functions`: the option was
-  dropped on both sides, gcc's code and ci's both abort, status 134, where the test means exit 0 with its option) and
-  torture-execute/pr39501.c (`-ffast-math`, dropped on both sides). Both become refusals with the allow-list's record rows.
+- **Two former false passes, now refusals** (c-options-1223's record rows): torture-execute/eeprof-1.c (`-finstrument-functions`:
+  the option was dropped on both sides, gcc's code and ci's both abort, status 134, where the test means exit 0 with its option;
+  the reference, given the option now, ends 0, and the file stays refused by name, as main ruled, not ruled by the user) and
+  torture-execute/pr39501.c (`-ffast-math`, dropped on both sides).
 - **`-funsigned-bitfields` is modelled** (F1, crops-silent-2-1223, modelled rather than refused as built as recommended, not ruled by
   the user; `-fno-signed-bitfields` its other spelling, the last of it and
   `-fsigned-bitfields`/`-fno-unsigned-bitfields` winning): a bit-field of an integer type is unsigned unless its declaration
