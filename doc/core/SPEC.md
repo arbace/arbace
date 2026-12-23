@@ -31787,7 +31787,11 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
 - **Which programs**: one whose text may call `clone`, by the number its block knows or by a number not known (the hook's `:clones`, as `:takes` is
   mprotect's), and on amd64 `fork` and `vfork` besides. In every other program nothing changes: its unit is what it was, byte for byte (of the 104
   units of the three judges' files, 98; the others are rv64i's two of threads and the four that call by a number memory holds, `noexecnum` on each
-  instruction set and riscv64's `protectnum`, which end as before).
+  instruction set and riscv64's `protectnum`, which end as before). Since the merge with main at 15f79b96de also mach-real's `noreturn` (arm64)
+  and `noreturn-pad` (arm64, amd64), whose `leave` calls exit by a number its block does not know (a `cbz` between the `mov` and the `svc`):
+  each is lowered as a program of threads (arm64's `noreturn` 1,327 lines of unit, 2,034 so) and ends as before. A real program whose library
+  calls by a number it does not know (`syscall()`) is so too: the price of not missing a clone; the other way, a number not known taken for
+  no clone and a clone there trapped by name, as `:signals` does, is open.
 - **The state is each thread's**: the static of kind 2 (ci's thread-local, a `(g 0)` the running thread's), with two words more, `:after` and `:budget`.
 - **`clone` of a thread** (`CLONE_VM` and `CLONE_THREAD`, no `CLONE_VFORK`; the flags musl's `pthread_create` passes): the calling thread stores the cells
   that the instruction after the call reads, its return address and that place (`:after`). The judge maps a block of 1 MiB and copies the state into its
