@@ -6878,6 +6878,15 @@ Fixtures: c2r-tls-refusals.c (every way, `c2r-expect:` pins; cgo's run equal), c
 gcc and ci `1112 1112 13`; both samples). Controls: c2r's `tls-plain` (the refusal removed: every function printed plain, by the
 pins; its run is ci's, one thread telling no difference), cgo's `tls-block` (the run of c-tls-block.c differs).
 
+**2. A thread on c2r's route (C2R-T-B2).** A Rust program calling `pthread_create` ended 139 where ci answers ("cirun: fault:
+undefined function", the name cx$pthread_create). The layer was neither the printed Rust, rust-front nor c2r_rt: the lowering of the Rust's
+LLVM forms renames `pthread_create` to its layer's `cx$pthread_create` (arbace.cpp.lower's runtime-renames, a C++ thread's
+uncaught exception), and the stand-in layer c2r's judge writes (bin/lib/core/c2r's c2r_judge, `driver.c`, after
+arbace/rust/rt/native.c.ae) defined the exit-time handlers' renames and not that one. It defines it now, musl's `pthread_create`
+called as native.c.ae's does. Fixture c2r-threads.c (two threads adding under a mutex, each telling it runs on a thread of its
+own, both joined before the line is printed: `25150 200 400 1 1`), both samples; control `driver-thread` (the routine run on the
+calling thread: the run differs). Two threads through one structure in c2r are held for the user, not widened here.
+
 ## 16. CR6: the binary encoding and keys per unit
 
 CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20 (b)**, Arbace's own binary encoding after
