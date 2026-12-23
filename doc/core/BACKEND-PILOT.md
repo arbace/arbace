@@ -4464,7 +4464,7 @@ small program.
 | C++'s runtime and the part of musl it can ask for, whole | 15,143 | about 1.2 GB by the reached parts' rate |
 | Rust's, whole | 36,904 | about 3 GB |
 | a small C++ program (classes, uncaught, coroutine) | 540 to 570 | 45 MB |
-@BIG@
+| a Rust program (eval/panics) | 4,235 | 268 MB |
 
 So the reached part. What makes it emitted **once** is the store of functions (§28.4, CR12-P76), which gave little there because a function's
 code holds its own, its callees' and its statics' indices, and they moved with the program. A runtime's are now **fixed**
@@ -4498,7 +4498,23 @@ output). An uncaught exception's or panic's way out is held by its error output 
 
 | program | what it has | status | steps left to the evaluator |
 |---|---|---|---|
-@TABLE@
+| fixture llvm-rt-eh | a runtime_error thrown over frames, a destructor run while unwinding | 0 | 242 |
+| fixture llvm-rt-dyn | a VLA's stack restored in frames that unwind | 0 | 169 |
+| fixture llvm-rt-absent | a function not emitted, called (34.5) | 134 | 15 |
+| samples/classes | new and delete, a hierarchy; returns before its throw | 1 | 133 |
+| samples/p1-first | std::vector, a thrown int caught in its frame | 7 | 156 |
+| samples/coroutine | a coroutine's frame | 3 | 104 |
+| runtime/uncaught, ctor-throw | an exception no one catches, its message; one thrown by a constructor | 134 | 170, 187 |
+| runtime/deferred | a va_list read and passed on, long double in structs, float atomics | 0 | 115 |
+| runtime/atomics | a static's guard entered by four threads, shared_ptr's counts, fences | 0 | 8.1 million |
+| runtime/threads | four std::threads that throw and catch at once | 0 | 12.9 million |
+| runtime/thread-throw | an exception out of a std::thread | 134 | 950 |
+| gxx-dg-run tls/thread_local12e | a thread_local object | 0 | 7 |
+| gxx-dg-run eh/ctor-fntry1, eh/uncaught4, inherit/virtual15, init/array66, ubsan/vptr-1 | a rethrow, uncaught_exception, virtual bases, a throwing array new, RTTI | 0 | 91 to 391 |
+| Rust eval/panics | panics caught with their payloads, a hook, exit(3) | 3 | 823 |
+| Rust eval/unwind | drops while unwinding, a panic out of main | 101 | 1,009 |
+| Rust synthetic/strings, fmt | String, Vec, format! | 0 | 1,665, 1,052 |
+@MORE@
 
 A small program's load costs the native side about 1 s more than the evaluator's (45 MB of image checked and mapped); atomics and threads
 take 0.6 and 0.8 of the evaluator's time, most of theirs being atomic operations, steps still (12.9 million in threads; §31's templates,
