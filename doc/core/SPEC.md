@@ -29703,6 +29703,20 @@ its total size, SIGBUS, `(atomic u128 b)`), and the pairs' reservation rules of 
 witnessed by neither the judge nor the asm crop's flat programs (B13, B15); it is what would tell (a) from (b), and it is what (d) has
 no part in.
 
+**casp's rows** (CASPW, CASPAW, CASPLW, CASPALW; CASPX, CASPAX, CASPLX, CASPALX). The decoder gives Rs and Rt as numbers (the
+classes `XSeqPairsClass` and `WSeqPairsClass` list no registers), so the table's `xpair`, `wpair`, `set-xpair` and `set-wpair` name the
+pair by a `case` of the even number: Rs at the lower address and the lower half, Rs+1 the upper, X30's pair with XZR as its upper
+half. An odd number (UNDEFINED) is none of the case's arms, refused. Each compares its pair with memory at the total size, 8 or 16
+bytes (`(atomic u64 b)`, `(atomic u128 b)`), stores Rt:Rt+1 when equal, and puts the old pair into Rs and Rs+1 either way.
+
+- **The judge** draws the pair's even number (not X28's, the slot's; with a directed choice not X30's, whose upper half is XZR) and
+  puts the compared pair into memory a third of the time, and its lower half alone a third, so that a comparison of one half differs.
+- **Found by the rows:** meaning's `cas` compared 128 bits by `norm`, which keeps the lower 64. At 1 4 1, before the fix, 6 states of
+  CASPX, CASPAX, CASPLX and CASPALX differed from the processor and a64i alike: the pair in memory equal, `run` did not store. Compared at
+  the type's width, 0 of 80 states differ (CASP's eight records, CASX, CASALW and CASB).
+- **Controls**: `casp-halves` (the old pair into Rs and Rs+1 swapped; CASPX and CASPALW: 141 of 144 states differ) and `casp-low` (the
+  pair compared by its lower half alone; CASPALX and CASPW: 43 of 144, in memory).
+
 Built as recommended, not ruled: (d) over (c), the coordinator's choice of 2026-12-23.
 
 | | decision | instead of | why |
