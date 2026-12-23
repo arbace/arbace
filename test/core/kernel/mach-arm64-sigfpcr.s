@@ -1,5 +1,5 @@
 # crs23-signals-1223 (doc/core/SPEC.md §44.10), from its reading: a handler (SA_SIGINFO) that sets FPCR's RMode to toward zero (bits 22-23) in its fpsimd_context (the
-# ucontext's 476): Linux gives the program that FPCR after rt_sigreturn. No cell holds FPCR, so the flat run traps by its name (mach$deliver).
+# ucontext's 476): Linux gives the program that FPCR after rt_sigreturn. Since crs23-fpcr-1223 FPCR's mode is a cell, read back from the frame (until then a trap by name).
 # On this processor: exit 0, or the step
 # exit: 0
 	.text
