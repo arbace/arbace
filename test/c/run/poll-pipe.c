@@ -2,10 +2,11 @@
    answers 0 and takes at least its time (poll(NULL, 0, ms) too), POLLIN once a byte is there, POLLHUP when the writer is gone
    (POLLIN with it while bytes remain), POLLERR on a write end with no reader, no POLLOUT on a full pipe until a page is read,
    ppoll's NULL timeout and its timespec's EINVAL, ppoll's and pselect's mask installed for the wait (a pending signal it
-   unblocks: its handler run, -1 EINTR, the mask given back), select's sets, and a thread's wait with no timeout while the main
-   thread runs and writes, and main's while a thread sleeps 300 ms before it writes (its processor time small: the wait no
-   spin). crt answered every descriptor ready at once and never read the timeout (the review of b0cac56b92: with O_NONBLOCK
-   kept, a loop of poll and read turned until its bytes came). Checks itself (gcc's run on x86-64 to confirm). */
+   unblocks: its handler run, -1 EINTR, the mask given back), select's sets (an O_PATH descriptor ready, as Linux's
+   DEFAULT_POLLMASK), and a thread's wait with no timeout while the main thread runs and writes, and main's while a thread
+   sleeps 300 ms before it writes (its processor time small: the wait no spin). crt answered every descriptor ready at once and
+   never read the timeout (the review of b0cac56b92: with O_NONBLOCK kept, a loop of poll and read turned until its bytes came).
+   Checks itself (gcc's run on x86-64 to confirm). */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <errno.h>
@@ -171,6 +172,12 @@ int main(void) {
   read(q[0], b, 1);
   tv.tv_usec = 0;
   want("select: the writer gone, readable", select(q[0] + 1, &rd, NULL, NULL, &tv), 1);
+  int op = open(".", O_PATH);
+  FD_ZERO(&rd);
+  FD_SET(op, &rd);
+  want("select on an O_PATH descriptor: ready", select(op + 1, &rd, NULL, NULL, &tv), 1);
+  want("its bit set", FD_ISSET(op, &rd) != 0, 1);
+  close(op);
 
   pipe(t);
   pipe(s);
