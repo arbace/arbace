@@ -87,7 +87,7 @@
   [kd]
   (vec (distinct (concat (literals :ty (body kd)) ["i32" "u32" "i64" "u64" "p"] (when-not ('#{ld st bld bst} kd) ["s5" "u63"])))))
 (defn- ops-of [kd] (literals :op (body kd)))
-(def wide-types ["s128" "u128" "s100" "u65" "s40" "s192" "u256" "s200" "u1024"])
+(def wide-types ["s128" "u128" "s100" "u65" "s40" "s192" "u256" "s200" "u1024" "u24"])
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a case: {:kd KIND :title :body [STATEMENT] :frame BYTES :points [{:i [..] :f [..] :mem BYTES-OR-NIL}] :mem BOOLEAN}; an integer operand of a point is a
@@ -125,12 +125,14 @@
   (let [p (fn [x y] (cond-> (pt [x y]) (and bad (bad x y)) traps)) limit (if all 1000 4)
         a '(il 0) b '(il 1)]
     (concat
-     [(a-case kd title [(keep! :i (node a b))] (few-traps 3 (for [[j x] (map-indexed vector xs) y (if all ys (pick (+ (long i) (long j)) 4 ys))] (p x y))))
+     [(a-case kd title [(keep! :i (node a b))] (few-traps 3 (distinct (concat (for [[j x] (map-indexed vector xs) y (if all ys (pick (+ (long i) (long j)) 4 ys))] (p x y))
+                                                                                          ;; equal ones, and neighbours: where an order's condition shows
+                                                                                          (mapcat (fn [x] [(p x x) (p x (unchecked-inc (long x))) (p (unchecked-inc (long x)) x)]) (if all xs (pick i 5 xs)))))))
       (a-case kd (str title " twice") [(keep! :i (node a a))] (few-traps 1 (for [x xs] (p x x))))]
      (for [c (pick i limit cs)]
-       (a-case kd (str title " by " c) [(keep! :i (node a (list 'i c)))] (few-traps 1 (for [x xs] (p x c)))))
+       (a-case kd (str title " by " c) [(keep! :i (node a (list 'i c)))] (few-traps 1 (for [x (distinct (concat xs [c (unchecked-inc (long c)) (unchecked-dec (long c))]))] (p x c)))))
      (for [c (pick (* 3 (long i)) (if all 1000 1) cs)]
-       (a-case kd (str title " of " c) [(keep! :i (node (list 'i c) b))] (few-traps 1 (for [y ys] (p c y)))))
+       (a-case kd (str title " of " c) [(keep! :i (node (list 'i c) b))] (few-traps 1 (for [y (distinct (concat ys (when (= xs ys) [c (unchecked-inc (long c)) (unchecked-dec (long c))])))] (p c y)))))
      (let [x (first (pick i 1 xs)) y (first (pick i 1 (remove #(and bad (bad x %)) ys)))]
        [(a-case kd (str title " of " x " by " y) [(keep! :i (node (list 'i x) (list 'i y)))] [(pt [0 0])])]))))
 
@@ -142,10 +144,12 @@
 (def ^:private offsets "Offsets in the buffer: aligned, not aligned." [0 8 13 255])
 (def ^:private nowhere "An address in no window." 16)
 
+(declare wides wide-places)
 (defn- addresses "An access's address nodes, with the points' operands: [WHAT NODE [OPERAND ...]]." []
   [["" '(il 0) (map at offsets)]
    [" past" '(adds (il 0) (i 8) 1) (map at [0 5])]
    [" indexed" '(adds (il 0) (il 2) 8) [(at 0)]]
+   [" read-only" '(il 0) (let [[_ b o] (last @wides)] (concat (map #(vector :wide (+ (long o) (count b) (- (long %)))) [16 8]) (map first [(@wide-places "u24")])))]
    [" static" (list 'adds (list 'g buffer-static) '(i 24) 1) [0]]])
 
 (defn- fields "The bit-fields [OFFSET WIDTH] of a unit of W bits judged: at either end, whole, inside, and one past the unit (a step)." [^long w]
@@ -161,8 +165,8 @@
                (recur (rest ts) (+ off (* z (count vs))) (into out (map-indexed (fn [i b] [t b (+ off (* z (long i)))]) vs))))
              out))))
 (def ^:private wide-places (delay (update-vals (group-by first @wides) (fn [xs] (mapv (fn [[_ _ o]] [:wide o]) xs)))))
-(defn- wide-pairs "Pairs of T's operands: every one with some of the others." [all i t]
-  (let [ps (@wide-places t)] (for [[j a] (map-indexed vector ps) b (pick (+ (long i) (long j)) (if all 100 4) ps)] [a b])))
+(defn- wide-pairs "Pairs of T's operands: every one with itself and some of the others." [all i t]
+  (let [ps (@wide-places t)] (distinct (concat (map #(vector % %) ps) (for [[j a] (map-indexed vector ps) b (pick (+ (long i) (long j)) (if all 100 4) ps)] [a b])))))
 (defn- kept-wide "The statement that leaves the wide value NODE of T in the buffer at the third operand." [t node] (list 'x (list 'ew (list 'wst t '(il 2) node))))
 
 (defn- wide-cases [all i kd]
@@ -222,18 +226,22 @@
       "cv" (mapcat (fn [t] (one-int kd t #(list 'cv t %) (int-edges t))) tys)
       ("neg" "bnot") (mapcat (fn [t] (one-int kd t #(list kd t %) (int-edges t))) tys)
       "lnot" (one-int kd "" #(list 'lnot %) (int-edges "i64"))
-      "bin" (mapcat (fn [[j [o t]]]
+      "bin" (concat
+             ;; an operand of its own register, which a product by a constant may take; products by two's small powers
+             (for [t ["i32" "u64"] k [3 4 -7]] (a-case kd (str "mul " t " of a sum by " k) [(keep! :i (list 'bin "mul" t (list 'bin "add" t '(il 0) '(il 1)) (list 'i k)))] (for [x (int-edges t)] (pt [x 5]))))
+             (for [t ["i64" "u64"] k [2 4]] (a-case kd (str "mul " t " by " k ", held") [(eff (list 'is 5 '(bin "add" "i64" (il 0) (i 1)))) (keep! :i (list 'bin "sub" "i64" (list 'bin "mul" t '(il 5) (list 'i k)) '(il 5)))] (for [x (int-edges t)] (pt [x]))))
+             (mapcat (fn [[j [o t]]]
                       (let [shift (#{"shl" "shr"} o) div (#{"div" "rem"} o) xs (int-edges t) w (width-of t)]
                         (two-int j kd (str o " " t) (fn [a b] (list 'bin o t a b)) xs (if shift (counts t) xs)
                                  {:all all :cs (if shift [0 1 (dec w) w 63 31] (distinct (concat constants (ends t)))) :bad (when div (fn [x y] (traps? t x y)))})))
-                    (idx (for [t tys o (ops-of kd)] [o t])))
+                    (idx (for [t tys o (ops-of kd)] [o t]))))
       "cmp" (mapcat (fn [[j [o t]]] (two-int j kd (str o " " t) (fn [a b] (list 'cmp o t a b)) (int-edges t) (int-edges t) {:all all :cs constants}))
                     (idx (for [t ["i32" "u32" "i64" "u64" "p"] o (ops-of kd)] [o t])))
       "adds" (mapcat (fn [[j s]] (two-int j kd (str "scale " s) (fn [a b] (list 'adds a b s)) (int-edges "i64") (int-edges "i64") {:all all :cs constants}))
                      (idx [0 1 2 4 8 -1 -8 12 24 4096 2147483648]))
       "pdiff" (mapcat (fn [[j s]] (two-int j kd (str "size " s) (fn [a b] (list 'pdiff a b s)) (int-edges "i64") (int-edges "i64") {:all all :cs constants}))
                       (idx [0 1 4 8 12 24 -1 -8 2147483648]))
-      "f2i" (for [t tys] (a-case kd t [(keep! :i (list 'f2i t '(fl 0)))] (for [x float-edges] (pt [] [x]))))
+      "f2i" (for [t (conj tys "b")] (a-case kd t [(keep! :i (list 'f2i t '(fl 0)))] (for [x float-edges] (pt [] [x]))))
       "i2f" (mapcat (fn [[t f]] [(a-case kd (str t " f32 " f) [(keep! :f (list 'i2f t f '(il 0)))] (for [x (into (int-edges t) [16777217 -16777217 9007199254740993 0x7fffffffffffff00])] (pt [x])))
                                  (a-case kd (str t " f32 " f " of a constant") [(keep! :f (list 'i2f t f '(i 16777219)))] [(pt [])])])
                     (for [t tys f [0 1]] [t f]))
@@ -245,10 +253,10 @@
       (mapcat (fn [[j [o f]]]
                 (let [cls (if (= 'fbin kd) :f :i) node (fn [a b] (if (= 'fbin kd) (list 'fbin o f a b) (list 'fcmp o a b)))
                       title (str o (when f (str " f32 " f))) xs (pick j (if all 100 12) float-edges)]
-                  [(a-case kd title [(keep! cls (node '(fl 0) '(fl 1)))] (concat (for [x xs y (pick (inc (long j)) (if all 100 6) float-edges)] (pt [] [x y])) (for [x float-edges] (pt [] [x x]))))
+                  [(a-case kd title [(keep! cls (node '(fl 0) '(fl 1)))] (concat (for [x xs y (pick (inc (long j)) (if all 100 6) float-edges)] (pt [] [x y])) (for [x float-edges] (pt [] [x x])) [(pt [] [0 Long/MIN_VALUE]) (pt [] [Long/MIN_VALUE 0])]))
                    (a-case kd (str title " twice") [(keep! cls (node '(fl 0) '(fl 0)))] (for [x xs] (pt [] [x])))
-                   (a-case kd (str title " by a constant") [(keep! cls (node '(fl 0) (list 'f (float-edges (+ 2 (rem (long j) 3))))))] (for [x xs] (pt [] [x])))
-                   (a-case kd (str title " of a constant") [(keep! cls (node (list 'f (float-edges (rem (long j) 4))) '(fl 1)))] (for [y xs] (pt [] [0 y])))]))
+                   (a-case kd (str title " by a constant") [(keep! cls (node '(fl 0) (list 'f (float-edges (+ 2 (rem (long j) 3))))))] (for [x (distinct (cons (float-edges (+ 2 (rem (long j) 3))) xs))] (pt [] [x])))
+                   (a-case kd (str title " of a constant") [(keep! cls (node (list 'f (float-edges (rem (long j) 4))) '(fl 1)))] (for [y (distinct (cons (float-edges (rem (long j) 4)) xs))] (pt [] [0 y])))]))
               (idx (if (= 'fbin kd) (for [o ["add" "sub" "mul" "div"] f [0 1]] [o f]) (for [o (ops-of kd)] [o nil]))))
       ("ld" "fld")
       (mapcat (fn [[j t]]
@@ -260,7 +268,7 @@
       (mapcat (fn [[j t]]
                 (let [int? (= 'st kd) xs (if int? (int-edges t) float-edges)
                       go (fn [what v ps mk]
-                           (for [[wh a as] ps] (a-case kd (str t wh what) [(keep! (if int? :i :f) (list kd t a v))] (concat (mk as) (when (= "" wh) [(traps (stored int? nowhere (first xs)))])) :mem true)))]
+                           (for [[wh a as] ps :when (not= " read-only" wh)] (a-case kd (str t wh what) [(keep! (if int? :i :f) (list kd t a v))] (concat (mk as) (when (= "" wh) [(traps (stored int? nowhere (first xs)))])) :mem true)))]
                   (concat (go "" (if int? '(il 1) '(fl 0)) (if (or all (zero? (rem (long j) 3))) (addresses) (take 2 (addresses)))
                               (fn [as] (for [[k a] (map-indexed vector as) x (if (zero? (long k)) xs (take 2 (drop k xs)))] (stored int? a x))))
                           (go " a constant" (if int? (list 'i (nth constants (rem (long j) 12))) (list 'f (float-edges 4))) (take 1 (addresses)) (fn [as] [(stored int? (first as) 0)])))))
@@ -308,9 +316,11 @@
         [(keep! :f (list 'fbin "sub" 0 '(fneg (fl 2)) node))]))]
    ["tested" (fn [cls node] (when (= :i cls) [(list 'when node (list 'do [(keep! :i '(i 1))]) (list 'do [(keep! :i '(i 2))]))]))]
    ["in a loop"
+    ;; (a node that sets the loop's own slot would not let it end)
     (fn [cls node]
+      (when-not (some #{'is} (flatten node))
       [(list 'loop '(cmp "lt" "i64" (il 5) (i 3)) '(ei (is 5 (adds (il 5) (i 1) 1)))
-             (list 'do [(if (= :i cls) (keep! :i (list 'bin "add" "i64" '(bin "mul" "i64" (il 3) (i 31)) node)) (keep! :f (list 'fbin "add" 0 '(fl 3) node)))]) 0)])]
+             (list 'do [(if (= :i cls) (keep! :i (list 'bin "add" "i64" '(bin "mul" "i64" (il 3) (i 31)) node)) (keep! :f (list 'fbin "add" 0 '(fl 3) node)))]) 0)]))]
    ["the right side of and" (fn [cls node] (when (= :i cls) [(keep! :i (list 'and '(il 2) node))]))]
    ["the left side of or" (fn [cls node] (when (= :i cls) [(keep! :i (list 'or node '(lnot (il 2))))]))]])
 
