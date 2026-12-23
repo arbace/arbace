@@ -36205,8 +36205,10 @@ are built as recommended, not ruled by the user.
   select, phi, an alloca's store and load and copysign, and on a double's, each asked masks 1, 2 and 3; crt's F32ToF64 and
   F64ToF32 and the flat road's `fst` f32 (fround) keep a NaN signaling. llvm-intrin.ll holds it now (each class and union of a
   float sNaN as a constant argument, by a load and by a select: `f 1 a`), its control `fpclass-quiets` (the float stored through
-  crt's FConv32, the old quieting store); not llvm-misc.ll, whose composed run C's link would refuse (ci implements no
-  `__builtin_issignaling`, the composed path's is.fpclass of masks 1 and 2). Two side findings, cured: LLVM 23 prints a NaN
+  crt's FConv32, the old quieting store), and llvm-misc.ll on all three roads (masks 1, 2 and 3 by a load, an argument and a
+  select), the composed one's is.fpclass of masks 1 and 2 calling `__builtin_issignaling`, which ci builds now (doc/c/SPEC.md;
+  C's link had refused it by name, and composed-side dropped the refusal: it is a bar problem by its class and message now,
+  `llvm-composed-link.ll` requiring a builtin nothing implements named). Two side findings, cured: LLVM 23 prints a NaN
   constant by its payload, `+snan(0x200000)` and `+nan(0x1)` (the fraction less the quiet bit), which fp-bits refused
   (direct/float); it reads them now, a float's as the double ci holds it, and `llvm-fp-spell.ll` holds them with `+qnan`,
   `-qnan`, `+inf` and `-inf` by their bits on all three roads. And the composed path wrote a float NaN constant as a double's

@@ -2386,6 +2386,14 @@ an overflow or an inexact value. ci's natives read a `double`: isunordered raise
 argument was not converted, answered as for 0 (`fpclassify (1.0L / 3)` FP_ZERO). fpclassify evaluates only the class it answers. x87's
 denormal-operand flag (0x02, not in FE_ALL_EXCEPT) is not modelled.
 
+**`__builtin_issignaling`** (llvm-direct-cures-1223; arbace.cpp.lower's is.fpclass of a signaling NaN calls it, and ci had built
+none, C's link refusing it by name; test/c/run/builtin-issignaling.c): by the value's bits as gcc 15.2 expands it
+(gcc/builtins.cc, expand_builtin_issignaling): float, double and _Float16 on the double ci holds (crt's widening keeps a
+signaling NaN signaling), `((b ^ quiet bit) & ~sign) >u (exponent and quiet bit)`; x87's extended an exponent all ones and its
+mantissa xor bit 62 above 0xC000000000000000 (the integer bit set: a pseudo-NaN is not signaling); binary128 by its high and low
+words; a decimal's six bits below the sign. The operand is evaluated once and nothing is raised; a constant folds
+(fold-const-call.cc), so a static initializer takes it. Built as recommended, not ruled by the user.
+
 ### 11.2 Derived by a consumer (the checker, `arbace.c.check`, C4)
 
 gcc's pedwarns, errors under `-pedantic-errors`, are the checker's `:pedantic :errors` mode: the dg judge's reads
