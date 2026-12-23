@@ -415,6 +415,9 @@
         (= y :null) x
         (and (t/prim? x) (t/prim? y)) (if (some #{"D" "F" "J"} [x y]) (some #{x y} ["D" "F" "J"]) "I")
         (or (t/prim? x) (t/prim? y)) OBJ
+        ;; two arrays of references: an array of what both hold (JLS 4.10.3), whose elements can still be taken
+        (and (t/array? x) (t/array? y) (not (t/prim? (t/elem-type x))) (not (t/prim? (t/elem-type y))) (not (ctl? "array-join")))
+        (str "[" (join (t/elem-type x) (t/elem-type y)))
         :else (env/lub x y)))
 
 (defn types
@@ -1072,7 +1075,12 @@
         n (count (take-while #(not= r (:r %)) ops))
         sw (nth ops (inc n) nil)]
     (when (and r (= 'scf.switch (:op sw)) (= [r] (:in sw)))
-      (if string?
+      (cond
+        ;; of the constant null: Java's NullPointerException, the arms kept for Go's analysis
+        (and (null-const? s) (not (ctl? "const-op")))
+        (do (c/emit! (list 'when true (list 'panic (list (c/jsym "NPE")))))
+            (run-switch sw (list 'conv 'int32 -1) (vec (for [ci (range (count (:rg sw)))] (keep-indexed (fn [i [_ cj]] (when (= ci cj) i)) labels)))))
+        string?
         (let [x (:x (val-of s)) k (c/tmp)
               x (if (symbol? x) x (:x (temp! (val-of s))))]
           (c/decl! k 'int32 -1) (c/use-sym! k)
@@ -1081,6 +1089,7 @@
                             (list 'case [(long h)]
                                   (apply list 'cond (mapcat (fn [[l i]] [(list '.Equals_O__Z x (:x (c/expr {:op :const :type STR :val l}))) (list 'set! k i)]) es))))))
           (run-switch sw k (vec (for [ci (range (count (:rg sw)))] (keep-indexed (fn [i [_ cj]] (when (= ci cj) i)) labels)))))
+        :else
         (let [x (val-of s) e (t/desc->internal (:t x))]
           (when-not (m/in-world? e) (refuse :enum-switch e))
           (run-switch sw (if (m/leaf? e) (list '.-F_ordinal (list (c/jsym "NN") (:x x))) (list '.-F_ordinal (list '.Self_Enum (:x x))))
