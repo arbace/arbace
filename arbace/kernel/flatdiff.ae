@@ -1,0 +1,637 @@
+(ns arbace.kernel.flatdiff
+  "Random programs of the flat dialect written as itself (doc/core/SPEC.md §54; flat-diff-1223): each seed one program of the
+  dialect's own operations, in the node spelling that ci's loader reads and the raising takes byte for byte (§10), with no crop
+  before it. Every value a program makes is put into a buffer of words that the program writes on its standard output, so the roads
+  that run it (ci, the evaluator, flatc's Go, the native emitter on either instruction set, with and without its register allocator)
+  are compared by their bytes. Nothing SPEC leaves without one answer is drawn into what is printed: a slot and a word of memory are
+  written before they are read, and a NaN is printed as one NaN of its type (its sign and payload are no road's to agree on, §54.6).
+
+  Verbs (the tools' host):
+    gen FAMILY FROM COUNT DIR   the seeds FROM..FROM+COUNT-1 of FAMILY: DIR/FAMILY-SEED.nodes (the node program), .core (its unit,
+                                raised from the printed text: k/print-unit of arbace.kernel.c/raise) and .map (what each word of the
+                                output is); DIR/list.tsv a line a seed, ID NODES CORE STATUS (the status its run ends with: 0, or a
+                                trap's), or ID and why it was not raised
+    families                    the families' names"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.c :as c]
+            [arbace.c.build :as build]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the randomness: splitmix64, the first state the seed's own output
+
+(def ^:dynamic *rng* nil)
+(defn- next! ^long []
+  (let [s (unchecked-add (long @*rng*) -7046029254386353131)]
+    (reset! *rng* s)
+    (let [z (unchecked-multiply (bit-xor s (unsigned-bit-shift-right s 30)) -4658895280553007687)
+          z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 27)) -7723592293110705685)]
+      (bit-xor z (unsigned-bit-shift-right z 31)))))
+(defn- rint "0 <= r < n" ^long [^long n] (Long/remainderUnsigned (next!) n))
+(defn- pick [xs] (let [xs (vec xs)] (nth xs (rint (count xs)))))
+(defn- chance [^long pct] (< (rint 100) pct))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the program's frame: the commands' numbers, the test function's slots and labels
+
+(def ^:private SYS "__syscall6, ci's native" 0)
+(def ^:private MAIN 1)
+(def ^:private PUT "put(v): v the next word of the buffer" 2)
+(def ^:private FLUSH "flush(): the buffer written, emptied" 3)
+(def ^:private TEST "the seed's test function" 4)
+(def ^:private BUF "the buffer of words" 0)
+(def ^:private CNT "its count" 1)
+(def ^:private SCR "a scratch of 32 bytes: a float's or a wide value's bits" 2)
+(def ^:private SCR2 "a second: a wide value kept to be read twice" 3)
+(def ^:private GLOB "a static of 4096 bytes the memory and atomic families write" 4)
+(def ^:private CAP "the buffer's words" 4096)
+(def ^:private QNAN "the one NaN of double printed" 0x7ff8000000000000)
+(def ^:private raw-nan "FLATDIFF_RAW_NAN=1: NaNs printed as each road makes them (§54.6's probe of what SPEC leaves unsaid), not one NaN"
+  (= "1" (System/getenv "FLATDIFF_RAW_NAN")))
+
+(def ^:dynamic *f* "{:fns [COMMAND ...] :next-fn N :map [STRING ...]}, the program being written" nil)
+(def ^:dynamic *fn* "{:ni :nf :lab}, the function being written: its slots and labels taken" nil)
+(defn- islot [] (let [n (:ni @*fn*)] (swap! *fn* update :ni inc) n))
+(defn- fslot [] (let [n (:nf @*fn*)] (swap! *fn* update :nf inc) n))
+(defn- new-label [] (let [n (:lab @*fn*)] (swap! *fn* update :lab inc) n))
+(defn- note! [& xs] (swap! *f* update :map conj (apply str xs)))
+
+(defn- i [n] (list 'i n))
+(defn- st "An integer node as a statement." [x] (list 'x (list 'ei x)))
+(defn- eff "Effects (ei ef ew nodes) as a statement." [& es] (st (list 'seq (vec es) (i 0))))
+(defn- putw "A statement: the integer node e put, its line of the map WHAT." [e & what]
+  (apply note! what)
+  (list 'x (list 'ecall (list 'fnref PUT) [(list 'ai e)])))
+(defn- f-bits "The integer node of a float node's bits, a NaN as QNAN: the value set into a fresh slot first." [e]
+  (let [k (fslot)]
+    (list 'seq [(list 'ef (list 'fs k e))
+                (list 'ef (list 'fst "f64" (list 'g SCR) (if raw-nan (list 'fl k) (list 'fif (list 'fcmp "ne" (list 'fl k) (list 'fl k)) (list 'f QNAN) (list 'fl k)))))]
+          (list 'ld "u64" (list 'g SCR)))))
+(defn- putf [e & what] (apply putw (f-bits e) what))
+
+(def wide-int-types ["s128" "u128" "s100" "u65" "s200" "u256" "s192"])
+(def wide-float-types ["q80" "q128"])
+(def wide-types (into wide-int-types wide-float-types))
+(defn- wide-float? [ty] (contains? #{"q80" "q128"} ty))
+(defn- w-size "A wide type's bytes in memory." ^long [ty]
+  (case ty ("q80" "q128") 16 (let [n (Long/parseLong (subs ty 1))] (* 8 (quot (+ n 63) 64)))))
+(def ^:private canon-nan {"q80" "0x7fffc000000000000000" "q128" "0x7fff8000000000000000000000000000"})
+(defn- putw* "Statements: a wide node's words put, lowest first; a wide float's NaN as its type's one NaN." [ty e & what]
+  (let [r (list 'wld ty (list 'g SCR2))
+        v (if (and (wide-float? ty) (not raw-nan)) (list 'wif (list 'wcmp "ne" ty r r) (list 'w ty (canon-nan ty)) r) r)]
+    ;; eager: each word's line of the map noted here, in the statements' order
+    (into [(eff (list 'ei (list 'zero (list 'g SCR) 32)) (list 'ei (list 'zero (list 'g SCR2) 32)) (list 'ew (list 'wst ty (list 'g SCR2) e)))
+           (eff (list 'ew (list 'wst ty (list 'g SCR) v)))]
+          (mapv (fn [j] (apply putw (list 'ld "u64" (list 'adds (list 'g SCR) (i (* 8 j)) 1)) (concat what [" word " j])))
+                (range (quot (w-size ty) 8))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values at their edges
+
+(def int-types ["i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64" "b" "p" "s7" "u33" "s48" "u63"])
+(defn- width ^long [ty] (case ty ("i8" "u8" "b") 8 ("i16" "u16") 16 ("i32" "u32") 32 ("i64" "u64" "p") 64 (Long/parseLong (subs ty 1))))
+(defn- edge-int "A number of 64 bits near TY's edges, or anywhere." [ty]
+  (let [w (width ty) top (if (>= w 64) -1 (unchecked-dec (bit-shift-left 1 w))) half (if (>= w 64) Long/MIN_VALUE (bit-shift-left 1 (dec w)))]
+    (case (rint 12)
+      0 0 1 1 2 -1 3 top 4 half 5 (unchecked-dec half) 6 (unchecked-negate half) 7 (rint 300) 8 (bit-shift-left 1 (rint 64)) 9 (- (rint 70)) 10 (unchecked-inc top) (next!))))
+(def float-edges
+  "Doubles' bits: zeros, ones, halves, the edges of f16, f32, i32, i64 and u64, the infinities, a NaN, the subnormals, the largest."
+  [0 (unchecked-long 0x8000000000000000) 0x3ff0000000000000 (unchecked-long 0xbff0000000000000) 0x3fe0000000000000 0x3ff8000000000000
+   (unchecked-long 0xc004000000000000) 0x40effc0000000000 0x40f0000000000000 0x47efffffe0000000 0x47f0000000000000 0x41dfffffffc00000
+   0x41e0000000000000 (unchecked-long 0xc1e0000000000000) (unchecked-long 0xc1e0000000200000) 0x43e0000000000000
+   (unchecked-long 0xc3e0000000000000) 0x43f0000000000000 0x43efffffffffffff 0x7ff0000000000000 (unchecked-long 0xfff0000000000000)
+   0x7ff8000000000000 1 0x7fefffffffffffff 0x3fb999999999999a 0x4059000000000000 0x3e80000000000000 0x0010000000000000
+   0x380fffffffffffff 0x3810000000000000 0x3f10000000000000 0x3effffffffffffff])
+(defn- edge-float [] (if (chance 80) (pick float-edges) (next!)))
+(defn- hex-of [^long hi ^long lo] (str "0x" (format "%016x%016x" hi lo)))
+(defn- edge-wide "A constant of the wide integer type TY." [ty]
+  (case (rint 9)
+    0 "0" 1 "1" 2 "-1" 3 (hex-of Long/MAX_VALUE -1) 4 (hex-of Long/MIN_VALUE 0) 5 (str (next!)) 6 (hex-of 0 -1)
+    7 (hex-of (next!) (next!)) (str "-" (rint 1000))))
+(def ^:private wide-float-edges
+  {"q80" ["0x3fff8000000000000000" "0xbfff8000000000000000" "0x00000000000000000000" "0x80000000000000000000" "0x7fff8000000000000000"
+          "0xffff8000000000000000" "0x403e8000000000000000" "0x403f8000000000000000" "0x3ffec000000000000000" "0x00000000000000000001"
+          "0x7ffeffffffffffffffff" "0x4000c90fdaa22168c235" "0x7fffc000000000000000"]
+   "q128" ["0x3fff0000000000000000000000000000" "0xbfff0000000000000000000000000000" "0x00000000000000000000000000000000"
+           "0x80000000000000000000000000000000" "0x7fff0000000000000000000000000000" "0x403e0000000000000000000000000000"
+           "0x407f0000000000000000000000000000" "0x3ffe8000000000000000000000000000" "0x00000000000000000000000000000001"
+           "0x4000921fb54442d18469898cc51701b8" "0x7fff8000000000000000000000000000"]})
+(defn- w-const [ty] (list 'w ty (if (wide-float? ty) (pick (wide-float-edges ty)) (edge-wide ty))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; expressions: an integer, a float, a wide node of a depth; *leaves* the test function's parameters by class
+
+(def ^:dynamic *leaves* "{:i [SLOT ...] :f [SLOT ...] :w {TY [OFFSET ...]}}" {})
+(declare gen-i gen-f gen-w)
+(defn- leaf-i [ty] (if (and (seq (:i *leaves*)) (chance 50)) (list 'il (pick (:i *leaves*))) (i (edge-int ty))))
+(defn- leaf-f [] (if (and (seq (:f *leaves*)) (chance 50)) (list 'fl (pick (:f *leaves*))) (list 'f (edge-float))))
+(defn- leaf-w [ty]
+  (if-let [offs (and (chance 40) (seq (get (:w *leaves*) ty)))]
+    (list 'wld ty (list 'fp (pick offs)))
+    (w-const ty)))
+(defn- divisor "A divisor of TY: a leaf, made 1 where it is 0 or -1 at TY's width (a slot read twice: no value used twice)." [ty]
+  (let [k (islot)]
+    (list 'seq [(list 'ei (list 'is k (list 'cv ty (leaf-i ty))))]
+          (list 'if (list 'or (list 'cmp "eq" ty (list 'il k) (i 0)) (list 'cmp "eq" ty (list 'il k) (list 'cv ty (i -1)))) (i 1) (list 'il k)))))
+(def int-ops ["add" "sub" "mul" "and" "or" "xor" "div" "rem" "shl" "shr"])
+(def cmp-ops ["eq" "ne" "lt" "le" "gt" "ge"])
+
+(defn gen-i "An integer node of depth at most D." [^long d]
+  (let [ty (pick int-types)]
+    (if (or (<= d 0) (chance 12))
+      (leaf-i ty)
+      (let [d (dec d)]
+        (case (rint 17)
+          (0 1 2 3) (let [op (pick int-ops)]
+                      (cond (and (#{"div" "rem"} op) (not= ty "b")) (list 'bin op ty (gen-i d) (divisor ty))
+                            (#{"div" "rem"} op) (list 'bin "xor" ty (gen-i d) (gen-i d))
+                            :else (list 'bin op ty (gen-i d) (gen-i d))))
+          4 (list 'neg ty (gen-i d))
+          5 (list 'bnot ty (gen-i d))
+          6 (list 'cmp (pick cmp-ops) ty (gen-i d) (gen-i d))
+          7 (list 'cv ty (gen-i d))
+          8 (list 'lnot (gen-i d))
+          9 (list (pick '[and or]) (gen-i d) (gen-i d))
+          10 (list 'if (gen-i d) (gen-i d) (gen-i d))
+          11 (list 'elvis (gen-i d) (gen-i d))
+          12 (list 'f2i ty (gen-f d))
+          13 (let [wt (pick wide-types)] (list 'w2i ty wt (gen-w wt d)))
+          14 (list 'fcmp (pick cmp-ops) (gen-f d) (gen-f d))
+          15 (let [wt (pick wide-types)] (if (chance 70) (list 'wcmp (pick cmp-ops) wt (gen-w wt d) (gen-w wt d)) (list 'wtest wt (gen-w wt d))))
+          (list 'ftest (gen-f d)))))))
+
+(defn gen-f "A float node of depth at most D." [^long d]
+  (if (or (<= d 0) (chance 12))
+    (leaf-f)
+    (let [d (dec d)]
+      (case (rint 10)
+        (0 1 2) (list 'fbin (pick ["add" "sub" "mul" "div"]) (rint 2) (gen-f d) (gen-f d))
+        3 (list 'fneg (gen-f d))
+        4 (list 'i2f (pick int-types) (rint 2) (gen-i d))
+        5 (list 'r32 (gen-f d))
+        6 (list 'r16 (gen-f d))
+        7 (list 'fif (gen-i d) (gen-f d) (gen-f d))
+        8 (let [wt (pick wide-types)] (list 'w2f wt (rint 3) (gen-w wt d)))
+        (list 'fbin (pick ["add" "mul"]) 0 (gen-f d) (leaf-f))))))
+
+(defn- wide-unit?
+  "Whether the wide integer constant TEXT is 0 or -1 at TY's width (its value wrapped as crt's WParse wraps it): a divisor never drawn."
+  [ty ^String text]
+  (let [n (Long/parseLong (subs ty 1))
+        neg (str/starts-with? text "-")
+        t (if neg (subs text 1) text)
+        v (if (str/starts-with? t "0x") (java.math.BigInteger. ^String (subs t 2) 16) (java.math.BigInteger. ^String t 10))
+        m (.subtract (.shiftLeft java.math.BigInteger/ONE (int n)) java.math.BigInteger/ONE)
+        x (.and (if neg (.negate v) v) m)]
+    (or (= 0 (.signum x)) (= x m))))
+
+(defn gen-w "A wide node of TY, depth at most D." [ty ^long d]
+  (if (or (<= d 0) (chance 12))
+    (leaf-w ty)
+    (let [d (dec d) fl? (wide-float? ty) n (if fl? 0 (Long/parseLong (subs ty 1)))]
+      (case (rint 10)
+        (0 1 2) (let [op (pick (if fl? ["add" "sub" "mul" "div"] ["add" "sub" "mul" "and" "or" "xor" "div" "rem"]))]
+                  (if (and (#{"div" "rem"} op) (not fl?))
+                    (let [dv (w-const ty)]
+                      ;; a constant divisor, made 1 where it is 0 or -1: tested here, where it is written
+                      (list (quote wbin) op ty (gen-w ty d) (if (wide-unit? ty (nth dv 2)) (list (quote w) ty "1") dv)))
+                    (list 'wbin op ty (gen-w ty d) (gen-w ty d))))
+        3 (if fl? (list 'wneg ty (gen-w ty d)) (list 'wsh (pick ["shl" "shr"]) ty (gen-w ty d) (i (rint n))))
+        4 (list (if fl? 'wneg (pick '[wneg wnot])) ty (gen-w ty d))
+        5 (list 'i2w ty (pick int-types) (gen-i d))
+        6 (let [from (pick wide-types)] (list 'w2w ty from (gen-w from d)))
+        7 (list 'f2w ty (gen-f d))
+        8 (list 'wif (gen-i d) (gen-w ty d) (gen-w ty d))
+        (list 'wbin "add" ty (gen-w ty d) (leaf-w ty))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the families: each a seed's test function's statements
+
+(defn- values-family "N expressions of the class CLS (:i :f :w) put, of depth up to 4." [cls ^long n]
+  (vec (mapcat (fn [j]
+                 (case cls
+                   :i [(putw (gen-i (inc (rint 4))) "value " j)]
+                   :f [(putf (gen-f (inc (rint 4))) "float " j)]
+                   :w (let [ty (pick wide-types)] (putw* ty (gen-w ty (inc (rint 3))) "wide " j " " ty))))
+               (range n))))
+
+(def ^:private mem-int-types ["i8" "u8" "i16" "u16" "i32" "u32" "i64" "u64" "p" "s7" "u33" "s48"])
+(defn- mmap [b] (st (list 'is b (list 'call (list 'fnref SYS) (mapv #(list 'ai (i %)) [9 0 4096 3 34 -1 0])))))
+(defn- mem-family
+  "A page mapped, and GLOB: stores of every width at the page's ends and at every alignment, loads of other widths and signs, bit
+  fields, copies that overlap and zeroed spans, every loaded word put. The page is mapped zero and GLOB is zeroed first, so no load
+  reads a byte not written."
+  [^long n]
+  (let [b (islot)
+        base (fn [] (if (chance 70) (list 'il b) (list 'g GLOB)))
+        at (fn [^long size] (list 'adds (base) (i (case (rint 4) 0 (- 4096 size) 1 (rint 8) 2 (- 4096 size (rint 8)) (rint (- 4096 size)))) 1))
+        one (fn [j]
+              (case (rint 9)
+                (0 1) (let [ty (pick mem-int-types) k (islot)]
+                        [(st (list 'is k (at 8)))
+                         (st (list 'st ty (list 'il k) (gen-i 2))) (putw (list 'ld (pick mem-int-types) (list 'il k)) "mem int " j " " ty)])
+                2 (let [ty (pick ["f16" "f32" "f64"]) k (islot) v (fslot)]
+                    [(st (list 'is k (at 8))) (eff (list 'ef (list 'fs v (gen-f 2))) (list 'ef (list 'fst ty (list 'il k) (list 'fl v))))
+                     (putf (list 'fld ty (list 'il k)) "mem float " j " " ty)
+                     ;; the bits stored, but a NaN's
+                     (putw (list 'if (list 'fcmp "ne" (list 'fl v) (list 'fl v)) (i 0) (list 'ld "u64" (list 'il k))) "mem float bits " j)])
+                3 (let [ty (pick wide-types) k (islot)]
+                    (concat [(st (list 'is k (at (w-size ty)))) (eff (list 'ew (list 'wst ty (list 'il k) (gen-w ty 2))))]
+                            (putw* ty (list 'wld ty (list 'il k)) "mem wide " j " " ty)))
+                4 (let [ty (pick ["u8" "u16" "u32" "u64" "i32" "i64"]) w (width ty) wd (inc (rint w)) off (rint (inc (- w wd))) sg (rint 2) k (islot)]
+                    [(st (list 'is k (at 16)))
+                     (putw (list 'bst ty (list 'il k) (gen-i 2) off wd sg) "bits stored " j " " ty " " off " " wd)
+                     (putw (list 'bld ty (list 'il k) off wd sg) "bits loaded " j)
+                     (putw (list 'ld "u64" (list 'il k)) "bits word " j)])
+                5 (let [k (islot) off (rint 64) wd (inc (rint (- 128 off)))]
+                    (concat [(st (list 'is k (at 32))) (eff (list 'ew (list 'wbst "u128" (list 'il k) (gen-w "u128" 1) off wd)))]
+                            (putw* "u128" (list 'wbld "u128" (list 'il k) off wd) "wide bits " j " " off " " wd)
+                            [(putw (list 'ld "u64" (list 'adds (list 'il k) (i 8) 1)) "wide bits word " j)]))
+                6 (let [size (rint 70) src (rint 256) dst (max 0 (+ src (- (rint 80) 40))) bb (if (chance 70) b nil)
+                        base #(if bb (list 'il bb) (list 'g GLOB))]
+                    [(st (list 'copy (list 'adds (base) (i dst) 1) (list 'adds (base) (i src) 1) size))
+                     (putw (list 'ld "u64" (list 'adds (base) (i (+ dst (rint (max 1 (- size 7))))) 1)) "copied " j " " size)])
+                7 (let [size (rint 70) off (rint (- 4096 size))]
+                    [(st (list 'zero (list 'adds (list 'il b) (i off) 1) size))
+                     (putw (list 'ld "u64" (list 'adds (list 'il b) (i (max 0 (min (- 4096 8) (- (+ off (quot size 2)) 4)))) 1)) "zeroed " j)])
+                ;; a store that ends at the mapping's end, and its load
+                (let [ty (pick ["u8" "u16" "u32" "u64" "i8" "i16" "i32"]) o (- 4096 (quot (width ty) 8))]
+                  [(st (list 'st ty (list 'adds (list 'il b) (i o) 1) (gen-i 2))) (putw (list 'ld ty (list 'adds (list 'il b) (i o) 1)) "last " j " " ty)])))]
+    (vec (concat [(mmap b) (st (list 'zero (list 'g GLOB) 4096))] (mapcat one (range n))))))
+
+(defn- in-loop
+  "A statement in a loop's body over its slots ACC and K: nothing, a call (put: the registers a loop holds stored before it and loaded
+  after), or an operation the native emitter leaves to the evaluator (r16, a step: the same around it)."
+  [acc k]
+  (case (rint 3)
+    0 (list 'do [])
+    1 (list 'when (list 'cmp "eq" "i32" (list 'bin "and" "i32" (list 'il k) (i 1)) (i 0)) (list 'x (list 'ecall (list 'fnref PUT) [(list 'ai (list 'il acc))])))
+    (st (list 'is acc (list 'bin "add" "i64" (list 'il acc) (list 'f2i "i32" (list 'r16 (list 'i2f "i32" 0 (list 'il k)))))))))
+
+(defn- ctl-family
+  "Loops whose values across iterations are slots (the dialect has no block arguments but a function's: §54.6), switches with ranges
+  and fall-through, gotos forward, break and continue, statement expressions, each value at its places put."
+  [^long n]
+  (vec
+   (mapcat
+    (fn [j]
+      (let [k (islot) acc (islot) lim (inc (rint 9)) ty (pick ["i32" "u8" "i64" "i16" "s7" "u33"])]
+        (case (rint 5)
+          0 [(st (list 'is acc (gen-i 1)))
+             (st (list 'is k (i 0)))
+             (list 'loop (list 'cmp "lt" "i32" (list 'il k) (i lim)) (list 'ei (list 'is k (list 'bin "add" "i32" (list 'il k) (i 1))))
+                   (list 'do [(st (list 'is acc (list 'bin "add" ty (list 'bin "mul" ty (list 'il acc) (i 3)) (list 'il k))))
+                              (list 'when (list 'cmp "eq" "i32" (list 'il k) (i (rint lim))) (list 'jmp 3))
+                              (list 'when (list 'cmp "eq" "i32" (list 'il k) (i (rint (* 2 lim)))) (list 'jmp 2))
+                              (st (list (quote is) acc (list (quote bin) "xor" ty (list (quote il) acc) (gen-i 1))))
+                              (in-loop acc k)])
+                   (rint 2))
+             (putw (list 'il acc) "loop " j) (putw (list 'il k) "loop count " j)]
+          1 (let [uns (rint 2)
+                  cases (reduce (fn [acc [lo hi]] (if (and (seq acc) (<= lo (second (peek acc)))) acc (conj acc [lo hi])))
+                                [] (sort-by first (for [_ (range (inc (rint 6)))] (let [lo (if (= 1 uns) (rint 40) (- (rint 40) 20))] [lo (+ lo (rint 4))]))))
+                  codes (vec (for [_ cases] (new-label)))
+                  dflt (new-label)]
+              [(st (list 'is acc (i 0)))
+               (list 'sw (list 'cv (if (= 1 uns) "u32" "i32") (gen-i 2)) uns (mapv (fn [[lo hi] c] [lo hi c]) cases codes) dflt
+                     (list 'do (vec (concat (mapcat (fn [c] [(list 'lab c) (st (list 'is acc (list 'bin "add" "i32" (list 'il acc) (i (inc (rint 100))))))
+                                                             (if (chance 50) (list 'jmp 2) (list 'do []))])
+                                                    codes)
+                                            [(list 'lab dflt) (st (list 'is acc (list 'bin "sub" "i32" (list 'il acc) (i 1000))))]))))
+               (putw (list 'il acc) "switch " j " " (count cases))])
+          2 (let [l (new-label)]
+              [(st (list 'is acc (gen-i 2)))
+               (list 'when (list 'cmp (pick cmp-ops) ty (list 'il acc) (i (edge-int ty))) (list 'jmp l))
+               (st (list 'is acc (list 'bin "xor" "u64" (list 'il acc) (i 0x5555))))
+               (list 'lab l)
+               (putw (list 'il acc) "goto " j)])
+          3 [(st (list 'is k (i lim))) (st (list 'is acc (i 0)))
+             (list 'loop (list 'cmp "gt" "i32" (list 'il k) (i 0)) nil
+                   (list 'do [(st (list 'is acc (list 'bin "add" "i64" (list 'il acc) (list 'if (list 'cmp "gt" "i32" (list 'il k) (i 3)) (list 'il k) (list 'neg "i64" (list 'il k))))))
+                              (st (list 'is k (list 'sx (list 'do [(st (list 'is acc (list 'bin "mul" "i64" (list 'il acc) (i 2))))]) (list 'bin "sub" "i32" (list 'il k) (i 1)))))])
+                   1)
+             (putw (list 'il acc) "do-while " j)]
+          ;; nested loops, the inner one's break leaving it only
+          (let [k2 (islot)]
+            [(st (list 'is acc (i 1))) (st (list 'is k (i 0)))
+             (list 'loop (list 'cmp "lt" "i32" (list 'il k) (i lim)) (list 'ei (list 'is k (list 'bin "add" "i32" (list 'il k) (i 1))))
+                   (list 'do [(st (list 'is k2 (i 0)))
+                              (list 'loop nil (list 'ei (list 'is k2 (list 'bin "add" "i32" (list 'il k2) (i 1))))
+                                    (list 'do [(list 'when (list 'cmp "ge" "i32" (list 'il k2) (list 'il k)) (list 'jmp 2))
+                                               (st (list 'is acc (list 'bin "add" ty (list 'bin "mul" ty (list 'il acc) (i 5)) (list 'il k2))))
+                                               (in-loop acc k2)])
+                                    0)])
+                   0)
+             (putw (list 'il acc) "nested " j)]))))
+    (range n))))
+
+(defn- callee
+  "Function N of PARAMS ([:i] [:f F32] [:w TY]) and the variadic classes VARIADIC (or nil): it puts each, and returns RET's ([:i], [:f],
+  [:w TY] or nil) mix of them. Its slots its own."
+  [^long n params ret variadic]
+  (let [mem (atom 32) slots (atom {:i 0 :f 0})
+        ps (vec (for [[cls x] params]
+                  (case cls
+                    :i (let [s (:i @slots)] (swap! slots update :i inc) [cls s (list 'pi s)])
+                    :f (let [s (:f @slots)] (swap! slots update :f inc) [cls s (list 'pf s x)])
+                    :w (let [o @mem] (swap! mem + 32) [cls o (list 'pw o x) x]))))
+        ap @mem]
+    (binding [*fn* (atom {:ni (:i @slots) :nf (:f @slots) :lab 16})]
+      (let [body (vec (concat
+                       (mapcat (fn [[cls s _ ty] j]
+                                 (case cls :i [(putw (list 'il s) "parameter " j)] :f [(putf (list 'fl s) "parameter " j)]
+                                       :w (putw* ty (list 'wld ty (list 'fp s)) "parameter " j " " ty)))
+                               ps (range))
+                       (when variadic
+                         (concat [(list 'x (list 'vastart (list 'fp ap)))]
+                                 (for [[j cls] (map-indexed vector variadic)]
+                                   (case cls
+                                     :i (putw (list 'ld "i64" (list 'vaarg (list 'fp ap) 8)) "vararg " j)
+                                     :f (putf (list 'fld "f64" (list 'vaarg (list 'fp ap) 8)) "vararg " j)))))
+                       [(case (first ret)
+                          :i (list 'ret (list 'reti (reduce (fn [a [cls s]] (if (= cls :i) (list 'bin "add" "i64" a (list 'il s)) a)) (i 7) ps)))
+                          :f (list 'ret (list 'retf (reduce (fn [a [cls s]] (if (= cls :f) (list 'fbin "add" 0 a (list 'fl s)) a)) (list 'f 0x3ff0000000000000) ps)))
+                          :w (let [ty (second ret)]
+                               (list 'ret (list 'retw (reduce (fn [a [cls s _ t]] (if (and (= cls :w) (= t ty)) (list 'wbin "add" ty a (list 'wld ty (list 'fp s))) a))
+                                                              (list 'w ty (if (wide-float? ty) "0x3fff8000000000000000" "12345678901234567890")) ps))))
+                          (list 'ret))]))
+            {:keys [ni nf]} @*fn*]
+        (list 'code n (max 1 (long ni)) (max 1 (long nf)) (+ ap 32) (if variadic 1 0) 0 (mapv #(nth % 2) ps) (list 'do body))))))
+
+(defn- call-family
+  "Calls of functions of many parameters of every class, more than the registers hold, direct and through a pointer, each kind of
+  return, and varargs: each callee puts what it took and returns a mix, which the caller puts."
+  [^long n]
+  (vec
+   (mapcat
+    (fn [j]
+      (let [np (rint 20)
+            params (vec (for [_ (range np)] (case (rint 6) (0 1) [:i] (2 3) [:f (rint 2)] 4 [:w (pick ["s128" "u128" "q80" "q128"])] [:i])))
+            ret (case (rint 4) 0 [:i] 1 [:f] 2 [:w (pick ["s128" "q80"])] nil)
+            variadic (when (chance 30) (vec (for [_ (range (rint 6))] (pick [:i :f]))))
+            fnum (:next-fn @*f*)]
+        (swap! *f* update :next-fn inc)
+        (swap! *f* update :fns conj (list 'fn fnum (str "callee" fnum)) (callee fnum params ret variadic))
+        (let [args (vec (concat (for [[cls x] params]
+                                  (case cls :i (list 'ai (gen-i 1)) :f (list 'af (if (= 1 x) (list 'r32 (gen-f 1)) (gen-f 1))) :w (list 'aw (gen-w x 1))))
+                                (for [cls variadic] (case cls :i (list 'ai (gen-i 1)) :f (list 'af (gen-f 1))))))
+              cn (if (chance 50) (list 'fnref fnum) (list 'fa fnum))]
+          (case (first ret)
+            :i [(putw (list 'call cn args) "returned " j)]
+            :f [(putf (list 'fcall cn args) "returned " j)]
+            :w (putw* (second ret) (list 'wcall cn args) "returned " j)
+            [(list 'x (list 'ecall cn args))]))))
+    (range n))))
+
+(def ^:private orders ["relaxed" "acquire" "release" "acq_rel" "seq_cst"])
+(defn- atomic-family "The atomic accesses at every width and order on a word of GLOB: each one's value and the word after it put." [^long n]
+  (vec
+   (concat
+    [(st (list 'zero (list 'g GLOB) 4096))]
+    (mapcat
+     (fn [j]
+       (let [ty (pick ["u8" "u16" "u32" "u64" "i8" "i16" "i32" "i64"]) a #(list 'adds (list 'g GLOB) (i (* 8 (+ j (rint 2)))) 1)
+             order (pick orders)]
+         [(st (list 'st "u64" (a) (gen-i 1)))
+          (case (rint 4)
+            0 (putw (list 'ald ty (a) order) "atomic load " j " " ty)
+            1 (putw (list 'ast ty (a) (gen-i 2) order) "atomic store " j " " ty)
+            2 (putw (list 'armw (pick ["add" "sub" "and" "or" "xor" "xchg" "nand" "max" "min"]) ty (a) (gen-i 2) order) "atomic rmw " j " " ty)
+            (putw (list 'acas ty (a) (if (chance 50) (list 'ld ty (a)) (gen-i 1)) (gen-i 2) (rint 2) order "relaxed") "atomic cas " j " " ty))
+          (list 'x (list 'fence order))
+          (putw (list 'ld "u64" (a)) "atomic word " j)]))
+     (range n)))))
+
+(defn- trap-family
+  "Values put and written, then one trap: an integer division by zero or of the minimum by -1, a wide one by zero, core.trap, a load
+  from a page unmapped. [STATEMENTS STATUS]."
+  []
+  (let [pre (conj (values-family :i 3) (list 'x (list 'ecall (list 'fnref FLUSH) []))) ty (pick ["i32" "i64" "u8" "u64" "i16" "s7"])]
+    (case (rint 5)
+      0 [(conj pre (putw (list 'bin (pick ["div" "rem"]) ty (gen-i 1) (list 'cv ty (i 0))) "never")) 136]
+      1 (let [t (pick ["i32" "i64" "i16" "s48"])]
+          [(conj pre (putw (list 'bin (pick ["div" "rem"]) t (list 'cv t (i (bit-shift-left -1 (dec (width t))))) (i -1)) "never")) 136])
+      2 [(vec (concat pre (putw* "s128" (list 'wbin (pick ["div" "rem"]) "s128" (gen-w "s128" 1) (list 'w "s128" "0")) "never"))) 136]
+      3 [(conj pre (putw (list 'trap "flat-diff's trap") "never")) 132]
+      (let [b (islot)]
+        [(conj pre (mmap b)
+               (st (list 'call (list 'fnref SYS) (mapv #(list 'ai %) [(i 11) (list 'il b) (i 4096) (i 0) (i 0) (i 0) (i 0)])))
+               (putw (list 'ld "u64" (list 'adds (list 'il b) (i (* 8 (rint 512))) 1)) "never"))
+         139]))))
+
+(defn- deep-family
+  "Trees deep enough that no instruction set's registers hold their values (depth 6 of every class, their leaves the parameters half the
+  time), then a call whose every argument is one: the register allocator's spills and the calls' argument areas under pressure."
+  []
+  ;; in the output's order: each part's lines of the map noted as it is made, the callee's before the call's
+  (let [vs (into (mapv #(putw (gen-i 6) "deep " %) (range 4)) (mapv #(putf (gen-f 6) "deep float " %) (range 2)))
+        ws (putw* "u256" (gen-w "u256" 5) "deep wide")
+        params (vec (for [_ (range 12)] (case (rint 3) 0 [:i] 1 [:f 0] [:w "s128"])))
+        args (mapv (fn [[cls x]] (case cls :i (list 'ai (gen-i 4)) :f (list 'af (gen-f 4)) :w (list 'aw (gen-w x 3)))) params)
+        fnum (:next-fn @*f*)]
+    (swap! *f* update :next-fn inc)
+    (swap! *f* update :fns conj (list 'fn fnum (str "callee" fnum)) (callee fnum params [:i] nil))
+    (vec (concat vs ws [(putw (list 'call (list 'fnref fnum) args) "deep returned")]))))
+
+(defn- addr-family
+  "Addresses: ptr-diff of two places in GLOB or the page (any distance, negative ones and those no size divides among them, a size of 0
+  the distance itself: ci's (a - b) / size, truncated), and alloca's blocks of any size, written and read back (their addresses never put,
+  they are the stack's)."
+  [^long n]
+  (let [b (islot)
+        base (fn [] (if (chance 50) (list 'il b) (list 'g GLOB)))
+        one (fn [j]
+              (if (chance 60)
+                (let [bs (base) x (rint 4096) y (if (chance 30) (rint 4096) (+ x (- (rint 64) 32))) y (max 0 (min 4095 y))
+                      size (pick [0 1 2 3 4 8 12 16 24 40 4096])]
+                  [(putw (list 'pdiff (list 'adds bs (i x) 1) (list 'adds bs (i y) 1) size) "ptr-diff " j " " x " " y " " size)])
+                (let [k (islot) size (+ 8 (rint 300)) ty (pick ["u8" "u16" "u32" "u64" "i16" "i32"]) o (rint (- size (quot (width ty) 8) -1))]
+                  [(st (list 'is k (list 'alloca (i size))))
+                   (st (list 'st ty (list 'adds (list 'il k) (i o) 1) (gen-i 2)))
+                   (putw (list 'ld ty (list 'adds (list 'il k) (i o) 1)) "alloca " j " " size " " ty)
+                   (putw (list 'bin "and" "u64" (list 'il k) (i 15)) "alloca aligned " j)])))]
+    (vec (concat [(mmap b) (st (list 'zero (list 'g GLOB) 4096))] (mapcat one (range n))))))
+
+(def families ["int" "float" "wide" "mem" "ctl" "call" "atomic" "trap" "deep" "addr"])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the program
+
+(defn program
+  "Seed SEED of FAMILY: {:commands [...] :map [...] :status N}."
+  [family ^long seed]
+  (binding [*rng* (atom (unchecked-add (unchecked-multiply seed 1000003) (* 7919 (long (.indexOf ^java.util.List families family)))))
+            *f* (atom {:fns [] :next-fn (inc TEST) :map []})
+            *fn* (atom {:ni 0 :nf 0 :lab 16})]
+    (let [ni (rint 5) nf (rint 4) nw (rint 3)
+          ws (vec (for [k (range nw)] [(pick wide-types) (* 32 (inc k))]))
+          pnodes (vec (concat (for [s (range ni)] (list 'pi s)) (for [s (range nf)] (list 'pf s 0)) (for [[ty o] ws] (list 'pw o ty))))
+          args (vec (concat (for [_ (range ni)] (list 'ai (i (edge-int "i64")))) (for [_ (range nf)] (list 'af (list 'f (edge-float))))
+                            (for [[ty] ws] (list 'aw (w-const ty)))))
+          leaves {:i (vec (range ni)) :f (vec (range nf)) :w (reduce (fn [m [ty o]] (update m ty (fnil conj []) o)) {} ws)}
+          _ (swap! *fn* assoc :ni ni :nf nf)
+          [body status] (binding [*leaves* leaves]
+                          (case family
+                            "int" [(values-family :i 24) 0]
+                            "float" [(values-family :f 24) 0]
+                            "wide" [(values-family :w 12) 0]
+                            "mem" [(mem-family 24) 0]
+                            "ctl" [(ctl-family 8) 0]
+                            "call" [(call-family 4) 0]
+                            "atomic" [(atomic-family 16) 0]
+                            "trap" (trap-family)
+                            "deep" [(deep-family) 0]
+                            "addr" [(addr-family 24) 0]))
+          {fni :ni fnf :nf} @*fn*
+          {fns :fns m :map} @*f*
+          test (list 'code TEST (max 1 (long fni)) (max 1 (long fnf)) (* 32 (+ 2 nw)) 0 0 pnodes (list 'do (conj (vec body) (list 'ret))))
+          sys (fn [& xs] (list 'call (list 'fnref SYS) (mapv #(list 'ai %) xs)))
+          cmds (vec (concat
+                     [(list 'static BUF (* 8 CAP) 16 0) (list 'static CNT 8 8 0) (list 'static SCR 32 16 0) (list 'static SCR2 32 16 0)
+                      (list 'static GLOB 4096 16 0)
+                      (list 'fn SYS "__syscall6") (list 'fn MAIN "main") (list 'fn PUT "put") (list 'fn FLUSH "flush") (list 'fn TEST (str family "_" seed))]
+                     (filter #(= 'fn (first %)) fns)
+                     [(list 'code PUT 1 0 0 0 0 ['(pi 0)]
+                            (list 'do [(st (list 'st "u64" (list 'adds (list 'g BUF) (list 'ld "u64" (list 'g CNT)) 8) '(il 0)))
+                                       (st (list 'st "u64" (list 'g CNT) (list 'bin "add" "u64" (list 'ld "u64" (list 'g CNT)) (i 1))))
+                                       (list 'when (list 'cmp "ge" "u64" (list 'ld "u64" (list 'g CNT)) (i CAP)) (list 'x (list 'ecall (list 'fnref FLUSH) [])))
+                                       '(ret)]))
+                      (list 'code FLUSH 1 0 0 0 0 []
+                            (list 'do [(st (sys (i 1) (i 1) (list 'g BUF) (list 'bin "mul" "u64" (list 'ld "u64" (list 'g CNT)) (i 8)) (i 0) (i 0) (i 0)))
+                                       (st (list 'st "u64" (list 'g CNT) (i 0)))
+                                       '(ret)]))
+                      test]
+                     (remove #(= 'fn (first %)) fns)
+                     [(list 'code MAIN 1 0 0 0 0 []
+                            (list 'do [(list 'x (list 'ecall (list 'fnref PUT) [(list 'ai (i seed))]))
+                                       (list 'x (list 'ecall (list 'fnref TEST) args))
+                                       (list 'x (list 'ecall (list 'fnref FLUSH) []))
+                                       (list 'ret (list 'reti (i 0)))]))
+                      (list 'entry MAIN)]))]
+      {:commands cmds :map (vec (cons "seed" m)) :status status})))
+
+(defn write-seed!
+  "DIR/ID.nodes, .core and .map; [ID NODES CORE STATUS], or [ID WHY]."
+  [dir family seed]
+  (let [id (str family "-" seed) base (str dir "/" id)
+        {:keys [commands status] m :map} (program family seed)
+        text (build/program-text commands)]
+    (spit (str base ".nodes") text)
+    (spit (str base ".map") (str/join (map-indexed (fn [j l] (str j "\t" l "\n")) m)))
+    (try
+      ;; raised from the text, as the roads read it
+      (spit (str base ".core") (k/print-unit (c/raise (build/read-program text) (str id ".nodes") {:crop :flat-diff :nodes id})))
+      [id (str base ".nodes") (str base ".core") status]
+      (catch Exception e [id (str "raise: " (str/replace (str (.getMessage e)) #"\s+" " "))]))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the roads made in one process: the native images and flatc's Go, each with its planted fault where asked
+
+(def plants
+  "The planted faults (§54.5), by road and name: what each rebinds. eval's are tools/flatrun's own --mutate (go/arbace/coreflat), not here."
+  {"native" {"wide-nocarry" ["the carries of more than two limbs dropped (emit --wide-nocarry)" {'arbace.kernel.native/*wcarry* false}]
+             "bits-unsigned" ["a signed bit-field read unsigned (emit --bits-unsigned)" {'arbace.kernel.native/*bits-sign* false}]
+             "regs-no-store" ["a register's value not stored back to its slot (emit --regs-no-store)" {'arbace.kernel.native/*regs-mutants* #{:no-store}}]
+             "regs-no-reload" ["a slot's register not loaded again after a step (emit --regs-no-reload)" {'arbace.kernel.native/*regs-mutants* #{:no-reload}}]
+             "regs-share" ["two slots in one register (emit --regs-share)" {'arbace.kernel.native/*regs-mutants* #{:share}}]}
+   "go" {"macro-changed" ["the bodies' norm of i32 a u32's: a sign extension lost (flatc's control)" :flatc-control]
+         "wide-xor" ["a wide add without its carries: wbin add as xor" :wide-xor]}})
+
+(defn- plant-bindings [road nm]
+  (when nm
+    (let [[_ b] (or (get-in plants [road nm]) (throw (ex-info (str "flat-diff: no plant " road ":" nm) {})))]
+      (case b
+        :flatc-control (let [c (some #(when (= (keyword nm) (first %)) %) @(requiring-resolve 'arbace.kernel.flatc/controls))] (nth c 2))
+        :wide-xor (let [bs (requiring-resolve 'arbace.kernel.flat/*bodies*)]
+                    {bs (update @bs 'wbin (fn [body] (map #(if (= % '(.Add ($wt :ty) ($w 0) ($w 1))) '(.Xor ($wt :ty) ($w 0) ($w 1)) %) body)))})
+        (into {} (for [[v x] b] [(requiring-resolve v) x]))))))
+
+(defn- listed "list.tsv's raised rows: [ID NODES CORE STATUS]." [list]
+  (vec (for [l (str/split-lines (slurp list)) :let [r (str/split l #"\t")] :when (= 4 (count r))] r)))
+
+(defn- clean [x] (str/replace (str x) #"[\t\n\r]" " "))
+
+(defn emit!
+  "Each program of LIST emitted for ISA with the register allocator REGS (off block loop) into OUT/ID.img, the plant PLANT (or nil)
+  in; OUT/emit.tsv a row a program: ID ok ACCEPTED REFUSED WORDS, or ID error: WHY (a throw: a fault)."
+  [list isa regs out plant]
+  (let [isa-table (requiring-resolve 'arbace.kernel.native/isa-table) regs-of (requiring-resolve 'arbace.kernel.native/regs-of)
+        reading @(requiring-resolve 'arbace.kernel.native/reading) write! @(requiring-resolve 'arbace.kernel.native/write-image!)
+        rows (with-bindings (merge {(requiring-resolve 'arbace.kernel.native/*isa*) (isa-table isa)
+                                    (requiring-resolve 'arbace.kernel.native/*regs-mode*) (regs-of regs)}
+                                   (plant-bindings "native" plant))
+               (vec (for [[id _ core] (listed list)]
+                      (try (let [st (write! (reading core) (str out "/" id ".img") nil)] [id "ok" (:accepted st) (:refused st) (:words st)])
+                           (catch Exception e [id (str "error: " (.getMessage e))])))))]
+    (spit (str out "/emit.tsv") (str/join (for [r rows] (str (str/join "\t" (map clean r)) "\n"))))
+    (count rows)))
+
+(defn translate!
+  "Each program of LIST translated by the flat route (arbace.kernel.flataot: flatc's functions) into MOD/progs/pN/prog.go, N its line, the
+  plant PLANT (or nil) in; MOD/translate.tsv a row a program: ID PKG STATUS CLASS MESSAGE."
+  [list mod threads plant]
+  (let [tf (requiring-resolve 'arbace.c.cf2g/translate-file)
+        tr (requiring-resolve 'arbace.c.cf2g/translate) checked @(requiring-resolve 'arbace.kernel.flataot/checked-translate)
+        pre (requiring-resolve 'arbace.c.aotlib/program-pre) fpre @(requiring-resolve 'arbace.kernel.flataot/program-pre)
+        rows (vec (map-indexed (fn [j [id nodes]] [id (str "p" (inc (long j))) nodes]) (listed list)))
+        q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection rows)
+        out (java.util.concurrent.ConcurrentHashMap.)]
+    (with-redefs-fn {tr checked pre fpre}
+      (fn []
+        (with-bindings (or (plant-bindings "go" plant) {})
+          (let [work (bound-fn []
+                       (loop []
+                         (when-let [[id p nodes] (.poll q)]
+                           (let [r (try (binding [*out* (java.io.StringWriter.)] (tf nodes (str mod "/progs/" p) p (str "arbace/progs/" p)))
+                                        (catch Throwable e {:status :error :class :threw :message (str (.getName (class e)) ": " (.getMessage e))}))]
+                             (.put out id [id p (name (:status r)) (if (:class r) (name (:class r)) "") (or (:message r) "")]))
+                           (recur))))]
+            (doseq [w (doall (for [_ (range threads)] (future (work))))] @w)))))
+    (spit (str mod "/translate.tsv") (str/join (for [[id] rows :let [r (.get out id)]] (str (str/join "\t" (map clean r)) "\n"))))
+    (count rows)))
+
+(defn -main [& args]
+  (case (first args)
+    "families" (println (str/join " " families))
+    "plants" (doseq [[road ps] plants [nm [what]] ps] (println (str road ":" nm "\t" what)))
+    "gen" (let [[_ family from n dir] args
+                _ (when-not (some #{family} families) (throw (ex-info (str "flat-diff: no family " family) {})))
+                f (Long/parseLong from)
+                rows (vec (for [s (range f (+ f (Long/parseLong n)))] (write-seed! dir family s)))
+                bad (remove #(= 4 (count %)) rows)]
+            (spit (str dir "/list.tsv") (str/join (for [r rows] (str (str/join "\t" r) "\n"))))
+            (doseq [[id why] bad] (println (str "   FAIL generator: " id ": " why)))
+            (println (str "flat-diff gen: " family " " (count rows) " seeds, " (count bad) " not raised"))
+            (flush)
+            (System/exit (if (seq bad) 1 0)))
+    ;; gen-list KEPT DIR: the kept list's seeds (lines `seed FAMILY SEED SHA256`), each node text's digest the pinned one (the generator
+    ;; unchanged: a change of it is a change of the kept seeds, pinned again with the digests it prints)
+    "gen-list" (let [[_ kept dir] args
+                     ls (for [l (str/split-lines (slurp kept)) :let [w (str/split (str/trim l) #"\s+")] :when (= "seed" (first w))] (rest w))
+                     sha #(apply str (map (fn [b] (format "%02x" (bit-and (long b) 0xff)))
+                                          (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes ^String % "UTF-8"))))
+                     rows (vec (for [[family seed] ls] (write-seed! dir family (Long/parseLong seed))))
+                     bad (vec (concat (for [r rows :when (not= 4 (count r))] (str (first r) ": " (second r)))
+                                      (for [[[family seed want] r] (map vector ls rows) :when (= 4 (count r))
+                                            :let [got (sha (slurp (second r)))] :when (not= got want)]
+                                        (str family " " seed ": its node text " got ", the pinned " want))))]
+                 (spit (str dir "/list.tsv") (str/join (for [r rows] (str (str/join "\t" r) "\n"))))
+                 (doseq [b bad] (println (str "   FAIL flat-diff kept: " b)))
+                 (println (str "flat-diff gen-list: " (count rows) " seeds, " (count bad) " not as pinned"))
+                 (flush)
+                 (System/exit (if (seq bad) 1 0)))
+    ;; make LIST JOB...: each JOB native:ISA:REGS:OUT[:PLANT[:LIST]] or go:MOD:THREADS[:PLANT[:LIST]], in turn, in this one process
+    "make" (let [[_ list & jobs] args]
+             ;; a job's last field, when there, a list of its own (a plant held to the seeds that catch it)
+             (doseq [j jobs :let [[road a b c d e] (str/split j #":" -1)]]
+               (let [t0 (System/nanoTime)
+                     n (case road
+                         "native" (emit! (or (not-empty e) list) a b c (not-empty d))
+                         "go" (translate! (or (not-empty d) list) a (Long/parseLong b) (not-empty c)))]
+                 (println (str "flat-diff make: " j ": " n " programs, " (quot (- (System/nanoTime) t0) 1000000) " ms"))
+                 (flush)))
+             (shutdown-agents)
+             (System/exit 0))
+    (do (println "flat-diff: gen FAMILY FROM COUNT DIR | make LIST JOB... | families | plants") (System/exit 2))))

@@ -12,7 +12,8 @@
             [arbace.rust.front.collect :as collect]
             [arbace.rust.front.lower :as lower]
             [arbace.rust.front.expand :as expand]
-            [arbace.rust.front.resolve :as resolve]))
+            [arbace.rust.front.resolve :as resolve]
+            [arbace.rust.front.std-hidden :as std-hidden]))
 
 (set! *warn-on-reflection* true)
 
@@ -45,8 +46,20 @@
                      c (re-seq #"E\d{4}" a)]
                  [(inc (long i)) c])))
 
+(defn- pin-told?
+  "The control of std_hidden.ae's pin (rust-traits-1223): the pack's std-iface.edn is taken, another is refused by name before any body"
+  [^String std-file]
+  (let [dir (.getParent (java.io.File. std-file)) other (java.io.File/createTempFile "std-iface" ".edn")
+        said (fn [f] (try (std-hidden/check-pin! (str f)) nil (catch Throwable e (.getMessage e))))]
+    (try (spit other "(si/adt \"core::x::Y\" {})\n")
+         (let [a (said (str dir "/std-iface.edn")) b (said other) ok (and (nil? a) (str/includes? (str b) "std_hidden.ae is of another std"))]
+           (println (str "   " (if ok "ok  " "FAIL") " std_hidden.ae's pin: the pack's interface " (or a "taken") "; another: " (or b "taken, as it must not be")))
+           ok)
+         (finally (.delete other)))))
+
 (defn -main [std-file & args]
-  (let [[out files] (if (= "--print" (first args)) [(second args) (nnext args)] [nil args])
+  (let [pin (pin-told? std-file)
+        [out files] (if (= "--print" (first args)) [(second args) (nnext args)] [nil args])
         macros (expand/load-std-macros std-file) names (resolve/load-std-names std-file)
         iface {:std (collect/load-std std-file) :si (collect/load-std-iface (str (.getParent (java.io.File. ^String std-file)) "/std-iface.edn")) :generics (lower/load-std-generics std-file)}
         base (fn [f] (.getName (java.io.File. ^String f)))
@@ -68,4 +81,4 @@
     (when out
       (spit out (str/join "" (for [[f _ got] rs d got] (str (base f) " " (str/join ":" (:at d)) " " (:code d) " " (:words d) "\n")))))
     (println (str "dup-check: " (count (filter second rs)) " of " (count rs) " files as annotated"))
-    (System/exit (if (every? second rs) 0 1))))
+    (System/exit (if (and pin (every? second rs)) 0 1))))

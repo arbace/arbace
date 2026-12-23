@@ -1571,7 +1571,7 @@
                       "-std=c11" [:modelled :file-config] "-isystem" [:modelled :file-config] "-Os" [:modelled :file-config]
                       "-Wall" [:taken :T-W] "-Wc11-c2x-compat" [:taken :T-W] "-fno-tree-ccp" [:taken :T-O]
                       "-fno-vect-cost-model" [:taken :T-O] "--param=max-unroll-times=4" [:taken :T-P]
-                      "-fdump-tree-optimized" [:taken :T-D] "-g3" [:taken :T-G] "-m64" [:taken :T-V] "-fno-common" [:taken :T-V]
+                      "-fdump-tree-optimized" [:taken :T-D] "-g3" [:taken :T-G] "-m64" [:taken :T-V] "-fno-common" [:modelled :modelled] "-fcommon" [:modelled :modelled]
                       "-mno-stv" [:taken :T-C] "-pipe" [:taken :T-L] "-Wno-psabi" [:taken :T-L] "-P" [:taken :T-PP] "-w" [:taken :T-W]
                       "-mpc64" [:refused :arith] "-mms-bitfields" [:refused :layout] "-I-" [:refused :include]
                       "-ffast-math" [:refused :fp] "-Ofast" [:refused :fp] "-frounding-math" [:refused :fp]
@@ -4051,6 +4051,46 @@
                 (= "ok" ci)
                 (and gm cl (or (= "" gl) (= gl cl)) (str/starts-with? gm cm)))
               (str p ": ci's column is gcc's")))))))
+
+(deftest link-symbols
+  ;; c-real-1223: a symbol several files define: strong over weak, a common one between them, the first of two weak ones, two
+  ;; strong ones refused by name (gcc's -fno-common), a definition gcc emits no body of none; an object as large as the definition
+  ;; taken; an alias its own file's place though the link takes another's; musl's units as a static link pulls them from the
+  ;; archive. Every row in both orders of its files, by both links (link-text's and build-program-direct's texts equal; a row of
+  ;; musl's by the first alone), against gcc 15.2's status and the symbol's size (before, 42 of the 65 rows differed, an object's
+  ;; weakness never read and a reader of the larger one past its end)
+  (when-not (System/getenv "CIRUN") (sh-status {} "bin/ci" "cirun-build" "--ensure"))
+  (let [h (host/load-host "test/c/host")
+        root (System/getProperty "user.dir")
+        lib (delay ((requiring-resolve 'arbace.c.runtime/library) h root))
+        w (str root "/.tmp/ci-judge-test-link-symbols")
+        rows (read-string (slurp "test/c/judge/link-symbols.edn"))
+        refused (fn [f] (try (f) (catch arbace.lang.ExceptionInfo x
+                                   (if-let [c (:ci/refused (ex-data x))] {:class c :message (.getMessage x)} (throw x)))))
+        links (fn [us musl]
+                (if musl
+                  (let [r (refused #((resolve 'arbace.c.runtime/link-text) @lib us))] [r r])
+                  [(refused #((resolve 'arbace.c.build/link-text) (mapv (resolve 'arbace.c.build/unit-fragment) us) :own (constantly true)))
+                   (refused #((resolve 'arbace.c.build/program-text) ((resolve 'arbace.c.build/build-program-direct) us :own (constantly true))))]))
+        answer (fn [f text sym]
+                 (if (map? text)
+                   (if (= :link-multiple (:class text))
+                     (str "twice " (-> (:message text) (str/replace #"^the link: (multiple definition of |(a thread-local) definition beside a plain one of )"
+                                                                    (fn [[_ _ t]] (if t "tls " "")))
+                                       (str/replace "," "")))
+                     text)
+                   (do (put-files w {f text})
+                       [(sh-status {} (or (System/getenv "CIRUN") ".tmp/ci/cirun") (str w "/" f))
+                        (when sym (some-> (re-find (re-pattern (str "(?m)^\\(static \\d+ (\\d+) \\d+ \\d+ \"" sym "\"\\)$")) text) second parse-long))])))]
+    (is (= 65 (count rows)))
+    (doseq [[i [nm a b m sym ab ba]] (map-indexed vector rows)]
+      (put-files w {"a.c" (str a "\n") "b.c" (str b "\n") "m.c" (str m "\n")})
+      (let [[a b m :as us] (mapv #(run/read-unit h ["-std=gnu23"] w %) ["a.c" "b.c" "m.c"])]
+        (is (= [:ok :ok :ok] (map :status us)) (str nm ": " (keep :message us)))
+        (doseq [[o us want] [["ab" [m a b] ab] ["ba" [m b a] ba]]]
+          (let [[l d] (links us (str/starts-with? nm "musl: "))]
+            (is (= want (answer (str i o ".nodes") l sym)) (str nm ", " o))
+            (is (= l d) (str nm ", " o ": the two links differ"))))))))
 
 (deftest link-884-run
   ;; queue 885 (884's run/, gcc's answers; after-tags 295 and 296, 884's y's): each program read, linked with musl under its id (C's
