@@ -1984,3 +1984,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Open, on their own branches:** arm64's FPSR as state (Lua's next refusal), the lowering written function by function (Lua's needs more than 8 GB), amd64's Lua and zlib.
 - **doc/core/GUIDE.md**, 182 lines: what the core is, a map of the SPEC, where the code lies, ten commands to run by hand, its words. Overtaken statements of SPEC.md and BACKEND-PILOT.md are marked "(since ...)", none rewritten.
 - **The guide's reader found main red in three light checks** (core-python-sample's record, one unit not canonical, one arm64 row): being cured on main-red-1223; the light ones will run at each landing from then on.
+
+## 2026-12-23 12:25 UTC: The native templates of both processors judged by the machines' tables (crs23-a9b-1223), and one unsafe block back (c2r-e0133-1223)
+
+- **Every template of the native emitters is a unit of machine code** whose instructions are given their meaning by the machine dialect's tables (SPEC §48): amd64 812 of 916 templates judged and arm64 869 of 944, 0 wrong; the rest listed with a reason. 32 of 32 planted faults found on each.
+- **Found by it:** arm64's executables made a signaling float NaN quiet at every load, store and argument in memory, where gcc's moves keep the bits. Cured (CRS23-A9-B13): only what computes may change a NaN's bits; `floatmoves.c` gives gcc's 60 lines on both processors.
+- **Left as is, named:** a float widened to a double keeps a signaling NaN, where gcc's conversion quiets it: it has no node of its own (given to op-corners-1223).
+- **c2r:** the pass that tidies printed Rust dropped the `unsafe` round `&raw mut page.0`, an over-aligned static's field (rustc's E0133); `c2r-objects-judge path` passes again, every planted fault refused.
+- **Owed for the final proofs:** the templates' whole run on both processors (weekly), `native-exe-sample` whole.
