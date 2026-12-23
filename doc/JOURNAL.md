@@ -2610,3 +2610,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Not run:** c2r's steps, the front beyond the five files, and whether normalizing costs more time since it no longer caches inside another normalization.
 - **Left, refused by name:** a const fn's call in a pattern, `const D: Self = Self::C` in a pattern, a discriminant through a type alias as a length, a trait method that returns `impl N`, a macro's `$t:path` under two imports. **Left, accepted though rustc refuses:** a qualified path before a struct pattern's fields (E0658), a constant pattern of a struct whose PartialEq is not derived.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 22:45 UTC: The Rust front takes std's macros again; the gate's steps plan again (rust-front-diff-1223)
+
+- **A red of main cured:** since rust-diff-1223 every std program with `println!`, `print!` or `vec!` was refused on our front's road: `$crate` in std's macros was taken for core.
+- **Silent before, cured:** `x.clone()` of an `x: &(A, B)` (also of `&()`, `&fn(..)` and a reference to a closure) resolved to the clone of the reference, so the reference was copied where the value belongs. Closures in macros' arguments have rustc's numbers.
+- **Kept:** `bin/rust-front std-rows`, in the essential step: 37 bodies of a std program against rustc's MIR, committed beside it, with 3 planted faults. `bin/rust-front mir-diff` compares MIR with rustc's body by body and runs nothing: a quick search, and it says so.
+- **Read by a non-author** at 5be5c03384, over ten programs of about 550 bodies: nothing wrong that the branch brings. Two silent faults that main has were found beside it (a macro's own binding gives its type to an argument of the same name; two function items in the arms of an `if` always call the first): cured on rust-front-diff-2-1223, not here.
+- **Run at 5be5c03384:** the compile check (60 sources, 0 failed); rust-front essential passed, 974 s at a load of 35, 131 s of them the new rows. Not run again after the merge.
+- **The gate:** rehearsal-1223's measured memory had left test/gate/steps.edn refused by the planner (repr-java at 17 GiB without :heavy; Python's two essential checks above the crops' 3 GiB). A `bin/gate` started between 21:42 and now would have stopped at planning. test/gate/audited-test and crops-test see it, and no landing ran them: a landing that changes the gate's tables does from now on. Both pass here.
+- Built as recommended, not ruled by the user.
