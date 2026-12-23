@@ -397,3 +397,26 @@ values on 2,008 sampled angles. A case where repr/scheme's reader reads otherwis
 (`:reader-class`). `bin/repr-scheme check` runs `choices-test` over them, and `report-check` compares the choices' cases
 among the probes and files with Chez's dumps (they agree: the probes' polar numbers are `1@2`'s, `#i0@2`'s and
 `1@1e500`'s, Racket's `base.sls` has `1.1@2.2`).
+
+## 13. (chezscheme)'s printer parameters
+
+si's printer (go/arbace/scm's `WriteValue`) reads none of Chez's printer limits. `print-radix`, `print-length`, `print-level` and
+`print-vector-length` take Chez's values (a radix 2 to 36; `#f` or a count; any value, kept as a boolean), and a print they would
+change is refused by name, an `&assertion` whose who is the limit and whose message is "si's printer does not carry this limit":
+a list, vector or bytevector longer than `print-length`; one nested deeper than `print-level` (the outermost at depth 1; an empty
+vector or bytevector there is printed, as Chez prints it); any vector or bytevector under `print-vector-length` (Chez writes
+`#2vu8(1)` for `(bytevector 1 1)`). These three are `write`'s alone: `display` (and `~a`) prints in full under them, as Chez's
+does (main's reading against the pinned Chez, F1, F2). Under `print-radix`, an exact
+number written (displayed: one whose digits differ), a bytevector with such a byte, and any inexact number. A box's content is
+checked one level down, and a sublist shared by two places is checked at each (crops-silent-1223 and its review's T3 and T4).
+The check is the runtime's: (rnrs)'s `write`, `display` and `put-datum`, and so `format`, `printf`,
+`fprintf` and `pretty-print`, call (chezscheme)'s `check-print` before they print once one of the four parameters has been given
+a value other than its default (`$print-check!`, a primitive of `(psyntax system $all)`); a program that never sets one prints at
+no cost (400,000 interpreted calls of `write` and `display`: 66 ms; once a limit has been set, each print looks the four up,
+about 2 µs a call), and (chezscheme) exports (rnrs)'s own printers, so the two libraries' printers import side by side (the
+review's T1 and T2).
+
+Named limits, not refused: `print-gensym` and `print-brackets` are parameters si's printer does not read (a gensym is written
+with its unique name, `pretty-print` writes parentheses); R7RS's printers ((scheme write)'s `write`, `display`, `write-shared`,
+`write-simple`) do not call the check; a box is printed as si's record of it, not Chez's `#&`; a record's fields are not
+walked. Rows: `si/print-limits` (each limit, Chez's answer beside each line) and `si/chez-rnrs-printers` (the T1 imports).

@@ -151,35 +151,42 @@
 ;; the printer (SPEC.md §2's layout)
 
 (def ^:private readable-names
-  "Each symbol and keyword met: whether its printed text, as a unit's file holds it (UTF-8: a lone surrogate there is ?, abfc's
-  reading of da2b91a180), reads back to it (a cache: a name is judged once; cleared past
-  readable-names-max names, so that a long REPL session does not grow it without bound)."
+  "Each symbol and keyword met: why it has no spelling in a unit's text (name-problem), \"\" when it has one (a cache: a name is
+  judged once; cleared past readable-names-max names, so that a long REPL session does not grow it without bound)."
   (java.util.concurrent.ConcurrentHashMap.))
 
 (def ^:private readable-names-max 200000)
 
-(defn- readable-name? [x]
+(defn name-problem
+  "Why the symbol or keyword X has no spelling in a unit's text, or nil (each name judged once, readable-names): its printed
+  text, as a unit's file holds it (UTF-8: a lone surrogate there is ?, abfc's reading of da2b91a180), does not read back to it;
+  or it holds U+FFFD, the mark every reader leaves for bytes that are no UTF-8 (Java's decoder, Go's), so that a name read from
+  a file of a lone surrogate's bytes (WTF-8's ED A0 80) is refused, not read as another (bound-diff-2-1223: the printer, .aeb and
+  the readers take one spelling of a name or refuse it by name)."
+  [x]
   (let [^java.util.concurrent.ConcurrentHashMap m readable-names
         c (.get m x)]
     (if (some? c)
-      c
-      (let [ok (boolean (try (= x (binding [*read-eval* false] (read-string (String. (.getBytes ^String (pr-str x) "UTF-8") "UTF-8"))))
-                             (catch Exception _ false)))]
+      (when-not (= c "") c)
+      (let [why (cond (not (try (= x (binding [*read-eval* false] (read-string (String. (.getBytes ^String (pr-str x) "UTF-8") "UTF-8"))))
+                                (catch Exception _ false)))
+                      "a name whose text does not read back to it"
+                      (neg? (.indexOf ^String (str x) (int 0xFFFD))) nil
+                      :else "a name holding U+FFFD, the mark a reader leaves for bytes that are no UTF-8")]
         (when (>= (.size m) (long readable-names-max)) (.clear m))
-        (.put m x ok)
-        ok))))
+        (.put m x (or why ""))
+        why))))
 
 (declare pr-into)
 
 (defn- name-text
-  "A symbol's or a keyword's printed text (its str, as pr prints it); one whose text, as a unit's file holds it (UTF-8), does not
-  read back to it is refused (unit-reader-1223, main's ruling 7: every reader of the unit, the Clojure reader and coreread, would
-  take another form there),
-  each name judged once (readable-names)."
+  "A symbol's or a keyword's printed text (its str, as pr prints it); one with no spelling in a unit's text (name-problem) is
+  refused (unit-reader-1223, main's ruling 7: every reader of the unit, the Clojure reader and coreread, would take another form
+  there)."
   ^String [x]
-  (if (readable-name? x)
-    (str x)
-    (throw (ex-info (str "the printer: a name whose text does not read back to it: " (pr-str x)) {:name x}))))
+  (if-let [why (name-problem x)]
+    (throw (ex-info (str "the printer: " why ": " (pr-str x)) {:name x}))
+    (str x)))
 
 (defn- lone-escaped
   "A string's printed text T with each lone surrogate (a UTF-16 half without its other) written as the escape \\uXXXX, upper-case, as
@@ -337,7 +344,7 @@
   [x]
   (cond
     (or (nil? x) (boolean? x) (integer? x) (string? x)) nil
-    (or (symbol? x) (keyword? x)) (when-not (readable-name? x) [x "a name whose text does not read back to it"])
+    (or (symbol? x) (keyword? x)) (when-let [why (name-problem x)] [x why])
     (map? x) (some (fn [[k v]] (or (not-data k) (not-data v))) x)
     (or (seq? x) (vector? x) (set? x)) (some not-data x)
     :else [x (.getName ^Class (class x))]))
@@ -618,6 +625,17 @@
           (not= got v) (str "the string read back is another: " (pr-str got))
           :else nil)))
 
+(defn- lone-name-file
+  "A unit's file whose name holds a lone surrogate's bytes (WTF-8's ED A0 80, which no printer writes: name-problem), read as the
+  kernel reads a file (UTF-8, slurp's decoding): nil when the name is refused by name, else why not (bound-diff-2-1223: read so, the
+  name was s and U+FFFD, another name, with no problem; coreread refuses the same bytes, \"a name that is no UTF-8\")."
+  []
+  (let [b (byte-array (concat (.getBytes "(core/unit {:next-id 2})\n(op [%0] core.const [] :attrs {:value s" "UTF-8")
+                              (map unchecked-byte [0xED 0xA0 0x80]) (.getBytes "} :id 1)\n" "UTF-8")))
+        ps (:problems (read-unit (String. b "UTF-8")))]
+    (when-not (some #(str/includes? % "a name holding U+FFFD") ps)
+      (str "read as another name, not refused: " (pr-str ps)))))
+
 (defn check
   "The samples, the pairs and the controls: [[KIND NAME OK DETAIL] ...]. A control changes a sample's text (:edit), a pair's
   older or newer text (:pair with :edit-old or :edit-new), or a sample's unit in memory (:edit [:in-memory OLD KIND NAME]), judged
@@ -642,7 +660,9 @@
                            (catch Exception e [(str "control: " (.getMessage e))]))
                    hit (some #(when (str/includes? % expect) %) ps)]
                [:control name (boolean hit) (if hit (str "rejected: " hit) (str "not rejected as named (" expect "): " (pr-str ps)))]))]
-    (vec (concat ss [(let [p (lone-problem (text "mlir.core"))] [:sample "a lone surrogate" (nil? p) (or p "mlir.core's string given a lone surrogate, kept and read back: carried")])] prs cs))))
+    (vec (concat ss [(let [p (lone-problem (text "mlir.core"))] [:sample "a lone surrogate" (nil? p) (or p "mlir.core's string given a lone surrogate, kept and read back: carried")])
+                     (let [p (lone-name-file)] [:sample "a name of a lone surrogate's bytes in a file" (nil? p) (or p "read as the kernel reads a file: refused by name (U+FFFD)")])]
+                 prs cs))))
 
 (defn -main [& args]
   (case (first args)
