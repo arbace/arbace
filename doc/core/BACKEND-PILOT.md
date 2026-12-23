@@ -4514,7 +4514,7 @@ output). An uncaught exception's or panic's way out is held by its error output 
 | runtime/atomics | a static's guard entered by four threads, shared_ptr's counts, fences | 0 | 8.1 million | 12.0, 6.3 |
 | runtime/threads | four std::threads that throw and catch at once | 0 | 13.0 million | 15.1, 13.6 |
 | runtime/thread-throw | an exception out of a std::thread | 134 | 958 | 0.5, 1.6 |
-| gxx-dg-run tls/thread_local12e | a thread_local object | 0 | 7 | 0.2, 0.3 |
+| gxx-dg-run tls/thread_local12e | a thread_local object (it names no runtime) | 0 | 7 | 0.2, 0.3 |
 | Rust eval/panics, unwind | panics caught with their payloads, a hook, exit(3); drops while unwinding, a panic out of main | 3, 101 | 823, 1,009 | 2.3, 8.0; 1.8, 6.7 |
 | Rust eval/std, threads, intrinsics | std's collections and more; threads, channels, a panic joined; core's intrinsics | 0 | 1,540, 433,456, 466 | 2.4 to 3.6, 9.3 to 15.7 |
 | Rust synthetic/collections, strings, fmt, errors, drops | HashMap and BTreeMap, String, Vec, format!, Result, Drop | 0 | 776 to 2,630 | 1.8 to 4.0, 7.6 to 18.3 |
@@ -4567,7 +4567,7 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 
 ### 34.8 Left
 
-- The other recorded programs that name a runtime: 17 of gxx-dg-run's 23, and 62 of rsi's 73.
+- The other recorded programs that name a runtime: 18 of gxx-dg-run's 23, samples/decls and layouts, and 62 of rsi's 73.
 - arm64: a run.
 - A program's unit is raised, printed and read back whole: at 2 GiB a Rust program's emission is mostly the collector's. Raised and emitted by function, from the store when it has them, nothing of a runtime would be made twice.
 - The load (§34.4): images in a binary form, or the runtime's own image mapped (P112 (a)). Until then a short program gains nothing by running natively.
