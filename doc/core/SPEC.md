@@ -28913,6 +28913,10 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
   a choice drawn again. Only the operands' own refusals draw again.
 - **Memory is one** (main's ruling on A6's merge): `run`'s `:bytes {ADDRESS BYTE}`, which `ld`, `st`, the atomic accesses, `rmw` and
   `cas` read and write; A6's whole programs run on it too, and an address no section or store gave a byte is refused by name.
+- **A place reaches a row whole** (the ADR cure, after flat's finding): an operand a linked unit gives as `:target` is the address itself,
+  never an offset from the instruction. amd64's rows read it with RIP beside it as 0 (§46.2); arm64's adr and literal rows read it as the
+  address (§47.2), as the branches' rows do. A judge hands a row the same: the address the instruction's bytes name, never the raw
+  immediate, so that a row which adds the instruction's address again differs under the judge as it does under the lowering.
 
 ### 44.9 What is left of the lowering
 
@@ -29002,6 +29006,39 @@ main host's (`.tmp/a6/for-main/`).
 `unboxed` (a single written without its box), `quiet-flt` (flt with feq's exceptions), `fmv-boxed` (fmv.x.w read through the box:
 fp-box fails), `csr-frm` (fcsr's frm field from the wrong bits: fp-csr-rne fails), `rtz-as-rne` (fcvt's rtz taken as RNE).
 
+**The corners** (A6's review, finding 1: about 21 records' corners no generated vector reached, and ten table mutants surviving).
+The sample's runs bind §44.8's hook (`meaning/*corners*`): each generated loop's instruction and every F or D instruction of the
+whole programs records the conditions, comparisons and flags it met, and `corners-row` holds what stays unmet against
+`test/core/mach/riscv64-unmet.edn`, each pin with its reason: an unmet corner not pinned fails, and so does a pin met. What the
+generated programs left is met by `test/core/mach/fp-corners.s`, the table's own program (186 steps, 2,413 instructions), each
+step's value written by hand from the manual's F and D chapters, the oracle staying rv64i at its pin (its run of the program is
+the main host's): fmin and fmax of (+0, −0) and (−0, +0); the conversions to an integer of ±inf and NaN in RTZ and RNE (saturated,
+NV alone) and of −1; fclass of each special class; fcvt.s.d and fcvt.d.s of a sNaN (canonical, NV) and fcvt.s.d's overflow; fsqrt
+of +inf, a sNaN, −1 and −0; a sum's overflow (OF and NX) and inf − inf; feq, flt and fle both ways and with NaNs; fsw and fsd of an
+unboxed cell; and fflags' accrual: NX then an exact addition (NX stays), DZ then NX (both), and every flag set before an
+instruction of each F and D kind (the flags stay, so each record's `(set F (or F ...))` meets its flag both ways). 60 of the 62 F
+and D records meet 638 corners; six stay unmet, pinned: exact-rm's reserved frm in DYN (FCVT_D_S, FCVT_D_W, FCVT_D_WU), an
+illegal instruction that ends a whole program. FSW and FSD meet no corner (their rows have none). The hook's `exc` takes the word
+inside a comparison's corner (feq, flt and fle are watched since §47.6): before, under the hook, fp-box, fp-csr-rne and the
+comparisons' loops were refused ("exc takes one float word").
+
+**The corners' controls**, the mutants that survived the generated programs, each failing fp-corners at its step: `fmin-zero-a`,
+`fmin-zero-b`, `fmax-zero-a`, `fmax-zero-b` (two zeros' min or max the first or the second), `cvt-pinf-lo` and `cvt-ninf-hi` (an
+infinity saturated to the other bound), `fclass-ninf` and `fclass-inf-sign` (−inf's class), `cvt-sd-snan` (fcvt.s.d's NV dropped),
+`nx-set` and `dz-set` (NX or DZ set, not accrued; `dz-set` alone was already caught, by fp-csr's DZ then NX). The sample: 34 rows,
+0 failed, 92 s, 1.2 GiB (the VM, 2026-12-23).
+
+**After rv-crs23-a8-2** (findings 1 and 2). fp-corners.s grows by 72 steps (115 to 186): the conversions to an integer of the floats one
+ulp below 2^31, 2^32, 2^63 and 2^64 (0x4effffff, 0x4f7fffff, 0x5effffff, 0x5f7fffff; 0x41dfffffffffffff, 0x41efffffffffffff,
+0x43dfffffffffffff, 0x43efffffffffffff), each in RTZ and RNE (fcvt.wu.d of 0x41efffffffffffff is 0xffffffff with NX in RTZ, and in RNE
+2^32, saturated with NV alone: only `(exc (ftoi T F i))` after `rint` decides it), and NaNs of a full payload, negative (0xffbfffff,
+0xfff7ffffffffffff): fclass, fcvt.s.d, fcvt.d.s and an integer conversion. **The sample runs with `float/*nan*` bound** (`word-nan`, as
+amd64's judge, §46.3): every float word gives a NaN no RISC-V row gives, so a row that leaves a NaN to the word fails, whichever rows
+anyone thought of. No row of the table differs under it. Controls `cvt-sd-nan-word` and `cvt-ds-nan-word` (fcvt.s.d's and fcvt.d.s's
+`(set d r)`). Failing first: without the binding `cvt-sd-nan-word` passes fp-corners, whose sNaN narrows and quiets to 0x7fc00000
+itself; with it, step 71 fails. `cvt-ds-nan-word` was already caught (step 75: the word keeps the payload). The sample: 36 rows,
+0 failed, 60 s, 1.2 GiB.
+
 ### 45.4 Decisions, built as recommended, not ruled
 
 | | decision | instead of | why |
@@ -29065,7 +29102,8 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - **Every corner both ways** (§44.8's measure): after a record's choices at random come 0, 1, -1 and 32 for its immediate, where one may decide a
   condition, then up to 16 choices, each of which draws 60 states from the seed and keeps those that meet a side not met before; every second one
   has the operands of a choice that met the corner the other way. A trap's side is met by the states that trap. The draw helps: numbers from a few, so
-  that two are equal; the least dividend; a quotient too large; zeros of both signs; infinities; the limits of a conversion.
+  that two are equal; the least dividend; a quotient too large; zeros of both signs; infinities; NaNs of both
+  signs with every bit of their payload; the limits of a conversion.
   **342 corners of 96 records can never be met both ways and are pinned by name, each with its reason** (`test/core/mach/amd64-unmet.edn`: a shift
   by 1 has no count of 0, `bsf` asks about 0 before it counts, ...): a side not met and not pinned fails the step, and so does a pin that is met.
   `:static` conditions, which the operands decide, are tried and not required.
@@ -29074,9 +29112,12 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: 26 faults put in the table (a carry's comparison, a dropped flag, a flag set that stays, a 32-bit write that keeps the upper half, a
-  count not cut, a condition's opposite, one condition and one predicate alone, an exchange that never happens, a lost scale, segment and cut to 32 bits, a bit offset
-  and `ret`'s number with the wrong sign, a wrong push and pop, a direction, a NaN and an integer out of range left to the word, 2^63 in range, the greater of two zeros, an unordered comparison, a ZF never set, `bsf` of 0), each of which the processor must contradict, in the cell named where one is.
+- **Controls**: 37 faults put in the table, each of which the processor must contradict, in the cell named where one is; five more in the lists by
+  name (a record and a corner left out, a record and a corner listed wrongly, another vendor's processor), in the gate's own command. **Each means of the judge
+  was taken out in turn and a control or the step itself failed**, but for one: the random upper half of an address register of 32 bits, which no
+  fault of the table shows, since every such register is read through its 32-bit view.
+- **One processor's word**: the step prints the vendor. `bsf` and `bsr` of 0 follow AMD's manual (CRS23-A7-B2); on another vendor's processor those 12 records are
+  named as not judged by it, and x86i alone judges them. No Intel processor has been asked.
 
 Measured (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; 1,200
 instructions in 6,000 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
@@ -29130,21 +29171,25 @@ registers are empty, and the precision the control word asks for.
 - **`mach-amd64-hello.s`**: a static program that sorts with musl's `qsort`, writes what it sorted and exits.
 - **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`). A system call
   leaves the address after it in RCX, and in R11 the flags, which have no defined value here.
-- **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped.
+- **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
+  bare number for 128 bits.
 
-What it found: the lowering's values of 128 bits, which no riscv64 program has (a slot taken for 16 bytes, a narrow number where a wide one stands); DF,
-which was a flag and so had no value in a called function that copies a string; and `bsf` of 0 (CRS23-A7-B2).
+What it found: the lower or upper half of 128 bits taken of a number that fits a slot, as if it stood in 16 bytes; DF, which was a flag and so had no value in a
+called function that copies a string; and `bsf` of 0 (CRS23-A7-B2). **Eight more changes to the values of 128 bits went out again**: a review found
+that no record held them, and each record of amd64's and arm64's tables, lowered with and without each, gave the same. `instance` refuses any
+other width beside 128 bits, a bare number too, and the lowering relies on it (a control).
 
 ## 47. What arm64's instructions do (CRS23 A8)
 
-`test/core/mach/arm64.edn` in §44's form: the integer instructions a user program meets, 442 records, over the operands of §42.3 (what
-LLVM's MCInst holds: an immediate in its field's units, signed where LLVM signs it; a register its record by name). The floats wait for A6's
-words, merged with A7's (§45).
+`test/core/mach/arm64.edn` in §44's form: the integer instructions a user program meets, 442 records, and the scalar floats of S and D
+registers, 124 (§47.6), over the operands of §42.3 (what LLVM's MCInst holds: an immediate in its field's units, signed where LLVM signs
+it; a register its record by name).
 
 ### 47.1 The state
 
-- **Cells**: X0 to X28, `FP` and `LR` (X29 and X30, the crop's table's names), `SP`, `TPIDR_EL0`, and the flags `N Z C V`. `W0` to `W30`
-  and `WSP` are views of their X register whose write clears the upper half; `XZR` and `WZR` read 0 and drop a write.
+- **Cells**: X0 to X28, `FP` and `LR` (X29 and X30, the crop's table's names), `SP`, `TPIDR_EL0`, Q0 to Q31 (`u128`), and the flags `N Z
+  C V`. `W0` to `W30` and `WSP` are views of their X register whose write clears the upper half; `D0` to `D31` and `S0` to `S31` are the
+  low 64 and 32 bits of their Q register, and a write of either clears the rest of it; `XZR` and `WZR` read 0 and drop a write.
 - **NZCV is cells set like any other.** After a subtraction, `subs`, `cmp`, `sbcs` and `ccmp`, C is 1 when nothing is borrowed, amd64's
   CF's opposite; a logical operation with flags clears C and V.
 - **What the manual leaves open is refused by name** (constrained unpredictable): a base written back that is also the transfer's register,
@@ -29185,7 +29230,8 @@ words, merged with A7's (§45).
 | ldxr, stxr, ldxp, stxp | `reserve-load` and `reserve-store`, of `u128` for an X pair (`lo`, `hi`, `join`) and of `u64` for a W pair |
 | LSE's ld<op>, swp, cas | `rmw` (`ldclr` an `and` with `not`, the signed and unsigned max and min by the type) and `cas`; A acquire, L release, AL `seq_cst` as RISC-V's aqrl; the old value zero-extended into Rt |
 | dmb, dsb | by the option: of loads an acquire fence, of stores a release one (stronger than they ask), else `seq_cst` |
-| adr, adrp, a literal | `pc` plus the operand in bytes, pages of 4096 (from `pc`'s page) or words; §40's cure will give adr and the literal a place (`:to`) and leave adrp a number |
+| adr, a literal | **the place's address whole, as a branch's operand**: `(set d k)`, `(ld T k)`. A linked unit's lowering hands it so (`:target`, §44.6), and so does the judge (§47.3: the instruction's address plus the operand, in bytes for adr and in words for a literal). Before, the row added `pc` (and the words' scale) to a place already whole; the judge, which handed raw immediates, could not see it (flat's finding: `adr x12, 10b` gave an address no function holds). The literal loads of Q and `prfm` (a hint, nothing read) have rows |
+| adrp | `(and pc -4096)` plus the operand in pages: a number in a linked unit too (its slot is no `ref-pc`, §42.2) |
 
 `run` (§44.1) gains what one thread's atomic accesses need: `atomic-load` and `atomic-store` as plain accesses, and `rmw`'s `max` and `min` by
 the type. The exclusive pairs are not run: the statements hold no reservation.
@@ -29195,9 +29241,13 @@ the type. The exclusive pairs are not run: the statements hold no reservation.
 `bin/core-kernel asm-arm64-meaning [V N SEED [RECORD ...]]` (`arbace.kernel.asm.arm64-judge`, A7's judge's shape) gives every record of the
 table V choices of operands and N states from a seed, and runs each three ways: **by the statements, by this processor, by a64i**. It
 writes one static executable, a block a state: X28 points at the state's slot (and is never an operand), the block loads the slot's
-registers, NZCV, TPIDR_EL0, SP and 256 bytes of memory (at a page below the code, so that a literal reaches it), runs the instruction, and
-stores what it left into the same slot, which the end writes out. Compared: the registers, NZCV, TPIDR_EL0, the memory and whether control
-went to the target. The judged bytes must decode to the instruction they were made from. A memory operand's base and index are set so that
+registers, Q0 to Q31 (ldr and str of Q, 16 bytes each), NZCV, TPIDR_EL0, SP and 256 bytes of memory (at a page below the code, so that a
+literal reaches it), runs the instruction, and stores what it left into the same slot, which the end writes out. Compared: the registers,
+the Q registers whole, NZCV, TPIDR_EL0, the memory and whether control went to the target. A float operand's Q register holds, in its low
+bits, a float of the instruction's width: an edge (zeros, ones, halves and ties, infinities, NaNs quiet and signalling of both signs with
+payloads, the least and greatest subnormals and normals, the integers' bounds and their neighbours), a number of any size, one near 1 of a
+whole significand (where a product and a sum round apart), or any bits; the rest of the register any bits. A float's load finds such
+values in memory. The judged bytes must decode to the instruction they were made from. A memory operand's base and index are set so that
 the address falls in the state's memory, SP 16-aligned when it is the base and an atomic access aligned to its size; a branch through a
 register goes to the block's tail; `cas` finds its compared value in memory half the time.
 
@@ -29205,7 +29255,11 @@ register goes to the block's tail; `cas` finds its compared value in memory half
 (4 for its `:static` corners): an even one draws its immediates all 0, all the greatest, all 1, then at random, and no destination the zero
 register; an odd one takes again the operands of a choice that met an unmet corner one way. A directed state's register operands, the
 cells the statements read in the order they read them, are the G-th of every pair of 0, 1, -1, the least and the greatest of their width,
-the first fastest; its NZCV and memory are drawn. What is still not met is printed by record and corner and **pinned by name** in
+the first fastest; its NZCV and memory are drawn. A float read as an S or D register takes its own: below the 49th directed state the
+I-th float is the (d0 + I d1) mod 7-th of +0, -0, +inf, -inf, a signalling NaN, a quiet one and 0.5, d0 d1 the state's digits in base 7
+(an orthogonal array: any two floats of a record meet in each of the 49 pairs, (+0, -0) and (-0, +0), (+inf, -inf), a NaN against
+each); from the 49th on, 0.75, the greatest finite, 2^63, half an ulp of 1 and the least normal halved. A float's comparison (`feq`,
+`flt`, `fle`) is a corner as an integer's is. What is still not met is printed by record and corner and **pinned by name** in
 `test/core/mach/arm64-unmet.edn`, with the records not judged by states: one not pinned fails the step, and a pin that a whole run meets is
 printed as a note.
 
@@ -29216,7 +29270,13 @@ printed as a note.
   statements' fault SIGBUS's 135, no fault 0; the third is asked of the statements alone, which must trap by the words processors differ by.
   The probes' corners count with the states' (an aligned SP base is the other way of SP's fault, and the first directed choice takes a
   probe's operands again for it), and the exclusive records, which no state judges, are judged at their faults.
-- **Controls**: twenty-eight faults put in the table, each of which the processor must contradict, in the cell named where one is: C
+- **Controls**: thirty-seven faults put in the table. **A control is ok when it changed the operation it names and the processor
+  differs in every record it names, one state at least, in the cell named where one is** (main's ruling, 2026-12-23); else it fails the
+  step by name. A changed statement must keep its first two words, (set t X) into (set t Y) (`aimed-elsewhere`), and a fault in a
+  statement replaces the one statement of the row that begins with its words (`replaced`: `[set t]`, `[st]`), never one by its place,
+  which a statement added before it moves: flat's author found 56354e739f's writeback and pre-page aimed by place at `(sp-base b)`,
+  writeback caught by the SP probe's status alone (1 of 128 states) and pre-page's STRXpre half likewise; on the new check both fail
+  ("aimed at another statement"), and re-aimed by the operation they differ in 128 of 128 and 256 of 256. The faults: C
   after a subtraction as amd64's borrow, V not set by an addition, a W write that keeps the upper half, every condition read as its
   opposite, ror taken for asr, an unsigned offset not scaled, a post-index that moves the base before the access, ldrsw's word taken
   unsigned, bl's link its own address, a quotient by 0 left at the dividend; the review's (rv-crs23-a8) eleven at a corner, sdiv by 0 the
@@ -29225,7 +29285,10 @@ printed as a note.
   or printed as not judged: a literal a page off, ui offsets times 4096, an X index shifted by 12 more, pre-index offsets times 4096 (each
   now a refusal of the run, a difference). Without the directed choices, sdiv-min, subs-z, adds-v and cls pass even at the controls' V 4,
   N 16. And three of the alignment faults: SP a multiple of 8 taken, an access across 16 bytes taken by name, an access off its size
-  taken (the processor's SIGBUS, or the statements' missing trap by name).
+  taken (the processor's SIGBUS, or the statements' missing trap by name). And six of the floats: a NaN operand's payload lost (the
+  default NaN for it), fmadd rounded twice, fcmp's unordered given as less, fcvtzs without its saturation, an S write that keeps the rest
+  of its Q register, frintm to nearest. And flat's three (crs23-a8-flat-1223): STPQi's first register stored in place of the second's,
+  a byte dup'd into the lower half alone, dc zva zeroing 32 bytes, not 64.
 - Not judged by states: the exclusive pairs and `clrex` (28 records), and `svc`.
 
 Measured 2026-12-22 on this host's processor: 414 records, 1,242 instructions, **9,936 states (V 3, N 8, seed 7): the processor and a64i
@@ -29235,7 +29298,11 @@ instructions and 11,976 states, the same (4 min 22 s, 2.6 GiB); the gate step
 `core-asm-arm64-meaning` (with the controls): 2 min 35 s, 1.5 GiB. With the alignment faults (2026-12-23): 982 instructions, 3,928
 states and 583 faults asked, 438 of the processor and a64i and 145 of the statements by name, none differing, every corner met, 28
 controls ok: 2 min 56 s, 1.6 GiB; V 3, N 8, seed 7: 1,704 instructions, 13,632 states and the same 583 faults, none differing (6 min
-38 s, 2.9 GiB).
+38 s, 2.9 GiB). With the floats (§47.6): 538 records, 1,483 instructions, 5,932 states and 619 faults (474 of the processor and a64i), none
+differing, every corner met but the 12 pinned (the floats' max and min, which no state reaches), 34 controls ok: 4 min 23 s to 7 min,
+2.1 GiB, as the host is loaded; V 3, N 8, seed 7: 2,359 instructions, 18,872 states, none differing (8 min 54 s, 4.0 GiB). With flat's vector
+records (ed11a508b2): 555 records, 1,546 instructions, 6,184 states and 633 faults, none differing, 37 controls ok (7 min on a loaded
+host, 2.1 GiB).
 
 ### 47.4 Decisions, built as recommended, not ruled
 
@@ -29247,6 +29314,11 @@ controls ok: 2 min 56 s, 1.6 GiB; V 3, N 8, seed 7: 1,704 instructions, 13,632 s
 | CRS23-A8-B4 | X28 reserved by the judge, never an operand | saving a register through memory addressed by an absolute address | arm64 has no absolute addressing; every record is still judged with the 30 others |
 | CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
 | CRS23-A8-B6 | FEAT_CSSC's abs, cnt, ctz, smax and the rest have no rows | rows judged by a64i alone | this host's processor lacks CSSC, and the judge is the hardware |
+| CRS23-A8-B7 | the floats with FPCR as a program finds it: to nearest even, subnormals kept, a NaN operand propagated (DN 0); FPCR and FPSR refused by name, no flags (`exc` unused) | FPCR's fields as cells | main's rule for the three sets; a program that sets FPCR is refused where it does |
+| CRS23-A8-B8 | frint's directed modes written with `rint` and exact sums (`floor`, `trunc`, `away` in the table's definitions) | float words of A8's own | A8 defines no float word; below 2^52 (2^23) where they differ the sums are exact |
+| CRS23-A8-B9 | fcmpe as fcmp | a row that raises on a quiet NaN | no flags are held, so the two leave the same state |
+| CRS23-A8-B10 | Q0 to Q31 whole are cells, D and S views of them that clear the rest | D cells alone | a scalar write clears bits 64 to 127, and the judge sees all 128 |
+| CRS23-A8-B17 | fcvtzs and fcvtzu saturate, and give 0 for a NaN, in the row | the word's value out of range | `ftoi` is defined in range only (§45.1) |
 
 ### 47.5 Programs on the flat dialect (crs23-a8-flat-1223)
 
@@ -29285,6 +29357,9 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
 
 - **`mach-arm64-hello.s`**: a static program that sorts eight numbers with musl's `qsort`, writes each in decimal (udiv, msub, cneg) by
   `svc`, and exits by `svc` with the count its last write returned (15).
+- **`mach-arm64-adr.s`** (the ADR cure): a literal load of each width (w, x, sw, s, d, q, and prfm), then adr back and forward into a
+  block, each place compared with adrp and add's and reached by `br`; a step that differs writes its letter. Failing first, on the rows
+  that added `pc` again: each literal load's run ends in a segmentation fault, and the adr steps in "nothing is decoded at 0x420308".
 - **`mach-arm64-through.s`** (round 2, riscv64's `mach-riscv64-through.s`): a call through a register to a place only the memory says;
   what one function there writes (`writes`, x20) and the one called leaves alone is still the caller's (exit 5).
 - **Refused by name**: Z read after a call (`mach-arm64-flags.s`: "Bcc ... reads Z, which may have no defined value there"; no calling
@@ -29350,6 +29425,39 @@ Numbered from B11, apart from A8's own (B1 to B6 and what A8's floats add).
 | CRS23-A8-B14 | musl's bytes as `.inst` words, the relocated instructions as instructions, linked by Arbace | the object files linked as they are | one source file, as amd64's; the words are checked against the members' but in the relocated fields |
 | CRS23-A8-B15 | the exclusive loop's retry is made by clrex between ldxr and stxr, which makes the processor's stxr fail | contention of two threads | one thread is what the flat dialect runs; a spurious failure on the processor (an interrupt) would add a try, never seen |
 | CRS23-A8-B16 | Q0..Q31 as whole cells of 128 bits, with no B, H, S, D views | the views now | no row reads or writes a part yet; the floats (A8's next) bring them |
+
+### 47.6 The floats
+
+124 records: fmov (register, between general and float registers, immediate), fadd, fsub, fmul, fnmul, fdiv, fsqrt, fmadd, fmsub, fnmadd,
+fnmsub, fneg, fabs, fmax, fmin, fmaxnm, fminnm, fcmp and fcmpe (with a register or 0), fccmp and fccmpe, fcsel, fcvt between S and D,
+scvtf and ucvtf of W and X, fcvtzs and fcvtzu to W and X, frint N, Z, M, P, A, I and X, and the loads and stores of S and D (unsigned
+offset, unscaled, register offset, before and after, pairs, the literal). Half precision (FEAT_FP16) and the vector forms have no rows.
+
+- **Which NaN** (the Arm ARM's FPProcessNaNs, FPCR.DN 0): a signalling NaN operand first, made quiet, then a quiet one, in the operands'
+  order; a NaN of no NaN operand is the default one, positive (0x7fc00000, 0x7ff8000000000000). fmadd's addend comes first, and a quiet
+  addend with infinity times zero gives the default NaN. fmsub, fnmadd and fnmsub negate their operands before (a NaN's sign too), fnmul its
+  product after. fcvt keeps a NaN's sign and the fraction's top bits, made quiet. fsqrt, frint propagate the operand made quiet.
+- **fmax and fmin** put -0 below +0; fmaxnm and fminnm let a quiet NaN give way to the other operand unless it is a quiet NaN too.
+- **fcmp**: NZCV 1000 less, 0110 equal, 0010 greater, 0011 unordered; fccmp the same under its condition, else its immediate.
+- **Conversions**: scvtf and ucvtf `itof` of the signed or unsigned W or X; fcvtzs and fcvtzu towards zero, a NaN 0, out of range the
+  nearest bound; fcvt `fcv`. fmov's immediate imm8 a:b:cdefgh is the sign a, the exponent NOT(b):b...b:cd and the fraction efgh.
+- **frint**: N, I and X `rint` (I and X in FPCR's mode, nearest even); M `floor` (`rint`, less 1 where that is above), P its mirror, Z
+  `floor` of the magnitude with the sign put back, A `rint` of the magnitude plus 1 where it rounded a tie down; a zero keeps its sign.
+- **Judged** (§47.3) as the integer records: an S or D operand's Q register drawn with a float of its width in the low bits, an edge, a
+  number of some size, one near 1, or any bits; the directed states' floats from the orthogonal array of §47.3 (±0, ±inf, both NaNs, 0.5,
+  then 0.75, the greatest finite, 2^63, half an ulp of 1, a subnormal). Twelve corners no state reaches are pinned with their reason: the
+  NaN of fmax's, fmin's, fmaxnm's and fminnm's result (max and min of numbers are never one), and fmaxnm's and fminnm's second operand's
+  (a quiet NaN gives way, so the second is a NaN only when the first is, which is asked before). The floats' controls are §47.3's: six, and five more below.
+- **The edge turn** (rv-crs23-a8-2, finding 1). The directed floats chase corners, and a conversion's bound one ulp off or a NaN's
+  payload bit or sign lost meets every corner as the right row does: four mutants survived 1 4 1 and 4 16 2. So after its corners every
+  record with an S or D operand has an edge turn: choices of N states until each of 16 floats of its width was read (the K-th state's
+  I-th read float the (K + I)-th): the bounds 2^31, 2^32, 2^63 and 2^64 and the greatest float below each, -2^31 and -2^63 and the float
+  beyond each, -1, and NaNs of a full payload, negative and positive, signalling and quiet. Controls, by name: `bound-ulp` (FCVTZSUXDr's
+  bound 0x43dfffffffffffff), `ubound-ulp` (FCVTZUUXDr's 0x43efffffffffffff), `wbound-ulp` (FCVTZSUWSr's 0x4effffff), `nan-down-bit`
+  (nan-down's mask 0x1fffff: bit 50 of the payload lost) and `nan-up-sign` (nan-up's sign dropped). Failing first, at be4de62611's
+  judge, 1 4 1: `bound-ulp`, `ubound-ulp` and `nan-down-bit` pass (0 of 64 or 80 states differ); `wbound-ulp` and `nan-up-sign` are
+  caught by one or two states. With the turn each is caught (1 to 3 states). fpimm32's constant (0x3e000000) one bit off is caught at
+  4 16 2 only: an immediate, which the turn does not draw.
 
 ## 49. Class files evaluated (CRS23, slice A10)
 
