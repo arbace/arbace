@@ -1170,7 +1170,8 @@
 ;; function given the va_list's overflow_arg_area), :indirectbr-next (each destination's token one past its own), :ptrtoint-whole (an
 ;; address truncated by ptrtoint kept whole), :odd-container (an i24's or i40's store writing its container's bytes),
 ;; :layout-any (another data layout taken whatever the module observes); llvm-direct-real-1223's, on llvm-real.ll: :vlane-first (each
-;; lane of a saturating vector operation or of a vector getelementptr computed from its operands' lane 0)
+;; lane of a saturating vector operation or of a vector getelementptr computed from its operands' lane 0); :sj-plain (a call of
+;; setjmp a plain call, no setjmp statement), on llvm-setjmp.ll
 (def ^:dynamic *eh-mutant* nil)
 
 (def ^:private nomatch -2147483647)
@@ -1421,6 +1422,14 @@
   "An instruction's value node e (of the class c): set in its result's slot, or as an effect when it has none."
   [res e c]
   (if res (set-stmt res e) (list 'x (enode c e))))
+
+;; llvm-direct-real-1223: the functions ci's setjmp statement names (go/arbace/ci/natives.ae's setjmp names; C's builder's
+;; setjmp-names), called directly
+(def ^:private setjmp-names #{"setjmp" "_setjmp" "sigsetjmp" "__sigsetjmp"})
+
+(defn- setjmp-call? [inst]
+  (and (seq? inst) (= 'call (first inst))
+       (let [callee (nth inst 2 nil)] (and (global-ref? callee) (contains? setjmp-names (gname callee))))))
 
 (defn- call-stmts [x res]
   (let [[_ ty callee args] x
@@ -1811,14 +1820,24 @@
                                           (for [[r _ _] (get-in @*fn* [:phis l])]
                                             (set-stmt r (read-place (get-in @*fn* [:tmps r]))))
                                           (mapcat (fn [x]
-                                                    (let [inst (if (= (first x) '=) (nth x 2) x)]
-                                                      (cond (= 'phi (first inst)) []
-                                                            (= 'invoke (first inst)) (invoke-stmts x)
-                                                            :else (or (term-stmts inst) (inst-stmts x)))))
+                                                    (let [inst (if (= (first x) '=) (nth x 2) x)
+                                                          ss (cond (= 'phi (first inst)) []
+                                                                   (= 'invoke (first inst)) (invoke-stmts x)
+                                                                   :else (or (term-stmts inst) (inst-stmts x)))]
+                                                      ;; llvm-direct-real-1223: a call of setjmp (returns_twice) is ci's setjmp
+                                                      ;; statement (SjStmt), its own code past the blocks' labels, which a
+                                                      ;; longjmp re-enters, as C's builder makes it (Lua's luaD_rawrunprotected)
+                                                      (if (and (setjmp-call? inst) (not= *eh-mutant* :sj-plain))
+                                                        (let [c (+ 16 (count blocks) (count (:sjs @*fn*)))]
+                                                          (swap! *fn* update :sjs (fnil conj []) c)
+                                                          [(list 'sj c (list 'do (vec ss)))])
+                                                        ss)))
                                                   is))))))))
               st @*fn*
               frame (* 8 (quot (+ (long (:frame st)) 7) 8))]
-          (list 'code fid (:ni st) (:nf st) frame (if variadic 1 0) (if (= rt 'float) 1 0) pnodes (list 'do body)))))))
+          ;; a function that calls setjmp: its body recovers the longjmps to its frame (ci's SjBody), as C's builder's sjbody
+          (list 'code fid (:ni st) (:nf st) frame (if variadic 1 0) (if (= rt 'float) 1 0) pnodes
+                (if (seq (:sjs st)) (list 'sjbody (list 'do body)) (list 'do body))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; globals: their bytes
@@ -2306,7 +2325,9 @@
             ;; CR2's judge on a linked program of megabytes (musl's tables) takes minutes and more than the run's memory: such
             ;; a module is counted, not judged (DIRECT_MAX_NODES, default 2,000,000 bytes)
             (> (count nodes) cap)
-            [:heavy (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES: not judged") 0 back]
+            (do ;; DIRECT_HEAVY_NODES (llvm-direct-real-1223): its node program written still, for a run that is not judged (Lua's)
+                (when (System/getenv "DIRECT_HEAVY_NODES") (spit (str work "/nodes/" id ".nodes") nodes))
+                [:heavy (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES: not judged") 0 back])
             :else
             (let [[cv cwhy] ((requiring-resolve 'arbace.kernel.c/judge) nodes (str id ".nodes") {:crop :llvm :nodes id})]
               (spit (str work "/nodes/" id ".nodes") nodes)
