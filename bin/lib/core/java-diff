@@ -4,6 +4,7 @@
 # Java 26's, line by line (each line carries its program's seed). The roads:
 #   core     the Java forms lowered onto the core and run by its evaluator (arbace.kernel.java, arbace.kernel.corejrt)
 #   interp   the interpreter of the Java forms (arbace.classes.interp; its nodes are the executable's: on an older stage 0 its known faults show)
+#   class    javac's class files lowered onto the core and run by its evaluator (arbace.kernel.jvmeval, §49)
 #   j2g      the forms translated by j2g and compiled by Go
 #   emit     the core's bodies in j2g's place (arbace.kernel.javaemit), in the same program and build as j2g's
 # Usage: bin/core-kernel java-diff [--seeds LO-HI] [--families F,...] [--dir DIR] [--only NAME,...] [--roads R,...] [--jobs N] [--again]
@@ -13,7 +14,6 @@
 #          --roads: default core,interp; j2g and emit build one Go program of all the programs (heavy: HEAVY_MEM_GIB=14
 #            J2G_GOMEMLIMIT=8GiB bin/heavy-lock bin/core-kernel java-diff --roads j2g,emit ...)
 #          --again: the last run's programs, answers and forms, these roads alone
-#        bin/core-kernel java-diff --record NAME...   test/core/javadiff/programs/NAME/Main.java's answer (java 26, by hand) and forms
 # Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/java-diff): src/, forms/, want.txt, out/ROAD.txt, rows.tsv (ROAD NAME VERDICT DETAIL),
 # features.tsv (FEATURE COUNT PROGRAMS). Exit 1 when a road differs. A program javac refuses is the generator's fault, dropped and counted; a
 # road that refuses one names its reason (counted, no fault). JAVA_DIFF_TRACE=1: the trace of an error a program ends with, on core and interp.
@@ -24,7 +24,7 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 cd "$root" || exit 1
 ulimit -c 0
 d=$root/test/core/javadiff w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/java-diff}
-seeds=1-40 fams= dir= only= roads=core,interp jobs=2 again= record=
+seeds=1-40 fams= dir= only= roads=core,interp jobs=2 again=
 while [ $# -gt 0 ]; do
   case $1 in
     --seeds) seeds=$2; shift 2 ;;
@@ -34,12 +34,11 @@ while [ $# -gt 0 ]; do
     --roads) roads=$2; shift 2 ;;
     --jobs) jobs=$2; shift 2 ;;
     --again) again=1; shift ;;
-    --record) shift; record=1 dir=$d/programs only=$*; shift $# ;;
-    *) echo "core-kernel java-diff: [--seeds LO-HI] [--families F,...] [--dir DIR] [--only NAME,...] [--roads R,...] [--jobs N] [--again] | --record NAME..." >&2; exit 2 ;;
+    *) echo "core-kernel java-diff: [--seeds LO-HI] [--families F,...] [--dir DIR] [--only NAME,...] [--roads R,...] [--jobs N] [--again]" >&2; exit 2 ;;
   esac
 done
 [[ $seeds =~ ^[0-9]+-[0-9]+$ ]] || { echo "core-kernel java-diff: --seeds LO-HI are numbers" >&2; exit 2; }
-for r in ${roads//,/ }; do case $r in core|interp|j2g|emit) ;; *) echo "core-kernel java-diff: no road $r (core, interp, j2g, emit)" >&2; exit 2 ;; esac; done
+for r in ${roads//,/ }; do case $r in core|interp|class|j2g|emit) ;; *) echo "core-kernel java-diff: no road $r (core, interp, class, j2g, emit)" >&2; exit 2 ;; esac; done
 case $w in *..*) w= ;; "$root"/.tmp/?*) ;; *) w= ;; esac
 [ -n "$w" ] || { echo "core-kernel java-diff: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
 t0=$(date +%s)
@@ -96,25 +95,17 @@ if [ -z "$again" ]; then
     python3 -I "$d/gen.py" --out "$w/src" --counts "$w/features.tsv" ${fams:+--families "$fams"} "$seeds" || exit 1
     seq "${seeds%-*}" "${seeds#*-}" | sed 's/^/p/' > "$w/names"
   fi
-  if [ -z "$record" ] && [ -n "$dir" ] && answered; then
+  if [ -n "$dir" ] && answered; then
     while read -r n; do echo "== $n"; cat "$dir/$n/Main.out"; done < "$w/names" > "$w/want.txt"
   else java26 || exit 1; fi
   sed 's/^/   dropped /' "$w/dropped" | head -20
   while read -r n; do
-    if [ -z "$record" ] && [ -n "$dir" ] && [ -f "$dir/$n.ae" ]; then cp "$dir/$n.ae" "$w/forms/"; mkdir -p "$w/forms/$n"; cp "$dir/$n/Main.ae" "$w/forms/$n/"; else echo "$n"; fi
+    if [ -n "$dir" ] && [ -f "$dir/$n.ae" ]; then cp "$dir/$n.ae" "$w/forms/"; mkdir -p "$w/forms/$n"; cp "$dir/$n/Main.ae" "$w/forms/$n/"; else echo "$n"; fi
   done < "$w/names" > "$w/unread"
   say "$(wc -l < "$w/names") programs, $(grep -ac . "$w/want.txt") lines of java 26's, $(cut -d/ -f1 "$w/dropped" | sort -u | wc -l) dropped as the generator's faults"
   [ ! -s "$w/unread" ] || { read_forms; say "$(ls "$w"/forms/*.ae | wc -l) read"; }
 else
   grep -P '^read\t' "$w/rows.tsv" > "$w/rows.new"; mv "$w/rows.new" "$w/rows.tsv"
-fi
-if [ -n "$record" ]; then
-  while read -r n; do
-    awk -v n="== $n" '/^== / { on = ($0 == n); next } on' "$w/want.txt" > "$dir/$n/Main.out"
-    [ -f "$w/forms/$n.ae" ] || { echo "core-kernel java-diff: $n not read: $(tail -3 "$w"/read.*.log)" >&2; exit 1; }
-    cp "$w/forms/$n.ae" "$dir/"; cp "$w/forms/$n/Main.ae" "$dir/$n/"
-  done < "$w/names"
-  exit 0
 fi
 (cd "$w/forms" && ls -- *.ae) | sed 's/\.ae$//' | grep -xFf - "$w/names" > "$w/read"
 
@@ -143,6 +134,10 @@ if want_road interp; then
     find "$w/forms-interp" -name Main.ae -exec perl -0pi -e 's/\n\s*:permits \[[^\]]*\]//g; s/\^:sealed //g' {} +
   fi
   evaluated interp "$w/forms-interp" || exit 1; say "interp run"
+fi
+if want_road class; then
+  [ -d "$w/classes" ] || { echo "core-kernel java-diff: no class files (programs with their answers run no javac)" >&2; exit 1; }
+  evaluated class "$w/classes" --class "$root" "$w/classes" || exit 1; say "class run"
 fi
 # compiled: one Go program of every program twice, NAME by j2g and zNAME with the core's bodies (J2G_CORE), what their mains reach
 # of jdk/forms and no compiled namespace, as java-emit's run; a program j2g or Go refuses is taken out by name and the rest translated again

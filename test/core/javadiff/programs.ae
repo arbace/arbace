@@ -1,8 +1,9 @@
 ;; bin/core-kernel java-diff's runs of gen.py's programs by evaluation (doc/core/SPEC.md §24, "Random Java programs over the
 ;; roads"): each NAME's forms (repr/java's, on ARBACE_PATH) required and its Main run, "== NAME" and what it prints; a program
 ;; that does not load is a line "refused: REASON", an error it ends with a line "ended: CLASS", and the next one runs. With
-;; --core CHECKOUT the bodies are lowered onto the core and run by its evaluator, else by the interpreter.
-;;   EXE test/core/javadiff/programs.ae [--core CHECKOUT] NAME...
+;; --core CHECKOUT the bodies are lowered onto the core and run by its evaluator, else by the interpreter; with
+;; --class CHECKOUT DIR what is loaded is DIR/NAME's class files, javac's, lowered onto the core (arbace.kernel.jvmeval).
+;;   EXE test/core/javadiff/programs.ae [--core CHECKOUT | --class CHECKOUT DIR] NAME...
 (ns java-diff.programs
   (:require [arbace.string :as str]))
 
@@ -11,24 +12,36 @@
 
 (defn- one-line [s] (let [s (str/replace (str s) #"\s+" " ")] (subs s 0 (min 300 (count s)))))
 
+(defn- load-files
+  "The class files of DIR/n lowered and loaded: what of them was refused is said."
+  [root dir n]
+  (let [bs (vec (for [^java.io.File f (sort (.listFiles (java.io.File. (str dir "/" n))))]
+                  [(str n "/" (str/replace (.getName f) ".class" "")) (java.nio.file.Files/readAllBytes (.toPath f))]))
+        {:keys [refused]} ((resolve 'arbace.kernel.jvmeval/load-classes!) root bs)]
+    (when (seq refused) (println (str "refused: " (one-line (pr-str (first refused))))))
+    (empty? refused)))
+
+(def ^:private files "[CHECKOUT DIR] of --class." (atom nil))
+
 (defn- run [n]
   (println (str "== " n))
-  (when (try (require (symbol n)) true
+  (when (try (if-let [[root dir] @files] (load-files root dir n) (do (require (symbol n)) true))
              (catch Throwable e
                (let [k (some-> (resolve 'arbace.kernel.java/refused-kind) (apply [e])) c (cause e)]
                  (println (str "refused: " (if k (str "core-refused " (one-line (pr-str k))) (one-line (str (.getName (class c)) ": " (.getMessage c)))))))
                false))
-    (try (eval (list (symbol (str n ".Main") "main") nil))
+    (try (arbace.lang.Reflector/invokeStaticMethod (Class/forName (str n ".Main")) "main" (object-array [nil]))
          (catch Throwable e
            (.println System/out (str "ended: " (.getName (class (cause e))) (let [t (first (.getStackTrace (cause e)))] (when (System/getenv "JAVA_DIFF_TRACE") (.printStackTrace (cause e)) (str " at " t))))))))
   (flush)
   (.flush System/out))
 
-(let [[a b & more] *command-line-args*
-      names (if (= a "--core") more *command-line-args*)]
-  (when (= a "--core")
-    (require 'arbace.kernel.java)
-    ((resolve 'arbace.kernel.java/install!) b))
+(let [[a b c & more :as args] *command-line-args*
+      names (case a "--core" (drop 2 args) "--class" more args)]
+  (case a
+    "--core" (do (require 'arbace.kernel.java) ((resolve 'arbace.kernel.java/install!) b))
+    "--class" (do (require 'arbace.kernel.jvmeval) (reset! files [b c]))
+    nil)
   (binding [*print-length* nil *print-level* nil]
     (run! run names))
   (flush)
