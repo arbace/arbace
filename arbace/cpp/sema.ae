@@ -10005,6 +10005,7 @@
 ;; cpp-diff-1223: the code generator had judged few operands, so that a requirement, `requires { x++; }` of a const int or `x % 2` of
 ;; a double, was satisfied that is not, and the wrong branch or overload taken
 (def ^:dynamic *in-requirement* false)
+(defn- judging? "Whether an ill-formed initialization is to be refused: the checker's unit, a requirement's expression." [] (or (checking?) *in-requirement*))
 
 ;; Implicit conversion sequences: {:rank 0 exact, 1 promotion, 2 conversion, 3 user-defined, 4 ellipsis, :sub n}
 
@@ -10198,7 +10199,9 @@
   convert to `t` by the best rank, an exact match or a promotion, which no tie-breaker separates (conversion/ambig1.C's operator
   char and operator short to int, lookup/conv-1.C's operator int of two bases)."
   [id t explicit? & [obj-c]]
-  (when (checking?)
+  ;; (cpp-diff-1223: the code generator's too, by any rank: f(int) and f(unsigned char) for an object of `operator int` and
+  ;; `operator double`, whose conversion to unsigned char is ambiguous, no better and no worse than the other's, [over.best.ics]/10)
+  (do
     (let [cands (for [fid (distinct (conv-fns id))
                       :let [f (fnd fid)] :when (or explicit? (not (:explicit f)))
                       :when (or (not obj-c) (:cq f) (:cq (:ty f)))
@@ -10214,7 +10217,7 @@
                   [r fid (boolean (or (:cq f) (:cq (:ty f))))])
           best (when (seq cands) (reduce min (map first cands)))
           tied (filter #(= best (first %)) cands)]
-      (boolean (and best (<= (long best) 1) (>= (count tied) 2) (empty? (conv-specs id t))
+      (boolean (and best (or (not (checking?)) (<= (long best) 1)) (>= (count tied) 2) (empty? (conv-specs id t))
                     (= 1 (count (distinct (map #(nth % 2) tied)))))))))
 
 (defn- ref-conv-for
@@ -10782,7 +10785,7 @@
                                ;; (queue 518, the checker: an argument's ambiguous conversion sequence, ics's :amb, used by the
                                ;; function chosen, [over.best.ics]/10: GCC's "conversion from 'long int' to 'A' is ambiguous";
                                ;; trusted as the CX12 rule below trusts a choice, the only viable function)
-                               _ (when (and (checking?) (= 1 (count viable)) (some :amb (second (first best))))
+                               _ (when (and (or (not (checking?)) (= 1 (count viable))) (some :amb (second (first best))))
                                    (fail :overload "ambiguous call (an ambiguous user-defined conversion of an argument of " (:name f) ")"))]
                            ;; CX12 (the checker): the best viable function deleted ([dcl.fct.def.delete]/2; clang's
                            ;; err_ovl_deleted_call, err_ovl_deleted_special_init), when it was the only viable one: the
@@ -11009,7 +11012,7 @@
                                        ;; of abstract type 'A'", at the call; other/abstract8.C's `g(a)`, which an ambiguity of `a` had
                                        ;; answered before)
                                        (when (checking?) (when-let [at (some-> *at* deref)] (cx-abstract! (nth ps i) at "parameter")))
-                                       (binding [*cx-copy-list* (or *cx-copy-list* (and (checking?) (= :init-list (:op a))))] (init-for (nth ps i) a ctx :copy)))
+                                       (binding [*cx-copy-list* (or *cx-copy-list* (and (judging?) (= :init-list (:op a))))] (init-for (nth ps i) a ctx :copy)))
                                    (let [a (rv a)]
                                                                                            ;; [expr.call]/12: a class argument through the ellipsis is
                                                                                            ;; conditionally-supported; clang passes a trivially copyable and
@@ -11781,7 +11784,7 @@
   "Queue 492: the constructor a list-initialization `r` of class type `t` chose, when explicit in a copy-list-initialization
   (*cx-copy-list*): GCC's \"converting to 'A' from initializer list would use explicit constructor\"; else `r`."
   [t r]
-  (when (and (checking?) *cx-copy-list* (map? r) (= :ctor (:i r)))
+  (when (and (judging?) *cx-copy-list* (map? r) (= :ctor (:i r)))
     (when-let [f (some-> (:fn r) fnd)]
       ;; (a conditional explicit-specifier, explicit(e), and a template's specialization not judged: a value the slice
       ;; cannot evaluate counts as explicit, explicit-spec)
@@ -11986,7 +11989,7 @@
         ;; (cpp-decl2, the checker: copy-initialization from another type considers the converting constructors alone,
         ;; [over.match.copy]/1.1, [class.conv.ctor]/2: an explicit constructor chosen, none of the others viable, is GCC's
         ;; "conversion from 'int' to non-scalar type 'A' requested"; cpp0x/nsdmi3.C's default member initializer `A a1 = 1;`)
-        (when (and (checking?) (map? r) (= :ctor (:i r)))
+        (when (and (judging?) (map? r) (= :ctor (:i r)))
           (let [f (some-> (:fn r) fnd)]
             (when (and f (:explicit f) (:explicit-sure f) (:node f))
               (let [others (remove #(:explicit (fnd %)) (ctor-candidates id))]
@@ -12858,7 +12861,7 @@
               ;; (cpp-sema-tmpl, the checker: [dcl.init.aggr]/9 (C++23 /10), a braced list holds no more initializer-clauses than
               ;; the array has elements: GCC's "too many initializers for 'const short int [1]'", a mem-initializer's too;
               ;; cpp0x/initlist21.C's `data {1,2}` of `const short data[1]`; no GNU designator among them)
-              _ (when (and (checking?) (integer? (:n tu)) (> (count items) (long (:n tu))) (not (:vla tu))
+              _ (when (and (judging?) (integer? (:n tu)) (> (count items) (long (:n tu))) (not (:vla tu))
                            (not (and (= 1 (count items)) (= :str (:op (first items)))))
                            (not-any? #(and (map? %) (or (:desig %) (:index %) (:range-desig %))) items)
                            (not (:desig src)))
@@ -12941,7 +12944,7 @@
                                                           ;; designated `.x{...}`, a direct-list-initialization: cpp2a/desig30.C's
                                                           ;; `Aggr{.x = {}}` of `explicit X()`)
                                                           (binding [*cx-copy-list* (let [it (nth items i)]
-                                                                                     (cond (not (and (checking?) (map? it) (= :init-list (:op it)) (abi/class? (abi/unq (:ty s))))) *cx-copy-list*
+                                                                                     (cond (not (and (judging?) (map? it) (= :init-list (:op it)) (abi/class? (abi/unq (:ty s))))) *cx-copy-list*
                                                                                            (:dlist it) false
                                                                                            :else (or *cx-copy-list* true)))]
                                                             (init-for (:ty s) (nth items i) ctx :copy)))
