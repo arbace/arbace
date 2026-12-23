@@ -231,26 +231,38 @@ the case's (gc's).\n"
 ;; ---------------------------------------------------------------------------------------
 ;; range over functions (§4.10)
 
+;; a loop's state: its body not running; running, or left by a panic; left for good; f returned
+(go/const
+  [^int rangeReady 0]
+  [^int rangePanic 1]
+  [^int rangeDone 2]
+  [^int rangeExhausted 3])
+
 (go/func RangeFunc
   "RangeFunc is range over function f (of type ft) with a yield of type yt: the yield closure
 runs the loop's body in the enclosing frame (bind assigning the iteration's values, given in
 temporaries ts, by the yield's parameters' kinds), true to go on; a break, return or outer jump
 ends the loop (the yield then false), done when f returns. A yield called after it returned
-false panics with gc's message.\n"
+false, by a loop left by a panic or after f returned panics with gc's message, and so does a loop body's panic f
+recovered and did not go on with (gc's state of the loop, cmd/compile/internal/rangefunc: ready, running or left by a
+panic, done, exhausted).\n"
   ^Stmt [^R f ^{:tag (* Type)} ft ^{:tag (* Type)} yt ^{:tag (slice int32)} ts ^Stmt bind ^Stmt body ^Ctl brk ^Ctl cont]
   (let [(values n ps rs) (slotCounts yt)]
     (fn ^Ctl [^{:tag (* Frame)} fr]
-      (let [done false
-            exited false
+      (let [state rangeReady
             pending (conv Ctl 0)
             yf (NewFunc "range-func" "" nil)
             code (addr (lit Code :NI (aget n 0) :NF (aget n 1) :NS (aget n 2) :NR (aget n 3)))]
         (set! (.-Body code)
               (fn ^Ctl [^{:tag (* Frame)} nf]
-                (when done
-                  (if exited
-                    (panic (lit RuntimeError "range function continued iteration after whole loop exit"))
-                    (panic (lit RuntimeError "range function continued iteration after function for loop body returned false"))))
+                (switch state
+                  (case [rangeDone]
+                    (panic (lit RuntimeError "range function continued iteration after function for loop body returned false")))
+                  (case [rangePanic]
+                    (panic (lit RuntimeError "range function continued iteration after loop body panic")))
+                  (case [rangeExhausted]
+                    (panic (lit RuntimeError "range function continued iteration after whole loop exit"))))
+                (set! state rangePanic)
                 (range [i p (.-Ins yt)]
                   (switch (.-K p)
                     (case [\I] (aset (.-I fr) (aget ts i) (aget (.-I nf) (aget ps i))))
@@ -261,8 +273,9 @@ false panics with gc's message.\n"
                   (bind fr))
                 (let [c (body fr)
                       more true]
+                  (set! state rangeReady)
                   (when (and (!= c 0) (!= c cont))
-                    (set! done true)
+                    (set! state rangeDone)
                     (set! more false)
                     (when (!= c brk)
                       (set! pending c)))
@@ -274,7 +287,9 @@ false panics with gc's message.\n"
               (values nf m) (callValue fr (f fr) ft (lit (slice Setter) arg))]
           (set! _ nf)
           (.restore (.-Th fr) m))
-        (set! done true)
-        (set! exited true)
+        ;; the body panicked and f, or what f called, recovered it and returned (gc's RF_MISSING_PANIC)
+        (when (== state rangePanic)
+          (panic (lit RuntimeError "range function recovered a loop body panic and did not resume panicking")))
+        (set! state rangeExhausted)
         pending))))
 
