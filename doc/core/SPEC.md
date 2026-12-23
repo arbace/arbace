@@ -30404,6 +30404,12 @@ bytes (`(atomic u64 b)`, `(atomic u128 b)`), stores Rt:Rt+1 when equal, and puts
   refuses, and `:least` is neg's at 64 bits or fewer. `:least`'s reference value was `(bit-shift-left 1 (dec w))`, whose shift a long
   masks to 63, so at 128 it would have been 2^128 - 2^63 and not 2^127 (the review of 5c5f0c2c50); it is a BigInteger's shift now,
   the same number at every width up to 64.
+- **`wide-run`, the meaning verb's check of `run` at 128 bits** (arm64-judge, with the controls; the review's MEDIUM: the cures beyond
+  `cas` had no check in the tree): the probe's five values on `:mem` with 2^64 + 2 at 16 (a u128 store, an rmw add, xchg and max, an
+  equal cas), an rmw max of i128 with 1 over 2^127 (negative, so 1), and a u128 div by 0, each a control line. The reader's mutant mm13
+  (`store` taking the lower 64 at 128, and `exact`'s i128 sign deleted) fails all seven. `exact`'s deletion alone fails the i128 row.
+  **A u128 div or rem by 0** threw BigInteger's "divide by zero" (the reader's note, older than A8c); `wide-fold` refuses it by name now,
+  "run: no div of 128 bits by 0", as `fold` has no meaning for it at 64 bits.
 - **Controls**: `casp-halves` (the old pair into Rs and Rs+1 swapped; CASPX and CASPALW: 141 of 144 states differ) and `casp-low` (the
   pair compared by its lower half alone; CASPALX and CASPW: 43 of 144, in memory).
 

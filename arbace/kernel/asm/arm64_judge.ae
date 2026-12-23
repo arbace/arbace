@@ -827,6 +827,27 @@
      (vec (concat (for [r (keys pn) :when (not (contains? none r))] [:none r])
                   (for [[r cs] pg c (keys cs) :when (not (some #(= c (k/pr-data %)) (get gaps r)))] [:gap r c])))]))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; `run` at 128 bits on :mem's whole words (§47.8; the review of 5c5f0c2c50): what no row reaches, but norm, exact and wide-fold must hold
+
+(defn wide-run
+  "[[NAME OK GOT] ...]: statements of 128 bits run on :mem, 2^64 + 2 at 16 (2^127, an i128's least, for the signed max), each against the
+  number its operation means; a division by 0 refused by name."
+  []
+  (let [p (fn [hi lo] (.add (.shiftLeft (biginteger hi) 64) (biginteger lo))) big (p 1 2) least (.shiftLeft BigInteger/ONE 127)
+        refused "refused: run: no div of 128 bits by 0"]
+    (vec (for [[nm ss mem want] [["a u128 store of (join 1 2)" '[(st u128 16 (join 1 2))] {} big]
+                                  ["an rmw add of 1" '[(let (tmp 0) (rmw add u128 relaxed 16 (join 0 1)))] {16 big} (p 1 3)]
+                                  ["an rmw xchg of (join 3 4)" '[(let (tmp 0) (rmw xchg u128 relaxed 16 (join 3 4)))] {16 big} (p 3 4)]
+                                  ["an rmw max of u128 with 1" '[(let (tmp 0) (rmw max u128 relaxed 16 (join 0 1)))] {16 big} big]
+                                  ["a cas found equal, (join 5 6) stored" '[(let (tmp 0) (cas u128 relaxed 16 (join 1 2) (join 5 6)))] {16 big} (p 5 6)]
+                                  ["an rmw max of i128 with 1, 2^127 negative" '[(let (tmp 0) (rmw max i128 relaxed 16 (join 0 1)))] {16 least} (p 0 1)]
+                                  ["a u128 div by 0" '[(st u128 16 (div u128 (join 1 2) (join 0 0)))] {} refused]]
+               :let [got (try (get-in (m/run ss {:mem mem}) [:mem 16])
+                              (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) (str "refused: " (.getMessage e)) (str "threw: " (.getMessage e))))
+                              (catch Throwable e (str "threw: " (.getMessage e))))]]
+           [nm (= want got) (if (string? got) got (k/pr-data got))]))))
+
 (defn -main
   "ROOT WORK A64I V N SEED [controls] [RECORD ...]"
   [root work a64i v n seed & more]
@@ -838,7 +859,8 @@
         [fresh stale] (pinned root none gaps)
         ;; a run of some records leaves the others' pins unmet: only a whole run says a pin is stale
         stale (when-not (seq insns) stale)
-        cs (when controls? (controls t opts))]
+        ;; with the controls, `run` at 128 bits on :mem (wide-run), each a control of its own
+        cs (when controls? (into (controls t opts) (for [[nm ok got] (wide-run)] ["wide-run" nm ok got])))]
     (doseq [[why xs] (sort-by (comp - count val) (group-by val none))] (println "   not judged:" (count xs) why (k/pr-data (vec (take 8 (map key xs))))))
     (println "   alignment faults:" probed "states, of which" asked "asked of the processor and" (- (long probed) (long asked)) "by name (§47.1)")
     (println "   corners not met:" (count (mapcat val gaps)) "in" (count gaps) "records, every one pinned but" (count fresh))
