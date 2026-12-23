@@ -190,43 +190,16 @@
       (.put by n (conj (or (.get by n) []) [s (:weak d)])))
     {:dir dir :index ix :by-name by :checked (ConcurrentHashMap.)}))
 
-;; The constructors (LLVM.md §11): made when ci's builder did not run __attribute__((constructor)) functions (it does since queue
-;; 870, a destructor's too, after this _init). The lowering makes llvm.global_ctors such wrappers (cx$ctor$N, static, LLVM.md §8). Before a unit is checked, each is renamed to a name of the
-;; program's own (cx$init$TAG$N) and made external; build-linked adds a unit defining musl's _init (which __libc_start_main
-;; calls before main: its own is a weak dummy), calling them as the linker's .init_array orders them: by priority, then the
-;; unprioritized ones, each group in link order.
+;; The constructors and destructors (LLVM.md §11): the lowering's are C's (arbace.cpp.lower/structors), and ci's builder puts every linked
+;; unit's in .init_array and .fini_array (arbace.c.build's cdtor-arrays!), which musl's start and exit run; until llvm-composed-1223 a
+;; unit defining musl's _init called the constructors, made when ci's builder ran none.
 
-(defn- ctor-attr
-  "A c/defn name's constructor attribute: nil, or its priority (65536 when it has none, after every priority)."
+(defn- structor?
+  "Whether a c/defn's name has a constructor's or destructor's attribute."
   [m]
   (some (fn [a] (when (and (seq? a) (= '__attribute__ (first a)))
-                  (some (fn [x] (cond (= 'constructor x) 65536
-                                      (and (vector? x) (= 'constructor (first x))) (long (second x))))
-                        (rest a))))
+                  (some #(contains? '#{constructor destructor} (if (vector? %) (first %) %)) (rest a))))
         (:c/decl-attrs m)))
-
-(defn ctors
-  "A read's top-level forms with its constructors renamed (TAG distinguishes the units): [forms [[priority name] ...]]."
-  [forms ^String tag]
-  (let [acc (java.util.ArrayList.)
-        tag (str/replace tag #"[^A-Za-z0-9_]" "_")
-        fs (mapv (fn [f]
-                   (if (and (seq? f) (= 'c/defn (first f)))
-                     (let [nm (second f) m (meta nm)]
-                       (if-let [pr (ctor-attr m)]
-                         (let [n2 (symbol (str "cx$init$" tag "$" (name nm)))]
-                           (.add acc [pr (name n2)])
-                           (apply list (first f) (with-meta n2 (-> m (dissoc :static) (update :c/decl-attrs #(vec (remove (fn [a] (and (seq? a) (some #{'constructor} (map (fn [x] (if (vector? x) (first x) x)) (rest a))))) %)))))
-                                  (drop 2 f)))
-                         f))
-                     f))
-                 forms)]
-    [fs (vec acc)]))
-
-(defn- with-ctors
-  "A read with its constructors renamed (ctors), the list kept as :ctors."
-  [rd tag]
-  (let [[fs cs] (ctors (:forms rd) tag)] (assoc rd :forms fs :ctors cs)))
 
 (declare check-lib-unit)
 
@@ -241,7 +214,7 @@
 (defn- check-lib-unit
   [h lib ^String nm]
   (do
-      (let [rd (with-ctors (load-unit (:dir lib) nm) (str (.getName (File. ^String (:dir lib))) "_" nm))
+      (let [rd (load-unit (:dir lib) nm)
             u (assoc (crun/check-read h (host/file-config opts "gnu23") rd) :src nm)]
         (when (seq (:errors u))
           (throw (ex-info (str "the library unit " nm " does not check: " (str/join "; " (take 2 (:errors u)))
@@ -284,8 +257,8 @@
 
 (defn prune
   "The library units' forms cut to the definitions the program reaches (a linker's --gc-sections for ci, CX8): every form that
-  defines nothing is kept (types, declarations, assertions, groups), and its references are roots, as are `roots` (the names
-  the program's own units and musl's reference, the constructors); a name referenced in a unit is its own definition there
+  defines nothing is kept (types, declarations, assertions, groups), as is a constructor or destructor (ld's KEEP of the arrays),
+  and their references are roots, as are `roots` (the names the program's own units and musl's reference); a name referenced in a unit is its own definition there
   when it has one (static or not), else every external definition of the name in the units. units: checked units; returns
   them with :rd's :forms cut (the forms are the checked ones, so the checker's results still hold)."
   [units roots]
@@ -308,28 +281,14 @@
                           (doseq [i is] (mark! u i))
                           (doseq [[v i] (.get global nm)] (mark! v i))))]
     (doseq [r roots] (ref! nil r))
-    (doseq [u (range n) [i f] (map-indexed vector (forms u)) :when (nil? (def-name f))] (mark! u i))
+    (doseq [u (range n) [i f] (map-indexed vector (forms u))
+            :when (or (nil? (def-name f)) (and (= 'c/defn (first f)) (structor? (meta (second f)))))]
+      (mark! u i))
     (while (not (.isEmpty q))
       (let [[u i] (.poll q)]
         (doseq [r (musl/refs [((forms u) i)])] (ref! u r))))
     (mapv (fn [u cu] (assoc-in cu [:rd :forms] (vec (keep-indexed (fn [i f] (when (.contains ^HashSet (keep u) i) f)) (forms u)))))
           (range n) units)))
-
-(defn- init-unit
-  "The checked unit defining _init, which calls the constructors named, in order."
-  [h names]
-  (let [f (File/createTempFile "cppi-init" ".c")
-        text (str (str/join (for [n names] (str "void " n "(void);\n")))
-                  "void _init(void) {\n" (str/join (for [n names] (str "  " n "();\n"))) "}\n")]
-    (try
-      (spit f text)
-      (let [fc (host/file-config opts "gnu23")
-            rd (rc/read-c (host/config h fc (.getParent f)) fc (.getName f) false)
-            u (crun/check-read h fc rd)]
-        (when (or (:error rd) (seq (:errors u)))
-          (throw (ex-info (str "the constructors' unit does not check: " (or (:error rd) (:errors u))) {:ci/refused :init})))
-        u)
-      (finally (.delete f)))))
 
 (defn- lib-key
   "A library directory's key for ci's prebuilt runtime: its index's and key file's digest."
@@ -348,12 +307,13 @@
   [h lib]
   (let [dir (:dir lib)]
     (rtm/prebuilt lib (System/getProperty "user.dir")
-                  (str "cpp-" (subs (lib-key (.getCanonicalPath (File. ^String dir))) 0 12)) (lib-key dir)
+                  ;; (cdtors: the fragments hold their constructors in :cdtors; before llvm-composed-1223 renamed ones beside them)
+                  (str "cpp-" (subs (lib-key (.getCanonicalPath (File. ^String dir))) 0 12)) (str (lib-key dir) " cdtors")
                   #(check-lib-unit h lib %))))
 
 (defn build-linked-prebuilt
   "build-linked's node program text with ci's prebuilt runtime (doc/C23-SURVEY.md, \"As built: ci's prebuilt runtime\"): the
-  program's units and the constructors' unit built into fragments, the libraries' fragments made once (cached), the C++
+  program's units built into fragments, the libraries' fragments made once (cached), the C++
   libraries' candidates cut at the link to what the program reaches (arbace.c.build/link-text's :prune, as prune cut the forms)."
   [h libs units]
   (let [pdefs (set (mapcat #(keys (musl/unit-defs (:forms (:rd %)))) units))
@@ -365,15 +325,13 @@
         t0 (System/nanoTime)
         lfs (mapv (fn [[lib s]] (rtm/lib-fragment lib s)) linked)
         t1 (System/nanoTime)
-        cs (concat (mapcat #(:ctors (:rd %)) units) (mapcat :ctors lfs))
-        init (when (seq cs) (init-unit h (map second (sort-by first cs))))
-        pre (cond-> (mapv build/unit-fragment units) init (conj (build/unit-fragment init)))
+        pre (mapv build/unit-fragment units)
         n (count pre)
         prune (set (keep-indexed (fn [i [lib]] (when-not (:root lib) (+ n i))) linked))
         t2 (System/nanoTime)
         text (build/link-text (into pre lfs) :libc-start true
                               :prune (when-not (System/getenv "CPPI_NO_PRUNE") prune)
-                              :roots (concat (map second cs) ["main" "_init"]))]
+                              :roots ["main" "_init"])]
     (when trace
       (binding [*out* *err*]
         (println (format "cppi: library fragments %.1f s, the program's %.1f s, linked %.1f s; %d bytes" (/ (- t1 t0) 1e9)
@@ -393,19 +351,17 @@
         t0 (System/nanoTime)
         us (mapv (fn [[lib s]] (if (:root lib) (musl/checked-unit lib s) (checked-lib-unit h lib s))) linked)
         t1 (System/nanoTime)
-        cs (mapcat #(:ctors (:rd %)) (concat units us))
         ;; the C++ libraries' units cut to what the program reaches (musl's kept whole: ci's builder may call its functions)
         cpp? (mapv (fn [[lib]] (not (:root lib))) linked)
         musl-us (keep-indexed (fn [i u] (when-not (cpp? i) u)) us)
-        roots (concat (map second cs) ["main" "_init"]
+        roots (concat ["main" "_init"]
                       (mapcat #(musl/refs (concat (:forms (:rd %)) (mapcat :forms (vals (:units (:rd %)))))) (concat units musl-us)))
         pruned (if (System/getenv "CPPI_NO_PRUNE") (keep-indexed (fn [i u] (when (cpp? i) u)) us)
                    (prune (vec (keep-indexed (fn [i u] (when (cpp? i) u)) us)) roots))
         us (let [pq (java.util.ArrayDeque. ^java.util.Collection (vec pruned))]
-             (mapv (fn [i u] (if (cpp? i) (.poll pq) u)) (range (count us)) us))
-        init (when (seq cs) (init-unit h (map second (sort-by first cs))))]
+             (mapv (fn [i u] (if (cpp? i) (.poll pq) u)) (range (count us)) us))]
     (let [t2 (System/nanoTime)
-          r (build/build-program (cond-> (vec units) init (conj init) true (into us)) :libc-start true)]
+          r (build/build-program (into (vec units) us) :libc-start true)]
       (when (System/getenv "CPPI_TRACE")
         (binding [*out* *err*]
           (println (format "cppi: units checked %.1f s, pruned %.1f s, built %.1f s; forms %d of %d" (/ (- t1 t0) 1e9) (/ (- t2 t1) 1e9)
@@ -444,7 +400,7 @@
     (vec out)))
 
 (defn read-program
-  "A program's lowered C read and checked (arbace.c.run/read-unit's, its constructors renamed): a unit with :status :ok, or
+  "A program's lowered C read and checked (arbace.c.run/read-unit's): a unit with :status :ok, or
   {:status :read-error|:read-refused|:check-error :message}."
   [h ^File f]
   (let [fc (host/file-config opts "gnu23")
@@ -452,7 +408,7 @@
     (cond
       (:error rd) {:status :read-error :message (str/join "; " (take 3 (:error rd)))}
       (:refused rd) {:status :read-refused :message (str (name (:refused rd)) ": " (:message rd))}
-      :else (let [u (crun/check-read h fc (with-ctors rd "p"))]
+      :else (let [u (crun/check-read h fc rd)]
               (if (seq (:errors u))
                 (assoc u :status :check-error :message (str (str/join "; " (take 3 (:errors u)))
                                                             (when (crun/uses-long-double? (:forms rd)) " uses-long-double")))
@@ -469,8 +425,8 @@
 
 (defn- build-one
   "One program: its IR lowered (a path ending in .ll; else the path is lowered C already), the lowered C read and checked,
-  linked, built: [status class message flags seconds cmds], seconds \"LOWER+BUILD\"."
-  [h libs-of ^String path]
+  linked (with the program's other units, lowered C, MORE), built: [status class message flags seconds cmds], seconds \"LOWER+BUILD\"."
+  [h libs-of ^String path & more]
   (let [ll path
         t0 (System/nanoTime)
         refused (when (str/ends-with? path ".ll") (lower-ll path))
@@ -478,7 +434,8 @@
         t0 (System/nanoTime)
         path (if (str/ends-with? path ".ll") (str (.getParent (File. path)) "/lowered.c") path)
         f (File. path)
-        u (when-not refused (read-program h f))
+        us (when-not refused (mapv #(read-program h (File. ^String %)) (cons path more)))
+        u (or (first (filter #(not= :ok (:status %)) us)) (first us))
         secs (fn [t] (str ls "+" (secs t)))]
     (cond
       refused (conj refused "" ls nil)
@@ -488,7 +445,7 @@
             ;; the flags, space-separated: long-double, va-arg=NAME,NAME (the judge's)
             ld (str/join " " (remove nil? [(when (crun/uses-long-double? (:forms (:rd u))) "long-double")
                                            (when va (str "va-arg=" (str/join "," va)))]))
-            r (try {:cmds (build-linked h (libs-of) [u])}
+            r (try {:cmds (build-linked h (libs-of) us)}
                    (catch arbace.lang.ExceptionInfo e
                      (if-let [c (:ci/refused (ex-data e))]
                        {:refused c :message (.getMessage e)}
@@ -579,7 +536,7 @@
 
 (defn -main
   "bin/cppi's ci steps: read-lib DIR LIST THREADS, lower-lib DIR LIST THREADS, c-unit LIST, check-c LIST THREADS, nodes-list WORK LIST RTLIB THREADS, compile-list OUT LIST RTLIB THREADS,
-  nodes RTLIB EXTRA-LIB OUT LOWERED.C."
+  nodes RTLIB EXTRA-LIB OUT LOWERED.C ... (one program's units)."
   [verb & args]
   ;; CP400 (a) (taken overnight, round 52; RIND4 (a)'s for C++): C's target description as bin/cppi's c_target_host names it
   ;; (ARBACE_C_HOST), Arbace's own c/target by default, gcc's recorded test/c/host under ARBACE_C_TARGET=gcc (the oracle tier's)
@@ -599,8 +556,8 @@
       "check-c" (let [[list t] args] (check-c h list (th t)))
       "nodes-list" (let [[work list rt t] args] (nodes-list h work list rt (th t)))
       "compile-list" (let [[out list rt t] args] (compile-list h out list rt (th t)))
-      "nodes" (let [[rt xdir out path] args
-                    [st cls msg _ s cmds] (build-one h #((libs-fn h rt) xdir) path)]
+      "nodes" (let [[rt xdir out & paths] args
+                    [st cls msg _ s cmds] (apply build-one h #((libs-fn h rt) xdir) paths)]
                 (if cmds
                   (do (spit out (build/program-text cmds)) (println "cppi: built in" s "s"))
                   (do (binding [*out* *err*] (println (str st (when (seq cls) (str " (" cls ")")) ": " msg))) (System/exit 1))))

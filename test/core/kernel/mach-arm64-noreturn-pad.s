@@ -1,6 +1,6 @@
 # arm64 on the flat dialect (doc/core/SPEC.md §47.11; CRS23 mach-real-arm64, from a073's reading, its rd-pad): mach-arm64-noreturn with
 # alignment padding (nops, .p2align 6) between the noreturn call at f's end and g: the call is at f's end still (flat.ae's padding?), never
-# a fall through the nops into g, which reads x9 (the control :padding-unskipped: refused). The processor: 7.
+# a fall through the nops into g, which stores x9 (the control :padding-unskipped: refused). The processor: 7.
 # exit: 7
 # judge: cpu
 	.text
@@ -19,7 +19,8 @@ f:	stp	x29, x30, [sp, #-16]!
 	.p2align 6
 	.globl	g
 	.type	g,@function
-g:	mov	x0, x9
+g:	str	x9, [sp, #-16]!
+	add	sp, sp, #16
 	ret
 	.globl	leave
 	.type	leave,@function

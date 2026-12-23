@@ -1,7 +1,9 @@
 /* CR12's x87 routines under crt's floating state (queue 737, review 775's M5): a C program built with musl (bin/ci nodes,
    whose fesetround, feclearexcept and fetestexcept are crt's RoundMode and FFlags) into native-fenv.nodes, raised into
-   native-fenv.core (arbace.kernel.cstruct/flat-text, unit name native-fenv). long double's add, sub and mul under each
-   rounding mode, FE_INEXACT read after each; its status hashes every value's bits and flag. bin/core-kernel native-sample
+   native-fenv.core (arbace.kernel.cstruct/flat-text, unit name native-fenv). To build it again, or exe/qf.c or exe/sig.c, define
+   fesetround as __fesetround: ci's fesetround refuses every mode but to nearest since c-left-3-1223 (CS34 (a)), and
+   __fesetround turns crt's formats. long double's add, sub and mul under each rounding mode, FE_INEXACT read after each; its
+   status hashes every value's bits and flag. bin/core-kernel native-sample
    judges it natively against the evaluator: the routines' rounding-mode test (emit --x87-any-mode leaves it out) and
    their FE_INEXACT (--x87-no-inexact) each a control the judge must reject. */
 #include <fenv.h>
