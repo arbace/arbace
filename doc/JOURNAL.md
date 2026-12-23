@@ -1956,3 +1956,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by me:** the changes to the reader, the analyzer, j2g and the core; a program of my own, 42 lines of conditionals and constants, equals Java 26 on the core and on class files.
 - **Two choices built as recommended, not ruled:** wide runs by hand, not nightly; `1L >>> 3L` is a constant, as the specification says, though javac does not fold it.
 - **Owed for the final proofs:** the interpreter on a build of this tree, `java-emit run jd1` in Go, and the gate's steps over the reader, the analyzer and j2g.
+
+## 2026-12-23 11:39 UTC: Rust's pack of core grows by twelve bodies (rust-pack-2-1223)
+
+- **The pack** of core's compiled bodies that C printed as Rust needs holds 713 now: `slice::from_raw_parts` and `from_raw_parts_mut` with what they call, and the operators over `&F` and `&mut F`. All twelve equal the pinned rustc's MIR.
+- **The front:** a static's initializer may call the program's own `const fn`, and read an element of an array behind a reference. What it cannot evaluate it refuses by name, as before.
+- **Judged:** c2r's references whole, none of 24 texts left out; spectral at N=1000 and fasta-8 equal to gcc's whole output. The tools' record was taken again: rustc's `unused_unsafe` 21 to 4.
+- **Read by me** (32 lines of the front).
+- **Owed for the final proofs:** c2r-tools' record at the final head (it was taken before core-diff-1223 changed c2r), c2r-sample and c2r-controls whole, `c2r-objects-judge volatile`, the kernel files' texts.
+- **Waits for the user:** publishing both packs and the two Rust tools' packages with the oracle records; until then a fresh clone finds neither pack.
