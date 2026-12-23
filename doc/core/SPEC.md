@@ -3114,7 +3114,8 @@ by the user, 2026-12-21 (decision 88 (a)); Q23 to Q28 open**, for the raiser's m
   VlaAlloc does (`vlaDown`, 6704a02e4). Machine: a VLA in a nested block beside ci frames, a VLA of wide values, a size over an
   unsigned name.
 - **gcc's N-bit bit-fields** are plain under a usage check (converted, stored, passed, returned, tested, an operand beside a
-  64-bit one, a shift count, the target of `+ - * & | ^ << ++ --`). Any other use, and a 128-bit field, is machine.
+  64-bit one, a shift count, the target of `+ - * & | ^ << ++ --`). Any other use, and a 128-bit field, is machine. (cgo's rule;
+  c2r computes them, §15.28.)
 - **Statement expressions** become their statements, then their last value. A jump out of one, or a label in one, is machine.
 - **effect-region** (e9e47827a) is the one helper for a value not wanted: a comma's parts before its last, every part of a void
   comma, and a void cast's expression. Its yield counts as no use.
@@ -6670,7 +6671,7 @@ Each built on its recommended option and **ruled by the user, 2026-12-21: 864-D1
 refused, the proposal (f) not built; 864-D5 with the change of item 5). The base is
 fe9457190 (864 part 1's merge 3f7ec28fd, then 875 and 883). Its census (c2r-sample's default list, te10 and the mirror, each
 program's verdict and class before any change) is the round's order: te10 150 of 154 equal to ci (left 20020412-1 `c2r-vla`, a
-VLA member, bitfld-5 not yet, an N-bit field's arithmetic, frame-address and va-arg-pack-1 `c2r-frame`), the mirror's
+VLA member, bitfld-5 not yet, an N-bit field's arithmetic (§15.28 since), frame-address and va-arg-pack-1 `c2r-frame`), the mirror's
 refusals pr51447 `c2r-unraised`, pr64242 and pr84521 `c2r-setjmp`, none of this round's list; c2r-sample's three programs
 not yet translated (864-D5) and its fixtures refused `c2r-va`, `c2r-vla` and `c2r-wide` are this round's. So the order is
 the task's, and each construct has its fixture, refused at the base and equal to ci at the tip.
@@ -6811,7 +6812,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
    - *not yet:* te10's bitfld-5, the one program of the census not yet translated outside c2r-sample (not among the task's
      three): `s.b - 8` of a 40-bit `unsigned long long` field is gcc's N-bit arithmetic (it wraps at 40 bits; ci's builder
      types the operand `_BitInt(40)`, build.ae's promoted), which c2r reads under CR4b's rule (cgo's nbit-uses!) and leaves
-     not yet. Printing it needs each N-bit operation's result masked to its width; a round's item of its own.
+     not yet. Printing it needs each N-bit operation's result masked to its width: §15.28 since.
 
 ### 15.17 The K2 line's small items (queue 887; 887-D1 and D2 ruled by the user, 2026-12-21 (decision 98), each with the narrowing of 887's fix round)
 
@@ -8056,6 +8057,35 @@ The decisions, built as recommended, not ruled:
 | C2R-T-B3 | thread storage stays the named limit (d) | (b) a pthread key behind each access, (c) a C accessor | stable Rust has no thread storage in no_std (`#[thread_local]` E0658); (b) and (c) print a run time's call where C reads an object |
 
 static-literal's SL-D2 follows C2R-T-B3: a compound literal of thread storage stays refused by name.
+
+### 15.28 Function names as values, and arithmetic on wide bit-fields (c2r-left-2-1223)
+
+**A function's name as a value.** In Rust `inc` alone is of a type of its own, which becomes `unsafe extern "C" fn(i32) -> i32`
+only where the place it goes to says so. `Some(inc)` was printed at every place; rustc refuses it (E0308) as the value of a
+conditional called at once, `(c ? inc : dbl)(3)`, and wherever a `let` of no type holds it before another name joins it. Through
+`...` nothing would refuse it, and va_arg would read garbage, since the name's own type has no size. So where no type stands around
+it, each end of the form that is a name is cast (`fn-tails`, `fn-e`): both arms of `?:` (beside `None` alone rustc finds the type),
+`?:`'s short form, an assignment used as a value, an argument bound before the call, a variadic argument, a return past an alloca
+mark. An initializer, a comma, a statement expression, a comparison and a cast needed nothing. Fixture c2r-fn-values.c, all of these
+places in one program; control fn-bare.
+
+**Arithmetic on bit-fields wider than int.** gcc gives a field over 32 bits, of a 64-bit type (or an enumeration of one), a type of
+its own width. An operation of it and a narrower operand, or of two such, is computed at the greater width, unsigned if either of
+two alike is; beside a 64-bit operand it is a 64-bit one of C's usual rule. The unit types the field as declared, so c2r derives the
+other type (`arbace.kernel.cfacts/nbit-types`: of each value and each operation, through nested operations, `?:`, commas, statement
+expressions and assignments' values) and prints `+ - * & | ^ ~ <<` and unary `-` reduced to it, `/ % >>` and comparisons on operands
+so reduced and in its signedness, and a `switch`'s case constants converted to it. nbit-check!, which left these programs not yet, is
+gone (cgo keeps `nbit-uses!`). Refused by name: such a field under `?:`'s short form, and one beside an operand of no type told; one
+of a 128-bit type stays not yet. bitfld-3 and bitfld-5 give gcc's answers. Fixture c2r-nbit.c, control nbit-wide.
+
+**ci has less, so has the fixture.** ci's builder types a field itself so (`promoted`), not the result of an operation on one, nor a
+switch's constants, and c2r-sample holds a run to ci's. The rows where the two differ are in test/core/kernel/c2r-nbit-nested.c, in no
+list, with gcc's output beside it (c2r-nbit-nested.out): c2r gives it but for the last line, `typeof(s.b + 0)`, which is the checker's
+type in both. They go into the sample when ci has them (c-silent-4-1223).
+
+**The printer.** `(a ^ b as u64) < c` was printed without its parentheses, which rustc reads as the start of generic arguments: found
+in a generated program (`c-diff --family fnptr`, seeds 3004 to 3010). repr/rust's printer, as rustc_ast_pretty, looked at a cast that is
+the left operand itself; it now looks at the operand's right end too (`cast-edge?`), for `<` and `<<` and within a chain of `<<`.
 
 ## 16. CR6: the binary encoding and keys per unit
 
