@@ -87,15 +87,25 @@
 (defn- sym-name [x] (cond (symbol? x) (name x) (and (seq? x) (= 'c/id (first x))) (second x)))
 
 (defn unit-defs
-  "A unit's definitions: {name {:weak bool :alias target-or-nil}} (external ones only)."
+  "A unit's definitions: {symbol {:weak bool :alias target-or-nil}} (external ones only), a name's symbol its asm label's when
+  a file-scope declaration of the unit gives it one."
   [forms]
-  (let [out (HashMap.)]
-    (letfn [(decl [f]
+  (let [out (HashMap.)
+        ^HashMap syms (HashMap.)]
+    (letfn [(label [f]
+              (when (seq? f)
+                (case (first f)
+                  c/group (doseq [d (drop 2 f)] (label d))
+                  (c/defn c/var c/declare)
+                  (when-let [l (chk/asm-label (meta (second f)))]
+                    (let [n (sym-name (second f))] (when-not (.containsKey syms n) (.put syms n l))))
+                  nil)))
+            (decl [f]
               (when (seq? f)
                 (case (first f)
                   c/group (doseq [d (drop 2 f)] (decl d))
                   (c/defn c/var c/declare)
-                  (let [nm (second f) m (chk/decl-meta f) n (sym-name nm)
+                  (let [nm (second f) m (chk/decl-meta f) n (sym-name nm) n (get syms n n)
                         [as alias] (attr-names m)
                         weak (contains? as "weak")]
                     (when (and n (not (:static m)))
@@ -104,6 +114,7 @@
                         (= 'c/defn (first f)) (.put out n {:weak weak})
                         (and (= 'c/var (first f)) (not (:extern m)) (not (= :fn (:k (:tag m))))) (.put out n {:weak weak}))))
                   nil)))]
+      (doseq [f forms] (label f))
       (doseq [f forms] (decl f)))
     (into {} out)))
 
@@ -111,12 +122,14 @@
   "The names the code of forms may reference: every symbol in function bodies, initializers, array sizes
   and attributes' arguments (a superset of the external names it references), not the declared names. An array size stands
   in a declared name's type, its metadata (a local's, a parameter's: `char text[strlen (s) + 1]`, evaluated when the
-  declaration is reached; c-complex-1222: read nowhere before, a function named there alone was not linked)."
+  declaration is reached; c-complex-1222: read nowhere before, a function named there alone was not linked). An asm label's
+  symbol is one too (`extern double root (double) __asm__ (\"sqrt\")`), a block's declaration's as well."
   [forms]
   (let [acc (HashSet.)]
     (letfn [(walk [x]
               ;; a local variable's cleanup handler (queue 870)
               (when (or (symbol? x) (seq? x))
+                (when-let [l (chk/asm-label (meta x))] (.add acc l))
                 (doseq [h (chk/cleanup-handlers (meta x))] (.add acc h))
                 (walk-type (:tag (meta x))))
               (cond
@@ -141,6 +154,7 @@
                   nil)))
             (walk-meta [m]
               ;; an alias's target is a reference
+              (when-let [l (chk/asm-label m)] (.add acc l))
               (let [[_ alias] (attr-names m)] (when alias (.add acc alias))))]
       (doseq [f forms] (decl f)))
     acc))

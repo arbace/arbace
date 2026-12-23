@@ -677,6 +677,14 @@
   (let [m (meta (second f)) r (when ('#{c/defn c/declare} (first f)) (:tag (meta (nth f 2 nil))))]
     (if r (assoc m :c/ret-type r) m)))
 
+(defn asm-label
+  "The symbol a declaration's asm label gives its name (GNU's `int foo (void) __asm__ (\"bar\")`, the metadata's :c/asm-label), or
+  nil: gcc's set_user_assembler_name. A register variable's names a register, no symbol."
+  [m]
+  (when-let [^String l (and (not (:register m)) (:c/asm-label m))]
+    (let [s (apply str (map second (re-seq #"\"((?:[^\"\\]|\\.)*)\"" l)))]
+      (when-not (or (= "" s) (str/includes? s "\\")) s))))
+
 (defn paren-decl-attrs
   "The attribute forms inside the declarator of a declared name's metadata `m` (decl-meta's) that are the declaration's: after a
   `*`, then after a `(`."
@@ -4644,6 +4652,9 @@
     (when (and fn? (not param) (= :i lk) (file-scope?) (not (.containsKey ^HashMap (cx :fn-decl-at) n)))
       (.put ^HashMap (cx :fn-decl-at) n [(or (:line m) *line*) *unit* *unit-line?* *system-unit* *unit-info* (:inline m)
                                          (boolean (some #(#{"alias" "weakref" "ifunc"} (first %)) (apply attrs-of m all-attr-keys)))]))
+    ;; the C name of an asm label's symbol, the first the identifier gets (an alias's target is a symbol)
+    (when-let [l (and (not param) (#{:x :i} lk) (asm-label m))]
+      (let [^HashMap an (cx :asm-names)] (when-not (or (.containsKey an l) (.containsValue an n)) (.put an l n))))
     ;; item 281's follow-up: a file-scope function's alias attribute (not weakref's), its target and where it stands
     (when (and fn? (not param) (file-scope?) (not (.containsKey ^HashMap (cx :fn-alias-at) n)))
       (let [as (decl-attr-items m)
@@ -5841,7 +5852,7 @@
 (defn- new-cx [std opts]
   {:std std :scopes (ArrayList.) :errors (ArrayList.) :annot nil :annotating (atom false)
    :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :obj-defined (HashSet.)
-   :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
+   :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :asm-names (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
    :unsigned-char (:unsigned-char opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
    :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)})
 
@@ -5885,7 +5896,7 @@
       ;; (handle_alias_pairs, cgraphunit.cc:1567; clang: "alias must point to a defined variable or function"); a target that
       ;; is itself a function's alias is its symbol (alias-chain.c, gcc's "chain 42 1 1"), refused, if at all, as that alias
       (when (or compile results)
-        (doseq [[n [tg ln u ul su ui]] (cx :fn-alias-at)]
+        (doseq [[n [tg ln u ul su ui]] (cx :fn-alias-at) :let [tg (get (cx :asm-names) tg tg)]]
           (when-not (or (.contains ^HashSet (cx :fn-defined) tg) (.contains ^HashSet (cx :obj-defined) tg)
                         (.containsKey ^HashMap (cx :fn-alias-at) tg))
             (binding [*line* ln *unit* u *unit-line?* ul *system-unit* su *unit-info* ui]

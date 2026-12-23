@@ -1167,8 +1167,46 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Globals and functions by name
 
+;; An asm label (GNU's `extern int f (void) __asm__ ("g")`; c-left-3-1223) names the symbol the unit's declarations of an
+;; identifier with linkage stand for: the link's keys, an alias attribute's target, a native ci finds by name. The unit's table,
+;; :syms, is made before anything of it is built: a label counts for a use before it too, and the first given is kept (gcc's "asm
+;; declaration ignored due to conflict with previous rename").
+
+(defn- asm-names
+  "A unit's asm labels: {:sym {C-NAME SYMBOL} :c {SYMBOL [C-NAME ...]} :local #{SYMBOL}}, :local the symbols of its own functions and
+  objects of internal linkage (an external declaration whose symbol is one of them is it: the assembler finds one symbol a name);
+  nil when the unit labels nothing."
+  [forms]
+  (let [^HashMap sym (java.util.LinkedHashMap.) local (java.util.HashSet.)
+        decl? (fn [x] (and (seq? x) ('#{c/defn c/var c/declare} (first x))))
+        look (fn look [x]
+               (cond (and (seq? x) (= 'c/typedef (first x))) nil
+                     (or (seq? x) (vector? x))
+                     (do (when-let [l (when (decl? x) (chk/asm-label (meta (second x))))]
+                           (let [e (ex-res (second x))]
+                             (when (and (map? e) (#{:x :i} (:linkage e)) (not (.containsKey sym (:name e)))) (.put sym (:name e) l))))
+                         (doseq [y x] (look y)))
+                     :else nil))]
+    (doseq [f forms] (look f))
+    (when-not (.isEmpty sym)
+      (doseq [f forms :when (seq? f)
+              d (if (= 'c/group (first f)) (drop 2 f) [f])
+              :when (decl? d)
+              :let [e (ex-res (second d))]
+              :when (and (map? e) (= :i (:linkage e)))]
+        (.add local (or (.get sym (:name e)) (:name e))))
+      {:sym (into {} sym) :c (reduce (fn [m [n l]] (update m l (fnil conj []) n)) {} sym) :local (set local)})))
+
+(defn- sym-of
+  "The symbol of the unit's identifier n: its asm label's, or itself."
+  [n]
+  (get-in *u* [:syms :sym n] n))
+
+(defn- sym-name "The symbol of an entry with linkage." [e] (sym-of (:name e)))
+
 (defn- global-key [e]
-  (if (= :i (:linkage e)) [(:idx *u*) (:name e)] (:name e)))
+  (let [n (sym-name e)]
+    (if (or (= :i (:linkage e)) (contains? (get-in *u* [:syms :local]) n)) [(:idx *u*) n] n)))
 
 (defn- obj-size
   "An undefined object's size and alignment as global-obj-idx allocates it (the entry e's alignment specifiers too,
@@ -1210,7 +1248,7 @@
 (defn- fn-ref [e]
   (if-let [nf (nested-of e)]
     (fn-id (:key nf) (:name nf))
-    (fn-id (global-key e) (:name e))))
+    (fn-id (global-key e) (sym-name e))))
 
 (defn- chain-to
   "The frame base of the enclosing function at depth d (0 the top-level one) as the current function reaches it: its own
@@ -3513,7 +3551,8 @@
             direct (when (and nm (or (nil? e) (= :fn (:kind e)) lib))
                      (cond (and e (= :fn (:kind e)) (not lib)) (list 'fnref (do (sym-attr! e) (fn-ref e)))
                            (map? bc) (list 'fnref (do (sym-attr! bc) (fn-ref bc)))
-                           :else (list 'fnref (fn-id nm nm))))
+                           ;; a builtin's library function by the symbol the unit's asm label gives it (gcc's set_builtin_user_assembler_name)
+                           :else (list 'fnref (let [s (sym-of nm)] (fn-id s s)))))
             ft (callee-type hr)
             ft (or ft {:k :fn :ret t :params [] :proto false})
             ps (:params ft)
@@ -4221,7 +4260,7 @@
             s)))))
 
 (defn- setjmp-call? [x]
-  (and (symbol? x) (or (setjmp-names (name x)) (contains? (setjmp-aliases) (name x)))))
+  (and (symbol? x) (or (setjmp-names (sym-of (name x))) (contains? (setjmp-aliases) (name x)))))
 
 (defn- has-setjmp?
   "Whether a statement's own expressions call setjmp (a compound statement's body is its statements', so a
@@ -4669,7 +4708,7 @@
     "__sigsetjmp" "__syscall0" "__syscall1" "__syscall2" "__syscall3" "__syscall4" "__syscall5" "__syscall6" "__syscall_cp_asm" "__unmapself"
     "_fini" "_init" "_longjmp" "_setjmp" "a_and" "a_and_64" "a_barrier" "a_cas" "a_cas_p" "a_clz_64" "a_crash" "a_ctz_64" "a_dec"
     "a_fetch_add" "a_inc" "a_or" "a_or_64" "a_spin" "a_store" "a_swap" "abort_native" "fabs" "feclearexcept" "fegetenv"
-    "fegetround" "feraiseexcept" "fesetenv" "fetestexcept" "longjmp" "setjmp" "siglongjmp" "sigsetjmp" "sqrt" "syscall_cp_asm"})
+    "fegetround" "feraiseexcept" "fesetenv" "fesetround" "fetestexcept" "longjmp" "setjmp" "siglongjmp" "sigsetjmp" "sqrt" "syscall_cp_asm"})
 
 (def builtin-calls
   "The X of the library builtins __builtin_X that gcc 15.2 -O0 calls as the function X (gcc/builtins.def) and musl 1.2.6 does not
@@ -4747,16 +4786,17 @@
 (declare unit-forms)
 
 (defn weak-names
-  "Queue 885 (after-tag 296): the names a checked unit's declarations make weak (any declaration of the name, a block's too, with
+  "Queue 885 (after-tag 296): the symbols a checked unit's declarations make weak (any declaration of the name, a block's too, with
   the attribute weak): gcc's link leaves an undefined weak object at address 0, as ci's does, so C's link does not ask for one."
   [u]
-  (binding [*u* (assoc u :idx :self :forms (unit-forms (:rd u)))]
+  (binding [*u* (let [u (assoc u :idx :self :forms (unit-forms (:rd u)))]
+                  (assoc u :syms (binding [*u* u] (asm-names (:forms u)))))]
     (set (for [d (tree-seq #(or (seq? %) (vector? %)) seq (:forms *u*))
                :when (and (seq? d) ('#{c/var c/declare c/defn} (first d))
                           (some #(= "weak" (first %)) (chk/decl-attr-items (chk/decl-meta d))))
                :let [e (ex-res (second d))]
                :when (map? e)]
-           (:name e)))))
+           (sym-name e)))))
 
 (defn- nested-defns
   "The c/defn forms of a function body's blocks, not those inside them (CS321 (a))."
@@ -5605,14 +5645,14 @@
      (last (keep (fn [[n [a]]] (when (and (= "alias" n) (string? a)) a)) as))]))
 
 (defn- inline-only
-  "The names of the functions of external linkage a unit defines that gcc emits no body of (queue 854's small round, F3), its file-scope
+  "The keys (global-key's) of the functions of external linkage a unit defines that gcc emits no body of (queue 854's small round, F3), its file-scope
   declarations ds read as gcc's merge_decls leaves DECL_EXTERNAL (gcc 15.2, gcc/c/c-decl.cc:8181, :10672 and :2934): since C99 a
   definition every declaration of which is inline and none extern (C23 6.7.5); under gnu89 or the gnu_inline attribute an extern
   inline one, unless a declaration is inline and not extern. A definition without inline is always emitted."
   [ds std]
   (let [by (group-by first (for [d ds :let [e (ex-res (second d)) m (chk/decl-meta d)]
                                  :when (and (map? e) (= :fn (:kind e)) (= :x (:linkage e)))]
-                             [(:name e) (= 'c/defn (first d)) (boolean (:inline m)) (boolean (:extern m)) (gnu-inline? m)]))]
+                             [(global-key e) (= 'c/defn (first d)) (boolean (:inline m)) (boolean (:extern m)) (gnu-inline? m)]))]
     (set (for [[n rs] by
                :let [gnu (or (#{:c89 :c94 :gnu89} std) (some #(nth % 4) rs))]
                :when (and (some second rs)
@@ -5656,9 +5696,19 @@
            k))))
 
 (defn- ex-res-name
-  "The file-scope entry named n in unit u (an alias's target)."
+  "The file-scope entry named n in unit u."
   [u ^String n]
   (.get ^HashMap (:entries *p*) [(:idx u) n]))
+
+(defn- sym-entry
+  "The file-scope entry whose symbol is n in unit u (an alias's target, a file-scope asm's function), or nil. A C name no
+  symbol of the unit is counts too (gcc takes the symbol alone): arbace.cpp.lower names an alias's target by its C name."
+  [u ^String n]
+  (let [ns (get-in u [:syms :c n])]
+    ;; of the names of one symbol, one the file declares (a block's has no entry here), an object's defining declaration first
+    (or (some #(let [e (ex-res-name u %)] (when (and e (not (:extern (:m e)))) e)) ns)
+        (some #(ex-res-name u %) ns)
+        (ex-res-name u n))))
 
 (defn- tentative-or-def? [f e]
   (and e (= :obj (:kind e)) (#{:x :i} (:linkage e)) (not (:extern (:m e)))))
@@ -5815,7 +5865,7 @@
         params (if (and ft (:proto ft))
                  (apply str (for [pt (:params ft)] (case (apply-class pt why) :i "i" :f (if (f32? pt) "f" "d"))))
                  "")]
-    (list 'mcode (if e (fn-id (global-key e) (:name e)) (fn-id name name)) name hex off ret params)))
+    (list 'mcode (if e (fn-id (global-key e) (sym-name e)) (fn-id name name)) name hex off ret params)))
 
 ;; queue 873: the calling conventions of the C target (x86_64, System V) that ci does not have: every call of ci's is of one
 ;; convention, so a function declared with another would be called wrongly by what is not ci's (a callback of UEFI's, an asm
@@ -5902,7 +5952,7 @@
                      [nk nn] (when top (get (keys-of top) n))]
                :when (and e (not (contains? inl k))
                           (or (not top) (and nk (or (not (contains? lazy k)) (contains? reached top)))))]
-           (if top [nk nn x k] [k n x])))))
+           (if top [nk nn x k] [k (binding [*u* u] (sym-name e)) x])))))
 
 (defn- cdtor-arrays!
   "The program's .init_array and .fini_array from its constructors and destructors `cs`, [[KEY NAME {:ctor P :dtor P}] ...] in
@@ -5937,6 +5987,7 @@
   (unsupported! u)
   (binding [*p* (new-frag)]
     (let [u (assoc u :idx :self :forms (unit-forms (:rd u)))
+          u (assoc u :syms (binding [*u* u] (asm-names (:forms u))))
           _ (when-let [n (foreign-convention (:forms u))] (refuse :by-design "the calling convention " n " (SPEC §14)"))
           ucfg (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))
           decls (fn [] (for [f (:forms u)
@@ -5982,9 +6033,9 @@
                                       [weak alias] (decl-attrs (chk/decl-meta d))]
                                 :when (and e (or (= 'c/defn (first d)) alias))]
                             (if alias
-                              (let [te (ex-res-name u alias)
+                              (let [te (sym-entry u alias)
                                     fn? (= :fn (:kind e))
-                                    ent (fn [x] (cond-> {:k (global-key x) :name (:name x)}
+                                    ent (fn [x] (cond-> {:k (global-key x) :name (sym-name x)}
                                                   (not fn?) (into (zipmap [:size :align :err] (obj-size x)))))]
                                 {:k (global-key e) :weak (boolean weak) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
                               (let [k (global-key e) item (frag-item #(located (build-fn d) d)) un (:unreached (meta item))]
@@ -5995,7 +6046,7 @@
             ;; queue 522c: the functions of the unit's file-scope asm, after its C ones
             acands (binding [*u* u *cfg* ucfg]
                      (vec (for [af (file-asm-funcs (:forms u))
-                                :let [e (let [x (.get entries [:self (:name af)])] (when (= :fn (:kind x)) x))]]
+                                :let [e (let [x (sym-entry u (:name af))] (when (= :fn (:kind x)) x))]]
                             {:k (if e (global-key e) (:name af)) :weak (:weak af) :item (frag-item #(mcode-cmd af e))})))]
         (cond-> {:fns (vec (:fns *p*)) :sts (vec (:sts *p*)) :objs objs :fcands (into fcands acands)}
           (seq cdtors) (assoc :cdtors cdtors))))))
@@ -6237,7 +6288,9 @@
   [units & {:keys [libc-start]}]
   (run! unsupported! units)
   (binding [*p* (new-prog)]
-    (let [units (vec (map-indexed (fn [i u] (assoc u :idx i :forms (unit-forms (:rd u)))) units))
+    (let [units (vec (map-indexed (fn [i u] (let [u (assoc u :idx i :forms (unit-forms (:rd u)))]
+                                              (assoc u :syms (binding [*u* u] (asm-names (:forms u))))))
+                                  units))
           defs (HashMap.)
           chosen (HashMap.)                  ; the functions the link takes, by key
           dcands (ArrayList.)                ; unimplemented-builtin's candidates
@@ -6277,7 +6330,7 @@
       (doseq [u units]
         (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
           (doseq [af (file-asm-funcs (:forms u))]
-            (let [e (let [x (.get ^HashMap (:entries *p*) [(:idx u) (:name af)])] (when (= :fn (:kind x)) x))
+            (let [e (let [x (sym-entry u (:name af))] (when (= :fn (:kind x)) x))
                   k (if e (global-key e) (:name af))
                   old (.get chosen k)]
               (when (or (nil? old) (and (:weak old) (not (:weak af))))
@@ -6285,7 +6338,7 @@
       ;; item 281: a function alias the link takes is its target's function, the alias's key the target's (fn-target)
       (doseq [[k {:keys [u alias e]}] chosen :when (and alias (= :fn (:kind e)))]
         (binding [*u* u]
-          (.put ^HashMap (:fn-alias *p*) k (if-let [te (ex-res-name u alias)] [(global-key te) (:name te)] [alias alias]))))
+          (.put ^HashMap (:fn-alias *p*) k (if-let [te (sym-entry u alias)] [(global-key te) (sym-name te)] [alias alias]))))
       (let [cdtors (vec (mapcat (fn [u] (binding [*u* u *cfg* (assoc *cfg* :unsigned-char (:unsigned-char u) :no-builtin (:no-builtin u))]
                                          (unit-cdtors u (nth inl (:idx u)) (decls u))))
                                 units))]
@@ -6328,7 +6381,7 @@
             (if asm
               (emit! (mcode-cmd asm e))
             (if alias
-              (let [te (ex-res-name u alias)]
+              (let [te (sym-entry u alias)]
                 (.add dcands {:k k :refs [[:f (if te (global-key te) alias)]]})
                 (if (= :fn (:kind e))
                   ;; item 281: no function of its own (no fnalias); its target's id taken here (link-text's the same)

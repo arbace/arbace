@@ -1900,6 +1900,14 @@ spellings, keywords in every mode: `__asm__ __volatile__ __inline__ goto ("templ
 `asm`, `__asm` and `__volatile` are `:full`'s. A file-scope asm statement is the same form. An asm label on a declaration
 (`int x asm("name")`) stays the declared name's `:c/asm-label`.
 
+**The label is the symbol** (c-left-3-1223; before, ci ignored it and a call died "undefined function"). In ci's link a function or
+an object with external linkage goes by its symbol: its asm label's when a declaration of the unit gives one (the first that does,
+for the uses before it too, as gcc -O0's), else its name. So two C names of one symbol are one thing, in one unit or two; a library's
+function is reached by its symbol under any name, and linked for it; a C name that is another's symbol is not that one; an `alias`
+attribute and a file-scope asm name symbols; a program's own function of a library's name under another symbol leaves the library's in
+place. A label reaches the unit's own `static` function or object as well. Not modelled: a register variable's label is its register's
+(the asm forms'), and a label with a backslash in it is ignored. test/c/run/asm-label.c, test/c/judge/asm-label-units/.
+
 ## 8. Constants and literals
 
 C's constants (6.4.4) and string literals (6.4.5) are Clojure literals with the same value; a constant
