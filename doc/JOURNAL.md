@@ -2399,3 +2399,9 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Now:** a landing is told by the stack pointer that its setjmp stored, compared exactly, in programs that call sigaltstack. A jump into a frame that is gone ends by that name; one by a buffer older than the last filled at the same call ends by its own name.
 - **The price, named in SPEC §44.14:** two setjmp fillings of two buffers at one call with an alloca between, then a jump by the older, is legal C. Main ran it, and it is refused by name now, in programs that call sigaltstack alone.
 - **Judged:** the rows of all three processors on the evaluator; a non-author's ten programs equal to the amd64 processor. riscv64's texts: 65 equal, 1 refused alike, 12 longjmp rows differ as they should. The rows on an arm64 processor come after this landing.
+
+## 2026-12-23 19:35 UTC: goi-check asks each package's list of initializers (goi-own-annotations-1223)
+
+- **The fault class:** a package of Go forms carries `:init-order`, the names of its variables in the order Go initializes them. goi trusts the list: a name left out is never initialized, in silence. crt's and corejrt's lists were stale after ordinary changes, and oi's lacked RaiseFn.
+- **The check:** `bin/goi init-order` reads the forms of all 67 packages of go/arbace and compares the names; 10 to 30 s and 1.5 GiB, first in goi-check and goi-check-full. Its control drops one name of crt's. It judges the names, not their order, which needs the checker.
+- **By hand:** `bin/goi annotations` over the corpus `arbace` holds our own packages' other annotations to goi's checker; 7.5 GB, unrecorded, no gate step.
