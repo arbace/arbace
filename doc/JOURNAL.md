@@ -1758,3 +1758,12 @@ Decisions CRS23-A7-C1 to C5 are built as recommended, not ruled.
 - **No binary form of a unit was made:** the text stays the only one (CR12-P123, built as recommended, not ruled). Images sealed before are sealed again at their next use.
 - **Read by the main session:** no finding. **Left, with numbers:** the managed programs' loader keeps a copy of the old reader, 300 to 380 ms of a 600 ms run.
 - **Owed at the final head:** the rest of the disassembler's own check (1 of its 36 programs run).
+
+## 2026-12-23 07:31 UTC: Wasm's garbage-collected modules compiled, and an owned allocation as a Rust reference (wasm-gc-1223 steps 2 and 3, refs-rust-2-1223)
+
+- **Wasm's managed side compiled to Go:** a module's functions become Go functions over the same store as the evaluator's; an operation with no code of its own runs the evaluator's step, and the SPEC names which (doc/core/SPEC.md §32.50, §32.51). 1,205 rows equal to the evaluator's. Of the 2,514 valid modules of Wasm's core tests 2,226 compile and build as one program; 288 are refused by name, 276 for a 128-bit vector constant, 12 for a handler or a throw (wasm-managed-exc-1223, in work).
+- **Its reader found two HIGHs that no row had:** an `if` without `else` and without results did not compile, and stopped the whole build; the targets of a `br_table` inside nested blocks were one label too far out, a wrong value in silence. Both cured with programs of their own, and four mutants that the author's rows had let through are controls now.
+- **Measured:** on a program that makes a million objects the compiled side was slower than the evaluator (2.81 s against 2.60); its cure is in work.
+- **C to Rust, rule A of the references:** a pointer that is the only path to a fresh allocation is lent as a slice or a reference. The slice's length is bound where the block is made, from the bytes asked for; one object is lent whole only where its size is known to suffice before the run. Three readings: four HIGHs in the first, one in the last (a byte count that a conversion narrows), all cured; ten mutants caught.
+- **rustc 1.99.1 and gcc 15.2 agree** on the fixture, debug and -O. One of its values had two right answers, since a compiler may drop an allocation nobody sees: gcc's own -O2 gave the other one. The program prints what both must print now.
+- **Owed at the final head:** the managed Wasm sample with its new programs, core-wasm's steps, `c2r-refs` whole with rustc.
