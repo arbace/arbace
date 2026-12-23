@@ -480,9 +480,11 @@ ClassNotFoundException (V9: the closed world's classes only).\n"
 (go/method Run
   "Run initializes the class with clinit, its static initializer, as JVMS 5.5 says: done →
 return; in progress by the current thread → return (the class is seen half-initialized); in
-progress by another thread → wait for it; failed before → NoClassDefFoundError; otherwise run
-clinit, and on an exception mark the class failed and throw ExceptionInInitializerError
-wrapping it (the exception itself if it is an Error).\n"
+progress by another thread → wait for it; failed before → NoClassDefFoundError, its cause the
+error the failure left (initError); otherwise run clinit, and on an exception mark the class
+failed, leave initError's error for every later use, and throw ExceptionInInitializerError
+wrapping the exception (the exception itself if it is an Error). A superclass's failure (C_clinit
+runs its superclass's C_Init first, J2G-SPEC §6.2) fails the class as much, as JVMS 5.5's step 7.\n"
   [^{:tag (* ClassInit)} c ^{:tag (func [])} clinit]
   (let [me (currentThreadID)]
     (.Lock (.-mu c))
@@ -511,14 +513,17 @@ wrapping it (the exception itself if it is an Error).\n"
           (.Unlock (.-mu c))
           (when (TraceInit)
             (.WriteString Stderr (+ "init: " (clinitClassName clinit) "\n")))
-          (let [exc (runCatching clinit)]
+          (let [exc (runCatching clinit)
+                ^Throwable_I left nil]
+            (when (!= exc nil)
+              (set! left (initError exc)))
             (.Lock (.-mu c))
             (set! (.-owner c) 0)
             (if (== exc nil)
               (.Store (.-state c) initDone)
               (do
                 (.Store (.-state c) initFailed)
-                (set! (.-err c) exc)))
+                (set! (.-err c) left)))
             (when (!= (.-cond c) nil)
               (.Broadcast (.-cond c)))
             (.Unlock (.-mu c))
@@ -602,6 +607,25 @@ what the program initializes.\n"
   (defer (Catch (addr exc)))
   (f)
   (return))
+
+(go/func initError
+  "initError is the error a failed initialization leaves for every later use, as HotSpot keeps it
+(jdk26u baf63fbe4's InstanceKlass::add_initialization_error and
+java_lang_Throwable::create_initialization_error, read for the behavior, no code copied;
+jrt-init-cause-1223, doc/core/SPEC.md §52): an ExceptionInInitializerError of the message
+Exception C: M [in thread \"T\"], C exc's class, \": M\" only when exc's detail message M (the
+field, as HotSpot reads it) is not null, T the current thread's name; exc's stack trace its own
+(when exc's getStackTrace throws, it keeps its own, as HotSpot's). The compiled road's twin of
+Compiler$CF$Klass's failureError (arbace/lang/Compiler.ae), the interpreted road's.\n"
+  ^Throwable_I [^Throwable_I exc]
+  (let [m (.-detailMessage (.Self_Throwable exc))
+        s (+ "Exception " (.GoName (.GetClass__Class exc)))]
+    (when (!= m nil)
+      (set! s (+ s ": " (.String m))))
+    (let [r (ExceptionInInitializerError_New_String
+              (Str (+ s " [in thread \"" (.String (.GetName__String (CurrentThread))) "\"]")))]
+      (runCatching (fn [] (.SetStackTrace_StackTraceElement1__V r (.GetStackTrace__StackTraceElement1 exc))))
+      r)))
 
 ;; ---------------------------------------------------------------------------------------
 ;; The classes a JDK has initialized before a program's own code reaches them (queue 491,
