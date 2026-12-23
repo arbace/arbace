@@ -16,6 +16,8 @@
          F24_F [F24_D 0 32 :box 0x7fc00000] F25_F [F25_D 0 32 :box 0x7fc00000] F26_F [F26_D 0 32 :box 0x7fc00000] F27_F [F27_D 0 32 :box 0x7fc00000]
          F28_F [F28_D 0 32 :box 0x7fc00000] F29_F [F29_D 0 32 :box 0x7fc00000] F30_F [F30_D 0 32 :box 0x7fc00000] F31_F [F31_D 0 32 :box 0x7fc00000]}
  :calls {:stack X2}
+ ;; the cells of how floats round, with the default, and of the exceptions that accrue
+ :float {:mode {FRM 0} :sticky [NV DZ OF UF NX]}
 
  :defs
  {(sx32 e) (cv i32 e)
@@ -94,11 +96,12 @@
         [v base off] (st T (at base off) v))
 
   ;; A: aq and rl are C's acquire and release, both together sequentially consistent
-  (rows [T n order] {"LR_W" [i32 4 relaxed] "LR_W_AQ" [i32 4 acquire] "LR_W_RL" [i32 4 release] "LR_W_AQRL" [i32 4 seq_cst]
-                     "LR_D" [u64 8 relaxed] "LR_D_AQ" [u64 8 acquire] "LR_D_RL" [u64 8 release] "LR_D_AQRL" [u64 8 seq_cst]}
+  ;; a load has no release and a store no acquire (the manual asks not to write them): the strongest order
+  (rows [T n order] {"LR_W" [i32 4 relaxed] "LR_W_AQ" [i32 4 acquire] "LR_W_RL" [i32 4 seq_cst] "LR_W_AQRL" [i32 4 seq_cst]
+                     "LR_D" [u64 8 relaxed] "LR_D_AQ" [u64 8 acquire] "LR_D_RL" [u64 8 seq_cst] "LR_D_AQRL" [u64 8 seq_cst]}
         [rd p] (aligned p n) (set rd (reserve-load T order p)))
-  (rows [T n order] {"SC_W" [u32 4 relaxed] "SC_W_AQ" [u32 4 acquire] "SC_W_RL" [u32 4 release] "SC_W_AQRL" [u32 4 seq_cst]
-                     "SC_D" [u64 8 relaxed] "SC_D_AQ" [u64 8 acquire] "SC_D_RL" [u64 8 release] "SC_D_AQRL" [u64 8 seq_cst]}
+  (rows [T n order] {"SC_W" [u32 4 relaxed] "SC_W_AQ" [u32 4 seq_cst] "SC_W_RL" [u32 4 release] "SC_W_AQRL" [u32 4 seq_cst]
+                     "SC_D" [u64 8 relaxed] "SC_D_AQ" [u64 8 seq_cst] "SC_D_RL" [u64 8 release] "SC_D_AQRL" [u64 8 seq_cst]}
         [rd v p] (aligned p n) (set rd (reserve-store T order p v)))
   (rows [op T n order] {"AMOSWAP_W" [xchg i32 4 relaxed] "AMOSWAP_W_AQ" [xchg i32 4 acquire]
                         "AMOSWAP_W_RL" [xchg i32 4 release] "AMOSWAP_W_AQRL" [xchg i32 4 seq_cst]
@@ -142,15 +145,22 @@
   ;; one after another for the thread that runs them: a fence of any sets is the strongest
   (row ["FENCE"] [_ _] (fence seq_cst))
   (row ["FENCE_TSO"] [] (fence acq_rel))
+  ;; ori to x0, whose name here is a hint's
+  (row ["PREFETCH_I" "PREFETCH_R" "PREFETCH_W"] [_ _])
 
-  ;; where it goes next. The link registers are X1 and X5 (the ABI's hints), as the machine dialect's :succ and :to were made
+  ;; where it goes next. The link registers are X1 and X5 (the manual's hints): jal and jalr with another one written are jumps that leave
+  ;; an address behind (a PLT entry's jalr x6, 0(x28))
   (row ["JAL"] [X0 to] (goto to))
-  (row ["JAL"] [rd to] (set rd next) (call to))
+  (row ["JAL"] [X1 to] (set X1 next) (call to))
+  (row ["JAL"] [X5 to] (set X5 next) (call to))
+  (row ["JAL"] [rd to] (set rd next) (goto to))
   (row ["C_J"] [to] (goto to))
   (row ["JALR"] [X0 X1 0] (ret X1))
   (row ["JALR"] [X0 X5 0] (ret X5))
   (row ["JALR"] [X0 a off] (goto (and u64 (add u64 a off) -2)))
-  (row ["JALR"] [rd a off] (set rd next) (call (and u64 (add u64 a off) -2)))
+  (row ["JALR"] [X1 a off] (set X1 next) (call (and u64 (add u64 a off) -2)))
+  (row ["JALR"] [X5 a off] (set X5 next) (call (and u64 (add u64 a off) -2)))
+  (row ["JALR"] [rd a off] (set rd next) (goto (and u64 (add u64 a off) -2)))
   (row ["C_JR"] [X1] (ret X1))
   (row ["C_JR"] [X5] (ret X5))
   (row ["C_JR"] [a] (goto (and u64 a -2)))

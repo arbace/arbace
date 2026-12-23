@@ -200,12 +200,18 @@ lowering alone (`bin/cppi lower-check`, §9). `arbace.cpp.run` (`arbace/cpp/run.
   linked defines, the first library defining it gives its unit, a strong definition before a weak one. The linked units are
   checked by ci's checker (once a process, shared by the programs a process builds) and built with the program into one node
   program (arbace.c.build, `__libc_start_main`'s start). A program with `<iostream>` links about 140 units (2 MB of nodes).
-- **Atomics.** The lowering writes gcc's `__atomic_*` builtins (CP121 (c)), on a float or double the `_n` ones on its bits (§7); ci's back end has none. ci's read of the lowered C
-  (the program's and the runtime's) defines them as macros of plain operations (`arbace.cpp.run/ci-atomics`: each operand
-  evaluated once, the orders not at all), right for ci's one thread (ci runs no threads, doc/c/SPEC.md §6.5). The generic
-  `__atomic_load`, `__atomic_store` and `__atomic_exchange` are left (repr/c's `<builtin>` source declares them without
-  parameters, so a macro of three would break that declaration): since cppi-deferred the lowering writes them only for an
-  `x86_fp80`, whose program ci refuses ("too many arguments", the class atomic-generic).
+- **Atomics.** The lowering writes gcc's `__atomic_*` builtins (CP121 (c)), on a float or double the `_n` ones on its bits (§7). Since
+  ci-atomics-1222 (the user, 2026-12-22: "real atomics reach C's builder") ci's read of the lowered C (the program's and the runtime's)
+  takes them as C's own builtins: arbace.c.build's `atomic-call` makes each an atomic node (`ald` `ast` `armw` `acas` `fence`,
+  doc/core/BACKEND-PILOT.md §31) with its order, which ci runs as the plain access (its threads switch at calls only) and an
+  executable as the machine's atomic instruction. Until then the read defined them as -D macros of plain operations
+  (`arbace.cpp.run/ci-atomics`, gone), so a native executable of the node program raced. The generic `__atomic_load`,
+  `__atomic_store`, `__atomic_exchange` and `__atomic_compare_exchange` are C's builtins too (CS299 (b): 1, 2, 4 or 8 bytes moved as
+  the unsigned integer of the size; another size, an `x86_fp80`'s, refused by name as libatomic's). An IR `i128` atomic, which
+  `atomic-n?` writes as the `_n` builtins on `unsigned __int128`, is refused by C's builder by name ("on an object of type unsigned
+  __int128"): gcc and clang call libatomic for 16 bytes, and no recorded program has one (the class `atomic-libatomic`, both
+  refusals). The fixture: test/cpp/selftest/ci-atomics.sh, each builtin and each memory order and weak flag the lowering writes,
+  with the order each node holds.
 - **eval**: the node program run by `tools/cirun` (`bin/cppi run`, `bin/cppi check`); **AOT**: the node program translated by
   cf2g (`arbace.c.cf2g/translate`, about 4 MB of Go a program, the runtime's part included) and built by TamaGo's go in shards
   (`bin/cppi check --aot`).

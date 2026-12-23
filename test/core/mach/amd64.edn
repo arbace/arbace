@@ -1,9 +1,10 @@
 ;; What x86-64's instructions do (CRS23 A7; the form: doc/core/SPEC.md §44, amd64's own: §46), over the crop's records (asm/amd64/table.edn).
 ;; From the Intel 64 and IA-32 Architectures Software Developer's Manual, Volume 2, and judged against the processor and x86i, flags included.
 {:isa :asm-amd64
- ;; FS and GS are the segments' base addresses; the other segments' are 0. DF is the string instructions' direction
- :cells [[u64 [RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15 FS GS]]
-         [flag [CF PF AF ZF SF OF DF]]
+ ;; FS and GS are the segments' base addresses; the other segments' are 0. DF, the string instructions' direction, is no
+ ;; result's flag: it stays as it is until CLD or STD, through calls too
+ :cells [[u64 [RAX RCX RDX RBX RSP RBP RSI RDI R8 R9 R10 R11 R12 R13 R14 R15 FS GS DF]]
+         [flag [CF PF AF ZF SF OF]]
          [u128 [XMM0 XMM1 XMM2 XMM3 XMM4 XMM5 XMM6 XMM7 XMM8 XMM9 XMM10 XMM11 XMM12 XMM13 XMM14 XMM15]]]
  :views {EAX [RAX 0 32 :zero] ECX [RCX 0 32 :zero] EDX [RDX 0 32 :zero] EBX [RBX 0 32 :zero]
          ESP [RSP 0 32 :zero] EBP [RBP 0 32 :zero] ESI [RSI 0 32 :zero] EDI [RDI 0 32 :zero]
@@ -135,7 +136,7 @@
   (call-to p) (seq (let to p) (push next) (call to))
 
   ;; string instructions: one step, and under rep as many as RCX says
-  (step T) (if DF (neg u64 (shr u64 (bits T) 3)) (shr u64 (bits T) 3))
+  (step T) (if (ne u64 DF 0) (neg u64 (shr u64 (bits T) 3)) (shr u64 (bits T) 3))
   (stos T acc) (seq (st T RDI acc) (set RDI (add u64 RDI (step T))))
   (rep-stos T acc) (seq (let p RDI) (let n RCX) (while (ne u64 n 0) (st T p acc) (set p (add u64 p (step T))) (set n (sub u64 n 1)))
                         (set RDI p) (set RCX 0))
@@ -519,17 +520,18 @@
                   "BTC32mr" [u32 i32 btc-value] "BTC64mr" [u64 i64 btc-value]}
         [base scale index disp seg n]
         (let p (bit-word T S (ea base scale index disp seg) n)) (let a (ld T p)) (st T p (op T a (one T n))) (bit-flags T a n))
-  ;; of 0, bsf and bsr set ZF and leave no defined value
+  ;; of 0, bsf and bsr set ZF and leave their register whole as it was, as AMD's manual says; Intel's calls it undefined, and musl's qsort
+  ;; reads it (CRS23-A7-B2)
   (rows [T] {"BSF16rr" [u16] "BSF32rr" [u32] "BSF64rr" [u64]} [d _ a]
-        (set ZF (eq T a 0)) (undef CF OF SF AF PF) (set d (ctz T a)) (when (eq T a 0) (undef d)))
+        (set ZF (eq T a 0)) (undef CF OF SF AF PF) (when (ne T a 0) (set d (ctz T a))))
   (rows [T] {"BSR16rr" [u16] "BSR32rr" [u32] "BSR64rr" [u64]} [d _ a]
-        (set ZF (eq T a 0)) (undef CF OF SF AF PF) (set d (sub u32 (sub u32 (bits T) 1) (clz T a))) (when (eq T a 0) (undef d)))
+        (set ZF (eq T a 0)) (undef CF OF SF AF PF) (when (ne T a 0) (set d (sub u32 (sub u32 (bits T) 1) (clz T a)))))
   (rows [T] {"BSF16rm" [u16] "BSF32rm" [u32] "BSF64rm" [u64]} [d _ base scale index disp seg]
         (let a (ld T (ea base scale index disp seg)))
-        (set ZF (eq T a 0)) (undef CF OF SF AF PF) (set d (ctz T a)) (when (eq T a 0) (undef d)))
+        (set ZF (eq T a 0)) (undef CF OF SF AF PF) (when (ne T a 0) (set d (ctz T a))))
   (rows [T] {"BSR16rm" [u16] "BSR32rm" [u32] "BSR64rm" [u64]} [d _ base scale index disp seg]
         (let a (ld T (ea base scale index disp seg)))
-        (set ZF (eq T a 0)) (undef CF OF SF AF PF) (set d (sub u32 (sub u32 (bits T) 1) (clz T a))) (when (eq T a 0) (undef d)))
+        (set ZF (eq T a 0)) (undef CF OF SF AF PF) (when (ne T a 0) (set d (sub u32 (sub u32 (bits T) 1) (clz T a)))))
   (rows [T op] {"TZCNT16rr" [u16 ctz] "TZCNT32rr" [u32 ctz] "TZCNT64rr" [u64 ctz] "LZCNT16rr" [u16 clz] "LZCNT32rr" [u32 clz] "LZCNT64rr" [u64 clz]}
         [d a] (let r (op T a)) (set d r) (set CF (eq T a 0)) (set ZF (eq T r 0)) (undef OF SF AF PF))
   (rows [T] {"POPCNT16rr" [u16] "POPCNT32rr" [u32] "POPCNT64rr" [u64]}
@@ -577,6 +579,8 @@
   ;; an address over RSP is of the RSP after the pop
   (row ["POP64rmm"] [RSP scale index disp seg]
        (let v (ld u64 RSP)) (st u64 (ea RSP scale index (add u64 disp 8) seg) v) (set RSP (add u64 RSP 8)))
+  (row ["POP64rmm"] [ESP scale index disp seg]
+       (let v (ld u64 RSP)) (st u64 (ea ESP scale index (add u64 disp 8) seg) v) (set RSP (add u64 RSP 8)))
   (row ["POP64rmm"] [base scale index disp seg] (let v (ld u64 RSP)) (st u64 (ea base scale index disp seg) v) (set RSP (add u64 RSP 8)))
   (row ["LEAVE64"] [] (let v (ld u64 RBP)) (set RSP (add u64 RBP 8)) (set RBP v))
   (row ["JCC_1" "JCC_4"] [to c] (br (cc c) to))
@@ -592,7 +596,7 @@
   (row ["CALL64m"] [base scale index disp seg] (call-to (ld u64 (ea base scale index disp seg))))
   (row ["RET64"] [] (set RSP (add u64 RSP 8)) (ret (ld u64 RSP)))
   (row ["RET64"] [] {:mods [rep]} (set RSP (add u64 RSP 8)) (ret (ld u64 RSP)))
-  (row ["RETI64"] [n] (set RSP (add u64 (add u64 RSP 8) n)) (ret (ld u64 RSP)))
+  (row ["RETI64"] [n] (set RSP (add u64 (add u64 RSP 8) (cv u16 n))) (ret (ld u64 RSP)))
 
   ;; ---- strings
   (row ["STOSB"] [RDI] (stos u8 AL))

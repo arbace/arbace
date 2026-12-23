@@ -325,8 +325,8 @@ markers-check: ## no git conflict marker ("<<<<<<< " or ">>>>>>> " at a line's s
 core-inventory: ## the core's semantic inventory: every crop's heads classified once against its own sources, and the controls (bin/core-inventory; CR0, seconds)
 	bin/core-inventory
 
-core-kernel: ## the core's kernel: its samples and controls, MLIR's read corpora as units and back byte for byte, the two families, the flat dialect's sample (bin/core-kernel; CR1, CR2, about 2 min)
-	bin/core-kernel
+core-kernel: ## the core's kernel: its samples and controls, MLIR's read corpora as units and back byte for byte, the two families, the flat dialect's sample (bin/core-kernel all; CR1, CR2, about 2 min)
+	bin/core-kernel all
 
 core-kernel-c: ## the flat dialect's proof: C's run corpora's node programs raised into core units and lowered back byte for byte (bin/core-kernel c [ARGS="--record|--only LIST"]; CR2, hours)
 	bin/core-kernel c $(ARGS)
