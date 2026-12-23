@@ -27,7 +27,7 @@
 
 (def ^:dynamic *mutant* "A control's lowering made wrong on purpose: :signed-compare, :loop-step, :stride, :verification, :float-round, :cast, :lane,
   :tensor-alias, :linalg-out, :switch, :attr, :lattice, :listed, :vscale,
-  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d, :runner-status, :ctor-priority, :wide-half, :pool-pad." nil)
+  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d, :runner-status, :ctor-priority, :wide-half, :pool-pad, :async-error, :call-thread." nil)
 
 (defn- no [cls & msg] (throw (ex-info (apply str msg) {:mlirflat/class cls})))
 
@@ -107,11 +107,14 @@
 (defn- i128? "An integer of 128 bits: memory's element and a vector's lane, 16 bytes moved whole and nothing else (SPEC §35.12)." [t]
   (and (symbol? t) (some? (re-matches #"[su]?i128" (name t)))))
 
+(defn- async-t? "An async dialect's type: a token, a value or a group, held as its object's address (rt.c.ae's runtime)." [t]
+  (and (seq? t) (= 'dialect-type (first t)) (= "async" (second t))))
+
 (defn- kind
   "A value's kind: :i, :f, :v (lanes in memory), :m (a ranked memref), :u (an unranked one)."
   [t]
   (cond (int-w t) (if (> (long (int-w t)) 64) (no "wide" "an integer of type " t) :i)
-        (or (ptr-t? t) (head? 'fn t) (sparse-t? t)) :i
+        (or (ptr-t? t) (head? 'fn t) (sparse-t? t) (async-t? t)) :i
         (= t 'none) (foreign t)
         (float-t? t) :f
         (vec-t? t) (do (when (and (not (i128? (velem t))) (#{:v :m :u} (kind (velem t)))) (no "vector.elem" "a vector of " (pr-str (velem t)))) :v)
@@ -154,6 +157,8 @@
 (def ^:dynamic *point* nil)    ; linalg.generic's point
 (def ^:dynamic *rv* nil)       ; an IdentityHashMap of the operations the runtime verification checks: OP -> [TEXT LOC]
 (def ^:dynamic *opts* nil)     ; the run's options that change the lowering: {:assert-no-abort BOOL}
+(def ^:dynamic *coro* nil)     ; in a coroutine's body (an async.execute's, an async.func's): (fn []) that sets its results to the error state and returns
+(def ^:dynamic *tasks* nil)    ; atom {:n N :items [ITEM] :afns {NAME OP} :lowered {NAME FN}}: the coroutines' functions, lowered beside the module's
 
 (defn- e! [s] (.add ^ArrayList *code* s) nil)
 (defn- effect! [enode] (e! (list 'x enode)))
@@ -868,7 +873,7 @@
 (defn- lower-func "A function's code command, its name NM, its body lowered at the vector lengths *lengths*." [op nm]
   (let [o (parse-op op) [_ ins outs] (func-type (:function_type (:props o))) ins (vec ins) outs (vec outs) mode (result-mode outs)
         entry (first (blocks-of (first (:regions o))))]
-    (binding [emit/*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :label 16 :carries (carries-memref? op)}) *env* (atom {}) *code* (ArrayList.) *depth* 0 *mask* nil *inner* false *yield* nil *point* nil *blocks* nil]
+    (binding [emit/*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :label 16 :carries (carries-memref? op)}) *env* (atom {}) *code* (ArrayList.) *depth* 0 *mask* nil *inner* false *yield* nil *point* nil *blocks* nil *coro* nil]
       (let [ret (when (= mode :mem) (new-slot! :i)) pnodes (ArrayList.)
             pi! (fn [] (let [s (new-slot! :i)] (.add pnodes (list 'pi s)) s))
             _ (when ret (.add pnodes (list 'pi ret)))
@@ -930,8 +935,8 @@
               (let [d (first (str/split n #"\."))]
                 ;; the target's own assembly text: the core assembles none, and no operation of the flat dialect is a host instruction
                 (when (= n "llvm.inline_asm") (no "asm" "llvm.inline_asm " (pr-str (attr o :asm_string)) ": inline assembly in the target's text, which the core does not assemble"))
-                ;; async's runtime (mlir_async_runtime: its tokens, values, groups and worker threads) is not on the core yet
-                (when (= d "async") (no "async" "the operation " n ": async's runtime (tokens, values, groups, worker threads) is not on the core"))
+                ;; an operation of async's runtime level other than its await and is_error (§35.13)
+                (when (= d "async") (no "async" "the operation " n ", which the async runtime's lowering does not take"))
                 (no (if (#{"func" "cf" "scf" "affine" "arith" "index" "math" "memref" "vector" "llvm" "linalg" "ub" "builtin" "tensor" "bufferization"} d) (str "op:" n) d) "the operation " n))))
     (guard! n (:props o) (:attrs o) @(:seen o))))
 
@@ -1069,8 +1074,9 @@
           (recur (rest vs) (rest ns) (drop n cs) (rest ss)))))
     (branch! (first (:succ o)) (vals-of ds))))
 (defop cf.assert [o]
-  (let [[c] (nodes-of (:args o))]
-    (when! (list 'lnot c) #(effect! (list 'ecall (list 'fnref (lib-ref "mlirflat_assert")) [(ai (string! (str (attr o :msg)))) (ai (i (if (:assert-no-abort *opts*) 1 0)))])))))
+  (let [[c] (nodes-of (:args o)) msg (str (attr o :msg))]
+    ;; in a coroutine the failure is its results' error state (AsyncToAsyncRuntime.cpp's AssertOpLowering), nothing printed
+    (when! (list 'lnot c) (or *coro* #(effect! (list 'ecall (list 'fnref (lib-ref "mlirflat_assert")) [(ai (string! msg)) (ai (i (if (:assert-no-abort *opts*) 1 0)))]))))))
 
 ;; ---- scf, affine loops
 (defn- carried! "The places a loop carries, holding the values inits." [ts inits]
@@ -2082,6 +2088,108 @@
                             st (byte-stores b (HashMap.) (alength b) at)]
                         (list 'init 0 0 (list 'x (list 'ei (list 'seq (if (empty? st) [(list 'ei (list 'st "u8" (at 0) '(i 0)))] (vec st)) '(i 0))))))))})
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; async (doc/core/SPEC.md §35.13): the dialect as -async-to-async-runtime and -async-func-to-async-runtime make it, on the
+;; runtime of rt.c.ae (AsyncRuntime.cpp's tokens, values and groups on the core's threads). A coroutine, an async.execute's
+;; body or an async.func, is a function of one parameter, its closure, run on a thread of its own (mlirflat_async_spawn),
+;; where an await blocks; the core's scheduler makes the run deterministic. The closure: the coroutine's result objects,
+;; then its dependencies and operands, then the values its body takes from the function around it, each laid out as a
+;; result in memory (result-layout). Mutant :async-error: a coroutine's failure makes its results available, not in error.
+
+(defn- async-kind [t] (nth t 2))
+(defn- async-vtype [t] (:valueType (nth t 3)))
+(defn- arun [nm & args] (rt-call 'call nm (vec args)))
+(defn- async-new! "A new pending object of the async type T." [t]
+  {:t t :p (slot! :i (arun "mlirflat_async_new" (ai (i (if (= "value" (async-kind t)) (second (result-layout [(async-vtype t)])) 0)))))})
+(defn- astore "A value's storage, after the object's header." [o] (iadd (node o) '(i 32)))
+(defn- aset! [o st] (effect! (rt-call 'ecall "mlirflat_async_set" [(ai (node o)) (ai (i st))])))
+(defn- group? [o] (= "group" (async-kind (:t o))))
+(defn- await-checked!
+  "An await of O: blocks until it is available; in the error state, a coroutine's failure (*coro*), elsewhere cf.assert's
+  (AsyncToAsyncRuntime.cpp's AwaitOpLoweringBase: \"Awaited async operand is in error state\")."
+  [o]
+  (effect! (rt-call 'ecall "mlirflat_async_await" [(ai (node o)) (ai (i (if (group? o) 1 0)))]))
+  (when! (list 'cmp "ne" "i64" (arun "mlirflat_async_is_error" (ai (node o)) (ai (i (if (group? o) 1 0)))) '(i 0))
+         (or *coro* #(effect! (list 'ecall (list 'fnref (lib-ref "mlirflat_assert"))
+                                    [(ai (string! "Awaited async operand is in error state")) (ai (i (if (:assert-no-abort *opts*) 1 0)))])))))
+
+(defn- coroutine!
+  "The coroutine NM's function: one parameter, its closure of TYPES, read back as values and given to (BODY VALUES), which lowers
+  the body; lowered beside the module's functions (*tasks*). FORM: the operation whose regions it lowers."
+  [nm types form body]
+  (let [[offs _] (result-layout types)
+        it (item #(binding [emit/*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :label 16 :carries (carries-memref? form)}) *env* (atom {}) *code* (ArrayList.)
+                            *depth* 0 *mask* nil *inner* false *yield* nil *point* nil *blocks* nil *coro* nil]
+                    (let [p (new-slot! :i) vals (mapv (fn [off t] (read-result! (at (list 'il p) (i off) 1) t)) offs types)]
+                      (body vals)
+                      (e! '(ret))
+                      (let [st @emit/*fn*]
+                        (list 'code (self-ref nm) (:ni st) (:nf st) (* 8 (quot (+ (long (:frame st)) 7) 8)) 0 0 [(list 'pi p)] (list 'do (vec *code*)))))))]
+    (swap! *tasks* update :items conj {:k [:self nm] :weak false :item it})
+    nm))
+(defn- coro-name! [base] (str base "$async" (:n (swap! *tasks* update :n inc))))
+(defn- coro-body!
+  "A coroutine's body: (PRE) its awaits, giving the region R's entry arguments, then R, its terminator (async.yield,
+  async.return) storing each value, then making the values and the token available. A failure sets every one of RESULTS to
+  the error state and returns."
+  [results r pre]
+  (let [fail! (fn [] (doseq [o results] (aset! o (if (= *mutant* :async-error) 1 2))) (e! '(ret)))]
+    (binding [*coro* fail!]
+      (let [args (pre)]
+        (region! r args
+                 (fn [t]
+                   (doseq [[o v] (map vector (filter #(= "value" (async-kind (:t %))) results) (vals-of (:args t)))]
+                     (write-result! (astore o) (async-vtype (:t o)) v))
+                   (doseq [o (sort-by #(if (= "token" (async-kind (:t %))) 1 0) results)] (aset! o 1))
+                   (e! '(ret)))
+                 false)))))
+(defn- spawn!
+  "The coroutine NM started on a thread of its own, its closure the values VALS of TYPES in a buffer of the heap (the
+  coroutine's frame, as CoroSplit's: never freed here). HOLD?: the caller waits until the coroutine first waits or ends (an
+  async.call: MLIR's coroutine runs in its caller up to its first suspension). Mutant :call-thread: an async.call not held."
+  [nm types vals hold?]
+  (let [[offs size] (result-layout types) env (keep! (arun "malloc" (ai (i (max 8 (long size))))))]
+    (doseq [[off t v] (map vector offs types vals)] (write-result! (at env (i off) 1) t v))
+    (effect! (rt-call 'ecall "mlirflat_async_spawn" [(ai (list 'fa (self-ref nm))) (ai env) (ai (i (if hold? 1 0)))]))))
+
+(defop async.execute [o]
+  (let [[deps opers] (segs o) deps (vals-of deps) opers (vals-of opers) results (mapv async-new! (:outs o)) r (first (:regions o))
+        free (vec (distinct (for [x (op-seq r) a (nth x 3) :let [k (vname a)] :when (contains? @*env* k)] k)))
+        ents (vec (concat results deps opers (map #(get @*env* %) free))) types (mapv :t ents)
+        nm (coro-name! "execute")]
+    (coroutine! nm types (:form o)
+                (fn [vals]
+                  (let [[rs more] (split-at (count results) vals) [ds more] (split-at (count deps) more) [os cs] (split-at (count opers) more)]
+                    (doseq [[k v] (map vector free cs)] (def! k v))
+                    (coro-body! (vec rs) r (fn [] (doseq [d ds] (await-checked! d))
+                                             (mapv (fn [x] (await-checked! x) (read-result! (astore x) (async-vtype (:t x)))) os))))))
+    (spawn! nm types ents false)
+    (def-results! o results)))
+(defop async.call [o]
+  (let [nm (sym-of (attr o :callee)) f (or (get (:afns @*tasks*) nm) (no "symbol" "async.call of @" nm ", no async.func"))
+        args (vals-of (:args o)) results (mapv async-new! (:outs o)) types (mapv :t (concat results args))
+        tn (or (get (:lowered @*tasks*) nm)
+               (let [tn (coro-name! nm)]
+                 (swap! *tasks* assoc-in [:lowered nm] tn)
+                 (coroutine! tn types f (fn [vals] (let [[rs as] (split-at (count results) vals)]
+                                                     (coro-body! (vec rs) (first (:regions (opts-of f))) (fn [] (vec as))))))))]
+    (spawn! tn types (concat results args) (not= *mutant* :call-thread))
+    (def-results! o results)))
+(defop [async.yield async.return] [o] (*yield* o))
+(defop async.await [o]
+  (let [x (val-of (first (:args o)))]
+    (await-checked! x)
+    (when (= "value" (async-kind (:t x))) (def-results! o [(read-result! (astore x) (async-vtype (:t x)))]))))
+(defop async.await_all [o] (await-checked! (val-of (first (:args o)))))
+(defop async.create_group [o] (def-results! o [(async-new! (first (:outs o)))]))
+(defop async.add_to_group [o]
+  (let [[t g] (vals-of (:args o))] (def-results! o [{:t 'index :p (slot! :i (arun "mlirflat_async_add" (ai (node t)) (ai (node g))))}])))
+;; the runtime's own: an await that does not look at the error state, and the error state read
+(defop async.runtime.await [o]
+  (let [x (val-of (first (:args o)))] (effect! (rt-call 'ecall "mlirflat_async_await" [(ai (node x)) (ai (i (if (group? x) 1 0)))]))))
+(defop async.runtime.is_error [o]
+  (let [x (val-of (first (:args o)))] (def-results! o [{:t 'i1 :p (slot! :i (arun "mlirflat_async_is_error" (ai (node x)) (ai (i (if (group? x) 1 0)))))}])))
+
 (defn- runner-error
   "mlir-runner's own refusal of the run before it translates anything (mlir/lib/ExecutionEngine/JitRunner.cpp at llvmorg-23.1.5),
   its stderr's text, or nil: parseMLIRInput's symbol table (--no-implicit-module: the top-level op must be one), then
@@ -2152,13 +2260,13 @@
      (runner-error-program err)
      (do
     ;; the module's, its functions' and its globals' own attributes, read above and in lower-func
-    (doseq [op (concat (when-not (identical? ops* top) top) ops*) :let [n (str (nth op 2)) o (opts-of op)] :when (#{"builtin.module" "func.func" "llvm.func" "memref.global" "llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n)]
+    (doseq [op (concat (when-not (identical? ops* top) top) ops*) :let [n (str (nth op 2)) o (opts-of op)] :when (#{"builtin.module" "func.func" "llvm.func" "memref.global" "llvm.mlir.global_ctors" "llvm.mlir.global_dtors" "async.func"} n)]
       (guard! n (:props o) (:attrs o) (constantly true)))
     (doseq [op ops* :let [n (str (nth op 2))]]
-      (when (str/starts-with? n "async.") (no "async" "the operation " n " at the module's level: async's runtime (tokens, values, groups, worker threads) is not on the core"))
-      (when-not (#{"func.func" "memref.global" "llvm.func" "llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n) (no (first (str/split n #"\.")) "the operation " n " at the module's level")))
+      (when-not (#{"func.func" "memref.global" "llvm.func" "llvm.mlir.global_ctors" "llvm.mlir.global_dtors" "async.func"} n) (no (first (str/split n #"\.")) "the operation " n " at the module's level")))
     (when-not (:body (syms entry)) (no "entry" "no function @" entry))
-    (binding [emit/*fr* (new-frag) *syms* syms *consts* (atom {:objs [] :by {}}) *opts* opts *rv* rv]
+    (binding [emit/*fr* (new-frag) *syms* syms *consts* (atom {:objs [] :by {}}) *opts* opts *rv* rv
+              *tasks* (atom {:n 0 :items [] :lowered {} :afns (into {} (for [op ops* :when (= "async.func" (str (nth op 2)))] [(str (:sym_name (:props (opts-of op)))) op]))})]
      (let [bodies (into {} (for [op ops* :let [nm (str (:sym_name (:props (opts-of op))))] :when (:body (syms nm))] [nm op])) [dep sets] (length-dependent bodies)]
      (binding [*versions* {:fns bodies :dep dep :set sets :done (atom {}) :changes (or (seq sets) (seq (filter #(not= (streaming (bodies %) false) (streaming (bodies %) true)) dep)) (seq (filter #(streaming (bodies %) false) dep)))
                            :lower (fn [op nm st] (binding [*lengths* (atom st)] (let [it (item #(lower-func op nm))] {:item it :exit @*lengths*})))}]
@@ -2169,6 +2277,8 @@
                        {:k [:self nm] :weak false :item (item #(lower-func op nm))}))
             entry (first (version! entry []))
             {:keys [ctors dtors]} (ctor-dtor-lists ops*)
+            ;; AsyncRuntime's destructor waits for its threads' work at the run's end
+            async? (some #(str/starts-with? (str (nth % 2)) "async.") (op-seq ops*))
             _ (when (and (seq dtors) (not= "void" (str result))) (no "llvm" "global_dtors beside an entry's result " result ": the result printed after the destructors"))
             [ctors dtors] [(mapv #(first (version! % [])) ctors) (mapv #(first (version! % [])) dtors)]
             fns (into fns (for [v (sort-by :nm (vals @(:done *versions*)))] {:k [:self (:nm v)] :weak false :item (:item v)}))
@@ -2181,7 +2291,7 @@
                                             "void" [(list 'x (list 'ecall callee []))] (no "entry" "the entry's result " result))
                                      ;; ORC's GlobalCtorDtorScraper: the constructors by priority, the entry, the destructors (the
                                      ;; ExecutionEngine's end, before the result is printed: none beside a result, above)
-                                     body (vec (concat (calls ctors) body (calls dtors)))]
+                                     body (vec (concat (calls ctors) body (when async? [(list 'x (list 'ecall (list 'fnref (lib-ref "mlirflat_async_join")) []))]) (calls dtors)))]
                                  (list 'code (fn-ph "main" "main") 0 0 0 0 0 [] (list 'do (conj body '(ret (reti (i 0))))))))}
             globals (vec (for [[nm s] syms :when (= :var (:kind s))]
                            (let [t (:type s) n (prod (second t)) v (:value s) et (elem t)
@@ -2190,7 +2300,7 @@
                              (when-not (or (nil? v) (= v 'unit)) (let [^bytes x (lanes-bytes (dense-lanes v n et (vec (second t))) et)] (System/arraycopy x 0 b 0 (min (alength x) (alength b)))))
                              (object! [:self nm] b (:align s)))))
             consts (vec (for [[nm b] (:objs @*consts*)] (object! [:self nm] b 16)))]
-        {:fns (vec (:fns emit/*fr*)) :sts (vec (:sts emit/*fr*)) :objs (into globals consts) :fcands (conj fns main)}))))))))
+        {:fns (vec (:fns emit/*fr*)) :sts (vec (:sts emit/*fr*)) :objs (into globals consts) :fcands (conj (into fns (:items @*tasks*)) main)}))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a run: its module lowered, linked and judged by CR2; its output judged as mliri's
@@ -2375,7 +2485,7 @@
               (System/exit (if (or (seq off) (empty? rows)) 1 0)))
     ;; the attribute table held to the pinned .td files (mlir/ods.edn) and to the operations lowered; its controls
     "attrs" (let [[_ root] args ods (:ops (read-string (slurp (str root "/mlir/ods.edn")))) t attrs/table wo attrs/ops-without
-                  low (into (sorted-set) (concat (keys @ops) (map str (concat (keys binops) (keys libm))) unop-names ["llvm.func" "llvm.mlir.global_ctors" "llvm.mlir.global_dtors"] (filter #(str/starts-with? % "sparse_tensor.") (keys sp-rules))))
+                  low (into (sorted-set) (concat (keys @ops) (map str (concat (keys binops) (keys libm))) unop-names ["llvm.func" "llvm.mlir.global_ctors" "llvm.mlir.global_dtors" "async.func"] (filter #(str/starts-with? % "sparse_tensor.") (keys sp-rules))))
                   fs (table-faults low ods t wo)
                   ctl {"an attribute left out" (table-faults low ods (update t 'arith.addf dissoc 'roundingmode) wo)
                        "an operation left out" (table-faults low ods (dissoc t 'linalg.matmul) wo)
