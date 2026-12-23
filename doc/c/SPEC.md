@@ -2426,6 +2426,48 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   storage** holds what the stack's memory held (zero on a fresh stack): an uninitialized automatic
   object's value is that memory's (§13.2). **Allocated storage** is musl's `malloc` (16-byte aligned,
   musl's mallocng over `mmap`/`brk` natives), so reuse after `free` is musl's.
+- **Adjacent mappings** are one range of memory to every access: a load, a store (16-byte and `long double` ones too), an
+  aggregate's assignment or zeroing, `memcpy` or `memset` across the end of one mapping and the start of the next (`MAP_FIXED`
+  at its end) reads and writes both, as the machine does page by page, and so does a system call's buffer or path (the 12-22
+  sweep's row 21, mmap-straddle-run; the c-left-rows review's row 21, mmap-adjacent-run and struct-across-run: crt's memory
+  faulted at the access's first byte, a store through `W` wanting one slab). crt writes guest memory through one
+  pieces-aware way, `Mem.Put`; `W1` gives the bytes of one slab to write through, for a range proved one mapping (a static,
+  the TLS block, a mapping just made), and `W` is its old name, kept for the callers outside crt and ci.
+- **A fault**: a byte of the access no mapping holds, or a read-only one for a store, is a synchronous SIGSEGV with
+  `si_addr` that byte, the first one (not the access's start: mmap-adjacent-run). When the handler returns the access is
+  made again, as Linux reruns the instruction, each time it returns and as often (segv-rerun-run: a cure on the handler's
+  second call holds, "2 calls"; a handler that never cures runs until it leaves by `siglongjmp`), and each fault reaches the
+  handler once (one route, `Mem.segv`). A fault where the signal is blocked (inside its own handler: segv-in-handler-run), its
+  action `SIG_DFL` (after `SA_RESETHAND`'s one run: segv-resethand-run) or `SIG_IGN` ends the run with status 139. A store
+  across two pages writes nothing before its fault.
+- **A system call's buffer** that runs into an unmapped byte is no SIGSEGV (syscall-efault-run): a call that moved a part first
+  answers the short count (`read`, `readv` and `pread` fill the writable prefix and answer its length, `write` and `pwrite` send
+  the readable prefix), and one that moved nothing answers `-EFAULT`, as does a call with a fixed output (`uname`, `stat`,
+  `getcwd`, ...). "In a system call" is each thread's own: one thread waiting in `read(2)` leaves another's fault its SIGSEGV
+  (syscall-fault-thread-run). A `readv` whose later iovec is not mapped answers the earlier ones' bytes (`/dev/zero`'s, and a
+  pipe's whose chunks the earlier iovecs hold whole); of a descriptor whose read may block it is one read into all its iovecs,
+  answering what the descriptor holds as Linux's pipe_read does, never a second read that would wait (readv-pipe-once-run). A
+  read fills the program's own bytes when one mapping holds the buffer, or takes at most 64 KiB from the host at once (with
+  several threads, and across adjacent mappings), so its memory does not grow with the count asked (read-big-count-run, its peak
+  bounded by `getrusage`'s `ru_maxrss`: crt's `getrusage` reports the host process's usage, its own for `RUSAGE_SELF` and
+  `RUSAGE_THREAD`, its children's for `RUSAGE_CHILDREN`); across adjacent mappings it reads through a buffer of at most 64 KiB a
+  turn, turn after turn while the descriptor's read cannot block (read-across-turns-run). With several threads a read that may
+  block waits first and looks at its buffer after, as Linux's pipe_read copies at the copy: a buffer another thread unmapped
+  meanwhile is EFAULT, a page mapped afresh there gets the bytes (read-wait-unmap-run, read-wait-remap-run); its memory bounded
+  too (read-big-count-thread-run). The limits: Linux's pipe moves all of a chunk or none (a small write joins the last chunk:
+  two writes of 4 are one of 8), its partial chunk `EFAULT` (one chunk across two iovecs, the second not mapped, too: `-1`,
+  `EFAULT` on Linux), where crt answers the short count; and a read from a descriptor whose read may block (a pipe, a terminal,
+  a socket, a device) across adjacent mappings, with several threads, or by `readv` answers at most 64 KiB, crt's turn, where
+  Linux may give more: a device, a socket, and a pipe past its default 64 KiB (`F_SETPIPE_SZ` raises it to 1 MiB).
+- **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
+  (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
+  mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
+- **Page protections are not kept**: crt keeps no page protections; `mprotect` answers 0 and does nothing; `mmap`'s `prot`
+  is not read; so a store into a `PROT_READ` page and any access to a `PROT_NONE` page succeed where Linux raises SIGSEGV
+  (the c-left-rows review's medium, leftovers row 53). Only the static read-only storage above (`.rodata`, sealed) traps
+  on a store. So a program whose handler cures a protection fault by `mprotect` (the 12-22 sweep's run/a13.c) never
+  reaches its handler, and is no evidence for or against the rerun above: row 23's "ci itself is right (a13.c)" names
+  none; its evidence is the unmapped page's (w/sig.c; segv-cure-run, segv-rerun-run).
 - **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as
   `SIGSEGV`. Frames are allocated downward; comparing addresses of different objects is undefined (§13).
 - **Object representations** are bytes (6.2.6): a `char *` walk over any object, `memcpy` of structs
@@ -2715,7 +2757,59 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
   variable operand after the other one where fold-const.cc's tree_swap_operands_p puts the variable last (`G + f ()` reads G after
   f's call). ci follows gcc there, for complex operands and for plain scalars (§11.2, "The operands' order"; arbace/c/build.ae's
   `reads-late?` and `swap-late?`): the user's ruling of 2026-12-22 21:28 UTC, built by c-order-1222.
-  The alternative is CS31's.
+  The alternative is CS31's. c-order-core-1222 states the rule once (build.ae's `reads-after?` and `reads-before?`), which the
+  core's raising asks too, so that cgo and c2r follow it (doc/core/SPEC.md, "Operand order (`:c.late`)"), and its review added
+  gcc 15.2's answers to its probes (-O0 and -O2 alike; the review's data/rv-c-order-core/ and the cure round's
+  data/c-order-core-cure/): a right operand that begins with an evaluation of its own, a comma expression's left part or a
+  variably modified type's size (a COMPOUND_EXPR: fold-const.cc's fold_binary_loc hoists its first part before the operation
+  for every binary operator, after STRIP_NOPS, and fold_unary through a conversion), is evaluated before a variable on the
+  left whatever the operator and the mode (`g + sizeof (int[f ()])`, g an int: 112, `g - sizeof (int[f ()])` 88, `g - (f (),
+  0)` 100, `g / (f (), 1)` 100; build.ae's `hoisted-form?`; size-order.c, operand-order.c); a real operand added to or
+  subtracted from a complex variable is evaluated last (`gd () + z` reads z first: 4, `gd () - z` 2; `gd () * z` and `gd () ==
+  z` keep the source's order; operand-order.c); an assignment takes
+  its place before the call on its right (`arr[ix] = fi ()` stores to arr[0]), a compound one after it (`arr[ix] += fi ()`
+  updates arr[2]; place-order.c).
+- **A named limit: gcc regroups first.** Where an operand is itself an operation, gcc's fold may regroup or rewrite the
+  expression before it orders the operands (fold-const.cc's associate and negate folds), and then a variable inside the
+  operand is read after the call. ci orders the operation as written (its left operand, the inner operation, before the
+  call), and so do cgo and c2r. C leaves the order open and the user's ruling speaks of plain operands: not built. gcc 15.2's
+  answers against ci's (g, gu, gl set to 1 and the call setting them to 100 and returning 3; z to 1, g1 returning 3):
+
+  | expression | gcc 15.2 | ci |
+  |---|---|---|
+  | `g * 2 * f ()` | 600 | 6 |
+  | `2 * g * f ()` | 600 | 6 |
+  | `gu + 1u + fu ()` | 104 | 5 |
+  | `1u + gu + fu ()` | 104 | 5 |
+  | `gu * 2u * fu ()` | 600 | 6 |
+  | `gu - 1u + fu ()` | 102 | 3 |
+  | `(gu ^ 1u) ^ fu ()` | 102 | 3 |
+  | `(gu \| 4u) \| fu ()` | 103 | 7 |
+  | `gl * 2 * fl ()` | 600 | 6 |
+  | `-g + f ()` | -97 | 2 |
+  | `creal (z + g1 ())` | 4 | 103 (`__real__ (z + gz ())` is 103 in both) |
+
+  The hoisting is built where the left operand is a variable, the operands are scalars, and the comma's value has no effect;
+  pointers compared are read after it by the swap's rule (`p == (f (), q)`, gcc's 1). gcc's own rule has neither restriction:
+  `a OP (x, y)` is `x, a OP y` for every binary operator, whatever a is (a call, an operation, a pointer, a complex value) and
+  whatever y, applied from the inside out. Not built, a named limit: it needs the comma's left part between the right operand
+  and the left one, which the core's unit cannot order (an `scf.comma` is one operation: a mark of its own and a split in
+  cgo's and c2r's printers, c2r's comma being one Rust block, and in ci's builder). gcc 15.2's answers (the cure round's
+  order-ask2.gcc152.txt; f sets g to 100, p to a + 2 and z to 100 and returns 3, h sets g to 7 and returns 5):
+
+  | expression | gcc 15.2 | ci |
+  |---|---|---|
+  | `p + (f (), 1) - a` (p was a) | 3 | 1 |
+  | `h () + (f (), g)` | 12 | 105 |
+  | `g - (h (), f ())` | 4 | -2 |
+  | `g + 1 - (f (), 0)` | 101 | 2 |
+  | `g * 2 - (f (), 0)` | 200 | 2 |
+  | `__real__ (z - (f (), 1.0))` | 99 | 0 |
+
+  Its agreeing lines are operand-order.c's rows (`g << (f (), 1)` 200, `g < (f (), 50)` 0, `g == (f (), 100)` 1,
+  `g + -(f (), 1)` 99, `g - ({ f (); 0; })` 1; `p == (f (), a + 2)` 1 since the pointer cure, its rows pp == (fpp (), pq) and
+  the like). Where gcc does not regroup, both agree, and operand-order.c holds those lines (`g + 2 + f ()` 6, `(g + 1) * f ()` 6,
+  `(g << 1) + f ()` 5, `g * 2 + f ()` 5, `(gu ^ 1u) + fu ()` 3, `(gu & 6u) & fu ()` 0).
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
 - **Whether two string literals with the same content share storage**: they do within a unit when their

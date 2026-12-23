@@ -51,9 +51,10 @@ console.log("read after a wait:", await (async () => { const r = await fetch(who
 whole.close();
 
 // a short body in 40 chunks is under the mark: it comes whole, unread, and its connection serves the next request
-const short = await origin(s => { s.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"); let n = 0; const f = () => { if (n++ < 40) s.write("5\r\nhello\r\n", () => setImmediate(f)); else s.write("0\r\n\r\n"); }; f(); });
+let sentWhole = 0; // the bodies the origin has written to the end: the 60 ms count from there, not from the request (a loaded host)
+const short = await origin(s => { s.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"); let n = 0; const f = () => { if (n++ < 40) s.write("5\r\nhello\r\n", () => setImmediate(f)); else s.write("0\r\n\r\n", () => { sentWhole++; }); }; f(); });
 const held: Response[] = [];
-for (let i = 0; i < 3; i++) { held.push(await fetch(short.url)); void held[i].body; await Bun.sleep(60); }
+for (let i = 0; i < 3; i++) { held.push(await fetch(short.url)); void held[i].body; await until(() => sentWhole > i); await Bun.sleep(60); }
 console.log("unread short bodies:", short.connections(), "connection,", held.length, "held,", (await held[0].text()).length, "bytes");
 short.close();
 

@@ -24,6 +24,10 @@ int ga[2]; static int fa(void) { ga[0] = 100; return 3; }
 int *p, *q0, q1; static int *fp(void) { p = &q1; return &q1; }
 static int set(int *x) { *x = 100; return 3; }
 double _Complex z; static float _Complex gf(void) { z = 40 + 5i; return 4 + 4i; }
+static double _Complex gz(void) { z = 100; return 3; }
+static double gd(void) { z = 100; return 3; }
+_Complex int zi; static _Complex int gci(void) { zi = 100; return 3; }
+int parr[2], *pp, *pq; static int fpp(void) { pp = parr + 1; return 0; }
 int main(void) {
   g = 3; want("g + f()", g + f(), 103);
   g = 3; want("g * f()", g * f(), 300);
@@ -53,5 +57,41 @@ int main(void) {
   p = q0 = 0; want("p == fp()", p == fp(), 1);
   z = 1 + 2i; { double _Complex r = z + gf(); want("z + gf() re", (long long)__real__ r, 44); want("z + gf() im", (long long)__imag__ r, 9); }
   z = 1 + 2i; { double _Complex r = z * gf(); want("z * gf() re", (long long)__real__ r, 140); want("z * gf() im", (long long)__imag__ r, 180); }
+  /* c-order-core-1222's review: gcc 15.2's answers (its data/rv-c-order-core/regroup.gcc152.txt). A real operand added to a
+     complex variable is evaluated last: gd() + z reads z first (4; build.ae's reads-before?) */
+  z = 1; want("z + gz()", (long long)__real__(z + gz()), 103);
+  z = 1; want("z + gd()", (long long)__real__(z + gd()), 4);
+  z = 1; want("gd() + z", (long long)__real__(gd() + z), 4);
+  z = 1; want("gd() - z", (long long)__real__(gd() - z), 2);           /* the cure round's answers (order-ask.gcc152.txt) */
+  z = 1; want("gd() * z", (long long)__real__(gd() * z), 300);
+  z = 1; want("gd() == z", gd() == z, 0);
+  z = 1; want("z * gz()", (long long)__real__(z * gz()), 300);
+  z = 1; want("z * gd()", (long long)__real__(z * gd()), 3);
+  z = 1; want("z - gz()", (long long)__real__(z - gz()), -2);
+  zi = 1; want("zi + gci()", __real__(zi + gci()), 103);
+  zi = 1; want("zi * gci()", __real__(zi * gci()), 300);
+  { double _Complex r; z = 1; r = z + gz(); want("r = z + gz()", (long long)__real__ r, 103);
+    z = 1; r = z; r += gz(); want("r += gz()", (long long)__real__ r, 4); }
+  /* an operand that is itself an operation: where gcc's fold does not regroup it, the source's order (the regrouped ones are
+     doc/c/SPEC.md's named limit, §13.3) */
+  g = 1; want("g + 2 + f()", g + 2 + f(), 6);
+  g = 1; want("(g + 1) * f()", (g + 1) * f(), 6);
+  g = 1; want("(g << 1) + f()", (g << 1) + f(), 5);
+  g = 1; want("g * 2 + f()", g * 2 + f(), 5);
+  u = 1; want("(u ^ 1u) + fu()", (u ^ 1u) + fu(), 3);
+  u = 1; want("(u & 6u) & fu()", (u & 6u) & fu(), 0);
+  /* a comma expression's left part hoisted before the other operand, for every operator (fold_binary's COMPOUND_EXPR) */
+  g = 1; want("g + (f(), 0L)", g + (f(), 0L), 100);
+  g = 1; want("g - (f(), 0)", g - (f(), 0), 100);
+  g = 1; want("g / (f(), 1)", g / (f(), 1), 100);
+  g = 1; want("g << (f(), 1)", g << (f(), 1), 200);               /* order-ask2.gcc152.txt's agreeing lines */
+  g = 1; want("g < (f(), 50)", g < (f(), 50), 0);
+  g = 1; want("g == (f(), 100)", g == (f(), 100), 1);
+  g = 1; want("g + -(f(), 1)", g + -(f(), 1), 99);
+  g = 1; want("g - ({ f(); 0; })", g - ({ f(); 0; }), 1);
+  /* pointers compared with a comma: read after it, by the swap and by the hoisting (c6eb9e3c21's review) */
+  pp = parr; pq = parr + 1; want("pp == (fpp(), pq)", pp == (fpp(), pq), 1);
+  pp = parr; pq = parr + 1; want("pp != (fpp(), pq)", pp != (fpp(), pq), 0);
+  pp = parr; pq = parr + 1; want("pp < (fpp(), pq)", pp < (fpp(), pq), 0);
   return bad;
 }
