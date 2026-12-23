@@ -35486,12 +35486,19 @@ Each check's controls: the image of the emptied template set (`--without` every 
 `accepted`, which the emitter checks by name) and of one kind taken out (`--without bin`, the integers' binary operations); the
 evaluator gives each the same answer, and each must raise the floor by its own rise, one the others cannot give (a80665d's N2,
 a300's NF1: before, a rise's words were matched anywhere, and both images add num.int, so each control passed on the other's
-image): `rose:empty`, a kind not recorded other than num.int; `rose:without:num.int`, num.int risen and the only kind not
-recorded if any, no function more not native (the other kinds' counts may rise beside it: wasm-flat-diff's calls through Go, 1
-to 5); c-diff-kept's third, an image emitted `--no-poll`, whose functions the loader refuses in part (its table the good image's:
-no count of the emitter's tells it), `rose:refused-load`, more functions refused-load than recorded. The helper's own verdicts
+image): `rose:empty`, two kinds not recorded at least beside num.int (one kind more is a single template's absence);
+`rose:without:num.int`, num.int risen and nothing else but the calls and returns through Go (core.* and the entries from Go, which a
+step between two calls makes: wasm-flat-diff's calls through Go, 1 to 5), so that another kind risen, recorded or not, or a
+function more not native fails it (a300's R1: before, a recorded kind could rise beside num.int, and an emptied image adding no
+kind passed as bin's absence, num.conv 20 beside num.int 18 on flat-diff's own key; and one kind not recorded passed as an emptied
+table). Of the two cures a300 offered, the kinds were chosen, not a multiple of the record's steps: the controls' images today add
+11 to 21 kinds not recorded each (num.int counted among them), and without bin raises no kind but num.int and core.*. c-diff-kept's
+third, an image emitted `--no-poll`,
+whose functions the loader refuses in part (its table the good image's: no count of the emitter's tells it), `rose:refused-load`,
+more functions refused-load than recorded. The helper's own verdicts
 (`nf_selftest`, run first by c-diff --kept): held, each rise, each fall, a record in another form, no record, a family's kinds,
-renew's refusals, and each control on its own image and on the other's (failing first, 18:27:22 UTC). Built as recommended by
+renew's refusals, and each control on its own image and on the other's (failing first, 18:27:22 UTC; R1's two rows 18:50:28). Built as
+recommended by
 main (exact lines for kept units, the families' kinds for random ones), not ruled by the user.
 
 ### 58.2 The kept units (arm64)
