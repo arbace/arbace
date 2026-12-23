@@ -169,6 +169,12 @@ fd_steps() {
   done
 }
 
+# fd_plant_ok W ROAD+NAME: the plant caught: a status or an output that differs, never a row missing or a throw
+fd_plant_ok() { awk -F'\t' -v r="$2" '$1 == r && $3 ~ /^(status |output differs)/ { f = 1 } END { exit !f }' "$1/faults.tsv"; }
+
+# fd_pins W ROADS: the kept list's pins of the roads' outcomes (none yet)
+fd_pins() { :; }
+
 # fd_verdict W ROADS LABEL: the faults said; 0 when no road without a plant has a fault and each road with one has
 fd_verdict() {
   local w=$1 rs=$2 r bad=0
@@ -176,8 +182,7 @@ fd_verdict() {
   awk -F'\t' '{ printf "   refused %s %s: %s\n", $1, $2, $3 }' "$w/refused.tsv"
   for r in ${rs//,/ }; do
     case $r in
-      # a plant is caught by a status or an output that differs, never by a row missing or a throw
-      *+*) if awk -F'\t' -v r="$r" '$1 == r && $3 ~ /^(status |output differs)/ { f = 1 } END { exit !f }' "$w/faults.tsv"; then echo "   ok   planted $r: caught ($(awk -F'\t' -v r="$r" '$1 == r && $3 ~ /^(status |output differs)/' "$w/faults.tsv" | wc -l) programs)"
+      *+*) if fd_plant_ok "$w" "$r"; then echo "   ok   planted $r: caught ($(awk -F'\t' -v r="$r" '$1 == r && $3 ~ /^(status |output differs)/' "$w/faults.tsv" | wc -l) programs)"
            else echo "   FAIL planted $r: no program catches it"; bad=1; fi ;;
       *) ! awk -F'\t' -v r="$r" '$1 == r { f = 1 } END { exit !f }' "$w/faults.tsv" || bad=1 ;;
     esac
@@ -211,14 +216,20 @@ run_fd() {
 }
 
 # fd_judge_controls W ROADS: the judge's own controls over the kept run W (whose roads without a plant passed): each a copy of its rows
-# changed, judged again, which must give a fault
+# changed, judged again, which must give a fault. A road's control is a fault of that road; a plant's (plant timeout: its catching row
+# a timeout; plant output: its catching row another output, still not ci's) the plant not caught as pinned (fd_plant_ok)
 fd_judge_controls() {
-  local w=$1 rs=$2 c m n rc=0 id
+  local w=$1 rs=$2 c m n rc=0 id p pid d jr
   id=$(head -1 "$w/raised.tsv" | cut -f1)
-  for c in "eval missing" "eval status" "eval output" "native-off threw" "go silent" "ci generator" "ci broken" "ci missing"; do
+  # the plant the plant controls change: the list's first, on its first seed
+  read -r p pid < <(awk '$1 == "plant" { print $2, $3; exit }' "$kept_list")
+  for c in "eval missing" "eval status" "eval output" "native-off threw" "go silent" "ci generator" "ci broken" "ci missing" \
+           "go refused" "native-off steps" "eval stderr" "plant timeout" "plant output"; do
     m=$w/jc/${c// /-}; rm -rf "$m"; mkdir -p "$m"
-    cp -r "$w/g" "$w"/*.tsv "$m/"; mkdir -p "$m/native-off" "$m/go"
-    cp "$w/native-off/emit.tsv" "$m/native-off/"; cp "$w/go/translate.tsv" "$m/go/"
+    cp -r "$w/g" "$w"/*.tsv "$m/"; for d in "$w"/*.raised "$w"/*.only; do [ -f "$d" ] && cp "$d" "$m/"; done
+    # each road's own rows: native's emit.tsv and images' tables, go's translate.tsv
+    for d in "$w"/native-*/ "$w"/go*/; do [ -d "$d" ] || continue; mkdir -p "$m/$(basename "$d")"; cp "$d"*.tsv "$m/$(basename "$d")/"; done
+    jr=ci,eval,go,native-off
     case $c in
       "eval missing") sed -i "/\t$id\t/d" "$m/eval.tsv" ;;
       "eval status") sed -i "s/^\(eval\t$id\t\)[^\t]*/\170/" "$m/eval.tsv" ;;
@@ -228,9 +239,20 @@ fd_judge_controls() {
       "ci generator") sed -i "s/^\($id\t[^\t]*\t[^\t]*\t\)[0-9]*/\1137/" "$m/raised.tsv" ;;
       "ci broken") sed -i "s/^\(ci\t$id\t[^\t]*\t\)[^\t]*\t[^\t]*\t\([^\t]*\)\t.*/\1e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\t0\t\2\t/" "$m/ci.tsv" ;;
       "ci missing") : > "$m/ci.tsv" ;;
+      # flatc refusing the program by name (its row no longer run, so no row is missing)
+      "go refused") sed -i "s/^\($id\t[^\t]*\t\)ok\t[^\t]*\t[^\t]*/\1refused\tplanted\tthe judge's control/" "$m/go/translate.tsv" ;;
+      # the native road sending every function to the evaluator: its output ci's, its rows the same
+      "native-off steps") sed -i "s/^\([^\t]*\t[^\t]*\t\)native\t/\1refused\t/" "$m/native-off/$id.img.tsv" ;;
+      # a status and an output as ci's, stderr an internal error
+      "eval stderr") sed -i "s/^\(eval\t$id\t[^\t]*\t[^\t]*\t[^\t]*\t\)[^\t]*/\1flatrun: internal: the judge's control/" "$m/eval.tsv" ;;
+      "plant timeout") sed -i "s/^\($p\t$pid\t\)[^\t]*/\1timeout/" "$m/$p.tsv"; jr=$jr,$p ;;
+      "plant output") sed -i "s/^\($p\t$pid\t[^\t]*\t\)./\1x/" "$m/$p.tsv"; jr=$jr,$p ;;
     esac
-    (fd_judge "$m" "ci,eval,go,native-off")
-    n=$(awk -F'\t' -v r="${c%% *}" '$1 == r || (r == "ci" && $1 == "ci")' "$m/faults.tsv" | wc -l)
+    (fd_judge "$m" "$jr"; fd_pins "$m" "$jr")
+    case $c in
+      plant*) if fd_plant_ok "$m" "$p"; then n=0; else n=1; fi ;;
+      *) n=$(awk -F'\t' -v r="${c%% *}" '$1 == r || (r == "ci" && $1 == "ci")' "$m/faults.tsv" | wc -l) ;;
+    esac
     if [ "$n" -gt 0 ]; then echo "   ok   the judge's control ($c): a fault"; else echo "   FAIL the judge's control ($c): no fault"; rc=1; fi
   done
   return $rc
