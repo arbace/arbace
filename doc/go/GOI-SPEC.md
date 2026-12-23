@@ -5948,3 +5948,19 @@ math/rand). The AOT level builds with gc for the host (`host-config`), its math 
 - The main host's: the build (`bin/arbace-go --gate-build`: j2g's copy of gcamd64, the table's math file), then `bin/goi test
   --gc` (gc's own mathbits.out on the EPYC, equal to the derived one; a CPU without FMA reports `:gc-amd64-no-fma`), `bin/goi
   test` (mathbits by goi), and `bin/goi check --essential`.
+
+## Since v1: a nil of type unsafe.Pointer (2026-12-23, branch `goi-nil-unsafe-1223`)
+
+`import decimal` under `bin/pyi run` printed and then died: `interface {} is nil, not unsafe.Pointer`. A `nil` literal is its type's typed zero in a
+frame (`ZeroR`), except where the type wanted is a basic one, and `unsafe.Pointer` is the one basic type that has a nil: it became Go's nil
+interface. Its conversion to a `uintptr` panicked, and an interface that held it was nil, in silence. Where it was wrong, and is not now:
+
+- `build.ae`'s `:nil`: wherever the type is `unsafe.Pointer`, by its own name, an alias's, or a type parameter's at that argument: an
+  assignment, a declaration, an argument, a result (named, one of several). An element of a composite literal, a map's key, a channel's
+  send and a comparison were right before: they go through Go memory or test for nil alone.
+- A type whose underlying type is `unsafe.Pointer`: a frame holds its values under their own Go type, but the conversions' operations take
+  and give `unsafe.Pointer` itself. `conv-node` goes through it now, both ways, so `uintptr(p)` runs and `any(named(p))` has the type `named`.
+- A `nil` argument of a `defer` or `go` call was evaluated with no type into the call's frame; it stays a literal, and the call's parameter
+  gives it its type (`deferred-call`).
+
+`test/goi/run/go/t/nilunsafe.ae` tries one in 49 ways, gc's output beside it (27 of its lines were wrong before).

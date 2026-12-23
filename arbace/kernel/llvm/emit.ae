@@ -292,6 +292,37 @@
 
 (declare gep-parts fill! byte-stores set-stmt)
 
+(defn- float-raw
+  "The float's 32 bits, a BigInteger, of a float constant kept as its double's bits `d`: a NaN's by its sign and the top of its
+  fraction, a signaling one's too, which a conversion would quiet."
+  [d]
+  (let [d (long d) x (Double/longBitsToDouble d)]
+    (biginteger (if (Double/isNaN x)
+                  (bit-or (bit-and (unsigned-bit-shift-right d 32) 0x80000000) 0x7f800000 (bit-and (unsigned-bit-shift-right d 29) 0x7fffff))
+                  (bit-and (Float/floatToRawIntBits (.floatValue (Double/valueOf x))) 0xffffffff)))))
+
+(defn- cast-bits
+  "A bitcast's operand R (fold's, of type T1) as its type T2 holds the same bits: a float's own four bytes, not the double fold
+  keeps it as (fault-classes-1223: `bitcast (float 1.0 to i32)` had been the double's eight bytes, `bitcast (i64 N to double)`
+  an integer where a double is meant)."
+  [r t1 t2 v]
+  (let [fl '#{float double} f1 (fl t1) f2 (fl t2)]
+    (cond
+      (= t1 t2) r
+      (and f1 (= :float (first r)) (int-bits t2))
+      [:int (if (= t1 'float)
+              (float-raw (second r))
+              (.mod (biginteger (second r)) (.shiftLeft BigInteger/ONE 64)))]
+      (and f2 (= :int (first r)))
+      (if (= t2 'double)
+        [:float (.longValue ^BigInteger (second r))]
+        (let [i (.intValue ^BigInteger (second r)) x (Float/intBitsToFloat i)]
+          ;; (a signaling NaN is quieted on its way through a double)
+          (when (and (Float/isNaN x) (zero? (bit-and i 0x400000))) (no :float "a signaling NaN's bits: " (pr-str v)))
+          [:float (Double/doubleToRawLongBits (double x))]))
+      (or f1 f2 (= :f80 (first r))) (no :const "the constant " (pr-str v))
+      :else r)))
+
 (defn- fold
   "A scalar constant folded: [:int BigInteger], [:float bits], [:obj NAME OFF] (a global's address plus OFF), [:fn NAME]; or
   refused."
@@ -317,7 +348,7 @@
                           :obj [:obj (second b) (+ (long (nth b 2)) (long c))]
                           :int [:int (.add ^BigInteger (second b) (biginteger c))]
                           (no :const "a getelementptr of " (pr-str b))))
-        (bitcast addrspacecast ptrtoint inttoptr) (let [[t1 x t2] args r (fold x t1)]
+        (bitcast addrspacecast ptrtoint inttoptr) (let [[t1 x t2] args r (fold x t1) r (if (= h 'bitcast) (cast-bits r t1 t2 v) r)]
                                                     (when (and (= h 'ptrtoint) (not= :int (first r)) (not= 64 (int-bits t2)))
                                                       (no :const "an address truncated: " (pr-str v)))
                                                     r)
@@ -1786,10 +1817,11 @@
       :else
       (let [r (fold v t) w (int-bits t)]
         (case (first r)
-          :int (if w (put-le! b off (.mod ^BigInteger (second r) (.shiftLeft BigInteger/ONE (int w))) (quot (+ w 7) 8))
-                   (put-le! b off (.mod ^BigInteger (second r) two64) 8))
+          ;; (fault-classes-1223: a bitcast's integer to an x86_fp80 by its own size, 8 bytes before; to an fp128 refused, as an operand is)
+          :int (let [w (or w (cond (= t 'x86_fp80) 80 (ptr-t? rt) 64 :else (no :const "an integer's bits as a " (pr-str t))))]
+                 (put-le! b off (.mod ^BigInteger (second r) (.shiftLeft BigInteger/ONE (int w))) (quot (+ (long w) 7) 8)))
           :float (if (= t 'float)
-                   (put-le! b off (biginteger (Float/floatToRawIntBits (.floatValue (Double/valueOf (Double/longBitsToDouble (second r)))))) 4)
+                   (put-le! b off (float-raw (second r)) 4)
                    (put-le! b off (.mod (biginteger (second r)) two64) 8))
           ;; an x86_fp80's 10 bytes (x87's encoding, the significand first)
           :f80 (put-le! b off (BigInteger. ^String (subs (second r) 2) 16) 10)
@@ -2086,7 +2118,10 @@
   [df cf layer-keys]
   (let [objs (fn [fr] (into {} (for [o (:objs fr) :when (not (layer-keys (:k o)))]
                                     [(:k o) (assoc (select-keys o [:size :align :ro :init :def])
-                                                        :bytes (when-let [it (:item o)] (image (read1 (:text it)) (:sts fr) (:fns fr))))])))
+                                                        :bytes (when-let [it (:item o)]
+                                                                 ;; (an initializer the C builder refused has no command: named, a crash before)
+                                                                 (if (:text it) (image (read1 (:text it)) (:sts fr) (:fns fr))
+                                                                     {:unknown (str "no command: " (pr-str (:ex it)))})))])))
         fns (fn [fr] (into {} (for [c (:fcands fr) :when (not (layer-keys (:k c)))]
                                    [(:k c) (merge {:weak (:weak c) :alias (:alias c)} (when-let [it (:item c)] (code-shape (:text it))))])))
         od (objs df) oc (objs cf) fd (fns df) fc (fns cf)

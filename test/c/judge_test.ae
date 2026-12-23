@@ -4426,3 +4426,21 @@
     (is (= :ptr (:k a)))
     (is (true? (:proto (:to a))) ":proto is a boolean")
     (is (= a b) "the same function-pointer type declared twice: equal type maps")))
+
+;; fault-classes-1223: a rounding builtin's integer argument is converted once to the parameter's type, never by way of a double (gcc 15.2),
+;; and a static assertion whose condition the checker does not compute is named, no longer taken as true without a word
+(deftest static-assertions-judged-or-named
+  (let [h (host/load-host "test/c/host") fc (host/file-config ["-std=gnu23"] "gnu23")
+        f (java.io.File. (str (or (System/getenv "TMPDIR") ".tmp") "/static-asserts.c"))
+        judge (fn [cond]
+                (spit f (str "_Static_assert(" cond ", \"\");\n"))
+                (let [un (atom []) path (.getPath f)
+                      [_ errs] (binding [chk/*unjudged* un] (annot/port-dump h fc (rc/read-c (host/config h fc ".") fc path false)))]
+                  (cond-> #{} (seq errs) (conj :false) (seq @un) (conj :named))))]
+    (try
+      (doseq [c ["__builtin_roundevenf(9007199791611905LL) == 9007200328482816.0" "__builtin_roundevenl(9007199254740993LL) == 9007199254740993.0L"
+                 "__builtin_roundevenf(1.4999999999) == 2.0f" "(float)9007199791611905LL == 9007200328482816.0"]]
+        (is (= #{} (judge c)) c)
+        (is (= #{:false} (judge (str "!(" c ")"))) (str "not " c)))
+      (is (= #{:named} (judge "__builtin_ceilf(1.5f) == 7.0f")) "a builtin the checker does not fold")
+      (finally (.delete f)))))

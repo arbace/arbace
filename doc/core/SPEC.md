@@ -1162,27 +1162,49 @@ raise SIGFPE. A floating value to `sN` or `uN` of at most 64 bits converts at N'
 others, `sN` and `uN` of any N among them, where gcc takes 32 for N up to 32: past N bits, undefined in C, the two may differ
 (`(_BitInt(2))3e9F128` is 0 here, -1 with FE_INVALID in gcc). The passes fold a floating operation at nearest and drop its
 inexact, overflow and underflow flags, as gcc does without `-frounding-math`; one that makes a NaN or divides by 0 stays. They
-take a conversion of an integer to a floating type, and of double to float, as pure: shared and dropped, its rounding direction
-and flag with it (C allows it: no unit says FENV_ACCESS is on). A NaN a constant's fold makes in cgo's Go or c2r's Rust is
-x86-64's (`made-nan`: negative, an operand's sign and payload first), not the raising host's, and gcc's positive one in a static
-initializer (`c-nan-fold.c`, controls `nan-host` and `nan-static`). A float's signaling NaN stays signaling through a widening
-to double and a double's through the rounding to float (`F32ToF64`, `F64ToF32`: a float's slot is a double, and a conversion has
-no node of its own), where gcc's cvtss2sd and cvtsd2ss quiet it and raise invalid, and so does c2r's `as`; to long double it is
-quieted everywhere. An access that faults: the evaluator writes nothing of a wide store or a copy, an executable the part before
-the fault (gcc's too, each at its own chunk). An executable's faulting address past 2^47 on x86-64 is no address: SI_KERNEL,
-si_addr 0, the machine's; the evaluator gives the address.
+take a conversion of an integer to a floating type as pure: shared and dropped, its rounding direction and its FE_INEXACT with
+it (C allows it: no unit says FENV_ACCESS is on). A NaN a constant's fold makes in cgo's Go or c2r's Rust is x86-64's
+(`made-nan`: negative, an operand's sign and payload first), not the raising host's, and gcc's positive one in a static
+initializer (`c-nan-fold.c`, controls `nan-host` and `nan-static`). A signaling NaN moved at one type (a load, a store, an
+argument, a result, a copy) keeps its bits; converted to another floating format it is quieted and FE_INVALID raised, as C's
+Annex F and x86-64's cvtss2sd and cvtsd2ss have it (op-fcv-1223): a conversion is the kind `r32` (`r16` of `_Float16`), whose
+body is crt's `FConv32`, the double rounded to float, of a float its own value. The builder writes it for a conversion to float,
+and for one of a float to a wider type where the value may be a signaling NaN and no arithmetic or comparison takes it (the
+first quiets it itself, the second gives a truth). A constant signaling NaN of `float`, `double` or `_Float16` is quieted where
+it is converted, with no flag, as gcc folds it; two names of one format (`float` and `_Float32`, `double`, `_Float64` and
+`_Float32x`, `long double` and `_Float64x`) are no conversion, and its bits stay. A named difference, which C allows: FE_INVALID
+is raised here, where gcc folds at -O0 and raises none, for a constant signaling NaN of `long double` or `_Float128` converted,
+for one an operator `+` `-` `*` `/` takes, and for the `float` result of `__builtin_fabsf`, `__builtin_copysignf`, a comma or a
+`?:` whose condition is known at run time, over one, made wider; the values are gcc's. The executables' templates are cvtsd2ss
+and cvtss2sd, fcvt twice; an image steps at a NaN, for the evaluator's flag. LLVM leaves fpext's NaN open: its lowering has no
+node for it. An access that faults: the evaluator writes nothing of a wide store or a copy, an executable the part before the
+fault (gcc's too, each at its own chunk). An executable's faulting address past 2^47 on x86-64 is no address: SI_KERNEL, si_addr
+0, the machine's; the evaluator gives the address.
 
 Named limits, each a line of `test/core/exe/limits.c`, pinned with gcc 15.2's answers beside (`limits.gcc`):
 
 | what | the evaluator | amd64's executable | arm64's executable | gcc on x86-64 |
 |---|---|---|---|---|
-| `<` `<=` `>` `>=` of a quiet NaN: FE_INVALID (C's Annex F wants it) | not raised | not raised (`ucomisd`) | not raised (`fcmp`) | raised (`comisd`) |
+| `<` `<=` `>` `>=` of a quiet NaN: FE_INVALID (C's Annex F wants it) | not raised | raised (`comisd`) | raised (`fcmpe`) | raised (`comisd`) |
+| any comparison of a signaling NaN: FE_INVALID | not raised | raised | raised | raised |
+| a float's copy that is a signaling NaN: FE_INVALID | not raised | raised (the look for a NaN is `ucomiss`) | raised (`fcmp`) | not raised |
 | the default NaN: 0/0, inf - inf, 0 * inf, sqrt(-1) | negative | negative | positive, the machine's | negative |
 
-Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of rustc's
-compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the optimization
-level; C allows both. Every other executor gives gcc's. An executable refuses by name a load of a `_BitInt(N)`, N not 8, 16, 32
-or 64, and a floating value's conversion to one (`f2i`, `w2i`), on both processors; an image leaves both to the evaluator.
+The comparison's flag (op-fcv-1223) costs an executable no instruction, one for another, `==` and `!=` staying `ucomisd` and
+`fcmp`; `__builtin_isless` and its kin, which raise none for a quiet NaN, compare each operand with itself first. The passes
+take a float's comparison and a conversion between floating formats as values that raise a flag (`:fenv`, as an addition), so
+none is shared across a call that may clear or read them (five programs of floating arithmetic, mandelbrot, nbody,
+spectral-norm, fasta and almabench: the same text after the passes as without). Ci, the evaluator, the images and the printed Go
+and Rust stay without the comparisons' flags: no node of a unit says that the program reads them, so each `<` that is false
+would look for a NaN, two comparisons more, in every program. A cure without that cost needs the builder to know, over the whole
+program, that `fetestexcept` or its kin is reached, and a kind of its own for the comparison then.
+
+Not pinned: in c2r's programs `fmin`, `fmax`, `fminf`, `fmaxf` of zeros of two signs, and `cbrt`'s last bit, are those of
+rustc's compiler_builtins (weak symbols the `extern "C"` names bind to, not musl's), and the zero's sign changes with the
+optimization level; C allows both. Every other executor gives gcc's. An executable refuses by name a load of a `_BitInt(N)`, N
+not 8, 16, 32 or 64, and a floating value's conversion to one (`f2i`, `w2i`), on both processors; an image leaves both to the
+evaluator. cgo's printed Go raises no flag for an operation or a conversion of float and double (`z / z`, `(double) f`), where
+ci does: they are Go's own operators, which leave crt's flags alone; the values are ci's.
 
 *A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
 their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,
@@ -4681,7 +4703,15 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   where rustc refuses: two macro_rules! of one name both from macros' output (E0659, the review's t09); a macro of
   std's name, `vec`, by the glob of a module that a macro made (E0659, r07); a #[macro_export] macro of a macro's output named by its
   absolute path (rustc's lint macro_expanded_macro_exports_accessed_by_absolute_paths, denied by default, u03). The judge: macros.rs (127 programs, the
-  macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls).
+  macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls);
+  rust-diff-1223's b90 to b111, what random programs against rustc and its review found (doc/rust/FRONTEND-SURVEY.md, "As built: random Rust programs
+  over the roads"): written generic arguments with a constant among them, associated constants, items of one name in two blocks, elements
+  moved out of an array, a macro's calls, constants in patterns and lengths, constructors through an alias, constants of no scalar,
+  closures as function pointers, a program's const fn in a constant, a variant before a trait's
+  item of its name, defaulted parameters not written, line!() in a macro, a length by a trait's constant, a trait shadowed in a block,
+  items a macro writes at the crate's level, structs named as type parameters, closures and expressions of a macro used twice,
+  closures by name to an FnOnce bound, lengths by the place, a macro's name for a type by each call's imports; an x or a y in the name plants a fault whose wrong
+  output must show.
 - **A method by the traits in scope** (rust-traits-1223; rustc_hir_typeck's method/probe.rs, rustc_resolve's traits_in_scope): typeck
   took every trait of the crate as in scope, so of two that give a type one method name it could call another one than rustc, with no
   word. resolve now notes, at each method call and each type-relative path, the traits its place sees (`note-traits!`): the module's
@@ -4706,11 +4736,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before.
   That file's names are std's impls by number, so it holds the digest of the std-iface.edn it was made with, and a program is refused by
   name under another (`check-pin!`; dup-check's control).
-  **Limits.** Silent, another function called: a macro called twice in one function, a type's name in it meaning another type at each
-  call by a block's import, takes the last call's for both, the name written in the macro or passed to it. With
-  `macro_rules! mm { ($t:ident) => { $t::v() } }`, `use a::S;` and `a::S::v` 1, `a::b::S::v` 2, `mm!(S) * 10 + { use a::b::S; mm!(S) }` is
-  12 and 22 here. A trait's import differing so is told apart.
-  A wrong program taken: an unstable item of std found alone (E0658); a bound's argument of the wrong type (`X::put(&x, 5u32)` under
+  **Limits.** A wrong program taken: an unstable item of std found alone (E0658); a bound's argument of the wrong type (`X::put(&x, 5u32)` under
   `X: Put<u8>`, E0308), which is the types check's to refuse (t39), so taken where that is off, as every E0308; two bounds of one trait
   apart by lifetimes only (E0283); `d.sz()` on a `&dyn D` where `sz` has `where Self: Sized`; a call whose arguments' count or
   clauses are wrong once its function is found (`St::mf()`, E0061; `x.sort()` of a `Vec<St>`, `St` not Ord, E0277).
@@ -31927,6 +31953,12 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   lowering each at load 9 to 13 on 8 cores, 12-23): the text 37,847,913 to 32,353,015 bytes (-14.5%), 434,716 to 380,668 lines
   (-12.4%), the lowering 301 to 321 s (+6%, one run under load, not settled), its peak 4.03 to 3.86 GB; `example` and `example-named` on the
   evaluator print the same 253 bytes, status 0 and the same files either way.
+- **What the lowering reads again** (mach-read-1223; no text changes): a function's body depends on the other entries only by the places it asks about,
+  so it is kept with those questions and their answers and read again only when an answer is another (`functions`; control `:bodies-unasked`). The
+  cases of a switch are found first, from the functions that symbols name: every address a table holds was an entry in the first round, and each
+  of an interpreter's cases was read with the whole loop they share. The two walks above go again only over what a change reaches (`must-walk`).
+  Measured on a static -O2 Lua 5.4.4 for amd64 (65,104 instructions, `functions` alone, one run each, a loaded host): places read 1,102,954 to 87,400, 290 s to
+  121 s, what is left the first reading of each instruction; the same 959 functions, 223 of them taken.
 - **The text's size** (mach-speed-1223, measured, not cut): at the tip, 1.0 to 1.5 KB of text a machine instruction (12 to 18 lines, 10
   to 13 operations; the six of mach-speed's table, 553 to 3,960 instructions); an operation's line is some 100 bytes, of which the
   indentation is 15 to 19%, `:type` 21 to 24% and `:id` 10%, some half of the text (the printer's form, not the lowering's operations),
@@ -32173,9 +32205,9 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
 - **What Linux has there and this machine does not** is a trap by name where it is read ("bytes that have no defined value here are read", §46.9): amd64's eflags, x87's last instruction and
   operand, MXCSR's mask and what stands after the XMM registers; arm64's pstate and FPSR; the siginfo that Linux does not write without `SA_SIGINFO`.
 - **Named limits**: the flags are no cells of the state, and a
-  handler's change of them traps by its name (above), never read back; arm64's FPCR is 0, as no program lowered sets it; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`; one raised again after a return, `kill`'s, `SI_USER`); `sigaltstack` is not handed on,
-  so `SA_ONSTACK` has no stack to use; several signals kept for one call's end run in Linux's order and with its masks (above), but each on a frame of its own from the same stack pointer,
-  where Linux stacks them, and `SA_RESETHAND` applies when each runs, not when all are set up; a handler that leaves by anything but its return (`siglongjmp`) for a place that is no entry traps as any jump to no
+  handler's change of them traps by its name (above), never read back; arm64's FPCR is 0, as no program lowered sets it; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`; one raised again after a return, `kill`'s, `SI_USER`); `sigaltstack` by a number not
+  known where it is called traps, any other is the machine's own (§44.14); several signals kept for one call's end run in Linux's order and with its masks (above), but each on a frame of its own from the same stack pointer,
+  where Linux stacks them, and `SA_RESETHAND` applies when each runs, not when all are set up; a handler that leaves by anything but its return or `siglongjmp` (§44.14) for a place that is no entry traps as any jump to no
   function's address (a named label is an entry: below).
 - **Precision notes**: a way out of a handler to a named label is no such jump: the program is read as one that jumps through a register, so its
   named labels are entries, and a handler that puts back the stack pointer and the mask itself (rt_sigprocmask) and branches to one runs on as
@@ -32403,18 +32435,84 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
     the same time from another program; its vector (§44.12) is the one here.
   - *system calls not handed on*, a trap by name: `ioctl` (`mach-riscv64-ioctl`), `openat`, `readv` and `unlinkat` (`mach-riscv64-files`); and, for the program below, `mremap`, `fcntl` and
     `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's; `MREMAP_FIXED` and `MREMAP_DONTUNMAP`, which Linux does and crt refuses with EINVAL, trap by name,
-    `mach-riscv64-remapfixed` and `mach-amd64-remapfixed`, control `:remap-fixed`; arm64 hands on no `mremap`). `readv`'s buffers are each held off what
-    the program may not write, as `read`'s one is, in every instruction set that passes it on (`mach-riscv64-readvtext`; control `:calls-anywhere`). amd64 passes on the same calls.
-- **What stops the next programs**: `longjmp` ends by "the return address is not the call's", since a lowered function returns only to its caller; Lua's errors and coroutines need it.
+    `mach-riscv64-remapfixed`, `mach-amd64-remapfixed` and `mach-arm64-remapfixed`, control `:remap-fixed`). `readv`'s buffers are each held off what
+    the program may not write, as `read`'s one is, in every instruction set that passes it on (`mach-riscv64-readvtext`; control `:calls-anywhere`). amd64 passes on the same calls, and arm64 since mach-real-clang-1223 (`mach-arm64-files`: clang's -Os `example` opened its file). arm64's open flags are not x86-64's, which crt takes: O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE (musl's open adds it to every call) sit on other bits, so the machine's `:flags` pairs move `openat`'s flags and `fcntl`'s `F_SETFL` to crt's bits and `F_GETFL`'s result back; the row holds O_DIRECTORY on a file to ENOTDIR, `F_GETFL` to O_LARGEFILE, and `F_SETFL` of arm64's O_DIRECT to what `F_GETFL` gives back, and runs `clock_gettime` of CLOCK_REALTIME, its seconds above 10^9 and below 2^32, and a growing `mremap`; controls `:flags-as-is` (neither way), `:getfl-unmoved` and `:setfl-unmoved` (one way each), `:clock-unwritten` (`clock_gettime` answered with no write: its words are all ones, set before the call).
+- **What stopped the next programs**: `longjmp`, which Lua's errors and coroutines need (§44.14).
 - **Floats**, which zlib has none of: `test/core/real/floats.c` (69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
   thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
   and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
+- **clang's other levels and instruction sets** (mach-real-clang-1223): the same C by clang 23.1.5 at -Os, and `floats.c` at -O2 too, for x86_64 and aarch64 with musl 1.2.6's
+  headers, assembled and linked by Arbace's own tools. arm64 (this VM's processor): `example` at -Os gave both cases equal (363,283 lines lowered); `floats` at -Os is refused, by name,
+  at its MSR of FPCR in `__fesetround` (crs23-fpcr-1223). amd64, built here and judged by `bin/lib/core/mach-real` on main's processor (both sides run there, lowered between main
+  901c0d2442 and 044354297c with a 2 GiB heap):
+
+  | program | result | bytes compared | lowered in | size | lines | functions |
+  |---|---|---|---|---|---|---|
+  | floats-Os | equal | 3,297 | 539 s | 56.7 MB | 710,193 | 158 |
+  | floats-O2 | equal | 3,297 | 412 s | 59.6 MB | 744,898 | 158 |
+  | example-Os | both cases equal | 487 and 489 | 331 s | 29.1 MB | 341,954 | 181 |
+
+  `minigzip` at -Os was not lowered: nothing asked for it. The pack's `run-cpu.sh` (the for-main-zlib pack's) writes an `arg` line for a case without arguments, which `mach-real`
+  refuses as other inputs; it is to be cured if the pack is used again.
 - **The lengths** `:lines` holds of riscv64's programs moved by 506 lines, the calls' in mach$ecall and what holds each off the code.
 
 | decision | built, not ruled | instead | why |
 |---|---|---|---|
 | CRS23-RV-B1 | `linux-tmp` leaves the judge | run it, writing the host's `/tmp`; a map of `/tmp` as rv64i's | a check writes only below its own directory; the evaluator maps no path |
 | CRS23-RV-B2 | the reference is our emulator, named so in each summary | none until a processor is there | with a processor of another instruction set beside it where the output cannot depend on it |
+
+### 44.14 A function that leaves by an address that is not its call's (mach-longjmp-1223)
+
+Until 2026-12-23 `longjmp` ended by "the return address is not the call's" (riscv64) or "a jump to an address that is no function's" (amd64, arm64), as a lowered function returns only to its
+caller. Built as recommended, not ruled (the table at the end).
+
+- **Which programs**. A walk over each function notes where each value comes from: its own frame, the address it returns to, a load from the frame, a load through any other pointer. A function
+  **leaves** when an instruction ends it by an address loaded through such a pointer and its stack pointer was loaded so too (`longjmp`; a return from a stack switched by hand has the same shape). It
+  **saves** when it stores the address it returns to through such a pointer (`setjmp`), or goes on as one that does (`sigsetjmp`). A program with no function that leaves is lowered as before, its text
+  the same byte for byte.
+- **The mark**. `:left` in the state, a thread's own there, holds the address, 0 none. The instruction that leaves sets it, when the address is a place after a call of a function that saves
+  (a *landing*; any other address traps as before), and the function returns to its caller. A plain return of the same function sets nothing.
+- **After each call** that may come back with the mark set (whatever may reach a function that leaves; with a handler, a system call too): the cells the callee may have written are taken back, `longjmp`'s
+  restored registers among them, and no others: one that the callee neither reads nor writes was not given, so the state's is an old one and the function's own is the processor's
+  (`mach-ISA-longjmp-mid`: a function between the two, never come back to, has changed one register of each kind). At a landing the state holds nothing of the function's, so that
+  §44.6's cut leaves out no give after it (`mach-riscv64-longjmp-held`, control `:held-landing`). Then the function goes on at the landing if it is its own and the stack pointer is this activation's, else it gives its cells to its caller and returns. This activation's: not below the stack pointer
+  at the call (below it: a frame that is gone) and below the one at its entry. The same as at the entry is its caller's where a call leaves its address in a register, so only an activation that takes
+  no stack, which can return nowhere, goes on there; amd64's call pushes its address, so a caller's is always above and none is mistaken.
+- **A landing whose function has returned**. `sigsetjmp(buf, 1)` calls `setjmp` and goes on after it to the caller's: when `siglongjmp` comes, the landing's own frame is gone, and the buffer's stack pointer is
+  the caller's. The place after a call by a function that itself saves is a function of its own; the activation that holds the stack pointer calls it, and its return, which is not its call's, sets the
+  mark again with the caller's landing.
+- **What is known at a landing** is what holds on both ways there: the setjmp's return, and every call after which the function may go on there (`mach-amd64-longjmp-undef`: a register with no value on one of them).
+- **The floats' state at a landing** is the one the jump left, as the processor's is: `longjmp` restores none of it.
+  - *Flags and modes* (FPSR's exceptions, `fflags`, MXCSR, FPCR, the x87's control word), where a program keeps them in cells: taken back like any cell the callee may have written. What a function
+    left in between raised is there at the landing (`mach-arm64-longjmp-fpsr`). A read of FPSR in such a function may be used at the landing alone, so §47's cut follows it: a function that may leave by
+    the mark counts as one whose callers are not all known (control `:leavers-known`), and the landings are known before the cut is made.
+  - *The x87 stack*. The text has the number on top and which registers hold something as known numbers (`stacked`), at a landing those of `setjmp`'s return, or of an empty stack where the landing is a
+    function. `longjmp`'s own jump, through a register, traps by name when the stack is not empty with its top at 0 (§46's rule for such a jump: `mach-amd64-longjmp-x87left`); and each landing asks the cells for what its
+    text takes: "a jump to 0x... leaves the stack of registers otherwise than what follows takes" (`-x87before`, `setjmp` called with a number there that is gone at the jump; control `:landing-stack`).
+    A stack used in between and empty again goes on (`-x87`; `-x87save`, a landing that is a function).
+- **Traps by name**: "a jump into a frame that is gone" when the stack pointer is of a frame below the live one, or when the mark is still set at the program's start or a thread's. C leaves such a jump undefined (C23
+  7.13.2.1); the processor runs on. A limit: the frames of two stacks are compared by their addresses alone, so a legal jump traps so where the handlers' stack is an array in a frame above the landing's
+  and the landing's function runs on both stacks (a reading's finding, 12-23). Another: `sigsetjmp` with the mask in a program that installs no handler, as
+  `rt_sigprocmask` is passed on only in one that does or makes a thread: "a system call this judge does not pass on".
+- **Handlers** (§44.10). A handler left by `siglongjmp`: its context is not read back, the signals of the same call whose frames lay under it do not run, as on Linux, and the mask is the one the program sets
+  (`sigsetjmp`'s, or the handler's when none was saved).
+- **`sigaltstack`**, in a program that installs a handler and calls it by a number known there: the machine's own, not crt's, as crt does not know the machine's stack pointer. Linux's rules: a handler with SA_ONSTACK
+  starts at the top of the stack given unless the program is on it, which is asked of its stack pointer and kept by no flag, so that after a jump out of a handler the next begins at the top again;
+  EPERM on it, EINVAL, ENOMEM below MINSIGSTKSZ (2048, arm64 5120); `uc_stack`, taken back at the handler's return. What it stores where
+  its second argument points is held off the code as every call's is (`mach-amd64-altstack-code`); that what it reads has a value is not asked, as `rt_sigaction`'s is not. Traps by name: SS_AUTODISARM, and a frame for which the stack has no room.
+- **Rows**, from one source, `mach-longjmp.c`, by the pinned clang for each instruction set (`bin/lib/core/mach-longjmp-rows`): `mach-ISA-longjmp` (over 0, 1 and 5 frames whose functions change the registers a callee
+  saves, a value of 0 made 1, one buffer three times, six live buffers of one recursion, through a pointer, two landings in a function), `-dead` and `-below` (the two traps), `-sig`, `-alt`, `-thread`. By hand: `-undef` (amd64), `-kept` and `-mid` (amd64, riscv64), `-held` (riscv64). amd64's
+  are run by this processor, riscv64's by `rv64i`, our emulator and no processor, arm64's by the evaluator alone here.
+- **Controls**: the shape not seen, the mark's cells not taken back, the entry's stack pointer unasked, the caller's taken for one's own (riscv64, arm64), a gone frame unasked, the landings left out of
+  what is known, the rest of a call's signals run on, the handlers' stack kept by a flag; what the landing alone reads taken for dead at the call (riscv64), what the function that leaves gives for dead at
+  its exit (amd64), and every cell taken back (riscv64: amd64's `longjmp` ends in a jump through a register, which is handed every cell, so the state has no old one there).
+- **Not covered, a trap by name**: C++'s unwinding, stacks switched by hand, and a jump to an address that no call of a function that saves precedes.
+
+| decision | built, not ruled | instead | why |
+|---|---|---|---|
+| CRS23-LJ-1 | a mark and a return through each caller | the address compared in each caller by a jump of the evaluator's own | the flat dialect has no jump out of a function, and each emitter would need one |
+| CRS23-LJ-2 | the kind read from the instructions | by the names `setjmp` and `longjmp` | a program need not have them, and a copy under another name is the same |
+| CRS23-LJ-3 | a jump into a frame that is gone traps | go on as the processor does | C leaves it undefined, and what the processor reads there is no program's meaning |
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
@@ -33777,7 +33875,9 @@ The evaluator's answers come from one unit of all the cases, run by `tools/flatr
    A write to a free temporary, to a held value's register or to a variable's is named with the line. A held register may be loaded again from that value's own slot only
    (a float's: by the emitter's two functions that load float slots). Looser: an executable's own operations (the atomic accesses), before which every value is in its slot, may write any temporary,
    and a few functions have scratch of their own (`:may-write` in the judge's table). A flag's change is not a clobber: flags are held only from a comparison to its branch, and the branch's outcome is judged.
-3. **Its reads**: no register it was not given, and no flag or cell the table leaves undefined.
+3. **Its reads**: no register it was not given, and no flag or cell the table leaves undefined. The cells of the floats' state are
+   given, by rule and not by name: each one the table's `:float` declares, a mode's (`:mode`) as the program starts, a sticky flag's (`:sticky`) clear,
+   and over a call what they were. (Until 2026-12-23 amd64's were named in the judge, and arm64's, cells since FPSR's flags are, had no value: every float template was refused.)
 4. **A trap** where the evaluator faults and only there, of the same kind (a division's, a memory access's), with nothing changed before it.
 5. **The evaluator's step**, the exit an image's template takes when it leaves an operation to the evaluator, is judged too: nothing is changed at the exit, the operands are in the slots
    the step reads, and there is a reason to ask: the evaluator faults there, the result is a NaN (CR12-P65), a copy's ranges lie partly over each other or are past the longest
@@ -33843,9 +33943,9 @@ no case calls is not named as a gap.
 
 ### 48.4 The controls
 
-Thirty-two on amd64 and thirty-two on arm64, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
+Thirty-three on amd64 and thirty-three on arm64, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
 condition, a shift without its width's mask, a sign extension left out, a temporary not taken, a register no template may write, a register read that was not given, a flag with no
-value, a held operand's slot and the result's slot off by 8, a write to a held value's register and to a variable's, the memory windows' tests always failing (the
+value, a cell of the floats' state left without its value (refused by the cell's name), a held operand's slot and the result's slot off by 8, a write to a held value's register and to a variable's, the memory windows' tests always failing (the
 template then asks for a step it has no reason to ask for), an emitter that refuses an operation (a step not listed), a division's trap of the wrong kind, the read-only window's end a byte
 late, the test of a range's end left out, a branch on a float `>` taken on equal operands (these three are faults a reviewer made in the source and the check let pass, 2026-12-23,
 until ranges across a window's end and every comparison in a branch were cases); on arm64 an exclusive store of another size than its load; six of a call: a caller's register its callee does not put back, an argument in the place beside its own, a callee's stack
