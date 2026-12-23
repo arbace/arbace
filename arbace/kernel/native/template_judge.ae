@@ -25,7 +25,8 @@
             [arbace.kernel.native.exe-arm64 :as exe-arm64]
             [arbace.kernel.native.template-cases :as tc]
             [arbace.kernel.native.templates :as tpl]
-            [arbace.string :as str])
+            [arbace.string :as str]
+            [arbace.walk :as walk])
   (:import (java.util.concurrent ConcurrentHashMap)))
 
 (set! *warn-on-reflection* true)
@@ -210,9 +211,12 @@
    (fn [prog [{:keys [off bytes]} it]]
      (let [pc (+ (long at0) (long off)) {:keys [insn ops mods size at]} (decoded (vec bytes))
            nxt (+ pc (long size)) rel (when (= :rel (first it)) (second it))
+           target (cond rel [:routine rel] at ((:target-of *isa*) insn pc nxt (nth ops at)))
            [ss reads writes] (instance t insn (if at (assoc ops at :target) ops) mods nxt)
+           ;; a place an instruction only names (adr's) is its number; a branch's is taken by the run
+           ss (if (and at (not rel) (not-any? #('#{br goto call} (first %)) ss)) (walk/postwalk-replace {:target target} ss) ss)
            {[line in] ::site ::keys [free mapped held given own-op]} (meta (peek it)) may ((:may-write *isa*) in)]
-       (assoc prog pc {:insn insn :next nxt :target (cond rel [:routine rel] at ((:target-of *isa*) pc nxt (nth ops at))) :ss ss :reads reads :writes writes :site (when line [line in (first (if (= :ins (first it)) (second it) ((peek it) 'T)))])
+       (assoc prog pc {:insn insn :next nxt :target target :ss ss :reads reads :writes writes :site (when line [line in (first (if (= :ins (first it)) (second it) ((peek it) 'T)))])
                        :bad (when-not (= :any may)
                               (some (fn [[c]] (let [r ((:register *isa*) c)]
                                                 (cond (nil? r) nil
@@ -612,7 +616,7 @@
   {"amd64"
    {:name "amd64" :source "arbace/kernel/native/amd64.ae" :spec (delay @(ns-resolve (the-ns 'arbace.kernel.native.amd64) 'tpl-spec))
     :sources [['arbace.kernel.native.amd64 "arbace/kernel/native/amd64.ae"] ['arbace.kernel.native.exe "arbace/kernel/native/exe.ae"]]
-    :target-of (fn [pc nxt imm] (+ (long nxt) (long imm)))
+    :target-of (fn [_ pc nxt imm] (+ (long nxt) (long imm)))
     :decode (:decode amd64/isa) :relative (fn [insn ops] (:pc ((:flow amd64/isa) {:insn insn :ops ops})))
     :register amd64-registers :changes '#{rax rcx rdx}
     :pinned '#{rbx rsp rbp rsi r12 r13 r14 df xmm8 xmm9 xmm10 xmm11 xmm12 xmm13 xmm14 xmm15}
@@ -652,8 +656,8 @@
    "arm64"
    {:name "arm64" :source "arbace/kernel/native/arm64.ae" :spec (delay @(ns-resolve (do (require 'arbace.kernel.native.arm64-templates) (the-ns 'arbace.kernel.native.arm64-templates)) 'spec))
     :sources [['arbace.kernel.native.arm64 "arbace/kernel/native/arm64.ae"] ['arbace.kernel.native.exe-arm64 "arbace/kernel/native/exe_arm64.ae"]]
-    :decode (:decode arm64/isa) :relative (fn [insn ops] (:pc (arm64/flow-of insn)))
-    :target-of (fn [pc nxt imm] (+ (long pc) (* 4 (long imm))))
+    :decode (:decode arm64/isa) :relative (fn [insn ops] (let [f ((:flow arm64/isa) {:insn insn :ops ops})] (or (:pc f) (:ref f))))
+    :target-of (fn [insn pc nxt imm] (arm64/target-of insn pc imm))
     ;; an image's code is words, an executable's bytes with no place said
     :image (fn [f] (assoc f :code (mapv (fn [i x] (assoc (if (map? x) x {:bytes (mapv #(bit-and 255 (bit-shift-right (long (first x)) (* 8 (long %)))) (range 4)) :form (second x)}) :off (* 4 (long i)))) (range) (:code f))))
     :register (into {'FP 29 'LR 30 'SP 'sp} (for [i (range 29)] [(symbol (str "X" i)) i]))
