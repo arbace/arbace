@@ -29165,9 +29165,10 @@ register held in an immediate with its low four bits not 0 (`vblendvps`'s fourth
 | `asm-amd64-sum128` | the function A7 begins with; the controls on instructions, operands, successors |
 | `asm-amd64-enc` | the kinds of `:mods` and `:enc`, a prefix that a branch goes past, relocated calls and branches; the controls on them |
 | `asm-amd64-records` | one instruction of each record busybox and musl's libc use, with each `:mods` and kind of `:enc` it has there (550), and 50 of further kinds: 116 of the table's 291 kinds of record (encoding, form, opcode map) |
+| `asm-amd64-odd` | what random bytes found: `mov` of AL and EAX with an address of 32 bits under REX.W, `67` before a call and a REX, an EVEX that names a vector register there is not |
 
 Whole files of Alpine, by hand (`bin/core-kernel asm judge asm-amd64 OUT LIST`): each section lifted, checked, printed, read and lowered, and its bytes,
-relocations and symbols compared.
+relocations and symbols compared. A line `# refused CLASS N` of LIST states how many sections are refused and why; another number, or a class not stated, fails.
 
 | | sections that come back identical | instructions | bytes undecoded | |
 |---|---|---|---|---|
@@ -29957,10 +29958,9 @@ integers of 32 and 64 bits, and the floating-point instructions of SSE2 that com
 - **Not held, so refused**: MXCSR, the rounding mode and the sticky flags of floating-point operations (`ldmxcsr`, `stmxcsr`), so that no
   program sees that they are not kept; the interrupt and trap flags (`pushf`, `popf`), x87 (§46.4), a system call; `adc`, `sbb`, `neg`, `not` and
   `bts` and its like by a register under a lock.
-- **No row yet, so refused by the record's name**: packed integers of 8 and 16 bits, `sqrtps`, `minps` and their like; `lods`, `scas` but for
-  bytes, `cmps` without a prefix, `loop`, `jecxz`, `enter`, `xlat`, `lahf`, `sahf`; `cmpxchg` on registers, `cmpxchg8b` and `cmpxchg16b`; `popcnt`, `lzcnt` and `tzcnt`
-  from memory; `push`, `pop`, `shld` and `bt` by a register of 16 bits; `mov` with an absolute address of 64 bits; an address from EIP; a call through
-  `notrack`; AVX and all after it.
+- **No row yet, so refused by the record's name**: SSE3 and all after it (`pshufb`, `pmulld`, AES), AVX;
+  `loop`, `jecxz`, `enter`, `xlat`, `lahf`, `sahf`; `cmpxchg` on registers of 32 bits (§46.3) and `cmpxchg16b`; `shld` and `bt` by a register
+  of 16 bits; `maskmovdqu`; `mov` with an absolute address of 64 bits; an address from EIP; a call through `notrack`.
 - **Of several threads the table says less than the processor does**: a plain load or store is a plain one (CRS23-A7-B5), without x86's order and
   without a refusal, so code that relies on that order is given a weaker meaning.
 
@@ -30043,6 +30043,10 @@ registers are empty, and the precision the control word asks for.
 | CRS23-A7-B3 | the records are judged one at a time with states from a seed, not only in programs | the design's functions alone | programs reach a part of the records, and seldom an edge |
 | CRS23-A7-B5 | a plain load or store is a plain one | acquire and release, which x86's memory order gives each | every access would be an atomic one, and no pass could move it. Machine code of several threads that relies on the order without a `lock` or a fence is not held by the table |
 | CRS23-A7-B4 | an instruction whose bytes decode to another is not judged | the encoder's word for it | `xchg eax, eax` is `90`, which is `nop` |
+| CRS23-A7-C1 | packed integers of 8 and 16 bits are worked out 64 bits at a time, each lane's carry kept from the next | a lane at a time, 16 or 8 of each operation | a row of `paddb` is a few operations and not a hundred, and has no condition that a state must meet; the processor judges it all the same |
+| CRS23-A7-C2 | a `when` whose condition is a number known in the instruction defines what it sets | a row for each count, or the flags refused | a jump on ZF after a shift by 3 is what compilers write; a count from CL stays refused. Control `:when-open` |
+| CRS23-A7-C3 | `asm judge` fails when a refused section is not stated in its list, or a stated one is not refused | refused sections only printed | it left with 0 when sections were refused, so nothing held their number |
+| CRS23-A7-C4 | the linker leaves out a compressed section that is not loaded, and refuses a loaded one by name | inflating them, as lld does | debug sections alone are compressed in what is linked here, and an executable of ours keeps no debug sections of others |
 
 ### 46.6 Programs on the flat dialect
 
@@ -30057,8 +30061,10 @@ registers are empty, and the precision the control word asks for.
 - **`mach-amd64-hello.s`**: a static program that sorts with musl's `qsort`, writes what it sorted and exits.
 - **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`). A system call
   leaves the address after it in RCX, and in R11 the flags, which have no defined value here.
+- **`mach-amd64-shift.s`**: jumps on ZF and SF after shifts by a constant, whose row sets the flags inside a `when` (CRS23-A7-C2).
+- **An object with a compressed debug section links** (`:compressed`), and one whose compressed section is loaded is refused by name.
 - **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
-  bare number for 128 bits, a register's part no known number (the program's length, `:lines`).
+  bare number for 128 bits, a register's part no known number (the program's length, `:lines`), a shift's flags taken for perhaps not set.
 
 What it found: the lower or upper half of 128 bits taken of a number that fits a slot, as if it stood in 16 bytes; DF, which was a flag and so had no value in a
 called function that copies a string; and `bsf` of 0 (CRS23-A7-B2). **Eight more changes to the values of 128 bits went out again**: a review found
