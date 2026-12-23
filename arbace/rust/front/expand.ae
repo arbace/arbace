@@ -1349,15 +1349,10 @@
               (or (node-macro *mod* nm #{})
                   (when (or (get *std* nm) (contains? std-builtins nm)) {:std nm}))))))))
 
-(defn- block-uses "The names the imports in FORM's blocks bring" [form]
-  (let [acc (atom #{})]
-    (letfn [(walk [x] (cond (seq? x) (if (= 'Block (first x))
-                                       (doseq [y (tree-seq sequential? seq x) :when (and (seq? y) (= 'Use (first y)) (seq? (second y)) (= 'UseTree (first (second y)))) u (use-leaves (second y) [])]
-                                         (swap! acc conj (if (:glob u) :glob (:name u))))
-                                       (doseq [y x] (walk y)))
-                            (vector? x) (doseq [y x] (walk y))))]
-      (walk form))
-    @acc))
+(defn- note-uses! "The names the imports among ITEMS bring, in *block-uses* from here on" [items]
+  (when *block-uses* (doseq [u (uses-of items)] (swap! *block-uses* conj (if (:glob u) :glob (:name u))))))
+
+(defn- stmt-items [stmts] (for [s stmts :let [k (fget s :kind)] :when (and (seq? k) (= 'Item (first k)))] (second k)))
 
 (defn- expand-scoped
   "The item IT's inside expanded, a module's in its own scope; the macros its text defines gone after it (#[macro_use]'s kept)"
@@ -1433,7 +1428,7 @@
   written whole in a macro's argument has the text's own span. *mark-crates*' [:made SPAN]"
   [items]
   (when *mark-crates* (doseq [it items] (swap! *mark-crates* assoc [:made (fget it :span)] true)))
-  (when *block-uses* (doseq [u (uses-of items)] (swap! *block-uses* conj (if (:glob u) :glob (:name u)))))
+  (note-uses! items)
   items)
 
 (defn- expand-stmt [st]
@@ -1445,7 +1440,7 @@
                     [(list 'Stmt :kind (list 'Expr r) :span (fget r :span))]
                     (vec r))
             stmts (if (= style 'Semicolon) (semi-last stmts) stmts)]
-        (note-made! (for [s stmts :let [k (fget s :kind)] :when (and (seq? k) (= 'Item (first k)))] (second k)))
+        (note-made! (stmt-items stmts))
         (vec (mapcat expand-stmt stmts)))
       (do
         ;; RF12: a macro_rules! a statement defines (inside a block of a macro's output: num's `run_unchecked_loop!`) is in
@@ -1532,7 +1527,9 @@
 (defn expand-form [x]
   (cond
     (vector? x)
-    (cond (and (seq x) (seq? (first x)) (= 'Stmt (first (first x))) (= :kind (second (first x)))) (vec (mapcat expand-stmt x))
+    (cond (and (seq x) (seq? (first x)) (= 'Stmt (first (first x))) (= :kind (second (first x))))
+          ;; (a block's imports, for the calls in it, written before them or after)
+          (do (note-uses! (stmt-items x)) (vec (mapcat expand-stmt x)))
           (and (seq x) (seq? (first x)) (= 'Item (first (first x))) (= :attrs (second (first x)))) (vec (mapcat expand-item (number-items x)))
           :else (mapv expand-form x))
     (and (seq? x) (not= :kind (second x)))
@@ -1637,7 +1634,7 @@
       (when *virtual*
         (let [t (.-text src)] (reset! *virtual* {:sb (StringBuilder. ^String t) :lines (inc (count (filter #(= % \newline) t))) :root-src src :sites *sites*})))
       (reset! *macros* (collect-user-macros crate))
-      (binding [*text* (atom {}) *block-uses* (atom (block-uses (fget crate :items))) *mod* (mod-node nil nil (fget crate :items))]
+      (binding [*text* (atom {}) *block-uses* (atom #{}) *mod* (mod-node nil nil (fget crate :items))]
       (let [items (fget crate :items)
             no-std (some #(= "no_std" (attr-name %)) (fget crate :attrs))
             items (into (prelude-items ed (or *prelude-crate* (if no-std "core" "std"))) items)]
