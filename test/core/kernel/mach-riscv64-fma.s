@@ -1,7 +1,8 @@
 # CRS23 A5: a multiplication and an addition rounded once, held to rv64i's: every three of 26 operands of each format, and 4,000 by chance, two or three
-# forms each; a line for each part, its results mixed into one number (doc/core/SPEC.md §44.6)
+# forms each; a line for each part, its results mixed into one number (doc/core/SPEC.md §44.6);
+# then one sum that is a tie but for what a shift takes away
 # exit: 0
-# stdout: "37cbebc506203e9d\nbdd57d5a904dd1e9\n45d51732aefde1f0\n1ad3a5621d26a74b\n"
+# stdout: "37cbebc506203e9d\nbdd57d5a904dd1e9\n45d51732aefde1f0\n1ad3a5621d26a74b\ne94805a091d94bd5\n"
 	.text
 	.globl	_start
 _start:	li	s0, 0
@@ -126,6 +127,13 @@ _start:	li	s0, 0
 	li	t0, 4000
 	bne	s2, t0, 1b
 	call	hex
+	la	t0, last
+	fld	fa0, 0(t0)
+	fld	fa1, 8(t0)
+	fld	fa2, 16(t0)
+	fmadd.d	fa3, fa0, fa1, fa2
+	fmv.x.d	s0, fa3
+	call	hex
 	li	a0, 0
 	li	a7, 94
 	ecall
@@ -181,6 +189,7 @@ hex:	la	a1, line+16		# s0 in hexadecimal, a line
 digits:	.ascii	"0123456789abcdef"
 	.p2align 3
 doubles:	.quad 0, 0x8000000000000000, 1, 0x8000000000000001, 0x000fffffffffffff, 0x0010000000000000, 0x0010000000000001, 0x3ff0000000000000, 0xbff0000000000000, 0x3ff0000000000001, 0x3fefffffffffffff, 0x3ca0000000000000, 0xbca0000000000001, 0x4340000000000000, 0x7fefffffffffffff, 0xffefffffffffffff, 0x7fe0000000000000, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0x7ff0000000000001, 0x1ff0000000000000, 0x5fe8000000000001, 0x2000000000000001, 0x41a0000002000000, 0x4190000004000000
+last:	.quad 0x54ca9e8d48000000, 0xd46ce0ac02000000, 0xe150000000000001
 singles:	.word 0, 0x80000000, 1, 0x80000001, 0x007fffff, 0x00800000, 0x00800001, 0x3f800000, 0xbf800000, 0x3f800001, 0x3f7fffff, 0x33800000, 0xb3800001, 0x4b800000, 0x7f7fffff, 0xff7fffff, 0x7f000000, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001, 0x1f800000, 0x5f400001, 0x20000001, 0x45800800, 0x45801800
 	.data
 line:	.ascii	"................\n"
