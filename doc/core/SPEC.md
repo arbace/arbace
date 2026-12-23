@@ -72,10 +72,10 @@ its own at its opening's depth, then `]` at the operation's depth with the keys 
 two spaces, up to depth 16: a line deeper than that is indented as depth 16, 32 columns (CR6-Q1 (b), the user 2026-12-18;
 §16.15). The indentation is the text's alone: the reader ignores it, so no form, key, `.aeb` byte or dialect version depends on
 it. A map's entries are printed in the order of their keys' printed text, with no commas; a set's members the same; every
-other value as `pr-str` prints it, but for two guards (unit-reader-1223, main's ruling 7): a symbol or a keyword whose text, as
-a unit's file holds it (UTF-8, where a lone surrogate is ?), does not read back to it is refused by name ("the printer: a name
-whose text does not read back to it: ..."; each name judged once, a cache by name), and a string's lone surrogate (a UTF-16 half
-without its other, which UTF-8 has no bytes for) is written as the
+other value as `pr-str` prints it, but for two guards (unit-reader-1223, built as recommended by main, not ruled by the user): a
+symbol or a keyword whose text, as a unit's file holds it (UTF-8, where a lone surrogate is ?), does not read back to it is
+refused by name ("the printer: a name whose text does not read back to it: ..."; each name judged once, a cache by name), and a
+string's lone surrogate (a UTF-16 half without its other, which UTF-8 has no bytes for) is written as the
 escape `\uD800`, upper-case, as JavaScript's printer writes it, the string's own backslash still written twice, so that a unit's
 file carries it and every reader (the Clojure reader, coreread, `.aeb`'s WTF-8) gives the same code units back. The text ends
 with a newline.
@@ -35021,7 +35021,8 @@ The sample after (m) and (n): of its 50 programs, 27 changed bytes, and only tho
 UTC). The other 23 are byte-equal, and each was clean in the first run (15:21–15:30).
 
 (o) **Two faults found at the merge of main** (12-23). The printer now refuses a name whose text doesn't read back to it
-(unit-reader-1223, its ruling 7), and the chains file named a payload NaN `NaN/BITS`, a name of digits. The kept check's
+(unit-reader-1223, built as recommended by main, not ruled by the user), and the chains file named a payload NaN `NaN/BITS`, a
+name of digits. The kept check's
 failing-first is "the printer: a name whose text does not read back to it: NaN/7ff8000000000abc". The name is now `NaN0xBITS`.
 Only the four chains files that hold such a NaN changed (ca1, ca19, cah1, sch2), each by that name alone, so their digests were
 written again with no run. The second fault is the kept check's own: under `set -euo pipefail`, `kept_specs | head -1` could end
@@ -35520,6 +35521,11 @@ others are memory accesses the windows leave (a reading, not traced), num.float 
 wasm-flat `--native` over any list (the sample's, or wasm-diff's flat route over its drawn scripts) holds the runs' summed line to
 the kinds of `["random wasm" :ISA ...]` in place of its floor of one function entered; a function the loader refuses is a kind no
 record allows.
+The family's kinds on arm64, `core.call, core.call-indirect, core.return(ret), flat.load, flat.store, flat.store-bits, num.conv,
+num.float`: the union of wasm-diff's flat route over all's seeds 0..9 and each other family's 0..2 (ctl, mem, num, gc, exn, mix,
+flow, grow, simd, around; 18:05-18:19 UTC, each failing first by "no record"), num.conv the simd fixture's; no family left another
+kind. gc's and mix's three seeds gave 0 native verdicts equal, 21 and 17 refused by the flat route (gc's objects): the hold covers
+them only as far as the route runs them (7 steps each).
 
 ### 58.4 mach-real --native
 
@@ -35534,3 +35540,29 @@ ran out of memory under 8 GiB (6.2 GB in use at the failure); the first run, and
 
 The audit's exit holds the parts left to an interpreter at 0, as `whole` did for check's and host's programs alone: a random
 program with a part left fails the run (managed-diff's judge-test, its case `left`, failed first).
+
+### 58.6 flat-diff's kept seeds (arm64)
+
+`bin/core-kernel flat-diff --kept` (core-flat-sample's) holds each kept seed's run by native-off and by native-loop to its line,
+`"flat-diff ROAD ID"` (`fd_floor`), beside the pins of the image's static table (`native ROAD ID FNS STEPS REFUSED`, which see
+neither a function the loader refuses nor how often a step runs); the floor's controls on int-10 by native-loop, ci's output
+each, raise it by their own rises: the emptied table by a kind not recorded (549 steps), without bin by num.int, 37 steps against
+the record's 1. The two roads give the same line for every seed:
+
+| seed | the floor |
+|---|---|
+| addr-0 | 4 native, 1 entered; 4 steps (core.call 2, core.return(ret) 1, flat.zero 1) |
+| atomic-0 | 4 native, 1 entered; 5 steps (core.call 1, core.return(ret) 1, flat.zero 1, num.conv 1, num.int 1) |
+| call-0 | 8 native, 2 entered; 10 steps (core.call 1, core.call-indirect 1, core.return(ret) 2, num.conv 3, num.float 2, num.int 1) |
+| ctl-0 | 4 native, 1 entered; 26 steps (core.call 1, core.return(ret) 1, num.conv 24) |
+| deep-0 | 5 native, 1 entered; 17 steps (core.call 1, core.return(ret) 1, num.conv 15) |
+| float-0 | 4 native, 1 entered; 24 steps (core.call 1, core.return(ret) 1, num.conv 20, num.float 2) |
+| int-10 | 4 native, 1 entered; 5 steps (core.call 1, core.return(ret) 1, num.conv 2, num.int 1) |
+| mem-2 | 4 native, 1 entered; 31 steps (core.call 2, core.return(ret) 1, flat.load 8, flat.load-bits 4, flat.store 8, flat.store-bits 4, flat.zero 1, num.conv 1, num.int 2) |
+| trap-0 | 4 native, 1 entered; 5 steps (core.call 3, flat.load 1, num.conv 1) |
+| wide-3 | 4 native, 1 entered; 8 steps (core.call 1, core.return(ret) 1, num.conv 3, num.float 2, num.int 1) |
+
+What the templates leave here is a measure for whoever writes them, not a cure of this branch: num.conv in every seed but addr-0
+(ctl-0's in a loop, 24 at run time against the 5 its pin counts in the table), and mem-2's narrow loads and stores (flat.load-bits
+and flat.store-bits). Failing first: the 20 lines "no record" and both controls (18:19 UTC); after, passed (18:20-18:21), and the
+mutant holding without bin's control to another rise's words (refused-load) fails by that control.

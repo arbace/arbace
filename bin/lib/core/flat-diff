@@ -33,6 +33,7 @@ flat_exe=$root/.tmp/core-flat/flatrun go=${ARBACE_GOROOT:-/root/tamago-go}/bin/g
 case $(uname -m) in x86_64) isa=amd64 ;; *) isa=arm64 ;; esac
 base=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel}/flat-diff
 kept_list=$root/test/core/kernel/flat-diff-kept.txt
+. "$root/bin/lib/core/native-floor"   # nf_judge, nf_all_kinds: the kept seeds' native floors (SPEC.md §58.6)
 fams= from=0 count=20 roads=ci,eval,go,native-off,native-block,native-loop jobs=${CORE_KERNEL_JOBS:-3} keep= mode=run pack=
 while [ $# -gt 0 ]; do
   case $1 in
@@ -119,7 +120,7 @@ fd_roads() {
       go) [ -x "$w/$r.exe" ] && awk -F'\t' '$3 == "ok" { print $1 "\t" $2 }' "$w/$r/translate.tsv" \
             | xargs -P "$jobs" -L1 bash -c 'fd_one '"$r"' "$1" "$w/'"$r"'.exe" "$2"' _ ;;
       native-*) awk -F'\t' 'NR == FNR { if ($2 == "ok") ok[$1] = 1; next } ($1 in ok) { print $1 "\t" $3 }' "$w/$r/emit.tsv" "$src" \
-                  | xargs -P "$jobs" -L1 bash -c 'fd_one '"$r"' "$1" "$flat_exe" --native "$w/'"$r"'/$1.img" "$2"' _ ;;
+                  | xargs -P "$jobs" -L1 bash -c 'fd_one '"$r"' "$1" "$flat_exe" --native "$w/'"$r"'/$1.img" --native-report "$w/'"$r"'/$1.report" "$2"' _ ;;
     esac | sort > "$w/$r.tsv"
   done
 }
@@ -245,6 +246,35 @@ run_fd() {
   return $rc
 }
 
+# fd_floor W ROADS: each kept seed's run by each native road without a plant held to its line, "flat-diff ROAD ID" in
+# test/core/native-floor.edn (native-floor-1223, SPEC.md §58.6: its functions entered natively and its operations left to the
+# evaluator, by kind, as the run reports them, where the pins above count only the image's static table), then the floor's
+# controls on int-10 by native-loop, each held to its own rise with ci's output: the image of an emptied template set (a kind not
+# recorded) and of one without bin (num.int); the runs' lines in W/native-floor.observed, the controls' in its .controls
+fd_floor() {
+  local w=$1 rs=$2 r id core ref x c s fl bad=0
+  for r in ${rs//,/ }; do
+    case $r in *+*|ci|eval|go) continue ;; esac
+    for id in $(awk -F'\t' '$2 == "ok" { print $1 }' "$w/$r/emit.tsv" | LC_ALL=C sort); do
+      if fl=$(nf_judge "flat-diff $r $id" "$w/$r/$id.report" held "$w/native-floor.observed"); then echo "   ok   floor $r $id: $fl"
+      else echo "   FAIL floor $r $id: $fl"; bad=1; fi
+    done
+  done
+  case ",$rs," in *,native-loop,*) ;; *) return $bad ;; esac
+  id=int-10 core=$(awk -F'\t' '$1 == "int-10" { print $3 }' "$w/raised.tsv") ref=$(awk -F'\t' '$2 == "int-10" { print $3 " " $4 }' "$w/ci.tsv")
+  for x in "empty|rose:a kind not recorded|$(nf_all_kinds)" "without-bin|rose:num.int|bin"; do
+    IFS='|' read -r c fw k <<< "$x"; mkdir -p "$w/floor-$c"
+    arbace_tool -m arbace.kernel.native emit "$core" "$w/floor-$c/$id.img" --isa "$isa" --regs loop --without "$k" > "$w/floor-$c/emit.log" 2>&1 < /dev/null ||
+      { echo "   FAIL floor control native-$c $id: no image: $(tail -1 "$w/floor-$c/emit.log")"; bad=1; continue; }
+    s=$(fd_one "floor-$c" "$id" "$flat_exe" --native "$w/floor-$c/$id.img" --native-report "$w/floor-$c/$id.report" "$core" | cut -f3,4 | tr '\t' ' ')
+    if [ "$s" != "$ref" ]; then echo "   FAIL floor control native-$c $id: the run's status and output $s, ci's $ref"; bad=1
+    elif fl=$(nf_judge "flat-diff native-loop $id" "$w/floor-$c/$id.report" "$fw" "$w/native-floor.observed.controls"); then
+      echo "   ok   floor control native-$c $id: ci's output, the floor risen: $fl"
+    else echo "   FAIL floor control native-$c $id: ci's output, the floor not $fw: $fl"; bad=1; fi
+  done
+  return $bad
+}
+
 # fd_judge_controls W ROADS: the judge's own controls over the kept run W (whose roads without a plant passed): each a copy of its rows
 # changed, judged again, which must give a fault. A road's control is a fault of that road; a plant's (plant timeout: its catching row
 # a timeout; plant output: its catching row another output, still not ci's) the plant not caught as pinned (fd_plant_ok)
@@ -307,6 +337,7 @@ run_kept() {
   fd_roads "$w" "$rs"; fd_judge "$w" "$rs"; fd_pins "$w" "$rs"
   fd_verdict "$w" "$rs" kept || rc=1
   fd_judge_controls "$w" "$rs" || rc=1
+  fd_floor "$w" "$rs" || rc=1
   rm -rf "$w"/native-*/*.img "$w"/go*/ "$w"/go*.exe
   echo "flat-diff kept: $( [ $rc = 0 ] && echo passed || echo FAILED ) ($(( $(date +%s) - t0 )) s)"
   return $rc
