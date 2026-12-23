@@ -1,0 +1,240 @@
+(ns arbace.kernel.classdiff-judge
+  "class-diff's routes and its judge (doc/core/SPEC.md §51; arbace.kernel.classdiff the generator): a program's class files run
+  on the core (A10, arbace.kernel.jvmeval: lowered to the core and evaluated; A4, arbace.kernel.jvm: each class file's round
+  trip byte for byte) and on the JVM crop's runner (arbace.lang.Bytecode), one line a program, and a route's lines held to
+  HotSpot's row by row. Apart from the generator, so that a long run never loads a generator being changed.
+
+  -main core ROOT DIR LIST...   each program of the lists (a line MAIN CLASS..., the main class first) on the core: MAIN VALUE a
+                                line; A4's lines of each class file before it (a4 CLASS RESULT KIND DETAIL, kept CLASS METHOD KIND
+                                WHY; CLASS_DIFF_A4=0 none), and the families A10 refuses a method of it by (refused MAIN FAMILY)
+  -main stand DIR LIST...       each program on the JVM crop's runner: MAIN VALUE a line (!!VerifyError ... a class its
+                                verifier refuses: the generator's own check)
+  -main judge WANT GOT LIST...  GOT's lines held to WANT's (HotSpot's) for the lists' programs: fault lines and the count of
+                                reference compared; status 1 when one is a fault or none was compared
+  -main controls WANT GOT DIR LIST...  the judge's own controls: the reference and the route broken each way must fail by name"
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn read-bytes ^bytes [^String p] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. p))))
+
+;; ---- the routes: the core (A10, and A4's round trip of each class file) and the JVM crop's runner, one line a program
+
+(defn read-lists
+  "The lists' programs: [[MAIN [CLASS ...]] ...] (a line MAIN CLASS..., the main class first)."
+  [paths]
+  (vec (for [p paths ^String l (str/split-lines (slurp p)) :let [l (str/trim l)] :when (seq l)]
+         (let [cs (str/split l #"\s+")] [(first cs) (vec cs)]))))
+
+(defn- dotted ^String [^String n] (.replace n "/" "."))
+(defn- one-line ^String [x] (.replace (str x) "\n" " | "))
+
+(defn- call-run
+  "Class c's run(): its value, or !CLASS of what it throws."
+  ^String [^Class c]
+  (let [m (.getMethod c "run" (make-array Class 0))]
+    (try (str (.invoke m nil (object-array 0)))
+         (catch java.lang.reflect.InvocationTargetException e (str "!" (.getName (class (.getCause e))))))))
+
+(defn- refusal-row
+  "The statement a refused method of the main class belongs to (stI, or a method the generator named PREFIXI_K), else nil."
+  [^String k]
+  (when-let [[_ i] (or (re-find #"^st(\d+)\(" k) (re-find #"^[a-z]+(\d+)_\d+\(" k))] (Long/parseLong i)))
+
+(defn- refusal-family [^String why] (or (second (re-find #"refused ([^:\s]+):" why)) "unnamed"))
+
+(defn core-value
+  "Program MAIN of class files bs ([[NAME BYTES] ...]) on the core: its value; a row of a statement whose method A10 refuses by
+  name made !!refused FAMILY (each refusal printed as a line refused MAIN FAMILY ROW), the whole value !!refused FAMILY;... when
+  a refused method is no statement's; !!THROWABLE when it does not load."
+  [root mainc bs]
+  (require 'arbace.kernel.jvmeval)
+  (let [load (resolve 'arbace.kernel.jvmeval/load-classes!)]
+    (try (let [r (load root bs)
+               refs (for [[k why] (:refused r)] [(refusal-row (str k)) (refusal-family (str why))])]
+           (doseq [[i f] refs] (println (str "refused " mainc " " f " " (if i i "-"))))
+           (if (some (comp nil? first) refs)
+             (str "!!refused " (str/join ";" (sort (distinct (map second refs)))))
+             (let [v (call-run (Class/forName (dotted mainc)))
+                   by (into {} (for [[i f] refs] [i f]))]
+               (if (empty? by)
+                 v
+                 (str/join "|" (map-indexed (fn [i ^String row] (if-let [f (by i)] (str "!!refused " f) row))
+                                            (vec (.split ^String v "\\|" -1))))))))
+         (catch Throwable e (str "!!" (one-line e))))))
+
+(defn a4-lines
+  "A4's round trip of class files bs (arbace.kernel.jvm/judge-bytes: lowered, printed, read, lifted, assembled to the same bytes):
+  a line a class that does not pass (a4 CLASS RESULT KIND DETAIL), a line a method kept as repr/jvm's forms (kept CLASS METHOD
+  KIND WHY)."
+  [defs bs]
+  (require 'arbace.kernel.jvm)
+  (let [judge (resolve 'arbace.kernel.jvm/judge-bytes)]
+    (vec (mapcat (fn [[c b]]
+                   (let [[r cls detail kept] (try (judge defs b false) (catch Throwable e [:crash :crash (str e) nil]))]
+                     (concat (when-not (= r :pass) [(str "a4 " c " " (name r) " " (name cls) " " (one-line detail))])
+                             (for [[m kc w] kept] (str "kept " c " " m " " (name kc) " " (one-line w))))))
+                 bs))))
+
+(defn run-core
+  "Each program of ls on the core, a line each (MAIN VALUE); with a4? A4's lines of its class files first."
+  [root dir ls a4?]
+  (let [defs (when a4? (require 'arbace.kernel.control) ((resolve 'arbace.kernel.control/defs) root))]
+    (doseq [[mainc cs] ls]
+      (let [bs (mapv (fn [c] [c (read-bytes (str dir "/" c ".class"))]) cs)]
+        (when a4? (doseq [l (a4-lines defs bs)] (println l)))
+        (println (str mainc " " (core-value root mainc bs)))
+        (flush)))))
+
+(defn stand-value
+  "Program MAIN of class files bs on the JVM crop's runner (arbace.lang.Bytecode: each class defined, linked and verified, then
+  interpreted): its value, or !!THROWABLE (a class the runner's verifier refuses: the generator's own check)."
+  [mainc bs]
+  (try
+    (let [call (fn [m & as] (arbace.lang.Reflector/invokeStaticMethod "arbace.lang.Bytecode" ^String m (object-array as)))
+          l (proxy [ClassLoader] [])
+          cl (into {} (for [[c ^bytes b] bs] [c (call "define" l nil b (int 0) (int (alength b)) nil)]))]
+      (doseq [[_ k] cl] (call "link" (call "ofClass" k)))
+      (call-run (cl mainc)))
+    (catch Throwable e (str "!!" (one-line e)))))
+
+(defn run-stand [dir ls]
+  (doseq [[mainc cs] ls]
+    (let [bs (mapv (fn [c] [c (read-bytes (str dir "/" c ".class"))]) cs)]
+      (println (str mainc " " (stand-value mainc bs)))
+      (flush))))
+
+;; ---- the judge: a route's lines held to HotSpot's, row by row; nothing passed over, the reference's side checked as much
+;; (main's harness rule 5: a reference that is missing, empty, lacks a program or has a line of none fails by name, and each run
+;; says how many lines and bytes of reference it compared, none compared a fault)
+
+(defn- program-line
+  "[MAIN VALUE] of a route's line, or nil when it is no program's."
+  [^String l]
+  (if-let [[_ k v] (re-matches #"(Cd[A-Za-z0-9_]+) (.*)" l)] [k v] (when-let [[_ k] (re-matches #"(Cd[A-Za-z0-9_]+)" l)] [k ""])))
+
+(defn- route-lines
+  "A route's file: {:values {MAIN VALUE} :others [[N LINE] ...] :twice [MAIN ...]}; nil when there is no such file."
+  [path]
+  (let [f (java.io.File. ^String path)]
+    (when (.isFile f)
+      (reduce (fn [m [i l]]
+                (if-let [[k v] (program-line l)]
+                  (if (contains? (:values m) k) (update m :twice conj k) (assoc-in m [:values k] v))
+                  (update m :others conj [(inc (long i)) l])))
+              {:values {} :others [] :twice []}
+              (map-indexed vector (str/split-lines (slurp f)))))))
+
+(defn- rows [^String v] (vec (.split v "\\|" -1)))
+
+(defn- cut ^String [^String s ^long n] (if (> (count s) n) (str (subs s 0 n) "...") s))
+
+(defn judge
+  "GOT's lines (the core's, or a route's) held to WANT's (HotSpot's), for the programs of the lists (MAIN CLASS... a line): [OK
+  LINES COUNTS]. A fault: a program WANT or GOT lacks, a line of either that is no program's (a route's lines of A4 and of
+  refusals apart), a program twice, a crash on the route (!!), a row that differs, WANT missing or comparing nothing. A program
+  HotSpot does not run (!!, or a row of a VerifyError or a ClassFormatError) is the generator's fault, failing the run as much. A
+  program the route refuses by name (A10's !!refused FAMILY) is counted by family, no fault."
+  [want-path got-path list-paths]
+  (let [out (volatile! []) c (volatile! {}) say (fn [l] (vswap! out conj l)) cnt (fn [k] (vswap! c update k (fnil inc 0)))
+        fault (fn [k l] (cnt k) (say (str "fault " l)))
+        want (route-lines want-path) got (route-lines got-path)
+        order (vec (distinct (map first (read-lists list-paths))))
+        listed (set order)
+        bytes (volatile! 0)]
+    (cond
+      (nil? want) (fault :reference (str "reference: no file " want-path))
+      (nil? got) (fault :missing (str "route: no file " got-path))
+      :else
+      (do
+        (doseq [[i l] (:others want)] (fault :reference (str "reference line " i " is no program's: " (pr-str (cut l 200)))))
+        (doseq [k (:twice want)] (fault :reference (str "reference: " k " twice")))
+        (doseq [k (sort (remove listed (keys (:values want))))] (fault :reference (str "reference: " k " is no program of the lists")))
+        (doseq [[i l] (:others got)]
+          (cond (re-find #"^a4 \S+ (fail|crash) " l) (fault :a4 (str "A4 " (cut l 400)))
+                (re-find #"^a4 \S+ refused " l) (cnt [:a4-refused (nth (str/split l #" ") 3 "")])
+                (re-find #"^kept " l) (cnt :kept)
+                (re-find #"^(a4|refused) " l) nil
+                :else (fault :crash (str "route line " i " is no program's: " (pr-str (cut l 200))))))
+        (doseq [k (:twice got)] (fault :crash (str "route: " k " twice")))
+        (doseq [p order :let [w (get (:values want) p) g (get (:values got) p)]]
+          (cond
+            (nil? w) (fault :reference (str "reference lacks " p))
+            (or (str/starts-with? w "!!") (re-find #"(^|\|| )!java\.lang\.(VerifyError|ClassFormatError)" w))
+            (fault :generator (str "generator " p ": HotSpot " (pr-str (cut w 300))))
+            (nil? g) (fault :missing (str p " missing: no line of the route"))
+            (str/starts-with? g "!!refused ") (do (cnt :refused) (doseq [f (str/split (subs g 10) #";")] (cnt [:refused f])))
+            :else
+            (do (cnt :compared) (vswap! bytes + (count w))
+                (cond
+                  (str/starts-with? g "!!") (fault :crash (str p " crash: " (cut g 400)))
+                  (= w g) (cnt :pass)
+                  :else (let [rw (rows w) rg (rows g)]
+                          (cnt :faulty)
+                          (doseq [i (range (max (count rw) (count rg))) :when (not= (get rw i) (get rg i))]
+                            (cnt :rows)
+                            (say (str "fault " p " row " i ": hotspot " (pr-str (get rw i)) " route " (pr-str (get rg i))))))))))
+        (when (zero? (long (get @c :compared 0))) (fault :reference "reference: no line compared"))))
+    (let [k @c
+          refused (sort (keep (fn [[x n]] (when (and (vector? x) (= :refused (first x))) (str (second x) " " n))) k))
+          faults (reduce + 0 (map #(long (get k % 0)) [:reference :missing :crash :faulty :generator :a4]))]
+      [(zero? faults)
+       (conj @out (str "class-diff: " (count order) " programs; " (get k :compared 0) " lines of reference compared (" @bytes
+                       " bytes): " (get k :pass 0) " pass, " (get k :faulty 0) " faulty (" (get k :rows 0) " rows), "
+                       (get k :crash 0) " crashed, " (get k :missing 0) " missing, " (get k :refused 0) " refused by name"
+                       (when (seq refused) (str " (" (str/join ", " refused) ")")) ", " (get k :generator 0) " the generator's, "
+                       (get k :reference 0) " of the reference; A4: " (get k :a4 0) " failed, " (get k :kept 0) " methods kept"))
+       k])))
+
+(defn- judge-says
+  "The judge's lines of WANT GOT LISTS: [OK TEXT]."
+  [w g ls]
+  (let [[ok lines] (judge w g ls)] [ok (str/join "\n" lines)]))
+
+(defn controls
+  "The judge's own controls over a run's files WANT GOT LISTS (dir a scratch directory): the run as it is must pass, comparing
+  lines; each planted fault must fail it by its name. The reference's side: its file missing, empty, a line of no program's (an
+  error the JVM prints), a program's line dropped, a program's line twice. The route's side: a row changed, a line dropped, a
+  crash. Lines a control, ok or FAIL; [OK LINES]."
+  [want got lists ^String dir]
+  (.mkdirs (java.io.File. dir))
+  (let [wl (str/split-lines (slurp want)) gl (str/split-lines (slurp got))
+        p0 (first (keep #(first (program-line %)) wl))
+        put (fn [nm ls] (let [p (str dir "/" nm)] (spit p (str (str/join "\n" ls) "\n")) p))
+        not-p0 (fn [ls] (remove #(= p0 (first (program-line %))) ls))
+        change (fn [ls] (map #(if (= p0 (first (program-line %))) (str p0 " 7|planted|") %) ls))
+        cases [["as it is" want got true #"lines of reference compared"]
+               ["reference missing" (str dir "/none.txt") got false #"reference: no file"]
+               ["reference empty" (put "empty.txt" []) got false #"reference lacks|no line compared"]
+               ["reference prints another line" (put "other.txt" (cons "Error: Could not find or load main class Driver" wl)) got false
+                #"reference line 1 is no program's"]
+               ["reference drops a program" (put "drop.txt" (not-p0 wl)) got false (re-pattern (str "reference lacks " p0))]
+               ["reference twice" (put "twice.txt" (concat wl (filter #(= p0 (first (program-line %))) wl))) got false
+                (re-pattern (str "reference: " p0 " twice"))]
+               ["route changes a row" want (put "got-row.txt" (change gl)) false (re-pattern (str "fault " p0 " row"))]
+               ["route drops a program" want (put "got-drop.txt" (not-p0 gl)) false (re-pattern (str p0 " missing"))]
+               ["route crashes" want (put "got-crash.txt" (map #(if (= p0 (first (program-line %))) (str p0 " !!java.lang.IllegalStateException: planted") %) gl))
+                false (re-pattern (str p0 " crash"))]]
+        lines (for [[nm w g ok? re] cases]
+                (let [[ok text] (judge-says w g lists)
+                      good (and (= ok ok?) (re-find re text) (or ok? (not (re-find #" 0 lines of reference compared" text)) (re-find #"reference" nm)))]
+                  [(boolean good) (str (if good "   ok   " "   FAIL ") "control judge " nm ": " (if ok "passes" "fails") ", "
+                                       (last (str/split-lines text)))]))]
+    [(every? first lines) (mapv second lines)]))
+
+(defn -main [& [cmd & args]]
+  (case cmd
+    "core" (let [[root dir & ls] args]
+             (run-core root dir (read-lists ls) (not= "0" (System/getenv "CLASS_DIFF_A4")))
+             (System/exit 0))
+    "stand" (let [[dir & ls] args] (run-stand dir (read-lists ls)) (System/exit 0))
+    "judge" (let [[want got & ls] args [ok lines] (judge want got ls)]
+              (doseq [l lines] (println l))
+              (flush)
+              (System/exit (if ok 0 1)))
+    "controls" (let [[want got dir & ls] args [ok lines] (controls want got ls dir)]
+                 (doseq [l lines] (println l))
+                 (flush)
+                 (System/exit (if ok 0 1)))
+    (do (binding [*out* *err*] (println "class-diff judge: core ROOT DIR LIST... | stand DIR LIST... | judge WANT GOT LIST... | controls WANT GOT DIR LIST..."))
+        (System/exit 2))))
