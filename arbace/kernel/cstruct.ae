@@ -546,6 +546,12 @@
             :else (recur (inc i) (conj kids i) (conj vals (first (value-of x))))))
         [kids vals]))))
 
+(defn- direct-callee?
+  "Whether a call's callee form h names a function (its own name, called directly): a symbol, or (c/id \"nil\") for a name the
+  reader takes for no symbol (`nil`, `_`: row 51), of function type."
+  [h]
+  (and (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (= :fn (:k (chk/unq (or (:t (res-of h)) {}))))))
+
 (defn raise-e
   "An expression form's operations: [VALUE KIND TYPE], KIND :place (an lvalue) or :value; nil when it gives no value."
   [f]
@@ -648,9 +654,19 @@
                       (when v [v :value t]))
           va-arg (let [p (value-of (nth f 1))] [(emit! 'core.va-arg [(first p)] (form-attrs f [1]) :place) :place t])
           bit-cast (let [x (value-of (nth f 2))] [(emit! 'num.bit-cast [(first x)] (form-attrs f [2]) t) :value t])
-          c/call (let [c (value-of (nth f 1)) ft (call-type (nth c 2)) as (args! ft (drop 2 f))
-                       v (emit! 'core.call-indirect (into [(first c)] (map first as)) (form-attrs f (range 1 n)) (when-not (void? t) t))]
-                   (when v [v :value t]))
+          ;; (c/call f args): a call of a function named as one of the forms' heads (repr/c's reserved-heads, `at`, `init`, `let`,
+          ;; ...). A function's own name is called directly, as (f args) is (row 51 of the 12-22 leftovers: it was raised
+          ;; core.call-indirect, and cfacts took the function's address); the attributes are (f args)'s, :c.call marking the head
+          ;; build puts back. A pointer's name is called through it.
+          c/call (if (direct-callee? (nth f 1))
+                   (let [g (with-meta (apply list (rest f)) (meta f))
+                         as (args! (chk/unq (:t (res-of (nth f 1)))) (drop 2 f))
+                         v (emit! 'core.call (mapv first as) (assoc (merge (form-attrs g (range 1 (dec n))) (own-attrs r)) :c.call true)
+                                  (when-not (void? t) t))]
+                     (when v [v :value t]))
+                   (let [c (value-of (nth f 1)) ft (call-type (nth c 2)) as (args! ft (drop 2 f))
+                         v (emit! 'core.call-indirect (into [(first c)] (map first as)) (form-attrs f (range 1 n)) (when-not (void? t) t))]
+                     (when v [v :value t])))
           generic (let [ctl? (not (:c/type (meta f)))
                         as (drop 2 f)
                         a (assoc (form-attrs f (concat (when ctl? [1]) (range 2 n)))
@@ -676,7 +692,7 @@
                   v (emit! 'core.builtin as (form-attrs f kids) (when-not (void? t) t))]
               (when v [v :value t]))
 
-            (and (symbol? h) (= :fn (:k (chk/unq (or (:t (res-of h)) {})))))
+            (direct-callee? h)
             (let [as (args! (chk/unq (:t (res-of h))) (rest f))
                   v (emit! 'core.call (mapv first as) (form-attrs f (range 1 n)) (when-not (void? t) t))]
               (when v [v :value t]))
@@ -975,6 +991,11 @@
                  (contains? data i) (recur (inc i) ks (conj out (data i)))
                  ks (recur (inc i) (next ks) (conj out (first ks)))
                  :else (refuse "build: too few kids for " (pr-str (:c.head a)))))
+          ;; a core.call of (c/call f args) (:c.call): its attributes are (f args)'s, each result's path one further in
+          [xs a] (if (:c.call a)
+                   [(cons 'c/call xs) (update a :c.sub #(into {} (for [[p r] %] (let [p (undatum p)]
+                                                                                 [(enc (if (integer? (first p)) (assoc p 0 (inc (long (first p)))) p)) r]))))]
+                   [xs a])
           f (apply list xs)
           f (if (contains? a :c.meta) (with-meta f (undatum (:c.meta a))) f)]
       (put-results! f a))))
@@ -1152,12 +1173,18 @@
 
 (defn- scalar? [t] (and (map? t) (or (arith-kinds (:k t)) (#{:ptr :nullptr} (:k t)))))
 
+(defn- fn-datum?
+  "Whether a type as an attribute holds it (enc's datum, or the type itself) is a function's: its layers alone are looked at, never
+  decoded, since a record in it (d/rec) has its table only while a unit is built."
+  [t]
+  (if (and (seq? t) (= 'd/meta (first t))) (recur (second t)) (and (map? t) (= :fn (:k (chk/unq t))))))
+
 (defn type-problems
   "Judge 5 (SPEC.md §11.5): the typing rules of test/core/cstruct.edn over a unit's operations, after the explicit
   conversions: [PROBLEMS CHECKS]. An operation's type is its :c.type (a literal's :c.lit-type); a rule holds where its types
   are known."
   [{:keys [forms]}]
-  (let [ty (HashMap.) problems (ArrayList.) checks (volatile! 0)
+  (let [ty (HashMap.) problems (ArrayList.) checks (volatile! 0) fnames (java.util.HashSet.)
         want! (fn [path what a b]
                 (vswap! checks inc)
                 (when (and a b (not= (tkey a) (tkey b)))
@@ -1168,6 +1195,10 @@
                     ot #(.get ty (nth operands %))
                     ret (if (= 'unit.defn nm) (or (get-in (:c.sub a) [[2] :t :ret]) :unknown) ret)]
                 (when res (.put ty res t))
+                ;; a function's own name, and its decay to a pointer
+                (when (and res (or (and (= 'place.ref nm) (fn-datum? t))
+                                   (and (= 'flat.decay nm) (.contains fnames (first operands)))))
+                  (.add fnames res))
                 (case nm
                   num.arith (when (and (arith-kinds (:k t)) (= 2 (count operands)))
                               (if (shift-heads (:c.head a))
@@ -1193,6 +1224,10 @@
                               (when (and (map? ft) (:proto ft))
                                 (doseq [[i p] (map-indexed vector (:params ft)) :when (and (< i (count operands)) (scalar? (tkey p)))]
                                   (want! path "an argument, its parameter's type" (ot i) p))))
+                  ;; a function's own name is called directly, never through a pointer (row 51: `at (&x)`, read (c/call at x), was)
+                  core.call-indirect (do (vswap! checks inc)
+                                         (when (.contains fnames (first operands))
+                                           (.add problems (str "type: " path ": a function's own name called through a pointer, not core.call"))))
                   num.conv (when (and (:implicit a) (seq operands))
                              (vswap! checks inc)
                              (when (= (tkey (ot 0)) (tkey t))
@@ -1766,7 +1801,18 @@
               :else (str "judged; the raised unit is the kept cstruct-order.core byte for byte, 3 steps marked :c.late (late's, vol's, "
                          "cplx's and none of early); the control, the source's order with the mark kept (" (name cv2) "), differs at "
                          (first-diff ctext want)))])
-     ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits), a tag of one shape in nested blocks (records by identity), void expressions returned and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]]
+     ["cstruct-cases.c" (= cv :pass) (if (= cv :pass) (str "musl's regression cases (a function type's parameter forms, NaN's bits), a tag of one shape in nested blocks (records by identity), void expressions returned and enumerators in expressions judged by their fragment; " (get ccen "core.enum-ref") " core.enum-ref, none a place.ref") (str (name cv) ": " cwhy))]
+     ;; row 51 (the 12-22 leftovers): every C identifier the forms reserve as a head (repr/c's reserved-heads, the reader's words
+     ;; nil and _) a function called by its name, a field, a parameter, a local and a label; one function called through a pointer
+     (let [th (read-tu h [] root "test/core/kernel/cstruct-heads.c")
+           hcen (HashMap.)
+           [hv hwhy] (if (= :ok (:status th)) (judge (with-meta [th] {:root root}) "cstruct-heads" hcen) [(:status th) (:message th)])
+           ci (long (get hcen "core.call-indirect" 0)) cd (long (get hcen "core.call" 0))
+           ok (and (= hv :pass) (= 1 ci) (= 109 cd))]
+       ["cstruct-heads.c" ok (if (= hv :pass)
+                               (str "judged; " cd " core.call (36 functions named as heads, 73 others), " ci " core.call-indirect (a pointer's)"
+                                    (when-not ok ": want 109 and 1"))
+                               (str (name hv) ": " hwhy))])]
     (when (units-on?)
       (let [reg ((requiring-resolve 'arbace.kernel.enc/registry) root)
             u (k/read-unit text)]
