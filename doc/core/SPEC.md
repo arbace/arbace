@@ -1007,8 +1007,9 @@ options stay below as they were put.
 CR3 of doc/core/PLAN.md §5, under D2's CRS17 (c) and CRS18 (a) and D1's CRS9 (b): the core runs a flat-dialect unit (§10) itself,
 not by lowering it back to the node program for ci, from staged definitions; ci stays the crop's oracle, judged per program.
 The pieces: `arbace.kernel.flat` (`arbace/kernel/flat.ae`: the table of evaluations, its generator, the programs' units), the Go
-package `arbace/coreflat` (`go/arbace/coreflat.ae`; `coreflat/read.ae` the kernel's text read, `coreflat/load.ae` the loader and
-the control, `coreflat/table.ae` generated), `tools/flatrun` (the runner, built as tools/cirun is: `bin/lib/core/flat-build`) and
+package `arbace/coreflat` (`go/arbace/coreflat.ae`; `coreflat/read.ae` the kernel's text read,
+`coreflat/ops.ae` its operations read straight (BACKEND-PILOT.md §35.9), `coreflat/load.ae` the loader and the control,
+`coreflat/table.ae` generated), `tools/flatrun` (the runner, built as tools/cirun is: `bin/lib/core/flat-build`) and
 the verbs `bin/core-kernel flat-gen`, `flat-build`, `flat-sample` and `flat`.
 
 ### 12.1 One table, several template sets
