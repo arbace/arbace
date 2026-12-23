@@ -40,7 +40,7 @@
   (if (::site (meta f)) f
       (with-meta f {::site [line in] ::free (into (set @n/*free*) (map float-name @n/*ffree*)) ::mapped (into (set (vals (:i n/*rmap*))) (map float-name (vals (:f n/*rmap*))))
                     ::own-op *own-op* ::given *given*
-                    ::held (set (keep (fn [h] (cond (:r h) (:r h) (:d h) (float-name (:d h)))) (when n/*pending* (vals @n/*pending*))))})))
+                    ::held (into {} (keep (fn [[v h]] (cond (:r h) [(:r h) v] (:d h) [(float-name (:d h)) v])) (when n/*pending* @n/*pending*)))})))
 
 (defn- mark
   "The source form X with its sites marked, IN the name it is defined under."
@@ -190,11 +190,17 @@
                [pc (assoc x :ss (or (.get ^ConcurrentHashMap pruned key) (let [ss (without-flags flag? live (:ss x))] (.put ^ConcurrentHashMap pruned key ss) ss)))]))))
 
 (def ^:private code-at 0x400000)
-(def ^:private reloads "What loads a held value again, after the evaluator's step." #{"slot-ld!" "fslots!" "fslot-mem!"})
+(def ^:private reloads "What loads a held value again, after the evaluator's step." #{"fslots!" "fslot-mem!"})
+(defn- slot-read
+  "The slot the statements SS load a whole word of, by the cell of the slots' base, or nil."
+  [ss]
+  (let [lds (filter #(and (seq? %) (= 'ld (first %))) (tree-seq coll? seq ss)) [[_ t p]] lds as (remove '#{add u64} (when (seq? p) (flatten p)))]
+    (when (and (= 1 (count lds)) (= 'u64 t) (= [(:slots *isa*)] (filter symbol? as)) (every? #(or (symbol? %) (integer? %)) as))
+      (let [off (long (reduce + 0 (filter integer? as)))] (when (zero? (rem off 8)) (quot off 8))))))
 (defn- program
   "At the address AT, the function's instructions by address: {ADDRESS {:insn :next :target :ss :reads :writes :site :bad}}, :bad what the emitter had not taken and the
   instruction writes."
-  [t at0 {:keys [code items]}]
+  [t at0 {:keys [code items where]}]
   (when-not (= (count code) (count items)) (m/refuse :items (count items) " items made " (count code) " instructions"))
   (prune t (reduce
    (fn [prog [{:keys [off bytes]} it]]
@@ -207,9 +213,11 @@
                               (some (fn [[c]] (let [r ((:register *isa*) c)]
                                                 (cond (nil? r) nil
                                                       (contains? may r) nil
+                                                      (and own-op (contains? (:own-changes *isa*) r)) nil
                                                       (and (contains? free r) (not own-op)) (str "changes " c ", a temporary it had not taken")
                                                       (contains? mapped r) (str "changes " c ", a variable's register")
-                                                      (and (contains? held r) (not (contains? given r)) (not (reloads in))) (str "changes " c ", the register of a value held")
+                                                      (and (contains? held r) (not (contains? given r)) (not (reloads in))
+                                                           (not (let [n (slot-read ss)] (and n (= [:i n] (get where (held r))))))) (str "changes " c ", the register of a value held")
                                                       (contains? (:changes *isa*) r) nil
                                                       (and in (contains? (:pinned *isa*) r)) (str "changes " c ", which no template may")
                                                       :else nil)))
@@ -310,7 +318,7 @@
           (let [{:keys [ss target insn reads writes site bad] nxt :next} (or (prog pc) (m/refuse :run "control goes to " (- pc (long code-at)) ", no instruction's place"))
                 where (fn [] (str insn (when site (str " of line " (first site) ", " (second site)))))
                 _ (when bad (m/refuse :clobber (where) " " bad))
-                _ (doseq [[c need] reads] (when (and (< (long (get known c 0)) (long need)) (not= "trap!" (second site)) (not (contains? (:saves *isa*) insn))) (m/refuse :read (where) " reads " c ", which it was not given")))
+                _ (doseq [[c need] reads] (when (and (< (long (get known c 0)) (long (if (= "atomic!" (second site)) 1 need))) (not= "trap!" (second site)) (not (contains? (:saves *isa*) insn))) (m/refuse :read (where) " reads " c ", which it was not given")))
                 _ (when-let [c (undefined-read reads s)] (m/refuse :undefined (where) " reads " c ", which has no defined value"))
                 _ (when site (vswap! seen conj site))
                 _ (when (= 'none (ffirst ss)) (m/refuse :none insn))
@@ -361,10 +369,11 @@
 (defn- nan? [v] (> (bit-and (long v) Long/MAX_VALUE) (long signs)))
 
 (defn- changed-before
-  "What the run has changed at an exit or a trap, where it must have changed nothing the evaluator or a handler sees, or nil: B its memory."
-  [cs ^Bytes b hb exit-native]
+  "What the run has changed at an exit or a trap, where it must have changed nothing the evaluator or a handler sees, or nil: B its memory; AFTER the
+  evaluator's record when the case's store is behind the exit, done or put in: the bytes are the store's."
+  [cs ^Bytes b hb exit-native after]
   (or (stray cs b hb exit-native)
-      (first (for [at (sort (.-written b)) :let [j (- (long at) (long hb))] :when (and (< -1 j (long tc/buffer-size)) (not= (long (get b at)) (bit-and 0xff (long (aget ^bytes @pattern-bytes j)))))]
+      (first (for [at (sort (.-written b)) :let [j (- (long at) (long hb))] :when (and (< -1 j (long tc/buffer-size)) (not= (long (get b at)) (bit-and 0xff (long (if after (aget ^bytes (:mem after) (+ (long (:mem-at after)) j)) (aget ^bytes @pattern-bytes j))))))]
                (str "has changed the buffer's byte " j " before it leaves")))))
 
 (def ^:private caller "What a native caller's record holds: its slots, its function, its float slots, its wide area." {:slots 0x77000 :fn 3 :fslots 0x78000 :wslots 0x79000})
@@ -468,7 +477,7 @@
           (assoc facts :asked 1
                  :why (cond (not (and exe (:fault answer))) (str "traps: " s)
                             (not= (boolean (re-find #"no byte at" s)) (boolean (re-find #"segmentation|stack overflow" (:fault answer)))) (str "traps otherwise than by " (:fault answer) ": " s)
-                            :else (changed-before (assoc cs :base base) (:bytes left) hb true)))
+                            :else (changed-before (assoc cs :base base) (:bytes left) hb true nil)))
           (let [code (when-not natively ((:exit-code *isa*) s))]
             (cond (or natively (= 0 code)) (merge facts (finish s))
                   (not (<= 2 (long code) (inc (count exits)))) (assoc facts :why (str "ends with the code " code ", no exit's"))
@@ -489,7 +498,7 @@
                                                          nil))
                                 values (values-of made (:kd cs) point num buffer wides (own node (first (where (first (nth (nth ops (or first-of 0)) 1))))))
                                 [wrong unseen] (operands-wrong made o values (:bytes s)) facts (update facts :unseen + unseen) v (own (if mine node answer) c)
-                                why (or (changed-before (assoc cs :base base) (:bytes s) hb (or native? exe)) wrong
+                                why (or (changed-before (assoc cs :base base) (:bytes s) hb (or native? exe) (when (and mem (or (pos? (long (:stepped facts))) (and first-of (> (long op) (long first-of))))) answer)) wrong
                                         (if (:fault answer)
                                           (when-not mine (str "asks for the step of " opk ", where " (:fault answer)))
                                           (when-not (and v (may-ask opk v values o)) (str "asks for the evaluator's step of " opk ", where the template must run"))))]
@@ -603,7 +612,7 @@
        ["a register it was not given" "bin add i32" held "read:" (changing 'addq "gen-bin" (fn [[op d _]] [(list op d '(reg r11))]))]
        ["a flag with no value" "bin shl i32" held "undefined:" (changing (quote andq) "gen-bin" (fn [[_ d _ :as x]] [x (list (quote imulq) (quote (reg rcx)) (quote (reg r9))) (quote (sete (reg cl)))]))]
        ["a held operand's slot off by 8" "bin sub i32" slots "gives" (changing 'movq "slot-ld!" (fn [[op d [m a]]] [(list op d (list m (update a :disp (fnil + 0) 8)))]))]
-       ["a register a value is held in" "bin add i32, beside held values" held "the register of a value held" (changing 'addq "gen-bin" (fn [x] (if-let [q (first (filter #(not (coll? %)) (::held (meta x))))] [x (list 'movq (list 'reg q) '(imm 0))] [x])))]
+       ["a register a value is held in" "bin add i32, beside held values" held "the register of a value held" (changing 'addq "gen-bin" (fn [x] (if-let [q (first (filter #(not (coll? %)) (keys (::held (meta x)))))] [x (list 'movq (list 'reg q) '(imm 0))] [x])))]
        ["a variable's register" "bin add i32 of 1, in a loop" {:regs :loop} "a variable's register" (changing 'movslq "canon!" (fn [x] [x (list 'movq (list 'reg (first (remove coll? (::mapped (meta x))))) '(imm 0))]))]
        ["the windows' tests failing" "ld i64" held "asks for the evaluator's step of ld" (jumping "cmpq" "mem-access!" (fn [t] (list 'jmp (list 'mem {:disp t}))))]
        ["an operation the emitter refuses" "bin shl i64" {:held true :accepted (disj n/accepted 'bin)} "not judged, and not listed: step" nil]
@@ -615,7 +624,7 @@
     ;; an executable's C stack is RSP; the caller's words, which the return puts back, in the record below the slots
     :native-entry (fn [{:keys [ctx stack slots base exe poll]}] (cond-> {'RBX ctx 'RSI slots 'R12 (+ (long slots) (* 8 (long slot-words))) 'RSP (if exe base stack) 'XMM15 BigInteger/ZERO 'DF 0} (not exe) (assoc 'R13 poll)))
     :native-memory native-record
-    :countdown 'R13 :frame (fn [{:keys [ctx slots record stack]}] {'RBX ctx 'RSI slots 'R12 record 'RSP stack})
+    :slots 'RSI :countdown 'R13 :frame (fn [{:keys [ctx slots record stack]}] {'RBX ctx 'RSI slots 'R12 record 'RSP stack})
     :target #'exe/amd64
     :exit-code (fn [s] (bit-and 0xffffffff (long (get s 'RAX))))
     :after (fn [s {:keys [stack]} native] (when-not (or native (= (get s 'RSP) (+ (long stack) 8))) "leaves RSP elsewhere"))}
@@ -643,7 +652,7 @@
        ["a flag with no value" "bin shl i32" held "reads N, which it was not given" (changing 'and "gen-bin" (fn [f] [f (list 'cset (x 16) 'lt)]))]
        ["a held operand's slot off by 8" "bin sub i32" slots "gives" (changing 'ldr "based!" (fn [[op d [m a [_ off]]]] [(list op d (list m a (list 'imm (+ 8 (long off)))))]))]
        ["the result's slot off by 8" "bin sub i32" slots "writes slot" (changing 'sxtw "canon!" (fn [f] [f (list 'str (x 9) (list 'mem (x 20) '(imm 32)))]))]
-       ["a register a value is held in" "bin add i32, beside held values" held "the register of a value held" (changing 'add "gen-bin" (fn [f] (if-let [q (first (filter number? (::held (meta f))))] [f (zeroed q)] [f])))]
+       ["a register a value is held in" "bin add i32, beside held values" held "the register of a value held" (changing 'add "gen-bin" (fn [f] (if-let [q (first (filter number? (keys (::held (meta f)))))] [f (zeroed q)] [f])))]
        ["a variable's register" "bin add i32 of 1, in a loop" {:regs :loop} "a variable's register" (changing 'sxtw "canon!" (fn [f] [f (zeroed (first (filter number? (::mapped (meta f)))))]))]
        ["the windows' tests failing" "ld i64" held "asks for the evaluator's step of ld" (jumping "cmp" "access-window!" (fn [off] (list 'b (list 'imm off))))]
        ["an operation the emitter refuses" "bin shl i64" {:held true :accepted (disj n/accepted 'bin)} "not judged, and not listed: step" nil]
@@ -659,7 +668,9 @@
     :hands (fn [kind as [x y]]
              (when (and (= 'wbin kind) (#{"div" "rem"} (n/nm (:op as))) (vector? x) (vector? y))
                (let [sg (:signed (n/wtype (:ty as))) bits (fn [v] (.bitLength ^BigInteger (magnitude v sg)))] (or (> (bits y) 64) (and (> (bits y) 32) (> (bits x) 64))))))
-    :countdown 'X26 :frame (fn [{:keys [ctx slots record base stack]}] {'X19 ctx 'X20 slots 'X21 base 'X27 record 'SP stack})
+    ;; its atomics' temporaries, a window's in the loader's image alone (exe_arm64.ae's atomic-op!)
+    :own-changes #{5 6}
+    :slots 'X20 :countdown 'X26 :frame (fn [{:keys [ctx slots record base stack]}] {'X19 ctx 'X20 slots 'X21 base 'X27 record 'SP stack})
     :target #'exe-arm64/arm64
     :exit-code (fn [s] (bit-and 0xffffffff (long (get s 'X0))))
     :after (fn [s {:keys [stack]} native] (when-not (or native (= (get s 'SP) stack)) "leaves SP elsewhere"))}})
