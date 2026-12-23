@@ -1063,7 +1063,7 @@ class Gen:
             for _ in range(self.ri(8, 20)):
                 x, y, z = self.ch(ps), self.ch(ps), self.ch(ps[:-4])
                 e = self.ch(["%s = %s" % (z, y), "%s == %s" % (x, y), "%s - %s" % (x, y), "%s < %s" % (x, y), "k ? %s : %s" % (x, y), "%s->*%s" % (x, y), "a.*%s" % y,
-                             "static_cast<decltype(%s)>(%s)" % (z, y), "(decltype(%s))%s" % (z, y), "reinterpret_cast<decltype(%s)>(%s)" % (z, y), "const_cast<decltype(%s)>(%s)" % (z, y), "%s += k" % z, "*%s" % x, "%s[k]" % x])
+                             "static_cast<decltype(%s)>(%s)" % (z, y), "(decltype(%s))%s" % (z, y), "reinterpret_cast<decltype(%s)>(%s)" % (z, y), "const_cast<decltype(%s)>(%s)" % (z, y), "%s += k" % z, "*%s" % self.ch(ps[:7]), "%s[k]" % self.ch(ps[:7])])
                 self.p("t(114, requires { %s; });" % e)
             self.p("t(115, (ap == bp) + (bp == ap) * 2 + (ma == mz) * 4 + (mz == ma) * 8);")
         self.close()
