@@ -60,7 +60,7 @@
 
 (defn- refuse [fam & msg] (throw (ex-info (apply str msg) {:core/jvm-eval fam})))
 
-(declare box-of)
+(declare box-of inner-data)
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the counts: {[FAMILY :lowered|:refused] N}
@@ -1213,11 +1213,14 @@
                      (let [fam (if (get-in m [:code :kept]) "kept" "native")]
                        [[cn (key-of m)] (refuse! m fam (str "core.jvm-eval refused " fam ": " (if (= fam "kept") (pr-str (second (get-in m [:code :kept]))) "a native method")))]))
             enum (= "java.lang.Enum" (:super d))
-            decl (-> (select-keys d [:name :flags :super :interfaces])
-                     (assoc :kind (if (and (= :enum (:kind d)) (not enum)) :class (:kind d))
-                            :fields (mapv field-decl (:fields d))
-                            :methods (mapv #(assoc (select-keys % [:name :desc :flags]) :desc (if (= "<init>" (:name %)) (enum-desc cn (:desc %)) (:desc %)))
-                                           (:methods d))))
+            {:keys [member lines]} (when-not (ctl? "jvm-inner") (inner-data (:attrs (:classfile a)) cn))
+            decl (cond-> (-> (select-keys d [:name :flags :super :interfaces])
+                             (assoc :kind (if (and (= :enum (:kind d)) (not enum)) :class (:kind d))
+                                    :fields (mapv field-decl (:fields d))
+                                    :methods (mapv #(assoc (select-keys % [:name :desc :flags]) :desc (if (= "<init>" (:name %)) (enum-desc cn (:desc %)) (:desc %)))
+                                                   (:methods d))))
+                   member (assoc :member member)
+                   lines (assoc :annotations lines))
             op (mk-op [] 'unit.java [] (cond-> {:name cn :methods (-> (mapv (fn [[c k]] [c (key-of (get ms k))]) (:methods a))
                                                                       (into (map first others)) (into (map first @serial-entries)))
                                                 :classes [decl]}
@@ -1226,6 +1229,25 @@
             [fs nid] (k/assign-ids [kc/any-alias op] 1)]
         {:text (k/print-unit {:header {:next-id nid :source {:crop :jvm :class cn}} :forms (vec fs)})
          :refused @refused}))))
+
+(defn- inner-data
+  "The class's InnerClasses entry and EnclosingMethod (cattrs, the class file's attributes) as javaklass's declaration carries
+  them for reflection (A10's review, a MEDIUM: getSimpleName, isAnonymousClass, getDeclaringClass, getModifiers): :member
+  [OUTER SIMPLE] a member class's (Class.getDeclaringClass), :lines the reflected attributes' lines jrt's classdata reads, K
+  (the inner flags, m l or a, the outer or enclosing class, the simple name) and Q (the enclosing method), as
+  arbace.classes.annot's attribute-lines writes them for the Java crop's classes. The control jvm-inner: none."
+  [cattrs cn]
+  (let [attr (fn [nm] (some #(when (and (seq? %) (= nm (first %))) (rest %)) cattrs))
+        bin (fn [x] (str/replace (str x) "/" "."))
+        [_ o n f] (some (fn [[i :as e]] (when (= (cname (str i)) cn) e)) (attr 'InnerClasses))
+        [ec [_ emn emd]] (attr 'EnclosingMethod)
+        nesting (cond (nil? f) nil o :member n :local :else :anon)]
+    (when nesting
+      {:member (when (= nesting :member) [(cname (str o)) (str n)])
+       :lines (str/join "\n" (concat [(str "K " f " " (case nesting :member "m" :local "l" :anon "a") " "
+                                           (bin (or (if (= nesting :member) o ec) "-")) " " (if (= nesting :anon) "-" (str n)))]
+                                      (when (and emn (not= nesting :member) (not= "<clinit>" (str emn)))
+                                        [(str "Q " emn " " (bin emd))])))})))
 
 (defn class-unit
   "Class file bytes b lowered (arbace.kernel.jvm's unit, printed and read back) and lowered again: lower-unit's."
@@ -1265,7 +1287,8 @@
    "depth" {:fixture "md.ae" :entry ["Md" "depth" [] []]}
    "forname" {:fixture "fn.ae" :entry ["Fn" "run" [] []]}
    "lambda-cast" {:fixture "lam.ae" :entry ["Lr" "run" [] []]}
-   "method-handles" {:fixture "mh.ae" :entry ["Mr" "run" [] []]}})
+   "method-handles" {:fixture "mh.ae" :entry ["Mr" "run" [] []]}
+   "inner-classes" {:fixture "inner.ae" :entry ["In" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -1609,7 +1632,9 @@
    ;; no cast of a lambda's SAM argument to the instantiated type
    "jvm-lambda-cast" ["lambda-cast" "body,body,bodyI,bodyI"]
    ;; invokeExact with no check of the handle's type
-   "jvm-mh-exact" ["method-handles" "42,42,"]})
+   "jvm-mh-exact" ["method-handles" "42,42,"]
+   ;; no InnerClasses or EnclosingMethod carried
+   "jvm-inner" ["inner-classes" "M false false false null null 0"]})
 
 (defn judge
   "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and
