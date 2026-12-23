@@ -1758,3 +1758,24 @@ Decisions CRS23-A7-C1 to C5 are built as recommended, not ruled.
 - **No binary form of a unit was made:** the text stays the only one (CR12-P123, built as recommended, not ruled). Images sealed before are sealed again at their next use.
 - **Read by the main session:** no finding. **Left, with numbers:** the managed programs' loader keeps a copy of the old reader, 300 to 380 ms of a 600 ms run.
 - **Owed at the final head:** the rest of the disassembler's own check (1 of its 36 programs run).
+
+## 2026-12-23 07:31 UTC: Wasm's garbage-collected modules compiled, and an owned allocation as a Rust reference (wasm-gc-1223 steps 2 and 3, refs-rust-2-1223)
+
+- **Wasm's managed side compiled to Go:** a module's functions become Go functions over the same store as the evaluator's; an operation with no code of its own runs the evaluator's step, and the SPEC names which (doc/core/SPEC.md §32.50, §32.51). 1,205 rows equal to the evaluator's. Of the 2,514 valid modules of Wasm's core tests 2,226 compile and build as one program; 288 are refused by name, 276 for a 128-bit vector constant, 12 for a handler or a throw (wasm-managed-exc-1223, in work).
+- **Its reader found two HIGHs that no row had:** an `if` without `else` and without results did not compile, and stopped the whole build; the targets of a `br_table` inside nested blocks were one label too far out, a wrong value in silence. Both cured with programs of their own, and four mutants that the author's rows had let through are controls now.
+- **Measured:** on a program that makes a million objects the compiled side was slower than the evaluator (2.81 s against 2.60); its cure is in work.
+- **C to Rust, rule A of the references:** a pointer that is the only path to a fresh allocation is lent as a slice or a reference. The slice's length is bound where the block is made, from the bytes asked for; one object is lent whole only where its size is known to suffice before the run. Three readings: four HIGHs in the first, one in the last (a byte count that a conversion narrows), all cured; ten mutants caught.
+- **rustc 1.99.1 and gcc 15.2 agree** on the fixture, debug and -O. One of its values had two right answers, since a compiler may drop an allocation nobody sees: gcc's own -O2 gave the other one. The program prints what both must print now.
+- **Owed at the final head:** the managed Wasm sample with its new programs, core-wasm's steps, `c2r-refs` whole with rustc.
+
+## 2026-12-23 07:36 UTC: arm64's real objects on the core: 97.8% of Alpine's libc lowered (crs23-rows-arm64-2-1223)
+
+- **Alpine's aarch64 libc.a:** all its members link, 2,126 functions, 2,079 lower (97.8%; 1,838 of 2,111 before). 26 are refused in the function itself, mostly vector instructions without a row; 21 in a callee.
+- **Run by hand against the arm64 processor:** a program over sixteen of libc's functions, `strtod`, `qsort` with a callback and `snprintf` of long doubles among them, byte for byte the same.
+- **A register that may hold no value** is followed over calls, as the flags were: what a function may return undefined is undefined in its caller, and a read of it is refused by name. libgcc reads a status register and throws the answer away: that read costs nothing now.
+- **A call through a register** compares with the functions whose address the program takes, found in its data and in its code; the check for undefined registers uses the same set, so an address missed traps by name and never gives a wrong value.
+- **Switches** as gcc and clang write them for arm64 (a table of bytes, halves or words, times four) find their cases. The rounding mode's register reads as zero while every write of it is refused.
+- **Judged:** arm64's lowered programs 47 of 47, amd64's 19 of 19 on the merged head, RISC-V's that call through a register 34 of 34; the new rows 0 differ from the processor.
+- **Left:** `printf` straight to standard output is refused, since no calling convention is taken for granted; the programs over libc.a are no committed fixture until its package has a pin.
+
+Decisions CRS23-A8-B21 to B23 are built as recommended, not ruled.
