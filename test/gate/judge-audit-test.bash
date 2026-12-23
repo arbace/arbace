@@ -80,6 +80,20 @@ schemes() {
   run_scheme
 }
 must fail "scheme: no program dumped" "none judged" schemes
+# ---- scheme: one program dumped, the other's expansion failed (STATUS), si's record giving the other VERDICT: the count of programs
+# without a dump was printed and nothing held (judges-named-3-1223)
+schemes2() { # VERDICT STATUS
+  root=$t/si2 work=$t/work2; rm -rf "$root" "$work"; mkdir -p "$root/.tmp/si" "$work"; : > "$root/.tmp/si/psyntax.pp.ss"
+  printf '#!/bin/bash\nfor a; do o=$f; f=$a; done\n[ "$f" = x.sps ] || exit %s\necho dump > "$o"\n' "$2" > "$root/.tmp/si/si-light"; chmod +x "$root/.tmp/si/si-light"
+  printf '[\n{:id "x", :verdict :pass, :items []}\n{:id "y", :verdict :%s, :items []}\n]\n' "$1" > "$t/rec.edn"
+  eval "$(body "$L/scheme" scheme_nodump_held)"; eval "$(body "$L/scheme" run_scheme)"
+  scheme_list() { printf 'x\t%s\tx.sps\tl\t-\ny\t%s\ty.sps\tl\t-\n' "$t" "$t" > "$2/list.tsv"; echo "$t/rec.edn" > "$2/record"; }
+  arbace_tool() { :; }
+  run_scheme
+}
+must pass "scheme: a program si's record rejects too, without a dump" "" schemes2 error 1
+must fail "scheme: a program si runs, without a dump" "si's record gives it pass" schemes2 pass 1
+must fail "scheme: an expansion that took the time limit" "did not end by itself" schemes2 error 124
 
 # ---- go-idiom: gofmt and vet that failed counted 0 findings
 idiom() { # GOFMT VET: stubs of the two (shell text); 1 when either count is 0 though its tool failed
