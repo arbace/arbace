@@ -2310,7 +2310,7 @@ the long double conversions and comparisons that 737's routines leave.
   its 98 programs. A parameter whose address its function takes is in the C frame, and its function had no native entry. The
   caller stores it by its type, as ci's storeArg does; a NaN to a float parameter is the slow path's (crt's F64ToF32 keeps its
   payload).
-- **Not built: `__builtin_va_arg_pack`** (after-tag 109). The census ranks it last: one program of the corpora (ci-run's
+- **Not built: `__builtin_va_arg_pack`** (after-tag 109). (Since cr12-exe2-1222 an executable has it, §29.4; the image loaded under Go still steps it.) The census ranks it last: one program of the corpora (ci-run's
   va-arg-pack) and two fixtures. A native entry would save one of the two steps of a forwarder's call, since the call that
   passes the pack on stays a step (its arguments are known only at run time). What it would take: `Frame.VArgs` made again for
   a natively called frame's steps. Its values are still in the caller's slots while the callee runs, so the image could carry,
@@ -3547,6 +3547,8 @@ how often each class occurs is not established.
 
 ### 27.9 What is next
 
+(Since: the register allocator is §30; the entry the kernel can call, `_Float128`'s routines, arm64 and the corpus census are §29.)
+
 A register allocator over the same templates (P61 (b)); an entry for a function's address the
 kernel can call (P62 (b)), which signal handlers and threads need; `_Float128`'s routines; arm64's instructions for the start
 and the natives; then a static corpus census to order them.
@@ -3735,7 +3737,8 @@ templates of §12 to §26 in an executable's form and its own `_start`, natives 
 - **a division by 0**: A64 gives 0; the runtime sends itself SIGFPE, as x86-64's instruction would raise;
 - **a handler's `ucontext`** is arm64's and the C would read x86-64's: the handler gets an address whose reading faults;
 - **the smallest signal stack**: the unit's `MINSIGSTKSZ` is 2048, arm64's kernel wants 5120 and refuses less with ENOMEM;
-- **a NaN's bits** are the machine's: an invalid operation gives a positive NaN where x86-64 gives a negative one, and of two NaNs a signaling one wins.
+- **a NaN's bits** are the machine's: an invalid operation gives a positive NaN where x86-64 gives a negative one, and of two NaNs a signaling one wins. A float that is moved and not computed (loaded, stored,
+  an argument in memory) keeps its 32 bits, a signaling NaN's too, as `ldr s` and `str s` do (`f32-move!`; until 2026-12-23 `fcvt` made it quiet, SPEC.md §48.5).
 
 It asks for pages of 4 KiB. The finished file's checks are the same, with arm64's relocations and its refused instruction (`hlt #1`).
 
@@ -3857,6 +3860,8 @@ brought (`native-wret`, `qf`), since fixed and those programs built and run agai
 timer's, and now judges the part that differs. The part an arm64 host runs, here with qemu-aarch64 for the host: 14 rows, 1 failed, `thr`'s `processes` (§29.5).
 
 ### 29.10 What is next
+
+(Since cr12-regs-1222: the register allocator is built, §30; `pthread_cancel` is still refused.)
 
 The register allocator (P61 (b)), and with it indirect calls by the function's own address;
 decimal's routines; `pthread_cancel`; a unit of arm64's own (P94 (b)).
