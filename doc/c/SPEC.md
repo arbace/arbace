@@ -2440,17 +2440,19 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   handler once (one route, `Mem.segv`). A fault where the signal is blocked (inside its own handler: segv-in-handler-run), its
   action `SIG_DFL` (after `SA_RESETHAND`'s one run: segv-resethand-run) or `SIG_IGN` ends the run with status 139. A store
   across two pages writes nothing before its fault.
-- **A system call's buffer** that runs into an unmapped byte is no SIGSEGV (syscall-efault-run): a call that moved a part
-  first answers the short count (`read`, `readv` and `pread` fill the writable prefix and answer its length, `write` and
-  `pwrite` send the readable prefix), and one that moved nothing answers `-EFAULT`, as does a call with a fixed output
-  (`uname`, `stat`, `getcwd`, ...). "In a system call" is each thread's own: one thread waiting in `read(2)` leaves another's
-  fault its SIGSEGV (syscall-fault-thread-run). A `readv` whose later iovec is not mapped answers the earlier ones' bytes.
-  A read fills the program's own bytes when one mapping holds the buffer, so its memory does not grow with the count asked
-  (read-big-count-run, its peak bounded by `getrusage`'s `ru_maxrss`); across adjacent mappings it reads through a buffer
-  of at most 64 KiB a turn, turn after turn while the descriptor's read cannot block. The limits: Linux's pipe moves all of
-  a chunk or none, its partial chunk `EFAULT`, where crt answers the short count; and a read across adjacent mappings from a
-  descriptor whose read may block (a pipe, a terminal, a socket, a device) answers at most 64 KiB, where a device or a
-  socket may give Linux more (a pipe never holds more).
+- **A system call's buffer** that runs into an unmapped byte is no SIGSEGV (syscall-efault-run): a call that moved a part first
+  answers the short count (`read`, `readv` and `pread` fill the writable prefix and answer its length, `write` and `pwrite` send
+  the readable prefix), and one that moved nothing answers `-EFAULT`, as does a call with a fixed output (`uname`, `stat`,
+  `getcwd`, ...). "In a system call" is each thread's own: one thread waiting in `read(2)` leaves another's fault its SIGSEGV
+  (syscall-fault-thread-run). A `readv` whose later iovec is not mapped answers the earlier ones' bytes (`/dev/zero`'s, and a
+  pipe's whose chunks the earlier iovecs hold whole). A read fills the program's own bytes when one mapping holds the buffer, so
+  its memory does not grow with the count asked (read-big-count-run, its peak bounded by `getrusage`'s `ru_maxrss`: crt's
+  `getrusage` reports the host process's usage, its own for `RUSAGE_SELF` and `RUSAGE_THREAD`, its children's for
+  `RUSAGE_CHILDREN`); across adjacent mappings it reads through a buffer of at most 64 KiB a turn, turn after turn while the
+  descriptor's read cannot block. The limits: Linux's pipe moves all of a chunk or none, its partial
+  chunk `EFAULT` (one chunk across two iovecs, the second not mapped, too: `-1`, `EFAULT` on Linux), where crt answers the short
+  count; and a read across adjacent mappings from a descriptor whose read may block (a pipe, a terminal, a socket, a device)
+  answers at most 64 KiB, where a device or a socket may give Linux more (a pipe never holds more).
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
