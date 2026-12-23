@@ -65,58 +65,83 @@
 
 (def ^:private fills
   "Initializer lists: name -> [TYPE ATTRIBUTES VALUES NODE], the list's operation's data and values, and the node they fill (values
-  by their place in the order left out) or the words of the refusal. :k is a value with an effect."
+  by their place in the order left out) or the words of the refusal. a map is a value with an effect."
   (let [int {:k :int} mem (fn [n t] {:name n :t t})
-        rec (fn [k & ms] {:k k :rec (list 'd/rec {:complete true :members (vec ms)})}) ; its key the record itself (filled's :recs)
+        size (fn size [t] (case (:k t) :int 4 :array (* (:n t) (size (:of t))) (:size (second (:rec t)))))
+        ;; (its key the record itself: filled's :recs; every member an int's or made of them, so none is padded)
+        rec (fn [k & ms]
+              (let [ns (map #(size (:t %)) ms) offs (if (= k :union) (repeat 0) (reductions + 0 ns))]
+                {:k k :rec (list 'd/rec {:complete true :size (apply (if (= k :union) max +) ns) :members (mapv #(assoc %1 :off %2) ms offs)})}))
         pair (rec :struct (mem "b" int) (mem "c" int))
         outer (rec :struct (mem "h" int) (mem nil pair) (mem "t" int)) marked (rec :struct (mem "h" int) (assoc (mem "__anon_1" pair) :anon true) (mem "t" int))
         either (rec :union (mem nil pair) (mem "l" int))
         arr (fn [t n] {:k :array :of t :n n}) at (fn [& p] (cons 'at p))
-        sub {:init-list true :els [1 2]} fx {:init-list true :els [:k 2]}]
+        sub {:init-list true :els [1 2]} k {:effect true} whole {:whole true} fx {:init-list true :els [k 2]}]
     {"an index the checker folds" [(arr int 4) {:c.data {1 (at '(<< 1 1))} :c.sub {[1 1] {:v 2}}} [5] {2 5}]
      "a range's bounds folded" [(arr int 4) {:c.data {1 (at '[ONE (+ 1 1)])} :c.sub {[1 1 0] {:v 1} [1 1 1] {:v 2}}} [5] {1 5 2 5}]
      "an index of no constant" [(arr int 4) {:c.data {1 (at 'n)}} [5] "a designator of no constant"]
      "an index literal of a type" [(arr int 4) {:c.data {1 (at '(lit ulong 2))}} [5] {2 5}]
      "a range given a list" [(arr pair 3) {:c.data {1 (at [0 1])}} [sub] {0 {0 1 1 2} 1 {0 1 1 2}}]
      "a range given a list with an effect" [(arr pair 3) {:c.data {1 (at [0 1])}} [fx] "a range designator's value with effects"]
-     "a range given an effect" [(arr int 3) {:c.data {1 (at [0 1])}} [:k] "a range designator's value with effects"]
+     "a range given an effect" [(arr int 3) {:c.data {1 (at [0 1])}} [k] "a range designator's value with effects"]
      "a member without a name in parts" [outer {:c.data {1 :b 3 :h 5 :c 7 :t}} [1 2 3 9] {0 2 1 {0 1 1 3} 2 9}]
      "elements after a member of one without a name" [outer {:c.data {1 :c}} [4 5] {1 {1 4} 2 5}]
      "the same of a member a raiser named" [marked {:c.data {1 :c}} [4 5] {1 {1 4} 2 5}]
      "a union's member without a name in parts" [either {:c.data {1 :b 3 :c}} [1 2] {0 {0 1 1 2}}]
      "a union's other member drops them" [either {:c.data {1 :b 3 :l}} [1 2] {1 2}]
-     "an effect dropped with them" [either {:c.data {1 :l 3 :b}} [:k 2] "an initializer with effects overwritten"]}))
+     ;; the review's of a1ec3bad71 (its programs a01, a02, r05, a07, r01, d01, d06, k03, b04, r20): gcc's answers
+     "on inside an element designated in two steps" [(arr (arr int 3) 2) {:c.data {1 (at 0 1)}} [5 6 7 8] {0 {1 5 2 6} 1 {0 7 1 8}}]
+     "on inside a member designated in two steps" [(arr pair 3) {:c.data {1 (at 1 :b)}} [1 2 3] {1 {0 1 1 2} 2 {0 3}}]
+     "on inside the last of a range" [(arr pair 3) {:c.data {1 (at [0 1] :b)}} [1 2 3] {0 {0 1} 1 {0 1 1 2} 2 {0 3}}]
+     "an array of a member without a name, on inside it" [(rec :struct (mem nil (rec :struct (mem "a" (arr int 3)) (mem "z" int))) (mem "t" int))
+                                                          {:c.data {1 :z 3 :t 5 (at :a 0)}} [1 2 5 6 7] {0 {0 {0 5 1 6 2 7} 1 1} 1 2}]
+     "back over a struct, its braces left out" [(rec :struct (mem "h" int) (mem "q" pair) (mem "t" int)) {:c.data {1 :q 3 :h}} [sub 9 7] {0 9 1 {0 7 1 2}}]
+     "back over a struct in braces" [(rec :struct (mem "q" pair) (mem "t" int)) {:c.data {1 :q 3 :q}} [sub {:init-list true :els [3]}] {0 {0 3}}]
+     "braces left out, a member after" [(rec :struct (mem "a" (arr int 2)) (mem "t" int)) {} [1 2 3] {0 {0 1 1 2} 1 3}]
+     "a designator ends what the braces left out" [(rec :struct (mem "a" (arr int 2)) (mem "t" int)) {:c.data {2 :t}} [1 3] {0 {0 1} 1 3}]
+     "on after an element designated" [(arr int 4) {:c.data {1 (at 2) 4 (at 0)}} [5 6 7] {0 7 2 5 3 6}]
+     "a value written over" [(arr int 2) {:c.data {3 (at 0)}} [1 2 k] {0 {:effect true} 1 2}]
+     "a scalar's empty braces" [int {} [] nil]
+     "a value gone into" [(rec :struct (mem "q" pair) (mem "t" int)) {:c.data {1 :q 3 (at :q :b)}} [whole 5] {0 {0 5}}]
+     "a range's unions, another member then" [(arr either 3) {:c.data {1 (at [0 2] :b) 3 (at [0 2] :l)}} [1 2] {0 {1 2} 1 {1 2} 2 {1 2}}]
+     "a value whole, a member after" [(rec :struct (mem "q" pair) (mem "t" int)) {} [whole 5] {0 {:whole true} 1 5}]
+     "braces over a member written in part" [(rec :struct (mem "q" pair) (mem "t" int)) {:c.data {1 (at :q :b) 3 :q}} [1 {:init-list true :els [{:desig ["c"]} 3]}] {0 {1 3}}]
+     "a union's member of two, then the other" [(arr either 2) {:c.data {1 (at 0 :b) 3 (at 0 :l)}} [1 2] {0 {1 2}}]
+     "an effect dropped with them, as gcc's" [either {:c.data {1 :l 3 :b}} [k 2] {0 {0 2}}]}))
 
 (defn- filled [[t a vs]]
-  (let [n (atom 0) node (fn node [x] (if (:tree x) (into (sorted-map) (for [[i y] (:tree x)] [i (node y)])) (:v x)))]
-    (binding [facts/*ctx* {:recs (into {} (for [x (tree-seq coll? seq t) :when (and (seq? x) (= 'd/rec (first x)))] [(second x) (second x)])) :init {:whole? (constantly false) :effects? #{:k} :lanes (constantly nil) :order! #(swap! n inc)}}]
+  (let [node (fn node [x] (if (:tree x) (into (sorted-map) (for [[i y] (:tree x)] [i (node y)])) (:v x)))]
+    (binding [facts/*ctx* {:recs (into {} (for [x (tree-seq coll? seq t) :when (and (seq? x) (= 'd/rec (first x)))] [(second x) (second x)])) :init {:whole? (fn [_ x] (:whole x)) :effects? :effect :const? number? :lanes (constantly nil)}}]
       (try (node (facts/init-node {:init-list true :els (facts/init-els (assoc a :c.n (+ 1 (count (:c.data a)) (count vs))) vs 1)} t))
            (catch arbace.lang.ExceptionInfo e (.getMessage e))))))
 
 (defn- text-mutants!
   "Each mutant of the text loaded in the namespace's place: an answer of a fixture must change. The first that does ends it. One
-  named \"fill: ..\" is of the initializer lists' part, judged by the fills alone."
+  named \"fill: ..\" is of the initializer lists' part, \"walk: ..\" of the C crop's walk they are filled by (arbace.c.check's init-walk), both
+  judged by the fills alone."
   [root only]
   (let [src (slurp (str root "/arbace/kernel/cfacts.ae"))
         ;; the analysis alone is loaded again, in its namespace: from its first definition on
         at (.indexOf ^String src "(def ptr-shapes") head "(in-ns 'arbace.kernel.cfacts)\n"
         body (subs src at)
         fill-src (subs src (.indexOf ^String src "(defn anonymous?") at)
-        fill? (fn [nm] (.startsWith ^String nm "fill: "))
+        walk-src (let [^String c (slurp (str root "/arbace/c/check.ae"))] (subs c (.indexOf c "(def ^:dynamic *iw* nil)") (.indexOf c "(defn- init-count")))
+        fill? (fn [^String nm] (or (.startsWith nm "fill: ") (.startsWith nm "walk: ")))
         units (delay (concat (for [f (review-files root)] [(raised root (str review "/" f) 1) (whole-of f)])
                       [[(raised root twice 2) {:whole? true}] [(raised root rungs 1) {:whole? true}] [(raised root fixture 1) {:whole? true}]]))
         now (fn [[u opts]] (try (answers u opts) (catch Throwable e {:throws (str e)})))
-        load! (fn [text] (binding [*ns* *ns*] (load-string (str head text))))
+        load! (fn [text & [head2]] (binding [*ns* *ns*] (load-string (str (or head2 head) text))))
         base (delay (mapv (fn [x] [x (now x)]) @units))
         _ (when-not (and only (fill? only)) @base) ; the answers before the first mutant
         ms (filter #(or (nil? only) (.contains ^String (first %) ^String only)) (read-string (slurp (str root "/" mutants))))
         times-in (fn [s a] (dec (count (.split ^String s (java.util.regex.Pattern/quote a) -1))))
-        judged (vec (for [[nm & pairs] ms :let [pairs (partition 2 pairs) text (if (fill? nm) fill-src body)
+        judged (vec (for [[nm & pairs] ms :let [pairs (partition 2 pairs) walk? (.startsWith ^String nm "walk: ") text (cond walk? walk-src (fill? nm) fill-src :else body)
+                                            head (if walk? "(in-ns 'arbace.c.check)\n" head)
                                             n (or (first (remove #(= 1 %) (map #(times-in text (first %)) pairs))) 1)
                                             t (System/nanoTime)
                                             why (cond (not= 1 n) (str "its text stands " n " times")
-                                                      (fill? nm) (do (load! (reduce (fn [t [a b]] (str/replace t a b)) text pairs))
-                                                                     (let [same? (every? (fn [[_ r]] (= (peek r) (filled r))) fills)] (load! text) (when same? "not caught")))
+                                                      (fill? nm) (do (load! (reduce (fn [t [a b]] (str/replace t a b)) text pairs) head)
+                                                                     (let [same? (every? (fn [[_ r]] (= (peek r) (filled r))) fills)] (load! text head) (when same? "not caught")))
                                                       (nil? (do (load! (reduce (fn [t [a b]] (str/replace t a b)) body pairs)) (some (fn [[x was]] (when (not= was (now x)) true)) @base))) "not caught")]]
                       (do (println (str "   " (if why "FAIL " "ok   ") "mutant: " nm (when why (str ": " why)) " (" (quot (- (System/nanoTime) t) 1000000) " ms)"))
                           (flush)

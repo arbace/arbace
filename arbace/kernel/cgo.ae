@@ -49,7 +49,7 @@
                                                     own-ops-of *ctx* machine! rec-of recs-of defns-of defn-info vm-type? ctype
                                                     dyn-type? csize calign obj-align scalar? rec-key subs-of wide-nbit-field?
                                                     bit-unit wrap-bits f32 fold-int fold-float imaginary-value lit-value
-                                                    init-els vec-arr init-node str-units node-leaves init-leaves effects?
+                                                    init-els vec-arr init-node init-dropped str-units node-leaves init-leaves effects?
                                                     merge-flags ordered all-ordered bound-args evaluated-walk label-of
                                                     case-label? own-cases case-clauses ends-in-break? cdtor-tops
                                                     checker-entries file-obj-refs static-refs]]
@@ -2616,8 +2616,16 @@
   "What cfacts asks of the raiser's values as it fills a tree (*ctx*'s :init)."
   {:whole? (fn [t x] (and (:g x) (or (= (:g x) (place-g t)) (and (= :vector (:k (chk/unq t))) (vec-of x)))))
    :effects? (fn [x] (effects? x))
-   :lanes (fn [t] (:n (vec-info t)))
-   :order! (fn [] (:init-ord (swap! *f* update :init-ord (fnil inc 0))))})
+   :const? (fn [x] (not (or (:call? x) (:mem? x) (seq (:s x)) (seq (:reads x)))))
+   :lanes (fn [t] (:n (vec-info t)))})
+
+(defn- unread-stmts
+  "What Go must see read for initializer v filled as node: `_ = x` a local of the function's that a value no leaf holds reads (Go
+  refuses a variable declared and not used; the value, written over in C, is not evaluated)."
+  [v node]
+  (when-let [ds (seq (init-dropped v node))]
+    (let [own (set (for [p (vals (:vars @*f*)) :when (not (:gvar p))] (:name p)))]
+      (for [x (sort-by str (distinct (filter own (mapcat :reads ds))))] (list 'set! '_ x)))))
 
 
 (defn- leaf-value "Leaf {:v :t}'s value as its type's Go value." [{:keys [v t m]}]
@@ -2639,7 +2647,7 @@
         placed (fn placed [x] (cond (:tree x) (mapcat placed (vals (into (sorted-map) (:tree x)))) (:v x) [(:ord x)] :else nil))
         [bs vs] (if (or (< (count vs) 2) (every? go-const? vs) (apply < (placed node))) [[] vs] (bound-in-order vs))
         [s es] (seqv vs)
-        s (into (vec bs) s)
+        s (into (into (vec (unread-stmts v node)) bs) s)
         es (into {} (map (fn [l e v] [(:ord l) [e v]]) leaves es vs))
         zero (fn [g] (cond (wide-in? g) (zero-of g) (or (int-g? g) (:native (cx-of g))) 0 (float-g? g) 0.0 :else (list 'lit g)))
         build (fn build [x t inner?]
@@ -2715,7 +2723,7 @@
   bytes zero (C's initialization of the whole object, the builder's zero node), then a store a leaf, in the list's order (a
   struct's members at their offsets, a bit-field by ci's BitStore, a string its bytes from its static)."
   [p init]
-  (let [a (:addr p) t (:ct p)
+  (let [a (:addr p) t (:ct p) node (init-node init t)
         store (fn [{:keys [v str t m off]}]
                 (let [ad (addr+ a off)]
                   (if str
@@ -2727,7 +2735,7 @@
                           (keep-indexed (fn [i c] (when-not (zero? (long c)) (mem-write g nil (:e (addr+ ad (* i es))) (wrap-int c g)))) us))))
                     (let [x (leaf-value {:v v :t t :m m}) [s [e]] (seqv [x])]
                       (conj (vec s) (mem-write (:g x) m (:e ad) e))))))]
-    (into [(list '.Fill 'M (addr-u (:e a)) 0 (csize t))] (mapcat store (node-leaves (init-node init t) t)))))
+    (into (conj (vec (unread-stmts init node)) (list '.Fill 'M (addr-u (:e a)) 0 (csize t))) (mapcat store (node-leaves node t)))))
 
 (defn- solid
   "A compound literal's place (C23 6.5.2.5; queue 863, CR4b-Q25 (a)) as an object in crt's memory: room of its own in the
@@ -2907,7 +2915,7 @@
         why (when static?
               (cond (not= :ok (get (:fates @*f*) pv)) "an address-taken local"
                     (frame-only? ct) "a block-scope static of no Go value"
-                    (and init (not (go-init? init ct))) "a block-scope static of no constant initializer"))]
+                    (and init (not (binding [facts/*static-object* true] (go-init? init ct)))) "a block-scope static of no constant initializer"))]
     (cond
       (or why extern?)
       (let [p (if extern? (block-extern op) (crt-static-place op why))]
@@ -3020,7 +3028,8 @@
         agg? (#{:array :struct :union} k)
         static? (:static (:m (:c.res a)))]
     (if static?
-      (do (when vla? (machine! "a static VLA"))
+      (binding [facts/*static-object* true]
+          (when vla? (machine! "a static VLA"))
           (when (and init (not (const-init? init ct))) (machine! "a block-scope static of no constant initializer"))
           (let [sym (own-name "static" (conj (or (:sbase @*f*) [(:fname @*f*)]) nm))
                 [_ ie] (when (and init (not (zero-init? init ct))) (init-expr init ct true))
@@ -4281,7 +4290,7 @@
                       v (or (first withi) (first vs))
                       t (get-in (attrs v) [:c.sub [1] :t])
                       r (try
-                          (binding [*f* (atom {:n 0 :vars {} :read #{} :calls #{} :names #{} :pending-decl {} :last-vals (HashMap.)})]
+                          (binding [facts/*static-object* true *f* (atom {:n 0 :vars {} :read #{} :calls #{} :names #{} :pending-decl {} :last-vals (HashMap.)})]
                             (let [g (gtype-of t)
                                   idx (get (:statics *ctx*) nm)
                                   _ (when (or (nil? idx) (contains? (:tls *ctx*) idx)) (machine! "thread-local"))
