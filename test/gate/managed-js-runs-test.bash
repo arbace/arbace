@@ -14,6 +14,8 @@ no() { n=$((n + 1)); fail=1; echo "FAIL $1"; }
 R=$t/root; mkdir -p "$R/bin/lib/core" "$R/bin/lib/repr-js" "$R/goroot/bin" "$R/.tmp/core-js/mod"
 cp "${MANAGED_JS:-$here/bin/lib/core/managed-js}" "$R/bin/lib/core/managed-js"; chmod +x "$R/bin/lib/core/managed-js"
 : > "$R/bin/lib/tmpdir.bash"; : > "$R/bin/lib/host.bash"
+# managed-js sources bin/lib/core/named.bash (judges-named-1223), whose root guard asks for a checkout: its VERSION
+cp "$here/bin/lib/root-guard.bash" "$R/bin/lib/"; cp "$here/bin/lib/core/named.bash" "$R/bin/lib/core/"; : > "$R/VERSION"
 cat > "$R/bin/lib/tools.bash" <<'X'
 arbace_tool() { # -m NS emit ROOT SRC LIST: SRC holds the units' texts; main: nothing
   case $3 in emit) mkdir -p "$5"; cut -f1 "$6" | xargs cat > "$5/text"; sed 's#.*#arbace/jsmc/m1\t1#' "$6" ;; esac

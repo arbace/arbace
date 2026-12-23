@@ -1,0 +1,55 @@
+#!/bin/bash
+# c-options-1223, D5 (the oracle tier's, run where the pinned gcc is; never at check time): gcc's predefined-macro difference of each option spelling, as test/c/gcc-macros.edn.
+#   bin/lib/repr-c/gcc-macros GCC LANG < test/c/gcc-macros-options.txt > test/c/gcc-macros.edn (test/cpp/gxx-macros.edn for c++)
+# GCC the pinned gcc 15.2.0 (or g++ for LANG c++); LANG c or c++. Each line of the input is one spelling (or several words,
+# kept as one key: verification rows); for each, `GCC -std=gnu23 -x c -dM -E` of an empty file is run with and without it
+# (-std=gnu++23 -x c++ for c++), and the lines that differ are written: :define, the macros it adds or changes (NAME ->
+# VALUE), :undef, those it removes. :checked holds every spelling run; :error, a spelling gcc refused (its first line).
+# Only sort, comm, sed and awk; no python.
+set -uo pipefail
+gcc=${1:?GCC} lang=${2:?LANG}
+case $lang in
+  c) std=-std=gnu23 x=c ;;
+  c++) std=-std=gnu++23 x=c++ ;;
+  *) echo "dm.sh: LANG is c or c++" >&2; exit 2 ;;
+esac
+w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+: > "$w/empty.$x"
+dm() { # WORDS... -> sorted "#define" lines, or fails
+  # shellcheck disable=SC2068
+  LC_ALL=C "$gcc" "$std" $@ -x "$x" -dM -E "$w/empty.$x" 2> "$w/err" | LC_ALL=C sort
+}
+dm > "$w/base" || { echo "dm.sh: the baseline failed: $(head -1 "$w/err")" >&2; exit 1; }
+esc() { sed 's/\\/\\\\/g; s/"/\\"/g'; }
+ver=$("$gcc" -dumpfullversion)
+echo ";; gcc $ver's predefined macros by option ($lang; c-options-1223, D5): each spelling's \`$gcc $std -x $x -dM -E\` of an empty"
+echo ";; file less the same without it, made by bin/lib/repr-c/gcc-macros on $(date -u +%Y-%m-%d). :define NAME -> VALUE (added"
+echo ";; or changed), :undef the names removed; :checked every spelling run; :error gcc's first line where it refused one."
+echo "{:gcc \"$ver\" :lang :$lang :baseline \"$std -x $x -dM -E\""
+checked=() errors=() macros=()
+while IFS= read -r spelling || [ -n "$spelling" ]; do
+  [ -z "$spelling" ] && continue
+  case $spelling in '#'*) continue ;; esac
+  key=$(printf '%s' "$spelling" | esc)
+  checked+=("\"$key\"")
+  # shellcheck disable=SC2086
+  if ! dm $spelling > "$w/opt"; then
+    errors+=("\"$key\" \"$(head -1 "$w/err" | esc)\"")
+    continue
+  fi
+  LC_ALL=C comm -13 "$w/base" "$w/opt" > "$w/added"
+  LC_ALL=C comm -23 "$w/base" "$w/opt" > "$w/removed"
+  [ -s "$w/added" ] || [ -s "$w/removed" ] || continue
+  # a name both removed and added was changed: a :define alone
+  awk '{print $2}' "$w/added" | LC_ALL=C sort -u > "$w/added-names"
+  awk '{print $2}' "$w/removed" | LC_ALL=C sort -u | LC_ALL=C comm -23 - "$w/added-names" > "$w/undef"
+  def=$(esc < "$w/added" | awk '{n=$2; v=$0; sub(/^#define [^ ]+ ?/, "", v); printf "\"%s\" \"%s\" ", n, v}')
+  und=$(awk '{printf "\"%s\" ", $1}' "$w/undef")
+  macros+=("  \"$key\" {:define {${def% }} :undef #{${und% }}}")
+done
+echo " :checked #{$(printf '%s ' "${checked[@]}" | sed 's/ $//')}"
+echo " :error {$(printf '%s ' "${errors[@]+"${errors[@]}"}" | sed 's/ $//')}"
+echo " :macros"
+echo " {"
+printf '%s\n' "${macros[@]+"${macros[@]}"}"
+echo " }}"
