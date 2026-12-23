@@ -29497,8 +29497,9 @@ What the lowering takes from the unit is its operations alone: the locals are th
 
 A method whose lowering meets what it has none for is refused by name: its region throws `UnsupportedOperationException` ("core.jvm-eval
 refused FAMILY: WHY"), and the count line (`core.jvm-eval counts (lowered/refused): FAMILY L/R, ...`) counts it under its family. The
-families refused: `condy BOOTSTRAP` (a dynamic constant of none of ConstantBootstraps' nullConstant, primitiveClass, enumConstant and
-getStaticFinal: `invoke`, a class file's own), `ldc-method-type`, `ldc-handle`, `jvm.call-site BOOTSTRAP` (a bootstrap of the world's
+families refused: `condy BOOTSTRAP` (a dynamic constant of a bootstrap of the world's none of ConstantBootstraps' nullConstant,
+primitiveClass, enumConstant, getStaticFinal and invoke; `invoke` and one of the program's own are resolved at run time since A10b,
+§49.8), `ldc-method-type`, `ldc-handle`, `jvm.call-site BOOTSTRAP` (a bootstrap of the world's
 none of B6's; one of the program's own is linked at run time since A10b, §49.8),
 `kept` (a method §43 kept as repr/jvm's forms), `native`, `uninit` (an object of the world used before its `<init>`), `indy` (a call
 site's shape B6 does not take: a lambda's implementation of another kind, a record's getter not a field's, another typeSwitch label).
@@ -29600,7 +29601,7 @@ box.ae's comment; `int-labels`: typeSwitch's int labels, sw.ae's comment; `pkg-p
 lam.ae's comment; `method-handles`: MethodHandle's invoke and invokeExact, mh.ae's comment; `inner-classes`: InnerClasses carried, inner.ae's
 comment; `review`: the review's own programs as rows, its survivors' and M7's and M8's, rev.ae's comment; `reflection`: the
 attributes reflection reads, refl.ae's comment; A10b's (§49.8): `own-bootstraps`, call sites of the program's own bootstraps, bs.ae's
-comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
+comment; `dynamic-constants`, dynamic constants of the program's own bootstraps and of ConstantBootstraps.invoke, cd.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
 confirmed by the JDK on the main host (java 26, `-Xverify:all`) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
@@ -29639,6 +29640,8 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-jar-calls` | one line of `--jar-calls`' output changed (case 37's) | jar-calls.edn (§49.6) | the case, 37 |
 | `jvm-indy-once` | a call site of the program's own bootstrap linked at every execution (§49.8) | own-bootstraps | `x!y!z!3,` |
 | `jvm-indy-target` | a call site's target read at its linkage only (§49.8) | own-bootstraps | `,firstfirst,` |
+| `jvm-condy-once` | a dynamic constant resolved at every load (§49.8) | dynamic-constants | `hello/java.lang.String2,` |
+| `jvm-condy-widen` | a dynamic constant's value not converted to its primitive type (§49.8) | dynamic-constants | `,java.lang.ClassCastException,` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -29802,6 +29805,15 @@ key is the constant pool entry's data (§43's ord tells duplicates apart).
   `findSetter`, 4 `findStaticSetter`, 5 and 9 `findVirtual`, 6 `findStatic`, 7 `findSpecial` (the class the special caller), 8
   `findConstructor`; a lookup's exception becomes the JVM's linkage error as mapLookupExceptionToError makes it (IllegalAccessError,
   NoSuchMethodError, NoSuchFieldError, else IncompatibleClassChangeError), a missing class NoClassDefFoundError.
+- **A dynamic constant** (JVMS 4.4.13, 5.4.3.6) of ConstantBootstraps.invoke or of the program's own bootstrap (A10's four other
+  ConstantBootstraps stay lowered as they were, §49.2; a bootstrap of the world's other than these refused by name, `condy
+  BOOTSTRAP`): its bootstrap's handle, its static arguments in order (a dynamic constant among them resolved through its own entry,
+  so once for both uses), the bootstrap invoked with the Lookup, the name and the constant's Class; ConstantBootstraps.invoke by its
+  meaning (jdk26u's ConstantBootstraps.java: the first static argument the handle, else ClassCastException; none,
+  WrongMethodTypeException; the handle asType'd to the constant's type as its return, then invokeWithArguments of the rest). The
+  value as the constant's type (BootstrapMethodInvoker's conversion): a reference checked by its class (ClassCastException), a
+  primitive's box unboxed and widened (an Integer for a long 7, for a double 7.0). An Error as it is, another throwable in
+  BootstrapMethodError "bootstrap method initialization exception"; a LinkageError kept for every later load.
 
 The host: stage 0's world has BootstrapMethodError without its constructors (a stand-in): the host's `Bytecode/error` makes its
 superclass LinkageError, as it makes IncompatibleClassChangeError for NoSuchFieldError, so the judges name the error as the host makes
@@ -29811,8 +29823,11 @@ it (`host-error`, in the programs' expected results and in b2j's fixtures'). jrt
 The program `own-bootstraps` (bs.ae: Bs, version 52, its rows; Br, version 49, catching each): a call site linked once, a second
 instruction of the same bootstrap linked apart; every kind of static argument; a MutableCallSite retargeted; a variable arity
 bootstrap; the Lookup's class the caller's, also for a bootstrap of another class of the program's; a bootstrap that throws,
-executed twice and called once. Its result is the JVMS's, java 26's on the main host asked (`.tmp/for-main/`, README there). b2j's
-indy-fail and indy-unknown pass; indy-own's call sites pass and its main is refused by its dynamic constant (`condy`, below).
+executed twice and called once. Its result is the JVMS's and java 26's (main's run, 2026-12-23, `-Xverify:all`: the line, character
+for character). The program `dynamic-constants` (cd.ae: Cd, version 55; Cr, version 49): one constant loaded twice and resolved once;
+a bootstrap's Integer as a long and a double constant; ConstantBootstraps.invoke of a method of the class's with the first constant
+as its argument (resolved once for both); a String for an Integer constant (BootstrapMethodError); the bootstrap's calls. b2j's
+indy-own, indy-fail, indy-unknown, condy-invoke and condy-unknown pass.
 
 Decisions (built as recommended, not ruled):
 
@@ -29823,3 +29838,7 @@ Decisions (built as recommended, not ruled):
   them; (c) runs the program's code before the program (its counts and its output before main's) and cannot keep a MutableCallSite.
   (a) holds the JVMS's meaning, the first resolution's value or error, and a call site's target read at each execution.
   Recommendation: (a).
+- **CRS23-A10b-B2: ConstantBootstraps.invoke.** (a) By its meaning in the run-time functions, as the JVM crop's runner takes it
+  (`BytecodeCode.condyCall`) (**built**); (b) the world's ConstantBootstraps.invoke through its handle, as any bootstrap. Stage 0's
+  world has no ConstantBootstraps (it predates JB4), so (b) gives NoClassDefFoundError there; on a newer host (b) and (a) agree.
+  Recommendation: (a), the same answer on every host.

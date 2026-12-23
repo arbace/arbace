@@ -308,7 +308,8 @@
   "A dynamic constant [:dynamic BSM NAME DESC] by ConstantBootstraps' meaning (jdk26u's java/lang/invoke/ConstantBootstraps.java),
   each the same value at every load as the JVM's resolved one: nullConstant null, primitiveClass the primitive's class (its
   box's TYPE), enumConstant the enum's constant (its static field), getStaticFinal the static final field of the owner (the
-  argument, else the type's class, a primitive's box's); another bootstrap refused by name."
+  argument, else the type's class, a primitive's box's); ConstantBootstraps.invoke and a bootstrap of the program's own
+  resolved at the first load (linked-const!, CRS23-A10b-B1, B2); another bootstrap of the world refused by name."
   [[_ i nm desc]]
   (let [[[_ _ [_ bowner bname]] bargs] (bsm i)
         b (str bowner "." bname)
@@ -332,7 +333,10 @@
               (seq bargs) (refuse fam "getStaticFinal of the owner " (pr-str h))
               (prim-box desc) (sget (prim-box desc))
               :else (sget (cls-of desc))))
-      (refuse fam "a dynamic constant of the bootstrap " b))))
+      ;; ConstantBootstraps.invoke and a bootstrap of the program's own: resolved at the first load (CRS23-A10b-B1, B2)
+      (if (or (= b "java/lang/invoke/ConstantBootstraps.invoke") ((:crop *m*) (cname bowner)))
+        (linked-const! [:dynamic i nm desc] desc fam)
+        (refuse fam "a dynamic constant of the bootstrap " b)))))
 
 (defn- const!
   "core.const of the unit (§43: :ty and :value or :bits, :string, :class, :null): its value; :dynamic, :method-type and :handle
@@ -818,7 +822,10 @@
   "A dynamic constant's value v as its type d (jdk26u's BootstrapMethodInvoker: the result converted as invokeWithArguments
   converts it): a reference's checked by its class (ClassCastException), a primitive's its box, unboxed and widened."
   [^ClassLoader ld ^String d v]
-  (if (contains? prim-box d)
+  (cond
+    ;; the control jvm-condy-widen: a primitive constant's value as the bootstrap returned it
+    (and (contains? prim-box d) (ctl? "jvm-condy-widen")) v
+    (contains? prim-box d)
     (let [w (cond (instance? Integer v) "I" (instance? Long v) "J" (instance? Float v) "F" (instance? Double v) "D"
                   (instance? Short v) "S" (instance? Byte v) "B" (instance? Character v) "C" (instance? Boolean v) "Z")
           ok (or (= w d) (contains? ({"B" #{"S" "I" "J" "F" "D"} "S" #{"I" "J" "F" "D"} "C" #{"I" "J" "F" "D"}
@@ -831,6 +838,7 @@
         "D" (Double/valueOf (.doubleValue (if (instance? Character v) (double (.charValue ^Character v)) ^Number v)))
         "I" (if (instance? Character v) (Integer/valueOf (int (.charValue ^Character v))) (Integer/valueOf (.intValue ^Number v)))
         v))
+    :else
     (let [c (rt-class ld d)]
       (when (and (some? v) (not (.isInstance c v)))
         (throw (ClassCastException. (str "Cannot cast " (.getName (class v)) " to " (.getName c)))))
@@ -860,11 +868,12 @@
   "A loadable constant c ([:mtype DESC], [:mh ...], [:dynamic ...]) of class caller resolved once (JVMS 5.4.3: every
   later load the same entity), bsms the bootstrap methods it reaches by number."
   [^Class caller bsms c]
-  (once caller (pr-str c)
-        (fn [] (case (first c)
-                 :mtype (rt-mtype (.getClassLoader caller) (second c))
-                 :mh (rt-handle caller c)
-                 :dynamic (rt-dynamic caller bsms c)))))
+  (let [f (fn [] (case (first c)
+                   :mtype (rt-mtype (.getClassLoader caller) (second c))
+                   :mh (rt-handle caller c)
+                   :dynamic (rt-dynamic caller bsms c)))]
+    ;; the control jvm-condy-once: a dynamic constant resolved at every load
+    (if (and (= :dynamic (first c)) (ctl? "jvm-condy-once")) (f) (once caller (pr-str c) f))))
 
 (defn jvm-const
   "The lowered ldc of a loadable constant: data the edn {:c CONSTANT :bsms {N [HANDLE ARGS]}} (read at the first resolution)."
@@ -1631,7 +1640,8 @@
    "inner-classes" {:fixture "inner.ae" :entry ["In" "run" [] []]}
    "review" {:fixture "rev.ae" :entry ["Rv" "run" [] []]}
    "reflection" {:fixture "refl.ae" :entry ["Rw" "run" [] []]}
-   "own-bootstraps" {:fixture "bs.ae" :entry ["Br" "run" [] []]}})
+   "own-bootstraps" {:fixture "bs.ae" :entry ["Br" "run" [] []]}
+   "dynamic-constants" {:fixture "cd.ae" :entry ["Cr" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -2005,7 +2015,10 @@
    "jvm-mutf8" ["review" "ClassCastException"]
    ;; CRS23-A10b: a call site of the program's own bootstrap linked at every execution; its target read at the linkage only
    "jvm-indy-once" ["own-bootstraps" "x!y!z!3,"]
-   "jvm-indy-target" ["own-bootstraps" ",firstfirst,"]})
+   "jvm-indy-target" ["own-bootstraps" ",firstfirst,"]
+   ;; a dynamic constant resolved at every load; its value not converted to the constant's primitive type
+   "jvm-condy-once" ["dynamic-constants" "hello/java.lang.String2,"]
+   "jvm-condy-widen" ["dynamic-constants" ",java.lang.ClassCastException,"]})
 
 (defn judge
   "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and
