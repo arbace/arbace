@@ -3813,8 +3813,10 @@
    (tc/with-solver (solver-def) (fn []
     (let [ours (into {} (for [[nm b] bodies :when b] [nm b]))
           ;; RF14: each closure's kind by its built body's self (`&C` Fn, `&mut C` FnMut, `C` FnOnce)
+          ;; (rust-diff-1223: a closure's own body alone: another's first local is a closure too, `let c = |x| ..`, which made
+          ;; c FnOnce where the map gave that body last)
           _ (reset! *closure-kinds*
-                    (into {} (for [[_ b] ours :let [t (some-> (nth (:locals b) 1 nil) :ty meta :tc erase-regions)] :when (vector? t)
+                    (into {} (for [[nm b] ours :when (re-find #"\{closure#[0-9]+\}$" (str nm)) :let [t (some-> (nth (:locals b) 1 nil) :ty meta :tc erase-regions)] :when (vector? t)
                                    :let [[k cl] (cond (and (= :ref (first t)) (vector? (nth t 3)) (= :closure (first (nth t 3)))) [(if (nth t 2) :fn-mut :fn) (nth t 3)]
                                                       (= :closure (first t)) [:fn-once t])]
                                    :when cl]
@@ -3935,6 +3937,18 @@
                                                        :let [[_ fd fargs] x
                                                              r (if (trait-method? fd) (try (resolve-instance fd (vec fargs)) (catch Throwable _ nil)) [fd (vec fargs)])
                                                              k (when (and r (nil? (nth r 2 nil))) (local-key (first r) (second r)))]
+                                                       :when k]
+                                                   k))
+                                               ;; (rust-diff-1223: a Fn trait's call on a closure or a reference to one, resolved to a shim
+                                               ;; or to core's impl for `&F`: either calls the closure's own body)
+                                               (when *fn-item-calls?*
+                                                 (for [[_ cd args] calls :when (get fn-trait-kind (when (trait-method? cd) (if (number? cd) (:parent (c/def-of cd)) (c/path-parent cd))))
+                                                       :let [[self tup] (filter type-arg? (erase-regions args))
+                                                             cty (loop [t self] (if (and (vector? t) (= :ref (first t))) (recur (nth t 3)) t))
+                                                             r (when (and tup (vector? cty) (= :closure (first cty)) (not (c/lib-closure? cty)))
+                                                                 (some (fn [m] (let [r (try (resolve-instance m [cty tup]) (catch Throwable _ nil))] (when (and r (nil? (nth r 2 nil))) r)))
+                                                                       ["core::ops::function::FnMut::call_mut" "core::ops::function::FnOnce::call_once"]))
+                                                             k (when r (local-key (first r) (second r)))]
                                                        :when k]
                                                    k))
                                                ;; (rust-diff-1223: the closures it reifies to function pointers: the ClosureOnceShim the

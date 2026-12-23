@@ -909,7 +909,7 @@ def f_written(g):
         n1, n2 = g.n(0, 9), g.n(1, 4)
         if c <= 3:
             e, a = g.pick((f"Option::<{i}>::Some({n1})", ".as_ref().unwrap()"), (f"Some::<{i}>({n1})", ".as_ref().unwrap()"), (f"core::ops::Range::<{i}> {{ start: {n1}, end: 9 }}", ".start"),
-                          (f"core::ops::RangeInclusive::<{i}>::new({n1}, 9)", ""), (f"core::num::Wrapping::<{i}>({n1})", ".0"), (f"core::cmp::Reverse::<{i}>({n1})", ".0"), (f"Result::<{i}, {j}>::Err({n1})", ""), (f"None::<{i}>", ""), (f"Result::<{i}, {j}>::Ok({n1})", ""))
+                          (f"core::ops::RangeFrom::<{i}> {{{{ start: {n1} }}}}", ".start"), (f"core::num::Wrapping::<{i}>({n1})", ".0"), (f"core::cmp::Reverse::<{i}>({n1})", ".0"), (f"Result::<{i}, {j}>::Err({n1})", ""), (f"None::<{i}>", ""), (f"Result::<{i}, {j}>::Ok({n1})", ""))
             out.append(f"let {x} = {e}; p(sz(&{x}));" + (f" p(id({'' if a.startswith('.as') or a.endswith('()') else '&'}{x}{a}));" if a else ""))
         elif c <= 5:
             f = g.fresh("f")
@@ -1178,6 +1178,11 @@ def f_macros(g):
     ps = g.r.sample(parts, g.n(2, 4))
     g.items.append(f"macro_rules! {m} {{ ($v:expr, $e:expr) => {{{{ {' '.join(p[0] for p in ps)} {' + '.join(f'({p[1]}) * {10 ** i}' for i, p in enumerate(ps))} }}}}; }}")
     g.items.append(f"macro_rules! {h} {{ () => {{ aa() + KK * {a} + Ty({b}).n() + sz(&Ty({b})) * 1000 }}; ($($x:expr),+) => {{ 0 $(+ {h}!(@ $x))+ }}; (@ $x:expr) => {{ {{ let k = |y: i64| y * 2 + $x; k(1) + $x }} }}; }}")
+    tw, mf = g.fresh("tw"), g.fresh("mf")
+    fs = [g.fresh("mk") for _ in range(g.n(2, 3))]
+    g.items.append(f"macro_rules! {tw} {{ ($b:expr) => {{ $b + $b * {b} }}; }} fn on<F: FnOnce(i64) -> i64>(f: F, x: i64) -> i64 {{ f(x) }} macro_rules! {mf} {{ ($n:ident, $v:expr) => {{ fn $n(y: i64) -> i64 {{ {g.pick('', 'fn i() -> i64 { $v } ')}let c = {g.pick('', 'move ')}|x: i64| x * $v + y; {g.pick('c(y)', f'on(c, {a})', f'c({b}) * 100 + on(c, {a})')} }} }}; }} " + " ".join(f"{mf}!({f}, {g.n(1, 30)});" for f in fs))
+    out.append(f"p({' + '.join(f'{f}({g.n(1, 9)})' for f in fs)});")
+    out.append(f"{{ let mut n = {a}i64; let mut t = || {{ n += {b}; n }}; p({tw}!({g.pick('t()', '{ let mut c = |x: i64| x + t(); c(3) }', '{ fn z(k: i64) -> i64 { k * 3 } z(t()) }', 'match t() { x if x % 2 == 0 => x, x => { let y = x * 3; y } }', '{ struct W(i64); impl W { fn g(&self) -> i64 { self.0 * 2 } } W(t()).g() }', f'{tw}!({{ let c = |x: i64| x + t(); on(c, 2) }})')})); }}")
     ms = [g.fresh("n") for _ in range(g.n(1, 3))]
     for i, n in enumerate(ms):
         g.items.append(f"mod {n} {{ use super::*; pub fn aa() -> i64 {{ {g.n(1, 50)} }} pub const KK: i64 = {g.n(1, 50)}; pub struct Ty(pub {g.r.choice(IDS)}); impl Ty {{ fn n(&self) -> i64 {{ self.0 as i64 * {g.n(1, 9)} }} }} pub fn run(x: i64) -> i64 {{ {g.pick(f'{h}!()', f'{h}!() + {h}!(x, {g.n(1, 9)})', f'({{ fn aa() -> i64 {{ {g.n(1, 50)} }} {h}!() }}) + {h}!()', f'{m}!({g.n(1, 9)}, {g.n(1, 9)}) + {h}!()')} }} }}")
@@ -1280,6 +1285,10 @@ def f_clos(g):
             f"{{ let f = mk({k}); p(f({j})); p(sz(&f)); let d: &dyn Fn(i64) -> i64 = &f; p(d({k})); p(d(1)); }}",
             f"{{ let a = [{k}i64, {j}, 7]; let f = |i: usize| a[i % 3]; p(f(0) * 10 + f({g.n(1, 9)})); let g = |f: &dyn Fn(usize) -> i64| f(1) + f(2); p(g(&f)); p(g(&|i| i as i64 * {k})); }}",
             f"{{ let o = |x: i64| move |y: i64| x * 10 + y; p(o({k})({j})); let f = o({j}); p(f(1) + f(2)); }}",
+            f"{{ let b = ({k}i64, {j}u8); let c = {g.pick('', 'move ')}|x: i64| x * b.0 + b.1 as i64; p({ao}(c, {k})); p({g.pick(ap, am, ao)}(c, {j})); }}",
+            f"{{ let mut n = {k}i64; let c = |x: i64| {{ n += x; n * 2 }}; p({g.pick(am, ao)}(c, {j})); p(n); }}",
+            f"{{ let b = B({k}); let c = |x: i64| b.0 * x; p({ao}(c, {j})); p({j}); p(b.0); }}",
+            f"{{ let b = B({k}); let c = move |x: i64| b.0 * x; p({ao}(c, {j})); p({j}); }}",
             f"{{ let mut v = [0i64; 3]; let mut i = 0; let mut put = |x: i64| {{ v[i] = x; i += 1; }}; put({k}); put({j}); p(v[0] * 10 + v[1]); p(i as i64); }}",
             f"{{ let t: [fn(i64) -> i64; 2] = [|x| x + {k}, |x| x * {j}]; p(t[0](t[1]({k}))); p(t[bb(1)](2)); }}"))
     return out
