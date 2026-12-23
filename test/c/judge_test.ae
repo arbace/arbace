@@ -1618,7 +1618,7 @@
   ;; takes it, with a warning) and gen-file's refusal by it; D7's controls: the table with a row dropped gives another verdict
   (let [v (fn [o lang] (let [r (host/option-verdict o lang)] [(:verdict r) (:rule r)]))]
     (doseq [[o want] {"-std=c++20" [:modelled :file-config] "-std=gnu++17" [:modelled :file-config] "-std=c23" [:refused :std]
-                      "-fno-rtti" [:modelled :modelled] "-fno-exceptions" [:modelled :modelled] "-fstrict-enums" [:modelled :modelled]
+                      "-fno-rtti" [:modelled :modelled] "-fno-exceptions" [:modelled :modelled] "-fstrict-enums" [:taken :T-O]
                       "-fcontracts" [:refused :unknown] "-fsanitize=vptr" [:refused :instr] "-fno-sanitize-recover=vptr" [:refused :instr]
                       "-Wabi=11" [:taken :T-W] "-fno-early-inlining" [:taken :T-O] "-Wno-c11-c23-compat" [:taken :T-X]
                       "-funsigned-bitfields" [:refused :layout]}]
@@ -1646,6 +1646,52 @@
       (is (re-find #"option -fsanitize=undefined: not modelled by our route \(instrumentation" (str (second (refusal ["-fsanitize=undefined"])))))
       (is (nil? (refusal ["-DX=1" "-fno-exceptions" "-fstrict-enums"]))))
     (.delete f)))
+
+(deftest option-rows-cpp-1223
+  ;; c-options-cpp-1223, main's rulings 3, 4 and 6 (built as recommended, not ruled by the user): C++'s column for the options the
+  ;; run lists met; C's column unchanged
+  (let [v (fn ([o] (let [r (host/option-verdict o)] [(:verdict r) (:rule r)]))
+              ([o lang] (let [r (host/option-verdict o lang)] [(:verdict r) (:rule r)])))]
+    ;; ruling 3: an alias whose target takes an argument from it goes back to its family's row (a300's F1 had refused them)
+    (is (= [:modelled :modelled] (v "-faligned-new" :cpp)) "Alias(faligned-new=, 1, 0)")
+    (is (= [:modelled :modelled] (v "-fno-aligned-new" :cpp)) "negated: -faligned-new=0")
+    (is (= [:taken :T-V] (v "-fnew-inheriting-ctors" :cpp)))
+    (is (= [:refused :meaning] (v "-fno-new-inheriting-ctors" :cpp)))
+    ;; an alias with no row of its own keeps its target's verdict (F1): --optimize, -fno-handle-exceptions
+    (is (= [:modelled :file-config] (v "--optimize")))
+    (is (= [:modelled :modelled] (v "-fno-handle-exceptions" :cpp)))
+    ;; ruling 4: g++ 15.2's default ABI (20; 0 the latest; a larger one warned of, 20 used) and compatibility version (13)
+    (doseq [o ["-fabi-version=0" "-fabi-version=20" "-fabi-version=21" "-fabi-compat-version=13"]]
+      (is (= [:taken :T-V] (v o :cpp)) o))
+    (doseq [o ["-fabi-version=8" "-fabi-version=19" "-fabi-version=2" "-fabi-compat-version=0" "-fabi-compat-version=8"]]
+      (is (= [:refused :abi] (v o :cpp)) o))
+    ;; ruling 6
+    (doseq [[o want] {"-fstrict-enums" [:taken :T-O] "-fno-strict-enums" [:taken :T-O] "-fno-threadsafe-statics" [:taken :T-O]
+                      "-fthreadsafe-statics" [:taken :T-O] "-fdelete-null-pointer-checks" [:taken :T-O]
+                      "-fconcepts-diagnostics-depth=2" [:taken :T-W] "-fnew-ttp-matching" [:refused :meaning]
+                      "-fno-new-ttp-matching" [:refused :meaning] "-fno-implicit-templates" [:refused :link]
+                      "-fimplicit-templates" [:taken :T-V]}]
+      (is (= want (v o :cpp)) o))
+    (is (re-find #"may not link .*-fno-implicit-templates" (str (host/option-refusal "-fno-implicit-templates" :cpp))))
+    ;; -fpermissive stays the read's (the dg route's checker models it); the run route refuses it by name (bin/lib/cppi/route.bash)
+    (is (= [:modelled :modelled] (v "-fpermissive" :cpp)))
+    ;; the reader's CP3: the run route's rules, one full match on both sides: -faligned-new=N kept (given to clang's route), the
+    ;; range-for temporaries' and the evaluation order's spellings taken at the standard whose default they are (g++ 15.2's
+    ;; gnu++17 when none is given), refused at another
+    (is (= [:modelled :modelled] (v "-faligned-new=2" :cpp)))
+    (let [vs (fn [o std] (let [r (host/option-verdict o :cpp std)] [(:verdict r) (:rule r)]))]
+      (doseq [[o std want] [["-fstrong-eval-order" nil [:taken :T-V]] ["-fstrong-eval-order=all" "gnu++17" [:taken :T-V]]
+                            ["-fstrong-eval-order" "c++14" [:refused :meaning]] ["-fstrong-eval-order=some" "c++14" [:taken :T-V]]
+                            ["-fstrong-eval-order=some" "c++17" [:refused :meaning]] ["-fno-strong-eval-order" "c++20" [:refused :meaning]]
+                            ["-fstrong-eval-order=none" "c++98" [:refused :meaning]] ["-fno-range-for-ext-temps" nil [:taken :T-V]]
+                            ["-frange-for-ext-temps" "c++20" [:refused :meaning]] ["-frange-for-ext-temps" "gnu++23" [:taken :T-V]]
+                            ["-fno-range-for-ext-temps" "c++26" [:refused :meaning]]]]
+        (is (= want (vs o std)) (str o " " std)))
+      (is (= [:taken :T-V] (v "-fstrong-eval-order" :cpp)) "C++17, g++ 15.2's default standard")
+      (is (re-find #"evaluation order.*not the default at c\+\+20.*-fstrong-eval-order=some" (str (host/option-refusal "-fstrong-eval-order=some" :cpp "c++20")))))
+    ;; C's column unchanged
+    (doseq [[o want] {"-faligned-new" [:taken :T-X] "-fabi-version=0" [:refused :unknown] "-fstrict-enums" [:taken :T-X]}]
+      (is (= want (v o)) o))))
 
 (deftest option-review-a300
   ;; c-options-1223, a300's review of D2-D6 (main's rulings, built as recommended, not ruled by the user)
