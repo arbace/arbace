@@ -1779,3 +1779,33 @@ Decisions CRS23-A7-C1 to C5 are built as recommended, not ruled.
 - **Left:** `printf` straight to standard output is refused, since no calling convention is taken for granted; the programs over libc.a are no committed fixture until its package has a pin.
 
 Decisions CRS23-A8-B21 to B23 are built as recommended, not ruled.
+
+## 2026-12-23 07:59 UTC: C's Rust in rustfmt's form, clean of clippy's lints, its idiom kept by a record (rust-tools-1222)
+
+- **Two new judges.** rustfmt and clippy 1.99.1, at their pins and in the oracle tier alone, read every Rust text that c2r prints (`bin/core-kernel c2r-tools`, 147 programs). `bin/core-kernel c2r-idiom` counts unsafe operations, unsafe blocks and safe functions in the same texts at check time and refuses a rise that nobody accepted.
+- **What they changed in the texts:** no needless `return` is left (9 before), of the unnecessary casts 9 (32), of the unnecessary unsafe blocks 20 (87); no `&*&raw` detour.
+- **`volatile` is on by default** in C programs printed as Rust: each access goes through core's own volatile functions, one of a packed member through an unaligned wrapper. That adds 231 unsafe operations over the record's programs, by the C standard's own wish.
+- **Rust's core for these programs:** 701 of its functions, compiled by Arbace's front; 689 give rustc's own intermediate form, 12 differ in user type annotations alone.
+- **Found on the way:** plain stores to misaligned members were printed volatile, and the tidying ran before the references were settled and lost 14 of them. Both cured, each with a pin or a control.
+- **A review by a non-author** had nine findings, all closed. The text merged with today's main is compiled by c2j after this landing: it passed at both parents.
+- **Known and in work:** the front refuses two of the reference fixtures for a static made by a constant function; its cure is on the next branch (rust-pack-2-1223).
+
+## 2026-12-23 08:02 UTC: Machine code's page protections are the C runtime's to keep (crs23-pages-1223)
+
+- **One keeper instead of two:** lowered machine code kept a table of the ranges a program had taken the writing of, asked at every store, because crt kept no permissions then. crt keeps them now, so the table and its functions are gone, and every `mmap` and `mprotect` is handed on unchanged.
+- **A program ends as on Linux:** a store into a read-only page and a read of a page without permission end with 139; `mprotect` over a hole answers ENOMEM with the pages before the hole changed; `write` from a forbidden page answers EFAULT.
+- **What stays the lowering's:** the lowered code is never fetched from crt's memory, so an `mprotect` that takes the execution away from the code's own pages traps by name, and code made while the program runs is no function.
+- **Eight programs on each of the three instruction sets.** The amd64 ones on this host's processor and the arm64 ones on the Mac's gave the recorded status. Two new controls a set, caught. amd64's lowered programs whole at the merge: 35 judged, 0 failed.
+- **Every program that does not call `mprotect` lowers to the same bytes as before,** on the three sets.
+- **Found outside:** the RISC-V and arm64 emulators differ from Linux on `mprotect` over a hole and on `write` from a forbidden page; their cure is in work (emu-protect-1223).
+
+Decision CRS23-A5-B22 is built as recommended, not ruled.
+
+## 2026-12-23 08:16 UTC: Safe C library functions in the printed Rust, and the last three mutants of a mixed program's Haskell (idiom-ops-1223, hs-quintet-1223)
+
+- **`safe fn`:** `abort`, `exit`, `raise` and the functions of mathematics are declared safe in the Rust printed from C, so a call needs no unsafe block. The rule: defined for every value of the scalar arguments, and nothing written through a pointer the function kept. `abs` and `labs` are out: the absolute value of the smallest integer is undefined.
+- **A dereference bound to a name is the pointer itself:** `let q = V` where it was `unsafe { &raw mut *V }`, which rustc called needless.
+- **Over the record's 156 translated programs:** unsafe operations 7,226 to 7,037, blocks 5,173 to 4,976, unsafe functions 847 to 840, needless unsafe blocks 20 to 3.
+- **rustc 1.99.1 and gcc 15.2** agree on six programs, debug and -O, without a needless unsafe block.
+- **Haskell inside a mixed program:** three planted faults of the compiler (a thunk being entered not marked, a handler's frame popped twice, no test of the depth before a direct call) were owed, since no row reached them. Three small Haskell functions, called from Scheme, reach them now, and each fault is caught at its own row; the compiler needed no cure.
+- **Both read by the main session,** no finding. **Owed at the final head:** the compiled mixed programs whole, and on arm64; c2r's controls whole.

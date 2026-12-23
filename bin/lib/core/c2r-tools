@@ -1,0 +1,194 @@
+# The oracle tier's idiom judge of c2r's text (K2-Q10 (a); doc/core/SPEC.md §15.6.6), sourced by bin/core-kernel after $root, $work
+# and the tools are set, beside bin/lib/core/c2r:
+#
+#   bin/core-kernel c2r-tools [--from DIR] [--only LIST] [--jobs N] [--record [--rises]]
+#
+# rustfmt and clippy of the pinned rustc's build (bin/lib/repr-rust/rust-tools-pin.bash; bin/repr-rust rust-tools take) over the
+# Rust of every program c2r-sample translates (rs/pN.rs; its texts raised by `c2r-sample --texts`, no front, no run):
+# - rustfmt --edition 2024 --check, no configuration but its defaults: the changes it would make (runs of changed lines), each
+#   counted under what it does: join (fewer lines), break (more), indent (as many, only spaces moved), and comma, semicolon,
+#   delims (commas, semicolons, parentheses or braces more or less); other when the two sides hold another text;
+# - clippy-driver with the lints of c2r_tools_lints alone, each by --force-warn (no attribute of the text hides one, --cap-lints
+#   untouched), counted by its JSON diagnostics' codes; a rustc error is the program's state.
+# A row a program: ID STATE CHANGES KINDS LINTS (kind=N or lint=N, comma-separated, `-` none). The record
+# test/core/k2/c2r-tools.tsv holds them: a count over the recorded one fails (exit 1), one under it and a program new or gone from the list
+# ask for the record again, one of the list translated no more fails, as an empty list does; --record writes it (the whole list's alone), refusing a rise unless --rises accepts it by hand.
+# Where the census arbace.kernel.c2r.idiom counts the same rule (§15.6.2's six; its record test/core/kernel/c2r-idiom.edn), the
+# two counts of a program are compared and each difference printed, never failing.
+# Controls: test/core/k2/tools/plant.rs, its counts by hand in plant.expect, and the comparison itself: the first row that counts something
+# planted one under its count must fail, one over must ask. Exit 2 with no rustfmt or clippy at its pin (no other tier runs this).
+
+. "$root/bin/lib/core/c2r"
+# the lints, and the census's rule of the same (- none)
+c2r_tools_lints="clippy::needless_return=needless-return clippy::unnecessary_cast=same-cast clippy::zero_ptr=zero-ptr
+ static_mut_refs=static-mut-ref unused_labels=unused-label unused_unsafe=unused-unsafe
+ unused_parens=- unused_braces=- unused_mut=- redundant_semicolons=- clippy::deref_addrof=- clippy::borrow_deref_ref=- clippy::let_and_return=-"
+
+# c2r_tools_kinds < rustfmt --check's text: "CHANGES<TAB>KIND=N,...". A run of changed lines whose two sides do not hold the same
+# text goes on over the lines after it until they do (rustfmt's line comparison pairs lines of two statements), within its hunk.
+c2r_tools_kinds() {
+  awk '
+    function bare(s, re) { gsub(re, "", s); return s }
+    function key(s) { return bare(s, "[](){},; \t[]") }
+    function hit(k) { c[k]++ }
+    function put(  a, b) {
+      if (!open) return
+      n++; a = bare(r, "[ \t]"); b = bare(p, "[ \t]")
+      if (key(r) != key(p)) hit("other")
+      else {
+        if (na < nr) hit("join"); else if (na > nr) hit("break"); else if (a == b) hit("indent")
+        if (bare(a, "[^,]") != bare(b, "[^,]")) hit("comma")
+        if (bare(a, "[^;]") != bare(b, "[^;]")) hit("semicolon")
+        if (bare(a, "[^](){}[]") != bare(b, "[^](){}[]")) hit("delims")
+      }
+      open = nr = na = 0; r = p = ""
+    }
+    /^Diff in / { put(); next }
+    /^-/ { open = 1; nr++; r = r substr($0, 2); next }
+    /^\+/ { open = 1; na++; p = p substr($0, 2); next }
+    open && key(r) != key(p) { r = r substr($0, 2); p = p substr($0, 2); next }
+    { put() }
+    END { put(); m = split("join break indent comma semicolon delims other", o, " ")
+          for (i = 1; i <= m; i++) if (o[i] in c) s = s (s == "" ? "" : ",") o[i] "=" c[o[i]]
+          printf "%d\t%s\n", n, (s == "" ? "-" : s) }'
+}
+
+# c2r_tools_one RS OUT ID: RS judged in OUT (a directory), its row on the standard output
+c2r_tools_one() {
+  local rs=$1 o=$2 id=$3 st=ok fm rc l args=()
+  mkdir -p "$o"
+  rust_tools_run timeout 120 "$ARBACE_RUSTFMT" --edition 2024 --config-path "$c2r_tools_conf" --color never --check "$rs" > "$o/fmt" 2> "$o/fmt.err" < /dev/null; rc=$?
+  # 1 with a difference; a parse error or a line left as it was has words on the standard error
+  if [ $rc -gt 1 ] || [ -s "$o/fmt.err" ]; then st="rustfmt $rc: $(head -1 "$o/fmt.err" | tr '\t' ' ' | cut -c1-120)"; fi
+  fm=$(c2r_tools_kinds < "$o/fmt")
+  for l in $c2r_tools_lints; do args+=(--force-warn "${l%=*}"); done
+  # the default lints off (clippy::all denies some of its own), the list's forced
+  # run in $o: rustc writes a type too long for a message into a file of the working directory
+  (cd "$o" && CLIPPY_CONF_DIR=$c2r_tools_conf rust_tools_run timeout 300 "$ARBACE_CLIPPY" --edition 2024 --crate-name c2r --crate-type bin --target x86_64-alpine-linux-musl \
+    -C panic=abort --emit "metadata=$o/x.rmeta" --error-format=json -A clippy::all "${args[@]}" "$rs" > "$o/clippy.out" 2> "$o/clippy" < /dev/null); rc=$?
+  if [ $rc != 0 ] && [ "$st" = ok ]; then st="clippy $rc: $(grep -o '"code":"E[0-9]*"' "$o/clippy" | sort -u | cut -d'"' -f4 | paste -sd, -)"; fi
+  l=$(c2r_tools_codes < "$o/clippy")
+  printf '%s\t%s\t%s\t%s\n' "$id" "$st" "$fm" "${l:--}"
+}
+
+# c2r_tools_codes < rustc's JSON diagnostics: LINT=N,... in the list's order, those of the list alone. A top-level diagnostic is a
+# line; its own code comes first ({"$message_type":"diagnostic","message":..,"code":{"code":"unused_parens",..
+c2r_tools_codes() {
+  sed -n 's/^{"$message_type":"diagnostic",.*[^\\]","code":{"code":"\([a-zA-Z0-9_:]*\)","explanation":.*$/\1/p' |
+    awk -v ls="$c2r_tools_lints" '{ c[$0]++ } END { m = split(ls, o, /[ \n]+/); for (i = 1; i <= m; i++) { sub(/=.*/, "", o[i]); if (o[i] in c) s = s (s == "" ? "" : ",") o[i] "=" c[o[i]] } print s }'
+}
+
+# c2r_tools_compare RECORD NEW: a line a difference, `rise ID WHAT OLD NEW`, `fall ...`, `new ID`, `gone ID`, `rise ID state (OLD) (NEW)`: a program
+# judged before, or new, that a tool stops at
+c2r_tools_compare() {
+  awk -F'\t' '
+    function load(k, id,   i, j, n, a, b) { k[id, "changes"] = $3
+      for (i = 4; i <= 5; i++) { n = split($i, a, ","); for (j = 1; j <= n; j++) if (split(a[j], b, "=") == 2) { k[id, b[1]] = b[2]; w[id, b[1]] = 1 } }
+      w[id, "changes"] = 1 }
+    /^#/ { next }
+    FNR == NR { old[$1] = $2; load(o, $1); next }
+    { new[$1] = $2; load(q, $1) }
+    END { for (id in new) if (!(id in old)) print (new[id] == "ok" ? "new " id : "rise " id " state (new) (" new[id] ")")
+          for (id in old) if (!(id in new)) print "gone " id; else if (old[id] != new[id]) print (new[id] == "ok" ? "fall " : "rise ") id " state (" old[id] ") (" new[id] ")"
+          for (x in w) { split(x, y, SUBSEP); if ((y[1] in old) && (y[1] in new)) { a = o[x] + 0; b = q[x] + 0; if (a != b) print (b > a ? "rise " : "fall ") y[1] " " y[2] " " a " " b } } }' "$1" "$2" | LC_ALL=C sort
+}
+
+# c2r_tools_lost LIST C2R-TSV < c2r_tools_compare's lines: a program `gone` from the texts and still in the sample's LIST is no
+# longer translated (or the raiser died before it), a rise; one the list itself lost stays gone
+c2r_tools_lost() {
+  awk -F'\t' 'FILENAME == ARGV[1] { ls[$1] = 1; next } FILENAME == ARGV[2] { st[$1] = $3; next }
+    { split($0, a, " "); if (a[1] == "gone" && (a[2] in ls)) print "rise " a[2] " no longer translated (" (a[2] in st ? st[a[2]] : "no row") ")"; else print }' "$1" "$2" -
+}
+
+# c2r_tools_census RECORD ROWS: the programs whose census count of a rule is not clippy's, a line each
+c2r_tools_census() {
+  awk -v ls="$c2r_tools_lints" '
+    BEGIN { FS = "\t"; m = split(ls, o, /[ \n]+/); for (i = 1; i <= m; i++) { split(o[i], a, "="); if (a[2] != "-" && a[2] != "") rule[a[1]] = a[2] } }
+    FNR == NR { if (match($0, /"[^"]*" \{:/)) { id = substr($0, RSTART + 1); sub(/".*/, "", id)
+        if ($0 ~ /:state "ok"/ && match($0, /:lint \{[^}]*\}/)) { has[id] = 1; s = substr($0, RSTART + 7, RLENGTH - 8); n = split(s, p, ", "); for (i = 1; i <= n; i++) { split(p[i], b, " "); c[id, substr(b[1], 2)] = b[2] } } } next }
+    $2 == "ok" { if (!($1 in has)) { no++; next }
+      delete k; n = split($5, p, ","); for (i = 1; i <= n; i++) { split(p[i], b, "="); k[b[1]] = b[2] }
+      for (l in rule) { seen++; x = k[l] + 0; y = c[$1, rule[l]] + 0; if (x == y) same++; else printf "   census %s %s: clippy %d, the census %d\n", $1, rule[l], x, y } }
+    END { printf "core.kernel c2r-tools: the census: %d counts compared, %d equal, %d differ; %d programs not in its record\n", seen, same, seen - same, no }' "$1" "$2" | LC_ALL=C sort
+}
+
+run_c2r_tools() {
+  local from= only=() jobs=${C2R_JOBS:-2} record= rises= cw out rc=0 rec=$root/test/core/k2/c2r-tools.tsv n id x bump cen=$root/test/core/kernel/c2r-idiom.edn
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --from) from=$(cd "$2" && pwd) || return 2; shift 2 ;;
+      --only) only=(--only "$2"); shift 2 ;;
+      --jobs) jobs=$2; shift 2 ;;
+      --record) record=1; shift ;;
+      --rises) rises=1; shift ;;
+      *) echo "core-kernel c2r-tools: [--from DIR] [--only LIST] [--jobs N] [--record [--rises]]" >&2; return 2 ;;
+    esac
+  done
+  [ -z "$record" ] || [ ${#only[@]} = 0 ] || { echo "core-kernel c2r-tools: --record is the whole list's (not with --only)" >&2; return 2; }
+  . "$root/bin/lib/repr-rust/rust-tools-pin.bash"; rust_tools_path
+  for x in "$ARBACE_RUSTFMT" "$ARBACE_CLIPPY"; do
+    command -v "$x" > /dev/null || { echo "core-kernel c2r-tools: absent: rustfmt and clippy at their pin (the oracle tier's host only: bin/repr-rust rust-tools take, and rustc take)" >&2; return 2; }
+  done
+  cw=$work/c2r
+  if [ -n "$from" ]; then cw=$from; else run_c2r_sample --texts "${only[@]}" || return 1; fi
+  [ -s "$cw/c2r.tsv" ] && [ -s "$cw/list.tsv" ] && [ -d "$cw/rs" ] || { echo "core-kernel c2r-tools: no texts in $cw" >&2; return 1; }
+  out=$work/c2r-tools; rm -rf "${out:?}"; mkdir -p "$out/conf" "$out/row"; c2r_tools_conf=$out/conf; : > "$out/conf/rustfmt.toml"
+  export root TMPDIR ARBACE_RUSTFMT ARBACE_CLIPPY c2r_tools_conf c2r_tools_lints
+  export -f c2r_tools_one c2r_tools_kinds c2r_tools_codes rust_tools_run
+  # the planted fixture first: its row is the one written by hand
+  c2r_tools_one "$root/test/core/k2/tools/plant.rs" "$out/plant" plant > "$out/plant.tsv"
+  if diff <(grep -v '^#' "$root/test/core/k2/tools/plant.expect") "$out/plant.tsv" > "$out/plant.diff"; then echo "   ok   control plant: counted as by hand"
+  else echo "   FAIL control plant: $(tr '\n\t' '; ' < "$out/plant.diff")"; rc=1; fi
+  awk -F'\t' '$3 == "ok" { print $2 "\t" $1 }' "$cw/c2r.tsv" > "$out/todo"
+  [ -s "$out/todo" ] || { echo "core.kernel c2r-tools: FAIL: no program judged: none of the $(wc -l < "$cw/c2r.tsv") raised is translated ($cw/c2r.tsv)"; return 1; }
+  while IFS=$'\t' read -r n id; do printf '%s\0%s\0' "$n" "$id"; done < "$out/todo" |
+    xargs -0 -P "$jobs" -n 2 bash -c 'c2r_tools_one "$1/rs/$3.rs" "$2/$3" "$4" > "$2/row/$3"' _ "$cw" "$out"
+  while IFS=$'\t' read -r n id; do if [ -s "$out/row/$n" ]; then cat "$out/row/$n"; else printf '%s\tno row\t0\t-\t-\n' "$id"; fi; done < "$out/todo" | LC_ALL=C sort > "$out/rows.tsv"
+  # a tool that did not run (its loader, a crash of its own, a signal, the time limit) is no count
+  if grep -qP '\t(no row|(rustfmt|clippy) 1([2-9][0-9]|01):)' "$out/rows.tsv"; then
+    echo "core.kernel c2r-tools: FAIL: not run: $(grep -P '\t(no row|(rustfmt|clippy) 1([2-9][0-9]|01):)' "$out/rows.tsv" | cut -f1,2 | head -3 | tr '\n\t' '; ')"; return 1; fi
+  awk -F'\t' '{ printf "   %-46s %s changes=%s %s lints=%s\n", $1, $2, $3, $4, $5 }' "$out/rows.tsv"
+  awk -F'\t' '
+    { n++; if ($2 != "ok") bad++; if ($3 == 0) eq++; ch += $3; for (i = 4; i <= 5; i++) { m = split($i, a, ","); for (j = 1; j <= m; j++) if (split(a[j], b, "=") == 2) { if (i == 4) k[b[1]] += b[2]; else l[b[1]] += b[2] } } }
+    END { printf "core.kernel c2r-tools: %d programs, %d not judged; as rustfmt prints them %d, changes %d (", n, bad, eq, ch; for (x in k) printf " %s %d", x, k[x]; printf " ); lints ("; for (x in l) printf " %s %d", x, l[x]; print " )" }' "$out/rows.tsv"
+  if [ -f "$cen" ]; then c2r_tools_census "$cen" "$out/rows.tsv"; else echo "core.kernel c2r-tools: the census: no record ${cen#"$root"/}: not compared"; fi
+  # the comparison's own controls: the first row counting something, its record one under (a rise) and one over (a fall)
+  x=$(awk -F'\t' '$3 > 0 { print $1; exit }' "$out/rows.tsv")
+  if [ -n "$x" ]; then
+    for bump in -1 1; do
+      awk -F'\t' -v OFS='\t' -v x="$x" -v b="$bump" '$1 == x { $3 += b } { print }' "$out/rows.tsv" > "$out/planted.tsv"
+      n=$(c2r_tools_compare "$out/planted.tsv" "$out/rows.tsv" | cut -d' ' -f1 | paste -sd, -)
+      if [ "$n" = "$([ $bump = -1 ] && echo rise || echo fall)" ]; then echo "   ok   control record $bump on $x: a $n"; else echo "   FAIL control record $bump on $x: '$n'"; rc=1; fi
+    done
+  fi
+  # and a program no record knows, a tool stopped at it
+  if [ -n "$x" ]; then
+    awk -F'\t' -v OFS='\t' -v x="$x" '$1 == x { $1 = x "-new"; $2 = "clippy 1: E0000" } { print }' "$out/rows.tsv" > "$out/planted.tsv"
+    n=$(c2r_tools_compare "$out/rows.tsv" "$out/planted.tsv" | grep -c "^rise $x-new state ")
+    if [ "$n" = 1 ]; then echo "   ok   control stopped at $x: a rise"; else echo "   FAIL control stopped at $x: no rise"; rc=1; fi
+  fi
+  # and a program of the list that is translated no more, beside one the list lost
+  if [ -n "$x" ]; then
+    n=$(printf 'gone %s\ngone %s-other\n' "$x" "$x" | c2r_tools_lost "$cw/list.tsv" "$cw/c2r.tsv" | cut -d' ' -f1 | paste -sd, -)
+    if [ "$n" = rise,gone ]; then echo "   ok   control lost $x: a rise in the list, gone out of it"; else echo "   FAIL control lost $x: $n"; rc=1; fi
+  fi
+  # the record
+  if [ ! -f "$rec" ] && [ -z "$rises" ] && awk -F'\t' '$2 != "ok" { bad = 1 } END { exit !bad }' "$out/rows.tsv"; then
+    echo "core.kernel c2r-tools: a tool stopped at a program (its state above), and no record holds it: refused"; return 1; fi
+  if [ -f "$rec" ]; then
+    if [ ${#only[@]} -gt 0 ]; then awk -F'\t' 'FNR == NR { h[$1] = 1; next } /^#/ || ($1 in h)' "$cw/list.tsv" "$rec" > "$out/rec.tsv"; else cp "$rec" "$out/rec.tsv"; fi
+    c2r_tools_compare "$out/rec.tsv" "$out/rows.tsv" | c2r_tools_lost "$cw/list.tsv" "$cw/c2r.tsv" > "$out/compare"
+    sed 's/^rise /   RISE /; s/^\(fall\|new\|gone\) /   \1 /' "$out/compare"
+    n=$(grep -c '^rise ' "$out/compare" || true)
+    if [ "$n" -gt 0 ] && [ -z "$rises" ]; then echo "core.kernel c2r-tools: $n counts over the record (RISE above): refused"; return 1; fi
+  elif [ -z "$record" ]; then echo "core.kernel c2r-tools: no record ${rec#"$root"/} (--record)"; return 1; fi
+  if [ -n "$record" ] && [ $rc = 0 ]; then
+    { echo "# rustfmt's and clippy's counts of c2r's Rust, a program a line (doc/core/SPEC.md §15.6.6): ID STATE CHANGES KINDS LINTS. Written by"
+      echo "# bin/core-kernel c2r-tools --record (the oracle tier), never by hand: rustfmt and clippy 1.99.1 (tools/rsdump/rust-tools-apks.sha256)."
+      cat "$out/rows.tsv"; } > "$rec"
+    echo "core.kernel c2r-tools: recorded ${rec#"$root"/}"
+  elif [ $rc != 0 ]; then echo "core.kernel c2r-tools: FAIL: a control above${record:+, nothing recorded}"
+  elif [ -s "${out}/compare" ]; then echo "core.kernel c2r-tools: the record is not this text's: $(wc -l < "$out/compare") counts (--record)"
+  else echo "core.kernel c2r-tools: as recorded"; fi
+  return $rc
+}

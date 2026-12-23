@@ -9,9 +9,12 @@
   lacks, an unlisted non-equal body, a class the record does not name or an equal body listed as a non-pass fails. A class
   marked `:no-oracle true` holds only keys with no body in the judge's oracle (ORACLE-INDEX, its index.tsv: FILE TAB NAME, the
   file `core.KEY.1-1-000.built.after.mir`), any other class only keys with one: a body the oracle gained is judged, not left
-  in the oracle tier's class. Prints one line a class (its count and its :short judge) and the total; exits 1 on any failure.
+  in the oracle tier's class. A class marked `:compared true` was judged by a comparison outside this check: each of its keys has
+  the two texts compared, `[CLASS PACK-SUM ORACLE-SUM]`, 16 hex digits of the SHA-256 of its entry in the pack (its `:anon` numbers out,
+  which an export counts anew) and of its body in the oracle; another sum fails, so the comparison is made again before the record
+  holds a new pack. A control changes one sum, which must fail. Prints one line a class (its count and its :short judge) and the total; exits 1 on any failure.
 
-    -main PACK-EDN JUDGE-EDN ORACLE-INDEX"
+    -main PACK-EDN JUDGE-EDN ORACLE-INDEX ORACLE-BODIES"
   (:require [arbace.string :as str]))
 
 (defn pack-entries
@@ -29,10 +32,27 @@
              :when (and (str/starts-with? f "core.") (str/ends-with? f ".1-1-000.built.after.mir"))]
          (subs f 5 (- (count f) (count ".1-1-000.built.after.mir"))))))
 
+(defn- sum ^String [^String s]
+  (let [d (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes s "UTF-8"))]
+    (apply str (for [b (take 8 d)] (format "%02x" (bit-and (long b) 0xff))))))
+
+(defn- between
+  "Of TEXT, from HEAD to the next MARK or the end; nil without HEAD"
+  [^String text ^String head ^String mark]
+  (let [i (.indexOf text head)]
+    (when (>= i 0) (let [j (.indexOf text mark (+ i (count head)))] (subs text i (if (neg? j) (count text) j))))))
+
+(defn text-sums
+  "[PACK-SUM ORACLE-SUM] of key K: its entry in the pack's text, its body in the oracle's (`//// FILE` before each)"
+  [^String pack ^String bodies k]
+  [(some-> (between pack (str "(core/body {:key \"" k "\",") "\n(core/body ") (str/replace #":anon \d+" ":anon") str/trimr sum)
+   (some-> (between bodies (str "//// core." k ".1-1-000.built.after.mir\n") "\n//// ") str/trimr sum)])
+
 (defn verdicts
-  "[failures counts]: FAILURES the lines of every disagreement, COUNTS {class n}"
-  [entries {:keys [classes keys]} oracle]
-  (let [fails (atom [])
+  "[failures counts]: FAILURES the lines of every disagreement, COUNTS {class n}; SUMS a function of a key, text-sums"
+  [entries {:keys [classes] listed :keys} oracle sums]
+  (let [keys (into {} (for [[k c] listed] [k (if (vector? c) (first c) c)]))
+        fails (atom [])
         fail! (fn [s] (swap! fails conj s))
         counts (atom {})]
     (doseq [[k cl] keys]
@@ -41,6 +61,10 @@
             (true? (get entries k)) (fail! (str "c2r-core check: FAIL: " k " is equal to rustc's built MIR in the pack, the record classes it " cl ": stale"))
             (and (get-in classes [cl :no-oracle]) (contains? oracle k)) (fail! (str "c2r-core check: FAIL: " k " (" cl ") has a body in the judge's oracle: judge it"))
             (and (not (get-in classes [cl :no-oracle])) (not (contains? oracle k))) (fail! (str "c2r-core check: FAIL: " k " (" cl ") has no body in the judge's oracle"))))
+    (doseq [[k c] listed :let [cl (get keys k)] :when (and (get-in classes [cl :compared]) (contains? entries k))]
+      (let [[p o :as now] (sums k)]
+        (when-not (and p o (vector? c) (= now (vec (rest c))))
+          (fail! (str "c2r-core check: FAIL: " k " (" cl "): the texts compared are not these (now " (pr-str p) " " (pr-str o) "): compare them again")))))
     (doseq [[k eq] (sort entries)]
       (if eq
         (swap! counts update :equal (fnil inc 0))
@@ -49,10 +73,20 @@
           (fail! (str "c2r-core check: FAIL: " k " differs from rustc's built MIR or has none, and the record classes it nowhere")))))
     [@fails @counts]))
 
-(defn -main [pack judge oracle-index]
-  (let [entries (pack-entries (slurp pack))
+(defn -main [pack judge oracle-index oracle-bodies]
+  (let [ptext (slurp pack) btext (slurp oracle-bodies)
+        entries (pack-entries ptext)
         rec (read-string (slurp judge))
-        [fails counts] (verdicts entries rec (oracle-keys (slurp oracle-index)))]
+        oracle (oracle-keys (slurp oracle-index))
+        sums (memoize (fn [k] (text-sums ptext btext k)))
+        [fails counts] (verdicts entries rec oracle sums)
+        ;; the control: one compared key's sum another
+        k1 (first (sort (for [[k c] (:keys rec) :when (vector? c)] k)))
+        fails (if (or (nil? k1) (seq fails)) fails
+                  (let [[f] (verdicts entries (update-in rec [:keys k1 1] str "0") oracle sums)]
+                    (println (str "c2r-core check: " (if (= 1 (count f)) "ok   control" "FAIL control") " compared: " k1 " with another sum: "
+                                  (count f) " failure"))
+                    (if (= 1 (count f)) fails [(str "c2r-core check: FAIL: the control of " k1 "'s sums")])))]
     (doseq [[cl n] (sort-by (comp str key) counts)]
       (println (str "c2r-core check: " (name cl) " " n " (" (if (= :equal cl) "equal to rustc's built MIR at the export" (get-in rec [:classes cl :short])) ")")))
     (doseq [f fails] (println f))
