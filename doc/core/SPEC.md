@@ -33164,8 +33164,25 @@ nothing.
       for unused, "reads X0". `mach-arm64-fpsr-live.s` gets the same control.
     - `mach-arm64-fpsr-taken.s`: the value handed back by a function called through a register loaded from memory, so it is kept;
       control `:candidates-known`, "reads X0".
+    - `mach-arm64-fpsr-tail.s` (a51b's probe): a tail branch's caller reads the value, so it is kept (used-back's tail branch);
+      `mach-arm64-fpsr-sig.s` (a51b's probe): a handler keeps the register in memory, so the value is used through the handler's state.
+      Both have the control `:returns-unfollowed` ("reads X0", "reads X7").
   - **Lua's cost** (lowered whole on main 33d0205bbb with mach-stream):
-    LUACOST
+    | | bytes | lines | lowering | peak RSS |
+    |---|---|---|---|---|
+    | without FPSR's cells (MRS of FPSR a `set` of 0) | 360,390,680 | 3,765,897 | 1,015 s | 5.83 GB |
+    | every read used (`:reads-all-used`) | 430,602,217 | 4,544,965 | 1,296 s | 6.16 GB |
+    | the cut | 430,599,788 | 4,544,941 | 1,369 s | 6.15 GB |
+
+    - **Reads cut: 1 of 5.** The cut read is the fifth, `mrs x0, fpsr; ret`, followed back through every caller.
+    - **Why the other four stay.** The four `mrs x1, fpsr` are kept, and the exceptions with them. Each is followed by a `tbz w0, #N`
+      whose taken path reaches the `ret` with x1 still holding FPSR. One caller (the call at 0x250488, in the function at 0x24fc00)
+      reads x1 after the call before writing it. The liveness takes that path, so the four are used and kept.
+    - **What the cut saves.** 24 lines and 2,429 bytes; the cost of the exceptions (+20.7% bytes, +20.7% lines over without) stays.
+    - **The first form cut nothing.** It produced the bytes of every read used, in 1,193 s. It took any call through a register as making
+      every function's callers unknown, and Lua makes such calls. A call through a register reaches only `functions`' :candidates, so
+      the rule was narrowed to entries and candidates (fixture `mach-arm64-fpsr-taken`).
+    - Times are under the host's lock beside other jobs, so they are only indicative.
 - **Other copies of the rule** (main's lesson of 2026-12-23):
   - a64i's FPRound (go/arbace/a64i/fp.ae) detects tininess before rounding, and the meaning judge holds it to the same states;
   - crt's soft floats (go/arbace/crt/wide.ae, `fpack`) detect it before rounding, and after it only for the x87's formats (`fpackt`);
