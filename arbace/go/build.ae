@@ -352,7 +352,7 @@
   (let [i (t/info ty)]
     (or (:goi/gen i) (let [g (swap! local-gen inc)] (t/update-info! ty assoc :goi/gen g) g))))
 
-(declare inst-gen inst-type-name)
+(declare inst-gen inst-type-name iface-text)
 
 (defonce ^{:doc "The checker types of interpreted named types' descriptors (GR9d): descriptor ->
   the type it was last made for, by which arbace.go.generic types Go values for inference."}
@@ -477,7 +477,7 @@
                     :struct (let [[ns ds ts ps es] (struct-parts ty)] (op "TStruct" ns ds ts ps es))
                     :interface (if (and (empty? (nth ty 1)) (nil? (nth ty 2)))
                                  (op "TBasic" "any")
-                                 (let [d (op "TIface" (tstr ty))]
+                                 (let [d (op "TIface" (iface-text ty))]
                                    (.put types ty d)
                                    (set-iface-methods! d ty)
                                    d))
@@ -1626,7 +1626,7 @@ GR9a)."
 
 ;;; Type assertions and switches (§5.3)
 
-(declare rt-name)
+(declare rt-name type-text)
 
 (defn- iface-name
   "The name gc's runtime gives static interface type ty in a failed assertion's message."
@@ -1634,7 +1634,7 @@ GR9a)."
   (cond
     (t/empty-interface? ty) (if (t/named? ty) (let [i (t/info ty)] (if (:pkg i) (str (:pkg-name i) "." (:name i)) (:name i))) "interface {}")
     (t/named? ty) (let [i (t/info ty)] (if (:pkg i) (str (:pkg-name i) "." (:name i)) (:name i)))
-    :else (rt-name ty)))
+    :else (type-text ty false)))
 
 (defn- assert-desc [T]
   (let [d (desc T)]
@@ -3319,52 +3319,79 @@ GR9a)."
 
 (defonce ^:private inst-gens (java.util.concurrent.ConcurrentHashMap.))
 
-(declare rt-sig)
-
 (declare sym-name)
 
-(defn rt-name
-  "A type's name as gc's runtime writes it in an instance's name (its type arguments: cmd/compile's
-  LinkString), an assertion's message: named types by package path, a function-scoped one with its
-  ·N, an instance's and a generic function's local type's type arguments in brackets (GR9c)."
-  [ty]
-  (let [ty (t/canon ty)]
+(defn- main-path [p] (if (#{"command-line-arguments" "main"} p) "main" p))
+
+(defn- type-text
+  "A type's text as cmd/compile's types/fmt.go writes it, in one of its two modes. link? (LinkString, fmtTypeID): what identifies
+  the type, in an instance's name: packages by path, a function-scoped type with its ·N, a struct's unexported fields with
+  their package, an embedded field that an alias renamed as `Name = T`. Else (fmtTypeIDName): the runtime's name of the type, in
+  messages, and reflect's String: packages by name, neither ·N nor a field's package. Both: a local or generic type's type
+  arguments in brackets (GR9c), always as in LinkString; an interface's unexported methods with their package."
+  [ty link?]
+  (let [ty (t/canon ty)
+        text #(type-text % link?)
+        qual (fn [pkg pkg-name] (if link? (main-path (or pkg (:path *ctx*))) (or pkg-name (last (str/split (main-path (or pkg (:path *ctx*))) #"/")))))
+        sig (fn [[_ ps rs variadic]]
+              (str "(" (str/join ", " (map-indexed (fn [i p] (if (and variadic (= i (dec (count ps)))) (str "..." (text (nth p 1))) (text p))) ps)) ")"
+                   (case (count rs)
+                     0 ""
+                     1 (str " " (text (first rs)))
+                     (str " (" (str/join ", " (map text rs)) ")"))))]
   (cond
     (keyword? ty) (case ty :uint8 "uint8" :int32 "int32" (get t/basic-names ty (name ty)))
-    (t/named? ty) (let [i (t/info ty)
-                        p (:pkg i)]
-                    (cond (nil? p) (:name i)
-                          (#{"command-line-arguments" "main"} p) (str "main." (sym-name i true))
-                          :else (str p "." (sym-name i true))))
+    (t/named? ty) (let [i (t/info ty)]
+                    (if (nil? (:pkg i)) (:name i) (str (qual (:pkg i) (:pkg-name i)) "." (sym-name i link?))))
     :else
     (case (nth ty 0)
-      :pointer (str "*" (rt-name (nth ty 1)))
-      :slice (str "[]" (rt-name (nth ty 1)))
-      :array (str "[" (nth ty 1) "]" (rt-name (nth ty 2)))
-      :map (str "map[" (rt-name (nth ty 1)) "]" (rt-name (nth ty 2)))
-      :chan (str (case (nth ty 1) :both "chan " :send "chan<- " :recv "<-chan ") (rt-name (nth ty 2)))
-      :func (str "func" (rt-sig ty))
+      :pointer (str "*" (text (nth ty 1)))
+      :slice (str "[]" (text (nth ty 1)))
+      :array (str "[" (nth ty 1) "]" (text (nth ty 2)))
+      :map (str "map[" (text (nth ty 1)) "]" (text (nth ty 2)))
+      :chan (let [e (t/canon (nth ty 2))]
+              (case (nth ty 1)
+                :send (str "chan<- " (text e))
+                :recv (str "<-chan " (text e))
+                (if (and (vector? e) (= :chan (nth e 0)) (= :recv (nth e 1))) (str "chan (" (text e) ")") (str "chan " (text e)))))
+      :func (str "func" (sig ty))
       :interface (let [ms (nth ty 1)]
                    (if (empty? ms)
                      "interface {}"
-                     (str "interface { " (str/join "; " (for [m ms] (str (:name m) (rt-sig (:type m))))) " }")))
+                     (str "interface { "
+                          (str/join "; " (for [m ms] (str (when-not (t/exported? (:name m)) (str (qual (:pkg m) nil) ".")) (:name m) (sig (:type m)))))
+                          " }")))
       :struct (let [fs (nth ty 1)]
                 (if (empty? fs)
                   "struct {}"
-                  (str "struct { " (str/join "; " (for [f fs]
-                                                    (str (if (:embedded f) "" (str (:name f) " ")) (rt-name (:type f))
-                                                         (when (:tag f) (str " " (pr-str (c/value-text (:tag f))))))))
+                  (str "struct { "
+                       (str/join "; " (for [f fs]
+                                        (let [nm (:name f)
+                                              nq (if (and link? (not (t/exported? nm))) (str (qual (:pkg f) nil) "." nm) nm)
+                                              ;; the name the embedded type gives: the field's own unless an alias renamed it
+                                              et (let [e (t/canon (:type f))] (if (and (vector? e) (= :pointer (nth e 0))) (t/canon (nth e 1)) e))
+                                              ei (when (t/named? et) (t/info et))]
+                                          (str (cond (not (:embedded f)) (str nq " ")
+                                                     (not link?) ""
+                                                     (and ei (= nm (sym-name ei true))
+                                                          (or (t/exported? nm) (and (:pkg ei) (= (main-path (:pkg ei)) (qual (:pkg f) nil))))) ""
+                                                     :else (str nq " = "))
+                                               (text (:type f))
+                                               (when (:tag f) (str " " (pr-str (c/value-text (:tag f)))))))))
                        " }")))
       (tstr ty)))))
 
-(defn- rt-sig
-  "A signature's text as gc's runtime writes it: (params) results."
-  [[_ ps rs variadic]]
-  (str "(" (str/join ", " (map-indexed (fn [i p] (if (and variadic (= i (dec (count ps)))) (str "..." (rt-name (nth p 1))) (rt-name p))) ps)) ")"
-       (case (count rs)
-         0 ""
-         1 (str " " (rt-name (first rs)))
-         (str " (" (str/join ", " (map rt-name rs)) ")"))))
+(defn rt-name "A type's text in an instance's name (cmd/compile's LinkString): type-text's first mode." [ty] (type-text ty true))
+
+(defonce ^{:private true :doc "What each text of an interface literal names, by LinkString (iface-text)."}
+  iface-texts (java.util.concurrent.ConcurrentHashMap.))
+
+(defn- iface-text
+  "The name goi's runtime is given for interface literal type ty: the key it interns the type by and the text of its messages.
+  gc's own text; when another type has it already (one of a package of the same name), its LinkString after it."
+  [ty]
+  (let [d (type-text ty false) l (rt-name ty) o (.putIfAbsent ^java.util.concurrent.ConcurrentHashMap iface-texts d l)]
+    (if (or (nil? o) (= o l)) d (str d " (" l ")"))))
 
 (defn- sym-name
   "A named type's symbol as gc's noder names it (reader.go's mangle): its name, then in brackets
