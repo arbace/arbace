@@ -1202,12 +1202,30 @@
           (nil? (:bytes r)) (str (or (:error r) (:what r)))
           (some #(= ".debug_str" (:name %)) (:sections (elf/read-object (:bytes r)))) "the compressed section is in the executable")))
 
+(defn- unsampled
+  "What a table T has wrong before anything is built, or nil: its controls whose program :sample does not have, each named with its program.
+  A run without `all` builds the sample alone, and such a control fails for want of its program, not for what it is about (main 12-23:
+  18 rows of mach-flat-amd64.edn, 14 controls on them). :state and :values are built always."
+  [{:keys [sample controls]}]
+  (let [has (into #{:state :values} sample)]
+    (when-let [cs (seq (for [[nm _ k] controls :when (not (has k))] (str "\"" nm "\" stands on " k)))]
+      (str "the table's :sample does not have the program of " (count cs) " of its controls: " (str/join "; " cs)))))
+
+(defn- unsampled-problem
+  "What is wrong with `unsampled` on table T, or nil: T with the program of its first control on a program taken out of :sample is refused by
+  the names of both."
+  [{:keys [controls] :as t}]
+  (when-let [[nm _ k] (first (remove (fn [[_ _ k]] (keyword? k)) controls))]
+    (let [w (str (unsampled (update t :sample #(remove #{k} %))))]
+      (when-not (and (str/includes? w (str "\"" nm "\"")) (str/includes? w (str k))) (str "not refused by its names: " (pr-str w))))))
+
 (defn check
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS SEEN] ...], PROBLEM nil when it is as
   recorded, SEEN how much of its reference a run compared ({:bytes :lines :statuses}, the controls' none). Where this processor is the instruction
   set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
-  (let [{:keys [crop state values sample programs controls compressed lacks counts linux-start] most :lines} (read-string (text data)) isa (asm/isa-of crop)
+  (let [{:keys [crop state values sample programs controls compressed lacks counts linux-start] most :lines :as t} (read-string (text data)) isa (asm/isa-of crop)
+        _ (when-let [w (unsampled t)] (throw (ex-info w {:asm/class :table})))
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
         base (fn [p] (last (str/split p #"/")))
         [state-file functions] state
@@ -1252,6 +1270,7 @@
         cdir (str work "/controls")
         _ (.mkdirs (java.io.File. cdir))]
     (concat
+     [["a table whose sample lacks a control's program" (unsampled-problem t) nil]]
      (when compressed [["an object with a compressed debug section" (compressed-problem isa work) nil]])
      (case runs
        :runs (concat (for [k [:state :values] :let [[n judge] (of k)] :when n] (itself work n judge))

@@ -31789,6 +31789,10 @@ line that closes it, not the judge's (mach$ecall, the hooks' hosts, the start), 
 with them (arm64's identity row: 813 lines of the whole text against its 718, the program's own 131). A row whose text has no line of its
 own functions counted fails by that. Control `:identity-kept` (the identity row's own function 137 lines, above its 134).
 
+A table of the three (mach-flat-riscv64, -amd64, -arm64) is refused as it is read, before anything is built, when a control stands on
+a program its `:sample` does not have, the control and the program named (crt-silent-1223; 17 controls stood so on 2026-12-23, failing for
+want of a program not built); each run plants one such control in its own table and must see it refused.
+
 `test/core/kernel/mach-flat-riscv64.edn` says what each must give:
 
 - **`mach-riscv64-state.s`**: eight functions, each called with every register seeded; the 31 registers and 32 words of memory each leaves are held to
