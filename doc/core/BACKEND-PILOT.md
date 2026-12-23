@@ -4644,6 +4644,11 @@ emission's own list, which left a global of `.init_array` out without a word. Th
 (llvm-init, llvm-init-array, llvm-va-silent, llvm-va-libc) with two controls, the second module's constructors left out and a priority changed; `llvm-composed-cxx.txt` is C++'s (llvm-rt-eh,
 llvm-rt-message, llvm-rt-init, llvm-rt-tls-throw), with C++'s lowered runtime.
 
+**Runs** (2026-12-23, a loaded host). Composed: C's four fixtures and two controls; C++'s four, llvm-rt-init with status 3 and llvm-rt-tls-throw with 9 (216 s, 1.9 GB, the library read). With the
+program's call left to libsupc++'s `__cxa_thread_atexit`, the exception is lost again: `joined`, `end`, status 0. Direct, both runtimes' keys moved: llvm-init, llvm-init-array, llvm-rt-eh,
+llvm-rt-init, llvm-rt-tls-throw and samples/io on the evaluator and natively, with three controls. `llvm-direct` over two modules and all its fixtures and controls: status 0. Not run: Rust's programs,
+cppi's own lists, llvmi's AOT, arm64.
+
 > **CR12-P117. A thread_local's destructor.** (a) libstdc++'s `atexit_thread.cc` replaced, a file for each road. (b) The program's `__cxa_thread_atexit` named to the layer's, as its `atexit` is, one
 > trampoline for both roads and for cppi. Built: (b); (a), of native-runtime-1222, is removed. Not ruled.
 >
