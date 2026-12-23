@@ -599,13 +599,13 @@
      :insys insys}))
 
 (defn- written
-  "What a system call that succeeds writes into its program's memory, [[NUMBER ARGUMENT BYTES] ...], by x86-64's numbers; BYTES a number, [ARGUMENT] or :result. ioctl
-  is TIOCGWINSZ's; what a call not here writes keeps the marks that stood there, and a read of it traps (§46.9)."
+  "What a system call that succeeds writes into its program's memory, [[NUMBER ARGUMENT BYTES WHEN] ...], by x86-64's numbers; BYTES a number, [ARGUMENT] or :result; WHEN,
+  [ARGUMENT NUMBER], what an argument must be: of ioctl's requests TIOCGWINSZ alone. No more than Linux writes, or what stood there would be read; what a call not here writes keeps the marks that stood there, and a read of it traps (§46.9)."
   [crop]
   (let [stat (if (= crop :asm-amd64) 144 128)]
     [[0 1 :result] [17 1 :result] [45 1 :result] [318 0 :result] [79 0 :result] [89 1 :result] [267 2 :result] [217 1 :result]
-     [4 1 stat] [5 1 stat] [6 1 stat] [262 2 stat] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8]
-     [228 1 16] [229 1 16] [96 0 16] [63 0 390] [22 0 8] [293 0 8] [97 1 16] [302 3 16] [98 1 144] [131 1 24] [61 1 4]]))
+     [4 1 stat] [5 1 stat] [6 1 stat] [262 2 stat] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8 [1 0x5413]]
+     [228 1 16] [229 1 16] [96 0 16] [63 0 390] [22 0 8] [293 0 8] [97 1 16] [302 3 16] [98 1 144] [131 1 24]]))
 
 (def ^:dynamic *arguments*
   "Whether the program takes its command line from the evaluator's (CRS23 mach-real-arm64): main(argc, argv) copies each argument's
@@ -647,7 +647,7 @@
                  (:functions sc)
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
-                  (list 'code (get (:fn p) "ecall") (+ (if signals 10 2) (if (get (:fn p) :holes) 1 0)) 0 0 0 0 []
+                  (list 'code (get (:fn p) "ecall") (+ (if signals 10 2) (if (get (:fn p) :holes) 2 0)) 0 0 0 0 []
                         (list 'do (vec (concat
                                         [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1)))]
                                         (for [[a b] (sort calls)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i a)) (list 'do [(eff (list 'is 1 (list 'i b)))])))
@@ -698,12 +698,13 @@
                                                                 gives (fn [a n] (eff (list 'call (list 'fnref h) [(list 'ai a) (list 'ai n) '(ai (i 1)) (list 'ai (cell :holes))])))
                                                                 is? (fn [nr] (list 'cmp "eq" "i64" '(il 1) (list 'i nr))) iov (list 'adds (arg 1) (list 'il k) 16)]
                                                             (when-do (list 'cmp "ge" "i64" res '(i 0))
-                                                                     (list 'do (vec (for [[nr at n] (if (= flat/*mutant* :written-unseen) [[0 1 :result]] (written crop))]
-                                                                                      (when-do (is? nr) (gives (arg at) (cond (= n :result) res (vector? n) (arg (first n)) :else (list 'i n)))))))
-                                                                     ;; readv: each of its places whole, as far as what came goes
-                                                                     (when-do (is? 19) (eff (list 'is k '(i 0)))
+                                                                     (list 'do (vec (for [[nr at n [w v]] (if (= flat/*mutant* :written-unseen) [[0 1 :result]] (written crop))]
+                                                                                      (when-do (if w (list 'bin "and" "u64" (is? nr) (list 'cmp "eq" "u64" (arg w) (list 'i v))) (is? nr)) (gives (arg at) (cond (= n :result) res (vector? n) (arg (first n)) :else (list 'i n)))))))
+                                                                     ;; readv: its places in turn, as far as what came goes
+                                                                     (when-do (is? 19) (eff (list 'is k '(i 0))) (eff (list 'is (inc (long k)) res))
                                                                               (list 'loop (list 'cmp "lt" "u64" (list 'il k) (arg 2)) nil
-                                                                                    (list 'do [(gives (ld iov) (ld (plus iov 8))) (eff (list 'is k (u64 "add" (list 'il k) '(i 1))))]) 0)))))
+                                                                                    (let [left (list 'il (inc (long k))) len (ld (plus iov 8)) n (if (= flat/*mutant* :readv-whole) len (list 'if (list 'cmp "lt" "u64" left len) left len))]
+                                                                                      (list 'do [(gives (ld iov) n) (eff (list 'is (inc (long k)) (u64 "sub" left n))) (eff (list 'is k (u64 "add" (list 'il k) '(i 1))))])) 0)))))
                                                 ]
                                           ;; with a handler: rt_sigaction and rt_sigreturn its own, the signals kept for the call's end delivered after its result
                                           (if signals
