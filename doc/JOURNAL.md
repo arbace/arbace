@@ -2237,3 +2237,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author:** three findings cured; 116 programs held to gcc -static. 130 link cases compiled ahead of time are equal to gcc's.
 - **Lua 5.4** (c-real-2-1223, in work) is byte for byte gcc's on ci, its Go, the core's Go, the flat evaluator, the native image and the amd64 executable.
 - **Owed at the final proofs:** C++'s essential check and Rust's own programs with this link (their runtimes are built once, at the final head).
+
+## 2026-12-23 17:07 UTC: Real programs as riscv64 machine code: zlib, and a program of floats (mach-real-riscv64-1223)
+
+- **What:** zlib 1.2.11's example and minigzip, compiled by the pinned clang, assembled and linked by Arbace's own assembler and linker with musl, lowered to the core and run: 14 cases, 139,192 bytes compared, none different. There is no riscv64 processor here, so the reference is Arbace's RISC-V emulator, which every summary names; the outputs also equal those of the same C on this host's processor. A program of floats (printf, strtod, libm, qsort, rounding modes, 128-bit products) is equal too, 3,305 bytes.
+- **What it needed:** ioctl, openat, readv, unlinkat, mremap, fcntl and clock_gettime handed on, each with its count of arguments and what it writes; an mremap to a fixed place traps by name. Each program that the flat judge runs has a directory of its own, so none leaves files in the checkout.
+- **Read by a non-author** (sixteen programs run): no unseen write and no wrong value.
+- **Judged:** the scoped rows of amd64 and riscv64, 0 failed; the compile check at the landing, 52 sources, 0 failed.
+- **Next:** longjmp, which Lua's errors need (mach-longjmp-1223, in work).
