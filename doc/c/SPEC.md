@@ -1390,7 +1390,11 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   Its family 7 (decision 86, gcc's and clang's answer data/885z x3: `double d = __builtin_nan ("1");`'s low byte 1; 884-run's
   row): a double's payload is kept, real_nan's number in the significand's low bits under the quiet bit (`nan-payload`:
   0x7ff8000000000001); a tag with a sign or a number from 2^51 up, and `__builtin_nanf`'s and `__builtin_nanl`'s payloads,
-  keep the base's payload 0 (no answer: the VM's probes 885z f7e to f7g and f7j). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
+  keep the base's payload 0 (no answer: the VM's probes 885z f7e to f7g and f7j). The checker's value is that double; the builder builds every NaN builtin's call,
+  and a negation, unary plus or cast of one (`nan-builtin-tree?`, the 12-22 sweep's row 14), from its own node with the
+  payload of every format (`nan-node`), never from the checker's constant, so `static long double s = -__builtin_nanl ("0x123")`
+  keeps 0x123 and `(double)__builtin_nanl ("0x12345678")` its top bits, 0x7ff800000002468a, as real.cc folds them (control:
+  test/c/run/nanl-payload.c). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
   before), `" -017"` (f5b) and `__builtin_nanf ("7") != __builtin_nanf ("7")` (f5d) fold, `"08"` (f5c) does not. The comparison is a constant
   (`:v`) only when every part of both operands is a constant. Its family 7 (decision 86, gcc 15.2's answer data/885z f1d,
   `double d = 1.0; ... if (d + 1.0i == 2.0i)`, 5; clang keeps `nowhere`; 884-run's row): where a part is none (a part
@@ -2385,10 +2389,13 @@ judge test of `bin/ci judge-test`, test/c/judge/):
   evaluated, `G * setg (z)` with G's old value, with one exception, gcc's own (fold-const.cc's tree_swap_operands_p, a variable
   last): a left operand that names a variable of the operation's own type is read AFTER the right one in `+`, `*`, `==` and `!=` of two
   complex operands and in a floating variable + a complex; `-`, `/`, a member, an element or a converted variable are read first.
+  The left operand's type alone is asked, so `z + gf ()` with z a double complex and gf a float complex reads z after the call,
+  gcc's 44 9 (review-c2r-481-1222's finding 6; c-order-1222).
   That is gcc's -O0 order for these forms, not for all: a unary operator before the variable (`-G + setg (5)`, `+G + setg (5)`,
   `-(-G) + setg (5)`, which gcc folds to an operation of G itself) and a local a nested function changes (`l - set (5)`, `l / set (5)`)
   gcc reads last, ours first; and `setg (5) / -G` has an imaginary part of +0 in gcc (its sign likely moved to the dividend: not
-  established), of -0 here. (gcc does so with scalars too, `G + f ()`: ci reads those left to right, not changed here.) A compound assignment's right
+  established), of -0 here. Scalars take the same rule since c-order-1222 (the user's ruling of
+  2026-12-22: C's plain scalar operands follow gcc's order): `g + f ()` reads g after the call, gcc's 103 (`swap-late?`, §13.3). A compound assignment's right
   operand is evaluated, and its value kept, before the left one is read: a complex and a wide one as the others.
 - **An integer beside `_Complex _Float16`** is converted to float, in which the operation is computed (complex-mixed-run: `h + 2049` is
   2050 as gcc's, not 2048).
@@ -2623,10 +2630,25 @@ truncated value modulo 2^64, a NaN or an infinity 0), where float and double wer
 gcc's run recorded). The oracle tier's C records (test/c/ref-gcc15.edn: gcc's runs, their status, output digest and
 first line) hold no run of a program made to show a long double's conversion out of range, so the long double column is
 read from gcc's source, not its output; its run is owed to the oracle tier (test/c/run/ftoi-x86.c under gcc 15.2 -O0).
-`_Float128` and the decimal types keep crt's `Uint64` (gcc calls libgcc's `__fixtf*` and `__bid_fix*` for them, not
-modelled), and a narrow `_BitInt` (outside gcc's table) converts as `int` does. The native pilot (doc/core/BACKEND-PILOT.md)
+A `_Float128` converts as gcc calls libgcc for it (the 12-22 sweep's row 4; before, crt's `Uint64`, the truncation's low
+bits: `(int)(1e10F128 * one)` was 1410065408): `expand_fix` has no TFmode instruction, so a target of 32 bits or fewer takes
+`__fixtfsi` or `__fixunstfsi` (a narrower one converted to SImode first, its signedness kept, then its low bits) and a 64-bit
+one `__fixtfdi` or `__fixunstfdi`. Those are soft-fp's `_FP_TO_INT`: truncation; out of range, an infinity or a NaN the end
+of the range on the operand's sign (an unsigned conversion's 0 for a negative operand) with FE_INVALID; else FE_INEXACT for
+a fraction dropped. Its place is ci's `WFix` over crt's `QFix`, which W2I, cf2g's programs, the flat table's `w2i` and cgo's
+Go call (the native pilot refuses the conversion, as before; c2r's own translation is its slice's). Control:
+test/c/run/q128-to-int.c (its own verdict, which gcc 15.2's run gives too). The decimal types keep crt's `Uint64` (gcc
+calls `__bid_fix*`, not modelled), and a narrow `_BitInt` (outside gcc's table) converts as `int` does. The native pilot (doc/core/BACKEND-PILOT.md)
 emits the same table: arm64's `gen-f2i` (CR12-P35) and `gen-x87-fix` (the x87 column, from the value's exponent and
-significand), amd64's wide class its step (CR12-A13). This is x86-64's rule on every host; an arm64 C target would need its
+significand), amd64's wide class its step (CR12-A13). Each conversion that gives its integer
+indefinite value (or the unsigned 64-bit sequence's 0 past 2^64) raises FE_INVALID, as `cvttsd2si` and `fistp` do: crt's
+FFlags, set by ci's `cvtt64` and `cvtt32` and crt's `Fist` and `FistU64` (the 12-22 sweep's row 5; before, no flag:
+`(int)1e30` with `fetestexcept(FE_INVALID)` 0, gcc's 1); a value truncated into range raises none, and FE_INEXACT is not
+raised by these conversions (nor by ci's double arithmetic). The native pilot follows: arm64's `gen-f2i` and `gen-x87-fix`
+raise it on their indefinite paths (fcvtzs never runs there); amd64's `gen-f2i` when cvttsd2si's result is the indefinite
+value and the operand is a NaN, below the range, or past its upper end, and its `x87-to-int!` from the x87's own IE
+(cleared on the u64 path of 2^63 to 2^64); the control `--f2i-no-invalid` drops it. Control: test/c/run/ftoi-invalid.c
+(its own verdict, which gcc 15.2's run gives too). This is x86-64's rule on every host; an arm64 C target would need its
 own column (A64's `fcvtzs`/`fcvtzu` saturate, a NaN 0; long double there is binary128, libgcc's `__fixtfdi`); none is made.
 
 **A constant's conversion** (decided, queue 814, review 814's H1; carried as recommended, a non-author's review to follow)
@@ -2689,11 +2711,10 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
 
 - **The order of evaluation** of operands and arguments (6.5.1). **A call's arguments right to left**, the order gcc 15.2's
   `-O0` code takes on x86-64 (measured: `g(f(1), f(2), f(3))` calls `f(3)`, `f(2)`, `f(1)` under gcc at `-O0` and `-O2`, `f(1)` first
-  under clang 23). **The operands of an operator left to right**, which is ci's order and not always gcc's: gcc's `-O0` reads a
+  under clang 23). **The operands of an operator in gcc's order**, which is left to right but for one case: gcc's `-O0` reads a
   variable operand after the other one where fold-const.cc's tree_swap_operands_p puts the variable last (`G + f ()` reads G after
-  f's call). ci follows gcc there for complex operands only (§11.2, "The operands' order"; arbace/c/build.ae's `reads-late?`) and
-  reads plain scalars left to right. Ruled (the user, 2026-12-22 21:31 UTC): plain scalars follow gcc's order; ci reads them left to right
-  until c-order-1222.
+  f's call). ci follows gcc there, for complex operands and for plain scalars (§11.2, "The operands' order"; arbace/c/build.ae's
+  `reads-late?` and `swap-late?`): the user's ruling of 2026-12-22 21:28 UTC, built by c-order-1222.
   The alternative is CS31's.
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
