@@ -45,21 +45,30 @@ wd_eval() {
 }
 
 # wd_managed W: the units compiled (bin/lib/core/managed-wasm run, its own lock and directory .tmp/core-mcwasm/run; WD_MANAGED_MUTANT
-# the compiler's planted fault, MANAGEDC_MUTANT): W/managed.log
+# the compiler's planted fault, MANAGEDC_MUTANT): W/managed.log, and the run's rows and units copied at once into W/managed (another
+# run of managed-wasm, after its lock, writes the same directory: a judge that read it later read that run's rows)
 wd_managed() {
-  local w=$1
+  local w=$1 mc=$root/.tmp/core-mcwasm/run
   cut -f2 "$w/s/scripts.list" | sed "s#^$root/##" > "$w/managed.txt"
+  rm -rf "$w/managed"; mkdir -p "$w/managed/units"
   MANAGEDC_MUTANT=${WD_MANAGED_MUTANT:-} "$root/bin/lib/core/managed-wasm" run --only "$w/managed.txt" > "$w/managed.log" 2>&1
   echo $? > "$w/managed.rc"
+  cp "$mc/compiled/rows.core" "$w/managed/" 2>/dev/null; cp "$mc"/src/*.unit "$w/managed/units/" 2>/dev/null
+  return 0
 }
 
 # wd_flat W: each script one program on the flat dialect, evaluated and native ($work/wasm-flat; WD_FLAT_NATIVE= evaluated only,
-# WD_FLAT_MUTANT the lowering's planted fault, wasm-flat's --mutant): W/flat.log
+# WD_FLAT_MUTANT the lowering's planted fault, wasm-flat's --mutant): W/flat.log, the rows copied at once into W/flat/SIDE
 wd_flat() {
-  local w=$1
+  local w=$1 side
   cut -f2 "$w/s/scripts.list" | sed "s#^$root/##" > "$w/flat.txt"
+  rm -rf "$w/flat"
   (. "$root/bin/lib/core/wasm-flat"; run_wasm_flat --only "$w/flat.txt" ${WD_FLAT_NATIVE---native} ${WD_FLAT_MUTANT:+--mutant "$WD_FLAT_MUTANT"}) > "$w/flat.log" 2>&1
   echo $? > "$w/flat.rc"
+  for side in eval native; do
+    mkdir -p "$w/flat/$side"; cp "$work/wasm-flat/$side/rows.edn" "$w/flat/$side/" 2>/dev/null
+  done
+  return 0
 }
 
 # wd_judge W ROUTES: every route's rows that do not pass (W/faults.tsv: ROUTE SCRIPT ROW WHY) and its refusals by class
@@ -67,7 +76,7 @@ wd_flat() {
 # (the probe's, else the eval route's): a route that gives fewer, a refused row counted as a row, has a fault for each script
 # that lacks some (wasm-diff-1223's fault 1: a route that gave no rows passed); a route that gives none is one fault
 wd_judge() {
-  local w=$1 routes=$2 mc=$root/.tmp/core-mcwasm/run fl=$work/wasm-flat side ref
+  local w=$1 routes=$2 side ref
   : > "$w/faults.tsv"; : > "$w/refused.tsv"
   ref=$w/probe/rows.wai; [ -s "$ref" ] || ref=$w/eval/rows.wai
   # wd_names ROWS: the names of ROWS's commands' rows (testsuite/NAME#K), sorted
@@ -87,14 +96,14 @@ wd_judge() {
     [ -f "$w/eval/units.raw" ] && awk -F'\t' '$2 == "-" { c = $3; sub(/[: ].*/, "", c); n[c]++ } END { for (k in n) print "lower\t" k "\t" n[k] }' "$w/eval/units.raw" >> "$w/refused.tsv" ;;
   esac
   case ",$routes," in *,managed,*)
-    wd_bad managed "$mc/compiled/rows.core"
-    [ -s "$mc/compiled/rows.core" ] || grep -m3 'managed-wasm: \|error' "$w/managed.log" | sed 's/^/        /'
-    cat "$mc"/src/*.unit 2>/dev/null | awk -F'\t' '$3 != "ok" { c = $3; sub(/^managedc: /, "", c); gsub(/ \(id [0-9]+\)/, "", c); sub(/ *[{:].*/, "", c); gsub(/ /, "_", c); n[c]++ } END { for (k in n) print "managed\t" k "\t" n[k] }' >> "$w/refused.tsv" ;;
+    wd_bad managed "$w/managed/rows.core"
+    [ -s "$w/managed/rows.core" ] || grep -m3 'managed-wasm: \|error' "$w/managed.log" | sed 's/^/        /'
+    cat "$w"/managed/units/*.unit 2>/dev/null | awk -F'\t' '$3 != "ok" { c = $3; sub(/^managedc: /, "", c); gsub(/ \(id [0-9]+\)/, "", c); sub(/ *[{:].*/, "", c); gsub(/ /, "_", c); n[c]++ } END { for (k in n) print "managed\t" k "\t" n[k] }' >> "$w/refused.tsv" ;;
   esac
   case ",$routes," in *,flat,*)
     for side in eval ${WD_FLAT_NATIVE-native}; do
-      wd_bad "flat-$side" "$fl/$side/rows.edn"
-      [ -f "$fl/$side/rows.edn" ] && grep ' :refused "' "$fl/$side/rows.edn" | sed 's/.* :refused "\([^:"]*\).*/\1/' | sort | uniq -c | awk -v r="flat-$side" '{ print r "\t" $2 "\t" $1 }' >> "$w/refused.tsv"
+      wd_bad "flat-$side" "$w/flat/$side/rows.edn"
+      [ -f "$w/flat/$side/rows.edn" ] && grep ' :refused "' "$w/flat/$side/rows.edn" | sed 's/.* :refused "\([^:"]*\).*/\1/' | sort | uniq -c | awk -v r="flat-$side" '{ print r "\t" $2 "\t" $1 }' >> "$w/refused.tsv"
     done ;;
   esac
   return 0
