@@ -35,7 +35,8 @@
   (:require [arbace.kernel :as k]
             [arbace.kernel.bound :as bound]
             [arbace.kernel.enc :as enc]
-            [arbace.string :as str]))
+            [arbace.string :as str]
+            [arbace.walk :as walk]))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the draw: a 31-bit LCG, so that a seed is the same program on every host
@@ -64,6 +65,19 @@
 ;; every executor (main's op-corners finding, the slice op-fcv-1223, not landed at this writing). The NaNs are this quiet one and, at
 ;; f32, float32's quiet NaN (0x7FC00000); draw a signaling one only once op-fcv-1223 has ruled what the conversion keeps.
 (def qnan "The one quiet NaN: payload 1, the worlds' own (Go's math.NaN(), jsi's NaN, OCaml's nan; CR8-T20)." (Double/longBitsToDouble 0x7FF8000000000001))
+;; Other quiet NaNs at f64 (a51b's F1, 2026-12-23): a world or a boundary that made every NaN its own canonical one would give back
+;; qnan, which the reference expects, and pass unseen. A program's NaNs at f64 are therefore a payload of its own, then the sign
+;; bit set, then qnan (its first, second, third NaN, and so on in turn; *nans* counts them, the draw's stream unchanged). The
+;; Haskell programs keep qnan alone (their dumps were made before this cure, §50.7). At f32 the NaN stays float32's quiet one (cross):
+;; a float32 keeps a payload's high bits only, and these payloads are in the low ones.
+(def nan-bits "The f64 NaNs a program draws in turn." [0x7FF8000000000ABC (unchecked-long 0xFFF8000000000001) 0x7FF8000000000001])
+(declare ^:dynamic *hs-at*)
+(def ^:dynamic *nans* "The f64 NaNs drawn so far in the program being drawn (an atom; nil: qnan alone)." nil)
+(defn- nan-of "The NaN drawn in place of qnan at f64: the next of nan-bits." [v]
+  (if (and *nans* (nil? *hs-at*) (Double/isNaN v))
+    (Double/longBitsToDouble (nth nan-bits (mod (dec (swap! *nans* inc)) (count nan-bits))))
+    v))
+(defn qnan? "Whether v is qnan, bit for bit." [v] (and (double? v) (= (Double/doubleToRawLongBits v) 0x7FF8000000000001)))
 (def ^:private f64s [0.0 -0.0 Double/POSITIVE_INFINITY Double/NEGATIVE_INFINITY qnan 1.5 -2.75 Double/MAX_VALUE
                      (- Double/MAX_VALUE) Double/MIN_VALUE (- Double/MIN_VALUE) 2.2250738585072014E-308 1.0E300 -1.0E-300 0.1 1.0])
 (def ^:private f32s [0.0 -0.0 Double/POSITIVE_INFINITY Double/NEGATIVE_INFINITY qnan 1.5 -2.75 3.4028234663852886E38
@@ -88,7 +102,7 @@
     :int (draw-int-value r t)
     :bool (pick r [true false])
     ;; the edges (the zeros, the infinities, the NaN) half the time
-    :float (pick r (if (zero? (ri r 2)) (subvec (if (= t 'f32) f32s f64s) 0 5) (if (= t 'f32) f32s f64s)))
+    :float (cond-> (pick r (if (zero? (ri r 2)) (subvec (if (= t 'f32) f32s f64s) 0 5) (if (= t 'f32) f32s f64s))) (= t 'f64) nan-of)
     :char (pick r cps)
     :string (pick r strings)
     :bytes (pick r byteses)
@@ -170,8 +184,14 @@
     :result (let [[tag x] v] (unsent w (if (= tag :ok) (second t) (nth t 2)) x))
     nil))
 
-(defn writes? "Whether world w writes value v of type t as a literal of its own: JavaScript writes a BigInt past 2^53 - 1." [w t v]
-  (or (= w "js") (fits? w t v)))
+(defn writes?
+  "Whether world w writes value v of type t as a literal of its own: JavaScript writes a BigInt past 2^53 - 1, but no NaN other
+  than qnan: jsi carries a NaN through a typed array as one encoding (ECMA-262's NumericToRawBytes leaves it to the engine), so a
+  literal of a NaN's bytes is its own NaN (§50.5 (m))."
+  [w t v]
+  (if (= w "js")
+    (not-any? #(and (double? %) (Double/isNaN %) (not (qnan? %))) (tree-seq coll? seq v))
+    (fits? w t v)))
 
 
 (defn cross "Value v of type t as a world holds it after a crossing: an f32's NaN float32's quiet NaN, of payload 0 as a float64
@@ -271,7 +291,7 @@
   (case (kind t)
     :int (str v)
     :bool (if v "True" "False")
-    :float (cond (Double/isNaN v) (str "memoryview(bytearray((" (Double/doubleToRawLongBits v) ").to_bytes(8, \"little\"))).cast(\"d\")[0]") (= v Double/POSITIVE_INFINITY) "float(\"inf\")" (= v Double/NEGATIVE_INFINITY) "float(\"-inf\")"
+    :float (cond (Double/isNaN v) (str "memoryview(bytearray((" (Long/toUnsignedString (Double/doubleToRawLongBits v)) ").to_bytes(8, \"little\"))).cast(\"d\")[0]") (= v Double/POSITIVE_INFINITY) "float(\"inf\")" (= v Double/NEGATIVE_INFINITY) "float(\"-inf\")"
                  :else (ddigits v))
     :char (str "\"" (py-str [v]) "\"")
     :string (str "\"" (py-str v) "\"")
@@ -1037,9 +1057,10 @@
 
 (defn program "COUNT chains of family drawn from seed (depth's at most 3, each 10,000 calls deep): {:chains :refused}, the refused
   (by the SPEC's name) apart." [family seed cnt]
-  (let [r (rng seed)
-        all (mapv #(draw-chain r family %) (range 1 (inc (if (= family :depth) (min cnt 3) cnt))))]
-    {:chains (vec (remove refused-by-name all)) :refused (vec (filter refused-by-name all))}))
+  (binding [*nans* (atom 0)]
+    (let [r (rng seed)
+          all (mapv #(draw-chain r family %) (range 1 (inc (if (= family :depth) (min cnt 3) cnt))))]
+      {:chains (vec (remove refused-by-name all)) :refused (vec (filter refused-by-name all))})))
 
 (defn write-program [root family seed cnt dir nm]
   (let [{:keys [chains refused]} (program (keyword family) seed cnt)
@@ -1047,7 +1068,8 @@
         ids (into {} tt)
         tid #(or (ids %) (throw (ex-info (str "bounddiff: no id for " (pr-str %)) {})))
         absd (str root "/" dir)
-        show (fn [c] (k/pr-data (cond-> c (contains? c :a0) (update :a0 #(cross 'f64 (if (and (double? %) (Double/isNaN %)) 'NaN %))))))]
+        ;; a NaN shown as NaN (qnan) or NaN/BITS (the others, §50.5 (i)), at any depth
+        show (fn [c] (k/pr-data (walk/postwalk #(if (and (double? %) (Double/isNaN %)) (if (qnan? %) 'NaN (symbol (str "NaN/" (Long/toHexString (Double/doubleToRawLongBits %))))) %) c)))]
     (.mkdirs (java.io.File. absd))
     (spit (str absd "/" nm ".scm") (scheme-text chains tid tt))
     (spit (str absd "/" nm ".ml") (ocaml-text chains tid tt))

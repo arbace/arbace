@@ -32756,7 +32756,10 @@ The values are those of the brief:
   each (OCaml's int, ±2^62; JavaScript's exact Number, ±(2^53 − 1)). OCaml's literal of an int is ocamlc's: the minimum with its
   minus the constant's own, max + 1 as written (ocamlc reads it as the minimum, PR#4210; §50.5 (a)), and past those, where the
   reference traps before OCaml could hold the value, `(assert false)`;
-- f32 and f64 with ±0.0, the infinities and one quiet NaN (payload 1, the worlds' own; an f32 NaN crosses as payload 0, CR8-T20);
+- f32 and f64 with ±0.0, the infinities and quiet NaNs: at f64 a program's NaNs are in turn payload 0xABC, the sign bit set
+  (0xFFF8000000000001) and qnan (payload 1, the worlds' own; §50.5 (i)); at f32 float32's quiet NaN, which crosses as payload 0
+  (CR8-T20). JavaScript at hop 0 writes qnan alone (§50.5 (m)), and the Haskell programs keep qnan alone (§50.7). No signaling
+  NaN is drawn (op-fcv-1223);
 - chars, and strings with NUL, non-ASCII, astral and empty;
 - bytes;
 - lists, tuples, records, options, results and enums, nested to depth 3.
@@ -32796,6 +32799,8 @@ The generator computes every row, the traps included. A trap's row is `K trap HE
 A chain whose type a world of it has no form for (§36.19's world-forms) is drawn apart, refused by the SPEC's name: an option of an
 option where JavaScript (CR8-T4) or Python (CR8-T13) is a side; in the Haskell programs (§50.7) also a list of chars (CR8-H18)
 and a tuple of a size Haskell's edge does not have (CR8-H15). The table is the reference's own (`spec-forms`), not the check's.
+CR8-H15 is in the table but never drawn: the draw's tuples have 2 or 3 members, sizes Haskell's edge has (a51b's F3). Its rule
+waits for a draw of other sizes, which would move the Haskell programs' modules (§50.7).
 The check (bound's boundary-problems over NAME-refused.core) must give each import whose signature holds the type one problem a
 world of the import and a type that world has no form for, its text the SPEC's (NAME.refusals). Everything else is a fault:
 - a row that differs from the reference's, a missing row, an extra row;
@@ -32816,7 +32821,7 @@ the check's.
 
 ### 50.4 The plants, the judge's mutants and the kept check
 
-**The planted faults** (`--plant P`): each must make the set report a fault. The four in the boundary patch the batch's own copy
+**The planted faults** (`--plant P`): each must make the set report a fault. The five in the boundary patch the batch's own copy
 of coreworlds' print, never the checkout:
 
 | Plant | Where | What it does |
@@ -32824,28 +32829,34 @@ of coreworlds' print, never the checkout:
 | sign-ext | Scheme's lift of a narrow signed int | zero-extends it |
 | nul-cut | JavaScript's lift of a string | cuts it at its first NUL |
 | nan-payload | Python's lower of an f64 NaN | cuts its payload through float32 |
+| nan-canon | Python's lower of an f64 NaN | gives Go's math.NaN() (qnan's bits) for any NaN: a world that keeps no payload (§50.5 (i)) |
 | none-default | Python's lower of an option's none | gives the int 0 |
 | unchanged-hop | the generator | a chain's last hop hands its argument back unchanged, its literal right: the check on the way back must find it |
 
 **The judge's mutants** (BOUND_DIFF_JUDGE_MUTANT): each must be seen.
 - ref-rows: the route's rows replaced by the reference's;
 - drop-row: a missing row not counted;
-- refusal-text: a trap's or a refusal's text not compared.
+- refusal-text: a trap's or a refusal's text not compared;
+- order-blind: a run's rows judged as a set, their order not compared (§50.5 (j)).
 
 **The kept check**: `bin/core-kernel bound-sample bdiff`, in core-bound's step (`bound-diff --kept`). It takes one seed a family
-(test/core/bound/bdiff/kept.tsv) and has no build and no run. Its parts:
+(test/core/bound/bdiff/kept.tsv; callbacks also at seed 19, §50.5 (n)) and the 14 Haskell programs, and has no build and no run.
+Its parts:
 - the generator draws the programs again, each file the digest kept.sha256 holds;
 - the rows a run of each road recorded (P.core.out, P.composed.out, P.refusals.out) are judged against the reference again;
-- the controls, each a fault: every plant's recorded rows (P.PLANT.out, by `--kept --record`); a clean run's last row dropped;
-  a trap's text changed;
+- the controls, each a fault: every plant's recorded rows (P.PLANT.out, by `--kept --record`), each found by the plant's own
+  first fault, the verdict recorded with them (P.PLANT.first, §50.5 (k)); a clean run's last row dropped; two neighbouring rows
+  that differ swapped and a row doubled (§50.5 (j)); a trap's text changed; a chain refused instead of run (its rows removed,
+  refuse-one, each program), a refused chain run instead (rows of its own added, unrefuse-one) and a refusal row gone (refusal-gone,
+  judged unordered), §50.5 (l);
 - the reference side's own controls (main's harness rule 5): a reference with a row no route prints, a missing reference and an
   empty one, each a fault, the last two named as the reference's; and a route's two rows joined by a NUL (nul-row, §50.5 (f)),
   named as a NUL;
 - each judge mutant must pass some control.
 
 Every verdict says how many of the reference's rows it compared; a reference missing, unread or empty compares nothing and is a
-fault by name, never "equal". The kept check takes about 4 s (11:55:58–11:56:02 UTC, 2026-12-23: 7 programs, 15 judged runs, 24
-controls, 3 mutants).
+fault by name, never "equal". The kept check takes about 3 s (15:36:50–15:36:53 UTC, 2026-12-23: 8 programs and the 14 Haskell
+programs drawn, 48 judged rows' files, 31 controls and hs-sources, 4 mutants).
 
 `--kept --record` makes the fixtures: the kept set run on both roads must be clean, then under each plant. Each plant must be
 caught by some kept program; the seeds of kept.tsv are chosen so (aggregates at seed 2: seed 1 has no none through Python).
@@ -32926,6 +32937,65 @@ By the redundancy rule (main, 12-23), a program whose texts the cure leaves byte
 10–309 before and after the cure, with paths normalized, gave 114 changed programs and 186 byte-equal ones, each byte-equal one
 with both runs ok. Only the 114 ran again. The driver's `--seeds` takes a list A,B,... for that.
 
+(i) **A world that makes every NaN its own** (a51b's reading F1 of 02d4e587b5). The draw had one f64 NaN, qnan: payload 1, which
+is Go's math.NaN(), jsi's NaN and OCaml's nan. A world or a boundary that replaced any NaN by its canonical one gave back what the
+reference expected, so it passed unseen. The nan-payload plant was caught only because its float32 cut moves the payload. The
+cure is in the draw: a program's f64 NaNs are in turn payload 0xABC, the sign bit set (0xFFF8000000000001) and qnan. `*nans*`
+counts them, and the draw's stream is unchanged. Each world's literal of a NaN is bit for bit: Scheme's from its bytes, OCaml's
+float_of_bits, Python's from its bytes. JavaScript writes none but its own ((m)), and its check stays Object.is, blind to the
+payload; the next world's check is bit for bit. The chains file shows such a NaN as NaN/BITS. The new plant nan-canon (Python's
+lower gives math.NaN() for any NaN) must be caught:
+- Failing first: the old draws at callbacks seed 1 under nan-canon judged clean: "ok ca1 core: 137 of the reference's rows
+  compared, all equal" (15:25–15:27 UTC). The plant went unseen.
+- After the cure, the kept set catches it (ca1, row 32, its own first fault).
+
+With the new draws the kept set is clean on both roads, and so is the sample after (m) and (n). Every world keeps the payload and
+the sign of an f64 NaN it is handed, JavaScript as a middle hop included (sc40, sc42, er12). Two limits are named:
+- The Haskell programs keep qnan alone, because their dumps were made before this cure. Whether Haskell keeps a payload waits for
+  a second dump round.
+- At f32 the NaN stays float32's quiet one, since these payloads sit in the low bits, which a float32 does not keep.
+
+(j) **The rows' order** (F2). The judge compares a run's rows in order, but no control depended on it: under `--unordered` every
+control still failed. The cure is two controls, built from a clean run's rows: two neighbouring rows that differ, swapped
+(swap-rows), and a row doubled (double-row). The judge mutant order-blind, which judges a run's rows as a set, must pass the swap,
+so it is seen.
+
+(k) **A plant's own fault** (F4). A plant's rows were recorded and accepted as caught by any fault. The cure: `--kept --record`
+writes, beside each plant's rows, the judge's verdict on them, its first fault (P.PLANT.first). The kept check requires that
+exact verdict. The failing-first is a probe with ca1.nan-payload.first holding sc1's sign-ext verdict: "FAIL kept control ca1
+nan-payload: not the plant's own fault". A51b checked the earlier ten plant fixtures by hand, and each one's first differing row
+was the plant's own. One limit stays, now named in the driver: the plants' rows are recorded, and a plant runs against today's
+boundary only under `--record` or `--plant`.
+
+(l) **A floor** (a51b's reading). A program none of whose chains runs, every one refused by name, would judge only the flat world's
+row and say ok. It is now a fault by name ("no chain of it runs"). The failing-first is a probe of the driver's run_one: the old one
+said "ok … 1 of the reference's rows", the new one names the fault. At 24 chains a program it was never met.
+The kept check has the same floor for its programs and the Haskell ones. Main's question (12-23, to every judge's author): does the
+kept check pass when chains are refused instead of run? It does not. Which chains run (P.chains) and which are refused, each with
+the SPEC's name (P.refused), is pinned by kept.sha256. A run's rows are judged row by row, and the check's refusal rows unordered
+both ways, so no count is only printed. Three controls hold this: refuse-one, unrefuse-one and refusal-gone (§50.4). The limit is
+F4's: the kept check judges recorded rows, and only `--record` and the scale runs judge today's boundary refusing live.
+
+(m) **JavaScript can't originate a payload NaN**, a limit of the JavaScript world. It was found by (i)'s sample. 15 programs had
+the same fault on both roads: JavaScript at hop 0 wrote NaN/7ff8000000000abc or the sign NaN, and hop 1 got `arg BAD` (sc10,
+sc28, sc46, sc47, ag21, ag28, ag33, er10, er18, er19, ca10, ca12, ca19, ca20, ca21; reduced: sc10's chain 20, f64, js → scheme).
+The literal was built from the NaN's bytes through a Float64Array. jsi writes one NaN encoding through a typed array,
+0x7FF8000000000000, which ECMA-262's NumericToRawBytes allows: a probe with bin/jsi read and wrote `0,0,0,0,0,0,248,127` each time.
+With JavaScript as a middle hop, the payload and the sign stay judged and kept (sc40, sc42, er12), so the boundary's lift and
+lower of a JavaScript Number keep them. The cure is the generator's: `writes?` says JavaScript writes no NaN but qnan, so a chain
+with JavaScript at hop 0 draws again until it holds none. lit-js stays `NaN`.
+
+(n) **Python's literal of a sign-bit NaN** (the generator). The literal wrote the NaN's bits as a signed long into
+`int.to_bytes`, which raised OverflowError for 0xFFF8000000000001 (er12, chain 23, f64, ocaml → js → py → ocaml → py: hop 2
+trapped `OverflowError: can't convert negative int to unsigned` on both roads). The cure writes the bits unsigned
+(Long/toUnsignedString), and the texts of non-negative bits are unchanged. The kept set gains callbacks at seed 19, whose chain 5
+(ocaml → py → scheme → js) carries the sign NaN through Python, so the cure has its row.
+
+The sample after (m) and (n): of its 50 programs, 27 changed bytes, and only those ran again: 54 runs with 0 faults (15:31–15:43
+UTC). The other 23 are byte-equal, and each was clean in the first run (15:21–15:30).
+
+F3 (CR8-H15 never drawn) is named in §50.2.
+
 No silent wrong value was found in the boundary itself: no row a route printed differed from the reference except where the
 reference was wrong ((b), (c)), and every plant was caught.
 
@@ -32946,7 +33016,26 @@ faults: 43 programs on both roads and 7 batches at the check. After the cure, th
 0 faults (228 runs, 13:08–13:41). The other 186 were byte-equal and keep their verdicts. Every family ended clean, so each stopped
 at 300. Refusals come from the aggregates family only: an option of an option through JavaScript (CR8-T4) or Python (CR8-T13). A
 refused chain is not run; its rows, one for each import whose signature holds the type, are judged unordered against the check's
-problems. No Haskell refusal is counted here, because Haskell runs on the main host (§50.7).
+problems. Haskell's refusals are counted with the Haskell programs (§50.7).
+
+These verdicts are for the draws of the generator at 02d4e587b5. 3870212669 adds the Haskell runs and leaves the draws as they were.
+(i)'s cure changes 580 of the 2100 programs:
+
+| family | changed of 300 |
+|---|---|
+| scalars | 75 |
+| strings | 0 |
+| aggregates | 141 |
+| errors | 147 |
+| callbacks | 140 |
+| handles | 77 |
+| depth | 0 |
+
+The comparison covered every side, the boundary unit, the reference and the chains, with paths normalized. By main's rule (no
+whole corpora now, no redundant runs), the new draws are judged on the kept set and on a sample: the first 10 changed programs of
+each changed family, 50 programs on core and composed. Its first run (15:21–15:30 UTC) found (m) and (n), 16 programs and 32
+runs faulted, all in the generator. After their cures, the 27 programs whose bytes changed ran again with 0 faults (54 runs). The
+kept set, re-recorded with callbacks at seed 19 added, is clean on both roads. Every plant is caught by its own first fault.
 
 The compiled road was sampled. Seeds 3 and 4 of strings, errors, callbacks and handles gave 8 programs, all equal after (f)
 (12:17–12:41). Seed 5 of scalars, strings, aggregates and depth gave 4 programs, all equal (13:41–14:06): 137, 149, 103 and 4 of
