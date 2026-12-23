@@ -2458,7 +2458,73 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   two writes of 4 are one of 8), its partial chunk `EFAULT` (one chunk across two iovecs, the second not mapped, too: `-1`,
   `EFAULT` on Linux), where crt answers the short count; and a read from a descriptor whose read may block (a pipe, a terminal,
   a socket, a device) across adjacent mappings, with several threads, or by `readv` answers at most 64 KiB, crt's turn, where
-  Linux may give more: a device, a socket, and a pipe past its default 64 KiB (`F_SETPIPE_SZ` raises it to 1 MiB).
+  Linux may give more: a device, a socket, and a pipe past its default 64 KiB (`F_SETPIPE_SZ` raises it to 1 MiB). A `write` or
+  `writev` whose host write may block (a pipe) and whose buffer runs into an unmapped byte sends the whole pages before it, none
+  `-1` `EFAULT`, the iovecs one stream, as Linux's pipe_write copies a page whole or counts it not (10 bytes before the fault:
+  `EFAULT`; 5000: 4096; pipe-write-fault-run); a `writev` gathers at most `MAX_RW_COUNT` (0x7ffff000) bytes, Linux's cap of a
+  write's total (no row: two GiB). The limit: when the pipe holds bytes, Linux's pipe_write first merges the write's
+  `total_len & 4095` bytes into its last page (when they fit), which moves the page edges: 10 bytes held and 4500 readable
+  before the fault, a write of 5000 answers 904 where crt answers 4096 (pipe-write-merge-run, a known difference, the class
+  `pipe-fault`).
+- **A read at end of file and O_NONBLOCK**: a read at end of file answers 0 before it looks at its buffer, one with no writable
+  byte too (a pipe with no writer, `/dev/null`; read-eof-no-room-run); with no writable byte and bytes to give, a pipe's read
+  answers `EFAULT` and leaves them to the description's next read, a `dup`'s too (`poll` readable), as Linux's pipe_read leaves
+  a chunk it cannot copy; a file's position is given back, a standard input redirected from a file's too (stdin-no-room-run, its
+  input `stdin-no-room.stdin`: bin/ci check runs a ci-run row with `test/c/run/NAME.stdin` when there, else an empty file).
+  `O_NONBLOCK` (by `open`, `pipe2`, `fcntl`'s `F_SETFL`, `ioctl`'s `FIONBIO`) is kept by `read`, `readv`, `write` and `writev`
+  of a description whose host I/O may block (a pipe, a terminal, a socket): `-1` `EAGAIN` where they would wait, a full pipe's
+  write after the bytes that fit (nonblock-pipe-run), through one host call that never waits on the host file's own descriptor;
+  `writev` of such a description is one write of its iovecs gathered, so that their sum decides `PIPE_BUF`'s all or nothing and
+  the count (writev-nonblock-run). The flag is the host description's too, as Linux keeps one flag on the description a child
+  process shares (the review of b0cac56b92, F4): crt sets it when the program's changes (`F_SETFL`, `FIONBIO`) and when a child
+  starts, and takes a host descriptor's number through Go's RawConn, never Go's `Fd`, which made the description blocking for
+  good (a child's start, `flock`, `fcntl`'s locks, `mmap`: the read then waited); a child sees the parent's flag and the parent
+  a child's pipe EAGAIN at once (nonblock-child-run), and Rust's `Command::output()` waits in `poll` (read2-spawn-run). The
+  flag is set and cleared on any host file crt holds, a standard stream's too, through RawConn (Go's `Fd` changes nothing on a
+  file Go never made non-blocking: the review of b291726ef9, F6, a standard input left non-blocking; stdin-flag-run). The
+  limits: rv64i's and a64i's children start by Go's `os.StartProcess`, which makes their descriptions blocking (crt sets the
+  flag again at its next read that keeps it), and that belt races a child that clears the flag on the shared description
+  itself (bash's sh_unset_nodelay_mode on its standard input): crt's flag still on, its next read that keeps it sets the
+  host's again behind the child, whose reads then answer EAGAIN, where Linux's parent would find the flag off (crt reads the
+  host's `F_GETFL` only to set it again: the review of b291726ef9); bytes left by an `EFAULT` are crt's own, which a child
+  process sharing the pipe does not see; a standard stream crt holds as a reader or a writer (not a host file) still waits;
+  and where TamaGo has no raw descriptor the flag is not kept.
+- **poll, ppoll, select and pselect** (poll-pipe-run) ask the host of each descriptor whose host I/O may block (its host file's
+  own descriptor, a poll that does not wait): `POLLIN`, `POLLOUT`, `POLLHUP` when the writer is gone, `POLLERR` on a write end
+  with no reader; a read's pending bytes (kept by an `EFAULT`, or a thread's read that has ended) are readable at once, a read
+  still under way owns the host's next bytes; any other descriptor (a file, `/dev/null`, a standard stream crt holds, where
+  TamaGo has no raw descriptor) is ready to read and to write, and an unknown one `POLLNVAL`. Nothing ready, they wait up to the
+  timeout (`poll`'s milliseconds, below 0 none; `ppoll`'s timespec, NULL none, a `tv_nsec` past 999999999 `EINVAL`; select's
+  timeval written back as what remains of it), looking again between the other threads' turns and real waits of 0.2 to 5 ms;
+  with nothing that may become ready the wait is `nanosleep`'s (`poll(NULL, 0, ms)` sleeps). `ppoll`'s and `pselect6`'s mask is
+  the thread's for the wait, a pending signal it unblocks delivered (its handler run, `-1` `EINTR`), the mask given back after.
+  A signal during the wait answers `EINTR`, never restarted. The limits: a ci program's signal sent to another thread runs its
+  handler on the sender's (crt's `tkill`), so no ci row interrupts a wait from another thread (rv64i's and a64i's `Interrupt`
+  does); `ppoll`'s timespec is not written back, as musl's and glibc's copy it. An `O_PATH` descriptor is `POLLNVAL` to `poll`
+  and ready in each of select's three sets it is in (3 for one in all three; gcc 15.2 on Linux 7.3.9). A write end with no
+  reader is writable, not exceptional; its write raises SIGPIPE before `-1` `EPIPE` (`write`, `writev`), its default action the
+  end of the run, status 141, as Linux's pipe_write sends it (pipe-epipe-run).
+- **A signal mask is each thread's** (the review of b0cac56b92, F5; crt held one for the program): the running thread's is
+  `Sys.mask`, the others' kept in their tasks, swapped where the scheduler passes the baton (`pass`); `pthread_create`'s thread
+  starts with its creator's, `sigprocmask` and `pthread_sigmask` change the caller's alone, `execve` and `posix_spawn` hand the
+  caller's to the child, and `ppoll`'s and `pselect6`'s mask is the polling thread's alone (thread-mask-ppoll-run). A signal
+  sent to a thread (`tkill`, `tgkill`, `pthread_kill`) that blocks it stays pending in that thread (`rt_sigpending`: the
+  process's and the thread's own), delivered when the thread unblocks it; a signal of the process (`kill`) the running thread
+  blocks goes to a thread that does not block it, the main thread first (Linux's complete_signal), delivered at that thread's
+  next turn; one every thread blocks stays pending in the process, delivered to the first thread that unblocks it
+  (thread-sigmask-run). The limits (the reviews of 52a10acebd): a signal to another thread that does not block it still runs
+  its handler on the sender's thread, and so does a `kill` of the process by a thread that does not block it, where Linux's
+  complete_signal gives it to the main thread whenever the main thread does not block it (its wait then interrupted); a signal
+  routed to another thread does not interrupt its wait (it runs at the thread's next turn, which a futex wait with no timeout
+  may never reach), and no ci thread's `nanosleep` or timed wait answers `EINTR` for a signal another thread sends (a program
+  that waits for that `EINTR` runs on to its timeout); a new thread's mask taken from its creator at `clone` is seen by no
+  program through musl, whose `pthread_create` blocks the application's signals around `clone` and whose new thread sets its
+  creator's mask itself before any signal can reach it (thread-create-pending-run passes with the task's mask left empty:
+  f5b); `sigsuspend`, `sigwait` and `sigtimedwait` are not crt's (ENOSYS: a `sigsuspend` loop spins to its timeout), nor is
+  `pause` (system call 34); ci's handler builds its siginfo below the main thread's stack pointer whichever thread runs it,
+  and `SA_NODEFER`'s rule is not modelled (both older than F5); rv64i's and a64i's threads keep their own mask in their CPU
+  (`SigMask`), per thread already. `rt_sigpending` answers the pending signals the caller blocks, as Linux's do_sigpending (no
+  row tells: crt delivers an unblocked pending signal before the call).
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
