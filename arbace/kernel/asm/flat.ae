@@ -401,6 +401,8 @@
     ;; binary64's root rounded again to binary32 is binary32's: 53 bits are more than twice 24 and 2
     fsqrt (of-float a (rounded a (list 'fcall (list 'fnref (get (:fn *g*) "sqrt")) [(list 'af (to-float a b))])))
     (feq flt fle) [(list 'fcmp (subs (name w) 1) (to-float a b) (to-float a c)) 'u1]
+    ;; the program's own function, exact in 128 bits (`fma-function`)
+    fma [(list 'call (list 'fnref (get (:fn *g*) [:fma a])) (mapv #(list 'ai (as (if (= a 'f32) 'u32 'u64) %)) [b c d])) (if (= a 'f32) 'u32 'u64)]
     fcv (of-float a (if (= a 'f32) (rounded a (to-float b c)) (to-float b c)))
     itof (of-float a (list 'i2f (flat-type b) (if (and (= a 'f32) (not= *mutant* :rounded-twice)) 1 0) (as b c)))
     ftoi [(list 'f2i (flat-type a) (to-float b c)) a]
@@ -449,7 +451,7 @@
           (when (wide-type? ty) (refuse :wide-atomic (k/pr-data e) ": no atomic operation of 128 bits below this"))
           (when (contains? ('{atomic-load #{release acq_rel} reserve-load #{release acq_rel} reserve-store #{acquire acq_rel}} w #{}) b)
             (refuse :order (k/pr-data e) ": no such order of a " (if (= w 'reserve-store) "store" "load")))
-          (guarded (when-not ('#{atomic-load reserve-load} w) (kept? (case w rmw d c) (type-bytes ty)))
+          (guarded (when-not (or ('#{atomic-load reserve-load} w) (= *mutant* :atomics-anywhere)) (kept? (case w rmw d c) (type-bytes ty)))
            (case w
             atomic-load [(list 'ald t (raw c) (name b)) a]
             rmw [(list 'armw (name a) t (raw d) (as b x) (name c)) b]
@@ -572,6 +574,68 @@
                                      (when-not (= entry (first b)) [(list 'jmp (label entry))])
                                      made)))))))))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; a multiplication and an addition rounded once: whole numbers of 128 bits, in the table's own words
+
+(defn- fma-steps
+  "The names, NAME -> NUMBER, and statements of A * B + C in the format F, its operands the first three names, the result the name r. The product, at
+  most 2P bits, and C are put at the top of 126 bits; the one of the lesser exponent is shifted right, what falls off kept as a last bit: that is only
+  when nothing much cancels. The sum is rounded to nearest, ties to even, at P bits or at the least exponent."
+  [f]
+  (let [[p emin top] (if (= f 'f32) [24 -149 255] [53 -1074 2047]) one (bit-shift-left 1 (dec p)) sign (if (= f 'f32) 0x80000000 Long/MIN_VALUE)
+        inf (bit-shift-left (long top) (dec p)) up-p (- 126 (* 2 p)) up-c (- 126 p)
+        field (fn [x] (list 'and 'u64 (list 'shr 'u64 x (dec p)) top)) frac (fn [x] (list 'and 'u64 x (dec one)))
+        ;; a significand with its first bit at P-1, and its exponent
+        unpack (fn [x sh m e] [[sh (list 'if (list 'eq 'u64 (field x) 0) (list 'sub 'i64 (list 'clz 'u64 (frac x)) (- 64 p)) 0)]
+                               [m (list 'if (list 'eq 'u64 (field x) 0) (list 'shl 'u64 (frac x) sh) (list 'or 'u64 (frac x) one))]
+                               [e (list 'add 'i64 emin (list 'if (list 'eq 'u64 (field x) 0) (list 'neg 'i64 sh) (list 'sub 'i64 (field x) 1)))]])
+        jam (fn [v n] (if (= *mutant* :fma-last-bit) (list 'if (list 'gt 'i64 n 127) '(wide u64 0) (list 'shr 'u128 v n))
+                        (list 'if (list 'gt 'i64 n 127) (list 'wide 'u64 1)
+                            (list 'or 'u128 (list 'shr 'u128 v n)
+                                  (list 'wide 'u64 (list 'cv 'u64 (list 'ne 'u128 (list 'and 'u128 v (list 'sub 'u128 (list 'shl 'u128 (list 'wide 'u64 1) n) (list 'wide 'u64 1)))
+                                                                        (list 'wide 'u64 0))))))))
+        special? (fn [x] (list 'eq 'u64 (field x) top)) zero? (fn [x] (list 'eq 'u64 (list 'and 'u64 x (bit-not sign)) 0))
+        any (fn [& cs] (reduce #(list 'or 'u64 %1 %2) cs))
+        w0 '(wide u64 0) w1 '(wide u64 1)
+        steps (concat
+               (unpack 'a 'sa 'ma 'ea) (unpack 'b 'sb 'mb 'eb) (unpack 'c 'sc 'mc 'ec)
+               [['v (list 'shl 'u128 '(mul u128 (wide u64 ma) (wide u64 mb)) up-p)] ['ev (list 'sub 'i64 '(add i64 ea eb) up-p)]
+                ['w (list 'shl 'u128 '(wide u64 mc) up-c)] ['ew (list 'sub 'i64 'ec up-c)]
+                ['d '(sub i64 ev ew)]
+                ['v (list 'if '(lt i64 d 0) (jam 'v '(neg i64 d)) 'v)]
+                ['w (list 'if '(gt i64 d 0) (jam 'w 'd) 'w)]
+                ['e '(if (lt i64 d 0) ew ev)]
+                ['sv (list 'and 'u64 '(xor u64 a b) sign)] ['sw (list 'and 'u64 'c sign)]
+                ['z '(if (eq u64 sv sw) (add u128 v w) (if (gt u128 v w) (sub u128 v w) (sub u128 w v)))]
+                ['s '(if (gt u128 v w) sv sw)]
+                ['t '(if (eq u64 (hi z) 0) (sub i64 63 (clz u64 (lo z))) (sub i64 127 (clz u64 (hi z))))]
+                ;; how many bits go: to P are left, or fewer below the least normal number
+                ['n (list 'if (list 'gt 'i64 (list 'sub 'i64 't (dec p)) (list 'sub 'i64 emin 'e)) (list 'sub 'i64 't (dec p)) (list 'sub 'i64 emin 'e))]
+                ['q (list 'if '(gt i64 n 127) 0 (list 'if '(gt i64 n 0) '(lo (shr u128 z n)) '(lo (shl u128 z (neg i64 n)))))]
+                ['half (list 'if '(gt i64 n 0) (list 'shl 'u128 w1 '(sub i64 n 1)) w0)]
+                ['rest (list 'if '(gt i64 n 0) (list 'and 'u128 'z (list 'sub 'u128 (list 'shl 'u128 w1 'n) w1)) w0)]
+                ['q (list 'add 'u64 'q (list 'if '(gt u128 rest half) 1 (list 'if (list 'and 'u64 '(gt i64 n 0) '(eq u128 rest half)) '(and u64 q 1) 0)))]
+                ;; the exponent's field less 1: the first bit of a normal number's significand adds it
+                ['x (list 'sub 'i64 '(add i64 e n) emin)]
+                ['r (list 'if (list 'ge 'i64 'x (dec top)) (list 'or 'u64 's inf) (list 'or 'u64 's (list 'add 'u64 (list 'shl 'u64 'x (dec p)) 'q)))]
+                ['r '(if (eq u128 z (wide u64 0)) 0 r)]
+                ;; a product that is exact, no number, or nothing to add, which has no last bit to keep: the operations by themselves
+                ['r (list 'if (any (special? 'a) (special? 'b) (zero? 'a) (zero? 'b)) (list 'fadd f (list 'fmul f 'a 'b) 'c)
+                          (list 'if (special? 'c) (list 'fadd f 'c 'c) (list 'if (zero? 'c) (list 'fmul f 'a 'b) 'r)))]])
+        steps (if (= *mutant* :fma-twice) [['r (list 'fadd f (list 'fmul f 'a 'b) 'c)]] steps)
+        number (zipmap (distinct (concat '[a b c] (map first steps))) (range))
+        named (fn named [x] (cond (seq? x) (cons (first x) (map named (rest x))) (contains? number x) (list 'tmp (number x)) :else x))]
+    [number (vec (for [[n e] steps] (list 'let (list 'tmp (number n)) (named e))))]))
+
+(defn- fma-function "The command of number N: its three operands' bits to the result's." [n f]
+  (let [[number ss] (fma-steps f) k (count number)
+        places (fn [types] (into {} (for [i (range k)] [i (if (wide-type? (get types i)) [(* 16 (long i))] i)])))]
+    (binding [*s* {:tmp (places nil) :bits (* 16 k)}]
+      (let [types (temp-types ss)]
+        (binding [*s* (assoc *s* :types types :tmp (places types))]
+          (list 'code n k 0 (* 16 (inc k)) 0 0 '[(pi 0) (pi 1) (pi 2)]
+                (list 'do (conj (vec (mapcat statement ss)) (list 'ret (list 'reti (raw (list 'tmp (number 'r)))))))))))))
+
 (defn program
   "A machine unit's program from ROOTS, the addresses it is entered at, in ci's commands: {:commands [...] :fn {ADDRESS|HOST NUMBER} :offset {CELL
   BYTES} :next-fn N ...}. T the meaning table; HOOKS, `decoded`'s; PLACES, addresses that a register may hold though no symbol says so; CODE, `code-of`'s of U when it is there;
@@ -595,26 +659,31 @@
                         (if (or (= *mutant* :known-everywhere) (every? entered es)) [insn fs] (recur (into entered es))))))
           [insn fs :as first-read] (read-as named)
           register? (fn [w] (some #(let [[w' x] (:end (insn %))] (and (= w w') (not (integer? x)))) (mapcat val (:bodies fs))))
-          [insn fs] (if (and (not= named whole) (register? 'goto) (not (register? 'call))) (read-as whole) first-read)
+          [insn fs] (if (and (not= named whole) (register? 'goto) (or (not (register? 'call)) (= *mutant* :always-cases))) (read-as whole) first-read)
           es (vec (sort (keys (:bodies fs))))
           sums (summaries insn fs)
           offset (zipmap (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv :resv-size])
                          (reductions + 0 (map #(if (and (symbol? %) (wide-cell? %)) 16 8) (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv]))))
           hosts (sort (set (map :host (vals hooks))))
           at (+ (long first-fn) (count es) (count hosts))
-          own (sort (distinct (keep #(when (seq? %) (natives (first %))) (for [[_ b] (:bodies fs) a b s (:ss (insn a)) x (tree s)] x))))
+          words (filter seq? (for [[_ b] (:bodies fs) a b s (:ss (insn a)) x (tree s)] x))
+          fmas (sort (distinct (keep #(when (= 'fma (first %)) (second %)) words)))
+          own (sort (distinct (concat (when (seq fmas) [(natives 'clz)]) (keep #(natives (first %)) words))))
           after (if (:indirect fs) (inc at) at)
-          number (merge (zipmap (concat es hosts) (iterate inc first-fn)) {:at at} (zipmap own (iterate inc after)))]
+          own-end (+ after (count own))
+          number (merge (zipmap (concat es hosts) (iterate inc first-fn)) {:at at} (zipmap own (iterate inc after)) (zipmap (map #(vector :fma %) fmas) (iterate inc own-end)))]
       (binding [*g* {:state state :offset offset :fn number :kept kept}]
         (let [codes (vec (for [e es :let [fl (flow insn fs sums e)]] (do (defined! insn fs fl e) (function t insn fs sums fl e))))]
           {:commands (vec (concat [(list 'static state (+ 8 (long (offset :resv-size))) 16 0)]
                                   (for [e es] (list 'fn (number e) (or (names e) (str "at_" (hex e)))))
                                   (when (:indirect fs) [(list 'fn at "mach$at")])
                                   (for [n own] (list 'fn (number n) n))
+                                  (for [f fmas] (list 'fn (number [:fma f]) (str "mach$fma" (subs (name f) 1))))
+                                  (for [f fmas] (fma-function (number [:fma f]) f))
                                   codes
                                   (when (:indirect fs)
                                     [(list 'code at 1 0 0 0 0 ['(pi 0)]
                                            (list 'do (conj (vec (for [e es] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))]))))
                                                            (if (= *mutant* :any-returns) '(ret) (trap "a jump to an address that is no function's")))))])))
-           :fn number :offset offset :next-fn (+ after (count own)) :entries es :sums sums
+           :fn number :offset offset :next-fn (+ own-end (count fmas)) :entries es :sums sums
            :records (into (sorted-set) (for [[_ b] (:bodies fs) a b :let [i (:insn (insn a))] :when i] i))})))))
