@@ -44,6 +44,18 @@
 ;; foreign span is that place's [l1 c1 l2 c2], so every node of a macro's output has a span of its own (core's macros expand
 ;; the same definition's tokens many times: the resolution and the definitions, keyed by span, need them distinct)
 (def ^:dynamic *virtual* nil)
+;; rust-diff-1223: a program's own run in the virtual file (build-check's with-program): its macros scoped as a program's, not a library file's
+(def ^:dynamic *own-virtual* false)
+(declare virtual-origin virtual-cause)
+(def ^:dynamic *fault* "The planted fault of the controls (build_run's RF_FAULTS: rf-virtual-line), else nil" nil)
+(defn- topmost
+  "rust-diff-1223: the place line!() and column!() read for a call's span (source_util.rs' `cx.expansion_cause()`): the outermost macro
+  call's in the root file, a call written in the root's own text its own place; not the virtual file's line"
+  [sp]
+  (if-not (and *virtual* (not= *fault* "rf-virtual-line"))
+    sp
+    (or (virtual-cause sp) (let [o (virtual-origin sp)] (when (= 4 (count o)) o)) sp)))
+(defn- lib-file? "The file expanded is a library's (core-check's, std-names')" [] (and *virtual* (not *own-virtual*)))
 (def ^:dynamic *prelude-crate* nil)
 ;; queue 600 H5: the root file's name as rustc was given it (rsi's plan's path relative to the checkout or the UI corpus's
 ;; root), which file!() expands to (source_util.rs' expand_file: the path as given, a relative one not remapped); nil: the
@@ -718,7 +730,7 @@
                           ci (cur-index p)
                           k (.indexOf ^java.util.List starts (Long/valueOf ci))]
                       (when (neg? k) (throw (ex-info "expand: a fragment ends inside a group" {:expand true})))
-                      [{:frag kind :text (items-text (subvec elems i (+ i k))) :items (subvec elems i (+ i k))
+                      [{:frag kind :uses (atom 0) :text (items-text (subvec elems i (+ i k))) :items (subvec elems i (+ i k))
                         :ast (let [a (cout ctx r)]
                                           (if (= kind :block) (list 'Expr :kind (list 'Block a 'None) :span (second (drop-while #(not= :span %) a)) :attrs []) a))}
                        (+ i k)])))
@@ -845,6 +857,20 @@
       (and a z) (assoc :mv-orig (lx/tok :Ident (.-lo a) (.-hi z) (.-sym z) false nil 0 :Alone))
       (and fa fz (= (first fa) (first fz))) (assoc :mv-fspan [(fa 0) (fa 1) (fa 2) (fz 3) (fz 4)]))))
 
+(declare parse-frag-at)
+(defn- frag-again
+  "rust-diff-1223: a fragment F substituted again, `$b + $b`: its tokens parsed anew, so that what a second copy declares (a closure, a
+  block's scope, an item) has a place of its own, as rustc's NodeIds part the copies; F itself the first time, or with nothing to declare"
+  [f]
+  (let [n (or (:uses f) (atom 0))]
+    (if (or (not *own-virtual*) (not (#{:expr :expr_2021 :block :stmt} (:frag f)))
+            (= 1 (long (swap! n inc)))
+            (not-any? '#{Closure Block Match Let ForLoop Loop While Gen} (tree-seq coll? seq (:ast f))))
+      f
+      (let [again (fn again [it] (cond (:frag it) (frag-again (assoc it :uses (atom 1))) (:g it) (update it :kids #(mapv again %)) :else it))
+            [g] (parse-frag-at (mapv again (:items f)) 0 (:frag f))]
+        (or (some-> g (assoc :uses (atom 1) :text (:text f))) (throw (ex-info "expand: a fragment's second copy" {:expand true})))))))
+
 (defn- transcribe [pats env mark]
   (vec (mapcat
         (fn [p]
@@ -872,7 +898,7 @@
                              [(assoc (first b) :mv-span (let [^Tok a (item-orig (:dollar p)) ^Tok z (item-orig (:ident p))
                                                               [l1 c1] (lx/span-vec (root-src) (.-lo a) (.-hi a)) [_ _ l2 c2] (lx/span-vec (root-src) (.-lo z) (.-hi z))]
                                                           [l1 c1 l2 c2]))]
-                             (map? b) (if (:frag b) [(metavar-frag b p mark)] (throw (ex-info (str "expand: $" (:var p) " still repeating") {:expand true})))
+                             (map? b) (if (:frag b) [(metavar-frag (frag-again b) p mark)] (throw (ex-info (str "expand: $" (:var p) " still repeating") {:expand true})))
                              :else b))
             (:rep p) (let [vs (filter #(map? (get env %)) (rep-vars (:rep p)))
                            n (reduce max 0 (map #(count (:seq (get env %))) (filter #(:seq (get env %)) vs)))]
@@ -1042,8 +1068,8 @@
       ;; MIR: in an item's place nothing, its template's lines the module's `module asm` (mono's program-facts reads them,
       ;; :global-asm), as rustc_codegen_ssa's codegen_global_asm appends them to the module
       "global_asm" {:ast []}
-      "line" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Integer :symbol (str (first (:span call))) :suffix (list 'Some "u32"))) :span (foreign-span m) :attrs [])}
-      "column" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Integer :symbol (str (second (:span call))) :suffix (list 'Some "u32"))) :span (foreign-span m) :attrs [])}
+      "line" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Integer :symbol (str (first (topmost (:span call)))) :suffix (list 'Some "u32"))) :span (foreign-span m) :attrs [])}
+      "column" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Integer :symbol (str (second (topmost (:span call)))) :suffix (list 'Some "u32"))) :span (foreign-span m) :attrs [])}
       ;; queue 600 H5: the root file's path as rustc was given it (*file-name*), else its canonical path
       "file" {:ast (list 'Expr :kind (list 'Lit (list 'Lit :kind 'Str :symbol (esc (or (:given *root*) (.getCanonicalPath (File. ^String (:file *root*))))) :suffix 'None)) :span (foreign-span m) :attrs [])}
       ;; round 54 (std's lib.rs: `include!("../../core/src/primitive_docs.rs");`): in an item's place the file's items
@@ -1397,7 +1423,7 @@
   [f]
   (loop [k 0]
     (let [q (atom {}) r (f q)
-          cs (when (and (= :unsure r) (not *virtual*) (< k 200))
+          cs (when (and (= :unsure r) (not (lib-file?)) (< k 200))
                (for [n (distinct (::wait @q)) [p c] (sort-by first pos-order (waiting n nil)) :when (not (:stuck c))] [n p c]))]
       (if (some true? (doall (for [[n p c] cs] (try (binding [*loose* false] (run-call! n p (:mac c) (:kind c))) true (catch Throwable _ nil)))))
         (recur (inc k))
@@ -1588,8 +1614,8 @@
   name alone then, the last one"
   [mac]
   (let [r (scoped-macro mac) nm (mac-name mac)]
-    (cond (map? r) (do (when (and *tree* (not *virtual*)) (swap! (:asked *tree*) conj [mac *mod* *pos* r])) r)
-          (or *virtual* (nil? *tree*)) (get @*macros* nm)
+    (cond (map? r) (do (when (and *tree* (not (lib-file?))) (swap! (:asked *tree*) conj [mac *mod* *pos* r])) r)
+          (or (lib-file?) (nil? *tree*)) (get @*macros* nm)
           ;; (a glob of a module whose file is not read may bring one: std's of the name, else the file's gap, no refusal of rustc's)
           (and (= :unsure r) @(:unread *tree*))
           (if (std-has? nm) {:std nm} (throw (ex-info (str "expand: the macro `" nm "` may be in a file not read") {:expand true})))
@@ -1598,7 +1624,7 @@
 (defn- check-asked!
   "Every call's macro asked again with the whole crate expanded: E0659 where it would be another now (finalize_macro_resolutions)"
   []
-  (when-not *virtual*
+  (when-not (lib-file?)
     (doseq [[mac n pos r] @(:asked *tree*) :let [r2 (binding [*mod* n *pos* pos] (scoped-macro mac))] :when (not (same? r r2))]
       (ambiguous! (mac-name mac)))))
 

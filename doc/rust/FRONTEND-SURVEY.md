@@ -9425,3 +9425,26 @@ Hook::into_box (refused, 3 cases) and five rows behind it, plus the main line's 
   reference's or a raw pointer's cast already did. Hook::into_box's `Hook::Custom(hook) => hook` (Box<dyn Fn> to
   Box<dyn Fn + ..>) had taken the vtable meant for its other arm's Box<fn item> to Box<dyn Fn> cast, which codegen then refused.
   into_box is equal by probe (ib4).
+
+## As built: random Rust programs over the roads (rust-diff-1223)
+
+`bin/rust-front rust-diff` (bin/lib/repr-rust/rust-diff; test/rust/diff/gen.py, judge.py) makes programs of one right answer from fixed
+seeds and compares each road's output with the pinned rustc's, case by case. By hand, with rustc and gcc at their pins; no gate's step.
+
+- **The own check first.** rustc at -O0 and at -O, overflow checks on in both, must give one output, else the case is dropped and
+  counted; a case rustc refuses is the generator's fault and is counted too.
+- **The roads.** `front`: the front's MIR, std's bodies rustc's record, codegen, rsi's lowering, gcc, the host's std. `lower`: rustc's own IR
+  through the same back half; a fault `front` has and `lower` has not is the front's or codegen's. `--bare`, `k2`: programs with no std,
+  the front with no record, codegen, rsi's lowering, ci. A program of `front` takes six minutes and one of `k2` well under one,
+  so the bare families carry the search.
+- **The judge.** A road that threw, that left a case out or that ended with an unexpected status is a fault; only a refusal by name is a
+  refusal, counted; a road that judged nothing fails the run. The judge's own controls run before every judgement (a crash told as a
+  refusal, a wrong line of a refused case). `RUST_DIFF_FAULT=NAME` plants a fault of the front, which the run must report.
+- **`--shrink FILE.rs`** drops lines while rustc takes the program and the verdict stays a fault.
+- **What it needs.** The k2 road holds about 2.5 GiB live: with GOMEMLIMIT=2GiB it ran five times slower than with 4GiB.
+
+What it does not reach: core's bodies outside the pack rust-c2r-core (test/core/k2/c2r-core-keys.txt). `<&F as Fn>::call`, `TryInto` between
+integers, `mem::drop`, an array's `IntoIter` and `str == str` end there as `a local instance not collected`, refused by name; the bare
+families leave them alone.
+
+@FIGURES@

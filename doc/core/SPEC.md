@@ -4620,7 +4620,14 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   where rustc refuses: two macro_rules! of one name both from macros' output (E0659, the review's t09); a macro of
   std's name, `vec`, by the glob of a module that a macro made (E0659, r07); a #[macro_export] macro of a macro's output named by its
   absolute path (rustc's lint macro_expanded_macro_exports_accessed_by_absolute_paths, denied by default, u03). The judge: macros.rs (127 programs, the
-  macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls).
+  macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls);
+  rust-diff-1223's b90 to b110, what random programs against rustc and its review found (doc/rust/FRONTEND-SURVEY.md, "As built: random Rust programs
+  over the roads"): written generic arguments with a constant among them, associated constants, items of one name in two blocks, elements
+  moved out of an array, a macro's calls, constants in patterns and lengths, constructors through an alias, constants of no scalar,
+  closures as function pointers, a program's const fn in a constant, a variant before a trait's
+  item of its name, defaulted parameters not written, line!() in a macro, a length by a trait's constant, a trait shadowed in a block,
+  items a macro writes at the crate's level, structs named as type parameters, closures and expressions of a macro used twice; an x or a y in the name plants a fault whose wrong
+  output must show.
 - **A method by the traits in scope** (rust-traits-1223; rustc_hir_typeck's method/probe.rs, rustc_resolve's traits_in_scope): typeck
   took every trait of the crate as in scope, so of two that give a type one method name it could call another one than rustc, with no
   word. resolve now notes, at each method call and each type-relative path, the traits its place sees (`note-traits!`): the module's
@@ -4655,14 +4662,13 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   the stack. *A returned `impl`* with two bounds of one trait gives both as candidates, for the arguments or the type expected to choose
   (`alias-bound-projection`, `alias-trait-bounds`); one was taken before, with no word. *An alias* or a projection before a variant
   or fields (`Al::V`, `Self::W(x)`, `<En>::V`, `<u8 as Has>::E::V`) is its type's: the variant is looked up before the associated items
-  (method/mod.rs, `resolve_fully_qualified_call`) and noted (`:variant`, build's `node-ctor`). *A constant in a pattern* is found by what
-  its path names (`pat-const`; `S::MIN..=0` was i32::MIN whatever S's, and `m::MAX` u8::MAX, with no word), a reference's not peeled
-  (pat.rs, `AdjustMode::Pass`), its value written as a pattern (`const-pattern`: literals, integer arithmetic, casts, constructors,
-  tuples, arrays, references, other constants; another refused by name: a const fn's call, a float's MIN). *An associated constant* of a generic impl
-  (`const S: usize = R * C`) or a trait's default value is evaluated at the instance's arguments (`resolve-program-const`), and a
-  constant with pointers or of several fields (`const NAME: &str`) in the body that names it, with no record. Left: rustc's E0658 of a
+  (method/mod.rs, `resolve_fully_qualified_call`; a library's enum through an alias, `Rs::Ok(x)`, and an item's type, `past-item`, beside
+  rust-diff-1223's). *A constant in a pattern* is found by what
+  its path names (`path-const`; `S::MIN..=0` was i32::MIN whatever S's, and `m::MAX` u8::MAX, with no word), a reference's not peeled
+  (pat.rs, `AdjustMode::Pass`), its value, where it is no scalar or literal, written as a pattern (`const-pattern`: literals, integer arithmetic, casts, constructors,
+  tuples, arrays, references, other constants; another refused by name: a const fn's call, a float's MIN). Left: rustc's E0658 of a
   qualified path before a struct or tuple pattern's fields. `std_hidden.ae`'s head holds the sha256 of the std-iface.edn whose impl
-  numbers it names; bin/rust-front compares it with the pin. The judge: b85 to b90 (c2r_mutability_controls).
+  numbers it names; bin/rust-front compares it with the pin. The judge: b85 to b89b (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;

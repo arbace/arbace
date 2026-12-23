@@ -109,6 +109,12 @@
        (keep (fn [e] (when-let [at ((resolve 'arbace.rust.front.resolve/place) (:span e))] (assoc e :at at))))
        (sort-by :at) vec))
 
+(def ^:dynamic *virtual-spans*
+  "rust-diff-1223: build-run's: the program expanded in the virtual file (expand/*virtual*, core-check's), each macro's output at spans of
+  its own. Resolutions, definitions and closures are by span: one macro's two calls had one, and `helper()` in its body, `helper`
+  another function at each call, was the last one's at both. False in the oracles' runs, whose spans are compared with rustc's"
+  false)
+
 (defn with-program
   "The pipeline over one program (the native reader, expansion, resolution, lowering), then F called within
   collect/with-crate with the source's overflow-checks flag"
@@ -124,24 +130,33 @@
         mc (atom {})
         sites (atom {})
         ;; (queue 600 H5: file!() the root file's name as rustc was given it, *file-name*)
+        ev (fn [s] (resolve (symbol "arbace.rust.front.expand" s)))
+        virtual (when *virtual-spans* (atom nil))
+        in-virtual (fn [g] (if virtual (with-bindings {(ev "*virtual*") virtual (ev "*own-virtual*") true (ev "*fault*") tc/*fault*} (g)) (g)))
         crate (with-bindings {(resolve 'arbace.rust.front.expand/*mark-crates*) mc (resolve 'arbace.rust.front.expand/*sites*) sites
                               (resolve 'arbace.rust.front.expand/*file-name*) *file-name*}
-                ((resolve 'arbace.rust.front.expand/expand-file) src-file ed ((resolve 'arbace.rust.front.expand/load-std-macros) std-file)))
+                (in-virtual #((resolve 'arbace.rust.front.expand/expand-file) src-file ed ((resolve 'arbace.rust.front.expand/load-std-macros) std-file))))
+        src (if virtual (in-virtual #((ev "virtual-text"))) src)
+        origin (when virtual (fn [sp] (in-virtual #((ev "virtual-origin") sp))))
+        cause (when virtual (fn [sp] (when (= 4 (count sp)) (or (in-virtual #((ev "virtual-cause") sp)) (let [o (origin sp)] (when (= 4 (count o)) o))))))
         dups (atom []) scopes (java.util.IdentityHashMap.)
         res (with-bindings {(resolve 'arbace.rust.front.resolve/*mark-crates*) @mc}
               (doall ((resolve 'arbace.rust.front.resolve/resolve-crate) crate ((resolve 'arbace.rust.front.resolve/load-std-names) std-file)
                       {:source src :edition ed :dups dups :trait-scopes scopes :decl-marks ((resolve 'arbace.rust.front.resolve/decl-marks-of) @mc)})))
         ;; rust-dup-1222 (doc/core/SPEC.md §15.5): a name given twice where rustc refuses it (E0428 and its kin), the program refused
-        _ (refuse! ((resolve 'arbace.rust.front.resolve/dup-list) dups) (or *file-name* src-file))
+        rorigin (resolve 'arbace.rust.front.resolve/*origin*)
+        _ (with-bindings {rorigin origin} (refuse! ((resolve 'arbace.rust.front.resolve/dup-list) dups) (or *file-name* src-file)))
         res-map (into {} (for [[_ s rs] res] [s rs]))
         hir (lower/lower-crate crate res-map {:trait-scopes scopes :file src-file :mark-crates @mc :std-generics (lower/load-std-generics std-file)})
         oc (if (contains? *program-opts* :overflow-checks) (boolean (:overflow-checks *program-opts*)) (boolean (re-find #"(?m)^// rf: overflow-checks" src)))]
-    (binding [tc/*root-file* (or *file-name* src-file) build/*root-file* (or *file-name* src-file) build/*expn-sites* @sites]
+    (binding [collect/*expansion-span?* (when virtual (fn [sp] (and (= 4 (count sp)) (some? (in-virtual #((ev "virtual-cause") sp))))))
+              tc/*root-file* (or *file-name* src-file) build/*root-file* (or *file-name* src-file) build/*expn-sites* @sites
+              build/*span-origin* (or origin build/*span-origin*) build/*span-cause* cause]
       (collect/with-crate hir res-map std {:source src :edition ed :si si}
         (fn []
           ;; rust-refuse-1223: a static whose type is not Sync, a name two overlapping inherent impls give (as the other checks by
           ;; types, in a run with no record alone)
-          (when build/*refuse-unresolved* (refuse! (item-errors @mc) (or *file-name* src-file)))
+          (when build/*refuse-unresolved* (with-bindings {rorigin origin} (refuse! (item-errors @mc) (or *file-name* src-file))))
           (f oc ed))))))
 
 (def ^:dynamic *macro-ranges* [])   ; the root file's macro calls as [[line col] [line col]] (1-based lines, 1-based columns)

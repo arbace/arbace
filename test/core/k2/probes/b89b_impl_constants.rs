@@ -1,4 +1,4 @@
-// b90 (rust-traits-2-1223; rustc's output): a generic impl's own constant at the instance's arguments, a trait's default value, a projection's constant
+// b89b (rust-traits-2-1223; rustc's output): a generic impl's own constant at the instance's arguments, a trait's default value, a projection's constant
 // expect: ready
 // expect: prints 4 5 6 20 69 101 9777 1888 796|
 #![no_std]
