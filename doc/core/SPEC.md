@@ -31733,7 +31733,8 @@ Checks:
 - In the other instruction sets:
   - riscv64's programs that jump through a register are unchanged (34 judged, 0 failed, either set).
   - amd64's hello lowers to 16,472 lines of text, down from 18,674. Its `:lines` bound moves from 19,000 to 17,500, so that
-    `:parts-unknown` (18,663) is still caught. Since row 12 the control adds the exec check alone (16,538 lines), and the bound is 16,500.
+    `:parts-unknown` (18,663) is still caught. Since row 12 the control adds the exec check alone, and hello's text is held to not having
+    that check's words (`:lacks`) instead of a bound on its lines, which every change of the lowering moved.
   - amd64's state passes. Over every named function it was refused ("MOV64mr reads R11": syscall's R11, followed from a callee).
 - The dozen of §47.9 (musl's libc.a and libgcc.a, linked by Arbace) is held to the processor byte for byte, exit 7, 197 records:
   - strlen, memcpy, memset, strcmp, strchr, atoi, qsort, strtod, floor, sqrt, fma, lrint, lround and strtol;
