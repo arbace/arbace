@@ -148,6 +148,18 @@ the machine delivers the signal at the call's end. ci never sets it.
 "} Wake
     ^{:tag sigCall :doc "call is the system call the running thread is in when no scheduler is (sigCall; a thread's is its Task.call).\n"} call
     ^{:tag altStack :doc "alt is the running thread's alternate signal stack when no scheduler is (a thread's is its Task.alt).\n"} alt
+    ^{:tag bool :doc "Watch is whether a signal can come between two system calls (several threads, or ITIMER_REAL armed once): ci then
+counts its calls, and the back edges of its loops without a call, against its preemption budget, and Tick looks for a fired timer
+and the pending signals at the budget's end (crt-signals-1223).
+"} Watch
+    ^{:tag time/Time :doc "itEnd is ITIMER_REAL's expiry (alarm, setitimer), the zero time when disarmed; itInterval its reload, itTimer
+the host timer, itGen the count of its arms and itFired the arm whose timer fired (its AfterFunc's store, 0 none).
+"} itEnd
+    ^{:tag time/Duration} itInterval
+    ^{:tag (* time/Timer)} itTimer
+    ^{:tag int64} itGen
+    ^{:tag atomic/Int64} itFired
+    ^{:tag bool :doc "ownWake says Wake is crt's own, made for ITIMER_REAL (ci's), not a machine's (rv64i's, a64i's).\n"} ownWake
     ^{:tag (map int (* childProc))} procs
     ^{:tag int} nextFake
     ^{:line 99 :tag time/Time} start))
@@ -877,6 +889,14 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return 0))
       (case [110] ; getppid
         (return 1))
+      (case [34] ; pause
+        (return (.pause s)))
+      (case [36] ; getitimer
+        (return (.getitimer s (conv int32 a1) a2)))
+      (case [37] ; alarm
+        (return (.alarm s (conv uint32 a1))))
+      (case [38] ; setitimer
+        (return (.setitimer s (conv int32 a1) a2 a3)))
       (case [131] ; sigaltstack
         (return (.sigaltstack s a1 a2)))
       (case [158] ; arch_prctl
@@ -999,7 +1019,7 @@ goroutine of its own (startIO) while the thread waits (takeRead); else the host'
   (when (!= (.-pend of) nil)
     (return (.takeRead s of b)))
 
-  (when (and (.threaded s) (.mayBlock of))
+  (when (and (.opIO s) (.mayBlock of))
     (set! (.-pend of) (.startIO s of true (make (slice byte) (len b))))
     (return (.takeRead s of b)))
 
@@ -1026,7 +1046,7 @@ before.
         (return (eno err)))
       (return (conv int64 k))))
 
-  (when (and (.threaded s) (.mayBlock of))
+  (when (and (.opIO s) (.mayBlock of))
     (let [c (make (slice byte) (len b))]
       (copy c b)
       (return (.waitWrite s of (.startIO s of false c)))))
@@ -1040,6 +1060,13 @@ before.
 
 (go/method threaded "threaded is whether the program runs several threads (crt's scheduler with more than one live).\n" ^bool [^{:tag (* Sys)} s]
   (and (!= (.-Sched s) nil) (> (.-live (.-Sched s)) 1) (not (.-SyncIO s))))
+
+
+(go/method opIO "opIO is whether a host read or write that may block goes on a goroutine of its own (an ioOp) while the thread waits
+interruptibly: with several threads, or with ITIMER_REAL armed (its signal then interrupts the wait: rv-crt-four-2's ctl-intr1 and
+fw-intr1, a write into a full pipe that alarm's handler interrupts).
+" ^bool [^{:tag (* Sys)} s]
+  (or (.threaded s) (not (.IsZero (.-itEnd s)))))
 
 
 (go/method mayBlock "mayBlock is whether a host read or write of the description may block (RV7, review 612 F1): its host file (a standard
@@ -1139,11 +1166,15 @@ before: a named limit.
 
   (let [tm (time/NewTimer d)]
     (defer (.Stop tm))
-    (select
-      (case (<! (.-C tm))
-        (return false))
-      (case (<! (.-Wake s))
-        (return true)))))
+    (while true
+      (select
+        (case (<! (.-C tm))
+          (return false))
+        (case (<! (.-Wake s))
+          ;; crt's own Wake (ITIMER_REAL's): the wait ends when the timer's signal is the running thread's (fireTimer)
+          (when (or (not (.-ownWake s)) (.fireTimer s))
+            (return true))))))
+  false)
 
 
 (go/method woke "woke is whether Wake has fired since the last look (RV9+), consumed.\n" ^bool [^{:tag (* Sys)} s]
@@ -1152,7 +1183,7 @@ before: a named limit.
 
   (select
     (case (<! (.-Wake s))
-      (return true))
+      (return (or (not (.-ownWake s)) (.fireTimer s))))
     (default
       (return false))))
 
@@ -1299,7 +1330,7 @@ awaitIO), as Linux's pipe_read waits before it copies, at most readTurn bytes a 
       (set! (.-pend of) (doneOp b k err))
       (return 0)))
 
-  (when (.threaded s)
+  (when (.opIO s)
     (when (== (.-pend of) nil) ; at most readTurn bytes a read, the rest kept for the next (the re-check's bigthread: the count's)
       (set! (.-pend of) (.startIO s of true (make (slice byte) (min n readTurn)))))
     (when (not (.awaitIO s (.-pend of) true))
@@ -1455,7 +1486,7 @@ the host has no raw descriptor (TamaGo), or b is longer than guardMax, the whole
         (return (- eFAULT)))
       (return (.doWrite s of b)))
 
-    (when (and (.threaded s) (not (.nonblock of)))
+    (when (and (.opIO s) (not (.nonblock of)))
       (let [c (make (slice byte) (len b))]
         (copy c b)
         (return (.waitWrite s of (.startOp s of false c total)))))
@@ -2364,6 +2395,10 @@ signal it does not block is pending for it: one delivered already interrupts not
 " ^int64 [^{:tag (* Sys)} s ^int64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6]
   (while true
     (let [(values r c) (.syscallIn s n a1 a2 a3 a4 a5 a6)]
+      (when (== r (- eRestartNoHand)) ; pause: EINTR once a handler ran, else made again
+        (if (.-ran c)
+          (return (- eINTR))
+          (continue)))
       (when (!= r (- ERestartSys))
         (return r))
       (when (and (.-ran c) (.-norestart c))
@@ -2384,6 +2419,8 @@ too: exit, a longjmp out of a handler), the pending signals delivered at its end
       (set! @at (lit sigCall :in true))
       (defer ((fn [] (set! @at old))))
       (let [r (.Syscall s n a1 a2 a3 a4 a5 a6)]
+        (when (!= (.-itGen s) 0)
+          (.fireTimer s))
         (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
           (.deliverPending s))
         (when (!= t nil)
@@ -2464,6 +2501,184 @@ SA_ONSTACK and the running thread has a stack it is not on already, counted as i
   (let [a (.altOf s)]
     (when (> (.-depth a) 0)
       (dec! (.-depth a)))))
+
+
+(go/const "ERESTARTNOHAND (include/linux/errno.h): pause's interrupted wait, EINTR once a handler ran, else made again.\n"
+  [^{:val 514} eRestartNoHand 514])
+
+(go/method armReal "armReal arms ITIMER_REAL to expire after d (0 or less: disarmed), reloaded by interval: a host timer whose AfterFunc
+stores the arm's count in itFired and pokes Wake (crt's own when no machine gave one); the next look (fireTimer) raises SIGALRM.
+" [^{:tag (* Sys)} s ^time/Duration d ^time/Duration interval]
+  (when (!= (.-itTimer s) nil)
+    (.Stop (.-itTimer s))
+    (set! (.-itTimer s) nil))
+  (inc! (.-itGen s))
+  (when (<= d 0)
+    (let [^time/Time never (zero time/Time)]
+      (set! (.-itEnd s) never))
+    (set! (.-itInterval s) 0)
+    (return))
+  (set! (.-Watch s) true)
+  (when (== (.-Wake s) nil)
+    (set! (.-Wake s) (make (chan bool) 1))
+    (set! (.-ownWake s) true))
+  (let [g (.-itGen s)
+        w (.-Wake s)
+        f (addr (.-itFired s))]
+    (set! (.-itEnd s) (.Add (time/Now) d))
+    (set! (.-itInterval s) interval)
+    (set! (.-itTimer s) (time/AfterFunc d (fn []
+                                            (.Store f g)
+                                            (select
+                                              (case (>! w true))
+                                              (default)))))))
+
+(go/method fireTimer "fireTimer looks for ITIMER_REAL's expiry (with the baton, at each look: a system call's end, Tick, the scheduler's
+due, a wait's Wake): when its timer fired, the timer reloaded by its interval past now (hrtimer_forward) or disarmed, and SIGALRM
+posted to the process (post); true when the running thread takes it.
+" ^bool [^{:tag (* Sys)} s]
+  (let [g (.-itGen s)]
+    (when (or (== g 0) (!= (.Load (.-itFired s)) g))
+      (return false))
+    (.CompareAndSwap (.-itFired s) g 0)
+    (when (.-ownWake s)
+      (select
+        (case (<! (.-Wake s)))
+        (default)))
+    (if (> (.-itInterval s) 0)
+      (let [now (time/Now)
+            iv (.-itInterval s)
+            next (.Add (.-itEnd s) iv)]
+        (when (not (.After next now))
+          (set! next (.Add next (* (+ (/ (.Sub now next) iv) 1) iv))))
+        (.armReal s (.Sub next now) iv))
+      (let [^time/Time never (zero time/Time)]
+        (set! (.-itEnd s) never)
+        (set! (.-itTimer s) nil)))
+    (return (.post s SIGALRM))))
+
+(go/method post "post makes sig pending in the process (ITIMER_REAL's SIGALRM) as Linux's complete_signal chooses its thread: the running
+one when it does not block sig, else another that does not, whose wait is interrupted (Interrupt); true when the running thread
+takes it. A signal ignored is dropped.
+" ^bool [^{:tag (* Sys)} s ^int sig]
+  (let [bit (<< (conv uint64 1) (- sig 1))
+        h (aget (aget (.-actions s) sig) 0)]
+    (when (or (== h 1) (and (== h 0) (ignoredByDefault sig)))
+      (return false))
+    (set! (.-pending s) bit-or bit)
+    (when (== (bit-and (.-mask s) bit) 0)
+      (when [t (.curTask s)] (!= t nil)
+        (.Interrupt s t))
+      (return true))
+    (when [t (.takerOf s bit)] (!= t nil)
+      (.Interrupt s t))
+    (return false)))
+
+(go/method Tick "Tick is ci's look at the end of a preemption budget (calls, and back edges of loops without a call, while Watch): a fired
+ITIMER_REAL raised, the pending signals the thread does not block delivered (outside a system call), then the other threads run.
+A handler's panic (exit, longjmp) goes on unwinding as itself (deliver's passthru unwrapped, as Syscall does).
+" [^{:tag (* Sys)} s]
+  (defer ((fn []
+            (when [r (recover)] (!= r nil)
+              (when [(values v ok) (assert passthru r)] ok
+                (panic (.-v v)))
+              (panic r)))))
+  (when (!= (.-itGen s) 0)
+    (.fireTimer s))
+  (when (and (not (.InCall s)) (!= (bit-and-not (.pendingHere s) (.-mask s)) 0))
+    (.deliverPending s)
+    (when [t (.curTask s)] (!= t nil)
+      (set! (.-Intr t) false)))
+  (.Yield s))
+
+(go/method realLeft "realLeft is ITIMER_REAL's time left (0 disarmed; 1 µs at least while armed, as Linux's itimer_get_remtime).\n" ^time/Duration [^{:tag (* Sys)} s]
+  (when (.IsZero (.-itEnd s))
+    (return 0))
+  (let [r (time/Until (.-itEnd s))]
+    (when (< r time/Microsecond)
+      (set! r time/Microsecond))
+    (return r)))
+
+(go/method putTimeval "putTimeval writes d as a timeval (seconds, microseconds) at a.\n" [^{:tag (* Sys)} s ^uint64 a ^time/Duration d]
+  (.Store64 (.-M s) a (conv uint64 (/ d time/Second)))
+  (.Store64 (.-M s) (+ a 8) (conv uint64 (/ (% d time/Second) time/Microsecond))))
+
+(go/method alarm "alarm is alarm(2) (musl calls setitimer; a program's own syscall reaches it): ITIMER_REAL armed for secs (0 disarms),
+the seconds the old one had left, rounded as Linux's alarm_setitimer (up from a half second, and 1 for less than one).
+" ^int64 [^{:tag (* Sys)} s ^uint32 secs]
+  (let [rem (.realLeft s)
+        sec (/ rem time/Second)
+        usec (/ (% rem time/Second) time/Microsecond)]
+    (.armReal s (* (conv time/Duration secs) time/Second) 0)
+    (when (or (and (== sec 0) (> usec 0)) (>= usec 500000))
+      (inc! sec))
+    (return (conv int64 sec))))
+
+(go/method itimerWhich "itimerWhich is a setitimer's or getitimer's which: 0 for ITIMER_REAL, -ENOSYS for ITIMER_VIRTUAL and ITIMER_PROF
+(crt counts no process time: a named limit), else -EINVAL.
+" ^int64 [^{:tag (* Sys)} s ^int32 which]
+  (when (== which 0)
+    (return 0))
+  (when (or (== which 1) (== which 2))
+    (return (- eNOSYS)))
+  (return (- eINVAL)))
+
+(go/method setitimer "setitimer is setitimer(2) for ITIMER_REAL: the new itimerval (interval, then value; NULL disarms, as Linux's) checked
+as timeval_valid (EINVAL), armed, and the old one written (its value the time left) when the call succeeds.
+" ^int64 [^{:tag (* Sys)} s ^int32 which ^uint64 nv ^uint64 ov]
+  (when [e (.itimerWhich s which)] (!= e 0)
+    (return e))
+  (let [m (.-M s)
+        ^time/Duration iv 0
+        ^time/Duration v 0]
+    (when (!= nv 0)
+      (let [isec (conv int64 (.Load64 m nv))
+            iusec (conv int64 (.Load64 m (+ nv 8)))
+            vsec (conv int64 (.Load64 m (+ nv 16)))
+            vusec (conv int64 (.Load64 m (+ nv 24)))]
+        (when (or (< isec 0) (< iusec 0) (>= iusec 1000000) (< vsec 0) (< vusec 0) (>= vusec 1000000))
+          (return (- eINVAL)))
+        (set! iv (+ (* (conv time/Duration isec) time/Second) (* (conv time/Duration iusec) time/Microsecond)))
+        (set! v (+ (* (conv time/Duration vsec) time/Second) (* (conv time/Duration vusec) time/Microsecond)))))
+    (let [oldv (.realLeft s)
+          oldi (.-itInterval s)]
+      (.armReal s v iv)
+      (when (!= ov 0)
+        (.putTimeval s ov oldi)
+        (.putTimeval s (+ ov 16) oldv))
+      (return 0))))
+
+(go/method getitimer "getitimer is getitimer(2) for ITIMER_REAL: its interval and the time left.\n" ^int64 [^{:tag (* Sys)} s ^int32 which ^uint64 cur]
+  (when [e (.itimerWhich s which)] (!= e 0)
+    (return e))
+  (.putTimeval s cur (.-itInterval s))
+  (.putTimeval s (+ cur 16) (.realLeft s))
+  (return 0))
+
+(go/method pause "pause is pause(2): the thread waits for a signal it does not block (-ERESTARTNOHAND: EINTR once its handler ran, SyscallSig).
+A wait nothing can end is the deadlock fault (SIGABRT, 134): with one thread, no ITIMER_REAL armed and no child; with several, the
+scheduler's. A child can end it on Linux (SIGCHLD, or its kill of its parent), which crt never sends: a child alive makes the
+wait go on, to its end only if another signal comes (a named limit).
+" ^int64 [^{:tag (* Sys)} s]
+  (while true
+    (when (!= (.-itGen s) 0)
+      (.fireTimer s))
+    (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
+      (return (- eRestartNoHand)))
+    (if (.threaded s)
+      (do
+        (.interrupted s)
+        (.block s))
+      (let [armed (not (.IsZero (.-itEnd s)))
+            ^time/Duration d (* 10 time/Millisecond)]
+        (when (and (not armed) (== (len (.-procs s)) 0))
+          (panic (addr (lit Fault :Sig SIGABRT :Msg "deadlock: pause with no signal to come (no interval timer, no other thread, no child)"))))
+        (when armed
+          (set! d (time/Until (.-itEnd s)))
+          (when (< d (* 20 time/Microsecond))
+            (set! d (* 20 time/Microsecond))))
+        (.nap s d))))
+  0)
 
 
 (go/method InCall "InCall is whether the running thread is in a system call SyscallSig made (its signals wait for the call's end).\n" ^bool [^{:tag (* Sys)} s]

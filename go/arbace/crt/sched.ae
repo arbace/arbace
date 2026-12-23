@@ -74,7 +74,8 @@ thread than the sender takes), delivered when it no longer blocks them: at its s
 (go/method Threads "Threads is the scheduler, made with the main thread as its first task at the first clone.\n" ^{:tag (* Sched)} [^{:tag (* Sys)} s]
   (when (== (.-Sched s) nil)
     (let [m (addr (lit Task :Tid sysPid :ClearTid (.-tidAddr s) :baton (make (chan bool) 1) :alt (.-alt s) :call (.-call s)))]
-      (set! (.-Sched s) (addr (lit Sched :Cur m :Main m :live 1 :nextTid (+ sysPid 1))))))
+      (set! (.-Sched s) (addr (lit Sched :Cur m :Main m :live 1 :nextTid (+ sysPid 1))))
+      (set! (.-Watch s) true)))
   (.-Sched s))
 
 (go/method NewTask "NewTask is a new thread's task (its id the next), not yet runnable, its signal mask the creator's (pthread_create).\n" ^{:tag (* Task)} [^{:tag (* Sys)} s]
@@ -134,7 +135,7 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
       (panic (.-Over q)))
 
     ;; a signal another thread routed here (raise, raiseTask), unless t is in a system call SyscallSig made: its end delivers it
-    (when (and (!= (bit-and-not (.-sigpend t) (.-mask s)) 0) (not (.-in (.-call t))))
+    (when (and (!= (bit-and-not (bit-or (.-sigpend t) (.-pending s)) (.-mask s)) 0) (not (.-in (.-call t))))
       (.deliverPending s)
       (set! (.-Intr t) false))))
 
@@ -153,7 +154,9 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
       (set! (.-Cur q) next))
     (>! (.-baton next) true)))
 
-(go/method due "due makes runnable the waiting threads whose deadline has passed (a timeout).\n" [^{:tag (* Sys)} s]
+(go/method due "due makes runnable the waiting threads whose deadline has passed (a timeout), ITIMER_REAL's expiry first (fireTimer).\n" [^{:tag (* Sys)} s]
+  (when (!= (.-itGen s) 0)
+    (.fireTimer s))
   (let [q (.-Sched s)]
     (when (> (len (.-blocked q)) 0)
       (let [now (time/Now)
@@ -166,26 +169,38 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
             (set! keep (append keep t))))
         (set! (.-blocked q) keep)))))
 
-(go/method pick "pick is the next thread to run: the first runnable one, else the waiting one whose deadline\ncomes first, slept for (its wait timed out); nil when every thread waits with no deadline.\n" ^{:tag (* Task)} [^{:tag (* Sys)} s]
+(go/method pick "pick is the next thread to run: the first runnable one, else the waiting one whose deadline comes first, slept for (its
+wait timed out), or ITIMER_REAL's expiry when it comes first (its signal's thread then runnable: post); nil when every thread waits
+with no deadline and no timer is armed.
+" ^{:tag (* Task)} [^{:tag (* Sys)} s]
   (let [q (.-Sched s)]
-    (.due s)
-    (when (> (len (.-run q)) 0)
-      (let [t (aget (.-run q) 0)]
-        (set! (.-run q) (subslice (.-run q) 1))
-        (return t)))
-    (let [best -1]
-      (range [i t (.-blocked q)]
-        (when (and (.-timed t) (or (< best 0) (.Before (.-deadline t) (.-deadline (aget (.-blocked q) best)))))
-          (set! best i)))
-      (when (< best 0)
-        (return nil))
-      (let [t (aget (.-blocked q) best)]
-        ;; RV9+: Wake (a host signal for the machine) ends the sleep early, the task's wait then interrupted
-        (when (.nap s (time/Until (.-deadline t)))
-          (set! (.-Intr t) true))
-        (set! (.-blocked q) (append (subslice (.-blocked q) _ best) (spread (subslice (.-blocked q) (+ best 1)))))
-        (set! (.-woken t) false)
-        (return t)))))
+    (while true
+      (.due s)
+      (when (> (len (.-run q)) 0)
+        (let [t (aget (.-run q) 0)]
+          (set! (.-run q) (subslice (.-run q) 1))
+          (return t)))
+      (let [best -1
+            armed (not (.IsZero (.-itEnd s)))]
+        (range [i t (.-blocked q)]
+          (when (and (.-timed t) (or (< best 0) (.Before (.-deadline t) (.-deadline (aget (.-blocked q) best)))))
+            (set! best i)))
+        (when (and (< best 0) (not armed))
+          (return nil))
+        (let [end (.-itEnd s)]
+          (when (and (>= best 0) (or (not armed) (.Before (.-deadline (aget (.-blocked q) best)) end)))
+            (set! end (.-deadline (aget (.-blocked q) best))))
+          (let [d (time/Until end)]
+            (when (and (< best 0) (< d (* 20 time/Microsecond)))
+              (set! d (* 20 time/Microsecond)))
+            ;; RV9+: a machine's Wake (a host signal) ends the sleep early, the task's wait then interrupted
+            (when (and (.nap s d) (not (.-ownWake s)) (>= best 0))
+              (let [t (aget (.-blocked q) best)]
+                (set! (.-Intr t) true)
+                (set! (.-blocked q) (append (subslice (.-blocked q) _ best) (spread (subslice (.-blocked q) (+ best 1)))))
+                (set! (.-woken t) false)
+                (return t))))))))
+  nil)
 
 (go/method untilDue "untilDue is the time until the first deadline of a waiting thread (a sleep, a timed futex wait), and whether there
 is one: poll's wait (pollWait) naps no longer, so that the sleeper runs when its sleep ends.

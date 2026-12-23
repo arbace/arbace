@@ -112,6 +112,27 @@
 (def ^:dynamic *jumps* nil) ; the innermost {:brk kw :cont kw}
 (def ^:dynamic *lret* :Lret)
 (def ^:dynamic *in-sj* false)
+;; crt-signals-1223: whether the program names a function that can bring a signal or another thread (watch-names): its loops
+;; without a call then end each turn with ci.BackEdge (leftovers row 4's al2, a spin on a flag a timer's handler sets); every
+;; other program's Go is as before, byte for byte
+(def ^:dynamic *watch* false)
+
+(def ^:private watch-names
+  "The functions whose presence in a program's link lets a signal come between two system calls, or another thread run: a
+  handler installed (musl's sigaction, signal and their kin all call __libc_sigaction), an interval timer (alarm, ualarm,
+  setitimer, timer_settime) or a thread (__clone, pthread_create's)."
+  #{"__libc_sigaction" "sigaction" "signal" "bsd_signal" "sigset" "alarm" "ualarm" "setitimer" "timer_settime" "__clone"
+    "clone" "pthread_create" "thrd_create"})
+
+(defn- watch?
+  "Whether the node program cmds names one of watch-names (a fn or native command)."
+  [cmds]
+  (boolean (some (fn [c] (and (#{"fn" "native"} (head c)) (> (count c) 2) (contains? watch-names (nm (nth c 2))))) cmds)))
+
+(defn- calls?
+  "Whether a node holds a call node."
+  [x]
+  (boolean (some (fn [n] (and (seq? n) (seq n) (or (string? (first n)) (symbol? (first n))) (= "call" (nm (first n))))) (tree-seq coll? seq x))))
 ;; A library unit's translation (translate-unit; doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): its items'
 ;; functions and statics are the fragment's placeholders ?fL and ?sL, each resolved at run time through the unit package's
 ;; relocation tables R and S (the program's link fills them, Bind); {:direct {L GO-NAME}}: the unit's own static functions
@@ -573,11 +594,16 @@
                               (let [[s e] (ix c)] (conj (vec s) (list 'when (list 'not (cnd e)) (goto! brk))))))
         first-check (if (or (not= 0 (lng do?)) (nil-node? c)) [] (cond-stmts))
         inner (binding [*jumps* {:brk brk :cont cont}] (stmt body))
-        stepper (if (nil-node? step) [] (effect step))]
+        stepper (if (nil-node? step) [] (effect step))
+        ;; a local's count each turn, ci.BackEdge every 1024 (ci.EdgeTurns)
+        edge (if (and *watch* (not (calls? body)) (not (calls? c)) (not (calls? step)))
+               (let [e (tmp! :i)] [(list 'set! e (list '+ e 1)) (list 'when (list '>= e 1024) (list 'set! e 0) '(ci/BackEdge t))])
+               [])]
     (-> (vec first-check)
         (conj (deflabel! top))
         (into inner)
         (conj (deflabel! cont))
+        (into edge)
         (into stepper)
         (into (cond-stmts))
         (conj (goto! top) (deflabel! brk)))))
@@ -792,7 +818,8 @@
   :binds [[ALIAS R S] ...]}: such a code command's function is the unit package's (SetCompiled), such an init its GoStmt, and
   each unit's relocation tables are bound once the program is loaded."
   [cmds pkg path & [pre]]
-  (binding [*pkg* (atom {:wtypes (sorted-map) :wconsts []
+  (binding [*watch* (watch? cmds)
+            *pkg* (atom {:wtypes (sorted-map) :wconsts []
                          :tls (set (for [c cmds :when (and (= "static" (head c)) (> (count c) 4) (= 2 (lng (nth c 4))))] (lng (second c))))
                          :compiled (set (for [[i c] (map-indexed vector cmds)
                                               :when (and (= "code" (head c)) (not (get (:items pre) i)))]

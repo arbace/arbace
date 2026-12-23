@@ -12,11 +12,26 @@
 (go/const "PreemptCalls is the calls a thread makes before it lets the other runnable threads run (a spin loop that\nwaits for another thread without a system call still ends).\n"
   [^{:tag int :val 20000} PreemptCalls 20000])
 
-(go/func preempt "preempt counts a call of t and lets the others run when its budget is spent.\n" [^{:tag (* Thread)} t]
+(go/func preempt "preempt counts a call of t (or a back edge: BackEdge) and, when its budget is spent, has crt look for a fired timer and
+the pending signals and let the others run (crt's Tick).\n" [^{:tag (* Thread)} t]
   (dec! (.-budget t))
   (when (<= (.-budget t) 0)
     (set! (.-budget t) PreemptCalls)
-    (.Yield (.-Sys (.-P t)))))
+    (.Tick (.-Sys (.-P t)))))
+
+(go/const "EdgeTurns is the back edges a loop counts in a local of its own before BackEdge counts them against the budget at once: a turn
+costs a local's count alone (the coordinator's rule: a measure past 10% counts down a local; a budget's end still every PreemptCalls).
+"
+  [^{:tag int :val 1024} EdgeTurns 1024])
+
+(go/func BackEdge "BackEdge is EdgeTurns back edges of a loop (the interpreter's Loop; cf2g's loops without a call in a program that names a
+function that can bring a signal or another thread): while a signal can come (crt's Watch: several threads, or an interval timer
+armed) they count against t's preemption budget as calls do, so that a loop spinning on a flag lets another thread or a timer's
+handler set it (crt-signals-1223: leftovers row 4's al2, a spin on a flag an ITIMER_REAL handler sets, never ended).
+" [^{:tag (* Thread)} t]
+  (when (.-Watch (.-Sys (.-P t)))
+    (set! (.-budget t) - (- EdgeTurns 1))
+    (preempt t)))
 
 (go/method tlsSnapshot "tlsSnapshot records the thread-local objects' bytes after the static initializers as a thread's block
 (Run): each object at its offset.\n" [^{:tag (* Prog)} p]

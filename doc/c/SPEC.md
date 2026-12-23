@@ -2534,10 +2534,27 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   from its creator at `clone` is seen by no program through musl, whose `pthread_create` blocks the application's signals
   around `clone` and whose new thread sets its creator's mask itself before any signal can reach it (thread-create-pending-run
   passes with the task's mask left empty: f5b); `sigsuspend`, `sigwait` and `sigtimedwait` are not crt's (ENOSYS: a
-  `sigsuspend` loop spins to its timeout), nor is `pause` (system call 34); `SA_NODEFER`'s rule is not modelled (older
-  than F5); rv64i's and a64i's threads keep their own mask in their CPU (`SigMask`), per thread already. `rt_sigpending`
-  answers the pending signals the caller blocks, as Linux's do_sigpending (no row tells: crt delivers an unblocked pending
-  signal before the call).
+  `sigsuspend` loop spins to its timeout); `SA_NODEFER`'s rule is not modelled (older than F5); rv64i's and a64i's threads
+  keep their own mask in their CPU (`SigMask`), per thread already. `rt_sigpending` answers the pending signals the caller
+  blocks, as Linux's do_sigpending (no row tells: crt delivers an unblocked pending signal before the call).
+- **Interval timers and pause** (crt-signals-1223; leftovers-1223 row 4, where `alarm` never fired and `pause`, `getitimer`
+  and `setitimer` answered ENOSYS): `ITIMER_REAL` is kept on the host's clock: `setitimer` and `getitimer` as Linux answers
+  them (`EINVAL` for a timeval past its range or another `which`; `NULL` disarms; the old value written, its time left at
+  least 1 µs while armed), `alarm` its seconds left rounded as alarm_setitimer, and at its expiry `SIGALRM` for the process,
+  given to the running thread when it does not block it, else to one that does not (complete_signal), the timer reloaded by
+  its interval (itimer-real-run). The signal interrupts a wait (`pause`: `EINTR` once a handler ran; `nanosleep`, its `rem`
+  written; a read or a write that waits, `EINTR` or made again under `SA_RESTART`: alarm-io-intr-run, rv-crt-four-2's
+  ctl-intr1 and fw-intr1), and reaches a thread that computes at the end of ci's preemption budget: once a program has several
+  threads or has armed a timer (crt's `Watch`), each call and each back edge of a loop counts against the budget (20000), the
+  timer looked for and the pending signals delivered at its end, the other threads run (a loop that spins on a flag without a
+  call: itimer-real-run, alarm-spin-exit-run, alarm-default-run, thread-spin-run). The interpreter's every loop counts once
+  `Watch` is set; cf2g's compiled loops count when they hold no call and the program names a function that can bring a signal
+  or a thread (cf2g's `watch-names`: `__libc_sigaction`, `alarm`, `setitimer`, `__clone` and their kin), every other program's
+  Go as before. The limits: `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt counts no process time; Linux keeps them); a
+  signal reaches a computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops
+  compiled once (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the deadlock fault, 134 (one thread
+  with no timer armed and no child; several, the scheduler's), and with a child alive it waits on, though crt never sends
+  `SIGCHLD` and no signal from outside the process reaches the program (a child's `kill` of its parent: `getppid` answers 1).
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
