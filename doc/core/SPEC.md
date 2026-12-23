@@ -35006,6 +35006,20 @@ Cured (8f84dfd4c5) with 1<<24 words, enough for MaxDepth's frames of up to 64 wo
 - wasm-flat-more: 1,272 become 335.
 - Row native-deep: 679,930 steps become 6.
 
+What it costs in resident memory (arm64, 18:32 UTC, two runs each, peak RSS by `/usr/bin/time -f %M`):
+
+| run | arena 1<<20 | arena 1<<24 |
+| --- | --- | --- |
+| native-deep | 906 and 930 MB, 0.30 s | 79 and 81 MB, 0.01 s |
+| wasm-flat-deep | 204 and 232 MB | 138 MB |
+| wasm-flat-more | 147 and 143 MB | 147 and 172 MB |
+
+The 1<<20 runs used a flatrun built from the same printed Go with arenaWords 1<<20 alone. The evaluator's frames, which past the
+old arena carried every further call, cost far more than native frames. The arena's own pages count only when written, so a
+program that never recurses deeply pays nothing for the larger arena in resident memory, only 120 MiB more of address space (a
+run under `ulimit -v` sees it). The most it can take is its whole 128 MiB, when MaxDepth's
+frames all have 64 words.
+
 (c) **What remains: the kinds a native call does not take.** For each, what adding it would cost:
 
 | Kind | Where | Cost |
@@ -35036,7 +35050,9 @@ The safe form is already the code. An indirect call compares the target's addres
 table, `*fnrefs*`, at 0x400000 + 16 × fid, and so compares its type. A target matched by no candidate is the step, as before.
 Examples: native-calls' other, a double function called as a long one; main given by `unit.entry`, not by a `core.fn-ref`.
 
-Not built; the cost is one more line per function in the image: its indirect sites' candidates (`icands FID ...`). That means:
+Not built, as main recommended on 12-23 (not ruled by the user): two steps per distinct target, once a run, are not worth a
+wider look-ahead. Its cost would be one more line per function in the image: its indirect sites' candidates (`icands FID ...`).
+That means:
 - the emitter;
 - the text and binary images' readers (`native_bin.ae`, the seal's format);
 - `lookAhead` taking them in `run`'s armed entry;
