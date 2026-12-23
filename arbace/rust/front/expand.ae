@@ -1713,6 +1713,18 @@
   (when *mark-crates* (doseq [it items] (swap! *mark-crates* assoc [:made (fget it :span)] true)))
   items)
 
+(def ^:private fragment-counter (atom 0))
+
+(defn- of-fragment
+  "(F) with what it gives, a macro call's output expanded, told the call's number among the calls expanded (metadata :rf-fragment, on a
+  form or on each of a vector's statements; a call's within it keeps its own): the def collector numbers a fragment's closures when it is
+  collected, after those of the text around it (collect's body-children)"
+  [f]
+  (let [n (swap! fragment-counter inc)
+        tell (fn [x] (if (and (seq? x) (not (:rf-fragment (meta x)))) (vary-meta x assoc :rf-fragment n) x))
+        r (f)]
+    (cond (= *fault* "rf-no-fragments") r (vector? r) (mapv tell r) :else (tell r))))
+
 (defn- expand-stmt [st]
   (let [k (fget st :kind)]
     (if (and (seq? k) (= 'MacCall (first k)))
@@ -1722,7 +1734,7 @@
                     [(list 'Stmt :kind (list 'Expr r) :span (fget r :span))]
                     (vec r))
             stmts (if (= style 'Semicolon) (semi-last stmts) stmts)]
-        (reduce (fn [acc [i s]] (into acc (binding [*pos* (conj *pos* i)] (vec (expand-stmt s))))) [] (map-indexed vector stmts)))
+        (of-fragment #(reduce (fn [acc [i s]] (into acc (binding [*pos* (conj *pos* i)] (vec (expand-stmt s))))) [] (map-indexed vector stmts))))
       (let [it (when (and (seq? k) (= 'Item (first k))) (second k))]
         ;; RF12: a macro_rules! a statement defines (inside a block of a macro's output: num's `run_unchecked_loop!`) is in
         ;; scope from there on, as an item's is
@@ -1817,7 +1829,7 @@
       Expr (let [k (fget x :kind)]
              (if (and (seq? k) (= 'MacCall (first k)))
                (let [e (expand-mac (second k) :expr)]
-                 (expand-form (if (seq (fget x :attrs)) (fset e :attrs (into (fget x :attrs) (fget e :attrs))) e)))
+                 (of-fragment #(expand-form (if (seq (fget x :attrs)) (fset e :attrs (into (fget x :attrs) (fget e :attrs))) e))))
                (apply list (map expand-form x))))
       Pat (let [k (fget x :kind)]
             (if (and (seq? k) (= 'MacCall (first k))) (expand-form (expand-mac (second k) :pat)) (apply list (map expand-form x))))
@@ -1911,6 +1923,7 @@
               ;; RFP38 (a): a caller's atom when bound (the builder's caller locations: each mark's root call site)
               *sites* (or *sites* (atom {}))]
       (reset! mark-counter 1)
+      (reset! fragment-counter 0)
       (when *virtual*
         (let [t (.-text src)] (reset! *virtual* {:sb (StringBuilder. ^String t) :lines (inc (count (filter #(= % \newline) t))) :root-src src :sites *sites*})))
       (binding [*tree* {:asked (atom []) :exports (atom {}) :memo (atom {}) :unread (atom false)} *decl-sites* (atom {})]

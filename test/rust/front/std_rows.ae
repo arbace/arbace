@@ -1,0 +1,44 @@
+(ns rust.front.std-rows
+  "rust-front-diff-1223: a std program's own bodies, test/rust/diff/stdrows.rs' (println!, vec!, closures in macros' arguments, what the
+  random programs of `bin/rust-front mir-diff` showed), built as build-run builds them (build-check's *virtual-spans*) and compared
+  with rustc's MIR of the same file after SimplifyCfg-pre-optimizations, test/rust/diff/stdrows.mir, but for the allocations' ids and the
+  closures' spans; no rustc. Then each planted fault: a body at least must differ. `bin/rust-front std-rows`; --record writes the .mir
+  from rustc's dumps, by hand"
+  (:require [arbace.rust.front.build-check :as bc] [arbace.rust.front.collect :as c] [arbace.rust.front.typeck :as tc] [arbace.string :as str])
+  (:import [java.io File]))
+
+(def ^:private pass "SimplifyCfg-pre-optimizations")
+;; the choices planted wrong, each with the body that shows it
+(def ^:private faults {"rf-crate-by-span" "main" "rf-no-fragments" "numbers::{closure#0}" "rf-written-impls-alone" "pair"})
+
+(defn- normal [t] (-> t (str/replace #"impl at [^> ]*/stdrows\.rs" "impl at stdrows.rs") (str/replace #"\{closure@[^{}]*\}" "{closure}") str/trimr))
+
+(defn- read-rows "{NAME TEXT} of the .mir file" [f]
+  (into {} (for [b (rest (str/split (slurp f) #"(?m)^// MIR for `"))] (let [i (str/index-of b "`\n")] [(subs b 0 i) (str/trimr (subs b (+ i 2)))]))))
+
+(defn- ours "{NAME TEXT-OR-ERROR} of the program's bodies and their promoted ones" [front-dir]
+  (binding [bc/*virtual-spans* true]
+    (into {} (for [[nm b err] (bc/build-program front-dir "stdrows")
+                   [k sb] (if b (get (:stages b) pass) {nm nil})]
+               [(normal k) (cond err (str "refused: " err) (:error sb) (str "refused: " (:error sb)) sb (normal (#'bc/print-text sb)) :else "not built")]))))
+
+(defn- wrong "The rows whose body is not rustc's" [want got]
+  (vec (for [[k w] (sort want) :let [g (get got k "not built")] :when (not= (#'bc/alloc-ids-normal w) (#'bc/alloc-ids-normal g))] [k w g])))
+
+(defn -main [front-dir mir & [built]]
+  (if built
+    (let [rows (#'bc/oracle-bodies (File. (str built "/stdrows")) pass)]
+      (spit mir (apply str (for [[k t] (sort rows)] (str "// MIR for `" (normal k) "`\n" (normal t) "\n\n"))))
+      (println (str "std-rows: " (count rows) " bodies written")))
+    (let [want (read-rows mir) bad (wrong want (ours front-dir))]
+      (doseq [[k w g] bad]
+        (println "FAIL" k)
+        (if (str/includes? g "\n") (println "  " (pr-str (#'bc/first-diff (#'bc/alloc-ids-normal w) (#'bc/alloc-ids-normal g)))) (println "  " g)))
+      (let [quiet (vec (for [[f row] (sort faults)
+                             :let [w (set (map first (wrong want (binding [tc/*fault* f c/*fault* f] (ours front-dir)))))]
+                             :when (not (w row))]
+                         f))]
+        (doseq [f quiet] (println "FAIL the fault" f "is not seen"))
+        (println (str "std-rows: " (if (or (zero? (count want)) (seq bad) (seq quiet)) "FAILED" "passed") ": " (- (count want) (count bad)) " of " (count want)
+                      " bodies rustc's, " (- (count faults) (count quiet)) " of " (count faults) " planted faults seen"))
+        (System/exit (if (or (zero? (count want)) (seq bad) (seq quiet)) 1 0))))))
