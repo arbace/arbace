@@ -4437,14 +4437,36 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   **Decisions (not ruled; the recommended options, built):** (a) the check in the resolver, always on in with-program, not only in
   a run with no record: a record is of a program rustc accepted, so a refusal there is a fault of the check and must be seen;
   the library's own modules (core-check, alloc-check) are not checked, as by the other checks. (b) E0530 with them, though it is
-  no name given twice: 768b's M2 was of this kind and the resolution it needs is at hand. (c) **Left**, each named: one name in
-  two inherent impls of one type (E0592 across impls: needs the impls' overlap), a lifetime parameter shadowing an outer one
-  (E0496) and a `for<'a, 'a>` binder's, a binding missing in an alternative (E0408), a macro import against a #[macro_export]
-  macro (E0255), the injected `extern crate std` of edition 2015 (E0260), a glob import's ambiguity (E0659), and two exported
+  no name given twice: 768b's M2 was of this kind and the resolution it needs is at hand. (c) **Left**, each named (the
+  first list's E0592 across impls, E0659, E0496, E0408 and the binder's E0403 are rust-refuse-1223's, below): a macro import against
+  a #[macro_export] macro (E0255), the injected `extern crate std` of edition 2015 (E0260), two exported
   symbols of one name (`no_mangle`, `export_name`: rustc's codegen and the linker), a trait alias, a binding in a std macro's text
   over a static (`assert_eq!` with a `static left_val`, E0530), a binding in a `macro` item's text over a static of its
   definition's (E0530), and a `ref`, `mut` or `@` binding over two differing globs where the first reaches its static through another
   import, a macro's text, a derive or an item with an attribute (E0530).
+- **What else rustc refuses and the front took** (rust-refuse-1223, 2026-12-23; row 30 of leftovers-1222; the sources are rustc
+  1.99.1's: rustc_resolve's ident.rs, imports.rs and late.rs, rustc_hir_analysis' check/wfcheck.rs check_static_item and
+  coherence/inherent_impls_overlap.rs, rustc_trait_selection's traits/coherence.rs). In the resolver, on in every with-program run, as E0428:
+  **E0659**, a name USED that two globs bring as two things, or, for the first segment of a `use` path of 2018 on, a glob and the
+  prelude's or a crate's; a macro call the text writes whose name two globs bring, or a glob and std's prelude (the expansion takes a
+  macro by its name alone, so `check-macro-calls!` asks the paths' question of its own and is silent where a macro_rules! of the
+  name is in scope by the text, or any #[macro_use] module is there); **E0408**, a binding some alternative of an or-pattern lacks,
+  silent where a name may be a constant's; **E0496** and a `for<'a, 'a>`'s **E0403**, lifetimes; **E0407, E0437, E0438**, an item of a trait's impl the trait has none of the name of.
+  After the collection (typeck.ae's `item-errors`), only in a run with no record (`*refuse-unresolved*`), and in dup-check: **E0277**,
+  a `static` whose type is surely not Sync by the auto trait's rule over its parts (raw pointers, UnsafeCell and what holds one, Rc,
+  dyn without Sync; an `unsafe impl Sync` read), `static mut` and #[thread_local] free of it; **E0592** for two inherent impls of one
+  type that overlap: their self types unify and no where clause surely fails (coherence's negative reasoning: a local trait, or a
+  fundamental one, with no impl that may hold). An unknown part, an unknown field or a budget run out says nothing.
+  **The judge** is dup-check's: ambiguous.rs, sync.rs, overlap.rs and patterns-lifetimes.rs, wrong and right programs, rustc's answers;
+  the control: with a rule off its programs fail. b47 and b48 (c2r_mutability_controls) are the route's. For E0277 `--rustc` holds the place
+  alone: rustc names the part, the front the static's type.
+  **Left**, each named: E0659 where a macro's expansion makes one of the two (GlobVsExpanded, MoreExpandedVsOuter), a textual
+  macro_rules! against one by path (MacroRulesVsModularized), a macro call in a macro's own text or through a glob of globs, a glob
+  whose name is private to another; E0592 where a fn pointer's type has bound regions or a parameter, or a clause is a library's trait on a library's type;
+  E0277 of a type whose fields the library's interface lacks (HashMap); methods of traits two globs make ambiguous (E0599); a nested
+  binder's E0316; an item of another kind than the trait's (E0324, E0323, E0325).
+  **Decision (not ruled; the recommended option, built):** the item checks only in a run with no record, where the front is the
+  judge; with a record rustc has judged and the collection's types would be asked for nothing.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;

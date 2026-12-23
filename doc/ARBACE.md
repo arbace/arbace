@@ -425,6 +425,10 @@ code. Three kinds of things live here:
   `rustc_resolve/src/{build_reduced_graph,imports,late}.rs`, `diagnostics/impls.rs`' report_conflict,
   `rustc_hir_analysis/src/collect.rs`' check_field_decl and `coherence/inherent_impls_overlap.rs`' duplicate items of one impl;
   LICENSE.md names the files (MIT OR Apache-2.0); doc/core/SPEC.md §15.5 (E0428) its rules; the judge `dup_check.ae` is Arbace's.
+  rust-refuse-1223 (2026-12-23) adds, by hand from the same sources: to `resolve.ae` the ambiguous names (`rustc_resolve/src/{lib,ident,
+  imports}.rs`), the alternatives' bindings, shadowed lifetimes and items no trait has (`late.rs`); to `typeck.ae` the statics not Sync
+  (`rustc_hir_analysis/src/check/wfcheck.rs`' check_static_item) and the inherent impls that overlap (`coherence/inherent_impls_overlap.rs`,
+  `rustc_trait_selection/src/traits/coherence.rs`); §15.5 its rules.
   `arbace/rust/front/build.ae` (THIR and MIR building after `rustc_mir_build/src/{thir,builder}/`, the region scope tree after
   `rustc_hir_analysis/src/check/region.rs`) and `build_run.ae` (CleanupPostBorrowck's changes, the layouts of scalars and scalar pairs
   after `rustc_abi`) port rustc 1.99.1, the same revision and sources, by hand on 2026-11-08 (RF10's first slice,

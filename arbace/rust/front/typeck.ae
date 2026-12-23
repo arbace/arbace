@@ -1071,7 +1071,9 @@
   [d]
   (if (number? d)
     (vec (keep (fn [b] (when (:trait b) (let [r (c/res-def (:trait b))] (when (#{:local :ext} (first r)) (second r)))))
-               (:bounds (:node (c/def-of d)))))
+               (let [n (:node (c/def-of d))]
+                 ;; rust-refuse-1223: `trait T where Self: Sync` is `trait T: Sync` (rustc's implied predicates)
+                 (concat (:bounds n) (mapcat :bounds (filter #(and (= :path (:kind (:ty %))) (= ["Self"] (map :ident (:segs (:path (:ty %)))))) (:where (:generics n))))))))
     (vec (keep (fn [c] (when (= 'trait (head c)) (let [p (nth c 1)] (when-not (#{(c/lang "meta_sized") (c/lang "sized")} p) p))))
                (:predicates (get (:traits c/*si*) d))))))
 
@@ -4143,3 +4145,90 @@
             (do (when (some has-var? iargs) (throw (ex-info "mono: an impl argument its header does not determine" {:fact :callee})))
                 {:def d :args (into (vec iargs) own) :impl (first (first chain))})
             {:def m :args args :default true}))))))
+
+;; ---------------------------------------------------------------------------------------------
+;; Items rustc refuses by their types alone (rust-refuse-1223): rustc_hir_analysis' check/wfcheck.rs check_static_item (E0277, a static's
+;; type not Sync) and coherence/inherent_impls_overlap.rs (E0592, one name in two inherent impls of one type that overlap).
+;; A false refusal is the worse side: a type the front does not know whole, a clause it does not decide, says nothing
+
+(defn- any-part? "Whether a type or constant of T's has a head in KS" [ks t]
+  (boolean (some #(and (vector? %) (contains? ks (first %))) (tree-seq coll? seq t))))
+
+(def ^:private unknown-parts #{:err :unknown :opaque :ext-opaque :infer :param :cexpr :cpath})
+
+(defn- unsync?
+  "Whether T, a type without parameters, surely is not Sync: selection says so with rustc's recursion limit's depth to look, and
+  its budget not spent"
+  [t]
+  (let [ask (fn [depth] (binding [*depth* depth *budget* (atom 200000) *evaluating* true *select-cache* nil]
+                          (and (not (holds? ["core::marker::Sync" [t]])) (pos? (long @*budget*)))))]
+    (and (not (any-part? unknown-parts t)) (ask 0) (ask -120))))
+
+(defn- static-errors
+  "E0277: the crate's statics whose type is not Sync, each at its type; a `static mut`, a #[thread_local] and a foreign one may be"
+  []
+  (for [d (c/defs) :let [n (:node d)]
+        :when (and (str/starts-with? (str (:kind d)) "Static") (not (:mutbl n)) (not (:foreign n)) (not-any? #(= "thread_local" (:unparsed %)) (:attrs n)))
+        :let [t (with-solver d (fn [] (let [t (deep-normalize (erase (c/type-of (:id d))))] (when (unsync? t) t))))] :when t]
+    {:code "E0277" :span (:span (:ty n)) :words (str "`" (c/print-ty t) "` cannot be shared between threads safely (the static `" (:ident n) "`)")}))
+
+(defn- sized-surely?
+  "Whether a type is Sized by what is known of it"
+  [t]
+  (let [t (shallow t)]
+    (case (when (vector? t) (first t))
+      (:int :uint :float :bool :char :never :ref :ptr :fnptr :fndef :array) true
+      :tuple (every? sized-surely? (second t))
+      :adt (let [fs (try (when-not (enum? (second t)) (map (fn [[_ ft]] (c/subst ft (vec (nth t 2 [])))) (all-fields-of-variant (let [v (first (variants-any (second t)))] (if (map? v) (:path v) v))))) (catch Exception _ [nil]))]
+             ;; (a library's struct whose fields the interface lacks: not known, `Path`'s Slice)
+             (or (enum? (second t)) (if (seq fs) (sized-surely? (last fs)) (number? (second t)))))
+      false)))
+
+(def ^:private fundamental-langs ["sized" "meta_sized" "pointee_sized" "fn" "fn_mut" "fn_once" "async_fn" "async_fn_mut" "async_fn_once"])
+
+(defn- may-hold?
+  "Whether coherence surely takes a clause of two impls' for possible: its self type a variable (ambiguous); or, without variables,
+  one that holds, or one of the library's trait on the library's types, which it may come to implement (trait_ref_is_knowable)"
+  [cl]
+  (if (= :proj (first cl))
+    (tvar? (shallow (first (nth cl 2))))
+    (let [[tr args] cl args (deep (vec args)) self (shallow (first args)) lib (or (c/ext-of-local tr) tr)]
+      (cond (tvar? self) true
+            (= lib (c/lang "sized")) (sized-surely? self)
+            (or (some has-var? args) (any-part? unknown-parts args)) false
+            (and (string? lib) (not-any? #(= lib (c/lang %)) fundamental-langs)
+                 (not-any? #(and (vector? %) (or (and (= :adt (first %)) (number? (second %))) (#{:dyn :closure :fndef} (first %)))) (tree-seq coll? seq args))) true
+            :else (boolean (holds? [tr args]))))))
+
+(defn- inherent-of "What an inherent impl of the self type T is of: an ADT, a trait object's trait; nil for any other" [t]
+  (case (when (vector? t) (first t)) :adt (second t) :dyn (when-let [p (first (:principal (second t)))] [:dyn p]) nil))
+
+(defn- impls-overlap?
+  "Whether two inherent impls surely have a type in common"
+  [a b]
+  (let [self (fn [id args] (erase (c/subst (first (c/impl-header id)) args)))
+        as (fresh-args a) bs (fresh-args b) x (self a as) y (self b bs) odd (conj (disj unknown-parts :infer) :proj)]
+    (and (= (inherent-of x) (inherent-of y))
+         (let [x (deep-normalize x) y (deep-normalize y)]
+           (and (not (any-part? odd x)) (not (any-part? odd y)) (unify x y)))
+         (every? may-hold? (concat (impl-clauses a as) (impl-clauses b bs))))))
+
+(defn- overlap-errors
+  "E0592: the names two inherent impls of one type both give, each at the first impl's item"
+  []
+  (let [ds (c/defs)
+        items (reduce (fn [m d] (if (and (:parent d) (str/starts-with? (str (:kind d)) "Assoc")) (update m (:parent d) (fnil conj []) d) m)) {} ds)
+        head #(first (try (c/impl-header (:id %)) (catch Exception _ nil)))
+        impls (for [d ds :when (= "Impl { of_trait: false }" (str (:kind d))) :let [h (inherent-of (head d))] :when (and h (seq (get items (:id d))))] [h d])]
+    (for [[_ is] (sort-by #(:id (second (first (val %)))) (group-by first impls))
+          [a & more] (take-while seq (iterate next (map second is))) b more
+          :let [names (set (map :data (get items (:id b)))) both (filter #(contains? names (:data %)) (get items (:id a)))]
+          :when (and (seq both) (with-solver a (fn [] (impls-overlap? (:id a) (:id b)))))
+          i both]
+      {:code "E0592" :span (:span (:node i)) :words (str "duplicate definitions with name `" (second (:data i)) "`")})))
+
+(defn item-errors
+  "The crate's items rustc refuses by their types (E0592, E0277), within collect/with-crate: [{:code :words :span}]. HYGIENIC: the
+  crate has `macro` items, whose names here have lost their context: no name is known to be another's"
+  [& [hygienic]]
+  (vec (concat (when-not hygienic (overlap-errors)) (static-errors))))
