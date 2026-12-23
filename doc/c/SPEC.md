@@ -2426,14 +2426,32 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   storage** holds what the stack's memory held (zero on a fresh stack): an uninitialized automatic
   object's value is that memory's (§13.2). **Allocated storage** is musl's `malloc` (16-byte aligned,
   musl's mallocng over `mmap`/`brk` natives), so reuse after `free` is musl's.
-- **Adjacent mappings** are one range of memory to an access: a load, a store, `memcpy` or `memset` across the end of one
-  mapping and the start of the next (`MAP_FIXED` at its end) reads and writes both, as the machine does page by page; a byte
-  of the access no mapping holds, or a read-only one for a store, traps there (the 12-22 sweep's row 21: crt's memory faulted
-  at the access's first byte, mmap-straddle-run).
-- **A fault a handler cures**: a synchronous SIGSEGV goes to the program's handler at the first byte of the access no mapping
-  holds; when the handler returns the access is made again once, as Linux reruns the instruction, so a handler that maps the
-  page cures it (the 12-22 sweep's row 23, segv-cure-run); a second fault there ends the run, where Linux would call the
-  handler again forever. A store across two pages writes nothing before its fault.
+- **Adjacent mappings** are one range of memory to every access: a load, a store (16-byte and `long double` ones too), an
+  aggregate's assignment or zeroing, `memcpy` or `memset` across the end of one mapping and the start of the next (`MAP_FIXED`
+  at its end) reads and writes both, as the machine does page by page, and so does a system call's buffer or path (the 12-22
+  sweep's row 21, mmap-straddle-run; the c-left-rows review's row 21, mmap-adjacent-run and struct-across-run: crt's memory
+  faulted at the access's first byte, a store through `W` wanting one slab). crt writes guest memory through one
+  pieces-aware way, `Mem.Put`; `W1` gives the bytes of one slab to write through, for a range proved one mapping (a static,
+  the TLS block, a mapping just made), and `W` is its old name, kept for the callers outside crt and ci.
+- **A fault**: a byte of the access no mapping holds, or a read-only one for a store, is a synchronous SIGSEGV with
+  `si_addr` that byte, the first one (not the access's start: mmap-adjacent-run). When the handler returns the access is
+  made again, as Linux reruns the instruction, each time it returns and as often (segv-rerun-run: a cure on the handler's
+  second call holds, "2 calls"; a handler that never cures runs until it leaves by `siglongjmp`), and each fault reaches the
+  handler once (one route, `Mem.segv`). A fault where the signal is blocked (inside its own handler: segv-in-handler-run), its
+  action `SIG_DFL` (after `SA_RESETHAND`'s one run: segv-resethand-run) or `SIG_IGN` ends the run with status 139. A store
+  across two pages writes nothing before its fault.
+- **A system call's buffer** that runs into an unmapped byte is no SIGSEGV (syscall-efault-run): a call that moved a part
+  first answers the short count (`read`, `readv` and `pread` fill the writable prefix and answer its length, `write` and
+  `pwrite` send the readable prefix), and one that moved nothing answers `-EFAULT`, as does a call with a fixed output
+  (`uname`, `stat`, `getcwd`, ...). "In a system call" is each thread's own: one thread waiting in `read(2)` leaves another's
+  fault its SIGSEGV (syscall-fault-thread-run). The limit: Linux's pipe moves all of a chunk or none, its partial chunk
+  `EFAULT`, where crt answers the short count.
+- **Page protections are not kept**: crt keeps no page protections; `mprotect` answers 0 and does nothing; `mmap`'s `prot`
+  is not read; so a store into a `PROT_READ` page and any access to a `PROT_NONE` page succeed where Linux raises SIGSEGV
+  (the c-left-rows review's medium, leftovers row 53). Only the static read-only storage above (`.rodata`, sealed) traps
+  on a store. So a program whose handler cures a protection fault by `mprotect` (the 12-22 sweep's run/a13.c) never
+  reaches its handler, and is no evidence for or against the rerun above: row 23's "ci itself is right (a13.c)" names
+  none; its evidence is the unmapped page's (w/sig.c; segv-cure-run, segv-rerun-run).
 - **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as
   `SIGSEGV`. Frames are allocated downward; comparing addresses of different objects is undefined (§13).
 - **Object representations** are bytes (6.2.6): a `char *` walk over any object, `memcpy` of structs
