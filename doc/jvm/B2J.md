@@ -134,7 +134,10 @@ Every method with code is lifted the same way; nothing recognizes javac's shapes
   `b2j$held`): a `monitorexit` of a monitor the frame does not hold throws `IllegalMonitorStateException` and leaves it locked;
   a return, its value computed, throws it when the frame holds one, at the return instruction, so the method's own handlers
   over it see it; an exception that leaves the frame with one held is replaced by it; the held ones are released as the frame
-  goes. A synchronized method's own monitor is the forms' method's; its code may exit it, which the return refuses too. A method
+  goes. A synchronized method's own monitor is the forms' method's and stands in the first of the frame's slots: its code may exit
+  it, a later `monitorenter`, of any object, then takes the slot, and the method's end exits what the slot holds, refused when it is
+  empty. When the slot holds another object at the end, the method's own monitor is entered again for the forms' method to exit, where
+  the JVM has it free: a thread that holds it for ever then holds up the end. A method
   without monitor instructions is lifted as before. A monitor entered or exited before the constructor call is refused
   (`:ctor`: the forms' `super` cannot be inside a `try`).
 - **jsr/ret:** `jsr` pushes the number of the block after it (kind `r`); `ret` sets `pc` from its local. The return block's
@@ -382,6 +385,8 @@ its expectation predates the loader's `KeywordInvokeSite`), 1 refused, classed (
 
 - Every member class is `static` in the forms; `Modifier`s read by reflection are the `InnerClasses` flags (§4).
 - Synthetic methods are not synthetic (§4); renamed members (§4).
+- A stack trace's file is made from the class's name (`Attr.java`), not the `SourceFile` attribute's, which the loader gives since
+  jvm-left-1223 (the fixture class-attributes, its `:b2j-differs`; the loader's half owed at a build).
 - A namespace's parts come from the class path in `init-ns` (§6.4), where `bin/jvmi` takes the executable's.
 - Classes other than a namespace's answer `Class.getClassLoader` with the application loader (§6).
 - Sealed classes (jvm-left-1223; the fixture sealed, **owed at a build**: no executable of 2026-12-23 shows it whole). The
@@ -431,7 +436,7 @@ Each is built as recommended; the user has ruled none.
 
 - **JVL-1. A frame that ends with monitors held.** (a) Structured locking as HotSpot has it: the monitors released, an
   `IllegalMonitorStateException`, in the loader and in b2j (§2, "Monitors"); (b) as before, the monitor kept and the return
-  normal, which JVMS 2.11.10 permits. Evidence: java 26's answers in the ten arms of the fixture monitor-held. Recommended and
+  normal, which JVMS 2.11.10 permits. Evidence: java 26's answers in the seventeen arms of the fixture monitor-held. Recommended and
   built: (a), so that a program sees one behaviour on the JVM and here.
 - **JVL-2. A method handle of kind 7 and `invokespecial` of the class's own overridable method.** (a) The JVM's rule at the call
   (a receiver that is no instance of the caller's class is a `WrongMethodTypeException`; the class's own method by a private copy,
