@@ -6780,6 +6780,8 @@ printer's own. Fixtures c2r-names.c (the silent two), c2r-names-words.c, c2r-nam
 c2r-names-labels.c;
 controls `names-suffix` (the old map, in both raisers), `names-upper`, `names-own` (the prefix left out: stray-name), `part-prefix`, `own-label`,
 `own-suffix`, `part-raw` (a raw `$`), `names-extern`, `names-export`.
+A cleanup guard's name `_c2r_g2` beside a C local of it is object-path.c's (mutant names-suffix): rust-front refuses every hosted
+program with a cleanup handler (the drop glue of `c2r_rt::Cleanup`, an unknown global at rsi's lowering), so no fixture of c2r-sample has one.
 
 ### 15.25 What did not build, link or answer (c2r-left-1222)
 
@@ -24002,6 +24004,12 @@ time is hsi's machine and Go's allocator. A known call into another module still
 added by its own first run); known calls across modules (MC-35); the testsuite's programs of the essential list (their tree is not in the
 worktree); arm64, not run.
 
+**A boundary's modules** (mc-bound-hs-1223, §36.34): the verb `bound` compiles quintet's Haskell side, its modules as the
+program's text holds them, each closure and thunk counted, registered by `Attach`, a closure refused left by name; the runtime half
+only in the compiled executable's copy of `hs` (CR8-J21). Of the mutants above, `no-update`, `known-arity` and `strict-lazy` are
+found on quintet too; `no-blackhole`, `catch-twice` and `no-depth` are owed there (CR8-J23), found here by `Deadlock`,
+`haskell_managed` and `haskell_steps`.
+
 ### 32.40 JavaScript, the fifth crop (mc-js-1222; 32.30 to 32.32 are Haskell's)
 
 Written before the code; 32.42 says what was built.
@@ -26704,6 +26712,9 @@ Main's review of the design (2026-12-22): build each as recommended; they stand 
   left so until its target (mc-js-1222) landed. Status (mc-bound-js-1222, §36.31): it has joined by CR8-C1 (a), compiled in
   `trio` and `quartet`, and (a) holds for it too: a JavaScript side `managedc.js` refuses is left to corejs's evaluator, named and
   counted `count js 0 0 ELSEWHERE refused` (the control `refuse-side`, which refuses JavaScript's sides beside Scheme's).
+  Status (mc-bound-hs-1223, §36.34): Haskell's side joined too, quintet's; (a) holds for a whole side (`refuse-side` refuses it,
+  left to corehs's evaluator, `count hs 0 0 ELSEWHERE refused`) and for one closure (`refuse-one`: left out of its package by name,
+  on corehs's evaluator, counted elsewhere).
 
 **DECISION CR8-C5: what is counted.**
 - (a) Each function the compiler made (a closure's clause, a Go function of a closure; a Python code object) marks its first
@@ -26712,12 +26723,15 @@ Main's review of the design (2026-12-22): build each as recommended; they stand 
 - (b) Only the side as a whole (its package entered or not): blind to a function that falls back.
 - (c) Every entry counted, not the first: the speed pays a counter a call.
 - *Recommended: (a).* The flag is one store a call, compiled only for a boundary's units.
+  Status (mc-bound-hs-1223, §36.34): Haskell's side counts each closure's and thunk's Go function, ELSEWHERE in closures (CR8-J22).
 
 **DECISION CR8-C6: the judge's reference.**
 - (a) The programs' own hand-written expectations, as the core and composed runs are judged, and a record of the counts a side,
   held exactly (fewer and more both fail: main's review, 2026-12-22).
 - (b) The core run's output: two runs of one boundary agreeing judge nothing by themselves (§36.9).
 - *Recommended: (a).*
+  Status (mc-bound-hs-1223, §36.34): quintet joins with its expectation and the record's `:quintet` line, Haskell's `:hs` and
+  `:hs-missed` among its sides, and CR8-J18 (a)'s comparison with the evaluator's way.
 
 **DECISION CR8-C7: the controls.** (a) As listed above: the count's mutant at the run, the compiler's own faults (`wind-plain`,
 `try-tail`, `keep-closures`) in the program's compiled sides, the runtime's controls on compiled closures. (b) New fixtures beside the
@@ -27162,7 +27176,8 @@ everywhere.
   inside a tuple, OCaml's unit), and got `one-object`, `ml_swap2`'s tuple and `ml_unit`'s look at its unit.
 - **Refused by GHC**, tried by hand with the pinned one, no control in the tree: a constructor with a value beside another, a constructor of unnamed fields, a
   data type of no constructors, each by its name.
-- **Not established**: Haskell's side compiled (`bound-build --compiled` has no quintet: it stays on the evaluator); arm64; the cost of `Generic` a value;
+- **Not established**: Haskell's side compiled (`bound-build --compiled` had no quintet: it stayed on the evaluator; compiled since
+  mc-bound-hs-1223, §36.34); arm64; the cost of `Generic` a value;
   an exception between a call's return and the program's own binding of the value (CR8-H17's last line); duo, trio and quartet run again
   over the changed `managed.ae` and OCaml world.
 - **Not built**: an `f32` or a `char` at C; a variant whose cases hold values (no interface type); (CR8-H18)'s list.
@@ -27293,7 +27308,112 @@ reads no accessor, CR8-T8), which the count shows function by function.
   target yet: mc-js-1222)`; against the record's `:js [124 132]` and `[27 27]` that is the control `js-evaluator`'s failure, and
   `skip-js` is the base's way run inside the new executable (JavaScript on corejs's evaluator, 1 elsewhere): both fail the judge.
 - **Not built**: the speed of JavaScript's crossings compiled (CR8-C8's loops are Scheme-OCaml and Python's); the mutant
-  `skip-handler` for JavaScript's target (CR8-J19); quintet's sides compiled (Haskell's, §36.25); amd64, not run.
+  `skip-handler` for JavaScript's target (CR8-J19); quintet's sides compiled (Haskell's, §36.25; built since, §36.34:
+  mc-bound-hs-1223); amd64, not run.
+
+### 36.34 Haskell's side compiled (mc-bound-hs-1223)
+
+§36.31 left quintet out of the compiled build: its Haskell side, Quintet's and Bound's modules lowered in quintet.core, ran on
+corehs's evaluator over hsi's machine, the library's STG on hsi. managed-compile has had a Haskell target since §32.30
+(`arbace.kernel.managedc.haskell`: a module's closures as Go functions over hsi's machine, registered in hsi's AOT registry at
+the shapes hsi's generator gives). This section joins it to the mixed programs compiled whole, by the same entry as the others
+(CR8-C1 (a)): the machine is hsi's in every mode, so a thunk, an exception, a thread and the collector's roots are §36.25's
+unchanged; a compiled closure is a closure of the same machine. Decisions CR8-J20 to CR8-J24, none ruled.
+
+**The verb.** `arbace.kernel.managedc.haskell bound ROOT SRC PREFIX KINDS SHAPES LIST`: each line of LIST a module's key and the unit
+file the build cut out of the program's text (`:crop :haskell :unit "quintet/MODULE"`), compiled as the package
+`PREFIX/MODULE` by the target's own functions with `em/*count*` bound: each closure's and each thunk's Go function begins by
+setting its flag in the package's `Entered` (a continuation or a join point is a piece of its function, never counted: CR8-J17
+(a)'s rule), and the package registers its closures only when its `Attach` is called (CR8-J20), never in its `init`. A closure
+the compiler refuses is left out of its package by name (a `left` line, the build's log and the facts' `left hs`), and runs on
+corehs's evaluator, whose registration stays (CR8-C4 (a) for one closure; the control `refuse-one` refuses the closure
+`hs_square`'s export is made of); `refuse-side` refuses the whole side, which then stays corehs's.
+
+**The build** (`bound-build --compiled`): quintet's Scheme, OCaml, JavaScript and Python sides as the others', and Haskell's:
+package `hs` copied into the compiled module with hscompiled's file (`go/arbace/hscompiled.ae` printed: the runtime half,
+§32.32), so the evaluators' executable keeps its `hs` as it is (CR8-J21); the primops' kinds asked of that copy
+(`MC_PRIMKINDS=1`, a small program of the module); the closures' shapes printed by hsi's generator over the side's dump in the
+evaluators' executable (`boundrun quintet-aot CORE --libs DIR OUT`, `Machine.GenAOT`, hsi's own: §32.32's shapes, never
+written again); the two modules compiled, `m_main_Bound` 315 closures (907 functions) and `m_main_Quintet` 982 closures (2,575
+functions), none left.
+
+**The run.** In the mode `compiled`, `initHs` calls corehs's `Register` (every closure of the lowered units) and then each
+package's `Attach`, whose registrations replace corehs's for the closures it compiled: a closure the compiler left keeps corehs's,
+so a closure runs compiled, or on corehs's evaluator counted elsewhere, never neither. The facts' line `count hs RAN TOTAL
+ELSEWHERE` (CR8-J22): RAN the functions whose flag is set, TOTAL the two packages' functions, ELSEWHERE the closures corehs's
+evaluator took (`corehs.Taken`'s count: a closure the compiler left among them once entered), those corehs left to hsi's
+interpreter (`Taken`'s list) and those hsi's registry refused at a shape not the generator's (`AOTRefused`);
+`missed hs` the indices not entered, as the other sides'. `skip-hs` runs the side on corehs's evaluator inside the
+compiled executable (every row the same, found on hs's count alone).
+
+**The list `:managedc`** (test/gate/steps.edn; bound-build's compiled key and core-bound-compiled's inputs) gains
+`arbace/kernel/haskell.ae`, which Haskell's target loads; its check against the five targets' closure moves from bound-sample
+compiled (the full tier) to test/bin/core-inputs-test.bash, which every landing runs (main's ask, 2026-12-23), with its control (the list
+without `arbace/kernel/haskell.ae` fails by that name); at main's 922d2d5647 the check fails, naming that file.
+
+**The judge** (`bound-sample compiled`): quintet as duo, trio and quartet: its expectation, the evaluator's way (mode core) in
+handles, calls in flight, the lock and its 21 runtime controls' verdicts, the record `:quintet` (`:scheme`, `:ocaml`, `:py`,
+`:js`, `:hs`, and the sets `:scheme-missed`, `:ocaml-missed`, `:js-missed`, `:hs-missed`), and the controls `skip-hs`,
+`hs-evaluator` (the facts' `count hs -`, as the base wrote nothing for quintet), `hs-shifted`, `refuse-one`, `refuse-side` and
+`refused-recorded` with Haskell's side. Haskell's faults of §32.30 on quintet's side (CR8-J23): `no-update`, `known-arity` and
+`strict-lazy` found (hsi's start refuses the side: a carrier not evaluated; a case on a function; a case on a thunk); `no-blackhole`
+and `catch-twice` owed, named by each run: at -O0 GHC leaves no `catch#` in quintet's own modules (the library's `catch` is a
+call, run by hsi), so `catch-twice` changes no package, and no row re-enters a thunk of the module's, which `no-blackhole` needs.
+Their rows need GHC (Quintet.hs's STG is the oracle tier's): written for main (CR8-J24). Both stay found on §32.32's fixtures
+(`Deadlock`, `haskell_managed`). `no-depth` (§32.32: no test before a direct call) is owed too (the review of 204ffd3344, F2): in
+the packages (660 lines), reached by no row, since no row of quintet recurses deep in Haskell alone (`hs_down`'s depth is
+Scheme's calls); `haskell_steps` finds it. The owed mutants' comparison (`hsch`: the packages' printed lines, their heads aside,
+a file only in one a line) has its control: one head changed is absent, a body's line more or a file dropped is found. The
+reviewer's sweep of §32.32's other faults on quintet (204ffd3344): `update-few` and `lose-refs` found, `name-refs` refuses the
+side (the record fails), `lose-const` and `no-turn` absent from the packages.
+
+**The rows of laziness** (CR8-J24). Quintet.hs already holds a value declared pure that calls out (`y`, once, by who forces it),
+a thunk's error crossing to OCaml (`ml_lazy`'s third element), the put-off thunks (`p`, `msg`: a call refused inside `atomically`
+or while an exception's text is read), and the threads at a call out (a forked thread's call to OCaml; a thread that runs while
+a callback does; an asynchronous exception that waits for the call's return). Without GHC, the new rows are Scheme's
+(quintet.scm, after `hs_main`), each through Haskell's compiled frames:
+- a thunk of Scheme's (a procedure that keeps its value) forced under `hs_map`'s `mapM`, once for three calls: `a thunk of
+  Scheme's forced under Haskell's frames` once, `#(6 7 8)`;
+- one whose body raises, forced under `hs_map` twice: Scheme's error passes Haskell's frames and comes home as itself, its body
+  run again (no value kept), each time;
+- Haskell's `hs_lazy` called from Scheme (an import new to quintet.core): its list's third element an error thunk, forced by
+  Haskell's thread before the value crosses (CR8-H3), the call's error and no half list;
+- the threads at a call out: `hs_map`'s callbacks each call into Haskell twice (`hs_collect`, then `hs_u64`), each call a thread
+  of its own run to its end while `hs_map`'s thread is out in Scheme: `#(11 21)`.
+
+### 36.35 Decisions (CR8-J20 to CR8-J24), not ruled: what is built carries the recommended option
+
+**DECISION CR8-J20: when a compiled Haskell side is registered.**
+- (a) By each package's `Attach`, called by the mode compiled after corehs's `Register`: the evaluators' runs never find it,
+  and a closure the compiler left keeps corehs's registration.
+- (b) In the package's `init`, as `managed-compile haskell` drivers do: every run of the compiled executable would take the
+  compiled closures, the core and composed runs too.
+- *Recommended: (a)*, CR8-J16 (a)'s reason.
+
+**DECISION CR8-J21: where the runtime half lives.**
+- (a) In the compiled executable's copy of package `hs` alone (hscompiled's file printed into it, as `managed-haskell` builds
+  its programs), the primops' kinds asked of that copy: the evaluators' executable unchanged.
+- (b) In `go/arbace/hs` for both executables: one copy, but the evaluators' executable would carry the compiled code's half.
+- *Recommended: (a)*: §32.32's "no file of `go/arbace/hs` changed" holds.
+
+**DECISION CR8-J22: what is counted of Haskell's side.**
+- (a) Each closure's and thunk's Go function (`function!`), its first entry; ELSEWHERE in closures (those corehs's
+  evaluator took, a closure the compiler left among them, those it left to hsi, the registry's refused), since corehs's
+  evaluator counts closures, not functions.
+- (b) The closures registered and installed (`AOTInstalled`): blind to a closure registered and never entered, or entered
+  through corehs.
+- *Recommended: (a).*
+
+**DECISION CR8-J23: Haskell's faults no row of quintet reaches.**
+- (a) `no-blackhole`, `catch-twice` and `no-depth` owed: the sample builds and runs them, names each with what it changed in the packages,
+  fails if one is found while owed (so the list is taken down when the rows land), and §32.32's fixtures still find all three.
+- (b) A fixture of the boundary's own beside quintet: a second Haskell side, which needs GHC as quintet's does.
+- *Recommended: (a)* until main runs GHC for the rows written in `.tmp/for-main/mc-bound-hs/`.
+
+**DECISION CR8-J24: the rows of laziness without GHC.**
+- (a) Rows of the other sides (Scheme's) through Haskell's exports, the Haskell rows owed written for main.
+- (b) None until Quintet.hs can change.
+- *Recommended: (a).*
 
 ## 37. The kernel's verbs as gate steps (core-steps-1222)
 
@@ -27442,7 +27562,7 @@ small on stubs:
   Haskell images are its own, .tmp/core-haskell/image, no longer hsi's .tmp/hsi/image.
 - **Inputs** (F1-F4): a driver that takes files of test/core/kernel/ through a variable makes its step declare the
   directory (F1). :core-tables goes where the kernel reads the tables (F2). test/c/ref-gcc15.edn goes where c_list reads it
-  (F3). test/gate/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
+  (F3). test/bin/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
   test/gate/core-inputs-exceptions.edn's reasons (F4). It found seven more steps declaring fixtures by name.
 
 ## 38. Provenance across the stages (core-prov-1222)
@@ -29064,6 +29184,10 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
   a choice drawn again. Only the operands' own refusals draw again.
 - **Memory is one** (main's ruling on A6's merge): `run`'s `:bytes {ADDRESS BYTE}`, which `ld`, `st`, the atomic accesses, `rmw` and
   `cas` read and write; A6's whole programs run on it too, and an address no section or store gave a byte is refused by name.
+- **A place reaches a row whole** (the ADR cure, after flat's finding): an operand a linked unit gives as `:target` is the address itself,
+  never an offset from the instruction. amd64's rows read it with RIP beside it as 0 (§46.2); arm64's adr and literal rows read it as the
+  address (§47.2), as the branches' rows do. A judge hands a row the same: the address the instruction's bytes name, never the raw
+  immediate, so that a row which adds the instruction's address again differs under the judge as it does under the lowering.
 
 ### 44.9 What is left of the lowering
 
@@ -29153,6 +29277,56 @@ main host's (`.tmp/a6/for-main/`).
 `unboxed` (a single written without its box), `quiet-flt` (flt with feq's exceptions), `fmv-boxed` (fmv.x.w read through the box:
 fp-box fails), `csr-frm` (fcsr's frm field from the wrong bits: fp-csr-rne fails), `rtz-as-rne` (fcvt's rtz taken as RNE).
 
+**The corners** (A6's review, finding 1: about 21 records' corners no generated vector reached, and ten table mutants surviving).
+The sample's runs bind §44.8's hook (`meaning/*corners*`): each generated loop's instruction and every F or D instruction of the
+whole programs records the conditions, comparisons and flags it met, and `corners-row` holds what stays unmet against
+`test/core/mach/riscv64-unmet.edn`, each pin with its reason: an unmet corner not pinned fails, and so does a pin met. What the
+generated programs left is met by `test/core/mach/fp-corners.s`, the table's own program (186 steps, 2,413 instructions), each
+step's value written by hand from the manual's F and D chapters, the oracle staying rv64i at its pin (its run of the program is
+the main host's): fmin and fmax of (+0, −0) and (−0, +0); the conversions to an integer of ±inf and NaN in RTZ and RNE (saturated,
+NV alone) and of −1; fclass of each special class; fcvt.s.d and fcvt.d.s of a sNaN (canonical, NV) and fcvt.s.d's overflow; fsqrt
+of +inf, a sNaN, −1 and −0; a sum's overflow (OF and NX) and inf − inf; feq, flt and fle both ways and with NaNs; fsw and fsd of an
+unboxed cell; and fflags' accrual: NX then an exact addition (NX stays), DZ then NX (both), and every flag set before an
+instruction of each F and D kind (the flags stay, so each record's `(set F (or F ...))` meets its flag both ways). 60 of the 62 F
+and D records meet 638 corners; six stayed unmet, pinned (met since A8b, below): exact-rm's reserved frm in DYN (FCVT_D_S,
+FCVT_D_W, FCVT_D_WU), an illegal instruction that ends a whole program.
+FSW and FSD meet no corner (their rows have none). The hook's `exc` takes the word
+inside a comparison's corner (feq, flt and fle are watched since §47.6): before, under the hook, fp-box, fp-csr-rne and the
+comparisons' loops were refused ("exc takes one float word").
+
+**The corners' controls**, the mutants that survived the generated programs, each failing fp-corners at its step: `fmin-zero-a`,
+`fmin-zero-b`, `fmax-zero-a`, `fmax-zero-b` (two zeros' min or max the first or the second), `cvt-pinf-lo` and `cvt-ninf-hi` (an
+infinity saturated to the other bound), `fclass-ninf` and `fclass-inf-sign` (−inf's class), `cvt-sd-snan` (fcvt.s.d's NV dropped),
+`nx-set` and `dz-set` (NX or DZ set, not accrued; `dz-set` alone was already caught, by fp-csr's DZ then NX). The sample: 34 rows,
+0 failed, 92 s, 1.2 GiB (the VM, 2026-12-23).
+
+**After rv-crs23-a8-2** (findings 1 and 2). fp-corners.s grows by 72 steps (115 to 186): the conversions to an integer of the floats one
+ulp below 2^31, 2^32, 2^63 and 2^64 (0x4effffff, 0x4f7fffff, 0x5effffff, 0x5f7fffff; 0x41dfffffffffffff, 0x41efffffffffffff,
+0x43dfffffffffffff, 0x43efffffffffffff), each in RTZ and RNE (fcvt.wu.d of 0x41efffffffffffff is 0xffffffff with NX in RTZ, and in RNE
+2^32, saturated with NV alone: only `(exc (ftoi T F i))` after `rint` decides it), and NaNs of a full payload, negative (0xffbfffff,
+0xfff7ffffffffffff): fclass, fcvt.s.d, fcvt.d.s and an integer conversion. **The sample runs with `float/*nan*` bound** (`word-nan`, as
+amd64's judge, §46.3): every float word gives a NaN no RISC-V row gives, so a row that leaves a NaN to the word fails, whichever rows
+anyone thought of. No row of the table differs under it. Controls `cvt-sd-nan-word` and `cvt-ds-nan-word` (fcvt.s.d's and fcvt.d.s's
+`(set d r)`). Failing first: without the binding `cvt-sd-nan-word` passes fp-corners, whose sNaN narrows and quiets to 0x7fc00000
+itself; with it, step 71 fails. `cvt-ds-nan-word` was already caught (step 75: the word keeps the payload). The sample: 36 rows,
+0 failed, 60 s, 1.2 GiB.
+
+**After rv-crs23-a8-2's LOW 5** (CRS23 A8b). The six pins of exact-rm's reserved frm were reachable, so they marked a missing
+fixture, not a gap: `test/core/mach/fp-frm-reserved-w.s`, `-wu.s` and `-s.s`, one for each of FCVT_D_W, FCVT_D_WU and FCVT_D_S
+(the illegal instruction ends a program, so one record a program). Each sets frm RMM (4), converts in DYN exactly (the corner's
+false side), writes the reserved 5 with fsrmi (frm holds any three bits; the old 4 returned, frrm reads 5) and converts in DYN
+again: illegal, refused by name at its step 4 as `refused-programs` states (on Linux the instruction is SIGILL; rv64i's run of
+the three is the main host's). Every corner is now met: `riscv64-unmet.edn` holds no pin (`{:gaps {}}`), 60 of 62 records,
+638 corners, 0 unmet. Controls `frm-reserved-legal` (the brief's R16: `(gt u64 FRM 4)` made `(gt u64 FRM 5)`; the fixture is
+not refused and exits 4) and `frm-rmm-illegal` (`> 3`: refused at step 2, not 4). Failing first: with the pins and no fixture,
+`frm-reserved-legal`'s table failed the corners row alone, by the pins' text (their key `(gt u64 FRM 4)` no longer the row's),
+no program run catching it. The sample: 41 rows, 0 failed.
+
+The A8b review's LOW: frm 6 and 7 are reserved too, and only 5 was run. `fp-frm-reserved-wu6.s` (fcvt.d.wu, frm 6) and
+`fp-frm-reserved-s7.s` (fcvt.d.s, frm 7), the same four steps, each refused at step 4. Control `frm-five-only` (`(gt u64 FRM 4)` made
+`(eq u64 FRM 5)`): fp-frm-reserved-s7 is not refused and exits 4. Failing first: that table passes the three fixtures of frm 5 and
+fails the two new ones. The sample: 44 rows, 0 failed.
+
 ### 45.4 Decisions, built as recommended, not ruled
 
 | | decision | instead of | why |
@@ -29216,7 +29390,8 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - **Every corner both ways** (§44.8's measure): after a record's choices at random come 0, 1, -1 and 32 for its immediate, where one may decide a
   condition, then up to 16 choices, each of which draws 60 states from the seed and keeps those that meet a side not met before; every second one
   has the operands of a choice that met the corner the other way. A trap's side is met by the states that trap. The draw helps: numbers from a few, so
-  that two are equal; the least dividend; a quotient too large; zeros of both signs; infinities; the limits of a conversion.
+  that two are equal; the least dividend; a quotient too large; zeros of both signs; infinities; NaNs of both
+  signs with every bit of their payload; the limits of a conversion.
   **342 corners of 96 records can never be met both ways and are pinned by name, each with its reason** (`test/core/mach/amd64-unmet.edn`: a shift
   by 1 has no count of 0, `bsf` asks about 0 before it counts, ...): a side not met and not pinned fails the step, and so does a pin that is met.
   `:static` conditions, which the operands decide, are tried and not required.
@@ -29225,9 +29400,12 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: 26 faults put in the table (a carry's comparison, a dropped flag, a flag set that stays, a 32-bit write that keeps the upper half, a
-  count not cut, a condition's opposite, one condition and one predicate alone, an exchange that never happens, a lost scale, segment and cut to 32 bits, a bit offset
-  and `ret`'s number with the wrong sign, a wrong push and pop, a direction, a NaN and an integer out of range left to the word, 2^63 in range, the greater of two zeros, an unordered comparison, a ZF never set, `bsf` of 0), each of which the processor must contradict, in the cell named where one is.
+- **Controls**: 37 faults put in the table, each of which the processor must contradict, in the cell named where one is; five more in the lists by
+  name (a record and a corner left out, a record and a corner listed wrongly, another vendor's processor), in the gate's own command. **Each means of the judge
+  was taken out in turn and a control or the step itself failed**, but for one: the random upper half of an address register of 32 bits, which no
+  fault of the table shows, since every such register is read through its 32-bit view.
+- **One processor's word**: the step prints the vendor. `bsf` and `bsr` of 0 follow AMD's manual (CRS23-A7-B2); on another vendor's processor those 12 records are
+  named as not judged by it, and x86i alone judges them. No Intel processor has been asked.
 
 Measured (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; 1,200
 instructions in 6,000 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
@@ -29281,21 +29459,25 @@ registers are empty, and the precision the control word asks for.
 - **`mach-amd64-hello.s`**: a static program that sorts with musl's `qsort`, writes what it sorted and exits.
 - **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`). A system call
   leaves the address after it in RCX, and in R11 the flags, which have no defined value here.
-- **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped.
+- **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
+  bare number for 128 bits.
 
-What it found: the lowering's values of 128 bits, which no riscv64 program has (a slot taken for 16 bytes, a narrow number where a wide one stands); DF,
-which was a flag and so had no value in a called function that copies a string; and `bsf` of 0 (CRS23-A7-B2).
+What it found: the lower or upper half of 128 bits taken of a number that fits a slot, as if it stood in 16 bytes; DF, which was a flag and so had no value in a
+called function that copies a string; and `bsf` of 0 (CRS23-A7-B2). **Eight more changes to the values of 128 bits went out again**: a review found
+that no record held them, and each record of amd64's and arm64's tables, lowered with and without each, gave the same. `instance` refuses any
+other width beside 128 bits, a bare number too, and the lowering relies on it (a control).
 
 ## 47. What arm64's instructions do (CRS23 A8)
 
-`test/core/mach/arm64.edn` in §44's form: the integer instructions a user program meets, 442 records, over the operands of §42.3 (what
-LLVM's MCInst holds: an immediate in its field's units, signed where LLVM signs it; a register its record by name). The floats wait for A6's
-words, merged with A7's (§45).
+`test/core/mach/arm64.edn` in §44's form: the integer instructions a user program meets, 442 records, and the scalar floats of S and D
+registers, 124 (§47.6), over the operands of §42.3 (what LLVM's MCInst holds: an immediate in its field's units, signed where LLVM signs
+it; a register its record by name).
 
 ### 47.1 The state
 
-- **Cells**: X0 to X28, `FP` and `LR` (X29 and X30, the crop's table's names), `SP`, `TPIDR_EL0`, and the flags `N Z C V`. `W0` to `W30`
-  and `WSP` are views of their X register whose write clears the upper half; `XZR` and `WZR` read 0 and drop a write.
+- **Cells**: X0 to X28, `FP` and `LR` (X29 and X30, the crop's table's names), `SP`, `TPIDR_EL0`, Q0 to Q31 (`u128`), and the flags `N Z
+  C V`. `W0` to `W30` and `WSP` are views of their X register whose write clears the upper half; `D0` to `D31` and `S0` to `S31` are the
+  low 64 and 32 bits of their Q register, and a write of either clears the rest of it; `XZR` and `WZR` read 0 and drop a write.
 - **NZCV is cells set like any other.** After a subtraction, `subs`, `cmp`, `sbcs` and `ccmp`, C is 1 when nothing is borrowed, amd64's
   CF's opposite; a logical operation with flags clears C and V.
 - **What the manual leaves open is refused by name** (constrained unpredictable): a base written back that is also the transfer's register,
@@ -29336,19 +29518,24 @@ words, merged with A7's (§45).
 | ldxr, stxr, ldxp, stxp | `reserve-load` and `reserve-store`, of `u128` for an X pair (`lo`, `hi`, `join`) and of `u64` for a W pair |
 | LSE's ld<op>, swp, cas | `rmw` (`ldclr` an `and` with `not`, the signed and unsigned max and min by the type) and `cas`; A acquire, L release, AL `seq_cst` as RISC-V's aqrl; the old value zero-extended into Rt |
 | dmb, dsb | by the option: of loads an acquire fence, of stores a release one (stronger than they ask), else `seq_cst` |
-| adr, adrp, a literal | `pc` plus the operand in bytes, pages of 4096 (from `pc`'s page) or words; §40's cure will give adr and the literal a place (`:to`) and leave adrp a number |
+| adr, a literal | **the place's address whole, as a branch's operand**: `(set d k)`, `(ld T k)`. A linked unit's lowering hands it so (`:target`, §44.6), and so does the judge (§47.3: the instruction's address plus the operand, in bytes for adr and in words for a literal). Before, the row added `pc` (and the words' scale) to a place already whole; the judge, which handed raw immediates, could not see it (flat's finding: `adr x12, 10b` gave an address no function holds). The literal loads of Q and `prfm` (a hint, nothing read) have rows |
+| adrp | `(and pc -4096)` plus the operand in pages: a number in a linked unit too (its slot is no `ref-pc`, §42.2) |
 
 `run` (§44.1) gains what one thread's atomic accesses need: `atomic-load` and `atomic-store` as plain accesses, and `rmw`'s `max` and `min` by
-the type. The exclusive pairs are not run: the statements hold no reservation.
+the type. The exclusive pairs run on one thread's reservation since A8b (A9's `reserved`, §47.7).
 
 ### 47.3 The judge
 
 `bin/core-kernel asm-arm64-meaning [V N SEED [RECORD ...]]` (`arbace.kernel.asm.arm64-judge`, A7's judge's shape) gives every record of the
 table V choices of operands and N states from a seed, and runs each three ways: **by the statements, by this processor, by a64i**. It
 writes one static executable, a block a state: X28 points at the state's slot (and is never an operand), the block loads the slot's
-registers, NZCV, TPIDR_EL0, SP and 256 bytes of memory (at a page below the code, so that a literal reaches it), runs the instruction, and
-stores what it left into the same slot, which the end writes out. Compared: the registers, NZCV, TPIDR_EL0, the memory and whether control
-went to the target. The judged bytes must decode to the instruction they were made from. A memory operand's base and index are set so that
+registers, Q0 to Q31 (ldr and str of Q, 16 bytes each), NZCV, TPIDR_EL0, SP and 256 bytes of memory (at a page below the code, so that a
+literal reaches it), runs the instruction, and stores what it left into the same slot, which the end writes out. Compared: the registers,
+the Q registers whole, NZCV, TPIDR_EL0, the memory and whether control went to the target. A float operand's Q register holds, in its low
+bits, a float of the instruction's width: an edge (zeros, ones, halves and ties, infinities, NaNs quiet and signalling of both signs with
+payloads, the least and greatest subnormals and normals, the integers' bounds and their neighbours), a number of any size, one near 1 of a
+whole significand (where a product and a sum round apart), or any bits; the rest of the register any bits. A float's load finds such
+values in memory. The judged bytes must decode to the instruction they were made from. A memory operand's base and index are set so that
 the address falls in the state's memory, SP 16-aligned when it is the base and an atomic access aligned to its size; a branch through a
 register goes to the block's tail; `cas` finds its compared value in memory half the time.
 
@@ -29356,7 +29543,11 @@ register goes to the block's tail; `cas` finds its compared value in memory half
 (4 for its `:static` corners): an even one draws its immediates all 0, all the greatest, all 1, then at random, and no destination the zero
 register; an odd one takes again the operands of a choice that met an unmet corner one way. A directed state's register operands, the
 cells the statements read in the order they read them, are the G-th of every pair of 0, 1, -1, the least and the greatest of their width,
-the first fastest; its NZCV and memory are drawn. What is still not met is printed by record and corner and **pinned by name** in
+the first fastest; its NZCV and memory are drawn. A float read as an S or D register takes its own: below the 49th directed state the
+I-th float is the (d0 + I d1) mod 7-th of +0, -0, +inf, -inf, a signalling NaN, a quiet one and 0.5, d0 d1 the state's digits in base 7
+(an orthogonal array: any two floats of a record meet in each of the 49 pairs, (+0, -0) and (-0, +0), (+inf, -inf), a NaN against
+each); from the 49th on, 0.75, the greatest finite, 2^63, half an ulp of 1 and the least normal halved. A float's comparison (`feq`,
+`flt`, `fle`) is a corner as an integer's is. What is still not met is printed by record and corner and **pinned by name** in
 `test/core/mach/arm64-unmet.edn`, with the records not judged by states: one not pinned fails the step, and a pin that a whole run meets is
 printed as a note.
 
@@ -29366,8 +29557,15 @@ printed as a note.
   below 16 bytes' size), each in an executable of its own. The first two are compared by their status with the processor and a64i, the
   statements' fault SIGBUS's 135, no fault 0; the third is asked of the statements alone, which must trap by the words processors differ by.
   The probes' corners count with the states' (an aligned SP base is the other way of SP's fault, and the first directed choice takes a
-  probe's operands again for it), and the exclusive records, which no state judges, are judged at their faults.
-- **Controls**: twenty-eight faults put in the table, each of which the processor must contradict, in the cell named where one is: C
+  probe's operands again for it), and the exclusive records, which no state of one instruction judges,
+  are judged at their faults (and in pairs, §47.7).
+- **Controls**: thirty-seven faults put in the table. **A control is ok when it changed the operation it names and the processor
+  differs in every record it names, one state at least, in the cell named where one is** (main's ruling, 2026-12-23); else it fails the
+  step by name. A changed statement must keep its first two words, (set t X) into (set t Y) (`aimed-elsewhere`), and a fault in a
+  statement replaces the one statement of the row that begins with its words (`replaced`: `[set t]`, `[st]`), never one by its place,
+  which a statement added before it moves: flat's author found 56354e739f's writeback and pre-page aimed by place at `(sp-base b)`,
+  writeback caught by the SP probe's status alone (1 of 128 states) and pre-page's STRXpre half likewise; on the new check both fail
+  ("aimed at another statement"), and re-aimed by the operation they differ in 128 of 128 and 256 of 256. The faults: C
   after a subtraction as amd64's borrow, V not set by an addition, a W write that keeps the upper half, every condition read as its
   opposite, ror taken for asr, an unsigned offset not scaled, a post-index that moves the base before the access, ldrsw's word taken
   unsigned, bl's link its own address, a quotient by 0 left at the dividend; the review's (rv-crs23-a8) eleven at a corner, sdiv by 0 the
@@ -29376,8 +29574,11 @@ printed as a note.
   or printed as not judged: a literal a page off, ui offsets times 4096, an X index shifted by 12 more, pre-index offsets times 4096 (each
   now a refusal of the run, a difference). Without the directed choices, sdiv-min, subs-z, adds-v and cls pass even at the controls' V 4,
   N 16. And three of the alignment faults: SP a multiple of 8 taken, an access across 16 bytes taken by name, an access off its size
-  taken (the processor's SIGBUS, or the statements' missing trap by name).
-- Not judged by states: the exclusive pairs and `clrex` (28 records), and `svc`.
+  taken (the processor's SIGBUS, or the statements' missing trap by name). And six of the floats: a NaN operand's payload lost (the
+  default NaN for it), fmadd rounded twice, fcmp's unordered given as less, fcvtzs without its saturation, an S write that keeps the rest
+  of its Q register, frintm to nearest. And flat's three (crs23-a8-flat-1223): STPQi's first register stored in place of the second's,
+  a byte dup'd into the lower half alone, dc zva zeroing 32 bytes, not 64.
+- Not judged by a state of one instruction: the exclusive accesses and `clrex` (25 records, judged in pairs since A8b, §47.7), and `svc`.
 
 Measured 2026-12-22 on this host's processor: 414 records, 1,242 instructions, **9,936 states (V 3, N 8, seed 7): the processor and a64i
 differ from the statements in none**; `brk` and `udf` end with their signals on both. With the corners by rule (2026-12-23), the default
@@ -29386,7 +29587,11 @@ instructions and 11,976 states, the same (4 min 22 s, 2.6 GiB); the gate step
 `core-asm-arm64-meaning` (with the controls): 2 min 35 s, 1.5 GiB. With the alignment faults (2026-12-23): 982 instructions, 3,928
 states and 583 faults asked, 438 of the processor and a64i and 145 of the statements by name, none differing, every corner met, 28
 controls ok: 2 min 56 s, 1.6 GiB; V 3, N 8, seed 7: 1,704 instructions, 13,632 states and the same 583 faults, none differing (6 min
-38 s, 2.9 GiB).
+38 s, 2.9 GiB). With the floats (§47.6): 538 records, 1,483 instructions, 5,932 states and 619 faults (474 of the processor and a64i), none
+differing, every corner met but the 12 pinned (the floats' max and min, which no state reaches), 34 controls ok: 4 min 23 s to 7 min,
+2.1 GiB, as the host is loaded; V 3, N 8, seed 7: 2,359 instructions, 18,872 states, none differing (8 min 54 s, 4.0 GiB). With flat's vector
+records (ed11a508b2): 555 records, 1,546 instructions, 6,184 states and 633 faults, none differing, 37 controls ok (7 min on a loaded
+host, 2.1 GiB).
 
 ### 47.4 Decisions, built as recommended, not ruled
 
@@ -29396,8 +29601,13 @@ controls ok: 2 min 56 s, 1.6 GiB; V 3, N 8, seed 7: 1,704 instructions, 13,632 s
 | CRS23-A8-B2 | LSE's AL and the exclusive pairs' orders as C's (`seq_cst` for AL) | ARMv8's own ordering words | the flat dialect's orders are C's, and RISC-V's aqrl is the same choice |
 | CRS23-A8-B3 | dmb and dsb of stores a release fence | a fence of stores alone | C has none; release is stronger, so a program judged correct stays so |
 | CRS23-A8-B4 | X28 reserved by the judge, never an operand | saving a register through memory addressed by an absolute address | arm64 has no absolute addressing; every record is still judged with the 30 others |
-| CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
+| CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run (**superseded by A8b, §47.7**: `run` holds one thread's reservation and the pairs are judged) | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
 | CRS23-A8-B6 | FEAT_CSSC's abs, cnt, ctz, smax and the rest have no rows | rows judged by a64i alone | this host's processor lacks CSSC, and the judge is the hardware |
+| CRS23-A8-B7 | the floats with FPCR as a program finds it: to nearest even, subnormals kept, a NaN operand propagated (DN 0); FPCR and FPSR refused by name, no flags (`exc` unused) | FPCR's fields as cells | main's rule for the three sets; a program that sets FPCR is refused where it does |
+| CRS23-A8-B8 | frint's directed modes written with `rint` and exact sums (`floor`, `trunc`, `away` in the table's definitions) | float words of A8's own | A8 defines no float word; below 2^52 (2^23) where they differ the sums are exact |
+| CRS23-A8-B9 | fcmpe as fcmp | a row that raises on a quiet NaN | no flags are held, so the two leave the same state |
+| CRS23-A8-B10 | Q0 to Q31 whole are cells, D and S views of them that clear the rest | D cells alone | a scalar write clears bits 64 to 127, and the judge sees all 128 |
+| CRS23-A8-B17 | fcvtzs and fcvtzu saturate, and give 0 for a NaN, in the row | the word's value out of range | `ftoi` is defined in range only (§45.1) |
 
 ### 47.5 Programs on the flat dialect (crs23-a8-flat-1223)
 
@@ -29436,6 +29646,9 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
 
 - **`mach-arm64-hello.s`**: a static program that sorts eight numbers with musl's `qsort`, writes each in decimal (udiv, msub, cneg) by
   `svc`, and exits by `svc` with the count its last write returned (15).
+- **`mach-arm64-adr.s`** (the ADR cure): a literal load of each width (w, x, sw, s, d, q, and prfm), then adr back and forward into a
+  block, each place compared with adrp and add's and reached by `br`; a step that differs writes its letter. Failing first, on the rows
+  that added `pc` again: each literal load's run ends in a segmentation fault, and the adr steps in "nothing is decoded at 0x420308".
 - **`mach-arm64-through.s`** (round 2, riscv64's `mach-riscv64-through.s`): a call through a register to a place only the memory says;
   what one function there writes (`writes`, x20) and the one called leaves alone is still the caller's (exit 5).
 - **Refused by name**: Z read after a call (`mach-arm64-flags.s`: "Bcc ... reads Z, which may have no defined value there"; no calling
@@ -29501,6 +29714,104 @@ Numbered from B11, apart from A8's own (B1 to B6 and what A8's floats add).
 | CRS23-A8-B14 | musl's bytes as `.inst` words, the relocated instructions as instructions, linked by Arbace | the object files linked as they are | one source file, as amd64's; the words are checked against the members' but in the relocated fields |
 | CRS23-A8-B15 | the exclusive loop's retry is made by clrex between ldxr and stxr, which makes the processor's stxr fail | contention of two threads | one thread is what the flat dialect runs; a spurious failure on the processor (an interrupt) would add a try, never seen |
 | CRS23-A8-B16 | Q0..Q31 as whole cells of 128 bits, with no B, H, S, D views | the views now | no row reads or writes a part yet; the floats (A8's next) bring them |
+
+### 47.6 The floats
+
+124 records: fmov (register, between general and float registers, immediate), fadd, fsub, fmul, fnmul, fdiv, fsqrt, fmadd, fmsub, fnmadd,
+fnmsub, fneg, fabs, fmax, fmin, fmaxnm, fminnm, fcmp and fcmpe (with a register or 0), fccmp and fccmpe, fcsel, fcvt between S and D,
+scvtf and ucvtf of W and X, fcvtzs and fcvtzu to W and X, frint N, Z, M, P, A, I and X, and the loads and stores of S and D (unsigned
+offset, unscaled, register offset, before and after, pairs, the literal). Half precision (FEAT_FP16) and the vector forms have no rows.
+
+- **Which NaN** (the Arm ARM's FPProcessNaNs, FPCR.DN 0): a signalling NaN operand first, made quiet, then a quiet one, in the operands'
+  order; a NaN of no NaN operand is the default one, positive (0x7fc00000, 0x7ff8000000000000). fmadd's addend comes first, and a quiet
+  addend with infinity times zero gives the default NaN. fmsub, fnmadd and fnmsub negate their operands before (a NaN's sign too), fnmul its
+  product after. fcvt keeps a NaN's sign and the fraction's top bits, made quiet. fsqrt, frint propagate the operand made quiet.
+- **fmax and fmin** put -0 below +0; fmaxnm and fminnm let a quiet NaN give way to the other operand unless it is a quiet NaN too.
+- **fcmp**: NZCV 1000 less, 0110 equal, 0010 greater, 0011 unordered; fccmp the same under its condition, else its immediate.
+- **Conversions**: scvtf and ucvtf `itof` of the signed or unsigned W or X; fcvtzs and fcvtzu towards zero, a NaN 0, out of range the
+  nearest bound; fcvt `fcv`. fmov's immediate imm8 a:b:cdefgh is the sign a, the exponent NOT(b):b...b:cd and the fraction efgh.
+- **frint**: N, I and X `rint` (I and X in FPCR's mode, nearest even); M `floor` (`rint`, less 1 where that is above), P its mirror, Z
+  `floor` of the magnitude with the sign put back, A `rint` of the magnitude plus 1 where it rounded a tie down; a zero keeps its sign.
+- **Judged** (§47.3) as the integer records: an S or D operand's Q register drawn with a float of its width in the low bits, an edge, a
+  number of some size, one near 1, or any bits; the directed states' floats from the orthogonal array of §47.3 (±0, ±inf, both NaNs, 0.5,
+  then 0.75, the greatest finite, 2^63, half an ulp of 1, a subnormal). Twelve corners no state reaches are pinned with their reason: the
+  NaN of fmax's, fmin's, fmaxnm's and fminnm's result (max and min of numbers are never one), and fmaxnm's and fminnm's second operand's
+  (a quiet NaN gives way, so the second is a NaN only when the first is, which is asked before). The floats' controls are §47.3's: six, and five more below.
+- **The edge turn** (rv-crs23-a8-2, finding 1). The directed floats chase corners, and a conversion's bound one ulp off or a NaN's
+  payload bit or sign lost meets every corner as the right row does: four mutants survived 1 4 1 and 4 16 2. So after its corners every
+  record with an S or D operand has an edge turn: choices of N states until each of 16 floats of its width was read (the K-th state's
+  I-th read float the (K + I)-th): the bounds 2^31, 2^32, 2^63 and 2^64 and the greatest float below each, -2^31 and -2^63 and the float
+  beyond each, -1, and NaNs of a full payload, negative and positive, signalling and quiet. Controls, by name: `bound-ulp` (FCVTZSUXDr's
+  bound 0x43dfffffffffffff), `ubound-ulp` (FCVTZUUXDr's 0x43efffffffffffff), `wbound-ulp` (FCVTZSUWSr's 0x4effffff), `nan-down-bit`
+  (nan-down's mask 0x1fffff: bit 50 of the payload lost) and `nan-up-sign` (nan-up's sign dropped). Failing first, at be4de62611's
+  judge, 1 4 1: `bound-ulp`, `ubound-ulp` and `nan-down-bit` pass (0 of 64 or 80 states differ); `wbound-ulp` and `nan-up-sign` are
+  caught by one or two states. With the turn each is caught (1 to 3 states). fpimm32's constant (0x3e000000) one bit off is caught at
+  4 16 2 only: an immediate, which the turn does not draw.
+
+### 47.7 The exclusive pairs (CRS23 A8b)
+
+`run` holds one thread's reservation since A9's `reserved` (crs23-a9-1222's 3972d87f89, taken by hand into A8b as a commit of its own,
+the same text): a reserve-load marks its address (`:reserved`), a reserve-store ends it, done (0) at that address and not done (1)
+otherwise, and `clrex` (`reserve-clear`) ends it. So the exclusive records, which §47.3 left out (B5), are judged
+now, in pairs, on this processor and on a64i (`pairs-judged`, an executable of its own, one block a
+state, each block opened by a `clrex` so that no block's monitor is another's):
+
+- **Each pair at each width**: ldxr/stxr and ldaxr/stlxr of B, H, W and X, ldxp/stxp and ldaxp/stlxp of W and X (12 pairs), each
+  with N states of nine kinds (`between`): nothing between; `clrex` between; the store alone, with no load before it; the
+  store-exclusive twice (the Arm ARM clears the local monitor at every store-exclusive, done or not, so the second is not done); a
+  load between (`ldrb wzr` 8 past the marked address); a write wholly outside the reservation's block (`sturb wzr` 256 below the
+  base); and three writes after which `run` refuses the store by name (below): `strb wzr` at the marked address, 8 past it (`:near`),
+  and `stur xzr` from 4 bytes below the 2 KB block, its last 4 bytes in it (`:straddle`). The kinds `run` does not refuse are compared
+  cell by cell with the processor and a64i, as every state is.
+- **Each kind's outcome pinned** (`pinned-kinds`, the review's finding 2), apart from the processor: the last store-exclusive's
+  status, none 0, clrex 1, alone 1, twice 1, load 0, outside 0, and the three writes refused by name; and every pair drawn N times in
+  every pinned kind. A kind left out of `between`, the store alone given its load, or a done store-exclusive that keeps the
+  reservation each fails the pins (the review's J1, J2 and R2, which the processor's comparison alone let through).
+- **A plain write between** (B18, B20): the Arm ARM's local monitor marks an IMPLEMENTATION DEFINED granule (CTR_EL0.ERG, at most
+  2 KB, aligned), and whether a write of the same PE inside it clears the monitor is IMPLEMENTATION DEFINED. This processor clears it
+  for a write to the marked bytes (48 of 48 blocks, status 1) and mostly for one 8 past them (43 of 48), but keeps it for the
+  straddling write 68 to 132 bytes below (48 of 48 status 0); a64i clears it for the marked bytes alone (`cpu.ae`). A9's `run` kept
+  it. **`run` refuses by name a store-exclusive after any plain write between** (`st`, which dc zva and the pair stores are too,
+  `atomic-store`, `rmw`, `cas`) **any of whose bytes is in the 2 KB-aligned block holding the marked address**: "a store-exclusive
+  after a plain write in its reservation's 2 KB block (implementation defined: whether the monitor clears)". The block is the
+  largest granule's, so the rule holds on every processor; the one place it is written is meaning's `reservation-block` (the simpler
+  rule, any write between, is that function made `true`). A write wholly outside the block keeps the reservation, and this processor
+  and a64i agree (`:outside`, 48 of 48 status 0). A write inside a `when` or a `while`, whose address is not known before it runs, is
+  taken as touching. **A load between keeps the reservation**: this processor and a64i keep the monitor for `ldrb` 8 past the marked
+  address (`:load`, compared, 0 of 48 differ), so loads are left alone; the Arm ARM advises against a load between but does not leave
+  the monitor to the implementation for one (a processor may still fail a store-exclusive spuriously, which no pinned kind meets).
+- **Refused by name, not run** (rv-crs23-a9 phase 2, P2-3): while a reservation is held, a store-exclusive of another size than its
+  load-exclusive (ldxrb/stxrh, ldxrw/stxrx, ldxrx/stxrw, ldaxpx/stlxrx), or to another address (the base 16 past the load's):
+  CONSTRAINED UNPREDICTABLE. A9's `run` succeeded on the same address whatever the size; refused, `run` is exact. The reservation's
+  size is kept beside A9's address (`:reserved-size`), outside A9's hunks, so that A9's merge stays clean.
+- **A zero register's reserve access**: `ldxr wzr, [x]` and `stxr wzr, ...` are `(do (reserve-load ...))` in the rows, which A9's `run`
+  refused ("run: no reserve-load"); `exclusive-exact` takes the value as a temporary's. A9 may prefer to take it into `do` itself. A
+  status register that is the zero register is not drawn, so that every block's status is pinned.
+- **A code page's first fetch between the pair clears the monitor**: the fault's return is an exception return (ClearExclusiveLocal).
+  A block whose load-exclusive and store-exclusive lay on two code pages (0x422ff8 to 0x423008, the page at 0x423000) failed its
+  store on this processor, `run` 0. Each block now begins with `ldr xzr` of its own last word (a literal load, no statement), so the
+  page is mapped before the load-exclusive; with it the block agrees.
+
+Controls (§47.3's mutants, by the processor): `never-set` (ldxrw's and ldaxrx's load an `atomic-load`, which makes no reservation:
+every store-exclusive after it fails) and `never-cleared` (`clrex` of no statement: the store after it done), each caught by its
+pairs. Failing first, at 0699c12ad0 (A9's `run` alone), the pairs of ldxrb, ldaxrh, ldxrw, ldaxrx, ldxpw, ldaxpx, stxrx and clrex at
+1 4 1: no size mismatch refused (the store done), no plain store between refused (0 of 28), and six states with a zero register
+refused by `run` ("no reserve-load", "no reserve-store"); with `exclusive-exact`, all refused as stated and 0 of 132 blocks differ. A
+mutant with the size check off leaves the three size mismatches unrefused.
+
+**After the review** (findings 1 and 2), the pairs of ldxrx, ldxrw, ldxpx and ldaxrb at 1 4 1, each mutant through an overlay of the
+file it changes: at a5245f285e's `run` (the marked bytes alone, its words) 48 blocks fail their pins (`:near` and `:straddle` not
+refused, `:store` by the old words); `reservation-block` made the marked bytes alone, 28 (`:near` 16 of 16 not refused, `:straddle`
+12); R2 (a done store-exclusive keeps the reservation), 16 (`:twice` 0, pinned 1), and the processor differs in 16; J1 (`:alone` out
+of `between`), 4 pairs drawn 0 times in it; J2 (`:alone` given its load), 16 (0, pinned 1). All pairs: 432 blocks, every outcome as
+pinned, 0 differ.
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A8-B18 | a store-exclusive after a plain write between, in its reservation's 2 KB block, refused by name | the reservation kept (A9's), or cleared (this processor's for the marked bytes) | the Arm ARM leaves it to the implementation; refused, `run` says nothing a processor may contradict, and no emitter's loop writes between |
+| CRS23-A8-B19 | the refusals of §47.7 in `exclusive-exact`, a check before each of `run`'s statements, outside A9's hunks; a write inside a `when` or `while` taken as touching | a size beside the address in `reserved` | A9's text kept the same, so its merge is clean; an address a nested write reaches is not known before it runs |
+| CRS23-A8-B20 | the block is 2 KB, aligned: the largest exclusives reservation granule the Arm ARM allows (CTR_EL0.ERG) | this processor's granule, or the marked bytes alone | a processor's granule is its own (this one clears for a write 8 bytes off, a64i only for the marked bytes); the largest is exact on every processor, and a write outside it stays usable (main, 2026-12-23) |
+| CRS23-A8-B21 | each kind's outcome and every pair's draws pinned in the judge, apart from the processor | the processor's comparison alone | a kind whose `run` and processor agree by construction (the store alone made a pair) passes any comparison; the pins catch it |
 
 ## 49. Class files evaluated (CRS23, slice A10)
 
