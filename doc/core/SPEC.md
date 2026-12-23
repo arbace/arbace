@@ -16927,6 +16927,137 @@ flat program and the managed side CR11-W50's refusal stands (§32.50).
   the handle table. The table is a root, and a cycle through it is never collected (§36.4).
 - *Recommended: (a) until (b) is built.*
 
+### 22.21 Random valid modules, every route compared (wasm-diff-1223, 2026-12-23)
+
+The testsuite's rows and our fixtures miss ordinary control flow: the reading of wasm-gc found two wrong programs (an `if` with
+no `else`, a `br_table` one label off) that no row had. Here a generator writes random valid modules, and every route that runs
+Wasm runs them. A row that one route answers otherwise is a fault.
+
+**The generator** (`arbace.kernel.wasmdiff`, arbace/kernel/wasmdiff.ae).
+- **Typed by construction.** The generator knows the stack's types while it writes, so every module validates.
+- **Reproducible.** A family and a seed give one module's text, byte for byte. Every choice is splitmix64's, seeded from the
+  family's name and the seed; nothing else is read, and no map's order is iterated. Everything is built eagerly, in text order.
+- **A module.** Functions f0 to fK-1 (K up to 4); each calls only the ones before it (directly, through the table, by
+  `return_call` and `return_call_indirect`), so calls form no cycle. Nested `block`s; `if` with and without `else`, with one and
+  two results; `br`, `br_if` and `br_table` to any label in scope with its values; `return`; `select` (typed and not);
+  `local.tee`; locals and globals read and written on both sides of a call.
+- **Loops.** A counted loop has a counter of its own, a local set to 1 to 3 before it, tested and decremented at its top, so a
+  branch back to the loop from anywhere inside still counts. Its result is made after the counted part, where no branch goes
+  back. (A result made inside could branch back once the counter was spent, and loop for ever. The fault was the generator's
+  own, found by reading it, and never hit.) Every run ends.
+- **Memory.** Loads and stores of every width, at masked addresses, at fixed edges, and at any address.
+- **Floats.** f32 and f64 and every conversion; a trapping `trunc` 40 times in 100, `trunc_sat` otherwise.
+- **The commands.** `run` calls the last function with the command's arguments and gives its results as integers. `state` gives
+  every number global and a checksum of the memory (FNV-style over its 8-byte words, every page `memory.size` has). Each module
+  has two or three pairs of `run` then `state`, so what a trap leaves behind (the bytes stored before it, the globals written)
+  is judged too.
+- **NaNs.** A float whose bits become visible is canonicalized first: a store, a reinterpret, copysign's sign, `run`'s results,
+  and in simd every f32x4 or f64x2 result, lane by lane. The NaN payloads Wasm leaves open are then no difference.
+- **Families** (`-main families`). A feature's weight is 0 outside its families, so adding a family changes no other family's
+  text (checked byte for byte when around was added).
+
+| family | what it adds |
+|---|---|
+| ctl | i32 and i64: control, calls, tail calls |
+| mem | ctl with a memory `(memory 1 2)`, its data, `memory.grow` by 0 or 1 |
+| num | i32, i64, f32, f64 and their conversions, no memory |
+| all | num with the memory and tail calls |
+| gc | ctl with structs (packed fields, mutable or not), arrays, i31, `ref.test`, `ref.cast`, `ref.eq`, `ref.is_null`, `br_on_null`, `array.fill`, `array.copy`; references in locals and in a global, never a parameter or a result |
+| exn | ctl with tags, `throw` (a block's end, or under an `if`), and a `try_table` whose handler folds what it caught into `$g0`; `catch_ref`'s exception thrown again (`throw_ref`) or not; `catch_all` |
+| mix | all of the above but flow, grow, simd and around |
+| flow | mem with `block`, `if` and `loop` taking a parameter; a loop's branch back gives its parameter again; `br_table` reaches a loop's label with values |
+| grow | mem with `(memory 0..1 1..3)`; `memory.grow` by 0, 1, 2, 3, -1, 65536 or any value, as an expression and into `$g0`; addresses within 8 bytes of the end of each page the memory may have, so a store of 1 to 16 bytes crosses it, and `state` after the trap shows whether any byte was written |
+| simd | all's memory and floats with v128: constants (a `v128.const` one time in four, else splat and replace_lane), lanes, every v128 load and store (lanes, splat, zero, extend), the shapes' unary and binary operations, shifts, bitselect, shuffle, swizzle, select |
+| around | mem with a mutable global or the memory read, then a call to an earlier function (which may write it), the read's value what the expression gives |
+
+**The routes** (`bin/core-kernel wasm-diff`, bin/lib/core/wasm-diff).
+1. Each module is first a probe: its commands assert nothing, and wai's light driver shows what each one gives (its values,
+   its trap, an uncaught exception). Any other answer of the probe (a module wai does not take) is the generator's fault.
+2. The script is written again with wai's answers as its assertions: `assert_return` with the values, `assert_trap` with the
+   message, `assert_exception`.
+3. Every route runs it by its own judge, each in a directory of its own:
+   - **eval**: the core's evaluator over wai's machine, beside wai's own driver (`wasm_twin`, §22.6);
+   - **managed**: the units compiled by managedc's sixth target (`managed-wasm run`, §32.50, in .tmp/core-mcwasm/wd-HASH); a
+     refused unit runs on the evaluator;
+   - **flat-eval** and **flat-native**: each script one program on the flat dialect (§22.10), evaluated and native (arm64
+     here).
+
+**The judge's faults** (`$work/wasm-diff/faults.tsv`: ROUTE SCRIPT ROW WHY):
+- a row that does not pass. A trap's text counts: `assert_trap` and the message's row (`msg/`) are judged as for the testsuite;
+- a row the flat lowering refused because it threw (`:refused "threw: ..."`): a crash, not a refusal by name;
+- a route whose run ended with a status other than 0, whatever its rows (wasm-flat's managed side that failed leaves its gc
+  rows refused; managed-wasm says other verdicts by its status);
+- a route, wai's own driver among them, that gives fewer rows than the reference, and a route that gives none. A refused row
+  counts as a row. The reference is not a route's run:
+  - a command's row (`testsuite/NAME#K`) for each command the scripts have, counted from their text (a line that begins
+    `(module`, `(assert_`, `(register`, `(invoke`, `(get` or `(action`). Every script the generator writes puts each command
+    at the line's start, and a row script must too: a command indented goes uncounted, which only weakens the count, never
+    makes a fault;
+  - a message's row (`msg/NAME#K`) for each of wai's own run's (the eval route's; without it, `wd_reference`'s, whose status
+    other than 0 is a fault), but for a command the route refused by name: a refused trap has no message to judge (gc 5,
+    below). A wai that stopped part-way is short of the commands' rows, and so is every route cut at the same place: each is a
+    fault (the reading's W3).
+
+A unit or a module refused by name is counted by its route and class (`refused.tsv`), never a fault. A route whose rows are
+wai's own would pass: the judge compares verdicts. Only the kept check's planted faults show that each route's code is what ran.
+
+**Decisions** (none ruled; built as recommended): a route with fewer rows than the reference is a fault, not a refusal; NaN
+bits canonicalized before they are seen, not compared up to payload; the kept check as mlir-diff's (§35.14), each route's
+seed and plant in its own step's lists so nothing runs twice, sequential (no parallelism to fit 30 s); the family around
+added for a planted fault that no family caught, not the plant weakened.
+
+**The lean rule.** A family runs in chunks of 300 seeds (50 a script). It stops at the first chunk that brings no new fault,
+a fault's signature being its route and its reason with the numbers taken out.
+
+**Faults found.**
+- **Fault 1** (managed; bin/lib/core/managed-wasm; cured). simd 0..299, when every v128 constant was refused, had every unit
+  refused. managed-wasm printed the Go forms whatever the units, build-go found none, the driver was not built, and the route
+  gave no rows. The forms are now printed only when a unit compiled; with none, the driver is built with the evaluator alone.
+  Its row is managed-wasm-refused.wast in managed-wasm's sample, its mutant the print made unconditional. The class (a route
+  with fewer rows) is closed by the two counts above, and managed-wasm's run counts the evaluator's rows that the compiled
+  driver does not give.
+- **v128 constants** (managed; §32.50). Not a wrong answer but every SIMD unit refused: managedc now compiles a v128 constant
+  as its two words.
+- **The harness's own** (cured). The judge read the managed rows from the shared .tmp/core-mcwasm/run after the other routes;
+  another managed-wasm run in between put its rows there. The count above said so. Each route's rows are now copied into the
+  run when it ends, and each run compiles in a directory of its own.
+- **A generator gap** (closed). wasmflat's planted keep-reads failed no row in ctl or mem 0..49: a read held below a call that
+  writes it hardly ever came. The family around makes it.
+- **The judge's own: W1's cure too strict** (cured). gc 5, again after the loop's fix, gave a fault on flat-native: two
+  messages' rows missing. Flat's native side refuses the rows of a gc module by name (12 rows, class gc), and a refused trap
+  gives no message. A message's row is no longer expected of a command the route refused. The judge's control: a trap's
+  command refused `gc` on flat, without its message's row, must be no fault.
+
+**The kept check**, as mlir-diff's (§35.14): the fewest seeds that catch each fault found and one planted fault per route,
+each route's seed and plant in its own step's lists, so nothing runs twice. No fault the families found was a route's wrong
+answer on a module, so no seed is kept for one; fault 1 and the harness's race are held by managed-wasm's sample and by the
+judge's controls.
+- **core-wasm's step**, after `bin/core-kernel wasm`: `bin/core-kernel wasm-diff --kept`, at most 30 s (6 s on arm64, 2026-12-23).
+  - test/core/kernel/wasm-diff-kept.wast and wasm-flat-diff.wast must be the generator's text of the seeds of
+    wasm-diff-kept.txt (mem 2) and wasm-flat-diff.txt (around 10) (kept-check: the pinned scripts, their assertions made
+    probes again, line by line). A pinned script that is not the generator's text fails.
+  - wasm-diff-kept.wast (mem 2: a trap and its message, results not zero), and wasm-diff-rows.wast after it (each fault
+    reduced to a row; none of the generator's faults was a route's wrong answer, so there is none yet), must pass on wai and
+    the evaluator.
+  - The judge's own controls run over that run's rows, the managed and the flat route's rows wai's own. Each of five edits
+    must be a fault: a flat row refused `threw`, flat's status 1 with its rows refused `gc`, managed's status 1, a managed
+    message's row taken out, and wai's run and every route cut after the script's second command (W3; cut after the tenth,
+    mem 2's seven rows were never cut and the control passed). One edit must be no fault: a trap's command refused `gc` on
+    flat, without its message's row.
+  - The evaluator's planted fault, its units with an `i32.add` made a `sub`, must fail rows (mem 2's memory checksum
+    steps its address by an add).
+- **core-wasm-flat's step**: wasm-flat-diff.wast (around 10: a global read below a call that writes it) is a fixture of
+  `bin/core-kernel wasm-flat --controls`: evaluated and native, every function native, every row passing. wasmflat's
+  `keep-reads` must fail its rows 3, 5 and 7 evaluated (with reenter's 11 to 13), and natively: `native:keep-reads`, a line
+  wasm-flat-controls.txt can now hold, the mutant's units emitted for the native back end and judged on the native side.
+  Without around 10 the native plant fails no row (mem 2 in its place: "the planted fault (keep-reads) fails no native row").
+  The step's added time, measured once on arm64 (2026-12-23; the whole step 1129 s): the fixture's unit 10 s of lowering
+  among three jobs, keep-reads' unit and judge 3 s more, `native:keep-reads` 25 s.
+- **managed**: managed-wasm's sample, with its `wasm-k32` control, is in no step at this tip; when a step runs it, the kept
+  seeds for the compiled units join managed-wasm.txt. They must end under every control of that list. Under `wasm-k32` (every
+  i32 constant one more) around 10 does not end: a counted loop whose counter starts at 2 counts 3, 1, -1, ... (stopped by hand
+  past 135 s). mem 2 ends in 6 s, its three `state` rows failed (the checksum's step and bound moved: out of bounds).
+
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
 OCaml is CR11's second crop (CR11-1 (a)). Its first slice is the round trip (CR11-3 (a)) of oi's Lambda forms (CR11-2 (a):
