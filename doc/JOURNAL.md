@@ -2557,3 +2557,25 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** cppi-options-test's 90 checks (each cure's failed first), the lists over the pinned trees (3,504 and 1,666 rows) equal to the lists before the last cures; three readings by a non-author, closed.
 - **Named limits:** the libstdc++ tests run at -O0 with the library's assertions, where g++'s own testsuite gives `-g -O2`; a test that mentions `-std=` anywhere runs in DejaGnu without a base standard.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:31 UTC: Two reds of the full tier, found by running it by hand before the proofs (hunt-2-1223)
+
+- **core-kernel-llvm-sample** failed on main since ci-call-types-1223 landed: a function candidate of C's unit has a `:sig` and a fragment its `:convs`, and LLVM's unit reads those records by an exact list of keys. Both are carried over now, since the unit must lower back to the builder's fragment byte for byte and the link converts calls by them. 33 rows, 0 failed. New rule for the landings: a change to the fields of C's unit runs llvm-sample and cgo-sample.
+- **core-asm-sample** (252 judged) failed for FCMPE and FCCMPE: their row bound a parameter (is this the quiet or the raising form) that the meaning didn't use. The raising forms raise for any NaN; the parameter is gone, and the planted fault that makes one of them quiet is still caught.
+- **Judged:** arm64's whole mach-flat table 305 judged, 0 failed on the processor; compile check 0 failed.
+- The hunt goes on over the steps that no landing runs.
+
+## 2026-12-23 21:36 UTC: A longjmp to a setjmp that ci could not register is refused by name (ci-setjmp-plain-1223)
+
+- **What:** ci gives setjmp's meaning to a call it can see: `setjmp`, and since today `(*setjmp)`, `(&setjmp)` and a file's or a block's static pointer initialized with it. A setjmp called through any other pointer had no place to return to, and a longjmp to it ran the function again from its start without a word. It is a fault by name now ("longjmp to a setjmp called outside a setjmp statement in FN", status 139), while the function is still among the callers; after its return, "longjmp to a frame that returned".
+- **Broader than need be, on purpose:** programs whose restart happened to be right (nothing with an effect before the setjmp) are refused too, since ci can't know that cheaply.
+- **Two named classes** for the known differences: `:setjmp-plain` and `:longjmp-returned` (test/c/divergences.edn). The machine-code road and the core's evaluator keep setjmp's frame in the jmp_buf and are not concerned.
+- **Judged:** five new rows in test/c/run (ci-run 196), each failing first, interpreted and ahead of time; the 25 corpus programs that mention setjmp equal to before; two readings by a non-author, closed.
+- goto-far.c's place in REAP's list (:ref-runs-extra), left out by ci-label-index-1223, is added.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:39 UTC: The final proofs rehearsed by reading: ten steps declare the memory they were measured to take (rehearsal-1223)
+
+- **What:** every command, list, pin and input path of the gate's 704 steps and parts was read against the tree, 16 pin and corpus checks run without a network, the corpora's counts compared with their files: nothing missing but the C++ sysroot's headers (sysroot-libraries-1223, cured). Declared memory corrected, by the measured peaks: suite-go 25 GiB, java-check 6, j2g-edge 10, repr-java 17, jrt-convert 45, java-interp's jdk-other 6 and langtools-run 8, fixpoint 52, python-read-essential 6, pyi-runtime-tables 4.
+- **For the proofs' plan:** 139 checks of the full plan have never passed in the gate's store, so the planner has no time for them and its sums are low; the light ones go first. Three Java steps were measured at 54 to 59 GiB on a host of 62: they run alone.
+- Declarations only; admit-test, costs-test and lanes-test pass.
