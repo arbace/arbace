@@ -75,6 +75,7 @@ if [ -n "$keys" ]; then
   . "$root/test/oracle-records/oracle.bash"
   d=$(pack "$root/test/cpp/records/cpp-runtime-ir.sha256") || exit 1
   printf 'c++11/ctype_configure_char.cc\t%s\n' "$d/c++11/ctype_configure_char.cc/x.ll" > "$lw/small.units"
+  printf 'libsupc++/bad_alloc.cc\t%s\n' "$d/libsupc++/bad_alloc.cc/x.ll" > "$lw/more.units"
   . "$root/bin/lib/core/llvm-native-runtime-keys"
   echo "core.kernel llvm-native: the runtimes' keys: $([ "$rc" = 0 ] && echo ok || echo FAILED)"
   exit $rc
@@ -103,7 +104,7 @@ fi
 
 "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
 if [ -z "$only" ] && [ -z "$corpora" ]; then only=$root/test/core/kernel/llvm-native-sample.txt; fi
-if [ -n "$only" ]; then awk '!/^#/ && NF { print $1 }' "$only" > "$lw/only"; awk '!/^#/ && NF > 1 { print $1 "\t" $2 }' "$only" > "$lw/expect"; else : > "$lw/expect"; fi
+if [ -n "$only" ]; then awk '!/^#/ && NF { print $1 }' "$only" > "$lw/only"; awk '!/^#/ && NF > 1 { i = $1; w = $2; $1 = $2 = ""; sub(/^ +/, ""); print i "\t" w "\t" $0 }' "$only" > "$lw/expect"; else : > "$lw/expect"; fi
 # the modules: llvmi's by its packs, a fixture (fixture:NAME, test/core/kernel/NAME.ll), a Rust program (rust:NAME)
 : > "$lw/modules.tsv"
 if [ -n "$corpora" ] || grep -qv '^\(rust\|fixture\|cpp\|rust-std\):' "$lw/only"; then
@@ -139,7 +140,7 @@ if [ -n "$only" ]; then
       fixture:llvm-rust-intrin) printf '%s\t%s\t%s\n' "$id" "$root/test/core/kernel/llvm-rust-intrin.ll" emit:bitrev-pairs+fpsat-max+wide-ssub ;;
       fixture:llvm-rt-eh) printf '%s\t%s\t%s\n' "$id" "$root/test/core/kernel/llvm-rt-eh.ll" \
         "${controls:+link:eh=drop-cleanup,link:swap=_ZNSt13runtime_errorC1EPKc=_ZNSt13runtime_errorC1ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE}" ;;
-      fixture:*) printf '%s\t%s\n' "$id" "$root/test/core/kernel/${id#fixture:}.ll" ;;
+      fixture:*) f=$root/test/core/kernel/${id#fixture:}; printf '%s\t%s\n' "$id" "$f.ll$([ ! -f "$f-2.ll" ] || echo ",$f-2.ll")" ;; # (its second module)
     esac
   done < "$lw/only" >> "$lw/modules.tsv"
   while IFS= read -r id; do
@@ -149,10 +150,10 @@ fi
 t0=$(date +%s)
 nat units "$root" "$lw" "$lw/modules.tsv" "$th" "$isa" ${rts:+"$rts"} || rc=1
 awk -F'\t' '$2 == "ok" { print $1 }' "$lw/units.tsv" > "$lw/ok.txt"
-# a module the list says is refused, by its status
-while IFS=$(printf '\t') read -r id w; do
+# a module the list says is refused, by its status and, when the list gives one, a part of its reason
+while IFS=$(printf '\t') read -r id w p; do
   g=$(awk -F'\t' -v i="${id//\//%}" '$1 == i { print $2 ": " $3 }' "$lw/units.tsv")
-  if [ "${g%%:*}" = "$w" ]; then echo "   ok   $id: $g"; else echo "   FAIL $id: not $w: $g"; rc=1; fi
+  if [ "${g%%:*}" = "$w" ] && [[ $g == *"$p"* ]]; then echo "   ok   $id: $g"; else echo "   FAIL $id: not $w${p:+ ($p)}: $g"; rc=1; fi
 done < "$lw/expect"
 
 # run1 SIDE ID OUT-DIR [FLAG...]: one run as bin/llvmi's run1 does it (an empty standard input, llvmi's environment and arguments)
@@ -212,11 +213,14 @@ while IFS= read -r id; do
       [ "$(cut -f1 <<< "$n")" = "$d" ] || v="status $(cut -f1 <<< "$n"), not the record's $d"
       if [ -f "$w.expect" ]; then cmp -s "$w.expect" "$lw/native/out/$id.out" || v="not the record's output"; else [ ! -s "$lw/native/out/$id.out" ] || v="an output the record has not"; fi
       if [ -f "$w.expect-stderr" ]; then cmp -s "$w.expect-stderr" "$lw/native/out/$id.err" || v="not the record's error output"; fi ;;
-    fixture:llvm-rt-absent|fixture:llvm-rt-nopad) # what it must give: its output, status 134, and its error output's last line (;!, a part of it)
-      stub=$(tail -1 "$lw/native/out/$id.err") f=$root/test/core/kernel/${id#fixture:}.ll
-      if [ "$bad" = 0 ] && [ "$e" = "$n" ] && [ "$(cut -f1 <<< "$n")" = 134 ] && sed -n 's/^;   //p' "$f" | cmp -s - "$lw/native/out/$id.out" \
-        && grep -qF "$(sed -n 's/^;!  //p' "$f")" <<< "$stub"; then v=ok; else v="not the fixture's way out: status $(cut -f1 <<< "$n"), $stub"; fi ;;
-    fixture:*) sed -n 's/^;   //p' "$root/test/core/kernel/${id#fixture:}.ll" | cmp -s - "$lw/native/out/$id.out" && [ "$(cut -f1 <<< "$n")" = 0 ] || v="not the fixture's own lines" ;;
+    fixture:*) # what its header says it gives: its output (;   ), its status (;=  N, else 0), and a part of its error output's last line (;!  )
+      f=$root/test/core/kernel/${id#fixture:}.ll w=$(sed -n 's/^;=  //p' "$f") p=$(sed -n 's/^;!  //p' "$f"); w=${w:-0}
+      if [ -n "$p" ]; then stub=$(tail -1 "$lw/native/out/$id.err"); [ "$bad" = 0 ] && [ "$e" = "$n" ] && v=ok; fi # (the refusal is what it must give)
+      if [ "$v" = ok ]; then
+        sed -n 's/^;   //p' "$f" | cmp -s - "$lw/native/out/$id.out" || v="not the fixture's own lines"
+        [ "$(cut -f1 <<< "$n")" = "$w" ] || v="status $(cut -f1 <<< "$n"), not the fixture's $w"
+        [ -z "$p" ] || grep -qF -e "$p" <<< "$stub" || v="not the fixture's way out: $stub"
+      fi ;;
   esac
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(cut -f1 <<< "$n")" "$fns" "$steps" "$(awk -F'\t' -v i="$id" '$1 == i { print $8 }' "$lw/eval/all.tsv")" "$(awk -F'\t' -v i="$id" '$1 == i { print $8 }' "$lw/native/all.tsv")" >> "$lw/native.tsv"
   if [ "$v" = ok ]; then echo "   ok   $id: status $(cut -f1 <<< "$n"), $fns functions run natively, $steps steps"; else echo "   FAIL $id: $v"; rc=1; fi

@@ -1,16 +1,17 @@
 # The controls of the runtimes' libraries' key (sourced by bin/lib/core/llvm-native with --runtime-keys; doc/core/BACKEND-PILOT.md §34.2):
 # a change of what a unit's fragment is made by must move the library's directory, and by the part of the key that names it: the
 # directory with that part left out must stay. No library is made but one of a single unit, whose making a namespace the key does
-# not hold must stop. The changed sources are copies before the checkout on the path, the changed data a tree of links.
+# not hold, or a unit that cannot be read, must stop, and whose fragment, torn or changed, must be made again. The changed sources are copies before the checkout on the path, the changed data a tree of links.
 . "$root/bin/lib/host.bash"; . "$root/bin/lib/code-stamp.bash"
 kw=$lw/keys; rm -rf "$kw"; mkdir -p "$kw"
-# keys NAME ROOT PATH [ENV=VALUE...]: rtlib's `dir` of C++'s library into $kw/NAME, the program told its sources' stamp
+cp "$lw/small.units" "$kw/one.units"
+# keys NAME ROOT PATH [ENV=VALUE...]: rtlib's `dir` of C++'s library of $kw/one.units into $kw/NAME, the program told its sources' stamp
 keys() {
   local n=$1 r=$2 p=$3 exe; shift 3
   exe=$(arbace_host_exe) || return 1
-  (cd "$root" && env ARBACE_PATH="$p" ARBACE_CODE_STAMP="$(arbace_code_stamp "$p")" CI_RUNTIME="$kw/rt" "$@" "$exe" -m arbace.kernel.llvm.rtlib dir "$r" "$kw/w" cxx) > "$kw/$n.all" 2>&1
-  grep "direct-cxx-[0-9a-f]\{32\}$" "$kw/$n.all" > "$kw/$n"
-  [ "$(wc -l < "$kw/$n")" = 6 ] || { echo "   FAIL key $n: no key"; grep -v 'eflection warning\|recur arg\|Auto-boxing' "$kw/$n.all" | tail -5; rc=1; return 1; }
+  (cd "$root" && env ARBACE_PATH="$p" ARBACE_CODE_STAMP="$(arbace_code_stamp "$p")" CI_RUNTIME="$kw/rt" "$@" "$exe" -m arbace.kernel.llvm.rtlib dir "$r" "$kw/w" cxx "$kw/one.units") > "$kw/$n.all" 2>&1
+  grep "direct-cxx-[0-9a-f]\{64\}$" "$kw/$n.all" > "$kw/$n"
+  [ "$(wc -l < "$kw/$n")" = 7 ] || { echo "   FAIL key $n: no key"; grep -v 'eflection warning\|recur arg\|Auto-boxing' "$kw/$n.all" | tail -5; rc=1; return 1; }
 }
 # moved NAME PART WHAT: NAME's whole key is not the base's, and is the base's with PART left out
 moved() {
@@ -37,6 +38,9 @@ if keys base "$root" "$root"; then
   # musl's key holds every arbace/c/*.ae: dg.ae is loaded by none of these programs, so that it moves musl's key alone
   tree musl arbace/c/dg.ae; keys musl "$kw/musl.tree" "$root" && moved musl musl "musl's key"
   tree pack test/cpp/records/cpp-runtime-ir.sha256; keys pack "$kw/pack.tree" "$root" && moved pack pack "the pin of the runtime's IR"
+  cat "$lw/small.units" "$lw/more.units" > "$kw/one.units"; keys units "$root" "$root" && moved units units "another unit in the list"
+  sed 's/$/ /' "$(cut -f2 "$lw/small.units")" > "$kw/cut.ll"; printf '%s\t%s\n' "$(cut -f1 "$lw/small.units")" "$kw/cut.ll" > "$kw/one.units"
+  keys bytes "$root" "$root" && moved bytes units "a unit's own bytes"; cp "$lw/small.units" "$kw/one.units"
   keys env "$root" "$root" REPR_LLVM_MAX_NEST=4096 && moved env switches "a switch of the environment"
   # a dynamic var's value: its source moves the code too, so by the key without the code
   if with var arbace/kernel/llvm/emit.ae 's/^(def ^:dynamic \*unwind-all\* false)/(def ^:dynamic *unwind-all* true)/'; then
@@ -46,8 +50,21 @@ if keys base "$root" "$root"; then
   else echo "   FAIL key: arbace.kernel.llvm.emit has no *unwind-all* false"; rc=1; fi
   # the making of one unit: kept, and stopped when late lacks a namespace the making loads, or with no stamp
   one() { (cd "$root" && env ARBACE_PATH="$1" ARBACE_CODE_STAMP="$2" CI_RUNTIME="$kw/$3" "$(arbace_host_exe)" -m arbace.kernel.llvm.rtlib "$root" "$kw/w" cxx "$kw/one.units" 1) > "$kw/$3.out" 2>&1; [ -n "$(find "$kw/$3" -name index.edn 2> /dev/null)" ]; }
-  head -1 "$lw/small.units" > "$kw/one.units"
-  if one "$root" "$(arbace_code_stamp "$root")" rt-one && cmp -s <(sha256sum < <(head -c -1 "$kw"/rt-one/direct-cxx-*/key) | cut -c1-32) <(head -1 "$kw/base" | sed 's/.*-//'); then echo "   ok   library: one unit's kept at the key dir names, its text beside it"; else echo "   FAIL library: one unit's not kept at its key"; tail -3 "$kw/rt-one.out"; rc=1; fi
+  if one "$root" "$(arbace_code_stamp "$root")" rt-one && cmp -s <(sha256sum < <(head -c -1 "$kw"/rt-one/direct-cxx-*/key) | cut -c1-64) <(head -1 "$kw/base" | sed 's/.*-//'); then echo "   ok   library: one unit's kept at the key dir names, its text beside it"; else echo "   FAIL library: one unit's not kept at its key"; tail -3 "$kw/rt-one.out"; rc=1; fi
+  # its fragment cut short, then a byte of it changed: made again from the IR, the same, and said (the numbers read every fragment)
+  frag=$(ls "$kw"/rt-one/direct-cxx-*/*.frag); cp "$frag" "$kw/whole.frag"
+  for how in torn changed; do
+    rm -f "$kw"/rt-one/direct-cxx-*/numbers-*.edn
+    if [ $how = torn ]; then head -c 1000 "$kw/whole.frag" > "$frag"; else sed 's/:weak false/:weak true/' "$kw/whole.frag" > "$frag"; fi
+    if cmp -s "$kw/whole.frag" "$frag"; then echo "   FAIL library: the fragment was not $how"; rc=1; continue; fi
+    if one "$root" "$(arbace_code_stamp "$root")" rt-one && grep -q 'not what its library wrote: made again' "$kw/rt-one.out" && cmp -s "$kw/whole.frag" "$frag"; then echo "   ok   library: a $how fragment made again, the same"
+    else echo "   FAIL library: a $how fragment is not made again"; tail -3 "$kw/rt-one.out"; rc=1; fi
+  done
+  # a unit whose file is cut short: no library, and one when the file is whole again
+  f=$(cut -f2 "$lw/small.units"); head -c $(( $(stat -c %s "$f") / 2 )) "$f" > "$kw/half.ll"; printf 'half\t%s\n' "$kw/half.ll" >> "$kw/one.units"
+  if one "$root" "$(arbace_code_stamp "$root")" rt-half || ! grep -q 'is not made: its unit half: ' "$kw/rt-half.out"; then echo "   FAIL library: made with a unit that could not be read"; tail -3 "$kw/rt-half.out"; rc=1
+  else echo "   ok   library: refused, a unit that could not be read"; fi
+  cp "$lw/small.units" "$kw/one.units"
   with late arbace/kernel/llvm/rtlib.ae '/^(def road$/,/^(defn prepare/s/ arbace\.llvm\.run\>//; /^(def road$/,/^(defn prepare/s/^    arbace\.llvm\.run /    /' || { echo "   FAIL library: rtlib/late has no arbace.llvm.run"; rc=1; }
   if one "$kw/late.path:$root" "$(arbace_code_stamp "$kw/late.path:$root")" rt-late || ! grep -q 'not kept: loaded after its key was taken.* arbace\.llvm\.run' "$kw/rt-late.out"; then echo "   FAIL library: a namespace loaded after the key is not refused"; rc=1
   else echo "   ok   library: refused, a namespace loaded after its key was taken"; fi
