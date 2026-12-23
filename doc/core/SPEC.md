@@ -7239,7 +7239,8 @@ back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operatio
     k3-boot-1222's boot, by no check of this slice.
 15. *A compile-time assertion on a local's constant* (o): K3-D27, ruled by the user 2026-12-22 (`sure-asserts`; `assert-fold-all`).
 16. *A pointer to a type whose alignment a typedef lowers* (`aligned(1)`; `una-plain`, c2r-lowered.c; cfacts-4-1223): what it points at,
-    its members and its elements are read by `ptr::read_unaligned` and written by `write_unaligned`, a volatile one as a packed member is.
+    its members and its elements are read and written as the field of a packed `c2r_rt::Unaligned<T>` at the address, a volatile one as a packed member is
+    (`ptr::read_unaligned` would say it too, but rust-front's pack of core has no body of it).
     It was the plain `*p`, which rustc's debug build aborts at. Not seen: such an address kept in a pointer of the type's own alignment
     (`int *q = &p->x`), undefined in C too. An atomic one is as it was.
 

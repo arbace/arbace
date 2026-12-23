@@ -1,11 +1,11 @@
 /* A type whose alignment a typedef lowers (GNU's aligned(1); doc/core/SPEC.md §15.20): what a pointer to it points at may stand at any
-   address, and is read and written there by ptr::read_unaligned and write_unaligned. It was the plain `*p`, which rustc's debug build
+   address, and is read and written there as a packed c2r_rt::Unaligned. It was the plain `*p`, which rustc's debug build
    aborts at (misaligned pointer dereference) and no -O may rely on. A scalar, an element, a structure whole and by member, a volatile
    one. The values are gcc 15's. C2R_FAULT una-plain. Arbace's own, EPL-1.0.
-   c2r-text: core::ptr::write_unaligned(p, 1.5)
-   c2r-text: core::ptr::read_unaligned(p.wrapping_add(1usize))
-   c2r-text: core::ptr::read_unaligned(&raw const (*p).a[1])
-   c2r-text: core::ptr::write_unaligned(p, v) */
+   c2r-text: (*(p as *mut c2r_rt::Unaligned<f64>)).0 = 1.5
+   c2r-text: (*(p.wrapping_add(1usize) as *const c2r_rt::Unaligned<i32>)).0
+   c2r-text: (*(&raw const (*p).a[1] as *const c2r_rt::Unaligned<i32>)).0
+   c2r-text: (*(p as *mut c2r_rt::Unaligned<s>)).0 = v */
 #include <stdio.h>
 typedef int u1 __attribute__((aligned(1)));
 typedef double d1 __attribute__((aligned(2)));

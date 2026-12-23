@@ -2389,8 +2389,12 @@
 
 (defn- una? "Whether place p, no volatile's, stands under its type's alignment behind a pointer to a type whose alignment is lowered (lowered)." [p]
   (and (:una p) (not (:vol p)) (not (:bit p)) (< (long (:cap p)) (long (ralign (place-r p))))))
-(defn- una-ptr "Its address." [p mut]
-  (if (and (:pe p) (= (:p p) (list '* (:pe p)))) (:pe p) (list '&raw mut (:p p))))
+(defn- una-place
+  "Place p of una? as the one field of a c2r_rt::Unaligned<T> (packed, alignment 1) at its address, read and written as any place: no
+  ptr::read_unaligned, whose body rust-front's pack of core lacks."
+  [p mut]
+  (let [a (if (and (:pe p) (= (:p p) (list '* (:pe p)))) (:pe p) (list '&raw mut (:p p)))]
+    (list '. (list '* (list 'as a (list (if (= mut 'const) '*const '*mut) (align-wrap "Unaligned" (place-r p))))) 0)))
 
 (defn- vol-read
   "The read_volatile of place p, once: its type named when it is a pointer (rustc infers *const from an address wanted, E0308 for
@@ -2427,7 +2431,7 @@
                       (unit? p) (in-unsafe (list (:vget (:bit p)) (list 'core.ptr/read_volatile (unit-ptr p 'const))))
                       (:vol p)
                       (in-unsafe (let [r (vol-read p)] (if (:bit p) (list (:get (:bit p)) r) r)))
-                      (una? p) (in-unsafe (list 'core.ptr/read_unaligned (una-ptr p 'const)))
+                      (una? p) (in-unsafe (una-place p 'const))
                       ;; a static mut read whole through its raw pointer's read() (§15.3, G1's vocabulary)
                       (:sbase p) (in-unsafe (list '.read (list '&raw 'const (:sbase p))))
                       ;; a bit-field: its getter on its run's bytes (a copy)
@@ -2480,7 +2484,7 @@
                 (:vol p)
                 (list 'core.ptr/write_volatile (volatile-of p 'mut)
                       (if (:bit p) (list (:set (:bit p)) (list 'core.ptr/read_volatile (volatile-of p 'const)) e) e))
-                (una? p) (list 'core.ptr/write_unaligned (una-ptr p 'mut) e)
+                (una? p) (list '= (una-place p 'mut) e)
                 (:sbase p) (list '.write (list '&raw 'mut (:sbase p)) e)
                 (:bit p) (list '= (:p p) (list (:set (:bit p)) (:p p) e))
                 (:cell p) (list '.set (:p p) e)
