@@ -30437,6 +30437,17 @@ A case is a small function around one operation: a kind of the emitter's set, a 
   division traps, whose NaNs are the hardware's and which alone has C's atomic accesses). A case is judged in three of them (one among others in all its own), the kinds with the most points at a third of them in two, and every load and store in the allocator's too, which alone looks in the context's spare windows; `--all` takes every one, and every
   constant.
 
+- **Calls** (kinds `call`, `icall`, `ret`; CRS23-A9-B10 to B12). A call has two parts, each judged against the evaluator's own call. *The caller's*: the case calls a function whose
+  effect is known, `:takes` and `:gives` in `template-cases`. For the evaluator it is a function like any other, which leaves in the buffer each argument, the address of its frame and its number, and returns
+  a value. For the machine it is a stand-in: entered at the address the caller jumps to, it holds the frame it finds to the convention (its slots, the arena's top, the record's return
+  address and the caller's six words, the context's words, the depth's count one less), leaves the same things in the buffer from the places the convention gives them, changes every register but
+  those a callee keeps, its own slots and frame and 128 bytes below it, and returns by the record. So an argument in another place, a register the caller counts on or a frame 8 bytes off shows in the end's
+  bytes. The cases: integers, floats (rounded or not), scalars whose address the callee takes, wide numbers of every size, aggregates by value and given back through a hidden
+  address, further arguments of a variadic callee and a caller's own passed on, a large frame, a function numbered low and high, through a pointer (one of two, of ten, none), and beside held values and in loops.
+  A point may leave no room (`:short`: the arena, the stack, the depth, a callee without an entry): an image must then ask for the step, and an executable end with a memory fault. *The callee's*: a function that
+  returns a value of each class, entered from a native caller, from Go, and in an executable; what a caller finds in the result's registers, and the caller's frame put back.
+- **x87's values** (the type `q80`): each kind of a wide number over the format's edges, its NaNs quiet and signaling, its denormals and the encodings the x87 does not support.
+
 The evaluator's answers come from one unit of all the cases, run by `tools/flatrun`; each point at which the operation traps runs alone, and its fault's line is kept.
 
 ### 48.2 What a point must show
@@ -30451,7 +30462,8 @@ The evaluator's answers come from one unit of all the cases, run by `tools/flatr
 4. **A trap** where the evaluator faults and only there, of the same kind (a division's, a memory access's), with nothing changed before it.
 5. **The evaluator's step**, the exit an image's template takes when it leaves an operation to the evaluator, is judged too: nothing is changed at the exit, the operands are in the slots
    the step reads, and there is a reason to ask: the evaluator faults there, the result is a NaN (CR12-P65), a copy's ranges lie partly over each other or are past the longest
-   made inline, or a named limit of the instruction set (arm64's division of 128 bits by a large divisor). The step's value and bytes are then put in and the run goes on to its end.
+   made inline, or a named limit of the instruction set (arm64's division of 128 bits by a large divisor; its x87 routines at an operand or a result that is no
+   finite normal number, `x87-by-hand?`), or a call has no room. The step's value and bytes are then put in and the run goes on to its end.
 6. **A return to native code** puts the caller's frame back. A yield is taken only when the countdown is out.
 
 ### 48.3 What is not judged, held to a list
@@ -30556,6 +30568,11 @@ It is evidence at the points tried, and as good as the meaning table: a fault th
 | CRS23-A9-B7 | `run` holds one thread's reservation | A8-B5's exclusive pairs not run | an atomic's loop is the program A8-B5 asks for, and one thread's store always succeeds |
 | CRS23-A9-B8 | two or three modes a case, in turn | every mode of every case | a third of the time; `--all` has the rest |
 | CRS23-A9-B9 | `:full` has a sample, made from a whole run and kept as data; the whole is `:weekly` | the whole in `:full`; every Nth case | the whole's 47 minutes and more of processor time a set do not belong in `:full`; every Nth case would miss templates, a cover misses none |
+| CRS23-A9-B10 | a caller is judged with a stand-in for its callee, which works from the frame alone | the callee's emitted code run after it | a fault that a caller and a callee share (both a slot off) would not show; and a real callee changes few of the registers it may |
+| CRS23-A9-B11 | what a callee must keep is a short list of each set's (`:callee`), all else is changed | a list of what it may change | a register nobody thought of is then changed, not kept |
+| CRS23-A9-B12 | a callee is judged by what its caller finds, the evaluator calling the same function | its `return` as a step | the step is Go's alone; the native return is the template |
+| CRS23-A9-B13 | arm64's executable makes a signaling NaN quiet when it is a float argument in memory; not a fault, counted (`nan call`) | cured as amd64's, which keeps the bits | B6 and CR12-P65: an executable's NaN bits are the processor's |
+| CRS23-A9-B14 | the runtime's x87 routines of arm64 are judged at the sites that call them, their registers their own (`:scratch`) | as routines by themselves | they are written into each function that uses them (`epilogue!`) |
 
 ### 48.7 The sample and the whole
 
