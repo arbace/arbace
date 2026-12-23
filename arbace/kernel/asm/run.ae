@@ -374,48 +374,70 @@
 (defn- signal-code
   "The functions of a program that installs a signal's handler (§44.10), commands of ci: mach$signal (number T), the handler crt calls for every one of the
   program's, which keeps the signal and its siginfo for the system call's end (a fault's, where the lowered code keeps no context, traps by name);
-  mach$deliver (D), which runs the first kept on Linux's frame and reads the context back after it; and what mach$ecall adds: rt_sigaction with the
-  handler crt is told mach$signal, rt_sigreturn refused, the signals kept delivered after the result. SIG is the static of the table: at 0 whether a
-  system call runs, 8 and 16 the ring's first and end, 24 and 56 rt_sigaction's structs as crt takes them, at 96 the program's handler, flags,
-  restorer and mask of each signal, at 2144 the flags of the old action rt_sigaction gives back, at 2176 sixteen signals kept, each the number and
-  the siginfo."
+  mach$deliver (D), which runs the one kept at its argument on Linux's frame and reads the context back after it; and what mach$ecall adds: rt_sigaction with the
+  handler crt is told mach$signal, rt_sigreturn refused, the signals kept during the call delivered after its result, in the order crt kept them,
+  and taken off again (a stack: a handler's own calls deliver theirs alone). SIG is the static of the table: at 0 whether a
+  system call runs, 16 the stack's end, 24 and 56 rt_sigaction's structs as crt takes them, at 96 the program's handler, flags,
+  restorer and mask of each signal, at 2144 the flags of the old action rt_sigaction gives back, at 2152 the number of the calls made to crt (a
+  signal kept with it: those kept by one call are one batch, whose frames Linux sets up together), at 2176 sixteen signals kept (and one spare),
+  each 160 bytes: the number, the siginfo at 8, the call's number at 136, the context's mask at 144 and at 152 whether it is set (§44.10, S1)."
   [crop p sig sys t-fn d-fn]
   (let [{:keys [number args result stack]} (machines crop) {:keys [act]} (signal-machines crop)
         offset (:offset p) cell (fn [x] (list 'adds '(g 0) (list 'i (get offset x)) 1))
         at (get (:fn p) :at) size (long (offset :end))
         s (fn [off] (list 'adds (list 'g sig) (list 'i off) 1))
-        insys #(st (s 0) (list 'i %)) head (s 8) tail (s 16)
+        ;; a call to crt: its number counted, the signals it keeps one batch
+        insys (fn [v] (if (= v 1) (list 'do [(st (s 0) '(i 1)) (st (s 2152) (u64 "add" (ld (s 2152)) '(i 1)))]) (st (s 0) (list 'i v))))
+        tail (s 16) ent (fn [x] (list 'adds (s 2176) x 160))
         sys* (fn [& as] (eff (apply call sys as)))
         {:keys [make pc mask enter back fixed] :as fr} (frame crop cell offset)
         tab (fn [sig-expr] (list 'adds (s 96) sig-expr 32))
         arg #(ld (cell (nth args %)))
-        tramp (list 'fa t-fn)]
+        tramp (list 'fa t-fn)
+        ;; what a handler's frame blocks besides the mask before it: sa_mask and the signal itself but with SA_NODEFER; the controls'
+        ;; :signal-nodefer-gone never blocks the signal, :signal-nodefer-ignored always does
+        adds (fn [sx fx mx] (u64 "or" mx (list 'if (if (= flat/*mutant* :signal-nodefer-ignored) '(cmp "ne" "u64" (i 0) (i 0))
+                                                     (list 'cmp "ne" "u64" (u64 "and" fx (list 'i (:nodefer sig-flags))) '(i 0)))
+                                               '(i 0)
+                                               (if (= flat/*mutant* :signal-nodefer-gone) '(i 0) (u64 "shl" '(i 1) (u64 "sub" sx '(i 1)))))))]
     {:functions
      [(list 'code t-fn 4 0 0 0 0 ['(pi 0) '(pi 1) '(pi 2)]
             (list 'do (vec (remove nil? [(when-do (list 'cmp "eq" "u64" (ld (s 0)) '(i 0)) (trap-why "a signal at a synchronous fault, whose context the lowered code does not keep"))
-                       (when-do (list 'cmp "ge" "u64" (u64 "sub" (ld tail) (ld head)) '(i 16)) (trap-why "more than sixteen signals kept for a system call's end"))
-                       (eff (list 'is 3 (list 'adds (s 2176) (u64 "and" (ld tail) '(i 15)) 136)))
-                       (st '(il 3) '(il 0)) (cp (plus '(il 3) 8) '(il 1) 128)
+                       (when-do (list 'cmp "ge" "u64" (ld tail) '(i 16)) (trap-why "more than sixteen signals kept for a system call's end"))
+                       (eff (list 'is 3 (ent (ld tail))))
+                       (st '(il 3) '(il 0)) (cp (plus '(il 3) 8) '(il 1) 128) (st (plus '(il 3) 136) (ld (s 2152))) (st (plus '(il 3) 152) '(i 0))
                        (st tail (u64 "add" (ld tail) '(i 1)))
                        ;; the controls' :signal-early: delivered before the call's result
-                       (when (= flat/*mutant* :signal-early) (list 'x (list 'ecall (list 'fnref d-fn) [])))
+                       (when (= flat/*mutant* :signal-early) (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) [(list 'ai (u64 "sub" (ld tail) '(i 1)))]))
+                                                                        (st tail (u64 "sub" (ld tail) '(i 1)))]))
                        '(ret)]))))
-      (list 'code d-fn 12 0 (+ size 16) 0 0 []
+      (list 'code d-fn 16 0 (+ size 16) 0 0 ['(pi 0)]
             (list 'do (vec (concat
-                            [(eff (list 'is 0 (list 'adds (s 2176) (u64 "and" (ld head) '(i 15)) 136))) (st head (u64 "add" (ld head) '(i 1)))
+                            [(eff '(is 11 (il 0))) (eff (list 'is 0 (ent '(il 11))))
                              (eff '(is 1 (ld "u64" (il 0)))) (eff (list 'is 2 (ld (tab '(il 1))))) (eff (list 'is 3 (ld (plus (tab '(il 1)) 8))))
                              (eff (list 'is 4 (ld (plus (tab '(il 1)) 16)))) (eff (list 'is 5 (ld (plus (tab '(il 1)) 24))))
                              (cp '(fp 0) '(g 0) size)
-                             ;; the mask while the handler runs: its own and the signal's but with SA_NODEFER; its old one the context's
+                             ;; the masks as Linux sets up one batch's frames (S1): crt kept them in the order they run, the last one's frame the first
+                             ;; set up, on the mask before them (B); each frame's context holds B and what the frames set up before it block (the batch's
+                             ;; later ones), and the first to run runs with all of it blocked. The batch's first computes them all; a later one runs with
+                             ;; the mask its predecessor's context gave back, as on Linux
                              (insys 1)
                              (sys* '(i 14) '(i 0) '(i 0) (list 'fp size) '(i 8) '(i 0) '(i 0))
-                             (st (list 'fp (+ size 8)) (u64 "or" (u64 "or" (ld (list 'fp size)) '(il 5))
-                                                           ;; the controls': :signal-nodefer-gone never blocks the signal, :signal-nodefer-ignored always does
-                                                           (list 'if (if (= flat/*mutant* :signal-nodefer-ignored) '(cmp "ne" "u64" (i 0) (i 0))
-                                                                       (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:nodefer sig-flags))) '(i 0)))
-                                                                 '(i 0)
-                                                                 (if (= flat/*mutant* :signal-nodefer-gone) '(i 0) (u64 "shl" '(i 1) (u64 "sub" '(il 1) '(i 1)))))))
-                             (sys* '(i 14) '(i 2) (list 'fp (+ size 8)) '(i 0) '(i 8) '(i 0) '(i 0))
+                             (when-do (list 'cmp "eq" "u64" (ld (plus '(il 0) 152)) '(i 0))
+                                      (eff '(is 14 (il 11)))
+                                      (list 'loop (list 'bin "and" "u64" (list 'cmp "lt" "u64" '(il 14) (ld tail))
+                                                        (list 'cmp "eq" "u64" (ld (plus (ent '(il 14)) 136)) (ld (plus '(il 0) 136))))
+                                            nil (list 'do [(eff (list 'is 14 (u64 "add" '(il 14) '(i 1))))]) 0)
+                                      (eff (list 'is 13 (ld (list 'fp size)))) (eff '(is 12 (il 14)))
+                                      ;; the control :signal-frames-alone: each frame set up on the mask before the batch, as if it were the only one
+                                      (list 'loop (list 'cmp "gt" "u64" '(il 12) '(il 11)) nil
+                                            (list 'do [(eff (list 'is 12 (u64 "sub" '(il 12) '(i 1)))) (eff (list 'is 15 (ent '(il 12))))
+                                                       (st (plus '(il 15) 144) (if (= flat/*mutant* :signal-frames-alone) (ld (list 'fp size)) '(il 13)))
+                                                       (st (plus '(il 15) 152) '(i 1))
+                                                       (eff (list 'is 13 (adds (ld '(il 15)) (ld (plus (tab (ld '(il 15))) 8))
+                                                                               (u64 "or" '(il 13) (ld (plus (tab (ld '(il 15))) 24))))))]) 0)
+                                      (st (list 'fp (+ size 8)) (if (= flat/*mutant* :signal-frames-alone) (adds '(il 1) '(il 3) (u64 "or" (ld (list 'fp size)) '(il 5))) '(il 13)))
+                                      (sys* '(i 14) '(i 2) (list 'fp (+ size 8)) '(i 0) '(i 8) '(i 0) '(i 0)))
                              ;; SA_RESETHAND: the action is SIG_DFL again, crt's as well
                              (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:resethand sig-flags))) '(i 0))
                                       (st (s 24) '(i 0)) (st (s 32) (u64 "and" '(il 3) (list 'i (bit-not (long (:resethand sig-flags))))))
@@ -432,7 +454,7 @@
                             ;; the siginfo: riscv64's always, the others' under SA_SIGINFO alone (arm64's setup_rt_frame, x86's line 193), else 0
                             [(if (= crop :asm-riscv64) (cp (plus '(il 9) 0) (plus '(il 0) 8) 128)
                                (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:siginfo sig-flags))) '(i 0)) (cp (plus '(il 9) 0) (plus '(il 0) 8) 128)))
-                             (cp (plus '(il 8) mask) (list 'fp size) 8)
+                             (cp (plus '(il 8) mask) (plus '(il 0) 144) 8)
                              (cp (plus '(il 8) pc) (cell :pc) 8)]
                             enter
                             [(st (cell :ra) '(il 4))
@@ -454,9 +476,11 @@
                              (sys* '(i 14) '(i 2) (if (= flat/*mutant* :signal-mask-unread) (list 'fp size) (plus '(il 8) mask)) '(i 0) '(i 8) '(i 0) '(i 0))
                              (insys 0)
                              '(ret)]))))]
-     ;; mach$ecall's: rt_sigaction (13) and rt_sigreturn (15) by x86-64's numbers in its slot 1, the program's arguments; slots 2 to 7 its own
+     ;; mach$ecall's: rt_sigaction (13) and rt_sigreturn (15) by x86-64's numbers in its slot 1, the program's arguments; slots 2 to 7 its own,
+     ;; 8 the stack's end before the call, 9 the drain's place
      :sigaction
-     [(when-do '(cmp "eq" "i64" (il 1) (i 15)) (trap-why "rt_sigreturn, which here only a handler's return to its restorer makes"))
+     [(eff (list 'is 8 (ld tail)))
+      (when-do '(cmp "eq" "i64" (il 1) (i 15)) (trap-why "rt_sigreturn, which here only a handler's return to its restorer makes"))
       (when-do '(cmp "eq" "i64" (il 1) (i 13))
                (eff (list 'is 2 (arg 0))) (eff (list 'is 3 (arg 1))) (eff (list 'is 4 (arg 2))) (eff '(is 7 (i 0)))
                (st (s 2144) '(i 0))
@@ -483,7 +507,11 @@
                                  ;; the controls' :signal-oldact: the mask at the other struct's offset (riscv64's 16, the others' 24)
                                  (st (plus '(il 4) (if (= flat/*mutant* :signal-oldact) ({16 24 24 16} (:mask act)) (:mask act))) (ld (s 80)))])))
                (st (cell result) '(il 5)))]
-     :drain [(list 'loop (list 'cmp "lt" "u64" (ld head) (ld tail)) nil (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) []))]) 0)]
+     ;; the signals this call kept (from its slot 8, the stack's end before it), each delivered, then taken off
+     :drain [(eff '(is 9 (il 8)))
+             (list 'loop (list 'cmp "lt" "u64" '(il 9) (ld tail)) nil
+                   (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) ['(ai (il 9))])) (eff (list 'is 9 (u64 "add" '(il 9) '(i 1))))]) 0)
+             (st tail '(il 8))]
      :insys insys}))
 
 (defn commands
@@ -514,11 +542,11 @@
            (vec (sort-by (fn [[h n]] (case h (static data) [0 n] fn [1 n] [2 0])) (concat
                  (:commands p)
                  (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
-                 (when signals [(list 'static sig 4352 16 0) (list 'fn t-fn "mach$signal") (list 'fn d-fn "mach$deliver")])
+                 (when signals [(list 'static sig 4896 16 0) (list 'fn t-fn "mach$signal") (list 'fn d-fn "mach$deliver")])
                  (:functions sc)
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
-                  (list 'code (get (:fn p) "ecall") (if signals 8 2) 0 0 0 0 []
+                  (list 'code (get (:fn p) "ecall") (if signals 10 2) 0 0 0 0 []
                         (list 'do (vec (concat
                                         [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1)))]
                                         (for [[a b] (sort calls)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i a)) (list 'do [(eff (list 'is 1 (list 'i b)))])))
