@@ -2765,8 +2765,14 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   bit-fields share a unit of their type's size only while the types' sizes agree and the next one fits; a new unit at the type's
   alignment (1 when packed, capped by `#pragma pack`); an unnamed bit-field's type aligns the record; a zero-width bit-field ends
   the run it follows and aligns the record and the next member to its type, and is ignored after a non-bit-field. `gcc_struct`,
-  the default here, undoes it (of the two, the first written wins); `-mms-bitfields` itself is not read. Measured:
+  the default here, undoes it (of the two, the first written wins); `-mms-bitfields` itself is refused by name (below). Measured:
   `test/c/run/ms-struct.c`.
+- **gcc's layout options are refused by name** (K1, crops-silent-2-1223): `-mms-bitfields`, `-fpack-struct` (and `=N`),
+  `-fshort-enums`, `-fshort-wchar`, `-funsigned-bitfields`, `-fno-signed-bitfields`, `-mlong-double-64`, `-mlong-double-128`,
+  `-m96bit-long-double`, `-m32`, `-mx32`, `-m16` and `-mabi=ms` change a type's size, its layout or the calling convention, which
+  the forms do not carry: the read refuses a file given one (`read-refused option`, class `abi`; arbace.repr.c.host's
+  `unmodelled-option`) where it dropped the option and ci ran the program in x86-64's psABI layout. Their defaults are taken. C++'s
+  own route refuses them the same way (arbace.cpp.codegen's `gen-file`; the auto route gives such a program to clang).
 - Padding bytes' values: zero in static storage; otherwise unspecified (6.2.6.1), and a struct
   assignment copies them (as gcc's `-O0` code does with `rep movs` or moves of the whole object).
 
@@ -2964,6 +2970,11 @@ a violated `[[unsequenced]]` or `restrict` promise, data races, `longjmp` to a r
 an object through a `const`-qualified lvalue that is not in read-only memory. Their results are a class
 `ub`; the checked mode (the REPL's default, CS9 (a)) reports the ones its block table sees: a load or
 store outside a live block, a `free` of what was not allocated, a null dereference.
+
+**A named limit: a 32-bit parameter called through a pointer of another type** (6.5.2.2p9, undefined): a function that takes an
+`int` called through a pointer to a function that takes a `long` keeps the caller's 64 bits in its parameter: given
+`0x1ffffffff`, gcc's code reads the low 32 bits (-1) and ci's 8589934591. ci narrows a prototyped parameter of 8 or 16 bits at
+the function's entry, as gcc's callee code does (crops-silent-1223, test/c/run/param-narrow.c), and a 32-bit one is not narrowed.
 
 ### 13.3 Unspecified behaviour
 
