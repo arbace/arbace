@@ -2416,3 +2416,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Open, on main before as well:** a `__del__` that runs inside `with lock:` and takes the same lock hangs.
 - **Judged:** four programs of rows equal to CPython 3.14.10; 310 random programs of a non-author's reading, no difference; 21 modules of Lib/test, nothing lost that the record passes. Opening 10,000 files costs between 5% less and 5% more.
 - **Owed to the final proofs:** Lib/test whole, test_ssl, arm64, and Python's row of the matrix (one pass more: test_sum_accuracy runs now).
+
+## 2026-12-23 19:43 UTC: The enumeration of the native templates knows a float comparison's two instructions (templates-fcmp-1223)
+
+- **Red on main since op-fcv-1223, found by the Mac's native-calls-1223:** `native-sample --only templates` and the decode of both processors failed. The enumerator could not follow a comparison whose instruction is chosen by whether an executable is compiled. op-fcv's own checks had not included the enumeration.
+- **The cure:** the enumerator gives both instructions for an executable, the quiet one alone for a loaded image. The forms only an executable has gain COMISD's three and FCMPE's six; the loader goes on refusing them.
+- **Checked:** by a non-author on the arm64 host as well; both processors' templates, 20 judged on amd64 and 21 on arm64, 0 failed.
+- **Lesson:** a change to an emitter runs `native-sample --only templates` on both processors before it lands; it takes under two minutes.
+- **After crs23-fpcr-1223 and mach-altframe-1223:** their rows on the arm64 processor at b5e6d55fdf: 50 judged, 0 failed, 33 programs' runs compared. mach-altframe's rows had not met an arm64 processor before.
