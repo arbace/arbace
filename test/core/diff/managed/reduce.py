@@ -64,6 +64,19 @@ def size(x):
     return 1 + sum(size(y) for y in x) if isinstance(x, (list, tuple)) else 1
 
 
+def numbered(prog, old, new):
+    """the program under another number: an extra's own text prints the one it was made with"""
+    def go(x, inraw):
+        if isinstance(x, str):
+            return re.sub(rf"(?<![\w.]){old}(?![\w.])", str(new), x) if inraw else x
+        if isinstance(x, tuple) and x and x[0] == "raw":
+            return ("raw", [go(y, True) for y in x[1]])
+        if isinstance(x, (tuple, list)):
+            return type(x)(go(y, False) for y in x)
+        return x
+    return {**prog, "tops": go(prog["tops"], False), "main": go(prog["main"], False), "seed": new}
+
+
 def scoped(prog, trees):
     """whether every name of the program's own trees is in scope (trees: the names they declare)"""
     ok = True
@@ -170,8 +183,10 @@ def edits(prog):
             if is_block(x) and x:
                 n = len(x)
                 if n > 3:
-                    out += [(p, x[n // 2:]), (p, x[:n // 2])]
+                    out += [(p, y) for y, gone in ((x[n // 2:], x[:n // 2]), (x[:n // 2], x[n // 2:])) if ("tick",) not in gone]
                 for i in range(n):
+                    if x[i][0] == "tick":  # what bounds a recursion stays
+                        continue
                     out.append((p, x[:i] + x[i + 1:]))
                     for y in x[i][1:]:
                         if is_block(y) and y and x[i][0] not in ("letfn", "fn", "fns"):
@@ -183,8 +198,7 @@ def edits(prog):
                 for _, y in paths(x):
                     if y is not x and is_expr(y) and y[1] == x[1] and size(y) < size(x):
                         out.append((p, y))
-    old = {id(v): 0 for _, v in out}
-    return sorted(out, key=lambda e: size(e[1]) - size(at(prog[e[0][0]], e[0][1:]))) if old else []
+    return sorted(out, key=lambda e: size(e[1]) - size(at(prog[e[0][0]], e[0][1:])))
 
 
 def main(argv):
@@ -207,11 +221,12 @@ def main(argv):
 
     def judge(ps):
         with open(src, "w") as f:
-            f.write(pr.file([pr.Printer({**p, "seed": i}).text() for i, p in enumerate(ps)], list(range(len(ps)))))
+            f.write(pr.file([pr.Printer(numbered(p, seed, i)).text() for i, p in enumerate(ps)], list(range(len(ps)))))
         with open(listing, "w") as f:
             f.write(src + "\n")
         roads = "own," + o["--road"] + (",compiled" if lang == "js" and o["--road"] == "eval" else "")
-        r = subprocess.run([os.path.join(root, "bin/lib/core/managed-diff"), "--lang", lang, "--files", listing, "--roads", roads], capture_output=True, text=True)
+        r = subprocess.run([os.path.join(root, "bin/lib/core/managed-diff"), "--lang", lang, "--files", listing, "--roads", roads],
+                           env={"MANAGED_DIFF_SECONDS": "20", **os.environ}, capture_output=True, text=True)
         bad = set()
         with open(rows) as f:
             for line in f:
