@@ -1,0 +1,168 @@
+(ns arbace.kernel.asm.x87
+  "What the lowering (arbace.kernel.asm.flat) needs for x87 (CRS23 A7; doc/core/SPEC.md §46.4): an instruction's statements when the number of the
+  register on top is known, and the operations on 80 bits that round in the control word's mode or whose exceptions are asked for, as steps of a function of
+  the program's own. What adds, multiplies, divides and rounds is the flat dialect's long double (its \"q80\"), in its mode and with its flags."
+  (:require [arbace.kernel.asm.meaning :as m]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; statements with what is known put in
+
+(defn- tree [x] (tree-seq coll? seq x))
+(def ^:private effects '#{ld atomic-load rmw cas reserve-load reserve-store})
+(defn- pure? [e] (not-any? #(and (seq? %) (effects (first %))) (tree e)))
+(defn- masked "X and C by the type T, a mask of a mask as one, 0 where nothing is left of a value that may be left out." [t x c]
+  (let [[h t' y d] (when (seq? x) x) inner? (and (= h 'and) (= t t') (integer? d)) x (if inner? y x) c (if inner? (m/fold 'and t [c d]) c)]
+    (if (and (= 0 c) (pure? x)) 0 (list 'and t x c))))
+
+(defn- value "The expression E with the numbers of CONSTS, {N NUMBER}, for its names (tmp N); what numbers alone decide is decided." [consts e]
+  (cond
+    (not (seq? e)) e
+    (= 'tmp (first e)) (get consts (second e) e)
+    :else
+    (let [[h t & more] e as (map #(value consts %) more)]
+      (case h
+        if (let [c (value consts t)] (if (integer? c) (nth as (if (zero? (long c)) 1 0)) (list* 'if c as)))
+        ;; the array's cells by a number that is not known: each asked for in turn
+        nth (let [[i] as] (if (integer? i) (nth t i) (let [ks (range (dec (count t)))] (reduce (fn [e k] (list 'if (list 'eq 'u64 i k) (nth t k) e)) (peek t) (reverse ks)))))
+        (round prec) (let [n (value consts t)] (if (= n (if (= h 'round) 0 64)) (first as) (list* h n as)))
+        (if (and (m/types t) (every? #{'E} (rest (m/expressions h))))
+          (let [[a b] as]
+            (or (when (every? integer? as) (m/fold h t as))
+                (when (= h 'and) (cond (integer? b) (masked t a b) (integer? a) (masked t b a)))
+                (list* h t as)))
+          (list* h (value consts t) as))))))
+
+(defn simplified
+  "The statements SS with each name that is a number, once and for all, that number; what that decides decided; and a register whose number is known a
+  cell. One whose number is not is each of the eight, asked for in turn."
+  [ss]
+  (let [lets (frequencies (for [x (tree ss) :when (and (seq? x) (= 'let (first x)))] (second (second x))))
+        fresh (atom (inc (long (reduce max -1 (for [x (tree ss) :when (and (seq? x) (= 'tmp (first x)))] (second x))))))]
+    (letfn [(all [[out consts] ss] (reduce one [out consts] ss))
+            (one [[out consts] [h a b c :as s]]
+              (let [v #(value consts %)]
+                (case h
+                  let (let [e (v b) n (second a)] (if (and (integer? e) (= 1 (lets n))) [out (assoc consts n e)] [(conj out (list 'let a e)) consts]))
+                  set [(conj out (list 'set a (v b))) consts]
+                  set-at (let [i (v b) e (v c)]
+                           (if (integer? i)
+                             [(conj out (list 'set (nth a i) e)) consts]
+                             (let [t (list 'tmp (dec (long (swap! fresh inc))))]
+                               [(into (conj out (list 'let t e)) (map-indexed (fn [k cell] (list 'when (list 'eq 'u64 i k) (list 'set cell t))) a)) consts])))
+                  trap (let [c' (v a)] [(if (= 0 c') out (conj out (list 'trap c' b))) consts])
+                  when (let [c' (v a)]
+                         (cond (not (integer? c')) [(conj out (list* 'when c' (first (all [[] consts] (nnext s))))) consts]
+                               (zero? (long c')) [out consts]
+                               :else (all [out consts] (nnext s))))
+                  while [(conj out (list* 'while (v a) (first (all [[] consts] (nnext s))))) consts]
+                  [(conj out (apply list h (map v (rest s)))) consts])))]
+      (first (all [[] {}] ss)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the operations: of A and B, 80 bits in 128 each, K the mode (0 to nearest, 1 towards zero, 2 down, 3 up), 8 added for the exceptions in place of the
+;; result, and P the bits of the significand asked for. (native NAME N): the evaluator's function
+
+(def ^:dynamic *mutant* "The lowering's deliberate fault, `flat/*mutant*`." nil)
+(def natives ["__fesetround" "feclearexcept" "fetestexcept"])
+(def ^:private top 0x7FFF)
+(def ^:private one-bit "The integer bit." (bit-shift-left 1 63))
+(defn- power "2 to the N as 80 bits." [n] (list 'join (+ 0x3FFF (long n)) one-bit))
+(defn- any [& cs] (reduce #(list 'or 'u64 %1 %2) cs))
+(defn- both [& cs] (reduce #(list 'and 'u64 %1 %2) cs))
+(defn- no [c] (list 'eq 'u64 c 0))
+(defn- field [x] (list 'and 'u64 (list 'hi x) top))
+(defn- sign-of [x] (list 'and 'u64 (list 'hi x) 0x8000))
+(defn- special? "An infinity or a NaN." [x] (list 'eq 'u64 (field x) top))
+(defn- infinity? [x] (both (special? x) (list 'eq 'u64 (list 'lo x) one-bit)))
+(defn- unsupported? "An exponent other than 0 without the integer bit." [x] (both (list 'ne 'u64 (field x) 0) (list 'ge 'i64 (list 'lo x) 0)))
+(defn- nan? [x] (any (unsupported? x) (both (special? x) (list 'ne 'u64 (list 'lo x) one-bit))))
+(defn signals? "Whether X is a NaN that raises an exception wherever it is read, or no number at all." [x]
+  (any (unsupported? x) (both (special? x) (list 'ne 'u64 (list 'lo x) one-bit) (no (list 'and 'u64 (list 'lo x) (bit-shift-left 1 62))))))
+(defn- naught? [x] (both (no (field x)) (no (list 'lo x))))
+
+(def ^:private mode
+  "The flat dialect's number of the mode K, its control word's: 0 to nearest, 1 down, 2 up, 3 towards zero; there at bit 10."
+  '(shl u64 (and u64 (shr u64 0x2130 (mul u64 (and u64 k 3) 4)) 3) 10))
+(defn- in-mode "STEPS with the mode K, and FL the exceptions they raised: x86's bits as the table's." [& steps]
+  (concat [['do (list 'native "__fesetround" (if (= *mutant* :x87-to-nearest) 0 mode))] ['do '(native "feclearexcept" 63)]]
+          steps
+          [['x '(native "fetestexcept" 63)] ['do '(native "__fesetround" 0)]
+           ['fl '(or u64 (or u64 (shl u64 (and u64 x 1) 4) (shl u64 (and u64 x 4) 1))
+                     (or u64 (shr u64 (and u64 x 8) 1) (or u64 (shr u64 (and u64 x 16) 3) (shr u64 (and u64 x 32) 5))))]]))
+(defn- given [c r fl] [['fl (list 'if c fl 'fl)] ['r (list 'if c r 'r)]])
+(defn- normal "The significand M of X with its first bit on top, and the exponent E that goes with it, 1 for a denormal's." [x m e]
+  [[e (list 'if (no (field x)) 1 (field x))] ['sh (list 'if (no (list 'lo x)) 0 (list 'clz 'u64 (list 'lo x)))]
+   [m (list 'shl 'u64 (list 'lo x) 'sh)] [e (list 'sub 'i64 e 'sh)]])
+
+(def ^:private root
+  "A's: the significand times 2^63 or 2^64, whichever leaves an exponent that is even, has a root of 64 bits, found a bit at a time; what is left of it says how
+  to round. A half is never left."
+  (concat
+   (normal 'a 'm 'e)
+   [['x '(sub i64 e 16446)] ['t '(if (and u64 x 1) 63 64)] ['n '(shl u128 (wide u64 m) t)] ['q 0] ['i 63]
+    '(while (ge i64 i 0) (let u (or u64 q (shl u64 1 i))) (when (le u128 (mul u128 (wide u64 u) (wide u64 u)) n) (let q u)) (let i (sub i64 i 1)))
+    ['n '(sub u128 n (mul u128 (wide u64 q) (wide u64 q)))]
+    ['up '(if (eq u64 (and u64 k 3) 0) (gt u128 n (wide u64 q)) (if (eq u64 (and u64 k 3) 3) (ne u128 n (wide u64 0)) 0))]
+    ['q '(add u64 q up)] ['e '(add i64 (div i64 (sub i64 x t) 2) 16446)] ['e '(add i64 e (eq u64 q 0))] ['q (list 'if '(eq u64 q 0) one-bit 'q)]
+    ['r '(join e q)] ['fl '(ne u128 n (wide u64 0))]]
+   (given (any (special? 'a) (unsupported? 'a) (naught? 'a) (sign-of 'a)) 'a
+          (list 'if (any (signals? 'a) (both (list 'ne 'u64 (sign-of 'a) 0) (no (nan? 'a)) (no (naught? 'a)))) 16 0))))
+
+(defn- division
+  "What is left of A by B, and the low 64 bits of the quotient, both exact: A's exponent, as a normal number has it, is above B's by fewer than 64, or it is no
+  division: the table takes 32 to 63 bits off at once, so what this gives of others it does not look at."
+  [quotient?]
+  (let [numbers (no (any (special? 'a) (unsupported? 'a) (nan? 'b) (naught? 'b)))]
+    (concat
+     [['ea (list 'if (no (field 'a)) 1 (field 'a))] ['eb (list 'if (no (field 'b)) 1 (field 'b))]
+      ['d '(sub i64 ea eb)] ['numbers numbers] ['mb '(if (eq u64 (lo b) 0) 1 (lo b))]
+      ;; A as it is, but written as a number is: a denormal's significand may have its first bit
+      ['below (any '(lt i64 d 0) (special? 'b))] ['eb '(if below ea eb)]
+      ['n '(shl u128 (wide u64 (lo a)) (if below 0 (and u64 d 63)))]
+      ['q '(if below 0 (lo (div u128 n (wide u64 mb))))]
+      ['m '(if below (lo a) (lo (rem u128 n (wide u64 mb))))]
+      ;; its first bit on top, or as near as the exponent allows
+      ['sh '(if (eq u64 m 0) 0 (clz u64 m))] ['sh '(if (ge i64 sh eb) (sub i64 eb 1) sh)] ['m '(shl u64 m sh)]
+      ['r (list 'join (list 'or 'u64 (sign-of 'a) '(if (lt i64 m 0) (sub i64 eb sh) 0)) 'm)]
+      ['r '(if numbers r a)]
+      ['fl (list 'if (any (signals? 'a) (signals? 'b) (both (no (any (nan? 'a) (nan? 'b))) (any (special? 'a) (naught? 'b)))) 16 0)]]
+     (when quotient? [['r '(wide u64 (if numbers q 0))]]))))
+
+(def ^:private scaling
+  "A times 2 to the whole part of B, rounded once: the exponents added, and where the sum is none of a normal number's the last 200 of it by a multiplication."
+  (concat
+   (normal 'a 'm 'e)
+   [['s (sign-of 'a)] ['eb (field 'b)]
+    ['n '(if (lt i64 eb 0x3FFF) 0 (if (gt i64 eb 0x400F) 131072 (shr u64 (lo b) (sub i64 0x403E eb))))]
+    ['e (list 'add 'i64 'e (list 'if (sign-of 'b) '(neg i64 n) 'n))]
+    ['low '(lt i64 e 1)] ['high (list 'ge 'i64 'e top)]
+    ['v '(if low (join (or u64 s (add i64 (if (lt i64 e -100) -100 e) 200)) m) (if high (join (or u64 s 0x7FFE) m) (join (or u64 s e) m)))]
+    ['w (list 'if 'low (power -200) (list 'if 'high (power 200) (power 0)))]]
+   (in-mode ['r '(fmul f80 v w)])
+   (given (any (special? 'a) (naught? 'a)) 'a 0)
+   (given (infinity? 'b) (list 'if (sign-of 'b) (list 'join 's 0) (list 'join (list 'or 'u64 's top) one-bit)) 0)
+   (given (both (infinity? 'b) (list 'if (sign-of 'b) (special? 'a) (naught? 'a))) 'a 16)
+   (given (any (nan? 'a) (nan? 'b)) 'a (list 'if (any (signals? 'a) (signals? 'b)) 16 0))))
+
+(defn steps
+  "The operation W's steps, [NAME EXPRESSION] or a statement each, to the result R and its exceptions FL: 16 invalid, 8 by zero, 4 overflow, 2 underflow, 1
+  inexact."
+  [w]
+  (concat
+   (when ('#{fadd fsub fmul fdiv fsqrt} w)
+     [(list 'trap '(ne u64 p 64) "x87's precision control of fewer than 64 bits has no lowering yet")])
+   (case w
+     (fadd fsub fmul fdiv) (in-mode ['r (list w 'f80 'a 'b)])
+     (f32 f64) (in-mode ['r (list 'wide 'u64 (list 'fcv w 'f80 'a))])
+     ;; added to 2^63 of its own sign and taken away again; a zero keeps the sign
+     rint (concat (in-mode ['s (sign-of 'a)] ['v (list 'join (list 'or 'u64 's 0x403E) one-bit)] ['r '(fsub f80 (fadd f80 a v) v)])
+                  [['r (list 'join (list 'or 'u64 (field 'r) 's) '(lo r))] ['fl '(ne u128 r a)]]
+                  (given (list 'ge 'u64 (field 'a) 0x403E) 'a 0)
+                  (given (signals? 'a) 'a 16))
+     fsqrt root
+     frem (division false)
+     fquo (division true)
+     scalb scaling)
+   [['r '(if (ne u64 (and u64 k 8) 0) (wide u64 fl) r)]]))
