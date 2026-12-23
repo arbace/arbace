@@ -75,11 +75,65 @@
           :when (in (:in x))]
       to)))
 
+(def ^:private arm64-loads
+  "The indexed loads of a switch's table on arm64, by record: [BYTES SIGNED?]."
+  (into {} (for [[k v] {"LDRBB" [1 false] "LDRSBW" [1 true] "LDRSBX" [1 true] "LDRHH" [2 false] "LDRSHW" [2 true] "LDRSHX" [2 true]
+                        "LDRW" [4 false] "LDRSW" [4 true]}
+                 m ["roW" "roX"]]
+             [(str k m) v])))
+
+(defn- arm64-differences
+  "The cases of O's switches on arm64, as places of its CODE (CRS23 rows-arm64), as a compiler writes them: the table's address by adrp
+  and the add of its low 12 bits, a load of a byte, a half or a word from it by an index register, an adr of the base in the same function,
+  each case the base and the entry times 4 (`add x, base, w, sxtb #2`). The entries read are as many as the compare of the index before
+  the load allows (`cmp w, #K` then `b.hi`: K + 1), else up to the first that leads out of the function; either way none past one that
+  does. What lies past a table's end is another's or data, so a place too many is one more that a jump is compared with, never a jump."
+  [o {:keys [insns]}]
+  (let [data (for [s (:sections o) :when (and (= 2 (bit-and 7 (long (:flags s)))) (pos? (count (:data s))))]
+               [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
+        entry (fn [^long a ^long n signed]
+                (some (fn [[^long from ^long len ^java.nio.ByteBuffer b]]
+                        (when (<= from a (- (+ from len) n))
+                          (let [i (int (- a from))
+                                v (case n 1 (long (.get b i)) 2 (long (.getShort b i)) 4 (long (.getInt b i)))]
+                            (if signed v (bit-and v (dec (bit-shift-left 1 (* 8 n))))))))
+                      data))
+        as (vec (sort (keys insns)))
+        reg (fn [r] (subs (str r) 1))
+        imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))]
+    (for [i (range (count as))
+          :let [a (long (nth as i)) {:keys [insn ops in]} (get insns a)]
+          :when (= insn "ADRP")
+          :let [[r k] ops
+                near (subvec as (inc i) (min (count as) (+ i 9)))
+                add (first (filter #(let [x (get insns %)] (and (= "ADDXri" (:insn x)) (= r (first (:ops x))) (= r (second (:ops x))))) near))
+                table (when add (+ (bit-and a (bit-not 0xfff)) (* 4096 (long k)) (long (imm (nth (:ops (get insns add)) 2)))))
+                load (when table (first (filter #(let [x (get insns %)] (and (arm64-loads (:insn x)) (= r (second (:ops x))) (> (long %) (long add)))) near)))
+                [n loaded-signed] (when load (arm64-loads (:insn (get insns load))))
+                li (when load (long (.indexOf ^java.util.List as load)))
+                ;; ldrb and ldrh load without a sign, and the add that makes the case extends it: sxtb and sxth (the extend's option, 4 to 7)
+                signed (or loaded-signed
+                           (when li (some #(let [x (get insns %)] (and (= "ADDXrx" (:insn x)) (<= 4 (bit-shift-right (long (nth (:ops x) 3)) 3))))
+                                          (subvec as (inc li) (min (count as) (+ li 5))))))
+                around (when li (concat (subvec as (inc li) (min (count as) (+ li 9))) (rseq (subvec as (max 0 (- li 8)) li))))
+                base (when n (first (keep #(let [x (get insns %)] (when (and (= "ADR" (:insn x)) (= in (:in x)) (integer? (:to x))) (:to x))) around)))
+                index (when base (reg (nth (:ops (get insns load)) 2)))
+                bound (when base
+                        (first (keep #(let [x (get insns %)]
+                                        (when (and (#{"SUBSWri" "SUBSXri"} (:insn x)) (#{"WZR" "XZR"} (str (first (:ops x)))) (= index (reg (second (:ops x)))))
+                                          (inc (long (imm (nth (:ops x) 2))))))
+                                     (rseq (subvec as (max 0 (- li 12)) li)))))]
+          :when base
+          j (range (or bound 4096))
+          :let [e (entry (+ table (* (long j) (long n))) n signed) to (when e (+ (long base) (* 4 (long e)))) x (get insns to)]
+          :while (and x (= in (:in x)))]
+      to)))
+
 (def ^:private differences
   "How a compiler's switch in code for any address keeps its cases, by the instruction set's directory: (fn [O CODE]) the addresses that O's tables of
   differences may lead to, O the linked file read, CODE flat/code-of's {:insns {ADDRESS {:insn :ops :to :next :prev :in}} ...}. Each is a place
   that a jump through a register is compared with, so one too many is harmless and one that is not found traps."
-  {"amd64" amd64-differences})
+  {"amd64" amd64-differences "arm64" arm64-differences})
 
 (defn- places-of
   "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits at its boundary, and

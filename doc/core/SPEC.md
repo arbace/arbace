@@ -30253,6 +30253,17 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
   that added `pc` again: each literal load's run ends in a segmentation fault, and the adr steps in "nothing is decoded at 0x420308".
 - **`mach-arm64-through.s`** (round 2, riscv64's `mach-riscv64-through.s`): a call through a register to a place only the memory says;
   what one function there writes (`writes`, x20) and the one called leaves alone is still the caller's (exit 5).
+- **`mach-arm64-switch.s`** (CRS23 rows-arm64, the twin of `mach-amd64-switch.s`): three switches as gcc writes them for arm64. Each
+  one gets the table by adrp and add and loads an entry by the index: a byte by `ldrb`, a half by `ldrh`, a word by `ldrsw`. It takes
+  the base by `adr`, makes the case as the base plus the entry times 4 (`add x, base, w, sxtb #2`), and jumps by `br`. The half table
+  leads to a case before its base (-2), and the three tables lie one after another (exit 245).
+  - How the places are found: run.ae's `differences` has an arm per instruction set, and arm64's is `arm64-differences`. From each
+    adrp and add whose table an indexed load reads, it pairs the load with the `adr` of the same function. An entry is signed by the
+    load (`ldrsw`) or by the add's extend (`sxtb`, `sxth`).
+  - How many entries are read: as many as the compare of the index before the load allows (`cmp w, #K`, so K + 1), else entries up to
+    the first one that leads out of the function. A place too many is one more comparison and never a jump.
+  - Failing first: without the arm the run ends with 132, "a jump to an address that is no function's at 0x0". The ldrh table's -2
+    read without the add's sign (0xfffe) ended the same way. The control is `:differences-unread`, the same mutant as amd64's.
 - **Refused by name**: Z read after a call (`mach-arm64-flags.s`: "Bcc ... reads Z, which may have no defined value there"; no calling
   convention is taken for granted), FPCR read (`mach-arm64-fpcr.s`, the table's refusal), and `dc civac` (`mach-arm64-cache.s`: "SYSxt has
   no row for the operands [3 7 14 1 X0]").
