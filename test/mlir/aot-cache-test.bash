@@ -104,7 +104,7 @@ cp "$T/prog.kept" "$e/prog"
 # 6. the run holds .lock shared: the prune's exclusive flock -n fails meanwhile
 run "$here" "$c" "$T/6.log" & pr=$!
 held=
-for _ in $(seq 1 100); do
+while kill -0 "$pr" 2>/dev/null; do   # (as long as it runs: on a loaded host it reaches the lock after more than the 20 s once waited)
   if ! flock -n -x "$c/.lock" true; then held=1; break; fi
   sleep 0.2
 done
