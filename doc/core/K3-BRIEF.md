@@ -1,6 +1,6 @@
 # K3: the kernel's boot transcript on c2r's core passes, a brief
 
-Status: a design note with measurements, queue 804, 2026-12-18. **Nothing was built** with it (built since: SPEC §15.15 on); no file under `arbace/`, `bin/` or
+Status: a design note with measurements, queue 804, 2026-12-18. **Nothing was built** with it (built since: K3-S1 to S4 in SPEC §15.1-§15.3 (queues 816, 817), K3-S5 on from §15.15); no file under `arbace/`, `bin/` or
 `test/` changed. Base: branch `k3-brief-804-1218` from `00d2379c7` (K2 round 13). The decisions (§6) are the user's. §7 holds
 the coordinator's answers to the brief's questions K3-Q1 to Q11, read the night of 2026-12-18 from the demo's tree and its store
 (`/root/kernel-demo`, `/root/arbace/.tmp/kernel-demo`, on the demo's host, read only; the queue's reports/804-k3-answers.md).

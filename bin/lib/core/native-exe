@@ -13,6 +13,7 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"   # budget_run: the runs' timeouts (leftovers-1222 row 33)
 cd "$root" || exit 1
 export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
 exe_tool() { arbace_tool -m arbace.kernel.native.exe "$@" 2>&1 | { grep -v '^recur arg\|^Reflection warning\|Auto-boxing' || true; }; }
@@ -33,10 +34,13 @@ rm -rf "${w:?}"; mkdir -p "$w"
 row() { n=$((n + 1)); if [ "$1" = ok ]; then echo "   ok   $2"; else echo "   FAIL $2"; bad=$((bad + 1)); fi; }
 # exe_run EXE OUT ARG...: the status (a signal's as the shell's 128 + N), the output in OUT; no core file, no standard input
 exe_run() { local e=$1 o=$2; shift 2; ( ulimit -c 0; timeout 60 "$e" "$@" > "$o" 2> /dev/null < /dev/null ) 2> /dev/null; }
-# exe_end CMD...: how CMD ended within 60 s: its status, or "timeout" by timeout's own line, not by 124, which a program may end with
-exe_end() {
-  local st; ( ulimit -c 0; timeout -v 60 "$@" < /dev/null > /dev/null 2> "$w/end.err" ) 2> /dev/null; st=$?
-  if [ $st = 124 ] && grep -q '^timeout: sending signal' "$w/end.err"; then echo timeout; else echo $st; fi
+# exe_end CMD...: how CMD ended within 60 s: its status, or "timeout" (budget_run, bin/lib/budget-run.bash: timeout's own line in
+# a file of its own, never a program's 124 or its text)
+exe_end() { exe_end_in 60 /dev/null "$@"; }
+# exe_end_in BUDGET OUT CMD...: exe_end's answer within BUDGET seconds, CMD's output in OUT (volsig's runs: 10 s)
+exe_end_in() {
+  local b=$1 o=$2; shift 2
+  ( ulimit -c 0; budget_run st "$b" "$w/end.err" "$@" < /dev/null > "$o"; echo "$st" ) 2> /dev/null
 }
 # part GOT WANT: the first line of WANT that GOT lacks or changes, by its tag
 part() { diff "$1" "$2" | sed -n 's/^> \([^ ]*\).*/\1/p' | head -1; }
@@ -75,9 +79,10 @@ for m in "" volatile-merge; do
   b=$w/volsig-pass$m
   arbace_tool -m arbace.kernel.passes run "$root" "$w/volsig.core" "$b.core" ${m:+--mutate $m} >> "$w/volsig.log" 2>&1 && exe_tool build "$b.core" "$b" >> "$w/volsig.log"; st=$?
   if [ $st != 0 ]; then row bad "volsig passed${m:+ by $m}: no executable: $(tail -1 "$w/volsig.log")"; continue; fi
-  ( ulimit -c 0; timeout 10 "$b" > "$b.out" 2> /dev/null < /dev/null ) 2> /dev/null; st=$?
-  if [ -z "$m" ]; then if [ $st = 42 ]; then row ok "volsig after the core's passes: status 42"; else row bad "volsig after the core's passes: status $st (124: a wait that never ends)"; fi
-  elif [ $st = 124 ]; then row ok "mutant $m: caught, a wait that never ends"; else row bad "mutant $m: status $st"; fi
+  # a wait that never ends: budget_run's timeout, not a status 124, which the program may end with itself (leftovers-1222 row 33's round)
+  st=$(exe_end_in 10 "$b.out" "$b")
+  if [ -z "$m" ]; then if [ "$st" = 42 ]; then row ok "volsig after the core's passes: status 42"; else row bad "volsig after the core's passes: status $st (timeout: a wait that never ends)"; fi
+  elif [ "$st" = timeout ]; then row ok "mutant $m: caught, a wait that never ends"; else row bad "mutant $m: status $st"; fi
 done
 # the control volov-read-back: the overflow's answer computed from the object read back, where the handler wrote meanwhile
 sed 's/(i2w "s128" "i32" (w2i "i32" "s128" (wld "s128" (fp 32))))/(i2w "s128" "i32" (ld "i32" (il 1)))/' "$d/exe/volov.nodes" > "$w/volov-back.nodes"

@@ -42,6 +42,7 @@
 #   gcc_pin_take          the tree from the store's apks (bin/repr-c gcc take); gcc_pin_fetch downloads them first
 
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
+. "${BASH_SOURCE[0]%/*}/../tmpdir.bash" || return 1 # its errors go to $TMPDIR: unset, the checkout's .tmp/tmp, never / (as root-guard for $root)
 . "$root/bin/lib/crops/apk-pin.bash"
 gcc_pin_file=${ARBACE_GCC_PIN:-$root/tools/gcc/gcc-apks.sha256}
 gcc_pin_absent=gcc-not-at-the-pin

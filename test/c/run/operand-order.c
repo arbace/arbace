@@ -1,0 +1,57 @@
+/* ci-run verdict: exit 0. The order a plain scalar variable is read in against its operation's other operand, as gcc 15.2
+   reads it (the user's ruling of 2026-12-22, 21:31 UTC: C's plain scalar operands follow gcc's order; c-order-1222).
+   fold_binary swaps the operands of a commutative operation (+, *, &, |, ^, ==, !=) and of a comparison (its code swapped)
+   when fold-const.cc's tree_swap_operands_p puts a variable last (a DECL after STRIP_NOPS, which keeps a conversion that
+   changes the machine mode), so in `g + f ()` g is read after f's call: 103, not 10. Not swapped: -, /, a pointer's +, a
+   variable converted to another mode (a char, a short or a _Bool promoted to int, a float to a double, an int to a long), a
+   member or an element, and a right operand that is itself a variable. The complex case keeps c-complex's rule with the left
+   operand's type alone (`z + gf ()`, gf a float complex: review-c2r-481-1222's finding 6, gcc's 44 9). Checks itself against
+   values worked out from gcc-15.2.0's fold-const.cc (gcc's run on x86-64 to confirm them, the queue's for-main). */
+#include <stdio.h>
+static int bad;
+static void want(const char *what, long long got, long long exp) {
+  if (got != exp) { printf("BAD %s: %lld, want %lld\n", what, got, exp); bad = 1; } else printf("%s: %lld\n", what, got);
+}
+int g; static int f(void) { g = 100; return 3; }
+unsigned u; static int fu(void) { u = 100; return 3; }
+char c; static int fc(void) { c = 100; return 3; }
+float fl; static double ffl(void) { fl = 100; return 3; }
+double d; static int fd(void) { d = 100; return 3; }
+long double ld; static int fld(void) { ld = 100; return 3; }
+long gl; static int fgl(void) { gl = 100; return 3; }
+int gi; static long fgi(void) { gi = 100; return 3; }
+int ga[2]; static int fa(void) { ga[0] = 100; return 3; }
+int *p, *q0, q1; static int *fp(void) { p = &q1; return &q1; }
+static int set(int *x) { *x = 100; return 3; }
+double _Complex z; static float _Complex gf(void) { z = 40 + 5i; return 4 + 4i; }
+int main(void) {
+  g = 3; want("g + f()", g + f(), 103);
+  g = 3; want("g * f()", g * f(), 300);
+  g = 3; want("g & f()", g & f(), 100 & 3);
+  g = 3; want("g | f()", g | f(), 100 | 3);
+  g = 3; want("g ^ f()", g ^ f(), 100 ^ 3);
+  g = 3; want("g == f()", g == f(), 0);
+  g = 3; want("g != f()", g != f(), 1);
+  g = 3; want("g < f()", g < f(), 0);
+  g = 3; want("g > f()", g > f(), 1);
+  g = 3; want("g <= f()", g <= f(), 0);
+  g = 3; want("g >= f()", g >= f(), 1);
+  g = 3; want("g - f()", g - f(), 0);                 /* not commutative: g first */
+  g = 3; want("g / f()", g / f(), 1);
+  g = 3; want("f() + g", f() + g, 103);               /* already in that order */
+  g = 3; want("g + (f() + 1)", g + (f() + 1), 104);
+  g = 3; want("g + f() + g", g + f() + g, 203);       /* (f() + g) + g */
+  u = 3; want("u + f()", u + fu(), 103);              /* int to unsigned: one mode */
+  c = 3; want("c + f()", c + fc(), 6);                /* promoted: read first */
+  fl = 3; want("fl + ffl()", fl + ffl(), 6);          /* float to double: read first */
+  d = 3; want("d + fd()", d + fd(), 103);
+  ld = 3; want("ld + fld()", (long long)(ld + fld()), 103);
+  gl = 3; want("gl + fgl()", gl + fgl(), 103);
+  gi = 3; want("gi + fgi()", gi + fgi(), 6);          /* int to long: read first */
+  ga[0] = 3; want("ga[0] + fa()", ga[0] + fa(), 6);   /* an element: read first */
+  { int l = 3; want("l + set(&l)", l + set(&l), 103); }
+  p = q0 = 0; want("p == fp()", p == fp(), 1);
+  z = 1 + 2i; { double _Complex r = z + gf(); want("z + gf() re", (long long)__real__ r, 44); want("z + gf() im", (long long)__imag__ r, 9); }
+  z = 1 + 2i; { double _Complex r = z * gf(); want("z * gf() re", (long long)__real__ r, 140); want("z * gf() im", (long long)__imag__ r, 180); }
+  return bad;
+}

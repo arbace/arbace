@@ -27,40 +27,16 @@
 (set! *warn-on-reflection* true)
 
 ;; runtime-ci-key begin: what bin/cppi runtime-ci keys the library on (the read and its options), to the end marker
-(def ci-atomics
-  "gcc's __atomic builtins, which the lowering writes for the IR's atomics (CP121 (c), LLVM.md §7) and ci's back end does not
-  have (C's class missing-builtin), as macros of plain operations for ci's one thread (CP1: ci runs no threads, doc/c/SPEC.md
-  §6.5): each evaluates its operands once, the memory orders not at all. gcc's judge of the lowered C (lower-check) keeps the
-  builtins; only ci's read defines these (LLVM.md §11). Not the generic __atomic_load, __atomic_store and __atomic_exchange, which
-  repr/c's <builtin> source declares without parameters (stdatomic.h's), so a macro of three would break the declaration: since
-  cppi-deferred the lowering writes them only for an x86_fp80 (a float's or double's atomics are the _n ones on its bits)."
-  (let [rmw (fn [nm op new?]
-              [(str "__atomic_" nm "(p,v,o)")
-               (str "({ __typeof__(p) cx$ap = (p); __typeof__(*cx$ap) cx$ao = *cx$ap; __typeof__(*cx$ap) cx$an = " op "; *cx$ap = cx$an; "
-                    (if new? "cx$an" "cx$ao") "; })")])]
-    (into [["__atomic_load_n(p,o)" "(*(p))"]
-           ["__atomic_store_n(p,v,o)" "((void)(*(p) = (v)))"]
-           ["__atomic_exchange_n(p,v,o)" "({ __typeof__(p) cx$ap = (p); __typeof__(*cx$ap) cx$ao = *cx$ap; *cx$ap = (v); cx$ao; })"]
-           ["__atomic_compare_exchange_n(p,e,d,w,s,f)"
-            "({ __typeof__(p) cx$ap = (p); __typeof__(e) cx$ae = (e); _Bool cx$ok = *cx$ap == *cx$ae; if (cx$ok) *cx$ap = (d); else *cx$ae = *cx$ap; cx$ok; })"]
-           ["__atomic_compare_exchange(p,e,d,w,s,f)"
-            "({ _Bool cx$ok = __builtin_memcmp((p), (e), sizeof(*(p))) == 0; if (cx$ok) __builtin_memcpy((p), (d), sizeof(*(p))); else __builtin_memcpy((e), (p), sizeof(*(p))); cx$ok; })"]
-           ["__atomic_thread_fence(o)" "((void)0)"]
-           ["__atomic_signal_fence(o)" "((void)0)"]
-           ["__atomic_is_lock_free(n,p)" "1"]
-           ["__atomic_always_lock_free(n,p)" "1"]
-           ["__atomic_test_and_set(p,o)" "({ unsigned char *cx$ab = (unsigned char *)(p); _Bool cx$ok = *cx$ab; *cx$ab = 1; cx$ok; })"]
-           ["__atomic_clear(p,o)" "((void)(*(unsigned char *)(p) = 0))"]]
-          (for [[nm op] [["add" "cx$ao + (v)"] ["sub" "cx$ao - (v)"] ["and" "cx$ao & (v)"] ["or" "cx$ao | (v)"] ["xor" "cx$ao ^ (v)"]
-                         ["nand" "~(cx$ao & (v))"]]
-                [k new?] [[(str "fetch_" nm) false] [(str nm "_fetch") true]]]
-            (rmw k op new?)))))
-
 (def opts
-  "The lowered C's options: the lowering prints C at gnu23 (LLVM.md §7); ci-atomics' macros. (ci's x86-64 va_list fields went
-  with after-tag 276: ci's va_list is x86-64's, so the lowered C's own definitions serve it, arbace.cpp.lower/va-field-macros; CX8's
-  ci-math macros went with queue 178: ci's checker declares the math builtins it lacked, check.ae's math-builtin-fns.)"
-  (into ["-std=gnu23"] (for [[n d] ci-atomics] (str "-D" n "=" d))))
+  "The lowered C's options: the lowering prints C at gnu23 (LLVM.md §7). gcc's __atomic builtins, which the lowering writes for the
+  IR's atomics (CP121 (c), LLVM.md §7) and the pending-flag layer's lock uses, reach ci's builder as C's own since ci-atomics-1222
+  (the user, 2026-12-22: \"real atomics reach C's builder\"): arbace.c.build's atomic-call makes each an atomic node with its order
+  (doc/core/BACKEND-PILOT.md §31), plain on ci, the machine's atomic instruction in an executable. Until then ci-atomics' -D macros
+  of plain operations stood for them, from when ci lacked the builtins (an executable built from such a node program raced; the
+  fixture test/cpp/selftest/ci-atomics.sh). (ci's x86-64 va_list fields went with after-tag 276: ci's va_list is x86-64's, so the
+  lowered C's own definitions serve it, arbace.cpp.lower/va-field-macros; CX8's ci-math macros went with queue 178: ci's checker
+  declares the math builtins it lacked, check.ae's math-builtin-fns.)"
+  ["-std=gnu23"])
 
 (defn- spit-mk [^String path ^String s]
   (.mkdirs (.getParentFile (File. path)))
@@ -450,18 +426,12 @@
 
 (defn- secs [t0] (format "%.1f" (/ (- (System/nanoTime) t0) 1e9)))
 
-(defn uses-atomic-generic?
-  "Whether the forms call gcc's generic __atomic_load, __atomic_store or __atomic_exchange, which the lowering writes for an
-  atomic of a floating type and repr/c's <builtin> source declares without parameters (the class atomic-generic, review 191 F3)."
-  [forms]
-  (letfn [(walk [x] (or (and (seq? x) (#{'__atomic_load '__atomic_store '__atomic_exchange} (first x)))
-                        (and (or (seq? x) (vector? x)) (some walk x))))]
-    (boolean (some walk forms))))
-
 (defn va-arg-fns
   "The functions of the IR at `ll` that read a va_list as clang writes va_arg for x86-64 at -O0, inline, by getelementptr into
-  %struct.__va_list_tag (gp_offset, reg_save_area): ci's va_list is its own, so on ci they read garbage (the class va-arg, review
-  191 F2; the user's decision: a gap class now, ci's x86-64 va_list later). Their names as the IR spells them."
+  %struct.__va_list_tag (gp_offset, reg_save_area): the class va-arg's (review 191 F2; the user's decision: a gap class now, ci's
+  x86-64 va_list later). On ci they read garbage while its va_list was its own, one pointer; since after-tag 276 (92e060fd1) it is
+  x86-64's struct __va_list_tag[1] (doc/c/SPEC.md §7.9) and the fields are where clang's code reads them (test/cpp/divergences.edn's
+  :va-arg names what is left). Their names as the IR spells them."
   [^String ll]
   (let [out (java.util.LinkedHashSet.)]
     (loop [ls (str/split-lines (slurp ll)) cur nil]
@@ -485,7 +455,6 @@
       :else (let [u (crun/check-read h fc (with-ctors rd "p"))]
               (if (seq (:errors u))
                 (assoc u :status :check-error :message (str (str/join "; " (take 3 (:errors u)))
-                                                            (when (uses-atomic-generic? (:forms rd)) " uses-atomic-generic")
                                                             (when (crun/uses-long-double? (:forms rd)) " uses-long-double")))
                 (assoc u :status :ok))))))
 
