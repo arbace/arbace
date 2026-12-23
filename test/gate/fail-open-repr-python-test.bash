@@ -72,7 +72,10 @@ rm "$r/tools/gen.ae"; [ "$(fc)" = 1 ] && grep -q "its translator's tools/gen.ae 
 rm "$w/aot.ae"; [ "$(fc)" != 0 ] && grep -q 'no committed compiled world' "$t/o" && ok "forms-check: nothing to check fails" || no "forms-check, none: $(cat "$t/o")"
 echo 'loaded: arbace.string' > "$t/log"; : > "$w/aot.ae"; ! "$r/bin/pyi-clib" forms-stamp "$w/aot.ae" "$t/log" > "$t/o" 2>&1 \
   && ok "forms-stamp: a log without the translator is refused" || no "forms-stamp without cf2g passed"
-sed -n '/^cmd_runtime() {/,/^    programs)/p' "$p" | grep -q '"$root/bin/pyi-clib" forms-check || rc=1' && ok "bin/pyi runtime check reports the stale worlds" || no "runtime check: no forms-check"
+# (the function's text captured first: sed writes it in pieces, and grep -q's early exit under pipefail failed the pipe; the
+# review of gate-rows-1222, finding 3)
+rt=$(sed -n '/^cmd_runtime() {/,/^    programs)/p' "$p")
+grep -qF '"$root/bin/pyi-clib" forms-check || rc=1' <<< "$rt" && ok "bin/pyi runtime check reports the stale worlds" || no "runtime check: no forms-check"
 # leftovers-1222 row 44: bin/pyi-clib aot's shortcut to a compiled world's committed forms (lib.conf's compiled=1) is taken when
 # they are of this node program (nodes.ae's SHA-256 on aot.ae's first line, as aot-forms writes it) and of this translator; it
 # looked for the digest of nodes.ae with the translator's sources, which no aot.ae carries, so it never matched. A stub repr-go

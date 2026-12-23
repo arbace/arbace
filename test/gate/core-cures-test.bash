@@ -80,9 +80,12 @@ wasm_record_hold "$(wasm_record_body "$t/w2.tsv")" "$rec" > "$t/o" && no "P2: a 
 : > "$t/w0.tsv"
 wasm_record_hold "$(wasm_record_body "$t/w0.tsv")" "$rec" > "$t/o" && no "P2: no module passed" || ok "P2: no module judged fails the hold"
 # the records the held verbs read are their steps' inputs (leftovers-1222 row 36: core-wasm's lacked wasm-results.edn, so a
-# change to the record kept the step's key): the step's declaration, from its name to the next step's, names the record
+# change to the record kept the step's key): the step's declaration, its {:name line and its continuation lines (three spaces in),
+# names the record. One awk, no pipe (the review of gate-rows-1222, finding 3: busybox awk writes a line at a time, so `awk | grep
+# -q` under pipefail failed when grep's early exit killed awk; the range also ran on to the next step's name, the file's rest)
 for sr in core-wasm:test/core/kernel/wasm-results.edn core-kernel-flat:test/core/kernel/flat-results.edn; do
-  awk -v s="${sr%%:*}" '/^  \{:name / { on = ($2 == s) } on' "$here/test/gate/steps.edn" | grep -qF "\"${sr#*:}\"" \
+  awk -v s="${sr%%:*}" -v r="\"${sr#*:}\"" '/^  \{:name / { on = ($2 == s) } on && !/^  \{:name / && !/^   / { on = 0 }
+    on && index($0, r) { f = 1 } END { exit !f }' "$here/test/gate/steps.edn" \
     && ok "P2: ${sr%%:*}'s inputs hold ${sr#*:}" || no "P2: ${sr%%:*}'s inputs lack its record ${sr#*:}"
 done
 
