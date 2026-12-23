@@ -4439,7 +4439,7 @@ emitted as its **fragment**, the relocatable form the linker takes: kept in `.tm
 unit defines and names. The key (`key-of`; CR12-P116b): the pack's pin, the names the C units beside define, musl's own key (the last two decide which weak name is null), and
 the code and the switches as every store of units has them (`arbace.kernel.store/key-lines`, SPEC §39.2, one function for both): every namespace loaded, the host's
 executable, the environment's switches, the dynamic vars of the namespaces a unit goes through. A key names what is loaded, so what is loaded late, by name, is loaded before
-it is taken (`late`), and a library during whose making another namespace was loaded, or a source moved, is refused, unwritten. Without the sources' stamp
+it is taken (`late`; the verb `rtlib dir` and a run so name one directory; the key's text is kept in it as `key`), and a library during whose making another namespace was loaded, or a source moved, is refused, unwritten. Without the sources' stamp
 (ARBACE_CODE_STAMP, which `arbace_tool` makes when a store is named) there is no key, and no library. A first form listed eleven sources by hand, and lacked the
 reader of the IR (`arbace/repr/llvm/read.ae`) and musl's key: a line more in either left the old library in use. `bin/core-kernel llvm-native
 --runtime-keys` is its control: each input changed alone must move the directory, and must not move it with that input's part left out of the key; no library is made. Beside the
