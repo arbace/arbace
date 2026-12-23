@@ -33178,7 +33178,7 @@ nothing.
     - **Why the other four stay.** The four `mrs x1, fpsr` are kept, and the exceptions with them. Each is followed by a `tbz w0, #N`
       whose taken path reaches the `ret` with x1 still holding FPSR. One caller (the call at 0x250488, in the function at 0x24fc00)
       reads x1 after the call before writing it. The liveness takes that path, so the four are used and kept.
-    - **What the cut saves.** 24 lines and 2,429 bytes; the cost of the exceptions (+20.7% bytes, +20.7% lines over without) stays.
+    - **What the cut saves.** 24 lines and 2,429 bytes; the cost of the exceptions (+19.5% bytes, +20.7% lines over without) stays.
     - **The first form cut nothing.** It produced the bytes of every read used, in 1,193 s. It took any call through a register as making
       every function's callers unknown, and Lua makes such calls. A call through a register reaches only `functions`' :candidates, so
       the rule was narrowed to entries and candidates (fixture `mach-arm64-fpsr-taken`).
