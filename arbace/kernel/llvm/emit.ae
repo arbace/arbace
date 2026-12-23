@@ -254,7 +254,7 @@
     (let [[_ s p] (re-matches #"[-+](s?)nan\(0x([0-9A-Fa-f]+)\)" text)
           fb (if (= t 'float) 23 52)
           pl (BigInteger. ^String p 16)
-          _ (when (or (>= (.bitLength pl) (dec fb)) (and (= s "s") (zero? (.signum pl)))) (no :float "the NaN " text))
+          _ (when (or (> (.bitLength pl) (dec fb)) (and (= s "s") (zero? (.signum pl)))) (no :float "the NaN " text))
           frac (if (= s "s") pl (.setBit pl (int (dec fb))))]
       (bit-or (if (str/starts-with? text "-") Long/MIN_VALUE 0) 0x7ff0000000000000
               (.longValue (.shiftLeft frac (int (- 52 fb))))))
@@ -2224,9 +2224,13 @@
                    (st fst) (let [[h ty a v] x [_ off] (addr a)]
                               (cond
                                 (nil? off) (reset! bad x)
-                                (= h 'fst) (if (and (seq? v) (= 'f (first v)))
-                                             (if (= ty "f32") (put! off 4 (Float/floatToRawIntBits (.floatValue (Double/valueOf (Double/longBitsToDouble (second v))))))
-                                                 (put! off 8 (second v)))
+                                ;; (a float's bits as they stand, a signaling NaN's too; a constant's negation, C's builder not
+                                ;; folding a NaN's, its sign bit the other: llvm-direct-cures-1223)
+                                (= h 'fst) (if-let [b (cond (and (seq? v) (= 'f (first v))) (long (second v))
+                                                            (and (seq? v) (= 'fneg (first v)) (seq? (second v)) (= 'f (first (second v))))
+                                                            (bit-xor (long (second (second v))) Long/MIN_VALUE))]
+                                             (if (= ty "f32") (put! off 4 (.longValue ^BigInteger (float-raw b)))
+                                                 (put! off 8 b))
                                              (reset! bad x))
                                 (cval v) (put! off ({"u8" 1 "i8" 1 "b" 1 "u16" 2 "i16" 2 "u32" 4 "i32" 4} ty 8) (cval v))
                                 (and (= ty "p") (addr v)) (let [[t o] (addr v)] (.put m off [:reloc t o]))

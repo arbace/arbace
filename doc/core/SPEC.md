@@ -36209,7 +36209,10 @@ are built as recommended, not ruled by the user.
   the quiet bit), which fp-bits refused (direct/float); it reads them now, a float's as the double ci holds it, and
   `llvm-fp-spell.ll` holds them with `+qnan`, `-qnan`, `+inf` and `-inf` by their bits on all three roads. And the composed
   path wrote a float NaN constant as a double's `__builtin_nans` converted to float, which quiets it (the bar named it, "bytes
-  unread", the direct emission's image right); arbace.cpp.lower's fp-lit writes it as the float's own builtin with its payload.
+  unread", the direct emission's image right); arbace.cpp.lower's fp-lit writes it as the float's own builtin with its payload
+  (llvm-misc.ll's global, quieted at the base: `(float)__builtin_nans("0x4000000000000")`, now `__builtin_nansf("0x200000")`).
+  The bar's image read a float's bits through the host's conversion, which quiets a signaling NaN, and could not read a NaN's
+  negation (C's builder does not fold it): it reads both now, so llvm-misc.ll and llvm-fp-spell.ll pass the bar byte for byte.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.
