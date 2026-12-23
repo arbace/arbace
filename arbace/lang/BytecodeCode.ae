@@ -142,6 +142,9 @@
   (field ^:public ^BytecodeMethodRef target)
   (field ^:public ^int ncaps)
   (field ^:public ^char ret)
+  ;; an invokespecial handle of another class than the lambda's (jvm-left-1223): its receiver is the lambda's class, the
+  ;; metafactory's the class named, so its call throws WrongMethodTypeException, as java 26's does
+  (field ^:public ^boolean special)
   (constructor ^:public [this]))
 
 ;; a dynamic constant ConstantBootstraps.invoke resolved (queue 641): its value, nil too, or the LinkageError its resolution
@@ -2114,6 +2117,7 @@
                 (set! (.-refKind l2) (.-refKind lam))
                 (set! (.-target l2) (.-target lam))
                 (set! (.-ncaps l2) (.-ncaps lam))
+                (set! (.-special l2) (and (== kind 7) (not (.equals (.refClass cf (aget impl 1)) (.className cf (.-thisIndex cf))))))
                 (set! (.-ret l2) (Bytecode/tc (Bytecode/ret md)))
                 (set! (.-lambda lc) l2)
                 (set! (.-pslots m) pslots)
@@ -2192,6 +2196,7 @@
           ps (.-pslots m)
           n (unchecked-add-int (.-ncaps l) (alength pt))
           all (new Object/1 n)]
+      (when (.-special l) (throw (.specialType this (.-target l))))
       (loop [^int i 0]
         (when (< i (.-ncaps l))
           (aset all i (.field h o i))
@@ -2211,6 +2216,15 @@
           \D (do (set! (.-jd f) (if (== (.-ret l) \F) (unchecked-double (unchecked-float (Compiler$CF$Rt/toD res))) (Compiler$CF$Rt/toD res))) nil)
           \V nil
           res))))
+
+  ;; what the call of a lambda whose implementation is an invokespecial handle mr of another class throws (BytecodeLambda's special)
+  (method ^:private specialType ^Throwable [this ^BytecodeMethodRef mr]
+    (let [mt (java.lang.invoke.MethodType/fromMethodDescriptorString (.-desc mr) (.-loader bc))
+          a (new Class/1 [(.-cls bc)])
+          b (new Class/1 [(.-c mr)])]
+      (java.lang.invoke.WrongMethodTypeException.
+        (java-str "handle's method type " (.toString (.insertParameterTypes mt 0 a)) " but found "
+                  (.toString (.insertParameterTypes mt 0 b))))))
 
   ;; calls a method handle of kind (JVMS 5.4.3.5) on the arguments, the receiver first for an instance method
   (method ^:public ^:static callHandle [^int kind ^BytecodeMethodRef mr ^Object/1 all]
