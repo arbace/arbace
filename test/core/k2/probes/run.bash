@@ -91,7 +91,7 @@ for n in "${names[@]}"; do
     if grep -q "^run-built: $n: ready$" "$bw/batch.log"; then grep -q '^// expect: prints ' "${srcs[$n]}" || echo "$n	control: ready, as it must"   # (one line a probe)
     else echo "$n	control: FAIL (not ready: $(grep -E "^run-built: $n: " "$bw/batch.log" | head -1))"; ctl=1; continue; fi
   fi
-  if grep -q '^// expect: status ' "${srcs[$n]}" && ! grep -q "^ci-batch: $n ok$" "$bw/ci-batch.log" 2>/dev/null; then
+  if grep -q '^// expect: \(status\|prints\) ' "${srcs[$n]}" && ! grep -q "^ci-batch: $n ok$" "$bw/ci-batch.log" 2>/dev/null; then
     echo "$n	control: FAIL (not run: $(grep -hE "^(run-built: $n:|ci-batch: $n) " "$bw/batch.log" "$bw/ci-batch.log" 2>/dev/null | head -1))"; ctl=1; continue
   fi
   if ! grep -q "^run-built: $n: ready$" "$bw/batch.log"; then echo "$n	front: $(grep -E "^run-built: $n: " "$bw/batch.log" | head -1)"; continue; fi

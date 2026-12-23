@@ -4772,6 +4772,19 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   The judge: b54,
   27 modules each telling which method ran, b61, b63 to b68, b75 and b77 to b84, taken, b55 to b60, b62, b69 to b74 and b76, refused (c2r_mutability_controls);
   by hand `test/core/k2/probes/callees.bash FILE...`, every body's callees beside rustc's own MIR's.
+- **What a bound, an alias and a constant's path name** (rust-traits-2-1223). *Autoderef* steps through a type parameter, a projection
+  or an opaque type by its `Deref` bound (`deref-target`; rustc_hir_analysis's autoderef.rs, `overloaded_deref_ty`): `x.len()` under
+  `X: Deref<Target = [T]>` was a loud stop. *A projection asked for while it is being normalized* is left as it is and nothing is kept of
+  the outer one (`*normalizing*`; project.rs's `ProjectionCacheEntry::InProgress`): `A::Output: Add<B, Output = A::Output>` overflowed
+  the stack. *A returned `impl`* with two bounds of one trait gives both as candidates, for the arguments or the type expected to choose
+  (`alias-bound-projection`, `alias-trait-bounds`); one was taken before, with no word. *An alias* or a projection before a variant
+  or fields (`Al::V`, `Self::W(x)`, `<En>::V`, `<u8 as Has>::E::V`) is its type's: the variant is looked up before the associated items
+  (method/mod.rs, `resolve_fully_qualified_call`; a library's enum through an alias, `Rs::Ok(x)`, and an item's type, `past-item`, beside
+  rust-diff-1223's). *A constant in a pattern* is found by what
+  its path names (`path-const`; `S::MIN..=0` was i32::MIN whatever S's, and `m::MAX` u8::MAX, with no word), a reference's not peeled
+  (pat.rs, `AdjustMode::Pass`), its value, where it is no scalar or literal, written as a pattern (`const-pattern`: literals, integer arithmetic, casts, constructors,
+  tuples, arrays, references, other constants; another refused by name: a const fn's call, a float's MIN). Left: rustc's E0658 of a
+  qualified path before a struct or tuple pattern's fields. The judge: b85 to b89b (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
@@ -32297,27 +32310,32 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   and taken back after it (a call's cost), and the address after the call is kept in the state (`:pc`).
 - **rt_sigaction**: the judge keeps the program's handler, flags, restorer and mask of each signal in a table of its own, and tells crt one handler
   for all, `mach$signal`, by rt_sigaction's struct as crt takes it (riscv64's has no restorer and its mask at 16). The old action is the program's,
-  in its instruction set's struct. `rt_sigprocmask`, `tkill`, `tgkill` and `rt_sigpending` are handed on besides; `rt_sigreturn` itself traps by
+  in its instruction set's struct. `rt_sigprocmask`, `tkill`, `tgkill`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait` and
+  `prlimit64` (for `RLIMIT_SIGPENDING`) are handed on besides; `rt_sigreturn` itself traps by
   name, since only a handler's return to its restorer makes it here.
 - **When**: crt calls `mach$signal` where it delivers (CS11): inside a system call, before its result. `mach$signal` keeps the signal and its
   siginfo, and `mach$ecall` delivers what is kept after the result is in its register (Linux's order: the frame holds the result, and a
   handler's change of it stays). At a synchronous fault there is no context: the lowered code keeps the registers in its frames, not at each
   instruction, so `mach$signal` traps by name there ("a signal at a synchronous fault, whose context the lowered code does not keep").
-- **Several at one call's end** (S1): the signals crt keeps during one of its calls are one batch, which `mach$ecall` delivers after the result in
-  the order crt kept them, then takes off its stack (a handler's own calls deliver only what they keep). crt sets up each frame on top of the
-  last as the kernel does (crt-signals-1223: the lowest dequeued first, the highest kept first), so that order is the order they run in, the highest
-  first. The masks are Linux's: the batch's last frame was set up first, on the mask before the call (B); each frame's context holds B and what
-  the frames set up before it block (their actions' masks and signals but with `SA_NODEFER`); the first to run runs with all of it blocked, and
-  each later one with the mask its predecessor's context gave back, so the mask after the last is B. A signal a frame's mask blocks, which crt
-  delivers only once that handler's call returned, is no frame of the batch: crt's `deliverPending` takes the lowest pending first and
-  sets up each one's own inside it, so a frame of the batch has a lower number than the one before it (the same, where its own mask leaves
-  it unblocked), and one with a higher number came after a return. Linux decides it at that handler's rt_sigreturn, on the mask the context
-  gives back and by the action then: the batch's first raises it again (`kill`, to the process, which has one thread here) once its mask blocks it, and crt delivers it at that
-  return's rt_sigprocmask, or never (rows `sigheld`: the handler adds it to its `uc_sigmask` and it stays pending; `siglater`: it runs after,
-  the first handler's context holding the mask before, Linux's). What a handler's return delivers runs then, before the frames below.
+- **Several at one call's end** (S1; mach-signals-1223): a signal crt hands over is a frame set up, not a handler run. ci tells crt so of a program
+  that has `mach$signal` (`Sys.Framed`), and crt's `deliver` then does what the kernel does between two frames: it
+  gives `mach$signal` the mask before the frame (its context's), blocks the action's mask and the signal (but with `SA_NODEFER`), makes the action
+  SIG_DFL under `SA_RESETHAND`, and goes on with what is pending and not blocked *then*, as get_signal: a signal a frame blocks stays in crt's queue
+  until a handler's return unblocks it, and its action, a default one too, is the one that stands at that time. `mach$ecall` runs what was kept after the
+  result, the last frame set up first; each is taken off before its rt_sigreturn, whose rt_sigprocmask leaves what it delivers in its place, to
+  run next, before the frames below. Rows `sigtwo`, `sigheld` (the handler adds the signal to its `uc_sigmask` and it stays pending), `siglater`,
+  `sigreset` (the held signal's action has `SA_RESETHAND`: 140 before, crt having reset it when it was noted), `sigdefault` (the held one's action is
+  the default: the program ended before the first handler ran, which nothing said).
+- **The queues** (mach-signals-1223; crt's sigqueue.go, ci's C programs' too: test/c/run/sigqueue-rt.c), Linux's kernel/signal.c: a queue for the
+  process and one for each thread; a standard signal pending in one drops a second there, a real-time one (32 to 64) is queued each time it is sent,
+  with its siginfo (si_code, si_pid, si_uid, si_value) and taken in the order sent. The thread's own queue is taken first, whole, then the process's; in each the
+  synchronous signals, then the lowest number (before, the lowest of both). `RLIMIT_SIGPENDING`: at the limit a real-time signal with a siginfo is
+  refused, `EAGAIN` (rt_sigqueueinfo, tkill); kill's arrives without its siginfo and is only marked, so once; a standard one by tkill loses its siginfo too.
+  Rows `sigqueue` and `siglimit`, on amd64 this processor's own. Named limits: the limit counts this program's signals, where Linux counts all of the
+  user's; it starts unlimited, not at the host's; rt_sigqueueinfo to a child of a C program is ENOSYS; `rt_sigsuspend` is not handed on.
 - **Delivery** (`mach$deliver`): the mask is blocked as the kernel blocks it (the action's mask and the signal but with `SA_NODEFER`; `SA_RESETHAND`
   the handler SIG_DFL again, crt's too, and nothing else: the flags stay as the program gave them, kernel/signal.c's `get_signal` setting only
-  `sa_handler`, so crt is told them without `SA_RESETHAND` and the old action rt_sigaction gives back holds the program's own); the frame is built
+  `sa_handler`), all when the frame is set up, and the action it runs by the one that stood then; the frame is built
   below the stack pointer, what is not written 0; the handler is called through `mach$at` with the instruction set's arguments, and returns to its
   restorer: amd64's must have one (`SA_RESTORER`, as Linux requires), arm64's without one and riscv64's return to the kernel's, which no address of
   the program's is (0 in the link register). The return is rt_sigreturn: the stack pointer must be its frame's; what no cell of the state holds
@@ -32345,9 +32363,9 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
 - **What Linux has there and this machine does not** is a trap by name where it is read ("bytes that have no defined value here are read", §46.9): amd64's eflags, x87's last instruction and
   operand, MXCSR's mask and what stands after the XMM registers; arm64's pstate and FPSR; the siginfo that Linux does not write without `SA_SIGINFO`.
 - **Named limits**: the flags are no cells of the state, and a
-  handler's change of them traps by its name (above), never read back; arm64's FPCR is its rounding mode where a program holds it (§47.13), else 0; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`; one raised again after a return, `kill`'s, `SI_USER`); `sigaltstack` by a number not
+  handler's change of them traps by its name (above), never read back; arm64's FPCR is its rounding mode where a program holds it (§47.13), else 0; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`, `si_pid` and what a sender gave); `sigaltstack` by a number not
   known where it is called traps, any other is the machine's own (§44.14); several signals kept for one call's end run in Linux's order and with its masks (above), but each on a frame of its own from the same stack pointer,
-  where Linux stacks them, and `SA_RESETHAND` applies when each runs, not when all are set up; a handler that leaves by anything but its return or `siglongjmp` (§44.14) for a place that is no entry traps as any jump to no
+  where Linux stacks them; a handler that leaves by anything but its return or `siglongjmp` (§44.14) for a place that is no entry traps as any jump to no
   function's address (a named label is an entry: below).
 - **Precision notes**: a way out of a handler to a named label is no such jump: the program is read as one that jumps through a register, so its
   named labels are entries, and a handler that puts back the stack pointer and the mask itself (rt_sigprocmask) and branches to one runs on as
@@ -32368,7 +32386,8 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   blocked under `SA_NODEFER` (`:signal-nodefer-ignored`, ends with 6), the context's `uc_sigmask` not read back (`:signal-mask-unread`,
   `sigmask` ends with 3 on arm64, 4 on the others), the old action's mask at the other struct's offset (`:signal-oldact`, `sigreplace` ends
   with 5), two signals of one call's end each set up alone on the mask before them (`:signal-frames-alone`, `sigtwo` ends with 5) and a
-  signal crt delivers after a handler's return set up in its batch (`:signal-later-joins`, `sigheld` ends with 4).
+  signal noted that crt takes for a handler run (`:signal-not-framed`: `sigheld` ends with 3, `sigreset` by the signal, `sigdefault` without its line, and
+  `sigqueue`), and the old action's flags kept where signal 64's action stands, as before mach-signals-1223 (`:signal-flags-over`, `sigqueue` jumps to no function).
 - **The judge**: a program of the file that its assembler or linker refuses is one failure named with build-tests' class ("not built:
   assemble-error, ..."), the others judged all the same, never the end of `check ... all`; riscv64's `mach-riscv64-noasm`,
   `[:refused "assemble-error" ...]`, holds it.
@@ -32479,16 +32498,13 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
      and `wait4` are passed on by no instruction set's table (`machines`, `threads`, `signal-machines` in run.ae), so each traps as "a system call
      this judge does not pass on"; `fork` and `vfork` (amd64's) trap as "a fork of the process: ci runs one", and a `clone` without CLONE_VM and
      CLONE_THREAD, or with CLONE_VFORK, as "a clone of the process: ci runs one". The rule is crt's, for its C programs.
-  3. A deferred signal (one crt delivers after a handler's return, §44.10's state 2) is raised again at its own thread, never at the process:
-     `rt_tgsigqueueinfo(getpid(), gettid(), sig, its kept siginfo)` (crt's new call 297, Linux's rule: a kernel's, kill's or tkill's si_code to the
-     caller itself alone, else EPERM). A kill would put it in the process's queue, where another thread that does not block it takes it. With
-     threads, what of §44.10's static is a thread's own (whether a system call runs, the stack's end, the batches, the signals kept) is a second
+  3. A signal a handler's mask holds back stays in the queue it was sent to, the thread's own or the process's (since mach-signals-1223, §44.10; before, crt
+     gave it out and it was raised again at its thread by `rt_tgsigqueueinfo`). With
+     threads, what of §44.10's static is a thread's own (whether a system call runs, the stack's end, the signals kept) is a second
      static, ci's thread-local; the actions and rt_sigaction's structs stay the process's. `mach-arm64-threads-sigback` (two threads; the main one
-     tkills itself SIGUSR1 and SIGUSR2, SIGUSR2 deferred: its handler runs on the main thread, gettid's, with SI_TKILL) with the control
-     `:signal-raise-kill` (raised again by kill: ended with 6).
-  4. The raise again keeps the signal's siginfo: its si_code (SI_TKILL, SI_KERNEL, SI_USER) is the kept one, never kill's SI_USER.
-     `mach-arm64-sigtkill` (one thread, both signals by tkill, each handler reads si_code: -6) with `:signal-raise-kill` (ended with 6). crt gives
-     a handler only si_signo, si_code and a fault's si_addr, so the code is all a siginfo carries here; sigqueue's si_value is not passed on.
+     tkills itself SIGUSR1 and SIGUSR2, SIGUSR2 held back: its handler runs on the main thread, gettid's, with SI_TKILL).
+  4. The signal held back keeps its siginfo: its si_code (SI_TKILL, SI_KERNEL, SI_USER).
+     `mach-arm64-sigtkill` (one thread, both signals by tkill, each handler reads si_code: -6).
   5. rt_tgsigqueueinfo's errors in Linux's order (do_rt_tgsigqueueinfo, a51b's reading): a tgid or tid not positive is EINVAL; then, the siginfo
      read, a kernel's, kill's or tkill's si_code to another thread than the caller is EPERM before the thread is looked for; then a tgid not this
      process or a tid not its thread is ESRCH. `mach-arm64-sigqueueinfo` (tid 0: EINVAL; SI_USER to a pid and tid that name nothing: EPERM;
@@ -35959,12 +35975,13 @@ The rows: `test/core/kernel/llvm-real-runs.tsv`.
     (`bin/ci run test/core/real/floats.c`) prints the same lines byte for byte, so this is C's class `:fenv`
     (`test/c/divergences.edn`: ci's arithmetic keeps no flags, SPEC §12.5; fesetround refuses a direction ci has not, CS34 (a),
     c-left-3-1223), not a gap of the IR's road.
-- **Lua** on llvmi: 15 of its 17 cases equal (version, strings, tables, closures, coroutines, metatables, numbers, errors,
-  script-stdin, expr, args, args-none, args-empty, uncaught, progname). Left out by name until ci-call-types-1223: `files` and
-  `data-stdin`. Both loop in io.lines: the lowering declares getc_unlocked's i32 as `unsigned`, musl's definition returns int,
-  and ci kept the definition's -1 through the caller's declaration, so EOF (4294967295u) never compared equal. C's own route
-  shows it with two declarations alone (`unsigned getc_unlocked(void *)` loops; `int` stops), the cure is ci's call
-  (ci-call-types-1223), and whichever of it and llvm-direct-real lands second puts the two cases back.
+- **Lua** on llvmi: all 17 cases equal (version, strings, tables, closures, coroutines, metatables, numbers, errors, files,
+  script-stdin, data-stdin, expr, args, args-none, args-empty, uncaught, progname). `files` and `data-stdin` were left out by
+  name until ci-call-types-1223: both looped in io.lines, because the lowering declares getc_unlocked's i32 as `unsigned`,
+  musl's definition returns int, and ci kept the definition's -1 through the caller's declaration, so EOF (4294967295u) never
+  compared equal. C's own route shows it with two declarations alone (`unsigned getc_unlocked(void *)` loops; `int` stops).
+  The cure is ci's call (ci-call-types-1223); since it, both run equal on llvmi (llvm-direct-real-1223's merge, the module
+  lowered again and the two cases run on ci at the merge).
 
 ## 58. The native floor (native-floor-1223)
 
@@ -36126,3 +36143,86 @@ What the templates leave here is a measure for whoever writes them, not a cure o
 (ctl-0's in a loop, 24 at run time against the 5 its pin counts in the table), and mem-2's narrow loads and stores (flat.load-bits
 and flat.store-bits). Failing first: the 20 lines "no record" and both controls (18:19 UTC); after, passed (18:20-18:21), and the
 mutant holding without bin's control to another rise's words (refused-load) fails by that control.
+
+## 59. Real programs' IR through the direct emission (llvm-direct-real-1223)
+
+§57's IR (clang 23.1.5 at the pin, mach-real-clang's flags; floats.c, the three spins, zlib 1.2.11 and Lua 5.4.4) taken by the
+direct emission (`arbace.kernel.llvm.emit`, §13.6), with no C in between, where §57 takes it by llvmi's lowering. Decisions here
+are built as recommended, not ruled by the user.
+
+- **The census** (`bin/core-kernel llvm-direct-census IRDIR`; the verb `arbace.kernel.llvm.emit census`): each module of each
+  configuration emitted whole, then each of its functions alone, the module's other definitions made declarations, so a
+  refusal of one function does not hide another's; emission only. Its limits (a reader's C1 and C2): a refusal of the module's
+  own (a global's constant, its data layout) is charged to every function and hides their own, and of one function's several
+  refusals only the first is counted, as the emission stops at it. The table `test/core/kernel/llvm-direct-census.tsv` holds per
+  configuration the modules and functions and how many were emitted, and every refusal by its text with the functions it names
+  (seconds written, never compared; `--record` writes it). Before this branch, at x86_64 -O2: six modules refused, by four
+  names: `llvm.usub.sat.v8i32` (zlib's fill_window and slide_hash, direct/vector), the result of ptrtoaddr (zlib's gz_avail,
+  inflate_fast and inflate, direct/instruction), a getelementptr's `<16 x i64>` index (Lua's ldebug, varinfo, direct/vector), and
+  llvm.acos, llvm.asin and llvm.atan2 (Lua's lmathlib, direct/intrinsic, also at -O0). After it every x86_64 module is emitted
+  whole at both levels (54 modules; 1251 functions at -O0, 788 at -O2). aarch64's IR is emitted too, its data layout neutral to
+  the module (§13.13's layout-neutral?), but for floats, whose long double is fp128 (direct/wide: the type fp128, refused by name).
+- **Cured, failing first** (`test/core/kernel/llvm-real.ll`, its expected output lli's; the base refuses it,
+  `direct/vector: llvm.usub.sat.v8i32`):
+  - the saturating add and sub, scalar and vector: `uadd`, `usub`, `sadd`, `ssub` of `<N x iK>`, K up to 64, lane by lane, each
+    lane the scalar's rule (`sat-node`: the wrapped result, or the bound the exact one passed);
+  - ptrtoaddr: ptrtoint's value, in instructions and constants (§57's reason: ci's pointers are flat addresses);
+  - a getelementptr with a vector base or a vector index (a constant, or a vector value): a vector of addresses, lane by lane,
+    a scalar operand each lane's;
+  - acos, asin, atan, atan2, sinh, cosh, tanh and exp10 of float and double: musl's functions, as the other math intrinsics.
+  A NaN a math function makes itself has the sign its host keys, as §57's NaN rule says: ci and the evaluator give x86-64's
+  default NaN (negative), right for an x86_64 module, and lli on arm64 a positive one (LangRef leaves the sign unspecified; a300's
+  reading, D1: acos at 1+ulp, -1-ulp, 2 and +inf, asin at -1-ulp, acosf(1+ulp), asinf(2)); the fixture holds no such NaN.
+- **Refused by name: an index width other than 64** (a300's D2, a gap from before this branch). A data layout whose address
+  space 0 indexes pointers at other than 64 bits (`p:64:64:64:32`; the index width is the pointer's size when the spec omits it)
+  in a module with a getelementptr or a ptrtoaddr: LLVM computes a getelementptr's offset at the index width (an i64 index
+  4294967301 is 5: llubi 23.1.5, and instcombine's shl 32 and ashr 32) and ptrtoaddr's result is that wide, where ci computes at
+  64. The emitter took it and gave 4294967301; now it is refused, direct/datalayout (`test/core/kernel/llvm-dl-index32.ll`,
+  required refused, as llvm-dl32-ptr.ll; the control layout-any emits both). llvm-dl32.ll (i686's layout, its index 32 bits
+  wide) has no getelementptr and stays emitted. As LLVM reads a layout, an address space's last spec wins and one with none
+  takes address space 0's; the check takes each address space a getelementptr or a ptrtoaddr names (`ptr` 0, `ptr
+  addrspace(N)` N) at its last spec (a reader's D2a to D2c, each failing first): `p:64:64:64:64-p0:64:64:64:32` was emitted
+  where llubi gives `gi 5`, now refused (`llvm-dl-index-last.ll`); `p0:64:64:64:32-p:64:64:64:64` was refused where llubi
+  gives `gi 4294967301`, now emitted and run on ci and the evaluator to that line (`llvm-dl-index64.ll`); `p1:64:64:64:32`
+  with a getelementptr on `ptr addrspace(1)` was emitted where llubi gives `a1 5`, now refused, "in address space 1"
+  (`llvm-dl-index-as1.ll`). The two refused are required refused, and layout-any emits them.
+- **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
+  llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
+  operands' lane 0); each fails the fixture on ci and on the evaluator.
+
+### 59.1 The direct road's runs
+
+§57.1's linked x86_64 -O2 modules emitted by the direct emission, linked with the layer's and musl's fragments, and run by flat's
+runner (`flatrun --nodes`), each case in a directory of its own holding a copy of the program's data, held to §57.1's
+reference on stdout, stderr, the status and the files. The rows: `test/core/kernel/llvm-direct-runs.tsv`.
+
+- **example**: both cases equal (the module §57.1's composed path could not build, the direct emitter refusing it then).
+- **minigzip**: all 12 cases equal.
+- **floats**: status, stdout, stderr and files byte for byte the composed path's (run beside it) and llvmi's, so §57.1's classes
+  hold: 8 stdout lines, 3 poison-fptoui and 5 fenv.
+- **Lua** (its linked program 4,016,905 bytes, past DIRECT_MAX_NODES: run and not judged by CR2, its node program written under
+  `DIRECT_HEAVY_NODES=1`, which llvm-direct never sets): all 17 cases equal, `files` and `data-stdin` among them. §57.1's
+  crossing (getc_unlocked's int -1 read through the lowering's `unsigned` declaration, until ci-call-types-1223) is not the
+  direct road's: the emitter calls musl's getc_unlocked with the IR's own i32 and compares it as i32, so io.lines stops at EOF.
+  Four cases (`coroutines`, `metatables`, `errors`, `uncaught`) failed first, each with status 139 and `flatrun: fault: longjmp
+  to a frame that returned`: Lua's error recovery (luaD_rawrunprotected) calls setjmp, `returns_twice`, which the emission
+  called as a plain function, where ci's setjmp is a statement of its function (SjStmt, SjBody), so the longjmp found a frame
+  that had returned. **Cured**: a call of setjmp, `_setjmp`, `sigsetjmp` or `__sigsetjmp` is its own `sj` statement (a code
+  past the blocks' labels, which a longjmp re-enters) and the function's body an `sjbody`, as C's builder makes them. The row
+  `test/core/kernel/llvm-setjmp.ll` (a setjmp then a longjmp from two frames down, twice; `_setjmp` taken again in a loop over
+  four longjmps; a longjmp of 0), its expected output lli's, failed first (status 139 on ci and on the evaluator) and now runs
+  its own on both; the control `sj-plain` (setjmp a plain call) fails it.
+- **setjmp other than called directly** (a reader's SJ2 and SJ3). A call through a load of a global whose initializer is one of
+  those functions (C's `static int (*sj)(jmp_buf) = setjmp;`, the rule of C's builder's setjmp-aliases) and an invoke of one
+  are setjmp statements too, the invoke's statements (its call and its edges) inside the `sj`. Before, each was a plain call
+  and its longjmp found a frame that had returned (status 139 on both). The row `test/core/kernel/llvm-setjmp-via.ll` (the
+  alias's setjmp with longjmps of 6 and 0, the invoke's with 9), its expected output lli's, failed first so and now runs its own
+  on both; `sj-plain` fails it. A setjmp called through any other pointer stays a plain call: on ci a longjmp to it ends the
+  program by name (ci-setjmp-plain-1223), never a restart of the function's body. The shapes a reader of this found missed (a
+  bitcast or addrspacecast of @setjmp, an alloca'd local, a select or a phi, a table in a global) are missed by C's rule too and
+  are such pointers; a musttail call of setjmp belongs to the frame that returns, so a later longjmp ends as one to "a frame that
+  returned" (undefined in C).
+- **Cost**, floats' module, which both roads take: the direct emission makes its fragment in 0.10 to 0.17 s (three runs, warm),
+  the composed path (llvmi's lowering to C, C's read and check, C's fragment) in 3.1 to 3.8 s; the linked programs (musl's parts
+  in both) raise to 135,965 operations direct and 139,062 composed (16.3 and 16.6 million characters), the direct module's own
+  fragment 2,402 operations.
