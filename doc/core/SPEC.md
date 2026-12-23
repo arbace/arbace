@@ -35016,3 +35016,31 @@ the composed path and held to mach-real's records. Decisions here are built as r
   3.75) a segmentation fault in sum, `va-arg-aarch64.ll` (AAPCS64's va_list made by hand; lli 42) one in first. Nothing else a
   triple settles needs a refusal: byval, sret, char's sign and AAPCS's struct coercions are in the IR, i128's alignment is the
   data layout's (`layout-neutral?`), long double an explicit fp128 or x86_fp80, inline asm refused by name already.
+
+### 57.1 The runs
+
+x86_64's -O2 modules of each program linked by the pinned llvm-link into one module, lowered whole by llvmi (`bin/llvmi lower`,
+then `bin/ci nodes` and flat's runner) and by the composed path (`arbace.kernel.llvm.emit direct`), each case in a directory of its
+own holding a copy of the program's data and held to the reference: stdout, stderr, the status and the files the directory holds
+afterwards. The references: main's records of the amd64 processor for floats, example and minigzip; for Lua the arm64
+processor's (mach-real's `lua` at -O2 over `test/core/real/lua.cases`), since none of its cases prints what the target settles.
+The rows: `test/core/kernel/llvm-real-runs.tsv`.
+
+- **example** on llvmi: both cases equal. The composed path does not build it: the direct emitter refuses by name
+  (`direct/vector: llvm.usub.sat.v8i32`), recorded as refused.
+- **minigzip** on llvmi: all 12 cases equal (gzip at three levels and three strategies, to stdout and through stdio, gunzip
+  three ways, a missing file's status 1).
+- **floats** on llvmi and on the composed path, the same output: status 7, stderr and files equal; 8 stdout lines differ, each in
+  a class:
+  - *poison-fptoui* (3 lines): `(unsigned long)x` of 1e300, 1e22 and inf. LangRef: fptoui of a value that does not fit is
+    poison (C: undefined, C23 6.3.1.4). The processor prints 9223372036854775808, ci 0.
+  - *fenv* (5 lines): the three rounding directions other than to nearest, and FE_DIVBYZERO after 1/0.0. C's own route on ci
+    (`bin/ci run test/core/real/floats.c`) prints the same lines byte for byte, so this is C's class `:fenv`
+    (`test/c/divergences.edn`: ci's arithmetic keeps no flags, SPEC §12.5; fesetround refuses a direction ci has not, CS34 (a),
+    c-left-3-1223), not a gap of the IR's road.
+- **Lua** on llvmi: 15 of its 17 cases equal (version, strings, tables, closures, coroutines, metatables, numbers, errors,
+  script-stdin, expr, args, args-none, args-empty, uncaught, progname). Left out by name until ci-call-types-1223: `files` and
+  `data-stdin`. Both loop in io.lines: the lowering declares getc_unlocked's i32 as `unsigned`, musl's definition returns int,
+  and ci kept the definition's -1 through the caller's declaration, so EOF (4294967295u) never compared equal. C's own route
+  shows it with two declarations alone (`unsigned getc_unlocked(void *)` loops; `int` stops), the cure is ci's call
+  (ci-call-types-1223), and whichever of it and llvm-direct-real lands second puts the two cases back.
