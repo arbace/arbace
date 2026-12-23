@@ -37,8 +37,9 @@ class Stm:
                 out += x
             elif x[0] == "e":
                 out += self.expr(x[1])
-            else:  # a block on lines of its own, at the column where it stands
+            else:  # a block on lines of its own, at the column of the line it stands in
                 col = out[out.rfind("\n") + 1:]
+                col = col[:len(col) - len(col.lstrip())]
                 out += ("\n" + col).join(self.nonlocals(x[1]) + self.block(x[1]) if x[0] == "nb" else self.block(x[1]) or [self.PASS])
         return out
 

@@ -7,7 +7,8 @@
 # Usage: bin/core-kernel managed-diff --lang L [--seeds LO-HI] [--bundle N] [--jobs N] [--roads R,...] [--files LIST] [--no-extra]
 #          the programs LO..HI (default 1-100), N a file (default 25), LIST's files (a path a line) in place of the generator's.
 #          No road is right by itself: a difference is read by the language's definition. A road's run that ends early loses the
-#          programs after the one it ended in: they run again without it. A refusal by name is counted, no fault.
+#          programs after the one it ended in: they run again without it. A refusal by name is counted, no fault,
+#          as is a function left to the crop's interpreter (left).
 #        bin/core-kernel managed-diff check [LANG...]
 #          the committed programs (test/core/diff/managed/LANG.EXT) over every road against their recorded output (LANG.out), and
 #          each language's mutants (MANAGEDC_MUTANT) found
@@ -44,6 +45,8 @@ go() {
   echo "$st" > "$o.st"
 }
 refused() { mkdir -p "$w/out/$1"; rm -f "$w/out/$1/$2.st"; tr '\n\t' '  ' <<< "$3" | cut -c1-300 > "$w/out/$1/$2.refused"; }
+# left ROAD ID WHY: a part of the program ran on the crop's interpreter; its output is judged all the same
+left() { mkdir -p "$w/out/$1"; tr '\n\t' '  ' <<< "$3" | cut -c1-300 > "$w/out/$1/$2.left"; }
 # each FN: FN ID for every id, $jobs at once
 each() { local f=$1 i; while read -r i; do while [ "$(jobs -rp | wc -l)" -ge "$jobs" ]; do wait -n; done; $f "$i" & done; wait; }
 
@@ -124,7 +127,7 @@ python_own() { python_side own "$1" ""; }
 python_eval() {
   local f; grep -q $'\tunit$' "$w/core/$1.d/index.tsv" || { refused eval "$1" "$(cut -f3 "$w/core/$1.d/index.tsv" | head -1)"; return; }
   python_side eval "$1" "$(py_store_index "$1" "$w/core/$1.d/index.tsv")"
-  f=$(awk '$1 == "pyi" || $1 == "nounit"' "$w/out/eval/$1.log" | head -1); [ -z "$f" ] || refused eval "$1" "$f"
+  f=$(awk '$1 == "pyi" || $1 == "nounit"' "$w/out/eval/$1.log" | head -1); [ -z "$f" ] || left eval "$1" "$f"
 }
 python_compiled() {
   local e=$root/.tmp/core-python/mc/d_$1
@@ -156,8 +159,8 @@ js_eval() {
   (export CORE_JS_UNITS=$w/core/$1.index CORE_JS_LOG=$w/core/$1.log; go eval "$1" "$root/.tmp/core-js/jscore" run --zone utc "$w/src/$1.js")
   js_left eval "$1"
 }
-# js_left ROAD ID: refused when a function of the program ran on jsi's machine
-js_left() { local n; n=$(sed -n 's/^jsi aot: interp-static \([0-9]*\) .*/\1/p' "$w/out/$1/$2.err" | tail -1); [ "${n:-0}" = 0 ] || refused "$1" "$2" "$n functions on jsi's machine: $(grep '^jsi ' "$w/core/$2.log" 2> /dev/null | head -1)"; }
+# js_left ROAD ID: left when a function of the program ran on jsi's machine
+js_left() { local n; n=$(sed -n 's/^jsi aot: interp-static \([0-9]*\) .*/\1/p' "$w/out/$1/$2.err" | tail -1); [ "${n:-0}" = 0 ] || left "$1" "$2" "$n functions on jsi's machine: $(grep '^jsi ' "$w/core/$2.log" 2> /dev/null | head -1)"; }
 js_compiled() {
   local m=$root/.tmp/core-js/mc d st=0; mkdir -p "$m"; rm -rf "${m:?}/d_$1".d.*
   MANAGED_JS_KEEP=1 "$root/bin/lib/core/managed-js" -o "d_$1" "$w/src/$1.js" > "$w/exe/$1.log" 2>&1 || st=$?
@@ -188,7 +191,7 @@ haskell_eval() {
   local o=$w/core/$1 x; [ -d "$o/stg" ] || return 0; : > "$o/core.log"
   haskell_run eval "$1" "$HS_EXE" CORE_HASKELL_UNITS="$w/hs" CORE_HASKELL_LOG="$o/core.log" HSI_AOT_MODULES="$o/entered.eval"
   x=$({ awk '$1 == "hsi" && $2 == "main:Main"' "$o/core.log"; grep '^core main:Main ' "$o/core.log" | cut -d' ' -f2- | LC_ALL=C sort -u | LC_ALL=C comm -13 - <(grep '^main:Main ' "$o/entered.eval" | LC_ALL=C sort -u) | sed 's/$/ not on the evaluator/'; } | head -1)
-  [ -z "$x" ] || refused eval "$1" "$x"
+  [ -z "$x" ] || left eval "$1" "$x"
 }
 haskell_compiled() {
   local o=$w/core/$1 l=$root/.tmp/core-mchs/lists x; [ -d "$o/stg" ] || return 0
@@ -199,7 +202,7 @@ haskell_compiled() {
   if "$root/bin/lib/core/managed-haskell" -o "$w/exe/d_$1" "$o" > "$w/exe/$1.log" 2>&1; then
     haskell_run compiled "$1" "$w/exe/d_$1" MC_INSTALLED="$o/installed" HSI_AOT_MODULES="$o/entered.mc"; rm -f "$w/exe/d_$1"
     x=$(LC_ALL=C comm -23 <(grep '^main:Main ' "$o/entered.mc" | LC_ALL=C sort -u) <(LC_ALL=C sort -u "$o/installed") | head -1)
-    [ -z "$x" ] || refused compiled "$1" "$x on hsi's interpreter"
+    [ -z "$x" ] || left compiled "$1" "$x on hsi's interpreter"
   else refused compiled "$1" "$(grep -v '^$' "$w/exe/$1.log" | tail -1)"; fi
 }
 run_haskell() {
@@ -226,6 +229,7 @@ judge() {
     for r in own eval compiled; do
       want $r || continue
       if [ -f "$w/out/$r/$i.refused" ]; then printf '%s\t%s\trefused\t%s\n' $r "$i" "$(cat "$w/out/$r/$i.refused")"; continue; fi
+      [ ! -f "$w/out/$r/$i.left" ] || printf '%s\t%s\tleft\t%s\n' $r "$i" "$(cat "$w/out/$r/$i.left")"
       [ -f "$w/out/$r/$i.st" ] || { printf '%s\t%s\tnot-run\t\n' $r "$i"; continue; }
       st=$(cat "$w/out/$r/$i.st"); [ "$ref" != "$w/out/$r" ] || [ "$st" != 0 ] || continue
       awk -v road=$r -v st="$st" -v again="$w/again" -v why="$(grep -m1 . "$w/out/$r/$i.err" | tr '\t' ' ' | cut -c1-160)" -v seeds="$(cat "$w/src/$i.seeds")" -v OFS='\t' '
