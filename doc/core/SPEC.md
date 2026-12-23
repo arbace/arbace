@@ -32594,7 +32594,7 @@ entry that no longer occurs fails the check as well. `gaps` prints the present c
 | `operand KIND` | an operand of a step whose value the judge does not know |
 | `kind KIND` | a kind without a case |
 
-Now (amd64 104 templates of the 916 the enumeration gives, arm64 75 of 927; the points, forms and operands beside them):
+Now (amd64 104 templates of the 916 the enumeration gives, arm64 75 of 944; the points, forms and operands beside them):
 
 | why | amd64 | arm64 |
 |---|---|---|
@@ -32623,7 +32623,7 @@ Now (amd64 104 templates of the 916 the enumeration gives, arm64 75 of 927; the 
 | a conversion the emitter leaves to the evaluator | 97 forms | 95 forms |
 | a label's address, which only a computed goto uses | 1 kind | 1 kind |
 | a return's value at Go's exit: it is held to the evaluator's where Go reads it, not as an operand | 20 operands | 20 operands |
-| an executable leaves a NaN's bits to the processor (CR12-P65) | - | 28 NaNs |
+| an executable leaves the bits of a NaN it computes to the processor (CR12-P65) | - | 23 NaNs |
 | an operation the emitter has not the temporaries for | 4 forms | - |
 | the value of a step's operand is another operation's of the case, which the evaluator's record does not have | 60 operands | 60 operands |
 | wide arithmetic past 128 bits the emitter leaves to the evaluator | 16 forms | 24 forms |
@@ -32655,10 +32655,15 @@ branch made unconditional, 76 of 126 `ld` forms wrong; `gen-shift` refusing `<<`
   no C program reaches it, as the C front end has no `fetch_max`.
   Seen on hardware (an arm64 host, 2026-12-23): six `seq_cst` operations, max and min at i8 and u8, whose operands have bits above the type, leave 91 128 91 5 127 91 as the evaluator
   does; the emitter before the cure left 255 91 5 91 127 91. The program is `test/core/exe/atomnarrow.core`, an arm64 row of `native-exe-sample`.
+- **arm64, an executable's float moved** (CRS23-A9-B13): loaded, stored or given as an argument in memory, it went between its 32 bits and the slot's double by `fcvt`, which makes a
+  signaling NaN quiet; gcc's `ldr s` and `str s` keep the bits, and so did amd64's emitter. Cured (`f32-move!`, a NaN by its bits); an image, whose NaN there is the step, is unchanged.
+  The other moves had it right: a result, a value held, spilled, yielded or copied goes as the slot's 64 bits. The judge had let it pass as the processor's NaN (B6), and no load's point was a signaling NaN; now
+  only `fbin` and `r32`, which compute, may differ in a NaN's bits, and the emitter before the cure is refused at a load, a store and a call. The program is `test/core/exe/floatmoves.c`, a row of
+  `native-exe-sample` on both sets, whose callees print the bits: every line with a signaling NaN was wrong on arm64 before.
 - **amd64, float results without the register allocator** (`--no-regs`): the table's bodies were refused. Cured.
 
-Measured 2026-12-23 (stage 0, eight threads, a loaded host): both sets, with amd64's sample made again, 12 min 50 s of wall and 78 minutes of processor time, 3.7 GiB (at GOMEMLIMIT 2 GiB the collector takes most of the time). Calls and x87's values, the last added, found no
-fault of a template.
+Measured 2026-12-23 (stage 0, eight threads, a loaded host): both sets, with amd64's sample made again, 12 min 50 s of wall and 78 minutes of processor time, 3.7 GiB (at GOMEMLIMIT 2 GiB the collector takes most of the time). x87's values found no fault of a template,
+the calls the one above. The table is of that run, before `f32-move!`, whose 17 templates on arm64 (869 of 944 judged now) the sample executes.
 
 | | cases | forms | points | judged | of them the evaluator faults | through its step | not judged | wrong | templates judged |
 |---|---|---|---|---|---|---|---|---|---|
@@ -32676,14 +32681,14 @@ It is evidence at the points tried, and as good as the meaning table: a fault th
 | CRS23-A9-B3 | the clobbers are the emitter's free lists at the instruction | a declared list a template | nothing to keep in step by hand, and it is per instruction, not per template |
 | CRS23-A9-B4 | a step's exit is judged and the run goes on from the step's value | the exit counted as agreement | a template that always asks would otherwise pass |
 | CRS23-A9-B5 | what is not judged is held to a list by count, both ways | a printed number | a template that stops being judged is a failure, not a smaller number |
-| CRS23-A9-B6 | in an executable a NaN's bits are not compared, only that it is one | exact bits | CR12-P65 leaves them to the processor; an image's are compared exactly |
+| CRS23-A9-B6 | in an executable the bits of a NaN that an operation computes (`fbin`, `r32`) are not compared, only that it is one | exact bits | CR12-P65 leaves them to the processor; an image's, and a moved float's, are compared exactly |
 | CRS23-A9-B7 | `run` holds one thread's reservation | A8-B5's exclusive pairs not run | an atomic's loop is the program A8-B5 asks for, and one thread's store always succeeds |
 | CRS23-A9-B8 | two or three modes a case, in turn | every mode of every case | a third of the time; `--all` has the rest |
 | CRS23-A9-B9 | `:full` has a sample, made from a whole run and kept as data; the whole is `:weekly` | the whole in `:full`; every Nth case | the whole's 47 minutes and more of processor time a set do not belong in `:full`; every Nth case would miss templates, a cover misses none |
 | CRS23-A9-B10 | a caller is judged with a stand-in for its callee, which works from the frame alone | the callee's emitted code run after it | a fault that a caller and a callee share (both a slot off) would not show; and a real callee changes few of the registers it may |
 | CRS23-A9-B11 | what a callee must keep is a short list of each set's (`:callee`), all else is changed | a list of what it may change | a register nobody thought of is then changed, not kept |
 | CRS23-A9-B12 | a callee is judged by what its caller finds, the evaluator calling the same function | its `return` as a step | the step is Go's alone; the native return is the template |
-| CRS23-A9-B13 | arm64's executable makes a signaling NaN quiet when it is a float argument in memory; not a fault, counted (`nan call`) | cured as amd64's, which keeps the bits | B6 and CR12-P65: an executable's NaN bits are the processor's |
+| CRS23-A9-B13 | a float moved keeps its 32 bits in arm64's executable; first counted as the processor's (`nan call`), then held a fault and cured (§48.5) | a signaling NaN made quiet, counted | CR12-P65 speaks of operations; a move is none, and gcc's keeps the bits |
 | CRS23-A9-B14 | the runtime's x87 routines of arm64 are judged at the sites that call them, their registers their own (`:scratch`) | as routines by themselves | they are written into each function that uses them (`epilogue!`) |
 | CRS23-A9-B15 | an executable's division of more than 64 bits is judged at one of its points in 6, of 1,024 bits in 24 | all of them | its routine goes bit by bit, 300,000 instructions at 1,024 bits |
 | CRS23-A9-B16 | the x87's state between two operations is empty, its control word any and kept | only Linux's word | a template that sets a word must put back the one it found |
