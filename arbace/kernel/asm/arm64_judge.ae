@@ -135,6 +135,20 @@
   {32 [[0 0x80000000 0x7f800000 0xff800000 0x7f800001 0x7fc00000 0x3f000000] [0x3f400000 0x7f7fffff 0x5f000000 0x33800000 0x00400000]]
    64 [[0 Long/MIN_VALUE 0x7ff0000000000000 -0x10000000000000 0x7ff0000000000001 0x7ff8000000000000 0x3fe0000000000000]
        [0x3fe8000000000000 0x7fefffffffffffff 0x43e0000000000000 0x3ca0000000000000 0x0008000000000000]]})
+(def ^:private edge-turn
+  "The edge turn's floats (§47.6), by width: the integers' bounds and the greatest float below each (2^31, 2^32, 2^63, 2^64), the least
+  bounds and the float beyond (-2^31, -2^63), -1, and NaNs of a full payload, negative and positive, signalling and quiet: what a
+  conversion's bound one ulp off and a NaN's sign or payload bit lost answer differently (rv-crs23-a8-2, finding 1)."
+  {32 [0xffbfffff 0xffffffff 0x4effffff 0x4f000000 0x4f7fffff 0x4f800000 0x5effffff 0x5f000000 0x5f7fffff 0x5f800000 0xcf000000 0xcf000001
+       0xdf000000 0xdf000001 0xbf800000 0x7fbfffff]
+   64 [-0x8000000000001 -1 0x41dfffffffffffff 0x41e0000000000000 0x41efffffffffffff 0x41f0000000000000 0x43dfffffffffffff
+       0x43e0000000000000 0x43efffffffffffff 0x43f0000000000000 -0x3e20000000000000 -0x3e1fffffffe00000 -0x3c20000000000000
+       -0x3c1fffffffffffff -0x4010000000000000 0x7ff7ffffffffffff]})
+(def ^:private ^:dynamic *edge*
+  "nil, or in an edge turn's choice the number of its first state: the K-th state's I-th read S or D float is the edge turn's (K + I)-th."
+  nil)
+(defn- reads-float? "Whether the record has an S or D register operand." [insn]
+  (boolean (some #(re-find #"^FPR(32|64)" (str (class-of (:type %)))) (d/slots-of insn))))
 (defn- directed-float
   "The I-th read float's bits of width W in the G-th directed state: below 49, G's digits d0 d1 in base 7 give the I-th the first seven's
   (d0 + I d1) mod 7, an orthogonal array, so that every two floats meet in every pair; from 49 on, the five's (G + I) mod 5."
@@ -257,6 +271,16 @@
                                        (assoc rs c (with-low (get rs c) w (directed-float w g i))))
                            "Q" rs
                            (assoc rs c (directed-number 64 g i))))
+                       rs (map-indexed vector (read-cells rs ss))))
+             rs)
+        ;; an edge turn's state (§47.6): each read S or D float the edge turn's, the other operands as drawn
+        rs (if *edge*
+             (let [named-as (fn [c] (some #(when (= c (cell-of t %)) (subs (str %) 0 1)) ops))]
+               (reduce (fn [rs [i c]]
+                         (case (named-as c)
+                           ("S" "D") (let [w (if (= "S" (named-as c)) 32 64) xs (edge-turn w)]
+                                       (assoc rs c (with-low (get rs c) w (nth xs (mod (+ (long *edge*) (long g) (long i)) (count xs))))))
+                           rs))
                        rs (map-indexed vector (read-cells rs ss))))
              rs)
         rs (assoc rs 'SP (+ (long scratch) 128) 'TPIDR_EL0 (number r))
@@ -384,7 +408,15 @@
                                        (nth xs (mod (quot (long directed) 2) (count xs)))))
                             fixed (:ops at)
                             c (choice t (Random. (hash (if directed [seed insn :directed directed] [seed insn i]))) insn place n directed fixed)]
-                        (if (map? c) (recur (inc i) (+ place per) (conj cs c) why) (recur (inc i) place cs c))))))]
+                        (if (map? c) (recur (inc i) (+ place per) (conj cs c) why) (recur (inc i) place cs c))))))
+                ;; then the edge turn (§47.6) of a record with an S or D operand: choices of N states until every edge float was read
+                [cs place] (if (and (seq cs) (reads-float? insn))
+                             (loop [j 0 cs cs place place]
+                               (if (>= (* j (long n)) (count (edge-turn 64)))
+                                 [cs place]
+                                 (let [c (binding [*edge* (* j (long n))] (choice t (Random. (hash [seed insn :edge j])) insn place n nil nil))]
+                                   (if (map? c) (recur (inc j) (conj cs c) (+ (long place) (long per))) (recur (inc j) cs place)))))
+                             [cs place])]
             (if (seq cs)
               (let [u (unmet (corners-of (concat (get ps insn) cs)))]
                 (recur more place (into out cs) none (if (seq u) (assoc gaps insn (vec u)) gaps)))
@@ -609,6 +641,14 @@
      ["saturation" "fcvtzs without its saturation" ["FCVTZSUXDr"] (definition 'to-int '(if (nan? F a) 0 (ftoi T F a))) nil]
      ["upper" "an S write keeps the rest of its Q register" ["FADDSrr"] (fn [t] (reduce #((view %2 :keep) %1) t (map #(symbol (str "S" %)) (range 32)))) nil]
      ["floor" "frintm to nearest" ["FRINTMDr"] (definition 'floor '(rint F a)) nil]
+     ;; rv-crs23-a8-2's finding 1: a bound one ulp low, a NaN's payload bit and sign; the edge turn's values find them (§47.6)
+     ["bound-ulp" "fcvtzs's bound one ulp below 2^63" ["FCVTZSUXDr"] #(assoc-in % [:rows "FCVTZSUXDr" 0 :params 'hi] 0x43dfffffffffffff) nil]
+     ["ubound-ulp" "fcvtzu's bound one ulp below 2^64" ["FCVTZUUXDr"] #(assoc-in % [:rows "FCVTZUUXDr" 0 :params 'hi] 0x43efffffffffffff) nil]
+     ["wbound-ulp" "fcvtzs's bound to W one ulp below 2^31" ["FCVTZSUWSr"] #(assoc-in % [:rows "FCVTZSUWSr" 0 :params 'hi] 0x4effffff) nil]
+     ["nan-down-bit" "fcvt to S of a NaN loses the payload's bit 50" ["FCVTSDr"]
+      (definition 'nan-down '(or u32 (or u32 (shl u32 (bit a 63) 31) 0x7fc00000) (cv u32 (and u64 (shr u64 a 29) 0x1fffff)))) nil]
+     ["nan-up-sign" "fcvt to D of a NaN drops its sign" ["FCVTDSr"]
+      (definition 'nan-up '(or u64 (or u64 (shl u64 0 63) 0x7ff8000000000000) (shl u64 (and u64 a 0x3fffff) 29))) nil]
      ;; the vector registers and dc zva (§47.5)
      ["qpair" "STPQi's first register stored in place of the second's" ["STPQi"] #(replaced % "STPQi" '[st T (add u64 p n)] '(st T (add u64 p n) v)) nil]
      ["dup" "a byte put in the lower half of the vector alone" ["DUPv16i8gpr"] #(replaced % "DUPv16i8gpr" '[set d] '(set d (wide u64 b))) nil]

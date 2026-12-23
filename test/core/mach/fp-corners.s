@@ -5,8 +5,11 @@
 # fsqrt of +inf, a sNaN, a negative and -0; a sum's overflow (OF and NX) and inf - inf (NV); feq, flt and fle both ways and
 # with NaNs; fsw and fsd of an unboxed cell; then fflags' accrual: NX then an exact
 # operation (112), DZ then NX (113), and every flag set before an operation of each F and D kind (114). Singles are
-# NaN-boxed. The exit status 0, or the failing step's number
+# NaN-boxed. Then (115 to 178) the conversions to an integer of the floats one ulp below 2^31, 2^32, 2^63 and 2^64 in RTZ and RNE
+# (fcvt.wu.d of the double below 2^32 is 0xffffffff in RTZ, but in RNE 2^32, saturated with NV), and (179 to 186) NaNs of a full payload, negative:
+# fclass, fcvt.s.d and fcvt.d.s (the canonical NaN), and an integer conversion. The exit status 0, or the failing step's number
 # exit: 0
+	.option	arch, +m, +a, +f, +d, +c
 	.text
 	.globl	_start
 _start:
@@ -1418,6 +1421,802 @@ _start:
 	li	t5, 31
 	bne	t3, t5, fail
 	fsflags	zero
+	# 115: fcvt.w.s of 2^31 less an ulp, rtz
+	li	s4, 115
+	li	t0, 0xffffffff4effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffff80
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 116: fcvt.w.s of 2^31 less an ulp, rne
+	li	s4, 116
+	li	t0, 0xffffffff4effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffff80
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 117: fcvt.w.s of 2^32 less an ulp, rtz
+	li	s4, 117
+	li	t0, 0xffffffff4f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 118: fcvt.w.s of 2^32 less an ulp, rne
+	li	s4, 118
+	li	t0, 0xffffffff4f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 119: fcvt.w.s of 2^63 less an ulp, rtz
+	li	s4, 119
+	li	t0, 0xffffffff5effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 120: fcvt.w.s of 2^63 less an ulp, rne
+	li	s4, 120
+	li	t0, 0xffffffff5effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 121: fcvt.w.s of 2^64 less an ulp, rtz
+	li	s4, 121
+	li	t0, 0xffffffff5f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 122: fcvt.w.s of 2^64 less an ulp, rne
+	li	s4, 122
+	li	t0, 0xffffffff5f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 123: fcvt.wu.s of 2^31 less an ulp, rtz
+	li	s4, 123
+	li	t0, 0xffffffff4effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffff80
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 124: fcvt.wu.s of 2^31 less an ulp, rne
+	li	s4, 124
+	li	t0, 0xffffffff4effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffff80
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 125: fcvt.wu.s of 2^32 less an ulp, rtz
+	li	s4, 125
+	li	t0, 0xffffffff4f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xffffffffffffff00
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 126: fcvt.wu.s of 2^32 less an ulp, rne
+	li	s4, 126
+	li	t0, 0xffffffff4f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0xffffffffffffff00
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 127: fcvt.wu.s of 2^63 less an ulp, rtz
+	li	s4, 127
+	li	t0, 0xffffffff5effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xffffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 128: fcvt.wu.s of 2^63 less an ulp, rne
+	li	s4, 128
+	li	t0, 0xffffffff5effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0xffffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 129: fcvt.wu.s of 2^64 less an ulp, rtz
+	li	s4, 129
+	li	t0, 0xffffffff5f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xffffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 130: fcvt.wu.s of 2^64 less an ulp, rne
+	li	s4, 130
+	li	t0, 0xffffffff5f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0xffffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 131: fcvt.l.s of 2^31 less an ulp, rtz
+	li	s4, 131
+	li	t0, 0xffffffff4effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffff80
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 132: fcvt.l.s of 2^31 less an ulp, rne
+	li	s4, 132
+	li	t0, 0xffffffff4effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffff80
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 133: fcvt.l.s of 2^32 less an ulp, rtz
+	li	s4, 133
+	li	t0, 0xffffffff4f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xffffff00
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 134: fcvt.l.s of 2^32 less an ulp, rne
+	li	s4, 134
+	li	t0, 0xffffffff4f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0xffffff00
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 135: fcvt.l.s of 2^63 less an ulp, rtz
+	li	s4, 135
+	li	t0, 0xffffffff5effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffff8000000000
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 136: fcvt.l.s of 2^63 less an ulp, rne
+	li	s4, 136
+	li	t0, 0xffffffff5effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffff8000000000
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 137: fcvt.l.s of 2^64 less an ulp, rtz
+	li	s4, 137
+	li	t0, 0xffffffff5f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 138: fcvt.l.s of 2^64 less an ulp, rne
+	li	s4, 138
+	li	t0, 0xffffffff5f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 139: fcvt.lu.s of 2^31 less an ulp, rtz
+	li	s4, 139
+	li	t0, 0xffffffff4effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffff80
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 140: fcvt.lu.s of 2^31 less an ulp, rne
+	li	s4, 140
+	li	t0, 0xffffffff4effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffff80
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 141: fcvt.lu.s of 2^32 less an ulp, rtz
+	li	s4, 141
+	li	t0, 0xffffffff4f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xffffff00
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 142: fcvt.lu.s of 2^32 less an ulp, rne
+	li	s4, 142
+	li	t0, 0xffffffff4f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0xffffff00
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 143: fcvt.lu.s of 2^63 less an ulp, rtz
+	li	s4, 143
+	li	t0, 0xffffffff5effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffff8000000000
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 144: fcvt.lu.s of 2^63 less an ulp, rne
+	li	s4, 144
+	li	t0, 0xffffffff5effffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffff8000000000
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 145: fcvt.lu.s of 2^64 less an ulp, rtz
+	li	s4, 145
+	li	t0, 0xffffffff5f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xffffff0000000000
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 146: fcvt.lu.s of 2^64 less an ulp, rne
+	li	s4, 146
+	li	t0, 0xffffffff5f7fffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.s	t4, ft0, rne
+	frflags	t3
+	li	t5, 0xffffff0000000000
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 147: fcvt.w.d of 2^31 less an ulp, rtz
+	li	s4, 147
+	li	t0, 0x41dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 1
+	bne	t3, t5, fail
+	# 148: fcvt.w.d of 2^31 less an ulp, rne
+	li	s4, 148
+	li	t0, 0x41dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 149: fcvt.w.d of 2^32 less an ulp, rtz
+	li	s4, 149
+	li	t0, 0x41efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 150: fcvt.w.d of 2^32 less an ulp, rne
+	li	s4, 150
+	li	t0, 0x41efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 151: fcvt.w.d of 2^63 less an ulp, rtz
+	li	s4, 151
+	li	t0, 0x43dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 152: fcvt.w.d of 2^63 less an ulp, rne
+	li	s4, 152
+	li	t0, 0x43dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 153: fcvt.w.d of 2^64 less an ulp, rtz
+	li	s4, 153
+	li	t0, 0x43efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 154: fcvt.w.d of 2^64 less an ulp, rne
+	li	s4, 154
+	li	t0, 0x43efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 155: fcvt.wu.d of 2^31 less an ulp, rtz
+	li	s4, 155
+	li	t0, 0x41dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 1
+	bne	t3, t5, fail
+	# 156: fcvt.wu.d of 2^31 less an ulp, rne
+	li	s4, 156
+	li	t0, 0x41dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0xffffffff80000000
+	bne	t4, t5, fail
+	li	t5, 1
+	bne	t3, t5, fail
+	# 157: fcvt.wu.d of 2^32 less an ulp, rtz
+	li	s4, 157
+	li	t0, 0x41efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xffffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 1
+	bne	t3, t5, fail
+	# 158: fcvt.wu.d of 2^32 less an ulp, rne
+	li	s4, 158
+	li	t0, 0x41efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0xffffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 159: fcvt.wu.d of 2^63 less an ulp, rtz
+	li	s4, 159
+	li	t0, 0x43dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xffffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 160: fcvt.wu.d of 2^63 less an ulp, rne
+	li	s4, 160
+	li	t0, 0x43dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0xffffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 161: fcvt.wu.d of 2^64 less an ulp, rtz
+	li	s4, 161
+	li	t0, 0x43efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xffffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 162: fcvt.wu.d of 2^64 less an ulp, rne
+	li	s4, 162
+	li	t0, 0x43efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.wu.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0xffffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 163: fcvt.l.d of 2^31 less an ulp, rtz
+	li	s4, 163
+	li	t0, 0x41dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 1
+	bne	t3, t5, fail
+	# 164: fcvt.l.d of 2^31 less an ulp, rne
+	li	s4, 164
+	li	t0, 0x41dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x80000000
+	bne	t4, t5, fail
+	li	t5, 1
+	bne	t3, t5, fail
+	# 165: fcvt.l.d of 2^32 less an ulp, rtz
+	li	s4, 165
+	li	t0, 0x41efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xffffffff
+	bne	t4, t5, fail
+	li	t5, 1
+	bne	t3, t5, fail
+	# 166: fcvt.l.d of 2^32 less an ulp, rne
+	li	s4, 166
+	li	t0, 0x41efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x100000000
+	bne	t4, t5, fail
+	li	t5, 1
+	bne	t3, t5, fail
+	# 167: fcvt.l.d of 2^63 less an ulp, rtz
+	li	s4, 167
+	li	t0, 0x43dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7ffffffffffffc00
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 168: fcvt.l.d of 2^63 less an ulp, rne
+	li	s4, 168
+	li	t0, 0x43dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7ffffffffffffc00
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 169: fcvt.l.d of 2^64 less an ulp, rtz
+	li	s4, 169
+	li	t0, 0x43efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 170: fcvt.l.d of 2^64 less an ulp, rne
+	li	s4, 170
+	li	t0, 0x43efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.l.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7fffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 171: fcvt.lu.d of 2^31 less an ulp, rtz
+	li	s4, 171
+	li	t0, 0x41dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 1
+	bne	t3, t5, fail
+	# 172: fcvt.lu.d of 2^31 less an ulp, rne
+	li	s4, 172
+	li	t0, 0x41dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x80000000
+	bne	t4, t5, fail
+	li	t5, 1
+	bne	t3, t5, fail
+	# 173: fcvt.lu.d of 2^32 less an ulp, rtz
+	li	s4, 173
+	li	t0, 0x41efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xffffffff
+	bne	t4, t5, fail
+	li	t5, 1
+	bne	t3, t5, fail
+	# 174: fcvt.lu.d of 2^32 less an ulp, rne
+	li	s4, 174
+	li	t0, 0x41efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x100000000
+	bne	t4, t5, fail
+	li	t5, 1
+	bne	t3, t5, fail
+	# 175: fcvt.lu.d of 2^63 less an ulp, rtz
+	li	s4, 175
+	li	t0, 0x43dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7ffffffffffffc00
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 176: fcvt.lu.d of 2^63 less an ulp, rne
+	li	s4, 176
+	li	t0, 0x43dfffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0x7ffffffffffffc00
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 177: fcvt.lu.d of 2^64 less an ulp, rtz
+	li	s4, 177
+	li	t0, 0x43efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xfffffffffffff800
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 178: fcvt.lu.d of 2^64 less an ulp, rne
+	li	s4, 178
+	li	t0, 0x43efffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.d	t4, ft0, rne
+	frflags	t3
+	li	t5, 0xfffffffffffff800
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 179: fclass.s of -sNaN, a full payload
+	li	s4, 179
+	li	t0, 0xffffffffffbfffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fclass.s	t4, ft0
+	frflags	t3
+	li	t5, 0x100
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 180: fclass.d of -sNaN, a full payload
+	li	s4, 180
+	li	t0, 0xfff7ffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fclass.d	t4, ft0
+	frflags	t3
+	li	t5, 0x100
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 181: fcvt.s.d of -sNaN, a full payload: the canonical NaN, NV
+	li	s4, 181
+	li	t0, 0xfff7ffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.s.d	ft3, ft0, rne
+	frflags	t3
+	fmv.x.d	t4, ft3
+	li	t5, 0xffffffff7fc00000
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 182: fcvt.s.d of -qNaN, a full payload: the canonical NaN
+	li	s4, 182
+	li	t0, 0xffffffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.s.d	ft3, ft0, rne
+	frflags	t3
+	fmv.x.d	t4, ft3
+	li	t5, 0xffffffff7fc00000
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 183: fcvt.d.s of -sNaN, a full payload: the canonical NaN, NV
+	li	s4, 183
+	li	t0, 0xffffffffffbfffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.d.s	ft3, ft0, rne
+	frflags	t3
+	fmv.x.d	t4, ft3
+	li	t5, 0x7ff8000000000000
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 184: fcvt.d.s of -qNaN, a full payload: the canonical NaN
+	li	s4, 184
+	li	t0, 0xffffffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.d.s	ft3, ft0, rne
+	frflags	t3
+	fmv.x.d	t4, ft3
+	li	t5, 0x7ff8000000000000
+	bne	t4, t5, fail
+	li	t5, 0
+	bne	t3, t5, fail
+	# 185: fcvt.w.s of -sNaN, a full payload: the greatest, NV
+	li	s4, 185
+	li	t0, 0xffffffffffbfffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.w.s	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0x7fffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
+	# 186: fcvt.lu.d of -sNaN, a full payload: the greatest, NV
+	li	s4, 186
+	li	t0, 0xfff7ffffffffffff
+	fmv.d.x	ft0, t0
+	fsflags	zero
+	fcvt.lu.d	t4, ft0, rtz
+	frflags	t3
+	li	t5, 0xffffffffffffffff
+	bne	t4, t5, fail
+	li	t5, 16
+	bne	t3, t5, fail
 	li	a0, 0
 	li	a7, 93
 	ecall

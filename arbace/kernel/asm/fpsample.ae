@@ -12,6 +12,7 @@
             [arbace.kernel :as k]
             [arbace.kernel.asm :as asm]
             [arbace.kernel.asm.meaning :as m]
+            [arbace.kernel.asm.float :as fl]
             [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -247,7 +248,10 @@
    ["fclass-inf-sign" "fclass of an infinity: the other sign's class" "../../core/mach/fp-corners" "(if (eq u64 m 0) (if s 1 128)" "(if (eq u64 m 0) (if s 128 1)"]
    ["cvt-sd-snan" "fcvt.s.d of a sNaN: NV dropped" "../../core/mach/fp-corners" "(let x (exc (fcv f32 f64 a)))" "(let x (and u64 (exc (fcv f32 f64 a)) 15))"]
    ["nx-set" "NX set, not accrued" "../../core/mach/fp-corners" "(set NX (or u64 NX (and u64 x 1)))" "(set NX (and u64 x 1))"]
-   ["dz-set" "DZ set, not accrued" "../../core/mach/fp-corners" "(set DZ (or u64 DZ (and u64 (shr u64 x 3) 1)))" "(set DZ (and u64 (shr u64 x 3) 1))"]])
+   ["dz-set" "DZ set, not accrued" "../../core/mach/fp-corners" "(set DZ (or u64 DZ (and u64 (shr u64 x 3) 1)))" "(set DZ (and u64 (shr u64 x 3) 1))"]
+   ;; rv-crs23-a8-2, finding 2: a conversion that leaves a NaN to the word; fp-corners fails on each, with the words' NaN not RISC-V's
+   ["cvt-sd-nan-word" "fcvt.s.d's NaN left to the word" "../../core/mach/fp-corners" "(set d (if (nan? f32 r) 0x7fc00000 r))" "(set d r)"]
+   ["cvt-ds-nan-word" "fcvt.d.s's NaN left to the word" "../../core/mach/fp-corners" "(set d (if (nan? f64 r) 0x7ff8000000000000 r))" "(set d r)"]])
 
 (defn unmet
   "The corners CM (meaning/*corners*) has not met: a condition, comparison, flag or corner of an operation not both ways (SPEC §44.8)."
@@ -272,7 +276,7 @@
           (when (seq stale) (str "; pinned but met: " (k/pr-data (vec stale))))
           "; no corner met: " (k/pr-data (vec never)))]))
 
-(defn sample
+(defn- sample-as
   "[[KIND NAME OK DETAIL] ...]: the programs judged on ROOT's table, the corners their runs leave against the pins, then the controls."
   [^String root]
   (let [tp (str root "/test/core/mach/riscv64.edn") text (slurp tp) t (m/table (read-string text))
@@ -298,6 +302,17 @@
               (let [ls (judge-file t' (path p)) bad (filter (comp seq :fail) ls)]
                 [:control n (boolean (seq bad))
                  (str what ": " (if (seq bad) (str "loop " (:loop (first bad)) " fails, " (k/pr-data (first (:fail (first bad))))) "no vector fails"))])))))))))
+
+(def word-nan
+  "The NaN every float word gives while the sample runs (float/*nan*, as amd64's judge binds it): no RISC-V NaN, so that a row which
+  leaves a NaN to the word, not the canonical one, fails (rv-crs23-a8-2, finding 2)."
+  '{f32 0x7FC12345 f64 0x7FF8000012345678})
+
+(defn sample
+  "[[KIND NAME OK DETAIL] ...]: the programs judged on ROOT's table, the corners their runs leave against the pins, then the controls; the
+  words' NaN word-nan."
+  [^String root]
+  (binding [fl/*nan* word-nan] (sample-as root)))
 
 (defn -main
   "sample ROOT: rv64i's generated float programs on ROOT's table, and the controls; judge TABLE FILE...: each loop's vectors on the table."
