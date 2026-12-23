@@ -29498,7 +29498,8 @@ What the lowering takes from the unit is its operations alone: the locals are th
 A method whose lowering meets what it has none for is refused by name: its region throws `UnsupportedOperationException` ("core.jvm-eval
 refused FAMILY: WHY"), and the count line (`core.jvm-eval counts (lowered/refused): FAMILY L/R, ...`) counts it under its family. The
 families refused: `condy BOOTSTRAP` (a dynamic constant of none of ConstantBootstraps' nullConstant, primitiveClass, enumConstant and
-getStaticFinal: `invoke`, a class file's own), `ldc-method-type`, `ldc-handle`, `jvm.call-site BOOTSTRAP` (a bootstrap of none of B6's),
+getStaticFinal: `invoke`, a class file's own), `ldc-method-type`, `ldc-handle`, `jvm.call-site BOOTSTRAP` (a bootstrap of the world's
+none of B6's; one of the program's own is linked at run time since A10b, §49.8),
 `kept` (a method §43 kept as repr/jvm's forms), `native`, `uninit` (an object of the world used before its `<init>`), `indy` (a call
 site's shape B6 does not take: a lambda's implementation of another kind, a record's getter not a field's, another typeSwitch label).
 
@@ -29598,7 +29599,8 @@ the world uninitialized across a branch; `kw`: the frozen compiler's KeywordInvo
 box.ae's comment; `int-labels`: typeSwitch's int labels, sw.ae's comment; `pkg-private`: JVMS 5.4.5's selection, pk.ae's comment; `linkage`: classes compiled apart, md.ae's comment; `forname`: Class.forName's initialization, fn.ae's comment; `lambda-cast`: a raw call of a lambda,
 lam.ae's comment; `method-handles`: MethodHandle's invoke and invokeExact, mh.ae's comment; `inner-classes`: InnerClasses carried, inner.ae's
 comment; `review`: the review's own programs as rows, its survivors' and M7's and M8's, rev.ae's comment; `reflection`: the
-attributes reflection reads, refl.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
+attributes reflection reads, refl.ae's comment; A10b's (§49.8): `own-bootstraps`, call sites of the program's own bootstraps, bs.ae's
+comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
 confirmed by the JDK on the main host (java 26, `-Xverify:all`) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
@@ -29635,6 +29637,8 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-held` | the monitors a frame holds kept when it ends with its count wrong (M7) | review | `IllegalMonitorStateException,true,` |
 | `jvm-mutf8` | a ConstantValue string kept as the unit's `(mutf8 HEX)` (M8) | review | `ClassCastException` |
 | `jvm-jar-calls` | one line of `--jar-calls`' output changed (case 37's) | jar-calls.edn (§49.6) | the case, 37 |
+| `jvm-indy-once` | a call site of the program's own bootstrap linked at every execution (§49.8) | own-bootstraps | `x!y!z!3,` |
+| `jvm-indy-target` | a call site's target read at its linkage only (§49.8) | own-bootstraps | `,firstfirst,` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -29763,3 +29767,59 @@ killed mutants die only there; all three `:full`.
 
 An uninitialized object of the world stored in a local before its `<init>` (B4): the local is set when the `<init>` makes the object,
 every local holding that value; one still uninitialized past its block is refused by name (`uninit`).
+
+### 49.8 The refused families, lowered (CRS23 A10b)
+
+A10's follow-up (the brief of 2026-12-23): §49.2's refused families, each lowered or left refused with its reason, in the order of
+what the corpora's count line frees most. The count over A10's light programs, b2j's 36 fixtures and test/bytecode's four (each class
+lowered, nothing evaluated; 2026-12-23 03:31 UTC at 84344c22b0): the frozen jar refuses nothing (§49.6), the programs nothing, the
+fixtures 7 methods of `jvm.call-site BOOTSTRAP` (indy-own 2, indy-fail 4, indy-unknown 1, every one a bootstrap of the class
+file's own) and 5 of `condy ConstantBootstraps.invoke` (condy-invoke 4, condy-unknown 1), and behind indy-own's call sites a dynamic
+constant of its own bootstrap; `ldc-method-type`, `ldc-handle`, `var-handle` and `indy` none.
+
+**The linkage at run time** (JVMS 5.4.3, 5.4.3.5, 5.4.3.6, 6.5 invokedynamic; jdk26u's java/lang/invoke/BootstrapMethodInvoker.java,
+CallSite.java's makeSite and MethodHandleNatives.java's mapLookupExceptionToError). What the JVM resolves at an instruction's first
+execution is resolved there, by `arbace.kernel.jvmeval`'s `jvm-indy` (a call site) and `jvm-const` (a loadable constant), which the
+lowered code calls (`RT.var` of the namespace's function, `IFn.invoke`) with the class, the reference's key and its data (an edn
+string: the call site's bootstrap number, name and descriptor, the bootstrap rows it reaches). Each reference is resolved once per
+class (a table of [CLASS KEY]): the first resolution to finish gives its value to every later one, and a LinkageError it threw is
+thrown again at every later attempt, the bootstrap not called again (JVMS 5.4.3); another throwable is not kept. A call site's key
+is its instruction's (the method and a number of the unit), so two instructions of one bootstrap are two call sites; a constant's
+key is the constant pool entry's data (§43's ord tells duplicates apart).
+
+- **A call site of the program's own bootstrap** (its owner one of the program's classes): its MethodType from the descriptor by
+  the class's loader; the bootstrap's handle resolved (below); its static arguments resolved in order (an int, long, float or
+  double its box, a string the interned one, a class, a method type, a method handle, a dynamic constant); the bootstrap invoked
+  (`invokeWithArguments`: a variable arity bootstrap's trailing arguments collected) with a Lookup on the class with full
+  privilege (jrt's `Invokers.lookup`, as `MethodHandles.lookup()` in the class's code), the name and the type. An Error is thrown
+  as it is; another throwable, and a value that is not a CallSite (`Cannot cast X to java.lang.invoke.CallSite`), in
+  BootstrapMethodError "bootstrap method initialization exception"; a null value, or a CallSite of another type,
+  "CallSite bootstrap method initialization exception" (makeSite's). At each execution the CallSite's target, read then (a
+  MutableCallSite's may change), is invoked as invokeExact with the arguments (jrt's `Invokers.invokeExactL`: a variable arity
+  target's array passed as it is). A bootstrap of the world's other than B6's stays refused by name (`jvm.call-site
+  BOOTSTRAP`): its meaning would be jrt's, whose method handles and LambdaMetafactory do not make the core's classes.
+- **A method handle** (JVMS 5.4.3.5, its table): resolved by that Lookup's finder of its kind, 1 `findGetter`, 2 `findStaticGetter`, 3
+  `findSetter`, 4 `findStaticSetter`, 5 and 9 `findVirtual`, 6 `findStatic`, 7 `findSpecial` (the class the special caller), 8
+  `findConstructor`; a lookup's exception becomes the JVM's linkage error as mapLookupExceptionToError makes it (IllegalAccessError,
+  NoSuchMethodError, NoSuchFieldError, else IncompatibleClassChangeError), a missing class NoClassDefFoundError.
+
+The host: stage 0's world has BootstrapMethodError without its constructors (a stand-in): the host's `Bytecode/error` makes its
+superclass LinkageError, as it makes IncompatibleClassChangeError for NoSuchFieldError, so the judges name the error as the host makes
+it (`host-error`, in the programs' expected results and in b2j's fixtures'). jrt's lookups reach the core's classes (a Lookup's
+`findStatic` of a method javaklass made, and its handle's invocation, measured on stage 0, 2026-12-23).
+
+The program `own-bootstraps` (bs.ae: Bs, version 52, its rows; Br, version 49, catching each): a call site linked once, a second
+instruction of the same bootstrap linked apart; every kind of static argument; a MutableCallSite retargeted; a variable arity
+bootstrap; the Lookup's class the caller's, also for a bootstrap of another class of the program's; a bootstrap that throws,
+executed twice and called once. Its result is the JVMS's, java 26's on the main host asked (`.tmp/for-main/`, README there). b2j's
+indy-fail and indy-unknown pass; indy-own's call sites pass and its main is refused by its dynamic constant (`condy`, below).
+
+Decisions (built as recommended, not ruled):
+
+- **CRS23-A10b-B1: what the JVM links at run time.** (a) Linked at the first execution by run-time functions of the lowering's
+  namespace, called from the lowered code with the reference's data, once per class and reference (**built**); (b) the
+  linkage's state in the class itself (a synthetic static field a call site), lowered as managed operations; (c) a bootstrap
+  called at the lowering. (b) puts fields in the class that reflection sees (getDeclaredFields) and javaklass's declaration with
+  them; (c) runs the program's code before the program (its counts and its output before main's) and cannot keep a MutableCallSite.
+  (a) holds the JVMS's meaning, the first resolution's value or error, and a call site's target read at each execution.
+  Recommendation: (a).
