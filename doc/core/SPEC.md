@@ -27019,7 +27019,12 @@ successors swapped, a
 switch's case unknown, values read after the instruction, a reservation always held, a register not handed to a call through a register, a middle
 entered with the numbers from before it, numbers kept past a call, a conversion without its rounding, a box unread.
 
-@@BREADTH@@
+**The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
+by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20
+members have no function. Of 1,092 functions 1,077 are lowered; 11 are refused for `fma` (5 use it, 6 call one that does), 4 because they read or
+set the floats' accrued exceptions or mode (`fpgetround`, `fpgetsticky`, `fpsetround`, `fpsetsticky`).
+Its switches are tables of addresses of 32 bits: at 48 symbols of its data one begins, 4,434 words in all, and every one is among the places the jump is
+compared with. A table of differences is judged by the program above alone.
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
