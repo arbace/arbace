@@ -560,6 +560,25 @@
                 (when (and (seq? idf) (str/starts-with? (str (second idf)) "__rf_g")) (second idf)))))
       nil)))
 
+(defn- path-segs [p] (when (and (seq? p) (= 'Path (first p)) (keyword? (second p))) (:segments (apply hash-map (rest p)))))
+
+(defn- path-frag
+  "rust-front-diff-2-1223: Y with the `$p:path` fragments that stand for a path in it put back (`$p(3)`, `<$t>::v()`, `T: $b`, `$p(n) =>
+  ..`): the node replaced is the path, not the expression, type or pattern that holds it. `<T as $b>::K` is one path whose first
+  segments are the fragment's; its QSelf, in X the parser's node of Y, then counts them all"
+  [x y frags]
+  (or (when (and (= 'Path (first y)) (not= *fault* "rf-path-node"))
+        (if-let [segs (seq (path-segs y))]
+          (let [id (str (second (fget (first segs) :ident)))
+                f (when (str/starts-with? id "__rf_g") (get frags id))]
+            (when (= :path (:frag f))
+              (if (= 1 (count segs)) (:ast f) (fset y :segments (into (vec (path-segs (:ast f))) (rest segs))))))
+          (let [q (second y) n (- (count (path-segs (nth y 2 nil))) (count (path-segs (nth x 2 nil))))]
+            (when (and (seq? q) (pos? n))
+              (letfn [(fix [q] (if (= 'QSelf (first q)) (fset q :position (+ n (long (fget q :position)))) (apply list (map #(if (seq? %) (fix %) %) q))))]
+                (list* 'Path (fix q) (drop 2 y)))))))
+      y))
+
 (defn- offset-of-fields
   "RF13e: parse_floating_field_access over an expression fragment (offset_of!'s `$($fields:expr)+`): its field chain's
   idents (`Some.0`: Some, 0), as the parser takes them from the nonterminal's expression; nil when it is not one"
@@ -587,7 +606,7 @@
                                                                       (some-> (get frags (str (second f))) :ast offset-of-fields))
                                                                     [f]))
                                                         (last y)))])))
-                    (seq? x) (let [y (apply list (map o x))]
+                    (seq? x) (let [y (apply list (map o x)) y (path-frag x y frags)]
                                (if-let [nm (frag-name y)]
                                  (if-let [f (get frags nm)]
                                    ;; RF12: a type fragment keeps its placeholder's place (the metavariable's, for an impl's def_span)
@@ -599,6 +618,8 @@
                                          ;; expression itself, which the lowering took for an unknown pattern
                                          (and (= 'Pat (first y)) (= 'Expr (first (:ast f))))
                                          (fset y :kind (list 'Expr (:ast f)))
+                                         ;; (a pattern that is a path fragment alone)
+                                         (and (= 'Pat (first y)) (= :path (:frag f))) (fset y :kind (list 'Path 'None (:ast f)))
                                          :else (:ast f))
                                    y)
                                  y))
@@ -739,7 +760,7 @@
                               (:expr :expr_2021) (ps/parse-expr p)
                               :ty (ps/parse-ty p)
                               (:pat :pat_param) (if (= kind :pat) (ps/parse-pat-no-top-guard p nil nil nil nil) (ps/parse-pat-no-top-alt p nil nil))
-                              :path (ps/parse-path p 'Type)
+                              :path (ps/parse-path p :type)
                               :block (ps/parse-block p)
                               :stmt (#'ps/parse-stmt-without-recovery p false)
                               :item (ps/parse-item p :yes)
@@ -774,6 +795,8 @@
         (if (and cont (> (long (second cont)) (inc i)))
           [[(second cont) (assoc env (:var pat) (first cont))]]
           [[(inc i) (assoc env (:var pat) e)]]))
+      ;; (rust-front-diff-2-1223: nonterminal_may_begin_with: a path never begins with `<`: the next arm's)
+      (and (:var pat) (= :path (:kind pat)) e (not (:frag e)) (not (ident-item? e)) (not (punct-item? e :PathSep))) nil
       (:var pat)
       (case (:kind pat)
         :tt (when e [[(inc i) (assoc env (:var pat) [e])]])

@@ -88,6 +88,36 @@ fn assertions(n: i32) {
     }
 }
 
+// a path a macro was given stood for no expression, pattern or bound, and `<$t>::v()` was refused
+mod paths {
+mod a { pub mod b { pub struct S; impl S { pub fn v() -> i32 { 7 } } } }
+struct S; impl S { fn v() -> i32 { 3 } }
+fn id(x: i32) -> i32 { x }
+struct T3(i32); enum En { A(i32), B { q: i32 } }
+macro_rules! mf { ($t:path) => { <$t>::v() } }
+macro_rules! cp { ($p:path) => { $p(3) } }
+macro_rules! pp { ($p:path, $e:expr) => { match $e { $p(n) => n, _ => 0 } } }
+macro_rules! vp { ($p:path) => { { let f = $p; f(5) } } }
+macro_rules! tt { ($t:ty) => { <$t>::v() } }
+fn q9() -> i32 { mf!(S) + { use a::b::S; mf!(S) } }
+fn q9t() -> i32 { tt!(S) + { use a::b::S; tt!(S) } }
+fn c1() -> i32 { cp!(id) + cp!(T3).0 + cp!(self::id) }
+fn c2() -> i32 { pp!(En::A, cp!(En::A)) }
+fn c3() -> i32 { vp!(id) }
+fn c4() -> Option<Vec<i32>> { let v = cp!(Some); cp!(Vec<i32>::with_capacity); cp!(Vec::<Vec<i32>>::with_capacity); v.map(|x| vec![x]) }
+trait Tr { const K: i32; fn g(&self) -> i32 { Self::K } } impl Tr for S { const K: i32 = 8; }
+macro_rules! bd { ($b:path, $t:path) => { fn bd<T: $b>(t: T) -> i32 { t.g() + <T as $b>::K } fn mk(x: $t) -> i32 { bd(x) } } }
+bd!(self::Tr, S);
+macro_rules! two { ($q:ident) => { 1 }; ($q:path) => { 2 } } macro_rules! one1 { ($p:path) => { two!($p) } } fn c5() -> i32 { one1!(S) + two!(S) }
+macro_rules! tx { ($p:path) => { (stringify!($p), stringify!($p::<u8> x)) } } fn c6() -> (&'static str, &'static str) { tx!(Vec<i32>) }
+mod k { pub const K: i32 = 5; pub mod z { pub fn w() -> i32 { 9 } } } macro_rules! im { ($p:path, $q:path) => { { use $p; use $q as qq; w() + qq } } } fn c7() -> i32 { im!(k::z::w, crate::paths::k::K) }
+macro_rules! pc { ($p:path, $e:expr) => { match $e { $p => 1, _ => 0 } } } fn c8(x: i32) -> i32 { pc!(k::K, x) + pc!(k::K, 5) }
+macro_rules! ar { ($p:path) => { 1 }; ($($t:tt)*) => { 2 } } fn c9() -> i32 { ar!(<S as Tr>::K) + ar!(S) * 10 }
+macro_rules! ex { ($e:expr) => { $e } } macro_rules! ey2 { ($p:path) => { ex!($p) + ex!(-$p) } } fn c10() -> i32 { T3(4).0 + { let k = k::K; ey2!(k::K) } }
+pub fn run() { println!("{} {} {}", mk(S), c5(), c6().0); println!("{} {} {} {}", c7(), c8(5), c9(), c10());
+    println!("{} {} {} {} {} {:?}", q9(), q9t(), c1(), c2(), c3(), c4()); }
+}
+
 // `$crate` of a std macro was core's: println!, vec! had no meaning
 fn main() {
     let v = vec![1, 2];
