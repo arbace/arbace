@@ -1590,3 +1590,15 @@ Go leaves open what Java fixes: when an operand is read against a call beside it
 - **Owed at the final head:** the fixpoint; java-check and its judges, suite-aot-essential; javac's own tool (44 GiB) with test/repr/java/javac-operands.bash; gate-tests; the core's Go twin (corejrt-build passed 16 GiB of memory and is being measured); and one `bin/j2g-edge update`: since 75e0bbeaf0 arbace/build/running.ae names two JDK classes, LinkOption and FileTime, that jdk/edge.edn has no answer for, and other branches of tonight name more.
 
 Decisions J2G-O1 to O5 and java-left's are built as recommended, not ruled.
+
+## 2026-12-23 05:19 UTC: C's pointers printed as Rust references, behind a switch (refs-rust-1222, K2-Q8)
+
+The first reference rungs of c2r (doc/core/SPEC.md §15.7.2). The analysis cfacts, shared with cgo, says of a pointer parameter what every caller passes: one live object, an array of a known length, null or not, read or written, kept or not. Where all of it is proved, c2r prints `&T`, `&mut T`, a slice or an `Option` in place of `*mut T`, and the function's `unsafe` goes where nothing else needs it. C2R_REFS=1 turns it on; it is off by default until its own measured run (the user, 2026-12-22 21:28 UTC).
+
+- **Judged by rustc 1.99.1, debug and -O, against gcc and ci:** 22 programs with the switch on, every output and status equal, among them four that must panic because C gives their access no meaning. 13 mutants of the rules, each refused for the reason written down (E0499, E0503, E0594, E0308, or a differing output).
+- **How many it reaches today:** few of a corpus program's pointers. The causes that decline are counted in the SPEC; the largest is a pointer read from memory (32), which is the next stage by number.
+- **Off means off:** at the merge the idiom's record was made again; none of the 183 programs recorded before moved, and the 18 new fixtures were added.
+- **Found by its review and cured:** a two-step chain `p->a->b`. The Rust side printed every step already; the same shape in cgo's rung prints wrongly and is cured on refs-go-1222.
+- **Owed at the final head:** the whole c2r-sample with the switch off and on, c2r-controls, the idiom's record with it on, and rust-front's judge after the pack's new functions (rust-tools-1222).
+
+Decisions RR1 to RR7 are built as recommended, not ruled: the length parameter stays; no reference in a program that starts threads; a member written through a Cell keeps its raw pointer.
