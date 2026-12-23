@@ -31453,10 +31453,10 @@ The rows of `edits.edn` are the review's of this slice (2026-12-22) and what its
 table itself: the lowering and the lift share it, so that `lt` for `ge`, the wrong NaN, `shr` for `ushr`, `i1` for `i8` or a lost `:sat` comes back as
 the right bytes. For those five the judge is evaluation: A10's runs.
 
-40 controls: 31 edits of a unit's text, among them a branch's successors swapped, a handler taken out, a pool entry moved, an attribute left
-out, and 9 mutants of the lowering (`*fault*`): a table row dropped, successors swapped, a pin dropped, an attribute dropped, no `:enc`, no frame
-forms, no pieces, and since class-kept-1223 no intervals (a table no nesting holds kept again) and an interval holding only its first row
-(§55). Each must fail with its own reason.
+41 controls: 31 edits of a unit's text, among them a branch's successors swapped, a handler taken out, a pool entry moved, an attribute left
+out, and 10 mutants of the lowering (`*fault*`): a table row dropped, successors swapped, a pin dropped, an attribute dropped, no `:enc`, no frame
+forms, no pieces, and since class-kept-1223 no intervals (a table no nesting holds kept again), an interval holding only its first row and an
+interval holding its rows reversed (§55). Each must fail with its own reason.
 
 ### 43.5 What is fixed, and what may still move
 
@@ -34432,10 +34432,15 @@ The checks, each failing first on the lowering before this one:
 
 - `bin/core-kernel jvm-sample`: `kept-methods` names no method of the tables that no nesting holds (handlers.ae's and
   handlers-49.ae's `ov`, legal.ae's `interleaved`, `outer-inner-outer` and `lateinner`, kept.ae's `crossing` and `roworder`), and
-  intervals.ae's are new: 8 rows failed (those six fixtures, intervals.ae#1 and `no code copied`), 266 judged and none failed
-  after. Two mutants of the lowering join §43.4's: `:no-intervals` (the tables kept again: `kept: crossing()V crossing`) and
-  `:interval-first` (an interval holding only its first row: roworder's other handler is reached by nothing, its `pop` on an
-  empty stack, `kept: roworder()V stack`). edits.edn's `kept-key` changes kept.ae's `range` now (its `crossing` is lowered).
+  intervals.ae's are new: 8 rows failed (those six fixtures, intervals.ae#1 and `no code copied`), 266 judged (267 with
+  `:interval-reversed`'s control) and none failed after. Three mutants of the lowering join §43.4's: `:no-intervals` (the
+  tables kept again: `kept: crossing()V crossing`), `:interval-first` (an interval holding only its first row: roworder's other
+  handler is reached by nothing, its `pop` on an empty stack, `kept: roworder()V stack`) and, from a51b's reading,
+  `:interval-reversed` (an interval's rows in reverse order, not the order the JVM searches them in: the lift's `its rows [1 0]
+  are not ascending, the order their classes are tried in (method crossing()V)`). Run on class-kept's programs (§55.3) in place
+  of `:no-intervals` (probes, not kept), the kept run sees both: under `:interval-first` A4 fails all three and Cdmix_29 is
+  faulty (Cdexc_1 and Cdexc_84 pass on the core, their first rows enough for their values); under `:interval-reversed` A4 fails
+  all three and each is faulty. edits.edn's `kept-key` changes kept.ae's `range` now (its `crossing` is lowered).
 - `bin/core-kernel jvm-eval --b2j-fixtures handlers,handlers-49`: both failed (status 1, ov's UnsupportedOperationException after
   the lines before it) with b2j-known.edn's two `:kept` entries taken out; both pass (§49.7).
 - **The 469 rows**: round 1's 299 programs with a kept row (exc 228, mix 71; their list cut from round 1's, the class files as
@@ -34462,9 +34467,14 @@ Two verbs of the judge are new or wider:
   file with no host-seed row alone leaves the control "the host answers yes" nothing to hold).
 - `undone ROOT KEPT WANT DIR`, the intervals' own control: KEPT's programs, every row of which needs its table lowered as
   intervals, run with `arbace.kernel.jvm/*fault*` bound to `:no-intervals` (A10 lowers in the judge's thread): each program's
-  every row must be refused by name, `kept`, at its statement's row, and none faulty, crashed or passing. It failed first on the
-  old rows (Cdexc_1 `{:refused-rows {0 "kept", 2 "kept"}, :faulty [1]}`, Cdmix_29 `{:faulty [0]}`: the mutant of the mapping,
-  the statement its own row) and holds with `statement-rows` (Cdexc_1 rows 0,1, Cdexc_84 rows 0,1, Cdmix_29 row 0).
+  every row must be refused by name, `kept`, at its statement's row, each statement's method kept by A4 for its table, its kept
+  class `crossing` or `row-order` (A4's lines, the run's `a4?`: a51b's note, A10's family alone being any kept class), and none
+  faulty, crashed or passing. It failed first on the old rows (Cdexc_1 `{:refused-rows {0 "kept", 2 "kept"}, :faulty [1]}`,
+  Cdmix_29 `{:faulty [0]}`: the mutant of the mapping, the statement its own row) and holds with `statement-rows` (Cdexc_1 rows
+  0,1 (row-order, crossing), Cdexc_84 rows 0,1 (row-order, crossing), Cdmix_29 row 0 (row-order)). The kept class's check
+  failed first too: with `:no-intervals` keeping the tables under another class (a probe of jvm.ae, `:stack`), the check of
+  the family alone passed and this one fails (Cdexc_1 `{:kept ["Cdexc_1 st0(Ljava/lang/StringBuilder;)V stack" ...]}`, each
+  program so).
 
 ### 55.3 The kept programs
 
@@ -34474,8 +34484,10 @@ events (the generator's notes) to hold every shape §55.1 lowers: Cdexc_1 KEEP 0
 own; two ranges that cross), Cdexc_84 KEEP 0,1 (both, a handler inside its own range among them, and a handler reached by
 falling in) and Cdmix_29 KEEP 5 (the same in mix). class-kept.hotspot is round 1's HotSpot rows KEEP of them (q's for-main
 class-diff/round1, hotspot.txt of sha256 2d2fba57d6b6...): a statement is independent of the others, so the program cut to KEEP
-prints those rows; unlike class-diff-kept.hotspot's, these three were not run on HotSpot as cut. Each program's outcome stands
-before its classes, `(class-diff/outcome MAIN :pass)`.
+prints those rows; and HotSpot's own line for these very class files is the same: java 26.0.2.1 on the main host,
+-Xverify:all, compiled and with -Xint, status 0 both times and nothing on stderr, printed it byte for byte (2026-12-23; q,
+data/class-kept-1223/for-vm/class-kept1/ at 6d43e9d814; the pack, the generator's `one` of each, the same 11 class files as
+class-kept.ae's text assembled). Each program's outcome stands before its classes, `(class-diff/outcome MAIN :pass)`.
 
 `bin/core-kernel class-diff --kept` runs them with class-diff's eleven in one kept run (`kept ... KEPT WANT`, §55.2): 14 programs,
 11 pass and the three host-seed of §52.3, each outcome its file's; the judge's controls on the 14; then `undone` on class-kept's
@@ -34488,8 +34500,8 @@ intervals' own is `undone`.
 ### 55.4 Decisions (built as recommended, not ruled)
 
 - **CK-1** Intervals only where no nesting holds: (a) a table that nests keeps its nested prompts (**built**); (b) every table as
-  intervals. (b) would change every unit with a table (the frozen jar's 807 prompts) and gain no meaning: for a table that nests
-  the two give the same rows at every pc. Recommendation: (a).
+  intervals. (b) would change every unit with a table (every one of the frozen jar's with a handler) and gain no meaning: for a
+  table that nests the two give the same rows at every pc. Recommendation: (a).
 - **CK-2** How the sample holds "no code copied": (a) a fixture of many ranges whose instructions it counts lowered once each and
   whose prompts' rows it counts against the intervals the table's rows cover (**built**); (b) a bound on a unit's size. (a) says
   what is copied and what is not; (b) passes a unit that copies a little code under its bound. Recommendation: (a).
@@ -34497,6 +34509,6 @@ intervals' own is `undone`.
   (**built**); (b) added to class-diff-kept.ae; (c) a kept run of their own. (b) breaks that file's own premise (eleven programs,
   one a family, each HotSpot's line run as cut); (c) leaves the judge's control "the host answers yes" nothing to hold (no
   class-kept program has a host-seed row) and runs the controls twice. Recommendation: (a).
-- **CK-4** HotSpot's lines of class-kept's cut programs are round 1's rows KEEP, not a run of the cut programs: the statements'
-  independence (§52.1) makes them the same, as it did for class-diff's eleven, which main's run confirmed byte for byte. A run of
-  the three on the pinned java 26 is main's to make (no JVM runs here). Recommendation: as built; main's run if wanted.
+- **CK-4** HotSpot's lines of class-kept's cut programs (ruled: main's word, 2026-12-23, HotSpot's own run, as the eleven's):
+  round 1's rows KEEP, which the statements' independence (§52.1) makes theirs, and HotSpot's run of the very class files
+  printed them byte for byte (§55.3), so class-kept.hotspot stands as it was.
