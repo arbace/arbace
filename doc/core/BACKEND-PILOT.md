@@ -4414,3 +4414,351 @@ with the limit raised.
 before ci's own bound of 1<<20, and has no name. The user's ruling (12-22, via main): (a), ci's `MaxDepth` goes to 1<<18 for
 every program after the goal; not in this slice. The small run is this probe's (`.tmp/depth/probe.tsv` and `bisect.tsv` of the
 worktree, CR3's evaluator before §33: Go's fatal error past 440,687 frames).
+
+## 34. C++'s and Rust's runtimes linked in (native-runtime-1222), as built
+
+§26 refused a program that names C++'s or Rust's lowered runtime, by that name (CR12-P59 (a)); (b), the runtimes linked in, was next. Here a
+runtime is not lowered to C and read again: its units' LLVM IR, in the pinned packs, is emitted directly (CR5-Q5 (b)), as the program is.
+All numbers are of 2026-12-22 on the loaded amd64 host unless said.
+
+### 34.1 What was refused
+
+The recorded programs with IR, and the names of a runtime their modules leave undefined:
+
+| list | programs | name a runtime | names |
+|---|---|---|---|
+| C++: cppi's samples and runtime | 17 | 14 | exceptions and RTTI (`__cxa_throw`, `__cxa_begin_catch`, `_ZTIi`, `__class_type_info`'s vtable, ...) in 32 of the 37 |
+| C++: gxx-dg-run's every 25th | 61 | 23 | programs, `new` and `delete` in 22, the library's throw helpers in 5, iostream and threads in 3 each, a static's guard in 1; 144 names in all |
+| Rust: rsi's samples and synthetic | 73 | 73 | the allocator's five, `lang_start_internal`, `_print`, `rust_eh_personality` in each; 264 names in all |
+
+### 34.2 A runtime, emitted once
+
+`arbace.kernel.llvm.rtlib`: each unit of `cpp-runtime-ir` (198: libsupc++ and libstdc++) or `rust-std-ir` (120: core, alloc, std and its
+crates, compiler_builtins) read, normalized (Rust's first by `arbace.rust.lower/runtime-forms`, the pre-pass the composed path has) and
+emitted as its **fragment**, the relocatable form the linker takes: kept in `.tmp/ci-runtime/direct-KIND-KEY/` with an index of what each
+unit defines and names. The key (`key-of`; CR12-P116b): the pack's pin, the units in the link's order, each by its bytes (a library of two units and the one of 198 are two), the names the C units beside define, musl's own key (the last two decide which weak name is null), and
+the code and the switches as every store of units has them (`arbace.kernel.store/key-lines`, SPEC §39.2, one function for both): every namespace loaded, the host's
+executable, the environment's switches, the dynamic vars of the namespaces a unit goes through. A key names what is loaded, so what is loaded late, by name, is loaded before
+it is taken (`late`; the verb `rtlib dir` and a run so name one directory; the key's text is kept in it as `key`), and a library during whose making another namespace was loaded, or a source moved, is refused, unwritten. Without the sources' stamp
+(ARBACE_CODE_STAMP, which `arbace_tool` makes when a store is named) there is no key, and no library. A first form listed eleven sources by hand, and lacked the
+reader of the IR (`arbace/repr/llvm/read.ae`) and musl's key: a line more in either left the old library in use. `bin/core-kernel llvm-native
+--runtime-keys` is its control: each input changed alone must move the directory, and must not move it with that input's part left out of the key; no library is made but of one unit. Beside the
+fragments, read in each process, the C units: the pending-flag layer (`arbace/cpp/rt/eh.c.ae`, `arbace/rust/rt/eh.c.ae`), Rust's ports, and `arbace/llvm/rt/dyn.c.ae` (new).
+
+**A unit that fails.** Two kinds may be absent, each named in `absent.tsv`: what the emission refuses by a class, and a unit of `rtlib/unread` (one:
+compiler_builtins' with module asm). Anything else thrown while a unit is made (a file cut short, no memory) stops the making, and no index is written; a first
+form took it for an absence, and kept the library without the unit for every later run. Each fragment has its digest in the index: one torn, changed or gone is made
+again from its IR, said on the error output, and must be the index's (`read-fragment`). Both have their control in `--runtime-keys`.
+
+What a runtime's units have that a program's did not:
+
+| construct | as built |
+|---|---|
+| a function the emission refuses | its body becomes one that writes `arbace: NAME was not emitted (CLASS: WHY)` and aborts (`emit/*absent*`): the unit is not refused, and a program that calls it says which |
+| `extern_weak` names nothing defines (`_ITM_*`, `_ZGTt*`, `pidfd_spawnp`, ...) | null, as ld leaves them (`emit/*null-weak*`: neither the units, the C units, musl nor ci's natives define them). A program that defines one is refused by name |
+| constructors and destructors (`ios_base::Init`, the emergency pool, locale's) | entries of the link's `.init_array` and `.fini_array` at their priorities (`:cdtors`), and a program's modules' likewise (below) |
+| a stack restored in a module that unwinds (4 functions of `floating_to_chars.cc`) | none.c.ae's chain of dynamic allocas beside the unwinding layer, its spare blocks a thread's own, given back on an exception's way out too |
+| a call that may unwind in a unit with no landing pad (operator new's throw) | every call of a runtime's unit tested for the pending flag, and of a program linked with a runtime (`emit/*unwind-all*`); before, a module's own landing pads decided (fixtures llvm-rt-new, llvm-rt-nopad; without it runtime/library trapped in operator new) |
+| `__dso_handle` | an object of dyn.c.ae's (crtstuff's) |
+| module asm | one unit, compiler_builtins' `__rust_probestack`: left out, as rsi leaves it out |
+| f16, f128 and inline asm in compiler_builtins | the pre-pass's stubs, by name (346 and 10 functions); of core, alloc and std none |
+| weak and comdat functions, aliases, thread-local objects, 16-byte atomics, landing pads, `long double` | taken before this |
+
+**The constructors and destructors of every module** go by those arrays (`emit-module` gives them as `:cdtors`, as C's builder does). Before, the module's `main` called its own
+and gave its destructors to `atexit`: a second module's never ran, without a word, and `__attribute__((destructor))` functions ran before the handlers a constructor or
+`main` had registered. Now musl's start runs them by priority, in the link's order among equals, and its end the destructors last (fixtures llvm-init, of two C modules, and llvm-rt-init, of
+two C++ ones, each with the lines and the status of clang's program). The order of g++'s own inline and template statics differs from clang's, whose IR this is. The census's bare
+link has no start of libc and leaves them out.
+
+**A thread_local object's destructor that throws** ends in `std::terminate`. The lowered `atexit_thread.cc` ran the list from a pthread key's destructor, called by musl, where
+nothing asks the pending flag: the exception was lost, and the program went on. `arbace/cpp/rt/tls.c.ae` is that file's generic part with the flag asked after each destructor, in its
+place (fixture llvm-rt-tls-throw: the terminate handler runs, status 9).
+
+C++'s runtime has no function left refused; Rust's has compiler_builtins' 356 stubs and the one unit.
+
+**Left out on purpose** (`rtlib/left-out`): one function of std, its symbolizer (`std::backtrace_rs::symbolize::gimli::resolve`), a body
+that names itself. A panic's default hook reaches it through a pointer and calls it for each frame of a backtrace, of which the
+pending-flag layer's `_Unwind_Backtrace` gives none (eval/unwind with RUST_BACKTRACE=1: the heading and no frame, status 101, the
+function not called). It alone reaches gimli, addr2line, object and miniz_oxide: a Rust program reaches 9,603 functions with it and 4,136 without (eval/panics). And one unit, panic_abort's: it defines the same
+`__rust_start_panic` and `__rust_panic_cleanup` as panic_unwind, which std links; the only two names Rust's units define twice.
+
+A program's own refusal found on the way: `atomicrmw fadd`, `fsub` and `xchg` of a float or a double (cppi's runtime/deferred): on the
+bits, the exchange tried again (fixture llvm-atomic-float). And a fault: the direct emission gave libc's v* functions the va_list's
+overflow area, ci's va_list before after-tag 276 and not since (fixture llvm-va fails without the repair).
+
+### 34.3 The link: the reached part, with fixed numbers
+
+The units a program's names ask for are chosen by `arbace.cpp.run/closure` (the runtime, then musl, then compiler_builtins), and the link
+keeps what the program reaches (`link-text`'s `:prune`), of musl too: its inline functions are a copy a unit, half the functions of a
+small program.
+
+**An image of the whole, or the reached part?** Measured:
+
+| | functions | native image (text) |
+|---|---|---|
+| C++'s runtime and the part of musl it can ask for, whole | 15,143 | about 1.2 GB by the reached parts' rate |
+| Rust's, whole | 36,904 | about 2.4 GB, likewise |
+| a small C++ program (classes, uncaught, coroutine) | 540 to 570 | 45 MB |
+| `<iostream>` (samples/io) | 2,611 | 319 MB |
+| a Rust program (eval/panics) | 4,235 | 268 MB |
+
+So the reached part. What makes it emitted **once** is the store of functions (§28.4, CR12-P76), which gave little there because a function's
+code holds its own, its callees' and its statics' indices, and they moved with the program. A runtime's are now **fixed**
+(`arbace.c.build/*numbers*`, `rtlib/numbers`): every function and static of the runtime and of its part of musl has one number a key, the
+program's own come after. With them the second program keeps what the first emitted:
+
+| program, in this order | functions | kept | emitted |
+|---|---|---|---|
+| fixture:llvm-rt-eh (the store empty) | 596 | 0 | 596 |
+| fixture:llvm-rt-dyn | 543 | 509 | 34 |
+| cpp:samples/classes | 549 | 508 | 41 |
+| cpp:runtime/uncaught | 540 | 499 | 41 |
+| cpp:runtime/atomics | 806 | 528 | 278 |
+| cpp:runtime/threads | 720 | 573 | 147 |
+
+(§28.4's second program kept 1 of 145.) What is not kept is new, or calls through a pointer: its candidates are the unit's (CR12-P39), so it
+is keyed by every function whose address the program takes. The raising to the flat unit and its reading are still a program's own work.
+
+**Memory.** The flat unit's text is now raised a command at a time (`arbace.kernel.c/raise-text`, print-unit's text byte for byte), and a unit of
+more than 2,000 functions is emitted without its operations' keys kept between the passes: eval/panics (4,130 functions) is emitted at
+GOMEMLIMIT=2GiB, peak 4.7 GB, in 464 s, most of it the collector's. At 7 GiB (peak 7.6 GB) the same program, the store empty, is raised in 67 s, read in 18 and
+emitted in 42 (arm64), samples/io in 71, 27 and 57. The unit is still read whole; that is what a larger program costs.
+
+A name the *program* leaves undefined refuses it, as before; one only the runtime names (`dl_iterate_phdr`, reached from std's backtraces) is told,
+and a call of it faults by its name, as in C's link.
+
+### 34.4 The runs
+
+`bin/core-kernel llvm-native --runtime`, its default list test/core/kernel/llvm-native-runtime.txt: each program on CR3's evaluator and as
+native code; status, output and error output the same on both and the crop's record's (cppi's golden files, g++'s status, rustc's status and
+output). An uncaught exception's or panic's way out is held by its error output and its status, a caught one's by the destructors' lines.
+
+| program | what it has | status | steps left | seconds, evaluator and native |
+|---|---|---|---|---|
+| fixture llvm-rt-eh | a runtime_error thrown over frames, a destructor run while unwinding | 0 | 242 | 0.4, 1.6 |
+| fixture llvm-rt-dyn | a VLA's stack restored in frames that unwind | 0 | 169 | 0.6, 1.5 |
+| fixture llvm-rt-absent | a function not emitted, called (34.5) | 134 | 15 | 0.1, 0.2 |
+| fixtures llvm-rt-new, llvm-rt-nopad | operator new's bad_alloc, caught; through a program with no landing pad | 0, 134 | 127, 164 | 0.5, 1.2 and 1.8 |
+| samples/classes, p1-first, coroutine | new and delete, a hierarchy; std::vector and a caught int; a coroutine's frame | 1, 7, 3 | 104 to 156 | 0.5, 1.1 to 1.5 |
+| samples/io | `<iostream>`, std::vector, `<algorithm>` | 0 | 486 | 2.2, 5.7 |
+| runtime/uncaught, ctor-throw | an exception no one catches, its message; one thrown by a constructor | 134 | 172, 189 | 0.5, 1.5 and 1.9 |
+| runtime/hello | `<iostream>`, std::map, std::sort, the program's and the library's exceptions, RTTI, exception_ptr | 0 | 895 | 2.3, 7.2 |
+| runtime/library | the library's throws through its own frames, guards, locale, format, to_chars | 0 | 1,155 | 4.0, 11.1 |
+| runtime/deferred | a va_list read and passed on, long double in structs, float atomics | 0 | 115 | 0.7, 1.1 |
+| runtime/atomics | a static's guard entered by four threads, shared_ptr's counts, fences | 0 | 8.1 million | 12.0, 6.3 |
+| runtime/threads | four std::threads that throw and catch at once | 0 | 13.0 million | 15.1, 13.6 |
+| runtime/thread-throw | an exception out of a std::thread | 134 | 958 | 0.5, 1.6 |
+| gxx-dg-run tls/thread_local12e | a thread_local object (it names no runtime) | 0 | 7 | 0.2, 0.3 |
+| Rust eval/panics, unwind | panics caught with their payloads, a hook, exit(3); drops while unwinding, a panic out of main | 3, 101 | 823, 1,009 | 2.3, 8.0; 1.8, 6.7 |
+| Rust eval/std, threads, intrinsics | std's collections and more; threads, channels, a panic joined; core's intrinsics | 0 | 1,540, 433,456, 466 | 2.4 to 3.6, 9.3 to 15.7 |
+| Rust synthetic/collections, strings, fmt, errors, drops | HashMap and BTreeMap, String, Vec, format!, Result, Drop | 0 | 776 to 2,630 | 1.8 to 4.0, 7.6 to 18.3 |
+
+28 programs, `bin/core-kernel llvm-native --runtime` whole on 2026-12-23, 02:34 to 03:01 UTC, both libraries and the store made cold by it: 1,593 s with three
+workers, peak 14.0 GB; C++'s library 143 s, Rust's 279 s. Rust eval/vectors is refused, by an operation of its own (a vector `fptosi.sat`). Before that, by hand and
+with an earlier library: gxx-dg-run's eh/ctor-fntry1, eh/uncaught4, inherit/virtual15, init/array66 and ubsan/vptr-1, status 0 as recorded.
+
+After the review's cures (30fe45f737, the same day, 05:41 to 05:49 UTC): the rows llvm-rt-init, llvm-rt-tls-throw, llvm-rt-message, llvm-rt-undefined (refused, `_Z7missingi`), llvm-init, llvm-va-silent and
+llvm-va-libc, with llvm-rt-eh, llvm-rt-nopad, samples/io and Rust's drops, each as its record says; the whole list was not run again. C++'s library 102 s, Rust's 198 s, on three workers.
+
+**A native run of these is slower than the evaluator's** but for atomics (half) and threads (0.9): they run for milliseconds, and the load is what is timed. The
+image is read as text, checked and mapped, 45 MB for a small program, 270 to 490 MB for `<iostream>`'s and Rust's. Of the two that run longer, most of the time
+is atomic operations, steps still (§31's templates, landed since this branch's base, are for them).
+
+**arm64**: eight programs (llvm-rt-eh, llvm-rt-dyn, coroutine, atomics, threads, thread-throw, samples/io, Rust eval/panics) emitted for it and
+read by the loader's check on this host (`flatrun --native-check`): 543 to 4,235 functions each, every one passed. Not run on arm64.
+
+### 34.5 Refused by the function's name
+
+A program that reaches a function the emission did not take runs up to its call; the function's body writes its name and aborts, status 134:
+`rsi: not lowered: NAME (CLASS)` from the pre-pass's stub, `arbace: NAME was not emitted (CLASS: WHY)` from the emission's own. The driver
+gives such a run as `refused by the function: ...`, never as passed. Fixture llvm-rt-absent calls one (compiler_builtins' own strlen).
+
+### 34.6 The controls
+
+`bin/lib/core/llvm-native-runtime-controls`, each held to the difference that is its own:
+
+| control | how | caught by |
+|---|---|---|
+| a landing pad's cleanup skipped | the module's emission with `drop-cleanup` | llvm-rt-eh: "destructor 5" missing, status 0 |
+| a runtime function swapped for another of its type | the link: runtime_error's constructor from a char pointer, by the one from a string | llvm-rt-eh: another exception caught, one line for another |
+| the runtime's constructors left out | the link without its `:cdtors` | samples/io: status 139 and no other, in `ostream::operator<<`, no line printed |
+
+`vlist-area` (llvm-direct's, on llvm-va) gives the v* functions the overflow area again: a segmentation fault in vprintf.
+
+### 34.7 Decisions (CR12-P111 to CR12-P116b; none ruled)
+
+> **CR12-P111. What a runtime is made of.** (a) The C it is lowered to, as the evaluator's own way (§26's table counted that). (b) Its IR, emitted directly. Built: (b): no C
+> between, and the units of a program and of its runtime are of one emission.
+>
+> **CR12-P112. Whole or reached.** (a) An image of the whole runtime, mapped beside the program's. (b) The reached part in the program's image, its functions kept by key. Built: (b),
+> by the sizes above. (a) needs an image linked to another, which the loader has not, and gives a load that does not grow with the program: the next step if loads matter.
+>
+> **CR12-P113. Fixed numbers.** (a) Relocations in the kept code. (b) One number a function and a static, a key. Built: (b); a program's tables have holes, which cost nothing seen.
+>
+> **CR12-P114. A function the emission refuses.** (a) The unit refused. (b) A body that names it. Built: (b), as the brief asks and as rsi's pre-pass does.
+>
+> **CR12-P115. Names nothing defines.** Weak: null. The runtime's own strong ones: told at the link, a call faults by name. The program's own: refused.
+>
+> **CR12-P116. Rust's backtraces.** (a) Kept whole: more than half of what a Rust program reaches is the symbolizer. (b) The symbolizer's entry left out, a body that names
+> itself: no run here calls it, a backtrace having no frames under the layer; a program that symbolizes an address by itself would be refused by that name. Built: (b).
+>
+> **CR12-P116b. The library's key.** (a) A list of the sources a unit goes through: short, and what goes stale. (b) Every namespace loaded, as the stores of units. Built: (b), by the
+> review. Its price: an edit of any namespace the process loads, the native back end's too, makes both libraries again (about 7 minutes on three workers). (c) The namespaces reachable from the
+> emission alone would spare the back end's edits, and needs the graph of what is loaded by name: not built.
+
+### 34.8 Left
+
+- `native-callback-throw` (doc/llvm/LOWER.md §8), the class of an exception thrown through a frame of the C library: a comparator of qsort's that throws (caught, after all its comparisons), `call_once`'s
+  function, a program's own `pthread_key_create` destructor. g++'s programs end in `std::terminate`.
+- `uncaught-cleanups` (the same): with the pending flag there is no search phase, so an exception nothing catches runs the cleanups on its way, then ends. A Rust panic out of an `extern "C"`
+  function is one: rustc's IR has a cleanup pad there (`drop_glue`, then `panic_cannot_unwind`), which runs here and prints the drop; in rustc's program the search asks the
+  caller's frame first, whose call is `nounwind` and so in no call-site table: `failed to initiate panic, error 3`, and nothing is dropped. Status 134 in both.
+- The composed road (`arbace.llvm.run`) still calls the constructors from `main` and gives the destructors to `atexit`, and by reading loses the thread_local's exception: named, not cured here.
+- A program's own `extern_weak` function that nothing defines is refused by its name, where a runtime's is null.
+- The names a program may reach that nothing defines, or that were not emitted, are in `units.tsv` alone; the driver prints none.
+- `setjmp` and `longjmp` through the direct emission end at the run (`longjmp to a frame that returned`, status 139), on main too: a refusal by class would be better.
+- The other recorded programs that name a runtime: 18 of gxx-dg-run's 23, samples/decls and layouts, and 62 of rsi's 73.
+- arm64: a run.
+- A program's unit is raised, printed and read back whole: at 2 GiB a Rust program's emission is mostly the collector's. Raised and emitted by function, from the store when it has them, nothing of a runtime would be made twice.
+- The load (§34.4): images in a binary form, or the runtime's own image mapped (P112 (a)). Until then a short program gains nothing by running natively. (Done since: §35.)
+
+## 35. An image that loads in the time of its bytes (native-load-1223), as built
+
+§34.4 ended with a program that runs for milliseconds and loads for a second: the image is a text of 6 to 490 MB, read, parsed and checked at each start.
+All numbers here are of 2026-12-23 on the shared amd64 host (load 20 to 30), GOMAXPROCS=4, GOMEMLIMIT=1500MiB.
+
+### 35.1 Where the time went
+
+`cpp:samples/classes`, 549 functions, 585,657 instructions: the text 45.6 MB, the machine code in it 2.9 MB, the unit 9.9 MB.
+
+| part | the text image, ms | sealed (35.2), ms |
+|---|---|---|
+| the image read from the disk | 29 | 6, its SHA-256 with it (3.5 MB) |
+| its text split and parsed | 344 | - |
+| laid out, copied, mprotect | 12 | 2 |
+| the unit read from the disk | 5 | 6 |
+| the unit loaded, each function's exits held to it | 310 | 70, the unit's SHA-256 with it (6) |
+| the run, 127 functions checked at first entries (80,810 instructions) | 122 | 14, none checked |
+
+There is nothing to relocate: a function's code names no address (its branches and its `lea`s are relative to the instruction, its calls go through the
+table of entries, its statics through theirs). The check of every function of the image takes 845 ms, the SHA-256 of its code 2.
+The evaluator's own load is the 310 without the image's part: 156 of them read the unit's text. Before `main`, Go's own start takes 40 ms on every side.
+
+### 35.2 The form, and the seal
+
+`flatrun --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT]` (`go/arbace/coreflat/native_bin.ae`) makes the binary image:
+
+| part | what | read at a load |
+|---|---|---|
+| header, 352 bytes | the format and the ISA, the parts' lengths, the check's identity, the SHA-256 of the unit and of the text image, the emitter's key, the SHA-256 of the cold part and of all the rest | yes |
+| functions, exits, their wide registers, strings | tables of 32-bit words; a function's record has its verdict and its command's place in the unit | yes |
+| code | the functions' bytes laid out as they are mapped (the self-test first, amd64's at 16 bytes) | yes |
+| instructions | each one's entry in a pool of (length, form, MCInst text) | only to check again, or for the text |
+
+To seal is to check: every function goes through its ISA's check (corecheck) once, and its verdict is written down. A load reads the first four parts, asks
+their SHA-256, copies the code into its region and checks nothing again: a refused function is refused by the reason in its record, the others' native
+entries are filled at once, with no armed entry (§25) on the way.
+
+**Whose check.** The identity is the digest of the printed Go of the decoders, the checks and coreflat, and of the toolchain
+(`arbace/corecheck.Identity`, set by `flat-build`), with the build's mode (R15's rule asks it). A program whose check has another identity reads the instructions' part too and checks each function at its first entry, as a text image's; one with no named check seals nothing and takes no seal. The
+report's first line says which: `sealed`, or `unsealed` with the other's name. The drivers that seal run with `--native-sealed-only`: an image that would be checked again,
+or a text one, is refused by name.
+
+**Which text, which emitter.** `arbace.kernel.native` writes `IMAGE.key` beside a text image: the emitter's key and the text's SHA-256. The emitter's key is the SHA-256 of what
+the units' store begins its keys with (SPEC.md §39: the code loaded, the environment's switches), of the ISA's data files and of every dynamic var of the emission, so an
+image emitted with a control's flag has another. There is none when the program was not told its sources' stamp (`ARBACE_CODE_STAMP`; the drivers give it). A seal takes both into the header, and
+refuses a key that is of another text. The report's first line ends with them (`; text SHA-256; emitter KEY`, or `emitter none`), and `flatrun --native-of TEXT-IMAGE BINARY-IMAGE` asks that
+the image is that text's, by the key beside it: another is refused by name. The drivers ask it of each image they seal.
+
+**The text again.** `flatrun --native-text BINARY-IMAGE` writes the text image. A seal reads its own bytes back and holds that text to the one it was made from, byte
+for byte; an image whose text would not come back is not sealed. So the text stays what people and tools read, and may be dropped and made again.
+
+### 35.3 Sealed with its unit
+
+With the image read in 8 ms the load is the unit's: its text read, and an evaluator step built for every operation of every function, for the few steps that
+exits run. A seal given the unit loads it with the image, so each function's registers and exits are held to its command (`attach`); one that does not agree is
+refused in its record. A load with that unit then loads every command but those functions' bodies: a body is read and built when Go first needs it, at an entry from Go or at the
+function's first exit from a native call. samples/classes builds 23 of 549.
+
+The unit is held to its SHA-256 at every load: the image of another unit, even of the same shape, is refused by name. A text image has no such test.
+
+### 35.4 Measured
+
+Ten programs, the smallest of §34.4's 23: seconds, the best of three runs (two for the last two); output, error output and status the same on all three sides.
+
+| program | the text image | binary, and what a load reads | sealing, s | text image | sealed | evaluator |
+|---|---|---|---|---|---|---|
+| gxx-dg-run/tls/thread_local12e.C | 6.6 MB | 1.7 MB, 0.6 MB | 0.38 | 0.17 | 0.05 | 0.12 |
+| samples/classes | 45.6 MB | 11.7 MB, 3.5 MB | 2.27 | 0.79 | 0.11 | 0.33 |
+| samples/coroutine | 46.4 MB | 11.8 MB, 3.6 MB | 2.01 | 0.80 | 0.11 | 0.46 |
+| samples/p1-first | 46.4 MB | 11.8 MB, 3.6 MB | 2.21 | 0.79 | 0.10 | 0.44 |
+| runtime/uncaught | 45.4 MB | 11.7 MB, 3.5 MB | 2.11 | 1.23 | 0.15 | 0.38 |
+| runtime/ctor-throw | 45.4 MB | 11.6 MB, 3.5 MB | 2.24 | 1.19 | 0.15 | 0.43 |
+| runtime/deferred | 49.2 MB | 12.5 MB, 3.8 MB | 2.27 | 0.96 | 0.17 | 0.44 |
+| runtime/thread-throw | 51.2 MB | 12.7 MB, 4.0 MB | 2.24 | 1.23 | 0.26 | 0.42 |
+| runtime/atomics | 61.3 MB | 14.6 MB, 4.8 MB | 2.82 | 4.62 | 3.55 | 9.88 |
+| runtime/threads | 54.8 MB | 13.3 MB, 4.3 MB | 2.89 | 11.45 | 9.67 | 14.99 |
+
+Memory falls too: samples/classes 344 MB with the text image, 70 sealed, 176 the evaluator's.
+
+A large one, samples/io (`<iostream>`, 2,611 functions, the text 319 MB, the binary 56 MB, 24 MB of it read at a load; GOMEMLIMIT=2 GiB): 4.7 s with the text image, 0.47 sealed,
+1.6 the evaluator's; memory 1.7 GB, 0.3 and 0.8; sealing 13.4 s and 2.1 GB.
+
+Sealing is a step of the making: a program run once is done sooner with its text. samples/classes gains 0.7 s a run on the text image and 0.2 on the
+evaluator, for 2.3 s once.
+
+### 35.5 Which routes load so
+
+All of them load through `flatrun --native` (`OpenNative` takes either form). Sealed by their drivers now: `llvm-native` (with a runtime and without), `wasm-flat --native` and
+`mlir-flat run LIST native`. Left on text: `native-sample` and `native`, whose small images are judged by the loader's check at first entries and by edits of their text;
+`mlir-flat emit-sample`; every control that edits an image. `mc` (the managed worlds compiled) makes no native image at this base.
+
+### 35.6 The controls
+
+`bin/core-kernel native-sample --only seal`, on native-entry's image:
+
+| row | result |
+|---|---|
+| sealed; its text; its run and its trap; what the load checked | the text byte for byte, the evaluator's runs, nothing checked, no more steps than on the text (an alias's entry) |
+| a word that is not its form's | refused when sealed, by the decoder's reason; at a load refused by it, the evaluator's body run |
+| a function with one integer register more than its command | refused when sealed: "registers" |
+| the check's identity in the header | the digest of the sources in `.tmp/core-flat/go`, computed again; a byte more in any of the four packages gives another |
+| the text's SHA-256 and the emitter's key | in the report's line; another text, another key, none, and a key of another text each refused by name; the key the same when emitted again, another with a flag, none with no stamp |
+| sealed by a check of another name | 23 functions checked at first entries, the bad one refused there; `--native-sealed-only` refuses the image, and a text one |
+| a byte of the code changed under the seal | refused by name; with the seal not asked (`--native-seal-asked off`) it runs, and the judge rejects the run |
+| a byte of the instructions' part changed | refused where that part is read |
+| a byte changed in each of the header's six fields after the lengths, in the functions' table (its first record and its last), in the strings (first and last) | each refused by name |
+| a file one byte short or one long; an image sealed into its own text; another unit; an image sealed with a unit not its own; a text that would not come back; no check linked | each refused by name, nothing written |
+
+### 35.7 Decisions (CR12-P117 to CR12-P122; none ruled)
+
+> **CR12-P117. The form.** (a) The text read faster: 45 MB split alone are 66 ms. (b) A binary image in the text's place. (c) The binary beside the text, the text derivable from it and held to it at
+> each making. Built: (c). The drivers keep both; where disk matters the text can go.
+>
+> **CR12-P118. Mapped from the file, or read and copied.** (a) The code's pages mapped from the file: no copy, but the pages of a private mapping not yet copied show what is later written to the file, so what runs
+> need not be what was hashed, and a file cut short faults. (b) Read, hashed, copied into the region: 8 ms for 3.5 MB in all. Built: (b): the bytes that run are the bytes that were hashed. (a) would save about 2.
+>
+> **CR12-P119. The check at each load, or at each making.** (a) Each load, at first entries: 108 ms here, and the instructions' part read. (b) At the making, the verdict trusted by a hash of the whole at each
+> load. (c) By a hash a page or a function, asked at first entry. Built: (b): the whole is 3.5 MB; (c) saves a few ms and adds a table. The hash finds a file changed or cut, and an answer of another check
+> or another unit; it is no signature, and does not find one forged on purpose: as with the store of functions (§28.4), who can write there is trusted.
+> What an image kept from an earlier run then promises: its bytes are the ones sealed, this program's check passed its functions, and it belongs to the unit it runs with. It does not promise that today's
+> emitter would write it: an old emitter's image, or one made with a control's flag, runs. So a store that keeps images must ask the emitter's key, or the text with `--native-of`; the drivers seal again at each run.
+> The emitter's key moves with every namespace the emitting program had loaded, not with the emitter's own alone. So `--native-of` also refuses a kept image whose code would be the same, when another program, or the same
+> one after a change of an unrelated namespace it loads, emitted the text again. That is a rebuild, not a fault: the image is sealed again from its text.
+> `emitter none` does not occur in an ordinary run of the drivers that seal: `llvm-native`, `wasm-flat --native` and `mlir-flat run LIST native` each take the stamp, and each has given a key. It can occur on all three when a source of
+> the checkout changes between the stamp and the end of the emission, or when `ARBACE_PATH` adds a directory whose namespaces the emission loads (the stamp is of the checkout's alone); on the first two also when an
+> `ARBACE_CODE_STAMP` inherited from the caller is not of these sources. The run then goes on, and `--native-of` asks the text alone.
+>
+> **CR12-P120. The check's identity.** (a) flatrun's whole key. (b) The digest of what decides a verdict. Built: (b): a change of ci or crt leaves the seals good.
+>
+> **CR12-P121. The unit.** (a) Loaded whole, as the evaluator loads it: a short program is then never faster natively. (b) Sealed with the image, a body built at its first need. Built: (b).
+>
+> **CR12-P122. A runtime's functions shared between images** (P112 (a)). Not built: with the image's part of a load at 8 ms there is nothing left for it to save there. What it could still save is the
+> making: the disk (12 MB a program) and the seal's time, a verdict a function kept beside the function in the store.
+
+### 35.8 Left
+
+- Of samples/classes' 0.11 s: Go's start 40 ms; the unit about 70: its text is read and hashed whole, its 390 initializers and every function's head are parsed at each load.
+- A seal parses the whole text, checks every function, builds every body of the unit and reads its own text back: 2.3 s and 420 MB for 45 MB. The emission could write the tables itself.
+- The emitter's key by the emitter's own namespaces, so that an unrelated change does not ask for a rebuild (§35.7, P119).
+- The other thirteen programs of §34.4, `<iostream>`'s and Rust's, were not timed in the binary form but for the one above.

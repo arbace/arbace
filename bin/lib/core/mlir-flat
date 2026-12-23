@@ -50,7 +50,10 @@ run_all() { # DIR SUFFIX [MODE]: each program of DIR/runs on the evaluator (or c
     [ -f "$f" ] || continue
     b=${f%.nodes}
     if [ "$mode" = native ]; then
-      (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --native "$b.img" --native-report "$b.report" "$b.core" < /dev/null > "$b$sfx.out" 2> "$b$sfx.err"); st=$?
+      # the image sealed with its unit (BACKEND-PILOT.md §35) and loaded by its seal alone; one not sealed is not there to run
+      rm -f "$b.bin" "$b.report"
+      "$exe" --native-seal "$b.img" "$b.bin" "$b.core" > "$b.seal" 2>&1 && "$exe" --native-of "$b.img" "$b.bin" >> "$b.seal" 2>&1 || echo "   BAD native $b: not sealed: $(tail -1 "$b.seal")"
+      (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --native-sealed-only --native "$b.bin" --native-report "$b.report" "$b.core" < /dev/null > "$b$sfx.out" 2> "$b$sfx.err"); st=$?
     elif [ "$mode" = ci ]; then (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --nodes "$f" < /dev/null > "$b$sfx.out" 2> "$b$sfx.err"); st=$?
     else (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" "$b.core" < /dev/null > "$b$sfx.out" 2> "$b$sfx.err"); st=$?; fi
     echo "$st" > "$b$sfx.code"
@@ -95,11 +98,14 @@ case ${1:-} in
     if [ "${3:-}" = native ]; then
       isa=amd64; [ "$(uname -m)" = aarch64 ] && isa=arm64
       (cd "$d/runs" && ls | sed -n 's/\.nodes$//p') > "$d/ids"
-      (cd "$root" && arbace_tool -m arbace.kernel.native emit-list "$d/runs" "$d/ids" --isa $isa) || st=1
+      # the sources' stamp: what the images' emitter's key names (BACKEND-PILOT.md §35.2)
+      . "$root/bin/lib/code-stamp.bash"
+      (cd "$root" && ARBACE_CODE_STAMP=$(arbace_code_stamp "$root") arbace_tool -m arbace.kernel.native emit-list "$d/runs" "$d/ids" --isa $isa) || st=1
       run_all "$d" .native native
       while read -r b; do
         cmp -s "$d/runs/$b.out" "$d/runs/$b.native.out" && cmp -s "$d/runs/$b.code" "$d/runs/$b.native.code" || { echo "   BAD native $b: not the evaluator's output and status"; st=1; }
-        echo "   native $b: $(awk -F'\t' '{n[$3]++} $2 == "main" {m = ", main " $3} END {for (k in n) printf "%d %s, ", n[k], k; printf "of %d functions%s", NR, m}' "$d/runs/$b.report")"
+        [ "$(head -1 "$d/runs/$b.report" 2>&1 | cut -f3)" = sealed ] && ! grep -q '	refused-load	' "$d/runs/$b.report" || { echo "   BAD native $b: its image not loaded by its seal, or a function refused by the loader's check"; st=1; }
+        echo "   native $b: $(awk -F'\t' '$3 == "sealed" {next} {n[$3]++; c++} $2 == "main" {m = ", main " $3} END {for (k in n) printf "%d %s, ", n[k], k; printf "of %d functions%s", c, m}' "$d/runs/$b.report")"
       done < "$d/ids"
     fi
     exit $st ;;

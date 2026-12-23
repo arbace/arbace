@@ -1,0 +1,318 @@
+(ns arbace.kernel.llvm.rtlib
+  "C++'s and Rust's runtimes as libraries of directly emitted units (native-runtime-1222; doc/core/BACKEND-PILOT.md §34; CR12-P59 (b),
+  CR5-Q5 (b)): libsupc++'s and libstdc++'s IR (the pinned pack cpp-runtime-ir) and Rust's std's (rust-std-ir), each unit emitted once
+  as its fragment by arbace.kernel.llvm.emit, with no C between, and kept by the runtime's key; the pending-flag layer and the
+  ports are C's fragments, as the evaluator's own way takes them (arbace.cpp.run, arbace.rust.run). A program links the units its
+  names ask for (arbace.cpp.run's closure), cut to the functions and objects it reaches (arbace.c.build/link-text's :prune).
+
+  A function the emission refuses does not refuse its unit: its body writes its name and the refusal and aborts (emit's
+  *absent*). The link says which of them a program reaches.
+
+  A library is what a link asks in order: the C units (read in each process: small) and the IR's, then musl, then what a runtime
+  links last (compiler_builtins, whose memcpy is musl's here, as arbace.rust.run's order has it).
+
+  The IR's directory (DIR/direct-KIND-KEY): UNIT.frag (/ written %), index.edn {UNIT {:defs {NAME {:weak W}} :refs #{NAME}
+  :absent [[KIND NAME CLASS WHY] ...] :sha SHA-256-OF-THE-FRAGMENT}}, written last: a directory without it is made again; key, the key's text: two of them say what moved."
+  (:require [arbace.kernel.llvm.emit :as emit]
+            [arbace.kernel.store :as store]
+            [arbace.c.runtime :as rtm]
+            [arbace.string :as str])
+  (:import (java.io File)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private frag-names @#'emit/frag-names)
+(def ^:private write-atomic @#'rtm/write-atomic)
+(defn- sha ^String [^String s] (@#'rtm/sha256-hex (.getBytes s "UTF-8")))
+(defn- file-sha ^String [^String f] (@#'rtm/sha256-hex (java.nio.file.Files/readAllBytes (.toPath (File. f)))))
+
+(def packs {:cxx "test/cpp/records/cpp-runtime-ir.sha256" :rust "test/rust/records/rust-std-ir.sha256"})
+
+(def road
+  "The namespaces a unit's IR goes through, whose dynamic vars are switches of its fragment (the key's; their sources are in the key as every
+  loaded namespace's)."
+  '[arbace.kernel arbace.kernel.llvm arbace.kernel.llvm.emit arbace.kernel.llvm.rtlib arbace.repr.llvm arbace.repr.llvm.read arbace.llvm.run
+    arbace.cpp.lower arbace.rust.lower arbace.repr.c.layout arbace.c.build])
+
+(def late
+  "What the road and the links load by name when they first need it. All of it is loaded before a key is taken: a key names the namespaces
+  that are loaded, so one loaded later would be in none, and a key would be another by what the process did before. One this list
+  lacks is no hole: a library during whose making a namespace was loaded is refused (whole!)."
+  '[arbace.repr.c.host arbace.repr.c.layout arbace.repr.llvm arbace.repr.llvm.read arbace.repr.llvm.di-table arbace.repr.asm arbace.asm.elf arbace.asm.amd64.obj
+    arbace.llvm.run arbace.rust.lower arbace.cpp.lower arbace.cpp.run arbace.c.run arbace.c.build arbace.c.musl arbace.c.runtime arbace.kernel.c arbace.kernel.enc
+    arbace.kernel.units arbace.kernel.cstruct arbace.kernel.flat arbace.kernel.llvm.native arbace.kernel.prov
+    arbace.kernel.native.amd64 arbace.kernel.native.arm64 arbace.kernel.native.templates arbace.kernel.native.arm64-templates])
+
+(defn prepare "late loaded." [] (doseq [n late] (when-not (find-ns n) (locking arbace.lang.RT/REQUIRE_LOCK (require n)))) nil)
+
+(defn- loaded [] (into (sorted-set) (map ns-name) (all-ns)))
+
+(defn key-of
+  "A library's key: {:key HEX :text TEXT :moved F :loaded NAMESPACES}. It holds the kind; the pin of the IR's pack; the units, in the
+  link's order, each by its IR's bytes; the names the C units beside it define and
+  musl's key (with ci's natives, whose table is code, they decide which extern_weak function is null: null-weak); the code, every
+  namespace loaded, and the switches, both arbace.kernel.store's (key-lines), as the store of the reached functions has them.
+  Refused when the program was not told its sources' stamp (ARBACE_CODE_STAMP): no key says then what code runs. cut: a
+  part left out (:pack, :units, :beside, :musl, :code, :switches), a control's (the verb dir)."
+  [^String root kind musl-key units c-names cut]
+  (prepare)
+  (when-not (string? musl-key) (throw (ex-info "the runtime's library: musl's library has no key (arbace.c.runtime/prebuilt)" {})))
+  (let [l (loaded) k (store/key-lines road nil nil)
+        _ (when (string? k) (throw (ex-info (str "the runtime's library has no key: " k) {})))
+        text (str/join "\n" (concat [(str "direct-runtime 2 " (name kind))]
+                                    (when-not (= cut :pack) [(str "pack " (file-sha (str root "/" (packs kind))))])
+                                    (when-not (= cut :units) (for [[u path] units] (str "unit " u "\t" (file-sha path))))
+                                    (when-not (= cut :beside) [(str "beside " (str/join " " (sort c-names)))])
+                                    (when-not (= cut :musl) [(str "musl " musl-key)])
+                                    (when-not (= cut :code) (:code k))
+                                    (when-not (= cut :switches) (:switches k))))]
+    {:key (sha text) :text text :moved (:moved k) :loaded l}))
+
+(defn- whole!
+  "What was made at the key k is what k says: no namespace loaded since, no source moved since the program started; else refused, unwritten."
+  [k]
+  (when-let [n (seq (remove (:loaded k) (loaded)))]
+    (throw (ex-info (str "the runtime's library is not kept: loaded after its key was taken, so not in it: " (str/join " " n) " (rtlib/late)") {})))
+  (when-let [why ((:moved k))] (throw (ex-info (str "the runtime's library is not kept: " why) {}))))
+
+;; a runtime's unit linked after musl
+(defn- last? [^String unit] (str/starts-with? unit "compiler_builtins/"))
+
+;; the C units beside the IR: [UNIT FILE]; a .ae is a layer (its C by the lowering's runtime-c), a .c a port
+(def c-units
+  {:cxx [["cx-eh" "arbace/cpp/rt/eh.c.ae"] ["cx-tls" "arbace/cpp/rt/tls.c.ae"] ["cx-dyn" "arbace/llvm/rt/dyn.c.ae"]]
+   :rust [["rsi-rt" "arbace/rust/rt/eh.c.ae"] ["cx-dyn" "arbace/llvm/rt/dyn.c.ae"] ["ci-builtins" "test/rust/runtime/ci/builtins.c"]]})
+
+(def left-out
+  "By kind, the runtime's functions left out on purpose, each a body that names itself (emit/*left-out*): std's symbolizer, which a
+  panic's hook reaches by a pointer and calls for a backtrace's frames (the pending-flag layer's _Unwind_Backtrace gives none). With
+  it a Rust program reaches 9600 functions, without 4140: gimli, addr2line, object and miniz_oxide are its alone. The names are the pack's; build refuses one no unit defines."
+  {:rust {"_RNvNtNtNtCsddYV2PBJW9h_3std12backtrace_rs9symbolize5gimli7resolve" "std's symbolizer, a backtrace's frames"}})
+
+(defn- read-forms [path] ((requiring-resolve 'arbace.repr.llvm/read-ll) path))
+(defn- normalize [forms] ((requiring-resolve 'arbace.llvm.run/normalize) forms))
+
+(defn- c-fragment [ctx ^String root ^String unit ^String file]
+  (let [dir (str (:work ctx) "/c") f (str "rt-" unit ".c")]
+    (spit (str dir "/" f) (if (str/ends-with? file ".ae") ((requiring-resolve 'arbace.cpp.lower/runtime-c) file) (slurp (str root "/" file))))
+    (let [tu ((requiring-resolve 'arbace.kernel.cstruct/read-tu) (:h ctx) ["-std=gnu23"] dir f)]
+      (when-not (= :ok (:status tu)) (throw (ex-info (str file ": " (:message tu)) {})))
+      ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit tu)))))
+
+(def unread
+  "By kind, the units whose IR the reader refuses, each named with why: none of their names is defined, and a link that asks one says so. Any
+  other failure of a unit fails the library."
+  {:rust {"compiler_builtins/compiler_builtins-a1e9d2e754c68e80.compiler_builtins.283dd1a540bb87ba-cgu.09" "module asm (__rust_probestack)"}})
+
+(defn- ir-fragment
+  "One unit's IR as its fragment and what of it is absent."
+  [kind path null-weak]
+  (let [absent (atom [])
+        raw (read-forms path)
+        [forms stubbed] (if (= :rust kind) ((requiring-resolve 'arbace.rust.lower/runtime-forms) raw) [raw nil])
+        forms (normalize forms)
+        fr (binding [emit/*eh-dyn* true emit/*unwind-all* true emit/*absent* absent emit/*null-weak* null-weak emit/*left-out* (get left-out kind {})
+                     emit/*personalities* (conj emit/*personalities* "rust_eh_personality")]
+             (emit/emit-module forms))]
+    [(with-meta fr nil)
+     (into (vec (for [[n why] stubbed] [:function n :rust-stub why])) @absent)]))
+
+(defn- weak-of
+  "The names a fragment defines: {NAME {:weak W}} (an object's never weak: a link takes the first)."
+  [fr]
+  (into {} (concat (for [c (:fcands fr) :when (string? (:k c))] [(:k c) {:weak (boolean (:weak c))}])
+                   (for [c (:objs fr) :when (string? (:k c))] [(:k c) {:weak false}]))))
+
+(defn- index-row [fr absent]
+  (let [[_ refs] (frag-names fr)] {:defs (weak-of fr) :refs refs :absent absent}))
+
+(defn- defined-lines
+  "The names a file of IR defines, read from its lines (define, a global with an initializer, an alias): what decides the extern_weak functions
+  that are null, before any unit is emitted."
+  [^String path]
+  (let [s (slurp path) unq (fn [[_ q p]] (or q p))]
+    (into (set (map unq (re-seq #"(?m)^define [^@]*@(?:\"([^\"]+)\"|([^\s(]+))" s)))
+          (keep (fn [[_ q p r]] (when-not (re-find #"^\s*(extern_weak|external)" r) (or q p)))
+                (re-seq #"(?m)^@(?:\"([^\"]+)\"|([^\s=]+)) =(.*)$" s)))))
+
+(defn- extern-weak-lines [^String path]
+  (set (map (fn [[_ q p]] (or q p)) (re-seq #"(?m)^declare extern_weak [^@]*@(?:\"([^\"]+)\"|([^\s(]+))" (slurp path)))))
+
+(defn- edn "x's text as a file keeps it." ^String [x] (binding [*print-length* nil *print-level* nil] (pr-str x)))
+(defn- frag-file ^File [dir ^String unit] (File. (str dir "/" (str/replace unit "/" "%") ".frag")))
+
+(defn- unit-row
+  "One unit emitted and written: its index's row. Absent whole when unread names it or the emission refuses it by a class (the module's own
+  refusals: a data layout, a name); what else is thrown is the caller's, never a row."
+  [kind dir null-weak u path]
+  (let [gone (fn [cls why] {:defs {} :refs #{} :absent [[:unit u cls why]]})]
+    (if-let [why (get-in unread [kind u])]
+      (gone :unread why)
+      (try (let [[fr absent] (ir-fragment kind path null-weak) t (edn fr)]
+             (write-atomic (frag-file dir u) t)
+             (assoc (index-row fr absent) :sha (sha t)))
+           (catch arbace.lang.ExceptionInfo e
+             (if-let [c (:direct/class (ex-data e))] (gone c (.getMessage e)) (throw e)))))))
+
+(defn build
+  "The IR's directory made: every unit of units ([UNIT PATH]) emitted on `threads` workers. c-names: the names the C units beside
+  define; k the directory's key (key-of), asked again before the index is written. Prints a line."
+  [ctx kind dir k units c-names threads]
+  (let [t0 (System/currentTimeMillis)
+        have (into (set c-names) (mapcat #(defined-lines (second %)) units))
+        ^java.util.HashMap musl (:by-name (:lib ctx))
+        natives @(requiring-resolve 'arbace.c.build/ci-natives)
+        null-weak (set (remove #(or (have %) (.containsKey musl %) (natives %)) (mapcat #(extern-weak-lines (second %)) units)))
+        q (java.util.concurrent.ConcurrentLinkedQueue. ^java.util.Collection (vec units))
+        out (java.util.concurrent.ConcurrentHashMap.)
+        ws (doall (for [_ (range threads)]
+                    (future (loop []
+                              (when-let [[u path] (.poll q)]
+                                (.put out u (try (unit-row kind dir null-weak u path)
+                                                 (catch Throwable e
+                                                   (.clear q)
+                                                   (binding [*out* *err*] (println (str "the runtime " (name kind) " is not made: its unit " u ": " (.getName (class e)) ": " (.getMessage e))) (flush))
+                                                   (throw e))))
+                                (recur))))))]
+    (doseq [w ws] @w)
+    (doseq [n (keys (left-out kind)) :when (not-any? (fn [r] (some #(and (= n (nth % 1)) (= :left-out (nth % 2))) (:absent r))) (vals out))]
+      (throw (ex-info (str "the runtime " (name kind) ": no unit defines " n ", to be left out") {})))
+    (let [order (mapv first units)
+          ix {:order order :null-weak null-weak :units (into {} out)}
+          ab (mapcat (fn [u] (map #(into [u] %) (:absent (get-in ix [:units u])))) order)]
+      (whole! k)
+      (write-atomic (File. (str dir "/key")) (str (:text k) "\n"))
+      (write-atomic (File. (str dir "/index.edn")) (edn ix))
+      (spit (str dir "/absent.tsv") (str/join (for [r ab] (str (str/join "\t" (map #(str/replace (if (keyword? %) (name %) (str %)) #"[\t\n]" " ") r)) "\n"))))
+      (println (str "core.kernel llvm-native: the runtime " (name kind) ": " (count order) " units emitted, "
+                    (reduce + (map #(count (:defs %)) (vals (:units ix)))) " external names, " (count ab) " absent, "
+                    (quot (- (System/currentTimeMillis) t0) 1000) " s")))))
+
+(defn directory ^String [^String root kind k] (str (rtm/cache-root root) "/direct-" (name kind) "-" (:key k)))
+
+(defn- by-name ^java.util.HashMap [rows]
+  (let [by (java.util.HashMap.)]
+    (doseq [[u row] rows [n d] (:defs row)] (.put by n (conj (or (.get by n) []) [u (:weak d)])))
+    by))
+
+(defn library
+  "The runtime of kind (:cxx, :rust), its IR's directory made at its key when absent. units: [UNIT PATH] of the pack's IR. {:kind :dir
+  :null-weak NAMES :libs [LIB ...] :last LIB-or-nil :absent {UNIT [[KIND NAME CLASS WHY] ...]}}, a LIB of arbace.cpp.run/closure's shape
+  ({:index :by-name}) with :kind, linked before musl or (:last) after it."
+  [ctx root kind units threads]
+  (let [cs (vec (for [[u f] (c-units kind)] [u (c-fragment ctx root u f)]))
+        c-rows (vec (for [[u fr] cs] [u (index-row fr [])]))
+        c-names (mapcat (comp keys :defs second) c-rows)
+        k (key-of root kind (:runtime-key (:lib ctx)) units c-names nil)
+        dir (directory root kind k)]
+    (locking library (when-not (.exists (File. (str dir "/index.edn"))) (build ctx kind dir k units c-names threads)))
+    (.setLastModified (File. dir) (System/currentTimeMillis))
+    (let [ix (read-string (slurp (str dir "/index.edn")))
+          frags (java.util.concurrent.ConcurrentHashMap.) paths (into {} units)
+          again (fn [u] (unit-row kind dir (:null-weak ix) u (paths u)))
+          lib (fn [rows] (when (seq rows) {:kind kind :dir dir :index (into {} rows) :by-name (by-name rows) :frags frags :again again}))
+          ;; the panic runtime std links is panic_unwind (test/rust/runtime/std.edn's panic-unwind): panic_abort defines the same two
+          rows (for [u (:order ix) :when (not (str/starts-with? u "panic_abort/"))] [u (get-in ix [:units u])])]
+      (doseq [[u fr] cs] (.put frags u (delay fr)))
+      {:kind kind :dir dir :beside (sha (pr-str cs)) :null-weak (:null-weak ix) :absent (into {} (for [[u r] rows] [u (:absent r)]))
+       :libs [(lib c-rows) (lib (vec (remove (comp last? first) rows)))] :last (lib (vec (filter (comp last? first) rows)))})))
+
+(defn- read-fragment
+  "A unit's fragment from its file, by the digest its row holds: one torn, changed or gone is made again, said, as musl's are; and refused when it
+  is then another than the library's."
+  [lib ^String unit]
+  (let [f (frag-file (:dir lib) unit) want (:sha (get (:index lib) unit))
+        text (fn [] (when (.exists f) (slurp f)))
+        t (text)]
+    (if (and t (= want (sha t)))
+      (read-string t)
+      (do (binding [*out* *err*] (println (str "the runtime " (name (:kind lib)) ": " (.getName f) " is " (if t "not what its library wrote" "gone") ": made again")))
+          ((:again lib) unit)
+          (let [t (text)]
+            (when-not (= want (sha t)) (throw (ex-info (str "the runtime " (name (:kind lib)) ": " f " made again is another: remove " (:dir lib)) {})))
+            (read-string t))))))
+
+(defn fragment "A unit's fragment, read once a process." [lib ^String unit]
+  (let [^java.util.concurrent.ConcurrentHashMap m (:frags lib)
+        d (or (.get m unit) (let [d (delay (read-fragment lib unit))] (or (.putIfAbsent m unit d) d)))]
+    @d))
+
+(defn release "The IR's fragments read so far let go (a large program's emission needs the memory): the next link reads them again." [rt]
+  (doseq [lib (conj (:libs rt) (:last rt)) :when lib u (vec (.keySet ^java.util.concurrent.ConcurrentHashMap (:frags lib)))
+          :when (:sha (get (:index lib) u))]
+    (.remove ^java.util.concurrent.ConcurrentHashMap (:frags lib) u)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the runtime's numbers (arbace.c.build/*numbers*): each function and static of a runtime and of the part of musl it can reach has one
+;; number a key, whatever the program, so that a function's flat unit and machine code are the same in every program that links it (the
+;; native emission's store of functions, CR12-P76, keeps them by their exact indices)
+
+(defn- string-key [esize ^String hx] [:str esize (if (> (count hx) 64) (sha hx) hx)])
+
+(defn- own-keys
+  "The keys a unit's fragment takes at the link, its internal ones by the unit: [FUNCTION-KEYS STATIC-KEYS]."
+  [u fr]
+  (let [k (fn [x] (if (and (vector? x) (= :self (first x))) [u (second x)] x))]
+    [(map k (concat (map first (:fns fr)) (map :k (:fcands fr))))
+     (concat (for [c (:objs fr)] [:obj (k (:k c))])
+             (map-indexed (fn [l [kind a b c]]
+                            (case kind :n [:n u l] :str (string-key b c) [:obj (k a)]))
+                          (:sts fr)))]))
+
+(defn- musl-reached
+  "The units of musl the runtime can ask for."
+  [ctx rt]
+  (let [all (filterv some? (conj (:libs rt) (:last rt))) defs (set (mapcat #(mapcat (comp keys :defs) (vals (:index %))) all))]
+    (map second (filter (fn [[lib _]] (not (:kind lib)))
+                        ((requiring-resolve 'arbace.cpp.run/closure) [(:lib ctx)] defs (set (mapcat #(mapcat :refs (vals (:index %))) all)))))))
+
+(defn- make-numbers [ctx rt ^String file]
+  (let [t0 (System/currentTimeMillis)
+        fs (java.util.HashMap.) ss (java.util.HashMap.)
+        add (fn [^java.util.HashMap m k] (when-not (.containsKey m k) (.put m k (.size m))))
+        ;; a unit of the IR's read and let go (a hundred megabytes in all), a C unit's held; a unit left out (index's :unit) has none
+        rows (concat (for [lib (concat (:libs rt) [(:last rt)]) :when lib u (sort (keys (:index lib)))
+                           :let [c (.containsKey ^java.util.Map (:frags lib) u)]
+                           :when (or c (:sha (get (:index lib) u)))]
+                       #(own-keys u (if c (fragment lib u) (read-fragment lib u))))
+                     (for [u (sort (musl-reached ctx rt))] #(own-keys u ((requiring-resolve 'arbace.c.runtime/lib-fragment) (:lib ctx) u))))]
+    (doseq [f rows :let [[a b] (f)]] (run! #(add fs %) a) (run! #(add ss %) b))
+    (write-atomic (File. file) (edn {:f (vec (map key (sort-by val fs))) :s (vec (map key (sort-by val ss)))}))
+    (println (str "core.kernel llvm-native: the runtime " (name (:kind rt)) ": " (.size fs) " functions and " (.size ss) " statics numbered, "
+                  (quot (- (System/currentTimeMillis) t0) 1000) " s"))))
+
+(defn numbers
+  "The runtime's numbers (arbace.c.build/*numbers*' :nf and :ns, and :of, a function of the link's units' names, by fragment, giving :f and
+  :s), made once at the key of its units, the C units beside and musl's."
+  [ctx rt]
+  (let [file (str (:dir rt) "/numbers-" (subs (sha (str (:runtime-key (:lib ctx)) "\n" (:beside rt))) 0 32) ".edn")]
+    (when-not (.exists (File. file)) (make-numbers ctx rt file))
+    (let [{:keys [f s]} (read-string (slurp file))
+          ^java.util.Map fm (zipmap f (range)) ^java.util.Map sm (zipmap s (map inc (range)))
+          in (fn [units x] (when (some? x) (if (and (vector? x) (= 2 (count x)) (number? (first x))) (when-let [u (nth units (first x))] [u (second x)]) x)))]
+      {:nf (count f) :ns (count s)
+       :of (fn [units]
+             {:nf (count f) :ns (count s)
+              :f (fn [k] (.get fm (in units k)))
+              :s (fn [k] (case (first k)
+                           :obj (.get sm [:obj (in units (second k))])
+                           :str (.get sm (string-key (second k) (nth k 2)))
+                           :n (when-let [u (nth units (second k))] (.get sm [:n u (nth k 2)]))
+                           nil))})})))
+
+(defn units-of "A file's units: [[UNIT PATH] ...], a line each." [file]
+  (vec (for [l (str/split-lines (slurp file)) :when (not (str/blank? l))] (str/split l #"\t"))))
+
+(defn -main
+  "ROOT WORK KIND UNITS THREADS: the library and its numbers made; its directory printed. dir ROOT WORK KIND UNITS: the directory's name alone, then for each part of
+  the key the name with that part left out (PART TAB NAME): what a change moved is said by the part without which it moves nothing."
+  [& [a b c d e]]
+  (if (= "dir" a)
+    (let [ctx (emit/context b c) kind (keyword d) units (units-of e)
+          names (mapcat (comp keys weak-of second) (for [[u f] (c-units kind)] [u (c-fragment ctx b u f)]))]
+      (doseq [cut [nil :pack :units :beside :musl :code :switches]]
+        (println (str (when cut (str "without " (name cut) "\t")) (directory b kind (key-of b kind (:runtime-key (:lib ctx)) units names cut))))))
+    (let [ctx (emit/context a b) rt (library ctx a (keyword c) (units-of d) (parse-long e))]
+      (numbers ctx rt)
+      (println (:dir rt))))
+  (flush) (System/exit 0))
