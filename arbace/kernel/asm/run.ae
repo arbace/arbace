@@ -99,7 +99,8 @@
 (defn- arm64-addresses
   "The addresses that registers hold by adr, or adrp and the add of its low 12 bits, at each instruction of CODE's: {ADDRESS {REGISTER
   ADDRESS}}, REGISTER a number's name without its width (X14 and W14 are \"14\"). A forward flow over each function's instructions (the edges
-  of a fall through and of a branch's place, within one :in): an address is known at an instruction when every path in agrees on it; a
+  of a fall through and of a branch's place, within one :in, and from a jump through a register to each place nothing else leads to): an
+  address is known at an instruction when every path in agrees on it; a
   write of the register (its first operand, a pair's second, a written-back base), a call (all but x19 to x29 and SP), or two paths that
   differ forget it. (CRS23 arm64-diff: clang hoists a switch's adr out of its loop, and a load of its table may follow a call or a join.)"
   [insns]
@@ -122,7 +123,14 @@
                         (if (and (re-find #"^(SUBS|ADDS|ANDS)" insn) (not (#{"WZR" "XZR"} (str (first ops))))) (dissoc s r) s))
                       :else (let [s (dissoc s r) s (if (re-find #"^LDP" insn) (dissoc s (reg (second ops))) s)]
                               (if (re-find #"(pre|post)$" insn) (dissoc s (reg (nth ops (if (re-find #"^LDP" insn) 2 1)))) s)))))
-        preds (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (succs a))) {} (keys insns))
+        direct (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (succs a))) {} (keys insns))
+        ;; a place no instruction falls or branches to, but the first of its function, is a jump's through a register (a switch's case):
+        ;; what is known there is what every such jump of the function knows
+        firsts (set (vals (reduce (fn [m a] (update m (:in (get insns a)) #(if % (min (long %) (long a)) a))) {} (keys insns))))
+        jumps (group-by #(:in (get insns %)) (filter #(#{"BR" "BRAA" "BRAAZ" "BRAB" "BRABZ"} (:insn (get insns %))) (keys insns)))
+        cases (group-by #(:in (get insns %)) (remove #(or (direct %) (firsts %)) (keys insns)))
+        preds (fn [a] (or (direct a) (when-not (firsts a) (jumps (:in (get insns a))))))
+        succs (fn [a] (if (#{"BR" "BRAA" "BRAAZ" "BRAB" "BRABZ"} (:insn (get insns a))) (cases (:in (get insns a))) (succs a)))
         join (fn [ss] (if (empty? ss) {} (reduce (fn [x y] (into {} (filter #(= (val %) (get y (key %)))) x)) ss)))]
     (loop [ins {} todo (into (sorted-set) (keys insns))]
       (if-let [a (first todo)]
