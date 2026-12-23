@@ -669,7 +669,8 @@ are the whole type's, a pointer's and an array's too, the last of several `align
 `aligned` on a nameless bit-field moves it and what follows it, the structure's alignment left, and on any bit-field a lower
 alignment than its type's is the field's (test/c/run/aligned-names.c). An enumeration's `aligned` straight after its `}` is ignored, as in gcc, in a type name, a
 typedef, a member and a variable alike; before the type, after a qualifier that follows the `}` or after the declarator it counts; the same
-for each of a list of declarators. C23's spelling there is the reverse: `[[gnu::aligned(8)]]` counts, but beside a `packed` that packs, and `[[gnu::packed]]` is ignored. After a
+for each of a list of declarators. C23's spelling after any specifiers is their type's (post-aligned): `int [[gnu::aligned(16)]] *p, i;` aligns i and what p points to, never p, a function's result
+too; the declaration's own `aligned` replaces a typedef's or raises a member's; none counts beside an enumeration's `packed` that packs, and `[[gnu::packed]]` there is ignored. An attribute before `struct` in a declaration without a declarator is ignored, as in gcc. After a
 structure's or a union's `}` C23's spelling aligns a variant of the type alone (`struct { char a; } [[gnu::aligned(8)]]` has size 1 and alignment 8, its tag 1),
 and `[[gnu::packed]]` is ignored (c-silent-3-1223, test/c/run/attributes-after-body.c; both were taken as GNU's). A
 union's own counts as a structure's (aligned-names.c; the one taken everywhere, the other dropped, before c-silent-2-1223). An enumeration's `packed`
