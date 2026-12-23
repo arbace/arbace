@@ -3001,8 +3001,8 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
 - The five machine causes: varargs definitions (a Go `...ci.Arg` rung; taken by queue 803, §14.11), GNU vectors (built, CR4b-Q26), and the
   no-`main` unit's statics and strings.
 - The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins.
-- The cfacts factoring: the facts the census and the raiser each read off the unit, written once (SPEC §15.7, K2-Q11, on
-  core-k2-1216; steps 1 and 2 built since, 6f2d96c79 on, cfacts-1222, §15.7; step 3, c2r's, remains).
+- The cfacts factoring's step 3 (SPEC §15.7, K2-Q11): c2r to require `arbace.kernel.cfacts` alone; it still requires census
+  and cgo. Steps 1 and 2 are built (cfacts-1222): census's and cgo's facts are cfacts'.
 - §11.7's Q9 and CR4b-Q1-Q13 are ruled.
 
 ### 14.11 As built (queue 803, 2026-12-18): the machine-only functions
