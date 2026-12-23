@@ -301,7 +301,11 @@ void hold(int *p) { __asm__ volatile (\"\" : : \"r\"(p) : \"memory\"); }
                   (fn [d x f] (binding [facts/*ctx* (update facts/*ctx* :asm-volatile #(if (some % (asms d)) #{} (set (asms d))))] (f d x)))]
                  ["structs before" "alone" (fn [_ _] (contains? @(:aggs facts/*ctx*) "another"))
                   (fn [d x f] (binding [facts/*ctx* (update facts/*ctx* :aggs #(atom (assoc @% "another" 1)))] (f d x)))]]
-                [["dispatch" "alone" (fn [_ x] (boolean x)) (fn [d x f] (f d (not x)))]])
+                [["dispatch" "alone" (fn [_ x] (boolean x)) (fn [d x f] (f d (not x)))]
+                 ;; plain char's sign read through cfacts, whose facts are the program's own (a record's change makes every function again
+                 ;; as it is: nbit-check! reads them all)
+                 ["answers" "alone" (fn [_ _] (boolean (:unsigned-char facts/*ctx*)))
+                  (fn [d x f] (binding [c2r/*p* (update c2r/*p* :uchar not) facts/*ctx* (update facts/*ctx* :unsigned-char not)] (f d x)))]])
         in-ctx (fn [f] (if (= sn "cgo") (binding [facts/*ctx* (fresh facts/*ctx*)] (f)) (f)))
         ;; [the first's note, the second's through the store, the second's own]
         ask (fn [nm note vary cut m]
@@ -318,6 +322,12 @@ void hold(int *p) { __asm__ volatile (\"\" : : \"r\"(p) : \"memory\"); }
     (doseq [[[part] [[a b want] [a2 b2]]] (map vector cases (partition 2 got))]
         (say! (and (= b want) (not= a b) (= a a2 b2)) (str sn " part " part)
               (str "moved alone: " (if (= b want) "made again" "STALE") (when (= a want) " (it does NOT move what is read)") "; left out: " (if (= a2 b2) "stale" "NOT seen"))))
+    ;; the records too are the recorder's, not the program's own (no row can move one alone: nbit-check! reads them all)
+    (when (= sn "c2r")
+      (let [seen (atom #{}) note (fn [_ _] (swap! seen conj [(class (:recs c2r/*p*)) (class (:recs facts/*ctx*))]) nil)]
+        (at-functions ss sn u [["alone" (fn [raise d x] (((:hook (hooks sn)) (str work "/part/recs-" (System/nanoTime)) {}) (noting raise note) d x))]])
+        (say! (and (every? (fn [[a b]] (= a b)) @seen) (some (fn [[a _]] (= a arbace.kernel.asked.AskedMap)) @seen))
+              "c2r facts" (str "the records cfacts reads are *p*'s own in each run: " (str/join ", " (map (fn [[a b]] (str (.getSimpleName ^Class a) (if (= a b) "" (str " but " (.getSimpleName ^Class b))))) @seen))))))
     (let [[[a b want] [_ b1] [a2 b2]] (take-last 3 got)]
       (say! (and (not= a want) (= b want) (= b1 want) (= a2 a b2)) (str sn " order")
             (str "one text by first naming, the values' order turned: " (if (= b want) "each its own" "STALE") "; mutant, own numbers by first naming: "
@@ -579,9 +589,11 @@ int main(void) { return f(3) + one(1) - 5; }
   ;; the mutants of the rule that what is kept in marks or in own numbers is what the program's give
   (doseq [[sn file v m] [["flatc" "frame-sample.core" #'flatstore/*mutant* :guards] ["c2r" "cgo-inits.c" #'cgostore/*mutant* :trust]] :when (or (empty? only) (some #{sn} only))]
     (let [{:keys [input off on]} (ss sn) u (input (slurp (io/file "test/core/kernel" file))) t (off u)
-          [t1] (on u (str work "/mutant/" sn) {}) [t2] (with-bindings {v m} (on u (str work "/mutant/" sn "-" (name m)) {}))]
+          [t1] (on u (str work "/mutant/" sn) {})
+          ;; (a value trusted that is no function's may stop the raiser: seen too, and said)
+          [t2] (try (with-bindings {v m} (on u (str work "/mutant/" sn "-" (name m)) {})) (catch NullPointerException _ [::stopped]))]
       (say! (and (= t t1) (not= t t2)) (str "mutant " sn " " (name m))
-            (str (if (= t t2) "NOT seen" "its text is not the storeless one") "; without it " (if (= t t1) "the storeless text" "NOT the storeless text")))))
+            (str (cond (= t t2) "NOT seen" (= t2 ::stopped) "the raiser stops on what it trusts" :else "its text is not the storeless one") "; without it " (if (= t t1) "the storeless text" "NOT the storeless text")))))
   ;; a recorder's fault in the stages themselves: contains? always false. The text is the storeless one, by the comparison
   (doseq [sn ["cgo" "c2r"] :when (or (empty? only) (some #{sn} only))]
     (let [{:keys [input off on]} (ss sn) u (input (slurp "test/core/kernel/unit-stores.c")) t (off u)

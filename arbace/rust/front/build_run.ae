@@ -251,6 +251,11 @@
 
 (declare iface-const-value eval-local-const slice-len-fn?)
 (declare ^:dynamic *type-layout*)
+(def ^:dynamic *local-const-call*
+  "rust-pack-2-1223: within a program static's evaluation (a run without a record; rust-diff-1223: and a program constant's), (fn [ID ARGS VALS]) the value of a call of the
+  program's own const fn ID at ARGS, by its built body, as *const-call* is a library's; else nil: such a call is refused"
+  nil)
+
 (def ^:dynamic *const-call*
   "queue 464 (462-4 (a)): within eval-local-const, a call of a const fn evaluated as CTFE does: (fn [DEF TYPE-ARGS ARG-VALUES])
   its value ({:bytes ..}), else nil (the call refused, as before)"
@@ -521,6 +526,18 @@
                                         [lo hi ety] (array-elem (second p) (second (nth p 2)))]
                                     (when (> hi (count (:bytes v))) (no "an index out of the array" o))
                                     {:bytes (subvec (vec (:bytes v)) lo hi) :align (:align v) :ty ety})
+                                  ;; rust-pack-2-1223: an element of the array a reference points at, by a local index (`s[i]`, s: &[u8; N])
+                                  (and layout-of (seq? p) (= 4 (count p)) (= '(deref) (nth p 2)) (seq? (nth p 3)) (= 'index (first (nth p 3))))
+                                  (let [v (or (get @env (second p)) (no "a local not assigned" o))
+                                        bs (or (pointee-bytes v) (no "an element through a pointer of no known bytes" o))
+                                        rt (:tc (meta (local-ty (second p))))
+                                        at (when (and (vector? rt) (#{:ref :ptr} (first rt))) (some #(when (and (vector? %) (= :array (first %))) %) (rest rt)))
+                                        ety (if at (build/ty-form (second at)) (no "an element of no array" o))
+                                        el (or (try (layout-of ety) (catch Throwable _ nil)) (no "an element without its layout" o))
+                                        n (long (:size el))
+                                        lo (* n (long (bytes->int (:bytes (or (get @env (second (nth p 3))) (no "an index not assigned" o))))))]
+                                    (when (> (+ lo n) (count bs)) (no "an index out of the array" o))
+                                    {:bytes (subvec (vec bs) lo (+ lo n)) :align (:align el) :ty ety})
                                   (and (seq? p) (= 3 (count p)) (seq? (nth p 2)) (= 'field (first (nth p 2))))
                                     ;; RF16: a field of a value whose fields are kept (a checked operator's (T, bool))
                                     (let [v (or (get @env (second p)) (no "a local not assigned" o))]
@@ -966,9 +983,8 @@
                              cv (or iv
                                     (when (and fd *const-call*)
                                       (*const-call* fd (nth ft 2) (mapv operand cargs)))
-                                    ;; rust-diff-1223: the program's own const fn, by its definition's number
-                                    (when (and target *const-call* (vector? ft) (= :fndef (first ft)) (number? (second ft)))
-                                      (*const-call* (second ft) (nth ft 2) (mapv operand cargs))))]
+                                    (when (and target *local-const-call* (vector? ft) (= :fndef (first ft)) (number? (second ft)))
+                                      (*local-const-call* (second ft) (nth ft 2) (mapv operand cargs))))]
                          (if cv
                            (do (swap! env assoc (loc-of dest) (assoc cv :ty (local-ty (loc-of dest))))
                                (recur target (conj seen bi)))
@@ -4827,6 +4843,7 @@
                     c/*distinct-paths* (when (not= *fault* "rf-same-names") (atom nil))
                     build/*static-bytes-defer-own* record-less?
                     build/*refuse-unresolved* record-less?
+                    tc/*refuse-calls* record-less?
                     bc/*fn-inline-consts* record-less?]
           (bc/build-program front-dir n
             (fn [bodies]
@@ -5275,7 +5292,7 @@
                                             [(str "const " nm) b]))
                     const-by-def (into {} (for [[_ b _] bodies :when (and b (= :const (:kind b)) (number? (:id (:def b))))] [(:id (:def b)) b]))
                     ;; rust-diff-1223: the program's functions a constant calls
-                    fn-by-def (into {} (for [[_ b _] bodies :when (and b (number? (:id (:def b))) (#{"Fn" "AssocFn"} (str (:kind (:def b)))))] [(:id (:def b)) b]))
+                    fn-by-def (into {} (for [[_ b _] bodies :when (and b (map? (:def b)) (number? (:id (:def b))) (= :const-fn (:const-kind b)))] [(:id (:def b)) b]))
                     ;; K2 (G8): an inline const of a `const _` item by its owner's id where the text is several's (two `const _`
                     ;; items' `_::{constant#0}`, rustc's own text for both: its disambiguator printed only when verbose)
                     anon-by-owner (into {} (for [[t bs] (group-by first (for [[nm b _] bodies :when (and b (= :anon-const (:kind b)) (number? (:id (:def b))))]
@@ -5323,18 +5340,27 @@
                                             call (fn [cd targs vals]
                                                    (when (and (string? cd) (nil? (get (ctfe-core-map) cd)))
                                                      (swap! lines conj (str "ctfe wanted " cd)))
-                                                   (when-let [e (and (< @depth 4) (if (number? cd) (get fn-by-def cd) (get (ctfe-core-map) cd)))]
+                                                   (when-let [e (and (< @depth 4) (get (ctfe-core-map) cd))]
                                                      (swap! depth inc)
                                                      (try (binding [*arg-values* vals]
-                                                            (eval-promoted (if (number? cd)
-                                                                             (let [as (vec (remove c/region? targs))]
-                                                                               (if (empty? as) e (mono/instantiate-runtime n e as)))
-                                                                             (:body (ctfe-instance e (vec targs)))) nil nil nil nil nil nil local-const true))
+                                                            (eval-promoted (:body (ctfe-instance e (vec targs))) nil nil nil nil nil nil local-const true))
                                                           (catch Throwable x
                                                             (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "local-const: the call of" cd (.getMessage x))))
                                                             nil)
                                                           (finally (swap! depth dec)))))
-                                            v (try (let [{:keys [bytes relocs ty] :as r} (binding [*const-call* call *arg-values* nil]
+                                            ;; rust-diff-1223: the program's own const fn, by its built body at the call's arguments
+                                            own-call (fn [id targs vals]
+                                                       (when-let [fb (and (< @depth 4) (get fn-by-def id))]
+                                                         (swap! depth inc)
+                                                         (try (let [as (vec (remove c/region? targs))]
+                                                                (binding [*arg-values* vals]
+                                                                  (eval-promoted (if (empty? as) fb (mono/instantiate-runtime n fb as)) nil nil unit-variant nil nil
+                                                                                 (fn [tyf] (mono/type-layout-form n tyf)) local-const true)))
+                                                              (catch Throwable x
+                                                                (when (System/getenv "RF_CONST_TRACE") (binding [*out* *err*] (println "local-const: the call of" id (.getMessage x))))
+                                                                nil)
+                                                              (finally (swap! depth dec)))))
+                                            v (try (let [{:keys [bytes relocs ty] :as r} (binding [*const-call* call *local-const-call* own-call *arg-values* nil]
                                                                                           ;; K2 (G5): with no record, the types' layouts mono's (an
                                                                                           ;; inline const's size_of, offset_of)
                                                                                           ;; rust-diff-1223: a tuple's, a struct's or an enum's value too, and,
@@ -5366,7 +5392,7 @@
                     ;; (item 312: and a place borrowed mutably or assigned that is not mutable, E0596 and E0594, as rustc's
                     ;; borrow checker refuses it; item 424: and a binding used where it may be uninitialized, E0381)
                     _ (when record-less?
-                        (when-let [[nm _ err] (first (filter (fn [[_ b err]] (and (nil? b) (string? err) (re-find #"^E0(425|617|133|308|054|06[0139]|277|317|369|381|59[46]|60[0456]|618): " err))) bodies))]
+                        (when-let [[nm _ err] (first (filter (fn [[_ b err]] (and (nil? b) (string? err) (re-find #"^E0(034|599|624|425|617|133|308|054|06[0139]|277|283|317|369|381|59[46]|60[0456]|618): " err))) bodies))]
                           (throw (ex-info (str err " (in `" nm "`)") {:refused (keyword (str/lower-case (subs err 0 5)))}))))
                     ;; K2 (G8): every free constant item without generics (`const _: () = assert!(..)` too) evaluated, as
                     ;; rustc's analysis does (rustc_hir_analysis' check_crate: eval_to_const_value_raw of each DefKind::Const
@@ -5505,6 +5531,17 @@
                                                                                                                   (fn [tyf] (mono/type-layout-form n tyf)) lib-const true))
                                                                                                  (catch Throwable _ nil)
                                                                                                  (finally (swap! depth dec))))))
+                                                                         ;; (the program's own const fn, c2r_rt::chars of a string: its body
+                                                                         ;; at the call's arguments)
+                                                                         *local-const-call*
+                                                                         (let [depth (atom 0)]
+                                                                           (fn [id targs vals]
+                                                                             (when-let [b (and (< @depth 8) (some (fn [[_ b _]] (when (and b (map? (:def b)) (= id (:id (:def b))) (= :const-fn (:const-kind b))) b)) bodies))]
+                                                                               (swap! depth inc)
+                                                                               (try (let [as (vec (remove c/region? targs)) b (if (seq as) (mono/instantiate-runtime n b as) b)]
+                                                                                      (binding [*arg-values* vals]
+                                                                                        (eval-promoted b nil nil unit-variant nil nil (fn [tyf] (mono/type-layout-form n tyf)) lib-const true)))
+                                                                                    (finally (swap! depth dec))))))
                                                                          *arg-values* nil]
                                                                  (eval-promoted sb raw-alloc nest unit-variant
                                                                                 (fn [vp] (try (mono/variant-discriminant n vp) (catch Throwable _ nil)))

@@ -238,6 +238,10 @@
     (if (contains? (get crate-deps r) k)
       (std-module-res k)
       (localize (std-module-res r)))))
+(defn- program-dollar-crate
+  "rust-traits-1223: `$crate` in a program: the std crate a std macro's text stands for (*mark-crates*), nil for the program's own"
+  [ctxt]
+  (let [k (get *mark-crates* ctxt)] (when (and (string? k) (not= "crate" k)) (std-module-res k))))
 (def ^:dynamic *prelude* (atom nil))   ; the prelude module's res
 (def ^:dynamic *extern* (atom {}))     ; the extern prelude: name -> res
 
@@ -602,6 +606,12 @@
       Nested (doseq [t (fv k :items)] (collect-use m (if (= 'tuple (head t)) (second t) t) [p ats] only))
       nil)))
 
+(def ^:dynamic *trait-scopes*
+  "Null, or an IdentityHashMap this resolution fills for typeck (never a library's file): a MethodCall's or a Path's form -> its scope,
+  {:traits [KEY ...] :unsure BOOLEAN :base BASE}, KEY a std trait's path or the :uid of the crate's, BASE what a Path's last segment
+  is looked up in, {:res RES-FORM :uid a trait's of the crate}; and an Item form of a trait -> its :uid"
+  nil)
+
 (defn- attr-on? "Whether ITEM has the attribute NM" [item nm]
   (some #(= nm (some-> (fv % :kind) second (fv :item) (fv :path) segs first seg-name)) (fv item :attrs)))
 
@@ -632,6 +642,7 @@
       Trait
       (let [t (second k) s (ident-span-at sp (fv t :ident))
             tm (new-module m :assoc)]
+        (when *trait-scopes* (.put ^java.util.IdentityHashMap *trait-scopes* item (:uid tm)))
         (doseq [it (fv t :items)]
           (let [ik (fv it :kind)]
             (case (head ik)
@@ -645,7 +656,7 @@
       Static (let [st (second k)
                    mut (if (= 'Mut (fv st :mutability)) "Mut" "Not")]
                (define-item! m :value (fv st :ident) sp {:t :local-def :kind (str "Static { safety: Safe, mutability: " mut ", nested: false }") :span (ident-span-at sp (fv st :ident)) :only (restricted-to m (fv item :vis))}))
-      Mod (let [[_ _safety ident mk] k nm (id-name ident) mm (assoc (new-module m "Mod" (when (:std-path m) (str (:std-path m) "::" nm))) :name nm :place sp)]
+      Mod (let [[_ _safety ident mk] k nm (id-name ident) mm (assoc (new-module m "Mod" (when (:std-path m) (str (:std-path m) "::" nm))) :name nm :place sp :no-prelude (attr-on? item "no_implicit_prelude"))]
             (when (and *macro-defs* (attr-on? item "macro_use")) (swap! *macro-defs* conj {:leaks true}))
             ;; (a module a macro makes: a call in it is written where the macro's is, in no module check-macro-calls! could name)
             (when (and *macro-defs* (or (not (root-span? sp)) (contains? *decl-marks* [:made sp]))) (swap! *macro-defs* conj {:made true}))
@@ -713,6 +724,8 @@
 
 (defn- module-scope []
   (or (some #(when (:module %) (:module %)) (rseq *ribs*)) *root*))
+(defn- std-prelude "The std prelude's module as the module M sees it: none under #![no_implicit_prelude], its own or one's around it" [m]
+  (when-not (some :no-prelude (take-while some? (iterate :parent m))) @*prelude*))
 
 (defn- lexical-local
   "The local NM of a rib. queue 600c: an identifier of a macro a statement defined (expand's [:local-def MARK]) also sees the
@@ -740,7 +753,7 @@
       ;; not see the root's items, and the prelude's `Option` there is not the root's
       (when *crate-path* (module-get {:mod *root*} ns nm))
       (when (= ns :type) (get @*extern* nm))
-      (when-let [p @*prelude*] (module-get p ns nm))
+      (when-let [p (std-prelude (module-scope))] (module-get p ns nm))
       (when (and (= ns :type) (contains? prims nm)) {:t :prim :name nm})))
 
 (defn- normal-module
@@ -772,7 +785,7 @@
   (let [nm (seg-name s) ctxt (id-ctxt (fv s :ident))]
     (case nm
       "crate" (if *crate-path* (localize (std-module-res (crate-root))) {:t :local-def :kind "Mod" :mod *root*})
-      "$crate" (if *crate-path* (dollar-crate ctxt) (lexical ns nm ctxt))
+      "$crate" (if *crate-path* (dollar-crate ctxt) (or (program-dollar-crate ctxt) (lexical ns nm ctxt)))
       "self" (if (and (= 1 n-segs) (= ns :value)) (lexical :value "self" ctxt) {:t :local-def :kind "Mod" :mod (normal-module (module-scope))})
       "super" (super-res {:t :local-def :kind "Mod" :mod (normal-module (module-scope))})
       "{{root}}" :root
@@ -880,7 +893,64 @@
 
 (defmacro ^:private with-rib [rib & body] `(binding [*ribs* (conj *ribs* ~rib)] ~@body))
 
-(declare binder-rib walk-expr walk-ty walk-pat walk-block walk-item walk-generic-args walk walk-assoc report-use settle-imports! declare-imports! check-imports! check-macro-calls! all-modules)
+(declare import-name binder-rib walk-expr walk-ty walk-pat walk-block walk-item walk-generic-args walk walk-assoc report-use settle-imports! declare-imports! check-imports! check-macro-calls! all-modules)
+
+;; The traits in scope of a method call and of a path by its type (rust-traits-1223): rustc_resolve's traits_in_scope: the module's and
+;; its blocks', each module's own (ensure_traits: its items, its imports, `as _` too, its globs), then the std prelude's
+
+(def ^:private ^:dynamic *module-traits* nil)   ; atom {the module's uid: module-traits' answer}
+
+(defn- module-traits
+  "The traits a module brings into scope: {:traits {NAME RES} (in order: `order`) :unsure BOOLEAN}: its own names', its `as _` imports',
+  its globs', of two of one name the first glob's (rustc 1.99.1 so: ambiguous_glob_imported_traits), where M may see them"
+  ([m] (let [k (:uid m)] (or (get @*module-traits* k) (let [r (module-traits m #{})] (swap! *module-traits* assoc k r) r))))
+  ([m seen]
+   (if (contains? seen (:uid m))
+     {:order [] :traits {}}
+     (let [seen (conj seen (:uid m)) trait? #(= "Trait" (:kind %))
+           names (for [[[ns nm] r] @(:items m) :when (= :type ns)] [nm r])
+           shadow (set (map first names))
+           acc (reduce (fn [a [nm r]] (-> a (update :order conj nm) (assoc-in [:traits nm] r))) {:order [] :traits {}}
+                       (concat (for [[nm r] names :when (and (not= "_" nm) (trait? r))] [nm r])
+                               (for [imp @(:imports m) :when (and (not (:glob imp)) (= "_" (import-name imp)))
+                                     :let [r (:type (:res imp))] :when (trait? r)]
+                                 [["_" (:uid imp)] (assoc r :only (narrower (:only imp) (:only r)))])))
+           acc (cond-> acc (some #(not (:done %)) @(:imports m)) (assoc :unsure true))]
+       (reduce (fn [a g]
+                 (if-let [gm (:mod g)]
+                   (let [sub (module-traits gm seen)]
+                     (reduce (fn [a nm]
+                               (let [r (get (:traits sub) nm) v (importable? m r)]
+                                 (cond (or (contains? shadow nm) (false? v)) a
+                                       (contains? (:traits a) nm)
+                                       (cond-> a (not (or (identical? (:mod r) (:mod (get (:traits a) nm))) (and (:plain g) (:plain r)))) (assoc :unsure true))
+                                       (= :unknown v) (assoc a :unsure true)
+                                       :else (-> a (update :order conj nm) (assoc-in [:traits nm] (assoc r :only (narrower (:glob-only g) (:only r))))))))
+                             (cond-> a (:unsure sub) (assoc :unsure true)) (:order sub)))
+                   (reduce (fn [a c] (if (or (not (trait? c)) (contains? shadow (:name c)) (contains? (:traits a) (:name c))) a
+                                         (-> a (update :order conj (:name c)) (assoc-in [:traits (:name c)] {:t :def :kind "Trait" :path (:path c)}))))
+                           a (:children (get *std* (:path g))))))
+               acc @(:globs m))))))
+
+(defn- note-traits!
+  "The traits in scope at FORM (a MethodCall's or a Path's), whose name is IDENT; BASE a Path's last segment is looked up in"
+  [form ident & [base]]
+  (when *trait-scopes*
+    (let [ms (loop [m (module-scope) acc []] (if (and (= "Block" (:kind m)) (:parent m)) (recur (:parent m) (conj acc m)) (conj acc m)))
+          k [::scope (mapv :uid ms)]
+          s (or (get @*module-traits* k)
+                (let [ts (map module-traits ms)
+                      pre (when-let [p (std-prelude (module-scope))] (for [c (:children (get *std* (:path p))) :when (= "Trait" (:kind c))] (:path c)))
+                      s {:traits (vec (distinct (concat (for [t ts nm (:order t) :let [r (get (:traits t) nm)]] (if (= :def (:t r)) (:path r) (:uid (:mod r)))) pre)))
+                         :unsure (boolean (some :unsure ts))}]
+                  (swap! *module-traits* assoc k s) s))]
+      ;; (a `macro` item's own text is looked up at the item, which is not followed here)
+      (.put ^java.util.IdentityHashMap *trait-scopes* form
+            (cond-> s (hygienic? (id-ctxt ident)) (assoc :unsure true)
+                    (map? base) (assoc :base (cond-> {}
+                                                       ;; (another file's text, a std macro's: its own item has no place in this one)
+                                                       (or (root-span? (fv form :span)) (not= :local-def (:t base))) (assoc :res (res-form base))
+                                                       (and (= "Trait" (:kind base)) (:mod base)) (assoc :uid (:uid (:mod base))))))))))
 
 (defn- walk-seg-args [path]
   (doseq [s (segs path)]
@@ -892,6 +962,7 @@
         _ (check-path! path ns trail q)
         res (if (and (nil? res) (= ns :value) (== 1 (count ss)))
               nil res)]
+    (when (or q (nil? res) (not= resolved (count ss))) (note-traits! path (fv (peek ss) :ident) (if (= resolved (count ss)) (peek trail) (when (= resolved (dec (count ss))) res))))
     (walk-seg-args path)
     (when (and (nil? res) (System/getenv "RESOLVE_TRACE"))
       (binding [*out* *err*]
@@ -985,7 +1056,7 @@
             (or (when (:locals rib) (lexical-local rib nm ctxt))
                 (when-let [m (:module rib)] (seen-from m {:mod m} :value nm))
                 (when-not (and (:module rib) (not= "Block" (:kind (:module rib)))) (recur (next ribs))))))
-        (when-let [p @*prelude*] (module-get p :value nm)))))
+        (when-let [p (std-prelude (module-scope))] (module-get p :value nm)))))
 
 (def ^:dynamic *bindings* nil)   ; atom {[name ctxt] res} of the pattern being walked
 (def ^:dynamic *pat-src* nil)    ; what binds: "let binding", "match binding", "for binding", "function parameter"; nil: no check
@@ -1133,6 +1204,7 @@
                 (with-rib rib (walk-expr (fv c :body))))
       Let (let [[_ pat init] k] (walk-expr init) (walk-pat pat))
       MethodCall (let [mc (second k)]
+                   (note-traits! mc (fv (fv mc :seg) :ident))
                    (walk-expr (fv mc :receiver))
                    (when-let [a (some-val (fv (fv mc :seg) :args))] (walk-generic-args a))
                    (doseq [x (fv mc :args)] (walk-expr x)))
@@ -1362,7 +1434,7 @@
                 r (if (zero? i)
                     (case nm
                       "crate" (if *crate-path* (localize (std-module-res (crate-root))) {:t :local-def :kind "Mod" :mod *root*})
-                      "$crate" (if *crate-path* (dollar-crate (id-ctxt (fv s :ident))) {:t :local-def :kind "Mod" :mod *root*})
+                      "$crate" (if *crate-path* (dollar-crate (id-ctxt (fv s :ident))) (or (program-dollar-crate (id-ctxt (fv s :ident))) {:t :local-def :kind "Mod" :mod *root*}))
                       "self" {:t :local-def :kind "Mod" :mod (normal-module m)}
                       "super" (super-res {:t :local-def :kind "Mod" :mod (normal-module m)})
                       "{{root}}" :root
@@ -1370,7 +1442,7 @@
                         (root-get :type nm)
                       (or (some #(module-get {:mod %} :type nm) (take-while some? (iterate (fn [mm] (when (= "Block" (:kind mm)) (:parent mm))) m)))
                           (get @*extern* nm)
-                          (when-let [p @*prelude*] (module-get p :type nm)))))
+                          (when-let [p (std-prelude m)] (module-get p :type nm)))))
                     (cond (super-seg? path i) (super-res cur)
                           (= :root cur) (root-get :type nm)
                           (module-like? cur) (localize (module-get cur :type nm))
@@ -1388,7 +1460,7 @@
     (or (f *root*) (root-get ns nm))
     (or (some f (use-scopes m))
         (when (= ns :type) (get @*extern* nm))
-        (when-let [p @*prelude*] (module-get p ns nm))
+        (when-let [p (std-prelude m)] (module-get p ns nm))
         (when (and (= ns :type) (contains? prims nm)) {:t :prim :name nm}))))
 
 (defn- import-leaf [m imp & [nss]]
@@ -1451,7 +1523,7 @@
                   ;; (an `extern crate` of another module than the root is in no prelude)
                   ext (when (= ns :type) (when-let [x (get @*extern* nm)] (when (or (#{"std" "core"} nm) (= (thing x) (some-> (get @(:items *root*) [:type nm]) thing))) x)))
                   outer (concat (map #(seen-from % {:mod %} ns nm) (next ms))
-                                [ext (when-let [p @*prelude*] (module-get p ns nm)) (when (and (= ns :type) (contains? prims nm)) {:t :prim :name nm})])]
+                                [ext (when-let [p (std-prelude mm)] (module-get p ns nm)) (when (and (= ns :type) (contains? prims nm)) {:t :prim :name nm})])]
               (and (map? r) (not (:ambiguous r))
                    (some #(and (map? %) (not (:ambiguous %)) (not= (thing r) (thing %))) outer)))))))))
 
@@ -1755,18 +1827,20 @@
 
 (defn resolve-crate
   ([crate std-names] (resolve-crate crate std-names {}))
-  ([crate std-names {:keys [source dups decl-marks edition]}]
+  ([crate std-names {:keys [source dups decl-marks edition trait-scopes]}]
    (binding [*edition-2015* (and (not *crate-path*) (= "2015" (str (or edition (prelude-edition crate)))))
              *dups* dups
              *clashes* (when dups (atom {}))
              *macro-defs* (when-not *crate-path* (atom []))
              *decl-marks* (or decl-marks #{})
              *std* std-names
+             *trait-scopes* (when-not *crate-path* trait-scopes)
+             *module-traits* (atom {})
              *src* (when source (src-of source))
              *prelude* (atom nil)
              *acc* (atom {})]
     (binding [*extern* (atom (extern-prelude))]
-     (let [root (new-module nil "Mod" *crate-path*)]
+     (let [root (assoc (new-module nil "Mod" *crate-path*) :no-prelude (and (not *crate-path*) (attr-on? crate "no_implicit_prelude")))]
        (binding [*root* root]
          (collect-items root (fv crate :items))
          ;; the imports of every module, to a fixpoint across modules

@@ -1,0 +1,67 @@
+;; A program on which two roads differ made small (doc/core/SPEC.md §33.15): forms deleted, or replaced by a part of themselves or a
+;; constant, while the two still differ. SHRINK_DIR/src/cdiff/NAME.ae; SHRINK_ROADS, two of eval, core, c2j, emit, jvm (the reference: a process
+;; of cdiff/ref.ae that reads SHRINK_IN and writes SHRINK_OUT). The result: DIR/src/cdiff/NAME_small.ae.
+(require '[cdiff.gen :as g] '[cdiff.roads :as r] '[cdiff.rt :as rt] '[arbace.java.io :as io] '[arbace.string :as str])
+(def dir (System/getenv "SHRINK_DIR"))
+(def pair (mapv keyword (str/split (System/getenv "SHRINK_ROADS") #",")))
+(def jvm (when (some #{:jvm} pair) [(io/writer (System/getenv "SHRINK_IN")) (io/reader (System/getenv "SHRINK_OUT"))]))
+(def tries (atom 0))
+(defn ran "The two roads' lines of program forms." [forms]
+  (let [n (str "t" (swap! tries inc)) forms (cons (list* 'ns (symbol (str "cdiff." n)) (drop 2 (first forms))) (rest forms)) f (io/file dir "src/cdiff" (str n ".ae"))
+        line (fn [road] (str/replace (slurp (io/file dir "out" (name road) n)) (re-pattern (str "\\b" n "\\b")) "N"))]
+    (spit f (g/text forms))
+    (r/eval! dir [n])
+    (let [ok (seq (r/loaded dir [n]))]
+      (doseq [k pair]
+        (case k
+          :eval nil
+          :core (when ok (r/core! dir [n]))
+          (:c2j :emit) (when ok (r/write! dir k [n]) ((if (= k :c2j) r/c2j! r/emit!) dir [n]))
+          :jvm (let [[^java.io.Writer w ^java.io.BufferedReader rd] jvm] (.write w (str dir " " n "\n")) (.flush w)
+                 (loop [] (let [l (.readLine rd)] (when (nil? l) (throw (Error. "the reference ended"))) (when-not (str/starts-with? l "done ") (recur)))))))
+      (let [res (if (or ok (some #{:jvm} pair)) (mapv (fn [k] (if (.exists (io/file dir "out" (name k) n)) (line k) "")) pair) ["" ""])]
+        (r/forget! [n]) (.delete f)
+        res))))
+(defn kind "How the two differ: what each begins with, a value or which exception or a load that failed." [[a b]]
+  (when (not= a b)
+    (let [[x y] (first (filter (fn [[x y]] (not= x y)) (map vector (concat (str/split-lines a) (repeat "")) (concat (str/split-lines b) [""]))))
+          k (fn [l] (or (re-find #"^(?:load|refused|threw|unloaded|main)\b" (str l)) (second (re-find #"^\d+ (!\S+)" (str l))) :value))]
+      [(k x) (k y)])))
+(def size (fn [f] (count (pr-str f))))
+(defn rebuilt [x kids] (with-meta (cond (vector? x) (vec kids) (map? x) (if (even? (count kids)) (apply array-map kids) x) (set? x) (set kids) :else (apply list kids)) (meta x)))
+(defn variants "Smaller forms than x, the larger cuts first." [x]
+  (if-not (and (coll? x) (seq x)) (if (or (contains? #{nil 0 1} x) (symbol? x)) nil [nil 0 1])
+    (let [kids (if (map? x) (vec (mapcat identity x)) (vec x)) n (count kids)]
+      (lazy-cat [nil 0] (filter coll? kids) (remove coll? kids)
+                (when (> n 3) (for [i (range (if (seq? x) 1 0) n (quot n 2))] (rebuilt x (concat (subvec kids 0 i) (subvec kids (min n (+ i (quot n 2))))))))
+                (for [i (range n)] (rebuilt x (concat (subvec kids 0 i) (subvec kids (inc i)))))
+                (for [i (range n) v (variants (kids i))] (rebuilt x (assoc kids i v)))))))
+(defn alone "The program with the first observation on which the two rows [A B] differ its only one, or nil." [fs [a b]]
+  (when-let [k (some (fn [[x y]] (when (not= x y) (second (re-find #"^(\d+) " (str (if (re-find #"^\d+ " (str x)) x y))))))
+                     (map vector (str/split-lines a) (concat (str/split-lines b) (repeat ""))))]
+    (assoc fs (dec (count fs)) (apply list (concat (take 3 (peek fs)) (filter #(= (Long/parseLong k) (second %)) (drop 3 (peek fs))))))))
+(defn program-variants [fs]
+  (let [n (count fs) body (vec (peek fs)) head 3]
+    (lazy-cat (for [sz (take-while #(> % 1) (iterate #(quot % 2) (quot n 2))) i (range 1 (dec n) sz)] (vec (concat (subvec fs 0 i) (subvec fs (min (dec n) (+ i sz))))))
+              (for [i (range 1 (dec n))] (vec (concat (subvec fs 0 i) (subvec fs (inc i)))))
+              (for [i (range head (count body))] (assoc fs (dec n) (apply list (concat (subvec body 0 i) (subvec body (inc i))))))
+              (for [i (range head (count body)) v (variants (nth (nth (nth body i) 2) 2))] (assoc fs (dec n) (apply list (assoc body i (list 'cdiff.rt/ob (- i 3) (list 'fn [] v))))))
+              (for [i (range 1 (dec n)) v (variants (nth fs i)) :when (seq? v)] (assoc fs i v)))))
+(def limit (Long/parseLong (or (System/getenv "SHRINK_TRIES") "3000")))
+(defn differs [want fs] (try (= want (kind (ran fs))) (catch Throwable e (println "?" (.getMessage e)) false)))
+(doseq [name* (str/split (System/getenv "SHRINK_NAMES") #",")]
+  (let [f (io/file dir "src/cdiff" (str name* ".ae"))
+        fs (binding [*ns* (create-ns 'cdiff.java)] (vec (let [rd (java.io.PushbackReader. (io/reader f))] (take-while #(not= % ::end) (repeatedly #(read {:eof ::end} rd))))))
+        fs (vec fs) rows (ran fs) want (kind rows) t0 @tries
+        fs (or (when want (when-let [f1 (alone fs rows)] (when (differs want f1) f1))) fs)]
+    (if-not want
+      (println name* "no difference")
+      (let [small (loop [fs fs k 0 missed 0]
+                    (let [vs (drop k (remove nil? (program-variants fs)))
+                          found (first (keep-indexed (fn [i v] (cond (> (- @tries t0) limit) [i nil] (and (< (size v) (size fs)) (differs want v)) [i v])) vs))]
+                      (cond (and found (nth found 1)) (recur (vec (found 1)) (+ k (long (found 0))) 0)
+                            (or found (zero? k)) fs
+                            :else (recur fs 0 0))))]
+        (spit (io/file dir "src/cdiff" (str name* "_small.txt")) (g/text small))
+        (println "==" name* want (- @tries t0) "tries") (println (g/text small)) (run! println (ran small))))))
+(shutdown-agents) (System/exit 0)

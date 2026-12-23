@@ -583,7 +583,7 @@
   [path]
   (let [rd (if (:lang path)
              (when-let [lp (c/lang (:ident (first (:segs path))))] [:ext lp nil])
-             (or (nth (tc/alias-ctor path) 2 nil) (c/res-def path)))]
+             (or (:ctor path) (nth (tc/alias-ctor path) 2 nil) (c/res-def path)))]
     (case (first rd)
       :local
       (let [[_ id k] rd d (c/def-of id)]
@@ -616,8 +616,9 @@
             [(second st) 0 (second st) :struct])))
       nil)))
 
-(defn- ctor-path "A value path expression's path, a type-relative one's whole (`El::<u8>::A`); else nil" [f]
-  (case (:kind f) :path (:path f) :type-relative (when (= :path (:kind (:qself f))) (tc/type-relative-path f)) nil))
+(defn- ctor-path "A value path expression's path, a type-relative one's whole (`El::<u8>::A`), a variant's by its type (`<E>::A`, typeck's :variant); else nil" [f]
+  (case (:kind f) :path (:path f) :type-relative (when (= :path (:kind (:qself f))) (tc/type-relative-path f))
+    :qpath (when-let [rd (:variant (r-of f))] (assoc (:path f) :ctor rd)) nil))
 
 (def ^:dynamic *loops* nil)   ; the enclosing loops and labeled blocks, innermost first
 
@@ -851,6 +852,8 @@
       :qpath (cond (= :fndef (first ty)) (mk e :zst-literal ty :user-ty (:user-ty (r-of e)) :fspan (:fspan e))
                    ;; RF12: a trait's associated constant (`<T as SizedTypeProperties>::ALIGN`): NamedConst
                    (:named-const (r-of e)) (let [[d args] (:named-const (r-of e))] (mk e :named-const ty :def d :args args :user-ty (:user-ty (r-of e)) :fspan (:fspan e)))
+                   ;; rust-diff-1223: a unit variant by its type (`<E>::W`)
+                   (:variant (r-of e)) (let [[adt vi vid] (ctor-info (ctor-path e))] (mk e :adt ty :adt adt :variant vi :vid vid :fields []))
                    :else (unsupported "a qualified path" (first ty)))
       :unary (case (:op e)
                "-" (cond (not (#{:int :uint :float} (first (ty-of (:expr e)))))

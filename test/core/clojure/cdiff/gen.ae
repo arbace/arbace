@@ -1,0 +1,458 @@
+;; Random Clojure programs, each with one right answer by Clojure's own behaviour (doc/core/SPEC.md §33.15). A program is data: a
+;; vector of top-level forms, a namespace cdiff.sSEED whose -main makes its observations (cdiff.rt/ob), a line each. The expressions are
+;; typed, so that most values are values and not exceptions; a small share is ill-typed or called with a wrong count by intent, and one
+;; program in sixty does not compile. Everything ends: loops count, calls go to what is defined before, infinite sequences stay in a take.
+;; No hashed collection's order is observed. (features) counts what a run generated.
+(ns cdiff.gen
+  (:refer-clojure :exclude [longs doubles])
+  (:require [arbace.string :as str]))
+
+;; ----- the random numbers: splitmix64, the same on every host
+
+(def ^:private state (long-array 1))
+(defn seed! [s] (aset state 0 (unchecked-multiply (long s) 7046029254386353131)))
+(defn- next64 ^long []
+  (let [s (unchecked-add (aget state 0) -7046029254386353131)
+        _ (aset state 0 s)
+        z (unchecked-multiply (bit-xor s (unsigned-bit-shift-right s 30)) -4658895280553007687)
+        z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 27)) -7723592293110705685)]
+    (bit-xor z (unsigned-bit-shift-right z 31))))
+(defn rnd "0 to n-1." [n] (long (rem (unsigned-bit-shift-right (next64) 1) (long n))))
+(defn chance [pct] (< (rnd 1000) (* 10 pct)))
+(defn pick [v] (nth v (rnd (count v))))
+(defn some-of "n of v's, with repeats." [n v] (vec (repeatedly n #(pick v))))
+
+(def counts "What was generated: {FEATURE COUNT}." (atom {}))
+(defn feat [k form] (swap! counts update k (fnil inc 0)) form)
+
+(def ^:dynamic *places* nil)
+(def ^:dynamic *sigs* "The program's functions so far: [{:n NAME :args [TYPE ...] :rest TYPE :ret TYPE} ...]." nil)
+(def ^:dynamic *dyns* "The program's dynamic vars: [[NAME TYPE] ...]." nil)
+(defn place [] (swap! *places* inc))
+
+;; ----- types: :i a long, :d a double, :n any number, :b a boolean, :s a string, :c a char, :k a keyword, :v a vector of longs,
+;; :q a sequence of longs, :m a map of keywords to longs, :S a set of longs, :a anything, :o a vector of anything, :f a fn of a long
+
+(def longs [0 1 -1 2 3 4 5 6 7 8 10 13 31 32 33 63 64 65 100 127 128 -128 -129 255 256 1000 65535 65536 1000003 2147483647 2147483648
+            -2147483648 -2147483649 4294967295 4294967296 9007199254740993 4611686018427387904 Long/MAX_VALUE (dec Long/MAX_VALUE)
+            Long/MIN_VALUE (inc Long/MIN_VALUE)])
+(def small [0 1 2 3 4 5 6 7 -1 -2])
+(def doubles [0.0 -0.0 1.0 -1.0 0.5 1.5 -2.5 3.7 0.1 100.0 1e10 1.0E308 4.9E-324 ##NaN ##Inf ##-Inf 2147483648.0 9.223372036854775807E18
+              -9.223372036854775808E18 1.0E19 9007199254740993.0 16777217.0])
+(def numbers [1/2 -7/3 22/7 1/3 1N 0N -5N 9223372036854775808N -9223372036854775809N 123456789012345678901234567890N 1.5M 0.00M 1.0M 1M -2.25M
+              100000000000000000001.5M])
+(def strings ["" "a" "abc" "Hello, World" "a,b,,c" "  x y  " "aXbXc" "12" "-7" "0x1F" "é" "日本" "\t\n" "a\\b\"c" "Zz" "aaa" "foo.bar" "k1=v1;k2=v2"])
+(def chars* [\a \b \z \A \0 \9 \space \newline \é \, \_])
+(def kws [:a :b :c :d :x/a :x/b :k9 :a-b :else :default])
+(def syms '[a b c d x y z n m i k s v acc a' b* c? x-y ->q _1 this void return final func go default class obj x__1 é])
+
+(declare g)
+(defn real "Form x, all of it generated now: the random numbers are taken, and the program's fns so far read, in one order." [x] (dorun (tree-seq coll? seq x)) x)
+
+(defn lit [t]
+  (case t
+    :i (if (chance 55) (pick small) (pick longs))
+    :d (pick doubles)
+    :n (case (rnd 5) (0 1) (pick numbers) 2 (lit :d) (lit :i))
+    :b (pick [true false])
+    :s (pick strings) :c (pick chars*) :k (pick kws)
+    :v (some-of (pick [0 1 2 3 3 5 9]) (if (chance 80) small longs))
+    :q (list 'quote (apply list (some-of (rnd 5) small)))
+    :m (into (array-map) (map (fn [k] [k (lit :i)])) (distinct (some-of (rnd 5) kws)))
+    :S (into #{} (some-of (rnd 6) small))
+    :o (mapv (fn [_] (lit (pick [:i :d :s :k :n :c :b :v :m :a]))) (range (rnd 5)))
+    :f (pick '[inc dec - identity unchecked-inc])
+    :a (case (rnd 12) (0 1) nil 2 (lit :s) 3 (lit :k) 4 (lit :d) 5 (lit :n) 6 (lit :v) 7 (lit :m) 8 (lit :o) 9 (lit :b) 10 (lit :c) (lit :i))))
+
+;; ----- the environment e: {SYMBOL TYPE}, a type or [TYPE :prim]
+
+(defn- local [e t]
+  (let [xs (vec (sort (for [[s u] e :when (or (= t u) (and (= t :a) (not= u :x)) (and (= t :n) (#{:i :d} u)))] s)))]
+    (when (seq xs) (pick xs))))
+(defn- fresh "A name: often one that shadows another." [e]
+  (if (and (seq e) (chance 35)) (pick (vec (sort (keys e)))) (pick syms)))
+(defn- names "n distinct names." [n] (loop [v []] (if (= n (count v)) v (let [s (pick syms)] (recur (if (some #{s} v) v (conj v s)))))))
+(defn- hint [t s] (case t :i (with-meta s {:tag 'long}) :d (with-meta s {:tag 'double}) s))
+(defn- any-type [] (pick [:i :i :i :d :d :n :b :s :c :k :v :q :m :S :a :o]))
+
+(defn- arg "An expression of type t, or by intent of another." [e d t] (if (chance 1) (feat :ill-typed (g e d (any-type))) (g e d t)))
+
+(defn- call-of "A call of the program's function f, by one of the ways to call." [e d {:keys [n args rest]}]
+  (let [d (min d 2)
+        xs (mapv #(arg e d %) args)
+        xs (if rest (into xs (repeatedly (rnd 4) #(arg e (min d 1) rest))) xs)
+        xs (cond (chance 1) (feat :arity-few (vec (drop-last xs))) (chance 1) (feat :arity-many (conj xs 1 2)) :else xs)
+        k (rnd (inc (count xs)))]
+    (case (rnd 8)
+      0 (feat :apply `(~'apply ~n ~@(subvec xs 0 k) [~@(subvec xs k)]))
+      1 (feat :apply `(~'apply ~n ~@(subvec xs 0 k) (~'list ~@(subvec xs k))))
+      2 (feat :partial `((~'partial ~n ~@(subvec xs 0 k)) ~@(subvec xs k)))
+      (feat :call `(~n ~@xs)))))
+
+;; binding forms: a destructuring pattern beside a value that fits it, and what it binds
+(defn- sub-pattern [e]
+  (let [[a b c d2] (names 4)]
+    (case (rnd 9)
+      0 [(feat :des-vec [a b]) (fn [d] (g e d :v)) {a :a b :a}]
+      1 [(feat :des-rest [a '& b]) (fn [d] (g e d :v)) {a :a b :a}]
+      2 [(feat :des-as [a [b] :as c]) (fn [d] `[~(g e d :i) ~(g e d :v)]) {a :i b :a c :a}]
+      3 [(feat :des-keys {:keys [a b] :or {b (lit :i)} :as c}) (fn [d] (g e d :a)) {a :a b :a c :a}]
+      4 [(feat :des-map {a :a b :b c :zz :or {c (lit :i)}}) (fn [d] {:a (g e d :i) :b (g e d :i)}) {a :i b :i c :i}]
+      5 [(feat :des-nskeys {:keys [:x/a :x/b]}) (fn [d] {:x/a (g e d :i) :x/b (g e d :i)}) {'a :i 'b :i}]
+      6 [(feat :des-nskeys {:x/keys ['a 'b] :or {'b 7}}) (fn [d] {:x/a (g e d :i)}) {'a :i 'b :i}]
+      7 [(feat :des-nested [{a :a [b '& c] :v} d2]) (fn [d] `[{:a ~(g e d :i) :v ~(g e d :v)} ~(g e d :i)]) {a :i b :a c :a d2 :i}]
+      8 [(feat :des-strs {:strs [a] :syms [b] :or {a (lit :i)}}) (fn [d] {(str a) (g e d :i) (list 'quote b) (g e d :i)}) {a :a b :a}])))
+
+(defn- body-with "body-fn's form in e with the pattern's names bound by a let, a fn's parameter or a loop." [e d body-fn]
+  (let [[p v bs] (sub-pattern e) e2 (merge e bs)]
+    (case (rnd 4)
+      0 (feat :des-fn `((~'fn [~p] ~(body-fn e2)) ~(v d)))
+      1 (feat :des-for `(~'first (~'for [~p [~(v d)]] ~(body-fn e2))))
+      `(~'let [~p ~(v d)] ~(body-fn e2)))))
+
+(defn- lets "n bindings, some primitive, some shadowing: [VECTOR ENV]." [e d n]
+  (loop [i 0 v [] e e]
+    (if (= i n) [v e]
+      (let [t (pick [:i :i :d :d :n :b :s :v :m :a :o :q]) s (fresh e) x (g e d t)
+            [s2 x] (case (rnd 5)
+                     0 (case t :i [s (feat :prim-local (list 'long x))] :d [s (feat :prim-local (list 'double x))] [s x])
+                     1 (if (= t :i) [s (feat :int-local (list 'unchecked-int x))] [s x])
+                     [s x])]
+        (recur (inc i) (conj v s2 x) (assoc e s t))))))
+
+(defn- counted "A loop of n turns whose accumulator is of type t: an accumulator begun by a literal, by a boxed value, by a primitive." [e d t n]
+  (let [[i acc o] (names 3) e1 (assoc e i :i acc t) e2 (if (chance 40) (assoc e1 o :i) e1) three (contains? e2 o)
+        step (g e2 (dec d) t) init (g e (min d 1) t) init (if (and (or (#{:b :c :a} t) (some '#{byte short char unchecked-byte unchecked-short unchecked-char Character/toUpperCase .charAt} (flatten [init]))) (chance 98)) (list 'identity init) init) o-init (when three (g e 1 :i))
+        rec `(~'recur (~'inc ~i) ~step ~@(when three [(g e2 1 :i)]))]
+    (feat :loop
+          `(~'loop [~i 0 ~acc ~init ~@(when three [o o-init])]
+             ~(case (rnd 3)
+                0 `(~'if (~'< ~i ~n) ~rec ~acc)
+                1 `(~'cond (~'>= ~i ~n) ~acc ~(g e2 1 :b) ~rec :else (~'recur (~'+ ~i 2) ~acc ~@(when three [o])))
+                2 `(~'let [~(pick (vec (remove #{i acc o} syms))) ~(g e2 1 :a)] (~'if (~'== ~i ~n) ~acc (~'recur (~'inc ~i) ~acc ~@(when three [o])))))))))
+
+(defn- catches [e d t]
+  (let [x (pick syms) h #(let [e (assoc e x :x)] (if (chance 30) (feat :catch-message `(~'do (cdiff.rt/tr ~(place) (cdiff.rt/message ~x)) ~(g e d t))) (g e d t)))]
+    (case (rnd 5)
+      0 [`(~'catch ArithmeticException ~x ~(h))]
+      1 [`(~'catch ArithmeticException ~x ~(h)) `(~'catch IllegalArgumentException ~x ~(h))]
+      2 [`(~'catch arbace.lang.ExceptionInfo ~x (~'do (cdiff.rt/tr ~(place) (~'ex-data ~x)) ~(h)))]
+      3 [`(~'catch Exception ~x ~(if (chance 30) (feat :rethrow `(~'throw (~'ex-info "again" {:k ~(lit :i)} ~x))) (h)))]
+      4 [`(~'catch RuntimeException ~x ~(h)) `(~'catch Throwable ~x ~(h))])))
+
+(defn- try-form [e d t]
+  (feat :try `(~'try ~@(when (chance 30) [`(cdiff.rt/tr ~(place) (cdiff.rt/nx))])
+                     ~(if (chance 30)
+                        (feat :throw `(~'if ~(g e 1 :b) (~'throw ~(pick ['(ex-info "x" {:a 1}) '(IllegalArgumentException. "iae") '(Error. "err") '(ArithmeticException.)])) ~(g e d t)))
+                        (g e d t))
+                     ~@(when (chance 85) (catches e (min d 1) t))
+                     ~@(when (chance 45) [(feat :finally `(~'finally (cdiff.rt/tr ~(place) ~(g e 1 :a))))]))))
+
+(defn- case-form [e d t]
+  (let [n (inc (rnd 5)) dt (pick [:i :i :c :s :k :mix :coll :hash])
+        ks (case dt
+             :i (distinct (concat (some-of n small) (when (chance 30) (some-of 2 longs))))
+             :c (distinct (some-of n chars*)) :s (distinct (some-of n strings)) :k (distinct (some-of n kws))
+             :mix (distinct [1 "a" \a :a 'a nil true])
+             :coll [[1 2] {:a 1} #{1 2} '(quote-me 1)]
+             ;; two keys of one hash: "Aa" and "BB" have one hashCode, 0 and "" and nil one hasheq
+             :hash (pick [["Aa" "BB" "C#"] ["AaAa" "BBBB" "AaBB" "x"] [0 "" nil] [1 4294967296 -4294967297]]))
+        ks (vec ks)
+        groups (loop [ks ks acc []] (if (empty? ks) acc (let [m (min (count ks) (inc (rnd 2)))] (recur (drop m ks) (conj acc (vec (take m ks)))))))
+        x (if (chance 50) (let [k (pick ks)] (if (or (symbol? k) (coll? k)) (list 'quote k) k)) (g e 1 (case dt :i :i :c :c :s :s :k :k :a)))]
+    (feat (keyword (str "case-" (name dt)))
+          `(~'case ~(if (and (= dt :i) (chance 30)) (list 'unchecked-int x) x)
+             ~@(mapcat (fn [gr] [(if (and (= 1 (count gr)) (not (seq? (first gr)))) (first gr) (apply list gr)) (g e (dec d) t)]) groups)
+             ~@(when (chance 85) [(g e (dec d) t)])))))
+
+(def common
+  "Forms of any type: [WEIGHT (fn [e d t] FORM)]."
+  [[6 (fn [e d t] (feat :if `(~'if ~(g e (dec d) :b) ~(g e (dec d) t) ~(g e (dec d) t))))]
+   [7 (fn [e d t] (let [[v e2] (lets e (dec d) (inc (rnd 3)))] (feat :let `(~'let ~v ~(g e2 (dec d) t)))))]
+   [4 (fn [e d t] (counted e d t (rnd 5)))]
+   [4 (fn [e d t] (try-form e (dec d) t))]
+   [4 (fn [e d t] (case-form e d t))]
+   [3 (fn [e d t] (body-with e (dec d) #(g % (dec d) t)))]
+   [3 (fn [e d t] (feat :trace `(cdiff.rt/tr ~(place) ~(g e (dec d) t))))]
+   [2 (fn [e d t] (feat :do `(~'do ~(g e (dec d) :a) ~(g e (dec d) t))))]
+   [2 (fn [e d t] (feat :cond `(~'cond ~(g e 1 :b) ~(g e (dec d) t) ~(g e 1 :a) ~(g e (dec d) t) ~@(when (chance 70) [:else (g e (dec d) t)]))))]
+   [2 (fn [e d t] (let [x (fresh e)]
+                    (feat :nil-pun `(~(pick '[if-let if-some]) [~x ~(g e 1 (pick [:a :q :b :i]))] ~(g (assoc e x :a) (dec d) t) ~(g e (dec d) t)))))]
+   [3 (fn [e d t] (let [x (fresh e) u (pick [:i :d :a :v :s])
+                        p (if (chance 35) (feat :hinted-fn (hint u x)) x)]
+                    (feat :closure `((~'fn [~p] ~(g (assoc e x u) (dec d) t)) ~(arg e (dec d) u)))))]
+   [2 (fn [e d t] (let [f (pick '[f g h]) [x y] (names 2)]
+                    (feat :letfn `(~'letfn [(~f [~x ~y] (~'if (~'pos? ~x) (~'f2 (~'dec ~x) ~y) ~y)) (~'f2 [~x ~y] ~(if (chance 50) `(~f (~'dec ~x) ~y) `(~'if (~'neg? ~x) ~y (~f (~'dec ~x) ~y))))]
+                                    (~f ~(rnd 6) ~(g e (dec d) t))))))]
+   [2 (fn [e d t] (let [a (pick '[at cell]) k (pick [0 1 2 3])]
+                    (case k
+                      0 (feat :volatile `(~'let [~a (~'volatile! ~(g e (dec d) t))] (~'vswap! ~a ~'identity) (~'when ~(g e 1 :b) (~'vreset! ~a ~(g e (dec d) t))) @~a))
+                      1 (feat :atom `(~'let [~a (~'atom ~(g e (dec d) t))] (~'swap! ~a (~'fn [~'_] ~(g e (dec d) t))) (~'deref ~a)))
+                      2 (feat :delay `(~'let [~a (~'delay (cdiff.rt/tr ~(place) (cdiff.rt/nx)) ~(g e (dec d) t))] (~'when ~(g e 1 :b) (~'force ~a)) @~a))
+                      3 (feat :once-fn `(~'let [~a (~'memoize (~'fn [~(pick syms)] (cdiff.rt/tr ~(place) (cdiff.rt/nx)) ~(g e (dec d) t)))] (~a 1) (~a 1.0) (~a 1))))))]
+   [2 (fn [e d t] (if (seq *dyns*)
+                    (let [[s u] (pick *dyns*)] (feat :binding `(~'binding [~s ~(g e (dec d) u)] ~(g e (dec d) t))))
+                    (g e (dec d) t)))]
+   [1 (fn [e d t] (feat :locking `(~'locking ~(pick ["l" :l]) ~(g e (dec d) t))))]
+   [2 (fn [e d t] (feat :nth `(~'nth ~(mapv (fn [_] (g e (dec d) t)) (range (inc (rnd 3)))) ~(pick [0 0 1 2 3 -1]) ~@(when (chance 60) [(g e 1 t)]))))]
+   [1 (fn [e d t] (feat :reify-any `(.deref (~'reify arbace.lang.IDeref (~'deref [~(pick '[this _ me])] ~(g e (dec d) t))))))]
+   [1 (fn [e d t] (feat :meta-val `(:v (~'meta (~'with-meta [1] {:v ~(g e (dec d) t)})))))]
+   [1 (fn [e d t] (feat :nested-closure `(((~'fn [~'p0] (~'fn [] ~(g e (dec d) t))) ~(g e 1 :a)))))]
+   [1 (fn [e d t] (feat :doseq-atom `(~'let [~'at (~'atom nil)] (~'doseq [~'q0 ~(g e 1 :v) :when (~'odd? ~'q0)] (~'reset! ~'at ~'q0)) (~'if @~'at ~(g e (dec d) t) ~(g e (dec d) t)))))]])
+
+(defn- op "(OP args...) of fixed argument types." [f k & ts] (fn [e d] (feat k `(~f ~@(map #(arg e (dec d) %) ts)))))
+(defn- op-of "One of the ops fs, of any of them." [fs k & ts] (fn [e d] (feat k `(~(pick fs) ~@(map #(arg e (dec d) %) ts)))))
+(defn- nary [fs k t] (fn [e d] (feat k `(~(pick fs) ~@(repeatedly (pick [1 2 2 2 2 3 4]) #(arg e (dec d) t))))))
+(defn- xform [e d]
+  (let [x (pick syms) e2 (assoc e x :i)]
+    (case (rnd 11)
+      0 (feat :x-map `(~'map (~'fn [~x] ~(g e2 1 :i)))) 1 (feat :x-filter `(~'filter (~'fn [~x] ~(g e2 1 :b))))
+      2 (feat :x-take `(~'take ~(rnd 5))) 3 (feat :x-drop `(~'drop ~(rnd 3)))
+      4 (feat :x-take-while `(~'take-while (~'fn [~x] ~(g e2 1 :b)))) 5 (feat :x-dedupe '(dedupe)) 6 (feat :x-distinct '(distinct))
+      7 (feat :x-mapcat `(~'mapcat (~'fn [~x] [~x ~(g e2 1 :i)])))
+      8 (feat :x-comp `(~'comp ~(xform e d) ~(xform e d)))
+      9 (feat :x-keep `(~'keep (~'fn [~x] (~'when ~(g e2 1 :b) ~x))))
+      10 (feat :x-effect `(~'map (~'fn [~x] (cdiff.rt/tr ~(place) ~x)))))))
+(defn- reducer "A reducing fn of an accumulator of type t and a long, sometimes ending early." [e t]
+  (let [[a x] (names 2) e2 (assoc e a t x :i)]
+    (if (chance 35)
+      (feat :reduced `(~'fn [~a ~x] (~'if ~(g e2 1 :b) (~'reduced ~(g e2 1 t)) ~(g e2 1 t))))
+      `(~'fn [~a ~x] ~(g e2 2 t)))))
+
+(def prods
+  "By type: [WEIGHT (fn [e d] FORM)]."
+  {:i [[9 (nary '[+ - *] :arith :i)] [2 (nary '[+' -' *'] :arith-prime :i)] [2 (op-of '[inc dec inc' dec' unchecked-inc unchecked-dec unchecked-negate -] :arith-1 :i)]
+       [4 (op-of '[quot rem mod] :division :i :i)] [3 (op-of '[unchecked-add unchecked-subtract unchecked-multiply] :unchecked :i :i)]
+       [4 (op-of '[bit-and bit-or bit-xor bit-and-not] :bits :i :i)] [3 (op-of '[bit-shift-left bit-shift-right unsigned-bit-shift-right bit-set bit-clear bit-flip] :shifts :i :i)]
+       [1 (op 'bit-not :bits :i)] [3 (op-of '[max min] :min-max :i :i)] [3 (op-of '[long int short byte unchecked-long unchecked-int unchecked-short unchecked-byte unchecked-char] :casts (pick [:i]))]
+       [3 (op-of '[long int short byte unchecked-long unchecked-int unchecked-short unchecked-byte] :casts-of-double :d)]
+       [1 (op-of '[long int unchecked-long] :casts-of-any :n)] [1 (op-of '[int long] :casts-of-char :c)]
+       [2 (op 'count :count :v)] [1 (op 'count :count :a)] [1 (op '.length :reflect :s)] [2 (op 'compare :compare :n :n)] [1 (op-of '[compare] :compare :s :s)]
+       [1 (op 'hash :hash :n)] [1 (op 'hash :hash :a)] [1 (op '.hashCode :hash :n)]
+       [2 (fn [e d] (feat :reduce `(~'reduce ~(pick '[+ * max min unchecked-add -]) ~@(when (chance 50) [(g e 1 :i)]) ~(g e (dec d) (pick [:v :q])))))]
+       [2 (fn [e d] (feat :reduce-fn `(~'reduce ~(reducer e :i) ~(g e 1 :i) ~(g e (dec d) (pick [:v :q])))))]
+       [2 (fn [e d] (feat :transduce `(~'transduce ~(xform e d) ~(pick '[+ max (completing -) unchecked-add]) ~(g e 1 :i) ~(g e (dec d) :v))))]
+       [2 (fn [e d] (feat :lookup `(~(g e 1 :m) ~(lit :k) ~(g e 1 :i))))] [2 (fn [e d] (feat :kw-lookup `(~(lit :k) ~(g e (dec d) :m) ~@(when (chance 60) [(g e 1 :i)]))))]
+       [2 (fn [e _] (feat :order '(cdiff.rt/nx)))]
+       [2 (fn [e d] (feat :static-exact `(~(pick '[Math/floorMod Math/floorDiv Math/addExact Math/multiplyExact Long/compare Math/max Math/min]) (~'long ~(g e (dec d) :i)) (~'long ~(g e (dec d) :i)))))]
+       [1 (op-of '[Long/bitCount Long/numberOfLeadingZeros Long/reverse Math/abs Long/signum] :static :i)] [1 (op-of '[Math/round] :static-double :d)]
+       [2 (fn [e d] (feat :aget `(~'let [~'arr (~'long-array ~(g e 1 :v))] (~'aset ~'arr ~(pick [0 0 1 -1]) ~(if (chance 80) (list 'long (g e 1 :i)) (g e 1 :i))) (~'aget ~'arr ~(pick [0 0 0 1 2])))))]
+       [1 (fn [e d] (feat :areduce `(~'let [~'arr (~'int-array [1 2 3])] (~'areduce ~'arr ~'ix ~'ret ~(g e 1 :i) (~'+ ~'ret (~'aget ~'arr ~'ix))))))]
+       [1 (fn [e d] (feat :parse `(~(pick '[parse-long Long/parseLong Integer/parseInt]) ~(g e (dec d) :s))))]
+       [1 (fn [e d] (feat :index-of `(.indexOf ~(with-meta (list 'str (g e 1 :s)) {:tag 'String}) ~(g e 1 :s))))]]
+   :d [[6 (nary '[+ - *] :arith-double :d)] [3 (op-of '[+ - * /] :arith-mixed :d :i)] [3 (op '/ :double-div :d :d)] [3 (op-of '[quot rem mod] :division-double :d :d)]
+       [2 (op-of '[max min] :min-max-double :d :d)] [2 (op-of '[max min] :min-max-mixed :n :d)] [3 (op-of '[double float unchecked-double unchecked-float] :double-casts :n)] [2 (op 'double :double-casts :i)]
+       [2 (op-of '[Math/sqrt Math/floor Math/ceil Math/rint Math/abs Math/signum Math/cbrt Math/ulp] :math :d)] [1 (op-of '[Math/pow Math/copySign Math/hypot] :math :d :d)] [1 (fn [e d] (feat :static-overload `(~(pick '[Math/max Math/min]) (~'double ~(g e (dec d) :d)) (~'double ~(g e 1 :i)))))] [1 (op-of '[inc dec -] :arith-1-double :d)]
+       [1 (fn [e d] (feat :parse-double `(~'or (~'parse-double ~(g e 1 :s)) ~(lit :d))))]
+       [1 (fn [e d] (feat :aget-double `(~'let [~'da (~'double-array 3)] (~'aset ~'da 1 ~(list 'double (g e 1 :d))) (~'+ (~'aget ~'da 1) (~'aget ~'da 0)))))]
+       [2 (fn [e d] (feat :reduce-double `(~'reduce ~(reducer e :d) ~(g e 1 :d) ~(g e 1 :v))))]]
+   :n [[3 (fn [e d] (g e d :i))] [3 (fn [e d] (g e d :d))] [5 (nary '[+ - *] :arith-mixed :n)] [3 (nary '[+' -' *'] :arith-prime :n)] [4 (op '/ :ratio :i :i)] [3 (op '/ :ratio :n :n)]
+       [2 (op-of '[quot rem mod] :division-mixed :n :n)] [2 (op-of '[max min] :min-max-mixed :n :n)] [1 (op-of '[inc dec inc' dec' - abs] :arith-1-mixed :n)]
+       [1 (op-of '[bigint biginteger bigdec rationalize num] :big-casts :n)] [1 (op-of '[numerator denominator] :ratio-parts :n)] [1 (op 'num :num :i)]
+       [1 (op-of '[float short byte int] :small-boxes :i)] [1 (fn [e d] (feat :with-precision `(~'with-precision ~(inc (rnd 6)) ~@(when (chance 50) [:rounding (pick '[FLOOR HALF_UP CEILING HALF_EVEN])]) (~(pick '[* / +]) ~(pick [1.5M 2.25M 10M]) ~(pick [3M 7M 1.05M])))))]]
+   :b [[5 (nary '[< > <= >= ==] :compare-num :n)] [4 (op-of '[< > <= >= == =] :compare-long :i :i)] [3 (op-of '[< > <= >= == = not=] :compare-double :d :d)] [2 (op-of '[== = <] :compare-long-double :i :d)]
+       [3 (op-of '[= not=] :equal :a :a)] [3 (op '= :equal-num :n :n)] [1 (op '= :equal-coll :v :q)] [1 (op '= :equal-coll :o :o)] [1 (op '= :equal-map :m :m)] [1 (op 'identical? :identical :k :k)]
+       [2 (op-of '[zero? pos? neg?] :sign :n)] [2 (op-of '[zero? pos? neg? even? odd? pos-int? nat-int?] :sign-long :i)] [2 (op-of '[nil? some? not boolean true? string? number? int? integer? rational? float? decimal? ratio? coll? seq? map? vector? ident? fn? ifn?] :predicates :a)]
+       [1 (op-of '[NaN? infinite?] :sign-double :d)] [2 (fn [e d] (feat :hash-equal `(~'= (~'hash ~(g e 1 :n)) (~'hash ~(g e 1 :n)))))] [2 (fn [e d] (feat :and-or `(~(pick '[and or]) ~(g e (dec d) :b) ~(g e (dec d) :b) ~@(when (chance 30) [(g e 1 :b)]))))]
+       [1 (op 'contains? :contains :m :k)] [1 (op 'contains? :contains :S :i)] [1 (op 'contains? :contains :v :i)] [2 (op 'bit-test :bit-test :i :i)] [1 (op-of '[empty? seq] :nil-seq (pick [:a]))]
+       [1 (fn [e d] (feat :every `(~(pick '[every? some not-any?]) ~(pick '[odd? pos? #{1 2} nil? identity]) ~(g e (dec d) :v))))]
+       [1 (fn [e d] (feat :instance `(~'instance? ~(pick '[Long Number String arbace.lang.IPersistentMap Comparable Double]) ~(g e (dec d) :a))))]
+       [1 (op-of '[str/starts-with? str/includes? str/ends-with?] :string-tests :s :s)] [1 (op 'distinct? :distinct :n :n)]]
+   :s [[4 (fn [e d] (feat :str `(~'str ~@(repeatedly (rnd 4) #(g e (dec d) (pick [:s :i :d :n :c :k :b :v]))))))] [1 (op-of '[str/upper-case str/lower-case str/trim str/capitalize str/reverse str/triml str/trimr] :string-ops :s)]
+       [2 (fn [e d] (feat :subs `(~'subs ~(g e (dec d) :s) ~(rnd 3) ~@(when (chance 50) [(rnd 5)]))))] [1 (fn [e d] (feat :name `(~'name ~(g e 1 :k))))] [1 (fn [e d] (feat :namespace `(~'namespace ~(g e 1 :k))))]
+       [2 (fn [e d] (feat :regex-replace `(~'str/replace ~(g e (dec d) :s) ~(pick [#"[aeiou]" #"(\w)(\w)" #"\s+" #"b*" #"[^a-z]"]) ~(pick ["" "$1" "-" "[$0]"]))))]
+       [1 (fn [e d] (feat :regex-replace-fn `(~'str/replace ~(g e (dec d) :s) #"[a-z]+" (~'fn [~'mm] (~'str (~'count ~'mm) (cdiff.rt/nx))))))]
+       [1 (fn [e d] (feat :replace `(~'str/replace ~(g e 1 :s) ~@(pick [["a" "bb"] [\a \z] ["" "."] ["X" "$1"]]))))] [1 (fn [e d] (feat :join `(~'str/join ~@(when (chance 70) [(g e 1 (pick [:s :c]))]) ~(g e (dec d) (pick [:v :q :o])))))]
+       [1 (fn [e d] (feat :format `(~'format ~(pick ["%d" "%5d|" "%-4d|" "%x" "%,d" "%05d" "%+d"]) (~'long ~(g e 1 :i)))))] [1 (fn [e d] (feat :format-double `(~'format ~(pick ["%.2f" "%8.3f" "%e" "%g" "%s"]) (~'double ~(g e 1 :d)))))] [2 (fn [e d] (feat :pr-str `(~'pr-str ~(g e (dec d) (pick [:s :v :n :d :c :o])))))]
+       [1 (fn [e d] (feat :with-out-str `(~'with-out-str (~'print ~(g e 1 :i) ~(g e 1 :s)) (~'prn ~(g e 1 :n)))))] [1 (fn [e d] (feat :string-builder `(~'str (.append (.append (StringBuilder. ~(lit :s)) (~'long ~(g e 1 :i))) (~'char ~(+ 65 (rnd 26)))))))]
+       [1 (fn [e d] (feat :re-find `(~'str (~'re-find ~(pick [#"\d+" #"(a)(.)?" #"^x|y$"]) ~(g e 1 :s)))))] [1 (fn [e d] (feat :value-of `(String/valueOf ~(g e 1 (pick [:i :d :b :c])))))]]
+   :c [[3 (fn [e d] (feat :char-cast `(~'char ~(if (chance 90) (+ 32 (rnd 90)) (g e 1 :i)))))] [1 (fn [e d] (feat :char-at `(.charAt ~(with-meta (list 'str "q" (g e 1 :s)) {:tag 'String}) ~(rnd 2))))] [1 (fn [e d] (feat :nth-string `(~'nth ~(g e 1 :s) ~(rnd 3) ~(lit :c))))]
+       [1 (op 'Character/toUpperCase :char-static :c)]]
+   :k [[2 (fn [e d] (feat :keyword `(~'keyword ~(pick ["a" "b" "x/a" "q"]))))] [1 (fn [e d] (feat :kw-ns `(~'keyword ~@(pick [["x" "a"] ["x" "b"] ["y" "c"]]))))]]
+   :v [[3 (fn [e d] (feat :vec-lit (vec (repeatedly (rnd 5) #(g e (dec d) :i)))))] [2 (op 'vec :vec :q)] [2 (op 'conj :conj :v :i)] [1 (fn [e d] (feat :subvec `(~'subvec ~(g e (dec d) :v) ~(rnd 3) ~@(when (chance 40) [(rnd 4)]))))]
+       [2 (fn [e d] (feat :into-xf `(~'into [] ~(xform e d) ~(if (chance 25) (feat :infinite-xf `(~'range ~(pick [5 40 70]))) (g e (dec d) (pick [:v :q]))))))] [1 (fn [e d] (feat :assoc-vec `(~'assoc ~(g e (dec d) :v) ~(rnd 3) ~(g e 1 :i))))]
+       [2 (fn [e d] (let [x (pick syms)] (feat :mapv `(~'mapv (~'fn [~x] ~(g (assoc e x :i) 2 :i)) ~(g e (dec d) (pick [:v :q]))))))] [1 (fn [e d] (feat :filterv `(~'filterv ~(pick '[odd? pos? #{0 1 2}]) ~(g e (dec d) :v))))]
+       [2 (fn [e d] (feat :transient `(~'persistent! (~'reduce (~'fn [~'tv ~'x9] (~'conj! ~'tv ~(g (assoc e 'x9 :i) 1 :i))) (~'transient ~(g e 1 :v)) ~(g e 1 :v)))))]
+       [1 (fn [e d] (feat :transient-pop `(~'-> (~'transient ~(g e 1 :v)) (~'conj! ~(g e 1 :i)) (~'conj! 7) (~'assoc! 0 ~(g e 1 :i)) ~'pop! ~'persistent!)))] [1 (fn [e d] (feat :sort `(~'vec (~'sort ~@(when (chance 40) [(pick '[> (comparator >) (fn [a b] (compare b a))])]) ~(g e (dec d) :v)))))]
+       [1 (fn [e d] (feat :peek-pop `(~'pop ~(g e (dec d) :v))))] [1 (fn [e d] (feat :sorted-keys `(~'vec (~'sort (~'vals ~(g e (dec d) :m))))))] [1 (op 'reverse :reverse :v)]
+       [1 (fn [e d] (feat :update `(~'update ~(g e (dec d) :v) 0 ~(pick '[inc (fnil inc 5) identity]))))] [1 (fn [e d] (feat :reductions `(~'vec (~'reductions ~(pick '[+ unchecked-multiply max]) ~(g e (dec d) :v)))))]
+       [1 (fn [e d] (feat :loop-closures `(~'loop [~'j 0 ~'fs []] (~'if (~'< ~'j ~(rnd 4)) (~'recur (~'inc ~'j) (~'conj ~'fs (~'fn [] ~(g (assoc e 'j :i) 2 :i)))) (~'mapv (~'fn [~'h] (~'h)) ~'fs)))))]
+       [1 (fn [e d] (feat :nested-loops `(~'loop [~'r [] ~'p 0] (~'if (~'== ~'p 3) ~'r (~'recur (~'loop [~'r ~'r ~'w 0] (~'if (~'< ~'w ~'p) (~'recur (~'conj ~'r ~(g (assoc e 'p :i 'w :i) 1 :i)) (~'inc ~'w)) ~'r)) (~'inc ~'p))))))]]
+   :q [[2 (fn [e d] (let [x (pick syms)] (feat :map `(~'map (~'fn [~x] ~(g (assoc e x :i) 2 :i)) ~(g e (dec d) (pick [:v :q]))))))] [1 (fn [e d] (feat :filter `(~(pick '[filter remove take-while drop-while]) ~(pick '[odd? pos? zero?]) ~(g e (dec d) (pick [:v :q])))))]
+       [1 (fn [e d] (feat :range `(~'range ~@(pick [[0] [5] [2 6] [10 0 -3] [1 2 1/4]]))))] [1 (fn [e d] (feat :infinite `(~'take ~(rnd 5) ~(pick '[(iterate inc 1) (range) (cycle [1 2 3]) (repeat 7) (iterate (fn [x] (unchecked-multiply x 3)) 1)]))))]
+       [2 (fn [e d] (let [[x y] (names 2)] (feat :for `(~'for [~x ~(g e 1 :v) ~@(case (rnd 4) 0 [:when (g (assoc e x :i) 1 :b)] 1 [:while (g (assoc e x :i) 1 :b)] 2 [:let [y (g (assoc e x :i) 1 :i)]] [y [1 2]])] ~(g (assoc e x :i) 1 :i)))))]
+       [1 (op-of '[rest next seq] :seq-parts :v)] [1 (op 'cons :cons :i :q)] [1 (op 'concat :concat :q :v)] [1 (fn [e d] (feat :lazy-seq `(~'lazy-seq (cdiff.rt/tr ~(place) (cdiff.rt/nx)) ~(g e (dec d) :q))))] [1 (fn [e d] (feat :interleave `(~(pick '[interleave concat]) ~(g e 1 :v) ~(g e 1 :q))))]
+       [2 (fn [e d] (feat :lazy-effects `(~'take ~(rnd 4) (~'map (~'fn [~'x8] (cdiff.rt/tr ~(place) ~'x8)) ~(pick ['(range 40) '(list 1 2 3 4 5) '(iterate inc 0) '(vec (range 35)) '(concat [1 2] (range 5))])))))] [1 (fn [e d] (feat :sequence `(~'sequence ~(xform e d) ~(g e 1 :v))))]
+       [1 (fn [e d] (feat :sorted-set `(~'seq (~'sorted-set-by ~(pick '[> < (fn [a b] (compare b a))]) ~@(some-of (rnd 5) small)))))] [1 (fn [e d] (feat :eduction `(~'seq (~'eduction ~(xform e d) ~(g e 1 :v)))))] [1 (fn [e d] (feat :partition-flat `(~'map ~'count (~(pick '[partition-by]) ~(pick '[odd? pos?]) ~(g e 1 :v)))))]]
+   :m [[3 (fn [e d] (feat :map-lit (into (array-map) (map (fn [k] [k (g e (dec d) :i)])) (distinct (some-of (rnd 4) kws)))))] [3 (fn [e d] (feat :assoc `(~'assoc ~(g e (dec d) :m) ~(lit :k) ~(g e (dec d) :i) ~@(when (chance 30) [(lit :k) (g e 1 :i)]))))] [1 (op 'dissoc :dissoc :m :k)]
+       [1 (op 'merge :merge :m :m)] [1 (fn [e d] (feat :merge-with `(~'merge-with ~(pick '[+ - max]) ~(g e (dec d) :m) ~(g e (dec d) :m))))] [1 (fn [e d] (feat :update-map `(~'update ~(g e (dec d) :m) ~(lit :k) ~(pick '[(fnil inc 0) (fn [v] (if v (dec v) 9)) (fnil + 1 2)]) ~@(when (chance 0) [1]))))]
+       [1 (fn [e d] (feat :zipmap `(~'zipmap [:a :b :c] ~(g e (dec d) :v))))] [1 (fn [e d] (feat :select-keys `(~'select-keys ~(g e (dec d) :m) [:a :x/a :k9])))] [1 (fn [e d] (feat :into-map `(~'into {} (~'map (~'fn [~'i7] [(~'keyword (~'str "k" ~'i7)) ~(g (assoc e 'i7 :i) 1 :i)]) (~'range ~(pick [2 9 17 40]))))))]
+       [1 (fn [e d] (feat :transient-map `(~'persistent! (~'-> (~'transient ~(g e 1 :m)) (~'assoc! ~(lit :k) ~(g e 1 :i)) (~'dissoc! ~(lit :k)) (~'assoc! :z 1)))))] [1 (fn [e d] (feat :reduce-kv `(~'reduce-kv (~'fn [~'mm ~'kk ~'vv] (~'assoc ~'mm ~'kk ~(g (assoc e 'vv :i) 1 :i))) {} ~(g e (dec d) :m))))]
+       [1 (fn [e d] (feat :sorted-map `(~'into (~'sorted-map-by ~(pick '[(fn [a b] (compare (str b) (str a))) (comparator (fn [a b] (neg? (compare (name a) (name b)))))])) ~(g e (dec d) :m))))]]
+   :S [[2 (op-of '[conj disj] :set-ops :S :i)] [1 (op 'set :set :v)] [1 (fn [e d] (feat :into-set `(~'into #{} ~(xform e d) ~(g e 1 :v))))] [1 (fn [e d] (feat :sorted-set `(~'into (~'sorted-set) ~(g e (dec d) :S))))] [1 (fn [e d] (feat :hash-set-nums `(~'hash-set ~(lit :n) ~(lit :n) ~(lit :n) ~(lit :i))))]]
+   :o [[3 (fn [e d] (feat :mixed-vec (vec (repeatedly (rnd 5) #(g e (dec d) (any-type))))))] [1 (fn [e d] (feat :juxt `((~'juxt ~@(some-of (inc (rnd 3)) '[inc str - identity long double vector])) ~(g e 1 :i))))] [1 (fn [e d] (feat :find `[(~'find ~(g e 1 :m) ~(lit :k)) (~'get-in {:a {:b [1 2 ~(g e 1 :i)]}} [:a :b ~(rnd 4)])]))]
+       [1 (fn [e d] (feat :meta-kept `(~'let [~'mv (~'with-meta ~(g e 1 :v) {:m ~(lit :i)})] [(~'meta ~(pick '[(conj mv 1) (vec mv) (seq mv) (into mv [1 2]) (mapv inc mv) (subvec mv 0) (rest mv) (assoc mv 0 1) (empty mv) (pop mv)]))])))] [1 (fn [e d] (feat :box-classes `(~'mapv ~'class [~(g e 1 :i) ~(g e 1 :n) ~(g e 1 :d) (~'int 1) (~'char 65)])))]
+       [1 (fn [e d] (feat :split `(~'str/split ~(g e (dec d) :s) ~(pick [#"," #"X" #"" #"\s"]) ~@(when (chance 30) [(pick [-1 0 1 2])]))))] [1 (fn [e d] (feat :re-seq `(~'vec (~'re-seq ~(pick [#"\w" #"(\w)=(\w\d)" #"."]) ~(g e 1 :s)))))] [1 (fn [e d] (feat :partition `(~'mapv ~'vec (~(pick '[partition partition-all]) ~(inc (rnd 3)) ~(g e (dec d) :v)))))]
+       [1 (fn [e d] (feat :order-args `(~'vector (cdiff.rt/nx) ~(g e 1 :a) (cdiff.rt/nx) (~'let [~'z1 (cdiff.rt/nx)] [~'z1 (cdiff.rt/nx)]))))] [1 (fn [e d] (feat :bound-fn `(~'let [~'as (~'bit-and 7 (~'long ~(g e 1 :i)))] [(~'case ~'as 0 :zero (1 2) :low 5 :five :other) ~'as])))]]
+   :f [[3 (fn [e d] (let [x (pick syms)] (feat :fn-value `(~'fn [~(if (chance 30) (hint :i x) x)] ~(g (assoc e x :i) (dec d) :i)))))] [1 (fn [e d] (feat :comp `(~'comp ~(g e 1 :f) ~(g e 1 :f))))] [1 (fn [e d] (feat :partial `(~'partial ~(pick '[+ - * max unchecked-add]) ~(g e 1 :i))))] [1 (fn [e d] (feat :constantly `(~'constantly ~(g e 1 :i))))] [1 (fn [e d] (feat :fnil `(~'fnil ~(g e 1 :f) 3)))]]
+   :a [[6 (fn [e d] (g e d (any-type)))] [1 (fn [e d] (feat :first `(~(pick '[first second last peek]) ~(g e (dec d) (pick [:v :o])))))] [1 (fn [e d] (feat :get `(~'get ~(g e (dec d) (pick [:m :o :s :a])) ~(g e 1 (pick [:k :i])))))] [1 (fn [e d] (feat :when `(~'when ~(g e (dec d) :b) ~(g e (dec d) (any-type)))))]
+       [1 (fn [e d] (feat :print `(~'do (~'print ~(g e 1 :i)) (cdiff.rt/say ~(g e 1 :a)))))] [1 (fn [e d] (feat :some-> `(~'some-> ~(g e 1 (pick [:a :i])) ~'str ~'count)))] [1 (fn [e d] (feat :read-string `(~'read-string (~'pr-str ~(g e 1 (pick [:v :s :n :o]))))))]]})
+
+(defn- weighted [ps] (let [n (reduce + (map first ps))] (loop [k (rnd n) ps ps] (let [[w f] (first ps)] (if (< k w) f (recur (- k w) (rest ps)))))))
+
+(defn g
+  "A form of type t in environment e, at most d deep."
+  [e d t]
+  (real (cond
+    (= t :x) (lit :a)
+    (or (<= d 0) (chance 14)) (or (when (chance 72) (local e t)) (lit t))
+    (and (chance 14) (some #(= t (:ret %)) *sigs*)) (call-of e (dec d) (pick (filterv #(= t (:ret %)) *sigs*)))
+    (and (chance 4) (some #(= t (second %)) *dyns*)) (feat :dynamic-read (first (pick (filterv #(= t (second %)) *dyns*))))
+    (and (= t :i) (chance 4)) (feat :apply-fn `(~(g e (dec d) :f) ~(g e (dec d) :i)))
+    (chance 32) ((weighted common) e d t)
+    :else ((weighted (prods t)) e d))))
+
+;; ----- top-level families: each gives {:forms [FORM ...] :sigs [SIG ...] :obs [FORM ...]}, the k-th of its program
+
+(defn- sym [p k] (symbol (str p k)))
+(defn- ret-types [] (pick [:i :i :d :n :b :s :v :q :m :o :a]))
+
+(defn- fam-fn "A fn of hinted and unhinted parameters, sometimes a recur to them, sometimes of two arities or more." [k]
+  (let [n (sym "f" k) ts (vec (repeatedly (inc (rnd 4)) #(pick [:i :i :d :n :s :v :a :m]))) ps (names (count ts)) t (ret-types)
+        hinted (chance 50) hp (if hinted (mapv (fn [p u] (if (chance 70) (hint u p) p)) ps ts) ps)
+        nm (if (and (#{:i :d} t) (chance 40)) (feat :prim-return (hint t n)) n)
+        ;; the hint of a return stands on the parameters
+        [nm hp] (if (:tag (meta nm)) [n (with-meta hp {:tag (:tag (meta nm))})] [nm hp])
+        e (zipmap ps ts) i (first ps)
+        body (if (and (= :i (first ts)) (chance 30))
+               (feat :fn-recur `(~'if (~'< 0 (~'long ~i) 6) (~'recur (~'dec (~'long ~i)) ~@(map (fn [p u] (if (chance 50) p (g e 2 u))) (rest ps) (rest ts))) ~(g e 3 t)))
+               (g e 5 t))
+        body (if (and hinted (= :i t) (:tag (meta hp)) (chance 60)) (list 'long body) body)]
+    (when hinted (feat :hinted-params nil))
+    (if (chance 25)
+      (let [body2 (binding [*sigs* nil] (g e 3 t))]
+        {:forms [(feat :arities (list 'defn n (list hp body) (list (conj ps 'more) (list 'if (list 'nil? 'more) (cons n ps) body2)) (list (into ps ['m1 'm2 '& 'r]) (list 'cdiff.rt/tr (place) 'r) body2)))]
+         :sigs [{:n n :args ts :ret t} {:n n :args (conj ts :a) :ret t} {:n n :args (into ts [:a :a]) :rest :a :ret t}]})
+      {:forms [(if (and (chance 6) (not-any? #{'recur} (flatten body))) (feat :pre-post (list 'defn n hp {:pre [(g e 1 :b)] :post [(list 'not= '% 3)]} body)) (list 'defn n hp body))] :sigs [{:n n :args ts :ret t}]})))
+
+(defn- fam-rest "A variadic fn, its rest destructured." [k]
+  (let [n (sym "r" k) t (ret-types) c (rnd 4)
+        [ps e args rst] (case c
+                          0 ['[a & more] '{a :i more :q} [:i] :i]
+                          1 ['[a & [b c :as all]] '{a :i b :a c :a all :a} [:i] :i]
+                          2 ['[& {:keys [a b] :or {a 1} :as opts}] '{a :a b :a opts :a} [] nil]
+                          3 ['[a b & {x :x/a}] '{a :i b :i x :a} [:i :i] nil])]
+    (feat :variadic {:forms [(list 'defn n ps (g e 4 t))]
+                     :sigs [(cond-> {:n n :args args :ret t} rst (assoc :rest rst))]
+                     :obs [(list n) (concat (list n) (when (not= c 2) [1 2]) [:a (lit :i) :b (lit :i)]) (list 'apply n (vec (concat (when (not= c 2) [1 2]) [:x/a 5]))) (list n 1 2 3) (concat (list n) (when (not= c 2) [1 2]) [{:a 3 :x/a 4}])]})))
+
+(defn- fam-multi [k]
+  (let [n (sym "mm" k) t (ret-types) kn (fn [x] (keyword (str "cdiff.h" k) x))]
+    (case (rnd 3)
+      0 (feat :multi-key {:forms [(list 'defmulti n '(fn [m & _] (:a m))) (list 'defmethod n 1 '[m] (g {'m :m} 3 t)) (list 'defmethod n :default '[m & xs] (g '{m :m xs :a} 3 t)) (list 'defmethod n nil '[_] (g {} 2 t))]
+                          :sigs [{:n n :args [:m] :ret t}] :obs [(list n {:a 1}) (list n {:a 1.0}) (list n {:a 2} 3) (list n nil) (list n {:a 1} 2)]})
+      1 (feat :multi-class {:forms [(list 'defmulti n 'class) (list 'defmethod n 'Number '[x] (g '{x :n} 3 t)) (list 'defmethod n 'Long '[x] (g '{x :i} 3 t)) (list 'defmethod n 'String '[x] (g '{x :s} 3 t)) (list 'defmethod n nil '[x] (g {} 2 t))]
+                            :sigs [{:n n :args [:n] :ret t}] :obs [(list n 1) (list n 1.5) (list n "s") (list n nil) (list n :k) (list n 1N)]})
+      2 (feat :multi-hier {:forms [(list 'derive (kn "a") (kn "p")) (list 'derive (kn "a") (kn "q")) (list 'derive (kn "b") (kn "a")) (list 'defmulti n '(fn [x y] [x (class y)]))
+                                   (list 'defmethod n [(kn "p") 'Number] '[x y] (g '{x :k y :n} 3 t)) (list 'defmethod n [(kn "q") 'Long] '[x y] (g '{x :k y :i} 3 t)) (list 'defmethod n [(kn "p") 'Object] '[_ y] (g '{y :a} 2 t))]
+                           :obs [(list n (kn "p") 1) (list 'try (list n (kn "b") 1) '(catch IllegalArgumentException e :ambiguous)) (list n (kn "b") 1.5) (list n (kn "q") "s") (list n (kn "p") "s")
+                                 (list 'do (list 'prefer-method n [(kn "q") 'Long] [(kn "p") 'Number]) (list 'prefer-method n [(kn "q") 'Long] [(kn "p") 'Object]) (list n (kn "a") 1)) (list 'isa? (kn "b") (kn "p")) (list 'sort (list 'ancestors (kn "b")))]}))))
+
+(defn- fam-types "A protocol, a record, a deftype of mutable and primitive fields, extensions, a reify, and fns that use them." [k]
+  (let [P (sym "P" k) R (sym "R" k) T (sym "T" k) m1 (sym "pa" k) m2 (sym "pb" k) t (pick [:i :a :n :s]) u (pick [:i :d])
+        mk (symbol (str "->" R)) mt (symbol (str "->" T)) bump (sym "bump" k) use (sym "use" k)
+        re '{a :i b :i c :d x :i y :a}
+        fld (if (chance 50) '[a ^long b ^double c] '[a b c])]
+    (feat :types
+          {:forms [(list 'defprotocol P (list m1 '[this]) (list m2 '[this x] '[this x y]))
+                   (list 'defrecord R fld P (list m1 '[this] (g (dissoc re 'x 'y) 3 t)) (list m2 '[_ x] (g (dissoc re 'y) 3 t)) (list m2 '[this x y] (g re 2 t))
+                         'Object (list 'toString '[_] (list 'str "R" 'a)))
+                   (list 'definterface (sym "I" k) (list (with-meta bump {:tag 'long}) [(with-meta 'by {:tag 'long})]))
+                   (list 'deftype T [(with-meta 'cnt {(pick [:unsynchronized-mutable :volatile-mutable]) true :tag 'long}) (with-meta 'any {:unsynchronized-mutable true}) (hint u 'k)]
+                         (sym "I" k) (list bump '[this by] (feat :mutable-field '(do (set! cnt (unchecked-add cnt by)) (set! any (list by any)) cnt)))
+                         P (list m1 '[this] (feat :set-field (list 'do (list 'set! 'any (g {'cnt :i 'k u} 2 :a)) (list 'vector 'cnt 'any 'k))))
+                         (list m2 '[this x] (list 'let ['q '(+ cnt (long x))] '(set! cnt (long q)) (g {'cnt :i 'q :i 'x :i} 2 t))) (list m2 '[this x y] 'y))
+                   (list 'extend-protocol P 'Long (list m1 '[n] (g '{n :i} 2 t)) (list m2 '[n x] (g '{n :i x :i} 2 t)) 'String (list m1 '[s] (g '{s :s} 2 t)) 'nil (list m1 '[_] (lit t)) 'Number (list m1 '[n] (g '{n :n} 2 t)))
+                   (list 'defn use '[a b w] (list 'let ['o (list 'case (list 'mod '(long w) 6) 0 (list mk 'a 'b 1.5) 1 (list mt '(long a) 'b (if (= u :i) '(long b) '(double b))) 2 'a 3 "str" 4
+                                                                (feat :reify (list 'reify P (list m1 '[this] (g '{a :i b :i} 2 t)) (list m2 '[this x] (list 'if '(> (long x) 0) (list m2 'this '(dec (long x))) (g '{a :i b :i} 2 t))) 'arbace.lang.Counted '(count [_] 5) 'Object '(toString [_] "reified"))) nil)]
+                                                  (list 'vector (list m1 'o) (list m2 'o 'b) (list m1 'o))))]
+           :sigs [{:n use :args [:i :i :i] :ret :o} {:n mk :args [:i :i :d] :ret :a}]
+           :obs [(list use 1 2 0) (list use 1 2 1) (list use 1 2 2) (list use 1 2 3) (list use 1 2 4) (list use 1 2 5) (list m1 1.5) (list m1 :none) (list m2 (list mk 1 2 3.0) 4 5) (list m2 "s" 1)
+                 (list 'let ['o (list mt 5 6 (if (= u :i) 7 7.0))] (vector (list (symbol (str "." bump)) 'o 3) (list (symbol (str "." bump)) 'o -10) (list m1 'o) (list m2 'o 4) (list m2 'o 1 2)))
+                 (feat :record-map (list 'let ['r (list mk (lit :i) (pick small) 2.0)]
+                                         (vector 'r '(assoc r :a 5) '(assoc r :zz 1) '(dissoc r :zz) '(dissoc r :a) '(:b r) '(get r :nope 4) '(count r) '(keys r) '(vals r) '(contains? r :c) '(into {} r) '(= r (assoc r :b (:b r))) '(= r (into {} r)) '(= (into {} r) r)
+                                                 '(.equals r (into {} r)) '(let [{:keys [a b]} r] [a b]) '(meta (with-meta r {:q 1})) '(str r) '(record? r) '(empty? (dissoc r :a :b :c)) '(= (hash r) (hash (assoc r :a (:a r)))) '(seq r) '(update r :a str) '(= r (with-meta r {:z 1})))))
+                 (list 'let ['r (list (symbol (str "map->" R)) {:b 2 :c 1.0 :e 9})] '[r (:e r) (:a r)]) (list 'satisfies? P 1) (list 'map (list 'fn '[x] (list 'try (list m1 'x) '(catch IllegalArgumentException e :no))) [1 1.5 "s" nil :k])
+                 (list 'count (list 'filter (list 'partial 'instance? R) [(list mk 1 2 3.0) 1 nil]))]})))
+
+(defn- fam-case "A large case, its keys dense or far apart, some of one hash." [k]
+  (let [n (sym "c" k) t (ret-types) kind (pick [:dense :sparse :strings :keywords :chars :collide :unchecked])
+        ks (case kind
+             :dense (range (rnd 5) (+ 6 (rnd 20))) :sparse (distinct (some-of 12 longs)) :strings (map #(str "k" %) (range 12)) :keywords (map #(keyword (str "k" %)) (range 14)) :chars (map char (range 97 (+ 100 (rnd 20))))
+             :collide ["Aa" "BB" "AaAa" "BBBB" "AaBB" "BBAa" "" 0 :a 'a] :unchecked [1 2 4 8 16 -1 -128])
+        ks (vec ks)]
+    (feat (keyword (str "big-case-" (name kind)))
+          {:forms [(list 'defn n (if (= kind :unchecked) '[^long x y] '[x y]) (concat (list 'case 'x) (mapcat (fn [q] [(if (symbol? q) (list q) q) (if (chance 60) (lit t) (g '{y :i} 2 t))]) ks) (when (chance 80) [(g '{y :i} 2 t)])))]
+           :sigs [{:n n :args [(case kind (:dense :sparse :unchecked) :i (:strings :collide) :s :keywords :k :chars :c) :i] :ret t}]
+           :obs (into [(list n (list 'quote (pick ks)) 1) (list n (list 'quote (last ks)) 2) (list n (list 'quote (first ks)) 2)] (if (#{:dense :sparse} kind) [(list n (list 'int 5) 1) (list n 5.0 1) (list n '5N 1) (list n nil 1) (list n \a 1)] (if (= kind :unchecked) [(list n 3 1)] [(list n nil 1) (list n 1 1) (list n "zz" 1)])))})))
+
+(defn- fam-numbers "Pairs of numbers under every operation that tells their classes apart, as constants and as arguments." [k]
+  (let [n (sym "nn" k) ops '[(= a b) (== a b) (compare a b) (= (hash a) (hash b)) (+ a b) (- a b) (* a b) (/ a b) (+' a b) (*' a b) (-' a b) (quot a b) (rem a b) (mod a b) (max a b) (min a b) (< a b) (<= a b) (> a b) (>= a b) (zero? a) (pos? b) (neg? a) (inc a) (dec' b) (- a) (abs a) (long a) (int b) (double a) (bigint a) (rationalize b) (get {a 1} b) (contains? #{a} b) (str a) (num a) (unchecked-add a b) (unchecked-multiply a b) (unchecked-int a) (unchecked-long b) (short a) (byte b) (float a) (bigdec a) (integer? a) (boolean (rational? b)) (= a a) (.equals (identity a) b) (.hashCode (identity a)) (bit-and a b) (bit-shift-left a b) (unsigned-bit-shift-right a b) (even? a) (case a 1 :one 1.0 :oned 1N :onen :none)]
+        xs (vec (distinct (some-of 9 ops))) xs (if (some #{(last ops)} xs) (conj (vec (remove #{(last ops)} xs)) (peek ops)) xs)
+        safe (fn [x] (list 'try x '(catch Throwable e (cdiff.rt/fault e))))
+        q (fn [] (if (chance 50) (pick numbers) (lit :n)))]
+    (feat :number-pairs {:forms [(list 'defn n (pick '[[a b] [a b] [^long a b] [a ^long b] [^long a ^long b] [^double a b] [^double a ^double b]]) (mapv safe (remove #(= 'case (first %)) xs)))]
+                         :obs (into [(list 'let ['a (q) 'b (q)] (mapv safe (remove #(= 'case (first %)) xs)))] (repeatedly 4 #(list n (q) (q))))})))
+
+(defn- fam-big "Large constants, many parameters, a long body." [k]
+  (let [n (sym "big" k) v (sym "bv" k) ps (mapv #(sym "p" %) (range 20))]
+    (feat :large {:forms [(list 'def v (into (array-map) (map (fn [i] [(keyword (str "k" i)) (if (even? i) (lit :v) (lit :a))])) (range (+ 5 (rnd 30)))))
+                          (list 'defn n (into ps '[& more]) (list 'vector '(+ p0 p19) 'p7 '(count more) (list 'let (vec (mapcat (fn [p] [p (list '+ p 1)]) ps)) (cons '+' ps))))]
+                  :obs [(list 'count v) (list :k3 v) (cons n (range 20)) (cons n (range 25)) (list 'apply n '(range 30)) (list n 1 2) (list 'reduce '+ (vec (some-of 60 small))) (list 'nth (vec (some-of 40 longs)) 35)]})))
+
+(defn- fam-def "A var given by an expression as the namespace loads; a dynamic one." [k]
+  (let [t (any-type) n (sym (pick ["v" "w"]) k) dyn (chance 60) n (if dyn (symbol (str "*d" k "*")) n)]
+    (when dyn (set! *dyns* (conj *dyns* [n t])))
+    (feat (if dyn :def-dynamic :def-value)
+          {:forms [(list 'def (if dyn (with-meta n {:dynamic true}) n) (list 'try (g {} 3 t) '(catch Throwable e nil)))]
+           :obs (if dyn [n (list 'let [(sym "h" k) (list 'fn [] n)] (list 'binding [n (g {} 2 t)] (vector (list (sym "h" k)) (list 'mapv (list 'fn '[_] n) '(range 2)) (list 'try (list 'binding [n 1] (list 'set! n 2) (list 'throw (list 'ex-info "in" {:d n}))) '(catch Exception e (ex-data e))) n)))] [n])})))
+
+(defn- fam-once "A defonce, a private fn, a macro of the program's own, a var held as a value." [k]
+  (let [m (sym "mac" k) f (sym "priv" k) t (ret-types)]
+    (feat :macro {:forms [(list 'defmacro m '[x & body] '(list 'let ['q9 x] (cons 'do body)))
+                          (list 'defonce (sym "once" k) (list 'cdiff.rt/tr 0 1)) (list 'defonce (sym "once" k) 2) (list 'defn- f '[a] (g '{a :i} 3 t))]
+                  :sigs [{:n f :args [:i] :ret t}] :obs [(sym "once" k) (list m (lit :i) '(inc q9)) (list (list 'var f) 3) (list 'apply (list 'var f) [4]) (list 'mapv (list 'var f) [1 2])]})))
+
+(defn- fam-wrong "A form the compiler refuses, evaluated as it runs: the refusal's text." [_]
+  (feat :refused {:obs [(list 'eval (list 'quote (pick '[(loop [i 0] (try (if (< i 3) (recur (inc i)) i) (catch Exception e 1))) (loop [i 0] (inc (recur 1))) (fn [x] (recur)) (case 1 1 :a 1 :b) (let [a]) (nope 1) (loop [i 0] (recur 1 2))
+                                                             (fn [a b & c d] a) (if) (if 1 2 3 4) (new) (fn [^long a ^long b ^long c ^long d ^long e] a) (throw) (let [x 1] (set! x 2)) (Long/nope 1) (.nope "a") (def) (def a 1 2 3) (defn f) (var nope) (loop [x 1] (if (= x "a") x (recur "a"))) (Long/MAX_VALUE 1)
+                                                             (let [^long x "a"] x) (try 1 (finally 2) (catch Exception e 3)) (nope/x 1) (let [n (int 1)] (loop [i n] (if (< i 3) (recur (+ i 1)) i))) (loop [x 0] (if (< x 3) (recur 3.5) x)) (quote) (quote 1 2) (fn* [a a] a) (monitor-enter) (letfn [(f [x] x)] (f 1 2))])))]}))
+
+(def families [[8 fam-fn] [3 fam-rest] [2 fam-multi] [2 fam-types] [2 fam-case] [2 fam-numbers] [1 fam-big] [2 fam-def] [1 fam-once] [1 fam-wrong]])
+
+(defn program "The program of a seed: its top-level forms, the last its -main; :small, one of a few observations (the kept ones); :name, not sSEED."
+  [seed & {:keys [small name]}]
+  (seed! seed)
+  (binding [*places* (atom 0) *sigs* [] *dyns* []]
+    (let [parts (vec (for [k (range (if small (+ 1 (rnd 2)) (+ 3 (rnd 6))))]
+                       (let [p (real ((weighted families) k))] (set! *sigs* (into *sigs* (:sigs p))) p)))
+          calls (vec (mapcat (fn [s] (repeatedly (if small 2 3) #(let [xs (mapv lit (:args s)) xs (if (:rest s) (into xs (repeatedly (rnd 3) (fn [] (lit (:rest s))))) xs)] (cons (:n s) xs)))) *sigs*))
+          exprs (vec (repeatedly (if small 3 (+ 4 (rnd 6))) #(g {} (if small 4 6) (any-type))))
+          obs (concat (mapcat :obs parts) calls exprs)]
+      (real (vec (concat [(list 'ns (symbol (str "cdiff." (or name (str "s" seed)))) '(:require [arbace.string :as str] [cdiff.rt]))]
+                   (when (chance 6) [(feat :unchecked-math (list 'set! '*unchecked-math* (pick [true :warn-on-boxed])))])
+                   (mapcat :forms parts)
+                   [(list* 'defn '-main [] (map-indexed (fn [i o] (list 'cdiff.rt/ob i (list 'fn [] o))) obs))]))))))
+
+(defn- plain "Form f without the reader's positions, for printing." [f]
+  (let [m (not-empty (dissoc (meta f) :line :column))
+        x (cond (seq? f) (apply list (map plain f)) (vector? f) (mapv plain f)
+                (and (map? f) (not (record? f))) (into (array-map) (map (fn [[k v]] [(plain k) (plain v)])) f) (set? f) f :else f)]
+    (if (instance? arbace.lang.IObj x) (with-meta x m) x)))
+
+(defn text "A program's text, a form a paragraph, -main's observations a line each." [forms]
+  (binding [*print-meta* true *print-namespace-maps* false *print-length* nil]
+    (apply str (for [f forms]
+                 (if (and (seq? f) (= '-main (second f)))
+                   (str "(defn -main []\n" (apply str (interpose "\n" (map #(str "  " (pr-str (plain %))) (drop 3 f)))) ")\n")
+                   (str (pr-str (plain f)) "\n"))))))
