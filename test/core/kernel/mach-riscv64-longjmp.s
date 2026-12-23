@@ -1,4 +1,4 @@
-# mach-longjmp.c's PART 1 as clang 23.1.5 -O2 compiles it (bin/lib/core/mach-longjmp-rows; doc/core/SPEC.md §44.13): a jump over 0, 1 and 5 frames, a value of 0, one buffer three times, six frames' buffers, through a pointer, two landings
+# mach-longjmp.c's PART 1 as clang 23.1.5 -O2 compiles it (bin/lib/core/mach-longjmp-rows; doc/core/SPEC.md §44.14): a jump over 0, 1 and 5 frames, a value of 0, one buffer three times, six frames' buffers, through a pointer, two landings
 # exit: 0
                                         # Start of file scope inline assembly
 	.text

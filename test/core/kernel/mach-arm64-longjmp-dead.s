@@ -1,4 +1,4 @@
-# mach-longjmp.c's PART 2 as clang 23.1.5 -O2 compiles it (bin/lib/core/mach-longjmp-rows; doc/core/SPEC.md §44.13): a jump into a frame that is gone, which C leaves undefined (the amd64 processor runs on and ends with 3): the core names it
+# mach-longjmp.c's PART 2 as clang 23.1.5 -O2 compiles it (bin/lib/core/mach-longjmp-rows; doc/core/SPEC.md §44.14): a jump into a frame that is gone, which C leaves undefined (the amd64 processor runs on and ends with 3): the core names it
 # exit: 3
 # stdout: "ok\n"
                                         // Start of file scope inline assembly

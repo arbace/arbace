@@ -1,4 +1,4 @@
-# mach-longjmp.c's PART 3 as clang 23.1.5 -O2 compiles it (bin/lib/core/mach-longjmp-rows; doc/core/SPEC.md §44.13): siglongjmp out of a handler, the mask saved and not, and of two signals of one call's end
+# mach-longjmp.c's PART 3 as clang 23.1.5 -O2 compiles it (bin/lib/core/mach-longjmp-rows; doc/core/SPEC.md §44.14): siglongjmp out of a handler, the mask saved and not, and of two signals of one call's end
 # exit: 0
                                         // Start of file scope inline assembly
 	.text

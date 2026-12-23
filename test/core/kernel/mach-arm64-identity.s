@@ -1,6 +1,6 @@
 # arm64 on the flat dialect (doc/core/SPEC.md §44.6, mach-speed-1223): an integer word by a number that changes nothing (a shift by 0, an
 # addition, subtraction, or, xor of 0, an and of every bit of its type) is its operand: lsr's shift into the field (shl by 0) and dup of the
-# upper lane (shr by 0, and of -1), three words that were 6 lines of the text (794, now at most :lines' 788). 6 or 1, 7; by 2, 3; and 1, 4
+# upper lane (shr by 0, and of -1), three words that were 6 lines of the text (724, now at most :lines' 718). 6 or 1, 7; by 2, 3; and 1, 4
 # exit: 4
 # judge: cpu
 	.text

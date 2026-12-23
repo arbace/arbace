@@ -1,4 +1,4 @@
-/* The source of mach-ISA-longjmp{,-dead,-below,-sig}.s (doc/core/SPEC.md §44.13), by PART; bin/lib/core/mach-longjmp-rows compiles them with
+/* The source of mach-ISA-longjmp{,-dead,-below,-sig}.s (doc/core/SPEC.md §44.14), by PART; bin/lib/core/mach-longjmp-rows compiles them with
    the pinned clang. setjmp, longjmp and sigsetjmp are musl 1.2.6's (src/setjmp/ISA, src/signal/ISA; LICENSE.md), by their instructions: the frames
    they leave are what is judged. Each program ends with 0 or the number of the first step that is wrong. */
 typedef unsigned long u64;

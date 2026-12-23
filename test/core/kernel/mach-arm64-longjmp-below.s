@@ -1,4 +1,4 @@
-# mach-longjmp.c's PART 4 as clang 23.1.5 -O2 compiles it (bin/lib/core/mach-longjmp-rows; doc/core/SPEC.md §44.13): the same where another activation of its function is alive (what a processor does then is its own; none was asked): the core names it
+# mach-longjmp.c's PART 4 as clang 23.1.5 -O2 compiles it (bin/lib/core/mach-longjmp-rows; doc/core/SPEC.md §44.14): the same where another activation of its function is alive (what a processor does then is its own; none was asked): the core names it
 # exit: 139
 # stdout: "ok\n"
                                         // Start of file scope inline assembly
