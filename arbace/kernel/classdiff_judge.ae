@@ -13,7 +13,11 @@
                                 (host-readings, asked of the host once: the route's probe runs from ROOT): fault lines, host-seed
                                 lines, the count of reference compared; status 1 when one is a fault or none was compared
   -main controls ROOT WANT GOT DIR LIST...  the judge's own controls: the reference, the route and the host's answer broken
-                                each way must fail by name"
+                                each way must fail by name
+  -main kept ROOT KEPT WANT DIR the kept check (SPEC §51.3): KEPT's programs (repr/jvm's text) on the core and A4, judged against
+                                WANT (HotSpot's lines of them), then the judge's controls on that run; DIR its work
+  -main planted ROOT KEPT WANT DIR FAMILY MAIN ROWS   under ARBACE_CORE_CONTROL, KEPT's program MAIN alone on the core: a fault
+                                at each of ROWS (i,j,...: the kept program's rows, from 0) and no crash, the family's planted fault caught"
   (:require [arbace.string :as str]))
 
 (set! *warn-on-reflection* true)
@@ -178,22 +182,25 @@
   [(str (last (str/split c #"\.")) " as " (last (str/split s #"\.")))
    (re-pattern (str "([!/])" (java.util.regex.Pattern/quote c) "(?=$|[ |/])")) (str "$1" s)])
 
-(def readings-seed
-  "The seed whose stage 0 the readings were found on (seed/arbace-seed-go.tar.xz.sha256's pin, 12-23): under another pin no
-  reading holds, so that a new seed that still lacks one fails by its rows rather than staying host-seed."
-  "c8aea39087caf5690a0c22255e3ffa25da110e168e18bb1b33527bf7ce254de3")
+(defn- readings-seed
+  "The seed whose stage 0 the readings were found on: arbace.kernel.jvmeval's host-seed-pin, one pin for both judges (A10's own
+  judge reads the same stand-ins): under another pin no reading holds, so that a new seed that still lacks one fails by its rows
+  rather than staying host-seed."
+  ^String []
+  (require 'arbace.kernel.jvmeval)
+  @(resolve 'arbace.kernel.jvmeval/host-seed-pin))
 
 (defn host-readings
   "The host's readings of HotSpot's values, [[NAME PATTERN REPLACEMENT] ...], each asked of the host this runs on: an error
   class Bytecode/error makes as its superclass (stage 0: NoSuchFieldError as IncompatibleClassChangeError, BootstrapMethodError
   as LinkageError; arbace.kernel.jvmeval's host-error, A10's own judge's reading), and NoClassDefFoundError's cause after a
   failed initialization when the route gives none (init-cause). Empty on a host that does all as the JVM does, and under a seed
-  other than readings-seed (its metadata's :note says why)."
+  other than readings-seed's (its metadata's :note says why)."
   [root]
   (require 'arbace.kernel.jvmeval)
   (let [pin (first (str/split (str/trim (slurp (str root "/seed/arbace-seed-go.tar.xz.sha256"))) #"\s+"))]
-    (if (not= pin readings-seed)
-      (with-meta [] {:note (str "no reading under the seed " (subs pin 0 (min 12 (count pin))) ", the readings' " (subs readings-seed 0 12)
+    (if (not= pin (readings-seed))
+      (with-meta [] {:note (str "no reading under the seed " (subs pin 0 (min 12 (count pin))) ", the readings' " (subs (readings-seed) 0 12)
                                 ": a host-seed row is a fault")})
       (let [he (resolve 'arbace.kernel.jvmeval/host-error)]
         (into (vec (for [c ["java.lang.IncompatibleClassChangeError" "java.lang.NoSuchFieldError" "java.lang.IllegalAccessError"
@@ -344,6 +351,67 @@
                              (if (empty? r) (:note (meta r)) (str (count r) " readings hold")))]))]
     [(and (every? first lines) (first host) (first other)) (conj (mapv second lines) (second host) (second other))]))
 
+
+;; ---- the kept programs (doc/core/SPEC.md §51.3): their class files as repr/jvm's text, HotSpot's lines beside them; a run
+;; of the core on them judged, the judge's own controls on that run, and each family's planted fault on its program
+
+(defn kept-programs
+  "The kept file's programs, [[MAIN [[CLASS BYTES] ...]] ...] in its order: its forms assembled (repr/jvm), a program each main
+  class (its name before $) with the classes named after it."
+  [^String path]
+  (require 'arbace.kernel 'arbace.repr.jvm)
+  (let [asm (resolve 'arbace.repr.jvm/assemble)
+        cs (for [f ((resolve 'arbace.kernel/read-forms) (slurp path))] (let [n (str (:this (second f)))] [n (asm f)]))
+        main-of (fn [^String n] (first (str/split n #"\$")))]
+    (reduce (fn [ps [n b]]
+              (let [m (main-of n)]
+                (if (= m (first (peek ps))) (conj (pop ps) (update (peek ps) 1 conj [n b])) (conj ps [m [[n b]]]))))
+            [] cs)))
+
+(defn run-kept
+  "The kept programs of path (only, when a set, those) on the core, their lines (MAIN VALUE, A4's and the refusals') to out,
+  their list (MAIN CLASS... a line) to lst."
+  [root path out lst only a4?]
+  (let [defs (when a4? (require 'arbace.kernel.control) ((resolve 'arbace.kernel.control/defs) root))
+        ps (filter #(or (nil? only) (contains? only (first %))) (kept-programs path))]
+    (spit lst (apply str (for [[m bs] ps] (str (str/join " " (map first bs)) "\n"))))
+    (with-open [w (java.io.FileWriter. ^String out)]
+      (doseq [[m bs] ps]
+        (let [lines (concat (when a4? (a4-lines defs bs))
+                            (let [o (java.io.StringWriter.) v (binding [*out* o] (core-value root m bs))]
+                              (concat (remove empty? (str/split-lines (str o))) [(str m " " v)])))]
+          (doseq [l lines] (.write w (str l "\n"))))))
+    (count ps)))
+
+(defn kept
+  "The kept check: the programs of path on the core (A10, and A4 on each class file) against HotSpot's lines (want), judged
+  under the host's readings, then the judge's own controls on that run; dir its work. Lines; [OK LINES]."
+  [root path want ^String dir]
+  (.mkdirs (java.io.File. dir))
+  (let [got (str dir "/core.txt") lst (str dir "/kept.list")
+        n (run-kept root path got lst nil (not= "0" (System/getenv "CLASS_DIFF_A4")))
+        rd (host-readings root)
+        [ok lines] (judge want got [lst] rd)
+        [cok clines] (controls want got [lst] (str dir "/controls") rd)]
+    [(and ok cok) (concat [(str "class-diff kept: " n " programs of " path)] lines clines)]))
+
+(defn planted
+  "A family's planted fault (ARBACE_CORE_CONTROL, set by the caller: each namespace reads it as it loads): program main of the
+  kept file run under it must be a fault at each of rows (and no crash, so that it is the fault planted and not another), dir
+  its work. A line; [OK LINE]."
+  [root path want ^String dir family main rows]
+  (.mkdirs (java.io.File. dir))
+  (let [got (str dir "/core.txt") lst (str dir "/kept.list")
+        ctl (System/getenv "ARBACE_CORE_CONTROL")
+        _ (run-kept root path got lst #{main} false)
+        [ok lines] (judge want got [lst] (host-readings root))
+        faults (set (keep #(when-let [[_ p i] (re-matches #"fault (\S+) row (\d+): .*" %)] (when (= p main) (Long/parseLong i))) lines))
+        crash (some #(re-find #"^fault \S+ crash: " %) lines)
+        good (and (not ok) (not crash) (every? faults rows) (some? ctl))]
+    [good (str (if good "   ok   " "   FAIL ") "control planted " family " " ctl ": " main
+               " rows " (str/join "," (sort faults)) " faulty, " (str/join "," rows) " wanted"
+               (when crash (str "; " crash)) (when (nil? ctl) "; ARBACE_CORE_CONTROL unset"))]))
+
 (defn -main [& [cmd & args]]
   (case cmd
     "core" (let [[root dir & ls] args]
@@ -358,5 +426,14 @@
                  (doseq [l lines] (println l))
                  (flush)
                  (System/exit (if ok 0 1)))
-    (do (binding [*out* *err*] (println "class-diff judge: core ROOT DIR LIST... | stand DIR LIST... | judge ROOT WANT GOT LIST... | controls ROOT WANT GOT DIR LIST..."))
+    "kept" (let [[root path want dir] args [ok lines] (kept root path want dir)]
+             (doseq [l lines] (println l))
+             (flush)
+             (System/exit (if ok 0 1)))
+    "planted" (let [[root path want dir family main rows] args
+                    [ok line] (planted root path want dir family main (mapv #(Long/parseLong %) (str/split rows #",")))]
+                (println line)
+                (flush)
+                (System/exit (if ok 0 1)))
+    (do (binding [*out* *err*] (println "class-diff judge: core ROOT DIR LIST... | stand DIR LIST... | judge ROOT WANT GOT LIST... | controls ROOT WANT GOT DIR LIST... | kept ROOT KEPT WANT DIR | planted ROOT KEPT WANT DIR FAMILY MAIN ROWS"))
         (System/exit 2))))
