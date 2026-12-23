@@ -19911,6 +19911,108 @@ different; cr9.sample and cr9.unchecked unchanged (5721, 1269). arbace.core is i
   cr9.classes cr9.final`, its inputs directories (`test/core/clojure/`, the tools, c2j's runtime, the driver). MEASURED: 16 and
   22 s, 1.10-1.11 GB peak RSS (:mem-gib 1.5).
 
+### 24.29 Random Java programs over the roads (`bin/core-kernel java-diff`; branch java-diff-1223 from 3323cf5cfb; this host: amd64, stage 0)
+
+**What it is.** Programs of one right answer by the Java language specification, from fixed seeds, each road's output compared
+with Java 26's line by line. The generator is `test/core/javadiff/gen.py` with its families, `families.py`; the driver
+`bin/lib/core/java-diff`; the judge `judge.py`; the reducer `reduce.py` (statements, members, blocks and operands taken out while
+the difference stays, each round one run). It is run by hand: Java 26 is an oracle, and no step of the gate calls it. The shape is
+core-diff's (§18's C programs of the sister slice), the language's own parts new.
+
+| road | what runs |
+|---|---|
+| `core` | the Java forms lowered onto the core, its evaluator (§24.2 on) |
+| `interp` | the interpreter of the Java forms, `arbace.classes.interp`; its nodes are the executable's |
+| `class` | javac's class files lowered onto the core (§49, `arbace.kernel.jvmeval`) |
+| `j2g` | the forms by j2g, compiled by Go |
+| `emit` | the core's bodies in j2g's place (§24.26), in the same Go program as `j2g`'s |
+
+The forms are repr/java's without javac: a program its native reader leaves to javac is a refusal, `read`. The judge holds every road
+to four rules: a road that threw (an exception that is no refusal, a process that ended, a build that failed) is a fault, and only what
+the product refuses by a class of its own is a refusal; a program missing from a road is a fault; each road says how many programs
+it judged, and one that judged none fails the run; a body the core's emitter left to j2g by an exception of its own is a fault, though
+j2g's body answers right. `judge.py --controls`, run before each judgement, has the judge's own mutants: 11.
+
+`--small` runs the roads j2g and emit without the JDK: the programs as classes of `bin/j2g-check order`'s fixtures
+(`gen.py --fixture`), in its small world: 80 programs in 5 minutes a road, under 4 GiB. The full route (`--roads j2g,emit`) takes
+the JDK's forms the programs reach, the collections with them.
+
+**The programs.** A seed gives one package `pSEED`: a frame of static state of every primitive type, boxes, strings, arrays of
+each and three classes that override each other; random functions and a random test over them; one or two of the 25 families, each
+a shape of its own with random parts (assignment order, two operands that fail, stores into covariant arrays, patterns, records,
+enums, jumps out of finally, finally's values, class and instance initialization, inner classes and captures, lambdas and method
+references, bridges, default methods, overloads and varargs, boxes and their cache, loops over an overflow, conversions, strings,
+the order of toString calls, collections, arrays, resources, conditional types, constants). Every loop and call spends fuel, so a
+program ends; an operand may say its number or throw; the state is printed after each test. What the specification leaves open is
+not printed: the messages of NullPointerException, ClassCastException and LinkageError, identity hashes, stack traces, the cause
+of a second NoClassDefFoundError (HotSpot's own). `features.tsv` counts what the programs hold: 241 features, over seeds 1-500
+the rarest in 10 programs (a row of casts from a byte), the median in 122. Java 26 runs each program twice, with two stack sizes: one
+it answers in two ways (a recursion that ends with the stack) is dropped and named, as one that javac refuses.
+
+**What was found and cured.** Each reduced in `test/j2g/fixtures/java/FxDiffFound.java`.
+
+| fault | effect before | cure |
+|---|---|---|
+| `==`, `^` of two boolean constants, `&` and `\|` of them, `==` of two constant strings were no constants (JLS 15.29) | reading such a constant of a class initialized the class, silently | the analyzer folds them |
+| `true ? 65 : c` had the type of the branch taken (15.25) | 65 printed for `A` | the type of both branches |
+| `true ? 65 : h()` was a constant | its class was not initialized | every operand must be a constant |
+| `(char) 1e10` of a constant went by long (5.1.3) | 58368 for 65535 | by int, in the analyzer |
+| the reader's own constants: `(int) 1e10`, `(byte) 1e10`, a long rounded to a float through a double | a wrong constant; an infinity to a long refused the file | 5.1.3 in `as-kind` |
+| `for (...; j = ++j)` written as a `recur` whose argument assigns the binding | refused, "Cannot assign immutable local" | written as a while loop |
+| a method that ends in a try whose finally throws or returns | refused, "Cannot convert value of method ... of type :null" | such a try has no value (14.22) |
+| a switch expression in a conditional that is a call's argument | refused by the reader, a cycle in the inference | typed alone, by its yields |
+| a switch of null over an enum the program never makes (j2g) | the selector not read: Go's build failed, or the missing class's error for NullPointerException | tested for null first |
+| the adapter of a lambda of a jrt interface and one of the program's (j2g) | an import cycle: Go's build failed | the adapter in `lang` |
+| an operation of constants alone (emit): MIN_VALUE - 1, nil == nil, a store into the null constant | Go's build failed | folded as the analyzer folds; the null constant typed (`emit:const-op`) |
+| a try whose finally returns, null[i] of a null constant (the lowering, seen by emit) | the emitter threw and j2g's body took the place | the try yields nothing; the constant cast to its array's type |
+| a switch of the constant null (emit) | refused, `enum-switch :null` | the NullPointerException it is |
+| a local that holds a String[] and an Integer[] (emit) | declared `any`: a store into it did not compile | two arrays of references join to an array (`emit:array-join`) |
+
+The last four are package jd1 of `test/core/kernel/java_emit`, the others steps of FxDiffFound. Before the cures the
+class `FxDiffFound` is refused; without the steps of the finally five steps differ; repr/java refuses its Java.
+
+**The committed set.** `bin/j2g-check order`'s fixtures (gate step j2g-edge), since that step runs the same Java by j2g and Go, on the
+interpreter and on the core, against answers of Java 26 recorded beside it, and reads the Java again: FxDiffFound's 13 steps and 24
+classes `FxRnd*`, one of `gen.py --fixture NAME --families F SEED` a family (all but the collections, which the fixtures' small
+world has not). `order-interp controls` (new, in the default run) puts eight faults into the core's lowering, a kind of
+`ARBACE_CORE_CONTROL` each (finally, compare, catch, set-value, switch, arith, break, clinit), each seen by a random program.
+
+j2g's text does not change outside such programs: the classes of java.util, java.time and java.math as roots of a world of their own
+with java.lang, java.io and java.text (794 classes and 7,368 methods reached) print the same bytes by the base's sources and by
+these. A whole j2g run was not made.
+
+**Runs** (seeds; programs that javac refuses, or that java 26 answers in two ways, left out):
+
+| road | seeds | judged | equal | the others |
+|---|---|---|---|---|
+| core | 1-200 | 199 | 191 | 8 threw, "Cannot convert value of method": a try whose finally returns; the 8 equal after the cure |
+| core | 201-500 | 299 | 297 | 2 whose recursion ended with the stack: the generator's fault, its programs dropped since |
+| core | 501-580 | 78 | 78 | |
+| interp, stage 0 | 1-200 | 199 | 177 | 13 differ and 9 threw: by their output the null checks and the static initialization that main has cured since stage 0, whose class nodes have no `permits` either; not established until a build of the checkout |
+| class | 1-21 | 20 | 20 | 1 refused by name |
+| class | 22-51 | 28 | 28 | 2 refused by the same name |
+| j2g, `--small` | 1-60 | 59 | 59 | the build failed first: the import cycle |
+| j2g, `--small` | 61-140 | 76 | 76 | the build failed first: the switch of null; seed 74 taken out by hand, whose recursion ended the process: the generator's fault, cured |
+| j2g, `--small` | 141-220 | 78 | 78 | |
+| emit, `--small` | 1-60 | 59 | 59 | the build failed first: operations of constants |
+| emit, `--small` | 61-140 | 76 | 76 | 4 bodies first left to j2g by an exception of the emitter; none after |
+| emit, `--small` | 141-220 | 78 | 78 | no body left to j2g |
+
+The refusals, by class: `read`, 1 of the 821 programs read (seed 160: a cycle in the reader's inference, cured since); `class`,
+3 of 51, `a typeSwitch label [:dynamic N]` of `core.jvm-eval`: a record pattern's component of a primitive type under a guard, whose
+label javac writes as the dynamic constant `ConstantBootstraps.primitiveClass`; the reader's own probes met `a lean on javac's
+choice` for a switch expression that is the argument of an overloaded method. `StackOverflowError` is not compared: Go's program ends there (J2G-SPEC's V1), and the generator
+makes no unbounded recursion.
+
+**Decisions, not ruled.**
+
+- CR9b-67, the wide runs. (a) by hand, with their seeds in the report; (b) a nightly step of `--small` over answers recorded for some
+  hundreds of seeds. Evidence: the committed 24 classes catch eight planted faults of the lowering, and each fault the wide runs found
+  is a fixture now. Recommended: (a).
+- CR9b-68, `1L >>> 3L` as a constant. The specification folds every shift of constants (JLS 15.29); javac of Java 26 does
+  not fold this one, so reading it initializes its class there (seen for this expression; no other shift was tried). (a) the
+  specification, as built; (b) javac. Recommended: (a); the generator writes no such constant.
+
 ## 25. CR11: Go's round trip (slice 1, queue 708)
 
 Go is CR11's third crop. Its first slice is the round trip (CR11-3 (a)) of the checked Go forms: each program of goi's corpus
