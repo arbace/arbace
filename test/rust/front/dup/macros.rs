@@ -262,3 +262,5 @@ mod o { pub mod i { macro_rules! m { () => { *const u8 } } pub(in crate::o) use 
 mod o { mod i { macro_rules! m { () => { *const u8 } } pub(super) use m; } pub use i::*; } mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } use o::*; use a::*; static S: m!() = 0; fn main() { }
 //# x04_text_order
 macro_rules! m { () => { *const u8 } } macro_rules! m { () => { u8 } } static S: m!() = 0; fn main() { }
+//# x05_kept_behind_two_globs
+mod o { mod i { macro_rules! m { () => { *const u8 } } pub(super) use m; } pub use i::*; pub fn f() { let _: m!() = std::ptr::null(); } } mod a { macro_rules! m { () => { u8 } } pub(crate) use m; } mod c { pub use crate::a::*; } use o::*; use c::*; static S: m!() = 0; fn main() { f(); }
