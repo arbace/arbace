@@ -2,7 +2,7 @@
 # fdiv, fadd, fsub, fmul, fsqrt, fmadd, fnmul of D, fdiv of S, scvtf and ucvtf, scvtf of fixed point, fcvt of D to S, frintx and frinti,
 # and fcvtzs and frintn, which keep their own mode. A line for each mode, the hash of its results; then nearest again
 # exit: 0
-# stdout: ""
+# stdout: "c9ab54fb804d9a95\nd863cd23f4e03bb5\na88c3f63e80ae029\n386db82e754e71e6\n"
 	.text
 	.globl	_start
 _start:	adrp	x20, modes

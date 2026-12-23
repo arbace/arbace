@@ -32143,7 +32143,7 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   restorer: amd64's must have one (`SA_RESTORER`, as Linux requires), arm64's without one and riscv64's return to the kernel's, which no address of
   the program's is (0 in the link register). The return is rt_sigreturn: the stack pointer must be its frame's; what no cell of the state holds
   and the frame wrote must be as written, else a trap by its name ("a handler that changes the context's FPCR, which no cell of the state
-  holds"; amd64's eflags but DF, arm64's pstate, FPSR and FPCR), where Linux would give the program the handler's
+  holds"; amd64's eflags but DF, arm64's pstate, FPSR and FPCR, FPCR's rounding mode excepted where the state holds it, §47.13), where Linux would give the program the handler's
   value; then the state is again as it was, the context's registers are read into it, a pc that the handler moved traps by name, and the
   context's mask is the mask.
 - **The siginfo and the arguments, by Linux 7.3.8's source**: riscv64's `setup_rt_frame` (arch/riscv/kernel/signal.c:467-474) always copies the
@@ -32166,7 +32166,7 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
 - **What Linux has there and this machine does not** is a trap by name where it is read ("bytes that have no defined value here are read", §46.9): amd64's eflags, x87's last instruction and
   operand, MXCSR's mask and what stands after the XMM registers; arm64's pstate and FPSR; the siginfo that Linux does not write without `SA_SIGINFO`.
 - **Named limits**: the flags are no cells of the state, and a
-  handler's change of them traps by its name (above), never read back; arm64's FPCR is 0, as no program lowered sets it; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`; one raised again after a return, `kill`'s, `SI_USER`); `sigaltstack` by a number not
+  handler's change of them traps by its name (above), never read back; arm64's FPCR is its rounding mode where a program holds it (§47.13), else 0; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`; one raised again after a return, `kill`'s, `SI_USER`); `sigaltstack` by a number not
   known where it is called traps, any other is the machine's own (§44.14); several signals kept for one call's end run in Linux's order and with its masks (above), but each on a frame of its own from the same stack pointer,
   where Linux stacks them, and `SA_RESETHAND` applies when each runs, not when all are set up; a handler that leaves by anything but its return or `siglongjmp` (§44.14) for a place that is no entry traps as any jump to no
   function's address (a named label is an entry: below).
@@ -32182,7 +32182,7 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   flags kept), `sigtwo` (SIGUSR1 and SIGUSR2 unblocked together: SIGUSR2's handler first, SIGUSR1 blocked in it, SIGUSR1's after, the mask
   empty again), `sigheld` and `siglater` (a signal the first's `sa_mask` blocks: never run where the handler keeps it blocked, run after it
   where not); arm64's `sigx1` (x1 the program's without `SA_SIGINFO`); `sigfpcr`, `sigfcsr` and `sigmxcsr`, a handler that changes the floats'
-  mode in its context: arm64's traps by its name, the two others' programs go on in it; amd64's `sigfloat` (all of the state above, read and changed, the processor's too),
+  mode in its context: arm64's trapped by its name until §47.13, and now, as the two others', the program goes on in it; amd64's `sigfloat` (all of the state above, read and changed, the processor's too),
   amd64's `sigraised` (the flags of a program that reads none itself; 3 before 2026-12-23), riscv64's `sigfloat` (mode and flags) and amd64's `sigfip` (x87's last instruction read: a trap). Controls on each file: a signal delivered before its system call's result (`:signal-early`,
   `sigwrite` ends with 2), a handler's change of its context not read back (`:signal-unread`, the same), the context's pc not kept
   (`:signal-no-pc`, `sigread` ends with 4), the signal not blocked in its handler (`:signal-nodefer-gone`, `sigdefer` ends with 3), the signal
@@ -33086,9 +33086,9 @@ it; a register its record by name).
   | LDXRH | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 135 |
   | LDAXRW | 0 | 0 | 0 | 0 | 0 | 0 | 135 | 135 |
   | LDXRX, STXRX, LDARX, CASX | 0 | 0 | 0 | 0 | 0 | 135 | 135 | 135 |
-- **Refused by name**: `svc`, and MSR of FPCR (the default rounding mode alone; MSR of FPSR too until §47.12: §45's rule
-  for all three sets). **MRS of FPCR reads 0** (CRS23-A8-B22, §47.9): as long as every MSR of FPCR is refused by name, no lowered program
-  can hold another value than the 0 Linux starts it with; the day MSR of FPCR is lowered, that row must read the cell. A system register
+- **Refused by name**: `svc`, and MSR of FPCR until crs23-fpcr-1223 (the default rounding mode alone; MSR of FPSR too until §47.12: §45's rule
+  for all three sets). **MRS of FPCR read 0** (CRS23-A8-B22, §47.9) while every MSR of FPCR was refused by name. **Since §47.13** FPCR's
+  rounding mode is a cell where something writes it: MRS reads it, MSR writes it, and an MSR that sets any other control traps by name. A system register
   other than NZCV, TPIDR_EL0, DCZID_EL0, FPCR, FPSR and CNTVCT_EL0 has no row, so it is refused. **MRS of FPSR was `undef`** (CRS23-A8-B23,
   §47.9): a function that reads its value, or leaves it to a reader, is refused by name; where nothing reads it, it lowers to nothing.
   **Amended by §47.12** (crs23-fpsr): FPSR's exceptions are cells, read and written by MRS and MSR; CNTVCT_EL0's MRS is `undef` now.
@@ -33192,7 +33192,7 @@ host, 2.1 GiB).
 | CRS23-A8-B4 | X28 reserved by the judge, never an operand | saving a register through memory addressed by an absolute address | arm64 has no absolute addressing; every record is still judged with the 30 others |
 | CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run (**superseded by A8b, §47.7**: `run` holds one thread's reservation and the pairs are judged) | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
 | CRS23-A8-B6 | FEAT_CSSC's abs, cnt, ctz, smax and the rest have no rows | rows judged by a64i alone | this host's processor lacks CSSC, and the judge is the hardware |
-| CRS23-A8-B7 | the floats with FPCR as a program finds it: to nearest even, subnormals kept, a NaN operand propagated (DN 0); FPCR and FPSR refused by name, no flags (`exc` unused) (**amended by B22, §47.9**: MRS of FPCR reads 0) | FPCR's fields as cells | main's rule for the three sets; a program that sets FPCR is refused where it does |
+| CRS23-A8-B7 | the floats with FPCR as a program finds it: to nearest even, subnormals kept, a NaN operand propagated (DN 0); FPCR and FPSR refused by name, no flags (`exc` unused) (**amended by B22, §47.9**: MRS of FPCR reads 0; **and by crs23-fpcr-1223, §47.13**: FPCR's rounding mode a cell, MSR of it lowered) | FPCR's fields as cells | main's rule for the three sets; a program that sets FPCR is refused where it does |
 | CRS23-A8-B8 | frint's directed modes written with `rint` and exact sums (`floor`, `trunc`, `away` in the table's definitions) | float words of A8's own | A8 defines no float word; below 2^52 (2^23) where they differ the sums are exact |
 | CRS23-A8-B9 | fcmpe as fcmp | a row that raises on a quiet NaN | no flags are held, so the two leave the same state |
 | CRS23-A8-B10 | Q0 to Q31 whole are cells, D and S views of them that clear the rest | D cells alone | a scalar write clears bits 64 to 127, and the judge sees all 128 |
@@ -33255,7 +33255,8 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
 - **`mach-arm64-switch-keeps.s`**: X9 kept over a call of a function that holds a switch, beside a function that leaves X9 without a value and is called
   through a register (§46.6, CRS23-A7-C6); refused at X9 with the control `:switch-anywhere`.
 - **Refused by name**: Z read after a call (`mach-arm64-flags.s`: "Bcc ... reads Z, which may have no defined value there"; no calling
-  convention is taken for granted), FPCR written beside a read (`mach-arm64-fpcr-set.s`, since CRS23-A8-B22; `mach-arm64-fpcr.s` reads 0 and
+  convention is taken for granted), FPCR written beside a read until crs23-fpcr-1223 (`mach-arm64-fpcr-set.s`, since CRS23-A8-B22; now it
+  passes, exit 1, and a control of FPCR other than its mode traps, `mach-arm64-fpcr-fz.s`, §47.13; `mach-arm64-fpcr.s` reads 0 and
   passes, exit 7), and `dc civac` (`mach-arm64-cache.s`: "SYSxt has
   no row for the operands [3 7 14 1 X0]").
 - **Memory's permissions** (row 12, §44.6): the eight programs of `mach-riscv64-NAME.s`'s row as `mach-arm64-NAME.s`, with their three controls; this
@@ -33264,7 +33265,7 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
 - **Threads** (row 36, §44.11): `mach-arm64-threads.s`, clone in arm64's order, the child's `TPIDR_EL0` and SP, the shared word by LDAXR/STLXR, with the
   controls of a reservation kept across a yield and a backward branch that lets no other thread run; this processor runs it (exit 0, `ok`).
 - **Signals** (§44.10): `mach-arm64-sigread` and `mach-arm64-sigwrite`, the riscv64 programs' twins, and `sigdefer`, `sigmask`, `sigreplace`, `sigtwo`, `sigheld`, `siglater`, `sigx1`
-  and `sigfpcr`, with the nine controls; this processor gives 0 for each, the status the headers hold (`sigfpcr`'s flat run traps by name).
+  and `sigfpcr`, with the nine controls; this processor gives 0 for each, the status the headers hold (`sigfpcr`'s flat run trapped by name until §47.13, and passes since).
 - **Controls**, each found where it names: a number changed in the unit (`ubfx`'s, "fields x9"), a W write that keeps the upper half
   (W3's view, "fields x3"), values read after the instruction (the lowering's `:no-before`: the driver's `blr x30`, which sets LR, goes to
   the new LR, "a jump to an address that is no function's"), two successors swapped (the driver's loop ends at once: "selects x0:
@@ -33341,7 +33342,7 @@ offset, unscaled, register offset, before and after, pairs, the literal). Half p
 - **fcmp**: NZCV 1000 less, 0110 equal, 0010 greater, 0011 unordered; fccmp the same under its condition, else its immediate.
 - **Conversions**: scvtf and ucvtf `itof` of the signed or unsigned W or X; fcvtzs and fcvtzu towards zero, a NaN 0, out of range the
   nearest bound; fcvt `fcv`. fmov's immediate imm8 a:b:cdefgh is the sign a, the exponent NOT(b):b...b:cd and the fraction efgh.
-- **frint**: N, I and X `rint` (I and X in FPCR's mode, nearest even); M `floor` (`rint`, less 1 where that is above), P its mirror, Z
+- **frint**: N, I and X `rint` (I and X in FPCR's mode, §47.13); M `floor` (`rint`, less 1 where that is above), P its mirror, Z
   `floor` of the magnitude with the sign put back, A `rint` of the magnitude plus 1 where it rounded a tie down; a zero keeps its sign.
 - **Judged** (§47.3) as the integer records: an S or D operand's Q register drawn with a float of its width in the low bits, an edge, a
   number of some size, one near 1, or any bits; the directed states' floats from the orthogonal array of §47.3 (±0, ±inf, both NaNs, 0.5,
@@ -33584,9 +33585,12 @@ operation on long double, and every printf of %f, %e and %g goes through it. Its
 - the flat route's control "FPCR read as 1" ends with 8;
 - the judge's `fpcr-upward` (0x400000) is caught by the processor's states.
 
+**Amended by crs23-fpcr-1223** (§47.13): that day came. MRS of FPCR reads the cell, which is 0 where nothing writes it, so this
+paragraph's programs lower as they did; `mach-arm64-fpcr-set.s` passes (exit 1), and the control "FPCR read as 1" replaces `(set d FPCR)`.
+
 | | decision | instead of | why |
 |---|---|---|---|
-| CRS23-A8-B22 | MRS of FPCR is 0; MSR of FPCR stays refused. This amends B7, where both were refused | FPCR's fields as cells | while no write is lowered, 0 is the only value a program can find; the day MSR is lowered, the row reads the cell |
+| CRS23-A8-B22 | MRS of FPCR reads FPCR's rounding mode, a cell where something writes it and 0 elsewhere; MSR of FPCR writes the mode and traps by name on any other control (amended by crs23-fpcr-1223, §47.13, built as recommended, not ruled by the user; until then MRS read 0 and MSR stayed refused). This amends B7, where both were refused | the rest of FPCR's fields as cells | the mode is what C's `fesetround` writes; FZ, DN and the trap enables would change every float row, and no C function of musl's sets them |
 
 **`undef` and FPSR** (CRS23-A8-B23, main's word of 2026-12-23, built as recommended, not ruled by the user). `(undef CELL ...)` is a
 statement of the table's language. It says the cells hold no value after the instruction: the manual leaves them unpredictable, or the
@@ -33705,8 +33709,8 @@ nothing.
   - frintx: IOC on a signalling NaN, IXC when the result is not its operand;
   - fcvtzs, fcvtzu, fcvtas, fcvtms, fcvtps and their unsigned forms (`cvt-exc`): IOC for a NaN or an integral part out of range, else IXC
     when inexact (FPToFixed). The fixed-point forms scale exactly, and their own multiply raises nothing.
-- **IDC** is never set: FPCR.FZ is 0, and FZ's MSR stays refused. **QC** is held as a cell. No saturating row on main sets it yet;
-  mach-real-arm64's uqsub and uqxtn will. **FPCR's trap enables** (IOE and the rest) stay refused, since the MSR of FPCR is refused by
+- **IDC** is never set: FPCR.FZ is 0, and an MSR that sets FZ traps by name (§47.13). **QC** is held as a cell. No saturating row on main sets it yet;
+  mach-real-arm64's uqsub and uqxtn will. **FPCR's trap enables** (IOE and the rest) stay refused: an MSR of FPCR that sets one traps by
   name.
 - **MRS and MSR of FPSR** read and write the cells (`fpsr`, `fpsr!`). Any other bit reads 0, and a write of one is lost. The judge holds
   this to the processor: its `:fpsr-rest`, FPSR's bits that no cell holds, must read 0 after every state, MSR's random operands
@@ -33716,7 +33720,7 @@ nothing.
   Control `:tiny-after` for the flat side.
 - **The judge.** It adds a slot of 16 bytes after the Q registers: head loads it and does MSR FPSR, and tail does MRS FPSR and stores it.
   The drawn states set each of FPSR's bits one time in four, except in an edge turn, which starts clear. MRS's system registers are taken
-  in turn, now five, and MSR draws among NZCV, TPIDR_EL0 and FPSR. The edge turn's floats end with a pair whose product is
+  in turn, now five, and MSR draws among NZCV, TPIDR_EL0 and FPSR (and FPCR since §47.13). The edge turn's floats end with a pair whose product is
   (1 - 2^-54) times the least normal for D, and (1 - 2^-46) times it for S, exactly: tiny before rounding and not after. Controls:
   - `tiny-after`: the table's tininess after, caught in UFC;
   - `fcmpe-quiet`: fcmpe silent on a quiet NaN, caught in IOC;
@@ -33774,6 +33778,58 @@ nothing.
   - crt's soft floats (go/arbace/crt/wide.ae, `fpack`) detect it before rounding, and after it only for the x87's formats (`fpackt`);
   - riscv64's and amd64's tables keep `*tiny-before*` false;
   - the native road runs the processor's own FPSR.
+
+### 47.13 FPCR's rounding mode (crs23-fpcr-1223)
+
+Built as recommended, not ruled by the user (main's five points of 2026-12-23). It amends CRS23-A8-B7 and B22 (§47.4, §47.9). Clang's -Os
+`floats.c` was refused at its MSR of FPCR in musl's `__fesetround` (§44.13), and every C program that calls `fesetround` would be.
+
+- **Where the mode is a cell.** `FPCR` is a cell of the table, `:float {:mode {FPCR 0} :apart [FPCR] ...}`: a mode's cell, known to be 0
+  where nothing writes it, and then no cell of the state at all (`:apart`), so its rows fold to `(round 0 E)`, which is `E`. It is a cell
+  where the program has an MSR of FPCR, or a signal's handler, whose frame holds FPCR (§44.10), may write it. Elsewhere the text is the same
+  byte for byte as before, the state's layout too: `mach-arm64-fpcr` (an MRS of FPCR and no write; 81,973 bytes), `mach-arm64-diff-words`
+  (clang's floats; 808,792 bytes) and `mach-arm64-longjmp-fpsr` (FPSR over a jump; 303,159 bytes), each lowered by this branch and by its
+  parent, the same sha256. A program with a handler holds the cell (`mach-arm64-sigraised`: 16 bytes more of state), as amd64's holds MXCSR.
+- **Who reads it.** `(fpm)`, the table's definition, turns RMode (bits 23:22) into `round`'s numbers: RN 0, RP 3, RM 2, RZ 1. Every row that
+  rounds is `(round (fpm) E)`, in its result and in what it raises: FADD, FSUB, FMUL, FDIV, FNMUL, FSQRT, the four FMADDs (one rounding), FCVT
+  of a double to a float, SCVTF and UCVTF in every form (the fixed-point ones round once, their scaling exact), FRINTI and FRINTX (the Arm
+  ARM's FPRoundInt with FPCR's mode). Those with a mode of their own do not ask it: FCVTZS and FCVTZU (towards zero), FCVTNS, FCVTMS, FCVTPS,
+  FCVTAS and their unsigned forms, FRINTN, FRINTZ, FRINTM, FRINTP and FRINTA; FCVT of a float to a double is exact.
+- **MRS and MSR.** MRS of FPCR reads the cell. MSR of FPCR writes RMode and traps by name, "FPCR: a control other than the rounding mode (FZ,
+  FZ16, DN, AH, FIZ, NEP or a trap enable)", where its operand has any other bit: those would change every float row, and no C function of
+  musl's sets them.
+- **Kept and restored.**
+  - A signal's frame: `fpsimd_context`'s fpcr word (ucontext 476) is the cell, and rt_sigreturn reads the mode back; a handler's change of
+    any other bit traps by name as before (`:fixed`). `mach-arm64-sigfpcr`, whose handler sets RZ, passes (until now a trap by name).
+  - `setjmp` and `longjmp`: musl's aarch64 ones neither save nor restore FPCR, so the mode a function left in between set is the landing's.
+    §44.14 takes back at a landing every cell the callee may have written, FPCR among them (`mach-arm64-longjmp-fpcr`: RP before `setjmp`,
+    RM set by the function that leaves, the landing in RM, exit 33).
+  - A new thread starts with its parent's mode, as Linux's copy of the parent's floating-point state at clone gives it
+    (`mach-arm64-threads-mode`, run on this processor too).
+- **The judge** (§47.3). A slot of 16 bytes after FPSR's: head sets FPCR from it, tail reads it back and sets FPCR to 0. Every state draws
+  the mode among the four, but an edge turn, which is to nearest, where tininess before and after rounding differ; MSR's system register is
+  drawn among NZCV, TPIDR_EL0, FPSR and FPCR, and MSR of FPCR's source a mode three times in four, else a value that traps by name (a
+  state whose meaning traps is not run, never a difference: the processor takes such a value, and that trap is the refusal, its corner
+  pinned twice in `arm64-unmet.edn`). FPCR is compared. The judge runs the statements with the mode drawn; `:apart` is the lowering's alone,
+  where a unit that writes no FPCR runs in the mode Linux starts it with.
+  Measured (2026-12-23, seed 1): the twenty records that have to do with the mode, 1 choice of operands and 8 states each, 856 states, none
+  different, on this processor and on a64i; 95 controls held. MSR and MRS alone, 16 choices of operands and 8 states each (seed 3): 384 states,
+  none different, MSR's two corners of that trap pinned and no other unmet.
+  Failing first: this judge with the parent's table, the same records, 1 choice of operands and 8 states each: 22 of 424 states differ, in
+  FCVTSDr, FMADDDrrr, FRINTIDr, FSQRTDr and SCVTFUXDri, on this processor and on a64i alike.
+- **Its controls**: `fpcr-mode-ignored` (`(fpm)` 0), `fpcr-modes-swapped` (RP and RM exchanged, amd64's order), `fcvtzs-in-mode` (FCVTZS
+  rounding in the mode), `fpcr-msr-half` (MSR keeping RMode's low bit alone), and `fpcr-upward` (MRS reading RP), each caught.
+- **The flat route's rows** (`test/core/kernel/mach-flat-arm64.edn`): `mach-arm64-fpcr-set` passes (exit 1; refused until now);
+  `mach-arm64-modes` divides, adds, subtracts, multiplies, takes roots, fuses, converts and rounds to integers in each of the four modes, a
+  hash of each mode's results a line, the processor's four lines; `mach-arm64-fpcr-fz` sets FZ beside the mode and traps by name (the
+  processor takes it: exit 1); `mach-arm64-threads-mode`; `mach-arm64-sigfpcr`; `mach-arm64-longjmp-fpcr`. Their controls: the mode ignored
+  and RP and RM exchanged (`mach-arm64-modes`, another output), FZ taken (`mach-arm64-fpcr-fz`, "ended with 0"), the frame's FPCR not read
+  back, the rest read (`:frame-fpcr-unread`, "ended with 2"), a new thread's mode a program's first (`:thread-mode-fresh`, "ended with 2"),
+  nothing taken back at a landing (`:mark-untaken`, "ended with 16": RP kept), and "FPCR read as 1".
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A8-B24 | FPCR's rounding mode a cell where a program or a handler's frame may write it, folded to to-nearest elsewhere; MSR of any other control a trap by name | every FPCR field a cell; FPCR a cell in every program | `fesetround` writes the mode alone; a cell nothing writes would change every unit's state and every float row's text |
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 

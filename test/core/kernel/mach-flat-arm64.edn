@@ -12,7 +12,7 @@
           mach-arm64-threads-exit2 mach-arm64-threads-notls mach-arm64-sigresv mach-arm64-sigtkill mach-arm64-threads-sigback mach-arm64-sigqueueinfo
           mach-arm64-threads-procmask mach-arm64-clonenum mach-arm64-auxv
           mach-arm64-checks mach-arm64-checks-sp mach-arm64-checks-svc mach-arm64-checks-landing mach-arm64-identity mach-arm64-trap-out mach-arm64-gives
-          mach-arm64-longjmp mach-arm64-longjmp-dead mach-arm64-longjmp-below mach-arm64-longjmp-sig mach-arm64-longjmp-alt mach-arm64-longjmp-thread mach-arm64-longjmp-fpsr
+          mach-arm64-longjmp mach-arm64-longjmp-dead mach-arm64-longjmp-below mach-arm64-longjmp-sig mach-arm64-longjmp-alt mach-arm64-longjmp-thread mach-arm64-longjmp-fpsr mach-arm64-longjmp-fpcr mach-arm64-modes
           mach-arm64-read-wrap mach-arm64-sigpending-mark]
  ;; the checks made (mach-speed-1223, SPEC.md §44.6): one already passed on every path is not made again
  :counts {mach-arm64-checks [["SP as a base" 1] ["a store into what the program may not write" 2]]
@@ -33,7 +33,7 @@
                        mach-arm64-longjmp-below [:traps "a jump into a frame that is gone"]
                        mach-arm64-longjmp-sig :pass
                        mach-arm64-longjmp-alt :pass
-                       mach-arm64-longjmp-thread :pass mach-arm64-longjmp-fpsr :pass
+                       mach-arm64-longjmp-thread :pass mach-arm64-longjmp-fpsr :pass mach-arm64-longjmp-fpcr :pass
                        mach-arm64-hello :pass
                        mach-arm64-adr :pass
                        mach-arm64-through :pass
@@ -59,7 +59,10 @@
                        mach-arm64-switch-call :pass
                        mach-arm64-flags [:refused "undefined" "reads Z"]
                        mach-arm64-fpcr :pass
-                       mach-arm64-fpcr-set [:refused "meaning" "FPCR: the default rounding mode alone"]
+                       ;; FPCR's rounding mode a cell where something writes it (crs23-fpcr-1223): read back, every rounding in each mode, a new thread's
+                       ;; its parent's; any other control a trap by name
+                       mach-arm64-fpcr-set :pass mach-arm64-modes :pass mach-arm64-threads-mode :pass
+                       mach-arm64-fpcr-fz [:traps "FPCR: a control other than the rounding mode"]
                        mach-arm64-undef-dead :pass
                        mach-arm64-undef-live [:refused "undefined" "reads X0"]
                        mach-arm64-fpsr-live :pass mach-arm64-fpsr-tiny :pass
@@ -97,8 +100,8 @@
                        mach-arm64-sigread :pass mach-arm64-sigpending :pass mach-arm64-sigwrite :pass
                        ;; SA_NODEFER, uc_sigmask read back, the old action and SA_RESETHAND, x1 and x2 under SA_SIGINFO alone (§44.10)
                        mach-arm64-sigdefer :pass mach-arm64-sigmask :pass mach-arm64-sigreplace :pass mach-arm64-sigtwo :pass mach-arm64-sigheld :pass mach-arm64-siglater :pass mach-arm64-sigx1 :pass
-                       ;; a handler that changes FPCR in its context, which no cell holds: a trap by its name, where Linux gives it the program
-                       mach-arm64-sigfpcr [:traps "a handler that changes the context's FPCR"]
+                       ;; a handler that changes FPCR's mode in its context, which Linux gives the program (a trap by name until crs23-fpcr-1223)
+                       mach-arm64-sigfpcr :pass
                        ;; row 36 (§44.11): a thread made, waited for and counting beside its parent
                        mach-arm64-threads :pass mach-arm64-threads-llsccall :pass mach-arm64-threads-einval :pass mach-arm64-threads-exit2 :pass
                        mach-arm64-threads-notls :pass
@@ -157,7 +160,7 @@
   ["a switch of halves taken for a jump to any function" {:mutant :switch-anywhere} mach-arm64-switch-keeps-half "reads X0"]
   ["a table of halves not read" {:mutant :differences-unread} mach-arm64-switch-keeps-half "no function's"]
   ["a sum looked for past a call" {:mutant :sum-past-call} mach-arm64-switch-call "nor a case of its switch's"]
-  ["FPCR read as 1" {:table ["(row [\"MRS\"] [d 55840] (set d 0))" "(row [\"MRS\"] [d 55840] (set d 1))"]} mach-arm64-fpcr "ended with 8"]
+  ["FPCR read as 1" {:table ["(row [\"MRS\"] [d 55840] (set d FPCR))" "(row [\"MRS\"] [d 55840] (set d 1))"]} mach-arm64-fpcr "ended with 8"]
   ["a callee's undefined returns not summed" {:mutant :undefined-unsummed} mach-arm64-undef-live "not refused"]
   ["the undefined returns' fixpoint cut after one round" {:mutant :undefined-once} mach-arm64-undef-cycle "not refused"]
   ["the candidates every named function, not the addresses taken" {:mutant :any-all-named} mach-arm64-undef-any "reads X0"]
@@ -200,6 +203,11 @@
   ["a signal delivered before its system call's result" {:mutant :signal-early} mach-arm64-sigwrite "ended with 2"]
   ["a handler's change of its context not read back" {:mutant :signal-unread} mach-arm64-sigwrite "ended with 2"]
   ["a handler's FPSR in its context not read back" {:mutant :signal-unread} mach-arm64-sigfpsr "ended with 4"]
+  ["a handler's FPCR in its context not read back, the rest of it read" {:mutant :frame-fpcr-unread} mach-arm64-sigfpcr "ended with 2"]
+  ["FPCR's RP and RM exchanged (amd64's order of the modes)" {:table ["0x1230" "0x1320"]} mach-arm64-modes "another output"]
+  ["a new thread whose rounding mode is a program's first, not its parent's" {:mutant :thread-mode-fresh} mach-arm64-threads-mode "ended with 2"]
+  ["FPCR's rounding mode ignored, every operation to nearest" {:table ["(fpm) (and u64 (shr u64 0x1230 (mul u64 (and u64 (shr u64 FPCR 22) 3) 4)) 15)" "(fpm) 0"]} mach-arm64-modes "another output"]
+  ["FZ beside the rounding mode taken, not trapped" {:table ["(and u64 a (not u64 0xC00000)) 0)" "(and u64 a (not u64 0x1C00000)) 0)"]} mach-arm64-fpcr-fz "ended with 0"]
   ;; the state then has no FPSR, so its word in the frame is a hole (§46.9), read by the handler
   ["the exceptions a handler reads in its frame not kept" {:mutant :signal-floats-unseen} mach-arm64-sigraised "bytes that have no defined value here are read"]
   ["underflow detected after rounding, x86's and RISC-V's" {:mutant :tiny-after} mach-arm64-fpsr-tiny "ended with 16"]
@@ -240,4 +248,5 @@
   ["a frame below the live one's stack pointer" {:mutant :gone-unasked} mach-arm64-longjmp-below "the return address is not the call"]
   ["the rest of the signals run after a handler was left" {:mutant :batch-runs-on} mach-arm64-longjmp-sig "a jump into a frame that is gone"]
   ["the handlers' stack kept by a flag" {:mutant :alt-kept-on} mach-arm64-longjmp-alt "ended with 9,"]
-  ["a read of FPSR used at a landing alone taken for unused" {:mutant :leavers-known} mach-arm64-longjmp-fpsr "reads X0"]]}
+  ["a read of FPSR used at a landing alone taken for unused" {:mutant :leavers-known} mach-arm64-longjmp-fpsr "reads X0"]
+  ["nothing taken back at a landing, FPCR's mode the caller's before the jump" {:mutant :mark-untaken} mach-arm64-longjmp-fpcr "ended with 16"]]}
