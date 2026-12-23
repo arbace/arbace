@@ -8,7 +8,8 @@
   whose counter (a local of its own, decremented at the loop's top) ends it, br, br_if and br_table to any label with its values,
   select, locals and globals read and written on both sides of a call, loads and stores of every width at checked and at
   trapping addresses, the conversions; gc's structs (packed fields), arrays, i31, ref.test, ref.cast, br_on_null (the family
-  gc); throw and try_table, catch_ref's exception thrown again (exn). `run` calls the last function with the command's
+  gc); throw and try_table, catch_ref's exception thrown again (exn); blocks, ifs and loops with parameters (flow); memory.grow at its
+  limits and accesses across the end of every page the memory may have (grow); v128 (simd). `run` calls the last function with the command's
   arguments and gives its results as integers (a float canonicalized, then its bits); `state` gives every number global and a
   checksum of the memory. A float that reaches bits (a store, a reinterpret, copysign's sign, a result) is canonicalized first:
   the NaNs' payloads Wasm leaves open are no difference.
@@ -125,7 +126,7 @@
 (defn- labels-with [c ts] (vec (keep-indexed (fn [p l] (when (and (= (:ts l) ts) (not (:no-br l))) p)) (:labels c))))
 (defn- targets "The labels random code may branch to: not a handler's whose values hold an exnref." [c] (vec (keep-indexed (fn [p l] (when-not (:no-br l) p)) (:labels c))))
 
-(declare expr stmt)
+(declare expr stmt memarg)
 
 (defn- exprs [c ts] (seqv #(expr c %) ts))
 (defn- stmts [c n] (seqv (fn [_] (stmt c)) (range n)))
@@ -249,11 +250,102 @@
       :global [(str "global.get $g" (pick gs))])))
 
 (defn- addr [c]
-  (case (weighted [[6 :masked] [2 :page] [2 :edge] [1 :raw]])
+  (case (weighted [[6 :masked] [2 :page] [2 :edge] [1 :raw] [(if (:grow (:feat c)) 5 0) :page-end]])
     :masked (j (expr c :i32) ["i32.const 0x7ff8" "i32.and"])
     :page (j (expr c :i32) ["i32.const 0xffff" "i32.and"])
     :edge [(str "i32.const " (pick [0 1 8 255 4096 32760 65528 65530 65532 65534 65535 65536 131064 131072]))]
-    :raw (expr c :i32)))
+    :raw (expr c :i32)
+    ;; the family grow: the end of any page the memory may have (0 to 3), a few bytes either side, so an access crosses it
+    :page-end [(str "i32.const " (+ (* 65536 (rnd 4)) (- (rnd 17) 8)))]))
+
+(defn- grow-delta
+  "memory.grow's operand (the family grow): none, one page, two, three, -1, 65536, or any value."
+  [c]
+  (case (weighted [[3 :zero] [4 :one] [1 :two] [1 :three] [1 :neg] [1 :huge] [1 :any]])
+    :zero ["i32.const 0"] :one ["i32.const 1"] :two ["i32.const 2"] :three ["i32.const 3"] :neg ["i32.const -1"] :huge ["i32.const 65536"]
+    :any (expr c :i32)))
+
+;; ---- SIMD (the family simd): v128 values in locals of their own, never a function's parameter or result; an f32x4 or f64x2
+;; result canonicalized lane by lane ($canon4, $canon2) before its bits can be seen
+
+(def ^:private v-shapes {"i8x16" [:i32 16] "i16x8" [:i32 8] "i32x4" [:i32 4] "i64x2" [:i64 2] "f32x4" [:f32 4] "f64x2" [:f64 2]})
+(defn- vshapes [c] (if (:float (:feat c)) ["i8x16" "i16x8" "i32x4" "i64x2" "f32x4" "f64x2"] ["i8x16" "i16x8" "i32x4" "i64x2"]))
+(defn- vcanon [sh] (case sh "f32x4" ["call $canon4"] "f64x2" ["call $canon2"] []))
+(def ^:private v-un
+  {"i8x16" ["abs" "neg" "popcnt"]
+   "i16x8" ["abs" "neg" "extend_low_i8x16_s" "extend_high_i8x16_u" "extadd_pairwise_i8x16_s" "extadd_pairwise_i8x16_u"]
+   "i32x4" ["abs" "neg" "extend_low_i16x8_s" "extend_high_i16x8_u" "extadd_pairwise_i16x8_u" "trunc_sat_f32x4_s" "trunc_sat_f32x4_u"
+            "trunc_sat_f64x2_s_zero" "trunc_sat_f64x2_u_zero"]
+   "i64x2" ["abs" "neg" "extend_low_i32x4_s" "extend_high_i32x4_u"]
+   "f32x4" ["abs" "neg" "sqrt" "ceil" "floor" "trunc" "nearest" "convert_i32x4_s" "convert_i32x4_u" "demote_f64x2_zero"]
+   "f64x2" ["abs" "neg" "sqrt" "ceil" "floor" "trunc" "nearest" "convert_low_i32x4_s" "convert_low_i32x4_u" "promote_low_f32x4"]})
+(def ^:private v-bin
+  {"i8x16" ["add" "sub" "add_sat_s" "add_sat_u" "sub_sat_s" "sub_sat_u" "min_s" "min_u" "max_s" "max_u" "avgr_u" "eq" "ne" "lt_s"
+            "lt_u" "gt_s" "gt_u" "le_s" "le_u" "ge_s" "ge_u" "narrow_i16x8_s" "narrow_i16x8_u" "swizzle"]
+   "i16x8" ["add" "sub" "mul" "add_sat_s" "add_sat_u" "sub_sat_s" "sub_sat_u" "min_s" "min_u" "max_s" "max_u" "avgr_u" "q15mulr_sat_s"
+            "eq" "ne" "lt_s" "lt_u" "gt_s" "ge_u" "narrow_i32x4_s" "narrow_i32x4_u" "extmul_low_i8x16_s" "extmul_high_i8x16_u"]
+   "i32x4" ["add" "sub" "mul" "min_s" "min_u" "max_s" "max_u" "dot_i16x8_s" "eq" "ne" "lt_s" "lt_u" "gt_s" "le_u" "ge_s"
+            "extmul_low_i16x8_s" "extmul_high_i16x8_u"]
+   "i64x2" ["add" "sub" "mul" "eq" "ne" "lt_s" "gt_s" "le_s" "ge_s" "extmul_low_i32x4_s" "extmul_high_i32x4_u"]
+   "f32x4" ["add" "sub" "mul" "div" "min" "max" "pmin" "pmax" "eq" "ne" "lt" "gt" "le" "ge"]
+   "f64x2" ["add" "sub" "mul" "div" "min" "max" "pmin" "pmax" "eq" "ne" "lt" "gt" "le" "ge"]})
+(def ^:private v-cmp #{"eq" "ne" "lt" "gt" "le" "ge"})
+(def ^:private v-loads [["v128.load" 16] ["v128.load8x8_s" 8] ["v128.load8x8_u" 8] ["v128.load16x4_s" 8] ["v128.load16x4_u" 8]
+                        ["v128.load32x2_s" 8] ["v128.load32x2_u" 8] ["v128.load8_splat" 1] ["v128.load16_splat" 2] ["v128.load32_splat" 4]
+                        ["v128.load64_splat" 8] ["v128.load32_zero" 4] ["v128.load64_zero" 8]])
+(def ^:private v-lanes [[8 1 16] [16 2 8] [32 4 4] [64 8 2]])
+
+(defn- vconst []
+  (case (rnd 3)
+    0 (str "v128.const i32x4 " (str/join " " (mapv (fn [_] (subs (const :i32) 10)) (range 4))))
+    1 (str "v128.const i64x2 " (str/join " " (mapv (fn [_] (subs (const :i64) 10)) (range 2))))
+    (str "v128.const i8x16 " (str/join " " (mapv (fn [_] (- (rnd 256) 128)) (range 16))))))
+
+(defn- vexpr
+  "A v128 on the stack."
+  [c]
+  (burn!)
+  (let [ls (locals-of c :v128) lo (or (low?) (>= (long (:depth c)) 5)) c (update c :depth inc) shs (vshapes c) mem (:mem (:feat c))]
+    (if lo
+      (if (and (seq ls) (pct? 60)) [(str "local.get " (pick ls))] [(vconst)])
+      (case (weighted [[2 :const] [(if (seq ls) 3 0) :local] [3 :splat] [2 :replace] [(if mem 2 0) :load] [(if mem 1 0) :load-lane]
+                       [3 :un] [5 :bin] [2 :shift] [2 :bitwise] [1 :not] [1 :bitselect] [1 :shuffle] [1 :select]])
+        :const [(vconst)]
+        :local [(str "local.get " (pick ls))]
+        :splat (let [sh (pick shs)] (j (expr c (first (v-shapes sh))) [(str sh ".splat")] (vcanon sh)))
+        :replace (let [sh (pick shs) [st n] (v-shapes sh)] (j (vexpr c) (expr c st) [(str sh ".replace_lane " (rnd n))] (vcanon sh)))
+        :load (let [[op w] (pick v-loads)] (j (addr c) [(str op (memarg w))]))
+        :load-lane (let [[b w n] (pick v-lanes)] (j (addr c) (vexpr c) [(str "v128.load" b "_lane" (memarg w) " " (rnd n))]))
+        :un (let [sh (pick shs) op (pick (v-un sh))] (j (vexpr c) [(str sh "." op)] (vcanon sh)))
+        :bin (let [sh (pick shs) op (pick (v-bin sh))] (j (vexpr c) (vexpr c) [(str sh "." op)] (if (v-cmp op) [] (vcanon sh))))
+        :shift (let [sh (pick ["i8x16" "i16x8" "i32x4" "i64x2"])] (j (vexpr c) (expr c :i32) [(str sh "." (pick ["shl" "shr_s" "shr_u"]))]))
+        :bitwise (j (vexpr c) (vexpr c) [(str "v128." (pick ["and" "or" "xor" "andnot"]))])
+        :not (j (vexpr c) ["v128.not"])
+        :bitselect (j (vexpr c) (vexpr c) (vexpr c) ["v128.bitselect"])
+        :shuffle (j (vexpr c) (vexpr c) [(str "i8x16.shuffle " (str/join " " (mapv (fn [_] (rnd 32)) (range 16))))])
+        :select (j (vexpr c) (vexpr c) (expr c :i32) ["select"])))))
+
+(defn- simd-scalar
+  "A number of type T taken from a v128."
+  [c t]
+  (case t
+    :i32 (case (weighted [[4 :extract] [1 :any] [1 :all] [1 :bitmask]])
+           :extract (let [[sh n s?] (pick [["i8x16" 16 true] ["i16x8" 8 true] ["i32x4" 4 false]])]
+                      (j (vexpr c) [(str sh ".extract_lane" (when s? (pick ["_s" "_u"])) " " (rnd n))]))
+           :any (j (vexpr c) ["v128.any_true"])
+           :all (j (vexpr c) [(str (pick ["i8x16" "i16x8" "i32x4" "i64x2"]) ".all_true")])
+           :bitmask (j (vexpr c) [(str (pick ["i8x16" "i16x8" "i32x4" "i64x2"]) ".bitmask")]))
+    :i64 (j (vexpr c) [(str "i64x2.extract_lane " (rnd 2))])
+    :f32 (j (vexpr c) [(str "f32x4.extract_lane " (rnd 4))])
+    :f64 (j (vexpr c) [(str "f64x2.extract_lane " (rnd 2))])))
+
+(defn- simd-stmt [c]
+  (let [ws (writable c :v128)]
+    (case (weighted [[(if (:mem (:feat c)) 3 0) :store] [(if (:mem (:feat c)) 1 0) :store-lane] [(if (seq ws) 3 0) :set] [1 :drop]])
+      :store (j (addr c) (vexpr c) [(str "v128.store" (memarg 16))])
+      :store-lane (let [[b w n] (pick v-lanes)] (j (addr c) (vexpr c) [(str "v128.store" b "_lane" (memarg w) " " (rnd n))]))
+      :set (j (vexpr c) [(str "local.set " (pick ws))])
+      :drop (j (vexpr c) ["drop"]))))
 
 (defn- memarg [^long w]
   (str (when (pct? 40) (str " offset=" (pick [1 2 3 4 7 8 16 100 4095])))
@@ -291,18 +383,38 @@
                    (j (exprs c (:params f)) (tab-index c f) [(str "return_call_indirect (type $t" (:type f) ")")])
                    (j (exprs c (:params f)) [(str "return_call $f" (:i f))])))))))
 
+(defn- closed
+  "C with its innermost label no branch's target: the code after a loop's counted part, where a branch back would loop for ever."
+  [c]
+  (update c :labels #(conj (pop %) (assoc (peek %) :no-br true))))
+
 (defn- counted-loop
   "A loop whose counter, a local of its own set to 1-3 before it, is tested and decremented at its top, so a branch to it from
-  anywhere inside still counts; with T, the loop's result."
-  [c t]
-  (let [k (new-local! c :i32) n (inc (rnd 3))
-        cl (-> c (push []) (update :loops inc)) ci (push cl [])]
-    (j [(str "i32.const " n) (str "local.set " k) (if t (str "loop (result " (tn t) ")") "loop")]
-       (ind (j [(str "local.get " k) "if"]
-               (ind (j [(str "local.get " k) "i32.const 1" "i32.sub" (str "local.set " k)] (stmts ci (inc (rnd 3))) ["br 1"]))
-               ["end"]
-               (if t (expr cl t) [])))
-       ["end"])))
+  anywhere inside the counted part still counts; with T, the loop's result, made after the counted part, where nothing branches
+  back to the loop. With U (the family's :params), the loop's parameter: given before it, taken into a local of its own at the
+  top, and given again by the branch that continues it."
+  ([c t] (counted-loop c t nil))
+  ([c t u]
+   (let [k (new-local! c :i32) n (inc (rnd 3)) p (when u (new-local! c u))
+         cl (-> c (push (if u [u] [])) (update :loops inc)) ci (push cl [])]
+     (j [(str "i32.const " n) (str "local.set " k)]
+        (if u (expr c u) [])
+        [(str "loop" (when u (str " (param " (tn u) ")")) (when t (str " (result " (tn t) ")")))]
+        (ind (j (if u [(str "local.set " p)] []) [(str "local.get " k) "if"]
+                (ind (j [(str "local.get " k) "i32.const 1" "i32.sub" (str "local.set " k)] (stmts ci (inc (rnd 3)))
+                        (if u (expr ci u) []) ["br 1"]))
+                ["end"]
+                (if t (expr (closed cl) t) [])))
+        ["end"]))))
+
+(defn- param-block
+  "With the family's :params: a block or an if taking a parameter U (a local of its own takes it, or it stays as the result)."
+  [c t if?]
+  (let [u (pick (:types c)) p (new-local! c u) c2 (push c [t])
+        arm (fn [] (if (and (= u t) (pct? 30)) (stmts c2 (rnd 3)) (j [(str "local.set " p)] (body c2 [t]))))]
+    (if if?
+      (j (expr c u) (expr c :i32) [(str "if (param " (tn u) ") (result " (tn t) ")")] (ind (arm)) ["else"] (ind (arm)) ["end"])
+      (j (expr c u) [(str "block (param " (tn u) ") (result " (tn t) ")")] (ind (arm)) ["end"]))))
 
 (defn- expr [c t]
   (burn!)
@@ -314,9 +426,16 @@
       (case (weighted [[4 :leaf] [5 :unop] [6 :binop] [(if (= t :i32) 3 0) :cmp] [2 :select] [2 :block] [1 :block2] [2 :if]
                        [(if (seq bl) 2 0) :brif] [(if (seq fs) 3 0) :call] [(if (and (seq fs) (> (long (:ntab (:mod c))) 0)) 1 0) :call-ind]
                        [(if (seq (writable c t)) 2 0) :tee] [(if (:mem f) 3 0) :load] [(if (< (long (:loops c)) 2) 1 0) :loop]
-                       [(if (and (:mem f) (= t :i32)) 1 0) :size] [(if (:gc f) 6 0) :gc]])
+                       [(if (and (:mem f) (= t :i32)) 1 0) :size] [(if (:gc f) 6 0) :gc]
+                       [(if (:params f) 2 0) :pblock] [(if (:params f) 1 0) :pif] [(if (and (:params f) (< (long (:loops c)) 2)) 2 0) :ploop]
+                       [(if (:simd f) 4 0) :simd] [(if (and (:grow f) (= t :i32)) 2 0) :grow]])
         :leaf (leaf c t)
         :gc (or (gc-expr c t) (leaf c t))
+        :pblock (param-block c t false)
+        :pif (param-block c t true)
+        :ploop (counted-loop c t (pick types))
+        :simd (simd-scalar c t)
+        :grow (j (grow-delta c) ["memory.grow"])
         :unop (let [[from op] (pick un)
                     op (if (and (str/includes? op "trunc_f") (pct? 60)) (str/replace op "trunc_" "trunc_sat_") op)]
                 (j (expr c from) (if (str/includes? op "reinterpret_f") (canon from) []) [op]))
@@ -348,8 +467,10 @@
       (case (weighted [[2 :drop] [(if (seq ws) 5 0) :set] [(if (seq gs) 3 0) :gset] [(if (:mem f) 4 0) :store]
                        [(if deep 0 2) :block] [(if deep 0 3) :if] [(if (or deep (>= (long (:loops c)) 2)) 0 2) :loop] [2 :brif]
                        [(if (seq fs) 3 0) :call] [(if (and (seq fs) (> (long (:ntab (:mod c))) 0)) 1 0) :call-ind]
-                       [(if (:mem f) 1 0) :grow] [(if (:gc f) 6 0) :gc] [(if (and (:exn f) (not deep)) 3 0) :try] [(if (:exn f) 1 0) :throw-if]])
+                       [(if (:mem f) (if (:grow f) 3 1) 0) :grow] [(if (:gc f) 6 0) :gc] [(if (and (:exn f) (not deep)) 3 0) :try] [(if (:exn f) 1 0) :throw-if]
+                       [(if (:simd f) 5 0) :simd]])
         :gc (gc-stmt c)
+        :simd (simd-stmt c)
         :try (try-stmt c)
         :throw-if (j (expr c :i32) ["if"] (ind (throw-of c)) ["end"])
         :drop (j (expr c (pick types)) ["drop"])
@@ -364,13 +485,14 @@
                 (j (exprs c ts) (expr c :i32) [(str "br_if " (depth-of c p))] (drops (count ts))))
         :call (let [g (pick fs)] (j (call c g false) (drops (count (:results g)))))
         :call-ind (let [g (pick fs)] (j (call c g true) (drops (count (:results g)))))
-        :grow [(str "i32.const " (rnd 2)) "memory.grow" "drop"]))))
+        :grow (if (:grow f) (j (grow-delta c) ["memory.grow" "global.set $g0"]) [(str "i32.const " (rnd 2)) "memory.grow" "drop"])))))
 
 ;; ---- a module and its commands
 
 (def families
   "The families: each a set of features (the types beside i32 and i64, the memory, the tail calls, gc's objects, exceptions)."
-  {"ctl" #{:tail} "mem" #{:mem :tail} "num" #{:float} "all" #{:float :mem :tail} "gc" #{:gc :tail} "exn" #{:exn :tail} "mix" #{:float :mem :tail :gc :exn}})
+  {"ctl" #{:tail} "mem" #{:mem :tail} "num" #{:float} "all" #{:float :mem :tail} "gc" #{:gc :tail} "exn" #{:exn :tail} "mix" #{:float :mem :tail :gc :exn}
+   "flow" #{:params :tail :mem} "grow" #{:mem :grow :tail} "simd" #{:simd :mem :float}})
 
 (defn- sig-text [{:keys [params results]}]
   (str (when (seq params) (str " (param " (str/join " " (map tn params)) ")"))
@@ -403,11 +525,13 @@
         ntab (if (> nf 1) nf 0)
         mod {:globals globals :funcs funcs :ntab ntab :structs structs :arrays arrays :tags tags}
         rts (j (mapv #(vector :s %) (range (count structs))) (mapv #(vector :a %) (range (count arrays))) [:i31 :eq :any])
-        data (when (:mem feat) [(rnd 256) (mapv (fn [_] (rnd 256)) (range (+ 8 (rnd 56))))])
+        limits (if (:grow feat) (let [lo (rnd 2)] [lo (+ lo 1 (rnd 2))]) [1 2])
+        data (when (and (:mem feat) (pos? (long (first limits)))) [(rnd 256) (mapv (fn [_] (rnd 256)) (range (+ 8 (rnd 56))))])
         bodies (vec (for [f funcs]
                       (binding [*fuel* (volatile! (+ 20 (rnd 60)))]
                         (let [loc (atom (vec (concat (:params f) (mapv (fn [_] (pick types)) (range (rnd 4)))
-                                                     (when (:gc feat) (mapv (fn [_] (pick rts)) (range (rnd 4)))))))
+                                                     (when (:gc feat) (mapv (fn [_] (pick rts)) (range (rnd 4))))
+                                                     (when (:simd feat) (vec (repeat (inc (rnd 2)) :v128))))))
                               c {:feat feat :types types :mod mod :loc loc :writable (vec (range (count @loc))) :labels [{:ts (:results f)}]
                                  :results (:results f) :self (:i f) :depth 0 :loops 0}
                               b (body c (:results f))]
@@ -417,12 +541,17 @@
                  (vec (map-indexed (fn [i s] (str "(type $s" i " (struct" (apply str (map #(str " (field " (if (:mut %) (str "(mut " (:st %) ")") (:st %)) ")") (:fields s))) "))")) structs))
                  (vec (map-indexed (fn [i a] (str "(type $a" i " (array (mut " (:st a) ")))")) arrays))
                  (vec (map-indexed (fn [i ps] (str "(tag $e" i (sig-text {:params ps}) ")")) tags))
-                 (if (:mem feat) ["(memory 1 2)" (str "(data (i32.const " (first data) ") \"" (apply str (map #(format "\\%02x" %) (second data))) "\")")] [])
+                 (if (:mem feat) [(str "(memory " (first limits) " " (second limits) ")")] [])
+                 (if data [(str "(data (i32.const " (first data) ") \"" (apply str (map #(format "\\%02x" %) (second data))) "\")")] [])
                  (vec (map-indexed (fn [i g] (str "(global $g" i (if (:mut g) (str " (mut " (tn (:t g)) ")") (str " " (tn (:t g)))) " (" (:init g) "))")) globals))
                  (if (pos? ntab) [(str "(table " ntab " funcref)") (str "(elem (i32.const 0) " (str/join " " (map #(str "$f" %) (range nf))) ")")] [])
                  (if (:float feat)
                    ["(func $canon32 (param f32) (result f32) local.get 0 f32.const nan local.get 0 local.get 0 f32.eq select)"
                     "(func $canon64 (param f64) (result f64) local.get 0 f64.const nan local.get 0 local.get 0 f64.eq select)"]
+                   [])
+                 (if (:simd feat)
+                   ["(func $canon4 (param v128) (result v128) local.get 0 v128.const f32x4 nan nan nan nan local.get 0 local.get 0 f32x4.eq v128.bitselect)"
+                    "(func $canon2 (param v128) (result v128) local.get 0 v128.const f64x2 nan nan local.get 0 local.get 0 f64x2.eq v128.bitselect)"]
                    [])
                  (if (:mem feat)
                    ["(func $sum (result i64) (local i32 i64)"
