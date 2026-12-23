@@ -27284,8 +27284,7 @@ The families' runs, plants and measures (2026-12-23, arm64, a shared host):
   - **wasm's run ended "4 texts, 1 faults".** The fault is `--require-acts` on `promote`: `promote` alone changed none of the four
     units. That is what `--require-acts` reports, not a difference: every row was equal.
   - **mlir's float-1 has no verdict.** It was stopped by hand at 13:30 to free the lock; its reference had compared 8112 bytes,
-    and its routes had
-    not run. int-301 was not started. The family stopped at 6 because it was clean.
+    and its routes had not run. int-301 was not started. The family stopped at 6 because it was clean.
   - On every family, `promote` alone changed no text. It acts after `forward` and `fold` have run.
 - **The plants the random set caught.**
   - dead: drop-store.
