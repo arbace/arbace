@@ -18,9 +18,10 @@ import Data.Int (Int64, Int8)
 import qualified Data.Text as T
 import Data.Word (Word64)
 import GHC.Conc (unsafeIOToSTM)
-import GHC.Exts (fromList)
+import GHC.Exts (Int (..), Int#, catch#, fromList, (+#), (-#))
 import GHC.Float (castFloatToWord32, castWord32ToFloat)
 import GHC.Generics (Generic)
+import GHC.IO (IO (..), unIO)
 import System.Exit
 import System.IO.Unsafe (unsafePerformIO)
 import System.Mem (performGC)
@@ -389,6 +390,32 @@ hs_map = exported (mapM :: (Int -> IO Int) -> [Int] -> IO [Int])
 hs_rethrow = exported ((\f -> f 0 `catch` (\e -> throwIO (e :: ForeignError))) :: (Int -> IO Int) -> IO Int)
 hs_down = exported ((\n -> if n == 0 then pure 0 else (+ 1) <$> scm_down (n - 1)) :: Int -> IO Int)
 hs_hold_tally = exported ((\t -> do { writeIORef kept (Just t); _ <- scm_plus t 1; throwIO (userError "after one") }) :: Borrow "tally" -> IO Int)
+-- what only the module's own code reaches (doc/core/SPEC.md §36.34, the faults no-blackhole, catch-twice and no-depth): a thunk that
+-- needs itself, by its own thread (0) or by a callback while its evaluation is out in Scheme (1); its code run a third
+-- time gives 2 (the yield is where GHC marks the thunk being entered, so that its answer is <<loop>> too)
+hs_itself = exported ((\n -> do
+  r <- newIORef 0
+  let again f = if n == 0 then f 0 else scm_apply f 0
+      x = unsafePerformIO (do { k <- readIORef r; writeIORef r (k + 1); yield; if k < 2 then again (\_ -> evaluate x) else pure k })
+  pure x) :: Int -> IO Int)
+-- a catch# of the module's own, its handler seen by Scheme, with the addition's frame under it
+hs_handled = exported ((\n -> (+ 1) <$> IO (catch# (unIO (if n < 0 then throwIO (userError "in a catch#") else pure n))
+  (\e -> unIO (7 <$ scm_show ("the handler: " ++ displayException (e :: SomeException)))))) :: Int -> IO Int)
+-- two functions that call each other in tail position, past the depth compiled code may nest: n + ... + 1; below 0 without an end,
+-- in a thread that is killed: -1
+hs_climb = exported ((\n -> if n >= 0 then evaluate (climb n) else do
+  v <- newEmptyMVar
+  t <- forkIO ((evaluate (climb n) >>= putMVar v) `catch` (\e -> putMVar v (case e of { ThreadKilled -> -1; _ -> -2 })))
+  yield
+  killThread t
+  takeMVar v) :: Int -> IO Int)
+climb :: Int -> Int
+climb (I# n) = I# (left n 0#)
+left, right :: Int# -> Int# -> Int#
+{-# NOINLINE left #-} -- else GHC writes left into right, one loop
+{-# NOINLINE right #-}
+left k a = case k of { 0# -> a; _ -> right (k -# 1#) (a +# k) }
+right k a = case k of { 0# -> a; _ -> left (k -# 1#) (a +# k) }
 
 -- of the types of doc/core/SPEC.md §36.28
 hs_mix = exported mix
@@ -617,6 +644,8 @@ rows = do
   row (pure p)
   row (scm_said (\_ -> throwIO (userError msg)) 1)
   row (pure msg)
+  -- what no other row enters of mix and caught: a string there, an exception of Haskell's that is no ErrorCall
+  row ((,) <$> (mO <$> mix v1 { mO = Just "x" }) <*> caught (evaluate (show (1 `div` (0 :: Int)))))
   -- threads: one of its own calls out; one runs while a callback does; an exception waits for the return of the call it finds
   row (do { v <- newEmptyMVar; _ <- forkIO (ml_succ 9 >>= putMVar v); takeMVar v })
   row (do
