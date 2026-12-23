@@ -25,6 +25,7 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"   # budget_run: the runs' timeouts (leftovers-1222 row 33)
 cd "$root" || exit 1
 lw=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/llvm-native} th=${CORE_KERNEL_THREADS:-1} jobs=${CORE_KERNEL_JOBS:-2} rc=0
 corpora= only= census= isas= rust= controls=1 runtime=
@@ -149,8 +150,9 @@ run1() {
   a=$(awk -F'\t' -v i="$id" '$1 == i { print $2; exit }' "$lw/args.tsv")
   if [ "$(awk -F'\t' -v i="$id" '$1 == i { print $3; exit }' "$lw/args.tsv")" = env ]; then pre=(env -i $LLVM_ENV); env=(--env); fi
   # shellcheck disable=SC2086 # the arguments are plain words (arbace.llvm.check run-args)
-  (cd "$rd" && /usr/bin/time -f '%e' -o "$rd/time" timeout "$b" "${pre[@]}" "$flat_exe" "${env[@]}" "$@" "$lw/nodes/$id.core" $a < in > out 2> err); st=$?
-  [ $st = 124 ] && st=timeout
+  # budget_run (bin/lib/budget-run.bash): timeout's own line in a file of its own, so neither a program's own 124 nor its last
+  # line without a newline is read for a timeout (leftovers-1222 row 33 and its review)
+  budget_run st --cd "$rd" --time '%e' "$rd/time" "$b" "$rd/err" "${pre[@]}" "$flat_exe" "${env[@]}" "$@" "$lw/nodes/$id.core" $a < "$rd/in" > "$rd/out"
   mkdir -p "$od/out"; head -c 65536 "$rd/out" > "$od/out/$id.out"; head -c 65536 "$rd/err" > "$od/out/$id.err"
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
     "$(sha256sum < "$rd/err" | cut -d' ' -f1)" "$(wc -c < "$rd/err")" "$(head -1 "$rd/err" | cut -c1-200 | tr '\t' ' ')" "$(tail -1 "$rd/time")"
@@ -163,7 +165,7 @@ side1() { # SIDE ID
 awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$lw/ok.txt" "$lw/llvmi.tsv" > "$lw/taken.tsv"
 arbace_tool -m arbace.llvm.check run-args "$lw/taken.tsv" > "$lw/args.tsv" || exit 1
 export LLVM_ENV="PATH=/usr/bin:/bin HOME=/ LANG=C GOMAXPROCS=${GOMAXPROCS:-4} GOMEMLIMIT=1500MiB" lw flat_exe TMPDIR
-export -f run1 side1
+export -f run1 side1 budget_run
 for side in eval native; do
   mkdir -p "$lw/$side/out" "$lw/$side/c"
   xargs -d '\n' -P "$jobs" -I{} bash -c 'side1 "$1" "$2"' _ $side {} < "$lw/ok.txt" > "$lw/$side/all.tsv"

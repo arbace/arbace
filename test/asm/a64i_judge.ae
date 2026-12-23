@@ -109,14 +109,25 @@
                                     [st] (judge-trace n "step" (str work "/" n ".step"))]
                                 [(into [(str "cpu/" n)] (judge-cpu (run-of work n "aot.") (run-of work n ""))) sy st ld])))))))))
 
+(defn- ended
+  "Control KIND's result R (a class, :pass, or nil: nothing to judge) as its verdict: `differs` when it is one of the KIND's own
+  (FOUND) or of the control's stated OUTCOME (a control line's fifth field, classes joined by `|`: an injected fault that ends the run
+  another way than by a wrong answer), `same`, `left`; else how the run ended, which found nothing: a time limit, a file that is not
+  there, a fault of the emulator's own (leftovers-1222, row 38)."
+  [found r outcome]
+  (cond (nil? r) "left" (= r :pass) "same"
+        (or (found r) (some #(= (name r) %) (str/split (or outcome "") #"\|"))) "differs"
+        :else (str "found nothing: the run ended :" (name r))))
+
 (defn control
   "A negative control: `verdict` (SUBJECT's eval run judged by REFERENCE's verdict), `aot` (its AOT run so), `cpu` (SUBJECT's
   AOT run against REFERENCE's CPU run), `forms` (SUBJECT's forms against REFERENCE's executable: WORK/SUBJECT.forms-REF),
   `inject` (SUBJECT's AOT run under A64I_INJECT=REFERENCE against its own verdict), `sys` and `step` (its lockstep under
   A64I_INJECT=REFERENCE, which must find a difference; the step mode's at an instruction of the injected family), `bisect` (the
   bisection's instruction of the family), `thread` (SUBJECT's sys lockstep judged by REFERENCE's `# lockstep:` statement, queue
-  302): `differs` as it must, else `same`; `left` when the subject or the reference is missing."
-  [work kind subj ref]
+  302): `differs` as it must, else `same`; `left` when the subject or the reference is missing; how the run ended when it ended
+  before it could show a difference (`ended`, by the control's stated OUTCOME)."
+  [work kind subj ref & [outcome]]
   (let [want (wants work)
         tag (str/replace ref ":" "-")
         fam (first (str/split ref #":"))
@@ -124,19 +135,26 @@
             "verdict" (when (want ref) (first (judge-verdict (run-of work subj "eval.") (want ref))))
             "aot" (when (want ref) (first (judge-verdict (run-of work subj "aot.") (want ref))))
             "cpu" (let [cpu (run-of work ref "")] (when cpu (first (judge-cpu (run-of work subj "aot.") cpu))))
-            "forms" (let [p (str work "/" subj ".forms-" ref)] (when (.exists (java.io.File. p)) (first (judge-forms p))))
+            "forms" (let [p (str work "/" subj ".forms-" ref)] (when (.exists (java.io.File. p))
+                                                                       (let [[c d] (judge-forms p)] (if (re-find #"forms-check: \d+ of \d+ equal" (str d)) c (if (= c :pass) c :missing)))))
             "inject" (when (want subj) (first (judge-verdict (run-of work subj (str "inject-" tag ".")) (want subj))))
             "thread" (let [p (str work "/" subj ".sys")] ; queue 302: SUBJECT's lockstep judged by REFERENCE's statement
                        (when (and (.exists (java.io.File. p)) (.exists (java.io.File. (str work "/" ref ".lockstep"))))
-                         (second (first (judge-trace subj "sys" p (str work "/" ref ".lockstep"))))))
-            "sys" (let [p (str work "/" subj ".sys-" tag)] (when (.exists (java.io.File. p)) (second (first (judge-trace subj "sys" p)))))
+                         ;; the statement decides between the two equals: a lockstep that says neither compared nothing
+                         (if (str/includes? (first (str/split-lines (slurp p))) "sys: EQUAL")
+                           (second (first (judge-trace subj "sys" p (str work "/" ref ".lockstep"))))
+                           :missing)))
+            "sys" (let [p (str work "/" subj ".sys-" tag)]
+                    (when (.exists (java.io.File. p))
+                      (let [r (second (first (judge-trace subj "sys" p)))]
+                        (if (or (= r :pass) (str/includes? (first (str/split-lines (slurp p))) "sys: DIFF")) r :missing))))
             ("step" "bisect") (let [p (str work "/" subj "." kind "-" tag)]
                                 (when (.exists (java.io.File. p))
                                   (let [l (first (str/split-lines (slurp p)))]
                                     (cond (not (str/includes? l "DIFF")) :pass
                                           (str/includes? l (str "(family " fam ")")) :differs
                                           :else :pass)))))]
-    (cond (nil? r) "left" (= r :pass) "same" :else "differs")))
+    (ended (case kind ("verdict" "aot" "inject") #{:verdict} "cpu" #{:cpu} "forms" #{:forms} ("sys" "thread") #{:sys} #{:differs}) r outcome)))
 
 (defn- names-of
   "The program names of the list (NAME<tab>PATH lines)."
@@ -154,14 +172,14 @@
    (let [bad (atom 0) skipped (atom 0) judged (atom 0)
          names (when (seq partial) (names-of lst))]
      (doseq [l (str/split-lines (slurp file)) :let [l (str/trim l)] :when (and (seq l) (not (str/starts-with? l "#")))]
-       (let [[id kind subj ref] (str/split l #"\s+")]
+       (let [[id kind subj ref outcome] (str/split l #"\s+")]
          (cond
            (and names (not (and (names subj) (or (not (#{"verdict" "aot" "cpu" "forms"} kind)) (names ref)))))
            (swap! skipped inc)
            (and (not native) (#{"cpu" "sys" "step" "bisect" "thread"} kind))
            (println (str "control " id ": " kind " needs this arm64 CPU: not run here"))
            :else
-           (let [r (control work kind subj ref)]
+           (let [r (control work kind subj ref outcome)]
              (swap! judged inc)
              (println (str "control " id ": " (if (= r "differs") "fails as it must" r)))
              (when-not (= r "differs") (swap! bad inc))))))

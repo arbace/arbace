@@ -4096,9 +4096,22 @@ across it, whatever the order.
 - `__atomic_test_and_set` and `__atomic_clear` now take the byte at any address, as gcc's do: stdatomic.h's `atomic_flag` was refused.
 - ci, the evaluator and the Go back ends run each as the plain access it was: `ci.AtomicLoad` and its neighbours, plain because no
   other thread runs between two calls. The node text of a program with no atomic access is unchanged.
-- **Not marked yet**: C that the C++ and Rust crops lower to. They read it with `__atomic_` as macros of plain operations
-  (`ci-atomics` in arbace.cpp.run and arbace.rust.run), so an executable built from such a node program runs them plain and nothing
-  refuses it. The same programs by their LLVM IR (§26) are marked.
+- **C that the C++ and Rust crops lower to**: marked since ci-atomics-1222 (the user, 2026-12-22). Until then they read it with
+  `__atomic_` as macros of plain operations (`ci-atomics` in arbace.cpp.run and arbace.rust.run), so an executable built from such a
+  node program ran them plain and nothing refused it; now the builtins reach `atomic-call` as C's own (test/cpp/selftest/ci-atomics.sh,
+  which records each node's order: an order 0 to 5 and the weak flag, read with C's own options and the two crops').
+  The same programs by their LLVM IR (§26) were marked already.
+- **The builtins' sizes**: `atomic-call` takes an integer or pointer of 1, 2, 4 or 8 bytes, and the generic forms on an object of
+  those sizes. A 16-byte one is refused by name: a generic form "(16 bytes: libatomic's)", an `_n` form "on an object of type
+  unsigned __int128" (the lowering's IR `i128`; gcc calls libatomic for both). `__atomic_is_lock_free` with a size the checker
+  cannot fold is a call of a native, ci's and an executable's alike (exe.ae's and exe_arm64.ae's templates since the review of
+  ci-atomics-1222): libatomic's answer for a machine without a 16-byte instruction, 1 when the size is at most 8 and the bytes lie
+  within one aligned 8-byte word, else 0; gcc 15.2's libatomic says 0 for 16 bytes and for a misaligned 8 too.
+- **Known, not cured: a generic form on an under-aligned object.** `__atomic_load`, `__atomic_store`, `__atomic_exchange` and
+  `__atomic_compare_exchange` on a 2-, 4- or 8-byte object at less than its size's alignment (a packed structure's member) become
+  `ald`, `ast`, `armw` or `acas` at its address with no alignment check, where gcc calls libatomic for an object it cannot prove
+  aligned; arm64's `ldar` and the exclusive pair need the natural alignment. Only C reaches it: the lowering writes the generic
+  forms for an `x86_fp80` alone, which is refused (the review of ci-atomics-1222).
 
 ### 31.2 The machines
 

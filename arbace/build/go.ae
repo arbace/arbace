@@ -298,6 +298,21 @@
     (spit tmp (printed index))
     (when-not (.renameTo tmp f) (.delete tmp))))
 
+(defn- own-packages
+  "Of the packages PKGS under DIR, one a path: where several package files give one path and one of them stands at go/PATH.ae, that one is
+  the package, and the others, files that a script prints into a copy of it (go/arbace/hscompiled.ae: bin/lib/core/managed-haskell), are
+  left out, each named on stderr; test/gate/go-packages-test.bash holds the list of them."
+  [^File dir pkgs]
+  (let [own (into {} (for [[path ps] (group-by :path pkgs) :when (> (count ps) 1)
+                           :let [f (str "go/" path ".ae")] p ps :when (= f (rel-path dir (:file p)))]
+                       [path f]))]
+    (vec (remove (fn [{:keys [path file]}]
+                   (when-let [f (own path)]
+                     (when-not (= f (rel-path dir file))
+                       (binding [*out* *err*] (println (str "build-go: " (rel-path dir file) " left out: the package " path " is " f)))
+                       true)))
+                 pkgs))))
+
 (defn- root-packages
   "The package files under DIR/go, collected (with print-cache, from the collect index when
   their files are unchanged). In chunks (chunked?) without their files' declarations, read
@@ -335,10 +350,11 @@
                         (let [pkg (collect-package dir f read-fn)]
                           (if chunks
                             (assoc (dissoc pkg :files) :collect (collect f (:read pkg)))
-                            pkg)))))]
+                            pkg)))))
+          own (own-packages dir pkgs)]
       (when (empty? pkgs)
         (fail (str "no package files (ns and go/package) under " (.getPath root))))
-      (doseq [[path ps] (group-by :path pkgs) :when (> (count ps) 1)]
+      (doseq [[path ps] (group-by :path own) :when (> (count ps) 1)]
         (fail (str "two package files for " path ": "
                    (str/join ", " (map #(rel-path dir (:file %)) ps)))))
       (when index-file
@@ -352,7 +368,7 @@
                                           :pkg (select-keys pkg [:package :name :path])}]))}]
           (when-not (= index' index)
             (write-index! index-file index'))))
-      pkgs)))
+      own)))
 
 (defn- collected-package
   "A package from the collect index, or collected without its declarations (in chunks),
@@ -682,6 +698,9 @@
         n (.getName f)]
     (File. (.getParentFile f) (subs n 0 (- (count n) 3)))))
 
+(defn- source-root "The source root of a package whose package file is at ROOT/go/PATH.ae." ^File [pkg]
+  (nth (iterate #(.getParentFile ^File %) (.getAbsoluteFile ^File (:file pkg))) (inc (count (str/split (str (:path pkg)) #"/")))))
+
 (defn- with-line-files
   "The package's files with :src for --line-file: the forms file's path relative to the
   package's forms directory (go/<path>/), which gc resolves in the package's directory, so
@@ -802,8 +821,10 @@
                     (spit (File. pdir ^String n) text)))
                 (doseq [f (:other-files (:package pkg))]
                   (copy-file (File. src (str f)) (File. pdir (str f))))
-                (doseq [[f h] (:embed-files (:package pkg))]
-                  (let [from (File. src (str f))]
+                (doseq [[f h at] (:embed-files (:package pkg))]
+                  ;; AT, where the checkout keeps the file when not beside the forms: its path from the source root
+                  (let [from (File. src (str f))
+                        from (if (and at (not (.isFile from))) (File. (source-root pkg) (str at)) from)]
                     (when-not (.isFile from)
                       (fail (str (:path pkg) ": no embedded file " (rel-path dir from))))
                     (when (and h (not= (sha256 from) (str h)))

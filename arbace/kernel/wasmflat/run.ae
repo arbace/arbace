@@ -76,7 +76,9 @@
 
 (defn walk
   "A plan's lines in order, its modules lowered: {:rows [ROW ...] :frags [FRAGMENT ...] :mods [[ID LOWERED] ...]}, ROW {:id K :kind
-  KIND :thunk SYM :args [LONG ...] :types [VT ...] :expect [TOKEN ...] :msg M}, or with :refused CLASS :why WHY."
+  KIND :thunk SYM :args [LONG ...] :types [VT ...] :expect [TOKEN ...] :msg M :needs [K ...]}, or with :refused CLASS :why WHY.
+  :needs, the rows of the instantiations the row stands on (its module's; a module's, those it imports from): when one of them
+  failed, the program does not run the row, as wai has no instance to run it on."
   [{:keys [^String plan mods] nm :name}]
   (let [lines (tsv plan) short (subs nm (inc (.indexOf ^String nm "/")))
         called (reduce (fn [s [_ kind & fs]]
@@ -84,9 +86,13 @@
         ;; the program's own knowledge (CR11-W40): with no tag in any of its modules nothing throws
         file (fn [kind fs] (case kind ("module" "definition") (second fs) ("assert_trap_module" "assert_uninstantiable") (first fs) nil))
         opts {:throws (boolean (some (fn [[_ kind & fs]] (when-let [f (file kind fs)] (some #(and (seq? %) (= 'wasm/tag (first %))) (items-of (str mods "/" f))))) lines))}
-        st (atom {:insts {} :reg {"spectest" wf/spectest} :last nil :frags [] :mods []})
-        imports (fn [m n] (get (get (:reg @st) m) n))
-        lower! (fn [k f] (let [r (lower (str mods "/" f) (str nm "#" k) (str "w" k "$") imports called opts)]
+        st (atom {:insts {} :reg {"spectest" {:exports wf/spectest}} :last nil :frags [] :mods [] :from #{}})
+        imports (fn [m n] (let [{:keys [exports row]} (get (:reg @st) m)] (when row (swap! st update :from conj row)) (get exports n)))
+        needs (fn [row & ks] (if (= wf/*mutant* :run-failed) row (assoc row :needs (vec (sort (remove nil? ks))))))
+        ;; :row, the instantiation's own; :from, those it imports from
+        lower! (fn [k f] (let [_ (swap! st assoc :from #{})
+                               r (lower (str mods "/" f) (str nm "#" k) (str "w" k "$") imports called opts)
+                               r (assoc r :row (str short "#" k) :from (:from @st))]
                            (swap! st update :mods conj [(str short "#" k) r])
                            (when (:fragment r) (swap! st update :frags conj (:fragment r)))
                            r))
@@ -100,21 +106,21 @@
                  (let [m (inst i) n (unhex nh) as (vec (mapcat arg (remove str/blank? (str/split args #" "))))]
                    (or (no-mod m)
                        (if-let [[s [ps rs]] (get (:thunks m) n)]
-                         (if (some nil? as) {:refused :argument :why args} (cond-> {:thunk s :args as :types rs}
+                         (if (some nil? as) {:refused :argument :why args} (cond-> (needs {:thunk s :args as :types rs} (:row m))
                                                                                           (and expect (re-find #"canonical|arithmetic" expect) (contains? @(:signs m) n)) (assoc :sign true)))
                          {:refused :no-export :why n}))))
         rows (vec (keep (fn [[k kind & fs]]
                           (let [row {:id (str short "#" k) :kind kind}]
                             (case kind
-                              ("module" "definition" "instance") (let [fs (if (= kind "instance") [(first fs) (get-in @st [:defs (second fs)])] fs) r (lower! k (second fs)) row (merge row (or (no-mod r) {:thunk (:init r) :args [] :types [] :expect []}))]
+                              ("module" "definition" "instance") (let [fs (if (= kind "instance") [(first fs) (get-in @st [:defs (second fs)])] fs) r (lower! k (second fs)) row (merge row (or (no-mod r) (apply needs {:thunk (:init r) :args [] :types [] :expect []} (:from r))))]
                                                         (if (= kind "definition") (do (swap! st update :defs assoc (first fs) (second fs) "-" (second fs))
                                                                                           (assoc (dissoc row :thunk) :refused (or (:refused row) :definition) :why (or (:why row) "a module definition: nothing runs")))
                                                             (do (swap! st #(cond-> (assoc % :last r) (not= "-" (first fs)) (assoc-in [:insts (first fs)] r))) row)))
-                              "register" (do (swap! st assoc-in [:reg (unhex (first fs))] (let [m (inst (second fs))] (:exports m))) nil)
+                              "register" (do (swap! st assoc-in [:reg (unhex (first fs))] (select-keys (inst (second fs)) [:exports :row])) nil)
                               "action" (merge row (action fs))
                               "assert_return" (merge row (action fs) {:expect (vec (remove str/blank? (str/split (nth fs 4) #" ")))})
                               ("assert_trap" "assert_exhaustion") (merge row (action fs) {:msg (unhex (nth fs 4))})
-                              ("assert_trap_module" "assert_uninstantiable") (let [r (lower! k (first fs))] (merge row (or (no-mod r) {:thunk (:init r) :args [] :types []}) {:msg (unhex (second fs))}))
+                              ("assert_trap_module" "assert_uninstantiable") (let [r (lower! k (first fs))] (merge row (or (no-mod r) (apply needs {:thunk (:init r) :args [] :types []} (:from r))) {:msg (unhex (second fs))}))
                               ;; an import of another type is refused here too (the module joins no program); limits, mutability and absence are the link's own check
                               "assert_unlinkable" (if (:mismatch (lower (str mods "/" (first fs)) (str nm "#" k) (str "w" k "$") imports called opts)) (assoc row :judged :pass) (assoc row :refused :link :why "the link's own check, no program"))
                               "assert_exception" (merge row (action fs) {:exn true})
@@ -129,16 +135,17 @@
 (defn- le-hex ^String [^long v] (let [b (StringBuilder.)] (dotimes [i 8] (.append b (format "%02x" (bit-and 0xff (unsigned-bit-shift-right v (* 8 i)))))) (str b)))
 
 (defn commands-fragment
-  "The harness's tables: wf$words the commands' words (one read-only static the object's bytes are copied from: no store a word)
-  and wf$thunks the thunks' addresses."
+  "The harness's tables: wf$words the commands' words (one read-only static the object's bytes are copied from: no store a word),
+  wf$thunks the thunks' addresses and wf$failed a word a command, set when it fails."
   [rows]
-  (let [syms (vec (distinct (map :thunk rows))) ix (zipmap syms (range))
-        ws (vec (concat (mapcat (fn [{:keys [thunk args types]}] (concat [(ix thunk) (count args) (count types)] args)) rows) [-1 0 0]))
+  (let [syms (vec (distinct (map :thunk rows))) ix (zipmap syms (range)) at (zipmap (map :id rows) (range))
+        ws (vec (concat (mapcat (fn [{:keys [thunk args types needs]}] (let [ns (keep at needs)] (concat [(ix thunk) (count args) (count types) (count ns)] ns args))) rows) [-1 0 0 0]))
         sz (* 8 (count ws)) tsz (* 8 (max 1 (count syms)))]
     (binding [emit/*fr* (@#'emit/new-frag)]
       (let [obj (fn [k size f] (array-map :size size :align 8 :ro false :k k :init true :def true
                                           :item (item #(let [g (list 'g (obj-ph k nil nil))] (list 'init 0 0 (list 'x (list 'ei (list 'seq (f g) '(i 0)))))))))
-            objs [(obj "wf$words" sz (fn [g] [(list 'ei (list 'copy g (list 'g (@#'wf/str-ph (apply str (map le-hex ws)))) sz))]))
+            objs [(array-map :size (* 8 (max 1 (count rows))) :align 8 :ro false :k "wf$failed" :init false :def true)
+                  (obj "wf$words" sz (fn [g] [(list 'ei (list 'copy g (list 'g (@#'wf/str-ph (apply str (map le-hex ws)))) sz))]))
                   (obj "wf$thunks" tsz (fn [g] (vec (map-indexed (fn [i s] (list 'ei (list 'st "p" (list 'adds g (list 'i (* 8 (long i))) 1) (list 'fa (fn-ph s s))))) syms))))]]
         {:fns (vec (:fns emit/*fr*)) :sts (vec (:sts emit/*fr*)) :objs objs :fcands []}))))
 
@@ -220,7 +227,8 @@
       :else (= (mapv #(Long/reverseBytes (Long/parseUnsignedLong % 16)) (halves v)) (mapv #(Long/parseUnsignedLong % 16) hexes)))))
 
 (defn judge-rows
-  "The script's rows judged by the program's lines: [[ID RESULT WHY] ...], a trap's message a msg/ row of its own, as wai's."
+  "The script's rows judged by the program's lines: [[ID RESULT WHY] ...], a trap's message a msg/ row of its own, as wai's. A row
+  the program did not run (skip: a module it stands on did not instantiate) fails, whatever it expects, as wai's."
   [rows lines]
   (loop [rs (seq rows) ls (seq lines) out []]
     (if-not rs
@@ -233,6 +241,7 @@
                 got (when (= st "trap") (str/join " " (rest vs)))
                 r (cond
                     (nil? l) [[t :fail "no line: the program ended before it"]]
+                    (= st "skip") [[t :fail (str "not run: the module of " (:id (nth (filterv :thunk rows) (Long/parseLong (first vs)))) " did not instantiate")]]
                     exn (if (= st "exn") [[t :pass ""]] [[t :fail (str "no exception: " l)]])
                     (= st "exn") [[t :fail "uncaught exception"]]
                     msg (if got

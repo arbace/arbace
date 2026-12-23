@@ -7,6 +7,9 @@
 # And goi's table (goi-table-1222): each arbace package that go/arbace/gotable.edn lists, and each it imports, is one that
 # arbace.go.table/program-path? reads from go/, a listed one with forms in every configuration; else only a whole build's
 # table step says "no forms of arbace/cix86", 22 minutes in.
+# And what the writer of a module (arbace.build.go) reads of go/ (leftovers-last-1222: bin/jrt test had printed no module since af3062046):
+# a package has one package file, at go/PATH.ae, but for the files `beside` names; each embedded file of a package's :embed-files is where the
+# writer takes it, with the digest the forms give.
 # Usage: bash test/gate/go-packages-test.bash [ROOT]
 set -uo pipefail -f
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -154,4 +157,42 @@ out=$(goi_table "$d/table.ae" "$d/gotable.edn" )
 arbace/nosuch is listed and has no file that every configuration has
 program-path? does not name arbace/nosuch
 program-path? does not name arbace/cix86" ] && echo "ok:   controls: goi's table: an unnamed package, one without forms and one out for no reason are named" || bad "goi's table's controls: $out"
+
+# a package file of another package than its place's, with the reason it is one (the writer leaves it out of a module)
+beside='
+go/arbace/hscompiled.ae one file more of arbace/hs, printed by bin/lib/core/managed-haskell into its own copy of hsi'"'"'s packages
+'
+# module_reads ROOT BESIDE: the faults of ROOT/go's package files, a line each, and last their counts
+module_reads() {
+  local f p at h src np=0 ne=0 left
+  while IFS=$'\t' read -r f p; do
+    np=$((np + 1))
+    if [ "$f" = "go/$p.ae" ]; then :
+    elif [ ! -f "$1/go/$p.ae" ]; then echo "$f is the package file of $p, whose place is go/$p.ae"
+    elif ! grep -q "^$f ." <<< "$2"; then echo "$f is a second package file of $p, beside go/$p.ae"; fi
+  done < <(cd "$1" && find go/arbace.ae go/arbace -name '*.ae' -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 awk '/^\(go\/package/ { on = 1 }
+    on && match($0, /:path "[^"]*"/) { print FILENAME "\t" substr($0, RSTART + 7, RLENGTH - 8); on = 0; nextfile }')
+  while read -r f _; do [ -z "$f" ] || [ -f "$1/$f" ] || echo "$f, named as a file beside a package, is no file"; done <<< "$2"
+  while IFS= read -r f; do
+    while read -r at h src; do
+      ne=$((ne + 1)); p=${f%.ae}/$at; [ -f "$1/$p" ] || [ -z "$src" ] || p=$src
+      if [ ! -f "$1/$p" ]; then echo "$f embeds $at: no file $p"
+      elif [ "$h" != "$(sha256sum < "$1/$p" | cut -d' ' -f1)" ]; then echo "$f embeds $at: $p has not the digest the forms give"; fi
+    done < <(grep -oE ':(test-)?embed-files \[(\["[^]]*\] *)*\]' "$1/$f" | grep -oE '\["[^]]*\]' | tr -d '[]"')
+  done < <(cd "$1" && grep -srlE --include='*.ae' '^ *:(test-)?embed-files \[' go/arbace.ae go/arbace | LC_ALL=C sort)
+  echo "$np package files, $ne embedded files"
+}
+out=$(module_reads "$root" "$beside")
+if [[ $out =~ ^[1-9][0-9]*\ package\ files,\ [1-9][0-9]*\ embedded\ files$ ]]; then echo "ok:   the writer's reads: $out, each in its place"
+else while IFS= read -r l; do [[ $l =~ ^[0-9]+\ package\ files,\ [0-9]+\ embedded ]] || bad "the writer's reads: $l"; done <<< "$out"; [[ $out == *$'\n'* ]] || bad "the writer's reads: $out"; fi
+# the control: a tree of its own, each fault once
+c=$d/tree; mkdir -p "$c/go/arbace/p" "$c/js"; echo x > "$c/js/x.ts"; echo y > "$c/go/arbace/p/y.txt"; hx=$(sha256sum < "$c/js/x.ts" | cut -d' ' -f1)
+printf '(go/package p\n  :path "arbace/p"\n  :embed-files [["lib/x.ts" "%s" "js/x.ts"] ["lost.ts" "%s"] ["y.txt" "%s"]])\n' "$hx" "$hx" "$hx" > "$c/go/arbace/p.ae"
+printf '(go/package p\n  :path "arbace/p")\n' | tee "$c/go/arbace/p2.ae" > "$c/go/arbace/p3.ae"; printf '(go/package q\n  :path "arbace/q")\n' > "$c/go/arbace/r.ae"
+out=$(module_reads "$c" "go/arbace/p3.ae stated")
+[ "$out" = "go/arbace/p2.ae is a second package file of arbace/p, beside go/arbace/p.ae
+go/arbace/r.ae is the package file of arbace/q, whose place is go/arbace/q.ae
+go/arbace/p.ae embeds lost.ts: no file go/arbace/p/lost.ts
+go/arbace/p.ae embeds y.txt: go/arbace/p/y.txt has not the digest the forms give
+4 package files, 3 embedded files" ] && echo "ok:   control: a second package file, one out of its place, an embedded file that is none and another's digest are named" || bad "the writer's reads' control: $out"
 if [ $fails = 0 ]; then echo "go-packages-test: $n lists closed under imports"; else echo "FAIL: go-packages-test, $fails failures"; exit 1; fi

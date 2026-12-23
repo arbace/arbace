@@ -5,6 +5,9 @@
 ;;   (none N "why")        Chez has no counterpart: the line depends on a refusal of the boundary's
 ;;   (skip NAME "why")     the form calling the import NAME is not evaluated on Chez
 ;;   (status compared "why"), (err none "why"), (refused none "why")
+;;   (printed FORM K "TEXT" "why") Chez's line K of FORM, which no line of the expectation is compared with: its text (the judge,
+;;                         given Chez's standard error, holds every line of Chez's run to a compared or printed entry)
+;;   (stderr "LINE" ...)   Chez's standard error, line by line
 (skip c_try "c_bail's longjmp to c_try's setjmp would pass the Scheme callback's frames between them: undefined on Chez (doc/core/SPEC.md, CR8-M7 (b)), not run")
 
 (compared 1 17 1)
@@ -34,3 +37,17 @@
 (err none "Chez refuses this re-entry itself, when the re-entered callable returns into C (\"attempt to return to stale foreign context\"), in its own words")
 (status compared "Chez's own refusal of the re-entry ends the program before \"not reached\", with the same status 255")
 (refused none "the boundary's kinds of refused exits: of the five, Chez has a counterpart of the last alone (reentry, err and status above)")
+
+;; Chez's lines no expectation line is compared with (mixed-ref-cure-1222): the run's whole output accounted for
+(printed 23 1 "113" "line 7's form: the borrow kept past its call read and written on Chez (none 7)")
+(printed 25 1 "caught: a raise without a message" "line 9's form: Chez performs the escape, the handler sees 'boom (none 9)")
+(printed 26 1 "escaped" "line 10's form: Chez performs the continuation's escape (none 10)")
+(printed 28 3 "inner out" "line 15's counterpart, printed by the escape passing the extent (none 15)")
+(printed 28 4 "outer out" "line 17's counterpart, printed as the escape leaves the outer extent (none 17)")
+(printed 28 5 "escaped" "the outer extent's value on Chez: the escape reached out's continuation (none 18)")
+(printed 31 1 "#<void>" "line 19's form: C's c_acc_free runs, show of its unspecified value (none 19)")
+(printed 31 2 "#<void>" "line 20's form: the drop's second show, C's c_acc_free again (none 20)")
+(printed 31 3 "-7" "line 21's form: C reads the acc c_acc_free wrote (none 21)")
+(printed 34 1 "0" "line 22's form: use after the drop, C reads the freed struct (none 22)")
+(printed 35 1 "#<void>" "line 23's form: a second drop, C's free a no-op (none 23)")
+(stderr "Exception: attempt to return to stale foreign context")
