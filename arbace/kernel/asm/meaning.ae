@@ -1,0 +1,576 @@
+(ns arbace.kernel.asm.meaning
+  "What a machine instruction does, as data (CRS23 A5; doc/core/SPEC.md §44): a table test/core/mach/ISA.edn of rows, each some records of
+  the crop's table, a pattern of their operands and the statements they stand for, over the machine's cells (registers and flags). Here
+  the form alone: a table read, checked, and one instruction's statements with its operands in place. The lowering of those to the flat
+  dialect is arbace.kernel.asm.flat's; nothing here knows an instruction set."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.asm.float :as fl]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn refuse [cls & msg] (throw (ex-info (apply str (name cls) ": " msg) {:asm/class cls})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the words. An argument's kind: T a type, F a float type, O a memory order, A an atomic's operation, E an expression, S statements (the rest)
+
+(def types '{i8 [8 true] u8 [8 false] i16 [16 true] u16 [16 false] i32 [32 true] u32 [32 false] i64 [64 true] u64 [64 false]
+             i128 [128 true] u128 [128 false]})
+(def orders '#{relaxed acquire release acq_rel seq_cst})
+(def atomics '#{add sub and or xor nand xchg max min})
+(def float-types "A6: a float's value is its bits, a binary32's in the low 32 of the number (arbace.kernel.asm.float)." '#{f32 f64})
+
+(def expressions
+  '{add [T E E] sub [T E E] mul [T E E] div [T E E] rem [T E E] and [T E E] or [T E E] xor [T E E] shl [T E E] shr [T E E]
+    neg [T E] not [T E] eq [T E E] ne [T E E] lt [T E E] le [T E E] gt [T E E] ge [T E E]
+    clz [T E] ctz [T E] popcnt [T E]
+    cv [T E] wide [T E] join [E E] hi [E] lo [E] if [E E E]
+    ld [T E] atomic-load [T O E] rmw [A T O E E] cas [T O E E E] reserve-load [T O E] reserve-store [T O E E]
+    ;; A6: IEEE 754's operations in the default rounding mode; which NaN comes out is not theirs to say (§44.4), the row's
+    fadd [F E E] fsub [F E E] fmul [F E E] fdiv [F E E] fsqrt [F E] fma [F E E E] feq [F E E] flt [F E E] fle [F E E]
+    ftoi [T F E] itof [F T E] fcv [F F E] rint [F E]})
+(def float-words "The words of arbace.kernel.asm.float, whose exceptions (exc E) gives." '#{fadd fsub fmul fdiv fsqrt fma feq flt fle ftoi itof fcv rint})
+(def statements
+  '{reserve-clear [] st [T E E] atomic-store [T O E E] do [E] fence [O] trap [E M] br [E E] goto [E] call [E] ret [E] refuse [M]})
+(def ^:private effects "The expressions with an effect, or that may fault." '#{ld atomic-load rmw cas reserve-load reserve-store})
+(def ^:private transfers '#{br goto call ret refuse})
+
+(defn- effect? [e] (and (seq? e) (or (effects (first e)) (some effect? (rest e)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; numbers: a word whose operands are all numbers is one
+
+(defn norm "The integer V as type T holds it, a 64-bit number (u64's upper half negative, as a register's bits are)." [t v]
+  (let [[w s] (types t) m (.shiftLeft BigInteger/ONE (int w)) v (.mod (biginteger v) m)]
+    (.longValue ^BigInteger (if (and s (.testBit v (dec (int w)))) (.subtract v m) v))))
+(defn- exact "V as the number T means by it." ^BigInteger [t v]
+  (let [[w s] (types t) n (biginteger (norm t v))]
+    (if (and (not s) (= w 64) (neg? (.signum n))) (.add n (.shiftLeft BigInteger/ONE 64)) n)))
+
+(defn- fold [w t args]
+  (when (and (every? integer? args) (< (long (first (types t))) 128))
+    (let [[^BigInteger a ^BigInteger b] (map #(exact t %) args) bit (fn [x] (if x 1 0))
+          n (fn [^BigInteger x]
+              (let [i (.longValue x)] (if (< -1 i (long (first (types t)))) (int i) (refuse :shift w " of a " t " by " i))))]
+      (case w
+        add (norm t (.add a b)) sub (norm t (.subtract a b)) mul (norm t (.multiply a b))
+        ;; by 0, and the least number by -1, it has no meaning, so none is given
+        (div rem) (when-not (or (zero? (.signum b)) (and (second (types t)) (= b (biginteger -1)) (= (norm t a) (norm t (.negate a))) (neg? (.signum a))))
+                    (norm t (if (= w 'div) (.divide a b) (.remainder a b))))
+        and (norm t (.and a b)) or (norm t (.or a b))
+        xor (norm t (.xor a b)) shl (norm t (.shiftLeft a (n b))) shr (norm t (.shiftRight a (n b))) neg (norm t (.negate a))
+        not (norm t (.not a)) popcnt (.bitCount (.mod a (.shiftLeft BigInteger/ONE (int (first (types t))))))
+        clz (- (long (first (types t))) (.bitLength (.mod a (.shiftLeft BigInteger/ONE (int (first (types t)))))))
+        ctz (min (long (first (types t))) (let [z (.getLowestSetBit a)] (if (neg? z) 64 z)))
+        cv (norm t a) eq (bit (= a b)) ne (bit (not= a b)) lt (bit (neg? (.compareTo a b)))
+        le (bit (not (pos? (.compareTo a b)))) gt (bit (pos? (.compareTo a b))) ge (bit (not (neg? (.compareTo a b)))) nil))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the table
+
+(defn- rows-of "A row form's rows: [INSN {:params :ops :mods :body}]." [[kind a b & more :as r]]
+  (let [[names params] (case kind row [(zipmap a (repeat [])) []] rows [b a] (refuse :table "neither row nor rows: " (k/pr-data r)))
+        [ops & body] (if (= kind 'row) (cons b more) more)
+        [opts body] (if (map? (first body)) [(first body) (rest body)] [{} body])]
+    (when (and (= kind 'row) (not= (count a) (count names))) (refuse :table "a record twice: " (k/pr-data a)))
+    (for [[insn vs] names]
+      (do (when-not (= (count vs) (count params)) (refuse :table insn " has " (count vs) " values for " (k/pr-data params)))
+          [insn {:params (zipmap params vs) :ops ops :mods (set (:mods opts)) :body (vec body)}]))))
+
+(defn table
+  "A table's form, ready: its cells' types by name, its definitions, its rows by record in their order."
+  [{:keys [isa cells views calls float defs rows]}]
+  {:isa isa :calls calls
+   ;; the cells that hold how floats round, {CELL THE-DEFAULT}, and those where their exceptions accrue
+   :float (merge {:mode {} :sticky []} float)
+   :cells (into {} (for [[t ns] cells n ns] [n t]))
+   :order (vec (mapcat second cells))
+   :views (or views {})
+   :defs (into {} (for [[[n & ps] body] defs] [n [(vec ps) body]]))
+   :rows (reduce (fn [m [insn r]] (update m insn (fnil conj []) r)) {} (mapcat rows-of rows))})
+
+(defn read-table [path] (table (read-string (slurp path))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; one instruction's statements. A name is in the environment: {:loc REGISTER}, or what it stands for. A temporary is (tmp N)
+
+(def ^:private ^:dynamic *t* nil)
+(def ^:private ^:dynamic *temps* nil)
+(def ^:private ^:dynamic *known* "Cells whose values are known, {CELL NUMBER}." nil)
+(def ^:private ^:dynamic *next* "The next instruction's address, or its name while it is not known." 'next)
+(def ^:private ^:dynamic *pc* "The instruction's address, the same." 'pc)
+(def ^:dynamic *mutant* "A deliberate fault (the controls'), a keyword, or nil." nil)
+(def ^:dynamic *corners*
+  "nil, or an atom the judges bind (doc/core/SPEC.md §44.8): {[KIND SOURCE] #{VALUE ...}}, each condition and corner `instance` and `run`
+  met, SOURCE the table's text of it. While it is bound `instance` wraps what the instruction does not decide in (corner [KIND SOURCE] E),
+  which `run` evaluates as E. KIND: :if (a condition), :cmp (a comparison), :flag (a flag's value), :amount (a shift by 0), :zero (clz or
+  ctz of 0), :sign (a sign extension's sign), :least (neg of the least number), :rmw (max or min: the old value kept), :cas (the compared
+  value found), each true or false; :dest (a destination written: :zero for XZR, :register); :static and :case, what the operands
+  decided when the instruction was known."
+  nil)
+(defn- met! [kind src v] (when *corners* (swap! *corners* update [kind (if (string? src) src (k/pr-data src))] (fnil conj #{}) v)))
+(defn- corner [kind src e] (if *corners* (list 'corner [kind (k/pr-data src)] e) e))
+(defn- fresh [] (list 'tmp (dec (long (swap! *temps* inc)))))
+
+(defn- place
+  "A register's name (nil: none) as the cell it is in: nil for none and for one that is always 0, else [CELL AT WIDTH KEEP], WIDTH nil for the whole cell, KEEP true when a write leaves the cell's other bits; the CELL :next is the next instruction's address."
+  [r]
+  (let [v (get (:views *t*) r)]
+    (cond (or (nil? r) (= v :zero)) nil
+          (= v :next) [:next 0 64 false]
+          v (let [[c at w how nan] v] [c at w (= how :keep) (when (= how :box) nan)])
+          (contains? (:cells *t*) r) [r 0 nil false]
+          :else (refuse :register r " has no cell in " (:isa *t*) "'s table"))))
+(defn- width-type [w] (case (long w) 8 'u8 16 'u16 32 'u32 64 'u64))
+(defn- wide-cell? [c] (= 128 (first (types (get (:cells *t*) c)))))
+(defn- read-place [r]
+  (let [[c at w _ box :as p] (place r)]
+    (cond (nil? p) 0
+          (= c :next) *next*
+          (contains? *known* c) (let [v (long (get *known* c))]
+                                   (cond (nil? w) v
+                                         (and box (not= -1 (bit-shift-right v (long w)))) box
+                                         :else (norm (width-type w) (bit-shift-right v (long at)))))
+          (nil? w) c
+          ;; A6: a boxed view reads its bits when the rest of the cell is all ones, and the table's NaN when it is not
+          box (list 'if (list 'eq 'u64 (list 'shr 'u64 c w) (dec (bit-shift-left 1 (- 64 (long w))))) (list 'cv (width-type w) c) box)
+          :else (let [at (long at) half (cond (not (wide-cell? c)) c (< at 64) (list 'lo c) :else (list 'hi c)) at (rem at 64)]
+                  (if (= w 64) half (list 'cv (width-type w) (if (zero? at) half (list 'shr 'u64 half at))))))))
+(defn- write-place
+  "A register's write. (put CELL AT WIDTH E) replaces those bits of the cell as it is then, not as it was before the instruction: two
+  writes to parts of one cell (xchg al, ah) both hold."
+  [r e]
+  (let [[c at w keep? box] (place r)
+        cut (fn [] (if (= w 64) e (list 'cv (width-type w) e)))]
+    (cond (= c :next) (refuse :word "set of " r ", which is only read")
+          (nil? c) (list 'do e)
+          (nil? w) (list 'set c e)
+          box (list 'set c (list 'or 'u64 (cut) (bit-shift-left -1 (long w))))
+          (and keep? (= *mutant* :merges-old)) (list 'set c (list 'or 'u64 (list 'and 'u64 c (bit-not (bit-shift-left (dec (bit-shift-left 1 (long w))) (long at))))
+                                                                  (list 'shl 'u64 (cut) at)))
+          keep? (list 'put c at w (cut))
+          (wide-cell? c) (list 'set c (list 'wide 'u64 (cut)))
+          :else (list 'set c (cut)))))
+
+(declare expr stmts look)
+
+(defn- operand-place "The place of an operand that is a register, for the words that ask about the register itself." [env n]
+  (let [v (look env n)] (if (and (map? v) (contains? v :loc)) (place (:loc v)) (refuse :case n " is no register"))))
+
+(defn bitmask
+  "arm64's logical immediate X, its bits N:immr:imms, as the number of type T it stands for (the Arm ARM's DecodeBitMasks); a reserved
+  encoding is refused."
+  [t ^long x]
+  (let [w (long (first (types t))) n (bit-and 1 (bit-shift-right x 12)) immr (bit-and 63 (bit-shift-right x 6)) imms (bit-and 63 x)
+        v (bit-or (bit-shift-left n 6) (bit-xor imms 63))
+        len (- 63 (Long/numberOfLeadingZeros v))
+        e (if (neg? len) 1 (bit-shift-left 1 len)) s (bit-and imms (dec e)) r (bit-and immr (dec e))]
+    (when (or (not (<= 0 x 8191)) (< len 1) (= s (dec e)) (< w e)) (refuse :bitmask x " is a reserved encoding for " t))
+    (let [ones (dec (.shiftLeft BigInteger/ONE (int (inc s)))) all (.subtract (.shiftLeft BigInteger/ONE (int e)) BigInteger/ONE)
+          ones (biginteger ones)
+          el (.and (.or (.shiftRight ones (int r)) (.shiftLeft ones (int (- e r)))) all)]
+      (norm t (reduce (fn [^BigInteger a i] (.or a (.shiftLeft el (int (* e (long i)))))) BigInteger/ZERO (range (quot w e)))))))
+
+(defn- look [env s]
+  (cond (contains? env s) (get env s)
+        (or (contains? (:cells *t*) s) (contains? (:views *t*) s)) {:loc s}
+        :else (refuse :name s " is no operand, name or cell")))
+(defn- choose "(case X K E ...): the arm of the number X." [env [_ x & arms]]
+  (let [n (expr env x) a (partition 2 arms)]
+    (when-not (integer? n) (refuse :case "not a number when the instruction is known: " (k/pr-data x)))
+    (met! :case x n)
+    (if-let [[_ e] (first (filter #(= n (first %)) a))] e (refuse :case n " is none of " (str/join " " (map first a))))))
+(defn- atom-of [env kind s]
+  (let [v (get env s s)]
+    (if (case kind T (types v) F (float-types v) O (orders v) A (atomics v))
+      v
+      (refuse :word (k/pr-data v) " where a " (case kind T "type" F "float type" O "memory order" A "atomic operation") " stands"))))
+(defn- argument [env kind a]
+  (case kind E (expr env a) M (if (string? a) a (refuse :word "no message: " (k/pr-data a))) (atom-of env kind a)))
+(defn- occurrences [s x] (count (filter #(= s %) (tree-seq coll? seq x))))
+(defn- expanded "A definition's body, and the environment of its arguments." [env h args]
+  (let [[ps body] (get (:defs *t*) h)]
+    (when-not (= (count ps) (count args)) (refuse :word h " takes " (count ps) ", not " (count args)))
+    [body (into {} (for [[p a] (map vector ps args)]
+                     [p (cond (and (symbol? a) (contains? env a)) (get env a)
+                              (and (symbol? a) (or (types a) (float-types a) (orders a) (atomics a) (expressions a) (contains? (:defs *t*) a))) a
+                              (symbol? a) (if ('#{pc next} a) (expr env a) (look env a))
+                              :else (let [e (expr env a)]
+                                      (when (and (effect? e) (< 1 (long (occurrences p body))))
+                                        (refuse :word h " would do " (k/pr-data a) " more than once: name it with let"))
+                                      e))]))]))
+
+(defn- watched
+  "E, the expression SRC built, in `corner` where an operand the instruction does not decide has a corner: a comparison's outcome, a
+  shift by 0, clz or ctz of 0, a sign extension's sign, the least number negated."
+  [h src e]
+  (if-not *corners* e
+    (let [[_ t _ b] e [w s] (types t)]
+      (case h
+        (eq ne lt le gt ge) (corner :cmp src e)
+        (shl shr) (if (integer? b) e (corner :amount src e))
+        (clz ctz) (corner :zero src e)
+        cv (if (and s (< (long w) 64)) (corner :sign src e) e)
+        neg (if (and w (<= (long w) 64)) (corner :least src e) e)
+        e))))
+
+(defn- expr [env e]
+  (cond
+    (integer? e) (norm 'i64 e)
+    (symbol? e) (if (and ('#{pc next} e) (not (contains? env e)))
+                  (if (= e 'pc) *pc* *next*)
+                  (let [v (look env e)] (if (and (map? v) (contains? v :loc)) (read-place (:loc v)) v)))
+    (seq? e)
+    (let [h (get env (first e) (first e)) args (rest e)]
+      (cond
+        (contains? (:defs *t*) h) (let [[body env'] (expanded env h args)] (expr env' body))
+        (= h 'case) (expr env (choose env e))
+        (= h 'bits) (first (types (atom-of env 'T (first args))))
+        (= h 'bitmask) (let [n (expr env (second args))]
+                         (if (integer? n)
+                           (bitmask (atom-of env 'T (first args)) n)
+                           (refuse :case "not a number when the instruction is known: " (k/pr-data e))))
+        (= h 'width) (let [[c _ w :as p] (operand-place env (first args))] (cond (nil? p) 0 w w :else (first (types (get (:cells *t*) c)))))
+        (= h 'same) (let [[a b] (map #(operand-place env %) args)] (if (and a b (= (first a) (first b))) 1 0))
+        ;; A6: the whole cell a register operand is part of, its view aside (fmv.x.w, fsw: a single's bits as they are)
+        (= h 'cell) (let [[c :as p] (operand-place env (first args))]
+                      (when-not (= 1 (count args)) (refuse :word "cell takes 1, not " (count args)))
+                      (cond (nil? p) 0 (= c :next) *next* :else c))
+        ;; A6: the exceptions a float word raises, IEEE 754's: NV 16, DZ 8, OF 4, UF 2 (after rounding), NX 1
+        (= h 'exc) (let [x (when (= 1 (count args)) (expr env (first args)))]
+                     (when-not (and (seq? x) (float-words (first x))) (refuse :word "exc takes one float word: " (k/pr-data e)))
+                     (list 'exc x))
+        (contains? expressions h)
+        (let [ks (expressions h)]
+          (when-not (= (count ks) (count args)) (refuse :word h " takes " (count ks) ", not " (count args) ": " (k/pr-data e)))
+          (if (= h 'if)
+            (let [c (expr env (first args))]
+              (if (integer? c)
+                (do (met! :static (first args) (not (zero? (long c)))) (expr env (nth args (if (zero? (long c)) 2 1))))
+                (list 'if (corner :if (first args) c) (expr env (nth args 1)) (expr env (nth args 2)))))
+            (let [as (map #(argument env %1 %2) ks args)
+                  n (when (and (= 'T (first ks)) (every? '#{E} (rest ks))) (fold h (first as) (rest as)))]
+              (cond (and n ('#{eq ne lt le gt ge} h)) (do (met! :static e (not (zero? (long n)))) n)
+                    n n
+                    :else (watched h e (apply list h as))))))
+        :else (refuse :word "no expression: " (k/pr-data e))))
+    :else (refuse :word "no expression: " (k/pr-data e))))
+
+(defn- stmt "A statement's own statements, and the environment after it." [env s]
+  (let [h (when (seq? s) (get env (first s) (first s))) args (when (seq? s) (rest s))]
+    (cond
+      (contains? (:defs *t*) h) (let [[body env'] (expanded env h args)] [(stmts env' [body]) env])
+      (= h 'seq) [(stmts env args) env]
+      (= h 'case) [(stmts env [(choose env s)]) env]
+      (= h 'let) (let [[n e] args t (fresh)]
+                   (when-not (and (= 2 (count args)) (symbol? n)) (refuse :word "let takes a name and a value: " (k/pr-data s)))
+                   [[(list 'let t (expr env e))] (assoc env n t)])
+      (= h 'set) (let [[n e] args v (when (symbol? n) (look env n)) e' (expr env e)
+                       r (when (and (map? v) (contains? v :loc)) (:loc v))
+                       e' (if (and r (= 'flag (get (:cells *t*) r)) (not (integer? e'))) (corner :flag s e') e')]
+                   (when-not (= 2 (count args)) (refuse :word "set takes a place and a value: " (k/pr-data s)))
+                   (when (and r (contains? env n)) (met! :dest n (if (place r) :register :zero)))
+                   [[(cond r (write-place r e')
+                           (and (seq? v) (= 'tmp (first v))) (list 'let v e')
+                           :else (refuse :word "set of no place: " (k/pr-data n)))] env])
+      (= h 'undef) [[(apply list 'undef (keep #(first (operand-place env %)) args))] env]
+      ('#{when while} h) (let [c (expr env (first args)) _ (when (integer? c) (met! :static (first args) (not (zero? (long c)))))
+                               c (if (integer? c) c (corner :if (first args) c)) b (stmts env (rest args))]
+                           [(cond (not (integer? c)) [(list* h c b)] (zero? (long c)) [] (= h 'when) b
+                                  :else (refuse :word "a loop with no end: " (k/pr-data s))) env])
+      (contains? statements h)
+      (let [ks (statements h)]
+        (when-not (= (count ks) (count args)) (refuse :word h " takes " (count ks) ", not " (count args) ": " (k/pr-data s)))
+        (let [as (map #(argument env %1 %2) ks args)
+              as (if ('#{trap br} h)
+                   (if (integer? (first as)) (do (met! :static (first args) (not (zero? (long (first as))))) as) (cons (corner :if (first args) (first as)) (rest as)))
+                   as)]
+          [(if (and ('#{trap br} h) (integer? (first as)))
+             (cond (zero? (long (first as))) [] (= h 'br) [(list 'goto (second as))] :else [(apply list 'trap 1 (rest as))])
+             [(apply list h as)])
+           env]))
+      :else (refuse :word "no statement: " (k/pr-data s)))))
+(defn- stmts
+  "Statements in order; what stands after a refusal is not looked at."
+  [env ss]
+  (loop [env env ss (seq ss) out []]
+    (if (and ss (not= 'refuse (first (peek out)))) (let [[o e] (stmt env (first ss))] (recur e (next ss) (into out o))) out)))
+
+;; a value is of at most 64 bits or of 128, and the two are never taken for each other
+(defn- wide? "Whether a statement's expression is of 128 bits, its own operands checked. TS: the names' that are, an atom." [ts e]
+  (cond
+    (not (seq? e)) (and (symbol? e) (wide-cell? e))
+    (= 'tmp (first e)) (contains? @ts (second e))
+    (= 'corner (first e)) (wide? ts (nth e 2))
+    ;; A6: a float word's operands and value are of 64 bits or fewer
+    (or (= 'exc (first e)) (float-words (first e)))
+    (let [es (if (= 'exc (first e)) [(second e)] (keep (fn [[k x]] (when (= k 'E) x)) (map vector (expressions (first e)) (rest e))))]
+      (doseq [x es] (when (and (not= 'exc (first e)) (wide? ts x)) (refuse :width "64 bits where 128 are, or 128 where 64: " (k/pr-data e))))
+      (when (= 'exc (first e)) (wide? ts (second e)))
+      false)
+    :else
+    (let [[h a] e ks (expressions h) t (when (= 'T (first ks)) (= 128 (first (types a))))
+          vs (map #(wide? ts %2) (filter #{'E} ks) (keep (fn [[k x]] (when (= k 'E) x)) (map vector ks (rest e))))
+          want (case h
+                 (add sub mul div rem and or xor neg not eq ne lt le gt ge) (repeat t)
+                 (shl shr) [t false]
+                 (clz ctz popcnt) (if t (refuse :width "no " h " of 128 bits") [false])
+                 (cv wide) [false]
+                 (hi lo) [true]
+                 join [false false]
+                 if [false (second vs) (second vs)]
+                 (ld atomic-load reserve-load) [false]
+                 (rmw reserve-store) [false (= 128 (first (types (if (= h 'rmw) (nth e 2) a))))]
+                 cas [false t t])]
+      (when (or (and t ('#{cv wide} h)) (not (every? true? (map = vs want))))
+        (refuse :width "64 bits where 128 are, or 128 where 64: " (k/pr-data e)))
+      (case h (eq ne lt le gt ge hi lo cv reserve-store) false (wide join) true if (boolean (second vs)) rmw (= 128 (first (types (nth e 2)))) (boolean t)))))
+(defn- widths! "Refuses a statement that takes 64 bits for 128 or 128 for 64." [ts s]
+  (let [[h a b c d] s
+        want (fn [w & es] (doseq [e es] (when-not (= w (wide? ts e)) (refuse :width "64 bits where 128 are, or 128 where 64: " (k/pr-data s)))))]
+    (case h
+      let (if (wide? ts b) (swap! ts conj (second a)) (when (contains? @ts (second a)) (want true b)))
+      set (want (wide-cell? a) b)
+      put (want false d)
+      st (do (want false b) (want (= 128 (first (types a))) c))
+      atomic-store (do (want false c) (want (= 128 (first (types a))) d))
+      (when while) (do (want false a) (run! #(widths! ts %) (nnext s)))
+      do (wide? ts a)
+      (trap goto call ret) (want false a)
+      br (want false a b)
+      nil)))
+
+(defn- literal? [t p] (or (not (symbol? p)) (contains? (:cells t) p) (contains? (:views t) p)))
+(defn- matches "The environment a row's operand pattern gives the operands, or nil." [t pattern ops]
+  (when (= (count pattern) (count ops))
+    (reduce (fn [env [p o]]
+              (cond (= p '_) env
+                    (literal? t p) (if (= p o) env (reduced nil))
+                    :else (assoc env p (cond (= o :target) :target (integer? o) o :else {:loc o}))))
+            {} (map vector pattern ops))))
+
+(defn instance
+  "What the instruction INSN with the operands OPS and the modifiers MODS does: its row's statements, the operands, definitions and
+  numbers in place. AT: {:pc N :next N :target N :known {CELL NUMBER}}, the addresses of it, of what follows it and of its :target, and cells' values, where they are
+  known. An operand :target is an address whole: a register that is the next instruction's address (RIP) beside it stands for nothing, 0."
+  ([t insn ops] (instance t insn ops nil nil))
+  ([t insn ops mods at]
+   (let [rs (or (get (:rows t) insn) (refuse :meaning insn " has no row in " (:isa t) "'s table"))
+         mods (set (map (comp symbol name) mods))
+         ops (if (some #{:target} ops) (mapv #(cond (= :next (get (:views t) %)) nil (= :target %) (:target at :target) :else %) ops) ops)
+         r (some (fn [r] (when (= mods (:mods r)) (when-let [env (matches t (:ops r) ops)] [r env]))) rs)]
+     (when-not r
+       (if (some #(= mods (:mods %)) rs)
+         (refuse :meaning insn " has no row for the operands " (k/pr-data (vec ops)))
+         (refuse :meaning insn " has no row with the modifiers " (k/pr-data (vec (sort mods))))))
+     (binding [*t* t *temps* (atom 0) *next* (or (:next at) 'next) *pc* (or (:pc at) 'pc) *known* (:known at)]
+       (let [ss (stmts (merge (:params (first r)) (second r))
+                       (:body (first r)))
+             ts (atom #{})]
+         (run! #(widths! ts %) ss)
+         ss)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the table's check: every row tried with operands of its own, before any program meets it
+
+(defn problems
+  "What is wrong with a table, or nil. OPERANDS: a record's number of operands in the crop's table, nil for no record."
+  [t operands]
+  (let [probes (keep (fn [ty] (first (filter #(= ty (get (:cells t) %)) (:order t)))) '[u64 u128])]
+    (seq
+     (concat
+      (for [c (concat (keys (:mode (:float t))) (:sticky (:float t))) :when (not (contains? (:cells t) c))] (str ":float: " c " is no cell"))
+      (for [[v x] (:views t)
+            :when (not (or (#{:zero :next} x)
+                           (and (vector? x) (= 4 (count x)) (contains? (:cells t) (first x)) (#{:zero :keep} (nth x 3)))
+                           (and (vector? x) (= 5 (count x)) (contains? (:cells t) (first x)) (= :box (nth x 3)) (integer? (nth x 4)))))]
+        (str "view " v ": " (k/pr-data x)))
+      (for [n (keys (:defs t)) :when (or (expressions n) (statements n) ('#{let set undef when while seq case bits bitmask width same cell exc} n))]
+        (str "definition " n ": a word already"))
+      (mapcat
+       (fn [[insn rs]]
+         (let [n (operands insn)]
+           (if-not n
+             [(str insn ": no record of the crop's table")]
+             (concat
+              (for [[r later] (map vector rs (rest (iterate rest rs))) l later
+                    :when (and (= (:mods r) (:mods l)) (every? #(not (literal? t %)) (:ops r)))]
+                (str insn ": a row after one that takes every operand"))
+              (for [{:keys [ops params body]} rs
+                    p (concat
+                       (when-not (= n (count ops)) [(str "has " n " operands, not " (count ops))])
+                       (let [names (remove #(or (literal? t %) (= '_ %)) ops) used (set (filter symbol? (tree-seq coll? seq body)))]
+                         (concat (for [x names :when (not (used x))] (str "the operand " x " is not used: write _"))
+                                 (for [x (keys params) :when (not (used x))] (str "the parameter " x " is not used"))
+                                 (when-not (or (empty? names) (apply distinct? names)) ["an operand's name twice"])))
+                       (let [ends (fn [ss] (filter #(and (seq? %) (transfers (first %))) (mapcat #(tree-seq seq? seq %) ss)))
+                             go (fn [vs] (try (binding [*t* t *temps* (atom 0)]
+                                               (let [ss (stmts (merge params vs) body)
+                                                     ts (atom #{}) es (ends ss)]
+                                                 (run! #(widths! ts %) ss)
+                                                 (when (or (< 1 (count es)) (and (seq es) (not (identical? (first es) (peek ss)))))
+                                                   "a transfer of control that is not its last statement")))
+                                             (catch arbace.lang.ExceptionInfo e
+                                               (when-not (#{:case :bitmask} (:asm/class (ex-data e))) (.getMessage e)))))
+                             bound (vec (remove #(or (literal? t %) (= '_ %)) ops)) [a b] (map (fn [c] {:loc c}) probes)
+                             ws (map (fn [vs] (go vs)) (concat (map (fn [c] (zipmap bound (repeat {:loc c}))) probes) [(zipmap bound (repeat 1))]
+                                                               ;; the first of them of one width and the rest of the other
+                                                               (when b (for [k (range 1 (count bound)) [x y] [[a b] [b a]]]
+                                                                         (zipmap bound (concat (repeat k x) (repeat y)))))))]
+                         ;; every operand a register of 64 bits, or of 128, or every one a number, or those: one of them must do
+                         (when (every? some? ws) [(or (first (remove #(str/starts-with? % "width: ") ws)) (first ws))])))]
+                (str insn ": " p))))))
+       (sort-by key (:rows t)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the statements run on numbers: what §44.1 says of them, apart from any lowering. Atomic accesses as one thread's (no reservation), and
+;; memory a map of whole words
+
+(def ^:private two128 (.shiftLeft BigInteger/ONE 128))
+(defn- unsigned "A 64-bit number's bits, not negative." ^BigInteger [v] (.mod (biginteger v) (.shiftLeft BigInteger/ONE 64)))
+(defn- wide-fold [w t a b]
+  (let [as (fn [v] (let [v (biginteger v)] (if (and (second (types t)) (.testBit v 127)) (.subtract v two128) v)))
+        a (as a) b (if ('#{shl shr} w) (biginteger b) (as (or b 0))) n #(.intValue b)]
+    (.mod ^BigInteger (case w add (.add a b) sub (.subtract a b) mul (.multiply a b) and (.and a b) or (.or a b) xor (.xor a b)
+                            shl (.shiftLeft a (n)) shr (.shiftRight a (n)) not (.not a) neg (.negate a) div (.divide a b) rem (.remainder a b)
+                            (refuse :run "no " w " of 128 bits")) two128)))
+
+(defn- fetch "The bytes at P, of the byte map :bytes where the state has one, else the whole word of :mem." [st t p]
+  (if-let [m (:bytes st)]
+    (let [w (long (first (types t)))
+          v (reduce (fn [^BigInteger v i] (.or (.shiftLeft v 8) (biginteger (or (get m (+ (long p) (long i))) (refuse :run "no byte at " (+ (long p) (long i)))))))
+                    BigInteger/ZERO (range (dec (quot w 8)) -1 -1))]
+      (if (= w 128) v (norm t v)))
+    (get-in st [:mem p])))
+(defn- store "V written there." [st t p v]
+  (if (:bytes st)
+    (let [v (biginteger v)]
+      (reduce (fn [st i] (assoc-in st [:bytes (+ (long p) (long i))] (.intValue (.and (.shiftRight v (int (* 8 (long i)))) (biginteger 255)))))
+              st (range (quot (long (first (types t))) 8))))
+    (assoc-in st [:mem p] (norm t v))))
+
+(defn- extreme "An atomic max or min of one thread: the greater or the lesser of A and B as the type T means them." [w t a b]
+  (let [c (.compareTo (exact t a) (exact t b))] (norm t (if (= w 'max) (if (neg? c) b a) (if (neg? c) a b)))))
+(defn- ev-float "A float word's [NUMBER FLAGS] on numbers." [ev st e]
+  (let [ks (expressions (first e)) as (map vector ks (rest e))]
+    (fl/op (first e) (vec (keep (fn [[k x]] (when (#{'T 'F} k) x)) as)) (vec (keep (fn [[k x]] (when (= k 'E) (ev st x))) as)))))
+
+(defn run
+  "The state after the statements SS, from the state S: {CELL NUMBER, :mem {ADDRESS NUMBER}}; a u128 cell's number not negative. Memory
+  is one: :bytes {ADDRESS BYTE} where the state has it (A8's judge, A6's whole programs; an address of no byte is refused by name), else
+  :mem's whole words. A cell with no
+  defined value is :undefined; a trap leaves :trap, a transfer :goes."
+  [ss s]
+  (let [before s
+        ev (fn ev [st e]
+             (cond (or (integer? e) (keyword? e)) e
+                   (symbol? e) (let [v (get before e)] (if (= :undefined v) (refuse :undefined e " is read, and has no defined value") v))
+                   :else
+                   (let [[h a b c] e]
+                     (case h
+                       tmp (get-in st [:tmp a])
+                       if (ev st (if (zero? (long (ev st a))) c b))
+                       ;; the judges' hook (*corners*): the expression B, and which side of its corner it met
+                       corner (let [[kind src] a [h t p q] (when (seq? b) b)
+                                    vs (when (#{:amount :zero :least} kind) (mapv #(ev st %) (if q [p q] [p])))
+                                    v (if vs (ev st (list* h t vs)) (ev st b))]
+                                (met! kind src (case kind
+                                                 (:if :cmp :flag) (not (zero? (long v)))
+                                                 :amount (zero? (long (second vs)))
+                                                 :zero (zero? (long (norm t (first vs))))
+                                                 :sign (neg? (long v))
+                                                 :least (= (norm t (first vs)) (norm t (bit-shift-left 1 (dec (long (first (types t)))))))))
+                                v)
+                       wide (let [n (norm a (ev st b))] (if (second (types a)) (.mod (biginteger n) two128) (unsigned n)))
+                       join (.add (.shiftLeft (unsigned (ev st a)) 64) (unsigned (ev st b)))
+                       lo (.longValue (biginteger (ev st a)))
+                       hi (.longValue (.shiftRight (biginteger (ev st a)) 64))
+                       ld (fetch st a (ev st b))
+                       ;; A8: one thread's atomic load
+                       atomic-load (fetch st a (ev st c))
+                       ;; A6
+                       exc (second (ev-float ev st a))
+                       (fadd fsub fmul fdiv fsqrt fma feq flt fle ftoi itof fcv rint) (first (ev-float ev st e))
+                       (if (= 128 (first (types a)))
+                         (wide-fold h a (ev st b) (when c (ev st c)))
+                         (or (fold h a (map #(ev st %) (drop 2 e))) (refuse :run "no " h)))))))
+        step (fn step [st s]
+               (let [[h a b c d] s]
+                 (if (or (:trap st) (:goes st)) st
+                     (case h
+                       set (assoc st a (ev st b))
+                       let (let [[w x t _ p n m] (when (seq? b) b)]
+                             (case w
+                               rmw (let [old (fetch st t (ev st p))]
+                                     (when ('#{max min} x) (met! :rmw (str "(rmw " x " " t ")") (= old (extreme x t old (ev st n)))))
+                                     (assoc-in (store st t (ev st p) (case x xchg (ev st n) (max min) (extreme x t old (ev st n)) (fold x t [old (ev st n)]))) [:tmp (second a)] old))
+                               cas (let [[_ t _ p e n] b old (fetch st t (ev st p))
+                                         _ (met! :cas (str "(cas " t ")") (= old (norm t (ev st e))))]
+                                     (assoc-in (if (= old (norm t (ev st e))) (store st t (ev st p) (ev st n)) st) [:tmp (second a)] old))
+                               (assoc-in st [:tmp (second a)] (ev st b))))
+                       put (let [m (.shiftLeft (biginteger (dec (.shiftLeft BigInteger/ONE (int c)))) (int b)) old (.mod (biginteger (get st a)) two128)
+                                 v (.or (.andNot old m) (.and (.shiftLeft (unsigned (ev st d)) (int b)) m))]
+                             (assoc st a (if (instance? Long (get st a)) (.longValue v) v)))
+                       st (store st a (ev st b) (ev st c))
+                       ;; A8: one thread's atomic store
+                       atomic-store (store st a (ev st c) (ev st d))
+                       undef (reduce #(assoc %1 %2 :undefined) st (rest s))
+                       when (if (zero? (long (ev st a))) st (reduce step st (nnext s)))
+                       while (loop [st st] (if (zero? (long (ev st a))) st (recur (reduce step st (nnext s)))))
+                       do (do (ev st a) st)
+                       fence st
+                       trap (if (zero? (long (ev st a))) st (assoc st :trap b))
+                       br (if (zero? (long (ev st a))) st (assoc st :goes b))
+                       (goto call ret) (assoc st :goes (ev st a))
+                       (refuse :run "no " h)))))]
+    (dissoc (reduce step s ss) :tmp)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the sample
+
+(defn- outcome [f] (try (f) (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) (.getMessage e) (throw e)))))
+
+(defn- controls
+  "A table's form with one fault each: [NAME WHAT THE-FORM WHAT-THE-CHECK-MUST-SAY]."
+  [form]
+  (let [row (fn [r] (update form :rows conj r))]
+    [["word" "a word there is none of" (row '(row ["SUB"] [d a b] (set d (minus u64 a b)))) "SUB: word: no expression: (minus u64 a b)"]
+     ["arity" "an operand left out of a word" (row '(row ["SUB"] [d a b] (set d (sub u64 a)) (do b))) "SUB: word: sub takes 3, not 2"]
+     ["type" "a type there is none of" (row '(row ["SUB"] [d a b] (set d (sub w64 a b)))) "SUB: word: w64 where a type stands"]
+     ["cell" "a name that is nothing" (row '(row ["SUB"] [d a b] (set d (sub u64 a c)) (do b))) "SUB: name: c is no operand, name or cell"]
+     ["unused" "an operand the row leaves out" (row '(row ["SUB"] [d a b] (set d a))) "SUB: the operand b is not used"]
+     ["operands" "a pattern too short" (row '(row ["SUB"] [d a] (set d a))) "SUB: has 3 operands, not 2"]
+     ["record" "a record the crop has none of" (row '(row ["SUBTRACT"] [d a] (set d a))) "SUBTRACT: no record of the crop's table"]
+     ["late" "a row after one that takes everything" (row '(row ["ADD"] [d a X0] (set d a))) "ADD: a row after one that takes every operand"]
+     ["after" "a statement after a jump" (row '(row ["SUB"] [d a b] (goto a) (set d b))) "SUB: a transfer of control that is not its last statement"]
+     ["twice" "an atomic operation done twice by a definition"
+      (-> (row '(row ["SUB"] [d a b] (set d (twice (rmw add u64 seq_cst a b))))) (assoc-in [:defs '(twice x)] '(add u64 x x)))
+      "SUB: word: twice would do (rmw add u64 seq_cst a b) more than once"]]))
+
+(defn check
+  "[[KIND NAME OK DETAIL] ...]: each table of TABLES, [NAME FORM OPERANDS], checked; FORMS' tables checked and their cases; the controls."
+  [tables forms]
+  (vec
+   (concat
+    (for [[n form operands] tables :let [t (table form) ps (problems t operands)]]
+      [:meaning n (nil? ps) (if ps (str/join "; " (take 5 ps)) (str (count (:rows t)) " records' meaning checked"))])
+    (mapcat (fn [{form :table :keys [records cases runs]}]
+              (let [t (table form) ps (problems t records)
+                    after (fn [[insn ops mods] s] (outcome #(run (instance t insn ops mods {:pc 4096 :next 4100}) s)))
+                    changed (fn [s s'] (if (map? s') (into {} (remove (fn [[c v]] (= v (get s c))) s')) s'))]
+                (concat [[:meaning (str (name (:isa form)) "'s form") (nil? ps) (if ps (str/join "; " (take 5 ps)) (str (count records) " records"))]]
+                      (for [[[insn ops mods :as x] want] cases :let [got (outcome #(instance t insn ops mods nil))]]
+                        [:meaning (k/pr-data x) (= got want)
+                         (if (= got want) (if (string? want) want "as written") (str (k/pr-data got) ", not " (k/pr-data want)))])
+                      (for [[x s want] runs :let [got (changed s (after x s))]]
+                        [:run (k/pr-data x) (= got want) (if (= got want) (str "gives " (k/pr-data want)) (str (k/pr-data got) ", not " (k/pr-data want)))])
+                      ;; a fault of the form itself: some run must come out otherwise
+                      (when (= :asm-amd64 (:isa form))
+                        (let [bad (binding [*mutant* :merges-old] (vec (for [[x s want] runs :when (not= want (changed s (after x s)))] (k/pr-data x))))]
+                          [[:control "meaning merges-old" (= bad ["[\"XCHG8rr\" [AL AH AL AH]]" "[\"XADD8rr\" [AL AH AL AH]]"])
+                            (str "a partial write merged into the cell's old value: runs that differ: " (pr-str bad))]])))))
+            forms)
+    ;; the controls stand on a small table of their own
+    (let [form '{:isa :asm-riscv64 :cells [[u64 [X1 X2]]] :views {X0 :zero} :defs {} :rows [(row ["ADD"] [d a b] (set d (add u64 a b)))]}]
+      (for [[n what f want] (controls form) :let [ps (problems (table f) {"ADD" 3 "SUB" 3}) got (first (filter #(str/includes? % want) ps))]]
+        [:control (str "meaning " n) (boolean got) (str what ": " (or got (str (pr-str ps) " (expected " want ")")))])))))

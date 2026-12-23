@@ -144,6 +144,7 @@ run_cgo_census() {
 
 # the corpus driver's shards, rows, resume and crash isolation, shared with K2's c2r (bin/lib/core/corpus-driver, its header)
 . "$root/bin/lib/core/corpus-driver" || return 1
+. "$root/bin/lib/budget-run.bash" || return 1   # budget_run: cgo_run's timeout (leftovers-1222 row 33)
 
 cgo_all=torture-execute,torture-execute-mirror,tcc-tests2,compcert,mir,cxgo,benchmarksgame,gcc-c23-run,gcc-cpp-c23-run,gcc-c23-sub-run,gcc-gnu23-run,gcc-embed-run,gcc-va-opt-run,gcc-bitint-run,ci-run
 
@@ -214,8 +215,9 @@ cgo_run() {
   local id=$1 rd st; shift
   # no run directory, no verdict: killed, left for --resume (queue 730)
   rd=$(mktemp -d "$TMPDIR/cgo-run.XXXXXX") || { printf 'killed\t-\t0\tno run directory (mktemp)\n'; return 0; }
-  (cd "$rd" && /usr/bin/time -o "$rd/time" -f '%x' timeout "$(ci_budget "$id")" "$@" < /dev/null > out 2> err); st=$?
-  [ $st = 124 ] && st=timeout
+  # budget_run (bin/lib/budget-run.bash): timeout's own line in a file of its own, so neither a program's own 124 nor its last
+  # line without a newline is read for a timeout (leftovers-1222 row 33 and its review)
+  budget_run st --cd "$rd" --time '%x' "$rd/time" "$(ci_budget "$id")" "$rd/err" "$@" < /dev/null > "$rd/out"
   if grep -q '^Command terminated by signal' "$rd/time" 2>/dev/null || grep -q '^fatal error: runtime: out of memory\|cannot allocate memory' "$rd/err"; then st=killed; fi
   printf '%s\t%s\t%s\t%s\n' "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
     "$(grep -m1 '^\(ci\(aot\|run\): \(fault\|internal\)\|fatal error: \|runtime: \|panic: \)' "$rd/err" | cut -c1-200 | tr '\t' ' ')"
@@ -239,6 +241,19 @@ cgo_env() {
   "$root/bin/ci" cirun-build --ensure > "$1/cirun-build.log" 2>&1 || { cat "$1/cirun-build.log" >&2; return 1; }
 }
 
+# cfacts (cfacts-1222): the pointer parameters' check (arbace.kernel.cfacts/pointer-params, SPEC §15.7.1; test/core/cfacts.ae):
+# test/core/kernel/cfacts-ptr-params.c and cfacts-ptr-rungs.c, each parameter's answer beside it, and the programs of
+# test/core/kernel/cfacts-review against test/core/cfacts-review.edn, then a mutant a cause and a rule. --mutants [NAME]: each change of the
+# text of test/core/cfacts-mutants.edn changes an answer. Nothing built or run.
+run_cfacts() {
+  local what= only=
+  case ${1:-} in '') ;; --mutants) what=mutants; only=${2:-} ;; *) echo "core-kernel cfacts: no option $1 (--mutants [NAME])" >&2; return 2 ;; esac
+  . "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || return 1
+  (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -p "$root/test" -m core.cfacts "$root" $what ${only:+"$only"}) 2>&1 \
+    | { grep --line-buffered -v '^Reflection warning\|recur arg\|^Auto-boxing' || true; }
+  return "${PIPESTATUS[0]}"
+}
+
 run_cgo_sample() {
   local only= controls= cw t0 l id n st plain total gerr rungs census detail ms dir m gofmt vet base unr own ownb pf mach build err rc=0 cg ci out
   while [ $# -gt 0 ]; do
@@ -258,7 +273,7 @@ run_cgo_sample() {
          echo test/core/kernel/cgo-inits.c; echo test/core/kernel/cgo-agg-whole.c; echo test/core/kernel/cgo-overflow.c
          echo test/core/kernel/cgo-vectors.c; echo test/core/kernel/cgo-block-statics.c; echo test/core/kernel/cgo-names.c
          echo test/core/kernel/cgo-loops.c; echo test/core/kernel/cgo-local-labels.c; echo test/core/kernel/cgo-builtins.c
-         echo test/core/kernel/cgo-arrows.c; echo test/core/kernel/cgo-complex.c
+         echo test/core/kernel/cgo-arrows.c; echo test/core/kernel/cgo-nbit-arrow.c; echo test/core/kernel/cgo-complex.c
          echo test/core/kernel/cgo-case-block.c; echo test/core/kernel/cgo-nested.c; echo test/core/kernel/cgo-frame-room.c
          echo test/core/kernel/cgo-nested-live.c; echo test/core/kernel/cgo-nested-out.c; echo test/core/kernel/cgo-var-struct.c; echo test/core/kernel/cgo-effects.c
          printf 'test/c/judge/complex-%s-run.c\n' mixed annexg bits const order elvis
@@ -477,7 +492,7 @@ run_cgo_faults() {
       echo "   ok   control fault-base ${id##*/}: unfaulted, every judge passes it (goi 0, gofmt 0, vet $vet/$base, no finding in a plain function, its run ci's: ${gr%% *})"
     else echo "   FAIL control fault-base ${id##*/}: unfaulted, not every judge passes it (goi $gerr, gofmt $gofmt, vet $vet/$base, plain findings $pf, build $build, same run $same: go $gr; ci $cr)"; bad=1; fi
   done < "$d/base/judged.tsv"
-  export -f cgo_fault_one cgo_fault_pkg cgo_measure cgo_run cgo_same cgo_gcc cd_outside cgo_findings_in cgo_machine_findings ci_budget arbace_tool
+  export -f budget_run cgo_fault_one cgo_fault_pkg cgo_measure cgo_run cgo_same cgo_gcc cd_outside cgo_findings_in cgo_machine_findings ci_budget arbace_tool
   export root cc TMPDIR
   printf '%s\n' "${cgo_faults[@]}" | xargs -P 2 -I{} bash -c 'cgo_fault_one "$1"' _ {} > "$d/rows.txt"
   # in the table's order
@@ -554,7 +569,7 @@ run_cgo() {
   cgo_env "$cw" || return 1
   . "$root/bin/lib/ci/selfref.bash"
   runref=$(c_run_ref) || return 1
-  export -f cgo_corpus_row cgo_measure cgo_run cd_outside cd_put cd_key cgo_findings_in cgo_machine_findings ci_budget; export root TMPDIR cw
+  export -f budget_run cgo_corpus_row cgo_measure cgo_run cd_outside cd_put cd_key cgo_findings_in cgo_machine_findings ci_budget; export root TMPDIR cw
   cd_shards cgo_raise cgo_error_row cgo_shard_rows "${CGO_SHARD:-20}" cgo.tsv
   cd_rows cgo || return 3
   IFS=, read -r -a ids <<< "$corpora"

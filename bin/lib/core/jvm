@@ -1,0 +1,54 @@
+# CRS23's class files over the frozen jar (slice A4; doc/core/SPEC.md §43.4), sourced by bin/core-kernel (its $root, $work) for
+# `bin/core-kernel jvm-jar [--step N] [--shard I/N] | --record N`.
+#
+# The input is every .class entry of the frozen jar, read in place by its pin (test/oracle/frozen-jar.sha256; never fetched here).
+# --step N: every Nth class; --shard I/N: the classes I, I+N, ... (I from 1), so that a whole run is N short ones, each with its rows
+# in $work/jvm/rows-I-N.tsv. --record N: the N shards' rows joined, each class of the jar once, into
+# test/core/kernel/jvm-results.edn; without it a run is judged against the record (a method kept as an item, or a class not
+# identical, that the record does not name fails). GOMEMLIMIT 2GiB.
+
+jvm_jar_list() { # OUT
+  local jar names
+  . "$root/bin/lib/crops/frozen-jar.bash"
+  jar=$(crop_frozen_jar --no-fetch) || return 1
+  names=$(unzip -Z1 "$jar") || return 1
+  printf '%s\n' "$names" | grep '\.class$' | LC_ALL=C sort | awk -v j="$jar" '{ print $0 "\t" j "!" $0 }' > "$1"
+}
+
+# the rows that are not plain: a class not identical, or one with methods kept
+jvm_jar_exceptions() { awk -F'\t' '$2 != "pass" || $6 > 0 { print "  [\"" $1 "\" :" $2 " :" $3 " " $6 "]" }' "$@" | LC_ALL=C sort; }
+
+run_jvm_jar() {
+  local step=1 i=1 n=1 record= w=$work/jvm rows rc=0 rec=$root/test/core/kernel/jvm-results.edn k all
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --step) step=$2; shift 2 ;;
+      --shard) i=${2%/*}; n=${2#*/}; shift 2 ;;
+      --record) record=$2; shift 2 ;;
+      *) echo "core-kernel jvm-jar: [--step N] [--shard I/N] | --record N" >&2; return 2 ;;
+    esac
+  done
+  mkdir -p "$w"; jvm_jar_list "$w/jar.tsv" || return 1
+  if [ -n "$record" ]; then
+    all=(); for k in $(seq "$record"); do all+=("$w/rows-$k-$record.tsv"); done
+    cat "${all[@]}" > "$w/rows.tsv" || return 1
+    cmp <(cut -f1 "$w/rows.tsv" | LC_ALL=C sort) <(cut -f1 "$w/jar.tsv" | LC_ALL=C sort) || {
+      echo "core.jvm jar: the $record shards' rows are not the jar's classes, each once: no record" >&2; return 1; }
+    { printf '%s\n' ";; CRS23's class files (doc/core/SPEC.md §43.4; bin/core-kernel jvm-jar --record): every class of the frozen jar" \
+        ";; (test/oracle/frozen-jar.sha256) lowered to a unit, printed, read back, lifted and assembled to the same bytes. Generated:" \
+        ";; :classes, :identical, :methods (lowered), :kept (methods kept as repr/jvm's forms), and :other, each class not" \
+        ";; identical or with methods kept: [CLASS RESULT WHY KEPT]."
+      awk -F'\t' '{ p += $2 == "pass"; m += $5; k += $6 } END { printf "{:classes %d :identical %d :methods %d :kept %d\n :other [\n", NR, p, m, k }' "$w/rows.tsv"
+      jvm_jar_exceptions "$w/rows.tsv"; echo " ]}"
+    } > "$rec"
+    echo "core.jvm jar: recorded test/core/kernel/jvm-results.edn"; return 0
+  fi
+  rows=$w/rows-$i-$n.tsv
+  awk -v s="$step" -v i="$i" -v n="$n" '(NR - 1) % s == 0 && (NR - 1) % n == i - 1' "$w/jar.tsv" > "$w/list-$i-$n.tsv"
+  GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.jvm judge "$root" "$rows" "$w/list-$i-$n.tsv" \
+    2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2) || rc=1
+  if [ -f "$rec" ]; then
+    jvm_jar_exceptions "$rows" | grep -vxFf "$rec" | sed 's/^/   FAIL not in the record: /' | grep . && rc=1
+  fi
+  return $rc
+}

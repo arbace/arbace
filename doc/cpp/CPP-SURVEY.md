@@ -2891,7 +2891,7 @@ atomics; threads and the oracle's text are not cppi's alone (the proposals below
   its static assertion on ci). A computation in long double still differs (ci's double): the class `long-double` keeps its differ shapes.
 - **Float atomics** (`atomic-int`): a `float` or `double` atomic load, store, exchange and the compare-exchange loop's first load by the
   `_n` builtins on `unsigned`/`unsigned long`, the value bitcast; gcc's generic builtins do the same lock-free operation on 4 and 8 bytes,
-  and ci's read has the `_n` ones as macros (`arbace.cpp.run/ci-atomics`) while repr/c's `<builtin>` declares the generic ones without
+  and ci's read had the `_n` ones as macros (`arbace.cpp.run/ci-atomics`, gone at ci-atomics-1222: C's builder takes every one, doc/llvm/LOWER.md §11) while repr/c's `<builtin>` declared the generic ones without
   parameters. An integer `atomicrmw max/min` loop's first load is `_n` too. Left: an `x86_fp80` atomic (the class atomic-generic).
 - **va_arg over ci's va_list** (`va-field`, `va-field-macros`): each GEP into `%struct.__va_list_tag` by indices 0, K is the macro
   `cx$va_fK(ap, place)`; the lowered C defines them under `#ifndef` as the fields' addresses (gcc), ci's read defines them
