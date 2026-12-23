@@ -195,3 +195,8 @@ func Names() int {
 	len := func() int { return 0 }
 	return len()
 }
+
+// a parenthesized literal under && and ||: a literal holds no metadata
+func ParenLiterals(a bool) bool {
+	return a && (false) || (true)
+}

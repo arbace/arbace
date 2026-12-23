@@ -1,0 +1,95 @@
+#!/bin/bash
+# Whole real programs as machine code (doc/core/SPEC.md §47.11; CRS23 mach-real-arm64): an executable that arbace.kernel.asm.real built
+# (a compiler's assembler text at its pin, assembled and linked here with musl's libc.a) run on this processor and its unit on the evaluator,
+# case by case, with the same arguments, standard input and files; stdout, stderr, the status and the files left are compared.
+# Usage: bin/core-kernel asm-flat-real EXE UNIT CASES DATA [--native IMAGE] [--timeout SECONDS] [--only NAME,...]
+#          EXE the executable, UNIT its lowered unit (arbace.kernel.asm.real lower), CASES lines NAME<tab>STDIN<tab>ARG..., STDIN a file
+#          of the directory DATA or -, nothing; each case runs in a copy of DATA of its own, argv[0] a.out on both sides
+#          --native IMAGE: the evaluator runs the native emitter's image of the unit (tools/flatrun --native)
+#          --timeout: each run's limit, 600 seconds by default (a long run ends by it, a row of its own)
+# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/mach-real): rows.tsv (VERDICT NAME CPU-MS FLAT-MS COMPARED DETAIL, COMPARED the reference's bytes); exit 1 when a row is not equal.
+#   A row: equal, differs, faults (flatrun's own fault), timeout, or harness (the processor's side ended by timeout, coreutils or its own bash (named mach-real):
+#   no reference). The processor runs the program as a.out, as flatrun names it (the case progname of lua.cases prints it).
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+cd "$root" || exit 1
+ulimit -c 0
+export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
+[ $# -ge 4 ] || { echo "core-kernel asm-flat-real: EXE UNIT CASES DATA [--native IMAGE] [--timeout S] [--only NAME,...]" >&2; exit 2; }
+exe=$(realpath "$1") unit=$(realpath "$2") cases=$(realpath "$3") data=$(realpath "$4"); shift 4
+native='' limit=600 only=''
+while [ $# -gt 0 ]; do
+  case $1 in
+    --native) native=$(realpath "$2"); shift 2 ;;
+    --timeout) limit=$2; shift 2 ;;
+    --only) only=,$2,; shift 2 ;;
+    *) echo "core-kernel asm-flat-real: no option $1" >&2; exit 2 ;;
+  esac
+done
+w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/mach-real}
+case $w in *..*) w= ;; "$root"/.tmp/?*) ;; *) w= ;; esac
+[ -n "$w" ] || { echo "core-kernel asm-flat-real: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
+flat=$root/.tmp/core-flat/flatrun
+[ -x "$flat" ] || { echo "core-kernel asm-flat-real: no evaluator at $flat (bin/lib/core/flat-build --ensure)" >&2; exit 2; }
+rm -rf "${w:?}"; mkdir -p "$w"
+ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
+# run SIDE NAME STDIN ARGS...: the case on one side, in its own copy of DATA; SIDE.status, .out, .err, .ms, .files (each file's sha256)
+run() {
+  local side=$1 name=$2 in=$3; shift 3
+  local d=$w/$name/$side; mkdir -p "$d"; cp -r "$data"/. "$d/run"
+  local src=/dev/null; [ "$in" = - ] || src=$data/$in
+  local t0; t0=$(date +%s%N)
+  if [ "$side" = cpu ]; then
+    # the program named a.out, as flatrun names it; timeout keeps its own name (Alpine's is coreutils' multi-call binary, which goes by it)
+    (cd "$d/run" && exec timeout "$limit" bash -c 'exec -a a.out "$1" "${@:2}"' mach-real "$exe" "$@") < "$src" > "$d/out" 2> "$d/err"
+  elif [ -n "$native" ]; then
+    (cd "$d/run" && exec timeout "$limit" "$flat" --native "$native" "$unit" "$@") < "$src" > "$d/out" 2> "$d/err"
+  else
+    (cd "$d/run" && exec timeout "$limit" "$flat" "$unit" "$@") < "$src" > "$d/out" 2> "$d/err"
+  fi
+  echo $? > "$d/status"; ms "$t0" > "$d/ms"
+  (cd "$d/run" && find . -type f | sort | xargs -r sha256sum) > "$d/files"
+}
+# judge C E: the verdict of the processor's side C against the evaluator's E, in v, why and compared (the reference's bytes compared: its
+# stdout, stderr and the list of the files left; none compared is the harness's fault, never equal: main's harness rule 5)
+judge() {
+  local c=$1 e=$2
+  v=equal why='' compared=$(( $(wc -c < "$c/out") + $(wc -c < "$c/err") + $(wc -c < "$c/files") ))
+  # the harness's own words on the processor's side: no reference, whatever flat did
+  if grep -q '^\(timeout\|coreutils\|bash\|mach-real\)\( \|:\)' "$c/err"; then v=harness why="the processor's run: $(head -1 "$c/err" | cut -c1-200)"
+  elif [ "$compared" = 0 ]; then v=harness why="nothing of the reference compared"
+  elif [ "$(cat "$e/status")" = 124 ]; then v=timeout why="the evaluator's run passed $limit s"
+  elif grep -q '^flatrun: ' "$e/err"; then v=faults why=$(grep -m1 '^flatrun: ' "$e/err" | cut -c1-200)
+  elif [ "$(cat "$c/status")" != "$(cat "$e/status")" ]; then v=differs why="status $(cat "$e/status"), the processor's $(cat "$c/status")"
+  elif ! cmp -s "$c/out" "$e/out"; then v=differs why="stdout: $(cmp "$c/out" "$e/out" 2>&1 | head -1)"
+  elif ! cmp -s "$c/err" "$e/err"; then v=differs why="stderr: $(cmp "$c/err" "$e/err" 2>&1 | head -1)"
+  elif ! cmp -s "$c/files" "$e/files"; then v=differs why="the files left: $(diff "$c/files" "$e/files" | grep -m1 '^[<>]')"
+  fi
+}
+bad=0 n=0 first=''
+while IFS=$'\t' read -r -a f; do
+  [ ${#f[@]} -ge 2 ] || continue
+  case ${f[0]} in \#*) continue ;; esac
+  name=${f[0]} in=${f[1]} args=("${f[@]:2}")
+  [ -z "$only" ] || [[ $only == *",$name,"* ]] || continue
+  run cpu "$name" "$in" "${args[@]}"; run flat "$name" "$in" "${args[@]}"
+  c=$w/$name/cpu e=$w/$name/flat
+  judge "$c" "$e"
+  [ $v = equal ] || bad=1; n=$((n + 1)); [ -n "$first" ] || first=$name
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$v" "$name" "$(cat "$c/ms")" "$(cat "$e/ms")" "$compared" "$why" | tee -a "$w/rows.tsv"
+done < "$cases"
+echo "core-kernel asm-flat-real: $n cases, $(grep -c '^equal' "$w/rows.tsv" 2>/dev/null || true) equal, $(awk -F'\t' '{s += $5} END {print s + 0}' "$w/rows.tsv" 2>/dev/null) bytes of the reference compared"
+[ "$n" -gt 0 ] || bad=1
+# the reference's own controls, on the first case (main's harness rule 5): its stdout with a line more, and the program missing on the
+# processor's side, must each fail the judge by name
+if [ -n "$first" ]; then
+  cw=$w/.controls; rm -rf "$cw"; mkdir -p "$cw"
+  cp -r "$w/$first/cpu" "$cw/longer"; echo "a line the program never printed" >> "$cw/longer/out"
+  judge "$cw/longer" "$w/$first/flat"
+  if [ $v = differs ]; then echo "   ok   control: the reference with a line more: $v ($why)"; else echo "   FAIL control: the reference with a line more: $v"; bad=1; fi
+  exe=$cw/no-such-program w=$cw run cpu missing -
+  judge "$cw/missing/cpu" "$w/$first/flat"
+  if [ $v = harness ]; then echo "   ok   control: the program missing on the processor's side: $v ($why)"; else echo "   FAIL control: the program missing on the processor's side: $v"; bad=1; fi
+fi
+exit $bad

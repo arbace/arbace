@@ -1747,8 +1747,8 @@ emits no body of is no constructor. A priority that is no integer constant from 
 identifier too (`constructor (E)`; `((E))` is the constant). The checker keeps the attributes over a function's
 declarations (`note-fn-decl!`, `cdtors-key`), a fragment holds the unit's (`:cdtors`; the fragments' format 3), and a
 constructor counts as called for the unimplemented builtins above. A program linked without musl (no start code) is
-refused, class `no-libc`. arbace.cpp.run and arbace.rust.run still run their lowered `llvm.global_ctors` by a `_init` of
-their own, before the array. test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's
+refused, class `no-libc`. arbace.rust.run still runs its lowered `llvm.global_ctors` by a `_init` of its own, before the
+array (arbace.cpp.run did until llvm-composed-1223). test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's
 `cdtor-arrays-over-units`. gcc's run of ctor-dtor-order.c on the main host (2026-12-20) gives the same trace, the
 order's two quirks with it.
 

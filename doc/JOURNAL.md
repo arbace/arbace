@@ -1974,3 +1974,58 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Proof:** amd64's step at the merged head on this processor: 107 judged, 0 failed; seven linked programs give 0 on it, three runs each. arm64 on its processor and riscv64 on its interpreter: every signal row and control, 0 failed. A program without signals lowers to the same text as before.
 - **Named limits:** a signal raised again carries `kill`'s siginfo (every signal there is one today); a handler sees x87's state as at its start, not the interrupted code's (to be refused by name or made right in the next slice).
 - **Owed for the final proofs:** asm-flat-arm64 and asm-flat-sample whole, once after threads (crs23-clone-1223) are in too.
+
+## 2026-12-23 12:05 UTC: Real programs as machine code, part 1 (mach-real-arm64-1223), and a reader's guide to the core (spec-guide-1223)
+
+- **Lua 5.4.4 and zlib as machine code on the core's evaluator** is the aim; this part is what the first try taught. A call that is its function's last instruction is taken not to come back (a compiler's call of a function that never returns, also before padding), and one that does come back traps by that name. Twelve records of arm64 got meanings; switch tables of bytes and halfwords are found.
+- **`bin/lib/core/mach-real`** runs a real executable's cases on the processor and on the evaluator and compares output, errors, status and the files left; it counts the reference bytes it compared, and a missing program or an empty reference is a fault. Its own processor side had never run the program: found by a second reader.
+- **Found at the merge:** the x87 program that fell through a call into another function now traps by name; its row says so.
+- **Proof:** arm64 on its processor 0 failed; amd64 at the merged head 110 judged, the two rows of that program cured and judged again (12 judged, 0 failed); riscv64's sample at the merged head 0 failed.
+- **Open, on their own branches:** arm64's FPSR as state (Lua's next refusal), the lowering written function by function (Lua's needs more than 8 GB), amd64's Lua and zlib.
+- **doc/core/GUIDE.md**, 182 lines: what the core is, a map of the SPEC, where the code lies, ten commands to run by hand, its words. Overtaken statements of SPEC.md and BACKEND-PILOT.md are marked "(since ...)", none rewritten.
+- **The guide's reader found main red in three light checks** (core-python-sample's record, one unit not canonical, one arm64 row): being cured on main-red-1223; the light ones will run at each landing from then on.
+
+## 2026-12-23 12:25 UTC: The native templates of both processors judged by the machines' tables (crs23-a9b-1223), and one unsafe block back (c2r-e0133-1223)
+
+- **Every template of the native emitters is a unit of machine code** whose instructions are given their meaning by the machine dialect's tables (SPEC §48): amd64 812 of 916 templates judged and arm64 869 of 944, 0 wrong; the rest listed with a reason. 32 of 32 planted faults found on each.
+- **Found by it:** arm64's executables made a signaling float NaN quiet at every load, store and argument in memory, where gcc's moves keep the bits. Cured (CRS23-A9-B13): only what computes may change a NaN's bits; `floatmoves.c` gives gcc's 60 lines on both processors.
+- **Left as is, named:** a float widened to a double keeps a signaling NaN, where gcc's conversion quiets it: it has no node of its own (given to op-corners-1223).
+- **c2r:** the pass that tidies printed Rust dropped the `unsafe` round `&raw mut page.0`, an over-aligned static's field (rustc's E0133); `c2r-objects-judge path` passes again, every planted fault refused.
+- **Owed for the final proofs:** the templates' whole run on both processors (weekly), `native-exe-sample` whole.
+
+## 2026-12-23 12:27 UTC: Random Clojure programs over every Clojure road (clj-diff-1223)
+
+- **What runs:** a generator of Clojure programs and a judge that holds four roads (the evaluator, the core, c2j's forms, the core emitter's) to the frozen jar's recorded lines: `bin/core-kernel clojure-diff`, a step of its own (`core-clojure-diff`, full tier, 3 GiB, 2 min 26 s). 42 kept programs: 39 equal, 3 known by name, 0 faults; 34 of 34 planted faults caught.
+- **Cured here:** a reify whose code stands twice in a unit is one class again (each object holds its own copy's bodies); a reify of an analysis the compiler gave up is no longer emitted; an integer constant past 64 bits is no `int`; a NaN constant reads back.
+- **Held for the user's word (clj-long-1223, 9d082878f7):** a primitive hint's conversions as the JVM's, in the three places together, as ruled for after the goal; it also makes the evaluator refuse a mismatched `recur`.
+- **Not run at the merge:** `clojure-sample` and `clojure-emit` whole: the first builds the runtime again (12 GB, over 20 minutes) and stands on the final proofs' list; c2j's text of 13 namespaces is main's byte for byte.
+
+## 2026-12-23 12:46 UTC: Lowered machine code: a check already passed is not made again (mach-speed-1223)
+
+- **What it does:** arbace/kernel/asm/flat.ae's `passed-checks`: a row's trap whose condition reads cells and numbers alone, or a store's kept check, that every path into it has passed with none of its cells written since, is left out. A must walk over the function; a call, a system call, a place a jump through a register may land on and the entry know nothing.
+- **Measured:** 31% fewer evaluator steps at -O0 on the Mac's programs; the text shrinks by as much as the checks that go.
+- **The judge:** `:ends` rows compare the standard output whole; `:traps` rows whole where the processor ends by a signal too, else as a prefix; an empty verdict word is refused by name. Fixture mach-arm64-trap-out.s and its controls fail under the judge of before.
+- **Taken out before the merge:** the second cut (a cell given back that is already held, 42 to 50% of the gives): mach-speed-2-1223. The third is measured first.
+- **Judged:** asm-flat-amd64 on this processor at the merge: 111 judged, 0 failed (16 min on a host loaded near 60); arm64 and riscv64 whole on the Mac at cc2237f399, the lowered text of the six programs equal byte for byte since.
+
+## 2026-12-23 12:51 UTC: Random Go programs over every Go road (go-diff-1223)
+
+- **What runs:** a generator of Go programs and a judge that holds goi, the core's evaluator over the raised unit, the printed forms built by the pinned toolchain and goi's AOT text to Go's own output: `bin/core-kernel go-diff run --seeds LO-HI`; the kept programs are go_diff_sample, whose controls catch all 13 cures undone one by one. Whole output, status and the class of the error stream are compared; a line of no program is a fault; six mutants of the judge fail.
+- **Cured (13):** receive targets of a select that are elements, a literal sent in a select, `f(nil...)`, a three-clause loop's captured variables (the evaluator), `x++` on a type parameter, a nil interface's assertion message, `a && (false)` and an untyped rune past 64 bits in repr/go, a range function's body after a recovered panic, a nil function called before its arguments ran, types' texts in messages and instance names, two packages' types of one name taken for one type, struct tags and `chan (<-chan T)` in messages. The lowering's lookup of shared literals was superquadratic.
+- **From the next build only:** the runtime's cures (range functions, nil calls, tags and channels in messages) and the 64 stub slots of sort.Interface's signatures.
+- **The gate:** repr/go's reader tests run in the essential step repr-go-carry, 22 s, with a control that must fail.
+- **Left, recorded before:** reflect's own view of interface literals and of unnamed structs' embedded fields (GC71, GC127).
+- **Owed at the final proofs:** go-build, then `bin/goi test`, goi-check, repr-go's round trip, j2g-edge verify, seeds 4001 to 4300 without avoided shapes.
+
+## 2026-12-23 12:55 UTC: Lowered machine code: undefined bits are asked for, not guessed (crs23-undef-bits-1223)
+
+- **What it does:** a register or a flag that has no defined value where it is read is refused by name, or traps at the place where what follows needs it, instead of giving 0. The walk follows bits (a mask a cell), calls and returns to a fixpoint, and asks a system call what any function that may be a signal's handler reads.
+- **Limit, named in SPEC:** a handler that reads such a register's word out of its signal frame gets 0. A slice of its own after MXCSR's.
+- **Merged with mach-speed-1223:** one place, `statement`: both kept.
+- **Judged at the merge, on this processor and the emulator:** asm-flat-amd64 137 judged, 0 failed (17 min on a loaded host); riscv64's asm-flat-sample 112 judged, 0 failed; of arm64 the undefined, noreturn and switch rows on the branch, 27 judged, 0 failed. Arm64 whole goes with the end of the series (clone, MXCSR, FPSR, the spin's budget).
+
+## 2026-12-23 12:57 UTC: The composed LLVM road's constructors (llvm-composed-1223), and a scan for Go's narrow spills (go-scan-1223)
+
+- **llvm-composed-1223:** one list of a module's constructors and destructors for both roads (`arbace.cpp.lower/structors`), run by the link's arrays; several modules on `bin/llvmi run A.ll,B.ll`; a C module that calls atexit or `__cxa_atexit` checks; an exception out of a thread_local's destructor is kept; a global of `.init_array` is no longer left out without a word on the direct road. `bin/core-kernel llvm-composed` holds the direct road's fixtures on the composed one. Read by a non-author against clang and g++ on 16 programs: nothing of its own; two older faults given to its author (llvm-left-1223: more than 32 static objects with destructors, null constructor entries). In BACKEND-PILOT.md its decisions are CR12-P126 and P127.
+- **go-scan-1223:** `bin/narrowspill EXE | selftest`, amd64 and arm64: finds the shapes in which Go 1.27.1 miscompiles a narrow reload (P1, P2, P3 of the report go-rules-1223). Stage 0: 0 hits, 48 to 60 s. The 16 places the first scan found in the arm64 build were read: none is a miscompile. Not wired into `bin/seed`: that waits for the user's word on the scan. riscv64's shape (P4) is not covered.
+- **Owed at the final proofs:** `bin/cppi check` by the default route, `bin/llvmi check` with AOT, CR5's judge and cstruct over C's units, rsi's lists, the arm64 run of the new fixture; the Mac's whole arm64 executable under the scan.

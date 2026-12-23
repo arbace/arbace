@@ -57,13 +57,14 @@
 (def ^:private ^:dynamic *unit-classes*
   "While a Clojure unit loads: an atom {CLASS-NAME INFO} of the classes it defines (unit.class, obj.object), made at its load
   (CR9-9-D3 (a)): INFO {:class Class :reify BOOLEAN :fields {NAME [INDEX DESC KIND]} :op OP :bodies [VOLATILE ...]}. A name it
-  holds resolves to the unit's class, before the runtime's registry; a reify's name to the first of its copies."
+  holds resolves to the unit's class, before the runtime's registry."
   nil)
 
 (def ^:private ^:dynamic *unit-objects*
   "While a Clojure unit loads: each unit.class and obj.object operation's INFO, by the operation (an IdentityHashMap): the
   lowering copies a form it reaches from two places (a case's default, lower-case's dflt), so one reify's obj.object may be
-  in the unit twice, each copy a class of its own of the same name (the review's F1)."
+  in the unit twice: one class, as the code around it names it once, each copy's methods its own (an object holds its copy's bodies,
+  beside the frame they read; SPEC §33.15)."
   nil)
 
 (defn- unit-class
@@ -479,18 +480,18 @@
   *unit-classes* (by the name): each class made (its interfaces, its fields: a deftype's :fields, a reify's frame and, with
   :meta, its metadata), then each one's constructors and statics, its methods set to bodies filled when their regions are
   compiled (fill-bodies!). Two deftypes of one name are refused; two obj.object of one name (a reify the lowering copied) are
-  two classes."
+  one class, its methods run by the bodies its object holds."
   [uop]
   (let [ops (for [[_ o] (k/all-ops [uop]) :when (#{'unit.class 'obj.object} (k/op-name o))] o)
         ^java.util.IdentityHashMap objs *unit-objects*]
     (doseq [o ops]
       (let [a (attrs-of o) nm (:class a) reify (= 'obj.object (k/op-name o))
             fs (if reify
-                 (cond-> [["__frame" "Ljava/lang/Object;" "final"]] (:meta a) (conj ["__meta" "Larbace/lang/IPersistentMap;" "final"]))
+                 (cond-> [["__frame" "Ljava/lang/Object;" "final"] ["__bodies" "Ljava/lang/Object;" "final"]] (:meta a) (conj ["__meta" "Larbace/lang/IPersistentMap;" "final"]))
                  (:fields a))
             known (unit-class nm)]
         (when (and known (not (and reify (:reify known)))) (refuse "two classes of the unit named " nm))
-        (let [c (arbace.lang.Compiler$Dyn/defineClass nm (into-array Class (map class-named (:interfaces a))) (into-array String (map first fs)))
+        (let [c (if (and known (not= *control* "reify-copies")) (:class known) (arbace.lang.Compiler$Dyn/defineClass nm (into-array Class (map class-named (:interfaces a))) (into-array String (map first fs))))
               info {:class c :reify reify :op o :fields (into {} (map-indexed (fn [i [f d kind]] [f [i d kind]]) fs))}]
           (.put objs o (atom info))
           (when-not known (swap! *unit-classes* assoc nm info)))))
@@ -498,26 +499,27 @@
       (let [a (attrs-of o) nm (:class a) ia (.get objs o) {^Class c :class reify :reify} @ia ctl *control*]
         (if reify
           (do (arbace.lang.Compiler$Dyn/hideField c (int 0))
+              (arbace.lang.Compiler$Dyn/hideField c (int 1))
               (when (:meta a)
-                (arbace.lang.Compiler$Dyn/hideField c (int 1))
+                (arbace.lang.Compiler$Dyn/hideField c (int 2))
                 (arbace.lang.Compiler$Dyn/setMethod c "meta" (make-array Class 0) arbace.lang.IPersistentMap
-                                                    (fn [this] (arbace.lang.Compiler$Dyn/getField this (int 1))))
+                                                    (fn [this] (arbace.lang.Compiler$Dyn/getField this (int 2))))
                 (arbace.lang.Compiler$Dyn/setMethod c "withMeta" (into-array Class [arbace.lang.IPersistentMap]) arbace.lang.IObj
                                                     (if (= ctl "metakeeps")
                                                       (fn [this m] (arbace.lang.Compiler$Dyn/newInstance
-                                                                     c (object-array [(arbace.lang.Compiler$Dyn/getField this (int 0))
-                                                                                      (or (arbace.lang.Compiler$Dyn/getField this (int 1)) m)])))
+                                                                     c (object-array [(arbace.lang.Compiler$Dyn/getField this (int 0)) (arbace.lang.Compiler$Dyn/getField this (int 1))
+                                                                                      (or (arbace.lang.Compiler$Dyn/getField this (int 2)) m)])))
                                                       (fn [this m] (arbace.lang.Compiler$Dyn/newInstance
-                                                                     c (object-array [(arbace.lang.Compiler$Dyn/getField this (int 0)) m])))))))
+                                                                     c (object-array [(arbace.lang.Compiler$Dyn/getField this (int 0)) (arbace.lang.Compiler$Dyn/getField this (int 1)) m])))))))
           (deftype-statics! c a))
         (let [byname (java.util.HashMap.)
-              bodies (vec (for [[mn desc] (:methods a)]
+              bodies (vec (for [[i [mn desc]] (map-indexed vector (:methods a))]
                             (let [b (if (= ctl "arity")
                                       (or (.get byname mn) (let [v (volatile! nil)] (.put byname mn v) v))
                                       (volatile! nil))
                                   [ps ret] (method-types desc)]
                               (set-method! c mn ps ret (fn [this & args]
-                                                         (if-let [f @b] (f this args) (refuse "a method of " nm " run before its region was compiled"))))
+                                                         (if-let [f @(if reify (nth (arbace.lang.Compiler$Dyn/getField this (int 1)) i) b)] (f this args) (refuse "a method of " nm " run before its region was compiled"))))
                               b)))]
           (swap! ia assoc :bodies bodies))))))
 
@@ -718,11 +720,11 @@
       ;; a reify (CR9-9 (a)): an object of its class (made at the unit's load) holding the frame it is made in, a copy inside
       ;; a loop as a closure's (CR9-39 (b)), and its metadata nil; its methods' regions compiled here, over that frame
       "obj.object"
-      (let [^Class c (:class @(unit-object op))
+      (let [{^Class c :class bodies :bodies} @(unit-object op)
             meta? (:meta a)]
         (fill-bodies! cx op (fn [cf] (let [inv (:invoke cf)]
                                        (fn [this args] (inv (arbace.lang.Compiler$Dyn/getField this (int 0)) nil (cons this args))))))
-        (let [mk (fn [fr] (arbace.lang.Compiler$Dyn/newInstance c (if meta? (object-array [fr nil]) (object-array [fr]))))]
+        (let [mk (fn [fr] (arbace.lang.Compiler$Dyn/newInstance c (if meta? (object-array [fr bodies nil]) (object-array [fr bodies]))))]
           (if (and (:loop cx) (not (:live-frame cx)))
             (fn [^objects fr] (aset fr (int r) (mk (aclone fr))) nil)
             (fn [^objects fr] (aset fr (int r) (mk fr)) nil))))
