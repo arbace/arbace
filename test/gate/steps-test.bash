@@ -33,7 +33,8 @@ echo 1 > "$r/test/gate/epoch"; echo '{:caches []}' > "$r/test/gate/caches.edn"; 
 echo go-toy > "$t/goroot/VERSION"; echo p > "$t/goroot/src/p.go"; echo q > "$t/goroot/test/q.go"
 tree() { (cd "$t/goroot" && find "$@" -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-64); }
 echo "$(tree VERSION src)  go-toy" > "$r/seed/goroot.sha256"; echo "$(tree test)" > "$r/seed/goroot-test.sha256"; echo "seed0  x" > "$r/seed/arbace-seed-go.tar.xz.sha256"
-ln "$exe" "$r/target/seed/amd64/arbace" 2>/dev/null || ln -s "$exe" "$r/target/seed/amd64/arbace"; echo seed0 > "$r/target/seed/seed.sha256"
+# (a symbolic link: a hard link has stage 0's age, and a gate running in this checkout prunes .tmp/tmp of files older than two days)
+ln -s "$exe" "$r/target/seed/amd64/arbace"; echo seed0 > "$r/target/seed/seed.sha256"
 fake() { printf '#!/bin/bash\n%s\n' "$2" > "$r/bin/$1"; chmod +x "$r/bin/$1"; }
 fake markers-check 'echo "markers: ok"'
 fake seed 'case $1 in --kept) echo kept ;; --check) echo pinned ;; *) echo "stage 0 kept" ;; esac'
