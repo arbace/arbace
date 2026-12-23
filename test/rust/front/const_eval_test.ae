@@ -2,10 +2,12 @@
   "fault-classes-1223: the values of float constants, each against rustc's rule computed by hand: a literal and a conversion rounded once to
   their own type, IEEE's remainder, division and overflow, f16's arithmetic in f16, f128's refused by name (arbace.rust.front.build's
   float-const, arbace.rust.front.build-run's eval-promoted over a body of one operation); and an array length's integers, each operation
-  that drops bits in its operand's type (arbace.rust.front.collect's const-int-value).
+  that drops bits in its operand's type (const_len.rs, read, expanded, resolved, lowered and
+  collected by the front, its lengths rustc 1.99.1's).
 
     -main   exit 1 on a failing row"
-  (:require [arbace.rust.front.build :as build] [arbace.rust.front.build-run :as br] [arbace.rust.front.collect :as c]))
+  (:require [arbace.rust.front.build :as build] [arbace.rust.front.build-run :as br] [arbace.rust.front.collect :as c] [arbace.rust.front.expand :as ex]
+            [arbace.rust.front.resolve :as rs] [arbace.rust.front.lower :as lower] [arbace.string :as str]))
 
 (defn- ty [n] (list 'ty n (list (case (subs n 0 1) "f" 'float "i" 'int "u" 'uint) n)))
 (defn- size [n] (quot (parse-long (subs n 1)) 8))
@@ -27,12 +29,15 @@
 (defn- op [t o a b] (value t a t (list 'binop o '(copy (place 1)) (const* t b))))
 (defn- lit [s t] (let [[_ text _ [_ b]] (build/float-const s false (list 'float t))] [(format "%x" (biginteger b)) text]))
 
-;; an expression of eval-int*'s: a literal's text, [:as X T], [OP A B]
-(defn- expr [x]
-  (cond (string? x) {:kind :lit :lit {:symbol x}}
-        (= :as (first x)) {:kind :cast :expr (expr (second x)) :ty {:kind :path :path {:segs [{:ident (nth x 2)}]}}}
-        :else {:kind :binary :op (first x) :lhs (expr (second x)) :rhs (expr (nth x 2))}))
-(defn- length [x] (c/const-int-value (expr x)))
+;; the lengths of const_len.rs's statics by the front's own pipeline, native reader to collection: {name [length want]}
+(defn- lengths [file]
+  (let [src (slurp file) mc (atom {})
+        crate (binding [ex/*mark-crates* mc] (ex/expand-file file 2024 {}))
+        res-map (into {} (for [[_ s rs] (rs/resolve-crate crate {} {:source src :edition 2024})] [s rs]))
+        hir (lower/lower-crate crate res-map {:file file :mark-crates @mc :std-generics {}})
+        got (into {} (for [m (c/collect-crate hir res-map {} {:source src :edition 2024})] [(:def m) (:ty m)]))]
+    (vec (for [[_ nm el want more] (re-seq #"(?m)^static (L[0-9]+): \[(\w+).*//= ([0-9]+)(?:, (.*))?$" src)]
+           [nm (get got nm) (str "[" (or more el) "; " want "]")]))))
 
 (defn- rows []
   [["9007199791611905i64 as f32" (cast* "i64" "IntToFloat" "f32" 9007199791611905N) "5a000001"]
@@ -57,15 +62,10 @@
    ["1e-7f16" (first (lit "1e-7" "f16")) "2"]
    ["65519.9f16" (first (lit "65519.9" "f16")) "7bff"]
    ["1.5f16's text" (lit "1.5" "f16") ["3e00" "const 1.5f16"]]
-   ["300u32 as u8 as usize" (length [:as [:as "300u32" "u8"] "usize"]) 44N]
-   ["(0xF1u8 << 4) as usize" (length [:as ["<<" "0xF1u8" "4"] "usize"]) 16N]
-   ["(255u8 as i8 as i32 + 2) as usize" (length [:as ["+" [:as [:as "255u8" "i8"] "i32"] "2"] "usize"]) 1N]
-   ["(1 << 10) as usize" (length [:as ["<<" "1" "10"] "usize"]) 1024N]
-   ["1 << 40" (length ["<<" "1" "40"]) 1099511627776N]
    ["0.1f128" (first (lit "0.1" "f128")) "3ffb999999999999999999999999999a"]])
 
 (defn -main [& _]
-  (let [rs (rows) bad (remove (fn [[_ got want]] (= got want)) rs)]
+  (let [rs (into (rows) (lengths "test/rust/front/const_len.rs")) bad (remove (fn [[_ got want]] (= got want)) rs)]
     (doseq [[w got want] bad] (println "FAIL" w "is" (pr-str got) "want" (pr-str want)))
     (println (str "const-eval: " (count rs) " rows, " (count bad) " failing"))
     (shutdown-agents)
