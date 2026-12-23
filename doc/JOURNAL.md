@@ -2701,3 +2701,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The held command:** on 2026-12-23 at 15:22 UTC the harness's permission check denied the branch's agent one command in its own worktree (delete its scratch file test/mlir/x-tmp.bash, commit a one-line cure of test/mlir/aot-cache-test.bash, merge main, three light checks). Nothing was retried; the user allowed it as written the same evening, and the main session ran it then.
 - **At the merge:** steps.edn's lists joined as sets (main's plus what the branch added); test/c/gcc-tarball-test.bash, new on main, has its row; elsewhere-test's list, switches-test and aot-cache-test (six cases in one run, 11 minutes) pass there. The merge of main was read by nobody else.
 - **Not run:** steps-test whole at the last head (103 checks passed at fbd0fae189); the light essential steps once through `--steps`; bin/gate-tests whole; core-resume and java-runner (weekly). Owed to the proofs. What a step sees has changed, so passes recorded before are of another environment: the epoch moves with gate-steps-keys-1223.
+
+## 2026-12-23 23:44 UTC: prov build of a C program that calls libc works again: a conversion the link takes out leaves the origins table too (prov-origins-1223)
+
+- **The red** came with ci-call-types (6560e17b40): a call into another unit carries a conversion that the link takes out of the text when both sides agree in width; the fragment's table of origins still counted it, so a line with such a call no longer matched its table and attach-origins refused it (loud; no wrong origin was given).
+- **Cure** (arbace/c/build.ae): conv-widths says which lists it took out, link-text takes the same out of the line's origins. The text of no program changes, so no record moves.
+- **A new step,** core-prov-origins (--full, 27 s on arm64 with its forms cached): counts on every line of two programs with libc and four of the kernel's; its control fails as it must.
+- **Read by a non-author at d5ffe01ac4:** no finding. The reader aligned each line's origins with a build that keeps every conversion, over 30 to 48 of them on one line and in every place C allows one. The merge with c-static-order-1223 (two neighbouring lines of the link) was made by the main session and read by nobody else.
+- **Run at that head, on arm64:** the step (9 judged), the compile check of 41 sources, 0 failed. Not run after the merge: the step itself.
+- **Seen beside it, open:** ci takes `static unsigned v = f (1);`, which gcc refuses: c-silent-4.
+- Built as recommended, not ruled by the user.
