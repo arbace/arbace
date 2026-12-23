@@ -444,8 +444,8 @@ of the corpus `chez-mats`), and main's run of Chez 10.3.0 at its pin (`tools/sch
 As built. The runtime marks an immutable string, vector or bytevector (`RO`; `$immutable!` and `$immutable?`, primitives of
 `(psyntax system $all)` that (chezscheme)'s makers and predicates use), and every mutator checks the mark with Chez's message and
 its own name: `string-set!`, `string-fill!`, `string-truncate!` (now in place, the runtime's), `substring-fill!`, `string-copy!`'s
-destination, `get-string-n!`, `vector-set!`, `vector-fill!`, `vector-sort!`, the bytevector setters, `bytevector-copy!`,
-`bytevector-fill!` and `get-bytevector-n!`. `symbol->string` makes the symbol's string once. Literals stay mutable, one object,
+destination, `vector-set!`, `vector-fill!`, `vector-sort!`, the bytevector setters, `bytevector-copy!` and
+`bytevector-fill!` (`get-string-n!`, `get-bytevector-n!` and `vector-copy!` checked it too until immut-table, below). `symbol->string` makes the symbol's string once. Literals stay mutable, one object,
 interpreted and compiled. An fxvector is the runtime's `Fxvector` (fixnums): `fxvector?`, `fxvector`, `make-fxvector`,
 `fxvector-length`, `-ref`, `-set!`, `->list`, `list->fxvector`, `fxvector-copy` and `fxvector-fill!` are primitives, and
 `fxvector-copy!` and `$fxvector-ref-check?` (chezscheme)'s over them; `equal?` compares two element by element; the printer
@@ -466,8 +466,8 @@ compiled as a constant reads back mutable (`ReadAOT`); the class `:mats-chez-imm
 
 The review of crops-silent-3 (S1 to S4), built as recommended, not ruled by the user, from 5_6.ms, bytevector.ms and 6.ms's
 mats: `vector->immutable-vector` of an empty mutable vector returns the empty immutable one and leaves its argument (and the
-empty literal `'#()`) mutable, where it marked the argument itself; `vector-copy!` refuses an immutable destination under its
-own name, as `string-copy!`, even with nothing to copy; `vector-set-fixnum!`, `vector-cas!` and the 24- to 56-bit bytevector
+empty literal `'#()`) mutable, where it marked the argument itself; `vector-copy!` refused an immutable destination (wrong:
+Chez writes into it, immut-table below); `vector-set-fixnum!`, `vector-cas!` and the 24- to 56-bit bytevector
 setters refuse an immutable object with Chez's `~s is not a mutable vector` (bytevector) under their own names (`vector-cas!`'s
 message was not a format string); the reader's `#vfx(`, `#vfl(`, `#Nvu8(` and `#N(` errors are Chez's words, `non-fixnum found
 in fxvector`, `non-flonum found in flvector`, `too many fxvector elements supplied` (flvector, bytevector, vector), each
@@ -478,3 +478,24 @@ many gensyms are made before; `regress-test`'s row). Over the seven files the ma
 53 to 37) across crops-silent-3 and its review; over the ten, from 208 of 370 to 226 (failing: 59 to 41). The class
 `:mats-chez-immutable-typed` holds 24 items, named in its why. The earlier sentence's 144 and 39 were the seven files before
 the review, with bytevector.ms and 5_7.ms (which crops-silent-3 moved, 34 clauses) left unrecorded.
+
+immut-table (main's ruling, 2026-12-23: si follows Chez, silent writes included). `si/immut-table`
+(`test/scheme/si/programs/immut-table.sps`) calls every mutator of Chez's strings, vectors and bytevectors on a fresh immutable
+object, with n = 0 and a wrong index too, and prints what each did and the object after; its golden is Chez 10.3.0's run of the
+same file at its pin (main, `--program`, queue 72fb4a4db7), never si's. Chez refuses under the mutator's own name everywhere
+but in five procedures, which write into the immutable object silently, as Chez's own behaviour: `vector-copy!` (n = 0 included;
+its range still checked first, `index 9 + count 1 is beyond the end of #(3 1 2)`), `get-string-n!`, `get-string-some!`,
+`get-bytevector-n!` and `get-bytevector-some!`. `vector-set-fixnum!` asks for the fixnum before the mutability (`a is not a
+fixnum`); `vector-sort!` refuses an immutable vector of one element and of none, and `vector-fill!` the empty immutable one.
+As built: `vector-copy!`'s copy is the runtime's `$vector-copy-into!` (which never asks for the mark), `get-string-n!` and
+`get-bytevector-n!` no longer check it, `get-string-some!` and `get-bytevector-some!` are new, (chezscheme)'s over the `-n!`
+ones (built as recommended, not ruled by the user: on si's string and bytevector ports they read the same), and
+`bytevector-truncate!` is new, in place, refusing an immutable bytevector, n = 0 returning the empty bytevector and leaving its
+argument (bytevector.ms's `bytevector-truncate!` 16, Chez's); `format-condition?` is new, true of a condition whose message
+holds a format directive (built as recommended, not ruled by the user). Chez's optimizer may make one object of
+`(vector->immutable-vector (vector 3 1 2))`, and a silent `vector-copy!` then changes every later use; si makes a fresh one each
+time (the table computes the vector's last element at run time, so that Chez's run has no such sharing either). The row's calls
+hold no quote: `display` abbreviates quote forms in Chez (`'a`), and si's does not yet (a separate finding). `si/chez-mutators`'s
+golden is now Chez's run of it (it had been si's, against the rule). The mats of `5_6`, `5_7`, `6`, `bytevector`, `io`, `misc`,
+`primvars` and `unix` recorded again: `bytevector.ms` 65 to 67 passing (`bytevector-truncate!` runs), `5_6.ms` 32 to 31 (its
+`vector-sort!` 16, the timing clause of `:mats-timing`, over its 20 s at the host's load of 10 to 12).

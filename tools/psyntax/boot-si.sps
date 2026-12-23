@@ -116,7 +116,9 @@
     ;; crops-silent-3: Chez's fxvectors, a type of their own, the immutable strings, vectors and bytevectors' mark, string-truncate! in
     ;; place, go/arbace/scm/prim_vector.ae
     fxvector? fxvector make-fxvector fxvector-length fxvector-ref fxvector-set! fxvector->list list->fxvector fxvector-copy fxvector-fill!
-    $immutable! $immutable? string-truncate!))
+    $immutable! $immutable? string-truncate!
+    ;; crops-silent-3's immut-table: bytevector-truncate! in place
+    bytevector-truncate! $vector-copy-into!))
 
 (define (library-exports name) (environment-symbols (environment name)))
 

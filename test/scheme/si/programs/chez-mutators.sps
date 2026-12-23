@@ -1,6 +1,7 @@
 ;; crops-silent-3's review (S1, S2): an empty mutable vector stays mutable after vector->immutable-vector (Chez's returns an
 ;; immutable copy, never its argument marked); the mutators of immutable vectors and bytevectors raise Chez's "~s is not a mutable
-;; vector" (bytevector) under their own names, vector-copy! with nothing to copy too (as string-copy!). The reader's
+;; vector" (bytevector) under their own names; vector-copy! writes into an immutable destination, as Chez's does (main's run of this program
+;; under Chez 10.3.0 gave the golden: Chez refuses none of it, n = 0 included). The reader's
 ;; fxvector, flvector and bytevector errors (S3) are TestReadChezLexical's rows and 6.ms's mats (Chez's lexical mode only).
 (import (chezscheme))
 (define (show x) (write x) (newline))
