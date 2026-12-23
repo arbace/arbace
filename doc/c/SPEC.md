@@ -2535,11 +2535,15 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 - **Page protections** are kept (leftovers row 53, page-protect-run): `mmap`'s `prot` and `mprotect`'s, as x86 reads them (no
   `PROT_READ`, `PROT_WRITE` or `PROT_EXEC`: no access; no `PROT_WRITE`: read-only; else read-write). A store into a read-only
   page and any access to a `PROT_NONE` page is a SIGSEGV at the first byte refused, its `si_code` `SEGV_ACCERR` (an unmapped
-  byte's `SEGV_MAPERR`; a store into the static read-only storage `SEGV_ACCERR` too); a handler that cures it by `mprotect` and
-  returns has the access made again (the 12-22 sweep's run/a13.c, rvclr-a13.c: 5). `mprotect` splits a mapping it covers in
-  part, answers `EINVAL` for an address not page-aligned and `ENOMEM` at the first unmapped page, the pages before it changed,
-  as Linux; a system call's buffer in a page it may not write (or read) is its short count or `EFAULT` as above. The limit:
-  `mremap` moves a mapping into a new read-write one.
+  byte's `SEGV_MAPERR`; a store into the static read-only storage `SEGV_ACCERR` too); a handler that cures it by `mprotect`
+  and returns has the access made again (the 12-22 sweep's run/a13.c, rvclr-a13.c: 5). `mprotect` splits a mapping it covers
+  in part and answers as Linux's do_mprotect_pkey, in its order (mprotect-edges-run, the review of ccdadab15a, L1 and M2):
+  `EINVAL` for both `PROT_GROWSDOWN` and `PROT_GROWSUP`, then for an address not page-aligned; 0 for a length of 0; the length
+  rounded up to whole pages (a length of 1 protects the page), `ENOMEM` for an end that wraps; `PROT_SEM` accepted, any other
+  bit past `PROT_READ`, `PROT_WRITE` and `PROT_EXEC` `EINVAL`, a single GROWS bit too (no mapping of crt's grows); `ENOMEM` at
+  the first unmapped page, the pages before it changed; a system call's buffer in a page it may not write (or read) is its
+  short count or `EFAULT` as above. A growing `mremap` moves the mapping's protection with its pages; a range of two
+  protections (two mappings to Linux) is `EFAULT` (mremap-protect-run, the review of ccdadab15a, M1).
 - **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as
   `SIGSEGV`. Frames are allocated downward; comparing addresses of different objects is undefined (§13).
 - **Object representations** are bytes (6.2.6): a `char *` walk over any object, `memcpy` of structs

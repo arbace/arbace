@@ -452,12 +452,25 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.lseek s (fdArg a1) (conv int64 a2) (conv int (conv int32 a3)))))
       (case [9]
         (return (.mmap s a1 a2 a3 a4 (fdArg a5) a6)))
-      (case [10] ; mprotect: the pages' protection kept (Mem.Protect, leftovers row 53)
+      (case [10] ; mprotect: the pages' protection kept (Mem.Protect, leftovers row 53), its checks in do_mprotect_pkey's order
+        (when (== (bit-and a3 0x3000000) 0x3000000) ; PROT_GROWSDOWN and PROT_GROWSUP
+          (return (- eINVAL)))
+
         (when (!= (% a1 PageSize) 0)
           (return (- eINVAL)))
 
+        (when (== a2 0)
+          (return 0))
+
         (let [n (pageUp a2)]
-          (when (< (.Protect m a1 n a3) n)
+          (when (<= (+ a1 n) a1) ; the end wraps
+            (return (- eNOMEM)))
+
+          ;; PROT_SEM (8) accepted; any other bit EINVAL, GROWS* too (no mapping of crt's grows; the review of ccdadab15a, L1)
+          (when (!= (bit-and a3 (bit-not (conv uint64 0xf))) 0)
+            (return (- eINVAL)))
+
+          (when (< (.Protect m a1 n (bit-and a3 7)) n)
             (return (- eNOMEM))))
 
         (return 0))
