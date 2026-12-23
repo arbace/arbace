@@ -2631,3 +2631,14 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Open, found by that last reading, cured next on its own branch:** AS1: clang's own x86-64 layout names the address spaces 270 and 271 with 32-bit pointers, and a pointer of such a space is still counted at 64 bits (by reading, not run; clang makes them only for `__ptr32` and `__ptr64` under -fms-extensions); D2d: a getelementptr of a 64-bit space is refused when its element type names another space; C3: a sentence on the data layout's refusal.
 - **Not run at this head:** the composed path whole and llvm-direct's whole list: owed to the proofs. At dd114891f1 a scoped llvm-direct run had 124 checks ok, 0 failed, and the compile check 54 sources, 0 failed (the Mac's report). At the merge with main: main's light checks only.
 - Built as recommended, not ruled by the user. SPEC §59.
+
+## 2026-12-23 22:57 UTC: Signals of machine programs taken as Linux takes them, and queued signals (mach-signals-1223)
+
+- **Two silent faults of main, found by a reader of c-silent-2-1223:** crt handed a signal to the machine program's dispatcher and took that call's return for the handler's. So the old mask came back before the handler had run: a held signal whose action is the default ended the program first, and an action with SA_RESETHAND raised again gave 140. And crt kept one bit a signal: a real-time signal sent three times ran once, without its value.
+- **Now:** the frame's mask stays until rt_sigreturn, what waits is delivered then by get_signal's rules; a queue for the process and one for each thread (go/arbace/crt/sigqueue.ae), with siginfo and RLIMIT_SIGPENDING, for ci's C programs too. rt_sigaction and rt_sigprocmask refuse a size that is not 8.
+- **Rows:** sigqueue, siglimit, sigreset, sigdefault on amd64, riscv64 and arm64, with controls; all four fail on main's sources. In C: test/c/run/sigqueue-rt.c, interpreted and compiled.
+- **Read by a non-author** at 59168661c5: three findings, one of them a private size that a C program could pass; the cures (22ae0263b5) read again by the same reader: can land; 80 random machine programs with signal 64 equal to the processor, 200 random C programs equal. The merges of main on the branch were not read again.
+- **Run:** the whole tables at 8ce5d409df: amd64 329, riscv64 206, arm64 236 judged, 0 failed; the compile check of flat and run. Not run again after main's last merge (65454ff40c). **Not run:** the arm64 processor's side, ci's whole run corpus (owed once, at the head with c-silent-2-1223).
+- **Open:** a C program that names a function of its own `mach$signal` (gcc accepts it) switches the machine mode on.
+- **Named limits:** the count for RLIMIT_SIGPENDING is this program's, not the user's; rt_sigqueueinfo to a child of a C program is ENOSYS; frames of one batch stand at the same stack pointer.
+- Built as recommended, not ruled by the user.
