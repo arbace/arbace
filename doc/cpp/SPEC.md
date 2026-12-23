@@ -1119,6 +1119,27 @@ int main() { printf("%d\n", (int)sizeof(f<P>(0))); }
 The checker (`arbace.repr.cpp.diag`) judges it; it alone keeps the friend declarations the judgment needs. Deleted functions,
 missing members, rvalues and const operands are judged in both.
 
+**Other operands of a substitution** (the review of fault-classes-2-1223: 308 rows, `X` over a type `A` in `decltype(X)`; 48 answered
+wrongly, the 260 right ones `test/cpp/codegen/expression-operands.cpp`). Eleven are access, above. Counted as well-formed and not so:
+
+- a type formed of `A` that does not exist: `A *` and `A[2]` of a reference, `A &` of void, a function returning a function or an array,
+  `A *` and `A &` of a function type with a cv-qualifier, `int A::*` of a type that is no class;
+- `sizeof` of void, of an incomplete class, of a function and of an array of unknown bound;
+- `(A)0`, `static_cast<A>(0)`, `A(1)` and `A{1}` for `A` = `int &`, `A{1}` for a pointer and for an unscoped enumeration, `new A` of a
+  const int and of an array of unknown bound, `A{}` of a class with a reference or const member left without an initializer;
+- `static_cast` from a pointer to an integer or to an unrelated pointer, `reinterpret_cast` to an integer from an integer type or a
+  double, `const_cast` to a reference to another type;
+- `x[0]` of an int, of a `void *` and of a pointer to an incomplete class, `+ 1` to the last, `++` of an array, `&x.b` of a bit-field,
+  `delete` of a pointer to function.
+
+The reverse, `A{1}` of an array type, counts as ill-formed and is not. `__is_constructible(D, B)`, where D inherits the constructors
+of its base B, is 1 and should be 0 ([over.match.funcs.general]/8): D's implicit copy constructor is chosen.
+
+**Alignments.** A `#pragma pack` written in a header is not seen, in the header or after it (`pack(push, 1)` in one header and
+`pack(pop)` in another: 8 bytes for g++'s 5); one written in the main file holds in the headers it includes. A member less aligned than its
+type, by packed, `#pragma pack` or a typedef's lower `aligned`, is refused by name, as is an enumeration with an alignment of its own;
+`__attribute__((packed))` is refused so even where every member lies at a multiple of its alignment.
+
 ## 16. Coverage
 
 The language, clause by clause (ISO/IEC 14882:2024 clause 5 to 15 and annex A), against the forms; "form" means §6-§9 of

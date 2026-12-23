@@ -2478,15 +2478,20 @@
 (defn- attr-align
   "The alignment the attribute nodes of declaration `n` give: the strictest of its alignas ([dcl.align]: a type's or a constant's) and
   GNU's aligned (without an argument the target's largest alignment, 16 on x86-64, as GCC documents it and clang's TargetInfo's
-  getDefaultAlignForAttributeAligned), or nil. A pack expansion's is not taken."
+  getDefaultAlignForAttributeAligned), or nil. A pack expansion's is each element's ([dcl.align]/1)."
   [scope n]
-  (when-let [as (seq (concat (keep :_arg (remove #(re-find #"\.\.\.\s*$" (str (:_arg %))) (filter #(= "AlignedAttr" (:kind %)) (:inner n))))
+  (when-let [as (seq (concat (mapcat (fn [a] (if-let [[_ pat] (re-find #"(?s)^(.*?)\.\.\.\s*$" a)]
+                                               (if-let [ss (when-let [h (:pack-scopes @hooks)] (h scope (distinct (re-seq #"[A-Za-z_]\w*" pat))))]
+                                                 (map #(vector % pat) ss)
+                                                 (when-not (checking?) (fail :align "an alignment of a pack expansion: alignas(" a ")")))
+                                               [[scope a]]))
+                                     (keep :_arg (filter #(= "AlignedAttr" (:kind %)) (:inner n))))
                              (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"aligned" "__aligned__"} (:_gnu a)))]
-                               (let [x (some-> (:_arg a) str/trim)] (if (seq x) x "16")))))]
-    (apply max (for [a as]
-                 (long (or (parse-long (str/trim a))
+                               (let [x (some-> (:_arg a) str/trim)] [scope (if (seq x) x "16")]))))]
+    (apply max (for [[scope a] as]
+                 (long (or (some-> (re-matches #"\s*(\d+)[uUlL]*\s*" a) second parse-long)
                            (try (let [t (resolve-type scope a)] (max (abi/align-of t) (long (or (typedef-align scope a) 1)))) (catch arbace.lang.ExceptionInfo _ nil))
-                           ((:const-bound @hooks) scope a)))))))
+                           ((:const-bound @hooks) scope (list 'cpp/text a))))))))
 
 (defn- typedef-align
   "The alignment a typedef's own aligned attribute gives the type written `qt` (GNU's: the type has none, the name does), or nil."
@@ -2497,7 +2502,10 @@
         (some :talign (try (if (= 1 (count ps)) (lookup scope (first ps)) (lookup-qualified scope ps)) (catch arbace.lang.ExceptionInfo _ nil)))))))
 
 (defn- var-attr-align "The alignment variable declaration `n` gives its object: its own, its typedef's, or nil." [scope n]
-  (let [a (attr-align scope n) t (typedef-align scope (get-in n [:type :qualType]))] (if (and a t) (max (long a) (long t)) (or a t))))
+  (let [a (attr-align scope n) t (typedef-align scope (get-in n [:type :qualType]))
+        ;; (a typedef's less than its type's: the object keeps the type's, which its loads and stores take)
+        t (when t (max (long t) (long (or (try (abi/align-of (resolve-type scope (get-in n [:type :qualType]))) (catch arbace.lang.ExceptionInfo _ nil)) 1))))]
+    (if (and a t) (max (long a) (long t)) (or a t))))
 
 (defn- gnu-packed? [n] (boolean (some #(and (= "NativeAttr" (:kind %)) (#{"packed" "__packed__"} (:_gnu %))) (:inner n))))
 
@@ -2522,28 +2530,43 @@
       false)))
 
 (def ^:dynamic *packs*
-  "The unit's #pragma pack directives, {FILE [[OFFSET ALIGNMENT-or-nil] ...]} in order (pack-states'), the main file's under nil."
+  "The unit's #pragma pack directives, {FILE [[[OFFSET ALIGNMENT-or-nil] ...] ...]}, a list for each time the file was entered, in order
+  (pack-states'), the main file's under nil."
   nil)
 
 (defn pack-states
-  "`#pragma pack`'s state after each directive of a file, [[OFFSET ALIGNMENT-or-nil] ...], from [[OFFSET TEXT] ...] (the GCC manual's
-  \"Structure-Layout Pragmas\": pack(n), pack(), pack(push), pack(push, n), pack(pop))."
-  [ds]
-  (first (reduce (fn [[out cur st] [off text]]
-                   (if-let [[_ a] (re-find #"^\s*#?\s*(?:pragma)?\s*pack\s*\(([^)]*)\)" (str text))]
-                     (let [xs (vec (remove str/blank? (map str/trim (str/split a #",")))) n (some parse-long xs)
-                           n (when (and n (pos? (long n))) n)
-                           [cur st] (cond (= "push" (first xs)) [(or n cur) (conj st cur)]
-                                          (= "pop" (first xs)) (if (seq st) [(or n (peek st)) (pop st)] [(or n cur) st])
-                                          :else [n st])]
-                       [(conj out [off cur]) cur st])
-                     [out cur st]))
-                 [[] nil ()] ds)))
+  "*packs* of the unit's events in the preprocessor's order, [:enter FROM OFFSET PATH] a file entered and [:pack FILE OFFSET TEXT] a
+  directive (the GCC manual's \"Structure-Layout Pragmas\": pack(n), pack(), pack(push), pack(push, n), pack(pop)); one state for them
+  all: a header is laid out as its includer says, and what a header leaves holds after its #include."
+  [evs]
+  (let [note (fn [out f x] (update out f (fn [segs] (let [segs (or segs [[]])] (conj (pop segs) (conj (peek segs) x))))))
+        ;; the files entered and not left, [FILE OFFSET-of-its-open-#include], the innermost last
+        back (fn [in f] (let [i (last (keep-indexed (fn [i [g]] (when (= g f) i)) in))] (if i (subvec in 0 (inc (long i))) (conj in [f nil]))))]
+    (loop [[[k f off x] & more :as evs] (seq evs) in [[nil nil]] cur nil st () out {nil [[]]}]
+      (cond
+        (empty? evs) out
+        (= :enter k) (let [in (back in f)]
+                       (recur more (conj (assoc-in in [(dec (count in)) 1] off) [x nil]) cur st (update out x (fnil conj []) [[-1 cur]])))
+        :else
+        (if-let [[_ a] (re-find #"^\s*#?\s*(?:pragma)?\s*pack\s*\(([^)]*)\)" (str x))]
+          (let [xs (vec (remove str/blank? (map str/trim (str/split a #",")))) n (some parse-long xs)
+                n (when (and n (pos? (long n))) n)
+                [cur st] (cond (= "push" (first xs)) [(or n cur) (conj st cur)]
+                               (= "pop" (first xs)) (if (seq st) [(or n (peek st)) (pop st)] [(or n cur) st])
+                               :else [n st])
+                in (back in f)]
+            (recur more in cur st (reduce (fn [out [g o]] (note out g [o cur])) (note out f [off cur]) (filter second (pop in)))))
+          (recur more in cur st out))))))
 
 (defn- pack-at "The #pragma pack alignment in force at the end of class node `n`, or nil." [n]
   (when (seq *packs*)
-    (let [e (get-in n [:range :end]) f (or (:file e) (get-in n [:range :begin :file])) off (:offset e)]
-      (when off (second (last (take-while #(< (long (first %)) (long off)) (or (get *packs* f) (when-not (header-node? n) (get *packs* nil))))))))))
+    (let [e (get-in n [:range :end]) f (or (:file e) (get-in n [:range :begin :file])) off (:offset e)
+          segs (or (get *packs* f) (when-not (header-node? n) (get *packs* nil)))]
+      (when off
+        (let [vs (distinct (for [seg segs] (second (last (take-while #(< (long (first %)) (long off)) seg)))))]
+          (if (next vs)
+            (when-not (checking?) (fail :packed "a class of a file included under two #pragma pack states"))
+            (first vs)))))))
 
 (defn- member-align
   "Member `k`'s facts for abi's layout ({} when it has none): :align its own, :talign its typedef's, :packed, :pack #pragma pack's
@@ -2556,7 +2579,7 @@
       ta (assoc :talign ta)
       pa (assoc :packed true)
       pk (assoc :pack pk)
-      (and (or pa pk) (not (checking?))) (assoc :strict true))))
+      (and (or pa pk ta) (not (checking?))) (assoc :strict true))))
 
 (defn- init-kid
   "A variable declaration's initializer node: its first child that is not an attribute (__attribute__((init_priority(N)))
@@ -2930,7 +2953,9 @@
   "Whether the refusal `e` is by its message surely the program's own error, sure-failure?'s list, whoever analyzes."
   [e]
   (let [m (str (ex-message e))]
-    (boolean (and (or (and (not (checking?)) (re-find #"^codegen: (\+\+ of an rvalue|& of an rvalue|assignment to an rvalue|assignment of a const object|no default constructor)" m))
+    (boolean (and (or ;; (fault-classes-1223: asked-type!'s, and operands of void or of no object type)
+                      (re-find #"^codegen: (not well-formed: |void value not ignored as it ought to be|no size for :void|cannot delete a function|invalid cast from type .*: casts away qualifiers|conversion from \{.*\} to \{:k :fn,)" m)
+                      (and (not (checking?)) (re-find #"^codegen: (\+\+ of an rvalue|& of an rvalue|assignment to an rvalue|assignment of a const object|no default constructor)" m))
                       (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|narrowing conversion of '[^']*' to the template parameter's type|incomplete type '[^']+' used in nested name specifier|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template|invalid operands of types '[^']*' and '[^']*' to binary 'operator|cannot index an empty pack|pointer of type 'void \*' used in arithmetic|pack index is out of range|pack index is negative|too few arguments to function '__builtin_speculation_safe_value'|operand type '[^']*' is incompatible with argument 1 of '__builtin_speculation_safe_value')" m))
                   (not (re-find #":k :(auto|dep|tparam)" m))))))
 
@@ -3962,7 +3987,7 @@
                                   (:methods (abi/cls k))))
                     (rest (distinct (all cid))))))))))
 
-(defn- cx-abstract-type
+(defn cx-abstract-type
   "The abstract class's name when the type `t` (an array of it too) is an abstract class type, else nil."
   [t]
   (let [u (loop [u t k 0] (if (and (map? u) (abi/arr? u) (< k 8)) (recur (:of u) (inc k)) u))]
@@ -4211,6 +4236,8 @@
             ;; (h-cpp-consteval, the checker: the initializer's errors at the definition)
             (upd-var! old assoc :cx-range (:range n)
                       :cx-constinit (boolean (or (:cx-constinit (var* old)) (and (not (:constexpr n)) (:_constinit n))))))
+          ;; (fault-classes-1223: an alignment written on the definition alone, [dcl.align]/6: `alignas(128) char S::s;`)
+          (when-let [a (var-attr-align home n)] (upd-var! old update :align (fnil max 1) a))
           (if init
             ;; (cpp-rt-own: a static data member's initializer is in its class's scope, [class.static.data]/3 (C++23
             ;; [class.static.data]/2): locale_facets.cc's `const money_base::pattern money_base::_S_default_pattern = { {symbol,
@@ -4415,6 +4442,10 @@
                                   n)
                     abi/int*)
                 under)
+        ;; (fault-classes-1223: an enumeration's own alignment, which GCC takes and clang refuses, was dropped)
+        _ (when-let [a (when-not (checking?) (attr-align scope n))]
+            (when (> (long a) (long (try (abi/align-of under) (catch arbace.lang.ExceptionInfo _ a))))
+              (fail :align "an enumeration with an alignment of its own (" (or (:name n) "unnamed") ")")))
         es (or (when old-id (:scope (abi/enm old-id))) (new-scope :enum scope :path (conj (:path scope) [:enum id])))
         t {:k :enum :id id}
         ;; (queue 492, the checker: a member enumeration's access, its own or an earlier declaration's in the class: an opaque
@@ -6020,14 +6051,25 @@
 ;; Classes completed: special members, virtual functions
 
 (defn- user-ctors [id] (filter #(not (:implicit (fnd %))) (:ctors (abi/cls id))))
+(defn- tmpl-spec?
+  "fault-classes-1223, the code generator: a member template's specialization, never a copy or move constructor or assignment
+  ([class.copy.ctor]/1-2, [class.copy.assign]/1)."
+  [f]
+  (boolean (and (not (checking?)) (:tinst f))))
+(defn- one-param?
+  "Whether constructor `f` has one parameter, or (fault-classes-1223, the code generator) more, all the others with default arguments
+  ([class.copy.ctor]/1-2): `X(const X &, int = 0)` is a copy constructor, so the class is not copied as its bytes."
+  [f]
+  (let [n (count (:ps (:ty f)))]
+    (or (= 1 n) (and (< 1 n) (not (checking?)) (= n (count (:defaults f))) (every? some? (rest (:defaults f)))))))
 (defn- copy-ctor? [f id]
-  (let [ps (:ps (:ty f))] (and (= :ctor (:kind f)) (= 1 (count ps)) (abi/ref? (first ps)) (= :ref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
+  (let [ps (:ps (:ty f))] (and (= :ctor (:kind f)) (not (tmpl-spec? f)) (one-param? f) (abi/ref? (first ps)) (= :ref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
 (defn- move-ctor? [f id]
-  (let [ps (:ps (:ty f))] (and (= :ctor (:kind f)) (= 1 (count ps)) (= :rref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
+  (let [ps (:ps (:ty f))] (and (= :ctor (:kind f)) (not (tmpl-spec? f)) (one-param? f) (= :rref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
 (defn- copy-assign? [f id]
-  (let [ps (:ps (:ty f))] (and (= "operator=" (:name f)) (= 1 (count ps)) (= :ref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
+  (let [ps (:ps (:ty f))] (and (= "operator=" (:name f)) (not (tmpl-spec? f)) (= 1 (count ps)) (= :ref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
 (defn- move-assign? [f id]
-  (let [ps (:ps (:ty f))] (and (= "operator=" (:name f)) (= 1 (count ps)) (= :rref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
+  (let [ps (:ps (:ty f))] (and (= "operator=" (:name f)) (not (tmpl-spec? f)) (= 1 (count ps)) (= :rref (:k (first ps))) (= id (:id (abi/unq (:to (first ps))))))))
 (defn- class-like-members [id]
   (concat (map :cls (:bases (abi/cls id)))
           (keep (fn [f] (let [t (loop [t (:ty f)] (if (abi/arr? t) (recur (:of t)) t))] (when (abi/class? t) (:id t)))) (:fields (abi/cls id)))))
@@ -9746,6 +9788,15 @@
                  (not (abi/void? (abi/unq (:to tu)))) (not (abi/fn? (abi/unq (:to tu))))
                  (or (and (:c (:to f)) (not (:c (:to tu)))) (and (:v (:to f)) (not (:v (:to tu))))))
         (fail :named-cast "invalid cast from type " (cx-tyname f) " to type " (cx-tyname tu) ": casts away qualifiers"))
+      ;; (fault-classes-1223: /11 and /2 alike, a pointer or a glvalue of a class to one of the same or a related class with fewer
+      ;; qualifiers: `static_cast<D *>(p)` of a const B *, cpp0x/sfinae9.C)
+      (let [[pt pf] (cond (and (abi/ptr? tu) (abi/ptr? f)) [(:to tu) (:to f)] (and (abi/ref? t) (not (abi/ref? (:ty e)))) [(:to t) (:ty e)]
+                          (abi/ref? t) [(:to t) (:to (:ty e))])
+            dc (when pt (class-id pt)) bc (when pf (class-id pf))]
+        (when (and (= kind "CXXStaticCastExpr") dc bc (or (= dc bc) (abi/derived-from? dc bc) (abi/derived-from? bc dc))
+                   (or (and (:c pf) (not (:c pt))) (and (:v pf) (not (:v pt))))
+                   (not (and (abi/ref? t) (or (seq (conv-fns bc)) (seq (conv-tmpls bc))))))
+          (fail :named-cast "invalid cast from type " (cx-tyname f) " to type " (cx-tyname tu) ": casts away qualifiers")))
       ;; (queue 602: [expr.static.cast]/4 and [conv.bool]/1, std::nullptr_t converts to no arithmetic or enumeration type but bool,
       ;; and no other static_cast applies: GCC's "invalid 'static_cast' from type 'std::nullptr_t' to type 'const int'",
       ;; cpp0x/nullptr04.C)
@@ -10275,11 +10326,16 @@
                      fields))))))
 
 (defn- gone?
-  "Whether the function `f` is deleted: by the program ([dcl.fct.def.delete]/1), or defined so (defined-deleted?)."
+  "Whether the function `f` is deleted: by the program ([dcl.fct.def.delete]/1), or defined so (defined-deleted?), kept in its record
+  once its class is complete: a class of members nested N deep had been asked 2^N times."
   [f]
   (boolean (or (and (:deleted f) (map? (:node f)) (:explicitlyDeleted (:node f)))
                (and (or (:implicit f) (and (:defaulted f) (not (:ool-defaulted f)) (not (:out-of-line-default f)))) (:cls f)
-                    (defined-deleted? f (:cls f))))))
+                    (let [g (when (:id f) (fnd (:id f))) k (:defined-deleted g)]
+                      (if (some? k) k
+                          (let [v (defined-deleted? f (:cls f))]
+                            (when (and g (:complete (abi/cls (:cls f)))) (upd-fn! (:id f) assoc :defined-deleted v))
+                            v)))))))
 
 (defn- asks?
   "Whether the program asks here if an expression is well-formed, and the code generator answers (*in-requirement*)." []
@@ -10298,6 +10354,30 @@
     (boolean (and (abi/floating? from) (abi/floating? to)
                   (not (and (abi/standard-floating (abi/bn from)) (abi/standard-floating (abi/bn to))))
                   (let [c (abi/fp-rank-cmp to from)] (or (nil? c) (neg? (long c))))))))
+
+(declare arr-cv)
+(defn- qual-levels
+  "fault-classes-1223: the qualification-decomposition ([conv.qual]/1) of a pointer's (or member pointer's) pointee: [[P c v] ...], P
+  :ptr, [:mptr class], [:arr n] (n nil an unknown bound) or the last type; an array's qualifiers are its elements'."
+  [x]
+  (let [cv (fn [t] (let [t (arr-cv t)] [(boolean (:c t)) (boolean (:v t))]))]
+    (loop [x x out []]
+      (let [u (abi/unq x) o (fn [p] (conj out (into [p] (cv x))))]
+        (cond (abi/arr? u) (recur (cond-> (:of u) (:c x) (assoc :c true) (:v x) (assoc :v true)) (o [:arr (:n u)]))
+              (abi/ptr? u) (recur (:to u) (o :ptr))
+              (abi/mptr? u) (recur (:to u) (o [:mptr (let [c (:cls u)] (if (map? c) (:id c) c))]))
+              :else (o u))))))
+
+(defn- qual-conv?
+  "fault-classes-1223, [conv.qual]/3: whether a pointer to `ft` converts to one to `tt` by a qualification conversion: similar types,
+  no qualifier lost, const at every level above one that differs; from C++20 a bound may become unknown (P0388)."
+  [ft tt]
+  (let [a (qual-levels ft) b (qual-levels tt)
+        like? (fn [[p] [q]] (or (= p q) (and (vector? p) (vector? q) (= :arr (first p) (first q)) (nil? (second q)) (>= (long *cxx-year*) 20))))]
+    (and (= (count a) (count b))
+         (every? true? (map like? a b))
+         (every? true? (map (fn [[_ c v] [_ d w]] (and (or d (not c)) (or w (not v)))) a b))
+         (every? (fn [i] (or (= (nth a i) (nth b i)) (every? second (subvec b 0 i)))) (range (count a))))))
 
 (defn- std-rank
   "The rank of the standard conversion from the prvalue type `from` (expression e) to the non-reference type `to`, or nil."
@@ -10330,9 +10410,14 @@
           (and (checking?) (abi/fn? ft) (:nx ft) (= (dissoc ft :nx) (dissoc tt :nx))) 0
           (and (abi/void? tt) (or (:c tt) (not (:c ft)))) 2
           (and (class-id ft) (class-id tt) (abi/derived-from? (class-id ft) (class-id tt)) (or (:c tt) (not (:c ft)))) 2
+          (qual-conv? ft tt) 0
           :else nil))
       (and (abi/mptr? to) (null-constant? e)) 2
       (and (abi/mptr? to) (abi/mptr? from) (= (:to from) (:to to)) (abi/derived-from? (:cls to) (:cls from))) 2
+      ;; (fault-classes-1223: a pointer to data member's qualification conversion, alone or after its class's, [conv.qual]/3)
+      (and (abi/mptr? to) (abi/mptr? from) (not (abi/fn? (abi/unq (:to to)))) (qual-conv? (:to from) (:to to))
+           (or (= (:cls to) (:cls from)) (abi/derived-from? (:cls to) (:cls from))))
+      (if (= (:cls to) (:cls from)) 0 2)
       ;; (cpp-sema-ovl, the checker: [conv.fctptr]/1, a pointer to noexcept member function to one without noexcept)
       (and (checking?) (abi/mptr? to) (abi/mptr? from) (abi/fn? (:to from)) (:nx (:to from)) (= (dissoc (:to from) :nx) (dissoc (:to to) :nx))
            (or (= (:cls to) (:cls from)) (abi/derived-from? (:cls to) (:cls from))))
@@ -10910,6 +10995,10 @@
                                               1 0)}
                         (and (not (checking?)) (abi/ptr? ft) (abi/ptr? tt) (or (= (abi/unq (:to ft)) (abi/unq (:to tt))) (abi/void? (:to tt))))
                         (assoc :ptrq (cond-> #{} (:c (:to tt)) (conj :c) (:v (:to tt)) (conj :v)))
+                        ;; (fault-classes-1223: a qualification conversion below the first level, ranked by its target, /3.2.5)
+                        (and (= 0 (long r)) (not= ft tt) (or (and (abi/ptr? ft) (abi/ptr? tt)) (and (abi/mptr? ft) (abi/mptr? tt)))
+                             (not (abi/fn? (abi/unq (:to tt)))))
+                        (assoc :sub 1 :qto (:to tt))
                         ;; (cpp-rt-own: what [over.ics.rank]/4 orders among conversions of one rank, better-ics?'s: a pointer's to bool,
                         ;; to cv void*, to a base class's pointer)
                         (and (or (abi/ptr? ft) (abi/mptr? ft)) (= :bool (abi/bn tt))) (assoc :ptr-bool true)
@@ -11002,6 +11091,8 @@
              (neg? (long (or (:sub a) 0)))
              ;; (cpp-diff-1223, the code generator: and two pointers by the qualifiers added, /3.2.5: f(const int *) before
              ;; f(const volatile int *) for an int *)
+             (and (:qto a) (:qto b) (not (:refb a)) (not (:refb b)))
+             (and (not= (:qto a) (:qto b)) (qual-conv? (:qto a) (:qto b)))
              (and (:ptrq a) (:ptrq b) (not (:refb a)) (not (:refb b)))
              (let [x (:ptrq a) y (:ptrq b)] (and (not= x y) (every? y x)))
              ;; (cpp-diff-1223, the code generator: and two references that add the same qualifiers, by the pointer's before the
@@ -12584,7 +12675,8 @@
                                            ;; constructor of C whose first parameter is a reference to P is no candidate for one
                                            ;; argument when C is reference-related to P and P to the class constructed:
                                            ;; cpp1z/inh-ctor32.C's A(const B&, int = 0) inherited by B, `B b2{b};` of a const B)
-                                           (not (and (checking?) (= 1 (count args))
+                                           ;; (fault-classes-1223: the code generator's too)
+                                           (not (and (= 1 (count args))
                                                      (let [p0 (first (:ps (:ty f))) pc (when (abi/ref? p0) (class-id (abi/non-ref p0)))]
                                                        (and pc (or (= (:cls f) pc) (abi/derived-from? pc (:cls f)))
                                                             (or (= pc id) (abi/derived-from? id pc)))))))]
@@ -17706,8 +17798,54 @@
       (try (analyze* ctx n) (finally (aset d 0 k))))
     (analyze* ctx n)))
 
+(defn- asked-type!
+  "fault-classes-1223, the checker and the code generator: what an explicit type conversion, a new-expression or a delete-expression in
+  a decltype's or a requirement's operand needs of its type, else the operand is ill-formed and the program sees it: no T() of a
+  reference, a function or an array, no T{} of a reference to non-const or an array of unknown bound ([expr.type.conv]/1-2,
+  [dcl.init.general]/9, [dcl.init.list]/3), no void of two values, no object of an abstract or an incomplete class ([class.abstract]/3,
+  [basic.def.odr]), nor of one whose destructor, or needed default constructor, is deleted ([class.dtor]/15). A type not resolved here
+  is left to the analysis; so is a class template's specialization not yet complete."
+  [ctx n]
+  (let [k (:kind n) ks (vec (kids n)) new? (= "CXXNewExpr" k)
+        no (fn [& m] (fail :asked "not well-formed: " (apply str m)))
+        elem (fn [t] (loop [t t] (if (abi/arr? (abi/unq t)) (recur (:of (abi/unq t))) (abi/unq t))))
+        dead? (fn [t] (let [u (elem t)] (and (abi/class? u) (boolean (some-> (:dtor (abi/cls (:id u))) fnd gone?)))))]
+    (if (= "CXXDeleteExpr" k)
+      (let [t (some-> (try (analyze ctx (first ks)) (catch arbace.lang.ExceptionInfo _ nil)) :ty abi/non-ref abi/unq)]
+        (when (and (map? t) (abi/ptr? t) (dead? (:to t))) (no "a deleted destructor")))
+      (let [qt (str (get-in n [:type :qualType])) qt (if new? (str/replace qt #"\s*\*\s*$" "") qt)
+            t (try (resolve-type (:scope ctx) qt) (catch arbace.lang.ExceptionInfo _ nil))]
+        (when (and (map? t) (not (#{:auto :dep :tparam :tdep} (:k (abi/unq t)))))
+          (let [cast? (#{"CXXStaticCastExpr" "CStyleCastExpr"} k)
+                brace? (and (= 1 (count ks)) (= "InitListExpr" (:kind (first ks))))
+                as (if brace? (vec (kids (first ks))) ks)
+                nargs (if (some #(= "PackExpansionExpr" (:kind %)) as)
+                        (try (count (analyze-args ctx as)) (catch arbace.lang.ExceptionInfo _ 1)) (count as))
+                u (abi/unq t) e (elem t)]
+            (cond
+              (and new? (or (abi/ref? t) (abi/fn? u) (abi/void? u))) (no "a new-expression of no object type")
+              new? nil
+              cast? nil
+              (and (abi/ref? t) (zero? nargs) (or (not brace?) (and (= :ref (:k t)) (not (:c (:to t)))))) (no "a reference made of nothing")
+              (abi/fn? u) (no "a value of function type")
+              (and (abi/arr? u) (not brace?)) (no "an array made without a list")
+              (and (abi/arr? u) (nil? (:n u)) (zero? nargs)) (no "an array of unknown bound made of nothing")
+              (and (abi/void? u) (< 1 nargs)) (no "void of several values"))
+            (when (and (not (abi/ref? t)) (abi/class? e))
+              (let [c (abi/cls (:id e))]
+                (cond (cx-abstract-type t) (no "an object of an abstract class")
+                      (and c (not (:complete c)) (not (:tmpl c)) (not (:lambda c))) (no "an object of an incomplete class")
+                      (and (not new?) (dead? t)) (no "a deleted destructor")
+                      (and (abi/arr? u) brace? (:n u) (< nargs (long (:n u))))
+                      (let [zs (filter (fn [f] (<= (count (:ps (:ty f))) (count (filter some? (:defaults f))))) (map fnd (:ctors c)))]
+                        (when (and (seq zs) (every? gone? zs)) (no "a deleted default constructor"))))))))))))
+
 (defn- analyze*
   [ctx n]
+  (when (and (or *cx-uneval-operand* (asks?))
+             (#{"CXXScalarValueInitExpr" "CXXTemporaryObjectExpr" "CXXUnresolvedConstructExpr" "CXXFunctionalCastExpr" "CXXStaticCastExpr"
+                "CStyleCastExpr" "CXXNewExpr" "CXXDeleteExpr"} (:kind n)))
+    (asked-type! ctx n))
   (let [r (analyze-node ctx n)]
     ;; (cpp-1123, the checker: a prvalue of an abstract class type, or an array of it, made by an evaluated call, explicit
     ;; type conversion or list -- a temporary of that type, [class.abstract]/3: other/abstract8.C's `A{}`, `Aa{}`, `f()`)

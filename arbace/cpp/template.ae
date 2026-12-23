@@ -655,6 +655,8 @@
     (and (abi/arr? t) (nil? (:n t))) false
     (and (abi/arr? t) (seq args)) false
     (and (abi/ref? t) (empty? args)) false
+    ;; (fault-classes-1223: no object of an abstract class, [class.abstract]/3)
+    (and (not (sema/checking?)) (sema/cx-abstract-type t)) false
     :else (binding [*constructing* (conj *constructing* [t args])]
            (works? #(sema/init-for t (cond (empty? args) nil
                                          (= 1 (count args)) (if (abi/class? (abi/unq t)) [(declval-node (first args))] (declval-node (first args)))
@@ -2756,7 +2758,7 @@
                 (throw (ex-info (str "codegen: template constraint failure for '" (:name t) "' (placeholder constraints not satisfied)")
                                 {:codegen/refused :template :cx/sure-drop true}))))))))))
 
-(declare complete-args*)
+(declare complete-args* decltype-failed?)
 (defn- complete-args
   "The arguments `given` (a vector, maybe shorter) completed by the template's default arguments, each resolved in a
   scope binding the parameters before it ([temp.arg]/9); nil when one is missing."
@@ -2793,15 +2795,19 @@
                    (cond
                     (= :template (:kind p)) (template-arg-of s (list 'cpp/text d))
                     (= :type (:kind p))
-                    ;; (fault-classes-1223, the code generator: a decltype in the default whose operand is the program's own error is a
+                    ;; (fault-classes-1223: a decltype in the default whose operand is the program's own error is a
                     ;; substitution failure, [temp.deduct.general]/8, though no parameter names the type: `class = decltype(dv<A>().m)`
-                    ;; had been taken for every A, the stand-in left among the arguments, which then counted as dependent)
-                    (let [failed (when-not (or (sema/checking?) (some dependent? args)) (atom false))
+                    ;; had been taken for every A, the stand-in left among the arguments, which then counted as dependent;
+                    ;; an operand refused for another reason: no match in the code generator, as in a signature (CP332), and a doubt
+                    ;; in the checker, which leaves a static_assert that rests on it unjudged, and named)
+                    (let [failed (when-not (some dependent? args) (atom false))
                           ty (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))
                                        sema/*decltype-failed* (or failed sema/*decltype-failed*)]
-                               (sema/resolve-type s d))]
-                      (when (and failed @failed)
-                        (throw (ex-info (str "codegen: the default of a template parameter not satisfied for " (:name t)) {:codegen/refused :template})))
+                               (sema/resolve-type s d))
+                          left? (and failed (not @failed) (decltype-failed? ty))]
+                      (when (and left? (sema/checking?)) (sema/doubt!))
+                      (when (or (and failed @failed) (and left? (not (sema/checking?))))
+                        (throw (ex-info (str "codegen: the default of a template parameter not satisfied for " (:name t)) {:codegen/refused :template :cx/sure-drop true})))
                       ty)
                     ;; (cpp-last-e, the checker: a pointer or reference parameter's default naming a variable or function,
                     ;; `typename enable_if<...>::type*& = enabler`, is that entity ([temp.arg.nontype]/2, [temp.param]/10), as a
