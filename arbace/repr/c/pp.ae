@@ -2532,13 +2532,14 @@
   "The #pragma pack state after the pragma of text `t` (with or without its `#pragma`): {:pack N-or-nil :stack ({:pack OUTER :id NAME} ...)},
   the innermost push first. gcc 15.2's c-family/c-pragma.cc, handle_pragma_pack (c-silent-3-1223), whose state is every front's: pack() and pack(0) no limit;
   pack(push), the limit kept; pack(push, NAME), pack(push, N), pack(push, NAME, N); pack(pop, NAME) back to the last push of that name, or
-  one push when none has it; a pop without a push nothing. What gcc warns of and ignores changes nothing: a value other than 0, 1, 2, 4, 8
+  one push when none has it; a push's name and number in either order; a pop without a push nothing. A number is an integer constant, its low 32 bits. What gcc warns of and ignores changes nothing: a value other than 0, 1, 2, 4, 8
   and 16, an unknown action (a macro's name: Linux's gcc expands none here), a malformed one."
   [{:keys [pack stack] :as state} t]
   (if-let [[_ r] (re-find #"^\s*(?:#\s*)?(?:pragma\s+)?pack\b\s*(.*)$" (str t))]
-    (let [ts (re-seq #"[A-Za-z_]\w*|\d\w*|\S" r)
-          number (fn [x] (when-let [[_ h o d] (and x (re-matches #"(?:0[xX]([0-9a-fA-F]+)|(0[0-7]*)|([1-9][0-9]*))[uUlL]*" x))]
-                           (let [v (cond h (Long/parseLong h 16) o (Long/parseLong o 8) :else (Long/parseLong d))]
+    (let [ts (re-seq #"[A-Za-z_]\w*|\.?\d(?:[eEpP][+-]|'?\w|\.)*|\S" r)
+          number (fn [x] (when-let [[_ h b o d] (and x (re-matches #"(?:0[xX]([0-9a-fA-F]+)|0[bB]([01]+)|(0[0-7]*)|([1-9][0-9]*))(?:[uU]?(?:l|L|ll|LL|wb|WB)?|(?:l|L|ll|LL|wb|WB)[uU])"
+                                                                   (str/replace x "'" "")))]
+                           (let [v (.intValue (cond h (BigInteger. ^String h 16) b (BigInteger. ^String b 2) o (BigInteger. ^String o 8) :else (BigInteger. ^String d)))]
                              (when (contains? #{0 1 2 4 8 16} v) v))))
           name? (fn [x] (boolean (re-matches #"[A-Za-z_]\w*" x)))
           limit (fn [v] (when (pos? (long v)) v))
@@ -2546,7 +2547,7 @@
                  (cond (= ")" c) out
                        (and (= "," c) x) (recur more (conj out x))
                        :else nil))
-          [a b] args
+          a (first args)
           k (second ts)]
       (cond
         (not= "(" (first ts)) state
@@ -2554,9 +2555,9 @@
         (nil? args) state
         (number k) (if (empty? args) (assoc state :pack (limit (number k))) state)
         (= "push" k)
-        (let [id (when (and a (name? a)) a)
-              n (if id b a)]
-          (if (or (> (count args) (if id 2 1)) (and n (nil? (number n))))
+        (let [id (first (filter name? args))
+              n (first (remove name? args))]
+          (if (or (> (count args) (count (remove nil? [id n]))) (and n (nil? (number n))))
             state
             {:pack (if n (limit (number n)) pack) :stack (cons {:pack pack :id id} stack)}))
         (= "pop" k)
