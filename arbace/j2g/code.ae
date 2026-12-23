@@ -201,7 +201,7 @@
       "I" (long (unchecked-int v)) "J" v "S" (long (unchecked-short v)) "B" (long (unchecked-byte v))
       "C" (long (int (unchecked-char v))) nil)))
 
-(declare stmt!* translate-ctx* expr expr-op expr-as stmt! assign! ret! cond-expr translate-ctx missing-reason missing-expr go-call?
+(declare never-null? throws-in-place? check-comes-first? tells? stmt!* translate-ctx* expr expr-op expr-as stmt! assign! ret! cond-expr translate-ctx missing-reason missing-expr go-call?
          prim-convert box-val)
 
 (defn up-sym
@@ -411,6 +411,75 @@
     false))
 
 ;; ---------------------------------------------------------------------------------------
+;; a class initialized before the operands of its new (§6.2, §7.2; JLS 12.4.1, 15.9.4)
+
+(defn silent?
+  "Is evaluating node before some check or a class's initialization the same as after it: no effect, nothing thrown,
+  nothing read that an initializer could change (a final field of this or of an initialized class cannot be)?
+  npe?: before a null check, which changes nothing and throws only a NullPointerException: reads, and what throws
+  only that, are silent."
+  [node npe?]
+  (let [node (acc/unaccess node)
+        f (:field node)
+        final? (and f (m/has? (:flags f) 0x10))
+        const-num (fn [n] (let [n (acc/unaccess n)] (when (= :const (:op n)) (let [x (:val n)] (when (number? x) x)))))
+        one (fn [n] (silent? n npe?))
+        all (fn [xs] (every? one xs))]
+    (case (:op node)
+      (:const :local :this-path :outer-param-path :class-lit :lambda :none ::go) true
+      :method-ref (not= :bound (:kind node))
+      :get-static (boolean (and (or npe? final?) (not (guarded-static? node))))
+      :get-field (if npe? (one (:target node)) (boolean (and final? (= :this-path (:op (acc/unaccess (:target node)))))))
+      :alength (and npe? (one (:array node)))
+      (:compare :identical? :bool=) (all (:args node))
+      (:not :nil? :instance?) (one (:expr node))
+      :arith (and (all (:args node)) (not= :exact (:family node))
+                  (or (not (#{:div :rem} (:o node))) (not (#{"I" "J"} (:type node)))
+                      (let [d (const-num (second (:args node)))] (boolean (and d (not (zero? d)))))))
+      :convert (and (or npe? (and (string? (:from node)) (t/prim? (:from node)))) (one (:expr node)))
+      :cast (let [ty (vt (:expr node))]
+              (and (or (= :null ty) (and (string? ty) (m/assignable? ty (:class node)))) (one (:expr node))))
+      :java-str (every? (fn [p] (or (nil? (:node p))
+                                    (let [ty (vt (:node p))]
+                                      (and (string? ty) (or (t/prim? ty) (= ty "Ljava/lang/String;")) (one (:node p))))))
+                        (:parts node))
+      :new-array (every? (fn [d] (let [x (const-num d)] (and x (not (neg? x))))) (:dims node))
+      :array-init (all (:elems node))
+      :new (= "java/lang/Object" (:class node))
+      false)))
+
+(defn init-before-operands?
+  "Must class cn be initialized before the operands of a new of it are evaluated (JLS 15.9.4: javac's new comes
+  before them), which its C_New_ function, called with them, is too late for? Not when nothing could tell: an
+  initialization that is trivial or benign (m/benign-init?), or begun already (in the class's own code and its
+  subclasses'; in compiled code for a class initialized at start and for a fn's code, SA158), operands without
+  effects (silent?)."
+  [cn operands]
+  (boolean
+    (and (m/translated? cn) (not (m/trivial-init? cn)) (not (m/benign-init? cn))
+         (not (and (:class *f*) (m/subclass? (:class *f*) cn)))
+         (not (and (compiled-caller?) (m/start-class? cn)))
+         (not (m/code-class? cn))
+         (not (every? #(silent? % false) operands)))))
+
+(defn- throws-in-place?
+  "Can evaluating node throw something else than a NullPointerException where its Go expression stands, not in a call (gc
+  makes an expression's calls before it reads or divides): an element out of bounds, a division by zero?"
+  [node]
+  (let [node (acc/unaccess node)
+        any (fn [xs] (boolean (some throws-in-place? xs)))]
+    (case (:op node)
+      :aget true
+      :arith (or (any (:args node))
+                 (and (boolean (#{:div :rem} (:o node))) (not (silent? (assoc node :args [{:op :none} (second (:args node))]) true))))
+      (:compare :identical? :bool=) (any (:args node))
+      (:not :nil? :instance? :convert :cast) (throws-in-place? (:expr node))
+      :alength (throws-in-place? (:array node))
+      :get-field (throws-in-place? (:target node))
+      :java-str (any (keep :node (:parts node)))
+      false)))
+
+;; ---------------------------------------------------------------------------------------
 ;; operands in Java's order (§7.2)
 
 (defn- hoist-value
@@ -420,7 +489,17 @@
         gt (gotype (if (= :null (:t val)) "Ljava/lang/Object;" (:t val)))]
     (decl! s gt (:x val))
     (use-sym! s)
-    (assoc val :x s :pure true)))
+    (assoc val :x s :pure true :own s)))
+
+(defn- own-temporary?
+  "Is val a temporary made for it alone (hoist, hoist-value), as it is: another would only copy it?"
+  [val]
+  (and (some? (:own val)) (= (:own val) (:x val))))
+
+(defn- in-temporary
+  "val in a temporary: its own, or a fresh one."
+  [val]
+  (if (own-temporary? val) val (hoist-value val)))
 
 (defn- any-after
   "For a vector of flags: whether one after position i is true, for each i (one pass from the
@@ -458,35 +537,69 @@
   (let [c (const-num x)]
     (if (and c (zero? c)) (non-const x ty) x)))
 
+(defn- hoist-late?
+  "Must operand node, translated to val in place, be moved to a temporary because a later operand wrote statements
+  though it is one Go expression itself (its own operands moved, a class initialized first): those statements stand
+  before the whole expression, so before what node would do or read there?"
+  [node val]
+  (and (not (symbol? (:x val))) (not (stable? node))
+       (or (effects? node) (reads-state? node))))
+
+(defn- index-first?
+  "Must the index node of a read of array node a be in a temporary, as it can throw where it stands (a call's throw comes
+  first anyway) and a null array would throw before it (JLS 15.10.4: after)?"
+  [a node]
+  (and (not (never-null? a)) (throws-in-place? node)))
+
 (defn operands
   "Translates nodes left to right as operands of one Go expression (or call), each converted
   to its type in `wants` (a desc or nil). An operand is moved to a temporary when a later
-  operand writes statements or has side effects that could change what it reads."
-  [nodes wants]
+  operand writes statements or has side effects that could change what it reads. Options:
+  :force, (fn [i node]): true for an operand that must be evaluated before the expression whatever follows it;
+  :finish, (fn [i val]): the value the expression takes of operand i, made before the next operand is evaluated;
+  :loud, (fn [i]): true when finish has an effect or reads what one could change."
+  [nodes wants & {:keys [force finish loud]}]
   (let [nodes (vec nodes)
         n (count nodes)
+        loud (if loud (mapv (comp boolean loud) (range n)) (vec (repeat n false)))
         stmt-after (any-after (mapv #(not (simple? %)) nodes))
-        eff-after (any-after (mapv #(boolean (effects? %)) nodes))
+        eff-after (any-after (mapv #(boolean (or (effects? %1) %2)) nodes loud))
         base (vec (for [i (range n) :let [node (nth nodes i)]]
-                    (boolean (and (not (stable? node))
-                                  (or (nth stmt-after i)
-                                      (and (nth eff-after i) (reads-state? node)))))))
+                    (boolean (or (and (not (stable? node))
+                                      (or (nth stmt-after i)
+                                          (and (nth eff-after i) (reads-state? node))))
+                                 (and (nth loud i) (nth stmt-after i))
+                                 (and force (force i node))))))
         ;; a hoisted operand is evaluated before the expression: so must every operand before
         ;; it that is not stable, to keep Java's left-to-right order
         base-after (any-after base)
         need-at (vec (for [i (range n)]
                        (or (nth base i)
-                           (and (not (stable? (nth nodes i))) (nth base-after i)))))]
+                           (and (or (nth loud i) (not (stable? (nth nodes i)))) (nth base-after i)))))
+        ;; each operand's statements apart, so that one before it can still be moved in between
+        ops (vec (for [i (range n)]
+                   (let [node (nth nodes i)
+                         want (nth wants i nil)
+                         blk (atom [])]
+                     (binding [*block* blk]
+                       (let [val (expr node)
+                             val (cond
+                                   (and want (:missing val)) (assoc val :x (missing-expr (:missing val) want) :t want)
+                                   want (assoc val :x (coerce (:x val) (:t val) want (:nn val)) :t want)
+                                   :else val)
+                             val (if finish (finish i val) val)
+                             val (if (nth need-at i) (in-temporary val) val)]
+                         {:node node :val val :stmts @blk :loud (nth loud i) :hoisted (nth need-at i)})))))
+        late (loop [i (dec n) after false out ()]
+               (if (neg? i)
+                 (vec out)
+                 (let [{:keys [node val stmts hoisted loud]} (nth ops i)
+                       l (boolean (and after (not hoisted) (or loud (hoist-late? node val))))]
+                   (recur (dec i) (boolean (or after l (seq stmts))) (conj out l)))))]
     (vec (for [i (range n)]
-           (let [node (nth nodes i)
-                 want (nth wants i nil)
-                 val (expr node)
-                 val (cond
-                       (and want (:missing val)) (assoc val :x (missing-expr (:missing val) want) :t want)
-                       want (assoc val :x (coerce (:x val) (:t val) want (:nn val)) :t want)
-                       :else val)
-                 need (nth need-at i)]
-             (if need (hoist-value val) val))))))
+           (let [{:keys [val stmts]} (nth ops i)]
+             (when (seq stmts) (swap! *block* into stmts))
+             (if (nth late i) (hoist-value val) val))))))
 
 ;; ---------------------------------------------------------------------------------------
 ;; constants and literals
@@ -777,12 +890,13 @@
 
 (defn target-operands
   "operands, with this (the current object, no outer hops) as the receiver struct t."
-  [nodes wants]
+  [nodes wants & {:as opts}]
   (let [n0 (first nodes)]
     (if (and (= :this-path (:op n0)) (empty? (:path n0)) (:t *f*))
       (into [(v (:t *f*) (t/internal->desc (:class *f*)) :nn true :pure true :ptr true)]
-            (operands (rest nodes) (rest wants)))
-      (operands nodes wants))))
+            (let [{:keys [force]} opts]
+              (operands (rest nodes) (rest wants) :force (when force (fn [i n] (force (inc i) n))))))
+      (operands nodes wants :force (:force opts)))))
 
 (defn static-place [f]
   (let [o (or (:declarer f) (:owner f))]
@@ -829,7 +943,7 @@
         (decl! s (gotype d) nil)
         (assign! node {:var s :desc d})
         (use-sym! s)
-        (v s d)))))
+        (v s d :own s)))))
 
 (declare expr*)
 
@@ -917,7 +1031,8 @@
                                          (list 'conv 'any (coerce (:x b) (:t b) "Ljava/lang/Object;" (:nn b)))))
                            "Z"))
           :bool= (let [[a b] (operands (:args node) ["Z" "Z"])] (v (list '== (:x a) (:x b)) "Z"))
-          :aget (let [[a i] (operands [(:array node) (:index node)] [nil "I"])
+          :aget (let [[a i] (operands [(:array node) (:index node)] [nil "I"]
+                                      :force (when (index-first? (:array node) (:index node)) (fn [i _] (= i 1))))
                       et (t/elem-type (:t a))
                       el (list 'aget (list '.-A (:x a)) (index-x (:x i)))]
                   (v (if (or (t/prim? et) (= et "Ljava/lang/Object;"))
@@ -1168,6 +1283,71 @@
 (defn- args-for [m-desc arg-nodes]
   (let [[ps _] (t/parse-method-desc m-desc)]
     [ps (operands arg-nodes ps)]))
+
+(defn- never-null?
+  "Is node's value known not to be null (what a null check need not wait for)?"
+  [node]
+  (let [node (acc/unaccess node)]
+    (case (:op node)
+      (:this-path :new :java-str :null-checked :lambda :method-ref :new-array :array-init :class-lit) true
+      :const (some? (:val node))
+      :local (contains? @(:non-null *f*) (:id (:b node)))
+      ::go (boolean (:nn node))
+      ;; a builder's append and insert answer the builder
+      :invoke (and (#{"java/lang/StringBuilder" "java/lang/StringBuffer"} (:owner node)) (#{"append" "insert"} (:name node)))
+      false)))
+
+(defn- check-comes-first?
+  "Does the Go call written for an instance call on node target check the receiver before the arguments are evaluated:
+  NN of a pointer, the Self_ of a private method's class interface (self?)?"
+  [target self?]
+  (and (not (never-null? target))
+       (or self? (let [ty (vt target)] (and (string? ty) (m/pointer-desc? ty) (not (t/array? ty)))))))
+
+(defn- tells?
+  "Would node, an argument or the value of a store, evaluated after a null check it should come before, show it?"
+  [node]
+  (not (silent? node true)))
+
+(defn- private-default-checks?
+  "Must a call of an interface's private method, a Go function, check its receiver target for null (JLS 15.12.4.4)?"
+  [target]
+  (not (never-null? target)))
+
+(defn- checked-last?
+  "Can the null check of receiver target, a pointer NN would check, stand in the call's last argument (jrt's NNAfter): is
+  target read twice the same?"
+  [target self?]
+  (and (not self?) (stable? target)))
+
+(defn- ahead-of-check?
+  "Must argument node, before the last, be in a temporary though the check is the last argument's: it can throw something else
+  than the check where it stands, which gc reaches after the calls of the call's operands, NNAfter's among them?"
+  [node]
+  (throws-in-place? node))
+
+(defn- receiver-and-args
+  "operands of an instance call: the receiver, then the arguments, evaluated before the receiver's null check when they
+  could tell (JLS 15.12.4.4: the check is the last thing before the call). The check of a stable receiver is the last
+  argument's (NNAfter; the receiver then :nn), and only what throws where it stands before it is in a temporary: gc makes
+  NNAfter's call first. Else those that could tell are in temporaries. A temporary has a place of its own in the frame of
+  its Go function (gc shares places among values without a name only), so a call's arguments in them cost a recursive
+  function its depth (Compiler$CodeNodes.compile: 7,360 bytes for 2,072)."
+  [target arg-nodes ps self?]
+  (let [late (and (check-comes-first? target self?) (some tells? arg-nodes))
+        in-last (and late (checked-last? target self?))
+        n (count arg-nodes)
+        [tv & args] (operands (cons target arg-nodes) (cons nil ps)
+                              :force (when late
+                                       (if in-last
+                                         (fn [i node] (and (pos? i) (< i n) (ahead-of-check? node)))
+                                         (fn [i node] (and (pos? i) (tells? node))))))]
+    (if (and in-last (not (:nn tv)))
+      (cons (assoc tv :nn true)
+            (concat (butlast args)
+                    [(let [a (last args)]
+                       (assoc a :x (list (list 'inst (jsym "NNAfter") (gotype (last ps))) (:x a) (:x tv))))]))
+      (cons tv args))))
 
 (defn super-struct
   "The embedded struct of the current class's superclass: (.-B t)."
@@ -1434,18 +1614,19 @@
       ;; an interface's private instance method (called from its default methods): its
       ;; function, as a default method's, with the receiver first (MatchResult.groupNumber)
       (and mm (m/private? mm) (m/translated? mowner) (m/interface? mowner))
-      (let [[tv & args] (operands (cons (:target node) (:args node)) (cons nil ps))]
-        (rv (apply list (m/class-sym (pkg) mowner (str "_" base)) (:x tv) (map :x args))))
+      (let [checked (private-default-checks? (:target node))
+            [tv & args] (receiver-and-args (:target node) (:args node) ps true)]
+        (rv (apply list (m/class-sym (pkg) mowner (str "_" base)) (if checked (receiver-null-check tv) (:x tv)) (map :x args))))
 
       ;; private methods are not virtual
       (and mm (m/private? mm) (m/translated? mowner))
       (let [[tv & args] (if (or (m/leaf? mowner) (#{:local :this-path} (:op (:target node))))
-                          (operands (cons (:target node) (:args node)) (cons nil ps))
+                          (receiver-and-args (:target node) (:args node) ps (not (m/leaf? mowner)))
                           ;; a non-leaf class's Impl_ takes the receiver twice (its struct and
                           ;; itself): any other receiver expression is evaluated once, into a
                           ;; temporary, before the arguments
                           (cons (hoist-value (first (operands [(:target node)] [nil])))
-                                (operands (:args node) ps)))
+                                (operands (:args node) ps :force (when (check-comes-first? (:target node) true) (fn [_ a] (tells? a))))))
             recv (:x tv)]
         (if (m/leaf? mowner)
           (rv (apply list (symbol (str "." base)) (if (:nn tv) recv (list (jsym "NN") recv)) (map :x args)))
@@ -1454,7 +1635,7 @@
                      recv (map :x args)))))
 
       :else
-      (let [[tv & args] (operands (cons (:target node) (:args node)) (cons nil ps))
+      (let [[tv & args] (receiver-and-args (:target node) (:args node) ps false)
             st (:t tv)
             recv (:x tv)]
         (cond
@@ -1502,6 +1683,9 @@
     (if (= cn "java/lang/Object")
       (v (list (jsym "Object_New")) "Ljava/lang/Object;" :nn true)
       (let [real (m/ctor-real-desc cn (:desc (:ctor node)))]
+        (when (init-before-operands? cn (concat (when (m/outer-instance-of cn) [(:outer node)])
+                                                (when-let [so (:super-outer node)] [so]) (:args node)))
+          (emit! (class-init-call cn)))
         (v (apply list (symbol (str (if (= (m/pkg cn) (pkg)) "" (str (nm/pkg-name (m/pkg cn)) "/"))
                                     (nm/new-name (m/go-name cn) real)))
                   (ctor-args node cn))
@@ -1607,18 +1791,34 @@
 ;; ---------------------------------------------------------------------------------------
 ;; string concatenation (§7.5)
 
+(defn- string-made-in-place?
+  "Is the string of a concatenation's operand of type ty made when the operand is evaluated, before the next one is
+  (JLS 15.18.1; JDK-8273914): an object's, by its toString?"
+  [ty]
+  (not (or (= ty :null) (t/prim? ty) (= ty "Ljava/lang/String;"))))
+
 (defn java-str-val [node]
   (let [parts (:parts node)
-        dyn (filter :node parts)
-        vals (operands (map :node dyn) (repeat nil))
+        dyn (vec (filter :node parts))
+        ty-of (fn [i] (a/value-type (:type (:node (nth dyn i)))))
+        object? (fn [i] (string-made-in-place? (ty-of i)))
+        str-of (fn [i val]
+                 (if (object? i)
+                   (v (list (jsym "StrOfObj") (coerce (:x val) (:t val) "Ljava/lang/Object;" (:nn val))) "Ljava/lang/String;" :nn true)
+                   val))
+        vals (operands (map :node dyn) (repeat nil) :finish str-of
+                       :loud (fn [i] (and (object? i) (not (t/unbox-of (ty-of i))))))
         vals (zipmap (map-indexed (fn [i _] i) dyn) vals)
         idx (atom -1)
         xs (for [p parts]
              (cond
                (:literal p) (use-sym! (string-lit (:literal p)))
                (:tag-const p) (use-sym! (string-lit (:tag-const p)))
-               :else (let [val (get vals (swap! idx inc))
-                           ty (a/value-type (:type (:node p)))]
+               :else (let [i (swap! idx inc)
+                           val (get vals i)
+                           ty (ty-of i)]
+                       (if (object? i)
+                         (:x val)
                        (case ty
                          ("I" "S" "B") (list (jsym "StrOfInt") (if (= ty "I") (:x val) (list 'conv 'int32 (:x val))))
                          "J" (list (jsym "StrOfLong") (:x val))
@@ -1627,7 +1827,7 @@
                          "F" (list (jsym "StrOfFloat") (:x val))
                          "D" (list (jsym "StrOfDouble") (:x val))
                          "Ljava/lang/String;" (:x val)
-                         (list (jsym "StrOfObj") (coerce (:x val) (:t val) "Ljava/lang/Object;" (:nn val)))))))]
+                         (list (jsym "StrOfObj") (coerce (:x val) (:t val) "Ljava/lang/Object;" (:nn val))))))))]
     (v (apply list (jsym "Concat") xs) "Ljava/lang/String;" :nn true)))
 
 ;; ---------------------------------------------------------------------------------------
@@ -1648,6 +1848,37 @@
 
 (defn- outside? [target-fn] (not= target-fn (:fn-id *f*)))
 
+(defn- finally-reads?
+  "Does the code of a finally between the jump being written and the loop ti (its function) read a variable of the
+  loop: it must see the iteration's, not the next one's (JLS 14.17, 14.20.2)?"
+  [ti]
+  (let [ids (set (:ids ti))
+        hit (volatile! false)
+        look (fn [n]
+               (when (or (and (= :local (:op n)) (ids (:id (:b n))))
+                         (and (= :new (:op n)) (some #(ids (:id %)) (m/captures (:class n)))))
+                 (vreset! hit true)))]
+    (loop [fr (:try-frame *f*)]
+      (when-not (or (nil? fr) (= (:fn-id ti) (:fid fr)))
+        (when (:fin fr) (r/walk-nodes look (:fin fr)))
+        (recur (:outer fr))))
+    @hit))
+
+(defn- set-loop-vars!
+  "The loop ti's variables vars (or their pending values') assigned at once."
+  [vars xs]
+  (cond
+    (= 1 (count vars)) (emit! (list 'set! (first vars) (first xs)))
+    (seq vars) (emit! (list 'set! (apply list 'values vars) (apply list 'values xs)))
+    :else nil))
+
+(defn- pending-vars!
+  "The variables that hold the next iteration's values of loop ti's while a finally that reads the old ones runs,
+  declared beside the loop's when first asked for."
+  [ti]
+  (or (seq @(:pending ti))
+      (reset! (:pending ti) (vec (for [_ (:vars ti)] (use-sym! (tmp)))))))
+
 (defn- method-return!
   "A return from the method (::void for a void method's), a control code inside a try body."
   [val-form]
@@ -1660,8 +1891,8 @@
                           o (or (:declarer f) (:owner f))
                           guard (guarded-static? node)
 
-                          x (let [xv (v (expr-as (:val node) (:desc f)) (:desc f))]
-                              (:x (if (and guard (not (stable? (:val node)))) (hoist-value xv) xv)))
+                          x (let [xv (v (expr-as (:val node) (:desc f)) (:desc f) :own (:own (:val node)))]
+                              (:x (if (and guard (not (stable? (:val node)))) (in-temporary xv) xv)))
                           _ (when guard (emit! (class-init-call o)))
                           place (static-place f)]
                       (note-store! f o)
@@ -1691,9 +1922,25 @@
         ;; does not scan (r/jdk-vh-store?): dropped, as before VarHandle was in the world
         (r/jdk-vh-store? node))))
 
+(defn- stored-value-last?
+  "Is the value of store node, an expression's value itself, evaluated after the store's target and index (JLS 15.26.1), all of
+  them in temporaries, and not alone in one before them?"
+  [node]
+  (some? node))
+
+(defn- store-operands
+  "target-operands of a field store: the value in a temporary when the target's struct is reached through its class
+  interface, whose Self_ checks for null before the value is evaluated (JLS 15.26.1: after), and when it is read
+  again (value?: the store is an expression's value)."
+  [node value?]
+  (let [target (:target node) ty (vt target)
+        late (or (and value? (stored-value-last? node)) (and (string? ty) (not (m/pointer-desc? ty)) (check-comes-first? target true) (tells? (:val node))))]
+    (target-operands [target (:val node)] [nil (:desc (:field node))]
+                     :force (when late (fn [i _] (= i 1))))))
+
 (defn- set-field! [node]
   (let [f (:field node)
-        [tv vv] (target-operands [(:target node) (:val node)] [nil (:desc f)])
+        [tv vv] (store-operands node false)
         place (field-place tv f)]
     (note-store! f (or (:declarer f) (:owner f)))
     (emit! (if (volatile-field? f) (volatile-write place (:desc f) (:x vv)) (list 'set! place (:x vv))))))
@@ -1717,6 +1964,7 @@
         :do (do (run! stmt! (:statements node)) (stmt! (:ret node)))
         :let (do (doseq [[b init] (:bindings node)]
                    (let [s (binding-sym b)]
+                     (when (and (not (:mutable b)) (never-null? init)) (swap! (:non-null *f*) conj (:id b)))
                      (if (and (= :const (:op init)) (:cval b))
                        nil
                        (if (simple? init)
@@ -1879,14 +2127,14 @@
                  (when-not ti (fail "recur target not in scope"))
                  (let [vars (:vars ti)
                        vals (operands (:args node) (:types ti))]
-                   (cond
-                     (= 1 (count vars)) (emit! (list 'set! (first vars) (:x (first vals))))
-                     (seq vars) (emit! (list 'set! (apply list 'values vars) (apply list 'values (map :x vals))))
-                     :else nil)
-                   (if (outside? (:fn-id ti))
-                     (code-jump! {:kind :recur :target (:target node)})
-                     (do (swap! (:label-used *f*) conj (:label ti))
-                         (emit! (list 'continue (:label ti))))))))
+                   (if (and (seq vars) (outside? (:fn-id ti)) (finally-reads? ti))
+                     (do (set-loop-vars! (pending-vars! ti) (map :x vals))
+                         (code-jump! {:kind :recur :target (:target node) :pending true}))
+                     (do (set-loop-vars! vars (map :x vals))
+                         (if (outside? (:fn-id ti))
+                           (code-jump! {:kind :recur :target (:target node)})
+                           (do (swap! (:label-used *f*) conj (:label ti))
+                               (emit! (list 'continue (:label ti))))))))))
 
       :else
       (case (:op node)
@@ -1908,15 +2156,15 @@
         (:and :or) (translate-and-or node ctx)
         :set-local (do (stmt! node) (translate-ctx {:op :local :b (:b node) :type (:type (:b node))} ctx))
         :set-field (let [f (:field node)
-                         [tv vv] (target-operands [(:target node) (:val node)] [nil (:desc f)])
-                         vv (hoist-value vv)
+                         [tv vv] (store-operands node true)
+                         vv (in-temporary vv)
                          place (field-place tv f)]
                      (note-store! f (or (:declarer f) (:owner f)))
                      (emit! (if (volatile-field? f) (volatile-write place (:desc f) (:x vv)) (list 'set! place (:x vv))))
                      (assign-value! (coerce (:x vv) (:desc f) (ctx-desc ctx) false) ctx))
         :set-static (let [f (:field node)
                           x (hoist-value (v (expr-as (:val node) (:desc f)) (:desc f)))]
-                      (stmt! (assoc node :val {:op ::go :x (:x x) :t (:desc f)}))
+                      (stmt! (assoc node :val {:op ::go :x (:x x) :t (:desc f) :own (:x x)}))
                       (assign-value! (coerce (:x x) (:desc f) (ctx-desc ctx) false) ctx))
         :get-static (let [f (:field node)
                           o (or (:declarer f) (:owner f))
@@ -1925,8 +2173,9 @@
                           x (if (volatile-field? f) (volatile-read place (:desc f)) place)]
                       (assign-value! (coerce x (:desc f) (ctx-desc ctx) (boolean (or (:c2j/nn (:meta f)) (:c2j/nn (:meta (:member f)))))) ctx))
         :aset (let [et (t/elem-type (vt (:array node)))
-                    [a i val] (operands [(:array node) (:index node) (:val node)] [nil "I" et])
-                    val (hoist-value val)]
+                    ;; the value in a temporary, and so what comes before it
+                    [a i val] (operands [(:array node) (:index node) (:val node)] [nil "I" et] :force (when (stored-value-last? node) (fn [i _] (= i 2))))
+                    val (in-temporary val)]
                 (emit! (if (t/prim? et)
                          (list 'aset (list '.-A (:x a)) (index-x (:x i)) (:x val))
                          (list '.Store (:x a) (:x i) (coerce (:x val) et "Ljava/lang/Object;" false))))
@@ -1980,7 +2229,8 @@
                       ;; (REAP3)
                       s)))
         lbl (new-label)
-        ti {:fn-id (:fn-id *f*) :label lbl :ctx ctx :vars vars :types (mapv (comp :type first) bs)}
+        ti {:fn-id (:fn-id *f*) :label lbl :ctx ctx :vars vars :types (mapv (comp :type first) bs)
+            :ids (mapv (comp :id first) bs) :pending (atom nil)}
         body (binding [*f* (assoc-in *f* [:targets (:id (:target node))] ti)]
                (with-block (fn []
                              (translate-ctx (:body node) ctx)
@@ -1988,6 +2238,7 @@
                              (when-not (or (= :return (:k ctx)) (= :none (:type (:body node))))
                                (swap! (:label-used *f*) conj lbl)
                                (emit! (list 'break lbl))))))]
+    (doseq [[s ty] (map vector @(:pending ti) (:types ti))] (decl! s (gotype ty) nil))
     (emit! (if (contains? @(:label-used *f*) lbl)
              (list 'label lbl (apply list 'while true body))
              (apply list 'while true body)))))
@@ -2301,14 +2552,14 @@
 
 (defn- try-literal
   "Runs body-fn as the body of a Go function literal called in place, with control codes for
-  the jumps out of it. Returns {:call form :codes [...] :has-exc bool :rv? bool} and the
+  the jumps out of it; fin, the finally's node that runs after it (finally-reads?). Returns {:call form :codes [...] :has-exc bool :rv? bool} and the
   literal's statement forms."
-  [body-fn {:keys [catch? monitor]}]
+  [body-fn {:keys [catch? monitor fin]}]
   (let [fid (gensym "fn")
         codes (atom [])
         rv-desc (:method-ret *f*)
         rv-zero (when-not (= "V" rv-desc) (coerce nil :null rv-desc false))
-        frame {:codes codes :rv-zero rv-zero}
+        frame {:codes codes :rv-zero rv-zero :fid fid :outer (:try-frame *f*) :fin fin}
         forms (binding [*f* (assoc *f* :fn-id fid :try-frame frame)]
                 (with-block body-fn))
         codes @codes
@@ -2332,8 +2583,9 @@
                                      :break (translate-ctx {:op :break :target (:target c) :val nil :type :none} {:k :jump})
                                      :recur (let [ti (target-info (:target c))]
                                               (if (outside? (:fn-id ti))
-                                                (code-jump! {:kind :recur :target (:target c)})
-                                                (do (swap! (:label-used *f*) conj (:label ti))
+                                                (code-jump! {:kind :recur :target (:target c) :pending (:pending c)})
+                                                (do (when (:pending c) (set-loop-vars! (:vars ti) @(:pending ti)))
+                                                    (swap! (:label-used *f*) conj (:label ti))
                                                     (emit! (list 'continue (:label ti))))))))))))]
       (emit! (apply list 'switch ctl (map clause codes))))))
 
@@ -2378,7 +2630,7 @@
         bare? (and (empty? (live-catches node)) (nil? nfin))
         inner (fn []
                 ;; the body and its handlers
-                (let [lit (try-literal #(translate-ctx (:body node) ctx) {:catch? true})
+                (let [lit (try-literal #(translate-ctx (:body node) ctx) {:catch? true :fin nfin})
                       call (literal-form lit true rv-desc)
                       ctl (when (:ctl? lit) (tmp)) rv (when (:ctl? lit) (tmp)) exc (tmp)]
                   (if (:ctl? lit)
@@ -2420,7 +2672,7 @@
     (cond
       (and bare? (not fin)) (translate-ctx (:body node) ctx)
       fin
-      (let [lit (try-literal (if bare? #(translate-ctx (:body node) ctx) inner) {:catch? true})
+      (let [lit (try-literal (if bare? #(translate-ctx (:body node) ctx) inner) {:catch? true :fin fin})
             call (literal-form lit true rv-desc)
             ctl (when (:ctl? lit) (tmp)) rv (when (:ctl? lit) (tmp)) exc (tmp)]
         (if (:ctl? lit)
