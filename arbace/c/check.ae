@@ -3573,6 +3573,19 @@
       (mapv #(vary-meta % (fn [m] (cond-> (assoc m :range token) whole (assoc :whole whole)))) evs))
     evs))
 
+(defn- iw-span "The bits the event e writes: [start end)." [[k off x _ m]]
+  (let [a (* 8 (iw-byte off))]
+    (if (= k :bits)
+      (let [a (+ a (* 8 (long (or (:off m) 0))) (long (or (:bitoff m) 0)))] [a (+ a (long (:bits m)))])
+      [a (+ a (* 8 (long (if (= k :zero) x (iw-size x)))))])))
+
+(defn- iw-placed
+  "The events evs in the order of their places, a zeroing before what is written in it: C leaves the order of an initializer list's
+  values open (C23 6.7.11p23), and gcc evaluates them as its CONSTRUCTOR holds them, by index and bit position, not as the list
+  names them (output_pending_init_elements, c-typeck.cc; gcc 15.2, -O0 to -O3 and -Os: test/c/run/init-order.c)."
+  [evs]
+  (if (some #(= :embed (first %)) evs) evs (vec (sort-by #(long (first (iw-span %))) evs))))
+
 (defn- iw-overridden
   "The events evs less those a later one overrides (output_init_element, push_init_level and find_init_member of gcc's
   c-typeck.cc): one whose bytes (a bit-field's bits) are written whole after it, zeroes included; and a value given whole that is
@@ -3590,13 +3603,7 @@
                        (do (.remove written (.getKey e)) (recur (max b (long (.getValue e)))))
                        (.put written a2 b))))))
         covered? (fn [a b] (let [e (.floorEntry written a)] (and e (>= (long (.getValue e)) (long b)))))
-        touched? (fn [a b] (let [e (.lowerEntry written b)] (and e (> (long (.getValue e)) (long a)))))
-        bits (fn [off size] (let [a (* 8 (iw-byte off))] [a (+ a (* 8 (long size)))]))
-        span (fn [[k off x _ m]]
-               (case k
-                 :bits (let [a (+ (* 8 (+ (iw-byte off) (long (or (:off m) 0)))) (long (or (:bitoff m) 0)))] [a (+ a (long (:bits m)))])
-                 :zero (bits off x)
-                 (bits off (iw-size x))))]
+        touched? (fn [a b] (let [e (.lowerEntry written b)] (and e (> (long (.getValue e)) (long a)))))]
     (if (or (< (count v) 2) (some #(= :embed (first %)) v))
       v
       ;; from the last event back; kept: the saved value whose events are being passed, none of its parts written after it
@@ -3604,13 +3611,13 @@
         (if (neg? i)
           (vec out)
           (let [e (nth v i)
-                [a b] (span e)
+                [a b] (iw-span e)
                 id (when-let [w (:whole (meta e))] [w (:range (meta e))])
                 ;; (a compound literal in a static object's initializer is its list to gcc, whose other members stay)
                 w (or (first id) (when (and (= :copy (first e))
                                             (not (and (:static *iw*) (let [x (nth e 3)] (and (seq? x) (= 'compound-lit (first x)))))))
                                    [(second e) (iw-size (nth e 2))]))
-                [wa wb] (when w (bits (first w) (second w)))]
+                [wa wb] (when w (iw-span [:zero (first w) (second w)]))]
             (cond
               (covered? a b) (recur (dec i) kept out)
               (and w (not (and id (= id kept))) (touched? wa wb))
@@ -3840,7 +3847,7 @@
             [evs rst] (if (and (iw-init? init) (iw-agg? t) (not (iw-complex? t)))
                         (iw-list t at (rest init) true (= :array (:k (unq t))))
                         (iw-fill t at (if (iw-init? init) (rest init) [init]) true))]
-        [(if desig (iw-overridden evs) evs) rst]))))
+        [(if desig (iw-placed (iw-overridden evs)) evs) rst]))))
 
 (defn- init-count
   "The number of elements an initializer gives an array of element type `et` (6.7.11): a braced list's the walker's highest
