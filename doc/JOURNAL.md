@@ -2163,3 +2163,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **riscv64's row** of an exit as the text's last instruction: the function after it, which nothing calls, is not lowered; a control makes the exit go on.
 - **`bin/core-kernel asm-flat-real`** is a verb now: the driver of whole real programs named it in its usage and nothing answered to it.
 - Judged on the Mac (5 rows and controls, 0 failed); the native emitter's known accesses and sealed images there too, owed since this afternoon: 18 and 14 judged, 0 failed.
+
+## 2026-12-23 16:10 UTC: Machine code: a lowered unit's bound counts the program's own functions (mach-lines-1223)
+
+- **The fault:** the flat samples bound how long a program's lowered text may be, so that a lost cut shows. The count took in the judge's own functions too, which grow with every system call added: arm64's row stood red on main at 813 lines against 718, although the program's lowering was unchanged. Found by the Mac.
+- **The cure:** only the program's functions are counted, and the four bounds are taken again (134, 1,400, 4,800, 920); a row where nothing of its own is counted fails; a mutant that keeps the identity moves is caught at 137 lines.
+- **A control that no longer bites** (`:exceptions-always`, riscv64's fma) is on main since an earlier landing today; the Mac looks for the landing and the reason.
+- Judged on the Mac: arm64 5, riscv64 11 with that one control red; read at the landing.

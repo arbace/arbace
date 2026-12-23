@@ -31767,6 +31767,12 @@ and linker build each program; the unit is lowered, its segments mapped by whole
 stack of 8 MiB with `argc` 1, the name `program`, no environment and an empty auxiliary vector. System calls are the
 judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others trap by name.
 
+A table's `:lines` bounds the lines of a program's own functions in its unit's text (mach-lines-1223): each function the lowering made of
+its code (its entries', the dispatch of a call through a register, the floats', the holes'), from its `core.code` op's first line to the
+line that closes it, not the judge's (mach$ecall, the hooks' hosts, the start), which grow with every table entry and moved every bound
+with them (arm64's identity row: 813 lines of the whole text against its 718, the program's own 131). A row whose text has no line of its
+own functions counted fails by that. Control `:identity-kept` (the identity row's own function 137 lines, above its 134).
+
 `test/core/kernel/mach-flat-riscv64.edn` says what each must give:
 
 - **`mach-riscv64-state.s`**: eight functions, each called with every register seeded; the 31 registers and 32 words of memory each leaves are held to
