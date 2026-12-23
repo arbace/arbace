@@ -9,7 +9,8 @@
   select, locals and globals read and written on both sides of a call, loads and stores of every width at checked and at
   trapping addresses, the conversions; gc's structs (packed fields), arrays, i31, ref.test, ref.cast, br_on_null (the family
   gc); throw and try_table, catch_ref's exception thrown again (exn); blocks, ifs and loops with parameters (flow); memory.grow at its
-  limits and accesses across the end of every page the memory may have (grow); v128 (simd). `run` calls the last function with the command's
+  limits and accesses across the end of every page the memory may have (grow); v128 (simd); a global or the memory read before a
+  call and its value used after it (around). `run` calls the last function with the command's
   arguments and gives its results as integers (a float canonicalized, then its bits); `state` gives every number global and a
   checksum of the memory. A float that reaches bits (a store, a reinterpret, copysign's sign, a result) is canonicalized first:
   the NaNs' payloads Wasm leaves open are no difference.
@@ -434,8 +435,16 @@
                        [(if (seq (writable c t)) 2 0) :tee] [(if (:mem f) 3 0) :load] [(if (< (long (:loops c)) 2) 1 0) :loop]
                        [(if (and (:mem f) (= t :i32)) 1 0) :size] [(if (:gc f) 6 0) :gc]
                        [(if (:params f) 2 0) :pblock] [(if (:params f) 1 0) :pif] [(if (and (:params f) (< (long (:loops c)) 2)) 2 0) :ploop]
-                       [(if (:simd f) 4 0) :simd] [(if (and (:grow f) (= t :i32)) 2 0) :grow]])
+                       [(if (:simd f) 4 0) :simd] [(if (and (:grow f) (= t :i32)) 2 0) :grow]
+                       [(if (and (:around f) (seq (callees c any?))) 5 0) :around]])
         :leaf (leaf c t)
+        ;; a global or the memory read, then a call (which may write it), the read's value what the expression gives: the value
+        ;; from before the call (a lowering that reads it again after the call is wrong: wasmflat's keep-reads)
+        :around (let [g (pick (callees c any?)) ms (globals-of c t true)]
+                  (j (if (and (seq ms) (or (not (:mem f)) (pct? 60)))
+                       [(str "global.get $g" (pick ms))]
+                       (if (:mem f) (let [[op w] (pick (loads t))] (j (addr c) [(str op (memarg w))])) (leaf c t)))
+                     (call c g false) (drops (count (:results g)))))
         :gc (or (gc-expr c t) (leaf c t))
         :pblock (param-block c t false)
         :pif (param-block c t true)
@@ -498,7 +507,7 @@
 (def families
   "The families: each a set of features (the types beside i32 and i64, the memory, the tail calls, gc's objects, exceptions)."
   {"ctl" #{:tail} "mem" #{:mem :tail} "num" #{:float} "all" #{:float :mem :tail} "gc" #{:gc :tail} "exn" #{:exn :tail} "mix" #{:float :mem :tail :gc :exn}
-   "flow" #{:params :tail :mem} "grow" #{:mem :grow :tail} "simd" #{:simd :mem :float}})
+   "flow" #{:params :tail :mem} "grow" #{:mem :grow :tail} "simd" #{:simd :mem :float} "around" #{:around :mem :tail}})
 
 (defn- sig-text [{:keys [params results]}]
   (str (when (seq params) (str " (param " (str/join " " (map tn params)) ")"))
