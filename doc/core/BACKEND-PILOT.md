@@ -4749,7 +4749,7 @@ To seal is to check: every function goes through its ISA's check (corecheck) onc
 their SHA-256, copies the code into its region and checks nothing again: a refused function is refused by the reason in its record, the others' native
 entries are filled at once, with no armed entry (§25) on the way.
 
-**Whose check.** The identity is the digest of the printed Go of the decoders, the checks and coreflat, of ci and crt (the runtime the code runs over;
+**Whose check.** The identity is the digest of the printed Go of the decoders, the checks, coreread and coreflat, of ci and crt (the runtime the code runs over;
 P120 as changed), and of the toolchain
 (`arbace/corecheck.Identity`, set by `flat-build`), with the build's mode (R15's rule asks it). A program whose check has another identity reads the instructions' part too and checks each function at its first entry, as a text image's; one with no named check seals nothing and takes no seal. The
 report's first line says which: `sealed`, or `unsealed` with the other's name. The drivers that seal run with `--native-sealed-only`: an image that would be checked again,
@@ -4813,7 +4813,7 @@ All of them load through `flatrun --native` (`OpenNative` takes either form). Se
 | sealed; its text; its run and its trap; what the load checked | the text byte for byte, the evaluator's runs, nothing checked, no more steps than on the text (an alias's entry) |
 | a word that is not its form's | refused when sealed, by the decoder's reason; at a load refused by it, the evaluator's body run |
 | a function with one integer register more than its command | refused when sealed: "registers" |
-| the check's identity in the header | the digest of the sources in `.tmp/core-flat/go`, computed again; a byte more in any of the six packages gives another |
+| the check's identity in the header | the digest of the sources in `.tmp/core-flat/go`, computed again; a byte more in any of the seven packages gives another |
 | the text's SHA-256 and the emitter's key | in the report's line; another text, another key, none, and a key of another text each refused by name; the key the same when emitted again, another with a flag, none with no stamp |
 | sealed by a check of another name | 23 functions checked at first entries, the bad one refused there; `--native-sealed-only` refuses the image, and a text one |
 | a byte of the code changed under the seal | refused by name; with the seal not asked (`--native-seal-asked off`) it runs, and the judge rejects the run |
