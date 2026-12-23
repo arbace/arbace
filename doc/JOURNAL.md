@@ -2424,3 +2424,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Checked:** by a non-author on the arm64 host as well; both processors' templates, 20 judged on amd64 and 21 on arm64, 0 failed.
 - **Lesson:** a change to an emitter runs `native-sample --only templates` on both processors before it lands; it takes under two minutes.
 - **After crs23-fpcr-1223 and mach-altframe-1223:** their rows on the arm64 processor at b5e6d55fdf: 50 judged, 0 failed, 33 programs' runs compared. mach-altframe's rows had not met an arm64 processor before.
+
+## 2026-12-23 19:52 UTC: A run that names items fails for every name it did not judge (judges-named-1223)
+
+- **The fault class:** many of the core's judges take a list of names (`--only`, `--list`, a family). A name that a filter, a step or a missing row dropped was not said, and the run passed on the others. Some named runs judged nothing and passed.
+- **The rule (SPEC §37.7, built as recommended, not ruled by the user):** a named run fails for every name it did not judge, by that name with its reason; one that judged nothing fails. A malformed list, an unknown option or malformed seeds is status 2 before any work.
+- **One helper:** bin/lib/core/named.bash. `named_list` is the one reader of a list file, `named_rows` the filter on it, `named_unjudged` the verdict. Thirteen drivers use it, so a filter cannot drift from its count.
+- **Two readings by non-authors** found fourteen faults, all cured: rows that read a script's text instead of running it, a verdict wired to nothing, a name expanded as a glob, a list whose notes one side stripped and the other did not.
+- **Judged:** core-cures-test's part N, 84 checks on made-up checkouts; each planted fault fails on the scripts before the cure.
+- **Alternatives:** eight copies of the filter in the drivers (they drift); refusing `--only` beside `--list` (both together are a subset, which readers use).
+- **Open:** python-run's and ocaml-run's `--only`, on this helper (judges-named-2-1223).
