@@ -1219,7 +1219,9 @@
   ;; pointer to member of type void" at the member, template/ptrmem15.C's `T A::* p;` of A<void>)
   ;; (and in a constraint's satisfaction, [temp.constr.atomic]/3: the substitution's failure, the constraint not satisfied with no
   ;; doubt -- cpp2a/concepts-requires18.C's subst<T&> of T = void in c1<void>)
-  (when (and (checking?) (or *cx-class-inst* (pos? (long *constraint-depth*))) (not (cx-subst?)))
+  ;; (cpp-concepts-table-1223: the constraint's in the code generator too: `requires(T &t) { ... }` of T = void had been
+  ;; satisfied, std::destructible<void> true, g++'s false)
+  (when (and (or (and (checking?) *cx-class-inst*) (pos? (long *constraint-depth*))) (not (cx-subst?)))
     (let [u (abi/unq t)
           tv (fn [t] (re-find #":k :(auto|dep|tparam|tdep|tspec)" (pr-str t)))
           bad (fn [m] (if (pos? (long *constraint-depth*))
@@ -2751,11 +2753,17 @@
 ;; and <true>, both (const C*, size_t), had been one function, its arguments the last's)
 (def ^:dynamic *instantiating* nil)
 
-(defn- find-redecl [scope f]
+(defn- find-redecl [scope f & [n]]
   (let [^java.util.HashMap m (:names scope)
+        ;; (cpp-concepts-table-1223: a member function whose trailing requires-clause differs declares another function, not
+        ;; the same one again, [basic.scope.scope]/4.3 ("corresponding" asks the same trailing requires-clauses): iota_view's
+        ;; iterator's `void operator++(int)` and `_Iterator operator++(int) requires incrementable<_Winc>`, the second dropped
+        ;; as the first's redeclaration; compared as written, as cx-udecl-hide!'s)
+        rq (fn [x] (some-> (:trailingRequiresClause x) node-text (str/replace #"\s+" "")))
+        same-rc? (fn [g] (or (nil? n) (nil? (:cls f)) (= (rq (:node g)) (rq n))))
         other-spec? (fn [g] (when-let [{:keys [tid args]} *instantiating*]
                               (let [ti (:tinst g)] (and ti (= tid (:tid ti)) (not= args (:args ti))))))]
-    (some (fn [e] (when (and (= :fn (:e e)) (same-sig? (fnd (:id e)) f) (not (other-spec? (fnd (:id e))))
+    (some (fn [e] (when (and (= :fn (:e e)) (same-sig? (fnd (:id e)) f) (not (other-spec? (fnd (:id e)))) (same-rc? (fnd (:id e)))
                              ;; (cpp-decl2, the checker: a base's member a using-declaration names is no declaration the class's
                              ;; own member redeclares: it hides it or overloads it, [namespace.udecl]/14, cx-udecl-hide!)
                              (not (and (checking?) (:ucls e) (:cls f) (not= (:cls (fnd (:id e))) (:cls f))))
@@ -3714,7 +3722,7 @@
             (try (check-type-access! scope (get-in n [:type :qualType]) n)
                  (catch arbace.lang.ExceptionInfo x
                    (if (:codegen/refused (ex-data x)) (*on-refusal* x n) (throw x)))))
-        old (or (find-redecl home f)
+        old (or (find-redecl home f n)
                 ;; (cpp-rt-own: a function defined by a qualified name is the one declared before in the namespace it names or in
                 ;; one of its inline namespaces, [namespace.memdef]/2 with [namespace.def]/7: filesystem/path.cc's `size_t
                 ;; fs::hash_value(const path& p) noexcept` of <experimental/bits/fs_path.h>'s in ...::filesystem::v1::__cxx11,
@@ -17034,7 +17042,9 @@
             (fail :new-array "invalid use of array with unspecified bounds"))
         ;; (cpp-read-indep: an array new's elements alike, [expr.new]/22 with [dcl.init.general]/7.2: init/pr20039.C's `new const
         ;; X[2]`)
-        _ (when (and (checking?) (nil? initn) (:c et) (not (abi/ref? et))
+        ;; (cpp-concepts-table-1223: the code generator's too: `(void) ::new T` of default_initializable for T = const int had
+        ;; been well-formed, std::default_initializable<const int> true, g++'s false)
+        _ (when (and (nil? initn) (:c et) (not (abi/ref? et))
                      (or (abi/scalar? (abi/unq et))
                          (and (abi/class? (abi/unq et)) (not (cx-const-default-constructible? (:id (abi/unq et)))))))
             ;; (cpp-decl2, the checker: [expr.new]/22 with [dcl.init.general]/7, a new-expression without an initializer
