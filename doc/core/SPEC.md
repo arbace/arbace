@@ -2827,8 +2827,8 @@ by the user, 2026-12-21 (decision 88 (a)); Q23 to Q28 open**, for the raiser's m
 24. **CR4b-Q24, initializer lists.** (a) A list is filled into its type as ci's builder fills it (designators, nested, ranges,
     going back; braces elided; a string literal for a character array; a union's member; an anonymous member's members), as a
     tree; a Go value is the tree's composite literal, an object of the C frame its bytes zero and a store a leaf, the values
-    evaluated in the list's order; an initializer with effects that a later one overwrites, and a range over a list or over
-    effects, stay machine; (b) only lists in order with every brace written (the raiser before). *Recommended and taken: (a)*.
+    evaluated in their places' order (gcc's, since cfacts-3-1223; the list's before); a range over effects stays machine (since cfacts-3-1223 a range over a list does not, and an
+    initializer a later one overwrites is not evaluated, §15.7); (b) only lists in order with every brace written (the raiser before). *Recommended and taken: (a)*.
     Fixture `cgo-inits.c`, fault `init-designator`.
 25. **CR4b-Q25, compound literals.** (a) One only read (assigned, passed, returned, a member or an element of it read) is a Go
     composite literal; one whose address is used is an object with room of its own in the function's frame, in bytes no object
@@ -3000,8 +3000,7 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
 - The five machine causes: varargs definitions (a Go `...ci.Arg` rung; taken by queue 803, §14.11), GNU vectors (built, CR4b-Q26), and the
   no-`main` unit's statics and strings.
 - The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins.
-- The cfacts factoring's step 3 (SPEC §15.7, K2-Q11): c2r to require `arbace.kernel.cfacts` alone; it still requires census
-  and cgo. Steps 1 and 2 are built (cfacts-1222): census's and cgo's facts are cfacts'.
+- The cfacts factoring (SPEC §15.7, K2-Q11) is built: steps 1 and 2 in cfacts-1222, step 3, c2r's, in cfacts-3-1223.
 - §11.7's Q9 and CR4b-Q1-Q13 are ruled.
 
 ### 14.11 As built (queue 803, 2026-12-18): the machine-only functions
@@ -3672,12 +3671,12 @@ counts use, is read off the forms by §15.6.1's rule, and the two may differ (§
   checker's constant. It shares the static of a string literal of the same bytes: C makes `__func__` an object of its own,
   so `__func__ == "main"` in `main` is 1 here, where gcc gives 1 or 0 as its linker merges string constants or not.
   `&__func__` (the array's address) is not yet ("an address of no place").
-- **Initializers** as ci's builder fills them (C23 6.7.11; `arbace.c.build`'s `fill`, `fill-list`, `fill-designated`): a
+- **Initializers** as ci's builder fills them (C23 6.7.11; `arbace.c.check`'s `init-walk`, by cfacts' `init-node`, §15.7): a
   list's elements, its designators among them (a member, an index, a GNU range, a path of them), put into a tree of the
   object's subobjects, braces elided taking as many elements as the subobject needs, a later initializer of a subobject
-  replacing the earlier; the tree printed as Rust's literal by member or element in order, the rest zero. A list with both a
-  designator and an effect is not yet (Rust evaluates a literal's fields in the members' order, C in the list's), as is an
-  overwritten initializer with effects (gcc drops its effects).
+  replacing the earlier; the tree printed as Rust's literal by member or element in order, the rest zero. The values
+  are evaluated in the members' order, gcc's and Rust's literal's own (doc/c/SPEC.md); an overwritten initializer is not evaluated, as
+  gcc's.
 - **Compound literals** (C23 6.5.2.5: an unnamed object, initialized each time it is evaluated, living to the end of the
   enclosing block). Only read (each consumer a load: `return (struct A) {..}`, `a.c = (struct S) {..}`), it is its value, the
   Rust literal. Otherwise (its address taken, an array decayed, a member written) it is a Rust local of the enclosing C
@@ -4827,8 +4826,8 @@ What is not shared: Go's and Rust's types and names, crt's accessors and wide va
    judge: census's rows and totals on its four lists unchanged. One commit.
 2. cgo's target-neutral functions above move into it, cgo requiring them; the judge: cgo-sample's Go packages byte for byte
    and the stratified list's rows unchanged. One commit a group (types and layout; constants; order of evaluation; control).
-3. c2r requires `arbace.kernel.cfacts` alone. Until step 1, c2r's slice 2 reads the ladder's facts through census's public
-   `census` (its `:functions` with their causes) and maps them to §15.2's rungs; it copies nothing of cgo's (until step 3 it also calls cgo's `nbit-uses!` and reads cgo's `:cgo/machine` refusals (steps 1 and 2 built, below)).
+3. c2r requires `arbace.kernel.cfacts` alone: its `census` (its `:functions` with their causes), mapped to §15.2's rungs, and the rest
+   (built, below).
 
 **Steps 1 and 2 as built (cfacts-1222, 2026-12-22).** `arbace/kernel/cfacts.ae` (`arbace.kernel.cfacts`) names nothing of Go or
 Rust; what it holds, by its sections:
@@ -4840,14 +4839,13 @@ Rust; what it holds, by its sections:
 | the ladder | `place-fate`, `fate-cause`, `callee`, `pure-builtin?`, `local-objects`, `ptr-param-shape`, `c-blocks`, `goto-into-block?`, `jump-out-of-stmt-expr?`, `asm-volatile-ops`, `function-facts`, `census` |
 | sizes and layouts | `recs-of`, `defns-of`, `defn-info`, `vm-type?`, `ctype`, `dyn-type?`, `csize`, `calign`, `obj-align`, `scalar?`, `subs-of`, `sub-index`, `nbit-field?`, `bit-unit` (a member's unit as [BYTES SIGNED?]), `nbit-uses!` |
 | constants | `wrap-bits` (at a width and signedness; cgo's `wrap-int` names Go's type), `fold-int`, `fold-float`, `f32`, `imaginary-value`, `lit-value` |
-| initializers | `init-node` and `init-leaves` (a list as a tree over its type, then its leaves), `fill-list`, `init-els`, `str-units` |
+| initializers | `init-node` and `init-leaves` (a list as a tree over its type, then its leaves), `init-dropped`, `init-els`, `str-units` |
 | order of evaluation | `effects?`, `ordered`, `all-ordered`, `bound-args` (each given the raiser's own binding), `evaluated-walk` |
 | control, entries | `label-of`, `own-cases`, `case-clauses`, `ends-in-break?`; `cdtor-tops`, `checker-entries`, `file-obj-refs`, `vla-names`, `static-refs` |
 
 A raiser binds `*ctx*` to its program's map: `:recs` the records, `:unsigned-char`, and `:init`, four functions by which an
 initializer's values are read as the target's (`:whole?`, `:effects?`, `:lanes`, `:order!`). A refusal is `machine!`, its
-ex-data's key CR4b's `:cgo/machine` still. arbace.kernel.cgo.census keeps the counts, and names for `walk`, `form-head` and
-`census`, which c2r and test/core/cgo.ae read there until step 3; cgo keeps `nbit-uses!` for c2r the same way.
+ex-data's key CR4b's `:cgo/machine` still. arbace.kernel.cgo.census keeps the counts.
 
 *A narrowing of the list above (cfacts-1222's choice, not ruled).* Left in cgo: `terminating?`, `has-break?`, `goto-pass`,
 `hoist-decls` and `drop-dead` read Go's statement forms by Go's specification, not the unit; `const-init?`, `zero-init?` and
@@ -4855,17 +4853,32 @@ ex-data's key CR4b's `:cgo/machine` still. arbace.kernel.cgo.census keeps the co
 (b) left, each raiser keeping its own over its own forms, as c2r does already (its labelled blocks). *Recommended and built:
 (b).* `stable-past?`, named by nothing, is deleted.
 
-*Found by the move, not cured in it.* cgo's `char-array?` does not take a `long long` or `unsigned long long` element, which
-c2r's `char-arr?` does; `region-ops` keeps every item of a block, c2r's only its operations.
+*Found by the move.* `region-ops` keeps every item of a block, c2r's only its operations.
 
-**Step 3, prepared** (it waits for c2r-481-1222 and c-volatile-1222 on main). c2r's own copies and what replaces each:
-`attrs`, `regions`, `results`, `operands`, `oname`, `un`, `producers`: the same names; `region-ops`: the same with `k/op?`
-filtered where c2r needs it; `rec-of` (it answers [KEY RECORD]): `rec-key` and `rec-of`; `ct`: `ctype` (which reads an
-enumeration as its type); `wrap-n`: `wrap-bits`; `fold-int`: the same for + - *, c2r's own / % << >> staying; `lit-number` and
-`lit-const`: `lit-value`; `desig-path`, `init-subs`, `designate`, `put-part`, `fill-one`, `fill-list`, `char-arr?`, `vec-arr`:
-`init-node` (a tree of another shape, so a commit of its own with c2r-sample's Rust byte for byte); `function-uses` and
-`consumers`: `uses`; `label-of`; `case-pats`' cases: `own-cases`; `vla-type?`: `vm-type?`; census's `walk`, `form-head` and
-`census`, cgo's `nbit-uses!`: cfacts', the names kept for them then deleted.
+**Step 3 as built (cfacts-3-1223, 2026-12-23).** c2r requires arbace.kernel.cfacts alone, neither cgo nor its census; the names those
+two kept for it are gone. From cfacts c2r now has: `attrs`, `regions`, `results`, `operands`, `oname`, `un`, `walk`, `local-labels?`,
+`census`, `nbit-uses!`, `label-of`, `producers`; `uses` (its two maps, the consumers' names and the counts, are made of it);
+`region-ops`, what is no operation left out; `rec-key` and `rec-of`; `wrap-bits`; `fold-int` for the ring's operators; `lit-number`
+(new: a literal form's number, `(lit TYPE FORM)`'s too) and `lit-value`; and the filling of an initializer list, `init-els`,
+`init-node` and `subs-of`, its tree then read by member's name (`parts-of`). It binds `*ctx*` beside its `*p*`: the records, plain char's
+sign and `:init`. A refusal of cfacts' becomes one of c2r's with its class (`from-facts`).
+
+*The filling is the C crop's own walk* (the review of a1ec3bad71: the raisers' second reading of C23 6.7.11 went on beside an element
+designated in two steps, and lost what stood when a list went back over a struct whose braces were left out; cgo and c2r alike).
+`init-node` hands the list to arbace.c.check's `init-walk`, which ci's builder and the checker's count take, and lays its events at
+their paths. For that the walk has two keys: `:paths`, an event's place is `[BYTE PATH]` in place of BYTE, and `:whole?`, whether a
+raiser's value is the whole of an aggregate. So designators of any number of steps, ranges, folded indices, nameless members, braces
+left out and strings are one text for ci, cgo and c2r. What is written over is in no event, so not evaluated, as gcc has it
+(c-left-3-1223); cgo names the locals only such a value reads in a `_ = x`, Go refusing a variable not used. Refused by name: a range's
+value with effects (C evaluates it once), a designator into a string, one into a static object's constant compound literal (gcc keeps
+the rest of it), and in c2r a string literal for a flexible array member (printed as an empty one before). The values left come in the
+order of their places, gcc's one rule (doc/c/SPEC.md), which Rust's and Go's literals have too: c2r's refusal of effects out of the
+members' order and cgo's values bound first are gone. Fixture `c-inits.c`, for both; test/core/cfacts.ae's `fills`, whose mutants are of both texts.
+
+*What stays in c2r, against the list prepared for this step*: `ct` (it keeps an enumeration, which `ctype` reads as its type);
+`vla-type?` (the outermost level alone, `vm-type?` asks of every level); `owned-cases` and `case-pats` (the text's order, and not into a
+statement expression; `own-cases` answers in lists of labels that stand together); `/ % << >>` of `fold-int`; `fn-refs` and `obj-refs`
+(none under an unevaluated operand, a block's extern too: another question than `file-obj-refs`').
 
 #### 15.7.1 The pointer parameters, for the reference rungs (K2-Q8 (a); cfacts-1222, 2026-12-22)
 
@@ -6817,7 +6830,7 @@ back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operatio
 1. *A cleanup* (`cleanup`, `cleanup-scope`, `cleanup-exit`): K3-D20.
 2. *An object aligned over its type*, a static or a local (a static was refused by name; a local's alignment was dropped without a
    word) (`over-align`): K3-D21.
-3. *A designated initializer whose values have effects* (o) (`desig-order`): K3-D22.
+3. *A designated initializer whose values have effects* : K3-D22.
 4. *An asm operand that is a constant under a register's constraint* (`"r" (3 * 8)`, an enumerator): written by the shim, of its own
    type (`asm-const`).
 5. *An inline function whose asm takes a parameter as an immediate* (`rip_rel_ptr`, `__static_cpu_has`) (`imm-wrapper`): K3-D23.
@@ -6881,8 +6894,8 @@ What each file gives, before and after, and what the boot runs of it: K3-BRIEF �
   bytes in C, 96 in Rust), so where Rust's object is longer and its section is named and none of `.data`, `.bss`, `.rodata`,
   `.ref.data`, `.init.data`, `.init.rodata` or their `..` kin, the unit is refused by name.
 - **K3-D22, a designated initializer with effects.** C17 6.7.9 p23 leaves the values' order open. (a) In an object alone the members'
-  order, which Rust's literal evaluates and gcc's object takes in the fixture; in a hosted program only where the list's order is the
-  members', since ci takes the list's; (b) temporaries in the list's order, which is not gcc's here. *Recommended and taken: (a).*
+  order, which Rust's literal evaluates and gcc's object takes in the fixture; in a hosted program too since cfacts-3-1223, ci now
+  taking gcc's order (doc/c/SPEC.md; the fault `desig-order` went with the refusal); (b) temporaries in the list's order, which is not gcc's here. *Recommended and taken: (a).*
 - **K3-D23, an asm immediate that is a parameter.** gcc compiles such a function only where it is inlined with a constant, so a wrapper
   of it is refused ("impossible constraint"). (a) A shim function for each call's constants, `c2r_imm_U_NAME_K`, an integer or the
   address of an object or function the shim names; any other argument refused by name; (b) the calling function whole in the shim.
