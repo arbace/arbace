@@ -59,18 +59,34 @@
           {:ms (ms t0) :objects (count ins) :bytes (alength ^bytes b)})
       (throw (ex-info (str "not linked: " (or (:error r) (str (:unsupported r) " " (:what r)))) {})))))
 
+(defn- lines-of "The lines of the file F, by its newlines." ^long [f]
+  (with-open [in (java.io.BufferedInputStream. (java.io.FileInputStream. (str f)) 1048576)]
+    (let [buf (byte-array 1048576)]
+      (loop [n 0]
+        (let [k (.read in buf)]
+          (if (neg? k) n (recur (+ n (long (loop [i 0 c 0] (if (< i k) (recur (inc i) (if (= 10 (aget buf i)) (inc c) c)) c)))))))))))
+
 (defn lower
   "The executable FILE of crop CROP lowered whole, its command line the evaluator's, into OUT (a unit's text): {:ms :lines :bytes :functions}
-  or {:refused CLASS :why TEXT :ms}."
+  or {:refused CLASS :why TEXT :ms}. The functions' code is made, raised and written one function at a time (flat/*streamed*,
+  c/raise-into), into OUT.body.tmp, then OUT.tmp has the header and the body and is renamed OUT: a refusal met late leaves no unit, nor
+  part of one, the text the same as c/raise and k/print-unit's of the whole."
   [root crop file out]
   (let [isa (asm/isa-of crop) t0 (now)
-        table (read-string (slurp (str root "/test/core/mach/" (:arch-dir isa) ".edn")))]
+        table (read-string (slurp (str root "/test/core/mach/" (:arch-dir isa) ".edn")))
+        nm (.getName (java.io.File. (str file))) body (java.io.File. (str out ".body.tmp")) whole (java.io.File. (str out ".tmp"))]
     (try
-      (let [{:keys [commands entries]} (binding [run/*arguments* true] (run/commands crop (bytes-of file) table))
-            text (k/print-unit (c/raise commands (str (.getName (java.io.File. (str file))) ".nodes") {:crop :c :nodes (.getName (java.io.File. (str file)))}))]
-        (spit (str out) text)
-        {:ms (ms t0) :bytes (count text) :lines (count (str/split-lines text)) :functions (count entries)})
+      (let [{:keys [commands codes entries]} (binding [run/*arguments* true flat/*streamed* true] (run/commands crop (bytes-of file) table))
+            header (with-open [w (java.io.BufferedWriter. (java.io.OutputStreamWriter. (java.io.FileOutputStream. body) "UTF-8") 1048576)]
+                     (c/raise-into (fn [] (mapcat #(if (= % :codes) (codes) [%]) commands)) (str nm ".nodes") {:crop :c :nodes nm} w))]
+        (with-open [o (java.io.BufferedOutputStream. (java.io.FileOutputStream. whole) 1048576)]
+          (.write o (.getBytes ^String header "UTF-8"))
+          (java.nio.file.Files/copy (.toPath body) o))
+        (.delete body)
+        (java.nio.file.Files/move (.toPath whole) (.toPath (java.io.File. (str out))) (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/REPLACE_EXISTING]))
+        {:ms (ms t0) :bytes (.length (java.io.File. (str out))) :lines (lines-of out) :functions (count entries)})
       (catch arbace.lang.ExceptionInfo e
+        (.delete body) (.delete whole)
         (if-let [cl (:asm/class (ex-data e))] {:refused (name cl) :why (.getMessage e) :ms (ms t0)} (throw e))))))
 
 (defn census
