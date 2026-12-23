@@ -1,9 +1,8 @@
 // The Go side of the shared places' litmus programs (doc/core/SPEC.md §20.7.1), its other side shared.c: Go's goroutine and C's
 // thread run at the same time. shared UNIT ROUNDS [TEST]: UNIT is the lowered flat unit (bin/core-kernel shared), TEST one
 // test alone. Each test is run in batches of ROUNDS rounds against each order C asks for (batches, below); it names its allowed
-// outcomes, every other refused, and
-// those only bodies that ran at the same time can give, which it must see. stdout holds the verdicts, stderr the outcomes' counts,
-// which differ by run.
+// outcomes, every other refused, and those only bodies that ran at the same time can give, which it must see. stdout holds the
+// verdicts, stderr the outcomes' counts, which differ by run.
 
 package main
 
