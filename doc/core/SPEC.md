@@ -32349,12 +32349,14 @@ random programs ask what nobody did. The core gives one answer or the roads diff
   is seed S in family S modulo 20.
 - **The wide run, by hand** (`bin/core-kernel c-diff --seeds LO-HI --roads ...`): Python, and gcc, rustc 1.99.1 and clang at their
   pins. gcc at -O0, at -O2 and under `-fsanitize=undefined` must agree, else the program is the generator's fault, dropped and
-  counted. A road's refusal by name is no fault, counted by its reason. `test/core/diff/reduce.py` makes a program that differs
+  counted. A road's refusal by name is no fault, counted by its reason. A refusal is only what the product refuses by a class of its
+  own: a throw, a tool's failure, an exit status, a file a road has no row of are faults, and a road that judged no program fails
+  the run. `c-diff --controls` proves the judge: a row made a crash and a road's rows all made refusals each fail it. `test/core/diff/reduce.py` makes a program that differs
   smaller, each step again judged by gcc's three runs. A family stops when 300 programs in a row bring nothing new on a road, about
   100 on the dear ones (rustc, the native emitter).
 - **The kept check** (`bin/core-kernel c-diff --kept`, the step `core-kernel-c-diff`): `test/core/kernel/c-diff-kept.c`, nine
   seeds that each found a fault, against `c-diff-kept.gcc` on ci, the evaluator and the native emitter, then a control a road that
-  must differ (a changed node program, a changed unit, an image of `--regs-share`). No Python and no compiler of C: a step of the
+  must fail in its own way (a changed node program and a changed unit end and answer otherwise; an image of `--regs-share` faults). No Python and no compiler of C: a step of the
   gate runs none. cgo-sample and c2r-sample judge the same file, their faults in cgo-controls and c2r-controls.
 - **What the raisers owe C**, stated once since each was wrong somewhere: a value enters a `_Bool` as `v != 0` by every road
   (`c-bool-roads.c`, a line a road); a value narrower than an int is promoted wherever C promotes it, a bit-field by its width and
