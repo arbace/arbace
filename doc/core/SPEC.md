@@ -5262,7 +5262,8 @@ can stand for another there (H3: `{ int n = 1000; total(2, u); }` read 1000), an
 allocation's still (AL1: qsort's `quicksort.base` prints). The name is printed only for an owner lent to a slice. A function with a
 jump (its declarations hoisted to its head by the dispatch tier) binds none: `an allocation of no known length`, as an element of no
 known size. **One object lent whole** (`&T`, `&mut T`) needs at least one whole element known before the run: every store's bytes
-a constant (literals, `sizeof`, `+ - *` of them), each of at least the type's size; `malloc(0)`, `malloc(1)` of a double,
+a constant as the checker folds it, every conversion C makes applied (cfacts' fold, the one c2r prints: `malloc((unsigned char)300)`
+is 44 bytes, `4294967295u + 9u` 8; R1 of the reader's last look counted 300), each of at least the type's size; `malloc(0)`, `malloc(1)` of a double,
 `malloc(sizeof(int))` of a structure of 16 bytes, or a count in a variable give none (`an allocation of no known size`; H1: such a
 call was lent a reference to memory not there or not whole, though no run showed it). A structure with a flexible last member counts
 its own size alone (`malloc(sizeof(struct flex) + 3 * sizeof(int))` is one, and more).
@@ -5278,7 +5279,8 @@ allocation since the cure round; 7 of the 8 before): 8 of the 8. rust-front's ro
 at its pin does (main's host). *Limits*: a slice of memory `malloc` gave and nothing wrote yet is lent as Rust's `&mut [T]`, which Rust's
 rules for an uninitialized pointee leave undecided (the callee writes before it reads where C is defined; spectral's `Au` does). Fixture
 c2r-refs-alloc.c, the review's programs among its rows; mutants `alloc-escape`, `alloc-twice`, `alloc-test`, `alloc-size`, `alloc-ret`,
-`alloc-store`, `alloc-inside`, `alloc-int`, each refused by the pin of its own reason, and `alloc-len` (the bytes taken for the length)
+`alloc-store`, `alloc-inside`, `alloc-int`, `alloc-narrow`, each refused by the pin of its own reason, and `alloc-len` (the bytes taken
+for the length)
 by its text line.
 
 *Choices (refs-rust-2-1223's).* **AL1, a length that may change before the call.** (a) Declined; (b) a length kept beside the local
@@ -5303,7 +5305,7 @@ built by rustc at its pin, debug and -O, and run against ci, and judged by rust-
 body of core the pack rust-c2r-core lacks is said NOT JUDGED, and counted). The mutants: `ref-shared` (a written parameter lent `&`), `ref-null` (a
 null-able one printed as none), `ref-order` (an argument left beside the borrow of its object), `ref-offset` (a slice's offset
 dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (a union's members lent: refused by the fixture's pins; since the facts know that a union's members overlap no run shows it), `ref-cell` (two `&mut` of one object), `ref-twice` (a null-able parameter never named once), `ref-threads` (references in a program that starts threads: refused by the pins), `ref-effect` (an effect in a place not seen), `ref-place` (a parameter found by its place among the
-named ones), `--mutants` (five minutes, by hand) changes the text of refs.ae, a guard a time (test/core/c2r-refs-mutants.edn). `ref-long` (a slice of one element too many: the program runs on where it must stop). `alloc-escape`, `alloc-twice`, `alloc-test`, `alloc-size`, `alloc-ret`, `alloc-store`, `alloc-inside`, `alloc-int`, `alloc-len`
+named ones), `--mutants` (five minutes, by hand) changes the text of refs.ae, a guard a time (test/core/c2r-refs-mutants.edn). `ref-long` (a slice of one element too many: the program runs on where it must stop). `alloc-escape`, `alloc-twice`, `alloc-test`, `alloc-size`, `alloc-ret`, `alloc-store`, `alloc-inside`, `alloc-int`, `alloc-narrow`, `alloc-len`
 (rule A's, above: a pin each, its reason in the first that fails; `alloc-len` a text line).
 
 ### 15.8 The proof and the sample

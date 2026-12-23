@@ -33,6 +33,9 @@
 // c2r-ref: at1.v ref null
 // c2r-ref: inside_f.v slice null
 // c2r-ref: poke.v - declined an allocation's pointer that goes elsewhere
+// c2r-ref: peekw.p - declined an allocation of no known size
+// c2r-ref: peekb.p - declined an allocation of no known size
+// c2r-ref: pokew.p ref-mut
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -120,6 +123,13 @@ static int inside_g(int k) {
 }
 static uintptr_t kept_i;
 static double poke(int k, double *v) { for (int i = 0; i < k; i++) v[i] = 1; *(double *) kept_i = 2; return v[0]; }
+/* a constant byte count that wraps or narrows in C (the reader's r3-wrap.c): unsigned int's 4294967295u + 9u is 8 bytes,
+   (unsigned char)300 is 44, under structures of 16 and 64 bytes; sizeof is one whole */
+struct pairw { long a, b; };
+struct bigw { char b[64]; };
+static long peekw(int k, const struct pairw *p) { return k ? p->b : 0; }
+static int peekb(int k, const struct bigw *p) { return k ? p->b[63] : 0; }
+static long pokew(int k, struct pairw *p) { if (k) p->b = 1; return 0; }
 int main(void) {
   const int n = 6;
   double *u = malloc(n * sizeof(double));            /* untested: fill.v and total.v are null-able */
@@ -219,6 +229,16 @@ int main(void) {
     /* inside_g(-1): malloc of 2^64 - 4 bytes gives null where it is called (-7), but u never leaves inside_g, so gcc -O2 and rustc
        -O may drop the call and take it as a success (-1), which C allows: only the sign is the program's answer */
     printf("%g %g %g %g %g %d %d %d %g\n", run(3), cb, fa, fb, loop2(), nulls(), inside_g(5), inside_g(-1) < 0, pk);
+  }
+  {
+    struct pairw *s = malloc(4294967295u + 9u);
+    if (!s) return 1;
+    struct bigw *g = malloc((unsigned char) 300);
+    if (!g) return 1;
+    struct pairw *e = malloc(sizeof(struct pairw));
+    if (!e) return 1;
+    printf("%ld %d %ld\n", peekw(0, s), peekb(0, g), pokew(1, e) + e->b);
+    free(s); free(g); free(e);
   }
   free(u); free(w); free(c); free(l); free(e); free(f); free(g);
   return 0;

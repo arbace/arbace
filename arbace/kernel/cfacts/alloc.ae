@@ -38,7 +38,7 @@
 ;; elsewhere kept an owner, alloc-twice an owner named by two arguments of one call given to both, alloc-test a call that no test
 ;; covers taken as tested, alloc-store a test before a later store taken as one, alloc-inside a call in a test's own leaving branch
 ;; taken as tested, alloc-int an owner's value converted to an integer kept an owner, alloc-ret memset's, memcpy's and memmove's
-;; result, the block again, not followed
+;; result, the block again, not followed, alloc-narrow a constant byte count's conversion dropped (its operand's value kept)
 (def ^:private fault (System/getenv "C2R_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -95,21 +95,13 @@
         ;; whether a place is read alone: no address, no store but its initializer's
         params (into {} (for [[o ps] es :when (and (= "place.param" (oname o)) (= 1 (count ps)))] [(first (results o)) o]))
         locals (into {} (for [[o] es :when (= "place.local" (oname o))] [(first (results o)) o]))
-        ;; a count of bytes known before the program runs: integer literals, sizeof's values, + - * of them, conversions of them
-        ;; that keep them (0 to 2^31); nil another, or one past a long's range
-        cval (fn cval [v]
-               (let [o (get prod v)]
-                 (when o
-                   (case (oname o)
-                     "core.lit" (let [c (:c.form (attrs o))] (when (integer? c) (long c)))
-                     "core.query" (query-size prod v)
-                     "num.conv" (let [c (cval (first (operands o)))] (when (and c (<= 0 c Integer/MAX_VALUE)) c))
-                     "num.arith" (let [[x y] (map cval (operands o))]
-                                   (when (and x y)
-                                     (try (case (un (:c.head (attrs o))) + (Math/addExact (long x) (long y)) - (Math/subtractExact (long x) (long y))
-                                                * (Math/multiplyExact (long x) (long y)) nil)
-                                          (catch ArithmeticException _ nil))))
-                     nil))))
+        ;; a count of bytes known before the program runs: the checker's constant as cfacts folds it (raw-constant: the operation's
+        ;; :value, each conversion C makes applied: `(unsigned char)300` is 44), the one c2r prints; no arithmetic of its own here.
+        ;; nil where that fold gives none, or one past a long's range. C2R_FAULT alloc-narrow: a conversion's operand's value kept.
+        cvf {:prod (java.util.HashMap. ^java.util.Map prod)}
+        cval (fn [v]
+               (let [c (#'facts/raw-constant cvf (if (fault? "alloc-narrow") (strip prod v) v))]
+                 (when (and (integer? c) (<= 0 c Long/MAX_VALUE)) (long c))))
         ;; a fresh allocation of value v of elements of type t: {:z SIZE :c N :call OP}, N its whole elements (by floor) where its
         ;; bytes are known before the run, else nil; nil SIZE where t's is not known; false: v is no allocation
         alloc-len (fn [v t]
