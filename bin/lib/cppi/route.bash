@@ -4,7 +4,7 @@
 #                             CPPI_ROUTE: clang (the default: clang++ -O0 -S -emit-llvm, ir1), ours (Arbace's front end and code
 #                             generator, arbace.cpp.codegen gen-batch, no clang: a program it refuses is ir.status 98, its class in
 #                             ir.log), auto (ours for a program whose options are all ones our route models, clang++ for the rest
-#                             and for those ours refuses). $work/files/ID/route says which made the IR.
+#                             and for those ours refuses, but one refused for a pinned header that is nowhere here fails as by ours). $work/files/ID/route says which made the IR.
 # The options our route models (CP350 (a), decided 2026-11-10): the preprocessor's -D, -U and -I, and -fexceptions and -fno-exceptions
 # (the target's predefined macros follow them, cpp/target/dialect.edn's option deltas; the code generator's landing pads are
 # behaviour-neutral where g++ accepts the program); -std= is the list's STD, and -O*, -w and -pedantic never reach ARGS (cppi_opts:
@@ -69,7 +69,7 @@ cppi_ir_route() {
       local d=$work/files/$i
       if [ -f "$d/gen.ll" ] && [ ! -f "$d/gen.refused" ]; then
         cp "$d/gen.ll" "$d/x.ll"; echo 0 > "$d/ir.status"; echo ours > "$d/route"; echo 0 > "$d/ir.secs"
-      elif [ "$route" = ours ]; then
+      elif [ "$route" = ours ] || cpp_lib c_lib_refused "$d/gen.refused"; then # (sysroot-libraries-1223: a pinned header that is nowhere is no gap of ours clang may fill)
         mkdir -p "$d"; echo 98 > "$d/ir.status"; echo ours > "$d/route"
         { printf 'our route refused: '; cat "$d/gen.refused" 2>"$TMPDIR/cppi-route.err" || echo "not generated"; } > "$d/ir.log"
       else
