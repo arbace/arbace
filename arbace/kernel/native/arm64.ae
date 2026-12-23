@@ -573,6 +573,69 @@
     (deflabel! ok)
     h)))
 
+;; Wasm's and C's atomic accesses in the loader's images (CR11-W44 (b), doc/core/SPEC.md §22.17): ci's AtomicLoad,
+;; AtomicStore, AtomicRMW and AtomicCAS as one access each of the host's memory, through the window host-range! finds (the writable ones, the read-only data's
+;; too for a load). An address not a multiple of the access's size is the step: ldar and the exclusives fault there, the evaluator
+;; does not, so both ISAs give the evaluator's answer. A read-modify-write is ldaxr, the new value, stlxr; a cas the same with the
+;; compare between. The store-exclusive's failure (spurious alone: one thread runs) branches forward to the slow exit, the operation
+;; then the evaluator's step: nothing was written and the operands are where they were. No back edge, so no poll.
+(def ^:private atomic-widths "An atomic type's [BYTES TYPE]."
+  {"i8" [1 :i8] "u8" [1 :u8] "i16" [2 :i16] "u16" [2 :u16] "i32" [4 :i32] "u32" [4 :u32] "i64" [8 :i64] "u64" [8 :u64] "p" [8 :u64]})
+;; by bytes, one table an instruction, so that the templates' enumeration has each site's own
+(def ^:private ldar-mn '{1 ldarb 2 ldarh 4 ldar 8 ldar})
+(def ^:private stlr-mn '{1 stlrb 2 stlrh 4 stlr 8 stlr})
+(def ^:private ldaxr-mn '{1 ldaxrb 2 ldaxrh 4 ldaxr 8 ldaxr})
+(def ^:private stlxr-mn '{1 stlxrb 2 stlxrh 4 stlxr 8 stlxr})
+(def ^:private atomic-alu "A read-modify-write's instruction of the new value from the old one and the operand." '{"add" add "sub" sub "and" and "or" orr "xor" eor})
+
+(defn- atomic!
+  "ci's atomic access h (its operation op for AtomicRMW) of the type ty at the guest address value a, its operands' values vs: its
+  result as the evaluator's (the old value, or the value stored, as the type has it)."
+  [h op ty a vs]
+  (let [[w t] (or (atomic-widths ty) (refuse "native" nil h " of the type " ty))
+        R (fn [r] (if (= 8 w) (X r) (Wr r)))
+        signed (#{:i8 :i16 :i32 :i64} t)
+        [ar aown] (reg! a)
+        slow (slow-label!)
+        _ (when (> w 1) (ins! (list 'tst (X ar) (imm (dec w)))) (bcond! "ne" slow))
+        hp (host-range! ar w (not= h 'ci/AtomicLoad))
+        _ (when aown (release! ar))
+        regs (mapv reg! vs)
+        d (alloc!)]
+    (case h
+      ci/AtomicLoad (ins! (list (ldar-mn w) (R d) (mem (X hp))))
+      ci/AtomicStore (let [[[v]] regs] (ins! (list (stlr-mn w) (R v) (mem (X hp)))) (ins! (list 'mov (X d) (X v))))
+      ;; x16 the new value, w17 the store-exclusive's status (and before it a max's or min's operand): the windows' scratch, free once
+      ;; host-range! has the address
+      ci/AtomicRMW (let [[[v]] regs x (if (#{"max" "min"} op) 17 v) nv 16 s 17]
+                     ;; the operand as the type has it: max and min compare whole registers
+                     (when (#{"max" "min"} op) (ins! (list 'mov (X x) (X v))) (canon! t x))
+                     (ins! (list (ldaxr-mn w) (R d) (mem (X hp))))
+                     (case op
+                       "xchg" (ins! (list 'mov (X nv) (X x)))
+                       ("add" "sub" "and" "or" "xor") (ins! (list (atomic-alu op) (X nv) (X d) (X x)))
+                       "nand" (do (ins! (list 'and (X nv) (X d) (X x))) (ins! (list 'mvn (X nv) (X nv))))
+                       ("max" "min") (let [c (if signed 'lt 'lo)]
+                                       (canon! t d)
+                                       (ins! (list 'cmp (X d) (X x)))
+                                       (ins! (if (= op "max") (list 'csel (X nv) (X x) (X d) c) (list 'csel (X nv) (X d) (X x) c))))
+                       (refuse "native" nil "no atomic operation " op))
+                     (ins! (list (stlxr-mn w) (Wr s) (R nv) (mem (X hp))))
+                     (cbnz! s slow))
+      ci/AtomicCAS (let [[[ev] [nv]] regs x 16 s 17 out (label!)]
+                     ;; the expected value cut to the access's size: the old one is, as ldaxr zero-extends it
+                     (case (long w) 1 (ins! (list 'uxtb (Wr x) (Wr ev))) 2 (ins! (list 'uxth (Wr x) (Wr ev))) 4 (ins! (list 'mov (Wr x) (Wr ev))) (ins! (list 'mov (X x) (X ev))))
+                     (ins! (list (ldaxr-mn w) (R d) (mem (X hp))))
+                     (ins! (list 'cmp (X d) (X x)))
+                     (bcond! "ne" out)
+                     (ins! (list (stlxr-mn w) (Wr s) (R nv) (mem (X hp))))
+                     (cbnz! s slow)
+                     (deflabel! out)))
+    (doseq [[r own] regs] (when own (release! r)))
+    (release! hp)
+    (canon! t d)
+    {:r d :t t :own true}))
+
 (def ^:private rt-inline "The largest copy or fill an executable makes inline: past it the runtime's." 128)
 (defn- rt-args!
   "The operands of a routine of the executable's runtime, (d v n), into x16, x17 and x0 (constants or registers), and its call: it
@@ -2237,6 +2300,16 @@
           (when *va-store* (ins! (list 'str (X 16) (mem (X hp) (imm 0)))))
           (release! hp)
           {:r d :t :i64 :own true})
+        (#{'ci/AtomicLoad 'ci/AtomicStore 'ci/AtomicRMW 'ci/AtomicCAS} h)
+        (let [[m & more] as
+              _ (when-not (= '($M) m) (refuse "native" nil h " of another memory"))
+              s (fn [x] (if (and (seq? x) (= '$s (first x))) (hole-attr (:as e) x) x)) ; the type and the operation, attributes
+              ;; libatomic's order: an access the machine makes by no one instruction (gcc's lock), the evaluator's step as an executable's
+              _ (when (= "libatomic" (some-> (get (:as e) :order) nm)) (refuse "native" nil h " of an object no one instruction reads or writes (libatomic)"))
+              [op more] (if (= h 'ci/AtomicRMW) [(s (first more)) (rest more)] [nil more])
+              [ty ax & vx] more
+              a (gen ax e env)]
+          (atomic! h op (s ty) a (mapv #(gen % e env) vx)))
         (load-widths h)
         (let [[w t] (load-widths h)
               _ (when-not (= '($M) (first as)) (refuse "native" nil h " of another memory"))
@@ -2320,6 +2393,8 @@
               :else (refuse "native" nil "a wide store of " (:size t) " bytes"))
         (release! hp) (wdone! v)))
     (and (seq? x) (= 'effect (first x))) (doseq [s (rest x)] (gen-stmt! s e env))
+    ;; ci's AtomicFence (CR11-W44 (b)): a full barrier, as an executable's own fence (exe_arm64.ae)
+    (= x '(ci/AtomicFence)) (ins! '(dmb ish))
     :else (let [v (gen x e env)] (done! v) (fdone! v) (wdone! v))))
 
 (defn- vla-op!

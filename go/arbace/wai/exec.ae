@@ -1265,10 +1265,9 @@
                   (trap "null reference")))
 
               (case [OpRefTest OpRefTestNull]
-                (aset st (- sp 1) (b2v (.refTest m (aget st (- sp 1)) (!= (.-D in) 0) (.-E in)))))
+                (aset st (- sp 1) (b2v (.RefTest m (aget st (- sp 1)) (!= (.-D in) 0) (.-E in)))))
               (case [OpRefCast OpRefCastNull]
-                (when (not (.refTest m (aget st (- sp 1)) (!= (.-D in) 0) (.-E in)))
-                  (trap "cast failure")))
+                (.RefCast m (aget st (- sp 1)) (!= (.-D in) 0) (.-E in)))
 
               (case [OpAnyConvertExtern]
                 (when (!= (.-H (aget st (- sp 1))) 0)
@@ -1279,32 +1278,21 @@
                   (set! (.-H (aget st (- sp 1))) bit-or rExt)))
 
               (case [OpRefI31]
-                (aset st (- sp 1) (lit V :L (bit-and (.-L (aget st (- sp 1))) 2147483647) :H rI31)))
+                (aset st (- sp 1) (RefI31 (aget st (- sp 1)))))
               (case [OpI31GetS OpI31GetU]
-                (when (== (.-H (aget st (- sp 1))) 0)
-                  (trap "null i31 reference"))
-
-                (if (== (.-Op in) OpI31GetS)
-                  (aset st (- sp 1) (vi32 (conv uint32 (>> (conv int32 (<< (conv uint32 (.-L (aget st (- sp 1)))) 1)) 1))))
-
-                  (aset st (- sp 1) (vi32 (conv uint32 (.-L (aget st (- sp 1))))))))
+                (aset st (- sp 1) (I31Get (aget st (- sp 1)) (== (.-Op in) OpI31GetS))))
 
 
-              ;; GC
+              ;; GC: twin.go's bodies, the core's evaluator's and compiled code's text too (doc/core/SPEC.md §22.19)
               (case [OpStructNew]
                 (do
-                  (let [t (aget ctypes (.-A in))
-                      ^{:line 1297} n (len (.-Fields t))
-                      ^{:line 1298} fs (make (slice V) n)]
-                    (for [k 0] (< k n) (inc! k)
-                      (aset fs k (pack (.-K (.-T (aget (.-Fields t) k))) (aget st (+ (- sp n) k)))))
-
+                  (let [n (len (.-Fields (aget ctypes (.-A in))))]
                     (set! sp - n)
-                    (aset st sp (lit V :L (.addObj (.-St m) (addr (lit Struct :Type (conv int (.-A in)) :Fields fs))) :H rStruct))
+                    (aset st sp (.StructNew m (conv int (.-A in)) (subslice st sp (+ sp n))))
                     (inc! sp))))
 
               (case [OpStructNewDefault]
-                (aset st sp (lit V :L (.addObj (.-St m) (addr (lit Struct :Type (conv int (.-A in)) :Fields (make (slice V) (len (.-Fields (aget ctypes (.-A in)))))))) :H rStruct))
+                (aset st sp (.StructNewDefault m (conv int (.-A in))))
                 (inc! sp))
 
               ;; custom descriptors (queue 327): an allocation with its descriptor, a descriptor's read, the casts by it
@@ -1342,35 +1330,24 @@
               (case [OpBrOnCastDescEq OpBrOnCastDescEqFail]
                 ;; the value and a flag for the br_if that follows
                 (aset st (- sp 1) (b2v (!= (.descTest m (aget st (- sp 2)) (aget st (- sp 1)) (!= (.-D in) 0)) (== (.-Op in) OpBrOnCastDescEqFail)))))
+              ;; gc's structs and arrays: twin.go's bodies, the core's evaluator's and compiled code's text too (doc/core/SPEC.md §22.19)
               (case [OpStructGet OpStructGetU]
-                (aset st (- sp 1) (aget (.-Fields (.structOf m (aget st (- sp 1)))) (.-B in))))
+                (aset st (- sp 1) (.StructGet m (aget st (- sp 1)) (conv int (.-A in)) (conv int (.-B in)) false)))
               (case [OpStructGetS]
-                (aset st (- sp 1) (unpackS (.-K (.-T (aget (.-Fields (aget ctypes (.-A in))) (.-B in)))) (aget (.-Fields (.structOf m (aget st (- sp 1)))) (.-B in)))))
+                (aset st (- sp 1) (.StructGet m (aget st (- sp 1)) (conv int (.-A in)) (conv int (.-B in)) true)))
               (case [OpStructSet]
                 (set! sp - 2)
-                (aset (.-Fields (.structOf m (aget st sp))) (.-B in) (pack (.-K (.-T (aget (.-Fields (aget ctypes (.-A in))) (.-B in)))) (aget st (+ sp 1)))))
+                (.StructSet m (aget st sp) (conv int (.-A in)) (conv int (.-B in)) (aget st (+ sp 1))))
               (case [OpArrayNew]
-                (do
-                  (dec! sp)
-                  (let [a (.newArray m (conv int (.-A in)) (conv uint64 (conv uint32 (.-L (aget st sp)))))
-                      ^{:line 1356} v (pack (.-K (.-T (aget (.-Fields (aget ctypes (.-A in))) 0))) (aget st (- sp 1)))]
-                    (range [k (.-Elems a)]
-                      (aset (.-Elems a) k v))
-
-                    (aset st (- sp 1) (lit V :L (.addObj (.-St m) a) :H rArray)))))
-
+                (dec! sp)
+                (aset st (- sp 1) (.ArrayNew m (conv int (.-A in)) (conv uint64 (conv uint32 (.-L (aget st sp)))) (aget st (- sp 1)))))
               (case [OpArrayNewDefault]
-                (aset st (- sp 1) (lit V :L (.addObj (.-St m) (.newArray m (conv int (.-A in)) (conv uint64 (conv uint32 (.-L (aget st (- sp 1))))))) :H rArray)))
+                (aset st (- sp 1) (.ArrayNewDefault m (conv int (.-A in)) (conv uint64 (conv uint32 (.-L (aget st (- sp 1))))))))
               (case [OpArrayNewFixed]
                 (do
-                  (let [n (conv int (.-B in))
-                      ^{:line 1367} a (.newArray m (conv int (.-A in)) (conv uint64 n))
-                      ^{:line 1368} k (.-K (.-T (aget (.-Fields (aget ctypes (.-A in))) 0)))]
-                    (for [j 0] (< j n) (inc! j)
-                      (aset (.-Elems a) j (pack k (aget st (+ (- sp n) j)))))
-
+                  (let [n (conv int (.-B in))]
                     (set! sp - n)
-                    (aset st sp (lit V :L (.addObj (.-St m) a) :H rArray))
+                    (aset st sp (.ArrayNewFixed m (conv int (.-A in)) (subslice st sp (+ sp n))))
                     (inc! sp))))
 
               (case [OpArrayNewData]
@@ -1401,32 +1378,15 @@
                       (copy (.-Elems a) (subslice seg s (+ s n)))
                       (aset st (- sp 1) (lit V :L (.addObj (.-St m) a) :H rArray))))))
 
+              ;; gc's arrays: twin.go's bodies, the core's evaluator's and compiled code's text too (doc/core/SPEC.md §22.19)
               (case [OpArrayGet OpArrayGetS OpArrayGetU]
-                (do
-                  (dec! sp)
-                  (let [a (.arrayOf m (aget st (- sp 1)))
-                      ^{:line 1408} i (conv uint64 (conv uint32 (.-L (aget st sp))))]
-                    (when (>= i (conv uint64 (len (.-Elems a))))
-                      (trap "out of bounds array access"))
-
-                    (let [v (aget (.-Elems a) i)]
-                      (when (== (.-Op in) OpArrayGetS)
-                        (set! v (unpackS (.-K (.-T (aget (.-Fields (aget ctypes (.-A in))) 0))) v)))
-
-                      (aset st (- sp 1) v)))))
-
+                (dec! sp)
+                (aset st (- sp 1) (.ArrayGet m (aget st (- sp 1)) (conv int (.-A in)) (conv uint64 (conv uint32 (.-L (aget st sp)))) (== (.-Op in) OpArrayGetS))))
               (case [OpArraySet]
-                (do
-                  (set! sp - 3)
-                  (let [a (.arrayOf m (aget st sp))
-                      ^{:line 1422} i (conv uint64 (conv uint32 (.-L (aget st (+ sp 1)))))]
-                    (when (>= i (conv uint64 (len (.-Elems a))))
-                      (trap "out of bounds array access"))
-
-                    (aset (.-Elems a) i (pack (.-K (.-T (aget (.-Fields (aget ctypes (.-A in))) 0))) (aget st (+ sp 2)))))))
-
+                (set! sp - 3)
+                (.ArraySet m (aget st sp) (conv int (.-A in)) (conv uint64 (conv uint32 (.-L (aget st (+ sp 1))))) (aget st (+ sp 2))))
               (case [OpArrayLen]
-                (aset st (- sp 1) (vi32 (conv uint32 (len (.-Elems (.arrayOf m (aget st (- sp 1)))))))))
+                (aset st (- sp 1) (.ArrayLen m (aget st (- sp 1)))))
               (case [OpArrayFill]
                 (do
                   (set! sp - 4)
