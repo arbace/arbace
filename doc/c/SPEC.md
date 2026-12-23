@@ -2644,14 +2644,20 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt raises nothing by the processor time; Linux keeps them); a signal reaches a
   computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
   (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the deadlock fault, 134 (one thread with no timer
-  armed and no child; several, the scheduler's), and with a child alive it waits on, though crt never sends `SIGCHLD`. `wait4`
+  armed and no child; several, the scheduler's), and with a child it waits on. `wait4`
   without `WNOHANG` waits for the host's wait on a goroutine of its own, as a pipe's read does: the other threads run, a
   signal ends the wait (`EINTR` after a handler without `SA_RESTART`, else made again), the host's wait kept for the restarted
   call, and `wait4(-1)` waits for whichever child ends first, as do_wait does, the eldest of those already ended, as do_wait
   walks the children in the order they were made (wait-any-run, where crt waited for one child of its map alone;
   wait-both-ended-run, where it took them in Go's map order; wait4-intr-run; F3: the host's wait held the thread to the
-  child's end); crt never sends `SIGCHLD` and no signal from outside the process reaches the program (a child's `kill` of its
-  parent: `getppid` answers 1).
+  child's end). A child's end is a `SIGCHLD` for the process (crt-silent-1223; sigchld-run), as do_notify_parent sends it: found
+  by a `waitid` that leaves the child to be waited for, raised at the next look as `ITIMER_REAL`'s signal is, before any wait
+  gives the child; `si_code`, `si_pid`, `si_status` and the times the host's; two ends while one is pending one signal, the
+  first's siginfo; the wait that the child itself ends is answered with it and never `EINTR` (do_wait looks at the children
+  again before it looks for a signal); under `SIG_IGN` and `SA_NOCLDWAIT` the child is gone at its end and a wait for it lasts
+  to then and is `ECHILD`. A `vfork` child begins with no pending signal, its parent's kept. The limits: a child's stop and its
+  going on raise none (`wait4` sees them under `WUNTRACED` and `WCONTINUED`), and no signal from outside the process reaches
+  the program (a child's `kill` of its parent: `getppid` answers 1).
 - **Answers of the process and the host** (crt-silent-1223; each was given in silence, the call answering as if done):
   `CLOCK_PROCESS_CPUTIME_ID`, and so musl's `clock()`, is the host process's processor time, as `getrusage` reports it (the
   runner's own reading and compiling of the program counted), and `CLOCK_THREAD_CPUTIME_ID` the same, a thread's own time not

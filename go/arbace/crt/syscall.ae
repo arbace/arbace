@@ -8,6 +8,7 @@
     ^{:line 8} [fs "io/fs"]
     ^{:line 9} [os "os"]
     ^{:line 10} [filepath "path/filepath"]
+    [sync "sync"]
     [atomic "sync/atomic"]
     ^{:line 11} [syscall "syscall"]
     ^{:line 12} [time "time"]])
@@ -168,11 +169,17 @@ the handler's: SI_USER (0, kill), SI_KERNEL (0x80, ITIMER_REAL's), the first mad
     ^{:tag uint64 :doc "ownpend is the main thread's own queue before the first clone (Task.sigpend; Threads moves it).\n"} ownpend
     ^{:tag (array 65 int32) :doc "owncode is ownpend's si_codes (Task.sigcode).\n"} owncode
     ^{:tag int32 :doc "SigCode is the si_code of the signal whose handler Handler is about to run (deliver), for its siginfo.\n"} SigCode
-    ^{:tag int :doc "SigPid is that signal's si_pid, 0 where its si_code names no sender (its si_uid is root's, 0, as getuid's).\n"} SigPid
-    ^{:tag bool :doc "ownWake says Wake is crt's own, made for ITIMER_REAL (ci's), not a machine's (rv64i's, a64i's).\n"} ownWake
+    ^{:tag (array 4 uint64) :doc "SigInfo is that signal's siginfo from byte 16 on (sender): si_pid and si_uid, and SIGCHLD's si_status, si_utime, si_stime.\n"} SigInfo
+    ^{:tag sync/Mutex :doc "endMu guards ended, the children whose end no look has seen (childEnded, childSignals), nended their count;
+chldInfo is the pending SIGCHLD's SigInfo.
+"} endMu
+    ^{:tag (slice (* childProc))} ended
+    ^{:tag atomic/Int32} nended
+    ^{:tag (array 4 uint64)} chldInfo
+    ^{:tag bool :doc "ownWake says Wake is crt's own, made for ITIMER_REAL and the children's ends (hostWake: ci's), not a machine's (rv64i's, a64i's).\n"} ownWake
     ^{:tag (map int (* childProc))} procs
     ^{:tag (slice int) :doc "kids is procs's pids in the order they were made (child), as Linux's children list (wait-both-ended-run).\n"} kids
-    ^{:tag (chan bool) :doc "reaped has a token when a child's host wait (childProc's wait) has ended: wait4(-1)'s wake (waitAny).\n"} reaped
+    ^{:tag (chan bool) :doc "reaped has a token when a child's host wait (childProc's wait) has ended: wait4(-1)'s wake.\n"} reaped
     ^{:tag int} nextFake
     ^{:tag (array 16 (array 2 uint64)) :doc "rlims is the resource limits, each its soft and its hard one (prlimit).\n"} rlims
     ^{:line 99 :tag time/Time} start))
@@ -1124,10 +1131,11 @@ before.
 
 
 (go/method opIO "opIO is whether a host read or write that may block goes on a goroutine of its own (an ioOp) while the thread waits
-interruptibly: with several threads, or with ITIMER_REAL armed (its signal then interrupts the wait: rv-crt-four-2's ctl-intr1 and
+interruptibly: with several threads, with a child alive and a handler of SIGCHLD, or with ITIMER_REAL armed (its signal then
+interrupts the wait: rv-crt-four-2's ctl-intr1 and
 fw-intr1, a write into a full pipe that alarm's handler interrupts).
 " ^bool [^{:tag (* Sys)} s]
-  (or (.threaded s) (not (.IsZero (.-itEnd s)))))
+  (or (.threaded s) (not (.IsZero (.-itEnd s))) (and (> (len (.-procs s)) 0) (> (aget (aget (.-actions s) SIGCHLD) 0) 1))))
 
 
 (go/method mayBlock "mayBlock is whether a host read or write of the description may block (RV7, review 612 F1): its host file (a standard
@@ -1232,8 +1240,8 @@ before: a named limit.
         (case (<! (.-C tm))
           (return false))
         (case (<! (.-Wake s))
-          ;; crt's own Wake (ITIMER_REAL's): the wait ends when the timer's signal is the running thread's (fireTimer)
-          (when (or (not (.-ownWake s)) (.fireTimer s))
+          ;; crt's own Wake (ITIMER_REAL's, a child's end): the wait ends when the signal is the running thread's (look)
+          (when (or (not (.-ownWake s)) (.look s))
             (return true))))))
   false)
 
@@ -1244,7 +1252,7 @@ before: a named limit.
 
   (select
     (case (<! (.-Wake s))
-      (return (or (not (.-ownWake s)) (.fireTimer s))))
+      (return (or (not (.-ownWake s)) (.look s))))
     (default
       (return false))))
 
@@ -2589,8 +2597,7 @@ too: exit, a longjmp out of a handler), the pending signals delivered at its end
       (set! @at (lit sigCall :in true))
       (defer ((fn [] (set! @at old))))
       (let [r (.Syscall s n a1 a2 a3 a4 a5 a6)]
-        (when (!= (.-itGen s) 0)
-          (.fireTimer s))
+        (.look s)
         (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
           (.deliverPending s))
         (when (!= t nil)
@@ -2676,6 +2683,27 @@ SA_ONSTACK and the running thread has a stack it is not on already, counted as i
 (go/const "ERESTARTNOHAND (include/linux/errno.h): pause's interrupted wait, EINTR once a handler ran, else made again.\n"
   [^{:val 514} eRestartNoHand 514])
 
+(go/method hostWake "hostWake is Wake, crt's own when no machine gave one, for something of the host's that raises a signal between two system
+calls (ITIMER_REAL, a child's end): ci then watches (Watch).
+" ^{:tag (chan bool)} [^{:tag (* Sys)} s]
+  (set! (.-Watch s) true)
+  (when (== (.-Wake s) nil)
+    (set! (.-Wake s) (make (chan bool) 1))
+    (set! (.-ownWake s) true))
+  (.-Wake s))
+
+(go/method look "look looks for what the host raised since the last look, with the baton: ITIMER_REAL's expiry (fireTimer) and the children's
+ends (childSignals); true when the running thread takes a signal of it. A vfork child looks for nothing: they are its parent's.
+" ^bool [^{:tag (* Sys)} s]
+  (when (.-inChild s)
+    (return false))
+  (let [took false]
+    (when (!= (.-itGen s) 0)
+      (set! took (.fireTimer s)))
+    (when (and (!= (.Load (.-nended s)) 0) (.childSignals s))
+      (set! took true))
+    took))
+
 (go/method armReal "armReal arms ITIMER_REAL to expire after d (0 or less: disarmed), reloaded by interval: a host timer whose AfterFunc
 stores the arm's count in itFired and pokes Wake (crt's own when no machine gave one); the next look (fireTimer) raises SIGALRM.
 " [^{:tag (* Sys)} s ^time/Duration d ^time/Duration interval]
@@ -2688,12 +2716,8 @@ stores the arm's count in itFired and pokes Wake (crt's own when no machine gave
       (set! (.-itEnd s) never))
     (set! (.-itInterval s) 0)
     (return))
-  (set! (.-Watch s) true)
-  (when (== (.-Wake s) nil)
-    (set! (.-Wake s) (make (chan bool) 1))
-    (set! (.-ownWake s) true))
-  (let [g (.-itGen s)
-        w (.-Wake s)
+  (let [w (.hostWake s)
+        g (.-itGen s)
         f (addr (.-itFired s))]
     (set! (.-itEnd s) (.Add (time/Now) d))
     (set! (.-itInterval s) interval)
@@ -2725,16 +2749,17 @@ posted to the process (post); true when the running thread takes it.
       (let [^time/Time never (zero time/Time)]
         (set! (.-itEnd s) never)
         (set! (.-itTimer s) nil)))
-    (return (.post s SIGALRM))))
+    (return (.post s SIGALRM 0x80))))
 
-(go/method post "post makes sig pending in the process (ITIMER_REAL's SIGALRM) as Linux's complete_signal chooses its thread: the running
+(go/method post "post makes sig pending in the process (ITIMER_REAL's SIGALRM, a child's SIGCHLD; code its si_code) as
+Linux's complete_signal chooses its thread: the running
 one when it does not block sig, else another that does not, whose wait is interrupted (Interrupt); true when the running thread
 takes it. A signal ignored and not blocked is dropped (ignoredFor).
-" ^bool [^{:tag (* Sys)} s ^int sig]
+" ^bool [^{:tag (* Sys)} s ^int sig ^int32 code]
   (let [bit (<< (conv uint64 1) (- sig 1))]
     (when (.ignoredFor s (.curTask s) sig)
       (return false))
-    (.firstCode s (addr (.-pending s)) (addr (.-sigcode s)) sig 0x80)
+    (.firstCode s (addr (.-pending s)) (addr (.-sigcode s)) sig code)
     (set! (.-pending s) bit-or bit)
     (when (== (bit-and (.-mask s) bit) 0)
       (when [t (.curTask s)] (!= t nil)
@@ -2753,8 +2778,7 @@ A handler's panic (exit, longjmp) goes on unwinding as itself (deliver's passthr
               (when [(values v ok) (assert passthru r)] ok
                 (panic (.-v v)))
               (panic r)))))
-  (when (!= (.-itGen s) 0)
-    (.fireTimer s))
+  (.look s)
   (when (and (not (.InCall s)) (!= (bit-and-not (.pendingHere s) (.-mask s)) 0))
     (.deliverPending s)
     (when [t (.curTask s)] (!= t nil)
@@ -2852,13 +2876,11 @@ several, the scheduler's.
       (.nap s d))))
 
 (go/method pause "pause is pause(2): the thread waits for a signal it does not block (-ERESTARTNOHAND: EINTR once its handler ran, SyscallSig).
-A child can end it on Linux (SIGCHLD, or its kill of its parent), which crt never sends: a child alive makes the wait go on, to its
-end only if another signal comes (a named limit; waitRound).
+A child's end ends it (SIGCHLD, look); a child's kill of its parent, which crt never sees, does not (a named limit; waitRound).
 " ^int64 [^{:tag (* Sys)} s]
   (let [^time/Time never (zero time/Time)]
     (while true
-      (when (!= (.-itGen s) 0)
-        (.fireTimer s))
+      (.look s)
       (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
         (return (- eRestartNoHand)))
       (.waitRound s false never)))
@@ -2874,8 +2896,7 @@ run within the call, once they ran): -ERESTARTNOHAND, EINTR (SyscallSig). EINVAL
         ^time/Time never (zero time/Time)]
     (set! (.-mask s) (bit-and-not (.Load64 (.-M s) setp) (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))
     (while true
-      (when (!= (.-itGen s) 0)
-        (.fireTimer s))
+      (.look s)
       (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
         (.deliverPending s)
         (set! (.-mask s) old)
@@ -2911,8 +2932,8 @@ si_uid); 0 when none is.
               (.Put m info (make (slice byte) 128))
               (.Store32 m info (conv uint32 sig))
               (.Store32 m (+ info 8) (conv uint32 code))
-              (when (or (== code 0) (== code -6))
-                (.Store32 m (+ info 16) (conv uint32 sysPid)))))
+              (range [i v (.sender s sig code)]
+                (.Store64 m (+ info 16 (conv uint64 (* 8 i))) v))))
           (return sig))))
     (return 0)))
 
@@ -2939,8 +2960,7 @@ handler run at the call's end. EINVAL for a size other than 8 or a bad timespec.
           (return e))
         (set! deadline (.Add (time/Now) d))))
     (while true
-      (when (!= (.-itGen s) 0)
-        (.fireTimer s))
+      (.look s)
       (when [sig (.dequeue s set info)] (> sig 0)
         (set! (.-mask s) old)
         (return (conv int64 sig)))
@@ -3194,6 +3214,17 @@ and tgkill's, SI_USER (0) for SIGPIPE's (pipe_write's send_sig).
 
 ^{:go/end 1016} (go/func ignoredByDefault ^bool [^int sig] (or (== sig SIGCHLD) (== sig sigURG) (== sig sigWINCH)))
 
+(go/method sender "sender is the siginfo of sig with the si_code code from byte 16 on: the program's own pid for SI_USER and SI_TKILL (only
+it sends one; si_uid 0, getuid's), a child's end's for SIGCHLD, else zeros.
+" ^{:tag (array 4 uint64)} [^{:tag (* Sys)} s ^int sig ^int32 code]
+  (let [^{:tag (array 4 uint64)} info (zero (array 4 uint64))]
+    (cond
+      (or (== code 0) (== code -6))
+      (aset info 0 sysPid)
+      (and (== sig SIGCHLD) (> code 0))
+      (set! info (.-chldInfo s)))
+    info))
+
 ^{:go/end 1042} (go/method deliver "deliver gives sig its action; a handler's as Linux's handle_signal and sigreturn (crt-signals-1223, the reading's
 F1, O1, O3): sa_mask and sig itself (not under SA_NODEFER) blocked while it runs, its action SIG_DFL again under SA_RESETHAND; the
 pending signals that mask leaves deliverable delivered first, before the handler runs (the kernel sets up each frame on top of the
@@ -3201,7 +3232,8 @@ last: the highest runs first); at the handler's return the mask before it again 
 delivered. A handler left by a panic (longjmp, exit) leaves the mask as it was, as longjmp does on Linux. code is the si_code of the queue
 it came from (SigCode, the handler's siginfo).
 " [^{:tag (* Sys)} s ^int sig ^int32 code]
-  (let [h (aget (aget (.-actions s) sig) 0)]
+  (let [h (aget (aget (.-actions s) sig) 0)
+        info (.sender s sig code)] ; before another child's end changes it
     (switch
       (case [(== h 1)]
         (return))
@@ -3225,9 +3257,7 @@ it came from (SigCode, the handler's siginfo).
 
 
                 (set! (.-SigCode s) code)
-                (set! (.-SigPid s) 0)
-                (when (or (== code 0) (== code -6)) ; SI_USER, SI_TKILL: only the program itself sends one
-                  (set! (.-SigPid s) sysPid))
+                (set! (.-SigInfo s) info)
                 (set! ran ((.-Handler s) sig h))))
 
             (set! (.-mask s) old)
