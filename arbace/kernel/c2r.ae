@@ -1830,6 +1830,14 @@
   [base]
   (let [n (:n (swap! *f* update :n inc))] (symbol (str "c2r_" base n))))
 
+(defn- tls!
+  "An object of thread storage (`_Thread_local`, `thread_local`; at file scope, a block's static, an extern), meta M, named NM:
+  refused by name (SPEC §15.27, C2R-T-B1). A Rust `static mut` is one object for every thread, so each thread would read the
+  others' writes. C2R_FAULT tls-plain: printed so, plain (a compound literal's too, static-lit)."
+  [m nm]
+  (when (and (:thread_local m) (not (fault? "tls-plain")))
+    (machine! :static (str "the object of thread storage " nm ": not yet"))))
+
 (defn- label! [base] (let [n (:labels (swap! *f* update :labels inc))] (str base n)))
 (defn- use-label! [l] (swap! *f* update :used conj l) (list 'quote (symbol l)))
 (defn- label-used? [l] (contains? (:used @*f*) l))
@@ -2145,6 +2153,7 @@
                                  v (when-not own (get (:vars *p*) nm))]
                              (when-not (or (:file-scope e) (extern-obj? e)) (machine! :static (str "the block-scope static " nm)))
                              (when (:register (:m e)) (machine! :asm (str "the global register variable " nm)))
+                             (tls! (:m e) nm)
                              (let [t (ct (or (:t e) (:c.type (attrs op))))
                                    ;; K3-S7: an array the unit defines later, named where only its declaration of no size is in
                                    ;; scope (`extern const char hex[]; .. hex[i] .. const char hex[] = "..";`): the definition's type
@@ -3875,7 +3884,8 @@
       (contains? (:frames @*f*) pv) (get (:names @*f*) pv)
       (get-in a [:c.res :m :static])
       ;; a block-scope static: a static mut of the module, named by its function (§15.3), set once by its constant initializer
-      (let [;; named before any function is translated (bstatic-names: 777's M4)
+      (let [_ (tls! (get-in a [:c.res :m]) nm)
+            ;; named before any function is translated (bstatic-names: 777's M4)
             s (or (get (:bsnames *p*) pv) (machine! :shape (str "the block-scope static " nm " unnamed")))]
         ;; (queue 831's fix round, M2: its GNU attributes, a section's or `used`'s, printed on its static as a file-scope
         ;; object's are, with the attributes judge's facts: :attr-facts)
@@ -4226,8 +4236,8 @@
   [op t r x]
   (let [m (cs/undatum (:c.meta (attrs op))) f (:cname @*f*) o (when-not f (:sname @*f*)) pv (first (results op))
         bs @(:bstatics *p*)]
-    (when (:thread_local m) (machine! :compound-lit "a compound literal of thread storage: not yet"))
-    (when (or (and f (:static m) (not (fault? "static-literal-auto"))) o)
+    (when (and (:thread_local m) (not (fault? "tls-plain"))) (machine! :compound-lit "a compound literal of thread storage: not yet"))
+    (when (or (and f (or (:static m) (:thread_local m)) (not (fault? "static-literal-auto"))) o)
       (or (some #(when (= pv (:pv %)) (:place %)) bs)
           (let [_ (when-not (const-init? x) (machine! :static "a static compound literal's initializer not constant"))
                 init (init-value t r (bare-addrs x))]
@@ -5743,6 +5753,7 @@
   "A file-scope static's item, never written (a Rust static, §15.3): its initializer constant."
   [nm vs]
   (let [v (def-op vs)
+        _ (tls! (cs/undatum (get-in (attrs v) [:c.sub [1] :m])) nm)
         e (get-in (attrs v) [:c.sub [1]])
         t (:t e)
         r (rtype t)

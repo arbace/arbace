@@ -6858,6 +6858,23 @@ Decisions, built as recommended, not ruled:
 | SL-D2 | c2r refuses a literal of thread storage by name | a Rust `#[thread_local]` static (unstable) or `thread_local!` (a closure at every access) | no thread runs on c2r's route (a probe calling `pthread_create`: the Rust run's status 139 against ci's 0), so no row could judge one; c2r prints a `_Thread_local` object as a plain `static mut` too, which one thread cannot tell apart. Both together when threads run |
 | SL-D3 | cgo keeps a function with a block-scope static or thread literal machine | a Go package-level variable a literal, set once | the object is ci's (cf2g's function reads it), one rule with block statics' machine refusal before cgo's statics are its own; a file-scope literal is already plain |
 
+### 15.27 Threads and thread storage on c2r's route (c2r-threads-1223)
+
+**1. Every object of thread storage refused by name (C2R-T-B1).** An object of thread storage (`_Thread_local`, `thread_local`,
+GNU's `__thread`; C23 6.2.4p4) is one object a thread, set by its initializer when its thread starts. c2r printed each as a plain
+`static mut`, one object for every thread, in silence: ci's one thread could not tell, two threads would read each other's writes
+(static-literal-1223's finding). c2r now refuses by name every function that names one (`tls!`): at file scope, internal or
+external (place.ref), a member's address taken, an extern declared before its definition, a block's `static thread_local`
+(place.local), and the object's own static item (static-form: a unit's external object, or one the shim's asm names: "(statics)");
+a compound literal's was already ("a compound literal of thread storage: not yet"). The words: "the object of thread storage N:
+not yet". c2r-asm-tls.c, which ran its `__thread` object as a plain static, is refused so now (its pins). cgo had the same silent
+case for a block's `static thread_local`: a Go package variable, one for every thread; declare-local leaves the function machine
+by name ("a thread-local object"), as a file-scope one already was, so cf2g's function reads ci's object a thread.
+
+Fixtures: c2r-tls-refusals.c (every way, `c2r-expect:` pins; cgo's run equal), c-tls-block.c (two threads, joined before printing;
+gcc and ci `1112 1112 13`; both samples). Controls: c2r's `tls-plain` (the refusal removed: every function printed plain, by the
+pins; its run is ci's, one thread telling no difference), cgo's `tls-block` (the run of c-tls-block.c differs).
+
 ## 16. CR6: the binary encoding and keys per unit
 
 CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20 (b)**, Arbace's own binary encoding after
