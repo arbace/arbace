@@ -27290,10 +27290,10 @@ undefined is not compared. The judged bytes must decode to the instruction they 
   count not cut, a condition's opposite, one condition and one predicate alone, an exchange that never happens, a lost scale, segment and cut to 32 bits, a bit offset
   and `ret`'s number with the wrong sign, a wrong push and pop, a direction, a NaN and an integer out of range left to the word, 2^63 in range, the greater of two zeros, an unordered comparison), each of which the processor must contradict, in the cell named where one is.
 
-Measured (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; @@N@@
-instructions in @@S@@ states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
+Measured (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; 1,200
+instructions in 6,000 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
 their signals on both.
-The gate step's run is @@G@@.
+The gate step's run is 4,800 states with the controls, 78 s and 2.2 GiB.
 
 **The float words give another NaN than x86's while the table is judged** (`arbace.kernel.asm.float/*nan*`), and 0 for an integer out of range:
 the interpreter's own happen to be x86's, so a row that left either to the word would pass by accident. The controls `nan` and `least` do so.
@@ -27301,6 +27301,9 @@ the interpreter's own happen to be x86's, so a row that left either to the word 
 The judge found five faults of x86i, mended with fixtures in x86i's own check (test/asm/x86i/xchg-seg.s, cvt-memory.s, xadd-sqrt.s): `xchg`
 wrote a register before it took the address that register is in; an ignored segment prefix after `fs` undid it; `cvttsd2si` and its like from
 memory raised SIGILL; `xadd` of one register with itself lost the sum; a square root of a denormal over a NaN in its destination panicked.
+The review of it found three more, mended with seg-implicit.s: `xlatb` and `maskmovdqu` left out an `fs` prefix, and `push fs` panicked. One is left to the
+vendors: a `cmpxchg` of two registers of 32 bits that are unequal writes its destination back in Intel's manual and in x86i, so its upper half is 0; an
+AMD EPYC 7763 keeps it. The table has no row for that form.
 
 ### 46.4 x87: open, not ruled
 
