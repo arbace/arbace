@@ -124,6 +124,46 @@ same operation, which raises the evaluator's error exactly as the evaluator does
   window natively (crt's rule: it faults, or it is the initializers' write before `Seal`).
 - **The rest**: anything the evaluator would trap on that the pilot cannot test is outside the subset (refused).
 
+### 5.1 A known place: its window's test alone (native-known-window-1223)
+
+A load or a store whose place the emitter knows is tested in its own window alone: no chain of the others, no read-only test
+after them. The window's test stays, and it is the run-time window's; a miss is the operation's step, as any access outside the
+windows (§5). So a known place decides only which test is emitted, never a result.
+
+- **Known** (`arbace.kernel.native/known-accesses`, a pass over a function's operations): the address is one SSA value made by
+  `flat.frame {:offset K}` (this activation's frame: the stack's window) or `flat.global` of a plain static (`flat.static`, not
+  placed at an address, no alias, not thread-local: the data's window, or for a load of a read-only one the read-only data's),
+  offset by `flat.offset`s by constants; its offset and offset plus width within [0, the frame's or the static's size] as exact
+  integers, so that no sum wraps. Widths of 1, 2, 4 and 8 bytes (`ld`, `st`, `fld`, `fst`); the wide ones keep the chain.
+- **Never known**: an address through a variable (`place.get`: a parameter, which may be another activation's frame, or a value
+  set from two origins), a loaded value, a region's argument or a call's result; a store into a read-only static (its step
+  traps, or is the initializers' write).
+- **The data's two windows**: a static's slab is the data window's to begin with, but `cover` may give a slab of statics past the
+  first one the heap's window (§25.3), so a known static is tested in the data's window, then the heap's.
+- **mprotect and munmap**: crt's `Protect` makes a slab whose protection changes a new one, and after every call's step
+  (`memWindows.set`) a window whose slab the memory no longer has is set again, a read-only slab never a writable window. So a
+  store into a plain static whose page was made read-only misses its window and is the step, which raises SIGSEGV
+  (native-known.c's run m).
+- **Proofs** (`bin/core-kernel native-sample --only known`): native-known.c's known accesses, either ISA's and with the
+  allocator, against their record; each image smaller than the chain's (`emit --no-known`); the runs native as the evaluator (m:
+  mprotect; r: the read-only static; h: a page mapped first, so that `cover` moves the data's slab to the heap's window and the
+  known stores land through the second test, read back by the chain; u: a page of the static unmapped and mapped fresh at its
+  place, a known load reading its 0); and a control for each rule: `--known-any-offset`, `--known-wrap`, `--known-params`,
+  `--known-slots`, `--known-any-static` (each a list not the record's), `--known-size-only` (no run-time window: m's store lands,
+  u's load reads the old byte), `--known-ro-store` (r's store lands), `--known-delta-skew` and `--known-delta-skew1` (a data
+  window's test with the other's delta: h's run, and the run with no argument, fault) and `--known-one-data` (no second test: h's
+  stores step).
+- **Measured** (2026-12-23, arm64, the host's load average about 25, `--no-known` against the default, the same unit and the
+  same emitter): C's kept unit (c-diff-kept.c's, SPEC §50: 379 functions, 1236 accesses known) 256,975 words to 237,255 (-7.7%)
+  without the allocator, 274,324 to 235,670 (-14.1%) with it (`--regs loop`); its run, each output compared with kept.out's 1809
+  bytes and 14 steps in each image (no known access missed), best and median of 11 interleaved runs, the unit's reading
+  included: without the allocator 889 and 1218 ms to 823 and 1086, with it 1143 and 1567 ms to 851 and 1224. A managed unit,
+  WebAssembly's array_copy.wast as wasm-flat raises it (532 functions, 363 accesses known: its linear memory's through computed addresses, never
+  known): 231,453 words to 226,326 (-2.2%), 8 steps each; its run prints nothing, so no time is compared by its output.
+- **Threads, a limit**: a program that starts a thread runs its calls as their steps (native calls off), and no proof here runs a
+  known access on a second thread's stack (its first window, §25.3). The window test there is the run-time one too, so a miss is
+  the step, but the known path is not measured in a threaded program.
+
 ## 6. Where the templates come from
 
 Each table operation's code is its body read a third time: the kind's body (`flat/bodies`) expanded (`flat/expand`), its static

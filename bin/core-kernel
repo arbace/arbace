@@ -253,7 +253,7 @@
 #                                         --sample the gate's: a program a stage
 #        bin/core-kernel native-exe build UNIT OUT | census UNIT ID     the static linux/amd64 executable Arbace compiles alone
 #        bin/core-kernel native-exe-sample   (doc/core/BACKEND-PILOT.md §27; bin/lib/core/native-exe), its fixtures and controls
-#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal]
+#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal|known]
 #                                         CR12's pilot (doc/core/BACKEND-PILOT.md, arbace.kernel.native): c-sample.core and
 #                                         native-sample.core's code commands emitted as the host's code (arm64, or amd64 on
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
@@ -1820,6 +1820,77 @@ nat_far_rows() {
   rm -f "$nw/far-near.img" "$nw/far-templates.img" "$core" "$nw/native-far.nodes"
 }
 
+# nat_known_rows DIR NW ISA: the accesses whose place is known (native-known-window-1223, doc/core/BACKEND-PILOT.md §5.1; native-sample
+# --only known runs these alone): native-known.core's accesses emitted known (emit --known-out) by either ISA, with the allocator
+# (--regs loop) too, native-known.known's line for line (the record's own control: not empty, every line compared, the count said),
+# and each control's list another: a place past its object (--known-any-offset), its end wrapping (--known-wrap), a parameter's
+# address taken for this activation's frame (--known-params), a variable's last value its origin, two merged (--known-slots), a
+# thread-local static taken for a plain one (--known-any-static). Each image smaller than the chain's (emit --no-known). The host's
+# runs natively by the three images (the known, the chain's, the allocator's) as the evaluator, the evaluator as its record
+# (native-known.out and -ARG.out: their status and bytes): with no argument (status 0); m, a store into the page of the plain
+# static pg that mprotect made read-only (SIGSEGV); r, a store into the read-only static k4 (SIGSEGV); h, known stores into a
+# static whose slab cover moved to the heap's window, the second tested, read back by the chain; u, a page of pg unmapped and
+# mapped fresh at its place (MAP_FIXED), a known load reading its 0. Their controls: --known-size-only (no run-time window asked)
+# lets m's store land and u's load read the old byte, --known-ro-store lets r's store land, --known-delta-skew (the second window
+# tested, the first's delta) changes h's run, --known-delta-skew1 (the first tested, the second's delta) the run with no
+# argument's, and --known-one-data (no second test) makes heap_window step more.
+# Sets nat_known_n and nat_known_bad.
+nat_known_rows() {
+  local dir=$1 nw=$2 isa=$3 core=$1/native-known.core k=$2/known i m a st o ev nat want got kw nw0 nl why
+  nat_known_n=0; nat_known_bad=0
+  mkdir -p "$k"
+  nat_known_say() { nat_known_n=$((nat_known_n + 1)); if [ -z "$why" ]; then echo "   ok   $1"; else echo "   FAIL ${1%%:*}: $why" | cut -c1-600; nat_known_bad=$((nat_known_bad + 1)); fi; }
+  nl=$(wc -l < "$dir/native-known.known")
+  for i in amd64 arm64; do
+    arbace_tool -m arbace.kernel.native emit "$core" "$k/$i.img" --isa $i --known-out "$k/$i.known" > "$k/$i.log" 2>&1 || { echo "   FAIL known $i: not emitted: $(tail -1 "$k/$i.log")"; nat_known_bad=$((nat_known_bad + 1)); return 0; }
+    arbace_tool -m arbace.kernel.native emit "$core" "$k/$i-chain.img" --isa $i --no-known > "$k/$i-chain.log" 2>&1 || { echo "   FAIL known $i: the chain's not emitted: $(tail -1 "$k/$i-chain.log")"; nat_known_bad=$((nat_known_bad + 1)); return 0; }
+    arbace_tool -m arbace.kernel.native emit "$core" "$k/$i-regs.img" --isa $i --regs loop --known-out "$k/$i-regs.known" > "$k/$i-regs.log" 2>&1 || { echo "   FAIL known $i: not emitted with the allocator: $(tail -1 "$k/$i-regs.log")"; nat_known_bad=$((nat_known_bad + 1)); return 0; }
+    kw=$(grep -o '([0-9]* [a-z]*)' "$k/$i.log" | tr -dc 0-9); nw0=$(grep -o '([0-9]* [a-z]*)' "$k/$i-chain.log" | tr -dc 0-9)
+    why=
+    if [ "$nl" -lt 1 ]; then why="native-known.known is empty: nothing compared"
+    elif ! cmp -s "$dir/native-known.known" "$k/$i.known" || ! cmp -s "$dir/native-known.known" "$k/$i-regs.known"; then why="its known accesses are not the record's: $(diff "$dir/native-known.known" "$k/$i.known" | grep '^[<>]' | head -3 | tr '\n\t' '; ')"
+    elif [ -n "$(awk -F'\t' '$3 == "refused"' "$k/$i.img.tsv" "$k/$i-chain.img.tsv" "$k/$i-regs.img.tsv")" ]; then why="a function refused"
+    elif ! [ "${kw:-0}" -gt 0 ] || ! [ "$kw" -lt "${nw0:-0}" ]; then why="its image's $kw not fewer than the chain's $nw0"; fi
+    nat_known_say "known $i: $nl accesses known, each line of native-known.known compared, the allocator's too; the image $kw, the chain's $nw0"
+  done
+  for m in known-any-offset known-wrap known-params known-slots known-any-static; do
+    arbace_tool -m arbace.kernel.native emit "$core" "$k/$m.img" --isa $isa --$m --known-out "$k/$m.known" > "$k/$m.log" 2>&1 || return 1
+    got=$(diff "$dir/native-known.known" "$k/$m.known" | grep -c '^[<>]')
+    why=; [ "$got" -gt 0 ] || why="--$m's known accesses are the record's"
+    nat_known_say "control $m: $got lines of its known accesses not the record's"
+  done
+  for a in - m r h u; do
+    case $a in -) st=0 o=$dir/native-known.out ;; [hu]) st=0 o=$dir/native-known-$a.out ;; *) st=139 o=$dir/native-known-$a.out ;; esac
+    want="$st"$'\t'"$(sha256sum < "$o" | cut -d' ' -f1)"$'\t'"$(wc -c < "$o")"
+    ev=$(nat_one 60 "$core" ${a#-} | cut -f1-4)
+    why=
+    if [ "$(cut -f1-3 <<< "$ev")" != "$want" ] || [ "$(cut -f3 <<< "$want")" -lt 1 ]; then why="the evaluator $(tr '\t' ' ' <<< "$ev"), not its record's status $st and $(cut -f3 <<< "$want") bytes"; fi
+    for m in "" chain regs; do
+      [ -n "$why" ] && break
+      nat=$(nat_one 60 --native "$k/$isa${m:+-$m}.img" "$core" ${a#-} | cut -f1-4)
+      [ "$nat" = "$ev" ] || why="${m:-known}'s image natively $(tr '\t' ' ' <<< "$nat"); the evaluator $(tr '\t' ' ' <<< "$ev")"
+    done
+    nat_known_say "known run ${a}: native as the evaluator, its image, the chain's and the allocator's, status $st, $(cut -f3 <<< "$want") bytes of its record compared$( [ $st = 0 ] || echo ", $(cut -f4 <<< "$ev" | sed 's/^flatrun: fault: //')")"
+  done
+  for m in known-size-only:m known-size-only:u known-ro-store:r known-delta-skew:h known-delta-skew1:-; do
+    a=${m#*:}; m=${m%:*}
+    arbace_tool -m arbace.kernel.native emit "$core" "$k/$m.img" --isa $isa --$m > "$k/$m.log" 2>&1 || return 1
+    ev=$(nat_one 60 "$core" $a | cut -f1-4); nat=$(nat_one 60 --native "$k/$m.img" "$core" $a | cut -f1-4)
+    why=; [ "$nat" != "$ev" ] || why="--$m's run $a is the evaluator's: $(tr '\t' ' ' <<< "$nat")"
+    nat_known_say "control $m: run $a natively $(cut -f1,3 <<< "$nat" | tr '\t' ' ') bytes, not the evaluator's run"
+  done
+  # run h's known stores through the second window natively, not their steps: --known-one-data's more steps in heap_window
+  arbace_tool -m arbace.kernel.native emit "$core" "$k/known-one-data.img" --isa $isa --known-one-data > "$k/known-one-data.log" 2>&1 || return 1
+  for m in "" known-one-data; do
+    nat_one 60 --native "$k/${m:-$isa}.img" --native-report "$k/h${m:+-$m}.report" "$core" h > "$k/h${m:+-$m}.run"
+  done
+  a=$(awk -F'\t' '$2 == "heap_window" { s = $4; sub(/^.*entries, /, "", s); sub(/ steps.*$/, "", s); print s }' "$k/h.report")
+  m=$(awk -F'\t' '$2 == "heap_window" { s = $4; sub(/^.*entries, /, "", s); sub(/ steps.*$/, "", s); print s }' "$k/h-known-one-data.report")
+  why=; [ -n "$a" ] && [ -n "$m" ] && [ "$m" -gt "$a" ] || why="heap_window's steps: $a, --known-one-data's $m"
+  nat_known_say "control known-one-data: heap_window's steps $m, not the cut's $a (its known stores through the heap's window)"
+  rm -f "$k"/*.img
+}
+
 # nat_depth_rows DIR NW ISA: the depth of calls (cr12-depth-1222, doc/core/BACKEND-PILOT.md §33; native-sample --only depth runs
 # these alone): native-depth.core, main and a recursion direct (d), mutual (m), through a function pointer (p), after a thread
 # started and ended (t: native calls off, every call the step's on Go's stack) and with setjmp in each frame (s), to the depth of
@@ -2020,8 +2091,8 @@ run_native_sample() {
     case $1 in
       --isa) isa=$2; shift 2 ;;
       --decode-only) decode=1; shift ;;
-      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = far ] || [ "$only" = templates ] || [ "$only" = depth ] || [ "$only" = seal ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|far|templates|depth|seal" >&2; return 2; } ;;
-      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal]" >&2; return 2 ;;
+      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = far ] || [ "$only" = templates ] || [ "$only" = depth ] || [ "$only" = seal ] || [ "$only" = known ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|far|templates|depth|seal|known" >&2; return 2; } ;;
+      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal|known]" >&2; return 2 ;;
     esac
   done
   if [ -n "$decode" ]; then run_native_decode "$isa"; return; fi # after the loop: --decode-only --isa ISA checked the host's ISA
@@ -2036,7 +2107,7 @@ run_native_sample() {
   if [ "$isa" != "$native_isa" ]; then echo "core-kernel native-sample: $isa's code runs on its own host (this one runs $native_isa's); --decode-only checks it here" >&2; return 2; fi
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad nat_far_n nat_far_bad nat_seal_n nat_seal_bad
+  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad nat_far_n nat_far_bad nat_seal_n nat_seal_bad nat_known_n nat_known_bad
   . "$root/bin/lib/core/regs"
   if [ "$only" = seal ]; then
     nat_seal_rows "$dir" "$nw" $isa || return 1
@@ -2045,6 +2116,10 @@ run_native_sample() {
   if [ "$only" = depth ]; then
     nat_depth_rows "$dir" "$nw" $isa || return 1
     echo "core.kernel native sample, the depth of calls alone: $nat_depth_n judged, $nat_depth_bad failed"; [ $nat_depth_bad = 0 ]; return
+  fi
+  if [ "$only" = known ]; then
+    nat_known_rows "$dir" "$nw" $isa || return 1
+    echo "core.kernel native sample, the known accesses alone: $nat_known_n judged, $nat_known_bad failed"; [ $nat_known_bad = 0 ]; return
   fi
   if [ "$only" = far ]; then
     nat_far_rows "$dir" "$nw" $isa || return 1
@@ -2709,6 +2784,9 @@ EOF10
   # arm64's far float slots (mlir-native-1222, SPEC.md §35.11)
   nat_far_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_far_n)); bad=$((bad + nat_far_bad))
+  # the accesses whose place is known (native-known-window-1223, §5.1)
+  nat_known_rows "$dir" "$nw" $isa || return 1
+  n=$((n + nat_known_n)); bad=$((bad + nat_known_bad))
   # the depth of calls (cr12-depth-1222, §33)
   nat_depth_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_depth_n)); bad=$((bad + nat_depth_bad))

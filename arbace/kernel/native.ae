@@ -261,6 +261,12 @@
 (def ^:dynamic *spill* true)   ; the spill before an exit (false: emit --no-spill, a control: the steps read stale slots)
 (def ^:dynamic *steps* nil)     ; an atom: the reasons of the operations run as their steps by the fallback, one a operation
 (def ^:dynamic *cuts* nil)      ; an atom: the calls through pointers with candidates left out (max-site-code, max-tcands)
+;; native-known-window-1223 (BACKEND-PILOT.md §5.1): an access whose place is known inside this activation's frame or a plain static
+(def ^:dynamic *known-on* true) ; known accesses tested in their own window alone (false: emit --no-known, the chain everywhere)
+(def ^:dynamic *statics* {})    ; the unit's plain statics (flat.static, neither at an address nor an alias): index -> [SIZE RO]
+(def ^:dynamic *known-ops* nil) ; IdentityHashMap op -> [WINDOW ORIGIN OFFSET WIDTH SIZE] of the function's known accesses (known-accesses)
+(def ^:dynamic *known* nil)     ; the access being emitted's window when known: :stack, :data or :ro (the ISA's access-window!)
+(def ^:dynamic *known-rows* nil) ; an atom: [OP-ID WINDOW ORIGIN OFFSET WIDTH SIZE] of the accesses emitted known (emit --known-out)
 (def ^:dynamic *wregs* {})     ; value name -> its wide register (coreflat's assign: pre-order, class w's counter), §16
 (def ^:dynamic *wsync* true)   ; the exits' wide lists (false: emit --no-wsync, a control: the steps read stale wide registers)
 (def ^:dynamic *warea* true)   ; a native call's callee its own wide area (false: emit --no-warea, a control of queue 819: the
@@ -879,8 +885,11 @@
           e {:as as :in (mapv (fn [a] (or (when-let [h (get held a)] (if (given a) (assoc h :give true) h)) (when-let [f (get *fregs* a)] [:f f]) (when-let [w (get *wregs* a)] [:w w])
                                           (slot-of a)))
                               (nth op 3))}
-          [res] (when-not alone (nth op 1))]
-      (binding [*slow* (atom nil) *held* held
+          [res] (when-not alone (nth op 1))
+          ;; a load's or store's place known (known-accesses): its window's test alone
+          kn (when (and *known-ops* ('#{ld st fld fst} kd)) (.get ^IdentityHashMap *known-ops* op))]
+      (when (and kn *known-rows*) (swap! *known-rows* conj (into [(:id opts)] kn)))
+      (binding [*slow* (atom nil) *held* held *known* (first kn)
                 *window* (when *origins* (when-let [a (access-address body)] (address-origin a (nth op 3) as)))]
         (when *origins* (origin! body res (nth op 3) as))
         (try
@@ -1866,6 +1875,69 @@
 ;; a code command: its registers (coreflat's assign: pre-order, a counter per class), its operations' pre-order indices,
 ;; the prologue, the body, the layout and the encoding (the ISA's)
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; native-known-window-1223 (BACKEND-PILOT.md §5.1): the accesses whose place is known, tested in their own window alone
+
+(def ^:private known-widths "The bytes a flat.load or flat.store of the type moves in one access of the ISA's." {"i8" 1 "u8" 1 "b" 1 "i16" 2 "u16" 2 "f16" 2 "i32" 4 "u32" 4 "f32" 4 "i64" 8 "u64" 8 "p" 8 "f64" 8})
+
+(defn known-accesses
+  "Of the function's operations ops (pre-order) and its frame's size frame, each flat.load and flat.store whose address is known: op ->
+  [WINDOW ORIGIN OFFSET WIDTH SIZE], WINDOW :stack (this activation's frame), :data (a plain static's) or :ro (a read-only static's, a
+  load). An address is known when it is a value (SSA: one definition) made by flat.frame {:offset K} or flat.global of a static of
+  *statics* (none at an address, no alias, not thread-local: ro 0 or 1), offset by flat.offsets by a core.const (or of scale 0), its
+  OFFSET and OFFSET + WIDTH within [0, SIZE] as exact integers (no wrap). Nothing through a variable (place.get: a value merged from
+  two origins, or a parameter, which may be another activation's frame), a loaded value, a region's argument or a call is known; nor a
+  store into a read-only static, whose step traps. The emitted access keeps its window's test, the run-time window crt narrows (Protect,
+  Unmap: coreflat's memWindows.set after every call's step); a miss is the step. The controls (emit's mutants) each break one of these."
+  [ops frame]
+  (let [mut *abi-mutants*
+        vals (java.util.HashMap.) consts (java.util.HashMap.) slots (java.util.HashMap.) twice (java.util.HashSet.)
+        out (IdentityHashMap.)
+        def! (fn [r v] (when r
+                         (if (or (.contains twice r) (.containsKey vals r) (.containsKey consts r))
+                           (do (.add twice r) (.remove vals r) (.remove consts r))
+                           (when v (.put vals r v)))))
+        static-of (fn [s] (let [s (lng s)]
+                            (or (get *statics* s)
+                                ;; emit --known-any-static (a control): a thread-local or placed static taken as a plain one
+                                (when (:known-any-static mut) [(bit-shift-left 1 40) 0]))))]
+    (doseq [o ops]
+      (let [nm (k/op-name o) as (or (:attrs (k/op-opts o)) {}) [r] (nth o 1) args (nth o 3)]
+        (case nm
+          core.const (let [v (:value as)]
+                       (if (and r (integer? v) (not (.contains twice r)) (not (.containsKey vals r)) (not (.containsKey consts r)))
+                         (.put consts r v)
+                         (def! r nil)))
+          flat.frame (def! r (when (integer? (:offset as)) [:frame (:offset as)]))
+          flat.global (def! r (when-let [[size ro] (static-of (:static as))]
+                                (when (or (#{0 1} ro) (:known-any-static mut)) [[:static (lng (:static as)) size ro] 0])))
+          flat.offset (let [[x y] args sc (:scale as) b (.get vals x)]
+                        (def! r (when (and b (integer? sc) (not (.contains twice x)))
+                                  (cond (zero? (long sc)) b
+                                        (and (.containsKey consts y) (not (.contains twice y)))
+                                        [(first b) (+' (second b) (*' sc (.get consts y)))]))))
+          place.set (do (when (:known-slots mut) (.put slots (lng (:slot as)) (.get vals (first args))))
+                        (def! r (.get vals (first args))))
+          place.get (def! r (cond (:known-slots mut) (.get slots (lng (:slot as)))
+                                  ;; emit --known-params (a control): a parameter's address taken for this activation's frame
+                                  (:known-params mut) [:frame 0]))
+          (flat.load flat.store)
+          (let [a (first args) [org off] (when-not (.contains twice a) (.get vals a)) w (known-widths (:ty as)) store (= nm 'flat.store)
+                [size win] (cond (= :frame org) [frame :stack]
+                                 (vector? org) (let [[_ _ size ro] org]
+                                                 (cond (not= 1 ro) [size :data]
+                                                       (or (not store) (:known-ro-store mut)) [size :ro]
+                                                       :else nil)))
+                inside (and size w (or (:known-any-offset mut)
+                                       (and (not (neg? off))
+                                            ;; emit --known-wrap (a control): the end by a 64-bit sum, which wraps
+                                            (<= (if (:known-wrap mut) (unchecked-add (long off) (long w)) (+' off w)) size))))]
+            (when inside
+              (.put out o [win (if (= :frame org) :frame (second org)) off w size]))
+            (def! r nil))
+          (def! r nil))))
+    out))
+
 (defn emit-code
   "A core.code operation's native function: {:fn :ni :nI :code [...] :body OFF :nentry OFF :NF N :exits [...]} (:code the ISA's
   encoded instructions), or ex-info with :native/op (the refusing operation's name) and :native/kind."
@@ -1897,6 +1969,7 @@
     (let [[held dead fused steady rplan] (when (regs?) (plan-of rs))]
     (binding [*fused* (or fused #{}) *cold* (when (and (regs?) (not *exe*)) (atom {:items [] :from 0}))
               *origins* (when (and (regs?) (not *exe*)) (atom {}))
+              *known-ops* (when (and *known-on* (not *exe*)) (known-accesses ops (lng (:frame as 0))))
               *steady* (or steady #{}) *rplan* rplan *rmap* nil *rentries* (atom {}) *dead* (or dead #{}) *cond* nil *held* nil
               *items* (atom []) *nlab* (atom 0) *free* (atom (isa :temps)) *exits* (atom []) *index* idx
               *regs* regs *labels* (atom {:defs #{} :used #{}}) *jumps* nil *defined* (atom #{}) *fid* (lng (:fn as))
@@ -1948,8 +2021,8 @@
   (let [sb (StringBuilder.) unit (isa :unit)]
     (try
       (when (*refuse-fns* fname) (refuse "native" nil "refused whole by emit --refuse (a control)"))
-      (let [f (binding [*steps* (atom []) *cuts* (atom [])]
-                (let [f (emit-code x)] (assoc f :steps @*steps* :cuts @*cuts*)))]
+      (let [f (binding [*steps* (atom []) *cuts* (atom []) *known-rows* (atom [])]
+                (let [f (emit-code x)] (assoc f :steps @*steps* :cuts @*cuts* :known @*known-rows*)))]
         (.append sb (str "fn " fid " " (:nI f) " " (count (:code f)) " " (:body f) " " (count (:exits f)) " " fname " " (:nentry f)
                          " " (:NF f)
                          ;; the wide stride (queue 737), then a natively called frame's wide registers (queue 819)
@@ -1962,7 +2035,7 @@
                            (when win (str " w" (str/join "," win) "/" (or wout -1)))
                            (when cut (str " cut" cut)) "\n")))
         (.append sb "end\n")
-        {:text (.toString sb) :pcs (:pcs f) :words (count (:code f)) :steps (:steps f) :cuts (:cuts f)
+        {:text (.toString sb) :pcs (:pcs f) :words (count (:code f)) :steps (:steps f) :cuts (:cuts f) :known (mapv #(into [fid fname] %) (:known f))
          :rows (-> [[fid fname "native" (str (count (:code f)) " " unit ", " (count (:exits f)) " exits"
                                              (when (seq (:steps f)) (str ", " (count (:steps f)) " operations their steps")))]]
                    (into (map (fn [why] [fid fname "step" why])) (:steps f))
@@ -1976,17 +2049,26 @@
 (def ^:private context-vars
   "The dynamic vars the store's keys hold by the function (context-of), not as flags: what the unit's passes decided, and the ISA's
   table, whose name and sources the key has; *only-fns* chooses functions, and changes none."
-  '#{*isa* *fn-opts* *callees* *wrets* *fnrefs* *aliased* *natives* *only-fns* *store-cut*})
+  '#{*isa* *fn-opts* *callees* *wrets* *fnrefs* *aliased* *natives* *only-fns* *store-cut* *statics*})
+
+(defn- unit-statics
+  "The unit's statics a known access may name (known-accesses): index -> [SIZE RO] of each flat.static, but one that is also placed
+  at an address (flat.static-at) or another's alias (flat.static-alias)."
+  [forms]
+  (let [odd (set (for [x forms :when (#{'flat.static-at 'flat.static-alias} (k/op-name x))] (lng (:static (:attrs (k/op-opts x))))))]
+    (into {} (for [x forms :when (= 'flat.static (k/op-name x)) :let [a (:attrs (k/op-opts x)) s (lng (:static a))] :when (not (odd s))]
+               [s [(lng (:size a 0)) (lng (:ro a 0))]]))))
 
 (defn- context-of
   "What the emission of the function x reads of its unit beside its form, by index: of itself, of each function it calls, and when it
-  calls through a pointer of every function the unit takes the address of."
+  calls through a pointer of every function the unit takes the address of; the statics it takes the address of (known-accesses)."
   [x fid fname]
   (let [ops (walk-ops (:regions (k/op-opts x)))
         of (fn [f] [f (get *callees* f) (get *wrets* f) (get *natives* f)])
         calls (sort (distinct (for [o ops :when (= 'core.call (k/op-name o)) :let [f (:fn (:attrs (k/op-opts o)))] :when (number? f)] (lng f))))]
     [fid fname (contains? *aliased* fid) (of fid) (mapv of calls)
-     (when (some (fn [o] (= 'core.call-indirect (k/op-name o))) ops) (mapv of (sort *fnrefs*)))]))
+     (when (some (fn [o] (= 'core.call-indirect (k/op-name o))) ops) (mapv of (sort *fnrefs*)))
+     (vec (for [s (sort (distinct (for [o ops :when (= 'flat.global (k/op-name o))] (lng (:static (:attrs (k/op-opts o)))))))] [s (get *statics* s)]))]))
 
 (defn- store-here
   "The store the environment names (CR12-P76), or nil."
@@ -2044,7 +2126,7 @@
             refs-of (fn [x] (vec (for [o (cons x (walk-ops (:regions (k/op-opts x)))) :when (= 'core.fn-ref (k/op-name o))] (lng (:fn (:attrs (k/op-opts o)))))))
             fnrefs (-> #{} (into (mapcat refs-of) (remove (fn [x] (= 'core.code (k/op-name x))) forms))
                        (into cat (each-fn refs-of (constantly 0) cs)))
-            [st fs] (binding [*tls* tls *callees* callees *wrets* wrets *aliased* (if (:alias-name *abi-mutants*) #{} (set (vals (fn-aliases forms))))
+            [st fs] (binding [*tls* tls *statics* (unit-statics forms) *callees* callees *wrets* wrets *aliased* (if (:alias-name *abi-mutants*) #{} (set (vals (fn-aliases forms))))
                               *fnrefs* fnrefs
                               *natives* (let [coded (into (set (map (fn [x] (lng (:fn (:attrs (k/op-opts x))))) (codes forms))) (keys (fn-aliases forms)))]
                                           (into {} (for [[f nm] names :when (not (coded f))] [f (str nm)])))]
@@ -2068,6 +2150,7 @@
           :rows (into [] (mapcat :rows) fs) :words (reduce + 0 (map :words native))
           :steps (count steps) :steps-by-op (frequencies (map (fn [why] (first (str/split why #"[ :]" 2))) steps))
           :cuts (reduce + 0 (map (comp count :cuts) native))
+          :known (into [] (mapcat :known) native)
           :pcs (when *pcs* (vec (for [[x f] (map vector cs fs) :when (:pcs f)] (pc-row x (str (get names (lng (:fn (:attrs (k/op-opts x)))))) (:pcs f)))))
           :store (when st (store/report st))
           ;; after the emission: what it loads by name at its first need is loaded
@@ -2107,7 +2190,7 @@
 (def ^:private switch-flags
   #{"--cold-near" "--pc" "--no-poll" "--no-entry-poll" "--no-ncall" "--no-fallback" "--no-regs" "--no-spill" "--no-wsync" "--f32-fcvt"
     "--no-warea" "--no-ycopy" "--no-va-store" "--bits-unsigned" "--no-vla-sp" "--igoto-first" "--andor-hold" "--x87-trunc"
-    "--wide-nocarry" "--sj-after" "--wdiv-nosign" "--x87-any-mode" "--x87-no-inexact"})
+    "--wide-nocarry" "--sj-after" "--wdiv-nosign" "--x87-any-mode" "--x87-no-inexact" "--no-known"})
 (def ^:private control-flags {"--red-zone" :red-zone "--write-r14" :write-r14 "--x87-cw-store" :x87-cw-store})
 (def ^:private abi-flags
   {"--agg-off" :agg-off "--agg-byref" :agg-byref "--agg-short" :agg-short
@@ -2135,7 +2218,16 @@
    ;; cr12-depth-1222's control: a native call neither tested against nor counted in the depth's budget (env-depth)
    "--depth-uncounted" :depth-uncounted
    ;; the 12-22 sweep's row 5: a conversion to an integer out of range without its FE_INVALID
-   "--f2i-no-invalid" :f2i-no-invalid})
+   "--f2i-no-invalid" :f2i-no-invalid
+   ;; native-known-window-1223's controls (known-accesses, the ISAs' access-window!): an offset past its object, its end wrapping, a
+   ;; variable's (a parameter's) address taken for this activation's frame, a variable's last value its origin (two merged), a store
+   ;; into a read-only static through the read-only window, a placed or thread-local static taken for a plain one, and a known
+   ;; access by its compile-time place alone, no run-time window asked (mprotect's row)
+   "--known-any-offset" :known-any-offset "--known-params" :known-params "--known-slots" :known-slots
+   "--known-ro-store" :known-ro-store "--known-any-static" :known-any-static "--known-size-only" :known-size-only "--known-wrap" :known-wrap
+   ;; the review's: a known static's second window (the heap's) untested, or tested with the first's delta, or the first with the
+   ;; second's
+   "--known-one-data" :known-one-data "--known-delta-skew" :known-delta-skew "--known-delta-skew1" :known-delta-skew1})
 (def ^:private regs-flags
   {"--regs-no-store" :no-store "--regs-no-load" :no-load "--regs-no-reload" :no-reload "--regs-share" :share
    "--regs-edge" :edge "--regs-jump" :jump "--regs-alias" :alias "--regs-cc" :cc
@@ -2143,7 +2235,7 @@
    "--regs-no-fuse" :no-fuse "--regs-no-lend" :no-lend
    "--regs-no-freload" :no-freload "--regs-no-step" :no-step
    "--regs-no-leaf" :no-leaf "--regs-no-leaf-edge" :no-leaf-edge "--regs-retarget-any" :retarget-any "--regs-fuse-far" :fuse-far})
-(def ^:private emit-values "The flags with a value, the next argument." #{"--isa" "--without" "--refuse" "--store-cut" "--regs"})
+(def ^:private emit-values "The flags with a value, the next argument." #{"--isa" "--without" "--refuse" "--store-cut" "--regs" "--known-out"})
 (def ^:private emit-flags (into switch-flags (mapcat keys) [control-flags abi-flags regs-flags]))
 
 (defn- check-flags!
@@ -2181,7 +2273,7 @@
                               *ycopy* (not (some #{"--no-ycopy"} more)) *va-store* (not (some #{"--no-va-store"} more))
                               *bits-sign* (not (some #{"--bits-unsigned"} more)) *vla-sp* (not (some #{"--no-vla-sp"} more))
                               *igoto-cmp* (not (some #{"--igoto-first"} more)) *x87-round* (not (some #{"--x87-trunc"} more))
-                              *andor-free* (not (some #{"--andor-hold"} more))
+                              *andor-free* (not (some #{"--andor-hold"} more)) *known-on* (not (some #{"--no-known"} more))
                               *wcarry* (not (some #{"--wide-nocarry"} more)) *sj-entry* (not (some #{"--sj-after"} more))
                               *wdiv-sign* (not (some #{"--wdiv-nosign"} more))
                               *x87-mode* (not (some #{"--x87-any-mode"} more)) *x87-inexact* (not (some #{"--x87-no-inexact"} more))
@@ -2193,7 +2285,11 @@
                               *regs-mode* (regs-mode more)
                               *regs-mutants* (set (keep regs-flags more))
                               *refuse-fns* (set (some-> (opt more "--refuse") (str/split #",")))]
-                      (summary (write-image! unit image without)))]
+                      (let [s (write-image! unit image without)]
+                        ;; the accesses emitted known: FN NAME OP-ID WINDOW ORIGIN OFFSET WIDTH SIZE, a line each
+                        (when-let [ko (opt more "--known-out")]
+                          (spit ko (apply str (for [r (:known s)] (str (str/join "\t" (map (fn [x] (if (keyword? x) (name x) x)) r)) "\n")))))
+                        (summary s)))]
              (println (str "core.kernel native: " st "; " (quot (- (System/nanoTime) t0) 1000000) " ms")))
     "emit-list" (let [[_ dir list & more] args
                       _ (check-flags! "emit-list" #{} #{"--isa" "--regs"} more)
