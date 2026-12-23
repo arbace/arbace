@@ -519,6 +519,7 @@
   "Of the function being made: {:cell {CELL PLACE} :saved {CELL PLACE} :tmp {N PLACE} :types {N TYPE} :ra SLOT}; a PLACE a slot, or [OFFSET] of the
   frame's memory for 128 bits. :bits 8 bytes of it, through which a float's bits go." nil)
 (def ^:private ^:dynamic *g* "The program: {:state STATIC :offset {CELL|:ra|:resv|:resv-size BYTES} :fn {F NUMBER}}." nil)
+(def ^:private ^:dynamic *passed* "Whether the check of the statement being made, a row's trap or a store's kept check, is one already passed (`passed-checks`)." false)
 
 (def ^:private flat-type "A type's name in ci's nodes."
   '{i8 "i8" u8 "u8" i16 "i16" u16 "u16" i32 "i32" u32 "u32" i64 "i64" u64 "u64" i128 "s128" u128 "u128"})
@@ -714,6 +715,17 @@
 
 (defn- long-word? "Whether the word E, or the one that it is round, is on 80 bits." [[w a b]]
   (if ('#{exc round prec} w) (long-word? (if (= w 'exc) a b)) (or (= a 'f80) (= b 'f80))))
+(defn- identity-word?
+  "Whether the integer word W of the type A by the number C changes nothing: a shift by 0, an addition, a subtraction, an or or an xor of 0, an
+  and of every bit of A. Of 64 bits at most: a wide word is the wide nodes' (the controls' :fold-any-and folds an and by any number)."
+  [w a c]
+  (and (not (wide-type? a)) (integer? c)
+       (case w
+         (shl shr) (zero? (long c))
+         (add sub or xor) (zero? (long (m/norm a c)))
+         and (or (= *mutant* :fold-any-and) (= (m/norm a c) (m/norm a -1)))
+         false)))
+
 (defn- node [e]
   (cond
     (integer? e) [(list 'i e) 'i64]
@@ -722,8 +734,10 @@
     (let [[w a b c d x] e t (flat-type a)]
       (case w
         tmp (from-place (get (:tmp *s*) a) (get (:types *s*) a 'u64))
-        (add sub mul div rem and or xor) [(list (if (wide-type? a) 'wbin 'bin) (name w) t (as a b) (as a c)) a]
-        (shl shr) [(list (if (wide-type? a) 'wsh 'bin) (name w) t (as a b) (raw c)) a]
+        ;; an integer word by a number that changes nothing is its operand, made as the type (mach-speed-1223): the operand is still read, so no
+        ;; read is left out, and every walk over the table's words (undefined-at, the flow, the checks) has seen the word before this
+        (add sub mul div rem and or xor) (if (identity-word? w a c) [(as a b) a] [(list (if (wide-type? a) 'wbin 'bin) (name w) t (as a b) (as a c)) a])
+        (shl shr) (if (identity-word? w a c) [(as a b) a] [(list (if (wide-type? a) 'wsh 'bin) (name w) t (as a b) (raw c)) a])
         neg [(list (if (wide-type? a) 'wneg 'neg) t (as a b)) a]
         not [(list (if (wide-type? a) 'wnot 'bnot) t (as a b)) a]
         (eq ne lt le gt ge) [(list (if (wide-type? a) 'wcmp 'cmp) (name w) t (as a b) (as a c)) 'u1]
@@ -800,16 +814,16 @@
       let (if (and (seq? b) (= 'cas (first b)) (wide-type? (second b)))
             (wide-cas (get (:tmp *s*) (second a)) b)
             [(to-place (get (:tmp *s*) (second a)) (raw b))])
-      st (keeping a b (list 'x (if (wide-type? a) (list 'ew (list 'wst "u128" (raw b) (as a c))) (eff (list 'st (flat-type a) (raw b) (as a c))))))
+      st (let [s (list 'x (if (wide-type? a) (list 'ew (list 'wst "u128" (raw b) (as a c))) (eff (list 'st (flat-type a) (raw b) (as a c)))))] (if *passed* [s] (keeping a b s)))
       atomic-store (do (when (wide-type? a) (refuse :wide-atomic (k/pr-data s) ": no row of 128 bits has it (the exclusive pairs and casp, §47.8)"))
                        (keeping a c (list 'x (eff (list 'ast (flat-type a) (raw c) (as a d) (name b))))))
       do [(let [[n t] (node a)] (list 'x (if (wide-type? t) (list 'ew n) (eff n))))]
       fence [(list 'x (list 'fence (name a)))]
       reserve-clear [(keep-word :resv-size '(i 0))]
+      trap (if *passed* [] [(if (= 1 a) (trap b) (list 'when (raw a) (list 'do [(trap b)])))])
+      when [(list 'when (raw a) (list 'do (binding [*passed* false] (vec (mapcat statement (nnext s))))))]
+      while [(list 'loop (raw a) nil (list 'do (binding [*passed* false] (vec (mapcat statement (nnext s))))) 0)]
       (undef st-undef) []
-      trap [(if (= 1 a) (trap b) (list 'when (raw a) (list 'do [(trap b)])))]
-      when [(list 'when (raw a) (list 'do (vec (mapcat statement (nnext s)))))]
-      while [(list 'loop (raw a) nil (list 'do (vec (mapcat statement (nnext s)))) 0)]
       (refuse :word "no node for " (k/pr-data s)))))
 
 (defn- temp-types "The type of each name of an instruction's statements, u64 when it is given values of several; GIVEN, those that are there before." [ss & [given]]
@@ -820,6 +834,60 @@
                         (assoc m n (if (or (not (contains? m n)) (= t (m n))) t 'u64)))
                       m))
           (or given {}) (mapcat tree ss)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the checks already passed (mach-speed-1223): a row's trap whose condition reads cells and numbers alone, or a store's kept check at an
+;; address of cells and numbers, that every path into it has passed with none of the cells it reads written since, is not made again
+
+(defn- known-lets "E with each name an earlier let of the instruction gave, LETS {N EXPRESSION}, put in for it." [lets e]
+  (cond (and (seq? e) (= 'tmp (first e))) (get lets (second e) e)
+        (seq? e) (apply list (map #(known-lets lets %) e))
+        :else e))
+
+(defn- checks-step
+  "The walk over the statement S: [STATE PASSED], STATE {:facts :done :lets}, :facts the checks known passed ([:trap CONDITION] and [:kept
+  BYTES ADDRESS]), :done the cells the instruction has set so far (a read of one is of its value before the instruction: no such check is
+  known), PASSED whether S's check is among :facts. Within a `when` or a `while` nothing is known passed, and what it may set is forgotten after it."
+  [{:keys [facts done lets] :as st} s]
+  (let [forget (fn [st cs] (let [cs (set cs) st (update st :done into cs)]
+                             (if (= *mutant* :checks-forever) st
+                               (update st :facts (fn [fs] (into #{} (remove #(seq (set/intersection cs (reads (peek %))))) fs))))))
+        usable (fn [e] (and (pure? e) (empty? (temps e)) (not-any? done (reads e))))]
+    (case (first s)
+      let (let [[_ [_ n] e] s e (known-lets lets e)] [(if (and (pure? e) (empty? (temps e))) (assoc-in st [:lets n] e) (update st :lets dissoc n)) false])
+      (set put) [(forget st [(second s)]) false]
+      undef [(forget st (rest s)) false]
+      (when while) [(assoc (forget st (sets s)) :lets {}) false]
+      trap (let [[_ c] s e (known-lets lets c)]
+             (if (and (not= 1 c) (usable e)) (let [k [:trap e]] [(update st :facts conj k) (contains? facts k)]) [st false]))
+      st (let [[_ t a] s e (known-lets lets a)]
+           (if (usable e) (let [k [:kept (type-bytes t) e]] [(update st :facts conj k) (contains? facts k)]) [st false]))
+      [st false])))
+
+(defn- checks-walk
+  "The instruction X's statements SS from the checks FACTS known passed before it: [PASSED OUT], PASSED a boolean a statement, OUT the checks known
+  passed after it. A call and a system call forget them all, merely conservatively: the kept ranges are the program's own statics, which do
+  not change while it runs, and what mmap and mprotect permit is crt's, checked at the store itself."
+  [facts x ss]
+  (let [[st passed] (reduce (fn [[st ps] s] (let [[st p] (checks-step st s)] [st (conj ps p)])) [{:facts facts :done #{} :lets {}} []] ss)]
+    [passed (if (and ('#{call host} (first (:end x))) (not= *mutant* :checks-through-calls)) #{} (:facts st))]))
+
+(defn- passed-checks
+  "The checks known passed before each instruction of ENTRY's function, {ADDRESS FACTS}: a must walk, from nothing at the entry, at each place a
+  jump through a register may land on (whose paths in the walk cannot all see) and at one no instruction of the function goes to."
+  [insn {:keys [bodies] :as fs} flows entry]
+  (let [b (vec (get bodies entry))
+        ;; not goes-on's: it says where an instruction goes on, not that a place has paths in this walk cannot see (a function's entry, a jump through a register's cases)
+        landings (into #{entry} (when-not (= *mutant* :checks-landing)
+                                  (for [a b :let [x (insn a) [w g] (:end x)] :when (and (= 'goto w) (not (integer? g))) l (:local x)] l)))
+        ;; the paths in as goes-on says them: a place of its own function (one it goes on to as another function is no path in)
+        preds (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (for [[g f] (goes-on fs entry (insn a)) :when (nil? f)] g))) {} b)
+        out-of (fn [in a] (let [f (get in a)] (if (= f :all) :all (second (checks-walk f (insn a) (:ss (flows a)))))))
+        meet (fn [outs] (let [known (remove #{:all} outs)] (if (seq known) (reduce set/intersection known) :all)))]
+    (loop [in (into {} (for [a b] [a (if (or (landings a) (empty? (preds a))) #{} :all)]))]
+      (let [outs (into {} (for [a b] [a (out-of in a)]))
+            in' (into {} (for [a b] [a (if (or (landings a) (empty? (preds a))) #{} (meet (map outs (preds a))))]))]
+        (if (= in in') (into {} (for [[a f] in] [a (if (= f :all) #{} f)])) (recur in'))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a function's command
@@ -846,6 +914,7 @@
         jumped (into #{} (for [a b :let [x (insn a) f (follows a)] g (goes-to x) :when (and (label g) (or (not= g f) (:local x) (= 'br (first (:end x)))))] g))
         jumped (if (= entry (first b)) jumped (conj jumped entry))
         number (:fn *g*)
+        passed (passed-checks insn fs flows entry)
         give (fn [cs] (vec (mapcat (fn [c] (let [p (cell c)]
                                              (if (vector? p) [(list 'x (list 'ew (list 'wst "u128" (state c) (list 'wld "u128" (mem p 0)))))] [(keep-word c (list 'il p))])))
                                    (filter (set cs) cells))))
@@ -864,7 +933,7 @@
                    (concat
                     (when (jumped a) [(list 'lab (label a))])
                     (for [c cells :when (need c)] (to-place (saved c) (if (wide-cell? c) (list 'wld "u128" (mem (cell c) 0)) (list 'il (cell c)))))
-                    (mapcat statement ss)
+                    (let [[ps] (checks-walk (get passed a #{}) x ss)] (mapcat (fn [s p] (binding [*passed* p] (statement s))) ss ps))
                     (when-not (stops? x)
                       (case w
                         nil (go next f)

@@ -31392,6 +31392,27 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   through a register, over every function that may be there. No ABI is taken for granted. A flag is no function's: after a call and at an entry it has no value, and an
   instruction that reads it there is refused (`undefined`).
 - **A write that nothing reads is not made**, a flag's or a register's, unless its expression loads or may fault.
+- **A check already passed is not made again** (mach-speed-1223): a row's trap whose condition reads cells and numbers alone (arm64's
+  `sp-base`), or a store's kept check at an address of cells and numbers (the lets of the instruction put in), that every path into the
+  instruction has passed, with none of the cells it reads written since. A must walk over the function, from nothing at its entry, at a place a
+  jump through a register may land on and at one no instruction goes to. Forgotten: at a write of a cell it reads (and within the
+  instruction, where a read of a cell written before it is of the value before), at a `when` or a `while` (nothing is known passed within it,
+  and what it may set is forgotten after it), and at a call and a system call. The last is merely conservative: `kept?` holds a store against
+  the program's own static ranges, which do not change while it runs, and what `mmap` and `mprotect` permit is crt's, checked at the
+  store itself and never left out.
+  Fixtures `mach-arm64-checks*.s` and `:counts` (the times the text holds a check's words); controls `:checks-forever`,
+  `:checks-through-calls`, `:checks-landing`. On the six programs of mach-speed's table the evaluator's steps fall by 23% at -O0 (divide's
+  loop checks nothing) and 1% at -O1, the text by 15 to 19% of its lines.
+- **An integer word by a number that changes nothing is its operand** (mach-speed-1223): a shift by 0, an addition, a subtraction, an or or
+  an xor of 0, an and of every bit of its type, of 64 bits at most, made as `node` makes the operand as the type (`identity-word?`). The
+  operand is still read, so no read is left out; and the fold is the nodes', after every walk over the table's words (undefined-at, the flow,
+  the checks above), so what they see of a word, its undefined bits among it, is as before. Fixture `mach-arm64-identity.s` (`:lines`, 724
+  lines before, 718); control `:fold-any-and`. On mach-speed's six, after the checks: steps -10% at -O0 and -5% at -O1, the text -2% of its
+  lines; both cuts together -31% of the steps at -O0 (all.cO0.75 2,160,323 to 1,495,083), -6% at -O1, and -17% to -21% of the lines.
+- **The text's size** (mach-speed-1223, measured, not cut): at the tip, 1.0 to 1.5 KB of text a machine instruction (12 to 18 lines, 10
+  to 13 operations; the six of mach-speed's table, 553 to 3,960 instructions); an operation's line is some 100 bytes, of which the
+  indentation is 15 to 19%, `:type` 21 to 24% and `:id` 10%, some half of the text (the printer's form, not the lowering's operations),
+  and `:attrs` 21 to 22%. Shortening the form is the core text's printer's and this SPEC's, left for later (main's ruling, 2026-12-23).
 - **A number a block's earlier instructions made is known** (`auipc` and `addi`, then `jalr`): the call is then a direct one. Not after a call, and
   not where the place is entered from elsewhere.
 - **An entry in a function's middle** (`asm/entered`'s, a symbol, a place found through a known number) is on purpose a function of its own: what
@@ -31498,6 +31519,18 @@ mapped for writing not kept, an atomic store into `.rodata`, places taken for ca
 rounded before the addition, a shift's last bit not kept; exceptions that a call forgets, too small judged before rounding, a quotient's remainder forgotten, exceptions kept where nothing
 reads them (the text's length), down taken for up, what is too great infinite in every mode, a zero sum positive when rounding down, frm not read; mmap's and mprotect's permissions not handed on to crt, the code's execution taken away unasked, a call of an unknown number taken for no mprotect,
 and infinity by zero with a NaN added not invalid. Row 12's three are on the amd64 and arm64 files too, held to each program's own verdict; so are signals' three (§44.10), on all three files.
+
+**What a run compared** (main's rule 5, mach-speed-1223): each judgment counts the reference it held its run to, the bytes and lines of output
+(a passing program's standard output, `:state's` and `:values'` words, a trap's words, a refusal's) and the statuses; one that passes having compared
+nothing fails (`nothing of its reference compared`), and so does a check whose runs compared nothing at all. The summary says it: `reference compared in N
+runs, B bytes in L lines and S statuses, Z compared nothing`. The reference has controls of its own, on each of the three files: a judge that passes what
+it never read (`:judge-unread`), a program's output in its header changed (`{:stdout [A B]}`) and the state's record changed (`{:record [A B]}`), the
+last two failing on the core and, where it runs, on the processor. The controls write into `WORK/controls/`, so that what the programs' runs leave
+in `WORK` is theirs.
+What a program writes is held to its header's output whatever its verdict: equal for `:pass` and `[:ends S]`; for `[:traps W]` equal where the
+processor ends by a signal there too (its status above 128), else a beginning of it, the processor going on where the core traps (`another
+output before its trap`; `mach-arm64-trap-out.s`, which writes before a trap of both, and its control `{:stdout [A B]}`). A verdict whose
+words are empty, `[:traps ""]` or a refusal's, which any run holds, is refused by name (the control `{:verdict V}`, a program judged by another).
 
 **The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
 by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20
