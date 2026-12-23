@@ -15748,6 +15748,11 @@ and never linked:
 | no-align | an atomic access's alignment check left out | atomics#12 to 15, 19, 21, 26 |
 | cas-always | cmpxchg storing whatever value it found | atomics#6, 7 |
 
+**Two stale rows** of wasm-flat-controls.txt, found by this step's controls run and the same at main 84344c22b0 (a clean checkout,
+the two mutants alone): chain-frames no longer fails deep#1, whose line a program that then dies keeps since the harness flushes a
+line a command (88069f9d7d); and no-sat fails simd#24 too, q15mulr's row that 73e7350e3f added, whose product saturates. The rows
+are now deep#2, 3 and simd#12, 13, 24.
+
 ### 22.18 Decisions the fourth step adds (CR11-W43 to CR11-W46), not ruled: what is built carries the recommended option
 
 **CR11-W43: Wasm's atomics with one thread.**
