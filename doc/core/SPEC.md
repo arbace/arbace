@@ -27132,6 +27132,8 @@ which `arbace.kernel.c` raises). It knows no instruction set.
 - **A jump or a call through a register** goes to a function that finds the address among: the functions, the symbols but the assembler's own
   (`.L...`), and the addresses the caller of `program` adds (the judge: each word of 64 bits in the data that is an instruction's address). Any other
   address traps by name.
+- **The next instruction** is at the address after this one's own bytes, whatever the unit has next; where none is decoded there, the program
+  traps by name.
 - **A switch** jumps through a table. Before that function is asked, a jump through a register in a function that has a name is compared with the
   places of its own function that something names: a symbol, the assembler's own among them, `asm/entered`'s, one of the added addresses.
   Each is a successor, so what it reads is wanted at the jump. The table itself is not read: whatever it holds, differences or
@@ -27160,8 +27162,9 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
 - **rv64i's 44 programs**: 19 end as their header says; 4 end by the same trap with the core's one status; 3 use a system call that is not handed
   on (`clone`, `openat`, `futex`); 1 holds an instruction as data; 1 stores into `.rodata`, which this Linux allows; 16 are refused: 13 for the
   floats' exceptions or modes, 3 for D4.
-- three programs of its own: a call through memory, two switches (a table of differences, one of addresses), and a function that returns
-  elsewhere, which must trap.
+- five programs of its own: a call through memory, two switches (a table of differences, one of addresses), a function that returns
+  elsewhere, which must trap, a section whose last instruction goes on into bytes that are no code, which must too, and a call that is its
+  section's last instruction, whose callee reads the return address.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
 successors swapped, a
