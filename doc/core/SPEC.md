@@ -26288,8 +26288,9 @@ test/core/kernel/mlir-flat-diff.list's seeds. The one seed today is int 169, fau
   mliri cannot read, put beside them, must be told by it (a656's R4).
 
 The seed reaches few operations: one operand pair, so `--break arith.divsi`, `:signed-compare`, `:switch` and
-`semantic@mlirflat_mulh` (mulh's low limbs are 1·1, the carry 0 either way) catch nothing on it. A second kept seed would need a
-mutant of mliri's own for each operation it holds, which mliri has only for mulsi_extended; the wider reach is the random runs'.
+`semantic@mlirflat_mulh` (mulh's low limbs are 1·1, the carry 0 either way) catch nothing on it. A second kept seed could take mliri's
+`--break OP` (any operation's first result broken, interp.ae's `broken`) as its control; none is kept, since the wider reach is
+the random runs' and the kept seed is the cure's witness, not a census of the operations.
 
 The other two routes' plants:
 - **the evaluator**: the seed's row in mlir-flat-sample.list, and mlir-flat-controls.list's row `mulsi-hi-from-lo`. Under that
