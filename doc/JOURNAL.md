@@ -1928,3 +1928,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Three readings** found 12 faults on the way; all are cured, each with a row that failed first and a mutant.
 - **A named limit:** two children that end in the same moment while both are being waited for may be taken in either order.
 - **Owed for the final proofs:** the C crop's essential run ahead of time, and every key built from the C runtime.
+
+## 2026-12-23 10:56 UTC: Random Wasm modules over every road (wasm-diff-1223)
+
+- **The harness:** `bin/core-kernel wasm-diff` writes seeded modules that are valid by construction, in eleven families (control flow, memory, numbers, SIMD, garbage-collected objects, exceptions, growing memory, reads held over calls and their mixtures). Wasm's own machine gives the expected results; the evaluator, the compiled units and the flat dialect, evaluated and native, are judged against them. A crash, a missing row or a route that judged nothing is a fault.
+- **One silent fault, cured:** in compiled units an earlier operand's trap could be overtaken by a later operand's, or by the form's own check: an indirect call, a call through a reference, `select`, and `array.new` with a value. Go orders only the calls of one expression, so these operands are now bound first, in order; the speed is the same (0.615 s and 0.618 s). Four of the 19 forms were wrong; each has a row now.
+- **Also cured:** a list whose units were all refused built no driver and so gave no rows; SIMD constants compile.
+- **3,300 modules in all, 300 a family and more for the collected ones:** 0 faults after the cures. The native road refuses collected objects by name.
+- **Read by a second agent,** which found three blind spots of the judge; each has a control now.
+- **Owed for the final proofs:** core-wasm whole, core-wasm-flat's controls at the merged code, the other crops' compiled samples (their compiler file changed; their output should not).
