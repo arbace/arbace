@@ -613,9 +613,10 @@
     (when-not (:complete r) (machine! "an incomplete aggregate initialized"))
     (vec (remove unnamed-bits? (:members r)))))
 
+(defn anonymous? "Whether member m has no name in C; a raiser that gives it one marks it :anon." [m] (or (nil? (:name m)) (boolean (:anon m))))
 (defn sub-named? "Whether member m is named nm, or an anonymous one holding nm." [m nm]
   (or (= nm (:name m))
-      (and (nil? (:name m)) (#{:struct :union} (:k (chk/unq (:t m)))) (boolean (some #(sub-named? % nm) (subs-of (chk/unq (:t m))))))))
+      (and (anonymous? m) (#{:struct :union} (:k (chk/unq (:t m)))) (boolean (some #(sub-named? % nm) (subs-of (chk/unq (:t m))))))))
 
 (defn sub-index "The position among subs-of u of the member named nm, or of the anonymous one holding it." [u nm]
   (let [ms (subs-of u) at (fn [p] (first (keep-indexed (fn [j m] (when (p m) j)) ms)))]
@@ -751,18 +752,25 @@
 
 (defn init-els
   "An initializer list operation's elements from position `from` (a compound literal's 2: its type stands at 1): its values vs
-  in order, each designator {:desig PATH} before the one it designates, PATH member names (strings), indices and ranges [LO HI]."
+  in order, each designator {:desig PATH} before the one it designates, PATH member names (strings), indices and ranges [LO HI].
+  An index is a constant expression: the checker's value of it, `[0 ... (1 << 4) - 1]`, an enumerator's; else a literal's."
   [a vs from]
   (let [d (:c.data a) n (long (or (:c.n a) (+ from (count vs))))
-        idx (fn [x] (cond (integer? x) (long x) (instance? Character x) (long (int (.charValue ^Character x))) :else (machine! "a designator of no literal")))
-        path (fn [x] (cond (keyword? x) [(name x)]
-                           (and (seq? x) (= 'at (first x))) (mapv #(cond (keyword? %) (name %) (vector? %) (mapv idx %) :else (idx %)) (rest x))
-                           :else (machine! "a form in an initializer list")))]
+        idx (fn [x at] (let [v (cs/undatum (:v (get-in a [:c.sub at])))]
+                         (long (or (when (integer? v) v) (lit-number x) (machine! "a designator of no constant")))))
+        path (fn [x i] (cond (keyword? x) [(name x)]
+                             (and (seq? x) (= 'at (first x)))
+                             (vec (map-indexed (fn [j y] (let [at [i (inc (long j))]]
+                                                           (cond (keyword? y) (name y)
+                                                                 (vector? y) (vec (map-indexed (fn [k z] (idx z (conj at k))) y))
+                                                                 :else (idx y at))))
+                                               (rest x)))
+                             :else (machine! "a form in an initializer list")))]
     (loop [i (long from) xs (seq vs) out []]
       (cond
         (>= i n) (if xs (machine! "an initializer list's values and data apart") out)
         (contains? d i) (let [x (cs/undatum (get d i))]
-                          (recur (inc i) xs (if (cprint/directive? x) out (conj out {:desig (path x)}))))
+                          (recur (inc i) xs (if (cprint/directive? x) out (conj out {:desig (path x i)}))))
         (nil? xs) (machine! "an initializer list's values and data apart")
         :else (recur (inc i) (next xs) (conj out (first xs)))))))
 
@@ -774,9 +782,12 @@
   (assoc ps k x))
 
 (defn vec-arr "Type t, a vector as the array of its lanes (the builder's vec-as-array)." [t]
-  (let [u (chk/unq t)] (if (= :vector (:k u)) {:k :array :of (chk/unq (:of u)) :n ((:lanes (:init *ctx*)) u) :vector true} u)))
+  (let [u (chk/unq (un t))] (if (= :vector (:k u)) {:k :array :of (chk/unq (:of u)) :n ((:lanes (:init *ctx*)) u) :vector true} u)))
 
 (declare fill-list fill-into)
+
+(defn element-effects? "Whether an initializer list's element, a value or a list, has effects." [x]
+  (if (:init-list x) (boolean (some element-effects? (remove :desig (:els x)))) (boolean ((:effects? (:init *ctx*)) x))))
 
 (defn fill-one
   "The first of elements els as type t's node (for an aggregate with its braces elided as many as it takes): [NODE REST]."
@@ -806,18 +817,19 @@
       (let [_ (when-not (string? d) (machine! "an index designator of a struct"))
             j (sub-index u d) m (nth (subs-of u) j)
             ps (if (= :union (:k u)) (do (when (some node-effects? (vals (dissoc ps j))) (machine! "an initializer with effects overwritten")) (select-keys ps [j])) ps)]
-        {:tree (fill-sub ps j (:t m) (if (nil? (:name m)) path (rest path)) x)})
+        {:tree (fill-sub ps j (:t m) (if (anonymous? m) path (rest path)) x)})
       :array
       (let [[lo hi] (if (vector? d) d [d d])]
         (when (string? d) (machine! "a member designator of an array"))
-        (when (and (< (long lo) (long hi)) (or ((:effects? (:init *ctx*)) x) (:init-list x))) (machine! "a range designator of a list or of effects"))
+        (when (and (< (long lo) (long hi)) (element-effects? x)) (machine! "a range designator's value with effects"))
         {:tree (reduce (fn [ps j] (fill-sub ps j (:of u) (rest path) x)) ps (range lo (inc (long hi))))})
       (machine! "a designator into a scalar"))))
 
 (defn fill-list
   "Elements els into aggregate type u: [NODE REST]. braced: the list is u's own braces (a designator applies; :anon, an
-  anonymous member's, only to its own members); else its braces are elided, and a designator ends it."
-  [u els braced]
+  anonymous member's, only to its own members); else its braces are elided, and a designator ends it. parts: what an anonymous
+  member holds already (`{.b = 1, .x = 2, .c = 3}`, b and c its own)."
+  [u els braced & [parts]]
   (case (:k u)
     :array
     (let [n (:n u)]
@@ -833,7 +845,7 @@
             :else (let [[x rst] (fill-one (:of u) els)] (recur (seq rst) (inc i) (put-sub ps i x)))))))
     (:struct :union)
     (let [ms (subs-of u) union? (= :union (:k u))]
-      (loop [els (seq els) i 0 ps {}]
+      (loop [els (seq els) i 0 ps (or parts {})]
         (let [e (first els)]
           (cond
             (nil? els) [{:tree ps} nil]
@@ -843,11 +855,13 @@
                 [{:tree ps} els]
                 (let [_ (when-not (string? d) (machine! "an index designator of a struct"))
                       j (long (sub-index u d)) m (nth ms j)]
-                  (if (nil? (:name m))
+                  (if (anonymous? m)
                     ;; the elements after it go on in the anonymous member
-                    (let [[x rst] (fill-list (chk/unq (:t m)) els :anon)]
-                      (when (get ps j) (machine! "an anonymous member initialized in parts"))
-                      (recur (seq rst) (if union? (count ms) (inc j)) (put-sub (if union? {} ps) j x)))
+                    (let [old (get ps j)
+                          _ (when (and old (nil? (:tree old))) (machine! "a designator into a value"))
+                          _ (when (and union? (some node-effects? (vals (dissoc ps j)))) (machine! "an initializer with effects overwritten"))
+                          [x rst] (fill-list (chk/unq (:t m)) els :anon (:tree old))]
+                      (recur (seq rst) (if union? (count ms) (inc j)) (assoc (if union? {} ps) j x)))
                     (recur (next (next els)) (inc j) (:tree (fill-into u {:tree ps} (:desig e) (second els))))))))
             (or (>= i (count ms)) (and union? (pos? i))) [{:tree ps} els]
             :else (let [[x rst] (fill-one (:t (nth ms i)) els)] (recur (seq rst) (inc i) (put-sub ps i x)))))))
