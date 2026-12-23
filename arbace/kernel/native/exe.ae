@@ -591,6 +591,12 @@
     "fegetround" [0 :i #(do (word! env-round) (i! '(movq (reg rax) (mem {:base rdx})) '(shlq (reg rax) (imm 10))) (ret! :rax))]
     "__fesetround" [1 :i #(do (arg! 'rax 0) (i! '(shrq (reg rax) (imm 10)) '(andl (reg eax) (imm 3)))
                               (round!) (i! '(movl (reg eax) (imm 0))) (ret! :rax))]
+    ;; <fenv.h>'s: an executable's units have the four modes (round! turns both), where ci refuses all but to nearest (CS34 (a)):
+    ;; -1 for an argument that is none of x86's four, as musl's
+    "fesetround" [1 :i #(let [bad (label!)]
+                          (arg! 'rax 0) (i! '(testl (reg eax) (imm -3073))) (jcc! "ne" bad)
+                          (i! '(shrl (reg eax) (imm 10))) (round!) (i! '(movl (reg eax) (imm 0))) (ret! :rax)
+                          (deflabel! bad) (i! '(movq (reg rax) (imm -1))) (ret! :rax))]
     "fegetenv" [1 :i #(do (arg! 'rcx 0) (word! env-round)
                           (i! '(movq (reg rax) (mem {:base rdx})) '(shlq (reg rax) (imm 10)) '(orq (reg rax) (imm 0x37f)) '(movw (mem {:base rcx}) (reg ax)))
                           (flags!) (arg! 'rcx 0)
@@ -936,6 +942,10 @@
     (let [opname (k/op-name op) as (into {} (for [[a v] (:attrs (k/op-opts op))] [a (if (or (string? v) (symbol? v)) (n/nm v) v)])) [res] (nth op 1)]
       (when (= "libatomic" (:order as))
         (refuse opname nil "an access to an atomic object the machine reads or writes by no one instruction (libatomic's lock in gcc)"))
+      ;; machine code's threads (§44.11): side by side here, a store-conditional would have to be a compare-and-swap against what its
+      ;; load-reserved read; the lowering's is the evaluator's, where one thread runs at a time
+      (when (= "threads" (:order as))
+        (refuse opname nil "a thread of machine code: its store-conditional needs a compare-and-swap here, which the native executable has not (§44.11)"))
       (n/spill-all!)
       (let [r ((:atomic! *target*) opname as (or (atomic-types (:ty as "p")) (refuse opname nil "no atomic access of the type " (:ty as))) (mapv n/slot-of (nth op 3)))]
         (when res (slot-st! r (n/slot-of res))))
