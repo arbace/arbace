@@ -1140,6 +1140,11 @@ wrongly, the 260 right ones `test/cpp/codegen/expression-operands.cpp`). Eleven 
 
 What only names a reference or a pointer to a class makes no object of it, and is judged so (`test/cpp/codegen/named-types.cpp`).
 
+Of the standard headers, `<memory>`, `<any>` and `<map>` are compared whole with g++ (`hdr-memory.cpp`, `hdr-any-map.cpp`). Open, refused
+by name: `std::variant<int, std::string> v = "abc"` ("no viable function among 0") and `std::visit` (an `if constexpr` condition not
+evaluated). Not yet compared: `<optional>`, run only in one program with `<variant>`, and `<functional>` and `<chrono>`, whose programs
+had not been generated after 500 s on a loaded host.
+
 The reverse, `A{1}` of an array type, counts as ill-formed and is not. `__is_constructible(D, B)`, where D inherits the constructors
 of its base B, is 1 and should be 0 ([over.match.funcs.general]/8): D's implicit copy constructor is chosen.
 Traits still wrong, as they were (`<type_traits>` against g++ 15.2): `__is_trivially_copyable` is 0 for a class whose copy constructor
