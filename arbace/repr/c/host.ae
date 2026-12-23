@@ -252,6 +252,17 @@
   `gcc -dM -E` less the same without it (its header says how it was made). Absent: no option is modelled by it."
   (delay (or (edn-data "test/c/gcc-macros.edn" false) {})))
 
+(def gxx-macros
+  "g++ 15.2's answer for C++ (D6): test/cpp/gxx-macros.edn, gcc-macros' form, each spelling's `g++ -dM -E` difference;
+  for a spelling it has not checked, C++ takes gcc's."
+  (delay (or (edn-data "test/cpp/gxx-macros.edn" false) {})))
+
+(defn- macro-data
+  "The -dM answers `lang`'s read takes the spelling `o` from: g++'s for :cpp where it checked `o`, else gcc's."
+  [lang ^String o]
+  (let [g @gxx-macros]
+    (if (and (= lang :cpp) (contains? (:checked g) o)) g @gcc-macros)))
+
 (defn gcc-record
   "The record of gcc 15.2 that the spelling `o` names, as gcc's option lookup finds it: {:name :rec :negative :arg} (:arg a
   Joined option's text after its name), or nil. The exact name first, then the longest Joined name that begins it; -fno-X,
@@ -303,6 +314,11 @@
    ["-fno-builtin" :modelled #{:c :cpp} "no plain builtin (arbace.c.run/read-unit's :no-builtin)"]
    ["-fbuiltin" :modelled #{:c :cpp} "the default, builtins on"]
    [#"-fexec-charset=.+" :modelled #{:c} "the read judges no character constant (:exec-charset); the run route refuses it"]
+   ;; C++'s own route (D6): the options bin/lib/cppi/lists.bash's run lists keep (cppi_opts) and the native parser reads
+   [#"-f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates)"
+    :modelled #{:cpp} "C++'s run lists keep them (cppi_opts): clang's route is given them, ours models -fexceptions, -fno-exceptions
+    and -fstrict-enums (cppi_route_modelled), the macros' recorded deltas (cpp/target/dialect.edn) follow them"]
+   [#"-fconcepts|-fcoroutines|-fmodules-ts|-fmodules" :modelled #{:cpp} "C++'s route: implied by the standard, or the modules' lexer"]
    ;; refused: the arithmetic (D5: not modelled by macros alone)
    [#"-ffast-math|-Ofast|-ffinite-math-only|-fno-signed-zeros|-fno-trapping-math|-fassociative-math|-freciprocal-math|-funsafe-math-optimizations|-fno-math-errno|-fcx-limited-range|-fcx-fortran-rules|-fsingle-precision-constant|-fno-fp-int-builtin-inexact"
     [:refused :fp] #{:c :cpp} "gcc's arithmetic rewritten past IEEE's (common.opt), and its macros (cppbuiltin.cc 108-124)"]
@@ -312,7 +328,7 @@
     [:refused :fp] #{:c :cpp} "the evaluation's precision or x87's library of long double changed"]
    [#"-mno-sse|-mno-sse2|-mgeneral-regs-only" [:refused :layout] #{:c :cpp} "floating values passed without SSE's registers"]
    ;; refused: instrumentation
-   [#"-finstrument-functions.*|-fsanitize.*|-fprofile-arcs|-ftest-coverage|--coverage|-fprofile-generate.*|-fcondition-coverage|-fpath-coverage|-pg|-p|-mfentry.*|-mrecord-mcount|-mnop-mcount|-minstrument-return=.*|-mrecord-return"
+   [#"-finstrument-functions.*|-f(no-)?sanitize.*|-fprofile-arcs|-ftest-coverage|--coverage|-fprofile-generate.*|-fcondition-coverage|-fpath-coverage|-pg|-p|-mfentry.*|-mrecord-mcount|-mnop-mcount|-minstrument-return=.*|-mrecord-return"
     [:refused :instr] #{:c :cpp} "calls the program does not make (__cyg_profile_func_enter, the sanitizers', mcount)"]
    ;; refused: which diagnostics are errors
    [#"-Werror|-Werror=.*|-Wno-error=.*|-Wfatal-errors|-fmax-errors=.*" [:refused :status] #{:c :cpp}
@@ -383,34 +399,41 @@
 
 (defn- own-option
   "file-config's own branches' verdict on the spelling `o` (the standard, the macros, the searches, -O's levels, the char
-  and bit-field signedness, -fpreprocessed), or nil."
-  [^String o]
-  (let [m {:verdict :modelled :rule :file-config :why "file-config's own branch"}]
+  and bit-field signedness, -fpreprocessed), or nil; for :cpp the standard is one of g++'s (arbace.repr.cpp.host)."
+  ([^String o] (own-option o :c))
+  ([^String o lang]
+  (let [m {:verdict :modelled :rule :file-config :why "file-config's own branch"}
+        std? (if (= lang :cpp) (requiring-resolve 'arbace.repr.cpp.host/canonical-std) canonical-std)]
     (cond (.startsWith o "-std=")
-          (if (canonical-std (subs o 5)) m {:verdict :refused :rule :std :why (refusal-words :std o nil)})
+          (if (std? (subs o 5)) m {:verdict :refused :rule :std :why (refusal-words :std o nil)})
           (#{"-ansi" "-trigraphs" "-fpreprocessed" "-funsigned-char" "-fno-signed-char" "-fsigned-char" "-fno-unsigned-char"
              "-funsigned-bitfields" "-fno-signed-bitfields"} o) m
-          (re-matches #"-[DUI].*|-isystem.*|-iquote.*|-idirafter.*|--?embed-dir(ectory)?(=.+)?|-O([sgz]|[0-9]+)?" o) m)))
+          (re-matches #"-[DUI].*|-isystem.*|-iquote.*|-idirafter.*|--?embed-dir(ectory)?(=.+)?|-O([sgz]|[0-9]+)?" o) m))))
 
 (defn option-verdict
   "The allow-list's verdict on the option spelling `o` (one word; a Separate option's argument apart) for `lang`'s read (:c
   by default): {:verdict :modelled|:taken|:refused :rule R :why W}, :refused's :why the refusal's words. unmodelled-options
   first (its rows and words, crops-silent-2's), then file-config's own branches (own-option), then option-rules; a
-  :macros row is :modelled when gcc-macros records the spelling, taken when it records no change for it, else refused."
+  :macros row is :modelled when gcc-macros (g++'s for :cpp, gxx-macros) records the spelling, taken when it records no change
+  for it, else refused. A record of the other language alone is taken (gcc warns and ignores it)."
   ([^String o] (option-verdict o :c))
   ([^String o lang]
    (or (some (fn [[m kind langs why]]
                (when (and (contains? langs lang) (if (string? m) (= m o) (re-matches m o)))
                  {:verdict :refused :rule kind :why (refusal-words kind o why)}))
              unmodelled-options)
-       (own-option o)
-       (let [rec (gcc-record o)]
-         (or (some (fn [[m v langs why]]
+       (own-option o lang)
+       (let [rec (gcc-record o)
+             md (macro-data lang o)]
+         (or ;; a record of the other language's alone: gcc warns that it is not this language's, and ignores it
+             (when (and rec (not (contains? (:langs (:rec rec)) lang)))
+               {:verdict :taken :rule :T-X :why "another language's option: gcc warns and ignores it"})
+             (some (fn [[m v langs why]]
                      (when (and (contains? langs lang) (rule-matches? m o rec))
                        (cond (= v :modelled) {:verdict :modelled :rule :modelled :why why}
-                             (= v :macros) (if (contains? (:macros @gcc-macros) o)
+                             (= v :macros) (if (contains? (:macros md) o)
                                              {:verdict :modelled :rule :macros :why why}
-                                             (if (contains? (:checked @gcc-macros) o)
+                                             (if (contains? (:checked md) o)
                                                {:verdict :taken :rule :T-M :why "gcc's -dM: no macro changes (test/c/gcc-macros.edn)"}
                                                {:verdict :refused :rule :macros :why (refusal-words :macros o why)}))
                              (= :taken (first v)) {:verdict :taken :rule (second v) :why why}

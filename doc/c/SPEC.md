@@ -2820,8 +2820,12 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     (`-std=c++20`); a Separate option without its argument; an option no row names, or not gcc's.
   The last spelling of one variable wins (D3: `-O2 -O0` is `-O0`, `-mfpmath=387 -mfpmath=sse` is SSE's, `-fwrapv -fno-wrapv`
   is neither), each spelling of an accumulating one counts (`-D`, `-Werror=`); a Separate option takes its next word (`-isystem
-  DIR`, `-MF FILE`, `--param N=V`). The dg route's preprocess tests refuse as its compile tests do. C++'s route uses the same
-  table with its own column (`:cpp`).
+  DIR`, `-MF FILE`, `--param N=V`). The dg route's preprocess tests refuse as its compile tests do. C++'s code generator
+  (arbace.cpp.codegen's `gen-file`, D6) refuses by the same table's `:cpp` column: g++'s standards, C++'s own options
+  (`-fno-rtti`, `-fstrict-enums`, ... the ones its run lists keep), g++'s `-dM` differences (test/cpp/gxx-macros.edn) where they
+  are not gcc's, and an option of C's alone taken, as gcc warns and ignores it (and the other way round). C++'s run lists
+  (bin/lib/cppi/lists.bash's `cppi_opts`) still keep only their named options and drop the rest on both sides: not yet judged
+  by the table.
 - **Two false passes until c-options-1223's records**: torture-execute/eeprof-1.c (`-finstrument-functions`: the option was
   dropped on both sides, gcc's code and ci's both abort, status 134, where the test means exit 0 with its option) and
   torture-execute/pr39501.c (`-ffast-math`, dropped on both sides). Both become refusals with the allow-list's record rows.

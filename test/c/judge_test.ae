@@ -1602,6 +1602,40 @@
                                               "gnu23")))
         "warnings, optimizations, code generation and the defaults")))
 
+(deftest option-allow-list-cpp-and-controls
+  ;; c-options-1223, D6: C++'s column of the same table (g++'s standards, its own options; a C-only option taken as gcc
+  ;; takes it, with a warning) and gen-file's refusal by it; D7's controls: the table with a row dropped gives another verdict
+  (let [v (fn [o lang] (let [r (host/option-verdict o lang)] [(:verdict r) (:rule r)]))]
+    (doseq [[o want] {"-std=c++20" [:modelled :file-config] "-std=gnu++17" [:modelled :file-config] "-std=c23" [:refused :std]
+                      "-fno-rtti" [:modelled :modelled] "-fno-exceptions" [:modelled :modelled] "-fstrict-enums" [:modelled :modelled]
+                      "-fcontracts" [:refused :unknown] "-fsanitize=vptr" [:refused :instr] "-fno-sanitize-recover=vptr" [:refused :instr]
+                      "-Wabi=11" [:taken :T-W] "-fno-early-inlining" [:taken :T-O] "-Wno-c11-c23-compat" [:taken :T-X]
+                      "-funsigned-bitfields" [:refused :layout]}]
+      (is (= want (v o :cpp)) o))
+    (is (= [:refused :std] (v "-std=c++20" :c)))
+    (is (= [:taken :T-X] (v "-fno-rtti" :c)) "gcc warns for C and ignores it")
+    ;; controls: each row is what decides
+    (with-redefs [host/option-rules (vec (remove #(= :warning (first %)) host/option-rules))]
+      (is (= [:refused :unknown] (v "-Wshadow" :c)) "without the Warning class's row"))
+    (with-redefs [host/option-rules (vec (remove #(= "-fwrapv" (first %)) host/option-rules))]
+      (is (= [:taken :T-O] (v "-fwrapv" :c)) "without -fwrapv's row, gcc's Optimization class takes it"))
+    (with-redefs [host/option-rules (vec (remove #(and (instance? java.util.regex.Pattern (first %))
+                                                       (re-matches (first %) "-Wno-int-conversion"))
+                                                 host/option-rules))]
+      (is (= [:taken :T-W] (v "-Wno-int-conversion" :c)) "without the permerrors' row, a warning's"))
+    (with-redefs [host/option-rules []]
+      (is (= [:refused :unknown] (v "-Wall" :c)) "no row: refused, never dropped")))
+  ;; gen-file refuses by the table
+  (let [f (java.io.File/createTempFile "judge-d6" ".cpp" (java.io.File. (str (System/getProperty "user.dir") "/.tmp")))]
+    (spit f "int main() { return 0; }\n")
+    (let [gen (requiring-resolve 'arbace.cpp.codegen/gen-file)
+          refusal (fn [args] (try (gen (.getPath f) "c++17" args) nil
+                                  (catch Exception e [(:codegen/refused (ex-data e)) (.getMessage e)])))]
+      (is (= :option (first (refusal ["-fsanitize=undefined"]))))
+      (is (re-find #"option -fsanitize=undefined: not modelled by our route \(instrumentation" (str (second (refusal ["-fsanitize=undefined"])))))
+      (is (nil? (refusal ["-DX=1" "-fno-exceptions" "-fstrict-enums"]))))
+    (.delete f)))
+
 (deftest option-families-and-arity
   ;; c-options-1223, D3: gcc's options of one variable, the last spelling wins; a Separate option takes its next word
   (let [fc #(host/file-config % "gnu23")]
