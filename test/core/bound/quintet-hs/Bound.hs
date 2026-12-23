@@ -1,14 +1,19 @@
-{-# LANGUAGE AllowAmbiguousTypes, BangPatterns, ConstraintKinds, DataKinds, FlexibleContexts, FlexibleInstances, GHCForeignImportPrim, KindSignatures, MagicHash,
-             RankNTypes, ScopedTypeVariables, TypeApplications, TypeFamilies, UnboxedTuples, UndecidableInstances, UnliftedFFITypes #-}
+{-# LANGUAGE AllowAmbiguousTypes, BangPatterns, ConstraintKinds, DataKinds, DefaultSignatures, FlexibleContexts, FlexibleInstances, GHCForeignImportPrim, KindSignatures, MagicHash,
+             RankNTypes, ScopedTypeVariables, TypeApplications, TypeFamilies, UnboxedTuples, TypeOperators, UndecidableInstances, UnliftedFFITypes #-}
 -- | The Haskell half of the boundary between managed worlds (doc/core/SPEC.md §36.25): the types that cross ('Edge'), the imports a
 -- side declares ('imported') and what it gives out ('exported'). A type is written once, in Haskell; its interface type's text is
 -- compared with the program's signature by the world (go/arbace/coreworlds/haskell.ae), so no value is read at another type.
 --
 -- A value goes out as a /carrier/, forced here to what its type says, by the thread that sends it: every integer an evaluated
--- Int64, a string a 'Str', a list or a tuple a list of carriers, a function a 'Func', a handle or an object itself. A carrier
--- coming in has the same form. The primitives are the world's, by their labels.
+-- Int64 (a u64 a Word64), a string a 'Str', a list or a tuple a list of carriers, an option a list of none or one, a result its tag
+-- (0 ok, 1 err) and its value, an enum its case's index, a record its fields' carriers in order, a function a 'Func', a handle or an
+-- object itself. A carrier coming in has the same form. The primitives are the world's, by their labels.
+--
+-- An enum or a record is the side's own data type: @data Color = Red | Green deriving Generic; instance Edge Color@ crosses as
+-- @(enum [red green])@, @data Point = Point { x :: Int, y :: Int } deriving Generic; instance Edge Point@ as @(record [[x s64] [y s64]])@:
+-- the names, their order and their count are the declaration's own ('named' where a name is not Haskell's).
 module Bound
-  ( Edge, Prim, imported, Export, exported
+  ( Edge (named), Prim, imported, Export, exported
   , Own, Borrow, borrow, Obj, Give (..), Lend (..)
   , ForeignError, foreignWorld, foreignText, ForeignExit
   , enterExport, verdict, raiseForeign, refuse, foreignExit, endCall, kit
@@ -17,7 +22,7 @@ module Bound
 import Control.Concurrent (myThreadId)
 import Control.Exception hiding (TypeError, handle)
 import Data.Array.Byte (ByteArray)
-import Data.Char (ord)
+import Data.Char (ord, toLower)
 import Data.Int (Int8, Int16, Int32)
 import Data.Kind (Type)
 import Data.Text (Text)
@@ -26,6 +31,7 @@ import Data.Typeable
 import Data.Word
 import GHC.Conc (ThreadId (..))
 import GHC.Exts
+import GHC.Generics (C1, Constructor (..), D1, Generic (..), K1 (..), M1 (..), Meta (..), S1, U1 (..), V1, (:*:) (..), (:+:) (..))
 import GHC.IO (IO (..))
 import GHC.Int (Int64 (..))
 import GHC.TypeLits (ErrorMessage (..), KnownSymbol, TypeError, symbolVal)
@@ -44,6 +50,7 @@ foreign import prim "boundary.function" function# :: Any -> Any -> State# RealWo
 foreign import prim "boundary.op" op# :: Any -> State# RealWorld -> (# State# RealWorld, Any #)
 foreign import prim "boundary.call" call# :: Any -> Any -> State# RealWorld -> (# State# RealWorld, Any #)
 foreign import prim "boundary.mine" mine# :: Any -> Any -> State# RealWorld -> (# State# RealWorld, Any #)
+foreign import prim "boundary.unmade" unmade# :: Any -> State# RealWorld -> (# State# RealWorld, Any #)
 foreign import prim "boundary.quiet" quiet# :: Any -> State# RealWorld -> (# State# RealWorld, Any #)
 
 -- | A crossing under way, the world's: what a trap names.
@@ -67,11 +74,22 @@ ret !x = let !c = unsafeCoerce x in pure c
 prim :: Prim -> a -> b -> IO Any
 prim p !x !y = let { !a = unsafeCoerce x; !b = unsafeCoerce y } in IO (\s -> p a b s)
 
--- | A type that crosses: its interface type's text, a value to its carrier (forced), a carrier to a value.
+-- | A type that crosses: its interface type's text, a value to its carrier (forced), a carrier to a value. A data type of the
+-- side's own needs no method: what it is, an enum or a record, is read from its declaration ('Shape').
 class Typeable a => Edge a where
   ty :: String
+  default ty :: Shape (Rep a) => String
+  ty = shapeTy @(Rep a) (named @a)
   put :: Op -> a -> IO Any
+  default put :: (Generic a, Shape (Rep a)) => Op -> a -> IO Any
+  put op a = evaluate a >>= shapePut op . from
   get :: Op -> Any -> IO a
+  default get :: (Generic a, Shape (Rep a)) => Op -> Any -> IO a
+  get op c = shapeGet op c >>= evaluate . to
+  -- | The interface's name of a constructor or a field, from Haskell's: its first letter small, unless the side says otherwise.
+  named :: String -> String
+  named (c : r) = toLower c : r
+  named [] = []
 
 -- integers: every carrier an Int64
 int :: Integral a => a -> IO Any
@@ -91,6 +109,11 @@ instance Edge Int32 where { ty = "s32"; put _ = int; get _ = unint }
 instance Edge Word8 where { ty = "u8"; put _ = int; get _ = unint }
 instance Edge Word16 where { ty = "u16"; put _ = int; get _ = unint }
 instance Edge Word32 where { ty = "u32"; put _ = int; get _ = unint }
+instance Edge Word64 where { ty = "u64"; put _ = ret; get _ c = evaluate (unsafeCoerce c) }
+instance Edge Word where
+  ty = "u64"
+  put _ n = ret (fromIntegral n :: Word64)
+  get _ c = case unsafeCoerce c of (n :: Word64) -> evaluate (fromIntegral n)
 -- | Never wrapped: past s64 the trap.
 instance Edge Integer where
   ty = "s64"
@@ -101,6 +124,10 @@ instance Edge Integer where
 
 instance Edge Bool where { ty = "bool"; put _ = ret; get _ c = evaluate (unsafeCoerce c) }
 instance Edge Double where { ty = "f64"; put _ = ret; get _ c = evaluate (unsafeCoerce c) }
+-- | Haskell's own float32, as it is.
+instance Edge Float where { ty = "f32"; put _ = ret; get _ c = evaluate (unsafeCoerce c) }
+-- | A scalar value: a surrogate is the trap, the world's (a list of Chars is a String, whose type is string).
+instance Edge Char where { ty = "char"; put _ = ret; get _ c = evaluate (unsafeCoerce c) }
 instance Edge ByteArray where { ty = "bytes"; put _ = ret; get _ c = evaluate (unsafeCoerce c) }
 
 -- | A string's carrier: Haskell's characters, a Text, or the world's own text (made into either where it is read).
@@ -170,11 +197,84 @@ instance {-# OVERLAPPABLE #-} Edge a => Edge [a] where
     where go acc [] = pure (reverse acc)
           go acc (x : r) = do { !y <- get op x; go (y : acc) r }
 
--- | Refused by name, at the side's compilation: what has no interface type here (doc/core/SPEC.md §36.25).
-type NotYet (what :: Symbol) = (TypeError ('Text what ':<>: 'Text " crosses no edge of Haskell's world yet (doc/core/SPEC.md 36.25)") :: Constraint)
-instance (Typeable a, NotYet "Maybe (an option)") => Edge (Maybe a) where { ty = ""; put _ _ = malformed; get _ _ = malformed }
-instance (Typeable a, Typeable b, NotYet "Either (a result)") => Edge (Either a b) where { ty = ""; put _ _ = malformed; get _ _ = malformed }
-instance NotYet "Char (send a String, or its code as an Int)" => Edge Char where { ty = ""; put _ _ = malformed; get _ _ = malformed }
+-- | An option: a list of none or one, so that Just Nothing is one.
+instance Edge a => Edge (Maybe a) where
+  ty = "(option " ++ ty @a ++ ")"
+  put _ Nothing = ret ([] :: [Any])
+  put op (Just a) = do { !x <- put op a; ret [x] }
+  get op c = case unsafeCoerce c of { [] -> pure Nothing; [x] -> Just <$> get op x; _ -> malformed }
+
+-- | A result: Right its value, Left its error.
+instance (Edge e, Edge a) => Edge (Either e a) where
+  ty = "(result " ++ ty @a ++ " " ++ ty @e ++ ")"
+  put op r = case r of { Right a -> put op a >>= tagged 0; Left e -> put op e >>= tagged 1 }
+    where tagged :: Int -> Any -> IO Any
+          tagged t !x = do { !k <- int t; ret [k, x] }
+  get op c = case unsafeCoerce c of
+    [t, x] -> do { k <- unint t; if k == (0 :: Int) then Right <$> get op x else Left <$> get op x }
+    _ -> malformed
+
+-- | The value of no information, in an option, a result or a list: the empty tuple (a call that gives nothing has no result).
+instance Edge () where { ty = tuple []; put _ u = u `seq` ret ([] :: [Any]); get _ _ = pure () }
+
+-- | What the declaration of a data type is at the edge: an enum (constructors that hold nothing), a record (one constructor, its fields
+-- named), or refused by name as the side is compiled.
+class Shape (f :: Type -> Type) where
+  shapeTy :: (String -> String) -> String
+  shapePut :: Op -> f p -> IO Any
+  shapeGet :: Op -> Any -> IO (f p)
+
+type NoForm (what :: Symbol) = (TypeError ('Text what ':<>: 'Text ": no interface type (doc/core/SPEC.md 36.28)") :: Constraint)
+
+instance Constructor c => Shape (D1 m (C1 c U1)) where { shapeTy = casesTy @(C1 c U1); shapePut = casesPut; shapeGet = casesGet }
+instance Cases (a :+: b) => Shape (D1 m (a :+: b)) where { shapeTy = casesTy @(a :+: b); shapePut = casesPut; shapeGet = casesGet }
+instance Fields (S1 s f) => Shape (D1 m (C1 c (S1 s f))) where { shapeTy = fieldsTy @(S1 s f); shapePut = fieldsPut; shapeGet = fieldsGet }
+instance Fields (a :*: b) => Shape (D1 m (C1 c (a :*: b))) where { shapeTy = fieldsTy @(a :*: b); shapePut = fieldsPut; shapeGet = fieldsGet }
+instance NoForm "A data type of no constructors" => Shape (D1 m V1) where { shapeTy _ = ""; shapePut _ _ = malformed; shapeGet _ _ = malformed }
+
+-- | An enum's cases, in the declaration's order.
+class Cases f where
+  cases :: [String]
+  caseOf :: f p -> Int
+  caseAt :: Int -> f p
+instance Constructor c => Cases (C1 c U1) where { cases = [conName (M1 U1 :: C1 c U1 ())]; caseOf _ = 0; caseAt _ = M1 U1 }
+instance (Cases a, Cases b) => Cases (a :+: b) where
+  cases = cases @a ++ cases @b
+  caseOf (L1 a) = caseOf a
+  caseOf (R1 b) = length (cases @a) + caseOf b
+  caseAt i = let n = length (cases @a) in if i < n then L1 (caseAt i) else R1 (caseAt (i - n))
+instance NoForm "A constructor that holds a value, one of several (a variant)" => Cases (C1 c (S1 s f)) where { cases = []; caseOf _ = malformed; caseAt _ = malformed }
+instance NoForm "A constructor that holds values, one of several (a variant)" => Cases (C1 c (a :*: b)) where { cases = []; caseOf _ = malformed; caseAt _ = malformed }
+
+casesTy :: forall f. Cases f => (String -> String) -> String
+casesTy name = "(enum [" ++ unwords (map name (cases @f)) ++ "])"
+casesPut :: Cases f => Op -> D1 m f p -> IO Any
+casesPut _ (M1 a) = int (caseOf a)
+casesGet :: Cases f => Op -> Any -> IO (D1 m f p)
+casesGet _ c = M1 . caseAt <$> unint c
+
+-- | A record's fields, in the declaration's order.
+class Fields f where
+  fields :: (String -> String) -> [String]
+  putAll :: Op -> f p -> IO [Any]
+  getAll :: Op -> [Any] -> IO (f p, [Any])
+instance (KnownSymbol n, Edge t) => Fields (S1 ('MetaSel ('Just n) u s l) (K1 i t)) where
+  fields name = ["[" ++ name (symbolVal (Proxy @n)) ++ " " ++ ty @t ++ "]"]
+  putAll op (M1 (K1 a)) = do { !x <- put op a; pure [x] }
+  getAll op (c : r) = do { a <- get op c; pure (M1 (K1 a), r) }
+  getAll _ [] = malformed
+instance (Fields a, Fields b) => Fields (a :*: b) where
+  fields name = fields @a name ++ fields @b name
+  putAll op (a :*: b) = (++) <$> putAll op a <*> putAll op b
+  getAll op cs = do { (a, r) <- getAll op cs; (b, r') <- getAll op r; pure (a :*: b, r') }
+instance NoForm "A constructor whose fields have no names" => Fields (S1 ('MetaSel 'Nothing u s l) f) where { fields _ = []; putAll _ _ = malformed; getAll _ _ = malformed }
+
+fieldsTy :: forall f. Fields f => (String -> String) -> String
+fieldsTy name = "(record [" ++ unwords (fields @f name) ++ "])"
+fieldsPut :: Fields f => Op -> D1 m (C1 c f) p -> IO Any
+fieldsPut op (M1 (M1 a)) = putAll op a >>= settled >>= ret
+fieldsGet :: Fields f => Op -> Any -> IO (D1 m (C1 c f) p)
+fieldsGet op c = do { (a, _) <- getAll op (unsafeCoerce c); pure (M1 (M1 a)) }
 
 tuple :: [String] -> String
 tuple ts = "(tuple [" ++ unwords ts ++ "])"
@@ -264,9 +364,13 @@ instance Res r => Fn (IO r) where
   results = resTy @r
   enter io op [] = io >>= putRes op
   enter _ _ _ = malformed
+  -- the result's own handles are the world's until it is Haskell's value: one that cannot be, or an exception that waited for the
+  -- call's return, frees them (doc/core/SPEC.md §36.28)
   leave (Callee op call) acc = do
     as <- sequence (reverse acc) >>= settled
-    call as >>= getRes op
+    mask (\restore -> do
+      !c <- call as
+      (getRes op c <* restore (pure ())) `onException` prim (\x _ -> unmade# x) c ())
 
 class Res r where
   resTy :: [String]
@@ -275,8 +379,9 @@ class Res r where
 instance {-# OVERLAPPING #-} Res () where { resTy = []; putRes _ u = ret u; getRes _ _ = pure () }
 instance {-# OVERLAPPABLE #-} Edge r => Res r where { resTy = [ty @r]; putRes = put; getRes = get }
 
+-- | A function's type, cut where only one that holds itself reaches: a recursive record has no interface type, and no end.
 fnTy :: forall f. Fn f => String
-fnTy = "(fn [" ++ unwords (params @f) ++ "] [" ++ unwords (results @f) ++ "])"
+fnTy = take 65536 $ "(fn [" ++ unwords (params @f) ++ "] [" ++ unwords (results @f) ++ "])"
 
 putFn :: forall f. (Typeable f, Fn f) => f -> IO Any
 putFn f0 = do
@@ -303,9 +408,10 @@ instance (Typeable r, Res r) => Edge (IO r) where
   put _ = putFn
   get = getFn
 
--- | An import of the program's, at its Haskell type: every argument is forced, then the call made.
+-- | An import of the program's, at its Haskell type: every argument is forced, then the call made. A top-level value of the side,
+-- evaluated as the world starts, so that its type is held to the signature then (the static check refuses it elsewhere).
 imported :: forall f. Fn f => Prim -> f
-imported p = leave (Callee (Op o) call) []
+imported p = o `seq` leave (Callee (Op o) call) []
   where call = prim p o
         t = fnTy @f
         -- once an import: its type compared with the signature, its operation for the calls and the traps
@@ -393,6 +499,6 @@ nameOf (SomeException x) = case cast x of
 -- | A value of each constructor the world makes, by which it knows them.
 kit :: [Any]
 kit = [ k True, k False, k (0 :: Int64), k (0 :: Double), k 'a', k (mempty :: ByteArray), k (Data.Text.empty), k [()], k ([] :: [()])
-      , k (Raw (k ())), k (Abroad (k ())) ]
+      , k (Raw (k ())), k (Abroad (k ())), k (0 :: Word64), k (0 :: Float) ]
   where k :: a -> Any
         k = unsafeCoerce

@@ -116,25 +116,56 @@ make_testdata() {
   frozen -m jrt.testdata "$1"
 }
 
+# package_forms DIR PKG...: DIR a source root of links to the checkout's forms of the packages PKG and of all they import, tests too, and
+# no other's (leftovers-last-1222: the whole of go/ had printed no file after 15 min within 5.5 GiB; two packages take 1 min within 2.2)
+package_forms() {
+  local d=$1 p q f; shift
+  rm -rf "${d:?}"; mkdir -p "$d/go/arbace"; ln -s "$root/js" "$d/js" # bun:test's source, embedded from there
+  local todo=("$@"); local -A seen=()
+  while [ ${#todo[@]} -gt 0 ]; do
+    p=${todo[0]}; todo=("${todo[@]:1}")
+    [ -z "${seen[$p]:-}" ] || continue
+    seen[$p]=1
+    [ -f "$root/go/arbace/$p.ae" ] || { echo "jrt: no package go/arbace/$p.ae" >&2; return 1; }
+    mkdir -p "$d/go/arbace/$p"; ln -s "$root/go/arbace/$p.ae" "$d/go/arbace/$p.ae"
+    # its files and its data's directories; a subpackage (X.ae beside X/, or a directory of forms) comes on its own when it is imported
+    for f in "$root/go/arbace/$p"/*; do
+      if [ -d "$f" ]; then [ -z "$(find "$f" -name '*.ae' -print -quit)" ] || continue
+      elif [ "${f%.ae}" != "$f" ] && grep -q '^(go/package ' "$f"; then continue; fi
+      ln -s "$f" "$d/go/arbace/$p/"
+    done
+    while read -r q; do
+      if [ "$q" = arbace ]; then
+        [ -e "$d/go/arbace.ae" ] || { ln -s "$root/go/arbace.ae" "$d/go/"; ln -s "$root/go/arbace/api.ae" "$root/go/arbace/std.ae" "$d/go/arbace/"; }
+        continue
+      fi
+      q=${q#arbace/}; [ ! -f "$root/go/arbace/$q.ae" ] || todo+=("$q")
+    done < <(find "$d/go/arbace/$p" -maxdepth 1 -name '*.ae' -print0 | xargs -0r grep -ohE '"arbace(/[A-Za-z0-9_/]+)?"' | tr -d '"' | LC_ALL=C sort -u)
+  done
+}
+
 # print_module DIR: the module of go/ (package arbace/jrt) with its tests into DIR/mod, and
 # the test data (made when missing or older than its generator)
 print_module() {
   local out=$1 src=${2:-$root}
   mkdir -p "$out"
   # with the packages jrt imports from other forms roots: Mozilla's roots (x509roots/, tls.ae)
-  # (under --package, JCS285 (b): the printer's heap held under 2 GiB, GOMEMLIMIT 1500MiB unless set: 1.7 GB and
-  # 32 s for go/, against 4.6 GB and 17 s unlimited)
+  # (under --package, JCS285 (b): the packages' forms and what they import alone (package_forms), the printer's heap held under
+  # 2 GiB, GOMEMLIMIT 1500MiB unless set)
   if [ ${#pkgs[@]} -gt 0 ]; then
+    [ "$src" != "$root" ] || { src=$out/forms; package_forms "$src" "${pkgs[@]#./}"; rm -rf "${out:?}/mod"; }
     GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} bin/build-go --print-only --tests --module arbace --root "$root/x509roots" --work "$out" "$src" >&2
   else
     bin/build-go --print-only --tests --module arbace --root "$root/x509roots" --work "$out" "$src" >&2
   fi
-  if [ ! -f "$work/testdata/.done" ] || [ -n "$(find test/jrt -name 'testdata*.ae' -newer "$work/testdata/.done")" ]; then
-    echo "== test data from the JVM (test/jrt/testdata.ae)" >&2
-    make_testdata "$work/testdata" && touch "$work/testdata/.done"
+  if [ -d "$out/mod/jrt" ]; then # (--package: a module without jrt needs none)
+    if [ ! -f "$work/testdata/.done" ] || [ -n "$(find test/jrt -name 'testdata*.ae' -newer "$work/testdata/.done")" ]; then
+      echo "== test data from the JVM (test/jrt/testdata.ae)" >&2
+      make_testdata "$work/testdata" && touch "$work/testdata/.done"
+    fi
+    rm -rf "$out/mod/jrt/testdata"
+    cp -r "$work/testdata" "$out/mod/jrt/testdata"
   fi
-  rm -rf "$out/mod/jrt/testdata"
-  cp -r "$work/testdata" "$out/mod/jrt/testdata"
   # oi's golden data, as bin/oi test copies it in (the package's tests read testdata/golden.txt)
   if [ -d "$out/mod/oi" ] && [ -d "$root/test/ocaml/oi/testdata" ]; then
     rm -rf "$out/mod/oi/testdata"
@@ -181,7 +212,9 @@ make_overlay() {
     rm -rf "$dir"; mkdir -p "$dir"
     local pkg
     for pkg in $overlay_pkgs; do
-      bin/repr-go print --layout gofmt "overlay/go/$pkg.ae" "$dir/$pkg" >&2
+      # a failed print keeps no overlay (set -e is off in the callers' $(make_overlay); until small-cures-1222's landing the json was
+      # written and keyed all the same)
+      bin/repr-go print --layout gofmt "overlay/go/$pkg.ae" "$dir/$pkg" >&2 || { echo "jrt overlay: $pkg does not print: no overlay written" >&2; return 1; }
     done
     {
       printf '{"Replace": {'

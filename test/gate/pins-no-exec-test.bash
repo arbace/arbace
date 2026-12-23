@@ -42,6 +42,9 @@ check() { # NAME WANT-RUNS [LOG ERE]: WANT-RUNS 0 (none ran) or 1 (some ran); wi
 genv() { # [oracle]: in a subshell's caller
   oracle=${1:-}; root=$R
   . "$R/bin/lib/tmpdir.bash"
+  # a test never reaches for the network: bin/repr-python's pins fetch nothing that is not on the host (REPR_PYTHON_OFFLINE, its
+  # refusal naming the file; a host without pyperformance's tarball fails the row rather than downloading it)
+  export REPR_PYTHON_OFFLINE=1
   eval "$(sed -n '/^\. "\$root\/bin\/lib\/repr-python\/python-pin.bash"/,/^\. "\$root\/bin\/lib\/repr-llvm\/llvm-pin.bash"/p' "$R/bin/gate")"
 }
 names() { echo "llvm=$REPR_LLVM_BIN clang++=$ARBACE_CLANGXX ocamlc=$ARBACE_OCAMLC chez=$CHEZ chibi=$CHIBI python=$ARBACE_PYTHON" | sed "s|$w/||g"; }

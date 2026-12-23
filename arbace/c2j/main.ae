@@ -151,17 +151,45 @@
 
 ;; the units from the core (doc/core/SPEC.md §33.9, CLJE-10): a switch, off by default
 
-(defn- core-switch
-  "Which sources ARBACE_C2J_CORE says to compile from the core: nil when it is unset, empty or 0; for 1, every one of arbace/; else
-  the paths, or the beginnings of paths, it lists (separated by commas): a fn of a source's path. Anything else is refused."
+(defn- core-paths
+  "ARBACE_C2J_CORE's paths and beginnings of paths, [\"arbace/\"] for 1; nil when it is unset, empty or 0. Anything else is refused."
   []
   (let [s (System/getenv "ARBACE_C2J_CORE")]
     (when-not (contains? #{nil "" "0"} s)
       (let [ps (if (= s "1") ["arbace/"] (vec (remove str/blank? (str/split s #","))))]
-        ;; (a path of no source of this run is no fault: a build's other runs have the switch too)
         (when-not (and (seq ps) (every? #(re-matches #"[^/\s]+/\S*|\S+\.ae" %) ps))
           (throw (ex-info (str "aot: ARBACE_C2J_CORE: neither 0, 1 nor sources' paths: " s) {})))
-        (fn [^String src] (boolean (some #(str/starts-with? src %) ps)))))))
+        ps))))
+
+(defn- core-switch
+  "Which sources ARBACE_C2J_CORE says to compile from the core, a fn of a source's path; nil when it says none."
+  []
+  (when-let [ps (core-paths)]
+    (fn [^String src] (boolean (some #(str/starts-with? src %) ps)))))
+
+(defn- path-names?
+  "True when p is the path, or the beginning of the path, of a file or directory on ARBACE_PATH (of an embedded store's
+  entry: of a source alone)."
+  [^String p]
+  (let [i (.lastIndexOf p "/")
+        dir (subs p 0 (max 0 i))
+        stem (subs p (inc i))]
+    (boolean
+     (or (path-source p)
+         (some (fn [^String e]
+                 (when-not (str/starts-with? e "store:")
+                   (some #(str/starts-with? (.getName ^java.io.File %) stem) (.listFiles (io/file e dir)))))
+               (if-let [path (System/getenv "ARBACE_PATH")] (jdk.internal.jrt.HostStore/pathEntries path) ["."]))))))
+
+(defn- core-takes!
+  "An error naming each of ARBACE_C2J_CORE's paths that takes no source. In a run over everything recorded (whole?), a path
+  must be of one of its sources (srcs). A run over listed sources is one of a build's others, which have the switch too: there
+  a path must at least name something on ARBACE_PATH."
+  [srcs whole?]
+  (when-let [idle (seq (for [p (core-paths)
+                             :when (and (not-any? #(str/starts-with? % p) srcs) (or whole? (not (path-names? p))))]
+                         p))]
+    (throw (ex-info (str "aot: ARBACE_C2J_CORE: takes no source: " (str/join ", " idle)) {}))))
 
 (defn- core-known
   "The units known to be c2j's still: {[SOURCE LINE-OF-ITS-FORM'S-NAME] REFUSAL}, of the file ARBACE_C2J_CORE_KNOWN names, else
@@ -236,7 +264,8 @@
                :else
                (units/open dir (:sources code)
                            {:check (some? (System/getenv "ARBACE_C2J_UNITS_CHECK")) :report (System/getenv "ARBACE_C2J_UNITS_REPORT")
-                            :core (:sources core)
+                            ;; (through its text or not, a unit's own: ARBACE_C2J_CORE_TEXT proves nothing by a unit kept without it)
+                            :core (cond-> (:sources core) (and core (seq (System/getenv "ARBACE_C2J_CORE_TEXT"))) (conj ["ARBACE_C2J_CORE_TEXT" (.getBytes "text")]))
                             :moved #(or ((:moved code)) (when core ((:moved core))))}))]
       (if (string? st) (println "aot: units: the store is not used:" st) st))))
 
@@ -589,6 +618,7 @@
   (let [t0 (System/nanoTime)
         us (units)
         want (if sources (set sources) (set (map first us)))
+        _ (core-takes! (map first us) (nil? sources))
         [results classes pools fn-names sites] (binding [e/*late-classes* (set (mapcat :names (java-forms-records)))]
                                                  (compile-all us want))
         t1 (System/nanoTime)
