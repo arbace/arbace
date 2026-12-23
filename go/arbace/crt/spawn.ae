@@ -11,7 +11,7 @@
     [syscall "syscall"]])
 
 (go/type forkState
-  "forkState is the parent's state while a vfork child runs: its descriptors, signal actions, mask, pending signals, directory\nand resource limits.\n"
+  "forkState is the parent's state while a vfork child runs: its descriptors, signal actions, mask, pending signals, directory,\nresource limits and umask.\n"
   (struct
     ^{:tag (map int (* sysFd))} fds
     ^{:tag (array 65 (array 4 uint64))} actions
@@ -21,7 +21,8 @@
     ^{:tag (slice sigEnt)} ents
     ^{:tag (slice sigEnt)} ownents
     ^string cwd
-    ^{:tag (array 16 (array 2 uint64))} rlims))
+    ^{:tag (array 16 (array 2 uint64))} rlims
+    ^uint32 umask))
 
 (go/type SpawnExec "SpawnExec is the panic of a vfork child's successful execve: the host process's pid.\n" (struct ^int Pid))
 
@@ -94,7 +95,7 @@ reference counted once more) and no pending signal, as copy_process: an action t
 (sigchld-run: posix_spawn's child sets a handled signal's to SIG_DFL).
 " ^{:tag (* forkState)} [^{:tag (* Sys)} s]
   (let [(values own _ oents) (.ownQ s nil)
-        st (addr (lit forkState :fds (.-fds s) :actions (.-actions s) :mask (.-mask s) :pending (.-pending s) :own @own :ents (.-sigents s) :ownents @oents :cwd (.-cwd s) :rlims (.-rlims s)))
+        st (addr (lit forkState :fds (.-fds s) :actions (.-actions s) :mask (.-mask s) :pending (.-pending s) :own @own :ents (.-sigents s) :ownents @oents :cwd (.-cwd s) :rlims (.-rlims s) :umask (.-umask s)))
         nf (make (map int (* sysFd)))]
     (range [fd e (.-fds s)]
       (inc! (.-refs (.-of e)))
@@ -119,6 +120,9 @@ reference counted once more) and no pending signal, as copy_process: an action t
     (set! (values (.-sigents s) @oents) (values (.-ents st) (.-ownents st))))
   (set! (.-cwd s) (.-cwd st))
   (set! (.-rlims s) (.-rlims st))
+  (when (!= (.-umask s) (.-umask st)) ; its fs_struct was a copy (no CLONE_FS)
+    (set! (.-umask s) (.-umask st))
+    (hostSetUmask (.-umask s)))
   (set! (.-inChild s) false))
 
 (go/method ChildExited "ChildExited records a vfork child that exited before its exec: a pid wait4 answers with code.\n" ^int [^{:tag (* Sys)} s ^int code]

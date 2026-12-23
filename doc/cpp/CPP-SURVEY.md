@@ -3261,7 +3261,8 @@ the inputs and the outputs (the build's makefiles and configure, GPL, were not p
 The readers read it through `ARBACE_C_SYSROOT` (`bin/lib/repr-cpp/sysroot.bash`'s `cpp_sysroot`: repr/c's preprocessor, which C++'s is,
 reads a name under the sysroot's `roots.txt` from the sysroot alone): `REPR_CPP_HEADERS=arbace` (the default: every directory of g++'s and
 clang's search lists a root; libstdc++'s and the compiler's trees made here, musl's headers from its tarball, fortify-headers' nine files,
-a library's package, copied at the digests of `cpp/target/libraries.sha256` as C's `c/target/libraries.txt` takes gmp's), `libstdcxx` (the
+a library's package, at the digests of `cpp/target/libraries.sha256`, since 2026-12-23 by digest from the store C's gmp.h comes from:
+c/README.md, "The libraries"), `libstdcxx` (the
 tree, the C library's headers in place) or `host` (as before). `bin/repr-cpp`'s reading verbs (`pp`, `lex`, `pp-check`, `roundtrip`,
 `roundtrip-corpus`, `read`, `print`, `native-check`, `dg`) and the code generator's route in `bin/cppi` (`cppi_ir_route`, `codegen`,
 `codegen-check`) take it. A first measure with musl's headers but empty compiler and fortify roots made 15 of 904 sampled g++.dg files differ

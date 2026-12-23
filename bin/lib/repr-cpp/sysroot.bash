@@ -115,30 +115,31 @@ cpp_target_tree() {
   echo "$d"
 }
 
+# cpp_lib FN ARG...: a function of C's sysroot library (its store of the libraries' headers), loaded when the caller has not
+cpp_lib() { ( declare -F "$1" > "$TMPDIR/cpp-lib.fn" || . "$root/bin/lib/repr-c/sysroot.bash"; "$@" ); }
+
 # cpp_full_sysroot: the libstdc++ tree with the C library's headers of C's own target beside it (musl 1.2.6's from its tarball, its
 # usr/include), the compiler's own include directory made from the tarball too, and the libraries' headers of
-# cpp/target/libraries.sha256 (fortify-headers', a library's package at its recorded digests, as C's c/target/libraries.txt takes
-# gmp's and pcre2's): every directory of g++'s and clang's search lists is a root, so no other header is read from the host
+# cpp/target/libraries.sha256 (fortify-headers' and linux-headers') by digest from the store C's gmp.h and pcre2.h come from
+# (bin/lib/repr-c/sysroot.bash, "The libraries' headers"; one that is nowhere refuses the program that reaches it): every directory of
+# g++'s and clang's search lists is a root, so no header is read from the host. The name says what it holds (sysroot-libraries-1223).
 cpp_full_sysroot() {
-  local d f cs
+  local d f cs held=$TMPDIR/cpp-target-held.$BASHPID
   d=$(cpp_target_tree) || return 1
   cs=$(cat "$d/c-sysroot")
-  f=$d-full-$(sha256sum < "$root/cpp/target/libraries.sha256" | cut -c1-8)
+  cpp_lib c_lib_held "$root/cpp/target/libraries.sha256" > "$held" || return 1
+  f=$d-full-$(sha256sum < "$held" | cut -c1-8)
   if [ ! -f "$f.ok" ]; then
     rm -rf "$f.$$"; mkdir -p "$f.$$"; cp -al "$d/usr" "$f.$$/usr" || { rm -rf "$f.$$"; return 1; }
     # (queue 514: the C library's headers listed first, then copied from the list, every one checked: cpp_copy_list)
     (cd "$cs/usr/include" && find . -type f > "$f.$$/c-headers.found") && LC_ALL=C sort "$f.$$/c-headers.found" > "$f.$$/c-headers.txt" \
       && [ -s "$f.$$/c-headers.txt" ] && cpp_copy_list "$cs/usr/include" "$f.$$/usr/include" "$f.$$/c-headers.txt" || { rm -rf "$f.$$"; return 1; }
-    # the libraries' headers (cpp/target/libraries.sha256: fortify-headers'), the host's package files at their recorded digests
-    local want id
-    grep -v '^#' "$root/cpp/target/libraries.sha256" | while read -r want id; do
-      if [ -f "$id" ] && [ "$(sha256sum < "$id" | cut -c1-64)" = "$want" ]; then mkdir -p "$f.$$$(dirname "$id")"; cp "$id" "$f.$$$id"
-      else echo "C++: $id is not the host's at cpp/target/libraries.sha256's digest: left out of the sysroot" >&2; fi
-    done
+    cpp_lib c_lib_place "$held" "$f.$$" || { rm -rf "$f.$$"; return 1; }
     cat "$root"/cpp/target/host/search-gxx.txt "$root"/cpp/target/host/search-clang.txt | while read -r r; do realpath -m -s "$r"; done | awk 'NF && !s[$0]++' > "$f.$$/roots.txt"
     cp "$d/tree.sha256" "$f.$$/tree.sha256" || { rm -rf "$f.$$"; return 1; }
     cpp_mark_done "$f.$$" "$f" || return 1
   fi
+  rm -f "$held"
   echo "$f"
 }
 
