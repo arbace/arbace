@@ -67,15 +67,24 @@
     (loop [i 0 v 0]
       (if (= i n) v (recur (inc i) (bit-or v (bit-shift-left (bit-and 0xff (long (aget b (+ p i)))) (* 8 i))))))))
 
+(defn- shortest!
+  "v, read in n bytes; refused when fewer hold it: emit-varint! writes a value one way."
+  ^long [^long v ^long n ^long at]
+  (when (zero? (unsigned-bit-shift-right v (* 7 (dec n)))) (fail! (str "a varint of " n " bytes for " v) at))
+  v)
+
 (defn read-varint!
-  "parseVarInt."
+  "parseVarInt. The value is a word of 64 bits without a sign: one of 2^63 and more is negative here, and a count or a length must ask (past?)."
   ^long [^bytes b ^longs pos ^long end]
-  (let [f (byte! b pos end)]
+  (let [at (aget pos 0) f (byte! b pos end)]
     (cond (odd? f) (bit-shift-right f 1)
-          (zero? f) (le! b pos end 8)
+          (zero? f) (shortest! (le! b pos end 8) 9 at)
           :else (let [n (Long/numberOfTrailingZeros f)
                       rest (le! b pos end n)]
-                  (unsigned-bit-shift-right (bit-or f (bit-shift-left rest 8)) (inc n))))))
+                  (shortest! (unsigned-bit-shift-right (bit-or f (bit-shift-left rest 8)) (inc n)) (inc n) at)))))
+
+(defn- past? "Whether n, a count or a length read, is more than room, the bytes left." [^long n ^long room] (or (neg? n) (> n room)))
+(defn- unsigned ^String [^long n] (Long/toUnsignedString n))
 
 (defn read-signed! ^long [b pos end]
   (let [u (read-varint! b pos end)] (bit-xor (unsigned-bit-shift-right u 1) (- (bit-and u 1)))))
@@ -170,13 +179,13 @@
   "The table's texts, a String array; refused when a length runs past the data."
   ^objects [^bytes b ^longs pos ^long end]
   (let [n (read-varint! b pos end)
-        _ (when (> n (- end (aget pos 0))) (fail! (str "a table of " n " texts in fewer bytes") (aget pos 0)))
+        _ (when (past? n (- end (aget pos 0))) (fail! (str "a table of " (unsigned n) " texts in fewer bytes") (aget pos 0)))
         lens (long-array n)]
     (dotimes [i n] (aset lens i (read-varint! b pos end)))
     (let [out (object-array n)]
       (dotimes [i n]
         (let [p (aget pos 0) l (aget lens i)]
-          (when (> (+ p l) end) (fail! (str "text " i " of " l " bytes runs past the data") p))
+          (when (past? l (- end p)) (fail! (str "text " i " of " (unsigned l) " bytes runs past the data") p))
           (aset out i (text-of b p l))
           (aset pos 0 (+ p l))))
       out)))
@@ -239,7 +248,7 @@
 (defn- count! ^long [b ^longs pos ^long end]
   (let [at (aget pos 0) n (read-varint! b pos end)]
     ;; every member takes a byte at least: a count above the bytes left is refused before anything is allocated
-    (when (> n (- end (aget pos 0))) (fail! (str "a count of " n " past the data") at))
+    (when (past? n (- end (aget pos 0))) (fail! (str "a count of " (unsigned n) " past the data") at))
     n))
 
 (defn read-value!
@@ -395,7 +404,7 @@
 (defn- emit-text! "A text inline: its length, its WTF-8 bytes." [e ^String s] (let [b (text-bytes s)] (emit-varint! e (alength b)) (put-bytes! e b)))
 (defn- read-text! ^String [^bytes b ^longs pos ^long end]
   (let [at (aget pos 0) l (read-varint! b pos end) p (aget pos 0)]
-    (when (> l (- end p)) (fail! (str "a text of " l " bytes runs past the data") at))
+    (when (past? l (- end p)) (fail! (str "a text of " (unsigned l) " bytes runs past the data") at))
     (aset pos 0 (+ p l))
     (text-of b p l)))
 
@@ -1152,7 +1161,7 @@
                      (let [at (aget pos 0) id (byte! b pos end) len (read-varint! b pos end) p (aget pos 0)]
                        (when (> id 2) (fail! (str "unknown section " id) at))
                        (when (<= id last) (fail! (str "section " id " out of order") at))
-                       (when (> len (- end p)) (fail! (str "section " id " of " len " bytes runs past the data (" (- end p) " left)") at))
+                       (when (past? len (- end p)) (fail! (str "section " id " of " (unsigned len) " bytes runs past the data (" (- end p) " left)") at))
                        (aset pos 0 (+ p len))
                        (recur (assoc out id [p (+ p len) at]) id))))
           _ (doseq [id [0 1 2]] (when-not (secs id) (fail! (str "section " id " missing") end)))
@@ -1182,7 +1191,7 @@
           (when-not (= (+ us off) ue) (fail! "the units section holds bytes no unit owns" (+ us off)))
           (let [{:keys [offset length]} (first es)]
             (when-not (= offset off) (fail! (str "unit " (k/pr-data (:name (first es))) " not where the one before it ends") us))
-            (when (> (+ us offset length) ue) (fail! (str "unit " (k/pr-data (:name (first es))) " runs past the units section") us))
+            (when (past? length (- (long ue) (long us) (long offset))) (fail! (str "unit " (k/pr-data (:name (first es))) " runs past the units section") us))
             (recur (rest es) (+ (long off) (long length))))))
       {:dialects dvs :entries entries :units [us ue] :digest-at dig-at})))
 
@@ -1364,6 +1373,8 @@
   (let [e (baos)] (emit-varint! e 0) (emit-varint! e 0) (emit-varint! e npos) (dotimes [_ npos] (emit-signed! e 0) (emit-varint! e 1))
     (doseq [x xs] (emit-byte! e x)) (.toByteArray e)))
 
+(def ^:private minus-1 "The varint of 64 ones." (into [0] (repeat 8 0xff)))
+
 (defn check
   "The samples' round trips (text -> bytes -> text byte for byte, bytes -> forms -> bytes), the dialects against their
   definitions, the edges, back-references and positions, and the negative controls: [[KIND NAME OK DETAIL] ...]."
@@ -1434,6 +1445,13 @@
               (control "surrogate-halves" #(dcd (one (byte-array (map unchecked-byte [0x03 0x0d 0xed 0xa0 0x80 0xed 0xb0 0x80 0x01 0x01 0x01 0x01 0x00]))))
                        "a surrogate pair written as two halves" nil)
               (control "count-past-data" #(dcd (one (raw-section 0 8 0xc9))) "a count of 100 past the data" nil)
+              ;; a count or a length of 64 ones, -1 as a signed word, is no "none"; a varint in more bytes than its value takes is not the encoder's
+              (control "count-negative" #(dcd (one (byte-array (map unchecked-byte (concat [0x01] minus-1 [0x01 0x00 0x01 0x00]))))) "a count of 18446744073709551615 past the data" nil)
+              (control "layer-negative" #(dcd (one (byte-array (map unchecked-byte (concat [0x01 0x01 0x01 0x00 0x01 0x01] minus-1 minus-1))))) "a count of 18446744073709551615 past the data" nil)
+              (control "table-negative" #(dcd (one (byte-array (map unchecked-byte (concat minus-1 [0x01 0x01 0x00 0x01 0x00]))))) "a table of 18446744073709551615 texts" nil)
+              (control "text-negative" #(dcd (one (byte-array (map unchecked-byte (concat [0x03] minus-1 [0x01 0x01 0x00 0x01 0x00]))))) "text 0 of 18446744073709551615 bytes" nil)
+              (control "varint-long" #(dcd (one (byte-array (map unchecked-byte [0x01 0x01 0x01 0x00 0x02 0x00 0x00])))) "a varint of 2 bytes for 0" nil)
+              (control "varint-long-9" #(dcd (one (byte-array (map unchecked-byte [0x01 0x01 0x01 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x00])))) "a varint of 9 bytes for 0" nil)
               (control "backref-range" #(dcd (one (raw-section 0 17 (bit-or (bit-shift-left 5 1) 1)))) "back-reference 5 past the unit's 0 subtrees" nil)
               (control "positions-left" #(dcd (one (raw-section 1 0 1 0))) "1 positions left unused" nil)
               (control "trailing" #(dcd (one (raw-section 0 0 1 0 0))) "trailing bytes in a unit's section" nil)
