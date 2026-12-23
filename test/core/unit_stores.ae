@@ -513,6 +513,31 @@ int main(void) { return f(3) + one(1) - 5; }
           "store: the bound" (str "kept " (pr-str (mapv #(if % 1 0) left)) " (the unit taken again first), " (:removed r) " files removed; then "
                                   (:made n) " made again, " (:kept n) " kept, " (if same "the same values" "NOT the same values")
                                   "; mutant :trim-newest " (if (= false (peek mleft)) "seen" "NOT seen") "; open: " (str/trim (str w)) (when (seq (str w2)) (str " AND AGAIN: " (str/trim (str w2)))))))
+  ;; the bound touches the store's own files alone (main's reading of row 43, HIGH): beside a store, an old foreign file, a foreign
+  ;; directory with a file of an entry's name, a link to a directory outside in an entry directory's place, a linked file of an entry's
+  ;; name among entries and a link to the outside directory at the top; trimmed to nothing, all stay, and the outside's files. Its
+  ;; mutant, every file under the directory with links followed, removes them. (All under work: the links point at work/toy only.)
+  (let [d (str work "/toy/bound-foreign") out (str work "/toy/bound-outside") old 978307200000
+        link? (fn [^java.io.File f] (java.nio.file.Files/isSymbolicLink (.toPath f)))
+        wipe (fn wipe [^java.io.File f] (when (and (not (link? f)) (.isDirectory f)) (run! wipe (.listFiles f))) (.delete f))
+        hex (fn [kk] (str kk (apply str (repeat 62 "0"))))
+        put (fn [& ps] (let [f (apply io/file ps)] (.mkdirs (.getParentFile f)) (spit f (apply str (repeat 1000 "y"))) (.setLastModified f old) f))
+        ln (fn [l t] (java.nio.file.Files/createSymbolicLink (.toPath (io/file l)) (.toPath (io/file t)) (make-array java.nio.file.attribute.FileAttribute 0)) (io/file l))
+        run (fn [mutant]
+              (wipe (io/file d)) (wipe (io/file out))
+              (let [st (store/open "toy" {:dir d :max Long/MAX_VALUE})
+                    _ (doseq [i (range 4)] (store/through st ["foreign" i] [["part" (str i)]] (fn [] (str "value " i))))
+                    ours (vec (store/store-files d))
+                    kk (.getName (.getParentFile ^java.io.File (first (filter #(re-matches #"[0-9a-f]{2}" (.getName (.getParentFile ^java.io.File %))) ours))))
+                    theirs [(put d "foreign-old.txt") (put d "other" "aa" (hex "aa")) (put out "cd" (hex "cd")) (put out "file-x")]
+                    links [(ln (str d "/toy/cd") (str out "/cd")) (ln (str d "/toy/" kk "/" (hex kk) ".1") (str out "/file-x")) (ln (str d "/link") out)]
+                    r (binding [store/*mutant* mutant] (store/trim! d 1))]
+                [(every? #(.exists ^java.io.File %) theirs) (every? link? links) (not-any? #(.exists ^java.io.File %) ours) (count ours) r]))
+        [theirs links gone n r] (run nil) [mtheirs mlinks] (run :trim-walk)]
+    (wipe (io/file d)) (wipe (io/file out))
+    (say! (and theirs links gone (pos? (long n)) (= n (:files r)) (not (and mtheirs mlinks))) "control the bound's own files"
+          (str (:files r) " of the store's files counted, " (if gone "all removed" "NOT all removed") "; the foreign files and the outside's "
+               (if theirs "stay" "REMOVED") ", the links " (if links "stay" "REMOVED") "; mutant :trim-walk " (if (and mtheirs mlinks) "NOT seen" "removes them"))))
   ;; a name a stage gives as its parts' own that is no var of its namespaces (the var moved)
   (let [w (java.io.StringWriter.) st (binding [*err* w] (store/open "toy" {:dir (str work "/toy/known") :nss '[arbace.kernel.cgo] :known '#{arbace.kernel.cgo/*ctx*}}))]
     (say! (and (nil? st) (str/includes? (str w) "arbace.kernel.cgo/*ctx*")) "control a var moved" (str/trim (str w))))

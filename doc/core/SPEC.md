@@ -28513,14 +28513,21 @@ where the text holds a lone surrogate, which UTF-8 writes as `?`.
   design. The digest guards against a torn file, not against a wrong making.
 - **The bound** (CR6-S4; cgo-speed-1223). A store's directory holds at most ARBACE_UNIT_STORE_MAX_GIB GiB (default 2; in no key). When a
   stage opens it, at most once an hour (DIR/.trimmed's time, set before the trim, so that a store opened meanwhile leaves it alone),
-  `trim!` removes its files, every stage's, the least recently used first, until they hold three quarters of the bound: an entry's
+  `trim!` removes the store's own files, every stage's, the least recently used first, until they hold three quarters of the bound.
+  Its own are known by path and name together (`store-files`): in a stage's directory, one whose `code/` holds a code's lines that
+  begin `stage NAME`, `KK/KEY[.1-3]`, `names/SHA`, `code/SALT` and `new-*.tmp` beside them; no other file under the directory is
+  counted or touched, and no link is followed, a directory's or a file's (a directory named by mistake loses nothing of its own).
+  The time that orders them: an entry's
   time is when it was written or last taken (a hit sets it, as the oldest of a key's answers is the one replaced), the code's lines'
   when a store of that code was last opened. A file being written (`new-*.tmp`) is left alone for an hour. A reader whose entry is
   removed under it finds none: a miss, the unit made again; a name's or a code's lines removed lose only what ARBACE_UNIT_STORE_WHY
   says. What it removed is said once on stderr. The judge's row `store: the bound` (test/core/unit_stores.ae): eight entries of 200 KB, one
   taken again, under a bound four entries short: the six oldest removed, the one taken and the newest kept, each removed one made again and the others kept,
   the values the same; its mutant (`*mutant*` :trim-newest, the most recently used first) removes the newest; open trims a fresh
-  directory over its bound and not again within the hour.
+  directory over its bound and not again within the hour. The row `control the bound's own files`: a store beside an old foreign file, a
+  foreign directory with a file of an entry's name, a link to a directory outside in an entry directory's place, a linked file of an
+  entry's name and a link at the top, trimmed to nothing: the store's 9 files removed, every other file, link and link's target
+  there; its mutant (`:trim-walk`, every file under the directory, links followed, as first built) removes them.
 
 ### 39.2 The code and the switches
 
