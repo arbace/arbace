@@ -20,7 +20,7 @@
   t]} :meths {label [priv virt t]}} (priv :public or [:private kind]); an object or class structure {:self pat
   :fields [field] :sign sign :meths {label id}}, a field [:Tcf_val label mut id [:concrete e]|[:virtual] over]
   [:Tcf_method label priv [:concrete e]|[:virtual]] [:Tcf_initializer e] [:Tcf_inherit cl super vars super-meths]
-  [:Tcf_constraint]; the values of a class body: [:self sign meths vars cl-num] (Val_self), [:ivar mut cl-num]
+  [:Tcf_constraint]; the values of a class body: [:self sign meths-atom vars cl-num virt] (Val_self), [:ivar mut cl-num]
   (Val_ivar), [:anc meths cl-num] (Val_anc)."
   (:require [arbace.repr.ocaml.typer.types :as ty]
             [arbace.repr.ocaml.typer.env :as env]
@@ -209,9 +209,13 @@
         od (:desc obj)
         k (when (= :Texp_ident (od 0)) (:kind (od 2)))]
     (case (first k)
-      :self (let [[_ sign meths _ _] k
-                  id (or (get meths met) (type-error (str "This expression has no method " met)))]
-              [obj [:Tmeth_val id] (method-type met sign)])
+      ;; in a class that may be virtual, a method of self that nothing declares is declared, private and virtual (Self_virtual)
+      :self (let [[_ sign meths _ _ virt] k]
+              (when-not (get @meths met)
+                (when-not (= :Virtual virt) (type-error (str "This expression has no method " met)))
+                (swap! meths assoc met (ty/ident-create met))
+                (add-method! sign met :Private :Virtual (ty/newvar)))
+              [obj [:Tmeth_val (get @meths met)] (method-type met sign)])
       :anc (let [[_ meths cl-num sign] k
                  id (or (get meths met) (type-error (str "This expression has no method " met)))]
              [obj [:Tmeth_ancestor id (:path (get-in env [:values (str "self-" cl-num)]))] (method-type met sign)])
@@ -263,6 +267,13 @@
         self-pat (tc/type-pat val-env spat (ty/newvar) pvars)
         _ (tc/unify! (:type self-pat) (:self @sign) "self pattern")
         done (atom {})
+        ;; the names self, super and instance variables take, unbound outside of methods (Typeclass.enter_self_val, enter_ancestor_val,
+        ;; enter_instance_var_val): in val-env, and in an inherited class's own methods (par_env)
+        val-env (atom val-env)
+        par-env (atom met-env)
+        unbound! (fn [n why] (doseq [e [val-env par-env]] (swap! e add-value n {:unbound why})))
+        _ (doseq [[n] @pvars] (unbound! n (str "The self variable " n)))
+        ivar-unbound! (fn [n] (unbound! n (str "The instance variable " n)))
         ;; the first pass: instance variables typed, methods declared
         [fields vars]
         (reduce
@@ -271,7 +282,7 @@
              (case (d 0)
                :Pcf_inherit
                (let [[_ over scl super] d
-                     parent (*class-expr* cl-num val-env met-env scl)
+                     parent (*class-expr* cl-num @val-env @par-env scl)
                      psign (signature-of-class-type (:type parent))
                      _ (complete-class-signature! psign :Virtual :Class)]
                  (inherit-class-signature! sign psign true)
@@ -279,24 +290,28 @@
                  (let [ivars (mapv (fn [[label _]] [label (ty/ident-create label)]) (reverse (sort-by first (:vars @psign))))
                        super-meths (mapv (fn [l] [l (ty/ident-create l)])
                                          (reverse (sort (keep (fn [[l [_ v _]]] (when (= :Concrete v) l)) (:meths @psign)))))]
+                   (run! ivar-unbound! (map first ivars))
+                   (when super (unbound! (:txt super) (str "The ancestor variable " (:txt super))))
                    [(conj acc [:inherit over parent (some-> super :txt) ivars super-meths psign])
                     (into vars ivars)]))
                :Pcf_val
                (let [[{label :txt} mut kind] (d 1)]
                  (if (= :Cfk_virtual (kind 0))
-                   (let [t (env/simple-poly-type val-env (kind 1))]
+                   (let [t (env/simple-poly-type @val-env (kind 1))]
                      (add-instance-variable! sign true label mut :Virtual t)
+                     (ivar-unbound! label)
                      (let [id (or (get vars label) (ty/ident-create label))]
                        [(conj acc [:virtual-val label mut id (contains? vars label)]) (assoc vars label id)]))
                    (let [_ (swap! done check-definition "instance variable" label (kind 1))
-                         e (tc/type-exp val-env (kind 2))]
+                         e (tc/type-exp @val-env (kind 2))]
                      (add-instance-variable! sign true label mut :Concrete (:type e))
+                     (ivar-unbound! label)
                      (let [id (or (get vars label) (ty/ident-create label))]
                        [(conj acc [:concrete-val label mut id (kind 1) e (contains? vars label)]) (assoc vars label id)]))))
                :Pcf_method
                (let [[{label :txt} priv kind] (d 1)]
                  (if (= :Cfk_virtual (kind 0))
-                   (let [t (env/simple-poly-type val-env (kind 1))]
+                   (let [t (env/simple-poly-type @val-env (kind 1))]
                      (add-method! sign label priv :Virtual t)
                      [(conj acc [:virtual-method label priv]) vars])
                    (let [_ (swap! done check-definition "method" label (kind 1))
@@ -310,13 +325,13 @@
                          ;; (queue 546b) a method the signature already has (an inherited one, `method! class_infos f x acc` of
                          ;; ppxlib's Attribute over Ast.fold's polymorphic method): a fresh variable, which the inherited type
                          ;; (a Tpoly) binds, as OCaml's first pass adds a variable
-                         t (cond sty (env/simple-poly-type val-env sty)
+                         t (cond sty (env/simple-poly-type @val-env sty)
                                  (contains? (:meths @sign) label) (ty/newvar)
-                                 :else (let [t (ty/newvar)] (tc/type-approx val-env ((:pexp_desc sexpr) 1) t) t))]
+                                 :else (let [t (ty/newvar)] (tc/type-approx @val-env ((:pexp_desc sexpr) 1) t) t))]
                      (add-method! sign label priv :Concrete t)
                      [(conj acc [:concrete-method label priv (kind 1) (make-method cl-num sexpr)]) vars])))
                ;; Typeclass.type_constraint
-               :Pcf_constraint (do (tc/unify! (env/simple-type val-env ((d 1) 0)) (env/simple-type val-env ((d 1) 1)) "constraint")
+               :Pcf_constraint (do (tc/unify! (env/simple-type @val-env ((d 1) 0)) (env/simple-type @val-env ((d 1) 1)) "constraint")
                                    [(conj acc [:constraint]) vars])
                :Pcf_initializer [(conj acc [:initializer (make-method cl-num (d 1))]) vars]
                :Pcf_attribute [acc vars]
@@ -329,7 +344,7 @@
         meths-ref (atom meths)
         ;; the self pattern's variables as Val_self, the instance variables as Val_ivar
         met-env (reduce (fn [e [n id t]]
-                          (add-value e n {:type t :kind [:self sign meths vars cl-num] :path [:Pident id] :id id}))
+                          (add-value e n {:type t :kind [:self sign meths-ref vars cl-num virt] :path [:Pident id] :id id}))
                         met-env @pvars)
         ivar-env (fn [e label id]
                    (let [[mut _ t] (get-in @sign [:vars label])]
