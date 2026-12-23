@@ -4963,8 +4963,9 @@ lints has its plant in plant.rs, so that a lint misspelt or withdrawn fails ther
 `arbace.kernel.c2r.tidy` (`arbace/kernel/c2r/tidy.ae`), c2r's last pass over a function's body, on its forms:
 - a `return` in the body's tail position is its value, or nothing (`needless_return`);
 - a `return`, `break` or `continue` that ends another block ends in `;` (rustfmt's);
-- an `unsafe` block of names, literals, casts, wrapping arithmetic, `&raw` of a name (a static mut's too) and c2r_rt's safe `vla` and `vla_size`
-  alone is its expression (`unused_unsafe`); every other keeps its block;
+- an `unsafe` block of names, literals, casts, wrapping arithmetic, `&raw` of a name (a static mut's too, not the field `S.0` an over-aligned
+  object goes by: rustc's E0133, object-path.c) and c2r_rt's safe `vla` and `vla_size` alone is its expression (`unused_unsafe`); every other
+  keeps its block;
 - `*&raw mut S`, a static mut's place, is `S` (`deref_addrof`): the same place, a use of it as unsafe as before. Not under a `&` or `&mut`
   (the reference rungs' `&(*&raw mut S).b`): rustc refuses a reference to the static itself (static_mut_refs). The control tidy-lent
   (C2R_FAULT, on c2r-refs-args.c in `c2r-refs`) writes S there too and must be refused.
