@@ -35927,12 +35927,13 @@ The rows: `test/core/kernel/llvm-real-runs.tsv`.
     (`bin/ci run test/core/real/floats.c`) prints the same lines byte for byte, so this is C's class `:fenv`
     (`test/c/divergences.edn`: ci's arithmetic keeps no flags, SPEC §12.5; fesetround refuses a direction ci has not, CS34 (a),
     c-left-3-1223), not a gap of the IR's road.
-- **Lua** on llvmi: 15 of its 17 cases equal (version, strings, tables, closures, coroutines, metatables, numbers, errors,
-  script-stdin, expr, args, args-none, args-empty, uncaught, progname). Left out by name until ci-call-types-1223: `files` and
-  `data-stdin`. Both loop in io.lines: the lowering declares getc_unlocked's i32 as `unsigned`, musl's definition returns int,
-  and ci kept the definition's -1 through the caller's declaration, so EOF (4294967295u) never compared equal. C's own route
-  shows it with two declarations alone (`unsigned getc_unlocked(void *)` loops; `int` stops), the cure is ci's call
-  (ci-call-types-1223), and whichever of it and llvm-direct-real lands second puts the two cases back.
+- **Lua** on llvmi: all 17 cases equal (version, strings, tables, closures, coroutines, metatables, numbers, errors, files,
+  script-stdin, data-stdin, expr, args, args-none, args-empty, uncaught, progname). `files` and `data-stdin` were left out by
+  name until ci-call-types-1223: both looped in io.lines, because the lowering declares getc_unlocked's i32 as `unsigned`,
+  musl's definition returns int, and ci kept the definition's -1 through the caller's declaration, so EOF (4294967295u) never
+  compared equal. C's own route shows it with two declarations alone (`unsigned getc_unlocked(void *)` loops; `int` stops).
+  The cure is ci's call (ci-call-types-1223); since it, both run equal on llvmi (llvm-direct-real-1223's merge, the module
+  lowered again and the two cases run on ci at the merge).
 
 ## 59. Real programs' IR through the direct emission (llvm-direct-real-1223)
 
