@@ -1,7 +1,7 @@
 /* ci-run verdict: exit 0. The address of a function its unit declares weak and nothing defines is 0, under an asm label too: ci
    took it for one, and a call guarded by `if (f)` ended the run (the review of c-left-3-1223). In an expression, a table, a
-   structure, a call's argument, a condition; beside one the unit defines and one of the C
-   library that the program's start pulls from the archive (another's address is 0 in a static link). gcc 15.2.0, -O0 and -O2: 0. */
+   structure, a call's argument, a condition; beside one the unit defines and one of the C library that the program's
+   start pulls from the archive (another's address is 0 in a static link). gcc 15.2.0, -O0 and -O2: 0. */
 extern int no(void) __attribute__((weak));
 extern int lab(void) __asm__("lab_symbol") __attribute__((weak));
 __attribute__((weak)) int yes(void) { return 3; }
