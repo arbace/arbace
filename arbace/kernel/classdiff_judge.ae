@@ -178,21 +178,31 @@
   [(str (last (str/split c #"\.")) " as " (last (str/split s #"\.")))
    (re-pattern (str "([!/])" (java.util.regex.Pattern/quote c) "(?=$|[ |/])")) (str "$1" s)])
 
+(def readings-seed
+  "The seed whose stage 0 the readings were found on (seed/arbace-seed-go.tar.xz.sha256's pin, 12-23): under another pin no
+  reading holds, so that a new seed that still lacks one fails by its rows rather than staying host-seed."
+  "c8aea39087caf5690a0c22255e3ffa25da110e168e18bb1b33527bf7ce254de3")
+
 (defn host-readings
   "The host's readings of HotSpot's values, [[NAME PATTERN REPLACEMENT] ...], each asked of the host this runs on: an error
   class Bytecode/error makes as its superclass (stage 0: NoSuchFieldError as IncompatibleClassChangeError, BootstrapMethodError
   as LinkageError; arbace.kernel.jvmeval's host-error, A10's own judge's reading), and NoClassDefFoundError's cause after a
-  failed initialization when the route gives none (init-cause). Empty on a host that does all as the JVM does."
+  failed initialization when the route gives none (init-cause). Empty on a host that does all as the JVM does, and under a seed
+  other than readings-seed (its metadata's :note says why)."
   [root]
   (require 'arbace.kernel.jvmeval)
-  (let [he (resolve 'arbace.kernel.jvmeval/host-error)]
-    (into (vec (for [c ["java.lang.IncompatibleClassChangeError" "java.lang.NoSuchFieldError" "java.lang.IllegalAccessError"
-                        "java.lang.BootstrapMethodError"]
-                     :let [s (he c)] :when (not= s c)]
-                 (class-reading c s)))
-          (when (= "null" (init-cause root))
-            [["NoClassDefFoundError without its cause"
-              #"!java\.lang\.NoClassDefFoundError/java\.lang\.ExceptionInInitializerError(?=$|[ |])" "!java.lang.NoClassDefFoundError"]]))))
+  (let [pin (first (str/split (str/trim (slurp (str root "/seed/arbace-seed-go.tar.xz.sha256"))) #"\s+"))]
+    (if (not= pin readings-seed)
+      (with-meta [] {:note (str "no reading under the seed " (subs pin 0 (min 12 (count pin))) ", the readings' " (subs readings-seed 0 12)
+                                ": a host-seed row is a fault")})
+      (let [he (resolve 'arbace.kernel.jvmeval/host-error)]
+        (into (vec (for [c ["java.lang.IncompatibleClassChangeError" "java.lang.NoSuchFieldError" "java.lang.IllegalAccessError"
+                            "java.lang.BootstrapMethodError"]
+                         :let [s (he c)] :when (not= s c)]
+                     (class-reading c s)))
+              (when (= "null" (init-cause root))
+                [["NoClassDefFoundError without its cause"
+                  #"!java\.lang\.NoClassDefFoundError/java\.lang\.ExceptionInInitializerError(?=$|[ |])" "!java.lang.NoClassDefFoundError"]]))))))
 
 (defn host-read
   "HotSpot's value v read as the host makes it: each reading's pattern replaced."
@@ -271,7 +281,7 @@
                        (when (seq refused) (str " (" (str/join ", " refused) ")")) ", " (get k :generator 0) " the generator's, "
                        (get k :reference 0) " of the reference; " (get k :refused-rows 0) " rows refused by name; " (get k :host-seed 0)
                        " programs host-seed (" (get k :host-seed-rows 0) " rows), equal only when HotSpot's value is read as the host makes it ("
-                       (if (seq readings) (str/join ", " (map first readings)) "the host has no reading: a host-seed row is a fault") ")"
+                       (if (seq readings) (str/join ", " (map first readings)) (or (:note (meta readings)) "the host has no reading: a host-seed row is a fault")) ")"
                        "; A4: " (get k :a4 0) " failed, " (get k :kept 0) " methods kept"))
        k])))
 
@@ -323,8 +333,16 @@
                            faults (set (keep #(second (re-matches #"fault (\S+ row \d+): .*" %)) (str/split-lines text)))
                            good (and (not ok) (every? faults seeds))]
                        [good (str (if good "   ok   " "   FAIL ") "control judge the host answers yes: " (if ok "passes" "fails") ", "
-                                  (count (filter faults seeds)) " of the " (count seeds) " host-seed rows faults")]))]
-    [(and (every? first lines) (first host)) (conj (mapv second lines) (second host))]))
+                                  (count (filter faults seeds)) " of the " (count seeds) " host-seed rows faults")]))
+        ;; another seed's pin: no reading holds (the readings were found under readings-seed's)
+        other (let [d (java.io.File. dir "other-seed/seed")]
+                (.mkdirs d)
+                (spit (java.io.File. d "arbace-seed-go.tar.xz.sha256") (str (apply str (repeat 64 "0")) "  arbace-seed-go.tar.xz\n"))
+                (let [r (host-readings (.getParent d))
+                      good (and (empty? r) (some? (:note (meta r))))]
+                  [good (str (if good "   ok   " "   FAIL ") "control judge another seed: "
+                             (if (empty? r) (:note (meta r)) (str (count r) " readings hold")))]))]
+    [(and (every? first lines) (first host) (first other)) (conj (mapv second lines) (second host) (second other))]))
 
 (defn -main [& [cmd & args]]
   (case cmd
