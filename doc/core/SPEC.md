@@ -29695,7 +29695,8 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   the block does not know counts. A register's part that is written is a known number too (amd64's `movl $60, %eax`), or every amd64 program would be such a one. There the state has up to 1,024 ranges, two functions of the program's own (`mach$touches`, `mach$guards`) ask and change them, by whole pages, and
   each store asks first, by all its bytes; what is given back, unmapped, mapped anew or below which the heap's end is put (`brk`) is written again, and a protection of no bytes keeps nothing. In every other program there is nothing.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
-- **Atomic accesses** are flat's, 8 bytes at most; 16 are refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
+- **Atomic accesses** are flat's, 8 bytes at most; 16 bytes of an exclusive pair or a casp are the wide nodes after `(fence "libatomic")` (§47.8,
+  CRS23-A8c-B1), and another of 16 is refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
   thread, lost at a store-conditional and at a system call.
 - **Floats** are §45's words on bits: `num.float`, C's `sqrt`, comparisons, conversions; `rint` by an addition of 2 to the 52nd. A row's own use of a
   conversion's exceptions (in range or not, exact or not) is worked out by comparisons. **`fma`** is a function of the
@@ -29794,7 +29795,8 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
 Each is refused by name, or traps by name, until it is built:
 
 - **Several threads** (`mach.reserve`, B13): a call that makes one traps in the judge, and the state, the reservation and the ranges without writing are one thread's.
-- **16-byte atomics** (`wide-atomic`): of the three tables arm64's alone has them (`ldxp` and `stxp` of two X registers, `casp`); ci's atomic operations are of 8 bytes at most.
+- **16-byte atomics** (`wide-atomic`) other than arm64's exclusive pairs of X and casp, which are the wide nodes since A8c (§47.8): an rmw, an atomic
+  load or store of 16 bytes (no row has one), and a compare and swap of 16 bytes whose old value no let takes.
 - An object that is not linked (`reloc`).
 - **Memory's other permissions.** Kept is what a program's `mprotect` takes away of writing (§44.6). Not kept, and not named: a page that may not be read
   either (`mprotect` or `mmap` with no permission) is read, one that `mmap` gives without writing is written, and `mprotect` of what is not mapped succeeds. rv64i ends each with
@@ -30213,7 +30215,8 @@ host, 2.1 GiB).
 `test/core/kernel/mach-flat-arm64.edn`, the twin of §46.6. **The processor is one of its judges**: on another host the verb refuses by
 name (as `asm-arm64-meaning` does), and on this one the processor runs the same executables, held to the same record.
 
-- **`mach-arm64-state.s`**: eleven functions, each called with every register seeded (the vector registers from the area); the 31 general
+- **`mach-arm64-state.s`**: twelve functions (`wide` since A8c, §47.8), each called with every register seeded
+  (the vector registers from the area); the 31 general
   registers, SP, the 32 vector registers and 32 words of memory each leaves are held to the processor's (`mach-arm64-state.txt`, 1,024
   bytes a function), a difference named by function and register. The driver itself sets SP to its own stack, loads Q0..Q31 by `ldur`,
   stores them by `stp` of pairs, and writes and leaves by `svc`.
@@ -30410,6 +30413,116 @@ pinned, 0 differ.
 | CRS23-A8-B19 | the refusals of §47.7 in `exclusive-exact`, a check before each of `run`'s statements, outside A9's hunks; a write inside a `when` or `while` taken as touching | a size beside the address in `reserved` | A9's text kept the same, so its merge is clean; an address a nested write reaches is not known before it runs |
 | CRS23-A8-B20 | the block is 2 KB, aligned: the largest exclusives reservation granule the Arm ARM allows (CTR_EL0.ERG) | this processor's granule, or the marked bytes alone | a processor's granule is its own (this one clears for a write 8 bytes off, a64i only for the marked bytes); the largest is exact on every processor, and a write outside it stays usable (main, 2026-12-23) |
 | CRS23-A8-B21 | each kind's outcome and every pair's draws pinned in the judge, apart from the processor | the processor's comparison alone | a kind whose `run` and processor agree by construction (the store alone made a pair) passes any comparison; the pins catch it |
+
+### 47.8 The 16-byte atomics (CRS23 A8c)
+
+Until A8c the flat lowering refused an atomic or exclusive access of 128 bits by name (`wide-atomic`, flat.ae's `node` and `statement`):
+ldxp and ldaxp of two X registers, stxp and stlxp of two, and casp, which had no row at either size. The meaning (§47.7) judged the exclusive pairs
+already; what was open is how the code that runs them, the node program and the Go and the native code made from it, makes 16 bytes one
+access.
+
+**What the routes run today, at every size.** The flat dialect's Go routes (ci's evaluator, the core's evaluator `tools/flatrun`, cf2g
+and flatc's Go) run one thread at a time: crt's scheduler (sched.go, CS11 (a)) passes one baton between the program's threads, where a
+thread waits and at ci's preemption points, which are calls. So ci's `ald`, `ast`, `armw` and `acas` are plain accesses (`ci.AtomicLoad`
+and its neighbours, aot.ae), and atomic because nothing else runs between two calls; the order is kept by nothing because nothing can
+see it. A machine instruction's statements hold no call, so each instruction's accesses, whatever their size, are one access to every
+other thread. Only the native executable (§31) runs threads in parallel; it has the processor's instructions for 1 to 8 bytes and refuses
+by name an access of another size, which reaches it as a plain access after `(fence "libatomic")` (CS-atomics-2 (a)). And the asm crop
+on the flat dialect runs one thread (B13, B15): a program that starts another is refused.
+
+**The options**, each with what it costs:
+
+- **(a) A lock per address**: striped locks by the 16-byte block an access touches, every 16-byte atomic through its stripe, and the
+  plain 128-bit accesses that LSE2 makes single-copy atomic (ldp, stp and ldr/str of a q register at an aligned address) through it
+  too. Costs: an 8-byte atomic on the same bytes that does not take the lock breaks the 16-byte one (an 8-byte `stlr` or `ldadd` lands
+  between a lock-based casp's compare and its store: a lost update, a torn pair that the processor forbids). Excluding it means every
+  atomic access of any size takes the stripe of its block, so the 8-byte ones lose their lock-freedom, and still leaves the plain
+  stores: in machine code nothing marks a plain `str` as touching shared memory, and on arm64 a plain store and a casp on the same
+  bytes are each single-copy atomic, so a lock that the store does not take gives an outcome no processor gives. The only lock that
+  excludes every access is one around every access, which is the baton. Every aligned q load of memcpy would take a lock as well. Go's
+  sync/atomic has no type of 128 bits, so this is also the only way the Go routes could make 16 bytes atomic under parallel threads.
+- **(b) The processor's own instruction, through the native route only**: ldxp/stxp loops or casp on arm64, `lock cmpxchg16b` on amd64,
+  refused by name elsewhere. Costs: the Go routes refuse every program that has one, so the eval and AOT levels lose what they run today
+  (the meaning and the evaluator agree, and the judge holds them to this processor); Go has no 128-bit atomic and the Go-forms route
+  prints no assembly, so the Go code cannot reach the instruction. On amd64 a 16-byte atomic load is `cmpxchg16b`, which writes, so a
+  load from a read-only page faults (why gcc 7 moved 16-byte atomics to libatomic); on arm64 without LSE2 the same holds for the
+  ldxp/stxp load. Mixing with 8-byte atomics is the processor's own and exact.
+- **(c) Both**: (b) where the route has the instruction, (a) elsewhere. Costs: two implementations to judge; (a)'s mixing problem
+  wherever (a) is used; a program's atomicity depends on its route.
+- **(d) The baton, as at every other size** (the routes as built): the lowering writes each 16-byte atomic as the wide nodes it already
+  has (`wld`, `wst`, `wcmp`), after `(fence "libatomic")`, the reservation kept in the state as for 8 bytes; the Go routes run them
+  as one access because no other thread runs within an instruction, and the native executable refuses them by name (CS-atomics-2 (a)),
+  as it refuses C's 16-byte objects. Costs: nothing runs in parallel, which is the routes' design already (CS11 (a)); the day a Go route
+  runs threads in parallel, every atomic changes, the 8-byte ones too, and (c) is the choice then; the native executable has no 16-byte
+  atomic until it takes (b)'s instructions. Mixing with 8-byte atomics on the same bytes is exact (every instruction is one access, as
+  sequentially consistent as the baton makes it, which is stronger than arm64 asks), and Go's missing 128-bit atomic does not matter.
+
+**What the judge can witness**, under any option: one thread. The processor and a64i give each instruction's result: the status of
+stxp, the memory both halves leave and which register holds which (the lower address in the first register), the old pair casp
+returns in Rs and Rs+1 whether or not it stores, the alignment fault (an exclusive pair or a casp at an address that is no multiple of
+its total size, SIGBUS, `(atomic u128 b)`), and the pairs' reservation rules of §47.7. Contention, two threads racing on the bytes, is
+witnessed by neither the judge nor the asm crop's flat programs (B13, B15); it is what would tell (a) from (b), and it is what (d) has
+no part in.
+
+**casp's rows** (CASPW, CASPAW, CASPLW, CASPALW; CASPX, CASPAX, CASPLX, CASPALX). The decoder gives Rs and Rt as numbers (the
+classes `XSeqPairsClass` and `WSeqPairsClass` list no registers), so the table's `xpair`, `wpair`, `set-xpair` and `set-wpair` name the
+pair by a `case` of the even number: Rs at the lower address and the lower half, Rs+1 the upper, X30's pair with XZR as its upper
+half. An odd number (UNDEFINED) is none of the case's arms, refused. Each compares its pair with memory at the total size, 8 or 16
+bytes (`(atomic u64 b)`, `(atomic u128 b)`), stores Rt:Rt+1 when equal, and puts the old pair into Rs and Rs+1 either way.
+
+- **The judge** draws the pair's even number (not X28's, the slot's; with a directed choice not X30's, whose upper half is XZR) and
+  puts the compared pair into memory a third of the time, and its lower half alone a third, so that a comparison of one half differs.
+- **Found by the rows:** meaning's `cas` compared 128 bits by `norm`, which keeps the lower 64. At 1 4 1, before the fix, 6 states of
+  CASPX, CASPAX, CASPLX and CASPALX differed from the processor and a64i alike: the pair in memory equal, `run` did not store. Compared at
+  the type's width, 0 of 80 states differ (CASP's eight records, CASX, CASALW and CASB).
+- **`norm` at 128 bits, wherever `run` took it** (the coordinator's question after the finding): `norm` gave a 64-bit number at every
+  width, so at 128 it kept the lower half. `norm` now keeps 128 bits whole, not negative, as a u128 cell holds them (and `exact` gives an
+  i128 its sign), which cures each place `run` took it at 128: `cas`'s compared value (the rows above; the fix's first form, a test
+  beside `cas`, is gone), a store into `:mem`'s whole words and an atomic `max` or `min` (`extreme`).
+  An `rmw` of 128 bits folded by `fold`, which has no 128 bits, and stored nothing (an exception); it is `wide-fold`'s now.
+  No row reaches the last three (the judges' states are `:bytes`; arm64's LSE128 has no row, this processor no FEAT_LSE128), so they
+  fail first by a probe of `run` alone, on `:mem` with 2^64 + 2 at 16: before, a u128 store of (join 1 2) left 2, an `rmw add` of 1 threw,
+  `xchg` of (join 3 4) left 4, `max` with 1 left 2, a `cas` equal stored the lower half of (join 5 6); now 2^64 + 2, 2^64 + 3,
+  3·2^64 + 4, 2^64 + 2 and 5·2^64 + 6. The expressions of 128 bits were right already: `wide-fold` keeps 128 bits, and refuses by name
+  what it has not (a comparison, a conversion), so no row of 128 bits was silently wrong but `cas`.
+  The corners `:zero` and `:least` take `norm` too, but neither is placed at 128 bits: `:zero` is clz's and ctz's, which `wide-fold`
+  refuses, and `:least` is neg's at 64 bits or fewer. `:least`'s reference value was `(bit-shift-left 1 (dec w))`, whose shift a long
+  masks to 63, so at 128 it would have been 2^128 - 2^63 and not 2^127 (the review of 5c5f0c2c50); it is a BigInteger's shift now,
+  the same number at every width up to 64.
+- **`wide-run`, the meaning verb's check of `run` at 128 bits** (arm64-judge, with the controls; the review's MEDIUM: the cures beyond
+  `cas` had no check in the tree): the probe's five values on `:mem` with 2^64 + 2 at 16 (a u128 store, an rmw add, xchg and max, an
+  equal cas), an rmw max of i128 with 1 over 2^127 (negative, so 1), and a u128 div by 0, each a control line. The reader's mutant mm13
+  (`store` taking the lower 64 at 128, and `exact`'s i128 sign deleted) fails all seven. `exact`'s deletion alone fails the i128 row.
+  **A u128 div or rem by 0** threw BigInteger's "divide by zero" (the reader's note, older than A8c); `wide-fold` refuses it by name now,
+  "run: no div of 128 bits by 0", as `fold` has no meaning for it at 64 bits.
+- **Controls**: `casp-halves` (the old pair into Rs and Rs+1 swapped; CASPX and CASPALW: 141 of 144 states differ) and `casp-low` (the
+  pair compared by its lower half alone; CASPALX and CASPW: 43 of 144, in memory).
+
+**On the flat dialect** (B1 (d)), `node` and `statement` in arbace.kernel.asm.flat:
+
+- **reserve-load of 128 bits** (ldxp, ldaxp of X): the reservation's address and size into the state as at 8 bytes, then `(fence
+  "libatomic")` and `wld` of the 16 bytes, a `wseq`. **reserve-store of 128 bits** (stxp, stlxp of X): the reservation compared as at 8
+  bytes; when held, the fence and `wst` of the pair, status 0; either way the reservation ends.
+- **casp of X** (`wide-cas`, the let that takes the compare and swap's old value): the fence, the 16 bytes read into the let's place,
+  then `wst` of Rt:Rt+1 when `wcmp` finds them equal to Rs:Rs+1; a store the program may not make traps before it, as every atomic store.
+  casp of W is 8 bytes, flat's `acas` already. An rmw, atomic load or atomic store of 16 bytes, which no row has, is refused by name
+  (`wide-atomic`), and so is a 16-byte compare and swap whose old value no let takes.
+- **`mach-arm64-state.s`'s `wide`**: ldxp and stxp of a pair (done, status 0), ldaxp of what was stored and stlxp of it swapped back
+  (0), a stxp with no reservation (1), casp of X equal (stored), caspal of X whose lower half alone is equal (kept), caspa of W equal and
+  caspl of W whose lower word alone is (kept). The processor's record was taken again (`run record state`): the eleven functions'
+  words differ from the old record only by addresses, 0x80 later in data and 0x70 in the text after `wide`.
+- **Failing first**: at 064ffde1de's lowering the state program is refused, "wide-atomic: (reserve-load u128 relaxed X9): no atomic
+  operation of 128 bits below this" (0 of the table's 593 records met, the state alone); with A8c, the processor and the evaluator both
+  hold to the record (122 met, the state alone).
+- **Controls** (mach-flat-arm64.edn, each caught at the cell it names): `:wide-halves` (ldxp's halves swapped: wide x10),
+  `:wide-store-low` (stxp's lower 8 bytes alone: wide x14), `:wide-cas-low` (casp compared by its lower half: wide memory 10) and
+  `:wide-cas-old` (casp's old pair read after its store: wide x20).
+
+Built as recommended, not ruled: (d) over (c), the coordinator's choice of 2026-12-23.
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A8c-B1 | (d): 16-byte atomics as the wide nodes after `(fence "libatomic")`, one access under the baton on the Go routes, refused by name in the native executable | (a) striped locks, (b) the native instruction only, (c) both | the routes run one thread at a time at every size, so (d) is exact where they run and needs no lock; (a) cannot exclude a plain or 8-byte access in machine code; (b) drops the Go routes, which cannot reach the instruction; (c) is the choice when a Go route runs threads in parallel |
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 

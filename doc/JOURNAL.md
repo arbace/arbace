@@ -1626,3 +1626,12 @@ CRS23 A10's second part (doc/core/SPEC.md §49.8): what A10 had left refused by 
 - **Limits by name:** a bootstrap of the world's other than the known ones; the checks of a VarHandle's call type, which stage 0's own VarHandle does not make and a build of main will.
 
 Decisions CRS23-A10b-B1 to B4 are built as recommended, not ruled.
+
+## 2026-12-23 05:49 UTC: arm64's 16-byte atomics on the core (crs23-atomics16-1223)
+
+- `casp`, and `ldxp`/`stxp` of X pairs, have their meaning in 128-bit numbers and are lowered to the flat dialect as wide accesses under the scheduler's one-thread rule: one access, which no other thread passes within an instruction (doc/core/SPEC.md §47.8). The native executable refuses them by name.
+- **Judged on an arm64 processor:** 565 instruction records, 8,232 states, none different, 48 controls; 29 programs through the flat dialect, 138 of 593 records met there (16 more than before).
+- **Found on the way:** the meaning's own numbers took the lower 64 bits of a 128-bit value in five places. No record of the table reached four of them, so the review's mutant passed the whole check; seven rows at 128 bits now run with the controls, and a division by 0 there is refused by name.
+- Reviewed by a non-author: one medium finding (those rows), cured.
+
+Decision CRS23-A8c-B1 is built as recommended, not ruled.
