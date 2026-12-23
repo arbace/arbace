@@ -5,10 +5,9 @@
 	.globl	_start
 	.type	_start,@function
 _start:	subq	$128, %rsp
-	movl	$-100, %edi
-	leaq	name(%rip), %rsi
-	xorl	%edx, %edx
-	movl	$257, %eax
+	leaq	name(%rip), %rdi
+	xorl	%esi, %esi
+	movl	$2, %eax
 	syscall
 	movl	%eax, %edi
 	fnstenv	(%rsp)

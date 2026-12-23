@@ -2091,3 +2091,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Seven moves of a vector's lane 0** (UMOV, SMOV) have their meanings on arm64, judged on 28 and 448 states with 84 controls.
 - **Limits, named:** 2,009 bytes of arguments and environment (2,045 before); riscv64's answers have no processor beside them.
 - **Judged here:** the vector's rows on this processor (8 judged, 0 failed), the lowering refused over an old unit, one compile check of both branches together.
+
+## 2026-12-23 15:02 UTC: Machine code: how floats round and what they flag on amd64, and bytes without a value in a signal's frame (crs23-mxcsr-1223)
+
+- **MXCSR is state now:** the rounding mode and the five flags of SSE's operations, set and read by ldmxcsr and stmxcsr, and x87's environment (fnstenv, fldenv) with its control word; a mode the evaluator has no meaning for (flush to zero, denormals as zero, an unmasked exception) traps by name. Every operation of the rows was judged against this processor (CR11's meaning run, whole, before the reading; no form changed since).
+- **A thread's own:** a new thread starts with its parent's rounding mode, flags and x87 control word, and the parent's stay its own; judged on this processor and the evaluator.
+- **A signal's frame** holds the program's own float state. Bytes that Linux leaves without a defined value there, and r11's word, trap by name when a handler reads them, where they read as 0 before: a table of at most 64 blocks of 64 bytes, one for all threads; a program that has none pays nothing.
+- **A non-author's reading** found no wrong value; its remark on threads was built.
+- **Joined at the landing** with the lowering function by function and the auxiliary vector: the rows where they meet, 27 judged on this processor, 0 failed; the three processors' vector programs lowered in the streamed form.
+- **Decisions, built as recommended, not ruled by the user:** SPEC §46.5's X14 to X17.
+- **Owed:** one whole asm-flat run on each of the three processors at the end of this series; the compile check of the join, taken with the next landing of these files (the branch's own, before the join: 83 sources, 0 failed).
