@@ -31424,7 +31424,9 @@ that are new on the others are listed here.
   form instead of `true` where the assembler would choose another.
 - **The exception table** is `dc.prompt [stack] :succ [HANDLER ...] {:tag "jvm" :rows [R ...] :catch [CLASS-or-nil ...]}`, one for a range,
   nested as the ranges are, in a block of its own named `p12` (`p12.1` one level in). The handler takes the exception. A range entered in its
-  middle is cut there: its pieces have the same `:rows`. A branch out of a region goes to a block around it.
+  middle is cut there: its pieces have the same `:rows`. A branch out of a region goes to a block around it. A table that no nesting holds (two
+  ranges that cross, or a row of a range before a row of a range inside it) is cut at every range's ends instead: a prompt an interval, its
+  `:rows` every row that covers it in the table's order, none inside another (§55).
 - `:loc [:jvm INDEX LINE]` is the instruction's index in its method and its source line. The way back reads it only where `(uninit INDEX)` names an
   `obj.new` by it.
 
@@ -31450,7 +31452,7 @@ cut, passed over or printed stale. Whatever a change elsewhere can make wrong is
     version 50 whose code has a StackMapTable, a branch's target, a handler or the code after a jump with no frame (JVMS 4.10);
   - a block's argument whose type is not what the code before gives; types that do not meet; an operand, a local or a method's result of another kind;
   - a successor in a region that is not around the operation; a prompt's `:rows` not ascending with `:catch`, or not before those of the prompt around it; rows
-    with a gap or that cross;
+    with a gap;
   - a table's local past `:max-locals`; `MethodParameters`, parameter annotations and type annotations of a parameter that do not count the parameters the
     descriptor has, unless `:uncounted` names them;
   - `:kind`, the unit's `:name`, a `ret`'s successors that differ from what they repeat;
@@ -31472,10 +31474,13 @@ unchanged. The class says what the forms here do not hold; it does not say that 
 
 | class | when | legal code among it (run on the JVM) |
 |---|---|---|
-| `row-order`, `crossing`, `range` | a row before a row of a range inside its own; two ranges that cross; an empty range | `row-order` (legal.ae `lateinner`) |
+| `range` | an empty range | not established |
 | `stack`, `falls-off` | the stack does not add up; the code runs off its end | in version 49, where no path comes (`deadunder`, `deadend`); a subroutine that drops its return address (`jsr-pop`) |
 | `frame`, `max`, `type`, `jsr` | a frame, a maximum (a table's local past it too) or a kind as above; a `ret` that no `jsr` reaches | not established |
 | `name`, `desc`, `operand`, `offset` | a name with a dot, a descriptor that is none, an operand out of its table or a switch's cases out of order, a CharacterRangeTable's row inside an instruction | not established |
+
+Until class-kept-1223 `row-order` and `crossing` were kept too: a row before a row of a range inside its own, two ranges that cross (legal
+code among them: legal.ae's `lateinner`). They are lowered as intervals now (§55); the mutant `:no-intervals` keeps them again.
 
 A name or a descriptor of the class's own refuses the class, and so do `no-symbolic` and `unreadable`, repr/jvm's refusals.
 
@@ -31488,7 +31493,9 @@ operations are defined, that it lifts and assembles to the same bytes, and that 
 - `insns.ae` and `attrs.ae`: each of the JVM's 202 instructions and each of the 36 attributes repr/jvm reads (the sample checks that none is
   missing), encodings and frame forms no assembler would choose, ranges entered in their middle, a pool and an order of the methods' code to keep;
 - `kept.ae`: a method for each reason of §43.3 that keeps one, each kept for that reason; `legal.ae`: legal code that is kept, and subroutines
-  that a handler leaves; `types.ae`: types that only the code gives, its unit `types.core`, byte for byte;
+  that a handler leaves; `types.ae`: types that only the code gives, its unit `types.core`, byte for byte; `intervals.ae`: tables that no nesting
+  holds, lowered as intervals (§55), a handler inside its own range among them, and a method of 39 ranges each crossing the next, whose code
+  the sample counts lowered once and whose rows copied to each interval they cover (`no code copied`);
 - `changed.ae`: a javac class and three small ones, which `edits.edn` changes: a row a change that a pass or a hand might make, either printed, and then the
   printed class file's own unit is the changed one, or refused, for the reason the row states;
 - repr/jvm's own (`test/jvm/fixtures/b2j`, `J.ae`): subroutines, uninitialized objects, dynamic constants, monitors.
@@ -31501,9 +31508,10 @@ The rows of `edits.edn` are the review's of this slice (2026-12-22) and what its
 table itself: the lowering and the lift share it, so that `lt` for `ge`, the wrong NaN, `shr` for `ushr`, `i1` for `i8` or a lost `:sat` comes back as
 the right bytes. For those five the judge is evaluation: A10's runs.
 
-38 controls: 31 edits of a unit's text, among them a branch's successors swapped, a handler taken out, a pool entry moved, an attribute left
-out, and 7 mutants of the lowering (`*fault*`): a table row dropped, successors swapped, a pin dropped, an attribute dropped, no `:enc`, no frame
-forms, no pieces. Each must fail with its own reason.
+41 controls: 31 edits of a unit's text, among them a branch's successors swapped, a handler taken out, a pool entry moved, an attribute left
+out, and 10 mutants of the lowering (`*fault*`): a table row dropped, successors swapped, a pin dropped, an attribute dropped, no `:enc`, no frame
+forms, no pieces, and since class-kept-1223 no intervals (a table no nesting holds kept again), an interval holding only its first row and an
+interval holding its rows reversed (§55). Each must fail with its own reason.
 
 ### 43.5 What is fixed, and what may still move
 
@@ -34062,7 +34070,8 @@ host (line numbers: lowered, each call's and new's `file-loc` the LineNumberTabl
 `Rt.describe` puts the interpreted frames in a stack trace). 2026-12-23 at A10b's end (§49.8): 30 pass, 1 unspecified, 5 known (3
 kept, 1 owed, type annotations, 1 of the host): the 5 refused and the lookup pass. The known list's three silent entries (line numbers, the lookup, type
 annotations) state their whole width since A10's review (its M3 and M4): every stack trace's frames, every caller-sensitive call,
-every annotation.
+every annotation. Since class-kept-1223 (§55) handlers and handlers-49 pass (their ov's table lowered as intervals) and leave
+the known list, whose one `:kept` entry is jsr-51's.
 
 The driver's list of the controls is judged against `arbace.kernel.jvmeval`'s `controls` both ways (A10b's last look: fourteen
 defined controls were never run): a control defined and not listed, listed and not defined, or listed without a result fails by
@@ -34176,7 +34185,8 @@ The host: stage 0's world has BootstrapMethodError without its constructors (a s
 superclass LinkageError, as it makes IncompatibleClassChangeError for NoSuchFieldError. jrt's lookups reach the core's classes (a Lookup's
 `findStatic` of a method javaklass made, and its handle's invocation, measured on stage 0, 2026-12-23).
 
-**host-seed** (class-diff-1223, main's ruling 2: a map that makes the host's answer equal is a fault of the judge, not no fault).
+**host-seed** (class-diff-1223, main's choice 2, built as recommended, not ruled by the user: a map that makes the host's
+answer equal is a fault of the judge, not no fault).
 The judge read those three as equal until then. Now `host-readings` asks the host once what it makes otherwise than the JVM:
 NoSuchFieldError as IncompatibleClassChangeError and BootstrapMethodError as LinkageError (`host-error`), no sealed class without
 `permits` (`permits?`). A result equal to the expected one only when the expected one is read so is **host-seed**: printed
@@ -34411,7 +34421,8 @@ family (`refused MAIN FAMILY ROW`): a refused statement's row is `!!refused FAMI
 The judge (`judge ROOT WANT GOT LIST...`) holds the route's lines to HotSpot's, program by program and row by row. A fault: a
 program either side lacks, a line of either that is no program's or of no listed one (the route's A4 and refusal lines apart;
 the route's side since a51b's note 4), a program twice, a crash (`!!`), a row that differs, an A4 failure. The reference has
-its own control (main's rule 5): a missing or empty reference, a line of no program's (an error the JVM printed) or a program
+its own control (main's choice 5, built as recommended, not ruled by the user): a missing or empty reference, a line of no
+program's (an error the JVM printed) or a program
 it lacks fails by name; each run says how many lines and bytes of reference it compared, and none compared is a fault. A
 refusal by name is no fault, counted by family (whole programs and rows apart, each with its families); a row equal only as
 the host reads HotSpot's value is **host-seed** (below), counted and never equal.
@@ -34441,7 +34452,8 @@ writes (all 25 class files compared). They run on the core and through A4, judge
 host's readings, each program's outcome held by name to the one the kept file gives it before its classes, `(class-diff/outcome
 MAIN OUTCOME)`: `:pass`, or what else it is as the judge gives it (`{:host-seed [ROW ...]}`, `{:refused FAMILY}`, `{:refused-rows
 {ROW FAMILY}}`, `{:kept [CLASS METHOD KIND]}` ...), so that a change either way fails by the program's name (a51b's F1: the judge
-alone passes a refusal, a program's or a row's, and a pass turned host-seed; main's ruling, the outcomes in the kept file rather
+alone passes a refusal, a program's or a row's, and a pass turned host-seed; main's choice, built as recommended, not ruled
+by the user: the outcomes in the kept file rather
 than the summary's counts). Then the judge's controls on that run and the outcomes' own (a refusal planted into the run, the first
 passing program's row 0: the judge passes it, the outcomes must fail by its name), then test/core/kernel/class-diff-klass-init.ae
 (fault 2's cure, read from Compiler.ae, §52.5) and its control: a fault planted in Klass's couldNot (the later use given no cause,
@@ -34450,6 +34462,9 @@ Cdinvoke_0's, Cdinit_0's and Cdmix_0's row 0, their outcomes `{:host-seed [0]}` 
 control as it must be; 20 s on the loaded host (load 20, 34 s at 30). class-diff-kept.hotspot is round 1's HotSpot rows KEEP of
 each program, which the statements' independence makes theirs, and HotSpot's own line for these very files: java 26.0.2.1 on the
 main host, -Xverify:all and -Xint, printed it byte for byte (2026-12-23; q, data/class-diff-1223/for-vm/kept1/ at 1778e4a16f).
+
+Since class-kept-1223 the same kept run holds class-kept's three programs (test/core/kernel/class-kept.ae, §55.3) beside these
+eleven, 14 in all, and the intervals' own control follows it (`undone`, §55.2).
 
 ### 52.4 The planted faults
 
@@ -34506,7 +34521,7 @@ methods kept. Its twelve controls on the whole round as they must be (the host a
 
 **Fault 1** (138 rows of round 1 before its cure): an `ldc` of a class no loader defines was lowered to `core.const :class`,
 whose evaluation threw interp's "Class not found" as arbace.lang.ExceptionInfo where HotSpot throws NoClassDefFoundError (its cause
-ClassNotFoundException). Cured in A10's lowering (49c5ecef54, ruling 3): a class literal is a constant only when the lowering knows
+ClassNotFoundException). Cured in A10's lowering (49c5ecef54, main's choice 3): a class literal is a constant only when the lowering knows
 the class, any other is resolved at the `ldc`'s run through the caller's loader, once. Its fixture is linkage-edges' row noClass,
 its control `jvm-class-missing` (§49.3).
 
@@ -34527,10 +34542,11 @@ ranges that cross (222), or a row of an outer range standing before a row of a r
 catches first. The one worth curing, both at once: cut the code at every range's ends into intervals, each with the rows that
 cover it in the table's order (HotSpot's rule: the first row whose range holds the pc and whose class matches), one handler list a
 block, no nesting asked; class files of other compilers and of the JDK's own tests (jvm.ae's kept fixtures `interleaved`,
-`outer-inner-outer`, `lateinner`) have such tables. Main's ruling (2026-12-23): the cure is a branch of its own,
+`outer-inner-outer`, `lateinner`) have such tables. Main's choice (2026-12-23; built as recommended, not ruled by the user):
+the cure is a branch of its own,
 class-kept-1223, after this one; it keeps a handler that covers itself (javac writes such rows for finally) and copies no code
 for a method of many ranges, only its tables; its rows jvm.ae's kept fixtures first, then these 469 as the judge (exc and mix
-alone). Until then a kept method is refused by name, and nothing waits on it.
+alone). Until then a kept method is refused by name, and nothing waits on it. Cured there (§55): the 469 rows are HotSpot's.
 
 Planted faults (§52.4) and the kept check (§52.3) were made from this round; each family stops at its 300: none has a fault
 left.
@@ -34561,9 +34577,9 @@ rows hold class names only, so neither shows. jrt's ClassInit (jrt-init-cause-12
 
 ### 52.6 Decisions (built as recommended, not ruled)
 
-The rulings (main's, 2026-12-23) are named where they apply: rule 5 (the reference's own control), ruling 2 (a host's stand-in
-is no equality: host-seed), ruling 3 (fault 1's cure), cure (A) of fault 2 in Compiler.ae, and the two `:full` steps. What no
-ruling covered was built as recommended:
+Main's choices (2026-12-23), each built as recommended and not ruled by the user, are named where they apply: choice 5 (the
+reference's own control), choice 2 (a host's stand-in is no equality: host-seed), choice 3 (fault 1's cure), cure (A) of fault 2
+in Compiler.ae, and the two `:full` steps. What main did not choose was built as recommended too:
 
 - **CF-1** The generator's own check is the JVM crop's runner (`arbace.lang.Bytecode`: define, link, verify, interpret), not a
   verifier of class-diff's own: it is the checkout's, it runs where the core runs, and HotSpot's `VerifyError` or
@@ -34970,3 +34986,124 @@ GHC (hs-stg-3, SHA256SUMS f4aeb2e3…) and is held to its sources; the other thi
 14 programs and 28 runs with 0 faults, 0 fallbacks and 8 refusal rows, all matched, and its rows are the second round's byte for
 byte. In the kept set only sch2.chains and sch2.ml changed (the NaN's literal), so their digests were written again with no run.
 `bound-diff --kept`: ok, 41 of 41 controls (17:03:18–17:03:21 UTC).
+
+## 55. Exception tables that no nesting holds (class-kept-1223)
+
+Round 1 of class-diff (§52.5) left one family of A10's refusals, `kept`: 469 rows (exc 391, mix 78), each a statement whose
+method A4 (§43) kept as repr/jvm's forms because its exception table has no nested form: two ranges that cross (222), or a row of
+an outer range before a row of a range inside it (247), where the outer catches first. Class files of other compilers and of the
+JDK's own tests have such tables (jvm_sample's legal.ae, b2j's handlers). Main's choice (2026-12-23; built as recommended, not
+ruled by the user): a branch of its own, after
+class-diff; the code cut at the ranges' ends into intervals; a handler that covers itself (javac writes such rows for finally)
+kept; a method of many ranges copying its tables, never its code; its rows jvm.ae's own kept fixtures first, then the 469 as the
+judge (exc and mix alone); the kept check holding each program's outcome, as class-diff's (§52.3).
+
+### 55.1 The intervals
+
+`arbace.kernel.jvm/groups-of` asks first whether the table nests: its ranges sorted outer before inner, no two crossing and every
+row of an outer range after the rows of the ranges inside it. When it does, the prompts are as before (§43.2), nested as the ranges
+are. When it does not (the first pair that breaks it named as before, `:crossing` or `:row-order`), the code is cut at every row's
+start and end, and each interval [A, B) between two consecutive ends that some row covers is a group: its rows every row whose
+range holds A, in the table's order. That is HotSpot's rule (JVMS 2.10, §6.5 athrow: the table searched from its first row, the
+first whose range holds the pc and whose class matches catches), and no interval lies inside another, so a block's prompt holds
+all the rows the JVM would try there, in the order it tries them.
+
+- **A range entered other than at its start** is cut there as before (§43.2): the intervals are groups like any other, and a
+  handler inside its own range (and inside the other rows' too) starts a piece of the interval that holds it, its prompt's
+  successor (intervals.ae's `crossing` and `roworder`).
+- **The code once**: each instruction is lowered once, in the interval that holds it; what an interval copies is its rows
+  (`:rows`, `:catch`, its handlers as `:succ`). The sample's row `no code copied` holds intervals.ae's `many` (a class of its own,
+  39 ranges each crossing the next): its 43 instructions lowered once each, and the rows its prompts hold (78) the intervals its
+  39 rows cover.
+- **The way back is unchanged**: scan-code reads each prompt's rows, a row's pieces joined (they leave no gap: the intervals a row
+  covers are adjacent), and the table is printed in its rows' order; groups-of on that table gives the lift the same intervals
+  for its states. §43.3's "rows that cross" is no longer refused.
+- **A10 is unchanged**: a block's chain of prompts is one prompt, its rows tried in their order (`wrap!`).
+- A table that nests keeps its form, so the frozen jar's units (javac's: no table that does not nest, 0 methods kept,
+  test/core/kernel/jvm-results.edn) do not move.
+
+The checks, each failing first on the lowering before this one:
+
+- `bin/core-kernel jvm-sample`: `kept-methods` names no method of the tables that no nesting holds (handlers.ae's and
+  handlers-49.ae's `ov`, legal.ae's `interleaved`, `outer-inner-outer` and `lateinner`, kept.ae's `crossing` and `roworder`), and
+  intervals.ae's are new: 8 rows failed (those six fixtures, intervals.ae#1 and `no code copied`), 266 judged (267 with
+  `:interval-reversed`'s control) and none failed after. Three mutants of the lowering join §43.4's: `:no-intervals` (the
+  tables kept again: `kept: crossing()V crossing`), `:interval-first` (an interval holding only its first row: roworder's other
+  handler is reached by nothing, its `pop` on an empty stack, `kept: roworder()V stack`) and, from a51b's reading,
+  `:interval-reversed` (an interval's rows in reverse order, not the order the JVM searches them in: the lift's `its rows [1 0]
+  are not ascending, the order their classes are tried in (method crossing()V)`). Run on class-kept's programs (§55.3) in place
+  of `:no-intervals` (probes, not kept), the kept run sees both: under `:interval-first` A4 fails all three and Cdmix_29 is
+  faulty (Cdexc_1 and Cdexc_84 pass on the core, their first rows enough for their values); under `:interval-reversed` A4 fails
+  all three and each is faulty. edits.edn's `kept-key` changes kept.ae's `range` now (its `crossing` is lowered).
+- `bin/core-kernel jvm-eval --b2j-fixtures handlers,handlers-49`: both failed (status 1, ov's UnsupportedOperationException after
+  the lines before it) with b2j-known.edn's two `:kept` entries taken out; both pass (§49.7).
+- **The 469 rows**: round 1's 299 programs with a kept row (exc 228, mix 71; their list cut from round 1's, the class files as
+  round 1 wrote them) on the core with the cure, three processes under heavy-lock, 16:40 to 16:51 UTC (2026-12-23, stage 0),
+  judged against round 1's HotSpot lines: 299 compared, 275 pass, 0 faulty, 0 crashed, 0 rows refused, 24 programs host-seed
+  (34 rows, round 1's readings on mix's other rows; none of them one of the 469), and A4 none kept, none failing. Every one of the
+  469 rows is HotSpot's.
+
+### 55.2 The judge's rows of a cut program
+
+A program cut to KEEP (the kept check's, the planted faults', the shrinker's) runs KEEP's statements alone, its row r the r-th of
+them. `core-value` took a refused statement's number (`stI`, or a method the generator named `PREFIXI_K`) as its row: right in a
+whole program, wrong in a cut one, where a refused statement marked another statement's row, or none, its method's
+UnsupportedOperationException then read as a fault rather than a refusal by name (found here: on the lowering before §55.1,
+class-kept's Cdexc_1, KEEP 0,2, gave `:faulty [1]` for st2's refusal, and Cdmix_29, KEEP 5, `:faulty [0]`). Now `statement-rows`
+maps statement I to the position of `stI` among the main class's statement methods (read from its class file through repr/jvm),
+so a refusal marks the row its statement holds. Nothing landed is changed by it: class-diff's kept programs have no refused row,
+and round 1 ran whole programs. Built as main recommended (2026-12-23), not ruled by the user, the control below failing first.
+
+Two verbs of the judge are new or wider:
+
+- `kept ROOT KEPT WANT DIR [KEPT WANT]...`: several kept files in one run, their references one, each program's outcome held to
+  its own file's (a program given in two files is given twice), so that the judge's controls hold what every file brings (a
+  file with no host-seed row alone leaves the control "the host answers yes" nothing to hold).
+- `undone ROOT KEPT WANT DIR`, the intervals' own control: KEPT's programs, every row of which needs its table lowered as
+  intervals, run with `arbace.kernel.jvm/*fault*` bound to `:no-intervals` (A10 lowers in the judge's thread): each program's
+  every row must be refused by name, `kept`, at its statement's row, each statement's method kept by A4 for its table, its kept
+  class `crossing` or `row-order` (A4's lines, the run's `a4?`: a51b's note, A10's family alone being any kept class), and none
+  faulty, crashed or passing. It failed first on the old rows (Cdexc_1 `{:refused-rows {0 "kept", 2 "kept"}, :faulty [1]}`,
+  Cdmix_29 `{:faulty [0]}`: the mutant of the mapping, the statement its own row) and holds with `statement-rows` (Cdexc_1 rows
+  0,1 (row-order, crossing), Cdexc_84 rows 0,1 (row-order, crossing), Cdmix_29 row 0 (row-order)). The kept class's check
+  failed first too: with `:no-intervals` keeping the tables under another class (a probe of jvm.ae, `:stack`), the check of
+  the family alone passed and this one fails (Cdexc_1 `{:kept ["Cdexc_1 st0(Ljava/lang/StringBuilder;)V stack" ...]}`, each
+  program so).
+
+### 55.3 The kept programs
+
+test/core/kernel/class-kept.ae: three programs of round 1 whose statements A4 kept and A10 refused (`!!refused kept` in round 1),
+each cut by the generator to those statements (`text FAMILY SEED KEEP`, as class-diff's, §52.3), chosen by the statements' own
+events (the generator's notes) to hold every shape §55.1 lowers: Cdexc_1 KEEP 0,2 (a row before the rows of a range inside its
+own; two ranges that cross), Cdexc_84 KEEP 0,1 (both, a handler inside its own range among them, and a handler reached by
+falling in) and Cdmix_29 KEEP 5 (the same in mix). class-kept.hotspot is round 1's HotSpot rows KEEP of them (q's for-main
+class-diff/round1, hotspot.txt of sha256 2d2fba57d6b6...): a statement is independent of the others, so the program cut to KEEP
+prints those rows; and HotSpot's own line for these very class files is the same: java 26.0.2.1 on the main host,
+-Xverify:all, compiled and with -Xint, status 0 both times and nothing on stderr, printed it byte for byte (2026-12-23; q,
+data/class-kept-1223/for-vm/class-kept1/ at 6d43e9d814; the pack, the generator's `one` of each, the same 11 class files as
+class-kept.ae's text assembled). Each program's outcome stands before its classes, `(class-diff/outcome MAIN :pass)`.
+
+`bin/core-kernel class-diff --kept` runs them with class-diff's eleven in one kept run (`kept ... KEPT WANT`, §55.2): 14 programs,
+11 pass and the three host-seed of §52.3, each outcome its file's; the judge's controls on the 14; then `undone` on class-kept's
+three. On the lowering before §55.1 (jvm.ae as it was, an overlay before the checkout on ARBACE_PATH) the three fail by name:
+Cdexc_1 `{:kept [... row-order, ... crossing], :refused-rows {0 "kept", 2 "kept"}, :faulty [1]}` (with the old rows, §55.2),
+Cdexc_84 `{:kept [...], :refused-rows {0 "kept", 1 "kept"}}`, Cdmix_29 `{:kept [...], :faulty [0]}`. With the cure: as they
+must be, 32 s on the loaded host. No new planted fault: the families' faults are §52.4's, on class-diff's kept programs, and the
+intervals' own is `undone`.
+
+### 55.4 Decisions (built as recommended, not ruled)
+
+- **CK-1** Intervals only where no nesting holds: (a) a table that nests keeps its nested prompts (**built**); (b) every table as
+  intervals. (b) would change every unit with a table (every one of the frozen jar's with a handler) and gain no meaning: for a
+  table that nests the two give the same rows at every pc. Recommendation: (a).
+- **CK-2** How the sample holds "no code copied": (a) a fixture of many ranges whose instructions it counts lowered once each and
+  whose prompts' rows it counts against the intervals the table's rows cover (**built**); (b) a bound on a unit's size. (a) says
+  what is copied and what is not; (b) passes a unit that copies a little code under its bound. Recommendation: (a).
+- **CK-3** Where class-kept's programs are held: (a) a kept file of their own, run with class-diff's in one kept run
+  (**built**); (b) added to class-diff-kept.ae; (c) a kept run of their own. (b) breaks that file's own premise (eleven programs,
+  one a family, each HotSpot's line run as cut); (c) leaves the judge's control "the host answers yes" nothing to hold (no
+  class-kept program has a host-seed row) and runs the controls twice. Recommendation: (a).
+- **CK-4** HotSpot's lines of class-kept's cut programs (built as recommended, not ruled by the user; main's choice of
+  2026-12-23: HotSpot's own run, as the eleven's):
+  round 1's rows KEEP, which the statements' independence (§52.1) makes theirs, and HotSpot's run of the very class files
+  printed them byte for byte (§55.3), so class-kept.hotspot stands as it was.
