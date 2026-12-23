@@ -2399,7 +2399,12 @@
         tu (when (:c lc) ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] cdir (str id ".c")))
         cf (when (= :ok (:status tu)) ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit tu)))
         [bp] (cond (nil? cf) [[(str "the composed path: " (or (:message lc) (:message tu)))]]
-                   back (bar back cf layer-keys)
+                   ;; the bar's control (judges-named-3-1223, DIRECT_EH_MUTANT=bar-weak): the direct fragment's first function's
+                   ;; :weak inverted for the bar alone, which must then fail the verb unless llvm-direct-bar.tsv records it
+                   back (bar (if (= (:mutant ctx) :bar-weak)
+                               (update back :fcands (fn [cs] (vec (map-indexed (fn [i c] (if (zero? i) (update c :weak not) c)) cs))))
+                               back)
+                             cf layer-keys)
                    :else [nil])
         cn (when (and cf (or (not eh) linked))
              ;; C's link under the module's id: its exceptions test/c/link-unresolved.edn's (queue 837)
@@ -2532,6 +2537,16 @@
                 (.write w (str prog "\t" m "\t" (second (nth forms i)) "\t" (tsv-esc o) "\t" (- (System/currentTimeMillis) t1) "\n")))))))
       (.flush w))))
 
+(defn bar-known
+  "test/core/kernel/llvm-direct-bar.tsv's rows (judges-named-3-1223): ID TAB N TAB WHY, the modules whose bar is known not byte
+  for byte, each with its problems' count; # comments (DIRECT_BAR_KNOWN names another file: the controls'). A map ID -> N."
+  [^String root]
+  (let [f (if-let [k (not-empty (System/getenv "DIRECT_BAR_KNOWN"))] (java.io.File. ^String k) (java.io.File. root "test/core/kernel/llvm-direct-bar.tsv"))]
+    (if-not (.isFile f) {}
+      (into {} (for [l (str/split-lines (slurp f)) :when (and (not (str/blank? l)) (not (str/starts-with? l "#")))
+                     :let [[id n] (str/split l #"\t")]]
+                 [id (Long/parseLong n)])))))
+
 (defn -main [& args]
   (case (first args)
     ;; direct ROOT WORK LIST THREADS [RTLIB]: WORK/direct.tsv, a line a module (RTLIB: the modules that unwind linked with C++'s
@@ -2539,14 +2554,24 @@
     "direct" (let [[_ root work list threads rtlib] args
                    lines (vec (remove str/blank? (str/split-lines (slurp list))))
                    t0 (System/currentTimeMillis)
-                   rows (direct root work lines (Long/parseLong threads) (not-empty rtlib))]
+                   rows (direct root work lines (Long/parseLong threads) (not-empty rtlib))
+                   bar-known (bar-known root)
+                   bar-bad (filter (fn [[id _ _ bp]] (or (and (seq bp) (not= (count bp) (get bar-known id)))
+                                                         (and (contains? bar-known id) (empty? bp))))
+                                   rows)]
                (spit (str work "/direct.tsv")
                      (apply str (for [[id v why bp n ms] rows]
                                   (str id "\t" (name v) "\t" (tsv-esc why) "\t"
                                        (cond (nil? bp) "" (empty? bp) "ok" :else (tsv-esc (str (count bp) ": " (str/join " | " bp))))
                                        "\t" n "\t" ms "\n"))))
                (doseq [[id v why] rows :when (#{:fail :throw :heavy :unit} v)] (println (str "   " (str/upper-case (name v)) " " id ": " why)))
-               (doseq [[id v _ bp] rows :when (seq bp)] (println (str "   BAR " id ": " (count bp) ": " (first bp))))
+               ;; the bar (judges-named-3-1223): a module whose bar is not byte for byte fails the verb unless
+               ;; test/core/kernel/llvm-direct-bar.tsv records it (ID, its problems' count, the first's class), the same count; a
+               ;; recorded module of this run now byte for byte or emitted no more is named, its row to remove, and fails too
+               (doseq [[id v _ bp] rows :when (seq bp)]
+                 (println (str "   BAR " (if (= (count bp) (get bar-known id)) "(known, llvm-direct-bar.tsv) " "") id ": " (count bp) ": " (first bp))))
+               (doseq [[id _ _ bp] rows :when (and (contains? bar-known id) (empty? bp))]
+                 (println (str "   STALE BAR " id ": " (if (nil? bp) "no bar compared" "its bar byte for byte") ": llvm-direct-bar.tsv's row to remove")))
                (println (str "core.kernel llvm-direct: " (count rows) " modules, "
                              (str/join ", " (for [[v n] (sort-by (comp str key) (frequencies (map second rows)))] (str n " " (name v))))
                              "; the bar: " (count (filter #(= [] (nth % 3)) rows)) " byte for byte, " (count (filter #(seq (nth % 3)) rows)) " not; "
@@ -2556,7 +2581,7 @@
                  (println (str "   STALE " id " " nm ": the module leaves no such function unresolved: link-unresolved.edn's row to remove")))
                (println (str "   refused by class: "
                              (pr-str (into (sorted-map) (frequencies (for [[_ v why] rows :when (= v :refused)] (first (str/split (str why) #":"))))))))
-               (System/exit (if (or (some #(#{:fail :throw} (second %)) rows) (seq (:stale (meta rows)))) 1 0)))
+               (System/exit (if (or (some #(#{:fail :throw} (second %)) rows) (seq (:stale (meta rows))) (seq bar-bad)) 1 0)))
     ;; census LIST OUT (llvm-direct-real-1223, §59): LIST's modules emitted whole and function by function, OUT a line each
     "census" (let [[_ list out] args] (census list out) (System/exit 0))
     (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS [RTLIB] | census LIST OUT") (System/exit 2))))
