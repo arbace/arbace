@@ -638,7 +638,8 @@
   "ci's F2IConv (x86's cvttsd2si semantics, then Norm): A64's fcvtzs where they agree; out of that range (queue 805) x86's
   integer indefinite value as crt's cvtt64 and cvtt32 give it (a NaN, or a value past the 64- or 32-bit range: MinInt64 or
   MinInt32), and to an unsigned 64-bit type (u64, p) gcc's two steps (2^63 or more: (x - 2^63) converted, its top bit
-  flipped; 2^64 or more, 0)."
+  flipped; 2^64 or more, 0). FE_INVALID or'd into crt's FFlags wherever the indefinite value or u64's 0 past 2^64 is given (the
+  12-22 sweep's row 5: ci's cvtt64 and cvtt32; A64's fcvtzs is never run there, and FPSR is not crt's word)."
   [t v]
   (let [[r own] (freg! v)
         d (alloc!)
@@ -669,10 +670,12 @@
               (ins! (list 'eor (X d) (X d) (imm Long/MIN_VALUE)))
               (b! done)
               (deflabel! zero)
+              (when-not (:f2i-no-invalid *abi-mutants*) (raise-flags! 1))
               (ins! (list 'movz (X d) (imm 0)))
               (b! done)
               (frelease! k) (frelease! x)))
           (deflabel! ind)
+          (when-not (:f2i-no-invalid *abi-mutants*) (raise-flags! 1))
           (mov-imm! d Long/MIN_VALUE)
           (deflabel! done)
           (when (= t "u32") (canon! :u32 d)))
@@ -681,6 +684,7 @@
           (ins! (list 'fcvtzs (X d) (D r)))
           (b! done)
           (deflabel! ind)
+          (when-not (:f2i-no-invalid *abi-mutants*) (raise-flags! 1))
           (mov-imm! d -2147483648)
           (deflabel! done)
           (canon! ({"i32" :i32 "i16" :i16 "i8" :i8 "u16" :u16 "u8" :u8} t) d))
@@ -1405,14 +1409,15 @@
   2^64 or more, and +infinity, 0 (2^63 subtracted, still out of range, its top bit flipped back). An unsupported encoding
   (the exponent not 0 nor all ones, the integer bit clear: an unnormal, a pseudo-zero; item 465, crt's qun since item 454)
   the indefinite value, as a NaN (u64 too: gcc's compare unordered, fistp of it); a pseudo-infinity's and a pseudo-NaN's
-  exponent of all ones takes the NaN's path already. Its control --ldfix-unsup-value converts one as a value. No flag: crt's
-  Fist and FistU64 raise none."
+  exponent of all ones takes the NaN's path already. Its control --ldfix-unsup-value converts one as a value. FE_INVALID or'd
+  into crt's FFlags wherever the indefinite value or u64's 0 past 2^64 is given, as crt's Fist and FistU64 raise it (the 12-22
+  sweep's row 5); no FE_INEXACT, as theirs."
   [t tw w]
   (let [bits (case t ("i64" "u32") 64 ("i32" "u16") 32 ("i16" "i8" "u8") 16 ("u64" "p") 0
                  (refuse "native" nil "a long double's conversion to " t))
         u64 (zero? bits)
         v (wreg! w tw) [lo hi] (:w v) d (alloc!)
-        special (label!) over (label!) zero (label!) neg (label!) ind (label!) done (label!) ok0 (label!)
+        special (label!) over (label!) zero (label!) zinv (label!) neg (label!) ind (label!) done (label!) ok0 (label!)
         lim! (fn [] (mov-imm! 17 (bit-shift-left 1 (dec (if u64 64 bits)))))]
     (ins! (list 'and (X 16) (X hi) (imm 0x7fff)))
     (ins! (list 'movz (X 17) (imm 0x7fff)))
@@ -1451,14 +1456,18 @@
           (ins! (list 'cmp (X lo) (X 17)))
           (bcond! "ne" ind)
           (br! ind (fn [off] (list 'tbnz (X hi) (imm 15) (imm off))))
-          (b! zero))
+          (b! zinv))
       (b! ind))
     ;; 2^64 or more: the indefinite value; u64's positive one 0
     (deflabel! over)
-    (when u64 (br! zero (fn [off] (list 'tbz (X hi) (imm 15) (imm off)))))
+    (when u64 (br! zinv (fn [off] (list 'tbz (X hi) (imm 15) (imm off)))))
     (deflabel! ind)
+    (when-not (:f2i-no-invalid *abi-mutants*) (raise-flags! 1))
     (mov-imm! d (bit-shift-left -1 (dec (if u64 64 bits))))
     (b! done)
+    ;; u64's 0 past its range: FE_INVALID, as the indefinite value
+    (deflabel! zinv)
+    (when-not (:f2i-no-invalid *abi-mutants*) (raise-flags! 1))
     (deflabel! zero)
     (ins! (list 'movz (X d) (imm 0)))
     (deflabel! done)

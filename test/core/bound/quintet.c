@@ -1,6 +1,6 @@
 /* CR8 between managed worlds (doc/core/SPEC.md §36.25): the flat world of the program quintet, C, built without musl (CI_NO_MUSL=1
-   bin/ci nodes) into quintet.nodes, raised into the flat unit of quintet.core. Haskell calls c_twice, c_scale and c_sum; C calls
-   Haskell back through the export hs_inc, which Haskell answers. */
+   bin/ci nodes) into quintet.nodes, raised into the flat unit of quintet.core. Haskell calls c_twice, c_scale, c_sum and c_u64;
+   C calls Haskell back through the exports hs_inc and hs_u64, which Haskell answers. */
 
 /* the export, answered by Haskell: (fn [s64] [s64]) */
 extern long hs_inc(long x);
@@ -37,6 +37,15 @@ long c_sum(const unsigned char *p, long n)
     long s = 0;
     while (n > 0) { s += *p; p++; n--; }
     return s;
+}
+
+/* the other export, on unsigned words: (fn [u64] [u64]) */
+extern unsigned long hs_u64(unsigned long x);
+
+/* hs_u64's result shifted right by k: (fn [u64 s64] [u64]) */
+unsigned long c_u64(unsigned long x, long k)
+{
+    return hs_u64(x) >> k;
 }
 
 /* the builder links a program; the boundary calls its functions, never main */

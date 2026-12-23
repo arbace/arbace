@@ -1195,3 +1195,373 @@ mlir-native-1222 (4d4757bd2, the Mac; doc/core/SPEC.md §35.11). MLIR's programs
 Reviewed (F1 to F6, all cured): the temporaries' and the far slots' rows judge values and faults on both instruction sets in the allocator's three modes, each with mutants; the step core-mlir-native (:full, 3 GiB, about 100 s) emits a sample of 528 functions for both and runs the host's.
 
 At the landing, amd64: temporaries 11 judged, far slots 11 judged, the step's sample, the review's own program in three modes (and refused 15 times under its control), gcc 15.2 -O0 and -O2 on both C sources: all as expected. Sixty programs run natively whole at 6645149e8: 59 equal to the evaluator in output and status, as on arm64; the sixtieth prints a time it measured.
+
+## 2026-12-22 21:32 UTC: the user's rulings of 21:28 and 21:29; mixed-ref-cure-1222, spec-text-1222 and the design of CRS23 land
+
+**Ruled by the user** (AskUserQuestion, eight questions, on "ask decidables"):
+
+- **CRS23, assembly and class files on the core: the design approved (D1 to D5 as recommended) and made part of the present goal.** doc/core/CRS23-DESIGN.md (crs23-design-1222, ed8ef48c6) lands here: a lossless machine dialect whose units print the same bytes back, and each instruction's meaning as a table of data that lowers to the flat dialect; RISC-V first, class files beside it; ten slices, 32 to 53 author hours by its estimate. A1 (the dialect, RISC-V) and A4 (class files) have started.
+- Seven light checks of the core join the essential gate (core-kernel, cstruct-sample, cstruct-units-sample, flat-sample, flat-compile-sample, llvm-sample, units-managed): ten full steps had been red for days and nobody had seen it (llvm-red-1222). On its way: gate-left-1222.
+- C's plain scalar operands follow gcc's order: `g + f()` reads g after the call. C leaves the order open; gcc 15.2 is the reference everywhere else in the crop. On its way: c-order-1222.
+- CR11-O29 (a) is an exception to 704-1 (b): under CORE_OCAML_FIBERS=core OCaml's effects run on coroutines in the evaluator, since oi's machine keeps no frames on the heap (SPEC §23.14).
+- The core's passes and the Java bodies made by the core go on by default after the final proofs, each by its own measured run.
+- The choices built as recommended since 19:44 are confirmed (cfacts H5's strict rule, own numbers ranked, refs-rust RR1 to RR6, CR8-H13 to H18, CR8-T1 to T20, rust-dup's SPEC 15.5, the mixed reference's end mark, the C stages' ordering cure, managed-units' F4). The batch of 19:44 named "FL12 to FL16": there are FL12 to FL14 only.
+- /.tmp at the root of the file system, left at 07:59 by a tool run with an empty root (one empty file), is deleted.
+
+**mixed-ref-cure-1222** (0d238f5c3, the Mac). An audit of the plan's finished rows found three pieces on main that no non-author had reviewed; two of the three reviews found what to cure. Nothing in the tree held test/core/bound/cross.ref.* (gcc's and Chez's run of the mixed program) to the sources it was made from: a form inserted in cross.scm left the check green and the reference stale. `bin/core-kernel bound` compares the seven digests now, with a control; the judge accounts for every line of standard output and for standard error exactly, so a fault of the glue is no longer recorded as the reference's own error. On this host with the pinned Chez: the reference made again equals its record, both controls refused, bound 119 judged, 0 failed.
+
+**spec-text-1222** (71c34b6ca, the Mac): the review of spec-fix-1222 found 19 of its 23 places right and four not; those, five smaller ones and 18 of SPEC's 64 "not ruled" lines that a recorded ruling had settled are corrected, each citing it.
+
+## 2026-12-22 21:40 UTC: clj-left-1222 lands: set! of what is not mutable, and a bound that holds
+
+A read-only sweep of the 232 reports of 12-19 to 12-22 (leftovers-1222) listed what reviewers and authors had found and nobody had taken: 50 open rows, 17 of them wrong answers or something lost in silence. They are cut into eight slices by file; this is the first to land (56eb8a35f, the Mac), two rows:
+
+- **The compiler refuses `set!` of a captured local that is not mutable**, a deftype's plain field among them: "Cannot assign to non-mutable", as the JVM's does. Stage 0 stored it (`(deftype Fin [a] ... (set! a 9))` answered 9). Two go-smoke checks; the first needs an executable built from this source, so its proof and its mutant come with the next build. After the re-seed stage 0 refuses cr9.final's own Fin too, and that check has to take the refusal then.
+- **The Scheme reader's nesting bound is 2,000** (10,000 before): evaluated by stage 0 the reader ran out of depth near 3,330 lists, a StackOverflowError in place of :nest-limit. nest-test checks at the real bound now. The deepest text of the corpora nests 49.
+
+## 2026-12-22 21:45 UTC: ci-atomics-1222 lands: C++'s and Rust's lowered atomics are atomics
+
+ci-atomics-1222 (56c2e9b3d, the Mac; doc/llvm/LOWER.md §11, doc/core/BACKEND-PILOT.md §31.1), the user's word of 2026-12-22: "real atomics reach C's builder". The C that C++'s and Rust's crops lower to was read with -D macros that made gcc's __atomic builtins plain operations, so an executable with threads raced: a counter of four threads lost updates. The macros are gone: every builtin reaches C's builder with its memory order and its weak flag, and the lowered runtimes carry atomics where they had none (Rust's std: Mutex, Once, futex, Arc; C++'s exception runtime: its spinlock).
+
+Reviewed; the round after it holds what the first test could not see: each function's atomic nodes with their orders, for C++'s, Rust's and C's own options (test/cpp/selftest/ci-atomics), so that a dropped order fails. __atomic_is_lock_free has a native template on both instruction sets. 16-byte atomics and the generic forms on under-aligned objects are refused, or named as known.
+
+At the landing, amd64: the self-check whole; the same program as a native executable from the three options, status 0 and every value as recorded, is_lock_free at a size known at run time among them; the executable sample's programs, refusals and controls passed (59 rows; the rest, mutants of code this branch does not touch, was not run). Owed at the final head: the records re-keyed (cppi's reader and closure, rsi's lowered and ci runtimes), cppi's rows through the lowered libstdc++, llvm-rust on threads.rs.
+
+## 2026-12-22 23:45 UTC: cpp-left-1222 lands: files found beside the file as opened after a #line, and four more rows of the sweep
+
+**cpp-left-1222** (fd7243604, the Mac; leftovers rows 22, 6, 8, 46 and 47; reviewed by a non-author, the review's HIGH and gaps cured and shown by rows). After a `#line` that renames the file, a quoted `#include`, `__has_include`, `#embed` and `__has_embed` searched the directory of the presumed name; gcc searches the directory of the file as opened, and so does repr/c's preprocessor now (`real-file`; the review found that the first cure had left out #embed). A header whose own `#line` numbers its lines is parsed anew for each entry, so one entry's numbers are none of another's. A C++ node that begins inside a macro which closes an outer parenthesis keeps its own forms when printed. C++'s `va_list` follows ci's struct of after-tag 276. doc/c/SPEC.md §13.3 says which order operands take, and that the user ruled it.
+
+At the landing, amd64: gcc 15.2 on the two new layouts, which its author could not run: line-nested/n5 and line-embed/e6 print what answers.tsv says, status 0. On the Mac: c.judge-test's two tests 19 pass, 0 fail; host-compile-check of arbace.repr.c.pp 0 failed; five mutants of the review killed. caches-test --coverage rc 0. repr/c's pp-check, ci's check lists and repr/cpp's round trip are owed to the final proofs.
+
+## 2026-12-22 23:47 UTC: mc-bound-js-1222 lands: a mixed program's JavaScript side compiled
+
+**mc-bound-js-1222** (3742badeb, the Mac; doc/core/SPEC.md §36.31 to §36.33, decisions CR8-J17 and CR8-J18, built as recommended). In a program of several languages held by one unit, JavaScript's functions can run compiled by arbace.kernel.managedc.js as Scheme's and OCaml's already do: `bin/core-kernel bound-sample compiled` counts, for each side, the functions entered compiled, those not entered and those that fell back. trio enters 124 of 132 of js's, quartet 27 of 27, none falls back; the eight of trio are named, and each is called only by a mode of its own.
+
+Reviewed by a non-author, whose mutants found that only the number was held, not which functions, and that jsi's own machine was never tested: the record holds the set now (`:js-missed`), and two controls run a script that no package compiled. A first cure held the compiled run's lock to "false" where both runs end holding the baton; the author's own proof failed every row and the second commit is right.
+
+On the Mac, arm64: bound-sample compiled, every case held, every control refused (23:40). At the landing, amd64: caches-test --coverage, core-inputs-test and core-kernel-help-test rc 0; bound-sample compiled on amd64 is owed to the final proofs.
+
+## 2026-12-23 00:14 UTC: refs-own-design-1222 lands: how C's owned pointers would become Rust's Box, a design
+
+**refs-own-design-1222** (f4d35d8e5, the Mac; doc/core/REFS-OWNERSHIP.md). The user ruled on 2026-12-22 that shared references (`&Cell<T>`) belong to this goal and ownership (`Box`) to a later stage; this prepares that stage, and builds nothing. Counted over 69 corpus programs: of the 254 pointer parameters Rust cannot borrow, 69 take an object of the heap or a pointer read from a structure, and one rule (a pointer read from memory) stops them; without it the parameters with a shape go from 40 to 84 of 283. Five slices, about 13 hours; five decisions, OWN-D1 to OWN-D5, none ruled.
+
+Its one real program written by hand in Rust, compcert's binarytrees.c with owned trees, ran here with rustc 1.99.1, optimized and with debug assertions, without a warning: status 0 and gcc 15.2's 254 bytes both times; its negative, one tree with two holders, is refused by rustc (E0382).
+
+## 2026-12-23 00:26 UTC: leftovers-last-1222 lands, part one: tools that start nothing unasked
+
+The sweep of the reports (leftovers-1222) had left nine rows without an owner; four of them (aae51f986, read in full by me before the landing):
+
+- **bin/arbace-go and bin/core-kernel start nothing that was not asked for.** `bin/arbace-go --help`, or a mistyped option, was taken for the program's own argument and built a missing executable for it, outside the heavy lock; `bin/core-kernel` without a verb ran the whole check. Both print their usage with status 2 now, before anything is built; the whole check is `bin/core-kernel all`, the gate's step and the Makefile with it. Two tests, on trees whose tools are stubs.
+- **Two runs of a compiled JavaScript program at once** each have a directory of their own (they shared one, so that a run could remove the other's units, or run the other's program); managed-js-runs-test holds it.
+- **What is loaded is what was meant**: `bin/pyi runtime from-source` loads _bz2's glue from the checkout as an interpreted runtime loads it and tells it from the executable's copy; core-js-sample holds test/core/bound/arity.jsir to jsi's lowering of today; java-judge-test runs a class over arbace.lang.AFn by run.ae (cured on main before, unheld until now).
+
+At the landing: arbace-go-usage-test 19 checks, core-kernel-help-test, managed-js-runs-test, first-build-test and java-judge-test (34 checks) all ok.
+
+## 2026-12-23 00:34 UTC: c-left-1222 and c-order-1222 land: C's scalar operands in gcc's order, and three silent answers of C's cured
+
+**c-order-1222** (8387f9695, the Mac; doc/c/SPEC.md §13.3's neighbour, the complex operands' paragraph). The user ruled on 2026-12-22 21:28 UTC that plain scalar operands follow gcc's order: `g + f()` reads g after the call. gcc 15.2 swaps the operands of a commutative operation or a comparison when the left one is a variable of the operation's own type and the right one is not (fold-const.cc's tree_swap_operands_p, "Put variables last"); C's builder does so now (arbace.c.build's swap-late?) for +, *, &, |, ^ and the six comparisons, when the right side may have an effect. A promoted char, short or _Bool, a float beside a double, -, / and a pointer's + are read first, as gcc reads them. `z + gf()` with parts of two types follows the same rule. test/c/run/operand-order.c holds 30 lines of it. This is C's evaluator and its compiled programs; the core's own raising of C (cgo, c2r) follows in c-order-core-1222.
+
+**c-left-1222** (cfdbbbca5, the Mac; leftovers rows 4, 5 and 14). `(int)1e10F128` gave the value's low bits; a _Float128 converts as libgcc's __fixtfsi and its three siblings do now, saturating, with FE_INVALID (ci's WFix, crt's QFix). A float, double or long double converted out of range raises FE_INVALID, which it did not. A NaN builtin's payload is kept through a negation, a unary plus and a cast.
+
+**Found at the landing** (reviewed by the main session, no author of it): native amd64's new flag took every operand above the range's lower bound for one in range, so a value too large, `(int)1e30`, raised nothing; the author's host is arm64 and could not run it. Cured (33174575f): ci-run/ftoi-invalid.c differed before and is equal after. gcc 15.2 -O0's answers of the four new programs are recorded, those four lines alone.
+
+At the landing, amd64: `core-kernel native` on ftoi-invalid, ftoi-x86, nanl-payload, operand-order and q128-to-int: 5 as the evaluator, 2,171 units native, 0 refused; caches-test --coverage rc 0; host-compile-check of the six other changed namespaces on the Mac (22:14 to 22:44, 0 failed; their texts the landing tree's, arbace.c.build's with leftovers rows 18 and 19 on it), of arbace.kernel.native.amd64 with the cure here (00:33, 0 failed).
+
+## 2026-12-23 00:43 UTC: cfacts-1222 lands: the C facts that both printers share, and what a pointer parameter is
+
+**cfacts-1222** (78d91c1bc; doc/core/SPEC.md §15.7 and §15.7.1; reviewed by a non-author in three rounds, every wrong claim cured). The raisers of C to Go (cgo) and of C to Rust (c2r) read the same facts from a C unit, each partly from copies of its own; nothing held the two alike. arbace.kernel.cfacts holds them now: accessors, types and layout, constants and initializers, the order of evaluation, control. Moved in six steps, each judged by the texts of cgo-sample's 65 programs staying the same bytes.
+
+On it stands the analysis the idiomatic printers need: for each pointer parameter, its shape (one object, an array with its length, a string, an out-parameter), whether it is written, whether it may be null, and what else may name the same object; or no shape, with the first cause. The SPEC says what an answer promises: for every call in an execution with defined behaviour. A shape is claimed from known forms alone; the review found claims that were false (an arrow's chain with an alias, a volatile hand-over, a literal that is one object at every evaluation), and each is a program of test/core/kernel/cfacts-review now, 69 changes of the analysis's text caught (by hand, not in the gate's step). The printers that use it, refs-go-1222 and refs-rust-1222, land next; doc/core/REFS-OWNERSHIP.md counts what it cannot say yet.
+
+At the landing: `bin/core-kernel cfacts` on the merged tree, amd64, ok (00:42); host-compile-check of cfacts, cgo and cgo.census on the Mac, 77 sources, 0 failed (00:33; 15.1 GiB at its peak). Decisions of the slice, built as recommended, not ruled: a program with two threads is outside the promise of §15.7.1 (PP5).
+
+## 2026-12-23 00:47 UTC: rust-dup-1222 lands: the Rust front refuses duplicate items as rustc does, and resolves names as rustc does in more places
+
+**rust-dup-1222** (49ef7059c, on main 85382be95; arbace.rust.front.{resolve, expand, expand-derive, dup-check, build-check}, doc/rust/SPEC.md §15.5, test/rust/front/dup/). The front took a second item of one name and kept one of them without a word. Now each of rustc's duplicate errors (E0428, E0124, E0415, E0416, E0201, E0592, E0119's plain case, E0530 and their neighbours) is refused with rustc 1.99.1's line, column, code and words: `dup-check --rustc` 275 of 275 programs as annotated, rustc's 212 errors the same.
+
+**Reviewed twice by a non-author.** The first review found a class that was no duplicate but older: a nested module saw the crate root's items before the prelude's, so a program with a root `Option` resolved `Option<T>` in a module wrongly, without a word; cured (6f6c5f45a). The re-check compared every path's resolution with rustc's own over 47 programs, and found one regression of that cure: in edition 2015 a `use` path starts at the crate's root; the resolver now knows the edition (4b2b2948e). Four older faults on the way (49ef7059c): globs ignored visibility for types and functions, `mod std` or `mod core` at the root did not come before the extern crate, `use u8 as byte` and `super::t` in a module inside a block did not resolve. test/rust/front/dup/programs-resolved.rs holds rustc's resolution of every path as rows.
+
+**Named limits:** E0530 over two differing globs stays silent when the first glob reaches its static through another import, a macro's text, a derive or an item with an attribute; a library file built alone keeps globs without visibility.
+
+At the landing: host-compile-check of the five changed namespaces on the Mac, 60 sources, 0 failed (00:43); `bin/rust-front essential` here, amd64, passed (00:26).
+
+## 2026-12-23 01:04 UTC: cr8-hstypes-1222 lands: every interface type crosses Haskell's edge
+
+**cr8-hstypes-1222** (8de86a78a; doc/core/SPEC.md §36.28 to §36.30, decisions CR8-H13 to CR8-H18, built as recommended). A program of several languages in one unit is typed at its seams (§36.2); cr8-types-1222 had given Scheme, OCaml, JavaScript and Python u64, f32, char, options, results, enums, records, several results and handles inside them, while Haskell's edge still refused each by name. It takes them all now, by classes of its own (Maybe, Either, Word64, Float, Char, records and enums by an instance), and Haskell's counters go into the other languages' lists, options and records, are lent back and dropped.
+
+Reviewed by a non-author: the edge had called two values over one unchanging field one object, which GHC may turn into two or one as it likes; only what holds something mutable (an IORef, an MVar, a TVar) is one object now, and the SPEC says why. An enum's index and a result's tag are held to their range where they are lifted. Eleven new mutants, all caught, seven of them by the two new runtime controls alone.
+
+At the landing, amd64, on the tree merged with mc-bound-js-1222: `bin/core-kernel bound` 123 judged, 0 failed; bound-sample duo, trio, quartet and quintet, every case held, every control refused; bound-build --compiled and bound-sample compiled the same (00:58), JavaScript's compiled side among them. Owed to arm64: this tip there.
+
+## 2026-12-23 01:17 UTC: unit-stores-1222 lands: every stage of C keeps what it made of a unit
+
+**unit-stores-1222** (b728e95d8; doc/core/SPEC.md §39, decisions CR6-S7 to S26 and US-D1 to US-D7, built as recommended). The native backend's store (doc/core/SPEC.md's per-unit keys) kept its functions between runs; the flat lowering, the managed targets, cgo and c2r made everything again. Each has a store now, one library under them (`arbace.kernel.store`): an entry's key is the function's own nodes, what it reads of the unit (types, statics, what the callees' summaries say), the stage's options and the tool's sources; an entry is written whole or not at all, and a report says a function why it was not kept. `ARBACE_UNIT_STORE_CHECK=1` makes every kept entry again and compares.
+
+Reviewed by a non-author in two rounds. The first found an entry served though a macro's place had moved, a key that printed an object by its address, a store of another tool's version taken; the re-check found two more (a frame's object ordered by its printed form; an atom that holds itself printed for ever). All cured, each with a row that failed first.
+
+Proof: the fixtures cold, warm, after a changed function, with a wrong entry and with another tool, 0 failed (flatc and native 45, c2r 44, cgo 46, managed 33 and 4, 24 and 6, native 6); the host compile check of 122 sources, 0 failed (66e85c3c0); on the tree merged with main at c90c2d40e the gate's sample, 53 judged and the driver's 6, 0 failed. Owed: one compile check at the merged head; the whole cgo-sample and c2r-sample with and without a store; arm64.
+
+## 2026-12-23 01:20 UTC: clj-left-2-1222 lands: two leftovers of the Clojure and OCaml crops
+
+**clj-left-2-1222** (3ec61b749, e9fffdb8e). c2j knew the tags of primitives and class names, not Clojure's nine tags of arrays, so a record with an `^objects` or `^longs` field failed at its creation ("objects" as a class name); the tags now map to their array classes, as Compiler.java's maybeSpecialTag does (cr9.arrays in the emitter's check: 3 of 5 forms before, 5 of 5 now). And oi's driver with CORE_OCAML_FIBERS=core and no list of units evaluated nothing, so the switch reached no effect without a word: it refuses by name now, status 125 (a decision built as recommended, not ruled).
+
+At the landing, amd64: `bin/arbace-go --host-compile-check` over arbace.c2j.emit and what it loads, 35 sources, 0 failed; `bin/core-kernel clojure-emit` as recorded; `bin/lib/core/ocaml-build` and ocaml-o24-sample, 0 failed, its new control no-units refused by name and the mutant that lets the run through found.
+
+## 2026-12-23 01:26 UTC: gate-rows-1222 lands: the gate's own scripts read what they claim to read
+
+**gate-rows-1222** (9555e7da9, the Mac; leftovers rows 32, 33, 36, 43, 44, 49 and the review's findings). A runner that read a status of 124 as a timeout took a program that ends with 124 by itself for one: the core's runners and every other reader of 124 go through `budget_run` now, which holds timeout's own word in a file. The pin libraries wrote their .err files to / when TMPDIR was unset; they make sure of it through tmpdir.bash, which refuses a TMPDIR that is not absolute, is /, or is missing outside the checkout. bin/pyi-clib's shortcut to a compiled world's committed forms matched never, and its key left out the forms and their translator; core-wasm's inputs lacked its own record; three tests of the full tier's gate-tests were red and read their surroundings. The choices (one budget_run for all, the three refusals of TMPDIR) are built as recommended, not ruled.
+
+At the landing, amd64: the seven tests of test/gate the branch touches, 0 failed (root-guard 150 checks, core-cures 102, fail-open-repr-python 33, frozen, limit, pins-no-exec, first-build). The whole bin/gate-tests passed its memory cap of 5 GiB with four jobs beside other work and was killed: owed with the final proofs, as are pyi-clib's aot-forms for ctypestest.
+
+## 2026-12-23 01:33 UTC: c2r-481-1222, c2r-incdec-1222 and c2r-ctor-1222 land: C printed as Rust computes as gcc does, and drops nothing in silence
+
+**c2r-481-1222** (d529eba76, the Mac; doc/core/SPEC.md §15.23). The Rust that c2r prints for x87's 80-bit long double and for _Complex answered otherwise than C's evaluator since queues 814, 836, 840 and CR12-P72 had moved that to gcc 15.2's answers. Both agree now: rounding and exceptions at run time and folded, NaNs' payloads and operand order, the unsupported encodings, pseudo-denormals, products and quotients of complex numbers by Annex G's rule with its scaling. With it four silent wrong answers of c2r's, found by its reviewers: `g += f()` took g after the call, `bf.a = f()` lost f's write to a neighbouring field, `a[n] = f()` read n after it, and a member of a value's member read the wrong place. Three review rounds; every finding's program is a fixture that failed first, every mutant a control.
+
+**c2r-incdec-1222** (8dd141cd6, the Mac). `_Complex int b = ++i;` stopped C's builder with "nth of a Long" since the mark of volatile accesses (84e7f3c3d): `copied-from` took any sequence apart before it had asked for its shape. test/c/run/complex-incdec-init.c, in the essential C check, holds it. gcc's run of it is recorded, that one line alone: `bin/ci record-ref --corpus ci-run --only` records the whole corpus again and would have written builtin-lockfree.c as "no build" (its link has no libatomic now), which takes a program out of the check.
+
+**c2r-ctor-1222** (75fe9e397, the Mac; SPEC §15.22, item 226; its nine commits are one here, as the kernel path's were). c2r dropped GNU attributes that change what a program does without a word: constructor and destructor functions, weakref, sections of the init families. They are built (Rust statics in .init_array and .fini_array, in C's order of priorities) or refused by name, and every attribute is read where C's checker reads it. A compile-time assertion (the kernel's BUILD_BUG_ON) that asks `__builtin_constant_p` of something c2r cannot know is evaluated over the set of values it can have, {0, 1} for the undecided answer: false for all, it goes as gcc removes it; true for all, or both, the unit is refused by name (K3-D27). The landing found that arch/x86/kernel/e820.c was refused by the first form of the rule; a review then found that _Bool and plain char took Rust's types in the sets (one assertion gcc refuses was folded). Both cured, each with rows pinned to gcc 15.2's own verdicts.
+
+At the landing, amd64: the 35 programs of c2r's sample, 30 translated and 5 refused as recorded; through rustc 1.99.1, debug and -O, 30 programs equal to ci, the controls caught; the kernel objects' judge with its mutants; 7 of the 18 kernel files (e820, 8250_port, serial_core, do_mounts, init/main, panic, params) equal to gcc's objects at the first merge, the other 11 owed with the final proofs since that run held a slot for three hours. On the tree merged with today's main: eight fixtures and the evaluator's new program as recorded, the constructor's and the two arithmetic programs through rustc, and the units' stores (53 judged, 0 failed), since both sides changed c2r.
+
+Two findings of the landing, both of the checks and not of the printer. A program whose constructor calls exit ends otherwise when it is linked dynamically: musl's loader (ldso/dynlink.c) passes over a program whose constructors have not all returned, so its destructors do not run; rustc links dynamically and gcc's reference was static, so that fixture now names a dynamic reference. And rustc's optimizer removes the refused call of assert-dead and assert-many whatever the set of values says, so the mutant that folds an undecided assertion cannot show there: it is held by assert-either alone. The review of rust-tools-1222 found meanwhile that main's c2r runs an effect twice in `next()->arr[1] += 41`; c2r-left-1222 holds the cure.
+
+## 2026-12-23 01:51 UTC: c-heads-1222 lands: a C function named like a form's head is called directly
+
+**c-heads-1222** (2455cbd50, the Mac; leftovers row 51). The C forms reserve 35 identifiers as heads (`at`, `init`, `let`, `loop`, `new`, ...), so a call of a function with such a name is read `(c/call at x)`, and nil and _ likewise; cstruct raised those calls as calls through a pointer, and cfacts then took the function's address and lost its facts. They are core.call now, and judge 5 refuses a core.call-indirect whose callee is a function's own name.
+
+The landing's run over musl (1,330 units) found three that stopped with a null pointer (ioctl.c, lookup_name.c, regcomp.c): the new rule decoded the whole type of a place to see whether it is a function's, and an array of structs counted by its initializer holds a record by number, whose table stands only while a unit is built. The rule looks at the type's layers now; cstruct-heads.c has such an array and stops without the cure. One recorded fact is set right by the direct call (cfacts-review's j04, a function named cond: "may-go-back", no longer "address-taken").
+
+At the landing, amd64: musl's 1,330 units: 1,327 passed at the first run, the three alone after the cure; `bin/core-kernel cstruct-sample` and `cfacts` on the tree merged with main at 7c066c029, 0 failed.
+
+## 2026-12-23 02:01 UTC: CRS23's first landing: machine code on the core (A1 to A3, A5 to A7, the first part of A8)
+
+CRS23 brings the assembly crops onto the common representation. The user made it a part of the core plan's goal on 2026-12-22 (21:29 UTC) and approved the design's D1 to D5; every other decision (CRS23-A1-B6 to B10, A2, A3, A5-B1 to B16, A6, A7, A8-B1 to B6) is built as recommended and not ruled. The parts were written side by side and meet in one tip, crs23-a7-1222 at 82d18f472 (doc/core/SPEC.md §40 to §47).
+
+- **A1, the machine dialect** (§40): an instruction is one operation, its record's name and its operands as LLVM's MCInst holds them, places and calls by name, relocations as data; a unit prints back to the bytes it was read from. RISC-V first: newlib's libc.a.
+- **A2, amd64** (§41): prefixes with a meaning are `:mods`, the encoder's choices `:enc`. musl's libc.a whole: 1,350 files, 3,182 of 3,182 sections identical; busybox and musl's loader likewise.
+- **A3, arm64** (§42): a decoder made from the table's own encodings; musl's aarch64 libc.a, 84,192 instructions and 10,052 relocations equal.
+- **A5 to A8, what an instruction does** (§44 to §47): one table a processor, a row an instruction, in one small language: RISC-V with its scalar floats, amd64's integers, 128-bit moves and SSE2 floats, arm64's integers. The rows are judged against machines, not against another reading of the manual: amd64 by this host's processor (912 records, 0 differ), arm64 by the Mac's processor and a64i, RISC-V by rv64i's programs. A hook measures from the meaning itself which corners a state must reach, and pins what cannot be met, with its reason.
+- **Down to the flat dialect** (§44.6, §46.6): a function of machine code is lowered to what C's units are lowered to and run there: RISC-V with switches through named places (1,077 of newlib's 1,092 functions), amd64's eleven functions, musl's strlen, memcpy, memset, atoi and qsort among them. A store into the code, a jump to no named place and the like trap by name.
+
+The judging found faults in what stood already, all cured with rows: x86i's xadd of one register, xchg over the register its address holds, push of fs and gs, a segment prefix ignored on xlatb and maskmovdqu, four conversions from memory that raised SIGILL.
+
+Reviews by non-authors: A1 twice, A2 with A7 twice, A3 with A6 and A8, A5 twice. No HIGH is open. Open and with their authors, each a commit of its own after this one: a segment mapped writable whose code is stored over (A5's R1); a fixture for each of flat.ae's 128-bit values, the unjudged list checked in the step's own command, and controls for two cures of the judge (A7's second review, A to D). x87 is refused by name (CRS23-A7, open). BSF and BSR of 0 keep the register as AMD's manual says; an Intel processor may answer otherwise and none was asked.
+
+At the landing, amd64: asm-sample 244 judged, 0 failed, on the tree merged with main; before that merge libc.a whole, the compile check of 17 namespaces, asm-amd64-meaning (9,716 states, 0 differ, 26 controls), asm-flat's sample and asm-flat-amd64, 0 failed in each. Not run: x86i-check whole with --record, and arm64's meaning step on the Mac at this head (owed with the final proofs).
+
+Licenses: test/core/kernel/mach-amd64-musl.s holds the compiled bytes of seven of musl 1.2.6's functions, from the libc.a of Alpine's musl-dev 1.2.6-r7 (SHA-256 35ca98213a94cd3cb48d303ddfc6a784692fdcfc6c4eddf9823e7983f2b01cc8); LICENSE.md's musl section names the file, and Lynn Ochs's notice for qsort.
+
+## 2026-12-23 02:05 UTC: clj-left-3-1222 and store-summaries-design-1222 land
+
+- **clj-left-3-1222** (762ade1fb): pyi's words for two errors are CPython's: `f"{1:zz}"` says "Unknown format code 'z' for object of type 'int'", `int(1, 2, 3)` "int expected at most 2 arguments, got 3" (leftovers row 31). The texts were read in CPython 3.14.10's pinned source; the program was then run under the pinned CPython 3.14.10 here, its ten lines equal and its status 0. Ten rows of go/arbace/py/messages_own_test.ae, five of them failing before, two mutants caught. SPEC §19.3, §19.8 and §23.14 name OCaml's effects as the one exception to 704-1 (b), the user's ruling of 2026-12-22 21:29 UTC. pyi's own whole checks are owed with the final proofs.
+- **store-summaries-design-1222** (b2a054d4a): doc/core/STORE-SUMMARIES.md, a design with measurements for whole-program summaries of the unit store (CR6-S7 to S26); nothing is built. The user placed the building after the present goal: first the final proofs, then the store on, then this. Its main finding: with every function kept, C's stages still walk the unit again and again, so one index a run comes before the summaries. Its decisions (§8, SS-D1 to D5) are the user's, none ruled.
+
+## 2026-12-23 02:15 UTC: crs23-a4-1222 lands: class files on the core and back (CRS23 A4)
+
+A class file is read into one unit of the core and printed back to the same bytes (doc/core/SPEC.md §43, arbace.kernel.jvm, over repr/jvm's symbolic layer): each instruction an operation, jumps and exception tables by label, members by name, the producer's own choices (the constant pool's order, the bootstrap methods' numbers) kept as data. A method that has no form there (subroutines entered in ways a region cannot hold, a frame missing at a branch's target) is kept whole, by name and with its reason.
+
+- Measured by the author on the frozen jar of arbace-for-java-26-v4: 5,781 of 5,781 classes byte for byte, 24,565 methods as regions, 0 kept there. jvm-sample at the landed head: 223 judged, 0 failed (22 methods kept, 38 controls, 112 changed units).
+- The check of a unit (bin/core-kernel, the passes for a class file's unit, the judges) refuses by name what would print a class that lies: a missing key, a local past the frame, parameter attributes that no longer fit the descriptor. What it cannot see is listed in §43.3.
+- The passes ask the class file's check for a class file's unit alone: C's setjmp is a capture without a tag, which control's check refuses, and flat units keep the kernel's (§34.3).
+
+Reviewed twice by a non-author: the first review's findings and the second's three MEDIUM and four LOW are cured with rows, a mutant that had survived now fails. Decisions CRS23-A4-B1 to B5 are built as recommended, not ruled. Not run again after the review's cures: the jar's whole (one shard of 40 was, 145 of 145), passes-sample with its mutants; both owed with the final proofs. Evaluation of class files is A10, which lands next.
+
+## 2026-12-23 02:17 UTC: js-shim-cure-1222 lands: the page shim's silent members made real or refused
+
+The review of js-shim-881-1222 found members of the page's shim that answered without doing what they say. js-shim-cure-1222 (411e34c81) makes each real or refuses it by name, with rows that see it: test/core/kernel/js-run-shim-results.edn has four new rows (js/fs, node-api, node-rejection, wasm-api), each equal on jsi and on its compiled twin.
+
+Run here at the merge with main: bin/jsi shim --check 49 rows pass, 111 controls held; js-run-hosts 13 rows equal; page --check 5 pass, 18 controls, and its samples; wasm --check 113 rows pass, 8 controls (its record gains the row regexp-literals, which main's 3e9371b86 had added to the list and not to the record). bun --check was cut at my 50 minutes: 406 of its 407 rows pass, about 520 of its controls ran and held; it is owed whole with the final proofs.
+
+The one row that failed, own/bun-fetch-backpressure, failed on main's Bun too: at a load of 40 to 60 on 64 processors 4 of 5 runs of main's build and 3 of 5 of the branch's gave "2 connection". The program waited 60 ms from the request for a body that the origin writes in 40 turns; it now waits until the origin has written it, then the 60 ms. 20 of 20 runs pass at the same load, ten on each build.
+
+Decisions D1 to D8 of the branch's report are built as recommended, not ruled.
+
+## 2026-12-23 02:26 UTC: mc-bound-sets-1222 lands, and the managed compilers' key names the unit store
+
+- **mc-bound-sets-1222** (36e38a66e): the compiled mixed programs record, for Scheme and OCaml as for JavaScript, which functions were never entered, not only how many (trio, quartet; test/core/bound/compiled.edn). A function compiled under its neighbour's number is found though the count is the same. Two controls a side, scheme-shifted and ocaml-shifted. The sets were recorded on arm64 and hold on amd64 as they stand. duo's sets stay in the facts, a leftovers row.
+- **A fault of main, found by this run.** The list :managedc in test/gate/steps.edn, which the step's inputs and the key of the kept compiled programs share, did not name three files the compilers load since unit-stores-1222: arbace/kernel/store.ae, managedstore.ae and arbace/build/running.ae. A change of one would have kept an old program under its key. They are in the list now; the closure of the four targets is covered (35 files with Haskell's target, whose one file more comes with Haskell's compiled side).
+
+bin/core-kernel bound-build --compiled passed, and bound-sample compiled had every case, control and mutant right but that list's; the list's own check was run again after the cure, the rest not.
+
+## 2026-12-23 02:28 UTC: c-order-core-1222 lands: C's plain scalar operands in gcc's order
+
+C leaves the order in which `g + f()` reads g and calls f open. The user ruled on 2026-12-22 (21:29 UTC) that ci, cgo and c2r follow gcc's order for plain scalar operands. c-order-core-1222 (953d113df, the Mac) builds it where it belongs, in ci's builder (arbace/c/build.ae) and in the structured core's own order (arbace.kernel.cstruct), which cgo and c2r follow.
+
+- What gcc 15.2 does was asked, not remembered: four rounds of small programs run here at -O0 and -O2 (data/c-order-core-cure in the queue). A variable is read after a call beside it (`g + f()` 103), a real call result first where the variable is wider (`gd() + z` 4), an assignment's place before its value, a compound assignment's after; a variable length array's size and a comma's left part go before the other operand; compared pointers are swapped as gcc swaps them.
+- Rows: test/c/run/operand-order.c, place-order.c and size-order.c, cstruct-order.c; controls late-mark, cx-late and place-late.
+- **The named limit** (doc/c/SPEC.md §13.3, each line with gcc's answer beside it): what gcc regroups (`g * 2 * f()`, `-g + f()`), and a comma beside an operand that is not a plain scalar variable (six lines, `h() + (f(), g)` among them). gcc moves the comma's left part before the whole other operand there; the core would need a mark of its own.
+
+Reviewed by a non-author; its one MEDIUM (compared pointers read too early beside a comma) is cured with three rows. The proof at 953d113df: ci on the three programs, cstruct-sample, cgo-sample and c2r-sample on the order programs, the compile check of 91 sources, all without a failure; at the landing cstruct-sample and cfacts again. Owed with the final proofs: the records over the run corpora (the review counted 34 units whose text changes, and the later rounds move more), cgo-controls and c2r-controls whole.
+
+## 2026-12-23 02:32 UTC: leftovers-last-1222's second half lands
+
+Four more rows of the leftovers list (5067dc4ff; the first half landed on 2026-12-22):
+
+- **A Wasm module that does not instantiate** (row 40): its later rows, and those of the modules that import it, fail by name and are not run against what is not there. wasm-flat-failed.wast's 15 verdicts are wai's.
+- **A closure called once from inside another closure** (row 28) is compiled by managedc: it is written in place only where its call runs in the code that makes it. Every case taken now was refused before; five units printed the same Go byte for byte.
+- **a64i's and x86i's judges** (row 38): a control must find its fault by the fault's own kind of difference; a timeout, a crash or a lockstep that did not run fails it.
+- **bin/jrt test** prints one package's module with \`--package P\` and one file a package. The whole module was not printed: it had written nothing after 15 minutes at 5.5 GiB, and what it needs is not known.
+- The gate's tests declare what those of this branch and of row 27 read. gate-reads-test still finds 513 undeclared reads of other tests (measured on 3417ee57d): gate-reads-1223 is at work on them.
+
+Reviewed by a non-author on the Mac without a finding: programs with a nested closure run never, once, twice and later give the evaluator's output; on the arm64 processor 100 of 100 controls of a64i fail as they must over the 46 programs they name, and bin/jrt test --arch arm64 --package expat passes. Owed with the final proofs: core-wasm-flat and core-managed-compile whole with their controls and mutants, and bin/pyi runtime from-source on the gate's executable.
+
+## 2026-12-23 02:35 UTC: crs23-a10-1222 lands: class files evaluated on the core (CRS23 A10)
+
+The unit that A4 reads a class file into, and prints back to its bytes, is lowered once more onto the managed operations the Java forms run on (corejrt), and run (doc/core/SPEC.md §49, arbace.kernel.jvmeval). So a class file and a Java form meet on one level: blocks as a loop over a switch, exception tables as prompts, call sites through the metafactories the JDK's compilers name, reflection from the declarations.
+
+- **Judged by Java 26 itself** (jdk26u's image, -Xverify:all): the hand-written programs of test/core/kernel/jvm_eval were written out as class files and run here; every expected line is the JVM's. Two of the author's readings of the JVMS were corrected by it: a lambda over a superclass's method by REF_invokeSpecial throws WrongMethodTypeException there, as it does here now; monitors held at an exceptional return are released, as read.
+- 102 calls into the frozen jar's own classes answer as the JVM does. b2j's fixtures: 24 pass, 1 unspecified, 11 known with their reasons (:host 1, :kept 3, :owed 2, :refused 5). 22 programs with 26 controls. All at the merge with A4.
+- Its new steps in the gate: core-jvm-eval, core-jvm-eval-b2j, core-jvm-eval-jar-calls.
+
+Reviewed twice by a non-author: one HIGH (Class.forName did not initialize) and its MEDIUMs are cured with rows; the cure of the HIGH broke two fixtures of an initializer that throws, found by the judged run and cured. Decisions CRS23-A10-B1 to B8 are built as recommended, not ruled. Seen in the crops beside it, not cured here: repr/jvm writes no StackMapTable where the form leaves it out; b2j and the JVM crop's runner keep the monitors of a frame that ends by an exception, and the runner names a wrong nest host. Owed with the final proofs: the Java forms' essential check at the interpreted level, since interp.ae changed.
+
+## 2026-12-23 02:40 UTC: c-left-rows-1222 lands: C's memory across mappings, and system calls that answer as Linux does
+
+Rows 18, 19, 21 and 23 of the leftovers list and what their review found around them (dc320a3ff, the Mac; doc/c/SPEC.md §12.1). Everything concerns ci and the core's evaluator alike, since both run on go/arbace/crt.
+
+- **An access across two adjacent mappings** reads and writes both (it faulted): loads, stores, 16-byte and long double accesses, a structure's copy and zeroing, and a system call's buffer. One way to write the program's memory knows the pieces and faults at the first byte that is not mapped. About 72 callers in other parts (hs, pyctypes, oicapi, corebound, clib) still take the old way: leftovers row 57.
+- **A fault that a SIGSEGV handler cures** runs the access again, as often as the handler returns.
+- **System calls answer as Linux does**: a buffer that is not mapped gives EFAULT or the short count, a blocked read looks at its buffer when the data comes, readv of a pipe is one read, a read takes no memory by the count asked. getrusage is new and reports the host process's use. Named limit: a read across a seam from a descriptor that can block answers at most 64 KiB.
+- **GNU's ++ and -- on a vector**, _Generic's chosen association as a place, and a narrow unsigned division whose divisor's bits are 0 at the width (SIGFPE where Go panicked; found by the author of CRS23 A9).
+
+Each program ran under gcc 15.2 on this Linux at -O0 and -O2, five rounds; Linux corrected the authors three times (a page must be unmapped after pthread_create; a pipe's one chunk is EFAULT whole; two small writes are one chunk). 104 programs in test/c/run. Reviewed by a non-author four times: one HIGH and eight MEDIUM cured with rows and mutants; none open. Left for crt-prot-1223: O_NONBLOCK, a read at end of file into unmapped memory, page protections (row 53), row 57, a stack over two mappings.
+
+At the head: the 18 programs both sides of the merge touch, interpreted and compiled, all right, and their 18 mutants found. Owed with the final proofs: the C crop's records over its corpora.
+
+## 2026-12-23 02:39 UTC: crs23-a5b-1223 lands: what the reviews of RISC-V's meaning had left (CRS23 A5)
+
+- A section of code that the file maps for writing is kept as any other: a store into it traps by name (the core ran the old code before, rv64i the new). A read into the code or .rodata, and an mmap at a fixed place or a munmap over it, trap by name too, by whole pages as the calls work.
+- `fma`, single and double, is a function of the program's own in 128-bit whole numbers: no library, no new native. newlib's eleven functions refused for it are lowered now. The reviewer compared 5,720,000 results of the four instructions with rv64i, ties, subnormals and the end of the 128 bits among them: none differs; the row that did not hold the last (sticky) bit now does.
+- Left and named in doc/core/SPEC.md §44.9: the accrued exceptions as a program reads them (2 hours for two functions) and the rounding modes but the default (every float operation in software).
+
+Reviewed by a non-author, three looks in all; no HIGH, no MEDIUM at the end. asm-flat-sample 57 judged and asm-flat-amd64 10, 0 failed, on the branch merged with main. Not run again: asm-flat whole.
+
+## 2026-12-23 02:48 UTC: small-rows-1223 lands: seven small rows of the leftovers list looked at
+
+- Row 39: a path in ARBACE_C2J_CORE that takes no source fails by name ("0 units of 0 sources" passed before): in a run over everything recorded it must take one of the run's sources; in a build's other runs it must name something on ARBACE_PATH. Three of the four new rows of core-units-test fail on the old code. bin/core-kernel clojure-emit --forms, which passes its namespaces so, ran once more at the landing: 35 sources, 0 failed.
+- Row 45: doc/core/SPEC.md names four more decisions as confirmed by the user, with the time of the ruling; what is still open is listed in the agent's report.
+- Row 50: the tables of doc/core/INVENTORY.md made again by its generator (40,378 heads).
+- Rows 26, 44 and 46 had been cured on main already; row 29 (javac's -version, --help, -X) is cured on java-left-1222, which lands after the Java build.
+
+Read by the main session. Owed: core-units-test whole (about ten minutes).
+
+## 2026-12-23 02:51 UTC: arm64 programs on the flat dialect land (CRS23 A8, crs23-a8-flat-1223)
+
+arm64's machine code goes the same way down as RISC-V's and amd64's: read into a unit, lowered by the table of meanings to the flat dialect, run there, and held, register by register and word by word, to what the processor leaves (doc/core/SPEC.md §47.5; bin/core-kernel asm-flat-arm64, which only an arm64 host can run). Eleven functions of our own and of musl: conditional selects and compares, bit fields, a retrying ldxr/stxr loop, LSE's atomics, a jump table, strlen, memcpy, memset with dc zva, atoi, qsort.
+
+- arbace.asm.ar reads and writes ar archives, and `bin/core-kernel asm judge` takes FILE.a and FILE.a(MEMBER): musl's aarch64 libc.a judged straight from the archive, 1,350 files, 3,190 sections equal, 84,192 instructions, as §42 had them from extracted members. The fixture's 670 words and 14 relocations of musl's functions were compared with that archive by our own tools alone.
+- A processor's run that is missing on an arm64 Linux host is a failure by name.
+
+Reviewed by a non-author: one MEDIUM (a store of dc zva that nothing held: a mutant that zeroed 48 of 64 bytes survived) and its LOWs cured, seven new controls, 14 in all, each found where it names. While working on it its author found that ADR and the literal loads gave twice the address under this lowering; that is cured in A8's own branch, which lands next.
+
+The Mac's run at the branch's head: 23 judged, 0 failed. Here at the merge: asm-sample 251 judged, 0 failed. Owed: asm-flat-arm64 at the merged head, run on the Mac with A8's landing. Decisions CRS23-A8-B11 to B16 are built as recommended, not ruled.
+
+Licenses: test/core/kernel/mach-arm64-musl.s holds the code of musl 1.2.6's functions from the aarch64 libc.a of Alpine's musl-dev 1.2.6-r7 (SHA-256 5fcac2cb074583d30cb0374e5c3bf13c1b7aa75e911a72eb1ebec1b6b23e86c1); LICENSE.md's musl section names it, with Arm's notice for memcpy and memset.
+
+## 2026-12-23 03:10 UTC: the judge of amd64's meanings has a control for each of its means (crs23-a7b-1223)
+
+The second review of CRS23's A7 found no wrong row, and four places where the judge could have gone blind without a word. All are cured (528e19c210, cec2665d33):
+
+- The step in the gate always passed "controls", and with it the list of what is not judged was never compared: a record left out of the list passed. The lists are compared in every run now, and five controls put a fault in them.
+- The least quotient of a signed division, xadd with one register twice, the conditions one by one, ret's least number, a conversion's limits, a stray store: each is a state the judge draws on purpose, and each has a fault in the table now that only that state shows. 42 controls, 37 in the table and 5 in the lists.
+- Eight changes of the flat lowering for 128-bit values had no program that reached them. They are gone again; every record of the three tables that lowers gives the same unit with and without them.
+- bsf and bsr of 0 leave the whole register as AMD's manual says, and Intel's leaves it open. The step prints the processor's vendor, and on another vendor's processor those 12 records are named as not judged. No Intel processor has been asked.
+
+At cec2665d33: 912 records, 9,712 states and 86 that trap, 0 differ, 0 controls failed (339 s, 2.3 GB); musl's libc.a, 3,182 code sections, comes back identical. The cures were read by the main session. At the merge: asm-flat-amd64 11 judged, asm-flat-sample 57, asm-sample all, 0 failed. Owed: x86i-check --record whole, x86i-decode-check, asm-flat-arm64 on the Mac over this flat.ae.
+
+## 2026-12-23 03:15 UTC: the meaning of arm64's instructions lands (CRS23 A8, crs23-a8-1222)
+
+test/core/mach/arm64.edn says what 566 records of arm64 do, 442 of integers and 124 of the scalar floats, in the form RISC-V's and amd64's tables have (doc/core/SPEC.md §47). The processor of the Mac is the judge, and a64i beside it: 557 records, 8,176 states, 0 differ, 44 controls each found in the cell it names. With it CRS23 has all three machines read into units, printed back to their bytes, given a meaning and run on the flat dialect.
+
+- **ADR and the literal loads gave twice the address** under the flat lowering (the row added the instruction's own address to an operand that already held it); found by the flat judge's author, cured, with a program of its own (mach-arm64-adr.s).
+- **The judge's blind places**, found by two non-author reviews with mutants: alignment faults, one register named twice, a float one step below a conversion's limit, a NaN's sign and payload. Each record of S or D registers now reads 16 floats at the edges after its corners, and T1 to T4 and T11 of the review are controls.
+- **RISC-V's corner program** (test/core/mach/fp-corners.s) has 186 steps with values written from the manual; rv64i gives status 0 on it here.
+- Six pins of test/core/mach/riscv64-unmet.edn name states a program could reach with a reserved rounding mode; the fixture for them follows as a commit of its own.
+
+At 9087885726 on the Mac: asm-flat-arm64 25 judged, 0 failed (the run owed by the entry of 02:52), the meaning's step with its controls 279 s and 2.4 GiB. Here at the merge: asm-fp-sample 36 judged, asm-sample 251, core-inputs-test, 0 failed. Owed: asm-flat-arm64 once more on the Mac over main's flat.ae (crs23-a7b-1223 changed it after that run). The decisions of §47.4 and §47.6 are built as recommended, not ruled.
+
+## 2026-12-23 03:44 UTC: every file the gate's own tests read is declared (gate-reads-1223)
+
+test/gate/gate-reads-test.bash runs bin/gate-tests under strace and compares what it opened with what the step declares. It had 513 files too many: a change in one of them would not have run the step again.
+
+- Most came from pins-no-exec-test (249: the crops' real pins commands), fail-open-si-test (85) and host-tools-test (65). Two of the tests use planted trees now instead of the checkout; the rest is declared, 4,115 files with it.
+- **A second hole:** the planner keys files of arbace/ by the load closure (test/gate/loads.edn), so eight declared files were in no key at all. They are in the closure's list now, and gate-reads-test looks at this too, with a made-up path as its control.
+- Two tests of the step failed on main and are cured: `bin/jdk26u test` (its temporary folder did not exist) and chain-needs-test (seven steps of CRS23 lacked :start-after).
+- core-inputs-test is a step of its own, core-inputs (test/bin/, :full, seconds): it reads every driver of bin/lib/core/, which change far more often than the gate's scripts, and inside gate-tests each change would run those fifteen minutes again.
+
+Proof on the branch: the whole of gate-reads-test, 14 min 46 s, status 0, the largest process 4.3 GiB. Read by the main session; at the merge core-inputs-test, chain-needs-test, costs-test, the two fail-open tests and bin/gate --plan --full. Owed: gate-tests whole at the final head. For the user: whether core-inputs belongs to the essential gate (a line of CLAUDE.md), and whether pins-no-exec-test becomes a step of its own, as it alone makes gate-tests depend on Python's corpora.
+
+## 2026-12-23 03:59 UTC: Haskell's side of a mixed program is compiled (mc-bound-hs-1223)
+
+The program of five managed languages and C (quintet: Scheme, OCaml, JavaScript, Python, Haskell; doc/core/SPEC.md §36.35) now runs with all five compiled from the core by the managed compiler; until now Haskell's part ran on its evaluator. 2,620 of Haskell's 3,482 closures run compiled, none elsewhere; the 862 never entered are held as a set, not a number. Core, composed and compiled answer with the same bytes.
+
+- A non-author review found no case where the compiled way differs over ten rows of its own: thunks forced across the edge and back, forced in alternation, exceptions that cross twice or more. Its two LOWs are cured (071fef078).
+- One control refused nothing (it split a closure's name at a dot where the name has a slash); found by the author's own proof, cured.
+- Three mutants of Haskell's runtime (no-blackhole, catch-twice, no-depth) are named as owed at each run: no row of quintet reaches them, and new rows of its Haskell file need GHC.
+- The closure of what the managed targets load is held by core-inputs-test, whose step names the group :managedc now.
+
+On the Mac at 071fef078 and here, on amd64, at the merge: bound-build --compiled rc 0, bound-sample quintet compiled rc 0, 111 checks, 0 failed. Owed: generated-check, the steps core-bound-compiled and core-bound-worlds. Decisions CR8-J20 to J24 are built as recommended, not ruled.
+
+## 2026-12-23 04:17 UTC: arm64's exclusive pairs are judged on the processor (crs23-a8b-1223)
+
+A load-exclusive and its store-exclusive now run as one block on an arm64 processor and by the meaning table, in nine kinds of what stands between them (nothing, CLREX, no load before, the store twice, a load, a write outside the reservation's block, and three writes inside it); each kind's outcome is pinned apart from the processor (doc/core/SPEC.md §47.7). 432 blocks, 0 differ; asm-flat-arm64 25 of 25; the whole table 557 records, 0 differ, 46 controls, on the Mac.
+
+- What the architecture leaves to an implementation is refused by name: a store-exclusive to another address or of another size than its load's, and one after a plain write in the reservation's 2 KB block, the largest granule. The first rule refused only a write to the marked bytes; a non-author review showed this processor clearing the monitor for a write 8 bytes away. The alternative, refusing any write between, was not needed.
+- The review also found two kinds that no mutant could fail; the pins are the cure.
+- RISC-V's reserved rounding modes 5, 6 and 7 are illegal, held by five programs.
+
+At the merge on amd64: asm-fp-sample 44, asm-sample 251, 0 failed. Owed: asm-arm64-meaning whole at the final head, on arm64. Decisions CRS23-A8-B18 to B21 are built as recommended, not ruled.
+
+## 2026-12-23 04:20 UTC: c2r-left-1222 lands: C's names stay apart in Rust and Go, effects happen once, and what was dropped is refused
+
+The audit of the plan's finished rows found that C's `self` and `self_` were both printed as `self_`: two C names, one Rust name, no word about it. What came of it (doc/core/SPEC.md §15.6, §14):
+
+- **One maker of names.** Every name c2r makes (temporaries, labels, statics of a block, parts of a string's name) comes from one function in a prefix of its own and is one-to-one of its parts; a lint reads the printed text and refuses a stray one. Over the corpus's names 30,389 C names for Rust and 25,771 for Go give no two of one image. cgo does the same.
+- **Effects once.** `m[i++][0]--` stepped i twice; an effect in an outer index, in a place an update writes and in a compound assignment happens once now, with a fixture of every way from an effect to the object.
+- **Dropped without a word, now refused by name or printed:** an effect in a parameter's size, unnamed parameters, asm labels, weak names, a program's own function that libc's members call.
+- A compound literal of static storage is one object in c2r and cgo; __real__ and __imag__ of a real operand print.
+
+Two non-author reviews, their findings cured. At d8409b7fe9: the compile check of cfacts, cgo and c2r 0 failed; twelve faults of c2r-controls refused, the names proof with its six mutants; rustc's programs equal ci's and gcc's. test/c/run/size-order.c stays refused by c2r by name, as on main. The author's own new fixture c2r-names-own.c failed in the sample until 763881af4c: the Rust front refuses a hosted program with any cleanup handler (a row of its own, rust-front-left-1223), so the guard's name is held by object-path.c, which rustc judges. Owed: c2r-controls, cgo-controls and both samples whole. Decisions 1 to 3 of the author's report are built as recommended, not ruled.
+
+## 2026-12-23 04:34 UTC: what the native emitters write is judged by the machines' meaning tables (crs23-a9-1222)
+
+CRS23's ninth slice (doc/core/SPEC.md §48): the core's own code generators for amd64 and arm64 write machine code from templates; until now a template was held only by the programs that happened to use it. Now 3,534 cases emit every template the emitters write for them, the bytes are decoded and run by the meaning table of their instruction set (which the processors judge, §46 and §47), and the number, the memory, the traps and every register are held to the core's evaluator, for both instruction sets on any host.
+
+- **Judged:** amd64 555 templates of 879 at 108,145 points, arm64 466 of 882 at 106,915; 0 wrong. The other 324 and 416 are not judged and listed with their reasons in test/core/templates/: calls, x87 (121 and 251), conditions no caller gives.
+- **Found and cured:** an arm64 executable's atomic max and min compared an i8 or u8 operand by its whole register (confirmed on an arm64 processor: 255 91 5 91 127 91 where 91 128 91 5 127 91 is right); amd64's float results without the register allocator were refused.
+- **Two steps:** a sample that executes every judged template and every control (156 s of processor time) in the full tier, the whole (194 minutes of processor time) weekly. The alternative, the whole in the full tier, was too long; every Nth case would have missed templates.
+- A non-author review on the Mac had three MEDIUMs (points across a window's end, every comparison in a branch, exclusive stores), all cured with controls. The judge had one fault of its own, a cache shared by the two instruction sets, now a control; arm64's half was judged again after it.
+
+At the merge: the sample passed at 57fb014bf0 (19 and 20 controls), core-inputs-test and the plan pass. Owed: the compile check of the three namespaces (it waits for the memory of a Java build), the first weekly run of the whole, native-exe-sample with atomnarrow on an arm64 host. Decisions CRS23-A9-B1 to B9 are built as recommended, not ruled.
+
+## 2026-12-23 04:48 UTC: WebAssembly's atomics run on the flat dialect (wasm-flat4-1223)
+
+The fourth step of Wasm on the core's flat dialect (doc/core/SPEC.md §22.17). Of the 142 modules the third step left refused, the 12 with atomics now lower, to the sequentially consistent operations C's atomics brought; an access that is not aligned traps before its bounds are looked at, as wai does it. The four threads scripts answer 511 commands equal to wai's record on the evaluator and natively, 0 different; the 41 refused are the link's own checks. Natively each atomic access is still a step of the evaluator, since a loaded image has no template for one (CR11-W44, a task of the back end).
+
+- The 23 imports still refused each name their reason (CR11-W46).
+- gc (107 modules) is designed, not built here (CR11-W45): a module that holds a gc value becomes a managed unit over wai's machine, so there is one heap, Go's. The alternatives, a second heap in linear memory or objects never freed, are refused in the text. A correction follows on the branch that builds it: wai's store itself never frees an object today, so nothing of it is collected yet.
+- Two rows of the controls were stale since earlier landings (chain-frames, no-sat) and are cured.
+
+A non-author review of 49 verdicts of its own found nothing wrong. Owed: core-wasm-flat whole on amd64 (in the final proofs). Decisions CR11-W43 to W46 are built as recommended, not ruled.
+
+## 2026-12-23 04:51 UTC: C's runtime answers a fault, a full pipe and a signal as Linux does (crt-prot-1223)
+
+crt (go/arbace/crt, doc/c/SPEC.md §12.1) is the system under every C program we run, evaluated or compiled. What it answered otherwise than Linux, found by reviews and asked of Linux itself with gcc 15.2 (18 programs, each at -O0 and -O2):
+
+- **Memory has protections:** a system call given memory that is not mapped, or not writable, answers EFAULT, and a write that meets the fault half way counts what it wrote. One case differs still and is recorded as a known difference: a write that faults into a pipe that already holds bytes (904 in Linux, 4096 here); its cure is built on the next branch.
+- **Descriptors:** O_NONBLOCK is the open file's, shared with a child; a pipe's end, an empty read, poll and writev answer as the kernel does; a child gets the descriptors its file actions name.
+- **Signals:** the mask and the pending set are a thread's own, inherited by a new thread and swapped in by ppoll; a signal to the process goes to a thread that does not block it; SIGPIPE goes to the thread that wrote.
+- Named, not cured: a handler for another thread's signal runs on the sender's thread, sigsuspend and its kind answer ENOSYS, a signal does not end another thread's wait.
+
+Three non-author rounds; 14 mutants, each failing a row but one that no program through musl can show (named in the text). At the merge on amd64 its 18 rows pass on the evaluator and compiled. Owed: the Rust test segfault-no-out-of-stack, which needs the lowered std made at this head, and C's corpora whole.
+
+## 2026-12-23 05:04 UTC: how idiomatic the printed Rust is, counted and held (k2-idiom-1222)
+
+K2-Q10's part at check time (doc/core/SPEC.md §15.6): every Rust program c2r prints for the sample is read back and counted: functions by rung (safe, few unsafe operations, a transliteration), unsafe operations and blocks, raw pointers among parameters and locals, casts, labels, states of a dispatch, and six lints for shapes c2r must not print. The gate's step core-kernel-c2r-idiom (269 s, no host toolchain) holds each program's counts to a record: a rise of a ruled count fails by name, any other change asks for a new record.
+
+- **Today's numbers,** 183 programs, 1,422 functions of which 712 are helpers c2r adds: 5,141 of the 37,099 operations need unsafe; 84 blocks are unused `unsafe` by the lint; 286 of 2,006 parameters are raw pointers. They are the baseline the reference rungs are to move.
+- Unsafe operations are counted by rustc's own rule: where the two differed (a raw pointer's place as an operand), rustc 1.99.1's answer is the fixture.
+- Four non-author reads. What they found were ways for the check to pass without judging: a list of ruled keys nothing pinned, a program recorded as an error that could then fail otherwise unseen, options that took each other's values. All are controls now, 50 mutants.
+- At the merge the record was made again, since c2r-left-1222 changed the printed text: five programs count less, eleven are new, and two count more because their fixtures have one more function each.
+
+The next landings on c2r (the references, the tools' findings) each bring their own new record.

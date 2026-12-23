@@ -558,7 +558,7 @@
 
 ^{:go/end 388} (go/method StoreWide "StoreWide writes t.Size() bytes at a; bytes above the limbs hold the normalized value's extension.\n" [^{:tag (* Mem)} m ^uint64 a ^WType t ^Wide w]
   (set! w (.Norm t w))
-  (let [buf (.W m a (.Size t))
+  (let [buf (make (slice byte) (.Size t)) ; its own, put (Mem.Put: across adjacent mappings too, the c-left-rows review's row 21)
       ^{:line 377 :tag byte} fill (zero byte)]
     (when (.negative t w)
       (set! fill 0xff))
@@ -567,7 +567,8 @@
       (if (< (/ i 8) (len w))
         (aset buf i (conv byte (>> (aget w (/ i 8)) (* 8 (% i 8)))))
 
-        (aset buf i fill)))))
+        (aset buf i fill)))
+    (.Put m a buf)))
 
 
 
@@ -593,13 +594,17 @@
       p (conv int pos)
       k (conv int n)
       sh (% p 8)
-      buf (.W m (+ a (conv uint64 (/ p 8))) (conv uint64 (/ (+ sh k 7) 8)))]
+      at (+ a (conv uint64 (/ p 8)))
+      nb (conv uint64 (/ (+ sh k 7) 8))
+      buf (make (slice byte) nb)] ; a copy of its own, put (Mem.Put: the c-left-rows review's row 21)
+    (copy buf (.R m at nb))
     (for [i 0] (< i k) (inc! i)
       (let [b (+ sh i)
           mask (<< (conv byte 1) (% b 8))]
         (if (!= (bit-and (>> (aget x (/ i 64)) (% i 64)) 1) 0)
           (set! (aget buf (/ b 8)) bit-or mask)
           (aset buf (/ b 8) (bit-and-not (aget buf (/ b 8)) mask)))))
+    (.Put m at buf)
     (.Conv t x f)))
 
 
@@ -1028,31 +1033,60 @@
       (.Neg m m))
     m))
 
+(go/func QFix "QFix is libgcc's __fixtfsi, __fixunstfsi, __fixtfdi and __fixunstfdi on x86-64 (gcc 15.2; soft-fp's _FP_TO_INT): the\nbinary128 w (of t) truncated toward zero to an integer of bits (32 or 64), signed or not, its bits. Out of range, an infinity or\na NaN saturates to the end of its sign (an unsigned type's: 0 for a negative one) with FE_INVALID, else FE_INEXACT when a fraction\nis dropped (the 12-22 sweep's row 4: gcc's (int)(1e10F128 * one) is 2147483647, not the low 32 bits).\n" ^uint64 [^WType t ^Wide w ^int bits ^bool signed]
+  (let [(values neg cls _ _) (qun t w)
+        lo (new big/Int)
+        hi (.Lsh (new big/Int) (big/NewInt 1) (conv uint bits))
+        b (qtrunc t w)]
+    (when signed
+      (.Rsh hi hi 1)
+      (.Neg lo hi))
+    (.Sub hi hi (big/NewInt 1))
+    (if (!= cls 0)
+      (do (set! FFlags bit-or 1)
+          (if neg (.Set b lo) (.Set b hi)))
+      (cond (< (.Cmp b lo) 0)
+        (do (set! FFlags bit-or 1) (.Set b lo))
+        (> (.Cmp b hi) 0)
+        (do (set! FFlags bit-or 1) (.Set b hi))
+        (qfrac t w)
+        (set! FFlags bit-or 32)))
+    (when (< (.Sign b) 0)
+      (return (conv uint64 (.Int64 b))))
+    (.Uint64 b)))
+
 (go/method X87 "X87 reports whether t is x87's extended format (long double, _Float64x).\n" ^bool [^WType t]
   (and (.-Float t) (x87 t)))
 
-(go/method Fist "Fist is x87's fistp of w (of t, x87's extended format) to a signed integer of bits 16, 32 or 64 under truncation, as\ngcc 15.2's -O0 code on x86-64 converts a long double (queue 814): w truncated toward zero when it fits, else (a NaN, an\ninfinity, a value out of the width's range) the integer indefinite value -2^(bits-1) (Intel's SDM, FIST/FISTP, the invalid\nexception masked).\n" ^int64 [^WType t ^Wide w ^int bits]
+(go/method Fist "Fist is x87's fistp of w (of t, x87's extended format) to a signed integer of bits 16, 32 or 64 under truncation, as\ngcc 15.2's -O0 code on x86-64 converts a long double (queue 814): w truncated toward zero when it fits, else (a NaN, an\ninfinity, a value out of the width's range) the integer indefinite value -2^(bits-1) (Intel's SDM, FIST/FISTP, the invalid\nexception masked). FE_INVALID raised\nwith the indefinite value (the 12-22 sweep's row 5).\n" ^int64 [^WType t ^Wide w ^int bits]
   (let [ind (<< (conv int64 -1) (conv uint (- bits 1)))
         (values _ cls _ _) (qun t w)]
+    ;; the indefinite value with FE_INVALID (the 12-22 sweep's row 5); no FE_INEXACT, as SSE's conversions in ci
     (when (!= cls 0)
+      (set! FFlags bit-or 1)
       (return ind))
     (let [b (qtrunc t w)
           lim (.Lsh (new big/Int) (big/NewInt 1) (conv uint (- bits 1)))]
       (when (or (>= (.Cmp b lim) 0) (< (.Cmp b (.Neg (new big/Int) lim)) 0))
+        (set! FFlags bit-or 1)
         (return ind))
       (.Int64 b))))
 
-(go/method FistU64 "FistU64 is gcc 15.2's x86-64 sequence for w (of t, x87's extended format) to an unsigned 64-bit integer\n(gcc/optabs.cc's expand_fix, queue 814): w >= 2^63 ? fistp(w - 2^63) xor 2^63 : fistp(w), an unordered compare (a NaN)\ntaking the second; its bits.\n" ^uint64 [^WType t ^Wide w]
+(go/method FistU64 "FistU64 is gcc 15.2's x86-64 sequence for w (of t, x87's extended format) to an unsigned 64-bit integer\n(gcc/optabs.cc's expand_fix, queue 814): w >= 2^63 ? fistp(w - 2^63) xor 2^63 : fistp(w), an unordered compare (a NaN)\ntaking the second; its bits. FE_INVALID raised\nwhere a fistp gives its indefinite value (the 12-22 sweep's row 5).\n" ^uint64 [^WType t ^Wide w]
   (let [(values neg cls _ _) (qun t w)]
+    ;; FE_INVALID where a fistp gives its indefinite value (the 12-22 sweep's row 5)
     (when (or (== cls 2) (and (== cls 1) neg))
+      (set! FFlags bit-or 1)
       (return 0x8000000000000000))
     (when (== cls 1)
+      (set! FFlags bit-or 1)
       (return 0))
     (let [b (qtrunc t w)]
       (when (>= (.Cmp b (.Lsh (new big/Int) (big/NewInt 1) 63)) 0)
         ;; w - 2^63 is exact below 2^64; at 2^64 or more it is past fistp's range: the indefinite value, xor 2^63, 0
         (when (< (.Cmp b (.Lsh (new big/Int) (big/NewInt 1) 64)) 0)
           (return (.Uint64 b)))
+        (set! FFlags bit-or 1)
         (return 0))
       (conv uint64 (.Fist t w 64)))))
 

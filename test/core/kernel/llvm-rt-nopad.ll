@@ -2,6 +2,7 @@
 ; throws: the exception leaves the caller and main, and std::terminate writes it, status 134. Without the test after the call (the
 ; module does not unwind by itself: emit/*unwind-all*) the program goes on and writes "after" (by write: stdout's buffer is lost at abort).
 ;   before
+;=  134
 ;!    what():  std::bad_alloc
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"

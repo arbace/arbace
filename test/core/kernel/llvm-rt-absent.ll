@@ -3,6 +3,7 @@
 ; call, and the function's own body names it and aborts, status 134. bin/core-kernel llvm-native --runtime holds the last line of
 ; its error output to the name below.
 ;   before
+;=  134
 ;!  _RNvNtCs3scFVil81xC_17compiler_builtins3mem6strlen
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"

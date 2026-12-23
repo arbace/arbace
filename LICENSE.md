@@ -848,7 +848,9 @@ carry the notice where they port code):
     `rustc_expand/src/{expand,config}.rs` and `mbe/`, `rustc_builtin_macros/src/` and `deriving/`,
     `rustc_parse_format/src/lib.rs`, `rustc_resolve/src/{build_reduced_graph,imports,ident,late}.rs`,
     `rustc_middle/src/metadata.rs`, `rustc_metadata/src/creader.rs`; judges `expand_check.ae`, `resolve_check.ae`, samples
-    `test/rust/front/expand1.rs`, `resolve1.rs`.
+    `test/rust/front/expand1.rs`, `resolve1.rs`. The names given twice in `resolve.ae` (rust-dup-1222):
+    `rustc_resolve/src/diagnostics/impls.rs` too, `rustc_hir_analysis/src/collect.rs`,
+    `rustc_hir_analysis/src/coherence/inherent_impls_overlap.rs`; judge `dup_check.ae`, samples `test/rust/front/dup/`.
   - `arbace/rust/front/pp.ae`, `lower.ae`, `hir_pretty.ae`: `rustc_ast_pretty/src/` (`pp.rs`, `pp/ring.rs`, `pprust/state.rs`),
     `rustc_ast_lowering/src/`, `rustc_hir_pretty/src/lib.rs`, `rustc_hir/src/hir.rs`, `rustc_ast/src/util/literal.rs`,
     `rustc_macros/src/print_attribute.rs`; judge `hir_check.ae`, sample `test/rust/front/lower1.rs`.
@@ -4276,7 +4278,11 @@ SUCH DAMAGE.
 ## musl: MIT License
 The `COPYRIGHT` of musl 1.2.6 (https://musl.libc.org/releases/musl-1.2.6.tar.gz, test/c/corpora.edn's pin), whole; it
 covers musl's part of the node programs in `go/arbace/clib/` and hsi's libm, `go/arbace/libm` (above; merged at batch 2 with
-haskell-90's section of musl's `COPYRIGHT`, its part for the whole and for `src/math`, the same text):
+haskell-90's section of musl's `COPYRIGHT`, its part for the whole and for `src/math`, the same text). It covers too
+`test/core/kernel/mach-amd64-musl.s` (CRS23 A7): the compiled bytes of musl 1.2.6's `strlen`, `memcpy` (as compiled there from C), `memset`, `atoi`,
+`qsort` and `qsort_r` with its own functions (Copyright (C) 2011 by Lynn Ochs, MIT, below), from the `libc.a` of Alpine's package musl-dev 1.2.6-r7;
+and `test/core/kernel/mach-arm64-musl.s` (CRS23 A8): the words of the same functions and of `qsort_nr`'s `wrapper_cmp` from the aarch64 `libc.a` of that
+package, `memcpy` and `memset` there musl's own assembly (`src/string/aarch64`, Arm Limited, MIT, below):
 
 ```
 musl as a whole is licensed under the following standard MIT license:

@@ -4096,9 +4096,22 @@ across it, whatever the order.
 - `__atomic_test_and_set` and `__atomic_clear` now take the byte at any address, as gcc's do: stdatomic.h's `atomic_flag` was refused.
 - ci, the evaluator and the Go back ends run each as the plain access it was: `ci.AtomicLoad` and its neighbours, plain because no
   other thread runs between two calls. The node text of a program with no atomic access is unchanged.
-- **Not marked yet**: C that the C++ and Rust crops lower to. They read it with `__atomic_` as macros of plain operations
-  (`ci-atomics` in arbace.cpp.run and arbace.rust.run), so an executable built from such a node program runs them plain and nothing
-  refuses it. The same programs by their LLVM IR (§26) are marked.
+- **C that the C++ and Rust crops lower to**: marked since ci-atomics-1222 (the user, 2026-12-22). Until then they read it with
+  `__atomic_` as macros of plain operations (`ci-atomics` in arbace.cpp.run and arbace.rust.run), so an executable built from such a
+  node program ran them plain and nothing refused it; now the builtins reach `atomic-call` as C's own (test/cpp/selftest/ci-atomics.sh,
+  which records each node's order: an order 0 to 5 and the weak flag, read with C's own options and the two crops').
+  The same programs by their LLVM IR (§26) were marked already.
+- **The builtins' sizes**: `atomic-call` takes an integer or pointer of 1, 2, 4 or 8 bytes, and the generic forms on an object of
+  those sizes. A 16-byte one is refused by name: a generic form "(16 bytes: libatomic's)", an `_n` form "on an object of type
+  unsigned __int128" (the lowering's IR `i128`; gcc calls libatomic for both). `__atomic_is_lock_free` with a size the checker
+  cannot fold is a call of a native, ci's and an executable's alike (exe.ae's and exe_arm64.ae's templates since the review of
+  ci-atomics-1222): libatomic's answer for a machine without a 16-byte instruction, 1 when the size is at most 8 and the bytes lie
+  within one aligned 8-byte word, else 0; gcc 15.2's libatomic says 0 for 16 bytes and for a misaligned 8 too.
+- **Known, not cured: a generic form on an under-aligned object.** `__atomic_load`, `__atomic_store`, `__atomic_exchange` and
+  `__atomic_compare_exchange` on a 2-, 4- or 8-byte object at less than its size's alignment (a packed structure's member) become
+  `ald`, `ast`, `armw` or `acas` at its address with no alignment check, where gcc calls libatomic for an object it cannot prove
+  aligned; arm64's `ldar` and the exclusive pair need the natural alignment. Only C reaches it: the lowering writes the generic
+  forms for an `x86_fp80` alone, which is refused (the review of ci-atomics-1222).
 
 ### 31.2 The machines
 
@@ -4423,8 +4436,19 @@ The recorded programs with IR, and the names of a runtime their modules leave un
 `arbace.kernel.llvm.rtlib`: each unit of `cpp-runtime-ir` (198: libsupc++ and libstdc++) or `rust-std-ir` (120: core, alloc, std and its
 crates, compiler_builtins) read, normalized (Rust's first by `arbace.rust.lower/runtime-forms`, the pre-pass the composed path has) and
 emitted as its **fragment**, the relocatable form the linker takes: kept in `.tmp/ci-runtime/direct-KIND-KEY/` with an index of what each
-unit defines and names. The key: the pack's pin, the emission's sources, the host's executable. Beside them, read in each process, the C units:
-the pending-flag layer (`arbace/cpp/rt/eh.c.ae`, `arbace/rust/rt/eh.c.ae`), Rust's ports, and `arbace/llvm/rt/dyn.c.ae` (new).
+unit defines and names. The key (`key-of`; CR12-P116b): the pack's pin, the units in the link's order, each by its bytes (a library of two units and the one of 198 are two), the names the C units beside define, musl's own key (the last two decide which weak name is null), and
+the code and the switches as every store of units has them (`arbace.kernel.store/key-lines`, SPEC §39.2, one function for both): every namespace loaded, the host's
+executable, the environment's switches, the dynamic vars of the namespaces a unit goes through. A key names what is loaded, so what is loaded late, by name, is loaded before
+it is taken (`late`; the verb `rtlib dir` and a run so name one directory; the key's text is kept in it as `key`), and a library during whose making another namespace was loaded, or a source moved, is refused, unwritten. Without the sources' stamp
+(ARBACE_CODE_STAMP, which `arbace_tool` makes when a store is named) there is no key, and no library. A first form listed eleven sources by hand, and lacked the
+reader of the IR (`arbace/repr/llvm/read.ae`) and musl's key: a line more in either left the old library in use. `bin/core-kernel llvm-native
+--runtime-keys` is its control: each input changed alone must move the directory, and must not move it with that input's part left out of the key; no library is made but of one unit. Beside the
+fragments, read in each process, the C units: the pending-flag layer (`arbace/cpp/rt/eh.c.ae`, `arbace/rust/rt/eh.c.ae`), Rust's ports, and `arbace/llvm/rt/dyn.c.ae` (new).
+
+**A unit that fails.** Two kinds may be absent, each named in `absent.tsv`: what the emission refuses by a class, and a unit of `rtlib/unread` (one:
+compiler_builtins' with module asm). Anything else thrown while a unit is made (a file cut short, no memory) stops the making, and no index is written; a first
+form took it for an absence, and kept the library without the unit for every later run. Each fragment has its digest in the index: one torn, changed or gone is made
+again from its IR, said on the error output, and must be the index's (`read-fragment`). Both have their control in `--runtime-keys`.
 
 What a runtime's units have that a program's did not:
 
@@ -4432,13 +4456,23 @@ What a runtime's units have that a program's did not:
 |---|---|
 | a function the emission refuses | its body becomes one that writes `arbace: NAME was not emitted (CLASS: WHY)` and aborts (`emit/*absent*`): the unit is not refused, and a program that calls it says which |
 | `extern_weak` names nothing defines (`_ITM_*`, `_ZGTt*`, `pidfd_spawnp`, ...) | null, as ld leaves them (`emit/*null-weak*`: neither the units, the C units, musl nor ci's natives define them). A program that defines one is refused by name |
-| constructors and destructors (`ios_base::Init`, the emergency pool, locale's) | entries of the link's `.init_array` and `.fini_array` at their priorities (`:cdtors`) |
+| constructors and destructors (`ios_base::Init`, the emergency pool, locale's) | entries of the link's `.init_array` and `.fini_array` at their priorities (`:cdtors`), and a program's modules' likewise (below) |
 | a stack restored in a module that unwinds (4 functions of `floating_to_chars.cc`) | none.c.ae's chain of dynamic allocas beside the unwinding layer, its spare blocks a thread's own, given back on an exception's way out too |
 | a call that may unwind in a unit with no landing pad (operator new's throw) | every call of a runtime's unit tested for the pending flag, and of a program linked with a runtime (`emit/*unwind-all*`); before, a module's own landing pads decided (fixtures llvm-rt-new, llvm-rt-nopad; without it runtime/library trapped in operator new) |
 | `__dso_handle` | an object of dyn.c.ae's (crtstuff's) |
 | module asm | one unit, compiler_builtins' `__rust_probestack`: left out, as rsi leaves it out |
 | f16, f128 and inline asm in compiler_builtins | the pre-pass's stubs, by name (346 and 10 functions); of core, alloc and std none |
 | weak and comdat functions, aliases, thread-local objects, 16-byte atomics, landing pads, `long double` | taken before this |
+
+**The constructors and destructors of every module** go by those arrays (`emit-module` gives them as `:cdtors`, as C's builder does). Before, the module's `main` called its own
+and gave its destructors to `atexit`: a second module's never ran, without a word, and `__attribute__((destructor))` functions ran before the handlers a constructor or
+`main` had registered. Now musl's start runs them by priority, in the link's order among equals, and its end the destructors last (fixtures llvm-init, of two C modules, and llvm-rt-init, of
+two C++ ones, each with the lines and the status of clang's program). The order of g++'s own inline and template statics differs from clang's, whose IR this is. The census's bare
+link has no start of libc and leaves them out.
+
+**A thread_local object's destructor that throws** ends in `std::terminate`. The lowered `atexit_thread.cc` ran the list from a pthread key's destructor, called by musl, where
+nothing asks the pending flag: the exception was lost, and the program went on. `arbace/cpp/rt/tls.c.ae` is that file's generic part with the flag asked after each destructor, in its
+place (fixture llvm-rt-tls-throw: the terminate handler runs, status 9).
 
 C++'s runtime has no function left refused; Rust's has compiler_builtins' 356 stubs and the one unit.
 
@@ -4544,11 +4578,11 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 |---|---|---|
 | a landing pad's cleanup skipped | the module's emission with `drop-cleanup` | llvm-rt-eh: "destructor 5" missing, status 0 |
 | a runtime function swapped for another of its type | the link: runtime_error's constructor from a char pointer, by the one from a string | llvm-rt-eh: another exception caught, one line for another |
-| the runtime's constructors left out | the link without its `:cdtors` | samples/io: a segmentation fault in `ostream::operator<<`, no line printed |
+| the runtime's constructors left out | the link without its `:cdtors` | samples/io: status 139 and no other, in `ostream::operator<<`, no line printed |
 
 `vlist-area` (llvm-direct's, on llvm-va) gives the v* functions the overflow area again: a segmentation fault in vprintf.
 
-### 34.7 Decisions (CR12-P111 to CR12-P116; none ruled)
+### 34.7 Decisions (CR12-P111 to CR12-P116b; none ruled)
 
 > **CR12-P111. What a runtime is made of.** (a) The C it is lowered to, as the evaluator's own way (§26's table counted that). (b) Its IR, emitted directly. Built: (b): no C
 > between, and the units of a program and of its runtime are of one emission.
@@ -4564,9 +4598,22 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 >
 > **CR12-P116. Rust's backtraces.** (a) Kept whole: more than half of what a Rust program reaches is the symbolizer. (b) The symbolizer's entry left out, a body that names
 > itself: no run here calls it, a backtrace having no frames under the layer; a program that symbolizes an address by itself would be refused by that name. Built: (b).
+>
+> **CR12-P116b. The library's key.** (a) A list of the sources a unit goes through: short, and what goes stale. (b) Every namespace loaded, as the stores of units. Built: (b), by the
+> review. Its price: an edit of any namespace the process loads, the native back end's too, makes both libraries again (about 7 minutes on three workers). (c) The namespaces reachable from the
+> emission alone would spare the back end's edits, and needs the graph of what is loaded by name: not built.
 
 ### 34.8 Left
 
+- `native-callback-throw` (doc/llvm/LOWER.md §8), the class of an exception thrown through a frame of the C library: a comparator of qsort's that throws (caught, after all its comparisons), `call_once`'s
+  function, a program's own `pthread_key_create` destructor. g++'s programs end in `std::terminate`.
+- `uncaught-cleanups` (the same): with the pending flag there is no search phase, so an exception nothing catches runs the cleanups on its way, then ends. A Rust panic out of an `extern "C"`
+  function is one: rustc's IR has a cleanup pad there (`drop_glue`, then `panic_cannot_unwind`), which runs here and prints the drop; in rustc's program the search asks the
+  caller's frame first, whose call is `nounwind` and so in no call-site table: `failed to initiate panic, error 3`, and nothing is dropped. Status 134 in both.
+- The composed road (`arbace.llvm.run`) still calls the constructors from `main` and gives the destructors to `atexit`, and by reading loses the thread_local's exception: named, not cured here.
+- A program's own `extern_weak` function that nothing defines is refused by its name, where a runtime's is null.
+- The names a program may reach that nothing defines, or that were not emitted, are in `units.tsv` alone; the driver prints none.
+- `setjmp` and `longjmp` through the direct emission end at the run (`longjmp to a frame that returned`, status 139), on main too: a refusal by class would be better.
 - The other recorded programs that name a runtime: 18 of gxx-dg-run's 23, samples/decls and layouts, and 62 of rsi's 73.
 - arm64: a run.
 - A program's unit is raised, printed and read back whole: at 2 GiB a Rust program's emission is mostly the collector's. Raised and emitted by function, from the store when it has them, nothing of a runtime would be made twice.

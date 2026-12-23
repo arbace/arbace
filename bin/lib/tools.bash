@@ -56,7 +56,14 @@ arbace_tool() {
   [ -n "$srcs" ] && init+=(-e "(doseq [[n f] '[$srcs]] (load-file f) (dosync (commute @#'arbace.core/*loaded-libs* conj n)))")
   . "$root/bin/lib/host.bash"
   exe=$(arbace_host_exe) || return 1
-  ARBACE_PATH=$path${ARBACE_PATH:+:$ARBACE_PATH} "$exe" "${init[@]}" "$@"
+  path=$path${ARBACE_PATH:+:$ARBACE_PATH}
+  # a store of units (SPEC §39.2): the stamp of the sources, taken before the program loads them, or the store is not used
+  if [ -n "${ARBACE_UNIT_STORE:-}${ARBACE_NATIVE_STORE:-}" ] && [ -z "${ARBACE_CODE_STAMP:-}" ]; then
+    . "$root/bin/lib/code-stamp.bash"
+    local ARBACE_CODE_STAMP; ARBACE_CODE_STAMP=$(arbace_code_stamp "$path" "$root/test/core") || return 1
+    export ARBACE_CODE_STAMP
+  fi
+  ARBACE_PATH=$path "$exe" "${init[@]}" "$@"
 }
 
 # tree_digest DIR: the sha256 of the sorted list of the sha256 and path of every file under DIR

@@ -1390,7 +1390,11 @@ nineteen programs run, and queue 885's beside them; `c.judge-test/link-884-run`)
   Its family 7 (decision 86, gcc's and clang's answer data/885z x3: `double d = __builtin_nan ("1");`'s low byte 1; 884-run's
   row): a double's payload is kept, real_nan's number in the significand's low bits under the quiet bit (`nan-payload`:
   0x7ff8000000000001); a tag with a sign or a number from 2^51 up, and `__builtin_nanf`'s and `__builtin_nanl`'s payloads,
-  keep the base's payload 0 (no answer: the VM's probes 885z f7e to f7g and f7j). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
+  keep the base's payload 0 (no answer: the VM's probes 885z f7e to f7g and f7j). The checker's value is that double; the builder builds every NaN builtin's call,
+  and a negation, unary plus or cast of one (`nan-builtin-tree?`, the 12-22 sweep's row 14), from its own node with the
+  payload of every format (`nan-node`), never from the checker's constant, so `static long double s = -__builtin_nanl ("0x123")`
+  keeps 0x123 and `(double)__builtin_nanl ("0x12345678")` its top bits, 0x7ff800000002468a, as real.cc folds them (control:
+  test/c/run/nanl-payload.c). Built on the rule and not yet answered (885z): `__builtin_constant_p (__builtin_nan ("1"))` is 1 (f5a; 2
   before), `" -017"` (f5b) and `__builtin_nanf ("7") != __builtin_nanf ("7")` (f5d) fold, `"08"` (f5c) does not. The comparison is a constant
   (`:v`) only when every part of both operands is a constant. Its family 7 (decision 86, gcc 15.2's answer data/885z f1d,
   `double d = 1.0; ... if (d + 1.0i == 2.0i)`, 5; clang keeps `nowhere`; 884-run's row): where a part is none (a part
@@ -2385,10 +2389,13 @@ judge test of `bin/ci judge-test`, test/c/judge/):
   evaluated, `G * setg (z)` with G's old value, with one exception, gcc's own (fold-const.cc's tree_swap_operands_p, a variable
   last): a left operand that names a variable of the operation's own type is read AFTER the right one in `+`, `*`, `==` and `!=` of two
   complex operands and in a floating variable + a complex; `-`, `/`, a member, an element or a converted variable are read first.
+  The left operand's type alone is asked, so `z + gf ()` with z a double complex and gf a float complex reads z after the call,
+  gcc's 44 9 (review-c2r-481-1222's finding 6; c-order-1222).
   That is gcc's -O0 order for these forms, not for all: a unary operator before the variable (`-G + setg (5)`, `+G + setg (5)`,
   `-(-G) + setg (5)`, which gcc folds to an operation of G itself) and a local a nested function changes (`l - set (5)`, `l / set (5)`)
   gcc reads last, ours first; and `setg (5) / -G` has an imaginary part of +0 in gcc (its sign likely moved to the dividend: not
-  established), of -0 here. (gcc does so with scalars too, `G + f ()`: ci reads those left to right, not changed here.) A compound assignment's right
+  established), of -0 here. Scalars take the same rule since c-order-1222 (the user's ruling of
+  2026-12-22: C's plain scalar operands follow gcc's order): `g + f ()` reads g after the call, gcc's 103 (`swap-late?`, §13.3). A compound assignment's right
   operand is evaluated, and its value kept, before the left one is read: a complex and a wide one as the others.
 - **An integer beside `_Complex _Float16`** is converted to float, in which the operation is computed (complex-mixed-run: `h + 2049` is
   2050 as gcc's, not 2048).
@@ -2419,6 +2426,114 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   storage** holds what the stack's memory held (zero on a fresh stack): an uninitialized automatic
   object's value is that memory's (§13.2). **Allocated storage** is musl's `malloc` (16-byte aligned,
   musl's mallocng over `mmap`/`brk` natives), so reuse after `free` is musl's.
+- **Adjacent mappings** are one range of memory to every access: a load, a store (16-byte and `long double` ones too), an
+  aggregate's assignment or zeroing, `memcpy` or `memset` across the end of one mapping and the start of the next (`MAP_FIXED`
+  at its end) reads and writes both, as the machine does page by page, and so does a system call's buffer or path (the 12-22
+  sweep's row 21, mmap-straddle-run; the c-left-rows review's row 21, mmap-adjacent-run and struct-across-run: crt's memory
+  faulted at the access's first byte, a store through `W` wanting one slab). crt writes guest memory through one
+  pieces-aware way, `Mem.Put`; `W1` gives the bytes of one slab to write through, for a range proved one mapping (a static,
+  the TLS block, a mapping just made), and `W` is its old name, kept for the callers outside crt and ci.
+- **A fault**: a byte of the access no mapping holds, or a read-only one for a store, is a synchronous SIGSEGV with
+  `si_addr` that byte, the first one (not the access's start: mmap-adjacent-run). When the handler returns the access is
+  made again, as Linux reruns the instruction, each time it returns and as often (segv-rerun-run: a cure on the handler's
+  second call holds, "2 calls"; a handler that never cures runs until it leaves by `siglongjmp`), and each fault reaches the
+  handler once (one route, `Mem.segv`). A fault where the signal is blocked (inside its own handler: segv-in-handler-run), its
+  action `SIG_DFL` (after `SA_RESETHAND`'s one run: segv-resethand-run) or `SIG_IGN` ends the run with status 139. A store
+  across two pages writes nothing before its fault.
+- **A system call's buffer** that runs into an unmapped byte is no SIGSEGV (syscall-efault-run): a call that moved a part first
+  answers the short count (`read`, `readv` and `pread` fill the writable prefix and answer its length, `write` and `pwrite` send
+  the readable prefix), and one that moved nothing answers `-EFAULT`, as does a call with a fixed output (`uname`, `stat`,
+  `getcwd`, ...). "In a system call" is each thread's own: one thread waiting in `read(2)` leaves another's fault its SIGSEGV
+  (syscall-fault-thread-run). A `readv` whose later iovec is not mapped answers the earlier ones' bytes (`/dev/zero`'s, and a
+  pipe's whose chunks the earlier iovecs hold whole); of a descriptor whose read may block it is one read into all its iovecs,
+  answering what the descriptor holds as Linux's pipe_read does, never a second read that would wait (readv-pipe-once-run). A
+  read fills the program's own bytes when one mapping holds the buffer, or takes at most 64 KiB from the host at once (with
+  several threads, and across adjacent mappings), so its memory does not grow with the count asked (read-big-count-run, its peak
+  bounded by `getrusage`'s `ru_maxrss`: crt's `getrusage` reports the host process's usage, its own for `RUSAGE_SELF` and
+  `RUSAGE_THREAD`, its children's for `RUSAGE_CHILDREN`); across adjacent mappings it reads through a buffer of at most 64 KiB a
+  turn, turn after turn while the descriptor's read cannot block (read-across-turns-run). With several threads a read that may
+  block waits first and looks at its buffer after, as Linux's pipe_read copies at the copy: a buffer another thread unmapped
+  meanwhile is EFAULT, a page mapped afresh there gets the bytes (read-wait-unmap-run, read-wait-remap-run); its memory bounded
+  too (read-big-count-thread-run). The limits: Linux's pipe moves all of a chunk or none (a small write joins the last chunk:
+  two writes of 4 are one of 8), its partial chunk `EFAULT` (one chunk across two iovecs, the second not mapped, too: `-1`,
+  `EFAULT` on Linux), where crt answers the short count; and a read from a descriptor whose read may block (a pipe, a terminal,
+  a socket, a device) across adjacent mappings, with several threads, or by `readv` answers at most 64 KiB, crt's turn, where
+  Linux may give more: a device, a socket, and a pipe past its default 64 KiB (`F_SETPIPE_SZ` raises it to 1 MiB). A `write` or
+  `writev` whose host write may block (a pipe) and whose buffer runs into an unmapped byte sends the whole pages before it, none
+  `-1` `EFAULT`, the iovecs one stream, as Linux's pipe_write copies a page whole or counts it not (10 bytes before the fault:
+  `EFAULT`; 5000: 4096; pipe-write-fault-run); a `writev` gathers at most `MAX_RW_COUNT` (0x7ffff000) bytes, Linux's cap of a
+  write's total (no row: two GiB). The limit: when the pipe holds bytes, Linux's pipe_write first merges the write's
+  `total_len & 4095` bytes into its last page (when they fit), which moves the page edges: 10 bytes held and 4500 readable
+  before the fault, a write of 5000 answers 904 where crt answers 4096 (pipe-write-merge-run, a known difference, the class
+  `pipe-fault`).
+- **A read at end of file and O_NONBLOCK**: a read at end of file answers 0 before it looks at its buffer, one with no writable
+  byte too (a pipe with no writer, `/dev/null`; read-eof-no-room-run); with no writable byte and bytes to give, a pipe's read
+  answers `EFAULT` and leaves them to the description's next read, a `dup`'s too (`poll` readable), as Linux's pipe_read leaves
+  a chunk it cannot copy; a file's position is given back, a standard input redirected from a file's too (stdin-no-room-run, its
+  input `stdin-no-room.stdin`: bin/ci check runs a ci-run row with `test/c/run/NAME.stdin` when there, else an empty file).
+  `O_NONBLOCK` (by `open`, `pipe2`, `fcntl`'s `F_SETFL`, `ioctl`'s `FIONBIO`) is kept by `read`, `readv`, `write` and `writev`
+  of a description whose host I/O may block (a pipe, a terminal, a socket): `-1` `EAGAIN` where they would wait, a full pipe's
+  write after the bytes that fit (nonblock-pipe-run), through one host call that never waits on the host file's own descriptor;
+  `writev` of such a description is one write of its iovecs gathered, so that their sum decides `PIPE_BUF`'s all or nothing and
+  the count (writev-nonblock-run). The flag is the host description's too, as Linux keeps one flag on the description a child
+  process shares (the review of b0cac56b92, F4): crt sets it when the program's changes (`F_SETFL`, `FIONBIO`) and when a child
+  starts, and takes a host descriptor's number through Go's RawConn, never Go's `Fd`, which made the description blocking for
+  good (a child's start, `flock`, `fcntl`'s locks, `mmap`: the read then waited); a child sees the parent's flag and the parent
+  a child's pipe EAGAIN at once (nonblock-child-run), and Rust's `Command::output()` waits in `poll` (read2-spawn-run). The
+  flag is set and cleared on any host file crt holds, a standard stream's too, through RawConn (Go's `Fd` changes nothing on a
+  file Go never made non-blocking: the review of b291726ef9, F6, a standard input left non-blocking; stdin-flag-run). The
+  limits: rv64i's and a64i's children start by Go's `os.StartProcess`, which makes their descriptions blocking (crt sets the
+  flag again at its next read that keeps it), and that belt races a child that clears the flag on the shared description
+  itself (bash's sh_unset_nodelay_mode on its standard input): crt's flag still on, its next read that keeps it sets the
+  host's again behind the child, whose reads then answer EAGAIN, where Linux's parent would find the flag off (crt reads the
+  host's `F_GETFL` only to set it again: the review of b291726ef9); bytes left by an `EFAULT` are crt's own, which a child
+  process sharing the pipe does not see; a standard stream crt holds as a reader or a writer (not a host file) still waits;
+  and where TamaGo has no raw descriptor the flag is not kept.
+- **poll, ppoll, select and pselect** (poll-pipe-run) ask the host of each descriptor whose host I/O may block (its host file's
+  own descriptor, a poll that does not wait): `POLLIN`, `POLLOUT`, `POLLHUP` when the writer is gone, `POLLERR` on a write end
+  with no reader; a read's pending bytes (kept by an `EFAULT`, or a thread's read that has ended) are readable at once, a read
+  still under way owns the host's next bytes; any other descriptor (a file, `/dev/null`, a standard stream crt holds, where
+  TamaGo has no raw descriptor) is ready to read and to write, and an unknown one `POLLNVAL`. Nothing ready, they wait up to the
+  timeout (`poll`'s milliseconds, below 0 none; `ppoll`'s timespec, NULL none, a `tv_nsec` past 999999999 `EINVAL`; select's
+  timeval written back as what remains of it), looking again between the other threads' turns and real waits of 0.2 to 5 ms;
+  with nothing that may become ready the wait is `nanosleep`'s (`poll(NULL, 0, ms)` sleeps). `ppoll`'s and `pselect6`'s mask is
+  the thread's for the wait, a pending signal it unblocks delivered (its handler run, `-1` `EINTR`), the mask given back after.
+  A signal during the wait answers `EINTR`, never restarted. The limits: a ci program's signal sent to another thread runs its
+  handler on the sender's (crt's `tkill`), so no ci row interrupts a wait from another thread (rv64i's and a64i's `Interrupt`
+  does); `ppoll`'s timespec is not written back, as musl's and glibc's copy it. An `O_PATH` descriptor is `POLLNVAL` to `poll`
+  and ready in each of select's three sets it is in (3 for one in all three; gcc 15.2 on Linux 7.3.9). A write end with no
+  reader is writable, not exceptional; its write raises SIGPIPE before `-1` `EPIPE` (`write`, `writev`), its default action the
+  end of the run, status 141, as Linux's pipe_write sends it (pipe-epipe-run).
+- **A signal mask is each thread's** (the review of b0cac56b92, F5; crt held one for the program): the running thread's is
+  `Sys.mask`, the others' kept in their tasks, swapped where the scheduler passes the baton (`pass`); `pthread_create`'s thread
+  starts with its creator's, `sigprocmask` and `pthread_sigmask` change the caller's alone, `execve` and `posix_spawn` hand the
+  caller's to the child, and `ppoll`'s and `pselect6`'s mask is the polling thread's alone (thread-mask-ppoll-run). A signal
+  sent to a thread (`tkill`, `tgkill`, `pthread_kill`) that blocks it stays pending in that thread (`rt_sigpending`: the
+  process's and the thread's own), delivered when the thread unblocks it; a signal of the process (`kill`) the running thread
+  blocks goes to a thread that does not block it, the main thread first (Linux's complete_signal), delivered at that thread's
+  next turn; one every thread blocks stays pending in the process, delivered to the first thread that unblocks it
+  (thread-sigmask-run). The limits (the reviews of 52a10acebd): a signal to another thread that does not block it still runs
+  its handler on the sender's thread, and so does a `kill` of the process by a thread that does not block it, where Linux's
+  complete_signal gives it to the main thread whenever the main thread does not block it (its wait then interrupted); a signal
+  routed to another thread does not interrupt its wait (it runs at the thread's next turn, which a futex wait with no timeout
+  may never reach), and no ci thread's `nanosleep` or timed wait answers `EINTR` for a signal another thread sends (a program
+  that waits for that `EINTR` runs on to its timeout); a new thread's mask taken from its creator at `clone` is seen by no
+  program through musl, whose `pthread_create` blocks the application's signals around `clone` and whose new thread sets its
+  creator's mask itself before any signal can reach it (thread-create-pending-run passes with the task's mask left empty:
+  f5b); `sigsuspend`, `sigwait` and `sigtimedwait` are not crt's (ENOSYS: a `sigsuspend` loop spins to its timeout), nor is
+  `pause` (system call 34); ci's handler builds its siginfo below the main thread's stack pointer whichever thread runs it,
+  and `SA_NODEFER`'s rule is not modelled (both older than F5); rv64i's and a64i's threads keep their own mask in their CPU
+  (`SigMask`), per thread already. `rt_sigpending` answers the pending signals the caller blocks, as Linux's do_sigpending (no
+  row tells: crt delivers an unblocked pending signal before the call).
+- **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
+  (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
+  mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
+- **Page protections are not kept**: crt keeps no page protections; `mprotect` answers 0 and does nothing; `mmap`'s `prot`
+  is not read; so a store into a `PROT_READ` page and any access to a `PROT_NONE` page succeed where Linux raises SIGSEGV
+  (the c-left-rows review's medium, leftovers row 53). Only the static read-only storage above (`.rodata`, sealed) traps
+  on a store. So a program whose handler cures a protection fault by `mprotect` (the 12-22 sweep's run/a13.c) never
+  reaches its handler, and is no evidence for or against the rerun above: row 23's "ci itself is right (a13.c)" names
+  none; its evidence is the unmapped page's (w/sig.c; segv-cure-run, segv-rerun-run).
 - **The stack**: each thread's stack is 8 MiB (the reference's default limit); a call beyond it traps as
   `SIGSEGV`. Frames are allocated downward; comparing addresses of different objects is undefined (§13).
 - **Object representations** are bytes (6.2.6): a `char *` walk over any object, `memcpy` of structs
@@ -2623,10 +2738,25 @@ truncated value modulo 2^64, a NaN or an infinity 0), where float and double wer
 gcc's run recorded). The oracle tier's C records (test/c/ref-gcc15.edn: gcc's runs, their status, output digest and
 first line) hold no run of a program made to show a long double's conversion out of range, so the long double column is
 read from gcc's source, not its output; its run is owed to the oracle tier (test/c/run/ftoi-x86.c under gcc 15.2 -O0).
-`_Float128` and the decimal types keep crt's `Uint64` (gcc calls libgcc's `__fixtf*` and `__bid_fix*` for them, not
-modelled), and a narrow `_BitInt` (outside gcc's table) converts as `int` does. The native pilot (doc/core/BACKEND-PILOT.md)
+A `_Float128` converts as gcc calls libgcc for it (the 12-22 sweep's row 4; before, crt's `Uint64`, the truncation's low
+bits: `(int)(1e10F128 * one)` was 1410065408): `expand_fix` has no TFmode instruction, so a target of 32 bits or fewer takes
+`__fixtfsi` or `__fixunstfsi` (a narrower one converted to SImode first, its signedness kept, then its low bits) and a 64-bit
+one `__fixtfdi` or `__fixunstfdi`. Those are soft-fp's `_FP_TO_INT`: truncation; out of range, an infinity or a NaN the end
+of the range on the operand's sign (an unsigned conversion's 0 for a negative operand) with FE_INVALID; else FE_INEXACT for
+a fraction dropped. Its place is ci's `WFix` over crt's `QFix`, which W2I, cf2g's programs, the flat table's `w2i` and cgo's
+Go call (the native pilot refuses the conversion, as before; c2r's own translation is its slice's). Control:
+test/c/run/q128-to-int.c (its own verdict, which gcc 15.2's run gives too). The decimal types keep crt's `Uint64` (gcc
+calls `__bid_fix*`, not modelled), and a narrow `_BitInt` (outside gcc's table) converts as `int` does. The native pilot (doc/core/BACKEND-PILOT.md)
 emits the same table: arm64's `gen-f2i` (CR12-P35) and `gen-x87-fix` (the x87 column, from the value's exponent and
-significand), amd64's wide class its step (CR12-A13). This is x86-64's rule on every host; an arm64 C target would need its
+significand), amd64's wide class its step (CR12-A13). Each conversion that gives its integer
+indefinite value (or the unsigned 64-bit sequence's 0 past 2^64) raises FE_INVALID, as `cvttsd2si` and `fistp` do: crt's
+FFlags, set by ci's `cvtt64` and `cvtt32` and crt's `Fist` and `FistU64` (the 12-22 sweep's row 5; before, no flag:
+`(int)1e30` with `fetestexcept(FE_INVALID)` 0, gcc's 1); a value truncated into range raises none, and FE_INEXACT is not
+raised by these conversions (nor by ci's double arithmetic). The native pilot follows: arm64's `gen-f2i` and `gen-x87-fix`
+raise it on their indefinite paths (fcvtzs never runs there); amd64's `gen-f2i` when cvttsd2si's result is the indefinite
+value and the operand is a NaN, below the range, or past its upper end, and its `x87-to-int!` from the x87's own IE
+(cleared on the u64 path of 2^63 to 2^64); the control `--f2i-no-invalid` drops it. Control: test/c/run/ftoi-invalid.c
+(its own verdict, which gcc 15.2's run gives too). This is x86-64's rule on every host; an arm64 C target would need its
 own column (A64's `fcvtzs`/`fcvtzu` saturate, a NaN 0; long double there is binary128, libgcc's `__fixtfdi`); none is made.
 
 **A constant's conversion** (decided, queue 814, review 814's H1; carried as recommended, a non-author's review to follow)
@@ -2687,10 +2817,65 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
 
 ### 13.3 Unspecified behaviour
 
-- **The order of evaluation** of operands and arguments (6.5.1). ci takes the order gcc 15.2's `-O0`
-  code takes on x86-64 where the corpora show it: **a call's arguments right to left**, the operands of
-  an operator left to right (measured: `g(f(1), f(2), f(3))` calls `f(3)`, `f(2)`, `f(1)` under gcc at
-  `-O0` and `-O2`, `f(1)` first under clang 23). The alternative is CS31's.
+- **The order of evaluation** of operands and arguments (6.5.1). **A call's arguments right to left**, the order gcc 15.2's
+  `-O0` code takes on x86-64 (measured: `g(f(1), f(2), f(3))` calls `f(3)`, `f(2)`, `f(1)` under gcc at `-O0` and `-O2`, `f(1)` first
+  under clang 23). **The operands of an operator in gcc's order**, which is left to right but for one case: gcc's `-O0` reads a
+  variable operand after the other one where fold-const.cc's tree_swap_operands_p puts the variable last (`G + f ()` reads G after
+  f's call). ci follows gcc there, for complex operands and for plain scalars (§11.2, "The operands' order"; arbace/c/build.ae's
+  `reads-late?` and `swap-late?`): the user's ruling of 2026-12-22 21:28 UTC, built by c-order-1222.
+  The alternative is CS31's. c-order-core-1222 states the rule once (build.ae's `reads-after?` and `reads-before?`), which the
+  core's raising asks too, so that cgo and c2r follow it (doc/core/SPEC.md, "Operand order (`:c.late`)"), and its review added
+  gcc 15.2's answers to its probes (-O0 and -O2 alike; the review's data/rv-c-order-core/ and the cure round's
+  data/c-order-core-cure/): a right operand that begins with an evaluation of its own, a comma expression's left part or a
+  variably modified type's size (a COMPOUND_EXPR: fold-const.cc's fold_binary_loc hoists its first part before the operation
+  for every binary operator, after STRIP_NOPS, and fold_unary through a conversion), is evaluated before a variable on the
+  left whatever the operator and the mode (`g + sizeof (int[f ()])`, g an int: 112, `g - sizeof (int[f ()])` 88, `g - (f (),
+  0)` 100, `g / (f (), 1)` 100; build.ae's `hoisted-form?`; size-order.c, operand-order.c); a real operand added to or
+  subtracted from a complex variable is evaluated last (`gd () + z` reads z first: 4, `gd () - z` 2; `gd () * z` and `gd () ==
+  z` keep the source's order; operand-order.c); an assignment takes
+  its place before the call on its right (`arr[ix] = fi ()` stores to arr[0]), a compound one after it (`arr[ix] += fi ()`
+  updates arr[2]; place-order.c).
+- **A named limit: gcc regroups first.** Where an operand is itself an operation, gcc's fold may regroup or rewrite the
+  expression before it orders the operands (fold-const.cc's associate and negate folds), and then a variable inside the
+  operand is read after the call. ci orders the operation as written (its left operand, the inner operation, before the
+  call), and so do cgo and c2r. C leaves the order open and the user's ruling speaks of plain operands: not built. gcc 15.2's
+  answers against ci's (g, gu, gl set to 1 and the call setting them to 100 and returning 3; z to 1, g1 returning 3):
+
+  | expression | gcc 15.2 | ci |
+  |---|---|---|
+  | `g * 2 * f ()` | 600 | 6 |
+  | `2 * g * f ()` | 600 | 6 |
+  | `gu + 1u + fu ()` | 104 | 5 |
+  | `1u + gu + fu ()` | 104 | 5 |
+  | `gu * 2u * fu ()` | 600 | 6 |
+  | `gu - 1u + fu ()` | 102 | 3 |
+  | `(gu ^ 1u) ^ fu ()` | 102 | 3 |
+  | `(gu \| 4u) \| fu ()` | 103 | 7 |
+  | `gl * 2 * fl ()` | 600 | 6 |
+  | `-g + f ()` | -97 | 2 |
+  | `creal (z + g1 ())` | 4 | 103 (`__real__ (z + gz ())` is 103 in both) |
+
+  The hoisting is built where the left operand is a variable, the operands are scalars, and the comma's value has no effect;
+  pointers compared are read after it by the swap's rule (`p == (f (), q)`, gcc's 1). gcc's own rule has neither restriction:
+  `a OP (x, y)` is `x, a OP y` for every binary operator, whatever a is (a call, an operation, a pointer, a complex value) and
+  whatever y, applied from the inside out. Not built, a named limit: it needs the comma's left part between the right operand
+  and the left one, which the core's unit cannot order (an `scf.comma` is one operation: a mark of its own and a split in
+  cgo's and c2r's printers, c2r's comma being one Rust block, and in ci's builder). gcc 15.2's answers (the cure round's
+  order-ask2.gcc152.txt; f sets g to 100, p to a + 2 and z to 100 and returns 3, h sets g to 7 and returns 5):
+
+  | expression | gcc 15.2 | ci |
+  |---|---|---|
+  | `p + (f (), 1) - a` (p was a) | 3 | 1 |
+  | `h () + (f (), g)` | 12 | 105 |
+  | `g - (h (), f ())` | 4 | -2 |
+  | `g + 1 - (f (), 0)` | 101 | 2 |
+  | `g * 2 - (f (), 0)` | 200 | 2 |
+  | `__real__ (z - (f (), 1.0))` | 99 | 0 |
+
+  Its agreeing lines are operand-order.c's rows (`g << (f (), 1)` 200, `g < (f (), 50)` 0, `g == (f (), 100)` 1,
+  `g + -(f (), 1)` 99, `g - ({ f (); 0; })` 1; `p == (f (), a + 2)` 1 since the pointer cure, its rows pp == (fpp (), pq) and
+  the like). Where gcc does not regroup, both agree, and operand-order.c holds those lines (`g + 2 + f ()` 6, `(g + 1) * f ()` 6,
+  `(g << 1) + f ()` 5, `g * 2 + f ()` 5, `(gu ^ 1u) + fu ()` 3, `(gu & 6u) & fu ()` 0).
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
 - **Whether two string literals with the same content share storage**: they do within a unit when their

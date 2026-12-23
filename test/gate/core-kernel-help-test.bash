@@ -5,7 +5,9 @@
 # every verb the help leads a usage line with has a case, and the no-verb message lists the case's verbs. Then the
 # controls, each a changed copy in a scratch tree that must fail: a verb's usage line dropped from the header, a case the
 # header does not name, a header verb without a case, and the help printed by a fixed line range short of the header (the
-# fragility this replaced: every merge of 2026-12-17's night fixed `sed -n '2,NNNp'` by hand). Seconds, no executable.
+# fragility this replaced: every merge of 2026-12-17's night fixed `sed -n '2,NNNp'` by hand). And no verb, an empty one or an
+# unknown one names the verbs with status 2 and starts no tool (leftovers-1222 row 52: no verb ran the whole check, `all` now):
+# the tools' host is a stub that says it ran. Seconds, no executable.
 # Usage: test/gate/core-kernel-help-test.bash [SCRIPT]   (default the checkout's bin/core-kernel)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -60,6 +62,29 @@ control header-verb-dropped -e '/^# *bin\/core-kernel cgo-controls /d'
 control case-not-in-header -e 's/^  -h|--help)/  zz-new) exit 0 ;;\n&/'
 control header-verb-no-case -e '0,/^# *bin\/core-kernel check /s//#        bin\/core-kernel zz-gone          a verb of no case\n&/'
 control fixed-range -e "s/^  -h|--help) sed -n '[^']*' \"\$0\" | sed '[^']*'/  -h|--help) sed -n '2,200p' \"\$0\" | sed 's\/^# \\\\{0,1\\\\}\/\/'/"
+
+cp "$real" "$F/bin/core-kernel"
+printf '#!/bin/bash\necho ran >> "%s"\n' "$T/ran" > "$T/host"; chmod +x "$T/host"
+noverb() { # WHAT ARG...
+  local what=$1 st; shift; rm -f "$T/ran"
+  ARBACE_HOST_EXE=$T/host REPR_MLIR_SRC=$T/none bash "$F/bin/core-kernel" "$@" > "$T/out" 2>&1
+  st=$?
+  if [ $st = 2 ] && [ ! -e "$T/ran" ] && grep -q '^core-kernel: no verb .*(all, check, ' "$T/out"; then ok "$what: the verbs, status 2, no tool run"
+  else bad "$what: status $st, $([ -e "$T/ran" ] && echo "$(wc -l < "$T/ran") tools run" || echo "no tool run"): $(head -c 200 "$T/out")"; fi
+}
+noverb "no verb"; noverb "an empty verb" ""; noverb "an unknown verb" zz-none
+# c2r-idiom's options without their value (rv-k2-idiom-2's L2): its usage line, status 2, no tool run (not `$2: unbound`)
+usage() { # ARG...
+  local st; rm -f "$T/ran"
+  ARBACE_HOST_EXE=$T/host REPR_MLIR_SRC=$T/none bash "$F/bin/core-kernel" c2r-idiom "$@" > "$T/out" 2>&1
+  st=$?
+  if [ $st = 2 ] && [ ! -e "$T/ran" ] && grep -q '^core-kernel c2r-idiom: \[--record' "$T/out"; then ok "c2r-idiom $*: the usage line, status 2"
+  else bad "c2r-idiom $*: status $st: $(head -c 200 "$T/out")"; fi
+}
+usage --jobs; usage --only; usage --accept; usage --record --accept; usage --jobs 2 --only
+usage --jobs --record; usage --jobs 0; usage --jobs x2
+rm -f "$T/ran"; ARBACE_HOST_EXE=$T/host REPR_MLIR_SRC=$T/none bash "$F/bin/core-kernel" all > "$T/out" 2>&1
+[ "$(wc -l 2>&1 < "$T/ran")" = 4 ] && ok "all runs the whole check's tools (4 on the stub, MLIR's sources absent)" || bad "all: $(cat "$T/ran" "$T/out" 2>&1 | head -5)"
 
 rm -rf "$T"
 [ $fail = 0 ] && echo "core-kernel-help-test: ok" || echo "core-kernel-help-test: FAIL"
