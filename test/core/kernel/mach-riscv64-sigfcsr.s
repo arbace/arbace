@@ -1,6 +1,5 @@
 # crs23-signals-1223 (doc/core/SPEC.md §44.10): riscv64's twin of arm64's sigfpcr: a handler (SA_SIGINFO) that sets fcsr's frm to toward zero
-# (1, bits 5-7) in its ucontext (fcsr at 688): Linux gives the program that mode after rt_sigreturn. No cell holds fcsr, so the flat run traps
-# by its name (mach$deliver). On Linux: exit 0, or the step
+# (1, bits 5-7) in its ucontext (fcsr at 688): Linux gives the program that mode after rt_sigreturn (doc/core/SPEC.md §46.9). Exit 0, or the step
 # exit: 0
 	.text
 	.globl	_start
