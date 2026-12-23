@@ -2053,3 +2053,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **asm-sample:** a3116e1bd1's rows for arm64's `INSvi*lane` are right; the table's own probe never tried numbers in the middle of the operands. 252 of 252.
 - **fail-open-inject-test:** it still looked for the control loop as it stood before f94e1f2a1c.
 - **Why they stood red for hours:** no landing ran them. From now on each landing that touches the core runs `core-kernel check`, control, scheme-sample, wasm-sample and ocaml-sample (35 s together), and python-sample when Python's front end changed.
+
+## 2026-12-23 13:43 UTC: Lowered machine code: threads (crs23-clone-1223)
+
+- **What it does:** a program of machine code that calls clone for a thread runs on the core's evaluator: each thread has its cells, the memory is one, and a thread gives way at system calls and at backward branches; crt's scheduler runs them. The thread's pointer, its exit and the futex it wakes, tkill, tgkill and rt_tgsigqueueinfo (Linux's order of the checks: EINVAL, EPERM, ESRCH), a signal's mask set around the call, and a deadlock of all threads named.
+- **Named limits (SPEC §44.11):** fork, vfork and a clone that makes no thread trap as such; a clone whose number was not known where it was lowered traps by name, as a signal's setter does; setitimer, alarm, timer_create and wait4 are passed on by no table.
+- **Judged:** the thread and signal rows of amd64 on this processor at the merge (15, and 17 of the tip before, 0 failed); arm64's on the Mac's processor and riscv64's on the emulator (the scoped rows, 0 failed). Texts without threads or signals are main's byte for byte. Read by a non-author with probes of its own.
+- **Next, not in this branch:** Linux's auxiliary vector (mach-auxv-1223: musl's pthread_create on arm64 takes the page size from it); a call through a register refused for its target alone, not for all candidates together (undef-any-1223); a spin's budget (atomic-spin-1223).
+- **Owed:** the three flat steps whole, once, when the series is in.

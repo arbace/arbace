@@ -1,4 +1,4 @@
-# mach-real-riscv64 (doc/core/SPEC.md §44.11): mremap of the page that holds the text, which moves it away: by Linux's rule the program ends with 139 at its
+# mach-real-riscv64 (doc/core/SPEC.md §44.12): mremap of the page that holds the text, which moves it away: by Linux's rule the program ends with 139 at its
 # next instruction (not run: rv64i answers every mremap ENOMEM and ends with 3); the core traps by name before it asks.
 # exit: 139
 	.text

@@ -1,4 +1,4 @@
-# mach-real-riscv64 (doc/core/SPEC.md §44.11): the calls of musl's realloc of a large block, fdopen and time: mremap from one page to forty, its word
+# mach-real-riscv64 (doc/core/SPEC.md §44.12): the calls of musl's realloc of a large block, fdopen and time: mremap from one page to forty, its word
 # moved with it and its end written; fcntl's F_SETFD and F_GETFD; clock_gettime. The exit's status is the first that is wrong. The status is
 # Linux's rule, not a run's: rv64i answers every mremap ENOMEM (go/arbace/emu/kernel.ae) and ends with 2, and no riscv64 processor is here.
 # exit: 0

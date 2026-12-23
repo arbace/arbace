@@ -1,4 +1,4 @@
-# mach-real-riscv64 (doc/core/SPEC.md §44.11): the auxiliary vector as a C library's start walks to it, past argv's end and the environment's:
+# mach-real-riscv64 (doc/core/SPEC.md §44.12): the auxiliary vector as a C library's start walks to it, past argv's end and the environment's:
 # AT_PAGESZ (musl's malloc asks brk and mmap by it), AT_PHENT, AT_PHNUM and AT_PHDR, where the first header's virtual address of its own table or a
 # segment is read (musl's thread-local storage), and AT_ENTRY. The exit's status is the first that is wrong.
 # exit: 0

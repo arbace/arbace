@@ -1,4 +1,4 @@
-// A C program of floats and what a C library adds to them, for bin/lib/core/mach-real-riscv64 (doc/core/SPEC.md §44.11): printf, strtod, libm, qsort,
+// A C program of floats and what a C library adds to them, for bin/lib/core/mach-real-riscv64 (doc/core/SPEC.md §44.12): printf, strtod, libm, qsort,
 // variable arguments, thread-local storage, the rounding modes, conversions out of range, 128-bit products, realloc. It ends with 7.
 #include <stdio.h>
 #include <stdlib.h>
