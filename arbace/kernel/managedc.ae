@@ -456,11 +456,22 @@
         [(conj ss (if cell (list 'set! c f) [:bind c f])) {:e (kept ((:go-box *t*) n c)) :cls :alloc :fn {:sym c :n n}} env])
       [ss {:e (kept ((:go-closure *t*) n body)) :cls :alloc} env])))
 
+(defn value-order
+  "Value V's place in the order of a closure's free values: %N (with what follows its digits) by N as a number, then by what follows; a
+  value named otherwise (%a) after every numbered one, by its text; the whole text last (%07 and %7). The order of two values never moves with how many digits a number has
+  (by text %10 came before %9): a unit renumbered with as many digits each (the units' store's own numbers, §39.12.3) orders as it stands."
+  [v]
+  (let [s (str v)]
+    (if-let [[_ n r] (re-matches #"%0*(\d+)(.*)" s)] [0 (count n) n r s] [1 0 s "" s])))
+
+(defn- free-order "value-order, or under the mutant free-by-text the values' text (the order before managed-units' cure)." [v]
+  (if (mutant? "free-by-text") (str v) (value-order v)))
+
 (defn- frame-closure
   "Regions RS (a closure's clauses CS, or the regions a wind or a thunk runs later) closed over the values they use from outside:
   [STATEMENTS V ENV]."
   [env o rs cs]
-  (let [free (sort-by str (reduce into #{} (map (fn [r] (reduce disj (:free r) (:params r))) rs)))
+  (let [free (sort-by free-order (reduce into #{} (map (fn [r] (reduce disj (:free r) (:params r))) rs)))
         [ss env] (if (some (set free) (:pend env))
                    (let [lst (last (keep-indexed (fn [i v] (when (some #{v} free) i)) (:pend env)))
                          upto (set (take (inc (long lst)) (:pend env)))]
@@ -514,7 +525,7 @@
   (let [d (def-of v)] (boolean (and (not (:param d)) ((:constant? *t*) d)))))
 
 (defn captured "The values region operations RS use from outside that a function of them is given." [rs]
-  (vec (sort-by str (remove constant? (reduce into #{} (map (fn [r] (reduce disj (:free r) (:params r))) rs))))))
+  (vec (sort-by free-order (remove constant? (reduce into #{} (map (fn [r] (reduce disj (:free r) (:params r))) rs))))))
 
 (defn function-of "Closure or thunk V: {:name :free [VALUE ...] :params [VALUE ...] :n}, V's operation its :op." [v]
   (or (.get (hm :ctl) [:function v])
@@ -831,7 +842,10 @@
            (:set r) {:e (tb/fill f (:body r)) :cls :pure :const true}
            :else {:e (tb/fill f (:body r)) :raw (:raw o) :type (when (= 'cell (:type r)) :cell)
                   :const (symbol? (tb/fill f (:body r)))
-                  :cls (worst [c (cond d :pure (:go r) (:go r) (:type r) :alloc (= 'lit (first (second (:body r)))) :alloc :else :call)])})
+                  :cls (worst [c (cond d :pure (:go r) (:go r) (:type r) :alloc
+                                       ;; a row whose body is no call (a value, a hole) is the tables' only for a pure operation
+                                       (not (seq? (:body r))) (refuse (:nm o) " is not pure by the core's tables, and its row's body " (pr-str (:body r)) " is no call")
+                                       (let [a (second (:body r))] (and (seq? a) (= 'lit (first a)))) :alloc :else :call)])})
      env]))
 
 (defn- own-op "Operation O by the target's own rule: [STATEMENTS FORM CLASS ENV], or nil." [env o]

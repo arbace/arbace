@@ -7,6 +7,9 @@
   -main emit ROOT SRC LIST     LIST's units (SOURCE TAB GOAL TAB UNIT.core) as packages arbace/jsmc/mKEY under SRC: a line
                                PACKAGE TAB FUNCTIONS each, or refused TAB SOURCE TAB GOAL TAB OPERATION TAB WHY
   -main main SRC LEFT PACKAGE...  the driver that links them, arbace/jsmc/prog; LEFT the refused units (KEY TAB OPERATION TAB SOURCE)
+  -main bound ROOT CORE SRC PATH SOURCE  a boundary program's JavaScript side (doc/core/SPEC.md §36.22): the unit CORE, jsi's of SOURCE, as the
+                               package PATH under SRC, its functions counted (Entered), registered by its Attach; a line `left ...` a
+                               function left to jsi's machine, the last line what it compiled
   -main census ROOT LIST       each unit of LIST: ok, or the reason it is refused
   -main refused ROOT FILE      FILE's units of JavaScript (managed-refused.edn), each refused with its message"
   (:require [arbace.js.dialect :as jd]
@@ -15,6 +18,7 @@
             [arbace.kernel.managedc :as mc]
             [arbace.kernel.managedc.emit :as em :refer [refuse mutant? tagged]]
             [arbace.kernel.managedc.graph :as gr]
+            [arbace.kernel.managedstore :as ms]
             [arbace.kernel.munits :as mu]
             [arbace.string :as str]))
 
@@ -502,14 +506,16 @@
     (when (and waits? (not (:waits? *f*))) (refuse "a wait in a function of kind " (:kind *f*)))
     (when-not (mutant? "lose-local-run") (check-kept nm body))
     (swap! (:state *f*) update :keep max (gr/kept t body))
-    (swap! *p* update :funcs conj (list* 'go/func nm (str nm " is " (:doc *f*) (when (pos? i) ", a region entered later") ".\n") sig :results '[rt/Value rt/Ctl] body))
+    ;; a boundary's side (em/*count*, doc/core/SPEC.md §36.22): the function's first piece marks its entry in the package's Entered
+    (swap! *p* update :funcs conj (list* 'go/func nm (str nm " is " (:doc *f*) (when (pos? i) ", a region entered later") ".\n") sig :results '[rt/Value rt/Ctl]
+                                         (if (and em/*count* (zero? i)) (cons (list 'aset 'Entered (:i *f*) true) body) body)))
     (region-of nm)))
 
 (def ^:private suspending "The kinds of function jsi runs on a coroutine; a module's body may wait too." #{:generator :generator-method :async :async-arrow :async-method :async-generator :async-generator-method :module})
 
 (defn- function! "Js.func F, the package's I-th, compiled: the form of its rt.AOTBody, one without a :Body when it is left to jsi's machine." [i f]
   (let [before @*p* {:keys [kind regs sym] :as a} (:attrs f) r (first (:regions f)) state (atom {:pieces 0 :keep 0}) local (locals r)]
-    (binding [*f* {:nm (str "code" i) :kind kind :waits? (contains? suspending kind) :local local :state state
+    (binding [*f* {:nm (str "code" i) :i i :kind kind :waits? (contains? suspending kind) :local local :state state
                    :doc (str sym (when (seq (:name a)) (str ", " (str/replace (kj/escape-lone (pr-str (:name a))) #"[\n\r]" " "))))}]
       (try
         (check-slots f local)
@@ -625,7 +631,12 @@
          [(list 'go/func 'bodies "bodies makes them for one attaching of the unit.\n" '[^{:tag (slice (* ir/Op))} list] :results '[(slice rt/AOTBody)]
                 (list* 'let '[u (addr (lit unit))]
                        (concat ['(copy (subslice (.-ops u) _) list)] (mapcat #(nth % 2) fields) [(list 'return (list* 'lit '(slice rt/AOTBody) bodies))])))
-          (list 'go/func 'init [] (list 'corejs/Compiled ky nm (str/join "\n" ops) 'bodies))])
+          (if em/*count*
+            ;; a boundary's side: registered when its host attaches it (Attach), so that a run on the evaluator or jsi's machine
+            ;; alone never finds it; its functions' entries counted
+            (list 'go/func 'Attach "Attach registers the unit, its functions compiled, for jsi's next attaching of it.\n" [] (list 'corejs/Compiled ky nm (str/join "\n" ops) 'bodies))
+            (list 'go/func 'init [] (list 'corejs/Compiled ky nm (str/join "\n" ops) 'bodies)))]
+         (when em/*count* [(list 'go/var ['Entered (list 'make '(slice bool) (count fs))])]))
        (- (count fs) (count left)) left])))
 
 (defn- funcs-of "For a refusal's control: U, the forms of a script, compiled." [u]
@@ -640,8 +651,22 @@
 
 (def ^:private files ["arbace/kernel/managedc/graph.ae" "arbace/kernel/managedc/js.ae" "arbace/kernel/js.ae" "test/js/dialect.edn"])
 
-(defn- emit [dig src [source goal core]]
-  (let [out (volatile! nil) u (volatile! nil) w (why (fn [] (vreset! u (unit-of core)) (vreset! out (package-of @u (get-in @u [:header :source :key] "") source))))]
+(defn- dialect-part "The dialect's table (test/js/dialect.edn, *table*'s file) as the part of each file's key." [root]
+  (ms/file-part "dialect" (str root "/test/js/dialect.edn")))
+
+(defn- stored-package
+  "The script or module CORE's package through the units' store (§39.12): the file's bytes, its source's name, the dialect (DIALECT, its
+  part) and the mutant its parts; U given the unit read (the judge's controls run this one)."
+  [dialect source core u]
+  (ms/through ["js" source core] [(ms/file-part "unit" core) ["source" source] dialect (ms/mutant-part)]
+              (fn [] (vreset! u (unit-of core)) (package-of @u (get-in @u [:header :source :key] "") source))))
+
+(defn- emit
+  "The script or module CORE's package written, or its refusal's line. What is made of it through the units' store (§39.12): the file's
+  bytes, its source's name, the dialect (DIALECT, its part) and the mutant its parts."
+  [dig dialect src [source goal core]]
+  (let [out (volatile! nil) u (volatile! nil)
+        w (why (fn [] (vreset! out (stored-package dialect source core u))))]
     (if w
       (println (str "refused\t" source "\t" goal "\t" (or (get-in @u [:header :source :key]) "-") "\t" (or (re-find #"js\.[a-z-]+" w) "-") "\t" (str/replace w #"[\t\n]" " ")))
       (let [[decls n left] @out nm (str "m" (subs (mu/forms-key {:forms [(slurp core) source dig (or em/*mutant* "")]}) 0 16)) path (str "arbace/jsmc/" nm)]
@@ -656,16 +681,32 @@
              (try
                (when-not (or (nil? em/*mutant*) (em/mutants em/*mutant*)) (refuse "no mutant " em/*mutant*))
                (case cmd
-                 "emit" (let [[root src lst] args dig (mc/digest root files)] (binding [*table* (table root)] (doseq [r (lines lst)] (emit dig src r))) 0)
+                 "emit" (ms/with-store "js"
+                          (let [[root src lst] args dig (mc/digest root files) dialect (dialect-part root)]
+                            (binding [*table* (table root)] (doseq [r (lines lst)] (emit dig dialect src r))) 0))
                  "main" (let [[src left & ps] args]
                           (em/write-package! src "arbace/jsmc/prog" "main" (into '[[aotjsi "arbace/aotjsi"] [corejs "arbace/corejs"]] (map (fn [p] ['_ p]) ps))
                                              "generated by arbace.kernel.managedc.js; do not edit"
                                              [(list* 'go/func 'main [] (concat (for [[ky op source] (lines left)] (list 'corejs/Left ky op source)) ['(corejs/Run aotjsi/Main)]))])
                           0)
+                 "bound" (let [[root core src path source] args dig (mc/digest root files) u (unit-of core)
+                               ky (get-in u [:header :source :key])]
+                           ;; a boundary program's JavaScript side (doc/core/SPEC.md §36.22, CR8-J16): its functions counted, the unit
+                           ;; registered under jsi's key of SOURCE when its host calls Attach
+                           (when-not (and (string? ky) (seq ky)) (refuse "a boundary's JavaScript side whose unit has no :key"))
+                           (when (mutant? "refuse-side") (refuse "the control refuse-side: the side refused as a unit the compiler cannot take is (doc/core/SPEC.md §36.31)"))
+                           (let [[decls n left] (binding [*table* (table root) em/*count* true] (package-of u ky source))]
+                             (em/write-package! src path (last (str/split path #"/")) '[[corejs "arbace/corejs"] [ir "arbace/js/ir"] [rt "arbace/js/rt"]]
+                                                (str "generated by arbace.kernel.managedc.js from unit " (subs (mu/forms-key {:forms [(slurp core) source dig (or em/*mutant* "") "count"]}) 0 16)
+                                                     " (" source "); do not edit")
+                                                decls)
+                             (doseq [[sym kind text] left] (println (str "left\t" source "\tscript\t" sym " (" kind "): " text)))
+                             (println (str "managedc: the boundary's JavaScript side " path " of " source ": " n " of " (+ (long n) (count left)) " functions compiled"))
+                             0))
                  "census" (binding [*table* (table (first args))]
                             (reduce (fn [rc [source goal core]] (let [w (why #(package-of (unit-of core) "" ""))] (println (str source "\t" goal "\t" (or w "ok"))) (if w 1 rc))) 0 (lines (second args))))
                  "refused" (binding [*table* (table (first args))] (mc/refusals (second args) (keyword (nth args 2)) funcs-of))
-                 (do (println "usage: arbace.kernel.managedc.js emit ROOT SRC LIST | main SRC LEFT PACKAGE... | census ROOT LIST | refused ROOT FILE CROP") 2))
+                 (do (println "usage: arbace.kernel.managedc.js emit ROOT SRC LIST | main SRC LEFT PACKAGE... | bound ROOT CORE SRC PATH SOURCE | census ROOT LIST | refused ROOT FILE CROP") 2))
                (catch arbace.lang.ExceptionInfo e
                  (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e)))))]
     (shutdown-agents)

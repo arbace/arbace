@@ -15,6 +15,7 @@
             [arbace.kernel.managedc :as mc]
             [arbace.kernel.managedc.emit :as em :refer [decl! fresh init! memo! mutant? refuse setup! tagged]]
             [arbace.kernel.managedc.table :as tb]
+            [arbace.kernel.managedstore :as ms]
             [arbace.scheme.aot :as aot]
             [arbace.string :as str]))
 
@@ -216,6 +217,11 @@
          (list 'go/func 'Install "Install installs the library in psyntax (SCS30), after Run.\n" [m-param]
                (list 'scm/InstallAOTLibrary 'm (list 'aget 'K info) (if (pos? (long (or visit 0))) 'Visit nil)))]))))
 
+(defn- stored-decls
+  "unit-decls through the units' store (§39.12): the unit in its own numbers, EVAL? and the tables its parts; NM its name."
+  [root defs nm o eval?]
+  (ms/through-own nm o [["eval" (str (boolean eval?))] (ms/tables-part root) (ms/mutant-part)] #(unit-decls defs % eval?)))
+
 (defn- digest [root] (mc/digest root ["arbace/kernel/managedc/scheme.ae" "arbace/scheme/aot.ae"]))
 (defn- unit-key [dig o] (mc/unit-key target dig o))
 
@@ -258,8 +264,8 @@
         names (reduce (fn [out o] (let [b (mangle (:name (attrs-of o)))] (conj out (if (some #{b} out) (str b "_" (count out)) b)))) [] (butlast ops))
         path-of #(str "arbace/scmaot/" pkg "/lib/" %)
         libs (vec (for [[o nm] (map vector (butlast ops) names)]
-                    (let [ds (unit-decls defs o psyntax?)] [(path-of nm) nm (imports-of ds) (head-of dig o) ds])))
-        ds (unit-decls defs (last ops) false)]
+                    (let [ds (stored-decls root defs [pkg nm] o psyntax?)] [(path-of nm) nm (imports-of ds) (head-of dig o) ds])))
+        ds (stored-decls root defs [pkg "prog"] (last ops) false)]
     {:psyntax psyntax?
      :packages (conj libs [(str "arbace/scmaot/" pkg "/prog") "main"
                            (-> '[[os "os"] [pprof "runtime/pprof"]] (into '[^:alias [cm "arbace/coremanaged"] [scm "arbace/scm"]])
@@ -279,20 +285,22 @@
              (binding [em/*mutant* (not-empty (System/getenv "MANAGEDC_MUTANT"))]
                (when-not (or (nil? em/*mutant*) (em/mutants em/*mutant*)) (refuse "no mutant " em/*mutant*))
                (case cmd
-                 "program" (let [[core src pkg file & libpath] args
-                                 defs (ctl/defs root)
-                                 {:keys [packages psyntax]} (program-packages root defs (checked-file defs core) pkg file libpath)]
-                             (doseq [[path nm imports head decls] packages] (em/write-package! src path nm imports head decls))
-                             (println "managedc:" (count packages) "packages;" (if psyntax "psyntax linked" "no psyntax"))
-                             0)
-                 "psyntax" (let [[core src] args defs (ctl/defs root) [o & more] (unit-ops (checked-file defs core))
-                                 _ (when (or (nil? o) more) (refuse "psyntax is one unit"))
-                                 ds (concat (unit-decls defs o false)
-                                            [(list 'go/func 'Boot "Boot boots psyntax on machine m: its forms compiled.\n" [m-param]
-                                                   '(scm/BootBegin) '(Run m) '(scm/BootEnd))])]
-                             (em/write-package! src "arbace/scmaot/mpsyntax" "mpsyntax" (imports-of ds) (head-of (digest root) o) ds)
-                             (println "managedc: psyntax's package")
-                             0)
+                 "program" (ms/with-store "scheme"
+                             (let [[core src pkg file & libpath] args
+                                   defs (ctl/defs root)
+                                   {:keys [packages psyntax]} (program-packages root defs (checked-file defs core) pkg file libpath)]
+                               (doseq [[path nm imports head decls] packages] (em/write-package! src path nm imports head decls))
+                               (println "managedc:" (count packages) "packages;" (if psyntax "psyntax linked" "no psyntax"))
+                               0))
+                 "psyntax" (ms/with-store "scheme"
+                             (let [[core src] args defs (ctl/defs root) [o & more] (unit-ops (checked-file defs core))
+                                   _ (when (or (nil? o) more) (refuse "psyntax is one unit"))
+                                   ds (concat (stored-decls root defs ["psyntax"] o false)
+                                              [(list 'go/func 'Boot "Boot boots psyntax on machine m: its forms compiled.\n" [m-param]
+                                                     '(scm/BootBegin) '(Run m) '(scm/BootEnd))])]
+                               (em/write-package! src "arbace/scmaot/mpsyntax" "mpsyntax" (imports-of ds) (head-of (digest root) o) ds)
+                               (println "managedc: psyntax's package")
+                               0))
                  "bound" (let [[core src path] args defs (ctl/defs root)
                                u (checked-file defs core) {:keys [r7rs exp-sign]} (attrs-of (first (filter #(= 'unit.scheme-dump (k/op-name %)) (:forms u))))
                                [o & more] (unit-ops u)
