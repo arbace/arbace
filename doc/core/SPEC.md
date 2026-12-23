@@ -29188,3 +29188,315 @@ instructions and 11,976 states, the same (4 min 22 s, 2.6 GiB); the gate step
 | CRS23-A8-B4 | X28 reserved by the judge, never an operand | saving a register through memory addressed by an absolute address | arm64 has no absolute addressing; every record is still judged with the 30 others |
 | CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
 | CRS23-A8-B6 | FEAT_CSSC's abs, cnt, ctz, smax and the rest have no rows | rows judged by a64i alone | this host's processor lacks CSSC, and the judge is the hardware |
+
+## 49. Class files evaluated (CRS23, slice A10)
+
+CRS23's slice A10 (doc/core/CRS23-DESIGN.md §A10, D5 (a)): the unit §43 lowers a class file into, the one that prints back to the class
+file's bytes, is lowered once more onto the managed operations corejrt evaluates, and run. `arbace.kernel.jvmeval`; the judge
+`bin/core-kernel jvm-eval` (bin/lib/core/jvm-eval).
+
+### 49.1 The route
+
+1. The class file is lowered by `arbace.kernel.jvm/lower-class` (§43), printed, read back (`k/read-unit`): the evaluated unit is the printed one.
+2. `lower-unit` makes a `unit.java` of corejrt's (§24.22): each method's region over the operations `core.const`, `core.return`,
+   `place.local`/`get`/`set`, `scf.loop`/`switch`/`if`/`continue`/`yield`, `dc.prompt`/`abort`, `num.*`, `obj.*` and `obj.closure`; its
+   `:classes` the class's declaration (§24.22's keys), its `:lambdas` the lambda classes its call sites make.
+3. The program's units are loaded as one compilation by `arbace.kernel.java/load-units!` (corejrt's `load-java-unit`, its classes made by
+   `arbace.kernel.javaklass` from the declarations alone), and its entry called by reflection.
+
+The shape of a method's region:
+
+| the unit (§43.2) | its lowering |
+|---|---|
+| the blocks | one `scf.loop` over a `scf.switch` on the block's number; the loop's arguments the number and the stack at the block's entry (the widest block's, padded with null) |
+| a block's arguments | the loop's stack values, each of a primitive type checked by `obj.cast` to its box at the block's entry (B2) |
+| `place.get`/`place.set {:local N}` | a `place.local` a slot (B1); `:add` (iinc) a get, an add and a set |
+| `cf.br` | `scf.continue` with the target's number and its arguments |
+| `cf.br {:jsr true}` | `scf.continue` to the subroutine, the return place's number pushed as the address |
+| `cf.indirect-br {:local N}` (ret) | `scf.continue` to the number the local holds |
+| `cf.cond-br` | `scf.if` on `num.cmp` (int), `obj.eq` (ref, null), two continues |
+| `jvm.switch` | `scf.switch` of the keys by target, the default its last region |
+| `dc.prompt` (a range) | a `dc.prompt` around each block it covers, outermost first (an inner prompt's handlers tried before an outer's: the nesting, never `:rows`, gives the order); the handler tries its successors in order (`obj.is`, nil catches all), continues to the row's handler with the exception, else `dc.abort`s it to the prompt around |
+| `core.nop {:copy}` | the copy is the value; swap, discard and the frame are nothing |
+| `num.conv` to i8, i16, u16 | `num.int` shifts or a mask (the stack's int stays an Integer) |
+| `num.cmp {:op "three-way"}` | `scf.if`s on gt, eq and lt: 1, 0, -1, NaN's `:nan` |
+| `core.const` | `:value`, `:bits` (the float's or double's value), `:string` (interned by `String.intern`), `:class`, `:null` |
+| `obj.call`, `obj.get`, `obj.set`, `obj.array-*` | the same, each value at its descriptor's box (B3); an array's `clone` `:array true` |
+| `obj.new` and its `<init>` | B4 |
+| `jvm.monitor-enter`/`exit` | B5 |
+| `jvm.call-site` | B6 |
+
+What the lowering takes from the unit is its operations alone: the locals are the slots its `place.get` and `place.set` name (never
+`max_locals`), the stack its blocks' arguments (never `max_stack` or the frames), a range's handlers its prompts' nesting and successors
+(never `:rows`), so that a unit edited by hand means what its operations say (A4's review, H1 to H3).
+
+### 49.2 What is refused by name
+
+A method whose lowering meets what it has none for is refused by name: its region throws `UnsupportedOperationException` ("core.jvm-eval
+refused FAMILY: WHY"), and the count line (`core.jvm-eval counts (lowered/refused): FAMILY L/R, ...`) counts it under its family. The
+families refused: `condy BOOTSTRAP` (a dynamic constant of none of ConstantBootstraps' nullConstant, primitiveClass, enumConstant and
+getStaticFinal: `invoke`, a class file's own), `ldc-method-type`, `ldc-handle`, `jvm.call-site BOOTSTRAP` (a bootstrap of none of B6's),
+`kept` (a method §43 kept as repr/jvm's forms), `native`, `uninit` (an object of the world used before its `<init>`), `indy` (a call
+site's shape B6 does not take: a lambda's implementation of another kind, a record's getter not a field's, another typeSwitch label).
+
+What the lowering adds of the JVM's linking and its checks, each a meaning the operations of a call do not say themselves:
+
+- **resolution before selection** (JVMS 5.4.3.3, 5.4.3.4): a call whose owner is one of the program's classes is resolved from that
+  owner (its superclasses and superinterfaces; an interface's, Object's; a class of the world's by reflection, or, for a method its
+  reflection does not list, the host's `superCall` as the JVM crop's runner asks); unresolved, NoSuchMethodError at the call with
+  HotSpot's message (`'void Prot.nope()'`), never a subclass's method selected;
+- **invokespecial of a superclass's method** selects from the current class's direct superclass (ACC_SUPER, taken as set since SE 8);
+- **invokeinterface on a receiver not of the interface**: IncompatibleClassChangeError (a null one's NullPointerException first);
+- **a synchronized method** (ACC_SYNCHRONIZED, its flags alone): the receiver's or the class's monitor, entered before the body, exited
+  at each return and when an exception leaves (JVMS 2.11.10);
+- **the attributes reflection reads** (A10's review, M3): a class file's own InnerClasses entry and its EnclosingMethod, its
+  Signatures, its methods' Exceptions and its PermittedSubclasses go into javaklass's declaration as the Java crop's classes
+  carry them (`reflect-data`): a member class's `:member [OUTER SIMPLE]` (`Class.getDeclaringClass`), `:permits`, and the lines
+  jrt's classdata reads (arbace.classes.annot's attribute-lines): `K FLAGS m|l|a OUTER SIMPLE`, `Q NAME DESC`, `S SIG`, `G M|C|F
+  ... SIG` and `E M|C ... TYPES`, so getSimpleName (an anonymous class's ""), isAnonymousClass, isMemberClass, isLocalClass,
+  getDeclaringClass, getEnclosingClass, getModifiers (a member class's inner flags), the generic types (getGenericReturnType,
+  getGenericType, getTypeParameters, getGenericInterfaces), getExceptionTypes, getNestHost and getDeclaredClasses are the
+  JVM's. isSealed is the host's: javaklass publishes the permits where the host has them (`permits?`), which stage 0 has not, so
+  there the judge takes `false` for the reflection program's sealed Rq (the JVM's `true`). Not carried, in silence and stated
+  by the known list's `type-annotations` entry (§49.7): every annotation of a class file;
+- **the monitors a frame holds** (A10's review, M7): beside the count, a list of the monitors the frame entered and has not exited
+  (an `ArrayList` in a place, an exit removing the last entry of that object by identity); a return or an exception leaving the
+  frame with the count not its start's releases each of them, and a synchronized method's own monitor, before its
+  IllegalMonitorStateException (HotSpot's interpreter unlocks the frame's monitors as it removes the activation), so no monitor
+  of an ended frame stays held (the review's Q03, Q04: another thread then waited for ever);
+- **a string with a surrogate alone** (A10's review, M8 and L6): §43's unit writes it as `(mutf8 HEX)`, the class file's modified
+  UTF-8, as no UTF-8 text holds it; the lowering decodes it to its chars (`jstring`) for an `ldc` (it was refused by name), a
+  ConstantValue (it was the list itself, in silence), a concatenation's constant and a bootstrap's string argument;
+- **a lambda of kind 7** (REF_invokeSpecial; LambdaMetafactory): the caller's own method (a private one, an older javac's) is
+  called as invokespecial; another class's (a superclass's) throws WrongMethodTypeException at the call, as java 26 does
+  (`handle's method type (CALLER...)R but found (NAMED...)R`: the handle's receiver is narrowed to the caller, the metafactory's
+  class calls it with the named class's type), where the lowering answered the superclass's method; no javac writes it;
+- **a caller's byte, char, short or boolean argument** (A10's review, L1): an argument of one of those types is narrowed to its
+  type at the call's boundary (its box), where HotSpot passes the int as it is (`sipush 300; invokestatic f(B)I` returning its
+  argument: the core 44, HotSpot 300); no class file javac writes passes a value out of its type's range, and this stays;
+- **a lambda's argument cast** (A10's review, a MEDIUM): LambdaMetafactory's class casts each SAM argument to the instantiated
+  method type's before calling the implementation, so a raw call with an argument of the wrong type throws ClassCastException
+  (`inst-cast`: a reference to its class, a primitive's from its box's), where the body ran;
+- **MethodHandle's invoke and invokeExact** (JVMS 2.9.3; A10's review, a MEDIUM: an AbstractMethodError at the call): lowered as
+  `invokeWithArguments` of the arguments in their boxes, the result cast to the call site's return type; `invoke`'s handle first
+  `asType`'d to the call site's type (`MethodType.fromMethodDescriptorString` with the class's loader), as the JVM's invoke;
+  `invokeExact` first requires the handle's type to be the call site's, else WrongMethodTypeException (`handle's method type T
+  but found T'`). VarHandle's signature-polymorphic methods are refused by name (`var-handle`);
+- **Class.forName initializes** (JLS 12.4.1; A10's review, H4): jrt's Class.forName runs a class's `ClassInfo.Init`, which the
+  host set only through a static field (`addStatic`), so a program's class with a static block and no static field was never
+  initialized by it (`Class.forName("P34$Lb")` printed nothing). The class maker sets it for every class (`Compiler$CFGo.setInit`:
+  `Klass.init`, the static initializer once): javaklass's `set-init!`, and arbace.classes.interp's `publish-members!`, so the Java
+  crop's classes from source, at the interp level and the core's, have it too (a Java program of three nested classes, forName
+  with one argument, with true and with false: `start Lb Lc end`, as java prints, where both levels printed `start end`);
+- **classes compiled apart** (A10's review, its MEDIUMs; JVMS 5.4.3.2, 5.4.3.3, 5.4.4, 5.4.6, 6.5): the linking an instruction does
+  is lowered at it, from the program's classes' declarations (`*hier*`: each method's and field's flags, each class's nest host): a
+  call of a static method by invokevirtual, invokeinterface or invokespecial, or of an instance one by invokestatic, an
+  invokevirtual of an interface's method or an invokeinterface of a class's, a getfield or putfield of a static field or a
+  getstatic or putstatic of an instance one: IncompatibleClassChangeError; a private method or field of another nest:
+  IllegalAccessError; a field resolution finds in none of the class, its superinterfaces and its superclasses (the world's by
+  reflection, undecided past a world superclass other than Object): NoSuchFieldError. Each made by the host's `Bytecode/error`
+  (HotSpot's messages); stage 0 predates JV4 and makes NoSuchFieldError's superclass, IncompatibleClassChangeError, for it, so the
+  judge names the error as the host makes it (`host-error`). A class whose maximally specific superinterface methods of a key hold
+  more than one default and which has none of its own or a superclass's (JVMS 5.4.6) throws IncompatibleClassChangeError at the
+  call (javaklass's `conflicts!`, the Java crop's core route as well);
+- **the evaluator's bound** (A10's review, a MEDIUM; the user's ruling: the bound is kept and its limit named): the evaluator's
+  nesting of calls on one thread is bounded at 10,000 (Compiler's `Rt/MAX_DEPTH` and `Evaluator/MAX_DEPTH`), past which a
+  StackOverflowError is thrown. On stage 0, where corejrt and the lowering are evaluated Clojure, one Java frame takes about 13 of
+  them: md.ae's `dive()`, a static method calling itself, reaches **767 frames** before StackOverflowError (the program `depth`, arbace.kernel.jvmeval's
+  `run ROOT DIR core depth`, measured, not judged: 2026-12-23); a frame with more nesting (handlers, monitors) reaches fewer.
+  The review measured a recursion 3,000 deep ending in StackOverflowError on its host;
+- **a package-private method's selection** (JVMS 5.4.5): a method overrides a package-private one only from its own run-time package,
+  or through an override in between that does, transitively (a public override in between makes it overridable again). javaklass's
+  table by key holds each key's latest declaration; where a class's superclass chain declares a key so that some declaration is not
+  overridden by the ones below it, the class keeps the selection for a call resolved to each declaration (`selections!`), and
+  arbace.kernel.java's virtual call takes it for the method the call resolves to (`jk/resolved`, `jk/select`). This is the Java
+  crop's core route too (its classes are javaklass's). Reflection's `Method.invoke` still selects by key (jrt's table of a class made
+  at run time, `ByKey`, stage 0's); A10's review, H3: `m1.A`'s `pk()` called on an `m1.q.B` with its own `pk()` gave `B.pk`;
+- **typeSwitch's int label** (`case 'a'` on a Character, `case 5` on a Byte or a Short): a Number matches by its `intValue`, a Character
+  by its char, anything else not at all (jdk26u baf63fbe42, SwitchBootstraps.java, the Integer label's test), never an Integer equal
+  alone (A10's review, H2: `case 'a'` on a Character fell to its type pattern);
+- **a boolean, char, byte or short to a reference** (a method reference's result or a SAM's argument adapted to a reference, a
+  serializable lambda's captured value, a dynamic constant's): its own box (Boolean, Character, Byte, Short), never the stack's Integer
+  (A10's review, HIGH: `String::isEmpty` as a `Function` gave Integer 1);
+- **boolean narrowing**: a boolean stored (bastore into a boolean[], putfield, putstatic) or returned keeps the low bit (JVMS 6.5);
+- **ConstantValue** initializes a static field only (JVMS 4.7.2);
+- **jsr and ret in a class file of version 51 or later**: VerifyError at the load (JVMS 4.9.1), where §43 lowers the method; one
+  §43 keeps (its `:frame` item: no frame at a branch's target) is refused as `kept` (b2j's jsr-51, `:kept` in the known list);
+- **a serializable lambda** (altMetafactory's FLAG_SERIALIZABLE): javaklass's `:serial` declaration, its body an entry of the unit,
+  its captured values its fields: writeReplace's SerializedLambda and the reading back are jrt's SerialLambdas'.
+
+### 49.3 The judge and its controls
+
+`bin/core-kernel jvm-eval [--classes DIR] [--programs P,...] [--skip-judges R:P,...]`: the programs are test/bytecode's four (Hello, T2,
+Plain49, J; test/bytecode/check.ae's entries), whose results are the JDK's (test/bytecode/expected.edn), and the fixtures of
+test/core/kernel/jvm_eval/ (`mon`: an exception out of a synchronized block, `locals`: the local a handler sees, `uninit`: an object of
+the world uninitialized across a branch; `kw`: the frozen compiler's KeywordInvokeSite and ReflectorCallSite sites; `a4-sync`, `a4-bools`,
+`a4-consts`, `a4-five`: A4's review's rows, a4r.ae's comment; `boxes`: a boolean, char, byte or short leaving the stack for a reference,
+box.ae's comment; `int-labels`: typeSwitch's int labels, sw.ae's comment; `pkg-private`: JVMS 5.4.5's selection, pk.ae's comment; `linkage`: classes compiled apart, md.ae's comment; `forname`: Class.forName's initialization, fn.ae's comment; `lambda-cast`: a raw call of a lambda,
+lam.ae's comment; `method-handles`: MethodHandle's invoke and invokeExact, mh.ae's comment; `inner-classes`: InnerClasses carried, inner.ae's
+comment; `review`: the review's own programs as rows, its survivors' and M7's and M8's, rev.ae's comment; `reflection`: the
+attributes reflection reads, refl.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
+confirmed by the JDK on the main host (java 26, `-Xverify:all`) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
+classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
+crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
+one; each judge's line says whether it agrees, and a judge's own failure is named, not counted.
+
+The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its reason:
+
+| control | what it breaks | program | the result must name |
+|---|---|---|---|
+| `jvm-stack-map` | an int block argument checked as a float: a wrong stack-map type | hello | `ClassCastException` |
+| `jvm-range` | a range one block short: its last block outside its prompt | hello | `NullPointerException` |
+| `jvm-switch-default` | `jvm.switch`'s default dropped | plain49 (`switch (4)`, its default) | `no case` |
+| `jvm-monitor-exit` | `monitor-exit` skipped on the exceptional edge (a handler's block) | mon | `IllegalMonitorStateException` |
+| `jvm-sync-exit` | a synchronized method's monitor never exited | a4-sync | `true,true` |
+| `jvm-bool-narrow` | a boolean narrowed by any bit, not the low one | a4-bools | `1,1,1` |
+| `jvm-box` | a boolean, char, byte or short handed to a reference as the stack's Integer (no box of its own) | boxes | `java.lang.Integer` |
+| `jvm-int-label` | typeSwitch's int label matched by an Integer equal alone | int-labels | `1,1,1,2,1,1,0,1,1,` |
+| `klass:pkg-private` | javaklass's selection: a package-private method overridden from any package | pkg-private | `B.pk,C.pk,B.pk,Q.pk,P.pk,B.pk,C.pk,B.pk,` |
+| `jvm-link` | the linkage checks of a call's and a field's instruction left out | linkage | `Ms.f,Mi.g,Mp.h` |
+| `klass:conflict` | javaklass: conflicting defaults not noted (one of them called) | linkage | `MI1.m,MI1.m` |
+| `klass:forname` | javaklass: no initialization for Class.forName | forname | `\|C` |
+| `jvm-lambda-cast` | a lambda's SAM argument not cast to the instantiated type | lambda-cast | `body,body,bodyI,bodyI` |
+| `jvm-mh-exact` | invokeExact with no check of the handle's type | method-handles | `42,42,` |
+| `jvm-inner` | no InnerClasses or EnclosingMethod carried | inner-classes | `M false false false null null 0` |
+| `jvm-reflect` | no Signature, Exceptions or PermittedSubclasses carried | reflection | `interface java.util.List,java.lang.ArrayIndexOutOfBoundsException,0,` |
+| `jvm-i2b` | i2b shifting by 16, as i2s (the review's mutant 2) | review | `200,65535,` |
+| `jvm-i2c` | i2c masking 15 bits (mutant 3) | review | `-56,32767,` |
+| `jvm-catch-order` | a range's handlers tried in reverse (mutant 9) | review | `65535,2,` |
+| `jvm-return-count` | the monitors' count unchecked at a return (mutant 11) | review | `-0.0,ok,true,` |
+| `jvm-record-double` | ObjectMethods' equals of a double by `==` (mutant 14) | review | `true,false,java.lang.invoke.WrongMethodTypeException` |
+| `jvm-intern` | an ldc string not the pool's (mutant 16) | review | `1,false,-0.0` |
+| `jvm-negzero` | -0.0 loaded as 0.0 (mutant 18) | review | `true,0.0,` |
+| `jvm-lambda-special` | a lambda of kind 7 (REF_invokeSpecial) of a class not the caller's called (as invokespecial) | review | `true,Kb.m,Kb.m,Rk.p,` |
+| `jvm-held` | the monitors a frame holds kept when it ends with its count wrong (M7) | review | `IllegalMonitorStateException,true,` |
+| `jvm-mutf8` | a ConstantValue string kept as the unit's `(mutf8 HEX)` (M8) | review | `ClassCastException` |
+| `jvm-jar-calls` | one line of `--jar-calls`' output changed (case 37's) | jar-calls.edn (§49.6) | the case, 37 |
+
+A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
+answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
+above (`jvm-i2b` to `jvm-negzero`). The two the review thought might be equivalent are. A lambda of kind 7 (REF_invokeSpecial)
+called virtually: javac 26 never writes that kind (it calls `super::m` through a method of its own); of the caller's own private
+method (an older javac's) a virtual call selects that method as invokespecial does (the row `Rk.sup2`: Rk's private p on an Rk2
+with its own public p, `Rk.p` both ways); and of another class's method (the row `Rk.sup`, a superclass's method the class
+overrides) java 26 throws WrongMethodTypeException at the call, `handle's method type (Rk)String but found (Kb)String` (main's run,
+2026-12-23: the handle's receiver is narrowed to the caller, the metafactory's class calls it with the named class's type),
+which the lowering now throws before any call (§49.2's kind 7), where it answered `Kb.m`; the control `jvm-lambda-special` is
+that call made. The other: a lambda's numeric widening left out (`adapt`'s `num.conv`, mutant 5) changes
+no answer, as every use of the value converts it by its own type (a call by its descriptor, an operation by its `:ty`): the
+`review` row `Rk.widen`, a LongSupplier over an int method plus one, gives 2147483648 with and without it.
+
+A10's review's LOWs, as answered: L1 stays and is stated (§49.2); L2 (a second NoClassDefFoundError without its cause), L4
+(NullPointerException without a helpful message) and L7 (`extends Number` stopping the load of all the class files, by the shared
+class maker's clear message) are the runtime's and the class maker's, shared with the Java crop, not this lowering's; L3 (an
+absent method of a class of the JDK gives AbstractMethodError, not NoSuchMethodError) stays: the world's member is resolved at the
+call by the host's reflection, and a NoSuchMethodError at the lowering would need the world's whole member table, which jrt's
+stand-ins do not give faithfully; L5 (a typeSwitch label that is an enum constant, an EnumDesc) stays refused by name, a condy of
+ConstantBootstraps.invoke as `condy-invoke` (main, 2026-12-23: stays refused); L6 is cured (§49.2, a string with a surrogate
+alone).
+
+### 49.4 The judges on stage 0
+
+On the tools' host (stage 0) b2j's route refuses T2 (`No matching method permits` of its `GoHost`: T2's Expr is sealed, and the
+checked-out `arbace.classes.interp`, evaluated from source, records its permitted subclasses by `GoHost.permits`, which came with
+3fc09232b8 after the seed: stage 0's compiled `Compiler$CFGo$GoHost` has `outer` and not `permits`; the host's skew, neither b2j's
+nor its use's) and the JVM crop's runner
+exhausts its memory on T2 (a 2.5 GB array of a `NoSuchMethodException`'s trace snapshot in `BytecodeCode.resolveMethod`): the judge skips the
+runner on t2 (`--skip-judges jvm:t2`) and names b2j's refusal. Both are the judges' own, not the core's; the core gives the JDK's result.
+
+### 49.5 Decisions (built as recommended, not ruled)
+
+- **CRS23-A10-B1: the locals.** (a) A place a slot (`place.local`), the stack the loop's values (**built**); (b) the locals values too,
+  carried by the loop as the stack is. A handler sees the locals as they were at the throwing operation (§43.7): with (b) every operation
+  that may throw inside a range would end its block, to pass them on. Recommendation: (a); the `locals` fixture holds it.
+- **CRS23-A10-B2: the verifier's types at run time.** (a) Each block argument of a primitive type (`I`, `J`, `F`, `D`, `(addr)`) checked
+  by `obj.cast` to its box at the block's entry (**built**); (b) nothing checked. With (b) a wrong stack-map type runs unnoticed (the
+  control `jvm-stack-map`); a reference's type is not checked, the verifier's interfaces being any object. Recommendation: (a).
+- **CRS23-A10-B3: boolean, byte, char and short.** (a) An Integer on the stack and in the locals, as the JVM's int; their own boxes
+  (Boolean, Byte, Character, Short) at a call's arguments and result, a field's and an array's element, and a method's parameters and
+  result (**built**); (b) their boxes everywhere. With (b) every arithmetic operation would convert. Recommendation: (a).
+- **CRS23-A10-B4: new and <init>.** (a) A class of the program's allocated by `obj.new {:class}` and initialized by its `<init>` call; a
+  class of the world's made at its `<init>` by `obj.new {:member C/<init>}`, every copy of the uninitialized value then the object (a
+  block argument of type `(uninit L)` too, by the `new` that L names) (**built**); (b) the world's classes allocated before their
+  constructor. The world (jrt) has no allocation without a constructor for its own classes. Recommendation: (a). `Object.<init>` on a
+  class of the program's is nothing.
+- **CRS23-A10-B5: monitors.** (a) `arbace.lang.BytecodeCode`'s `monitorEnter` and `monitorExit` (the JVM crop runner's), counted in a
+  place of the frame: a method that ends, normally or not, with a count other than 0 throws `IllegalMonitorStateException` (JVMS 2.11.10,
+  as HotSpot) (**built**); (b) `obj.monitor`'s region. §43.7: monitors need not pair, which a region cannot hold. Recommendation: (a).
+- **CRS23-A10-B6: invokedynamic.** (a) By its bootstrap, lowered: StringConcatFactory's two (a StringBuilder's appends, the constants
+  as String.valueOf gives them), LambdaMetafactory's metafactory (an `obj.closure` of a lambda class the unit declares, its region
+  adapting the arguments and the result as LambdaMetafactory does), ObjectMethods' toString, hashCode and equals (the record's fields by
+  their getters), SwitchBootstraps' typeSwitch (class, String and Integer labels), and the frozen Arbace compiler's two (KeywordInvokeSite's `RT.get(target,
+  k)` and ReflectorCallSite's Reflector call by its kind, every path of their fallbacks and links the same meaning, as the JVM crop's
+  runner takes them); another refused by name (**built**); (b) linked at
+  run time by the bootstrap's method handle. jrt's method handles do not reach the core's classes. Recommendation: (a), a bootstrap at a
+  time, as the corpora ask.
+- **CRS23-A10-B7: an enum's constructors.** (a) Declared without the name and the ordinal, which javaklass gives an enum's constructor
+  first, and called so (**built**); (b) javaklass taught a class file's enum. (a) changes no namespace but this one. An enum constant's
+  class (Color$1: ACC_ENUM, its super the enum) is declared a class. Recommendation: (a).
+- **CRS23-A10-B8: the judges.** (a) The core's result against the expected one, each judge's beside it, in processes of their own
+  (**built**); (b) the core against the judges alone. On stage 0 both judges fail on T2 (§49.4). Recommendation: (a).
+
+### 49.6 The frozen jar: lowered, and called
+
+Two measures over the frozen jar (arbace-for-java-26-v4.jar, test/oracle/frozen-jar.sha256's; 5,781 class files), neither in the gate:
+
+- **Lowered** (`bin/core-kernel jvm-eval --jar-lower JAR SHARD N OUT`): each class file of the shard through §43 and this lowering,
+  nothing evaluated, every method lowered or refused, the refusals counted by reason (a refusal's message without its names and
+  numbers). The shards in turn, a process each. The counts order the families still refused.
+- **Called** (`--jar-calls JAR`): test/core/kernel/jvm_eval/jar-calls.edn's static methods of plain arguments and results
+  (Murmur3's, Util's, Numbers', asm Type's), each at a corner, called on the core: the listed classes with their nested ones renamed
+  `a10/NAME` (beside the executable's own classes of those names), lowered, loaded and called by reflection, one line a case. The
+  same cases as a Java program (`--jar-calls-java OUT`, JarCalls.java) run by the JVM with the jar give the answers, committed as
+  jar-calls-jvm.txt there (java 26, `-Xverify:all`, on the main host 2026-12-22: byte for byte the core's 102 lines); the run is
+  judged line for line against them, and the control `jvm-jar-calls` must fail by its case. A count of lowered methods says nothing of their meaning;
+  this does.
+
+The lowering over the whole jar (2026-12-23, four shards 00:02:25–00:20:07 UTC, each rc 0, jvmeval.ae of 13f1626447, 1.4 to 1.9 GB each):
+**5,781 classes, every one through §43 and this lowering, 24,565 methods lowered, 0 refused.** The first measure (before
+KeywordInvokeSite and ReflectorCallSite were lowered, shards 0 and 1, 2,891 classes) refused 410 methods, all by those two bootstraps
+(401 and 9), the frozen Arbace compiler's own. The operations lowered, by family:
+
+| family | lowered | family | lowered |
+|---|---|---|---|
+| core.const | 218,385 | obj.new | 7,713 |
+| obj.call | 161,996 | dc.abort | 4,892 |
+| core.nop | 132,849 | jvm.call-site | 4,330 |
+| place.get | 112,404 | (KeywordInvokeSite) | 3,334 |
+| place.set | 59,403 | (makeConcatWithConstants) | 939 |
+| obj.array-set | 56,784 | (ReflectorCallSite) | 48 |
+| obj.get | 50,151 | (metafactory) | 9 |
+| obj.cast | 35,834 | num.int | 3,700 |
+| cf.br | 32,157 | num.conv | 1,838 |
+| core.return | 26,299 | obj.is | 1,138 |
+| obj.set | 23,123 | num.cmp | 714 |
+| cf.cond-br | 22,775 | obj.array-get, -len | 648, 487 |
+| obj.array-new | 14,965 | jvm.switch | 197 |
+| | | num.float; monitor-enter, -exit | 67; 13, 29 |
+
+The jar has no condy, no altMetafactory, no enumSwitch or typeSwitch and no ObjectMethods: those families are measured by test/bytecode's
+T2, the fixtures here and b2j's (§49.7). The 102 calls of jar-calls.edn are the JVM's answers byte for byte (java 26, `-Xverify:all`).
+
+### 49.7 b2j's fixtures on the core
+
+`bin/core-kernel jvm-eval --b2j-fixtures [NAME,...]`: b2j's 36 fixtures (test/jvm/fixtures/b2j/, JV8: the shapes javac does not write and
+the bootstraps it does, their results the JVMS's in expected.edn there), each main run on the core in a process of its own, System.out and
+System.err captured, judged by `:status`, `:stdout` and `:stderr-first-line`; a class file the JVM rejects (`:rejects`) must be rejected at
+the load by the same error, and what expected.edn leaves `:unspecified` is not judged. Every fixture that does not pass is in
+test/core/kernel/jvm_eval/b2j-known.edn with its class (`:refused` by name, `:kept` by §43, `:owed`) and its reason; a listed one that passes
+is stale. 2026-12-23 (at the merge of A4's landing): 24 pass, 1 unspecified (monitor-held), 11 known: 5 refused (condy invoke twice, a
+class file's own bootstrap three times), 3 kept (the handlers' rows against their nesting, A4's review H2, twice; jsr-51's main, no
+frame at a branch's target), 2 owed (a caller-sensitive lookup, type annotations), 1 of the
+host (line numbers: lowered, each call's and new's `file-loc` the LineNumberTable's line, but stage 0 predates 3fc09232b8, whose
+`Rt.describe` puts the interpreted frames in a stack trace). The known list's three silent entries (line numbers, the lookup, type
+annotations) state their whole width since A10's review (its M3 and M4): every stack trace's frames, every caller-sensitive call,
+every annotation.
+
+The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
+failed at its pin's check on every run until the review: test/jvm/bytecode-classes.sha256 names bare files, now checked from the
+classes' directory as bin/repr-jvm's bytecode-check does); `core-jvm-eval-b2j` the fixtures (`--b2j-fixtures`) and
+`core-jvm-eval-jar-calls` the frozen jar's calls (`--jar-calls`, the jar by its pin), which no step ran, though four of the review's
+killed mutants die only there; all three `:full`.
+
+An uninitialized object of the world stored in a local before its `<init>` (B4): the local is set when the `<init>` makes the object,
+every local holding that value; one still uninitialized past its block is refused by name (`uninit`).
