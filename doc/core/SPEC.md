@@ -29652,7 +29652,8 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-lookup` | MethodHandles.lookup() left to jrt's own, the public lookup (§49.8) | var-handles | `,java.lang.Object,` |
 | `jvm-lambda-field` | a lambda of a field's handle refused by name, as before A10b (§49.8) | call-site-shapes | `,java.lang.UnsupportedOperationException,` |
 | `jvm-record-getter` | a record's method getter read as the field of its name (§49.8) | call-site-shapes | `Pt[x=1, y=a]\|` |
-| `jvm-enum-label` | an enum constant label matched by its class alone (§49.8) | call-site-shapes | `,0\|0\|1\|2,` |
+| `jvm-enum-label` | an enum constant label matched by its class alone (§49.8) | call-site-shapes | `,0\|0\|4\|2\|3,` |
+| `jvm-enum-values` | an enum constant label matched in a class without values() (§49.8) | call-site-shapes | `,0\|4\|1\|2\|3,` |
 | `jvm-ldc-link` | a method handle's kind's linkage left to the lookup (§49.8) | linkage-edges | `,()int,` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
@@ -29816,14 +29817,16 @@ key is the constant pool entry's data (§43's ord tells duplicates apart).
 - **A method handle** (JVMS 5.4.3.5, its table): resolved by that Lookup's finder of its kind, 1 `findGetter`, 2 `findStaticGetter`, 3
   `findSetter`, 4 `findStaticSetter`, 5 and 9 `findVirtual`, 6 `findStatic`, 7 `findSpecial` (the class the special caller), 8
   `findConstructor`; a lookup's exception becomes the JVM's linkage error as mapLookupExceptionToError makes it (IllegalAccessError,
-  NoSuchMethodError, NoSuchFieldError, else IncompatibleClassChangeError; the exception its cause), a missing class
-  NoClassDefFoundError. Before the finder, the linkage the kind's instruction does (the A10b review's H2; JVMS 5.4.3.3, 5.4.3.4
+  NoSuchMethodError, NoSuchFieldError, else IncompatibleClassChangeError; a missing member's error without a cause, the JVM's
+  resolution's, another the exception its cause), a missing class NoClassDefFoundError. Before the finder, the linkage the kind's instruction does (the A10b review's H2; JVMS 5.4.3.3, 5.4.3.4
   and 6.5's linking exceptions of getfield, getstatic, putfield, putstatic, invokevirtual, invokestatic and invokespecial):
   a Methodref of an interface (REF_invokeVirtual of CharSequence.length) or an InterfaceMethodref of a class (REF_invokeInterface
-  of String.length) IncompatibleClassChangeError; a member that exists but of the other staticness (REF_invokeStatic of
-  String.length, REF_invokeVirtual of Integer.parseInt, REF_getField of a static field) IncompatibleClassChangeError, without a
-  cause, where the lookup's IllegalAccessException made IllegalAccessError (java 26's answers to the review's probe, main's run,
-  2026-12-23; the control `jvm-ldc-link` leaves both to the lookup).
+  of String.length) IncompatibleClassChangeError; a method that exists but of the other staticness (REF_invokeStatic of
+  String.length, REF_invokeVirtual of Integer.parseInt) IncompatibleClassChangeError, without a cause, where the lookup's
+  IllegalAccessException made IllegalAccessError; a field of the other staticness stays the lookup's (REF_getField of a static
+  field: IllegalAccessError, its cause the IllegalAccessException), as a missing field is NoSuchFieldError without a cause
+  (java 26's answers to the review's probe and to linkage-edges, main's runs, 2026-12-23; the control `jvm-ldc-link` leaves
+  the methods' to the lookup).
 - **ldc of a MethodType or a MethodHandle** (JVMS 4.4.8, 4.4.9, 5.4.3.5; the families `ldc-method-type` and `ldc-handle`, no
   longer refused): resolved at the first load by `jvm-const`, a method type from its descriptor by the class's loader, a method
   handle as above, each the same object at every later load of its entry (two instructions of one entry one handle) and its
@@ -29851,9 +29854,11 @@ key is the constant pool entry's data (§43's ord tells duplicates apart).
   field's; SwitchBootstraps.typeSwitch's label of javac's enum constant (a java.lang.Enum.EnumDesc,
   `Enum$EnumDesc.of(ClassDesc.of(CLASS), NAME)` by two dynamic constants of ConstantBootstraps.invoke, ClassDesc.of an
   InterfaceMethodref, as javac 26 writes `case Col.RED` over a sealed interface: main's En.java, 2026-12-23; recognized by
-  that shape at the lowering, A10's review's L5) matches an enum constant whose declaring class's binary name is CLASS and
-  whose name is NAME (the JDK resolves the label lazily and compares by identity; stage 0's world has no EnumDesc, so the label
-  is not made). What stays refused is §49.2's.
+  that shape at the lowering, A10's review's L5) matches, by the run-time function `jvm-enum-label`, an enum constant whose
+  declaring class's binary name is CLASS, whose name is NAME, and whose class has its public values() (the JDK resolves the
+  label lazily, Enum.valueOf, and compares by identity: an enum class without values() is "not an enum class" to
+  getEnumConstantsShared, its label resolves to nothing and matches nothing, java 26's answer, main's run, 2026-12-23; the
+  control `jvm-enum-values` does not ask; stage 0's world has no EnumDesc, so the label is not made). What stays refused is §49.2's.
 - **A call site's kept error** (JVMS 5.4.3.6): a later execution of a call site whose linkage failed throws an error of the kept
   one's class and message, without its cause (HotSpot keeps an invokedynamic's resolution error as its class and message: java
   26's second BootstrapMethodError has none, main's run of call-site-shapes, 2026-12-23); a dynamic constant's and a method
@@ -29893,15 +29898,16 @@ compareAndExchange and get; getAndAdd of a String (UnsupportedOperationException
 fence; the lookup's class: java 26's line exactly (main's run, 2026-12-23). The program `call-site-shapes` (sh.ae: Pt, Col, version
 52; Sh, version 55; Shr, version 49, printing an error's class and its cause's): a record's toString, hashCode and equals over a
 method's getter and a field's; a lambda of a static field's getter, executed twice; typeSwitch with an enum constant label, a
-class label and an Integer label: java 26's line for the record and the lambda's first error (main's run, 2026-12-23; the second
-error's missing cause and the label's class name, `Enum$EnumDesc`, cured since). The program `javac-enum-switch` (en.ae): javac
+class label and an Integer label, and a label of an enum class without values() (Cn): java 26's line (main's runs, 2026-12-23,
+the last after the second error's missing cause, the label's class name `Enum$EnumDesc` and Col's values() were cured). The program `javac-enum-switch` (en.ae): javac
 26's own class files of main's En.java (En, En$S, En$Col, En$R; read by `bin/repr-jvm read --symbolic`, their SHA-256 in the
 fixture's comment) and a runner (Enr, version 49): a switch over a sealed interface with two enum constant labels, a guarded
 record pattern and a record pattern, `0|1|2|3` as java 26 prints it. The program `linkage-edges` (le.ae: LeA, version 49; Le,
 version 55; Ler, version 49): the A10b review's probe and a row for each of its surviving mutants (§49.3's table and the
 report): a Byte for a short constant; a Boolean, a Long and null for an int one; the five handles of the wrong kind's linkage;
 a missing field's getter; a special handle's type; an Error from a call site's bootstrap and from a dynamic constant's, each
-executed twice and the bootstrap called twice; a ConstantCallSite of another type. b2j's indy-own, indy-fail, indy-unknown, condy-invoke, condy-unknown and lookup pass.
+executed twice and the bootstrap called twice; a ConstantCallSite of another type: java 26's line (main's run, 2026-12-23, its
+two differing rows, noField's cause and staticField1's class, cured since). b2j's indy-own, indy-fail, indy-unknown, condy-invoke, condy-unknown and lookup pass.
 
 Decisions (built as recommended, not ruled):
 
@@ -29921,7 +29927,9 @@ Decisions (built as recommended, not ruled):
   UnsupportedOperationException for every maker and access mode (they are not in its Go build) and lookup() the public lookup;
   on a host after JB4 VarHandles calls java.lang.invoke's, so (a) and (b) agree there. Recommendation: (a).
 - **CRS23-A10b-B4: javac's enum constant label (A10's review's L5).** (a) Recognized by javac's shape (Enum$EnumDesc.of of
-  ClassDesc.of by ConstantBootstraps.invoke) and matched by the class's binary name and the constant's name (**built**); (b) the
+  ClassDesc.of by ConstantBootstraps.invoke) and matched by the class's binary name, the constant's name and the class's
+  values() (**built**; an enum class without values() matches nothing, as on java 26, where refusing it by name would refuse
+  a program the JVM runs); (b) the
   label made at run time by the dynamic constants (jvm-const) and matched as SwitchBootstraps matches it; (c) left refused (main's
   2026-12-23 ruling, for want of dynamic constants, which A10b gives). Stage 0's world has neither EnumDesc nor ClassDesc.of's
   resolution of a class by name, so (b) is NoClassDefFoundError there; (a) gives java 26's answer on javac's own class files.

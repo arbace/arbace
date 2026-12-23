@@ -835,11 +835,15 @@
 
 (defn- lookup-error
   "A lookup's exception as the JVM's linkage error (jdk26u's java/lang/invoke/MethodHandleNatives.java,
-  mapLookupExceptionToError): IllegalAccessError, NoSuchMethodError, NoSuchFieldError, else IncompatibleClassChangeError."
+  mapLookupExceptionToError): IllegalAccessError, NoSuchMethodError, NoSuchFieldError, else IncompatibleClassChangeError; a
+  missing member's error without a cause (the JVM's resolution of the member's reference, JVMS 5.4.3.2, 5.4.3.3, before the
+  lookup: java 26's NoSuchFieldError of a missing field's getter has none, main's run of linkage-edges, 2026-12-23), another
+  the exception its cause (an IllegalAccessError of REF_getField of a static field, the IllegalAccessException)."
   [^Throwable e]
   (let [k (cond (instance? IllegalAccessException e) 7 (instance? NoSuchMethodException e) 5
-                (instance? NoSuchFieldException e) 6 :else 3)]
-    (.initCause ^Throwable (arbace.lang.Bytecode/error (int k) (.getMessage e)) e)))
+                (instance? NoSuchFieldException e) 6 :else 3)
+        err (arbace.lang.Bytecode/error (int k) (.getMessage e))]
+    (if (#{5 6} k) err (.initCause ^Throwable err e))))
 
 (defn- rt-handle
   "A CONSTANT_MethodHandle [:mh KIND [:field|:method|:imethod OWNER NAME DESC]] resolved by a lookup with the caller's full
@@ -848,9 +852,10 @@
   special caller), 8 constructor. The linkage the kind's instruction does first (JVMS 5.4.3.5: the reference resolved as
   getfield, getstatic, putfield, putstatic, invokevirtual, invokestatic, invokespecial, new and invokespecial, invokeinterface
   resolve it; the A10b review's H2): a Methodref of an interface or an InterfaceMethodref of a class
-  IncompatibleClassChangeError (JVMS 5.4.3.3, 5.4.3.4), and a member found static where the kind wants an instance one, or the
-  reverse, IncompatibleClassChangeError (JVMS 6.5's linking of each instruction: java 26's answer, main's run of the review's
-  probe, 2026-12-23), where the lookup's IllegalAccessException said IllegalAccessError."
+  IncompatibleClassChangeError (JVMS 5.4.3.3, 5.4.3.4), and a method found static where the kind wants an instance one, or the
+  reverse, IncompatibleClassChangeError (JVMS 6.5's linking of invokevirtual, invokestatic, invokespecial: java 26's answer,
+  main's run of the review's probe, 2026-12-23), where the lookup's IllegalAccessException said IllegalAccessError; a field's
+  the lookup's (IllegalAccessError, its cause the IllegalAccessException: java 26's, main's run of linkage-edges)."
   ^java.lang.invoke.MethodHandle [^Class caller [_ kind [tag owner nm desc]]]
   (let [l (jdk.internal.jrt.Invokers/lookup caller)
         ld (.getClassLoader caller)
@@ -868,8 +873,8 @@
                  6 (.findStatic l oc nm (rt-mtype ld desc))
                  7 (.findSpecial l oc nm (rt-mtype ld desc) caller)
                  8 (.findConstructor l oc (rt-mtype ld desc))))
-        ;; the kind of the other staticness: a member found there is the wrong one's
-        other ({1 2, 2 1, 3 4, 4 3, 5 6, 9 6, 7 6, 6 5} kind)]
+        ;; a method's kind of the other staticness: a method found there is the wrong one's
+        other ({5 6, 9 6, 7 6, 6 5} kind)]
     (when-not (ctl? "jvm-ldc-link")
       (when (and (= tag :method) (.isInterface oc))
         (throw (icce (str "Found interface " (.getName oc) ", but class was expected"))))
@@ -880,8 +885,7 @@
       (catch ReflectiveOperationException e
         (throw (if (and other (not (ctl? "jvm-ldc-link"))
                         (try (find other) true (catch ReflectiveOperationException _ false)))
-                 (icce (str "Expected " (if (#{2 4 6} kind) "static" "non-static") " " (if (<= kind 4) "field " "method ")
-                            (.getName oc) "." nm))
+                 (icce (str "Expected " (if (= 6 kind) "static" "non-static") " method " (.getName oc) "." nm))
                  (lookup-error e)))))))
 
 (declare rt-const)
@@ -1020,6 +1024,21 @@
         [^java.lang.invoke.CallSite cs target] (if (ctl? "jvm-indy-once") (link) (once caller site link indy-again))
         t (.type cs)]
     (jdk.internal.jrt.Invokers/invokeExactL (if (ctl? "jvm-indy-target") target (.getTarget cs)) (.returnType t) (.parameterArray t) args)))
+
+(defn jvm-enum-label
+  "Whether o matches javac's enum constant label of class cname (binary) and constant ename (jdk26u's SwitchBootstraps: the
+  label resolved lazily, Enum$EnumDesc's resolveConstantDesc, Enum.valueOf, then compared by identity): an enum constant of
+  that class and name, the class an enum class of javac's, with its public values() (else Class.getEnumConstantsShared is
+  null, Enum.valueOf \"not an enum class\", the label resolves to nothing and matches nothing: java 26's answer, main's run of
+  call-site-shapes, 2026-12-23). The controls: jvm-enum-label, by the class alone; jvm-enum-values, values() not asked."
+  [o ^String cname ^String ename]
+  (boolean
+    (and (instance? Enum o)
+         (let [c (.getDeclaringClass ^Enum o)]
+           (and (= cname (.getName c))
+                (or (ctl? "jvm-enum-label") (= ename (.name ^Enum o)))
+                (or (ctl? "jvm-enum-values")
+                    (try (.getMethod c "values" (make-array Class 0)) true (catch NoSuchMethodException _ false))))))))
 
 (defn jvm-indy-fail
   "The lowered invokedynamic of LambdaMetafactory's call site whose implementation is a field's handle (field-lambda!): its
@@ -1354,14 +1373,7 @@
                                            ;; matched by identity (jdk26u's SwitchBootstraps); the control jvm-enum-label: by
                                            ;; the class alone
                                            :dynamic (if-let [[ec en] (and (not enum?) (enum-label [h x]))]
-                                                      (emit 'num.cmp [(iconst 1) (and-all [(fn [] (emit 'obj.is [o] :attrs {:class "java.lang.Enum"}))
-                                                                (fn [] (call [(call [(call [(emit 'obj.cast [o] :attrs {:class "java.lang.Enum"})] "java.lang.Enum/getDeclaringClass" "()Ljava/lang/Class;" :virtual)]
-                                                                              "java.lang.Class/getName" "()Ljava/lang/String;" :virtual)
-                                                                        (sconst ec)] "java.lang.String/equals" "(Ljava/lang/Object;)Z" :virtual))
-                                                                (fn [] (if (ctl? "jvm-enum-label")
-                                                                   (emit 'core.const [] :attrs {:datum "true"})
-                                                                   (call [(call [(emit 'obj.cast [o] :attrs {:class "java.lang.Enum"})] "java.lang.Enum/name" "()Ljava/lang/String;" :virtual)
-                                                                          (sconst en)] "java.lang.String/equals" "(Ljava/lang/Object;)Z" :virtual)))])]
+                                                      (emit 'num.cmp [(iconst 1) (as-desc (rt-call "jvm-enum-label" [o (sconst ec) (sconst en)]) "Z")]
                                                             :attrs {:op "eq" :ty "i32"})
                                                       (refuse :indy "a typeSwitch label " (pr-str [h x])))
                                            (refuse :indy "a typeSwitch label " (pr-str h)))])
@@ -2220,7 +2232,9 @@
    ;; matched by its class alone
    "jvm-lambda-field" ["call-site-shapes" ",java.lang.UnsupportedOperationException,"]
    "jvm-record-getter" ["call-site-shapes" "Pt[x=1, y=a]|"]
-   "jvm-enum-label" ["call-site-shapes" ",0|0|1|2,"]
+   "jvm-enum-label" ["call-site-shapes" ",0|0|4|2|3,"]
+   ;; an enum constant label matched in a class without values()
+   "jvm-enum-values" ["call-site-shapes" ",0|4|1|2|3,"]
    ;; a method handle's kind's linkage left to the lookup: a Methodref of an interface found
    "jvm-ldc-link" ["linkage-edges" ",()int,"]})
 
