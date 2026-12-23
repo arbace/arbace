@@ -144,6 +144,10 @@
 #                          REPR_RUST_JSON_MAX_NEST validated, the bound lifted the control); seconds, run by essential
 #   bin/rust-front rind-test   RIND5: collect's `[..].len()` constant and simd_swizzle!'s block (test/rust/front/swizzle1.rs, main
 #                          built), test/rust/front/rind_test.ae
+#   bin/rust-front std-rows    a std program's own bodies against rustc's MIR of them (test/rust/diff/stdrows.{rs,mir}, std_rows.ae), and
+#                          the planted faults; run by essential; --record writes the .mir with rustc
+#   bin/rust-front mir-diff [--families F,...] LO-HI | --files F.rs...
+#                          random std programs (test/rust/diff/gen.py), each body's MIR against rustc's; by hand, with rustc
 #   bin/rust-front auto-test   queue 600k: typeck's auto traits (holds?: Send, Sync, Unpin, UnwindSafe) of test/rust/front/auto1.rs's
 #                          parameter types against rustc 1.99.1's answers (test/rust/front/auto_test.ae; the host's review of 600e-76)
 #   bin/rust-front resolve-check [--ours] [NAME...]
@@ -1028,6 +1032,38 @@ case ${1:-} in
     done
     [ $st = 0 ] && echo "json-bounds: the environment's 3 cases, 0 failing" || echo "json-bounds: FAIL"
     exit $st ;;
+  std-rows)
+    # rust-front-diff-1223: a std program's own bodies (test/rust/diff/stdrows.rs) against rustc's MIR of them, committed beside it, and
+    # the planted faults (test/rust/front/std_rows.ae); --record writes the .mir, by hand, with rustc (the helper)
+    shift
+    fd=$(records_front) || exit 1
+    libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}
+    rf_libsrc_take || { echo "std-rows: no $libsrc (bin/repr-rust src-take)"; exit 1; }
+    built=()
+    if [ "${1:-}" = --record ]; then build_oracles "$root/test/rust/diff/stdrows.rs" || exit 1; built=("$work/built"); fi
+    cd "$root" && BUILD_PASS=SimplifyCfg-pre-optimizations RF_SRC_DIR=$root/test/rust/diff RF_MONO_LIB=$libsrc GOMEMLIMIT=${GOMEMLIMIT:-1500MiB} arbace_tool -p "$root/test" -m rust.front.std-rows "$fd" "$root/test/rust/diff/stdrows.mir" "${built[@]}" 2>&1 | grep -v -E '^Reflection warning|recur arg|^Auto-boxing|^ *$' ;;
+  mir-diff)
+    # rust-front-diff-1223: random std programs (test/rust/diff/gen.py), each body of ours, built as build-run builds it, against rustc's MIR
+    # of it after SimplifyCfg-pre-optimizations: nothing is run, so a program of 40 cases takes two minutes, not ten, and a difference
+    # names its body: bin/rust-front mir-diff [--files F.rs... | [--families F,...] LO-HI]; the texts in .tmp/mir-diff/
+    shift; md=$root/.tmp/mir-diff; mkdir -p "$md"; rm -f "$md"/*.txt
+    fams=(); [ "${1:-}" = --families ] && { fams=(--families "$2"); shift 2; }
+    if [ "${1:-}" = --files ]; then shift; fs=("$@")
+    else python3 -I -B "$root/test/rust/diff/gen.py" "${fams[@]}" --out "$md/s$1.rs" "$1" || exit 1; fs=("$md/s$1.rs"); fi
+    [ ${#fs[@]} -gt 0 ] || { echo "mir-diff: no program" >&2; exit 2; }
+    fd=$(records_front) || exit 1
+    libsrc=${RF_MONO_LIB:-$root/.tmp/repr-rust/apks/rust-src/usr/src/rust/library}
+    rf_libsrc_take || { echo "mir-diff: no $libsrc (bin/repr-rust src-take)"; exit 1; }
+    ns=()
+    for f in "${fs[@]}"; do
+      n=$(basename "$f" .rs); ns+=("$n")
+      { grep -q '^// rf: overflow-checks' "$f" || echo '// rf: overflow-checks'; cat "$f"; } > "$md/$n.tmp" && mv "$md/$n.tmp" "$md/$n.rs"
+      rm -rf "${work:?}/built/${n:?}"; build_oracles "$md/$n.rs" || exit 1
+    done
+    (cd "$root" && RF_SRC_DIR=$md BUILD_VIRTUAL=1 BUILD_VERBOSE=1 BUILD_PASS=SimplifyCfg-pre-optimizations RF_MONO_LIB=$libsrc GOMEMLIMIT=${GOMEMLIMIT:-2GiB} \
+       arbace_tool -m arbace.rust.front.build-check "$fd" "$work/built" "${ns[@]}") > "$md/out.txt" 2>&1; st=$?
+    grep -E '^   [^ ]+ .* (differ|refused|not-built) |ERROR|^build-check: .*pre-optimizations|^refusals' "$md/out.txt" | sed "s|$md/||g"
+    [ $st = 0 ] && grep -q '^build-check: [1-9]' "$md/out.txt" || { echo "mir-diff: FAILED (exit $st, $md/out.txt)"; exit 1; } ;;
   rind-test)
     # RIND5 (doc/rust/FRONTEND-SURVEY.md, "As built: RIND5's swizzle"): test/rust/front/rind_test.ae over the pack rust-front-std's
     # names and interface: lower-const-arg's `[..].len()` and its negative case, then test/rust/front/swizzle1.rs's main built
@@ -1088,6 +1124,10 @@ case ${1:-} in
     # rust-dup-1222: the names given twice (its own line, likewise)
     if "$0" dup-check > "$ess/dup.log" 2>&1; then echo "rust-front essential: $(grep '^dup-check: ' "$ess/dup.log")"
     else echo "rust-front essential: FAIL: dup-check ($ess/dup.log): $(grep '^   FAIL\|^dup-check: ' "$ess/dup.log" | head -3 | tr '\n' ' ')"; st=1; fi
+    # rust-front-diff-1223: a std program's own bodies (likewise)
+    "$0" std-rows > "$ess/std-rows.log" 2>&1
+    if grep -q '^std-rows: passed' "$ess/std-rows.log"; then echo "rust-front essential: $(grep '^std-rows: ' "$ess/std-rows.log")"
+    else echo "rust-front essential: FAIL: std-rows ($ess/std-rows.log): $(grep '^FAIL\|^std-rows: ' "$ess/std-rows.log" | head -3 | tr '\n' ' ')"; st=1; fi
     known=$root/test/rust/front/essential-known.txt
     if [ $rec = 1 ]; then
       [ $st = 0 ] || { echo "rust-front essential: not recorded: the run failed"; exit 1; }
