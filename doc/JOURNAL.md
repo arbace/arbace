@@ -2533,3 +2533,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** 201 samples generated, no old one's forms moved; seven new samples equal g++ (our IR compiled by the pinned clang); the kept check's 95 lines on ci, the evaluator and native.
 - **Known cost:** 14 lines of the reader's tables, right on main before, are wrong now: each takes an ill-formed expression. They go to the next round, first with `f(&a)` for `f(volatile int (*)[3])` (refused, and beside `f(...)` the wrong overload in silence), a const reference bound to a bit-field, `A::operator int()` by a qualified name, a fold over `Bs::v`, `#__VA_ARGS__`'s space.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:17 UTC: Real C programs' IR through our reader and lowering (llvm-real-1223)
+
+- **What:** zlib's example and minigzip, Lua 5.4.4, the spins and floats.c as the pinned clang writes their IR (54 modules for each of x86_64 and aarch64), read by repr/llvm, lowered by arbace.cpp.lower and run on llvmi, held to the processors' records. SPEC §57.
+- **Cured, each by a row that failed first:** ptrtoaddr; eleven of LLVM's math intrinsics by musl's functions and ldexp's scalar; a getelementptr with a vector index; LLVM's hex integer literals `u0x` and `s0x`, whose value is taken at the type's width.
+- **Refused by name now:** a va_list of another processor than x86_64 (it ended in a fault before).
+- **Judged:** example and minigzip equal on every case, Lua on 15 of 17 (the two others waited for ci's rule for a call's declared types, on main since e85cf8ed76, and come back with llvm-direct-real), floats but for eight lines in two named classes (fptoui of a value that does not fit is poison; ci keeps no floating-point flags). The rows of the merged tree equal on arm64; the golden of the math functions is lli's on amd64 (7,986 lines).
+- Built as recommended, not ruled by the user.
