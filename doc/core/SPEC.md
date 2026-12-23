@@ -34836,9 +34836,9 @@ is the same program on every host, and no riscv64 host is at hand (main's ruling
 and float-rawnan, 235 MB, 1,158 files, 12-23; its SHA256SUMS 190291ba4a84a472...) ran on an amd64 host (12-23; `uname -a`: Linux
 7.3.9-0-virt, Alpine, SMP PREEMPT_DYNAMIC 2026-12-14, x86_64): eleven sets (the ten families and float-rawnan) over five roads (ci,
 eval, go, native-off, native-loop), 20 programs each, 0 differ; every road, amd64's ci among them, held to ci's rows on the VM
-(the pack's `expected.tsv`). The bytes of the reference compared a road: addr 5,512, atomic 5,280, call 7,920, ctl 2,264, deep 4,544, float 4,000, float-rawnan 4,000,
-int 4,000, mem 7,064, trap 640, wide 5,264; 50,488 a road, 252,440 in all. Both of `run.sh`'s controls gave their fault (a reference
-not beginning with its seed, BROKEN; a changed ci output, DIFF); exit status 0.
+(the pack's `expected.tsv`). The bytes of the reference compared a road: addr 5,512, atomic 5,280, call 7,920, ctl 2,264, deep
+4,544, float 4,000, float-rawnan 4,000, int 4,000, mem 7,064, trap 640, wide 5,264; 50,488 a road, 252,440 in all. Both of
+`run.sh`'s controls gave their fault (a reference not beginning with its seed, BROKEN; a changed ci output, DIFF); exit status 0.
 
 What SPEC leaves undefined is never printed: shift counts are masked (§12.4), so a drawn count is any; NaN payloads are printed as one NaN
 (a float's 0x7ff8000000000000, q80's and q128's quiet NaN) unless `FLATDIFF_RAW_NAN=1` (§54.4).
