@@ -1,24 +1,27 @@
 # CRS23 A9's judge (doc/core/SPEC.md §48, arbace.kernel.native.template-judge), sourced by bin/core-kernel (its $root) for
-# `bin/core-kernel native-template-meaning [check|gaps] [amd64|arm64|both] [--all]`: the templates of the core's native emitters
+# `bin/core-kernel native-template-meaning [check|sample|gaps|cover] [amd64|arm64|both] [--all]`: the templates of the core's native emitters
 # against the core's evaluator, by the meaning tables test/core/mach/ISA.edn. No processor runs a template: either ISA on any host.
 #
 # The cases' unit once (template-judge unit) and the evaluator's record of it (tools/flatrun): the rows that do not trap in one run,
 # each row that traps in a run of its own, its fault's line kept. Then check of each ISA: its status 0 when every result is a judged
 # equal or listed in test/core/templates/ISA.edn with its reason, nothing is listed that is judged, and each control is refused.
-# gaps prints what is not judged now, {WHAT N} a line, for that list.
+# gaps prints what is not judged now, {WHAT N} a line, for that list. sample judges the forms and points of
+# test/core/templates/ISA-sample.edn alone, which hold every template the whole run executes, and every control; cover is a whole
+# check that writes those files again when it passes.
 
 run_template_judge() {
-  local what=check isas="amd64 arm64" all="" a w=$root/.tmp/core-kernel/templates rc=0 st p n i fr=$root/.tmp/core-flat/flatrun jobs=${TEMPLATE_JOBS:-8}
+  local what=check part= isas="amd64 arm64" all="" a w=$root/.tmp/core-kernel/templates st p n i fr=$root/.tmp/core-flat/flatrun jobs=${TEMPLATE_JOBS:-8}
   for a in "$@"; do
     case $a in
-      check|gaps) what=$a ;; amd64|arm64) isas=$a ;; both) isas="amd64 arm64" ;; --all) all=--all ;;
-      *) echo "core-kernel native-template-meaning: [check|gaps] [amd64|arm64|both] [--all]" >&2; return 2 ;;
+      check|gaps|cover) what=$a ;; sample) part=--sample ;; amd64|arm64) isas=$a ;; both) isas="amd64 arm64" ;; --all) all=--all ;;
+      *) echo "core-kernel native-template-meaning: [check|sample|gaps|cover] [amd64|arm64|both] [--all]" >&2; return 2 ;;
     esac
   done
+  if [ -n "$part$all" ] && { [ $what = cover ] || [ -n "$part" ] && [ "$what$all" != check ]; }; then echo "core-kernel native-template-meaning: sample goes alone, and cover without --all" >&2; return 2; fi
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   mkdir -p "$w"; rm -rf "$w/rows"; mkdir -p "$w/rows"
   template_tool() { arbace_tool -m arbace.kernel.native.template-judge "$@" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing\|case has int tests' >&2); }
-  template_tool unit "$root" "$w/unit.core" $all > "$w/rows.n"; st=$?
+  template_tool unit "$root" "$w/unit.core" $all $part > "$w/rows.n"; st=$?
   read -r p n < "$w/rows.n"
   if [ $st != 0 ] || [ -z "${n:-}" ]; then echo "   FAIL the cases' unit: status $st"; return 1; fi
   template_rows "$fr" "$w/unit.core" 0 "$p" 300 > "$w/answers" 2> "$w/answers.err"; st=$?
@@ -27,8 +30,7 @@ run_template_judge() {
   seq "$p" $((n - 1)) | FR=$fr W=$w xargs -P "$jobs" -I{} bash -c 'template_rows "$FR" "$W/unit.core" {} $(({} + 1)) 60 2>&1 > "$W/rows/{}.out" | head -1 > "$W/rows/{}"'
   # a row that ends has no line, and the judge refuses it
   for ((i = p; i < n; i++)); do [ -s "$w/rows/$i" ] && cat "$w/rows/$i" || echo; done > "$w/faults"
-  for a in $isas; do template_tool "$what" "$root" "$a" "$w/answers" "$w/faults" "$jobs" $all || rc=1; done
-  return $rc
+  template_tool "$what" "$root" "${isas// /,}" "$w/answers" "$w/faults" "$jobs" $all $part
 }
 
 # template_rows FLATRUN UNIT FROM TO SECONDS: the unit's rows from FROM to TO, two numbers of 8 bytes its standard input

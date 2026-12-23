@@ -29257,6 +29257,9 @@ A case is a small function around one operation: a kind of the emitter's set, a 
 - **The points** are 0, 1, -1, the least and the greatest number of the type and their neighbours, equal operands and neighbours, and noise; shift amounts 0, the width less 1, the
   width and the width plus 1; for floats both zeros, NaNs quiet and signaling with a payload, the infinities, the largest finite and the least denormal; for addresses each memory
   window, its two ends, the read-only one, and an address of nothing.
+- **Inside a window's end and across it**: every load, store, copy, fill and wide access, for each width and size, also has a range that starts inside a window and ends one
+  byte past it, and one that starts a byte before it, in each window the mode has and, for what is read, the read-only one (what is written has a range inside that one instead). No
+  window holds such a range whole, so an image's template must leave it to the evaluator's step; an executable's has no windows, and is not asked.
 - **Around it**: a value held in a register while another is made, the operation on either side of `and`, as a branch's condition, and in a loop whose slots the register allocator holds.
 - **The modes**: operands held in registers, in slots, by the allocator; entered as Go enters a function and as native code does; emitted for an image and for an executable (whose
   division traps, whose NaNs are the hardware's and which alone has C's atomic accesses). A case is judged in three of them (one among others in all its own), the kinds with the most points at a third of them in two; `--all` takes every one, and every
@@ -29289,7 +29292,7 @@ entry that no longer occurs fails the check as well. `gaps` prints the present c
 | `template FUNCTION MNEMONIC` | an instruction the emitter's source can write (`arbace.kernel.native.templates` enumerates the same source) that no judged run executed |
 | `record KIND INSN` | a point whose run meets an instruction the meaning table has no record of |
 | `step REASON` | a form that is the evaluator's step alone: the emitter's own refusal |
-| `panic KIND` | a point at which the evaluator itself stops with an internal error |
+| `panic KIND` | a point at which the evaluator itself stops with an internal error (none since narrow unsigned division's cure, 5d09c02070) |
 | `nan KIND` | a NaN whose bits an executable leaves to the processor |
 | `operand KIND` | an operand of a step whose value the judge does not know |
 | `kind KIND` | a kind without a case |
@@ -29323,7 +29326,6 @@ Now (amd64 341 templates of the 879 the enumeration gives, arm64 461 of 882; the
 | a conversion the emitter leaves to the evaluator | 81 forms | 81 forms |
 | a label's address, which only a computed goto uses | 1 kind | 1 kind |
 | an operation the emitter has not the temporaries for | 4 forms | - |
-| the evaluator itself panics: go/arbace/ci/aot.ae's UDiv and URem test the whole divisor for 0 and divide by its low bits; cured elsewhere, out of this list with that cure | 84 points | 84 points |
 | the runtime's long division shifts memory by rcl, which the meaning table has no record of | 389 points | - |
 | the value of a step's operand is another operation's of the case, which the evaluator's record does not have | 16 operands | - |
 | wide arithmetic past 128 bits the emitter leaves to the evaluator | 16 forms | 24 forms |
@@ -29337,10 +29339,12 @@ no case calls is not named as a gap.
 
 ### 48.4 The controls
 
-Fifteen on each instruction set, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
+Eighteen on each instruction set, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
 condition, a shift without its width's mask, a sign extension left out, a temporary not taken, a register no template may write, a register read that was not given, a flag with no
 value, a held operand's slot and the result's slot off by 8, a write to a held value's register and to a variable's, the memory windows' tests always failing (the
-template then asks for a step it has no reason to ask for), an emitter that refuses an operation (a step not listed), a division's trap of the wrong kind. Beside them three changes of the emitter's source were tried by hand on amd64 (2026-12-23): a window's
+template then asks for a step it has no reason to ask for), an emitter that refuses an operation (a step not listed), a division's trap of the wrong kind, the read-only window's end a byte
+late, the test of a range's end left out, a branch on a float `>` taken on equal operands. The last three are faults a reviewer made in the source and the check let pass
+(2026-12-23), until ranges across a window's end and every comparison in a branch were cases. Beside them three changes of the emitter's source were tried by hand on amd64 (2026-12-23): a window's
 branch made unconditional, 76 of 126 `ld` forms wrong; `gen-shift` refusing `<<`, 960 forms not listed; `finish-op!`'s trap always a memory fault, 92 of 4,161 forms wrong.
 
 ### 48.5 What it found
