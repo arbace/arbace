@@ -2517,3 +2517,27 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** core-cures-test 242 checks, each new row failing on the code before; a non-author held the lists that the gate's steps and rotations pass to the scripts against their universes (168 names of C's list among them) and found no false alarm.
 - **Open, named in SPEC §37.7:** repr-haskell lib-check, repr-mlir's eval, synth, runner and bytecode, repr-ocaml native-check; `pyi check --only` compares a method's first word (43 of 48,139 ids have a space).
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:07 UTC: Random LLVM IR modules on every road beside the pinned lli (llvm-diff-1223)
+
+- **What:** `bin/core-kernel llvm-diff` (by hand, no step): ten families of random modules (integers i1 to i128 with flags, poison and freeze, fcmp under fast-math flags, vectors, aggregates, constant expressions, intrinsics, memory, control) run by llvmi, by the direct emission on the evaluator and on ci, and by the composed path; LLVM 23.1.5's lli is the reference. The kept outcomes: test/core/kernel/llvm-diff-kept.tsv, 800 a round. SPEC §56.
+- **Silent faults found and cured:** a vector store whose lane count is no power of two wrote past its store size (three lanes of i8, float, double, ptr) and clobbered what lay there.
+- **Refused before or refused under a wrong name:** the with.overflow intrinsics, saturating adds, subs and shifts now at every width up to 128 by one rule; frem of half, bfloat and fp128, and atomicrmw fadd/fsub/fmax/fmin of a vector, are refused by name; a vector literal's bitcast and a float in a double's hex are literals.
+- **Judged:** --kept at the merge of fa49945162 on arm64: 200 seeds on four roads, none differs from lli (llvmi 189 equal and 11 refused by name, the three others 149 and 51), every planted fault and the control caught, 1,224 s; two readings by non-authors (F1 to F7, then three more), all closed.
+- **Open, named:** x86_fp80 rows need amd64's lli (LD-1).
+- LD-1 to LD-4: built as recommended, not ruled by the user.
+
+## 2026-12-23 21:12 UTC: C++: overloads, conversions and requirement checks answer as g++'s in random programs (cpp-diff-2-1223)
+
+- **What:** the second round of random C++ programs (about 1,000 judged in seven runs, three of them on the core's evaluator and native) and two readings by a non-author. Cured in our front end: wrong values without a word (`c ? e : 300` of an unscoped enumeration; `c ? k : ck` of an int and a const int, a copy; `int *p = f()` of a function returning nullptr_t, f never called; partial specializations over `std::void_t` that matched ill-formed operands), pointer ranking at any level of qualifiers and pointers to members, the narrowing of `<=>`, the category and type of `?:`, a member named through a class held twice, a lambda's function pointer that copied its by-value parameters twice, `int T::*` of a type that is no class, unary operators on classes. SPEC §51.
+- **Judged:** 201 samples generated, no old one's forms moved; seven new samples equal g++ (our IR compiled by the pinned clang); the kept check's 95 lines on ci, the evaluator and native.
+- **Known cost:** 14 lines of the reader's tables, right on main before, are wrong now: each takes an ill-formed expression. They go to the next round, first with `f(&a)` for `f(volatile int (*)[3])` (refused, and beside `f(...)` the wrong overload in silence), a const reference bound to a bit-field, `A::operator int()` by a qualified name, a fold over `Bs::v`, `#__VA_ARGS__`'s space.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:17 UTC: Real C programs' IR through our reader and lowering (llvm-real-1223)
+
+- **What:** zlib's example and minigzip, Lua 5.4.4, the spins and floats.c as the pinned clang writes their IR (54 modules for each of x86_64 and aarch64), read by repr/llvm, lowered by arbace.cpp.lower and run on llvmi, held to the processors' records. SPEC §57.
+- **Cured, each by a row that failed first:** ptrtoaddr; eleven of LLVM's math intrinsics by musl's functions and ldexp's scalar; a getelementptr with a vector index; LLVM's hex integer literals `u0x` and `s0x`, whose value is taken at the type's width.
+- **Refused by name now:** a va_list of another processor than x86_64 (it ended in a fault before).
+- **Judged:** example and minigzip equal on every case, Lua on 15 of 17 (the two others waited for ci's rule for a call's declared types, on main since e85cf8ed76, and come back with llvm-direct-real), floats but for eight lines in two named classes (fptoui of a value that does not fit is poison; ci keeps no floating-point flags). The rows of the merged tree equal on arm64; the golden of the math functions is lli's on amd64 (7,986 lines).
+- Built as recommended, not ruled by the user.
