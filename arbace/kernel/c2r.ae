@@ -998,7 +998,7 @@
     (fnp-t? (:t v)) (list 'match (:e v) (list '=> 'None false) (list '=> '_ true))
     (some? (:c v)) (if (zero? (double (:c v))) false true)
     (float-t? (:t v)) (list '!= (:e v) 0.0)
-    :else (list '!= (:e v) 0)))
+    :else (list '!= (guess-e v) 0))) ; (`(c ? -0x800000000000021 : 1) != 0`: rustc takes the bare numbers for i32s)
 
 (defn- const-of [v] (:c v))
 
@@ -2927,7 +2927,8 @@
   [nm op args]
   (let [[aop generic?] (build/atomic-name nm)
         a (attrs op)
-        obj-c (some-> (get-in a [:c.sub [1] :t]) ct :to ct)
+        ;; (the pointer's C type: the argument form's own, or its operation's: core-diff-1223, no _Bool object was known by the first)
+        obj-c (some-> (or (get-in a [:c.sub [1] :t]) (when-not (fault? "bool-atomic") (some-> (first (operands op)) (->> (get *prod*)) attrs :c.type))) ct :to ct)
         bool? (= :bool (:k obj-c))
         p0 (first args)
         r0 (when-not (= :fence aop) (if (ptr-t? (:t p0)) (:ptr (:t p0)) (machine! :atomic (str nm " of a non-pointer"))))
@@ -2961,6 +2962,8 @@
             out (fn [e] (if bool? (list 'as e 'u8) e))
             orders! (fn [vs] (doseq [v vs] (when (:fx v) (add! (list :semi (:e v))))))
             rd (fn [pe] (let [t (fresh! "o")] (add! (list 'let t (in-unsafe (list '* pe)))) t))
+            ;; a generic form's value read at its pointer, a _Bool's as the bool AtomicBool takes
+            grd (fn [pe] (let [x (rd pe)] (if bool? (list '!= x 0) x)))
             wr! (fn [pe e] (add! (in-unsafe (list '= (list '* pe) e))))
             keep (fn [e] (let [t (fresh! "o")] (add! (list 'let t e)) t))
             fin (fn [e t] {:e (apply list 'do (concat @stmts [e])) :t t :fx true})
@@ -2975,22 +2978,22 @@
           :fence (do (orders! args) (add! (list 'core.sync.atomic/fence SC)) (void))
           :load (if generic?
                   (let [pa (ptr-of p0) ra (ptr-of (second args))]
-                    (orders! (drop 2 args)) (wr! ra (at pa '.load)) (void))
+                    (orders! (drop 2 args)) (wr! ra (out (at pa '.load))) (void))
                   (let [pa (ptr-of p0)] (orders! (rest args)) (fin (out (at pa '.load)) r)))
           :store (if generic?
                    (let [pa (ptr-of p0) va (ptr-of (second args))]
-                     (orders! (drop 2 args)) (add! (at pa '.store (rd va))) (void))
+                     (orders! (drop 2 args)) (add! (at pa '.store (grd va))) (void))
                    (let [pa (ptr-of p0) v (val (second args))]
                      (orders! (drop 2 args)) (add! (at pa '.store (:e v))) (void)))
           :xchg (if generic?
                   (let [pa (ptr-of p0) va (ptr-of (second args)) ra (ptr-of (nth args 2))]
                     (orders! (drop 3 args))
-                    (let [old (keep (at pa '.swap (rd va)))] (wr! ra old) (void)))
+                    (let [old (keep (at pa '.swap (grd va)))] (wr! ra (out old)) (void)))
                   (let [pa (ptr-of p0) v (val (second args))]
                     (orders! (drop 2 args)) (fin (out (at pa '.swap (:e v))) r)))
           ;; C's compare-exchange: the expected value read, the exchange; on failure the current value written to *expected
           :cas (let [pa (ptr-of p0) ea (ptr-of (second args))
-                     d (if generic? (rd (ptr-of (nth args 2))) (:e (val (nth args 2))))
+                     d (if generic? (grd (ptr-of (nth args 2))) (:e (val (nth args 2))))
                      ex (rd ea)
                      ex (if bool? (list '!= ex 0) ex)]
                  (orders! (drop 3 args))
@@ -3834,10 +3837,18 @@
 
 (defn- or-pat [ps] (if (= 1 (count ps)) (first ps) (apply list (symbol "|") ps)))
 
+(defn- switch-type
+  "The Rust type of a switch over a value of type t with these labels: C promotes the value, so a char's with a case no char holds
+  (255 of a signed one) is an i32's, else that case would be another's (-1): core-diff-1223. C2R_FAULT switch-narrow: t."
+  [t labels]
+  (cond (= 'bool t) 'i32
+        (and (contains? '#{i8 u8 i16 u16} t) (not (fault? "switch-narrow")) (not= (case-pats labels t) (case-pats labels 'i32))) 'i32
+        :else t))
+
 (defn- switch-stmts [op]
   (let [[x] (mapv take-val (operands op))
-        t (if (= 'bool (:t x)) 'i32 (:t x))
-        x (to-int x t)
+        t (switch-type (:t x) (filter #(#{"scf.case" "scf.default"} (oname %)) (region-ops (first (regions op)))))
+        x (if (= t (:t x)) x (conv x t))
         _ (when-not (int-t? t) (machine! :type "a switch on no integer"))
         items (region-ops (first (regions op)))
         label? #(#{"scf.case" "scf.default"} (oname %))
@@ -3859,6 +3870,8 @@
         jump-end? #(contains? #{"scf.break" "scf.continue" "core.return" "cf.br"} (some-> (last %) oname))
         clean (every? (fn [[_ body]] (jump-end? body)) (butlast groups))
         sel (if (some? (:c x)) (lit-form (:c x) t) (guess-e x))
+        ;; (printed with its type: rustc takes a bare number for an i32, its overflowing_literals; core-diff-1223)
+        sel1 (if (and (some? (:c x)) (not= t 'i32)) (typed-lit x) sel)
         ;; K3-S7, an object alone: a switch on a constant (`switch (sizeof(*(p)))`, the kernel's xchg by size) its one live group,
         ;; as gcc drops the others: their asm statements hold operands of another size, which no assembler takes
         live (when (and (:object *p*) (integer? (:c x)) (not (fault? "switch-dead"))
@@ -3884,7 +3897,7 @@
                             [ps (list '=> (if (= [:default] ps) '_ (or-pat ps)) (apply list 'do stmts))])))
               arms (concat (remove #(= [:default] (first %)) arms) (filter #(= [:default] (first %)) arms))
               arms (if (some #(= [:default] (first %)) arms) arms (concat arms [[[:default] (list '=> '_ (list 'do))]]))
-              m (apply list 'match sel (map second arms))]
+              m (apply list 'match sel1 (map second arms))]
           [(if (label-used? S) (list 'do (list 'quote (symbol S)) m) m)])
         ;; fallthrough: case k's statements after the labelled block its pattern breaks out of
         (let [gl (vec (for [_ groups] (label! "g")))
@@ -3897,7 +3910,7 @@
                                   (machine! :cleanup "a case falls through in the scope of an object with a cleanup"))
                                 ss)))
               ;; inner is (do 'g0 (do 'g0 match) body0)...: rebuild without the doubled first block
-              inner (loop [i 0 acc (list 'do (list 'quote (symbol (gl 0))) (apply list 'match sel arms))]
+              inner (loop [i 0 acc (list 'do (list 'quote (symbol (gl 0))) (apply list 'match sel1 arms))]
                       (if (= i (count groups)) acc
                           (recur (inc i) (if (< (inc i) (count groups))
                                            (apply list 'do (list 'quote (symbol (gl (inc i)))) acc (bodies i))
@@ -4339,6 +4352,7 @@
       "scf.continue" [(jump :continue)]
       "scf.if" (let [[c] (mapv take-val (operands op))
                      [r1 r2] (regions op)
+                     used0 (:used @*f*)
                      t (block-stmts (region-ops r1))
                      e (when r2 (block-stmts (region-ops r2)))
                      eops (when r2 (region-ops r2))
@@ -4349,7 +4363,8 @@
                                  (apply list 'else (first e))
                                  :else (apply list 'else e))]
                  (if (and (some? (:c c)) (empty? e) (zero? (double (:c c))))
-                   []
+                   ;; (a label only its statements broke to is used no more: rustc's unused_labels)
+                   (do (swap! *f* assoc :used used0) [])
                    [(apply list 'if (cnd c) (concat t (when else-form [else-form])))]))
       "scf.for" (loop-stmts op)
       "scf.switch" (switch-stmts op)
@@ -5044,8 +5059,8 @@
                          (concat init [[:label Lt]] body [[:label Lc]] cstmts (d-test cv true Lt) [[:label Lb]])
                          (concat init [[:label Lt]] cstmts (d-test cv false Lb) body [[:label Lc]] step [(list 'c2r$goto Lt) [:label Lb]]))))
       "scf.switch" (let [[x] (mapv take-val (operands op))
-                         t (if (= 'bool (:t x)) 'i32 (:t x))
-                         x (to-int x t)
+                         t (switch-type (:t x) (owned-cases op))
+                         x (if (= t (:t x)) x (conv x t))
                          _ (when-not (int-t? t) (machine! :type "a switch on no integer"))
                          cases (owned-cases op)
                          ls (mapv (fn [_] (dlabel!)) cases)
@@ -5053,7 +5068,7 @@
                          _ (swap! *f* update :dcases into (map (fn [c l] [(:id (k/op-opts c)) l]) cases ls))
                          pats (mapv #(first (case-pats [%] t)) cases)
                          dflt (some (fn [[p l]] (when (= :default p) l)) (map vector pats ls))
-                         sel (if (some? (:c x)) (lit-form (:c x) t) (guess-e x))
+                         sel (cond (nil? (:c x)) (guess-e x) (= t 'i32) (lit-form (:c x) t) :else (typed-lit x)) ; (typed: switch-stmts)
                          m (apply list 'match sel (concat (for [[p l] (map vector pats ls) :when (not= :default p)] (list '=> p (list 'c2r$goto l)))
                                                           [(list '=> '_ (list 'c2r$goto (or dflt Lb)))]))
                          body (binding [*frames* (conj *frames* {:kind :switch :dbreak Lb})] (d-scoped (block-stmts (region-ops (first (regions op))))))]

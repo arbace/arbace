@@ -279,7 +279,7 @@
       (= from g) v
       (or (cx-of g) (cx-of from)) (cx-conv v g)
       (and (or (wide-g? g) (wide-g? from)) (not= from :bool)) (conv-wide v g)
-      (= from :bool) (conv {:e (list 'b2i (:e v)) :g 'int32 :s (:s v) :reads (:reads v) :call? (:call? v) :mem? (:mem? v) :writes (:writes v) :memw? (:memw? v) :b2i true} g)
+      (= from :bool) (conv {:e (list 'b2i (:e v)) :g 'int32 :s (:s v) :reads (:reads v) :call? (:call? v) :mem? (:mem? v) :writes (:writes v) :memw? (:memw? v)} g)
       (contains? v :c)
       (let [c (:c v)]
         (cond
@@ -649,6 +649,8 @@
   "A place's value: a variable, an element or a field, or crt's load (the place's own values' statements first)."
   [p]
   (when-not (:g p) (machine! "an aggregate read whole"))
+  ;; (:truth: the expression of a _Bool object's value, 0 or 1: conv-ct)
+  ((fn [v] (if (and (:ct p) (= :bool (:k (chk/unq (:ct p))))) (assoc v :truth (:e v)) v))
   (case (:place p)
     :mem (let [a (:addr p)]
            (merge (merge-flags [a]) {:e (mem-read (:g p) (:bits p) (:e a)) :g (:g p) :s (vec (:s a)) :mem? true}))
@@ -661,7 +663,17 @@
           (merge (merge-flags ivs) {:e (place-expr (place-with p es)) :g (:g p) :s s :reads (into #{(:root p)} (mapcat :reads ivs))
                                     :gread? (shared? p)}))
     :cpart (let [z (place-read (:base p))] (assoc z :e (list (:part p) (:e z)) :g (:g p)))
-    :uword (let [w (place-read (:base p))] (assoc w :e (uword-member (:e w) (:g p)) :g (:g p)))))
+    :uword (let [w (place-read (:base p))] (assoc w :e (uword-member (:e w) (:g p)) :g (:g p))))))
+
+(defn- conv-ct
+  "v converted to scalar C type ct as an initializer's: a _Bool is v != 0, no low byte of it (core-diff-1223; an assignment's and a
+  scalar's own conversion cstruct writes itself). Fault (test/core/kernel/c-bool-roads.c): bool-low, the low byte."
+  [v ct]
+  (let [g (gtype ct)]
+    (cond
+      (or (not= :bool (:k (chk/unq ct))) (= :bool (:g v)) (and (:truth v) (= (:truth v) (:e v))) (fault? "bool-low")) (conv v g)
+      (and (contains? v :c) (number? (:c v))) (assoc (lit-val (if (zero? (:c v)) 0 1) g) :s (:s v))
+      :else (conv (assoc v :e (cnd v) :g :bool) g))))
 
 (defn- place-write
   "The statement writing value expression e (of the place's Go type) into the place, its own values' expressions plain."
@@ -2496,7 +2508,7 @@
   (let [u (chk/unq t)]
     (cond (#{:struct :union} (:k u)) (if (and (:g v) (= (:g v) (place-g u))) v (machine! "an aggregate initialized from a value of another type"))
           (vec-info u) (vec-bits (if (vec-of v) v (machine! "a vector initialized from no vector")) t)
-          (scalar? u) (do (when (or (:init-list v) (nil? (:g v))) (machine! "a scalar initialized from no value")) (rounded (conv v (gtype u))))
+          (scalar? u) (do (when (or (:init-list v) (nil? (:g v))) (machine! "a scalar initialized from no value")) (rounded (conv-ct v u)))
           :else (machine! "an initializer of " (pr-str (:k u))))))
 
 (defn- init-expr
@@ -2923,7 +2935,7 @@
                    ;; slot does (hoist-decls)
                    (nil? init) (list ::decl (with-meta sym {:tag g ::noinit true}) (zero-of g))
                    (zero-init? init ct) (list ::decl (with-meta sym {:tag g}) (zero-of g))
-                   (and (not agg?) (or (go-const? init) (:cc init))) (list ::decl (with-meta sym {:tag g}) (:e (conv init g)))
+                   (and (not agg?) (or (go-const? init) (:cc init))) (list ::decl (with-meta sym {:tag g}) (:e (if (scalar? (chk/unq ct)) (conv-ct init ct) (conv init g))))
                    :else (list ::decl (decl-g! sym g) ie))]
         (cond-> (conj (into (vec vs) is) decl)
           top? (conj (list ::vla-down (let [es (csize (:of u))] (room-size (if (= 1 es) vn (list '* vn es)) (obj-align (:c.res a) ct)))))
@@ -2995,6 +3007,11 @@
   the first."
   [v ops]
   (let [g (if (= :bool (:g v)) 'int32 (:g v))
+        ;; C promotes the value: a char's switch with a case no char holds (255) is an int's, else that case would be another's (-1).
+        ;; Fault (c-small-types.c): switch-narrow, the char's
+        g (if (and ('#{int8 uint8 int16 uint16} g) (not (fault? "switch-narrow"))
+                   (some (fn [labs] (some #(and (= 'scf.case (op-nm %)) (not= (case-values % 'int32) (case-values % g))) labs)) (own-cases ops)))
+            'int32 g)
         v (conv v g)
         [s [e]] (seqv [v])
         e (if (go-const? v) (list 'conv g e) e) ; Go's constant alone is an int, a uint64's past one refused

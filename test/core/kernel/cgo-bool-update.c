@@ -1,8 +1,11 @@
 /* A _Bool's compound assignment, ++ and -- store value != 0, not the value's low byte (core-diff-1223, SPEC §50): a parameter's, a
-   static's, a member's, a bit-field's, a pointer's. Fault bool-byte. */
+   static's, a member's, a bit-field's, a pointer's, an _Atomic one's; and a static's initializer an address (c2r refuses these two by name). Fault
+   bool-byte. */
 #include <stdio.h>
 static _Bool gb;
 static struct { _Bool m; _Bool b : 1; } gs;
+static _Bool address = &gb;
+static _Atomic _Bool at;
 
 static int mul(_Bool v, int n) { v *= n; return v; }
 static int add(_Bool v, int n) { v += n; return v; }
@@ -21,5 +24,6 @@ int main(void) {
   --gb; printf(" %d\n", gb);
   gs.m = 1; gs.m *= 512; gs.b |= 2; printf("%d %d", gs.m, gs.b);
   gs.b++; gs.m--; printf(" %d %d\n", gs.m, gs.b);
+  at = add(0, 256) * 512; printf("%d", at); at = 0; at += 256; printf(" %d", at); at++; printf(" %d %d\n", at, address);
   return 0;
 }
