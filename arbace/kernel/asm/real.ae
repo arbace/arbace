@@ -1,0 +1,124 @@
+(ns arbace.kernel.asm.real
+  "Whole programs as machine code (CRS23 mach-real-arm64, doc/core/SPEC.md §47.11): a real program's assembler text (a compiler's, at its
+  pin, on another host) assembled and linked here with musl's libc.a and libgcc.a as an archive's members are taken (the members that
+  define what is still undefined, until none is), lowered whole by the meaning table with the command line from the evaluator's
+  (arbace.kernel.asm.run's *arguments*), and each of its functions lowered alone for the census: lowered, or refused by its class and
+  reason. Nothing here runs a program: bin/lib/core/mach-real runs the executable on this processor and its unit on the evaluator,
+  with the same arguments, input and files, and compares them."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.asm :as asm]
+            [arbace.kernel.asm.flat :as flat]
+            [arbace.kernel.asm.run :as run]
+            [arbace.kernel.asm.meaning :as m]
+            [arbace.kernel.c :as c]
+            [arbace.asm.ar :as ar]
+            [arbace.asm.elf :as elf]
+            [arbace.asm.link :as link]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- bytes-of ^bytes [f] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str f)))))
+(defn- now ^long [] (System/nanoTime))
+(defn- ms [^long t0] (quot (- (now) t0) 1000000))
+
+(defn- defined "The global and weak names O defines." [o]
+  (set (for [y (:symbols o) :when (and (not= 0 (:bind y)) (not= 0 (:shndx y)) (seq (:name y)))] (:name y))))
+(defn- wanted "The global names O uses and does not define (a weak one pulls no member, as lld)." [o]
+  (set (for [y (:symbols o) :when (and (= 1 (:bind y)) (= 0 (:shndx y)) (seq (:name y)))] (:name y))))
+
+(defn objects
+  "The objects of a link, [[LABEL BYTES] ...]: FIRST (the start files and the program's, in order), then the members of ARCHIVES that define what
+  is undefined, each archive in turn and again until no member is taken (lld's rule for archives without --start-group, repeated), then LAST."
+  [first archives last]
+  (let [read (fn [[l b]] [l b (elf/read-object b)])
+        firsts (mapv read first) lasts (mapv read last)
+        members (vec (for [a archives [l b] (ar/objects a)] (read [l b])))
+        by (reduce (fn [m [i [_ _ o]]] (reduce #(update %1 %2 (fnil identity i)) m (defined o))) {} (map-indexed vector members))]
+    (loop [taken [] have (into #{} (mapcat #(defined (nth % 2))) (concat firsts lasts)) want (into #{} (mapcat #(wanted (nth % 2))) (concat firsts lasts)) seen #{}]
+      (let [need (remove have want) is (distinct (keep by need)) is (remove seen is)]
+        (if (empty? is)
+          (vec (map (fn [[l b]] [l b]) (concat firsts (map members taken) lasts)))
+          (let [os (map members is)]
+            (recur (into taken is) (into have (mapcat #(defined (nth % 2))) os) (into want (mapcat #(wanted (nth % 2))) os) (into seen is))))))))
+
+(defn build
+  "The static executable OUT of the assembler files SS for crop CROP, linked as gcc -static links: crt1.o, crti.o, the program, libc.a and
+  libgcc.a, crtn.o (LIB the directory of the first three and libc.a, GCC libgcc.a's). Returns {:ms :objects N :bytes N} or throws."
+  [crop out lib gcc ss]
+  (let [isa (asm/isa-of crop) t0 (now)
+        assemble (requiring-resolve (symbol (str "arbace.asm." (:arch-dir isa) ".obj") "assemble-file"))
+        os (vec (for [s ss :let [r (assemble s {})]]
+                  (if (:bytes r) [s (:bytes r)] (throw (ex-info (str s ": not assembled: " (or (:error r) (:what r) (pr-str (dissoc r :bytes)))) {})))))
+        f (fn [n] [(str lib "/" n) (bytes-of (str lib "/" n))])
+        ins (objects (concat [(f "crt1.o") (f "crti.o")] os) [(str lib "/libc.a") (str gcc "/libgcc.a")] [(f "crtn.o")])
+        r (binding [link/*arch* (#'run/link-arch isa)] (link/link ins))]
+    (if-let [b (:bytes r)]
+      (do (java.nio.file.Files/write (.toPath (java.io.File. (str out))) ^bytes b (make-array java.nio.file.OpenOption 0))
+          (.setExecutable (java.io.File. (str out)) true)
+          {:ms (ms t0) :objects (count ins) :bytes (alength ^bytes b)})
+      (throw (ex-info (str "not linked: " (or (:error r) (str (:unsupported r) " " (:what r)))) {})))))
+
+(defn- lines-of "The lines of the file F, by its newlines." ^long [f]
+  (with-open [in (java.io.BufferedInputStream. (java.io.FileInputStream. (str f)) 1048576)]
+    (let [buf (byte-array 1048576)]
+      (loop [n 0]
+        (let [k (.read in buf)]
+          (if (neg? k) n (recur (+ n (long (loop [i 0 c 0] (if (< i k) (recur (inc i) (if (= 10 (aget buf i)) (inc c) c)) c)))))))))))
+
+(defn lower
+  "The executable FILE of crop CROP lowered whole, its command line the evaluator's, into OUT (a unit's text): {:ms :lines :bytes :functions}
+  or {:refused CLASS :why TEXT :ms}. The functions' code is made, raised and written one function at a time (flat/*streamed*,
+  c/raise-into), into a file of its own beside OUT, then a second has the header and the body and is renamed OUT, whole or not at all. OUT is
+  deleted first: after a refusal, a full disk or a kill there is no unit, an earlier run's no more than a part of this one's. The text is
+  the same as c/raise and k/print-unit's of the whole."
+  [root crop file out]
+  (let [isa (asm/isa-of crop) t0 (now)
+        table (read-string (slurp (str root "/test/core/mach/" (:arch-dir isa) ".edn")))
+        nm (.getName (java.io.File. (str file)))
+        to (.getAbsoluteFile (java.io.File. (str out)))
+        _ (java.nio.file.Files/deleteIfExists (.toPath to))
+        body (java.io.File/createTempFile "body-" ".tmp" (.getParentFile to)) whole (java.io.File/createTempFile "unit-" ".tmp" (.getParentFile to))]
+    (try
+      (let [{:keys [commands codes entries]} (binding [run/*arguments* true flat/*streamed* true] (run/commands crop (bytes-of file) table))
+            header (with-open [w (java.io.BufferedWriter. (java.io.OutputStreamWriter. (java.io.FileOutputStream. body) "UTF-8") 1048576)]
+                     (c/raise-into (fn [] (mapcat #(if (= % :codes) (codes) [%]) commands)) (str nm ".nodes") {:crop :c :nodes nm} w))]
+        (with-open [o (java.io.BufferedOutputStream. (java.io.FileOutputStream. whole) 1048576)]
+          (.write o (.getBytes ^String header "UTF-8"))
+          (java.nio.file.Files/copy (.toPath body) o))
+        (java.nio.file.Files/move (.toPath whole) (.toPath to)
+                                  (into-array java.nio.file.CopyOption [java.nio.file.StandardCopyOption/ATOMIC_MOVE java.nio.file.StandardCopyOption/REPLACE_EXISTING]))
+        {:ms (ms t0) :bytes (.length (java.io.File. (str out))) :lines (lines-of out) :functions (count entries)})
+      (catch arbace.lang.ExceptionInfo e
+        (if-let [cl (:asm/class (ex-data e))] {:refused (name cl) :why (.getMessage e) :ms (ms t0)} (throw e)))
+      (finally (.delete body) (.delete whole)))))
+
+(defn census
+  "The instructions of the executable FILE whose record has no row in crop CROP's table, by function: [[FUNCTION RECORD COUNT] ...], and the
+  functions' count, {:rows ROWS :functions N :instructions N}. Lowering a program refuses at the first; this says all that a whole program
+  lacks of the table, before any other refusal is met (a function lowered alone lowers all that it calls: too slow for a real program)."
+  [root crop file]
+  (let [isa (asm/isa-of crop) t (m/read-table (str root "/test/core/mach/" (:arch-dir isa) ".edn"))
+        o (elf/read-object (bytes-of file)) u (asm/lower crop (asm/sections o)) code (flat/code-of isa u)
+        fns (vec (sort-by :value (filter #(and (= 2 (:type %)) (get (:insns code) (:value %))) (:symbols o))))
+        starts (java.util.TreeMap. ^java.util.Map (into {} (for [y fns] [(long (:value y)) (:name y)])))
+        fn-of (fn [a] (if-let [e (.floorEntry starts (long a))] (.getValue e) "-"))
+        lacking (for [[a x] (:insns code) :let [r (:insn x)] :when (and r (not (contains? (:rows t) r)))] [(fn-of a) r])]
+    {:rows (vec (sort (for [[[g r] n] (frequencies lacking)] [g r n]))) :functions (count fns) :instructions (count (:insns code))}))
+
+(defn -main
+  "build CROP OUT LIB GCC FILE.s ...: the static executable OUT (`build`)
+  lower ROOT CROP FILE OUT: FILE lowered whole into OUT (`lower`), its measures printed as one line of EDN; a refusal's
+                             class and reason, and status 3
+  census ROOT CROP FILE OUT: `census`' rows in OUT, by record the count and the functions printed"
+  [& [verb a b c d & more]]
+  (case verb
+    "build" (prn (build (keyword a) b c d more))
+    "lower" (let [r (lower a (keyword b) c d)] (prn r) (flush) (when (:refused r) (System/exit 3)))
+    "census" (let [{:keys [rows functions instructions]} (census a (keyword b) c)]
+               (spit (str d) (str/join (for [r rows] (str (str/join "\t" r) "\n"))))
+               (println (str functions " functions, " instructions " instructions; " (count (distinct (map first rows))) " functions with a record of no row"))
+               (doseq [[r n] (sort-by (comp - val) (reduce (fn [m [_ r c]] (update m r (fnil + 0) c)) {} rows))]
+                 (println (str n "\t" r "\t" (str/join " " (sort (distinct (for [[g r2] rows :when (= r r2)] g))))))))
+    (do (println "usage: arbace.kernel.asm.real build | lower | census") (System/exit 2)))
+  (shutdown-agents))

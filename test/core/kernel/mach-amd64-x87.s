@@ -1,11 +1,11 @@
-# amd64 on the flat dialect (doc/core/SPEC.md §46.4): x87's control word read. The meaning table has it, the lowering has none of x87's state yet: refused.
+# amd64 on the flat dialect (doc/core/SPEC.md §46.4): a sine by x87. The manual bounds its error and gives no value: refused by name.
 # exit: 0
 	.text
 	.globl	_start
 _start:
-	subq	$16, %rsp
-	fnstcw	(%rsp)
-	movzwl	(%rsp), %edi
-	subl	$0x37f, %edi
+	fldpi
+	fsin
+	fstp	%st(0)
+	xorl	%edi, %edi
 	movl	$60, %eax
 	syscall

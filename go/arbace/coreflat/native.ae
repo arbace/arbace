@@ -6,6 +6,7 @@
 ;; windows, a return of a value) runs the evaluator's own step of the operation, then the code resumes. A command the image
 ;; refuses, or the loader cannot take, keeps the evaluator's body. This file is the ISA-neutral half (CR12-A11 (a)).
 (in-ns 'go.arbace.coreflat) (go/file "native.go" :doc "coreflat: CR12's pilot (doc/core/BACKEND-PILOT.md): a native image checked by its ISA's decoder, mapped in process,\nits functions run as code commands' bodies over CR3's frame, each exit the evaluator's own step of the operation.\n" :imports [
+    [sha256 "crypto/sha256"]
     [binary "encoding/binary"]
     [hex "encoding/hex"]
     [fmt "fmt"]
@@ -162,7 +163,19 @@
 
 (go/var ^{:tag uint64 :doc "PollBudget is the countdown each entry starts from: pollBudget (tools/flatrun --native-poll-budget sets another, the\nprobe's control).\n"} PollBudget pollBudget)
 
+(go/func yieldEdges "yieldEdges is the back edges a poll's yield stands for, PollBudget, at most 2^30 (the probe's control sets 2^64-1).\n" ^int []
+  (when (> PollBudget (<< 1 30))
+    (return (<< 1 30)))
+  (return (conv int PollBudget)))
+
 (go/var ^{:tag bool :doc "YieldGosched: a yield calls runtime.Gosched (tools/flatrun --native-yield return clears it, the probe's\ncomparison).\n"} YieldGosched true)
+
+(go/func textHeld "textHeld is an image's text without its last line, `sha256 HEX`, which must be the SHA-256 of the lines before it (the emitter writes it).\nA text cut short, or changed anywhere, is refused before a line of it is read.\n" [^string text] :results [string error]
+  (let [at (+ (strings/LastIndex (strings/TrimSuffix text "\n") "\n") 1)
+        sum (sha256/Sum256 (conv (slice byte) (subslice text 0 at)))]
+    (when (!= (subslice text at) (+ "sha256 " (hex/EncodeToString (subslice sum 0)) "\n"))
+      (return "" (fmt/Errorf "native: a text image whose last line is not the SHA-256 of the lines before it: changed, cut short, or an earlier emitter's")))
+    (return (subslice text 0 at) nil)))
 
 (go/func ParseNative "ParseNative reads a native image's text.\n" [^string text] :results [(* NativeImage) error]
   (let [im (addr (lit NativeImage :Fns (lit (map int (* nativeFn))) :callees -1))
@@ -175,6 +188,10 @@
       (and (> (len ls) 0) (or (== (aget ls 0) "arbace-native 1 arm64") (== (aget ls 0) "arbace-native 2 amd64")))
       (return nil (fmt/Errorf "native: %q: an image of an earlier format (a native call's record of 6 words, before queue 819's 7); this loader reads arbace-native 3 (arm64) or 4 (amd64)" (aget ls 0)))
       :else (return nil (fmt/Errorf "native: not an image of arm64 (arbace-native 3) or amd64 (arbace-native 4)")))
+    (let [(values held err) (textHeld text)]
+      (when (!= err nil)
+        (return nil err))
+      (set! ls (strings/Split held "\n")))
     (range [i l (subslice ls 1)]
       (let [fs (strings/Fields l)]
         (when (== (len fs) 0)
@@ -845,6 +862,10 @@
                       (moveStack)))
                   (do
                     (inc! (.-Yields cur))
+                    ;; with threads or a timer, a yield is its PollBudget back edges, each counted as the interpreter counts
+                    ;; them (ci's BackEdges; crt-signals-1223, atomic-spin-1223): a native loop with no call, spinning on a flag
+                    ;; another thread or a handler sets, lets it run
+                    (ci/BackEdges t (yieldEdges))
                     (when YieldGosched
                       (runtime/Gosched))
                     (when NativeStackMove

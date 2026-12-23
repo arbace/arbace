@@ -119,6 +119,14 @@
   CP160 (b) so are atexit, at_quick_exit and __cxa_atexit (cx$atexit, cx$at_quick_exit, cx$cxa_atexit), as to exit-time handlers."
   {"main" "cx$main" "pthread_create" "cx$pthread_create" "atexit" "cx$atexit" "at_quick_exit" "cx$at_quick_exit" "__cxa_atexit" "cx$cxa_atexit"})
 
+(defn runtime-name
+  "The name the runtime's layer gives the global S, or nil. DEFINED: the module defines S. __cxa_thread_atexit (a thread_local
+  object's destructor, called from a pthread key's by musl, where nothing asks the flag: llvm-composed-1223) is the layer's
+  cx$cxa_thread_atexit in a program that unwinds, but not where it is defined: it is libsupc++'s own, lowered (atexit_thread.cc)."
+  [^String s defined unwinds]
+  (or (runtime-renames s)
+      (when (and unwinds (not defined) (= s "__cxa_thread_atexit")) "cx$cxa_thread_atexit")))
+
 (def ^:private refused-externals {})
 
 (def builtin-externals
@@ -721,6 +729,39 @@
          :fns (if (and (seq? init) ('#{array struct packed} (first init)))
                 (mapv (fn [[et ev]] (entry ev et)) (rest init))
                 [(entry init t)])}))))
+
+(declare fn-sig)
+
+(defn structors
+  "The functions a module has run before main and at exit, in the order its object's .init_array and .fini_array hold them (the
+  module's globals' order, llvm.global_ctors' and _dtors' at their own places: llc writes each global where it stands):
+  [{:name NAME :dtor BOOL :prio P :fn FN} ...], NAME the wrapper that calls FN and then cx$uncaught when the pending flag is
+  set. The one text of that order, for C's lowering here (each a constructor or destructor of C, which ci's builder puts in the
+  arrays) and for the direct emission (arbace.kernel.llvm.emit, the same entries in its fragment); the link sorts them by
+  priority (arbace.c.build's cdtor-arrays!)."
+  [forms]
+  (let [special #{"llvm.global_ctors" "llvm.global_dtors" "llvm.used" "llvm.compiler.used" "llvm.global.annotations"}
+        globals (into {} (for [f forms :when (#{'llvm/global 'llvm/declare 'llvm/define 'llvm/alias} (first f))
+                               :let [s (gname-str (second f))] :when (not (special s))]
+                           [s (if (#{'llvm/declare 'llvm/define} (first f)) {:kind :fn :sig (fn-sig f)} {:kind :var})]))
+        ;; the list of a global whose value is zeroinitializer is empty, and an entry of a null function (or a zeroinitializer) ends
+        ;; it, the rest never run, as llc writes them (AsmPrinter's preprocessXXStructorList, "null terminator, skip the rest";
+        ;; clang 23.1.5's programs)
+        entries (fn [f] (let [init (nth f 3)]
+                          (when (seq? init) (take-while (fn [[_ e]] (and (seq? e) (not= 'null (second (nth e 2))))) (rest init)))))
+        listed (fn [f w dtor] (for [[i [_ [_ [_ prio] [_ fv]]]] (map-indexed vector (entries f))
+                                    :let [s (gname-str fv)] :when (get globals s)]
+                                {:name (str "cx$" w "$" i) :dtor dtor :prio prio :fn s}))
+        n (atom -1)]
+    (vec (mapcat (fn [f]
+                   (case (gname-str (second f))
+                     "llvm.global_ctors" (listed f "ctor" false)
+                     "llvm.global_dtors" (listed f "dtor" true)
+                     (when-let [{:keys [dtor prio fns]} (section-entries f globals)]
+                       (let [i (swap! n inc)]
+                         (for [[j s] (map-indexed vector fns) :when (not= "rf-init-array" *fault*)]
+                           {:name (str "cx$" (if dtor "fini" "init") "$" i "$" j) :dtor dtor :prio prio :fn s})))))
+                 (filter #(= (first %) 'llvm/global) forms)))))
 
 (defn cinit
   "A global's initializer as a C initializer."
@@ -1740,17 +1781,12 @@
         ;; another data layout: refused, but for ci a module that observes nothing the two layouts lay out otherwise (small-tails)
         _ (when (and dl (not= dl expected-layout) (not (and *ci* (layout-neutral? forms types dl))))
             (refuse :datalayout "the data layout " dl))
-        ctors (some #(when (and (= (first %) 'llvm/global) (= (gname-str (second %)) "llvm.global_ctors")) %) forms)
-        ctor-list (when ctors (vec (for [[_ [_ [_ prio] [_ fv]]] (rest (nth ctors 3))] [(gname-str fv) prio])))
-        ;; llvm.global_dtors (C's __attribute__((destructor)); llvmi's ExecutionEngine tests): each a C destructor that calls the function
-        dtors (some #(when (and (= (first %) 'llvm/global) (= (gname-str (second %)) "llvm.global_dtors")) %) forms)
-        dtor-list (when dtors (vec (for [[_ [_ [_ prio] [_ fv]]] (rest (nth dtors 3))] [(gname-str fv) prio])))
         special #{"llvm.global_ctors" "llvm.global_dtors" "llvm.used" "llvm.compiler.used" "llvm.global.annotations"}
         globals (into {} (for [f forms
                                :when (#{'llvm/global 'llvm/declare 'llvm/define 'llvm/alias} (first f))
                                :let [s (gname-str (second f))]
                                :when (not (special s))]
-                           (let [rn (runtime-renames s)
+                           (let [rn (runtime-name s (not= 'llvm/declare (first f)) (not *ci*))
                                  bi (and (= (first f) 'llvm/declare) (builtin-externals s))
                                  [c asm] (cond rn [(symbol rn) nil] bi [(symbol s) nil] :else (c-global-name s))]
                              [s {:c c :asm asm :builtin (boolean bi) :kind (if (#{'llvm/global 'llvm/alias} (first f)) :var :fn) :form f
@@ -1815,41 +1851,17 @@
                               ;; for the virtual flag (clang aligns every function at 16; gcc -O0 does not)
                               m (linkage-meta o (:asm info) [['aligned (max 2 (long (or (:align o) 2)))]])]
                           (lower-define f (assoc info :c-decl (with-meta (:c info) m))))))
-            ;; llvm.global_ctors: each a C constructor that calls the function and then, as a throw that leaves a dynamic
-            ;; initializer terminates, calls cx$uncaught when the pending flag is set (review 007's finding 9): no later
-            ;; constructor and no main runs with an exception in flight
-            ctor-defs (vec (for [[i [s prio]] (map-indexed vector ctor-list) :let [info (get globals s)] :when info]
-                             (list 'c/defn (with-meta (symbol (str "cx$ctor$" i))
-                                             {:static true :c/decl-attrs [(list '__attribute__ (if (= prio 65535) 'constructor ['constructor prio]))]})
-                                   (with-meta ['void] {:tag 'void})
-                                   (list (:c info))
-                                   '(when cx$pending (cx$uncaught)))))
-            dtor-defs (vec (for [[i [s prio]] (map-indexed vector dtor-list) :let [info (get globals s)] :when info]
-                             (list 'c/defn (with-meta (symbol (str "cx$dtor$" i))
-                                             {:static true :c/decl-attrs [(list '__attribute__ (if (= prio 65535) 'destructor ['destructor prio]))]})
-                                   (with-meta ['void] {:tag 'void})
-                                   (list (:c info))
-                                   '(when cx$pending (cx$uncaught)))))
-            ;; item 226: a global in .init_array or .fini_array, each entry a C constructor (destructor) of its section's priority
-            ;; that calls the function (C2R_FAULT rf-init-array: none, the entries dropped). Its fix round (F5, gcc 15.2 and
-            ;; clang 23.1.5 at their pins, the review's ctors-first.ll and q4-order.c): an object's .init_array holds a priority's
-            ;; entries in the module's globals' order, llvm.global_ctors' at its own place among them (llc writes each global where
-            ;; it stands): the C's constructors and destructors in that order, gcc keeping a priority's in their definitions' order
-            sec-defs-of (fn [i {:keys [dtor prio fns]}]
-                          (vec (for [[j s] (map-indexed vector fns)
-                                     :when (not= "rf-init-array" *fault*)
-                                     :let [info (get globals s) a (if dtor 'destructor 'constructor)]]
-                                 (list 'c/defn (with-meta (symbol (str "cx$" (if dtor "fini" "init") "$" i "$" j))
+            ;; the module's constructors and destructors (structors), each a C constructor or destructor that calls the function and
+            ;; then, as a throw that leaves a dynamic initializer terminates, calls cx$uncaught when the pending flag is set (review
+            ;; 007's finding 9): no later constructor and no main runs with an exception in flight. In structors' order, gcc keeping a
+            ;; priority's in their definitions' order (item 226's fix round, F5; the review's ctors-first.ll and q4-order.c)
+            structor-defs (vec (for [{nm :name :keys [dtor prio] s :fn} (structors forms)
+                                     :let [a (if dtor 'destructor 'constructor)]]
+                                 (list 'c/defn (with-meta (symbol nm)
                                                  {:static true :c/decl-attrs [(list '__attribute__ (if (= prio 65535) a [a prio]))]})
                                        (with-meta ['void] {:tag 'void})
-                                       (list (:c info))
-                                       '(when cx$pending (cx$uncaught))))))
-            structor-defs (let [n (atom -1)]
-                            (vec (mapcat (fn [f] (case (gname-str (second f))
-                                                   "llvm.global_ctors" ctor-defs
-                                                   "llvm.global_dtors" dtor-defs
-                                                   (when-let [e (section-entries f globals)] (sec-defs-of (swap! n inc) e))))
-                                         (filter #(= (first %) 'llvm/global) forms))))
+                                       (list (:c (get globals s)))
+                                       '(when cx$pending (cx$uncaught)))))
             main (get globals "main")
             wrapper (when (and main (= (:kind main) :fn) (= (first (:form main)) 'llvm/define))
                       (let [[_ ps] (:sig main) n (count ps)

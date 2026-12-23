@@ -124,6 +124,46 @@ same operation, which raises the evaluator's error exactly as the evaluator does
   window natively (crt's rule: it faults, or it is the initializers' write before `Seal`).
 - **The rest**: anything the evaluator would trap on that the pilot cannot test is outside the subset (refused).
 
+### 5.1 A known place: its window's test alone (native-known-window-1223)
+
+A load or a store whose place the emitter knows is tested in its own window alone: no chain of the others, no read-only test
+after them. The window's test stays, and it is the run-time window's; a miss is the operation's step, as any access outside the
+windows (§5). So a known place decides only which test is emitted, never a result.
+
+- **Known** (`arbace.kernel.native/known-accesses`, a pass over a function's operations): the address is one SSA value made by
+  `flat.frame {:offset K}` (this activation's frame: the stack's window) or `flat.global` of a plain static (`flat.static`, not
+  placed at an address, no alias, not thread-local: the data's window, or for a load of a read-only one the read-only data's),
+  offset by `flat.offset`s by constants; its offset and offset plus width within [0, the frame's or the static's size] as exact
+  integers, so that no sum wraps. Widths of 1, 2, 4 and 8 bytes (`ld`, `st`, `fld`, `fst`); the wide ones keep the chain.
+- **Never known**: an address through a variable (`place.get`: a parameter, which may be another activation's frame, or a value
+  set from two origins), a loaded value, a region's argument or a call's result; a store into a read-only static (its step
+  traps, or is the initializers' write).
+- **The data's two windows**: a static's slab is the data window's to begin with, but `cover` may give a slab of statics past the
+  first one the heap's window (§25.3), so a known static is tested in the data's window, then the heap's.
+- **mprotect and munmap**: crt's `Protect` makes a slab whose protection changes a new one, and after every call's step
+  (`memWindows.set`) a window whose slab the memory no longer has is set again, a read-only slab never a writable window. So a
+  store into a plain static whose page was made read-only misses its window and is the step, which raises SIGSEGV
+  (native-known.c's run m).
+- **Proofs** (`bin/core-kernel native-sample --only known`): native-known.c's known accesses, either ISA's and with the
+  allocator, against their record; each image smaller than the chain's (`emit --no-known`); the runs native as the evaluator (m:
+  mprotect; r: the read-only static; h: a page mapped first, so that `cover` moves the data's slab to the heap's window and the
+  known stores land through the second test, read back by the chain; u: a page of the static unmapped and mapped fresh at its
+  place, a known load reading its 0); and a control for each rule: `--known-any-offset`, `--known-wrap`, `--known-params`,
+  `--known-slots`, `--known-any-static` (each a list not the record's), `--known-size-only` (no run-time window: m's store lands,
+  u's load reads the old byte), `--known-ro-store` (r's store lands), `--known-delta-skew` and `--known-delta-skew1` (a data
+  window's test with the other's delta: h's run, and the run with no argument, fault) and `--known-one-data` (no second test: h's
+  stores step).
+- **Measured** (2026-12-23, arm64, the host's load average about 25, `--no-known` against the default, the same unit and the
+  same emitter): C's kept unit (c-diff-kept.c's, SPEC §50: 379 functions, 1236 accesses known) 256,975 words to 237,255 (-7.7%)
+  without the allocator, 274,324 to 235,670 (-14.1%) with it (`--regs loop`); its run, each output compared with kept.out's 1809
+  bytes and 14 steps in each image (no known access missed), best and median of 11 interleaved runs, the unit's reading
+  included: without the allocator 889 and 1218 ms to 823 and 1086, with it 1143 and 1567 ms to 851 and 1224. A managed unit,
+  WebAssembly's array_copy.wast as wasm-flat raises it (532 functions, 363 accesses known: its linear memory's through computed addresses, never
+  known): 231,453 words to 226,326 (-2.2%), 8 steps each; its run prints nothing, so no time is compared by its output.
+- **Threads, a limit**: a program that starts a thread runs its calls as their steps (native calls off), and no proof here runs a
+  known access on a second thread's stack (its first window, §25.3). The window test there is the run-time one too, so a miss is
+  the step, but the known path is not measured in a threaded program.
+
 ## 6. Where the templates come from
 
 Each table operation's code is its body read a third time: the kind's body (`flat/bodies`) expanded (`flat/expand`), its static
@@ -1823,7 +1863,8 @@ Its core.call steps went from 2236 on 774eb6537 to 95.
 ### 20.4 The controls
 
 - **Required: `emit --no-warea`**, a frame that skips its own wide area (the callee's wide registers left in its caller's
-  area). native-sample's row `control no-warea` rejects it: status 101 against the evaluator's 95, and the output differs. In
+  area). native-sample's row `control no-warea` rejects it: status 101 against the evaluator's 95, and the output differs (since
+  2026-12-23 over native-wcalls, its line lfact: on amd64 native-sample's run ends in a Go panic, which is no wrong result). In
   the probe, lfact's and outer's lines differ.
 - **`nwide` taken out** (review 819's L2, committed): `flatrun --native-nwide off` (coreflat's `NativeNwide`) gives each exit
   fresh registers, so a value Go holds is lost. native-sample's rows: `control no-nwide`, the default run's (status 88,
@@ -2310,7 +2351,7 @@ the long double conversions and comparisons that 737's routines leave.
   its 98 programs. A parameter whose address its function takes is in the C frame, and its function had no native entry. The
   caller stores it by its type, as ci's storeArg does; a NaN to a float parameter is the slow path's (crt's F64ToF32 keeps its
   payload).
-- **Not built: `__builtin_va_arg_pack`** (after-tag 109). The census ranks it last: one program of the corpora (ci-run's
+- **Not built: `__builtin_va_arg_pack`** (after-tag 109). (Since cr12-exe2-1222 an executable has it, §29.4; the image loaded under Go still steps it.) The census ranks it last: one program of the corpora (ci-run's
   va-arg-pack) and two fixtures. A native entry would save one of the two steps of a forwarder's call, since the call that
   passes the pack on stays a step (its arguments are known only at run time). What it would take: `Frame.VArgs` made again for
   a natively called frame's steps. Its values are still in the caller's slots while the callee runs, so the image could carry,
@@ -3547,6 +3588,8 @@ how often each class occurs is not established.
 
 ### 27.9 What is next
 
+(Since: the register allocator is §30; the entry the kernel can call, `_Float128`'s routines, arm64 and the corpus census are §29.)
+
 A register allocator over the same templates (P61 (b)); an entry for a function's address the
 kernel can call (P62 (b)), which signal handlers and threads need; `_Float128`'s routines; arm64's instructions for the start
 and the natives; then a static corpus census to order them.
@@ -3710,7 +3753,10 @@ bodies are no units of the core: they are Go over `math/big`. The rounding direc
 the machine's own types, so `fesetround` and `fetestexcept` see one environment. Against gcc's own operations (libgcc's),
 300000 random operands in each of the four rounding directions: no difference in value or flags. The same file
 divides and multiplies wide integers for arm64 (20000 random pairs a width, against gcc: no difference), and converts between the x87's format and
-integers of more than 128 bits.
+integers of more than 128 bits. The x87's converts to a type of 64 bits or fewer by gcc's table for x86-64, binary128 by libgcc's widths, 32 or 64
+(doc/c/SPEC.md §13.1; `sf_fix`: that width, then the type's low bits; a `_BitInt(N)` of binary128 always 64: doc/core/SPEC.md §12.4), and the x87's to 128 bits
+by libgcc's own arithmetic (`sf_fix128`), on both machines but x86-64's own `fistp`: `test/core/exe/fix.c`, gcc's answers. Until op-corners-1223 the conversion
+saturated at the type's own width (`(signed char)300.7L` was 127 on arm64 and 44 on x86-64), and x86-64 refused `(__int128)` of a long double.
 
 Decimal floating point stays refused by name.
 
@@ -3735,7 +3781,8 @@ templates of §12 to §26 in an executable's form and its own `_start`, natives 
 - **a division by 0**: A64 gives 0; the runtime sends itself SIGFPE, as x86-64's instruction would raise;
 - **a handler's `ucontext`** is arm64's and the C would read x86-64's: the handler gets an address whose reading faults;
 - **the smallest signal stack**: the unit's `MINSIGSTKSZ` is 2048, arm64's kernel wants 5120 and refuses less with ENOMEM;
-- **a NaN's bits** are the machine's: an invalid operation gives a positive NaN where x86-64 gives a negative one, and of two NaNs a signaling one wins.
+- **a NaN's bits** are the machine's: an invalid operation gives a positive NaN where x86-64 gives a negative one, and of two NaNs a signaling one wins. A float that is moved and not computed (loaded, stored,
+  an argument in memory) keeps its 32 bits, a signaling NaN's too, as `ldr s` and `str s` do (`f32-move!`; until 2026-12-23 `fcvt` made it quiet, SPEC.md §48.5).
 
 It asks for pages of 4 KiB. The finished file's checks are the same, with arm64's relocations and its refused instruction (`hlt #1`).
 
@@ -3857,6 +3904,8 @@ brought (`native-wret`, `qf`), since fixed and those programs built and run agai
 timer's, and now judges the part that differs. The part an arm64 host runs, here with qemu-aarch64 for the host: 14 rows, 1 failed, `thr`'s `processes` (§29.5).
 
 ### 29.10 What is next
+
+(Since cr12-regs-1222: the register allocator is built, §30; `pthread_cancel` is still refused.)
 
 The register allocator (P61 (b)), and with it indirect calls by the function's own address;
 decimal's routines; `pthread_cancel`; a unit of arm64's own (P94 (b)).
@@ -4479,8 +4528,9 @@ two C++ ones, each with the lines and the status of clang's program). The order 
 link has no start of libc and leaves them out.
 
 **A thread_local object's destructor that throws** ends in `std::terminate`. The lowered `atexit_thread.cc` ran the list from a pthread key's destructor, called by musl, where
-nothing asks the pending flag: the exception was lost, and the program went on. `arbace/cpp/rt/tls.c.ae` is that file's generic part with the flag asked after each destructor, in its
-place (fixture llvm-rt-tls-throw: the terminate handler runs, status 9).
+nothing asks the pending flag: the exception was lost, and the program went on. The layer's `cx$cxa_thread_atexit` (`arbace/cpp/rt/eh.c.ae`) registers it
+with the trampoline of `atexit`'s functions, which asks the flag after each (fixture llvm-rt-tls-throw: the terminate handler runs, status 9; before llvm-composed-1223 a file of its
+own, `tls.c.ae`, in that unit's place).
 
 C++'s runtime has no function left refused; Rust's has compiler_builtins' 356 stubs and the one unit.
 
@@ -4621,7 +4671,7 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 - `uncaught-cleanups` (the same): with the pending flag there is no search phase, so an exception nothing catches runs the cleanups on its way, then ends. A Rust panic out of an `extern "C"`
   function is one: rustc's IR has a cleanup pad there (`drop_glue`, then `panic_cannot_unwind`), which runs here and prints the drop; in rustc's program the search asks the
   caller's frame first, whose call is `nounwind` and so in no call-site table: `failed to initiate panic, error 3`, and nothing is dropped. Status 134 in both.
-- The composed road (`arbace.llvm.run`) still calls the constructors from `main` and gives the destructors to `atexit`, and by reading loses the thread_local's exception: named, not cured here.
+- Rust's composed road (`arbace.rust.run`) keeps its own text of the constructors' order, called from musl's `_init`; std on musl has no constructor of its own.
 - A program's own `extern_weak` function that nothing defines is refused by its name, where a runtime's is null.
 - The names a program may reach that nothing defines, or that were not emitted, are in `units.tsv` alone; the driver prints none.
 - `setjmp` and `longjmp` through the direct emission end at the run (`longjmp to a frame that returned`, status 139), on main too: a refusal by class would be better.
@@ -4629,6 +4679,41 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 - arm64: a run.
 - A program's unit is raised, printed and read back whole: at 2 GiB a Rust program's emission is mostly the collector's. Raised and emitted by function, from the store when it has them, nothing of a runtime would be made twice.
 - The load (§34.4): images in a binary form, or the runtime's own image mapped (P112 (a)). Until then a short program gains nothing by running natively. (Done since: §35.)
+
+### 34.9 The composed road (llvm-composed-1223)
+
+A module of LLVM's runs two ways: emitted directly (this section), and composed: lowered to C (`arbace.cpp.lower`), built by ci (`bin/llvmi run`). What §34.3 and §34.2 cured for the first
+stood in the second:
+
+- `main` called its own module's constructors and gave the destructors to `atexit`; `bin/llvmi run` took one module.
+- A C module that called `atexit`, `__cxa_atexit`, `at_quick_exit` or `pthread_create` did not check: the layer without exceptions (`arbace/llvm/rt/none.c.ae`) gave its names other types than the
+  lowering's declarations (`conflicting types for 'cx$atexit'`). It gives the lowering's now.
+- An exception out of a `thread_local` object's destructor was lost.
+
+**One text of the order.** `arbace.cpp.lower/structors` lists a module's constructors and destructors: `llvm.global_ctors`, `llvm.global_dtors`, and its globals in `.init_array` and `.fini_array`
+sections, each with its priority. Both roads read it. C's builder (`arbace.c.build`, queue 870) puts them in the link's arrays by priority, in the link's order among equals; musl runs the
+first before `main` and the second last at exit, in the reverse order. Three texts of the order are gone: `main`'s calls (`arbace.llvm.run`), `_init`'s (`arbace.cpp.run`) and the direct
+emission's own list, which left a global of `.init_array` out without a word. The bar compares the two roads' lists; CR4's units keep the checker's (`:c.cdtors` on `unit.tu`). CR4's judge compares the fragments of a program with
+constructors before it links it with musl: without the start code the builder refuses one (`no-libc`), so C's were refused there, and C++'s would have been since theirs are no longer
+renamed (`cpp.runtime.ctor-throw`; the cstruct sample's object-ctor.c, with its control).
+
+**Several modules**: `bin/llvmi run A.ll,B.ll`, in the link's order.
+
+**Held**: `bin/core-kernel llvm-composed` runs the direct road's fixtures through the composed one, each to the same header: the lines and the status of clang's program. Its default list is C's
+(llvm-init, llvm-init-array, llvm-va-silent, llvm-va-libc) with two controls, the second module's constructors left out and a priority changed; `llvm-composed-cxx.txt` is C++'s (llvm-rt-eh,
+llvm-rt-message, llvm-rt-init, llvm-rt-tls-throw), with C++'s lowered runtime.
+
+**Runs** (2026-12-23, a loaded host). Composed: C's four fixtures and two controls; C++'s four, llvm-rt-init with status 3 and llvm-rt-tls-throw with 9 (216 s, 1.9 GB, the library read). With the
+program's call left to libsupc++'s `__cxa_thread_atexit`, the exception is lost again: `joined`, `end`, status 0. Direct, both runtimes' keys moved: llvm-init, llvm-init-array, llvm-rt-eh,
+llvm-rt-init, llvm-rt-tls-throw and samples/io on the evaluator and natively, with three controls. `llvm-direct` over two modules and all its fixtures and controls: status 0. Not run: Rust's programs,
+cppi's own lists, llvmi's AOT, arm64.
+
+> **CR12-P126. A thread_local's destructor.** (a) libstdc++'s `atexit_thread.cc` replaced, a file for each road. (b) The program's `__cxa_thread_atexit` named to the layer's, as its `atexit` is, one
+> trampoline for both roads and for cppi. Built: (b); (a), of native-runtime-1222, is removed. Not ruled.
+>
+> **CR12-P127. No search phase.** `uncaught-cleanups` stays a class, on both roads. A search before the cleanups would take a chain of catching scopes for each thread, pushed and popped around every
+> `invoke` with a catch or a filter and at every `nounwind` boundary, walked by the raise before the flag is set, in the lowering, the direct emission and both layers, with `longjmp` unwinding it, and
+> both runtimes made again. Not ruled.
 
 ## 35. An image that loads in the time of its bytes (native-load-1223), as built
 
@@ -4667,7 +4752,8 @@ To seal is to check: every function goes through its ISA's check (corecheck) onc
 their SHA-256, copies the code into its region and checks nothing again: a refused function is refused by the reason in its record, the others' native
 entries are filled at once, with no armed entry (§25) on the way.
 
-**Whose check.** The identity is the digest of the printed Go of the decoders, the checks and coreflat, and of the toolchain
+**Whose check.** The identity is the digest of the printed Go of the decoders, the checks, coreread and coreflat, of ci and crt (the runtime the code runs over;
+P120 as changed), and of the toolchain
 (`arbace/corecheck.Identity`, set by `flat-build`), with the build's mode (R15's rule asks it). A program whose check has another identity reads the instructions' part too and checks each function at its first entry, as a text image's; one with no named check seals nothing and takes no seal. The
 report's first line says which: `sealed`, or `unsealed` with the other's name. The drivers that seal run with `--native-sealed-only`: an image that would be checked again,
 or a text one, is refused by name.
@@ -4730,12 +4816,13 @@ All of them load through `flatrun --native` (`OpenNative` takes either form). Se
 | sealed; its text; its run and its trap; what the load checked | the text byte for byte, the evaluator's runs, nothing checked, no more steps than on the text (an alias's entry) |
 | a word that is not its form's | refused when sealed, by the decoder's reason; at a load refused by it, the evaluator's body run |
 | a function with one integer register more than its command | refused when sealed: "registers" |
-| the check's identity in the header | the digest of the sources in `.tmp/core-flat/go`, computed again; a byte more in any of the four packages gives another |
+| the check's identity in the header | the digest of the sources in `.tmp/core-flat/go`, computed again; a byte more in any of the seven packages gives another |
 | the text's SHA-256 and the emitter's key | in the report's line; another text, another key, none, and a key of another text each refused by name; the key the same when emitted again, another with a flag, none with no stamp |
 | sealed by a check of another name | 23 functions checked at first entries, the bad one refused there; `--native-sealed-only` refuses the image, and a text one |
 | a byte of the code changed under the seal | refused by name; with the seal not asked (`--native-seal-asked off`) it runs, and the judge rejects the run |
 | a byte of the instructions' part changed | refused where that part is read |
 | a byte changed in each of the header's six fields after the lengths, in the functions' table (its first record and its last), in the strings (first and last) | each refused by name |
+| a text image with any one of its exits' lines lost, a function's index changed, cut at a function's end, or without its last line | each refused by name before it is read (§35.10) |
 | a file one byte short or one long; an image sealed into its own text; another unit; an image sealed with a unit not its own; a text that would not come back; no check linked | each refused by name, nothing written |
 
 ### 35.7 Decisions (CR12-P117 to CR12-P122; none ruled)
@@ -4758,6 +4845,8 @@ All of them load through `flatrun --native` (`OpenNative` takes either form). Se
 > `ARBACE_CODE_STAMP` inherited from the caller is not of these sources. The run then goes on, and `--native-of` asks the text alone.
 >
 > **CR12-P120. The check's identity.** (a) flatrun's whole key. (b) The digest of what decides a verdict. Built: (b): a change of ci or crt leaves the seals good.
+> Changed (sealed-read-1223, the coordinator, not ruled by the user): ci and crt are in it. The emitted code is made for ci's frames and crt's calls, so an image kept across a change of
+> theirs passed as sealed and would have run over another layout. No driver keeps one; the cost is a check again after such a change.
 >
 > **CR12-P121. The unit.** (a) Loaded whole, as the evaluator loads it: a short program is then never faster natively. (b) Sealed with the image, a body built at its first need. Built: (b).
 >
@@ -4830,3 +4919,13 @@ before are refused as unsealed and are sealed again.
 - The initializers of constants as data in the sealed image: 9.8 MB of samples/io's text are parsed at each load.
 - hsi's library is the largest part of quintet's start; it is not a unit of the core.
 - Nothing here was timed or run on arm64.
+
+### 35.10 A text image's last line (sealed-read-1223)
+
+A binary image is asked its hashes before a table of it is read; a text one was read as it stood. Of native-entry's 123 exits' lines, each lost in its
+turn, 88 runs were right, 10 gave another output, 19 a fault, 5 a panic of Go's and one no end; an index of a function made 1,900,000,000 asked for 15 GB.
+So the emitter ends the text with `sha256 HEX`, the SHA-256 of the lines before it (`arbace.kernel.native/digested`, the templates' images too), and the
+loader asks it, after the header's line and before any other (`textHeld`, for a run, a check and a seal). `--native-text` writes the line again. An image
+without it, an earlier emitter's too, is refused by name; the header's numbers stay. A control that edits a text by hand gives it its line again
+(`nat_digest` in bin/core-kernel). To refuse every text image was the other way: the rows of native-sample, `core-kernel native` and c-diff run texts.
+

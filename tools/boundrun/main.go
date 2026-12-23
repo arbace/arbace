@@ -57,6 +57,8 @@
 //	boundrun quintet-aot CORE --libs DIR OUT
 //	                                    hsi's generator (hs.GenAOT) over quintet's Haskell side's modules into OUT, a directory a
 //	                                    module: the shapes bound-build --compiled registers its compiled closures at (§36.34)
+//	boundrun read-control [--broken-reference] FILE...
+//	                                    each text read by the five worlds linked here, held to coreread's reading (readcontrol.go)
 //	boundrun expect FILE DIR            the hand-written expectation FILE (test/core/bound/cross.expect: (status N), (out
 //	                                    LINE CAUSE), (err LINE CAUSE), (refused KIND ...)) written as DIR/expect.{out,err,
 //	                                    status,refused}, the texts a run's are compared with
@@ -227,6 +229,8 @@ func main() {
 			}
 		}
 		os.Exit(runCross(os.Args[2], os.Args[3], facts, controls))
+	case "read-control":
+		os.Exit(readControl(os.Args[2:]))
 	case "expect":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun expect FILE DIR")

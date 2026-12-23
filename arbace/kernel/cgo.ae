@@ -48,8 +48,8 @@
             [arbace.kernel.cfacts :as facts :refer [attrs regions results operands un op-nm region-ops ops-of evaluated-ops-of
                                                     own-ops-of *ctx* machine! rec-of recs-of defns-of defn-info vm-type? ctype
                                                     dyn-type? csize calign obj-align scalar? rec-key subs-of wide-nbit-field?
-                                                    bit-unit wrap-bits f32 fold-int fold-float imaginary-value lit-value
-                                                    init-els vec-arr init-node str-units node-leaves init-leaves effects?
+                                                    bit-unit wrap-bits f32 const-conv switch-promoted? fold-int fold-float imaginary-value lit-value
+                                                    init-els vec-arr init-node init-dropped held-values str-units node-leaves init-leaves effects?
                                                     merge-flags ordered all-ordered bound-args evaluated-walk label-of
                                                     case-label? own-cases case-clauses ends-in-break? cdtor-tops
                                                     checker-entries file-obj-refs static-refs]]
@@ -295,16 +295,9 @@
       (contains? v :c)
       (let [c (:c v)]
         (cond
-          (int-g? g) (if (float-g? from)
-                       (let [d (double c)]
-                         (if (and (not (Double/isNaN d)) (< (Math/abs d) 9.2E18))
-                           (lit-val (wrap-int (long d) g) g)
-                           (machine! "a float constant out of an integer's range")))
-                       (lit-val (wrap-int c g) g))
-          (= g 'float64) (lit-val (double (if (float-g? from) c (if (instance? Long c) (double (long c)) (.doubleValue (biginteger c))))) g)
-          (= g 'float32) (lit-val (cond (float-g? from) (f32 (double c)) ; an integer rounded once, never through a double (CGO_FAULT f32-twice)
-                                         (fault? "f32-twice") (f32 (.doubleValue (biginteger c)))
-                                         :else (double (.floatValue (biginteger c)))) g)
+          (int-g? g) (lit-val (const-conv c (float-g? from) [(widths g) (not (unsigned-g? g))]) g)
+          (= g 'float64) (lit-val (const-conv c (float-g? from) :f64) g)
+          (= g 'float32) (lit-val (const-conv c (float-g? from) :f32) g)
           :else (machine! "a conversion to " g)))
       (and (int-g? g) (float-g? from))
       (assoc v :e (list 'conv g (list 'ci/F2IConv (ci-names g) (if (= from 'float64) (:e v) (list 'conv 'float64 (:e v))))) :g g :fmul nil)
@@ -410,7 +403,6 @@
 
 (declare agg-info place-g)
 
-(def nbit-uses! "cfacts' own, read here by arbace.kernel.c2r until §15.7's step 3." facts/nbit-uses!)
 
 (defn- member-g
   "A member type's Go value type: a scalar's, a fixed array of them, a Go struct; nil when it has none."
@@ -1999,11 +1991,15 @@
 (defn- fn-addr
   "A function's address: ci's code address of its id. A nested function's (CR4b-Q35 (a)): the variable of its parent's
   activation that holds its closure's address (closure-room, closure-set), so each activation's is its own and two takings in one
-  are equal, as gcc's trampolines."
+  are equal, as gcc's trampolines. One the unit makes weak and the link found nowhere (:weak-null) is 0, as in ci's program (test/c/run/weak-undefined.c;
+  fault weak-null: its id's)."
   [p]
-  (if-let [nf (:nested p)]
-    (let [a (or (:addr nf) (machine! "the address of a nested function of none"))]
+  (cond
+    (:nested p)
+    (let [a (or (:addr (:nested p)) (machine! "the address of a nested function of none"))]
       {:e a :g 'int64 :s [] :reads #{a}})
+    (and (contains? (:weak-null *ctx*) (:fn p)) (not (fault? "weak-null"))) (lit-val 0 'int64)
+    :else
     (let [id (long (or (get (:fn-ids *ctx*) (:fn p)) (machine! "a function of no id")))]
       (lit-val (+ 4194304 (* 16 id)) 'int64))))
 
@@ -2637,9 +2633,29 @@
   "What cfacts asks of the raiser's values as it fills a tree (*ctx*'s :init)."
   {:whole? (fn [t x] (and (:g x) (or (= (:g x) (place-g t)) (and (= :vector (:k (chk/unq t))) (vec-of x)))))
    :effects? (fn [x] (effects? x))
-   :lanes (fn [t] (:n (vec-info t)))
-   :order! (fn [] (:init-ord (swap! *f* update :init-ord (fnil inc 0))))})
+   :const? (fn [x] (not (or (:call? x) (:mem? x) (seq (:s x)) (seq (:reads x)))))
+   :lanes (fn [t] (:n (vec-info t)))})
 
+(defn- unread-stmts
+  "What Go must see read for initializer v filled as node: `_ = x` a local of the function's that a value no leaf holds reads (Go
+  refuses a variable declared and not used; the value, written over in C, is not evaluated)."
+  [v node]
+  (when-let [ds (seq (init-dropped v node))]
+    (let [own (into #{(base-sym)} (for [p (vals (:vars @*f*)) :when (not (:gvar p))] (:name p))) ; (the frame's, when a value has room there)
+          ;; its statements' names too, but for those they declare
+          in (tree-seq coll? seq (mapv (juxt :s :e) ds)) made (set (for [x in :when (and (seq? x) (= ::decl (first x)))] (second x)))]
+      (for [x (sort-by str (distinct (filter #(and (own %) (not (made %))) (concat (mapcat :reads ds) (filter symbol? in)))))] (list 'set! '_ x)))))
+
+(defn- held-leaves
+  "An initializer's leaves in their order, a value C evaluates once and more than one of them holds (held-values) bound at the first."
+  [leaves]
+  (let [held (held-values (keep :v leaves)) bound (java.util.IdentityHashMap.)]
+    (if (.isEmpty held) leaves
+      (mapv (fn [{:keys [v] :as l}]
+              (cond (not (and v (.containsKey held v))) l
+                    (.containsKey bound v) (assoc l :v (.get bound v))
+                    :else (let [b (assoc (bind v) :ct (:ct v))] (.put bound v (assoc b :s [])) (assoc l :v b))))
+            leaves))))
 
 (defn- leaf-value "Leaf {:v :t}'s value as its type's Go value." [{:keys [v t m]}]
   (let [u (chk/unq t)]
@@ -2648,28 +2664,15 @@
           (scalar? u) (do (when (or (:init-list v) (nil? (:g v))) (machine! "a scalar initialized from no value")) (rounded (conv-ct v u)))
           :else (machine! "an initializer of " (pr-str (:k u))))))
 
-(defn- passed-over
-  "The values of initializer list init that a later designator replaced, each evaluated into _: Go refuses a variable that only
-  such a value reads (core-diff-1223; test/core/kernel/cgo-go-refusals.c)."
-  [init leaves]
-  (let [kept (java.util.IdentityHashMap.)]
-    (doseq [l leaves :when (:v l)] (.put kept (:v l) true))
-    (vec (mapcat (fn [x] (when (and (some? (:e x)) (not (go-const? x)) (not (number? (:e x))) (not (.containsKey kept x))) (conj (vec (:s x)) (list 'set! '_ (:e x)))))
-                 (remove :init-list (rest (tree-seq :init-list :init-list init)))))))
-
 (defn- init-expr
   "An initializer value v as type t's Go expression: [stmts expr]; an init-list for an array or a struct a composite literal
-  (its constant elements untyped, a struct's by field, a bit-field's masked), its values evaluated in the list's order."
+  (its constant elements untyped, a struct's by field, a bit-field's masked), its values evaluated in their places' order, Go's of a literal and gcc's of a list."
   [v t & [inner?]]
   (let [node (init-node v t)
-        leaves (filterv :v (node-leaves node t))
+        leaves (held-leaves (filterv :v (node-leaves node t)))
         vs (mapv leaf-value leaves)
-        ;; Go evaluates a literal's values in its text's order, an element's or a field's place; a list that designates them in
-        ;; another order has each value bound first
-        placed (fn placed [x] (cond (:tree x) (mapcat placed (vals (into (sorted-map) (:tree x)))) (:v x) [(:ord x)] :else nil))
-        [bs vs] (if (or (< (count vs) 2) (every? go-const? vs) (apply < (placed node))) [[] vs] (bound-in-order vs))
         [s es] (seqv vs)
-        s (into (into (passed-over v leaves) bs) s)
+        s (into (vec (unread-stmts v node)) s)
         es (into {} (map (fn [l e v] [(:ord l) [e v]]) leaves es vs))
         zero (fn [g] (cond (wide-in? g) (zero-of g) (or (int-g? g) (:native (cx-of g))) 0 (float-g? g) 0.0 :else (list 'lit g)))
         build (fn build [x t inner?]
@@ -2745,7 +2748,7 @@
   bytes zero (C's initialization of the whole object, the builder's zero node), then a store a leaf, in the list's order (a
   struct's members at their offsets, a bit-field by ci's BitStore, a string its bytes from its static)."
   [p init]
-  (let [a (:addr p) t (:ct p)
+  (let [a (:addr p) t (:ct p) node (init-node init t)
         store (fn [{:keys [v str t m off]}]
                 (let [ad (addr+ a off)]
                   (if str
@@ -2757,8 +2760,7 @@
                           (keep-indexed (fn [i c] (when-not (zero? (long c)) (mem-write g nil (:e (addr+ ad (* i es))) (wrap-int c g)))) us))))
                     (let [x (leaf-value {:v v :t t :m m}) [s [e]] (seqv [x])]
                       (conj (vec s) (mem-write (:g x) m (:e ad) e))))))]
-    (let [leaves (node-leaves (init-node init t) t)]
-      (into (conj (passed-over init leaves) (list '.Fill 'M (addr-u (:e a)) 0 (csize t))) (mapcat store leaves)))))
+    (into (conj (vec (unread-stmts init node)) (list '.Fill 'M (addr-u (:e a)) 0 (csize t))) (mapcat store (held-leaves (node-leaves node t))))))
 
 (defn- solid
   "A compound literal's place (C23 6.5.2.5; queue 863, CR4b-Q25 (a)) as an object in crt's memory: room of its own in the
@@ -2938,7 +2940,7 @@
         why (when static?
               (cond (not= :ok (get (:fates @*f*) pv)) "an address-taken local"
                     (frame-only? ct) "a block-scope static of no Go value"
-                    (and init (not (go-init? init ct))) "a block-scope static of no constant initializer"))]
+                    (and init (not (binding [facts/*static-object* true] (go-init? init ct)))) "a block-scope static of no constant initializer"))]
     (cond
       (or why extern?)
       (let [p (if extern? (block-extern op) (crt-static-place op why))]
@@ -3051,7 +3053,8 @@
         agg? (#{:array :struct :union} k)
         static? (:static (:m (:c.res a)))]
     (if static?
-      (do (when vla? (machine! "a static VLA"))
+      (binding [facts/*static-object* true]
+          (when vla? (machine! "a static VLA"))
           (when (and init (not (const-init? init ct))) (machine! "a block-scope static of no constant initializer"))
           (let [sym (own-name "static" (conj (or (:sbase @*f*) [(:fname @*f*)]) nm))
                 [_ ie] (when (and init (not (zero-init? init ct))) (init-expr init ct true))
@@ -3157,10 +3160,8 @@
   the first."
   [v ops]
   (let [g (if (= :bool (:g v)) 'int32 (:g v))
-        ;; C promotes the value: a char's switch with a case no char holds (255) is an int's, else that case would be another's (-1).
-        ;; Fault (c-small-types.c): switch-narrow, the char's
-        g (if (and ('#{int8 uint8 int16 uint16} g) (not (fault? "switch-narrow"))
-                   (some (fn [labs] (some #(and (= 'scf.case (op-nm %)) (not= (case-values % 'int32) (case-values % g))) labs)) (own-cases ops)))
+        g (if (and ('#{int8 uint8 int16 uint16} g)
+                   (switch-promoted? (widths g) (not (unsigned-g? g)) (mapcat #(case-values % 'int32) (filter #(= 'scf.case (op-nm %)) (apply concat (own-cases ops))))))
             'int32 g)
         v (conv v g)
         [s [e]] (seqv [v])
@@ -3951,7 +3952,7 @@
         labels (set (for [o own :when (= 'cf.label (op-nm o))] (label-of o)))
         left (vec (sort (filter labels (distinct (mapcat #(out-labels (region-ops (first (regions %)))) (filter #(= 'unit.defn (op-nm %)) own))))))
         _ (when (and (seq nested) (not (apply distinct? nested))) (machine! "two nested functions of one name"))
-        _ (nbit-uses! (facts/walk op))
+        _ (facts/nbit-uses! (facts/walk op))
         refs (into {} (for [o all :when (and (= 'place.ref (op-nm o)) (seq (operands o)))] [(first (results o)) (first (operands o))]))
         ;; a complex object's part is the object read (z = complex(1, imag(z)))
         refs (into refs (for [o all :when (and (= 'num.part (op-nm o)) (refs (first (operands o))))] [(first (results o)) (refs (first (operands o)))]))
@@ -4335,7 +4336,7 @@
                       v (or (first withi) (first vs))
                       t (get-in (attrs v) [:c.sub [1] :t])
                       r (try
-                          (binding [*f* (atom {:n 0 :vars {} :read #{} :calls #{} :names #{} :pending-decl {} :last-vals (HashMap.)})]
+                          (binding [facts/*static-object* true *f* (atom {:n 0 :vars {} :read #{} :calls #{} :names #{} :pending-decl {} :last-vals (HashMap.)})]
                             (let [g (gtype-of t)
                                   idx (get (:statics *ctx*) nm)
                                   _ (when (or (nil? idx) (contains? (:tls *ctx*) idx)) (machine! "thread-local"))
@@ -4351,6 +4352,35 @@
                 :when (and r (<= (count withi) 1))]
             [nm r]))))
 
+(defn- asm-label-of "The symbol an entry's asm label names, when it is not the entry's own name; else nil." [e]
+  (let [m (cs/undatum (:m e)) l (when-not (:register m) (:c/asm-label m))
+        l (when l (or (second (re-find #"\"([^\"]*)\"" (str l))) (str l)))]
+    (when (and l (not= l (:name e))) l)))
+
+(defn- asm-labels "A checked unit's asm labels that are not the C name: {:own {C-NAME SYMBOL} :taken {SYMBOL C-NAME}}." [u]
+  (let [ls (for [r (.values ^java.util.Map (:results u)) e [r (when (map? r) (:entry r))]
+                 :when (and (map? e) (#{:fn :obj} (:kind e)) (:name e))
+                 :let [l (asm-label-of e)] :when l]
+             [(:name e) l])]
+    {:own (into {} ls) :taken (into {} (map (fn [[n l]] [l n]) ls))}))
+
+(defn- label-reason
+  "Why a definition stays ci's for an asm label (c-left-3-1223), or nil: it, or a function or an object it names, has a symbol that is
+  not its C name, or a C name another's label takes (asm-labels), and the program's functions and statics are found here by the C
+  name: a call would reach another's. Fault asm-label: the C names' (test/c/run/asm-label.c)."
+  [d]
+  (let [{:keys [own taken]} (:asm-labels *ctx*)
+        why (fn [e] (when (and e (#{:fn :obj} (:kind e)))
+                      (or (when-let [l (get own (:name e))] (str (:name e) " of the asm label " l))
+                          (when-let [n (get taken (:name e))] (str (:name e) ", the symbol of " n "'s asm label")))))]
+    (when (and (seq own) (not (fault? "asm-label")))
+      (or (why {:kind :fn :name (:name d)})
+          (some (fn [[_ o]]
+                  (let [a (attrs o)]
+                    (or (when (map? (:c.res a)) (or (why (:entry (:c.res a))) (why (:c.res a))))
+                        (some #(when (map? %) (why (:entry %))) (vals (:c.sub a))))))
+                (k/all-ops [(:op d)]))))))
+
 (defn- raise-fn
   "plain-fn guarded (queue 822's review, main's word): {:machine REASON} for a function the plain tier leaves, the raiser's own
   failure included: any other exception raising it, or a form repr/go's printer refuses (its adapter and its go/func printed
@@ -4358,7 +4388,8 @@
   function's reason, \"the raiser failed: ...\", and the rest of the program is raised. Fault (cgo-controls' guard, in
   test/core/kernel/cgo-return-struct.c): raise-throw, zero-return's struct zero spelled (zero S) again (the crash L1 found)."
   [d needs-t?]
-  (try (let [x (plain-fn (:op d))]
+  (try (let [_ (when-let [w (label-reason d)] (machine! w))
+             x (plain-fn (:op d))]
          (try (cf2g/go-text ['(ns go.guard (:require [arbace.go :as go])) '(go/package guard :path "guard" :files ["g.go"])
                               '(in-ns (quote go.guard)) '(go/file "g.go")
                               (adapter x (or (get (:fn-ids *ctx*) (:name d)) 0) needs-t? (get (:gname *ctx*) (:name d)))
@@ -4417,8 +4448,14 @@
              :frame-sizes (into {} (for [[nm id] fn-ids :when (contains? frames id)] [nm (get frames id)])) :statics statics :strings strings
              :static-map (into {} (map-indexed (fn [l i] [l (when i (long i))]) smap0))
              :file-types (into {} (for [e (vals (checker-entries u)) :when (and (:file-scope e) (:name e))] [(:name e) (:t e)]))
+             :weak-null (set (for [l (:weak-fns frag)
+                                   :let [[_ nm] (nth (:fns frag) l) id (nth fmap0 l)]
+                                   :when (and id (not (contains? compiled (long id))) (not (contains? build/ci-natives nm)))]
+                               nm))
              :compiled compiled :tls tls :gname gname :ftypes ftypes
-             :fn-frames fn-frames :cdtor-tops (cdtor-tops u) :centries (checker-entries u) :aggs (atom {}) :init init-hooks :asm-volatile (facts/asm-volatile-ops unit)
+             :fn-frames fn-frames :cdtor-tops (cdtor-tops u) :centries (checker-entries u)
+             :asm-labels (asm-labels u)
+             :aggs (atom {}) :init init-hooks :asm-volatile (facts/asm-volatile-ops unit)
              :label-codes (into {} (for [c cmds :when (and (= 'code (first c)) (number? (second c)) (> (count c) 8))]
                                      [(long (second c)) (lab-codes (nth c 8))]))
              :snames (agg-names recs (concat (vals gname) (map go-name own))) :wide (atom {:consts {}})}
