@@ -123,6 +123,10 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the program: functions, and what each reads of its caller's and writes
 
+(defn- known-number "The number the expression E is, a number made one of another type among them (a register's part written: amd64's `movl`), or nil." [e]
+  (cond (integer? e) e
+        (and (seq? e) (= 'cv (first e)) (not= *mutant* :parts-unknown)) (when-let [n (known-number (nth e 2))] (m/norm (second e) n))))
+
 (defn- decoded
   "The instructions with their statements, made when asked for: (fn [ADDRESS] {:ss STATEMENTS :end TRANSFER :next N :insn ...}). LOCAL: {FUNCTION [ADDRESS ...]}, the
   places in a function (an instruction's :in) that a register may hold; a jump through one in it has them as its :local. HOOKS: records
@@ -141,7 +145,7 @@
                 (let [h (get hooks (:insn (get insns a))) ss (cond (nil? h) (instance a known) (= *mutant* :no-result) [])]
                   (if (or (nil? ss) (and (not= *mutant* :known-past-calls) (some #(= 'call (first %)) ss)))
                     {}
-                    (reduce (fn [m s] (let [m (reduce dissoc m (sets s))] (if (and (= 'set (first s)) (integer? (nth s 2))) (assoc m (second s) (nth s 2)) m))) known ss))))
+                    (reduce (fn [m s] (let [m (reduce dissoc m (sets s))] (if-let [n (when (= 'set (first s)) (known-number (nth s 2)))] (assoc m (second s) n) m))) known ss))))
         cache (atom {})
         known-at (fn [a]
                    (loop [b a chain ()]
@@ -155,7 +159,7 @@
        (cond
          ;; what stands after a call that does not come back, or is no code: a trap where a machine would run whatever is there
          (nil? x) {:insn nil :ss [(list 'trap 1 (str "nothing is decoded at " (hex a)))]}
-         h (assoc x :takes (when-let [[c ns] (:takes h)] (let [n (get (known-at a) c)] (or (nil? n) (contains? ns n)))) :ss (vec (for [[c v] (:also h)] (if (= v 'next) (list 'set c (:next x)) (list 'undef c)))) :end (list 'host h))
+         h (assoc x :takes (when-let [[c ns] (:takes h)] (let [n (get (known-at a) c)] (if (nil? n) (not= *mutant* :number-unasked) (contains? ns n)))) :ss (vec (for [[c v] (:also h)] (if (= v 'next) (list 'set c (:next x)) (list 'undef c)))) :end (list 'host h))
          :else (let [ss (instance a (known-at a))
                e (last ss)
                e (when ('#{goto br call ret refuse} (first e)) e)
@@ -731,7 +735,7 @@
                         [['m (list 'fmul f 'a 'b)] ['m (list 'if (either special?) (list 'fadd f 'm 'c) (list 'fadd f 'c 'c))]]
                         ;; infinity by 0 is one though C is a NaN
                         (given (any (either special?) (special? 'c)) 'm
-                               (any (invalid f 'm 'a 'b 'c) (list 'if (list 'and 'u64 (either zero?) (nan? f 'm)) (invalid f (list 'fmul f 'a 'b) 'a 'b) 0))))]
+                               (any (invalid f 'm 'a 'b 'c) (if (= *mutant* :infinity-by-zero) 0 (list 'if (list 'and 'u64 (either zero?) (nan? f 'm)) (invalid f (list 'fmul f 'a 'b) 'a 'b) 0)))))]
           ;; the quotient has P+2 bits or more, and a last one for the remainder
           :div ['[a b]
                 (concat (unpack 'a 'sa 'ma 'ea) (unpack 'b 'sb 'mb 'eb)
@@ -789,13 +793,13 @@
 
 (def ^:private low '(add u64 t (add u64 16 (mul u64 i 16))))
 (def ^:private high '(add u64 t (add u64 24 (mul u64 i 16))))
-(def ^:private touches-ss "Whether one of the N bytes at P is in a range."
+(defn- touches-ss "Whether one of the N bytes at P is in a range." []
   (list '[p n t]
         '(let c (ld u64 t)) '(let i 0) '(let r 0)
         (list 'while '(lt u64 i c)
-              (list 'when (list 'and 'u64 (list 'lt 'u64 'p (list 'ld 'u64 high)) (list 'gt 'u64 '(add u64 p n) (list 'ld 'u64 low))) '(let r 1))
+              (list 'when (list 'and 'u64 (list 'lt 'u64 'p (list 'ld 'u64 high)) (list 'gt 'u64 (if (= *mutant* :begins-below) 'p '(add u64 p n)) (list 'ld 'u64 low))) '(let r 1))
               '(let i (add u64 i 1)))))
-(defn- guards-ss "The memory from P to Q, which is cut out of every range, and is one itself when W is 0." []
+(defn- guards-ss "The memory from P to Q, which is cut out of every range, and is one itself when W is 0 and it is not empty." []
   (list '[p q w t]
         '(let c (ld u64 t)) '(let i 0) '(let r 0)
         (list 'while '(lt u64 i c)
@@ -805,14 +809,14 @@
                     (list 'when (if (= *mutant* :upper-forgotten) 0 '(and u64 (lt u64 a p) (gt u64 b q)))
                           '(st u64 (add u64 t (add u64 16 (mul u64 c 16))) q) '(st u64 (add u64 t (add u64 24 (mul u64 c 16))) b) '(let c (add u64 c 1)))
                     (list 'when '(lt u64 a p) (list 'st 'u64 high 'p))
-                    (list 'when '(and u64 (ge u64 a p) (gt u64 b q)) (list 'st 'u64 low 'q))
+                    (list 'when '(and u64 (ge u64 a p) (gt u64 b q)) (list 'st 'u64 low (if (= *mutant* :above-forgotten) 'b 'q)))
                     ;; all of it: the last one is put there
                     (list 'when '(and u64 (ge u64 a p) (le u64 b q))
                           '(let c (sub u64 c 1)) '(let d 0)
                           (list 'st 'u64 low '(ld u64 (add u64 t (add u64 16 (mul u64 c 16))))) (list 'st 'u64 high '(ld u64 (add u64 t (add u64 24 (mul u64 c 16)))))))
               (list 'trap (list 'gt 'u64 'c (dec (long guard-room))) "more ranges of memory without writing than are kept")
               '(let i (add u64 i d)))
-        '(when (eq u64 w 0) (st u64 (add u64 t (add u64 16 (mul u64 c 16))) p) (st u64 (add u64 t (add u64 24 (mul u64 c 16))) q) (let c (add u64 c 1)))
+        (list 'when (if (= *mutant* :empty-kept) '(eq u64 w 0) '(and u64 (eq u64 w 0) (lt u64 p q))) '(st u64 (add u64 t (add u64 16 (mul u64 c 16))) p) '(st u64 (add u64 t (add u64 24 (mul u64 c 16))) q) '(let c (add u64 c 1)))
         (list 'trap (list 'gt 'u64 'c (dec (long guard-room))) "more ranges of memory without writing than are kept")
         '(st u64 t c)))
 
@@ -875,7 +879,7 @@
                                       (when guards [(list 'fn (number :touches) "mach$touches") (list 'fn (number :guards) "mach$guards")])
                                       (for [f fmas] (fma-function (number [:fma f]) f))
                                       (for [w softs] (soft-function (number w) w))
-                                      (when guards (for [[k [params & ss]] [[:touches touches-ss] [:guards (guards-ss)]]] (made-function (number k) params ss)))
+                                      (when guards (for [[k [params & ss]] [[:touches (touches-ss)] [:guards (guards-ss)]]] (made-function (number k) params ss)))
                                       codes
                                       (when (:indirect fs)
                                         [(list 'code at 1 0 0 0 0 ['(pi 0)]

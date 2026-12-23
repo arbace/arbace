@@ -45,13 +45,35 @@
 ;; numbers: a word whose operands are all numbers is one
 
 (defn norm "The integer V as type T holds it, a 64-bit number (u64's upper half negative, as a register's bits are)." [t v]
-  (let [[w s] (types t) m (.shiftLeft BigInteger/ONE (int w)) v (.mod (biginteger v) m)]
-    (.longValue ^BigInteger (if (and s (.testBit v (dec (int w)))) (.subtract v m) v))))
+  (let [[w s] (types t)]
+    (if (and (instance? Long v) (<= (long w) 64))
+      (let [v (long v) k (- 64 (long w))]
+        (cond (zero? k) v s (bit-shift-right (bit-shift-left v k) k) :else (unsigned-bit-shift-right (bit-shift-left v k) k)))
+      (let [m (.shiftLeft BigInteger/ONE (int w)) v (.mod (biginteger v) m)]
+        (.longValue ^BigInteger (if (and s (.testBit v (dec (int w)))) (.subtract v m) v))))))
 (defn- exact "V as the number T means by it." ^BigInteger [t v]
   (let [[w s] (types t) n (biginteger (norm t v))]
     (if (and (not s) (= w 64) (neg? (.signum n))) (.add n (.shiftLeft BigInteger/ONE 64)) n)))
 
-(defn- fold [w t args]
+(defn- fold-longs
+  "`fold` of W for 64-bit numbers A and B (nil: W takes one), in 64-bit arithmetic: a result's low bits are its operands' low bits' alone, an
+  order is that of the numbers T means. nil for the words left to `fold`, and a shift by the width or more."
+  [w t a b]
+  (let [a (long a) [bits s] (types t) bits (long bits)]
+    (if (nil? b)
+      (case w cv (norm t a) not (norm t (bit-not a)) neg (norm t (unchecked-negate a)) nil)
+      (let [b (long b) order (fn [] (let [a (long (norm t a)) b (long (norm t b))] (if (and (= bits 64) (not s)) (Long/compareUnsigned a b) (Long/compare a b))))
+            bit (fn [x] (if x 1 0))]
+        (case w
+          add (norm t (unchecked-add a b)) sub (norm t (unchecked-subtract a b)) mul (norm t (unchecked-multiply a b))
+          and (norm t (bit-and a b)) or (norm t (bit-or a b)) xor (norm t (bit-xor a b))
+          shl (when (and (< -1 b) (< b bits)) (norm t (bit-shift-left a b)))
+          shr (when (and (< -1 b) (< b bits)) (norm t (if s (bit-shift-right (long (norm t a)) b) (unsigned-bit-shift-right (long (norm t a)) b))))
+          eq (bit (= (norm t a) (norm t b))) ne (bit (not= (norm t a) (norm t b)))
+          lt (bit (neg? (long (order)))) le (bit (not (pos? (long (order))))) gt (bit (pos? (long (order)))) ge (bit (not (neg? (long (order)))))
+          nil)))))
+
+(defn- fold* [w t args]
   (when (and (every? integer? args) (< (long (first (types t))) 128))
     (let [[^BigInteger a ^BigInteger b] (map #(exact t %) args) bit (fn [x] (if x 1 0))
           n (fn [^BigInteger x]
@@ -68,6 +90,10 @@
         ctz (min (long (first (types t))) (let [z (.getLowestSetBit a)] (if (neg? z) 64 z)))
         cv (norm t a) eq (bit (= a b)) ne (bit (not= a b)) lt (bit (neg? (.compareTo a b)))
         le (bit (not (pos? (.compareTo a b)))) gt (bit (pos? (.compareTo a b))) ge (bit (not (neg? (.compareTo a b)))) nil))))
+
+(defn- fold [w t [a b & more :as args]]
+  (or (when (and (instance? Long a) (or (nil? b) (instance? Long b)) (nil? more) (< (long (first (types t))) 128)) (fold-longs w t a b))
+      (fold* w t args)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the table
@@ -470,7 +496,7 @@
        (sort-by key (:rows t)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
-;; the statements run on numbers: what §44.1 says of them, apart from any lowering. Atomic accesses as one thread's (no reservation), and
+;; the statements run on numbers: what §44.1 says of them, apart from any lowering. Atomic accesses as one thread's (its reservation A9's), and
 ;; memory a map of whole words
 
 (def ^:private two128 (.shiftLeft BigInteger/ONE 128))
@@ -485,18 +511,80 @@
 
 (defn- fetch "The bytes at P, of the byte map :bytes where the state has one, else the whole word of :mem." [st t p]
   (if-let [m (:bytes st)]
-    (let [w (long (first (types t)))
-          byte-at (fn [a] (let [b (get m a)] (cond (nil? b) (refuse :run "no byte at " a) (= :undefined b) (refuse :undefined "the byte at " a " is read, and has no defined value") :else b)))
-          v (reduce (fn [^BigInteger v i] (.or (.shiftLeft v 8) (biginteger (byte-at (+ (long p) (long i))))))
-                    BigInteger/ZERO (range (dec (quot w 8)) -1 -1))]
-      (if (= w 128) v (norm t v)))
+    (let [bits (long (first (types t))) p (long p)
+          byte-at (fn [i] (let [a (+ p (long i)) b (get m a)]
+                            (cond (number? b) b (nil? b) (refuse :run "no byte at " a) :else (refuse :undefined "the byte at " a " is read, and has no defined value"))))]
+     (if (< bits 128)
+      (loop [i (dec (quot bits 8)) v 0]
+        (if (neg? i)
+          (if (= t 'u64) v (norm t v))
+          (recur (dec i) (bit-or (bit-shift-left v 8) (long (byte-at i))))))
+      (reduce (fn [^BigInteger v i] (.or (.shiftLeft v 8) (biginteger (byte-at i)))) BigInteger/ZERO (range 15 -1 -1))))
     (get-in st [:mem p])))
 (defn- store "V written there." [st t p v]
-  (if (:bytes st)
+  (if-let [m (:bytes st)]
+    (if (instance? Long v)
+     (let [n (quot (long (first (types t))) 8) p (long p) v (long v)]
+       (assoc st :bytes (loop [i 0 m m] (if (= i n) m (recur (inc i) (assoc m (+ p i) (bit-and 255 (bit-shift-right v (min 63 (* 8 i))))))))))
     (let [v (biginteger v)]
       (reduce (fn [st i] (assoc-in st [:bytes (+ (long p) (long i))] (.intValue (.and (.shiftRight v (int (* 8 (long i)))) (biginteger 255)))))
-              st (range (quot (long (first (types t))) 8))))
+              st (range (quot (long (first (types t))) 8)))))
     (assoc-in st [:mem p] (norm t v))))
+
+(def ^:private reservation-block
+  "Whether a write touches the bytes a plain write to which, between a load-exclusive and its store-exclusive, makes `run` refuse the
+  store: the Arm ARM's local monitor marks an IMPLEMENTATION DEFINED granule (CTR_EL0.ERG, at most 2 KB, aligned), and whether a write
+  of the same PE inside it clears the monitor is IMPLEMENTATION DEFINED (this processor clears it for a byte 8 past the marked ones;
+  rv-crs23-a8b, finding 1). So the block is the largest granule's, the 2 KB-aligned one holding the marked address, and a write counts
+  when any of its bytes is in it. The one place this rule is written. [RESERVED BITS]: the marked address and size; [A N]: the write's
+  address and bytes."
+  (fn [[r bits] [a n]]
+    (let [g (bit-and (long r) -2048)] (and (< (long a) (+ g 2048)) (< g (+ (long a) (long n)))))))
+
+(defn- exclusive-exact
+  "CRS23 A8b: what one thread's reservation (A9's `reserved`, :reserved) leaves to the implementation, refused by name so that `run` is
+  exact (rv-crs23-a9 phase 2, P2-3). While a reservation is held: a store-exclusive to another address, or of another size than the
+  load-exclusive that made it (its bits kept beside it, :reserved-size), the Arm ARM's CONSTRAINED UNPREDICTABLE; and one after a plain
+  write (st, which dc zva and the pair stores are too, atomic-store, rmw, cas) any of whose bytes is in the reservation's block
+  (`reservation-block`), :reserved-touched, where whether the monitor clears is IMPLEMENTATION DEFINED; a write inside a when or a
+  while, whose address is not known before it runs, is taken as touching. A write wholly outside the block keeps the reservation, and so
+  does a load. A store-exclusive with no reservation fails, as `reserved` says. The statement S of the state ST, before `run` takes it:
+  [ST S], a reserve access whose value goes to the zero register, (do E), taken as a temporary's, which A9's `run` refuses (\"no
+  reserve-load\"). EV: run's evaluation, a cell read as it was before the statements."
+  [ev st s]
+  (let [s (if (and (seq? s) (= 'do (first s)) (seq? (second s)) ('#{reserve-load reserve-store} (first (second s))))
+            (list 'let (list 'tmp ::zero) (second s))
+            s)
+        e (first (filter #(and (seq? %) ('#{reserve-load reserve-store} (first %))) (tree-seq seq? seq s)))
+        held (and (seq? s) (contains? st :reserved) (:reserved-size st))
+        writes? (fn [x] (and (seq? x) ('#{st atomic-store rmw cas} (first x))))
+        ;; a write of a T at an address: [T ADDRESS]; :unknown inside a when or a while
+        w (when held
+            (case (first s)
+              st [(nth s 1) (nth s 2)]
+              atomic-store [(nth s 1) (nth s 3)]
+              (when while) (when (some writes? (tree-seq seq? seq (nnext s))) :unknown)
+              (some #(when (seq? %) (case (first %) rmw [(nth % 2) (nth % 4)] cas [(nth % 1) (nth % 3)] nil)) (tree-seq seq? seq s))))
+        done #(dissoc % :reserved-size :reserved-touched)]
+    [(cond (or (:trap st) (:goes st)) st
+           (= w :unknown) (assoc st :reserved-touched true)
+           w (let [[t p] w]
+               (if (reservation-block [(:reserved st) (:reserved-size st)] [(ev st p) (quot (long (first (types t))) 8)])
+                 (assoc st :reserved-touched true)
+                 st))
+           (= s '(reserve-clear)) (done st)
+           (nil? e) st
+           (= 'reserve-load (first e)) (-> st (assoc :reserved-size (first (types (second e)))) (dissoc :reserved-touched))
+           (not (and (contains? st :reserved) (:reserved-size st))) (done st)
+           :else (let [p (ev st (nth e 3)) bits (first (types (second e)))]
+                   (cond (not= p (:reserved st))
+                         (refuse :exclusive "a store-exclusive to another address than its load-exclusive's (constrained unpredictable)")
+                         (not= bits (:reserved-size st))
+                         (refuse :exclusive "a store-exclusive of another size than its load-exclusive (constrained unpredictable)")
+                         (:reserved-touched st)
+                         (refuse :exclusive "a store-exclusive after a plain write in its reservation's 2 KB block (implementation defined: whether the monitor clears)")
+                         :else (done st))))
+     s]))
 
 (defn- extreme "An atomic max or min of one thread: the greater or the lesser of A and B as the type T means them." [w t a b]
   (let [c (.compareTo (exact t a) (exact t b))] (norm t (if (= w 'max) (if (neg? c) b a) (if (neg? c) a b)))))
@@ -506,6 +594,15 @@
    prec (let [p (ev st (second e))] (binding [fl/*precision* p] (ev-float ev st (nth e 2))))
    (let [ks (expressions (first e)) as (map vector ks (rest e))]
     (fl/op (first e) (vec (keep (fn [[k x]] (when (#{'T 'F} k) x)) as)) (vec (keep (fn [[k x]] (when (= k 'E) (ev st x))) as))))))
+
+(defn- reserved
+  "A9: one thread's exclusive access E: [STATE VALUE]. The reservation, :reserved, is the address the last reserve-load read; a reserve-store
+  ends it, done (0) when it is of its address, not done (1) otherwise."
+  [ev st [h t _ p x]]
+  (let [p (ev st p)]
+    (cond (= h 'reserve-load) [(assoc st :reserved p) (fetch st t p)]
+          (= p (:reserved st)) [(dissoc (store st t p (ev st x)) :reserved) 0]
+          :else [(dissoc st :reserved) 1])))
 
 (defn run
   "The state after the statements SS, from the state S: {CELL NUMBER, :mem {ADDRESS NUMBER}}; a u128 cell's number not negative. Memory
@@ -551,7 +648,10 @@
                (let [[h a b c d] s]
                  (if (or (:trap st) (:goes st)) st
                      (case h
-                       set (assoc st a (ev st b))
+                       set (let [narrow (and (seq? b) (= 'cv (first b))) e (if narrow (nth b 2) b)]
+                             (if (and (seq? e) ('#{reserve-load reserve-store} (first e)))
+                               (let [[st v] (reserved ev st e)] (assoc st a (if narrow (ev st (list 'cv (second b) v)) v)))
+                               (assoc st a (ev st b))))
                        let (let [[w x t _ p n m] (when (seq? b) b)]
                              (case w
                                rmw (let [old (fetch st t (ev st p))]
@@ -560,6 +660,7 @@
                                cas (let [[_ t _ p e n] b old (fetch st t (ev st p))
                                          _ (met! :cas (str "(cas " t ")") (= old (norm t (ev st e))))]
                                      (assoc-in (if (= old (norm t (ev st e))) (store st t (ev st p) (ev st n)) st) [:tmp (second a)] old))
+                               (reserve-load reserve-store) (let [[st v] (reserved ev st b)] (assoc-in st [:tmp (second a)] v))
                                (assoc-in st [:tmp (second a)] (ev st b))))
                        set-at (assoc st (numbered 'at a (ev st b)) (ev st c))
                        ;; bytes with no defined value
@@ -575,11 +676,12 @@
                        while (loop [st st] (if (zero? (long (ev st a))) st (recur (reduce step st (nnext s)))))
                        do (do (ev st a) st)
                        fence st
+                       reserve-clear (dissoc st :reserved)
                        trap (if (zero? (long (ev st a))) st (assoc st :trap b))
                        br (if (zero? (long (ev st a))) st (assoc st :goes b))
                        (goto call ret) (assoc st :goes (ev st a))
                        (refuse :run "no " h)))))]
-    (dissoc (reduce step s ss) :tmp)))
+    (dissoc (reduce (fn [st s] (let [[st s] (exclusive-exact ev st s)] (step st s))) s ss) :tmp)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the sample
