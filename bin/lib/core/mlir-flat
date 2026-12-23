@@ -70,6 +70,15 @@ diff_check() { # the seeds of mlir-flat-diff.list (SPEC §35.14): each regenerat
     printf '@%s\n' "$f" >> "$d/files"; printf '%s\t%s\n' "$(printf '%s' "$f" | sed 's|/|__|g; s|\.mlir$||')" "$op" >> "$d/ops"
   done < <(grep -v '^#' "$root/test/core/kernel/mlir-flat-diff.list")
   mexe=$(mliri_runs "$d/files" "$d/mliri") || return 1
+  # a row of mliri's runs a seed (a656's R4): prepare drops a file it cannot read and still ends 0
+  if [ "$(wc -l < "$d/mliri/runs.tsv")" != "$(wc -l < "$d/files")" ]; then echo "   FAIL diff-check: $(wc -l < "$d/files") seeds, $(wc -l < "$d/mliri/runs.tsv") run by mliri"; rc=1
+  else echo "   ok   diff-check: $(wc -l < "$d/files") seeds, each run by mliri"; fi
+  # its control: a seed mliri cannot read beside them must be missed by the count
+  printf 'func.func @main( {\n' > "$d/unread.mlir"; { cat "$d/files"; printf '@%s\n' "$d/unread.mlir"; } > "$d/files-ctl"
+  if mliri_runs "$d/files-ctl" "$d/mliri-ctl" > /dev/null && [ "$(wc -l < "$d/mliri-ctl/runs.tsv")" != "$(wc -l < "$d/files-ctl")" ]
+  then echo "   ok   diff-check control: an unreadable seed told by the count"
+  else echo "   FAIL diff-check control: an unreadable seed not told by the count"; rc=1; fi
+  rm -rf "$d/mliri-ctl"
   while IFS=$'\t' read -r id name args; do
     f=$(printf '%s' "${id%%#*}" | sed 's/^@//'); op=$(awk -F'\t' -v n="$name" '$1 == n {print $2}' "$d/ops")
     # shellcheck disable=SC2086
@@ -177,7 +186,8 @@ case ${1:-} in
       case $b in *_mlir-flat_diff-*)
         if (cd "$root" && arbace_tool -m arbace.kernel.native mutate semantic@k "$d/$hisa/$b.img" "$d/$hisa/$b.semantic.img") > "$d/$hisa/$b.semantic.log" 2>&1; then
           (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --native "$d/$hisa/$b.semantic.img" "$d/runs/$b.core" < /dev/null > "$d/runs/$b.semantic.out" 2> "$d/runs/$b.semantic.err"); st=$?
-          if [ "$st" = 0 ] && cmp -s "$d/runs/$b.out" "$d/runs/$b.semantic.out"; then echo "   FAIL control $b: a wrong template in @k not told"; rc=1
+          # told: the image runs to 0 and prints another output (a656's R5: a crash or a load's refusal is no telling)
+          if [ "$st" != 0 ] || cmp -s "$d/runs/$b.out" "$d/runs/$b.semantic.out"; then echo "   FAIL control $b: a wrong template in @k not told (status $st)"; rc=1
           else echo "   ok   control $b: a wrong template in @k told (status $st)"; fi
         else echo "   FAIL control $b: no wrong template planted: $(tail -1 "$d/$hisa/$b.semantic.log")"; rc=1; fi
         rm -f "$d/$hisa/$b.semantic.img" ;;

@@ -433,11 +433,14 @@
   (if (str/starts-with? s "0x")
     (op! "arith.constant " (if (= t "f32") s (case s "0x7F800000" "0x7FF0000000000000" "0xFF800000" "0xFFF0000000000000" "0x7FF8000000000000")) " : " t)
     (op! "arith.constant " s " : " t)))
-(declare of-type-f)
+(declare of-type-f zero+ signed-num)
 (defn- float-step! [pool]
   (let [t (pick float-types) a (of-type-f pool t) b (of-type-f pool t)]
     (case (rint 9)
-      (0 1 2) (padd pool t (op! "arith." (pick ["addf" "subf" "mulf" "divf" "remf" "maximumf" "minimumf" "maxnumf" "minnumf"]) " " a ", " b " : " t))
+      (0 1 2) (let [k (pick ["addf" "subf" "mulf" "divf" "remf" "maximumf" "minimumf" "maxnumf" "minnumf"])
+                    ;; maxnumf and minnumf of -0.0 and +0.0 give "either of them" (ArithOps.td): the zeros made one sign first
+                    [a b] (if (#{"maxnumf" "minnumf"} k) [(zero+ a t) (zero+ b t)] [a b])]
+                (padd pool t (op! "arith." k " " a ", " b " : " t)))
       3 (padd pool t (op! "arith.negf " a " : " t))
       4 (padd pool "i1" (op! "arith.cmpf " (pick ["oeq" "one" "olt" "ole" "ogt" "oge" "ueq" "une" "ult" "ule" "ugt" "uge" "ord" "uno" "true" "false"]) ", " a ", " b " : " t))
       5 (if (= t "f32") (padd pool "f64" (op! "arith.extf " a " : f32 to f64")) (padd pool "f32" (op! "arith.truncf " a " : f64 to f32")))
@@ -447,8 +450,12 @@
               a2 (op! "arith.minimumf " (op! "arith.maximumf " a1 ", " (fconst t "-1000.0") " : " t) ", " (fconst t "1000.0") " : " t)]
           (padd pool "i32" (op! "arith.fptosi " a2 " : " t " to i32")))
       (let [k (pick ["absf" "floor" "ceil" "round" "roundeven" "trunc" "copysign" "sqrt"])]
-        (padd pool t (op! "math." k " " a (when (= k "copysign") (str ", " b)) " : " t))))))
-(defn- of-type-f [pool t] (or (pick (pool t)) (fconst t (rand-float-text))))
+        (padd pool t (op! "math." k " " a (when (= k "copysign") (str ", " (signed-num b t))) " : " t))))))
+(defn- of-type-f "A value of type t: one of the pool's, or a third of the time a constant of the edges (rand-float-text)." [pool t]
+  (or (when-not (chance 33) (pick (pool t))) (fconst t (rand-float-text))))
+(defn- zero+ "x, a zero of either sign made +0.0." [x t] (op! "arith.select " (op! "arith.cmpf oeq, " x ", " (fconst t "0.0") " : " t) ", " (fconst t "0.0") ", " x " : " t))
+(defn- signed-num "x, a NaN made 1.0 (a NaN's sign from an operation is not promised)." [x t]
+  (op! "arith.select " (op! "arith.cmpf uno, " x ", " x " : " t) ", " (fconst t "1.0") ", " x " : " t))
 (defn- print-float! "V printed, a NaN as the one quiet NaN (a NaN's sign and payload are not the operations' to promise)." [v t]
   (let [nan? (op! "arith.cmpf uno, " v ", " v " : " t)]
     (emit! "vector.print " (op! "arith.select " nan? ", " (fconst t "0x7FC00000") ", " v " : " t) " : " t)))

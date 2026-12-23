@@ -26237,7 +26237,10 @@ Every value made is printed (vector.print, printMemref). No operation is poison 
 - a shift's amount is taken modulo the width;
 - math.ipowi's exponent is kept in 0..7;
 - arith.fptosi's operand is made finite and kept within ±1000 first;
-- a NaN is printed as the one quiet NaN, since a NaN's sign and payload are not the operations' to promise.
+- a NaN is printed as the one quiet NaN, since a NaN's sign and payload are not the operations' to promise;
+- maxnumf and minnumf take their zeros as +0.0 first: of -0.0 and +0.0 ArithOps.td says "the result is either of them" (a656's
+  R1);
+- copysign's sign operand, when a NaN, is made 1.0: an operation's NaN has no promised sign.
 
 B modules share one file, each a pair `@k_S`, `@m_S`, with a `@main` calling each in turn. So the native route pays for its
 image (about 49 MB, about 30 s to emit) once per B modules. The images are removed once compared.
@@ -26254,7 +26257,7 @@ image (about 49 MB, about 30 s to emit) once per B modules. The images are remov
 - `linalg`: linalg.generic over random indexing maps (permutations, projections, broadcasts), with parallel and reduction
   loops;
 - `float`: f32 and f64 with fastmath absent: arithmetic, comparisons by every predicate, conversions, and math's exact
-  operations.
+  operations; a third of the operands are edge constants (infinities, a subnormal, ±0, large and small values; R2).
 
 **Free with every module.** `gen` reads each module with repr/mlir and prints it generically. It then reads that print and
 prints it again, and requires the two prints, and their forms, to be equal.
@@ -26280,7 +26283,13 @@ test/core/kernel/mlir-flat-diff.list's seeds. The one seed today is int 169, fau
   and read round;
 - mliri's output must equal the kept CHECK lines;
 - mliri under the seed's mutant must differ from them. For int 169 the mutant is `MLIRI_MUTANT=mulsi-hi-from-lo`, the
-  expression before the cure.
+  expression before the cure;
+- mliri must run one row a seed: prepare drops a file it cannot read and still ends 0, so the count is checked, and a seed
+  mliri cannot read, put beside them, must be told by it (a656's R4).
+
+The seed reaches few operations: one operand pair, so `--break arith.divsi`, `:signed-compare`, `:switch` and
+`semantic@mlirflat_mulh` (mulh's low limbs are 1·1, the carry 0 either way) catch nothing on it. A second kept seed would need a
+mutant of mliri's own for each operation it holds, which mliri has only for mulsi_extended; the wider reach is the random runs'.
 
 The other two routes' plants:
 - **the evaluator**: the seed's row in mlir-flat-sample.list, and mlir-flat-controls.list's row `mulsi-hi-from-lo`. Under that
@@ -26288,7 +26297,7 @@ The other two routes' plants:
   reject it;
 - **native**: core-mlir-native's list has the seed. emit-sample gives its image a wrong template in `@k` (`arbace.kernel.native
   mutate semantic@k`: on arm64 the first mul is made an add, on amd64 the first add a sub). The image's output must then
-  differ from the evaluator's.
+  run to status 0 and print another output than the evaluator's; a crash or a refused load is not counted as told (a656's R5).
 
 ## 36. CR8 between managed worlds: Scheme and OCaml in one program (cr8-managed-1222)
 
