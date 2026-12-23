@@ -18,6 +18,7 @@
 (def ^:private fixture "test/core/kernel/cfacts-ptr-params.c")
 (def ^:private rungs "test/core/kernel/cfacts-ptr-rungs.c")
 (def ^:private twice "test/core/kernel/cfacts-ptr-twice.c")
+(def ^:private pair ["test/core/kernel/cfacts-ptr-pair.c" "test/core/kernel/cfacts-ptr-pair.other.c"])
 
 (defn- answer "A parameter's answer as the fixture writes it." [{:keys [shape cause length borrow obstacles] nul :null}]
   (if cause
@@ -34,10 +35,15 @@
   (into (sorted-map) (for [l (str/split-lines text) :let [[_ a] (re-find #"//: (.*)$" l)] :when a x (str/split a #", ")
                            :let [[_ k v] (re-find #"^(\S+) (.*\S)\s*$" x)]] [k v])))
 
-(defn- raised [root ^String path n]
-  (let [h (host/load-host (str root "/test/c/host")) t (cs/read-tu h ["-std=gnu23"] root path)]
-    (when-not (= :ok (:status t)) (throw (ex-info (str path ": " (:message t)) {})))
-    (cs/raise (vec (repeat n t)) path)))
+(def ^:private host-of (memoize (fn [root] (host/load-host (str root "/test/c/host")))))
+(def ^:private raised-units
+  "The units of paths raised as one program; once a run, since every part of the check reads the same ones."
+  (memoize (fn [root paths]
+             (cs/raise (vec (for [path paths] (let [t (cs/read-tu (host-of root) ["-std=gnu23"] root path)]
+                                                (when-not (= :ok (:status t)) (throw (ex-info (str path ": " (:message t)) {})))
+                                                t)))
+                       (first paths)))))
+(defn- raised [root path n] (raised-units root (vec (repeat n path))))
 
 (def ^:private review
   "The programs of the non-author's review of 2026-12-22 as they came (a to e, part) and those added with its cures (f): each true to
@@ -154,12 +160,13 @@
                           why)))]
     (load! body)
     (println (str "cfacts: " (count ms) " mutants, " (count (remove nil? judged)) " not caught"))
-    (when (or (empty? ms) (some some? judged)) (System/exit 1))))
+    (not (or (empty? ms) (some some? judged)))))
 
 (defn- check! [root]
   (let [u (raised root fixture 1) want (expected (slurp (str root "/" fixture)))
         ru (raised root rungs 1) rwant (expected (slurp (str root "/" rungs)))
         tu (raised root twice 2) twant (expected (slurp (str root "/" twice)))
+        pu (raised-units root (vec pair)) pwant (expected (apply str (for [f pair] (slurp (str root "/" f)))))
         fail (atom 0)
         say (fn [ok? msg] (when-not ok? (swap! fail inc)) (println (str "   " (if ok? "ok   " "FAIL ") msg)))
         judge (fn [f u want] (let [d (differences want (answers u {:whole? true}))]
@@ -179,6 +186,7 @@
     (judge fixture u want)
     (judge rungs ru rwant)
     (judge twice tu twant)
+    (judge (str/join ", " pair) pu pwant)
     (let [recorded (read-string (slurp (str root "/" review-answers))) files (review-files root)
           units (vec (for [f files] [f (raised root (str review "/" f) 1)]))
           bad (vec (for [[f fu] units d (differences (into (sorted-map) (recorded f)) (answers fu (whole-of f)))] (into [f] d)))
@@ -253,7 +261,7 @@
       (say (and (= "internal error: the chain not settled in 21 turns" (refused 21 step)) (refused 50 #(conj % (count %))))
            "settle: a bound one short, and a step that adds, each refused by name"))
     (println (str "cfacts: " (if (zero? (long @fail)) "ok" (str @fail " FAIL"))))
-    (when (pos? (long @fail)) (System/exit 1))))
+    (zero? (long @fail))))
 
 (defn -main [root & [what only]]
   (if (= what "answers")
@@ -261,4 +269,6 @@
     (do (println "{")
         (doseq [f (review-files root)] (println (str " " (pr-str f) "\n " (pr-str (into (sorted-map) (answers (raised root (str review "/" f) 1) (whole-of f)))))))
         (println "}"))
-    (if (= what "mutants") (text-mutants! root only) (check! root))))
+    ;; the check, then the text's mutants over the units it raised; --mutants, those alone
+    (let [ok (or (= what "mutants") (check! root)) caught (text-mutants! root only)]
+      (when-not (and ok caught) (System/exit 1)))))
