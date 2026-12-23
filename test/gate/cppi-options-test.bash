@@ -1,0 +1,135 @@
+#!/bin/bash
+# c-options-cpp-1223 (main's rulings, built as recommended, not ruled by the user): the C++ run corpora's options, on planted trees.
+#  - bin/lib/cppi/lists.bash's run lists read every dg-options and dg-additional-options directive in the file's order, quoted,
+#    braced or one bare word; dg-options replaces, dg-additional-options appends (DejaGnu); a directive with a target selector
+#    counts when the selector holds on the reference host (test/cpp/dg-targets.edn, test/c/dg-targets.edn, the host's triple); one
+#    whose selector names what neither table decides fails the list by name when it would change the program's STD or ARGS
+#    (rulings 1 and 2); -ansi is c++98 in the STD column, the last -std= or -ansi wins
+#  - cppi_opts: -fpermissive, an -fabi-version= or -fabi-compat-version= other than g++ 15.2's default, and an -O level of a
+#    program that names __OPTIMIZE__ or __NO_INLINE__ reach ARGS, to be refused by name (rulings 4 and 5)
+#  - bin/lib/cppi/route.bash's cppi_run_refusal: the options the run route refuses by name, whatever CPPI_ROUTE (rulings 4-6)
+#  - arbace.cpp.check/run-judge: a refused program's row `option-refused OPTION: WHY`, in test/cpp/divergences.edn's classes
+#    permissive (-fpermissive) and option-refused (the rest)
+# needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
+set -uo pipefail
+here=$(cd "$(dirname "$0")/../.." && pwd)
+export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}
+[ -x "$ARBACE_HOST_EXE" ] || { echo "cppi-options-test: no executable $ARBACE_HOST_EXE" >&2; exit 2; }
+export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"
+t=$(mktemp -d "$TMPDIR/cppi-options-test.XXXXXX"); trap 'rm -rf "$t"' EXIT
+n=0 fail=0
+ok() { n=$((n + 1)); echo "ok   $1"; }
+no() { n=$((n + 1)); fail=1; echo "FAIL $1"; }
+root=$here; . "$here/bin/lib/tools.bash"; . "$here/bin/lib/cppi/lists.bash"
+
+# ---- the run lists on a planted g++.dg and libstdc++ testsuite
+g=$t/gxx; mkdir -p "$g"
+c() { local f=$1; shift; { echo '// { dg-do run }'; printf '%s\n' "$@"; echo 'int main () { return 0; }'; } > "$g/$f"; }
+c addl.C '// { dg-options "-DA=1" }' '// { dg-additional-options "-DB=2" }'
+c bare.C '// { dg-options -fno-rtti }'
+c selected.C '// { dg-options "-DX" { target *-*-mingw* } }' '// { dg-options "-DY" }'
+c replaced.C '// { dg-options "-DA" }' '// { dg-options "-DB" }'
+c ansi.C '// { dg-options "-ansi -pedantic-errors" }'
+c stdlater.C '// { dg-options "-std=c++14" }' '// { dg-additional-options "-std=c++20" }'
+c ansilater.C '// { dg-options "-std=gnu++20" }' '// { dg-additional-options "-ansi" }'
+c simulator.C '// { dg-options "-DS=1" { target simulator } }'
+c ilp32.C '// { dg-additional-options "-DI" { target { { i?86-*-* x86_64-*-* } && ilp32 } } }'
+c x86.C '/* { dg-additional-options "-DX86" { target { x86_64-*-* } } } */'
+c notia32.C '// { dg-additional-options {-DN -DM} { target { ! ia32 } } }'
+c cxx20.C '// { dg-additional-options "-DC20" { target c++20 } }'
+{ echo '// { dg-do run { target c++20 } }'; echo '// { dg-additional-options "-DC20" { target c++20 } }'; echo 'int main () {}'; } > "$g/cxx20run.C"
+c harmless.C '// { dg-additional-options "-w" { target nosuch_name } }'
+c permissive.C '// { dg-options "-fpermissive -w" }'
+c abi0.C '// { dg-options "-fabi-version=0 -w" }'
+c abi8.C '// { dg-options "-fabi-version=8 -fabi-compat-version=8 -Wabi=0" }'
+c compat13.C '// { dg-options "-fabi-compat-version=13" }'
+c opt.C '// { dg-options "-O2 -fno-inline" }' '#if ! __NO_INLINE__' '#endif'
+c optplain.C '// { dg-options "-O2" }'
+c opt0.C '// { dg-options "-O2 -O0" }' '#if __OPTIMIZE__' '#endif'
+want() { # NAME STD ARGS
+  local got; got=$(awk -F'\t' -v i="gxx-dg-run/$1" '$1 == i { print $2 "|" $3 }' "$t/gxx.tsv")
+  [ "$got" = "$2|$3" ] && ok "run list: $1: $2 [$3]" || no "run list: $1: [$got], want [$2|$3]"
+}
+cppi_gxxdg=$g
+if ( run_list_gxxdg ) > "$t/gxx.tsv" 2> "$t/gxx.err"; then
+  want addl.C gnu++17 "-DA=1 -DB=2 "
+  want bare.C gnu++17 "-fno-rtti "
+  want selected.C gnu++17 "-DY "
+  want replaced.C gnu++17 "-DB "
+  want ansi.C c++98 ""
+  want stdlater.C c++20 ""
+  want ansilater.C c++98 ""
+  want simulator.C gnu++17 ""
+  want ilp32.C gnu++17 ""
+  want x86.C gnu++17 "-DX86 "
+  want notia32.C gnu++17 "-DN -DM "
+  want cxx20.C gnu++17 ""
+  want cxx20run.C gnu++20 "-DC20 "
+  want harmless.C gnu++17 ""
+  want permissive.C gnu++17 "-fpermissive "
+  want abi0.C gnu++17 ""
+  want abi8.C gnu++17 "-fabi-version=8 -fabi-compat-version=8 "
+  want compat13.C gnu++17 ""
+  want opt.C gnu++17 "-O2 "
+  want optplain.C gnu++17 ""
+  want opt0.C gnu++17 ""
+else
+  no "run list: the planted tree failed: $(cat "$t/gxx.err")"
+fi
+# a directive whose selector neither table decides fails the list by name when it changes the options
+c undecided.C '// { dg-additional-options "-DU" { target nosuch_name } }'
+( run_list_gxxdg ) > "$t/gxx.tsv" 2> "$t/gxx.err" && no "run list: an undecided selector that changes ARGS passed" \
+  || { grep -q 'undecided.C.*nosuch_name' "$t/gxx.err" && ok "run list: an undecided selector that changes ARGS fails, named" \
+         || no "run list: undecided: $(cat "$t/gxx.err")"; }
+rm -f "$g/undecided.C"
+# libstdc++'s: the util directory first, then the options
+s=$t/ts; mkdir -p "$s/20_util/x" "$s/util"
+printf '// { dg-do run }\n// { dg-additional-options "-DL=1" }\nint main () {}\n' > "$s/20_util/x/a.cc"
+printf '// { dg-options "-std=gnu++20" }\n// { dg-do run }\n// { dg-additional-options "-fno-rtti" { target *-*-linux* } }\nint main () {}\n' > "$s/20_util/x/b.cc"
+cppi_ts=$s
+if ( run_list_libstdcxx ) > "$t/ts.tsv" 2> "$t/ts.err"; then
+  [ "$(awk -F'\t' '$1 == "libstdcxx/20_util/x/a.cc" { print $2 "|" $3 }' "$t/ts.tsv")" = "gnu++17|-I$s/util -DL=1 " ] \
+    && ok "run list: libstdc++'s dg-additional-options" || no "run list: libstdc++'s a.cc: $(cat "$t/ts.tsv")"
+  [ "$(awk -F'\t' '$1 == "libstdcxx/20_util/x/b.cc" { print $2 "|" $3 }' "$t/ts.tsv")" = "gnu++20|-I$s/util -fno-rtti " ] \
+    && ok "run list: libstdc++'s selected directive" || no "run list: libstdc++'s b.cc: $(cat "$t/ts.tsv")"
+else
+  no "run list: the planted testsuite failed: $(cat "$t/ts.err")"
+fi
+
+# ---- the run route's refusals by name
+. "$here/bin/lib/cppi/route.bash"
+printf 'int main () { return 0; }\n' > "$t/plain.C"
+printf '#include <thread>\nint main () { std::thread t ([] {}); t.join (); }\n' > "$t/threads.C"
+refusal() { # ARGS PATH WANT (a regex over the refusal, or empty: none)
+  local got; got=$(cppi_run_refusal "$1" "$2" 2>&1)
+  if [ -z "$3" ]; then [ -z "$got" ] && ok "refusal: [$1] none" || no "refusal: [$1]: [$got], want none"
+  else printf '%s' "$got" | grep -q -E "$3" && ok "refusal: [$1] $3" || no "refusal: [$1]: [$got], want $3"; fi
+}
+refusal "-fpermissive " "$t/plain.C" '^-fpermissive: '
+refusal "-fabi-version=8 -fabi-compat-version=8 " "$t/plain.C" '^-fabi-version=8: '
+refusal "-fabi-compat-version=0 " "$t/plain.C" '^-fabi-compat-version=0: '
+refusal "-fnew-ttp-matching " "$t/plain.C" '^-fnew-ttp-matching: '
+refusal "-fno-new-ttp-matching " "$t/plain.C" '^-fno-new-ttp-matching: '
+refusal "-I/x -fno-implicit-templates " "$t/plain.C" '^-fno-implicit-templates: '
+refusal "-O2 " "$t/plain.C" '^-O2: '
+refusal "-fno-threadsafe-statics " "$t/threads.C" '^-fno-threadsafe-statics: '
+refusal "-fno-threadsafe-statics " "$t/plain.C" ''
+refusal "-DX=1 -fno-exceptions -fstrict-enums -fno-rtti -faligned-new " "$t/plain.C" ''
+
+# ---- run-judge: a refused program's row and its class
+mkdir -p "$t/j/gxx-dg-run" "$t/j/files/gxx-dg-run/eh/spec5.C" "$t/j/files/gxx-dg-run/abi/m.C"
+printf 'gxx-dg-run/eh/spec5.C\tgnu++17\t-fpermissive \tx\ngxx-dg-run/abi/m.C\tgnu++17\t-fabi-version=8 \tx\n' > "$t/j/gxx-dg-run/list.tsv"
+printf 'gxx-dg-run/eh/spec5.C\tir-missing\t\t\t\ngxx-dg-run/abi/m.C\tir-missing\t\t\t\n' > "$t/j/gxx-dg-run/nodes.tsv"; : > "$t/j/gxx-dg-run/run.tsv"
+for i in eh/spec5.C abi/m.C; do echo 98 > "$t/j/files/gxx-dg-run/$i/ir.status"; echo refused > "$t/j/files/gxx-dg-run/$i/route"; done
+cppi_run_refusal "-fpermissive " "$t/plain.C" > "$t/j/files/gxx-dg-run/eh/spec5.C/ir.log"
+cppi_run_refusal "-fabi-version=8 " "$t/plain.C" > "$t/j/files/gxx-dg-run/abi/m.C/ir.log"
+{ echo '{:id "gxx-dg-run/eh/spec5.C" :status 0 :stdout "00"}'; echo '{:id "gxx-dg-run/abi/m.C" :status 0 :stdout "00"}'; } > "$t/ref.edn"
+(cd "$here" && CI_SUBSET=1 CPPI_RUN_REF=$t/ref.edn arbace_tool -m arbace.cpp.check run-judge "$t/j" eval gxx-dg-run) > "$t/j.out" 2>&1
+r() { grep -F "[\"gxx-dg-run/$1\"" "$t/j/results-eval.edn"; }
+r eh/spec5.C | grep -q ':option-refused "-fpermissive: .*" :permissive\]' && ok "run-judge: -fpermissive's row, class permissive" \
+  || no "run-judge: spec5.C: $(r eh/spec5.C; tail -3 "$t/j.out")"
+r abi/m.C | grep -q ':option-refused "-fabi-version=8: .*" :option-refused\]' && ok "run-judge: -fabi-version=8's row, class option-refused" \
+  || no "run-judge: m.C: $(r abi/m.C; tail -3 "$t/j.out")"
+
+echo "cppi-options-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
+exit $fail

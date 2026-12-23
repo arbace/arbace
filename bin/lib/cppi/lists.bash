@@ -13,7 +13,8 @@
 #               (-fcontracts, which clang does not have), no
 #               dg-additional-sources, -flto or xfail, no target selector naming only another architecture or OS; the
 #               standard from the selector (target c++20 -> gnu++20, c++14_down -> gnu++14 ...; default gnu++17, g++'s; coroutines/
-#               gnu++20, as coroutines.exp runs them) or dg-options' -std
+#               gnu++20, as coroutines.exp runs them), then the last -std= or -ansi (c++98) of its directives (cppi_dg_rows: every
+#               dg-options and dg-additional-options, DejaGnu's order and selectors)
 # Needs root (the checkout) and the extracted trees (cppi_extract).
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
 cppi_gcc=$root/.tmp/cppi/gcc/gcc-15.2.0
@@ -45,13 +46,69 @@ cppi_extract() {
   tar -xJf "$t" -C "$root/.tmp/cppi/gcc" gcc-15.2.0/libstdc++-v3/testsuite gcc-15.2.0/gcc/testsuite/g++.dg
 }
 
-# the options a test's dg-options give both compilers (the modelled ones)
-cppi_opts() {
-  tr ' ' '\n' | grep -E '^-(D|U|f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates))' | tr '\n' ' ' || true
+# the options a test's directives give both compilers (the modelled ones), in their order, each followed by one space (the IR
+# records' keys hold ARGS as written). c-options-cpp-1223 (main's rulings 4 and 5, built as recommended, not ruled by the user):
+# and the ones the run route refuses by name (bin/lib/route.bash's cppi_run_refusal), so that the refusal names them:
+# -fpermissive; an -fabi-version= other than g++ 15.2's default (c-family/c-opts.cc: latest_abi_version and default_abi_version
+# 20, 0 the latest, a larger one warned of and 20 used) and an -fabi-compat-version= other than its default 13
+# (abi_compat_default); the last -O level other than -O0 of a program PATH whose text names __OPTIMIZE__ or __NO_INLINE__
+# (neither side is given an -O level: the judge's -O0 is C's rule, so such a program's own text is not the one its test meant).
+# The default ABI's spellings are taken, left out (a300's D4: what changes nothing ci computes is not given).
+cppi_opts() { # cppi_opts [PATH] < OPTIONS
+  local p=${1:-} o out="" lasto="" i=0 at=-1 n
+  local -a toks
+  read -r -d '' -a toks || true
+  for o in ${toks[@]+"${toks[@]}"}; do
+    case $o in -O|-O[0-9]*|-Os|-Og|-Oz|-Ofast) lasto=$o; at=$i ;; esac
+    i=$((i + 1))
+  done
+  if [ "$lasto" = -O0 ] || [ -z "$p" ] || [ $at -lt 0 ] || ! grep -q -E '__OPTIMIZE|__NO_INLINE__' "$p"; then at=-1; fi
+  i=0
+  for o in ${toks[@]+"${toks[@]}"}; do
+    if [[ $o =~ ^-(D|U|f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates)) ]] \
+       || [ "$o" = -fpermissive ] || [ $i = $at ]; then out+="$o "
+    elif [[ $o =~ ^-fabi-version=([0-9]+)$ ]]; then n=$((10#${BASH_REMATCH[1]})); [ $n = 0 ] || [ $n -ge 20 ] || out+="$o "
+    elif [[ $o =~ ^-fabi-compat-version=([0-9]+)$ ]]; then [ $((10#${BASH_REMATCH[1]})) = 13 ] || out+="$o "
+    fi
+    i=$((i + 1))
+  done
+  printf '%s' "$out"
+}
+
+# c-options-cpp-1223 (main's rulings 1 and 2, built as recommended, not ruled by the user): the run lists' rows from
+# ID<TAB>STD<TAB>PATH lines (STD the corpus's default or the dg-do selector's), PREFIX before each ARGS: every dg-options and
+# dg-additional-options directive of PATH read as DejaGnu does (bin/lib/cppi/dgopts.awk), a target-selected one counted when its
+# selector holds on the reference host (test/cpp/dg-targets.edn's effective targets, then test/c/dg-targets.edn's, its triple);
+# STD the last -std= or -ansi (c++98) of them. A directive whose selector names what neither table decides fails the list, the
+# program and the names named, when it would change the program's STD or ARGS (counted or not); one that changes neither is left.
+cppi_dg_atoms() {
+  local f
+  for f in "$root/test/cpp/dg-targets.edn" "$root/test/c/dg-targets.edn"; do
+    awk '/:effective \{/ { on = 1 } on { sub(/;.*/, ""); print; if (/\}/) exit }' "$f" \
+      | grep -o '"[^"]*" \(true\|false\)' | sed 's/"\([^"]*\)" true/\1=1/; s/"\([^"]*\)" false/\1=0/'
+  done | tr '\n' ' '
+}
+cppi_dg_rows() { # cppi_dg_rows PREFIX < ID STD PATH lines
+  local prefix=$1 triple atoms id s0 f0 s1 f1 words p a0 a1 st=0
+  triple=$(sed -n 's/.*:triple "\([^"]*\)".*/\1/p' "$root/test/c/dg-targets.edn" | head -1)
+  atoms=$(cppi_dg_atoms)
+  while IFS=$'\037' read -r id s0 f0 s1 f1 words p; do
+    if [ "$id" = ERROR ]; then echo "cppi: $s0: $f0" >&2; st=1; continue; fi
+    a0=$(printf '%s' "$f0" | cppi_opts "$p")
+    if [ -n "$words" ]; then
+      a1=$(printf '%s' "$f1" | cppi_opts "$p")
+      if [ "$a0|$s0" != "$a1|$s1" ]; then
+        echo "cppi: $id: a dg-options or dg-additional-options directive whose selector names $words, which test/cpp/dg-targets.edn and test/c/dg-targets.edn do not decide, changes its options ([$s0 $a0] or [$s1 $a1])" >&2
+        st=1; continue
+      fi
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$id" "$s0" "$prefix$a0" "$p"
+  done < <(awk -v triple="$triple" -v atoms="$atoms" -f "$root/bin/lib/cppi/dgopts.awk" | tr '\t' '\037')
+  return $st
 }
 
 run_list_libstdcxx() {
-  local f std opts s
+  local f std
   cppi_scratch
   ( cd "$cppi_ts" && find . -name '*.cc' -path './[0-9][0-9]_*' | LC_ALL=C sort ) | sed 's|^\./||' > "$cppi_tmp/cppi-all.list"
   ( cd "$cppi_ts" && xargs grep -L -E "dg-do (compile|link|preprocess)|dg-error|dg-additional-sources|dg-require-(thread|effective-target pthread)|-pthread|dg-require-sharedlib|dg-require-namedlocale|dg-require-fileio|dg-require-gthreads|dg-require-debug-mode|xfail" < "$cppi_tmp/cppi-all.list" ) \
@@ -61,15 +118,12 @@ run_list_libstdcxx() {
     if grep -q -E 'target c\+\+26' "$cppi_ts/$f"; then std=gnu++26
     elif grep -q -E 'target c\+\+23' "$cppi_ts/$f"; then std=gnu++23
     elif grep -q -E 'target c\+\+2[0a]' "$cppi_ts/$f"; then std=gnu++20; fi
-    opts=$(grep -o 'dg-options "[^"]*"' "$cppi_ts/$f" | head -1 | sed 's/dg-options "//; s/"$//' || true)
-    s=$(printf '%s' "$opts" | grep -o -- '-std=[a-z+0-9]*' | tail -1 | sed 's/-std=//' || true)
-    [ -n "$s" ] && std=$s
-    printf 'libstdcxx/%s\t%s\t%s\t%s\n' "$f" "$std" "-I$cppi_ts/util $(printf '%s' "$opts" | cppi_opts)" "$cppi_ts/$f"
-  done < "$cppi_tmp/cppi-run.list"
+    printf 'libstdcxx/%s\t%s\t%s\n' "$f" "$std" "$cppi_ts/$f"
+  done < "$cppi_tmp/cppi-run.list" | cppi_dg_rows "-I$cppi_ts/util "
 }
 
 run_list_gxxdg() {
-  local f sel std opts s
+  local f sel std
   cppi_scratch
   ( cd "$cppi_gxxdg" && grep -rl --include='*.C' --include='*.cc' -E 'dg-do run' . | LC_ALL=C sort ) | sed 's|^\./||' \
     | grep -v -E '^(modules|contracts)/' > "$cppi_tmp/cppi-gxx.list" || true
@@ -90,11 +144,8 @@ run_list_gxxdg() {
     esac
     # coroutines.exp runs its tests at C++20 (and -fcoroutines, which C++20 implies)
     case $f in coroutines/*) [ "$std" = gnu++17 ] && std=gnu++20 ;; esac
-    opts=$(grep -o 'dg-options "[^"]*"' "$cppi_gxxdg/$f" | head -1 | sed 's/dg-options "//; s/"$//' || true)
-    s=$(printf '%s' "$opts" | grep -o -- '-std=[a-z+0-9]*' | tail -1 | sed 's/-std=//' || true)
-    [ -n "$s" ] && std=$s
-    printf 'gxx-dg-run/%s\t%s\t%s\t%s\n' "$f" "$std" "$(printf '%s' "$opts" | cppi_opts)" "$cppi_gxxdg/$f"
-  done < "$cppi_tmp/cppi-gxx.list"
+    printf 'gxx-dg-run/%s\t%s\t%s\n' "$f" "$std" "$cppi_gxxdg/$f"
+  done < "$cppi_tmp/cppi-gxx.list" | cppi_dg_rows ""
 }
 
 run_list() { # run_list CORPUS

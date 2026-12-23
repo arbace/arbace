@@ -18,6 +18,28 @@ cppi_route_modelled() { # cppi_route_modelled ARGS: 0 when every option of ARGS 
   done
   return 0
 }
+# c-options-cpp-1223 (main's rulings 4-6, built as recommended, not ruled by the user): the options the run route refuses by
+# name, whatever CPPI_ROUTE: neither our route nor clang's is given the program, its row `option-refused OPTION: WHY`
+# (arbace.cpp.check's ir-row; test/cpp/divergences.edn's permissive and option-refused). ARGS reach here through cppi_opts
+# (bin/lib/cppi/lists.bash), which gives an -fabi-version=, an -fabi-compat-version= or an -O level only when it is refused.
+# The allow-list's C++ column says the same of our own route (arbace.repr.c.host/option-rules).
+cppi_run_refusal() { # cppi_run_refusal ARGS PATH: the first refused option's `OPTION: WHY`, nothing when none
+  local o p=$2
+  for o in $1; do
+    case $o in
+      -fpermissive) echo "$o: g++ makes some errors warnings, and our front end does not know which (the run route judges no warning)"; return ;;
+      -fabi-version=*) echo "$o: a C++ ABI other than g++ 15.2's default 20 (c-family/c-opts.cc), which the run route does not lay out"; return ;;
+      -fabi-compat-version=*) echo "$o: ABI compatibility aliases other than g++ 15.2's default 13 (c-family/c-opts.cc), which the run route does not make"; return ;;
+      -fnew-ttp-matching|-fno-new-ttp-matching) echo "$o: which template template arguments match (P0522R0) chosen by hand, a change of meaning the run route does not model"; return ;;
+      -fno-implicit-templates) echo "$o: no implicit instantiation of the templates a program uses, which may then not link"; return ;;
+      -O|-O[0-9]*|-Os|-Og|-Oz|-Ofast) echo "$o: the program names __OPTIMIZE__ or __NO_INLINE__, whose value its -O level sets, and the run judges at -O0"; return ;;
+      -fno-threadsafe-statics)
+        if grep -q -E '<thread>|<future>|pthread|std::(j?thread|async)' "$p"; then
+          echo "$o: local statics initialised without a guard in a program that starts threads"; return
+        fi ;;
+    esac
+  done
+}
 # The default route (CP240 (b), decided 2026-11-07): clang until the night's comparison (bin/cppi route-compare over the samples, the
 # runtime and gxx-dg-run's sampling, eval and AOT) holds every pass; then this one word becomes auto, the records are written again
 # (--record) and bin/lib/cppi/check's header names it (doc/cpp/CPP-SURVEY.md, "As built: cpp-target")
@@ -25,6 +47,20 @@ cppi_route_default=auto
 cppi_ir_route() {
   local todo=$1 jobs=$2 route=${CPPI_ROUTE:-$cppi_route_default} rest
   case $route in clang|ours|auto) ;; *) echo "cppi: CPPI_ROUTE is clang, ours or auto" >&2; return 2 ;; esac
+  # c-options-cpp-1223: a program with an option the run route refuses by name (cppi_run_refusal) is given to neither route:
+  # ir.status 98, route `refused`, ir.log its words
+  local todo0=$todo i s a p why
+  todo=$todo0.kept; : > "$todo"
+  tr '\t' '\037' < "$todo0" > "$todo0.r"
+  while IFS=$'\037' read -r i s a p; do
+    why=$(cppi_run_refusal "$a" "$p")
+    if [ -n "$why" ]; then
+      rm -rf "$work/files/$i"; mkdir -p "$work/files/$i"
+      echo 98 > "$work/files/$i/ir.status"; echo refused > "$work/files/$i/route"; printf '%s\n' "$why" > "$work/files/$i/ir.log"
+    else
+      printf '%s\t%s\t%s\t%s\n' "$i" "$s" "$a" "$p" >> "$todo"
+    fi
+  done < "$todo0.r"
   rest=$todo
   if [ "$route" != clang ]; then
     rest=$todo.clang; : > "$rest"
@@ -88,5 +124,5 @@ cppi_ir_route() {
     done
     rm -rf "$work/ours-refused"
   fi
-  echo "cppi: the IR of $(wc -l < "$todo") programs by route: $(find "$work/files" -name route -newer "$todo" -exec cat {} + | sort | uniq -c | awk '{printf "%s%s %s", (n++ ? ", " : ""), $2, $1}') (CPPI_ROUTE=$route)" >&2
+  echo "cppi: the IR of $(wc -l < "$todo0") programs by route: $(find "$work/files" -name route -newer "$todo0" -exec cat {} + | sort | uniq -c | awk '{printf "%s%s %s", (n++ ? ", " : ""), $2, $1}') (CPPI_ROUTE=$route)" >&2
 }
