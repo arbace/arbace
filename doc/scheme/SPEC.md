@@ -631,3 +631,10 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   `transcoded-port` closes the port it wraps and its reads find it closed, a fault of its own, left for later). With the earlier
   ones: `&continuation`, Chez's `warning` procedure (si's `(chezscheme)` has none), the fasl texts, and a file's and `load`'s
   positions.
+- The report's formatter under the user's `print-radix` and `print-vector-length` (SFF1, row `si/sfmt-report-limits`): it runs
+  with both unset as well as `print-length` and `print-level`, so `(parameterize ((print-radix 16)) (errorf 'w "~s and ~a" 255
+  255))` reports `Exception in w: 255 and 255`, and any raise out of the formatter falls back to the plain message with the
+  machine's state restored, so a report never ends in a Go panic (built as recommended, not ruled by the user). Named limits, the
+  row holding si's lines: the report does not honour the user's `print-radix` or `print-vector-length` (whether Chez's does is
+  not known); and a warning with no message raised continuably at top level (SFF2) prints `Exception occurred with condition
+  components:` and `  0. &warning` on stderr and the program goes on, as si's componentsText makes it, not checked against Chez.

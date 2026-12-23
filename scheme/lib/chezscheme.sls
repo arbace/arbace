@@ -336,12 +336,13 @@
   ;; SF1 (scheme-format-1223): a &format condition's text made by this format, every directive of Chez's (errorf's control
   ;; string as the user wrote it); #f, the plain message, when format refuses the control string or its arguments (its own
   ;; errors, who format, alone: SFC1). The report's own limits hold, not the user's print-length or print-level (the runtime's cut;
-  ;; built as recommended, not ruled by the user)
+  ;; built as recommended, not ruled by the user). SFF1: print-radix and print-vector-length unset too, si's printer carrying neither
+  ;; (the report does not honour them, SPEC §14)
   (define $condition-formatter-set
     ($condition-formatter!
       (lambda (s xs)
         (guard (e ((and (who-condition? e) (eq? (condition-who e) 'format)) #f))
-          (parameterize ((print-length #f) (print-level #f)) (apply format s xs))))))
+          (parameterize ((print-length #f) (print-level #f) (print-radix 10) (print-vector-length #f)) (apply format s xs))))))
   (define (open-input-string s) (open-string-input-port s))
   (define string-ports (make-eq-hashtable))
   (define (open-output-string)
