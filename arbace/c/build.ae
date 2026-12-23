@@ -137,6 +137,7 @@
    :sts (ArrayList.)          ; L -> [:obj key] | [:n size align ro name] | [:str n esize hex]
    :anon (atom 0)             ; anon-static's count outside an item
    :entries (HashMap.)
+   :convs (ArrayList.)        ; N -> [L SLOT DECLARED]: a call's width the link decides (call-conv, ?yN)
    :weak-fns (java.util.HashSet.)}) ; the Ls of the weak functions whose address is taken (fn-addr)
 
 (defn- item-ref!
@@ -3599,6 +3600,40 @@
     (let [sd (:std *u*) ps (:params (under (:t e)))]
       (and (or (not gnu?) (nil? sd) (str/starts-with? (name sd) "gnu")) (= [k] (mapv #(:k (under %)) ps))))))
 
+(def ^:private narrow-itys #{"i8" "u8" "i16" "u16" "i32" "u32"})
+
+(defn fn-sig
+  "ci-call-types-1223: a function type's integer widths, as a call between units holds them: [RET [PARAM ...]], each the ity of an
+  integer type that is no pointer, else nil."
+  [ft]
+  (let [ft (under ft)
+        it (fn [t] (when (and t (= :i (kind t)) (not (ptr? t))) (let [s (ity t)] (when (or (narrow-itys s) (#{"i64" "u64"} s)) s))))]
+    [(it (:ret ft)) (mapv it (:params ft))]))
+
+(defn call-width
+  "ci-call-types-1223 (built as recommended by main, 2026-12-23, not ruled by the user): ci's call holds a value's width as the
+  x86-64 ABI does. A unit may declare a function with other integer types than the one that defines it (an IR module's i32 lowered
+  as unsigned, a library's int signed): the caller reads a narrow result at its own type (gcc reads eax at the declared type), and
+  the callee a narrow parameter at its own. SLOT :ret or a parameter's index, DECL the caller's ity there, SIG the definition's
+  fn-sig (nil when the link takes none of its own: a native, an alias, an undefined function). The width the call converts to:
+  the caller's for a narrow result the definition does not return as it, the definition's for a narrow parameter the caller does
+  not pass as it, else \"i64\", which no back end converts (IConv, cf2g's norm)."
+  [sig slot decl]
+  (if (= slot :ret)
+    (let [d (first sig)] (if (and (narrow-itys decl) (or (nil? sig) (not= d decl))) decl "i64"))
+    (let [d (get (second sig) slot)] (if (and d (narrow-itys d) (not= d decl)) d "i64"))))
+
+(defn- call-conv
+  "The width a direct call of e (its id fid) converts at SLOT (call-width): decided where the call is resolved, at the link (a fragment's
+  ?yN, link-text's subst) or here (build-program-direct, the link's chosen function)."
+  [e fid slot decl]
+  (if (:frag *p*)
+    (let [^ArrayList cs (:convs *p*) n (.size cs)]
+      (.add cs [(Long/parseLong (subs (name fid) 2)) slot decl])
+      (symbol (str "?y" n)))
+    (let [c (.get ^HashMap (:chosen *p*) (global-key e))]
+      (call-width (when (and c (:e c) (not (:alias c)) (not (:asm c)) (= :fn (:kind (:e c)))) (fn-sig (:t (:e c)))) slot decl))))
+
 (defn call-node [f h args r]
   (let [hn (when (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (if (symbol? h) (name h) (second h)))
         hr (ex-res h)
@@ -3705,14 +3740,31 @@
             ;; a nested function's static chain, its parent's frame base, its hidden first argument (CS321 (a); after a hidden
             ;; result's address, which the call itself puts first)
             nf (when (and direct e (not lib)) (nested-of e))
+            ;; ci-call-types-1223: a call of a function another unit may define with other integer widths (call-width)
+            cc (and direct e (= :fn (:kind e)) (not lib) (not= :i (:linkage e)) (not (nested-of e))
+                    (not (contains? (:own-bodies *u*) (:name e))))
+            fid (when cc (second direct))
+            argns (if (and cc (:proto ft))
+                    (vec (map-indexed (fn [i a]
+                                        (let [pt (when (< i np) (nth ps i))
+                                              d (when (and pt (= :i (kind pt)) (not (ptr? pt))) (ity pt))]
+                                          (if (and d (seq? a) (= 'ai (first a)) (or (narrow-itys d) (#{"i64" "u64"} d)))
+                                            (list 'ai (list 'cv (call-conv e fid i d) (second a)))
+                                            a)))
+                                      argns))
+                    argns)
             argns (if nf (into [(list 'ai (chain-to (dec (long (:depth nf)))))] argns) argns)]
         (case rk
           ;; LLS21 (a), abi-punning: a call through a function pointer reads the result at the pointer's return type, as the
           ;; register holds it (gcc's code reads eax whatever the callee's own type): the callee's wider or other-signed
           ;; result is truncated to that width
-          :i {:k :i :t t :n (if (and (nil? direct) (#{"i8" "u8" "i16" "u16" "i32" "u32"} (ity t)))
+          :i {:k :i :t t :n (cond
+                              (and (nil? direct) (#{"i8" "u8" "i16" "u16" "i32" "u32"} (ity t)))
                               (list 'cv (ity t) (list 'call callee argns))
-                              (list 'call callee argns))}
+                              ;; ci-call-types-1223: a direct call's narrow result at the caller's width (call-width)
+                              (and cc (narrow-itys (ity t)) (not (ptr? t)))
+                              (list 'cv (call-conv e fid :ret (ity t)) (list 'call callee argns))
+                              :else (list 'call callee argns))}
           :f {:k :f :t t :n (list 'fcall callee argns)}
           :w {:k :w :t t :n (list 'wcall callee argns)}
           :v {:k :v :t t :n (list 'ecall callee argns)}
@@ -5976,8 +6028,9 @@
 (def fragment-version
   "The fragments' format: in the prebuilt runtime's key (arbace.c.musl/runtime-key). 2 since queue 854's fix round: an item's
   [:b NAME], an unimplemented builtin it calls (builtin-ref!). 3 since queue 870: :cdtors, the unit's constructors and
-  destructors (unit-cdtors)."
-  3)
+  destructors (unit-cdtors). 4 since ci-call-types-1223: :convs, the widths a call between units holds (call-conv), and a
+  function candidate's :sig (fn-sig)."
+  4)
 
 (defn- ex-of
   "An exception as a fragment records it: [:refused CLASS MESSAGE] for a builder's refusal, else [:error MESSAGE]."
@@ -6416,7 +6469,7 @@
                                                   (not fn?) (into (zipmap [:size :align :err] (obj-size x)))))]
                                 {:k (global-key e) :weak (weak-entry? e) :alias alias :fn fn? :e (ent e) :te (when te (ent te))})
                               (let [k (body-key e) item (frag-item #(located (build-fn d) d)) un (:unreached (meta item))]
-                                (cond-> {:k k :weak (weak-entry? e)}
+                                (cond-> {:k k :weak (weak-entry? e) :sig (when (= :fn (:kind e)) (fn-sig (:t e)))}
                                   (or (contains? inl (global-key e)) (contains? lazy k)) (assoc :inline true)
                                   un (assoc :unreached (vec un))
                                   true (assoc :item item)))))))
@@ -6426,6 +6479,7 @@
                                 :let [e (let [x (sym-entry u (:name af))] (when (= :fn (:kind x)) x))]]
                             {:k (if e (global-key e) (:name af)) :weak (:weak af) :item (frag-item #(mcode-cmd af e))})))]
         (cond-> {:fns (vec (:fns *p*)) :sts (vec (:sts *p*)) :objs objs :fcands (into fcands acands)}
+          (pos? (.size ^ArrayList (:convs *p*))) (assoc :convs (vec (:convs *p*)))
           (seq (:weak-fns *p*)) (assoc :weak-fns (vec (sort (:weak-fns *p*))))
           (seq cdtors) (assoc :cdtors cdtors))))))
 
@@ -6528,7 +6582,16 @@
           subst (fn [i ^String s]
                   (let [^objects fm (fmaps i) ^objects sm (smaps i)
                         w0 @(weak0 i)
-                        s (if (empty? w0) s (str/replace s #"\(fa \?f(\d+)\)" (fn [[x n]] (if (w0 (Long/parseLong n)) "(i 0)" x))))]
+                        s (if (empty? w0) s (str/replace s #"\(fa \?f(\d+)\)" (fn [[x n]] (if (w0 (Long/parseLong n)) "(i 0)" x))))
+                        ;; ci-call-types-1223: a call's width (call-width), by the function the link takes
+                        s (if (neg? (.indexOf s "?y")) s
+                              (let [fr (frags i)]
+                                (str/replace s #"\?y(\d+)"
+                                             (fn [[_ n]]
+                                               (let [[l slot decl] ((:convs fr) (Integer/parseInt n))
+                                                     [k _] ((:fns fr) (int l))
+                                                     c (.get ^HashMap (:chosen *p*) (rk i k))]
+                                                 (pr-str (call-width (when (and c (not (:alias c))) (:sig c)) slot decl)))))))]
                     (str/replace s #"\?([fs])(\d+)"
                                  (fn [[_ k n]]
                                    (str (or (aget (if (= k "f") fm sm) (Integer/parseInt n))
