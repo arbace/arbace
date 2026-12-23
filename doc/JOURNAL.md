@@ -2590,3 +2590,23 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged at the merged head on amd64, each once:** c-diff 75 lines and cpp-diff 60 lines equal the compilers', flat-diff's kept programs, wasm-diff simd and num, mlir-flat's sample but for the two lines cured after it. wasm-flat's 48 minutes of mutants were not repeated: owed to the proofs.
 - **Found by the landing's own check:** a run of Wasm scripts whose native functions were never entered leaves no step, so the floor called it held, where wasm-flat's rule before it failed. The family's rule fails it again; test/gate/judge-audit-test.bash plants that, a kind no record allows and a function the loader refused.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:52 UTC: The big lock gives its command the caller's environment (heavy-lock-env-1223)
+
+- **What:** `bin/heavy-lock` assigns names of its own (`root`, `lock`, `q`, `all`, `fd`, ...). When the caller had exported one, the locked command got the script's value: with `export root=WORKTREE` and the main checkout's lock, a command that reads "$root" ran the main checkout's code, without a word. Seen on the Mac: 42 C++ programs of the headers' census ran an older tree; their packs are void and are being made again.
+- **Who else:** the Mac's seven other agents each answered none, by their own scripts and logs. On this host the kept scripts were searched, not the agents asked: two of them export root and take the lock, and both run commands that set root themselves.
+- **Cure:** the caller's values are read from /proc/self/environ before the first assignment and exported again just before the command, but for the lock's own three variables. A command run while the lock is already held gets the same.
+- **Tried first:** `env -i` with the values as arguments. A non-author read that version and said it could land with two cures; it also listed what `env` costs (the environment counted twice at the exec, an entry that begins with a dash taken for an option, scripts with no first line refused), which is why it was replaced. The version that lands was not read again: it was compared, name by name, with the environment of the same command run without the lock.
+- **Check:** case 17 of test/gate/heavy-lock-test.bash; main's version fails it. The whole test passes (69 cases, those on real cgroups included).
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:59 UTC: The Rust front's traits, second round (rust-traits-2-1223)
+
+- **Silent before, cured:** a constant in a pattern was taken by its last name alone: `S::MIN..=0` was read as i32::MIN; of a returned `impl` with two bounds of one trait, one was ignored; a constant pattern matched against a reference to its type was accepted (E0308 now).
+- **Refused before, taken now, each as rustc does it:** autoderef through a type parameter's Deref bound, an opaque type's and a projection's; `A::Output: Add<B, Output = A::Output>` (a stack overflow: a projection in progress is known as such now); constant expressions as generic arguments; lengths from a discriminant.
+- **A check that could not fail:** core's probe runner left exit 0 when a program that must print never ran; a stale cache had hidden 15 so. It fails now.
+- **Read by a non-author:** one finding (the pattern against a reference), cured; none open at 3e5841a715.
+- **Run at that head:** core's five files as before (501 equal, 38 differ, 23 equal but for allocation ids, 2 refused); 65 of 91 callee programs as rustc's, none worse; 27 probes; 58 rows of const evaluation; the compile check. Eleven planted faults and seven probes ran on earlier heads of the branch only.
+- **Not run:** c2r's steps, the front beyond the five files, and whether normalizing costs more time since it no longer caches inside another normalization.
+- **Left, refused by name:** a const fn's call in a pattern, `const D: Self = Self::C` in a pattern, a discriminant through a type alias as a length, a trait method that returns `impl N`, a macro's `$t:path` under two imports. **Left, accepted though rustc refuses:** a qualified path before a struct pattern's fields (E0658), a constant pattern of a struct whose PartialEq is not derived.
+- Built as recommended, not ruled by the user.
