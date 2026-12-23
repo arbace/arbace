@@ -1,0 +1,52 @@
+;; The mutants of clojure-diff's kept programs (doc/core/SPEC.md §33.15): each a fault put back, or made, in one road's own code, run over the
+;; programs named, which must tell it from the reference.
+(ns cdiff.mutants
+  (:require [cdiff.roads :as r] [cdiff.judge :as j] [arbace.java.io :as io] [arbace.string :as str] [arbace.c2j.emit] [arbace.kernel.clojure :as clj]
+            [arbace.kernel.corejrt :as cj] [arbace.kernel.cljemit]))
+
+(defn- swapped "Form or text with one thing for another." [a b] (fn [x] (if (string? x) (str/replace x a b) ((fn go [y] (cond (= y a) (with-meta b (meta y))
+                                                                                                                      (seq? y) (with-meta (apply list (map go y)) (meta y))
+                                                                                                                      (vector? y) (with-meta (mapv go y) (meta y)) :else y)) x))))
+(def ^:private number-cast @(resolve 'arbace.c2j.emit/number-cast))
+(def ^:private unbox-arg @(resolve 'arbace.kernel.clojure/unbox-arg))
+(def all
+  "[ID WHAT ROAD PROGRAM WHERE VARS SAYS]: SAYS a regular expression of the difference the judge must name; VARS {VAR VALUE}, redefined (:redefs) while the road writes (:write) or runs (:run) the program, or bound (:bind)."
+  [["character-a-long" "c2j's conversion without the cast to Number" :c2j "h4" :write
+    {:redefs {#'arbace.c2j.emit/number-cast (fn [f p u] (let [[c x] (number-cast f p u)] (list c (nth x 2))))}} "ClassCastException .* 0 97$"]
+   ["parameter-checked" "c2j's conversion checked under *unchecked-math*" :c2j "h2" :write
+    {:redefs {#'arbace.c2j.emit/number-cast (fn [f p _] (number-cast f p false))}} "0 1 0 .*Value out of range for long"]
+   ["bigint-an-int" "the emitter's const-int of any integer constant" :emit "k3" :write
+    {:redefs {(resolve 'arbace.kernel.cljemit/const-int)
+              (fn [o] (when (= 'core.const (:op o)) (let [v (@(resolve 'arbace.kernel.cljemit/const-value) (:a o))] (when (integer? v) (long v)))))}} "^threw Value out of range for long: 1234567890"]
+   ["core-parameter-checked" "the lowering's conversion checked under *unchecked-math*" :core "h2" :run
+    {:redefs {(resolve 'arbace.kernel.clojure/unbox-arg) (fn [l p _] (unbox-arg l p false))}} "0 1 0 .*Value out of range for long"]
+   ["reify-copies" "the copies of one reify classes of their own" :core "k1" :run {:bind {#'cj/*control* "reify-copies"}} "0 9 0 .*reify__N cannot be cast to class"]
+   ["core-equiv" "= of two references by identity" :core "h7" :run
+    {:bind {#'r/*change* (swapped "arbace.lang.Util/equiv" "arbace.lang.Util/identical")}} "2 .true true false true. 2 .false true false false."]
+   ["add-wraps" "a compiled add that wraps" :c2j "h7" :run {:bind {#'r/*java* (swapped 'arbace.lang.Numbers/add 'arbace.lang.Numbers/unchecked_add)}} "long overflow.* 0 -9223372036854775808$"]
+   ["dec-for-inc" "a compiled dec for inc" :emit "h7" :run {:bind {#'r/*java* (swapped 'arbace.lang.Numbers/inc 'arbace.lang.Numbers/dec)}} "6 10 6 .*IndexOutOfBounds"]])
+
+(defn- with-vars [{:keys [redefs bind]} f] (with-redefs-fn (or redefs {}) (fn [] (with-bindings* (or bind {}) f))))
+(defn- dir-of [dir id] (str dir "/mutant/" id))
+(defn- mine [roads names] (filter (fn [[id _ road n]]
+                                    (when (some #{road} roads) (or (some #{n} names) (throw (ex-info (str "the mutant " id "'s program " n " is not there") {})))))
+                                  all))
+
+(defn write! "The Java forms of the mutants of roads c2j and emit." [dir names roads]
+  (doseq [[id _ road n where vars] (mine roads names) :when (#{:c2j :emit} road)]
+    (let [d (dir-of dir id) f #(r/write! d road [n])]
+      (.mkdirs (io/file d "java" (name road)))
+      (if (= where :write) (with-vars vars f) (f)))))
+
+(defn run "Each mutant run and judged: the number not caught." [dir ref names known roads]
+  (count (doall (for [[id what road n where vars says] (mine roads names)
+                      :let [d (dir-of dir id) f #((case road :core r/core! :c2j r/c2j! :emit r/emit!) d [n])
+                            _ (.mkdirs (io/file d "src"))
+                            _ (when (= road :core) (let [t (io/file d "src/cdiff" (str n ".ae"))] (.mkdirs (.getParentFile t)) (io/copy (io/file dir "src/cdiff" (str n ".ae")) t)))
+                            _ (if (= where :run) (with-vars vars f) (f))
+                            [v why] (j/verdict road ((j/files dir) ref n) ((j/files d) road n) (j/of-program known n))
+                            why (str/replace (str why) #"\s+" " ") caught (and (= v :fault) (re-find (re-pattern says) why))]
+                      :when (do (println (str (if caught "   control " "   FAIL control ") id " (" (name road) " " n "): " what ": "
+                                              (if caught why (str "not found as it must be: " v " " why))))
+                                (not caught))]
+                  id))))

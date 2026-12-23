@@ -1,0 +1,34 @@
+;; bin/core-kernel clojure-diff's two processes (doc/core/SPEC.md §33.15). CDIFF_DIR, CDIFF_NAMES (or CDIFF_SEEDS "LO HI", the programs
+;; written first), CDIFF_ROADS, CDIFF_PHASE:
+;;   write   the Java forms of roads c2j and emit: c2j reads the units a load records, so the tools' namespaces are evaluated (ARBACE_NO_AOT)
+;;   run     the programs run on every road, judged by CDIFF_REF (jvm: the reference's rows; or a road), the mutants of mutants.ae when
+;;           CDIFF_MUTANTS is set
+(ns cdiff.main
+  (:require [cdiff.gen :as g] [cdiff.roads :as r] [cdiff.judge :as j] [cdiff.mutants :as m] [arbace.java.io :as io] [arbace.string :as str]))
+(defn- env [k] (not-empty (System/getenv k)))
+(defn -main [& _]
+  (let [dir (env "CDIFF_DIR") write? (= "write" (env "CDIFF_PHASE")) roads (mapv keyword (str/split (env "CDIFF_ROADS") #","))
+        [lo hi] (when-let [s (env "CDIFF_SEEDS")] (map #(Long/parseLong %) (str/split s #" ")))
+        names (if lo (mapv #(str "s" %) (range lo hi)) (str/split (env "CDIFF_NAMES") #" "))
+        java (filterv #{:c2j :emit} roads) t0 (System/currentTimeMillis)
+        known (read-string (slurp (io/resource "cdiff/known.edn")))]
+    (when (and lo (env "CDIFF_WRITE"))
+      (.mkdirs (io/file dir "src/cdiff"))
+      (doseq [n names] (spit (io/file dir "src/cdiff" (str n ".ae")) (g/text (g/program (Long/parseLong (subs n 1))))))
+      (spit (io/file dir "counts.edn") (pr-str (into (sorted-map) @g/counts))))
+    (if write?
+      (do (r/eval! dir names)
+          (let [ok (r/loaded dir names)]
+            (doseq [k java] (r/write! dir k ok))
+            (when (env "CDIFF_MUTANTS") (m/write! dir ok roads))
+            (println "cdiff: the Java forms of" (count ok) "programs in" (quot (- (System/currentTimeMillis) t0) 1000) "s"))
+          (flush) (shutdown-agents) (System/exit 0))
+      (let [ref (keyword (or (env "CDIFF_REF") "eval"))
+            _ (doseq [ns* (partition-all 20 names)] (r/run-roads dir (set roads) ns*) (when-not (env "CDIFF_MUTANTS") (r/forget! ns*)))
+            on (if (= ref :eval) (remove #{:eval} roads) roads)
+            ok (j/judge (j/files dir) ref on names known)
+            bad (when (and ok (env "CDIFF_MUTANTS"))
+                  (+ (j/controls (j/files dir) ref on names known) (m/run dir ref names known roads)))]
+        (println "cdiff:" (count names) "programs on" (count roads) "roads," (quot (- (System/currentTimeMillis) t0) 1000) "s; ms by road" (into (sorted-map) @r/spent))
+        (flush) (shutdown-agents)
+        (System/exit (if (and ok (zero? (or bad 0))) 0 1))))))
