@@ -110,7 +110,15 @@
     unget-u8 unget-char port-has-port-length? port-has-set-port-length!? port-has-port-nonblocking??
     port-has-set-port-nonblocking!? fresh-line port-length set-port-length! port-nonblocking? set-port-nonblocking!
     ;; SCS4 (d): Chez's / and angle, for (chezscheme) and R7RS's libraries; (rnrs)'s give R6RS's answers
-    $chez-/ $chez-angle))
+    $chez-/ $chez-angle
+    ;; crops-silent-1223 (its review's T1, T2): the printer limits' check, set by (chezscheme)'s printer parameters, go/arbace/scm/prim_io.ae
+    $print-check!
+    ;; crops-silent-3: Chez's fxvectors, a type of their own, the immutable strings, vectors and bytevectors' mark, string-truncate! in
+    ;; place, go/arbace/scm/prim_vector.ae
+    fxvector? fxvector make-fxvector fxvector-length fxvector-ref fxvector-set! fxvector->list list->fxvector fxvector-copy fxvector-fill!
+    $immutable! $immutable? string-truncate!
+    ;; crops-silent-3's immut-table: bytevector-truncate! in place
+    bytevector-truncate! $vector-copy-into!))
 
 (define (library-exports name) (environment-symbols (environment name)))
 

@@ -8,6 +8,7 @@
 _start:	xorl	%ebx, %ebx
 	fld1
 	call	g
+	fstp	%st(0)
 	movl	$1, %ebx
 	movq	calls(%rip), %rax
 	call	*%rax

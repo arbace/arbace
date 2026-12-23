@@ -1,13 +1,15 @@
 (ns arbace.kernel.asm.arm64-judge
   "arm64's meaning table judged (CRS23 A8; doc/core/SPEC.md §47.3), as amd64's is (arbace.kernel.asm.amd64-judge, §46.3): every record of
   test/core/mach/arm64.edn with operands and states of its own, run three ways, by the statements (arbace.kernel.asm.meaning/run), by this
-  processor and by a64i, and what each leaves compared: the registers, NZCV, TPIDR_EL0, memory and whether control went to the target.
+  processor and by a64i, and what each leaves compared: the registers, NZCV, FPSR's exceptions and QC, TPIDR_EL0, memory and whether control
+  went to the target.
   The processor and a64i run one static executable written here: for each state a block that loads it from its slot (X28 holds the
   slot's address and is never an operand), runs the instruction, and stores what it left into the same slot; the slots are written to
   the standard output at the end."
   (:require [arbace.asm.arm64.decode :as d]
             [arbace.kernel :as k]
             [arbace.kernel.asm.arm64 :as a]
+            [arbace.kernel.asm.float :as fl]
             [arbace.kernel.asm.meaning :as m]
             [arbace.string :as str])
   (:import (java.io File FileOutputStream)
@@ -36,12 +38,17 @@
 (def ^:private mem-at 280)
 (def ^:private mem-size 256)
 (def ^:private q-at 544)
-(def ^:private slot-size (+ (long q-at) (* 16 (count qs))))
+;; FPSR (CRS23 crs23-fpsr): after the Q registers, 16 bytes; its cells and their bits
+(def ^:private fpsr-at (+ (long q-at) (* 16 (count qs))))
+(def ^:private fpsr-cells '[IOC DZC OFC UFC IXC IDC QC])
+(def ^:private fpsr-bits [0 1 2 3 4 7 27])
+(def ^:private slot-size (+ (long fpsr-at) 16))
 (def ^:private NZCV 55824)
 (def ^:private TPIDR 56962)
 (def ^:private DCZID 55303)
 (def ^:private FPCR 55840)
-(def ^:private mrs-turn "MRS's system registers in turn, so that any four choices read each of the four (FPCR among them, CRS23-A8-B22)." (atom 0))
+(def ^:private FPSR 55841)
+(def ^:private mrs-turn "MRS's system registers in turn, so that any five choices read each of the five (FPCR among them, CRS23-A8-B22; FPSR, crs23-fpsr)." (atom 0))
 
 (defn- enc [insn & ops] (a/encode-insn insn (vec ops) nil nil))
 (defn- words [& xs] (vec (apply concat xs)))
@@ -52,14 +59,14 @@
 (defn- head "The block's start: X28 the slot, memory, NZCV, TPIDR_EL0, SP and the registers in place." [slot]
   (words (mov-wide 'X28 slot) (mov-wide 'X1 scratch)
          (apply concat (for [i (range (quot (long mem-size) 8))] (concat (ldr 'X0 (+ (long mem-at) (* 8 i))) (enc "STRXui" 'X0 'X1 i))))
-         (ldr 'X0 nzcv-at) (enc "MSR" NZCV 'X0) (ldr 'X0 tpidr-at) (enc "MSR" TPIDR 'X0) (ldr 'X0 sp-at) (enc "ADDXri" 'SP 'X0 0)
+         (ldr 'X0 nzcv-at) (enc "MSR" NZCV 'X0) (ldr 'X0 fpsr-at) (enc "MSR" FPSR 'X0) (ldr 'X0 tpidr-at) (enc "MSR" TPIDR 'X0) (ldr 'X0 sp-at) (enc "ADDXri" 'SP 'X0 0)
          (apply concat (for [[i q] (map-indexed vector qs)] (enc "LDRQui" q 'X28 (+ (quot (long q-at) 16) (long i)))))
          (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (ldr x (* 8 i))))))
 (defn- stay "What runs only when control did not go to the target." [] (str' 'XZR goes-at))
 (defn- tail "The state saved into the slot." []
   (words (apply concat (for [[i q] (map-indexed vector qs)] (enc "STRQui" q 'X28 (+ (quot (long q-at) 16) (long i)))))
          (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (str' x (* 8 i))))
-         (enc "MRS" 'X0 NZCV) (str' 'X0 nzcv-at) (enc "MRS" 'X0 TPIDR) (str' 'X0 tpidr-at) (enc "ADDXri" 'X0 'SP 0) (str' 'X0 sp-at)
+         (enc "MRS" 'X0 NZCV) (str' 'X0 nzcv-at) (enc "MRS" 'X0 FPSR) (str' 'X0 fpsr-at) (enc "MRS" 'X0 TPIDR) (str' 'X0 tpidr-at) (enc "ADDXri" 'X0 'SP 0) (str' 'X0 sp-at)
          (mov-wide 'X1 scratch)
          (apply concat (for [i (range (quot (long mem-size) 8))] (concat (enc "LDRXui" 'X0 'X1 i) (str' 'X0 (+ (long mem-at) (* 8 i))))))))
 (def ^:private lead-size (delay (count (head 0))))
@@ -141,12 +148,14 @@
 (def ^:private edge-turn
   "The edge turn's floats (§47.6), by width: the integers' bounds and the greatest float below each (2^31, 2^32, 2^63, 2^64), the least
   bounds and the float beyond (-2^31, -2^63), -1, and NaNs of a full payload, negative and positive, signalling and quiet: what a
-  conversion's bound one ulp off and a NaN's sign or payload bit lost answer differently (rv-crs23-a8-2, finding 1)."
+  conversion's bound one ulp off and a NaN's sign or payload bit lost answer differently (rv-crs23-a8-2, finding 1). Last, a pair whose
+  product is (1 - 2^-54) times the least normal (D) and (1 - 2^-46) times it (S), exact: tiny before rounding, not after, so FPSR's UFC tells arm64's tininess from x86's
+  and RISC-V's (crs23-fpsr)."
   {32 [0xffbfffff 0xffffffff 0x4effffff 0x4f000000 0x4f7fffff 0x4f800000 0x5effffff 0x5f000000 0x5f7fffff 0x5f800000 0xcf000000 0xcf000001
-       0xdf000000 0xdf000001 0xbf800000 0x7fbfffff]
+       0xdf000000 0xdf000001 0xbf800000 0x7fbfffff 0x20000001 0x1ffffffe]
    64 [-0x8000000000001 -1 0x41dfffffffffffff 0x41e0000000000000 0x41efffffffffffff 0x41f0000000000000 0x43dfffffffffffff
        0x43e0000000000000 0x43efffffffffffff 0x43f0000000000000 -0x3e20000000000000 -0x3e1fffffffe00000 -0x3c20000000000000
-       -0x3c1fffffffffffff -0x4010000000000000 0x7ff7ffffffffffff]})
+       -0x3c1fffffffffffff -0x4010000000000000 0x7ff7ffffffffffff 0x1ffffffffc000000 0x2000000002000000]})
 (def ^:private ^:dynamic *edge*
   "nil, or in an edge turn's choice the number of its first state: the K-th state's I-th read S or D float is the edge turn's (K + I)-th."
   nil)
@@ -212,7 +221,7 @@
       "adrlabel" (- (.nextInt r 2000000) 1000000)
       "adrplabel" (- (.nextInt r 2000000) 1000000)
       "prfop" (ni 32)
-      "mrs_sysreg_op" (nth [NZCV TPIDR DCZID FPCR] (mod (long (swap! mrs-turn inc)) 4)) "msr_sysreg_op" (pick r [NZCV TPIDR])
+      "mrs_sysreg_op" (nth [NZCV TPIDR DCZID FPCR FPSR] (mod (long (swap! mrs-turn inc)) 5)) "msr_sysreg_op" (pick r [NZCV TPIDR FPSR])
       (throw (ex-info (str "no operand of the type " ty) {:asm/class :judge :none true})))))
 
 (defn- directed-int
@@ -337,7 +346,8 @@
              (= "SYSxt" insn) (let [x (cell-of t (last ops))] (when (contains? rs x) (assoc rs x (+ (long scratch) 64 (.nextInt r 64)))))
              :else rs)]
     (when rs
-      (merge rs {:memory bs} (into {} (for [f flags] [f (.nextInt r 2)]))))))
+      ;; FPSR's bits set one time in four, so that an exception's accruing shows; in an edge turn none, so that its pairs' show always
+      (merge rs {:memory bs} (into {} (for [f flags] [f (.nextInt r 2)])) (into {} (for [f fpsr-cells] [f (if (and (zero? (.nextInt r 4)) (nil? *edge*)) 1 0)]))))))
 
 (defn- byte-map [^bytes bs] (into {} (for [i (range mem-size)] [(+ (long scratch) (long i)) (bit-and 0xff (aget bs i))])))
 (defn- run-state
@@ -474,7 +484,9 @@
       (.putLong data 1)
       (.put data ^bytes (:memory s))
       (.position data (int (+ (.position data) (- (long q-at) (+ (long mem-at) (long mem-size))))))
-      (doseq [q qs :let [v (biginteger (get s q))]] (.putLong data (.longValue v)) (.putLong data (.longValue (.shiftRight v 64)))))
+      (doseq [q qs :let [v (biginteger (get s q))]] (.putLong data (.longValue v)) (.putLong data (.longValue (.shiftRight v 64))))
+      (.putLong data (reduce (fn [v [f b]] (bit-or (long v) (bit-shift-left (long (get s f)) (long b)))) 0 (map vector fpsr-cells fpsr-bits)))
+      (.putLong data 0))
     (.put h (byte-array (map unchecked-byte [0x7f 0x45 0x4c 0x46 2 1 1 0 0 0 0 0 0 0 0 0])))
     (doseq [v [2 183]] (.putShort h (short v)))
     (.putInt h 1) (doseq [v [code-at 64 0]] (.putLong h (long v))) (.putInt h 0)
@@ -501,10 +513,14 @@
     (when (<= (+ p (long slot-size)) (.capacity b))
       (let [fl (.getLong b (int (+ p (long nzcv-at)))) mm (byte-array mem-size)]
         (dotimes [i mem-size] (aset mm i (.get b (int (+ p (long mem-at) i)))))
-        (into (assoc (into (zipmap xs (map #(.getLong b (int (+ p (* 8 (long %))))) (range)))
+        (into (into (assoc (into (zipmap xs (map #(.getLong b (int (+ p (* 8 (long %))))) (range)))
                      (map vector flags (map #(if (bit-test fl %) 1 0) [31 30 29 28])))
                'SP (.getLong b (int (+ p (long sp-at)))) 'TPIDR_EL0 (.getLong b (int (+ p (long tpidr-at))))
                :goes (= 1 (.getLong b (int (+ p (long goes-at))))) :memory mm)
+              (let [v (.getLong b (int (+ p (long fpsr-at))))]
+                ;; and FPSR's bits no cell holds, which read 0 whatever MSR wrote (crs23-fpsr)
+                (cons [:fpsr-rest (bit-and v (bit-not (long (reduce #(bit-or (long %1) (bit-shift-left 1 (long %2))) 0 fpsr-bits))))]
+                      (map vector fpsr-cells (map #(if (bit-test v %) 1 0) fpsr-bits)))))
               (for [[i q] (map-indexed vector qs) :let [at (+ p (long q-at) (* 16 (long i)))]]
                 [q (.or (.shiftLeft (u64 (.getLong b (int (+ at 8)))) 64) (u64 (.getLong b (int at))))]))))))
 (defn- differs "The cells the statements E and the state GOT give otherwise: [[CELL STATEMENTS GOT] ...]." [e got]
@@ -512,9 +528,10 @@
         (:refused e) [[:refused (:refused e)]]
         :else
       (let [mm ^bytes (:memory got) bs (:bytes e)]
-        (vec (concat (for [c (concat kept '[SP TPIDR_EL0] flags) :let [w (get e c)] :when (not (or (= :undefined w) (= w (get got c))))] [c w (get got c)])
+        (vec (concat (for [c (concat kept '[SP TPIDR_EL0] flags fpsr-cells) :let [w (get e c)] :when (not (or (= :undefined w) (= w (get got c))))] [c w (get got c)])
                      (for [q qs :let [w (get e q)] :when (not (or (= :undefined w) (= (bits128 w) (bits128 (get got q)))))] [q (hex128 w) (hex128 (get got q))])
                      (when (not= (boolean (:goes e)) (:goes got)) [[:goes (boolean (:goes e)) (:goes got)]])
+                     (when-not (zero? (long (:fpsr-rest got 0))) [[:fpsr-rest 0 (:fpsr-rest got)]])
                      (take 2 (for [i (range mem-size) :let [w (get bs (+ (long scratch) (long i))) g (bit-and 0xff (aget mm i))] :when (not= w g)]
                                [(+ (long scratch) (long i)) w g])))))))
 (defn- buffer [f] (let [b (java.nio.file.Files/readAllBytes (.toPath (File. (str f))))] (.order (ByteBuffer/wrap b) ByteOrder/LITTLE_ENDIAN)))
@@ -709,6 +726,8 @@
   the traps, and with PAIRS? the exclusive pairs (§47.7). WORK: a directory; A64I: a64i's executable, or nil. :bad is
   [[WHO CHOICE STATE DIFFERENCES] ...]."
   [t {:keys [insns v n seed work a64i traps? faults? pairs?]}]
+  ;; the table's tininess (arm64's before rounding, crs23-fpsr) for every statement run here
+  (binding [fl/*tiny-before* (= :before (:tininess (:float t)))]
   (let [names (remove #(str/includes? % "+") (or insns (sort (keys (:rows t))))) ps (if faults? (probes t names seed) {})
         [cs none gaps] (choices t names v n seed ps) exe (str work "/states")
         ;; the exclusive records are judged in pairs, not one state of one instruction each
@@ -725,7 +744,7 @@
       {:choices (count cs) :states (reduce + (map (comp count :states) cs)) :traps traps :none none :gaps gaps :status (into [s1 s2] (:status pj))
        :faults [(count (remove #(nil? (get faults (:trap (second (first (:states %)))) 0)) all)) (count all)]
        :pairs (dissoc pj :bad :status)
-       :records (count (distinct (map :insn cs))) :bad (-> bad (into tbad) (into fbad) (into (:bad pj)))})))
+       :records (count (distinct (map :insn cs))) :bad (-> bad (into tbad) (into fbad) (into (:bad pj)))}))))
 
 (defn- replaced
   "The table T with the statement of RECORD's row that begins with the words HEAD ([set t], [st]) replaced by NEW: exactly one must, so
@@ -762,6 +781,11 @@
      ["ldsmax" "LDSMAXB's order unsigned" ["LDSMAXB"] #(assoc-in % [:rows "LDSMAXB" 0 :params 'T] 'u8) nil]
      ["cls" "CLSXr of 0 and -1 is 0" ["CLSXr"] #(replaced % "CLSXr" '[set d] '(set d (if (or u8 (eq u64 a 0) (eq u64 a -1)) 0 (cls u64 i64 a)))) nil]
      ["sbcs-c0" "SBCSXr's C always 1" ["SBCSXr"] #(update-in % [:rows "SBCSXr" 0 :body] conj '(set C 1)) 'C]
+     ;; FPSR's exceptions (crs23-fpsr): tininess after rounding, a quiet NaN that fcmpe lets pass, a conversion never inexact
+     ["tiny-after" "underflow after rounding, x86's and RISC-V's" ["FMULDrr" "FMULSrr"] #(assoc-in % [:float :tininess] :after) 'UFC]
+     ["fcmpe-quiet" "FCMPEDrr silent on a quiet NaN" ["FCMPEDrr"] #(replaced % "FCMPEDrr" '[accrue] '(accrue (sig2 F U a b))) 'IOC]
+     ["cvt-exact" "FCVTZSUXDr never inexact" ["FCVTZSUXDr"]
+      #(replaced % "FCVTZSUXDr" '[accrue] '(accrue (if (or u8 (nan? F a) (or u8 (fle F hi a) (fle F a lo))) 16 0))) 'IXC]
      ;; the review's addresses: a wrong address reads no byte of the state, a difference, not an instruction drawn again
      ["lit-page" "LDRXl a page off" ["LDRXl"] #(replaced % "LDRXl" '[set t] '(set t (ld T (add u64 k 4096)))) nil]
      ["adr-again" "adr's place with pc added again (flat's finding: the operand is the place whole)" ["ADR"] #(replaced % "ADR" '[set d] '(set d (add u64 pc k))) nil]
@@ -863,7 +887,15 @@
      ["mul-carry" "mul of 2s with the lower product's upper bits in the upper lane" ["MULv2i32"] #(replaced % "MULv2i32" '[set d] '(set d (add u64 (mul u64 (cv u32 n) (cv u32 m)) (shl u64 (mul u32 (shr u64 n 32) (shr u64 m 32)) 32)))) nil]
      ["mla-carry" "mla of 2s adding across the lanes" ["MLAv2i32"] #(replaced % "MLAv2i32" '[set x] '(set x (add u64 q (mul32 n m)))) nil]
      ["ushr-sign" "ushr of 2s shifting the sign in" ["USHRv2i32_shift"] #(replaced % "USHRv2i32_shift" '[set d] '(set d (sshr32 n k))) nil]
-     ["sshr-across" "sshr of 2d's upper lane shifting into the lower" ["SSHRv2i64_shift"] #(replaced % "SSHRv2i64_shift" '[set d] '(set d (join (shr i64 (hi n) k) (or u64 (shr u64 (lo n) k) (shl u64 (hi n) (sub u64 64 k)))))) nil]]))
+     ["sshr-across" "sshr of 2d's upper lane shifting into the lower" ["SSHRv2i64_shift"] #(replaced % "SSHRv2i64_shift" '[set d] '(set d (join (shr i64 (hi n) k) (or u64 (shr u64 (lo n) k) (shl u64 (hi n) (sub u64 64 k)))))) nil]
+     ;; the D forms of Lua's str_pack and str_unpack at -Os (mach-real-clang-1223)
+     ["cmeq-2s-low" "cmeq of 2s comparing the lower lane alone" ["CMEQv2i32"] #(replaced % "CMEQv2i32" '[set d] '(set d (if (eq u32 (cv u32 n) (cv u32 m)) -1 0))) nil]
+     ["bsl-8b-swapped" "bsl of 8b taking Rm where the mask is set" ["BSLv8i8"] #(replaced % "BSLv8i8" '[set x] '(set x (or u64 (and u64 q m) (and u64 (not u64 q) n)))) nil]
+     ["dup-2s-lane0" "dup of a lane to 2s taking lane 0 whatever the index" ["DUPv2i32lane"] #(replaced % "DUPv2i32lane" '[set d] '(set d (rep32 (lane-get n 32 0xffffffff 0)))) nil]
+     ["rev64-8b-halves" "rev64 of 8b swapping the words alone" ["REV64v8i8"] #(replaced % "REV64v8i8" '[set d] '(set d (swap u64 n 32 0x00000000FFFFFFFF))) nil]
+     ["rev64-4h-bytes" "rev64 of 4h reversing bytes, not halfwords" ["REV64v4i16"] #(replaced % "REV64v4i16" '[set d] '(set d (rev64 n))) nil]
+     ["uzp1-8b-sources" "uzp1 of 8b with Rn's bytes in the upper half" ["UZP1v8i8"] #(replaced % "UZP1v8i8" '[set d] '(set d (or u64 (even8 m) (shl u64 (even8 n) 32)))) nil]
+     ["zip1-8b-sources" "zip1 of 8b with Rm's bytes first" ["ZIP1v8i8"] #(replaced % "ZIP1v8i8" '[set d] '(set d (zip8 m n))) nil]]))
 
 (defn aimed-elsewhere
   "The statements of the records INSNS a mutant changed into another operation, T the table and T' the mutant's: [[RECORD WAS NOW] ...].

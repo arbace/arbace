@@ -816,12 +816,13 @@ GR9a)."
       (and (= fk :S) (runes-type? T)) [:R (op "RunesFromStr" (exk x :S) (desc T))]
       (and (#{:complex64 :complex128} fb) (#{:complex64 :complex128} tb))
       [:R (if (= fb tb) (exk x :R) (op (if (= tb :complex64) "CvC64" "CvC128") (exk x :R)))]
-      (= tb :unsafe-pointer) (if (= fk :I)
-                               [:R (op "UintptrToUnsafe" (exk x :I))]
-                               [:R (if (= fb :unsafe-pointer) (exk x :R) (op "PtrToUnsafe" (exk x :R)))])
-      (= fb :unsafe-pointer) (if (= tk :I)
-                               [:I (op "UnsafeToUintptr" (exk x :R))]
-                               [:R (op "UnsafeToPtr" (exk x :R) (desc T))])
+      ;; a frame holds a value of a named type under its own Go type; the ops take and give unsafe.Pointer itself
+      (= tb :unsafe-pointer) (let [p (cond (= fk :I) (op "UintptrToUnsafe" (exk x :I))
+                                           (= fb :unsafe-pointer) (exk x :R)
+                                           :else (op "PtrToUnsafe" (exk x :R)))]
+                               [:R (if (= (t/canon T) (if (= fb :unsafe-pointer) (t/canon F) :unsafe-pointer)) p (op "ConvR" p (desc T)))])
+      (= fb :unsafe-pointer) (let [p (if (= :unsafe-pointer (t/canon F)) (exk x :R) (op "ConvR" (exk x :R) (desc :unsafe-pointer)))]
+                               (if (= tk :I) [:I (op "UnsafeToUintptr" p)] [:R (op "UnsafeToPtr" p (desc T))]))
       (and (vector? uF) (= :slice (nth uF 0)) (vector? uT) (= :array (nth uT 0)))
       [:R (op "SliceToArray" (exk x :R) (desc T))]
       (and (vector? uF) (= :slice (nth uF 0)) (vector? uT) (= :pointer (nth uT 0)))
@@ -1020,7 +1021,8 @@ GR9a)."
          :local (var-node (:obj n))
          :global (global-node n)
          :func (func-value-node n)
-         :nil (if (and want (not (keyword? want)) (not (iface? want)))
+         ;; of the basic types unsafe.Pointer alone has a nil: its zero is a typed one too
+         :nil (if (and want (or (not (keyword? want)) (= :unsafe-pointer (t/canon want))) (not (iface? want)))
                 [:R (op "ZeroR" (desc want))]
                 [:R (op "ConstR" nil)])
          :unary (unary-node n)
@@ -2682,6 +2684,8 @@ GR9a)."
                   (cond
                     (and (= :constant (:mode an)) (not= :unknown (:val an)))
                     an
+                    ;; a nil has nothing to evaluate: the call gives it its parameter's type
+                    (nil-node? an) an
                     ;; //go:uintptrescapes: the pointer stays alive in the deferred frame too, until the call is made
                     (and escapes? (ptr-conv? an))
                     (let [t (temp! :R)

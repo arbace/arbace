@@ -23,8 +23,9 @@ STRS = ["", "a", "xyz", "q\"uo\\te", "tab\tnl\n", "0", "Zz9"]
 
 
 class Gen:
-    def __init__(self, seed, lang, extras):
-        self.r = random.Random(f"{lang} {seed}")
+    def __init__(self, seed, lang, extras, more=False):
+        self.r = random.Random(f"{lang} more {seed}" if more else f"{lang} {seed}")
+        self.often = 0.7 if more else 0.4
         self.seed, self.lang, self.extras = seed, lang, extras
         self.count = collections.Counter()
         self.n = 0
@@ -497,7 +498,7 @@ class Gen:
         main = []
         k = len(self.env)
         for _ in range(r.randint(3, 6)):
-            if self.extras and self.p(0.4):
+            if self.extras and self.p(self.often):
                 e = r.choice(self.extras)
                 self.note("extra:" + e.__name__)
                 main.append(e(self))
