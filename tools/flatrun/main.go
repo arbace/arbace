@@ -104,9 +104,11 @@ func main() {
 		}
 		os.Exit(0)
 	}
-	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" || args[0] == "--native-tls" ||
+	for len(args) > 0 && (args[0] == "--read-check" || args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" || args[0] == "--native-tls" ||
 		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move" || args[0] == "--native-seal-asked" || args[0] == "--native-sealed-only") {
 		switch args[0] {
+		case "--read-check":
+			readCheck(args[1:])
 		case "--gc-probe":
 			gcProbe = true
 		case "--native-poll-budget":
@@ -216,7 +218,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE | --read-check [--lines] FILE...")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
@@ -310,6 +312,45 @@ func main() {
 		fmt.Fprintln(os.Stderr, "flatrun: fault:", fault)
 	}
 	os.Exit(status)
+}
+
+// readCheck reads each file's forms straight and by the reader (coreflat.ReadCheck; doc/core/BACKEND-PILOT.md §35.9), and forty
+// edited copies of each; with --lines, each line of a file is a text of its own, whatever it is, and only asked as it stands. It
+// ends the program, 1 when one differs.
+func readCheck(files []string) {
+	lines := len(files) > 0 && files[0] == "--lines"
+	if lines {
+		files = files[1:]
+	}
+	st := 0
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			internal(nil, "%v", err)
+		}
+		n, own, edited := 0, 0, 0
+		if lines {
+			for _, l := range strings.Split(strings.TrimSuffix(string(b), "\n"), "\n") {
+				took, e := coreflat.ReadBoth(l)
+				n++
+				if took {
+					own++
+				}
+				if e != nil && err == nil {
+					err = e
+				}
+			}
+		} else {
+			n, own, edited, err = coreflat.ReadCheck(string(b), 40)
+		}
+		if err != nil {
+			fmt.Printf("%s: %v\n", filepath.Base(f), err)
+			st = 1
+			continue
+		}
+		fmt.Printf("%s: %d forms, %d read straight, %d of the edited ones\n", filepath.Base(f), n, own, edited)
+	}
+	os.Exit(st)
 }
 
 // emitterOf is the key of the emitter of the text image text, of the file IMAGE.key that arbace.kernel.native writes beside it: a
