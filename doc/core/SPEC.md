@@ -11731,7 +11731,7 @@ every operation live in both, in the same block in both, keeps its order against
 - **The evaluator runs one-shot captures on the heap frames** (704-1 (b), the user 2026-12-18; §19.8, queue 735): Python's
   yield, any tag whose captures are all `:shots :one` take the route the `:multi` tags take, si's heap frames, a used `:one`
   continuation's frames let go (CR7-OS1), its second resume still a trap. OCaml's effects are the user's exception
-  (CR11-O29 (a), 2026-12-22 21:31 UTC, the queue's tasks/ANSWERS.md:712): never `dc.*` captures (the lowering carries them
+  (CR11-O29 (a), 2026-12-22 21:29 UTC, the queue's tasks/ANSWERS.md:712): never `dc.*` captures (the lowering carries them
   by the primitives' names, §23.9), they run on oi's fibers by default and under `CORE_OCAML_FIBERS=core` on coroutines in
   the evaluator (§19.8, §23.14). On arm64 (queue 735's interleaved runs, CPU time under a loaded host): a round trip 0.52 µs
   with one live fiber and 0.65 µs among 100,000 (the coroutines: 0.64 and 1.56 µs), **616 B a suspended continuation with
@@ -12333,7 +12333,7 @@ suspended continuation is a list of heap frames, never a Go stack.
 `coro.ae` and its pool stay as the compiled route's model: `managedrun --one-shot coro` (and the probe's) puts the one-shot
 tags on the coroutines; `--one-shot heap` is the default, any other value refused (status 70). Of the other evaluators,
 Python's yield on the core (corepy, §26.9) keeps a one-shot suspension on the heap: pyi's kept frame, a generator's frame
-object between resumptions, never a goroutine. OCaml's effects are the one exception, the user's (2026-12-22 21:31 UTC, the
+object between resumptions, never a goroutine. OCaml's effects are the one exception, the user's (2026-12-22 21:29 UTC, the
 queue's tasks/ANSWERS.md:712: "CR11-O29 (a) is an exception to 704-1 (b): under CORE_OCAML_FIBERS=core OCaml's effects run on
 coroutines in the evaluator"): the lowering carries them by the primitives' names, never as `dc.*` operations (CR11-O24 (a),
 §23.9), so the heap route is not theirs (§23.13: oi's machine has no heap frames to copy); they run on oi's fibers by default,
