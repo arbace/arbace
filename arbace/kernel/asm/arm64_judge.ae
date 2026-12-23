@@ -42,6 +42,9 @@
 (def ^:private fpsr-at (+ (long q-at) (* 16 (count qs))))
 (def ^:private fpsr-cells '[IOC DZC OFC UFC IXC IDC QC])
 (def ^:private fpsr-bits [0 1 2 3 4 7 27])
+;; FPCR (crs23-fpcr-1223): the 8 bytes after FPSR's, its rounding mode drawn among the four for every state
+(def ^:private fpcr-at (+ (long fpsr-at) 8))
+(def ^:private modes [0 0x400000 0x800000 0xC00000])
 (def ^:private slot-size (+ (long fpsr-at) 16))
 (def ^:private NZCV 55824)
 (def ^:private TPIDR 56962)
@@ -59,14 +62,14 @@
 (defn- head "The block's start: X28 the slot, memory, NZCV, TPIDR_EL0, SP and the registers in place." [slot]
   (words (mov-wide 'X28 slot) (mov-wide 'X1 scratch)
          (apply concat (for [i (range (quot (long mem-size) 8))] (concat (ldr 'X0 (+ (long mem-at) (* 8 i))) (enc "STRXui" 'X0 'X1 i))))
-         (ldr 'X0 nzcv-at) (enc "MSR" NZCV 'X0) (ldr 'X0 fpsr-at) (enc "MSR" FPSR 'X0) (ldr 'X0 tpidr-at) (enc "MSR" TPIDR 'X0) (ldr 'X0 sp-at) (enc "ADDXri" 'SP 'X0 0)
+         (ldr 'X0 nzcv-at) (enc "MSR" NZCV 'X0) (ldr 'X0 fpsr-at) (enc "MSR" FPSR 'X0) (ldr 'X0 fpcr-at) (enc "MSR" FPCR 'X0) (ldr 'X0 tpidr-at) (enc "MSR" TPIDR 'X0) (ldr 'X0 sp-at) (enc "ADDXri" 'SP 'X0 0)
          (apply concat (for [[i q] (map-indexed vector qs)] (enc "LDRQui" q 'X28 (+ (quot (long q-at) 16) (long i)))))
          (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (ldr x (* 8 i))))))
 (defn- stay "What runs only when control did not go to the target." [] (str' 'XZR goes-at))
 (defn- tail "The state saved into the slot." []
   (words (apply concat (for [[i q] (map-indexed vector qs)] (enc "STRQui" q 'X28 (+ (quot (long q-at) 16) (long i)))))
          (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (str' x (* 8 i))))
-         (enc "MRS" 'X0 NZCV) (str' 'X0 nzcv-at) (enc "MRS" 'X0 FPSR) (str' 'X0 fpsr-at) (enc "MRS" 'X0 TPIDR) (str' 'X0 tpidr-at) (enc "ADDXri" 'X0 'SP 0) (str' 'X0 sp-at)
+         (enc "MRS" 'X0 NZCV) (str' 'X0 nzcv-at) (enc "MRS" 'X0 FPSR) (str' 'X0 fpsr-at) (enc "MRS" 'X0 FPCR) (str' 'X0 fpcr-at) (enc "MSR" FPCR 'XZR) (enc "MRS" 'X0 TPIDR) (str' 'X0 tpidr-at) (enc "ADDXri" 'X0 'SP 0) (str' 'X0 sp-at)
          (mov-wide 'X1 scratch)
          (apply concat (for [i (range (quot (long mem-size) 8))] (concat (enc "LDRXui" 'X0 'X1 i) (str' 'X0 (+ (long mem-at) (* 8 i))))))))
 (def ^:private lead-size (delay (count (head 0))))
@@ -221,7 +224,7 @@
       "adrlabel" (- (.nextInt r 2000000) 1000000)
       "adrplabel" (- (.nextInt r 2000000) 1000000)
       "prfop" (ni 32)
-      "mrs_sysreg_op" (nth [NZCV TPIDR DCZID FPCR FPSR] (mod (long (swap! mrs-turn inc)) 5)) "msr_sysreg_op" (pick r [NZCV TPIDR FPSR])
+      "mrs_sysreg_op" (nth [NZCV TPIDR DCZID FPCR FPSR] (mod (long (swap! mrs-turn inc)) 5)) "msr_sysreg_op" (pick r [NZCV TPIDR FPSR FPCR])
       (throw (ex-info (str "no operand of the type " ty) {:asm/class :judge :none true})))))
 
 (defn- directed-int
@@ -347,7 +350,11 @@
              :else rs)]
     (when rs
       ;; FPSR's bits set one time in four, so that an exception's accruing shows; in an edge turn none, so that its pairs' show always
-      (merge rs {:memory bs} (into {} (for [f flags] [f (.nextInt r 2)])) (into {} (for [f fpsr-cells] [f (if (and (zero? (.nextInt r 4)) (nil? *edge*)) 1 0)]))))))
+      ;; FPCR's rounding mode among the four (crs23-fpcr-1223), in an edge turn to nearest, whose pairs are tiny before rounding and not after
+      ;; there; MSR of FPCR writes one of them three times in four, else what traps by name
+      (let [c (when (and (= "MSR" insn) (= FPCR (first ops))) (cell-of t (second ops)))
+            rs (if (and (contains? rs c) (pos? (.nextInt r 4))) (assoc rs c (pick r modes)) rs)]
+        (merge rs {:memory bs 'FPCR (if *edge* 0 (pick r modes))} (into {} (for [f flags] [f (.nextInt r 2)])) (into {} (for [f fpsr-cells] [f (if (and (zero? (.nextInt r 4)) (nil? *edge*)) 1 0)])))))))
 
 (defn- byte-map [^bytes bs] (into {} (for [i (range mem-size)] [(+ (long scratch) (long i)) (bit-and 0xff (aget bs i))])))
 (defn- run-state
@@ -486,7 +493,7 @@
       (.position data (int (+ (.position data) (- (long q-at) (+ (long mem-at) (long mem-size))))))
       (doseq [q qs :let [v (biginteger (get s q))]] (.putLong data (.longValue v)) (.putLong data (.longValue (.shiftRight v 64))))
       (.putLong data (reduce (fn [v [f b]] (bit-or (long v) (bit-shift-left (long (get s f)) (long b)))) 0 (map vector fpsr-cells fpsr-bits)))
-      (.putLong data 0))
+      (.putLong data (long (get s 'FPCR 0))))
     (.put h (byte-array (map unchecked-byte [0x7f 0x45 0x4c 0x46 2 1 1 0 0 0 0 0 0 0 0 0])))
     (doseq [v [2 183]] (.putShort h (short v)))
     (.putInt h 1) (doseq [v [code-at 64 0]] (.putLong h (long v))) (.putInt h 0)
@@ -515,7 +522,7 @@
         (dotimes [i mem-size] (aset mm i (.get b (int (+ p (long mem-at) i)))))
         (into (into (assoc (into (zipmap xs (map #(.getLong b (int (+ p (* 8 (long %))))) (range)))
                      (map vector flags (map #(if (bit-test fl %) 1 0) [31 30 29 28])))
-               'SP (.getLong b (int (+ p (long sp-at)))) 'TPIDR_EL0 (.getLong b (int (+ p (long tpidr-at))))
+               'SP (.getLong b (int (+ p (long sp-at)))) 'TPIDR_EL0 (.getLong b (int (+ p (long tpidr-at)))) 'FPCR (.getLong b (int (+ p (long fpcr-at))))
                :goes (= 1 (.getLong b (int (+ p (long goes-at))))) :memory mm)
               (let [v (.getLong b (int (+ p (long fpsr-at))))]
                 ;; and FPSR's bits no cell holds, which read 0 whatever MSR wrote (crs23-fpsr)
@@ -528,7 +535,7 @@
         (:refused e) [[:refused (:refused e)]]
         :else
       (let [mm ^bytes (:memory got) bs (:bytes e)]
-        (vec (concat (for [c (concat kept '[SP TPIDR_EL0] flags fpsr-cells) :let [w (get e c)] :when (not (or (= :undefined w) (= w (get got c))))] [c w (get got c)])
+        (vec (concat (for [c (concat kept '[SP TPIDR_EL0 FPCR] flags fpsr-cells) :let [w (get e c)] :when (not (or (= :undefined w) (= w (get got c))))] [c w (get got c)])
                      (for [q qs :let [w (get e q)] :when (not (or (= :undefined w) (= (bits128 w) (bits128 (get got q)))))] [q (hex128 w) (hex128 (get got q))])
                      (when (not= (boolean (:goes e)) (:goes got)) [[:goes (boolean (:goes e)) (:goes got)]])
                      (when-not (zero? (long (:fpsr-rest got 0))) [[:fpsr-rest 0 (:fpsr-rest got)]])
@@ -871,9 +878,18 @@
      ["msl-zeros" "MOVI's MSL shifting zeros in, as LSL" ["MOVIv2s_msl"] #(replaced % "MOVIv2s_msl" '[set d] '(set d (rep32 (shl u32 k (and u32 s 31))))) nil]
      ["bytemask-byte" "MOVID's byte put in every byte, not each bit a byte" ["MOVID"] #(replaced % "MOVID" '[set d] '(set d (mul u64 (cv u8 k) 0x0101010101010101))) nil]
      ["high-clears" "fmov to the upper half clearing the lower" ["FMOVXDHighr"] #(replaced % "FMOVXDHighr" '[set d] '(set d (join n 0))) nil]
-     ;; FPCR read as 0 (CRS23-A8-B22): the processor's own, by the row that reads it
+     ;; FPCR read back (CRS23-A8-B22, crs23-fpcr-1223): the processor's own, by the row that reads it
      ["fpcr-upward" "FPCR read as rounding upward (RMode 1)" ["MRS"]
       #(update-in % [:rows "MRS"] (fn [rs] (mapv (fn [r] (if (= 55840 (second (:ops r))) (assoc r :body ['(set d 0x400000)]) r)) rs))) nil]
+     ;; FPCR's rounding mode (crs23-fpcr-1223): every row that rounds asks it; a conversion with a mode of its own does not; MSR keeps it whole
+     ["fpcr-mode-ignored" "the rows that round, to nearest whatever FPCR's mode" ["FADDDrr" "FDIVSrr" "FMADDDrrr" "FSQRTDr" "SCVTFUXDri" "FCVTSDr" "FRINTXDr" "FRINTIDr"]
+      (definition 'fpm 0) nil]
+     ["fpcr-modes-swapped" "RP and RM exchanged, amd64's order of the modes" ["FADDDrr" "FDIVSrr" "FMADDDrrr" "FSQRTDr" "SCVTFUXDri" "FCVTSDr" "FRINTIDr"]
+      (definition 'fpm '(and u64 (shr u64 0x1320 (mul u64 (and u64 (shr u64 FPCR 22) 3) 4)) 15)) nil]
+     ["fcvtzs-in-mode" "fcvtzs rounding in FPCR's mode, not towards zero" ["FCVTZSUXDr"]
+      #(replaced % "FCVTZSUXDr" '[set d] '(set d (to-int F T (round (fpm) (rint F a)) hi lo mx mn))) nil]
+     ["fpcr-msr-half" "MSR of FPCR keeping RMode's low bit alone" ["MSR"]
+      #(update-in % [:rows "MSR"] (fn [rs] (mapv (fn [r] (if (= 55840 (first (:ops r))) (assoc r :body ['(set FPCR (and u64 a 0x400000))]) r)) rs))) 'FPCR]
      ["ins-lane0" "ins of 32 bits into lane 0 whatever the index" ["INSvi32gpr"]
       #(replaced % "INSvi32gpr" '[set d] '(set d (join (hi q) (or u64 (and u64 (lo q) 0xffffffff00000000) (cv u32 n))))) nil]
      ;; the vector rows clang writes (CRS23 arm64-diff): a lane's carry, a lane's index, a sign, one half of two
