@@ -4442,8 +4442,9 @@ What a runtime's units have that a program's did not:
 C++'s runtime has no function left refused; Rust's has compiler_builtins' 356 stubs and the one unit.
 
 **Left out on purpose** (`rtlib/left-out`): one function of std, its symbolizer (`std::backtrace_rs::symbolize::gimli::resolve`), a body
-that names itself. A panic's default hook reaches it through a pointer and calls it only with RUST_BACKTRACE set; it alone reaches gimli,
-addr2line, object and miniz_oxide: a Rust program reaches 9,603 functions with it and 4,136 without (eval/panics). And one unit, panic_abort's: it defines the same
+that names itself. A panic's default hook reaches it through a pointer and calls it for each frame of a backtrace, of which the
+pending-flag layer's `_Unwind_Backtrace` gives none (eval/unwind with RUST_BACKTRACE=1: the heading and no frame, status 101, the
+function not called). It alone reaches gimli, addr2line, object and miniz_oxide: a Rust program reaches 9,603 functions with it and 4,136 without (eval/panics). And one unit, panic_abort's: it defines the same
 `__rust_start_panic` and `__rust_panic_cleanup` as panic_unwind, which std links; the only two names Rust's units define twice.
 
 A program's own refusal found on the way: `atomicrmw fadd`, `fsub` and `xchg` of a float or a double (cppi's runtime/deferred): on the
@@ -4539,7 +4540,7 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 > **CR12-P115. Names nothing defines.** Weak: null. The runtime's own strong ones: told at the link, a call faults by name. The program's own: refused.
 >
 > **CR12-P116. Rust's backtraces.** (a) Kept whole: more than half of what a Rust program reaches is the symbolizer. (b) The symbolizer's entry left out, a body that names
-> itself: a program run with RUST_BACKTRACE set is refused by that name, any other's output is std's. Built: (b).
+> itself: no run here calls it, a backtrace having no frames under the layer; a program that symbolizes an address by itself would be refused by that name. Built: (b).
 
 ### 34.8 Left
 
