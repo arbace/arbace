@@ -2170,3 +2170,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The cure:** only the program's functions are counted, and the four bounds are taken again (134, 1,400, 4,800, 920); a row where nothing of its own is counted fails; a mutant that keeps the identity moves is caught at 137 lines.
 - **A control that no longer bites** (`:exceptions-always`, riscv64's fma) is on main since an earlier landing today; the Mac looks for the landing and the reason.
 - Judged on the Mac: arm64 5, riscv64 11 with that one control red; read at the landing.
+
+## 2026-12-23 16:14 UTC: Class files: random programs against HotSpot on the core's evaluator and its Java forms; three faults cured (class-diff-1223)
+
+- **A generator of class files** (`bin/core-kernel class-diff`, SPEC §52): 3,300 programs over eleven families (initialization, attributes, dispatch, exceptions, constants and others), their results on HotSpot recorded on the Mac, held to two roads: the core's evaluation of the class files and the translation to Java forms. 2,670 equal, 630 equal but for rows that read the running host's own library as it was at the seed, 0 at fault after the cures.
+- **Cured:** a class literal of a class that no loader defines throws at the instruction, not earlier; a later use of a class whose initialization failed names the failure as its cause, as jdk26u does; `isSynthetic` reads the attribute, `isRecord` asks for the class file's version and for a final class; a missing method is called native only when it is.
+- **Kept:** eleven programs in the full gate, one for each family, each with its expected outcome by name, and eleven planted faults, all caught.
+- **Two non-authors' findings** are cured: the kept check had held only a count of programs, so that ten of eleven refused would have passed. The same question was asked of the other kept checks; one more (passes-diff-1223) had the fault and is being cured.
+- **Open, a known row:** a member class's `isSynthetic` where its two flags differ, until the runtime's own is cured with jrt-init-cause-1223 in the window before the next build.
+- **Owed at the final proofs:** jvm-eval whole with its controls, java-check's interpreted level and the kept check on a built executable, j2g's edge.
