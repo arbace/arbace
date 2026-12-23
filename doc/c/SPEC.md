@@ -2886,28 +2886,31 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   are not gcc's, and an option of C's alone taken, as gcc warns and ignores it (and the other way round). C++'s run lists
   (bin/lib/cppi/lists.bash's `cppi_opts`) still keep only their named options and drop the rest on both sides: not yet judged
   by the table.
-- **The allow-list after a300's review** (c-options-1223; each built as recommended, not ruled by the user): an alias has
-  its target's verdict, read from gcc's own Alias records (test/c/gcc-options.edn's ALIAS column: `--optimize` is `-O`,
-  `--pedantic` is `-Wpedantic`, `-freg-struct-return` is `-fno-pcc-struct-return` by NegativeAlias), and file-config
-  reads it as its target. A row never takes or models a spelling gcc's records lack (`-fno-trivial-auto-var-init`, an
-  error of gcc 15). Under `-pedantic-errors` a pedwarn's `-Wno-` (`-Wno-pedantic`, `-Wno-vla`, `-Wno-long-long`, ... host's
-  `pedwarn-warnings`: the options of the pedwarns of gcc's C front end and libcpp that are on by default or by `-pedantic`,
-  and `-Wno-c90-c99-compat` and `-Wno-c99-c11-compat`, which suppress every pedwarn_c90 and pedwarn_c99 pedwarn) takes
-  an error away and is refused; alone it is a warning's; no corpus gives one, so the dg route and the run route refuse
-  it alike. For C++, g++'s errors by default turned off (`-Wno-narrowing`, `-Wno-changes-meaning`, `-Wno-template-body`,
-  `-Wno-delete-incomplete`) are refused, `-I-` is refused as for C, and an option modelled by gcc's macros is refused by
-  name until C++'s route applies the macros (c-options-cpp-1223). Two ISA options on one line (ix86_isa_flags' records,
-  `-march=`; one taken, as `-m64` or `-march=x86-64`, the host's defaults restated, is none, a taken `-mno-X` one only where
-  another's measured delta defines X's macro, `__X__`, which it takes back) are refused by name unless gcc's `-dM` measured
-  that pair (a key of gcc-macros.edn's :checked): the deltas measured alone do not add up (`-mavx2 -mno-avx` keeps neither
-  `__AVX2__` nor `__AVX__` in gcc). `-ftrapv` and `-fwrapv`: judged on the order given before the families' last spellings
-  (opts.cc 3357-3372: a later `-fwrapv` or `-fno-strict-overflow` clears `-ftrapv`, whatever follows in their families,
-  and a later `-ftrapv` clears `-fwrapv`). `-ffp-contract=` is taken: the judge is `-O0`'s, which fuses nothing. The run
-  route's read ends with the judge's own tail after ARGS, `-O0 -fno-stack-protector` (arbace.repr.c.host's `judge-tail`,
-  which bin/lib/ci/record-ref gives gcc too; arbace.c.run's `run-options`, nodes-list and cf2g's compile-list), so a file
-  whose options say `-O2` or `-fstack-protector-all` is read without `__OPTIMIZE__` or `__SSP_ALL__` as gcc's judge compiles
-  it; the dg route keeps the file's level. C++'s gen-file takes each family's last spelling too. `bin/repr-c gcc-options
-  --check` extracts the option files afresh from the pinned tarball each time, and is the oracle tier's step c-gcc-options.
+- **The allow-list after a300's review** (c-options-1223; each built as recommended, not ruled by the user): an alias
+  has its target's verdict, read from gcc's own Alias records (test/c/gcc-options.edn's ALIAS column, a target by its
+  exact name before opt_enum's mangling: `--optimize` is `-O`, `--pedantic` is `-Wpedantic`, `-freg-struct-return` is
+  `-fno-pcc-struct-return` by NegativeAlias), and file-config reads it as its target. A row never takes or models a spelling
+  gcc's records lack (`-fno-trivial-auto-var-init`, an error of gcc 15). Under `-pedantic-errors` a pedwarn's `-Wno-`
+  (`-Wno-pedantic`, `-Wno-vla`, `-Wno-long-long`, ... host's `pedwarn-warnings`: the options of the pedwarns of gcc's C
+  front end and libcpp that are on by default or by `-pedantic`, and `-Wno-c90-c99-compat` and `-Wno-c99-c11-compat`, which
+  suppress every pedwarn_c90 and pedwarn_c99 pedwarn) takes an error away and is refused; alone it is a warning's; no corpus
+  gives one, so the dg route and the run route refuse it alike. For C++, g++'s errors by default turned off (`-Wno-narrowing`,
+  `-Wno-changes-meaning`, `-Wno-template-body`, `-Wno-delete-incomplete`) are refused, `-I-` is refused as for C, and an option
+  modelled by gcc's macros is refused by name until C++'s route applies the macros (c-options-cpp-1223). Two ISA options
+  on one line (ix86_isa_flags' records, `-march=`; one taken, as `-m64` or `-march=x86-64`, the host's defaults restated,
+  is none, a taken `-mno-X` one only where another's measured delta defines X's macro, `__X__` (`-mno-sse4`'s `__SSE4_1__`,
+  `-mno-3dnowa`'s `__3dNOW_A__`, else the whole delta of `-mX` where it lacks `__X__`), which it takes back, or where X or
+  the other is unmeasured; `-mno-xsave` always one, its UNSET mask every AMX feature's while only `-mamx-tile` implies XSAVE)
+  are refused by name unless gcc's `-dM` measured that pair (a key of gcc-macros.edn's :checked): the deltas measured alone
+  do not add up (`-mavx2 -mno-avx` keeps neither `__AVX2__` nor `__AVX__` in gcc). `-ftrapv` and `-fwrapv`: judged on the
+  order given before the families' last spellings (opts.cc 3357-3372: a later `-fwrapv` or `-fno-strict-overflow` clears
+  `-ftrapv`, whatever follows in their families, and a later `-ftrapv` clears `-fwrapv`). `-ffp-contract=` is taken: the judge
+  is `-O0`'s, which fuses nothing. The run route's read ends with the judge's own tail after ARGS, `-O0 -fno-stack-protector`
+  (arbace.repr.c.host's `judge-tail`, which bin/lib/ci/record-ref gives gcc too; arbace.c.run's `run-options`, nodes-list
+  and cf2g's compile-list), so a file whose options say `-O2` or `-fstack-protector-all` is read without `__OPTIMIZE__`
+  or `__SSP_ALL__` as gcc's judge compiles it; the dg route keeps the file's level. C++'s gen-file takes each family's
+  last spelling too. `bin/repr-c gcc-options --check` extracts the option files afresh from the pinned tarball each time,
+  fetching it by its pin when absent as gcc-tests does, and is the oracle tier's step c-gcc-options.
 - **Two former false passes, now refusals** (c-options-1223's record rows): torture-execute/eeprof-1.c (`-finstrument-functions`:
   the option was dropped on both sides, gcc's code and ci's both abort, status 134, where the test means exit 0 with its option;
   the reference, given the option now, ends 0, and the file stays refused by name, built as recommended, not ruled by the user) and

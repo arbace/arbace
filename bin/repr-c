@@ -159,13 +159,34 @@ ccdump_build() {
   echo "$out/ccdump"
 }
 
-gcc_tests() {
-  local tb=${REPR_C_GCC_TARBALL:-$root/.tmp/repr-c/gcc-15.2.0.tar.xz} dir=$root/.tmp/repr-c/gcc-15.2.0 want url
+gcc_tarball() { # WHO: the pinned gcc 15.2 tarball's path, fetched by its pin when absent and checked against it (gcc-tests' and
+  # gcc-options'; a300's reader, C9: the oracle step c-gcc-options fetches it itself, as gcc-tests does)
+  local tb=${REPR_C_GCC_TARBALL:-$root/.tmp/repr-c/gcc-15.2.0.tar.xz} want url cmain
   want=$(pin '[:pins :gcc-15.2.0 :sha256]')
   # a worktree's or the clean run's clone's first use takes the main checkout's copy (checked against the pin below) before fetching
   # the main checkout: a worktree's (.tmp/worktrees/NAME) or the clean run's clone's (.tmp/gate-clean/SHA, also of a worktree), else this one (queue 150)
-  local cmain; cmain=${root%%/.tmp/gate-clean/*}; cmain=${cmain%%/.tmp/worktrees/*}
+  cmain=${root%%/.tmp/gate-clean/*}; cmain=${cmain%%/.tmp/worktrees/*}
   [ -n "${REPR_C_GCC_TARBALL:-}" ] || [ -f "$tb" ] || [ ! -f "$cmain/.tmp/repr-c/gcc-15.2.0.tar.xz" ] || tb=$cmain/.tmp/repr-c/gcc-15.2.0.tar.xz
+  if [ ! -f "$tb" ]; then
+    mkdir -p "${tb%/*}"
+    # one fetch at a time (its own lock: gcc-tests holds gcc-tests.lock around its call)
+    (
+      flock 9
+      if [ ! -f "$tb" ]; then
+        url=$(pin '[:pins :gcc-15.2.0 :url]')
+        echo "== fetching $url" >&2
+        curl -fsSL -o "$tb.part" "$url" && mv "$tb.part" "$tb"
+      fi
+    ) 9> "${tb%/*}/gcc-tarball.lock"
+  fi
+  [ -f "$tb" ] || { echo "$1: no tarball at $tb (its fetch failed)" >&2; return 1; }
+  [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$want" ] || { echo "$1: $tb is not the pinned tarball" >&2; return 1; }
+  echo "$tb"
+}
+
+gcc_tests() {
+  local dir=$root/.tmp/repr-c/gcc-15.2.0 want tb
+  want=$(pin '[:pins :gcc-15.2.0 :sha256]')
   if [ -f "$dir/.sha256" ] && [ "$(cat "$dir/.sha256")" = "$want" ]; then echo "$dir"; return; fi
   mkdir -p "$root/.tmp/repr-c"
   # one unpacking at a time (2026-12-16: two callers at once, bin/core-kernel's c and flat, each removed the other's tree
@@ -173,12 +194,7 @@ gcc_tests() {
   # own process), the tree checked again once it is ours
   exec 8> "$root/.tmp/repr-c/gcc-tests.lock"; flock 8
   if [ -f "$dir/.sha256" ] && [ "$(cat "$dir/.sha256")" = "$want" ]; then echo "$dir"; return; fi
-  if [ ! -f "$tb" ]; then
-    url=$(pin '[:pins :gcc-15.2.0 :url]')
-    echo "== fetching $url" >&2
-    curl -fsSL -o "$tb.part" "$url" && mv "$tb.part" "$tb"
-  fi
-  [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$want" ] || { echo "gcc-tests: $tb is not the pinned tarball" >&2; return 1; }
+  tb=$(gcc_tarball gcc-tests) || return 1
   rm -rf "$dir"; mkdir -p "$dir.x"
   tar -xJf "$tb" -C "$dir.x" gcc-15.2.0/gcc/testsuite
   mv "$dir.x/gcc-15.2.0" "$dir"; rmdir "$dir.x"
@@ -188,13 +204,11 @@ gcc_tests() {
 
 gcc_options() { # [--check]: test/c/gcc-options.edn from the pinned tarball's option files (c-options-1223, D2)
   # a300 (2026-12-23): the files are extracted afresh from the tarball, its digest checked against the pin, on every run, into
-  # a directory of this run's own (removed after): an extracted tree is never trusted on a marker of its own
-  local tb=${REPR_C_GCC_TARBALL:-$root/.tmp/repr-c/gcc-15.2.0.tar.xz} dir want f files=() rc
+  # a directory of this run's own (removed after): an extracted tree is never trusted on a marker of its own; the tarball
+  # fetched by its pin when absent (gcc_tarball, a300's reader C9)
+  local tb dir want f files=() rc
   want=$(pin '[:pins :gcc-15.2.0 :sha256]')
-  local cmain; cmain=${root%%/.tmp/gate-clean/*}; cmain=${cmain%%/.tmp/worktrees/*}
-  [ -n "${REPR_C_GCC_TARBALL:-}" ] || [ -f "$tb" ] || [ ! -f "$cmain/.tmp/repr-c/gcc-15.2.0.tar.xz" ] || tb=$cmain/.tmp/repr-c/gcc-15.2.0.tar.xz
-  [ -f "$tb" ] || { echo "gcc-options: no tarball at $tb (bin/repr-c gcc-tests fetches it)" >&2; return 1; }
-  [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$want" ] || { echo "gcc-options: $tb is not the pinned tarball" >&2; return 1; }
+  tb=$(gcc_tarball gcc-options) || return 1
   for f in $(arbace_tool -e "(require 'arbace.repr.c.gccopts) (run! println arbace.repr.c.gccopts/opt-files)"); do
     files+=("gcc-15.2.0/gcc/$f")
   done
