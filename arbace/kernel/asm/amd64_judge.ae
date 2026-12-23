@@ -480,7 +480,7 @@
         (let [pinned (get pins insn {})
               one (fn [place mods i d & [want given]] (binding [*directed* d] (choice t (Random. (hash [seed insn mods i d])) insn mods (+ (long place) lead) n false want given)))
               [cs place none] (loop [todo (for [mods (distinct (map :mods (get (:rows t) insn))) i (range v) d (directions insn)] [(vec (sort (map (comp keyword name) mods))) i d])
-                                     place place cs [] none none]
+                                     place place cs [] none (if (seq (get (:rows t) insn)) none (assoc none insn "it has no row in the table"))]
                                 (if-let [[[mods i d] & more] (seq todo)]
                                   (let [c (one place mods i d)]
                                     (if (map? c)
@@ -655,6 +655,7 @@
           tbad (when traps? (trapping traps work x86i))]
       {:choices (count cs) :states (reduce + (map (comp count :states) cs)) :traps (if traps? (count traps) 0) :none none :gaps gaps
        :met (vec (for [[x cs] (group-by :insn cs) :let [cm (corners-of cs)] c (keys (get pins x)) :when (some (fn [[key vs]] (and (= 2 (count vs)) (= c (k/pr-data key)))) cm)] [x c])) :status [["the processor" s1] ["x86i" s2]]
+       :judged (into (sorted-set) (map :insn) cs)
        :records (count (distinct (map :insn (remove #(str/ends-with? (:insn %) ".edn") cs))))
        :bad (into bad tbad)})))
 
@@ -814,11 +815,21 @@
                  :when (not (and (= who :processor) (or (empty? d) (some #{insn} (apply concat (vals vendors-rows))))))]
              (assoc b 3 d)))))
 
+(defn- unjudged
+  "Of the records NAMED for a partial run, a line for each that it has not judged, by name: NONE {RECORD WHY}, a key the record's name or that and more (its
+  modifiers), and JUDGED, the names that had a state. A run that is asked for a record and does not judge it is no pass, whatever the reason."
+  [named none judged]
+  (vec (for [x (distinct named)
+             :let [why (some (fn [[k why]] (when (or (= k x) (str/starts-with? (str k) (str x " "))) why)) none)]
+             :when (or why (not (contains? (set judged) x)))]
+         (str x " is named and not judged: " (or why "no state was made for it")))))
+
 (defn- unlisted
   "What the lists by name do not hold of `judge`'s answer, a line each: KNOWN {RECORD WHY}, those not judged; the corners neither met nor pinned, and the pins met.
-  WHOLE: every record was asked for, so that one listed as not judged must be among them."
-  [{:keys [none gaps met]} known whole]
-  (concat (when whole (concat (for [[x why] none :when (not= why (get known x))] (str x " is not judged: " why))
+  NAMED: the records a partial run was asked for, each of which must have been judged; nil, every record was, so that one listed as not judged must be among them."
+  [{:keys [none gaps met judged]} known named]
+  (concat (if (seq named) (unjudged named none judged)
+              (concat (for [[x why] none :when (not= why (get known x))] (str x " is not judged: " why))
                               (for [[x why] known :when (not (contains? none x))] (str x " is judged, and stands among those that are not"))))
           (for [[x ws] gaps [key side] ws] (str x " a corner's side not met, and not pinned: " side " " (k/pr-data (k/pr-data key))))
           (for [[x c] met] (str x " a corner pinned as never met, and met: " c))))
@@ -828,11 +839,14 @@
   [t opts r known]
   (let [one (fn [insn pins] (judge t (assoc opts :insns [insn] :pins pins :x86i nil :traps? false))) [x why] (first known) judged (first (remove (:none r) (sort (keys (:rows t)))))
         corner (first (sort (keys (get (:pins opts) "BSF32rr"))))]
-    (vec (for [[n what lines words] [["unlisted" "a record not judged left out of its list" (unlisted r (dissoc known x) true) (str x " is not judged: " why)]
-                                     ["listed" "a judged record listed as not" (unlisted r (assoc known judged "x") true) (str judged " is judged, and stands among those that are not")]
-                                     ["unpinned" "a corner no state meets left out of the pins" (unlisted (one "BSF32rr" (update (:pins opts) "BSF32rr" dissoc corner)) known false) "BSF32rr a corner's side not met, and not pinned: true "]
-                                     ["pinned" "a corner pinned that a state meets" (unlisted (one "BSF32rr" (assoc-in (:pins opts) ["BSF32rr" "[:if \"(ne T a 0)\"]"] "x")) known false)
+    (vec (for [[n what lines words] [["unlisted" "a record not judged left out of its list" (unlisted r (dissoc known x) nil) (str x " is not judged: " why)]
+                                     ["listed" "a judged record listed as not" (unlisted r (assoc known judged "x") nil) (str judged " is judged, and stands among those that are not")]
+                                     ["unpinned" "a corner no state meets left out of the pins" (unlisted (one "BSF32rr" (update (:pins opts) "BSF32rr" dissoc corner)) known ["BSF32rr"]) "BSF32rr a corner's side not met, and not pinned: true "]
+                                     ["pinned" "a corner pinned that a state meets" (unlisted (one "BSF32rr" (assoc-in (:pins opts) ["BSF32rr" "[:if \"(ne T a 0)\"]"] "x")) known ["BSF32rr"])
                                       "BSF32rr a corner pinned as never met, and met: "]
+                                     ["rowless" "a record named whose row is taken out"
+                                      (unlisted (judge (update t :rows dissoc "ADD32rr") (assoc opts :insns ["ADD32rr" "SUB32rr"] :x86i nil :traps? false)) known ["ADD32rr" "SUB32rr"])
+                                      "ADD32rr is named and not judged: it has no row in the table"]
                                      ["vendor" "a processor of another vendor, and three differences, of which one is its bsf's"
                                       [(str/join " " (map (fn [[who c]] (str (name who) " " (:insn c)))
                                                           (set-aside "GenuineIntel" (for [[who insn] [[:processor "BSF32rr"] [:x86i "BSF32rr"] [:processor "ADD32rr"]]] [who {:insn insn} {} [['RAX 1 2]] {}]))))]
@@ -857,7 +871,7 @@
         {:keys [choices states traps none gaps status bad records] :as r} (update (judge t opts) :bad (partial set-aside v'))
         ;; what is not judged is what is known not to be, by name and by why
         known (into {} (for [[why xs] (read-string (slurp (str root "/test/core/mach/amd64-unjudged.edn"))) x xs] [x why]))
-        unknown (unlisted r known (empty? insns))
+        unknown (unlisted r known (seq insns)) named (if (seq insns) (unjudged insns none (:judged r)) [])
         stopped (for [[who st] status :when (not (contains? #{0 nil} st))] (str who " ended with " st))
         cs (when controls? (into (controls t opts) (when (empty? insns) (list-controls t opts r known))))]
     (println "   the processor:" v')
@@ -872,6 +886,6 @@
     (println "   corners:" (count (mapcat val pins)) "pinned in" (count pins) "records," (count (mapcat val gaps)) "sides not met and not pinned")
     (doseq [w (concat stopped unknown)] (println "   FAIL" w))
     (doseq [[n what ok d] cs] (println (str "   " (if ok "ok  " "FAIL") " control " n ": " what ": " d)))
-    (println (str "core.asm amd64 meaning: " records " records, " choices " instructions, " states " states and " traps " that trap; "
+    (println (str "core.asm amd64 meaning: " (when (seq insns) (let [n (count (distinct insns))] (str (- n (count named)) " of the " n " records named were judged; "))) records " records, " choices " instructions, " states " states and " traps " that trap; "
                   (count bad) " differ; " (count cs) " controls, " (count (remove #(nth % 2) cs)) " failed"))
     (when (or (seq bad) (seq stopped) (seq unknown) (some #(not (nth % 2)) cs)) (System/exit 1))))

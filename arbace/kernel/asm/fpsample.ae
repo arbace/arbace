@@ -111,6 +111,11 @@
         :pass (count (filter #(= :pass (first (second %))) rs))
         :fail (vec (for [[i [r why]] rs :when (= r :fail)] [i why]))})))))
 
+(defn unjudged
+  "What of LS, `judge-file`'s, ran nothing, a line each: a loop with no vector, or a file with no loop. It is no pass, however few failed."
+  [ls]
+  (if (empty? ls) ["no loop is judged"] (vec (for [{n :loop :keys [insn vectors]} ls :when (zero? (long vectors))] (str "loop " n " " (k/pr-data insn) " has no vector judged")))))
+
 (defn- illegal
   "[OK DETAIL]: each instruction of LOOPS (judge-file's) that reads frm, with a reserved mode there (5 to 7) and as its own (5, 6): an illegal instruction.
   ACC as judge-file's."
@@ -305,6 +310,8 @@
     (vec
      (concat
       ps [il] ws [cr]
+      [(let [ls (second (first judged)) one (assoc (first ls) :vectors 0) got [(unjudged ls) (unjudged [one]) (unjudged [])]]
+         [:control "vectorless" (and (every? (comp empty? unjudged second) judged) (= [0 1 1] (mapv count got))) (str "a loop whose vectors are taken out, and a file with no loop: " (k/pr-data got))])]
       (for [[n what p from to] controls]
         (if-not (= 1 (count (re-seq (java.util.regex.Pattern/compile (java.util.regex.Pattern/quote from)) text)))
           [:control n false (str what ": the text to change is not in the table once")]
@@ -334,18 +341,21 @@
                (doseq [[kk n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " n ": " d)))
                (println (str "core.asm fp sample: " (count rs) " judged, " (count bad) " failed"))
                (when (seq bad) (System/exit 1)))
-    "run" (let [t (m/read-table table) bad (atom 0)]
+    "run" (let [t (m/read-table table) bad (atom (if (seq files) 0 1))]
+            (when (empty? files) (println "   FAIL no program is named"))
             (doseq [f files :let [[ok d] (judge-program t f)]]
               (when-not ok (swap! bad inc))
               (println (str "   " (if ok "ok  " "FAIL") " " f ": " d)))
             (when (pos? (long @bad)) (System/exit 1)))
-    "judge" (let [t (m/read-table table) bad (atom 0)]
+    "judge" (let [t (m/read-table table) bad (atom (if (seq files) 0 1))]
+              (when (empty? files) (println "   FAIL no file is named"))
               (doseq [f files]
-                (let [ls (judge-file t f)]
+                (let [ls (judge-file t f) none (unjudged ls)]
+                  (doseq [w none] (swap! bad inc) (println (str "   FAIL " f ": " w)))
                   (doseq [{:keys [loop insn vectors pass fail]} ls]
                     (when (seq fail) (swap! bad inc))
                     (println (str "   " (if (seq fail) "FAIL" "ok  ") " " f " loop " loop " " (k/pr-data insn) ": " pass "/" vectors " equal"
                                   (when (seq fail) (str "; first " (k/pr-data (first fail)))))))
-                  (println (str "core.asm fp " f ": " (count ls) " loops, " (reduce + (map :pass ls)) " vectors equal, "
+                  (println (str "core.asm fp " f ": " (count (filter (comp pos? long :vectors) ls)) " of " (count ls) " loops judged, " (reduce + (map :pass ls)) " vectors equal, "
                                 (reduce + (map (comp count :fail) ls)) " failed"))))
               (when (pos? (long @bad)) (System/exit 1)))))
