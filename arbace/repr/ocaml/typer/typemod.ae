@@ -461,29 +461,121 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Inclusion (includemod.ml): the check that a module type is included in another, and its coercion
 
-(defn- moregeneral!
+(defn- row-states
+  "A type's variant rows, each with the tags it has (their field's state: present or undecided, with an argument or none) and
+  whether it is closed"
+  [t]
+  (let [seen (atom #{}) rows (atom [])
+        state (fn [row] [(boolean (ty/row-closed row))
+                         (into {} (keep (fn [[l f]] (let [v (ty/field-view f)]
+                                                      (when-not (= :Rabsent (v 0))
+                                                        [l (if (= :Rpresent (v 0)) [:Rpresent (some? (v 1))] [:Reither (v 1)])])))
+                                        (ty/row-fields row)))])]
+    (letfn [(go [t] (let [t (ty/repr t)]
+                      (when-not (@seen t)
+                        (swap! seen conj t)
+                        (let [d (ty/desc t)]
+                          (when (= :Tvariant (d 0)) (swap! rows conj [t #(let [d (ty/desc (ty/expand-head t))]
+                                                                           (when (= :Tvariant (d 0)) (state (d 1))))
+                                                                      (state (d 1))]))
+                          (run! go (ty/children d))))))]
+      (go t))
+    @rows))
+
+(defn- more-general?
   "Ctype.moregeneral: the implementation's type an instance of the specification's, the specification's variables
-  kept apart (a variable may not be bound twice nor to a non-variable)"
-  [n t-impl t-spec]
+  kept apart (a variable may not be bound twice nor to a non-variable) and its rows as they are (moregen_row: no tag more, none
+  undecided made present, none open closed): nil, else :mismatch or :less-general"
+  [t-impl t-spec]
   (let [spec (ty/instance t-spec)
-        vars (atom [])
-        _ (letfn [(go [t] (let [t (ty/repr t)] (if (ty/tvar? t) (swap! vars conj t) (run! go (ty/children (ty/desc t))))))]
+        vars (atom []) seen (atom #{})
+        _ (letfn [(go [t] (let [t (ty/repr t)]
+                            (when-not (@seen t)
+                              (swap! seen conj t)
+                              (if (ty/tvar? t) (swap! vars conj t) (run! go (ty/children (ty/desc t)))))))]
             (go spec))
-        before (distinct @vars)]
-    (try (ty/unify (ty/instance t-impl) spec)
-         (catch arbace.lang.ExceptionInfo e
-           (if (:unify (ex-data e))
-             (type-error (str "Signature mismatch: the value " n " has type " (ty/type-scheme-text t-impl)
-                              " but is expected to have type " (ty/type-scheme-text t-spec)))
-             (throw e))))
-    (let [;; a row variable of the specification linked to the rest of its row: that row's own variable
-          ;; (queue 547) its abbreviations expanded, as Ctype.moregen expands the head before it compares (base's Map.Poly.empty:
-          ;; the specification's 'k bound to 'a Comparator.Poly.t = 'a)
-          row-end (fn [t] (let [t (ty/expand-head (ty/repr t)) d (ty/desc t)] (if (= :Tvariant (d 0)) (ty/repr (ty/row-more (d 1))) t)))
-          after (map row-end before)]
-      (when-not (and (every? ty/tvar? after) (= (count (distinct after)) (count after)))
-        (type-error (str "Signature mismatch: the value " n " is less general than its specification: it has type "
-                         (ty/type-scheme-text t-impl) ", the specification " (ty/type-scheme-text t-spec)))))))
+        before (distinct @vars)
+        rows (row-states spec)
+        unified (try (ty/unify (ty/instance t-impl) spec) true
+                     (catch arbace.lang.ExceptionInfo e (if (:unify (ex-data e)) false (throw e))))]
+    (if-not unified
+      :mismatch
+      (let [;; a row variable of the specification linked to the rest of its row: that row's own variable
+            ;; (queue 547) its abbreviations expanded, as Ctype.moregen expands the head before it compares (base's Map.Poly.empty:
+            ;; the specification's 'k bound to 'a Comparator.Poly.t = 'a)
+            row-end (fn [t] (let [t (ty/expand-head (ty/repr t)) d (ty/desc t)] (if (= :Tvariant (d 0)) (ty/repr (ty/row-more (d 1))) t)))
+            after (map row-end before)]
+        (when-not (and (every? ty/tvar? after) (= (count (distinct after)) (count after))
+                       (every? (fn [[_ now was]] (= (now) was)) rows))
+          :less-general)))))
+
+(defn- moregeneral! [n t-impl t-spec]
+  (case (more-general? t-impl t-spec)
+    :mismatch (type-error (str "Signature mismatch: the value " n " has type " (ty/type-scheme-text t-impl)
+                               " but is expected to have type " (ty/type-scheme-text t-spec)))
+    :less-general (type-error (str "Signature mismatch: the value " n " is less general than its specification: it has type "
+                                   (ty/type-scheme-text t-impl) ", the specification " (ty/type-scheme-text t-spec)))
+    nil))
+
+(def ^:private self-path [:Pident {:name "'self" :stamp -2}])
+
+(defn- class-types
+  "A class declaration's parameters, its arguments (with args?) and the types of the methods and instance variables named, as one
+  type, its self type a constant (the two self types are one pair of Ctype's type_pairs)"
+  [decl args? meths vars]
+  (let [sg (env/class-signature (:type decl))
+        memo (atom {(ty/repr (:self sg)) (ty/newgenty [:Tconstr self-path []])})
+        go (fn go [t] (let [t (ty/repr t)]
+                        (or (get @memo t)
+                            (let [d (ty/desc t)]
+                              (if (= :Tvar (d 0))
+                                t
+                                (let [n (ty/newty2 (ty/level t) [:Tvar nil])]
+                                  (swap! memo assoc t n)
+                                  (swap! n assoc :desc (ty/map-desc go d))
+                                  n))))))
+        arrows (loop [c (:type decl) l []]
+                 (case (c 0) :Cty_arrow (recur (c 3) (conj l (c 2))) :Cty_constr (recur (c 3) l) l))]
+    (ty/newgenty [:Ttuple (mapv (fn [t] [nil (go t)])
+                                (concat (:params decl) (when args? arrows)
+                                        (map #(nth (get (:meths sg) %) 2) meths) (map #(nth (get (:vars sg) %) 2) vars)))])))
+
+(defn- class-mismatch
+  "Ctype.match_class_declarations: nil when the class declaration d1 is included in the specification d2, else why not. The shapes
+  (match_class_sig_shape), then the parameters, methods and instance variables equal (eqtype: each as general as the other), then
+  these with the class's arguments, where d1 may be more general"
+  [d1 d2]
+  (let [s1 (env/class-signature (:type d1)) s2 (env/class-signature (:type d2))
+        private? (fn [m] (not= :public (m 0)))
+        labels (fn [c] (loop [c c l []] (case (c 0) :Cty_arrow (recur (c 3) (conj l (c 1))) :Cty_constr (recur (c 3) l) l)))
+        ms (sort (keys (:meths s2))) vs (sort (keys (:vars s2)))]
+    (or (some (fn [l] (let [m2 (get (:meths s2) l) m1 (get (:meths s1) l)]
+                        (cond (nil? m1) (str "the first class type has no method " l)
+                              (and (private? m2) (not (private? m1))) (str "the public method " l " cannot become private")
+                              (and (private? m1) (not (private? m2))) (str "the private method " l " cannot become public")
+                              (and (= :Virtual (m1 1)) (= :Concrete (m2 1))) (str "the virtual method " l " cannot become concrete"))))
+              ms)
+        (some (fn [[l m]] (when-not (get (:meths s2) l)
+                            (cond (not (private? m)) (str "the public method " l " cannot be hidden")
+                                  (= :Virtual (m 1)) (str "the virtual method " l " cannot be hidden"))))
+              (:meths s1))
+        (some (fn [l] (let [v2 (get (:vars s2) l) v1 (get (:vars s1) l)]
+                        (cond (nil? v1) (str "the first class type has no instance variable " l)
+                              (and (= :Mutable (v2 0)) (not= :Mutable (v1 0))) (str "the non-mutable instance variable " l " cannot become mutable")
+                              (and (= :Virtual (v1 1)) (= :Concrete (v2 1))) (str "the virtual instance variable " l " cannot become concrete"))))
+              vs)
+        (some (fn [[l v]] (when (and (= :Virtual (v 1)) (not (get (:vars s2) l))) (str "the virtual instance variable " l " cannot be hidden")))
+              (:vars s1))
+        (when-not (= (count (:params d1)) (count (:params d2))) "the classes do not have the same number of type parameters")
+        (when (or (more-general? (class-types d1 false ms vs) (class-types d2 false ms vs))
+                  (more-general? (class-types d2 false ms vs) (class-types d1 false ms vs)))
+          "a type parameter, a method or an instance variable has another type")
+        (when-not (= (labels (:type d1)) (labels (:type d2))) "the class's arguments are not the same")
+        (when (more-general? (class-types d1 true ms vs) (class-types d2 true ms vs)) "an argument has another type"))))
+
+(defn- match-class! [what n d1 d2]
+  (when-let [why (if (and (:new d2) (not (:new d1))) "a class cannot be changed from virtual to concrete" (class-mismatch d1 d2))] ; CM_Virtual_class
+    (type-error (str "Signature mismatch: " what " declarations do not match: " n ": " why))))
 
 (defn- runtime-positions
   "Of a signature: each runtime item's key [kind name] to its position (the last of a name wins), and the items by key"
@@ -496,7 +588,11 @@
             rt (env/runtime-item? item)]
         (recur (rest its) (if rt (inc pos) pos)
                (if (and k rt) (assoc m k pos) m)
-               (cond-> byk k (assoc k item)
+               (cond-> byk
+                       ;; a class is a class type and a type too (its Sig_class_type and Sig_type)
+                       (= :class (item 0)) (assoc [:class-type (item 1)] item)
+                       (#{:class :class-type} (item 0)) (assoc [:type (item 1)] [(item 1) (:path (item 3)) (env/find-decl (:path (item 3)))])
+                       k (assoc k item)
                        (= :type (item 0)) (into (map (fn [[n p d]] [[:type n] [n p d]]) (item 1)))))))))
 
 (defn- signatures [env sig1 sig2]
@@ -523,12 +619,13 @@
                                  :type [id (second x)]
                                  (:module :modtype) [id [:Pident (x 2)]]))))
                          (env/bound-type-ids sig2)))
-        ;; and the specification's class types' type identifiers (the class type's abbreviation and its #-type) by the
-        ;; implementation's of the same name
+        ;; and the specification's classes' and class types' type identifiers (the object type's abbreviation; a class type's own) by
+        ;; the implementation's of the same name
         s (into s (mapcat (fn [item]
-                            (when (= :class-type (item 0))
-                              (when-let [x (get by1 [:class-type (item 1)])]
-                                (for [i [2 4] :when (and (get item i) (get x i))] [(item i) [:Pident (x i)]]))))
+                            (when (#{:class :class-type} (item 0))
+                              (when-let [x (get by1 [(item 0) (item 1)])]
+                                (for [i (if (= :class (item 0)) [4] [2 4])
+                                      :let [x (if (= :class-type (item 0)) (assoc x 2 (x (if (= :class (x 0)) 5 2))) x)] :when (and (get item i) (get x i))] [(item i) [:Pident (x i)]]))))
                           sig2))
         sig2 (env/subst-items s sig2)
         pairs (vec
@@ -561,9 +658,11 @@
                               [])
                     :modtype []
                     ;; a class type: no runtime component (Includemod's class type declarations, by name)
-                    :class-type (do (or (get by1 [:class-type (item 1)]) (type-error (str "The class type " (item 1) " is required but not provided")))
-                                    [])
-                    :class (do (or (get by1 [:class (item 1)]) (type-error (str "The class " (item 1) " is required but not provided")))
+                    :class-type (let [impl (or (get by1 [:class-type (item 1)]) (type-error (str "The class type " (item 1) " is required but not provided")))]
+                                  (match-class! "class type" (item 1) (impl 3) (item 3))
+                                  [])
+                    :class (let [impl (or (get by1 [:class (item 1)]) (type-error (str "The class " (item 1) " is required but not provided")))]
+                             (match-class! "class" (item 1) (impl 3) (item 3))
                                [[(get pos1 [:class (item 1)]) nil]])
                     :hole (type-error "a part of the interface is outside the slice")))
                 sig2))
@@ -675,7 +774,22 @@
                                               (catch arbace.lang.ExceptionInfo e2 (if (erase? e2) [nil (:private d)] (throw e2))))
                                          (throw e))))
                                 [nil (:private d)])]
-                (assoc d :manifest tm :kind k' :private priv)))
+                (assoc d :params (mapv #(nd-type m %) (:params d)) :manifest tm :kind k' :private priv)))
+            (nd-cty [c]
+              ;; Ctype.nondep_class_type: a class type named through the parameter replaced by what it stands for
+              (case (c 0)
+                :Cty_constr (if (mention? (c 1)) (nd-cty (c 3)) (assoc c 3 (nd-cty (c 3))))
+                :Cty_arrow (assoc c 3 (nd-cty (c 3)))
+                c))
+            (nd-class [decl]
+              ;; Ctype.nondep_class_declaration (and nondep_cltype_declaration); the object type's own declaration, a type item of its
+              ;; own in OCaml's signatures (nondep_type_decl)
+              (let [m (atom {}) dp (:path decl) d (when dp (env/find-decl dp))]
+                (when d
+                  (env/add-decl! dp (cond-> (nd-decl false d)
+                                      (:hash d) (update :hash (fn [h] (let [m (atom {})] (-> h (update :params (fn [ps] (mapv #(nd-type m %) ps)))
+                                                                                            (update :manifest #(nd-type m %)))))))))
+                (env/map-class-decl identity #(nd-type m %) (update decl :type nd-cty))))
             (nd-items [co items]
               (mapv (fn [item]
                       (case (item 0)
@@ -686,6 +800,7 @@
                                                [n p d']))
                                            (item 1))]
                         :exn (let [m (atom {})] (assoc item 3 (update (item 3) :args (fn [as] (mapv #(nd-type m %) as)))))
+                        (:class :class-type) (assoc item 3 (nd-class (item 3)))
                         :module (assoc item 3 (nd-mty co (item 3)))
                         ;; (queue 547) a module type declaration's (Mtype.nondep_modtype_decl, Strict: its types expanded, none
                         ;; made abstract): base's Type_equal_intf, `include module type of Type_equal_defns (struct ... end)`,
@@ -782,8 +897,18 @@
 
 (defn- sub-root [rootpath n] (when rootpath (str rootpath "." n)))
 
+(declare type-struct-item*)
 (defn type-struct-item
-  "[titem sig-items env'] of one structure item"
+  "[titem sig-items env'] of one structure item, its named type variables its own: a definition's and an expression's fresh
+  (type_let's and type_expression's TyVarEnv.reset, the first at the let's level), another item's in a scope of theirs"
+  [env sitem rootpath]
+  (case ((:pstr_desc sitem) 0)
+    (:Pstr_value :Pstr_eval)
+    (binding [env/*tyvars* (env/new-tyvars (cond-> @ty/current-level (= :Pstr_value ((:pstr_desc sitem) 0)) inc))]
+      (type-struct-item* env sitem rootpath))
+    (binding [env/*tyvars* (env/local-tyvars)] (type-struct-item* env sitem rootpath))))
+
+(defn- type-struct-item*
   [env sitem rootpath]
   (let [d (:pstr_desc sitem)]
     (case (d 0)
