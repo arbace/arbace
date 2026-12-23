@@ -4539,8 +4539,8 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   them (`after-calls`), as rustc defers such a call; one found nowhere then is refused, `cannot find macro`, in a program (a library's
   file takes the last of the name, as before). One that a macro's output gives beside an outer one is E0659 (`check-outer!`), and so is
   a call whose macro would be another with the whole crate expanded (`check-asked!`, rustc's finalize_macro_resolutions). Left, taken
-  where rustc refuses: two macro_rules! of one name both from macros' output (E0659). The judge: macros.rs (126 programs, the
-  macro told by its type), ambiguous.rs, b51, each call's value, b52 and b53, refused (c2r_mutability_controls).
+  where rustc refuses: two macro_rules! of one name both from macros' output (E0659). The judge: macros.rs (127 programs, the
+  macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
