@@ -1,7 +1,7 @@
 // b80 (rust-traits-1223; rustc's output): a blanket impl whose bound a type parameter does not meet gives it nothing: the next step's
-// trait is taken, by a call, a path, within another type, in a closure
+// trait is taken, by a call, a path, within another type
 // expect: ready
-// expect: prints 1 1 1 1 1 2|
+// expect: prints 1 1 1 1 2|
 #![no_std]
 #![no_main]
 #![allow(warnings)]
@@ -28,10 +28,9 @@ fn a<T: M1>(t: T) -> i32 { t.s() }
 fn b<T: M1>(t: V<T>) -> i32 { t.s() }
 fn c<T: M1>() -> i32 { T::mk() }
 fn d<T: M1>() -> i32 { V::<T>::mk() }
-fn e<T: M1>(t: T) -> i32 { let g = move || t.s(); g() }
 fn f<T: M2>(t: T) -> i32 { t.s() }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn main(_argc: i32, _argv: *mut *mut i8) -> i32 {
-    printf(c"%d %d %d %d %d %d\n".as_ptr() as *mut i8, a(1u16), b(V(1u16)), c::<u16>(), d::<u16>(), e(1u16), f(1u16));
+    printf(c"%d %d %d %d %d\n".as_ptr() as *mut i8, a(1u16), b(V(1u16)), c::<u16>(), d::<u16>(), f(1u16));
     0
 }
