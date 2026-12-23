@@ -31114,6 +31114,54 @@ called function that copies a string; and `bsf` of 0 (CRS23-A7-B2). **Eight more
 that no record held them, and each record of amd64's and arm64's tables, lowered with and without each, gave the same. `instance` refuses any
 other width beside 128 bits, a bare number too, and the lowering relies on it (a control).
 
+### 46.7 Random programs (crs23-diff-1223)
+
+A row is judged alone (§46.3); what no row shows is what a compiler makes of many: flags read a block later, arguments on the stack, calls that are
+jumps, a switch's table. `bin/core-kernel asm-flat-diff` (`bin/lib/core/mach-diff`, by hand, in no gate step) makes C from seeds, compiles it by gcc
+15.2.0 and clang 23.1.5 at their pins, lowers each executable and runs it on the evaluator, and holds its output and status to **this processor's run of
+the same executable**. So a program need not be defined C.
+
+- **The programs**: `test/core/diff/gen.py`'s twenty families (the roads' generator, by construction defined C) and `mach.py`'s eleven: `flags`,
+  `swit`, `structs2`, `vect`, `wide`, `atom`, `tails`, `nums`, `cold`, `places` and `musl`, which calls about 150 functions of Alpine's `libc.a`. Their
+  runtime is their own: an entry, a print by `write`, no libc.
+- **The levels** in turn: -O0, -O1, -O2, -O3, -Os, code for any address or for a fixed place.
+- **The judge**: a refusal is only what the lowering refuses by a class of its own; it is counted by its reason, and the program it names taken out of its executable. Another
+  output or status, a lowering that threw, a tool that ended otherwise than with 0, a program without a verdict, and an executable that the processor itself does not run to the
+  status 0 with lines of every program are faults. The run says how many programs the processor and the core each judged, and fails with none on either, whatever it refused.
+  `--judge-check` proves it: a small run passes, and fails with a row made a crash, a row left out, every row made a refusal, and the processor's answer made empty.
+- `--target aarch64` and `riscv64`: clang's and lld's code for these, held to what this processor answers to the same C. `--make DIR` writes the
+  executables alone; `--executables DIR` judges such a directory by the processor it stands on, without a compiler.
+
+**What it found**, each in plain C that gcc or clang compiles so, each ended by a trap or refused, none a wrong value:
+
+| | was | is |
+|---|---|---|
+| a `switch` with a case in the function's cold part (gcc -O2, `NAME.cold`) | its table's word was taken for another function's: trap | a function and its `NAME.cold` are one where a jump's places are looked for (`flat/code-of`'s `:in`) |
+| labels kept as distances from a label (`&&L1 - &&L0`, the GCC manual's own idiom) | only distances from the table itself were read: trap | from an address of the same function's code that it names too (`amd64-differences`) |
+| a function's address in a packed struct, off its boundary | words at their boundary alone were read: trap | one off its boundary is read where a function begins. Not elsewhere: the last bytes of the double 120.0 and zeros after it read as 0x405e00, a place in the middle of a function |
+| `xor %r11d, %r11d` in a function called after a system call | a read of R11, which has no value then: refused | `xor` and `sub` of a value and itself are 0, no read (`meaning/expr`), for every instruction set's table |
+
+CRS23-DF-B1, built as recommended, not ruled: the first by the names a compiler gives, instead of taking every word that leads to an instruction for a place; that would
+make another function's switch a function of its own, with a copy of what it reaches. In a file without symbols all its text is one function, and nothing is parted.
+
+**The kept check** is in `asm-flat-amd64`: `mach-amd64-places.s` holds the four above, with a control each for the first three (the fourth is the fixture's own pass), and
+`mach-amd64-compiled.s`, a C program as gcc compiled it, has a planted fault a part: a flag forgotten where a block ends, an argument on the stack, a shuffle's
+lanes. A switch's table has its control at `mach-amd64-switch.s`. No compiler and no Python is asked for.
+
+**The numbers** (2026-12-23, by hand): amd64, 950 programs equal over all these levels, none at fault once the four above were cured. No family of it was
+taken to 200 programs in a row without news: about 50 of each of `mach.py`'s eight, `varargs`, `structs`, `floats`, `cold`, `switch`, `int128`, `fnptr`, `recurse` and
+`musl`, 90 of `places`. riscv64, 192 programs of sixteen families at -O0, -O2 and -O3 by clang, all equal. The last 136 on amd64 went through the judge as it stands above;
+those before it, riscv64's among them, through one that would have let a program pass that ran out of time on both sides.
+
+**Named, not cured**
+
+- **R11 after a system call**, which has no value there (the row says so). A function counts as reading it, and the program is refused by name where a system call may come
+  before, in two shapes that read nothing a program uses: `bsr %rdx, %r11`, which leaves its destination as it was for a source of 0, and a part of it written before the whole is read
+  (`setne %r11b`, `orl %eax, %r11d`, `movzbl %r11b, %r11d`). The first is libgcc's `__divti3`, so **a signed division of 128 bits after anything is printed is refused**. 8 of the
+  last 376 programs, 6 by the first shape. A way for the first, not built and not ruled: where the old value is undefined, a trap by name when the source is 0, in place of a refusal.
+- **An executable without symbols that has several switches** may be refused: all its text is one function, so each jump has every switch's cases.
+- **A table of distances to other functions** (`.long f - tab`, a tail call through it), a nested function whose address is taken (gcc writes code on the stack) and `longjmp` have no program here.
+
 ## 47. What arm64's instructions do (CRS23 A8)
 
 `test/core/mach/arm64.edn` in §44's form: the integer instructions a user program meets, 442 records, and the scalar floats of S and D
