@@ -270,20 +270,17 @@
 (def ^:private cast-of {Double/TYPE "doubleCast" Long/TYPE "longCast" Integer/TYPE "intCast" Float/TYPE "floatCast"
                         Short/TYPE "shortCast" Byte/TYPE "byteCast"})
 
-(defn- rt-cast "A reference converted to the numeric primitive type p by RT's cast of an Object, unchecked under *unchecked-math*."
-  [l ^Class p unchecked]
-  (let [m (or (cast-of p) (refuse "lower: no cast to " p))
-        m (if unchecked (str "unchecked" (Character/toUpperCase (.charAt ^String m 0)) (subs m 1)) m)]
-    (then l (fn [v] (static-call (str "arbace.lang.RT/" m) (str "(Ljava/lang/Object;)" (desc-of p)) [v] p)))))
-
 (defn- unbox-arg
-  "A reference converted to primitive type p (c2j's unbox-arg: RT's cast of a Number, so that a Character is no long there; a boolean
-  or a char by its box's value)."
+  "A reference converted to primitive type p (c2j's unbox-arg: RT's casts of an Object, unchecked ones under
+  *unchecked-math*; a boolean or a char by its box's value)."
   [l ^Class p unchecked]
   (cond
     (= p Boolean/TYPE) (then l (fn [v] (op1 'obj.call [v] {:member "java.lang.Boolean/booleanValue" :desc "()Z" :dispatch :virtual} p)))
     (= p Character/TYPE) (then l (fn [v] (op1 'obj.call [v] {:member "java.lang.Character/charValue" :desc "()C" :dispatch :virtual} p)))
-    :else (rt-cast (if (cast-of p) (then l (fn [v] (op1 'obj.cast [v] {:class "java.lang.Number"}))) l) p unchecked)))
+    :else
+    (let [m (or (cast-of p) (refuse "lower: no cast to " p))
+          m (if unchecked (str "unchecked" (Character/toUpperCase (.charAt ^String m 0)) (subs m 1)) m)]
+      (then l (fn [v] (static-call (str "arbace.lang.RT/" m) (str "(Ljava/lang/Object;)" (desc-of p)) [v] p))))))
 
 ;; num's conversions that cannot fail, by [FROM TO]
 (def ^:private ty-of {Long/TYPE "i64" Integer/TYPE "i32" Double/TYPE "f64" Character/TYPE "u16" Boolean/TYPE "i1"
@@ -308,17 +305,10 @@
 
 (defn- typed-arg
   "Argument x as parameter type p (c2j's typed-args, MethodExpr.emitTypedArgs), a conversion the parameter makes, not the source,
-  marked :clojure.placed (*facts*), each of its operations."
+  marked :clojure.placed (*facts*)."
   [env x ^Class p]
   (let [[ops v pc :as l] (lower (taking env x p) x)
-        mark (fn [ops] (conj (pop ops) (with-attr (peek ops) :clojure.placed true)))
-        placed (fn [l] (if *facts*
-                         (update l 0 (fn [ops] (let [ops (vec ops) r (pop ops) c (peek r)]
-                                                 (if (and c (= 'obj.cast (k/op-name c)) (= (nth (peek ops) 3) (nth c 1))
-                                                          (= "java.lang.Number" (:class (:attrs (k/op-opts c)))))
-                                                   (conj (mark r) (peek (mark ops)))
-                                                   (mark ops)))))
-                         l))]
+        placed (fn [l] (if *facts* (update l 0 (fn [ops] (let [ops (vec ops)] (conj (pop ops) (with-attr (peek ops) :clojure.placed true))))) l))]
     (cond
       (terminated? v) l
       (and pc (= pc p)) l
@@ -831,7 +821,7 @@
   (let [p (nth l 2)]
     (cond (= p Long/TYPE) l
           (= p Integer/TYPE) (conv l p Long/TYPE)
-          (nil? p) (rt-cast l Long/TYPE false)
+          (nil? p) (unbox-arg l Long/TYPE false)
           :else (refuse "lower: case of a " p " key"))))
 
 (defn- lower-case
@@ -1118,7 +1108,8 @@
                 entry (vec (for [[lb a] (map vector locals args)
                                  :let [b (node lb) p (:bindingPrim b)]]
                              (if p
-                               (let [[o r] (unbox-arg [[] a nil] p (:unchecked env))]
+                               (let [[o r] (static-call (str "arbace.lang.RT/" (if (= p Double/TYPE) "doubleCast" "longCast"))
+                                                        (str "(Ljava/lang/Object;)" (desc-of p)) [a] p)]
                                  (swap! conv-ops into o) {:v r :prim p})
                                {:v a :prim nil})))
                 largs (when looped (mapv #(named (fresh) %) locals))
