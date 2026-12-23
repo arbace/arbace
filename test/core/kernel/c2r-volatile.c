@@ -1,8 +1,8 @@
 /* c-volatile-1222 (doc/core/SPEC.md §12.11, §15.3): a volatile lvalue's accesses printed core::ptr::read_volatile and
    write_volatile, as many as C makes and no plain one beside them; the kernel's READ_ONCE and WRITE_ONCE are such lvalues by a
-   cast. A module's (the kernel profile's) are printed so; a program's plain until rust-front's pack can run them, so the sample
-   raises this one twice, C2R_VOLATILE=1 the second time. No run shows the difference (one thread): each function's counts are
-   pinned (c2r_volatile_pin), c2r-volatile: FUNCTION READS WRITES. Its status: 42. */
+   cast. A program's are printed so as a module's (the kernel profile's) are, and run through rust-front's pack of core
+   (CS-volatile-6 (b)). No run shows the difference (one thread): each function's counts are pinned (c2r_volatile_pin),
+   c2r-volatile: FUNCTION READS WRITES; the control prints every access plain (C2R_FAULT=volatile-plain). Its status: 42. */
 #define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
 #define WRITE_ONCE(x, v) (*(volatile __typeof__(x) *)&(x) = (v))
 struct S { int a; volatile int v; unsigned lo : 3, hi : 5; int r[3]; };
