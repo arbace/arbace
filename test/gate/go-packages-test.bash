@@ -170,7 +170,7 @@ module_reads() {
     if [ "$f" = "go/$p.ae" ]; then :
     elif [ ! -f "$1/go/$p.ae" ]; then echo "$f is the package file of $p, whose place is go/$p.ae"
     elif ! grep -q "^$f ." <<< "$2"; then echo "$f is a second package file of $p, beside go/$p.ae"; fi
-  done < <(cd "$1" && find go -name '*.ae' -print0 | LC_ALL=C sort -z | xargs -0 awk '/^\(go\/package/ { on = 1 }
+  done < <(cd "$1" && find go/arbace.ae go/arbace -name '*.ae' -print0 2> /dev/null | LC_ALL=C sort -z | xargs -0 awk '/^\(go\/package/ { on = 1 }
     on && match($0, /:path "[^"]*"/) { print FILENAME "\t" substr($0, RSTART + 7, RLENGTH - 8); on = 0; nextfile }')
   while read -r f _; do [ -z "$f" ] || [ -f "$1/$f" ] || echo "$f, named as a file beside a package, is no file"; done <<< "$2"
   while IFS= read -r f; do
@@ -179,20 +179,20 @@ module_reads() {
       if [ ! -f "$1/$p" ]; then echo "$f embeds $at: no file $p"
       elif [ "$h" != "$(sha256sum < "$1/$p" | cut -d' ' -f1)" ]; then echo "$f embeds $at: $p has not the digest the forms give"; fi
     done < <(grep -oE ':(test-)?embed-files \[(\["[^]]*\] *)*\]' "$1/$f" | grep -oE '\["[^]]*\]' | tr -d '[]"')
-  done < <(cd "$1" && grep -rlE --include='*.ae' '^ *:(test-)?embed-files \[' go | LC_ALL=C sort)
+  done < <(cd "$1" && grep -srlE --include='*.ae' '^ *:(test-)?embed-files \[' go/arbace.ae go/arbace | LC_ALL=C sort)
   echo "$np package files, $ne embedded files"
 }
 out=$(module_reads "$root" "$beside")
 if [[ $out =~ ^[1-9][0-9]*\ package\ files,\ [1-9][0-9]*\ embedded\ files$ ]]; then echo "ok:   the writer's reads: $out, each in its place"
 else while IFS= read -r l; do [[ $l =~ ^[0-9]+\ package\ files,\ [0-9]+\ embedded ]] || bad "the writer's reads: $l"; done <<< "$out"; [[ $out == *$'\n'* ]] || bad "the writer's reads: $out"; fi
 # the control: a tree of its own, each fault once
-c=$d/tree; mkdir -p "$c/go/a/p" "$c/js"; echo x > "$c/js/x.ts"; echo y > "$c/go/a/p/y.txt"; hx=$(sha256sum < "$c/js/x.ts" | cut -d' ' -f1)
-printf '(go/package p\n  :path "a/p"\n  :embed-files [["lib/x.ts" "%s" "js/x.ts"] ["lost.ts" "%s"] ["y.txt" "%s"]])\n' "$hx" "$hx" "$hx" > "$c/go/a/p.ae"
-printf '(go/package p\n  :path "a/p")\n' | tee "$c/go/a/p2.ae" > "$c/go/a/p3.ae"; printf '(go/package q\n  :path "a/q")\n' > "$c/go/a/r.ae"
-out=$(module_reads "$c" "go/a/p3.ae stated")
-[ "$out" = "go/a/p2.ae is a second package file of a/p, beside go/a/p.ae
-go/a/r.ae is the package file of a/q, whose place is go/a/q.ae
-go/a/p.ae embeds lost.ts: no file go/a/p/lost.ts
-go/a/p.ae embeds y.txt: go/a/p/y.txt has not the digest the forms give
+c=$d/tree; mkdir -p "$c/go/arbace/p" "$c/js"; echo x > "$c/js/x.ts"; echo y > "$c/go/arbace/p/y.txt"; hx=$(sha256sum < "$c/js/x.ts" | cut -d' ' -f1)
+printf '(go/package p\n  :path "arbace/p"\n  :embed-files [["lib/x.ts" "%s" "js/x.ts"] ["lost.ts" "%s"] ["y.txt" "%s"]])\n' "$hx" "$hx" "$hx" > "$c/go/arbace/p.ae"
+printf '(go/package p\n  :path "arbace/p")\n' | tee "$c/go/arbace/p2.ae" > "$c/go/arbace/p3.ae"; printf '(go/package q\n  :path "arbace/q")\n' > "$c/go/arbace/r.ae"
+out=$(module_reads "$c" "go/arbace/p3.ae stated")
+[ "$out" = "go/arbace/p2.ae is a second package file of arbace/p, beside go/arbace/p.ae
+go/arbace/r.ae is the package file of arbace/q, whose place is go/arbace/q.ae
+go/arbace/p.ae embeds lost.ts: no file go/arbace/p/lost.ts
+go/arbace/p.ae embeds y.txt: go/arbace/p/y.txt has not the digest the forms give
 4 package files, 3 embedded files" ] && echo "ok:   control: a second package file, one out of its place, an embedded file that is none and another's digest are named" || bad "the writer's reads' control: $out"
 if [ $fails = 0 ]; then echo "go-packages-test: $n lists closed under imports"; else echo "FAIL: go-packages-test, $fails failures"; exit 1; fi
