@@ -1,0 +1,12 @@
+-- errors: through pcall and xpcall, an error object, a level, error in a metamethod, a runtime error's message
+print(pcall(error, "plain"))
+local ok, e = pcall(error, {code = 42}) print(ok, type(e), e.code)
+print(select(2, pcall(error, setmetatable({}, {__tostring = function() return "obj" end}))) ~= nil)
+local function lvl() error("where", 2) end print(pcall(function() lvl() end))
+print(pcall(function() local x = nil return x.y end))
+print(pcall(function() return 1 + {} end))
+print(xpcall(function() error("deep") end, function(m) return "handled: " .. m end))
+print(pcall(string.rep))
+print(pcall(function() error() end))
+local ok, e = pcall(function() local t = setmetatable({}, {__index = function() error("idx") end}) return t.x end) print(ok, e)
+print(select("#", pcall(function() return 1, 2, 3 end)))
