@@ -2570,20 +2570,20 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   condition, its step, or its body outside any branch, with no `continue`, `goto`, label or `switch` in the body: a native's
   or a builtin's call, a call through a pointer or a library unit's, and one in a branch never spare a loop; the reading of
   crt-signals-1223, F2, loop-call-count-run), when the program names a function that can bring a signal or a thread (cf2g's
-  `watch-names`: `__libc_sigaction`, `alarm`, `setitimer`, `__clone` and their kin), every other program's Go as before. A
-  loop counts its turns in a local and counts them against the budget every 1024 (ci's `EdgeTurns`): a tight loop of 2e7 turns
-  on the interpreter, 10 runs each on a host at load 11, took 43.6 ns a turn before and 45.7 after with no thread or timer,
-  44.4 and 46.7 with `Watch` set (+5% both; counting each turn against the budget had cost +17%), accepted for the interpreter
-  (the coordinator, 2026-12-23); compiled by cf2g with a thread (its Go counts), 1.01 ns a turn without the count and 0.97
-  with it (no difference past the noise). The limits: `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt counts no process
-  time; Linux keeps them); a signal reaches a computing thread within a budget's turn, not at once; a loop built of `goto`s,
-  and a library unit's loops compiled once (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the
-  deadlock fault, 134 (one thread with no timer armed and no child; several, the scheduler's), and with a child alive it waits
-  on, though crt never sends `SIGCHLD`. `wait4` without `WNOHANG` waits for the host's wait on a goroutine of its own, as a
-  pipe's read does: the other threads run, a signal ends the wait (`EINTR` after a handler without `SA_RESTART`, else made
-  again), the host's wait kept for the restarted call (wait4-intr-run; F3: the host's wait held the thread to the child's
-  end); crt never sends `SIGCHLD` and no signal from outside the process reaches the program (a child's `kill` of its parent:
-  `getppid` answers 1).
+  `watch-names`: `__libc_sigaction`, `alarm`, `setitimer`, `__clone` and their kin, and `syscall`, through which a program
+  reaches any of them without naming one: syscall-timer-spin-run), every other program's Go as before. A loop counts its turns
+  in a local and counts them against the budget every 1024 (ci's `EdgeTurns`): a tight loop of 2e7 turns on the interpreter,
+  10 runs each on a host at load 11, took 43.6 ns a turn before and 45.7 after with no thread or timer, 44.4 and 46.7 with
+  `Watch` set (+5% both; counting each turn against the budget had cost +17%), accepted for the interpreter (the coordinator,
+  2026-12-23); compiled by cf2g with a thread (its Go counts), 1.01 ns a turn without the count and 0.97 with it (no
+  difference past the noise). The limits: `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt counts no process time; Linux
+  keeps them); a signal reaches a computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library
+  unit's loops compiled once (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the deadlock fault,
+  134 (one thread with no timer armed and no child; several, the scheduler's), and with a child alive it waits on, though crt
+  never sends `SIGCHLD`. `wait4` without `WNOHANG` waits for the host's wait on a goroutine of its own, as a pipe's read does:
+  the other threads run, a signal ends the wait (`EINTR` after a handler without `SA_RESTART`, else made again), the host's
+  wait kept for the restarted call (wait4-intr-run; F3: the host's wait held the thread to the child's end); crt never sends
+  `SIGCHLD` and no signal from outside the process reaches the program (a child's `kill` of its parent: `getppid` answers 1).
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
