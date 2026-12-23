@@ -1,4 +1,4 @@
-{-# LANGUAGE DataKinds, GHCForeignImportPrim, MagicHash, TypeFamilies, UnboxedTuples, UnliftedFFITypes #-}
+{-# LANGUAGE DataKinds, DeriveGeneric, GHCForeignImportPrim, MagicHash, TypeFamilies, UnboxedTuples, UnliftedFFITypes #-}
 {-# OPTIONS_GHC -Wno-missing-signatures #-}
 -- | CR8 between managed worlds (doc/core/SPEC.md §36.25): the Haskell side of the program quintet, over the typed edge of Bound.hs,
 -- compiled to STG by the pinned GHC (bin/lib/core/bound-hs-stg), run by hsi (composed) or by corehs's evaluator from its lowered
@@ -12,11 +12,15 @@ import Control.Concurrent.STM (atomically)
 import Control.Exception
 import Control.Monad (void)
 import Data.Array.Byte (ByteArray)
+import Data.Char (toLower)
 import Data.IORef
 import Data.Int (Int64, Int8)
 import qualified Data.Text as T
+import Data.Word (Word64)
 import GHC.Conc (unsafeIOToSTM)
 import GHC.Exts (fromList)
+import GHC.Float (castFloatToWord32, castWord32ToFloat)
+import GHC.Generics (Generic)
 import System.Exit
 import System.IO.Unsafe (unsafePerformIO)
 import System.Mem (performGC)
@@ -25,7 +29,27 @@ import System.Mem.StableName (eqStableName, makeStableName)
 -- | A value of every type that crosses.
 type Turned = ((Int, Bool, Double), (String, ByteArray), [Int], Int -> IO Int)
 
--- the imports, each at its Haskell type
+-- | An enum, and records of the interface's: their names, order and count are these declarations' own (Bound.hs's Shape).
+data Color = Red | Green | Blue deriving (Show, Eq, Enum, Bounded, Generic)
+instance Edge Color
+data Point = Point { px :: Int, py :: Int } deriving (Show, Generic)
+instance Edge Point where named = drop 1
+-- | A value of every type of doc/core/SPEC.md §36.28.
+data Mix = Mix { mN :: Word64, mX :: Float, mC :: Char, mO :: Maybe String, mR :: Either String Int, mE :: Color, mP :: Point, mL :: [Maybe Word64] }
+  deriving (Show, Generic)
+instance Edge Mix where named = map toLower . drop 1
+-- | Handles of OCaml's chips in an option, a list of tuples and a result, all in a record; the same lent.
+data Crate = Crate { color :: Color, one :: Maybe (Own "chip"), more :: [(Own "chip", String)], end :: Either String (Own "chip") } deriving Generic
+instance Edge Crate
+data Loan = Loan { some :: Maybe (Borrow "chip"), rest :: [Borrow "chip"], final :: Either String (Borrow "chip") } deriving Generic
+instance Edge Loan
+-- | Handles of Haskell's own counters in an option and a result, in a record; the same lent.
+data Safe = Safe { sFirst :: Maybe (Give "counter"), sOther :: Either String (Give "counter") } deriving Generic
+instance Edge Safe where named = map toLower . drop 1
+data Shown = Shown { hFirst :: Maybe (Lend "counter"), hOther :: Either String (Lend "counter") } deriving Generic
+instance Edge Shown where named = map toLower . drop 1
+
+-- the imports, each at its Haskell type: held to the signature as the world starts
 foreign import prim "bound.scm_show" scm_show# :: Prim
 scm_show :: String -> IO ()
 scm_show = imported scm_show#
@@ -245,13 +269,103 @@ c_scale = imported c_scale#
 foreign import prim "bound.c_sum" c_sum# :: Prim
 c_sum :: ByteArray -> IO Int
 c_sum = imported c_sum#
--- at another Haskell type of the same interface type, and at one that is not the signature's
+foreign import prim "bound.ml_mix" ml_mix# :: Prim
+ml_mix :: Mix -> IO Mix
+ml_mix = imported ml_mix#
+foreign import prim "bound.scm_mix" scm_mix# :: Prim
+scm_mix :: Mix -> IO Mix
+scm_mix = imported scm_mix#
+foreign import prim "bound.js_mix" js_mix# :: Prim
+js_mix :: Mix -> IO Mix
+js_mix = imported js_mix#
+foreign import prim "bound.py_mix" py_mix# :: Prim
+py_mix :: Mix -> IO Mix
+py_mix = imported py_mix#
+foreign import prim "bound.ml_div2" ml_div2# :: Prim
+ml_div2 :: Int -> Int -> IO (Int, String)
+ml_div2 = imported ml_div2#
+foreign import prim "bound.scm_div2" scm_div2# :: Prim
+scm_div2 :: Int -> Int -> IO (Int, String)
+scm_div2 = imported scm_div2#
+foreign import prim "bound.js_div2" js_div2# :: Prim
+js_div2 :: Int -> Int -> IO (Int, String)
+js_div2 = imported js_div2#
+foreign import prim "bound.py_div2" py_div2# :: Prim
+py_div2 :: Int -> Int -> IO (Int, String)
+py_div2 = imported py_div2#
+foreign import prim "bound.ml_swap2" ml_swap2# :: Prim
+ml_swap2 :: (Int -> IO (Int, Int), Int) -> IO (Int -> IO (Int, Int))
+ml_swap2 = imported ml_swap2#
+foreign import prim "bound.scm_u64" scm_u64# :: Prim
+scm_u64 :: Word -> IO Word
+scm_u64 = imported scm_u64#
+foreign import prim "bound.scm_f32" scm_f32# :: Prim
+scm_f32 :: Float -> IO Float
+scm_f32 = imported scm_f32#
+foreign import prim "bound.ml_f32" ml_f32# :: Prim
+ml_f32 :: Float -> IO Float
+ml_f32 = imported ml_f32#
+foreign import prim "bound.ml_char" ml_char# :: Prim
+ml_char :: Char -> IO Char
+ml_char = imported ml_char#
+foreign import prim "bound.ml_opt2" ml_opt2# :: Prim
+ml_opt2 :: Maybe (Maybe Int) -> IO (Maybe (Maybe Int))
+ml_opt2 = imported ml_opt2#
+foreign import prim "bound.ml_unit" ml_unit# :: Prim
+ml_unit :: Either () (Maybe ()) -> IO (Either () (Maybe ()))
+ml_unit = imported ml_unit#
+foreign import prim "bound.ml_crate" ml_crate# :: Prim
+ml_crate :: Int -> IO Crate
+ml_crate = imported ml_crate#
+foreign import prim "bound.ml_loan" ml_loan# :: Prim
+ml_loan :: Loan -> IO Int
+ml_loan = imported ml_loan#
+foreign import prim "bound.ml_labelled" ml_labelled# :: Prim
+ml_labelled :: Int -> IO [(Own "chip", T.Text)]
+ml_labelled = imported ml_labelled#
+foreign import prim "bound.ml_chips_after" ml_chips_after# :: Prim
+ml_chips_after :: (Int -> IO Int) -> Int -> IO [Own "chip"]
+ml_chips_after = imported ml_chips_after#
+foreign import prim "bound.ml_chips_freed" ml_chips_freed# :: Prim
+ml_chips_freed :: IO Int
+ml_chips_freed = imported ml_chips_freed#
+foreign import prim "bound.drop_chip" drop_chip# :: Prim
+drop_chip :: Own "chip" -> IO ()
+drop_chip = imported drop_chip#
+foreign import prim "bound.ml_counters_sum" ml_counters_sum# :: Prim
+ml_counters_sum :: [(Lend "counter", Int)] -> IO Int
+ml_counters_sum = imported ml_counters_sum#
+foreign import prim "bound.ml_counters" ml_counters# :: Prim
+ml_counters :: Int -> IO (Either String Int)
+ml_counters = imported ml_counters#
+foreign import prim "bound.js_counters" js_counters# :: Prim
+js_counters :: Int -> IO (Either String Int)
+js_counters = imported js_counters#
+foreign import prim "bound.scm_counters" scm_counters# :: Prim
+scm_counters :: Int -> IO (Either String Int)
+scm_counters = imported scm_counters#
+foreign import prim "bound.py_counters" py_counters# :: Prim
+py_counters :: Int -> IO (Either String Int)
+py_counters = imported py_counters#
+foreign import prim "bound.scm_safe" scm_safe# :: Prim
+scm_safe :: Int -> IO Int
+scm_safe = imported scm_safe#
+foreign import prim "bound.py_safe" py_safe# :: Prim
+py_safe :: Int -> IO Int
+py_safe = imported py_safe#
+foreign import prim "bound.ml_tags" ml_tags# :: Prim
+ml_tags :: Int -> IO (Either String Int)
+ml_tags = imported ml_tags#
+foreign import prim "bound.c_u64" c_u64# :: Prim
+c_u64 :: Word64 -> Int -> IO Word64
+c_u64 = imported c_u64#
+-- at another Haskell type of the same interface type
+ml_labelled_str :: Int -> IO [(Own "chip", String)]
+ml_labelled_str = imported ml_labelled#
 js_lone_text :: IO T.Text
 js_lone_text = imported js_lone#
 ml_same64 :: (Int -> IO Int) -> IO (Int64 -> IO Int64)
 ml_same64 = imported ml_same#
-ml_half_wrong :: Int -> IO Int
-ml_half_wrong = imported ml_half#
 
 -- a resource of Haskell's: a counter
 type instance Obj "counter" = IORef Int
@@ -275,6 +389,42 @@ hs_map = exported (mapM :: (Int -> IO Int) -> [Int] -> IO [Int])
 hs_rethrow = exported ((\f -> f 0 `catch` (\e -> throwIO (e :: ForeignError))) :: (Int -> IO Int) -> IO Int)
 hs_down = exported ((\n -> if n == 0 then pure 0 else (+ 1) <$> scm_down (n - 1)) :: Int -> IO Int)
 hs_hold_tally = exported ((\t -> do { writeIORef kept (Just t); _ <- scm_plus t 1; throwIO (userError "after one") }) :: Borrow "tally" -> IO Int)
+
+-- of the types of doc/core/SPEC.md §36.28
+hs_mix = exported mix
+hs_divmod = exported ((\a b -> pure (a `divMod` b)) :: Int -> Int -> IO (Int, Int))
+hs_u64 = exported ((\n -> pure (n + 1)) :: Word64 -> IO Word64)
+hs_f32 = exported ((\x -> pure (x / 2)) :: Float -> IO Float)
+hs_char = exported ((\c -> pure (succ c)) :: Char -> IO Char)
+hs_opt2 = exported ((\o -> pure (case o of { Nothing -> Just Nothing; Just Nothing -> Just (Just 7); Just (Just _) -> Nothing })) :: Maybe (Maybe Int) -> IO (Maybe (Maybe Int)))
+hs_unit = exported ((\r -> pure (case r of { Left () -> Right Nothing; Right Nothing -> Right (Just ()); Right (Just ()) -> Left () })) :: Either () (Maybe ()) -> IO (Either () (Maybe ())))
+-- n counters, each with its number, the third's too big for the others' integers; none asked for: one, twice
+hs_counters = exported ((\n -> if n == 0
+  then do { r <- newIORef 1; pure [(Give r, 1), (Give r, 2)] }
+  else mapM (\k -> do { r <- newIORef k; pure (Give r, if k == 3 then 2 ^ (62 :: Int) else k) }) [1 .. n]) :: Int -> IO [(Give "counter", Int)])
+hs_counters_sum = exported ((fmap sum . mapM (readIORef . counter)) :: [Lend "counter"] -> IO Int)
+-- a counter of n and one of n + 1; none for 0
+hs_safe = exported ((\n -> if n == 0 then pure (Safe Nothing (Left "empty"))
+  else do { r <- newIORef n; s <- newIORef (n + 1); pure (Safe (Just (Give r)) (Right (Give s))) }) :: Int -> IO Safe)
+hs_safe_sum = exported ((\s -> (+) <$> maybe (pure 0) (readIORef . counter) (hFirst s) <*> either (pure . length) (readIORef . counter) (hOther s)) :: Shown -> IO Int)
+-- a resource whose objects are a data type's values, some over something mutable; two of them by n: apart over one list, one value
+-- twice, apart over one IORef alone, one value over an IORef twice, apart over one IORef and a number, one number's twice
+data Tag = Tag [Int] | Cell (IORef Int) | Pair (IORef Int) Int | Fd !Int
+type instance Obj "tag" = Tag
+hs_tags = exported ((\n -> do
+  r <- newIORef n
+  let { shared = [1, 2]; t = Tag shared; p = Pair r 1; f = Fd 5 }
+  pure (map Give (case n of { 0 -> [Tag shared, Tag shared]; 1 -> [t, t]; 2 -> [Cell r, Cell r]; 3 -> [p, p]; 4 -> [Pair r 1, Pair r 2]; _ -> [f, f] }))) :: Int -> IO [Give "tag"])
+hs_tag_free = exported ((\(Lend t) -> scm_show (case t of
+  { Tag l -> "tag " ++ show l; Cell _ -> "cell"; Pair _ k -> "pair " ++ show k; Fd k -> "fd " ++ show k } ++ " freed")) :: Lend "tag" -> IO ())
+
+mix :: Mix -> IO Mix
+mix v = pure Mix
+  { mN = mN v + 1, mX = mX v / 2, mC = succ (mC v)
+  , mO = case mO v of { Nothing -> Just "h"; Just "" -> Nothing; Just s -> Just (s ++ "h") }
+  , mR = case mR v of { Right 13 -> Left (error "a result's error field"); Right n -> Left ("was " ++ show n); Left s -> Right (length s) }
+  , mE = if mE v == maxBound then minBound else succ (mE v)
+  , mP = Point { px = py (mP v), py = px (mP v) + 1 }, mL = Just 0 : mL v }
 
 turn :: Turned -> IO Turned
 turn ((n, b, d), (s, y), l, f) = pure ((n + 10, not b, d / 4), (s ++ "h", y <> fromList [0]), n : l, \x -> (+ 1) <$> f x)
@@ -347,7 +497,62 @@ rows = do
   row (scm_narrow 100)
   row (scm_narrow 200)
   row (ml_half 3)
-  row (ml_half_wrong 3)
+  -- the types of doc/core/SPEC.md §36.28: every one each way, for each managed world
+  let v1 = Mix { mN = 41, mX = 1.5, mC = 'λ', mO = Nothing, mR = Right 7, mE = Blue, mP = Point 1 5, mL = [Nothing] }
+      v2 = Mix { mN = 0, mX = -1 / 0, mC = '\x1f5ff', mO = Just "", mR = Left "abc", mE = Red, mP = Point 3 9, mL = [] }
+  mapM_ (\f -> row (f v1) >> row (f v2)) [ml_mix, scm_mix, js_mix, py_mix]
+  row (mapM (\f -> f (-7) 2) [ml_div2, scm_div2, js_div2, py_div2])
+  row (do { g <- ml_swap2 (\x -> pure (x, x + 1), 2); g 5 })
+  row (mapM ml_opt2 [Nothing, Just Nothing, Just (Just 1)])
+  row (mapM ml_unit [Left (), Right Nothing, Right (Just ())])
+  -- their edges
+  row (scm_u64 (maxBound - 2))
+  row (scm_u64 (maxBound - 1))
+  row (c_u64 (maxBound - 1) 0)
+  row (c_u64 (maxBound - 1) 1)
+  row (ml_f32 3)
+  row (ml_f32 2)
+  row (castFloatToWord32 <$> scm_f32 (castWord32ToFloat 0x7fc00001))
+  row (scm_f32 (castWord32ToFloat 0x7fa00000))
+  mapM_ (row . ml_char) ['a', '\x10fffd', '\xd7fe', '\xd7ff', '\xd800']
+  -- settled to the depth of its type: nothing crosses with an error inside it, neither an argument nor a result
+  let inside = [ v1 { mO = Just (error "an option's") }, v1 { mR = Left (error "a result's") }, v1 { mE = error "an enum" }
+               , v1 { mP = (mP v1) { py = error "a field's" } }, v1 { mL = [Just 1, Just (error "an element's")] }, v1 { mR = Right 13 } ]
+  row (mapM (caught . fmap show . ml_mix) inside)
+  row (ml_mix v1 { mL = let l = Just 1 : l in l })
+  -- handles inside a record, an option, a list's tuples and a result: OCaml's chips had, lent back and dropped
+  let chips c = maybe [] pure (one c) ++ map fst (more c) ++ either (const []) pure (end c)
+  mapM_ (\n -> row (do
+    c <- ml_crate n
+    s <- ml_loan (Loan (borrow <$> one c) (borrow . fst <$> more c) (borrow <$> end c))
+    mapM_ drop_chip (chips c)
+    pure (color c, length (one c), map snd (more c), either id (const "") (end c), s))) [1, 0]
+  -- one dropped before it is lent among others: they are lent no longer, and dropped
+  row (do
+    c <- ml_crate 1
+    let l = chips c
+    drop_chip (l !! 2)
+    s <- caught (show <$> ml_loan (Loan Nothing (map borrow l) (Left "")))
+    mapM_ drop_chip (take 2 l ++ drop 3 l)
+    pure s)
+  -- the third label no Text: the chips are none of Haskell's, and freed; as Strings they are had
+  row (length <$> ml_labelled 3)
+  row (do { l <- ml_labelled_str 3; mapM_ (drop_chip . fst) l; pure (map snd l) })
+  -- an exception that waited for the call's return: the same
+  row (do
+    me <- myThreadId
+    r <- try (ml_chips_after (\x -> do { _ <- forkIO (killThread me); yield; yield; pure x }) 2)
+    pure (either (\k -> show (k :: AsyncException)) (show . length) r))
+  row ml_chips_freed
+  -- Haskell's own counters lent inside a list; one of the numbers beside them no int of OCaml's: none is lent after it
+  mapM_ (\big -> row (do
+    rs <- mapM newIORef [1, 2]
+    s <- caught (show <$> ml_counters_sum (zip (map Lend rs) [5, big]))
+    ns <- mapM readIORef rs
+    pure (s, ns))) [6, 2 ^ (62 :: Int)]
+  -- and given: had by the others, lent back, dropped; the third's number too big for them; the last dropped, then lent; one twice
+  mapM_ (row . ml_counters) [2, 3, -2, 0]
+  mapM_ (row . js_counters) [2, 3]
   -- text
   row (scm_upcase (T.pack "λx"))
   row (scm_upcase T.empty)
@@ -433,6 +638,13 @@ rows = do
   row (scm_call_kept 5)
   -- and one nobody can: the call's error
   row (scm_said (\_ -> newEmptyMVar >>= takeMVar) 1)
+  -- Haskell's counters given in a list, and in a record's option and result, to Scheme and Python: had, lent back, dropped; one twice
+  mapM_ (row . scm_counters) [2, 0]
+  mapM_ (row . py_counters) [2, 0]
+  mapM_ (row . scm_safe) [1, 0]
+  mapM_ (row . py_safe) [1, 0]
+  -- what is one object of Haskell's
+  mapM_ (row . ml_tags) [0 .. 5]
   putStrLn "Haskell's own stdout, flushed at the program's end"
 
 -- a thread that waits for the closure Scheme keeps, which nothing of Haskell's holds: hsi's collector learns of it, and so that the
@@ -480,6 +692,10 @@ hs_cycle = exported ((\weak -> do
   (_, _, _, k) <- ml_via ((1, True, 1), ("", fromList []), [1], h)
   writeIORef r k
   k 1) :: Int -> IO Int)
+-- a data type that holds itself, which no interface type is: hs-recursive
+newtype Nest = Nest { inside :: Maybe Nest } deriving Generic
+instance Edge Nest
+hs_nest = exported ((\_ -> pure 0) :: Nest -> IO Int)
 -- a resource of OCaml's declared as Haskell's own
 type instance Obj "box" = IORef Int
 hs_give_box = exported ((\n -> do { Give b <- box_give n; readIORef b }) :: Int -> IO Int)

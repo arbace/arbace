@@ -25,3 +25,15 @@ function js_lent(c) { return hs_plus(c, 5); }
 function js_count() {
   const c = hs_new(30); hs_plus(c, 2); const r = hs_plus(c, 3); drop_counter(c); return r;
 }
+// the types of doc/core/SPEC.md §36.28, each through a function of Haskell's
+function js_mix(v) { const w = hs_mix(v); w.n += 1; return w; }
+function js_div2(a, b) { const [q, r] = hs_divmod(a, b); return [10 * q + r, "j"]; }
+// Haskell's counters had in a list, lent back and dropped
+function js_counters(n) {
+  try {
+    const cs = hs_counters(n).map(p => p[0]);
+    const s = hs_counters_sum(cs);
+    for (const c of cs) drop_counter(c);
+    return { tag: "ok", val: s };
+  } catch (e) { return { tag: "err", val: e.message }; }
+}
