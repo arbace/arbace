@@ -410,10 +410,36 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (return (.statPath s (fdArg a1) p a3 (== (bit-and a4 0x100) 0)))))
       (case [332] ; statx: musl falls back to fstatat
         (return (- eNOSYS)))
-      (case [7] ; poll
-        (return (.poll s a1 a2)))
-      (case [271] ; ppoll
-        (return (.poll s a1 a2)))
+      (case [7] ; poll: the timeout in milliseconds, below 0 none
+        (let [ms (conv int32 a3)
+            ^time/Duration d -1]
+          (when (>= ms 0)
+            (set! d (* (conv time/Duration ms) time/Millisecond)))
+
+          (return (.poll s a1 a2 d))))
+      (case [271] ; ppoll: the timeout a timespec (null: none; not written back, as Linux 7.3's ppoll), the mask a4 for the wait
+        (let [^time/Duration d -1]
+          (when (!= a3 0)
+            (let [sec (conv int64 (.Load64 m a3))
+                nsec (conv int64 (.Load64 m (+ a3 8)))]
+              (when (or (< sec 0) (< nsec 0) (>= nsec 1000000000))
+                (return (- eINVAL)))
+
+              (when (> sec (<< 1 32))
+                (set! sec (<< 1 32)))
+
+              (set! d (+ (* (conv time/Duration sec) time/Second) (conv time/Duration nsec)))))
+
+          (when (!= a4 0)
+            (when (!= a5 8)
+              (return (- eINVAL)))
+
+            (let [(values old sig) (.waitMask s (.Load64 m a4))]
+              (defer (.restoreMask s old))
+              (when sig
+                (return (- eINTR)))))
+
+          (return (.poll s a1 a2 d))))
       (case [270] ; pselect6
         (return (.pselect s a1 a2 a3 a4 a5 a6 false)))
       (case [23] ; select (queue 314: musl x86_64's)
@@ -437,7 +463,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
       (case [14]
         (return (.sigprocmask s (conv int (conv int32 a1)) a2 a3)))
       (case [16] ; ioctl: nothing is a terminal; FIONBIO, FIOCLEX and FIONCLEX as fcntl's (RE6: std's read2 sets its pipes
-        ;; non-blocking so: its reads and writes answer EAGAIN where they would wait, poll answering ready)
+        ;; non-blocking so: its reads and writes answer EAGAIN where they would wait, poll waiting for them: pollReady)
         (let [e (aget (.-fds s) (fdArg a1))]
           (when (and (!= e nil) (.-opath (.-of e))) ; queue 309: O_PATH's
             (return (- eBADF)))
@@ -1174,7 +1200,7 @@ a description whose host I/O may block (mayBlock).
 (go/method readyRead "readyRead readies a read of n bytes from a description whose read may block, before its buffer is looked at, and answers 0
 or the read's -errno. O_NONBLOCK (nonblock): the bytes a pending op holds, else one host read that never waits (tryIO), its bytes
 kept as a done op (pend) for the read to take; -EAGAIN when there are none yet, after the other threads have had their turn (as
-a program's loop of read and poll would give them; crt's poll answers ready). Several threads: the read waits first (startIO,
+a program's loop of read and poll would give them; poll waits: pollReady). Several threads: the read waits first (startIO,
 awaitIO), as Linux's pipe_read waits before it copies, at most readTurn bytes a host read (the re-check of round 3).
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 n]
   (when (or (== n 0) (not (.mayBlock of)))
@@ -1234,15 +1260,27 @@ read (a pipe's in a done op, pend; a file's position given back). A read that ma
         (return (eno (.-err op))))
       (return 0)))
 
-  (let [b (make (slice byte) 1)
-        (values k err) (.read of b)]
-    (when (> k 0)
-      (when (!= (.-f of) nil)
-        (.Seek (.-f of) (conv int64 (- k)) io/SeekCurrent))
+  ;; one byte read and given back (its position moved back) through the host file, a standard stream's too (the review of b0cac56b92,
+  ;; F1: standard input redirected from a file lost it); a stream that cannot move back is not read: EFAULT
+  (let [^io/Seeker sk nil]
+    (when [f (.hostFile of)] (!= f nil)
+      (set! sk f))
+
+    (when (== sk nil)
+      (when [(values x ok) (assert io/Seeker (.-rd of))] ok
+        (set! sk x)))
+
+    (when (== sk nil)
       (return (- eFAULT)))
-    (when (and (!= err nil) (!= err io/EOF))
-      (return (eno err)))
-    0))
+
+    (let [b (make (slice byte) 1)
+          (values k err) (.read of b)]
+      (when (> k 0)
+        (.Seek sk (conv int64 (- k)) io/SeekCurrent)
+        (return (- eFAULT)))
+      (when (and (!= err nil) (!= err io/EOF))
+        (return (eno err)))
+      0)))
 
 (go/method getrusage "getrusage is getrusage(2): who RUSAGE_SELF (0) or RUSAGE_THREAD (1) the host process's usage, as the program is
 the process (a thread's own usage not kept apart), RUSAGE_CHILDREN (-1) the host's children's (the processes execve ran), else
@@ -1283,6 +1321,9 @@ row bounds a read's peak memory by its ru_maxrss.
     (when (and read (.mayBlock of)) ; one read into all the iovecs (readOnce)
       (return (.readOnce s of iov cnt)))
 
+    (when (and (not read) (.mayBlock of)) ; one write of all the iovecs (writeOnce)
+      (return (.writeOnce s of iov cnt)))
+
     (let [^int64 total (zero int64)]
       (for [i (conv uint64 0)] (< i cnt) (inc! i)
         (let [(values base n) (values (.Load64 (.-M s) (+ iov (* 16 i))) (clampCount (.Load64 (.-M s) (+ iov (* 16 i) 8))))
@@ -1307,6 +1348,37 @@ row bounds a read's peak memory by its ru_maxrss.
 
 
       ^{:line 702} total)))
+
+
+(go/method writeOnce "writeOnce is writev of a description whose write may block (a pipe, a terminal, a socket): the iovecs' bytes gathered
+and written by one host write (doWrite), as Linux's pipe_write takes the whole iterator: their sum decides PIPE_BUF's all or nothing
+and an O_NONBLOCK pipe's count (the review of b0cac56b92, F2: a write an iovec answered 2 where Linux answers EAGAIN, and 64096 where
+it answers 65536). The gathering stops at the first iovec not readable (EFAULT when it is the first) and, with O_NONBLOCK, at 1 MiB
+(pipe-max-size's default: no pipe holds more).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 iov ^uint64 cnt]
+  (let [m (.-M s)
+        ^{:tag (slice byte)} buf nil
+        ^uint64 most (<< 1 62)]
+    (when (.nonblock of)
+      (set! most (<< 1 20)))
+
+    (for [i (conv uint64 0)] (and (< i cnt) (< (conv uint64 (len buf)) most)) (inc! i)
+      (let [base (.Load64 m (+ iov (* 16 i)))
+            n (min (clampCount (.Load64 m (+ iov (* 16 i) 8))) (- most (conv uint64 (len buf))))
+            (values b ok) (.outOf s base n)]
+        (when (not ok)
+          (when (== i 0)
+            (return (- eFAULT)))
+          (break))
+
+        (set! buf (append buf (spread b)))
+        (when (< (conv uint64 (len b)) n) ; an iovec that runs into an unmapped page: the bytes before it
+          (break))))
+
+    (when (== (len buf) 0)
+      (return 0))
+
+    (.doWrite s of buf)))
 
 
 (go/method readOnce "readOnce is readv of a description whose read may block (a pipe, a terminal, a socket, a device): one read into all
@@ -1528,31 +1600,124 @@ after the wait with several threads, as readInto), put across them in order (Mem
     (- eINVAL)))
 
 
-^{:go/end 835} (go/method poll ^int64 [^{:tag (* Sys)} s ^uint64 ptr ^uint64 n]
+(go/func ioDone "ioDone is whether op has ended, not waiting.\n" ^bool [^{:tag (* ioOp)} op]
+  (select
+    (case (<! (.-done op))
+      (return true))
+    (default
+      (return false))))
+
+
+(go/method hostFile "hostFile is the description's host file, a standard stream's when it is one; nil for a stream in memory.\n" ^{:tag (* os/File)} [^{:tag (* sysFile)} of]
+  (when (!= (.-f of) nil)
+    (return (.-f of)))
+
+  (when [(values x ok) (assert (* os/File) (.-rd of))] ok
+    (return x))
+
+  (when [(values x ok) (assert (* os/File) (.-wr of))] ok
+    (return x))
+
+  nil)
+
+
+(go/method pollReady "pollReady is fd's events of ev ready now (poll's revents), and whether they may change while poll waits (waitable): POLLNVAL
+for no description (an O_PATH descriptor's too, queue 309); a description whose host I/O may block (mayBlock: a pipe, a terminal, a
+socket) asks its host file (hostPoll), which adds POLLHUP and POLLERR as Linux's do, a read's pending op (pend) owning the host's next
+bytes: when it is done its bytes, kept by a read (readNoRoom, takeRead), or its end of file are readable at once, else not yet; any
+other description (a file, a stream in memory, a host with no answer) has POLLIN and POLLOUT as asked, always ready.
+" [^{:tag (* Sys)} s ^int fd ^uint16 ev] :results [^uint16 rev ^bool waitable]
+  (let [of (.getIO s fd)]
+    (when (== of nil)
+      (return 0x20 false))
+
+    (when (.mayBlock of)
+      (when [f (.hostFile of)] (!= f nil)
+        (when [(values r ok) (hostPoll f (conv int16 ev))] ok
+          (let [rev (conv uint16 r)]
+            (when [op (.-pend of)] (!= op nil)
+              (if (ioDone op)
+                (set! rev (bit-or rev (bit-and ev 1)))
+                (set! rev (bit-and-not rev 0x51)))) ; POLLIN, POLLRDNORM and POLLHUP: the op takes them
+
+            (return rev true)))))
+
+    (return (bit-and ev 5) false)))
+
+
+(go/method pollWait "pollWait is poll's and select's wait, as awaitIO's: ready looked at (its count of descriptors ready, and whether any may
+become ready), then the other runnable threads run (Yield) and a real wait (nap) of ioSlice, doubled up to 5 ms, until a descriptor is
+ready, the timeout d passes (below 0: none) or a signal interrupts it (true: Interrupt's mark, or Wake); a nap ends when a waiting
+thread's deadline comes (untilDue), so that a sleeping thread runs on time and the wait never spins. With nothing that may become
+ready, a timeout's wait is nanosleep's (sleep).
+" [^{:tag (* Sys)} s ^time/Duration d ^{:tag (func [] [int64 bool])} ready] :results [int64 bool]
+  (let [end (.Add (time/Now) d)
+      slice ioSlice]
+    (while true
+      (let [(values cnt waitable) (ready)]
+        (when (or (!= cnt 0) (== d 0))
+          (return cnt false))
+
+        (when (and (not waitable) (> d 0))
+          (let [(values _ intr) (.sleep s (time/Until end))]
+            (return 0 intr))))
+
+      (when (and (> d 0) (<= (time/Until end) 0))
+        (return 0 false))
+
+      (when (or (.interrupted s) (.woke s))
+        (return 0 true))
+
+      (.Yield s)
+      (let [w slice]
+        (when (> d 0)
+          (set! w (min w (time/Until end))))
+
+        (when [(values u ok) (.untilDue s)] (and ok (< u w)) ; a thread's sleep ends first: it runs then (Yield's due)
+          (set! w (max u 0)))
+
+        (when (.nap s w)
+          (return 0 true)))
+
+      (when (< slice (* 5 time/Millisecond))
+        (set! slice (* slice 2))))
+
+    (return 0 false)))
+
+
+(go/method poll "poll is poll(2) and ppoll(2) of n struct pollfd at ptr: each descriptor's events ready (pollReady), waited for up to d
+(pollWait; below 0: no timeout); -EINTR when a signal interrupts the wait (Linux never restarts poll after a handler, SA_RESTART or
+not). n past RLIMIT_NOFILE's 65536 is EINVAL.
+" ^int64 [^{:tag (* Sys)} s ^uint64 ptr ^uint64 n ^time/Duration d]
   (when (> n (<< 1 16))
     (return (- eINVAL)))
 
-  (let [^int64 cnt (zero int64)]
-    (for [i (conv uint64 0)] (< i n) (inc! i)
-      (let [p (+ ptr (* 8 i))
-          (values fd ev) (values (conv int32 (.Load32 (.-M s) p)) (.Load16 (.-M s) (+ p 4)))
-          ^{:line 821 :tag uint16} rev (zero uint16)]
-        (when (>= fd 0)
-          (if (== (.getIO s (conv int fd)) nil)
-            (set! rev 0x20) ; POLLNVAL (queue 309: an O_PATH descriptor's too)
+  (let [m (.-M s)
+      (values cnt intr) (.pollWait s d (fn [] :results [int64 bool]
+                                          (let [^int64 cnt 0
+                                              ^bool waitable false]
+                                            (for [i (conv uint64 0)] (< i n) (inc! i)
+                                              (let [p (+ ptr (* 8 i))
+                                                  (values fd ev) (values (conv int32 (.Load32 m p)) (.Load16 m (+ p 4)))
+                                                  ^uint16 rev 0]
+                                                (when (>= fd 0)
+                                                  (let [(values r w) (.pollReady s (conv int fd) ev)]
+                                                    (set! rev r)
+                                                    (when w
+                                                      (set! waitable true))))
 
-            (set! rev (bit-and ev 5)))) ; POLLIN|POLLOUT: always ready
+                                                (.Store16 m (+ p 6) rev)
+                                                (when (!= rev 0)
+                                                  (inc! cnt))))
+
+                                            (return cnt waitable))))]
+    (when intr
+      (return (- eINTR)))
+
+    cnt))
 
 
-        (.Store16 (.-M s) (+ p 6) rev)
-        (when (!= rev 0)
-          (inc! cnt))))
-
-
-    ^{:line 834} cnt))
-
-
-(go/method pselect "pselect is pselect6, or x86-64's select with tv (queue 314), as Linux 7.3: nfds below 0 EINVAL; the timeout read first (a\nnegative one or a tv_nsec past 999999999 EINVAL; select's tv_usec carried into seconds), then pselect6's signal mask argument (a set\nwhose size is not 8 EINVAL); nfds cut at the descriptor table's size (fdsMax); a bit set below it of no open descriptor EBADF; every\nopen descriptor ready to read and to write (crt's poll's model: a file always is, an O_PATH descriptor too: Linux's empty_fops'\nDEFAULT_POLLMASK, queue 309), none exceptional; the sets given written back (nfds' longs), the result the bits set; nothing ready,\nthe timeout slept; a timeout not zero written back as what remains of it.\n" ^int64 [^{:tag (* Sys)} s ^uint64 nfds ^uint64 rd ^uint64 wr ^uint64 ex ^uint64 tp ^uint64 smask ^bool tv]
+(go/method pselect "pselect is pselect6, or x86-64's select with tv (queue 314), as Linux 7.3: nfds below 0 EINVAL; the timeout read first (a\nnegative one or a tv_nsec past 999999999 EINVAL; select's tv_usec carried into seconds), then pselect6's signal mask argument (a set\nwhose size is not 8 EINVAL); nfds cut at the descriptor table's size (fdsMax); a bit set below it of no open descriptor EBADF; each\ndescriptor ready to read and to write as poll's (pollReady: a pipe's, a terminal's, a socket's by its host file; a file always is, an\nO_PATH descriptor too: Linux's empty_fops' DEFAULT_POLLMASK, queue 309), none exceptional, waited for as poll's (pollWait), pselect6's\nmask installed for the wait (waitMask); the sets written back (nfds' longs), the result the bits set; a timeout not zero written\nback as what remains of it.\n" ^int64 [^{:tag (* Sys)} s ^uint64 nfds ^uint64 rd ^uint64 wr ^uint64 ex ^uint64 tp ^uint64 smask ^bool tv]
   (when (< (conv int32 nfds) 0)
     (return (- eINVAL)))
 
@@ -1595,35 +1760,69 @@ after the wait with several threads, as readInto), put across them in order (Mem
       (for [i 0] (< i n) (inc! i)
         (let [bit (<< (conv uint64 1) (% i 64))]
           (when (and (!= (bit-and (bit-or (aget (aget in 0) (/ i 64)) (aget (aget in 1) (/ i 64)) (aget (aget in 2) (/ i 64))) bit) 0) (== (.get s i) nil))
-            (return (- eBADF)))
+            (return (- eBADF)))))
 
-          (range [k _ sets]
-            (when (and (< k 2) (!= (bit-and (aget (aget in k) (/ i 64)) bit) 0))
-              (inc! cnt)))))
+      ;; pselect6's mask for the wait (ppoll's way: waitMask)
+      (when (and (!= smask 0) (!= (.Load64 m smask) 0))
+        (let [(values old sig) (.waitMask s (.Load64 m (.Load64 m smask)))]
+          (defer (.restoreMask s old))
+          (when sig
+            (return (- eINTR)))))
 
-      (range [k p sets]
-        (when (!= p 0)
-          (for [w 0] (< w words) (inc! w)
-            (let [^uint64 v 0]
-              (when (< k 2)
-                (set! v (aget (aget in k) w)))
+      ;; each descriptor of the read and write sets as poll sees it (pollReady): Linux's POLLIN_SET (POLLIN, POLLRDNORM, POLLRDBAND,
+      ;; POLLHUP, POLLERR) readable, POLLOUT_SET (POLLOUT, POLLWRNORM, POLLWRBAND, POLLERR) writable; none exceptional
+      (let [^{:tag (array 2 (slice uint64))} out (zero (array 2 (slice uint64)))
+          (values c intr) (.pollWait s d (fn [] :results [int64 bool]
+                                            (let [^int64 c 0
+                                                ^bool waitable false]
+                                              (for [k 0] (< k 2) (inc! k)
+                                                (aset out k (make (slice uint64) words)))
 
-              (.Store64 m (+ p (conv uint64 (* 8 w))) v)))))
+                                              (for [i 0] (< i n) (inc! i)
+                                                (let [w (/ i 64)
+                                                    bit (<< (conv uint64 1) (% i 64))
+                                                    r (!= (bit-and (aget (aget in 0) w) bit) 0)
+                                                    wr (!= (bit-and (aget (aget in 1) w) bit) 0)]
+                                                  (when (or r wr)
+                                                    (let [^uint16 ev 0]
+                                                      (when r
+                                                        (set! ev 1))
 
-      (let [intr false]
-        (when (and (== cnt 0) (> d 0))
-          (let [(values _ i) (.sleep s d)]
-            (set! intr i)))
+                                                      (when wr
+                                                        (set! ev (bit-or ev 4)))
 
-      (when (> d 0)
-        (let [left (- d (time/Since start))]
-          (when (< left 0)
-            (set! left 0))
+                                                      (let [(values rev may) (.pollReady s i ev)]
+                                                        (when may
+                                                          (set! waitable true))
 
-          (.Store64 m tp (conv uint64 (/ left time/Second)))
-          (if tv
-            (.Store64 m (+ tp 8) (conv uint64 (/ (% left time/Second) time/Microsecond)))
-            (.Store64 m (+ tp 8) (conv uint64 (% left time/Second))))))
+                                                        (when (and r (!= (bit-and rev 0xd9) 0))
+                                                          (aset (aget out 0) w (bit-or (aget (aget out 0) w) bit))
+                                                          (inc! c))
+
+                                                        (when (and wr (!= (bit-and rev 0x30c) 0))
+                                                          (aset (aget out 1) w (bit-or (aget (aget out 1) w) bit))
+                                                          (inc! c)))))))
+
+                                              (return c waitable))))]
+        (set! cnt c)
+        (range [k p sets]
+          (when (!= p 0)
+            (for [w 0] (< w words) (inc! w)
+              (let [^uint64 v 0]
+                (when (< k 2)
+                  (set! v (aget (aget out k) w)))
+
+                (.Store64 m (+ p (conv uint64 (* 8 w))) v)))))
+
+        (when (> d 0)
+          (let [left (- d (time/Since start))]
+            (when (< left 0)
+              (set! left 0))
+
+            (.Store64 m tp (conv uint64 (/ left time/Second)))
+            (if tv
+              (.Store64 m (+ tp 8) (conv uint64 (/ (% left time/Second) time/Microsecond)))
+              (.Store64 m (+ tp 8) (conv uint64 (% left time/Second))))))
 
         ;; RV7 (review 612 F2): a signal that interrupted the wait: EINTR (ERESTARTNOHAND: no restart after a handler)
         (when intr
@@ -1978,6 +2177,24 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
 
 
   0)
+
+
+(go/method waitMask "waitMask installs v as the signal mask for a wait (ppoll's and pselect6's sigmask, as sigprocmask's SIG_SETMASK, a pending
+signal it unblocks delivered): the mask it replaced, and whether a signal was delivered (the wait then -EINTR at once).
+" [^{:tag (* Sys)} s ^uint64 v] :results [uint64 bool]
+  (let [old (.-mask s)
+      pend (.-pending s)]
+    (.restoreMask s v)
+    (return old (!= (.-pending s) pend))))
+
+
+(go/method restoreMask "restoreMask makes v the signal mask (SIGKILL and SIGSTOP never blocked), the pending signals it unblocks delivered.\n" [^{:tag (* Sys)} s ^uint64 v]
+  (set! (.-mask s) (bit-and-not v (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))
+  (for [sig 1] (<= sig 64) (inc! sig)
+    (let [bit (<< (conv uint64 1) (- sig 1))]
+      (when (and (!= (bit-and (.-pending s) bit) 0) (== (bit-and (.-mask s) bit) 0))
+        (set! (.-pending s) bit-and-not bit)
+        (.deliver s sig)))))
 
 
 ^{:go/end 993} (go/method sigprocmask ^int64 [^{:tag (* Sys)} s ^int how ^uint64 set ^uint64 old]

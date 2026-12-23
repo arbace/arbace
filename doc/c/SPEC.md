@@ -2462,13 +2462,27 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 - **A read at end of file and O_NONBLOCK**: a read at end of file answers 0 before it looks at its buffer, one with no writable
   byte too (a pipe with no writer, `/dev/null`; read-eof-no-room-run); with no writable byte and bytes to give, a pipe's read
   answers `EFAULT` and leaves them to the description's next read, a `dup`'s too (`poll` readable), as Linux's pipe_read leaves
-  a chunk it cannot copy; a regular file's position is given back. `O_NONBLOCK` (by `open`, `pipe2`, `fcntl`'s `F_SETFL`,
-  `ioctl`'s `FIONBIO`) is kept by `read`, `readv` and `write` of a description whose host I/O may block (a pipe, a terminal, a
-  socket): `-1` `EAGAIN` where they would wait, a full pipe's write after the bytes that fit (nonblock-pipe-run), through one
-  host call that never waits on the host file's own descriptor. The limits: `poll` and `select` answer every descriptor ready,
-  so a program's loop of `poll` and `read` turns until its bytes come, the other threads running at each `EAGAIN`; bytes left by
-  an `EFAULT` are crt's own, which a child process sharing the pipe does not see; a standard stream crt holds as a reader or a
-  writer (not a host file) still waits; and where TamaGo has no raw descriptor the flag is not kept.
+  a chunk it cannot copy; a file's position is given back, a standard input redirected from a file's too (stdin-no-room-run, its
+  input `stdin-no-room.stdin`: bin/ci check runs a ci-run row with `test/c/run/NAME.stdin` when there, else an empty file).
+  `O_NONBLOCK` (by `open`, `pipe2`, `fcntl`'s `F_SETFL`, `ioctl`'s `FIONBIO`) is kept by `read`, `readv`, `write` and `writev`
+  of a description whose host I/O may block (a pipe, a terminal, a socket): `-1` `EAGAIN` where they would wait, a full pipe's
+  write after the bytes that fit (nonblock-pipe-run), through one host call that never waits on the host file's own descriptor;
+  `writev` of such a description is one write of its iovecs gathered, so that their sum decides `PIPE_BUF`'s all or nothing and
+  the count (writev-nonblock-run). The limits: bytes left by an `EFAULT` are crt's own, which a child process sharing the pipe
+  does not see; a standard stream crt holds as a reader or a writer (not a host file) still waits; and where TamaGo has no raw
+  descriptor the flag is not kept.
+- **poll, ppoll, select and pselect** (poll-pipe-run) ask the host of each descriptor whose host I/O may block (its host file's
+  own descriptor, a poll that does not wait): `POLLIN`, `POLLOUT`, `POLLHUP` when the writer is gone, `POLLERR` on a write end
+  with no reader; a read's pending bytes (kept by an `EFAULT`, or a thread's read that has ended) are readable at once, a read
+  still under way owns the host's next bytes; any other descriptor (a file, `/dev/null`, a standard stream crt holds, where
+  TamaGo has no raw descriptor) is ready to read and to write, and an unknown one `POLLNVAL`. Nothing ready, they wait up to the
+  timeout (`poll`'s milliseconds, below 0 none; `ppoll`'s timespec, NULL none, a `tv_nsec` past 999999999 `EINVAL`; select's
+  timeval written back as what remains of it), looking again between the other threads' turns and real waits of 0.2 to 5 ms;
+  with nothing that may become ready the wait is `nanosleep`'s (`poll(NULL, 0, ms)` sleeps). `ppoll`'s and `pselect6`'s mask is
+  the thread's for the wait, a pending signal it unblocks delivered (its handler run, `-1` `EINTR`), the mask given back after.
+  A signal during the wait answers `EINTR`, never restarted. The limits: a ci program's signal sent to another thread runs its
+  handler on the sender's (crt's `tkill`), so no ci row interrupts a wait from another thread (rv64i's and a64i's `Interrupt`
+  does); `ppoll`'s timespec is not written back, as musl's and glibc's copy it.
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.

@@ -190,6 +190,26 @@ f_ffree, f_fsid (two ints), f_namelen, f_frsize, f_flags, f_spare[4]. f's descri
         (return 0 e))
       (return n nil))))
 
+(go/func hostPoll "hostPoll is the host's poll of f's own descriptor (RawConn) for the events ev, not waiting (Sys.pollReady): the events ready
+and true; false where the host gives no answer. A poll the host interrupted (EINTR) found nothing ready.
+" [^{:tag (* os/File)} f ^int16 ev] :results [int16 bool]
+  (let [(values rc err) (.SyscallConn f)]
+    (when (!= err nil)
+      (return 0 false))
+
+    (let [^{:tag (array 2 int32)} pfd (zero (array 2 int32)) ; struct pollfd: fd, then events and revents (little-endian)
+          ts (lit syscall/Timespec)
+          ^bool ok false
+          cerr (.Control rc (fn [^uintptr fd]
+                  (aset pfd 0 (conv int32 fd))
+                  (aset pfd 1 (conv int32 (conv uint16 ev)))
+                  (let [(values r _ e) (syscall/Syscall6 syscall/SYS_PPOLL (conv uintptr (conv unsafe/Pointer (addr (aget pfd 0)))) 1 (conv uintptr (conv unsafe/Pointer (addr ts))) 0 0 0)]
+                    (set! ok (or (== e syscall/EINTR) (and (== e 0) (<= r 1)))))))]
+      (when (or (!= cerr nil) (not ok))
+        (return 0 false))
+
+      (return (conv int16 (>> (conv uint32 (aget pfd 1)) 16)) true))))
+
 (go/func hostRusage "hostRusage is the host's getrusage(2) of who as struct rusage's 18 words (Sys.getrusage): the two times' seconds and\nmicroseconds, then ru_maxrss to ru_nivcsw.\n" [^int who] :results [(slice int64) error]
   (let [ru (addr (lit syscall/Rusage))]
     (when [err (syscall/Getrusage who ru)] (!= err nil)
