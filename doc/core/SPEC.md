@@ -16344,15 +16344,35 @@ holds for this index table too.
   with its message's row beside it.
 - **What the flat program keeps.** The rows of the script's flat modules stay the flat program's. A flat module that a managed
   one never links with has its rows judged where it runs.
-- **A gc module that imports from a module the flat program instantiated.** It would hold that module's state twice, once in
-  each program, so it is refused by name, `gc-link` (CR11-W50). Its rows stay refused, until §20's boundary is built between
-  the two.
+- **A managed unit that imports from a module the flat program instantiated** (a gc module, or one that imports from one).
+  The managed side runs the whole script, the provider included, so the managed unit's rows are right there, and they are
+  taken from it. What goes wrong is the flat program's copy of the provider: the managed unit's writes to its memory, tables or
+  globals are not in it. So from that point on, the provider's rows are refused by name, `gc-link`, and so are the rows of any
+  module that links with the provider afterwards (CR11-W50). Its earlier rows stay the flat program's, and so do the rows of
+  every module a managed unit never links with. This holds until §20's boundary is built between the two.
+  - *Refused, rather than taken from the managed side:* a provider's later rows taken from the managed side would make one
+    instance judged half by each program. The refusal names the managed unit and the import, so the count of rows the boundary
+    would bring is in the census.
+  - *Step 1 had it otherwise* (the reader's M1 and M2, wasm-gc's review): step 1 refused the gc module's own rows, which were
+    right, and kept its provider's, which were wrong. It also missed a module importing from a gc module and from a flat one.
+    Two probes are now fixtures, each failing first at 49a868b5a3:
+    - wasm-flat-gc.wast's #9: `got 0000000000000000, not i32:0000002a`;
+    - wasm-flat-gc-link.wast's #5: the same failure.
+    
+    `bin/core-kernel wasm-flat --gc` (in `--controls` too) holds every row of both to test/core/kernel/wasm-flat-gc.rows. Its
+    controls are the harness's mutants:
+    - `no-gc-link` (the provider's rows kept) fails both rows;
+    - `gc-link-gc-only` (only a gc module's links count) fails #9 alone.
 
 **The evaluator's own steps for gc** (CR11-W49).
 - **Before, leaves.** Until now these instructions were the evaluator's leaves: one-instruction codes run by wai's
   interpreter.
 - **Now, own steps calling one body.** Each is now the evaluator's own step (go/arbace/corewasm/gc.ae), and the step calls
-  one body per instruction in wai's twin surface (go/arbace/wai/twin.ae). The compiled side calls the same bodies.
+  one body per instruction in wai's twin surface (go/arbace/wai/twin.ae). The compiled side calls the same bodies, so the core
+  has one text of each. wai has two more of its own, written separately: its interpreter's cases (go/arbace/wai/exec.ae, from
+  `struct.new` on) and w2g's cases generated from them (go/arbace/wai/w2gcases.ae). Nothing yet makes them call the twin's.
+  One text in wai too is a later step: exec calling twin.ae's bodies moves wai's interpreter, and with it its key and its
+  records (the reader's L2).
   - `StructNew`, `StructNewDefault`, `StructGet` (`_s`'s sign extension), `StructSet`;
   - `ArrayNew`, `ArrayNewDefault`, `ArrayNewFixed`, `ArrayGet`, `ArraySet`, `ArrayLen`;
   - `RefI31`, `I31Get`, `RefTest`, `RefCast`.
@@ -16360,6 +16380,18 @@ holds for this index table too.
 - **What stays a leaf.** A descriptor's operations (custom descriptors), `array.copy`, `fill` and `init`, `array.new_data` and
   `_elem`, `ref.eq`, `ref.is_null`, `ref.as_non_null`, and the conversions between any and extern.
 - **The check.** wasm-run-sample's own-steps check now fails when one of gc's own instructions runs as a leaf.
+- **The keys** (the reader's L3). twin.ae is under `go/arbace/wai/`, which the groups `:wai`, `:wai-go`, `:wasm`,
+  `:wasm-web`, `:jsi-shim` and `:jsi-bun` hold. So every step that declares one of those groups runs again:
+  - wasm's crop fragment (test/gate/crops/wasm.edn): wai-check, wai-go, wai-go-aot, wai-aot, wasm-essential, wasm-wast,
+    wasm-roundtrip and wasm-rt-judges;
+  - the core's: core-wasm, core-wasm-sample, core-wasm-run-sample, core-wasm-flat, core-attach, core-inventory,
+    core-js-run-shim and core-js-run-hosts;
+  - jsi's: jsi-shim, jsi-page, jsi-page-essential, jsi-programs, jsi-fma-check and the jsi-bun steps.
+
+  It is outside `gate_key` and the runtime's key. No record of wai's has to be made again: exec is unchanged, and the twin's
+  bodies run only in corewasm.
+- **A managed side that does not build or run** fails by name (`FAIL managed: ...` and `core.wasm flat managed: FAILED`). Its
+  rows would otherwise stand as refused (gc), which the judge counts as no difference (the reader's L1).
 
 **Judged** (this host, arm64, stage 0; `bin/core-kernel wasm-flat --only` the 15 core gc scripts that need no import:
 array, array_copy, array_fill, array_init_data, array_init_elem, array_new_data, array_new_elem, br_on_cast, br_on_cast_fail,
@@ -16368,6 +16400,9 @@ extern, ref_cast, ref_eq, ref_null, ref_test, struct):
   functions) are refused.
 - **After, on the evaluator:** 700 equal, 0 different, 0 refused. 698 of them are the managed side's; 0 modules were refused by
   its loader.
+- **The four core gc scripts with imports, after the cure of CR11-W50** (`--only` i31, table_init, table_init64, type-rec):
+  2854 equal, 0 different, 0 refused, 78 of them the managed side's. i31.wast's gc module imports a global of a flat module
+  that has no rows after it, so nothing is refused gc-link there.
 - **`bin/core-kernel wasm --run` on the same scripts:** 700 equal to wai's record and to wai's run here. The leaves left are
   the ones named above.
 - **wasm-run-sample.wast:** its ninth module (command 274: a subtype's struct cast to its supertype, a test of the subtype,
@@ -16397,13 +16432,17 @@ extern, ref_cast, ref_eq, ref_null, ref_test, struct):
 
 **CR11-W49: gc's instructions on the managed side.**
 - (a) **The evaluator's own steps, one body each in wai's twin surface, built.** The compiled side calls the same bodies, so
-  an instruction has one text.
+  the core has one text of each instruction. wai's interpreter and w2g keep their own until exec calls the twin's, a later
+  step.
 - (b) Leaves, as before: wai's interpreter runs each as a code of one instruction. A compiled program would still call the
   interpreter.
 - *Recommended: (a).*
 
-**CR11-W50: a gc module that imports from a flat module.**
-- (a) **Refused by name, `gc-link`, built.** Its provider's state would otherwise exist twice.
+**CR11-W50: a managed unit that imports from a flat module.**
+- (a) **The provider's later rows refused by name, `gc-link`, built** (and the rows of what links with it after). Its state
+  would otherwise exist twice, and the flat program's copy would miss the managed unit's writes. The managed unit's own rows
+  are the managed side's, which runs the whole script. (Step 1 refused the managed unit itself, and only a gc module: the
+  reader's M1 and M2.)
 - (b) §20's boundary between the flat program and the managed side: the import reached through an adapter, a reference by
   the handle table. The table is a root, and a cycle through it is never collected (§36.4).
 - *Recommended: (a) until (b) is built.*

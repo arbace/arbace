@@ -95,16 +95,23 @@
                             (if refused {:refused refused} (get exports n))))
         needs (fn [row & ks] (if (= wf/*mutant* :run-failed) row (assoc row :needs (vec (sort (remove nil? ks))))))
         ;; :row, the instantiation's own; :from, those it imports from
-        ;; a module refused for gc is a managed unit (CR11-W48), its rows the managed side's; one that imports from a module the flat
-        ;; program instantiated would hold that module's state twice: refused by name, §20's boundary not built (CR11-W50)
-        flat-from (fn [f] (first (for [it (items-of (str mods "/" f)) :when (and (seq? it) (= (quote wasm/import) (first it)))
-                                       :let [{:keys [row refused]} (get (:reg @st) (nth it 1))] :when (and row (not refused))]
-                                   (str (pr-str (nth it 1)) " " (pr-str (nth it 2))))))
+        ;; a managed unit (CR11-W48): a module refused for gc, or one that imports from such a module; its rows the managed side's,
+        ;; which runs the whole script. One that imports from a module the flat program instantiated shares that module's state,
+        ;; which the flat program's copy no longer holds: from then on that module's rows, and those of a module linking with it
+        ;; after, are refused by name, gc-link (§20's boundary not built, CR11-W50)
+        flat-from (fn [f] (vec (for [it (items-of (str mods "/" f)) :when (and (seq? it) (= (quote wasm/import) (first it)))
+                                     :let [{:keys [row refused]} (get (:reg @st) (nth it 1))] :when (and row (not refused))]
+                                 [row (str (pr-str (nth it 1)) " " (pr-str (nth it 2)))])))
+        managed? (fn [r] (or (= :gc (:refused r))
+                             (and (not= wf/*mutant* :gc-link-gc-only) (= :import (:refused r)) (str/includes? (str (:why r)) "whose module is refused (gc)"))))
         lower! (fn [k f] (let [_ (swap! st assoc :from #{})
                                r (lower (str mods "/" f) (str nm "#" k) (str "w" k "$") imports called opts)
+                               links (when (and (managed? r) (not= wf/*mutant* :no-gc-link)) (flat-from f))
                                r (cond-> (assoc r :row (str short "#" k) :from (:from @st))
-                                   (and (= :gc (:refused r)) (flat-from f))
-                                   (assoc :refused :gc-link :why (str "a gc module that imports " (flat-from f) " from a flat one: §20's boundary not built (CR11-W50)")))]
+                                   (and (not (:refused r)) (some #(get (:shared @st) %) (:from @st)))
+                                   (assoc :refused :gc-link :why "it links with a module whose state a managed unit shares (CR11-W50)"))]
+                           (doseq [[row what] links]
+                             (swap! st update :shared (fnil assoc {}) row (str "its state is shared with " (str short "#" k) ", a managed unit that imports " what " (CR11-W50)")))
                            (swap! st update :mods conj [(str short "#" k) r])
                            (when (:fragment r) (swap! st update :frags conj (:fragment r)))
                            r))
@@ -117,6 +124,8 @@
         action (fn [[kind i nh args expect]]
                  (let [m (inst i) n (unhex nh) as (vec (mapcat arg (remove str/blank? (str/split args #" "))))]
                    (or (no-mod m)
+                       (when-let [why (get (:shared @st) (:row m))]
+                         {:refused :gc-link :why why})
                        (if-let [[s [ps rs]] (get (:thunks m) n)]
                          (if (some nil? as) {:refused :argument :why args} (cond-> (needs {:thunk s :args as :types rs} (:row m))
                                                                                           (and expect (re-find #"canonical|arithmetic" expect) (contains? @(:signs m) n)) (assoc :sign true)))
