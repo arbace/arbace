@@ -1087,10 +1087,20 @@
                        (ret [:Texp_override (:path sv) modifs] (:type sp)))
       :Pexp_poly (do (when-let [sty (d 2)]
                        (unify! (env/simple-poly-type env sty) expected "method"))
-                     ;; a polymorphic method's body typed against an instance of its polytype
-                     (let [e (ty/expand-head expected)
-                           t (if (= :Tpoly ((ty/desc e) 0)) (ty/instance-poly e) expected)]
-                       (assoc (type-expect env (d 1) t) :poly true)))
+                     ;; a polymorphic method's body typed against an instance of its polytype, one level deeper; then its variables are
+                     ;; variables still, of that level, each its own (Typecore.check_univars)
+                     (let [p (ty/expand-head expected) pd (ty/desc p)]
+                       (if (= :Tpoly (pd 0))
+                         (let [lv @ty/current-level
+                               [e vs] (ty/with-local-level
+                                        (let [vs (vec (repeatedly (count (pd 2)) #(ty/newvar)))]
+                                          [(type-expect env (d 1) (ty/instance-univars (pd 2) vs (pd 1))) vs]))
+                               vs (map #(ty/repr (ty/expand-head %)) vs)]
+                           (when-not (and (every? #(and (ty/tvar? %) (< lv (ty/level %))) vs) (= (count vs) (count (distinct vs))))
+                             (type-error (str "This method has type " (ty/type-scheme-text (:type e)) " which is less general than "
+                                              (ty/type-scheme-text p))))
+                           (assoc e :poly true))
+                         (assoc (type-expect env (d 1) expected) :poly true))))
       :Pexp_constant (if (and (= :Pconst_string ((:pconst_desc (d 1)) 0)) (format-type? expected))
                        ;; Typecore's "terrible hack for format strings": the literal typed as its format's constructors
                        (type-expect env (assoc (fmt/type-format ((:pconst_desc (d 1)) 1)) :pexp_loc loc) expected)

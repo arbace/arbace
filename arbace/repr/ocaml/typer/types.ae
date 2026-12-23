@@ -81,7 +81,15 @@
 (defn newvar ([] (newty [:Tvar nil])) ([name] (newty [:Tvar name])))
 (defn newgenvar [] (newgenty [:Tvar nil]))
 
-(defn repr [t] (let [d (:desc @t)] (if (= :Tlink (d 0)) (recur (d 1)) t)))
+(defn- absent-kind? [k] (let [v @k] (cond (= :absent v) true (or (nil? v) (keyword? v)) false :else (recur v))))
+(defn repr
+  "Types.repr: the links followed, and an absent field (a hidden private method, an inherited class's dummy method) passed over"
+  [t]
+  (let [d (:desc @t)]
+    (case (d 0)
+      :Tlink (recur (d 1))
+      :Tfield (if (absent-kind? (d 2)) (recur (d 4)) t)
+      t)))
 (defn desc [t] (:desc @(repr t)))
 (defn level [t] (:level @(repr t)))
 (def ^:dynamic *trail* "Btype's snapshots: an atom of [cell old-value] while a unification may be backtracked" nil)
@@ -443,11 +451,37 @@
 
 (defn instance [t] (copy-with t (atom {})))
 (declare subst)
+(defn instance-univars
+  "Ctype.copy_sep: the body t of a polytype with its universal variables univs replaced by ts; only the nodes that have one of them
+  below them, not bound by a polytype on the way, are copied and the others shared, so that the type of an object with a polymorphic
+  method that names the object's own type (`method m : 'a. 'a -> 's -> 'a`) is not copied without end"
+  [univs ts t]
+  (let [m (atom (zipmap (map repr univs) ts)) parents (java.util.IdentityHashMap.) need (java.util.IdentityHashMap.)
+        binds? (fn [d] (and (= :Tpoly (d 0)) (some #(contains? @m (repr %)) (d 2))))]
+    (letfn [(visit [p t] (let [t (repr t)]
+                           (if-let [ps (.get parents t)]
+                             (when p (swap! ps conj p))
+                             (let [d (desc t)]
+                               (.put parents t (atom (if p [p] [])))
+                               (when-not (binds? d) (run! #(visit t %) (children d)))))))
+            (mark [t] (when-not (.containsKey need t) (.put need t true) (run! mark @(.get parents t))))
+            (go [t] (let [t (repr t)]
+                      (or (get @m t)
+                          (if-not (.containsKey need t)
+                            t
+                            (let [n (newty [:Tvar nil])]
+                              (swap! m assoc t n)
+                              (swap! n assoc :desc (map-desc go (desc t)))
+                              n)))))]
+      (visit nil t)
+      (doseq [u (vec (keys @m)) :when (.containsKey parents u)] (mark u))
+      (go t))))
+
 (defn instance-poly
   "Ctype.instance_poly: a polytype's body with its universal variables fresh variables"
   [t]
   (let [t (repr t) d (desc t)]
-    (if (= :Tpoly (d 0)) (subst (d 2) (vec (repeatedly (count (d 2)) #(newvar))) (d 1)) t)))
+    (if (= :Tpoly (d 0)) (instance-univars (d 2) (vec (repeatedly (count (d 2)) #(newvar))) (d 1)) t)))
 (defn instance-list [ts] (let [m (atom {})] (mapv #(copy-with % m) ts)))
 
 (defn subst
@@ -724,8 +758,9 @@
             e (when (and sc (< lv sc)) (expansion))]
         (cond
           e (do (link! t e) (update-level lv e))
-          (and (= :Tfield (d 0)) (= "*dummy method*" (d 1)) (not= :absent (field-kind-repr (d 2))) (< lv (:scope @(repr (d 3)) lv)))
+          (and (= :Tfield (d 0)) (= "*dummy method*" (d 1)) (< lv (:scope @(repr (d 3)) lv)))
           (throw (ex-info "Unify" {:unify :escape-self}))
+          (and (= :Tunivar (d 0)) (< lv (:scope @t lv))) (throw (ex-info "Unify" {:unify :escape-univar}))
           (and (:scope id) (< lv sc)) (escape-error (d 1))
           (and con? (seq (d 2)))
           ;; its level first, as set_level (): `'a it as 'a` is among its own arguments
@@ -910,10 +945,11 @@
                                           (when-not (try-unify (go)) (unify-error t1 t2))
                                           (go)))
           (= :Tfield (d1 0) (d2 0)) (unify-fields t1 t2)
-          ;; Ctype.unify's polytypes: their universal variables paired (as fresh variables shared by both bodies)
+          ;; Ctype.unify's polytypes (enter_poly): their universal variables paired, as fresh ones shared by both bodies that no
+          ;; variable of the two types may be bound to (occur_univar)
           (and (= :Tpoly (d1 0) (d2 0)) (= (count (d1 2)) (count (d2 2))))
-          (let [vs (vec (repeatedly (count (d1 2)) newvar))]
-            (unify (subst (d1 2) vs (d1 1)) (subst (d2 2) vs (d2 1))))
+          (let [vs (mapv (fn [_] (let [u (newty2 generic-level [:Tunivar nil])] (swap! u assoc :scope generic-level) u)) (d1 2))]
+            (unify (instance-univars (d1 2) vs (d1 1)) (instance-univars (d2 2) vs (d2 1))))
           (= :Tobject (d1 0) (d2 0)) (let [saved @t1]
                                        (link! t1 t2)
                                        (try (unify-fields (d1 1) (d2 1))
@@ -929,8 +965,7 @@
               (and (= :private (field-kind-repr k)) (not= f "*dummy method*"))
               (do (link-kind! k (atom :absent))
                   (if (= :Tnil (d2 0)) (unify rem t2) (unify (newgenty [:Tnil]) rem)))
-              ;; an absent field (a hidden dummy method) is no field
-              (= :absent (field-kind-repr k)) (if (= :Tnil (d2 0)) (unify rem t2) (unify (newgenty [:Tnil]) rem))
+              (= f "*dummy method*") (throw (ex-info "Unify" {:unify :closed-self}))
               :else (unify-error t1 t2)))
           (= :Tnil (d1 0) (d2 0)) nil
           :else (unify-error t1 t2))))))
@@ -1785,7 +1820,7 @@
                   (= :Tpoly k1 k2)
                   (if (= (count (d1 2)) (count (d2 2)))
                     (let [vs (vec (repeatedly (count (d1 2)) newvar))]
-                      (mcomp* pairs (subst (d1 2) vs (d1 1)) (subst (d2 2) vs (d2 1))))
+                      (mcomp* pairs (instance-univars (d1 2) vs (d1 1)) (instance-univars (d2 2) vs (d2 1))))
                     (mcomp-incompatible))
                   (= :Tunivar k1 k2) nil
                   :else (mcomp-incompatible))))))))))
