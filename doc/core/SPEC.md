@@ -80,6 +80,22 @@ escape `\uD800`, upper-case, as JavaScript's printer writes it, the string's own
 file carries it and every reader (the Clojure reader, coreread, `.aeb`'s WTF-8) gives the same code units back. The text ends
 with a newline.
 
+A name has one spelling or none (bound-diff-2-1223). A name holding U+FFFD is refused as well ("a name holding U+FFFD, the mark a
+reader leaves for bytes that are no UTF-8"): Java's decoder and Go's leave that mark for such bytes, so a file whose name holds a
+lone surrogate's WTF-8 bytes (ED A0 80), which no printer writes, is refused by the kernel's reading of it rather than read as
+another name. The same rule (`arbace.kernel/name-problem`) holds on every road that writes or reads a name:
+- the printer;
+- the kernel's checker (not plain data);
+- `.aeb`'s encoder and decoder, which before carried the name and gave it back;
+- `arbace.kernel.js/escape-lone`, which before escaped a name's lone surrogate into the seven characters of another name, and now
+  refuses it by name;
+- coreread (§2.1): `a name of bytes that are no UTF-8` and `a name holding U+FFFD`.
+Each has a row that failed first: the kernel's check (a file's name of ED A0 80, and two controls), `enc`'s check (a name
+of a lone surrogate both ways), js-sample's (a name of a lone surrogate; failing first, a probe of the old escape-lone), and
+coreread's test (two cases). No committed unit
+holds such a name, and no committed .core, .edn or .ae file holds U+FFFD. coreflat's straight reader of an operation (`Word`, §35.9)
+is not covered: it takes a word's bytes as they are, and `flatrun --read-check` holds it to coreread on the units it reads.
+
 ### 2.1 The text's grammar, and its one reader
 
 Every world that runs a unit reads its text by one reader, `go/arbace/coreread` (unit-reader-1223, main's rulings 2026-12-23):
@@ -110,7 +126,8 @@ many keys reads in time linear in them (16,000 keys in under 2 s, coreread's Tes
 A refusal is one set of words in every world: `WORLD: offset K: WHY`, K the byte offset in the unit's text (a form unclosed at its
 opener, a map's odd count at its `}`, a key twice at the second). The words: `an unclosed list|vector|set|map|string`, `an unexpected
 ")"`, `a map's key TEXT twice`, `a map's key that is no keyword: TEXT`, `a map of an odd number of forms`, `a number that is no integer
-of 64 bits: W`, `a set, which this world reads none of`, `an escape \C`, `a short \u escape`, `a \u escape of no four hex digits:
+of 64 bits: W`, `a set, which this world reads none of`, `a name of bytes that are no UTF-8: W`, `a name holding U+FFFD: W`, `an
+escape \C`, `a short \u escape`, `a \u escape of no four hex digits:
 "XXXX"`. A world reading a piece of a unit (corehs's closures by its index) gives the offset in the unit's text.
 `bin/core-kernel bound-sample read` holds the five worlds linked in boundrun (coreflat, coremanaged, corepy, corehs, corejs) to the
 reader's own words on a truncated and two damaged texts, on three Wasm units kept in `test/core/kernel/read/` whose maps have keys
@@ -4408,7 +4425,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   the words), in every run and over the library's bodies too, and refuses nothing: over code rustc accepts each line is a
   false one. **Controls** (c2r_types_controls): probes t01-t35, one wrong program a site, its refusal held to the code, the
   site's words and the two types, so a site unchecked or checked by another fails; t00, the silent places together, ready;
-  t36 and t37, below, and t38, their legal twins; the report switch over t03, one line and nothing refused; and c2r's faults handler-abort and handler-const, the two texts
+  t36 and t37, below, and t38, their legal twins; t39, a path's call by a parameter's one bound; the report switch over t03, one line and nothing refused; and c2r's faults handler-abort and handler-const, the two texts
   rustc refused (c2r-abort-plain.c, c2r-tu-panic.c). **As measured** (the VM, 2026-12-20): c2r-sample's 74 printed programs
   ready with it on, the p, q, r, s, u and h probes as without it, the six programs rustc refused and nine written for the
   task each refused with the code expected; core-essential's 567 bodies, 0 lines reported (34 lines over core::bool's five
@@ -4624,9 +4641,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   Display`, `Box<T>: Copy`), a projection's of a type (`T: Tr<A = u8>` met by u8, a local trait's too), a projection in the self type
   (`W<T, T::A>`), `Fn()` of a fn pointer, an auto trait's of a local type that lacks it; E0277 of a type whose fields the library's
   interface lacks (HashMap), of an extern type, and E0275; E0496 of a closure's `for<'a>`; E0432 and E0433 of an import nothing uses,
-  or of a library's module; a `use $p;` whose $p is a path (its name stays unresolved); a method of a trait of the
-  program's that is not in scope (E0599), the second of two globbed traits of one name among them (rustc 1.99.1 takes the first glob's, with a lint):
-  typeck takes every trait of the crate as in scope, so where two of them give a type one method name it may take the other than rustc; a nested
+  or of a library's module; a `use $p;` whose $p is a path (its name stays unresolved); a nested
   binder's E0316; an item of another kind than the trait's (E0324, E0323, E0325).
   **Decision (not ruled; the recommended option, built):** the item checks only in a run with no record, where the front is the
   judge; with a record rustc has judged and the collection's types would be asked for nothing.
@@ -4647,12 +4662,52 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   these scopes (`new-node`) grows with the items macros make, and a `macro` item's text is looked up first among the names it gives
   itself, which nothing else sees, then where the item is. A name not found where macro calls still wait is looked up again after
   them (`after-calls`), as rustc defers such a call; one found nowhere then is refused, `cannot find macro`, in a program (a library's
-  file takes the last of the name, as before). One that a macro's output gives beside an outer one is E0659 (`check-outer!`), and so is
+  file takes the last of the name, as before; where a module's file is not read, std's of the name, else the gap by its own words). One that a macro's output gives beside an outer one is E0659 (`check-outer!`), and so is
   a call whose macro would be another with the whole crate expanded (`check-asked!`, rustc's finalize_macro_resolutions). Left, taken
   where rustc refuses: two macro_rules! of one name both from macros' output (E0659, the review's t09); a macro of
   std's name, `vec`, by the glob of a module that a macro made (E0659, r07); a #[macro_export] macro of a macro's output named by its
   absolute path (rustc's lint macro_expanded_macro_exports_accessed_by_absolute_paths, denied by default, u03). The judge: macros.rs (127 programs, the
   macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls).
+- **A method by the traits in scope** (rust-traits-1223; rustc_hir_typeck's method/probe.rs, rustc_resolve's traits_in_scope): typeck
+  took every trait of the crate as in scope, so of two that give a type one method name it could call another one than rustc, with no
+  word. resolve now notes, at each method call and each type-relative path, the traits its place sees (`note-traits!`): the module's
+  own and imported (a name, `as _`, a glob by its visibility and shadowing), the enclosing blocks' the same way, the prelude of the
+  edition (none under `#![no_implicit_prelude]`); lower carries them to the node and typeck asks these alone (`traits-in-scope`,
+  `*call-scope*`), with the trait of the impl the body is in, through the items nested in it (`impl-trait`). The same note says what a
+  path's last segment is looked up in (`:base`), so `<X as T>::k` and `m::S::v` take the innermost block's import.
+  **The candidates** are rustc's, one list for a call and for a path (`inherent-candidates`, `pick`): at each step first the inherent
+  ones of *every* autoderef step (its inherent impls, a type parameter's bounds, a trait object's principal and supertraits, in scope
+  or not; an associated type has none), then the traits in scope. An inherent impl one of whose clauses surely fails is none
+  (`bounds-may-hold?`; a type not known yet, or a goal the front does not decide, may hold), nor an inherent item private to another
+  module (`seen-item?`), nor std's private ones; std's unstable ones are passed over while a stable one is found (`stable-first`), but
+  under their `#![feature]`; nor, by value, IntoIterator's for an array before edition 2021 and for a boxed slice before 2024. What is
+  private or unstable in std is `arbace/rust/front/std_hidden.ae`, written from the pinned rustc's metadata by `tools/rshidden`
+  (std-iface.edn does not say; its writer's sources key the oracle's records, so it has a tool of its own). Several bounds of one trait
+  leave its arguments open, for an argument or the expected type to decide: E0283 if nothing does, E0277 if none fits; an associated
+  type in the method's signature stays open with them (`fitting-projection`, `open-projections`), an associated type's
+  or a trait object's by its supertraits' clauses too. A blanket impl gives a type parameter nothing where the parameter's bounds do not meet its clauses (`in-scope-impls`);
+  a clause of the environment is asked for a concrete type as for a parameter (`where u64: From<X>`). Several
+  candidates of different traits or impls are E0034 (under `#![feature(supertrait_item_shadowing)]` the one that has the others above
+  it); none, E0599 with the trait or the impl that would give it, or E0624; refused in a run with no record alone. Where a scope is
+  not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before.
+  That file's names are std's impls by number, so it holds the digest of the std-iface.edn it was made with, and a program is refused by
+  name under another (`check-pin!`; dup-check's control).
+  **Limits.** Silent, another function called: a macro called twice in one function, a type's name in it meaning another type at each
+  call by a block's import, takes the last call's for both, the name written in the macro or passed to it. With
+  `macro_rules! mm { ($t:ident) => { $t::v() } }`, `use a::S;` and `a::S::v` 1, `a::b::S::v` 2, `mm!(S) * 10 + { use a::b::S; mm!(S) }` is
+  12 and 22 here. A trait's import differing so is told apart.
+  A wrong program taken: an unstable item of std found alone (E0658); a bound's argument of the wrong type (`X::put(&x, 5u32)` under
+  `X: Put<u8>`, E0308), which is the types check's to refuse (t39), so taken where that is off, as every E0308; two bounds of one trait
+  apart by lifetimes only (E0283); `d.sz()` on a `&dyn D` where `sz` has `where Self: Sized`; a call whose arguments' count or
+  clauses are wrong once its function is found (`St::mf()`, E0061; `x.sort()` of a `Vec<St>`, `St` not Ord, E0277).
+  Another code: a private associated const by a path is E0599, rustc's E0624.
+  A program refused, or stopped by name: `*mut T` has not `*const T`'s methods (E0599); no autoderef through a parameter's
+  `Deref<Target = [i32]>`; `A: Add<B>, A::Output: Add<B, Output = A::Output>` ends the stack; two bounds of one trait on a returned
+  `impl Get<u8> + Get<u16>`; a trait alias brings no methods (unstable in rustc); a derive on an item of a function's block gives no
+  impl; codegen has no layout for a `move` closure made in a generic function.
+  The judge: b54,
+  27 modules each telling which method ran, b61, b63 to b68, b75 and b77 to b84, taken, b55 to b60, b62, b69 to b74 and b76, refused (c2r_mutability_controls);
+  by hand `test/core/k2/probes/callees.bash FILE...`, every body's callees beside rustc's own MIR's.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
@@ -31707,6 +31762,18 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   the checks above), so what they see of a word, its undefined bits among it, is as before. Fixture `mach-arm64-identity.s` (`:lines`, 724
   lines before, 718); control `:fold-any-and`. On mach-speed's six, after the checks: steps -10% at -O0 and -5% at -O1, the text -2% of its
   lines; both cuts together -31% of the steps at -O0 (all.cO0.75 2,160,323 to 1,495,083), -6% at -O1, and -17% to -21% of the lines.
+- **A cell the state already holds is not given again** (mach-speed-2-1223): before a call, a host call, a return or a tail call the
+  lowering gives each cell the callee reads (or the function's own, at its end) into the state; a must walk over the function
+  (`held-cells`) leaves out one that every path in has given or taken back and not set since. At the entry the cells taken back are
+  held, when no instruction of the function goes to it; at a place a jump through a register may land on, and one no instruction goes
+  to, none. A call holds what it was given but for what it may write (its summary's `:out`, every cell any instruction it reaches sets),
+  and what it takes back; a host call only what it takes back, since a signal's handler may run there and write any cell, and so may
+  sigreturn and clone's threads. The state is each thread's own (§44.11), so another thread's run between two gives changes nothing
+  held. Fixture `mach-arm64-gives.s` (`:lines`, 253 lines of its own functions before, 233); control `:gives-forever`.
+  Measured on zlib 1.2.11's example for amd64 (musl, 169 functions; mach-real-amd64's committed lowering with and without the cut, one
+  lowering each at load 9 to 13 on 8 cores, 12-23): the text 37,847,913 to 32,353,015 bytes (-14.5%), 434,716 to 380,668 lines
+  (-12.4%), the lowering 301 to 321 s (+6%, one run under load, not settled), its peak 4.03 to 3.86 GB; `example` and `example-named` on the
+  evaluator print the same 253 bytes, status 0 and the same files either way.
 - **The text's size** (mach-speed-1223, measured, not cut): at the tip, 1.0 to 1.5 KB of text a machine instruction (12 to 18 lines, 10
   to 13 operations; the six of mach-speed's table, 553 to 3,960 instructions); an operation's line is some 100 bytes, of which the
   indentation is 15 to 19%, `:type` 21 to 24% and `:id` 10%, some half of the text (the printer's form, not the lowering's operations),
@@ -31772,7 +31839,7 @@ which `arbace.kernel.c` raises). It knows no instruction set.
 
 `bin/core-kernel asm-flat-sample` (`arbace.kernel.asm.run check`; the gate's `core-asm-flat-sample`, `:full`), `asm-flat` for every program. Arbace's assembler
 and linker build each program; the unit is lowered, its segments mapped by whole pages as the kernel maps them (the file's header is there too), CR3's evaluator runs it on a
-stack of 8 MiB with `argc` 1, the name `program`, no environment and an empty auxiliary vector. System calls are the
+stack of 8 MiB with `argc` 1, the name `program`, no environment and an empty auxiliary vector (§44.12 says which programs have Linux's). System calls are the
 judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others trap by name.
 
 A table's `:lines` bounds the lines of a program's own functions in its unit's text (mach-lines-1223): each function the lowering made of
@@ -31786,8 +31853,7 @@ own functions counted fails by that. Control `:identity-kept` (the identity row'
 - **`mach-riscv64-state.s`**: eight functions, each called with every register seeded; the 31 registers and 32 words of memory each leaves are held to
   rv64i's (`mach-riscv64-state.txt`), a difference named by function and register.
 - **`mach-riscv64-float.s`**: 440 results of float operations in the default mode, bit for bit rv64i's (`mach-riscv64-float.txt`).
-- **rv64i's 44 programs**: 31 end as their header says, those of floats in every mode with their exceptions among them and the two of threads (§44.11, `linux-clone`, `thread-atomic`); 4 end by the same trap with the core's one status; 1 uses a system
-  call that is not handed on (`openat`); 1 runs its handler of a kill and traps at the next signal, a fault's (`linux-signal`, §44.10); 2 hold an instruction as data; 1 stores into `.rodata`, a trap here by its name; 4 are refused for D4.
+- **43 of rv64i's 44 programs** (`linux-tmp` writes `/tmp`, the host's own here; `mach-riscv64-files` makes its calls in the judge's directory): 31 end as their header says, those of floats in every mode with their exceptions among them and the two of threads (§44.11, `linux-clone`, `thread-atomic`); 4 end by the same trap with the core's one status; 1 runs its handler of a kill and traps at the next signal, a fault's (`linux-signal`, §44.10); 2 hold an instruction as data; 1 stores into `.rodata`, a trap here by its name; 4 are refused for D4.
 - twenty-six programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
   held to a length, `:lines`), a call that is its section's last instruction, whose callee reads the return address, and `mach-riscv64-edges`, thirteen checks
   one after another that no other program makes; and six that must trap by name: a function that returns elsewhere, a section whose last instruction goes on into
@@ -32162,6 +32228,37 @@ on aarch64 and riscv64 `libc.page_size` (PAGE_SIZE there) 0, so pthread_create's
   more in the reference: differs; no program: harness) caught. Under `:any-union` (undef-any's first mutant) each is refused again at its
   `__libc_start_init` BLR (auxv at 0x211a74, tls at 0x2113c0, "reads X1"). Neither is a kept row: no libc.a is pinned in git.
 
+### 44.13 Real programs on riscv64 (mach-real-riscv64-1223)
+
+zlib 1.2.11's `example` and `minigzip`, whole programs with musl 1.2.6, run as lowered riscv64 machine code: their 14 cases (2 and 12) give the
+status, stdout, stderr and files of the reference, 139,192 bytes compared, none different.
+
+- **The program**: `bin/lib/core/mach-real-riscv64 OUT.elf FILE.c... [-- CC-FLAG...]` compiles with the pinned clang 23.1.5 (`-march=rv64gc -O2`, static) to
+  assembly, assembles with `+relax` and links, relaxed, with the members it needs of the committed packs of musl and compiler-rt (`test/asm/rv64i/packs/`):
+  Arbace's assembler and linker, no download. The program is then lowered (`arbace.kernel.asm.real lower`) and judged by `bin/lib/core/mach-real ... --under "bin/rv64i run"`.
+- **The reference is no processor**: this host has no riscv64 and no qemu, so it is `rv64i`, our RISC-V crop's emulator, which the summary's line names. It shares crt's Linux
+  with the evaluator, so a fault of crt's would be seen by neither; but zlib's outputs do not depend on the instruction set, and all 14 equal, byte for byte, those
+  of the same C compiled for amd64 and run on this host's processor. An emulator's own words on stderr are the row `harness`, never the program's.
+- **The census**: `example` 265 functions and 24,684 instructions, `minigzip` 284 and 24,664, none without a row in the table. Lowered: 180 functions and 388,115 lines (32.6 MB),
+  170 and 346,813 (29.0 MB), nothing refused, 3.7 GB at most.
+- **What it found**, two classes, both of the judge's harness and none of an instruction's meaning:
+  - *a wrong value, silently*: the auxiliary vector was empty, so musl's page size was 0, `malloc` asked `mmap` for 0 bytes and returned NULL. mach-auxv-1223 found it at
+    the same time from another program; its vector (§44.12) is the one here.
+  - *system calls not handed on*, a trap by name: `ioctl` (`mach-riscv64-ioctl`), `openat`, `readv` and `unlinkat` (`mach-riscv64-files`); and, for the program below, `mremap`, `fcntl` and
+    `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's; `MREMAP_FIXED` and `MREMAP_DONTUNMAP`, which Linux does and crt refuses with EINVAL, trap by name,
+    `mach-riscv64-remapfixed` and `mach-amd64-remapfixed`, control `:remap-fixed`; arm64 hands on no `mremap`). `readv`'s buffers are each held off what
+    the program may not write, as `read`'s one is, in every instruction set that passes it on (`mach-riscv64-readvtext`; control `:calls-anywhere`). amd64 passes on the same calls.
+- **What stops the next programs**: `longjmp` ends by "the return address is not the call's", since a lowered function returns only to its caller; Lua's errors and coroutines need it.
+- **Floats**, which zlib has none of: `test/core/real/floats.c` (69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
+  thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
+  and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
+- **The lengths** `:lines` holds of riscv64's programs moved by 506 lines, the calls' in mach$ecall and what holds each off the code.
+
+| decision | built, not ruled | instead | why |
+|---|---|---|---|
+| CRS23-RV-B1 | `linux-tmp` leaves the judge | run it, writing the host's `/tmp`; a map of `/tmp` as rv64i's | a check writes only below its own directory; the evaluator maps no path |
+| CRS23-RV-B2 | the reference is our emulator, named so in each summary | none until a processor is there | with a processor of another instruction set beside it where the output cannot depend on it |
+
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
 F and D in RISC-V's meaning table (`test/core/mach/riscv64.edn`, §44's form): 268 records with the integer ones. The words are on the
@@ -32199,6 +32296,10 @@ word would show it at once (the control `nan-word`). Their flat lowering is §44
 - **Flags.** `fflags` accrues `exc`'s mask, never cleared by an arithmetic instruction; `frflags`, `fsflags`, `frrm`, `fsrm`, `frcsr`
   and `fscsr` (CSRRW, CSRRS, CSRRC and their immediate forms on CSR 1, 2, 3) read and write the cells. Any other CSR is refused, "a
   special register" (D4).
+  A program that reads none keeps none: its operations work out no exceptions. The control `:exceptions-always` (every exception
+  kept) is held on `mach-riscv64-fexcept.s` (`:lines`, 701 lines of its own functions, 5,239 with the mutant), whose function returns
+  and hands back what it may write. Not on `mach-riscv64-fma.s` (mach-speed-2-1223): nothing follows its last operation but exit,
+  which does not come back (§46.8), so there no kept cell is wanted and the mutant changes no operation; it was dead since 01c1cbc82d.
 - **Rounding modes.** An instruction's own mode, RNE 0, RTZ 1, RDN 2, RUP 3 or RMM 4 (`round`'s numbers), or DYN (7), which is `FRM`'s. 5 and 6, and
   `FRM` above 4 where an instruction reads it, are an illegal instruction, for a conversion that is always exact (`fcvt.d.s`, `fcvt.d.w`, `fcvt.d.wu`) too; `FRM` itself holds any three
   bits. **A conversion to an integer takes RTZ (1) as its own**: `ftoi` alone; in the others it is `ftoi` of `rint` in the mode. It saturates, a NaN as the greatest, and raises NV
@@ -32707,12 +32808,30 @@ inexact, DE left out, a comparison quiet for a NaN. The step's own run with thes
 stood there until 2026-12-23. A program that can make such bytes now has `mach$holes`, asked at each load and after each store; every other program's text is what it was. `fldenv` and `frstor`
 read the words that have a value and pass over the others, which stay without one. Handed to a system call other than `write` and `writev`, they are not asked about.
 They have a value again (what memory holds, as in any other place) once written, by a store or by a system call that `run.ae`'s `written` lists, and once the stack they stood in is gone: at a
-function's return those below its stack's pointer, at a handler's its frame. Without that `strlen`, which reads eight bytes at a time, trapped in the stack a handler had used (a review's finding).
+function's return those below its stack's pointer, at a handler's its frame. `mmap` gives a value to its pages, and `mremap`
+to what the mapping grew by; a mapping that it moves with such bytes in it traps by name, as a read of them does (mach-real-riscv64-1223). `brk` gives none: a break lowered and raised again over such bytes leaves them without. Without that `strlen`, which reads eight bytes at a time, trapped in the stack a handler had used (a review's finding).
 A read of eight bytes of which one has no value traps still, and so does the copy of a struct laid over such bytes in the same function.
 **Among threads** (§44.11) the bytes are the memory's, not a thread's: the table stands in the static all threads share, past its word, and `mach$holes` begins with the switch's mark, as every function
-there. Two limits, both a trap and never a value: only the main thread's stack is cleared at a return, and what clone and a thread's exit write at the id words counts as no store.
+there. Two limits, both a trap and never a value: only the main thread's stack is cleared at a return, and what a thread's exit writes at its id word (ctid, cleared by crt's
+__clone at the thread's end, where no call of the program stands to hang it on) counts as no store: a read of that word traps only where it stood on such bytes. Clone's own
+write, the parent's ptid under CLONE_PARENT_SETTID, is `written`'s (CRS23 mach-real-amd64, 12-23). The same table holds every call's writes off what the program keeps, its code among
+it: a buffer there traps by name ("a system call that writes what the program may not write"; Linux: EFAULT), `mach-amd64-readv-code.s` and `mach-amd64-written-code.s`; and
+every call passed on is in `written` or in `writes-nothing`, else the lowering refuses naming it.
+The judge's own calls are in it too: arch_prctl's ARCH_GET_FS and ARCH_GET_GS store 8 bytes, held and marked as any call's. A review of
+2026-12-23 found five more ways, each now a row: a hold compares without a sum that wraps (N bytes at A meet [LO, HI) when A is below HI, N
+is not 0, and A is at LO or N is more than LO - A; read(fd, _start, -_start) went on, `mach-amd64-read-wrap.s` and its arm64 and riscv64
+rows), and mmap and munmap the same; an argument the table compares is read as Linux reads it, an int by its 32 bits (fcntl's and ioctl's
+commands, arch_prctl's code; `mach-amd64-getlk-textbits.s`); F_GETLK marks l_type alone where no lock stands in the way, which is all crt
+writes there (`mach-amd64-getlk-pid.s`); where the result's register is the first argument's (arm64, riscv64), the marks read the
+arguments as the call found them, kept in six slots of mach$ecall before it (`mach-arm64-sigpending-mark.s`); and every page mmap gives
+has a value, whole pages whatever the length (`mach-amd64-map-again.s`, `mach-amd64-map-short.s`). readv's hold reads no iovecs at 0 (crt
+answers EFAULT), and refuses by name a buffer over its own iovecs, which Linux takes all before it reads and crt one at a time, a result of
+another value (`mach-amd64-readv-self.s`). Limits, each a trap and never a value:
+iovecs elsewhere in no memory are read by the hold, a segmentation fault where Linux answers EFAULT; arch_prctl's store to no memory is
+a segmentation fault (Linux: EFAULT).
 
-**Programs**: `mach-amd64-envread.s` and `mach-amd64-envwrite.s` trap, `mach-amd64-envkeep.s` stores over such bytes, part by part, and sets the environment again, `mach-amd64-envdead.s` uses the stack again where they stood and lets system calls write there. `mach-amd64-mxcsr.s`, twelve checks in the four modes, the status naming the one that fails; four faults in the table are each found at their own. `mach-amd64-ssemask.s` divides by zero
+**Programs**: `mach-amd64-envread.s` and `mach-amd64-envwrite.s` trap, `mach-amd64-envkeep.s` stores over such bytes, part by part, and sets the environment again, `mach-amd64-envdead.s` uses the stack again where they stood and lets system calls write there, `mach-amd64-callmaps.s` `mmap` and `mremap` (each left out is a control),
+`mach-amd64-callshort.s` reads what a `readv` of nothing left as it was, and `mach-amd64-remaphole.s` moves such bytes: both trap. `mach-amd64-mxcsr.s`, twelve checks in the four modes, the status naming the one that fails; four faults in the table are each found at their own. `mach-amd64-ssemask.s` divides by zero
 unmasked (the processor: SIGFPE) and `mach-amd64-flush.s` sets FTZ (the processor goes on): both trap by name. By hand, on this AMD processor: a program that sets each mode by musl's
 `fesetround`, which sets both units, then divides in `float`, `double` and `long double`, converts by `cvtsd2si`, `cvttsd2si` and `fistp`, prints with `%.0f`, `%.3g`, `%.0Lf` and `%.25Lf`, and
 saves, resets and raises by the rest of `fenv`: 575 bytes, the processor's.
@@ -32752,11 +32871,12 @@ it; a register its record by name).
   | LDXRH | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 135 |
   | LDAXRW | 0 | 0 | 0 | 0 | 0 | 0 | 135 | 135 |
   | LDXRX, STXRX, LDARX, CASX | 0 | 0 | 0 | 0 | 0 | 135 | 135 | 135 |
-- **Refused by name**: `svc`, and MSR of FPCR and FPSR (the default rounding mode alone, no exception flags: §45's rule
+- **Refused by name**: `svc`, and MSR of FPCR (the default rounding mode alone; MSR of FPSR too until §47.12: §45's rule
   for all three sets). **MRS of FPCR reads 0** (CRS23-A8-B22, §47.9): as long as every MSR of FPCR is refused by name, no lowered program
   can hold another value than the 0 Linux starts it with; the day MSR of FPCR is lowered, that row must read the cell. A system register
-  other than NZCV, TPIDR_EL0, DCZID_EL0, FPCR and FPSR has no row, so it is refused. **MRS of FPSR is `undef`** (CRS23-A8-B23,
+  other than NZCV, TPIDR_EL0, DCZID_EL0, FPCR, FPSR and CNTVCT_EL0 has no row, so it is refused. **MRS of FPSR was `undef`** (CRS23-A8-B23,
   §47.9): a function that reads its value, or leaves it to a reader, is refused by name; where nothing reads it, it lowers to nothing.
+  **Amended by §47.12** (crs23-fpsr): FPSR's exceptions are cells, read and written by MRS and MSR; CNTVCT_EL0's MRS is `undef` now.
 
 ### 47.2 How the rows read
 
@@ -33354,6 +33474,91 @@ a refusal is, since an executable of a directory is one program and this host ha
   shift by 0 is pinned unreachable in arm64-unmet.edn.
 - **allmach 32 is not counted**: at -O1 to -O3 its `p32_f4` shifts an int by 62, undefined in C, and the processor prints an address
   that differs at each level. The generator masks it (core-diff-1223).
+
+### 47.12 FPSR's exceptions (CRS23 crs23-fpsr)
+
+Main's ruling (a) of 2026-12-23, amending CRS23-A8-B7 and B23 for FPSR. FPSR's cumulative bits are cells of the table:
+`[flag [IOC DZC OFC UFC IXC IDC QC]]`, with `:float {:mode {} :sticky [IOC DZC OFC UFC IXC IDC QC] :tininess :before}`. They work like
+riscv64's fflags and amd64's FEX: a cell is kept only where the program reads it (`float-cells`), and elsewhere its accruing lowers to
+nothing.
+
+- **The rows.** Every float row accrues what the Arm ARM raises (`accrue`, from `exc`'s mask: NV IOC, DZ DZC, OF OFC, UF UFC, NX IXC):
+  - fadd, fsub, fmul, fnmul, fdiv, fsqrt, fcvt between S and D, scvtf and ucvtf: `exc` of the operation;
+  - fmadd and its kin: `exc` of fma, and IOC for a quiet NaN addend with infinity times zero (FPMulAdd);
+  - fmax, fmin, fmaxnm, fminnm, fcmp, and frint N, Z, M, P, A and I: IOC on a signalling NaN; fcmpe: IOC on any NaN;
+  - fccmp and fccmpe: as fcmp and fcmpe, only when their condition holds;
+  - frintx: IOC on a signalling NaN, IXC when the result is not its operand;
+  - fcvtzs, fcvtzu, fcvtas, fcvtms, fcvtps and their unsigned forms (`cvt-exc`): IOC for a NaN or an integral part out of range, else IXC
+    when inexact (FPToFixed). The fixed-point forms scale exactly, and their own multiply raises nothing.
+- **IDC** is never set: FPCR.FZ is 0, and FZ's MSR stays refused. **QC** is held as a cell. No saturating row on main sets it yet;
+  mach-real-arm64's uqsub and uqxtn will. **FPCR's trap enables** (IOE and the rest) stay refused, since the MSR of FPCR is refused by
+  name.
+- **MRS and MSR of FPSR** read and write the cells (`fpsr`, `fpsr!`). Any other bit reads 0, and a write of one is lost. The judge holds
+  this to the processor: its `:fpsr-rest`, FPSR's bits that no cell holds, must read 0 after every state, MSR's random operands
+  included.
+- **Tininess before rounding** (the Arm ARM's FPRound; x86's and RISC-V's is after). `arbace.kernel.asm.float/*tiny-before*` is bound
+  from the table's `:tininess`, in flat's `program` and in the judge. flat's soft rounding (`rounding-steps`) asks the same question.
+  Control `:tiny-after` for the flat side.
+- **The judge.** It adds a slot of 16 bytes after the Q registers: head loads it and does MSR FPSR, and tail does MRS FPSR and stores it.
+  The drawn states set each of FPSR's bits one time in four, except in an edge turn, which starts clear. MRS's system registers are taken
+  in turn, now five, and MSR draws among NZCV, TPIDR_EL0 and FPSR. The edge turn's floats end with a pair whose product is
+  (1 - 2^-54) times the least normal for D, and (1 - 2^-46) times it for S, exactly: tiny before rounding and not after. Controls:
+  - `tiny-after`: the table's tininess after, caught in UFC;
+  - `fcmpe-quiet`: fcmpe silent on a quiet NaN, caught in IOC;
+  - `cvt-exact`: fcvtzs never inexact, caught in IXC.
+- **The signal's frame** (§44.10). `frame`'s `fpsimd_context` holds the cells at 472 where the program has them, and reads them back after
+  the handler. `:fixed` traps only for FPSR's bits that no cell holds. `context` keeps the sticky cells (main's form, word for word with
+  crs23-mxcsr), and flat's `program` counts a hook's context as a read of them, so that a handler reading its frame sees the exceptions
+  raised before it. Fixtures:
+  - `mach-arm64-sigfpsr.s`: IOC found in the frame, DZC written there and read back; control `:signal-unread`, "ended with 4";
+  - `mach-arm64-sigraised.s`: DZC raised, FPSR never read but by the handler's frame. It failed first, with flat 0 against the processor's
+    2. Control `:signal-floats-unseen`, "ended with 0"; since the frame's holes the state then has no FPSR, so its word in the frame is a hole
+    (§46.9) and the handler's read of it traps by name. Where the program holds FPSR's cells the frame has no hole at 472 (`:holes`).
+- **What B23's fixtures read now.** MRS of FPSR defines its register, so they read the virtual counter, CNTVCT_EL0: a new row,
+  `(undef d)`, since no two runs share its value. They keep their verdicts. `mach-arm64-fpsr-live.s` is the old undef-live program, and
+  it now lowers and exits with the processor's 1.
+- **The second cut** (main's word of 2026-12-23): a read of the exceptions whose value no instruction uses is no read (flat's
+  `unread-exceptions`).
+  - **How "used" is judged.** By the functions' liveness. What a function hands back through its returns is followed to its callers, to a
+    fixpoint over the calls. A value is used if a caller reads it after the call, or if the caller hands it back in turn to a caller that
+    reads it. A value that reaches the return of a function whose callers are not all known counts as used: an entry, or one whose address
+    is taken (`functions`' :candidates; a call through a register, and the judge's `mach$at`, reach only those).
+  - **What a cut read becomes.** Its `set` becomes `undef`, and the exceptions are kept only where another read uses them. An
+    instruction whose read is anything but a `set` keeps it.
+  - **Lua.** Its only reads are libgcc's `__sfp_handle_exceptions`, five MRS of FPSR. Four are overwritten or dead at the return. The
+    fifth, `mrs x0, fpsr; ret`, flows back through 15 call sites of 13 soft-float routines to callers that never read it.
+  - **Fixtures:**
+    - `mach-arm64-fpsr-unread.s`: its one caller sets x0 before any use. Lines held at 470 of its own functions
+      (mach-lines-1223's count; 1073 of the unit before), where every read used gives 1770; control
+      `:reads-all-used`.
+    - `mach-arm64-fpsr-back.s`: the value used two returns up, so it is kept; control `:returns-unfollowed`, a value at a return taken
+      for unused, "reads X0". `mach-arm64-fpsr-live.s` gets the same control.
+    - `mach-arm64-fpsr-taken.s`: the value handed back by a function called through a register loaded from memory, so it is kept;
+      control `:candidates-known`, "reads X0".
+    - `mach-arm64-fpsr-tail.s` (a51b's probe): a tail branch's caller reads the value, so it is kept (used-back's tail branch);
+      `mach-arm64-fpsr-sig.s` (a51b's probe): a handler keeps the register in memory, so the value is used through the handler's state.
+      Both have the control `:returns-unfollowed` ("reads X0", "reads X7").
+  - **Lua's cost** (lowered whole on main 33d0205bbb with mach-stream):
+    | | bytes | lines | lowering | peak RSS |
+    |---|---|---|---|---|
+    | without FPSR's cells (MRS of FPSR a `set` of 0) | 360,390,680 | 3,765,897 | 1,015 s | 5.83 GB |
+    | every read used (`:reads-all-used`) | 430,602,217 | 4,544,965 | 1,296 s | 6.16 GB |
+    | the cut | 430,599,788 | 4,544,941 | 1,369 s | 6.15 GB |
+
+    - **Reads cut: 1 of 5.** The cut read is the fifth, `mrs x0, fpsr; ret`, followed back through every caller.
+    - **Why the other four stay.** The four `mrs x1, fpsr` are kept, and the exceptions with them. Each is followed by a `tbz w0, #N`
+      whose taken path reaches the `ret` with x1 still holding FPSR. One caller (the call at 0x250488, in the function at 0x24fc00)
+      reads x1 after the call before writing it. The liveness takes that path, so the four are used and kept.
+    - **What the cut saves.** 24 lines and 2,429 bytes; the cost of the exceptions (+19.5% bytes, +20.7% lines over without) stays.
+    - **The first form cut nothing.** It produced the bytes of every read used, in 1,193 s. It took any call through a register as making
+      every function's callers unknown, and Lua makes such calls. A call through a register reaches only `functions`' :candidates, so
+      the rule was narrowed to entries and candidates (fixture `mach-arm64-fpsr-taken`).
+    - Times are under the host's lock beside other jobs, so they are only indicative.
+- **Other copies of the rule** (main's lesson of 2026-12-23):
+  - a64i's FPRound (go/arbace/a64i/fp.ae) detects tininess before rounding, and the meaning judge holds it to the same states;
+  - crt's soft floats (go/arbace/crt/wide.ae, `fpack`) detect it before rounding, and after it only for the x87's formats (`fpackt`);
+  - riscv64's and amd64's tables keep `*tiny-before*` false;
+  - the native road runs the processor's own FPSR.
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 
@@ -33980,7 +34185,8 @@ The host: stage 0's world has BootstrapMethodError without its constructors (a s
 superclass LinkageError, as it makes IncompatibleClassChangeError for NoSuchFieldError. jrt's lookups reach the core's classes (a Lookup's
 `findStatic` of a method javaklass made, and its handle's invocation, measured on stage 0, 2026-12-23).
 
-**host-seed** (class-diff-1223, main's ruling 2: a map that makes the host's answer equal is a fault of the judge, not no fault).
+**host-seed** (class-diff-1223, main's choice 2, built as recommended, not ruled by the user: a map that makes the host's
+answer equal is a fault of the judge, not no fault).
 The judge read those three as equal until then. Now `host-readings` asks the host once what it makes otherwise than the JVM:
 NoSuchFieldError as IncompatibleClassChangeError and BootstrapMethodError as LinkageError (`host-error`), no sealed class without
 `permits` (`permits?`). A result equal to the expected one only when the expected one is read so is **host-seed**: printed
@@ -34215,7 +34421,8 @@ family (`refused MAIN FAMILY ROW`): a refused statement's row is `!!refused FAMI
 The judge (`judge ROOT WANT GOT LIST...`) holds the route's lines to HotSpot's, program by program and row by row. A fault: a
 program either side lacks, a line of either that is no program's or of no listed one (the route's A4 and refusal lines apart;
 the route's side since a51b's note 4), a program twice, a crash (`!!`), a row that differs, an A4 failure. The reference has
-its own control (main's rule 5): a missing or empty reference, a line of no program's (an error the JVM printed) or a program
+its own control (main's choice 5, built as recommended, not ruled by the user): a missing or empty reference, a line of no
+program's (an error the JVM printed) or a program
 it lacks fails by name; each run says how many lines and bytes of reference it compared, and none compared is a fault. A
 refusal by name is no fault, counted by family (whole programs and rows apart, each with its families); a row equal only as
 the host reads HotSpot's value is **host-seed** (below), counted and never equal.
@@ -34245,7 +34452,8 @@ writes (all 25 class files compared). They run on the core and through A4, judge
 host's readings, each program's outcome held by name to the one the kept file gives it before its classes, `(class-diff/outcome
 MAIN OUTCOME)`: `:pass`, or what else it is as the judge gives it (`{:host-seed [ROW ...]}`, `{:refused FAMILY}`, `{:refused-rows
 {ROW FAMILY}}`, `{:kept [CLASS METHOD KIND]}` ...), so that a change either way fails by the program's name (a51b's F1: the judge
-alone passes a refusal, a program's or a row's, and a pass turned host-seed; main's ruling, the outcomes in the kept file rather
+alone passes a refusal, a program's or a row's, and a pass turned host-seed; main's choice, built as recommended, not ruled
+by the user: the outcomes in the kept file rather
 than the summary's counts). Then the judge's controls on that run and the outcomes' own (a refusal planted into the run, the first
 passing program's row 0: the judge passes it, the outcomes must fail by its name), then test/core/kernel/class-diff-klass-init.ae
 (fault 2's cure, read from Compiler.ae, §52.5) and its control: a fault planted in Klass's couldNot (the later use given no cause,
@@ -34313,7 +34521,7 @@ methods kept. Its twelve controls on the whole round as they must be (the host a
 
 **Fault 1** (138 rows of round 1 before its cure): an `ldc` of a class no loader defines was lowered to `core.const :class`,
 whose evaluation threw interp's "Class not found" as arbace.lang.ExceptionInfo where HotSpot throws NoClassDefFoundError (its cause
-ClassNotFoundException). Cured in A10's lowering (49c5ecef54, ruling 3): a class literal is a constant only when the lowering knows
+ClassNotFoundException). Cured in A10's lowering (49c5ecef54, main's choice 3): a class literal is a constant only when the lowering knows
 the class, any other is resolved at the `ldc`'s run through the caller's loader, once. Its fixture is linkage-edges' row noClass,
 its control `jvm-class-missing` (§49.3).
 
@@ -34334,7 +34542,8 @@ ranges that cross (222), or a row of an outer range standing before a row of a r
 catches first. The one worth curing, both at once: cut the code at every range's ends into intervals, each with the rows that
 cover it in the table's order (HotSpot's rule: the first row whose range holds the pc and whose class matches), one handler list a
 block, no nesting asked; class files of other compilers and of the JDK's own tests (jvm.ae's kept fixtures `interleaved`,
-`outer-inner-outer`, `lateinner`) have such tables. Main's ruling (2026-12-23): the cure is a branch of its own,
+`outer-inner-outer`, `lateinner`) have such tables. Main's choice (2026-12-23; built as recommended, not ruled by the user):
+the cure is a branch of its own,
 class-kept-1223, after this one; it keeps a handler that covers itself (javac writes such rows for finally) and copies no code
 for a method of many ranges, only its tables; its rows jvm.ae's kept fixtures first, then these 469 as the judge (exc and mix
 alone). Until then a kept method is refused by name, and nothing waits on it. Cured there (§55): the 469 rows are HotSpot's.
@@ -34368,9 +34577,9 @@ rows hold class names only, so neither shows. jrt's ClassInit (jrt-init-cause-12
 
 ### 52.6 Decisions (built as recommended, not ruled)
 
-The rulings (main's, 2026-12-23) are named where they apply: rule 5 (the reference's own control), ruling 2 (a host's stand-in
-is no equality: host-seed), ruling 3 (fault 1's cure), cure (A) of fault 2 in Compiler.ae, and the two `:full` steps. What no
-ruling covered was built as recommended:
+Main's choices (2026-12-23), each built as recommended and not ruled by the user, are named where they apply: choice 5 (the
+reference's own control), choice 2 (a host's stand-in is no equality: host-seed), choice 3 (fault 1's cure), cure (A) of fault 2
+in Compiler.ae, and the two `:full` steps. What main did not choose was built as recommended too:
 
 - **CF-1** The generator's own check is the JVM crop's runner (`arbace.lang.Bytecode`: define, link, verify, interpret), not a
   verifier of class-diff's own: it is the checkout's, it runs where the core runs, and HotSpot's `VerifyError` or
@@ -34394,12 +34603,397 @@ ruling covered was built as recommended:
   Record attribute whose superclass is not java.lang.Record is no record (Class.isRecord asks both; no row holds it, HotSpot's
   answer not asked).
 
+## 53. Random programs over the boundary (bound-diff-1223)
+
+CR8's boundary (§20, §36) was held by hand-written programs (cross, duo, trio, quartet, quintet) and their expectations.
+`bin/core-kernel bound-diff` (bin/lib/core/bound-diff) adds random programs: the generator `arbace.kernel.bounddiff` draws them and
+is their reference, as wasm-diff's generator is for WebAssembly's modules. Scheme, OCaml, JavaScript and Python hand values to
+each other; C is the flat world beside them, as in quartet. Haskell's sides come as `.hs` files, dumped by the oracle tier's GHC
+(bin/lib/core/bound-hs-stg) before they can join (§53.7).
+
+### 53.1 A program
+
+A program is COUNT chains, each a list of two to five managed worlds and one interface type. Scheme's main enters chain K, through
+an import `bdK_0` from Scheme where the first world is another. Each world then does four things:
+- it checks the argument against a literal of its own (`K I arg ok`, else `BAD`);
+- it changes the value by a known function of the type (`fv`: an integer's lowest bit flipped within its width, a float's
+  negation, a string reversed, a list's elements in turn, an option and a result inside, an enum's next case);
+- it passes the value to the next world's import `bdK_I+1`;
+- it checks what comes back against its literal of the value it expects (`K I ret ok`), and returns it changed again.
+
+The values are those of the brief:
+- every integer width at its extremes, their neighbours, 0 and ±1; for a 64-bit width also the worlds' own bounds and one past
+  each (OCaml's int, ±2^62; JavaScript's exact Number, ±(2^53 − 1)). OCaml's literal of an int is ocamlc's: the minimum with its
+  minus the constant's own, max + 1 as written (ocamlc reads it as the minimum, PR#4210; §53.5 (a)), and past those, where the
+  reference traps before OCaml could hold the value, `(assert false)`;
+- f32 and f64 with ±0.0, the infinities and quiet NaNs: at f64 a program's NaNs are in turn payload 0xABC, the sign bit set
+  (0xFFF8000000000001) and qnan (payload 1, the worlds' own; §53.5 (i)); at f32 float32's quiet NaN, which crosses as payload 0
+  (CR8-T20). JavaScript at hop 0 writes qnan alone (§53.5 (m)), and the Haskell programs draw them too since their second
+  dump round (§53.7). No signaling NaN is drawn (op-fcv-1223);
+- chars, and strings with NUL, non-ASCII, astral and empty;
+- bytes;
+- lists, tuples, records, options, results and enums, nested to depth 3.
+
+The generator writes the four sides (NAME.scm, .ml, .js, .py), the C (flat.c, the same for every program) and the boundary unit
+NAME.core, with a `bound.import` an import and a world each. The program's text and its Go unit are made from them as bound-gen
+makes quartet's, in the batch's own copy of coreunits; the checkout's units.ae is untouched. The rows are the reference
+(NAME.expect) and the chains (NAME.chains).
+
+**The families**, by shape: scalars, strings, aggregates, errors, callbacks, handles, depth.
+- **errors**: the last world raises its own error (Scheme a raise of a pair, OCaml `Boom`, JavaScript an Error, Python a
+  ValueError). The middle world's frames unwind (`K I unwound`, its own handler run). The first world catches it:
+  - another world's error, as §36.5 gives it (`K caught W ~ bdK boom`, the world and its message);
+  - or, when the raiser is the catcher's own world, its own error back as itself (`K caught home`).
+- **callbacks**: the first world passes a function of its own with the value. The last world calls it back across every world
+  between (`K cb ok`), and checks what it gave (`K N cbret ok`).
+- **handles**: world 1 is the home of a resource rK. World 0 gets an own handle (`bdK_new`), reads it through a borrow
+  (`bdK_get`, `K got ok`) and drops it (the home's free, `K freed`). Then it makes the misuse:
+  - uses the handle again: "own handle N (rK) used after it was freed", trapped at `bound.import bdK_get`;
+  - or drops it twice: "freed twice", at `bound.handle :drop rK`.
+- **depth**: two worlds recurse into each other through `bdK_b` and `bdK_a` to a drawn depth D within two of the bound of 10,000
+  calls in flight (Join.Enter's). At or below the bound the row is `K depth ok`; past it, the import of the 10,001st call traps:
+  "a call into W nested N calls deep across the boundary: refused".
+
+### 53.2 The reference, the refusals and the faults
+
+The generator computes every row, the traps included. A trap's row is `K trap HEAD ~ TEXT`: the route's row must begin
+`K trap HEAD: ` and contain TEXT. HEAD is what traps: the import (`bound.import NAME`), or the handle's drop
+(`bound.handle :drop R`). The traps the reference names:
+- OCaml's int has 63 bits: a value past them at OCaml's lift, "has no int of ocaml";
+- JavaScript's Number is exact to 2^53 − 1: "no Number of js's holds it exactly";
+- JavaScript holds an integer it got as a Number, so a Number its own change carries past 2^53 − 1 is no integer of the boundary's
+  at its lift (CR8-J1): "js's N is no T", at the import it crosses (`unsent`; −(2^53 − 1) with its lowest bit flipped is −2^53;
+  §53.5 (c));
+- the handles' and the depth's above.
+
+A chain whose type a world of it has no form for (§36.19's world-forms) is drawn apart, refused by the SPEC's name: an option of an
+option where JavaScript (CR8-T4) or Python (CR8-T13) is a side; in the Haskell programs (§53.7) also a list of chars (CR8-H18)
+and a tuple of a size Haskell's edge does not have (CR8-H15). The table is the reference's own (`spec-forms`), not the check's.
+CR8-H15 is in the table but never drawn: the draw's tuples have 2 or 3 members, sizes Haskell's edge has (a51b's F3). Its rule
+waits for a draw of other sizes, which would move the Haskell programs' modules (§53.7).
+The check (bound's boundary-problems over NAME-refused.core) must give each import whose signature holds the type one problem a
+world of the import and a type that world has no form for, its text the SPEC's (NAME.refusals). Everything else is a fault:
+- a row that differs from the reference's, a missing row, an extra row;
+- a crash (a status other than 0);
+- a throw (an error no world was meant to raise);
+- a check's problem in a program that is not refused.
+
+**The judge**, bin/lib/core/bound-diff-judge, as wasm-diff's RULES: row by row; `--unordered` for the refusals, whose order is
+the check's.
+
+### 53.3 The roads
+
+- **core**: the lowered units on the core's evaluators (CR7's, CR11's, corejs's, corepy's; CR3's for C).
+- **composed**: the machines (si, oi's compiler, jsi, pyi's loop, ci).
+- **compiled**: the managed sides compiled by managedc's bound verbs, as bound-build --compiled compiles the hand-written programs'
+  (§36.22). A side the compiler refuses is left to its evaluator by name.
+- **mixtures**: every program is one already, each chain crossing the worlds in a drawn order.
+
+### 53.4 The plants, the judge's mutants and the kept check
+
+**The planted faults** (`--plant P`): each must make the set report a fault. The five in the boundary patch the batch's own copy
+of coreworlds' print, never the checkout:
+
+| Plant | Where | What it does |
+|---|---|---|
+| sign-ext | Scheme's lift of a narrow signed int | zero-extends it |
+| nul-cut | JavaScript's lift of a string | cuts it at its first NUL |
+| nan-payload | Python's lower of an f64 NaN | cuts its payload through float32 |
+| nan-canon | Python's lower of an f64 NaN | gives Go's math.NaN() (qnan's bits) for any NaN: a world that keeps no payload (§53.5 (i)) |
+| none-default | Python's lower of an option's none | gives the int 0 |
+| unchanged-hop | the generator | a chain's last hop hands its argument back unchanged, its literal right: the check on the way back must find it |
+
+**The judge's mutants** (BOUND_DIFF_JUDGE_MUTANT): each must be seen.
+- ref-rows: the route's rows replaced by the reference's;
+- drop-row: a missing row not counted;
+- refusal-text: a trap's or a refusal's text not compared;
+- order-blind: a run's rows judged as a set, their order not compared (§53.5 (j)).
+
+**The kept check**: `bin/core-kernel bound-sample bdiff`, in core-bound's step (`bound-diff --kept`). It takes one seed a family
+(test/core/bound/bdiff/kept.tsv; callbacks also at seed 19, §53.5 (n)) and the 14 Haskell programs, and has no build and no run.
+Its parts:
+- the generator draws the programs again, each file the digest kept.sha256 holds;
+- the rows a run of each road recorded (P.core.out, P.composed.out, P.refusals.out) are judged against the reference again;
+- the controls, each a fault: every plant's recorded rows (P.PLANT.out, by `--kept --record`), each found by the plant's own
+  first fault, the verdict recorded with them (P.PLANT.first, §53.5 (k)); a clean run's last row dropped; two neighbouring rows
+  that differ swapped and a row doubled (§53.5 (j)); a trap's text changed; a chain refused instead of run (its rows removed,
+  refuse-one, each program), a refused chain run instead (rows of its own added, unrefuse-one) and a refusal row gone (refusal-gone,
+  judged unordered), §53.5 (l);
+- the reference side's own controls (main's harness rule 5): a reference with a row no route prints, a missing reference and an
+  empty one, each a fault, the last two named as the reference's; and a route's two rows joined by a NUL (nul-row, §53.5 (f)),
+  named as a NUL;
+- each judge mutant must pass some control.
+
+Every verdict says how many of the reference's rows it compared; a reference missing, unread or empty compares nothing and is a
+fault by name, never "equal". The kept check takes about 6 s (16:11:46–16:11:52 UTC, 2026-12-23: 8 programs and the 14 Haskell
+programs drawn, 48 judged rows' files, 31 controls and hs-sources, 4 mutants).
+
+`--kept --record` makes the fixtures: the kept set run on both roads must be clean, then under each plant. Each plant must be
+caught by some kept program; the seeds of kept.tsv are chosen so (aggregates at seed 2: seed 1 has no none through Python).
+
+### 53.5 The findings and their cures
+
+Silent wrong values first, class before instance (the brief's order). Each finding has its failing-first and its control.
+
+(a) **The OCaml typer's integer literals** (arbace/repr/ocaml/typer/typecore.ae; commit a4d353c510, a commit of its own). Found by
+the scalars family: an OCaml hop's literal of s64's minimum, `(-9223372036854775808)`, crashed the typer (an ArithmeticException).
+Read against ocamlc's own source (ocaml-5.5.0, utils/misc.ml's Int_literal_converter, runtime/ints.c's parse_intnat and
+caml_int64_of_string), the typer was wrong in the whole class, silently:
+- a literal past max + 1 was taken modulo the width, where ocamlc refuses it (4611686018427387905 gave −4611686018427387903;
+  2147483649l gave −2147483647; −2147483649l gave 2147483647);
+- a hex literal past 2^n was taken modulo 2^n, where ocamlc refuses it (0x8000000000000000 and 0x100000000l gave 0);
+- `0u` literals were refused (a NumberFormatException).
+
+The cure is ocamlc's rule (`int-literal`):
+- a literal without its own minus is read as −S and negated, so max + 1 is accepted and is the minimum (PR#4210);
+- decimal is signed, its magnitude at most 2^(n−1) behind the minus;
+- 0x, 0o, 0b and 0u are unsigned, below 2^n;
+- int has 63 bits, int32 32, int64 and nativeint 64;
+- what falls outside is a type error with ocamlc's message ("Integer literal exceeds the range of representable integers of type
+  T").
+
+test/ocaml/int_literals_test.bash holds rows for each of the four types at min, max, max + 1 and the hex top, each accepted or
+refused as ocamlc does, and a program's minimum as an expression's and a pattern's −N. Its control, OCAML_TYPER_MUTANT=hex-signed
+(the hex literals bounded as signed), fails five rows. It runs in oi's judges' fixtures (bin/oi).
+
+(b) **The reference's refusal rows** (bounddiff's refusal-rows): a refused chain's entry import (Scheme's main into hop 0, its
+signature `(fn [s64] [bool])`) was counted among the imports that must have a problem. Found at aggregates seed 4 (a refusal row
+`bd7_0` the check rightly did not give). Cure: only the imports whose signature holds the type.
+
+(c) **The reference's JavaScript lift** (bounddiff's `unsent`). Found when the draw gained the 2^53 edges: JavaScript got
+−(2^53 − 1), a safe Number, and its change gave −2^53, a Number the lift refuses (CR8-J1, coreworlds/js.ae's intOf). Both roads
+trapped (`bound.import bd2_2: js's -9007199254740992 is no s64`, aggregates seed 2, chain 2), and the reference expected the
+value back. The boundary was right; the reference now models the lift of a value a world changed and hands on, at the import it
+crosses. The failing-first is the kept set's ag2, which both roads judged a fault before the cure and equal after. Only the plain
+chain draws 64-bit ints; callbacks, errors and handles do not.
+
+(d) **The plant nan-payload missed** (the generator). Early seeds drew few NaNs, and no f64 NaN crossed through Python's lower, so
+the plant passed unseen. Not a fault of the boundary; the cure is the float draw's bias toward its edges (±0.0, the infinities,
+the NaN), and the kept set catches it (callbacks at seed 1).
+
+(e) **The judge's reference side** (main's harness rule 5, 2026-12-23): bound-diff-judge said how many rows were equal but did not
+fault a reference that was missing or empty. Cure: such a reference is a fault by name; every verdict says how many of the
+reference's rows it compared; the kept check carries a control of each (§53.4).
+
+(f) **A NUL through busybox's awk** (the driver and the judge). On the compiled road's first sample (strings seed 3), OCaml's
+compiled strings lost their NUL bytes: `1 1 arg BAD` and `1 3 arg BAD` in a chain ocaml → py → ocaml → scheme → py of "\x00".
+Hop 2's own check passed, because its literal had lost the NUL too: an expectation built through the road it judges. The cause
+was the driver's, not the compiler's. `unitof` cut each crop's unit out of NAME.core with awk, which reads a NUL as a line's end,
+and only the compiled road reads that copy. k/pr-data, oi's reader and repr/go's print each keep the NUL (probed). Cure: grep -a
+and GNU sed. The failing-first is a probe of old against new on a synthetic NAME.core, and the compiled road's run again. The
+OCaml unit's name, read with grep from a NAME.ae grep took for binary, came back empty: now grep -a.
+
+Main's question that followed (does any other expectation go through such a tool?) found the judge itself. Its awk would read two
+rows joined by a NUL as two equal rows: sc1's rows so joined were judged "41 … all equal" before the cure. A NUL in either file
+is now a fault by name, held by the kept control nul-row. Long rows are safe (a 3 MB row probed). The reference never goes
+through a road. Each world's check of its own literal does, so the cure of that class is structural: every value a world makes
+is checked by another world.
+
+(g) **The OCaml typer's literal modifiers** (typecore.ae's `constant`; commit d605b58c42, a commit of its own). Found by
+reading for a second copy of (a)'s rule (main's question). The same function's fallback read any other modifier on an integer
+literal (`12g`) as an int, and dropped a float literal's modifier (`1.2g`). ocamlc refuses both where no ppx rewrote the literal
+(typing/typecore.ml:344 and :348, with :8034's message "Unknown modifier g for literal 12g"). The cure refuses both with that
+message. int_literals_test gains six rows; its control OCAML_TYPER_MUTANT=modifier-accept, the old reading, fails five. No
+generator writes such a literal, so no program of this diff reached the error.
+
+(h) **The boundary unit's scm_say for a world in no chain** (the generator's boundary-text). Found by the depth family's scale:
+43 of seeds 10–309 faulted on both roads (`py: ImportError: cannot import name 'scm_say' from 'bound'`), and 7 batches faulted at
+the check (`bound.world py: imports scm_say from bound, which the program does not import for it`). Reduced: de13, three chains
+js↔ocaml, scheme↔js and scheme↔ocaml, and no Python chain. The texts of Python's, OCaml's and JavaScript's sides always name
+scm_say (their helpers). The boundary declared it only for a world some chain passed through. The check and the run were both
+right. Only depth draws so few chains that a world is left out. The cure is to declare scm_say for every side whose text names
+it (Haskell only where it is a side). The failing-first is de10 and de13, which faulted before the cure and are clean after it.
+By the redundancy rule (main, 12-23), a program whose texts the cure leaves byte-equal keeps its verdict. Generating seeds
+10–309 before and after the cure, with paths normalized, gave 114 changed programs and 186 byte-equal ones, each byte-equal one
+with both runs ok. Only the 114 ran again. The driver's `--seeds` takes a list A,B,... for that.
+
+(i) **A world that makes every NaN its own** (a51b's reading F1 of 02d4e587b5). The draw had one f64 NaN, qnan: payload 1, which
+is Go's math.NaN(), jsi's NaN and OCaml's nan. A world or a boundary that replaced any NaN by its canonical one gave back what the
+reference expected, so it passed unseen. The nan-payload plant was caught only because its float32 cut moves the payload. The
+cure is in the draw: a program's f64 NaNs are in turn payload 0xABC, the sign bit set (0xFFF8000000000001) and qnan. `*nans*`
+counts them, and the draw's stream is unchanged. Each world's literal of a NaN is bit for bit: Scheme's from its bytes, OCaml's
+float_of_bits, Python's from its bytes. JavaScript writes none but its own ((m)), and its check stays Object.is, blind to the
+payload; the next world's check is bit for bit. The chains file shows such a NaN as NaN0xBITS (NaN/BITS until the merge of main with unit-reader-1223, whose printer refuses
+a name that does not read back: its failing-first, the kept check's "a name whose text does not read back to it"). The new plant nan-canon (Python's
+lower gives math.NaN() for any NaN) must be caught:
+- Failing first: the old draws at callbacks seed 1 under nan-canon judged clean: "ok ca1 core: 137 of the reference's rows
+  compared, all equal" (15:25–15:27 UTC). The plant went unseen.
+- After the cure, the kept set catches it (ca1, row 32, its own first fault).
+
+With the new draws the kept set is clean on both roads, and so is the sample after (m) and (n). Every world keeps the payload and
+the sign of an f64 NaN it is handed, JavaScript as a middle hop included (sc40, sc42, er12). The Haskell programs draw them
+since their second dump round (§53.7). One limit is named:
+- At f32 the NaN stays float32's quiet one, since these payloads sit in the low bits, which a float32 does not keep.
+
+(j) **The rows' order** (F2). The judge compares a run's rows in order, but no control depended on it: under `--unordered` every
+control still failed. The cure is two controls, built from a clean run's rows: two neighbouring rows that differ, swapped
+(swap-rows), and a row doubled (double-row). The judge mutant order-blind, which judges a run's rows as a set, must pass the swap,
+so it is seen.
+
+(k) **A plant's own fault** (F4). A plant's rows were recorded and accepted as caught by any fault. The cure: `--kept --record`
+writes, beside each plant's rows, the judge's verdict on them, its first fault (P.PLANT.first). The kept check requires that
+exact verdict. The failing-first is a probe with ca1.nan-payload.first holding sc1's sign-ext verdict: "FAIL kept control ca1
+nan-payload: not the plant's own fault". A51b checked the earlier ten plant fixtures by hand, and each one's first differing row
+was the plant's own. One limit stays, now named in the driver: the plants' rows are recorded, and a plant runs against today's
+boundary only under `--record` or `--plant`.
+
+(l) **A floor** (a51b's reading). A program none of whose chains runs, every one refused by name, would judge only the flat world's
+row and say ok. It is now a fault by name ("no chain of it runs"). The failing-first is a probe of the driver's run_one: the old one
+said "ok … 1 of the reference's rows", the new one names the fault. At 24 chains a program it was never met.
+The kept check has the same floor for its programs and the Haskell ones. Main's question (12-23, to every judge's author): does the
+kept check pass when chains are refused instead of run? It does not. Which chains run (P.chains) and which are refused, each with
+the SPEC's name (P.refused), is pinned by kept.sha256. A run's rows are judged row by row, and the check's refusal rows unordered
+both ways, so no count is only printed. Three controls hold this: refuse-one, unrefuse-one and refusal-gone (§53.4). The limit is
+F4's: the kept check judges recorded rows, and only `--record` and the scale runs judge today's boundary refusing live.
+
+(m) **JavaScript can't originate a payload NaN**, a limit of the JavaScript world. It was found by (i)'s sample. 15 programs had
+the same fault on both roads: JavaScript at hop 0 wrote NaN0x7ff8000000000abc or the sign NaN, and hop 1 got `arg BAD` (sc10,
+sc28, sc46, sc47, ag21, ag28, ag33, er10, er18, er19, ca10, ca12, ca19, ca20, ca21; reduced: sc10's chain 20, f64, js → scheme).
+The literal was built from the NaN's bytes through a Float64Array. jsi writes one NaN encoding through a typed array,
+0x7FF8000000000000, which ECMA-262's NumericToRawBytes allows: a probe with bin/jsi read and wrote `0,0,0,0,0,0,248,127` each time.
+With JavaScript as a middle hop, the payload and the sign stay judged and kept (sc40, sc42, er12), so the boundary's lift and
+lower of a JavaScript Number keep them. The cure is the generator's: `writes?` says JavaScript writes no NaN but qnan, so a chain
+with JavaScript at hop 0 draws again until it holds none. lit-js stays `NaN`.
+
+(n) **Python's literal of a sign-bit NaN** (the generator). The literal wrote the NaN's bits as a signed long into
+`int.to_bytes`, which raised OverflowError for 0xFFF8000000000001 (er12, chain 23, f64, ocaml → js → py → ocaml → py: hop 2
+trapped `OverflowError: can't convert negative int to unsigned` on both roads). The cure writes the bits unsigned
+(Long/toUnsignedString), and the texts of non-negative bits are unchanged. The kept set gains callbacks at seed 19, whose chain 5
+(ocaml → py → scheme → js) carries the sign NaN through Python, so the cure has its row.
+
+The sample after (m) and (n): of its 50 programs, 27 changed bytes, and only those ran again: 54 runs with 0 faults (15:31–15:43
+UTC). The other 23 are byte-equal, and each was clean in the first run (15:21–15:30).
+
+(o) **Two faults found at the merge of main** (12-23). The printer now refuses a name whose text doesn't read back to it
+(unit-reader-1223, its ruling 7), and the chains file named a payload NaN `NaN/BITS`, a name of digits. The kept check's
+failing-first is "the printer: a name whose text does not read back to it: NaN/7ff8000000000abc". The name is now `NaN0xBITS`.
+Only the four chains files that hold such a NaN changed (ca1, ca19, cah1, sch2), each by that name alone, so their digests were
+written again with no run. The second fault is the kept check's own: under `set -euo pipefail`, `kept_specs | head -1` could end
+it with status 141 when head left before the writer. It did so twice after the hs-sources control: once with a pass's rows
+printed, once on a failure. The first lines are now taken with `sed -n`, and three runs in a row ended with status 0.
+
+F3 (CR8-H15 never drawn) is named in §53.2.
+
+No silent wrong value was found in the boundary itself: no row a route printed differed from the reference except where the
+reference was wrong ((b), (c)), and every plant was caught.
+
+**The counts** (UTC 2026-12-23; core and composed roads; COUNT 24 chains a program, depth's 3):
+
+| family | programs (seeds 10–309) | runs (core + composed) | faults | refused chains | refusal rows |
+|---|---|---|---|---|---|
+| scalars | 300 | 600 | 0 | 0 | 0 |
+| strings | 300 | 600 | 0 | 0 | 0 |
+| aggregates | 300 | 600 | 0 | 237 (CR8-T4 126, CR8-T13 111) | 743 (CR8-T4 386, CR8-T13 357) |
+| errors | 300 | 600 | 0 | 0 | 0 |
+| callbacks | 300 | 600 | 0 | 0 | 0 |
+| handles | 300 | 600 | 0 | 0 | 0 |
+| depth | 300 | 600 + 228 again | 93 before (h), 0 after | 0 | 0 |
+
+Each family ran 300 programs on the roads core and composed, with seeds 10–309 (11:56–14:53). Depth first gave (h)'s 93
+faults: 43 programs on both roads and 7 batches at the check. After the cure, the 114 programs whose texts changed ran again with
+0 faults (228 runs, 13:08–13:41). The other 186 were byte-equal and keep their verdicts. Every family ended clean, so each stopped
+at 300. Refusals come from the aggregates family only: an option of an option through JavaScript (CR8-T4) or Python (CR8-T13). A
+refused chain is not run; its rows, one for each import whose signature holds the type, are judged unordered against the check's
+problems. Haskell's refusals are counted with the Haskell programs (§53.7).
+
+These verdicts are for the draws of the generator at 02d4e587b5. 3870212669 adds the Haskell runs and leaves the draws as they were.
+(i)'s cure changes 580 of the 2100 programs:
+
+| family | changed of 300 |
+|---|---|
+| scalars | 75 |
+| strings | 0 |
+| aggregates | 141 |
+| errors | 147 |
+| callbacks | 140 |
+| handles | 77 |
+| depth | 0 |
+
+The comparison covered every side, the boundary unit, the reference and the chains, with paths normalized. By main's rule (no
+whole corpora now, no redundant runs), the new draws are judged on the kept set and on a sample: the first 10 changed programs of
+each changed family, 50 programs on core and composed. Its first run (15:21–15:30 UTC) found (m) and (n), 16 programs and 32
+runs faulted, all in the generator. After their cures, the 27 programs whose bytes changed ran again with 0 faults (54 runs). The
+kept set, re-recorded with callbacks at seed 19 added, is clean on both roads. Every plant is caught by its own first fault.
+
+The compiled road was sampled. Seeds 3 and 4 of strings, errors, callbacks and handles gave 8 programs, all equal after (f)
+(12:17–12:41). Seed 5 of scalars, strings, aggregates and depth gave 4 programs, all equal (13:41–14:06): 137, 149, 103 and 4 of
+the reference's rows. Every side was compiled (Scheme on si, OCaml on oi, JavaScript on jsi, Python's module on pyi) with 0
+fallbacks. The compiled sides' counts are in each program's compiled.facts. de5's facts name one refusal
+(`refused depth`): the boundary's bound refused chain 3's call 10,000 deep, a trap the reference expects.
+
+### 53.6 Decisions not ruled
+
+- The kept check is fixture-based: it draws the programs again (their digests), judges the recorded rows of each road and the
+  plants' recorded rows, and runs no boundary, so that it fits in core-bound's step in a few seconds. The runs themselves are
+  `bound-diff` and `--kept --record`'s. A change of the boundary that changes a kept program's rows shows only when the fixtures
+  are recorded again; the kept digests catch a change of the generator.
+- The plants are run on the core road only (the boundary's print is shared by the roads).
+- A refused chain is drawn apart, its program judged by the check alone (P.refusals) and never run.
+- The reference's trap text is a part of the route's message (`~`): the route's row must begin with the trap's head and contain
+  the text; the messages' other words are the worlds' own.
+- Depth draws at most 3 chains a program (each 10,000 calls in flight).
+- The compiled road (§53.3) is run on a sample, not at scale (the managed compilers take minutes a program); a side a compiler
+  refuses is left to its evaluator by name, as bound-build --compiled does.
+
+### 53.7 Haskell
+
+Haskell's sides need the pinned GHC to be dumped to STG (bin/lib/core/bound-hs-stg, the oracle tier), so the generator writes
+them, and the dumps are made by the host that may run GHC. `bounddiff gen-hs ROOT FAMILY SEED COUNT DIR NAME AT` puts Haskell at
+hop AT of every chain (the program's `hs` world beside the five), and writes DIR/NAME-hs/{Bound.hs, Name.hs}. The module is
+written over Bound.hs's typed edge (§36.25):
+- each type at its Haskell type: Int8..Int64, Word8..Word64, Bool, Float, Double, Char, String, ByteArray, lists, tuples,
+  Maybe, Either; records and enums as data with Generic, `named` mapping the field and case names;
+- Haskell's own changes the same `fv`; its checks `same` (Object.is's sense for floats);
+- its errors a `Boom` exception, caught with ForeignError's world and text;
+- its resources IORef objects (`Obj "rK"`) given and lent (Give, Lend);
+- other worlds' handles Own and Borrow.
+
+The forms Haskell has no form for are refused by name (CR8-H18, CR8-H15; §53.2). Two seeds a family (seed 1 with Haskell at hop
+1, seed 2 at hop 0; 24 chains, depth's 3) carry every interface type through Haskell both ways (`bounddiff hs-coverage`: s8..u64,
+bool, f32, f64, char, string, bytes, list, tuple, record, option, result, enum, own, borrow, fn). The fourteen programs went to
+main for their dumps once the five other worlds were clean. The pinned GHC took 14 of 14 modules, so no module was a fault of the
+generator's. The dumps came back on 2026-12-23. Bound.stg.ae is the same bytes as quintet's (test/core/bound/quintet-hs), and
+each program's module dump is kept with its sources.sha256 in test/core/bound/bdiff/hs/PROG.
+
+`bin/core-kernel bound-diff --hs DIR` runs them. It generates the fourteen programs (`gen-list` FAMILY:SEED:COUNT:AT, named
+PREFIXhSEED) and holds each program's Haskell sources to the sums its dumps were made from. A dump of other sources is a failure
+by name. It runs the programs as one batch on the roads core and composed, as quintet runs (boundrun's `bdiff --libs`, with the
+program's module and units in quintet's place), over the library's STG (`bin/hsi libs-pack`). The compiled road is not taken,
+because their Haskell side has no packages here.
+
+The run (15:06–15:16 UTC) gave 14 programs and 28 runs with 0 faults. The Haskell side ran on corehs's evaluator (core) and on
+hsi's interpreter (composed), with 0 fallbacks. The refusal rows numbered 8, all matched: CR8-H18 2, CR8-T4 3, CR8-T13 3. The
+kept check judges the runs' rows, test/core/bound/bdiff/hs/PROG.{core,composed,refusals}.out, against the reference drawn now. It
+holds the generator's Haskell sources to the dumps' sums, and its control hs-sources (a module's sum changed) must be found. A
+generator change that moves a Haskell module fails the kept check by name, and the module is then dumped again. Haskell's traps
+are expected rows named by the import that traps.
+
+**The second round** (main's ask, 2026-12-23). Every generated header names "doc/core/SPEC.md, bound-diff" with no section
+number, so no later move of a section touches a sum. The Haskell programs draw F1's f64 NaNs like the others (§53.5 (i)): Cah1
+and Sch2 carry NaN0x7ff8000000000abc through Haskell. The fourteen modules went to main again (SHA256SUMS d9451036…), and the
+dumps came back (SHA256SUMS 3aec19a2…), each held to its module's sources. Only Cah1's and Sch2's module dumps changed, by
+their NaN literals; the other twelve changed in their sources' sums alone. The run (15:55–16:09 UTC) gave 14 programs and 28 runs
+with 0 faults, 0 fallbacks and 8 refusal rows, all matched, and its rows are the first round's byte for byte. The kept set was
+re-recorded once, for the headers (16:11 UTC). It is clean and every plant is caught by its own first fault. `bound-diff --kept`:
+ok, 41 of 41 controls (16:11:46–16:11:52 UTC). The other programs' texts changed in their headers alone (a comment), so
+the verdicts above stand for them.
+
+**The third round** (bound-diff-2-1223): the sign NaN through Haskell. The Haskell programs' only f64 NaNs are Cah1's and Sch2's,
+one each, and both were the payload. Now a Haskell program starts the NaNs' turn at seed − 1, so Cah1 keeps the payload (Haskell
+a mid hop) and Sch2 carries the sign bit (NaN0xfff8000000000001, chain 22: Haskell writes it at hop 0, OCaml checks it bit for
+bit). Only Sch2.hs changed among the fourteen modules (for-main/hs-3, SHA256SUMS f600945c…). Its dump came back from the pinned
+GHC (hs-stg-3, SHA256SUMS f4aeb2e3…) and is held to its sources; the other thirteen dumps stand. The run (16:58–17:02 UTC) gave
+14 programs and 28 runs with 0 faults, 0 fallbacks and 8 refusal rows, all matched, and its rows are the second round's byte for
+byte. In the kept set only sch2.chains and sch2.ml changed (the NaN's literal), so their digests were written again with no run.
+`bound-diff --kept`: ok, 41 of 41 controls (17:03:18–17:03:21 UTC).
+
 ## 55. Exception tables that no nesting holds (class-kept-1223)
 
 Round 1 of class-diff (§52.5) left one family of A10's refusals, `kept`: 469 rows (exc 391, mix 78), each a statement whose
 method A4 (§43) kept as repr/jvm's forms because its exception table has no nested form: two ranges that cross (222), or a row of
 an outer range before a row of a range inside it (247), where the outer catches first. Class files of other compilers and of the
-JDK's own tests have such tables (jvm_sample's legal.ae, b2j's handlers). Main's ruling (2026-12-23): a branch of its own, after
+JDK's own tests have such tables (jvm_sample's legal.ae, b2j's handlers). Main's choice (2026-12-23; built as recommended, not
+ruled by the user): a branch of its own, after
 class-diff; the code cut at the ranges' ends into intervals; a handler that covers itself (javac writes such rows for finally)
 kept; a method of many ranges copying its tables, never its code; its rows jvm.ae's own kept fixtures first, then the 469 as the
 judge (exc and mix alone); the kept check holding each program's outcome, as class-diff's (§52.3).
@@ -34458,7 +35052,7 @@ UnsupportedOperationException then read as a fault rather than a refusal by name
 class-kept's Cdexc_1, KEEP 0,2, gave `:faulty [1]` for st2's refusal, and Cdmix_29, KEEP 5, `:faulty [0]`). Now `statement-rows`
 maps statement I to the position of `stI` among the main class's statement methods (read from its class file through repr/jvm),
 so a refusal marks the row its statement holds. Nothing landed is changed by it: class-diff's kept programs have no refused row,
-and round 1 ran whole programs. Main's word (2026-12-23): built as proposed, the control below failing first.
+and round 1 ran whole programs. Built as main recommended (2026-12-23), not ruled by the user, the control below failing first.
 
 Two verbs of the judge are new or wider:
 
@@ -34509,6 +35103,7 @@ intervals' own is `undone`.
   (**built**); (b) added to class-diff-kept.ae; (c) a kept run of their own. (b) breaks that file's own premise (eleven programs,
   one a family, each HotSpot's line run as cut); (c) leaves the judge's control "the host answers yes" nothing to hold (no
   class-kept program has a host-seed row) and runs the controls twice. Recommendation: (a).
-- **CK-4** HotSpot's lines of class-kept's cut programs (ruled: main's word, 2026-12-23, HotSpot's own run, as the eleven's):
+- **CK-4** HotSpot's lines of class-kept's cut programs (built as recommended, not ruled by the user; main's choice of
+  2026-12-23: HotSpot's own run, as the eleven's):
   round 1's rows KEEP, which the statements' independence (§52.1) makes theirs, and HotSpot's run of the very class files
   printed them byte for byte (§55.3), so class-kept.hotspot stands as it was.

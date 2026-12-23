@@ -1,0 +1,59 @@
+#!/bin/bash
+# A real C program built for riscv64 from what is pinned here, for arbace.kernel.asm.real and bin/lib/core/mach-real (doc/core/SPEC.md §44.13):
+# its C compiled to assembly by the pinned clang 23.1.5 (-march=rv64gc, static, -O2), assembled with +relax by Arbace's assembler and linked,
+# relaxed, by Arbace's linker with the members it needs of the committed packs of musl 1.2.6 and compiler-rt (test/asm/rv64i/packs/, made by
+# bin/rv64i-torture). No other compiler, no download. musl's headers come from its pinned tarball, as bin/rv64i-torture's sysroot.
+# Usage: bin/lib/core/mach-real-riscv64 OUT.elf FILE.c... [-- CC-FLAG...]      ARBACE_CLANG the clang (default the oracle tier's, .tmp/llvm-23.1.5/path/clang)
+# The program then:  arbace_tool -m arbace.kernel.asm.real lower ROOT asm-riscv64 OUT.elf OUT.core      (zlib's example: 3 minutes, 3.7 GB)
+#   bin/lib/core/mach-real OUT.elf OUT.core CASES DATA --under "bin/rv64i run"      (our emulator is the reference: no riscv64 processor is here)
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/host.bash"
+. "$root/bin/lib/tools.bash"
+die() { echo "mach-real-riscv64: $*" >&2; exit 1; }
+[ $# -ge 2 ] || { sed -n '6,7s/^# //p' "$0" >&2; exit 2; }
+main=$(dirname "$(cd "$root" && realpath "$(git rev-parse --git-common-dir)")")
+clang=${ARBACE_CLANG:-$main/.tmp/llvm-23.1.5/path/clang} packs=$root/test/asm/rv64i/packs work=$root/.tmp/mach-real-riscv64
+out=$(realpath -m "$1"); shift; files=(); while [ $# -gt 0 ] && [ "$1" != -- ]; do files+=("$(realpath "$1")"); shift; done; [ $# -eq 0 ] || shift
+[ -x "$clang" ] || die "no clang at $clang"
+"$clang" --version | grep -q '^clang version 23\.1\.5\|clang version 23\.1\.5' || die "$clang is not clang 23.1.5"
+tool() { arbace_tool -m arbace.asm.riscv64.torture "$@" 2> >(grep -v 'Reflection warn\|recur arg\|Auto-boxing\|case has int' >&2); }
+mattr='["+m" "+a" "+f" "+d" "+c" "+zicsr" "+zifencei" "+relax"]'
+# assemble DIR OUT: each .s below DIR to an object of the same name below OUT; one that is refused ends it
+assemble() {
+  { echo "{:out \"$2\" :mattr $mattr :jobs 2 :files ["; (cd "$1" && find . -name '*.s' | sed 's|^\./||;s|\.s$||' | LC_ALL=C sort) | sed "s|.*|[\"&\" \"$1/&.s\"]|"; echo "]}"; } > "$2.job"
+  (cd "$1" && find . -name '*.s' | sed 's|^\./||;s|\.s$||') | while read -r f; do mkdir -p "$2/$(dirname "$f")"; done
+  tool assemble "$2.job" > "$2.rows" || return 1
+  ! grep -v ':ok' "$2.rows" >&2
+}
+# once: the packs by their pins, musl's headers by its tarball's
+key=$(cat "$packs"/clang23-{musl,rtlib}.tar.xz.sha256 "$root/test/asm/rv64i/lib/libgcc-own.s" | sha256sum | cut -c1-16)
+if [ "$(cat "$work/.ok" 2>/dev/null)" != "$key" ]; then
+  rm -rf "${work:?}"; mkdir -p "$work"/{pk/musl,pk/rt,pk/own,o/musl,o/rt,o/own,inc/bits,m}
+  (cd "$packs" && sha256sum -c --quiet clang23-musl.tar.xz.sha256 clang23-rtlib.tar.xz.sha256) >&2 || die "a pack does not match its pin"
+  tar -xJf "$packs/clang23-musl.tar.xz" -C "$work/pk/musl" && tar -xJf "$packs/clang23-rtlib.tar.xz" -C "$work/pk/rt" || die "a pack is not unpacked"
+  cp "$root/test/asm/rv64i/lib/libgcc-own.s" "$work/pk/own/"
+  tb=$main/.tmp/c1/musl/musl-1.2.6.tar.gz; [ -f "$tb" ] || tb=${CI_MUSL_TARBALL:-$main/.tmp/ci-musl/musl-1.2.6.tar.gz}
+  [ -f "$tb" ] || die "no musl tarball ($tb): bin/ci musl prepare fetches it"
+  sum=$(grep -A8 ':musl-1.2.6' "$root/test/c/corpora.edn" | sed -n 's/.*:sha256 "\([0-9a-f]*\)".*/\1/p' | head -1)
+  echo "$sum  $tb" | sha256sum -c --quiet >&2 || die "$tb does not match the pin"
+  tar -xzf "$tb" -C "$work/m" || die "$tb is not unpacked"
+  m=$work/m/musl-1.2.6; (cd "$m" && cp -r include/. "$work/inc/" && cp arch/generic/bits/*.h "$work/inc/bits/" && cp arch/riscv64/bits/*.h "$work/inc/bits/" &&
+     sed -f tools/mkalltypes.sed arch/riscv64/bits/alltypes.h.in include/alltypes.h.in > "$work/inc/bits/alltypes.h" &&
+     { cat arch/riscv64/bits/syscall.h.in; sed -n -e s/__NR_/SYS_/p < arch/riscv64/bits/syscall.h.in; } > "$work/inc/bits/syscall.h") || die "musl's headers are not made"
+  for d in musl rt own; do assemble "$work/pk/$d" "$work/o/$d" || die "$d is not assembled ($work/o/$d.rows)"; done
+  echo "$key" > "$work/.ok"
+fi
+name=$(basename "$out" .elf) p=$work/p/$(basename "$out" .elf); rm -rf "${p:?}"; mkdir -p "$p/s" "$p/o"
+for f in "${files[@]}"; do
+  s=$p/s/$(basename "$f" .c).s; [ ! -e "$s" ] || die "two files named $(basename "$f")"
+  "$clang" --target=riscv64-linux-musl -march=rv64gc -mabi=lp64d -fno-stack-protector -fno-pie -fno-pic -fno-asynchronous-unwind-tables -fno-unwind-tables -O2 -S \
+    -nostdlibinc -isystem "$work/inc" -w "$@" "$f" -o "$s" || die "$f is not compiled"
+done
+assemble "$p/s" "$p/o" || die "$name is not assembled ($p/o.rows)"
+{ echo "{:out \"$p\" :crt \"$work/o/musl/crt/crt1.o\" :no-relax false :libs ["; find "$work/o/musl/src" "$work/o/rt" -name '*.o' | LC_ALL=C sort | sed 's/.*/"&"/'; echo "\"$work/o/own/libgcc-own.o\"]"
+  echo ":programs [[\"$name\" ["; find "$p/o" -name '*.o' | LC_ALL=C sort | sed 's/.*/"&"/'; echo "]]]}"; } > "$p/link.job"
+tool link "$p/link.job" || die "$name is not linked"
+[ -s "$p/$name.elf" ] || die "$name is not linked"
+mkdir -p "$(dirname "$out")"; cp "$p/$name.elf" "$out"; chmod +x "$out"; echo "mach-real-riscv64: $out, $(stat -c %s "$out") bytes, sha256 $(sha256sum < "$out" | cut -d' ' -f1)"

@@ -1243,7 +1243,7 @@
 (def ^:dynamic *mod* nil)      ; the scope being expanded (new-node), a module's or a block's
 (def ^:dynamic *pos* [0])      ; where in it: [the item's or statement's index, then the index in what the macro call there made ...]
 (def ^:dynamic *loose* false)  ; whether the items being expanded are no scope's (an impl's, a trait's, a foreign block's)
-(def ^:dynamic *tree* nil)     ; {:asked ATOM [[CALL NODE POS ANSWER]], :exports ATOM {NAME [ENTRY]}, :memo ATOM}
+(def ^:dynamic *tree* nil)     ; {:asked ATOM [[CALL NODE POS ANSWER]], :exports ATOM {NAME [ENTRY]}, :memo ATOM, :unread ATOM: a `mod x;` whose file is not read}
 
 (defn- macro-entry [idf md]
   {:name (second idf) :decl (= false (fget md :macro_rules)) :arms (macro-arms (dump-tts->items (second (fget (fget md :body) :tokens)) nil))})
@@ -1296,6 +1296,7 @@
       Use (reduce (fn [st u] (let [u (assoc u :at pos :vis vis)] (if (:glob u) (update st :globs conj u) (update-in st [:singles (:name u)] (fnil conj []) u))))
                   st (use-leaves (second k) [] nil))
       Mod (let [nm (hname (nth k 2)) mk (nth k 3) loaded? (and (seq? mk) (= 'Loaded (first mk)))]
+            (when-not loaded? (reset! (:unread *tree*) true))
             (cond-> (assoc-in (assoc-in st [:mod-vis nm] vis) [:mods nm] (if loaded? (delay (mod-node node pos (second mk))) :unsure))
               (and loaded? (attr-of? it "macro_use")) (update :leaks conj [pos nm])))
       ExternCrate (let [[_ orig idf] k orig (if (and (seq? orig) (= 'Some (first orig))) (second orig) orig)
@@ -1589,6 +1590,9 @@
   (let [r (scoped-macro mac) nm (mac-name mac)]
     (cond (map? r) (do (when (and *tree* (not *virtual*)) (swap! (:asked *tree*) conj [mac *mod* *pos* r])) r)
           (or *virtual* (nil? *tree*)) (get @*macros* nm)
+          ;; (a glob of a module whose file is not read may bring one: std's of the name, else the file's gap, no refusal of rustc's)
+          (and (= :unsure r) @(:unread *tree*))
+          (if (std-has? nm) {:std nm} (throw (ex-info (str "expand: the macro `" nm "` may be in a file not read") {:expand true})))
           :else (throw (ex-info (str "expand: cannot find macro `" nm "` in this scope") {:expand true :refused :no-macro})))))
 
 (defn- check-asked!
@@ -1882,7 +1886,7 @@
       (reset! mark-counter 1)
       (when *virtual*
         (let [t (.-text src)] (reset! *virtual* {:sb (StringBuilder. ^String t) :lines (inc (count (filter #(= % \newline) t))) :root-src src :sites *sites*})))
-      (binding [*tree* {:asked (atom []) :exports (atom {}) :memo (atom {})} *decl-sites* (atom {})]
+      (binding [*tree* {:asked (atom []) :exports (atom {}) :memo (atom {}) :unread (atom false)} *decl-sites* (atom {})]
       (reset! *macros* (collect-user-macros crate))
       (let [items (fget crate :items)
             no-std (some #(= "no_std" (attr-name %)) (fget crate :attrs))

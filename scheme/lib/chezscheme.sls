@@ -159,6 +159,8 @@
                   / angle)
           ;; SCS4 (d), the user 2026-11-22: Chez's / and angle (its exact-zero rules), where (rnrs) gives R6RS's answers
           (rename (only (psyntax system $all) $chez-/ $chez-angle) ($chez-/ /) ($chez-angle angle))
+          ;; crops-silent-1223 (its review's T1, T2): the printer limits' check, which write, display and put-datum call once a limit is set
+          (only (psyntax system $all) $print-check!)
           (rename (only (rnrs) string->number number->string record-constructor hashtable-keys hashtable-entries) (string->number r6-string->number) (number->string r6-number->string)
                   (record-constructor r6-record-constructor) (hashtable-keys r6-hashtable-keys) (hashtable-entries r6-hashtable-entries))
           (rename (only (rnrs) fx+ fx* fx- for-each dynamic-wind open-output-file call-with-output-file with-output-to-file)
@@ -793,12 +795,67 @@
   (define enable-unsafe-application (make-parameter #f))
   (define enable-unsafe-variable-reference (make-parameter #f))
   (define enable-type-recovery (make-parameter #t))
-  (define print-radix (make-parameter 10))
+  ;; crops-silent-1223 (main's silent-limits report, ten 8; main's ruling on the review's S1): si's printer reads none of Chez's
+  ;; printer limits, so a print they would change is refused by name, an &assertion whose who is the limit: a list, vector or
+  ;; bytevector longer than print-length; one nested deeper than print-level (the outermost at depth 1; an empty vector or
+  ;; bytevector there is printed, as Chez prints it); a vector or bytevector under print-vector-length (these three write's
+  ;; alone: display prints in full, as Chez's); under print-radix an exact number
+  ;; written (displayed: one whose digits differ), a bytevector's bytes the same, and any inexact number. A box's content and a
+  ;; sublist shared by two places are checked where each stands. Every other print runs as before, and the parameters take
+  ;; Chez's values (print-vector-length any, kept as a boolean). crops-silent-1223 (its review's T1, T2): the check is the
+  ;; runtime's, called by (rnrs)'s write, display and put-datum (and so by format, printf, fprintf and pretty-print) once one of
+  ;; the four is first given a value other than its default ($print-check!); (chezscheme) exports (rnrs)'s own printers.
+  (define (count-or-false? x) (or (not x) (and (fixnum? x) (>= x 0))))
+  (define (limit-set! x) (when x ($print-check! check-print)) x)
+  (define print-radix
+    (make-parameter 10 (lambda (x) (unless (and (fixnum? x) (<= 2 x 36)) (assertion-violation 'print-radix "invalid argument" x)) (limit-set! (not (eqv? x 10))) x)))
   (define print-gensym (make-parameter #t))
-  (define print-length (make-parameter #f))
-  (define print-level (make-parameter #f))
+  (define print-length (make-parameter #f (lambda (x) (unless (count-or-false? x) (assertion-violation 'print-length "invalid argument" x)) (limit-set! x))))
+  (define print-level (make-parameter #f (lambda (x) (unless (count-or-false? x) (assertion-violation 'print-level "invalid argument" x)) (limit-set! x))))
   (define print-brackets (make-parameter #t))
-  (define print-vector-length (make-parameter #t))
+  (define print-vector-length (make-parameter #f (lambda (x) (limit-set! (and x #t)))))
+  (define (print-refuse who v) (assertion-violation who "si's printer does not carry this limit" v))
+  (define (check-print x display?)
+    ;; main's reading against the pinned Chez (F1): print-length, print-level and print-vector-length are write's alone (Chez's
+    ;; display prints in full under them); print-radix reaches display too, where a number's digits differ
+    (let ([len (and (not display?) (print-length))] [lev (and (not display?) (print-level))] [radix (print-radix)]
+          [vlen (and (not display?) (print-vector-length))])
+      (unless (and (not len) (not lev) (eqv? radix 10) (not vlen))   ; a limit set once and no longer: no walk
+       (let ([seen (make-eq-hashtable)])
+        (define (radix-differs? n) (or (not display?) (not (string=? (number->string n radix) (number->string n 10)))))
+        ;; without print-level a datum seen before was checked already (its length and contents are the same where it stands
+        ;; again); with it every place is checked, the depth bounding the walk
+        (define (first-time? x) (or lev (and (not (hashtable-ref seen x #f)) (begin (hashtable-set! seen x #t) #t))))
+        (let walk ([x x] [depth 1])
+          (let ([deep? (and lev (> depth lev))])
+            (cond
+              [(pair? x)
+               (when deep? (print-refuse 'print-level lev))
+               (when (first-time? x)
+                 (let ([chain (and (not len) (make-eq-hashtable))])   ; a cycle of cdrs ends the walk; with print-length, the count does
+                   (let loop ([p x] [n 0])
+                     (cond
+                       [(pair? p)
+                        (when (and len (>= n len)) (print-refuse 'print-length len))
+                        (unless (and chain (hashtable-ref chain p #f))
+                          (when chain (hashtable-set! chain p #t))
+                          (walk (car p) (+ depth 1))
+                          (loop (cdr p) (+ n 1)))]
+                       [(not (null? p)) (walk p (+ depth 1))]))))]
+              [(vector? x)
+               (let ([n (vector-length x)])
+                 (when (and deep? (> n 0)) (print-refuse 'print-level lev))
+                 (when vlen (print-refuse 'print-vector-length vlen))
+                 (when (and len (> n len)) (print-refuse 'print-length len))
+                 (when (first-time? x) (vector-for-each (lambda (e) (walk e (+ depth 1))) x)))]
+              [(bytevector? x)
+               (let ([n (bytevector-length x)])
+                 (when (and deep? (> n 0)) (print-refuse 'print-level lev))
+                 (when vlen (print-refuse 'print-vector-length vlen))   ; F2: Chez writes #2vu8(1) for (bytevector 1 1)
+                 (when (and len (> n len)) (print-refuse 'print-length len))
+                 (when (and (not (eqv? radix 10)) (exists radix-differs? (bytevector->u8-list x))) (print-refuse 'print-radix radix)))]
+              [(box? x) (when (first-time? x) (walk (unbox x) (+ depth 1)))]
+              [(and (number? x) (not (eqv? radix 10)) (or (inexact? x) (radix-differs? x))) (print-refuse 'print-radix radix)])))))))
 ;; SMR7: Chez's cflonum operations (the User's Guide, 8.5): a cflonum is a flonum or an inexact complex number whose parts are
   ;; flonums; each operation takes cflonums only
   (define (cflonum? x) (or (flonum? x) (and (number? x) (not (real? x)) (inexact? x))))

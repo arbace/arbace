@@ -94,6 +94,9 @@
 (def ^:private ^:dynamic *cells* "The table's cells, NAME -> TYPE." nil)
 (def ^:private ^:dynamic *kept* "The exceptions' cells that the program reads: there they are cells as any other, no flags." #{})
 (def ^:private ^:dynamic *sticky* "The exceptions' cells, of the table's :float." #{})
+(def ^:private ^:dynamic *unreturned* "Cells a function's returns are taken not to hand back (`unread-exceptions`' question); else none." #{})
+(def ^:private ^:dynamic *tiny-before*
+  "Whether a result is tiny before it is rounded (the table's :float :tininess :before, arm64's; CRS23 crs23-fpsr), else after." false)
 (defn- flag? [c] (and (or (= 'flag (*cells* c)) (*sticky* c)) (not (*kept* c))))
 (defn- wide-cell? [c] (= 'u128 (*cells* c)))
 (defn- context-of "A hook's :context, but the cells the state keeps no word of (`flag?`): the sticky exceptions a program never reads (x87's), as the flags."
@@ -144,9 +147,17 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the program: functions, and what each reads of its caller's and writes
 
-(defn- known-number "The number the expression E is, a number made one of another type among them (a register's part written: amd64's `movl`), or nil." [e]
-  (cond (integer? e) e
-        (and (seq? e) (= 'cv (first e)) (not= *mutant* :parts-unknown)) (when-let [n (known-number (nth e 2))] (m/norm (second e) n))))
+(defn- known-number "The number the expression E is, a number made one of another type among them (a register's part written: amd64's `movl`), or nil;
+  LETS {NAME NUMBER}, the instruction's own names whose numbers are known (an `xorl %eax, %eax`'s)." ([e] (known-number {} e))
+  ([lets e]
+   (cond (integer? e) e
+         (contains? lets e) (get lets e)
+         (and (seq? e) (= 'cv (first e)) (not= *mutant* :parts-unknown)) (when-let [n (known-number lets (nth e 2))] (m/norm (second e) n)))))
+
+(defn- put-bits "The number P with the W bits at AT replaced by N's lowest (a register's part written into a known whole one: musl's `movb $56, %al`)."
+  [p at w n]
+  (let [mask (if (>= (long w) 64) -1 (dec (bit-shift-left 1 (long w))))]
+    (bit-or (bit-and (long p) (bit-not (bit-shift-left mask (long at)))) (bit-shift-left (bit-and (long n) mask) (long at)))))
 
 (defn- arity-read
   "A system call's hook H where KNOWN, what is known before it in its block, gives its number: its :reads the number and the first arguments
@@ -185,7 +196,17 @@
                 (let [h (get hooks (:insn (get insns a))) ss (cond (nil? h) (instance a known) (= *mutant* :no-result) [])]
                   (if (or (nil? ss) (and (not= *mutant* :known-past-calls) (some #(= 'call (first %)) ss)))
                     {}
-                    (reduce (fn [m s] (let [m (reduce dissoc m (sets s))] (if-let [n (when (= 'set (first s)) (known-number (nth s 2)))] (assoc m (second s) n) m))) known ss))))
+                    ;; a let's number known is the instruction's own (`xorl %eax, %eax` sets EAX through one); a part written into a cell known
+                    ;; whole keeps it known (musl's __clone: `xorl %eax, %eax`, `movb $56, %al`, then the system call, CRS23 mach-real-amd64)
+                    (first (reduce (fn [[m ls] s]
+                                     (let [prev m m (reduce dissoc m (sets s))]
+                                       (case (first s)
+                                         let [m (if-let [n (when (not= *mutant* :lets-unknown) (known-number ls (nth s 2)))] (assoc ls (second s) n) ls)]
+                                         set [(if-let [n (known-number ls (nth s 2))] (assoc m (second s) n) m) ls]
+                                         put (let [[_ c at w e] s p (get prev c) n (known-number ls e)]
+                                               [(if (and p n (integer? at) (integer? w) (not= *mutant* :put-unknown)) (assoc m c (put-bits p at w n)) m) ls])
+                                         [m ls])))
+                                   [known {}] ss)))))
         stackish (when-let [{:keys [of top full]} (:stack t)] (into #{top full} (get (:arrays t) of)))
         put-in (fn [ss] (if (and stackish (some stackish (tree-seq coll? seq ss))) (simplified ss) ss))
         cache (atom {})
@@ -348,7 +369,7 @@
   "A function's instructions by the summaries SUMS {F {:in CELLS :out CELLS}}: {ADDRESS {:ss STATEMENTS :in CELLS}}, the statements without the sets
   nothing reads, :in the cells wanted before it."
   [insn {:keys [bodies] :as fs} sums entry]
-  (let [mine (:out (sums entry))
+  (let [mine (if (seq *unreturned*) (set/difference (:out (sums entry)) *unreturned*) (:out (sums entry)))
         wanted (fn [in a] (if (elsewhere? fs entry a) (after-tail sums mine a) (get in a #{})))
         one (fn [in a]
               (let [{:keys [ss end next] :as x} (insn a) [kind f] (callee fs entry end)
@@ -370,6 +391,46 @@
     (loop [in {}]
       (let [[in' r] (reduce (fn [[in r] a] (let [o (one in a)] [(assoc in a (:in o)) (assoc r a o)])) [in {}] b)]
         (if (= in in') r (recur in'))))))
+
+(defn- unread-exceptions
+  "The instructions of the program read as INSN and FS (SUMS its summaries, ROOTS its entries) whose reads of the floats' exceptions (arm64's MRS of
+  FPSR) no instruction uses: {ADDRESS #{CELL ...}}, the cells each sets from them (CRS23 crs23-fpsr's second cut, main's rule). Used is judged by
+  the functions' liveness, and what a function hands back through its returns is followed to its callers, to a fixpoint over the calls: a value
+  that reaches the return of a function whose callers are not all known (an entry, or one whose address is taken: a call through a register
+  reaches only those, `functions`' :candidates) is used. An instruction whose read is anything but a `set` keeps it."
+  [t insn fs sums roots]
+  (let [roots (set roots)
+        ;; a read for more than to accrue in the cell itself (`float-cells`)
+        reads-sticky? (fn [s] (seq (second (float-cells t [s]))))
+        callers (reduce (fn [m [g s kind f]] (update m f (fnil conj []) [g s kind])) {}
+                        (for [[g b] (:bodies fs) s b :let [x (insn s) [kind f] (callee fs g (:end x))]
+                              [kind f] (concat (when (#{:calls :tail} kind) [[kind f]]) (for [[_ f] (goes-on fs g x) :when f] [:tail f]))]
+                          [g s kind f]))
+        flows (memoize (fn [g less] (binding [*unreturned* less] (flow insn fs sums g))))
+        ;; a call through a register reaches only the candidates (`functions`), and so does the judge's mach$at in a program read as jumping through one
+        unknown? (fn [e] (or (contains? roots e) (and (not= *mutant* :candidates-known) (contains? (or (:candidates fs) #{}) e))))
+        ;; whether D, as E's return leaves it, is used by a caller: read after a call to E, or handed back by the caller in turn
+        used-back (fn used-back [e d seen]
+                    (cond (= *mutant* :returns-unfollowed) false
+                          (unknown? e) true
+                          (seen [e d]) false
+                          :else (boolean
+                                 (some (fn [[g s kind]]
+                                         (if (= kind :tail)
+                                           (used-back g d (conj seen [e d]))
+                                           (let [n (:next (insn s)) after (fn [r] (when (contains? r n) (:in (r n))))
+                                                 alone (after (flows g #{d}))]
+                                             (cond (nil? alone) true
+                                                   (contains? alone d) true
+                                                   (contains? (after (flows g #{})) d) (used-back g d (conj seen [e d]))
+                                                   :else false))))
+                                       (callers e)))))]
+    (into {} (for [[e b] (:bodies fs) a b :let [ss (:ss (insn a))]
+                   :when (and (some reads-sticky? ss) (every? #(or (not (reads-sticky? %)) (= 'set (first %))) ss))
+                   :let [ds (set (for [s ss :when (reads-sticky? s)] (second s)))]
+                   :when (and (not (some reads-sticky? (:ss ((flows e ds) a))))
+                              (or (not (some reads-sticky? (:ss ((flows e #{}) a)))) (not-any? #(used-back e % #{}) ds)))]
+               [a ds]))))
 
 (defn- settled
   "The least values of the graph CALLS {E #{F ...}} by (STEP VALUES E), each asked again when one it calls has changed, a callee before its callers
@@ -704,6 +765,7 @@
   frame's memory for 128 bits. :bits 8 bytes of it, through which a float's bits go." nil)
 (def ^:private ^:dynamic *g* "The program: {:state STATIC :offset {CELL|:ra|:resv|:resv-size BYTES} :fn {F NUMBER}}." nil)
 (def ^:private ^:dynamic *passed* "Whether the check of the statement being made, a row's trap or a store's kept check, is one already passed (`passed-checks`)." false)
+(def ^:private ^:dynamic *held* "The cells the state holds where the instruction being made ends (`held-cells`): a give of one is left out." #{})
 
 (def ^:private flat-type "A type's name in ci's nodes."
   '{i8 "i8" u8 "u8" i16 "i16" u16 "u16" i32 "i32" u32 "u32" i64 "i64" u64 "u64" i128 "s128" u128 "u128"})
@@ -1157,6 +1219,43 @@
         (if (= in in') (into {} (for [[a f] in] [a (if (= f :all) #{} f)])) (recur in'))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
+;; the cells the state already holds (mach-speed-1223): a give before a call, a host call, a return or a tail call of a cell that every path
+;; into it has given or taken back, and not set since, is left out
+
+(defn- held-step
+  "The cells the state holds after the instruction X of ENTRY's function from H before it, CELLS the function's. Its statements' sets forget theirs;
+  a call holds what it was given, but for what it may write, and what is taken back; a host call (a system call: a signal's handler may run and
+  write any cell, sigreturn may, clone's threads may) holds only what is taken back."
+  [fs sums flows entry cells mine h a x]
+  (let [{:keys [ss]} (flows a) [w x1] (:end x) {:keys [next]} x
+        h (if (= *mutant* :gives-forever) h (set/difference h (reduce into #{} (map sets ss))))]
+    (case w
+      call (let [g (if (integer? x1) x1 :any)
+                 ;; as the call takes back (`function`): nothing after a call at its function's end, which does not come back
+                 wanted (cond (ends-in-call? fs entry x) [] (elsewhere? fs entry next) (after-tail sums mine next) :else (:in (flows next)))
+                 out (set (:out (sums g)))]
+             (set/union (set/difference (set/union h (set/intersection cells (set (:in (sums g))))) out) (set/intersection cells out (set wanted))))
+      host (set/intersection cells (set (concat (:writes x1) (context-of x1))))
+      h)))
+
+(defn- held-cells
+  "The cells the state holds before each instruction of ENTRY's function, {ADDRESS CELLS}: a must walk, from those taken back at the entry when no
+  instruction of the function goes to it, else from none, as at a place a jump through a register may land on and one no instruction goes to."
+  [insn {:keys [bodies] :as fs} sums flows entry cells]
+  (let [b (vec (get bodies entry)) mine (:out (sums entry))
+        landings (set (for [a b :let [x (insn a) [w g] (:end x)] :when (and (= 'goto w) (not (integer? g))) l (:local x)] l))
+        preds (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (for [[g f] (goes-on fs entry (insn a)) :when (nil? f)] g))) {} b)
+        start (fn [a] (cond (landings a) #{}
+                            (= a entry) (if (empty? (preds a)) (set/intersection cells (set (:in (sums entry)))) #{})
+                            (empty? (preds a)) #{}
+                            :else :all))
+        meet (fn [outs] (let [known (remove #{:all} outs)] (if (seq known) (reduce set/intersection known) :all)))]
+    (loop [in (into {} (for [a b] [a (start a)]))]
+      (let [outs (into {} (for [a b :let [h (get in a)]] [a (if (= h :all) :all (held-step fs sums flows entry cells mine h a (insn a)))]))
+            in' (into {} (for [a b :let [s (start a)]] [a (if (= s :all) (meet (map outs (preds a))) s)]))]
+        (if (= in in') (into {} (for [[a h] in] [a (if (= h :all) #{} h)])) (recur in'))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
 ;; a function's command
 
 (defn- function [t insn {:keys [bodies] :as fs} sums flows entry]
@@ -1182,9 +1281,10 @@
         jumped (if (= entry (first b)) jumped (conj jumped entry))
         number (:fn *g*)
         passed (passed-checks insn fs flows entry)
+        held (held-cells insn fs sums flows entry (set cells))
         give (fn [cs] (vec (mapcat (fn [c] (let [p (cell c)]
                                              (if (vector? p) [(list 'x (list 'ew (list 'wst "u128" (state c) (list 'wld "u128" (mem p 0)))))] [(keep-word c (list 'il p))])))
-                                   (filter (set cs) cells))))
+                                   (let [cs (set cs)] (filter #(and (cs %) (not (*held* %))) cells)))))
         take-back (fn [cs] (mapv (fn [c] (to-place (cell c) (if (wide-cell? c) (list 'wld "u128" (state c)) (list 'ld "u64" (state c))))) (filter (set cs) cells)))
         target (fn [f x] (if (= f :any) (list 'call (list 'fnref (number :at)) [(list 'ai (raw x))]) (list 'fnref (number f))))
         tail (fn [f x] (concat (give (if (= *mutant* :tail-forgets-own) (:in (sums f)) (into mine (:in (sums f))))) [(keep-word :ra (list 'il ra)) (list 'x (list 'ecall (target f x) []))] ['(ret)]))
@@ -1211,7 +1311,10 @@
                     ;; a pause-like hint lets the other threads run (§44.11)
                     (when (and (:threads *g*) ((:yields *g*) x)) (yield-now))
                     (let [[ps] (checks-walk (get passed a #{}) x ss)] (mapcat (fn [s p] (binding [*passed* p] (statement s))) ss ps))
-                    (when-not (stops? x)
+                    ;; the gives at its end, but of what the state already holds (held-cells)
+                    (binding [*held* (if (= *mutant* :gives-forever) (get held a #{}) (set/difference (get held a #{}) (reduce into #{} (map sets ss))))]
+                     (vec
+                     (when-not (stops? x)
                       (case w
                         nil (go a next f)
                         ;; through a register: to a place of this function that it may hold, or to a function, but from a switch
@@ -1239,7 +1342,7 @@
                                      (give (distinct (concat (if (:clones x) (into (set (:reads x1)) (:in (sums next))) (:reads x1)) (context-of x1))))
                                      [(list 'x (list 'ecall (list 'fnref (number (:host x1))) []))]
                                      (take-back (distinct (concat (:writes x1) (context-of x1))))
-                                     (if (:noreturn x) [(trap "a system call that does not come back (exit, exit_group) came back")] (go a next f))))))))))]
+                                     (if (:noreturn x) [(trap "a system call that does not come back (exit, exit_group) came back")] (go a next f))))))))))))]
         (let [made (vec (mapcat (fn [a] (try (one a)
                                              (catch arbace.lang.ExceptionInfo e
                                                (throw (if (str/includes? (str (.getMessage e)) "at 0x") e (ex-info (str (.getMessage e) " (at " (hex a) ")") (ex-data e)))))))
@@ -1334,7 +1437,8 @@
       ['x (list 'sub 'i64 '(add i64 e n) emin)]]
      (cut 'n0 'q0 'half 'rest)
      ;; rounded to P bits it is the least normal number: not below it
-     [['tiny (if (= *mutant* :tiny-before) '(gt i64 nm n0)
+     ;; arm64's before it is rounded (the controls :tiny-before, of the others, and :tiny-after, of arm64)
+     [['tiny (if (not= (or *tiny-before* (= *mutant* :tiny-before)) (= *mutant* :tiny-after)) '(gt i64 nm n0)
                (list 'and 'u64 '(gt i64 nm n0) (no (list 'and 'u64 '(eq i64 (sub i64 nm n0) 1) (list 'eq 'u64 (list 'add 'u64 'q0 (away 'q0 'half 'rest)) (bit-shift-left 1 p))))))]
       ;; all of it falls off
       ['z (list 'if '(gt i64 n 126) w1 'z)] ['n '(if (gt i64 n 126) 126 n)]]
@@ -1435,7 +1539,7 @@
   instruction ({:insn :ops}) is a pause-like hint, which lets the other threads run. :table, the node of the holes' table: memory is all threads', so
   among threads the table stands in SHARED, past its word."
   [isa t u roots & {:keys [hooks first-fn state places code kept yields shared through holes stack] :or {first-fn 1 state 0}}]
-  (binding [*cells* (:cells t) *through* (or through *through*) *sticky* (set (:sticky (:float t)))]
+  (binding [*cells* (:cells t) *through* (or through *through*) *sticky* (set (:sticky (:float t))) *tiny-before* (= :before (:tininess (:float t)))]
     (let [{:keys [names] :as code} (assoc (or code (code-of isa u)) :places places)
           _ (when-not (and (seq roots) (every? #(get (:insns code) %) roots)) (refuse :root "no instruction at an entry: " (k/pr-data (vec roots))))
           ;; a symbol's place is entered, and a function's; one found by a cell known to be a number may be a place nothing named
@@ -1455,14 +1559,25 @@
                            register? (fn [w] (some #(let [[w' x] (:end (insn %))] (and (= w w') (not (integer? x)))) (mapcat val (:bodies fs))))]
                        (if (and (not= named whole) (register? 'goto) (or (not (register? 'call)) (= *mutant* :always-cases))) (read-as mode whole) first-read)))
           ;; how floats round is known where nothing sets it, and their exceptions are kept only where something reads them
-          [insn fs reads-of mode] (loop [mode (:mode (:float t))]
+          [insn fs :as read-floats] (loop [mode (:mode (:float t))]
                                (let [[insn fs] (read-all mode) insn (if (:stack t) (stacked t insn fs roots) insn) [ms cs] (float-cells t (for [[_ b] (:bodies fs) a b s (:ss (insn a))] s))
-                                     ;; a signal's handler reads them and sets them, in its frame
-                                     there (for [[_ b] (:bodies fs) a b :let [[w h] (:end (insn a))] :when (= w 'host) c (:context h)] c)
+                                     ;; a signal's handler reads them and sets them, in its frame (crs23-fpsr: the exceptions; crs23-mxcsr's shape)
+                                     there (when-not (= *mutant* :signal-floats-unseen) (for [[_ b] (:bodies fs) a b :let [[w h] (:end (insn a))] :when (= w 'host) c (:context h)] c))
                                      ms (into ms (filter #(contains? mode %) there)) cs (into cs (filter (set (:sticky (:float t))) there))]
-                                 (if (some #(contains? mode %) ms) (recur (reduce dissoc mode ms)) [insn fs cs mode])))
+                                 (if (some #(contains? mode %) ms) (recur (reduce dissoc mode ms)) [insn fs cs (set (filter (set (:sticky (:float t))) there)) mode])))
+          mode (nth read-floats 4)
           ;; the mode's cells that are cells only where a program sets them (:apart): elsewhere the state has no place for them, and is what it is without them
-          gone (set (filter #(contains? mode %) (:apart (:float t))))]
+          gone (set (filter #(contains? mode %) (:apart (:float t))))
+          ;; a read of the exceptions whose value no instruction uses is no read (crs23-fpsr's second cut): it leaves its cells without a value, and the
+          ;; exceptions are kept only where another reads them
+          [insn reads-of] (let [[insn _ reads-of there] read-floats
+                                unread (when (and (seq reads-of) (not= *mutant* :reads-all-used))
+                                         (binding [*kept* reads-of *pruned* (atom {})] (unread-exceptions t insn fs (summaries insn fs) roots)))]
+                            (if (empty? unread)
+                              [insn reads-of]
+                              (let [cut (fn [a x] (if-let [ds (unread a)] (update x :ss (fn [ss] (mapv #(if (and (= 'set (first %)) (ds (second %))) (list 'undef (second %)) %) ss))) x))
+                                    insn' (fn ([a] (cut a (insn a))) ([a s] (cut a (insn a s))))]
+                                [insn' (into (set there) (second (float-cells t (for [[_ b] (:bodies fs) a b s (:ss (insn' a))] s))))])))]
       (binding [*pruned* (atom {}) *kept* (case *mutant* :exceptions-local #{} :exceptions-always (set (:sticky (:float t))) reads-of)]
         (let [es (vec (sort (keys (:bodies fs))))
               sums (summaries insn fs)
