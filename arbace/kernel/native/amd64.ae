@@ -2215,8 +2215,9 @@
       (gen-move! {:r 'rdx :own false} {:r s :own true} {:c size}))))
 
 (defn- scalar-arg!
-  "A scalar argument of a parameter in memory (queue 862, ci's storeArg) at t3 + off, as arm64's: a NaN as a float the slow
-  path's; emit --scalar-half and --smem-fcvt controls."
+  "A scalar argument of a parameter in memory (queue 862, ci's storeArg) at t3 + off, as arm64's: a double rounded to a float
+  by f32-conv! (a NaN by crt's F64ToF32's bits; before native-calls-1223 an image's NaN was the slow path); emit --scalar-half
+  and --smem-fcvt (cvtsd2ss for a NaN too) controls."
   [a off {:keys [w f]} t3]
   (let [w2 (if (and (:scalar-half *abi-mutants*) (> w 1)) (quot w 2) w)]
     (ins! (list 'leaq (R 'rdx) (M t3 off)))
@@ -2225,11 +2226,10 @@
         (let [d (falloc!)]
           (fslot! :ld d (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register")))
           (if (= 4 w)
-            (if *exe* (do (f32-conv! false d d) (ins! (list 'movss (M hp 0) (XM d))))
-            (do (ins! (list 'ucomisd (XM d) (XM d)))
-                (when-not (:smem-fcvt *abi-mutants*) (jcc! "p" (slow-label!)))
-                (ins! (list 'cvtsd2ss (XM d) (XM d)))
-                (ins! (list 'movss (M hp 0) (XM d)))))
+            (do (if (and (not *exe*) (:smem-fcvt *abi-mutants*))
+                  (ins! (list 'cvtsd2ss (XM d) (XM d)))
+                  (f32-conv! false d d))
+                (ins! (list 'movss (M hp 0) (XM d))))
             (ins! (list 'movsd (M hp 0) (XM d))))
           (frelease! d))
         (do (slot-ld! 'rax (slot-of a))

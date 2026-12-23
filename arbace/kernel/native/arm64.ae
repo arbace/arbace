@@ -335,12 +335,13 @@
     (ins! (list 'fmov (D d) (X 16)))
     (deflabel! done)))
 
-(defn- ^:exe f32-move!
+(defn- f32-move!
   "The float r moved between its 32 bits and the double a slot holds, into d (r itself when own), as amd64's f32-conv!: fcvt, or for
   a NaN crt's F32ToF64 (widen) or F64ToF32 by its bits in x16 and x17 (its sign, the exponent's ones and its payload: narrowed, its top
-  23 bits, the quiet bit when they are 0), a signaling one kept signaling. An executable's alone (an image's NaN is the
-  step): a load, a store and an argument in memory are gcc's ldr s and str s, which keep the bits; a conversion or an
-  operation of the program is fcvt, the machine's (CR12-P65)."
+  23 bits, the quiet bit when they are 0), a signaling one kept signaling. An executable's (an image's load's or store's NaN is
+  the step): a load, a store and an argument in memory are gcc's ldr s and str s, which keep the bits; a conversion or an
+  operation of the program is fcvt, the machine's (CR12-P65). And an image's argument in memory, ci's storeArg (scalar-arg!;
+  native-calls-1223: before it the NaN was the call's step)."
   [widen d r]
   (let [nan (label!) done (label!)]
     (ins! (if widen (list 'fcmp (S r) (S r)) (list 'fcmp (D r) (D r))))
@@ -2601,8 +2602,9 @@
 
 (defn- scalar-arg!
   "A scalar argument of a parameter in memory (queue 862, ci's storeArg) at t3 + off: an integer's low width bytes, a double's
-  bits, a double rounded to a float (a NaN's the slow path: crt's F64ToF32 keeps its bits; an executable's by f32-move!); the window's check, else the slow
-  label. emit --scalar-half stores an integer's low half, --smem-fcvt converts a NaN too (controls)."
+  bits, a double rounded to a float by f32-move! (a NaN by crt's F64ToF32's bits, a signaling one kept signaling: before
+  native-calls-1223 an image's NaN was the slow path, the call its step); the window's check, else the slow label. emit
+  --scalar-half stores an integer's low half, --smem-fcvt converts a NaN by fcvt too, which quiets a signaling one (controls)."
   [a off {:keys [w f]} t3]
   (let [g (alloc!) w2 (if (and (:scalar-half *abi-mutants*) (> w 1)) (quot w 2) w)]
     (add-imm! g t3 off)
@@ -2612,11 +2614,9 @@
         (let [d (falloc!)]
           (fslot! 'ldr d (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register")))
           (if (= 4 w)
-            (do (if *exe*
-                  (f32-move! false d d)
-                  (do (ins! (list 'fcmp (D d) (D d)))
-                      (when-not (:smem-fcvt *abi-mutants*) (bcond! "vs" (slow-label!)))
-                      (ins! (list 'fcvt (S d) (D d)))))
+            (do (if (and (not *exe*) (:smem-fcvt *abi-mutants*))
+                  (ins! (list 'fcvt (S d) (D d)))
+                  (f32-move! false d d))
                 (ins! (list 'str (S d) (mem (X hp) (imm 0)))))
             (ins! (list 'str (D d) (mem (X hp) (imm 0)))))
           (frelease! d))
