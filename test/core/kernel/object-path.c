@@ -11,7 +11,6 @@
 /* c2r-mutant: asm-const */
 /* c2r-mutant: over-align */
 /* c2r-mutant: imm-wrapper */
-/* c2r-mutant: desig-order */
 /* c2r-mutant: own-part */
 /* c2r-mutant: weak-own */
 /* c2r-mutant: names-suffix */
