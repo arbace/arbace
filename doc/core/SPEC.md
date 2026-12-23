@@ -4772,6 +4772,19 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   The judge: b54,
   27 modules each telling which method ran, b61, b63 to b68, b75 and b77 to b84, taken, b55 to b60, b62, b69 to b74 and b76, refused (c2r_mutability_controls);
   by hand `test/core/k2/probes/callees.bash FILE...`, every body's callees beside rustc's own MIR's.
+- **What a bound, an alias and a constant's path name** (rust-traits-2-1223). *Autoderef* steps through a type parameter, a projection
+  or an opaque type by its `Deref` bound (`deref-target`; rustc_hir_analysis's autoderef.rs, `overloaded_deref_ty`): `x.len()` under
+  `X: Deref<Target = [T]>` was a loud stop. *A projection asked for while it is being normalized* is left as it is and nothing is kept of
+  the outer one (`*normalizing*`; project.rs's `ProjectionCacheEntry::InProgress`): `A::Output: Add<B, Output = A::Output>` overflowed
+  the stack. *A returned `impl`* with two bounds of one trait gives both as candidates, for the arguments or the type expected to choose
+  (`alias-bound-projection`, `alias-trait-bounds`); one was taken before, with no word. *An alias* or a projection before a variant
+  or fields (`Al::V`, `Self::W(x)`, `<En>::V`, `<u8 as Has>::E::V`) is its type's: the variant is looked up before the associated items
+  (method/mod.rs, `resolve_fully_qualified_call`; a library's enum through an alias, `Rs::Ok(x)`, and an item's type, `past-item`, beside
+  rust-diff-1223's). *A constant in a pattern* is found by what
+  its path names (`path-const`; `S::MIN..=0` was i32::MIN whatever S's, and `m::MAX` u8::MAX, with no word), a reference's not peeled
+  (pat.rs, `AdjustMode::Pass`), its value, where it is no scalar or literal, written as a pattern (`const-pattern`: literals, integer arithmetic, casts, constructors,
+  tuples, arrays, references, other constants; another refused by name: a const fn's call, a float's MIN). Left: rustc's E0658 of a
+  qualified path before a struct or tuple pattern's fields. The judge: b85 to b89b (c2r_mutability_controls).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
@@ -35556,6 +35569,7 @@ The families, each seed's test function's statements, every value it computes pu
 - **deep**: trees of depth 6 of every class whose leaves are the parameters, then a call whose 12 arguments are such trees: the register
   allocator's spills and the calls' argument areas under pressure.
 - **addr**: ptr-diff at every size (0, odd sizes, distances no size divides, negative ones) and alloca's blocks written and read.
+- **regs**: loops whose slots the native emitter's registers hold over a call, a step and a back edge (§54.8).
 
 The roads: **ci** (`flatrun --nodes`, the reference), **eval** (the evaluator, `flatrun X.core`), **go** (flatc's Go: one executable a
 family), **native-off**, **native-block**, **native-loop** (the native emitter for this host's instruction set, the register allocator
@@ -35683,6 +35697,7 @@ What the `native` lines don't see: they pin the emitter's static table (`.img.ts
 run time, and a call that leaves native code, is not counted there. Probe: c-diff-kept's unit emitted with `--no-poll` has the same
 table (379 native, 0 step, 0 refused), while 29 of its functions are refused at load and run whole on the evaluator, with equal output.
 The count at run time is native-floor's (§58), and these roads take it when that lands.
+
 ### 54.8 The regs family (judges-named-3-1223)
 
 Two plants of §54.5 were caught by nothing: `regs-no-store` only by a timeout, `regs-no-reload` by no output. The family `regs`
@@ -35698,19 +35713,27 @@ regs-1, by every road, the plants caught by an output (pinned: `caught`).
 - **Odd, `regs-no-reload`**: what the probes found. After a step the image's check (flatrun --native-check, which the loader runs)
   refuses a function that reads one of the allocator's registers (arm64's x3, x4, x15; amd64's r15, rdi) before loading it again:
   such a function runs on the evaluator, with ci's output, so the plant was caught by the check and seen by no output. The leaf
-  register (arm64's x27, amd64's r12: one more where a loop has no call) is the one the check passes: every entry from Go sets it to
-  the arena (the prologue), which the check takes for its slot's load. A loop with neither a call nor a branch, its count the
+  register (arm64's x27, amd64's r12: one more where a loop has no call) is the one the check passes here: every entry from Go sets
+  it to the arena's top (the prologue), and the first read after the step is the count's own `k + 1`, which the check takes for an
+  address on the arena (below). A loop with neither a call nor a branch, its count the
   heaviest slot (so in the leaf register) and read after the step, the accumulator written before it is read: without the loads
   the count is the arena's address and the loop ends. A branch in the loop, a call, or a static's access takes the leaf register
   away (each probed: the fault no longer shows). The output puts whether each slot is that of the same loop without the step
   (the reference), never the slot itself, an address being no run's output; six runs of the planted image gave one digest.
 
-The check's blind spot stands: on arm64 and amd64 alike (the amd64 image of regs-1 with the plant passes it, decoded on the VM),
-the prologue's load of the arena counts as the leaf slot's load. Only the regs family's odd seeds show it, by their output.
+The check's blind spot, on both instruction sets: `lostLeaf` (BACKEND-PILOT.md §32.9) knows that the leaf register holds the
+arena's top after a step, and refuses a read of it as a value there. A read as an address's base it lets pass, since the arena's
+records are written through it, and the emitter adds a constant to a slot's register by the same instruction: `leaq 1(%r12), %r12`
+(`LEA64r R12 R12 1 - 1 -`), `add x27, x27, #1`. Tried on the main host on 2026-12-23, not built in: such an instruction whose result
+is the leaf register itself counted as a read of a value. That check refuses regs-1's planted image at that instruction on amd64 and
+on arm64, and passes the four images of regs-0 and regs-1 without a plant. With it in the loader the function runs on the evaluator,
+so no output shows `regs-no-reload` any more: the kept list must then hold the plant by the check's refusal.
 
-The amd64 host's kept run is not made here: its pins of regs-0 and regs-1 (the same lines as arm64's, the image's tables and the
-plants' outputs, unconfirmed there) and its native-floor rows (`flat-diff native-off|native-loop regs-0|regs-1 :amd64`, none yet)
-are the amd64 host's.
+On the amd64 host (2026-12-23, main 168baa38eb merged): every shared pin is made as pinned, the images' counts and the two catching
+digests too, and both plants are caught by an output, six runs of each planted image one digest: regs-0 differs in the accumulator, the
+value of both arms and the value over the call, regs-1 in both of its comparisons with the reference. regs-1's planted image passes
+the check (4 functions of 4), regs-0's with `regs-no-reload` is refused for rdi. The native-floor rows are recorded.
+`regs-no-store` on regs-1 still ends in a timeout, which is why the list runs it on regs-0 alone.
 
 ## 55. Exception tables that no nesting holds (class-kept-1223)
 
