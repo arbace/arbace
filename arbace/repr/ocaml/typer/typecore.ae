@@ -68,16 +68,6 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Constants
 
-(defn- parse-int [^String s]
-  (let [s (str/replace s "_" "")
-        neg (str/starts-with? s "-") s (if neg (subs s 1) s)
-        [radix digits] (cond (or (str/starts-with? s "0x") (str/starts-with? s "0X")) [16 (subs s 2)]
-                             (or (str/starts-with? s "0o") (str/starts-with? s "0O")) [8 (subs s 2)]
-                             (or (str/starts-with? s "0b") (str/starts-with? s "0B")) [2 (subs s 2)]
-                             :else [10 s])
-        n (.longValue (java.math.BigInteger. ^String digits (int radix)))]
-    (if neg (- n) n)))
-
 ;; An integer literal as ocamlc reads it (ocaml-5.5.0's utils/misc.ml Int_literal_converter over runtime/ints.c's parse_intnat, and
 ;; caml_int64_of_string for int64): a literal with its own minus (an expression's or a pattern's -N, the parser's mkuminus) is read
 ;; as it is; any other is read as -S and negated, so that max + 1 is allowed and wraps to the minimum (PR#4210). Decimal digits are
@@ -104,20 +94,25 @@
   (or (int-literal s nbits)
       (type-error (str "Integer literal exceeds the range of representable integers of type " ty))))
 
+;; Typecore.constant's Unknown_literal: a suffix no type has (0x is 0 with x, 1.5l)
+(defn- unknown-modifier [s m]
+  (type-error (str "Unknown modifier " m " for literal " s m)))
+
 (defn constant
   "Typecore.constant: [const type-fn]"
   [c]
-  (let [d (:pconst_desc c)]
+  (let [d (:pconst_desc c)
+        modifier (fn [] (let [x (d 2)] (cond (nil? x) nil (number? x) (char x) (string? x) (first x) :else x)))]
     (case (d 0)
-      :Pconst_integer (case (let [x (d 2)] (cond (nil? x) nil (number? x) (char x) (string? x) (first x) :else x))
+      :Pconst_integer (case (modifier)
                         nil [[:int (int-constant (d 1) 63 "int")] ty/type-int]
                         \l [[:int32 (int-constant (d 1) 32 "int32")] ty/type-int32]
                         \L [[:int64 (int-constant (d 1) 64 "int64")] ty/type-int64]
                         \n [[:nativeint (int-constant (d 1) 64 "nativeint")] ty/type-nativeint]
-                        [[:int (parse-int (d 1))] ty/type-int])
+                        (unknown-modifier (d 1) (modifier)))
       :Pconst_char [[:char (int (d 1))] ty/type-char]
       :Pconst_string [[:string (d 1)] ty/type-string]
-      :Pconst_float [[:float (d 1)] ty/type-float])))
+      :Pconst_float (if (modifier) (unknown-modifier (d 1) (modifier)) [[:float (d 1)] ty/type-float]))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Environment helpers
