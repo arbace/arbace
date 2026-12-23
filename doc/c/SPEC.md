@@ -2474,29 +2474,31 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   descriptor Go does not poll (one `fcntl` made blocking) is waited on to the write's end, a limit. The limits: more than 1
   MiB readable before the fault, and where TamaGo has no raw descriptor, crt sends the whole pages of the buffer (pipeFault).
   A `writev` gathers at most `MAX_RW_COUNT` (0x7ffff000) bytes, Linux's cap of a write's total (no row: two GiB).
-- **A read at end of file and O_NONBLOCK**: a read at end of file answers 0 before it looks at its buffer, one with no writable
-  byte too (a pipe with no writer, `/dev/null`; read-eof-no-room-run); with no writable byte and bytes to give, a pipe's read
-  answers `EFAULT` and leaves them to the description's next read, a `dup`'s too (`poll` readable), as Linux's pipe_read leaves
-  a chunk it cannot copy; a file's position is given back, a standard input redirected from a file's too (stdin-no-room-run, its
-  input `stdin-no-room.stdin`: bin/ci check runs a ci-run row with `test/c/run/NAME.stdin` when there, else an empty file).
+- **A read at end of file and O_NONBLOCK**: a read at end of file answers 0 before it looks at its buffer, one with no
+  writable byte too (a pipe with no writer, `/dev/null`; read-eof-no-room-run); with no writable byte and bytes to give, a
+  pipe's read answers `EFAULT` and leaves them to the description's next read, a `dup`'s too (`poll` readable), as Linux's
+  pipe_read leaves a chunk it cannot copy, the next read taking as many as it asks (crt keeps a whole turn's, 64 KiB, whatever
+  the refused read asked: pipe-efault-keep-run; emu-protect-1223's reading, where the next read gave the 16 refused bytes
+  alone); a file's position is given back, a standard input redirected from a file's too (stdin-no-room-run, its input
+  `stdin-no-room.stdin`: bin/ci check runs a ci-run row with `test/c/run/NAME.stdin` when there, else an empty file).
   `O_NONBLOCK` (by `open`, `pipe2`, `fcntl`'s `F_SETFL`, `ioctl`'s `FIONBIO`) is kept by `read`, `readv`, `write` and `writev`
   of a description whose host I/O may block (a pipe, a terminal, a socket): `-1` `EAGAIN` where they would wait, a full pipe's
-  write after the bytes that fit (nonblock-pipe-run), through one host call that never waits on the host file's own descriptor;
-  `writev` of such a description is one write of its iovecs gathered, so that their sum decides `PIPE_BUF`'s all or nothing and
-  the count (writev-nonblock-run). The flag is the host description's too, as Linux keeps one flag on the description a child
-  process shares (the review of b0cac56b92, F4): crt sets it when the program's changes (`F_SETFL`, `FIONBIO`) and when a child
-  starts, and takes a host descriptor's number through Go's RawConn, never Go's `Fd`, which made the description blocking for
-  good (a child's start, `flock`, `fcntl`'s locks, `mmap`: the read then waited); a child sees the parent's flag and the parent
-  a child's pipe EAGAIN at once (nonblock-child-run), and Rust's `Command::output()` waits in `poll` (read2-spawn-run). The
-  flag is set and cleared on any host file crt holds, a standard stream's too, through RawConn (Go's `Fd` changes nothing on a
-  file Go never made non-blocking: the review of b291726ef9, F6, a standard input left non-blocking; stdin-flag-run). The
-  limits: rv64i's and a64i's children start by Go's `os.StartProcess`, which makes their descriptions blocking (crt sets the
-  flag again at its next read that keeps it), and that belt races a child that clears the flag on the shared description
-  itself (bash's sh_unset_nodelay_mode on its standard input): crt's flag still on, its next read that keeps it sets the
-  host's again behind the child, whose reads then answer EAGAIN, where Linux's parent would find the flag off (crt reads the
-  host's `F_GETFL` only to set it again: the review of b291726ef9); bytes left by an `EFAULT` are crt's own, which a child
-  process sharing the pipe does not see; a standard stream crt holds as a reader or a writer (not a host file) still waits;
-  and where TamaGo has no raw descriptor the flag is not kept.
+  write after the bytes that fit (nonblock-pipe-run), through one host call that never waits on the host file's own
+  descriptor; `writev` of such a description is one write of its iovecs gathered, so that their sum decides `PIPE_BUF`'s all
+  or nothing and the count (writev-nonblock-run). The flag is the host description's too, as Linux keeps one flag on the
+  description a child process shares (the review of b0cac56b92, F4): crt sets it when the program's changes (`F_SETFL`,
+  `FIONBIO`) and when a child starts, and takes a host descriptor's number through Go's RawConn, never Go's `Fd`, which made
+  the description blocking for good (a child's start, `flock`, `fcntl`'s locks, `mmap`: the read then waited); a child sees
+  the parent's flag and the parent a child's pipe EAGAIN at once (nonblock-child-run), and Rust's `Command::output()` waits in
+  `poll` (read2-spawn-run). The flag is set and cleared on any host file crt holds, a standard stream's too, through RawConn
+  (Go's `Fd` changes nothing on a file Go never made non-blocking: the review of b291726ef9, F6, a standard input left
+  non-blocking; stdin-flag-run). The limits: rv64i's and a64i's children start by Go's `os.StartProcess`, which makes their
+  descriptions blocking (crt sets the flag again at its next read that keeps it), and that belt races a child that clears the
+  flag on the shared description itself (bash's sh_unset_nodelay_mode on its standard input): crt's flag still on, its next
+  read that keeps it sets the host's again behind the child, whose reads then answer EAGAIN, where Linux's parent would find
+  the flag off (crt reads the host's `F_GETFL` only to set it again: the review of b291726ef9); bytes left by an `EFAULT` are
+  crt's own, which a child process sharing the pipe does not see; a standard stream crt holds as a reader or a writer (not a
+  host file) still waits; and where TamaGo has no raw descriptor the flag is not kept.
 - **poll, ppoll, select and pselect** (poll-pipe-run) ask the host of each descriptor whose host I/O may block (its host
   file's own descriptor, a poll that does not wait): `POLLIN`, `POLLOUT`, `POLLHUP` when the writer is gone, `POLLERR` on a
   write end with no reader; a read's pending bytes (kept by an `EFAULT`, or a thread's read that has ended) are readable at
