@@ -4512,6 +4512,7 @@ output). An uncaught exception's or panic's way out is held by its error output 
 | runtime/thread-throw | an exception out of a std::thread | 134 | 950 |
 | gxx-dg-run tls/thread_local12e | a thread_local object | 0 | 7 |
 | gxx-dg-run eh/ctor-fntry1, eh/uncaught4, inherit/virtual15, init/array66, ubsan/vptr-1 | a rethrow, uncaught_exception, virtual bases, a throwing array new, RTTI | 0 | 91 to 391 |
+| runtime/hello | `<iostream>`, std::map, std::sort, exceptions of the program and of the library, RTTI, exception_ptr | 0 | 895 |
 | Rust eval/panics | panics caught with their payloads, a hook, exit(3) | 3 | 823 |
 | Rust eval/unwind | drops while unwinding, a panic out of main | 101 | 1,009 |
 | samples/io | `<iostream>`, std::vector, `<algorithm>` | 0 | 486 |
