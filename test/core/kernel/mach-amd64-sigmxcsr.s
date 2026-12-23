@@ -1,7 +1,6 @@
 # crs23-signals-1223 (doc/core/SPEC.md §44.10): amd64's twin of arm64's sigfpcr: a handler (SA_SIGINFO) that sets MXCSR's RC to toward zero
 # (bits 13-14) in its FXSAVE area (the ucontext's fpregs pointer at 224, MXCSR at its 24): Linux gives the program that MXCSR after rt_sigreturn.
-# 1.5 converted by cvtsd2si is then 1, not 2. No cell holds MXCSR, so the flat run traps by its name (mach$deliver). On this processor: exit 0,
-# or the step
+# 1.5 converted by cvtsd2si is then 1, not 2 (§46.9). Exit 0, or the step
 # exit: 0
 	.text
 	.globl	_start

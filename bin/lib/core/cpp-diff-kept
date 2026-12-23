@@ -1,0 +1,78 @@
+#!/bin/bash
+# The kept C++ programs on the core's own roads (doc/core/SPEC.md §51): test/core/kernel/cpp-diff-kept.ll, the module the crop's own
+# front end gives for test/cpp/codegen/core-kept.cpp, raised to its node program and its flat unit, run by ci's interpreter, the
+# unit's evaluator and the native emitter's image, each run's output cpp-diff-kept.gxx's.
+# Then a control a road, whose run must differ: the node program, the unit and the image with the checksum's multiplier changed.
+# The module is recorded and not made here, since the front end takes half a minute to load and `bin/cppi codegen-gen` judges it on
+# that sample: the module's first line is the digest of the forms it was printed from, which must be the sample's recorded one.
+# The tools' host and the two Go interpreters alone: no Python, no compiler of C++ and no C++ runtime (the wide runs,
+# bin/lib/core/cpp-diff, use them).
+# Usage: bin/core-kernel cpp-diff --kept    Writes .tmp/core-kernel/cpp-diff-kept. Exit 1 when a run is not as it must be
+#        bin/core-kernel cpp-diff --record  makes the module again (after bin/cppi codegen-gen --record), run by nothing
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"
+cd "$root" || exit 1
+ulimit -c 0
+export GOMEMLIMIT=${GOMEMLIMIT:-2GiB} REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn}
+kw=$root/.tmp/core-kernel/cpp-diff-kept src=test/cpp/codegen/core-kept.cpp mod=$root/test/core/kernel/cpp-diff-kept.ll want=$root/test/core/kernel/cpp-diff-kept.gxx bad=0 t0=$(date +%s)
+flat_exe=$root/.tmp/core-flat/flatrun cirun=$root/.tmp/ci/cirun
+case $(uname -m) in x86_64) isa=amd64 ;; *) isa=arm64 ;; esac
+rm -rf "${kw:?}"; mkdir -p "$kw/nodes" "$kw/m" "$kw/gen"
+digest() { awk '$2 == "core-kept" { print $1 }' "$root/test/cpp/codegen/forms.sha256"; }
+if [ "${1:-}" = --record ]; then
+  . "$root/bin/lib/repr-cpp/sysroot.bash"; cpp_sysroot > "$kw/build" 2>&1 || { cat "$kw/build" >&2; exit 1; }
+  printf '%s\tc++23\t%s\t\n' "$root/$src" "$kw/gen" > "$kw/list"
+  arbace_tool -m arbace.cpp.codegen gen-batch "$kw/list" > "$kw/gen.log" 2>&1 < /dev/null
+  [ -f "$kw/gen/gen.ll" ] && [ ! -f "$kw/gen/gen.refused" ] ||
+    { echo "cpp-diff --record: no module: $(cat "$kw/gen/gen.refused" 2> /dev/null || tail -1 "$kw/gen.log")" >&2; exit 1; }
+  d=$(sha256sum < "$kw/gen/forms.ae" | cut -d' ' -f1)
+  [ "$d" = "$(digest)" ] || { echo "cpp-diff --record: the forms are not forms.sha256's of core-kept: bin/cppi codegen-gen --record first" >&2; exit 1; }
+  { echo "; test/cpp/codegen/core-kept.cpp, forms $d"; cat "$kw/gen/gen.ll"; } > "$mod"; echo "recorded $mod"; exit 0
+fi
+d=$(sed -n '1s/^; .*, forms //p' "$mod")
+[ -n "$d" ] && [ "$d" = "$(digest)" ] ||
+  { echo "   FAIL cpp-diff kept: the module is of the forms $d, forms.sha256 has $(digest) (bin/core-kernel cpp-diff --record)"; exit 1; }
+. "$root/bin/lib/repr-c/sysroot.bash"; c_sysroot || exit 1
+. "$root/bin/lib/crops/musl-hold.bash"; ci_musl_hold || exit 1
+"$root/bin/ci" cirun-build --ensure > "$kw/build" 2>&1 || { cat "$kw/build" >&2; exit 1; }
+"$root/bin/lib/core/flat-build" --ensure > "$kw/build" 2>&1 || { cat "$kw/build" >&2; exit 1; }
+printf 'kept\t%s\n' "$mod" > "$kw/modules.tsv"
+arbace_tool -p "$root/test" -m arbace.kernel.llvm.native units "$root" "$kw" "$kw/modules.tsv" 2 $isa > "$kw/units.log" 2>&1 < /dev/null
+[ "$(cut -f1,2 "$kw/units.tsv" 2> /dev/null)" = $'kept\tok' ] && [ -s "$kw/nodes/kept.img" ] ||
+  { echo "   FAIL cpp-diff kept: no unit: $(cat "$kw/units.tsv" 2> /dev/null || tail -1 "$kw/units.log")"; exit 1; }
+k=$kw/nodes/kept
+# the controls' texts: the multiplier 0x100000001b3 of the programs' checksum, 1099511628211
+for x in nodes core; do
+  sed 's/\b1099511628211\b/1099511628213/g' "$k.$x" > "$kw/m/kept.$x"
+  ! cmp -s "$k.$x" "$kw/m/kept.$x" || { echo "   FAIL cpp-diff kept: the checksum's multiplier is not in kept.$x"; bad=1; }
+done
+# (an image's: the instruction's bytes with its form and text, since the loader gives a function whose bytes and form disagree to the
+# evaluator; arm64 makes the number in several words, so there two values in one register, --regs-share)
+if [ $isa = amd64 ]; then cw=differs
+  sed '/1099511628211/{s/b301000000010000/b501000000010000/;s/1099511628211/1099511628213/g}' "$k.img" > "$kw/m/kept.img"
+  ! cmp -s "$k.img" "$kw/m/kept.img" || { echo "   FAIL cpp-diff kept: the checksum's multiplier is not in kept.img"; bad=1; }
+else cw=faults
+  arbace_tool -m arbace.kernel.native emit "$k.core" "$kw/m/kept.img" --isa $isa --regs loop --regs-share > "$kw/emit.log" 2>&1 < /dev/null ||
+    { echo "   FAIL cpp-diff kept: no image: $(tail -1 "$kw/emit.log")"; bad=1; }
+fi
+# run NAME WANT CMD...: WANT equal, differs (it ran to its end, status 0, and printed another answer) or faults (the machine
+# code stopped by the evaluator's own fault line): a tool that does not run is no caught control
+run() {
+  local n=$1 w=$2 st v; shift 2
+  budget_run st 60 "$kw/$n.err" "$@" < /dev/null > "$kw/$n.out"
+  v="ended with status $st"
+  if [ "$st" = 0 ]; then cmp -s "$kw/$n.out" "$want" && v=equal || v=differs; elif grep -q '^flatrun: fault: ' "$kw/$n.err"; then v=faults; fi
+  if [ "$v" = "$w" ]; then echo "   ok   $n: $v"
+  else echo "   FAIL $n: $v, not $w (status $st; $(diff "$want" "$kw/$n.out" | sed -n '2p;/^>/{p;q}' | tr '\n' ' ')$(grep -m1 . "$kw/$n.err" | cut -c1-160))"; bad=1; fi
+}
+run ci equal "$cirun" "$k.nodes"
+run eval equal "$flat_exe" "$k.core"
+run native equal "$flat_exe" --native "$k.img" "$k.core"
+run control-ci differs "$cirun" "$kw/m/kept.nodes"
+run control-eval differs "$flat_exe" "$kw/m/kept.core"
+run control-native $cw "$flat_exe" --native "$kw/m/kept.img" "$k.core"
+echo "core.kernel cpp-diff kept: $(wc -l < "$want") lines of g++'s on ci, eval and native, 3 controls: $([ $bad = 0 ] && echo "as they must be" || echo FAIL) ($(( $(date +%s) - t0 )) s)"
+exit $bad
