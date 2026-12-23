@@ -16,6 +16,8 @@
 #     find the write (x/.tmp/tmp inside the scratch directory, never /): a judge that passes it fails the test.
 #  5. tmpdir.bash refuses a TMPDIR that is not absolute, is /, or is missing outside the checkout (status 2, nothing made), run
 #     through a real caller, bin/llvmi (leftovers-1222 row 43 and its review)
+#  6. each pin library that writes "$TMPDIR/..." sourced by hand with TMPDIR unset makes sure of TMPDIR (tmpdir.bash): the
+#     checkout's .tmp/tmp, nothing written outside it
 # Seconds. Usage: test/gate/root-guard-test.bash
 set -u
 here=$(cd "$(dirname "$0")/../.." && pwd)
@@ -159,6 +161,22 @@ call "$c/x/.tmp/deep/tmp"
 # the pin libraries keep no guard of their own (tmpdir.bash's is the one)
 grep -l 'arbace_work_dir [a-z-]*-pin.bash' "$here"/bin/lib/*/*-pin.bash > /dev/null 2>&1 && no "a pin library keeps a TMPDIR guard of its own" \
   || ok "the pin libraries rely on tmpdir.bash's TMPDIR"
+
+# 6. the pin libraries (bin/lib/*/*-pin.bash that write "$TMPDIR/...") sourced by hand with TMPDIR unset: each makes sure of TMPDIR
+#    itself through tmpdir.bash (the checkout's .tmp/tmp), so its .err files never go to / (main's host held /apk-pin.err,
+#    gcc-pin.err, llvm-pin.err, rustc-pin.err). Sourced from a fabricated checkout whose bin is the checkout's; its *_pin_path
+#    called only when TMPDIR came out set inside it (a library that left it unset fails here, never writes under /)
+p6=$S/pins; mkdir -p "$p6/x/.git" "$p6/cwd"; ln -s "$here/bin" "$p6/x/bin"
+lsb=$(ls -a / 2>&1)
+for lib in $(grep -lF '"$TMPDIR/' "$here"/bin/lib/*/*-pin.bash); do
+  rel=${lib#$here/}; fn=$(grep -oE '^[a-z_]+_pin_path\(\)' "$lib" | head -1); fn=${fn%()}
+  got=$(cd "$p6/cwd" && unset TMPDIR && root=$p6/x && . "$p6/x/$rel" > /dev/null 2>&1 && echo "${TMPDIR:-unset}" \
+        && case ${TMPDIR:-} in "$p6/x/"*) [ -z "$fn" ] || "$fn" > /dev/null 2>&1 ;; esac)
+  if [ "$(head -1 <<< "$got")" = "$p6/x/.tmp/tmp" ] && [ -d "$p6/x/.tmp/tmp" ]; then ok "$rel sourced with TMPDIR unset: TMPDIR the checkout's .tmp/tmp${fn:+ ($fn run)}"
+  else no "$rel sourced with TMPDIR unset: TMPDIR '$(head -1 <<< "$got")', not the checkout's .tmp/tmp"; fi
+done
+[ -z "$(ls -A "$p6/cwd")" ] && [ "$(ls -a / 2>&1)" = "$lsb" ] && ok "the pin libraries wrote nothing outside the checkout (its cwd, /)" \
+  || no "the pin libraries wrote outside the checkout: $(ls -A "$p6/cwd" | head -3 | tr '\n' ' ')"
 
 [ "$(ls -la /.tmp 2>&1)" = "$slash_before" ] && ok "/.tmp as it was: $slash_before" || no "/.tmp changed: $(ls -la /.tmp 2>&1)"
 echo "root-guard-test: $n checks, $bad failed"
