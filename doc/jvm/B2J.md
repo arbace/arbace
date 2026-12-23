@@ -184,7 +184,9 @@ its `<init>` call becomes `(C. args)` into a temporary that replaces every copy 
   the class itself is called on the cast receiver (the method resolved is the one selected, JVMS 6.5); a superclass's or a
   superinterface's method becomes the receiver's call of a private helper `b2j$super$N` the class gains, whose body is the
   forms' `super` call (`I/super` for an interface): invokespecial selects from the current class's superclass (ACC_SUPER),
-  as `super` does.
+  as `super` does. The class's own method that a subclass may override (jvm-left-1223; no javac writes it: a private method
+  or `invokevirtual` instead), on `this` too, is called by a private copy `b2j$own$N` of it the class gains, as the forms call
+  an overridable method by the receiver's class.
 
 ## 5. invokedynamic and dynamic constants
 
@@ -194,7 +196,7 @@ forms; any other bootstrap is refused (`:indy`, `:condy`).
 | bootstrap | lifted as |
 |---|---|
 | `StringConcatFactory.makeConcatWithConstants`, `makeConcat` | `(java-str ...)`, the recipe's constants as text, each argument by its descriptor |
-| `LambdaMetafactory.metafactory`, `altMetafactory` | `(let [c0 captured ...] (lambda FI ^R [^P p0 ...] call))`, the implementation called by its kind (static, virtual, interface, special, `new`), LambdaMetafactory's conversions (boxing, unboxing, widening, casts); altMetafactory's marker interfaces and `Serializable` as an intersection type |
+| `LambdaMetafactory.metafactory`, `altMetafactory` | `(let [c0 captured ...] (lambda FI ^R [^P p0 ...] call))`, the implementation called by its kind (static, virtual, interface, special, `new`; a special one of another class than the site's, `WrongMethodTypeException` at the call, `Rt/special`: the handle's receiver is the site's class, jvm-left-1223), LambdaMetafactory's conversions (boxing, unboxing, widening, casts); altMetafactory's marker interfaces and `Serializable` as an intersection type |
 | `ObjectMethods.bootstrap` | `toString`, `hashCode`, `equals` written out (ObjectMethods' rules: `Simple[a=1, b=2]`, `31 * h + hash`, `Float.compare`/`Double.compare`, `Objects.equals`) |
 | `SwitchBootstraps.typeSwitch`, `enumSwitch` | `arbace.jvm.b2j.Rt/typeSwitch`, `enumSwitch` (the loader's switchIndex; a primitive class label by JEP 455's exactness) |
 | `arbace/lang/KeywordInvokeSite.bootstrap` (the frozen jar) | `(RT/get x (RT/keyword ns name))` |

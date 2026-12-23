@@ -324,6 +324,24 @@
           (swap! *super-helpers* assoc k {:name hn :form form})
           hn))))
 
+(defn- own-special
+  "The name of the method invokespecial selects (JVMS 6.5) for method name desc of the class being lifted itself: its own when no
+  subclass can override it (private, final, or the class final), else a private copy of it the class gains (klass/lift-class
+  lifts it from *super-helpers*' :copy), as the forms call an overridable method by the receiver's class; the superclass's
+  (super-helper!) when the class only inherits it."
+  [name desc]
+  (let [[_ {:keys [access super]} :as c] (peer (mget :class))
+        [_ m] (some (fn [[_ m :as x]] (when (and (= name (:name m)) (= desc (:desc m))) x)) (sym-items c (quote methods)))
+        k [:own name desc]]
+    (cond
+      (and m (or (pos? (bit-and (long access) 0x0010)) (pos? (bit-and (long (:access m)) 0x0012)))) (t/member-name name)
+      (nil? *super-helpers*) (refuse :invokespecial "invokespecial of the class's own method " name desc ", which a subclass may override")
+      (nil? m) (super-helper! super name desc false)
+      :else (or (get-in @*super-helpers* [k :name])
+                (let [hn (str "b2j$own$" (count @*super-helpers*))]
+                  (swap! *super-helpers* assoc k {:name hn :copy [name desc]})
+                  hn)))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; resolution (doc/jvm/B2J.md, "Members the world lacks"): the JVM resolves a member at the instruction (JVMS 5.4.3), the Java
 ;; forms' analyzer when the class is defined; a site whose member neither the classes lifted with it (*peers*) nor the world
@@ -596,10 +614,13 @@
                 me (mget :class)]
             (push-result sim (list* (with-tags (symbol (str (t/class-sym me)) (str "." hn)) params) (cast-ref r (t/internal->desc me)) args) ret))
 
-          (not= (:e r) 'this) (refuse :invokespecial "invokespecial on another receiver than this, of a method the class neither declares private nor inherits")
-
+          ;; the class's own method, on this or another receiver: the one resolved, never a subclass's overriding it
           (own? owner)
-          (push-result sim (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name name))) params) 'this args) ret)
+          (let [hn (own-special name desc)]
+            (push-result sim (list* (with-tags (symbol (str (t/class-sym owner)) (str "." hn)) params)
+                                    (if (= (:e r) 'this) 'this (cast-ref r (t/internal->desc owner))) args) ret))
+
+          (not= (:e r) 'this) (refuse :invokespecial "invokespecial on another receiver than this, of a method the class neither declares private nor inherits")
 
           (= h :imethod)
           (push-result sim (list* (symbol (str "." (t/member-name name))) (symbol (str (t/class-sym owner)) "super") args) ret)
@@ -904,11 +925,17 @@
                6 (list* (with-tags (member-sym owner mname) mps) cargs)
                (5 9) (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name mname))) mps)
                             (conv (first recv) (second recv) (t/internal->desc owner)) cargs)
-               7 (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (t/member-name mname))) mps)
-                        (conv (first recv) (second recv) (t/internal->desc owner)) cargs)
+               ;; an invokespecial handle's receiver is the caller's class: one naming a superclass's or an interface's method is
+               ;; called by the metafactory with that class's type, WrongMethodTypeException at the call (Rt/special)
+               7 (if (own? owner)
+                   (list* (with-tags (symbol (str (t/class-sym owner)) (str "." (own-special mname mdesc))) mps)
+                          (conv (first recv) (second recv) (t/internal->desc owner)) cargs)
+                   (list (quote arbace.jvm.b2j.Rt/special) (t/class-sym (mget :class)) (t/class-sym owner) mdesc))
                8 (list* (with-tags (symbol (str (t/class-sym owner) ".")) mps) cargs)
                (refuse :indy "a lambda's implementation of kind " kind))
-        call-ret (if (= (long kind) 8) (t/internal->desc owner) mret)
+        call-ret (cond (= (long kind) 8) (t/internal->desc owner)
+                       (and (= (long kind) 7) (not (own? owner))) object-desc
+                       :else mret)
         body (if (= iret "V") call (conv call call-ret iret))
         lam (list 'lambda fi (with-meta (vec (map (fn [p d] (with-meta p {:tag (t/desc-sym d)})) ps ips)) {:tag (t/desc-sym iret)})
                   body)]
