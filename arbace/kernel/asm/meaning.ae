@@ -453,30 +453,47 @@
               st (range (quot (long (first (types t))) 8))))
     (assoc-in st [:mem p] (norm t v))))
 
+(def ^:private reservation-block
+  "Whether a write touches the bytes a plain write to which, between a load-exclusive and its store-exclusive, makes `run` refuse the
+  store: the Arm ARM's local monitor marks an IMPLEMENTATION DEFINED granule (CTR_EL0.ERG, at most 2 KB, aligned), and whether a write
+  of the same PE inside it clears the monitor is IMPLEMENTATION DEFINED (this processor clears it for a byte 8 past the marked ones;
+  rv-crs23-a8b, finding 1). So the block is the largest granule's, the 2 KB-aligned one holding the marked address, and a write counts
+  when any of its bytes is in it. The one place this rule is written. [RESERVED BITS]: the marked address and size; [A N]: the write's
+  address and bytes."
+  (fn [[r bits] [a n]]
+    (let [g (bit-and (long r) -2048)] (and (< (long a) (+ g 2048)) (< g (+ (long a) (long n)))))))
+
 (defn- exclusive-exact
   "CRS23 A8b: what one thread's reservation (A9's `reserved`, :reserved) leaves to the implementation, refused by name so that `run` is
   exact (rv-crs23-a9 phase 2, P2-3). While a reservation is held: a store-exclusive to another address, or of another size than the
   load-exclusive that made it (its bits kept beside it, :reserved-size), the Arm ARM's CONSTRAINED UNPREDICTABLE; and one after a plain
-  store, an rmw or a cas that wrote a marked byte (:reserved-touched), where whether the monitor clears is IMPLEMENTATION DEFINED. A
-  store-exclusive with no reservation fails, as `reserved` says. The statement S of the state ST, before `run` takes it: [ST S], a reserve
-  access whose value goes to the zero register, (do E), taken as a temporary's, which A9's `run` refuses (\"no reserve-load\"). EV: run's
-  evaluation, a cell read as it was before the statements."
+  write (st, which dc zva and the pair stores are too, atomic-store, rmw, cas) any of whose bytes is in the reservation's block
+  (`reservation-block`), :reserved-touched, where whether the monitor clears is IMPLEMENTATION DEFINED; a write inside a when or a
+  while, whose address is not known before it runs, is taken as touching. A write wholly outside the block keeps the reservation, and so
+  does a load. A store-exclusive with no reservation fails, as `reserved` says. The statement S of the state ST, before `run` takes it:
+  [ST S], a reserve access whose value goes to the zero register, (do E), taken as a temporary's, which A9's `run` refuses (\"no
+  reserve-load\"). EV: run's evaluation, a cell read as it was before the statements."
   [ev st s]
   (let [s (if (and (seq? s) (= 'do (first s)) (seq? (second s)) ('#{reserve-load reserve-store} (first (second s))))
             (list 'let (list 'tmp ::zero) (second s))
             s)
         e (first (filter #(and (seq? %) ('#{reserve-load reserve-store} (first %))) (tree-seq seq? seq s)))
-        ;; a write of a T at an address: [T ADDRESS]
-        w (when (and (seq? s) (contains? st :reserved) (:reserved-size st))
+        held (and (seq? s) (contains? st :reserved) (:reserved-size st))
+        writes? (fn [x] (and (seq? x) ('#{st atomic-store rmw cas} (first x))))
+        ;; a write of a T at an address: [T ADDRESS]; :unknown inside a when or a while
+        w (when held
             (case (first s)
               st [(nth s 1) (nth s 2)]
               atomic-store [(nth s 1) (nth s 3)]
+              (when while) (when (some writes? (tree-seq seq? seq (nnext s))) :unknown)
               (some #(when (seq? %) (case (first %) rmw [(nth % 2) (nth % 4)] cas [(nth % 1) (nth % 3)] nil)) (tree-seq seq? seq s))))
-        bytes (fn [t] (quot (long (first (types t))) 8))
         done #(dissoc % :reserved-size :reserved-touched)]
     [(cond (or (:trap st) (:goes st)) st
-           w (let [[t p] w a (long (ev st p)) r (long (:reserved st))]
-               (if (and (< a (+ r (quot (long (:reserved-size st)) 8))) (< r (+ a (long (bytes t))))) (assoc st :reserved-touched true) st))
+           (= w :unknown) (assoc st :reserved-touched true)
+           w (let [[t p] w]
+               (if (reservation-block [(:reserved st) (:reserved-size st)] [(ev st p) (quot (long (first (types t))) 8)])
+                 (assoc st :reserved-touched true)
+                 st))
            (= s '(reserve-clear)) (done st)
            (nil? e) st
            (= 'reserve-load (first e)) (-> st (assoc :reserved-size (first (types (second e)))) (dissoc :reserved-touched))
@@ -487,7 +504,7 @@
                          (not= bits (:reserved-size st))
                          (refuse :exclusive "a store-exclusive of another size than its load-exclusive (constrained unpredictable)")
                          (:reserved-touched st)
-                         (refuse :exclusive "a store-exclusive after a plain store to its marked bytes (implementation defined: whether the monitor clears)")
+                         (refuse :exclusive "a store-exclusive after a plain write in its reservation's 2 KB block (implementation defined: whether the monitor clears)")
                          :else (done st))))
      s]))
 

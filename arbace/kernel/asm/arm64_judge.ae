@@ -576,10 +576,18 @@
 
 (def ^:private between
   "What a pair's block runs between its load and its store, by kind, after a CLREX that opens every block (so that no block's monitor is
-  another's): :none, nothing (the store is done, 0); :clrex, CLREX (not done, 1); :alone, the store with no load before it (not done, 1);
-  :store, a plain STRB of WZR to the marked address, which the Arm ARM leaves IMPLEMENTATION DEFINED (whether the local monitor is
-  cleared). The first three are compared as every state is; :store is asked and its answers reported, not compared (§47.7)."
-  [:none :clrex :alone :store])
+  another's): :none, nothing; :clrex, CLREX; :alone, the store with no load before it; :twice, the store-exclusive twice (the Arm ARM
+  clears the local monitor at every store-exclusive, done or not, so the second is not done); :load, LDRB of WZR 8 past the marked
+  address; :outside, STURB of WZR 256 below the base, wholly outside the reservation's 2 KB block. And the writes after which `run`
+  refuses the store by name (meaning's `reservation-block`, IMPLEMENTATION DEFINED): :store, STRB of WZR at the marked address; :near,
+  8 past it; :straddle, STUR of XZR from 4 below the block, its last bytes in it. Each kind's outcome is pinned, `pinned-kinds`."
+  [:none :clrex :alone :twice :load :outside :store :near :straddle])
+
+(def ^:private pinned-kinds
+  "Each kind's outcome by the statements, pinned apart from the processor: the last store-exclusive's status, or :refused by name
+  (refusal's :between). Every pair is drawn N times in each kind pinned: a kind left out of `between`, or a block that gives another
+  outcome, fails (rv-crs23-a8b, finding 2)."
+  {:none 0 :clrex 1 :alone 1 :twice 1 :load 0 :outside 0 :store :refused :near :refused :straddle :refused})
 
 (def ^:private mismatched
   "Store-exclusives `run` refuses by name, not run: [LOAD STORE WHY], the store of another size than the load, or at another address
@@ -590,18 +598,20 @@
 (def ^:private refusal
   {:size "exclusive: a store-exclusive of another size than its load-exclusive (constrained unpredictable)"
    :address "exclusive: a store-exclusive to another address than its load-exclusive's (constrained unpredictable)"
-   :store "exclusive: a store-exclusive after a plain store to its marked bytes (implementation defined: whether the monitor clears)"})
+   :between "exclusive: a store-exclusive after a plain write in its reservation's 2 KB block (implementation defined: whether the monitor clears)"})
 
 (defn- run-each
-  "What the statements of each instruction in turn (SSS) leave of the state S: a refusal or a trap ends it."
-  [sss s]
+  "What the statements of each instruction in turn (SSS) leave of the state S, with the bytes EXTRA (zeros, the scratch page's below the
+  state's memory) too: a refusal or a trap ends it."
+  [sss s extra]
   (reduce (fn [e ss] (if (or (:refused e) (:trap e)) (reduced e)
                          (try (m/run ss e) (catch arbace.lang.ExceptionInfo x (if (:asm/class (ex-data x)) (reduced {:refused (.getMessage x)}) (throw x))))))
-          (assoc (dissoc s :memory) :bytes (byte-map (:memory s))) sss))
+          (assoc (dissoc s :memory) :bytes (merge (zipmap extra (repeat 0)) (byte-map (:memory s)))) sss))
 
 (defn- pair-case
   "One state of the pair LOAD, STORE with KIND between: {:insn NAME :pair [LOAD STORE KIND] :ops :status CELL :states [[STATE LEFT BYTES {}]]},
-  NAME `LOAD+KIND+STORE`; or nil when no draw allows one. MOVE: the store's base another register, 16 past the load's (:address)."
+  NAME `LOAD+KIND+STORE`; or nil when no draw allows one. MOVE: the store's base another register, 16 past the load's (:address). The
+  status register is never the zero register, so that every block's status is pinned."
   [t seed load store kind k move]
   (loop [tries 0]
     (when (< tries 40)
@@ -611,25 +621,34 @@
                         b2 (when move (pick r (vec (remove #{base 'SP 'XZR} (registers "GPR64")))))
                         so (assoc so (dec (count so)) (or b2 base))
                         cells (fn [ops] (set (map #(cell-of t %) ops)))
-                        insns (concat [["CLREX" [15]]] (when-not (= kind :alone) [[load lo]])
-                                      (case kind :clrex [["CLREX" [15]]] :store [["STRBBui" ['WZR base 0]]] nil) [[store so]])
-                        sss (mapv (fn [[i o]] (m/instance t i o nil {:pc 0 :next 4})) insns)
-                        big (if (> (long (access-size store)) (long (access-size load))) [store so] [load lo])]
-                    (when (and (not-any? #{'X28 'W28} (concat lo so))
-                               ;; the load's destinations not its base, nor the moved base
-                               (not-any? (cells [base b2]) (map #(cell-of t %) (butlast lo)))
-                               (not-any? #(some (fn [x] (= 'refuse (first x))) %) sss))
-                      (when-let [s (state t r {:insn (first big) :ops (second big)})]
-                        (let [s (if b2 (assoc s (cell-of t b2) (+ (long (get s (cell-of t base))) 16)) s)]
-                          {:insn (str load "+" (name kind) "+" store) :pair [load store kind] :ops [lo so] :status (cell-of t (first so))
-                           :states [[s (run-each sss s) (vec (mapcat (fn [[i o]] (a/encode-insn i o nil nil)) insns)) {}]]}))))
+                        big (if (> (long (access-size store)) (long (access-size load))) [store so] [load lo])
+                        s (when (and (not-any? #{'X28 'W28} (concat lo so)) (not= 'WZR (first so))
+                                     ;; the load's destinations not its base, nor the moved base
+                                     (not-any? (cells [base b2]) (map #(cell-of t %) (butlast lo))))
+                            (state t r {:insn (first big) :ops (second big)}))
+                        bv (when s (long (get s (cell-of t base))))
+                        mid (when s
+                              (case kind :clrex [["CLREX" [15]]] :load [["LDRBBui" ['WZR base 8]]] :outside [["STURBBi" ['WZR base -256]]]
+                                    :store [["STRBBui" ['WZR base 0]]] :near [["STRBBui" ['WZR base 8]]]
+                                    :straddle [["STURXi" ['XZR base (- (long scratch) 4 (long bv))]]] nil))
+                        extra (when s (case kind :outside [(- (long bv) 256)] :straddle (range (- (long scratch) 4) scratch) nil))
+                        insns (concat [["CLREX" [15]]] (when-not (= kind :alone) [[load lo]]) mid [[store so]] (when (= kind :twice) [[store so]]))
+                        sss (when s (mapv (fn [[i o]] (m/instance t i o nil {:pc 0 :next 4})) insns))]
+                    (when (and s (not-any? #(some (fn [x] (= 'refuse (first x))) %) sss))
+                      (let [s (if b2 (assoc s (cell-of t b2) (+ (long bv) 16)) s)]
+                        {:insn (str load "+" (name kind) "+" store) :pair [load store kind] :ops [lo so] :status (cell-of t (first so))
+                         ;; first a read of the block's last word into XZR, no statement: its code page mapped before the load-exclusive, since a
+                         ;; fault's return between the pair (the page's first fetch) clears the monitor
+                         :states [[s (run-each sss s extra) (vec (concat (a/encode-insn "LDRXl" ['XZR (count insns)] nil nil) (mapcat (fn [[i o]] (a/encode-insn i o nil nil)) insns))) {}]]})))
                   (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) nil (throw e))))]
         (or res (recur (inc tries)))))))
 
 (defn- pairs-judged
-  "The exclusive pairs of INSNS (nil: all; a pair's load, store, its name, or CLREX for :clrex), N states each kind, in an executable of
-  their own: {:bad [[WHO CASE STATE DIFFERENCES] ...] :cases N :store {WHO {STATUS COUNT}} :refused [[NAME OK GOT] ...]}. A plain store
-  between is refused by the statements, by name, and the processor's and a64i's answers, the store-exclusive's status, are counted."
+  "The exclusive pairs of INSNS (nil: all; a pair's load, store, its name, or CLREX for :clrex), N states of each kind of `between`, in
+  an executable of their own: {:bad [[WHO CASE STATE DIFFERENCES] ...] :cases N :answers {KIND {WHO {STATUS COUNT}}} :pinned [[NAME OK
+  GOT] ...]}. A kind whose store `run` refuses is not compared; the processor's and a64i's answers there, the store-exclusive's status,
+  are counted. :pinned holds what fails `pinned-kinds` (a block's outcome, a pair drawn other than N times in a kind) and the mismatched
+  stores' refusals."
   [t insns n seed work a64i]
   (let [want? (fn [l s kind] (or (nil? insns) (some #{l s (str l "+" (name kind) "+" s)} insns) (and (= kind :clrex) (some #{"CLREX"} insns))))
         cs (vec (for [[l s] exclusive-pairs kind between :when (want? l s kind) k (range n) :let [c (pair-case t seed l s kind k false)] :when c] c))
@@ -637,14 +656,20 @@
         status (when (seq cs) (write-executable exe cs) (run-both exe work a64i))
         outs (when (seq cs) (cond-> [[:processor (buffer (str exe ".native.out"))]] a64i (conj [:a64i (buffer (str exe ".a64i.out"))])))
         rows (for [[k c] (map-indexed vector cs) :let [[s e] (first (:states c))] [who b] outs] [who c s e (read-state b k)])
-        store? #(= :store (nth (:pair %) 2))
-        answers (reduce (fn [m [who c _ _ got]] (if (store? c) (update-in m [who (get got (:status c) :zr)] (fnil inc 0)) m)) {} rows)
-        refused (vec (concat (for [[l s why] mismatched :when (want? l s why) :let [c (pair-case t seed l s why 0 (= why :address))]]
-                               (let [got (:refused (second (first (:states c))))] [(or (:insn c) (str l "+" (name why) "+" s)) (= got (refusal why)) got]))
-                             (for [c cs :when (store? c) :let [got (:refused (second (first (:states c))))]]
-                               [(:insn c) (= got (refusal :store)) got])))]
-    {:bad (vec (for [[who c s e got] rows :when (not (store? c)) :let [dd (differs e got)] :when (seq dd)] [who c s dd]))
-     :cases (count cs) :store answers :refused refused :status (mapv second status)}))
+        kind-of #(nth (:pair %) 2)
+        refused? #(= :refused (get pinned-kinds (kind-of %)))
+        answers (reduce (fn [m [who c _ _ got]] (if (refused? c) (update-in m [(kind-of c) who (get got (:status c) :zr)] (fnil inc 0)) m)) {} rows)
+        outcome (fn [c] (let [e (second (first (:states c)))] (if (:refused e) (if (= (:refused e) (refusal :between)) :refused (:refused e)) (get e (:status c)))))
+        drawn (frequencies (map :pair cs))]
+    {:bad (vec (for [[who c s e got] rows :when (not (refused? c)) :let [dd (differs e got)] :when (seq dd)] [who c s dd]))
+     :cases (count cs) :answers answers
+     :pinned (vec (concat (for [c cs :let [o (outcome c) want (get pinned-kinds (kind-of c) ::none)] :when (not= o want)]
+                            [(:insn c) false (str (pr-str o) ", pinned " (pr-str want))])
+                          (for [[l s] exclusive-pairs [kind _] pinned-kinds :when (want? l s kind) :let [d (get drawn [l s kind] 0)] :when (not= d n)]
+                            [(str l "+" (name kind) "+" s) false (str d " blocks drawn, not " n)])
+                          (for [[l s why] mismatched :when (want? l s why) :let [c (pair-case t seed l s why 0 (= why :address))]]
+                            (let [got (:refused (second (first (:states c))))] [(or (:insn c) (str l "+" (name why) "+" s)) (= got (refusal why)) got]))))
+     :status (mapv second status)}))
 
 (defn judge
   "The table's records INSNS (nil: all; a name LOAD+KIND+STORE an exclusive pair's) judged with V choices of operands and N states each,
@@ -787,7 +812,7 @@
         opts {:insns (seq insns) :v (parse-long v) :n (parse-long n) :seed (parse-long seed) :work work :a64i (when-not (= a64i "-") a64i) :traps? true :faults? true :pairs? true}
         {:keys [choices states traps none gaps status bad records pairs] [asked probed] :faults} (judge t opts)
         stopped (remove nil? (map (fn [who st] (when-not (contains? #{0 nil} st) (str who " ended with " st))) ["the processor" "a64i" "the processor (the pairs)" "a64i (the pairs)"] status))
-        refused-bad (remove second (:refused pairs))
+        refused-bad (remove second (:pinned pairs))
         [fresh stale] (pinned root none gaps)
         ;; a run of some records leaves the others' pins unmet: only a whole run says a pin is stale
         stale (when-not (seq insns) stale)
@@ -802,10 +827,10 @@
       (doseq [[insn ys] (sort-by key (group-by (comp :insn second) bs)) :let [[_ c s dd] (first ys)]]
         (println "     " insn (k/pr-data (:ops c)) (count ys) (k/pr-data dd))))
     (when pairs
-      (let [[st other] ((juxt filter remove) #(str/includes? (first %) "+store+") (:refused pairs))]
-        (println "   exclusive pairs:" (:cases pairs) "blocks (§47.7); a plain store between:" (count (filter second st)) "of" (count st)
-                 "refused by name; the store-exclusive's status there (:zr to the zero register), this processor's and a64i's:" (k/pr-data (:store pairs)))
-        (doseq [[nm ok got] (concat other (remove second st))] (println (str "   " (if ok "ok  " "FAIL") " refused by name: " nm ": " got)))))
+      (let [fails (remove second (:pinned pairs))]
+        (println "   exclusive pairs:" (:cases pairs) "blocks (§47.7), each kind's outcome as pinned but" (count fails)
+                 "; where run refuses the store, the store-exclusive's status, this processor's and a64i's:" (k/pr-data (:answers pairs)))
+        (doseq [[nm ok got] (:pinned pairs)] (println (str "   " (if ok "ok  " "FAIL") " pinned: " nm ": " got)))))
     (doseq [w stopped] (println "   FAIL" w))
     (doseq [[nm what ok dd] cs] (println (str "   " (if ok "ok  " "FAIL") " control " nm ": " what ": " dd)))
     (println (str "core.asm arm64 meaning: " records " records, " choices " instructions, " states " states and " traps " that trap; "
