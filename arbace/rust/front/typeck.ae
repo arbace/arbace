@@ -1431,9 +1431,40 @@
         kids (fn [m] (for [ch (:children (get (:mods c/*std*) m)) :when (= "Trait" (:kind ch))] (:path ch)))]
     (set (concat (kids pre) (module-use-traits)))))
 
-(defn- traits-in-scope
-  "The traits a method call may name: the crate's own, then std's in scope (*scope-traits*)"
+;; rust-traits-1223: a call's traits in scope are resolve's at that place (its *trait-scopes*, a node's :scope); a node without (a
+;; library's file, a desugaring's call) keeps the crate's all and std's crate-wide
+(declare subtraits-first)
+(def ^:dynamic *call-scope* nil)
+(def ^:dynamic *refuse-calls*
+  "Within a run with no record (build's *refuse-unresolved*): a name two traits in scope give is E0034, one no trait in scope gives E0599"
+  false)
+(defn- refuse-call! [what] (throw (ex-info what {:what what :refused (keyword (str/lower-case (subs what 0 5)))})))
+
+(def ^:private trait-uids-cache (atom nil))
+(defn- trait-of-key "The trait of a scope's KEY: a std path, or the id of the crate's whose node has the :uid" [k]
+  (if (string? k)
+    (c/loc k)
+    (let [ds (c/defs) v @trait-uids-cache
+          m (if (and v (identical? ds (first v))) (second v)
+                (let [m (into {} (for [d ds :when (= "Trait" (:kind d))] [(:uid (:node d)) (:id d)]))] (reset! trait-uids-cache [ds m]) m))]
+      (get m k))))
+
+(defn- scoped-traits
+  "The traits of *call-scope* that have the item NM: the enclosing impl's trait first (traits_in_scope's current_trait)"
   [nm]
+  (distinct
+   (filter #(and % (trait-item % nm))
+           (concat (for [g c/*scope* :let [d (:def g)] :when (and (number? d) (str/starts-with? (str (:kind (c/def-of d))) "Impl"))]
+                     (first (second (try (c/impl-header d) (catch Throwable _ nil)))))
+                   (map trait-of-key (:traits *call-scope*))
+                   ;; (what is not followed: any of the crate's may be in scope; two that apply are then refused, none is guessed)
+                   (when (:unsure *call-scope*) (for [d (c/defs) :when (= "Trait" (:kind d))] (:id d)))))))
+
+(defn- traits-in-scope
+  "The traits a method call may name: *call-scope*'s, else the crate's own, then std's in scope (*scope-traits*)"
+  [nm]
+  (if *call-scope*
+   (scoped-traits nm)
   (distinct
    (concat (for [d (c/defs) :when (= "Trait" (:kind d)) :when (trait-item (:id d) nm)] (:id d))
            (for [p (or *scope-traits* (keys (:traits c/*si*)))
@@ -1445,7 +1476,49 @@
                  :when (and (number? d) (str/starts-with? (str (:kind (c/def-of d))) "Impl"))
                  :let [tp (first (second (try (c/impl-header d) (catch Throwable _ nil))))]
                  :when (and (string? tp) (some #(= nm (first %)) (:items (get (:traits c/*si*) tp))))]
-             tp))))
+             tp)))))
+
+(defn- trait-name [tr] (if (number? tr) (binding [c/*in-value* true] (c/print-def-path tr [])) (str tr)))
+
+(defn- shadowing?
+  "Whether the crate has #![feature(supertrait_item_shadowing)], with which a subtrait's item shadows its supertraits'"
+  [] (boolean (some (fn [a] (some #{"supertrait_item_shadowing"} (:toks a))) c/*crate-attrs*)))
+
+(defn- one-trait
+  "Of the traits TRS the one whose item NM (try-tr TR) gives, its bindings kept (consider_candidates): of two the crate's own beside
+  std's (std's may be unstable, which rustc passes over; where it is not, rustc's E0034 is missed), else E0034; without a scope the first"
+  [nm trs try-tr]
+  (if (or (nil? *call-scope*) (empty? (rest trs)))
+    (some try-tr trs)
+    (let [ok (vec (filter (fn [tr] (let [s (snapshot) o (when *obligations* @*obligations*) r (try-tr tr)]
+                                     (rollback! s) (when *obligations* (reset! *obligations* o)) (boolean r)))
+                          trs))
+          own (filterv number? ok)
+          ok (if (and (seq own) (shadowing?)) (subtraits-first ok) ok)]
+      (cond (empty? ok) nil
+            (and *refuse-calls* (next own) (not (shadowing?)))
+            (refuse-call! (str "E0034: multiple applicable items in scope: `" nm "` of " (str/join " and " (map #(str "`" (trait-name %) "`") own))))
+            :else (try-tr (if (shadowing?) (first ok) (or (first own) (first ok))))))))
+
+(defn- one-clause
+  "The method NM that a clause of CLS gives (TRY-CL CL), its bindings kept: clauses of two of the crate's traits that give it are E0034"
+  [nm try-cl cls]
+  (if (nil? *call-scope*)
+    (some try-cl cls)
+    (let [by (reduce (fn [m cl] (let [tr (first (second cl)) s (snapshot) r (when (= :trait (first cl)) (try-cl cl))]
+                                  (rollback! s) (if (and r (not (contains? m tr))) (assoc m tr cl) m)))
+                     (array-map) cls)]
+      (when (seq by) (one-trait nm (keys by) (fn [tr] (try-cl (get by tr))))))))
+
+(defn- seen-item?
+  "Whether the item DEF of an inherent impl of the crate is visible in the body being checked: `pub`, else within its impl's module
+  (`pub(..)` is taken as seen); a private one is no candidate (push_candidate)"
+  [def]
+  (or (nil? *call-scope*) (not (number? def))
+      (let [d (c/def-of def) up (fn [id] (iterate #(some-> % c/def-of :parent) id)) mod? #(let [x (c/def-of %)] (or (:module x) (= 0 (:id x))))]
+        (or (some? (:vis (:node d)))
+            (let [m (first (filter mod? (up def)))]
+              (some #(= m %) (take-while some? (up (or c/*module* 0)))))))))
 
 (defn- alias-trait-bound-args
   "RF13e: a projection's item bound of TR (std's from its interface): the bound's trait arguments at the projection's
@@ -1532,7 +1605,7 @@
                            (let [s2 (snapshot)]
                              (if (try-unify self u)
                                (if-let [[def k] (impl-item ip nm)]
-                                 (or (when (#{"AssocFn"} k) (try-def def args)) (do (rollback! s2) nil))
+                                 (or (when (and (#{"AssocFn"} k) (seen-item? def)) (try-def def args)) (do (rollback! s2) nil))
                                  (do (rollback! s2) nil))
                                nil)))
                          (concat (local-impls false nil u)
@@ -1543,12 +1616,16 @@
      ;; or not (`self.0.fmt(f)` under `T: fmt::Debug` with only the module `fmt` imported), Self the parameter
      (let [st (shallow t)]
        (when (#{:param :proj} (first st))
-         (some (fn [cl]
+         (one-clause nm
+               (fn [cl]
                  (when (and (= :trait (first cl)) (= st (shallow (first (second (second cl))))))
                    (let [[tr targs] (second cl) s (snapshot)]
                      (when-let [[def k] (trait-item tr nm)]
                        (or (when (= "AssocFn" (str k)) (try-def def (vec targs))) (do (rollback! s) nil))))))
-               (concat (param-env)
+               ;; (rust-traits-1223: a projection's bounds are no inherent candidates: their traits must be in scope)
+               (concat (if (and *call-scope* (= :proj (first st)))
+                         (let [in (set (traits-in-scope nm))] (filter #(and (= :trait (first %)) (in (first (second %)))) (param-env)))
+                         (param-env))
                        ;; a projection's item bounds (`self.0.hash(state)` on `<T as DiscriminantKind>::Discriminant: Hash`),
                        ;; their supertraits too, Self the projection
                        (when (= :proj (first st))
@@ -1559,7 +1636,7 @@
                                                    b bs :when (= 'trait (head b))]
                                                [:trait [(nth b 1) (erase (c/subst (mapv c/sty->ty (nth b 2)) (vec sargs)))]])))
                                bounds (into bounds (mapcat (fn [cl] (trait-supers (second cl))) bounds))]
-                           (for [cl bounds :when (= :trait (first cl))]
+                           (for [cl bounds :when (and (= :trait (first cl)) (or (nil? *call-scope*) (some #{(first (second cl))} (traits-in-scope nm))))]
                              (let [[tr as] (second cl)] [:trait [tr (vec (cons st (rest as)))]]))))))))
      ;; queue 600 (C6): a trait object's principal and its supertraits (assemble_inherent_candidates_from_object), in scope
      ;; or not: std's panicking default_hook's `err.write_fmt(..)` on `&mut dyn io::Write`, Write not imported there
@@ -1578,7 +1655,8 @@
                      (distinct seen)))))))
      ;; traits in scope (assemble_extension_candidates_for_trait): Self a fresh variable, the method's self type unified
      ;; with the adjusted receiver, then `Self: Trait` proven (an impl, or a parameter's bound)
-     (some (fn [tr]
+     (one-trait nm (traits-in-scope nm)
+           (fn [tr]
              (let [s (snapshot)]
                (if-let [[def k] (trait-item tr nm)]
                  (let [targs (fresh-args tr)
@@ -1601,8 +1679,7 @@
                                   ok)))
                      (do (when (and *obligations* (> (count targs) 1)) (swap! *obligations* conj [:trait [tr targs]])) r)
                      (do (rollback! s) nil)))
-                 nil)))
-           (traits-in-scope nm)))))
+                 nil)))))))
 
 (defn- probe-method
   "probe_op: the receiver's autoderef steps, each by value, then &, then &mut: [def args sig adjustments]"
@@ -1653,6 +1730,35 @@
             shadowed? (fn [t] (some #(and (not= % t) (contains? (get sups %) t)) trs))]
         (into (vec (remove shadowed? trs)) (filter shadowed? trs))))))
 
+(defn- one-of-paths
+  "The item NM of a type-relative path on T by a trait (TRY-TR TR): a parameter's by its clauses, a trait object's by its own trait, in
+  scope or not, before the traits in scope"
+  [t nm try-tr]
+  (if (nil? *call-scope*)
+    (some try-tr (subtraits-first (traits-in-scope nm)))
+    (let [st (shallow t) has (fn [trs] (distinct (filter #(trait-item % nm) trs)))]
+      (or (case (first st)
+            :param (one-trait nm (has (for [cl (param-env) :when (and (= :trait (first cl)) (= st (shallow (first (second (second cl))))))] (first (second cl)))) try-tr)
+            :dyn (when-let [[ptr] (:principal (second st))] (one-trait nm (has (loop [todo [ptr] seen []] (if-let [d (first todo)] (recur (into (vec (rest todo)) (remove (set (conj seen d)) (supertraits-of d))) (conj seen d)) seen))) try-tr))
+            nil)
+          (one-trait nm (traits-in-scope nm) try-tr)))))
+
+(defn- not-in-scope!
+  "F's answer in SCOPE; where it has none and every trait would give one: E0599, or with a record that one (as before)"
+  [scope t nm f]
+  (if (nil? scope)
+    (f)
+    (or (binding [*call-scope* scope] (f))
+        (let [s (snapshot) r (f)]
+          (if (and r *refuse-calls*)
+            (let [d (second (if (= :fndef (first r)) r [nil (first r)])) tr (cond (number? d) (:parent (c/def-of d)) (string? d) (c/path-parent d))]
+              (rollback! s)
+              (when (and (number? tr) (str/starts-with? (str (:kind (c/def-of tr))) "Impl"))
+                (refuse-call! (str "E0624: `" nm "` of `" (print-fact-ty t) "` is private")))
+              (refuse-call! (str "E0599: no `" nm "` found for `" (print-fact-ty t) "` in the current scope"
+                                 (when tr (str " (`" (trait-name tr) "` has one, which is not in scope)")))))
+            r)))))
+
 (defn probe-assoc-fn
   "A type-relative value path's definition (`Vec::new`, `String::from`, `i32::MAX`): an inherent impl's function or
   constant (its type), else a trait's for the type"
@@ -1660,7 +1766,7 @@
   (or (some (fn [[ip args self _]]
               (let [s (snapshot)]
                 (if (try-unify self t)
-                  (if-let [[def k] (impl-item ip nm)]
+                  (if-let [[def k] (when-let [i (impl-item ip nm)] (when (seen-item? (first i)) i))]
                     (cond (= "AssocFn" k) (let [own (drop (count args) (fresh-args def))]
                                             ;; queue 600e (slice 31e): an impl parameter its where clause's projection alone
                                             ;; determines (gimli's `impl<R, Offset> LineInstruction<R, Offset> where R:
@@ -1692,7 +1798,8 @@
                   nil)))
             (concat (local-impls false nil t)
                     (for [ip (inherent-paths t)] (std-impl-instance ip))))
-      (some (fn [tr]
+      (one-of-paths t nm
+            (fn [tr]
               (when-let [[def k] (trait-item tr nm)]
                 (if (and (str/starts-with? (str k) "AssocConst") (or (number? def) (get (:consts c/*si*) def)))
                   ;; a trait's associated constant for the type: its declared type with Self the type (RF13c: std's
@@ -1720,8 +1827,7 @@
                     (rollback! s)
                     (when ok
                       (when *obligations* (swap! *obligations* conj [:trait [tr targs]]))
-                      [:fndef def (into targs (drop (count targs) (fresh-args def)))]))))))
-            (subtraits-first (traits-in-scope nm)))))
+                      [:fndef def (into targs (drop (count targs) (fresh-args def)))])))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Coercion (coercion.rs: identity, never to any, reborrows, unsizing behind references)
@@ -1999,7 +2105,7 @@
          (when (and (#{:ext :local} (first r)) (#{"Struct" "Enum" "Union"} (nth r 2)))
            (let [raw [:adt (second r) (fresh-args (second r))]]
              (when *user-self* (reset! *user-self* raw))
-             (probe-assoc-fn [:adt (second r) (fresh-args (second r))] (:ident (peek segs)))))))
+             (not-in-scope! (:scope path) raw (:ident (peek segs)) #(probe-assoc-fn [:adt (second r) (fresh-args (second r))] (:ident (peek segs))))))))
     ;; (queue 566 (C6 L1): or a longer one whose prefix is no ADT, an alias: `libc::c_int::MAX`, the prefix's partial resolution
     ;; at its span, std's READ_LIMIT)
     (when (>= (count segs) 2)
@@ -2035,7 +2141,7 @@
                                         [:adt (second st) (fresh-args (second st))]
                                         bty))))]
         (when (and bty (not (#{:err :unknown} (first bty))))
-          (or (probe-assoc-fn bty (:ident (peek segs)))
+          (or (not-in-scope! (:scope path) bty (:ident (peek segs)) #(probe-assoc-fn bty (:ident (peek segs))))
               ;; an enum's variant through a type (`Self::Auto`, an alias's): its constructor or its value
               (let [st (shallow bty) nm (:ident (peek segs))]
                 (when (and (= :adt (first st)) (number? (second st)))
@@ -3053,7 +3159,7 @@
           :type-relative (let [_ (doseq [l (ty-consts (:qself e))] (anon-const! l true))
                                bt (body-ty (:qself e))]
                            (let [ac (atom nil)
-                                 t (or (when-not (#{:err :unknown} (first bt)) (binding [*assoc-const* ac] (probe-assoc-fn bt (:ident (:seg e))))) [:unknown])]
+                                 t (or (when-not (#{:err :unknown} (first bt)) (binding [*assoc-const* ac] (not-in-scope! (:scope (:path (:qself e))) bt (:ident (:seg e)) #(probe-assoc-fn bt (:ident (:seg e)))))) [:unknown])]
                              (when (and *extra* @ac (not= :fndef (first t))) (note! e :named-const @ac))
                              (when (and *extra* (= :fndef (first t)))
                                (let [ip (impl-item-of (second t))]
@@ -3096,7 +3202,7 @@
                        ;; path's, its turbofish applied
                        (when (and (nil? tr) (= 1 (count segs)) (not (#{:err :unknown} (first bt))))
                          (binding [*assoc-const* (atom nil)]
-                         (when-let [t (probe-assoc-fn bt nm)]
+                         (when-let [t (not-in-scope! (:scope path) bt nm #(probe-assoc-fn bt nm))]
                            ;; RF13b: an inherent associated constant (`<$t>::MIN` in Wrapping's impls): NamedConst
                            (when (and *extra* @*assoc-const*) (note! e :named-const @*assoc-const*))
                            (let [t (apply-turbofish {:kind :path :path {:segs segs}} t)]
@@ -3136,7 +3242,7 @@
           :call (check-call e expected)
           :method (let [rt (check-expr (:receiver e) nil)
                         _ (when (tvar? (shallow rt)) (solve-obligations!))]
-                    (if-let [[def args sig adj] (probe-method rt (:ident (:seg e)))]
+                    (if-let [[def args sig adj] (not-in-scope! (:scope e) rt (:ident (:seg e)) #(probe-method rt (:ident (:seg e))))]
                       (do (adjust! (:receiver e) (two-phase adj))
                           (note! e :callee [def args])
                           ;; a mutable autoref of the receiver: its place's index and deref operators made mutable

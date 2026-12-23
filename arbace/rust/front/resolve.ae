@@ -599,6 +599,11 @@
       Nested (doseq [t (fv k :items)] (collect-use m (if (= 'tuple (head t)) (second t) t) [p ats] only))
       nil)))
 
+(def ^:dynamic *trait-scopes*
+  "Null, or an IdentityHashMap this resolution fills for typeck (never a library's file): a MethodCall's or a Path's form -> its scope,
+  {:traits [KEY ...] :unsure BOOLEAN}, KEY a std trait's path or the :uid of the crate's, and an Item form of a trait -> its :uid"
+  nil)
+
 (defn- attr-on? "Whether ITEM has the attribute NM" [item nm]
   (some #(= nm (some-> (fv % :kind) second (fv :item) (fv :path) segs first seg-name)) (fv item :attrs)))
 
@@ -629,6 +634,7 @@
       Trait
       (let [t (second k) s (ident-span-at sp (fv t :ident))
             tm (new-module m :assoc)]
+        (when *trait-scopes* (.put ^java.util.IdentityHashMap *trait-scopes* item (:uid tm)))
         (doseq [it (fv t :items)]
           (let [ik (fv it :kind)]
             (case (head ik)
@@ -877,7 +883,59 @@
 
 (defmacro ^:private with-rib [rib & body] `(binding [*ribs* (conj *ribs* ~rib)] ~@body))
 
-(declare binder-rib walk-expr walk-ty walk-pat walk-block walk-item walk-generic-args walk walk-assoc report-use settle-imports! declare-imports! check-imports! check-macro-calls! all-modules)
+(declare import-name binder-rib walk-expr walk-ty walk-pat walk-block walk-item walk-generic-args walk walk-assoc report-use settle-imports! declare-imports! check-imports! check-macro-calls! all-modules)
+
+;; The traits in scope of a method call and of a path by its type (rust-traits-1223): rustc_resolve's traits_in_scope: the module's and
+;; its blocks', each module's own (ensure_traits: its items, its imports, `as _` too, its globs), then the std prelude's
+
+(def ^:private ^:dynamic *module-traits* nil)   ; atom {the module's uid: module-traits' answer}
+
+(defn- module-traits
+  "The traits a module brings into scope: {:traits {NAME RES} (in order: `order`) :unsure BOOLEAN}: its own names', its `as _` imports',
+  its globs', of two of one name the first glob's (rustc 1.99.1 so: ambiguous_glob_imported_traits), where M may see them"
+  ([m] (let [k (:uid m)] (or (get @*module-traits* k) (let [r (module-traits m #{})] (swap! *module-traits* assoc k r) r))))
+  ([m seen]
+   (if (contains? seen (:uid m))
+     {:order [] :traits {}}
+     (let [seen (conj seen (:uid m)) trait? #(= "Trait" (:kind %))
+           names (for [[[ns nm] r] @(:items m) :when (= :type ns)] [nm r])
+           shadow (set (map first names))
+           acc (reduce (fn [a [nm r]] (-> a (update :order conj nm) (assoc-in [:traits nm] r))) {:order [] :traits {}}
+                       (concat (for [[nm r] names :when (and (not= "_" nm) (trait? r))] [nm r])
+                               (for [imp @(:imports m) :when (and (not (:glob imp)) (= "_" (import-name imp)))
+                                     :let [r (:type (:res imp))] :when (trait? r)]
+                                 [["_" (:uid imp)] (assoc r :only (narrower (:only imp) (:only r)))])))
+           acc (cond-> acc (some #(not (:done %)) @(:imports m)) (assoc :unsure true))]
+       (reduce (fn [a g]
+                 (if-let [gm (:mod g)]
+                   (let [sub (module-traits gm seen)]
+                     (reduce (fn [a nm]
+                               (let [r (get (:traits sub) nm) v (importable? m r)]
+                                 (cond (or (contains? shadow nm) (false? v)) a
+                                       (contains? (:traits a) nm)
+                                       (cond-> a (not (or (identical? (:mod r) (:mod (get (:traits a) nm))) (and (:plain g) (:plain r)))) (assoc :unsure true))
+                                       (= :unknown v) (assoc a :unsure true)
+                                       :else (-> a (update :order conj nm) (assoc-in [:traits nm] (assoc r :only (narrower (:glob-only g) (:only r))))))))
+                             (cond-> a (:unsure sub) (assoc :unsure true)) (:order sub)))
+                   (reduce (fn [a c] (if (or (not (trait? c)) (contains? shadow (:name c)) (contains? (:traits a) (:name c))) a
+                                         (-> a (update :order conj (:name c)) (assoc-in [:traits (:name c)] {:t :def :kind "Trait" :path (:path c)}))))
+                           a (:children (get *std* (:path g))))))
+               acc @(:globs m))))))
+
+(defn- note-traits!
+  "The traits in scope at FORM (a MethodCall's or a Path's), whose name is IDENT"
+  [form ident]
+  (when *trait-scopes*
+    (let [ms (loop [m (module-scope) acc []] (if (and (= "Block" (:kind m)) (:parent m)) (recur (:parent m) (conj acc m)) (conj acc m)))
+          k [::scope (mapv :uid ms)]
+          s (or (get @*module-traits* k)
+                (let [ts (map module-traits ms)
+                      pre (when-let [p @*prelude*] (for [c (:children (get *std* (:path p))) :when (= "Trait" (:kind c))] (:path c)))
+                      s {:traits (vec (distinct (concat (for [t ts nm (:order t) :let [r (get (:traits t) nm)]] (if (= :def (:t r)) (:path r) (:uid (:mod r)))) pre)))
+                         :unsure (boolean (some :unsure ts))}]
+                  (swap! *module-traits* assoc k s) s))]
+      ;; (a `macro` item's own text is looked up at the item, which is not followed here)
+      (.put ^java.util.IdentityHashMap *trait-scopes* form (if (hygienic? (id-ctxt ident)) (assoc s :unsure true) s)))))
 
 (defn- walk-seg-args [path]
   (doseq [s (segs path)]
@@ -889,6 +947,7 @@
         _ (check-path! path ns trail q)
         res (if (and (nil? res) (= ns :value) (== 1 (count ss)))
               nil res)]
+    (when (or q (nil? res) (not= resolved (count ss))) (note-traits! path (fv (peek ss) :ident)))
     (walk-seg-args path)
     (when (and (nil? res) (System/getenv "RESOLVE_TRACE"))
       (binding [*out* *err*]
@@ -1130,6 +1189,7 @@
                 (with-rib rib (walk-expr (fv c :body))))
       Let (let [[_ pat init] k] (walk-expr init) (walk-pat pat))
       MethodCall (let [mc (second k)]
+                   (note-traits! mc (fv (fv mc :seg) :ident))
                    (walk-expr (fv mc :receiver))
                    (when-let [a (some-val (fv (fv mc :seg) :args))] (walk-generic-args a))
                    (doseq [x (fv mc :args)] (walk-expr x)))
@@ -1751,13 +1811,15 @@
 
 (defn resolve-crate
   ([crate std-names] (resolve-crate crate std-names {}))
-  ([crate std-names {:keys [source dups decl-marks edition]}]
+  ([crate std-names {:keys [source dups decl-marks edition trait-scopes]}]
    (binding [*edition-2015* (and (not *crate-path*) (= "2015" (str (or edition (prelude-edition crate)))))
              *dups* dups
              *clashes* (when dups (atom {}))
              *macro-defs* (when-not *crate-path* (atom []))
              *decl-marks* (or decl-marks #{})
              *std* std-names
+             *trait-scopes* (when-not *crate-path* trait-scopes)
+             *module-traits* (atom {})
              *src* (when source (src-of source))
              *prelude* (atom nil)
              *acc* (atom {})]
