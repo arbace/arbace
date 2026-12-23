@@ -661,3 +661,16 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   mode `raise` comes at `put-string` (Chez buffers and raises at `flush-output-port`), `(eol-style bogus)`'s syntax error carries
   `&who` and `&trace` besides Chez's `&syntax` and `&message`, and `read`'s error on a transcoded port names a character position
   (`at char 3`) where Chez names a byte position (`before file-position 5 ...; the character position might differ`, `si/sfmt-cure`).
+- scheme-ports-1223, round 2, row `si/ports-look2` (ports-look2.chez): output through a transcoded port at each eol style,
+  positions, transcoded file ports and decoding errors are Chez's; a utf-8 sequence the end of the bytes cuts short is one bad
+  character (one replacement), and `read-char`'s decoding error names `get-char`. Named limits, the row holding si's line: after a
+  decoding error, `port-position` gives the position before the bad bytes (Chez decodes again and raises the error), and
+  `get-string-all` raises again on them (Chez's goes on behind them, `"bc"`).
+- SFX1 (row `si/ports-formatter-handlers`, a user formatter, the golden si's): the formatter runs with no handlers, and a frame
+  under its run gives the program's back, so a continuation captured in the formatter and entered after the report finds them
+  (before, the rest of `display-condition`'s continuation ran with none).
+- `parameterize` of `current-output-port`, `current-input-port` and `current-error-port` (row `si/ports-param`, ports-param.chez):
+  SRFI 39's `dynamic-bind` (scheme/lib/srfi/%3a39/parameters.sls) swaps a parameter it did not make in and out as Chez's
+  `parameterize` does, the parameters it makes still bound by its cells. Named limit: si has no `set-timer`, and its
+  `timer-interrupt-handler` is a parameter nothing calls; `watchdog`, psyntax's own name in `(psyntax system $all)` for the mats'
+  harness, does not fire in a tight named let whose body sets a variable (it fires in one that does not).

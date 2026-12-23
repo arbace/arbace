@@ -4,7 +4,8 @@
 ;;;; srfi-39.html of https://github.com/scheme-requests-for-implementation/srfi-39 at commit
 ;;;; 840e8d7e8b3bc4fbbc0cf8c78ce52dde42211702; the repository has no other reference source), taken from the page as
 ;;;; printed (HTML tags removed, entities decoded) and wrapped as an R6RS library; nothing else is changed but
-;;;; set-car!/set-cdr! coming from (rnrs mutable-pairs).
+;;;; set-car!/set-cdr! coming from (rnrs mutable-pairs), and (scheme-ports-1223) dynamic-bind swapping a parameter it did not
+;;;; make, as Chez's parameterize does (the parameters it makes noted in an eq hashtable, made).
 ;;;; Copyright (C) Marc Feeley 2002. All Rights Reserved.
 ;;;; Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 ;;;; documentation files (the "Software"), to deal in the Software without restriction, including without limitation
@@ -31,6 +32,7 @@
                             (else ; this case is needed for parameterize
                              (converter (car new-val))))))))
           (set-car! global-cell parameter)
+          (hashtable-set! made parameter #t)
           parameter)))))
 
 (define-syntax parameterize
@@ -40,21 +42,28 @@
                    (list expr2 ...)
                    (lambda () body ...)))))
 
+;; scheme-ports-1223: a parameter this library did not make (si's current-input-port, current-output-port and
+;; current-error-port, procedures of no argument and of one) is swapped in and out as Chez's parameterize does
+(define made (make-eq-hashtable))
+
 (define dynamic-bind
   (lambda (parameters values body)
-    (let* ((old-local
-            (dynamic-env-local-get))
-           (new-cells
-            (map (lambda (parameter value)
-                   (cons parameter (parameter value #f)))
-                 parameters
-                 values))
-           (new-local
-            (append new-cells old-local)))
-      (dynamic-wind
-        (lambda () (dynamic-env-local-set! new-local))
-        body
-        (lambda () (dynamic-env-local-set! old-local))))))
+    (let loop ((ps parameters) (vs values) (cells '()) (swaps '()))
+      (if (pair? ps)
+          (if (hashtable-ref made (car ps) #f)
+              (loop (cdr ps) (cdr vs) (cons (cons (car ps) ((car ps) (car vs) #f)) cells) swaps)
+              (loop (cdr ps) (cdr vs) cells (cons (cons (car ps) (car vs)) swaps)))
+          (let* ((old-local
+                  (dynamic-env-local-get))
+                 (new-local
+                  (append (reverse cells) old-local))
+                 (swap!
+                  (lambda ()
+                    (for-each (lambda (s) (let ((v ((car s)))) ((car s) (cdr s)) (set-cdr! s v))) swaps))))
+            (dynamic-wind
+              (lambda () (dynamic-env-local-set! new-local) (swap!))
+              body
+              (lambda () (dynamic-env-local-set! old-local) (swap!))))))))
 
 (define dynamic-lookup
   (lambda (parameter global-cell)
