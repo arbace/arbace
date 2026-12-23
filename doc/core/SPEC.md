@@ -32551,6 +32551,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-enum-values` | an enum constant label matched in a class without values() (§49.8) | call-site-shapes | `,0\|4\|1\|2\|3,` |
 | `jvm-ldc-link` | a method handle's kind's linkage left to the lookup (§49.8) | linkage-edges | `,(CharSequence)int,` |
 | `jvm-class-missing` | a class literal of a class no loader defines taken as known at the lowering (§51, class-diff's fault 1) | linkage-edges | `,arbace.lang.ExceptionInfo,` |
+| `jvm-attrs` | the Synthetic attribute of a class, a method and a field dropped, a Record attribute read at any version (§51, the silent limits' C1) | class-attrs | `false,false,false,false,false,true,true,` |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
@@ -32877,8 +32878,8 @@ hashCode, IncompleteAnnotationException) are unchanged; what is new is the data 
   4.7.17-4.7.21), and the type annotations of a Code attribute (targets 0x40 up). Left out, as jdk26u's AnnotationParser leaves
   it: an annotation in a visible attribute whose type is not RUNTIME-retained (no Retention, or CLASS or SOURCE), the program's
   type by its class file and another by reflection, one found in neither skipped. A record's component annotations (A) are not
-  built: the core carries no Record attribute (b2j-known's class-attributes). b2j-known's type-annotations entry is gone: the
-  fixture passes on the core.
+  built: the core reads the Record attribute for isRecord alone, from version 60 on (§51, the silent limits' C1), not its
+  components. b2j-known's type-annotations entry is gone: the fixture passes on the core.
 - **Row 9, b2j** (`arbace.jvm.b2j.attrs`): the same retention rule (a type of the class path by its class file, `code/peer`), and
   an empty array's component by the annotation type's class file when it is the class path's (it was reflection's on a class not
   yet defined: Object, so `String[] empty()` gave an Object[] and ClassCastException).
@@ -33094,6 +33095,12 @@ alone). Until then a kept method is refused by name, and nothing waits on it.
 Planted faults (§51.4) and the kept check (§51.3) were made from this round; each family stops at its 300: none has a fault
 left.
 
+**The silent limits' C1** (main's reading of the core's silent limits, row 8), cured here too: the core's road dropped a class
+file's Synthetic attribute (of a class, a method and a field: isSynthetic false) and read Record at any version (isRecord true
+for a class file older than 60). A10's lowering now makes Synthetic the flag ACC_SYNTHETIC and a class a record only from version
+60 on, of java.lang.Record (§49.3: the program class-attrs, HotSpot's answers b2j's fixture class-attributes', and the control
+`jvm-attrs`).
+
 ### 51.6 Decisions (built as recommended, not ruled)
 
 The rulings (main's, 2026-12-23) are named where they apply: rule 5 (the reference's own control), ruling 2 (a host's stand-in
@@ -33117,3 +33124,7 @@ ruling covered was built as recommended:
   (Cdexc_1, 5021fed679).
 - **CF-8** Round 1's core run read jvmeval.ae as the checkout had it at each family's start: init, invoke and mix before
   f9d1439340's judge-only change, the others after it (§51.5); the lowering is the same in both.
+- **CF-9** C1's row takes HotSpot's answers from b2j's fixture class-attributes (java 26, `-Xverify:all`), whose classes have
+  the same flags, attributes and versions under other names; no new HotSpot run was asked. A class of version 60 or more with a
+  Record attribute whose superclass is not java.lang.Record is no record (Class.isRecord asks both; no row holds it, HotSpot's
+  answer not asked).

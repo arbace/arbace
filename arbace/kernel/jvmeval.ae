@@ -1755,10 +1755,16 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit
 
+(defn- synthetic
+  "flags with ACC_SYNTHETIC when attrs (a class's, a field's or a method's) hold the Synthetic attribute (JVMS 4.7.8: HotSpot's
+  classFileParser.cpp makes it the flag, which reflection's isSynthetic reads); the control jvm-attrs leaves it out (C1, class-diff-1223)."
+  [flags attrs]
+  (if (and (not (ctl? "jvm-attrs")) (some #(and (seq? %) (= 'Synthetic (first %))) attrs)) (bit-or (long flags) 0x1000) flags))
+
 (defn- field-decl [{:keys [name desc flags attrs]}]
   (let [cv (some #(when (and (seq? %) (= 'ConstantValue (first %))) (second %)) attrs)]
     ;; ConstantValue initializes a static field only (JVMS 4.7.2: a non-static field's is ignored)
-    (cond-> {:name name :desc desc :flags flags}
+    (cond-> {:name name :desc desc :flags (synthetic flags attrs)}
       (and cv (pos? (bit-and (long flags) 8))) (assoc :const (let [[h x] cv]
                          (case h
                            (:int :long) (long x)
@@ -1818,10 +1824,18 @@
                        [[cn (key-of m)] (refuse! m fam (str "core.jvm-eval refused " fam ": " (if (= fam "kept") (pr-str (second (get-in m [:code :kept]))) "a native method")))]))
             enum (= "java.lang.Enum" (:super d))
             {:keys [member lines permits]} (reflect-data (:attrs (:classfile a)) d cn)
-            decl (cond-> (-> (select-keys d [:name :flags :super :interfaces])
-                             (assoc :kind (if (and (= :enum (:kind d)) (not enum)) :class (:kind d))
+            ;; a record (Class.isRecord) is a class of java.lang.Record whose Record attribute HotSpot reads: from version 60 on
+            ;; (classFileParser.cpp's supports_records; C1, class-diff-1223; the control jvm-attrs: any version)
+            record (and (= :record (:kind d))
+                        (or (ctl? "jvm-attrs") (and (>= (long (or (:major (:classfile a)) 0)) 60) (= "java.lang.Record" (:super d)))))
+            decl (cond-> (-> (select-keys d [:name :super :interfaces])
+                             (assoc :flags (synthetic (:flags d) (:attrs (:classfile a)))
+                                    :kind (cond (and (= :enum (:kind d)) (not enum)) :class
+                                                (and (= :record (:kind d)) (not record)) :class
+                                                :else (:kind d))
                                     :fields (mapv field-decl (:fields d))
-                                    :methods (mapv #(assoc (select-keys % [:name :desc :flags]) :desc (if (= "<init>" (:name %)) (enum-desc cn (:desc %)) (:desc %)))
+                                    :methods (mapv #(assoc (select-keys % [:name :desc]) :flags (synthetic (:flags %) (:attrs %))
+                                                           :desc (if (= "<init>" (:name %)) (enum-desc cn (:desc %)) (:desc %)))
                                                    (:methods d))))
                    member (assoc :member member)
                    permits (assoc :permits permits)
@@ -2090,6 +2104,8 @@
    "javac-enum-switch" {:fixture "en.ae" :entry ["Enr" "run" [] []]}
    "linkage-edges" {:fixture "le.ae" :entry ["Ler" "run" [] []]}
    "last-look" {:fixture "ql.ae" :entry ["Qr" "run" [] []]}
+   ;; the silent limits' C1 (class-diff-1223, §49.3): Synthetic of a class, a method and a field; Record from version 60 on
+   "class-attrs" {:fixture "ca.ae" :entry ["Ca" "run" [] []]}
    ;; A10c (§49.9): b2j's route judged too (:b2j), the rows' b2j part (annotations' retention and empty arrays, forName)
    "annotations" {:fixture "an.ae" :entry ["Kr" "run" [] []] :b2j true}
    "forname-own" {:fixture "fo.ae" :entry ["Fo" "run" [] []] :b2j true}})
@@ -2493,6 +2509,8 @@
    ;; class-diff-1223's fault 1 (SPEC.md §51): a class literal of a class no loader defines taken as known at the lowering,
    ;; interp's "Class not found" thrown at the ldc as arbace.lang.ExceptionInfo
    "jvm-class-missing" ["linkage-edges" ",arbace.lang.ExceptionInfo,"]
+   ;; the silent limits' C1 (§49.3): the Synthetic attribute dropped, a Record attribute read at any version
+   "jvm-attrs" ["class-attrs" "false,false,false,false,false,true,true,"]
    ;; CRS23-A10c (§49.9): no annotation carried; a CLASS-retained one in a visible attribute kept
    "jvm-annotations" ["annotations" "java.lang.NullPointerException,"]
    "jvm-retention" ["annotations" ",true/true/true/3/3,"]
