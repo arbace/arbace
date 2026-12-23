@@ -402,13 +402,27 @@
 ;; threads (§44.11): in a program that may make one, a thread lets the others run at its backward branches, store-conditionals and
 ;; pause-like hints, and loses its reservation then
 (def budget "The backward branches and store-conditionals a thread passes before it lets the others run (§44.11)." 10000)
-(defn- yield-now "The statements that let the other threads run: the budget anew, the judge's yield, the reservation lost." []
+(defn- yield-now "The statements that let the other threads run: the budget anew, the judge's yield, the reservation lost (also when no other
+  thread ran: a store-conditional may fail so on both instruction sets; one that ran clears it by switch-check besides)." []
   (concat [(list 'x (eff (list 'st "u64" (state :budget) (list 'i budget))))
            (list 'x (list 'ecall (list 'fnref (get (:fn *g*) "yield")) []))]
           (when-not (= *mutant* :resv-kept) [(list 'x (eff (list 'st "u64" (state :resv-size) '(i 0))))])))
 (defn- tick "The budget counted down by one, the others let run when it is spent." []
   [(list 'x (eff (list 'st "u64" (state :budget) (list 'bin "sub" "u64" (list 'ld "u64" (state :budget)) '(i 1)))))
    (list 'when (list 'cmp "le" "i64" (list 'ld "u64" (state :budget)) '(i 0)) (list 'do (vec (yield-now))))])
+
+(defn switch-check
+  "In a program that may make a thread (§44.11), the statements at each place where another thread may have run since (a function's
+  entry, where ci lets the others run, and a system call's return): STATE the thread's own state static (kind 2), SHARED the static of
+  one word all threads share, the last thread past such a place (its state's address), RESV-SIZE the state's word of the reservation's
+  size. A thread that finds another's there loses its reservation, as the processor's monitor is cleared when another thread has run."
+  [state shared resv-size]
+  [(list 'when (list 'cmp "ne" "u64" (list 'ld "u64" (list 'g shared)) (list 'g state))
+         (list 'do (vec (concat (when-not (#{:switch-kept :resv-kept} *mutant*)
+                                  [(list 'x (list 'ei (list 'st "u64" (list 'adds (list 'g state) (list 'i resv-size) 1) '(i 0))))])
+                                [(list 'x (list 'ei (list 'st "u64" (list 'g shared) (list 'g state))))]))))])
+(defn- switched "switch-check of the program being lowered, nothing in one that makes no thread." []
+  (when (:threads *g*) (switch-check (:state *g*) (:shared *g*) (get (:offset *g*) :resv-size))))
 
 (declare node)
 (def ^:private kept-why "a store into what the program may not write, its code among it")
@@ -726,7 +740,7 @@
               xs (filter seq? (tree-seq coll? seq made)) labs (set (map second (filter #(= 'lab (first %)) xs)))]
         (doseq [[w l] xs :when (and (= 'jmp w) (not (labs l)))] (refuse :label "the function at " (hex entry) " goes to a place of its own that has no label"))
         (list 'code (number entry) (+ ra 1 (long nt)) 0 frame 0 0 []
-              (list 'do (vec (concat (take-back (:in (sums entry)))
+              (list 'do (vec (concat (switched) (take-back (:in (sums entry)))
                                      [(to-place ra (list 'ld "u64" (state :ra)))]
                                      (when-not (= entry (first b)) [(list 'jmp (label entry))])
                                      made)))))))))
@@ -890,7 +904,7 @@
       (let [types (temp-types ss)]
         (binding [*s* (assoc *s* :types types :tmp (places types))]
           (list 'code n k 0 (* 16 (inc k)) 0 0 (vec (for [i (range (count params))] (list 'pi i)))
-                (list 'do (conj (vec (mapcat statement ss)) (list 'ret (list 'reti (raw (list 'tmp (number 'r)))))))))))))
+                (list 'do (conj (vec (concat (switched) (mapcat statement ss))) (list 'ret (list 'reti (raw (list 'tmp (number 'r)))))))))))))
 (defn- lets "STEPS, [NAME EXPRESSION] each, as statements." [steps] (for [[x e] steps] (list 'let x e)))
 (defn- fma-function [n f] (made-function n '[a b c] (lets (fma-steps f))))
 (defn- soft-function [n word] (let [[params steps] (soft-steps word)] (made-function n params (lets steps))))
@@ -903,7 +917,7 @@
   static. A function's caller puts the cells it reads and :ra, the address to return to, in the state. :threads when the program may make a
   thread (the hooks' :clones; §44.11): its state is then each thread's, and :starts {ADDRESS FUNCTION} where a new one starts; YIELDS, whether an
   instruction ({:insn :ops}) is a pause-like hint, which lets the other threads run."
-  [isa t u roots & {:keys [hooks first-fn state places code kept yields] :or {first-fn 1 state 0}}]
+  [isa t u roots & {:keys [hooks first-fn state places code kept yields shared] :or {first-fn 1 state 0}}]
   (binding [*cells* (:cells t)]
     (let [{:keys [names] :as code} (assoc (or code (code-of isa u)) :places places)
           _ (when-not (and (seq roots) (every? #(get (:insns code) %) roots)) (refuse :root "no instruction at an entry: " (k/pr-data (vec roots))))
@@ -948,10 +962,12 @@
               own-end (+ after (count own))
               number (merge (zipmap (concat es hosts) (iterate inc first-fn)) {:at at} (zipmap own (iterate inc after)) (zipmap (map #(vector :fma %) fmas) (iterate inc own-end))
                             (zipmap softs (iterate inc (+ own-end (count fmas)))))]
-          (binding [*g* {:state state :offset offset :fn number :kept kept :threads threads :yields (or yields (constantly false))}]
+          (binding [*g* {:state state :offset offset :fn number :kept kept :threads threads :yields (or yields (constantly false)) :shared shared}]
             (let [us (undefined-summaries insn fs flows sums)
                   codes (vec (for [e es :let [fl (flows e)]] (do (undefined-at insn fs fl sums us e #{} true) (function t insn fs sums fl e))))]
               {:commands (vec (concat [(list 'static state (offset :end) 16 (if (and threads (not= *mutant* :state-shared)) 2 0))]
+                                      ;; the last thread past a place where another may have run (§44.11): a word all threads share
+                                      (when threads [(list 'static shared 8 8 0)])
                                       (for [e es] (list 'fn (number e) (or (names e) (str "at_" (hex e)))))
                                       (when (:indirect fs) [(list 'fn at "mach$at")])
                                       (for [n own] (list 'fn (number n) n))
@@ -962,7 +978,7 @@
                                       codes
                                       (when (:indirect fs)
                                         [(list 'code at 1 0 0 0 0 ['(pi 0)]
-                                               (list 'do (conj (vec (for [e es :when ((:candidates fs) e)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))]))))
+                                               (list 'do (conj (vec (concat (switched) (for [e es :when ((:candidates fs) e)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))])))))
                                                                (if (= *mutant* :any-returns) '(ret) (trap "a jump to an address that is no function's")))))])))
                :fn number :offset offset :next-fn (+ own-end (count fmas) (count softs)) :protects protects :entries es :sums sums :threads threads
                ;; where each new thread may start, {ADDRESS FUNCTION}: the instruction after each call that may make one

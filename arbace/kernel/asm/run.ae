@@ -186,7 +186,7 @@
   "In a program that may make a thread, mach$ecall's statements for the calls of threads (§44.11), the number as x86-64's in (il 1): set_robust_list
   answered 0; fork and vfork refused by name; clone of a thread: a block mapped, the calling thread's state copied into it as the new one starts
   with it (its result 0, its stack, its thread pointer), and the evaluator's __clone (CLONE-FN) runs THREAD-FN on it, which goes on from there."
-  [crop p cell sys clone-fn thread-fn]
+  [crop p cell sys clone-fn thread-fn sw]
   (let [{:keys [args result stack]} (machines crop) {:keys [clone tls calls]} (threads crop)
         arg #(ld (cell (nth args (get clone %))))
         in (fn [x] (list 'adds '(il 2) (list 'i (get (:offset p) x)) 1))
@@ -197,7 +197,11 @@
      (when (some #{57 58} (vals calls))
        [(list 'when '(bin "or" "u64" (cmp "eq" "i64" (il 1) (i 57)) (cmp "eq" "i64" (il 1) (i 58))) (list 'do [(eff '(trap "a fork of the process: ci runs one"))]))])
      [(list 'when '(cmp "eq" "i64" (il 1) (i 56))
-            (list 'do [;; a thread: CLONE_VM and CLONE_THREAD, and no CLONE_VFORK
+            (list 'do [;; what copy_process refuses: CLONE_THREAD without CLONE_SIGHAND, CLONE_SIGHAND without CLONE_VM (Linux's -EINVAL)
+                       (list 'when (list 'bin "or" "u64" (list 'bin "and" "u64" (set? (arg :flags) 0x10000) (list 'lnot (set? (arg :flags) 0x800)))
+                                         (list 'bin "and" "u64" (set? (arg :flags) 0x800) (list 'lnot (set? (arg :flags) 0x100))))
+                             (list 'do [(st (cell result) '(i -22)) '(ret)]))
+                       ;; a thread: CLONE_VM and CLONE_THREAD, and no CLONE_VFORK
                        (list 'when (list 'bin "or" "u64" (list 'cmp "ne" "u64" (list 'bin "and" "u64" (arg :flags) '(i 0x10100)) '(i 0x10100)) (set? (arg :flags) 0x4000))
                              (list 'do [(eff '(trap "a clone of the process: ci runs one"))]))
                        ;; the native executable runs threads side by side, where a store-conditional would need a compare-and-swap: refused there by name
@@ -206,21 +210,23 @@
                        (eff (list 'copy '(il 2) '(g 0) (get (:offset p) :end)))
                        (st (in result) '(i 0))
                        (list 'when (list 'cmp "ne" "u64" (arg :stack) '(i 0)) (list 'do [(st (in stack) (arg :stack))]))
-                       (list 'when (set? (arg :flags) 0x80000) (list 'do [(st (in tls) (arg :tls))]))
+                       (list 'when (if (= flat/*mutant* :tls-always) '(i 1) (set? (arg :flags) 0x80000)) (list 'do [(st (in tls) (arg :tls))]))
                        (st (in :resv-size) '(i 0))
                        (st (cell result) (call clone-fn (list 'fa thread-fn) (list 'adds '(il 2) (list 'i thread-block) 1) (arg :flags) '(il 2) (arg :ptid) (arg :tls) (arg :ctid)))
+                       ;; the new thread may have run (§44.11)
+                       (list 'do (vec sw))
                        '(ret)]))])))
 
 (defn- thread-codes
   "mach$thread, a new thread's start: its state copied from its block (the one argument), then the function where it starts, by the state's :after,
   which never comes back (its end is the thread's exit); and mach$yield, sched_yield by the evaluator's crt."
-  [p sys thread-fn]
+  [p sys thread-fn sw]
   (let [at (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))]
     [(list 'code thread-fn 1 0 0 0 0 ['(pi 0)]
-           (list 'do (vec (concat [(eff (list 'copy '(g 0) '(il 0) (get (:offset p) :end)))]
-                                  (for [[a f] (:starts p)] (list 'when (list 'cmp "eq" "u64" (ld (at :after)) (list 'i a)) (list 'do [(list 'x (list 'ecall (list 'fnref f) []))])))
+           (list 'do (vec (concat [(eff (list 'copy '(g 0) '(il 0) (get (:offset p) :end)))] sw
+                                  (for [[a f] (:starts p)] (list 'when (if (= flat/*mutant* :start-first) (list 'i (if (= a (key (first (:starts p)))) 1 0)) (list 'cmp "eq" "u64" (ld (at :after)) (list 'i a))) (list 'do [(list 'x (list 'ecall (list 'fnref f) []))])))
                                   [(eff '(trap "the thread's start came back"))]))))
-     (list 'code (get (:fn p) "yield") 1 0 0 0 0 [] (list 'do [(eff (call sys '(i 24) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0))) '(ret)]))]))
+     (list 'code (get (:fn p) "yield") 1 0 0 0 0 [] (list 'do (vec (concat sw [(eff (call sys '(i 24) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0)))] sw ['(ret)]))))]))
 
 (defn commands
   "The ELF executable BYTES of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
@@ -232,10 +238,14 @@
         entry (:entry (:header o))
         code (flat/code-of isa u)
         th (threads crop)
-        p (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep
+        ;; in a program that may make a thread, the static all threads share after the data's (§44.11)
+        shared (inc (count (filter #(seq (:data %)) loaded)))
+        p (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep :shared shared
                           :yields (fn [x] (contains? (get (:yields th) (:insn x)) (vec (:ops x)))))
         ;; a program that may make a thread passes the calls of threads on besides (§44.11)
         threads? (:threads p) calls (if threads? (merge calls (:calls th)) calls)
+        ;; where another thread may have run: mach$ecall's entry and its system call's return, the thread's start, the yield (§44.11)
+        sw (when threads? (flat/switch-check 0 shared (get (:offset p) :resv-size)))
         ;; the program may change what its memory permits (mprotect): its code's pages, by whole pages
         protects (:protects p) code-pages (vec (for [s (:sections o) :let [a (long (:addr s)) n (long (:size s))] :when (and (= 6 (bit-and 6 (long (:flags s)))) (pos? n))] [(down a) (up (+ a n))]))
         page-up (fn [x] (list 'bin "and" "u64" (list 'bin "add" "u64" x (list 'i (dec (long page)))) (list 'i (- (long page)))))
@@ -250,18 +260,18 @@
                  (:commands p)
                  (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
                  ;; threads (§44.11): the evaluator's __clone, a new thread's start, the yield
-                 (when threads? (into [(list 'fn (+ n 5) "__clone") (list 'fn (+ n 6) "mach$thread") (list 'fn (get (:fn p) "yield") "mach$yield")] (thread-codes p sys (+ n 6))))
+                 (when threads? (into [(list 'fn (+ n 5) "__clone") (list 'fn (+ n 6) "mach$thread") (list 'fn (get (:fn p) "yield") "mach$yield")] (thread-codes p sys (+ n 6) sw)))
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
                   (list 'code (get (:fn p) "ecall") (if threads? 3 2) 0 0 0 0 []
                         (list 'do (vec (concat
-                                        [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1)))]
+                                        sw [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1)))]
                                         (for [[a b] (sort calls)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i a)) (list 'do [(eff (list 'is 1 (list 'i b)))])))
                                         [(st (cell :resv-size) '(i 0))
                                          ;; a number no Linux has
                                          (list 'when '(cmp "ge" "u64" (il 0) (i 1024)) (list 'do [(st (cell result) '(i -38)) '(ret)]))
                                          (list 'when '(cmp "lt" "i64" (il 1) (i 0)) (list 'do [(eff '(trap "a system call this judge does not pass on"))]))]
-                                        (when threads? (clone-statements crop p cell sys (+ n 5) (+ n 6)))
+                                        (when threads? (clone-statements crop p cell sys (+ n 5) (+ n 6) sw))
                                         [;; a call that would write what is kept, or take it away: read, and mmap at a place that is fixed, munmap
                                          (list 'when (reduce #(list 'bin "or" "u64" %1 %2) '(i 0)
                                                              (when-not (= flat/*mutant* :calls-anywhere)
@@ -291,7 +301,9 @@
                                                                                     ;; the controls' :prot-dropped: crt is not told what mmap and mprotect permit
                                                                                     (if (and (= i 2) (= flat/*mutant* :prot-dropped))
                                                                                       (list 'if '(bin "or" "u64" (cmp "eq" "i64" (il 1) (i 9)) (cmp "eq" "i64" (il 1) (i 10))) '(i 3) v)
-                                                                                      v))))]))))
+                                                                                      v))))]
+                                        ;; another thread may have run in the call (a futex's wait), §44.11
+                                        sw))))
                   (list 'code main 1 0 0 0 0 []
                         (list 'do (vec (concat
                                         (for [{:keys [from to]} loaded]
@@ -359,6 +371,8 @@
       (map? r) (:why r)
       (= kind :ends) (when-not (= a status) ended)
       (= kind :traps) (when-not (and (= 132 status) (str/includes? (str fault) a)) ended)
+      ;; the program ended by crt by name (SIGABRT): a deadlock among threads (§44.11), where Linux never ends
+      (= kind :aborts) (when-not (and (= 134 status) (str/includes? (str fault) a)) ended)
       (not= status (:exit header)) (str ended "; not " (:exit header))
       (not= (String. (bytes-of (str out ".out")) "ISO-8859-1") (:stdout header)) "another output")))
 

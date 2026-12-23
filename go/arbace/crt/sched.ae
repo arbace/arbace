@@ -220,7 +220,8 @@ is one: poll's wait (pollWait) naps no longer, so that the sleeper runs when its
     (set! (.-blocked q) (append (.-blocked q) cur))
     (let [next (.pick s)]
       (when (== next nil)
-        (panic (addr (lit Fault :Sig SIGABRT :Msg (+ "deadlock: every thread waits" (.waiters s))))))
+        ;; the program's end by name, never the waiting call's EFAULT (Syscall's recovery; the review of crs23-clone's F3)
+        (panic (lit passthru (addr (lit Fault :Sig SIGABRT :Msg (+ "deadlock: every thread waits" (.waiters s)))))))
       (when (!= next cur)
         (.pass s next)
         (.wait s cur)))))
@@ -305,13 +306,16 @@ is one: poll's wait (pollWait) naps no longer, so that the sleeper runs when its
                         now (+ (* (conv time/Duration sec) time/Second) (conv time/Duration nsec))]
                     (set! deadline (.Add (time/Now) (- d now))))))))
           (when (or (== q nil) (== (.-live q) 1))
-            ;; one thread: no other can wake it (a timed wait sleeps it out)
+            ;; one thread: no other can wake it (a timed wait sleeps it out); the last of several that waits with no deadline is a
+            ;; deadlock, by name (crs23-clone's F3), where a program that never made a thread is answered 0 as before
             (when (!= (.Load32 m a1) (conv uint32 a3))
               (return (- eAGAIN)))
             (when timed
               (when (.nap s (time/Until deadline))
                 (return (- eINTR)))
               (return (- eTIMEDOUT)))
+            (when (!= q nil)
+              (panic (lit passthru (addr (lit Fault :Sig SIGABRT :Msg (+ "deadlock: every thread waits" (.waiters s)))))))
             (return 0))
           (return (.futexWait s a1 (conv uint32 a3) timed deadline mask))))
       (case [1 10] ; WAKE, WAKE_BITSET
@@ -422,7 +426,7 @@ the time that remains and true.
       (dec! (.-live q))
       (let [next (.pick s)]
         (when (== next nil)
-          (panic (addr (lit Fault :Sig SIGABRT :Msg "deadlock: every thread waits"))))
+          (panic (lit passthru (addr (lit Fault :Sig SIGABRT :Msg "deadlock: every thread waits")))))
         (.pass s next)
         (.wait s m)
         (panic (addr (lit Exit :Code (bit-and code 0xff))))))))

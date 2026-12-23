@@ -30842,9 +30842,21 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   takes the budget anew. **Its reservation is lost at the yield**, so a store-conditional that spent it fails; both instruction sets allow a store-conditional
   to fail so, and rv64i's `thread-atomic` holds by it ("some SC failed"). A pause-like hint yields at once: riscv64's `pause` (`fence w, 0`), arm64's
   `yield`, `wfe` and `wfi`, amd64's `pause`.
+- **A switch of threads clears the reservation** (the review's F1, main's rule): the processor's monitor is cleared when another thread has run, an
+  exception's return and a context switch clearing it. ci lets the others run at a call's entry (its preemption) and inside a system call that waits, so
+  in such a program every function begins, and `mach$ecall` ends its system call, by asking a word all threads share (a static of kind 0 after the
+  data's): which thread last passed such a place, by its state's address. A thread that finds another's there loses its reservation and writes its own;
+  every thread that runs passes such a place before it can give the others their turn back, so a reservation survives exactly when no other thread ran.
+  A drop at every call was not taken: `mach-*-threads-llsccall`'s loop, a call between the pair, would then never end where Linux counts 60,000.
+- **clone's EINVAL** (F2): `CLONE_THREAD` without `CLONE_SIGHAND`, and `CLONE_SIGHAND` without `CLONE_VM`, are answered -22, as copy_process refuses
+  them, before the refusal by name below.
+- **A deadlock is named** (F3): crt's `deadlock: every thread waits` (SIGABRT, 134) ends the program; it was a `Fault` inside the waiting call, which
+  Syscall's recovery made that call's `-EFAULT` on the one thread, a value Linux never returns there, so a waiter's loop spun to the judge's timeout.
+  The last thread left of several that waits with no deadline is a deadlock too (crt answered 0 at once, Linux never ends); a program that never made a
+  thread is answered 0 as before. Linux never ends either program: the judge's verdict `[:aborts WORDS]` is a status of 134 with the fault's words.
 - **The calls passed on** in such a program besides §44.7's: `futex`, `sched_yield`, `tgkill` and `clone`; `exit` is the thread's (crt's), `exit_group` the
   program's. `set_robust_list` is answered 0, Linux's answer to a list it takes; crt keeps no robust list.
-- **Refused by name**: a clone of the process (no `CLONE_VM` or no `CLONE_THREAD`, or `CLONE_VFORK`: "a clone of the process: ci runs one"); amd64's `fork`
+- **Refused by name**: a clone of the process (no `CLONE_VM` or no `CLONE_THREAD`, or `CLONE_VFORK`, past the EINVAL above: "a clone of the process: ci runs one"); amd64's `fork`
   and `vfork` ("a fork of the process: ci runs one"). `clone3` is not passed on (§44.7's trap).
 - **The native executable** runs threads side by side, where a store-conditional would have to be a compare-and-swap against what its load-reserved
   read. The judge's clone is marked `(fence "threads")`, which ci takes as a fence and the native executable refuses by name ("a thread of machine code:
@@ -30856,17 +30868,25 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   add 1 to a shared word as often: by LR/SC, LDAXR/STLXR, or `lock cmpxchg`. The parent waits by `futex` on the word that the child's exit clears, then
   checks the counts and the child's id. Each passes on its processor: arm64 here, riscv64 by rv64i, amd64 on an amd64 host.
 - **Controls**, each failing first: the state not thread-local (`:state-shared`: the threads' cells through one state, a count wrong or the program hung),
-  the reservation kept across a yield (`:resv-kept`: the shared word short, step 7), no yield at a backward branch (`:no-yield`: the child never sees the
+  the reservation kept across a yield and a switch of threads (`:resv-kept`: the shared word short, step 7; since F1 a yield that lets another thread run loses it by the switch's rule too, so the yield's own drop is seen only with it), no yield at a backward branch (`:no-yield`: the child never sees the
   parent, step 9). The three are on `mach-riscv64-threads`; arm64's file has the last two and amd64's the last. The state shared ends there by the judge's
-  timeout, 60 seconds, so one file has it.
+  timeout, 60 seconds, so one file has it. The review's rows, each failing first: `mach-riscv64-threads-llsccall` and `mach-arm64-threads-llsccall`
+  (a call between the pair; ended with 7 before F1), with the control `:switch-kept` (the reservation kept over a switch: ended with 7) on each;
+  `mach-arm64-threads-einval` (a thread made: 9); `mach-arm64-threads-deadlock` and `mach-arm64-threads-oneleft` (`[:aborts "deadlock: every thread waits"]`;
+  124, the judge's timeout, before F3), arm64's alone: the deadlock is crt's, the instruction set's nothing.
+  F4, the review's mutants that no row saw: `mach-arm64-threads-exit2` (two clone sites, each thread on at its own place; this processor and the
+  evaluator end with 6, the last thread's status) with the control `:start-first` (`mach$thread` always at the first place: ended with 5), and
+  `mach-arm64-threads-notls` (a clone without `CLONE_SETTLS` keeps the parent's `TPIDR_EL0`) with `:tls-always` (ended with 5);
+  `mach-amd64-threads-einval` (F2 in x86-64's order: 9 before it; amd64's processor run is the landing's).
 - **A pause-like hint's yield** has no control: a hint that the processor runs at once is never late enough to be seen, so it is held by the unit's text,
   one call of `mach$yield` at each hint.
 - **Named limits**: a threaded row must be race-free, its output the same whatever the order of the threads. crt's schedule is not the processor's
-  (§47.8), and contention is witnessed by neither. ci's own preemption at a call keeps the reservation, so a call between a load-reserved and its
-  store-conditional may let another thread's store go unseen. A thread's block is never unmapped. amd64's `arch_prctl` is not passed on, so a program
+  (§47.8), and contention is witnessed by neither. A thread's block is never unmapped. amd64's `arch_prctl` is not passed on, so a program
   that sets FS for its main thread so traps as now. A signal among threads is §44.10's matter, not this section's.
 - **Decisions, built as recommended, not ruled**: the budget, 10,000; the store-conditional as a place that counts; one `mach$thread` that goes on at
-  the place in the state, not a function for each call; `set_robust_list` answered 0.
+  the place in the state, not a function for each call; `set_robust_list` answered 0; the switch witnessed in the lowered text by the last thread past
+  a place where one may happen, not by a count of crt's scheduler (which the text cannot read without a call of the runtime's own: the same rule, no
+  change of crt's for it).
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
