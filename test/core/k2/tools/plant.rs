@@ -1,7 +1,7 @@
 //! c2r-tools' control (doc/core/SPEC.md §15.6.6), judged by rustfmt and clippy alone, never run; its counts are plant.expect's,
 //! written by hand: each kind of rustfmt's changes once (join panic's block, break broken's parameters with
-//! a comma after the last, indent, comma alone, semicolon, delims z's parentheses), each lint of the census's six once, unused_parens twice (y and the `if`; z's
-//! stand around an operand, which rustc's rule leaves).
+//! a comma after the last, indent, comma alone, semicolon, delims z's parentheses), each lint of the census's six
+//! once, unused_parens twice (y and the `if`; z's stand around an operand, which rustc's rule leaves).
 #![no_std]
 #![no_main]
 unsafe extern "C" {
