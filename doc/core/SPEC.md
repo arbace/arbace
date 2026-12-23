@@ -4721,7 +4721,7 @@ PP5). A program that defines a library function whose name is not in the builder
 it needs `:reserved?` given; a raiser that links musl has musl's names and must pass them. The type is not judged: a union, a
 bit-field's structure or a wide type is the raiser's tier to refuse.
 
-*Choices (cfacts-1222's, not ruled).* **PP1, Rust's demands apart.** (a) One answer for both languages, the stricter; (b) the shape
+*Choices (cfacts-1222's; PP1 to PP4 confirmed as built by the user, 2026-12-22 19:30 to 19:44 UTC, PP5 not ruled).* **PP1, Rust's demands apart.** (a) One answer for both languages, the stricter; (b) the shape
 with `:borrow` beside it. *Recommended and built: (b)*: Go loses nothing to Rust's aliasing. **PP2, the slice's length.** (a) The
 length parameter; (b) the object the call gives. *Recommended and built: (b)*, above. **PP3, a pointer the call reads from memory**
 (a heap's, a structure's member). (a) Forbidden (`:source`); (b) a reference made of the raw pointer in an `unsafe` block at the
@@ -6447,7 +6447,7 @@ that the judges refuse.
    - c2r ignores the label, and so does ci: its builder reads no :c/asm-label, so both call sqrt.
    - c2r's run is therefore ci's. The gap is ci's (gcc calls sqrtf) and is left to the C crop.
 
-**Decisions** (each built on its recommended option; not ruled):
+**Decisions** (each built on its recommended option; 226-D1 to D3 confirmed as built by the user, 2026-12-22 19:30 to 19:44 UTC):
 
 - **226-D1, an entry's form.**
   - (a) One static array a priority, its entries in the checker's order. Rust keeps an array's order, and rustc keeps no
@@ -13384,7 +13384,7 @@ for them needs OCaml and a JavaScript engine joined to Chez and gcc, not built.
   compared with, eleven), refuses a line before the first form, and holds the standard error to the table's `(stderr ...)` lines
   exactly. So a glue's own error, which ends Chez's `--script` with the same status 255, refuses the record by its message, and a
   line more in any form refuses it. The program ends by Chez's own refusal of the last form's re-entry, so no line printed at
-  its end can mark it; the error's text is that mark (decision of the cure, not ruled). Still not checked: the causes, the
+  its end can mark it; the error's text is that mark (decision of the cure, confirmed as built by the user, 2026-12-22 21:28 UTC). Still not checked: the causes, the
   second text of each `(out ...)` line: two lines of the expectation with equal values exchanged (lines 2 and 4, `112`) pass,
   as the table names lines by number and the judge compares values.
 - *The glue's marker.* The judge starts a form's lines at `@skip N` as at `@form N` (the glue's marker before a form it does not
@@ -26909,7 +26909,7 @@ int64 of its bits, which `Join.Do` and the exports convert (before, a managed wo
 than four, and more than four results (CR8-H15); a handle inside a function's type (CR8-T11), `cstring`, `(pinned bytes)`, as
 everywhere.
 
-### 36.29 Decisions (CR8-H13 to CR8-H18), not ruled: what is built carries the recommended option
+### 36.29 Decisions (CR8-H13 to CR8-H18), built as recommended, confirmed as built by the user, 2026-12-22 21:28 UTC
 
 **DECISION CR8-H13: how a side says what an enum or a record is.**
 - (a) GHC's `Generic` over the side's own declaration, an instance without a body. (b) A class whose instance lists the names and
