@@ -19,6 +19,8 @@
 (set! *warn-on-reflection* true)
 
 (defn- bytes-of ^bytes [f] (java.nio.file.Files/readAllBytes (.toPath (java.io.File. (str f)))))
+(defn- sha256 "The SHA-256 of bytes, in hex." ^String [^bytes b]
+  (apply str (map #(format "%02x" (bit-and (long %) 0xff)) (.digest (java.security.MessageDigest/getInstance "SHA-256") b))))
 (defn- now ^long [] (System/nanoTime))
 (defn- ms [^long t0] (quot (- (now) t0) 1000000))
 
@@ -71,18 +73,20 @@
   or {:refused CLASS :why TEXT :ms}. The functions' code is made, raised and written one function at a time (flat/*streamed*,
   c/raise-into), into a file of its own beside OUT, then a second has the header and the body and is renamed OUT, whole or not at all. OUT is
   deleted first: after a refusal, a full disk or a kill there is no unit, an earlier run's no more than a part of this one's. The text is
-  the same as c/raise and k/print-unit's of the whole."
+  the same as c/raise and k/print-unit's of the whole. The header's :source names the executable by its :sha256, which
+  bin/lib/core/mach-real holds against the executable it is given (a unit is never judged against a run of another)."
   [root crop file out]
   (let [isa (asm/isa-of crop) t0 (now)
         table (read-string (slurp (str root "/test/core/mach/" (:arch-dir isa) ".edn")))
         nm (.getName (java.io.File. (str file)))
         to (.getAbsoluteFile (java.io.File. (str out)))
         _ (java.nio.file.Files/deleteIfExists (.toPath to))
+        exe (bytes-of file)
         body (java.io.File/createTempFile "body-" ".tmp" (.getParentFile to)) whole (java.io.File/createTempFile "unit-" ".tmp" (.getParentFile to))]
     (try
-      (let [{:keys [commands codes entries]} (binding [run/*arguments* true flat/*streamed* true] (run/commands crop (bytes-of file) table))
+      (let [{:keys [commands codes entries]} (binding [run/*arguments* true flat/*streamed* true] (run/commands crop exe table))
             header (with-open [w (java.io.BufferedWriter. (java.io.OutputStreamWriter. (java.io.FileOutputStream. body) "UTF-8") 1048576)]
-                     (c/raise-into (fn [] (mapcat #(if (= % :codes) (codes) [%]) commands)) (str nm ".nodes") {:crop :c :nodes nm} w))]
+                     (c/raise-into (fn [] (mapcat #(if (= % :codes) (codes) [%]) commands)) (str nm ".nodes") {:crop :c :nodes nm :sha256 (sha256 exe)} w))]
         (with-open [o (java.io.BufferedOutputStream. (java.io.FileOutputStream. whole) 1048576)]
           (.write o (.getBytes ^String header "UTF-8"))
           (java.nio.file.Files/copy (.toPath body) o))
