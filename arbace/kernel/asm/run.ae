@@ -328,7 +328,7 @@
   "In a program that may make a thread, mach$ecall's statements for the calls of threads (§44.11), the number as x86-64's in (il 1): set_robust_list
   answered 0; fork and vfork refused by name; clone of a thread: a block mapped, the calling thread's state copied into it as the new one starts
   with it (its result 0, its stack, its thread pointer), and the evaluator's __clone (CLONE-FN) runs THREAD-FN on it, which goes on from there."
-  [crop p cell sys clone-fn thread-fn sw]
+  [crop p cell sys clone-fn thread-fn sw ws]
   (let [{:keys [args result stack]} (machines crop) {:keys [clone tls calls]} (threads crop)
         arg #(ld (cell (nth args (get clone %))))
         in (fn [x] (list 'adds '(il 2) (list 'i (get (:offset p) x)) 1))
@@ -356,7 +356,10 @@
                        (st (in :resv-size) '(i 0))
                        ;; the controls' :thread-mode-fresh: a new thread whose floats' mode and exceptions are a program's first, not its parent's (Linux's fpu_clone copies them)
                        (when-let [at (when (= flat/*mutant* :thread-mode-fresh) (get (:offset p) 'MXCSR))] (st (list 'adds '(il 2) (list 'i at) 1) '(i 0x1f80)))
+                       ;; the parent's ptid under CLONE_PARENT_SETTID, `written`'s: held off what is kept, and marked written after (main 12-23)
+                       (when-let [ss (ws :hold #{56})] (list 'do ss))
                        (st (cell result) (call clone-fn (list 'fa thread-fn) (list 'adds '(il 2) (list 'i thread-block) 1) (arg :flags) '(il 2) (arg :ptid) (arg :tls) (arg :ctid)))
+                       (when-let [ss (ws :mark #{56})] (list 'when (list 'cmp "gt" "i64" (ld (cell result)) '(i 0)) (list 'do ss)))
                        ;; the new thread may have run (§44.11)
                        (list 'do (vec sw))
                        '(ret)]))))])))
@@ -732,18 +735,56 @@
   (:calls) each that writes: one missing here would keep the marks that stood there, and a read of it trap (§46.9)."
   [crop]
   ;; read, rt_sigprocmask, rt_sigpending, rt_sigaction, ioctl; readv (:iov, each buffer as far as the result reaches), clock_gettime,
-  ;; fcntl's F_GETLK (CRS23 mach-real-amd64)
-  (cond->> [[0 1 :result] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8 [1 0x5413]] [19 1 :iov] [228 1 16] [72 2 32 [1 5]]]
+  ;; fcntl's F_GETLK, clone's ptid under CLONE_PARENT_SETTID (WHEN [ARGUMENT BIT :bit], a bit set) (CRS23 mach-real-amd64, main 12-23)
+  (cond->> [[0 1 :result] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8 [1 0x5413]] [19 1 :iov] [228 1 16] [72 2 32 [1 5]]
+            [56 2 4 [0 0x100000 :bit]]]
     ;; the controls' :written-dropped: clock_gettime's entry left out, which the check below names
     (= flat/*mutant* :written-dropped) (remove #(= 228 (first %)))
     true vec))
 
+(def ^:private writes-kept '(trap "a system call that writes what the program may not write, its code among it"))
+
+(defn- written-statements
+  "mach$ecall's statements for the entries of `written` whose number NRS holds (the number as x86-64's in (il 1)). MODE :hold, before the
+  call: a trap by name where what it would write meets KEEP, the code among it (Linux's EFAULT for a text not writable; the lowered code
+  would not see it changed), as many bytes as it may write (read's its count, the argument after the buffer); :mark, after a call that
+  succeeded (RES its result), what it wrote given a value by the holes' function H with its TABLE, nothing without H. ARG the node of an
+  argument by its index; K and R mach$ecall's spare slots, readv's (its iovecs, 1024 at most, or crt answers EINVAL)."
+  [crop mode nrs {:keys [arg res keep h table k r]}]
+  (let [is? (fn [nr] (list 'cmp "eq" "i64" '(il 1) (list 'i nr)))
+        and* (fn [& xs] (reduce #(list 'bin "and" "u64" %1 %2) xs))
+        cond-of (fn [nr w] (if-let [[a v bit] w]
+                             (and* (is? nr) (if bit (list 'cmp "ne" "u64" (list 'bin "and" "u64" (arg a) (list 'i v)) '(i 0)) (list 'cmp "eq" "u64" (arg a) (list 'i v))))
+                             (is? nr)))
+        meets (fn [a n] (reduce #(list 'bin "or" "u64" %1 %2) '(i 0)
+                                (for [[lo hi] keep] (and* (list 'cmp "lt" "u64" a (list 'i hi)) (list 'cmp "gt" "u64" (list 'bin "add" "u64" a n) (list 'i lo))))))
+        gives (fn [a n] (eff (list 'call (list 'fnref h) [(list 'ai a) (list 'ai n) '(ai (i 1)) (list 'ai table)])))]
+    (when (case mode :hold (and (seq keep) (not= flat/*mutant* :calls-anywhere)) :mark h)
+      (vec (remove nil?
+        (for [[nr at n w] (if (and (= mode :mark) (= flat/*mutant* :written-unseen)) [[0 1 :result]] (written crop)) :when (nrs nr)
+              ;; the controls' :hold-dropped: clock_gettime's hold left out
+              :when (not (and (= mode :hold) (= nr 228) (= flat/*mutant* :hold-dropped)))]
+          (if (= n :iov)
+            ;; readv: each iovec's buffer; marked as far as the result reaches (K the iovec, R what is left)
+            (when (and k (or (= mode :hold) (and r (not= flat/*mutant* :iov-unmarked))))
+              (let [iov (list 'adds (arg at) (list 'il k) 16) base (ld iov) len (ld (list 'adds iov '(i 8) 1)) left (list 'il r)]
+                (if (= mode :hold)
+                  (when-do (is? nr) (eff (list 'is k '(i 0)))
+                           (list 'loop (and* (list 'cmp "lt" "u64" (arg 2) '(i 1025)) (list 'cmp "lt" "u64" (list 'il k) (arg 2))) nil
+                                 (list 'do [(when-do (meets base len) (eff writes-kept)) (eff (list 'is k (list 'bin "add" "u64" (list 'il k) '(i 1))))]) 0))
+                  (let [n (list 'if (list 'cmp "lt" "u64" len left) len left)]
+                    (when-do (is? nr) (eff (list 'is k '(i 0))) (eff (list 'is r res))
+                             (list 'loop (and* (list 'cmp "lt" "u64" (list 'il k) (arg 2)) (list 'cmp "ne" "u64" left '(i 0))) nil
+                                   (list 'do [(gives base n) (eff (list 'is r (list 'bin "sub" "u64" left n))) (eff (list 'is k (list 'bin "add" "u64" (list 'il k) '(i 1))))]) 0))))))
+            (let [size (cond (= n :result) (if (= mode :hold) (arg (inc (long at))) res) (vector? n) (arg (first n)) :else (list 'i n))]
+              (when-do (cond-of nr w) (if (= mode :hold) (when-do (meets (arg at) size) (eff writes-kept)) (gives (arg at) size)))))))))))
+
 (def ^:private writes-nothing
   "The calls passed on that write nothing into the program's memory, by x86-64's numbers: write, open, close, lseek, munmap, writev, getpid,
   exit, kill, rmdir, unlink, gettid, set_tid_address, exit_group, sched_yield, futex, tkill, tgkill, set_robust_list, rt_tgsigqueueinfo;
-  mmap, mprotect and brk, memory of their own (crt's); rt_sigreturn and clone, fork and vfork, the judge's own (the signal's frame; clone's
-  ptid and ctid words, crt's __clone's)."
-  #{1 2 3 8 11 20 39 60 62 84 87 186 218 231 24 202 200 234 273 297 9 10 12 15 56 57 58})
+  mmap, mprotect and brk, memory of their own (crt's); rt_sigreturn, the signal's frame the judge's own; fork and vfork, refused by name.
+  (clone is `written`'s, its ptid; its ctid, cleared at a thread's end, a limit of §46.9.)"
+  #{1 2 3 8 11 20 39 60 62 84 87 186 218 231 24 202 200 234 273 297 9 10 12 15 57 58})
 
 (defn- calls-written
   "CROP's calls passed on (machines', threads' and signals' :calls), each written's or writes-nothing's: a call added that writes into the
@@ -803,7 +844,8 @@
         ;; readv passed on (by x86-64's number): its buffers held off what is kept, and with holes marked written, each a loop over the
         ;; iovecs (the slot after the holes' its bytes still to mark)
         readv? (some #{19} (vals calls)) holes (get (:fn p) :holes)
-        writes-kept '(trap "a system call that writes what the program may not write, its code among it")]
+        ws (fn [mode nrs] (written-statements crop mode (every-pred nrs (set (vals calls))) {:arg #(ld (cell (nth args %))) :res (ld (cell result)) :keep keep :h holes :table (:table p)
+                                                             :k (when (or holes readv?) slots) :r (when (and holes readv?) (inc (long slots)))}))]
     (assoc p :commands
            ;; ci takes a static and a function by its number, declared before its use and in order
            ;; streamed (flat/*streamed*), :codes stands where the functions' code commands go, :codes of the result makes them
@@ -840,30 +882,20 @@
                                          ;; a number no Linux has
                                          (list 'when '(cmp "ge" "u64" (il 0) (i 1024)) (list 'do [(st (cell result) '(i -38)) '(ret)]))
                                          (list 'when '(cmp "lt" "i64" (il 1) (i 0)) (list 'do [(eff '(trap "a system call this judge does not pass on"))]))]
-                                        (when threads? (clone-statements crop p cell sys (+ n 5) (+ n 6) sw))
-                                        [;; a call that would write what is kept, or take it away: read, and mmap at a place that is fixed, munmap
+                                        (when threads? (clone-statements crop p cell sys (+ n 5) (+ n 6) sw ws))
+                                        [;; a call that would take what is kept away: mmap at a place that is fixed, munmap (memory goes by whole pages)
                                          (list 'when (reduce #(list 'bin "or" "u64" %1 %2) '(i 0)
                                                              (when-not (= flat/*mutant* :calls-anywhere)
-                                                              (for [[nr at n] [[0 1 2] [9 0 1] [11 0 1]] [lo hi] keep
-                                                                   ;; memory comes and goes by whole pages
-                                                                   :let [[lo hi] (if (= nr 0) [lo hi] [(down lo) (up hi)])]
+                                                              (for [[nr at n] [[9 0 1] [11 0 1]] [lo hi] keep
+                                                                   :let [[lo hi] [(down lo) (up hi)]]
                                                                    :let [arg #(ld (cell (nth args %))) and* #(reduce (fn [a b] (list 'bin "and" "u64" a b)) %&)]]
                                                                (and* (list 'cmp "eq" "i64" '(il 1) (list 'i nr))
                                                                      (if (= nr 9) (list 'cmp "ne" "u64" (list 'bin "and" "u64" (arg 3) '(i 0x10)) '(i 0)) '(i 1))
                                                                      (list 'cmp "lt" "u64" (arg at) (list 'i hi))
                                                                      (list 'cmp "gt" "u64" (list 'bin "add" "u64" (arg at) (arg n)) (list 'i lo))))))
                                                (list 'do [(eff writes-kept)]))]
-                                        ;; readv: each of its buffers (1024 at most, or crt answers EINVAL), as mach-real-riscv64-1223's (cea183a870)
-                                        (when (and readv? (seq keep) (not= flat/*mutant* :calls-anywhere))
-                                          (let [arg #(ld (cell (nth args %))) and* #(reduce (fn [a b] (list 'bin "and" "u64" a b)) %&) at slots
-                                                field #(ld (list 'adds (arg 1) (list 'bin "add" "u64" (list 'bin "mul" "u64" (list 'il at) '(i 16)) (list 'i %)) 1))]
-                                            [(eff (list 'is at '(i 0)))
-                                             (list 'loop (and* '(cmp "eq" "i64" (il 1) (i 19)) (list 'cmp "lt" "u64" (arg 2) '(i 1025)) (list 'cmp "lt" "u64" (list 'il at) (arg 2))) nil
-                                                   (list 'do [(list 'when (reduce #(list 'bin "or" "u64" %1 %2) (for [[lo hi] keep] (and* (list 'cmp "lt" "u64" (field 0) (list 'i hi))
-                                                                                                                                      (list 'cmp "gt" "u64" (list 'bin "add" "u64" (field 0) (field 8)) (list 'i lo)))))
-                                                                    (list 'do [(eff writes-kept)]))
-                                                              (eff (list 'is at (list 'bin "add" "u64" (list 'il at) '(i 1))))])
-                                                   0)]))
+                                        ;; a call that would write what is kept: each of `written`'s, held off it (main 12-23: one table for both)
+                                        (ws :hold (complement #{56}))
                                         ;; an mprotect that takes PROT_EXEC from a page of the code: Linux faults at the next instruction fetched there, which the
                                         ;; lowered code never fetches (what mmap and mprotect permit otherwise is crt's to keep, §44.6)
                                         (when (and protects (seq code-pages) (not= flat/*mutant* :exec-kept))
@@ -890,21 +922,8 @@
                                                                                     (if (and (= i 2) (= flat/*mutant* :prot-dropped))
                                                                                       (list 'if '(bin "or" "u64" (cmp "eq" "i64" (il 1) (i 9)) (cmp "eq" "i64" (il 1) (i 10))) '(i 3) v)
                                                                                       v))))]
-                                          (let [read-in (when-let [h (get (:fn p) :holes)]
-                                                          (let [arg #(ld (cell (nth args %))) res (ld (cell result))
-                                                                gives (fn [a n] (eff (list 'call (list 'fnref h) [(list 'ai a) (list 'ai n) '(ai (i 1)) (list 'ai (:table p))])))
-                                                                is? (fn [nr] (list 'cmp "eq" "i64" '(il 1) (list 'i nr)))]
-                                                            (when-do (list 'cmp "ge" "i64" res '(i 0))
-                                                                     (list 'do (vec (remove nil? (for [[nr at n [w v]] (if (= flat/*mutant* :written-unseen) [[0 1 :result]] (written crop))]
-                                                                                      (if (= n :iov) (when (and readv? (not= flat/*mutant* :iov-unmarked))
-                                                                                        ;; readv: each iovec's buffer, as far as the result reaches (slot k the iovec, k+1 what is left)
-                                                                                        (let [k slots r (inc (long slots)) iov (list 'adds (arg at) (list 'il k) 16)
-                                                                                              left (list 'il r) len (ld (plus iov 8)) n (list 'if (list 'cmp "lt" "u64" len left) len left)]
-                                                                                          (when-do (is? nr) (eff (list 'is k '(i 0))) (eff (list 'is r res))
-                                                                                                   (list 'loop (list 'bin "and" "u64" (list 'cmp "lt" "u64" (list 'il k) (arg 2)) (list 'cmp "ne" "u64" left '(i 0))) nil
-                                                                                                         (list 'do [(gives (ld iov) n) (eff (list 'is r (u64 "sub" left n))) (eff (list 'is k (u64 "add" (list 'il k) '(i 1))))]) 0))) )
-                                                                                        (when-do (if w (list 'bin "and" "u64" (is? nr) (list 'cmp "eq" "u64" (arg w) (list 'i v))) (is? nr)) (gives (arg at) (cond (= n :result) res (vector? n) (arg (first n)) :else (list 'i n))))))))))))
-                                                ]
+                                          ;; what a call that succeeded wrote has a value (§46.9): each of `written`'s
+                                          (let [read-in (when holes (when-do (list 'cmp "ge" "i64" (ld (cell result)) '(i 0)) (list 'do (ws :mark (complement #{56})))))]
                                           ;; with a handler: rt_sigaction and rt_sigreturn its own, the signals kept for the call's end delivered after its result
                                           (if signals
                                             (concat (:sigaction sc) [((:insys sc) 1) (when-do (quote (cmp "ne" "i64" (il 1) (i 13))) g) ((:insys sc) 0) read-in] (:drain sc))

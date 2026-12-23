@@ -32562,7 +32562,11 @@ They have a value again (what memory holds, as in any other place) once written,
 function's return those below its stack's pointer, at a handler's its frame. Without that `strlen`, which reads eight bytes at a time, trapped in the stack a handler had used (a review's finding).
 A read of eight bytes of which one has no value traps still, and so does the copy of a struct laid over such bytes in the same function.
 **Among threads** (§44.11) the bytes are the memory's, not a thread's: the table stands in the static all threads share, past its word, and `mach$holes` begins with the switch's mark, as every function
-there. Two limits, both a trap and never a value: only the main thread's stack is cleared at a return, and what clone and a thread's exit write at the id words counts as no store.
+there. Two limits, both a trap and never a value: only the main thread's stack is cleared at a return, and what a thread's exit writes at its id word (ctid, cleared by crt's
+__clone at the thread's end, where no call of the program stands to hang it on) counts as no store: a read of that word traps only where it stood on such bytes. Clone's own
+write, the parent's ptid under CLONE_PARENT_SETTID, is `written`'s (CRS23 mach-real-amd64, 12-23). The same table holds every call's writes off what the program keeps, its code among
+it: a buffer there traps by name ("a system call that writes what the program may not write"; Linux: EFAULT), `mach-amd64-readv-code.s` and `mach-amd64-written-code.s`; and
+every call passed on is in `written` or in `writes-nothing`, else the lowering refuses naming it.
 
 **Programs**: `mach-amd64-envread.s` and `mach-amd64-envwrite.s` trap, `mach-amd64-envkeep.s` stores over such bytes, part by part, and sets the environment again, `mach-amd64-envdead.s` uses the stack again where they stood and lets system calls write there. `mach-amd64-mxcsr.s`, twelve checks in the four modes, the status naming the one that fails; four faults in the table are each found at their own. `mach-amd64-ssemask.s` divides by zero
 unmasked (the processor: SIGFPE) and `mach-amd64-flush.s` sets FTZ (the processor goes on): both trap by name. By hand, on this AMD processor: a program that sets each mode by musl's
