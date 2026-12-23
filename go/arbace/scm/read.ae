@@ -112,10 +112,25 @@
 
 (go/method readFail "readFail raises Chez's read error: &lexical, &message and &irritants (format, arguments, position, port).\n"
   ^any [^{:tag (* reader)} r ^string format & ^{:tag (slice any)} args]
+  (.readFailAt r (.-pos r) format args))
+
+(go/method failPast "failPast raises the error of the closer or dot at the reader, read: the port goes on after it, as Chez's token reader leaves it.\n"
+  ^any [^{:tag (* reader)} r ^string format]
+  (let [at (.-pos r)]
+    (.next r)
+    (.readFailAt r at format nil)))
+
+(go/func closeError "closeError is the message of a closer where no datum ends.\n" ^string [^rune c]
+  (when (== c \])
+    (return "unexpected close bracket"))
+  "unexpected close parenthesis")
+
+(go/method readFailAt
+  ^any [^{:tag (* reader)} r ^int at ^string format ^{:tag (slice any)} args]
   (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record))
                                           (MakeSimple CondLexical)
                                           (MakeSimple CondMessage (Str "~? at char ~a of ~s"))
-                                          (MakeSimple CondIrritants (List (Str format) (ListTail args Null) (conv int64 (.-pos r)) false))))))
+                                          (MakeSimple CondIrritants (List (Str format) (ListTail args Null) (conv int64 at) false))))))
   nil)
 
 (go/method readEof ^any [^{:tag (* reader)} r ^string what]
@@ -508,10 +523,14 @@
           ;; R6RS 4.2.1: a list ends by the closer of its opener; the other one is Chez's error, at the closer
           (when (!= c end)
             (cond
-              (== end \]) (.readFail r "bracketed list terminated by parenthesis")
-              (== what "list") (.readFail r "parenthesized list terminated by bracket")
-              (== what "bytevector") (.readFail r "non-octet found in bytevector")
-              :else (.readFail r "unexpected close bracket")))
+              (== what "list")
+              (do
+                (.next r)
+                (if (== end \])
+                  (.readFail r "bracketed list terminated by parenthesis")
+                  (.readFail r "parenthesized list terminated by bracket")))
+              (== what "bytevector") (.failPast r "non-octet found in bytevector")
+              :else (.failPast r "unexpected close bracket")))
           (.next r)
           (when (and seen (== tail nil))
             (.readFail r "expected one item after dot (.)"))
@@ -524,14 +543,19 @@
           (cond
             dot
             (do
+              (when (== what "bytevector")
+                (.failPast r "non-octet found in bytevector"))
               (when (or vector seen (== (len items) 0))
-                (.readFail r "unexpected dot (.)"))
+                (.failPast r "unexpected dot (.)"))
               (.next r)
               (.skipAtmosphere r)
               (let [(values c2 ok3) (.peek r)]
                 (when (not ok3)
                   (.readEof r what))
                 (when (or (== c2 \)) (== c2 \]))
+                  (when (!= c2 end)
+                    (.failPast r (closeError c2)))
+                  (.next r)
                   (.readFail r "expected one item after dot (.)"))
                 (set! tail (.datum r what))
                 (set! seen true)))
@@ -741,9 +765,7 @@
               (set! end tail))
             (return (ListTail items end)))))
       (case [\) \]]
-        (if (== c \])
-          (return (.readFail r "unexpected close bracket"))
-          (return (.readFail r "unexpected close parenthesis"))))
+        (return (.failPast r (closeError c))))
       (case [\"]
         (.next r)
         (return (.readString r)))
