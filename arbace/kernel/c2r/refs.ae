@@ -193,12 +193,15 @@
                  (take-while some? (iterate #(when (seq? %) (when ('#{. :index * :paren} (first %)) (second %))) x)))))
 
 (defn- lent-static
-  "A static's place with the reference to the whole written out, `(&mut *&raw mut S)[1..]`: a slice of a raw pointer's place would
-  borrow it without saying so (rustc's dangerous_implicit_autorefs)."
+  "A static's array place x with the reference to it written out, `(&mut (*&raw mut S).a)[1..]`: a slice of a raw pointer's place
+  would borrow it without saying so (rustc's dangerous_implicit_autorefs). Of the array alone: a reference to the whole static would
+  stand beside one to another of its members."
   [x mut?]
-  (cond (and (seq? x) (= '* (first x)) (seq? (second x)) (= '&raw (first (second x)))) (list (if mut? '&mut '&) x)
-        (and (seq? x) ('#{. :index} (first x))) (apply list (first x) (lent-static (second x) mut?) (drop 2 x))
-        :else x))
+  (if (loop [y x] (cond (not (seq? y)) false
+                        ('#{. :index} (first y)) (recur (second y))
+                        :else (and (= '* (first y)) (seq? (second y)) (= '&raw (first (second y))))))
+    (list (if mut? '&mut '&) x)
+    x))
 
 (defn- syms "The names a form uses, a member's aside." [x]
   (set (filter symbol? (tree-seq coll? #(if (and (seq? %) (= '. (first %))) [(second %)] (seq %)) x))))
@@ -485,14 +488,16 @@
                          (list :index (lent-static (second f) true) (nth f 2)) f))
         lend (fn [{:keys [static]} f] (cond-> (list from-mut (list '&mut (if static (ranged f) f))) static ((:in-unsafe env))))
         of-all (fn [p] (list '.as_slice_of_cells (lend p (list :index (:object p) '..))))
-        same (fn [a b] (and (= (:root a) (:root b)) (not (apart? (:object a) (:object b)))))
+        ;; (an object without a name, a compound literal, is one only with itself, whatever it holds)
+        same (fn [a b] (or (identical? a b) (and (:root a) (= (:root a) (:root b)) (not (apart? (:object a) (:object b))))))
         binders (atom [])
         form (fn [{:keys [object ix slice] :as p}]
                (let [g (filterv #(same p %) objs)]
-                 (doseq [q parts :when (and (:ref q) (not (:object q)) (= (:root q) (:root p)))] (no p "an object lent by a reference too"))
+                 (doseq [q parts :when (and (:ref q) (not (:object q)) (:root p) (= (:root q) (:root p)))] (no p "an object lent by a reference too"))
+                 (when (some #(= (:root p) (root %)) (mapcat #(raw-refs (:form %)) (remove :ref parts))) (no p "an object whose raw address is given too"))
                  (when (and (next g) (some #(effects? [(:object %) (:f (:ix %))]) g) (not (fault? "ref-effect")))
                    (no p "an object given twice at an index with an effect"))
-                 (when-not (every? #(and (= object (:object %)) (= (nil? ix) (nil? (:ix %)))) g) (no p "two places of one object, one within the other"))
+                 (when-not (every? #(and (= object (:object %)) (= (nil? ix) (nil? (:ix %)))) g) (no p "places of one object that may overlap"))
                  (if (= 1 (count g))
                    (cond (and slice ix) (list '.as_slice_of_cells (lend p (list :index object (if (= {:c 0} ix) '.. (from-form ix)))))
                          slice (list 'core.slice/from_ref (lend p object))
