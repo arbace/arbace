@@ -2424,3 +2424,64 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Checked:** by a non-author on the arm64 host as well; both processors' templates, 20 judged on amd64 and 21 on arm64, 0 failed.
 - **Lesson:** a change to an emitter runs `native-sample --only templates` on both processors before it lands; it takes under two minutes.
 - **After crs23-fpcr-1223 and mach-altframe-1223:** their rows on the arm64 processor at b5e6d55fdf: 50 judged, 0 failed, 33 programs' runs compared. mach-altframe's rows had not met an arm64 processor before.
+
+## 2026-12-23 19:52 UTC: A run that names items fails for every name it did not judge (judges-named-1223)
+
+- **The fault class:** many of the core's judges take a list of names (`--only`, `--list`, a family). A name that a filter, a step or a missing row dropped was not said, and the run passed on the others. Some named runs judged nothing and passed.
+- **The rule (SPEC §37.7, built as recommended, not ruled by the user):** a named run fails for every name it did not judge, by that name with its reason; one that judged nothing fails. A malformed list, an unknown option or malformed seeds is status 2 before any work.
+- **One helper:** bin/lib/core/named.bash. `named_list` is the one reader of a list file, `named_rows` the filter on it, `named_unjudged` the verdict. Thirteen drivers use it, so a filter cannot drift from its count.
+- **Two readings by non-authors** found fourteen faults, all cured: rows that read a script's text instead of running it, a verdict wired to nothing, a name expanded as a glob, a list whose notes one side stripped and the other did not.
+- **Judged:** core-cures-test's part N, 84 checks on made-up checkouts; each planted fault fails on the scripts before the cure.
+- **Alternatives:** eight copies of the filter in the drivers (they drift); refusing `--only` beside `--list` (both together are a subset, which readers use).
+- **Open:** python-run's and ocaml-run's `--only`, on this helper (judges-named-2-1223).
+
+## 2026-12-23 19:55 UTC: Every option of a C program's command line is judged, none dropped (c-options-1223)
+
+- **The silent fault:** ci knew a list of options it refuses, and dropped every other one unsaid. An option that changes a program's meaning (-ffast-math's kin, -finstrument-functions, an ISA macro, a dialect) then ran without its effect. Eight known options were read but never reached the reference's command line.
+- **Now an allow-list over gcc 15.2's own option records** (1,962, generated from the pinned tarball's .opt files): each option is modelled, taken because it changes nothing that a right program computes, or refused by its name. An option whose whole effect is macros gets gcc's own `-dM` difference, recorded by the pinned gcc; the x86 ISA options, -fpic, -pthread and -march are of that kind. Of two spellings of one variable the last wins, as in gcc.
+- **Modelled anew:** -fgnu89-inline. **Refused, by choice:** traditional cpp, pairs of ISA options that nobody measured together, a larger __BIGGEST_ALIGNMENT__, `:macros` options for C++ until they are wired.
+- **Built as recommended, not ruled by the user:** the seven choices D1 to D7, SPEC §12.3; Alpine's _FORTIFY_SOURCE is left out of the model; -ftrapv is a named limit.
+- **Held by two readers' thirteen findings,** all cured: -ftrapv judged after its order was lost, the judge's own trailing options left out of the reference's line, an alias's target found by a mangled name, a check that fetched a tarball. A check never fetches now.
+- **A slip on the way:** an agent's check on the Mac ran curl once for the pinned gcc URL before that cure, without the user's word; it failed and left nothing.
+- **A correction:** the message of commit 80f25b0950 says its F3 rows failed first; they changed no code and passed before as well.
+- **Judged:** the read of all 2,579 corpus files is unchanged; 39 programs whose options changed class pass interpreted and compiled; compile check of nine namespaces, 0 failed.
+- **Open, no case today:** an alias record that is also a SeparateAlias would be skipped by the generator; none of gcc's eight files has one that matters.
+- **Looked at:** no header of musl branches on __OPTIMIZE__ or __SSP__; three of libstdc++ do (istream, bits/cow_string.h, c++config.h).
+- **Next:** the same for C++ (c-options-cpp-1223).
+
+## 2026-12-23 20:16 UTC: The control :signal-floats-unseen names what it leaves out (2026-12-23)
+
+- What: arbace/kernel/asm/flat.ae's control :signal-floats-unseen drops the float unit's exceptions alone from a signal handler's
+  context, no longer every float cell. Since crs23-fpcr-1223 (main b5e6d55fdf) arm64's FPCR is one of those cells, and the control
+  took it out of a state that still named it: the check of arm64's whole mach-flat table ended in a NullPointerException on main and
+  judged none of its rows. Found by the author of mach-signals-1223, whose commit f74c1c238d this is, alone.
+- Why it was not seen: that landing ran only the rows it touched. The working rule from now on: a change to arbace/kernel/asm/ or
+  arbace/kernel/flat.ae runs the whole table of every processor it can reach after its last merge of main.
+- Checked at the merged head, on the evaluator: arm64's whole table (the only one that has this control), 205 judged, 0 failed, and
+  the rows of signals with their controls on amd64 (54) and riscv64 (26), 0 failed.
+
+## 2026-12-23 20:19 UTC: Scheme displays conditions as Chez does, and flvector is a type of its own (scheme-display-1223)
+
+- **Now:** `display-condition` writes what Chez's REPL reports ("Exception in WHO: MESSAGE"). A runtime's own error carries a new `&format` part, and only a condition with that part has its message formatted; any other writes it as it stands, then its irritants. `display` and `~a` abbreviate quote forms; `~x`, `~o`, `~b`, `~r` abbreviate them outside vectors; `pretty-print` on its one line.
+- **flvector** was a vector and is a type of its own: read, written, compared and copied as Chez's. The copies' errors use Chez's words. `utf8->string` takes a byte F5 to FF as no sequence.
+- **Goldens** are Chez 10.3.0's own runs at its pin (queue data/scheme-display-1223, edges-row, display-probe, range-words, flvector-type), never si's.
+- **Judged** by the Mac at 910a46692f: `bin/si unit`, the essential subset with no regression, the four new rows interpreted and compiled, all 37 files of the mats (two verdicts moved, both now passing). Two non-authors read it; the `&format` part once more by itself.
+- **Limits, in SPEC §14:** `pretty-print` breaks no lines; `~?` and `~( ~)` missing in the runtime's own format, and `errorf`, `warningf` that format before they raise, are scheme-format-1223's.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 20:23 UTC: C's static initializers run after what they need, and a list item must have a type that fits (c-static-init-1223)
+
+- **Silent before:** `static double x = sqrt(2.0) / 2;` was 0.5: the initializer ran before musl's constants. One that copies a const object could run before it and read 0. `struct T v = { u };` with a struct u put an address in an int. The REPL's Log2E of go.math was rounded twice (1,425 of 3,232 small ratios wrong).
+- **Now:** initializers that call a function, or read an object whose own initializer comes later, run after what they need (build.ae's init-schedule). Every item of a list is held to C's rule of assignment, refused in gcc's words (check.ae). A ratio rounds once.
+- **LLVM's direct emission:** an undefined weak function is null, as gcc and lld link it; built as recommended, not ruled by the user. An unguarded call of one ends the run with its name. Its judge compares every key of an object and a fragment, closed lists on every kind, with controls.
+- **Red on main before, cured here:** llvm-sample (since c-real-1223's link rules), five tests of judge-test, four of llvm-direct's fixtures. judge-test is a step of --full that last passed on 2026-12-21; only essential gates have run since.
+- **Found by others:** the Mac's llvm-diff found the structure given to an int and the aligned compound literal; a non-author's two readings found that the judge's list of keys was open, and an object alias's order.
+- **Judged:** llvm-sample 33 rows, 0 failed; all 23 fixtures of llvm-direct as expected; three rows of the run corpora with the link check; compile check of 59 sources, 0 failed.
+- **Limits, in SPEC:** the schedule follows names, not pointers; the list check skips vectors and ranges past 65,536 elements; llvm-direct's comparison does not see `:weak`, `:tls` or `:common` of an object.
+- **Owed to the final proofs:** judge-test whole on the landed head; C++'s and Rust's lowered programs through the new checker (49 units of the C++ runtime are accepted).
+
+## 2026-12-23 20:27 UTC: The arm64 template sample is green again: two sites of fcmpe that no case reaches (templates-fcmp-2-1223)
+
+- **Red on main since templates-fcmp-1223 (61a7c7eef2):** the enumeration learned `fcmpe`, and `native-template-meaning sample arm64` then found two templates neither judged nor listed: `fcmpe` with the instruction's own zero, in `gen` and in `flags!` (native/arm64.ae 2292 and 2881). The Mac's reading of native-calls-1223 found it.
+- **Why listed, not judged:** only a body's literal 0 goes there, and the one body that has it beside a float is `ftest`'s `!=`, which is always `fcmp`. A program's 0.0 goes through a register, and `fcmpe` of two registers is judged at both places. Two entries in test/core/templates/arm64.edn with that reason; SPEC §48.3's table brought back in step with both lists.
+- **Judged:** the arm64 sample, 0 not as listed, 33 of 33 controls. Neither emitter chooses another mnemonic by the executable's switch. Built as recommended, not ruled by the user.

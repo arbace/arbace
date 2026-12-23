@@ -19,6 +19,7 @@
 # turn different).
 
 . "$root/bin/lib/limit.bash"
+. "$root/bin/lib/core/named.bash" || return 1
 
 # go_importcfg: the importcfg of std's export files Go's test driver gives a program (bin/goi check's, $root/.tmp/goi-check/importcfg,
 # or GO_RUN_IMPORTCFG), when it exists; made by `go list -export std`, a build of std this script does not run
@@ -163,12 +164,18 @@ go_verdict() {
   else [ -s "$out" ] && echo "fail output without a golden .out" || echo pass; fi
 }
 
+# go_names ONLY: --only's IDs, a line each, split on blanks and never expanded as a pattern (judges-named-1223's review, F12: an
+# unquoted $only made a name with a glob's character the files it matched)
+go_names() {
+  local a; read -r -a a <<< "$1"; printf '%s\n' "${a[@]}"
+}
+
 # go_run_list W STEP FROM ONLY: W/list.tsv (ID DIR PF UNIT NS TMO ARGS) of the programs run, W/skip.tsv (ID CLASS REASON)
 go_run_list() {
   local w=$1 step=$2 from=$3 only=$4 forms id p f ns tmo args why
   forms=${GO_CORE_FORMS:-$root/.tmp/repr-go/forms/linux-test-full}
   [ -s "$forms.tsv" ] || { echo "core-kernel go --run: $forms.tsv missing (bin/repr-go read --full --corpus linux-test)" >&2; return 1; }
-  if [ -n "$only" ]; then printf '%s\n' $only
+  if [ -n "$only" ]; then go_names "$only"
   else awk -F'\t' '$1 == "ok" { sub(/\.go$/, "", $2); print $2 }' "$forms.tsv" | awk -v s="$step" -v f="$from" '(NR - 1) % s == f'; fi > "$w/ids"
   : > "$w/list.tsv"; : > "$w/skip.tsv"
   while read -r id; do
@@ -194,7 +201,8 @@ run_go_run() {
       --from) from=$2; shift 2 ;;
       --reps) reps=$2; shift 2 ;;
       --record) record=1; shift ;;
-      --only) shift; only="$*"; break ;;
+      # a list of no name (none, or blanks alone) is a usage error, never the whole corpus (judges-named-1223's review, F14)
+      --only) shift; only="$*"; [ -n "${only//[[:space:]]/}" ] || { echo "core-kernel go --run: --only names no program" >&2; return 2; }; break ;;
       *) echo "core-kernel go --run: [--step N] [--from K] [--reps R] [--record] [--only ID...]" >&2; return 2 ;;
     esac
   done
@@ -202,6 +210,9 @@ run_go_run() {
   w=$work/go-run; rm -rf "${w:?}"; mkdir -p "$w/run"
   . "$root/bin/lib/host.bash"; exe=$(arbace_host_exe) || return 1
   go_run_list "$w" "$step" "$from" "$only" || return 1
+  # a named run fails each program it does not run, by its name: no forms, an action not run, a command (judges-named-1223,
+  # bin/lib/core/named.bash): the skipped rows are a whole run's classes, not a named one's verdicts
+  [ -z "$only" ] || named_unjudged "core-kernel go --run" <(go_names "$only") <(cut -f1 "$w/list.tsv") || { sed 's/^/   skipped /' "$w/skip.tsv"; return 1; }
   cut -f1-4 "$w/list.tsv" > "$w/lower.in"
   (cd "$root" && GOMEMLIMIT=${GOMEMLIMIT:-2GiB} arbace_tool -m arbace.kernel.go lower-list "$w/lower.in" "$w/units.raw") 2> "$w/lower.err" \
     || { grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$w/lower.err" >&2; return 1; }
