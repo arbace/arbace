@@ -2910,7 +2910,9 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   and cf2g's compile-list), so a file whose options say `-O2` or `-fstack-protector-all` is read without `__OPTIMIZE__`
   or `__SSP_ALL__` as gcc's judge compiles it; the dg route keeps the file's level. C++'s gen-file takes each family's
   last spelling too. `bin/repr-c gcc-options --check` extracts the option files afresh from the pinned tarball each time,
-  fetching it by its pin when absent as gcc-tests does, and is the oracle tier's step c-gcc-options.
+  found at its pin's place (test/c/corpora.edn's :fetched-into, the main checkout's too) and never fetched: a check never
+  fetches, and an absent tarball fails by the pin's name, naming `bin/repr-c gcc-tarball`, the verb that fetches; and is
+  the oracle tier's step c-gcc-options.
 - **Two former false passes, now refusals** (c-options-1223's record rows): torture-execute/eeprof-1.c (`-finstrument-functions`:
   the option was dropped on both sides, gcc's code and ci's both abort, status 134, where the test means exit 0 with its option;
   the reference, given the option now, ends 0, and the file stays refused by name, built as recommended, not ruled by the user) and
