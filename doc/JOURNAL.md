@@ -1457,3 +1457,14 @@ Reviewed by a non-author: one MEDIUM (a store of dc zva that nothing held: a mut
 The Mac's run at the branch's head: 23 judged, 0 failed. Here at the merge: asm-sample 251 judged, 0 failed. Owed: asm-flat-arm64 at the merged head, run on the Mac with A8's landing. Decisions CRS23-A8-B11 to B16 are built as recommended, not ruled.
 
 Licenses: test/core/kernel/mach-arm64-musl.s holds the code of musl 1.2.6's functions from the aarch64 libc.a of Alpine's musl-dev 1.2.6-r7 (SHA-256 5fcac2cb074583d30cb0374e5c3bf13c1b7aa75e911a72eb1ebec1b6b23e86c1); LICENSE.md's musl section names it, with Arm's notice for memcpy and memset.
+
+## 2026-12-23 03:10 UTC: the judge of amd64's meanings has a control for each of its means (crs23-a7b-1223)
+
+The second review of CRS23's A7 found no wrong row, and four places where the judge could have gone blind without a word. All are cured (528e19c210, cec2665d33):
+
+- The step in the gate always passed "controls", and with it the list of what is not judged was never compared: a record left out of the list passed. The lists are compared in every run now, and five controls put a fault in them.
+- The least quotient of a signed division, xadd with one register twice, the conditions one by one, ret's least number, a conversion's limits, a stray store: each is a state the judge draws on purpose, and each has a fault in the table now that only that state shows. 42 controls, 37 in the table and 5 in the lists.
+- Eight changes of the flat lowering for 128-bit values had no program that reached them. They are gone again; every record of the three tables that lowers gives the same unit with and without them.
+- bsf and bsr of 0 leave the whole register as AMD's manual says, and Intel's leaves it open. The step prints the processor's vendor, and on another vendor's processor those 12 records are named as not judged. No Intel processor has been asked.
+
+At cec2665d33: 912 records, 9,712 states and 86 that trap, 0 differ, 0 controls failed (339 s, 2.3 GB); musl's libc.a, 3,182 code sections, comes back identical. The cures were read by the main session. At the merge: asm-flat-amd64 11 judged, asm-flat-sample 57, asm-sample all, 0 failed. Owed: x86i-check --record whole, x86i-decode-check, asm-flat-arm64 on the Mac over this flat.ae.
