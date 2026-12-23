@@ -141,7 +141,7 @@ fi
 if [ -n "$only" ] && [ -n "$ids" ]; then echo "repr-clojure check: --only and --ids do not go together" >&2; exit 2; fi
 ids_of() { # CORPUS: the listed ids of the corpus, PATH a line, in $work/only-CORPUS.txt (empty: none)
   local f=$work/only-$1.txt
-  grep -v '^[[:space:]]*#' "$only" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | grep -F "$1:" | sed -n "s/^$1://p" > "$f" || true
+  sed -E 's/[[:space:]]*#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//' "$only" | grep -F "$1:" | sed -n "s/^$1://p" > "$f" || true
   [ -s "$f" ]
 }
 case ${1:-} in
@@ -173,12 +173,23 @@ case ${1:-} in
   # the negative controls (GTS81 (a)), one crossed pair a corpus: a control that passes fails the corpus's run
   controls=${REPR_CLOJURE_ROUNDTRIP_CONTROLS:-$root/test/repr/clojure/roundtrip-controls.edn}
   status=0
+  # every listed line names a corpus of this run (judges-named-1223): one of none was left with every corpus, and the run passed
+  if [ -n "$only" ]; then
+    . "$root/bin/lib/core/named.bash" || exit 2
+    named_unjudged "repr-clojure check --only" <(named_list "$only" | sed 's/:.*//') \
+      <(printf '%s\n' frozen suite-keep-ext suite-ae suite-full libs-keep-ext libs-ae libs-full arbace) "no corpus of that name (CORPUS:PATH)" || exit 1
+  fi
   # a list (--only): the corpora with a listed file only, each with its paths; --ids: every corpus's files
   # prefixed CORPUS:
   want() { # CORPUS: whether the corpus runs (a list names a file of it), or is left
     [ -z "$only" ] && return 0
     ids_of "$1" && return 0
     echo "== $1: left (no listed file)"; return 1
+  }
+  # a listed path the corpus lacks (judges-named-1223): the round trip counts the listed files it has, and passed on fewer
+  rt_only_whole() {
+    awk -v c="$1" '/^  --only: [0-9]+ of the [0-9]+ listed files/ && $2 + 0 < $5 + 0 {
+      printf "   FAIL repr-clojure check --only %s: %d of its %d listed files are not in the corpus\n", c, $5 - $2, $5; bad = 1 } END { exit bad }' "$2"
   }
   rt() { local corpus=$1; shift
          if [ -n "$ids" ]; then
@@ -188,7 +199,8 @@ case ${1:-} in
          echo "== $corpus"
          if [ -n "$only" ]; then
            "$root/bin/repr-clojure" roundtrip --only "$work/only-$corpus.txt" --known "$known" --controls "$controls" --corpus "$corpus" "$@" \
-             | sed -E "s/^(  (NEW   |STALE ))/\1$corpus:/" || status=1
+             | sed -E "s/^(  (NEW   |STALE ))/\1$corpus:/" | tee "$work/rt-$corpus.out" || status=1
+           rt_only_whole "$corpus" "$work/rt-$corpus.out" || status=1
          else
            "$root/bin/repr-clojure" roundtrip --known "$known" --controls "$controls" --corpus "$corpus" "$@" || status=1
          fi; }
