@@ -191,6 +191,19 @@
               (when-let [st (some-> k .-info :compile-set (get n) :state)]
                 (swap! st update :bodies dissoc [(.-name ^arbace.lang.Compiler$CF$Meth mt) (.-desc ^arbace.lang.Compiler$CF$Meth mt)])))))))
 
+(def ^:private host-permits?
+  "Whether the interpreter's host records a sealed class's permitted subclasses (JBS54): the seed's runtime does not."
+  (delay (boolean (some #(= "permits" (.getName ^java.lang.reflect.Method %)) (.getMethods (class (interp/host)))))))
+
+(defn- hosted
+  "Lifted class r (lift-symbolic's) as the interpreter's host can define it: a sealed one on a host without permits
+  (host-permits?) a refusal, since its Class.isSealed would answer false (doc/jvm/B2J.md §8; bin/b2j lift's forms keep it)."
+  [r]
+  (if (and (:sealed? (:info r)) (not @host-permits?))
+    {:refused :sealed :class (:name (:info r))
+     :why "a sealed class, which this executable's runtime cannot record (its Class.isSealed would answer false): owed at a build"}
+    r))
+
 (defn define-lifted
   "Defines lifted classes (lift-closure's, no refusal among them) in the Java forms' interpreter as one compilation:
   {internal-name Class}."
@@ -249,7 +262,7 @@
   "Lifts the classes of class path cp that roots (internal or dotted names) need and defines them: {:classes {internal-name
   Class} :refused [refusal ...]} (nothing defined when a class is refused)."
   [cp roots]
-  (let [lifted (lift-closure (path-bytes cp) (map #(str/replace % "." "/") roots))
+  (let [lifted (into {} (map (fn [[n r]] [n (hosted r)])) (lift-closure (path-bytes cp) (map #(str/replace % "." "/") roots)))
         refused (keep (fn [[_ r]] (when (:refused r) r)) lifted)]
     (if (seq refused)
       {:refused (vec refused) :classes {}}
@@ -363,7 +376,8 @@
 
 (defn- nest-of
   "The nest of class n: its outermost class (InnerClasses' outer, EnclosingMethod's class, NestHost, while the class path has
-  it) and every class nested in it that the class path has."
+  it) and every class nested in it that the class path has; a class whose outermost class does not name it (a NestHost
+  without its NestMembers entry, JVMS 5.4.4: its own host) with its own nested classes."
   [l n]
   (let [up (fn [x] (let [s (sym-of l x)]
                      (when (seq? s)
@@ -376,13 +390,15 @@
                                 at (fn [h] (some #(when (and (seq? %) (= h (first %))) (rest %)) attrs))]
                             (concat (map first (at 'InnerClasses)) (at 'NestMembers))))))]
     (loop [todo [top] out #{top}]
-      (if-let [x (first todo)]
+      (if-let [x (or (first todo) (when-not (contains? out n) ::own))]
+       (if (= x ::own)
+        (recur [n] #{n})
         (let [more (for [i (inner x)
                          :when (and i (not (out i)) (own? l i))
                          :let [o (up i)]
                          :when (and o (or (out o) (= o x)))]
                      i)]
-          (recur (into (vec (rest todo)) more) (into out more)))
+          (recur (into (vec (rest todo)) more) (into out more))))
         out))))
 
 (defn- decl-names
@@ -434,8 +450,8 @@
 
 (defn verify!
   "Class n of loader l through the executable's own loader and verifier (arbace.lang.Bytecode's define and link: JVMS 4.10,
-  5.3.5, 5.4.1), as the class files' run takes it: its VerifyError, ClassFormatError or own NoClassDefFoundError thrown as the JVM
-  throws it, where the class is loaded; any other failure left to b2j's own checks."
+  5.3.5, 5.4.1), as the class files' run takes it: its VerifyError, ClassFormatError, own NoClassDefFoundError or a sealed
+  supertype's IncompatibleClassChangeError thrown as the JVM throws it, where the class is loaded; any other failure left to b2j's own checks."
   [^ClassLoader l ^String n]
   (let [^arbace.jvm.run.Loader v (finder-of l)]
     (set! (.-childFirst v) (boolean (child-first? l)))
@@ -447,6 +463,11 @@
       ;; arbace/asm/ClassTooLargeException's AbstractMethodError: not this class's error)
       (catch VerifyError e (throw e))
       (catch ClassFormatError e (throw e))
+      ;; a sealed superclass or superinterface that does not permit it (Bytecode/permittedBy, JVMS 5.3.5)
+      ;; its text names the class's loader: l, not the finder
+      (catch IncompatibleClassChangeError e
+        (let [m (str (.getMessage e)) id (fn [x] (arbace.lang.Bytecode/loaderName x))]
+          (when (str/starts-with? m "Failed ") (throw (arbace.lang.Bytecode/error 3 (str/replace m (id v) (id l)))))))
       ;; this class's own (its file names another class: "C/C (wrong name: C50)")
       (catch NoClassDefFoundError e (when (str/includes? (str (.getMessage e)) n) (throw e)))
       (catch Throwable _ nil))))
@@ -585,7 +606,7 @@
                 (load (mapcat #(mapcat (fn [x] (map second (re-seq #"\[+L([^;\[\]]+);" x))) (strings-in (sym-of l %))) nest))
                 (or (get-in @st [:defined n])
                     (let [lifted (binding [code/*peers* (peers-of l) code/*missing-name* #(or (unloadable l %) %)]
-                                   (into {} (for [m nest] [m (lift-symbolic (sym-of l m))])))]
+                                   (into {} (for [m nest] [m (hosted (lift-symbolic (sym-of l m)))])))]
                       (when-let [r (some #(when (:refused %) %) (vals lifted))] (refuse-exit r))
                       (let [classes (binding [*defining* true] (define-lifted lifted (siblings l nest)))
                             reg @interp/registry]
@@ -606,6 +627,8 @@
                         ;; the classes their reflected data names (annotation types, signatures' classes): reflection
                         ;; finds a class by its name
                         (load (mapcat #(mapcat (fn [x] (map second (re-seq #"L([\w$/.]+)[;<]" x))) (strings-in (:data %))) (vals lifted)))
+                        ;; a sealed class's permitted subclasses: Class.getPermittedSubclasses finds them by name
+                        (load (mapcat #(when (:sealed? (:info %)) (:permits (:info %))) (vals lifted)))
                         (get classes n))))
                 (finally (swap! st update :loading #(reduce disj % nest))))))))))
 

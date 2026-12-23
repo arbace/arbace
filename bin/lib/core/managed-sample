@@ -33,11 +33,26 @@
 # tools/oneshot/gen_core.ae makes them on stage 0 (byte for byte the same; gen-core.py stays for tools/oneshot's probes), and
 # the controls' mutations are bash's. --units-only makes the units and the mutated samples into the work directory
 # (MANAGED_SAMPLE_WORK, default .tmp/core-managed/sample) and stops, building and running nothing: what
-# test/gate/managed-sample-nopython-test.bash runs under a python3 stand-in.
+# test/gate/managed-sample-nopython-test.bash runs under a python3 stand-in. --controls-list-only: the switches it runs
+# (managed_ctls) against tools/managedrun's MANAGEDRUN_CONTROL switch, both ways, and the planted control managed-sample-list
+# (bin/lib/core/control-list.bash, SPEC §37.6), nothing built or run; a whole run does it too and holds each to a run.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/core/control-list.bash" || exit 1
+# managedrun's control switches the sample runs (SPEC §37.6), held to tools/managedrun's MANAGEDRUN_CONTROL switch both ways
+# (--controls-list-only; every run too, which holds each to a run: mrun, grid and the re-entrant force's write each one down)
+managed_ctls="force-overwrite keep-used leak-word no-pool pool-share drop-winds cross-ok wind-up kill-stop"
+managed_src="tools/managedrun's MANAGEDRUN_CONTROL switch"
+managed_switch='switch c := os\.Getenv\("MANAGEDRUN_CONTROL"\); c \{$'
+managed_list() { # the comparison, the reader's test (each mention of the variable the switch or its default's message) and the planted control
+  local st=0
+  ctl_unread managed-sample 'MANAGEDRUN_CONTROL' "$managed_switch" 'managedrun: internal: MANAGEDRUN_CONTROL %s' "$root"/tools/managedrun/*.go || st=1
+  ctl_check managed-sample "$managed_src" "$managed_ctls" "$(ctl_go_cases "$managed_switch" "$root"/tools/managedrun/*.go | tr '\n' ' ')" || st=1
+  return $st
+}
+if [ "${1:-}" = --controls-list-only ]; then managed_list; exit; fi
 units_only=; [ "${1:-}" = --units-only ] && units_only=1
 k=$root/test/core/kernel w=${MANAGED_SAMPLE_WORK:-$root/.tmp/core-managed/sample} mr=$root/.tmp/core-managed/managedrun
 pp=$root/.tmp/si/psyntax.pp.ss si=$root/.tmp/si/si-light
@@ -72,6 +87,7 @@ rm -rf "$w"; mkdir -p "$w"
 fails=0 n=0
 ok() { n=$((n+1)); echo "   ok   $1"; }
 bad() { n=$((n+1)); fails=$((fails+1)); echo "   FAIL $1"; }
+CTL_INDENT="   " managed_list || fails=$((fails+1))
 units || bad "the controls' mutations or tools/oneshot/gen_core.ae's units were not made"
 export GOMAXPROCS=${GOMAXPROCS:-2} GOMEMLIMIT=${GOMEMLIMIT:-1500MiB}
 [ -x "$si" ] && [ -f "$pp" ] || { echo "managed-sample: si's light driver is not built (bin/si light)" >&2; exit 1; }
@@ -111,6 +127,7 @@ trapped force-value coro "lazy.force of a value that is no thunk" "lazy.force :n
 trapped set-immutable coro "obj.set of field 0 of point, which is not mutable" "obj.set of a field not :mutable"
 # R7RS 4.2.5's rule broken (forceFrame writing over a value a force within wrote first: MANAGEDRUN_CONTROL=force-overwrite,
 # a control's switch of managedrun): the Scheme sample's re-entrant force then gives 10, not 6
+echo force-overwrite >> "$w/controls-run"
 (cd "$k" && MANAGEDRUN_CONTROL=force-overwrite timeout 120 "$mr" --pp "$pp" --lib "$root/scheme/lib" "$w/managed-sample.core" managed-sample.sps \
    > "$w/reforce.out" 2> "$w/reforce.err" < /dev/null)
 if ! cmp -s "$w/reforce.out" "$k/managed-sample.out"; then
@@ -122,6 +139,7 @@ else bad "control a re-entrant force's first value overwritten: not found"; fi
 arbace_tool -m arbace.kernel.scheme lower "$w/gen.dump" > "$w/gen.core" || bad "gen.sps: the lowering failed"
 mrun() { # NAME CONTROL -- managedrun args: the run with the measure on, $w/NAME.{out,err}, its status echoed
   local nm=$1 c=$2; shift 2
+  [ -z "$c" ] || echo "$c" >> "$w/controls-run"
   (cd "$k" && MANAGEDRUN_MEASURE=1 MANAGEDRUN_CONTROL=$c timeout 120 "$mr" "$@" > "$w/$nm.out" 2> "$w/$nm.err" < /dev/null); echo $?
 }
 kept() { # NAME: bytes kept a resume (the live heap at the loop's end less at its start, over RETAIN_M), or "-"
@@ -172,6 +190,7 @@ else bad "the evaluator's route: the pool unit without --one-shot gives $got, no
 # "differs" line (a route difference §19.8 states); so a shape both routes get wrong fails, and one where they differ
 # unstated fails on the route that is wrong
 grid() { # NAME ROUTE CONTROL: the run's status, stdout and stderr's first line, tab separated
+  [ -z "$3" ] || echo "$3" >> "$w/controls-run"
   (cd "$k" && MANAGEDRUN_CONTROL=$3 timeout 120 "$mr" --one-shot "$2" "$w/grid-$1.core" x > "$w/grid-$1.$2.out" 2> "$w/grid-$1.$2.err" < /dev/null)
   printf '%s\t%s\t%s\n' $? "$(tr '\n' '|' < "$w/grid-$1.$2.out")" "$(head -1 "$w/grid-$1.$2.err")"
 }
@@ -230,5 +249,7 @@ rc=$(mrun lastco '' --one-shot coro "$w/lastco.core" x)
 b=$(awk '/^M heap=/ { sub(/^M heap=/, ""); h[n++] = $1 + 0 } END { print (n < 2) ? "-" : h[1] - h[0] }' "$w/lastco.err")
 if [ "$rc" = 0 ] && [ "$b" != - ] && [ "$b" -lt 65536 ]; then ok "an ended region's value let go: $b B kept"
 else bad "an ended region's value let go: status $rc, $b B kept"; fi
+# each switch of the list run (the runs wrote them down: mrun, pool and grid run in subshells)
+CTL_INDENT="   " ctl_results managed-sample "$managed_ctls" "$(sort -u "$w/controls-run" 2> /dev/null | tr '\n' ' ')" || fails=$((fails+1))
 echo "core.kernel managed-sample: $n judged, $fails failed"
 [ $fails = 0 ]

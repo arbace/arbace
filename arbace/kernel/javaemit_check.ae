@@ -152,7 +152,7 @@
 (defn normal
   "Function body forms (its parameters' symbols params, lits {SYMBOL STRING}) as {:steps [...] :types [GO-TYPE ...]}: the steps, and
   the Go types of the variables in their order. as?: with :check-order a receiver's null check is its call's (JLS 15.12.4.4), as j2g's
-  nested one, which Go evaluates before the arguments, is not; with :ref-check a bound method reference's receiver is checked by
+  nested one, which Go evaluates before the arguments, is not, and its check in the call's last argument (jrt.NNAfter) is; with :ref-check a bound method reference's receiver is checked by
   Objects.requireNonNull, as javac has it, or by j2g's own test; with :receiver-type a method of Object's is one whatever the
   receiver's Go type; with :final-read a final field's read is no step (j2g reads one before the operands to its left) (the unit's value has its class where j2g's local has the declared Object or interface)."
   [params forms lits & [as?]]
@@ -311,9 +311,18 @@
                     :else (let [v (step! (into [:call s] (call-args s as)))]
                             (if (re-matches new-re s) (nn! v) v))))))
             (call-args [s [rc & more :as as]]
-              (if (and (:check-order as?) (str/starts-with? s ".") (seq? rc) (symbol? (first rc)) (= "NN" (name (first rc))))
-                (let [v (expr (second rc))] (into [(if (contains? @nonnull v) v [:nn v])] (exprs more)))
-                (exprs as)))
+              (let [nn (fn [v] (if (contains? @nonnull v) v [:nn v])) after (nn-after (last more))]
+                (cond
+                  (not (and (:check-order as?) (str/starts-with? s "."))) (exprs as)
+                  (and (seq? rc) (symbol? (first rc)) (= "NN" (name (first rc))))
+                  (let [v (expr (second rc))] (into [(nn v)] (exprs more)))
+                  ;; the check in the last argument, of this call's receiver and no other
+                  (and after (symbol? rc) (= rc (if (= je/*control* "after-other") ::other (second after))))
+                  (let [v (expr rc)] (into [(nn v)] (exprs (concat (butlast more) [(first after)]))))
+                  :else (exprs as))))
+            ;; [ARGUMENT RECEIVER] of j2g's jrt.NNAfter[T](ARGUMENT, RECEIVER) (J2G-SPEC §7.2)
+            (nn-after [x]
+              (when (and (seq? x) (seq? (first x)) (= 'inst (ffirst x)) (= "NNAfter" (nm (second (first x))))) (vec (rest x))))
             (check [f v] (if (or (contains? @nonnull v) (and (vector? v) (= :str (first v)))) v (do (step! [:non-null (if (:ref-check as?) :check (str/replace f "NullP" "Null")) v]) v)))
             (literal [[_ _ & more] as]
               (let [[results body] (if (= :results (first more)) [(second more) (nnext more)] [nil more])]

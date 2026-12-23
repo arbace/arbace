@@ -265,6 +265,38 @@ atomics:
 	casal	x20, x7, [x17]
 	ret
 
+# the 16-byte atomics (doc/core/SPEC.md §47.8): ldxp and stxp of X pairs and their acquire and release forms, a store-exclusive with no
+# reservation, and casp of X and W pairs, each stored when its pair is equal and kept when only its lower half is
+wide:
+	add	x9, x0, #32
+	ldxp	x10, x11, [x9]
+	add	x10, x10, x1
+	eor	x11, x11, x2
+	stxp	w12, x10, x11, [x9]
+	ldaxp	x13, x14, [x9]
+	stlxp	w15, x14, x13, [x9]
+	stxp	w16, x1, x2, [x9]
+	add	x17, x0, #64
+	ldp	x20, x21, [x17]
+	mov	x22, x3
+	mov	x23, x4
+	casp	x20, x21, x22, x23, [x17]
+	add	x19, x0, #80
+	ldr	x24, [x19]
+	mov	x25, #7
+	caspal	x24, x25, x22, x23, [x19]
+	add	x26, x0, #96
+	ldr	x2, [x26]
+	lsr	x3, x2, #32
+	mov	w4, #9
+	mov	w5, #11
+	caspa	w2, w3, w4, w5, [x26]
+	add	x6, x0, #104
+	ldr	w8, [x6]
+	mov	w9, #1
+	caspl	w8, w9, w4, w5, [x6]
+	ret
+
 # a switch: a table of the cases' addresses reached by adrp and add, each number of 0 to 9 classed
 switch:
 	stp	x29, x30, [sp, #-32]!
@@ -489,7 +521,7 @@ cases:	.xword	case0, case1, case2, case3, case4, case5
 	.data
 	.p2align	3
 functions:
-	.xword	selects, fields, chains, frames, atomics, switch, strlens, copies, fills, numbers, sorts, 0
+	.xword	selects, fields, chains, frames, atomics, wide, switch, strlens, copies, fills, numbers, sorts, 0
 	.bss
 	.p2align	6
 area:	.skip	256

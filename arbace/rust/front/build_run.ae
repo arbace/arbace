@@ -920,6 +920,19 @@
                                            (let [ta (first (nth ft 2 nil))] (and (vector? ta) (#{:ref :fnptr} (first ta)))))
                                       (let [v (operand (first cargs))]
                                         (when (and (= 8 (count (:bytes v))) (seq (:relocs v))) (select-keys v [:bytes :align :relocs])))
+                                      ;; static-literal (SL-D4): a thin raw pointer's `wrapping_add(n)` and `wrapping_sub(n)` as CTFE
+                                      ;; runs them (arith_offset: the pointer's offset in its allocation moved by n times the
+                                      ;; pointee's size, its relocation kept): c2r's `(&raw mut A as *mut i32).wrapping_add(1usize)`,
+                                      ;; C's address constant `a + 1` in a static's initializer
+                                      (and layout-of (= 2 (count cargs)) (re-find #"^core::ptr::(mut|const)_ptr::(\{impl#\d+\}|<impl \*(mut|const) [^\]\[]+>)::wrapping_(add|sub)$" fd))
+                                      (let [v (operand (first cargs)) c (operand (second cargs))
+                                            st (let [tf (nth f 2 nil)] (when (seq? tf) (nth tf 2 nil)))
+                                            ta (when (and (seq? st) (= 'fndef (first st))) (first (nth st 2 nil)))
+                                            l (when ta (layout-or-nil ta))]
+                                        (when (and l (integer? (:size l)) (= 8 (count (:bytes v))) (= 8 (count (:bytes c))))
+                                          (let [d (* (bytes->int (:bytes c)) (long (:size l)))
+                                                o (mod ((if (str/ends-with? fd "wrapping_sub") - +) (bytes->int (:bytes v)) d) 18446744073709551616N)]
+                                            (assoc (select-keys v [:align :relocs]) :bytes (le-bytes o 8)))))
                                       :else nil)))
                              cv (or iv
                                     (when (and fd *const-call*)
