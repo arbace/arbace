@@ -1669,3 +1669,13 @@ Decisions CL1 to CL4 are built as recommended, not ruled.
 - `bin/core-kernel corejrt-build` ran once since the runtime grew: 1,556 s, the largest process 22.4 GiB (arbace/jrt's compile, then arbace/lang's). Its header says so now; two earlier tries at 10 and 13 GiB were killed. No gate step builds the twin.
 - The check of Java's order over the core found an old fault there: the twin refused a `continue` in a loop with no variables, Clojure's `(loop [] … (recur))` too, by name and not in silence. Cured in `go/arbace/corejrt/load.ae`, with a loop probe in clojure-check that failed before.
 - On the cured twin: 322 of 323 rows of Java's order; the one left is the seed's own `getSimpleName`, right in a build of main, so it waits for the next seed.
+
+## 2026-12-23 06:26 UTC: C printed as Go passes Go pointers where the facts allow it (refs-go-1222)
+
+- **A pointer parameter that every caller fills with the address of an object or an array's element** is printed as a Go pointer or a slice, by the use maps of cfacts, which c2r shares (doc/core/SPEC.md §15.7.3). A program's parameters are tried in rounds: a call that cannot give a Go pointer declines the parameter, and the rounds end when none is declined. The switch is `CGO_REFS`, off by default.
+- **20 rows** with their recorded lists; each printed program runs as ci does.
+- **The review** (a non-author, twice) found that a parameter without a name took another one's place, that the units' store declined parameters it had not asked about, and that the SPEC called the guard against that redundant. Each has its row now, the store's one raised cold and warm. A parameter declined only for its caller's sake is tried again (one more printed); `(&n->in)->c` stays a named limit.
+- **Owed at the final head:** cgo-sample with its controls, the whole sample with the switch off, and the records of the rungs and the idiom with the switch off and on.
+- The census over the 78 programs of the rungs follows the landing; before slices it printed 7 of 140 parameters.
+
+The choices of §15.7.3 are built as recommended, not ruled.
