@@ -3760,16 +3760,14 @@
           ;; a defaulted <=> declares a defaulted == alongside it ([class.compare.default]/5)
           ;; (cpp-last-d: "except that the return type is replaced with bool": a written comparison category type too, and a
           ;; trailing return type dropped; before, `std::strong_ordering operator<=>(...) = default` declared an == returning
-          ;; strong_ordering, deleted by [class.compare.default]/1; cpp2a/spaceship-synth9.C)
+          ;; strong_ordering, deleted by [class.compare.default]/1; cpp2a/spaceship-synth9.C; cpp-diff-1223: the code generator's too)
           (when (and cid (:explicitlyDefaulted n) (= "operator<=>" nm)
                      (not (and (checking?) (:cx-decl-eq (abi/cls cid))))
                      (not (some #(= :fn (:e %)) (.get ^java.util.HashMap (:names home) "operator=="))))
-            (declare-fn! scope (assoc n :name "operator==" :type {:qualType (if (checking?)
-                                                                              (-> (str qt)
-                                                                                  (str/replace #"^\s*(?:decltype\s*\(\s*auto\s*\)|auto)\b" "bool")
-                                                                                  (str/replace #"\s*->\s*[^()]*$" "")
-                                                                                  (str/replace #"^[^()]*?(?=\s*\()" "bool"))
-                                                                              (str/replace (str qt) #"^\s*auto\b" "bool"))})))))
+            (declare-fn! scope (assoc n :name "operator==" :type {:qualType (-> (str qt)
+                                                                                 (str/replace #"^\s*(?:decltype\s*\(\s*auto\s*\)|auto)\b" "bool")
+                                                                                 (str/replace #"\s*->\s*[^()]*$" "")
+                                                                                 (str/replace #"^[^()]*?(?=\s*\()" "bool"))})))))
     (when defer (upd-fn! id assoc :trailing-defer [rps rc]))
     ;; (cpp-rt-own3, DECISION cpp-rt-own2-2 (a): a templated member function's trailing requires-clause mangled after its
     ;; parameters, as clang 23 does, its types resolved in its class's constraint scope: :tq; a function template's is its
@@ -9945,6 +9943,9 @@
       (assoc e :ty to)
       (and (abi/mptr? to) (abi/mptr? from) (abi/derived-from? (:cls to) (:cls from)))
       {:op :mptr-adj :e e :off (second (abi/base-path (:cls to) (:cls from))) :ty to :cat :pr}
+      ;; (cpp-diff-1223: [expr.static.cast]/12, the inverse, D's member pointer to its base B's, B no virtual base)
+      (and explicit? (abi/mptr? to) (abi/mptr? from) (abi/derived-from? (:cls from) (:cls to)))
+      {:op :mptr-adj :e e :off (- (long (second (abi/base-path (:cls from) (:cls to))))) :ty to :cat :pr}
       ;; (cpp-rind: [conv.qual]/3, a pointer to data member of one class whose member type gains cv-qualifiers, `const int D::* q =
       ;; &D::x;`, a qualification conversion; it had been refused as no conversion, a false error)
       (and (abi/mptr? to) (abi/mptr? from) (= (:cls to) (:cls from)) (not (abi/fn? (abi/unq (:to to))))
@@ -15316,6 +15317,8 @@
 
 (declare operator-call)
 
+(declare reversed-better reversed-better? may-reverse?)
+
 (defn- rewritten-better?
   "cpp-rt-own4 (the code generator): whether x <=> y's best candidate, a function template's specialization of the same parameter
   types as `best` (a non-member operator@'s, another template's), is more specialized than it (template.ae's tiebreak: partial
@@ -15594,6 +15597,7 @@
                      {:op :not :e (convert-scalar (rv c) abi/bool* false) :ty abi/bool* :cat :pr})
         (#{"<" ">" "<=" ">="} o) (rewritten-relational ctx o args)
         (reversible-eq? o args) (reversed-eq ctx args)
+        (= o "<=>") (reversed-better ctx o args nil)
         :else nil)
       (let [;; one candidate set ([over.match.oper]/3): members as functions of the remaining operands with the object
             ;; as their first, non-members of all
@@ -15718,9 +15722,11 @@
                                    ;; (no operator!= member corresponding to it, [over.match.oper]/4; cpp-read-tail3: searched in
                                    ;; the class of y, the reversed candidate's first operand, cx-eq-rewrite-target?)
                                    (cx-eq-rewrite-target? ctx f rcid))]
-                  (judge! f [(ics l (first ps)) (objics r g)])))))]
+                  (judge! f [(ics l (first ps)) (objics r g)])))))
+        reversed (delay (reversed-better ctx o args best))]
         (cond
-          (nil? best) (cond (#{"<" ">" "<=" ">="} o) (rewritten-relational ctx o args)
+          (nil? best) (cond (= o "<=>") @reversed
+                             (#{"<" ">" "<=" ">="} o) (rewritten-relational ctx o args)
                             ;; (cpp-read-tail3, the checker: x == y none viable, its reversed candidates, cx-eq-reversed!; never taken)
                             (and (checking?) (= o "==") (= 2 (count args)) (>= (long *cxx-year*) 20) (some class-operand? args)
                                  (do (cx-eq-reversed! ctx args (every? #(zero? (long (or (:unsure-drops (meta %)) 0))) [mspecs tspecs])) false))
@@ -15748,6 +15754,7 @@
           ;; time_point<_Clock, _Dur1>&, const time_point<_Clock, _Dur2>&)` with `three_way_comparable_with<_Dur1> _Dur2` over the
           ;; unconstrained operator<, duration's likewise: tzdb.cc's ranges::less over sys_seconds, clang's operator<=> and
           ;; operator<(strong_ordering, __unspec))
+          (and best (some? @reversed)) @reversed
           (rewritten-better? ctx o args best ms)
           (operator-call ctx o [(operator-call ctx "<=>" args) {:op :int :v 0 :ty abi/int* :cat :pr}])
           (contains? ms best) (do ;; (cpp-sema-types and cpp-sema-ovl, merged, the checker: [over.match.oper]/2 with [class.access]/1-2, an operator
@@ -15774,8 +15781,48 @@
                                    (catch arbace.lang.ExceptionInfo e
                                      (if (and (checking?) (re-find #"^codegen: call to a deleted function" (str (.getMessage e)))) (throw e) nil))))
                             (try (three-way a b) (catch arbace.lang.ExceptionInfo _ nil))))]
-    (or (when-let [c (three x y)] (operator-call ctx o [c zero]))
-        (when-let [c (three y x)] (operator-call ctx o [zero c])))))
+    (let [c (three x y)
+          ;; (cpp-diff-1223: the reversed one when better, reversed-better?)
+          rc (when (or (nil? c) (may-reverse? args)) (three y x))]
+      (cond (and rc (or (nil? c) (and (= :call (:op c) (:op rc)) (reversed-better? (:fn c) (:fn rc) x y)))) (operator-call ctx o [zero rc])
+            c (operator-call ctx o [c zero])))))
+
+;; cpp-diff-1223 (the code generator): C++20's reversed candidates are of one set with the others ([over.match.oper]/3.4.4, /3.4.2),
+;; so y == x's operator== is x == y's when it takes the operands by better conversions, and y <=> x's likewise; only a tie goes to
+;; the one not reversed ([over.match.best]/2.8-2.9). Before, the reversed ones only when no other was viable: `s == t` had called
+;; S::operator==(const S&) by T's conversion function beside T::operator==(const S&), an exact match.
+(defn- operand-ics
+  "The conversion sequences of the operands [a b] by the operator function `fid`, or nil when they are not known."
+  [fid a b]
+  (let [f (fnd fid) ps (:ps (:ty f))
+        cs (cond (and (:cls f) (not (:static f)) (not (:explicit-obj f)))
+                 (when (= 1 (count ps))
+                   [(ics (if (:refq f) a (assoc a :cat :lv)) {:k :ref :to (cond-> {:k :class :id (:cls f)} (:cq f) (assoc :c true))}) (ics b (first ps))])
+                 (= 2 (count ps)) [(ics a (first ps)) (ics b (second ps))])]
+    (when (and (seq cs) (every? some? cs)) cs)))
+
+(defn- reversed-better?
+  "Whether the function `rf`, chosen for y @ x, takes the operands of x @ y by better conversions than `best`, chosen for x @ y."
+  [best rf x y]
+  (let [bc (operand-ics best x y) rc (some-> (operand-ics rf y x) reverse vec)]
+    (boolean (and bc rc (not-any? true? (map better-ics? bc rc)) (some true? (map better-ics? rc bc))))))
+
+(defn- may-reverse?
+  "Whether x @ y's reversed candidates are asked for beside a viable one: operands of different types, one a class."
+  [args]
+  (and (not (checking?)) (= 2 (count args)) (>= (long *cxx-year*) 20) (not= *reversing-eq* (mapv :ty args)) (some class-operand? args)
+       (not= (abi/unq (abi/non-ref (:ty (first args)))) (abi/unq (abi/non-ref (:ty (second args)))))))
+
+(defn- reversed-better
+  "x @ y's call by a reversed candidate when its function is better than `best`, the one chosen for x @ y (nil: none was viable):
+  == by y == x's when that is a rewrite target, no operator!= corresponding to it, [over.match.oper]/4; <=> by 0 <=> (y <=> x)."
+  [ctx o args best]
+  (when (and (#{"==" "<=>"} o) (may-reverse? args))
+    (let [[x y] args
+          c (try (binding [*reversing-eq* [(:ty y) (:ty x)]] (operator-call ctx o [y x])) (catch arbace.lang.ExceptionInfo _ nil))]
+      (when (and (= :call (:op c)) (or (nil? best) (reversed-better? best (:fn c) x y))
+                 (or (= o "<=>") (cx-eq-rewrite-target? ctx (:fn c) (class-id (:ty y)))))
+        (if (= o "==") c (operator-call ctx "<=>" [{:op :int :v 0 :ty abi/int* :cat :pr} c]))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Allocation and deallocation functions ([expr.new]/9-28, [expr.delete]/7-12; clang's Sema::FindAllocationFunctions,
@@ -16305,6 +16352,7 @@
 
 (declare stmt nrvo-var analyze-implicit! deduce-auto cx-check-constant!)
 
+(declare array-copy-init array-elem-class)
 (def ^:dynamic *lambda-counts* nil) ; atom {[enclosing-fid kind-key] n}
 
 (defn- split-top
@@ -16412,6 +16460,9 @@
                                             (when (abi/class? (abi/unq st))
                                               (init-for (abi/unq st) [{:op :opaque :id -1 :ty st :cat :lv}] encl :direct))
                                             {:i :none})
+                                          ;; (cpp-diff-1223: the code generator's: the same paragraph)
+                                          (and (abi/arr? (abi/unq ft)) (abi/arr? (abi/unq (:ty src)))) (let [ec (array-elem-class ft)]
+                                            (if (and ec (not (trivial-copy? ec))) (array-copy-init encl ft src :direct) {:i :copy-bytes :e src}))
                                           :else (init-for ft src encl :copy))])
             (field-node obj lid i))))))))
 
@@ -16503,9 +16554,9 @@
         init-nodes (vec (butlast (rest ks)))
         init-i (atom -1)
         md (first (filter #(= "CXXMethodDecl" (:kind %)) (kids rd)))
-        text (node-text n)
+        text (or (some-> (:_head n) (str/replace #"\*\s+this\b" "*this")) (node-text n))
         intro (capture-intro text)
-        head (subs text 0 (max 0 (- (long (get-in body [:range :begin :offset])) (long (get-in n [:range :begin :offset])))))
+        head (if (:_head n) text (subs text 0 (max 0 (- (long (get-in body [:range :begin :offset])) (long (get-in n [:range :begin :offset]))))))
         mutable (boolean (re-find #"\)\s*mutable\b" head))
         pn (param-nodes md)
         _ (when (some #(re-find #"\bauto\b" (get-in % [:type :qualType] "")) pn) (fail :generic-lambda "a generic lambda"))
@@ -16691,9 +16742,9 @@
         init-nodes (vec (butlast (rest ks)))
         init-i (atom -1)
         glam (:_glam rd)
-        text (node-text n)
+        text (or (some-> (:_head n) (str/replace #"\*\s+this\b" "*this")) (node-text n))
         intro (capture-intro text)
-        head (subs text 0 (max 0 (- (long (get-in body [:range :begin :offset])) (long (get-in n [:range :begin :offset])))))
+        head (if (:_head n) text (subs text 0 (max 0 (- (long (get-in body [:range :begin :offset])) (long (get-in n [:range :begin :offset]))))))
         mutable (boolean (re-find #"\)\s*mutable\b" head))
         ;; the invented template parameters ([dcl.fct]/22: one for each placeholder of a parameter's type)
         explicit-tps (vec (:tparams glam))
@@ -17838,8 +17889,8 @@
         (fail :expr "invalid use of non-static member function (the result of a pointer-to-member operator not called)"))
       (cond
         (= o "=") (assign-node ctx l r)
-        (#{".*" "->*"} o) (or (when (and (checking?) (= o "->*") (or (class-operand? l) (class-operand? r)))
-                                (or (operator-call ctx o [l r]) (no-operator! ctx o [l r])))
+        (#{".*" "->*"} o) (or (when (and (= o "->*") (or (class-operand? l) (class-operand? r)))
+                                (or (operator-call ctx o [l r]) (when (checking?) (no-operator! ctx o [l r]))))
                               (builtin-binop o l r))
         :else
         (or (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (operator-call ctx o [l r]))
@@ -19520,11 +19571,8 @@
         [t init] (if (and (= :auto (:k t)) (abi/arr? pu))
                    (let [at (cond-> pu (:c t) (assoc :c true) (:v t) (assoc :v true))
                          ;; (n-cpp-concepts: a constrained placeholder's T, the array type, [dcl.type.auto.deduct]/2)
-                         _ (placeholder-check! (:scope ctx) t pu "initializer" d)
-                         el (:of pu) pt (abi/ptr el)]
-                     [at {:i :list :n (:n pu)
-                          :items (vec (for [i (range (:n pu))]
-                                        (init-for (:of at) {:op :deref :e {:op :ptradd :o "+" :p (rv pre) :n {:op :int :v i :ty abi/long* :cat :pr} :ty pt :cat :pr} :ty el :cat :lv} ctx :copy)))}])
+                         _ (placeholder-check! (:scope ctx) t pu "initializer" d)]
+                     [at (array-copy-init ctx at pre :copy)])
                    (let [t (deduce-auto t pre (:scope ctx) "initializer" d)] [t (init-for t pre ctx :copy)]))
         _ (upd-var! eid assoc :ty t)
         hn (str "__binding" eid)
@@ -21164,6 +21212,33 @@
     (when (seq @explain) (upd-fn! fid assoc :cx-cmp-explain @explain))
     fid))
 
+;; cpp-diff-1223: an array member is copied, moved or assigned element by element ([class.copy.ctor]/14.2, [class.copy.assign]/12.2);
+;; the bytes alone are copied when that calls no function of the elements' class. Before, the bytes always: no constructor of a
+;; `struct Q { C d[2]; }`'s elements ran in `Q r = q;`, and what two objects then owned was destroyed twice.
+(defn- array-elem-class [t] (let [b (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t))] (when (abi/class? b) (:id b))))
+
+(defn- array-elem
+  "The element `i` of the array glvalue `src`, an xvalue of an xvalue."
+  [src i]
+  (let [el (:of (abi/unq (:ty src))) el (cond-> el (:c (:ty src)) (assoc :c true) (:v (:ty src)) (assoc :v true)) pt (abi/ptr el)]
+    {:op :deref :e {:op :ptradd :o "+" :p (assoc (rv (assoc src :cat :lv)) :ty pt) :n {:op :int :v i :ty abi/long* :cat :pr} :ty pt :cat :pr}
+     :ty el :cat (if (= :lv (:cat src)) :lv :xv)}))
+
+(defn- array-copy-init
+  "The initializer of an array of type `t` by the elements of the array glvalue `src` (`how`: :direct or :copy)."
+  [ctx t src how]
+  (let [tu (abi/unq t) el (cond-> (:of tu) (:c t) (assoc :c true) (:v t) (assoc :v true))]
+    {:i :list :n (:n tu)
+     :items (vec (for [i (range (:n tu)) :let [x (array-elem src i)]]
+                   (if (abi/arr? (abi/unq el)) (array-copy-init ctx el x how) (init-for el [x] ctx how))))}))
+
+(defn- array-assigns
+  "The assignments of the array glvalue `src`'s elements to `dst`'s."
+  [ctx dst src]
+  (mapcat (fn [i] (let [d (array-elem dst i) s (array-elem src i)]
+                    (if (abi/arr? (abi/unq (:ty d))) (array-assigns ctx d s) [(full (assign-node ctx d s))])))
+          (range (:n (abi/unq (:ty dst))))))
+
 (defn- analyze-implicit*!
   "An implicit (or defaulted) special member's definition: params and, for a default constructor, the members'
   initializers."
@@ -21317,7 +21392,11 @@
                       :vbases (vec (for [v (abi/vbases-init cls)] {:base v :init (init-for {:k :class :id v} [(subobject-lv src v)] ctx :direct)}))
                       :fields (vec (for [fl (:fields c)]
                                      {:field (:i fl) :init (let [t (:ty fl)]
-                                                             (if (abi/arr? t) {:i :copy-bytes :e (field-node src cls (:i fl))}
+                                                             (if (abi/arr? t)
+                                                                 (let [ec (array-elem-class t)]
+                                                                   (if (and ec (not (checking?)) (not (and (trivial-copy? ec) (move-trivial? ec))))
+                                                                     (array-copy-init ctx t (field-node src cls (:i fl)) :direct)
+                                                                     {:i :copy-bytes :e (field-node src cls (:i fl))}))
                                                                  (init-for t [(field-node src cls (:i fl))] ctx :direct)))}))})))))
     (when (and (= :method (:kind f)) (= "=" (:op f)))
       ;; (a defaulted move assignment's source an xvalue in the code generator's mode too, its members moved:
@@ -21328,10 +21407,12 @@
         (binding [*cutoff* Long/MAX_VALUE]
           (upd-fn! fid assoc :tassign
                    (vec (concat (for [b (:bases c)] (full (assign-node ctx (subobject-lv me (:cls b)) (subobject-lv src (:cls b)))))
-                                (for [fl (:fields c)]
-                                  (if (abi/arr? (:ty fl))
-                                    {:s :copy-bytes :dst (field-node me cls (:i fl)) :src (field-node src cls (:i fl))}
-                                    (full (assign-node ctx (field-node me cls (:i fl)) (field-node src cls (:i fl)))))))))))))))
+                                (mapcat (fn [fl]
+                                          (let [d (field-node me cls (:i fl)) s (field-node src cls (:i fl)) ec (when (abi/arr? (:ty fl)) (array-elem-class (:ty fl)))]
+                                            (cond (and ec (not (checking?)) (not (trivial-assign? ec))) (array-assigns ctx d s)
+                                                  (abi/arr? (:ty fl)) [{:s :copy-bytes :dst d :src s}]
+                                                  :else [(full (assign-node ctx d s))])))
+                                        (:fields c)))))))))))
   fid)))
 
 ;; ---------------------------------------------------------------------------------------------

@@ -506,7 +506,7 @@
 
 (defn- nontrivial-dtor? [cid] (and cid (not (sema/trivial-dtor? cid))))
 
-(declare call-insn!)
+(declare call-insn! push-cleanup!)
 
 (defn- run-cleanup! [c]
   (cond
@@ -600,8 +600,66 @@
 (defn- eh-slots! []
   (or (:eh-slots @*f*) (let [s [(alloca! 'ptr 8) (alloca! 'i32 4)]] (swap! *f* assoc :eh-slots s) s)))
 
+;; cpp-diff-1223: what is constructed is destroyed when a later part of the same construction throws ([except.ctor]/3): the
+;; elements of an array before the one that throws (clang's pushIrregularPartialArrayCleanup: a slot holds the end of those
+;; constructed, one landing pad for the array), the members of an aggregate, the array members of a class under construction, the
+;; whole object once the constructor delegated to is done (/4). Before, only a base's and a member's of class type.
+(defn- destroy-range!
+  "The elements of class `cid` from `begin` to the address the slot `s` holds, destroyed from the last."
+  [begin s cid]
+  (let [lc (new-label "arraydestroy.body") lb (new-label "arraydestroy.element") le (new-label "arraydestroy.done")
+        sz (long (abi/size-of {:k :class :id cid}))]
+    (begin! lc)
+    (let [p (val! (list 'load 'ptr ['ptr s] :align 8))]
+      (condbr! (val! (list 'icmp :eq 'ptr p begin)) le lb)
+      (begin! lb)
+      (let [q (offset! p (- sz))]
+        (emit! (list 'store ['ptr q] ['ptr s] :align 8))
+        (call-dtor! cid q))
+      (br! lc)
+      (begin! le))))
+
+(defn- part-swap! [f]
+  (if *temps* (swap! *temps* f) (swap! *f* update :cleanups f)))
+
+(defn- partial!
+  "Has the entry `c` (a cleanup's :addr and :cls, an array's :array and :n, or :begin and the slot :end) destroyed by an exception
+  until partial-done!: among the full-expression's temporaries, whose order with them is the constructions'."
+  [c]
+  (let [c (assoc c :eh-only true :part true)] (part-swap! #(conj % c)) c))
+
+(defn- partial-done! [c]
+  (when c (part-swap! (fn [v] (let [i (.lastIndexOf ^java.util.List v c)] (into (subvec v 0 i) (subvec v (inc i))))))))
+
+(defn- elem-class
+  "The class of the innermost elements of the type `t` (t's own when it is no array) when its destructor does something, else nil."
+  [t]
+  (let [b (loop [t (abi/unq t)] (if (abi/arr? t) (recur (abi/unq (:of t))) t))]
+    (when (and (abi/class? b) (nontrivial-dtor? (:id b))) (:id b))))
+
+(defn- part-of
+  "The entry (cleanup) of a whole subobject of type `t` at `addr`, or nil when nothing is to be destroyed."
+  [t addr]
+  (when-let [cid (elem-class t)]
+    (if (abi/arr? (abi/unq t))
+      {:array addr :n (quot (long (abi/size-of t)) (long (abi/size-of {:k :class :id cid}))) :cls cid}
+      {:addr addr :cls cid})))
+
+(defn- partial-array!
+  "The entry of an array of type `et` elements at `addr` being constructed (nil when they need no destruction), and part-at! tells it
+  that those before `p` are constructed."
+  [et addr]
+  (when-let [cid (elem-class et)]
+    (let [s (alloca! 'ptr 8)]
+      (emit! (list 'store ['ptr addr] ['ptr s] :align 8))
+      (partial! {:begin addr :end s :cls cid}))))
+(defn- part-at! [c p] (when c (emit! (list 'store ['ptr p] ['ptr (:end c)] :align 8))))
+
 (defn- run-cleanup-eh! [c]
   (cond
+    (:begin c) (destroy-range! (:begin c) (:end c) (:cls c))
+    ;; (an array member constructed whole)
+    (and (:eh-only c) (:array c)) (run-cleanup! (dissoc c :eh-only))
     (:guard-abort c) (do (declare! "__cxa_guard_abort" 'void '[ptr] :nounwind true)
                          (emit! (list 'call 'void (gsym "__cxa_guard_abort") [['ptr (:guard-abort c)]] :attrs [:nounwind])))
     (:eh-only c) (call-dtor! (:cls c) (:addr c) (:vtt c))
@@ -1377,7 +1435,7 @@
     (binding [*temps* nil *extend* nil]
       (doseq [i (range (dec (count st)) -1 -1)]
         (swap! *f* assoc :cleanups (subvec st 0 i))
-        (run-cleanup! (nth st i))))
+        (let [c (nth st i)] (if (:part c) (run-cleanup-eh! c) (run-cleanup! c)))))
     (swap! *f* assoc :cleanups all)
     (br! (:free (:coro @*f*)))))
 
@@ -1789,7 +1847,7 @@
                    bytes (val! (list 'mul 'i64 n sz))
                    bytes (if cookie (val! (list 'add 'i64 bytes csz)) bytes)
                    ;; (new (p) T[n]: at p, no cookie, Itanium §2.7)
-                   [raw _] (if (:placement e) [(emit-rv (:placement e)) nil] (alloc-call! (or (:alloc e) {:sym "_Znam" :places []}) bytes))
+                   [raw places] (if (:placement e) [(emit-rv (:placement e)) nil] (alloc-call! (or (:alloc e) {:sym "_Znam" :places []}) bytes))
                    nullable (when-let [fid (:fn (:alloc e))] (and (not (:placement e)) (:noexcept (sema/fnd fid))))
                    [lend from] (when nullable
                                  (let [lnn (new-label "new.notnull") lend (new-label "new.cont")
@@ -1801,8 +1859,14 @@
                    init (:init e)]
                ;; the elements: the list's, then the rest default-initialized (a loop)
                (let [items (when (= :list (:i init)) (:items init))
-                     fill (if (= :list (:i init)) (:fill init) init)]
-                 (doseq [[i it] (map-indexed vector items)] (emit-init (offset! p (* i sz)) et it))
+                     fill (if (= :list (:i init)) (:fill init) init)
+                     d (count (:cleanups @*f*))
+                     ;; (cpp-diff-1223: the storage freed, after the elements constructed, when an initialization throws, [expr.new]/26)
+                     _ (when (and (not (:placement e)) (or (:dealloc e) (nil? (:alloc e))) (or cid (seq items)))
+                         (push-cleanup! {:delete raw :size bytes :dealloc (or (:dealloc e) {:sym "_ZdaPv"}) :align (abi/align-of et) :places places}))
+                     part (partial-array! et p)]
+                 (doseq [[i it] (map-indexed vector items)]
+                   (let [a (offset! p (* i sz))] (when (pos? (long i)) (part-at! part a)) (emit-init a et it)))
                  (when-not (or (nil? fill) (#{:none} (:i fill)))
                    (let [lc (new-label "new.loop") lb (new-label "new.body") le (new-label "new.end")
                          ix (alloca! 'i64 8)]
@@ -1811,10 +1875,12 @@
                      (let [i (val! (list 'load 'i64 ['ptr ix] :align 8)) c (val! (list 'icmp :ult 'i64 i n))]
                        (condbr! c lb le)
                        (begin! lb)
-                       (emit-init (val! (list 'getelementptr :inbounds (elem-type et) ['ptr p] ['i64 i])) et fill)
+                       (let [a (val! (list 'getelementptr :inbounds (elem-type et) ['ptr p] ['i64 i]))] (part-at! part a) (emit-init a et fill))
                        (emit! (list 'store ['i64 (val! (list 'add 'i64 i 1))] ['ptr ix] :align 8))
                        (br! lc)
-                       (begin! le)))))
+                       (begin! le))))
+                 (partial-done! part)
+                 (swap! *f* update :cleanups #(subvec % 0 d)))
                (if nullable
                  (let [l (:label @*f*)] (begin! lend) (val! (list 'phi 'ptr ['null from] [p l])))
                  p))
@@ -2127,7 +2193,10 @@
     :std-init-list
     (let [el (:elem e) n (long (:n e)) sz (abi/size-of el)
           arr (slot! {:k :arr :n (max n 1) :of el})]
-      (doseq [[i it] (map-indexed vector (:items e))] (emit-init (offset! arr (* i sz)) el it))
+      (let [part (when (> n 1) (partial-array! el arr))]
+        (doseq [[i it] (map-indexed vector (:items e))]
+          (let [a (offset! arr (* i sz))] (when (pos? (long i)) (part-at! part a)) (emit-init a el it)))
+        (partial-done! part))
       (let [cid (when (abi/class? el) (:id el))]
         (when (and (pos? n) (nontrivial-dtor? cid))
           (let [c {:array arr :n n :cls cid}]
@@ -2173,20 +2242,28 @@
                    (store! (abi/ptr abi/void) (if (:to init) (offset! tmpa (base-offset (:id tt) (:to init))) tmpa) addr))
       :list (if (abi/arr? tu)
               (let [et (:of tu) sz (abi/size-of et) n (long (or (:n init) (:n tu) (count (:items init))))]
-                (doseq [[i it] (map-indexed vector (:items init))] (emit-init (offset! addr (* i sz)) et it))
-                (when (< (count (:items init)) n)
-                  (let [fill (:fill init)]
-                    (cond
-                      (#{:none} (:i fill)) nil
-                      (= :zero (:i fill)) (memset! (offset! addr (* (count (:items init)) sz)) (* (- n (count (:items init))) sz))
-                      :else (doseq [i (range (count (:items init)) n)] (emit-init (offset! addr (* i sz)) et fill))))))
+                (let [part (when (> n 1) (partial-array! et addr))
+                      item! (fn [i it] (let [a (offset! addr (* i sz))] (when (pos? (long i)) (part-at! part a)) (emit-init a et it)))]
+                  (doseq [[i it] (map-indexed vector (:items init))] (item! i it))
+                  (when (< (count (:items init)) n)
+                    (let [fill (:fill init)]
+                      (cond
+                        (#{:none} (:i fill)) nil
+                        (= :zero (:i fill)) (memset! (offset! addr (* (count (:items init)) sz)) (* (- n (count (:items init))) sz))
+                        :else (doseq [i (range (count (:items init)) n)] (item! i fill)))))
+                  (partial-done! part)))
               (let [cid (:id tu) c (abi/cls cid) l (abi/layout cid)
                     subs (concat (map-indexed (fn [i b] [#(offset! addr (nth (:bases l) i)) {:k :class :id (:cls b)}]) (:bases c))
                                  (map (fn [i] [#(field-place addr cid i) (:ty (nth (:fields c) i))]) (or (:fields-used init) (range (count (:fields c))))))]
                 (when (abi/dynamic? cid) (fail :codegen "an aggregate with a vptr"))
-                (doseq [[[place st] it] (map vector subs (:items init))]
-                  ;; (a default member initializer's `this` is the aggregate's address, sema's :agg-this)
-                  (if (:agg-this it) (binding [*this-val* [*f* addr]] (emit-init (place) st it)) (emit-init (place) st it)))))
+                (let [its (count (:items init)) parts (atom [])]
+                  (doseq [[k [[place st] it]] (map-indexed vector (map vector subs (:items init)))]
+                    (let [a (place)]
+                      ;; (a default member initializer's `this` is the aggregate's address, sema's :agg-this)
+                      (if (:agg-this it) (binding [*this-val* [*f* addr]] (emit-init a st it)) (emit-init a st it))
+                      (when (and (< (inc (long k)) its) (not (:union c)) (not (:union (abi/cls-of st))))
+                        (when-let [p (part-of st a)] (swap! parts conj (partial! p))))))
+                  (doseq [p (rseq @parts)] (partial-done! p)))))
       (fail :codegen "initializer " (:i init)))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -2504,12 +2581,16 @@
 
 ;; the try statement: its body in the scope of a {:try handlers} entry; each handler begins the catch, binds its
 ;; variable, runs in the scope of an {:end-catch} entry and joins the code after the statement
-(defn- emit-try! [s]
+;; `body!` emits the body in place of its statement: a constructor's or a destructor's function-try-block holds the initializers of
+;; its bases and members, or their destruction, too ([except.pre]/4)
+(defn- emit-try! [s & [body!]]
   (let [d (cleanup-depth)
         cont (new-label "try.cont")
         hs (mapv (fn [h] (assoc h :ti (when (:ty h) (eh-typeinfo! (:ty h))) :label (new-label "catch"))) (:handlers s))]
     (swap! *f* update :cleanups conj {:try true :handlers (mapv #(select-keys % [:ti :label]) hs)})
-    (emit-stmt (:body s))
+    (if body!
+      (do (body!) (when-not (:term @*f*) (unwind-to! (inc (long d)))))
+      (emit-stmt (:body s)))
     (swap! *f* update :cleanups #(subvec % 0 d))
     (when-not (:term @*f*) (br! cont))
     (doseq [h hs]
@@ -3112,56 +3193,63 @@
         (when (= "main" nm) (emit! (list 'store ['i32 0] ['ptr (:ret-slot @*f*)] :align 4)))
         (let [thisv (when this (val! (list 'load 'ptr ['ptr (:this-slot @*f*)] :align 8)))
               cid (:cls f)]
-          (case (:kind f)
-            :ctor (let [ti (:tinits f)
-                        lay (when vbc (vtt-layout cid))
-                        ;; a base's VTT: its sub-VTT in this class's (own, or the one passed)
-                        sub-vtt (fn [b off] (when (vb-class? b) (vtt-ref cid vttp (get (:sub-vtts lay) [b off]))))]
-                    (if-let [d (:delegate ti)]
-                      (with-full (binding [*as-base* (when vtt? {:vtt vttp})] (emit-init thisv {:k :class :id cid} d)))
-                      (do (when (and vbc (not vtt?))
-                            ;; the complete object's constructor: the virtual bases first ([class.base.init]/13)
-                            (doseq [b (:vbases ti)]
-                              (let [off (long (get (:vbases (abi/layout cid)) (:base b)))
-                                    a (offset! thisv off)]
-                                (with-full (binding [*as-base* {:vtt (sub-vtt (:base b) off)}] (emit-init a {:k :class :id (:base b)} (:init b))))
-                                (when (nontrivial-dtor? (:base b)) (push-cleanup! {:eh-only true :addr a :cls (:base b) :vtt (sub-vtt (:base b) off)})))))
-                          (doseq [b (:bases ti)]
-                            (let [off (long (nth (:bases (abi/layout cid)) (:idx b)))
-                                  a (offset! thisv off)
-                                  sv (sub-vtt (:base b) off)]
-                              (with-full (binding [*as-base* {:vtt sv}] (emit-init a {:k :class :id (:base b)} (:init b))))
-                              (when (nontrivial-dtor? (:base b)) (push-cleanup! {:eh-only true :addr a :cls (:base b) :vtt sv}))))
-                          (when (abi/dynamic? cid) (init-vptrs! cid thisv vttp))
-                          (doseq [fi (:fields ti)]
-                            (let [fl (nth (:fields (abi/cls cid)) (:field fi))
-                                  addr (field-place thisv cid (:field fi))
-                                  ft (abi/unq (:ty fl))]
-                              (with-full (emit-init addr (:ty fl) (:init fi)))
-                              (when (and (abi/class? ft) (nontrivial-dtor? (:id ft))) (push-cleanup! {:eh-only true :addr addr :cls (:id ft)})))))))
-            :dtor (when-not (and vbc (not vtt?)) ; a complete-object destructor with virtual bases calls the base-object one
-                    (when (and (abi/dynamic? cid) (not (trivial-dtor-body? cid))) (init-vptrs! cid thisv vttp))
-                      ;; the bases and members destroyed after the body, as cleanups (a return in the body runs them)
-                      (let [c (abi/cls cid) l (abi/layout cid)
-                            lay (when vbc (vtt-layout cid))]
-                        (doseq [[i b] (map-indexed vector (:bases c)) :when (not (:virtual b))]
-                          (when (nontrivial-dtor? (:cls b))
-                            (let [off (long (nth (:bases l) i))]
-                              (push-cleanup! {:addr (offset! thisv off) :cls (:cls b)
-                                              :vtt (when (vb-class? (:cls b)) (vtt-ref cid vttp (get (:sub-vtts lay) [(:cls b) off])))}))))
-                        ;; (cpp-s13: a union's members are variant members, which its destructor does not destroy,
-                        ;; [class.dtor]/13: <format>'s _Optional_locale's anonymous union had destroyed the locale it never held)
-                        (doseq [[i fl] (map-indexed vector (:fields c)) :when (not (:union c))]
-                          (let [bt (loop [t (abi/unq (:ty fl))] (if (abi/arr? t) (recur (abi/unq (:of t))) t))]
-                            ;; (queue 392: an anonymous union's destructor is not called either, its members variant
-                            ;; members of the class, clang's EnterDtorCleanups: sso_string.cc's __sso_string, whose union
-                            ;; holds a std::string, had called and defined `__sso_string::{unnamed}::~`, _ZNSt12__sso_stringUt_D2Ev)
-                            (when (and (abi/class? bt) (nontrivial-dtor? (:id bt))
-                                       (not (and (:anon fl) (:union (abi/cls (:id bt))))))
-                              (if (abi/arr? (abi/unq (:ty fl)))
-                                (push-cleanup! {:array (offset! thisv (nth (:fields l) i)) :n (quot (abi/size-of (:ty fl)) (abi/size-of bt)) :cls (:id bt)})
-                                (push-cleanup! {:addr (offset! thisv (nth (:fields l) i)) :cls (:id bt)})))))))
-            nil)
+          (let [prologue! (fn []
+            (case (:kind f)
+              :ctor (let [ti (:tinits f)
+                          lay (when vbc (vtt-layout cid))
+                          ;; a base's VTT: its sub-VTT in this class's (own, or the one passed)
+                          sub-vtt (fn [b off] (when (vb-class? b) (vtt-ref cid vttp (get (:sub-vtts lay) [b off]))))]
+                      (if-let [d (:delegate ti)]
+                        (do (with-full (binding [*as-base* (when vtt? {:vtt vttp})] (emit-init thisv {:k :class :id cid} d)))
+                            ;; (cpp-diff-1223: the object is constructed, [except.ctor]/4: the body's exception destroys it)
+                            (when (nontrivial-dtor? cid) (push-cleanup! {:eh-only true :addr thisv :cls cid :vtt (when vtt? vttp)})))
+                        (do (when (and vbc (not vtt?))
+                              ;; the complete object's constructor: the virtual bases first ([class.base.init]/13)
+                              (doseq [b (:vbases ti)]
+                                (let [off (long (get (:vbases (abi/layout cid)) (:base b)))
+                                      a (offset! thisv off)]
+                                  (with-full (binding [*as-base* {:vtt (sub-vtt (:base b) off)}] (emit-init a {:k :class :id (:base b)} (:init b))))
+                                  (when (nontrivial-dtor? (:base b)) (push-cleanup! {:eh-only true :addr a :cls (:base b) :vtt (sub-vtt (:base b) off)})))))
+                            (doseq [b (:bases ti)]
+                              (let [off (long (nth (:bases (abi/layout cid)) (:idx b)))
+                                    a (offset! thisv off)
+                                    sv (sub-vtt (:base b) off)]
+                                (with-full (binding [*as-base* {:vtt sv}] (emit-init a {:k :class :id (:base b)} (:init b))))
+                                (when (nontrivial-dtor? (:base b)) (push-cleanup! {:eh-only true :addr a :cls (:base b) :vtt sv}))))
+                            (when (abi/dynamic? cid) (init-vptrs! cid thisv vttp))
+                            (doseq [fi (:fields ti)]
+                              (let [fl (nth (:fields (abi/cls cid)) (:field fi))
+                                    addr (field-place thisv cid (:field fi))
+                                    ft (abi/unq (:ty fl))]
+                                (with-full (emit-init addr (:ty fl) (:init fi)))
+                                (when-not (:union (abi/cls cid))
+                                  (when-let [p (part-of ft addr)] (push-cleanup! (assoc p :eh-only true)))))))))
+              :dtor (when-not (and vbc (not vtt?)) ; a complete-object destructor with virtual bases calls the base-object one
+                      (when (and (abi/dynamic? cid) (not (trivial-dtor-body? cid))) (init-vptrs! cid thisv vttp))
+                        ;; the bases and members destroyed after the body, as cleanups (a return in the body runs them)
+                        (let [c (abi/cls cid) l (abi/layout cid)
+                              lay (when vbc (vtt-layout cid))]
+                          (doseq [[i b] (map-indexed vector (:bases c)) :when (not (:virtual b))]
+                            (when (nontrivial-dtor? (:cls b))
+                              (let [off (long (nth (:bases l) i))]
+                                (push-cleanup! {:addr (offset! thisv off) :cls (:cls b)
+                                                :vtt (when (vb-class? (:cls b)) (vtt-ref cid vttp (get (:sub-vtts lay) [(:cls b) off])))}))))
+                          ;; (cpp-s13: a union's members are variant members, which its destructor does not destroy,
+                          ;; [class.dtor]/13: <format>'s _Optional_locale's anonymous union had destroyed the locale it never held)
+                          (doseq [[i fl] (map-indexed vector (:fields c)) :when (not (:union c))]
+                            (let [bt (loop [t (abi/unq (:ty fl))] (if (abi/arr? t) (recur (abi/unq (:of t))) t))]
+                              ;; (queue 392: an anonymous union's destructor is not called either, its members variant
+                              ;; members of the class, clang's EnterDtorCleanups: sso_string.cc's __sso_string, whose union
+                              ;; holds a std::string, had called and defined `__sso_string::{unnamed}::~`, _ZNSt12__sso_stringUt_D2Ev)
+                              (when (and (abi/class? bt) (nontrivial-dtor? (:id bt))
+                                         (not (and (:anon fl) (:union (abi/cls (:id bt))))))
+                                (if (abi/arr? (abi/unq (:ty fl)))
+                                  (push-cleanup! {:array (offset! thisv (nth (:fields l) i)) :n (quot (abi/size-of (:ty fl)) (abi/size-of bt)) :cls (:id bt)})
+                                  (push-cleanup! {:addr (offset! thisv (nth (:fields l) i)) :cls (:id bt)})))))))
+              nil))
+                ;; (cpp-diff-1223: its handlers see the prologue's exceptions, whose cleanups run first)
+                ftry (when (and (#{:ctor :dtor} (:kind f)) (= :try (:s (:tbody f))) (not (and (= :dtor (:kind f)) vbc (not vtt?)))) (:tbody f))]
+            (if ftry (emit-try! ftry (fn [] (prologue!) (emit-stmt (:body ftry)))) (prologue!))
           (when-let [as (:tassign f)] (doseq [s as] (emit-stmt s))
             (store! (abi/ptr abi/void) thisv (:ret-slot @*f*)))
           (if (and (= :dtor (:kind f)) vbc (not vtt?))
@@ -3178,7 +3266,7 @@
                     (let [off (long (get (:vbases (abi/layout cid)) vb))]
                       (call-dtor! vb (offset! thisv off) (when (vb-class? vb) (vtt-ref cid nil (get (:sub-vtts lay) [vb off])))))))))
             ;; (queue 393: a coroutine's ramp, its body the resume function's)
-            (if (:coro f) (coro-ramp! f) (when-let [b (:tbody f)] (emit-stmt b))))
+            (if (:coro f) (coro-ramp! f) (when-let [b (when-not ftry (:tbody f))] (emit-stmt b)))))
           ;; falling off the end
           (when-not (:term @*f*)
             (cond
