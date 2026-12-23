@@ -4176,11 +4176,12 @@ across it, whatever the order.
   cannot fold is a call of a native, ci's and an executable's alike (exe.ae's and exe_arm64.ae's templates since the review of
   ci-atomics-1222): libatomic's answer for a machine without a 16-byte instruction, 1 when the size is at most 8 and the bytes lie
   within one aligned 8-byte word, else 0; gcc 15.2's libatomic says 0 for 16 bytes and for a misaligned 8 too.
-- **Known, not cured: a generic form on an under-aligned object.** `__atomic_load`, `__atomic_store`, `__atomic_exchange` and
-  `__atomic_compare_exchange` on a 2-, 4- or 8-byte object at less than its size's alignment (a packed structure's member) become
-  `ald`, `ast`, `armw` or `acas` at its address with no alignment check, where gcc calls libatomic for an object it cannot prove
-  aligned; arm64's `ldar` and the exclusive pair need the natural alignment. Only C reaches it: the lowering writes the generic
-  forms for an `x86_fp80` alone, which is refused (the review of ci-atomics-1222).
+- **An object at less than its size's alignment** (a packed structure's member, a type of alignment 1, a structure of chars): the
+  builtins, the generic forms among them, are the machine's instruction at the address as it stands. So are gcc 15.2's, which looks at the size alone
+  (c-common.cc, `atomic_size_supported_p`: 1, 2, 4 and 8 bytes) and calls libatomic for other sizes; no alignment is asked. x86-64 makes them
+  whole, a plain load across a cache line's end apart, gcc's too. arm64's `ldar`, `stlr` and exclusive pair need the natural alignment, or
+  with LSE2 an address within 16 bytes: elsewhere the access is a SIGBUS, here and in gcc's program (a relaxed load or store, gcc's `ldr` or
+  `str`, is so here alone; by the architecture's rules, not run). test/c/run/atomic-packed.c (cpp-pack-1223; this text had said that gcc calls libatomic).
 
 ### 31.2 The machines
 

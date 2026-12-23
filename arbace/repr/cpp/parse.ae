@@ -92,7 +92,8 @@
 
 (def ^:dynamic *packs*
   "cpp-pack-1223: an atom tokens sets, when bound, to the #pragma pack states, [[TOKEN LIMIT-or-nil] ...]: the limit in force from that token
-  on, whatever file or macro the pragma and the token came from, as g++'s, whose pragma is a token of the stream. parse-unit reads it."
+  on, whatever file or macro the pragma and the token came from, as g++'s, whose pragma is a token of the stream. parse-unit reads it.
+  Its metadata's :others: the texts of the other marked pragmas, weak's and redefine_extname's (arbace.repr.c.pp/marked)."
   nil)
 
 (def ^:dynamic *spellings*
@@ -125,14 +126,16 @@
         ;; elsewhere, else -1, arbace.repr.c.lex/*spelling*'s)
         spo (when *spellings* (ArrayList.))
         sp (volatile! -1)
-        pack (volatile! {:pack nil :stack ()}) packs (volatile! [])
+        pack (volatile! {:pack nil :stack ()}) packs (volatile! []) others (volatile! [])
         add (fn [k ^String s o n f mac glue] (.add out (T. k s (long o) (long n) f mac glue @scr)) (when spo (.add spo @sp)))]
     (doseq [^Tok t pp-toks]
       (let [ch (.-ch t)]
-        (when (= ch :PACK-NOW)
-          (vswap! pack pp/pack-step (.-src t))
-          (vswap! packs conj [(.size out) (:pack @pack)]))
-        (when-not (or (= ch \space) (= ch \newline) (= ch :PACK-NOW))
+        (when (= ch :PRAGMA-MARK)
+          (if-not (re-find #"^\s*pack\b" (.-src t))
+            (vswap! others conj (str/trim (.-src t)))
+            (do (vswap! pack pp/pack-step (.-src t))
+                (vswap! packs conj [(.size out) (:pack @pack)]))))
+        (when-not (or (= ch \space) (= ch \newline) (= ch :PRAGMA-MARK))
           (when spo
             (vreset! sp (let [^Tok r (arbace.repr.c.lex/spelling t)
                               ^CFile rf (when r (.-pf r))]
@@ -169,7 +172,7 @@
     (let [^T l (when (pos? (.size out)) (.get out (dec (.size out))))]
       (.add out (T. :eof "" (if l (+ (.-o l) (.-n l)) 0) 0 main nil nil nil)))
     (when spo (.add spo -1) (reset! *spellings* (long-array spo)))
-    (when *packs* (reset! *packs* @packs))
+    (when *packs* (reset! *packs* (with-meta @packs {:others @others})))
     (.toArray out)))
 
 (defn- pack-at "The #pragma pack limit in force at the token `i` (*packs*), or nil." [^long i]

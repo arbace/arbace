@@ -1146,10 +1146,16 @@ Traits still wrong, as they were (`<type_traits>` against g++ 15.2): `__is_trivi
 is deleted and whose move is defaulted, and for one with a deleted destructor (g++: 1); `__is_constructible(T)` is 1 for a class with a
 deleted destructor, and `__is_constructible(int[2], int)`, C++20's parenthesized aggregate, is 0.
 
-**Alignments.** A `#pragma pack` written in a header is not seen, in the header or after it (`pack(push, 1)` in one header and
-`pack(pop)` in another: 8 bytes for g++'s 5); one written in the main file holds in the headers it includes. A member less aligned than its
-type, by packed, `#pragma pack` or a typedef's lower `aligned`, is refused by name, as is an enumeration with an alignment of its own;
-`__attribute__((packed))` is refused so even where every member lies at a multiple of its alignment.
+**Alignments and pragmas.** `#pragma pack` is g++'s: a mark in the token stream where the directive or its `_Pragma` stands, in any file and in a macro's
+replacement or argument, so its state goes through a header and out of it. A class takes the limit in force at its `}`, a template's instances
+their definition's, and a base, a virtual base and the table pointer are lowered as a member is, an empty base not (cpp-pack-1223: a header's pack
+was dropped, a base's never applied; `test/cpp/selftest/static-asserts/packs.cpp`). A member, a base or a table pointer less aligned than its
+type, by packed, `#pragma pack` or a typedef's lower `aligned`, is refused by name by the code generator, as is an enumeration with an alignment of its own;
+`__attribute__((packed))` is refused so even where every member lies at a multiple of its alignment. Of the other pragmas, of any file
+(`test/cpp/selftest/pragmas/`): `redefine_extname` is refused by name, and `weak` of an alias or of a name the file does not define; `GCC error` is an error and a name
+`GCC poison` took is one where it is read after; `push_macro`, `pop_macro`, `once` and `#line` do what they do in g++; `GCC visibility`, `GCC diagnostic`,
+`#ident` and `scalar_storage_order` (which g++ has for C alone) change nothing in a program's meaning. A limit, in silence: `GCC target` defines no macro here (g++: `__AVX2__`
+after `target("avx2")`).
 
 ## 16. Coverage
 
