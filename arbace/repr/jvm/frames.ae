@@ -1,0 +1,252 @@
+;; repr/jvm's StackMapTable (doc/jvm/SPEC.md §7.7; jvm-left-1223): the frames of a class file of version 51 or later whose
+;; symbolic text leaves them out, made from the instructions (arbace.repr.jvm.infer's kinds at each block's entry), as JVMS
+;; 4.7.4 and 4.10.1 want them: one at each branch target and each handler. Two class types meet in their common superclass, read
+;; from the program's own classes, the class path and the platform's declarations; a class none of them holds is refused by
+;; name. A method whose text states a StackMapTable keeps it as it is.
+;;
+;; A crop's namespace (arbace_crop_paths), evaluated from the checkout.
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns arbace.repr.jvm.frames
+  (:require [arbace.string :as str]
+            [arbace.repr.jvm.infer :as infer])
+  (:import [java.io File DataInputStream ByteArrayInputStream]))
+
+(set! *warn-on-reflection* true)
+
+(defn refuse
+  "Throws the refusal: kind a keyword, why its words (:jvm.frames/refused in the ex-data)."
+  [kind & why]
+  (throw (ex-info (str "repr-jvm: no frames: " (name kind) ": " (apply str why)) {:jvm.frames/refused kind :why (apply str why)})))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the classes known: a world is (fn [internal-name] {:super NAME-or-nil :interface? BOOL} or nil)
+
+(defn- head-of-form [form]
+  (when (and (seq? form) (= 'jvm/class (first form)))
+    (let [{:keys [super access]} (second form)] {:super super :interface? (bit-test (long access) 9)})))
+
+(defn head
+  "{:this :super :interface?} of a class file's bytes (its header alone, JVMS 4.1)."
+  [^bytes b]
+  (with-open [in (DataInputStream. (ByteArrayInputStream. b))]
+    (.readInt in) (.readInt in)
+    (let [n (.readUnsignedShort in)
+          ^objects pool (object-array n)
+          skip (fn [^long k] (dotimes [_ k] (.readByte in)))]
+      (loop [i 1]
+        (when (< i n)
+          (let [t (.readUnsignedByte in)]
+            (case t
+              1 (aset pool i (.readUTF in))
+              7 (aset pool i (Integer/valueOf (.readUnsignedShort in)))
+              (8 16 19 20) (skip 2)
+              15 (skip 3)
+              (3 4 9 10 11 12 17 18) (skip 4)
+              (5 6) (skip 8)
+              (refuse :class-file "constant pool tag " t))
+            (recur (if (or (= t 5) (= t 6)) (+ i 2) (inc i))))))
+      (let [access (.readUnsignedShort in)
+            cls (fn [^long k] (when (pos? k) (aget pool (int (aget pool (int k))))))
+            this (cls (.readUnsignedShort in))]
+        {:this this :super (cls (.readUnsignedShort in)) :interface? (bit-test access 9)}))))
+
+(defn forms-world
+  "The program's own classes, their symbolic forms."
+  [forms]
+  (let [m (into {} (keep (fn [f] (when-let [h (head-of-form f)] [(:this (second f)) h]))) forms)] (fn [n] (m n))))
+
+(defn path-world
+  "The class path's (a string, `:`-separated, or a sequence): directories (NAME.class, or NAME.ae of symbolic forms) and jars."
+  [cp]
+  (let [entries (mapv (fn [^String p]
+                        (let [f (File. p)]
+                          (cond (.isDirectory f)
+                                (fn [n] (let [c (File. f (str n ".class")) a (File. f (str n ".ae"))
+                                              bytes #(java.nio.file.Files/readAllBytes (.toPath ^File %))]
+                                          (cond (.isFile c) (head (bytes c))
+                                                (.isFile a) (head-of-form (read-string (String. ^bytes (bytes a) "UTF-8"))))))
+                                (.isFile f)
+                                (let [z (java.util.zip.ZipFile. f)]
+                                  (fn [n] (when-let [e (.getEntry z (str n ".class"))]
+                                            (with-open [in (.getInputStream z e)] (head (.readAllBytes in))))))
+                                :else (refuse :class-path "no directory or jar " p))))
+                      (if (string? cp) (remove str/blank? (str/split cp #":")) cp))]
+    (fn [n] (some #(% n) entries))))
+
+(defn platform-world
+  "The platform's classes: java.base's declarations (jdk/platform/java.base.decls), or REPR_JAVA_PLATFORM's modules
+  (arbace.repr.java.platform/default-platform). That namespace is repr/java's, loaded when a class is first asked for."
+  []
+  (let [of (fn [s] (deref (resolve (symbol "arbace.repr.java.platform" s))))
+        p (delay (require 'arbace.repr.java.platform) ((of "default-platform")))]
+    (fn [^String n]
+      (let [i (.lastIndexOf n "/")
+            pkg (if (neg? i) "" (str/replace (subs n 0 i) "/" "."))
+            platform @p]
+        (some (fn [m] (when-let [b ((of "class-bytes") platform m (str n ".class"))] (head b)))
+              (get ((of "index") platform) pkg))))))
+
+(defn world
+  "The first answer of the worlds, each name asked once."
+  [& worlds]
+  (let [seen (java.util.HashMap.)]
+    (fn [n] (if (.containsKey seen n)
+              (.get seen n)
+              (let [r (some #(% n) worlds)] (.put seen n r) r)))))
+
+(defn default-world
+  "Forms' own classes, then the class path cp (nil: none), then the platform's."
+  [forms cp]
+  (world (forms-world forms) (if cp (path-world cp) (constantly nil)) (platform-world)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the join of two reference types (JVMS 4.10.1.2: an interface is assignable as Object)
+
+(def ^:private object "Ljava/lang/Object;")
+
+(defn join
+  "The join of the types of descriptors a and b in world w: their common superclass, Object where one is an interface, arrays by
+  their components; or [:X WHY] when a class it needs is not known."
+  [w ^String a ^String b]
+  (let [array? (fn [^String d] (str/starts-with? d "["))
+        ref? (fn [^String d] (or (array? d) (str/starts-with? d "L")))
+        nm (fn [^String d] (subs d 1 (dec (count d))))
+        unknown (fn [n] [:X (str (if (array? a) a (nm a)) " and " (if (array? b) b (nm b)) " meet, and class " n
+                                 " is neither the program's, the class path's nor the platform's: its superclass is not known")])]
+    (cond (= a b) a
+          (or (= a object) (= b object)) object
+          (and (array? a) (array? b))
+          (let [x (subs a 1) y (subs b 1)]
+            (if (and (ref? x) (ref? y))
+              (let [j (join w x y)] (if (vector? j) j (str "[" j)))
+              object))
+          (or (array? a) (array? b)) object
+          :else
+          ;; a's superclasses, itself first, or the class not known
+          (let [chain (fn [n]
+                        (loop [n n out []]
+                          (let [h (when-not (= n "java/lang/Object") (w n))]
+                            (cond (= n "java/lang/Object") (conj out n)
+                                  (nil? h) (unknown n)
+                                  (:interface? h) :interface
+                                  (some #{n} out) (refuse :class (str n " is its own superclass"))
+                                  (nil? (:super h)) (conj out n)
+                                  :else (recur (:super h) (conj out n))))))
+                x (chain (nm a)) y (chain (nm b))]
+            (cond (or (= x :interface) (= y :interface)) object
+                  (= :X (first x)) x
+                  (= :X (first y)) y
+                  :else (let [ys (set y)] (str "L" (first (filter ys x)) ";")))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; one method's frames
+
+(defn- start-locals [this-name access mname desc max-locals]
+  (let [static? (bit-test (long access) 3)
+        [ps _] (infer/method-desc desc refuse)
+        this (when-not static? [(if (and (= mname "<init>") (not= this-name "java/lang/Object")) :UT [:A (str "L" this-name ";")])])
+        ls (into (vec this) (mapcat (fn [^String d]
+                                      (case (.charAt d 0)
+                                        (\Z \B \C \S \I) [:I] \J [:J :top] \F [:F] \D [:D :top] [[:A d]])))
+                 ps)]
+    (when (> (count ls) (long max-locals)) (refuse :locals "the parameters take " (count ls) " locals, max_locals is " max-locals))
+    (into ls (repeat (- (long max-locals) (count ls)) :top))))
+
+(defn- vt-of [k at]
+  (cond (= k :I) :int (= k :J) :long (= k :F) :float (= k :D) :double
+        (= k :UT) :uninit-this
+        (= k :top) :top
+        (= :X (first k)) :top
+        (= :U (first k)) [:uninit (at (second k))]
+        (= :null (second k)) :null
+        :else (let [^String d (second k)] [:object (if (str/starts-with? d "[") d (subs d 1 (dec (count d))))])))
+
+(defn- locals-of
+  "The locals as a frame states them: a long or a double one item, no unusable one at the end."
+  [ks at]
+  (let [vts (loop [ks (seq ks) out []]
+              (if-let [k (first ks)]
+                (recur (if (or (= k :J) (= k :D)) (nnext ks) (next ks)) (conj out (vt-of k at)))
+                out))]
+    (loop [v vts] (if (= :top (peek v)) (recur (pop v)) v))))
+
+(defn frames
+  "The frames ([LABEL [LOCAL ...] [STACK ...]] ..., in the code's order) a method's Code needs, and its instructions, with a
+  label added before a new that an uninitialized type names where none stands: [items frames]. w the world of its classes."
+  [w this-name {:keys [access name desc]} {:keys [max-stack max-locals]} items handlers]
+  (let [fail (fn [kind & why] (refuse kind this-name "." name desc ": " (apply str why)))
+        {:keys [insns labels lab n starts block-of end-of] hs :handlers :as bs} (infer/blocks items handlers (= name "<init>") fail)]
+    (when (zero? (long n)) (fail :empty "a Code attribute without instructions"))
+    (when-let [i (some #(when (#{'jsr 'ret} (:op %)) %) insns)]
+      (fail :jsr "a " (:op i) ", which a class file of version 51 or later cannot hold"))
+    (let [;; the labels by instruction, the first that stands there
+          by-index (reduce (fn [m x] (if (symbol? x) (let [i (labels x)] (if (contains? m i) m (assoc m i x))) m)) {} items)
+          names (set (keys labels))
+          added (volatile! {})
+          at (fn [i] (or (by-index i) (@added i)
+                         (let [s (first (remove names (cons (symbol (str "N" i)) (map #(symbol (str "N" i "_" %)) (range)))))]
+                           (vswap! added assoc i s) s)))
+          where (fn [bi] (let [i (nth starts bi)] (or (by-index i) (str "instruction " i))))
+          ^objects entries (infer/infer bs {:own this-name :max-stack max-stack :strict? true :fail fail
+                                            :locals (start-locals this-name access name desc max-locals)
+                                            :join (fn [a b bi] (let [j (join w a b)] (if (vector? j) [:X (str "at " (where bi) ", " (second j))] j)))})
+          ;; code no path reaches: nops and an athrow outside every handler's range, what ASM writes in such code's place, throws
+          ;; what is on the stack; any other is refused
+          dead (doall (for [bi (range (count starts)) :when (nil? (aget entries (int bi)))]
+                        (let [i (long (nth starts bi)) e (long (end-of bi))]
+                          (when-not (and (= 'athrow (:op (nth insns (dec e))))
+                                         (every? #(= 'nop (:op (nth insns %))) (range i (dec e)))
+                                         (not-any? #(and (< i (long (:to %))) (> e (long (:from %)))) hs))
+                            (fail :unreached "no path reaches the code at " (where bi) ": it has no frame"))
+                          (when (zero? (long max-stack))
+                            (fail :verify "the athrow at instruction " (dec e) ", which no path reaches, needs a stack of 1, and max_stack is 0"))
+                          (aset entries (int bi) {:locals [] :stack [[:A "Ljava/lang/Throwable;"]]})
+                          i)))
+          targets (into (sorted-set) (concat (mapcat #(infer/targets % lab) insns) (map :handler hs) dead))
+          fs (mapv (fn [i] (let [{:keys [locals stack]} (aget entries (int (block-of i)))]
+                             [(at i) (locals-of locals at) (mapv #(vt-of % at) stack)]))
+                   targets)]
+      [(if (empty? @added)
+         items
+         (loop [xs (seq items) i 0 out []]
+           (if-let [x (first xs)]
+             (if (symbol? x)
+               (recur (next xs) i (conj out x))
+               (recur (next xs) (inc i) (if-let [l (@added i)] (conj out l x) (conj out x))))
+             out)))
+       fs])))
+
+(defn stated? "Whether a Code form states a StackMapTable." [code]
+  (let [[_ _ _ _ [_ & attrs]] code] (boolean (some #(= 'StackMapTable (first %)) attrs))))
+
+(defn code-with-table
+  "The Code form of method hdr of class this-name with its StackMapTable made (none when no frame is needed)."
+  [code this-name hdr w]
+  (let [[c m [_ & items] [_ & handlers :as hs] [_ & attrs]] code
+        [items fs] (frames w this-name hdr m items handlers)]
+    (if (empty? fs)
+      code
+      (let [before? (complement '#{RuntimeVisibleTypeAnnotations RuntimeInvisibleTypeAnnotations})
+            [a b] (split-with #(before? (first %)) attrs)]
+        (list c m (apply list 'insns items) hs (apply list 'attrs (concat a [(apply list 'StackMapTable fs)] b)))))))
+
+(defn with-frames
+  "The symbolic class form with a StackMapTable made for each method that needs one and states none, in world w (a world, or
+  nil: the form's own class and the platform). A form of a version before 51 is returned as it is: its verifier infers."
+  ([form] (with-frames form nil))
+  ([form w]
+   (let [{:keys [major this]} (second form)
+         w (or w (default-world [form] nil))]
+     (if (< (long major) 51)
+       form
+       (apply list
+              (map (fn [s]
+                     (if (and (seq? s) (= 'methods (first s)))
+                       (cons 'methods
+                             (doall (map (fn [[_ hdr & as]]
+                                           (list* 'method hdr
+                                                  (doall (map #(if (and (= 'Code (first %)) (not (stated? %))) (code-with-table % this hdr w) %) as))))
+                                         (rest s))))
+                       s))
+                   form))))))
