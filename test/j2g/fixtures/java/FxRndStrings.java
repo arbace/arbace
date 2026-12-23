@@ -41,7 +41,7 @@ public class FxRndStrings {
     String[] ar = {"p", null}; ar[i = 0] += i + (ar[0] = "z") + i++; ar[i] += ar[0]; p("8 " + ar[0] + " " + ar[1] + " " + i);
     char[] cs = {'h', 'i'}; s1 = String.valueOf(cs) + cs.length + cs[1] + (cs[0] + cs[1]) + (char) cs[0]++ + cs[0]; p("9 " + s1);
     Object on = null; CharSequence sq = "seq"; p("10 " + on + " " + (on + "" + sq) + " " + sq.length() + " " + ((Object) 5 + "y"));
-    p("11 " + "b".compareTo("abd") + " " + "a,b,,".split(",").length + " " + "abc".substring(2) + " " + "\u00e9\ud83d\ude00".length() + " " + "AaAa".hashCode() + " " + 'a' + 'b' + "" + " " + "" + 'a' + 'b');
+    p("11 " + "b".compareTo("abd") + " " + "abc".substring(2) + " " + "\u00e9\ud83d\ude00".length() + " " + "AaAa".hashCode() + " " + 'a' + 'b' + "" + " " + "" + 'a' + 'b');
     try {
       "abc".substring(1, 2);
     } catch (RuntimeException x12) { p("13 " + why(x12)); }

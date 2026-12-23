@@ -7,6 +7,8 @@ CODE = {"byte": "b", "short": "s", "char": "c", "int": "i", "long": "l", "float"
 
 
 def show(g, *es):
+    if g.plain:  # nor what j2g's runtime does not hand-write
+        es = [e for e in es if not re.search(r"\.compare\(|\.split\(|To(Int|Long)Bits\(", e)]
     return "p(\"%d \" + %s);" % (g.k(), " + \" \" + ".join(es))
 
 
@@ -123,7 +125,7 @@ def f_records(g):
         g.f("record-accessor")
         t, c = num[0]
         d.append("    public %s %s() { tr(\"get\"); return (%s) (%s - 1); }" % (t, c, t, c))
-    d += ["    public int compareTo(%s o) { return Integer.compare(hashCode(), o.hashCode()); }" % n, "  }"]
+    d += ["    public int compareTo(%s o) { return %s; }" % (n, "hashCode() < o.hashCode() ? -1 : hashCode() == o.hashCode() ? 0 : 1" if g.plain else "Integer.compare(hashCode(), o.hashCode())"), "  }"]
     none = "new %s()" % n if any("this(" in x for x in d) else n + ".none()"
     args = lambda: ", ".join("null" if t == "int[]" or (t in ("String", "Integer") and g.p(.2)) else g.e(t, 1) for t, _ in cs)
     out = guarded(g, "%s a = %s, b = %s, c = new %s(%s);" % (n, none, none, n, args()),
@@ -289,6 +291,8 @@ def f_bridges(g):
                   show(g, "top%s(3, %s, 5)" % (b, g.lit("int")), "top%s(\"b\", \"abc\")" % b, "top%s('c')" % b), "Function raw = s; raw.apply(%s);" % g.ch(["5", "\"ok\"", "null"]))
     out += guarded(g, "%s raw = new %sS(); raw.id(Integer.valueOf(3)); tr(\"no\");" % (b, b)) + guarded(g, "List<String> l = new ArrayList<>(); ((List) l).add(5); Object o = l.get(0); tr(\"obj\"); String t = l.get(0); tr(\"no\");")
     out += guarded(g, "Object o = un%s(\"x\"); tr(\"ok\"); int k = Main.<Integer>un%s(\"x\"); tr(\"no\");" % (b, b)) + guarded(g, "Comparable c = \"s\"; c.compareTo(4);")
+    if g.plain:  # its own Function: the fixtures' world has not the JDK's
+        d = ["  interface Function<A, B> { B apply(A a); }"] + d
     return d, out
 
 

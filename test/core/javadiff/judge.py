@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""The roads' outputs against Java 26's: judge.py WORK ROADS SHOW (bin/lib/core/java-diff; rows.tsv: ROAD NAME VERDICT DETAIL)."""
+"""The roads' outputs against Java 26's: judge.py WORK ROADS SHOW (bin/lib/core/java-diff; rows.tsv: ROAD NAME VERDICT DETAIL).
+
+A program is equal, or it is a fault: another line, a line "threw: " (the road's own failure: an exception that is no refusal, a
+process that ended, a build that failed), nothing at all. The one other verdict is a refusal, "refused: ", which a runner writes only
+for what the product refuses by a class of its own (core-refused, core.jvm-eval refused, the native reader's declined). Each road
+says how many programs it judged, and a road that judged none fails the run. judge.py --controls: the judge's own mutants.
+"""
 import collections
 import re
 import sys
@@ -16,39 +22,103 @@ def programs(f):
     return d
 
 
-w, roads, show = sys.argv[1], sys.argv[2].split(","), int(sys.argv[3])
-want = programs(w + "/want.txt")
-rows = [l.rstrip("\n").split("\t") for l in open(w + "/rows.tsv")]
-read = [r[1] for r in rows if r[0] == "read"]
-bad = 0
-why = collections.Counter(re.sub(r"\d+", "N", r[3])[:140] for r in rows if r[0] == "read")
-print("core.kernel java-diff: read    %d refused%s" % (len(read), "".join("\n   refused read %d: %s" % (n, k) for k, n in why.most_common())))
-for road in roads:
-    got, n, shown = programs("%s/out/%s.txt" % (w, road)), collections.Counter(), 0
-    why = collections.Counter()
-    for name in want:
-        if name in read:
-            continue
-        a, b = want[name], got.get(name)
-        if b == a:
-            v, det = "equal", ""
-        elif b is None:
-            v, det = "missing", "not run"
-        elif b and b[-1].startswith("refused: "):
-            v, det = "refused", b[-1][9:]
-            why[re.sub(r"\d+", "N", det)[:140]] += 1
-        else:
-            i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-            v, det = "differs", "line %d: java %r, here %r" % (i + 1, a[i][:160] if i < len(a) else "its end", b[i][:160] if i < len(b) else "its end")
-        n[v] += 1
-        rows.append([road, name, v, det])
-        if v in ("differs", "missing"):
+def kind(det):
+    return re.sub(r"\d+", "N", det)[:140]
+
+
+def verdict(a, b):
+    if b is None:
+        return "missing", "not run"
+    threw = next((x for x in b if x.startswith("threw: ")), None)
+    if threw:
+        return "threw", threw[7:]
+    if b and b[-1].startswith("refused: "):
+        return "refused", b[-1][9:]
+    if a == b:
+        return "equal", ""
+    i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    return "differs", "line %d: java %r, here %r" % (i + 1, a[i][:160] if i < len(a) else "its end", b[i][:160] if i < len(b) else "its end")
+
+
+def judge(names, want, unread, got, show):
+    """names: the programs asked; want: java's; unread: {NAME (VERDICT DETAIL)} of the reader; got: {ROAD {NAME LINES}}.
+    -> the rows, the lines to print, the number of faults"""
+    out, rows, bad = [], [], 0
+    lost = [n for n in names if not want.get(n)]
+    if lost or not names:
+        bad += len(lost) or 1
+        out.append("   FAULT java 26 gave no answer: %s" % (" ".join(lost[:10]) or "no programs"))
+    why = collections.Counter((v, kind(d)) for v, d in unread.values())
+    n = collections.Counter(v for v, _ in unread.values())
+    bad += n["threw"]
+    out.append("read    %d refused, %d threw" % (n["refused"], n["threw"]))
+    out += ["   %s read %d: %s" % ("refused" if v == "refused" else "FAULT threw", c, k) for (v, k), c in why.most_common()]
+    for road, of in got.items():
+        n, why, shown = collections.Counter(), collections.Counter(), 0
+        for name in names:
+            if name in unread or name in lost:
+                continue
+            v, det = verdict(want[name], of.get(name))
+            n[v] += 1
+            rows.append([road, name, v, det])
+            if v == "refused":
+                why[kind(det)] += 1
+            elif v != "equal":
+                bad += 1
+                shown += 1
+                if shown <= show:
+                    out.append("   FAULT %s %s %s %s" % (road, name, v, det))
+        judged = n["equal"] + n["differs"]
+        out.append("%-7s %d judged of %d: %d equal, %d differ; %d threw, %d not run, %d refused"
+                   % (road, judged, len(names), n["equal"], n["differs"], n["threw"], n["missing"], n["refused"]))
+        out += ["   refused %s %d: %s" % (road, c, k) for k, c in why.most_common()]
+        if not judged:
             bad += 1
-            shown += 1
-            if shown <= show:
-                print("   DIFFERS %s %s %s" % (road, name, det))
-    print("core.kernel java-diff: %-7s %d equal, %d differ, %d refused, %d not run%s"
-          % (road, n["equal"], n["differs"], n["refused"], n["missing"], "".join("\n   refused %s %d: %s" % (road, c, k) for k, c in why.most_common())))
-with open(w + "/rows.tsv", "w") as f:
-    f.writelines("\t".join(r) + "\n" for r in rows)
-sys.exit(1 if bad or not want else 0)
+            out.append("   FAULT %s judged no program" % road)
+    return rows, out, bad
+
+
+def controls():
+    """the judge's mutants: outputs no road may pass with, each put into an equal run"""
+    names = ["p1", "p2", "p3"]
+    want = {n: [n[1:] + ". a", n[1:] + ". b"] for n in names}
+    plain = {n: list(ls) for n, ls in want.items()}
+    two = {n: plain[n] for n in ["p1", "p3"]}
+    ref = "refused: core-refused :arith"
+    muts = {"equal": (plain, {}, 0),
+            "one refused": ({**plain, "p2": [ref]}, {}, 0),
+            "one crashed": ({**plain, "p2": ["threw: java.lang.IllegalArgumentException: x"]}, {}, 1),
+            "one crashed after its answer": ({**plain, "p2": want["p2"] + ["threw: the process, status 2"]}, {}, 1),
+            "all refused": ({n: [ref] for n in names}, {}, 1),
+            "one missing": (two, {}, 1),
+            "one line wrong": ({**plain, "p3": ["3. a", "3. c"]}, {}, 1),
+            "the reader refused one": (two, {"p2": ("refused", "declined :x")}, 0),
+            "the reader crashed": (two, {"p2": ("threw", "failed :types")}, 1)}
+    bad = 0
+    for k, (got, unread, faults) in muts.items():
+        f = judge(names, want, unread, {"core": got}, 0)[2]
+        if f != faults:
+            bad += 1
+            print("core.kernel java-diff: FAIL the judge's control %r: %d faults, not %d" % (k, f, faults))
+    print("core.kernel java-diff: the judge's controls: %d of %d as they must" % (len(muts) - bad, len(muts)))
+    return bad
+
+
+def main():
+    if sys.argv[1] == "--controls":
+        return 1 if controls() else 0
+    w, roads, show = sys.argv[1], sys.argv[2].split(","), int(sys.argv[3])
+    read = [r for r in (l.rstrip("\n").split("\t") for l in open(w + "/rows.tsv")) if r[0] == "read"]
+    # the native reader declines by a class of its own; what it says "failed" of is its exception
+    unread = {r[1]: ("refused" if re.search(r"needed: (declined |a lean on javac's choice)", r[3]) else "threw", r[3]) for r in read}
+    names = open(w + "/names").read().split()
+    rows, out, bad = judge(names, programs(w + "/want.txt"), unread, {r: programs("%s/out/%s.txt" % (w, r)) for r in roads}, show)
+    for l in out:
+        print(l if l.startswith("   ") else "core.kernel java-diff: " + l)
+    with open(w + "/rows.tsv", "w") as f:
+        f.writelines("\t".join(r) + "\n" for r in read + rows)
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

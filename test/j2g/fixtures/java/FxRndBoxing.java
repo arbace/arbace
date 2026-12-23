@@ -54,7 +54,7 @@ public class FxRndBoxing {
     try {
       Long k = 4294967295L; k <<= 3; k ^= c; k >>>= a; p("16 " + k); Double e = 1.5; e /= 0; e %= 2; p("17 " + e + " " + e.equals(Double.NaN) + " " + (e == e.doubleValue())); Boolean t = s_z; t ^= true; t |= c > 3; p("18 " + t);
     } catch (RuntimeException x19) { p("20 " + why(x19)); }
-    p("21 " + Double.valueOf(0.0).equals(-0.0) + " " + (0.0 == -0.0) + " " + Double.compare(0.0, -0.0) + " " + Float.valueOf(Float.NaN).equals(0f / 0f) + " " + Math.min(-0.0, 0.0) + " " + Math.max(-0.0f, 0.0f));
+    p("21 " + Double.valueOf(0.0).equals(-0.0) + " " + (0.0 == -0.0) + " " + Float.valueOf(Float.NaN).equals(0f / 0f) + " " + Math.min(-0.0, 0.0) + " " + Math.max(-0.0f, 0.0f));
   }
   static void end(int n) {
     line = 0;

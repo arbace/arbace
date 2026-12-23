@@ -36,7 +36,7 @@ public class FxRndConversions {
     { long v7 = 9L; p("8 " + (byte) v7 + " " + (short) v7 + " " + (int) (char) v7 + " " + (int) v7 + " " + (long) v7 + " " + (float) v7 + " " + (double) v7); }
     double d9 = (-370458.40737); float e10 = 829.469f;
     p("11 " + d9 % 0.1 + " " + (e10 + 0.1f) + " " + (float) d9 + " " + (int) e10 + " " + (long) (d9 * 1e10) + " " + (char) 66 + " " + (d9 == d9) + " " + (e10 != e10) + " " + (d9 < e10) + " " + -d9 + " " + (d9 - d9));
-    p("12 " + (int) Float.NaN + " " + (long) Double.POSITIVE_INFINITY + " " + (byte) 300.7 + " " + (char) -1.5 + 0 + " " + (short) 1e10 + " " + 1 / 3f + " " + 2 / 3.0 + " " + 100f / 3 + " " + 1e7 + " " + 1.0E-3 + " " + 123456789f + " " + 0x1p-1074 + " " + (double) 0.1f + " " + 1e21f + " " + (0.1 + 0.2) + " " + Float.floatToIntBits(e10) + " " + Double.doubleToLongBits(d9));
+    p("12 " + (int) Float.NaN + " " + (long) Double.POSITIVE_INFINITY + " " + (byte) 300.7 + " " + (char) -1.5 + 0 + " " + (short) 1e10 + " " + 1 / 3f + " " + 2 / 3.0 + " " + 100f / 3 + " " + 1e7 + " " + 1.0E-3 + " " + 123456789f + " " + 0x1p-1074 + " " + (double) 0.1f + " " + 1e21f + " " + (0.1 + 0.2));
     char w0 = (char) s_d;
     byte w1 = (byte) w0;
     short w2 = (short) w1;

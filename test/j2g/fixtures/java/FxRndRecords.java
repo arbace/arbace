@@ -33,7 +33,7 @@ public class FxRndRecords {
     static int made = 65535;
     Rec1 { made++;  tr("rec" + made); }
     static Rec1 none() { return new Rec1(Float.NaN, null); }
-    public int compareTo(Rec1 o) { return Integer.compare(hashCode(), o.hashCode()); }
+    public int compareTo(Rec1 o) { return hashCode() < o.hashCode() ? -1 : hashCode() == o.hashCode() ? 0 : 1; }
   }
   static void test0() {
     try {

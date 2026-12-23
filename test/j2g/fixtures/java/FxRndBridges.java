@@ -28,6 +28,7 @@ public class FxRndBridges {
   static float k_f(int n, float v) { tr("k" + n); if ((fuel & 3) == 0) throw new X(n); return v; }
   static double k_d(int n, double v) { tr("k" + n); if ((fuel & 3) == 0) throw new X(n); return v; }
   static boolean k_z(int n, boolean v) { tr("k" + n); if ((fuel & 3) == 0) throw new X(n); return v; }
+  interface Function<A, B> { B apply(A a); }
   static abstract class Br1<T> { T last; T id(T t) { tr("base"); return last = t; } abstract Number size(T t); T twice(T t) { return id(id(t)); } }
   static class Br1S extends Br1<String> implements Comparable<Br1S>, Function<String, Integer> { String id(String s) { tr("str"); return super.id(s + "'"); } Integer size(String s) { return s.length(); } public int compareTo(Br1S o) { return last.compareTo(o.last); } public Integer apply(String s) { return size(s) * 2; } }
   static class Br1I extends Br1<Integer> { Integer id(Integer i) { return last = i + 1; } Long size(Integer i) { return (long) i << 33; } }

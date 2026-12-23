@@ -4,7 +4,7 @@
 Usage: python3 -I reduce.py DIR/NAME/Main.java ROAD PATTERN OUT.java [--batch N] [--rounds N]
 
 The program is one gen.py prints (a statement a line); PATTERN a regular expression its row of bin/core-kernel java-diff --dir (ROAD NAME
-VERDICT DETAIL) must match, as "differs" or "refused.*immutable". Each round makes N smaller texts (a statement, a member or a block
+VERDICT DETAIL) must match, as "differs", "threw" or "refused.*immutable". Each round makes N smaller texts (a statement, a member or a block
 gone, a block unwrapped, a parenthesized part made a literal or its own operand), a package each, in one run: javac drops those that are no
 program, java 26 gives each its answer again, and those that still match are kept, their cuts together when that matches too. A road
 that builds (j2g, emit) builds once a round. The work is under $CORE_KERNEL_WORK (required, below the checkout's .tmp).
