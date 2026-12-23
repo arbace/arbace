@@ -447,7 +447,9 @@
   state, R the restorer's slot, SIG the signal's. :holes, [[BASE OFFSET BYTES] ...], what Linux has there and this machine does not: a read of it traps by name (§46.9);
   :asked, [[NAME CONDITION] ...], a handler's changes that trap. The offsets are musl 1.2.6's (arch/ISA/bits/signal.h), the frame's place and size the kernel's
   (arch/ISA/kernel/signal.c): what is not written is 0. The flags are no cells of the state: amd64's
-  eflags but DF, arm64's pstate and FPSR have no value here, arm64's FPCR is 0 as in every program, and a handler's change of them traps."
+  eflags but DF, arm64's pstate and FPSR have no value here, arm64's FPCR is 0 as in every program, and a handler's change of them traps. arm64's
+  FPSR is its cells where the program holds them (crs23-fpsr): written into the context and read back after the handler, the bits no cell holds 0
+  and a handler's change of them a trap."
   [crop cell offset]
   (let [il #(list 'il %) is (fn [s e] (eff (list 'is s e))) [sp f uc info x] (map il [6 7 8 9 10])
         word (fn [a off v] (st (plus a off) (list 'i v)))
@@ -512,21 +514,28 @@
       ;; sp 432, pc 440, pstate 448, __reserved at 464: fpsimd_context, magic 0x46508001 and size 528, fpsr, fpcr, vregs at 480, then the end)
       :asm-arm64
       (let [xs (zipmap (concat (map #(symbol (str "X" %)) (range 29)) '[FP LR SP]) (map #(+ 184 (* 8 (long %))) (range)))
-            qs (into {} (for [i (range 32)] [(symbol (str "Q" i)) (+ 480 (* 16 i))]))]
+            qs (into {} (for [i (range 32)] [(symbol (str "Q" i)) (+ 480 (* 16 i))]))
+            ;; FPSR's cells and their bits (crs23-fpsr), where the state has them
+            fpsr (filter (comp offset first) '[[IOC 0] [DZC 1] [OFC 2] [UFC 3] [IXC 4] [IDC 7] [QC 27]])
+            held (reduce (fn [m [_ b]] (bit-or (long m) (bit-shift-left 1 (long b)))) 0 fpsr)]
         {:make (concat [(is 10 (u64 "and" (u64 "sub" sp '(i 16)) '(i -16)))
                         (cp x (cell 'FP) 8) (cp (plus x 8) (cell 'LR) 8)
                         (is 7 (u64 "sub" x '(i 4688))) (is 8 (plus f 128)) (is 9 f)
                         (eff (list 'zero f 4688))
                         (word uc 24 2) (word uc 464 0x21046508001)]
+                       (when (seq fpsr)
+                         [(st (plus uc 472) (reduce #(u64 "or" %1 %2) '(i 0) (for [[c b] fpsr] (u64 "shl" (ld (cell c)) (list 'i b)))))])
                        (regs uc xs) (wides uc qs))
          :pc 440 :mask 40 :sp 'SP :at 0 :size 4688
-         :holes [[uc 448 8] [uc 472 4]]
-         :fixed [["pstate" uc 448 0 -1 0] ["FPSR" uc 472 0 0xffffffff 0] ["FPCR" uc 472 32 0xffffffff 0]]
+         :holes (into [[uc 448 8]] (when (empty? fpsr) [[uc 472 4]]))
+         :fixed [["pstate" uc 448 0 -1 0] ["FPSR" uc 472 0 (bit-and 0xffffffff (bit-not (long held))) 0] ["FPCR" uc 472 32 0xffffffff 0]]
          ;; x1 and x2 only under SA_SIGINFO (arch/arm64/kernel/signal.c's setup_rt_frame): else the interrupted program's
          :enter [(st (cell 'SP) f) (st (cell 'X0) '(il 1))
                  (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:siginfo sig-flags))) '(i 0)) (st (cell 'X1) info) (st (cell 'X2) uc))
                  (st (cell 'FP) x) (st (cell 'LR) '(il 4))]
-         :back (concat (back uc xs 8) (back uc qs 16))})
+         :back (concat (back uc xs 8) (back uc qs 16)
+                       (when-not (= flat/*mutant* :signal-unread)
+                         (for [[c b] fpsr] (st (cell c) (u64 "and" (u64 "shr" (ld (plus uc 472)) (list 'i b)) '(i 1))))))})
       ;; rt_sigframe: siginfo, ucontext at 128 (uc_sigmask at 40; uc_mcontext at 176: the pc, x1 ... x31, then f0 ... f31 at 432 and fcsr at 688)
       :asm-riscv64
       (let [xs (into {} (for [i (range 1 32)] [(symbol (str "X" i)) (+ 176 (* 8 i))]))
@@ -819,7 +828,8 @@
 (defn- written
   "What a system call that succeeds writes into its program's memory, [[NUMBER ARGUMENT BYTES WHEN] ...], by x86-64's numbers; ARGUMENT an index or :result;
   BYTES a number, [ARGUMENT], :result, :iov, :flock or :pages; WHEN,
-  [ARGUMENT NUMBER], what an argument must be: of ioctl's requests TIOCGWINSZ alone. No more than Linux writes, or what stood there would be read; and of the calls passed on
+  [ARGUMENT NUMBER], what an argument must be: of ioctl's requests TIOCGWINSZ (8 bytes) and FIONREAD (4, crt-silent-1223), the two crt answers with
+  memory. No more than Linux writes, or what stood there would be read; and of the calls passed on
   (:calls) each that writes: one missing here would keep the marks that stood there, and a read of it trap (§46.9)."
   [crop]
   ;; read, rt_sigprocmask, rt_sigpending, rt_sigaction, ioctl; readv (:iov, each buffer as far as the result reaches), clock_gettime,
@@ -829,12 +839,14 @@
   ;; arch_prctl's ARCH_GET_FS and ARCH_GET_GS, the judge's own store of 8 bytes; mmap (ARGUMENT :result, its address the result), its pages
   ;; new, with what the file or zeros give them, whole (:pages, its length rounded up to the page); mremap's (:moved: what it grew by
   ;; is zeros, and what it moved has the value it had, or none: that is read, a trap by name; what it takes away is held elsewhere)
-  (cond->> [[0 1 :result] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8 [1 0x5413]] [19 1 :iov] [228 1 16] [72 2 :flock [1 5]]
+  (cond->> [[0 1 :result] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8 [1 0x5413]] [16 2 4 [1 0x541b]] [19 1 :iov] [228 1 16] [72 2 :flock [1 5]]
             [56 2 4 [0 0x100000 :bit]] [158 1 8 [0 0x1003]] [158 1 8 [0 0x1004]] [9 :result :pages] [25 :result :moved]
             ;; sigaltstack, the judge's own (§44.14): the stack that was, stored where the second argument points
             [131 1 24]]
     ;; the controls' :written-dropped: clock_gettime's entry left out, which the check below names
     (= flat/*mutant* :written-dropped) (remove #(= 228 (first %)))
+    ;; the controls' :fionread-dropped: ioctl's FIONREAD left out, which no check by the call's number sees
+    (= flat/*mutant* :fionread-dropped) (remove #(= [1 0x541b] (nth % 3 nil)))
     true vec))
 
 (def ^:private writes-kept '(trap "a system call that writes what the program may not write, its code among it"))
@@ -1269,12 +1281,30 @@
           (nil? (:bytes r)) (str (or (:error r) (:what r)))
           (some #(= ".debug_str" (:name %)) (:sections (elf/read-object (:bytes r)))) "the compressed section is in the executable")))
 
+(defn- unsampled
+  "What a table T has wrong before anything is built, or nil: its controls whose program :sample does not have, each named with its program.
+  A run without `all` builds the sample alone, and such a control fails for want of its program, not for what it is about (main 12-23:
+  18 rows of mach-flat-amd64.edn, 14 controls on them). :state and :values are built always."
+  [{:keys [sample controls]}]
+  (let [has (into #{:state :values} sample)]
+    (when-let [cs (seq (for [[nm _ k] controls :when (not (has k))] (str "\"" nm "\" stands on " k)))]
+      (str "the table's :sample does not have the program of " (count cs) " of its controls: " (str/join "; " cs)))))
+
+(defn- unsampled-problem
+  "What is wrong with `unsampled` on table T, or nil: T with the program of its first control on a program taken out of :sample is refused by
+  the names of both."
+  [{:keys [controls] :as t}]
+  (when-let [[nm _ k] (first (remove (fn [[_ _ k]] (keyword? k)) controls))]
+    (let [w (str (unsampled (update t :sample #(remove #{k} %))))]
+      (when-not (and (str/includes? w (str "\"" nm "\"")) (str/includes? w (str k))) (str "not refused by its names: " (pr-str w))))))
+
 (defn check
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS SEEN] ...], PROBLEM nil when it is as
   recorded, SEEN how much of its reference a run compared ({:bytes :lines :statuses}, the controls' none). Where this processor is the instruction
   set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
-  (let [{:keys [crop state values sample programs controls compressed lacks counts linux-start] most :lines} (read-string (text data)) isa (asm/isa-of crop)
+  (let [{:keys [crop state values sample programs controls compressed lacks counts linux-start] most :lines :as t} (read-string (text data)) isa (asm/isa-of crop)
+        _ (when-let [w (unsampled t)] (throw (ex-info w {:asm/class :table})))
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
         base (fn [p] (last (str/split p #"/")))
         [state-file functions] state
@@ -1319,6 +1349,7 @@
         cdir (str work "/controls")
         _ (.mkdirs (java.io.File. cdir))]
     (concat
+     [["a table whose sample lacks a control's program" (unsampled-problem t) nil]]
      (when compressed [["an object with a compressed debug section" (compressed-problem isa work) nil]])
      (case runs
        :runs (concat (for [k [:state :values] :let [[n judge] (of k)] :when n] (itself work n judge))

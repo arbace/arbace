@@ -2245,3 +2245,19 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author** (sixteen programs run): no unseen write and no wrong value.
 - **Judged:** the scoped rows of amd64 and riscv64, 0 failed; the compile check at the landing, 52 sources, 0 failed.
 - **Next:** longjmp, which Lua's errors need (mach-longjmp-1223, in work).
+
+## 2026-12-23 17:17 UTC: arm64's floating-point flags; a name has one spelling; Rust's trait selection (crs23-fpsr-1223, bound-diff-2-1223, rust-traits-1223)
+
+- **FPSR (arm64 machine code):** the cumulative exceptions of every float instruction are held as cells and kept only where the program, or a signal's handler through its frame, reads them; tininess is decided before rounding, as the Arm manual says. The judge now holds them to the processor instruction by instruction. On Lua the text grows by 19.5% where the flags are read. Read by a non-author; two of the reader's probes are rows.
+- **Names:** a name with half of a surrogate pair, or with U+FFFD, was given a spelling by three roads and read differently by two. Every road refuses it by name now: the kernel's reader and printer, the binary form, JavaScript's names, the evaluator's reader.
+- **A NaN with its sign** written by Haskell and read bit for bit by OCaml is among bound-diff's kept programs.
+- **Rust:** the front end assembles the candidates of a method as rustc's probe does: the traits in scope, a bound's or an object's own trait at its step, several bounds of one trait kept until the arguments decide, impls whose where clauses fail left out, std's private and unstable items hidden (`std_hidden.ae`, generated from the pinned rustc's metadata and bound to the interface it was made with). Two non-authors' readings, their findings cured; the known limits are named one by one in SPEC §15.5.
+- **Judged on the branches:** the scoped rows of the three processors, 0 failed; Rust's essential, its core files and the compile checks, 0 failed.
+
+## 2026-12-23 17:50 UTC: x87's stack at a call through a register; the C runtime answers as Linux or refuses by name (crs23-x87-indirect-1223, crt-silent-1223)
+
+- **x87 (amd64 machine code):** at a call through a register the x87 stack must be empty, as the calling convention has it, else the program traps by name. Before, one such call after a function whose end isn't known made every function in a table of pointers ask for each of the eight registers at every operation. A non-author measured two programs' texts: 400,859 to 265,499 bytes and 475,794 to 392,970. Two right programs written by hand trap by it, named in the SPEC. Built as recommended (CRS23-A7-X18), not ruled by the user.
+- **A system call's first argument** is asked for before the result takes its register: `mach-arm64-sigpending` with its control `:args-after`.
+- **crt, C's runtime,** read against Linux and gcc's runs for calls answered silently wrong. Now as Linux or refused by name: the limits (a child's too; the stack's soft limit may be raised up to the hard one, our own call bound staying a named limit), the processor clocks, `MADV_DONTNEED`, `SIGCHLD` and its codes, `wait` among threads, a handler's process id, and `FIONREAD` with the four bytes it writes. Ten new programs, each with gcc 15.2's record and a mutant.
+- **A table of machine-code programs is refused as it is read** when a control stands on a program outside its `:sample`: such a control's program was never built, so it could only fail. Main at 675f69938d had 10 on amd64, 2 on arm64 and 1 on riscv64. Every run plants one in its own table and must see it refused.
+- **At the joined head:** ci-run whole, 186 of 186 interpreted and 186 compiled; the rows of the joined branches on amd64 (52 judged) and arm64's judged by record here (57), 0 failed. Two arm64 rows new in the sample are owed on an arm64 processor.

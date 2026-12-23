@@ -2,11 +2,11 @@
    (fold-const.cc's tree_swap_operands_p, a variable last) as ci's builder's reads-late? (c-complex-1222): the left operand, a
    variable of the operation's own type under +, *, == or != of two complex operands of its part type, or a floating one of
    the part type added to a complex, read after the right one's call changed it; any other before: a real one under *
-   (gr*g), - and / (gz-g, gz/g), a member (gs.z+g), a complex of another part type on the right (gz+gf), a real of another
-   type (gfr+h), an integer real (gn+ig). gcc 15.2 at -O0 and -O2 prints the first five lines (the queue's
-   data/rv481-order); the others are ci's (the second fix round, after the re-check's r4-order.c). gz+gf is kept at ci's
-   5 4 where gcc 15.2 reads gz late and prints 14 22: ci's rule asks the right operand's part type too (build.ae's
-   reads-late?, the re-check's finding 6, LOW, ci's own), which c2r follows. Controls cx-late (left to right always:
+   (gr*g), - and / (gz-g, gz/g), a member (gs.z+g), a real of another type (gfr+h), an integer real (gn+ig). gcc 15.2 at -O0
+   prints ci's lines, all of them (2026-12-23), the first five at -O2 too (the queue's data/rv481-order). gz+gf, a complex
+   of another part type on the right, is read late with them, 14 22: until c-order-1222 ci's rule asked the right operand's
+   part type too (build.ae's reads-late?, the re-check's finding 6) and ci and c2r printed 5 4.
+   Controls cx-late (left to right always:
    gz+g, gz*g, gz==g, gr+g), cx-late-ne (gz!=g), cx-late-subdiv (gz-g, gz/g), cx-late-any (gs.z+g), cx-late-parts (gz+gf),
    cx-late-real (gfr+h); cx-late-int (the real operand's rule for integer parts) is not seen: c2r's integer real operand is
    converted to the complex type before cplx-bin (num.conv keeps :real-op for floating parts alone), never a variable's own
