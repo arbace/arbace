@@ -970,15 +970,21 @@
                                                                 "}")))
                               "]}")))
     "judge" (let [[_ crop out lst arch] args ds (ctl/defs ".") sb (StringBuilder.) tot (atom {}) n (atom 0) undecoded (atom 0) objs (atom 0)
-                  files (remove str/blank? (str/split-lines (slurp lst)))]
+                  ;; `# refused CLASS N`: how many sections LIST says are refused, by why
+                  stated (into {} (for [l (str/split-lines (slurp lst)) :let [[_ c k] (re-matches #"# refused (\S+) (\d+)" l)] :when c] [c (parse-long k)])) refused (atom {})
+                  files (remove #(or (str/blank? %) (str/starts-with? % "#")) (str/split-lines (slurp lst)))]
               ;; a line of LIST may be FILE.a, its members that are ELF, or FILE.a(MEMBER) (arbace.asm.ar)
               (doseq [l files [f bs] (ar/objects l) :let [_ (swap! objs inc)] s (sections (elf/read-object bs))]
                 (let [[r c why k un] (try (judge ds (keyword crop) [s] arch) (catch Throwable e [:fail :crash (str e) 0 0]))]
+                  (when (= r :refused) (swap! refused update (name c) (fnil inc 0)))
                   (swap! tot update r (fnil inc 0)) (swap! n + k) (swap! undecoded + un)
                   (when (= r :fail) (println (str "   FAIL " f " " (:name s) ": " why)))
                   (.append sb (str f "\t" (:name s) "\t" (name r) "\t" (name c) "\t" k "\t" un "\t" why "\n"))))
               (spit out (str sb))
               (println (str "core.asm: " @objs " files, " (reduce + (vals @tot)) " sections: " (:pass @tot 0) " equal, " (:fail @tot 0)
                             " failed, " (:refused @tot 0) " refused; " @n " instructions, " @undecoded " bytes undecoded"))
-              (when (pos? (long (:fail @tot 0))) (System/exit 1)))
+              (let [other (for [c (sort (distinct (concat (keys stated) (keys @refused)))) :let [a (get stated c 0) b (get @refused c 0)] :when (not= a b)]
+                            (str "   FAIL refused " c ": " b " sections, " a " stated in " lst))]
+                (run! println other)
+                (when (or (seq other) (pos? (long (:fail @tot 0)))) (System/exit 1))))
     (do (println "usage: arbace.kernel.asm sample ROOT | lower CROP FILE [ARCH] | fixture CROP FILE | judge CROP OUT LIST [ARCH]") (System/exit 2))))

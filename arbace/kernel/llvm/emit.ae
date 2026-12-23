@@ -70,6 +70,7 @@
 (def ^:dynamic *globals* nil) ; LLVM name -> {:kind :fn|:var :key :name :size :align :type}
 ;; blockaddress and indirectbr (queue 867, the lowering's LL6): a block's address a token, a small integer distinct for each
 ;; (function, block) of the module, numbered from 1 in the order the module's globals and then its defines name them
+(declare ^:dynamic *null-weak* ^:dynamic *eh-dyn*)
 (def ^:dynamic *blockaddrs* nil) ; {[FUNCTION-NAME LABEL] TOKEN}
 
 (defn- block-tokens
@@ -304,6 +305,7 @@
     (and (seq? v) (= 'fp (first v))) (if (= t 'x86_fp80) [:f80 (f80-hex (second v))] [:float (fp-bits (second v) t)])
     (global-ref? v) (let [s (gname v) info (get *globals* s)]
                       (cond (nil? info) (no :name "an unknown global " s)
+                            (and (= :fn (:kind info)) (*null-weak* s)) [:int BigInteger/ZERO]
                             (= :fn (:kind info)) [:fn s]
                             :else [:obj s 0]))
     (seq? v)
@@ -402,7 +404,31 @@
 
 (defn- scratch! [] (or (:scratch @*fn*) (let [o (frame-alloc! 8 8)] (swap! *fn* assoc :scratch o) o)))
 
-(declare vconst! rt-const)
+(declare vconst! rt-const store-enode load-node float-binop)
+
+(defn- float-rmw-stmts
+  "atomicrmw's fadd, fsub and xchg on a float or a double (native-runtime-1222): on its bits, xchg one exchange, the others the value
+  computed from the old one and the exchange tried until no other thread came between (the lowering's loop)."
+  [res op vt a v ord]
+  (let [u (if (= vt 'float) "u32" "u64") n (if (= vt 'float) 4 8)
+        ot (list 'fp (frame-alloc! n 8)) nt (list 'fp (frame-alloc! n 8))
+        [[_ at] [_ s] [_ c]] (repeatedly 3 #(new-place! 'i64))
+        is (fn [k e] (list 'ei (list 'is k e))) il (fn [k] (list 'il k))
+        pre [(list 'x (is at a)) (list 'x (store-enode vt nt v))]
+        out (when res [(set-stmt res (load-node vt ot))])]
+    (into (if (= op :xchg)
+            (conj pre (list 'x (list 'ei (list 'st u ot (list 'armw "xchg" u (il at) (list 'ld u nt) ord)))))
+            (let [vk (list 'fp (frame-alloc! n 8))]
+              (conj pre (list 'x (list 'ei (list 'st u vk (list 'ld u nt))))
+                    (list 'x (is s (list 'ald u (il at) "relaxed")))
+                    (list 'loop
+                          (list 'seq [(list 'ei (list 'st u ot (il s)))
+                                      (store-enode vt nt (float-binop (if (= op :fadd) 'fadd 'fsub) vt (load-node vt ot) (load-node vt vk)))
+                                      (is c (list 'acas u (il at) (il s) (list 'ld u nt) 0 ord (if (#{"acq_rel" "release"} ord) "relaxed" ord)))]
+                                (list 'cmp "ne" u (il c) (il s)))
+                          (is s (il c))
+                          '(do []) 0))))
+          out)))
 (declare ^:dynamic *eh-mutant*)
 (def ^:private rt-const-heads '#{ptrtoint trunc zext sext add sub mul and or xor shl lshr ashr})
 
@@ -1087,7 +1113,10 @@
 ;; returns at once (a dummy value, the lowering's cx$z: zero); an invoke takes its unwind edge while the flag is set; a landing
 ;; pad asks the runtime (cx$exception, cx$catches, cx$spec_catches: arbace/cpp/rt/eh.c.ae, C's fragments, linked) and lowers
 ;; the flag, or returns with it set when no clause matches and it has no cleanup; resume is cx$resume. Emitted only in a module
-;; that unwinds (`unwinds?`): every other module emits as before (668-direct-2's rule kept for them).
+;; that unwinds (`unwinds?`): every other module emits as before (668-direct-2's rule kept for them); but with *unwind-all* every
+;; module, for one linked with C++'s or Rust's runtime: a call in a module with no landing pad may unwind too (operator new's
+;; throw, in a unit that has none)
+(def ^:dynamic *unwind-all* false)
 
 (def ^:dynamic *eh* nil)        ; the module unwinds: the protocol emitted
 (def ^:dynamic *typeids* nil)   ; atom {TYPEINFO-NAME-or-:all ID}: the lowering's numbering, a clause's or typeid.for's on first use
@@ -1097,8 +1126,8 @@
 ;; (M1): :filter-admits (a filter never rejects), :reverse-clauses (a landing pad's clauses asked last first),
 ;; :externals-nounwind (a call of a declared function taken as nounwind); queue 867's (SPEC.md §13.13), on its fixtures:
 ;; :fpclass-quiet (a NaN's quiet bit read inverted), :frexp-no-exp (the exponent written over the fraction's field),
-;; :sat-wraps (uadd.sat not saturated), :va-overflow-at-0 (ci's va_list written at the va_list's start), :vlist-struct (a v*
-;; function given the va_list's address), :indirectbr-next (each destination's token one past its own), :ptrtoint-whole (an
+;; :sat-wraps (uadd.sat not saturated), :va-overflow-at-0 (ci's va_list written at the va_list's start), :vlist-area (a v*
+;; function given the va_list's overflow_arg_area), :indirectbr-next (each destination's token one past its own), :ptrtoint-whole (an
 ;; address truncated by ptrtoint kept whole), :odd-container (an i24's or i40's store writing its container's bytes),
 ;; :layout-any (another data layout taken whatever the module observes)
 (def ^:dynamic *eh-mutant* nil)
@@ -1129,6 +1158,7 @@
   "The statements of the lowering's dummy return (cx$z, a zero of the result's type) while the flag is set."
   []
   (let [rt (:rt @*fn*)]
+    (into (if-let [d (:dyn @*fn*)] [(list 'x (list 'ecall (list 'fnref (lib-ref "cx$dyn_restore")) [(list 'ai (list 'fp d)) '(ai (i 0))]))] [])
     (if (= rt 'void)
       ['(ret)]
       (case (kind rt)
@@ -1137,7 +1167,7 @@
              [(list 'x (list 'ei (list 'zero (list 'fp off) n))) (list 'ret (list 'retm (list 'fp off) 0 n))])
         :f [(list 'ret (list 'retf '(f 0)))]
         :w [(list 'ret (list 'retw (wconst (wty rt) 0)))]
-        [(list 'ret (list 'reti '(i 0)))]))))
+        [(list 'ret (list 'reti '(i 0)))])))))
 
 (defn- pending-test [] (list 'when (pending) (list 'do (dummy-ret))))
 
@@ -1359,9 +1389,10 @@
                      :else (let [r (fold callee 'ptr)]
                              (if (= :fn (first r)) (list 'fnref (fn-ref (second r))) (no :call "a call of " (pr-str callee)))))
             as (mapv arg-node args)
-            ;; a va_list passed to libc's v* functions (queue 867, the lowering's va-list-args for ci): its overflow_arg_area, ci's
-            ;; own va_list
-            vi (when (and gn (not= *eh-mutant* :vlist-struct) (= 'llvm/declare (first (:form (get *globals* gn))))) (get lower/va-list-args gn))
+            ;; a va_list passed to libc's v* functions is its address, ci's va_list being x86-64's struct since after-tag 276, as the
+            ;; lowering has it (native-runtime-1222: this gave its overflow_arg_area until then, right for the va_list ci had
+            ;; before; the mutant :vlist-area still does)
+            vi (when (and gn (= *eh-mutant* :vlist-area) (= 'llvm/declare (first (:form (get *globals* gn))))) (get lower/va-list-args gn))
             as (if (and vi (< (long vi) (count as)))
                  (let [[t & more] (nth args vi)] (assoc as vi (list 'ai (list 'ld "p" (list 'adds (opnd (last more) t) '(i 8) 1)))))
                  as)]
@@ -1503,13 +1534,15 @@
       ;; in a module that unwinds, a call that may unwind is followed by the flag's test (queue 820)
       call (let [ss (call-stmts x res)]
              (if (and *eh* (not= *eh-mutant* :no-flag-test) (may-unwind? (nth x 2) (:attrs o))) (conj (vec ss) (pending-test)) ss))
-      atomicrmw (let [[op pv [vt v] ord] (rest x) w (int-bits vt) ptr? (and (ptr-t? vt) (= op :xchg))]
+      atomicrmw (if (and (#{'float 'double} (first (nth x 3))) (#{:fadd :fsub :xchg} (second x)))
+                  (let [[op pv [vt v] ord] (rest x)] (float-rmw-stmts res op vt (tval pv) (opnd v vt) (atomic-order ord)))
+                (let [[op pv [vt v] ord] (rest x) w (int-bits vt) ptr? (and (ptr-t? vt) (= op :xchg))]
                   (when-not (or ptr? (contains? #{8 16 32 64} w)) (do (cls vt) (no :atomic "atomicrmw on " (pr-str vt))))
                   (let [aop (or (get {:xchg "xchg" :add "add" :sub "sub" :and "and" :or "or" :xor "xor" :nand "nand" :max "max" :min "min" :umax "max" :umin "min"} op)
                                 (no :atomic "atomicrmw " op))
                         old (list 'armw aop (cond ptr? "p" (#{:max :min} op) (sty w) :else (ct w)) (tval pv) (opnd v vt) (atomic-order ord))
                         old (if (#{:max :min} op) (norm w old) old)]
-                    [(if res (set-stmt res old) (list 'x (list 'ei old)))]))
+                    [(if res (set-stmt res old) (list 'x (list 'ei old)))])))
       fence [(list 'x (list 'fence (if (= "singlethread" (:syncscope o)) "signal" (atomic-order (second x)))))]
       extractvalue (let [[[t a] & is] (rest x) [off ft] (field-at t is) p (opnd a t)
                          addr (if (zero? (long off)) p (list 'adds p (list 'i off) 1))]
@@ -1657,7 +1690,7 @@
       (when (some (fn [b] (some #(re-find #"llvm\.stackrestore" (pr-str %)) (nnext b))) blocks)
         ;; (the chain's cx$dyn_alloc and cx$dyn_restore are the personality-free layer's, none.c.ae's: neither eh.c.ae nor C++'s
         ;; runtime defines them, so a module that unwinds refuses it; queue 820)
-        (when *eh* (no :unwind "a stack restored (llvm.stackrestore) in a module that unwinds"))
+        (when (and *eh* (not *eh-dyn*)) (no :unwind "a stack restored (llvm.stackrestore) in a module that unwinds"))
         (swap! *fn* assoc :dyn (frame-alloc! 8 8)))
       ;; an aggregate result: the caller's place's address, the first parameter (I slot 0, the builder's convention)
       (let [sret (when (and (not= rt 'void) (= :m (kind rt))) (list 'pi (new-slot! :i)))
@@ -1794,6 +1827,50 @@
 
 (declare unwinds?)
 
+;; the link defines the chain of dynamic allocas for a module that unwinds too (arbace/llvm/rt/dyn.c.ae, native-runtime-1222):
+;; otherwise eh.c.ae's layer has none, and a function that restores the stack there is refused
+(def ^:dynamic *eh-dyn* nil)
+;; a runtime's unit (native-runtime-1222, doc/core/BACKEND-PILOT.md §34): one function the emission refuses does not refuse the
+;; unit. Bound to an atom of a vector, a define or an object refused is recorded there, [KIND NAME CLASS WHY], the define a body
+;; that writes its name and the refusal and aborts, the object left undefined (the link names it when a program reaches it), and
+;; module asm the symbols of which nothing here defines is recorded. Unbound, a refusal refuses the module
+(def ^:dynamic *absent* nil)
+;; a runtime's functions left out on purpose, {NAME WHY}: each refused so (:left-out), its body then as any refused function's
+(def ^:dynamic *left-out* {})
+;; the extern_weak functions nothing in the link defines, their addresses null (LLVM's; C's link gives an undefined function an id)
+(def ^:dynamic *null-weak* #{})
+
+(defn absent-text "What an absent function's body writes." ^String [^String s cls why]
+  (str "arbace: " s " was not emitted (" (name cls) ": " (str/replace (str why) #"\s+" " ") ")\n"))
+
+(defn- absent-cmd
+  "The code of a define the emission refused: its parameters as they are (none when their types are refused), its body the message
+  written to standard error and abort."
+  [f ^String s fid cls why]
+  (let [b (.getBytes (absent-text s cls why) "UTF-8") n (alength b)
+        shape (fn [f] (code-cmd f fid))
+        [_ nm rt ps & more] f
+        o (dissoc (apply hash-map more) :body :personality)
+        mk (fn [rt ps] (apply list 'llvm/define nm rt ps (concat (mapcat identity o) [:body [(list 'block nil '(unreachable))]])))
+        [_ fid ni nf frame va f32 pn] (try (shape (mk rt ps))
+                                           (catch arbace.lang.ExceptionInfo e (if (:direct/class (ex-data e)) (shape (mk 'void [])) (throw e))))
+        at (fn [^long o] (list 'fp (+ (long frame) o)))]
+    (list 'code fid ni nf (+ (long frame) (* 8 (quot (+ n 7) 8))) va f32 pn
+          (list 'do (into (mapv #(list 'x %) (byte-stores b (HashMap.) n at))
+                          [(list 'x (list 'ei (list 'call (list 'fnref (lib-ref "write")) [(list 'ai '(i 2)) (list 'ai (at 0)) (list 'ai (list 'i n))])))
+                           (list 'x (list 'ecall (list 'fnref (lib-ref "abort")) []))])))))
+
+(defn- or-absent
+  "(make), or, for a runtime's unit (*absent*), what (instead CLASS WHY) gives when the emission refuses, the refusal recorded."
+  [kind ^String s make instead]
+  (if-not *absent*
+    (make)
+    (try (make)
+         (catch arbace.lang.ExceptionInfo e
+           (if-let [c (:direct/class (ex-data e))]
+             (do (swap! *absent* conj [kind s c (.getMessage e)]) (instead c (.getMessage e)))
+             (throw e))))))
+
 (def expected-layout "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128")
 
 (def ^:private special #{"llvm.global_ctors" "llvm.global_dtors" "llvm.used" "llvm.compiler.used" "llvm.global.annotations"})
@@ -1814,7 +1891,7 @@
 (def ^:dynamic *personalities* #{"__gxx_personality_v0" "__gcc_personality_v0"})
 
 (defn emit-module
-  "A module's forms (normalized) as its fragment: {:fns :sts :objs :fcands}, the builder's shape. Refuses with
+  "A module's forms (normalized) as its fragment: {:fns :sts :objs :fcands} and, when it has any, :cdtors, the builder's shape. Refuses with
   {:direct/class CLASS}."
   [forms]
   (let [;; a target extension type as its layout type (queue 867, the lowering's small-tails for ci: target-types-out)
@@ -1830,7 +1907,7 @@
                      (not (try (@#'lower/layout-neutral? forms types dl)
                                (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) false (throw e))))))
             (no :datalayout "the data layout " dl))
-        _ (when (some #(= (first %) 'llvm/module-asm) forms) (no :asm "module asm"))
+        _ (when (some #(= (first %) 'llvm/module-asm) forms) (or-absent :module "" #(no :asm "module asm") (fn [_ _])))
         _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))]
     (binding [*types* types *fr* (new-frag) *blockaddrs* (block-tokens forms)]
       (let [globals (into {}
@@ -1861,11 +1938,11 @@
                                       :weak (boolean (#{:linkonce :linkonce_odr :weak :weak_odr :extern_weak} (:linkage o)))}]))))
             pending {:kind :var :key "cx$pending" :size 4 :align 4}
             uncaught {:kind :fn :key "cx$uncaught" :name "cx$uncaught"}
-            globals (assoc globals "cx$pending" pending "cx$uncaught" uncaught " atexit" {:kind :fn :key "atexit" :name "atexit"})
+            globals (assoc globals "cx$pending" pending "cx$uncaught" uncaught)
             ;; the protocol's entry points (arbace/cpp/rt/eh.c.ae's, queue 820)
             globals (into globals (for [s ["cx$exception" "cx$catches" "cx$spec_catches" "cx$resume"]] [s {:kind :fn :key s :name s}]))]
         (binding [*globals* globals
-                  *eh* (boolean (unwinds? forms))
+                  *eh* (boolean (or *unwind-all* (unwinds? forms)))
                   *typeids* (atom {})
                   *groups* (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))]
           (let [objs (vec (for [f forms
@@ -1873,8 +1950,9 @@
                                 :let [s (gname (second f)) [t init o] (global-parts f)]
                                 :when (and (not (special s)) (some? init) (not= :available_externally (:linkage o)))]
                             (let [{:keys [key size align tls]} (get globals s)]
-                              {:size size :align align :ro (if tls :tls false) :k key :init true :def true
-                               :item (item #(init-cmd s t init size))})))
+                              (when-let [it (or-absent :object s (fn [] (item #(init-cmd s t init size))) (fn [_ _]))]
+                                {:size size :align align :ro (if tls :tls false) :k key :init true :def true :item it}))))
+                objs (filterv some? objs)
                 defs (vec (for [f forms
                                 :when (and (= (first f) 'llvm/define) (not (str/starts-with? (gname (second f)) "llvm.")))
                                 :let [o (opts-of (drop 4 f))]
@@ -1885,7 +1963,8 @@
                                 (let [g (if (vector? p) (peek p) p) pn (when (global-ref? g) (gname g))]
                                   (when-not (*personalities* pn)
                                     (no :personality "the personality " (pr-str p)))))
-                              {:k key :weak weak :item (item #(code-cmd f (fn-ref s)))})))
+                              {:k key :weak weak
+                               :item (or-absent :function s (fn [] (when-let [w (get *left-out* s)] (no :left-out w)) (item #(code-cmd f (fn-ref s)))) (fn [c why] (item #(absent-cmd f s (fn-ref s) c why))))})))
                 pend-check (fn [] (list 'when (list 'ld "i32" (obj-node "cx$pending" 0))
                                         (list 'do [(list 'x (list 'ecall (list 'fnref (fn-ref "cx$uncaught")) []))])))
                 wrapper (fn [kind i s]
@@ -1903,31 +1982,28 @@
                 ctor-defs (vec (map-indexed (fn [i [s]] (wrapper "ctor" i s)) ctors))
                 dtor-defs (vec (map-indexed (fn [i [s]] (wrapper "dtor" i s)) dtors))
                 main (get globals "main")
-                ;; arbace.llvm.run's run-inits: main calls the constructors' wrappers by priority, then registers the
-                ;; destructors' by priority with atexit
+                ;; the constructors and destructors as C's builder gives them (arbace.c.build's unit-cdtors): entries of the link's
+                ;; .init_array and .fini_array at their priorities, every module's of the link, run by musl's start and, last at exit, its
+                ;; end (g++'s order); main calls none
+                cdtors (vec (for [[w ds] [["ctor" ctors] ["dtor" dtors]] [i [_ prio]] (map-indexed vector ds) :let [nm (str "cx$" w "$" i)]]
+                              [[:self nm] nm {(keyword w) prio}]))
                 main-def (when (and main (= :fn (:kind main)) (= 'llvm/define (first (:form main))))
                            (let [[_ _ rt ps] (:form main) n (count (remove #{'&} ps))]
                              (when (= rt 'void) (no :main "a main of no result"))
                              {:k "main" :weak false
                               :item (item #(let [id (fn-ph "main" "main")
-                                                 wid (fn [kind i] (let [nm (str "cx$" kind "$" i)] (fn-ph [:self nm] nm)))
-                                                 calls (concat
-                                                        (for [[i] (sort-by (comp second second) (map-indexed vector ctors))]
-                                                          (list 'x (list 'ecall (list 'fnref (wid "ctor" i)) [])))
-                                                        (for [[i] (sort-by (comp second second) (map-indexed vector dtors))]
-                                                          (list 'x (list 'ei (list 'call (list 'fnref (fn-ref " atexit")) [(list 'ai (list 'fa (wid "dtor" i)))])))))
                                                  args (vec (take n ['(ai (cv "u32" (il 0))) '(ai (il 1)) '(ai (il 2))]))]
                                              (list 'code id 4 0 0 0 0 '[(pi 0) (pi 1) (pi 2)]
-                                                   (list 'do (vec (concat calls
-                                                                          [(list 'x (list 'ei (list 'is 3 (list 'cv "i32" (list 'call (list 'fnref (fn-ref "main")) args)))))
-                                                                           (pend-check)
-                                                                           '(ret (reti (il 3)))]))))))}))]
+                                                   (list 'do [(list 'x (list 'ei (list 'is 3 (list 'cv "i32" (list 'call (list 'fnref (fn-ref "main")) args)))))
+                                                              (pend-check)
+                                                              '(ret (reti (il 3)))]))))}))]
             ;; the metadata's :c-keys: each external name the fragment keys by its asm name, to the builder's C name the
             ;; lowering gives it (`c-name`: g$ and its escape, the asm label kept) for the bar, which keys both sides by the
             ;; builder's (after-tag 44, queue 833)
             (with-meta
-              {:fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
-               :fcands (vec (concat defs aliases ctor-defs dtor-defs (when main-def [main-def])))}
+              (cond-> (array-map :fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
+                                 :fcands (vec (concat defs aliases ctor-defs dtor-defs (when main-def [main-def]))))
+                (seq cdtors) (assoc :cdtors cdtors))
               {:c-keys (into {} (for [[s {:keys [key form]}] globals
                                       :when (and form (= key s) (second (c-name s)))]
                                   [key (first (c-name s))]))})))))))
