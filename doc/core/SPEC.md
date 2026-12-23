@@ -4873,7 +4873,8 @@ enumeration as its type); `wrap-n`: `wrap-bits`; `fold-int`: the same for + - *,
 `arbace.kernel.cfacts/pointer-params` answers, for each named pointer parameter of each function of a raised unit (not of the
 functions nested in one, nor of a parameter without a name, which the function cannot use), what the function does with it, what
 every call of the unit gives it, and one shape or the first cause that forbids one. No address of C becomes a reference by it
-anywhere else: a pointer in a local, a structure or a static stays what it is. Nothing is printed from it yet.
+anywhere else: a pointer in a local, a structure or a static stays what it is. c2r prints from it behind a switch
+(§15.7.2), and cgo behind its own (§15.7.3).
 
 **The interface**, which c2r and cgo read: `(pointer-params UNIT)` or `(pointer-params UNIT OPTIONS)`.
 - UNIT is `cstruct/raise`'s value, `{:forms [...]}`, before a printer changes it (the answers name operations by their `:id`). It is
@@ -5236,6 +5237,120 @@ body of core the pack rust-c2r-core lacks is said NOT JUDGED, and counted). The 
 null-able one printed as none), `ref-order` (an argument left beside the borrow of its object), `ref-offset` (a slice's offset
 dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (a union's members lent: refused by the fixture's pins; since the facts know that a union's members overlap no run shows it), `ref-cell` (two `&mut` of one object), `ref-twice` (a null-able parameter never named once), `ref-threads` (references in a program that starts threads: refused by the pins), `ref-effect` (an effect in a place not seen), `ref-place` (a parameter found by its place among the
 named ones), `--mutants` (five minutes, by hand) changes the text of refs.ae, a guard a time (test/core/c2r-refs-mutants.edn). `ref-long` (a slice of one element too many: the program runs on where it must stop).
+
+#### 15.7.3 cgo's printing of the reference rungs, as built (refs-go-1222, 2026-12-22)
+
+**The switch.** `CGO_REFS=1` (or a fault `CGO_FAULT=ref-...`) turns it on; off, the default, cgo prints what it printed before, byte
+for byte (judged by raising the same programs with the tree before it and after it). The code is `arbace.kernel.cgo.refs` (what is
+asked of cfacts, and settled) and the places in `arbace.kernel.cgo` that read `*refs*` or a value's `:gptr`.
+
+**Step 1, `:ref` and `:ref-mut` to a structure** (`*refs*`'s `step-shapes`). A parameter with one of them whose target is a
+structure with a Go struct (`agg-g`, not frame-only) is printed as Go's `*S`, the function's Go value: `p->m` and `(*p).m` are
+`p.m`, `*p` whole and `p[0]` are `*p`, a member's address passed on is `&p.m`, null tested is `p == nil`. A call gives `&x`, `&x.m`, `&a[k]`
+(and `&a[0]` for an array decayed) of a Go variable, the caller's own `p`, or `(*S)(nil)` for null (`:null` given); the object so
+given stays a Go variable (its address taken only by such calls lets nothing out: `refs/filtered-uses` drops those consumers
+before cgo's fates), read again after every call that may change it. Neither the function's tier nor its argument's is a second
+analysis: cfacts' answer is taken whole, and what cgo then finds it cannot print declines the parameter and cfacts is asked again
+with `:decline`, until nothing more is declined:
+- an argument that is no Go variable (an object in crt's memory, the frame's: its address also taken by something else) or no
+  pointer cgo can print (declined at the raising, `ref-address`, `ref-args`);
+- a parameter of a function left machine (cf2g's): first of those that call none of the others left machine, for a caller may
+  be machine by such a call alone (the review rv-refs-go-2's L1); then, in a round that left none of them, of a function a machine
+  function calls (a caller left machine by such a callee alone is plain again); a function reading a member through a pointer
+  loaded from a printed one (`n->next->v`, one operation of two steps) is left machine, and so is one through `(&n->in)->c`,
+  which Go could print `n.in.c` (L2: a limit, declined and safe);
+- a shape not printed (`:unused`), a slice of one object (`&x`), or a target of no Go value a pointer can name (a union, a structure of no Go
+  struct, a pointer, `_Bool`, `long double`): declined before the raising (`refs/printable`).
+**Step 2, `:out`, and every printed shape to a scalar** (`step-shapes` with `:out`; cgo's `target-ok?` takes an integer or a
+floating type beside a structure). `:out` is printed as `:ref-mut` is, a `*T` to the caller's Go variable, `*p = v` its store: Go's
+pointer form, never the result form (the function's type changed, its stores returned). The pointer form is right on every path,
+the ways that do not return too (longjmp, exit: the review of cfacts-1222's H5, where `:out` was claimed for a store such a way
+follows); the result form is a printer's rewrite of a later slice, when cfacts' `:out` holds on those ways. A scalar target
+(`int *`, `long *`, `double *`) is a Go `*int32`, `*int64`, `*float64`: `*p` read and written, the caller's `&x`, `&a[k]`.
+**Step 3, `:slice` and `:slice-mut`** (`step-shapes` with both). The parameter is Go's `[]T` of its element's Go type (a structure
+of a Go struct, or a scalar as above); `p[i]` is the slice's element, `*p` its element 0, `p->m` element 0's member, `p + k` passed
+on the slice from k (`p[k:]`), `&p[i]` given to a `:ref` the element's address, `p == nil` with `:null`. A call gives the caller's
+Go array from an element on: `a[:]` for the array decayed, `a[k:]` for `a + k` or `&a[k]`, `m[1][:]` for a row, the caller's own
+slice or `p[k:]` of it, `[]T(nil)` for null. An object of one (`&x` to a slice) is declined: Go would need it declared as an array
+of one. **The length parameter stays, always**: `:length` names the bound of the function's loops, not the object's length (a call
+may give fewer than the object holds, `sum(a, 2)` of six), so `len(p)` would change what C computes; the slice's own length is the
+object's (PP2 (b)), so an index past it panics in Go where C was undefined. The faults: `ref-slice-offset` (the slice from the array's
+start, the element's index dropped) and `ref-slice-long` (a slice one element longer than its array, `a[:][k:len(a)+1]`, a panic
+where it is made). cfacts gives no slice of a row of a two-dimensional array (`:row-of-array`): `m[1]` stays crt's.
+
+*Who else calls it* (the review of step 1, H1). cfacts is asked with `:reserved?` the names something outside the unit calls all
+the same: the builder's library names and every name musl defines (`arbace.c.runtime/library`'s `:by-name`), for musl's own code
+calls them by name (alarm calls setitimer, sleep nanosleep): a program's own definition of one keeps its signature
+(`:library-name`).
+
+*The rounds* (H2). Before each raise, every parameter given an object that stays in crt's memory (its address also goes to what
+is no printed parameter's argument: cfacts' `place-fate` over the uses less those, as cgo's fates read them) is declined at once,
+and so, in the same closure, every parameter given an object a declined parameter was given (`refs/crt-declines`): a chain of
+them settles in one round, not one round a link. The row says `refs rounds: N`. Past 16 rounds, or cfacts asked 32 times by
+`refs/settle`, nothing is printed: the program is raised as with the switch off, never with the last round's declines pending.
+*cfacts failing* (M2): the same, nothing printed, and the row says `Go pointers: off; refs off: cfacts failed: MESSAGE`; so does a
+failure of what is read off its answer (the arguments, `crt-declines`): the faults ref-cfacts-throw and ref-refs-throw plant them.
+
+*The census.* With the switch on, `arbace.kernel.cgo sample` writes OUT/refs.tsv beside cgo.tsv: a line a pointer parameter, ID,
+FUNCTION.PARAM and what became of it: `printed SHAPE`; `cfacts CAUSE [DETAIL]` (cfacts' first cause, by its names, the source's
+why beside `:source`); `cgo WHY` (a shape cgo declined: a shape or a target not printed yet, an argument no Go pointer names, an
+object in crt's memory, its function or a caller left machine); or, for a program printed with nothing, `- off WHY`.
+
+*Through a units' store* (§39.6). A raise with printed parameters goes past the store (`*through*` only with no `:refs` in the
+context). Through it, cgostore's own side raises each function again in its own numbers: there every call's operation misses
+`:args` (`(get (:args (:refs *ctx*)) r)`, keyed by the program's numbers), so ref-args declines the call's parameters ("an
+argument of ... no Go pointer") on the round's own `:declined` atom, which the store's asked map hands over as it is; that raise
+is thrown away, its declines are not (the review rv-refs-go-2's F2: cgo-refs-out.c printed seven of its twelve, rv-unnamed.c lost
+u1.p; the runs ci's, precision lost). The store keeps entries that read `:params` and `:args`, data both. The control:
+cgo-refs.txt's `ref-store` rows (cgo_refs_store), cgo-refs-out.c and cgo-refs-unnamed.c raised through a store of their own, cold
+and warm, each list the recorded one; with the guard dropped, cgo-refs-out.c's is seven.
+
+A function with a printed parameter keeps its adapter's name in the program's table, its body a panic: no code of ci's calls it (the
+shapes promise every call is the unit's own). The detail column says `Go pointers: FN.PARAM ...` with the switch on.
+
+**What C has no answer for.** A null given to a parameter without `:null` cannot be: cfacts gives `:null` to every parameter a call
+may give null. A `*p` of a nil `p` is undefined in C and a fault in ci; Go panics (a nil dereference), the status not ci's: such a
+program has no answer.
+
+**The controls**: cgo-controls' refs rows (test/core/kernel/cgo-refs.txt: each fixture raised with the switch on, goi 0, built,
+its run ci's, its `Go pointers:` recorded): cgo-refs-struct.c; cgo-refs-out.c (twelve parameters printed: `:ref` and `:ref-mut`
+of int, long and double, swap's two, `:out` of int, float and a structure, passed on by both; read_g's not, a static object
+given); cgo-refs-order.c (an object read beside a call that writes it through a printed parameter, in the caller and in a callee:
+the reads bound before the call, `:refw`) and cgo-refs-nested.c (nested members, a member array's element, an array member and a
+row decayed), both from the review of step 1; cgo-refs-libc-setitimer.c and cgo-refs-libc-nanosleep.c (a
+program's own libc function musl calls: none printed); cgo-refs-chain.c (twenty links: none, in two rounds); cgo-refs-huge-index.c
+and cgo-refs-size-max.c (cfacts failing on them today: their runs judged, whatever is printed); cgo-refs-list.c (cfacts' re-check's form,
+`f(&p->a->b, &gi.b)`, and a list walked through `&p->next->v`: a pointer loaded on the way is crt's, whatever cfacts answers,
+`ref-address` giving a Go pointer to a Go place alone; and a printed parameter's own chain, `n->next->v`, which had printed `n.v`,
+with its kin (an arrow then a dot into an embedded structure, an array member indexed, the chain stored to and under `&`): each
+leaves its function machine, so getv's `n->v` alone is printed); cgo-refs-slice.c (step 3: sums, fills,
+scales and sorts of a Go array from an element on, an array of structures, a slice passed on as `p[k:]`, `swap(&base[i],
+&base[j])` a `:ref-mut` of a slice's elements, null as `[]int32(nil)`; rowsum's row of a two-dimensional array crt's) and
+cgo-refs-effects.c (an outer index's effect once: `m[i++][0]--`, `&m[nx()][1]` to a Go pointer, `&a[nx() + 1]` to a Go slice);
+cgo-refs-store.c (a parameter declined in the round); cgo-refs-unnamed.c (printed parameters beside unnamed ones, found by their
+place in the declarator's list, cfacts' `:i`: the review rv-refs-go-2's rv-unnamed.c, F1; numbered among the named ones they
+fail goi); cgo-refs-callee.c (f machine in the first round only by its call of g, printed again: L1); the `ref-store` rows
+(below); cgo-refs-struct.c again with the
+faults ref-cfacts-throw and ref-refs-throw (off), and cgo-refs-slice.c with ref-slice-offset and ref-slice-long, whose runs must
+differ from ci's (the rows' `!`). test/core/kernel/cgo-refs-struct.c (cgo-sample's list) has ten functions of `struct box` and `struct pt`: seven
+printed (area, norm1, span, tagged's `:null`, whole; grow and twice `:ref-mut`), keep (`:stored`), perim (`:address-taken`) and peek
+(its argument also kept: declined by cgo, the object in crt's frame) not. Printed with the switch on, built and run, its output and
+status are ci's. The fault `ref-null` (cgo_faults) gives a zero object where null was given: the run differs from ci's.
+
+*What still differs from the hand-written form* (doc/core/RUNGS-BY-HAND.md's Go):
+
+| what | printed | hand-written | why |
+|---|---|---|---|
+| `:ref` of a small structure | `*S` | `*S`, or `S` by value | one form for `:ref` and `:ref-mut`; a copy is no rung of this slice |
+| a null argument | `(*S)(nil)` | `nil` | cgo's argument values carry their type; Go accepts both |
+| an argument evaluated before a later call | `t1 := f(&b)` | in place | cgo keeps C's order (§14.3), binding what a later call may change |
+| an object any other part of the program reaches by its address | crt's frame (P1), its callees' parameters declined | a Go variable | its address goes where cgo prints no Go pointer (a static, a call through a pointer) |
+| `printf` and every libc call | through ci (`cfN`) | `fmt.Printf` | cgo's tier, not a rung |
+| `:out` | `*T`, the caller's `&x` | a result (r3's `scan` returns two; `halvings` keeps its pointer) | the result form waits for an `:out` sound on the ways that do not return |
+| a slice's length parameter | kept, the slice the object's rest (`a[k:]`) | folded into the slice (`c[:5]`, `range c`) | cfacts' `:length` bounds the indices used, not the object (§15.7.1): `sum(a, 2)` of six reads two |
+| a slice of one object | crt's (declined) | `x[:]` of an array of one | the object would be declared an array of one: a later step |
+| a row of a two-dimensional array | crt's (cfacts' `:row-of-array`) | `m[1][:]` | cfacts gives no shape |
+| a `:ref` written | the same `*S` | `*S` | Go's pointer has no `const`: cfacts' `:ref` and `:ref-mut` differ only for Rust (the mutant "a written parameter taken as `:ref`" fails no Go row) |
 
 ### 15.8 The proof and the sample
 
