@@ -11125,14 +11125,17 @@ every operation live in both, in the same block in both, keeps its order against
   region captures nothing) **0.39 µs**, its coroutine taken from a pool (1.6 µs before queue 711, two thirds of it a new
   coroutine's stack growing). The bounds the compiled route carries (704-1): a round trip ≤ 0.6 µs at few fibers and ≤ 1.3 µs at
   100k, about 100k shallow live fibers a GiB. amd64's figures are owed by the main host (§19.8).
-- **The evaluator runs one-shot captures on the heap frames** (704-1 (b), the user 2026-12-18; §19.8, queue 735): OCaml's
-  effects, Python's yield, any tag whose captures are all `:shots :one` take the route the `:multi` tags take, si's heap
-  frames, a used `:one` continuation's frames let go (CR7-OS1), its second resume still a trap. On arm64 (queue 735's
-  interleaved runs, CPU time under a loaded host): a round trip 0.52 µs with one live fiber and 0.65 µs among 100,000 (the
-  coroutines: 0.64 and 1.56 µs), **616 B a suspended continuation with nothing between prompt and capture and 3.8 KB at 20
-  core frames** (the coroutines: 10.0 and 37.8 KB), a handler entered and left 0.13 µs (0.48 µs). A resume copies the
-  segment between the prompt and the capture (`copySeg`), and a `:one` capture walks it for a primitive's callback, so **a
-  round trip grows with the frames suspended**: about 26 ns a frame on the heap frames, 10-16 ns on the coroutines (whose
+- **The evaluator runs one-shot captures on the heap frames** (704-1 (b), the user 2026-12-18; §19.8, queue 735): Python's
+  yield, any tag whose captures are all `:shots :one` take the route the `:multi` tags take, si's heap frames, a used `:one`
+  continuation's frames let go (CR7-OS1), its second resume still a trap. OCaml's effects are the user's exception
+  (CR11-O29 (a), 2026-12-22 21:31 UTC, the queue's tasks/ANSWERS.md:712): never `dc.*` captures (the lowering carries them
+  by the primitives' names, §23.9), they run on oi's fibers by default and under `CORE_OCAML_FIBERS=core` on coroutines in
+  the evaluator (§19.8, §23.14). On arm64 (queue 735's interleaved runs, CPU time under a loaded host): a round trip 0.52 µs
+  with one live fiber and 0.65 µs among 100,000 (the coroutines: 0.64 and 1.56 µs), **616 B a suspended continuation with
+  nothing between prompt and capture and 3.8 KB at 20 core frames** (the coroutines: 10.0 and 37.8 KB), a handler entered
+  and left 0.13 µs (0.48 µs). A resume copies the segment between the prompt and the capture (`copySeg`), and a `:one`
+  capture walks it for a primitive's callback, so **a round trip grows with the frames suspended**: about 26 ns a frame on
+  the heap frames, 10-16 ns on the coroutines (whose
   capture walks them too), 0.5 µs at depth 0, 3.3 µs at 100 frames, 26 µs at 1,000 and 0.26-0.35 ms at 10,000 (the
   coroutines: 0.6, 1.2, 10-16 µs and 0.16-0.19 ms; queue 779, §19.8). The coroutines run in the
   evaluator only when asked (`managedrun --one-shot coro`): the compiled route's model, its pool's checks
@@ -11725,10 +11728,14 @@ and it is cheaper on every row of 704's measure (below), each measured with noth
 depth its round trip grows faster than the coroutines' (queue 779's M3: 26 against 13 µs at 1,000 frames, §19.3); a
 suspended continuation is a list of heap frames, never a Go stack.
 `coro.ae` and its pool stay as the compiled route's model: `managedrun --one-shot coro` (and the probe's) puts the one-shot
-tags on the coroutines; `--one-shot heap` is the default, any other value refused (status 70). The other evaluators already
-keep a one-shot suspension on the heap or refuse it: Python's yield on the core (corepy, §26.9) is pyi's kept frame, a
-generator's frame object between resumptions, never a goroutine; OCaml's effects are refused by the lowering (class effects,
-§23.6); since they lower, the heap route is not theirs (§23.13: oi's machine has no heap frames to copy). No dialect's definitions changed (no version raised).
+tags on the coroutines; `--one-shot heap` is the default, any other value refused (status 70). Of the other evaluators,
+Python's yield on the core (corepy, §26.9) keeps a one-shot suspension on the heap: pyi's kept frame, a generator's frame
+object between resumptions, never a goroutine. OCaml's effects are the one exception, the user's (2026-12-22 21:31 UTC, the
+queue's tasks/ANSWERS.md:712: "CR11-O29 (a) is an exception to 704-1 (b): under CORE_OCAML_FIBERS=core OCaml's effects run on
+coroutines in the evaluator"): the lowering carries them by the primitives' names, never as `dc.*` operations (CR11-O24 (a),
+§23.9), so the heap route is not theirs (§23.13: oi's machine has no heap frames to copy); they run on oi's fibers by default,
+and under `CORE_OCAML_FIBERS=core` on the evaluator's own fibers, iter.Pull's coroutines (CR11-O29 (a), §23.14). No dialect's
+definitions changed (no version raised).
 
 **Before and after** (tools/oneshot's run.py, the routes `cr7-eval0` and `cr7-eval`: the probe with no `--one-shot`, built at
 90a938176 and at 6d9d0d5f7, the same units, 5 runs interleaved, the least wall with that run's CPU; memory the median of 3;
