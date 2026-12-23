@@ -29107,6 +29107,10 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
 - **a string with a surrogate alone** (A10's review, M8 and L6): §43's unit writes it as `(mutf8 HEX)`, the class file's modified
   UTF-8, as no UTF-8 text holds it; the lowering decodes it to its chars (`jstring`) for an `ldc` (it was refused by name), a
   ConstantValue (it was the list itself, in silence), a concatenation's constant and a bootstrap's string argument;
+- **a lambda of kind 7** (REF_invokeSpecial; LambdaMetafactory): the caller's own method (a private one, an older javac's) is
+  called as invokespecial; another class's (a superclass's) throws WrongMethodTypeException at the call, as java 26 does
+  (`handle's method type (CALLER...)R but found (NAMED...)R`: the handle's receiver is narrowed to the caller, the metafactory's
+  class calls it with the named class's type), where the lowering answered the superclass's method; no javac writes it;
 - **a caller's byte, char, short or boolean argument** (A10's review, L1): an argument of one of those types is narrowed to its
   type at the call's boundary (its box), where HotSpot passes the int as it is (`sipush 300; invokestatic f(B)I` returning its
   argument: the core 44, HotSpot 300); no class file javac writes passes a value out of its type's range, and this stays;
@@ -29200,20 +29204,24 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-i2c` | i2c masking 15 bits (mutant 3) | review | `-56,32767,` |
 | `jvm-catch-order` | a range's handlers tried in reverse (mutant 9) | review | `65535,2,` |
 | `jvm-return-count` | the monitors' count unchecked at a return (mutant 11) | review | `-0.0,ok,true,` |
-| `jvm-record-double` | ObjectMethods' equals of a double by `==` (mutant 14) | review | `true,false,Kb.m` |
+| `jvm-record-double` | ObjectMethods' equals of a double by `==` (mutant 14) | review | `true,false,java.lang.invoke.WrongMethodTypeException` |
 | `jvm-intern` | an ldc string not the pool's (mutant 16) | review | `1,false,-0.0` |
 | `jvm-negzero` | -0.0 loaded as 0.0 (mutant 18) | review | `true,0.0,` |
-| `jvm-lambda-special` | a lambda of kind 7 (REF_invokeSpecial) called virtually (mutant 6) | review | `true,Rk.m,` |
+| `jvm-lambda-special` | a lambda of kind 7 (REF_invokeSpecial) of a class not the caller's called (as invokespecial) | review | `true,Kb.m,Kb.m,Rk.p,` |
 | `jvm-held` | the monitors a frame holds kept when it ends with its count wrong (M7) | review | `IllegalMonitorStateException,true,` |
 | `jvm-mutf8` | a ConstantValue string kept as the unit's `(mutf8 HEX)` (M8) | review | `ClassCastException` |
 | `jvm-jar-calls` | one line of `--jar-calls`' output changed (case 37's) | jar-calls.edn (§49.6) | the case, 37 |
 
 A10's review ran 20 mutants of the lowering (its mutants.txt): 11 were killed, 9 survived. Seven of the survivors change an
 answer of one of the review's own programs; those programs are the `review` program's rows, and the mutants are the controls
-above (`jvm-i2b` to `jvm-negzero`). Of the two the review thought might be equivalent, one is not: a lambda of kind 7 called
-virtually is caught by the row `Rk.sup` (a REF_invokeSpecial of the superclass's method, which the class overrides: the JVM's
-`Kb.m`), javac 26 never writing that kind (it calls `super::m` through a method of its own), and it is the control
-`jvm-lambda-special`. The other is equivalent: a lambda's numeric widening left out (`adapt`'s `num.conv`, mutant 5) changes
+above (`jvm-i2b` to `jvm-negzero`). The two the review thought might be equivalent are. A lambda of kind 7 (REF_invokeSpecial)
+called virtually: javac 26 never writes that kind (it calls `super::m` through a method of its own); of the caller's own private
+method (an older javac's) a virtual call selects that method as invokespecial does (the row `Rk.sup2`: Rk's private p on an Rk2
+with its own public p, `Rk.p` both ways); and of another class's method (the row `Rk.sup`, a superclass's method the class
+overrides) java 26 throws WrongMethodTypeException at the call, `handle's method type (Rk)String but found (Kb)String` (main's run,
+2026-12-23: the handle's receiver is narrowed to the caller, the metafactory's class calls it with the named class's type),
+which the lowering now throws before any call (§49.2's kind 7), where it answered `Kb.m`; the control `jvm-lambda-special` is
+that call made. The other: a lambda's numeric widening left out (`adapt`'s `num.conv`, mutant 5) changes
 no answer, as every use of the value converts it by its own type (a call by its descriptor, an operation by its `:ty`): the
 `review` row `Rk.widen`, a LongSupplier over an int method plus one, gives 2147483648 with and without it.
 

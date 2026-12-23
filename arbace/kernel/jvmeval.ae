@@ -805,7 +805,22 @@
                            res (case (long kind)
                                  6 (call as m mdesc :static)
                                  (5 9) (call (into [(first recv)] as) m mdesc (if (= kind 9) :interface :virtual))
-                                 7 (call (into [(first recv)] as) m mdesc (if (ctl? "jvm-lambda-special") :virtual :special))
+                                 ;; kind 7 (REF_invokeSpecial): the handle's receiver is narrowed to the caller's class, so
+                                 ;; one named by another class (a superclass's method) is called by the metafactory's class
+                                 ;; with the named class's type: WrongMethodTypeException at the call, as java 26 throws it
+                                 ;; (main's run of the review row Rk.sup, 2026-12-23); the caller's own (a private method, an
+                                 ;; older javac's) called as invokespecial. The control jvm-lambda-special: another class's
+                                 ;; called as invokespecial too (the superclass's answer, Kb.m)
+                                 7 (if (or (= (cname owner) host) (ctl? "jvm-lambda-special"))
+                                     (call (into [(first recv)] as) m mdesc :special)
+                                     (let [mt (fn [r] (str "(" (str/join "," (cons r (map simple-type mps))) ")" (simple-type mret)))
+                                           msg (str "handle's method type " (mt (subs host (inc (.lastIndexOf ^String host ".")))) " but found "
+                                                    (mt (simple-type (str "L" owner ";"))))]
+                                       (if! (emit 'core.const [] :attrs {:datum "true"})
+                                            #(term 'dc.abort [(emit 'obj.new [(sconst msg)] :attrs {:member "java.lang.invoke.WrongMethodTypeException/<init>" :desc "(Ljava/lang/String;)V"})]
+                                                   :attrs {:tag "jvm"})
+                                            (fn [] nil))
+                                       (null)))
                                  8 (if ((:crop *m*) (cname owner))
                                      (let [o (emit 'obj.new [] :attrs {:class (cname owner)})] (call (into [o] as) m mdesc :special) o)
                                      (emit 'obj.new as :attrs {:member m :desc mdesc}))
@@ -1722,12 +1737,13 @@
    "jvm-i2c" ["review" "-56,32767,"]
    "jvm-catch-order" ["review" "65535,2,"]
    "jvm-return-count" ["review" "-0.0,ok,true,"]
-   "jvm-record-double" ["review" "true,false,Kb.m"]
+   "jvm-record-double" ["review" "true,false,java.lang.invoke.WrongMethodTypeException"]
    "jvm-intern" ["review" "1,false,-0.0"]
    "jvm-negzero" ["review" "true,0.0,"]
    ;; the review's M7 and M8: the monitors a frame holds kept; a ConstantValue string as the unit's (mutf8 HEX)
-   ;; the review's mutant 6, killed by the review row Rk.sup: a lambda of kind 7 (REF_invokeSpecial) called virtually
-   "jvm-lambda-special" ["review" "true,Rk.m,"]
+   ;; a lambda of kind 7 (REF_invokeSpecial) of another class than the caller's called, where java 26 throws
+   ;; WrongMethodTypeException (the review's row Rk.sup, main's run)
+   "jvm-lambda-special" ["review" "true,Kb.m,Kb.m,Rk.p,"]
    ;; the review's M3: none of the Signatures, Exceptions or permitted subclasses carried
    "jvm-reflect" ["reflection" "interface java.util.List,java.lang.ArrayIndexOutOfBoundsException,0,"]
    "jvm-held" ["review" "IllegalMonitorStateException,true,"]
