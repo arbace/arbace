@@ -31454,6 +31454,10 @@ runs, B bytes in L lines and S statuses, Z compared nothing`. The reference has 
 it never read (`:judge-unread`), a program's output in its header changed (`{:stdout [A B]}`) and the state's record changed (`{:record [A B]}`), the
 last two failing on the core and, where it runs, on the processor. The controls write into `WORK/controls/`, so that what the programs' runs leave
 in `WORK` is theirs.
+What a program writes is held to its header's output whatever its verdict: equal for `:pass` and `[:ends S]`; for `[:traps W]` equal where the
+processor ends by a signal there too (its status above 128), else a beginning of it, the processor going on where the core traps (`another
+output before its trap`; `mach-arm64-trap-out.s`, which writes before a trap of both, and its control `{:stdout [A B]}`). A verdict whose
+words are empty, `[:traps ""]` or a refusal's, which any run holds, is refused by name (the control `{:verdict V}`, a program judged by another).
 
 **The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
 by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20

@@ -725,20 +725,29 @@
   (spit (str out ".core") unit)
   (run-command [exe (str out ".core")] out))
 
-(defn- held "What is wrong with a program's end R, or nil: WANT its verdict, HEADER its own {:exit :stdout}." [want header r out]
-  (let [[kind a b] (if (= want :pass) [:pass] want) {:keys [status fault]} (when (vector? r) (first r)) ended (str "ended with " status ", " fault)]
+(defn- held
+  "What is wrong with a program's end R, or nil: WANT its verdict, HEADER its own {:exit :stdout}, the processor's. What it wrote is held to the
+  header's output whatever its verdict: equal for :pass and :ends, and for :traps where the processor ends by a signal too (its status above
+  128), else a beginning of it, the processor going on where the core traps. A verdict whose words are empty, which any run holds, is refused."
+  [want header r out]
+  (let [[kind a b] (if (= want :pass) [:pass] want) {:keys [status fault]} (when (vector? r) (first r)) ended (str "ended with " status ", " fault)
+        output (fn [] (String. (bytes-of (str out ".out")) "ISO-8859-1"))
+        ;; the output held: equal to the header's, or (prefix) a beginning of it; nil when it is, having counted it
+        same (fn [o prefix? k] (let [w (str (:stdout header))]
+                                 (if (if prefix? (str/starts-with? w o) (= o w)) (seen! (+ (count o) (long k)) (line-count o) 1)
+                                   (str "another output" (when-not (= kind :pass) (str " before its " (if (= kind :traps) "trap" "end")))))))]
     (cond
       ;; the control :judge-unread: a judge that passes what it never read
       (= flat/*mutant* :judge-unread) nil
+      (and (#{:traps :refused} kind) (str/blank? (str (if (= kind :traps) a b)))) (str "the verdict " (pr-str want) " has no words, which any run holds")
       (= kind :refused) (cond (vector? r) "not refused"
                               (not (and (= a (:refused r)) (str/includes? (:why r) b))) (str "refused otherwise: " (:why r))
                               :else (seen! (count b) 0 0))
       (map? r) (:why r)
-      (= kind :ends) (if (= a status) (seen! 0 0 1) ended)
-      (= kind :traps) (if (and (= 132 status) (str/includes? (str fault) a)) (seen! (count a) 0 1) ended)
+      (= kind :ends) (if (= a status) (same (output) false 0) ended)
+      (= kind :traps) (if (and (= 132 status) (str/includes? (str fault) a)) (same (output) (not (> (long (or (:exit header) 0)) 128)) (count a)) ended)
       (not= status (:exit header)) (str ended "; not " (:exit header))
-      :else (let [o (String. (bytes-of (str out ".out")) "ISO-8859-1")]
-              (if (= o (:stdout header)) (seen! (count o) (line-count o) 1) "another output")))))
+      :else (same (output) false 0))))
 
 (defn processor
   "Whether CROP's programs run on this processor: :runs when ARCH (os.arch) is its :host; :missing when CPU (ARBACE_ASM_CPU, uname's words) is
@@ -822,18 +831,21 @@
      (for [[n _ want] picked :let [[p recs seen] (judged work n table nil #(held want (headers n) %1 %2))]] [n p recs seen])
      ;; a control of the reference's own (:stdout [A B], a program's output in its record; :record [A B], the state's record): the reference
      ;; broken, the program's run on the core and, where it runs, on the processor must fail by name
-     (for [[nm {:keys [mutant stdout record] [a b] :table [c d] :unit} k words] controls
+     ;; {:verdict V}: the program judged by another verdict, which must fail by name (one with no words)
+     (for [[nm {:keys [mutant stdout record verdict] [a b] :table [c d] :unit} k words] controls
            :let [swap (fn [s a b]
                         (when-not (= 2 (count (.split (str s) (java.util.regex.Pattern/quote a) -1))) (throw (ex-info (str "control " nm ": not once in the text: " a) {})))
                         (str/replace s a b))
                  of (if record (of-record (record-words (swap state-text (first record) (second record)))) of)
                  headers (if stdout (update-in headers [(str k) :stdout] swap (first stdout) (second stdout)) headers)
-                 [n judge] (or (of k) [(str k) #(held (some (fn [[_ ps]] (get ps k)) programs) (headers (str k)) %1 %2)])
+                 [n judge] (or (of k) [(str k) #(held (or verdict (some (fn [[_ ps]] (get ps k)) programs)) (headers (str k)) %1 %2)])
                  [p] (binding [flat/*mutant* mutant]
                        (judged cdir n (if a (read-string (swap table-text a b)) table) (when c #(k/read-unit (swap (k/print-unit %) c d))) judge))
-                 q (when (and (or stdout record) (= runs :runs)) (second (itself cdir n judge)))
+                 ;; the processor runs those that pass, :state and :values (as above)
+                 cpu? (and (or stdout record) (= runs :runs) (or (of k) (= :pass (some (fn [[_ ps]] (get ps k)) programs))))
+                 q (when cpu? (second (itself cdir n judge)))
                  why (fn [p] (cond (nil? p) "nothing differs" (not (str/includes? p words)) (str "for another reason: " p)))]]
-       [(str "control: " nm) (or (why p) (when (and (or stdout record) (= runs :runs)) (when-let [w (why q)] (str "the processor's run: " w)))) nil]))))
+       [(str "control: " nm) (or (why p) (when cpu? (when-let [w (why q)] (str "the processor's run: " w)))) nil]))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the breadth: a library's functions lowered, nothing run
