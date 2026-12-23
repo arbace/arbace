@@ -3,6 +3,8 @@
 (in-ns 'go.arbace.crt) (go/file "sys_linux.go" :build ["//go:build linux"] :imports [
     [binary "encoding/binary"]
     [os "os"]
+    [strconv "strconv"]
+    [strings "strings"]
     [syscall "syscall"]
     [unsafe "unsafe"]])
 
@@ -282,18 +284,33 @@ review of b291726ef9, F6). Set when the program's flag changes (fcntl's F_SETFL,
 
 (go/func hostOpen "hostOpen opens path with Go's flags gf and what the program's flags have beside them, which only the host can do
 (c-silent-2-1223: they showed in F_GETFL and nothing else): O_SYNC, O_DSYNC, O_DIRECT, O_NOATIME. A file it makes has the mode's bits,
-set-id and sticky ones too, less the program's umask, which stands in for the host process's while it opens (the runner's took its bits
-off as well).
-" [^string path ^int gf ^int flags ^uint32 mode ^uint32 umask] :results [(* os/File) error]
+set-id and sticky ones too, less the host process's umask, which is the program's (hostUmask, hostSetUmask).
+" [^string path ^int gf ^int flags ^uint32 mode ^uint32 _] :results [(* os/File) error]
   (set! gf bit-or (hostFlags flags))
   (switch
     (case [(== (bit-and flags oSync) oSync)]
       (set! gf bit-or syscall/O_SYNC))
     (case [(!= (bit-and flags oDsync) 0)]
       (set! gf bit-or syscall/O_DSYNC)))
-  (when (!= (bit-and gf os/O_CREATE) 0)
-    (defer (syscall/Umask (syscall/Umask (conv int umask)))))
   (os/OpenFile path gf (fileMode mode)))
+
+(go/func hostUmask "hostUmask is the host process's umask, which the program begins with as any process with its caller's: /proc's word for it, since
+umask(2) tells it only by changing it; without /proc (or before Linux 4.7), by umask(2) twice.
+" ^uint32 []
+  (let [(values b err) (os/ReadFile "/proc/self/status")]
+    (when (== err nil)
+      (when [(values _ l ok) (strings/Cut (conv string b) "\nUmask:\t")] ok
+        (let [(values w _ _) (strings/Cut l "\n")
+              (values n err) (strconv/ParseUint w 8 32)]
+          (when (== err nil)
+            (return (conv uint32 n)))))))
+  (let [m (syscall/Umask 022)]
+    (syscall/Umask m)
+    (return (conv uint32 m))))
+
+(go/func hostSetUmask "hostSetUmask gives the host process the program's umask: what the program makes and the processes it starts have it, as on Linux.
+" [^uint32 m]
+  (syscall/Umask (conv int m)))
 
 (go/func hostSetfl "hostSetfl gives f's host description the program's O_APPEND, O_DIRECT and O_NOATIME (F_SETFL); O_NONBLOCK is hostNonblock's.\n" ^error [^{:tag (* os/File)} f ^int flags]
   (let [(values rc err) (.SyscallConn f)]

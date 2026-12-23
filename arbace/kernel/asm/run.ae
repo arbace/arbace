@@ -24,8 +24,8 @@
   {:asm-amd64 (merge '{:record "SYSCALL" :number RAX :args [RDI RSI RDX R10 R8 R9] :result RAX :also {RCX next R11 undef} :stack RSP :host "amd64" :uname "Linux/x86_64"}
                      {;; read write close lseek mmap mprotect munmap brk writev getpid exit kill gettid set_tid_address exit_group; ioctl, as arm64's below;
                       ;; open readv fcntl unlink rmdir clock_gettime, which musl's fopen, __stdio_read, fdopen, remove and time make (CRS23 mach-real-amd64:
-                      ;; zlib's minigzip, Lua's seed and os.remove); mremap, a large block's realloc
-                      :calls (into {} (map (juxt identity identity)) [0 1 2 3 8 9 10 11 12 16 19 20 25 39 60 62 72 84 87 186 218 228 231])
+                      ;; zlib's minigzip, Lua's seed and os.remove); mremap, a large block's realloc; getuid getgid geteuid getegid (c-silent-2-1223)
+                      :calls (into {} (map (juxt identity identity)) [0 1 2 3 8 9 10 11 12 16 19 20 25 39 60 62 72 84 87 102 104 107 108 186 218 228 231])
                       ;; arch_prctl (158), musl's __set_thread_area: the segments' bases are cells (FS, GS), so the call is the judge's own, never
                       ;; Linux's, which would move the evaluator's: ARCH_SET_FS and ARCH_SET_GS set the cell, ARCH_GET_FS and ARCH_GET_GS store it
                       ;; where the second argument points, any other code a trap by name (CRS23 mach-real-amd64: zlib's and Lua's startup)
@@ -40,8 +40,8 @@
                           93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9
                           ;; ioctl, as arm64's below; unlinkat, openat (its flags are x86-64's: both have the generic ones), readv: musl's files (mach-real-riscv64)
                           29 16, 35 263, 56 257, 65 19
-                          ;; mremap (realloc of a large block), fcntl, clock_gettime
-                          216 25, 25 72, 113 228}}
+                          ;; mremap (realloc of a large block), fcntl, clock_gettime; getuid geteuid getgid getegid (c-silent-2-1223)
+                          216 25, 25 72, 113 228, 174 102, 175 107, 176 104, 177 108}}
                        :state (vec (for [i (range 1 32)] (str "x" i))))
    ;; CRS23 A8 (§47.5): svc leaves every register but X0 as it was
    :asm-arm64 (assoc '{:record "SVC" :number X8 :args [X0 X1 X2 X3 X4 X5] :result X0 :stack SP :host "aarch64" :uname "Linux/aarch64"
@@ -50,7 +50,9 @@
                         ;; exit exit_group set_tid_address kill getpid gettid munmap brk mmap
                         93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9
                         ;; ioctl, which musl's stdout asks whether it is a terminal (TIOCGWINSZ): crt's answer, ENOTTY (CRS23 rows-arm64)
-                        29 16}}
+                        29 16
+                        ;; getuid geteuid getgid getegid (c-silent-2-1223)
+                        174 102, 175 107, 176 104, 177 108}}
                      :state (into (vec (for [i (range 31)] (str "x" i)))
                                   (cons "sp" (for [i (range 32) h ["low" "high"]] (str "q" i " " h)))))})
 
@@ -107,7 +109,9 @@
    2 3, 19 3, 72 3, 87 1, 228 2, 84 1
    ;; riscv64's of files, and mremap (mach-real-riscv64), by the same prototypes: openat 4 (dfd, filename, flags, mode), unlinkat 3 (dfd, pathname, flag), mremap 5
    ;; (addr, old_len, new_len, flags, new_addr; musl gives it five)
-   257 4, 263 3, 25 5})
+   257 4, 263 3, 25 5,
+   ;; getuid, getgid, geteuid, getegid, by the same prototypes (c-silent-2-1223)
+   102 0, 104 0, 107 0, 108 0})
 
 (def ends
   "The system calls that do not come back, by x86-64's number, beside `arity`: exit (60) and exit_group (231) (undef-any-1223). Where the
@@ -776,8 +780,9 @@
 (defn- auxv
   "The auxiliary vector of the program BYTES of crop CROP, Linux's order (fs/binfmt_elf.c's create_elf_tables) for a static executable:
   [[KIND VALUE] ...], AT_RANDOM's and AT_EXECFN's values :random and :execfn (the start puts their addresses). No AT_SYSINFO_EHDR (no vDSO:
-  musl calls the system), AT_HWCAP2-4, AT_PLATFORM, AT_MINSIGSTKSZ or AT_RSEQ_*; the ids crt's (getuid's 0). The controls :auxv-no-pagesz
-  and :auxv-no-phdr leave those out."
+  musl calls the system), AT_HWCAP2-4, AT_PLATFORM, AT_MINSIGSTKSZ or AT_RSEQ_*; the ids what crt's getuid, geteuid, getgid and
+  getegid answer at the start, [NUMBER] of the call, and AT_SECURE whether the effective ones differ (c-silent-2-1223: 0, whoever ran it).
+  The controls :auxv-no-pagesz and :auxv-no-phdr leave those out, :auxv-ids-other gives another user's ids."
   [crop ^bytes bytes]
   (let [b (.order (java.nio.ByteBuffer/wrap bytes) java.nio.ByteOrder/LITTLE_ENDIAN)
         phdr (or (phdr-address bytes) (throw (ex-info "the program's headers are in no segment it loads: no AT_PHDR" {:asm/class :start})))]
@@ -785,7 +790,7 @@
                  [[16 (hwcaps crop)] [6 page] [17 100]
                   [3 phdr] [4 (.getShort b 54)] [5 (.getShort b 56)]
                   [7 0] [8 0] [9 (.getLong b 24)]
-                  [11 0] [12 0] [13 0] [14 0] [23 0]
+                  [11 [102]] [12 [107]] [13 [104]] [14 [108]] [23 :secure]
                   [25 :random] [31 :execfn]
                   [0 0]]))))
 
@@ -894,9 +899,9 @@
 (def ^:private writes-nothing
   "The calls passed on that write nothing into the program's memory, by x86-64's numbers: write, open, close, lseek, munmap, writev, getpid,
   exit, kill, rmdir, unlink, gettid, set_tid_address, exit_group, sched_yield, futex, tkill, tgkill, set_robust_list, rt_tgsigqueueinfo;
-  openat, unlinkat; mprotect and brk, memory of crt's own; rt_sigreturn, the signal's frame the judge's own; fork and vfork, refused by name.
+  openat, unlinkat; getuid, getgid, geteuid, getegid; mprotect and brk, memory of crt's own; rt_sigreturn, the signal's frame the judge's own; fork and vfork, refused by name.
   (clone is `written`'s, its ptid; its ctid, cleared at a thread's end, a limit of §46.9.)"
-  #{1 2 3 8 11 20 39 60 62 84 87 186 218 231 24 202 200 234 273 297 10 12 15 57 58 257 263})
+  #{1 2 3 8 11 20 39 60 62 84 87 102 104 107 108 186 218 231 24 202 200 234 273 297 10 12 15 57 58 257 263})
 
 (defn- calls-written
   "CROP's calls passed on (machines', threads' and signals' :calls) and those the judge answers itself (arch_prctl, :prctl), each written's or
@@ -1094,13 +1099,16 @@
                                            ;; the auxiliary vector after argv's and the environment's ends (3 where it starts), Linux's for a static
                                            ;; executable (§44.12): AT_RANDOM's 16 bytes 16 below the strings, AT_EXECFN argv[0]'s string
                                            (eff (list 'is 3 (list 'adds '(il 0) (list 'bin "add" "u64" (list 'i (+ top 24)) '(bin "mul" "u64" (il 1) (i 8))) 1)))]
-                                          (let [rnd (- strings 16)]
+                                          (let [rnd (- strings 16)
+                                                id (fn [n] (let [v (apply call sys (list 'i n) (repeat 6 '(i 0)))] (if (= flat/*mutant* :auxv-ids-other) (u64 "add" v '(i 1)) v)))]
                                             (concat
                                              (for [[j w] (map-indexed vector (partition 8 random-bytes))]
                                                (st (list 'adds '(il 0) (list 'i (+ rnd (* 8 (long j)))) 1) (list 'i (reduce (fn [a b] (bit-or (bit-shift-left a 8) (long b))) 0 (reverse w)))))
                                              (for [[j [k v]] (map-indexed vector (auxv crop bytes)) :let [at (fn [d] (list 'adds '(il 3) (list 'i (+ (* 16 (long j)) d)) 1))]
                                                    x [(st (at 0) (list 'i k))
-                                                      (st (at 8) (case v :random (list 'adds '(il 0) (list 'i rnd) 1) :execfn (list 'adds '(il 0) (list 'i strings) 1) (list 'i v)))]]
+                                                      (st (at 8) (case v :random (list 'adds '(il 0) (list 'i rnd) 1) :execfn (list 'adds '(il 0) (list 'i strings) 1)
+                                                                   :secure (list 'bin "or" "u64" (list 'cmp "ne" "u64" (id 102) (id 107)) (list 'cmp "ne" "u64" (id 104) (id 108)))
+                                                                   (if (vector? v) (id (first v)) (list 'i v))))]]
                                                x))))
                                           [(st (list 'adds '(il 0) (list 'i top) 1) '(i 1))
                                            (st (list 'adds '(il 0) (list 'i (+ top 8)) 1) (list 'adds '(il 0) (list 'i name-at) 1))

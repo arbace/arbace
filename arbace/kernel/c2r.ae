@@ -1196,30 +1196,6 @@
     {:e (apply list 'do (concat [(mut a A) (mut b B) (mut c C) (mut d D)] body [(list (:name r) (list :braces :re x :im y))]))
      :t r :fx false}))
 
-(defn- reads-late?
-  "Item 481's fix round (F2): whether the left operand x of the complex operator h is read after the right one y is evaluated,
-  as ci's builder's reads-late? (build.ae, c-complex-1222) and gcc 15.2 at -O0 (fold-const.cc's tree_swap_operands_p: a variable
-  last): x a variable's own read (flat.load of a place.ref, unchanged since: :decl-e) of the operation's own type under +, *,
-  == or != of two complex operands, or a floating one of the part type added to a complex. The right operand's part type is not
-  asked, as in ci's (c-order-1222: `gz + gf ()`). C2R_FAULT cx-late: never (left to
-  right, as before the fix round); the second fix round's (the re-check's mutants): cx-late-ne, without !=; cx-late-subdiv,
-  with - and / too; cx-late-any, any left operand, a variable's read or not; cx-late-two, never of two complex
-  operands (c-silent-2-1223, for cx-late-parts, which nothing could catch); cx-late-int, the real operand's rule
-  for integer parts too; cx-late-real, for a real of any floating type."
-  [h x y r]
-  (let [P (:cplx r)
-        decl? (fn [v] (or (fault? "cx-late-any") (and (some? (:decl-e v)) (= (:e v) (:decl-e v)))))
-        real (fn [v] (when (and (:real-op v) (= (:e v) (:real-e v))) (:real-op v)))
-        x0 (or (real x) x)]
-    (boolean (and (not (fault? "cx-late"))
-                  (cond (fault? "cx-late-ne") ('#{+ * ==} h)
-                        (fault? "cx-late-subdiv") ('#{+ * == != - /} h)
-                        :else ('#{+ * == !=} h))
-                  (cplx-t? (:t (or (real y) y))) (decl? x0)
-                  (if (cplx-t? (:t x0))
-                    (and (not (fault? "cx-late-two")) (= (:cplx (:t x0)) P))
-                    (and (= h '+) (or (fault? "cx-late-int") (not (int-t? P))) (or (fault? "cx-late-real") (= (:t x0) P))))))))
-
 (defn- cplx-bin
   "A complex operator h over x and y at the complex Rust type r, as ci's carith (c-complex-1222; item 481). Integer parts: +
   and - by parts, * as (ac - bd) + (ad + bc)i, / gcc's wide method (cplx-idiv), a real operand converted to r (its 0 changes
@@ -1231,9 +1207,7 @@
   (let [P (:cplx r)
         bn (fn [o p q] (binary o p q P))]
     (if (or (int-t? P) (fault? "cx-real-complex"))
-      ((fn [body] (if (reads-late? h x y r)
-                    (cplx-bound [(conv y r) (conv x r)] (fn [C D A B] (body A B C D)))
-                    (cplx-bound [(conv x r) (conv y r)] body)))
+      (cplx-bound [(conv x r) (conv y r)]
         (fn [A B C D]
           (cond
             (and (= h '/) (int-t? P)) (cplx-idiv A B C D r)
@@ -1246,8 +1220,7 @@
                             * [(bn (if (fault? "cplx-mul") '+ '-) (bn '* A C) (bn '* B D)) (bn '+ (bn '* A D) (bn '* B C))]
                             (machine! :wide (str "the operator " h " on complex operands")))]
               (cplx-lit r re im)))))
-      (let [late (reads-late? h x y r)
-            real (fn [v] (if (and (:real-op v) (= (:e v) (:real-e v))) (:real-op v) v))
+      (let [real (fn [v] (if (and (:real-op v) (= (:e v) (:real-e v))) (:real-op v) v))
             x (real x) y (real y)
             ca (cplx-t? (:t x)) cb (cplx-t? (:t y))
             ;; each operand bound once, in order (a constant's parts as they are), a real one converted to the part type
@@ -1270,8 +1243,8 @@
                           (nil? B) (cx-annexg '/ A (if (f80-t? P) f80-zero (lit 0.0 P)) C D r)
                           :else (cx-annexg '/ A B C D r))
                   (machine! :wide (str "the operator " h " on complex operands")))
-            ;; item 481's fix round (F2): the left operand bound after the right one where gcc reads it so (reads-late?)
-            lets (remove nil? (if late [lb la] [la lb]))]
+            ;; in order: a right one gcc evaluates first is bound before the operator (op-value, cstruct's :c.late)
+            lets (remove nil? [la lb])]
         (if (empty? lets)
           res
           (-> (assoc res :e (apply list 'do (concat lets [(:e res)])) :fx (boolean (or (:fx res) fa fb)))
@@ -1287,9 +1260,7 @@
 (defn- cplx-cmp
   "== or != of two complex values at Rust type r: both parts equal (ci's part-eq: a NaN part unequal)."
   [h x y r]
-  ((fn [body] (if (reads-late? h x y r)
-                (cplx-bound [(conv y r) (conv x r)] (fn [C D A B] (body A B C D)))
-                (cplx-bound [(conv x r) (conv y r)] body)))
+  (cplx-bound [(conv x r) (conv y r)]
     (fn [A B C D]
       (let [eq (list '&& (part-eq A C) (part-eq B D))]
         (case h
@@ -2586,10 +2557,10 @@
     (let [t (fresh! "v")
           ro (when (and (:real-op v) (= (:e v) (:real-e v))) (:real-op v))]
       (if ro
-        (let [ro2 (-> ro (dissoc :decl-e) (assoc :e t :fx false))
+        (let [ro2 (assoc ro :e t :fx false)
               cv (conv ro2 (:t v))]
           [(list 'let t (untyped-e ro)) (assoc cv :real-op ro2 :real-e (:e cv))])
-        [(list 'let t (untyped-e v)) (-> v (dissoc :decl-e :real-op :real-e) (assoc :e t :fx false))]))))
+        [(list 'let t (untyped-e v)) (-> v (dissoc :real-op :real-e) (assoc :e t :fx false))]))))
 
 (defn- fixed-place-form?
   "Item 481's last commit: whether a place's form reads nothing a call could change on the way to it (a variable, a static,
@@ -3523,9 +3494,8 @@
                                          (conv vs (scalar-t (:c.type a)))
                                          (do (when-not (number? v) (machine! :query (str n " of no constant")))
                                              (conv (lit v 'i64) (scalar-t (:c.type a))))))
-      ;; item 481's fix round (F2): a variable's own place (place.ref's, none within it) marked :decl, for reads-late?
       ("place.ref" "place.index" "flat.deref" "place.member" "place.arrow" "num.part")
-      (let [p (place-of op args)] (if (and (= n "place.ref") (map? p) (:p p)) (assoc p :decl (:p p)) p))
+      (place-of op args)
       "flat.decay" (let [p (first args)]
                      (cond (:str p) p
                            (:fnval p) p
@@ -3599,9 +3569,7 @@
                           (and (:p p) (vec-t? (place-r p)) (not (:bit p))
                                (let [cs (get *cons* (first (results op)))] (and (seq cs) (every? #(= ["place.index" 0] %) cs))))
                           {:vplace p}
-                          ;; item 481's fix round (F2): a variable's own read (its place.ref's place: :decl) marked :decl-e, its
-                          ;; form, for reads-late?
-                          (:p p) (let [v (read-place p)] (if (and (:decl p) (= (:decl p) (:p p))) (assoc v :decl-e (:e v)) v))
+                          (:p p) (read-place p)
                           :else (machine! :pointer "a load of no place")))
       "num.conv" (let [v (first args)]
                    (cond

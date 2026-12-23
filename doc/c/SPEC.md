@@ -667,7 +667,10 @@ An attribute of the declaration after a `*` next to the name (`extern int *__att
 since 870's review F1. **Without a name** (c-silent-2-1223; read, printed and dropped before): `aligned` and `vector_size` on a type name
 are the whole type's, a pointer's and an array's too, the last of several `aligned` counting, a lower one than the type's own as well;
 `aligned` on a nameless bit-field moves it and what follows it, the structure's alignment left, and on any bit-field a lower
-alignment than its type's is the field's (test/c/run/aligned-names.c). ci also accepts two programs gcc refuses: an array element
+alignment than its type's is the field's (test/c/run/aligned-names.c). An enumeration's `aligned` straight after its `}` is ignored, as in gcc, in a type name, a
+typedef, a member and a variable alike; before the type, after a qualifier that follows the `}` or after the declarator it counts. A
+union's own counts as a structure's (aligned-names.c; the one taken everywhere, the other dropped, before c-silent-2-1223; `aligned(8), packed` after the `}`, where gcc
+drops the `packed` too, packs the enumeration in ci). ci also accepts two programs gcc refuses: an array element
 aligned past its size, and `mode` on an array outside parentheses.
 
 **Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi`, and `preserve_none`, which gcc 15.2 does not know and ignores (ci is the stricter there), are refused by name
@@ -2712,7 +2715,9 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   (handler-pid-run); the four ids are the host's, as whom the files are opened (ids-files-run; they were 0 whoever ran it).
   `CLOCK_TAI` and `CLOCK_REALTIME_ALARM` are the host's clocks, 10 is none, and a clock that has no sleep says `EOPNOTSUPP`
   (clocks-kinds-run). `open` gives the host `O_SYNC`, `O_DSYNC`, `O_DIRECT` and `O_NOATIME`, `F_SETFL` `O_APPEND`, `O_DIRECT`
-  and `O_NOATIME`, and a new file's mode its set-id and sticky bits, less the program's umask alone (open-given-run; `F_GETFL`
+  and `O_NOATIME`, and a new file's mode its set-id and sticky bits, less the process's umask, which is the caller's at the start as
+  for any process, changed by `umask` alone, given to what the program execs and not left by a `clone`'s child (umask-own-run; it was 022
+  whatever the caller had) (open-given-run; `F_GETFL`
   showed the flags and the file had none). A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
   closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
   (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_AS`, a
@@ -2830,6 +2835,9 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   specifiers stays the member's, and a defined function's result type is the enumeration so packed. `-fshort-enums` is not
   read. Measured from gcc's source, its run owed: `test/c/run/packed-enum.c`.
 - `#pragma pack(n)`, `__attribute__((packed))`, `aligned(n)`, `alignas` change the layout as gcc does.
+  Under `#pragma pack` a bit-field lies from its own first byte, however many units it crosses; a named one aligns the record by its type as far as the pack,
+  `packed` or not; a zero-width one's own `aligned` is not cut to the pack (gcc's update_alignment_for_field; c-silent-2-1223, 150 random records:
+  test/c/run/layouts-random.c).
 - `__attribute__((ms_struct))` lays a structure out as gcc's documented Microsoft layout (x86 type attributes, `-mms-bitfields`):
   bit-fields share a unit of their type's size only while the types' sizes agree and the next one fits; a new unit at the type's
   alignment (1 when packed, capped by `#pragma pack`); an unnamed bit-field's type aligns the record; a zero-width bit-field ends

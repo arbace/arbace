@@ -854,7 +854,8 @@
         tspecs (ArrayList.) quals (ArrayList.) m (HashMap.) at (ArrayList.) tat (ArrayList.)
         ;; an attribute declaration of empty specifiers, `[[]];` (C23 6.7): its :c/decl-attrs [] (the print's [[]]), which a
         ;; declaration with type specifiers does not keep (an empty [[]] before them is printed as none)
-        had-attr (volatile! false)]
+        had-attr (volatile! false)
+        late-qual (volatile! false)] ; a qualifier stood after an enumeration's definition
     (when *soft-errors*
       (scspec-errors! (keep (fn [e] (case (cs e)
                                       :DeclarationSpecifiersStorage [:sc (g e :StorageClassSpecifier)]
@@ -863,7 +864,13 @@
                             els)))
     (doseq [e els]
       ;; CS140: an attribute after a type specifier stood after the type (it appertains to it, not to the declaration)
-      (let [add-attrs (fn [as] (when as (vreset! had-attr true)) (.addAll at as) (when (pos? (.size tspecs)) (.addAll tat as)))]
+      (let [add-attrs (fn [as]
+                        (when as (vreset! had-attr true))
+                        ;; c-silent-2-1223: GNU's after an enumeration's `}` are the enumeration's, but with a qualifier between them the
+                        ;; declaration's (gcc 15.2): kept with the ones before the type, where print.ae writes them
+                        (if (and @late-qual (every? #(and (seq? %) (= '__attribute__ (first %))) as))
+                          (.addAll at (- (.size at) (.size tat)) as)
+                          (do (.addAll at as) (when (pos? (.size tspecs)) (.addAll tat as)))))]
       (case (cs e)
         :DeclarationSpecifiersStorage
         (let [sc (g e :StorageClassSpecifier)]
@@ -878,7 +885,9 @@
         (let [q (g e :TypeQualifier)]
           (if (= (cs q) :TypeQualifierAttr)
             (add-attrs (attrs (g q :AttributeSpecifierList)))
-            (.add quals (qual-syms (tch (g q :Token))))))
+            (do (when (some (fn [x] (and (= (cs x) :TypeSpecifierEnum) (= (cs (g x :EnumSpecifier)) :EnumSpecifierDef))) tspecs)
+                  (vreset! late-qual true))
+                (.add quals (qual-syms (tch (g q :Token)))))))
         :DeclarationSpecifiersFunc (.put m (if (= (cs (g e :FunctionSpecifier)) :FunctionSpecifierNoreturn) :noreturn :inline) true)
         (:DeclarationSpecifiersAlignSpec :SpecifierQualifierListAlignSpec)
         (let [a (g e :AlignmentSpecifier)]
