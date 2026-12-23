@@ -34051,11 +34051,17 @@ fault (§51.4), the host-seed rows (Cdinvoke_0's NoSuchFieldError, Cdinit_0's No
 BootstrapMethodError) and fault 1's row (Cdconst_2). The programs are text, repr/jvm's symbolic forms with their frames (the
 generator's `text`; CD-2: a change of the generator changes a seed's program), assembled by the check to the bytes the generator
 writes (all 25 class files compared). They run on the core and through A4, judged against class-diff-kept.hotspot under the
-host's readings, then the judge's controls on that run, then test/core/kernel/class-diff-klass-init.ae (fault 2's cure, read
-from Compiler.ae, §51.5). On stage 0: 11 programs, 8 pass, 3 host-seed (3 rows), every control as it must be; 20 s on the
-loaded host (load 20, 34 s at 30). class-diff-kept.hotspot is round 1's HotSpot rows KEEP of each program, which the statements'
-independence makes theirs, and HotSpot's own line for these very files: java 26.0.2.1 on the main host, -Xverify:all and -Xint,
-printed it byte for byte (2026-12-23; q, data/class-diff-1223/for-vm/kept1/ at 1778e4a16f).
+host's readings, each program's outcome held by name to the one the kept file gives it before its classes, `(class-diff/outcome
+MAIN OUTCOME)`: `:pass`, or what else it is as the judge gives it (`{:host-seed [ROW ...]}`, `{:refused FAMILY}`, `{:refused-rows
+{ROW FAMILY}}`, `{:kept [CLASS METHOD KIND]}` ...), so that a change either way fails by the program's name (a51b's F1: the judge
+alone passes a refusal, a program's or a row's, and a pass turned host-seed; main's ruling, the outcomes in the kept file rather
+than the summary's counts). Then the judge's controls on that run and the outcomes' own (a refusal planted into the run, the first
+passing program's row 0: the judge passes it, the outcomes must fail by its name), then test/core/kernel/class-diff-klass-init.ae
+(fault 2's cure, read from Compiler.ae, §51.5). On stage 0: 11 programs, 8 pass, 3 host-seed (3 rows: Cdinvoke_0's, Cdinit_0's
+and Cdmix_0's row 0, their outcomes `{:host-seed [0]}` until the next seed makes them equal), every control as it must be; 20 s
+on the loaded host (load 20, 34 s at 30). class-diff-kept.hotspot is round 1's HotSpot rows KEEP of each program, which the
+statements' independence makes theirs, and HotSpot's own line for these very files: java 26.0.2.1 on the main host,
+-Xverify:all and -Xint, printed it byte for byte (2026-12-23; q, data/class-diff-1223/for-vm/kept1/ at 1778e4a16f).
 
 ### 51.4 The planted faults
 
