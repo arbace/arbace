@@ -2734,3 +2734,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - The pack is on the Mac's branch oracle-packs since 22:29 (the user, 2026-12-23). Not on GitHub.
 - Licenses: no header's text is in git, only its digest and size, so LICENSE.md has no new entry; the packages, versions and licenses are in the first lines of test/c/records/library-headers.tsv (gmp-dev 6.3.0-r4, pcre2-dev 10.49-r0, fortify-headers 3.0.2-r0, linux-headers).
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:51 UTC: Judges that hold a reason, not any failure, third round: refusals, crashes and missing dumps by name (judges-named-3-1223)
+
+- **The fault class:** a check that counts a planted fault as caught, or a program as equal, whenever something went wrong. Found by reading all judges; each cure has rows in judge-audit-test.bash that fail with the old script.
+- **Cured:** two equal crashes no longer count as equal (cgo's run comparison); a crash of Python's reader or compiler is its own class and not "no IR"; a Scheme program without a dump is held to si's record; print-oracle holds each file's odd lines to a known list, by id; llvm-native's controls are not caught by flatrun's own crash, a kill or a machine signal; flat-diff's plant regs-no-reload is caught by the check's refusal with its reason (`register:`), only where the clean road doesn't refuse the same function, and a clean road's refusal is a fault.
+- **The native check itself:** corecheck took the leaf register added into itself for an address; it is a value read now, so a missing reload there is refused. The same sum into another register still passes: narrowed, not closed (SPEC §54.8).
+- **Read by non-authors:** the branch up to 557268f1c0 (two readers on the Mac, one here for the native part); the last cure eb25a62aec, 14 lines, by the main session.
+- **Run:** judge-audit 130 of 130 at eb25a62aec; on arm64 flat-diff's kept seeds at 557268f1c0, all plants caught; on amd64 the same kept seeds at 557268f1c0, passed, regs-1's plant refused with `register`. Owed: native-sample whole on both processors (the stricter check must refuse no good image), llvm-native's four real controls at the last head.
+- Built as recommended, not ruled by the user.
