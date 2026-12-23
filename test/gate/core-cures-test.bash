@@ -25,11 +25,13 @@
 #  N  (judges-named-1223, SPEC.md §37.7) a run that names items fails for each name it did not judge, by that name: c_list --only
 #     (the plan), llvm --only, wasm_scripts (.., absolute, a script the testsuite lacks, one --step or --from leaves out), the round
 #     trip's --only (a script of none, one the judge's step leaves out), asm-flat-real --only, bound-diff of no seed, no family, a
-#     family of none, no road or a road of none, and its verdict of no program; flat-diff of a family of none, of no program, of no
-#     road, a road of none or no family; the helper named_unjudged (bin/lib/core/named.bash); llvm-direct's, llvm-native's census,
+#     family of none, no road or a road of none, seeds of no form, and its verdict of no program; flat-diff of a family of none, of
+#     no program, of no road, a road of none or no family; the helpers named_unjudged and named_rows (bin/lib/core/named.bash), the
+#     one reader of a list, a note after # no part of a name, in every driver's filter (F11); llvm-direct's, llvm-native's census,
 #     llvm-cpp's and llvm-rust's --only; haskell's, haskell --run's, scheme's, go --run's and the corpus driver's (a name of none, one
-#     a step or sample leaves out, one not judged; go --run --only of none); managed-wasm's own scripts; managed-js essential's
-#     --only, whole IDs, and own's none; mlir-flat run of a missing file or of none
+#     a step or sample leaves out, one not judged; go --run --only of none; a name with a glob's character itself, F12); managed-wasm's
+#     own scripts; managed-js essential's --only, whole IDs, its options in any order and one it does not take refused (F10), and
+#     own's none; mlir-flat run of a missing file or of none
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -361,6 +363,9 @@ ws() { # ONLY-LINES...: wasm_scripts of the lines (WS_STEP, WS_FROM: its step an
 }
 ws forward.wast '# a comment' && [ "$(cat "$t/ws.list")" = "testsuite/forward.wast	$t/wt/ts/forward.wast" ] \
   && ok "N3: wasm_scripts of a script the testsuite holds passes" || no "N3: wasm_scripts forward.wast: $(cat "$t/ws.err")"
+# a line's note after # is no part of its name, as named_unjudged reads it (judges-named-1223's review, F11)
+ws 'forward.wast  # a note' && [ "$(cat "$t/ws.list")" = "testsuite/forward.wast	$t/wt/ts/forward.wast" ] \
+  && ok "N3: wasm_scripts of a line with a note after # lists its script and passes" || no "N3: wasm_scripts 'forward.wast  # a note': $(cat "$t/ws.err")"
 ws forward.wast ../forward.wast "$t/wt/ts/forward.wast" nosuchscript.wast && no "N3: wasm_scripts of .., an absolute path and a script of none passed" \
   || { grep -qx 'core-kernel wasm: \.\./forward\.wast: not under the testsuite' "$t/ws.err" && grep -q "^core-kernel wasm: $t/wt/ts/forward.wast: not under" "$t/ws.err" \
          && grep -q '^core-kernel wasm: nosuchscript\.wast: no script of the testsuite' "$t/ws.err" \
@@ -384,6 +389,8 @@ rw() { # [--step N] ONLY-LINES...: run_wasm --only of the lines; its output in $
 }
 rw a.wast b.wast && [ -f "$t/rw.judged" ] && ! grep -q FAIL "$t/rw.out" && ok "N3: the round trip --only of two scripts judges both and passes" \
   || no "N3: the round trip --only a.wast b.wast: $(tail -2 "$t/rw.out")"
+rw 'a.wast  # a note' b.wast && [ -f "$t/rw.judged" ] && ! grep -q FAIL "$t/rw.out" && ok "N3: the round trip --only of a line with a note after # judges its script and passes (F11)" \
+  || no "N3: the round trip --only 'a.wast  # a note' b.wast: $(tail -2 "$t/rw.out")"
 rw forward.wast nosuchscript.wast && no "N3: the round trip --only of a script the testsuite lacks passed" \
   || { grep -q '^core-kernel wasm: nosuchscript\.wast: no script of the testsuite' "$t/rw.out" && [ ! -f "$t/rw.judged" ] \
          && ok "N3: the round trip lists its --only through wasm_scripts: a script the testsuite lacks fails by name, nothing judged" \
@@ -433,6 +440,12 @@ bdr --roads ,; s=$?; [ $s = 2 ] && grep -q "^bound-diff: --roads ',' names no ro
   && ok "N5: bound-diff --roads , names no road: status 2, nothing made" || no "N5: bound-diff --roads ,: status $s: $(tail -1 "$t/bdr.out")"
 bdr --roads core,nosuch; s=$?; [ $s = 2 ] && grep -q '^bound-diff: --roads names nosuch, no road' "$t/bdr.out" && [ ! -f "$t/bdr/tool.calls" ] \
   && ok "N5: bound-diff --roads core,nosuch: a road of none, status 2 by its name" || no "N5: bound-diff --roads core,nosuch: status $s: $(tail -1 "$t/bdr.out")"
+# seeds of no form of A-B, A or A,B,...: a usage error by its words before any work (judges-named-1223's review, F13: --seeds 3-
+# ended in seq's error under set -e, status 1)
+for sd in 3- x 1,x; do
+  bdr --seeds "$sd"; s=$?; [ $s = 2 ] && grep -qF "bound-diff: --seeds $sd is not A-B, A or A,B,..." "$t/bdr.out" && [ ! -f "$t/bdr/tool.calls" ] \
+    && ok "N5: bound-diff --seeds $sd: status 2 by its words, nothing made" || no "N5: bound-diff --seeds $sd: status $s: $(tail -1 "$t/bdr.out")"
+done
 
 # N6 flat-diff's family (fd_family, fd_verdict) on stubs: the generator, the roads and the judge stubs; a generator that wrote no list
 # (a family of none) fails by the family's name, a list of no program (--count 0) fails, one raised program judged passes
@@ -483,6 +496,13 @@ nu a b -- && no "N7: named_unjudged passed a judged list that is empty" \
   || { [ "$(grep -c '^   FAIL T [ab]: named' "$t/nu.out")" = 2 ] && ok "N7: named_unjudged: an empty judged list fails every name" || no "N7: named_unjudged, nothing judged: $(cat "$t/nu.out")"; }
 nu '# only a comment' -- a && no "N7: named_unjudged passed a list of no name" \
   || { grep -q '^   FAIL T: a named run that names nothing judges nothing' "$t/nu.out" && ok "N7: named_unjudged: a named list of no name fails" || no "N7: named_unjudged, no name: $(cat "$t/nu.out")"; }
+# named_rows NAMED FILE, the drivers' filter (judges-named-1223's review, F11): FILE's rows whose first field is a name of NAMED, NAMED
+# read as named_unjudged reads it (a note after #, a comment line), whole names, never a prefix
+printf 'a\tx\nab\ty\nb\tz\n' > "$t/nr.file"; printf 'a  # a note\n# ab\nb\n' > "$t/nr.named"
+[ "$(named_rows "$t/nr.named" "$t/nr.file" 2>&1)" = "$(printf 'a\tx\nb\tz')" ] && ok "N7: named_rows keeps the rows of the names, a note no part of a name, ab not a" \
+  || no "N7: named_rows: $(named_rows "$t/nr.named" "$t/nr.file" 2>&1 | tr '\t\n' ' |')"
+printf '# none\n' > "$t/nr.named"; [ -z "$(named_rows "$t/nr.named" "$t/nr.file" 2>/dev/null)" ] && ok "N7: named_rows of a list of no name keeps no row" \
+  || no "N7: named_rows of no name kept: $(named_rows "$t/nr.named" "$t/nr.file" | tr '\t\n' ' |')"
 
 # N8 the LLVM drivers on made-up checkouts (F7): --only filtered the corpus's list, and a name of none, or one the run could not judge,
 # was dropped unsaid; each fails by its name, before the judge (the tool) runs; a list of names it has reaches the judge
@@ -494,11 +514,16 @@ lo() { # SCRIPT ONLY-LINES -- ARGS...: bin/lib/core/SCRIPT --only of the lines o
 loj() { [ -f "$t/l-$1/tool.calls" ]; }  # whether the judge (the tool) ran
 plant "$t/l-llvm-direct" llvm-direct; plant "$t/l-llvm-native" llvm-native
 lo llvm-direct m.a -- ; loj llvm-direct && ! grep -q FAIL "$t/lo.out" && ok "N8: llvm-direct --only of a module reaches the judge" || no "N8: llvm-direct --only m.a: $(tail -2 "$t/lo.out")"
+# a line's note after # is no part of its name: the filter reads the list as named_unjudged does (judges-named-1223's review, F11)
+lo llvm-direct 'm.a  # a note' -- ; loj llvm-direct && ! grep -q FAIL "$t/lo.out" && ok "N8: llvm-direct --only of a line with a note after # reaches the judge" \
+  || no "N8: llvm-direct --only 'm.a  # a note': $(tail -2 "$t/lo.out")"
 lo llvm-direct m.a m.nosuch -- && no "N8: llvm-direct --only of a module and a name of none passed" \
   || { grep -q '^   FAIL core.kernel llvm-direct m.nosuch: named' "$t/lo.out" && ! loj llvm-direct && ok "N8: llvm-direct --only: a name of no module fails by name, nothing judged" \
          || no "N8: llvm-direct --only m.nosuch, not by name: $(tail -2 "$t/lo.out")"; }
 lo llvm-native m.a -- --census --corpus c-O0; loj llvm-native && ! grep -q FAIL "$t/lo.out" && ok "N8: llvm-native --census --only of a module reaches the census" \
   || no "N8: llvm-native --census --only m.a: $(tail -2 "$t/lo.out")"
+lo llvm-native 'm.a  # a note' -- --census --corpus c-O0; loj llvm-native && ! grep -q FAIL "$t/lo.out" \
+  && ok "N8: llvm-native --census --only of a line with a note after # reaches the census (F11)" || no "N8: llvm-native --census 'm.a  # a note': $(tail -2 "$t/lo.out")"
 lo llvm-native m.a m.nosuch -- --census --corpus c-O0 && no "N8: llvm-native --census --only of a name of none passed" \
   || { grep -q '^   FAIL core.kernel llvm-native census m.nosuch: named' "$t/lo.out" && ! loj llvm-native \
          && ok "N8: llvm-native --census --only: a name of no module fails by name, nothing counted" || no "N8: llvm-native --census m.nosuch, not by name: $(tail -2 "$t/lo.out")"; }
@@ -520,6 +545,8 @@ echo 0 > "$t/rp/test%rust%eval%a.rs/ir.status"; : > "$t/rp/test%rust%eval%a.rs/x
 tar -cJf "$d/test/rust/ir/samples.tar.xz" -C "$t/rp" . && (cd "$t/rp" && find . -type f | LC_ALL=C sort | xargs sha256sum) > "$d/test/rust/ir/samples.sha256"
 RSI_SHIM=pack lo llvm-rust test/rust/eval/a.rs -- --corpus samples; loj llvm-rust && ! grep -q FAIL "$t/lo.out" && ok "N8: llvm-rust --only of a program reaches the judge" \
   || no "N8: llvm-rust --only test/rust/eval/a.rs: $(tail -2 "$t/lo.out")"
+RSI_SHIM=pack lo llvm-rust 'test/rust/eval/a.rs  # a note' -- --corpus samples; loj llvm-rust && ! grep -q FAIL "$t/lo.out" \
+  && ok "N8: llvm-rust --only of a line with a note after # reaches the judge (F11)" || no "N8: llvm-rust --only 'test/rust/eval/a.rs  # a note': $(tail -2 "$t/lo.out")"
 RSI_SHIM=pack lo llvm-rust test/rust/eval/a.rs test/rust/eval/b.rs test/rust/eval/nosuch.rs -- --corpus samples && no "N8: llvm-rust --only of a no-build and a name of none passed" \
   || { grep -q '^   FAIL core.kernel llvm-rust test/rust/eval/b.rs: named' "$t/lo.out" && grep -q '^   FAIL core.kernel llvm-rust test/rust/eval/nosuch.rs: named' "$t/lo.out" \
          && ! loj llvm-rust && ok "N8: llvm-rust --only: a program rustc did not build and a name of none fail by name, nothing judged" \
@@ -539,6 +566,8 @@ hk() { # ONLY-LINES -- ARGS...: run_haskell ARGS --only of the lines; output in 
 }
 hk lib/A prog/p/Main -- ; [ -f "$t/hk.judged" ] && ! grep -q FAIL "$t/hk.out" && ok "N9: haskell --only of a library's module and a program's reaches the judge" \
   || no "N9: haskell --only lib/A prog/p/Main: $(tail -2 "$t/hk.out")"
+hk 'lib/A  # the one module' -- ; [ -f "$t/hk.judged" ] && ! grep -q FAIL "$t/hk.out" && ok "N9: haskell --only of a line with a note after # reaches the judge (F11)" \
+  || no "N9: haskell --only 'lib/A  # the one module': $(tail -2 "$t/hk.out")"
 hk lib/A lib/nosuch -- && no "N9: haskell --only of a name of none passed" \
   || { grep -q '^   FAIL core.kernel haskell lib/nosuch: named' "$t/hk.out" && [ ! -f "$t/hk.judged" ] && ok "N9: haskell --only: a name of none fails by name, nothing judged" \
          || no "N9: haskell --only lib/nosuch, not by name: $(tail -2 "$t/hk.out")"; }
@@ -569,6 +598,8 @@ sc() { # ONLY-LINES -- ARGS...: run_scheme ARGS --only over p1, p2 and bad (its 
     root=$t/sc work=$t/scw; run_scheme "$@" --only "$t/sc.only" ) > "$t/sc.out" 2>&1
 }
 sc p1 p2 -- ; [ -f "$t/sc.judged" ] && ! grep -q FAIL "$t/sc.out" && ok "N9: scheme --only of two programs judges both" || no "N9: scheme --only p1 p2: $(tail -2 "$t/sc.out")"
+sc 'p1  # a note' -- ; [ -f "$t/sc.judged" ] && grep -q ': 1 dumps' "$t/sc.out" && ! grep -q FAIL "$t/sc.out" \
+  && ok "N9: scheme --only of a line with a note after # dumps and judges its program (F11)" || no "N9: scheme --only 'p1  # a note': $(tail -2 "$t/sc.out")"
 sc p1 p2 nosuch bad -- --step 2 && no "N9: scheme --only of a name of none, one the step leaves out and one of no dump passed" \
   || { grep -q '^   FAIL core-kernel scheme check p2: named' "$t/sc.out" && grep -q '^   FAIL core-kernel scheme check nosuch: named' "$t/sc.out" \
          && grep -q '^   FAIL core-kernel scheme check bad: named' "$t/sc.out" && grep -q '^   no-dump bad: the expansion fails' "$t/sc.out" && [ ! -f "$t/sc.judged" ] \
@@ -577,7 +608,7 @@ mkdir -p "$t/gr/bin/lib" "$t/gr/forms/go/test"; echo 'arbace_host_exe() { echo e
 printf 'ok\ta.go\nok\tb.go\n' > "$t/gr/forms.tsv"; echo '(ns a)' > "$t/gr/forms/go/test/a.ae"
 gr() { # IDS...: run_go_run --only IDS (a has forms, b none); output in $t/gr.out, $t/gr.lowered when lowered
   rm -f "$t/gr.lowered"
-  ( eval "$(fn go_run_list "$here/bin/lib/core/go-run")"; eval "$(fn run_go_run "$here/bin/lib/core/go-run")"
+  ( eval "$(fn go_names "$here/bin/lib/core/go-run")"; eval "$(fn go_run_list "$here/bin/lib/core/go-run")"; eval "$(fn run_go_run "$here/bin/lib/core/go-run")"
     go_action() { tmo=10; args=(); }; go_importcfg() { echo cfg; }; arbace_tool() { : > "$t/gr.lowered"; return 1; }
     root=$t/gr work=$t/grw GO_CORE_FORMS=$t/gr/forms; run_go_run --run --only "$@" ) > "$t/gr.out" 2>&1
 }
@@ -587,6 +618,19 @@ gr a b && no "N9: go --run --only of a program of no forms passed" \
          && ok "N9: go --run --only: a program of no forms fails by name, its skipped row beside, nothing lowered" || no "N9: go --run --only b, not by name: $(tail -3 "$t/gr.out")"; }
 gr; s=$?; [ $s = 2 ] && grep -q '^core-kernel go --run: --only names no program' "$t/gr.out" && [ ! -f "$t/gr.lowered" ] \
   && ok "N9: go --run --only of no name: a usage error, status 2, nothing lowered" || no "N9: go --run --only of no name: status $s: $(tail -2 "$t/gr.out")"
+# a name with a glob's character is that name, never the files it matches where the run stands (judges-named-1223's review, F12): run
+# in $t/gr, whose forms and forms.tsv 'f*' matched; go --run and the round trip (run_go, the list it hands the judge)
+(cd "$t/gr" && gr 'f*') && no "N9: go --run --only 'f*' of no forms passed" \
+  || { grep -q '^   FAIL core-kernel go --run f\*: named' "$t/gr.out" && ! grep -q 'FAIL core-kernel go --run forms' "$t/gr.out" \
+         && ok "N9: go --run --only 'f*': the name itself fails by name, not the files it matches" || no "N9: go --run --only 'f*': $(grep FAIL "$t/gr.out" | head -3)"; }
+mkdir -p "$t/gr/test"
+rg() { # IDS...: run_go --only IDS in $t/gr; the ids its judge was handed in $t/rg.ids
+  rm -f "$t/rg.ids"
+  ( eval "$(fn run_go "$here/bin/lib/core/go")"; arbace_tool() { cut -f1 "$6" > "$t/rg.ids"; return 1; }
+    root=$t/gr work=$t/rgw GO_CORE_FORMS=$t/gr/forms ARBACE_GOROOT=$t/gr; cd "$t/gr" && run_go --only "$@" ) > "$t/rg.out" 2>&1
+}
+rg 'f*' a; [ "$(cat "$t/rg.ids" 2>&1 | tr '\n' ' ')" = "f* a " ] && ok "N9: go's round trip --only 'f*' a hands its judge the names themselves" \
+  || no "N9: go's round trip --only 'f*' a handed: $(cat "$t/rg.ids" 2>&1 | tr '\n' ' ')"
 cdp() { # SAMPLE: cd_prepare of a plan of tx/a.c and tx/b.c, --only both, every SAMPLEth; output in $t/cd.out
   printf 'tx/a.c\ntx/b.c\n' > "$t/cd.only"
   ( eval "$(fn cd_prepare "$here/bin/lib/core/corpus-driver")"; c_list() { mkdir -p "$1"; printf 'tx/a.c\tx\ntx/b.c\tx\n' > "$1/list.tsv"; }
@@ -624,6 +668,20 @@ mj own:a,own:nosuch && no "N10: managed-js essential --only of a name of none pa
 (cd "$d" && rm -f plan.reached && MANAGED_JS_NOBUILD=1 timeout 60 bash bin/lib/core/managed-js own --only own:a) > "$t/mj.out" 2>&1; s=$?
 [ $s = 2 ] && grep -q '^managed-js own: no --only or --list' "$t/mj.out" && [ ! -f "$d/plan.reached" ] \
   && ok "N10: managed-js own --only: a usage error, status 2 (own's list is its own)" || no "N10: managed-js own --only own:a: status $s: $(tail -2 "$t/mj.out")"
+# the options in any order, each read (judges-named-1223's review, F10: only the first was, and --list L --only ID planned all of L);
+# one it does not take a usage error before any work
+printf 'own:a\nown:ab\n' > "$d/test/js/l.txt"
+mja() { (cd "$d" && rm -f plan.reached && MANAGED_JS_NOBUILD=1 timeout 60 bash bin/lib/core/managed-js essential "$@") > "$t/mj.out" 2>&1; }
+mja --list test/js/l.txt --only own:a; [ -f "$d/plan.reached" ] && [ "$(cat "$d/.tmp/core-js/mc/essential.d/ids")" = own:a ] \
+  && ok "N10: managed-js essential --list L --only own:a runs own:a alone" \
+  || no "N10: managed-js essential --list L --only own:a: $(cat "$d/.tmp/core-js/mc/essential.d/ids" 2>&1 | tr '\n' ' '): $(tail -2 "$t/mj.out")"
+mja --list test/js/l.txt --only own:nosuch && no "N10: managed-js essential --list L --only own:nosuch passed" \
+  || { grep -q '^   FAIL managed-js essential own:nosuch: no run of' "$t/mj.out" && [ ! -f "$d/plan.reached" ] \
+         && ok "N10: managed-js essential --list L --only own:nosuch: the name fails by name, nothing planned" \
+         || no "N10: managed-js --list L --only own:nosuch, not by name: $(tail -2 "$t/mj.out")"; }
+mja --only own:a --nosuch; s=$?; [ $s = 2 ] && grep -q '^managed-js essential: no option --nosuch' "$t/mj.out" && [ ! -f "$d/plan.reached" ] \
+  && ok "N10: managed-js essential of an option it does not take: a usage error, status 2, nothing planned" \
+  || no "N10: managed-js essential --only own:a --nosuch: status $s: $(tail -2 "$t/mj.out")"
 # N11 mlir-flat run LIST on a made-up checkout: a line whose file is missing fails by name before anything is built (it ended in a
 # FileNotFoundException), a list of none fails; a list of a file there is reaches the build (the tool)
 d=$t/mf; plant "$d" mlir-flat; mkdir -p "$d/test/mlir/synth"; : > "$d/test/mlir/synth/a.mlir"

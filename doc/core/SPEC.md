@@ -30352,8 +30352,8 @@ Decisions, not ruled (built as recommended):
 
 ### 37.7 A run that names items (judges-named-1223)
 
-Main's rule: a run that names items fails for every name it did not judge, by that name, whatever the reason (no row, no
-choice, no pair, a typo, a filter, a step, a sample). A named run that judged nothing fails. A name containing "+" is a pair
+The rule, built as recommended, not ruled by the user: a run that names items fails for every name it did not judge, by that
+name, whatever the reason (no row, no choice, no pair, a typo, a filter, a step, a sample). A named run that judged nothing fails. A name containing "+" is a pair
 and is treated the same. A list of roads or families that names none is a usage error (status 2) before any work.
 
 The sweep at 901c0d2442 found judges that took the names they found and dropped the rest unsaid, each passing on the others;
@@ -30366,6 +30366,15 @@ name of NAMED that JUDGED lacks, whole names compared (never a pattern, never a 
 then, and when NAMED names nothing. A driver calls it after its own filtering and after any step or sample, against what it
 judged, so that a step, a sample or a filter cannot drop a name unsaid. Rows: N7 (a name not judged, whole names, an empty
 judged list, a named list of none).
+
+**The one reader of a list** (the second review's F11). `named_list FILE` reads a list file: each line's first word, `#` to the
+line's end and blank lines dropped. named_unjudged counts by it, and each driver's filter reads its list by it or by `named_rows
+NAMED FILE` (FILE's rows whose first field is a name of NAMED, whole names), so the filter and the count never disagree on what
+a name is. Before, five filters (haskell's, scheme's, llvm-rust's, llvm-direct's, llvm-native's census) compared the whole line,
+and `ID  # a note` was a name to the helper and a line of no module to the filter: the run failed, by the name, for a module it
+had. run_llvm, llvm-cpp, wasm_scripts, the round trip's count and llvm-native's run read their lists the same way now. Rows: N7
+(named_rows), and a line with a note after `#` judged and passing in N3 (wasm_scripts, the round trip), N8 (llvm-direct,
+llvm-native's census, llvm-rust) and N9 (haskell, scheme).
 
 - **arm64's meaning** (arbace.kernel.asm.arm64-judge, §47): a named run fails each record or pair it judged nothing of, with its
   reason: no row, no choice (the record's own reason, the pinned ones too), no exclusive pair of that name, no block of it
@@ -30392,19 +30401,24 @@ judged list, a named list of none).
   name before anything is planned (the planner made a missing one "the script does not read" on both sides, and they agreed);
   its testsuite lines go through wasm_scripts. Rows: N10.
 - **managed-js essential --only ID,...**: whole IDs of its list, never a regex (`own:a` matched `own:ab`); one the list lacks
-  fails by name before the plan, and `own` takes no --only (status 2). Rows: N10. The plan's runs are held to the names
+  fails by name before the plan, and `own` takes no --only (status 2). Rows: N10. Its options are read in any order, each
+  once with its value, and an argument it does not take is a usage error (status 2) before any work (the second review's F10:
+  only the first was read, and `--list L --only ID` planned all of L and never named ID). Rows: N10. The plan's runs are held to the names
   as well (named_unjudged after the plan); no row of N plants a plan that lacks one.
 - **haskell, haskell --run, scheme, go --run** (bin/lib/core's haskell, haskell-run, scheme, go-run): a name of none fails by
   name before the judge (the plan, the lowering), and so does one the step leaves out (haskell's, haskell --run's, scheme's)
   and one not judged: scheme's of no dump, its no-dump row printed; go --run's of no forms, its skipped row printed (the same
   check fails one of an action not run or of a command, no row of its own). go --run --only of no name is a usage error
-  (status 2). Rows: N9.
+  (status 2). Rows: N9. go --run's names, and those of go's round trip (bin/lib/core/go), are split on blanks and never
+  expanded as a pattern (the second review's F12: an unquoted `$only` made `f*` the files it matched where the run stood). Rows:
+  N9.
 - **asm-flat**: a mach-flat table whose `:sample` names a program `:programs` lacks is refused before anything is built.
   Controls in `check`: `unsampled-problem` (the function, a program taken out and a name of none planted) and `sample-refused`
   (check itself, on the table written again with its :sample a name of none, must throw a table's refusal by that name).
 - **asm-flat-real --only**: a name of no case of CASES fails by name. Row: N4.
 - **bound-diff**: `--seeds` naming no seed (`2-1`), `--families` naming none or a family that does not exist, `--roads` naming
-  none or a road that does not exist, are refused by name (status 2) before anything is made. Rows: N5. Its verdict,
+  none or a road that does not exist, are refused by name (status 2) before anything is made, and so are seeds of no form of
+  `A-B`, `A` or `A,B,...` (the second review's F13: `--seeds 3-` ended in seq's error under `set -e`, status 1). Rows: N5. Its verdict,
   `bd_verdict`, fails a run that judged no program, by its words. Rows: N5, the function run on the counts; the run reaches it
   only through a batch, and no batch is empty, since seeds and families of none are refused.
 - **flat-diff** (§54): a family whose generator wrote no list of seeds fails by the family's name, a family of no program judged
@@ -30424,7 +30438,9 @@ at both are its positive controls (a run of names it has reaches its judge; a fa
 the review fail at 354097d1bc too, but for those controls and the rows of a cure the branch already had there (the round
 trip's --only of a script of none, mlir-flat run's two), which replace a row that read the source or add one where a run was
 the only probe. The judges' controls `named-main` and `sample-refused` fail under a mutant each (the names dropped from -main's
-verdict; check's throw removed), and N5's verdict of no program under the review's (the guard's failure made a pass).
+verdict; check's throw removed), and N5's verdict of no program under the review's (the guard's failure made a pass). The rows
+added after the second review (F10 to F13) fail at 89fcfba32c (the branch with main merged, its drivers e76bcbbb44's), 16 of
+17; the one that passes there is named_rows' list of no name, which keeps no row (a guard: the helper did not exist).
 
 ## 38. Provenance across the stages (core-prov-1222)
 
