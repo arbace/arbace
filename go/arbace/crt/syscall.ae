@@ -184,7 +184,7 @@ chldInfo is the pending SIGCHLD's SigInfo.
     ^{:tag bool :doc "ownWake says Wake is crt's own, made for ITIMER_REAL and the children's ends (hostWake: ci's), not a machine's (rv64i's, a64i's).\n"} ownWake
     ^{:tag (map int (* childProc))} procs
     ^{:tag (slice int) :doc "kids is procs's pids in the order they were made (child), as Linux's children list (wait-both-ended-run).\n"} kids
-    ^{:tag (chan bool) :doc "reaped has a token when a child's host wait (childProc's wait) has ended: wait4(-1)'s wake.\n"} reaped
+    ^{:tag (chan bool) :doc "reaped is closed when a child's host wait (childProc's wait) has ended: wait4(-1)'s wake (under endMu).\n"} reaped
     ^{:tag int} nextFake
     ^{:tag (array 16 (array 2 uint64)) :doc "rlims is the resource limits, each its soft and its hard one (prlimit).\n"} rlims
     ^{:line 99 :tag time/Time} start))
@@ -2343,10 +2343,12 @@ first bytes are not kept), MADV_REMOVE, the memory-failure and the guard advices
 
 
 (go/method prlimit "prlimit is prlimit64(2), and getrlimit and setrlimit with it: the limit at new (0: none) set, the one before it stored at old
-(0: nowhere), in Linux's order (EFAULT, ESRCH, EINVAL for a resource past the last and for a soft limit above the hard one). crt
+(0: nowhere), in Linux's order (EFAULT, ESRCH, EINVAL for a resource past the last and for a soft limit above the hard one, EPERM
+for a hard limit above the one it has, as for one without CAP_SYS_RESOURCE). crt
 keeps what it can and shows it again: RLIMIT_NOFILE, which binds the descriptors (alloc), and the limits that bind nothing a crt
-program does (a core file's size, the locked memory's, which root passes). A soft limit crt would not enforce (the processor time,
-a file's size, the data's, the stack's, the address space's) is EOPNOTSUPP unless it is the one it has, and so are a child's
+program does (a core file's size, the locked memory's, which root passes; the stack's from crt's own size up, which a program
+raises before a deep recursion: crt's bound of calls stays what ends it). A soft limit crt would not enforce (the processor time,
+a file's size, the data's, a stack below crt's, the address space's) is EOPNOTSUPP unless it is the one it has, and so are a child's
 limits; a child does not get the program's (crt-silent-1223: every call answered 0, the new limit dropped).
 " ^int64 [^{:tag (* Sys)} s ^int pid ^uint64 res ^uint64 new ^uint64 old]
   (let [m (.-M s)
@@ -2366,7 +2368,10 @@ limits; a child does not get the program's (crt-silent-1223: every call answered
     (let [l (addr (aget (.-rlims s) res))
           was (deref l)]
       (when (!= new 0)
-        (when (!= cur (aget was 0))
+        (when (> most (aget was 1))
+          (return (- ePERM)))
+
+        (when (and (!= cur (aget was 0)) (not (and (== res rlimitStack) (>= cur StackSize))))
           (switch res
             (case [0 1 2 rlimitStack 9] ; RLIMIT_CPU, RLIMIT_FSIZE, RLIMIT_DATA, RLIMIT_AS
               (return (- eOPNOTSUPP)))))

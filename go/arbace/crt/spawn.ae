@@ -11,14 +11,15 @@
     [syscall "syscall"]])
 
 (go/type forkState
-  "forkState is the parent's state while a vfork child runs: its descriptors, signal actions, mask, pending signals and directory.\n"
+  "forkState is the parent's state while a vfork child runs: its descriptors, signal actions, mask, pending signals, directory\nand resource limits.\n"
   (struct
     ^{:tag (map int (* sysFd))} fds
     ^{:tag (array 65 (array 4 uint64))} actions
     ^uint64 mask
     ^uint64 pending
     ^uint64 own
-    ^string cwd))
+    ^string cwd
+    ^{:tag (array 16 (array 2 uint64))} rlims))
 
 (go/type SpawnExec "SpawnExec is the panic of a vfork child's successful execve: the host process's pid.\n" (struct ^int Pid))
 
@@ -91,7 +92,7 @@ reference counted once more) and no pending signal, as copy_process: an action t
 (sigchld-run: posix_spawn's child sets a handled signal's to SIG_DFL).
 " ^{:tag (* forkState)} [^{:tag (* Sys)} s]
   (let [(values own _) (.ownQ s nil)
-        st (addr (lit forkState :fds (.-fds s) :actions (.-actions s) :mask (.-mask s) :pending (.-pending s) :own @own :cwd (.-cwd s)))
+        st (addr (lit forkState :fds (.-fds s) :actions (.-actions s) :mask (.-mask s) :pending (.-pending s) :own @own :cwd (.-cwd s) :rlims (.-rlims s)))
         nf (make (map int (* sysFd)))]
     (range [fd e (.-fds s)]
       (inc! (.-refs (.-of e)))
@@ -113,6 +114,7 @@ reference counted once more) and no pending signal, as copy_process: an action t
   (let [(values own _) (.ownQ s nil)]
     (set! (values (.-pending s) @own) (values (.-pending st) (.-own st))))
   (set! (.-cwd s) (.-cwd st))
+  (set! (.-rlims s) (.-rlims st))
   (set! (.-inChild s) false))
 
 (go/method ChildExited "ChildExited records a vfork child that exited before its exec: a pid wait4 answers with code.\n" ^int [^{:tag (* Sys)} s ^int code]
@@ -289,14 +291,16 @@ child forgotten once it ended; ECHILD when SIGCHLD's action left none to wait fo
     (return (conv int64 (.-pid c)))))
 
 (go/method wait4 "wait4(pid, status, options): a child process's end (WNOHANG: 0 while it runs); pid -1 any child, the eldest of those ready
-(do_wait over every child, in their list's order; the reading of crt-signals-1223's wait-any.c), or the first to end (reaped's
-token). Without WNOHANG the host's wait4 runs on a goroutine of its own (startWait) while the thread waits as a pipe's read does
-(awaitIO): the other threads run, and a signal ends the wait, -ERESTARTSYS (EINTR after a handler without SA_RESTART, else made
+(do_wait over every child, in their list's order; the reading of crt-signals-1223's wait-any.c), or the first to end (reaped).
+Without WNOHANG the host's wait4 runs on a goroutine of its own (startWait) while the thread waits as a pipe's read does (awaitIO):
+the other threads run, and a signal ends the wait, -ERESTARTSYS (EINTR after a handler without SA_RESTART, else made
 again: SyscallSig), the host's wait kept for the restarted call (the reading's F3) - but not when a child waited for is ready by
 then, its own SIGCHLD's case: Linux's do_wait looks at the children again before it looks for a signal.
 " ^int64 [^{:tag (* Sys)} s ^int64 pid ^uint64 status ^int options]
-  (let [intr false]
+  (let [intr false
+        any (.reapedCh s)]
     (while true
+      (set! any (.reapedCh s)) ; taken before the children are looked at: an end after this closes it
       (.look s) ; a child gone by itself, or another's SIGCHLD: the wait is interrupted before it begins
       (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
         (set! intr true))
@@ -323,21 +327,23 @@ then, its own SIGCHLD's case: Linux's do_wait looks at the children again before
             (.startWait s c options)))
         (let [op (.-wait (aget cs 0))]
           (when (== pid -1)
-            (set! op (addr (lit ioOp :done (.reapedCh s)))))
+            (set! op (addr (lit ioOp :done any))))
           (set! intr (not (.awaitIO s op true)))))))
   0)
 
-(go/method reapedCh "reapedCh is Sys.reaped, made at its first use.\n" ^{:tag (chan bool)} [^{:tag (* Sys)} s]
+(go/method reapedCh "reapedCh is Sys.reaped, made at its first use, and after each close (startWait).\n" ^{:tag (chan bool)} [^{:tag (* Sys)} s]
+  (.Lock (.-endMu s))
+  (defer (.Unlock (.-endMu s)))
   (when (== (.-reaped s) nil)
-    (set! (.-reaped s) (make (chan bool) 1)))
+    (set! (.-reaped s) (make (chan bool))))
   (.-reaped s))
 
-(go/method startWait "startWait starts the host's blocking wait4 for the child c on a goroutine of its own (childProc's wait), reaped given a token
-at its end; an ended child is taken only once its end is noted (childEnded), so that no SIGCHLD is lost.
+(go/method startWait "startWait starts the host's blocking wait4 for the child c on a goroutine of its own (childProc's wait), reaped closed at
+its end, for every thread that waits for any child (wait-any-threads: a token there woke one, and the other never ended); an ended
+child is taken only once its end is noted (childEnded), so that no SIGCHLD is lost.
 " [^{:tag (* Sys)} s ^{:tag (* childProc)} c ^int options]
   (let [op (addr (lit ioOp :done (make (chan bool))))
-        opts (bit-and-not options syscall/WNOHANG)
-        ch (.reapedCh s)]
+        opts (bit-and-not options syscall/WNOHANG)]
     (set! (.-wait c) op)
     (go ((fn []
         (when [(values code _ err) (hostWaitid (.-pid c) opts)] (and (== err nil) (<= code 3))
@@ -346,9 +352,11 @@ at its end; an ended child is taken only once its end is noted (childEnded), so 
           (set! (.-n op) r)
           (set! (.-err op) err)
           (close (.-done op))
-          (select
-            (case (>! ch true))
-            (default))))))))
+          (.Lock (.-endMu s))
+          (when (!= (.-reaped s) nil)
+            (close (.-reaped s))
+            (set! (.-reaped s) nil))
+          (.Unlock (.-endMu s))))))))
 
 (go/method killChild "killChild is kill(2) of a child process; false when pid is none of them.\n" [^{:tag (* Sys)} s ^int pid ^int sig] :results [int64 bool]
   (let [c (aget (.-procs s) pid)]

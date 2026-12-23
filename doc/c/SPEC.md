@@ -2643,8 +2643,18 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   budget every 1024 (ci's `EdgeTurns`): a tight loop of 2e7 turns on the interpreter, 10 runs each on a host at load 11, took
   43.6 ns a turn before and 45.7 after with no thread or timer, 44.4 and 46.7 with `Watch` set (+5% both; counting each turn
   against the budget had cost +17%), accepted for the interpreter (the coordinator, 2026-12-23); compiled by cf2g with a
-  thread (its Go counts), 1.01 ns a turn without the count and 0.97 with it (no difference past the noise). The limits:
-  `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt raises nothing by the processor time; Linux keeps them); a signal reaches a
+  thread (its Go counts), 1.01 ns a turn without the count and 0.97 with it (no difference past the noise). The native code
+  of the core's emitter (flatrun --native) counts too: a back edge's poll that runs out yields to Go (CR12-P9), and that yield is
+  its `pollBudget` back edges (16384), each counted against the budget as the interpreter counts its own (`ci.BackEdges`), so a
+  native spin is preempted after as many back edges as an interpreted one (atomic-spin-1223: a C11 spin on `atomic_load` and an
+  `atomic_flag` lock held across a call ended on every route but the native one). `CI_BACKEDGES=off` counts none, the control:
+  test/core/kernel/spin-atomic.c's spins (`bin/core-kernel native-sample --only spin`, on the evaluator and natively) end under
+  the count; without it, `CI_BACKEDGES_FAULT=N` ends a run by a named fault once N times `EdgeTurns` back edges went uncounted
+  while a thread or a timer could run (SIGALRM's 142, "a spin past its budget: M back edges uncounted"), so each control says why
+  it ended rather than meeting a timeout; every case that waits on another thread or a signal is controlled on both routes (a
+  leaf's spin has its call, an uncontended CAS loop nothing to wait for). The limits:
+  `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt raises nothing by the processor time; Linux
+  keeps them); a signal reaches a
   computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
   (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the deadlock fault, 134 (one thread with no timer
   armed and no child; several, the scheduler's), and with a child it waits on. `wait4`
@@ -2668,16 +2678,18 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   does, and `MADV_DONTNEED` makes private anonymous pages read as zeros, keeps a shared mapping's bytes and gives a file's
   mapping the host's own answer (madvise-dontneed-run); the other advices change no byte. `setrlimit` and `prlimit64` keep a
   limit that binds nothing a crt program does and `RLIMIT_NOFILE`, which binds the descriptors, and `getrlimit` shows them
-  (rlimit-set-run). A handler's `si_pid` and `si_uid` are the program's own for `kill`, `tkill` and a `SIGPIPE`
+  (rlimit-set-run), a `vfork` child's its own (child-rlimit-run); a hard limit raised is `EPERM`, as for a program that is not root's.
+  `RLIMIT_STACK`'s soft limit from crt's own size up to the hard one is kept and shown, answer 0, since programs raise it before a
+  deep recursion (rlimit-stack-run), and binds nothing: a named limit, ci's own bound of calls stays what ends a run. A handler's `si_pid` and `si_uid` are the program's own for `kill`, `tkill` and a `SIGPIPE`
   (handler-pid-run); the four ids are the host's, as whom the files are opened (ids-files-run; they were 0 whoever ran it).
   `CLOCK_TAI` and `CLOCK_REALTIME_ALARM` are the host's clocks, 10 is none, and a clock that has no sleep says `EOPNOTSUPP`
   (clocks-kinds-run). `open` gives the host `O_SYNC`, `O_DSYNC`, `O_DIRECT` and `O_NOATIME`, `F_SETFL` `O_APPEND`, `O_DIRECT`
   and `O_NOATIME`, and a new file's mode its set-id and sticky bits, less the program's umask alone (open-given-run; `F_GETFL`
-  showed the flags and the file had none). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
+  showed the flags and the file had none). A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
   closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
-  (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_STACK`,
-  `RLIMIT_AS`), `MADV_DONTNEED` of static data (its first bytes are not kept), an `mremap` that grows a file's mapping (mremap-file-run;
-  it gave a private copy, zeros past its end),
+  (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_AS`, a
+  `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept), an `mremap` that
+  grows a file's mapping (mremap-file-run; it gave a private copy, zeros past its end),
   `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
   `prlimit64`. The limits: a child process does not get the program's resource limits; under `ci run` a terminal's size is
   asked of the standard input and error alone, the output's writer being ci's own buffer; `tcgetattr` is `ENOTTY`.
@@ -2886,6 +2898,11 @@ and `FistU64`), which cf2g's programs, the core's evaluator (the flat table's `w
 | `unsigned short` | 32, its low 16 bits | 32, its low 16 bits |
 | `signed char`, `unsigned char` | 32, its low 8 bits | 16, its low 8 bits |
 | `_Bool` | `x != 0` | `x != 0` |
+| `_BitInt(N)`, N at most 64 | its container's row (`char` to 8, `short` to 16, `int` to 32, `long` above), its low N bits | the same (a `_Float128`: 64 bits for every N, below) |
+
+`_BitInt(N)`'s row since op-corners-1223: the table answered 32 for each of them, and `(_BitInt(40))1e10`, a value it holds,
+was `INT_MIN` (test/c/run/bitint-of-float.c). Past N bits gcc leaves the container's bits (`(_BitInt(5))1000.0` is -24), ci wraps
+to N; C defines neither.
 
 So `(short)40000.0L` is -32768 where `(short)40000.0` is -25536, `(long long)-9223372036854775809.0L` and `(long long)1e4000L`
 are `LONG_MIN`, `(int)9223372036854774784.0L` is `INT_MIN`. Until then a long double's conversion was crt's `Uint64` (the
