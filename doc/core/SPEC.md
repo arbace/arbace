@@ -93,6 +93,14 @@ reader of an operation (`opReader`, §35.9) stays, held to this one (`flatrun --
 | `nil`, `true`, `false` | | nil, the booleans |
 | between forms | whitespace, `,`, `; ...` to the line's end | nothing |
 
+Where it reads otherwise than Clojure's reader (abfc's reading of d4c04d0a8e; each as the old readers read it, but the last):
+`0777` is 777 (Clojure's octal 511); `'x`, `@x`, `^x` and the like are symbols (no reader macro is read); a raw NUL byte is a
+symbol's; by default an integer of 64 bits unsigned is wrapped and `N` dropped (Clojure's a BigInt); with number tokens `1abc` is
+a `Num` (Clojure refuses it); and a word ends at `;`, the rest of the line a comment, as Clojure reads it, in every world (main,
+12-23, a stated change: corejs's, corepy's and corehs's own readers took `a;b` as one symbol; no committed unit holds one, and the
+printer writes no such name). A map's keys are compared through a Go map of their texts past the first eight, so that a map of
+many keys reads in time linear in them (16,000 keys in under 2 s, coreread's TestManyKeys).
+
 A refusal is one set of words in every world: `WORLD: offset K: WHY`, K the byte offset in the unit's text (a form unclosed at its
 opener, a map's odd count at its `}`, a key twice at the second). The words: `an unclosed list|vector|set|map|string`, `an unexpected
 ")"`, `a map's key TEXT twice`, `a map's key that is no keyword: TEXT`, `a map of an odd number of forms`, `a number that is no integer

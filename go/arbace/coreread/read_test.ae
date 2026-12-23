@@ -3,7 +3,7 @@
 (in-ns 'go.arbace.coreread)
 
 (go/file "read_test.go"
-  :imports [[strings "strings"] [testing "testing"]])
+  :imports [[strconv "strconv"] [strings "strings"] [testing "testing"] [time "time"]])
 
 (go/type readCase "readCase is a text, the options it is read with, and what comes of it: the forms' canonical text, one a line, or the
 refusal's words.\n" (struct
@@ -24,6 +24,10 @@ refusal's words.\n" (struct
                 :want "nil\ntrue\nfalse\n:k\ns\n\"a\\n\\\"b\\\\\"\n#{1 2}\n[]\n()")
   (lit readCase :name "a pair of surrogates, one scalar value" :opts anyKeys :text "\"\\uD83D\\uDE00\"" :want "\"😀\"")
   (lit readCase :name "a lone surrogate, WTF-8" :opts anyKeys :text "\"a\\uD800b\"" :want "\"a\\xed\\xa0\\x80b\"")
+  (lit readCase :name "the printer's escape of a lone surrogate beside a string's own backslash, u, D, 8, 0, 0 (main, 12-23): told apart" :opts anyKeys
+                :text "\"a\\uD800b\\\\uD800\"" :want "\"a\\xed\\xa0\\x80b\\\\uD800\"")
+  (lit readCase :name "a ; inside a word ends it, as Clojure's reader reads it, for every world (main, 12-23; corejs's, corepy's and corehs's own readers took a;b as one symbol)" :opts p
+                :text "[a;b c\nd]" :want "[a d]")
   (lit readCase :name "any keys, each once" :opts anyKeys :text "{:widths {2 [37] 3 [30]} :flags {[:data 0] 1 [:elem 0] 2 [:imports] 3}}"
                 :want "{:widths {2 [37] 3 [30]} :flags {[:data 0] 1 [:elem 0] 2 [:imports] 3}}")
   (lit readCase :name "a number's token" :opts p :text "[18446744073709551616N 1.5 1/2]" :want "[18446744073709551616N 1.5 1/2]")
@@ -109,3 +113,30 @@ refusal's words.\n" (struct
       (let [(values _ err) (BlockArgs (aget fs (+ i 5)))]
         (when (or (== err nil) (!= (.Error err) want))
           (.Errorf t "%d: %v, not %q" (+ i 5) err want))))))
+
+(go/func TestManyKeys "TestManyKeys: a map of 16,000 keys, integers or keywords, is read in a time linear in them (abfc's reading of
+d4c04d0a8e: the integer keys took 18.2 s when each key's text was made again for every later key), and a key twice at its end is
+still refused, at its offset.\n" [^{:tag (* testing/T)} t]
+  (range [_ kw (lit (slice bool) false true)]
+    (let [^{:tag strings/Builder} b (zero strings/Builder)
+          n 16000]
+      (.WriteString (addr b) "{")
+      (for [i 0] (< i n) (inc! i)
+        (when kw
+          (.WriteString (addr b) ":k"))
+        (.WriteString (addr b) (+ (strconv/Itoa i) " 1 ")))
+      (let [text (+ (.String (addr b)) "}")
+            start (time/Now)
+            (values fs err) (Read "w" text)
+            took (time/Since start)]
+        (when (or (!= err nil) (!= (len fs) 1) (!= (len (.-K (assert Map (aget fs 0)))) n))
+          (.Fatalf t "keywords %v: %v" kw err))
+        (when (> took (* 2 time/Second))
+          (.Errorf t "keywords %v: %d keys read in %v, not under 2 s" kw n took))
+        (let [^string k "3"]
+          (when kw
+            (set! k ":k3"))
+          (let [(values _ err2) (Read "w" (+ (.String (addr b)) k " 1}"))
+                want (+ "w: offset " (strconv/Itoa (len (.String (addr b)))) ": a map's key " k " twice")]
+            (when (or (== err2 nil) (!= (.Error err2) want))
+              (.Errorf t "keywords %v: %v, not %q" kw err2 want))))))))
