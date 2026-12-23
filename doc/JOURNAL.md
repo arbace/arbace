@@ -1543,3 +1543,14 @@ The fourth step of Wasm on the core's flat dialect (doc/core/SPEC.md §22.17). O
 - Two rows of the controls were stale since earlier landings (chain-frames, no-sat) and are cured.
 
 A non-author review of 49 verdicts of its own found nothing wrong. Owed: core-wasm-flat whole on amd64 (in the final proofs). Decisions CR11-W43 to W46 are built as recommended, not ruled.
+
+## 2026-12-23 04:51 UTC: C's runtime answers a fault, a full pipe and a signal as Linux does (crt-prot-1223)
+
+crt (go/arbace/crt, doc/c/SPEC.md §12.1) is the system under every C program we run, evaluated or compiled. What it answered otherwise than Linux, found by reviews and asked of Linux itself with gcc 15.2 (18 programs, each at -O0 and -O2):
+
+- **Memory has protections:** a system call given memory that is not mapped, or not writable, answers EFAULT, and a write that meets the fault half way counts what it wrote. One case differs still and is recorded as a known difference: a write that faults into a pipe that already holds bytes (904 in Linux, 4096 here); its cure is built on the next branch.
+- **Descriptors:** O_NONBLOCK is the open file's, shared with a child; a pipe's end, an empty read, poll and writev answer as the kernel does; a child gets the descriptors its file actions name.
+- **Signals:** the mask and the pending set are a thread's own, inherited by a new thread and swapped in by ppoll; a signal to the process goes to a thread that does not block it; SIGPIPE goes to the thread that wrote.
+- Named, not cured: a handler for another thread's signal runs on the sender's thread, sigsuspend and its kind answer ENOSYS, a signal does not end another thread's wait.
+
+Three non-author rounds; 14 mutants, each failing a row but one that no program through musl can show (named in the text). At the merge on amd64 its 18 rows pass on the evaluator and compiled. Owed: the Rust test segfault-no-out-of-stack, which needs the lowered std made at this head, and C's corpora whole.
