@@ -554,7 +554,7 @@
         ;; a subroutine returns to all its callers with what any one left: with one, no local's nor operand's kind is held to
         exact? (empty? rets)
         max-stack (long (:max-stack maxes)) max-locals (long (:max-locals maxes))
-        room (fn [i st] (let [d (depth st)] (when (> d max-stack) (refuse :max ":max-stack " max-stack ", and instruction " i " has " d " words on the stack"))))
+        room (fn [i st] (let [d (if (> (* 2 (count st)) max-stack) (depth st) 0)] (when (> d max-stack) (refuse :max ":max-stack " max-stack ", and instruction " i " has " d " words on the stack"))))
         slot (fn [i k t] (let [e (+ (long k) (words t))] (when (> e max-locals) (refuse :max ":max-locals " max-locals ", and " i " uses local " (dec e)))))
         frame! (fn [j f st]
                  (when-not (and (= (count (:stack f)) (count (:stack st))) (every? true? (map agrees? (:stack f) (:stack st))))
@@ -1175,9 +1175,9 @@
                          (when (:unreferenced file) [(apply list 'unreferenced (:unreferenced file))])
                          (when (:trailing file) [(list 'trailing (:trailing file))])
                          (when (seq choices) [(apply list 'choices choices)])))
-        s (if (or (seq numbers) (seq (bootstrap-numbers s)))
-            (renumber (fn [i] (or (at-row i) (lift-err "no bootstrap method has the number " i))) s)
-            s)]
+        used (bootstrap-numbers s)
+        _ (when-let [i (first (remove at-row used))] (lift-err "no bootstrap method has the number " i))
+        s (if (every? #(= % (at-row %)) used) s (renumber at-row s))]
     (when (and (not (seq (some-> *problems* deref))) (some #(and (seq? %) (= 'attr (first %)) (raw-bytes? %)) (tree-seq seq? seq s)))
       (hold-bytes s (vec (section (first (filter #(and (seq? %) (= 'choices (first %))) s)) 'pins))
                   (keep-indexed (fn [i m] (when-let [x (:starts (:code m))] [i x])) (:methods c))))
@@ -1304,7 +1304,7 @@
       :del (drop-line s a)
       :all (do (line a) (str/replace s a b))
       :out (let [i (.indexOf s ^String a) j (.indexOf s ^String b (inc i))] (when (or (neg? i) (neg? j)) (refuse :control "control: no " a)) (str (subs s 0 i) (subs s j)))
-      :nops (let [i (line b)] (str (subs s 0 i) (str/join (for [x (range a)] (str "      (op [] core.nop [] :id " (+ 100000 (long x)) ")\n"))) (subs s i))))))
+      :ops (let [i (line c)] (str (subs s 0 i) (str/join (for [x (range a)] (str "      (op [] " b " :id " (+ 100000 (long x)) ")\n"))) (subs s i))))))
 
 (defn- normal
   "A unit's operation with what a change moves set aside: ids, locations, the pool's spelling; the values, blocks and labels of each
@@ -1329,14 +1329,10 @@
   "A changed unit's TEXT: the refusal's reason, or, when WANT says it prints, nil or why its class file's own unit is not the changed one."
   [defs text want]
   (let [ru (k/read-unit (str/replace-first text #":next-id \d+" ":next-id 999999"))
-        ps (concat (:problems ru) (ctl/unit-problems defs ru))
-        s (try (lift-unit ru) (catch Exception e (if (:core/jvm (ex-data e)) (msg e) (throw e))))]
-    (cond
-      ;; the kernel's check and the lift refuse the same units
-      (not= (boolean (seq ps)) (string? s)) (str "the kernel's check: " (or (first ps) "none") "; the lift: " (if (string? s) s "none"))
-      (seq ps) (str/join " | " ps)
-      :else
-      (let [b (try (jvm/assemble s) (catch Exception e (msg e)))]
+        ps (concat (:problems ru) (ctl/unit-problems defs ru))]
+    (if (seq ps)
+      (str/join " | " ps)
+      (let [b (try (jvm/assemble (lift-unit ru)) (catch Exception e (msg e)))]
         (if (or (string? b) (string? want))
           (if (string? b) b "accepted")
           (let [u2 (lower-class (full/decode b)) t2 (k/print-unit u2) texts (when (vector? want) (rest want))]

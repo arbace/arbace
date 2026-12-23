@@ -26647,13 +26647,20 @@ into one unit and printed back to the same bytes. `arbace.kernel.jvm`, over repr
 
 One `unit.java`: `:name` the class, `:methods [[CLASS NAME+DESC] ...]` one per region, `:classes [DECL]` as §24.22's with more keys, and
 `:classfile`, the file's own: `:major :minor :magic :attrs :unreferenced :trailing`, and the producer's choices `:method-order` and `:pins`
-(the constant pool's order where it is not the assembler's).
+(the constant pool's order where it is not the assembler's); `:none`, the numbers by which the file names bootstrap methods it does not have.
 
 - Classes are named as `Class.getName` does, members `C/m`, descriptors as the file has them.
 - A field and a method carry `:attrs`, repr/jvm's symbolic forms in the file's order; `(Code)` holds the code's place.
-- A method's code is its region and `:code {:max-stack :max-locals :attrs :end}`. The debug tables stand in `:attrs` as they are and name
-  instructions by label: `:label L3` on the operation, `:end L9` the code's end. `(StackMapTable)` holds that table's place.
+- A method's code is its region and `:code {:max-stack :max-locals :attrs :end}`. The debug tables stand in `:attrs` and name
+  instructions by label: `:label L3` on the operation, `:end L9` the code's end; and a local as the operations do, `{:local 2}`.
+  `(StackMapTable)` holds that table's place.
 - `:code {:kept [CLASS WHY] :form F}`: a method with no form here (§43.3), F its Code as repr/jvm's forms. It has no region.
+- What the file names by its place in a list is named by itself: a method in `:method-order` by its name and descriptor; in a type annotation
+  an interface (0x10) and an exception (0x17) by its name, `["C" 1]` the second of one name, `{:none 5}` one the file does not have. A bootstrap method's
+  row in `:classfile`'s `:attrs` is `[HANDLE ARGS I]`, I the number `:bootstrap I` and `[:dynamic I ...]` name it by; an exception table row
+  is named by its number in `:rows`, by a type annotation (0x42) too. In a file just read I and the row's number are their places, from 0.
+- A class with an attribute repr/jvm does not know, `(attr NAME (hex ...))`, has every entry of its pool in `:pins`, and `:code` with one has `:starts`,
+  the instructions' offsets: the bytes may hold indices and offsets that nobody here can change.
 - A string UTF-8 cannot hold (a surrogate alone) is `(mutf8 HEX)`.
 
 ### 43.2 The operations
@@ -26695,12 +26702,43 @@ that are new on the others are listed here.
 The lift takes the operations in order, keeps the stack of values, and refuses by name an operation whose operands are not the stack's top,
 a branch that does not pass the stack, and a fall that is not into the next block.
 
-| class | when | what happens |
+**What a pass answers for.** A unit that a pass or a hand has changed prints the class file it says, or is refused with a reason: nothing in it is
+cut, passed over or printed stale. Whatever a change elsewhere can make wrong is one of three:
+
+- **Derived**, the pass need not touch it: the instructions' encodings, offsets, a switch's padding, jumps' widths (but a stated `:enc` or `:pad`, below);
+  the constant pool; the attributes' lengths; the exception table, from the prompts; a frame's form; the numbers that bootstrap methods, exception table rows, interfaces
+  and exceptions are printed as. `:pins` and `:method-order` are the pool's spelling and no condition: they hold while they fit, and
+  a pin that does not, a method gone or a method more gives way.
+- **Named**, the pass changes it where it stands: instructions by label, locals by `{:local N}` in the tables as in the operations, bootstrap methods and
+  exception table rows by their numbers (taking one out renumbers nothing), methods, interfaces and exceptions by their names. A name that is not there is refused.
+  Who renumbers a local changes `{:local N}` wherever it stands: that a table still names a slot which now holds something else is not seen.
+- **Refused** where it no longer fits what the operations say:
+  - a number that its field cannot hold (repr/jvm's writers, each field with its range), more than 65535 bytes of code, a branch that does not reach;
+  - `:max-stack` and `:max-locals` below what the code needs (above is the file's own choice);
+  - a frame that does not hold what reaches it, on the stack or in a local, for a branch, a fall or an exception; and in a class of version 51 and more, or of
+    version 50 whose code has a StackMapTable, a branch's target, a handler or the code after a jump with no frame (JVMS 4.10);
+  - a block's argument whose type is not what the code before gives; types that do not meet; an operand, a local or a method's result of another kind;
+  - a successor in a region that is not around the operation; a prompt's `:rows` not ascending with `:catch`, or not before those of the prompt around it; rows
+    with a gap or that cross;
+  - `:kind`, the unit's `:name`, a `ret`'s successors that differ from what they repeat;
+  - a stated `:pad` or frame form that no longer fits; an attribute of unknown bytes when the pool or the instructions have moved;
+  - a key, a region, a result or a successor that nothing here knows, on an operation, `:code`, `:classfile` or a declaration.
+
+All of it but what is known only in printing (the numbers' ranges, the reach of a branch, padding) is the kernel's check too: `arbace.kernel.control/unit-problems`
+asks `arbace.kernel.jvm/problems` of a class file's unit. What is held to are kinds: int, long, float, double, reference, uninitialized. Whether a class is
+assignable to another, whether a member exists or may be used, is the JVM's verifier's to say, as is all that a method with `jsr` leaves in its locals.
+
+**Kept as an item.** The lowering holds a file's own code to the same, and a method that does not fit is kept as repr/jvm's forms and printed unchanged. The class says
+what the forms here do not hold; it does not say that the code is wrong: the JVM runs some of it.
+
+| class | when | legal code among it (run on the JVM) |
 |---|---|---|
-| `row-order`, `crossing`, `range` | a row before a row of a range inside its own; two ranges that cross; an empty range | the method is kept as an item |
-| `stack`, `frame`, `falls-off`, `jsr` | code the JVM's verifier refuses | the method is kept as an item |
-| `name`, `desc`, `operand` | a name with a dot, a descriptor that is none | kept, or the class refused when it is the class's own |
-| `no-symbolic`, `unreadable` | repr/jvm's refusals | the class is refused |
+| `row-order`, `crossing`, `range` | a row before a row of a range inside its own; two ranges that cross; an empty range | `row-order` (legal.ae `lateinner`) |
+| `stack`, `falls-off` | the stack does not add up; the code runs off its end | in version 49, where no path comes (`deadunder`, `deadend`); a subroutine that drops its return address (`jsr-pop`) |
+| `frame`, `max`, `type`, `jsr` | a frame, a maximum or a kind as above; a `ret` that no `jsr` reaches | not established |
+| `name`, `desc`, `operand`, `offset` | a name with a dot, a descriptor that is none, an operand out of its table or a switch's cases out of order, a CharacterRangeTable's row inside an instruction | not established |
+
+A name or a descriptor of the class's own refuses the class, and so do `no-symbolic` and `unreadable`, repr/jvm's refusals.
 
 ### 43.4 The judge
 
@@ -26710,12 +26748,19 @@ operations are defined, that it lifts and assembles to the same bytes, and that 
 - `hand.ae`: the design's method; its unit is `hand.core`, byte for byte;
 - `insns.ae` and `attrs.ae`: each of the JVM's 202 instructions and each of the 36 attributes repr/jvm reads (the sample checks that none is
   missing), encodings and frame forms no assembler would choose, ranges entered in their middle, a pool and an order of the methods' code to keep;
-- `kept.ae`: a method for each reason of §43.3 that keeps one, each kept for that reason;
+- `kept.ae`: a method for each reason of §43.3 that keeps one, each kept for that reason; `legal.ae`: legal code that is kept, and subroutines
+  that a handler leaves; `types.ae`: types that only the code gives, its unit `types.core`, byte for byte;
+- `changed.ae`: a javac class and three small ones, which `edits.edn` changes: a row a change that a pass or a hand might make, either printed, and then the
+  printed class file's own unit is the changed one, or refused, for the reason the row states;
 - repr/jvm's own (`test/jvm/fixtures/b2j`, `J.ae`): subroutines, uninitialized objects, dynamic constants, monitors.
 
 `bin/core-kernel jvm-jar` does so for the frozen jar's class files, without the last requirement: the unit was just made from those bytes. All 5,781 are
 identical (`test/core/kernel/jvm-results.edn`): 24,565 methods, none kept as an item, 1,045,063 operations, 807 prompts; every class needs its pool's
 order kept, none an `:enc`. 27 minutes of one process, in shards (`--shard I/N`, then `--record N`).
+
+The rows of `edits.edn` are the review's of this slice (2026-12-22) and what its cure added. What no check here can see is a meaning wrong in the table itself: the lowering and the
+lift share it, so that `lt` for `ge`, the wrong NaN, `shr` for `ushr`, `i1` for `i8` or a lost `:sat` comes back as the right bytes. For those five the judge
+is evaluation: A10's runs.
 
 38 controls: 31 edits of a unit's text, among them a branch's successors swapped, a handler taken out, a pool entry moved, an attribute left
 out, and 7 mutants of the lowering (`*fault*`): a table row dropped, successors swapped, a pin dropped, an attribute dropped, no `:enc`, no frame
@@ -26727,7 +26772,7 @@ forms, no pieces. Each must fail with its own reason.
 |---|---|
 | the operations and attributes of §43.2; one operation for an instruction | the `:effects` of the `jvm` operations, now `:unknown` |
 | the block rules, the entry block, the prompts' shape and `:rows` | the blocks' names |
-| `:code`, `:label`, `:kept`, `:classfile` | `:classes`' keys, should §24.22's change |
+| `:code`, `:label`, `:kept`, `:classfile`; a bootstrap method's handle and arguments, first and second in its row | `:classes`' keys, should §24.22's change |
 
 ### 43.6 Decisions (built as recommended, not ruled)
 
@@ -26738,6 +26783,10 @@ forms, no pieces. Each must fail with its own reason.
   methods that nest properly. Recommendation: (a).
 - **CRS23-A4-B3: encodings.** (a) `:enc` only where the assembler would choose otherwise (**built**); (b) on every instruction. (b) repeats in
   every line what the operands say. Recommendation: (a).
+
+- **CRS23-A4-B4: how a bootstrap method is named.** (a) By a number that its row states (**built**); (b) by the row itself on each call site and dynamic constant. (b) says
+  a handle and its arguments again at every `invokedynamic`, and moves what an evaluator reads. Recommendation: (a).
+- **CRS23-A4-B5: pins that no longer fit.** (a) They give way (**built**); (b) refused. The order of the pool is the producer's choice, not the class's meaning.
 
 ### 43.7 What an evaluator or a lowering of these units must know
 
@@ -26752,7 +26801,7 @@ Met in the fixtures and the frozen jar's classes; `NAME` in brackets is the fixt
   never returns leaves by a return or a branch, and its `jsr`'s second successor is then never reached.
 - **An uninitialized object** [uninit.ae, attrs.ae `frames`]. `obj.new` makes the object and `obj.call :special C/<init>` fills it. The object
   is most often on the stack twice (`dup`), it may be stored in a local, and it may pass a branch, both copies as arguments of type
-  `(uninit L)`, L the label of the `obj.new`, or its index where nothing names it. The call returns nothing: all the copies are the object
+  `(uninit L)`, L the label of the `obj.new`, or where it has none the index in its `:loc` (the way back reads that one `:loc`). The call returns nothing: all the copies are the object
   from then on, and the types written on values made before the call are not changed. In a constructor `this` is `(uninit-this)` until
   its own `<init>` call.
 - **A constant loaded by `ldc` may run code** [condy.ae]. `core.const {:dynamic [:dynamic BSM NAME DESC]}` is linked once, by the class's
@@ -26766,5 +26815,15 @@ Met in the fixtures and the frozen jar's classes; `NAME` in brackets is the fixt
 - **Monitors need not pair** [monitors.ae]. The jar has more `jvm.monitor-exit` than `jvm.monitor-enter`, the handler's copy of the exit.
 - **Types are descriptors, not proofs.** `"I"` stands for boolean, byte, char and short on the stack; `(ref)` is a reference whose class
   neither a frame nor an instruction states, as where two classes meet in a file with no frames.
-- **What only the way back needs**: `:enc`, `:ord`, `:pad`, `:count`, `:zero`, `:itf`, `:label`, the frames, `:pins`. An evaluator may pass
+- **A boolean keeps one bit.** `obj.array-set {:ty "i8"}` is `bastore` for a boolean array and a byte array alike: what is stored is the value's lowest bit when the
+  array is a boolean one, which only the array says. `core.return` from a method whose result is `Z`, and `obj.set` of a field `Z`, keep the lowest bit too;
+  of `B`, `C` and `S` the lowest 8 or 16 [repr/jvm's narrow.ae; the array and the return seen on the JVM].
+- **A static field's first value** is `(ConstantValue ENTRY)` in the field's `:attrs`, set before the class's initializer runs. §24.22's `:const` is not there.
+- **A synchronized method** says so in its `:flags` only (0x0020): no operation takes the monitor.
+- **`:bootstrap I`** is the row of `BootstrapMethods` in `:classfile`'s `:attrs` whose number is I: its handle, then its arguments.
+- **`obj.call :special`** is a constructor, a private method, or a superclass's method looked up from this class's direct superclass, not from the class `:member` names.
+- **`invokeExact`, `invoke` and VarHandle's accessors** are `obj.call`s whose `:desc` is the call's own and no method's: signature-polymorphic (JVMS 2.9.3).
+- **A class is initialized** at the first `obj.new`, static `obj.get` or `obj.set`, or static call of it (JVMS 5.5); no operation says so.
+- **A constructor may write its own fields** before the `<init>` call it makes on `this`, `this` being `(uninit-this)` still.
+- **What only the way back needs**: `:enc`, `:ord`, `:pad`, `:count`, `:zero`, `:itf`, `:label` (but where `(uninit L)` names it), the frames, `:pins`, `:starts`. An evaluator may pass
   over them, `:itf` aside: it says whether the member is looked up in an interface.
