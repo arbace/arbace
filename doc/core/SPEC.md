@@ -28834,11 +28834,18 @@ which `arbace.kernel.c` raises). It knows no instruction set.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
 - **Atomic accesses** are flat's, 8 bytes at most; 16 are refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
   thread, lost at a store-conditional and at a system call.
-- **Floats** are §45's words on bits: `num.float`, C's `sqrt`, comparisons, conversions; `rint` by an addition of 2 to the 52nd. Rounding is the default
-  mode's and no exception is kept, so the mode's cells are their default, an instruction that sets one is refused (`float-mode`), and one that
-  reads an accrued exception for more than to accrue in it is refused (`float-flags`). A row's own use of a conversion's exceptions (in range or
-  not, exact or not) is worked out by comparisons. **`fma`** is a function of the
+- **Floats** are §45's words on bits: `num.float`, C's `sqrt`, comparisons, conversions; `rint` by an addition of 2 to the 52nd. A row's own use of a
+  conversion's exceptions (in range or not, exact or not) is worked out by comparisons. **`fma`** is a function of the
   program's own (`mach$fma64`, `mach$fma32`), made of the table's words: the product and the addend as whole numbers of 128 bits, added and rounded once.
+- **How floats round** is known where nothing the program reaches sets it: the mode's cells are their defaults there. Where something does (to
+  anything but the default), they are cells as any other.
+- **The exceptions floats raise are kept only in a program that reads them** for more than to accrue in them (`frflags`, `frcsr`, a swap that
+  keeps the old value; CRS23-A5-B18: decided for the whole program, not ruled). There the exceptions' cells are no flags but cells as any other, handed over at calls, and
+  each operation's (`exc`) are worked out: a comparison's and a conversion's to an integer from the operands, those of an operation that rounds by a function of the program's own, in whole numbers of
+  128 bits as `fma`'s (CRS23-A5-B19, not ruled; the alternative, the error term of a sum or a product by further float operations, says nothing at the ends of the format's range,
+  and nothing of a quotient or a root): `mach$sum` (`a * b + c`, for a sum `a * 1 + c`, for a product with a zero of its own sign), `mach$div`, `mach$sqrt`, `mach$narrow` (binary64 to
+  binary32), `mach$int` (from an integer), each with its format's bits. The result itself stays the processor's. In every other program nothing is worked out or handed over: its
+  unit is what it was, byte for byte.
 - **`clz`, `ctz`, `popcnt`** are the evaluator's functions `a_clz_64`, `a_ctz_64` and `__builtin_popcountll` (the native emitter has not the last), a narrower
   number made one of 64 bits first.
 - Refused besides: an instruction with a relocation (`reloc`: link the object first), what the table refuses.
