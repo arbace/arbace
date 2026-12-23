@@ -437,7 +437,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
       (case [14]
         (return (.sigprocmask s (conv int (conv int32 a1)) a2 a3)))
       (case [16] ; ioctl: nothing is a terminal; FIONBIO, FIOCLEX and FIONCLEX as fcntl's (RE6: std's read2 sets its pipes
-        ;; non-blocking so; a read still waits for data, poll answering ready)
+        ;; non-blocking so: its reads and writes answer EAGAIN where they would wait, poll answering ready)
         (let [e (aget (.-fds s) (fdArg a1))]
           (when (and (!= e nil) (.-opath (.-of e))) ; queue 309: O_PATH's
             (return (- eBADF)))
@@ -955,6 +955,15 @@ goroutine of its own (startIO) while the thread waits (takeRead); else the host'
 written on a goroutine of its own while the thread waits (not interrupted: a signal waits for its end, a choice); else the host's
 write, as before.
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^{:tag (slice byte)} b]
+  (when (and (.nonblock of) (!= (len b) 0)) ; O_NONBLOCK: one host write that never waits, its count or EAGAIN (a full pipe)
+    (let [(values k err) (.tryIO s of false b)]
+      (when (== err syscall/EAGAIN)
+        (.Yield s)
+        (return (- eAGAIN)))
+      (when (and (!= err nil) (== k 0))
+        (return (eno err)))
+      (return (conv int64 k))))
+
   (when (and (.threaded s) (.mayBlock of))
     (let [c (make (slice byte) (len b))]
       (copy c b)
@@ -1147,17 +1156,93 @@ copy): the short count of a write whose buffer runs into an unmapped page, EFAUL
     (return (.R (.-M s) a k) true)))
 
 (go/method readInto "readInto is read(2) of n bytes at a from the description (fillTo: straight into one slab's bytes, or in turns across
-adjacent ones while the description's read never blocks). With several threads and a read that may block, the read waits first and
-looks at the buffer after, as Linux's pipe_read copies at the copy: a thread that unmapped the buffer meanwhile makes it EFAULT (the
-bytes kept for the next read), one that mapped a new page there has the bytes in it (the re-check of round 3: fillTo had taken
-the slab's bytes before the wait, and they went into a dead slab's array).
+adjacent ones while the description's read never blocks), after readyRead (O_NONBLOCK's EAGAIN; with several threads the wait first,
+so that the buffer is looked at after it, as Linux's pipe_read copies at the copy: the re-check of round 3); a buffer with no
+writable byte is readNoRoom's (0 at end of file).
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 a ^uint64 n]
-  (when (and (!= n 0) (.threaded s) (.mayBlock of))
+  (when [e (.readyRead s of n)] (!= e 0)
+    (return e))
+  (when (and (!= n 0) (== (.Writable (.-M s) a n) 0))
+    (return (.readNoRoom s of n)))
+  (.fillTo s a n (fn ^int64 [^{:tag (slice byte)} b] (.doRead s of b)) (not (.mayBlock of))))
+
+(go/method nonblock "nonblock is whether the description's reads and writes never wait (O_NONBLOCK, by open, fcntl's F_SETFL or ioctl's FIONBIO):
+a description whose host I/O may block (mayBlock).
+" ^bool [^{:tag (* sysFile)} of]
+  (and (!= (bit-and (.-flags of) oNonblock) 0) (.mayBlock of)))
+
+(go/method readyRead "readyRead readies a read of n bytes from a description whose read may block, before its buffer is looked at, and answers 0
+or the read's -errno. O_NONBLOCK (nonblock): the bytes a pending op holds, else one host read that never waits (tryIO), its bytes
+kept as a done op (pend) for the read to take; -EAGAIN when there are none yet, after the other threads have had their turn (as
+a program's loop of read and poll would give them; crt's poll answers ready). Several threads: the read waits first (startIO,
+awaitIO), as Linux's pipe_read waits before it copies, at most readTurn bytes a host read (the re-check of round 3).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 n]
+  (when (or (== n 0) (not (.mayBlock of)))
+    (return 0))
+
+  (when (.nonblock of)
+    (when [op (.-pend of)] (!= op nil)
+      (select
+        (case (<! (.-done op))
+          (return 0))
+        (default
+          (.Yield s)
+          (return (- eAGAIN)))))
+    (let [b (make (slice byte) (min n readTurn))
+          (values k err) (.tryIO s of true b)]
+      (when (== err syscall/EAGAIN)
+        (.Yield s)
+        (return (- eAGAIN)))
+      (set! (.-pend of) (doneOp b k err))
+      (return 0)))
+
+  (when (.threaded s)
     (when (== (.-pend of) nil) ; at most readTurn bytes a read, the rest kept for the next (the re-check's bigthread: the count's)
       (set! (.-pend of) (.startIO s of true (make (slice byte) (min n readTurn)))))
     (when (not (.awaitIO s (.-pend of) true))
       (return (- ERestartSys))))
-  (.fillTo s a n (fn ^int64 [^{:tag (slice byte)} b] (.doRead s of b)) (not (.mayBlock of))))
+  0)
+
+(go/func doneOp "doneOp is an ioOp already done: a read's k bytes of b and its error, for the next read to take (takeRead).\n" ^{:tag (* ioOp)} [^{:tag (slice byte)} b ^int k ^error err]
+  (let [c (make (chan bool))]
+    (close c)
+    (addr (lit ioOp :buf b :n k :err err :done c))))
+
+(go/method tryIO "tryIO is one host read (read) or write of b on the description that never waits (O_NONBLOCK's): hostTryIO on its host file;
+a standard stream's reader or writer as it is (its wait not avoided).
+" [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^bool read ^{:tag (slice byte)} b] :results [int error]
+  (when (and (!= (.-f of) nil) (not (.-dir of)))
+    (return (hostTryIO (.-f of) read b)))
+  (if read
+    (return (.read of b))
+    (return (.write of b))))
+
+(go/method readNoRoom "readNoRoom is a read of n bytes whose buffer has no writable byte, as Linux answers it before it touches the buffer: 0 at end
+of file (a pipe with no writer, /dev/null, a file read to its end), the host's error, else EFAULT with the bytes left for the next
+read (a pipe's in a done op, pend; a file's position given back). A read that may block waits for its bytes first, as Linux's does.
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 n]
+  (when (.mayBlock of)
+    (when (== (.-pend of) nil)
+      (let [b (make (slice byte) (min n readTurn))
+            (values k err) (.read of b)]
+        (set! (.-pend of) (doneOp b k err))))
+    (let [op (.-pend of)]
+      (when (< (.-off op) (.-n op))
+        (return (- eFAULT)))
+      (set! (.-pend of) nil)
+      (when (and (!= (.-err op) nil) (!= (.-err op) io/EOF))
+        (return (eno (.-err op))))
+      (return 0)))
+
+  (let [b (make (slice byte) 1)
+        (values k err) (.read of b)]
+    (when (> k 0)
+      (when (!= (.-f of) nil)
+        (.Seek (.-f of) (conv int64 (- k)) io/SeekCurrent))
+      (return (- eFAULT)))
+    (when (and (!= err nil) (!= err io/EOF))
+      (return (eno err)))
+    0))
 
 (go/method getrusage "getrusage is getrusage(2): who RUSAGE_SELF (0) or RUSAGE_THREAD (1) the host process's usage, as the program is
 the process (a thread's own usage not kept apart), RUSAGE_CHILDREN (-1) the host's children's (the processes execve ran), else
@@ -1237,11 +1322,8 @@ after the wait with several threads, as readInto), put across them in order (Mem
     (when (== want 0)
       (return 0))
 
-    (when (.threaded s)
-      (when (== (.-pend of) nil)
-        (set! (.-pend of) (.startIO s of true (make (slice byte) (min want readTurn)))))
-      (when (not (.awaitIO s (.-pend of) true))
-        (return (- ERestartSys))))
+    (when [e (.readyRead s of want)] (!= e 0) ; O_NONBLOCK's EAGAIN, the threaded wait first (readInto's)
+      (return e))
 
     (let [^uint64 room 0]
       (for [i (conv uint64 0)] (< i cnt) (inc! i)
@@ -1251,8 +1333,8 @@ after the wait with several threads, as readInto), put across them in order (Mem
           (when (or (< k n) (>= room readTurn))
             (break))))
 
-      (when (== room 0)
-        (return (- eFAULT)))
+      (when (== room 0) ; 0 at end of file, else EFAULT (readInto's)
+        (return (.readNoRoom s of want)))
 
       (let [buf (make (slice byte) (min room readTurn))
             r (.doRead s of buf)
@@ -1369,8 +1451,8 @@ after the wait with several threads, as readInto), put across them in order (Mem
       (return (eno err)))
 
     ^{:go/breaks [4]} (let [cx (!= (bit-and flags oCloexec) 0)
-        ^{:line 774} rfd (.alloc s (addr (lit sysFile :f r :flags syscall/O_RDONLY)) 0 cx)
-        ^{:line 775} wfd (.alloc s (addr (lit sysFile :f w :flags syscall/O_WRONLY)) 0 cx)
+        ^{:line 774} rfd (.alloc s (addr (lit sysFile :f r :flags (bit-or syscall/O_RDONLY (bit-and flags oNonblock)))) 0 cx)
+        ^{:line 775} wfd (.alloc s (addr (lit sysFile :f w :flags (bit-or syscall/O_WRONLY (bit-and flags oNonblock)))) 0 cx)
         ^{:line 776} b (make (slice byte) 8)]
       (.PutUint32 binary/LittleEndian b (conv uint32 rfd))
       (.PutUint32 binary/LittleEndian (subslice b 4) (conv uint32 wfd))

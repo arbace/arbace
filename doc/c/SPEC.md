@@ -2459,6 +2459,16 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `EFAULT` on Linux), where crt answers the short count; and a read from a descriptor whose read may block (a pipe, a terminal,
   a socket, a device) across adjacent mappings, with several threads, or by `readv` answers at most 64 KiB, crt's turn, where
   Linux may give more: a device, a socket, and a pipe past its default 64 KiB (`F_SETPIPE_SZ` raises it to 1 MiB).
+- **A read at end of file and O_NONBLOCK**: a read at end of file answers 0 before it looks at its buffer, one with no writable
+  byte too (a pipe with no writer, `/dev/null`; read-eof-no-room-run); with no writable byte and bytes to give, a pipe's read
+  answers `EFAULT` and leaves them to the description's next read, a `dup`'s too (`poll` readable), as Linux's pipe_read leaves
+  a chunk it cannot copy; a regular file's position is given back. `O_NONBLOCK` (by `open`, `pipe2`, `fcntl`'s `F_SETFL`,
+  `ioctl`'s `FIONBIO`) is kept by `read`, `readv` and `write` of a description whose host I/O may block (a pipe, a terminal, a
+  socket): `-1` `EAGAIN` where they would wait, a full pipe's write after the bytes that fit (nonblock-pipe-run), through one
+  host call that never waits on the host file's own descriptor. The limits: `poll` and `select` answer every descriptor ready,
+  so a program's loop of `poll` and `read` turns until its bytes come, the other threads running at each `EAGAIN`; bytes left by
+  an `EFAULT` are crt's own, which a child process sharing the pipe does not see; a standard stream crt holds as a reader or a
+  writer (not a host file) still waits; and where TamaGo has no raw descriptor the flag is not kept.
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
