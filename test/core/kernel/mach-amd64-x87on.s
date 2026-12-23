@@ -1,5 +1,6 @@
 # amd64 on the flat dialect (doc/core/SPEC.md §46.6): a call through a register is the last instruction before another function, g, which it goes on to. What it
 # leaves on x87's stack is not known: `two` leaves 6 and 7, `none` nothing, and g, which is also called where the stack has 1, reads what is on top.
+# The processor goes on and exits with 7. Since mach-real a call at its function's end is taken not to come back, and one that does traps by that name.
 # exit: 7
 	.text
 	.globl	_start

@@ -623,6 +623,12 @@
              (st tail '(il 8))]
      :insys insys}))
 
+(def ^:dynamic *arguments*
+  "Whether the program takes its command line from the evaluator's (CRS23 mach-real-arm64): main(argc, argv) copies each argument's
+  string and its pointer onto the machine's stack, below its top as Linux puts them, the environment and the auxiliary vector empty; else
+  argc 1 and the name \"program\", as every judged program has."
+  false)
+
 (defn commands
   "The ELF executable BYTES of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
   meaning table's form; EDIT a change of the machine unit."
@@ -654,7 +660,8 @@
         cell (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))
         statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(seq (:data %)) loaded))
         ;; the kernel's own limit; argc 1, a name, no environment and an empty auxiliary vector stand 4096 bytes below its top
-        stack-size 8388608 top (- stack-size 4096) name-at (+ top 64)
+        ;; with *arguments*, 64 KiB below it: the pointers from its bottom, the strings from 16 KiB above it
+        stack-size 8388608 top (- stack-size (if *arguments* 65536 4096)) name-at (+ top 64) strings (+ top 16384)
         ;; the signals' static after the threads' shared word, when there is one
         sig (if threads? (inc shared) shared) sigt (when threads? (inc sig)) sc (when signals (signal-code crop p sig sys t-fn d-fn sigt))]
     (assoc p :commands
@@ -715,20 +722,37 @@
                                             [g]))
                                         ;; another thread may have run in the call (a futex's wait), §44.11
                                         sw))))
-                  (list 'code main 1 0 0 0 0 []
+                  (list 'code main (if *arguments* 7 1) 0 0 0 0 (if *arguments* ['(pi 1) '(pi 2) '(pi 6)] [])
                         (list 'do (vec (concat
                                         (for [{:keys [from to]} loaded]
                                           (eff (call sys '(i 9) (list 'i from) (list 'i (- (long to) (long from))) '(i 3) '(i 50) '(i -1) '(i 0))))
                                         (for [[i s] statics] (eff (list 'copy (list 'i (:from s)) (list 'g i) (count (:data s)))))
-                                        [(eff (list 'is 0 (call sys '(i 9) '(i 0) (list 'i stack-size) '(i 3) '(i 34) '(i -1) '(i 0))))
-                                         (st (list 'adds '(il 0) (list 'i top) 1) '(i 1))
-                                         (st (list 'adds '(il 0) (list 'i (+ top 8)) 1) (list 'adds '(il 0) (list 'i name-at) 1))
-                                         ;; "program"
-                                         (st (list 'adds '(il 0) (list 'i name-at) 1) '(i 0x6d6172676f7270))
-                                         (st (cell stack) (list 'adds '(il 0) (list 'i top) 1))]
+                                        [(eff (list 'is 0 (call sys '(i 9) '(i 0) (list 'i stack-size) '(i 3) '(i 34) '(i -1) '(i 0))))]
+                                        (if *arguments*
+                                          ;; argc; each argument's string copied (3 the index, 4 where it goes, 5 where it comes from, 6 its byte), its
+                                          ;; pointer after argc; argv's end, the environment and the auxiliary vector stay the mapping's zeros
+                                          [(st (list 'adds '(il 0) (list 'i top) 1) '(il 1))
+                                           (eff '(is 3 (i 0)))
+                                           (eff (list 'is 4 (list 'adds '(il 0) (list 'i strings) 1)))
+                                           (list 'loop '(cmp "lt" "i64" (il 3) (il 1)) nil
+                                                 (list 'do [(st (list 'adds '(il 0) (list 'bin "add" "u64" (list 'i (+ top 8)) '(bin "mul" "u64" (il 3) (i 8))) 1) '(il 4))
+                                                            (eff '(is 5 (ld "u64" (adds (il 2) (bin "mul" "u64" (il 3) (i 8)) 1))))
+                                                            (list 'loop '(cmp "ne" "u64" (il 6) (i 0)) nil
+                                                                  (list 'do [(eff '(is 6 (ld "u8" (il 5))))
+                                                                             (eff '(st "u8" (il 4) (il 6)))
+                                                                             (eff '(is 4 (adds (il 4) (i 1) 1)))
+                                                                             (eff '(is 5 (adds (il 5) (i 1) 1)))])
+                                                                  1)
+                                                            (eff '(is 3 (bin "add" "u64" (il 3) (i 1))))])
+                                                 0)]
+                                          [(st (list 'adds '(il 0) (list 'i top) 1) '(i 1))
+                                           (st (list 'adds '(il 0) (list 'i (+ top 8)) 1) (list 'adds '(il 0) (list 'i name-at) 1))
+                                           ;; "program"
+                                           (st (list 'adds '(il 0) (list 'i name-at) 1) '(i 0x6d6172676f7270))])
+                                        [(st (cell stack) (list 'adds '(il 0) (list 'i top) 1))]
                                         ;; how floats round, and which of their exceptions trap, as a program finds it
                                         (for [[c v] (:mode (:float t)) :when (not= 0 v)] (st (cell c) (list 'i v)))
-                                        [                                         (list 'x (list 'ecall (list 'fnref (get (:fn p) entry)) []))
+                                        [(list 'x (list 'ecall (list 'fnref (get (:fn p) entry)) []))
                                          (eff '(trap "the program's entry came back"))]))))
                   (list 'entry main)]))))))
 
