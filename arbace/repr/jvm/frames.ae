@@ -9,8 +9,7 @@
 ;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
 (ns arbace.repr.jvm.frames
   (:require [arbace.string :as str]
-            [arbace.repr.jvm.infer :as infer]
-            [arbace.repr.java.platform :as platform])
+            [arbace.repr.jvm.infer :as infer])
   (:import [java.io File DataInputStream ByteArrayInputStream]))
 
 (set! *warn-on-reflection* true)
@@ -40,7 +39,7 @@
           (let [t (.readUnsignedByte in)]
             (case t
               1 (aset pool i (.readUTF in))
-              7 (aset pool i (.readUnsignedShort in))
+              7 (aset pool i (Integer/valueOf (.readUnsignedShort in)))
               (8 16 19 20) (skip 2)
               15 (skip 3)
               (3 4 9 10 11 12 17 18) (skip 4)
@@ -70,21 +69,23 @@
                                 (.isFile f)
                                 (let [z (java.util.zip.ZipFile. f)]
                                   (fn [n] (when-let [e (.getEntry z (str n ".class"))]
-                                            (head (platform/read-all (.getInputStream z e))))))
+                                            (with-open [in (.getInputStream z e)] (head (.readAllBytes in))))))
                                 :else (refuse :class-path "no directory or jar " p))))
                       (if (string? cp) (remove str/blank? (str/split cp #":")) cp))]
     (fn [n] (some #(% n) entries))))
 
 (defn platform-world
   "The platform's classes: java.base's declarations (jdk/platform/java.base.decls), or REPR_JAVA_PLATFORM's modules
-  (arbace.repr.java.platform/default-platform)."
+  (arbace.repr.java.platform/default-platform). That namespace is repr/java's, loaded when a class is first asked for."
   []
-  (let [p (delay (platform/default-platform))]
+  (let [of (fn [s] (deref (resolve (symbol "arbace.repr.java.platform" s))))
+        p (delay (require 'arbace.repr.java.platform) ((of "default-platform")))]
     (fn [^String n]
       (let [i (.lastIndexOf n "/")
-            pkg (if (neg? i) "" (str/replace (subs n 0 i) "/" "."))]
-        (some (fn [m] (when-let [b (platform/class-bytes @p m (str n ".class"))] (head b)))
-              (get (platform/index @p) pkg))))))
+            pkg (if (neg? i) "" (str/replace (subs n 0 i) "/" "."))
+            platform @p]
+        (some (fn [m] (when-let [b ((of "class-bytes") platform m (str n ".class"))] (head b)))
+              (get ((of "index") platform) pkg))))))
 
 (defn world
   "The first answer of the worlds, each name asked once."
@@ -125,8 +126,9 @@
           ;; a's superclasses, itself first, or the class not known
           (let [chain (fn [n]
                         (loop [n n out []]
-                          (let [h (w n)]
-                            (cond (nil? h) (unknown n)
+                          (let [h (when-not (= n "java/lang/Object") (w n))]
+                            (cond (= n "java/lang/Object") (conj out n)
+                                  (nil? h) (unknown n)
                                   (:interface? h) :interface
                                   (some #{n} out) (refuse :class (str n " is its own superclass"))
                                   (nil? (:super h)) (conj out n)
