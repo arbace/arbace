@@ -335,6 +335,44 @@
     (ins! (list 'fmov (D d) (X 16)))
     (deflabel! done)))
 
+(defn- ^:exe f32-move!
+  "The float r moved between its 32 bits and the double a slot holds, into d (r itself when own), as amd64's f32-conv!: fcvt, or for
+  a NaN crt's F32ToF64 (widen) or F64ToF32 by its bits in x16 and x17 (its sign, the exponent's ones and its payload: narrowed, its top
+  23 bits, the quiet bit when they are 0), a signaling one kept signaling. An executable's alone (an image's NaN is the
+  step): a load, a store and an argument in memory are gcc's ldr s and str s, which keep the bits; a conversion or an
+  operation of the program is fcvt, the machine's (CR12-P65)."
+  [widen d r]
+  (let [nan (label!) done (label!)]
+    (ins! (if widen (list 'fcmp (S r) (S r)) (list 'fcmp (D r) (D r))))
+    (when *f32-nan* (bcond! "vs" nan))
+    (ins! (if widen (list 'fcvt (D d) (S r)) (list 'fcvt (S d) (D r))))
+    (b! done)
+    (deflabel! nan)
+    (if widen
+      (do (ins! (list 'fmov (Wr 16) (S r)))
+          (ins! (list 'ubfx (X 17) (X 16) (imm 0) (imm 23)))
+          (ins! (list 'ubfx (X 16) (X 16) (imm 31) (imm 1)))
+          (ins! (list 'orr (X 16) (X 17) (X 16) '(shift lsl (imm 34))))
+          (ins! (list 'movz (X 17) (imm 0x7ff0) '(shift lsl (imm 48))))
+          (ins! (list 'orr (X 16) (X 17) (X 16) '(shift lsl (imm 29))))
+          (ins! (list 'fmov (D d) (X 16))))
+      (let [keep (label!)]
+        (ins! (list 'fmov (X 16) (D r)))
+        (ins! (list 'ubfx (X 17) (X 16) (imm 29) (imm 23)))
+        (br! keep (fn [off] (list 'cbnz (X 17) (imm off))))
+        (ins! (list 'movz (X 17) (imm 0x40) '(shift lsl (imm 16))))
+        (deflabel! keep)
+        (ins! (list 'ubfx (X 16) (X 16) (imm 63) (imm 1)))
+        (ins! (list 'orr (X 16) (X 17) (X 16) '(shift lsl (imm 31))))
+        (ins! (list 'orr (X 16) (X 16) (imm 0x7f800000)))
+        (ins! (list 'fmov (S d) (Wr 16)))))
+    (deflabel! done)))
+
+(defn- f32-moved?
+  "Whether e's float is one in memory (fld's and fst's type f32), moved and not computed (r32 and fbin round a result)."
+  [e]
+  (when-let [t (:ty (:as e))] (= "f32" (nm t))))
+
 (def ^:private cmp-conds
   {'== ["eq" "eq"] '!= ["ne" "ne"] '< ["lt" "lo"] '<= ["le" "ls"] '> ["gt" "hi"] '>= ["ge" "hs"]})
 
@@ -2150,9 +2188,10 @@
         (#{'crt/F32ToF64 'crt/F64ToF32} h)
         (let [v (gen (first as) e env) [r own] (freg! v) d (if own r (falloc!))]
           (nan-check! (FR v))
-          (if (= h 'crt/F32ToF64)
-            (do (ins! (list 'fcvt (D d) (S r))) {:d d :t :f64 :own true})
-            (do (ins! (list 'fcvt (S d) (D r))) {:d d :t :f32 :own true})))
+          (cond (and *exe* (f32-moved? e)) (f32-move! (= h 'crt/F32ToF64) d r)
+                (= h 'crt/F32ToF64) (ins! (list 'fcvt (D d) (S r)))
+                :else (ins! (list 'fcvt (S d) (D r))))
+          {:d d :t (if (= h 'crt/F32ToF64) :f64 :f32) :own true})
         (fbin-ops h)
         (let [ra (freg! (gen (first as) e env)) rb (freg! (gen (second as) e env)) d (fdest! [ra rb])]
           (ins! (list (fbin-ops h) (D d) (D (first ra)) (D (first rb))))
@@ -2521,7 +2560,7 @@
 
 (defn- scalar-arg!
   "A scalar argument of a parameter in memory (queue 862, ci's storeArg) at t3 + off: an integer's low width bytes, a double's
-  bits, a double rounded to a float (a NaN's the slow path: crt's F64ToF32 keeps its bits); the window's check, else the slow
+  bits, a double rounded to a float (a NaN's the slow path: crt's F64ToF32 keeps its bits; an executable's by f32-move!); the window's check, else the slow
   label. emit --scalar-half stores an integer's low half, --smem-fcvt converts a NaN too (controls)."
   [a off {:keys [w f]} t3]
   (let [g (alloc!) w2 (if (and (:scalar-half *abi-mutants*) (> w 1)) (quot w 2) w)]
@@ -2533,10 +2572,10 @@
           (fslot! 'ldr d (or (get *fregs* a) (refuse "native" nil "the value " a " has no float register")))
           (if (= 4 w)
             (do (if *exe*
-                  (f32-round! d)
+                  (f32-move! false d d)
                   (do (ins! (list 'fcmp (D d) (D d)))
-                      (when-not (:smem-fcvt *abi-mutants*) (bcond! "vs" (slow-label!)))))
-                (ins! (list 'fcvt (S d) (D d)))
+                      (when-not (:smem-fcvt *abi-mutants*) (bcond! "vs" (slow-label!)))
+                      (ins! (list 'fcvt (S d) (D d)))))
                 (ins! (list 'str (S d) (mem (X hp) (imm 0)))))
             (ins! (list 'str (D d) (mem (X hp) (imm 0)))))
           (frelease! d))
