@@ -5628,7 +5628,7 @@ named ones), `--mutants` (five minutes, by hand) changes the text of refs.ae, a 
 **DECISION (cfacts-4-1223; not ruled): which gate asks it.** (a) Both: the full gate's step core-kernel-c2r-refs runs `--no-rustc
 --no-front`, the texts alone (the pins, the text lines, the volatile accesses, the facts failing, a mutant refused by a pin and one by a
 text line), and the oracle tier's step c2r-refs the whole verb and `--mutants`; (b) the same with rust-front's runs in the full gate
-(`--no-rustc`), half an hour on a loaded host for references no default print makes (C2R_REFS=1 alone); (c) the oracle tier alone, a pin
+(`--no-rustc`: 43 minutes on a loaded host, 2026-12-23, all passed) for references no default print makes (C2R_REFS=1 alone); (c) the oracle tier alone, a pin
 then broken unseen until its next run. *Recommended and built: (a).*
 
 #### 15.7.3 cgo's printing of the reference rungs, as built (refs-go-1222, 2026-12-22)
