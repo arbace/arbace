@@ -9831,6 +9831,8 @@ import cost 6.9%). POP_TOP, a rebinding and a dropped list saw nothing.
   `__del__`'s own moment (test/python/divergences.edn, `:finalization`).
   A dead holder of a looked-for file whose own `__del__` takes a lock the looker holds waits for ever; so does, as before this work, any
   `__del__` that a drain at a safe point runs inside `with lock:` and that takes the same lock (CPython runs it at the drop, before the lock).
+  Where goi interprets this runtime (`bin/pyi run` of a checkout whose runtime is not the executable's), a slot of goi's own frames can keep
+  the last file used by a dropped name alive: `f-dropped-order.py` stops there at its flock row, a lock not yet let go. The gate's run is compiled.
 - **Rows.** `test/python/pyi/f-dropped-files.py` (41 rows: the drops, the lookers, a child, a pipe, a thread),
   `f-dropped-order.py` (43 rows: readers opened before the drop, what changes the file after it, locks, pipes, threads,
   a look under a lock, a subinterpreter, the process's end) and

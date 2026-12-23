@@ -681,8 +681,12 @@ for value in (box, 5):
         print("del", e)
 
 # files dropped without close() (pyi-drop-1223): the runtime writes them when somebody looks, whichever side runs the program
+# (what is dropped above goes first: a coroutine's "never awaited" names the place its finalizer runs at)
+import gc
 import os
 import tempfile
+
+gc.collect()
 
 path = os.path.join(tempfile.gettempdir(), "python_run_own.%d" % os.getpid())
 
