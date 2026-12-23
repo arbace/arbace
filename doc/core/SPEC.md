@@ -31945,8 +31945,8 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
 - **The reference is no processor**: this host has no riscv64 and no qemu, so it is `rv64i`, our RISC-V crop's emulator, which the summary's line names. It shares crt's Linux
   with the evaluator, so a fault of crt's would be seen by neither; but zlib's outputs do not depend on the instruction set, and all 14 equal, byte for byte, those
   of the same C compiled for amd64 and run on this host's processor. An emulator's own words on stderr are the row `harness`, never the program's.
-- **The census**: `example` 265 functions and 24,684 instructions, `minigzip` 284 and 24,664, none without a row in the table. Lowered: 180 functions and 387,998 lines (32.6 MB),
-  170 and 346,696 (29.0 MB), nothing refused, 3.7 GB at most.
+- **The census**: `example` 265 functions and 24,684 instructions, `minigzip` 284 and 24,664, none without a row in the table. Lowered: 180 functions and 388,115 lines (32.6 MB),
+  170 and 346,813 (29.0 MB), nothing refused, 3.7 GB at most.
 - **What it found**, two classes, both of the judge's harness and none of an instruction's meaning:
   - *a wrong value, silently*: the auxiliary vector was empty. musl takes its page size from AT_PAGESZ on riscv64 and arm64 (on amd64 it is a constant), so `malloc` asked
     `mmap` for 0 bytes and returned NULL; and a program's thread-local storage would have started as zeros, AT_PHDR missing. AT_PHDR (where a segment maps the headers),
