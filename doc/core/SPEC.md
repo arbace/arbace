@@ -1132,7 +1132,8 @@ the oracle: the evaluator is judged equal to ci per program (12.7, 12.9), and th
 A statement region is ci's statement list (`ci.NewSeq`) of its steps: the effects between two statements one expression
 statement, every statement operation ci's own statement (`ci.Label`, `ci.Jump`, `ci.IGoto`, `ci.Return`, `ci.NewIf`,
 `ci.NewLoop`, `ci.NewSwitch`, `ci.SjStmt`, `ci.SjBody`). A `cf.br` returns its label's code; ci's lists, branches, loops and
-switches find the label among their statements by `Has` and run from it by `Enter`, at any depth (a jump into a scope, a branch
+switches find the label among their statements by their label set and run from it by `Enter`, at any depth (a list's set has the index of the
+first statement with the label, a lookup in place of a walk from the list's start: ci-label-index-1223; a jump into a scope, a branch
 or a loop; a switch entering its body at its case's label). So the evaluator keeps ci's protocol, not plain structured
 evaluation. A value region (`scf.and`, `scf.or`, `scf.elvis`, `scf.if` with a result, `scf.seq`, `scf.stmt-expr`) runs its
 steps in order and gives its `scf.yield`'s register. A jump a statement inside one takes (a return, break, continue or goto out of
