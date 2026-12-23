@@ -26645,7 +26645,7 @@ What follows is amd64's own: how its operands read, and the values of `:mods` an
 | `:addr32` | `67`, where no operand is a 32-bit register: an address with neither base nor index is then not sign-extended; on a call it does nothing |
 | `:data16` | `66`, where no record takes it in: `66 d9 /6` stores 14 bytes, not 28; an AMD machine reads a near branch with it otherwise than Intel's |
 | `:fs`, `:gs` | a segment no operand names (`maskmovdqu`'s, whose address no operand is) |
-| `:notrack` | `3e` before an indirect branch |
+| `:notrack` | `3e` before an indirect branch; when the target is in memory the operand's segment is then nil, not DS, which LLVM's decoder gives |
 
 They are the decoder's own flags and, beside them, every prefix of these that the encoder's answer does not hold. So the error is on one
 side: a modifier may say nothing (`rep ret`), but a prefix with a meaning is never in `:enc`. What is taken to have none: `66` beside a
@@ -26672,8 +26672,8 @@ says another register, or a `:prefix` that says a modifier, is refused too.
 
 Of 60,000 strings of random bytes that begin with prefixes or escapes, 11 are refused so and the rest come back (18,522 of them as bytes that
 are no instruction). The 11: the ignored low bits of `lfence`, `mfence` and `sfence`; `mov` between AL and an absolute address under `67`,
-where LLVM's decoder reads 4 bytes and its encoder writes 8; one REX2; one record whose register the decoder names wrongly. No compiler or
-assembler writes these.
+where LLVM's decoder reads 4 bytes and its encoder writes 8; one REX2; one record whose register the decoder names wrongly. Refused so too: a
+register held in an immediate with its low four bits not 0 (`vblendvps`'s fourth). No compiler or assembler writes these.
 
 ### 41.4 The judge
 
@@ -27081,18 +27081,26 @@ integers of 32 and 64 bits, and the floating-point instructions of SSE2 that com
 
 ### 46.1 The state
 
-- **Cells**: 16 registers of 64 bits; `FS` and `GS`, the segments' base addresses; the flags `CF PF AF ZF SF OF` and `DF`, a string
-  instruction's direction. The segments CS, DS, ES and SS read as 0, as they do in 64-bit mode.
+- **Cells**: 16 registers of 64 bits; `FS` and `GS`, the segments' base addresses; the flags `CF PF AF ZF SF OF`; `DF`, a string
+  instruction's direction, a cell of 64 bits, 0 or 1: it is no result's flag, and stays through calls until `cld` or `std`. The segments CS, DS, ES and SS read as 0, as they do in 64-bit mode.
 - **Flags are cells set like any other.** A lowering drops the sets nobody reads; no row says "lazy".
 - **What the manual leaves undefined is `undef`**: AF after a logical operation, OF after a shift by other than 1, CF after a `shl` or `shr` by the
   operand's width or more, four flags after a product, all six after a quotient, a `bsf`'s register when its source is 0. A program that reads one
-  is refused, though each processor gives it some value.
+  is refused, though each processor gives it some value: §44's `run` by the cell's name (`undefined: ZF is read`), §44.6's lowering by the
+  instruction and its cells. A register of which a part is undefined is so whole (`bsf ax, cx` of 0).
 - **16 vector registers** of 128 bits. A move of a part from memory clears the rest, one from a register leaves it. An operand of 16 bytes
   in memory must be aligned, but for `movups` and its like: a trap otherwise, as the processor's.
 - **Floats** (§45.1's words) in the default rounding mode. A row says which NaN comes out: the first operand's that is one, made quiet, or the
   negative default one (`settled`); a conversion to an integer gives the least number for what does not fit.
 - **Not held, so refused**: MXCSR, the rounding mode and the sticky flags of floating-point operations (`ldmxcsr`, `stmxcsr`), so that no
-  program sees that they are not kept; packed integers of 8 and 16 bits (no row yet); the interrupt and trap flags (`pushf`, `popf`), x87 (§46.4), a system call, `adc` and `sbb` under a lock.
+  program sees that they are not kept; the interrupt and trap flags (`pushf`, `popf`), x87 (§46.4), a system call; `adc`, `sbb`, `neg`, `not` and
+  `bts` and its like by a register under a lock.
+- **No row yet, so refused by the record's name**: packed integers of 8 and 16 bits, `sqrtps`, `minps` and their like; `rcl`, `rcr`, `lods`, `scas` but for
+  bytes, `cmps` without a prefix, `loop`, `jecxz`, `enter`, `xlat`, `lahf`, `sahf`; `cmpxchg` on registers, `cmpxchg8b` and `cmpxchg16b`; `popcnt`, `lzcnt` and `tzcnt`
+  from memory; `push`, `pop`, `shld` and `bt` by a register of 16 bits; `mov` with an absolute address of 64 bits; an address from EIP; a call through
+  `notrack`; AVX and all after it.
+- **Of several threads the table says less than the processor does**: a plain load or store is a plain one (CRS23-A7-B5), without x86's order and
+  without a refusal, so code that relies on that order is given a weaker meaning.
 
 ### 46.2 What the form needed
 
@@ -27110,19 +27118,24 @@ integers of 32 and 64 bits, and the floating-point instructions of SSE2 that com
 `bin/core-kernel asm-amd64-meaning` (`arbace.kernel.asm.amd64-judge`) gives every record of the table, with each set of modifiers it has a row for,
 operands and states from a seed, and runs each **three ways: by the statements, by this processor, by x86i**. It writes one static executable: a
 block an instruction that loads a state (32 registers, 7 flags, 256 bytes of memory that every address points into), runs the instruction, and
-writes the state it left. Compared: the registers, the flags, the memory, and whether control went to the target. What the statements call
+writes the state it left. The state is laid out around the address the processor uses: statements that read or write another byte differ. Compared: the registers, the flags, the memory, and whether control went to the target. What the statements call
 undefined is not compared. The judged bytes must decode to the instruction they were made from.
 
+- **Run through, not drawn**: the 16 conditions, the 8 predicates of a scalar comparison, `pop` through RSP and ESP, `ret` with 0x8000, `xadd` of one
+  register. **Drawn often**: numbers from a few, so that two are equal; `cmpxchg`'s memory equal to the accumulator; the least quotient; zeros of both signs for
+  `max` and `min`; the limits of a conversion to an integer. A measure of which corners a run met is owed (A8's, shared).
+- **What is not judged is known by name** (`test/core/mach/amd64-unjudged.edn`): another one, or one of these judged, fails the step.
 - A state that traps (a division) is left out of that executable; one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: thirteen faults put in the table (a carry's comparison, a dropped flag, a flag set that stays, a 32-bit write that keeps the upper half, a
-  count not cut, a condition's opposite, a lost scale, a wrong push, a direction, a NaN and an integer out of range left to the word, an unordered comparison), each of which the processor must contradict, in the cell named where one is.
+- **Controls**: 24 faults put in the table (a carry's comparison, a dropped flag, a flag set that stays, a 32-bit write that keeps the upper half, a
+  count not cut, a condition's opposite, one condition and one predicate alone, an exchange that never happens, a lost scale, segment and cut to 32 bits, a bit offset
+  and `ret`'s number with the wrong sign, a wrong push and pop, a direction, a NaN and an integer out of range left to the word, 2^63 in range, the greater of two zeros, an unordered comparison), each of which the processor must contradict, in the cell named where one is.
 
-Measured (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; 1,014
-instructions in 6,084 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
+Measured (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; @@N@@
+instructions in @@S@@ states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
 their signals on both.
-The gate step's run is 4,056 states with the controls, 87 s and 2.2 GiB.
+The gate step's run is @@G@@.
 
 **The float words give another NaN than x86's while the table is judged** (`arbace.kernel.asm.float/*nan*`), and 0 for an integer out of range:
 the interpreter's own happen to be x86's, so a row that left either to the word would pass by accident. The controls `nan` and `least` do so.
