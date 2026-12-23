@@ -1865,9 +1865,20 @@
                                    [(list 'assign (mk-place len []) (list 'unop "PtrMetadata" (list 'copy (mk-place (place-local (:place d)) []))))
                                     (list 'assign (mk-place cur []) (list 'use (list 'const "const 0_usize" (build/ty-form usize) '(scalar 0 8))))])]
                 (drop-flag-test-block d (drop-flag-reset-block d :deep db unwind) (:succ d) unwind)))
+            ;; open_drop_for_array with no element moved out (rust-front-left-1223, a drop shim's): the array as a slice, its loops
+            (open-drop-for-array [d t]
+              (when (get-in md [:paths (:path d) :first-child])
+                (throw (ex-info "passes: an open drop of" {:what "an open drop of an array with an element moved out"})))
+              (let [apt [:ptr true t] spt [:ptr true [:slice (second t)]]
+                    ap (new-temp! apt) sp (new-temp! spt)
+                    sb (open-drop-for-slice (assoc d :place (mk-place sp [(list 'deref)])) (second t))]
+                (new-block! (= :in-cleanup (:unwind d)) (list 'goto sb)
+                            [(list 'assign (mk-place ap []) (list 'rawptr "mut" (:place d)))
+                             (list 'assign (mk-place sp []) (list 'cast "PointerCoercion(Unsize, Implicit)" (list 'move (mk-place ap [])) (build/ty-form spt)))])))
             (open-drop [d]
               (let [t (ty-of (:place d))]
                 (case (first t)
+                  :array (open-drop-for-array d t)
                   :slice (open-drop-for-slice d (second t))
                   :closure (open-drop-for-tuple d (build/closure-upvar-tys t))   ; (queue 600: a library closure's upvars its data's)
                   :tuple (open-drop-for-tuple d (second t))

@@ -1,4 +1,4 @@
-# CRS23 row 12 (doc/core/SPEC.md §44.6): mprotect of a page munmap gave back, alone and after a mapped one: ENOMEM, the page before the hole made read-only all the same; then written: Linux ends with 139, as the arm64 processor does with mach-arm64-unmapped.s (mm/mprotect.c is no ISA's). rv64i ends with 0: its kernel layer (go/arbace/emu, AS.Protect) changes nothing when a page is not mapped
+# CRS23 row 12 (doc/core/SPEC.md §44.6): mprotect of a page munmap gave back, alone and after a mapped one: ENOMEM, the page before the hole made read-only all the same; then written: Linux ends with 139, as the arm64 processor does with mach-arm64-unmapped.s (mm/mprotect.c is no ISA's).
 # exit: 139
 	.text
 	.globl	_start

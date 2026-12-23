@@ -1,12 +1,14 @@
 (ns arbace.kernel.asm.run
   "A linked executable of an assembly crop run on the core (CRS23 A5's judge; doc/core/SPEC.md §44.7): its code lowered by the meaning
   table (arbace.kernel.asm.flat), its sections put at their addresses, a stack, its entry called. System calls are no part of a
-  table's meaning (D4): a judge's hook hands the few these programs make to ci's Linux and refuses the others by number."
+  table's meaning (D4): a judge's hook hands the few these programs make to ci's Linux and refuses the others by number. A program that
+  installs a signal's handler runs it on Linux's frame at a system call's end (§44.10)."
   (:require [arbace.kernel :as k]
             [arbace.kernel.asm :as asm]
             [arbace.kernel.asm.flat :as flat]
             [arbace.kernel.asm.meaning :as m]
             [arbace.kernel.c :as c]
+            [arbace.asm.arm64.decode :as d]
             [arbace.asm.elf :as elf]
             [arbace.asm.link :as link]
             [arbace.string :as str]))
@@ -20,8 +22,8 @@
   processor (os.arch) that runs the programs itself, when this one is it; :uname the same processor as `uname -s`/`uname -m` say it, which
   bin/core-kernel hands on (ARBACE_ASM_CPU): there a processor's run that does not happen is a failure, not a silence (CRS23 A8's review)."
   {:asm-amd64 (merge '{:record "SYSCALL" :number RAX :args [RDI RSI RDX R10 R8 R9] :result RAX :also {RCX next R11 undef} :stack RSP :host "amd64" :uname "Linux/x86_64"}
-                     {;; read write close lseek mmap mprotect munmap brk writev getpid exit kill gettid set_tid_address exit_group
-                      :calls (into {} (map (juxt identity identity)) [0 1 3 8 9 10 11 12 20 39 60 62 186 218 231])
+                     {;; read write close lseek mmap mprotect munmap brk writev getpid exit kill gettid set_tid_address exit_group; ioctl, as arm64's below
+                      :calls (into {} (map (juxt identity identity)) [0 1 3 8 9 10 11 12 16 20 39 60 62 186 218 231])
                       :state (into '[rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15]
                                    (for [i (range 16) h ["low" "high"]] (str "xmm" i " " h)))})
    :asm-riscv64 (assoc '{:record "ECALL" :number X17 :args [X10 X11 X12 X13 X14 X15] :result X10 :stack X2
@@ -48,31 +50,66 @@
 (defn- st [a n] (eff (list 'st "u64" a n)))
 (defn- call [f & ns] (list 'call (list 'fnref f) (mapv #(list 'ai %) ns)))
 
-(defn- hook "The system call of CROP as the lowering's hook." [crop]
+;; ---------------------------------------------------------------------------------------------------------------
+;; signals (§44.10, crs23-signals-1223): a handler a program installs runs on Linux's frame, at a system call's end
+
+(def signal-machines
+  "What the harness knows of an instruction set's signals: :calls, the numbers passed on in a program that installs a handler, to x86-64's
+  (rt_sigaction, rt_sigprocmask, rt_sigreturn, tkill, tgkill, rt_sigpending); :act, where rt_sigaction's struct holds the restorer (none: riscv64's has
+  none) and the mask. Linux's frame, as a C handler reading ucontext_t sees it, is `frame`'s."
+  {:asm-amd64 {:calls {13 13, 14 14, 15 15, 200 200, 234 234, 127 127} :act {:restorer 16 :mask 24}}
+   :asm-riscv64 {:calls {134 13, 135 14, 139 15, 130 200, 131 234, 136 127} :act {:mask 16}}
+   :asm-arm64 {:calls {134 13, 135 14, 139 15, 130 200, 131 234, 136 127} :act {:restorer 16 :mask 24}}})
+
+(defn- context
+  "The cells of TABLE a signal's frame holds or that its handler may change: all but the flags, the floats' mode and exceptions, and what the
+  lowering has none of (:unlowered)."
+  [t]
+  (vec (remove #(or (= 'flag (get (:cells t) %)) (contains? (:mode (:float t)) %) (contains? (:unlowered t) %)) (:order t))))
+
+(defn- hook
+  "The system call of CROP as the lowering's hook; with the cells CONTEXT, of a program that installs a signal's handler: each is handed over
+  before the call and taken back after it, and the address after it kept (:pc)."
+  [crop & [context]]
   (let [{:keys [record number args result also calls]} (machines crop)]
     ;; mprotect, by x86-64's number
-    {record {:host "ecall" :reads (vec (cons number args)) :writes [result] :also also :takes [number (set (for [[n x] calls :when (= 10 x)] n))]}}))
+    {record (cond-> {:host "ecall" :reads (vec (cons number args)) :writes [result] :also also :takes [number (set (for [[n x] calls :when (= 10 x)] n))]
+                     ;; rt_sigaction, by its number known
+                     :signals [number (set (for [[n x] (:calls (signal-machines crop)) :when (= 13 x)] n))]}
+              context (assoc :context context :pc true))}))
 (defn- link-arch "The linker's words for ISA; amd64's are its own, arm64's the linker's aarch64." [isa]
   (if-let [v (ns-resolve 'arbace.asm.link (symbol (get {"arm64" "aarch64"} (:arch-dir isa) (:arch-dir isa))))] @v link/*arch*))
 
-(defn- words-of "Every word of 64 bits in O's data, at its boundary." [o]
-  (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
-        :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)]
-        i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
-    (.getLong b (int i))))
+(defn- words-of
+  "Every word of 64 bits in O's data, at its boundary, and those off it that are where a function of CODE begins (its address in a packed struct).
+  No other address there: the last bytes of a double, 120.0, and zeros after it read as 0x405e00."
+  [o {:keys [functions]}]
+  (let [begins (if (= flat/*mutant* :words-aligned) #{} (set functions)) low (long (reduce min Long/MAX_VALUE begins)) high (long (reduce max -1 begins))]
+    (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
+          :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN) at (rem (long (:addr s)) 8)]
+          i (range 0 (- (count (:data s)) 7))
+          :let [w (.getLong b (int i))]
+          :when (or (zero? (rem (+ at (long i)) 8)) (and (<= low w high) (begins w)))]
+      w)))
 
 (defn- amd64-differences
   "The cases of O's tables of differences, as places of its CODE: from each address in data that is not written and that an instruction
-  names, the words of 32 bits, each a distance from that address, as long as they lead to instructions and up to the next address so named; of them those in the
+  names, the words of 32 bits, each a distance from that address, or from an address of the same function's code that it names too (labels' addresses
+  that a program subtracts), as long as they lead to instructions and up to the next address so named; of them those in the
   function that names the table. What lies there may be no table: a place too many is one more that a jump is compared with."
   [o {:keys [insns]}]
   (let [data (for [s (:sections o) :when (and (= 2 (bit-and 7 (long (:flags s)))) (pos? (count (:data s))))]
                [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
         word (fn [^long a] (some (fn [[^long from ^long n ^java.nio.ByteBuffer b]] (when (<= from a (+ from n -4)) (long (.getInt b (int (- a from)))))) data))
-        named (reduce (fn [m [_ {:keys [to in]}]] (if (and (integer? to) (word to)) (update m to (fnil conj #{}) in) m)) (sorted-map) insns)]
+        ;; [ADDRESS FUNCTION] of every number and address that an instruction names, where a jump or a call goes left out
+        said (for [[_ {:keys [insn ops to in]}] insns n (if (re-find #"^(J|CALL|TAILJ)" insn) [] (cons to ops)) :when (integer? n)] [(long n) in])
+        named (reduce (fn [m [n in]] (if (word n) (update m n (fnil conj #{}) in) m)) (sorted-map) said)
+        labels (when-not (= flat/*mutant* :labels-unread)
+                 (reduce (fn [m [n in]] (if (= in (:in (get insns n))) (update m in (fnil conj #{}) n) m)) {} said))]
     (for [[[base in] [end _]] (partition 2 1 [[nil nil]] (seq named))
+          from (cons base (mapcat #(get labels %) in))
           a (take-while #(or (nil? end) (< (long %) (long end))) (iterate #(+ 4 (long %)) base))
-          :let [w (word a) to (when w (+ (long base) (long w))) x (get insns to)]
+          :let [w (word a) to (when w (+ (long from) (long w))) x (get insns to)]
           :while x
           :when (in (:in x))]
       to)))
@@ -84,12 +121,82 @@
                  m ["roW" "roX"]]
              [(str k m) v])))
 
+(defn- arm64-addresses
+  "The addresses that registers hold by adr, or adrp and the add of its low 12 bits, at each instruction of CODE's: {ADDRESS {REGISTER
+  ADDRESS}}, REGISTER a number's name without its width (X14 and W14 are \"14\"). A forward flow over each function's instructions (the edges
+  of a fall through and of a branch's place, within one :in, and from each jump through a register to each place nothing else leads to
+  and to each of CASES, the places its switches were found to have, whatever else leads there): an address is known at an instruction
+  when every path in agrees on it. A write of the register (every general register among the decoder's outs of its record: a load's, a
+  pair's two, a written-back base, a store-exclusive's status, an atomic's old value, CASP's pair; and SVC's x0), a call (all but x19 to x29
+  and SP), or two paths that differ forget it, and a place that another function falls or branches to knows nothing (gcc's .cold
+  parts). (CRS23 arm64-diff: clang hoists a switch's adr out of its loop, and a load of its table may follow a call or a join; the
+  reading of a073 found a case reached by a fall through as well, and a place reached from another function.)"
+  [insns cases]
+  (let [reg (fn [r] (when (symbol? r) (let [s (str r)] (case s ("SP" "WSP") "SP" "FP" "29" "LR" "30" (subs s 1)))))
+        imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))
+        stops #{"B" "BR" "BRAA" "BRAAZ" "BRAB" "BRABZ" "RET" "RETAA" "RETAB" "BRK"}
+        calls #{"BL" "BLR" "BLRAA" "BLRAAZ" "BLRAB" "BLRABZ"}
+        saved (set (concat (map str (range 19 30)) ["SP"]))
+        succs (fn [a]
+                (let [{:keys [insn next to in]} (get insns a)]
+                  (filter #(= in (:in (get insns %))) (concat (when (integer? to) [to]) (when-not (stops insn) [next])))))
+        ;; the general registers an instruction writes: those among its record's outs (the decoder's operands, outs first), a pair
+        ;; (CASP's XSeqPair, a number) both of its registers (the reading of a51b: LDXP's second, CASP's pair); the control :writes-first,
+        ;; its first operand alone
+        written (fn [insn ops]
+                  (let [outs (count (:outs (get (:insns (d/table)) insn))) types (mapv :type (d/slots-of insn))]
+                    (if (= flat/*mutant* :writes-first)
+                      (keep reg (take 1 ops))
+                      (mapcat (fn [o ty] (cond (and (symbol? o) (re-find #"^(X|W|SP$|WSP$|FP$|LR$)" (str o))) [(reg o)]
+                                               (and (integer? o) (re-find #"SeqPair" (str ty))) [(str o) (str (inc (long o)))]))
+                              (take outs ops) types))))
+        out (fn [a s]
+              (let [{:keys [insn ops to]} (get insns a) r (reg (first ops))]
+                (cond (calls insn) (select-keys s saved)
+                      ;; a system call writes x0 (the reading of a073)
+                      (= insn "SVC") (dissoc s "0")
+                      (= insn "ADR") (if (integer? to) (assoc s r (long to)) (dissoc s r))
+                      (= insn "ADRP") (assoc s r (+ (bit-and (long a) (bit-not 0xfff)) (* 4096 (long (second ops)))))
+                      (= insn "ADDXri") (if-let [v (get s (reg (second ops)))] (assoc s r (+ (long v) (long (imm (nth ops 2))))) (dissoc s r))
+                      :else (apply dissoc s (written insn ops)))))
+        direct (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (succs a))) {} (keys insns))
+        foreign (set (for [a (keys insns) :let [{:keys [insn next to in]} (get insns a)]
+                           t (concat (when (integer? to) [to]) (when-not (or (stops insn) (calls insn)) [next]))
+                           :when (and (get insns t) (not= in (:in (get insns t))))]
+                       t))
+        ;; a place no instruction falls or branches to, but the first of its function, is a jump's through a register (a switch's case):
+        ;; what is known there is what every such jump of the function knows
+        firsts (set (vals (reduce (fn [m a] (update m (:in (get insns a)) #(if % (min (long %) (long a)) a))) {} (keys insns))))
+        jumps (group-by #(:in (get insns %)) (filter #(#{"BR" "BRAA" "BRAAZ" "BRAB" "BRABZ"} (:insn (get insns %))) (keys insns)))
+        orphans (set (remove #(or (direct %) (firsts %)) (keys insns)))
+        jumped (into orphans (filter insns cases))
+        cases (group-by #(:in (get insns %)) jumped)
+        preds (fn [a] (concat (direct a) (when (jumped a) (jumps (:in (get insns a))))))
+        succs (fn [a] (if (#{"BR" "BRAA" "BRAAZ" "BRAB" "BRABZ"} (:insn (get insns a))) (cases (:in (get insns a))) (succs a)))
+        ;; the control :join-one-side keeps the first path's addresses whatever the others hold
+        join (fn [ss] (cond (empty? ss) {} (= flat/*mutant* :join-one-side) (first ss) :else (reduce (fn [x y] (into {} (filter #(= (val %) (get y (key %)))) x)) ss)))]
+    (loop [ins {} todo (into (sorted-set) (keys insns))]
+      (if-let [a (first todo)]
+        ;; a path not yet followed agrees with every address (the flow starts from the instructions no path in reaches, knowing none,
+        ;; and what is known at an instruction only shrinks); one reached is visited again when what it knows changes
+        (let [ps (preds a) seen (filter #(contains? ins %) ps)]
+          (if (and (seq ps) (empty? seen))
+            (recur ins (disj todo a))
+            ;; the control :foreign-ignored, a place another function leads to as any other
+            (let [i (if (and (foreign a) (not= flat/*mutant* :foreign-ignored)) {} (join (concat (when (contains? ins a) [(ins a)]) (map #(out % (ins %)) seen))))
+                  changed (not= i (get ins a ::none))]
+              (recur (if changed (assoc ins a i) ins) (into (disj todo a) (when changed (succs a)))))))
+        ins))))
+
 (defn- arm64-differences
-  "The cases of O's switches on arm64, as places of its CODE (CRS23 rows-arm64), as a compiler writes them: the table's address by adrp
-  and the add of its low 12 bits, a load of a byte, a half or a word from it by an index register, an adr of the base in the same function,
-  each case the base and the entry times 4 (`add x, base, w, sxtb #2`). The entries read are as many as the compare of the index before
-  the load allows (`cmp w, #K` then `b.hi`: K + 1), else up to the first that leads out of the function; either way none past one that
-  does. What lies past a table's end is another's or data, so a place too many is one more that a jump is compared with, never a jump."
+  "The cases of O's switches on arm64, as places of its CODE (CRS23 rows-arm64, arm64-diff), as compilers write them: a load of a byte, a
+  half or a word by an index register from a table whose address its base register is known to hold there (`arm64-addresses`: adrp and
+  the add of its low 12 bits, or one adr where lld relaxed them, wherever in the function every path in agrees), then an add of the entry
+  to a base register known to hold an address too, extended or shifted as the add says (gcc's `add x, base, w, sxtb #2`, clang's `add x,
+  base, x` of byte offsets or `add x, base, x, lsl #2`). The entries read are as many as the compare of the index before the load allows
+  (`cmp w, #K` then `b.hi`, or -O0's `subs` of a copy kept in memory that a b.hi follows: K + 1), else up to the first that leads out of the
+  function; either way none past one that does. What lies past a table's end is another's or data, so a place too many is one more that a
+  jump is compared with, never a jump."
   [o {:keys [insns]}]
   (let [data (for [s (:sections o) :when (and (= 2 (bit-and 7 (long (:flags s)))) (pos? (count (:data s))))]
                [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
@@ -101,35 +208,54 @@
                             (if signed v (bit-and v (dec (bit-shift-left 1 (* 8 n))))))))
                       data))
         as (vec (sort (keys insns)))
-        reg (fn [r] (subs (str r) 1))
-        imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))]
-    (for [i (range (count as))
-          :let [a (long (nth as i)) {:keys [insn ops in]} (get insns a)]
-          :when (= insn "ADRP")
-          :let [[r k] ops
-                near (subvec as (inc i) (min (count as) (+ i 9)))
-                add (first (filter #(let [x (get insns %)] (and (= "ADDXri" (:insn x)) (= r (first (:ops x))) (= r (second (:ops x))))) near))
-                table (when add (+ (bit-and a (bit-not 0xfff)) (* 4096 (long k)) (long (imm (nth (:ops (get insns add)) 2)))))
-                load (when table (first (filter #(let [x (get insns %)] (and (arm64-loads (:insn x)) (= r (second (:ops x))) (> (long %) (long add)))) near)))
-                [n loaded-signed] (when load (arm64-loads (:insn (get insns load))))
-                li (when load (long (.indexOf ^java.util.List as load)))
-                ;; ldrb and ldrh load without a sign, and the add that makes the case extends it: sxtb and sxth (the extend's option, 4 to 7)
-                signed (or loaded-signed
-                           (when li (some #(let [x (get insns %)] (and (= "ADDXrx" (:insn x)) (<= 4 (bit-shift-right (long (nth (:ops x) 3)) 3))))
-                                          (subvec as (inc li) (min (count as) (+ li 5))))))
-                around (when li (concat (subvec as (inc li) (min (count as) (+ li 9))) (rseq (subvec as (max 0 (- li 8)) li))))
-                base (when n (first (keep #(let [x (get insns %)] (when (and (= "ADR" (:insn x)) (= in (:in x)) (integer? (:to x))) (:to x))) around)))
-                index (when base (reg (nth (:ops (get insns load)) 2)))
-                bound (when base
-                        (first (keep #(let [x (get insns %)]
-                                        (when (and (#{"SUBSWri" "SUBSXri"} (:insn x)) (#{"WZR" "XZR"} (str (first (:ops x)))) (= index (reg (second (:ops x)))))
-                                          (inc (long (imm (nth (:ops x) 2))))))
-                                     (rseq (subvec as (max 0 (- li 12)) li)))))]
-          :when base
-          j (range (or bound 4096))
-          :let [e (entry (+ table (* (long j) (long n))) n signed) to (when e (+ (long base) (* 4 (long e)))) x (get insns to)]
-          :while (and x (= in (:in x)))]
-      to)))
+        reg (fn [r] (let [s (str r)] (if (#{"SP" "WSP"} s) "SP" (subs s 1))))
+        imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))
+        ;; the cases of the tables whose addresses KNOWN gives
+        cases-of (fn [known]
+          (for [li (range (count as))
+                :let [load (long (nth as li)) {:keys [insn ops in]} (get insns load) [n loaded-signed] (arm64-loads insn)]
+                :when n
+                :let [table (if (= flat/*mutant* :adr-nearest)
+                              ;; the control: the adr nearest before the load in the text, whatever the paths
+                              (first (keep #(let [x (get insns (nth as %))] (when (and (= "ADR" (:insn x)) (= (reg (second ops)) (reg (first (:ops x))))) (:to x)))
+                                           (range (dec li) (max -1 (- li 65)) -1)))
+                              (get-in known [load (reg (second ops))]))
+                      ;; the add that makes the case of the entry loaded: the base and the entry extended (ldrb and ldrh load without a sign, and
+                      ;; sxtb and sxth, the extend's option 4 to 7, give it one) or shifted by lsl
+                      v (reg (first ops))
+                      case-add (when table
+                                 (first (filter #(let [x (get insns %)] (and (#{"ADDXrx" "ADDXrs"} (:insn x)) (= in (:in x)) (= v (reg (nth (:ops x) 2)))))
+                                                (subvec as (inc li) (min (count as) (+ li 5))))))
+                      [scale ext-signed] (when case-add
+                                           (let [x (get insns case-add) e (long (nth (:ops x) 3))]
+                                             (if (= "ADDXrx" (:insn x))
+                                               [(bit-and e 7) (<= 4 (bit-shift-right e 3))]
+                                               (when (zero? (bit-shift-right e 6)) [(bit-and e 63) false]))))
+                      signed (or loaded-signed ext-signed)
+                      base (when scale (get-in known [case-add (reg (second (:ops (get insns case-add))))]))
+                      index (when base (reg (nth ops 2)))
+                      ;; the bound: a compare of the index (`cmp w, #K`), or, where the index was kept in memory between them (-O0), the subs
+                      ;; that a b.hi follows; the nearest before the load, either way K + 1
+                      bound (when base
+                              (first (keep #(let [x (get insns (nth as %)) y (get insns (nth as (inc (long %))))]
+                                              (when (and (#{"SUBSWri" "SUBSXri"} (:insn x)) (= in (:in x))
+                                                         (or (and (#{"WZR" "XZR"} (str (first (:ops x)))) (= index (reg (second (:ops x)))))
+                                                             (and (= "Bcc" (:insn y)) (= 8 (first (:ops y))))))
+                                                (inc (long (imm (nth (:ops x) 2))))))
+                                           (range (dec li) (max -1 (- li 13)) -1))))]
+                :when base
+                j (range (or bound 4096))
+                :let [e (entry (+ (long table) (* (long j) (long n))) n signed)
+                      to (when e (+ (long base) (bit-shift-left (long e) (if (= flat/*mutant* :switch-times-4) 2 (long scale))))) x (get insns to)]
+                :while (and x (= in (:in x)))]
+            to))]
+    ;; the places found are cases that the switch's jump leads to, whatever else does: the flow again with those edges, until no more are
+    ;; found (what is known only shrinks as edges are added)
+    (when (some #(arm64-loads (:insn %)) (vals insns))
+      (loop [cases #{}]
+        (let [tos (set (cases-of (arm64-addresses insns cases)))]
+          ;; the control :cases-once, the first round's alone
+          (if (or (every? cases tos) (= flat/*mutant* :cases-once)) tos (recur (into cases tos))))))))
 
 (def ^:private differences
   "How a compiler's switch in code for any address keeps its cases, by the instruction set's directory: (fn [O CODE]) the addresses that O's tables of
@@ -138,10 +264,10 @@
   {"amd64" amd64-differences "arm64" arm64-differences})
 
 (defn- places-of
-  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits at its boundary, and
+  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits (`words-of`), and
   those of its `differences`."
   [isa o code]
-  (concat (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (f o code)) (words-of o)))
+  (concat (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (f o code)) (when-not (= flat/*mutant* :words-unread) (words-of o code))))
 
 (defn- down "The start of the page of X." [x] (* (long page) (quot (long x) (long page))))
 (defn- up "X, or the next page's start." [x] (down (+ (long x) (dec (long page)))))
@@ -167,6 +293,262 @@
                        :when (and (= 6 (bit-and 6 (long (:flags s)))) (pos? n) (not-any? (fn [l] (and (not (:write l)) (<= (long (:from l)) a) (<= (+ a n) (long (:to l))))) loaded))]
                    [a (+ a n)])))))
 
+(defn- u64 [op a b] (list 'bin op "u64" a b))
+(defn- plus [a off] (list 'adds a (list 'i off) 1))
+(defn- cp [dst src n] (eff (list 'copy dst src n)))
+(defn- trap-why [why] (eff (list 'trap why)))
+(defn- when-do [c & ss] (list 'when c (list 'do (vec ss))))
+
+(def ^:private sig-flags
+  "sa_flags' bits (asm-generic/signal-defs.h, arch/x86/include/uapi/asm/signal.h): SA_SIGINFO, SA_RESTORER, SA_NODEFER, SA_RESETHAND."
+  {:siginfo 4 :restorer 0x04000000 :nodefer 0x40000000 :resethand 0x80000000})
+
+(defn- frame
+  "Linux's frame of a signal on CROP's stack as `deliver` builds and reads it, by the slots SP (the stack pointer interrupted), F (the frame), UC, INFO
+  and X (amd64's FP state, arm64's frame record): {:make [STATEMENTS] :uc :pc :mask :enter [...] :sp CELL :back [...]}. CELL the address of a cell in the
+  state, R the restorer's slot, SIG the signal's. The offsets are musl 1.2.6's (arch/ISA/bits/signal.h), the frame's place and size the kernel's
+  (arch/ISA/kernel/signal.c): what is not written is 0. Neither the flags nor the floats' mode and exceptions are cells of the state: amd64's
+  eflags are 0x202 with DF, arm64's pstate and FPSR and FPCR 0, riscv64's fcsr 0, and a handler's change of them is not read back."
+  [crop cell offset]
+  (let [il #(list 'il %) is (fn [s e] (eff (list 'is s e))) [sp f uc info x] (map il [6 7 8 9 10])
+        word (fn [a off v] (st (plus a off) (list 'i v)))
+        regs (fn [base offs] (for [[c off] offs :when (offset c)] (cp (plus base off) (cell c) 8)))
+        wides (fn [base offs] (for [[c off] offs :when (offset c)] (cp (plus base off) (cell c) 16)))
+        back (fn [base offs n] (if (= flat/*mutant* :signal-unread) [] (for [[c off] offs :when (offset c)] (cp (cell c) (plus base off) n))))]
+    (case crop
+      ;; rt_sigframe: pretcode, ucontext (gregs at 40, r8 ... r15 rdi rsi rbp rbx rdx rax rcx rsp rip eflags csgsfs err trapno oldmask cr2; fpregs
+      ;; at 224; uc_sigmask at 296), siginfo at 312; below 128 bytes of red zone, FXSAVE's 512 bytes aligned to 64 (xmm at 160)
+      :asm-amd64
+      (let [gregs (zipmap '[R8 R9 R10 R11 R12 R13 R14 R15 RDI RSI RBP RBX RDX RAX RCX RSP] (map #(+ 40 (* 8 (long %))) (range)))
+            xmm (into {} (for [i (range 16)] [(symbol (str "XMM" i)) (+ 160 (* 16 i))]))]
+        {:make (concat [(is 10 (u64 "and" (u64 "sub" sp '(i 640)) '(i -64)))
+                        (is 7 (u64 "sub" (u64 "and" (u64 "sub" x '(i 440)) '(i -16)) '(i 8)))
+                        (is 8 (plus f 8)) (is 9 (plus f 312))
+                        (eff (list 'zero f 440)) (eff (list 'zero x 512))
+                        ;; UC_SIGCONTEXT_SS | UC_STRICT_RESTORE_SS, no altstack (SS_DISABLE), eflags, the selectors, fpregs
+                        (word uc 0 6) (word uc 24 2)
+                        (st (plus uc 176) (u64 "or" '(i 0x202) (u64 "shl" (ld (cell 'DF)) '(i 10))))
+                        (word uc 184 0x2b000000000033) (st (plus uc 224) x)
+                        (word x 0 0x37f) (word x 24 0xffff00001f80)]
+                       (regs uc gregs) (wides x xmm))
+         :pc 168 :mask 296 :sp 'RSP :at 8
+         ;; what the handler may not change, since no cell holds it: eflags but DF, and MXCSR (with its mask, as FXSAVE wrote them)
+         :fixed [["eflags" uc 176 0 -1025 0x202] ["MXCSR" x 24 0 -1 0xffff00001f80]]
+         :enter (concat [(st f '(il 4)) (st (cell 'RSP) f) (st (cell 'RDI) '(il 1)) (st (cell 'RSI) info) (st (cell 'RDX) uc) (st (cell 'RAX) '(i 0))
+                         (st (cell 'DF) '(i 0))]
+                        ;; the handler starts with the FP state's first (fpu__clear_user_states)
+                        (for [c (keys xmm)] (eff (list 'zero (cell c) 16))))
+         :back (concat (back uc gregs 8) (back x xmm 16)
+                       (when-not (= flat/*mutant* :signal-unread) [(st (cell 'DF) (u64 "and" (u64 "shr" (ld (plus uc 176)) '(i 10)) '(i 1)))]))})
+      ;; a frame record (x29, x30) above rt_sigframe: siginfo, ucontext at 128 (uc_sigmask at 40; uc_mcontext at 176: fault_address, regs at 184,
+      ;; sp 432, pc 440, pstate 448, __reserved at 464: fpsimd_context, magic 0x46508001 and size 528, fpsr, fpcr, vregs at 480, then the end)
+      :asm-arm64
+      (let [xs (zipmap (concat (map #(symbol (str "X" %)) (range 29)) '[FP LR SP]) (map #(+ 184 (* 8 (long %))) (range)))
+            qs (into {} (for [i (range 32)] [(symbol (str "Q" i)) (+ 480 (* 16 i))]))]
+        {:make (concat [(is 10 (u64 "and" (u64 "sub" sp '(i 16)) '(i -16)))
+                        (cp x (cell 'FP) 8) (cp (plus x 8) (cell 'LR) 8)
+                        (is 7 (u64 "sub" x '(i 4688))) (is 8 (plus f 128)) (is 9 f)
+                        (eff (list 'zero f 4688))
+                        (word uc 24 2) (word uc 464 0x21046508001)]
+                       (regs uc xs) (wides uc qs))
+         :pc 440 :mask 40 :sp 'SP :at 0
+         :fixed [["pstate" uc 448 0 -1 0] ["FPSR" uc 472 0 0xffffffff 0] ["FPCR" uc 472 32 0xffffffff 0]]
+         ;; x1 and x2 only under SA_SIGINFO (arch/arm64/kernel/signal.c's setup_rt_frame): else the interrupted program's
+         :enter [(st (cell 'SP) f) (st (cell 'X0) '(il 1))
+                 (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:siginfo sig-flags))) '(i 0)) (st (cell 'X1) info) (st (cell 'X2) uc))
+                 (st (cell 'FP) x) (st (cell 'LR) '(il 4))]
+         :back (concat (back uc xs 8) (back uc qs 16))})
+      ;; rt_sigframe: siginfo, ucontext at 128 (uc_sigmask at 40; uc_mcontext at 176: the pc, x1 ... x31, then f0 ... f31 at 432 and fcsr at 688)
+      :asm-riscv64
+      (let [xs (into {} (for [i (range 1 32)] [(symbol (str "X" i)) (+ 176 (* 8 i))]))
+            fs (into {} (for [i (range 32)] [(symbol (str "F" i "_D")) (+ 432 (* 8 i))]))]
+        {:make (concat [(is 7 (u64 "and" (u64 "sub" sp '(i 1088)) '(i -16))) (is 8 (plus f 128)) (is 9 f)
+                        (eff (list 'zero f 1088))
+                        (word uc 24 2)]
+                       (regs uc xs) (regs uc fs))
+         :pc 176 :mask 40 :sp 'X2 :at 0
+         :fixed [["fcsr" uc 688 0 0xffffffff 0]]
+         :enter [(st (cell 'X2) f) (st (cell 'X10) '(il 1)) (st (cell 'X11) info) (st (cell 'X12) uc) (st (cell 'X1) '(il 4))]
+         :back (concat (back uc xs 8) (back uc fs 8))}))))
+
+(defn- signal-code
+  "The functions of a program that installs a signal's handler (§44.10), commands of ci: mach$signal (number T), the handler crt calls for every one of the
+  program's, which keeps the signal and its siginfo for the system call's end (a fault's, where the lowered code keeps no context, traps by name);
+  mach$deliver (D), which runs the one kept at its argument on Linux's frame and reads the context back after it; and what mach$ecall adds: rt_sigaction with the
+  handler crt is told mach$signal, rt_sigreturn refused, the signals kept during the call delivered after its result, in the order crt kept them,
+  and taken off again (a stack: a handler's own calls deliver theirs alone). SIG is the static of the table: at 0 whether a
+  system call runs, 16 the stack's end, 24 and 56 rt_sigaction's structs as crt takes them, at 96 the program's handler, flags,
+  restorer and mask of each signal, at 2144 the flags of the old action rt_sigaction gives back, at 2152 the number of the calls made to crt (a
+  signal kept with it: those kept by one call are one batch, whose frames Linux sets up together), at 2160 and 2168 the last of the batch kept,
+  its number and its call's, at 2176 sixteen signals kept (and one spare),
+  each 160 bytes: the number, the siginfo at 8, the call's number at 136, the context's mask at 144 and at 152 whether it is set (1),
+  delivered by crt after a handler's return (2, raised again: 3) (§44.10, S1)."
+  [crop p sig sys t-fn d-fn]
+  (let [{:keys [number args result stack]} (machines crop) {:keys [act]} (signal-machines crop)
+        offset (:offset p) cell (fn [x] (list 'adds '(g 0) (list 'i (get offset x)) 1))
+        at (get (:fn p) :at) size (long (offset :end))
+        s (fn [off] (list 'adds (list 'g sig) (list 'i off) 1))
+        ;; a call to crt: its number counted, the signals it keeps one batch
+        insys (fn [v] (if (= v 1) (list 'do [(st (s 0) '(i 1)) (st (s 2152) (u64 "add" (ld (s 2152)) '(i 1)))]) (st (s 0) (list 'i v))))
+        tail (s 16) ent (fn [x] (list 'adds (s 2176) x 160))
+        sys* (fn [& as] (eff (apply call sys as)))
+        {:keys [make pc mask enter back fixed] :as fr} (frame crop cell offset)
+        tab (fn [sig-expr] (list 'adds (s 96) sig-expr 32))
+        arg #(ld (cell (nth args %)))
+        tramp (list 'fa t-fn)
+        ;; what a handler's frame blocks besides the mask before it: sa_mask and the signal itself but with SA_NODEFER; the controls'
+        ;; :signal-nodefer-gone never blocks the signal, :signal-nodefer-ignored always does
+        adds (fn [sx fx mx] (u64 "or" mx (list 'if (if (= flat/*mutant* :signal-nodefer-ignored) '(cmp "ne" "u64" (i 0) (i 0))
+                                                     (list 'cmp "ne" "u64" (u64 "and" fx (list 'i (:nodefer sig-flags))) '(i 0)))
+                                               '(i 0)
+                                               (if (= flat/*mutant* :signal-nodefer-gone) '(i 0) (u64 "shl" '(i 1) (u64 "sub" sx '(i 1)))))))]
+    {:functions
+     [(list 'code t-fn 6 0 0 0 0 ['(pi 0) '(pi 1) '(pi 2)]
+            (list 'do (vec (remove nil? [(when-do (list 'cmp "eq" "u64" (ld (s 0)) '(i 0)) (trap-why "a signal at a synchronous fault, whose context the lowered code does not keep"))
+                       (when-do (list 'cmp "ge" "u64" (ld tail) '(i 16)) (trap-why "more than sixteen signals kept for a system call's end"))
+                       (eff (list 'is 3 (ent (ld tail))))
+                       (st '(il 3) '(il 0)) (cp (plus '(il 3) 8) '(il 1) 128) (st (plus '(il 3) 136) (ld (s 2152)))
+                       ;; one crt sets up on a frame of the batch, or one it delivers once a handler's call returned (the reading of S1's cure,
+                       ;; q-limblock): crt's deliverPending takes the lowest first and each frame's own pending ones inside it, so a frame set up
+                       ;; under the last of the batch has a lower number than it (the same number, when its own mask leaves it unblocked);
+                       ;; a higher one came after that handler's return, which Linux decides at rt_sigreturn: it is set up again then (4: 2,
+                       ;; to be raised again by the batch's first). 2160 and 2168: the last of the batch, its number and its call's. The
+                       ;; control :signal-later-joins, every one in the batch
+                       (eff (list 'is 4 (list 'if (list 'bin "and" "u64" (list 'cmp "eq" "u64" (ld (s 2168)) (ld (s 2152)))
+                                                       (list 'bin "or" "u64" (list 'cmp "gt" "u64" '(il 0) (ld (s 2160)))
+                                                             (list 'bin "and" "u64" (list 'cmp "eq" "u64" '(il 0) (ld (s 2160)))
+                                                                   (list 'cmp "ne" "u64" (u64 "and" (adds '(il 0) (ld (plus (tab '(il 0)) 8)) (ld (plus (tab '(il 0)) 24)))
+                                                                                              (u64 "shl" '(i 1) (u64 "sub" '(il 0) '(i 1))))
+                                                                         '(i 0)))))
+                                              (if (= flat/*mutant* :signal-later-joins) '(i 0) '(i 2)) '(i 0))))
+                       (st (plus '(il 3) 152) '(il 4))
+                       (when-do '(cmp "eq" "u64" (il 4) (i 0)) (st (s 2160) '(il 0)) (st (s 2168) (ld (s 2152))))
+                       (st tail (u64 "add" (ld tail) '(i 1)))
+                       ;; the controls' :signal-early: delivered before the call's result
+                       (when (= flat/*mutant* :signal-early) (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) [(list 'ai (u64 "sub" (ld tail) '(i 1)))]))
+                                                                        (st tail (u64 "sub" (ld tail) '(i 1)))]))
+                       '(ret)]))))
+      (list 'code d-fn 16 0 (+ size 16) 0 0 ['(pi 0)]
+            (list 'do (vec (concat
+                            [(eff '(is 11 (il 0))) (eff (list 'is 0 (ent '(il 11))))
+                             ;; one raised again by its batch's first (2, then 3) runs when crt delivers it again
+                             (when-do (list 'cmp "ge" "u64" (ld (plus '(il 0) 152)) '(i 2)) '(ret))
+                             (eff '(is 1 (ld "u64" (il 0)))) (eff (list 'is 2 (ld (tab '(il 1))))) (eff (list 'is 3 (ld (plus (tab '(il 1)) 8))))
+                             (eff (list 'is 4 (ld (plus (tab '(il 1)) 16)))) (eff (list 'is 5 (ld (plus (tab '(il 1)) 24))))
+                             (cp '(fp 0) '(g 0) size)
+                             ;; the masks as Linux sets up one batch's frames (S1): crt kept them in the order they run, the last one's frame the first
+                             ;; set up, on the mask before them (B); each frame's context holds B and what the frames set up before it block (the batch's
+                             ;; later ones), and the first to run runs with all of it blocked. The batch's first computes them all; a later one runs with
+                             ;; the mask its predecessor's context gave back, as on Linux
+                             (insys 1)
+                             (sys* '(i 14) '(i 0) '(i 0) (list 'fp size) '(i 8) '(i 0) '(i 0))
+                             (when-do (list 'cmp "eq" "u64" (ld (plus '(il 0) 152)) '(i 0))
+                                      (eff '(is 14 (il 11)))
+                                      (list 'loop (list 'bin "and" "u64" (list 'cmp "lt" "u64" '(il 14) (ld tail))
+                                                        (list 'cmp "eq" "u64" (ld (plus (ent '(il 14)) 136)) (ld (plus '(il 0) 136))))
+                                            nil (list 'do [(eff (list 'is 14 (u64 "add" '(il 14) '(i 1))))]) 0)
+                                      (eff (list 'is 13 (ld (list 'fp size)))) (eff '(is 12 (il 14)))
+                                      ;; the control :signal-frames-alone: each frame set up on the mask before the batch, as if it were the only one
+                                      (list 'loop (list 'cmp "gt" "u64" '(il 12) '(il 11)) nil
+                                            (list 'do [(eff (list 'is 12 (u64 "sub" '(il 12) '(i 1)))) (eff (list 'is 15 (ent '(il 12))))
+                                                       (when-do (list 'cmp "ne" "u64" (ld (plus '(il 15) 152)) '(i 2))
+                                                                (st (plus '(il 15) 144) (if (= flat/*mutant* :signal-frames-alone) (ld (list 'fp size)) '(il 13)))
+                                                                (st (plus '(il 15) 152) '(i 1))
+                                                                (eff (list 'is 13 (adds (ld '(il 15)) (ld (plus (tab (ld '(il 15))) 8))
+                                                                                        (u64 "or" '(il 13) (ld (plus (tab (ld '(il 15))) 24)))))))]) 0)
+                                      (st (list 'fp (+ size 8)) (if (= flat/*mutant* :signal-frames-alone) (adds '(il 1) '(il 3) (u64 "or" (ld (list 'fp size)) '(il 5))) '(il 13)))
+                                      (sys* '(i 14) '(i 2) (list 'fp (+ size 8)) '(i 0) '(i 8) '(i 0) '(i 0))
+                                      ;; those crt delivered once a handler's call returned: pending again, under this mask, which blocks them, for
+                                      ;; crt to deliver as Linux does at that handler's rt_sigreturn (the mask its context gives back, the action then)
+                                      (eff '(is 12 (il 11)))
+                                      (list 'loop (list 'cmp "lt" "u64" '(il 12) '(il 14)) nil
+                                            (list 'do [(eff (list 'is 15 (ent '(il 12))))
+                                                       (when-do (list 'cmp "eq" "u64" (ld (plus '(il 15) 152)) '(i 2))
+                                                                (st (plus '(il 15) 152) '(i 3))
+                                                                (sys* '(i 62) (call sys '(i 39) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0)) (ld '(il 15)) '(i 0) '(i 0) '(i 0) '(i 0)))
+                                                       (eff (list 'is 12 (u64 "add" '(il 12) '(i 1))))]) 0))
+                             ;; SA_RESETHAND: the action is SIG_DFL again, crt's as well
+                             (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:resethand sig-flags))) '(i 0))
+                                      (st (s 24) '(i 0)) (st (s 32) (u64 "and" '(il 3) (list 'i (bit-not (long (:resethand sig-flags))))))
+                                      (st (s 40) '(il 4)) (st (s 48) '(il 5)) (st (tab '(il 1)) '(i 0))
+                                      (sys* '(i 13) '(il 1) (s 24) '(i 0) '(i 8) '(i 0) '(i 0)))
+                             (insys 0)
+                             ;; the return address: the restorer the program gave (amd64's must), else the kernel's, which no address of the program's is
+                             (if (= crop :asm-riscv64)
+                               (eff '(is 4 (i 0)))
+                               (when-do (list 'cmp "eq" "u64" (u64 "and" '(il 3) (list 'i (:restorer sig-flags))) '(i 0))
+                                        (if (= crop :asm-amd64) (trap-why "a handler with no restorer, which Linux does not run on x86-64") (eff '(is 4 (i 0))))))
+                             (eff (list 'is 6 (ld (cell stack))))]
+                            make
+                            ;; the siginfo: riscv64's always, the others' under SA_SIGINFO alone (arm64's setup_rt_frame, x86's line 193), else 0
+                            [(if (= crop :asm-riscv64) (cp (plus '(il 9) 0) (plus '(il 0) 8) 128)
+                               (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:siginfo sig-flags))) '(i 0)) (cp (plus '(il 9) 0) (plus '(il 0) 8) 128)))
+                             (cp (plus '(il 8) mask) (plus '(il 0) 144) 8)
+                             (cp (plus '(il 8) pc) (cell :pc) 8)]
+                            enter
+                            [(st (cell :ra) '(il 4))
+                             (list 'x (list 'ecall (list 'call (list 'fnref at) [(list 'ai '(il 2))]) []))
+                             (when-do (list 'cmp "ne" "u64" (ld (cell stack)) (plus '(il 7) (:at fr)))
+                                      (trap-why "a handler that returns with another stack pointer than its frame's"))]
+                            ;; what no cell holds and the frame wrote: a handler that changes it traps by its name, never read back silently
+                            (for [[nm base off sh m want] fixed]
+                              (when-do (list 'cmp "ne" "u64" (u64 "and" (u64 "shr" (ld (plus base off)) (list 'i sh)) (list 'i m)) (list 'i want))
+                                       (trap-why (str "a handler that changes the context's " nm ", which no cell of the state holds"))))
+                            [
+                             ;; rt_sigreturn: the state as it was, the context's registers in it, the context's mask
+                             (cp '(g 0) '(fp 0) size)]
+                            back
+                            [(when-do (list 'cmp "ne" "u64" (ld (plus '(il 8) pc)) (ld (cell :pc)))
+                                      (trap-why "a handler that moves the context's pc"))
+                             (eff (list 'is 12 (ld tail)))
+                             (insys 1)
+                             ;; the controls' :signal-mask-unread: the mask before the handler again, not the context's
+                             (sys* '(i 14) '(i 2) (if (= flat/*mutant* :signal-mask-unread) (list 'fp size) (plus '(il 8) mask)) '(i 0) '(i 8) '(i 0) '(i 0))
+                             (insys 0)
+                             ;; what that rt_sigreturn delivers runs now, on top of the frames below it, as Linux's next delivery; then taken off
+                             (eff '(is 14 (il 12)))
+                             (list 'loop (list 'cmp "lt" "u64" '(il 14) (ld tail)) nil
+                                   (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) ['(ai (il 14))])) (eff (list 'is 14 (u64 "add" '(il 14) '(i 1))))]) 0)
+                             (st tail '(il 12))
+                             '(ret)]))))]
+     ;; mach$ecall's: rt_sigaction (13) and rt_sigreturn (15) by x86-64's numbers in its slot 1, the program's arguments; slots 2 to 7 its own,
+     ;; 8 the stack's end before the call, 9 the drain's place
+     :sigaction
+     [(eff (list 'is 8 (ld tail)))
+      (when-do '(cmp "eq" "i64" (il 1) (i 15)) (trap-why "rt_sigreturn, which here only a handler's return to its restorer makes"))
+      (when-do '(cmp "eq" "i64" (il 1) (i 13))
+               (eff (list 'is 2 (arg 0))) (eff (list 'is 3 (arg 1))) (eff (list 'is 4 (arg 2))) (eff '(is 7 (i 0)))
+               (st (s 2144) '(i 0))
+               (when-do '(cmp "lt" "u64" (bin "sub" "u64" (il 2) (i 1)) (i 64)) (eff (list 'is 7 (ld (tab '(il 2))))) (st (s 2144) (ld (plus (tab '(il 2)) 8))))
+               (when-do '(cmp "ne" "u64" (il 3) (i 0))
+                        (st (s 24) (list 'if (list 'cmp "lt" "u64" (ld '(il 3)) '(i 2)) (ld '(il 3)) tramp))
+                        (st (s 32) (ld (plus '(il 3) 8)))
+                        (st (s 40) (if (:restorer act) (ld (plus '(il 3) (:restorer act))) '(i 0)))
+                        (st (s 48) (ld (plus '(il 3) (:mask act)))))
+               (insys 1)
+               (eff (list 'is 5 (call sys '(i 13) '(il 2) (list 'if '(cmp "ne" "u64" (il 3) (i 0)) (s 24) '(i 0)) (list 'if '(cmp "ne" "u64" (il 4) (i 0)) (s 56) '(i 0))
+                                      (arg 3) '(i 0) '(i 0))))
+               (insys 0)
+               (when-do '(cmp "eq" "i64" (il 5) (i 0))
+                        (when-do '(cmp "ne" "u64" (il 3) (i 0))
+                                 (cp (tab '(il 2)) '(il 3) 16)
+                                 (st (plus (tab '(il 2)) 16) (if (:restorer act) (ld (plus '(il 3) (:restorer act))) '(i 0)))
+                                 (st (plus (tab '(il 2)) 24) (ld (plus '(il 3) (:mask act)))))
+                        (apply when-do '(cmp "ne" "u64" (il 4) (i 0)) (remove nil? [
+                                 (st '(il 4) (list 'if (list 'cmp "eq" "u64" (ld (s 56)) tramp) '(il 7) (ld (s 56))))
+                                 ;; the flags the program gave: crt's lack SA_RESETHAND once it ran (Linux's get_signal sets only the handler)
+                                 (st (plus '(il 4) 8) (ld (s 2144)))
+                                 (when (:restorer act) (st (plus '(il 4) (:restorer act)) (ld (s 72))))
+                                 ;; the controls' :signal-oldact: the mask at the other struct's offset (riscv64's 16, the others' 24)
+                                 (st (plus '(il 4) (if (= flat/*mutant* :signal-oldact) ({16 24 24 16} (:mask act)) (:mask act))) (ld (s 80)))])))
+               (st (cell result) '(il 5)))]
+     ;; the signals this call kept (from its slot 8, the stack's end before it), each delivered, then taken off
+     :drain [(eff '(is 9 (il 8)))
+             (list 'loop (list 'cmp "lt" "u64" '(il 9) (ld tail)) nil
+                   (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) ['(ai (il 9))])) (eff (list 'is 9 (u64 "add" '(il 9) '(i 1))))]) 0)
+             (st tail '(il 8))]
+     :insys insys}))
+
 (defn commands
   "The ELF executable BYTES of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
   meaning table's form; EDIT a change of the machine unit."
@@ -176,23 +558,30 @@
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
         code (flat/code-of isa u)
-        p (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep)
+        p0 (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep)
+        ;; a program that installs a signal's handler (§44.10): every cell of the context handed over at its system calls, its functions' addresses taken
+        signals (:signals p0)
+        p (if signals (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop (context t)) :kept keep :through true) p0)
+        calls (if signals (merge calls (:calls (signal-machines crop))) calls)
         ;; the program may change what its memory permits (mprotect): its code's pages, by whole pages
         protects (:protects p) code-pages (vec (for [s (:sections o) :let [a (long (:addr s)) n (long (:size s))] :when (and (= 6 (bit-and 6 (long (:flags s)))) (pos? n))] [(down a) (up (+ a n))]))
         page-up (fn [x] (list 'bin "and" "u64" (list 'bin "add" "u64" x (list 'i (dec (long page)))) (list 'i (- (long page)))))
-        n (long (:next-fn p)) main n sys (inc n) mmap (+ 2 n)
+        n (long (:next-fn p)) main n sys (inc n) mmap (+ 2 n) t-fn (+ 3 n) d-fn (+ 4 n)
         cell (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))
         statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(seq (:data %)) loaded))
         ;; the kernel's own limit; argc 1, a name, no environment and an empty auxiliary vector stand 4096 bytes below its top
-        stack-size 8388608 top (- stack-size 4096) name-at (+ top 64)]
+        stack-size 8388608 top (- stack-size 4096) name-at (+ top 64)
+        sig (inc (count statics)) sc (when signals (signal-code crop p sig sys t-fn d-fn))]
     (assoc p :commands
            ;; ci takes a static and a function by its number, declared before its use and in order
            (vec (sort-by (fn [[h n]] (case h (static data) [0 n] fn [1 n] [2 0])) (concat
                  (:commands p)
                  (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
+                 (when signals [(list 'static sig 4896 16 0) (list 'fn t-fn "mach$signal") (list 'fn d-fn "mach$deliver")])
+                 (:functions sc)
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
-                  (list 'code (get (:fn p) "ecall") 2 0 0 0 0 []
+                  (list 'code (get (:fn p) "ecall") (if signals 10 2) 0 0 0 0 []
                         (list 'do (vec (concat
                                         [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1)))]
                                         (for [[a b] (sort calls)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i a)) (list 'do [(eff (list 'is 1 (list 'i b)))])))
@@ -225,11 +614,15 @@
                                                                          (and* (list 'cmp "lt" "u64" (arg 0) (list 'i hi))
                                                                                (list 'cmp "gt" "u64" (list 'bin "add" "u64" (arg 0) (page-up (arg 1))) (list 'i lo))))))
                                                    (list 'do [(eff '(trap "a system call that takes the execution away from the code"))]))]))
-                                        [(st (cell result) (apply call sys '(il 1) (for [[i a] (map-indexed vector args) :let [v (ld (cell a))]]
+                                        (let [g (st (cell result) (apply call sys '(il 1) (for [[i a] (map-indexed vector args) :let [v (ld (cell a))]]
                                                                                     ;; the controls' :prot-dropped: crt is not told what mmap and mprotect permit
                                                                                     (if (and (= i 2) (= flat/*mutant* :prot-dropped))
                                                                                       (list 'if '(bin "or" "u64" (cmp "eq" "i64" (il 1) (i 9)) (cmp "eq" "i64" (il 1) (i 10))) '(i 3) v)
-                                                                                      v))))]))))
+                                                                                      v))))]
+                                          ;; with a handler: rt_sigaction and rt_sigreturn its own, the signals kept for the call's end delivered after its result
+                                          (if signals
+                                            (concat (:sigaction sc) [((:insys sc) 1) (when-do (quote (cmp "ne" "i64" (il 1) (i 13))) g) ((:insys sc) 0)] (:drain sc))
+                                            [g]))))))
                   (list 'code main 1 0 0 0 0 []
                         (list 'do (vec (concat
                                         (for [{:keys [from to]} loaded]
@@ -240,8 +633,10 @@
                                          (st (list 'adds '(il 0) (list 'i (+ top 8)) 1) (list 'adds '(il 0) (list 'i name-at) 1))
                                          ;; "program"
                                          (st (list 'adds '(il 0) (list 'i name-at) 1) '(i 0x6d6172676f7270))
-                                         (st (cell stack) (list 'adds '(il 0) (list 'i top) 1))
-                                         (list 'x (list 'ecall (list 'fnref (get (:fn p) entry)) []))
+                                         (st (cell stack) (list 'adds '(il 0) (list 'i top) 1))]
+                                        ;; how floats round, and which of their exceptions trap, as a program finds it
+                                        (for [[c v] (:mode (:float t)) :when (not= 0 v)] (st (cell c) (list 'i v)))
+                                        [                                         (list 'x (list 'ecall (list 'fnref (get (:fn p) entry)) []))
                                          (eff '(trap "the program's entry came back"))]))))
                   (list 'entry main)]))))))
 
@@ -252,6 +647,10 @@
     (let [nm (.getName (java.io.File. file)) {:keys [commands records]} (commands crop (bytes-of file) table edit)]
       [(k/print-unit (c/raise commands (str nm ".nodes") {:crop :c :nodes nm})) records])
     (catch arbace.lang.ExceptionInfo e (if-let [c (:asm/class (ex-data e))] {:refused (name c) :why (.getMessage e)} (throw e)))))
+
+(defn- lowered-or-crash "`lowered`, a failure of the lowering's own its result too: the class crash, the exception's text." [crop table file]
+  (try (lowered crop table file)
+       (catch Exception e {:refused "crash" :why (str/replace (str e) #"\s+" " ")})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the judge
@@ -325,7 +724,7 @@
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS] ...], PROBLEM nil when it is as
   recorded. Where this processor is the instruction set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
-  (let [{:keys [crop state values sample programs controls compressed] most :lines} (read-string (text data)) isa (asm/isa-of crop)
+  (let [{:keys [crop state values sample programs controls compressed lacks] most :lines} (read-string (text data)) isa (asm/isa-of crop)
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
         base (fn [p] (last (str/split p #"/")))
         [state-file functions] state
@@ -333,22 +732,28 @@
         lst (str work "/programs.list")
         _ (spit lst (str/join (for [[n p] (concat [[(base state-file) state-file]] (when values [[(base values) values]]) picked)] (str n "\t" root "/" p ".s\n"))))
         _ (with-out-str (binding [link/*arch* (link-arch isa)] (link/build-tests lst work nil (:arch-dir isa))))
+        ;; a program its assembler or linker refuses is one named failure, the others judged all the same
+        built (into {} (for [l (str/split-lines (text (str work "/build.tsv"))) :let [[n c w] (str/split l #"\t" -1)]] [n [c w]]))
+        unbuilt (fn [n] (let [[c w] (get built n)] (when-not (= c "built") {:refused (or c "unlisted") :why (str "not built: " (or c "not in the list") ", " w)})))
         headers (into {} (for [l (str/split-lines (text (str work "/want.tsv"))) :let [[n e o] (str/split l #"\t" -1)]]
                            [n {:exit (parse-long e) :stdout (String. (byte-array (map unchecked-byte (asm/unhex o))) "ISO-8859-1")}]))
         judged (fn [n table edit judge]
+                 (if-let [u (unbuilt n)] [(judge u nil) nil]
                  (let [out (str work "/" n) r (lowered crop table out edit) r (if (map? r) r [(run-unit exe (first r) out) (second r)])]
                    [(or (when-let [m (get most (symbol n))] (when (vector? r) (let [k (count (str/split-lines (text (str out ".core"))))] (when (> k (long m)) (str k " lines of text, more than " m)))))
+                        ;; a trap the program can never need, asked at none of its places (:lacks)
+                        (when-let [words (get lacks (symbol n))] (when (and (vector? r) (str/includes? (text (str out ".core")) words)) (str "its text holds \"" words "\"")))
                         (judge r out))
-                    (when (vector? r) (second r))]))
+                    (when (vector? r) (second r))])))
         written (fn [r out f] (cond (map? r) (:why r)
                                     (not= 0 (:status (first r))) (str "ended with " (:status (first r)) ", " (:fault (first r)))
                                     :else (f (words (str out ".out")))))
         states (read-words (str root "/" state-file ".txt")) numbers (when values (get (read-words (str root "/" values ".txt")) nil))
         of {:state [(base state-file) (fn [r out] (written r out #(compare-state crop functions states %)))]
             :values (when values [(base values) (fn [r out] (written r out #(compare-values numbers %)))])}
-        itself (fn [n judge] (let [out (str work "/" n ".cpu") exe (str work "/" n)]
+        itself (fn [n judge] (if-let [u (unbuilt n)] [(str "this processor: " n) (judge u nil) nil] (let [out (str work "/" n ".cpu") exe (str work "/" n)]
                                (.setExecutable (java.io.File. exe) true)
-                               [(str "this processor: " n) (judge [(run-command [exe] out) nil] out) nil]))]
+                               [(str "this processor: " n) (judge [(run-command [exe] out) nil] out) nil])))]
     (concat
      (when compressed [["an object with a compressed debug section" (compressed-problem isa work) nil]])
      (case (processor crop (System/getProperty "os.arch") (System/getenv "ARBACE_ASM_CPU"))
@@ -447,7 +852,7 @@
   record state CROP FILE FUNCTION ... | record values FILE: a machine's output as a record's text
   census ROOT WORK CROP LIST OUT: `census`' rows in the file OUT, the counts printed
   units ROOT CROP LIST OUT: each executable of LIST (NAME<tab>FILE) lowered to OUT/NAME.core, a line a program in OUT/units.tsv: NAME,
-  lowered or refused, the class, why."
+  lowered or refused, the class (crash, a failure of the lowering's own), why, or the table's records it has."
   [& [verb a b c d e :as args]]
   (case verb
     "check" (let [rs (doall (check a b c d (not= e "all"))) bad (filter second rs) recs (into #{} (mapcat #(nth % 2)) rs)
@@ -469,10 +874,11 @@
                (doseq [[k c] (sort-by (fn [[k c]] [(first k) (- (long c)) (str k)]) @n)] (println (str c "\t" (str/join "\t" k))))
                (shutdown-agents))
     "units" (let [isa (asm/isa-of (keyword b)) form (read-string (text (str a "/test/core/mach/" (:arch-dir isa) ".edn")))]
-              (spit (str d "/units.tsv")
-                    (str/join (for [l (str/split-lines (text c)) :when (seq l) :let [[n f] (str/split l #"\t") r (lowered (keyword b) form f)]]
-                                (if (map? r)
-                                  (str n "\trefused\t" (:refused r) "\t" (:why r) "\n")
-                                  (do (spit (str d "/" n ".core") (first r)) (str n "\tlowered\t-\t-\n"))))))
+              (with-open [o (java.io.PrintWriter. (str d "/units.tsv"))]
+                (doseq [l (str/split-lines (text c)) :when (seq l) :let [[n f] (str/split l #"\t") r (lowered-or-crash (keyword b) form f)]]
+                  (.println o ^String (if (map? r)
+                                        (str n "\trefused\t" (:refused r) "\t" (:why r))
+                                        (do (spit (str d "/" n ".core") (first r)) (str n "\tlowered\t-\t" (str/join " " (second r))))))
+                  (.flush o)))
               (shutdown-agents))
     (do (println "usage: arbace.kernel.asm.run check | record | units") (System/exit 2))))
