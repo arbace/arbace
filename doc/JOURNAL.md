@@ -1956,3 +1956,21 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by me:** the changes to the reader, the analyzer, j2g and the core; a program of my own, 42 lines of conditionals and constants, equals Java 26 on the core and on class files.
 - **Two choices built as recommended, not ruled:** wide runs by hand, not nightly; `1L >>> 3L` is a constant, as the specification says, though javac does not fold it.
 - **Owed for the final proofs:** the interpreter on a build of this tree, `java-emit run jd1` in Go, and the gate's steps over the reader, the analyzer and j2g.
+
+## 2026-12-23 11:39 UTC: Rust's pack of core grows by twelve bodies (rust-pack-2-1223)
+
+- **The pack** of core's compiled bodies that C printed as Rust needs holds 713 now: `slice::from_raw_parts` and `from_raw_parts_mut` with what they call, and the operators over `&F` and `&mut F`. All twelve equal the pinned rustc's MIR.
+- **The front:** a static's initializer may call the program's own `const fn`, and read an element of an array behind a reference. What it cannot evaluate it refuses by name, as before.
+- **Judged:** c2r's references whole, none of 24 texts left out; spectral at N=1000 and fasta-8 equal to gcc's whole output. The tools' record was taken again: rustc's `unused_unsafe` 21 to 4.
+- **Read by me** (32 lines of the front).
+- **Owed for the final proofs:** c2r-tools' record at the final head (it was taken before core-diff-1223 changed c2r), c2r-sample and c2r-controls whole, `c2r-objects-judge volatile`, the kernel files' texts.
+- **Waits for the user:** publishing both packs and the two Rust tools' packages with the oracle records; until then a fresh clone finds neither pack.
+
+## 2026-12-23 11:42 UTC: Signals in lowered machine code (crs23-signals-1223)
+
+- **Machine code for arm64, riscv64 and amd64 takes signals on the core's evaluator** as it does under Linux: the frame on the stack with its context, siginfo and mask; the handler's changes to the context taken back at its return; the alternate stack's refusal by name; a synchronous fault's own signal.
+- **Two signals at once** are set up as Linux does: the highest number first on the stack, so that the lowest runs first, each frame's mask the one before it. A signal that a handler's return unblocks is decided then, by the mask and the action of that moment.
+- **Read three times by a second agent,** which found a silent wrong value each time (the mask of a second frame, a deferred signal's action, the order); all cured, each with a row on the three machines that failed first and a control.
+- **Proof:** amd64's step at the merged head on this processor: 107 judged, 0 failed; seven linked programs give 0 on it, three runs each. arm64 on its processor and riscv64 on its interpreter: every signal row and control, 0 failed. A program without signals lowers to the same text as before.
+- **Named limits:** a signal raised again carries `kill`'s siginfo (every signal there is one today); a handler sees x87's state as at its start, not the interrupted code's (to be refused by name or made right in the next slice).
+- **Owed for the final proofs:** asm-flat-arm64 and asm-flat-sample whole, once after threads (crs23-clone-1223) are in too.

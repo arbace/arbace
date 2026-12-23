@@ -7,8 +7,9 @@
  :compressed true
  :sample [mach-amd64-hello mach-amd64-shift mach-amd64-switch mach-amd64-places mach-amd64-compiled mach-amd64-undef-away mach-amd64-undef-next mach-amd64-switch-r11 mach-amd64-switch-call mach-amd64-switch-cold
           mach-amd64-ioctl mach-amd64-r11 mach-amd64-undefined mach-amd64-noneread mach-amd64-rowrite mach-amd64-protnone mach-amd64-unmapped mach-amd64-pages
-          mach-amd64-noexec mach-amd64-noexecnum mach-amd64-jit mach-amd64-x87few mach-amd64-x87on mach-amd64-x87left mach-amd64-x87prec mach-amd64-x87mask mach-amd64-x87
-          mach-amd64-mxcsr mach-amd64-ssemask mach-amd64-flush]
+          mach-amd64-noexec mach-amd64-noexecnum mach-amd64-jit mach-amd64-sigread mach-amd64-sigwrite mach-amd64-sigdefer mach-amd64-sigmask mach-amd64-sigreplace mach-amd64-sigmxcsr
+          mach-amd64-sigtwo mach-amd64-sigheld mach-amd64-siglater mach-amd64-x87few mach-amd64-x87on mach-amd64-x87left mach-amd64-x87prec mach-amd64-x87mask mach-amd64-x87
+          mach-amd64-mxcsr mach-amd64-ssemask mach-amd64-flush mach-amd64-envread mach-amd64-envwrite mach-amd64-envkeep mach-amd64-sigfloat mach-amd64-sigfip]
  :programs
  {"test/core/kernel/" {mach-amd64-hello :pass
                        mach-amd64-shift :pass
@@ -29,8 +30,19 @@
                        mach-amd64-noexec [:traps "a system call that takes the execution away from the code"]
                        mach-amd64-noexecnum [:traps "a system call that takes the execution away from the code"]
                        mach-amd64-jit [:traps "a jump to an address that is no function's"]
+                       ;; a signal's handler (§44.10): it reads the context, and changes it, at a kill to the program itself
+                       mach-amd64-sigread :pass mach-amd64-sigwrite :pass
+                       ;; SA_NODEFER, uc_sigmask read back, the old action and SA_RESETHAND (§44.10)
+                       mach-amd64-sigdefer :pass mach-amd64-sigmask :pass mach-amd64-sigreplace :pass mach-amd64-sigtwo :pass mach-amd64-sigheld :pass mach-amd64-siglater :pass
+                       ;; the floats' state in the context (§46.8): what the handler finds and what it leaves; and what no cell holds
+                       mach-amd64-sigmxcsr :pass mach-amd64-sigfloat :pass
+                       mach-amd64-sigfip [:traps "bytes that have no defined value here are read"]
                        mach-amd64-x87few :pass
                        mach-amd64-mxcsr :pass
+                       ;; the bytes of x87's environment that the table gives no value: read, given to write; written over first
+                       mach-amd64-envread [:traps "bytes that have no defined value here are read"]
+                       mach-amd64-envwrite [:traps "bytes that have no defined value here are read"]
+                       mach-amd64-envkeep :pass
                        mach-amd64-ssemask [:traps "SSE: an exception that is not masked"]
                        mach-amd64-flush [:traps "SSE: denormal numbers taken for zero, or flushed to it, have no meaning here"]
                        mach-amd64-x87on :pass
@@ -70,6 +82,10 @@
   ["a root in the mode of the start" {:table ["(let r (round (sse) (fsqrt F z)))" "(let r (fsqrt F z))"]} mach-amd64-mxcsr "ended with 3,"]
   ["a conversion in the mode of the start" {:table ["(nearest F z) (round (sse) (rint F z))" "(nearest F z) (rint F z)"]} mach-amd64-mxcsr "ended with 6,"]
   ["SSE's flags not sticky" {:table ["(set MXE (or u64 MXE f))" "(set MXE f)"]} mach-amd64-mxcsr "ended with 11,"]
+  ["bytes with no value read as what stood there" {:mutant :holes-unseen} mach-amd64-envread "ended with 1,"]
+  ["a store that gives such bytes no value" {:mutant :holes-stay} mach-amd64-envkeep "bytes that have no defined value here are read"]
+  ["a context with the floats' first state" {:mutant :signal-floats-first} mach-amd64-sigfloat "a handler that changes the top of x87's stack in its context"]
+  ["the floats' state of the context not taken back" {:mutant :signal-unread} mach-amd64-sigfloat "ended with 20,"]
   ["x87 always to nearest" {:mutant :x87-to-nearest} mach-amd64-x87few "ended with 2,"]
   ["x87's exceptions not raised" {:mutant :x87-no-exceptions} mach-amd64-x87few "ended with 3,"]
   ["x87's root cut off" {:mutant :x87-root-cut} mach-amd64-x87few "ended with 4,"]
@@ -82,4 +98,14 @@
   ;; row 12
   ["mmap's and mprotect's permissions not handed on" {:mutant :prot-dropped} mach-amd64-noneread "ended with 0"]
   ["the code's execution taken away unasked" {:mutant :exec-kept} mach-amd64-noexec "ended with 0"]
-  ["a system call of a number not known taken for no mprotect" {:mutant :number-unasked} mach-amd64-noexecnum "ended with 0"]]}
+  ["a system call of a number not known taken for no mprotect" {:mutant :number-unasked} mach-amd64-noexecnum "ended with 0"]
+  ;; a signal's handler (§44.10)
+  ["a signal delivered before its system call's result" {:mutant :signal-early} mach-amd64-sigwrite "ended with 2"]
+  ["a handler's change of its context not read back" {:mutant :signal-unread} mach-amd64-sigwrite "ended with 2"]
+  ["the context's pc not kept" {:mutant :signal-no-pc} mach-amd64-sigread "ended with 4"]
+  ["the signal not blocked in its own handler" {:mutant :signal-nodefer-gone} mach-amd64-sigdefer "ended with 3"]
+  ["the signal blocked in its handler under SA_NODEFER" {:mutant :signal-nodefer-ignored} mach-amd64-sigdefer "ended with 6"]
+  ["the context's uc_sigmask not read back" {:mutant :signal-mask-unread} mach-amd64-sigmask "ended with 4"]
+  ["the old action's mask at the other struct's offset" {:mutant :signal-oldact} mach-amd64-sigreplace "ended with 5"]
+  ["two signals of one call's end each set up alone, on the mask before them" {:mutant :signal-frames-alone} mach-amd64-sigtwo "ended with 5"]
+  ["a signal crt delivers after a handler's return set up in that handler's batch" {:mutant :signal-later-joins} mach-amd64-sigheld "ended with 4"]]}
