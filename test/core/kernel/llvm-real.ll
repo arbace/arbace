@@ -6,8 +6,11 @@
 ; word; ptrtoaddr against ptrtoint; a getelementptr of a scalar base and a vector index, of a vector base and a scalar index, and of
 ; a variable vector index (the bytes at each lane's address); acos, asin, atan, atan2, sinh, cosh, tanh of doubles and acos and
 ; atan2 of floats by musl's functions, their bits. The expected output is lli's (LLVM 23.1.5 on arm64, the module without its
-; target lines, which lli runs on this host; no value depends on the target). bin/core-kernel llvm-direct runs it on ci and on
-; CR3's evaluator, each run's status 0, its error output empty and its output
+; target lines, which lli runs on this host; no value here depends on the target). A NaN a math function makes itself has a sign
+; its host keys, as in llvm-real's NaN rule (a300's D1: acos at 1+ulp, -1-ulp, 2 and +inf, asin at -1-ulp, acosf(1+ulp) and
+; asinf(2) are negative on ci and the evaluator, x86-64's default NaN, right for this x86_64 module, and positive under lli on
+; arm64; LangRef leaves a NaN's sign unspecified), so the fixture holds no such NaN. bin/core-kernel llvm-direct runs it on ci
+; and on CR3's evaluator, each run's status 0, its error output empty and its output
 ;   i8 -56 0 127 0
 ;   i8 -1 0 -128 0
 ;   i8 -1 -2 0 -2

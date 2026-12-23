@@ -35530,3 +35530,41 @@ intervals' own is `undone`.
   2026-12-23: HotSpot's own run, as the eleven's):
   round 1's rows KEEP, which the statements' independence (§52.1) makes theirs, and HotSpot's run of the very class files
   printed them byte for byte (§55.3), so class-kept.hotspot stands as it was.
+
+## 58. Real programs' IR through the direct emission (llvm-direct-real-1223)
+
+§57's IR (clang 23.1.5 at the pin, mach-real-clang's flags; floats.c, the three spins, zlib 1.2.11 and Lua 5.4.4) taken by the
+direct emission (`arbace.kernel.llvm.emit`, §13.6), with no C in between, where §57 takes it by llvmi's lowering. Decisions here
+are built as recommended, not ruled by the user.
+
+- **The census** (`bin/core-kernel llvm-direct-census IRDIR`; the verb `arbace.kernel.llvm.emit census`): each module of each
+  configuration emitted whole, then each of its functions alone, the module's other definitions made declarations, so every
+  refusal is counted and not only the first; emission only. The table `test/core/kernel/llvm-direct-census.tsv` holds per
+  configuration the modules and functions and how many were emitted, and every refusal by its text with the functions it names
+  (seconds written, never compared; `--record` writes it). Before this branch, at x86_64 -O2: six modules refused, by four
+  names: `llvm.usub.sat.v8i32` (zlib's fill_window and slide_hash, direct/vector), the result of ptrtoaddr (zlib's gz_avail,
+  inflate_fast and inflate, direct/instruction), a getelementptr's `<16 x i64>` index (Lua's ldebug, varinfo, direct/vector), and
+  llvm.acos, llvm.asin and llvm.atan2 (Lua's lmathlib, direct/intrinsic, also at -O0). After it every x86_64 module is emitted
+  whole at both levels (54 modules; 1251 functions at -O0, 788 at -O2). aarch64's IR is emitted too, its data layout neutral to
+  the module (§13.13's layout-neutral?), but for floats, whose long double is fp128 (direct/wide: the type fp128, refused by name).
+- **Cured, failing first** (`test/core/kernel/llvm-real.ll`, its expected output lli's; the base refuses it,
+  `direct/vector: llvm.usub.sat.v8i32`):
+  - the saturating add and sub, scalar and vector: `uadd`, `usub`, `sadd`, `ssub` of `<N x iK>`, K up to 64, lane by lane, each
+    lane the scalar's rule (`sat-node`: the wrapped result, or the bound the exact one passed);
+  - ptrtoaddr: ptrtoint's value, in instructions and constants (§57's reason: ci's pointers are flat addresses);
+  - a getelementptr with a vector base or a vector index (a constant, or a vector value): a vector of addresses, lane by lane,
+    a scalar operand each lane's;
+  - acos, asin, atan, atan2, sinh, cosh, tanh and exp10 of float and double: musl's functions, as the other math intrinsics.
+  A NaN a math function makes itself has the sign its host keys, as §57's NaN rule says: ci and the evaluator give x86-64's
+  default NaN (negative), right for an x86_64 module, and lli on arm64 a positive one (LangRef leaves the sign unspecified; a300's
+  reading, D1: acos at 1+ulp, -1-ulp, 2 and +inf, asin at -1-ulp, acosf(1+ulp), asinf(2)); the fixture holds no such NaN.
+- **Refused by name: an index width other than 64** (a300's D2, a gap from before this branch). A data layout whose address
+  space 0 indexes pointers at other than 64 bits (`p:64:64:64:32`; the index width is the pointer's size when the spec omits it)
+  in a module with a getelementptr or a ptrtoaddr: LLVM computes a getelementptr's offset at the index width (an i64 index
+  4294967301 is 5: llubi 23.1.5, and instcombine's shl 32 and ashr 32) and ptrtoaddr's result is that wide, where ci computes at
+  64. The emitter took it and gave 4294967301; now it is refused, direct/datalayout (`test/core/kernel/llvm-dl-index32.ll`,
+  required refused, as llvm-dl32-ptr.ll; the control layout-any emits both). llvm-dl32.ll (i686's layout, its index 32 bits
+  wide) has no getelementptr and stays emitted.
+- **The controls** (bin/core-kernel llvm-direct, §13.13's loop): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
+  llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
+  operands' lane 0); each fails the fixture on ci and on the evaluator.
