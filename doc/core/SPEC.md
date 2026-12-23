@@ -23017,7 +23017,8 @@ panic).
 reduced to a function. It is run by goi and by the evaluator, whose outputs must be equal, and goi's must be Go's own, recorded
 beside it (`.out`). `bin/core-kernel go-diff sample` writes the forms and the answer again. Controls over its unit:
 test/core/kernel/go-diff-controls.txt. It alone catches the mutants of the cures, so no random program is committed (33 were
-until the review; they took 2 to 4 minutes of the step).
+until the review; they took 2 to 4 minutes of the step). It adds a minute at load 60 to 90: its runs and controls 59 s, its lowering
+none measurable, one process lowering it with the refusals' sample.
 
 **The faults found**, each decided by the specification and gc's runtime, all Arbace's:
 
