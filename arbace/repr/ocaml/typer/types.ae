@@ -294,10 +294,23 @@
 
 (defn begin-def [] (swap! current-level inc))
 (defn end-def [] (swap! current-level dec))
+(def nongen-level
+  "Ctype.nongen_level: the level a non-generalizable variable is lowered to, or nil for the current one; a class's definition raises
+  the current level alone (begin_class_def), so that a weak variable of its `let` or of an instance variable stays outside of it"
+  (atom nil))
+(defn with-raised-nongen-level "Ctype.with_raised_nongen_level: f called with the nongen level the current one" [f]
+  (let [n @nongen-level] (reset! nongen-level nil) (try (f) (finally (reset! nongen-level n)))))
 (defmacro with-local-level
   "Ctype.with_local_level: body at a fresh level"
   [& body]
-  `(do (begin-def) (try (do ~@body) (finally (end-def)))))
+  `(do (begin-def) (try (with-raised-nongen-level (fn [] ~@body)) (finally (end-def)))))
+(defmacro with-local-level-for-class
+  "Ctype.with_local_level_for_class: body at a fresh level, the nongen level as it was"
+  [& body]
+  `(let [n# @nongen-level]
+     (reset! nongen-level (or n# @current-level))
+     (begin-def)
+     (try (do ~@body) (finally (end-def) (reset! nongen-level n#)))))
 
 (defn children [d]
   (case (d 0)
@@ -1418,7 +1431,7 @@
   that the relaxed value restriction generalizes only the covariant ones; a declaration's :variance gives its
   parameters' (:co or :inv; an abstract type's are invariant)"
   [t]
-  (let [lv @current-level
+  (let [lv (or @nongen-level @current-level)
         visited (atom #{})]
     (letfn [(go [co t]
               (let [t (repr t) d (desc t)]
@@ -1644,7 +1657,7 @@
   (let [t (repr t) d (desc t)
         paren (fn [p s] (if (> prec p) (str "(" s ")") s))]
     (case (d 0)
-      :Tvar (get names t "'_")
+      (:Tvar :Tunivar) (get names t "'_")
       :Tarrow (let [l (d 1)
                     lab (case (l 0) :Nolabel "" :Labelled (str (l 1) ":") :Optional (str "?" (l 1) ":"))
                     arg (if (is-optional l)
@@ -1672,6 +1685,7 @@
                      fs (filter (fn [[_ k _]] (= :public (field-kind-repr k))) fs)
                      open (not= :Tnil ((desc r) 0))]
                  (str "< " (str/join "; " (concat (map (fn [[n _ x]] (str n " : " (type-text names x 0))) fs) (when open [".."]))) " >"))
+      :Tpoly (str (str/join " " (map #(names (repr %) "_") (d 2))) ". " (type-text names (d 1) 0))
       "?")))
 
 (defn type-scheme-text
