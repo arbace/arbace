@@ -1533,3 +1533,13 @@ CRS23's ninth slice (doc/core/SPEC.md §48): the core's own code generators for 
 - A non-author review on the Mac had three MEDIUMs (points across a window's end, every comparison in a branch, exclusive stores), all cured with controls. The judge had one fault of its own, a cache shared by the two instruction sets, now a control; arm64's half was judged again after it.
 
 At the merge: the sample passed at 57fb014bf0 (19 and 20 controls), core-inputs-test and the plan pass. Owed: the compile check of the three namespaces (it waits for the memory of a Java build), the first weekly run of the whole, native-exe-sample with atomnarrow on an arm64 host. Decisions CRS23-A9-B1 to B9 are built as recommended, not ruled.
+
+## 2026-12-23 04:48 UTC: WebAssembly's atomics run on the flat dialect (wasm-flat4-1223)
+
+The fourth step of Wasm on the core's flat dialect (doc/core/SPEC.md §22.17). Of the 142 modules the third step left refused, the 12 with atomics now lower, to the sequentially consistent operations C's atomics brought; an access that is not aligned traps before its bounds are looked at, as wai does it. The four threads scripts answer 511 commands equal to wai's record on the evaluator and natively, 0 different; the 41 refused are the link's own checks. Natively each atomic access is still a step of the evaluator, since a loaded image has no template for one (CR11-W44, a task of the back end).
+
+- The 23 imports still refused each name their reason (CR11-W46).
+- gc (107 modules) is designed, not built here (CR11-W45): a module that holds a gc value becomes a managed unit over wai's machine, so there is one heap, Go's. The alternatives, a second heap in linear memory or objects never freed, are refused in the text. A correction follows on the branch that builds it: wai's store itself never frees an object today, so nothing of it is collected yet.
+- Two rows of the controls were stale since earlier landings (chain-frames, no-sat) and are cured.
+
+A non-author review of 49 verdicts of its own found nothing wrong. Owed: core-wasm-flat whole on amd64 (in the final proofs). Decisions CR11-W43 to W46 are built as recommended, not ruled.
