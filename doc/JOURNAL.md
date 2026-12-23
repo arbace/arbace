@@ -1945,3 +1945,14 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Proof:** amd64's step at the merged head on this processor: 81 judged, 0 failed. The reader's own: 30 random stack programs with tail calls and tables, 26 equal to the processor and 4 stopped by the named trap; long double C from gcc and clang at -O2, equal.
 - **A cost, not a value:** complex long double multiplication lowers slowly (30 s, 4.2 MB of text); its author profiles it.
 - **Owed for the final proofs:** asm-flat-arm64 on arm64's processor (the Mac runs it at this head), asm-flat-sample whole.
+
+## 2026-12-23 11:04 UTC: Random Java programs over every road (java-diff-1223)
+
+- **The harness:** `bin/core-kernel java-diff` writes programs of one right answer by the language's specification (25 families, 241 features) and compares each road's lines with Java 26's: the core's evaluator, javac's class files on the core, j2g's Go, the core's emitter, and the interpreter. A road that throws or judges nothing is a fault, and so is a body the emitter leaves to j2g by an exception of its own.
+- **Five silent faults, cured:** `==`, `^`, `&` and `|` of boolean constants and `==` of constant strings were no constants, so reading such a field initialized its class; `true ? 65 : c` gave 65 for `A`; `true ? 65 : h()` was taken for a constant; `(char) 1e10` gave 58368 for 65535; the reader folded floating constants to narrow types wrongly.
+- **Seven loud ones, cured:** `j = ++j` in a loop's update; a try whose finally returns or throws; a switch expression inside a conditional argument; j2g's switch of null over an enum never made and its adapter's import cycle; the emitter's operations of constants alone and of null.
+- **Numbers after the cures:** 576 programs on the core, 48 on class files, 253 each on j2g and the emitter: no known difference. j2g's text of 794 JDK classes has not changed by a line.
+- **Kept:** 24 random classes and the reduced faults in `j2g-check order`, a package for the emitter, with mutants that see each cure.
+- **Read by me:** the changes to the reader, the analyzer, j2g and the core; a program of my own, 42 lines of conditionals and constants, equals Java 26 on the core and on class files.
+- **Two choices built as recommended, not ruled:** wide runs by hand, not nightly; `1L >>> 3L` is a constant, as the specification says, though javac does not fold it.
+- **Owed for the final proofs:** the interpreter on a build of this tree, `java-emit run jd1` in Go, and the gate's steps over the reader, the analyzer and j2g.
