@@ -30351,7 +30351,8 @@ A word is added with its flat operation in `expressions` or `statements` of `arb
 | CRS23-A5-B17 | `fma` by whole numbers of 128 bits, written in the table's words | link musl's `fma`; a new function of the evaluator | no library and no new native; the flat program stays whole |
 | CRS23-A5-B18 | the exceptions of floats kept for a whole program, when anything it reaches reads one | for each operation whose exceptions a read may see; always | what a program does without them costs nothing and stays as it was; a write nobody reads falls away all the same (§44.6) |
 | CRS23-A5-B19 | the exceptions, and results in other modes, by functions in whole numbers of 128 bits | error terms by float operations; the processor's own mode and flags | one way for every operation, format and mode, exact at the ends of the range; Go and the evaluator give no access to the processor's |
-| CRS23-A5-B21 | what `mprotect` takes away in a table of ranges, asked at each store of a program that may call it | the evaluator's own page rights; every program | the evaluator keeps no rights and other crops use it; a program without the call costs nothing |
+| CRS23-A5-B21 | (superseded by CRS23-A5-B22, row 12) what `mprotect` takes away in a table of ranges, asked at each store of a program that may call it | the evaluator's own page rights; every program | the evaluator keeps no rights and other crops use it; a program without the call costs nothing |
+| CRS23-A5-B22 | what a program's `mmap` and `mprotect` permit is crt's to keep, as Linux keeps it (crt-four, `Mem.Protect`): the lowering hands every call on unchanged and keeps nothing of its own; it traps by name only an `mprotect` that takes `PROT_EXEC` from a page of the code, in a program that may call it | B21's table, asked at each store; the guards beside crt's | the guards were there only because crt kept no rights; one keeper ends a program as Linux does (139, `ENOMEM`, `EFAULT`) and not by a name of the core's; a program without the call is byte for byte what it was (leftovers' row 12, main 2026-12-23) |
 | CRS23-A5-B14 | (superseded by B18 and B20, §45.4) floats' exceptions and other rounding modes refused in the lowering, the table saying them | drop the flags | a program that reads them would go on with wrong ones |
 
 ### 44.6 Down to the flat dialect
@@ -30388,10 +30389,17 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   file maps without writing, `.rodata`'s too, and every section of instructions, one mapped for writing among them); a store there traps by name, and
   so does a system call that would write there or put other memory in its place (`read`; `mmap` at a fixed place and `munmap`, by whole pages). So does one after an `mprotect` that lets it: the machine would run
   the new instruction, and what was lowered is the old one. `fence.i` is refused already.
-- **What a program's `mprotect` takes away of writing is kept** (CRS23-A5-B21, not ruled): a store or an atomic operation into it traps by the same name, a system call that would write
-  there too. Only in a program whose own text may call it: each system call's hook says by which numbers it does (`:takes`), and one whose number
-  the block does not know counts. A register's part that is written is a known number too (amd64's `movl $60, %eax`), or every amd64 program would be such a one. There the state has up to 1,024 ranges, two functions of the program's own (`mach$touches`, `mach$guards`) ask and change them, by whole pages, and
-  each store asks first, by all its bytes; what is given back, unmapped, mapped anew or below which the heap's end is put (`brk`) is written again, and a protection of no bytes keeps nothing. In every other program there is nothing.
+- **What a program's `mmap` and `mprotect` permit is crt's to keep** (CRS23-A5-B22, leftovers' row 12): the judge hands each call on as it is, and crt keeps
+  the pages' protection as Linux does (crt-four, doc/c/SPEC.md §12.1). A read of a page with no permission and a store or an atomic operation into a
+  read-only one end the program with 139, a segmentation fault, as on the processor; `mprotect` of a page not mapped is `ENOMEM`, the pages before the
+  hole changed all the same; a system call's buffer there is `EFAULT`. Up to row 12 the lowering kept what `mprotect` took away of writing itself, a
+  table of ranges asked at each store (CRS23-A5-B21), which ended such a program by a name of the core's instead.
+- **The code's execution is the lowering's**: the lowered code never fetches from crt's memory, so an `mprotect` that takes `PROT_EXEC` from a page of a
+  section of instructions (from its page's start, for more than no bytes) traps by name ("a system call that takes the execution away from the code"), where
+  Linux faults at the next instruction fetched there. Only in a program whose own text may call `mprotect`: each system call's hook says by which numbers
+  it does (`:takes`), and one whose number the block does not know counts. A register's part that is written is a known number too
+  (amd64's `movl $60, %eax`), or every amd64 program would be such a one. In every other program the unit is what it was, byte for byte. Code made while the program runs
+  (written into a page that `mprotect` then lets run) is no function: a jump to it traps as at any address that is none.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
 - **Atomic accesses** are flat's, 8 bytes at most; 16 bytes of an exclusive pair or a casp are the wide nodes after `(fence "libatomic")` (§47.8,
   CRS23-A8c-B1), and another of 16 is refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
@@ -30439,8 +30447,15 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
   4,000 by chance, among them the rounded product taken away and results below the least normal number, mixed into four numbers held to rv64i's, and one sum
   that only the last bit kept in a shift rounds as it should. `mach-riscv64-flags` keeps exceptions across calls, a jump and a register as a C library's functions do, then takes
   `mach-riscv64-sweep.s`: every operation over the corners of both formats and by chance, each result and its exceptions mixed into four numbers; `mach-riscv64-modes` takes it in each of the five
-  modes, twenty numbers, all rv64i's. Six for `mprotect`: pages given back by parts, by a mapping and by the heap, which passes, and what must trap: a store above what was given back, one that begins below the page, one after a
-  call whose number is read from memory, one above what is mapped anew, and a `read`.
+  modes, twenty numbers, all rv64i's. Six for `mprotect`, each held to rv64i's 139 or 0 since row 12 (crt keeps the pages): pages given back by parts, by a mapping and by the heap, a store above what was given back, one that begins below the page, one after a
+  call whose number is read from memory, one above what is mapped anew, and a `read`. Row 12's eight, each with an amd64 and an arm64 twin
+  (`mach-amd64-NAME.s`, `mach-arm64-NAME.s`, whose processors give the same status): a page `mmap` gives with no permission read (`noneread`), one it
+  gives readable alone written (`rowrite`), one `mprotect` takes every permission from read (`protnone`), `mprotect` of a page given back, alone and after a
+  mapped one (`unmapped`: `ENOMEM`, the page before the hole read-only all the same), the permissions together (`pages`: `write`'s `EFAULT` from a page with
+  none, an atomic addition into a read-only one), each ending with 139; and what traps by name: the code's execution taken away (`noexec`, and `noexecnum`
+  by a number memory holds) and code made while the program runs called (`jit`). On `unmapped` and `pages` rv64i differs from Linux (its kernel layer,
+  go/arbace/emu, changes no page when one is not mapped, and its `write` reads a page with no permission): their headers say Linux's status, the
+  arm64 processor's.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
 successors swapped, a
@@ -30450,8 +30465,8 @@ tail call that forgets what its caller wants, a reservation of any size, an inte
 unwritten, a case copied, a jump to no function that comes back, an unaligned store-conditional, a store into the text; code
 mapped for writing not kept, an atomic store into `.rodata`, places taken for cases that are functions, a mapping over the text, a product
 rounded before the addition, a shift's last bit not kept; exceptions that a call forgets, too small judged before rounding, a quotient's remainder forgotten, exceptions kept where nothing
-reads them (the text's length), down taken for up, what is too great infinite in every mode, a zero sum positive when rounding down, frm not read; a page made read-only written, and those above one given back; a protection of nothing kept, a mapping and a heap's end that give nothing back, a call of an unknown number passed over, a store
-asked by its first byte alone, what is left above a mapping forgotten, and infinity by zero with a NaN added not invalid.
+reads them (the text's length), down taken for up, what is too great infinite in every mode, a zero sum positive when rounding down, frm not read; mmap's and mprotect's permissions not handed on to crt, the code's execution taken away unasked, a call of an unknown number taken for no mprotect,
+and infinity by zero with a NaN added not invalid. Row 12's three are on the amd64 and arm64 files too, held to each program's own verdict.
 
 **The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
 by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20
@@ -30492,14 +30507,16 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
 
 Each is refused by name, or traps by name, until it is built:
 
-- **Several threads** (`mach.reserve`, B13): a call that makes one traps in the judge, and the state, the reservation and the ranges without writing are one thread's.
+- **Several threads** (`mach.reserve`, B13): a call that makes one traps in the judge, and the state and the reservation are one thread's.
 - **16-byte atomics** (`wide-atomic`) other than arm64's exclusive pairs of X and casp, which are the wide nodes since A8c (§47.8): an rmw, an atomic
   load or store of 16 bytes (no row has one), and a compare and swap of 16 bytes whose old value no let takes.
 - An object that is not linked (`reloc`).
-- **Memory's other permissions.** Kept is what a program's `mprotect` takes away of writing (§44.6). Not kept, and not named: a page that may not be read
-  either (`mprotect` or `mmap` with no permission) is read, one that `mmap` gives without writing is written, and `mprotect` of what is not mapped succeeds. rv64i ends each with
-  a fault or an error.
-- **A trap of the core has one status**, so a program that a signal ends has its status only when that is an illegal instruction's; a program's own handler of a signal is never run.
+- **Memory's permissions**, since row 12 crt's (§44.6, CRS23-A5-B22), but for two left as they were, each named: the file's read-only segments are
+  mapped writable in crt and kept by the lowering (`:kept`), so a store there traps by name (132) where Linux ends with 139, and one after an
+  `mprotect` that lets it write traps all the same (mapping them read-only in crt would change every program's unit: not now); and `PROT_EXEC` is
+  read only of the code's pages, as above.
+- **A trap of the core has one status** (132, an illegal instruction's), so a program that a trap by name ends has its status only when that is the signal; a
+  fault crt raises, a page's, ends with its own (139). A program's own handler of a signal is never run.
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
@@ -30769,6 +30786,8 @@ registers are empty, and the precision the control word asks for.
   naming function alone (CRS23-A7-C5). musl's `lgammaf_r` jumped to such a place and was trapped as at no function's address; of its 1,350 objects 30
   functions jump through a register, `printf_core` among them.
 - **An object with a compressed debug section links** (`:compressed`), and one whose compressed section is loaded is refused by name.
+- **Memory's permissions** (row 12, §44.6): the eight programs of `mach-riscv64-NAME.s`'s row as `mach-amd64-NAME.s`, with their three controls; on an
+  amd64 host the processor runs the five that pass (139 each) and is the record of the three that trap by name (`noexec`, `noexecnum`: 139; `jit`: 0).
 - **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
   bare number for 128 bits, a register's part no known number (the program's length, `:lines`), a shift's flags taken for perhaps not set,
   a table of differences not read.
@@ -31000,6 +31019,9 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
   convention is taken for granted), FPCR written beside a read (`mach-arm64-fpcr-set.s`, since CRS23-A8-B22; `mach-arm64-fpcr.s` reads 0 and
   passes, exit 7), and `dc civac` (`mach-arm64-cache.s`: "SYSxt has
   no row for the operands [3 7 14 1 X0]").
+- **Memory's permissions** (row 12, §44.6): the eight programs of `mach-riscv64-NAME.s`'s row as `mach-arm64-NAME.s`, with their three controls; this
+  processor runs the five that pass (139 each), and by hand gave 139 for `noexec` and `noexecnum` and 0 for `jit` (a `ret` written, made executable and
+  called), the statuses the headers hold.
 - **Controls**, each found where it names: a number changed in the unit (`ubfx`'s, "fields x9"), a W write that keeps the upper half
   (W3's view, "fields x3"), values read after the instruction (the lowering's `:no-before`: the driver's `blr x30`, which sets LR, goes to
   the new LR, "a jump to an address that is no function's"), two successors swapped (the driver's loop ends at once: "selects x0:
@@ -31379,7 +31401,7 @@ Checks:
 - In the other instruction sets:
   - riscv64's programs that jump through a register are unchanged (34 judged, 0 failed, either set).
   - amd64's hello lowers to 16,472 lines of text, down from 18,674. Its `:lines` bound moves from 19,000 to 17,500, so that
-    `:parts-unknown` (18,663) is still caught.
+    `:parts-unknown` (18,663) is still caught. Since row 12 the control adds the exec check alone (16,538 lines), and the bound is 16,500.
   - amd64's state passes. Over every named function it was refused ("MOV64mr reads R11": syscall's R11, followed from a callee).
 - The dozen of §47.9 (musl's libc.a and libgcc.a, linked by Arbace) is held to the processor byte for byte, exit 7, 197 records:
   - strlen, memcpy, memset, strcmp, strchr, atoi, qsort, strtod, floor, sqrt, fma, lrint, lround and strtol;
