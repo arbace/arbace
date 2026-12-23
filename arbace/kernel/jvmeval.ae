@@ -339,6 +339,18 @@
         (linked-const! [:dynamic i nm desc] desc fam)
         (refuse fam "a dynamic constant of the bootstrap " b)))))
 
+(defn- class-literal-known?
+  "Whether class literal n (Class.getName's: a.b.C, [I, [La.b.C;) names a class the lowering knows exists: a primitive's array,
+  a class of the program, one the host finds now. Any other is resolved at the ldc's run (linked-const!): absent, it is
+  NoClassDefFoundError (class-diff-1223's fault 1: interp's \"Class not found\" leaked as arbace.lang.ExceptionInfo); a class
+  absent now may be defined later by a loader, so its absence is asked at run time and never assumed."
+  [^String n]
+  (let [e (str/replace n #"^\[+" "")
+        e (if (and (not= e n) (str/starts-with? e "L") (str/ends-with? e ";")) (subs e 1 (dec (count e))) e)]
+    (or (and (not= e n) (= 1 (count e)))
+        (contains? (:crop *m*) e)
+        (boolean (try (arbace.lang.RT/classForNameNonLoading e) (catch Throwable _ nil))))))
+
 (defn- const!
   "core.const of the unit (§43: :ty and :value or :bits, :string, :class, :null, :dynamic, :method-type, :handle): its value."
   [a]
@@ -347,7 +359,11 @@
     (contains? a :string) (let [s (jstring (:string a))]
                             (when-not (string? s) (refuse :const "a string no UTF-16 text holds"))
                             (if (ctl? "jvm-intern") (sconst s) (call [(sconst s)] "java.lang.String/intern" "()Ljava/lang/String;" :virtual)))
-    (:class a) (emit 'core.const [] :attrs {:class (:class a)})
+    (:class a) (let [n (str (:class a))]
+                 (if (or (ctl? "jvm-class-missing") (class-literal-known? n))
+                   (emit (quote core.const) [] :attrs {:class n})
+                   (linked-const! [:class (if (str/starts-with? n "[") (.replace n "." "/") (str "L" (.replace n "." "/") ";"))]
+                                  "Ljava/lang/Class;" "ldc-class")))
     (= "i32" (:ty a)) (iconst (:value a))
     (= "i64" (:ty a)) (lconst (:value a))
     (= "f32" (:ty a)) (let [f (Float/intBitsToFloat (unchecked-int (Long/parseLong (str (:bits a)) 16)))]
@@ -990,11 +1006,12 @@
       (catch Throwable t (throw (bme "bootstrap method initialization exception" t))))))
 
 (defn- rt-const
-  "A loadable constant c ([:mtype DESC], [:mh ...], [:dynamic ...]) of class caller resolved once (JVMS 5.4.3: every
+  "A loadable constant c ([:class DESC], [:mtype DESC], [:mh ...], [:dynamic ...]) of class caller resolved once (JVMS 5.4.3: every
   later load the same entity), bsms the bootstrap methods it reaches by number."
   [^Class caller bsms c]
   (let [f (fn [] (case (first c)
                    :mtype (rt-mtype (.getClassLoader caller) (second c))
+                   :class (rt-class (.getClassLoader caller) (second c))
                    :mh (rt-handle caller c)
                    :dynamic (rt-dynamic caller bsms c)))]
     ;; the controls jvm-condy-once and jvm-ldc-once: a dynamic constant, a method handle resolved at every load
@@ -2445,6 +2462,9 @@
    "jvm-enum-values" ["call-site-shapes" ",0|4|1|2|3,"]
    ;; a method handle's kind's linkage left to the lookup: a Methodref of an interface found
    "jvm-ldc-link" ["linkage-edges" ",(CharSequence)int,"]
+   ;; class-diff-1223's fault 1 (SPEC.md §51): a class literal of a class no loader defines taken as known at the lowering,
+   ;; interp's "Class not found" thrown at the ldc as arbace.lang.ExceptionInfo
+   "jvm-class-missing" ["linkage-edges" ",arbace.lang.ExceptionInfo,"]
    ;; CRS23-A10c (§49.9): no annotation carried; a CLASS-retained one in a visible attribute kept
    "jvm-annotations" ["annotations" "java.lang.NullPointerException,"]
    "jvm-retention" ["annotations" ",true/true/true/3/3,"]
