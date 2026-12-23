@@ -2549,3 +2549,27 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **arm64's sample** holds all 113 programs of its table: the driver on an arm64 host judges the sample alone, and several programs the controls stand on were not in it.
 - **Judged:** mach-flat whole on the evaluator, 0 failed: amd64 317, riscv64 198, arm64 228 (without the arm64 processor's side, which hunt-1223 ran on main's table). Read by a non-author.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:26 UTC: g++'s options in the C++ corpora are modelled or refused by name (c-options-cpp-1223)
+
+- **What:** the C++ run lists read every `dg-options` and `dg-additional-options` directive in DejaGnu's order, with its target selectors read as GCC's own Tcl reads them; before, some options of a test were dropped and the program judged without them. An option that changes a program's meaning and that we don't model is refused by name on the run route (`option-refused`): `-fpermissive`, other ABI versions, `-fno-implicit-templates`, `-funsigned-bitfields`, sanitizers and coverage, an `-O` level in a program that looks at it, the evaluation order and range-for temporaries at another standard than their own. doc/c/SPEC.md.
+- **Moves by name, to be read at the corpora's next run:** ubsan/null-8.C and vptr-1.C become option-refused; two files' standard moved (cpp0x/bracket6.C, constexpr-99859-2.C); 36 full-size list rows are named in the queue's c-options-cpp-1223.
+- **Judged:** cppi-options-test's 90 checks (each cure's failed first), the lists over the pinned trees (3,504 and 1,666 rows) equal to the lists before the last cures; three readings by a non-author, closed.
+- **Named limits:** the libstdc++ tests run at -O0 with the library's assertions, where g++'s own testsuite gives `-g -O2`; a test that mentions `-std=` anywhere runs in DejaGnu without a base standard.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:31 UTC: Two reds of the full tier, found by running it by hand before the proofs (hunt-2-1223)
+
+- **core-kernel-llvm-sample** failed on main since ci-call-types-1223 landed: a function candidate of C's unit has a `:sig` and a fragment its `:convs`, and LLVM's unit reads those records by an exact list of keys. Both are carried over now, since the unit must lower back to the builder's fragment byte for byte and the link converts calls by them. 33 rows, 0 failed. New rule for the landings: a change to the fields of C's unit runs llvm-sample and cgo-sample.
+- **core-asm-sample** (252 judged) failed for FCMPE and FCCMPE: their row bound a parameter (is this the quiet or the raising form) that the meaning didn't use. The raising forms raise for any NaN; the parameter is gone, and the planted fault that makes one of them quiet is still caught.
+- **Judged:** arm64's whole mach-flat table 305 judged, 0 failed on the processor; compile check 0 failed.
+- The hunt goes on over the steps that no landing runs.
+
+## 2026-12-23 21:36 UTC: A longjmp to a setjmp that ci could not register is refused by name (ci-setjmp-plain-1223)
+
+- **What:** ci gives setjmp's meaning to a call it can see: `setjmp`, and since today `(*setjmp)`, `(&setjmp)` and a file's or a block's static pointer initialized with it. A setjmp called through any other pointer had no place to return to, and a longjmp to it ran the function again from its start without a word. It is a fault by name now ("longjmp to a setjmp called outside a setjmp statement in FN", status 139), while the function is still among the callers; after its return, "longjmp to a frame that returned".
+- **Broader than need be, on purpose:** programs whose restart happened to be right (nothing with an effect before the setjmp) are refused too, since ci can't know that cheaply.
+- **Two named classes** for the known differences: `:setjmp-plain` and `:longjmp-returned` (test/c/divergences.edn). The machine-code road and the core's evaluator keep setjmp's frame in the jmp_buf and are not concerned.
+- **Judged:** five new rows in test/c/run (ci-run 196), each failing first, interpreted and ahead of time; the 25 corpus programs that mention setjmp equal to before; two readings by a non-author, closed.
+- goto-far.c's place in REAP's list (:ref-runs-extra), left out by ci-label-index-1223, is added.
+- Built as recommended, not ruled by the user.
