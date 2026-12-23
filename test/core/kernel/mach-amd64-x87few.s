@@ -71,7 +71,8 @@ _start:	subq	$40, %rsp
 	fistpl	(%rsp)
 	cmpl	$63, (%rsp)
 	jne	out
-	# a function that returns a long double and one that returns nothing, both through a register
+	# a function that returns a long double and one that returns nothing, both through a register; what is on the stack is known again
+	fninit
 	movl	$8, %ebp
 	movq	calls(%rip), %rax
 	call	*%rax
@@ -87,6 +88,7 @@ _start:	subq	$40, %rsp
 out:	movl	%ebp, %edi
 	movl	$60, %eax
 	syscall
+	ud2
 
 	.globl	third
 	.type	third, @function

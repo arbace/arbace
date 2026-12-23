@@ -12,6 +12,7 @@ _start:
 	xorl	%edi, %edi
 	movl	$60, %eax
 	syscall
+	ud2
 	.globl	two
 	.type	two, @function
 two:	fldpi
