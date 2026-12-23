@@ -34425,7 +34425,9 @@ The families, each seed's test function's statements, every value it computes pu
 The roads: **ci** (`flatrun --nodes`, the reference), **eval** (the evaluator, `flatrun X.core`), **go** (flatc's Go: one executable a
 family), **native-off**, **native-block**, **native-loop** (the native emitter for this host's instruction set, the register allocator
 off, by block, by loop; `flatrun --native`). amd64's images, flatc's Go for amd64 and a flatrun for amd64 go to an amd64 host as a pack
-(`--pack DIR`, its `run.sh`).
+(`--pack DIR`, its `run.sh`). riscv64 is not reached: the native emitter has two targets, arm64 and amd64, the flat evaluator
+is the same program on every host, and no riscv64 host is at hand (main's ruling, 12-23). The first pack (seeds 0..19 of every family
+and float-rawnan, 235 MB, 1,158 files, 12-23) went to the queue for an amd64 host; its results are to come.
 
 What SPEC leaves undefined is never printed: shift counts are masked (§12.4), so a drawn count is any; NaN payloads are printed as one NaN
 (a float's 0x7ff8000000000000, q80's and q128's quiet NaN) unless `FLATDIFF_RAW_NAN=1` (§54.4).
