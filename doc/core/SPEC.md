@@ -31699,6 +31699,18 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   the checks above), so what they see of a word, its undefined bits among it, is as before. Fixture `mach-arm64-identity.s` (`:lines`, 724
   lines before, 718); control `:fold-any-and`. On mach-speed's six, after the checks: steps -10% at -O0 and -5% at -O1, the text -2% of its
   lines; both cuts together -31% of the steps at -O0 (all.cO0.75 2,160,323 to 1,495,083), -6% at -O1, and -17% to -21% of the lines.
+- **A cell the state already holds is not given again** (mach-speed-2-1223): before a call, a host call, a return or a tail call the
+  lowering gives each cell the callee reads (or the function's own, at its end) into the state; a must walk over the function
+  (`held-cells`) leaves out one that every path in has given or taken back and not set since. At the entry the cells taken back are
+  held, when no instruction of the function goes to it; at a place a jump through a register may land on, and one no instruction goes
+  to, none. A call holds what it was given but for what it may write (its summary's `:out`, every cell any instruction it reaches sets),
+  and what it takes back; a host call only what it takes back, since a signal's handler may run there and write any cell, and so may
+  sigreturn and clone's threads. The state is each thread's own (§44.11), so another thread's run between two gives changes nothing
+  held. Fixture `mach-arm64-gives.s` (`:lines`, 253 lines of its own functions before, 233); control `:gives-forever`.
+  Measured on zlib 1.2.11's example for amd64 (musl, 169 functions; mach-real-amd64's committed lowering with and without the cut, one
+  lowering each at load 9 to 13 on 8 cores, 12-23): the text 37,847,913 to 32,353,015 bytes (-14.5%), 434,716 to 380,668 lines
+  (-12.4%), the lowering 301 to 321 s (+6%, one run under load, not settled), its peak 4.03 to 3.86 GB; `example` and `example-named` on the
+  evaluator print the same 253 bytes, status 0 and the same files either way.
 - **The text's size** (mach-speed-1223, measured, not cut): at the tip, 1.0 to 1.5 KB of text a machine instruction (12 to 18 lines, 10
   to 13 operations; the six of mach-speed's table, 553 to 3,960 instructions); an operation's line is some 100 bytes, of which the
   indentation is 15 to 19%, `:type` 21 to 24% and `:id` 10%, some half of the text (the printer's form, not the lowering's operations),
@@ -32191,6 +32203,10 @@ word would show it at once (the control `nan-word`). Their flat lowering is §44
 - **Flags.** `fflags` accrues `exc`'s mask, never cleared by an arithmetic instruction; `frflags`, `fsflags`, `frrm`, `fsrm`, `frcsr`
   and `fscsr` (CSRRW, CSRRS, CSRRC and their immediate forms on CSR 1, 2, 3) read and write the cells. Any other CSR is refused, "a
   special register" (D4).
+  A program that reads none keeps none: its operations work out no exceptions. The control `:exceptions-always` (every exception
+  kept) is held on `mach-riscv64-fexcept.s` (`:lines`, 701 lines of its own functions, 5,239 with the mutant), whose function returns
+  and hands back what it may write. Not on `mach-riscv64-fma.s` (mach-speed-2-1223): nothing follows its last operation but exit,
+  which does not come back (§46.8), so there no kept cell is wanted and the mutant changes no operation; it was dead since 01c1cbc82d.
 - **Rounding modes.** An instruction's own mode, RNE 0, RTZ 1, RDN 2, RUP 3 or RMM 4 (`round`'s numbers), or DYN (7), which is `FRM`'s. 5 and 6, and
   `FRM` above 4 where an instruction reads it, are an illegal instruction, for a conversion that is always exact (`fcvt.d.s`, `fcvt.d.w`, `fcvt.d.wu`) too; `FRM` itself holds any three
   bits. **A conversion to an integer takes RTZ (1) as its own**: `ftoi` alone; in the others it is `ftoi` of `rint` in the mode. It saturates, a NaN as the greatest, and raises NV
