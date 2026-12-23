@@ -38,6 +38,10 @@
         starts (reduce (fn [m [f _ o]] (let [i (fn-key f)] (if (m i) m (assoc m i (at o))))) {} located)
         id-of (into {} (for [f fs] [(fn-key f) (:id (opts f))]))
         blocks (reduce (fn [m [f b o]] (let [i [(:id (opts f)) b]] (if (m i) m (assoc m i (at o))))) {} located)
+        ;; a function whose seldom gone paths a compiler has put into one of their own, NAME.cold, is one with it: a switch's cases may be in both
+        apart #"\.cold(\.\d+)?$" name-of (fn [f] (:sym_name (:attrs (opts f))))
+        parted (if (= *mutant* :cold-apart) #{} (set (for [f fs :let [n (name-of f)] :when (and n (re-find apart n))] (str/replace n apart ""))))
+        whole (into {} (for [f fs :let [n (some-> (name-of f) (str/replace apart ""))]] [(:id (opts f)) (if (parted n) n (:id (opts f)))]))
         before (let [m (java.util.IdentityHashMap.)]
                  (doseq [[[f b o] [f' b' o']] (map vector located (rest located))]
                    (when (and (= b b') (identical? f f') (= 'mach.insn (k/op-name o))) (.put m o' (at o))))
@@ -62,7 +66,7 @@
                   (for [[f _ o] located :when (= 'mach.insn (k/op-name o))
                         :let [{:keys [attrs succ]} (opts o) a (long (at o)) t (:to attrs)]]
                     (do (when (:relocs attrs) (refuse :reloc (:insn attrs) " at " (hex a) " has a relocation: link the object first"))
-                        [a {:in (:id (opts f)) :named (some? (:sym_name (:attrs (opts f)))) :insn (:insn attrs) :ops (:ops attrs) :mods (:mods attrs)
+                        [a {:in (whole (:id (opts f))) :named (some? (:sym_name (:attrs (opts f)))) :insn (:insn attrs) :ops (:ops attrs) :mods (:mods attrs)
                             :to (when (some #{:target} (:ops attrs))
                                   (or (place f (or t (first succ))) (refuse :target (:insn attrs) " at " (hex a) " goes to " (k/pr-data (or t (first succ))) ", which is no place of the unit")))
                             ;; the place after it, by its own size: the next item may be another section's
@@ -261,6 +265,7 @@
                               (= kind :host) (into (set/difference (wanted in next) (set (:writes f))) (:reads f))
                               (= 'ret (first end)) mine
                               :else (reduce into #{} (map #(wanted in %) (goes-to x))))
+                    out (if (and (= *mutant* :flags-in-block) (not= 1 (count (goes-to x)))) (set (remove flag? out)) out)
                     [ss' _] (if (= *mutant* :keep-dead) [ss nil] (prune ss out (temps end)))
                     ;; a part set is the rest kept: the cell is wanted before
                     parts (for [s ss' y (tree s) :when (and (seq? y) (= 'put (first y)))] (second y))]

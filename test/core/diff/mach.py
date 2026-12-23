@@ -30,6 +30,7 @@ RUNTIME = r"""#include <stdarg.h>
 #define START ".option push\n\t.option norelax\n\tla gp, __global_pointer$\n\t.option pop\n\tcall main\n\tli a7, 94\n\tecall\n\tebreak"
 #endif
 __asm__(".text\n.globl _start\n.type _start,%function\n_start:\n\t" START "\n.size _start,.-_start\n");
+#ifndef MUSL
 NOLOOP void *memcpy(void *restrict d, const void *restrict s, size_t n) { char *a = d; const char *b = s; while (n--) *a++ = *b++; return d; }
 NOLOOP void *memmove(void *d, const void *s, size_t n) {
   char *a = d; const char *b = s;
@@ -43,6 +44,15 @@ NOLOOP int memcmp(const void *x, const void *y, size_t n) {
   return 0;
 }
 NOLOOP size_t strlen(const char *s) { const char *p = s; while (*p) p++; return p - s; }
+#else
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <ctype.h>
+#include <wchar.h>
+char *__crypt_md5(const char *, const char *, char *), *__crypt_des(const char *, const char *, char *);
+#endif
 static __attribute__((noinline)) void put(const char *s, long n) {
   /* the number in the instruction before it: a call whose number is known takes no writing of memory away (flat.ae's :takes) */
 #if defined __x86_64__
@@ -59,7 +69,8 @@ static __attribute__((noinline)) void put(const char *s, long n) {
   __asm__ volatile("li a7, 64\n\tecall" : "+r"(a0) : "r"(a1), "r"(a2) : "a7", "memory");
 #endif
 }
-#if defined __x86_64__
+#ifdef MUSL
+#elif defined __x86_64__
 double sqrt(double x) { __asm__("sqrtsd %1, %0" : "=x"(x) : "x"(x)); return x; }
 float sqrtf(float x) { __asm__("sqrtss %1, %0" : "=x"(x) : "x"(x)); return x; }
 long lrint(double x) { long r; __asm__("cvtsd2si %1, %0" : "=r"(r) : "x"(x)); return r; }
@@ -424,6 +435,122 @@ class Mach:
             main += ["  ckd(%s((%s)%s, (%s)%s, %s));" % (f, t, self.c(FLOATS), t, self.c(FLOATS), self.args(1)) for _ in range(12)]
         return out, main
 
+    def cold(self):
+        """paths a compiler takes for seldom gone, kept in a part of their own, copies and fills of every size, and loops with several ends"""
+        out, main = [], []
+        g = self.name("G")
+        n = self.c([24, 64, 200, 300])
+        out.append("static unsigned char %s[2][%d];" % (g, n + 40))
+        rare = self.name("rare")
+        out.append("static __attribute__((noinline, cold)) unsigned long %s(unsigned long a, unsigned long b) { ck(a); return a * 3 ^ b; }" % rare)
+        for _ in range(self.r.randint(2, 4)):
+            f, b = self.name("c"), []
+            vs = ["a", "b", "r"]
+            for _ in range(self.r.randint(3, 7)):
+                x, y = self.u(vs, 1), self.u(vs, 1)
+                k = self.c([1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 24, 31, 32, 33, 47, 63, 64, 65, 100, 127, 128, 199, 200, 256])
+                k = min(k, n)
+                t, t2 = self.c(INTS)[0], self.c(UINTS)[0]
+                b.append("  " + self.c([
+                    lambda: "if (__builtin_expect((%s)%s %s (%s)%s, 0)) r ^= %s(%s, r);" % (t, x, self.c(["<", ">", "==", "<="]), t, y, rare, y),
+                    lambda: "if ((%s)%s %s %d) { r += %s(r, %s); if (%s & 1) return r; }" % (t, x, self.c(["<", ">", "=="]), self.r.randrange(-9, 99), rare, y, self.c(vs)),
+                    lambda: "__builtin_memcpy(%s[0] + (%s & 31), %s[1] + (%s & 31), %d);" % (g, x, g, y, k),
+                    lambda: "__builtin_memset(%s[%d] + (%s & 31), %s, %d);" % (g, self.r.randrange(2), x, self.c(["0", "(int)" + y, "0x5a"]), k),
+                    lambda: "__builtin_memmove(%s[0] + (%s & 31), %s[0] + (%s & 31), %d);" % (g, x, g, y, k),
+                    lambda: "r += __builtin_memcmp(%s[0] + (%s & 31), %s[1] + (%s & 31), %d) %s 0;" % (g, x, g, y, k, self.c(["<", "==", ">", "!="])),
+                    lambda: "__builtin_memcpy(%s[1] + (%s & 31), %s[0], (%s) %% %d);" % (g, x, g, y, k + 1),
+                    lambda: "{ struct { unsigned char x[%d]; } q, z = { { 1 } }; __builtin_memcpy(&q, %s[0], sizeof q); q.x[%s %% %d] ^= r; z = q; r ^= z.x[%s %% %d]; }" % (k, g, x, k, y, k),
+                    lambda: "for (%s i = 0; i < (%s & 63); i++) { if (%s[0][i] == (unsigned char)%s) { r += i; break; } if (%s[1][i] > 250) goto out; r = r * 5 + %s[0][i]; }" % (t2, x, g, self.c(vs), g, g),
+                    lambda: "for (int i = 0; i < %d; i++) %s[%d][i] = (unsigned char)(%s >> (i & 7));" % (n, g, self.r.randrange(2), self.c(vs)),
+                    lambda: "*(%s *)(%s[0] + (%s & 31)) %s= %s;" % (t2, g, x, self.c(["", "+", "^", "|", "&", "-"]), y),
+                    lambda: "do { r = r >> 1 ^ (-(r & 1) & 0x%xu); } while (r & %d);" % (0xedb88320, self.c([1, 3, 12])),
+                    lambda: "if (%s & 1) __builtin_memset(%s[0], 0, %d); else if (%s & 2) { if (r == 77) __builtin_trap(); }" % (x, g, n, y),
+                ])())
+            out += ["%sstatic unsigned long %s(unsigned long a, unsigned long b) {" % (NI, f), "  unsigned long r = a ^ b;"] + b + ["out:", "  return r;", "}"]
+            main += self.calls(f, 2, 8)
+        main.append("  for (int i = 0; i < %d; i++) { ck(%s[0][i]); ck(%s[1][i]); }" % (n + 40, g, g))
+        return out, main
+
+    def places(self):
+        """addresses of code kept in data: a switch some of whose cases are seldom gone, labels kept as differences, functions in packed tables, on the stack and in unions"""
+        out, main = [], []
+        rare = self.name("rare")
+        out.append("static __attribute__((noinline, cold)) unsigned long %s(unsigned long a, unsigned long b) { ck(a); return a * 3 ^ b; }" % rare)
+        fs = [self.name("g") for _ in range(self.r.randint(3, 6))]
+        for f in fs:
+            out.append("%sstatic unsigned long %s(unsigned long a, unsigned long b) { return %s; }" % (NI, f, self.u(["a", "b"], 2)))
+        for _ in range(self.r.randint(2, 4)):
+            f, j, t = self.name("f"), self.r.randrange(6), self.name("t")
+            b = ["  unsigned long r = b;"]
+            if j <= 1:
+                n = self.r.randint(5, 14)
+                b.append("  switch (a) {" if j else "  switch ((unsigned char)a) {")
+                for i in range(n):
+                    b.append("  case %d: r = %s; %s" % (i, "%s(%s, r)" % (rare, self.u(["a", "r"], 1)) if self.r.random() < .4 else self.u(["a", "b", "r"], 1), "break;" if self.r.random() < .8 else ""))
+                b.append("  default: r++; }")
+            elif j == 2:
+                n = self.r.randint(3, 8)
+                b.append("  static const int tab[] = {%s};" % ", ".join("&&L%d - &&L0" % i for i in range(n)))
+                b += ["  int fuel = 12;", "  goto *(&&L0 + tab[a %% %d]);" % n]
+                for i in range(n):
+                    b.append("L%d: r = %s; if (fuel-- == 0) return r; goto *(&&L0 + tab[(r >> 3) %% %d]);" % (i, self.u(["r", "a", "b"], 1), n))
+            elif j == 3:
+                k = self.c(["char", "short", "int"])
+                out.append("static %sstruct __attribute__((packed)) { %s c; unsigned long (*f)(unsigned long, unsigned long); } %s[] = {%s};" % (self.c(["", "const "]), k, t, ", ".join("{%d, %s}" % (i, x) for i, x in enumerate(fs))))
+                b.append("  r = %s[a %% %d].f(a, b) + %s[a %% %d].c;" % (t, len(fs), t, len(fs)))
+            elif j == 4:
+                b.append("  unsigned long (*tab[])(unsigned long, unsigned long) = {%s};" % ", ".join(self.c(fs) for _ in range(self.c([2, 4, 5]))))
+                b.append("  %sfor (int i = 0; i < 3; i++) r = tab[(r ^ a) %% (sizeof tab / sizeof *tab)](r, i);" % self.c(["", "tab[b % 2] = " + fs[0] + "; "]))
+            else:
+                b.append("  unsigned long (*q)(unsigned long, unsigned long) = a & 1 ? %s : b & 1 ? %s : %s;" % (fs[0], fs[1], fs[2]))
+                b.append("  union { unsigned long (*f)(unsigned long, unsigned long); unsigned v[2]; } z = { q };")
+                b.append("  z.v[1] ^= (unsigned)a; %s z.v[1] ^= (unsigned)a; r = z.f(b, a); r += z.f == %s;" % (self.c(["ck(3);", ""]), fs[1]))
+            out += ["%sstatic unsigned long %s(unsigned long a, unsigned long b) {" % (NI, f)] + b + ["  return r;", "}"]
+            i = self.name("i")
+            main.append("  for (long %s = 0; %s < 20; %s++) ck(%s(%s, %s * 77 + %d));" % (i, i, i, f, i, i, self.r.randrange(9)))
+        return out, main
+
+    def musl(self):
+        """functions of musl's libc.a as Alpine compiled them, of random arguments: mathematics, strings, sorting, numbers"""
+        d1 = "sin cos tan asin acos atan sinh cosh tanh asinh acosh atanh exp exp2 exp10 expm1 log log2 log10 log1p sqrt cbrt ceil floor trunc round rint fabs erf erfc tgamma lgamma j0 j1 y0 y1 logb".split()
+        d2 = "pow atan2 fmod hypot remainder copysign nextafter fdim fmax fmin".split()
+        dv = lambda: self.c([self.c(FLOATS), self.c(FLOATS), "%.17g" % self.r.uniform(-10, 10), "%.17g" % (self.r.uniform(-1, 1) * 10.0 ** self.r.randint(-20, 20)), "%.17g" % self.r.uniform(-800, 800), str(float(self.r.randint(-40, 40)))])
+        word = lambda: '"%s"' % "".join(self.c("aAbBzZ 0129-+,.") for _ in range(self.c([0, 1, 3, 7, 8, 9, 15, 16, 17, 30, 40])))
+        k, sg = lambda: str(self.r.randrange(45)), lambda x: "%s < 0 ? -1ull : %s > 0" % (x, x)
+        at = lambda e: "{ char *q = %s; ck(q ? strlen(q) : 99); }" % e
+        out, main = ["static int %scmp(const void *a, const void *b) { int x = *(const int *)a, y = *(const int *)b; return x < y ? -1 : x > y; }" % self.pre,
+                     "static int %swords[80];" % self.pre, "static char %sbuf[400];" % self.pre], []
+        B, W = self.pre + "buf", self.pre + "words"
+        for _ in range(self.r.randint(18, 30)):
+            j = self.r.random()
+            if j < .5:
+                sf = self.c(["", "", "f"])
+                ty = "float" if sf else "double"
+                f, g = self.c(d1) + sf, self.c(d2) + sf
+                x, y = "(volatile %s){%s}" % (ty, dv()), "(volatile %s){%s}" % (ty, dv())
+                main.append("  " + self.c(["ckd(%s(%s));" % (f, x)] * 5 + ["ckd(%s(%s, %s));" % (g, x, y)] * 4 + [
+                    "ckd(%s%s(%s, %d));" % (self.c(["ldexp", "scalbn"]), sf, x, self.r.randint(-1100, 1100)), "{ int e = 0; ckd(frexp%s(%s, &e)); ck(e); }" % (sf, x), "{ %s i; ckd(modf%s(%s, &i)); ckd(i); }" % (ty, sf, x),
+                    "{ int q = 0; ckd(remquo%s(%s, %s, &q)); ck(q & 7); }" % (sf, x, y), "ckd(%s%s(%d, %s));" % (self.c(["jn", "yn"]), sf, self.r.randint(-4, 9), x), "ck(ilogb%s(%s));" % (sf, x), "{ %s a, b; sincos%s(%s, &a, &b); ckd(a); ckd(b); }" % (ty, sf, x)]))
+            else:
+                a, b = word(), word()
+                main.append("  " + self.c([
+                    lambda: "{ int r = %s; ck(%s); }" % (self.c(["strcmp(%s, %s)", "strcasecmp(%s, %s)", "strverscmp(%s, %s)"]) % (a, b), sg("r")), lambda: "{ int r = %s(%s, %s, %s); ck(%s); }" % (self.c(["strncmp", "strncasecmp"]), a, b, k(), sg("r")),
+                    lambda: at("%s(%s, '%s')" % (self.c(["strchr", "strrchr", "strchrnul"]), a, self.c("aZ0"))), lambda: at("strstr(%s, %s)" % (a, self.c(['"a"', '"bB"', '"0a"', '""', b]))), lambda: at("strpbrk(%s, %s)" % (a, b)),
+                    lambda: "ck(strspn(%s, %s) + 100 * strcspn(%s, %s));" % (a, b, b, a), lambda: "strcpy(%s, %s); strcat(%s, %s); ck(strlen(%s));" % (B, a, B, b, B), lambda: "strncpy(%s, %s, %s); strncat(%s, %s, %s);" % (B, a, k(), B, b, k()),
+                    lambda: "memmove(%s + %s, %s + %s, %d);" % (B, k(), B, k(), self.r.randrange(300)), lambda: "memset(%s + %s, %s, %d);" % (B, k(), k(), self.r.randrange(300)), lambda: "memcpy(%s + %s, %s + 200, %d);" % (B, k(), B, self.r.randrange(150)),
+                    lambda: "ck(memcmp(%s + %s, %s + %s, %s) > 0);" % (B, k(), B, k(), k()), lambda: "{ char *q = memchr(%s, %s, 300); ck(q ? q - %s : 999); q = memrchr(%s, 'a', 300); ck(q ? q - %s : 999); }" % (B, k(), B, B, B),
+                    lambda: "ck(strlcpy(%s, %s, %s)); ck(strlcat(%s, %s, %s));" % (B, a, str(1 + int(k())), B, b, str(50 + int(k()))), lambda: "ck(atoi(%s)); ck(atol(%s)); ck(abs(%s - 20));" % ('"%d"' % self.r.randint(-10**9, 10**9), '" %+d"' % self.r.randint(-10**17, 10**17), k()),
+                    lambda: "for (int i = 0; i < 80; i++) %s[i] = i * %du %% 1009 - 500; qsort(%s, %d, 4, %scmp); { int key = %s[%s]; int *q = bsearch(&key, %s, 20, 4, %scmp); ck(q ? q - %s : 999); }" % (W, self.r.randrange(1, 1 << 30) | 1, W, self.r.randrange(2, 80), self.pre, W, self.r.randrange(20), W, self.pre, W),
+                    lambda: "{ ldiv_t q = ldiv(%d, %d); ck(q.quot); ck(q.rem); }" % (self.r.randint(-10**12, 10**12), self.r.randint(1, 10**6)), lambda: "for (int i = 0; i < 128; i++) { ck(isalpha(i) + 2 * !!isdigit(i) + 4 * !!isspace(i) + 8 * !!ispunct(i) + toupper(i) * 16); }",
+                    lambda: "{ char t[64]; strcpy(t, %s); char *s = 0, *q = strtok_r(t, %s, &s); while (q) { ck(strlen(q)); q = strtok_r(0, \"-,\", &s); } }" % (a, self.c(['" "', '"aA"', '"0"'])),
+                    lambda: "ck(ffsl(%s)); ck(a64l(\"zA%s\"));" % (k(), k()), lambda: "{ unsigned s = %s; ck(rand_r(&s)); unsigned short x[3] = {1, 2, %s}; ck(nrand48(x)); ck(jrand48(x)); ckd(erand48(x)); }" % (k(), k()),
+                    lambda: "{ char t[128]; char *q = __crypt_%s; ck(q ? strlen(q) : 0); if (q) for (int i = 0; q[i]; i++) ck(q[i]); }" % self.c(['md5(%s, "$1$ab%s$", t)' % (a, k()), 'des(%s, "ab", t)' % a]),
+                    lambda: "ck(wcslen(L%s)); ck(wcscmp(L%s, L%s) > 0); { wchar_t *q = wcschr(L%s, L'a'); ck(q ? wcslen(q) : 99); }" % (a, a, b, b),
+                ])())
+        main.append("  for (int i = 0; i < 400; i++) ck(%s[i]);" % B)
+        main.append("  for (int i = 0; i < 80; i++) ck(%s[i]);" % W)
+        return out, main
+
     def program(self):
         out, main = getattr(self, self.family)()
         pts, x = [], 0
@@ -435,14 +562,15 @@ class Mach:
         return ["/* seed %d, family %s */" % (self.seed, self.family)] + out + ["static void %smain(void) {" % self.pre] + pts + ["  pt(%d, 99);" % self.seed, "}"]
 
 
-MACH = ["flags", "swit", "structs2", "vect", "wide", "atom", "tails", "nums"]
+MACH = ["flags", "swit", "structs2", "vect", "wide", "atom", "tails", "nums"]  # allmach's, whose seeds the arm64 set has
+MORE = ["cold", "musl", "places"]
 Plain = gen.Gen
 
 
 def program_of(seed, family, trace=False):
     if family == "allmach":
         family = MACH[seed % len(MACH)]
-    p = Mach(seed, family) if family in MACH else Plain(seed, family, trace)
+    p = Mach(seed, family) if family in MACH + MORE else Plain(seed, family, trace)
     lines = "\n".join(p.program()).split("\n")
     # a program's main keeps its name in the executable, so that an address names its program
     p.program = lambda: ["__attribute__((noinline)) " + l if l.startswith("static void p%d_main(void)" % seed) else l for l in lines]
@@ -469,7 +597,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--where"]:
         print(where(sys.argv[2], int(sys.argv[3], 16)))
         sys.exit(0)
-    gen.HEAD = RUNTIME
+    gen.HEAD = ("#define _GNU_SOURCE\n#define MUSL\n" if "musl" in sys.argv else "") + RUNTIME
     gen.Gen = program_of
-    gen.FAMILIES = gen.FAMILIES + MACH + ["allmach"]
+    gen.FAMILIES = gen.FAMILIES + MACH + MORE + ["allmach"]
     sys.exit(gen.main())

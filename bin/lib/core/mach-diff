@@ -7,13 +7,14 @@
 #          the programs LO..HI (default 1-32) of each family F (default allmach; gen.py's and mach.py's by name), N an executable (default 4),
 #          the executables' LEVELS in turn: O0 O1 O2 O3 Os; an n after it, code for a fixed place (-fno-pie); a c before it, clang's
 #          --list FILE: lines "FAMILY SEEDS LEVEL" in place of those three (SEEDS "3-6" or "5"); # begins a comment
-#          --make DIR: the executables and their C written there and nothing run, by --target's instructions (aarch64, riscv64: clang's and
-#            lld's alone, the levels O0 O1 O2 O3 when none are given)
+#          --target ARCH: x86_64 (the default), or aarch64 or riscv64, by clang and lld alone (levels cO0 cO1 cO2 cO3): held to what this processor
+#            answers to the same C compiled for it, so a program must be defined C, and nums, whose NaNs are each instruction set's own, is none
+#          --make DIR: the executables and their C written there and nothing run
 #          --executables DIR: those of such a directory, each held to this processor, amd64 or arm64; no compiler is needed
 #          --mutant M: arbace.kernel.asm.flat's fault M put in (a list's controls)
 #        A refusal takes the program it names out of its executable, which is made again, and is counted by its reason; an executable that
 #        does not give the processor's answer, a trap that it has not, and a failure of the lowering itself are faults: exit 1.
-# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/mach-diff): rows.tsv (VERDICT FAMILY LEVEL SEEDS DETAIL), and of what differs ID.c, ID, ID.core
+# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/mach-diff): rows.tsv (VERDICT FAMILY LEVEL SEEDS DETAIL), records (the table's that the programs have), and of what differs ID.c, ID, ID.core
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
@@ -45,11 +46,10 @@ done
 case $w in *..*) w= ;; "$root"/.tmp/?*) ;; *) w= ;; esac
 [ -n "$w" ] || { echo "core-kernel asm-flat-diff: CORE_KERNEL_WORK must name a directory under $root/.tmp" >&2; exit 2; }
 case $target in x86_64) : "${levels:=O0,O2,cO2,O1,O3,Os,O2n,cO0,cO3}" ;; aarch64|riscv64) : "${levels:=cO0,cO1,cO2,cO3}" ;; *) echo "core-kernel asm-flat-diff: no target $target" >&2; exit 2 ;; esac
-[ -n "$make" ] || [ "$target" = x86_64 ] || { echo "core-kernel asm-flat-diff: --target goes with --make" >&2; exit 2; }
 rm -rf "${w:?}"; mkdir -p "$w"
 if [ -z "$make" ]; then
-  case $(uname -m) in x86_64) crop=asm-amd64 ;; aarch64) crop=asm-arm64 ;; *) echo "core-kernel asm-flat-diff: the processor is the judge, and this host's is no amd64 or arm64" >&2; exit 2 ;; esac
-  [ -n "$exes" ] || [ $crop = asm-amd64 ] || { echo "core-kernel asm-flat-diff: on arm64 the --executables of a directory alone" >&2; exit 2; }
+  case $(uname -m).$target in x86_64.x86_64) crop=asm-amd64 ;; aarch64.x86_64|x86_64.aarch64) crop=asm-arm64 ;; x86_64.riscv64) crop=asm-riscv64 ;; *) echo "core-kernel asm-flat-diff: the processor is the judge, and this host's is no amd64 or arm64" >&2; exit 2 ;; esac
+  [ -n "$exes" ] || [ "$(uname -m)" = x86_64 ] || { echo "core-kernel asm-flat-diff: on arm64 the --executables of a directory alone" >&2; exit 2; }
   "$root/bin/lib/core/flat-build" --ensure > "$w/flat-build" 2>&1 || { cat "$w/flat-build" >&2; exit 1; }
 fi
 t0=$(date +%s)
@@ -79,9 +79,10 @@ if [ -z "$exes" ]; then
 fi
 
 # (-nostdlib and mach.py's runtime: musl's printf holds x87; no stack protector: its canary is in the thread's block, which these have not)
-flags=(-std=gnu23 -w -Wno-parentheses -ffreestanding -fbuiltin -fno-math-errno -fno-stack-protector)
+flags=(-std=gnu23 -w -Wno-parentheses -ffreestanding -fbuiltin -fno-math-errno -fno-stack-protector -fno-builtin-{fmod,fmodf,remainder,remainderf}) # (gcc has x87's fprem for these)
 # (no library is at hand for these: the runtime has what a compiler calls; an atomic operation is instructions, no call)
-case $target in aarch64) flags+=(--target=aarch64-linux-musl -mno-outline-atomics) ;; riscv64) flags+=(--target=riscv64-linux-musl -march=rv64gc -mabi=lp64d) ;; esac
+# (where the answer is another processor's: char's sign and a product rounded with its sum as amd64's)
+case $target in aarch64) flags+=(--target=aarch64-linux-musl -mno-outline-atomics -fsigned-char -ffp-contract=off) ;; riscv64) flags+=(--target=riscv64-linux-musl -march=rv64gc -mabi=lp64d -fsigned-char -ffp-contract=off) ;; esac
 # build FILE FAMILY LEVEL SEEDS: the executable FILE of FILE.c
 build() {
   local c=$1 cc=${ARBACE_GCC:-} o=${3#c} pie=-fPIE
@@ -89,7 +90,7 @@ build() {
   [ "$o" = "${o%n}" ] || pie=-fno-pie
   # shellcheck disable=SC2086
   python3 -I "$gen" --family "$2" $trace --out "$c.c" ${4//,/ } && "$cc" "${flags[@]}" $pie "-${o%n}" -c "$c.c" -o "$c.o" 2> "$c.cc" &&
-    if [ "$target" = x86_64 ]; then "$ARBACE_GCC" -nostdlib -static -no-pie "$c.o" -lgcc -o "$c" 2>> "$c.cc"; else "$ARBACE_LLD" -static "$c.o" -o "$c" 2>> "$c.cc"; fi ||
+    if [ "$target" = x86_64 ]; then "$ARBACE_GCC" -nostdlib -static -no-pie "$c.o" -lc -lgcc -o "$c" 2>> "$c.cc"; else "$ARBACE_LLD" -static "$c.o" -o "$c" 2>> "$c.cc"; fi ||
     { row no-build "$2" "$3" "$4" "$(grep -m1 'error\|undefined' "$c.cc" | cut -c1-200)"; return 1; }
   rm -f "${c:?}.o" "${c:?}.cc"
 }
@@ -97,7 +98,12 @@ build() {
 make1() {
   local c=$w/$1 st
   if [ -n "$exes" ]; then cp "$exes/$1" "$c"; chmod +x "$c"; else build "$c" "$2" "$3" "$4" || return 1; fi
-  budget_run st 60 "$c.err" "$c" < /dev/null > "$c.want"
+  if [ "$target" != x86_64 ]; then
+    "$ARBACE_CLANG" -std=gnu23 -w -Wno-parentheses -ffreestanding -fbuiltin -fno-math-errno -fno-stack-protector -ffp-contract=off -nostdlib -static -fuse-ld="$ARBACE_LLD" -O1 "$c.c" -o "$c.host" 2> "$c.cc" ||
+      { row no-build "$2" "$3" "$4" "for this processor: $(grep -m1 'error\|undefined' "$c.cc" | cut -c1-200)"; return 1; }
+  fi
+  local by=$c; [ "$target" = x86_64 ] || by=$c.host
+  budget_run st 60 "$c.err" "$by" < /dev/null > "$c.want"
   echo "$st" > "$c.status"
 }
 row() { printf '%s\t%s\t%s\t%s\t%s\n' "$@" >> "$w/rows.tsv"; }
@@ -122,7 +128,7 @@ for round in 1 2 3 4 5 6; do
     c=$w/$id; [ -f "$c.status" ] || continue
     IFS=$'\t' read -r _ st cl why < <(cat "$w"/lists/*.d/units.tsv 2> "$w/cat.err" | grep -F "$id"$'\t')
     case ${st:-none}/${cl:-} in
-      lowered/*) mv "$w"/lists/*.d/"$id.core" "$c.core"
+      lowered/*) printf '%s\n' $why >> "$w/records"; mv "$w"/lists/*.d/"$id.core" "$c.core"
         budget_run got 120 "$c.err" "$flat_exe" "$c.core" < /dev/null > "$c.got"
         if [ "$got" = "$(cat "$c.status")" ] && cmp -s "$c.got" "$c.want"; then row equal "$f" "$l" "$s" ''; [ -n "$keep" ] || rm -f "${c:?}" "${c:?}".*
         else row differs "$f" "$l" "$s" "status $got, not $(cat "$c.status"); $(diff "$c.want" "$c.got" | sed -n '2p;/^>/{p;q}' | tr '\n\t' '  ' | cut -c1-120); $(grep -am1 . "$c.err" | cut -c1-160 | tr '\t' ' ')"; fi ;;
@@ -146,5 +152,6 @@ count() { awk -F'\t' -v v="$1" '$1 == v { n += split($4, x, ",") } END { print n
 grep -E '^(differs|crash|no-build)' "$w/rows.tsv" | sed 's/^/   /'
 awk -F'\t' '$1 == "refused" { d = $5; gsub(/ ?\(?at 0x[0-9a-f]+\)?/, "", d); sub(/, in .*/, "", d); print d }' "$w/rows.tsv" | sort | uniq -c | sort -rn | sed 's/^/   refused /'
 bad=$(grep -cE '^(differs|crash|no-build)' "$w/rows.tsv")
+[ ! -f "$w/records" ] || sort -u -o "$w/records" "$w/records"
 echo "core.asm diff: $(count equal) programs equal, $(count refused) refused, $bad executables at fault ($(($(date +%s) - t0)) s)"
 [ "$bad" = 0 ]
