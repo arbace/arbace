@@ -2519,9 +2519,10 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   hand the caller's to the child, and `ppoll`'s and `pselect6`'s mask is the polling thread's alone (thread-mask-ppoll-run). A
   signal sent to a thread (`tkill`, `tgkill`, `pthread_kill`) that blocks it stays pending in that thread (`rt_sigpending`:
   the process's and the thread's own), delivered when the thread unblocks it; a signal of the process (`kill`) the running
-  thread blocks goes to a thread that does not block it, the main thread first (Linux's complete_signal), delivered at that
-  thread's next turn; one every thread blocks stays pending in the process, delivered to the first thread that unblocks it
-  (thread-sigmask-run). A signal for another thread that does not block it (`tkill`, `tgkill`, `pthread_kill`, and a `kill`
+  thread blocks stays in the process's queue, and a thread that does not block it, the main thread first, is woken to take it
+  at its next turn (Linux's complete_signal; crt filed it in that thread's own queue, where it merged with a `tkill` pending
+  there: twoq-threads-run); one every thread blocks stays pending in the process, delivered to the first thread that unblocks
+  it (thread-sigmask-run). A signal for another thread that does not block it (`tkill`, `tgkill`, `pthread_kill`, and a `kill`
   routed there) is pending in that thread and interrupts its wait (crt's `Interrupt`, as Linux's signal_wake_up): its handler
   runs on that thread, on its stack, and ci's system calls (`Sys.SyscallSig`) deliver a thread's pending signals at each
   call's end, as Linux's exit_to_user_mode, a call a signal interrupted (`-ERESTARTSYS`: a read, a write, a futex wait with no
