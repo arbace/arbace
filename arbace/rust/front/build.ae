@@ -44,18 +44,24 @@
 (def ^:dynamic *expn-sites* nil)   ; RFP38 (a): the expansion's marks -> their root call sites (arbace.rust.front.expand's *sites*)
 (declare closure-def-id-text)
 
+(def ^:dynamic *span-cause*
+  "rust-diff-1223: in a program's run in the virtual file, a macro's span (past the root's lines) to its expansion's root call site, else
+  its tokens' own place (expand/virtual-cause, virtual-origin); else nil"
+  nil)
+(defn root-place "A place in the root file for the span SP" [sp] (or (when (and *span-cause* (vector? sp)) (*span-cause* sp)) sp))
+
 (defn caller-span
   "RFP38 (a): the span a call's caller location is read from, span_as_caller_location's `topmost`: the call of an expansion
   (its expression's mark, lower's :expn-mark) at its outermost macro call's site (ExpnId::expansion_cause, the call sites
   walked to the root's: arbace.rust.front.expand records each mark's root call site), else its own span"
   [x]
-  (or (when-let [m (:expn-mark x)] (some-> (get *expn-sites* m) vec)) (:fn-span x) (:span x)))
+  (root-place (or (when-let [m (:expn-mark x)] (some-> (get *expn-sites* m) vec)) (:fn-span x) (:span x))))
 (def ^:dynamic *fixed-temps-scope* nil)   ; a guard's scope, whose temporaries the sub-branches of an or-pattern share
 (def ^:dynamic *let-vis* nil)   ; the source scope an `if`'s let bindings are visible in (its variable source info's)
 (declare char-text lit-const int-const finish* byte-unesc)
 (def ^:dynamic *guard-vars* #{})   ; the bindings of the enclosing guards (guard_context): their places through their references
 
-(declare span-text ctor-info field-span-of-ty)
+(declare span-text ctor-info ctor-path field-span-of-ty)
 
 (defn- unsupported [what & [x]] (throw (ex-info (str "build: unsupported " what) {:what what :x x})))
 
@@ -422,7 +428,7 @@
       :if (do (record-rvalue-scope-if-borrow! (:then e) blk) (when (:else e) (record-rvalue-scope-if-borrow! (:else e) blk)))
       :match (doseq [a (:arms e)] (record-rvalue-scope-if-borrow! (:body a) blk))
       :call (let [f (:func e)]
-              (when (and (= :path (:kind f)) (= :fn (nth (ctor-info (:path f)) 3 nil)))
+              (when (= :fn (nth (some-> (ctor-path f) ctor-info) 3 nil))
                 (doseq [a (:args e)] (record-rvalue-scope-if-borrow! a blk))))
       nil)))
 
@@ -577,7 +583,7 @@
   [path]
   (let [rd (if (:lang path)
              (when-let [lp (c/lang (:ident (first (:segs path))))] [:ext lp nil])
-             (c/res-def path))]
+             (or (:ctor path) (nth (tc/alias-ctor path) 2 nil) (c/res-def path)))]
     (case (first rd)
       :local
       (let [[_ id k] rd d (c/def-of id)]
@@ -609,6 +615,10 @@
                      (if (number? (second st)) (= "Struct" (:kind (c/def-of (second st)))) (= "Struct" (:kind (get (:adts c/*si*) (second st))))))
             [(second st) 0 (second st) :struct])))
       nil)))
+
+(defn- ctor-path "A value path expression's path, a type-relative one's whole (`El::<u8>::A`), a variant's by its type (`<E>::A`, typeck's :variant); else nil" [f]
+  (case (:kind f) :path (:path f) :type-relative (when (= :path (:kind (:qself f))) (tc/type-relative-path f))
+    :qpath (when-let [rd (:variant (r-of f))] (assoc (:path f) :ctor rd)) nil))
 
 (def ^:dynamic *loops* nil)   ; the enclosing loops and labeled blocks, innermost first
 
@@ -835,11 +845,15 @@
       :type-relative (cond (= :fndef (first ty)) (mk e :zst-literal ty :user-ty (:user-ty (r-of e)) :fspan (:fspan e))
                            ;; queue 600g: an associated constant (`RawVec::<T>::MIN_NON_ZERO_CAP`): NamedConst, as :qpath's
                            (:named-const (r-of e)) (let [[d args] (:named-const (r-of e))] (mk e :named-const ty :def d :args args :user-ty (:user-ty (r-of e)) :fspan (:fspan e)))
+                           (and (= :adt (first ty)) (some-> (ctor-path e) ctor-info))
+                           (let [[adt vi vid] (ctor-info (ctor-path e))] (mk e :adt ty :adt adt :variant vi :vid vid :fields []))
                            :else (unsupported "a type-relative path" (first ty)))
       ;; RF12: a qualified path to a trait's function (`<T as Clone>::clone`): its function item, as a type-relative one's
       :qpath (cond (= :fndef (first ty)) (mk e :zst-literal ty :user-ty (:user-ty (r-of e)) :fspan (:fspan e))
                    ;; RF12: a trait's associated constant (`<T as SizedTypeProperties>::ALIGN`): NamedConst
                    (:named-const (r-of e)) (let [[d args] (:named-const (r-of e))] (mk e :named-const ty :def d :args args :user-ty (:user-ty (r-of e)) :fspan (:fspan e)))
+                   ;; rust-diff-1223: a unit variant by its type (`<E>::W`)
+                   (:variant (r-of e)) (let [[adt vi vid] (ctor-info (ctor-path e))] (mk e :adt ty :adt adt :variant vi :vid vid :fields []))
                    :else (unsupported "a qualified path" (first ty)))
       :unary (case (:op e)
                "-" (cond (not (#{:int :uint :float} (first (ty-of (:expr e)))))
@@ -944,7 +958,7 @@
       :repeat (if (= :array (first ty)) (mk e :repeat ty :value (mirror-expr (:expr e)) :count (nth ty 2)) (unsupported "a repeat of" ty))
       :array (mk e :array ty :fields (mapv mirror-expr (:exprs e)))
       :call (let [f (:func e)]
-              (if-let [[adt vi vid kind] (and (= :path (:kind f)) (= :fn (nth (ctor-info (:path f)) 3 nil)) (ctor-info (:path f)))]
+              (if-let [[adt vi vid kind] (let [k (some-> (ctor-path f) ctor-info)] (when (= :fn (nth k 3 nil)) k))]
                 (mk e :adt ty :adt adt :variant vi :vid vid :fields (vec (map-indexed (fn [i a] [i (mirror-expr a)]) (:args e))))
                 (if-let [[k self-ty targs] (:fn-call (r-of e))]
                   ;; an overloaded call: the Fn trait's method over the callee and the arguments' tuple
@@ -1125,14 +1139,44 @@
 ;; patterns (thir/pattern): {:k :wild|:binding|:constant|:leaf|:variant|:deref|:or :ty T ...}
 (defn- char-const [c t] [:const (str "const " (char-text c)) t (list 'scalar c 4)])
 
+(declare const-num bool-const)
+
+(defn scalar-lit
+  "The constant of literal expression E (a negated one too) of scalar type T" [e t]
+  (let [neg (= :unary (:kind e))] (lit-const (:lit (if neg (:expr e) e)) neg t)))
+
+(def ^:dynamic *pattern-const*
+  "rust-diff-1223: a program's run's (build-run): (F DEF ARGS) the value of the constant a pattern names, const_to_pat's: {:lit EXPR} its
+  expression where that is a literal or a negated one, {:scalar [BITS SIZE]} by const evaluation of its body; nil else"
+  nil)
+
+(defn- named-const-of
+  "The constant expression X (a path) of a pattern names, of type T, as {:lit EXPR} or {:named CONSTANT}; nil with no *pattern-const* or
+  no value of it: the pattern is then refused"
+  [x t]
+  (when *pattern-const*
+    (let [rd (when (= :path (:kind x)) (try (c/res-def (:path x)) (catch Throwable _ nil)))
+          [d args] (or (:named-const (r-of x)) (when (and (= :local (first rd)) (str/starts-with? (str (nth rd 2)) "Const")) [(second rd) []]))
+          v (when d (*pattern-const* d args))
+          t (if (= :ref (first t)) (nth t 3) t)]
+      (cond (:lit v) {:lit (:lit v) :named (when (#{:int :uint :float :char :bool} (first t)) (scalar-lit (:lit v) t))}
+            (:scalar v) (let [[bits size] (:scalar v) k [:const "" t (list 'scalar bits size)]]
+                          (case (first t)
+                            (:int :uint) {:named (int-const (const-num k) t)}
+                            :bool {:named (bool-const (= 1 bits))}
+                            :char {:named (char-const bits t)}
+                            :float {:named (assoc k 1 (str "const " (const-num k) (second t)))}
+                            nil))))))
+
 (defn- pat-expr-const
   "lower_pat_expr's constant: a literal (negated), or a type's MIN or MAX"
   [x t]
   (case (:kind x)
     :lit (lit-const (:lit x) false t)
     :unary (if (and (= "-" (:op x)) (= :lit (:kind (:expr x)))) (lit-const (:lit (:expr x)) true t) (unsupported "a pattern expression" (:op x)))
-    (:path :type-relative)
+    (:path :type-relative :qpath)
     (let [nm (str (or (:ident (:seg x)) (:ident (peek (:segs (:path x))))))
+          nv (delay (:named (named-const-of x t)))
           [mn mx] (case (first t)
                     :int (let [n (int-bits (second t))] [(- (pow2 (dec n))) (dec (pow2 (dec n)))])
                     :uint [0 (dec (pow2 (int-bits (second t))))]
@@ -1142,6 +1186,7 @@
             (and (= :char (first t)) (= "MAX" nm)) (char-const 0x10FFFF t)
             ;; RF20: a path to an integer constant (`..MAX_ONE_B`): const evaluation of its expression of literals, the
             ;; crate's own or (another file's crate-private one) the native interface's value
+            @nv @nv
             :else (let [rd (when (= :path (:kind x)) (try (c/res-def (:path x)) (catch Throwable _ nil)))
                         v (when (#{:int :uint} (first t))
                             (case (first rd)
@@ -1151,8 +1196,6 @@
                               nil))]
                     (if (some? v) (int-const v t) (unsupported "a pattern path constant" nm)))))
     (unsupported "a pattern expression" (:kind x))))
-
-(declare const-num)
 
 (defn- rest-pat? [p] (= :rest (:kind p)))
 
@@ -1188,6 +1231,8 @@
 
 (defn lower-pattern [p]
   (let [r (r-of p)
+        nc (when (and (= :path (:kind p)) (:value p)) (named-const-of (:value p) (:ty r)))
+        p (if-let [l (:lit nc)] (assoc p :kind :lit :expr l) p)   ; (a &str's, a byte string's: the literal's own pattern)
         ty (:ty r)
         inner
         (case (:kind p)
@@ -1213,7 +1258,7 @@
                      (if (= :ref (first ty))
                        {:k :deref :ty ty :sub {:k :constant :ty (nth ty 3) :value (assoc c 2 ty)}}
                        ;; (queue 875: the literal's own type beside, as metadata: the types check compares it, the node is as it was)
-                       (with-meta {:k :constant :ty ty :value c} {:lit-tys [(:ty (r-of x))]})))))
+                       (with-meta {:k :constant :ty ty :value c} (when-not nc {:lit-tys [(:ty (r-of x))]}))))))
           :range (let [lo (if (:lo p) (pat-expr-const (:lo p) ty) :neg-inf)
                        hi (if (:hi p) (pat-expr-const (:hi p) ty) :pos-inf)
                        end (if (:incl p) :incl :excl)]
@@ -1228,6 +1273,7 @@
             ;; RF13e: a path to the crate's integer constant (`UNUSED =>`): const_to_pat's constant, its value as const
             ;; evaluation gives its expression of literals
             {:k :constant :ty ty :value (int-const v ty)}
+          (if-let [v (:named nc)] {:k :constant :ty ty :value v}
           (if-let [cf (:const-fields r)]
             ;; queue 600b: a newtype struct's constant (`constants::DW_UT_compile =>`): const_to_pat's leaf of its field's constant
             {:k :leaf :ty ty :subpatterns (mapv (fn [[i v fty]] [i {:k :constant :ty fty :value (int-const v fty)}]) cf)}
@@ -1238,7 +1284,7 @@
                        [])]
             (if (tc/enum? adt)
               {:k :variant :ty ty :adt adt :variant vi :vid vid :subpatterns subs}
-              {:k :leaf :ty ty :subpatterns subs}))))
+              {:k :leaf :ty ty :subpatterns subs})))))
           (:ref :box) {:k :deref :ty ty :sub (lower-pattern (:pat p))}
           :or {:k :or :ty ty :pats (or-canonical (mapv lower-pattern (:pats p)))}
           :slice (let [ps (:pats p)
@@ -3832,6 +3878,18 @@
        (mir/print-body b)))
 
 
+(defn- impl-suffix
+  "collect/*distinct-paths*' suffix of an impl D's name `<impl at FILE:L:C: L:C>`, one place for every call of the macro that wrote
+  it: {K} for its place K among the parent's impls of that place, none for the first"
+  [d]
+  (when c/*distinct-paths*
+    (get (or @c/*distinct-paths*
+             (reset! c/*distinct-paths*
+                     (into {} (for [[_ ds] (group-by (juxt :parent #(span-text (:span (:node %)))) (filter #(= :impl (first (:data %))) (c/defs)))
+                                    [i x] (map-indexed vector (sort-by :disamb ds)) :when (pos? i)]
+                                [(:id x) (str "{" i "}")]))))
+         (:id d))))
+
 (defn mir-name
   "A body's name as write_mir_pretty prints it: its def path, an impl as `<impl at FILE:L:C: L:C>`"
   [d]
@@ -3845,7 +3903,7 @@
       ;; (RF13d: a const or static item nested in a function too: `<impl at ..>::from_nanos::NANOS_PER_SEC`)
       (and p (or (#{"Fn" "AssocFn"} (:kind d)) (str/starts-with? (str (:kind d)) "Const") (str/starts-with? (str (:kind d)) "Static"))
            (#{"Fn" "AssocFn"} (:kind p)))
-      (str (mir-name p) "::" (second (:data d)))
+      (str (mir-name p) "::" (c/data-sym d))
       (and p (str/starts-with? (str (:kind p)) "Impl") (sequential? (:span (:node p))))
       (let [[l1 c1 l2 c2] (:span (:node p))
             ;; def_span: an impl's header, to its self type (its where clause) when the item's text is the root file's
@@ -3860,7 +3918,7 @@
         (let [pp (c/def-of (:parent p))
               ;; RF13b: an impl inside a function (`write_default`'s Guard): the function's own MIR name first
               pre (if (and pp (#{"Fn" "AssocFn"} (:kind pp))) (mir-name pp) (binding [c/*in-value* true] (c/print-def-path (:parent p) [])))]
-          (str pre (when (seq pre) "::") "<impl at " (span-text [l1 c1 l2 c2]) ">::" (second (:data d)))))
+          (str pre (when (seq pre) "::") "<impl at " (span-text [l1 c1 l2 c2]) ">" (impl-suffix p) "::" (c/data-sym d))))
       :else (binding [c/*in-value* true] (c/print-def-path (:id d) [])))))
 
 (defn build-discriminant
@@ -4079,7 +4137,7 @@
   mutability/check-init), the first error by its place (rustc's borrowck emits its buffered errors sorted by span)"
   [thir params]
   (when (and *refuse-unresolved* *unsafety-unit*)
-    (let [at (fn [e] (or (:span e) (when-let [m (:mark e)] (some-> (get *expn-sites* m) vec)) (:near e)))
+    (let [at (fn [e] (root-place (or (:span e) (when-let [m (:mark e)] (some-> (get *expn-sites* m) vec)) (:near e))))
           es (concat (mutability/check thir params)
                      (mutability/check-init thir {:overflow (boolean (:check-overflow (st)))
                                                   :uninhabited-adt? uninhabited-adt? :needs-drop? needs-drop?}))
