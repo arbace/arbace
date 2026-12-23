@@ -32407,8 +32407,9 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
   thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
   and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
 - **clang's other levels and instruction sets** (mach-real-clang-1223): the same C by clang 23.1.5 at -Os, and `floats.c` at -O2 too, for x86_64 and aarch64 with musl 1.2.6's
-  headers, assembled and linked by Arbace's own tools. arm64 (this VM's processor): `example` at -Os gave both cases equal (363,283 lines lowered); `floats` at -Os is refused, by name,
-  at its MSR of FPCR in `__fesetround` (crs23-fpcr-1223). amd64, built here and judged by `bin/lib/core/mach-real` on main's processor (both sides run there, lowered between main
+  headers, assembled and linked by Arbace's own tools. arm64 (this VM's processor): `example` at -Os gave both cases equal (363,283 lines lowered); `floats` at -Os was refused, by name,
+  at its MSR of FPCR in `__fesetround`, until crs23-fpcr-1223 (§47.13): since, equal (status 7, 3,166 bytes of output, 3,168 compared; its
+  four lines in the four modes among them), lowered in 94 s to 62,981,821 bytes, 736,613 lines and 175 functions, 2.9 GB at most. amd64, built here and judged by `bin/lib/core/mach-real` on main's processor (both sides run there, lowered between main
   901c0d2442 and 044354297c with a 2 GiB heap):
 
   | program | result | bytes compared | lowered in | size | lines | functions |
@@ -33799,25 +33800,34 @@ nothing.
 ### 47.13 FPCR's rounding mode (crs23-fpcr-1223)
 
 Built as recommended, not ruled by the user (main's five points of 2026-12-23). It amends CRS23-A8-B7 and B22 (§47.4, §47.9). Clang's -Os
-`floats.c` was refused at its MSR of FPCR in musl's `__fesetround` (§44.13), and every C program that calls `fesetround` would be.
+`floats.c` was refused at its MSR of FPCR in musl's `__fesetround` (§44.13), and every C program that calls `fesetround` would be; it is equal to the processor now (§44.13).
 
 - **Where the mode is a cell.** `FPCR` is a cell of the table, `:float {:mode {FPCR 0} :apart [FPCR] ...}`: a mode's cell, known to be 0
   where nothing writes it, and then no cell of the state at all (`:apart`), so its rows fold to `(round 0 E)`, which is `E`. It is a cell
   where the program has an MSR of FPCR, or a signal's handler, whose frame holds FPCR (§44.10), may write it. Elsewhere the text is the same
   byte for byte as before, the state's layout too: `mach-arm64-fpcr` (an MRS of FPCR and no write; 81,973 bytes), `mach-arm64-diff-words`
   (clang's floats; 808,792 bytes) and `mach-arm64-longjmp-fpsr` (FPSR over a jump; 303,159 bytes), each lowered by this branch and by its
-  parent, the same sha256. A program with a handler holds the cell (`mach-arm64-sigraised`: 16 bytes more of state), as amd64's holds MXCSR.
+  parent, the same sha256. A program with a handler holds the cell (`mach-arm64-sigraised`: 16 bytes more of state), as amd64's holds MXCSR,
+  and each of its rounding operations asks the mode (Lua's interpreter installs a handler). What that costs, measured on
+  `mach-arm64-diff-words` with a SIGUSR1 handler installed first and never raised (a scratch program; lowered by main ed3f74fe43 and by
+  this branch): its text 2,225,839 bytes and 25,350 lines before, 2,241,945 and 25,520 after (0.7% more; the same program without a handler
+  is 887,770 bytes on both); the lowering of it and of the program without a handler, 7.4 s before and 7.8 s after, one run each on a loaded
+  host; the run on the evaluator, 21 times each, 17 ms at least before and 18 ms after, the medians in the host's noise (28 and 22 ms), the
+  same output.
 - **Who reads it.** `(fpm)`, the table's definition, turns RMode (bits 23:22) into `round`'s numbers: RN 0, RP 3, RM 2, RZ 1. Every row that
   rounds is `(round (fpm) E)`, in its result and in what it raises: FADD, FSUB, FMUL, FDIV, FNMUL, FSQRT, the four FMADDs (one rounding), FCVT
   of a double to a float, SCVTF and UCVTF in every form (the fixed-point ones round once, their scaling exact), FRINTI and FRINTX (the Arm
-  ARM's FPRoundInt with FPCR's mode). Those with a mode of their own do not ask it: FCVTZS and FCVTZU (towards zero), FCVTNS, FCVTMS, FCVTPS,
-  FCVTAS and their unsigned forms, FRINTN, FRINTZ, FRINTM, FRINTP and FRINTA; FCVT of a float to a double is exact.
+  ARM's FPRoundInt with FPCR's mode). Those with a mode of their own do not ask it: FCVTZS and FCVTZU (towards zero), FCVTMS, FCVTMU, FCVTPS,
+  FCVTPU and FCVTAS (the table has no FCVTNS, FCVTNU or FCVTAU), FRINTN, FRINTZ, FRINTM, FRINTP and FRINTA; FCVT of a float to a double is exact.
 - **MRS and MSR.** MRS of FPCR reads the cell. MSR of FPCR writes RMode and traps by name, "FPCR: a control other than the rounding mode (FZ,
   FZ16, DN, AH, FIZ, NEP or a trap enable)", where its operand has any other bit: those would change every float row, and no C function of
   musl's sets them.
 - **Kept and restored.**
   - A signal's frame: `fpsimd_context`'s fpcr word (ucontext 476) is the cell, and rt_sigreturn reads the mode back; a handler's change of
     any other bit traps by name as before (`:fixed`). `mach-arm64-sigfpcr`, whose handler sets RZ, passes (until now a trap by name).
+    On entry to a handler Linux leaves FPCR as the interrupted program had it, and a handler's own MSR is not the frame's: the program goes
+    on in its own mode (`mach-arm64-fpcr-sig`, the reader's: RP at the handler's start by its arithmetic, RZ after its MSR, the frame's word
+    RP, RP after the return; this processor too).
   - `setjmp` and `longjmp`: musl's aarch64 ones neither save nor restore FPCR, so the mode a function left in between set is the landing's.
     §44.14 takes back at a landing every cell the callee may have written, FPCR among them (`mach-arm64-longjmp-fpcr`: RP before `setjmp`,
     RM set by the function that leaves, the landing in RM, exit 33).
@@ -33839,7 +33849,11 @@ Built as recommended, not ruled by the user (main's five points of 2026-12-23). 
 - **The flat route's rows** (`test/core/kernel/mach-flat-arm64.edn`): `mach-arm64-fpcr-set` passes (exit 1; refused until now);
   `mach-arm64-modes` divides, adds, subtracts, multiplies, takes roots, fuses, converts and rounds to integers in each of the four modes, a
   hash of each mode's results a line, the processor's four lines; `mach-arm64-fpcr-fz` sets FZ beside the mode and traps by name (the
-  processor takes it: exit 1); `mach-arm64-threads-mode`; `mach-arm64-sigfpcr`; `mach-arm64-longjmp-fpcr`. Their controls: the mode ignored
+  processor takes it: exit 1); `mach-arm64-threads-mode`; `mach-arm64-sigfpcr`; `mach-arm64-longjmp-fpcr`; and two of the reader's
+  (a1385c6942cfa0184), `mach-arm64-fpcr-edges` (29 single results in a mode by the Arm ARM: a zero's sign, overflow, a denormal, one
+  rounding) and `mach-arm64-fpcr-sig` (above). The reader's nine others ran on this processor too, each as the evaluator: DN, AHP and a bit
+  above 31 (each a trap by name; the processor ends with 0), the mode set by functions called through a register, an `fesetround`
+  never called, none, MSR of XZR (each to nearest), a handler's jump out in RM, a thread's. Their controls: the mode ignored
   and RP and RM exchanged (`mach-arm64-modes`, another output), FZ taken (`mach-arm64-fpcr-fz`, "ended with 0"), the frame's FPCR not read
   back, the rest read (`:frame-fpcr-unread`, "ended with 2"), a new thread's mode a program's first (`:thread-mode-fresh`, "ended with 2"),
   nothing taken back at a landing (`:mark-untaken`, "ended with 16": RP kept), and "FPCR read as 1".
