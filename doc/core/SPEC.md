@@ -26560,7 +26560,9 @@ what `.p2align` had placed.
 
 **Data among instructions.** Where the object format marks it (the mapping symbols `$x` and `$d` of RISC-V's and arm64's ELF; the instruction
 set's `:marks true`), the bytes marked as data are `unit.asm {:data ...}` items, cut at symbols, at relocations and at named places. Bytes that
-no mark says are data and that decode to nothing are data with `:undecoded true`: never refused, never silent, counted by the judge.
+no mark says are data and that decode to nothing are data with `:undecoded true`: never refused, never silent, counted by the judge. A
+relocation on marked data that the instruction set says stands for an operand (`:pc`) is refused by name: data has no operand, so the set
+or the marks misread it.
 
 **The check of every unit** (`asm/problems`, in `arbace.kernel.control/unit-problems`), whoever wrote it: each block ends as its last
 instruction goes (`edges!`): a branch falls into the block that follows it, a jump and a branch have one place, as a successor when it is in
@@ -26735,7 +26737,10 @@ name, as are the PAuth returns' and AUTI*SPPCi's offsets. `:reloc`: R_AARCH64_LD
 _JUMP26 and _CALL26 stand for the relative operand (`:pc`); those and ABS64/32/16, PREL64/32/16, MOVW_UABS_G0 to G3,
 ADR_PREL_PG_HI21 (and _NC), ADD_ABS_LO12_NC, LDST8 to LDST128_ABS_LO12_NC and PLT32 name their symbol's place plus the addend; the
 GOT's and TLS's name an entry. `:flow`: B a jump, BL and BLR (and the PAuth BLRA*) a call, BR (and BRA*) indirect, RET, RETA*, ERET* and
-DRPS a return, UDF a stop, the branches above a branch, the rest next (test/core/kernel/mach-flow.edn: 7,484 records, 7,411 next).
+DRPS a return, UDF and BRK a stop (a breakpoint's exception returns to the brk itself, so `__builtin_trap`'s `brk #0x3e8` falls into
+nothing; HLT, semihosting's, goes on), the branches above a branch, the rest next (test/core/kernel/mach-flow.edn: 7,484 records, 7,410
+next). RISC-V's ebreak and c.ebreak are stops too (mepc is the ebreak's own address; gcc's `__builtin_trap` there), and amd64's int3 goes
+on, its return being behind it.
 
 The fixtures: test/core/kernel/asm-arm64-sum128.edn (sum128 of RISC-V's fixture, and a function that calls it with a frame: 14
 instructions, 2 functions, 5 blocks) with ten controls in `asm-sample`: a register changed, a flag dropped (ADDS made ADD), a wrong width
@@ -26743,7 +26748,16 @@ instructions, 2 functions, 5 blocks) with ten controls in `asm-sample`: a regist
 function, an immediate beyond its field, a broken tie, a register and a record the table does not have; and asm-arm64-places.edn
 (adr of its function's end, a literal of its own among its instructions behind `$d`, adrp and add by relocations, an adrp by a number,
 a jump back), whose edits are: a nop before the end that adr, the literal load and cbz name comes back as itself once the bare adrp is
-gone; the same with it kept, and a nop at the front, are refused by adrp's name.
+gone; the same with it kept, and a nop at the front, are refused by adrp's name. Beside them (the 14 mutants of arm64.ae that A3's review,
+rv-crs23-a3, found passing every row, each now failing one): asm-arm64-relocs.edn, a relocation of each family on code and data (CALL26,
+JUMP26, ADR_PREL_LO21, LD_PREL_LO19, ADR_PREL_PG_HI21, ADD_ABS_LO12_NC, LDST8 to LDST128, MOVW_UABS_G0 to G3 with _NC, ABS64/32/16,
+PREL64/32/16, PLT32), ldrsw's and prfm's literals, and an edit that moves the places they name; asm-arm64-field.edn, a place in the middle of
+an ABS64 (no place: a relocated field is one), CALL26 on data, and an ABS32 that ends where an instruction begins; asm-arm64-pauth.edn,
+retabsppc, autiasppc and autibsppc, each refused by name when the text moves; asm-arm64-literal.edn, a literal behind data made 2 bytes
+shorter, **refused by name ("is not a whole number of words"), never truncated**; asm-arm64-brk-end.edn and asm-arm64-brk-lit.edn, brk
+at a function's end before the next one and before its own literal; asm-riscv64-ebreak.edn, ebreak and c.ebreak the same; and the review's own
+rows (lit-other, adr-end, adr-mid, fn-in-data, alias, movw, got, gotrel64, abs64, udf-end, udf-lit), movw's PREL_G0 and got's GOT entry
+refused by name when the text moves, since they count bytes from their symbol.
 
 **Measured** (2026-12-22, stage 0, one process): musl 1.2.6's aarch64 libc.a (Alpine's musl-dev-1.2.6-r7, the host's, sha256 5fcac2cb...
 86c1; 1,350 members, read as bytes), 3,190 code sections, 2,126 functions and 84,192 instructions, every section equal, none refused, no
@@ -26754,8 +26768,9 @@ code. The edits: a nop before the first instruction of each section came back as
 bit 15 fixed in the W records) was refused; it is two of the pinned words now. A grep of LLVM 23.1.5's AArch64 .td files for the
 bits a record fixes in an operand (`let OPERAND{BITS} = ...`) finds four: `scale{5} = 1` (the 12 W fixed point records, that cure),
 `CRm{1-0} = 0b11` (DSBnXS: its operand is the barrier's encoding, 3, 7, 11 or 15, and was 0, 4, 8, 12; cured the same way, a pinned
-word, and the printer's printBarriernXSOption), and `imm{3} = 0`, `imm{5} = 0`, which change no value. The classes' word of the W fixed
-point records was an LDAXPW one while they decoded to nothing; it is FCVTZSSWDri's now.
+word, and the printer's printBarriernXSOption), and `imm{3} = 0`, `imm{5} = 0`, which change no value. **The W fixed point records were
+never judged before 72c72d9206**: their class's word was an LDAXPW one while they decoded to nothing, so the classes' check passed without
+them; it is FCVTZSSWDri's now.
 
 ### 42.3 Decisions, built as recommended, not ruled
 
