@@ -12,8 +12,13 @@
 #        bin/core-kernel managed-diff check [--mutants] [LANG...]
 #          the judge's own test, then the committed programs (test/core/diff/managed/LANG.EXT) over every road against their recorded
 #          output (LANG.out); --mutants: each language's compiler faults (mutants.txt) found, too, a build each
+# MANAGED_DIFF_PATH: a directory whose OCaml typer goes before the checkout's (a cure or a mutant tried).
 # Writes .tmp/core-managed-diff/LANG (MANAGED_DIFF_WORK another place, for a run beside another): src/ID.EXT, out/ROAD/ID.{out,err,st}, rows.tsv (ROAD SEED VERDICT DETAIL). 1 on a difference, a fault (a road that
 # did not run to its end), a program some road never judged, or a road that judged none.
+#        bin/core-kernel managed-diff host [LANG...]
+#          the crop's own interpreter held to what the pinned hosts print (test/core/diff/managed/host): 200 programs, 100 of --more, the literals at the edges
+#        bin/core-kernel managed-diff record [--check] [LANG...]
+#          that record written, or made again and compared, by the hosts (Chez, ocamlc, CPython, Chromium, GHC at their pins; by hand)
 #        bin/core-kernel managed-diff judge-test      the judge itself on outputs written by hand
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -25,6 +30,7 @@ lang= seeds=1-100 bundle=25 jobs=2 roads=own,eval,compiled files= extra= check=
 mutants=
 [ "${1:-}" != check ] || { check=${MANAGED_DIFF_CHECK:-1}; shift; [ "${1:-}" != --mutants ] || { mutants=1; shift; }; }
 [ "${1:-}" != judge-test ] || check=judge
+case ${1:-} in record | host) check=$1; shift ;; esac
 while [ -z "$check" ] && [ $# -gt 0 ]; do
   case $1 in
     --lang) lang=$2; shift 2 ;;
@@ -84,6 +90,7 @@ scheme_compiled() {
 run_scheme() {
   sl=(--pp "$root/.tmp/si/psyntax.pp.ss" --lib "$root/scheme/lib")
   ! want own || each scheme_own < "$1"
+  want eval || want compiled || return 0
   each scheme_dump < "$1"
   while read -r i; do [ ! -f "$w/core/$i.dump" ] || printf '%s\t%s\n' "$i" "$w/core/$i.dump"; done < "$1" > "$w/dumps"
   tool arbace.kernel.scheme lower-all "$w/core" "@$w/dumps" > "$w/lower.log"
@@ -98,7 +105,7 @@ prep_ocaml() {
 }
 ocaml_type() {
   mkdir -p "$w/core/$1"; cp "$w/src/$1.ml" "$w/core/$1/"
-  (cd "$w/core/$1" && ARBACE_PATH=$root GOMEMLIMIT=1500MiB GOMAXPROCS=3 "$(arbace_host_exe)" -m arbace.repr.ocaml.typer lambda --simplify --stdlib "$oi/stdlib-native-build" --file "$1.ml" "$1.ml" \
+  (cd "$w/core/$1" && ARBACE_PATH=${MANAGED_DIFF_PATH:+$MANAGED_DIFF_PATH:}$root GOMEMLIMIT=1500MiB GOMAXPROCS=3 "$(arbace_host_exe)" -m arbace.repr.ocaml.typer lambda --simplify --stdlib "$oi/stdlib-native-build" --file "$1.ml" "$1.ml" \
     > "${1^}.ae" 2> typer.err) && [ -s "$w/core/$1/${1^}.ae" ] && ! grep -q '^(ocaml/error' "$w/core/$1/${1^}.ae" ||
     { fault own "$1" "not typed: $(cat "$w/core/$1/typer.err" "$w/core/$1/${1^}.ae" | grep -v '^$' | head -3 | cut -c1-200)"; rm -f "$w/core/$1/${1^}.ae"; }
 }
@@ -157,7 +164,7 @@ run_python() {
   local i
   while read -r i; do
     mkdir -p "$w/core/$i.d"; printf '%s\t%s\n' "$i" "$w/src/$i.py" > "$w/core/$i.d/list"
-    py_ir "$w/core/$i.d" < "$w/core/$i.d/list" && py_units "$py_store/units" "$w/core/$i.d/index.tsv" < "$w/core/$i.d/ir.tsv"
+    py_ir "$w/core/$i.d" < "$w/core/$i.d/list" && { ! want eval || py_units "$py_store/units" "$w/core/$i.d/index.tsv" < "$w/core/$i.d/ir.tsv"; }
   done < "$1" > "$w/lower.log" 2>&1
   ! want own || each python_own < "$1"
   ! want eval || each python_eval < "$1"
@@ -338,6 +345,125 @@ judge_test() {
 
 start() { w=${MANAGED_DIFF_WORK:-$root/.tmp/core-managed-diff}/$1; rm -rf "${w:?}"; mkdir -p "$w"/{src,out,core,exe}; : > "$w/rows.tsv"; "prep_$1"; }
 seeds_of() { grep -o "\bprogram[ (][0-9][0-9]*" "$1" | sed "s/[^0-9]*//" | awk "!s[\$0]++" | tr "\n" " "; }
+
+# -- The pinned hosts' record (test/core/diff/managed/host): what Chez, ocamlc, CPython, Chromium's V8 and GHC print for fixed programs of
+# the generator, so that a fault the crop's own interpreter shares with every road (a front end's) shows too. L.PART.out: a part's output;
+# programs.sha256: each part's text's hash, so that a changed generator asks for a new record; ocaml.refused: literals ocamlc refuses, its message
+hostd=$root/test/core/diff/managed/host
+parts=(first more literals)
+part_args() { case $1 in first) echo "1-200" ;; more) echo "--more 1-100" ;; literals) echo "--literals" ;; esac; }
+# host_programs PART PREFIX: the part's programs, 50 a file, PREFIX_NNN.EXT with PREFIX_NNN.seeds: made by pyi compiled (no host's python3)
+host_programs() {
+  if [ -n "${MANAGED_DIFF_PYTHON:-}" ]; then "$MANAGED_DIFF_PYTHON" -I "$gen" --lang "$lang" $(part_args "$1") --split 50 "$2" || die "the generator failed"
+  else (
+    main=$root; case $root in */.tmp/worktrees/*) main=${root%%/.tmp/worktrees/*} ;; esac
+    . "$root/bin/lib/core/python-run"; o=$w/gen; mkdir -p "$o"; py_env > "$o/log" 2>&1 || die "python-build" "$o/log"
+    printf 'gen\t%s\n' "$gen" > "$o/list"; py_ir "$o" < "$o/list" > "$o/log" 2>&1; ir=$(cut -f2 "$o/ir.tsv")
+    CORE_PYTHON_TIMEOUT=600 py_side "$o" gen "" "$ir" "$gen" --lang "$lang" $(part_args "$1") --split 50 "$2"
+    [ "$(cat "$o/gen.rc")" = 0 ] || die "the generator failed on pyi" "$o/gen.err"
+  ) || exit 2; fi
+  local f; for f in "$2"_*."$e"; do seeds_of "$f" > "${f%.*}.seeds"; done
+}
+host_hash() { cat "$w"/src/"$1"_*."$e" | sha256sum | cut -c1-64; }
+# host_split ID FILE: the lines of FILE that are ID's programs'
+host_split() {
+  awk -v seeds="$(cat "$w/src/$1.seeds")" 'BEGIN { k = split(seeds, s, " "); for (i = 1; i <= k; i++) want[s[i]] = 1 } { q = $1; sub(/^\(/, "", q) } q in want' "$2" > "$w/host/$1.out"
+  [ "$lang" != js ] || echo completed >> "$w/host/$1.out"
+}
+host_pin() {
+  . "$root/bin/lib/crops/take.bash"
+  case $lang in
+    scheme) . "$root/bin/lib/repr-scheme/chez-pin.bash"; chez_pin_path; have=chez_pin_have; ver="Chez $(chez_pin_version)" ;;
+    ocaml) . "$root/bin/lib/repr-ocaml/ocaml-pin.bash"; ocaml_pin_path; have=ocaml_pin_have; ver="ocamlc $(ocaml_pin_version)" ;;
+    python) . "$root/bin/lib/repr-python/python-pin.bash"; python_pin_env; have=python_pin_have; ver="CPython $(sed -n '1s/.* //p' "$root/tools/pydump/PYTHON_VERSION")" ;;
+    haskell) . "$root/bin/lib/repr-haskell/ghc-pin.bash"; ghc_pin_env; have=ghc_pin_have; ver="GHC $(ghc_pin_version)" ;;
+    js) . "$root/bin/lib/jsi/chromium-pin.bash"; chromium_pin_env; have=chromium_pin_have; ver="Chromium $(chromium_pin_version)" ;;
+  esac
+  $have || die "$lang's host is not at its pin"
+}
+# host_run ID: ID's program on the host, its output into host/ID.out
+host_run() {
+  local d=$w/run/$1 s=$w/src/$1.$e o=$w/host/$1.out; mkdir -p "$d/home"
+  (cd "$d" && export HOME=$d/home && case $lang in
+    # the operands' order is open and the roads are held to si's: Chez gets each operand bound in that order
+    scheme) "${MANAGED_DIFF_PYTHON:-python3}" -I "$root/test/core/diff/managed/order_scheme.py" "$s" > p.sps && "$CHEZ" --program p.sps ;;
+    ocaml) cp "$s" m.ml && "$ARBACE_OCAMLC" -w -a -o m.byte m.ml && ocamlrun m.byte ;;
+    python) PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0 "$ARBACE_PYTHON" -I -W ignore "$s" ;;
+    haskell) cp "$s" Main.hs && "$ARBACE_GHC" -w -O0 -o m Main.hs > ghc.log && ./m ;;
+    js) cp "$s" p.js; cat > page.html <<'E'
+<!DOCTYPE html><meta charset=utf-8><pre id=o></pre><script>
+var L = []; function print(...a) { L.push(a.map(String).join(" ")); } addEventListener("error", (e) => L.push("UNCAUGHT " + e.message));
+</script><script src="p.js"></script><script>addEventListener("load", () => setTimeout(() => {
+document.getElementById("o").textContent = "B64:" + btoa(unescape(encodeURIComponent(L.join("\n") + "\n"))); }, 1500));</script>
+E
+      "$ARBACE_CHROMIUM" --headless --no-sandbox --disable-gpu --no-first-run --virtual-time-budget=10000 --dump-dom "file://$d/page.html" > dom &&
+        grep -o '<pre id="o">B64:[A-Za-z0-9+/=]*' dom | sed 's/.*B64://' | base64 -d ;;
+  esac) > "$o" 2> "$d/err" < /dev/null || die "$ver failed on $1" "$d/err"
+  local n; n=$(grep -cE '^[0-9]+ end(ed .*)?$' "$o"); [ "$n" = "$(wc -w < "$w/src/$1.seeds")" ] || die "$ver ended $n of $(wc -w < "$w/src/$1.seeds") programs of $1"
+}
+ocaml_refused_list() { "${MANAGED_DIFF_PYTHON:-python3}" -I -c 'import sys; sys.dont_write_bytecode = True; sys.path.insert(0, sys.argv[1]); import literals; print("\n".join(literals.REFUSED["ocaml"]))' "${gen%/*}"; }
+# record [--check] [L...]: the hosts run (the oracle tier's work: by hand, where the pinned hosts are); --check: into .tmp, held to the tree's
+if [ "$check" = record ]; then
+  cmpd=; [ "${1:-}" != --check ] || { cmpd=1; shift; }; [ $# -gt 0 ] || set -- scheme ocaml python js haskell
+  export MANAGED_DIFF_PYTHON=${MANAGED_DIFF_PYTHON:-python3}; bad=0
+  for lang; do
+    e=${ext[$lang]:-}; [ -n "$e" ] || die "no language $lang"; host_pin; t0=$(date +%s)
+    w=$root/.tmp/core-managed-diff/record/$lang; rm -rf "${w:?}"; mkdir -p "$w"/{src,host,run,new}
+    for p in "${parts[@]}"; do
+      host_programs "$p" "$w/src/$p"
+      for f in "$w/src/$p"_*."$e"; do i=$(basename "$f" ".$e"); host_run "$i"; cat "$w/host/$i.out"; done > "$w/new/$lang.$p.out"
+      echo "$(host_hash "$p") $lang $p $ver"
+    done > "$w/new/hashes"
+    if [ "$lang" = ocaml ]; then
+      ocaml_refused_list | while IFS= read -r x; do
+        printf 'let _ = %s\n' "$x" > "$w/run/r.ml"
+        ! "$ARBACE_OCAMLC" -w -a -c "$w/run/r.ml" > "$w/run/r.err" 2>&1 || { echo "ocamlc takes $x" >&2; exit 1; }
+        printf '%s\t%s\n' "$x" "$(sed -n 's/^Error: //p' "$w/run/r.err" | head -1)"
+      done > "$w/new/ocaml.refused" || die "a refused literal"
+    fi
+    if [ -n "$cmpd" ]; then
+      for f in "$w"/new/$lang.*; do cmp "$f" "$hostd/$(basename "$f")" || bad=1; done
+      grep " $lang " "$hostd/programs.sha256" | cmp - <(LC_ALL=C sort -k3,3 "$w/new/hashes") || bad=1
+    else
+      mkdir -p "$hostd"; cp "$w"/new/$lang.* "$hostd/"
+      { grep -v " $lang " "$hostd/programs.sha256" 2> /dev/null; cat "$w/new/hashes"; } | LC_ALL=C sort -k2,2 -k3,3 > "$w/all" && cp "$w/all" "$hostd/programs.sha256"
+    fi
+    echo "   $lang: $ver, $(cat "$w"/src/*.seeds | wc -w) programs, $(cat "$w"/new/$lang.*.out | wc -l) lines, $(($(date +%s) - t0)) s"
+  done
+  if [ $bad != 0 ]; then echo "core.kernel managed-diff record: the hosts' output is not the tree's"
+  elif [ -n "$cmpd" ]; then echo "core.kernel managed-diff record: equal to the tree"; else echo "core.kernel managed-diff record: written"; fi
+  exit $bad
+fi
+# host [L...]: the crop's own interpreter held to the record, the control after it (a line of the record changed must be found)
+if [ "$check" = host ]; then
+  bad=0 roads=own; [ $# -gt 0 ] || set -- scheme ocaml python js haskell
+  for lang; do
+    e=${ext[$lang]:-}; [ -n "$e" ] || die "no language $lang"; t0=$(date +%s)
+    for p in ${MANAGED_DIFF_PARTS:-${parts[@]}}; do
+      start "$lang"; mkdir -p "$w/host"; host_programs "$p" "$w/src/$p"
+      if [ "$(host_hash "$p") $lang $p" != "$(grep " $lang $p " "$hostd/programs.sha256" | cut -d' ' -f1-3)" ]; then
+        echo "   FAIL $lang $p: the generator's programs are not the record's (bin/core-kernel managed-diff record $lang, where the pinned hosts are)"; bad=1; continue; fi
+      for f in "$w/src/$p"_*."$e"; do i=$(basename "$f" ".$e"); echo "$i"; host_split "$i" "$hostd/$lang.$p.out"; done > "$w/ids"
+      cat "$w"/src/*.seeds | tr ' ' '\n' | grep . > "$w/all"
+      "run_$lang" "$w/ids"; judge "$w/ids" "$w/host"; x=$(audit "$w/all") || bad=1; echo "   ${x#core.kernel managed-diff }, $p, held to $(grep " $lang $p " "$hostd/programs.sha256" | cut -d' ' -f4-)"
+      i=$(head -1 "$w/ids"); [ -f "$w/out/own/$i.st" ] || continue; mkdir -p "$w/ctl"; awk '!d && !/ end/ { $0 = $0 "0"; d = 1 } 1' "$w/host/$i.out" > "$w/ctl/$i.out"; echo "$i" > "$w/ctl/ids"; : > "$w/rows.tsv"
+      judge "$w/ctl/ids" "$w/ctl" > /dev/null; [ "$(grep -c $'\tdiffers\t' "$w/rows.tsv")" = 1 ] || { echo "   FAIL $lang $p: the control, a changed line of the record, is not found"; bad=1; }
+    done
+    if [ "$lang" = ocaml ]; then # the literals ocamlc refuses, each refused by the typer with its message; a crash is no refusal
+      r=0 n=0; mkdir -p "$w/ref"
+      while IFS=$'\t' read -r x m; do
+        n=$((n + 1)); printf 'let _ = %s\n' "$x" > "$w/ref/m.ml"
+        (cd "$w/ref" && ARBACE_PATH=${MANAGED_DIFF_PATH:+$MANAGED_DIFF_PATH:}$root GOMEMLIMIT=1500MiB "$(arbace_host_exe)" -m arbace.repr.ocaml.typer lambda --simplify --stdlib "$oi/stdlib-native-build" --file m.ml m.ml > m.ae 2> m.err < /dev/null)
+        g=$(awk 'NR == 1 && !/typer\.env\/type-error/ { exit } NR == 2 { sub(/^syntax error: /, ""); print }' "$w/ref/m.err"); [ -n "$g" ] || g=$(head -2 "$w/ref/m.err" | tr '\n' ' ')$(head -c 120 "$w/ref/m.ae")
+        [ "$g" = "$m" ] || { echo "   own	literal $x	$g | ocamlc: $m"; r=$((r + 1)); }
+      done < "$hostd/ocaml.refused"
+      echo "   ocaml own: $n literals ocamlc refuses, $((n - r)) refused with its message"; [ $r = 0 ] || bad=1
+    fi
+    echo "   $lang: $(($(date +%s) - t0)) s"
+  done
+  [ $bad = 0 ] || { echo "core.kernel managed-diff host: failed"; exit 1; }
+  echo "core.kernel managed-diff host: passed"; exit
+fi
 
 if [ "$check" = judge ]; then judge_test; exit; fi
 if [ -n "$check" ]; then
