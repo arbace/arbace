@@ -30595,9 +30595,9 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
   gives readable alone written (`rowrite`), one `mprotect` takes every permission from read (`protnone`), `mprotect` of a page given back, alone and after a
   mapped one (`unmapped`: `ENOMEM`, the page before the hole read-only all the same), the permissions together (`pages`: `write`'s `EFAULT` from a page with
   none, an atomic addition into a read-only one), each ending with 139; and what traps by name: the code's execution taken away (`noexec`, and `noexecnum`
-  by a number memory holds) and code made while the program runs called (`jit`). On `unmapped` and `pages` rv64i differs from Linux (its kernel layer,
-  go/arbace/emu, changes no page when one is not mapped, and its `write` reads a page with no permission): their headers say Linux's status, the
-  arm64 processor's.
+  by a number memory holds) and code made while the program runs called (`jit`). rv64i and a64i end as Linux does on `unmapped` and `pages`
+  (emu-protect-1223: crt the one keeper of the pages' protection, emu's mprotect changing the pages before a hole, its kernel's own
+  access to a buffer refused by a page's protection, `EFAULT`), as the arm64 processor does.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
 successors swapped, a

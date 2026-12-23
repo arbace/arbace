@@ -33,6 +33,7 @@
     ^{:line 32 :tag (slice byte)} B
     ^{:line 33 :tag bool} RO
     ^{:tag bool :doc "NA is PROT_NONE's: no access, RO set with it (Protect, leftovers row 53)\n"} NA
+    ^{:tag bool :doc "X is PROT_EXEC's, kept for the machine emulators' fetch (emu, emu-protect-1223): crt's own accesses never ask it, and a C\nprogram sees its permissions as x86 reads them, PROT_EXEC no part of them\n"} X
     ^{:line 34 :tag string} Name
     ^{:tag (* hostMem) :doc "host, when set, is the host's mapping the bytes lie in (Reserve, queue 311)\n"} host))
 
@@ -103,6 +104,7 @@
     ^{:line 89 :tag uint64} mapNext
     ^{:line 90 :tag (* Slab)} RO ; read-only static data (string literals, const objects)
     ^{:line 91 :tag uint64} roNext
+    ^{:tag uint64 :doc "Gen counts the changes of the slabs' extent and protection (Map, Reserve, MapFile, Unmap, Protect): an emulator's cache of\nthe permissions (emu's TLB) is emptied when it moves (emu-protect-1223).\n"} Gen
     ^{:tag bool :doc "Kernel is the running thread's: true while it is in a system call (Syscall), so that a fault on a system call's\nargument is the call's EFAULT and never a SIGSEGV of the program's handler; each thread has its own, swapped at the\nbaton's pass as its FS is (sched.go: Task.kernel; the c-left-rows review's row 21, main's condition 1).\n"} Kernel))
 
 
@@ -392,6 +394,7 @@
   (let [s (addr (lit Slab :Base base :B (make (slice byte) size) :RO ro :Name name))]
     (.insert m s)
     (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))
     ^{:line 233} s))
 
 
@@ -408,6 +411,7 @@
     (let [s (addr (lit Slab :Base base :B b :RO ro :Name name :host (addr (lit hostMem :Base base :B b :live size))))]
       (.insert m s)
       (set! (values (.-last m) (.-prev m)) (values nil nil))
+      (inc! (.-Gen m))
       s)))
 
 
@@ -415,6 +419,7 @@
   (let [s (addr (lit Slab :Base base :B b :RO ro :Name name :host (addr (lit hostMem :Base base :B b :live (conv uint64 (len b)) :file true))))]
     (.insert m s)
     (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))
     s))
 
 
@@ -481,10 +486,10 @@
 
       (set! hit true)
       (when (< (.-Base s) base)
-        (set! out (append out (addr (lit Slab :Base (.-Base s) :B (subslice (.-B s) _ (- base (.-Base s)) (- base (.-Base s))) :RO (.-RO s) :NA (.-NA s) :Name (.-Name s) :host (.-host s))))))
+        (set! out (append out (addr (lit Slab :Base (.-Base s) :B (subslice (.-B s) _ (- base (.-Base s)) (- base (.-Base s))) :RO (.-RO s) :NA (.-NA s) :X (.-X s) :Name (.-Name s) :host (.-host s))))))
 
       (when (> (.End s) end)
-        (set! out (append out (addr (lit Slab :Base end :B (subslice (.-B s) (- end (.-Base s))) :RO (.-RO s) :NA (.-NA s) :Name (.-Name s) :host (.-host s))))))
+        (set! out (append out (addr (lit Slab :Base end :B (subslice (.-B s) (- end (.-Base s))) :RO (.-RO s) :NA (.-NA s) :X (.-X s) :Name (.-Name s) :host (.-host s))))))
 
       (.release s (max base (.-Base s)) (min end (.End s)))
 
@@ -494,17 +499,19 @@
 
     (set! (.-slabs m) out)
     (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))
     ^{:line 260} hit))
 
-(go/method piece "piece is the bytes [lo, hi) of s as a slab of their own with the protection ro and na (Protect): a last piece keeps the\nslab's capacity, as Unmap's does (Brk grows a heap's slab into it).\n" ^{:tag (* Slab)} [^{:tag (* Slab)} s ^uint64 lo ^uint64 hi ^bool ro ^bool na]
+(go/method piece "piece is the bytes [lo, hi) of s as a slab of their own with the protection ro, na and x (Protect): a last piece keeps the\nslab's capacity, as Unmap's does (Brk grows a heap's slab into it).\n" ^{:tag (* Slab)} [^{:tag (* Slab)} s ^uint64 lo ^uint64 hi ^bool ro ^bool na ^bool x]
   (let [b (subslice (.-B s) (- lo (.-Base s)))]
     (when (< hi (.End s))
       (set! b (subslice (.-B s) (- lo (.-Base s)) (- hi (.-Base s)) (- hi (.-Base s)))))
-    (addr (lit Slab :Base lo :B b :RO ro :NA na :Name (.-Name s) :host (.-host s)))))
+    (addr (lit Slab :Base lo :B b :RO ro :NA na :X x :Name (.-Name s) :host (.-host s)))))
 
-(go/method Protect "Protect gives the pages [base, base+size) the protection prot (mmap's and mprotect's PROT_READ 1, PROT_WRITE 2, PROT_EXEC 4,\nas x86 keeps them: none of the three no access, no PROT_WRITE read-only, else readable and writable; leftovers row 53) from base\nup to the first byte no slab holds, and answers how many bytes that is (mprotect's ENOMEM when short of size: Linux too changes\nthe pages before the hole). A slab it covers in part is split; a slab whose protection changes is a new one, so that a window\nkept on the old one is dropped (coreflat's native windows), and the stack, the heap, the data and the read-only data follow\ntheir pieces (the stack's, the heap's and the data's last, the read-only data's first).\n" ^uint64 [^{:tag (* Mem)} m ^uint64 base ^uint64 size ^uint64 prot]
+(go/method Protect "Protect gives the pages [base, base+size) the protection prot (mmap's and mprotect's PROT_READ 1, PROT_WRITE 2, PROT_EXEC 4,\nas x86 keeps them: none of the three no access, no PROT_WRITE read-only, else readable and writable; leftovers row 53; PROT_EXEC\nkept beside them as X, which the emulators' fetch asks and no access of crt's does, emu-protect-1223) from base\nup to the first byte no slab holds, and answers how many bytes that is (mprotect's ENOMEM when short of size: Linux too changes\nthe pages before the hole). A slab it covers in part is split; a slab whose protection changes is a new one, so that a window\nkept on the old one is dropped (coreflat's native windows), and the stack, the heap, the data and the read-only data follow\ntheir pieces (the stack's, the heap's and the data's last, the read-only data's first).\n" ^uint64 [^{:tag (* Mem)} m ^uint64 base ^uint64 size ^uint64 prot]
   (let [na (== (bit-and prot 7) 0)
         ro (or na (== (bit-and prot 2) 0))
+        x (!= (bit-and prot 4) 0)
         ^uint64 e (+ base size)
         ^uint64 p base]
     (when (< e base)
@@ -517,17 +524,17 @@
     (let [end p
           ^{:tag (slice (* Slab))} out (zero (slice (* Slab)))]
       (range [_ s (.-slabs m)]
-        (when (or (<= end (.-Base s)) (>= base (.End s)) (and (== (.-RO s) ro) (== (.-NA s) na)))
+        (when (or (<= end (.-Base s)) (>= base (.End s)) (and (== (.-RO s) ro) (== (.-NA s) na) (== (.-X s) x)))
           (set! out (append out s))
           (continue))
         (let [lo (max base (.-Base s))
               hi (min end (.End s))
               ^{:tag (slice (* Slab))} ps (zero (slice (* Slab)))]
           (when (< (.-Base s) lo)
-            (set! ps (append ps (.piece s (.-Base s) lo (.-RO s) (.-NA s)))))
-          (set! ps (append ps (.piece s lo hi ro na)))
+            (set! ps (append ps (.piece s (.-Base s) lo (.-RO s) (.-NA s) (.-X s)))))
+          (set! ps (append ps (.piece s lo hi ro na x)))
           (when (< hi (.End s))
-            (set! ps (append ps (.piece s hi (.End s) (.-RO s) (.-NA s)))))
+            (set! ps (append ps (.piece s hi (.End s) (.-RO s) (.-NA s) (.-X s)))))
           (set! out (append out (spread ps)))
           (when (== s (.-Stack m))
             (set! (.-Stack m) (aget ps (- (len ps) 1))))
@@ -539,6 +546,7 @@
             (set! (.-RO m) (aget ps 0)))))
       (set! (.-slabs m) out)
       (set! (values (.-last m) (.-prev m)) (values nil nil))
+      (inc! (.-Gen m))
       (- end base))))
 
 
@@ -592,6 +600,7 @@
           (set! (.-heap m) last))))
 
     (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))
     (set! (.-brk m) a)
     ^{:line 314} a))
 
@@ -655,6 +664,7 @@
 
     (set! (.-roNext m) end)
     (set! (values (.-last m) (.-prev m)) (values nil nil))
+    (inc! (.-Gen m))
     ^{:line 362} a))
 
 
