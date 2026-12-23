@@ -2881,6 +2881,11 @@ and `FistU64`), which cf2g's programs, the core's evaluator (the flat table's `w
 | `unsigned short` | 32, its low 16 bits | 32, its low 16 bits |
 | `signed char`, `unsigned char` | 32, its low 8 bits | 16, its low 8 bits |
 | `_Bool` | `x != 0` | `x != 0` |
+| `_BitInt(N)`, N at most 64 | its container's row (`char` to 8, `short` to 16, `int` to 32, `long` above), its low N bits | the same (a `_Float128`: 64 bits for every N, below) |
+
+`_BitInt(N)`'s row since op-corners-1223: the table answered 32 for each of them, and `(_BitInt(40))1e10`, a value it holds,
+was `INT_MIN` (test/c/run/bitint-of-float.c). Past N bits gcc leaves the container's bits (`(_BitInt(5))1000.0` is -24), ci wraps
+to N; C defines neither.
 
 So `(short)40000.0L` is -32768 where `(short)40000.0` is -25536, `(long long)-9223372036854775809.0L` and `(long long)1e4000L`
 are `LONG_MIN`, `(int)9223372036854774784.0L` is `INT_MIN`. Until then a long double's conversion was crt's `Uint64` (the
