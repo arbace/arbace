@@ -2146,3 +2146,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **System calls:** each call passed on to Linux has its number of arguments in a table per processor, so a register it does not read is not asked for; a number missing there refuses the lowering by name. `exit` and `exit_group` do not go on: what stands after them is no successor, and trapping guards it.
 - **Judged:** six programs of clang's that asked for this, equal to the processor; the rows on all three processors with their mutants, 0 failed (the Mac, on the evaluator; on this processor with the whole run at the end); a second reading of the three last commits: sound. The compile check at the join here also covers crs23-mxcsr-1223's: 52 sources, 0 failed.
 - **Owed:** one whole asm-flat run on each of the three processors at the end of this series.
+
+## 2026-12-23 15:38 UTC: The scalar operations' corners agree on every road (op-corners-1223)
+
+- **What was asked:** for each operation of the flat dialect, what each executor (the evaluator, the native code, the executables of both processors, C printed as Rust and as Go, the passes' folding) gives at its corners: shifts by the width, division's ends, conversions out of range, NaNs, zeros' signs, faults' order. Most agree because one text gives the meaning; where two parted, C and gcc at its pin decide.
+- **Wrong values cured, each row failing first:** a float converted to `_BitInt(N)` took 32 bits for every N (1e10 to 40 bits gave the least int); long double to integers in an executable saturated at the wrong width, and arm64's differed from x86-64's on 69 of 81 lines; C printed as Rust stopped at the least `__int128` divided by -1 and lost values from 2^127 up; valid C with an unused wide operation over a statement expression was refused by the passes.
+- **A NaN that folding a constant makes** has x86-64's sign on every host: the printed Go held the build host's before.
+- **Named limits in SPEC §12.4:** the rounding mode and flags of folded conversions; a store's bytes before a fault; shifts past 64 bits; addresses in faults past 2^47.
+- **To follow on op-fcv-1223:** a conversion between float and double quiets a signaling NaN and raises its flag; `<` on a quiet NaN raises FE_INVALID in executables.
+- **Read by a non-author, clean.** Judged by the author at main 6a2f441221: the passes' sample 49, the flat sample 29, ci's own programs 166, all passing; the compile check of the four namespaces at the join here. ci-run holds 167 programs at the join: both sides had counted 166.
+- **Owed:** cgo's and c2r's samples whole, once op-fcv is in; arm64's rows were run under our own arm64 evaluator, not on hardware.
