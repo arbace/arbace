@@ -57,10 +57,11 @@
 //	boundrun quintet-aot CORE --libs DIR OUT
 //	                                    hsi's generator (hs.GenAOT) over quintet's Haskell side's modules into OUT, a directory a
 //	                                    module: the shapes bound-build --compiled registers its compiled closures at (§36.34)
-//	boundrun bdiff NAME CORE MODE [--facts FILE]
+//	boundrun bdiff NAME CORE MODE [--facts FILE] [--libs DIR]
 //	                                    a program of bin/core-kernel bound-diff's (doc/core/SPEC.md §50), quartet's worlds over the
 //	                                    unit NAME its batch's build registers (bdiff.go, its glue bdiff_units.go); MODE core,
-//	                                    composed, or compiled with the sides the batch compiled
+//	                                    composed, or compiled with the sides the batch compiled; a program with a Haskell world
+//	                                    (bound-diff --hs, §50.7) as quintet runs, over the library's STG DIR, core or composed
 //	boundrun bdiff-dump CORE SCMOUT JSOUT
 //	                                    quartet-dump's of a bound-diff program, its imports from Scheme stood in for by primitives
 //	boundrun expect FILE DIR            the hand-written expectation FILE (test/core/bound/cross.expect: (status N), (out
@@ -241,14 +242,22 @@ func main() {
 		ok = writeExpect(os.Args[2], os.Args[3])
 	case "bdiff":
 		if len(os.Args) < 5 {
-			fmt.Fprintln(os.Stderr, "boundrun bdiff NAME CORE MODE [--facts FILE]")
+			fmt.Fprintln(os.Stderr, "boundrun bdiff NAME CORE MODE [--facts FILE] [--libs DIR]")
 			os.Exit(2)
 		}
-		facts := ""
-		if len(os.Args) > 6 && os.Args[5] == "--facts" {
-			facts = os.Args[6]
+		facts, libs := "", ""
+		for i := 5; i+1 < len(os.Args); i += 2 {
+			switch os.Args[i] {
+			case "--facts":
+				facts = os.Args[i+1]
+			case "--libs":
+				libs = os.Args[i+1]
+			default:
+				fmt.Fprintln(os.Stderr, "boundrun bdiff: no option", os.Args[i])
+				os.Exit(2)
+			}
 		}
-		os.Exit(runBdiff(os.Args[2], os.Args[3], os.Args[4], facts))
+		os.Exit(runBdiff(os.Args[2], os.Args[3], os.Args[4], facts, libs))
 	case "bdiff-dump":
 		if len(os.Args) < 5 {
 			fmt.Fprintln(os.Stderr, "boundrun bdiff-dump CORE SCMOUT JSOUT")

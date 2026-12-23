@@ -87,6 +87,13 @@ func (s swappedHs) Install(j *corebound.Join, im *corebound.Import) {
 	s.Haskell.Install(j, im)
 }
 
+// quintetSide is the program openQuintet runs: its name (its Haskell units' prefix, NAME/MODULE), its Haskell module beside Bound
+// and its boundary unit; quintet's, or a generated program's with a Haskell world (runBdiff, doc/core/SPEC.md §50.7).
+var quintetSide = struct {
+	name, module string
+	unit         func(*corebound.World) joiner
+}{"quintet", "Quintet", func(w *corebound.World) joiner { return coreunits.NewQuintet(w) }}
+
 // openQuintet opens the program at path, its flat world on CR3's evaluator (coreC) or on ci, and joins its worlds: the limits
 // quartet's, hsi's machine over the packages of o.libs and the side's STG, none of the side's modules loaded yet.
 func openQuintet(path string, coreC bool, o quintetRun) (*quintet, error) {
@@ -125,7 +132,7 @@ func openQuintet(path string, coreC bool, o quintetRun) (*quintet, error) {
 	if o.image != "" {
 		q.m.SetImageDir(o.image)
 	}
-	q.hs = coreworlds.NewHaskell("hs", q.m, "main:Quintet", "main:Bound")
+	q.hs = coreworlds.NewHaskell("hs", q.m, "main:"+quintetSide.module, "main:Bound")
 	var h corebound.Managed = q.hs
 	switch ctl := os.Getenv("CORE_BOUND_CONTROL"); ctl {
 	case "swap-args":
@@ -137,7 +144,7 @@ func openQuintet(path string, coreC bool, o quintetRun) (*quintet, error) {
 	case "hs-lost-export":
 		q.hs.Lost = "exports"
 	}
-	d.j = coreunits.NewQuintet(w).Join(d.s, d.o, q.js, q.py, h)
+	d.j = quintetSide.unit(w).Join(d.s, d.o, q.js, q.py, h)
 	return q, nil
 }
 
@@ -155,8 +162,8 @@ func unitNamed(text, name string) string {
 // lowered units (core) or on hsi's interpreter (composed), the library's on hsi's in both. Its status: 0, or the run's failure.
 func (q *quintet) initHs(core bool) (st int) {
 	if core {
-		for _, m := range []string{"Bound", "Quintet"} {
-			if err := corehs.Register("main:"+m, []byte(unitNamed(q.text, "quintet/"+m))); err != nil {
+		for _, m := range []string{"Bound", quintetSide.module} {
+			if err := corehs.Register("main:"+m, []byte(unitNamed(q.text, quintetSide.name+"/"+m))); err != nil {
 				fmt.Fprintln(os.Stderr, "boundrun: refused:", err)
 				return 3
 			}

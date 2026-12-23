@@ -27,15 +27,49 @@ var bdiffUnits = map[string]func(*corebound.World) joiner{}
 // quartetUnit is the unit openQuartet joins the worlds at: quartet's, or a generated program's (runBdiff).
 var quartetUnit = func(w *corebound.World) joiner { return coreunits.NewQuartet(w) }
 
-// runBdiff runs the generated program name at path as quartet runs (MODE core, composed or compiled), its unit bdiffUnits'.
-func runBdiff(name, path, mode, facts string) int {
+// runBdiff runs the generated program name at path as quartet runs (MODE core, composed or compiled), its unit bdiffUnits'; a
+// program with a Haskell world (bound-diff --hs, doc/core/SPEC.md §50.7) as quintet runs, over the library's STG libs (the road
+// compiled not for it: its Haskell side has no packages here).
+func runBdiff(name, path, mode, facts, libs string) int {
 	mk := bdiffUnits[name]
 	if mk == nil {
 		fmt.Fprintf(os.Stderr, "boundrun bdiff: no program %s in this executable (bin/core-kernel bound-diff builds it)\n", name)
 		return 2
 	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "boundrun:", err)
+		return 70
+	}
+	if mod := hsModule(string(raw)); mod != "" {
+		if libs == "" || mode == "compiled" {
+			fmt.Fprintf(os.Stderr, "boundrun bdiff: %s has a Haskell world: the modes core and composed, with --libs DIR\n", name)
+			return 2
+		}
+		quintetSide.name, quintetSide.module, quintetSide.unit = name, mod, mk
+		return runProgram(name, path, mode, facts, false, func(path, mode, facts string, controls bool) int {
+			return runQuintet(path, mode, quintetRun{libs: libs, facts: facts})
+		})
+	}
 	quartetUnit = mk
 	return runProgram(name, path, mode, facts, false, runQuartet)
+}
+
+// hsModule is the program's Haskell module beside Bound, the last of its Haskell world's :modules ["Bound" "MODULE"]; "" without
+// a Haskell world.
+func hsModule(text string) string {
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "(op [] bound.world ") && strings.Contains(line, ":crop :haskell ") {
+			if _, s, ok := strings.Cut(line, ":modules ["); ok {
+				if s, _, ok = strings.Cut(s, "]"); ok {
+					if f := strings.Fields(s); len(f) > 0 {
+						return strings.Trim(f[len(f)-1], `"`)
+					}
+				}
+			}
+		}
+	}
+	return ""
 }
 
 // dumpBdiff writes the Scheme side's dump and the JavaScript side's IR of the generated program at path, before its unit exists:

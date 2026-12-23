@@ -32984,5 +32984,19 @@ written over Bound.hs's typed edge (§36.25):
 The forms Haskell has no form for are refused by name (CR8-H18, CR8-H15; §50.2). Two seeds a family (seed 1 with Haskell at hop
 1, seed 2 at hop 0; 24 chains, depth's 3) carry every interface type through Haskell both ways (`bounddiff hs-coverage`: s8..u64,
 bool, f32, f64, char, string, bytes, list, tuple, record, option, result, enum, own, borrow, fn). The fourteen programs went to
-main for their dumps once the five other worlds were clean; the dumps come back as fixtures, and Haskell's traps are expected
-rows named by the import that traps.
+main for their dumps once the five other worlds were clean. The pinned GHC took 14 of 14 modules, so no module was a fault of the
+generator's. The dumps came back on 2026-12-23. Bound.stg.ae is the same bytes as quintet's (test/core/bound/quintet-hs), and
+each program's module dump is kept with its sources.sha256 in test/core/bound/bdiff/hs/PROG.
+
+`bin/core-kernel bound-diff --hs DIR` runs them. It generates the fourteen programs (`gen-list` FAMILY:SEED:COUNT:AT, named
+PREFIXhSEED) and holds each program's Haskell sources to the sums its dumps were made from. A dump of other sources is a failure
+by name. It runs the programs as one batch on the roads core and composed, as quintet runs (boundrun's `bdiff --libs`, with the
+program's module and units in quintet's place), over the library's STG (`bin/hsi libs-pack`). The compiled road is not taken,
+because their Haskell side has no packages here.
+
+The run (15:06–15:16 UTC) gave 14 programs and 28 runs with 0 faults. The Haskell side ran on corehs's evaluator (core) and on
+hsi's interpreter (composed), with 0 fallbacks. The refusal rows numbered 8, all matched: CR8-H18 2, CR8-T4 3, CR8-T13 3. The
+kept check judges the runs' rows, test/core/bound/bdiff/hs/PROG.{core,composed,refusals}.out, against the reference drawn now. It
+holds the generator's Haskell sources to the dumps' sums, and its control hs-sources (a module's sum changed) must be found. A
+generator change that moves a Haskell module fails the kept check by name, and the module is then dumped again. Haskell's traps
+are expected rows named by the import that traps.
