@@ -2037,3 +2037,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Found at the merge, not by either branch:** the templates' judge had its own copy of the rule when a division traps, on the whole slot. It reads the type's width now; the kept samples were made again by a whole check: arm64 121,252 points judged, 0 wrong, amd64 the same without a wrong one, 32 of 32 controls on each (22 min).
 - **Judged at the merge:** the ten new C rows on the evaluator as recorded, `core-kernel cfacts` ok with its mutants.
 - **Owed at the final proofs:** C's run corpora on every road and flat-results.edn recorded again (the corpus is 165 programs in ci-run now), cgo-sample, c2r-sample, passes-sample whole, a C++ run.
+
+## 2026-12-23 13:33 UTC: Lowered machine code: threads (crs23-clone-1223)
+
+- **What it does:** a program of machine code that calls clone for a thread runs on the core's evaluator: each thread has its cells, the memory is one, and a thread gives way at system calls and at backward branches; crt's scheduler runs them. The thread's pointer, its exit and the futex it wakes, tkill, tgkill and rt_tgsigqueueinfo (Linux's order of the checks: EINVAL, EPERM, ESRCH), a signal's mask set around the call, and a deadlock of all threads named.
+- **Named limits (SPEC §44.11):** fork, vfork and a clone that makes no thread trap as such; a clone whose number was not known where it was lowered traps by name, as a signal's setter does; setitimer, alarm, timer_create and wait4 are passed on by no table.
+- **Judged:** the thread and signal rows of amd64 on this processor at the merge (15, and 17 of the tip before, 0 failed); arm64's on the Mac's processor and riscv64's on the emulator (the scoped rows, 0 failed). Texts without threads or signals are main's byte for byte. Read by a non-author with probes of its own.
+- **Next, not in this branch:** Linux's auxiliary vector (mach-auxv-1223: musl's pthread_create on arm64 takes the page size from it); a call through a register refused for its target alone, not for all candidates together (undef-any-1223); a spin's budget (atomic-spin-1223).
+- **Owed:** the three flat steps whole, once, when the series is in.
