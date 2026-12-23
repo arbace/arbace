@@ -30557,6 +30557,19 @@ only literals (which hold no metadata) and the forms of headers have none. So th
   the command's length. The raising gives each operation its node's (`arbace.kernel.c/*from*`).
 - By way of the structured dialect the lowering rebuilds C's forms from the operations (§11) and keeps which operation gave which form
   (`arbace.kernel.cstruct/*form-ids*`): the same table then holds the structured operation's id beside the line.
+- **One count, by construction** (prov-origins-1223). A line's table counts the lists the line reads back with. The link may take a
+  list out of a fragment's text after its table was made: ci-call-types-1223's `(cv ?yN X)`, which becomes X alone where the two
+  widths agree (`conv-widths`). It reports each list it takes out, by its line and its index in pre-order (`list-places`), and the
+  link takes the same lists out of that line's table (`origins-without`: each run one shorter, an emptied run gone, two runs of one
+  origin joined). So any text edit the link makes to a fragment must report its lists the same way. Before this, the table was one
+  list longer than its command on every line holding a call to another unit (libc's too) of equal widths, and `attach-origins`
+  refused it: `prov build`
+  of any program calling `puts` failed (found by passes-diff-2's kept set, 2026-12-23).
+- **Its judge: `bin/core-kernel prov origins`** (any host; musl's forms, gate step `core-prov-origins`). Every line with a table of
+  test/core/kernel/prov-libc.c (with prov-libc2.c: calls to libc whose conversion is taken out, and one to another unit whose
+  conversion is kept), prov-sample.c, c-sample.c, pass-sample.c and ops.c has its two counts equal: origins-of's, and the lists of the
+  command read back. The control `origins-whole` (`arbace.c.build/*origins-whole*`, the link's tables kept whole) must make
+  prov-libc's differ, each such line longer than its command. Then `prov build` of the puts program and of prov-libc, kept rows.
 
 ```
 (from 2 KEY [["FILE" SHA] ...])                 ; SHA the source's, so that its text is shown only while it is that text
