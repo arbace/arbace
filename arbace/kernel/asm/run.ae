@@ -198,8 +198,8 @@
 (defn- when-do [c & ss] (list 'when c (list 'do (vec ss))))
 
 (def ^:private sig-flags
-  "sa_flags' bits (asm-generic/signal-defs.h, arch/x86/include/uapi/asm/signal.h): SA_RESTORER, SA_NODEFER, SA_RESETHAND."
-  {:restorer 0x04000000 :nodefer 0x40000000 :resethand 0x80000000})
+  "sa_flags' bits (asm-generic/signal-defs.h, arch/x86/include/uapi/asm/signal.h): SA_SIGINFO, SA_RESTORER, SA_NODEFER, SA_RESETHAND."
+  {:siginfo 4 :restorer 0x04000000 :nodefer 0x40000000 :resethand 0x80000000})
 
 (defn- frame
   "Linux's frame of a signal on CROP's stack as `deliver` builds and reads it, by the slots SP (the stack pointer interrupted), F (the frame), UC, INFO
@@ -230,6 +230,8 @@
                         (word x 0 0x37f) (word x 24 0xffff00001f80)]
                        (regs uc gregs) (wides x xmm))
          :pc 168 :mask 296 :sp 'RSP :at 8
+         ;; what the handler may not change, since no cell holds it: eflags but DF, and MXCSR (with its mask, as FXSAVE wrote them)
+         :fixed [["eflags" uc 176 0 -1025 0x202] ["MXCSR" x 24 0 -1 0xffff00001f80]]
          :enter (concat [(st f '(il 4)) (st (cell 'RSP) f) (st (cell 'RDI) '(il 1)) (st (cell 'RSI) info) (st (cell 'RDX) uc) (st (cell 'RAX) '(i 0))
                          (st (cell 'DF) '(i 0))]
                         ;; the handler starts with the FP state's first (fpu__clear_user_states)
@@ -248,7 +250,11 @@
                         (word uc 24 2) (word uc 464 0x21046508001)]
                        (regs uc xs) (wides uc qs))
          :pc 440 :mask 40 :sp 'SP :at 0
-         :enter [(st (cell 'SP) f) (st (cell 'X0) '(il 1)) (st (cell 'X1) info) (st (cell 'X2) uc) (st (cell 'FP) x) (st (cell 'LR) '(il 4))]
+         :fixed [["pstate" uc 448 0 -1 0] ["FPSR" uc 472 0 0xffffffff 0] ["FPCR" uc 472 32 0xffffffff 0]]
+         ;; x1 and x2 only under SA_SIGINFO (arch/arm64/kernel/signal.c's setup_rt_frame): else the interrupted program's
+         :enter [(st (cell 'SP) f) (st (cell 'X0) '(il 1))
+                 (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:siginfo sig-flags))) '(i 0)) (st (cell 'X1) info) (st (cell 'X2) uc))
+                 (st (cell 'FP) x) (st (cell 'LR) '(il 4))]
          :back (concat (back uc xs 8) (back uc qs 16))})
       ;; rt_sigframe: siginfo, ucontext at 128 (uc_sigmask at 40; uc_mcontext at 176: the pc, x1 ... x31, then f0 ... f31 at 432 and fcsr at 688)
       :asm-riscv64
@@ -259,6 +265,7 @@
                         (word uc 24 2)]
                        (regs uc xs) (regs uc fs))
          :pc 176 :mask 40 :sp 'X2 :at 0
+         :fixed [["fcsr" uc 688 0 0xffffffff 0]]
          :enter [(st (cell 'X2) f) (st (cell 'X10) '(il 1)) (st (cell 'X11) info) (st (cell 'X12) uc) (st (cell 'X1) '(il 4))]
          :back (concat (back uc xs 8) (back uc fs 8))}))))
 
@@ -268,7 +275,8 @@
   mach$deliver (D), which runs the first kept on Linux's frame and reads the context back after it; and what mach$ecall adds: rt_sigaction with the
   handler crt is told mach$signal, rt_sigreturn refused, the signals kept delivered after the result. SIG is the static of the table: at 0 whether a
   system call runs, 8 and 16 the ring's first and end, 24 and 56 rt_sigaction's structs as crt takes them, at 96 the program's handler, flags,
-  restorer and mask of each signal, at 2176 sixteen signals kept, each the number and the siginfo."
+  restorer and mask of each signal, at 2144 the flags of the old action rt_sigaction gives back, at 2176 sixteen signals kept, each the number and
+  the siginfo."
   [crop p sig sys t-fn d-fn]
   (let [{:keys [number args result stack]} (machines crop) {:keys [act]} (signal-machines crop)
         offset (:offset p) cell (fn [x] (list 'adds '(g 0) (list 'i (get offset x)) 1))
@@ -276,7 +284,7 @@
         s (fn [off] (list 'adds (list 'g sig) (list 'i off) 1))
         insys #(st (s 0) (list 'i %)) head (s 8) tail (s 16)
         sys* (fn [& as] (eff (apply call sys as)))
-        {:keys [make pc mask enter back] :as fr} (frame crop cell offset)
+        {:keys [make pc mask enter back fixed] :as fr} (frame crop cell offset)
         tab (fn [sig-expr] (list 'adds (s 96) sig-expr 32))
         arg #(ld (cell (nth args %)))
         tramp (list 'fa t-fn)]
@@ -300,8 +308,11 @@
                              (insys 1)
                              (sys* '(i 14) '(i 0) '(i 0) (list 'fp size) '(i 8) '(i 0) '(i 0))
                              (st (list 'fp (+ size 8)) (u64 "or" (u64 "or" (ld (list 'fp size)) '(il 5))
-                                                           (list 'if (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:nodefer sig-flags))) '(i 0)) '(i 0)
-                                                                 (u64 "shl" '(i 1) (u64 "sub" '(il 1) '(i 1))))))
+                                                           ;; the controls': :signal-nodefer-gone never blocks the signal, :signal-nodefer-ignored always does
+                                                           (list 'if (if (= flat/*mutant* :signal-nodefer-ignored) '(cmp "ne" "u64" (i 0) (i 0))
+                                                                       (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:nodefer sig-flags))) '(i 0)))
+                                                                 '(i 0)
+                                                                 (if (= flat/*mutant* :signal-nodefer-gone) '(i 0) (u64 "shl" '(i 1) (u64 "sub" '(il 1) '(i 1)))))))
                              (sys* '(i 14) '(i 2) (list 'fp (+ size 8)) '(i 0) '(i 8) '(i 0) '(i 0))
                              ;; SA_RESETHAND: the action is SIG_DFL again, crt's as well
                              (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:resethand sig-flags))) '(i 0))
@@ -316,21 +327,29 @@
                                         (if (= crop :asm-amd64) (trap-why "a handler with no restorer, which Linux does not run on x86-64") (eff '(is 4 (i 0))))))
                              (eff (list 'is 6 (ld (cell stack))))]
                             make
-                            [(cp (plus '(il 9) 0) (plus '(il 0) 8) 128)
+                            ;; the siginfo: riscv64's always, the others' under SA_SIGINFO alone (arm64's setup_rt_frame, x86's line 193), else 0
+                            [(if (= crop :asm-riscv64) (cp (plus '(il 9) 0) (plus '(il 0) 8) 128)
+                               (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:siginfo sig-flags))) '(i 0)) (cp (plus '(il 9) 0) (plus '(il 0) 8) 128)))
                              (cp (plus '(il 8) mask) (list 'fp size) 8)
                              (cp (plus '(il 8) pc) (cell :pc) 8)]
                             enter
                             [(st (cell :ra) '(il 4))
                              (list 'x (list 'ecall (list 'call (list 'fnref at) [(list 'ai '(il 2))]) []))
                              (when-do (list 'cmp "ne" "u64" (ld (cell stack)) (plus '(il 7) (:at fr)))
-                                      (trap-why "a handler that returns with another stack pointer than its frame's"))
+                                      (trap-why "a handler that returns with another stack pointer than its frame's"))]
+                            ;; what no cell holds and the frame wrote: a handler that changes it traps by its name, never read back silently
+                            (for [[nm base off sh m want] fixed]
+                              (when-do (list 'cmp "ne" "u64" (u64 "and" (u64 "shr" (ld (plus base off)) (list 'i sh)) (list 'i m)) (list 'i want))
+                                       (trap-why (str "a handler that changes the context's " nm ", which no cell of the state holds"))))
+                            [
                              ;; rt_sigreturn: the state as it was, the context's registers in it, the context's mask
                              (cp '(g 0) '(fp 0) size)]
                             back
                             [(when-do (list 'cmp "ne" "u64" (ld (plus '(il 8) pc)) (ld (cell :pc)))
                                       (trap-why "a handler that moves the context's pc"))
                              (insys 1)
-                             (sys* '(i 14) '(i 2) (plus '(il 8) mask) '(i 0) '(i 8) '(i 0) '(i 0))
+                             ;; the controls' :signal-mask-unread: the mask before the handler again, not the context's
+                             (sys* '(i 14) '(i 2) (if (= flat/*mutant* :signal-mask-unread) (list 'fp size) (plus '(il 8) mask)) '(i 0) '(i 8) '(i 0) '(i 0))
                              (insys 0)
                              '(ret)]))))]
      ;; mach$ecall's: rt_sigaction (13) and rt_sigreturn (15) by x86-64's numbers in its slot 1, the program's arguments; slots 2 to 7 its own
@@ -338,7 +357,8 @@
      [(when-do '(cmp "eq" "i64" (il 1) (i 15)) (trap-why "rt_sigreturn, which here only a handler's return to its restorer makes"))
       (when-do '(cmp "eq" "i64" (il 1) (i 13))
                (eff (list 'is 2 (arg 0))) (eff (list 'is 3 (arg 1))) (eff (list 'is 4 (arg 2))) (eff '(is 7 (i 0)))
-               (when-do '(cmp "lt" "u64" (bin "sub" "u64" (il 2) (i 1)) (i 64)) (eff (list 'is 7 (ld (tab '(il 2))))))
+               (st (s 2144) '(i 0))
+               (when-do '(cmp "lt" "u64" (bin "sub" "u64" (il 2) (i 1)) (i 64)) (eff (list 'is 7 (ld (tab '(il 2))))) (st (s 2144) (ld (plus (tab '(il 2)) 8))))
                (when-do '(cmp "ne" "u64" (il 3) (i 0))
                         (st (s 24) (list 'if (list 'cmp "lt" "u64" (ld '(il 3)) '(i 2)) (ld '(il 3)) tramp))
                         (st (s 32) (ld (plus '(il 3) 8)))
@@ -355,9 +375,11 @@
                                  (st (plus (tab '(il 2)) 24) (ld (plus '(il 3) (:mask act)))))
                         (apply when-do '(cmp "ne" "u64" (il 4) (i 0)) (remove nil? [
                                  (st '(il 4) (list 'if (list 'cmp "eq" "u64" (ld (s 56)) tramp) '(il 7) (ld (s 56))))
-                                 (st (plus '(il 4) 8) (ld (s 64)))
+                                 ;; the flags the program gave: crt's lack SA_RESETHAND once it ran (Linux's get_signal sets only the handler)
+                                 (st (plus '(il 4) 8) (ld (s 2144)))
                                  (when (:restorer act) (st (plus '(il 4) (:restorer act)) (ld (s 72))))
-                                 (st (plus '(il 4) (:mask act)) (ld (s 80)))])))
+                                 ;; the controls' :signal-oldact: the mask at the other struct's offset (riscv64's 16, the others' 24)
+                                 (st (plus '(il 4) (if (= flat/*mutant* :signal-oldact) ({16 24 24 16} (:mask act)) (:mask act))) (ld (s 80)))])))
                (st (cell result) '(il 5)))]
      :drain [(list 'loop (list 'cmp "lt" "u64" (ld head) (ld tail)) nil (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) []))]) 0)]
      :insys insys}))
@@ -539,24 +561,28 @@
         lst (str work "/programs.list")
         _ (spit lst (str/join (for [[n p] (concat [[(base state-file) state-file]] (when values [[(base values) values]]) picked)] (str n "\t" root "/" p ".s\n"))))
         _ (with-out-str (binding [link/*arch* (link-arch isa)] (link/build-tests lst work nil (:arch-dir isa))))
+        ;; a program its assembler or linker refuses is one named failure, the others judged all the same
+        built (into {} (for [l (str/split-lines (text (str work "/build.tsv"))) :let [[n c w] (str/split l #"\t" -1)]] [n [c w]]))
+        unbuilt (fn [n] (let [[c w] (get built n)] (when-not (= c "built") {:refused (or c "unlisted") :why (str "not built: " (or c "not in the list") ", " w)})))
         headers (into {} (for [l (str/split-lines (text (str work "/want.tsv"))) :let [[n e o] (str/split l #"\t" -1)]]
                            [n {:exit (parse-long e) :stdout (String. (byte-array (map unchecked-byte (asm/unhex o))) "ISO-8859-1")}]))
         judged (fn [n table edit judge]
+                 (if-let [u (unbuilt n)] [(judge u nil) nil]
                  (let [out (str work "/" n) r (lowered crop table out edit) r (if (map? r) r [(run-unit exe (first r) out) (second r)])]
                    [(or (when-let [m (get most (symbol n))] (when (vector? r) (let [k (count (str/split-lines (text (str out ".core"))))] (when (> k (long m)) (str k " lines of text, more than " m)))))
                         ;; a trap the program can never need, asked at none of its places (:lacks)
                         (when-let [words (get lacks (symbol n))] (when (and (vector? r) (str/includes? (text (str out ".core")) words)) (str "its text holds \"" words "\"")))
                         (judge r out))
-                    (when (vector? r) (second r))]))
+                    (when (vector? r) (second r))])))
         written (fn [r out f] (cond (map? r) (:why r)
                                     (not= 0 (:status (first r))) (str "ended with " (:status (first r)) ", " (:fault (first r)))
                                     :else (f (words (str out ".out")))))
         states (read-words (str root "/" state-file ".txt")) numbers (when values (get (read-words (str root "/" values ".txt")) nil))
         of {:state [(base state-file) (fn [r out] (written r out #(compare-state crop functions states %)))]
             :values (when values [(base values) (fn [r out] (written r out #(compare-values numbers %)))])}
-        itself (fn [n judge] (let [out (str work "/" n ".cpu") exe (str work "/" n)]
+        itself (fn [n judge] (if-let [u (unbuilt n)] [(str "this processor: " n) (judge u nil) nil] (let [out (str work "/" n ".cpu") exe (str work "/" n)]
                                (.setExecutable (java.io.File. exe) true)
-                               [(str "this processor: " n) (judge [(run-command [exe] out) nil] out) nil]))]
+                               [(str "this processor: " n) (judge [(run-command [exe] out) nil] out) nil])))]
     (concat
      (when compressed [["an object with a compressed debug section" (compressed-problem isa work) nil]])
      (case (processor crop (System/getProperty "os.arch") (System/getenv "ARBACE_ASM_CPU"))

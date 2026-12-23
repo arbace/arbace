@@ -30684,6 +30684,8 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
 - **Signals** (§44.10, crs23-signals-1223): `mach-riscv64-sigread`, whose handler of a kill reads a register and the pc through its ucontext, and
   `mach-riscv64-sigwrite`, whose handler changes two registers there, the result of `kill` one of them; each with an amd64 and an arm64 twin, which the
   processor runs where the judge runs on one (arm64's gives 0 for both, as rv64i does).
+  Besides, on each instruction set, `sigdefer`, `sigmask` and `sigreplace`, riscv64's written for its struct (the mask at 16, no restorer), and
+  `sigfcsr`, which traps by name (rv64i gives 0 for all four); and `mach-riscv64-noasm`, a program the assembler refuses, one named failure.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
 successors swapped, a
@@ -30766,28 +30768,53 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   handler's change of it stays). At a synchronous fault there is no context: the lowered code keeps the registers in its frames, not at each
   instruction, so `mach$signal` traps by name there ("a signal at a synchronous fault, whose context the lowered code does not keep").
 - **Delivery** (`mach$deliver`): the mask is blocked as the kernel blocks it (the action's mask and the signal but with `SA_NODEFER`; `SA_RESETHAND`
-  the action SIG_DFL again, crt's too); the frame is built below the stack pointer, what is not written 0; the handler is called through
-  `mach$at` with the instruction set's arguments, and returns to its restorer: amd64's must have one (`SA_RESTORER`, as Linux requires), arm64's
-  without one and riscv64's return to the kernel's, which no address of the program's is (0 in the link register). The return is
-  rt_sigreturn: the stack pointer must be its frame's, the state is again as it was, the context's registers are read into it, a pc that the handler
-  moved traps by name, and the context's mask is the mask.
+  the handler SIG_DFL again, crt's too, and nothing else: the flags stay as the program gave them, kernel/signal.c's `get_signal` setting only
+  `sa_handler`, so crt is told them without `SA_RESETHAND` and the old action rt_sigaction gives back holds the program's own); the frame is built
+  below the stack pointer, what is not written 0; the handler is called through `mach$at` with the instruction set's arguments, and returns to its
+  restorer: amd64's must have one (`SA_RESTORER`, as Linux requires), arm64's without one and riscv64's return to the kernel's, which no address of
+  the program's is (0 in the link register). The return is rt_sigreturn: the stack pointer must be its frame's; what no cell of the state holds
+  and the frame wrote must be as written, else a trap by its name ("a handler that changes the context's FPCR, which no cell of the state
+  holds"; amd64's eflags but DF and MXCSR, arm64's pstate, FPSR and FPCR, riscv64's `fcsr`), where Linux would give the program the handler's
+  value; then the state is again as it was, the context's registers are read into it, a pc that the handler moved traps by name, and the
+  context's mask is the mask.
+- **The siginfo and the arguments, by Linux 7.3.8's source**: riscv64's `setup_rt_frame` (arch/riscv/kernel/signal.c:467-474) always copies the
+  siginfo and sets a0 to a2; arm64's (arch/arm64/kernel/signal.c:1484-1487) copies it and sets x1 and x2 under `SA_SIGINFO` alone, else x1 and
+  x2 are the interrupted program's; x86-64's (arch/x86/kernel/signal_64.c:202-209) always sets rdi, rsi and rdx, but copies the siginfo under
+  `SA_SIGINFO` alone (line 193), so without it rsi points at bytes Linux never writes. The judge copies the siginfo where Linux does and leaves
+  the frame's 0 elsewhere, which no program may read: a row promises nothing of those bytes.
 - **The frames** (musl 1.2.6's `arch/ISA/bits/signal.h` for the offsets, the kernel's `arch/ISA/kernel/signal.c` for the place):
   - amd64: below a red zone of 128 bytes, FXSAVE's 512 bytes aligned to 64 (`fpregs`, the XMM registers at 160, which are 0 when the handler
     starts, as the kernel's `fpu__clear_user_states` leaves them); `rt_sigframe` 16-aligned less 8: the restorer, the ucontext at 8 (`uc_flags` 6, `gregs`
     at 40, `uc_sigmask` at 296), the siginfo at 312; rdi, rsi, rdx the signal, the siginfo and the ucontext, rax 0, DF clear.
   - arm64: a frame record (x29, x30) below the stack pointer, 16-aligned; 4,688 bytes below it the siginfo, the ucontext at 128 (`uc_sigmask` at 40,
     `regs` at 184, sp, pc and pstate at 432, 440 and 448, then `fpsimd_context`: its magic and size, FPSR and FPCR, the V registers at 480, then the
-    end); x0, x1, x2 as amd64's, x29 the record, x30 the restorer.
+    end); x0 the signal, x1 and x2 the siginfo and the ucontext under `SA_SIGINFO` alone, x29 the record, x30 the restorer.
   - riscv64: 1,088 bytes below, 16-aligned: the siginfo, the ucontext at 128 (`uc_sigmask` at 40, the pc at 176, x1 to x31 after it, f0 to f31 at
     432, `fcsr` at 688); a0, a1, a2 as the others, ra the restorer.
 - **Named limits**: the flags are no cells of the state, so amd64's eflags are 0x202 with DF alone, arm64's pstate, FPSR and FPCR 0 and riscv64's `fcsr` 0, and a
-  handler's change of them is not read back; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`); `sigaltstack` is not handed on,
+  handler's change of them traps by its name (above), never read back; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`); `sigaltstack` is not handed on,
   so `SA_ONSTACK` has no stack to use; several signals kept for one call's end run each on a frame of its own from the same stack pointer, in
-  the order crt delivers them, where Linux stacks them; a handler that leaves by anything but its return (`siglongjmp`) traps as any jump to no
-  function's address.
+  the order crt delivers them, where Linux stacks them; a handler that leaves by anything but its return (`siglongjmp`) for a place that is no entry traps as any jump to no
+  function's address (a named label is an entry: below).
+- **Precision notes**: a way out of a handler to a named label is no such jump: the program is read as one that jumps through a register, so its
+  named labels are entries, and a handler that puts back the stack pointer and the mask itself (rt_sigprocmask) and branches to one runs on as
+  on Linux; `mach$deliver` then never returns, and its native frame stays below until the program ends. `SA_RESTART` and `EINTR` cannot be
+  reached: the system calls a signal interrupts on Linux, a read of a pipe (`pipe2`) under an interval timer (`setitimer`), are not handed on,
+  so such a program traps by name ("a system call this judge does not pass on") before any call could be interrupted.
 - **Rows**: §44.7's `sigread` and `sigwrite` of each instruction set, and rv64i's `linux-signal`, whose handler of a kill runs and which traps at its
-  next step, a fault's handler. Controls on each file: a signal delivered before its system call's result (`:signal-early`, `sigwrite` ends with 2), a
-  handler's change of its context not read back (`:signal-unread`, the same), the context's pc not kept (`:signal-no-pc`, `sigread` ends with 4).
+  next step, a fault's handler; on each instruction set besides, each written for its own struct and frame (riscv64's mask at 16 and no restorer,
+  amd64's restorer at 16), `sigdefer` (a handler that sends its own signal: two runs never nested, then nested under `SA_NODEFER`), `sigmask`
+  (`uc_sigmask` changed by the handler is the mask after it) and `sigreplace` (the old action given back, installed again, and `SA_RESETHAND`'s
+  flags kept); arm64's `sigx1` (x1 the program's without `SA_SIGINFO`); `sigfpcr`, `sigfcsr` and `sigmxcsr`, a handler that changes the floats'
+  mode in its context, which traps by its name. Controls on each file: a signal delivered before its system call's result (`:signal-early`,
+  `sigwrite` ends with 2), a handler's change of its context not read back (`:signal-unread`, the same), the context's pc not kept
+  (`:signal-no-pc`, `sigread` ends with 4), the signal not blocked in its handler (`:signal-nodefer-gone`, `sigdefer` ends with 3), the signal
+  blocked under `SA_NODEFER` (`:signal-nodefer-ignored`, ends with 6), the context's `uc_sigmask` not read back (`:signal-mask-unread`,
+  `sigmask` ends with 3 on arm64, 4 on the others) and the old action's mask at the other struct's offset (`:signal-oldact`, `sigreplace` ends
+  with 5).
+- **The judge**: a program of the file that its assembler or linker refuses is one failure named with build-tests' class ("not built:
+  assemble-error, ..."), the others judged all the same, never the end of `check ... all`; riscv64's `mach-riscv64-noasm`,
+  `[:refused "assemble-error" ...]`, holds it.
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
@@ -31133,8 +31160,8 @@ array in the state, §44.6's functions in whole numbers for a format of 64 bits,
 - **An object with a compressed debug section links** (`:compressed`), and one whose compressed section is loaded is refused by name.
 - **Memory's permissions** (row 12, §44.6): the eight programs of `mach-riscv64-NAME.s`'s row as `mach-amd64-NAME.s`, with their three controls; on an
   amd64 host the processor runs the five that pass (139 each) and is the record of the three that trap by name (`noexec`, `noexecnum`: 139; `jit`: 0).
-- **Signals** (§44.10): `mach-amd64-sigread` and `mach-amd64-sigwrite`, the riscv64 programs' twins, with their three controls; on an amd64 host the
-  processor runs both.
+- **Signals** (§44.10): `mach-amd64-sigread` and `mach-amd64-sigwrite`, the riscv64 programs' twins, and `sigdefer`, `sigmask`, `sigreplace` and
+  `sigmxcsr`, written for x86-64's struct and frame, with the seven controls; on an amd64 host the processor runs each that passes.
 - **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
   bare number for 128 bits, a register's part no known number (the program's length, `:lines`), a shift's flags taken for perhaps not set,
   a table of differences not read.
@@ -31369,8 +31396,8 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
 - **Memory's permissions** (row 12, §44.6): the eight programs of `mach-riscv64-NAME.s`'s row as `mach-arm64-NAME.s`, with their three controls; this
   processor runs the five that pass (139 each), and by hand gave 139 for `noexec` and `noexecnum` and 0 for `jit` (a `ret` written, made executable and
   called), the statuses the headers hold.
-- **Signals** (§44.10): `mach-arm64-sigread` and `mach-arm64-sigwrite`, the riscv64 programs' twins, with their three controls; this processor
-  gives 0 for both, the status the headers hold.
+- **Signals** (§44.10): `mach-arm64-sigread` and `mach-arm64-sigwrite`, the riscv64 programs' twins, and `sigdefer`, `sigmask`, `sigreplace`, `sigx1`
+  and `sigfpcr`, with the seven controls; this processor gives 0 for each, the status the headers hold (`sigfpcr`'s flat run traps by name).
 - **Controls**, each found where it names: a number changed in the unit (`ubfx`'s, "fields x9"), a W write that keeps the upper half
   (W3's view, "fields x3"), values read after the instruction (the lowering's `:no-before`: the driver's `blr x30`, which sets LR, goes to
   the new LR, "a jump to an address that is no function's"), two successors swapped (the driver's loop ends at once: "selects x0:
