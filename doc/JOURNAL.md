@@ -1645,3 +1645,13 @@ Decision CRS23-A8c-B1 is built as recommended, not ruled.
 - **Owed at a build,** named so in their rows: the fixtures monitor-held, lambda-special, nests, sealed and class-attributes; the records of stack traces may move, since a class file's frames name their source file now.
 
 Decisions JVL-1 to JVL-9 are built as recommended, not ruled.
+
+## 2026-12-23 06:00 UTC: every hand-written list of controls is compared with its source (core-lists-1223)
+
+- crs23-a10b found fourteen controls of jvm-eval that were defined and never run while its step passed. One helper (`bin/lib/core/control-list.bash`) now compares the list of each verb that writes one by hand with what its source defines, in both directions, and holds each listed control to a result: java-klass, java-emit, bound-sample, managed-sample and jvm-eval.
+- **No gap was found in any of the five.** Listed and defined: 22 and 22, 18 and 18, 27 and 23 (with families), 9 and 9, 40 and 40.
+- `--controls-list-only` of each verb compares the lists alone and builds nothing. `test/gate/control-lists-test.bash` (17 s) plants faults in the sources, in the lists and in the helper itself, and each must fail by its name.
+- Where the controls are only arms of the source's code, a pattern reads them, and every mention of a control that no pattern reads fails by file and line.
+- **Owed at the final head:** the five verbs' whole steps, java-emit's controls and world by hand.
+
+Decisions CL1 to CL4 are built as recommended, not ruled.
