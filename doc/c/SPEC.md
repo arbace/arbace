@@ -345,6 +345,15 @@ as well. The object taken gives the symbol its size, so another file's `extern l
 `always_inline` function gcc emits no body of takes the file's own body, its address the symbol's function. An inline definition
 under a library builtin's name (`toupper`, not `random`) is emitted: gcc's own declaration of it is not inline.
 
+**The link's order** (c-static-order-1223; main's ruling, built as recommended, not ruled by the user). Both links (`link-text`,
+`build-program-direct`) keep the objects they take in a LinkedHashMap in the link's order, each symbol where its first candidate is
+(`link-objects`), so the objects' statics are numbered and their initializers run in that order: a HashMap's order numbered them,
+and a presized `putAll` (672cd99d6c) moved cross.c's `arena` from static 1 to 4. The functions the link takes (`chosen`, new-prog's)
+stay a HashMap, emitted and numbered in its order: it is filled by `.put` alone and never presized, so the order is a function of
+the names alone, the same in both links and in every run; core-bound's sources part guards it, building cross.c and
+statics-order.c again by ci's builder against cross.nodes and statics-order.nodes byte for byte. It becomes the link's order when
+those records are renewed for another reason.
+
 An alias is a symbol of its own file at its target's place there, as in ELF: where the link takes another file's definition for a
 weak target, the file's own body or object is kept for the alias (`alias-target!`), so `f` is the other file's and its alias this
 one's. Its references to the symbol, a call of itself too, are to the definition taken.
