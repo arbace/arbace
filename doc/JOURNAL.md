@@ -2350,3 +2350,29 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **A trap in the reference:** Chez's optimizer folds an immutable vector of constants into one shared object, so an earlier line of the first table changed the later ones; the table now computes one element at run time.
 - **Mats:** bytevector.ms 65 to 67 passing; 5_6.ms 32 to 31, one timing clause over its 20 s on a loaded host, already in the timing class.
 - **Found beside it, next:** Chez's `display` writes `'a` for `(quote a)`, si writes the long form (`write` is right); si's flvector procedures take a plain vector, Chez refuses it.
+
+## 2026-12-23 18:53 UTC: Haskell's primitive operations held to GHC's own answers (hs-prim-1223)
+
+- **What it asks:** six programs ask every corner that GHC's primop list defines for the integers, sized integers, bit operations, floats, byte arrays and characters, each corner twice: through a function the compiler can't see into, and on literals that it folds. The expected lines are GHC 9.14.1's own runs at -O0 and -O1.
+- **Result:** hsi's interpreter equals GHC in all twelve runs, on arm64 and on amd64; its compiled route in all six (arm64). Nothing had to be cured in hsi: this time the search found no fault.
+- **Four values are open** by the primops' own text, and the judge allows what the text allows: "may overflow" and carries only as zero or not, a comparison's sign, the sign word of zero's decoding (built as recommended, not ruled by the user).
+- **Twelve controls** change one of GHC's lines each and must be caught by name. They found two faults of the judge itself before it was committed: an error of awk counted as a caught control, and two integers near -2^63 taken for equal because awk compares numbers as doubles.
+- **Where it runs:** interpreted in Haskell's essential subset (2 s), compiled in the full gate (hsi-prim-aot). 17 primops that hsi lacks are refused by name and listed.
+
+## 2026-12-23 19:06 UTC: Interpreted Go: a nil argument keeps its type (goi-nil-unsafe-1223)
+
+- **How it showed:** `import decimal` under the interpreted Python runtime printed its answer and then died at exit: a nil of type `unsafe.Pointer` had become Go's untyped nil interface. A nil was given its type everywhere but where the type is a basic one, and `unsafe.Pointer` is the one basic type that has a nil.
+- **What was silent:** `defer f(nil)` and `go f(nil)` evaluated the nil without a type. On main a deferred call with a nil slice, map or function printed nothing for it, and a nil pointer through a type parameter arrived as a nil interface. Found while reading the branch, whose cure covers it.
+- **Two rows judged by gc's own output:** a nil in 49 ways (27 lines were wrong before) and 19 deferred calls (6 were missing or wrong).
+- **Main was red here too:** native-yield-1223 gave crt a new package variable that crt's `:init-order` did not name, so `import decimal` did not load under goi. The second such stale line today; the check that would have told is goi-own-annotations-1223's, under way.
+
+## 2026-12-23 19:12 UTC: The day's fault classes looked for in every crop; C++ answers what a program asks by substitution (fault-classes-2-1223)
+
+- **The way:** fourteen classes of fault that the random checks had found (a rounding done twice, a literal out of range, bits lost in a constant, a question answered "well-formed" without looking) were looked for by reading in the other crops. Found and cured in C, C++, OCaml, Haskell, LLVM and Java's class bodies.
+- **C++:** a requirement, a decltype or a trait that asks whether an expression is well-formed is answered; before, much of it was taken as well-formed in silence. Alignments and layouts that a source writes, and static_assert on them. In 674 of g++'s own test files three verdicts differ from main's, all three valid files that main refused. 48 of 308 probes stay wrong, all among the 79 that main has; SPEC §15.1 names them.
+- **LLVM's constants:** an x86_fp80 of an i80, the payload and signaling bit of an x86_fp80 NaN, floats' bitcasts. An fp128 from an i128 is refused by name.
+- **OCaml:** an integer literal out of its type's range is an error, not a wrapped value. **Haskell:** folding rounds a rational once; a new step of Haskell's essential subset, haskell-constfold, holds it to exact arithmetic with a control.
+- **Refused by name, built as recommended, not ruled by the user:** packed and under-aligned members, a typedef that lowers an alignment, an enumeration's own alignas, an x86_fp80 without its integer bit.
+- **Held once:** a non-author's second look found casts to references of abstract classes answered wrongly by the branch itself. They are judged as g++ does now; in a table of what a type allows, 58 values are cured against main and none is worse.
+- **Found meanwhile, on main as well:** `std::shared_ptr<int> p(new int)` is refused. No sample of ours includes a header like <memory>. The cure and a row of whole standard headers come next (cpp-shared-ptr-1223), and a census of all of C++'s headers.
+- **Owed to the final proofs:** the C++ corpora whole, llvm-direct and llvm-composed whole, j2g's edge.
