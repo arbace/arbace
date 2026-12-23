@@ -45,12 +45,18 @@
                        :state (vec (for [i (range 1 32)] (str "x" i))))
    ;; CRS23 A8 (§47.5): svc leaves every register but X0 as it was
    :asm-arm64 (assoc '{:record "SVC" :number X8 :args [X0 X1 X2 X3 X4 X5] :result X0 :stack SP :host "aarch64" :uname "Linux/aarch64"
+                ;; its open flags that are not x86-64's, [arm64's x86-64's] (musl's arch/aarch64/bits/fcntl.h, Linux's arch/arm64/include/uapi/asm/fcntl.h):
+                ;; O_DIRECTORY, O_NOFOLLOW, O_DIRECT, O_LARGEFILE, which musl's open adds to every call (mach-real-clang-1223)
+                :flags [[040000 0200000] [0100000 0400000] [0200000 040000] [0400000 0100000]]
                 :calls {;; Linux's generic numbers, riscv64's: close lseek read write writev mprotect
                         57 3, 62 8, 63 0, 64 1, 66 20, 226 10
                         ;; exit exit_group set_tid_address kill getpid gettid munmap brk mmap
                         93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9
                         ;; ioctl, which musl's stdout asks whether it is a terminal (TIOCGWINSZ): crt's answer, ENOTTY (CRS23 rows-arm64)
-                        29 16}}
+                        29 16
+                        ;; unlinkat, openat, readv: musl's files; mremap, fcntl, clock_gettime: riscv64's, the same generic numbers (mach-real-clang-1223:
+                        ;; clang's -Os zlib example, whose gzopen opens its file)
+                        35 263, 56 257, 65 19, 216 25, 25 72, 113 228}}
                      :state (into (vec (for [i (range 31)] (str "x" i)))
                                   (cons "sp" (for [i (range 32) h ["low" "high"]] (str "q" i " " h)))))})
 
@@ -801,6 +807,20 @@
 
 (def ^:private writes-kept '(trap "a system call that writes what the program may not write, its code among it"))
 
+(defn- open-flags
+  "The open flags X, a form, with each of PAIRS' bits [THIS X86-64'S] moved to the other's place: a machine's whose bits are not x86-64's,
+  which crt takes (arm64's O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE, mach-real-clang-1223). arm64's pairs swap two bits each way,
+  so the same moves take crt's flags back. The controls' :flags-as-is: X passed as it is."
+  [pairs x]
+  (if (= flat/*mutant* :flags-as-is)
+    x
+    (reduce (fn [acc [a b]]
+              (let [bit (list 'bin "and" "u64" x (list 'i a))
+                    by (list 'i (Long/numberOfTrailingZeros (if (> (long b) (long a)) (quot (long b) (long a)) (quot (long a) (long b)))))]
+                (list 'bin "or" "u64" acc (list 'bin (if (> (long b) (long a)) "shl" "shr") "u64" bit by))))
+            (list 'bin "and" "u64" x (list 'i (bit-not (reduce bit-or (map first pairs)))))
+            pairs)))
+
 (defn- overlaps
   "Whether the N bytes at A meet [LO, HI), unsigned and with no sum that wraps (a review's finding, 12-23: read(fd, _start, -_start) went
   on, A+N being 0): A below HI, N not 0, and A at LO or past it, or N more than what lies between. The controls' :wrap-summed: A+N above LO."
@@ -909,7 +929,7 @@
   meaning table's form; EDIT a change of the machine unit."
   [crop bytes table & [edit]]
   (let [_ (calls-written crop)
-        o (elf/read-object bytes) loaded (segments bytes) keep (kept loaded o) isa (asm/isa-of crop) {:keys [number args result stack calls]} (machines crop) prctl (prctl-of crop)
+        o (elf/read-object bytes) loaded (segments bytes) keep (kept loaded o) isa (asm/isa-of crop) {:keys [number args result stack calls flags]} (machines crop) prctl (prctl-of crop)
         t (m/table table)
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
@@ -1042,12 +1062,26 @@
                                              (when-do '(cmp "eq" "i64" (il 1) (i 20)) (eff (list 'is k '(i 0)))
                                                       (list 'loop (list 'cmp "lt" "u64" (list 'il k) (arg 2)) nil
                                                             (list 'do [(ask (ld iov) (ld (plus iov 8))) (eff (list 'is k (u64 "add" (list 'il k) '(i 1))))]) 0))]))
-                                        (let [g (st (cell result) (apply call sys '(il 1) (for [[i a] (map-indexed vector args)
+                                        (let [;; a machine whose open flags are not x86-64's (`machines`' :flags): openat's, and fcntl's F_SETFL's, moved
+                                              ;; to crt's places before the call; F_GETFL's moved back after it (mach-real-clang-1223)
+                                              cmd (when flags (list 'bin "and" "u64" (ld (cell (nth args 1))) '(i 0xffffffff)))
+                                              both #(list 'bin "and" "u64" %1 %2)
+                                              g (st (cell result) (apply call sys '(il 1) (for [[i a] (map-indexed vector args)
                                                                                       :let [v (list 'if (list 'cmp "gt" "u64" (list 'il ar) (list 'i i)) (ld (cell a)) '(i 0))]]
                                                                                     ;; the controls' :prot-dropped: crt is not told what mmap and mprotect permit
-                                                                                    (if (and (= i 2) (= flat/*mutant* :prot-dropped))
+                                                                                    (cond
+                                                                                      (and (= i 2) (= flat/*mutant* :prot-dropped))
                                                                                       (list 'if '(bin "or" "u64" (cmp "eq" "i64" (il 1) (i 9)) (cmp "eq" "i64" (il 1) (i 10))) '(i 3) v)
-                                                                                      v))))]
+                                                                                      (and (= i 2) flags)
+                                                                                      (list 'if (list 'bin "or" "u64" '(cmp "eq" "i64" (il 1) (i 257))
+                                                                                                      (both '(cmp "eq" "i64" (il 1) (i 72)) (list 'cmp "eq" "u64" cmd '(i 4))))
+                                                                                            (open-flags flags v) v)
+                                                                                      :else v))))
+                                              g (if flags
+                                                  (list 'do [g (when-do (both (both '(cmp "eq" "i64" (il 1) (i 72)) (list 'cmp "eq" "u64" cmd '(i 3)))
+                                                                              (list 'cmp "ge" "i64" (ld (cell result)) '(i 0)))
+                                                                        (st (cell result) (open-flags flags (ld (cell result)))))])
+                                                  g)]
                                           ;; what a call that succeeded wrote has a value (§46.9): each of `written`'s
                                           (let [read-in (when holes (when-do (list 'cmp "ge" "i64" (ld (cell result)) '(i 0)) (list 'do (ws :mark (complement #{56 158})))))]
                                           ;; with a handler: rt_sigaction and rt_sigreturn its own, the signals kept for the call's end delivered after its result
