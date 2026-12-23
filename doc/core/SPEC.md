@@ -33879,7 +33879,7 @@ a refusal is, since an executable of a directory is one program and this host ha
 
 ### 47.12 FPSR's exceptions (CRS23 crs23-fpsr)
 
-Main's ruling (a) of 2026-12-23, amending CRS23-A8-B7 and B23 for FPSR. FPSR's cumulative bits are cells of the table:
+Built as recommended by main (a) on 2026-12-23, not ruled by the user, amending CRS23-A8-B7 and B23 for FPSR. FPSR's cumulative bits are cells of the table:
 `[flag [IOC DZC OFC UFC IXC IDC QC]]`, with `:float {:mode {} :sticky [IOC DZC OFC UFC IXC IDC QC] :tininess :before}`. They work like
 riscv64's fflags and amd64's FEX: a cell is kept only where the program reads it (`float-cells`), and elsewhere its accruing lowers to
 nothing.
@@ -33916,10 +33916,12 @@ nothing.
   - `mach-arm64-sigraised.s`: DZC raised, FPSR never read but by the handler's frame. It failed first, with flat 0 against the processor's
     2. Control `:signal-floats-unseen`, "ended with 0"; since the frame's holes the state then has no FPSR, so its word in the frame is a hole
     (§46.9) and the handler's read of it traps by name. Where the program holds FPSR's cells the frame has no hole at 472 (`:holes`).
+    The control can only be caught through the hole: a program that reads FPSR itself keeps the cells either way, so on
+    `mach-arm64-sigfpsr.s` it changes nothing and has no row there.
 - **What B23's fixtures read now.** MRS of FPSR defines its register, so they read the virtual counter, CNTVCT_EL0: a new row,
   `(undef d)`, since no two runs share its value. They keep their verdicts. `mach-arm64-fpsr-live.s` is the old undef-live program, and
   it now lowers and exits with the processor's 1.
-- **The second cut** (main's word of 2026-12-23): a read of the exceptions whose value no instruction uses is no read (flat's
+- **The second cut** (built as recommended by main on 2026-12-23, not ruled by the user): a read of the exceptions whose value no instruction uses is no read (flat's
   `unread-exceptions`).
   - **How "used" is judged.** By the functions' liveness. What a function hands back through its returns is followed to its callers, to a
     fixpoint over the calls. A value is used if a caller reads it after the call, or if the caller hands it back in turn to a caller that
@@ -35746,3 +35748,89 @@ intervals' own is `undone`.
   2026-12-23: HotSpot's own run, as the eleven's):
   round 1's rows KEEP, which the statements' independence (§52.1) makes theirs, and HotSpot's run of the very class files
   printed them byte for byte (§55.3), so class-kept.hotspot stands as it was.
+
+## 56. Random LLVM IR modules over the core's roads (llvm-diff-1223)
+
+An LLVM module has four roads through the core: llvmi (the shared lowering `arbace.cpp.lower` to C forms, then ci), the direct
+emission (`arbace.kernel.llvm.emit`) as a flat unit on the evaluator and as a node program on ci, and the composed path (the same
+lowering, C's builder, a node program on ci). The C and C++ diffs (§50, §51) reach the IR only as clang writes it; these modules are
+written for the IR's own corners: integer widths from i1 to i128 with their flags, poison and freeze, the sixteen fcmp predicates
+under fast-math flags, every float type, constant expressions and initializers, vectors, aggregates, the control instructions and
+memory of mixed types. LLVM 23.1.5's lli at its pin (`bin/repr-llvm llvm which`) is the reference, on arm64 (this host).
+
+- **The generator** (`arbace.kernel.llvmdiff`, the tools' host; no Python): a seed is one function of a family, each value it prints
+  a line `SEED.STEP HEX` (printf's %llx; a wider integer a line a 64 bits). Inputs are volatile loads of a global, so no constant
+  folds them away. Ten families: int, freeze, intrin, vector, aggregate, memory, fcmp, float, constexpr, control. The generator
+  evaluates what it writes and predicts every line (half and bfloat, `?`, are lli's alone): a flag is kept only where the operands
+  drawn do not make the operation poison, a freeze is printed only through a use whose answer is every choice's, and no poison
+  reaches a print, a branch, an index or a divisor. BUNDLE seeds are one module, whose `main` calls them in turn.
+- **The run** (`bin/core-kernel llvm-diff`, by hand; bin/lib/core/llvm-diff's header): lli first. A bundle lli does not run has its
+  seeds run a module each, and a seed lli does not run alone is dropped. lli's lines are joined to the generator's by `SEED.STEP`:
+  a predicted line lli lacks or prints otherwise drops that seed alone, listed (the generator's or lli's to answer for; a `?` line's
+  key is asked, its value lli's), and a line lli prints that the generator did not write fails the run by name.
+- **What counts as a refusal**: the product's own, by name only: llvmi's lowering's `refused (CLASS): lower: ...`, the emitter's
+  `direct/CLASS`, the composed path's lowering by the emitter's note, which must begin `N: the composed path: lower: `, and
+  llvmi's by the line the lowering prints itself, `MODULE: refused (CLASS): lower: ...` (a300's reading: those words quoted
+  later in a note, or on a line of ci's, are no refusal; the rows `composed-fault` and `llvmi-quote` quote them). Anything else that is not lli's
+  lines is a fault: the composed path's C refused by ci's reader or checker, or no composed program and no word (a80665d's second
+  reading; the row `LLVM_DIFF_MUTANT=composed-fault:FAMILY.SEED`, which 2eb9a2f8d8 counted as a refusal), ci's builder
+  or checker refusing C the lowering wrote (`refused (builder)`, as the constexpr family's float bitcasts in a global's
+  initializer met it, cured on fault-classes-2-1223 by 067708da8b), a crash, a status. A known fault is one
+  `test/core/kernel/llvm-diff-known.tsv` names by road, family and seed with its class, or llvmi's bare NullPointerException in the
+  lowering by its line (`^Execution error (NullPointerException) at arbace.cpp.lower... (lower.ae:N).$`, fault-classes-2-1223's
+  class). A known row is reported and not judged.
+- **No program hides another**: a bundle a road does not answer equal on every seed (a refusal, a fault, a known fault) has its seeds
+  run a module each on that road (the direct roads' emission made once for all of them), each judged alone.
+- **The account**: every seed of the round is lli's or dropped by name, and every seed not dropped has exactly one row or refusal
+  on each road, else `FAIL FAMILY seed S: not judged on ROAD`; the splitter's failure, or a seed left without its module, fails by
+  name. The rows: `LLVM_DIFF_MUTANT=lli-fail:FAMILY.SEED` (lli's status not 0 on every module holding the seed) shows the seed
+  dropped and its bundle's other seeds judged alone; with `split-fail` the splitter fails and every seed of the bundle is named
+  not judged; with `composed-fault:FAMILY.SEED,split-fail` lli judges every seed, the composed bundle cannot be split, and every
+  seed is named not judged on composed. A seed lli or the generator dropped has no row and no refusal on any road
+  (`drop:FAMILY.SEED`: before a300's reading its module's refusal on the composed road was still counted).
+- **The verdict**, a road at a time: no row that differs, an equal row, and a line of the reference compared, stated in lines and
+  bytes; a road of known rows alone, or of none, fails.
+- **Rule 5, the controls.**
+  - The reference's own: an equal row judged again by the judge itself against its reference with one line changed must be
+    `differs` and fail the verdict. `LLVM_DIFF_MUTANT=self-judge`, a judge that holds the reference to itself, makes the control
+    fail.
+  - The planted faults, every rule of every family (`plants`: the module's text changed as a road that got the construct wrong
+    would run it, `ashr` as `lshr`, a shuffle's operands swapped, `olt` as `ogt`, the select of an indirectbr's address swapped,
+    ...): each on a module a road answered equal (the evaluator, else llvmi: the direct emission refuses the constexpr family's
+    globals); the planted module must be another program to lli (status 0, lines not the module's own) and that road's run of it
+    lli's, status 0. A rule no module of the round takes so fails the run. A plant must leave a program whose lines are defined:
+    the first round's freeze rule (`xor x, x` of a freeze as `xor x, 1`, which printed the frozen choice) and aggregate rule (an
+    insertvalue at another index, which left the first undefined) gave runs that differ from lli's by right, and were replaced.
+  - The refusals kept (`test/core/kernel/llvm-diff-refused/`): modules lli runs, each refused by llvmi by the name its first line
+    gives, constructs once lowered to something else.
+- **The kept outcomes** (`--kept`, `--record`; `test/core/kernel/llvm-diff-kept.tsv`, `LLVM_DIFF_KEPT` another): the default round
+  (all families, seeds 1..20, bundles of 10, every road), outcome for outcome: road, family, seed and verdict, a refusal with its
+  reason, a seed dropped with its cause; a missing kept file fails by name. Its header says when, at which commit and on what it
+  was recorded; it is recorded after this branch's merge of fault-classes-2-1223, whose cures change the outcomes.
+- **Faults found and cured on this branch**:
+  - a vector store whose lane count is no power of two wrote its padded C struct, `size-align`'s power of two, and so clobbered the
+    bytes past its store size (a51b's probes, then the memory family's vector rows: 6 seeds of 20 on llvmi and composed, none on the
+    direct emission). `vector-store-bytes`: the store writes its store size by memcpy from a variable, the load reads it into a
+    zeroed struct. The first cure took integer lanes alone (a80665d's F1): float, double and ptr lanes, which the memory family
+    now draws too, failed first on one seed of 20, and every lane whose size in memory is its own is now taken (not a bit-packed
+    vector's, nor x86_fp80's). A `load <3 x i8>` at an object's end (an alloca, a global, malloc(3)) read past it before the cure
+    without a fault on ci, its values right;
+  - the six with.overflow intrinsics, the four saturating adds and subs and the two saturating shifts, refused at every width but
+    8, 16, 32, 64 and 128 (and the shifts at every width), now lowered at every width up to 128 by one rule (`overflowing`): the
+    operation at the wide type (C's overflow builtins, or the shift and the shift back), then whether its result is a W-bit one.
+    The intrin family draws the widths 1, 2, 7, 8, 12, 16, 24, 32, 33, 48, 63, 64, 65, 100, 127 and 128: 18 of its 20 seeds were
+    refused on llvmi before;
+  - frem on half, bfloat and fp128 lowered to a call of nothing, `(nil a b)`, which ci refused as "called object is not a
+    function": now refused by name, `:float-type "frem of TYPE"`;
+  - atomicrmw's fadd, fsub, fmax and fmin on a vector of floats (LLVM 23's) lowered to an addition of two structs, which ci's checker
+    refused as invalid operands: now refused by name, `:atomic "atomicrmw OP of a vector"`. The two refusals are kept as modules
+    lli runs (`test/core/kernel/llvm-diff-refused/`), each refused by llvmi by the name its first line gives.
+- **Not on arm64**: lli 23.1.5 on arm64 has no x86_fp80 arithmetic ("do not know how to soften fp_extend", "unsupported library
+  call operation"), so x86_fp80 rows are amd64's (LD-1).
+- **Not the lowering's**: a C compound literal of a struct initialized by a struct value, `&(struct S){(struct S){{1u, 2u, 3u}}}`,
+  is miscopied by ci (`feffffc0 0 0` for `1 2 3`), met by a first form of the store's cure; handed to ci's owner.
+
+Decisions, built as recommended, not ruled by the user: **LD-1** the reference is lli 23.1.5 on arm64; the rows that hold only on
+amd64 (x86_fp80 under x87's own rules) go to the queue a round at a time; **LD-2** the generator predicts and lli confirms, a
+disagreement the generator's; **LD-3** the kept outcomes are the default round's seeds, so a change of the generator, which changes
+the programs behind them, is recorded again with it (`--record`); **LD-4** the run is no step of any tier.
