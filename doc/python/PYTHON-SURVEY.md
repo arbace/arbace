@@ -9786,3 +9786,36 @@ and interp.go). No record or class was edited.
 - **Checks.** Both changes were edited in the printed Go and read back by `bin/pyi runtime read`. The launcher build's own
   print is equal to the edited tree (`diff -r` of py and pyctypes). gofmt, go vet and go test (./py, ./pyctypes) are clean,
   and `git status` is clean on go/arbace/pytls. The eval level needs the build.
+## As built: the moment of a dropped file (2026-12-23, the main host, pyi-drop-1223)
+
+`open(p, "w").write("hello"); print(open(p).read())` printed an empty line where CPython prints `hello`, silently: the bytes were in the
+buffer of a file nothing held, and Go's collector had not come by. Neither moment of `finalize.go` covers it: `del` sees only what a
+`del` names, a frame's return only objects of a class with a `__del__` (files left out on 2026-11-22: a collection at each open and
+import cost 6.9%). POP_TOP, a rebinding and a dropped list saw nothing.
+
+- **The rule** (`go/arbace/py/finalize_files.ae`): not the drop but the look. A dropped file shows only to who looks at it, so
+  what can look asks first. The runtime lists the FileIOs open for writing (`openFiles`; `noteOpen` at the end of `FileIO.__init__`,
+  `noteClosed` where the descriptor is given up), by address: the list holds nothing. TextIOWrapper, BufferedWriter, csv, gzip, bz2
+  and zipfile are covered through the FileIO below them. The standard streams, which `sys` holds, are not on it. Empty list: one
+  load and a compare at each looker, and nothing in the loop, at POP_TOP, at a return or at a write to a regular file.
+- **Who looks.** At one file, known by device and inode: an open (before `O_TRUNC` too), `stat`, `fstat`, `scandir`'s entries, a read,
+  `lseek` to the end, `mmap`, `sendfile`, `copy_file_range`, an import's source, a certificate. At every listed file: a child started
+  (`subprocess`, `posix_spawn`, `system`, `exec`), a wait (`sleep`, a lock, `select`, `epoll`, `waitpid`, a semaphore), a socket's call, a
+  read of a pipe, a write to one, a signal sent. So a pipe's writer dropped is the reader's end of file, in a thread or a child too.
+- **How** (`settleFiles`). (1) A file found held before is looked for where it was (`fileHolder`: the steps from a running frame or
+  from `sys.modules`, walked again from that root, so no hidden address is read; a look that ends elsewhere finds nothing). (2) Else
+  breadth first from every thread's frames, at most 4,096 objects. (3) One found nowhere: Go's collection and the finalizers it queued,
+  in the order the files were opened (`orderFiles`), again while something died (a wrapper, its buffer, its FileIO). (4) One that
+  is still open is alive: it is looked for at length, once, for its steps. One that only Go's side holds (a closure's variable:
+  `itertools.chain`'s) costs a collection at each look, while these have taken less than a second and a tenth of the program's
+  time; past that it waits for the next collection, as every file did before.
+- An open that finds no descriptor left (`EMFILE`) collects once and tries again.
+- **Limits.** The close comes at the next look, not at the drop: a ResourceWarning prints later, and a process that polls sees the bytes
+  when this one waits or ends. Two files on one path dropped in another order than they were opened are written in the order opened:
+  `a, b = open(p, "w"), open(p, "w")`, `a.write("aaaa")`, `b.write("bb")`, `b = None`, `a = None` leaves `aaaa` under CPython and `bbaa` here. A
+  file in a dropped cycle is written at the look, where CPython waits for its cyclic collector. A buffered writer over a socket
+  (`makefile("w")`) and a socket itself keep the collection's moment: they are no FileIO. SQLite's own opens do not look.
+- **Rows.** `test/python/pyi/f-dropped-files.py` (41 rows: the drops, the lookers, a child, a pipe, a thread) and
+  `f-held-files.py` (39 holders: nothing written while held, all once let go), CPython 3.14.10's output recorded beside them. Before,
+  the first printed 19 rows, 13 of them wrong, and stopped in bz2 (EOFError); of the second's 39 holders none was right. The core's Python
+  road stands on the same runtime: five rows at the end of `test/core/kernel/python_run_own.py`.

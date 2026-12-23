@@ -680,6 +680,35 @@ for value in (box, 5):
     except AttributeError as e:
         print("del", e)
 
+# files dropped without close() (pyi-drop-1223): the runtime writes them when somebody looks, whichever side runs the program
+import os
+import tempfile
+
+path = os.path.join(tempfile.gettempdir(), "python_run_own.%d" % os.getpid())
+
+
+def written():
+    with open(path) as f:
+        return f.read()
+
+
+def effect():
+    open(path, "w").write("in a function")
+
+
+open(path, "w").write("temporary")
+expect("a dropped temporary's bytes", written(), "temporary")
+effect()
+expect("a dropped file's bytes after the function", written(), "in a function")
+[open(path, "w").write(c) for c in "c"]
+expect("a dropped file's bytes after the comprehension", os.path.getsize(path), 1)
+held = open(path, "w")
+held.write("held")
+expect("a held file's bytes", written(), "")
+held = None
+expect("its bytes when it is let go", written(), "held")
+os.unlink(path)
+
 if cpython_differs:
     for what, got, want in cpython_differs:
         print("not CPython's answer:", what, "is", repr(got), "where CPython gives", repr(want))
