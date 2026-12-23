@@ -1,0 +1,27 @@
+;; managedc's v128 constant (wasm-diff-1223): a v128.const compiled as its two words (wai's V: L bytes 0 to 7, H bytes 8 to 15,
+;; each little-endian): a function's result, a block's result through a branch and after one, globals' initializers read and
+;; written, an operand of the evaluator's steps. The target's mutant wasm-v128 (the words swapped) fails its rows.
+(module
+  (global $g (mut v128) (v128.const i32x4 1 2 3 4))
+  (global $k v128 (v128.const i64x2 0x0102030405060708 -1))
+  (func (export "const") (result v128) (v128.const i8x16 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))
+  (func (export "block") (param i32) (result v128)
+    (block (result v128)
+      (v128.const i64x2 7 8)
+      (br_if 0 (local.get 0))
+      (drop)
+      (v128.const f32x4 1.5 -0 nan inf)))
+  (func (export "global") (result v128) (global.get $g))
+  (func (export "add") (result i32)
+    (global.set $g (i32x4.add (global.get $g) (v128.const i32x4 10 20 30 40)))
+    (i32x4.extract_lane 3 (global.get $g)))
+  (func (export "k") (result i64 i64) (i64x2.extract_lane 0 (global.get $k)) (i64x2.extract_lane 1 (global.get $k)))
+  (func (export "lane") (result i32) (i8x16.extract_lane_u 9 (v128.const i8x16 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))))
+(assert_return (invoke "const") (v128.const i8x16 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))
+(assert_return (invoke "block" (i32.const 1)) (v128.const i64x2 7 8))
+(assert_return (invoke "block" (i32.const 0)) (v128.const i32x4 0x3fc00000 0x80000000 0x7fc00000 0x7f800000))
+(assert_return (invoke "global") (v128.const i32x4 1 2 3 4))
+(assert_return (invoke "add") (i32.const 44))
+(assert_return (invoke "global") (v128.const i32x4 11 22 33 44))
+(assert_return (invoke "k") (i64.const 0x0102030405060708) (i64.const -1))
+(assert_return (invoke "lane") (i32.const 9))
