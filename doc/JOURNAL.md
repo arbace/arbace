@@ -1300,3 +1300,9 @@ At the landing, amd64, on the tree merged with mc-bound-js-1222: `bin/core-kerne
 Reviewed by a non-author in two rounds. The first found an entry served though a macro's place had moved, a key that printed an object by its address, a store of another tool's version taken; the re-check found two more (a frame's object ordered by its printed form; an atom that holds itself printed for ever). All cured, each with a row that failed first.
 
 Proof: the fixtures cold, warm, after a changed function, with a wrong entry and with another tool, 0 failed (flatc and native 45, c2r 44, cgo 46, managed 33 and 4, 24 and 6, native 6); the host compile check of 122 sources, 0 failed (66e85c3c0); on the tree merged with main at c90c2d40e the gate's sample, 53 judged and the driver's 6, 0 failed. Owed: one compile check at the merged head; the whole cgo-sample and c2r-sample with and without a store; arm64.
+
+## 2026-12-23 01:20 UTC: clj-left-2-1222 lands: two leftovers of the Clojure and OCaml crops
+
+**clj-left-2-1222** (3ec61b749, e9fffdb8e). c2j knew the tags of primitives and class names, not Clojure's nine tags of arrays, so a record with an `^objects` or `^longs` field failed at its creation ("objects" as a class name); the tags now map to their array classes, as Compiler.java's maybeSpecialTag does (cr9.arrays in the emitter's check: 3 of 5 forms before, 5 of 5 now). And oi's driver with CORE_OCAML_FIBERS=core and no list of units evaluated nothing, so the switch reached no effect without a word: it refuses by name now, status 125 (a decision built as recommended, not ruled).
+
+At the landing, amd64: `bin/arbace-go --host-compile-check` over arbace.c2j.emit and what it loads, 35 sources, 0 failed; `bin/core-kernel clojure-emit` as recorded; `bin/lib/core/ocaml-build` and ocaml-o24-sample, 0 failed, its new control no-units refused by name and the mutant that lets the run through found.
