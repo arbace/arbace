@@ -84,11 +84,12 @@ wd_reference() {
 }
 
 # wd_commands W: the names of the rows W/s's scripts' commands give (testsuite/NAME#K for the K-th command, a line that begins
-# (module, (assert_..., (register, (invoke or (action), from their text alone
+# (module, (assert_..., (register, (invoke, (get or (action), from their text alone: a command must begin its line (one
+# indented goes uncounted, which only weakens the count of rows missing)
 wd_commands() {
   local n p
   while IFS=$'\t' read -r n p; do
-    awk -v n="$n" '/^\((module|assert_|register|invoke|action)/ { k++; print n "#" k }' "$p"
+    awk -v n="$n" '/^\((module|assert_|register|invoke|get|action)/ { k++; print n "#" k }' "$p"
   done < "$1/s/scripts.list"
 }
 
@@ -98,7 +99,8 @@ wd_commands() {
 # - a route whose run ended with a status other than 0 (W/ROUTE.rc), whatever its rows (wasm-flat's managed side that failed
 #   leaves its gc rows refused), and wd_reference's wai run;
 # - a route (wai's own among them) that gives fewer rows than the reference: a row of each command the scripts have, counted
-#   from their text, and each message's row (msg/) of wai's own run (the eval route's, else wd_reference's); a refused row
+#   from their text, and each message's row (msg/) of wai's own run (the eval route's, else wd_reference's), but not for a
+#   command the route refused (a refused trap gives no message); a refused row
 #   counts as a row (wasm-diff-1223's fault 1: a route that gave no rows passed). A wai that stopped part-way is short of the
 #   commands' rows (the reading's W3). One fault a script that lacks some, one a route that gives none.
 wd_judge() {
@@ -111,6 +113,9 @@ wd_judge() {
   fi
   # wd_names ROWS: the names of ROWS's commands' and messages' rows (testsuite/NAME#K, msg/NAME#K), sorted
   wd_names() { grep '^\["\(testsuite\|msg\)/' "$1" 2>/dev/null | sed 's/^\["\([^"]*\)".*/\1/' | sort -u; }
+  # wd_refused_msgs ROWS: the messages' rows ROWS need not give, of the commands it refused (msg/NAME#K for ["testsuite/NAME#K" :refused ...]),
+  # sorted: a refused trap has no message to judge (gc 5's flat-native rows, refused by name)
+  wd_refused_msgs() { grep '^\["testsuite/[^"]*" :refused "' "$1" 2>/dev/null | sed 's/^\["testsuite\/\([^"]*\)".*/msg\/\1/' | sort -u; }
   { wd_commands "$w"; wd_names "$ref" | grep '^msg/'; } | sort -u > "$w/ref.names"
   # wd_bad ROUTE ROWS: ROWS's rows ["testsuite/NAME#K" :RESULT "WHY"] that do not pass, and the reference's it lacks
   wd_bad() {
@@ -119,7 +124,7 @@ wd_judge() {
       | awk -v r="$1" -F'\t' '{ s = $1; sub(/#.*/, "", s); sub(/^[a-z]*\//, "", s); print r "\t" s "\t" $1 "\t" $2 }' >> "$w/faults.tsv"
     grep ' :refused "threw' "$2" | sed 's/^\["\([^"]*\)" :refused "\(.*\)"\]$/\1\tcrashed, refused: \2/' \
       | awk -v r="$1" -F'\t' '{ s = $1; sub(/#.*/, "", s); sub(/^[a-z]*\//, "", s); print r "\t" s "\t" $1 "\t" $2 }' >> "$w/faults.tsv"
-    comm -23 "$w/ref.names" <(wd_names "$2") | awk -v r="$1" '{ s = $1; sub(/#.*/, "", s); sub(/^[a-z]*\//, "", s); n[s]++; if (!(s in f)) f[s] = $1 }
+    comm -23 "$w/ref.names" <(wd_names "$2") | comm -23 - <(wd_refused_msgs "$2") | awk -v r="$1" '{ s = $1; sub(/#.*/, "", s); sub(/^[a-z]*\//, "", s); n[s]++; if (!(s in f)) f[s] = $1 }
       END { for (s in n) print r "\t" s "\t" f[s] "\tmissing: " n[s] " of the reference'"'"'s rows not given, from " f[s] }' >> "$w/faults.tsv"
   }
   for r in managed flat; do
