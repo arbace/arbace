@@ -110,7 +110,9 @@
     unget-u8 unget-char port-has-port-length? port-has-set-port-length!? port-has-port-nonblocking??
     port-has-set-port-nonblocking!? fresh-line port-length set-port-length! port-nonblocking? set-port-nonblocking!
     ;; SCS4 (d): Chez's / and angle, for (chezscheme) and R7RS's libraries; (rnrs)'s give R6RS's answers
-    $chez-/ $chez-angle))
+    $chez-/ $chez-angle
+    ;; crops-silent-1223 (its review's T1, T2): the printer limits' check, set by (chezscheme)'s printer parameters, go/arbace/scm/prim_io.ae
+    $print-check!))
 
 (define (library-exports name) (environment-symbols (environment name)))
 
