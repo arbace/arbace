@@ -16847,8 +16847,8 @@ window, the access is the evaluator's step, as before.
     test"). An image is bound to that emitter by its seal (BACKEND-PILOT.md §35.2: the emitter's key and the check's
     identity). So the loader takes, like a plain store through another register, what only the emitter gets right: a
     load-exclusive with no store-exclusive after it (the reservation left open, harmless above), a branch over the
-    load-exclusive to its store-exclusive (whose status then fails, the slow exit), and an access based on any register the
-    templates may name (x16 among them).
+    load-exclusive to its store-exclusive (whose status then fails, the slow exit, or with a reservation left open may not:
+    only the emitter rules it out), and an access based on any register the templates may name (x16 among them).
   - **Controls** (`native-sample --only templates`, `nat_atomic_controls`; the cure round's from a reviewer's hand-made images,
     each failing at d21cbf332f):
     - amd64: the templates' four shapes, a cmpxchg with a zero 8-bit displacement and a 16-bit one with the lock before its
