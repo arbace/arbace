@@ -383,10 +383,15 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
           (when (== of nil)
             (return (- eBADF)))
 
-          (let [(values b ok) (.outOf s a2 (clampCount a3))]
+          (let [n (clampCount a3)
+                (values b ok) (.outOf s a2 n)]
             (when (not ok)
               (return (- eFAULT)))
-            (return (.doWrite s of b)))))
+            (when (and (< (conv uint64 (len b)) n) (.mayBlock of)) ; a pipe's chunk that faults counts nothing (pipeFault)
+              (set! b (pipeFault b))
+              (when (== (len b) 0)
+                (return (- eFAULT))))
+            (return (.sigpipe s (.doWrite s of b))))))
       (case [2] ; open
         (return (.open s sysAtFDCWD (.CString m a1) (conv int a2) (conv uint32 a3))))
       (case [257] ; openat
@@ -520,7 +525,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
               (return (conv int64 k))))))
       (case [19 20] ; readv, writev
-        (return (.vector s (== n 19) (fdArg a1) a2 a3)))
+        (return (.sigpipe s (.vector s (== n 19) (fdArg a1) a2 a3))))
       (case [21] ; access
         (let [(values p e) (.resolve s sysAtFDCWD (.CString m a1))]
           (when (!= e 0)
@@ -1193,12 +1198,12 @@ writable byte is readNoRoom's (0 at end of file).
     (return (.readNoRoom s of n)))
   (.fillTo s a n (fn ^int64 [^{:tag (slice byte)} b] (.doRead s of b)) (not (.mayBlock of))))
 
-(go/method syncHost "syncHost makes the host description's O_NONBLOCK the program's (hostNonblock) for a pipe, a terminal, a socket crt
-holds as a host file, when the program's flag changes: a child process sharing it sees it, as on Linux, and crt's own read that
+(go/method syncHost "syncHost makes the host description's O_NONBLOCK the program's (hostNonblock), for any host file crt holds (a
+standard stream's too; Linux keeps the flag on a regular file's description as well), when the program's flag changes: a child process sharing it sees it, as on Linux, and crt's own read that
 keeps O_NONBLOCK never waits (the review of b0cac56b92, F4).
 " [^{:tag (* sysFile)} of]
-  (when (and (!= (.-f of) nil) (not (.-dir of)) (.mayBlock of))
-    (hostNonblock (.-f of) (!= (bit-and (.-flags of) oNonblock) 0))))
+  (when [f (.hostFile of)] (and (!= f nil) (not (.-dir of)))
+    (hostNonblock f (!= (bit-and (.-flags of) oNonblock) 0))))
 
 
 (go/method nonblock "nonblock is whether the description's reads and writes never wait (O_NONBLOCK, by open, fcntl's F_SETFL or ioctl's FIONBIO):
@@ -1359,15 +1364,34 @@ row bounds a read's peak memory by its ru_maxrss.
       ^{:line 702} total)))
 
 
+(go/func pipeFault "pipeFault is the bytes of a write to a description whose write may block (a pipe) that a fault cut short, as Linux's
+pipe_write takes them: page by page, a page it cannot copy whole counting nothing, so only the whole pages before the fault are
+written (none: EFAULT). gcc 15.2 on Linux 7.3.9 (the review of e85f48d4bc, q6): 10 bytes before the fault, -1 EFAULT; 5000, 4096.
+Not kept: a small write that merges into the pipe's last page, whose fault is EFAULT on Linux whatever its length.
+" ^{:tag (slice byte)} [^{:tag (slice byte)} b]
+  (subslice b _ (- (len b) (% (len b) 4096))))
+
+
+(go/method sigpipe "sigpipe is a write's result r, SIGPIPE raised first when r is -EPIPE (a pipe or a socket with no reader), as Linux's
+pipe_write sends it: its default action ends the program (status 141), a handler runs, SIG_IGN leaves EPIPE (the review of
+e85f48d4bc: crt never raised it).
+" ^int64 [^{:tag (* Sys)} s ^int64 r]
+  (when (== r (- ePIPE))
+    (.raise s SIGPIPE))
+
+  r)
+
+
 (go/method writeOnce "writeOnce is writev of a description whose write may block (a pipe, a terminal, a socket): the iovecs' bytes gathered
 and written by one host write (doWrite), as Linux's pipe_write takes the whole iterator: their sum decides PIPE_BUF's all or nothing
 and an O_NONBLOCK pipe's count (the review of b0cac56b92, F2: a write an iovec answered 2 where Linux answers EAGAIN, and 64096 where
-it answers 65536). The gathering stops at the first iovec not readable (EFAULT when it is the first) and, with O_NONBLOCK, at 1 MiB
-(pipe-max-size's default: no pipe holds more).
+it answers 65536). The gathering stops at the first byte not readable, the bytes before it cut to whole pages (pipeFault: EFAULT
+when none), at MAX_RW_COUNT and, with O_NONBLOCK, at 1 MiB (pipe-max-size's default: no pipe holds more).
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 iov ^uint64 cnt]
   (let [m (.-M s)
         ^{:tag (slice byte)} buf nil
-        ^uint64 most (<< 1 62)]
+        ^uint64 most 0x7ffff000 ; MAX_RW_COUNT, Linux's cap of a write's total (rw_verify_area)
+        fault false]
     (when (.nonblock of)
       (set! most (<< 1 20)))
 
@@ -1376,13 +1400,18 @@ it answers 65536). The gathering stops at the first iovec not readable (EFAULT w
             n (min (clampCount (.Load64 m (+ iov (* 16 i) 8))) (- most (conv uint64 (len buf))))
             (values b ok) (.outOf s base n)]
         (when (not ok)
-          (when (== i 0)
-            (return (- eFAULT)))
+          (set! fault true)
           (break))
 
         (set! buf (append buf (spread b)))
-        (when (< (conv uint64 (len b)) n) ; an iovec that runs into an unmapped page: the bytes before it
+        (when (< (conv uint64 (len b)) n) ; an iovec that runs into an unmapped page
+          (set! fault true)
           (break))))
+
+    (when fault ; the whole pages before the fault, else EFAULT (pipeFault)
+      (set! buf (pipeFault buf))
+      (when (== (len buf) 0)
+        (return (- eFAULT))))
 
     (when (== (len buf) 0)
       (return 0))
@@ -1727,7 +1756,7 @@ not). n past RLIMIT_NOFILE's 65536 is EINVAL.
     cnt))
 
 
-(go/method pselect "pselect is pselect6, or x86-64's select with tv (queue 314), as Linux 7.3: nfds below 0 EINVAL; the timeout read first (a\nnegative one or a tv_nsec past 999999999 EINVAL; select's tv_usec carried into seconds), then pselect6's signal mask argument (a set\nwhose size is not 8 EINVAL); nfds cut at the descriptor table's size (fdsMax); a bit set below it of no open descriptor EBADF; each\ndescriptor ready to read and to write as poll's (pollReady: a pipe's, a terminal's, a socket's by its host file; a file always is, an\nO_PATH descriptor too: Linux's empty_fops' DEFAULT_POLLMASK, queue 309), none exceptional, waited for as poll's (pollWait), pselect6's\nmask installed for the wait (waitMask); the sets written back (nfds' longs), the result the bits set; a timeout not zero written\nback as what remains of it.\n" ^int64 [^{:tag (* Sys)} s ^uint64 nfds ^uint64 rd ^uint64 wr ^uint64 ex ^uint64 tp ^uint64 smask ^bool tv]
+(go/method pselect "pselect is pselect6, or x86-64's select with tv (queue 314), as Linux 7.3: nfds below 0 EINVAL; the timeout read first (a\nnegative one or a tv_nsec past 999999999 EINVAL; select's tv_usec carried into seconds), then pselect6's signal mask argument (a set\nwhose size is not 8 EINVAL); nfds cut at the descriptor table's size (fdsMax); a bit set below it of no open descriptor EBADF; each\ndescriptor ready to read and to write as poll's (pollReady: a pipe's, a terminal's, a socket's by its host file; a file always is, an\nO_PATH descriptor in each of the three sets it is in, exceptional too: gcc 15.2 on Linux 7.3.9), none other exceptional, waited for as poll's (pollWait), pselect6's\nmask installed for the wait (waitMask); the sets written back (nfds' longs), the result the bits set; a timeout not zero written\nback as what remains of it.\n" ^int64 [^{:tag (* Sys)} s ^uint64 nfds ^uint64 rd ^uint64 wr ^uint64 ex ^uint64 tp ^uint64 smask ^bool tv]
   (when (< (conv int32 nfds) 0)
     (return (- eINVAL)))
 
@@ -1779,13 +1808,14 @@ not). n past RLIMIT_NOFILE's 65536 is EINVAL.
           (when sig
             (return (- eINTR)))))
 
-      ;; each descriptor of the read and write sets as poll sees it (pollReady): Linux's POLLIN_SET (POLLIN, POLLRDNORM, POLLRDBAND,
-      ;; POLLHUP, POLLERR) readable, POLLOUT_SET (POLLOUT, POLLWRNORM, POLLWRBAND, POLLERR) writable; none exceptional
-      (let [^{:tag (array 2 (slice uint64))} out (zero (array 2 (slice uint64)))
+      ;; each descriptor of the three sets as poll sees it (pollReady): Linux's POLLIN_SET (POLLIN, POLLRDNORM, POLLRDBAND, POLLHUP,
+      ;; POLLERR) readable, POLLOUT_SET (POLLOUT, POLLWRNORM, POLLWRBAND, POLLERR) writable, none exceptional; an O_PATH
+      ;; descriptor in every set it is in (gcc 15.2 on Linux 7.3.9: 3 for one in all three)
+      (let [^{:tag (array 3 (slice uint64))} out (zero (array 3 (slice uint64)))
           (values c intr) (.pollWait s d (fn [] :results [int64 bool]
                                             (let [^int64 c 0
                                                 ^bool waitable false]
-                                              (for [k 0] (< k 2) (inc! k)
+                                              (for [k 0] (< k 3) (inc! k)
                                                 (aset out k (make (slice uint64) words)))
 
                                               (for [i 0] (< i n) (inc! i)
@@ -1793,40 +1823,38 @@ not). n past RLIMIT_NOFILE's 65536 is EINVAL.
                                                     bit (<< (conv uint64 1) (% i 64))
                                                     r (!= (bit-and (aget (aget in 0) w) bit) 0)
                                                     wr (!= (bit-and (aget (aget in 1) w) bit) 0)]
-                                                  (when (or r wr)
-                                                    (let [^uint16 ev 0]
-                                                      (when r
-                                                        (set! ev 1))
+                                                  (if (and (== (.getIO s i) nil) (!= (.get s i) nil)) ; O_PATH
+                                                    (for [k 0] (< k 3) (inc! k)
+                                                      (when (!= (bit-and (aget (aget in k) w) bit) 0)
+                                                        (aset (aget out k) w (bit-or (aget (aget out k) w) bit))
+                                                        (inc! c)))
 
-                                                      (when wr
-                                                        (set! ev (bit-or ev 4)))
+                                                    (when (or r wr)
+                                                      (let [^uint16 ev 0]
+                                                        (when r
+                                                          (set! ev 1))
 
-                                                      (let [(values rev may) (.pollReady s i ev)]
-                                                        (when (and (== rev 0x20) (!= (.get s i) nil)) ; O_PATH: Linux's
-                                                          ;; DEFAULT_POLLMASK for select (gcc 15.2 on Linux 7.3.9: 1, its bit set)
-                                                          (set! rev 0x145))
+                                                        (when wr
+                                                          (set! ev (bit-or ev 4)))
 
-                                                        (when may
-                                                          (set! waitable true))
+                                                        (let [(values rev may) (.pollReady s i ev)]
+                                                          (when may
+                                                            (set! waitable true))
 
-                                                        (when (and r (!= (bit-and rev 0xd9) 0))
-                                                          (aset (aget out 0) w (bit-or (aget (aget out 0) w) bit))
-                                                          (inc! c))
+                                                          (when (and r (!= (bit-and rev 0xd9) 0))
+                                                            (aset (aget out 0) w (bit-or (aget (aget out 0) w) bit))
+                                                            (inc! c))
 
-                                                        (when (and wr (!= (bit-and rev 0x30c) 0))
-                                                          (aset (aget out 1) w (bit-or (aget (aget out 1) w) bit))
-                                                          (inc! c)))))))
+                                                          (when (and wr (!= (bit-and rev 0x30c) 0))
+                                                            (aset (aget out 1) w (bit-or (aget (aget out 1) w) bit))
+                                                            (inc! c))))))))
 
                                               (return c waitable))))]
         (set! cnt c)
         (range [k p sets]
           (when (!= p 0)
             (for [w 0] (< w words) (inc! w)
-              (let [^uint64 v 0]
-                (when (< k 2)
-                  (set! v (aget (aget out k) w)))
-
-                (.Store64 m (+ p (conv uint64 (* 8 w))) v)))))
+              (.Store64 m (+ p (conv uint64 (* 8 w))) (aget (aget out k) w)))))
 
         (when (> d 0)
           (let [left (- d (time/Since start))]

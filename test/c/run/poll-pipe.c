@@ -173,10 +173,16 @@ int main(void) {
   tv.tv_usec = 0;
   want("select: the writer gone, readable", select(q[0] + 1, &rd, NULL, NULL, &tv), 1);
   int op = open(".", O_PATH);
+  fd_set ex;
   FD_ZERO(&rd);
+  FD_ZERO(&wr);
+  FD_ZERO(&ex);
   FD_SET(op, &rd);
-  want("select on an O_PATH descriptor: ready", select(op + 1, &rd, NULL, NULL, &tv), 1);
-  want("its bit set", FD_ISSET(op, &rd) != 0, 1);
+  FD_SET(op, &wr);
+  FD_SET(op, &ex);
+  want("select on an O_PATH descriptor in all three sets", select(op + 1, &rd, &wr, &ex, &tv), 3);
+  want("its bits set: read, write, exceptional", (FD_ISSET(op, &rd) != 0) * 100 + (FD_ISSET(op, &wr) != 0) * 10
+      + (FD_ISSET(op, &ex) != 0), 111);
   close(op);
 
   pipe(t);

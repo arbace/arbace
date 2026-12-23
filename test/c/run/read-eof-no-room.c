@@ -1,8 +1,8 @@
 /* ci-run verdict: exit 0. read(2) at end of file into a buffer that is not mapped: Linux finds nothing to copy and answers 0
-   before it touches the buffer (pipe_read with no writer, read_null), with a second thread alive too; crt answered EFAULT on
-   seeing the buffer (the c-left-rows round 5 review's rvclr4-eof-unmapped.c, gcc 15.2: 0, errno 0). And a pipe holding bytes:
-   EFAULT, the bytes left in the pipe (Linux's pipe_read does not consume a chunk it cannot copy), poll(2) readable, a dup of
-   the descriptor reading them. Checks itself (gcc's run on x86-64 to confirm). */
+   before it touches the buffer (pipe_read with no writer, read_null; readv too: main's sel.c), with a second thread alive too;
+   crt answered EFAULT on seeing the buffer (the c-left-rows round 5 review's rvclr4-eof-unmapped.c, gcc 15.2: 0, errno 0). And
+   a pipe holding bytes: EFAULT, the bytes left in the pipe (Linux's pipe_read does not consume a chunk it cannot copy), poll(2)
+   readable, a dup of the descriptor reading them. Checks itself (gcc's run on x86-64 to confirm). */
 #include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/uio.h>
 static int bad;
 static void want(const char *what, long long got, long long exp) {
   if (got != exp) { printf("BAD %s: %lld, want %lld\n", what, got, exp); bad = 1; } else printf("%s: %lld\n", what, got);
@@ -22,6 +23,10 @@ int main(void) {
   int fd[2]; pipe(fd); close(fd[1]);
   errno = 0;
   want("read of a pipe at its end into an unmapped buffer", read(fd[0], p, 4), 0);
+  want("its errno", errno, 0);
+  struct iovec v = {p, 4};
+  errno = 0;
+  want("readv of a pipe at its end into an unmapped buffer", readv(fd[0], &v, 1), 0);
   want("its errno", errno, 0);
   int n = open("/dev/null", O_RDONLY);
   errno = 0;

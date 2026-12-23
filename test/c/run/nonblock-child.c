@@ -2,10 +2,11 @@
    a pipe whose write end a child holds (posix_spawn of sleep) read with O_NONBLOCK answers -1 EAGAIN at once; flock on a pipe,
    then a read with O_NONBLOCK, the same; a child's cat that reads a blocking pipe while the parent waits 300 ms before it
    writes gets its bytes, no EAGAIN; the parent's O_NONBLOCK on the pipe a child's cat reads is the child's too (cat's read
-   EAGAIN, its status 1), set after the child's start or before it (pipe2). crt took a host descriptor by Go's Fd (a child's
-   start, flock, fcntl's locks, mmap), which made the host's description blocking for good: the read waited for the child's end,
-   or forever (the review of b0cac56b92, F4); and the program's flag was never the host's. Runs /bin/sleep, /bin/cat and
-   /bin/sh. Checks itself (gcc's run on x86-64 to confirm). */
+   EAGAIN, its status 1), set after the child's start (fcntl's F_SETFL, ioctl's FIONBIO: the review of b291726ef9's h4) or
+   before it (pipe2). crt took a host descriptor by Go's Fd (a child's start, flock, fcntl's locks, mmap), which made the host's
+   description blocking for good: the read waited for the child's end, or forever (the review of b0cac56b92, F4); and the
+   program's flag was never the host's. Runs /bin/sleep, /bin/cat and /bin/sh. Checks itself (gcc's run on x86-64 to confirm).
+   */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <errno.h>
@@ -17,6 +18,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 extern char **environ;
 static int bad;
@@ -109,6 +111,26 @@ int main(void) {
   want("O_NONBLOCK on the pipe the child reads", fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK), 0);
   n = drain(r[0], out, sizeof out, pid);
   want("the child's cat ended (its read EAGAIN)", n > 0 && strstr(out, "cat 1\n") != 0, 1);
+  waitpid(pid, &st, 0);
+  close(p[0]);
+  close(p[1]);
+  close(r[0]);
+
+  pipe(p);
+  pipe(r);
+  posix_spawn_file_actions_init(&fa);
+  posix_spawn_file_actions_adddup2(&fa, p[0], 0);
+  posix_spawn_file_actions_adddup2(&fa, r[1], 1);
+  posix_spawn_file_actions_adddup2(&fa, r[1], 2);
+  posix_spawn_file_actions_addclose(&fa, p[1]);
+  posix_spawn_file_actions_addclose(&fa, r[0]);
+  want("spawn sh with cat again", posix_spawn(&pid, "/bin/sh", &fa, 0, sh, environ), 0);
+  posix_spawn_file_actions_destroy(&fa);
+  close(r[1]);
+  int one = 1;
+  want("FIONBIO 1 on the pipe the child reads", ioctl(p[0], FIONBIO, &one), 0);
+  n = drain(r[0], out, sizeof out, pid);
+  want("the child's cat ended by FIONBIO's flag (its read EAGAIN)", n > 0 && strstr(out, "cat 1\n") != 0, 1);
   waitpid(pid, &st, 0);
   close(p[0]);
   close(p[1]);
