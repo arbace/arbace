@@ -36198,6 +36198,12 @@ are built as recommended, not ruled by the user.
   bits in address space 270"): `llvm-as270-gep.ll` and `llvm-as270-load.ll`, required refused, layout-any emitting them
   (address space 272, `p272:64:64`, stays emitted; address space 0's size is layout-neutral?'s). Built as recommended, not
   ruled by the user.
+- **A finding that does not hold, E2** (a float signaling NaN answered quiet by is.fpclass): llubi 23.1.5 and the emission, on ci
+  and the evaluator, agree on a float sNaN by bitcast from i32 0x7fa00000, by a load, as a constant argument, through a function's
+  argument, fneg, fabs, select, phi, an alloca's store and load and copysign, and on a double's, each asked masks 1, 2 and 3; crt's
+  F32ToF64 and F64ToF32 and the flat road's `fst` f32 (fround) keep a NaN signaling. Two side findings: LLVM 23 spells a float
+  sNaN constant `+snan(0x200000)`, which fp-bits refuses (direct/float: refused, not wrong); and a global float initialized to
+  an sNaN has its init statement carry a quieted value while the static image, which the run reads, keeps it signaling.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.
