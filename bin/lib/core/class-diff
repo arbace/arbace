@@ -1,0 +1,79 @@
+#!/bin/bash
+# bin/core-kernel class-diff --kept | --planted: class-diff's kept random class files (doc/core/SPEC.md §52; the generator
+# arbace.kernel.classdiff, the routes and judge arbace.kernel.classdiff-judge).
+#   --kept     test/core/kernel/class-diff-kept.ae's eleven programs (a family each, cut to the statements round 1 found
+#              telling) assembled, run on the core (A10: lowered and evaluated, arbace.kernel.jvmeval) and through A4's round
+#              trip (each class file lowered, printed, read and assembled to the same bytes), judged against
+#              class-diff-kept.hotspot (HotSpot's lines) under the host's readings (a row equal only as the host makes it is
+#              host-seed, never equal), each program's outcome held by name to the one the kept file gives it before its classes
+#              (pass, host-seed with its rows, refused: a change either way fails); then the judge's own controls on that run (the
+#              reference missing, empty, with a line of no program's, a program dropped or twice; the route's row changed, line
+#              dropped, crash, row 0 refused; the host answering yes, another seed's pin) and the outcomes' (a refusal planted
+#              into the run must fail them); then Klass.init's later use of a failed class (test/core/kernel/
+#              class-diff-klass-init.ae: its NoClassDefFoundError's cause the first failure, HotSpot's), and its control: a fault
+#              planted in Klass's couldNot (Compiler.ae's text changed in the work directory) must fail it. Seconds.
+#   --planted  each family's planted fault (test/core/kernel/class-diff-planted.edn: a control of arbace.kernel.jvmeval's or
+#              javaklass's) on its kept program alone, a process each: each listed row a fault and no crash; every family of the
+#              kept file has one; and the planted check's own control: no control set, it must fail. A minute.
+# Work in .tmp/core-kernel/class-diff/, replaced by each run. Exit 1 when a check is not as it must be.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+cd "$root" || exit 1
+export GOMEMLIMIT=${GOMEMLIMIT:-2GiB}
+kept=test/core/kernel/class-diff-kept.ae want=test/core/kernel/class-diff-kept.hotspot table=test/core/kernel/class-diff-planted.edn
+w=$root/.tmp/core-kernel/class-diff t0=$(date +%s)
+quiet() { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing\|Boxed math' >&2; }
+judge() { arbace_tool -m arbace.kernel.classdiff-judge "$@" 2> >(quiet) < /dev/null; }
+case ${1:-} in
+  --kept)
+    rm -rf "${w:?}/kept"; mkdir -p "$w/kept"
+    judge kept "$root" "$kept" "$want" "$w/kept" > "$w/kept/out"; rc=$?
+    cat "$w/kept/out"
+    grep -q '^class-diff kept: 11 programs' "$w/kept/out" || { echo "   FAIL class-diff kept: not the eleven programs"; rc=1; }
+    arbace_tool "$root/test/core/kernel/class-diff-klass-init.ae" 2> >(quiet) < /dev/null > "$w/kept/klass-init"; k=$?
+    cat "$w/kept/klass-init"
+    [ $k = 0 ] || rc=1
+    # its own control (a51b's note): a fault planted in Klass's couldNot (the later use's NoClassDefFoundError given no cause),
+    # Compiler.ae's text so changed in the work directory: the check must fail
+    mut=$w/kept/Compiler.couldNot.ae
+    sed 's/(when (some? initError) (\.initCause e initError))/nil/' "$root/arbace/lang/Compiler.ae" > "$mut"
+    if cmp -s "$root/arbace/lang/Compiler.ae" "$mut"; then
+      echo "   FAIL control klass-init planted: couldNot's initCause is not in Compiler.ae, nothing planted"; rc=1
+    else
+      arbace_tool "$root/test/core/kernel/class-diff-klass-init.ae" "$mut" 2> >(quiet) < /dev/null > "$w/kept/klass-init-planted"; pk=$?
+      nf=$(grep -c '^   FAIL ' "$w/kept/klass-init-planted")
+      if [ $pk = 1 ] && [ "$nf" -gt 0 ]; then echo "   ok   control klass-init planted: couldNot without the cause, the check fails ($nf cases)"
+      else echo "   FAIL control klass-init planted: couldNot without the cause, the check's status $pk, $nf cases failing"; rc=1; fi
+    fi
+    echo "core.kernel class-diff kept: $([ $rc = 0 ] && echo "as they must be" || echo FAIL) ($(( $(date +%s) - t0 )) s)"
+    exit $rc ;;
+  --planted)
+    rm -rf "${w:?}/planted"; mkdir -p "$w/planted"
+    rows=$(sed -n 's/^ *\[*\[\([a-z]*\) "\([A-Za-z0-9_]*\)" "\([a-z0-9:-]*\)" \[\([0-9 ]*\)\]\]\]*$/\1 \2 \3 \4/p' "$table")
+    n=$(grep -c '^ *\[*\[[a-z]' "$table")
+    bad=0
+    [ "$(printf '%s\n' "$rows" | grep -c .)" = "$n" ] && [ "$n" -gt 0 ] ||
+      { echo "   FAIL class-diff planted: $table holds $n rows, $(printf '%s\n' "$rows" | grep -c .) read"; bad=1; }
+    # every family of the kept file has its planted fault
+    for f in $(sed -n 's/^;; Cd\([a-z]*\)_[0-9]*: .*/\1/p' "$kept" | sort -u); do
+      printf '%s\n' "$rows" | grep -q "^$f " || { echo "   FAIL class-diff planted: no planted fault of the family $f"; bad=1; }
+    done
+    while read -r fam main ctl rs; do
+      [ -n "$fam" ] || continue
+      l=$(ARBACE_CORE_CONTROL=$ctl judge planted "$root" "$kept" "$want" "$w/planted/$fam" "$fam" "$main" "$(echo $rs | tr ' ' ',')")
+      echo "$l"
+      case $l in "   ok   "*) ;; *) bad=1 ;; esac
+    done <<< "$rows"
+    # the check's own control: the first row with no control set must fail (its program then passes)
+    set -- $(printf '%s\n' "$rows" | head -1)
+    l=$(unset ARBACE_CORE_CONTROL; judge planted "$root" "$kept" "$want" "$w/planted/none" "$1" "$2" "$(echo "${@:4}" | tr " " ",")")
+    case $l in
+      "   FAIL "*"ARBACE_CORE_CONTROL unset"*) echo "   ok   control planted none: $1's program without a control fails the planted check" ;;
+      *) echo "   FAIL control planted none: $l"; bad=1 ;;
+    esac
+    echo "core.kernel class-diff planted: $n families' faults: $([ $bad = 0 ] && echo "each caught" || echo FAIL) ($(( $(date +%s) - t0 )) s)"
+    exit $bad ;;
+  *) echo "core-kernel class-diff: --kept | --planted" >&2; exit 2 ;;
+esac

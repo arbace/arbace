@@ -112,10 +112,25 @@
 
 (go/method readFail "readFail raises Chez's read error: &lexical, &message and &irritants (format, arguments, position, port).\n"
   ^any [^{:tag (* reader)} r ^string format & ^{:tag (slice any)} args]
+  (.readFailAt r (.-pos r) format args))
+
+(go/method failPast "failPast raises the error of the closer or dot at the reader, read: the port goes on after it, as Chez's token reader leaves it.\n"
+  ^any [^{:tag (* reader)} r ^string format]
+  (let [at (.-pos r)]
+    (.next r)
+    (.readFailAt r at format nil)))
+
+(go/func closeError "closeError is the message of a closer where no datum ends.\n" ^string [^rune c]
+  (when (== c \])
+    (return "unexpected close bracket"))
+  "unexpected close parenthesis")
+
+(go/method readFailAt
+  ^any [^{:tag (* reader)} r ^int at ^string format ^{:tag (slice any)} args]
   (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record))
                                           (MakeSimple CondLexical)
                                           (MakeSimple CondMessage (Str "~? at char ~a of ~s"))
-                                          (MakeSimple CondIrritants (List (Str format) (ListTail args Null) (conv int64 (.-pos r)) false))))))
+                                          (MakeSimple CondIrritants (List (Str format) (ListTail args Null) (conv int64 at) false))))))
   nil)
 
 (go/method readEof ^any [^{:tag (* reader)} r ^string what]
@@ -494,8 +509,8 @@
 ;; ---------------------------------------------------------------------------------------
 ;; Data
 
-(go/method seq "seq reads the data of a list, vector or bytevector up to the closer: the items, the tail after a dot (nil if none).\n"
-  [^{:tag (* reader)} r ^bool vector ^string what] :results [(slice any) any]
+(go/method seq "seq reads the data of a list, vector or bytevector up to its closer, end: the items, the tail after a dot (nil if none).\n"
+  [^{:tag (* reader)} r ^bool vector ^string what ^rune end] :results [(slice any) any]
   (let [^{:tag (slice any)} items nil
         ^any tail nil
         seen false]
@@ -505,6 +520,17 @@
         (when (not ok)
           (.readEof r what))
         (when (or (== c \)) (== c \]))
+          ;; R6RS 4.2.1: a list ends by the closer of its opener; the other one is Chez's error, at the closer
+          (when (!= c end)
+            (cond
+              (== what "list")
+              (do
+                (.next r)
+                (if (== end \])
+                  (.readFail r "bracketed list terminated by parenthesis")
+                  (.readFail r "parenthesized list terminated by bracket")))
+              (== what "bytevector") (.failPast r "non-octet found in bytevector")
+              :else (.failPast r "unexpected close bracket")))
           (.next r)
           (when (and seen (== tail nil))
             (.readFail r "expected one item after dot (.)"))
@@ -517,14 +543,19 @@
           (cond
             dot
             (do
+              (when (== what "bytevector")
+                (.failPast r "non-octet found in bytevector"))
               (when (or vector seen (== (len items) 0))
-                (.readFail r "unexpected dot (.)"))
+                (.failPast r "unexpected dot (.)"))
               (.next r)
               (.skipAtmosphere r)
               (let [(values c2 ok3) (.peek r)]
                 (when (not ok3)
                   (.readEof r what))
                 (when (or (== c2 \)) (== c2 \]))
+                  (when (!= c2 end)
+                    (.failPast r (closeError c2)))
+                  (.next r)
                   (.readFail r "expected one item after dot (.)"))
                 (set! tail (.datum r what))
                 (set! seen true)))
@@ -603,7 +634,7 @@
                     (let [(values p ok3) (.next r)]
                       (when (not (and ok3 (== p \()))
                         (return (.readFail r "invalid syntax #~av~a" n (Str t)))))))
-                (let [(values items _) (.seq r true "vector")]
+                (let [(values items _) (.seq r true "vector" \))]
                   (when (> (conv int64 (len items)) n)
                     (return (.readFail r "too many vector elements supplied" )))
                   (let [^any fill (conv any (conv int64 0))]
@@ -638,7 +669,7 @@
           (return (.readGensym r))))
       (case [\(]
         (.next r)
-        (let [(values items _) (.seq r true "vector")]
+        (let [(values items _) (.seq r true "vector" \))]
           (return (NewVector items))))
       (case [\\]
         (.next r)
@@ -690,7 +721,7 @@
         (let [(values p ok2) (.peek r)]
           (when (and ok2 (== p \())
             (.next r)
-            (let [(values items _) (.seq r true "bytevector")
+            (let [(values items _) (.seq r true "bytevector" \))
                   bs (make (slice byte) 0 (len items))]
               (for [i 0] (< i (len items)) (inc! i)
                 (let [(values n isInt) (assert int64 (aget items i))]
@@ -702,7 +733,7 @@
         (let [(values p ok2) (.peek r)]
           (when (and ok2 (== p \())
             (.next r)
-            (let [(values items _) (.seq r true "vector")]
+            (let [(values items _) (.seq r true "vector" \))]
               (range [_ x items]
                 (if (== l "vfx")
                   (let [(values _ isInt) (assert int64 x)]
@@ -725,13 +756,16 @@
     (switch c
       (case [\( \[]
         (.next r)
-        (let [(values items tail) (.seq r false "list")]
-          (let [^any end (conv any Null)]
+        (let [^rune closer \)]
+          (when (== c \[)
+            (set! closer \]))
+          (let [(values items tail) (.seq r false "list" closer)
+                ^any end (conv any Null)]
             (when (!= tail nil)
               (set! end tail))
             (return (ListTail items end)))))
       (case [\) \]]
-        (return (.readFail r "unexpected close parenthesis")))
+        (return (.failPast r (closeError c))))
       (case [\"]
         (.next r)
         (return (.readString r)))

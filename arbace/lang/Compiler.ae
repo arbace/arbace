@@ -8341,6 +8341,8 @@
       (field ^:public ^int clinitP)
       (field ^:volatile ^int state)
       (field ^Thread initThread)
+      ;; what a failed initialization left for every later use (failureError, couldNot)
+      (field ^Throwable initError)
       ;; a Clojure fn's class (arbace.lang.AFunction, RestFn): its objects are FnObj
       (field ^:public ^boolean fnClass)
       ;; a record class (Class.isRecord; JCS167)
@@ -8426,10 +8428,10 @@
           (cond
             (== state 2) (return)
             (and (== state 1) (identical? initThread (Thread/currentThread))) (return)
-            (== state 3) (throw (NoClassDefFoundError. (java-str "Could not initialize class " name))))
+            (== state 3) (throw (.couldNot this)))
           (while (== state 1) (.wait this))
           (when (== state 2) (return))
-          (when (== state 3) (throw (NoClassDefFoundError. (java-str "Could not initialize class " name))))
+          (when (== state 3) (throw (.couldNot this)))
           (set! state 1)
           (set! initThread (Thread/currentThread)))
         (try
@@ -8440,12 +8442,32 @@
             (set! state 2)
             (.notifyAll this))
           (catch Throwable e
-            (locking this
-              (set! state 3)
-              (.notifyAll this))
+            (let [r (Klass/failureError e)]
+              (locking this
+                (set! initError r)
+                (set! state 3)
+                (.notifyAll this)))
             (if (instance? Error e)
                 (throw e)
                 (throw (ExceptionInInitializerError. e))))))
+
+      ;; the error a failed initialization leaves for every later use, as HotSpot keeps it (jdk26u baf63fbe4's
+      ;; InstanceKlass::add_initialization_error and java_lang_Throwable::create_initialization_error, read for the behavior,
+      ;; no code copied; class-diff-1223's fault 2, doc/core/SPEC.md §52): an ExceptionInInitializerError of the message
+      ;; Exception C: M [in thread "T"] (C the failure's class, ": M" when it has a message M, T the thread), the failure's stack
+      ;; trace its own; the superclass's failure leaves one in the class as much
+      (method ^:private ^:static failureError ^Throwable [^Throwable e]
+        (let [m (.getMessage e)
+              r (ExceptionInInitializerError. (java-str "Exception " (.getName (.getClass e)) (if (some? m) (java-str ": " m) "")
+                                                        " [in thread \"" (.getName (Thread/currentThread)) "\"]"))]
+          (try (.setStackTrace r (.getStackTrace e)) (catch Throwable _ nil))
+          r))
+
+      ;; a later use of a class whose initialization failed: NoClassDefFoundError, the error the failure left its cause
+      (method ^:private couldNot ^Throwable [this]
+        (let [e (NoClassDefFoundError. (java-str "Could not initialize class " name))]
+          (when (some? initError) (.initCause e initError))
+          e))
 
       ;; the static initializer's run, a frame entered from outside the interpreter (jrt finds
       ;; it by this method's Go frame: queue 416)
