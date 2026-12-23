@@ -168,6 +168,21 @@
       h)
     h))
 
+(defn- meanings
+  "What each instruction of INSNS does by the table T, made once for the same address and the same numbers known there, however often a program is read
+  again (`decoded`'s MADE): {:instance (fn [ADDRESS {CELL NUMBER}]) :put-in (fn [ADDRESS {CELL NUMBER}])}, the second with x87's registers' numbers put in."
+  [t insns]
+  (let [instance (memoize
+                  (fn [a known]
+                    (let [{:keys [insn ops mods next to]} (get insns a)]
+                      (try (m/instance t insn ops mods {:pc a :next next :target (or to :target) :known known})
+                           (catch arbace.lang.ExceptionInfo e (throw (ex-info (str (.getMessage e) " (at " (hex a) ")") (ex-data e))))))))
+        ;; most of a program's x87 instructions are one of a few, their registers' numbers put in
+        simplified (memoize x87/simplified)
+        stackish (when-let [{:keys [of top full]} (:stack t)] (into #{top full} (get (:arrays t) of)))]
+    {:instance instance
+     :put-in (memoize (fn [a known] (let [ss (instance a known)] (if (and stackish (some stackish (tree-seq coll? seq ss))) (simplified ss) ss))))}))
+
 (defn- decoded
   "The instructions with their statements, made when asked for: (fn [ADDRESS] {:ss STATEMENTS :end TRANSFER :next N :insn ...}). LOCAL: {FUNCTION [ADDRESS ...]}, the
   places in a function (an instruction's :in) that a register may hold; a jump through one in it has them as its :local. HOOKS: records
@@ -179,16 +194,10 @@
   address after it is stored in the state's :pc (a signal's context, §44.10). MODE {CELL NUMBER}: the cells of how floats round that nothing sets, with their
   defaults. A cell that the instructions before in the
   block set to a number is that number (an address made in two steps, and so a jump through a register that is a direct one), but at
-  an ENTERED address, which is reached from elsewhere too, and after a call. With a second argument, {CELL NUMBER}, more that is known there (`stacked`)."
-  [t hooks insns entered local mode]
-  (let [;; asked twice where nothing more is known: for what the instructions after it know, and for itself
-        instance (memoize
-                  (fn [a known]
-                    (let [{:keys [insn ops mods next to]} (get insns a)]
-                      (try (m/instance t insn ops mods {:pc a :next next :target (or to :target) :known (into mode known)})
-                           (catch arbace.lang.ExceptionInfo e (throw (ex-info (str (.getMessage e) " (at " (hex a) ")") (ex-data e))))))))
-        ;; most of a program's x87 instructions are one of a few, their registers' numbers put in
-        simplified (memoize x87/simplified)
+  an ENTERED address, which is reached from elsewhere too, and after a call. With a second argument, {CELL NUMBER}, more that is known there (`stacked`).
+  MADE, the `meanings` of INSNS."
+  [made hooks insns entered local mode]
+  (let [instance (fn [a known] ((:instance made) a (into mode known)))
         after (fn [known a]
                 (let [h (get hooks (:insn (get insns a))) ss (cond (nil? h) (instance a known) (= *mutant* :no-result) [])]
                   (if (or (nil? ss) (and (not= *mutant* :known-past-calls) (some #(= 'call (first %)) ss)))
@@ -204,8 +213,6 @@
                                                [(if (and p n (integer? at) (integer? w) (not= *mutant* :put-unknown)) (assoc m c (put-bits p at w n)) m) ls])
                                          [m ls])))
                                    [known {}] ss)))))
-        stackish (when-let [{:keys [of top full]} (:stack t)] (into #{top full} (get (:arrays t) of)))
-        put-in (fn [ss] (if (and stackish (some stackish (tree-seq coll? seq ss))) (simplified ss) ss))
         cache (atom {})
         known-at (fn [a]
                    (loop [b a chain ()]
@@ -242,7 +249,7 @@
                   ;; exit, exit_group: nothing follows (the hooks' :ends, undef-any-1223)
                   :noreturn (when-let [[c ns] (:ends h)] (and (not= *mutant* :exit-goes-on) (contains? ns (get (known-at a) c))))
                   :ss (vec (for [[c v] (:also h)] (if (= v 'next) (list 'set c (:next x)) (list 'undef c)))) :end (list 'host (arity-read h (known-at a))))
-         :else (let [ss (put-in (instance a (into (known-at a) more)))
+         :else (let [ss ((:put-in made) a (into mode (into (known-at a) more)))
                e (last ss)
                e (when ('#{goto br call ret refuse} (first e)) e)
                ;; a return to a number the block itself has made is a jump there: the address it was called with is never known
@@ -348,6 +355,8 @@
         through? (fn [a] (let [[w x switch] (:end (insn a))] (and ('#{goto call} w) (not (integer? x)) (not switch))))]
     (if (or *through* (some through? (mapcat val bs)))
       (let [named (set (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a))
+            ;; the addresses of symbols that a place's statements name, looked for once
+            said (memoize (fn [a] (vec (for [s (:ss (insn a)) n (tree s) :when (and (integer? n) (named n))] n))))
             taken (case *mutant* :any-all-named (into (set places) named) :places-untaken #{} (set places))
             ;; the cases of the functions that symbols name, first: a table's places are not known for cases yet, and each taken for a function would be read
             ;; with all that its switch's loop holds (an interpreter's 85 times). The rounds after it are the same with or without it (mach-read-1223)
@@ -358,7 +367,7 @@
           (let [cands (set (filter #(and (insns %) (not (cases %))) taken))
                 [es bs] (settle (into (set roots) cands))
                 found (into cases (mapcat #(:local (insn %))) (mapcat val bs))
-                taken' (into taken (for [[_ b] bs a b s (:ss (insn a)) n (tree s) :when (and (integer? n) (named n))] n))]
+                taken' (into taken (mapcat said) (mapcat val bs))]
             (if (and (or (= cases found) (= *mutant* :cases-copied)) (= taken taken'))
               {:entries es :bodies bs :indirect true :candidates (set (filter #(and (bs %) (not (found %))) taken)) :insn insn}
               (recur found taken')))))
@@ -383,7 +392,7 @@
   nothing reads, :in the cells wanted before it."
   [insn {:keys [bodies] :as fs} sums entry]
   (let [mine (:out (sums entry))
-        wanted (fn [in a] (if (elsewhere? fs entry a) (after-tail sums mine a) (get in a #{})))
+        wanted (fn [in a] (if (elsewhere? fs entry a) (after-tail sums mine a) (in a)))
         one (fn [in a]
               (let [{:keys [ss end next] :as x} (insn a) [kind f] (callee fs entry end)
                     out (cond (stops? x) #{}
@@ -400,10 +409,14 @@
                              {:ss ss' :in (reduce into (set/difference out (set (mapcat #(case (first %) set [(second %)] undef (rest %) nil) ss')))
                                                   (list* parts (if (= kind :host) #{} (reads end)) (map reads ss')))}))]
                 (or (get @*pruned* [a out]) (let [r (make)] (swap! *pruned* assoc [a out] r) r))))
-        b (reverse (get bodies entry))]
-    (loop [in {}]
-      (let [[in' r] (reduce (fn [[in r] a] (let [o (one in a)] [(assoc in a (:in o)) (assoc r a o)])) [in {}] b)]
-        (if (= in in') r (recur in'))))))
+        b (vec (reverse (get bodies entry)))]
+    ;; the least solution, from the last instruction to the first; one is gone over again only when more is wanted at a place it asked about
+    (loop [in {} r {} askers {} todo (into (sorted-set) (range (count b)))]
+      (if-let [i (first todo)]
+        (let [a (b i) asked (volatile! #{}) {w :in :as o} (one (fn [g] (vswap! asked conj g) (get in g #{})) a)
+              askers (reduce #(update %1 %2 (fnil conj #{}) i) askers @asked) todo (disj todo i)]
+          (recur (assoc in a w) (assoc r a o) askers (if (or (= w (get in a #{})) (= *mutant* :flow-once)) todo (into todo (askers a)))))
+        r))))
 
 (defn- settled
   "The least values of the graph CALLS {E #{F ...}} by (STEP VALUES E), each asked again when one it calls has changed, a callee before its callers
@@ -462,6 +475,9 @@
   (let [{:keys [of top full]} (:stack t) taken (sort candidates) regs (get (:arrays t) of) size (count regs) number (zipmap regs (range)) all (sort (keys bodies))
         ;; whether it has to do with the stack at all
         touches (memoize (fn [a] (boolean (some #{top full} (tree-seq coll? seq (:ss (insn a)))))))
+        ;; the instruction where S is known: one that has nothing to do with the stack is what it is without, and is not made again
+        said (memoize (fn [a] (let [[w :as end] (:end (insn a))] (boolean (or (touches a) (and (not= w 'host) (some #{top full} (tree-seq coll? seq end))))))))
+        with (fn [a s] (if (said a) (insn a s) (insn a)))
         through (fn [a s] (if (touches a)
                             (reduce (fn [m x] (let [m (reduce dissoc m (sets x)) n (when (= 'set (first x)) (known-number (nth x 2)))] (if (and n (#{top full} (second x))) (assoc m (second x) n) m)))
                                     s (:ss (insn a s)))
@@ -476,7 +492,7 @@
                                (when (known? s') (some #(and (= (s' top) (mod (+ (long (s top)) (long %)) size)) (not (holds? s (s top)))) [1 2]))))
         ;; what follows, up to a call: :past when it reads a register that is empty, :returns when it leaves the function without having asked
         follow (fn [a s] (loop [a a s s asked false k 0]
-                           (let [{:keys [end next] :as x} (insn a s) s' (through a s) [w to] end]
+                           (let [{:keys [end next] :as x} (with a s) s' (through a s) [w to] end]
                              (cond (and (touches a) (past? a s s')) :past
                                    (or (stops? x) (= w 'call) (= k 200) (not (known? s'))) :fits
                                    (or (= w 'ret) (and (= w 'goto) (not (integer? to)))) (if (or asked (touches a)) :fits :returns)
@@ -486,20 +502,27 @@
                                   (first (for [n (if (= *mutant* :stack-as-before) [0] [0 1 2]) :let [s (pushed s n) f (follow next s)] :when (or (= *mutant* :stack-as-before) (not= f :past))] (if (= f :returns) {} s))))
                                 {})))
         join (fn [a b] (cond (nil? a) b (or (nil? b) (= *mutant* :stack-first-way)) a :else (into {} (filter (fn [[k v]] (= v (get b k)))) a)))
+        taken? (set taken)
+        holders (reduce (fn [m e] (reduce #(update %1 %2 (fnil conj []) e) m (get bodies e))) {} all)
+        ;; a function is gone over again only when something else arrived at a place in it, or a function it asked about leaves the stack otherwise
         solve (fn [doubted]
-                (let [at (atom (zipmap (if *through* (concat roots taken) roots) (repeat bare))) ends (atom {}) moved (atom true)
-                      arrive (fn [n s] (let [old (get @at n) s (join old s)] (when-not (= old s) (swap! at assoc n s) (reset! moved true))))
+                (let [at (atom (zipmap (if *through* (concat roots taken) roots) (repeat bare))) ends (atom {})
+                      todo (atom (into (sorted-set) (mapcat holders) (keys @at))) askers (atom {})
+                      arrive (fn [n s] (let [old (get @at n) s (join old s)] (when-not (= old s) (swap! at assoc n s) (swap! todo into (holders n)))))
                       enter (fn [f s] (if (= f :any) (run! #(arrive % bare) taken) (arrive f s)))
                       left (fn [f] (if (= f :any) (reduce join nil (map @ends taken)) (get @ends f)))
-                      leave (fn [e s] (let [old (get @ends e) s (join old s)] (when-not (= old s) (swap! ends assoc e s) (reset! moved true))))
-                      on (fn [e s x] (doseq [[n f] (goes-on fs e x)] (if f (do (enter f s) (leave e (left f))) (arrive n s))))]
-                  (while @moved
-                    (reset! moved false)
-                    (doseq [e all a (get bodies e) :let [s (get @at a)] :when s]
-                      (let [{:keys [end next local] :as x} (insn a s) s' (through a s) [k f] (callee fs e end)]
+                      asks (fn [e f] (swap! askers update f (fnil conj #{}) e) (left f))
+                      leave (fn [e s] (let [old (get @ends e) s (join old s)]
+                                        (when-not (= old s)
+                                          (swap! ends assoc e s)
+                                          (when-not (= *mutant* :stack-unreturned) (swap! todo into (concat (@askers e) (when (taken? e) (@askers :any))))))))
+                      on (fn [e s x] (doseq [[n f] (goes-on fs e x)] (if f (do (enter f s) (leave e (asks e f))) (arrive n s))))]
+                  (while (seq @todo)
+                    (doseq [e [(first @todo)] :let [_ (swap! todo disj e)] a (get bodies e) :let [s (get @at a)] :when s]
+                      (let [{:keys [end next local] :as x} (with a s) s' (through a s) [k f] (callee fs e end)]
                         (when-not (stops? x)
-                          (cond (= k :calls) (do (enter f s') (when-let [s (if (doubted a) (expected (if (= f :any) bare s') next) (left f))] (on e s x)))
-                                (= k :tail) (do (enter f s') (leave e (left f)) (when (= f :any) (on e s' x)))
+                          (cond (= k :calls) (do (enter f s') (when-let [s (if (doubted a) (expected (if (= f :any) bare s') next) (asks e f))] (on e s x)))
+                                (= k :tail) (do (enter f s') (leave e (asks e f)) (when (= f :any) (on e s' x)))
                                 (= 'ret (first end)) (leave e s')
                                 :else (on e s' x))))))
                   [@at left]))]
@@ -507,7 +530,7 @@
       insn
       (loop [doubted #{}]
         (let [[at left] (solve doubted)
-              calls (vec (for [e all a (get bodies e) :let [s (get at a)] :when s :let [x (insn a s) [k f] (callee fs e (:end x))] :when (= k :calls)] [a f (if (= f :any) bare (through a s)) (first (goes-on fs e x))]))
+              calls (vec (for [e all a (get bodies e) :let [s (get at a)] :when s :let [x (with a s) [k f] (callee fs e (:end x))] :when (= k :calls)] [a f (if (= f :any) bare (through a s)) (first (goes-on fs e x))]))
               more (into doubted (for [[a f] calls :let [l (left f)] :when (and l (not (known? l)))] a))]
           (if (not= more doubted)
             (recur more)
@@ -521,7 +544,7 @@
                   asked (into {} (for [[a _ s [next another]] calls :when (and next (not another) (doubted a) (seq (expected s next)) (not= *mutant* :stack-unasked))] [next (get at next)]))]
               (memoize
                (fn [a]
-                 (let [x (insn a (get at a {})) bad (for [[c n] (asked a)] (list 'ne 'u64 c n))]
+                 (let [x (with a (get at a {})) bad (for [[c n] (asked a)] (list 'ne 'u64 c n))]
                    (cond-> (update x :ss #(into (vec %) (kept a x))) (seq bad) (update :ss #(into [(list 'trap (reduce (fn [a b] (list 'or 'u64 a b)) bad) (str "at " (hex a) " " stack-why))] %)))))))))))))
 (defn- known-value "The number of an instance's condition whose names stand for the numbers KNOWN, {NUMBER-OF-THE-NAME NUMBER}, or nil." [known e]
   (cond (integer? e) e
@@ -1538,8 +1561,9 @@
           named (into {} (filter #(:named (get (:insns code) (first (val %))))) local)
           ;; text that no function's symbol covers may hold several: its places are one switch's cases only when nothing is called through a register
           whole (into {} (for [[f as] local] [f (if (named f) as (vec (remove #(when-let [n (names %)] (not (str/starts-with? n ".L"))) as)))]))
+          made (meanings t (:insns code))
           read-as (fn [mode local] (loop [entered (into (set roots) (if (= *mutant* :known-everywhere) [] (concat (keys names) places (:entered code))))]
-                      (let [insn (decoded t hooks (:insns code) entered local mode) fs (functions insn code roots)
+                      (let [insn (decoded made hooks (:insns code) entered local mode) fs (functions insn code roots)
                             es (into (set (keys (:bodies fs)))
                                      (for [[_ b] (:bodies fs) a b :let [x (insn a)] g (goes-to x) :when (and (not= g (:next x)) (:prev (get (:insns code) g)))] g))]
                         (if (or (= *mutant* :known-everywhere) (every? entered es)) [insn fs] (recur (into entered es))))))
