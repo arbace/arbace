@@ -50,7 +50,9 @@ exe=$(realpath "$exe") exe_sum=$(sha256sum < "$exe" | cut -d' ' -f1)
 # the unit: the one lowered from this executable, by the sha256 its header's :source names (arbace.kernel.asm.real lower); a unit that
 # names none or another is refused before any case runs
 [ -f "$unit" ] || { echo "core-kernel asm-flat-real: no unit at $unit" >&2; exit 2; }
-unit_sum=$(head -c 4096 "$unit" | head -1 | grep -o ':sha256 "[0-9a-f]\{64\}"' | cut -d'"' -f2)
+# sum-of UNIT: the executable's sha256 the unit's header names, or nothing
+sum-of() { head -c 4096 "$1" | head -1 | grep -o ':sha256 "[0-9a-f]\{64\}"' | cut -d'"' -f2; }
+unit_sum=$(sum-of "$unit")
 [ -n "$unit_sum" ] || { echo "core-kernel asm-flat-real: the unit $unit names no executable by its sha256 (lower it again)" >&2; exit 2; }
 [ "$unit_sum" = "$exe_sum" ] || { echo "core-kernel asm-flat-real: the unit $unit was lowered from the executable $unit_sum, not $exe ($exe_sum)" >&2; exit 2; }
 [ -x "$flat" ] || { echo "core-kernel asm-flat-real: no evaluator at $flat (bin/lib/core/flat-build --ensure)" >&2; exit 2; }
@@ -157,4 +159,20 @@ if [ -n "$first" ]; then
     if [ $v = harness ]; then echo "   ok   control: the expected run missing: $v ($why)"; else echo "   FAIL control: the expected run missing: $v"; bad=1; fi
   fi
 fi
+# the unit's own controls (a51b's F1 on mach-unit-sha-1223): the header as lower writes it is held to EXE, and one that names EXE's sum
+# otherwise than the evaluator reads it, or another sum, is refused: (a) a comment naming it before a header naming another, (b) a header
+# naming none and a comment after it, (c) a key other than :source's holding it, (d) a word ending in :sha256, (e) another sum
+hw=$w/.headers; rm -rf "$hw"; mkdir -p "$hw"
+other=$(printf '%s' "$exe_sum" | tr '0-9a-f' '1-9a-f0')
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" :sha256 "%s"}})\n' "$exe_sum" > "$hw/own"
+printf ';; :sha256 "%s"\n(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" :sha256 "%s"}})\n' "$exe_sum" "$other" > "$hw/a"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out"}}) ;; :sha256 "%s"\n' "$exe_sum" > "$hw/b"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out"} :old {:sha256 "%s"}})\n' "$exe_sum" > "$hw/c"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" w:sha256 "%s"}})\n' "$exe_sum" > "$hw/d"
+printf '(core/unit {:next-id 1 :source {:crop :c :nodes "a.out" :sha256 "%s"}})\n' "$other" > "$hw/e"
+if [ "$(sum-of "$hw/own")" = "$exe_sum" ]; then echo "   ok   control: the header as lower writes it, held to EXE"; else echo "   FAIL control: the header as lower writes it refused"; bad=1; fi
+for k in a b c d e; do
+  if [ "$(sum-of "$hw/$k")" = "$exe_sum" ]; then echo "   FAIL control: a header that does not name EXE as the evaluator reads it ($k) taken for EXE's"; bad=1
+  else echo "   ok   control: a header that does not name EXE as the evaluator reads it ($k) refused"; fi
+done
 exit $bad
