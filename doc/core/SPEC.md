@@ -32052,11 +32052,12 @@ it; a register its record by name).
   | LDXRH | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 135 |
   | LDAXRW | 0 | 0 | 0 | 0 | 0 | 0 | 135 | 135 |
   | LDXRX, STXRX, LDARX, CASX | 0 | 0 | 0 | 0 | 0 | 135 | 135 | 135 |
-- **Refused by name**: `svc`, and MSR of FPCR and FPSR (the default rounding mode alone, no exception flags: §45's rule
+- **Refused by name**: `svc`, and MSR of FPCR (the default rounding mode alone; MSR of FPSR too until §47.12: §45's rule
   for all three sets). **MRS of FPCR reads 0** (CRS23-A8-B22, §47.9): as long as every MSR of FPCR is refused by name, no lowered program
   can hold another value than the 0 Linux starts it with; the day MSR of FPCR is lowered, that row must read the cell. A system register
-  other than NZCV, TPIDR_EL0, DCZID_EL0, FPCR and FPSR has no row, so it is refused. **MRS of FPSR is `undef`** (CRS23-A8-B23,
+  other than NZCV, TPIDR_EL0, DCZID_EL0, FPCR, FPSR and CNTVCT_EL0 has no row, so it is refused. **MRS of FPSR was `undef`** (CRS23-A8-B23,
   §47.9): a function that reads its value, or leaves it to a reader, is refused by name; where nothing reads it, it lowers to nothing.
+  **Amended by §47.12** (crs23-fpsr): FPSR's exceptions are cells, read and written by MRS and MSR; CNTVCT_EL0's MRS is `undef` now.
 
 ### 47.2 How the rows read
 
@@ -32645,6 +32646,53 @@ a refusal is, since an executable of a directory is one program and this host ha
   shift by 0 is pinned unreachable in arm64-unmet.edn.
 - **allmach 32 is not counted**: at -O1 to -O3 its `p32_f4` shifts an int by 62, undefined in C, and the processor prints an address
   that differs at each level. The generator masks it (core-diff-1223).
+
+### 47.12 FPSR's exceptions (CRS23 crs23-fpsr)
+
+Main's ruling (a) of 2026-12-23, amending CRS23-A8-B7 and B23 for FPSR. FPSR's cumulative bits are cells of the table:
+`[flag [IOC DZC OFC UFC IXC IDC QC]]`, with `:float {:mode {} :sticky [IOC DZC OFC UFC IXC IDC QC] :tininess :before}`. They work like
+riscv64's fflags and amd64's FEX: a cell is kept only where the program reads it (`float-cells`), and elsewhere its accruing lowers to
+nothing.
+
+- **The rows.** Every float row accrues what the Arm ARM raises (`accrue`, from `exc`'s mask: NV IOC, DZ DZC, OF OFC, UF UFC, NX IXC):
+  - fadd, fsub, fmul, fnmul, fdiv, fsqrt, fcvt between S and D, scvtf and ucvtf: `exc` of the operation;
+  - fmadd and its kin: `exc` of fma, and IOC for a quiet NaN addend with infinity times zero (FPMulAdd);
+  - fmax, fmin, fmaxnm, fminnm, fcmp, and frint N, Z, M, P, A and I: IOC on a signalling NaN; fcmpe: IOC on any NaN;
+  - fccmp and fccmpe: as fcmp and fcmpe, only when their condition holds;
+  - frintx: IOC on a signalling NaN, IXC when the result is not its operand;
+  - fcvtzs, fcvtzu, fcvtas, fcvtms, fcvtps and their unsigned forms (`cvt-exc`): IOC for a NaN or an integral part out of range, else IXC
+    when inexact (FPToFixed). The fixed-point forms scale exactly, and their own multiply raises nothing.
+- **IDC** is never set: FPCR.FZ is 0, and FZ's MSR stays refused. **QC** is held as a cell. No saturating row on main sets it yet;
+  mach-real-arm64's uqsub and uqxtn will. **FPCR's trap enables** (IOE and the rest) stay refused, since the MSR of FPCR is refused by
+  name.
+- **MRS and MSR of FPSR** read and write the cells (`fpsr`, `fpsr!`). Any other bit reads 0, and a write of one is lost. The judge holds
+  this to the processor: its `:fpsr-rest`, FPSR's bits that no cell holds, must read 0 after every state, MSR's random operands
+  included.
+- **Tininess before rounding** (the Arm ARM's FPRound; x86's and RISC-V's is after). `arbace.kernel.asm.float/*tiny-before*` is bound
+  from the table's `:tininess`, in flat's `program` and in the judge. flat's soft rounding (`rounding-steps`) asks the same question.
+  Control `:tiny-after` for the flat side.
+- **The judge.** It adds a slot of 16 bytes after the Q registers: head loads it and does MSR FPSR, and tail does MRS FPSR and stores it.
+  The drawn states set each of FPSR's bits one time in four, except in an edge turn, which starts clear. MRS's system registers are taken
+  in turn, now five, and MSR draws among NZCV, TPIDR_EL0 and FPSR. The edge turn's floats end with a pair whose product is
+  (1 - 2^-54) times the least normal for D, and (1 - 2^-46) times it for S, exactly: tiny before rounding and not after. Controls:
+  - `tiny-after`: the table's tininess after, caught in UFC;
+  - `fcmpe-quiet`: fcmpe silent on a quiet NaN, caught in IOC;
+  - `cvt-exact`: fcvtzs never inexact, caught in IXC.
+- **The signal's frame** (§44.10). `frame`'s `fpsimd_context` holds the cells at 472 where the program has them, and reads them back after
+  the handler. `:fixed` traps only for FPSR's bits that no cell holds. `context` keeps the sticky cells (main's form, word for word with
+  crs23-mxcsr), and flat's `program` counts a hook's context as a read of them, so that a handler reading its frame sees the exceptions
+  raised before it. Fixtures:
+  - `mach-arm64-sigfpsr.s`: IOC found in the frame, DZC written there and read back; control `:signal-unread`, "ended with 4";
+  - `mach-arm64-sigraised.s`: DZC raised, FPSR never read but by the handler's frame. It failed first, with flat 0 against the processor's
+    2. Control `:signal-floats-unseen`, "ended with 0".
+- **What B23's fixtures read now.** MRS of FPSR defines its register, so they read the virtual counter, CNTVCT_EL0: a new row,
+  `(undef d)`, since no two runs share its value. They keep their verdicts. `mach-arm64-fpsr-live.s` is the old undef-live program, and
+  it now lowers and exits with the processor's 1.
+- **Other copies of the rule** (main's lesson of 2026-12-23):
+  - a64i's FPRound (go/arbace/a64i/fp.ae) detects tininess before rounding, and the meaning judge holds it to the same states;
+  - crt's soft floats (go/arbace/crt/wide.ae, `fpack`) detect it before rounding, and after it only for the x87's formats (`fpackt`);
+  - riscv64's and amd64's tables keep `*tiny-before*` false;
+  - the native road runs the processor's own FPSR.
 
 ## 48. The native emitter's templates, judged as units (CRS23 A9)
 

@@ -89,6 +89,8 @@
 (def ^:private ^:dynamic *cells* "The table's cells, NAME -> TYPE." nil)
 (def ^:private ^:dynamic *kept* "The exceptions' cells that the program reads: there they are cells as any other, no flags." #{})
 (def ^:private ^:dynamic *sticky* "The exceptions' cells, of the table's :float." #{})
+(def ^:private ^:dynamic *tiny-before*
+  "Whether a result is tiny before it is rounded (the table's :float :tininess :before, arm64's; CRS23 crs23-fpsr), else after." false)
 (defn- flag? [c] (and (or (= 'flag (*cells* c)) (*sticky* c)) (not (*kept* c))))
 (defn- wide-cell? [c] (= 'u128 (*cells* c)))
 (defn- context-of "A hook's :context, but the cells the state keeps no word of (`flag?`): the sticky exceptions a program never reads (x87's), as the flags."
@@ -450,7 +452,7 @@
         (let [as (map #(known-value known %) (nnext e))] (when (every? some? as) (m/fold (first e) (second e) as)))))
 
 (defn- undefined-at
-  "The cells but flags that may have no defined value at ENTRY's returns, a row's `undef` among them (arm64's MRS of FPSR), those of INIT
+  "The cells but flags that may have no defined value at ENTRY's returns, a row's `undef` among them (arm64's MRS of CNTVCT_EL0), those of INIT
   at its entry (the flags, or every cell: then the cells it may leave as they came), by the summaries US {F {:undef CELLS :keeps CELLS}}
   of the functions it calls or goes on as: after a call, a cell is undefined that the callee may return so or that was and it may
   leave as it was. With REFUSE?, refuses the function where it reads a cell which may have
@@ -979,7 +981,8 @@
       ['x (list 'sub 'i64 '(add i64 e n) emin)]]
      (cut 'n0 'q0 'half 'rest)
      ;; rounded to P bits it is the least normal number: not below it
-     [['tiny (if (= *mutant* :tiny-before) '(gt i64 nm n0)
+     ;; arm64's before it is rounded (the controls :tiny-before, of the others, and :tiny-after, of arm64)
+     [['tiny (if (not= (or *tiny-before* (= *mutant* :tiny-before)) (= *mutant* :tiny-after)) '(gt i64 nm n0)
                (list 'and 'u64 '(gt i64 nm n0) (no (list 'and 'u64 '(eq i64 (sub i64 nm n0) 1) (list 'eq 'u64 (list 'add 'u64 'q0 (away 'q0 'half 'rest)) (bit-shift-left 1 p))))))]
       ;; all of it falls off
       ['z (list 'if '(gt i64 n 126) w1 'z)] ['n '(if (gt i64 n 126) 126 n)]]
@@ -1075,7 +1078,7 @@
   KEPT, [LOW HIGH) ranges of addresses that a store traps in: the code itself, which this program cannot see changed, and what else is not to be written; FIRST-FN and STATE, the first number of its functions and its state's
   static. A function's caller puts the cells it reads and :ra, the address to return to, in the state."
   [isa t u roots & {:keys [hooks first-fn state places code kept through] :or {first-fn 1 state 0}}]
-  (binding [*cells* (:cells t) *through* (or through *through*) *sticky* (set (:sticky (:float t)))]
+  (binding [*cells* (:cells t) *through* (or through *through*) *sticky* (set (:sticky (:float t))) *tiny-before* (= :before (:tininess (:float t)))]
     (let [{:keys [names] :as code} (assoc (or code (code-of isa u)) :places places)
           _ (when-not (and (seq roots) (every? #(get (:insns code) %) roots)) (refuse :root "no instruction at an entry: " (k/pr-data (vec roots))))
           ;; a symbol's place is entered, and a function's; one found by a cell known to be a number may be a place nothing named
@@ -1096,7 +1099,10 @@
                        (if (and (not= named whole) (register? 'goto) (or (not (register? 'call)) (= *mutant* :always-cases))) (read-as mode whole) first-read)))
           ;; how floats round is known where nothing sets it, and their exceptions are kept only where something reads them
           [insn fs reads-of] (loop [mode (:mode (:float t))]
-                               (let [[insn fs] (read-all mode) insn (if (:stack t) (stacked t insn fs roots) insn) [ms cs] (float-cells t (for [[_ b] (:bodies fs) a b s (:ss (insn a))] s))]
+                               (let [[insn fs] (read-all mode) insn (if (:stack t) (stacked t insn fs roots) insn) [ms cs] (float-cells t (for [[_ b] (:bodies fs) a b s (:ss (insn a))] s))
+                                     ;; a signal's handler reads the exceptions, in its frame (crs23-fpsr; crs23-mxcsr's shape)
+                                     there (when-not (= *mutant* :signal-floats-unseen) (for [[_ b] (:bodies fs) a b :let [[w h] (:end (insn a))] :when (= w 'host) c (:context h)] c))
+                                     cs (into cs (filter (set (:sticky (:float t))) there))]
                                  (if (some #(contains? mode %) ms) (recur (reduce dissoc mode ms)) [insn fs cs])))]
       (binding [*kept* (case *mutant* :exceptions-local #{} :exceptions-always (set (:sticky (:float t))) reads-of)]
         (let [es (vec (sort (keys (:bodies fs))))

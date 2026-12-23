@@ -6,7 +6,7 @@
 	.text
 	.globl	_start
 	.type	_start,@function
-_start:	mrs	x9, fpsr
+_start:	mrs	x9, cntvct_el0
 	bl	f
 	mov	x0, #1
 	mov	x8, #93
