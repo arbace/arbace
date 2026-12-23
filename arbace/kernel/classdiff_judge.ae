@@ -1,5 +1,5 @@
 (ns arbace.kernel.classdiff-judge
-  "class-diff's routes and its judge (doc/core/SPEC.md §51; arbace.kernel.classdiff the generator): a program's class files run
+  "class-diff's routes and its judge (doc/core/SPEC.md §52; arbace.kernel.classdiff the generator): a program's class files run
   on the core (A10, arbace.kernel.jvmeval: lowered to the core and evaluated; A4, arbace.kernel.jvm: each class file's round
   trip byte for byte) and on the JVM crop's runner (arbace.lang.Bytecode), one line a program, and a route's lines held to
   HotSpot's row by row. Apart from the generator, so that a long run never loads a generator being changed.
@@ -14,7 +14,7 @@
                                 lines, the count of reference compared; status 1 when one is a fault or none was compared
   -main controls ROOT WANT GOT DIR LIST...  the judge's own controls: the reference, the route and the host's answer broken
                                 each way must fail by name
-  -main kept ROOT KEPT WANT DIR the kept check (SPEC §51.3): KEPT's programs (repr/jvm's text) on the core and A4, judged against
+  -main kept ROOT KEPT WANT DIR the kept check (SPEC §52.3): KEPT's programs (repr/jvm's text) on the core and A4, judged against
                                 WANT (HotSpot's lines of them), then the judge's controls on that run; DIR its work
   -main planted ROOT KEPT WANT DIR FAMILY MAIN ROWS   under ARBACE_CORE_CONTROL, KEPT's program MAIN alone on the core: a fault
                                 at each of ROWS (i,j,...: the kept program's rows, from 0) and no crash, the family's planted fault caught"
@@ -218,16 +218,25 @@
 
 (defn judge
   "GOT's lines (the core's, or a route's) held to WANT's (HotSpot's), for the programs of the lists (MAIN CLASS... a line): [OK
-  LINES COUNTS]. A fault: a program WANT or GOT lacks, a line of either that is no program's (a route's lines of A4 and of
-  refusals apart), a program twice, a crash on the route (!!), a row that differs, WANT missing or comparing nothing. A program
+  LINES COUNTS]. A fault: a program WANT or GOT lacks, a line of either that is no program's or of no listed one (a route's
+  lines of A4 and of refusals apart), a program twice, a crash on the route (!!), a row that differs, WANT missing or comparing
+  nothing. A program
   HotSpot does not run (!!, or a row of a VerifyError or a ClassFormatError) is the generator's fault, failing the run as much. A
-  program the route refuses by name (A10's !!refused FAMILY) is counted by family, no fault."
+  program the route refuses by name (A10's !!refused FAMILY) is counted by family, no fault. COUNTS holds, under :programs, each
+  program's outcome: :pass, or a map of what else it was ({:host-seed [ROW ...]}, {:refused FAMILIES}, {:refused-rows {ROW
+  FAMILY}}, {:faulty [ROW ...]}, {:crash true}, {:missing true}, {:generator true}, {:reference true}, A4's {:a4 [CLASS RESULT
+  KIND]}, {:a4-refused [CLASS KIND]} and {:kept [CLASS METHOD KIND]}), for the kept check to hold by name (kept-held)."
   [want-path got-path list-paths readings]
   (let [out (volatile! []) c (volatile! {}) say (fn [l] (vswap! out conj l)) cnt (fn [k] (vswap! c update k (fnil inc 0)))
         fault (fn [k l] (cnt k) (say (str "fault " l)))
         want (route-lines want-path) got (route-lines got-path)
-        order (vec (distinct (map first (read-lists list-paths))))
+        lists (read-lists list-paths)
+        order (vec (distinct (map first lists)))
         listed (set order)
+        main-of (into {} (for [[m cs] lists cl cs] [cl m]))
+        per (volatile! (into {} (for [p order] [p {}])))
+        note (fn [p k v] (vswap! per update p merge {k v}))
+        note-a4 (fn [^String cl k v] (vswap! per update-in [(get main-of cl (first (str/split cl #"\$"))) k] (fnil conj []) v))
         bytes (volatile! 0)]
     (cond
       (nil? want) (fault :reference (str "reference: no file " want-path))
@@ -238,38 +247,45 @@
         (doseq [k (:twice want)] (fault :reference (str "reference: " k " twice")))
         (doseq [k (sort (remove listed (keys (:values want))))] (fault :reference (str "reference: " k " is no program of the lists")))
         (doseq [[i l] (:others got)]
-          (cond (re-find #"^a4 \S+ (fail|crash) " l) (fault :a4 (str "A4 " (cut l 400)))
-                (re-find #"^a4 \S+ refused " l) (cnt [:a4-refused (nth (str/split l #" ") 3 "")])
-                (re-find #"^kept " l) (cnt :kept)
-                (re-find #"^(a4|refused) " l) nil
-                :else (fault :crash (str "route line " i " is no program's: " (pr-str (cut l 200))))))
-        (doseq [k (:twice got)] (fault :crash (str "route: " k " twice")))
+          (let [[_ cl r kind :as ws] (str/split l #" ")]
+            (cond (re-find #"^a4 \S+ (fail|crash) " l) (do (fault :a4 (str "A4 " (cut l 400))) (note-a4 cl :a4 (str cl " " r " " kind)))
+                  (re-find #"^a4 \S+ refused " l) (do (cnt [:a4-refused (or kind "")]) (note-a4 cl :a4-refused (str cl " " kind)))
+                  (re-find #"^kept " l) (do (cnt :kept) (note-a4 cl :kept (str cl " " r " " (nth ws 3 ""))))
+                  (re-find #"^(a4|refused) " l) nil
+                  :else (fault :crash (str "route line " i " is no program's: " (pr-str (cut l 200)))))))
+        (doseq [k (:twice got)] (fault :crash (str "route: " k " twice")) (note k :twice true))
+        ;; a program the route ran that no list names (a51b's note 4: the reference's side was checked, the route's not)
+        (doseq [k (sort (remove listed (keys (:values got))))] (fault :crash (str "route: " k " is no program of the lists")))
         (doseq [p order :let [w (get (:values want) p) g (get (:values got) p)]]
           (cond
-            (nil? w) (fault :reference (str "reference lacks " p))
+            (nil? w) (do (fault :reference (str "reference lacks " p)) (note p :reference true))
             (or (str/starts-with? w "!!") (re-find #"(^|\|| )!java\.lang\.(VerifyError|ClassFormatError)" w))
-            (fault :generator (str "generator " p ": HotSpot " (pr-str (cut w 300))))
-            (nil? g) (fault :missing (str p " missing: no line of the route"))
+            (do (fault :generator (str "generator " p ": HotSpot " (pr-str (cut w 300)))) (note p :generator true))
+            (nil? g) (do (fault :missing (str p " missing: no line of the route")) (note p :missing true))
             ;; refused whole: !!refused FAMILY;... and no row (every row ends with |); a line of rows whose first is refused
             ;; (!!refused FAMILY|...) has its other rows compared (the control "route refuses row 0")
             (and (str/starts-with? g "!!refused ") (not (str/includes? g "|")))
-            (do (cnt :refused) (doseq [f (str/split (subs g 10) #";")] (cnt [:refused f])))
+            (do (cnt :refused) (doseq [f (str/split (subs g 10) #";")] (cnt [:refused f])) (note p :refused (subs g 10)))
             :else
             (do
               (cnt :compared) (vswap! bytes + (count w))
               (if (and (str/starts-with? g "!!") (not (str/starts-with? g "!!refused ")))
-                (fault :crash (str p " crash: " (cut g 400)))
+                (do (fault :crash (str p " crash: " (cut g 400))) (note p :crash true))
                 (let [rw (rows w) rg (rows g)
                       ref? (fn [i] (str/starts-with? (str (get rg i)) "!!refused "))
                       differ (filter #(and (not (ref? %)) (not= (get rw %) (get rg %))) (range (max (count rw) (count rg))))
                       ;; a row equal only when HotSpot's value is read as the host makes it (host-readings): host-seed, never equal (the
                       ;; seed's limit: stage 0 lacks NoSuchFieldError, BootstrapMethodError and Klass.init's cause, the checkout has them)
                       mapped? (fn [i] (and (get rw i) (= (host-read readings (get rw i)) (get rg i))))
-                      bad (remove mapped? differ)]
-                  (doseq [i (range (count rg)) :when (ref? i)] (cnt :refused-rows) (cnt [:refused (subs (get rg i) 10)]))
+                      bad (remove mapped? differ)
+                      refs (filter ref? (range (count rg)))]
+                  (doseq [i refs] (cnt :refused-rows) (cnt [:refused-row (subs (get rg i) 10)]))
+                  (when (seq refs) (note p :refused-rows (into (sorted-map) (for [i refs] [i (subs (get rg i) 10)]))))
                   (doseq [i (filter mapped? differ)]
                     (cnt :host-seed-rows)
                     (say (str "host-seed " p " row " i ": hotspot " (pr-str (get rw i)) " route " (pr-str (get rg i)))))
+                  (when (seq (filter mapped? differ)) (note p :host-seed (vec (filter mapped? differ))))
+                  (when (seq bad) (note p :faulty (vec bad)))
                   (cond
                     (seq bad) (do (cnt :faulty)
                                   (doseq [i bad]
@@ -279,18 +295,20 @@
                     :else (cnt :pass)))))))
         (when (zero? (long (get @c :compared 0))) (fault :reference "reference: no line compared"))))
     (let [k @c
-          refused (sort (keep (fn [[x n]] (when (and (vector? x) (= :refused (first x))) (str (second x) " " n))) k))
+          fams (fn [kind] (sort (keep (fn [[x n]] (when (and (vector? x) (= kind (first x))) (str (second x) " " n))) k)))
+          refused (fams :refused) refused-rows (fams :refused-row)
           faults (reduce + 0 (map #(long (get k % 0)) [:reference :missing :crash :faulty :generator :a4]))]
       [(zero? faults)
        (conj @out (str "class-diff: " (count order) " programs; " (get k :compared 0) " lines of reference compared (" @bytes
                        " bytes): " (get k :pass 0) " pass, " (get k :faulty 0) " faulty (" (get k :rows 0) " rows), "
                        (get k :crash 0) " crashed, " (get k :missing 0) " missing, " (get k :refused 0) " refused whole by name"
                        (when (seq refused) (str " (" (str/join ", " refused) ")")) ", " (get k :generator 0) " the generator's, "
-                       (get k :reference 0) " of the reference; " (get k :refused-rows 0) " rows refused by name; " (get k :host-seed 0)
+                       (get k :reference 0) " of the reference; " (get k :refused-rows 0) " rows refused by name"
+                       (when (seq refused-rows) (str " (" (str/join ", " refused-rows) ")")) "; " (get k :host-seed 0)
                        " programs host-seed (" (get k :host-seed-rows 0) " rows), equal only when HotSpot's value is read as the host makes it ("
                        (if (seq readings) (str/join ", " (map first readings)) (or (:note (meta readings)) "the host has no reading: a host-seed row is a fault")) ")"
                        "; A4: " (get k :a4 0) " failed, " (get k :kept 0) " methods kept"))
-       k])))
+       (assoc k :programs (into (sorted-map) (for [[p m] @per] [p (if (empty? m) :pass m)])))])))
 
 (defn- judge-says
   "The judge's lines of WANT GOT LISTS under the host's readings: [OK TEXT]."
@@ -301,9 +319,10 @@
   "The judge's own controls over a run's files WANT GOT LISTS (dir a scratch directory) under the host's readings: the run as it
   is must pass, comparing lines; each planted fault must fail it by its name. The reference's side: its file missing, empty, a
   line of no program's (an error the JVM prints), a program's line dropped, a program's line twice. The route's side: a row
-  changed, a line dropped, a crash, its row 0 refused. The host's side: a host answering that it makes the JVM's classes and
-  causes (no reading) must make the run's host-seed rows faults, so that a reading expires by itself at the next seed (none in
-  the run while the host has readings: FAIL, the control holds nothing). Lines a control, ok or FAIL; [OK LINES]."
+  changed, a line dropped, a crash, its row 0 refused, a line of a program no list names. The host's side: a host answering
+  that it makes the JVM's classes and causes (no reading) must make the run's host-seed rows faults, so that a reading expires
+  by itself at the next seed (none in the run while the host has readings: FAIL, the control holds nothing). Lines a control,
+  ok or FAIL; [OK LINES]."
   [want got lists ^String dir readings]
   (.mkdirs (java.io.File. dir))
   (let [wl (str/split-lines (slurp want)) gl (str/split-lines (slurp got))
@@ -325,7 +344,10 @@
                 false (re-pattern (str p0 " crash"))]
                ;; a refusal of row 0 by name: the line starts as a whole refusal does, and its other rows are still judged
                ["route refuses row 0" want (put "got-row0.txt" (map #(if (= p0 (first (program-line %))) (str p0 " !!refused planted|7|planted|") %) gl))
-                false (re-pattern (str "fault " p0 " row 1"))]]
+                false (re-pattern (str "fault " p0 " row 1"))]
+               ;; a line of a program no list names (a51b's note 4)
+               ["route prints another program" want (put "got-other.txt" (concat gl ["CdNoList_0 1|"])) false
+                #"route: CdNoList_0 is no program of the lists"]]
         lines (for [[nm w g ok? re] cases]
                 (let [[ok text] (judge-says w g lists readings)
                       good (and (= ok ok?) (re-find re text) (or ok? (not (re-find #" 0 lines of reference compared" text)) (re-find #"reference" nm)))]
@@ -352,21 +374,47 @@
     [(and (every? first lines) (first host) (first other)) (conj (mapv second lines) (second host) (second other))]))
 
 
-;; ---- the kept programs (doc/core/SPEC.md §51.3): their class files as repr/jvm's text, HotSpot's lines beside them; a run
-;; of the core on them judged, the judge's own controls on that run, and each family's planted fault on its program
+;; ---- the kept programs (doc/core/SPEC.md §52.3): their class files as repr/jvm's text, HotSpot's lines beside them, each
+;; program's outcome on the core before its classes; a run of the core on them judged and each program's outcome held by name,
+;; the judge's own controls on that run, and each family's planted fault on its program
+
+(defn- kept-forms [^String path]
+  (require 'arbace.kernel)
+  ((resolve 'arbace.kernel/read-forms) (slurp path)))
 
 (defn kept-programs
-  "The kept file's programs, [[MAIN [[CLASS BYTES] ...]] ...] in its order: its forms assembled (repr/jvm), a program each main
-  class (its name before $) with the classes named after it."
+  "The kept file's programs, [[MAIN [[CLASS BYTES] ...]] ...] in its order: its class forms (jvm/class) assembled (repr/jvm), a
+  program each main class (its name before $) with the classes named after it."
   [^String path]
-  (require 'arbace.kernel 'arbace.repr.jvm)
+  (require 'arbace.repr.jvm)
   (let [asm (resolve 'arbace.repr.jvm/assemble)
-        cs (for [f ((resolve 'arbace.kernel/read-forms) (slurp path))] (let [n (str (:this (second f)))] [n (asm f)]))
+        cs (for [f (kept-forms path) :when (and (seq? f) (= 'jvm/class (first f)))] (let [n (str (:this (second f)))] [n (asm f)]))
         main-of (fn [^String n] (first (str/split n #"\$")))]
     (reduce (fn [ps [n b]]
               (let [m (main-of n)]
                 (if (= m (first (peek ps))) (conj (pop ps) (update (peek ps) 1 conj [n b])) (conj ps [m [[n b]]]))))
             [] cs)))
+
+(defn kept-outcomes
+  "The kept file's outcomes, {MAIN OUTCOME} from its forms (class-diff/outcome MAIN OUTCOME), OUTCOME as the judge gives it
+  (:pass, or a map: judge's COUNTS :programs); a program given twice under ::twice."
+  [^String path]
+  (reduce (fn [m [_ p o]] (if (contains? m p) (update m ::twice (fnil conj []) p) (assoc m p o)))
+          {} (filter #(and (seq? %) (= 'class-diff/outcome (first %))) (kept-forms path))))
+
+(defn kept-held
+  "A kept run's programs (the judge's :programs) held to the kept file's outcomes, each by its name, so that a change either way
+  (a pass turned host-seed, refused or kept; a host-seed row turned equal) fails by the program's name: [OK LINES]."
+  [want-oc got-oc]
+  (let [ps (sort (distinct (concat (remove #{::twice} (keys want-oc)) (keys got-oc))))
+        bad (concat (for [p (::twice want-oc)] (str "   FAIL class-diff kept " p ": the kept file gives its outcome twice"))
+                    (for [p ps :let [w (get want-oc p ::none) g (get got-oc p ::none)] :when (not= w g)]
+                      (str "   FAIL class-diff kept " p ": " (if (= g ::none) "not run" (pr-str g)) ", the kept file's "
+                           (if (= w ::none) "none" (pr-str w)))))]
+    (if (seq bad)
+      [false (vec bad)]
+      [true [(str "   ok   class-diff kept: each program's outcome the kept file's (" (count (filter #{:pass} (vals got-oc))) " pass; "
+                  (str/join ", " (for [p ps :let [g (get got-oc p)] :when (not= :pass g)] (str p " " (pr-str g)))) ")")]])))
 
 (defn run-kept
   "The kept programs of path (only, when a set, those) on the core, their lines (MAIN VALUE, A4's and the refusals') to out,
@@ -385,15 +433,33 @@
 
 (defn kept
   "The kept check: the programs of path on the core (A10, and A4 on each class file) against HotSpot's lines (want), judged
-  under the host's readings, then the judge's own controls on that run; dir its work. Lines; [OK LINES]."
+  under the host's readings, each program's outcome held to the kept file's by name (kept-held); then the judge's own controls on
+  that run, and the outcomes' own: a refusal planted into the run (the first program the kept file passes, its row 0 refused by
+  name: the judge passes it, the outcomes must fail by its name); dir its work. Lines; [OK LINES]."
   [root path want ^String dir]
   (.mkdirs (java.io.File. dir))
   (let [got (str dir "/core.txt") lst (str dir "/kept.list")
         n (run-kept root path got lst nil (not= "0" (System/getenv "CLASS_DIFF_A4")))
         rd (host-readings root)
-        [ok lines] (judge want got [lst] rd)
-        [cok clines] (controls want got [lst] (str dir "/controls") rd)]
-    [(and ok cok) (concat [(str "class-diff kept: " n " programs of " path)] lines clines)]))
+        oc (kept-outcomes path)
+        [ok lines k] (judge want got [lst] rd)
+        [hok hlines] (kept-held oc (:programs k))
+        [cok clines] (controls want got [lst] (str dir "/controls") rd)
+        p (first (filter #(= :pass (get oc %)) (map first (read-lists [lst]))))
+        planted (str dir "/controls/got-refused.txt")
+        _ (spit planted (str (str/join "\n" (for [l (str/split-lines (slurp got))]
+                                                (if-let [[q v] (program-line l)]
+                                                  (if (= q p) (str q " " (str/join "|" (assoc (rows v) 0 "!!refused planted"))) l)
+                                                  l)))
+                             "\n"))
+        [pok _ pk] (judge want planted [lst] rd)
+        [rok rlines] (kept-held oc (:programs pk))
+        good (and (some? p) (not rok) (some #(str/starts-with? % (str "   FAIL class-diff kept " p ": ")) rlines))
+        pline (str (if good "   ok   " "   FAIL ") "control kept a refusal planted: "
+                   (if p (str p "'s row 0 refused by name, the judge " (if pok "passes" "fails") ", the outcomes "
+                              (if rok "hold" (str "fail: " (str/trim (subs (first rlines) 8)))))
+                       "the kept file passes no program"))]
+    [(and ok hok cok good) (concat [(str "class-diff kept: " n " programs of " path)] lines hlines clines [pline])]))
 
 (defn planted
   "A family's planted fault (ARBACE_CORE_CONTROL, set by the caller: each namespace reads it as it loads): program main of the
