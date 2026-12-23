@@ -103,6 +103,30 @@
               (and (cmps pred) (= 2 n) (or (contains? #{:eq :ne} pred) (some? signed))) [(list 'cw/B (list (cmps pred) (w a) (w b))) :pure]
               :else nil)))))
 
+(defn- load-op
+  "A scalar load (flat.load) as wai's exec reads it: cw's LoadN (the bytes, unsigned, or wai's trap) converted to the value."
+  [{:keys [attrs args]} [a]]
+  (let [{:keys [ty size signed op memory offset]} attrs off (or offset 0)
+        full ('{i32 4 f32 4 i64 8 f64 8} ty) n (or size full)
+        rd (list (symbol "cw" (str "Load" (* 8 (long (or n 0))))) 'f (or memory 0) a off)
+        mut (= "wasm-load-sign" em/*mutant*)]
+    (when (and full (not op) (= 1 (count args)) (integer? off) (<= 0 off Long/MAX_VALUE) (<= (long n) (long full)))
+      [(list 'lit V :L
+             (cond (= n full) (if (= 4 full) (list 'conv 'uint64 rd) rd)
+                   (and signed (not mut)) (let [w (list 'conv ('{1 int8 2 int16 4 int32} n) rd)]
+                                            (if (= 4 full) (list 'conv 'uint64 (list 'conv 'uint32 (list 'conv 'int32 w))) (list 'conv 'uint64 (list 'conv 'int64 w))))
+                   :else (list 'conv 'uint64 rd)))
+       :call])))
+
+(def ^:private float-ops '{:add "Add" :sub "Sub" :mul "Mul" :div "Div"})
+
+(defn- float-op
+  "f32's and f64's add, sub, mul and div (num.float): the evaluator's own text, corewasm's F32Add to F64Div."
+  [{:keys [attrs args]} [a b]]
+  (let [{:keys [ty op]} attrs g (float-ops op)]
+    (when (and g (= 2 (count args)) (= #{:ty :op} (set (keys attrs))) (contains? '#{f32 f64} ty))
+      [(list 'lit V :L (list (symbol "cw" (str "F" (subs (name ty) 1) g)) (list '.-L a) (list '.-L b))) :pure])))
+
 (defn- gc-own?
   "gc's operations the target writes as calls of wai's twin bodies (the evaluator's own, corewasm's gcOwn) or as a few Go lines
   (ref.is_null, ref.eq, ref.as_non_null: wai's leaves), with one result."
@@ -145,6 +169,11 @@
           core.select (let [[a b c] es] [(list 'cw/Sel (list 'cw/Truth c) a b) :pure])
           num.int (num-int o es)
           num.cmp (num-cmp o es)
+          flat.load (load-op o es)
+          num.float (float-op o es)
+          bound.handle (when (= 1 (count (:args o))) (cond (= {:to :extern} attrs) [(list (quote cw/ExternOf) (first es)) :pure]
+                                                           (= {:to :any} attrs) [(list (quote cw/AnyOf) (first es)) :pure]))
+          obj.array-get (when (= :table (:of attrs)) [(list (quote cw/TableGet) (quote f) (:table attrs 0) (first es)) :call])
           nil)
         (when (gc-own? o) (gc-op o es)))))
 
@@ -338,6 +367,8 @@
       (let [one? (and (= 1 (count res)) (empty? regs))]
         (cond
           (seq regs) (refuse "no rule for " (:nm o))
+          (and (= (quote obj.array-set) op) (= :table (:of attrs)))
+            (let [[ss [a b] _ env] (mc/take-args env args :now)] (stmt (conj ss (list (quote cw/TableSet) (quote f) (:table attrs 0) a b)) env))
           (and (contains? (quote #{obj.set obj.array-set}) op) (or (= (quote obj.set) op) (not= :table (:of attrs))))
             (let [[ss [a b c] _ env] (mc/take-args env args :now) t (tid (:typeidx attrs 0))]
               (stmt (conj ss (if (= 'obj.set op) (list '.StructSet 'm a t (:field attrs 0) b) (list '.ArraySet 'm a t (list 'cw/Idx b) c))) env))
@@ -397,8 +428,9 @@
 (def ^:private own-mutants
   "The target's own faults (MANAGEDC_MUTANT), each one the run must find: wasm-k32 an i32 constant one more; wasm-any-tag a catch
   that takes every exception (its tag not tested); wasm-ref-bare an exnref of the exception without its values (a throw_ref of it
-  drops the payload); wasm-direct-base a direct call whose callee's frame is one slot above its arguments."
-  #{"wasm-k32" "wasm-any-tag" "wasm-ref-bare" "wasm-direct-base"})
+  drops the payload); wasm-direct-base a direct call whose callee's frame is one slot above its arguments;
+  wasm-load-sign a narrow signed load read unsigned."
+  #{"wasm-k32" "wasm-any-tag" "wasm-ref-bare" "wasm-direct-base" "wasm-load-sign"})
 
 (def ^:private imports '[^:alias [cw "arbace/corewasm"] [wai "arbace/wai"]])
 

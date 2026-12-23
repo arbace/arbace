@@ -25015,18 +25015,38 @@ an export's invocation, a table's indirect call.
   and `_fixed`, `array.get` and `_s`/`_u`, `array.set`, `array.len`, `ref.i31`, `i31.get_s`/`_u`, `ref.test` without null and
   `ref.cast` to a nullable type, each a call of the same body the evaluator's step calls (`wai.StructNew`, `ArrayGet`,
   `I31Get`, `RefTest` and the rest).
-- **ref.is_null, ref.eq and ref.as_non_null are a few Go lines** (wasm-managed-exc-1223): a test of the reference's `H`
-  (`cw.Null`), a comparison of two `wai.V`, and `cw.NonNull`, which traps with wai's text, "null reference".
-- **gc's other instructions are the evaluator's step** (the next bullet), as at wasm-gc-1223's tip (the reader's count of
-  the evaluator's steps run from compiled code over the gc list, rv-wasm-gc-2's m1, less the three above):
-  `any.convert_extern` and `extern.convert_any` (`bound.handle`), `array.new_data` and `_elem` (`obj.array-new :from`),
-  `array.copy`, `array.fill`, `array.init_data` and `_elem` (`obj.array-copy`), the tables' `get`, `set`, `size`, `copy`, `fill`
-  and `init` (`obj.array-* :of :table`), the descriptors' forms (`:desc`), and a primitive's call (`core.call-indirect :via
-  :prim`).
-- **Every other operation is the evaluator's step.** The floats, the memory, the tables, the conversions and the leaves are
-  loaded once, at the package's `init`, from the operation's text by corewasm's own loader (`cw.NewOp`). They are run with
-  their operands in the scratch frame (`Op.Run`). So the compiled side has no second text of an instruction the evaluator
-  owns (CR11-W52).
+- **A few Go lines of their own, by one rule** (wasm-managed-exc-1223; the rule, through the coordinator, 2026-12-23: an
+  operation whose body is a few Go lines without a loop gets them, and a bulk operation stays the evaluator's step, its call
+  lost in its loop):
+  - `ref.is_null`, `ref.eq` and `ref.as_non_null` (`obj.is :null`, `obj.eq`, `obj.cast :non-null`): a test of the
+    reference's `H` (`cw.Null`), a comparison of two `wai.V`, and `cw.NonNull`, which traps with wai's text, "null
+    reference";
+  - `table.get` and `table.set` (`obj.array-get` and `-set :of :table`): `cw.TableGet` and `cw.TableSet`, which the
+    evaluator's own steps (corewasm's `tableOp`) call too, one text;
+  - `any.convert_extern` and `extern.convert_any` (`bound.handle :to :any` and `:to :extern`): `cw.AnyOf` and `cw.ExternOf`,
+    wai's exec's text over its mark (`wai.X_rExt`);
+  - the scalar loads (`flat.load` at `i32`, `i64`, `f32` and `f64`, narrow and full; not `v128`, not the atomics):
+    `cw.Load8` to `Load64`, the bytes through wai's own access (`X_at`, its trap), converted as wai's exec converts each
+    load. That is a second text of exec's conversions, held to it by managed-wasm-own.wast and the memory scripts' rows;
+  - f32's and f64's `add`, `sub`, `mul` and `div` (`num.float`): corewasm's `F32Add` to `F64Div`, which the evaluator's
+    `floatBin` returns too, one text, the canonical NaN (CR11-W19 (c)) included.
+  `ref.test` and `ref.cast` with their null forms (`obj.is` and `obj.cast` of a `(ref null T)`) were the twin bodies' already.
+  The rule's candidates not written yet: `table.size`, the scalar stores, f32's and f64's `min`, `max`, `copysign`, their
+  comparisons and `num.math`, and the conversions.
+  The rows: test/core/kernel/managed-wasm-own.wast (each of them, the traps' texts, the generated NaN), 38 rows, all passing
+  and 0 other than the evaluator's, its mutant `wasm-load-sign` (a signed narrow load read unsigned) 5 other verdicts, a
+  control of `managed-wasm sample`; f32.wast, f64.wast, table_get.wast, table_set.wast, address.wast, load.wast, memory.wast
+  and ref_null.wast, 5615 rows, all passing on the evaluator and 0 other on the compiled side. The measure (2026-12-23,
+  load about 13, 3 interleaved rounds): a loop of 3,000,000 turns over a narrow load, an f32 load, f32's mul and add and f64's
+  div, compiled 0.063, 0.066, 0.071 s, wai 0.209, 0.224, 0.216 s, the evaluator 0.265, 0.308, 0.317 s.
+- **gc's other instructions are the evaluator's step** (the next bullet): `array.new_data` and `_elem` (`obj.array-new
+  :from`), `array.copy`, `array.fill`, `array.init_data` and `_elem` (`obj.array-copy`), the tables' `size`, `copy`, `fill`
+  and `init` (`obj.array-len` and `-copy :of :table`), the descriptors' forms (`:desc`), and a primitive's call
+  (`core.call-indirect :via :prim`).
+- **Every other operation is the evaluator's step.** The floats, the memory, the tables, the conversions and the leaves the
+  lists above leave out are loaded once, at the package's `init`, from the operation's text by corewasm's own loader
+  (`cw.NewOp`). They are run with their operands in the scratch frame (`Op.Run`). So the compiled side has no second text of
+  an instruction the evaluator owns (CR11-W52), the loads' conversions apart (above).
 - **A call** of a function of the same unit (a `core.call` past the imports) is direct (CR11-W56): its arguments put in the
   callee's frame (`cw.Put`), then `wai.Machine.Direct` with the callee's `nI`. Any other call goes through `cw.Call`, or
   `cw.Tail` for a tail call, with wai's own calling convention. Its callee is `cw.Fn`, `cw.Indirect` (a table's, with its type
