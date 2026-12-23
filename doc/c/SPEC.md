@@ -664,8 +664,17 @@ name, or in the specifiers and after the name) ci takes the last as attrs-of lis
 `destructor` or `section` in parentheses that hold a function's parameter list too (`int (__attribute__((alias("g"))) f(void));`,
 gcc gives f the alias), "the attribute alias in the parentheses around a function's declarator" (test/c/judge/refused-277/).
 An attribute of the declaration after a `*` next to the name (`extern int *__attribute__((alias("x"))) p;`) is the declaration's
-since 870's review F1. **Kept and printed, but ignored by ci without a word:** `aligned` and `vector_size` on a bare type name;
-`aligned` on a nameless bit-field (gcc moves the next member past it). ci also accepts two programs gcc refuses: an array element
+since 870's review F1. **Without a name** (c-silent-2-1223; read, printed and dropped before): `aligned` and `vector_size` on a type name
+are the whole type's, a pointer's and an array's too, the last of several `aligned` counting, a lower one than the type's own as well;
+`aligned` on a nameless bit-field moves it and what follows it, the structure's alignment left, and on any bit-field a lower
+alignment than its type's is the field's (test/c/run/aligned-names.c). An enumeration's `aligned` straight after its `}` is ignored, as in gcc, in a type name, a
+typedef, a member and a variable alike; before the type, after a qualifier that follows the `}` or after the declarator it counts; the same
+for each of a list of declarators. C23's spelling there is the reverse: `[[gnu::aligned(8)]]` counts, but beside a `packed` that packs, and `[[gnu::packed]]` is ignored. After a
+structure's or a union's `}` C23's spelling aligns a variant of the type alone (`struct { char a; } [[gnu::aligned(8)]]` has size 1 and alignment 8, its tag 1),
+and `[[gnu::packed]]` is ignored (c-silent-3-1223, test/c/run/attributes-after-body.c; both were taken as GNU's). A
+union's own counts as a structure's (aligned-names.c; the one taken everywhere, the other dropped, before c-silent-2-1223). An enumeration's `packed`
+that an `aligned` precedes (`aligned(8), packed`) is dropped, as in gcc, which warns; before the `aligned` it packs. A type name may begin with an attribute wherever
+one stands (`sizeof(__attribute__((aligned(16))) int)`, `_Generic`, `typeof`, `_Alignas`, a compound literal), not in a cast alone. ci also accepts two programs gcc refuses: an array element
 aligned past its size, and `mode` on an array outside parentheses.
 
 **Calling conventions** (queue 873). ci has one, the C target's own, x86_64's System V. `ms_abi`, and `preserve_none`, which gcc 15.2 does not know and ignores (ci is the stricter there), are refused by name
@@ -2166,10 +2175,12 @@ of a call) is a form there:
   next, so `_Pragma("pop_macro(\"X\")") int x = X;` read the old X in silence): it is executed where the text or a replacement list has
   it, and in a macro's argument after the argument is expanded, as gcc's (test/c/judge/pragma-operator/inline.c). One among the arguments of an invocation that gave tokens is that invocation's text's alone (it was
   printed twice). One the forms hold no place for (its macro gives a declaration's or a statement's tokens too, all of which stand
-  at the invocation; one inside a declaration or an expression) leaves no form, as before, but a `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked. A header's
+  at the invocation; one inside a declaration or an expression) leaves no form, as before, but a `pack` one is refused by name (class `:pragma-operator`): it would lay out the records after it silently unpacked;
+  so are `weak`, `redefine_extname` and `scalar_storage_order` big-endian, which the checker refuses where it sees them (c-silent-2-1223). A header's
   `_Pragma` is its unit's, by the token stream (CS299 (a)), as its `#pragma` lines. test/c/judge/pragma-operator/.
 - A statement-level `c/pragma` (a main-file `#pragma` inside a body, placed by its offset) changes the checker's state from there
-  on, as gcc's pragmas, which are tokens, do (CS290 (a)): `#pragma pack` inside a function lays out the records after it. In ci's
+  on, as gcc's pragmas, which are tokens, do (CS290 (a)): `#pragma pack` inside a function lays out the records after it. In ci's read one among a
+  structure's or a union's members is a `c/pragma` form in its member vector (c-silent-3-1223; dropped before; the print's read still leaves it out). In ci's
   read (`*include-inside*`), the pragmas of a re-entered main file (`MAIN#again`, whose offsets do not tell its copies apart) are
   placed by the token stream instead: the preprocessor hands each to the parser with the next token, and the body's items get a
   `c/pragma` before the item that token starts.
@@ -2710,7 +2721,10 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   gives the child; `si_code`, `si_pid`, `si_status` and the times the host's; two ends while one is pending one signal, the
   first's siginfo; the wait that the child itself ends is answered with it and never `EINTR` (do_wait looks at the children
   again before it looks for a signal); under `SIG_IGN` and `SA_NOCLDWAIT` the child is gone at its end and a wait for it lasts
-  to then and is `ECHILD`. A `vfork` child begins with no pending signal, its parent's kept. The limits: a child's stop and its
+  to then and is `ECHILD`. A `vfork` child begins with no pending signal, its parent's kept.
+  It stops the thread that made it alone, and is a process of its own: descriptors, actions, pending signals, directory, limits and umask are an object each thread
+  points to, put in place when the baton passes to it (crt/spawn's process; c-silent-3-1223, vfork-threads-run: built as recommended, not
+  ruled). A signal sent meanwhile to the thread that waits is delivered as its `clone` returns. A thread made by such a child is refused by name (its `clone` ends the program). The limits: a child's stop and its
   going on raise none (`wait4` sees them under `WUNTRACED` and `WCONTINUED`), and no signal from outside the process reaches
   the program (a child's `kill` of its parent: `getppid` answers 1).
 - **Answers of the process and the host** (crt-silent-1223; each was given in silence, the call answering as if done):
@@ -2723,10 +2737,17 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   (rlimit-set-run), a `vfork` child's its own (child-rlimit-run); a hard limit raised is `EPERM`, as for a program that is not root's.
   `RLIMIT_STACK`'s soft limit from crt's own size up to the hard one is kept and shown, answer 0, since programs raise it before a
   deep recursion (rlimit-stack-run), and binds nothing: a named limit, ci's own bound of calls stays what ends a run. A handler's `si_pid` and `si_uid` are the program's own for `kill`, `tkill` and a `SIGPIPE`
-  (handler-pid-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
+  (handler-pid-run); the four ids are the host's, as whom the files are opened (ids-files-run; they were 0 whoever ran it).
+  `CLOCK_TAI` and `CLOCK_REALTIME_ALARM` are the host's clocks, 10 is none, and a clock that has no sleep says `EOPNOTSUPP`
+  (clocks-kinds-run). `open` gives the host `O_SYNC`, `O_DSYNC`, `O_DIRECT` and `O_NOATIME`, `F_SETFL` `O_APPEND`, `O_DIRECT`
+  and `O_NOATIME`, and a new file's mode its set-id and sticky bits, less the process's umask, which is the caller's at the start as
+  for any process, changed by `umask` alone, given to what the program execs and not left by a `clone`'s child (umask-own-run; it was 022
+  whatever the caller had) (open-given-run; `F_GETFL`
+  showed the flags and the file had none). A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
   closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
   (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_AS`, a
-  `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept) or of a file's mapping `mremap` grew (a copy),
+  `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept), an `mremap` that
+  grows a file's mapping (mremap-file-run; it gave a private copy, zeros past its end),
   `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
   `prlimit64`. The limits: a child process does not get the program's resource limits; under `ci run` a terminal's size is
   asked of the standard input and error alone, the output's writer being ci's own buffer; `tcgetattr` is `ENOTTY`.
@@ -2790,7 +2811,8 @@ arithmetic (Annex F) for `float` and `double`, x87's in software for `long doubl
 The floating environment (`fesetround`, exception flags) is CS34's: round to nearest only (CS34 (a)). `fesetround` of another mode,
 and `fesetenv` of an environment with another rounding, answer -1 and change nothing, as C has a mode that cannot be set
 (7.6.4.2; c-left-3-1223: they answered 0, `fegetround` gave the new mode, and `float`, `double`, `rint`, `nearbyint` and `lrint`
-went on to nearest). `feupdateenv` is musl's, which does not look at `fesetenv`'s answer and gives 0. The software formats have all
+went on to nearest). `feupdateenv` answers as `fesetenv`
+did (arbace.c.run's patch-feupdateenv, c-silent-2-1223): musl's own does not look and gives 0. The software formats have all
 four modes in crt; a unit's own fixture turns them by musl's internal `__fesetround`, no program's name. A native executable's
 two units have the four modes, and its `fesetround` answers 0 for each (arbace.kernel.native.exe). test/c/run/fesetround-refused.c;
 gcc.dg/bitint-31.c, which does not read the answer and asks `_BitInt`'s conversions in each mode, is class `fenv`'s.
@@ -2838,6 +2860,13 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   specifiers stays the member's, and a defined function's result type is the enumeration so packed. `-fshort-enums` is not
   read. Measured from gcc's source, its run owed: `test/c/run/packed-enum.c`.
 - `#pragma pack(n)`, `__attribute__((packed))`, `aligned(n)`, `alignas` change the layout as gcc does.
+  Under `#pragma pack` a bit-field lies from its own first byte, however many units it crosses; a named one aligns the record by its type as far as the pack,
+  `packed` or not; a zero-width one's own `aligned` is not cut to the pack (gcc's update_alignment_for_field; c-silent-2-1223, 174 random records:
+  test/c/run/layouts-random.c). The state is gcc's (c-pragma.cc; c-silent-3-1223, test/c/run/pack-spellings.c): the one in force at a record's `}` lays it
+  out, so a pragma among the members counts and stays after them; `push` alone or with a name keeps the limit, `pop` with a name goes back to its
+  push, `pack(0)` is none, and what gcc warns of and ignores (`pack(3)`, `pack(1+2)`, a macro's name) changes nothing (C++'s front reads it by the same function,
+  arbace.repr.c.pp/pack-step). A bit-field of a type aligned past its size (`typedef int A8 __attribute__((aligned(8)))`) starts at that alignment,
+  each one, unless its width is 8, 16, 32 or 64 and it stands aligned for it (excess_unit_span and layout_decl). C++'s front refuses such a field by name.
 - `__attribute__((ms_struct))` lays a structure out as gcc's documented Microsoft layout (x86 type attributes, `-mms-bitfields`):
   bit-fields share a unit of their type's size only while the types' sizes agree and the next one fits; a new unit at the type's
   alignment (1 when packed, capped by `#pragma pack`); an unnamed bit-field's type aligns the record; a zero-width bit-field ends
