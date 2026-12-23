@@ -174,7 +174,7 @@
   label added before a new that an uninitialized type names where none stands: [items frames]. w the world of its classes."
   [w this-name {:keys [access name desc]} {:keys [max-stack max-locals]} items handlers]
   (let [fail (fn [kind & why] (refuse kind this-name "." name desc ": " (apply str why)))
-        {:keys [insns labels lab n starts block-of] hs :handlers :as bs} (infer/blocks items handlers (= name "<init>") fail)]
+        {:keys [insns labels lab n starts block-of end-of] hs :handlers :as bs} (infer/blocks items handlers (= name "<init>") fail)]
     (when (zero? (long n)) (fail :empty "a Code attribute without instructions"))
     (when-let [i (some #(when (#{'jsr 'ret} (:op %)) %) insns)]
       (fail :jsr "a " (:op i) ", which a class file of version 51 or later cannot hold"))
@@ -189,9 +189,17 @@
           ^objects entries (infer/infer bs {:own this-name :max-stack max-stack :strict? true :fail fail
                                             :locals (start-locals this-name access name desc max-locals)
                                             :join (fn [a b bi] (let [j (join w a b)] (if (vector? j) [:X (str "at " (where bi) ", " (second j))] j)))})
-          _ (dotimes [bi (count starts)]
-              (when (nil? (aget entries bi)) (fail :unreached "no path reaches the code at " (where bi) ": it has no frame")))
-          targets (into (sorted-set) (concat (mapcat #(infer/targets % lab) insns) (map :handler hs)))
+          ;; code no path reaches: nops and an athrow outside every handler's range, what ASM writes in such code's place, throws
+          ;; what is on the stack; any other is refused
+          dead (doall (for [bi (range (count starts)) :when (nil? (aget entries (int bi)))]
+                        (let [i (long (nth starts bi)) e (long (end-of bi))]
+                          (when-not (and (= 'athrow (:op (nth insns (dec e))))
+                                         (every? #(= 'nop (:op (nth insns %))) (range i (dec e)))
+                                         (not-any? #(and (< i (long (:to %))) (> e (long (:from %)))) hs))
+                            (fail :unreached "no path reaches the code at " (where bi) ": it has no frame"))
+                          (aset entries (int bi) {:locals [] :stack [[:A "Ljava/lang/Throwable;"]]})
+                          i)))
+          targets (into (sorted-set) (concat (mapcat #(infer/targets % lab) insns) (map :handler hs) dead))
           fs (mapv (fn [i] (let [{:keys [locals stack]} (aget entries (int (block-of i)))]
                              [(at i) (locals-of locals at) (mapv #(vt-of % at) stack)]))
                    targets)]
