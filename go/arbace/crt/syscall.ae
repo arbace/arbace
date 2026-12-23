@@ -467,6 +467,12 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.sigaction s (conv int a1) a2 a3)))
       (case [14]
         (return (.sigprocmask s (conv int (conv int32 a1)) a2 a3)))
+      (case [127] ; rt_sigpending: the process's pending signals and the thread's own
+        (when (!= a2 8)
+          (return (- eINVAL)))
+
+        (.Store64 (.-M s) a1 (.pendingHere s))
+        (return 0))
       (case [16] ; ioctl: nothing is a terminal; FIONBIO, FIOCLEX and FIONCLEX as fcntl's (RE6: std's read2 sets its pipes
         ;; non-blocking so: its reads and writes answer EAGAIN where they would wait, poll waiting for them: pollReady)
         (let [e (aget (.-fds s) (fdArg a1))]
@@ -619,12 +625,12 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (when (not (.IsThread s (conv int (conv int32 a1))))
           (return (- eSRCH)))
 
-        (return (.raise s (conv int (conv int32 a2)))))
+        (return (.raiseTask s (.taskOf s (conv int (conv int32 a1))) (conv int (conv int32 a2)))))
       (case [234] ; tgkill
         (when (or (!= (conv int32 a1) sysPid) (not (.IsThread s (conv int (conv int32 a2)))))
           (return (- eSRCH)))
 
-        (return (.raise s (conv int (conv int32 a3)))))
+        (return (.raiseTask s (.taskOf s (conv int (conv int32 a2))) (conv int (conv int32 a3)))))
       (case [63] ; uname
         (let [b (make (slice byte) 390)]
           (range [i f (lit (slice string) "Linux" "arbace" "6.18.0" "#1" (.machine s) "(none)")]
@@ -1377,7 +1383,7 @@ pipe_write sends it: its default action ends the program (status 141), a handler
 e85f48d4bc: crt never raised it).
 " ^int64 [^{:tag (* Sys)} s ^int64 r]
   (when (== r (- ePIPE))
-    (.raise s SIGPIPE))
+    (.raiseTask s (.curTask s) SIGPIPE))
 
   r)
 
@@ -2225,18 +2231,48 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
 signal it unblocks delivered): the mask it replaced, and whether a signal was delivered (the wait then -EINTR at once).
 " [^{:tag (* Sys)} s ^uint64 v] :results [uint64 bool]
   (let [old (.-mask s)
-      pend (.-pending s)]
+      pend (.pendingHere s)]
     (.restoreMask s v)
-    (return old (!= (.-pending s) pend))))
+    (return old (!= (.pendingHere s) pend))))
+
+
+(go/method curTask "curTask is the running thread's task, nil before the first clone.
+" ^{:tag (* Task)} [^{:tag (* Sys)} s]
+  (when (== (.-Sched s) nil)
+    (return nil))
+  (.-Cur (.-Sched s)))
+
+
+(go/method pendingHere "pendingHere is the signals pending for the running thread: the process's and its own (rt_sigpending).
+" ^uint64 [^{:tag (* Sys)} s]
+  (when [t (.curTask s)] (!= t nil)
+    (return (bit-or (.-pending s) (.-sigpend t))))
+
+  (.-pending s))
+
+
+(go/method deliverPending "deliverPending delivers the pending signals the running thread does not block, its own first, then the
+process's (Linux's dequeue_signal), lowest first.
+" [^{:tag (* Sys)} s]
+  (let [t (.curTask s)]
+    (for [sig 1] (<= sig 64) (inc! sig)
+      (let [bit (<< (conv uint64 1) (- sig 1))]
+        (when (== (bit-and (.-mask s) bit) 0)
+          (cond
+            (and (!= t nil) (!= (bit-and (.-sigpend t) bit) 0))
+            (do
+              (set! (.-sigpend t) bit-and-not bit)
+              (.deliver s sig))
+
+            (!= (bit-and (.-pending s) bit) 0)
+            (do
+              (set! (.-pending s) bit-and-not bit)
+              (.deliver s sig))))))))
 
 
 (go/method restoreMask "restoreMask makes v the signal mask (SIGKILL and SIGSTOP never blocked), the pending signals it unblocks delivered.\n" [^{:tag (* Sys)} s ^uint64 v]
   (set! (.-mask s) (bit-and-not v (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))
-  (for [sig 1] (<= sig 64) (inc! sig)
-    (let [bit (<< (conv uint64 1) (- sig 1))]
-      (when (and (!= (bit-and (.-pending s) bit) 0) (== (bit-and (.-mask s) bit) 0))
-        (set! (.-pending s) bit-and-not bit)
-        (.deliver s sig)))))
+  (.deliverPending s))
 
 
 ^{:go/end 993} (go/method sigprocmask ^int64 [^{:tag (* Sys)} s ^int how ^uint64 set ^uint64 old]
@@ -2259,11 +2295,7 @@ signal it unblocks delivered): the mask it replaced, and whether a signal was de
 
     (set! (.-mask s) bit-and-not (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1))))
     ;; signals that were pending and are no longer blocked are delivered now
-    (for [sig 1] (<= sig 64) (inc! sig)
-      (let [bit (<< (conv uint64 1) (- sig 1))]
-        (when (and (!= (bit-and (.-pending s) bit) 0) (== (bit-and (.-mask s) bit) 0))
-          (set! (.-pending s) bit-and-not bit)
-          (.deliver s sig))))
+    (.deliverPending s)
 
 
     0))
@@ -2283,7 +2315,31 @@ signal it unblocks delivered): the mask it replaced, and whether a signal was de
       (return 0)) ; discarded, blocked or not
 
     (when (and (!= (bit-and (.-mask s) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
-      (set! (.-pending s) bit-or bit)
+      (if [t (.takerOf s bit)] (!= t nil) ; another thread that does not block it, at its next turn (F5)
+        (set! (.-sigpend t) bit-or bit)
+        (set! (.-pending s) bit-or bit))
+      (return 0))
+
+    (.deliver s sig)
+    0))
+
+
+(go/method raiseTask "raiseTask generates sig for the thread t (tkill, tgkill; nil: the running thread, SIGPIPE's): pending in t when t
+blocks it, else delivered now, on the running thread (a ci program's signal to another thread runs its handler on the sender's).
+" ^int64 [^{:tag (* Sys)} s ^{:tag (* Task)} t ^int sig]
+  (when (or (< sig 0) (> sig 64))
+    (return (- eINVAL)))
+
+  (when (or (== sig 0) (== t nil) (.-exited t) (== (.-Sched s) nil))
+    (return (.raise s sig)))
+
+  (let [bit (<< (conv uint64 1) (- sig 1))
+      h (aget (aget (.-actions s) sig) 0)]
+    (when (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig)))
+      (return 0)) ; discarded, blocked or not
+
+    (when (and (!= (bit-and (.maskOf s t) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
+      (set! (.-sigpend t) bit-or bit)
       (return 0))
 
     (.deliver s sig)

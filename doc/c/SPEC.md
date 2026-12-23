@@ -2502,6 +2502,18 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   and ready in each of select's three sets it is in (3 for one in all three; gcc 15.2 on Linux 7.3.9). A write end with no
   reader is writable, not exceptional; its write raises SIGPIPE before `-1` `EPIPE` (`write`, `writev`), its default action the
   end of the run, status 141, as Linux's pipe_write sends it (pipe-epipe-run).
+- **A signal mask is each thread's** (the review of b0cac56b92, F5; crt held one for the program): the running thread's is
+  `Sys.mask`, the others' kept in their tasks, swapped where the scheduler passes the baton (`pass`); `pthread_create`'s thread
+  starts with its creator's, `sigprocmask` and `pthread_sigmask` change the caller's alone, `execve` and `posix_spawn` hand the
+  caller's to the child, and `ppoll`'s and `pselect6`'s mask is the polling thread's alone (thread-mask-ppoll-run). A signal
+  sent to a thread (`tkill`, `tgkill`, `pthread_kill`) that blocks it stays pending in that thread (`rt_sigpending`: the
+  process's and the thread's own), delivered when the thread unblocks it; a signal of the process (`kill`) the running thread
+  blocks goes to a thread that does not block it, the main thread first (Linux's complete_signal), delivered at that thread's
+  next turn; one every thread blocks stays pending in the process, delivered to the first thread that unblocks it
+  (thread-sigmask-run). The limits: a signal to another thread that does not block it still runs its handler on the sender's
+  thread, and a signal routed to another thread does not interrupt its wait (it runs at the thread's next turn, which a futex
+  wait with no timeout may never reach); `sigsuspend`, `sigwait` and `sigtimedwait` are not crt's (ENOSYS); rv64i's and a64i's
+  threads keep their own mask in their CPU (`SigMask`), per thread already.
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
