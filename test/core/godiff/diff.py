@@ -453,6 +453,17 @@ def cands(ls):
     return out
 
 
+def removed(ls, c):
+    """the lines of ls that c leaves out, or None when c changes a line"""
+    j, gone = 0, set()
+    for k, l in enumerate(ls):
+        if j < len(c) and c[j] == l:
+            j += 1
+        else:
+            gone.add(k)
+    return gone if j == len(c) else None
+
+
 def shrink(a):
     steps, most = int(opt(a, "--steps", "14")), int(opt(a, "--most", "150"))
     what, r = a[0], a[1]
@@ -534,8 +545,14 @@ def shrink(a):
             k += most
         if not got:
             break
-        # the smallest; then the others' cuts one after another are tried in the next step
-        ls = min(got, key=lambda c: sum(map(len, c)))
+        # the cuts that keep the difference, together: all of them, the first half, the first quarter, ...; else the smallest alone
+        cut = [c for c in (removed(ls, c) for c in sorted(got, key=lambda c: sum(map(len, c)))) if c]
+        sets = []
+        while len(cut) > 1:
+            gone = set().union(*cut)
+            sets.append([l for k, l in enumerate(ls) if k not in gone])
+            cut = cut[:len(cut) // 2]
+        ls = min(got + (trial(sets) if sets else []), key=lambda c: sum(map(len, c)))
         say("step %d: %d lines, %d bytes" % (step, len(ls), sum(map(len, ls))))
         open(WORK + "/small-%s.go" % what, "w").write(pre + "\n" + "\n".join(ls) + '\nfunc main() { run(%s, p%s_main) }\n' % (what, what))
     TOOLS.close()
