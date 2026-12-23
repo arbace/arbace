@@ -1490,3 +1490,35 @@ test/gate/gate-reads-test.bash runs bin/gate-tests under strace and compares wha
 - core-inputs-test is a step of its own, core-inputs (test/bin/, :full, seconds): it reads every driver of bin/lib/core/, which change far more often than the gate's scripts, and inside gate-tests each change would run those fifteen minutes again.
 
 Proof on the branch: the whole of gate-reads-test, 14 min 46 s, status 0, the largest process 4.3 GiB. Read by the main session; at the merge core-inputs-test, chain-needs-test, costs-test, the two fail-open tests and bin/gate --plan --full. Owed: gate-tests whole at the final head. For the user: whether core-inputs belongs to the essential gate (a line of CLAUDE.md), and whether pins-no-exec-test becomes a step of its own, as it alone makes gate-tests depend on Python's corpora.
+
+## 2026-12-23 03:59 UTC: Haskell's side of a mixed program is compiled (mc-bound-hs-1223)
+
+The program of five managed languages and C (quintet: Scheme, OCaml, JavaScript, Python, Haskell; doc/core/SPEC.md §36.35) now runs with all five compiled from the core by the managed compiler; until now Haskell's part ran on its evaluator. 2,620 of Haskell's 3,482 closures run compiled, none elsewhere; the 862 never entered are held as a set, not a number. Core, composed and compiled answer with the same bytes.
+
+- A non-author review found no case where the compiled way differs over ten rows of its own: thunks forced across the edge and back, forced in alternation, exceptions that cross twice or more. Its two LOWs are cured (071fef078).
+- One control refused nothing (it split a closure's name at a dot where the name has a slash); found by the author's own proof, cured.
+- Three mutants of Haskell's runtime (no-blackhole, catch-twice, no-depth) are named as owed at each run: no row of quintet reaches them, and new rows of its Haskell file need GHC.
+- The closure of what the managed targets load is held by core-inputs-test, whose step names the group :managedc now.
+
+On the Mac at 071fef078 and here, on amd64, at the merge: bound-build --compiled rc 0, bound-sample quintet compiled rc 0, 111 checks, 0 failed. Owed: generated-check, the steps core-bound-compiled and core-bound-worlds. Decisions CR8-J20 to J24 are built as recommended, not ruled.
+
+## 2026-12-23 04:17 UTC: arm64's exclusive pairs are judged on the processor (crs23-a8b-1223)
+
+A load-exclusive and its store-exclusive now run as one block on an arm64 processor and by the meaning table, in nine kinds of what stands between them (nothing, CLREX, no load before, the store twice, a load, a write outside the reservation's block, and three writes inside it); each kind's outcome is pinned apart from the processor (doc/core/SPEC.md §47.7). 432 blocks, 0 differ; asm-flat-arm64 25 of 25; the whole table 557 records, 0 differ, 46 controls, on the Mac.
+
+- What the architecture leaves to an implementation is refused by name: a store-exclusive to another address or of another size than its load's, and one after a plain write in the reservation's 2 KB block, the largest granule. The first rule refused only a write to the marked bytes; a non-author review showed this processor clearing the monitor for a write 8 bytes away. The alternative, refusing any write between, was not needed.
+- The review also found two kinds that no mutant could fail; the pins are the cure.
+- RISC-V's reserved rounding modes 5, 6 and 7 are illegal, held by five programs.
+
+At the merge on amd64: asm-fp-sample 44, asm-sample 251, 0 failed. Owed: asm-arm64-meaning whole at the final head, on arm64. Decisions CRS23-A8-B18 to B21 are built as recommended, not ruled.
+
+## 2026-12-23 04:20 UTC: c2r-left-1222 lands: C's names stay apart in Rust and Go, effects happen once, and what was dropped is refused
+
+The audit of the plan's finished rows found that C's `self` and `self_` were both printed as `self_`: two C names, one Rust name, no word about it. What came of it (doc/core/SPEC.md §15.6, §14):
+
+- **One maker of names.** Every name c2r makes (temporaries, labels, statics of a block, parts of a string's name) comes from one function in a prefix of its own and is one-to-one of its parts; a lint reads the printed text and refuses a stray one. Over the corpus's names 30,389 C names for Rust and 25,771 for Go give no two of one image. cgo does the same.
+- **Effects once.** `m[i++][0]--` stepped i twice; an effect in an outer index, in a place an update writes and in a compound assignment happens once now, with a fixture of every way from an effect to the object.
+- **Dropped without a word, now refused by name or printed:** an effect in a parameter's size, unnamed parameters, asm labels, weak names, a program's own function that libc's members call.
+- A compound literal of static storage is one object in c2r and cgo; __real__ and __imag__ of a real operand print.
+
+Two non-author reviews, their findings cured. At d8409b7fe9: the compile check of cfacts, cgo and c2r 0 failed; twelve faults of c2r-controls refused, the names proof with its six mutants; rustc's programs equal ci's and gcc's. test/c/run/size-order.c stays refused by c2r by name, as on main. The author's own new fixture c2r-names-own.c failed in the sample until 763881af4c: the Rust front refuses a hosted program with any cleanup handler (a row of its own, rust-front-left-1223), so the guard's name is held by object-path.c, which rustc judges. Owed: c2r-controls, cgo-controls and both samples whole. Decisions 1 to 3 of the author's report are built as recommended, not ruled.
