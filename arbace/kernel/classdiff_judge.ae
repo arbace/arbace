@@ -14,8 +14,11 @@
                                 lines, the count of reference compared; status 1 when one is a fault or none was compared
   -main controls ROOT WANT GOT DIR LIST...  the judge's own controls: the reference, the route and the host's answer broken
                                 each way must fail by name
-  -main kept ROOT KEPT WANT DIR the kept check (SPEC §52.3): KEPT's programs (repr/jvm's text) on the core and A4, judged against
-                                WANT (HotSpot's lines of them), then the judge's controls on that run; DIR its work
+  -main kept ROOT KEPT WANT DIR [KEPT WANT]...  the kept check (SPEC §52.3, §55): the KEPT files' programs (repr/jvm's text)
+                                in one run on the core and A4, judged against their WANT (HotSpot's lines of them), then the
+                                judge's controls on that run; DIR its work
+  -main undone ROOT KEPT WANT DIR   the intervals' own control (SPEC §55): KEPT's programs with arbace.kernel.jvm's lowering
+                                undone (:no-intervals), each row refused by name (kept) at its statement's row, none faulty
   -main planted ROOT KEPT WANT DIR FAMILY MAIN ROWS   under ARBACE_CORE_CONTROL, KEPT's program MAIN alone on the core: a fault
                                 at each of ROWS (i,j,...: the kept program's rows, from 0) and no crash, the family's planted fault caught"
   (:require [arbace.string :as str]))
@@ -49,15 +52,32 @@
 
 (defn- refusal-family [^String why] (or (second (re-find #"refused ([^:\s]+):" why)) "unnamed"))
 
+(defn statement-rows
+  "A program's rows by its statements, {STATEMENT ROW} from its main class's methods (NAME+DESC ...): its statement methods (stI) in
+  their order, the r-th the row r. A whole program's statement I is its row I; a program cut to KEEP (the kept check's, planted's,
+  the shrinker's) has only KEEP's, its statement I the row KEEP puts it at (class-kept-1223's finding: I was taken as the row, so
+  that a refused statement of a cut program marked another's row, or none and read as a fault)."
+  [names]
+  (into {} (map-indexed (fn [r i] [i r]))
+        (sort (distinct (keep #(when-let [[_ i] (re-find #"^st(\d+)\(" (str %))] (Long/parseLong i)) names)))))
+
+(defn- class-methods
+  "The methods of class file b, NAME+DESC each (repr/jvm's symbolic layer)."
+  [^bytes b]
+  (require 'arbace.repr.jvm 'arbace.repr.jvm.full)
+  (let [s ((resolve 'arbace.repr.jvm/symbolic) ((resolve 'arbace.repr.jvm.full/decode) b))]
+    (for [x s :when (and (seq? x) (= 'methods (first x))) [_ {:keys [name desc]}] (rest x)] (str name desc))))
+
 (defn core-value
   "Program MAIN of class files bs ([[NAME BYTES] ...]) on the core: its value; a row of a statement whose method A10 refuses by
-  name made !!refused FAMILY (each refusal printed as a line refused MAIN FAMILY ROW), the whole value !!refused FAMILY;... when
-  a refused method is no statement's; !!THROWABLE when it does not load."
+  name made !!refused FAMILY (each refusal printed as a line refused MAIN FAMILY ROW, the row the statement's, statement-rows),
+  the whole value !!refused FAMILY;... when a refused method is no statement's; !!THROWABLE when it does not load."
   [root mainc bs]
   (require 'arbace.kernel.jvmeval)
   (let [load (resolve 'arbace.kernel.jvmeval/load-classes!)]
     (try (let [r (load root bs)
-               refs (for [[k why] (:refused r)] [(refusal-row (str k)) (refusal-family (str why))])]
+               at (when (seq (:refused r)) (statement-rows (some (fn [[c b]] (when (= c mainc) (class-methods b))) bs)))
+               refs (for [[k why] (:refused r)] [(some-> (refusal-row (str k)) at) (refusal-family (str why))])]
            (doseq [[i f] refs] (println (str "refused " mainc " " f " " (if i i "-"))))
            (if (some (comp nil? first) refs)
              (str "!!refused " (str/join ";" (sort (distinct (map second refs)))))
@@ -396,11 +416,11 @@
             [] cs)))
 
 (defn kept-outcomes
-  "The kept file's outcomes, {MAIN OUTCOME} from its forms (class-diff/outcome MAIN OUTCOME), OUTCOME as the judge gives it
-  (:pass, or a map: judge's COUNTS :programs); a program given twice under ::twice."
-  [^String path]
+  "The kept files' outcomes, {MAIN OUTCOME} from their forms (class-diff/outcome MAIN OUTCOME), OUTCOME as the judge gives it
+  (:pass, or a map: judge's COUNTS :programs); a program given twice, in one file or in two, under ::twice."
+  [paths]
   (reduce (fn [m [_ p o]] (if (contains? m p) (update m ::twice (fnil conj []) p) (assoc m p o)))
-          {} (filter #(and (seq? %) (= 'class-diff/outcome (first %))) (kept-forms path))))
+          {} (filter #(and (seq? %) (= 'class-diff/outcome (first %))) (mapcat kept-forms paths))))
 
 (defn kept-held
   "A kept run's programs (the judge's :programs) held to the kept file's outcomes, each by its name, so that a change either way
@@ -417,11 +437,11 @@
                   (str/join ", " (for [p ps :let [g (get got-oc p)] :when (not= :pass g)] (str p " " (pr-str g)))) ")")]])))
 
 (defn run-kept
-  "The kept programs of path (only, when a set, those) on the core, their lines (MAIN VALUE, A4's and the refusals') to out,
-  their list (MAIN CLASS... a line) to lst."
-  [root path out lst only a4?]
+  "The kept programs of the files paths (only, when a set, those) on the core, their lines (MAIN VALUE, A4's and the refusals') to
+  out, their list (MAIN CLASS... a line) to lst."
+  [root paths out lst only a4?]
   (let [defs (when a4? (require 'arbace.kernel.control) ((resolve 'arbace.kernel.control/defs) root))
-        ps (filter #(or (nil? only) (contains? only (first %))) (kept-programs path))]
+        ps (filter #(or (nil? only) (contains? only (first %))) (mapcat kept-programs paths))]
     (spit lst (apply str (for [[m bs] ps] (str (str/join " " (map first bs)) "\n"))))
     (with-open [w (java.io.FileWriter. ^String out)]
       (doseq [[m bs] ps]
@@ -432,16 +452,21 @@
     (count ps)))
 
 (defn kept
-  "The kept check: the programs of path on the core (A10, and A4 on each class file) against HotSpot's lines (want), judged
-  under the host's readings, each program's outcome held to the kept file's by name (kept-held); then the judge's own controls on
-  that run, and the outcomes' own: a refusal planted into the run (the first program the kept file passes, its row 0 refused by
-  name: the judge passes it, the outcomes must fail by its name); dir its work. Lines; [OK LINES]."
-  [root path want ^String dir]
+  "The kept check: the programs of the kept files (pairs, [[KEPT WANT] ...]) in one run on the core (A10, and A4 on each class
+  file) against HotSpot's lines (their WANTs, one reference), judged under the host's readings, each program's outcome held to its
+  kept file's by name (kept-held); then the judge's own controls on that run, and the outcomes' own: a refusal planted into the run
+  (the first program a kept file passes, its row 0 refused by name: the judge passes it, the outcomes must fail by its name); dir
+  its work. One run, so that every control has what it holds (class-kept's programs, §55, have no host-seed row). Lines; [OK LINES]."
+  [root pairs ^String dir]
   (.mkdirs (java.io.File. dir))
-  (let [got (str dir "/core.txt") lst (str dir "/kept.list")
-        n (run-kept root path got lst nil (not= "0" (System/getenv "CLASS_DIFF_A4")))
+  (let [paths (mapv first pairs)
+        want (if (next pairs)
+               (let [w (str dir "/want.txt")] (spit w (apply str (map (comp slurp second) pairs))) w)
+               (second (first pairs)))
+        got (str dir "/core.txt") lst (str dir "/kept.list")
+        n (run-kept root paths got lst nil (not= "0" (System/getenv "CLASS_DIFF_A4")))
         rd (host-readings root)
-        oc (kept-outcomes path)
+        oc (kept-outcomes paths)
         [ok lines k] (judge want got [lst] rd)
         [hok hlines] (kept-held oc (:programs k))
         [cok clines] (controls want got [lst] (str dir "/controls") rd)
@@ -459,7 +484,7 @@
                    (if p (str p "'s row 0 refused by name, the judge " (if pok "passes" "fails") ", the outcomes "
                               (if rok "hold" (str "fail: " (str/trim (subs (first rlines) 8)))))
                        "the kept file passes no program"))]
-    [(and ok hok cok good) (concat [(str "class-diff kept: " n " programs of " path)] lines hlines clines [pline])]))
+    [(and ok hok cok good) (concat [(str "class-diff kept: " n " programs of " (str/join ", " paths))] lines hlines clines [pline])]))
 
 (defn planted
   "A family's planted fault (ARBACE_CORE_CONTROL, set by the caller: each namespace reads it as it loads): program main of the
@@ -469,7 +494,7 @@
   (.mkdirs (java.io.File. dir))
   (let [got (str dir "/core.txt") lst (str dir "/kept.list")
         ctl (System/getenv "ARBACE_CORE_CONTROL")
-        _ (run-kept root path got lst #{main} false)
+        _ (run-kept root [path] got lst #{main} false)
         [ok lines] (judge want got [lst] (host-readings root))
         faults (set (keep #(when-let [[_ p i] (re-matches #"fault (\S+) row (\d+): .*" %)] (when (= p main) (Long/parseLong i))) lines))
         crash (some #(re-find #"^fault \S+ crash: " %) lines)
@@ -477,6 +502,30 @@
     [good (str (if good "   ok   " "   FAIL ") "control planted " family " " ctl ": " main
                " rows " (str/join "," (sort faults)) " faulty, " (str/join "," rows) " wanted"
                (when crash (str "; " crash)) (when (nil? ctl) "; ARBACE_CORE_CONTROL unset"))]))
+
+(defn undone
+  "The intervals' own control (class-kept-1223, SPEC §55): the programs of the kept file path, each row of which needs its table
+  lowered as intervals, run with arbace.kernel.jvm's lowering undone (*fault* :no-intervals: the tables kept as items again, A10
+  refusing their methods by the family kept): each program's every row refused by name, kept, at the row its statement holds
+  (statement-rows), and none faulty, crashed or passing. dir its work. A line; [OK LINE]."
+  [root path want ^String dir]
+  (.mkdirs (java.io.File. dir))
+  (require 'arbace.kernel.jvm)
+  (let [got (str dir "/core.txt") lst (str dir "/kept.list")
+        n (with-bindings {(resolve 'arbace.kernel.jvm/*fault*) :no-intervals} (run-kept root [path] got lst nil false))
+        [_ _ k] (judge want got [lst] (host-readings root))
+        width (into {} (for [l (str/split-lines (slurp want)) :let [[p v] (program-line l)] :when p]
+                         [p (count (remove empty? (rows v)))]))
+        wanted (fn [p] {:refused-rows (into (sorted-map) (for [i (range (get width p 0))] [i "kept"]))})
+        ps (:programs k)
+        bad (for [[p o] ps :when (not= o (wanted p))] (str p " " (pr-str o)))
+        good (and (pos? (long n)) (= (count ps) n) (empty? bad))]
+    [good (str (if good "   ok   " "   FAIL ") "control kept the intervals undone: " n " programs of " path
+               " under the lowering's :no-intervals, "
+               (if good
+                 (str "each row refused by name (kept): " (str/join ", " (for [[p o] ps] (str p " " (str/join "," (keys (:refused-rows o)))))))
+                 (str "not each row refused by name, none faulty: " (str/join "; " bad))))]))
+
 
 (defn -main [& [cmd & args]]
   (case cmd
@@ -492,14 +541,18 @@
                  (doseq [l lines] (println l))
                  (flush)
                  (System/exit (if ok 0 1)))
-    "kept" (let [[root path want dir] args [ok lines] (kept root path want dir)]
+    "kept" (let [[root path want dir & more] args [ok lines] (kept root (into [[path want]] (map vec (partition 2 more))) dir)]
              (doseq [l lines] (println l))
              (flush)
              (System/exit (if ok 0 1)))
+    "undone" (let [[root path want dir] args [ok line] (undone root path want dir)]
+               (println line)
+               (flush)
+               (System/exit (if ok 0 1)))
     "planted" (let [[root path want dir family main rows] args
                     [ok line] (planted root path want dir family main (mapv #(Long/parseLong %) (str/split rows #",")))]
                 (println line)
                 (flush)
                 (System/exit (if ok 0 1)))
-    (do (binding [*out* *err*] (println "class-diff judge: core ROOT DIR LIST... | stand DIR LIST... | judge ROOT WANT GOT LIST... | controls ROOT WANT GOT DIR LIST... | kept ROOT KEPT WANT DIR | planted ROOT KEPT WANT DIR FAMILY MAIN ROWS"))
+    (do (binding [*out* *err*] (println "class-diff judge: core ROOT DIR LIST... | stand DIR LIST... | judge ROOT WANT GOT LIST... | controls ROOT WANT GOT DIR LIST... | kept ROOT KEPT WANT DIR [KEPT WANT]... | undone ROOT KEPT WANT DIR | planted ROOT KEPT WANT DIR FAMILY MAIN ROWS"))
         (System/exit 2))))

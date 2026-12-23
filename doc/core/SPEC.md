@@ -34441,10 +34441,33 @@ The checks, each failing first on the lowering before this one:
   (34 rows, round 1's readings on mix's other rows; none of them one of the 469), and A4 none kept, none failing. Every one of the
   469 rows is HotSpot's.
 
+### 55.2 The judge's rows of a cut program
+
+A program cut to KEEP (the kept check's, the planted faults', the shrinker's) runs KEEP's statements alone, its row r the r-th of
+them. `core-value` took a refused statement's number (`stI`, or a method the generator named `PREFIXI_K`) as its row: right in a
+whole program, wrong in a cut one, where a refused statement marked another statement's row, or none, its method's
+UnsupportedOperationException then read as a fault rather than a refusal by name (found here: on the lowering before §55.1,
+class-kept's Cdexc_1, KEEP 0,2, gave `:faulty [1]` for st2's refusal, and Cdmix_29, KEEP 5, `:faulty [0]`). Now `statement-rows`
+maps statement I to the position of `stI` among the main class's statement methods (read from its class file through repr/jvm),
+so a refusal marks the row its statement holds. Nothing landed is changed by it: class-diff's kept programs have no refused row,
+and round 1 ran whole programs. Main's word (2026-12-23): built as proposed, the control below failing first.
+
+Two verbs of the judge are new or wider:
+
+- `kept ROOT KEPT WANT DIR [KEPT WANT]...`: several kept files in one run, their references one, each program's outcome held to
+  its own file's (a program given in two files is given twice), so that the judge's controls hold what every file brings (a
+  file with no host-seed row alone leaves the control "the host answers yes" nothing to hold).
+- `undone ROOT KEPT WANT DIR`, the intervals' own control: KEPT's programs, every row of which needs its table lowered as
+  intervals, run with `arbace.kernel.jvm/*fault*` bound to `:no-intervals` (A10 lowers in the judge's thread): each program's
+  every row must be refused by name, `kept`, at its statement's row, and none faulty, crashed or passing. It failed first on the
+  old rows (Cdexc_1 `{:refused-rows {0 "kept", 2 "kept"}, :faulty [1]}`, Cdmix_29 `{:faulty [0]}`: the mutant of the mapping,
+  the statement its own row) and holds with `statement-rows` (Cdexc_1 rows 0,1, Cdexc_84 rows 0,1, Cdmix_29 row 0).
+
 ### 55.4 Decisions (built as recommended, not ruled)
 
 - **CK-1** Intervals only where no nesting holds: (a) a table that nests keeps its nested prompts (**built**); (b) every table as
   intervals. (b) would change every unit with a table (the frozen jar's 807 prompts) and gain no meaning: for a table that nests
   the two give the same rows at every pc. Recommendation: (a).
-- **CK-2** The rows' order within an interval is the table's, the rows' numbers ascending (the lift's own rule for a prompt,
-  §43.3), so that a prompt never needs its rows reordered and the way back holds them as it holds any prompt's.
+- **CK-2** How the sample holds "no code copied": (a) a fixture of many ranges whose instructions it counts lowered once each and
+  whose prompts' rows it counts against the intervals the table's rows cover (**built**); (b) a bound on a unit's size. (a) says
+  what is copied and what is not; (b) passes a unit that copies a little code under its bound. Recommendation: (a).
