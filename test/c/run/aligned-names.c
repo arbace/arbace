@@ -13,6 +13,7 @@
 #define A(n) __attribute__((aligned(n)))
 #define P __attribute__((packed))
 typedef int T A(32);
+typedef int A8 A(8); typedef int A16 A(16); typedef short S8 A(8);
 typedef enum { e1 } A(8) E1; typedef A(8) enum { e2 } E2; typedef enum { e3 } E3 A(8); typedef enum { e4 } const A(8) E4;
 union U1 { char a; } A(8); union A(16) U2 { int a; char b:1; }; typedef union { char a A(2); } A(4) U3;
 typedef enum { p1 } P Q1; typedef enum { p2 } __attribute__((aligned(8), packed)) Q2; typedef enum { p3 } P A(8) Q3; typedef enum A(8) { p4 } P Q4;
@@ -74,6 +75,10 @@ int main(void) {
   ST({ char c; int y:3; int x:3 A(2); char d; }, 4, 4, 3);
   ST({ char c; int y:30; int x:3 A(1); char d; }, 12, 4, 9);
   ST({ char c; int y:20; int :9 A(2); char d; }, 8, 4, 6);
+  /* a type aligned past its size: a field of a machine mode's width stands where the field before it ends if that is aligned for it, before its own aligned */
+  ST({ char c; A8 b:16 A(4); char d; }, 16, 8, 10);
+  ST({ char c; A16 b0:1 A(16); S8 b1:8 A(1); S8 b2:16 A(2); char d; }, 48, 16, 34);
+  ST({ char c; A8 b:8 A(4); char d; }, 8, 8, 5);
 
   AL(union U1, 8); AL(union U2, 16); AL(U3, 4); AL(union { char a; } A(8), 8);
   want("sizeof a union", sizeof(union U1) * 10000 + sizeof(union U2) * 100 + sizeof(U3), 81604);
