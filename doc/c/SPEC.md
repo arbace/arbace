@@ -2535,15 +2535,17 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   as the kernel sets up each frame on the last, so of signals pending together the lowest is taken first and the highest's
   handler runs first; at the handler's return the mask before it again, the pending signals it unblocks delivered; a handler
   left by `longjmp` leaves the mask as it was, as on Linux (an interval timer's expiries during a long handler coalesce, never
-  nested: handler-mask-run, resethand-async-run). Setting an action that ignores a signal (`SIG_IGN`, or a default that
-  ignores it: `SIGCHLD`, `SIGURG`, `SIGWINCH`) discards the signal pending, the process's and every thread's, blocked or not
-  (handler-mask-run; O2). The limits (the reviews of 52a10acebd): a `kill` of the process by a thread that does not block it
-  runs its handler on the sender's thread, where Linux's complete_signal gives it to the main thread whenever the main thread
-  does not block it; a new thread's mask taken from its creator at `clone` is seen by no program through musl, whose
-  `pthread_create` blocks the application's signals around `clone` and whose new thread sets its creator's mask itself before
-  any signal can reach it (thread-create-pending-run passes with the task's mask left empty: f5b); rv64i's and a64i's threads
-  keep their own mask in their CPU (`SigMask`), per thread already. `rt_sigpending` answers the pending signals the caller
-  blocks, as Linux's do_sigpending (no row tells: crt delivers an unblocked pending signal before the call).
+  nested: handler-mask-run, resethand-async-run). A signal generated while its action ignores it (`SIG_IGN`, or a default that
+  ignores it: `SIGCHLD`, `SIGURG`, `SIGWINCH`) is discarded only when its thread neither blocks it nor waits for it in
+  `sigtimedwait` (Linux's sig_ignored: a blocked signal is never ignored), and setting such an action discards the signal
+  pending, the process's and every thread's, blocked or not (sigwait-ignored-run; F4, O2). The limits (the reviews of
+  52a10acebd): a `kill` of the process by a thread that does not block it runs its handler on the sender's thread, where
+  Linux's complete_signal gives it to the main thread whenever the main thread does not block it; a new thread's mask taken
+  from its creator at `clone` is seen by no program through musl, whose `pthread_create` blocks the application's signals
+  around `clone` and whose new thread sets its creator's mask itself before any signal can reach it (thread-create-pending-run
+  passes with the task's mask left empty: f5b); rv64i's and a64i's threads keep their own mask in their CPU (`SigMask`), per
+  thread already. `rt_sigpending` answers the pending signals the caller blocks, as Linux's do_sigpending (no row tells: crt
+  delivers an unblocked pending signal before the call).
 - **Interval timers and pause** (crt-signals-1223; leftovers-1223 row 4, where `alarm` never fired and `pause`, `getitimer`,
   `setitimer`, `sigsuspend`, `sigwait` and `sigtimedwait` answered ENOSYS): `ITIMER_REAL` is kept on the host's clock:
   `setitimer` and `getitimer` as Linux answers them (`EINVAL` for a timeval past its range or another `which`; `NULL` disarms;

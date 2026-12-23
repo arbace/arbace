@@ -159,6 +159,7 @@ the host timer, itGen the count of its arms and itFired the arm whose timer fire
     ^{:tag (* time/Timer)} itTimer
     ^{:tag int64} itGen
     ^{:tag atomic/Int64} itFired
+    ^{:tag uint64 :doc "waitset is the main thread's sigtimedwait set before the first clone (Task.waitset).\n"} waitset
     ^{:tag (array 65 int32) :doc "sigcode is each pending signal's si_code for sigtimedwait's siginfo: SI_USER (0, kill), SI_TKILL (-6, tkill
 and tgkill), SI_KERNEL (0x80, ITIMER_REAL's), the last made pending.
 "} sigcode
@@ -2566,11 +2567,10 @@ posted to the process (post); true when the running thread takes it.
 
 (go/method post "post makes sig pending in the process (ITIMER_REAL's SIGALRM) as Linux's complete_signal chooses its thread: the running
 one when it does not block sig, else another that does not, whose wait is interrupted (Interrupt); true when the running thread
-takes it. A signal ignored is dropped.
+takes it. A signal ignored and not blocked is dropped (ignoredFor).
 " ^bool [^{:tag (* Sys)} s ^int sig]
-  (let [bit (<< (conv uint64 1) (- sig 1))
-        h (aget (aget (.-actions s) sig) 0)]
-    (when (or (== h 1) (and (== h 0) (ignoredByDefault sig)))
+  (let [bit (<< (conv uint64 1) (- sig 1))]
+    (when (.ignoredFor s (.curTask s) sig)
       (return false))
     (set! (.-pending s) bit-or bit)
     (aset (.-sigcode s) sig 0x80)
@@ -2763,7 +2763,12 @@ handler run at the call's end. EINVAL for a size other than 8 or a bad timespec.
         set (bit-and-not (.Load64 m setp) (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1))))
         timed (!= tsp 0)
         ^time/Time deadline (zero time/Time)
-        old (.-mask s)]
+        old (.-mask s)
+        ws (addr (.-waitset s))]
+    (when [t (.curTask s)] (!= t nil)
+      (set! ws (addr (.-waitset t))))
+    (set! @ws set)
+    (defer ((fn [] (set! @ws 0))))
     (when timed
       (let [(values d e) (readTimespec m tsp)]
         (when (!= e 0)
@@ -2895,6 +2900,20 @@ process's (Linux's dequeue_signal), lowest first.
 
 
 
+(go/method ignoredFor "ignoredFor is whether sig is discarded when generated for t (nil: the running thread): its action SIG_IGN or a
+default one that ignores it, and t neither blocks it nor waits for it in sigtimedwait (Linux's sig_ignored: \"Blocked signals are
+never ignored, since the signal handler may change by the time it is unblocked\"; the reading of crt-signals-1223, F4).
+" ^bool [^{:tag (* Sys)} s ^{:tag (* Task)} t ^int sig]
+  (let [h (aget (aget (.-actions s) sig) 0)
+        bit (<< (conv uint64 1) (- sig 1))
+        blocked (bit-or (.-mask s) (.-waitset s))]
+    (when (not (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig))))
+      (return false))
+    (when (!= t nil)
+      (set! blocked (bit-or (.maskOf s t) (.-waitset t))))
+    (return (== (bit-and blocked bit) 0))))
+
+
 ^{:go/end 1014} (go/method raise "raise generates sig for the program itself (kill, tkill, tgkill).\n" ^int64 [^{:tag (* Sys)} s ^int sig]
   (when (or (< sig 0) (> sig 64))
     (return (- eINVAL)))
@@ -2902,10 +2921,9 @@ process's (Linux's dequeue_signal), lowest first.
   (when (== sig 0)
     (return 0))
 
-  ^{:go/breaks [5]} (let [bit (<< (conv uint64 1) (- sig 1))
-      ^{:line 1004} h (aget (aget (.-actions s) sig) 0)]
-    (when (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig)))
-      (return 0)) ; discarded, blocked or not
+  (let [bit (<< (conv uint64 1) (- sig 1))]
+    (when (.ignoredFor s (.curTask s) sig)
+      (return 0)) ; discarded: ignored and not blocked
 
     (when (and (!= (bit-and (.-mask s) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
       (aset (.-sigcode s) sig 0)
@@ -2936,10 +2954,9 @@ the sender and left the target's read waiting).
         (aset (.-sigcode s) sig -6))
       (return r)))
 
-  (let [bit (<< (conv uint64 1) (- sig 1))
-      h (aget (aget (.-actions s) sig) 0)]
-    (when (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig)))
-      (return 0)) ; discarded, blocked or not
+  (let [bit (<< (conv uint64 1) (- sig 1))]
+    (when (.ignoredFor s t sig)
+      (return 0)) ; discarded: ignored and not blocked in t
 
     (aset (.-sigcode s) sig -6)
     (when (and (!= (bit-and (.maskOf s t) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
