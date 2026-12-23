@@ -261,8 +261,9 @@
   (let [[[_ _ [_ bowner bname]] bargs] (bsm i)
         b (str bowner "." bname)
         fam (str "condy " (subs b (inc (.lastIndexOf b "/"))))
+        ;; a primitive constant as the stack holds it (a boolean, char, byte or short an Integer)
         sget (fn [owner] (count! fam :lowered)
-               (emit 'obj.get [] :attrs {:member (str owner "/" nm) :desc desc :static true}))
+               (from-box (emit 'obj.get [] :attrs {:member (str owner "/" nm) :desc desc :static true}) desc))
         cls-of (fn [^String d] (if (str/starts-with? d "L") (cname (subs d 1 (dec (count d)))) (refuse :condy "the type " d)))]
     (case b
       "java/lang/invoke/ConstantBootstraps.nullConstant"
@@ -542,7 +543,9 @@
                "Ljava/lang/Boolean;" "Z" "Ljava/lang/Character;" "C" "Ljava/lang/Byte;" "B" "Ljava/lang/Short;" "S"}
         f (if (prim? from) from (unbox from))]
     (cond
-      (not (prim? to)) v
+      ;; a boolean, char, byte or short to a reference: its own box (the stack's Integer is no Boolean, Character, Byte or
+      ;; Short: LambdaMetafactory boxes by the primitive's type, JLS 5.1.7); the control jvm-box: as it is
+      (not (prim? to)) (if (and (#{"Z" "C" "B" "S"} from) (not (ctl? "jvm-box"))) (to-box v from) v)
       (nil? f) (if (i-kinds to) (norm-i v) v)
       :else (let [v (if (i-kinds f) (norm-i v) v) ft (kind-ty f) tt (kind-ty to)]
               (if (= ft tt) v (emit 'num.conv [v] :attrs {:from ft :ty tt}))))))
@@ -565,7 +568,8 @@
         cargs (when serial (vec (repeatedly (count vs) fresh)))
         rg (region (into (or cargs []) ps)
                    (fn []
-                     (let [actuals (concat (map vector (or cargs vs) cap-ds) (map (fn [p sd id] [(from-box p sd) id]) ps sps ips))
+                     (let [actuals (concat (if cargs (map (fn [c cd] [(from-box c cd) cd]) cargs cap-ds) (map vector vs cap-ds))
+                                           (map (fn [p sd id] [(from-box p sd) id]) ps sps ips))
                            recv? (#{5 7 9} (long kind))
                            [recv actuals] (if recv? [(first actuals) (rest actuals)] [nil actuals])
                            _ (when-not (= (count actuals) (count mps)) (refuse :indy "a lambda of arity " (count actuals) " for " mdesc))
@@ -593,7 +597,7 @@
                                           (seq bridges) (assoc :bridges bridges)))
         (swap! (:serial-entries *m*) conj [[host key] rg])
         (let [o (emit 'obj.new [] :attrs {:class nm})]
-          (doseq [[i v] (map-indexed vector vs)] (emit 'obj.set [o v] :attrs {:member (str nm "/#" i)}))
+          (doseq [[i v cd] (map vector (range) vs cap-ds)] (emit 'obj.set [o (to-box v cd)] :attrs {:member (str nm "/#" i)}))
           o))
       (do (swap! (:lambda-decls *m*) conj (cond-> {:name nm :host host :iface iface :sam [sam-name sam-desc] :params sps :ret sret}
                                             (seq markers) (assoc :markers markers)
@@ -1062,7 +1066,8 @@
    "a4-sync" {:fixture "a4r.ae" :entry ["A4r" "sync" [] []]}
    "a4-bools" {:fixture "a4r.ae" :entry ["A4r" "bools" [] []]}
    "a4-consts" {:fixture "a4r.ae" :entry ["A4r" "consts" [] []]}
-   "a4-five" {:fixture "a4r.ae" :entry ["A4r" "five" [] []]}})
+   "a4-five" {:fixture "a4r.ae" :entry ["A4r" "five" [] []]}
+   "boxes" {:fixture "box.ae" :entry ["Bx" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -1387,7 +1392,8 @@
    "jvm-switch-default" ["plain49" "no case"]
    "jvm-monitor-exit" ["mon" "IllegalMonitorStateException"]
    "jvm-sync-exit" ["a4-sync" "true,true"]
-   "jvm-bool-narrow" ["a4-bools" "1,1,1"]})
+   "jvm-bool-narrow" ["a4-bools" "1,1,1"]
+   "jvm-box" ["boxes" "java.lang.Integer"]})
 
 (defn judge
   "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and
