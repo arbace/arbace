@@ -2261,3 +2261,31 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **crt, C's runtime,** read against Linux and gcc's runs for calls answered silently wrong. Now as Linux or refused by name: the limits (a child's too; the stack's soft limit may be raised up to the hard one, our own call bound staying a named limit), the processor clocks, `MADV_DONTNEED`, `SIGCHLD` and its codes, `wait` among threads, a handler's process id, and `FIONREAD` with the four bytes it writes. Ten new programs, each with gcc 15.2's record and a mutant.
 - **A table of machine-code programs is refused as it is read** when a control stands on a program outside its `:sample`: such a control's program was never built, so it could only fail. Main at 675f69938d had 10 on amd64, 2 on arm64 and 1 on riscv64. Every run plants one in its own table and must see it refused.
 - **At the joined head:** ci-run whole, 186 of 186 interpreted and 186 compiled; the rows of the joined branches on amd64 (52 judged) and arm64's judged by record here (57), 0 failed. Two arm64 rows new in the sample are owed on an arm64 processor.
+
+## 2026-12-23 17:54 UTC: Class files whose exception table has no nesting run on the core (class-kept-1223)
+
+- **What was missing:** 469 of round 1's random class programs had a method kept as repr/jvm's forms, not lowered, because two of its handlers' ranges cross or an outer row stands before an inner one. The JDK's own tests and other compilers write such tables; javac doesn't.
+- **What is done now:** the code is cut at every row's start and end, and each interval holds every row that covers it in the table's order, which is the order HotSpot searches (JVMS 2.10). An instruction is lowered once; only rows are copied. A table that nests keeps its form, so javac's units don't move. SPEC §55.
+- **Kept programs:** three of the 469, with HotSpot's own lines, run here on Java 26 with and without its compiler: byte for byte the recorded ones.
+- **class-diff's judge** gave a refused statement of a cut program another row's name; it marks its own now.
+- **Mutants:** the tables kept again, an interval holding its first row alone, and an interval's rows in reverse. The kept run doesn't see the second in two of its three programs; A4's own check does.
+- **Read by two non-authors**, their findings cured. Judged on the branch: jvm-sample 267, 0 failed; the kept run; one compile check, 58 sources, 0 failed.
+
+## 2026-12-23 17:54 UTC: Random programs of the flat dialect written as itself; C's options that move a layout; stale classes retired (flat-diff-1223, crops-silent-2-1223)
+
+- **flat-diff:** the other random sets reach the flat dialect only through a language's front end: 282 of its operation keys by a census. A generator writes the dialect itself, ten families: odd widths (s7, u33, s48, u63, b), wide integers, and what no front end emits. Six roads judge one another: ci, the evaluator, flatc's Go, and the native emitter off, on and by loop.
+- **Judged:** 3,000 programs by six roads on arm64; on amd64 11 sets of 20 programs by five roads, 0 differ. SPEC §54.
+- **What the kept check pins:** each seed's outcome on each road, what the emitter left to the evaluator, and the row that catches each planted fault. A timeout is no catch any more. One plant, a register not stored, was only ever caught by a timeout and is now said to be uncaught.
+- **On amd64** the kept check passed at the merged head with the lines pinned on arm64 (70 s at a load of 105).
+- **What it doesn't see:** a function that the loader refuses at run time. A non-author showed 29 functions running whole on the evaluator with equal output. native-floor-1223 counts at run time and these roads take it.
+- **C's options:** `-funsigned-bitfields` is modelled, with gcc's rule that a typedef written `signed` stays signed. Options that change a layout or an arithmetic rule and are not modelled are refused by name from one table, for C and C++. The route that runs a program from a list still loses a refused option: c-options-1223 cures it.
+- **Records:** classes of C, C++, Haskell and Java that no non-pass needed any more are gone.
+
+## 2026-12-23 18:14 UTC: Each optimizing pass held to the random programs of the other checks (passes-diff-1223)
+
+- **What it does:** `bin/core-kernel passes-diff LIST` takes units that already exist (MLIR's lowered modules, wasm-diff's units, lowered arm64 executables, c-diff's kept programs) and runs each without passes, with each pass alone, with all, with all in reverse order, and natively. Status, output, the fault's line and stderr must be equal. No new generator.
+- **A thread rule for inline, found on the way:** a loop that waited for another thread through a call could lose that call and never give way. In a unit that can start a thread, no call inside a loop is inlined.
+- **Result:** every row of 86 texts equal; one more text was stopped by hand and has no verdict, and most early runs were made before the check counted the bytes it compares. The sample of six rerun afterwards compared 922 and 19,198 bytes.
+- **Its limits:** the random programs caught none of fold's and sink's planted faults; hand-written shapes do. A generator with those shapes is the next piece (passes-diff-2).
+- **The measure:** all passes together take a third of the operations off the two longer texts and win 24 % and 15 % natively, nothing on the third. The passes stay off by default until the final proofs.
+- **Read by a non-author,** three findings and three notes cured. Not run on amd64 yet: the kept check is in passes-sample.
