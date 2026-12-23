@@ -2206,3 +2206,25 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The records of this processor** were made again on this host (34 cases: Lua 17, minigzip 12, example 2, the three spin programs 1 each); every status, output and file equals the earlier record, the inputs alone name more.
 - **Judged on the branch:** scoped rows of the three processors, 0 failed; the compile check, 53 sources, 0 failed.
 - **Owed at the end of the machine-code series:** one whole run of the flat rows on each processor, and Lua, zlib and the spins lowered once more there.
+
+## 2026-12-23 16:45 UTC: Random programs over the boundary between the crops' languages (bound-diff-1223)
+
+- **What:** `bin/core-kernel bound-diff` (SPEC §53) draws chains of Scheme, OCaml, JavaScript and Python, with C beside them and Haskell's sides dumped by the pinned GHC, that hand each other values of every interface type; each world checks what it got against a literal of its own, changes it and checks what comes back. Seven families: scalars, strings, aggregates, errors, callbacks, handles, depth. The generator is the reference, the refusals and traps by name included.
+- **Found and cured on the way:** OCaml's typer read integer literals past the bounds modulo the width in silence, where ocamlc refuses them, and accepted unknown modifiers; both as ocamlc now, 44 literals and their controls (`test/ocaml/int_literals_test.bash`). A quiet NaN's payload has one spelling, NaN0xBITS, that the printer takes.
+- **Kept:** one seed a family and fourteen Haskell programs, in core-bound's step, drawn again and judged against recorded rows, no build and no run; six planted faults and four mutants of the judge, each caught. Read by a non-author, whose five findings are cured.
+- **Not drawn yet:** a NaN with its sign through Haskell; signaling NaNs. **Known:** a string of a lone surrogate as a name (SPEC §53.5).
+- **Owed at the final proofs:** core-bound whole, and the judges' fixtures of `bin/oi`.
+
+## 2026-12-23 16:54 UTC: Machine code to the core: a cell the state already holds is not given again (mach-speed-2-1223)
+
+- **The cut:** before a call the lowered code hands the callee the registers it reads. A walk over the function now leaves out each one that every way there has already handed over or taken back and not written since. On zlib's example for amd64 the text falls by 14.5% and its lines by 12.4%, with the same output and files; the lowering's time is not settled (one run under load).
+- **Read by a non-author** against a signal's frame, calls through registers, tail calls, a thread's start and longjmp: no case found where a wanted register is left out. The control that leaves every one out ends in a wrong return address.
+- **A dead control found and moved:** `:exceptions-always` had caught nothing on riscv64 since exit was known not to come back (undef-any-1223), because its program read the flags only past its own end. It stands on a program that returns what the flags may hold.
+- **Judged on the branch:** the scoped rows of the three processors, 0 failed.
+
+## 2026-12-23 16:55 UTC: Silent faults of the crops: ci's narrow parameters, Node's listeners, Scheme's print parameters (crops-silent-1223)
+
+- **C:** a parameter with a prototype of 8 or 16 bits is narrowed where the function begins, as the x86-64 convention's callees must when the caller leaves the upper bits; before, ci read the caller's whole value (Rust's i8 into C's int8_t gave 255 for -1).
+- **JavaScript:** `process.on`'s uncaughtException and unhandledRejection listeners are called, with Node's order, statuses and errors; they had been taken and never called. A reader's six cases are cured.
+- **Scheme:** Chez's print-length, print-level, print-vector-length and print-radix were taken and ignored. They are now refused by name where the printer would act on them, and only there: `display` and `format`'s ~a print in full under the three limits, as Chez does. A program that imports (rnrs) and (chezscheme) together sees one `write`; printing with nothing set costs what it did. Two readings by non-authors, their six findings cured.
+- **Owed at the final proofs:** Rust's UI test abi-sysv64-arg-passing, which should pass now and lose its class (ci-param-width).
