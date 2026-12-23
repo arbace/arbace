@@ -896,9 +896,10 @@
 
 (defn- typed-lit
   "A constant's form with its type's suffix (a variadic argument, a method's receiver); a conditional whose every value is a
-  bare constant (`(HUGE ? 1021 : 23) - 21`) the same on each (rustc's E0689; C2R_FAULT cond-lit)."
+  bare constant (`(HUGE ? 1021 : 23) - 21`) the same on each (rustc's E0689; C2R_FAULT cond-lit). A NaN constant's own form, its
+  bits (nan-const; C2R_FAULT nan-lit: the default NaN)."
   [v]
-  (if (and (some? (:c v)) (not= 'bool (:t v)))
+  (if (and (some? (:c v)) (not= 'bool (:t v)) (or (nil? (:nanb v)) (fault? "nan-lit")))
     (let [c (:c v) t (:t v)
           neg (if (float-t? t) (neg? (Math/copySign 1.0 (double c))) (neg? (compare c 0)))
           m (if (float-t? t) (Math/abs (double c)) (let [b (.abs (biginteger c))] (if (< (.bitLength b) 64) (.longValue b) (bigint b))))]
@@ -2487,7 +2488,7 @@
           e (if (and (some? (:c v)) (or (int-t? (:t v)) (float-t? (:t v)))) (typed-lit v) (:e v))]
       ;; no constant of any kind: a fold would lose the statements. C2R_FAULT (test/core/kernel/c2r-effects.c) const-effect: a long
       ;; double's and a complex's kept
-      (assoc (if (fault? "const-effect") v (dissoc v :c80 :cconst :parts :str :et :caddr :lstate))
+      (assoc (if (fault? "const-effect") v (dissoc v :c80 :nanb :cconst :parts :str :et :caddr :lstate))
              :e (apply list 'do (concat stmts [e])) :c nil :fx true))))
 
 (defn- mark-mut! [p]
@@ -3478,11 +3479,13 @@
 (defn- f80-folded
   "818-D3 (the review's H1): an operation of a long double operand the checker folded (a comparison, a conversion, `!`: its
   :value, a long double result's exact :ld where it has one, res-ld), the checker's value as a constant of the operation's
-  type, as ci's builder's const-node takes it; nil where it holds none or a long double takes no part. C2R_FAULT f80-fold-cmp: the exact value at run time (no
+  type, as ci's builder's const-node takes it; nil where it holds none or a long double takes no part, and for a NaN of one operand that
+  is a constant with its bits (:nanb; the checker's value has lost them: conv and negate fold it; C2R_FAULT nan-fold). C2R_FAULT f80-fold-cmp: the exact value at run time (no
   control since item 481: the exact fold and the run time agree)."
   [a args]
   (let [v (cs/undatum (:value a))]
-    (when (and (number? v) (some #(f80-t? (:t %)) args) (not (fault? "f80-fold-cmp")))
+    (when (and (number? v) (some #(f80-t? (:t %)) args) (not (fault? "f80-fold-cmp"))
+               (not (and (float? v) (Double/isNaN (double v)) (= 1 (count args)) (:nanb (first args)) (not (fault? "nan-fold")))))
       (let [t (scalar-t (:c.type a))]
         (cond (f80-t? t) (f80-of v (res-ld a))
               (float-t? t) (lit (double v) t)

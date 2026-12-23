@@ -35530,7 +35530,7 @@ no benchmark. Translation in seconds of the clock, runs in seconds of the proces
 | cgo's Go | 928 to 1,216 | 1.25 | 250 | 5.3 | equal, once cured |
 | c2r's Rust, rustc -O0 and -O2 | refused | | 340 | 2.2, 0.28 | equal; Lua refused `c2r-setjmp` |
 
-QuickJS 2025-09-13 and SQLite 3.50.4's shell are read into nodes with no refusal, 478 s and 3.6 GB, 909 s and 5.2 GB; they are not kept.
+QuickJS 2025-09-13 and SQLite 3.50.4's shell are read into nodes with no refusal, 478 s and 3.6 GB, 909 s and 5.2 GB; they were not run on any road, and are not kept.
 
 Peak memory 2 to 4 GB, cgo's raise of Lua 4.9. cgo leaves 5 of Lua's 1,094 functions to the machine form, each by name.
 
@@ -35544,6 +35544,11 @@ What the programs found, each a class cured with its fixture:
   was not (c2r-str-deref.c). So was an arrow through a statement expression that ends in a variable (c-value-type.c).
 - **A NaN keeps its payload** (asked beside the slice): c2r refused `__builtin_nans` and a payload, cgo's plain functions dropped the
   payload in silence (c-nan-payload.c).
+- **After the review** (c-nan-cast.c): c2r dropped the side effects before a NaN with a payload in silence, and its payload with them
+  (fault `nan-lit`); a cast from or to long double and a negation took the checker's NaN, which has no payload, in both
+  (`nan-fold`); cgo took a long double's sign by comparisons, so `__builtin_fabsl` kept that of -0 and of a NaN (`sign-cmp`).
+  Limits, not cured: the arithmetic of two NaN constants gives the default NaN in ci, cgo and c2r, where gcc gives the first operand;
+  a float's NaN that Rust's `as` converts to a double after an effect loses its payload under rustc's optimizer.
 
 Decisions, built as recommended, not ruled: **CR-3** the kept programs are run by hand alone; **CR-4** the answers are kept as
 digests, made by the pinned gcc, so that a check needs no compiler of C.
