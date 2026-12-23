@@ -1484,11 +1484,16 @@
       (load-classes! root (fixture-classes root name))
       (System/setOut (java.io.PrintStream. out true "UTF-8"))
       (System/setErr (java.io.PrintStream. err true "UTF-8"))
-      (let [m (.getDeclaredMethod (Class/forName (cname main)) "main" (into-array Class [(class (into-array String []))]))
-            st (try (.invoke m nil (object-array [(into-array String [])])) 0
-                    (catch java.lang.reflect.InvocationTargetException x
-                      (.println System/err (str "Exception in thread \"main\" " (.getCause x)))
-                      (when (System/getenv "A10_TRACE") (.printStackTrace (.getCause x) e)) 1))]
+      ;; the main class initialized by Class.forName (since the review's H4, as the JVM's launcher initializes it before main):
+      ;; what its initialization throws is the program's uncaught exception, as main's (JLS 12.4.2: an Error as it is, another
+      ;; in an ExceptionInInitializerError)
+      (let [uncaught (fn [x] (.println System/err (str "Exception in thread \"main\" " x))
+                       (when (System/getenv "A10_TRACE") (.printStackTrace ^Throwable x e)) 1)
+            [c st] (try [(Class/forName (cname main)) nil] (catch Throwable x [nil (uncaught x)]))
+            st (or st
+                   (let [m (.getDeclaredMethod ^Class c "main" (into-array Class [(class (into-array String []))]))]
+                     (try (.invoke m nil (object-array [(into-array String [])])) 0
+                          (catch java.lang.reflect.InvocationTargetException x (uncaught (.getCause x))))))]
         (restore)
         (cond-> {:status st :stdout (.toString out "UTF-8")}
           (pos? (.size err)) (assoc :stderr-first-line (first-line (.toString err "UTF-8")))))
