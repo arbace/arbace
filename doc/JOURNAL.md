@@ -1375,3 +1375,13 @@ Run here at the merge with main: bin/jsi shim --check 49 rows pass, 111 controls
 The one row that failed, own/bun-fetch-backpressure, failed on main's Bun too: at a load of 40 to 60 on 64 processors 4 of 5 runs of main's build and 3 of 5 of the branch's gave "2 connection". The program waited 60 ms from the request for a body that the origin writes in 40 turns; it now waits until the origin has written it, then the 60 ms. 20 of 20 runs pass at the same load, ten on each build.
 
 Decisions D1 to D8 of the branch's report are built as recommended, not ruled.
+
+## 2026-12-23 02:28 UTC: c-order-core-1222 lands: C's plain scalar operands in gcc's order
+
+C leaves the order in which `g + f()` reads g and calls f open. The user ruled on 2026-12-22 (21:29 UTC) that ci, cgo and c2r follow gcc's order for plain scalar operands. c-order-core-1222 (953d113df, the Mac) builds it where it belongs, in ci's builder (arbace/c/build.ae) and in the structured core's own order (arbace.kernel.cstruct), which cgo and c2r follow.
+
+- What gcc 15.2 does was asked, not remembered: four rounds of small programs run here at -O0 and -O2 (data/c-order-core-cure in the queue). A variable is read after a call beside it (`g + f()` 103), a real call result first where the variable is wider (`gd() + z` 4), an assignment's place before its value, a compound assignment's after; a variable length array's size and a comma's left part go before the other operand; compared pointers are swapped as gcc swaps them.
+- Rows: test/c/run/operand-order.c, place-order.c and size-order.c, cstruct-order.c; controls late-mark, cx-late and place-late.
+- **The named limit** (doc/c/SPEC.md §13.3, each line with gcc's answer beside it): what gcc regroups (`g * 2 * f()`, `-g + f()`), and a comma beside an operand that is not a plain scalar variable (six lines, `h() + (f(), g)` among them). gcc moves the comma's left part before the whole other operand there; the core would need a mark of its own.
+
+Reviewed by a non-author; its one MEDIUM (compared pointers read too early beside a comma) is cured with three rows. The proof at 953d113df: ci on the three programs, cstruct-sample, cgo-sample and c2r-sample on the order programs, the compile check of 91 sources, all without a failure; at the landing cstruct-sample and cfacts again. Owed with the final proofs: the records over the run corpora (the review counted 34 units whose text changes, and the later rounds move more), cgo-controls and c2r-controls whole.
