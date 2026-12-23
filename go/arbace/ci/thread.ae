@@ -6,16 +6,21 @@
 ;; the receiver's wake (RE6's first design swapped the bytes at one address: macros/stringify.rs's deadlock).
 (in-ns 'go.arbace.ci) (go/file "thread.go" :doc "ci: threads (doc/c/SPEC.md §6.5; crt's sched.go): musl's __clone as a native starting a goroutine with its own\nThread, and each thread's thread-local objects at addresses of its own (a block made from the objects after the\nstatic initializers).\n" :imports [
     [fmt "fmt"]
+    [os "os"]
 
     [crt "arbace/crt"]])
 
 (go/const "PreemptCalls is the calls a thread makes before it lets the other runnable threads run (a spin loop that\nwaits for another thread without a system call still ends).\n"
   [^{:tag int :val 20000} PreemptCalls 20000])
 
+(go/const "PreemptAtomics is the atomic operations a thread makes with no switch of the calls' budget between before it lets the others\nrun (crt.Mem's AtomicPoint): a loop that spins on an atomic with no call in it still ends; a program's other atomics, fewer\nbetween two switches, never meet it, so its order of threads stays the calls'.\n"
+  [^{:tag int :val 1000000} PreemptAtomics 1000000])
+
 (go/func preempt "preempt counts a call of t and lets the others run when its budget is spent.\n" [^{:tag (* Thread)} t]
   (dec! (.-budget t))
   (when (<= (.-budget t) 0)
     (set! (.-budget t) PreemptCalls)
+    (set! (.-AtomicLeft (.-M t)) PreemptAtomics)
     (.Yield (.-Sys (.-P t)))))
 
 (go/method tlsSnapshot "tlsSnapshot records the thread-local objects' bytes after the static initializers as a thread's block
@@ -54,6 +59,15 @@
     (when (or (== (bit-and flags crt/CloneVM) 0) (== (bit-and flags crt/CloneThread) 0))
       (panic (addr (lit crt/Fault :Sig crt/SIGSEGV :Msg (fmt/Sprintf "clone(%#x) of a process: ci runs one process" flags)))))
     (.Threads s)
+    ;; an atomic operation is a switch point too, once there are threads (crt.Mem's AtomicPoint), by a budget of its own
+    ;; CI_ATOMIC_POINTS=off: the control, a spin on an atomic hangs again
+    (when (and (== (.-AtomicPoint m) nil) (!= (os/Getenv "CI_ATOMIC_POINTS") "off"))
+      (set! (.-AtomicLeft m) PreemptAtomics)
+      (set! (.-AtomicPoint m) (fn []
+                                (dec! (.-AtomicLeft m))
+                                (when (<= (.-AtomicLeft m) 0)
+                                  (set! (.-AtomicLeft m) PreemptAtomics)
+                                  (.Yield s)))))
     (let [task (.NewTask s)
           lo (.StackLo m (- stack 1))]
       (set! (.-FS task) (.-FS s))
