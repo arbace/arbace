@@ -2405,3 +2405,14 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The fault class:** a package of Go forms carries `:init-order`, the names of its variables in the order Go initializes them. goi trusts the list: a name left out is never initialized, in silence. crt's and corejrt's lists were stale after ordinary changes, and oi's lacked RaiseFn.
 - **The check:** `bin/goi init-order` reads the forms of all 67 packages of go/arbace and compares the names; 10 to 30 s and 1.5 GiB, first in goi-check and goi-check-full. Its control drops one name of crt's. It judges the names, not their order, which needs the checker.
 - **By hand:** `bin/goi annotations` over the corpus `arbace` holds our own packages' other annotations to goi's checker; 7.5 GB, unrecorded, no gate step.
+
+## 2026-12-23 19:37 UTC: A Python file dropped without close() is written before anybody looks at it; sum() compensates (pyi-drop-1223)
+
+- **The silent fault:** `open(p, "w").write(s)` with no close, then a read of p, gave an empty text in pyi. CPython closes the file when its last reference goes; pyi waits for the collector.
+- **Now:** every operation that looks at files (open, read, stat, os and socket calls, exec, fork, exit) first writes what the dropped files still hold. The look runs only the finalizers of files; other `__del__` methods are parked and run in the main thread later, never inside a `with lock:` of the looker. At exit all that was parked runs, after the program's last output; os._exit, abort and a signal sent look first.
+- **Threads:** a look waits up to 1 s for a file that another thread is closing. Wrong reads of 800: 693 before that cure; of 3,000: 0 after. A subinterpreter runs what is parked in it when it closes.
+- **sum():** exact integers, then floats, then complex numbers with Neumaier's compensation, as CPython 3.12 and later. Built as recommended, not ruled by the user.
+- **Still unlike CPython, named in the doc:** the close comes at the next look, not at the drop; two files on one path are written in the order opened; a holder that no walk finds costs a collection at each look, within a time budget.
+- **Open, on main before as well:** a `__del__` that runs inside `with lock:` and takes the same lock hangs.
+- **Judged:** four programs of rows equal to CPython 3.14.10; 310 random programs of a non-author's reading, no difference; 21 modules of Lib/test, nothing lost that the record passes. Opening 10,000 files costs between 5% less and 5% more.
+- **Owed to the final proofs:** Lib/test whole, test_ssl, arm64, and Python's row of the matrix (one pass more: test_sum_accuracy runs now).
