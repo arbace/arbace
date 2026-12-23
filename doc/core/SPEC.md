@@ -34255,6 +34255,9 @@ control as it must be; 20 s on the loaded host (load 20, 34 s at 30). class-diff
 each program, which the statements' independence makes theirs, and HotSpot's own line for these very files: java 26.0.2.1 on the
 main host, -Xverify:all and -Xint, printed it byte for byte (2026-12-23; q, data/class-diff-1223/for-vm/kept1/ at 1778e4a16f).
 
+Since class-kept-1223 the same kept run holds class-kept's three programs (test/core/kernel/class-kept.ae, §55.3) beside these
+eleven, 14 in all, and the intervals' own control follows it (`undone`, §55.2).
+
 ### 52.4 The planted faults
 
 `bin/core-kernel class-diff --planted` (the step `core-kernel-class-diff-planted`, `:full`): for each family a negative control
@@ -34463,6 +34466,25 @@ Two verbs of the judge are new or wider:
   old rows (Cdexc_1 `{:refused-rows {0 "kept", 2 "kept"}, :faulty [1]}`, Cdmix_29 `{:faulty [0]}`: the mutant of the mapping,
   the statement its own row) and holds with `statement-rows` (Cdexc_1 rows 0,1, Cdexc_84 rows 0,1, Cdmix_29 row 0).
 
+### 55.3 The kept programs
+
+test/core/kernel/class-kept.ae: three programs of round 1 whose statements A4 kept and A10 refused (`!!refused kept` in round 1),
+each cut by the generator to those statements (`text FAMILY SEED KEEP`, as class-diff's, §52.3), chosen by the statements' own
+events (the generator's notes) to hold every shape §55.1 lowers: Cdexc_1 KEEP 0,2 (a row before the rows of a range inside its
+own; two ranges that cross), Cdexc_84 KEEP 0,1 (both, a handler inside its own range among them, and a handler reached by
+falling in) and Cdmix_29 KEEP 5 (the same in mix). class-kept.hotspot is round 1's HotSpot rows KEEP of them (q's for-main
+class-diff/round1, hotspot.txt of sha256 2d2fba57d6b6...): a statement is independent of the others, so the program cut to KEEP
+prints those rows; unlike class-diff-kept.hotspot's, these three were not run on HotSpot as cut. Each program's outcome stands
+before its classes, `(class-diff/outcome MAIN :pass)`.
+
+`bin/core-kernel class-diff --kept` runs them with class-diff's eleven in one kept run (`kept ... KEPT WANT`, §55.2): 14 programs,
+11 pass and the three host-seed of §52.3, each outcome its file's; the judge's controls on the 14; then `undone` on class-kept's
+three. On the lowering before §55.1 (jvm.ae as it was, an overlay before the checkout on ARBACE_PATH) the three fail by name:
+Cdexc_1 `{:kept [... row-order, ... crossing], :refused-rows {0 "kept", 2 "kept"}, :faulty [1]}` (with the old rows, §55.2),
+Cdexc_84 `{:kept [...], :refused-rows {0 "kept", 1 "kept"}}`, Cdmix_29 `{:kept [...], :faulty [0]}`. With the cure: as they
+must be, 32 s on the loaded host. No new planted fault: the families' faults are §52.4's, on class-diff's kept programs, and the
+intervals' own is `undone`.
+
 ### 55.4 Decisions (built as recommended, not ruled)
 
 - **CK-1** Intervals only where no nesting holds: (a) a table that nests keeps its nested prompts (**built**); (b) every table as
@@ -34471,3 +34493,10 @@ Two verbs of the judge are new or wider:
 - **CK-2** How the sample holds "no code copied": (a) a fixture of many ranges whose instructions it counts lowered once each and
   whose prompts' rows it counts against the intervals the table's rows cover (**built**); (b) a bound on a unit's size. (a) says
   what is copied and what is not; (b) passes a unit that copies a little code under its bound. Recommendation: (a).
+- **CK-3** Where class-kept's programs are held: (a) a kept file of their own, run with class-diff's in one kept run
+  (**built**); (b) added to class-diff-kept.ae; (c) a kept run of their own. (b) breaks that file's own premise (eleven programs,
+  one a family, each HotSpot's line run as cut); (c) leaves the judge's control "the host answers yes" nothing to hold (no
+  class-kept program has a host-seed row) and runs the controls twice. Recommendation: (a).
+- **CK-4** HotSpot's lines of class-kept's cut programs are round 1's rows KEEP, not a run of the cut programs: the statements'
+  independence (§52.1) makes them the same, as it did for class-diff's eleven, which main's run confirmed byte for byte. A run of
+  the three on the pinned java 26 is main's to make (no JVM runs here). Recommendation: as built; main's run if wanted.
