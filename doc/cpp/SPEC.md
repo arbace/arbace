@@ -1134,7 +1134,9 @@ wrongly, the 260 right ones `test/cpp/codegen/expression-operands.cpp`). Eleven 
 - a call that returns a class by value, its result discarded in a requirement, where the class is incomplete or its destructor deleted;
 - a cast that drops a qualifier: `static_cast<int (*)[3]>` of a `const int (*)[3]`, and a non-const member called on
   `static_cast<const B &>(d)` of a derived `d`, whose const is lost; `new H{t}` and `new H(1)` of an aggregate `H` whose member's
-  destructor is deleted.
+  destructor is deleted;
+- three `new` of a `T` whose destructor is deleted, where a temporary `T` or an array is made: `new T{x}` with a constructor of
+  `std::initializer_list<T>`, `new T({x})` with a constructor template, `new T[2]{c, c}` where `c` converts to `T` by a function.
 
 What only names a reference or a pointer to a class makes no object of it, and is judged so (`test/cpp/codegen/named-types.cpp`).
 
