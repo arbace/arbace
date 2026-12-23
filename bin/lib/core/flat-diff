@@ -26,6 +26,7 @@ set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/core/named.bash" || exit 1
 cd "$root" || exit 1
 ulimit -c 0
 export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
@@ -34,10 +35,10 @@ case $(uname -m) in x86_64) isa=amd64 ;; *) isa=arm64 ;; esac
 base=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel}/flat-diff
 kept_list=$root/test/core/kernel/flat-diff-kept.txt
 . "$root/bin/lib/core/native-floor"   # nf_judge, nf_all_kinds: the kept seeds' native floors (SPEC.md §58.6)
-fams= from=0 count=20 roads=ci,eval,go,native-off,native-block,native-loop jobs=${CORE_KERNEL_JOBS:-3} keep= mode=run pack=
+fams= fams_given= from=0 count=20 roads=ci,eval,go,native-off,native-block,native-loop jobs=${CORE_KERNEL_JOBS:-3} keep= mode=run pack=
 while [ $# -gt 0 ]; do
   case $1 in
-    --family) fams=$2; shift 2 ;;
+    --family) fams=$2; fams_given=1; shift 2 ;;
     --from) from=$2; shift 2 ;;
     --count) count=$2; shift 2 ;;
     --roads) roads=$2; shift 2 ;;
@@ -48,6 +49,13 @@ while [ $# -gt 0 ]; do
     *) sed -n '4,24p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
   esac
 done
+# a list of roads or families that names none, or a road of none, is a usage error before any work (judges-named-1223's review, F5:
+# --roads , and --family , judged nothing and passed); a family of none fails by its name at its generator (fd_family)
+[ -n "${roads//,/}" ] || { echo "core-kernel flat-diff: --roads '$roads' names no road" >&2; exit 2; }
+for r in ${roads//,/ }; do
+  case ${r%%+*} in ci|eval|go|native-off|native-block|native-loop) ;; *) echo "core-kernel flat-diff: --roads names $r, no road (ci, eval, go, native-off, native-block, native-loop, each with +PLANT)" >&2; exit 2 ;; esac
+done
+[ -z "$fams_given" ] || [ -n "${fams//,/}" ] || { echo "core-kernel flat-diff: --family '$fams' names no family" >&2; exit 2; }
 fd_timeout_given=${FD_TIMEOUT:+1}
 export FD_TIMEOUT=${FD_TIMEOUT:-20}
 
@@ -219,6 +227,8 @@ fd_verdict() {
     esac
   done
   awk -F'\t' '$1 == "generator" { f = 1 } END { exit !f }' "$w/faults.tsv" && bad=1
+  # a run of no program judged nothing (--count 0, a list of none): a failure, whatever the roads said (judges-named-1223)
+  [ -s "$w/raised.tsv" ] || { echo "   FAIL flat-diff $3: no program judged"; bad=1; }
   echo "flat-diff $3: $(wc -l < "$w/raised.tsv") programs, roads $rs: $(awk -F'\t' '$1 !~ /\+/' "$w/faults.tsv" | wc -l) faults$(cut -f1 "$w/faults.tsv" | sort | uniq -c | awk '{ printf "%s%s %s", (s ? ", " : " ("), $2, $1; s = 1 } END { if (s) printf ")" }'); $(cat "$w"/*.ref | awk '{ s += $1 } END { print s + 0 }') bytes of ci's output compared"
   return $bad
 }
@@ -229,6 +239,9 @@ fd_family() {
   t0=$(date +%s)
   rm -rf "$w"; mkdir -p "$w/g"
   fd_tool gen "$f" "$from" "$count" "$w/g" > "$w/gen.log" || cat "$w/gen.log"
+  # the generator's seeds not raised are its faults, judged below by name; a generator that wrote no list (a family of none, a throw)
+  # judged nothing, and fails by the family's name (judges-named-1223: --family of none passed with "0 programs ... 0 faults")
+  [ -f "$w/g/list.tsv" ] || { echo "   FAIL flat-diff $f: the generator wrote no list of seeds: $(grep -v '^ *$' "$w/gen.log" | tail -1 | cut -c1-200)"; return 1; }
   fd_make "$w" "$roads" || { echo "   FAIL flat-diff $f: the roads' making failed (make.log)"; tail -3 "$w/make.log"; return 1; }
   fd_roads "$w" "$roads"
   fd_judge "$w" "$roads"; fd_steps "$w"

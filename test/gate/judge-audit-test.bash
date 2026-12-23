@@ -22,7 +22,7 @@ body() { sed -n "/^$2() {/,/^}/p" "$1"; }
 # ---- the round trips (haskell, ocaml, python, go): a tree of its own, the judge a stub that writes $ROWS and ends 0 as the real
 # one does on refusals
 r=$t/root; mkdir -p "$r/bin" "$r/test/core/kernel" "$r/test/haskell/records" "$r/test/python/samples" "$r/go/test" "$r/packs/a/haskell-stg-libs-O0-ghc-9.14.1/p" "$r/packs/b/haskell-stg-progs"
-ln -s "$src/bin/lib" "$r/bin/lib"
+ln -s "$src/bin/lib" "$r/bin/lib"; : > "$r/VERSION"  # a checkout to the root guard (bin/lib/core/named.bash, which the drivers read)
 printf '#!/bin/bash\nprintf "%%s\\n" "%s" "%s"\n' "$r/packs/a" "$r/packs/b" > "$r/bin/oracle-records"; chmod +x "$r/bin/oracle-records"
 for x in a b; do echo x > "$r/packs/a/haskell-stg-libs-O0-ghc-9.14.1/p/$x.stg.ae"; echo 'x = 1' > "$r/test/python/samples/$x.py"; done
 printf 'ok\ta.go\nok\tb.go\n' > "$r/forms.tsv"; mkdir -p "$r/oi/lib"; printf 'a\nb\n' > "$r/oi/lib/order.txt"
