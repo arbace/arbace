@@ -1392,3 +1392,15 @@ C leaves the order in which `g + f()` reads g and calls f open. The user ruled o
 - **The named limit** (doc/c/SPEC.md §13.3, each line with gcc's answer beside it): what gcc regroups (`g * 2 * f()`, `-g + f()`), and a comma beside an operand that is not a plain scalar variable (six lines, `h() + (f(), g)` among them). gcc moves the comma's left part before the whole other operand there; the core would need a mark of its own.
 
 Reviewed by a non-author; its one MEDIUM (compared pointers read too early beside a comma) is cured with three rows. The proof at 953d113df: ci on the three programs, cstruct-sample, cgo-sample and c2r-sample on the order programs, the compile check of 91 sources, all without a failure; at the landing cstruct-sample and cfacts again. Owed with the final proofs: the records over the run corpora (the review counted 34 units whose text changes, and the later rounds move more), cgo-controls and c2r-controls whole.
+
+## 2026-12-23 02:32 UTC: leftovers-last-1222's second half lands
+
+Four more rows of the leftovers list (5067dc4ff; the first half landed on 2026-12-22):
+
+- **A Wasm module that does not instantiate** (row 40): its later rows, and those of the modules that import it, fail by name and are not run against what is not there. wasm-flat-failed.wast's 15 verdicts are wai's.
+- **A closure called once from inside another closure** (row 28) is compiled by managedc: it is written in place only where its call runs in the code that makes it. Every case taken now was refused before; five units printed the same Go byte for byte.
+- **a64i's and x86i's judges** (row 38): a control must find its fault by the fault's own kind of difference; a timeout, a crash or a lockstep that did not run fails it.
+- **bin/jrt test** prints one package's module with \`--package P\` and one file a package. The whole module was not printed: it had written nothing after 15 minutes at 5.5 GiB, and what it needs is not known.
+- The gate's tests declare what those of this branch and of row 27 read. gate-reads-test still finds 513 undeclared reads of other tests (measured on 3417ee57d): gate-reads-1223 is at work on them.
+
+Reviewed by a non-author on the Mac without a finding: programs with a nested closure run never, once, twice and later give the evaluator's output; on the arm64 processor 100 of 100 controls of a64i fail as they must over the 46 programs they name, and bin/jrt test --arch arm64 --package expat passes. Owed with the final proofs: core-wasm-flat and core-managed-compile whole with their controls and mutants, and bin/pyi runtime from-source on the gate's executable.
