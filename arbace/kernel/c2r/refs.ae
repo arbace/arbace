@@ -36,7 +36,8 @@
 
 ;; C2R_FAULT's faults of this namespace (the controls, test/core/kernel/c2r-refs.c): ref-shared a written parameter printed `&`,
 ;; ref-cell a parameter two names meet in printed `&mut` as any other, ref-offset a slice's offset dropped at its call, ref-cell a parameter in which two names meet printed `&mut` as any other, ref-facts the facts' analysis failing, ref-row an array decayed out of a matrix or an array of them taken for the first one, ref-null a null-able parameter printed as one that is not, ref-order an argument
-;; that names a borrowed object left in its place, ref-union a static union's member lent, ref-long a slice of one element more than its object has
+;; that names a borrowed object left in its place, ref-union a static union's member lent, ref-long a slice of one element more than its object has, alloc-size one
+;; object lent whole from an allocation of no known size, alloc-len an allocation's bytes bound as its length (c2r-refs-alloc.c)
 (def ^:private fault (System/getenv "C2R_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -111,8 +112,13 @@
             ps (mapv pick ps0 ps1)
             good (set (for [p ps :when (ok? p)] (id-of p)))
             more (merge
-                   (into {} (for [p ps :when (and (ok? p) (slice-shape? (:shape p)) (some #(nil? (:len %)) (proofs p)))]
+                   (into {} (for [p ps :when (and (ok? p) (slice-shape? (:shape p)) (some #(not (:bind (:len %))) (proofs p)))]
                               [(id-of p) "an allocation of no known length"]))
+                   ;; one object lent whole: a known count of at least one element of its type (malloc(0), malloc(1) of a double, the
+                   ;; size of an int for a structure are none)
+                   (into {} (for [p ps :when (and (ok? p) (not (slice-shape? (:shape p))) (not (fault? "alloc-size"))
+                                                  (some #(not (and (:c (:len %)) (pos? (long (:c (:len %)))))) (proofs p)))]
+                              [(id-of p) "an allocation of no known size"]))
                    (into {} (for [[owner tos] (:to al) :when (not-every? good tos)
                                   [[_ i] pr] (:args al) :when (= owner (:owner pr))
                                   :let [id [(:callee pr) i]] :when (good id)]
@@ -159,8 +165,11 @@
         twice (set (for [[n ks] (group-by :fn ps) :when (next (distinct (map :key ks)))] n))
         ps (mapv #(assoc % :id [(:fn %) (:i %)]) ps)
         ok (filterv #(and (:shape %) (not (:borrow %)) (not (twice (:fn %)))) ps)
-        args (reduce (fn [m [id i p]] (assoc-in m [id i] p)) {} (for [p ok c (:calls p)] [(:op c) (:i p) p]))]
+        args (reduce (fn [m [id i p]] (assoc-in m [id i] p)) {} (for [p ok c (:calls p)] [(:op c) (:i p) p]))
+        lens (set (for [[[c i] pr] (:args al) :let [p (get-in args [c i])] :when (and p (slice-shape? (:shape p)))] (:decl pr)))]
     {:params (into {} (for [p ok] [(:id p) p])) :args args :failed (atom {}) :alloc (:args al)
+     ;; the owners whose length the printer binds (the declarations' ids): those lent to a slice; their allocations
+     :lens lens :makes (into {} (for [[c m] (:makes al) :when (lens (:decl m))] [c m]))
      :shared (if (empty? args) #{}
                (set (for [f (function-ops unit)
                           :let [ops (facts/ops-of [f]) prod (into {} (for [o ops r (results o)] [r o]))]
@@ -605,17 +614,47 @@
               r (out f false)]
           (cond-> r (:unsafe v) (update :form (:in-unsafe env))))))))
 
+(defn len-decl
+  "The statement declaring the length of the owner place.local op declares, where the printer binds one (plan's :lens: an owner lent
+  to a slice; SPEC §15.7.2, the cure round's ruling): `let mut c2r_lenN: usize = 0usize;`, before the owner's own, its name in a
+  prefix no C name takes, kept in the function's state (:alen {DECL-ID SYM}); nil for another."
+  [env op]
+  (let [id (op-id op)]
+    (when (contains? (:lens (:plan env)) id)
+      (let [s ((:fresh! env) "len")]
+        (swap! (:f env) assoc-in [:alen id] s)
+        (list 'let (list :has (list 'mut s) 'usize) (list :lit 0 'usize))))))
+
+(defn made
+  "The call op of malloc or calloc (f the printed function, bound its arguments as c2r binds them) whose block an owner with a bound
+  length stores, the call with the length set: the bytes it got over the element's size, by floor, as C's size_t wraps them (calloc's
+  product too: calloc gives null where it passes size_t), 0 where it gave null. Each argument evaluated once, calloc's right to left
+  as ci's are. nil for another call. C2R_FAULT alloc-len: the bytes taken for the length."
+  [env op f bound]
+  (when-let [{:keys [decl z callee]} (get (:makes (:plan env)) (op-id op))]
+    (when-let [len (get (:alen @(:f env)) decl)]
+      (let [fresh! (:fresh! env) p (fresh! "p")
+            bs (mapv (fn [_] (fresh! "b")) bound)
+            bytes (if (= "calloc" callee) (list '.wrapping_mul (first bs) (second bs)) (first bs))
+            n (if (fault? "alloc-len") (list 'as bytes 'usize) (list 'as (list :paren (list '/ bytes (list :lit z 'u64))) 'usize))]
+        (when-not (= (count bound) (if (= "calloc" callee) 2 1)) (refuse (:plan env) [] (str "a call of " callee " of another arity")))
+        (apply list 'do
+               (concat (for [[b x] (reverse (map vector bs bound))] (list 'let b x))
+                       [(list 'let p ((:in-unsafe env) (apply list f bs)))
+                        (list '= len (list 'if (list '.is_null p) (list :lit 0 'usize) (list 'else n)))
+                        p]))))))
+
 (defn- alloc-argument
   "The raw pointer raw, an allocation the caller's local owns (proof pr, arbace.kernel.cfacts.alloc's), as parameter p asks: `&mut *u`,
-  `core::slice::from_raw_parts_mut(u, n)`, in their unsafe block; for a null-able p, None where u is null, else Some of it. n the
-  allocation's length: its constant, or the variable that gave it, unwritten since."
-  [env {:keys [shape id] nul :null} raw {:keys [len owner]}]
+  `core::slice::from_raw_parts_mut(u, c2r_len1)`, in their unsafe block; for a null-able p, None where u is null, else Some of it.
+  A slice's length the one the printer bound at the owner's allocations (made); one object lent whole needs a count of at least one
+  element known before the run (C2R_FAULT alloc-size: none asked)."
+  [env {:keys [shape id] nul :null} raw {:keys [len owner decl]}]
   (let [no (fn [why] (refuse (:plan env) [id] why))
         names (:names @(:f env))
         mut (boolean (mut-shape? shape)) slice (boolean (slice-shape? shape))
-        n (when slice (cond (:c len) (list :lit (:c len) 'usize)
-                            (:pv len) (if-let [s (get names (:pv len))] (list 'as s 'usize) (no "an allocation's length of no name here"))
-                            :else (no "an allocation of no known length")))
+        _ (when (and (not slice) (not (fault? "alloc-size")) (not (and (:c len) (pos? (long (:c len)))))) (no "an allocation of no known size"))
+        n (when slice (or (get (:alen @(:f env)) decl) (no "an allocation's length of no name here")))
         _ (when (effects? raw) (no "an allocation read with an effect"))
         r ((:in-unsafe env) (if slice
                               (list (if mut 'core.slice/from_raw_parts_mut 'core.slice/from_raw_parts) raw n)

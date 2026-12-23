@@ -6,18 +6,21 @@
   calloc (libc's: the unit defines neither), and its value, as it is or converted to another pointer, goes only to an access through
   it (an index, a dereference, a member, an address of one of them, a comparison, a difference, a test) or to an argument: of a
   function of the unit (owned's :to: the printer holds each such parameter to a shape, which keeps nothing), or of free, memset,
-  memcpy, memmove or memcmp, which keep nothing. An owner's object is then reached by its name alone: a call that gives it to one
+  memcpy, memmove or memcmp, which keep nothing (memset's, memcpy's and memmove's result, their first argument given back, is another
+  value of the block, followed as the owner's). An owner's object is then reached by its name alone: a call that gives it to one
   parameter lends the only path to an object no other path reaches, a fresh allocation being distinct from every object that lived
   before it. Not an owner, and so not here: a pointer copied, stored, returned, converted to an integer or given to any other function.
 
   For each argument of a call that is an owner's value, exactly (no offset), and that names the owner in no other argument:
-    :owner [FN PV] the function's name and the local's place value; :name its C name
-    :len   the allocation's length in elements, the same at every store: {:c N} a constant, {:pv V} a parameter never written or a
-           local written by its initializer alone, not in a loop and in a scope that holds the call; nil unknown
+    :owner [FN PV] the function's name and the local's place value; :decl its place.local's id; :name its C name
+    :len   {:c N :bind B}: N the fewest whole elements of the pointee's type (by floor) any store gives, where every store's count of
+           bytes is known before the run (nil else); B whether the printer may bind the length at each allocation, the bytes the call
+           got over the element's size (refs-rust-2's cure round, the user's ruling: a function of no jumps, the size known)
     :tested whether the call is reached only once a test of the owner against null passed: inside `if (p)`, or after
-           `if (!p) return|exit(..)` in a block that holds it, every store of the owner before the test
+           `if (!p) return|exit(..)` in a block that holds it (not in its branch), every store of the owner before the test
     :callee the function called
-  An argument of an owner that fails a rule is in :no with the rule's reason; a value that is no owner's is in neither."
+  An argument of an owner that fails a rule is in :no with the rule's reason; a value that is no owner's is in neither. :makes holds
+  each allocation that stores an owner with arguments here: {CALL-ID {:decl ID :z SIZE :callee NAME}}."
   (:require [arbace.kernel :as k]
             [arbace.kernel.cfacts :as facts])
   (:import (java.util IdentityHashMap)))
@@ -32,13 +35,16 @@
 (defn- op-id [op] (:id (k/op-opts op)))
 
 ;; C2R_FAULT's faults of this namespace (the controls, test/core/kernel/c2r-refs-alloc.c): alloc-escape an owner's value that goes
-;; elsewhere kept an owner, alloc-twice an owner named by two arguments of one call given to both, alloc-len a local's length read
-;; though it is written again, alloc-test a call that no test covers taken as tested
+;; elsewhere kept an owner, alloc-twice an owner named by two arguments of one call given to both, alloc-test a call that no test
+;; covers taken as tested, alloc-store a test before a later store taken as one, alloc-inside a call in a test's own leaving branch
+;; taken as tested, alloc-int an owner's value converted to an integer kept an owner, alloc-ret memset's, memcpy's and memmove's
+;; result, the block again, not followed
 (def ^:private fault (System/getenv "C2R_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
 (def ^:private allocators "libc's functions that give a fresh allocation" #{"malloc" "calloc"})
 (def ^:private keeps-nothing "libc's functions that keep no pointer they are given" #{"free" "memset" "memcpy" "memmove" "memcmp"})
+(def ^:private returns-first "of those, the ones that give back their first argument" #{"memset" "memcpy" "memmove"})
 (def ^:private exits "libc's functions that never return" #{"exit" "abort" "_Exit" "quick_exit"})
 
 (defn- entries
@@ -87,42 +93,35 @@
         stores (fn [pv] (concat (for [[o i] (other-uses pv) :when (and (= "place.init" (oname o)) (= 0 i))] [o (second (operands o))])
                                 (for [[o i] (place-uses pv) :when (and (= "flat.store" (oname o)) (= 0 i))] [o (second (operands o))])))
         ;; whether a place is read alone: no address, no store but its initializer's
-        read-alone? (fn [pv] (and (every? (fn [[o i]] (and (= "place.init" (oname o)) (= 0 i))) (other-uses pv))
-                                  (every? (fn [[o i]] (and (= "flat.load" (oname o)) (= 0 i))) (place-uses pv))))
         params (into {} (for [[o ps] es :when (and (= "place.param" (oname o)) (= 1 (count ps)))] [(first (results o)) o]))
         locals (into {} (for [[o] es :when (= "place.local" (oname o))] [(first (results o)) o]))
-        ;; a count of elements as the printer can name it at a call c
-        count-of (fn [v]
-                   (let [v (strip prod v) o (get prod v)]
-                     (cond (nil? o) nil
-                           (and (= "core.lit" (oname o)) (integer? (:c.form (attrs o)))) {:c (long (:c.form (attrs o)))}
-                           (= "flat.load" (oname o))
-                           (let [r (get prod (first (operands o))) x (when (and r (= "place.ref" (oname r))) (first (operands r)))]
-                             (cond (nil? x) nil
-                                   (params x) (when (read-alone? x) {:pv x})
-                                   (locals x) (let [l (locals x)]
-                                                (when (and (not jumps?) (or (fault? "alloc-len") (read-alone? x))
-                                                           (not-any? #(= "scf.for" (oname %)) (.get parents l)))
-                                                  {:pv x :scope (peek (.get parents l))}))
-                                   :else nil))
-                           :else nil)))
-        ;; the length a fresh allocation of value v has in elements of type t, nil unknown; false: v is no allocation
+        ;; a count of bytes known before the program runs: integer literals, sizeof's values, + - * of them, conversions of them
+        ;; that keep them (0 to 2^31); nil another, or one past a long's range
+        cval (fn cval [v]
+               (let [o (get prod v)]
+                 (when o
+                   (case (oname o)
+                     "core.lit" (let [c (:c.form (attrs o))] (when (integer? c) (long c)))
+                     "core.query" (query-size prod v)
+                     "num.conv" (let [c (cval (first (operands o)))] (when (and c (<= 0 c Integer/MAX_VALUE)) c))
+                     "num.arith" (let [[x y] (map cval (operands o))]
+                                   (when (and x y)
+                                     (try (case (un (:c.head (attrs o))) + (Math/addExact (long x) (long y)) - (Math/subtractExact (long x) (long y))
+                                                * (Math/multiplyExact (long x) (long y)) nil)
+                                          (catch ArithmeticException _ nil))))
+                     nil))))
+        ;; a fresh allocation of value v of elements of type t: {:z SIZE :c N :call OP}, N its whole elements (by floor) where its
+        ;; bytes are known before the run, else nil; nil SIZE where t's is not known; false: v is no allocation
         alloc-len (fn [v t]
                     (let [o (get prod (strip prod v)) z (size-of t)]
                       (if-not (and o (= "core.call" (oname o)) (allocators (facts/callee o)) (not (defined (facts/callee o))))
                         false
                         (let [[a b] (operands o)
-                              of-bytes (fn [e] (let [eo (get prod (strip prod e))]
-                                                 (cond (= z (query-size prod e)) {:c 1}
-                                                       (and eo (= "num.arith" (oname eo)) (= '* (un (:c.head (attrs eo)))))
-                                                       (let [[x y] (operands eo)]
-                                                         (cond (= z (query-size prod y)) (count-of x)
-                                                               (= z (query-size prod x)) (count-of y)))
-                                                       :else nil)))]
-                          (when z
-                            (case (facts/callee o)
-                              "malloc" (of-bytes a)
-                              "calloc" (cond (= z (query-size prod b)) (count-of a) (= z (query-size prod a)) (count-of b))))))))
+                              bytes (case (facts/callee o)
+                                      "malloc" (cval a)
+                                      "calloc" (let [x (cval a) y (cval b)] (when (and x y) (try (Math/multiplyExact (long x) (long y)) (catch ArithmeticException _ nil)))))
+                              z (when (and z (pos? (long z))) (long z))]
+                          {:z z :call o :c (when (and z bytes (not (neg? (long bytes)))) (quot (long bytes) z))}))))
         ;; tests of an owner's value
         exact-of (fn [pv v] (let [o (get prod (strip prod v))]
                               (boolean (and o (= "flat.load" (oname o))
@@ -143,8 +142,8 @@
                              (or (some (fn [a] (and (= "scf.if" (oname a)) (> (at a) last-store) (contains? cbs (then-block a))
                                                     (nonnull? pv (first (operands a)))))
                                        cps)
-                                 (some (fn [[t]] (and (= "scf.if" (oname t)) (> (at t) last-store) (< (at t) (at c))
-                                                      (contains? cbs (peek (.get blocks t))) (not-any? #(identical? t %) cps)
+                                 (some (fn [[t]] (and (= "scf.if" (oname t)) (or (fault? "alloc-store") (> (at t) last-store)) (< (at t) (at c))
+                                                      (contains? cbs (peek (.get blocks t))) (or (fault? "alloc-inside") (not-any? #(identical? t %) cps))
                                                       (isnull? pv (first (operands t))) (leaves? t)))
                                        es))))))]
     (reduce
@@ -170,6 +169,7 @@
                               (case n
                                 "num.conv" (cond (ptr-to (:c.type (attrs o))) (swap! more conj r)
                                                  (= :bool (:k (un (:c.type (attrs o))))) nil
+                                                 (fault? "alloc-int") nil
                                                  :else (escape))
                                 ("flat.offset" "place.index" "flat.deref" "place.arrow" "place.member" "flat.addr" "flat.decay") (swap! more conj r)
                                 ("flat.load" "flat.update") (when-not (= 0 i) (escape))
@@ -177,11 +177,15 @@
                                 ("num.cmp" "num.not" "flat.ptr-diff" "scf.if") nil
                                 "core.call" (let [c (facts/callee o)]
                                               (cond (defined c) (swap! calls conj [o i v])
-                                                    (and (keeps-nothing c) (not (defined c))) nil
+                                                    ;; (memset, memcpy and memmove give back their first argument: another value of the block)
+                                                    (and (keeps-nothing c) (not (defined c))) (when (and r (= 0 i) (returns-first c) (not (fault? "alloc-ret")))
+                                                                                                (swap! more conj r))
                                                     :else (escape)))
                                 (escape)))
                             (recur (into (pop work) @more) (conj seen v))))))
-                  len (when (apply = lens) (first lens))
+                  ;; the length: the fewest whole elements a store gives where every one is known before the run; :bind where the printer
+                  ;; binds it at each allocation (a function of no jumps: its declarations stay in their blocks; every size known)
+                  len {:c (when (every? :c lens) (apply min (map :c lens))) :bind (boolean (and (not jumps?) (every? :z lens)))}
                   last-store (apply max (map (fn [[o]] (at o)) ss))
                   owner [fname pv]
                   nm (str (:c.name (attrs l)))]
@@ -194,12 +198,12 @@
                           (if w
                             (assoc-in acc [:no kk] w)
                             (-> acc
-                                (assoc-in [:args kk] {:owner owner :name nm :callee (facts/callee o) :tested (boolean (tested? pv o last-store))
-                                                      :len (when (and len (or (nil? (:scope len)) (some #(identical? (:scope len) %) (.get parents o))))
-                                                             (dissoc len :scope))})
-                                (update-in [:to owner] (fnil conj #{}) [(facts/callee o) i])))))
+                                (assoc-in [:args kk] {:owner owner :decl (op-id l) :name nm :callee (facts/callee o) :tested (boolean (tested? pv o last-store))
+                                                      :len len})
+                                (update-in [:to owner] (fnil conj #{}) [(facts/callee o) i])
+                                (update :makes (fnil into {}) (for [x lens] [(op-id (:call x)) {:decl (op-id l) :z (:z x) :callee (facts/callee (:call x))}]))))))
                       acc @calls)))))
-      {:args {} :no {} :to {}}
+      {:args {} :no {} :to {} :makes {}}
       locals)))
 
 (defn owned
@@ -210,4 +214,4 @@
     (let [ds (facts/defns-of u)
           defined (set (map (comp :name facts/defn-info) ds))]
       (reduce (fn [acc d] (merge-with merge acc (function-owners d (entries d) defined)))
-              {:args {} :no {} :to {}} ds))))
+              {:args {} :no {} :to {} :makes {}} ds))))

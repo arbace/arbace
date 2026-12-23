@@ -5244,7 +5244,8 @@ The rest: chomp 3 (main's `current = temp`, two locals of one object), binary-tr
 *The facts of rule A* are arbace.kernel.cfacts.alloc's, the printer's (cfacts' own author keeps them out of cfacts until refs-go
 lands). A local is an owner when it is a pointer whose address is never taken, every store to it is the value of libc's `malloc` or
 `calloc`, and its value, as it is or converted to another pointer, goes only to an access through it (an index, a dereference, a
-member, the address of one of them, a comparison, a difference, a test), to `free`, `memset`, `memcpy`, `memmove` or `memcmp`, or to a
+member, the address of one of them, a comparison, a difference, a test), to `free`, `memset`, `memcpy`, `memmove` or `memcmp` (the
+result of the three that give back their first argument another value of the block, followed: H4), or to a
 parameter of the unit's that the printer makes a reference (a shape keeps nothing). An argument that is the owner's value exactly is
 proved; one that is an offset into it (`an address inside an allocation passed`), one beside another argument of the same owner (`an
 allocation given twice in one call`), and every argument of an owner whose value goes elsewhere (`an allocation's pointer that goes
@@ -5252,28 +5253,41 @@ elsewhere`) is declined, so is a parameter that a call gives anything else unkno
 `:source` off and declines those parameters, and those of an owner's value given to a parameter that is no reference (`an allocation
 also given to a parameter that is no reference`), until nothing changes.
 
-*The length* of a slice is the allocation's in elements, `malloc(N * sizeof(T))`, `malloc(sizeof(T) * N)`, `calloc(N, sizeof(T))`
-with the element's own size, `malloc(sizeof(T))` one: N a constant, a parameter never written, or a local written by its
-initializer alone, declared in no loop and in a scope that holds the call, named at the call, `core::slice::from_raw_parts(u, N as
-usize)`. Every store of the owner must give the same; else `an allocation of no known length` (qsort's `a`: its `n` is written on two
-ways before the `malloc`). A length kept beside the local, which the user allowed, is not built (AL1 below).
+*The length* (the cure round of 2026-12-23, the user's ruling over the review's H1 to H4 and AL1): bound where the block is made, in
+a name of c2r's own prefix no C name takes, `c2r_lenN`, declared (0) just before the owner and set at each of its allocations: the bytes
+the call got, as C's `size_t` wraps them (`n * sizeof(double)` with a 64-bit n that wraps gives malloc 16 bytes, so 2 elements, H2;
+calloc's product, which it checks, too), over the element's size, by floor (`malloc(12)` of doubles one), and 0 where the call gave
+null; each argument evaluated once. The slice is `core::slice::from_raw_parts(u, c2r_len1)`: no C name is read at the call, so none
+can stand for another there (H3: `{ int n = 1000; total(2, u); }` read 1000), and a length written again before the call is the
+allocation's still (AL1: qsort's `quicksort.base` prints). The name is printed only for an owner lent to a slice. A function with a
+jump (its declarations hoisted to its head by the dispatch tier) binds none: `an allocation of no known length`, as an element of no
+known size. **One object lent whole** (`&T`, `&mut T`) needs at least one whole element known before the run: every store's bytes
+a constant (literals, `sizeof`, `+ - *` of them), each of at least the type's size; `malloc(0)`, `malloc(1)` of a double,
+`malloc(sizeof(int))` of a structure of 16 bytes, or a count in a variable give none (`an allocation of no known size`; H1: such a
+call was lent a reference to memory not there or not whole, though no run showed it). A structure with a flexible last member counts
+its own size alone (`malloc(sizeof(struct flex) + 3 * sizeof(int))` is one, and more).
 
 *Null* (the user, 2026-12-23, (b) of three): a `malloc` may give null. A call that a test covers, inside `if (u)` or `if (u != NULL)`, or
 after `if (!u)` or `if (u == NULL)` whose branch ends in `return` or `exit`, `abort`, `_Exit` or `quick_exit`, in a block that holds the
-call, every store of the owner before the test, lends `&mut *u` or the slice; one that no test covers makes the parameter null-able
+call (not in that branch: `if (!u) return f(u);` gives f null), every store of the owner before the test, lends `&mut *u` or the slice; one that no test covers makes the parameter null-able
 (`Option`, RR2), lent `if u.is_null() { None } else { Some(..) }`, and so every parameter given a null-able one. A function with a `goto`
 has no test here. The other two were: the raw pointer kept unless tested ((a): none of the eight is tested), and a stop at the call.
 
-*Printed*: spectral 6 of its 6 (every one null-able), fasta-8's `linear_lookup.p`; qsort's `quicksort.base` declined, no length: 7 of
-the 8. rust-front's route does not judge these texts: the pack rust-c2r-core lacks `core::slice::from_raw_parts` (NOT JUDGED); rustc
+*Printed*: spectral 6 of its 6 (every one null-able), fasta-8's `linear_lookup.p`, qsort's `quicksort.base` (its length bound at the
+allocation since the cure round; 7 of the 8 before): 8 of the 8. rust-front's route does not judge these texts: the pack rust-c2r-core lacks `core::slice::from_raw_parts` (NOT JUDGED); rustc
 at its pin does (main's host). *Limits*: a slice of memory `malloc` gave and nothing wrote yet is lent as Rust's `&mut [T]`, which Rust's
 rules for an uninitialized pointee leave undecided (the callee writes before it reads where C is defined; spectral's `Au` does). Fixture
-c2r-refs-alloc.c; mutants `alloc-escape`, `alloc-twice`, `alloc-len`, `alloc-test`, each refused by the pin of its own reason.
+c2r-refs-alloc.c, the review's programs among its rows; mutants `alloc-escape`, `alloc-twice`, `alloc-test`, `alloc-size`, `alloc-ret`,
+`alloc-store`, `alloc-inside`, `alloc-int`, each refused by the pin of its own reason, and `alloc-len` (the bytes taken for the length)
+by its text line.
 
-*Choices (refs-rust-2-1223's, built as recommended, not ruled).* **AL1, a length that may change before the call.** (a) Declined;
-(b) a length kept beside the local at each store. *Built: (a)*: one parameter of the eight (qsort) and a new place in c2r's stores.
-**AL2, an owner given twice in one call.** (a) Declined; (b) a Cell, as two names of one object. *Built: (a)*. **AL3, libc's functions
-that keep nothing**: `free`, `memset`, `memcpy`, `memmove`, `memcmp`, none other.
+*Choices (refs-rust-2-1223's).* **AL1, a length that may change before the call.** (a) Declined; (b) a length kept beside the local
+at each store. *Built: (b)*, the user's ruling of the cure round (above). **AL2, an owner given twice in one call** (built as
+recommended, not ruled). (a) Declined; (b) a Cell, as two names of one object. *Built: (a)*. **AL3, libc's functions that keep
+nothing**: `free`, `memset`, `memcpy`, `memmove`, `memcmp`, none other; of them `memset`, `memcpy` and `memmove` give back their first
+argument, another value of the block (H4: `q = memset(u, ..); f(n, u, q)` lent `&mut *u` beside q). The others the review named all
+keep or give back an argument, so their argument goes elsewhere: `strcpy`, `strcat`, `strncpy`, `stpcpy`, `strchr`, `strstr`, `memchr`
+and `bsearch` give back a pointer into it, `realloc` frees or moves it, `setvbuf` and `putenv` keep it, `strtok` keeps a pointer into it.
 
 **The check**: `bin/core-kernel c2r-refs` (a quarter of an hour; `--faults none` a third of it): test/core/kernel/c2r-refs.c, each parameter's word
 pinned beside it; c2r-refs-str.c, literals; c2r-refs-union.c, unions; c2r-refs-cell.c, one object given
@@ -5289,8 +5303,8 @@ built by rustc at its pin, debug and -O, and run against ci, and judged by rust-
 body of core the pack rust-c2r-core lacks is said NOT JUDGED, and counted). The mutants: `ref-shared` (a written parameter lent `&`), `ref-null` (a
 null-able one printed as none), `ref-order` (an argument left beside the borrow of its object), `ref-offset` (a slice's offset
 dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (a union's members lent: refused by the fixture's pins; since the facts know that a union's members overlap no run shows it), `ref-cell` (two `&mut` of one object), `ref-twice` (a null-able parameter never named once), `ref-threads` (references in a program that starts threads: refused by the pins), `ref-effect` (an effect in a place not seen), `ref-place` (a parameter found by its place among the
-named ones), `--mutants` (five minutes, by hand) changes the text of refs.ae, a guard a time (test/core/c2r-refs-mutants.edn). `ref-long` (a slice of one element too many: the program runs on where it must stop). `alloc-escape`, `alloc-twice`, `alloc-len`, `alloc-test`
-(rule A's, above: a pin each, its reason in the first that fails).
+named ones), `--mutants` (five minutes, by hand) changes the text of refs.ae, a guard a time (test/core/c2r-refs-mutants.edn). `ref-long` (a slice of one element too many: the program runs on where it must stop). `alloc-escape`, `alloc-twice`, `alloc-test`, `alloc-size`, `alloc-ret`, `alloc-store`, `alloc-inside`, `alloc-int`, `alloc-len`
+(rule A's, above: a pin each, its reason in the first that fails; `alloc-len` a text line).
 
 ### 15.8 The proof and the sample
 
