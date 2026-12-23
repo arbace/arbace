@@ -291,7 +291,7 @@
       (gptr? v) (machine! "a Go pointer converted to " g)
       (or (cx-of g) (cx-of from)) (cx-conv v g)
       (and (or (wide-g? g) (wide-g? from)) (not= from :bool)) (conv-wide v g)
-      (= from :bool) (conv {:e (list 'b2i (:e v)) :g 'int32 :s (:s v) :reads (:reads v) :call? (:call? v) :mem? (:mem? v) :writes (:writes v) :memw? (:memw? v) :b2i true} g)
+      (= from :bool) (conv {:e (list 'b2i (:e v)) :g 'int32 :s (:s v) :reads (:reads v) :call? (:call? v) :mem? (:mem? v) :writes (:writes v) :memw? (:memw? v)} g)
       (contains? v :c)
       (let [c (:c v)]
         (cond
@@ -302,7 +302,9 @@
                            (machine! "a float constant out of an integer's range")))
                        (lit-val (wrap-int c g) g))
           (= g 'float64) (lit-val (double (if (float-g? from) c (if (instance? Long c) (double (long c)) (.doubleValue (biginteger c))))) g)
-          (= g 'float32) (lit-val (f32 (if (float-g? from) (double c) (if (instance? Long c) (double (long c)) (.doubleValue (biginteger c))))) g)
+          (= g 'float32) (lit-val (cond (float-g? from) (f32 (double c)) ; an integer rounded once, never through a double (CGO_FAULT f32-twice)
+                                         (fault? "f32-twice") (f32 (.doubleValue (biginteger c)))
+                                         :else (double (.floatValue (biginteger c)))) g)
           :else (machine! "a conversion to " g)))
       (and (int-g? g) (float-g? from))
       (assoc v :e (list 'conv g (list 'ci/F2IConv (ci-names g) (if (= from 'float64) (:e v) (list 'conv 'float64 (:e v))))) :g g :fmul nil)
@@ -663,6 +665,8 @@
   "A place's value: a variable, an element or a field, or crt's load (the place's own values' statements first)."
   [p]
   (when-not (:g p) (machine! "an aggregate read whole"))
+  ;; (:truth: the expression of a _Bool object's value, 0 or 1: conv-ct)
+  ((fn [v] (if (and (:ct p) (= :bool (:k (chk/unq (:ct p))))) (assoc v :truth (:e v)) v))
   (case (:place p)
     :mem (let [a (:addr p)]
            (merge (merge-flags [a]) {:e (mem-read (:g p) (:bits p) (:e a)) :g (:g p) :s (vec (:s a)) :mem? true}))
@@ -675,7 +679,17 @@
           (merge (merge-flags ivs) {:e (place-expr (place-with p es)) :g (:g p) :s s :reads (into #{(:root p)} (mapcat :reads ivs))
                                     :gread? (shared? p)} (when (:refw p) {:mem? true})))
     :cpart (let [z (place-read (:base p))] (assoc z :e (list (:part p) (:e z)) :g (:g p)))
-    :uword (let [w (place-read (:base p))] (assoc w :e (uword-member (:e w) (:g p)) :g (:g p)))))
+    :uword (let [w (place-read (:base p))] (assoc w :e (uword-member (:e w) (:g p)) :g (:g p))))))
+
+(defn- conv-ct
+  "v converted to scalar C type ct as an initializer's: a _Bool is v != 0, no low byte of it (core-diff-1223; an assignment's and a
+  scalar's own conversion cstruct writes itself). Fault (test/core/kernel/c-bool-roads.c): bool-low, the low byte."
+  [v ct]
+  (let [g (gtype ct)]
+    (cond
+      (or (not= :bool (:k (chk/unq ct))) (= :bool (:g v)) (and (:truth v) (= (:truth v) (:e v))) (fault? "bool-low")) (conv v g)
+      (and (contains? v :c) (number? (:c v))) (assoc (lit-val (if (zero? (:c v)) 0 1) g) :s (:s v))
+      :else (conv (assoc v :e (cnd v) :g :bool) g))))
 
 (defn- place-write
   "The statement writing value expression e (of the place's Go type) into the place, its own values' expressions plain."
@@ -805,18 +819,22 @@
   [h a b g]
   (let [shift? ('#{<< >>} h)
         div? ('#{/ %} h)
-        ;; a shift by a truth value (an overflow builtin's, pr91635)
-        b (if (and shift? (= :bool (:g b))) (conv b 'int32) b)]
+        ;; a shift by a truth value (an overflow builtin's, pr91635), or by a 128-bit count
+        b (cond (not shift?) b (= :bool (:g b)) (conv b 'int32) (wide-g? (:g b)) (conv b 'int64) :else b)]
     (cond
       (wide-g? g) (wide-binary h a b)
       (cx-of g) (cx-binary h a b g)
       (and (contains? a :c) (contains? b :c) (not shift?) (not div?) (not (float-g? g)))
       (lit-val (wrap-int (fold-int h (:c a) (:c b)) g) g)
       ;; C's integer division truncates as Go's; by zero, or MIN by -1, left to ci's helper
-      (and (contains? a :c) (contains? b :c) div? (int-g? g) (not (zero? (long (:c b))))
-           (not (and (= -1 (long (:c b))) (not (unsigned-g? g)))))
+      (and (contains? a :c) (contains? b :c) div? (int-g? g) (not (zero? (:c b))) ; (a uint64 constant may be past a long's)
+           (not (and (= -1 (:c b)) (not (unsigned-g? g)))))
       (let [x (biginteger (:c a)) y (biginteger (:c b))]
         (lit-val (wrap-int (if (= h '/) (.divide x y) (.remainder x y)) g) g))
+      ;; a shift of a constant by one below the width folded: Go refuses its own, uint32(C) << 5 that overflows, uint64(int64(-3) >> 41)
+      (and shift? (int-g? g) (contains? a :c) (contains? b :c) (<= 0 (:c b) (dec (long (or (widths g) 64)))))
+      (let [x (biginteger (wrap-int (:c a) g)) n (int (:c b))]
+        (lit-val (wrap-int (if (= h '<<) (.shiftLeft x n) (.shiftRight x n)) g) g))
       (and (contains? a :c) (contains? b :c) (float-g? g) ('#{+ - * /} h))
       (lit-val (fold-float h (:c a) (:c b) (= g 'float32)) g)
       :else
@@ -826,13 +844,13 @@
             w (long (or (widths g) 64))
             e (cond
                 shift? (let [mask (if (<= w 32) 31 63)
-                             n (if (and (contains? b :c) (<= 0 (long (:c b)) (dec w)))
+                             n (if (and (contains? b :c) (<= 0 (:c b) (dec w)))
                                  (:c b)
                                  (list 'bit-and (list 'conv 'uint y) mask))
                              x (if (go-const? a) (list 'conv g x) x)]
                          (list h x n))
                 (and div? (int-g? g))
-                (if (and (contains? b :c) (not (zero? (long (:c b)))) (or (unsigned-g? g) (not= -1 (long (:c b)))))
+                (if (and (contains? b :c) (not (zero? (:c b))) (or (unsigned-g? g) (not= -1 (:c b))))
                   (list (if (= h '/) '/ '%) x y)
                   (let [x64 (if (go-const? a) (wrap-int (:c a) 'int64) (list 'conv 'int64 x))
                         y64 (if (go-const? b) (wrap-int (:c b) 'int64) (list 'conv 'int64 y))]
@@ -2447,7 +2465,9 @@
                           ot (if (:c.op-type a) (gtype (:c.op-type a)) g)
                           ;; a pointer's ++ and += step by the pointee's size
                           ptr? (= :ptr (:k (ctype (:ct p))))
-                          ot (if ptr? 'int64 ot)
+                          ;; a _Bool's: computed as an int, stored as value != 0, never by Go's ++ or op= on its byte (CGO_FAULT bool-byte)
+                          bool? (and (= :bool (:k (ctype (:ct p)))) (not (fault? "bool-byte")))
+                          ot (cond ptr? 'int64 (and bool? (= ot g)) 'int32 :else ot)
                           sc (when ptr? (elem-size p))
                           one (if cx (cx-operand (lit-val (if (#{'dec! 'pre-dec!} h) -1 1) 'int32) ot) (if (wide-g? ot) (wide-const ot 1 nil) (if (symbol? sc) (var-val sc) (lit-val (if (float-g? ot) 1.0 (or sc 1)) ot))))
                           v (if v (if ('#{<< >>} op) v (cx-operand v ot)) one)
@@ -2463,7 +2483,8 @@
                           post? (#{'inc! 'dec!} h)
                           old (when (and post? *used*) (bind (place-read p)))
                           cur (place-read p)
-                          new (conv (binary op (cx-operand cur ot) v ot) g)
+                          new (binary op (cx-operand cur ot) v ot)
+                          new (if bool? (conv (assoc new :e (cnd new) :g :bool) g) (conv new g))
                           simple (and (#{:local :gelem :gv} (:place p)) (not (:bits p)) (= ot g) (empty? (:s new)) (empty? (:s v)) (not (wide-g? g))
                                       (or (nil? cx) (and (:native cx) ('#{+ -} op) (cx-of (:g v)))))
                           px (when (not= :mem (:place p)) (place-expr p))
@@ -2473,7 +2494,7 @@
                                  (and simple unit (not cx) (#{'inc! 'pre-inc!} h)) (list 'inc! px)
                                  (and simple unit (not cx) (#{'dec! 'pre-dec!} h)) (list 'dec! px)
                                  ;; a shift by a constant count below the width is Go's x <<= c; any other count the mask's
-                                 (and simple (int-g? g) ('#{<< >>} op) (contains? v :c) (<= 0 (long (:c v)) (dec (long (widths g)))))
+                                 (and simple (int-g? g) ('#{<< >>} op) (contains? v :c) (<= 0 (:c v) (dec (long (widths g)))))
                                  (list 'set! px op (:c v))
                                  (and simple (not ('#{/ % << >>} op)))
                                  (list 'set! px (arith-op op g) (:e (rounded v)))
@@ -2624,7 +2645,7 @@
   (let [u (chk/unq t)]
     (cond (#{:struct :union} (:k u)) (if (and (:g v) (= (:g v) (place-g u))) v (machine! "an aggregate initialized from a value of another type"))
           (vec-info u) (vec-bits (if (vec-of v) v (machine! "a vector initialized from no vector")) t)
-          (scalar? u) (do (when (or (:init-list v) (nil? (:g v))) (machine! "a scalar initialized from no value")) (rounded (conv v (gtype u))))
+          (scalar? u) (do (when (or (:init-list v) (nil? (:g v))) (machine! "a scalar initialized from no value")) (rounded (conv-ct v u)))
           :else (machine! "an initializer of " (pr-str (:k u))))))
 
 (defn- init-expr
@@ -3054,7 +3075,7 @@
                    ;; slot does (hoist-decls)
                    (nil? init) (list ::decl (with-meta sym {:tag g ::noinit true}) (zero-of g))
                    (zero-init? init ct) (list ::decl (with-meta sym {:tag g}) (zero-of g))
-                   (and (not agg?) (or (go-const? init) (:cc init))) (list ::decl (with-meta sym {:tag g}) (:e (conv init g)))
+                   (and (not agg?) (or (go-const? init) (:cc init))) (list ::decl (with-meta sym {:tag g}) (:e (if (scalar? (chk/unq ct)) (conv-ct init ct) (conv init g))))
                    :else (list ::decl (decl-g! sym g) ie))]
         (cond-> (conj (into (vec vs) is) decl)
           top? (conj (list ::vla-down (let [es (csize (:of u))] (room-size (if (= 1 es) vn (list '* vn es)) (obj-align (:c.res a) ct)))))
@@ -3126,8 +3147,14 @@
   the first."
   [v ops]
   (let [g (if (= :bool (:g v)) 'int32 (:g v))
+        ;; C promotes the value: a char's switch with a case no char holds (255) is an int's, else that case would be another's (-1).
+        ;; Fault (c-small-types.c): switch-narrow, the char's
+        g (if (and ('#{int8 uint8 int16 uint16} g) (not (fault? "switch-narrow"))
+                   (some (fn [labs] (some #(and (= 'scf.case (op-nm %)) (not= (case-values % 'int32) (case-values % g))) labs)) (own-cases ops)))
+            'int32 g)
         v (conv v g)
         [s [e]] (seqv [v])
+        e (if (go-const? v) (list 'conv g e) e) ; Go's constant alone is an int, a uint64's past one refused
         ops (vec ops)
         label? case-label?]
     (if (or (not (or (empty? ops) (label? (first ops))))
@@ -3758,6 +3785,12 @@
   [body]
   (let [[decls body] (hoist-decls body)
         body (drop-dead (drop-after-goto (flatten-into-blocks body) false))
+        ;; a variable left with no mention (its statements dead, dropped): no declaration; one only assigned: read by _ = x, which
+        ;; Go asks (its own, where it was declared, dropped with that code)
+        in-closures (set (filter symbol? (tree-seq coll? seq (vals (:closures @*f*)))))
+        read (into in-closures (reads-of body))
+        named (into in-closures (filter symbol?) (tree-seq coll? seq body))
+        decls (vec (mapcat (fn [d] (let [x (second d)] (cond (contains? read x) [d] (contains? named x) [d (list 'set! '_ x)] :else []))) decls))
         parents (HashMap.)
         gotos (java.util.ArrayList.)
         stmt-list? (fn [x] (or (vector? x) (and (seq? x) (not= 'if (first x)))))
@@ -4214,6 +4247,14 @@
 (defn- uses-sym? [forms s]
   (boolean (some #(= s %) (tree-seq coll? seq forms))))
 
+(defn- sym-index
+  "Every leaf of forms (what uses-sym? compares a symbol with), a set: walked once, asked per symbol (leftovers' row 41: a walk of the
+  package per symbol asked was 5.8 of 20.7 s)."
+  ^java.util.HashSet [forms]
+  (let [h (java.util.HashSet.)]
+    ((fn walk [x] (if (coll? x) (run! walk (seq x)) (.add h x))) forms)
+    h))
+
 (defn- wtype-lit "A wty's crt.WType literal, as cf2g's wvars." [w]
   (let [n (Long/parseLong (subs w 1))]
     (case (first w)
@@ -4400,7 +4441,14 @@
                           (let [nt2 (into nt (for [n plain :when (some nt (:calls (r0 n)))] n))]
                             (if (= nt2 nt) nt (recur nt2))))
                 r (try-all plain needs-t)
-                plain (set (filter #(and (contains? plain %) (not (:machine (r %)))) names))]
+                ;; leftovers' row 17: none of the plain functions turns machine here. The plain set was settled with every plain
+                ;; function taking t; needs-t is a part of it, and every machine cause that reads it (a VLA beside ci's frames, a
+                ;; function of no frame size) is taken only by a function that takes t or calls one that does, so a smaller needs-t
+                ;; takes none the larger did not. Were one to turn, its callers would be printed calling it plain: an error, not a
+                ;; filter.
+                _ (when-let [m (seq (filter #(:machine (r %)) (filter plain names)))]
+                    (throw (ex-info (str "cgo: a plain function turned machine with the final threads: " (str/join " " m)
+                                         " (" (:machine (r (first m))) ")") {:turned (vec m)})))]
             ;; the turns the plain functions took, one number a turn of the statics'
             [ctx plain needs-t r (mapv peek @ran)]))
         ;; the reference rungs (*refs*, arbace.kernel.cgo.refs): cfacts' shapes the printer takes, settled with cfacts; then the
@@ -4503,8 +4551,9 @@
                       infos (sort-by (comp str :key) (filter some? (vals @(:aggs ctx))))
                       held? (fn [x] (or (:opaque x) (:vec x) (:cx x)))
                       forms (into forms (mapcat #(agg-forms % taken) (remove held? infos)))
-                      own? (fn [x] (some #(uses-sym? (filter (fn [f] (and (seq? f) (#{'go/func 'go/type 'go/var} (first f)))) forms) %)
-                                         [(:name x) (:load x) (:store x)]))
+                      ;; the symbols the functions, types and variables name, walked once
+                      ^java.util.HashSet own-syms (sym-index (filter (fn [f] (and (seq? f) (#{'go/func 'go/type 'go/var} (first f)))) forms))
+                      own? (fn [x] (some #(.contains own-syms %) [(:name x) (:load x) (:store x)]))
                       forms (into forms (mapcat #(agg-forms % taken) (filter #(and (held? %) (not (:cx %)) (own? %)) infos)))
                       ;; a complex type's functions, those named alone, its struct when a function or a variable's type names it
                       named (HashSet.)
@@ -4518,7 +4567,8 @@
                                                     fns (filter #(and (not (type? %)) (use %)) fs)]
                                                 (concat (when (or (seq fns) (.contains named (:name x))) (filter type? fs)) fns)))
                                       (filter :cx infos)))))
-        used (fn [s] (uses-sym? (filter #(and (seq? %) (= 'go/func (first %))) forms) s))
+        ^java.util.HashSet fn-syms (sym-index (filter #(and (seq? %) (= 'go/func (first %))) forms))
+        used (fn [s] (.contains fn-syms s))
         crung (into {} (for [f (:functions (facts/census unit))] [(:name f) (:rung f)]))
         forms (into forms (filter #(used (second %)) helpers))
         forms (into forms (wide-decls forms (:wide ctx)))

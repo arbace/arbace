@@ -1,0 +1,488 @@
+(ns arbace.kernel.managedc.wasm
+  "The managed dialect's compiler for Wasm (doc/core/SPEC.md §22.19, §32.50): a :direct target over wai's machine (go/arbace/wai),
+  managedc-wasm, the sixth. A module's unit (arbace.kernel.wasm's lowering) is a package of Go functions, each a core.func as wai
+  runs a translated function (wai.NativeFn, registered under the module's bytes' SHA-256 as w2g's and the evaluator's are): its
+  locals in the machine's slots at fp, its SSA values Go variables of wai's V, Wasm's blocks, loops and ifs Go's labelled loops,
+  a branch by depth a break or a continue of its label. What it writes itself: constants, locals, globals, calls, select, the
+  integers' arithmetic and comparisons that cannot trap, ref.is_null, ref.eq and ref.as_non_null, and gc's structs, arrays, i31
+  and casts as calls of wai's twin bodies (CR11-W49, the evaluator's text of each). A call of a function of the unit is direct
+  (wai.Machine.Direct, CR11-W56). Any other operation is the evaluator's own step, loaded from the operation's text by
+  the evaluator's loader at the package's init (corewasm.NewOp) and run in a scratch frame: one text of each, the evaluator's.
+  A try_table is a labelled block, an exception a status each call and step returns (CR11-W51 (b)). What it refuses, by name,
+  makes the unit run on the evaluator, counted: a legacy try, rethrow and delegate, a v128 constant, a branch on a descriptor's
+  cast. A primitive's call (data.drop, elem.drop, table.grow) is the evaluator's step, loaded after its core.fn-ref.
+
+    emit ROOT SRC PREFIX LIST       each unit of LIST (NAME TAB HASH TAB CORE a line: HASH the module's bytes' SHA-256 in hex) as
+                                    the package PREFIX/NAME under SRC/go/; SRC/NAME.unit: NAME, KEY, ok or why it was refused
+    census ROOT LIST                each unit of LIST: ok, or why it is refused; nothing written"
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.control :as ctl]
+            [arbace.kernel.managedc :as mc]
+            [arbace.kernel.managedc.emit :as em :refer [memo! refuse tagged mutant?]]
+            [arbace.kernel.managedstore :as ms]
+            [arbace.kernel.munits :as mu]
+            [arbace.walk :as walk]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private V 'wai/V)
+(def ^:private ^:dynamic *wl* "The labels around: [{:kind :func|:block|:loop :go LABEL :vars [S ...]} ...], the innermost last." [])
+(def ^:private ^:dynamic *fr* "The function being written: {:size N :nr N :ni IMPORTED-FUNCTIONS}." nil)
+(def ^:private ^:dynamic *prims* "The function's core.fn-ref {:prim ...} results: {NAME ATTRS}, for the calls :via :prim." nil)
+
+(defn- at-depth [d]
+  (let [n (count *wl*) i (- n 1 (long d))]
+    (when (neg? i) (refuse "a branch to depth " d " of " n " labels"))
+    (nth *wl* i)))
+
+(defn- scratch "The scratch frame's base above the function's slots." [] (list '+ 'fp (:size *fr*)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; an operation the evaluator runs: its text, its values renamed (distinct operands, the loader's slots)
+
+(defn- op-text [{:keys [raw]}]
+  (let [[_ res nm args & opts] raw
+        res' (vec (map-indexed (fn [i _] (symbol (str "%r" i))) res))
+        args' (vec (map-indexed (fn [i _] (symbol (str "%a" i))) args))
+        opts (k/op-opts raw)]
+    (when (seq (:regions opts)) (refuse "no rule for " nm " with regions"))
+    (k/pr-data (concat (list 'op res' nm args') (when (:attrs opts) [:attrs (:attrs opts)]) (when (:type opts) [:type (:type opts)])))))
+
+(defn- evaluator-op "The package variable of O's step, after the operations of text PRE (§22.19)." [o & [pre]]
+  (let [t (str pre (op-text o))] (memo! [:op t] "o" (quote (* cw/Op)) (list (quote cw/NewOp) t))))
+
+(defn- throw-to
+  "The statements that throw the exception in variable E on (CR11-W51 (b)): to the innermost try_table around, its variable set
+  and its label left, else out of the function."
+  [e]
+  (if-let [t (last (filter :try *wl*))]
+    [(list 'set! (:try t) e) (list 'break (:go t))]
+    [(list 'return e)]))
+
+(defn- run-op
+  "O run as the evaluator's step over the expressions ES (after PRE's operations): [STATEMENTS RESULTS], its status tested and
+  each result bound to a variable."
+  [o es & [pre]]
+  (let [e (em/fresh "e") ov (evaluator-op o pre) sfp (scratch) rs (vec (repeatedly (count (:res o)) #(em/fresh "t")))]
+    [(concat [[:bind e (list* '.Run ov 'm 'f sfp es)] (list* 'when (list '!= e nil) (throw-to e))]
+             (map (fn [r i] [:bind r (list '.R ov 'm sfp i)]) rs (range)))
+     rs]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; values
+
+(defn- canon [x] (memo! [:canon x] "k" '(* cw/Canon) (list 'cw/NewCanon x)))
+(defn- tid [x] (list '.ID (canon x) 'f))
+(defn- heap [form] (memo! [:heap (k/pr-data form)] "h" '(* cw/Heap) (list 'cw/NewHeap (k/pr-data form))))
+
+(defn- const [at]
+  (let [ty (:ty at)]
+    (cond (:null at) [(list 'lit V) :pure]
+          (= (quote i32) ty) (let [x (cond-> (long (or (:value at) 0)) (= "wasm-k32" em/*mutant*) inc)] [(memo! [:k32 x] "k" V (list (quote cw/K32) x)) :pure])
+          (= 'i64 ty) [(memo! [:k64 (:value at)] "k" V (list 'cw/K64 (or (:value at) 0))) :pure]
+          (contains? '#{f32 f64} ty) [(memo! [:kb ty (:bits at)] "k" V (list 'cw/K64 (if (= 'f32 ty) (bit-and (long (or (:bits at) 0)) 0xffffffff) (or (:bits at) 0)))) :pure]
+          :else nil)))
+
+(def ^:private int-ops '{:add + :sub - :mul * :and bit-and :or bit-or :xor bit-xor})
+
+(defn- num-int [{:keys [attrs args]} [a b]]
+  (let [{:keys [op ty msg imm]} attrs g (int-ops op)]
+    (when (and g (not msg) (not imm) (= 2 (count args)) (contains? '#{i32 i64} ty))
+      (if (= 'i32 ty)
+        [(list 'lit V :L (list 'conv 'uint64 (list g (list 'cw/U32 a) (list 'cw/U32 b)))) :pure]
+        [(list 'lit V :L (list g (list '.-L a) (list '.-L b))) :pure]))))
+
+(def ^:private cmps '{:eq == :ne != :lt < :le <= :gt > :ge >=})
+
+(defn- num-cmp [{:keys [attrs args]} [a b]]
+  (let [{:keys [pred ty signed]} attrs n (count args)]
+    (when (contains? '#{i32 i64} ty)
+      (let [w (fn [e] (if (= 'i32 ty) (if signed (list 'conv 'int32 (list 'cw/U32 e)) (list 'cw/U32 e)) (if signed (list 'conv 'int64 (list '.-L e)) (list '.-L e))))]
+        (cond (and (= :eqz pred) (= 1 n)) [(list 'cw/B (list '== (w a) 0)) :pure]
+              (and (cmps pred) (= 2 n) (or (contains? #{:eq :ne} pred) (some? signed))) [(list 'cw/B (list (cmps pred) (w a) (w b))) :pure]
+              :else nil)))))
+
+(defn- load-op
+  "A scalar load (flat.load) as wai's exec reads it: cw's LoadN (the bytes, unsigned, or wai's trap) converted to the value."
+  [{:keys [attrs args]} [a]]
+  (let [{:keys [ty size signed op memory offset]} attrs off (or offset 0)
+        full ('{i32 4 f32 4 i64 8 f64 8} ty) n (or size full)
+        rd (list (symbol "cw" (str "Load" (* 8 (long (or n 0))))) 'f (or memory 0) a off)
+        mut (= "wasm-load-sign" em/*mutant*)]
+    (when (and full (not op) (= 1 (count args)) (integer? off) (<= 0 off Long/MAX_VALUE) (<= (long n) (long full)))
+      [(list 'lit V :L
+             (cond (= n full) (if (= 4 full) (list 'conv 'uint64 rd) rd)
+                   (and signed (not mut)) (let [w (list 'conv ('{1 int8 2 int16 4 int32} n) rd)]
+                                            (if (= 4 full) (list 'conv 'uint64 (list 'conv 'uint32 (list 'conv 'int32 w))) (list 'conv 'uint64 (list 'conv 'int64 w))))
+                   :else (list 'conv 'uint64 rd)))
+       :call])))
+
+(def ^:private float-ops '{:add "Add" :sub "Sub" :mul "Mul" :div "Div"})
+
+(defn- float-op
+  "f32's and f64's add, sub, mul and div (num.float): the evaluator's own text, corewasm's F32Add to F64Div."
+  [{:keys [attrs args]} [a b]]
+  (let [{:keys [ty op]} attrs g (float-ops op)]
+    (when (and g (= 2 (count args)) (= #{:ty :op} (set (keys attrs))) (contains? '#{f32 f64} ty))
+      [(list 'lit V :L (list (symbol "cw" (str "F" (subs (name ty) 1) g)) (list '.-L a) (list '.-L b))) :pure])))
+
+(defn- gc-own?
+  "gc's operations the target writes as calls of wai's twin bodies (the evaluator's own, corewasm's gcOwn) or as a few Go lines
+  (ref.is_null, ref.eq, ref.as_non_null: wai's leaves), with one result."
+  [{:keys [op attrs]}]
+  (case op
+    (obj.new obj.get) (not (:desc attrs))
+    obj.box true
+    obj.array-new (not (:from attrs))
+    (obj.array-get obj.array-len) (not= :table (:of attrs))
+    (obj.is obj.eq) true
+    obj.cast (not (:desc attrs))
+    false))
+
+(defn- gc-op [{:keys [op attrs] :as o} es]
+  (let [[a b] es t (tid (:typeidx attrs 0)) vs (list* 'lit (list 'slice V) es)]
+    (case op
+      obj.new (if (:default attrs) [(list '.StructNewDefault 'm t) :alloc] [(list '.StructNew 'm t vs) :alloc])
+      obj.get [(list '.StructGet 'm a t (:field attrs 0) (boolean (:signed attrs))) :call]
+      obj.array-new (cond (:default attrs) [(list '.ArrayNewDefault 'm t (list 'cw/Idx a)) :call]
+                          (:fill attrs) [(list '.ArrayNew 'm t (list 'cw/Idx b) a) :call]
+                          :else [(list '.ArrayNewFixed 'm t vs) :call])
+      obj.array-get [(list '.ArrayGet 'm a t (list 'cw/Idx b) (boolean (:signed attrs))) :call]
+      obj.array-len [(list '.ArrayLen 'm a) :call]
+      obj.box (cond (= :i31 (:box attrs)) [(list 'wai/RefI31 a) :pure]
+                    (= :i31 (:unbox attrs)) [(list 'wai/I31Get a (boolean (:signed attrs))) :call]
+                    :else nil)
+      obj.is (if (:null attrs) [(list 'cw/B (list 'cw/Null a)) :pure] [(list '.Test (heap (:ref attrs)) 'm 'f a) :pure])
+      obj.eq [(list 'cw/B (list '== a b)) :pure]
+      obj.cast (if (:non-null attrs) [(list 'cw/NonNull a) :call] [(list '.Cast (heap (:ref attrs)) 'm 'f a) :call])
+      nil)))
+
+(defn- own
+  "An operation of one result the target writes as an expression, over the operands' expressions ES: [FORM CLASS], or nil (the
+  target's op writes it as statements, the evaluator's step among them)."
+  [{:keys [op attrs res regs] :as o} es]
+  (when (and (= 1 (count res)) (empty? regs))
+    (or (case op
+          place.get (when (contains? attrs :local) [(list 'cw/Get 'm (list '+ 'fp (:local attrs))) :read])
+          unit.global-get [(list '.-Val (list 'aget '(.-Globals (.-Inst f)) (:global attrs 0))) :read]
+          core.select (let [[a b c] es] [(list 'cw/Sel (list 'cw/Truth c) a b) :pure])
+          num.int (num-int o es)
+          num.cmp (num-cmp o es)
+          flat.load (load-op o es)
+          num.float (float-op o es)
+          bound.handle (when (= 1 (count (:args o))) (cond (= {:to :extern} attrs) [(list (quote cw/ExternOf) (first es)) :pure]
+                                                           (= {:to :any} attrs) [(list (quote cw/AnyOf) (first es)) :pure]))
+          obj.array-get (when (= :table (:of attrs)) [(list (quote cw/TableGet) (quote f) (:table attrs 0) (first es)) :call])
+          nil)
+        (when (gc-own? o) (gc-op o es)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; control, as Go's labelled loops
+
+(defn- jump "The statements that go to label L with the expressions ES." [l es]
+  (case (:kind l)
+    :func (if (= 1 (count es)) [(list 'cw/Put 'm 'fp (first es)) '(return nil)] [(list* 'cw/PutN 'm 'fp es) '(return nil)])
+    :block (concat (when (seq (:vars l)) [(list 'set! (list* 'values (:vars l)) (list* 'values es))]) [(list 'break (:go l))])
+    :loop (concat (when (seq (:vars l)) [(list 'set! (list* 'values (:vars l)) (list* 'values es))]) [(list 'continue (:go l))])))
+
+(defn- vars [n] (vec (repeatedly n #(em/fresh "t"))))
+(defn- assign-k [vs] (cond (empty? vs) {:assign []} (= 1 (count vs)) {:assign (first vs) :rs [nil]} :else {:assign vs :rs (vec (repeat (count vs) nil))}))
+(defn- new-label [] (keyword (str "l" (em/fresh ""))))
+(defn- bound [vs es] (mapv (fn [v e] [:bind v e]) vs es))
+(defn- kept "A read of each variable, so that one assigned and never read is still declared." [vs] (map (fn [v] (list 'set! '_ v)) vs))
+(defn- values-d [vs] (mc/many (mapv (fn [v] {:e v :cls :pure}) vs)))
+
+(defn- region-env [env r ps] (update env :vals into (map (fn [p v] [p {:e v :cls :pure}]) (:params r) ps)))
+
+(defn- structured
+  "scf.block, scf.loop, scf.if: [STATEMENTS ENV] and the result variables."
+  [env {:keys [op args regs res] :as o}]
+  (let [[ss env] (mc/bind-pending env (constantly false))
+        [s2 es _ env] (mc/take-args env args :now)
+        [es c] (if (= 'scf.if op) [(pop es) (peek es)] [es nil])
+        rv (vars (count res)) l (new-label)
+        lp (fn [body] (list 'label l (list* 'while true (em/block (concat body [(list 'break l)])))))
+        side (fn [r kind lvars]
+               (let [ps (vars (count (:params r)))
+                     body (binding [*wl* (conj *wl* {:kind kind :go l :vars lvars})]
+                            (mc/walk (:ops r) (region-env env r ps) (assign-k rv)))]
+                 [ps (concat (bound ps es) body)]))]
+    (when (and (= 'scf.if op) (nil? c)) (refuse (:nm o) " has no condition"))
+    [(-> (into ss s2) (into (bound rv (repeat (list 'lit V))))
+         (into (case op
+                 scf.block (let [[_ b] (side (first regs) :block rv)] [(lp b)])
+                 scf.loop (let [r (first regs) ps (vars (count (:params r)))
+                                body (binding [*wl* (conj *wl* {:kind :loop :go l :vars ps})]
+                                       (mc/walk (:ops r) (region-env env r ps) (assign-k rv)))]
+                            (concat (bound ps es) (kept ps) [(lp body)]))
+                 scf.if (let [[_ t] (side (first regs) :block rv)
+                              e (if-let [r (second regs)] (second (side r :block rv))
+                                        (do (when-not (= (count es) (count rv)) (refuse (:nm o) ": no else and other results than its parameters"))
+                                            ;; (no results: no else at all; an empty set! printed `else { = }`, the reading's H1)
+                                            (when (seq rv) [(list 'set! (list* 'values rv) (list* 'values es))])))]
+                          [(lp [(if (seq e)
+                                  (list 'if (list 'cw/Truth c) (em/do-form t) (em/do-form e))
+                                  (list 'if (list 'cw/Truth c) (em/do-form t)))])])))
+         (into (kept rv)))
+     env rv]))
+
+(defn- branch
+  "scf.break and scf.continue: statements, and for a conditional one the values that go on (its results)."
+  [env {:keys [op args attrs res] :as o}]
+  (let [[ss es _ env] (mc/take-args env args :now)
+        tv (vars (count es)) ss (into ss (bound tv es)) es tv
+        cont? (= 'scf.continue op)
+        check (fn [l plain?]
+                (when (and cont? (not= :loop (:kind l))) (refuse (:nm o) " to a label not a loop's"))
+                (when (and (not cont?) plain? (= :loop (:kind l))) (refuse (:nm o) " to a loop's label"))
+                l)
+        on (:on attrs)]
+    (cond
+      (:switch attrs)
+      (let [ds (conj (vec (:depths attrs)) (:else attrs 0)) [vs x] [(pop es) (peek es)]]
+        [(conj ss (list* 'switch (list 'cw/U32 x)
+                         ;; (the cases made now, while *wl* holds structured's labels: a lazy map read them after the binding
+                         ;; ended, one label too far out, the reading's H2); a target that is a loop's label is continued
+                         ;; (jump's continue with the loop's parameters), as br_if's is: Wasm's br_table to a loop (the LOW)
+                         (concat (into [] (map-indexed (fn [i d] (list* 'case [i] (jump (check (at-depth d) false) vs)))) (pop ds))
+                                 [(list* 'default (jump (check (at-depth (peek ds)) false) vs))])))
+         nil])
+      (nil? on)
+      (let [l (check (at-depth (:depth attrs 0)) (not (:if attrs)))]
+        (if (:if attrs)
+          (let [[vs x] [(pop es) (peek es)]]
+            [(conj ss (list* 'when (list 'cw/Truth x) (jump l vs))) vs])
+          [(into ss (jump l es)) nil]))
+      :else
+      (let [l (at-depth (:depth attrs 0)) r (peek es) below (pop es)]
+        (case on
+          :null [(conj ss (list* 'when (list 'cw/Null r) (jump l below))) es]
+          :non-null [(conj ss (list* 'when (list 'not (list 'cw/Null r)) (jump l es))) below]
+          (:cast :cast-fail)
+          (let [h (heap (:cast-to attrs))]
+            [(conj ss (list* 'when (list '== (list '.Is h 'm 'f r) (= :cast on)) (jump l es))) es])
+          (refuse "no rule for " (:nm o) " :on " on))))))
+
+(defn- prompt
+  "dc.prompt {:tag \"wasm\"} of a try_table (:catches; CR11-W51 (b)): [STATEMENTS ENV] and the result variables. The body is a
+  labelled block whose throws set the try's variable and leave it; after it, the catches in order, each going to its label with
+  the exception's values (and its exnref), else the exception thrown on."
+  [env {:keys [args attrs regs res] :as o}]
+  (when (or (:handlers attrs) (contains? attrs :delegate)) (refuse "no rule for " (:nm o) ": a legacy try (try ... catch, delegate)"))
+  (when-not (= "wasm" (:tag attrs)) (refuse "no rule for " (:nm o) " not Wasm's"))
+  (when-not (= 1 (count regs)) (refuse "no rule for " (:nm o) " with " (count regs) " regions"))
+  (let [[ss env] (mc/bind-pending env (constantly false))
+        [s2 es _ env] (mc/take-args env args :now)
+        ;; a catch's label is the try_table's context's, outside its own
+        cs (mapv (fn [c]
+                   (let [[k & more] c d (last more) l (at-depth d)
+                         kind (name k) all? (str/starts-with? kind "catch_all") ref? (str/ends-with? kind "_ref")]
+                     {:all all? :ref ref? :tag (when-not all? (first more)) :to l}))
+                 (:catches attrs))
+        rv (vars (count res)) l (new-label) ex (em/fresh "t") r (first regs)
+        ps (vars (count (:params r)))
+        body (binding [*wl* (conj *wl* {:kind :block :go l :vars rv :try ex})]
+               (mc/walk (:ops r) (region-env env r ps) (assign-k rv)))
+        exv (if (= "wasm-ref-bare" em/*mutant*) (list 'cw/Bare ex) ex)
+        catch (fn [{:keys [all ref tag to]}]
+                ;; the label's arity: a block's and a loop's its variables, the function's its results (*fr*'s :nr; the reading's
+                ;; finding 1: the function's label has no variables, so its catch gave none of the values)
+                (let [arity (if (and (= :func (:kind to)) (not= "wasm-func-arity" em/*mutant*)) (:nr *fr*) (count (:vars to)))
+                      n (- (long arity) (if ref 1 0))
+                      vals (concat (when-not all (map (fn [i] (list 'cw/Val ex i)) (range n)))
+                                   (when ref [(list 'cw/Ref 'm exv)]))
+                      go (jump to vals)]
+                  (if (or all (= "wasm-any-tag" em/*mutant*)) go [(list* 'when (list 'cw/Catches 'f tag ex) go)])))]
+    [(-> (into ss s2) (into (bound rv (repeat (list 'lit V))))
+         (conj [:bind ex '(cw/NoExn)])
+         (into (bound ps es)) (into (kept ps))
+         (conj (list 'label l (list* 'while true (em/block (concat body [(list 'break l)])))))
+         (conj (list* 'when (list '!= ex nil) (concat (mapcat catch (if (= "wasm-catch-order" em/*mutant*) (reverse cs) cs)) (throw-to ex))))
+         (into (kept rv)))
+     env rv]))
+
+(defn- callee "A call's callee and its arguments' expressions." [o es]
+  (let [at (:attrs o)]
+    (case (:op o)
+      core.call [(list 'cw/Fn 'f (:func at 0)) es]
+      core.call-indirect
+      (case (:via at)
+        :table [(list 'cw/Indirect 'm 'f (:table at 0) (:typeidx at 0) (peek es)) (pop es)]
+        :ref [(list 'cw/RefFn 'm (peek es)) (pop es)]
+        (refuse "no rule for " (:nm o) " :via " (:via at))))))
+
+(defn- op
+  "The target's walk of operation O (managedc's :op): statements, or nil (the walk's then: an operation own writes, a constant)."
+  [{:keys [op args attrs res regs] :as o} env rst k]
+  (let [stmt (fn [ss env] (into ss (mc/walk rst env k)))
+        give (fn [ss vs env] (into (vec ss) (mc/give (mc/next-k o rst k) (values-d vs) env)))
+        ;; the evaluator's step, its status tested, its results given on
+        run (fn [pre] (let [[ss es _ env] (mc/take-args env args :now) [s2 rs] (run-op o es pre)]
+                        (if (empty? res) (stmt (into ss s2) env) (give (into ss s2) rs env))))]
+    (case op
+      (scf.block scf.loop scf.if) (let [[ss env rv] (structured env o)] (give ss rv env))
+      dc.prompt (let [[ss env rv] (prompt env o)] (give ss rv env))
+      (scf.break scf.continue) (let [[ss vs] (branch env o)] (if vs (give ss vs env) ss))
+      wasm.return (let [[ss es _ _] (mc/take-args env args :now)] (into ss (jump {:kind :func} es)))
+      core.trap (let [[ss _ _ _] (mc/take-args env args :now)] (conj ss (list 'cw/Trap (str (or (:msg attrs) (refuse (:nm o) " has no :msg")))) '(return nil)))
+      ;; throw and throw_ref: wai's, through the evaluator's step (a leaf), the exception its status
+      dc.abort (if (or (:rethrow attrs) (:desc attrs))
+                 (refuse "no rule for " (:nm o) (if (:rethrow attrs) ": a legacy rethrow" ": a descriptor's"))
+                 ;; what follows a throw is not reached: not walked (its values may be none)
+                 (let [[ss es _ _] (mc/take-args env args :now)] (into ss (first (run-op o es)))))
+      (dc.capture dc.resume dc.wind) (refuse "no rule for " (:nm o) ": a continuation (CR11-W51)")
+      place.set
+      (let [[ss [e] _ env] (mc/take-args env args :now) s (em/fresh "t") i (:local attrs)]
+        (when-not i (refuse "no rule for " (:nm o) " without :local"))
+        (if (seq res)
+          (into (conj ss [:bind s e] (list 'cw/Put 'm (list '+ 'fp i) s)) (mc/give (mc/next-k o rst k) {:e s :cls :pure} env))
+          (stmt (conj ss (list 'cw/Put 'm (list '+ 'fp i) e)) env)))
+      unit.global-set
+      (let [[ss [e] _ env] (mc/take-args env args :now)]
+        (stmt (conj ss (list 'set! (list '.-Val (list 'aget '(.-Globals (.-Inst f)) (:global attrs 0))) e)) env))
+      (core.call core.call-indirect)
+      (if (= :prim (:via attrs))
+        (let [pa (or (get @*prims* (first args)) (refuse (:nm o) ": its callee not a core.fn-ref {:prim ...}"))]
+          (run (k/pr-data (list 'op '[%a0] 'core.fn-ref [] :attrs pa))))
+        (let [[ss es _ env] (mc/take-args env args :now) [g as] (callee o es)]
+          (if (:tail attrs)
+            (conj ss (list* 'cw/Tail 'm 'fp g as) '(return nil))
+            ;; the call's status tested, its results read from its frame at once (the next call reuses it)
+            (let [e (em/fresh "e") rs (vars (count res)) size (:size *fr*)
+                  j (:func attrs 0) direct? (and (= (quote core.call) op) (>= (long j) (long (:ni *fr*))))
+                  base (list (quote +) (quote fp) size)
+                  ;; a function of the unit called directly (CR11-W56): its arguments put in its frame, no slice, no run
+                  call (if direct?
+                         (concat [(list (quote .X_ensure) (quote m) (list (quote +) (quote fp) (+ (long size) (count as))))]
+                                 (map (fn [a i] (list (quote cw/Put) (quote m) (list (quote +) (quote fp) (+ (long size) (long i))) a)) as (range))
+                                 [[:bind e (list (quote .Direct) (quote m) g (if (= "wasm-direct-base" em/*mutant*) (list (quote +) base 1) base) (symbol (str "n" j)))]])
+                         [[:bind e (list* (quote cw/Call) (quote m) (quote fp) size g (count res) as)]])
+                  ss (-> ss (into call)
+                         (conj (list* 'when (list '!= e nil) (throw-to e)))
+                         (into (map (fn [r i] [:bind r (list 'cw/Get 'm (list '+ 'fp (+ (long size) (long i))))]) rs (range))))]
+              (give ss rs env)))))
+      core.fn-ref (if (:prim attrs)
+                    (do (swap! *prims* assoc (first res) attrs)
+                        (into [] (mc/give (mc/next-k o rst k) {:e (list (quote lit) V) :cls :pure} env)))
+                    ;; ref.func: the evaluator's leaf, a value of the store's (its function's reference)
+                    (run nil))
+      (let [one? (and (= 1 (count res)) (empty? regs))]
+        (cond
+          (seq regs) (refuse "no rule for " (:nm o))
+          (and (= (quote obj.array-set) op) (= :table (:of attrs)))
+            (let [[ss [a b] _ env] (mc/take-args env args :now)] (stmt (conj ss (list (quote cw/TableSet) (quote f) (:table attrs 0) a b)) env))
+          (and (contains? (quote #{obj.set obj.array-set}) op) (or (= (quote obj.set) op) (not= :table (:of attrs))))
+            (let [[ss [a b c] _ env] (mc/take-args env args :now) t (tid (:typeidx attrs 0))]
+              (stmt (conj ss (if (= 'obj.set op) (list '.StructSet 'm a t (:field attrs 0) b) (list '.ArraySet 'm a t (list 'cw/Idx b) c))) env))
+          (contains? '#{core.const scf.yield core.nop} op) nil
+          (and one? (own o (vec (repeat (count args) nil)))) nil
+          :else (run nil))))))
+
+(def target
+  {:name :wasm :strategy :direct :value V :void (list 'lit V)
+   :type-of (constantly V) :cast (fn [e _ _] e)
+   :takes (constantly true)
+   :ret (fn [e] [(list 'cw/Put 'm 'fp e) '(return nil)])
+   :ret-many (fn [es] (if (seq es) [(list* 'cw/PutN 'm 'fp es) '(return nil)] ['(return nil)]))
+   :const (fn [at] (or (first (const at)) (refuse "no rule for core.const " (k/pr-data at))))
+   :lazy-ref? (constantly false)
+   :truth (fn [_ e] (list 'cw/Truth e))
+   :own own :op op
+   :rt {} :known 0})
+
+;; a unit as a package
+
+(defn- forms [core] (filter seq? (:forms (k/read-unit (slurp core)))))
+
+(defn- nimports [fs] (count (filter #(and (= 'unit.import (k/op-name %)) (= 'func (:kind (:attrs (k/op-opts %))))) fs)))
+
+(defn- func-decls
+  "core.func RAW as its body and its wai.NativeFn: [INDEX DECLS]."
+  [defs ni raw]
+  (let [at (:attrs (k/op-opts raw)) [_ ps rs] (:type (k/op-opts raw))
+        np (count ps) nr (count rs) nl (+ np (count (:locals (:decl at))))
+        size (max nl nr 1) i (:index at)
+        b (symbol (str "b" i)) n (symbol (str "n" i))]
+    (binding [*fr* {:size size :nr nr :ni ni} *prims* (atom {})]
+      (mc/analysed defs
+        (fn []
+          ;; a return inside a block is not the block's value (managedc's next-k takes a core.return after a result for its block's yield)
+          (let [o (mc/parse-op (walk/postwalk-replace {(quote core.return) (quote wasm.return)} raw) nil) r (first (:regs o))
+                body (binding [*wl* [{:kind :func}]] (em/block (concat (mc/walk (:ops r) mc/empty-env :tail) ['(return nil)])))]
+            [i [(list* 'go/func b [(tagged 'm '(* wai/Machine)) (tagged 'f '(* wai/Func)) (tagged 'fp 'int)] :results ['(* wai/Exn)] body)
+                (list 'go/func n [(tagged 'm '(* wai/Machine)) (tagged 'f '(* wai/Func)) (tagged 'fp 'int)] :results ['(* wai/Exn)]
+                      (list 'return (list 'cw/Guard 'm 'f 'fp np nl size b)))]]))))))
+
+(defn- hash-bytes [^String hex] (mapv #(Long/parseLong (subs hex (* 2 %) (+ 2 (* 2 %))) 16) (range 32)))
+
+(defn- unit-decls "The package of the unit in file CORE, HASH its module's: its declarations." [defs core hash]
+  (binding [mc/*t* target em/*u* (em/new-unit)]
+    (let [fs (forms core) ni (nimports fs)
+          funcs (mapv #(func-decls defs ni %) (filter #(= 'core.func (k/op-name %)) fs))
+          u @em/*u*]
+      (concat (:decls u)
+              (when (empty? funcs) [(list (quote go/var) (quote _) (quote cw/Guard))])
+              (mapcat second funcs)
+              [(list* 'go/func 'init [] (concat (:inits u)
+                                               [(list 'wai/RegisterAOT (list* 'lit '(array 32 byte) (hash-bytes hash))
+                                                      (list* 'lit '(map int wai/NativeFn) (map (fn [[i _]] [(- (long i) ni) (symbol (str "n" i))]) funcs)))]))]))))
+
+(def ^:private own-mutants
+  "The target's own faults (MANAGEDC_MUTANT), each one the run must find: wasm-k32 an i32 constant one more; wasm-any-tag a catch
+  that takes every exception (its tag not tested); wasm-ref-bare an exnref of the exception without its values (a throw_ref of it
+  drops the payload); wasm-direct-base a direct call whose callee's frame is one slot above its arguments;
+  wasm-load-sign a narrow signed load read unsigned; wasm-func-arity a catch to the function's label counting its values as a
+  block's, none; wasm-catch-order a try_table's catches tested last to first."
+  #{"wasm-k32" "wasm-any-tag" "wasm-ref-bare" "wasm-direct-base" "wasm-load-sign" "wasm-func-arity"
+    "wasm-catch-order"})
+
+(def ^:private imports '[^:alias [cw "arbace/corewasm"] [wai "arbace/wai"]])
+
+(defn- digest [root] (mc/digest root ["arbace/kernel/managedc/wasm.ae"]))
+
+(defn- lines [f] (map #(str/split % #"\t") (remove str/blank? (str/split-lines (slurp f)))))
+
+(defn- unit-key
+  "What the package of the unit in file CORE is made from (§32.7): its forms without their ids, its module's HASH, the compiler's
+  digest DIG and the control's mutant."
+  [dig core hash]
+  (mu/forms-key {:forms [(k/strip-ids (vec (forms core))) "wasm" hash dig (or em/*mutant* "")]}))
+
+(defn- emit-unit
+  "The unit NM of the file CORE as its package and its .unit file, through the units' store (§39.12): the file's bytes, NM, HASH, the
+  compiler's digest DIG and the mutant its parts. A unit refused is written as its .unit's why, no package."
+  [defs dig src prefix nm hash core]
+  (let [r (try (ms/through ["wasm" nm] [(ms/file-part "unit" core) ["name" nm] ["hash" hash] ["digest" dig] (ms/mutant-part)]
+                           (fn [] {:key (unit-key dig core hash) :decls (vec (unit-decls defs core hash))}))
+               (catch arbace.lang.ExceptionInfo e (if (:core/managedc (ex-data e)) {:why (.getMessage e)} (throw e))))]
+    (if (:why r)
+      (spit (str src "/" nm ".unit") (str nm "\t-\t" (:why r) "\n"))
+      (do (em/write-package! src (str prefix "/" nm) nm imports (str "generated by arbace.kernel.managedc.wasm from unit " (:key r) "; do not edit")
+                             (:decls r))
+          (spit (str src "/" nm ".unit") (str nm "\t" (:key r) "\tok\n"))))
+    (not (:why r))))
+
+(defn -main [& [cmd root & args]]
+  (let [rc (binding [em/*mutant* (not-empty (System/getenv "MANAGEDC_MUTANT"))]
+             (try
+               (when-not (or (nil? em/*mutant*) (em/mutants em/*mutant*) (own-mutants em/*mutant*)) (refuse "no mutant " em/*mutant*))
+               (case cmd
+                 "emit" (ms/with-store "wasm"
+                          (let [[src prefix lst] args defs (ctl/defs root) dig (digest root) rows (lines lst)
+                                ok (count (filter true? (doall (for [[nm hash core] rows] (emit-unit defs dig src prefix nm hash core)))))]
+                            (println "managedc:" (count rows) "units," ok "compiled," (- (count rows) ok) "refused")
+                            0))
+                 "census" (let [defs (ctl/defs root)
+                                bad (reduce (fn [n [nm hash core]]
+                                              (let [why (try (doall (unit-decls defs core hash)) nil
+                                                             (catch arbace.lang.ExceptionInfo e (if (:core/managedc (ex-data e)) (.getMessage e) (throw e)))
+                                                             (catch Exception e (when (System/getenv "MW_TRACE") (.printStackTrace e)) (str "internal: " e)))]
+                                                (println (str nm "\t" (or why "ok"))) (if why (inc (long n)) n)))
+                                            0 (lines (first args)))]
+                            (if (zero? (long bad)) 0 1))
+                 (do (println "usage: arbace.kernel.managedc.wasm emit ROOT SRC PREFIX LIST | census ROOT LIST") 2))
+               (catch arbace.lang.ExceptionInfo e
+                 (if (:core/managedc (ex-data e)) (do (println "refused:" (.getMessage e)) 3) (throw e)))))]
+    (shutdown-agents)
+    (System/exit rc)))

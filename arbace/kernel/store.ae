@@ -24,7 +24,11 @@
   not what it says is broken: made again, counted. Beside them DIR/STAGE/names/KK/SHA-256-OF-THE-NAME, the key last written for a unit's
   name, and DIR/STAGE/code/SALT, the code's and the switches' lines: from the two a miss says which part moved (ARBACE_UNIT_STORE_WHY=1).
 
-  ARBACE_UNIT_STORE_CHECK=1: each kept unit is made again and compared; a difference removes the entry and stops the run by name."
+  ARBACE_UNIT_STORE_CHECK=1: each kept unit is made again and compared; a difference removes the entry and stops the run by name.
+
+  The bound (CR6-S4, leftovers' row 43): DIR's files hold at most ARBACE_UNIT_STORE_MAX_GIB (default-max-gib). At most once an hour
+  (DIR/.trimmed's time) open trims DIR, every stage's, the least recently used first (an entry's time is when it was written or last
+  taken) to three quarters of the bound (trim!). An entry removed under a reader is a miss: the unit is made again."
   (:require [arbace.string :as str]
             [arbace.java.io :as io]
             [arbace.build.running :as running]
@@ -146,7 +150,9 @@
 
 (defn text "x's text (put!), every operation whole." ^String [x] (let [sb (StringBuilder.)] (put! sb x nil nil) (.toString sb)))
 
-(def ^:dynamic *mutant* "A control's: a key's numbers by first naming (:appearance), the guard (in-order?) not asked either (:appearance-unguarded)." nil)
+(def ^:dynamic *mutant* "A control's: a key's numbers by first naming (:appearance), the guard (in-order?) not asked either (:appearance-unguarded); trim!
+  removing the most recently used first (:trim-newest), or counting every file under the directory, links followed, as it did first
+  (:trim-walk)." nil)
 
 (defn number-order
   "The place of x, a number or a value's name (%N, with what follows its digits), in the order of the numbers, never of their texts, where
@@ -181,7 +187,7 @@
 
 (def quiet-env
   "The variables of those prefixes that choose no stage's output: where things are kept, how many run, what is said."
-  #{"ARBACE_UNIT_STORE" "ARBACE_UNIT_STORE_CHECK" "ARBACE_UNIT_STORE_WHY" "ARBACE_NATIVE_STORE" "ARBACE_NATIVE_STORE_CHECK"
+  #{"ARBACE_UNIT_STORE" "ARBACE_UNIT_STORE_CHECK" "ARBACE_UNIT_STORE_WHY" "ARBACE_UNIT_STORE_MAX_GIB" "ARBACE_NATIVE_STORE" "ARBACE_NATIVE_STORE_CHECK"
     "ARBACE_CODE_STAMP" "ARBACE_HOST_EXE" "ARBACE_KERNEL_JOBS" "ARBACE_PATH" "ARBACE_ROOT" "ARBACE_HEAVY_CMD" "CGO_DEBUG" "C2R_DEBUG"
     "ARBACE_HEAVY_HELD" "ARBACE_HEAVY_SLOT" "ARBACE_HEAVY_LOCK" "CI_RUNTIME"
     "CORE_KERNEL_THREADS" "CORE_KERNEL_JOBS" "CORE_KERNEL_WORK" "GOMEMLIMIT" "GOGC" "GOMAXPROCS" "GOCACHE" "GOTMPDIR" "GOTRACEBACK"})
@@ -242,6 +248,85 @@
          (Files/move (.toPath t) (.toPath f) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE StandardCopyOption/REPLACE_EXISTING]))
          (finally (.delete t)))))
 
+(def default-max-gib "The bound of a store's directory without ARBACE_UNIT_STORE_MAX_GIB, in GiB." 2)
+
+(defn max-bytes
+  "The bound of a store's directory in bytes: ARBACE_UNIT_STORE_MAX_GIB GiB (a positive number), else default-max-gib."
+  ^long []
+  (let [s (System/getenv "ARBACE_UNIT_STORE_MAX_GIB") g (try (when s (Double/parseDouble s)) (catch NumberFormatException _ nil))]
+    (long (* (if (and g (pos? (double g))) (double g) (double default-max-gib)) 1024 1024 1024))))
+
+(def ^:private trim-every "How long after a trim open trims again, in ms." (* 3600 1000))
+
+(defn- link? [^File f] (Files/isSymbolicLink (.toPath f)))
+(defn- own-dir? "A directory, not a link to one." [^File f] (and (not (link? f)) (.isDirectory f)))
+(defn- own-file? "A file, not a link to one." [^File f] (and (not (link? f)) (.isFile f)))
+(defn- children [^File d] (when (own-dir? d) (seq (.listFiles d))))
+(defn- named? [re ^File f] (boolean (re-matches re (.getName f))))
+(def ^:private temp-name "write-whole!'s file being written (File/createTempFile \"new-\" \".tmp\")." #"new-[0-9]+\.tmp")
+
+(defn- stage-dir?
+  "Whether d is a stage's directory the store wrote: a directory (no link) of a stage's name whose code/ holds a code's lines (a file
+  named by 64 hex digits) that begin with `stage NAME`, as open writes them."
+  [^File d]
+  (let [nm (.getName d)]
+    (boolean (and (own-dir? d) (re-matches #"[a-z0-9][a-z0-9_.-]*" nm)
+                  (some (fn [^File f] (and (own-file? f) (named? #"[0-9a-f]{64}" f)
+                                           (try (with-open [r (java.io.BufferedReader. (java.io.FileReader. f))] (= (.readLine r) (str "stage " nm)))
+                                                (catch java.io.IOException _ false))))
+                        (children (io/file d "code")))))))
+
+(defn store-files
+  "The files of dir the store wrote, no others: in each stage's directory (stage-dir?), DIR/STAGE/KK/KEY[.1-3] (KK KEY's first two
+  hex digits), DIR/STAGE/names/SHA and DIR/STAGE/code/SALT (64 hex digits), and a file being written beside each; no link
+  followed or counted, a directory's or a file's."
+  [dir]
+  (for [^File s (children (io/file dir)) :when (stage-dir? s)
+        ^File x (children s) :when (own-dir? x)
+        :let [n (.getName x)]
+        ^File f (children x)
+        :when (and (own-file? f)
+                   (or (named? temp-name f)
+                       (cond (#{"code" "names"} n) (named? #"[0-9a-f]{64}" f)
+                             (re-matches #"[0-9a-f]{2}" n) (and (named? #"[0-9a-f]{64}(\.[1-3])?" f) (str/starts-with? (.getName f) n))
+                             :else false)))]
+    f))
+
+(defn trim!
+  "dir held under cap bytes: when the store's files (store-files: no other file under dir is counted or touched, no link followed) hold
+  more, they are removed the least recently used first (an entry's time is when it was written or last taken: through sets it), until
+  they hold three quarters of cap. An entry, a name's line or a code's: a name's or a code's removed only loses what
+  ARBACE_UNIT_STORE_WHY says. A file being written (new-*.tmp) is left alone for an hour, then is litter. A reader that finds an entry
+  removed under it makes the unit again: a miss, never a wrong value. {:files N :bytes B :removed R :freed F}."
+  [dir ^long cap]
+  (let [now (System/currentTimeMillis)
+        fs (vec (for [^File f (if (= *mutant* :trim-walk)
+                                (filter #(and (.isFile ^File %) (not= ".trimmed" (.getName ^File %))) (file-seq (io/file dir)))
+                                (store-files dir))
+                      :when (not (and (named? temp-name f) (< (- now (.lastModified f)) trim-every)))]
+                  [f (.lastModified f) (.length f)]))
+        total (long (reduce + 0 (map peek fs)))
+        goal (- cap (quot cap 4))]
+    (loop [xs (if (<= total cap) () ((if (= *mutant* :trim-newest) reverse identity) (sort-by second fs))) left total removed 0]
+      (if (or (empty? xs) (<= left goal))
+        {:files (count fs) :bytes total :removed removed :freed (- total left)}
+        (let [[^File f _ n] (first xs)]
+          (if (.delete f) (recur (rest xs) (- left (long n)) (inc removed)) (recur (rest xs) left removed)))))))
+
+(defn- trim-due!
+  "trim! of dir when its last was trim-every ago or never: DIR/.trimmed's time set first, so that a store opened meanwhile leaves it
+  alone. Said on stderr when it removed anything."
+  [dir ^long cap]
+  (let [m (io/file dir ".trimmed")]
+    (when (or (not (.exists m)) (> (- (System/currentTimeMillis) (.lastModified m)) trim-every))
+      (try (.mkdirs (io/file dir)) (when-not (.exists m) (spit m "")) (.setLastModified m (System/currentTimeMillis))
+           (let [{:keys [removed freed bytes]} (trim! dir cap)]
+             (when (pos? (long removed))
+               (binding [*out* *err*]
+                 (println (str "units' store: " dir " held " (quot (long bytes) 1024) " KiB, over its bound of " (quot cap 1024) " KiB: "
+                               removed " files removed, the least recently used, " (quot (long freed) 1024) " KiB")))))
+           (catch java.io.IOException _ nil)))))
+
 (defn env-dir "The directory ARBACE_UNIT_STORE names; nil without it, and for 0." []
   (let [d (System/getenv "ARBACE_UNIT_STORE")] (when-not (contains? #{nil "" "0"} d) d)))
 
@@ -249,7 +334,8 @@
   "STAGE's store, or nil: without ARBACE_UNIT_STORE (:dir's), or, said once on stderr, when the code that runs is not to be told, a name of
   :known's is no var of the stage's or the directory cannot be written.
   opts: :nss the stage's namespaces, whose dynamic vars are switches; :known those of them (NS/NAME) that the parts hold; :data files the stage
-  reads; :cut a part of the key left out (\"code\", \"switches\" or a part's label: the controls'); :dir the directory, :check, :why (default the environment's). Every namespace
+  reads; :cut a part of the key left out (\"code\", \"switches\" or a part's label: the controls'); :dir the directory, :check, :why (default the environment's);
+  :max the directory's bound in bytes (default max-bytes), trimmed when due (trim-due!). Every namespace
   the stage may load must be loaded: one loaded later keeps what is made after it out of the store."
   [stage {:keys [nss known data cut] :as opts}]
   (when-let [dir (if (contains? opts :dir) (:dir opts) (env-dir))]
@@ -264,7 +350,9 @@
               salt (sha t)
               f (io/file dir stage "code" salt)
               ;; (what this code made before is read of a store that takes nothing more; of this code it holds nothing without this file)
-              unwritable (when-not (.exists f) (try (write-whole! f (str t "\n")) nil (catch java.io.IOException x (str x))))]
+              unwritable (when-not (.exists f) (try (write-whole! f (str t "\n")) nil (catch java.io.IOException x (str x))))
+              ;; (the code's lines are used while this code runs: the last a trim removes)
+              _ (when-not unwritable (.setLastModified f (System/currentTimeMillis)) (trim-due! dir (long (or (:max opts) (max-bytes)))))]
           (if unwritable
             (no "it cannot be written: " unwritable)
             {:stage stage :dir dir :salt salt :cut cut :moved (:moved code) :loaded (count (all-ns))

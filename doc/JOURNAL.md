@@ -1708,3 +1708,170 @@ Decisions CR11-W48 to W50 are built as recommended, not ruled. Next: the same mo
 - **Owed at the final head:** the runtimes' whole list, llvm-native's default sample, unit-stores' sample, the lists of wasm-flat and mlir-flat by sealed images.
 
 Decisions CR12-P111 to P122 are built as recommended, not ruled.
+
+## 2026-12-23 07:01 UTC: MLIR on the core: the runner's own refusals, global constructors, 128-bit moves, TOSA's max_pool2d (mlir-left-1223)
+
+- **13 more of the pinned integration tests run** with mliri's recorded verdict: ten runs whose expected result is a refusal of `mlir-runner` itself (no entry, an entry with arguments, a result of another type; its text on stderr, status 1) or a module's global constructors and destructors, by priority, as LLVM's JIT runs them; two that load and store 128-bit integers, moved as two halves; one of `tosa.max_pool2d`, lowered as `-tosa-to-linalg-named` does.
+- **The 24 left are refused by a class that says what is missing:** x86's AMX tiles 7, `lli` with x86's own operations 6, async's runtime 5 (mlir-async-1223, in work), a debug build's output 2, inline assembly 2, an AVX2 approximation 1, a variadic call 1.
+- **Judged:** two programs of its own (8 runs), four mutants each rejected by FileCheck or the status, the attribute table without a fault. Read by the main session: no finding.
+- **Owed at the final head:** the whole census. Its record's counts were written by hand from the classes, not by a run, so that run must give them.
+
+## 2026-12-23 07:06 UTC: amd64's real objects on the core: 94.7% of Alpine's libc lowered (crs23-rows-1223)
+
+- **Rows judged by the processor:** 1,135 records over 12,584 states and 147 that trap, 0 differ; 48 controls caught. New: `rcl`, `rcr` and rotations of memory, packed integers of 8 and 16 bits, shifts by a register's count, packed minimum, maximum, square root and compares, `lods`, `scas`, `cmps`, `cmpxchg` on registers, `cmpxchg8b`, bit counts from memory, 16-bit pushes and pops, `int3`.
+- **Alpine's libc.a, all 1,350 members:** 2,131 functions link, 2,019 lower (94.7%). 100 are refused in the function itself, every one at an x87 instruction (crs23-x87-1223 and its lowering, in work), 12 in a callee.
+- **Run by hand:** four programs that call 107 of libc's string, math and sorting functions print what the processor prints, 1,621 lines, byte for byte.
+- **Two faults found by running, not by the rows:** a switch in position-independent code keeps its cases as 32-bit differences, which the lowering did not follow and so trapped; and five controls of main's asm-flat-sample that judged by a status which crt-four-1223 made real, red on main from 5a0c85cb0b to this landing. A control is judged by its program's own verdict now.
+- **Also:** a condition on an instruction's own number settles what a shift leaves undefined; a compressed debug section is left out by its flag; a refused section of the assembly's judge is counted against a stated number; 12,000 random strings decode without a fault.
+- **Read by the main session:** no finding. **Owed at the final head:** arm64's two judges (the meaning table's probe and the controls' rule reach them), and a time for asm-amd64-meaning on a quiet host: 813 s on this loaded one against 78 s before; crs23-x87-1223's faster search comes next.
+
+Decisions CRS23-A7-C1 to C5 are built as recommended, not ruled.
+
+## 2026-12-23 07:10 UTC: Class files on the core: annotations and Class.forName (crs23-a10c-1223)
+
+- **Annotations are reflected from the class file:** those of classes, methods, constructors, fields and parameters, an annotation type's defaults, and type annotations outside code; only the ones whose type is kept at run time, as the JDK's own parser has it. Every kind of element value is covered. Not carried: a record's components.
+- **b2j had two faults there, cured:** an annotation of a type that is not kept at run time was visible, and an empty array element came out as an array of Object.
+- **Class.forName** of a name the program builds while it runs finds the class by the caller's loader, lifts it then, and initializes it or not as asked.
+- **Judged by Java 26 on the same class files:** both programs' lines are equal byte for byte, the order of an annotation's defaults included. 32 programs on the core's route, 44 controls listed both ways, four new ones caught by name; one mutant survives on this route and is said to be equivalent there, with the reason.
+- **Read by the main session:** no finding. **Owed at the final head:** b2j's whole fixtures, its units and corpus (every lifted `forName` takes the new way), the calls from jars.
+
+## 2026-12-23 07:12 UTC: C to Go: faster printing, and a bound on the store of units (cgo-speed-1223)
+
+- **The names a package uses are gathered once,** not looked for by a walk of the package per symbol: five programs of the sample together 163.2 s to 144.6 s, the printed text byte for byte the same.
+- **A guard where a filter was:** a function printed as plain cannot turn into one that needs the machine once the threads are settled; the code that dropped such a function in silence stops the run by name now. A program and a mutant show that the guard fires.
+- **The store of units has a bound:** ARBACE_UNIT_STORE_MAX_GIB, 2 by default; at most once an hour the files longest unused go, down to three quarters. My reading found that the first version counted and removed every file under the directory it was given, whoever wrote it: cured, only files in the shape the store writes are touched and no link is followed, with a control that plants others' files beside a store.
+- **Owed at the final head:** cgo's whole sample and its controls.
+
+## 2026-12-23 07:22 UTC: MLIR's async dialect on the core (mlir-async-2-1223)
+
+- **The five async tests that were refused run,** with LLVM's own checks satisfied: a coroutine (the body of `async.execute`, an `async.func`) is a function on a thread of its own; tokens, values and groups are a small runtime written after LLVM's AsyncRuntime.cpp (llvmorg-23.1.5) over musl's threads, and the core's scheduler makes each run the same, thread numbers included.
+- **An error travels as MLIR's:** a failed assertion in a coroutine puts its results into the error state; awaiting such a result outside a coroutine ends the run with MLIR's text.
+- **The order of a called async function:** the first version started it beside its caller; MLIR runs it in the caller up to its first wait. No listed test told the two apart. Cured, with a program that prints 1, 2, 3 and 2, 1, 3 under the old start.
+- **Read by the main session:** no finding. Named: a coroutine's closure is never freed. **Left of MLIR's integration tests:** 15 runs of the evaluator's list and 4 of the runner's, each refused by name.
+- **Owed at the final head:** the whole census (624 of 639 and 31 of 35 lowered, written by hand), the sample with its new lines.
+
+## 2026-12-23 07:26 UTC: A unit's operations are read straight from its text (unit-load-1223)
+
+- **What a start read:** every operation of a unit as lists, vectors and maps first, then the operation made from them. The kernel's own print is read straight into operations now; a form written any other way goes to the reader as before, and so does every error.
+- **Best of seven on amd64, to the unit loaded:** a program of C++'s input and output (51 MB of text) 1,948 ms to 463, with a sealed image 532 to 207; the smallest C program 46 to 9. The disassembler of amd64 reads its tables when the first instruction is decoded: 42 to 67 ms less at every other start.
+- **The two readings are held to each other** on every form of the sample's unit and on forty edited copies of each (a byte changed, a piece cut or doubled): an operation taken straight is the reader's, a refused one is refused for the same reason; two mutants are caught.
+- **No binary form of a unit was made:** the text stays the only one (CR12-P123, built as recommended, not ruled). Images sealed before are sealed again at their next use.
+- **Read by the main session:** no finding. **Left, with numbers:** the managed programs' loader keeps a copy of the old reader, 300 to 380 ms of a 600 ms run.
+- **Owed at the final head:** the rest of the disassembler's own check (1 of its 36 programs run).
+
+## 2026-12-23 07:31 UTC: Wasm's garbage-collected modules compiled, and an owned allocation as a Rust reference (wasm-gc-1223 steps 2 and 3, refs-rust-2-1223)
+
+- **Wasm's managed side compiled to Go:** a module's functions become Go functions over the same store as the evaluator's; an operation with no code of its own runs the evaluator's step, and the SPEC names which (doc/core/SPEC.md §32.50, §32.51). 1,205 rows equal to the evaluator's. Of the 2,514 valid modules of Wasm's core tests 2,226 compile and build as one program; 288 are refused by name, 276 for a 128-bit vector constant, 12 for a handler or a throw (wasm-managed-exc-1223, in work).
+- **Its reader found two HIGHs that no row had:** an `if` without `else` and without results did not compile, and stopped the whole build; the targets of a `br_table` inside nested blocks were one label too far out, a wrong value in silence. Both cured with programs of their own, and four mutants that the author's rows had let through are controls now.
+- **Measured:** on a program that makes a million objects the compiled side was slower than the evaluator (2.81 s against 2.60); its cure is in work.
+- **C to Rust, rule A of the references:** a pointer that is the only path to a fresh allocation is lent as a slice or a reference. The slice's length is bound where the block is made, from the bytes asked for; one object is lent whole only where its size is known to suffice before the run. Three readings: four HIGHs in the first, one in the last (a byte count that a conversion narrows), all cured; ten mutants caught.
+- **rustc 1.99.1 and gcc 15.2 agree** on the fixture, debug and -O. One of its values had two right answers, since a compiler may drop an allocation nobody sees: gcc's own -O2 gave the other one. The program prints what both must print now.
+- **Owed at the final head:** the managed Wasm sample with its new programs, core-wasm's steps, `c2r-refs` whole with rustc.
+
+## 2026-12-23 07:36 UTC: arm64's real objects on the core: 97.8% of Alpine's libc lowered (crs23-rows-arm64-2-1223)
+
+- **Alpine's aarch64 libc.a:** all its members link, 2,126 functions, 2,079 lower (97.8%; 1,838 of 2,111 before). 26 are refused in the function itself, mostly vector instructions without a row; 21 in a callee.
+- **Run by hand against the arm64 processor:** a program over sixteen of libc's functions, `strtod`, `qsort` with a callback and `snprintf` of long doubles among them, byte for byte the same.
+- **A register that may hold no value** is followed over calls, as the flags were: what a function may return undefined is undefined in its caller, and a read of it is refused by name. libgcc reads a status register and throws the answer away: that read costs nothing now.
+- **A call through a register** compares with the functions whose address the program takes, found in its data and in its code; the check for undefined registers uses the same set, so an address missed traps by name and never gives a wrong value.
+- **Switches** as gcc and clang write them for arm64 (a table of bytes, halves or words, times four) find their cases. The rounding mode's register reads as zero while every write of it is refused.
+- **Judged:** arm64's lowered programs 47 of 47, amd64's 19 of 19 on the merged head, RISC-V's that call through a register 34 of 34; the new rows 0 differ from the processor.
+- **Left:** `printf` straight to standard output is refused, since no calling convention is taken for granted; the programs over libc.a are no committed fixture until its package has a pin.
+
+Decisions CRS23-A8-B21 to B23 are built as recommended, not ruled.
+
+## 2026-12-23 07:59 UTC: C's Rust in rustfmt's form, clean of clippy's lints, its idiom kept by a record (rust-tools-1222)
+
+- **Two new judges.** rustfmt and clippy 1.99.1, at their pins and in the oracle tier alone, read every Rust text that c2r prints (`bin/core-kernel c2r-tools`, 147 programs). `bin/core-kernel c2r-idiom` counts unsafe operations, unsafe blocks and safe functions in the same texts at check time and refuses a rise that nobody accepted.
+- **What they changed in the texts:** no needless `return` is left (9 before), of the unnecessary casts 9 (32), of the unnecessary unsafe blocks 20 (87); no `&*&raw` detour.
+- **`volatile` is on by default** in C programs printed as Rust: each access goes through core's own volatile functions, one of a packed member through an unaligned wrapper. That adds 231 unsafe operations over the record's programs, by the C standard's own wish.
+- **Rust's core for these programs:** 701 of its functions, compiled by Arbace's front; 689 give rustc's own intermediate form, 12 differ in user type annotations alone.
+- **Found on the way:** plain stores to misaligned members were printed volatile, and the tidying ran before the references were settled and lost 14 of them. Both cured, each with a pin or a control.
+- **A review by a non-author** had nine findings, all closed. The text merged with today's main is compiled by c2j after this landing: it passed at both parents.
+- **Known and in work:** the front refuses two of the reference fixtures for a static made by a constant function; its cure is on the next branch (rust-pack-2-1223).
+
+## 2026-12-23 08:02 UTC: Machine code's page protections are the C runtime's to keep (crs23-pages-1223)
+
+- **One keeper instead of two:** lowered machine code kept a table of the ranges a program had taken the writing of, asked at every store, because crt kept no permissions then. crt keeps them now, so the table and its functions are gone, and every `mmap` and `mprotect` is handed on unchanged.
+- **A program ends as on Linux:** a store into a read-only page and a read of a page without permission end with 139; `mprotect` over a hole answers ENOMEM with the pages before the hole changed; `write` from a forbidden page answers EFAULT.
+- **What stays the lowering's:** the lowered code is never fetched from crt's memory, so an `mprotect` that takes the execution away from the code's own pages traps by name, and code made while the program runs is no function.
+- **Eight programs on each of the three instruction sets.** The amd64 ones on this host's processor and the arm64 ones on the Mac's gave the recorded status. Two new controls a set, caught. amd64's lowered programs whole at the merge: 35 judged, 0 failed.
+- **Every program that does not call `mprotect` lowers to the same bytes as before,** on the three sets.
+- **Found outside:** the RISC-V and arm64 emulators differ from Linux on `mprotect` over a hole and on `write` from a forbidden page; their cure is in work (emu-protect-1223).
+
+Decision CRS23-A5-B22 is built as recommended, not ruled.
+
+## 2026-12-23 08:16 UTC: Safe C library functions in the printed Rust, and the last three mutants of a mixed program's Haskell (idiom-ops-1223, hs-quintet-1223)
+
+- **`safe fn`:** `abort`, `exit`, `raise` and the functions of mathematics are declared safe in the Rust printed from C, so a call needs no unsafe block. The rule: defined for every value of the scalar arguments, and nothing written through a pointer the function kept. `abs` and `labs` are out: the absolute value of the smallest integer is undefined.
+- **A dereference bound to a name is the pointer itself:** `let q = V` where it was `unsafe { &raw mut *V }`, which rustc called needless.
+- **Over the record's 156 translated programs:** unsafe operations 7,226 to 7,037, blocks 5,173 to 4,976, unsafe functions 847 to 840, needless unsafe blocks 20 to 3.
+- **rustc 1.99.1 and gcc 15.2** agree on six programs, debug and -O, without a needless unsafe block.
+- **Haskell inside a mixed program:** three planted faults of the compiler (a thunk being entered not marked, a handler's frame popped twice, no test of the depth before a direct call) were owed, since no row reached them. Three small Haskell functions, called from Scheme, reach them now, and each fault is caught at its own row; the compiler needed no cure.
+- **Both read by the main session,** no finding. **Owed at the final head:** the compiled mixed programs whole, and on arm64; c2r's controls whole.
+
+## 2026-12-23 08:37 UTC: The meaning of amd64's x87 instructions (crs23-x87-1223)
+
+- **124 records of the old floating-point unit** in the table that says what amd64's instructions do: numbers of 80 bits, the precision and rounding of the control word, the stack of eight registers with its tags, the flags of the exceptions, the environment as `fnstenv` and `fnsave` write it. Of the 3,123 x87 instructions in Alpine's libc 3,110 have a meaning.
+- **Held to this host's processor (AMD):** all 1,259 records of the table, 14,200 states, 72 controls. The run ended with one row at fault that is no fault of the table: `int3`'s signal was missing in the judge's list, on main too since this morning; cured, and that row judged again alone.
+- **A reader with 238,000 states of their own** found one fault, a false trap: the remainder of an empty register asked about underflow of what the register still held. They also planted 18 faults, and the judge's own states missed 8. States for all eight are drawn by rule now, and three of the faults are controls.
+- **What only AMD's processors decide** is named cell by cell and not judged on another maker's: the condition bits that the manual leaves open, the reserved precision, the reserved halves of the environment.
+- **An exception that the program does not mask** waits in the processor for the next instruction that asks. That is not modelled, so it is refused in words of its own (CRS23-A7-X5; X1 to X9 are built as recommended, not ruled).
+- **amd64's lowered programs at the merge:** 36 judged; hello failed a bound on the length of its text, which any change of the lowering moves. The control asks now for the words of the check it plants, and both hold.
+- **Next:** the lowering of these instructions (crs23-x87-flat-1223), which `printf` waits for.
+
+## 2026-12-23 09:22 UTC: One keeper of the pages' protection for the machine emulators (emu-protect-1223)
+
+- **The C runtime's memory alone says what a page permits.** The emulators of riscv64, arm64 and x86 kept permissions of their own beside it, and the two could differ: a program that touched a page it had just closed ran on. Now an emulator keeps only the extent of its mappings, and its fast table of pages is a cached answer, emptied whenever the runtime's memory changes.
+- **Two of Linux's rules came with it:** `mprotect` over a range with a hole changes the pages before the hole and then answers ENOMEM; and a system call given a buffer the program may not touch answers EFAULT, for the kernel's own copies too (`wait4`, `waitid`, `readlinkat`).
+- **The cost** on emulated speed is 1.3 %, measured over 15 interleaved runs. It was 2.6 % before the table's miss path was moved out of the hit path.
+- **Checks:** riscv64's Linux programs 5 of 5 with 4 controls; arm64's whole check on an arm64 host 140 of 140; x86's whole check on this host at the merge, 53 of 53 programs equal to the processor's runs and in step with it.
+- **Found on the way:** in riscv64's check a control's program read the list of controls from its standard input, so every injected fault after it was skipped, on main too. Each run has an empty input now.
+- **Also found, not cured here:** a read from a pipe refused with EFAULT keeps the 16 bytes it had taken. It goes to crt-signals-1223.
+- **Next:** signals in lowered machine code (crs23-signals-1223), then threads.
+
+## 2026-12-23 09:38 UTC: Rust's front refuses what rustc refuses, and finds a macro as rustc finds it (rust-refuse-1223, rust-front-left-1223)
+
+- **Refused now, as rustc does:** two definitions of one name, implementations that overlap, a `static` whose type is not `Sync`, patterns and lifetimes that contradict, a name that two globs bring, macros found nowhere or ambiguous. 827 small programs, each with rustc 1.99.1's own answer and its place in the text, agree.
+- **A silent fault found on the way, older than the work:** a name imported through four or more re-exports could resolve to another module's function, because imports were settled in three rounds and what was left fell to the globs. The rounds go on now until nothing changes.
+- **Macros by their scopes.** The first version took the one macro of a name wherever the scopes did not tell. Its reader showed a program that used a macro not in scope without a word, and legal programs refused. Now a name not found while macro calls wait is asked again after them, and every call is asked once more when the whole crate is expanded, as rustc finishes.
+- **Two readers and an author who changed places:** the first version had five causes of refusing right programs, one of them a test of the standard library; the reader's own cure was then read by the author. Cleanup of values on two paths (drop glue) and two shapes of `drop` in loops were cured in the same branch.
+- **Three programs that rustc refuses are still taken** (`t09`, `r07`, `u03`), named in SPEC §15.5; none gives a wrong value.
+- **Checks at the head:** the host's compile check (63 sources), `rust-front essential` with the 827, and the probes b45 to b53b.
+- **Next:** rust-traits-1223, the trait bounds that a program must hold.
+
+## 2026-12-23 09:48 UTC: Random C programs as machine code, against this processor (crs23-diff-1223)
+
+- **What it does:** a generator writes C programs of nine kinds (arithmetic, switches, 128-bit numbers, function pointers, recursion, flags over blocks, vectors, musl's library); gcc and clang compile them at every level; the core lowers the machine code, runs it, and the output is held to the processor's.
+- **950 programs for amd64 and 192 for riscv64 are equal.** Faults found and cured: a switch's case that gcc moved into the function's cold part, a function's address in a packed structure, labels kept as distances, and a register made 0 by itself taken for a read of it. Each had ended in a trap or a refusal.
+- **One wrong value in silence, found by hand while the last cure was written, on main too:** a register with no defined value (R11 after a system call) read in *another* function that a conditional jump, a fall through, a call's return or a system call's return goes on to. The walk asked only calls and plain jumps what the other function reads. All ten kinds of edges are asked or refused now, two fixtures and a control each.
+- **The judge had holes of the kind that wasm-diff's had:** a lowering that threw counted as a refusal. Four mutants of the judge itself hold it now.
+- **Checks at the merge:** `asm-flat-amd64` whole, 50 judged, 0 failed (its first run had begun before the last cure was merged, so it was made again); riscv64's sample, 85 judged, 0 failed.
+- **Owed:** arm64's step whole, amd64's and arm64's meaning runs, since the fold of a register with itself is in all three tables.
+- **Next:** the bits of a register that have no defined value instead of the whole register (crs23-undef-bits-1223): a signed 128-bit division after a print is still refused.
+
+## 2026-12-23 09:54 UTC: Wasm's exceptions compiled on the managed side, and calls between a module's functions made directly (wasm-managed-exc-1223)
+
+- **`try_table`, `throw` and `throw_ref` are compiled** instead of handed to the interpreter: an exception is a status that every call inside a handler's reach is asked for, so a module without handlers pays nothing.
+- **Speed:** a function calls another of its module directly, null tests and loads are a few lines of Go of their own by one rule, loads through a window tested once. The binary-trees benchmark takes 0.73 s against the interpreter's 1.93 s.
+- **What its reader found, all cured and pinned:** a catch whose label is the function itself returned none of the exception's values (a silent wrong result; every fixture had caught into a block); the depth at which recursion is exhausted was held by no row; the order of a handler's clauses by none either. Each has a fixture that failed first and a mutant.
+- **Checks at the head, on the Mac:** 24 scripts, 1,342 rows, 0 other than the evaluator's, 11 controls; the compile check. The sample is now part of the step `core-wasm`.
+- **Owed for the final proofs:** `core-wasm`, `core-wasm-run-sample`, and Wasm's own steps, since the interpreter's generated cases moved.
+- **Known and next:** random modules (wasm-diff-1223) found that this compiled code may evaluate an operand after the call or select that uses it, so that another trap wins. It is older than this branch, and its cure, for the whole class, comes on top of it.
+
+## 2026-12-23 10:00 UTC: Wasm's atomic accesses as machine code (wasm-atomics-native-1223)
+
+- **The five operations** (load, store, read-modify-write, compare-exchange, fence) have templates on amd64 and arm64. Before, each was a step of the evaluator; now none is.
+- **A failed exclusive store has no loop of its own:** it goes to the slow exit, and the evaluator does that operation. On arm64 that happened once in 30 million; on amd64 it cannot with one thread.
+- **The loader admits the new instructions by their exact shape,** since its list is what keeps a damaged image from running: a store-exclusive only after its own load-exclusive, of the same width and address, with nothing between that writes the address register; a lock prefix only where a template writes one; an address in one register, not RIP and not none.
+- **Its reader made images by hand** and got three past the first version (a 4-byte load paired with an 8-byte store, a status register that is also the address, an address relative to RIP). All are refused now, and the images are rows of the check. What the list cannot prove, as for every plain store, is the emitter's to get right, and SPEC §22.17 says so. Built as recommended, not ruled.
+- **Checks:** the template judge on both instruction sets, 3,534 cases each, 0 wrong, 24 and 26 controls; natively on arm64 511 verdicts equal, on this amd64 host 546 equal, 0 different, 0 functions refused by the loader.
+- **Owed for the final proofs:** the native steps and Wasm's flat steps.
+
+## 2026-12-23 10:03 UTC: C's values in Go and in Rust: five wrong ones cured, found by random programs (core-diff-1223, its first part); the arm64 templates' enumeration (native-tmpl-arm64-1223)
+
+- **Random C programs, printed as Go and as Rust and run, against gcc.** What they found on main was silent each time: a constant converted to `float` rounded twice (through `double`); a compound assignment to a `_Bool` kept other values than 0 and 1; a `_Bool` in an initializer took the low byte; a bit-field was promoted by its type and not by its width (`x.u > -1` with `u:5` compared as unsigned); a `char`'s `switch` with a case that no `char` holds matched another case.
+- **Two classes closed, not five spots:** every road into a `_Bool`, and every place where C promotes, each a line of a fixture that agrees with gcc.
+- **An index that may be one past an array's end** is printed as an offset in Rust, where indexing would panic. That moved 21 programs of the idiom's record; 9 of 158 lose an index.
+- **Six controls, each failing on its own row.** One control's label is wrong at this head and is corrected in the second part, which brings the generator, its judge and a step of kept programs, and one more silent fault's cure (a `break` out of a constant branch).
+- **arm64's templates:** seven sites of the enumeration were unresolved on main since the MLIR landing of 12-22, seen on an arm64 host alone. The form is taught, and the rows for far slots, which run on any host, hold the enumeration now.
