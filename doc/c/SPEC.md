@@ -3039,13 +3039,17 @@ ruled by the user). Two units may declare one function with other integer types 
 the callee a narrow parameter at its own. ci did neither for a direct call, so `unsigned getc_unlocked(void *)` kept musl's -1 and
 never compared equal to 4294967295u (Lua's io.lines on llvmi looped). Now the width is decided where the call is resolved
 (arbace.c.build's `call-width`): link-text decides a fragment's `(cv ?yN ...)` by the chosen definition's `:sig` (fragments'
-format 4), and build-program-direct by the same chosen definition, so both texts agree.
+format 4), and build-program-direct by the same chosen definition, both through one helper (`link-sig`), which follows an alias
+to its target as the call's own id does (fn-target), so both texts agree. An alias is no exception: musl's
+`weak_alias(getc_unlocked, fgetc_unlocked)` and its other int functions of that kind (`fputc_unlocked`, `fseeko`,
+`fileno_unlocked`, `_IO_getc`, ...), or a unit's `__attribute__((alias))`, take their target's widths.
 - **A result** the caller declares narrow, which the definition returns at another width: converted to the caller's type,
   `(cv DECL (call ...))`.
 - **An argument** the definition takes narrow, which the caller passes at another width: converted to the definition's type,
-  `(ai (cv DEF ...))`.
+  `(ai (cv DEF ...))`. Without a prototype (an unprototyped or an implicit declaration) the caller's width is the argument's
+  promoted type's, held to the definition's parameter all the same.
 - **Equal widths keep their text:** no conversion is written, so a program whose declarations agree links to the text it had
-  (musl's whole text unchanged). A native's or an alias's widths are not known at the link: its calls are left as they were.
+  (musl's whole text unchanged). A native's widths are not known at the link: its calls are left as they were.
 - **A call through a pointer** converts its narrow result already (LLS21 (a)); a callback's result reaches the library through
   one (qsort's comparator, r3). Its argument is the limit above.
 - **From an LLVM module** (arbace.cpp.lower under llvmi): the module's own functions whose address it takes read their i32
@@ -3055,8 +3059,11 @@ format 4), and build-program-direct by the same chosen definition, so both texts
   through a pointer reads it sign-extended: a named limit. Measured on musl's srand and htonl (`call-ptr2.ll`): both equal to
   lli, since their unsigned arithmetic narrows first; a C callee that compares such a parameter before any arithmetic would
   differ.
-- **Rows**, each failing first, in `test/c/call-types/`: r1 (a result: `0 0` before, `1 1` now), r2 (an argument: `1 -1`, now
-  `-1 -1`), r3 (a callback: passing before and now), r4 (the limit), `call-widths.ll` on llvmi (`0 0 1 0 -1` before,
+- **Rows**, each failing first, in `test/c/call-types/` (`rows.tsv`, run by `bin/lib/ci/call-types`, each output held to
+  gcc's or lli's `NAME.out`, r4's to its `NAME.limit`): r1 (a result: `0 0` before, `1 1` now), r2 (an argument: `1 -1`, now
+  `-1 -1`), r3 (a callback: passing before and now), r4 (the limit), r5 (through aliases, musl's fgetc_unlocked and a unit's
+  attribute: `1 0` and `0 1` before, gcc's `1 1` and `1 -1` now), r6 (gnu89: an unprototyped and an implicit declaration, `1 1`
+  before, gcc's `-1 -1` now), r7 (gnu17, the unprototyped one, `1` before, `-1` now), `call-widths.ll` on llvmi (`0 0 1 0 -1` before,
   `1 1 1 1 -1` now, lli's), `call-ptr.ll` (r2 through a pointer in IR, musl's abs of -5: `0 -5` before, `1 5` now, lli's) and
   `call-ptr2.ll` (the limit's probe, equal to lli). Each `.out` is lli 23.1.5's on the module without its target lines.
 
