@@ -34841,18 +34841,22 @@ functions of another verdict (refused by the emitter, the loader's refused-load 
 native road's run is equal only with that line held:
 
 - a kept unit's to its line in `test/core/native-floor.edn`, `["KEY" :ISA "LINE"]`, exactly: more steps of a kind, a kind not
-  recorded, fewer functions native or another not-native count is a rise and a fault; fewer is a fall, which asks for the record
-  renewed by name (`bin/core-kernel native-floor renew FILE KEY...`, FILE the check's `native-floor.observed`); no line for the
-  host's ISA is a fault ("no record");
+  recorded, more entries from Go, fewer functions native or another not-native count is a rise and a fault; fewer is a fall,
+  which asks for the record renewed by name (`bin/core-kernel native-floor renew FILE KEY...`, FILE the check's
+  `native-floor.observed`); no line for the host's ISA is a fault ("no record"), on every processor. Renew refuses a rise but
+  by `--rise`, named, and refuses a control's file (`native-floor.observed.controls`) always (a80665d's N1: before, it copied a
+  rise over the record, the next run then "held");
 - a random program's to its family's kinds, `["random FAMILY" :ISA "KIND, ..."]`: none where the templates cover the family,
   else only the kinds recorded.
 
 Each check's controls: the image of the emptied template set (`--without` every kind, the list read from native.ae's
 `accepted`, which the emitter checks by name) and of one kind taken out (`--without bin`, the integers' binary operations); the
-evaluator gives each the same answer, and each must raise the floor; c-diff-kept's third, an image emitted `--no-poll`, whose
-functions the loader refuses in part (29 run whole on the evaluator, its table the good image's: no count of the emitter's tells it),
-must raise it too. Built as recommended by main (exact lines for kept units, the
-families' kinds for random ones), not ruled by the user.
+evaluator gives each the same answer, and each must raise the floor by its own rise (a80665d's N2), the emptied table by a kind
+not recorded and without bin by num.int's steps; c-diff-kept's third, an image emitted `--no-poll`, whose functions the loader
+refuses in part (29 run whole on the evaluator, its table the good image's: no count of the emitter's tells it), by refused-load.
+The helper's own verdicts (`nf_selftest`, run first by c-diff --kept): held, each rise, each fall, no record, a family's kinds,
+renew's refusals and a control's own rise. Built as recommended by main (exact lines for kept units, the families' kinds for
+random ones), not ruled by the user.
 
 ### 58.2 The kept units (arm64)
 
@@ -34882,7 +34886,41 @@ Every function is native. What the steps are, read from the census (`flatrun --n
 The controls: emptied, c-diff-kept 359,411 steps, cpp-diff-kept 85,179, diff-int-169 41,746; without bin, 30,019 (num.int
 30,005), 1,881 (num.int 1,775) and 2,885 (num.int 2,872). amd64's lines are main's to record.
 
-### 58.3 managed-diff's audit
+### 58.3 Wasm's fixtures and random scripts (arm64)
+
+wasm-flat `--controls` (core-wasm-flat's step) holds each fixture's native run to its line (`wasm_floor`,
+bin/lib/core/wasm-flat-controls), and wasm-flat-diff.wast's images of an emptied template set and of one without bin raise it,
+each by its own rise (emptied, 1,577,356 steps; without bin, 252,463, num.int 252,398):
+
+| fixture | the floor |
+|---|---|
+| controls | 564 native, 23 entered; 116 steps (core.call 74, core.call-indirect 1, core.return(ret) 22, flat.load 6, flat.store 4, num.float 9) |
+| reenter | 567 native, 18 entered; 99 steps (core.call 59, core.call-indirect 1, core.return(ret) 17, flat.load 15, flat.store 6, flat.store-bits 1) |
+| more | 622 native, 993 entered; 1216 steps (core.call 197, core.call-indirect 938, core.return(ret) 54, flat.load 16, flat.store 10, flat.store-bits 1) |
+| deep | 599 native, 368783 entered; 726300 steps (core.call 11193, core.call-indirect 357602, core.return(ret) 357505) |
+| simd | 623 native, 36 entered; 161 steps (core.call 109, core.call-indirect 1, core.return(ret) 35, flat.load 6, flat.store 4, num.conv 1, num.float 5) |
+| exn | 603 native, 41 entered; 223 steps (core.call 132, core.call-indirect 1, core.return(ret) 40, flat.load 13, flat.store 36, flat.store-bits 1) |
+| types | 560 native, 25 entered; 109 steps (core.call 84, core.call-indirect 1, core.return(ret) 24) |
+| atomics | 558 native, 28 entered; 129 steps (core.call 101, core.call-indirect 1, core.return(ret) 27) |
+| diff | 541 native, 9 entered; 61 steps (core.call 30, core.call-indirect 1, core.return(ret) 8, flat.load 18, flat.store 3, flat.store-bits 1) |
+
+wasm-flat-deep runs mostly on the evaluator: nearly each of its calls through a table (`call_indirect`) matches no candidate and
+goes through Go and back (gap 2 of §58.2, its largest case, recorded as its measure); the flat.load and flat.store steps of the
+others are memory accesses the windows leave (a reading, not traced), num.float and num.conv float operations the templates leave.
+wasm-flat `--native` over any list (the sample's, or wasm-diff's flat route over its drawn scripts) holds the runs' summed line to
+the kinds of `["random wasm" :ISA ...]` in place of its floor of one function entered; a function the loader refuses is a kind no
+record allows.
+
+### 58.4 mach-real --native
+
+`bin/core-kernel asm-flat-real ... --native IMAGE` reports each case's floor beside its verdict, held to `"mach-real UNIT CASE"`
+(the row `floor` when not), and on the first equal case emits the unit's images of an emptied template set and of one without bin,
+each to raise it by its own rise. Not run here: the emission of the arm64 -Os zlib example's unit (mach-real-clang-1223's, 30 MB)
+ran out of memory under 8 GiB (6.2 GB in use at the failure); the first run, and its record, is main's, with its memory:
+`bin/core-kernel asm-flat-real EXE UNIT test/core/real/zlib-example.cases DATA --native IMAGE`, IMAGE from
+`arbace.kernel.native emit UNIT IMAGE --isa arm64`.
+
+### 58.5 managed-diff's audit
 
 The audit's exit holds the parts left to an interpreter at 0, as `whole` did for check's and host's programs alone: a random
 program with a part left fails the run (managed-diff's judge-test, its case `left`, failed first).

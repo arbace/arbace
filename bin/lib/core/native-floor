@@ -77,7 +77,8 @@ nf_hold() {
   done <<< "$(sed 's/ [0-9]*$//' <<< "$wk")"
   wn=${want#*; not native: }; [ "$wn" != "$want" ] || wn=; ln=${line#*; not native: }; [ "$ln" != "$line" ] || ln=
   [ "$wn" = "$ln" ] || rose+="not native: ${ln:-none}, recorded ${wn:-none}; "
-  [ -n "$rose$fell" ] || fell="the entries from Go: $(sed 's/^[0-9]* native, \([0-9]*\) entered.*/\1/' <<< "$line"), recorded $(sed 's/^[0-9]* native, \([0-9]*\) entered.*/\1/' <<< "$want"); "
+  wn=$(sed 's/^[0-9]* native, \([0-9]*\) entered.*/\1/' <<< "$want") ln=$(sed 's/^[0-9]* native, \([0-9]*\) entered.*/\1/' <<< "$line")
+  [ "$ln" -gt "$wn" ] && rose+="the entries from Go $ln, recorded $wn; "; [ "$ln" -lt "$wn" ] && fell+="the entries from Go $ln, recorded $wn; "
   if [ -n "$rose" ]; then echo "rose: ${rose%; } (the record: $want)"
   else echo "fell: ${fell%; }: renew the record by name (bin/core-kernel native-floor renew $obs \"$key\")"; fi
   return 1
@@ -97,15 +98,23 @@ nf_allow() {
   if [ -z "$bad" ]; then echo held; else echo "a kind not recorded: ${bad%, } (the family's: ${want:-none})"; return 1; fi
 }
 
-# nf_renew FILE KEY...: the record's lines of KEY (this host's ISA) replaced by FILE's observed ones, a new key appended; the record
+# nf_renew [--rise] FILE KEY...: the record's lines of KEY (this host's ISA) replaced by FILE's observed ones, a new key appended (a rise
+# refused but by --rise, a control's file always: a80665d's N1); the record
 # kept in its order. Renewing is a person's act, by name: no check calls it
 nf_renew() {
-  local obs=$1 key isa l t; shift; isa=$(nf_isa)
-  [ -s "$obs" ] && [ $# -gt 0 ] || { echo "native-floor renew: FILE KEY... (FILE a check's observed lines)" >&2; return 2; }
+  local obs key isa l t v rise=; isa=$(nf_isa)
+  [ "${1:-}" = --rise ] && { rise=1; shift; }
+  obs=${1:-}; shift
+  [ -s "$obs" ] && [ $# -gt 0 ] || { echo "native-floor renew: [--rise] FILE KEY... (FILE a check's observed lines)" >&2; return 2; }
+  # a control's lines are its own image's, never a road's (a80665d's N1)
+  case $obs in *.controls) echo "native-floor renew: $obs holds the controls' lines, not a road's: refused" >&2; return 1 ;; esac
   t=$(mktemp); cp "$nf_record" "$t"
   for key in "$@"; do
     l=$(grep -F "[\"$key\" :$isa \"" "$obs" | tail -1)
     [ -n "$l" ] || { echo "native-floor renew: no line of \"$key\" :$isa in $obs" >&2; rm -f "$t"; return 1; }
+    # a rise is a fault, renewed only by --rise, named: the check's verdict on the line against the record (no record: a new key)
+    v=$(nf_hold "$key" "$(sed 's/^\[.* :[a-z0-9]* "\(.*\)"\]$/\1/' <<< "$l")" /dev/null)
+    case $v in rose:*) [ -n "$rise" ] || { echo "native-floor renew: \"$key\" $v: refused (--rise renews a rise)" >&2; rm -f "$t"; return 1; } ;; esac
     if grep -qF "[\"$key\" :$isa \"" "$t"; then
       awk -v k="[\"$key\" :$isa \"" -v l="$l" 'index($0, k) == 1 { print l; next } { print }' "$t" > "$t.n" && mv "$t.n" "$t"
     else echo "$l" >> "$t"; fi
@@ -120,14 +129,16 @@ nf_all_kinds() {
   sed -n "/^(def accepted\$/,/})\$/p" "$root/arbace/kernel/native.ae" | sed -n "/'#{/,\$p" | sed "s/.*'#{//; s/})\$//" | tr -s ' \n' '\n\n' | grep . | paste -sd,
 }
 
-# nf_judge KEY REPORT WANT OBSERVED: the floor of REPORT held to KEY's record; WANT held (a road) or rose (a control: the table
-# emptied, or a kind taken out). Prints "LINE: VERDICT" and its status is 0 when the verdict is WANT's
+# nf_judge KEY REPORT WANT OBSERVED: the floor of REPORT held to KEY's record; WANT held (a road) or rose:WHAT (a control: the table
+# emptied, a kind taken out, the loader refusing; WHAT its rise's words, "num.int", "refused-load", "a kind not recorded").
+# Prints "LINE: VERDICT" and its status is 0 when the verdict is WANT's
 nf_judge() {
   local key=$1 rep=$2 w=$3 obs=$4 l v
   l=$(nf_count "$rep") || { echo "$l"; return 1; }
   v=$(nf_hold "$key" "$l" "$obs")
   echo "$l: $v"
-  case $w:$v in held:held|rose:rose:*) return 0 ;; esac
+  # a control names its own rise (a80665d's N2): rose:WHAT, WHAT in the rise's own words (the record's line after them not read)
+  case $w in held) [ "$v" = held ] && return 0 ;; rose:?*) case ${v%% (the record: *} in rose:*"${w#rose:}"*) return 0 ;; esac ;; esac
   return 1
 }
 
@@ -152,12 +163,27 @@ nf_selftest() {
 3 native, 1 entered; 5 steps (core.call 2, num.int 3); not native: refused-load 1|rose: not native: refused-load 1
 3 native, 1 entered; 4 steps (core.call 2, num.int 2)|fell: num.int 2, recorded 3
 3 native, 1 entered; 2 steps (core.call 2)|fell: num.int none, recorded 3
-3 native, 2 entered; 5 steps (core.call 2, num.int 3)|fell: the entries from Go
+3 native, 2 entered; 5 steps (core.call 2, num.int 3)|rose: the entries from Go 2, recorded 1
+3 native, 0 entered; 5 steps (core.call 2, num.int 3)|fell: the entries from Go
 EOT
+  # renew (a80665d's N1): a rise is refused but by --rise, the record then unchanged; a fall renewed; a control's file refused
+  printf '["t" :%s "3 native, 1 entered; 6 steps (core.call 2, num.int 4)"]\n' "$(nf_isa)" > "$t/rise.obs"
+  printf '["t" :%s "3 native, 1 entered; 4 steps (core.call 2, num.int 2)"]\n' "$(nf_isa)" > "$t/fall.obs"
+  cp "$t/r.edn" "$t/r0.edn"
+  ( nf_record=$t/r.edn; nf_renew "$t/rise.obs" t ) > /dev/null 2>&1 && bad+="renew took a rise; "
+  cmp -s "$t/r.edn" "$t/r0.edn" || bad+="renew changed the record on a rise; "
+  ( nf_record=$t/r.edn; nf_renew "$t/fall.obs" t ) > /dev/null 2>&1 || bad+="renew refused a fall; "
+  cp "$t/r0.edn" "$t/r.edn"; ( nf_record=$t/r.edn; nf_renew --rise "$t/rise.obs" t ) > /dev/null 2>&1 || bad+="renew --rise refused; "
+  cp "$t/r0.edn" "$t/r.edn"; cp "$t/fall.obs" "$t/x.observed.controls"
+  ( nf_record=$t/r.edn; nf_renew "$t/x.observed.controls" t ) > /dev/null 2>&1 && bad+="renew took a control's file; "
+  # a control holds its own rise (N2): a rise by a loader's refusal is no rise of num.int's
+  printf '1\tf\tnative\t9 words, 2 exits; 1 entries, 2 steps (core.call 2); 0 yields; 0 nested\n2\tg\tnative\t9 words, 1 exits; 0 entries, 3 steps (num.int 3); 0 yields; 0 nested\n3\th\trefused-load\tits words\n' > "$t/c.report"
+  ( nf_record=$t/r.edn; nf_judge t "$t/c.report" rose:num.int "$t/obs" ) > /dev/null && bad+="a control of num.int passed on a loader's refusal; "
+  ( nf_record=$t/r.edn; nf_judge t "$t/c.report" rose:refused-load "$t/obs" ) > /dev/null || bad+="a control of refused-load not passed on one; "
   v=$(nf_record=$t/r.edn; nf_hold u "1 native, 0 entered; 0 steps ()" "$t/obs"); case $v in "no record"*) ;; *) bad+="no record: $v; " ;; esac
   v=$(nf_record=$t/r.edn; nf_allow t "3 native, 1 entered; 5 steps (core.call 2, num.int 3)"); [ "$v" = held ] || bad+="allow: $v; "
   v=$(nf_record=$t/r.edn; nf_allow t "3 native, 1 entered; 5 steps (core.call 2, flat.load 3)"); case $v in "a kind not recorded: flat.load"*) ;; *) bad+="allow flat.load: $v; " ;; esac
   rm -rf "$t"
-  if [ -z "$bad" ]; then echo "   ok   the floor's own verdicts: held, five rises, three falls, no record, a family's kinds held and not"
+  if [ -z "$bad" ]; then echo "   ok   the floor's own verdicts: held, six rises, three falls, no record, a family's kinds held and not; renew refusing a rise but by --rise and a control's file; a control held to its own rise"
   else echo "   FAIL the floor's own verdicts: ${bad%; }"; return 1; fi
 }
