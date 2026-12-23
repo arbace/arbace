@@ -1729,6 +1729,14 @@
   [self tr targs]
   (binding [*strict-params* (or *strict-params* (some? *call-scope*))] (impls-for self tr targs)))
 
+(defn- builtin-clone?
+  "Clone of a type no impl names (assemble_builtin_copy_clone_candidate): a tuple's, `()`, a closure's, a function's, a function
+  pointer's. A method probe that asked the impls alone found `impl Clone for &T` at the next step: `x.clone()` of an `x: &(A, B)` gave the
+  reference, its type said to be the pair"
+  [self tr]
+  (and (not= c/*fault* "rf-written-impls-alone") (vector? self) (#{:tuple :closure :fndef :fnptr} (first self)) (= "core::clone::Clone" (or (c/ext-of-local tr) tr))
+       (binding [*strict-params* true] (boolean (holds? ["core::clone::Clone" [self]])))))
+
 (defn- method-candidate
   "pick_method at one step's type T with receiver adjustment AUTOREF (nil, :not, :mut): the method NM of the inherent candidates of the
   steps US, then of a trait in scope, whose self parameter's type is the adjusted receiver: [def args sig]"
@@ -1763,6 +1771,7 @@
                                 (when (= :param (first self)) (in-scope-impls self tr (vec (rest targs))))
                                 ;; the object candidate: a trait object of the trait (or of a trait it extends)
                                 (dyn-implements? self tr)
+                                (builtin-clone? self tr)
                                 ;; an alias's item bounds (a projection's, an opaque type's)
                                 (alias-implements? self tr)
                                 ;; queue 600 (slice 15): the impl's clauses on a parameter proven by the parameter environment
@@ -1908,7 +1917,7 @@
                 (when (= "AssocFn" (str k))
                   (let [targs (or args (vec (cons t (drop 1 (fresh-args tr)))))
                         s (snapshot)
-                        ok (or (some? args) (in-scope-impls t tr (vec (rest targs))))]
+                        ok (or (some? args) (builtin-clone? (shallow t) tr) (in-scope-impls t tr (vec (rest targs))))]
                     ;; an impl exists; which one the other arguments decide later (the registered obligation)
                     (rollback! s)
                     (when ok
@@ -2468,7 +2477,8 @@
   written arguments left out where a constant is among them or the segment is an enum's or a library struct's; rf-array-order (the passes'),
   the elements a move left in an array dropped first to last; rf-one-span, one macro's calls at one span; rf-alias-args, an alias's written
   arguments left out; rf-no-defaults, a parameter not written left open; collect/*any-self*, rf-self-const; expand/*fault*, rf-virtual-line,
-  line!() the virtual file's" nil)
+  line!() the virtual file's, rf-no-fragments, a macro's output not told; collect's rf-written-impls-alone, a method probe without the builtin
+  Clone; lower's rf-crate-by-span, `$crate` by a span's mark alone" nil)
 
 (defn- written-arg
   "A path's written generic argument A as its type or constant; a type path that names a constant is a const argument (the parser's
@@ -3619,6 +3629,8 @@
                          (let [out (shallow [:proj (some (fn [[n k p]] (when (= n "Output") p)) (:items (get (:traits c/*si*) tr))) [st it]])]
                            (adjust! (:expr e) (vec (concat (for [x (rest (take (inc i) steps))] ["Deref" x])
                                                            [["Borrow" [:ref [:re-erased] (boolean *mutable-place*) st]]])))
+                           ;; (check_expr_index: the index is coerced to the impl's, a reference's region a new one: reborrowed)
+                           (let [i (shallow it)] (when (= :ref (first i)) (adjust! (:index e) [["Deref" (nth i 3)] ["Borrow" [:ref [:re-erased] (nth i 2) (nth i 3)]]])))
                            ;; queue 600c (slice 23c): writeback's fix_index_builtin_expr, at the body's end
                            (when *scalar-fixes* (swap! *scalar-fixes* conj [:index (:expr e) st it out]))
                            out)
