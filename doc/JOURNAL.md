@@ -1645,3 +1645,55 @@ Decision CRS23-A8c-B1 is built as recommended, not ruled.
 - **Owed at a build,** named so in their rows: the fixtures monitor-held, lambda-special, nests, sealed and class-attributes; the records of stack traces may move, since a class file's frames name their source file now.
 
 Decisions JVL-1 to JVL-9 are built as recommended, not ruled.
+
+## 2026-12-23 06:00 UTC: every hand-written list of controls is compared with its source (core-lists-1223)
+
+- crs23-a10b found fourteen controls of jvm-eval that were defined and never run while its step passed. One helper (`bin/lib/core/control-list.bash`) now compares the list of each verb that writes one by hand with what its source defines, in both directions, and holds each listed control to a result: java-klass, java-emit, bound-sample, managed-sample and jvm-eval.
+- **No gap was found in any of the five.** Listed and defined: 22 and 22, 18 and 18, 27 and 23 (with families), 9 and 9, 40 and 40.
+- `--controls-list-only` of each verb compares the lists alone and builds nothing. `test/gate/control-lists-test.bash` (17 s) plants faults in the sources, in the lists and in the helper itself, and each must fail by its name.
+- Where the controls are only arms of the source's code, a pattern reads them, and every mention of a control that no pattern reads fails by file and line.
+- **Owed at the final head:** the five verbs' whole steps, java-emit's controls and world by hand.
+
+Decisions CL1 to CL4 are built as recommended, not ruled.
+
+## 2026-12-23 06:21 UTC: the C runtime's edges of pages, pipes and stacks (crt-four-1223)
+
+- **A read or write that runs into a page it may not touch** moves what Linux moves, by whole pages for a pipe and by bytes for a file, waits where Linux waits (a full pipe drained by another thread or by a child), and gives EFAULT where nothing was moved. `pipe` and `pipe2` into a bad buffer leave no descriptor open.
+- **`mremap` moves a page's protection with it** and refuses a range of two protections; **`mprotect`** checks its arguments in Linux's order.
+- **A thread's stack** may lie over several adjacent mappings and ends at its guard page: the program's own SIGSEGV handler runs there, where crt ended the program before.
+- Every row was run by gcc on Linux on this host and gave the same lines; both of ci's routes on the Mac: 128 of 128, 77 compiled. Reviewed by a non-author in three rounds, each mutant that lived given its row; the last cures read by the main session.
+- **Not in it:** a signal that interrupts a waiting write, `signalfd` and the thread a signal goes to (crt-signals-1223), and a system call's span over two mappings in the other runtimes (mem-w-1223).
+
+## 2026-12-23 06:22 UTC: the core's Go twin, built whole again, and a loop with no variables (j2g-order-cure-1223)
+
+- `bin/core-kernel corejrt-build` ran once since the runtime grew: 1,556 s, the largest process 22.4 GiB (arbace/jrt's compile, then arbace/lang's). Its header says so now; two earlier tries at 10 and 13 GiB were killed. No gate step builds the twin.
+- The check of Java's order over the core found an old fault there: the twin refused a `continue` in a loop with no variables, Clojure's `(loop [] … (recur))` too, by name and not in silence. Cured in `go/arbace/corejrt/load.ae`, with a loop probe in clojure-check that failed before.
+- On the cured twin: 322 of 323 rows of Java's order; the one left is the seed's own `getSimpleName`, right in a build of main, so it waits for the next seed.
+
+## 2026-12-23 06:26 UTC: C printed as Go passes Go pointers where the facts allow it (refs-go-1222)
+
+- **A pointer parameter that every caller fills with the address of an object or an array's element** is printed as a Go pointer or a slice, by the use maps of cfacts, which c2r shares (doc/core/SPEC.md §15.7.3). A program's parameters are tried in rounds: a call that cannot give a Go pointer declines the parameter, and the rounds end when none is declined. The switch is `CGO_REFS`, off by default.
+- **20 rows** with their recorded lists; each printed program runs as ci does.
+- **The review** (a non-author, twice) found that a parameter without a name took another one's place, that the units' store declined parameters it had not asked about, and that the SPEC called the guard against that redundant. Each has its row now, the store's one raised cold and warm. A parameter declined only for its caller's sake is tried again (one more printed); `(&n->in)->c` stays a named limit.
+- **Owed at the final head:** cgo-sample with its controls, the whole sample with the switch off, and the records of the rungs and the idiom with the switch off and on.
+- The census over the 78 programs of the rungs follows the landing; before slices it printed 7 of 140 parameters.
+
+The choices of §15.7.3 are built as recommended, not ruled.
+
+## 2026-12-23 06:33 UTC: small rows of the second sweep (small-rows-2-1223)
+
+- **Refusals that ended well:** `bin/clojure-tests --java-fixtures verify`, `bin/java-check`'s forms and `bin/javad vendor convert` ask for the converter's tool once, before anything is read or written, and refuse by name; a tool gone stale in the middle left an empty `:host` in a provenance.
+- **JavaScript's page shim:** `Response.text()`, `json()` and `Blob.text()` decode as the Encoding standard says: one byte order mark left out, one U+FFFD for each malformed part. Four rows failed before; `jsi shim --check` 49 pass, 113 of 113 controls held.
+- **A control that proved nothing:** managed-js's `skip-handler` never built for JavaScript's target; it builds now and is found at `bigmix`.
+- The prune of kept builds knows directories named by 32 hex digits too; stale sentences of three documents corrected, the JVM's monitors among them.
+- **Left:** test/gate/loads.edn lacks three files until an audited run (`bin/gate --loads-update`). Owed: core-js-run-shim's record, one rebuild of C++'s runtime for ci (its key moved by a comment).
+
+## 2026-12-23 06:37 UTC: WebAssembly's garbage-collected objects run on the core (wasm-gc-1223, step 1)
+
+- **A module that holds a struct, an array or an i31** is a managed unit: the flat program does not take it, and the core's evaluator runs it over wai's machine (doc/core/SPEC.md §22.19). `struct`, `array`, `i31`, `ref.test` and `ref.cast` are the evaluator's own steps, each over one body in `go/arbace/wai/twin.ae`; descriptors, `array.copy` and its like stay leaves.
+- **The specification's gc scripts:** 2,854 rows equal to wai's record, none different, none refused; the flat sample 9,194 equal. On the Mac.
+- **A managed unit and a flat module that share state** hold two copies of it. The review found that the wrong side's rows were refused and the stale ones kept. Now the provider's rows after that point are refused by name (`gc-link`); two scripts that failed before are fixtures, with a control for each half of the rule. Joining the two needs the boundary of §20.
+- A managed side that does not build fails by name, where its rows were counted as refused before.
+- **Said as it is:** nothing collects those objects yet; wai's interpreter and its generated cases hold their own two texts of the same instructions.
+
+Decisions CR11-W48 to W50 are built as recommended, not ruled. Next: the same modules compiled (managedc-wasm).

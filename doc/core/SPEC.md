@@ -3001,8 +3001,8 @@ The verb fails when a fault passes or its row is missing, which a temporary no-o
 - The five machine causes: varargs definitions (a Go `...ci.Arg` rung; taken by queue 803, §14.11), GNU vectors (built, CR4b-Q26), and the
   no-`main` unit's statics and strings.
 - The rungs to come of §14.4 (slices, out-parameters, struct references), and math/bits for the bit builtins.
-- The cfacts factoring: the facts the census and the raiser each read off the unit, written once (SPEC §15.7, K2-Q11, on
-  core-k2-1216; steps 1 and 2 built since, 6f2d96c79 on, cfacts-1222, §15.7; step 3, c2r's, remains).
+- The cfacts factoring's step 3 (SPEC §15.7, K2-Q11): c2r to require `arbace.kernel.cfacts` alone; it still requires census
+  and cgo. Steps 1 and 2 are built (cfacts-1222): census's and cgo's facts are cfacts'.
 - §11.7's Q9 and CR4b-Q1-Q13 are ruled.
 
 ### 14.11 As built (queue 803, 2026-12-18): the machine-only functions
@@ -4873,7 +4873,8 @@ enumeration as its type); `wrap-n`: `wrap-bits`; `fold-int`: the same for + - *,
 `arbace.kernel.cfacts/pointer-params` answers, for each named pointer parameter of each function of a raised unit (not of the
 functions nested in one, nor of a parameter without a name, which the function cannot use), what the function does with it, what
 every call of the unit gives it, and one shape or the first cause that forbids one. No address of C becomes a reference by it
-anywhere else: a pointer in a local, a structure or a static stays what it is. Nothing is printed from it yet.
+anywhere else: a pointer in a local, a structure or a static stays what it is. c2r prints from it behind a switch
+(§15.7.2), and cgo behind its own (§15.7.3).
 
 **The interface**, which c2r and cgo read: `(pointer-params UNIT)` or `(pointer-params UNIT OPTIONS)`.
 - UNIT is `cstruct/raise`'s value, `{:forms [...]}`, before a printer changes it (the answers name operations by their `:id`). It is
@@ -5236,6 +5237,120 @@ body of core the pack rust-c2r-core lacks is said NOT JUDGED, and counted). The 
 null-able one printed as none), `ref-order` (an argument left beside the borrow of its object), `ref-offset` (a slice's offset
 dropped), `ref-row` (a matrix's row 1 taken for row 0), `ref-union` (a union's members lent: refused by the fixture's pins; since the facts know that a union's members overlap no run shows it), `ref-cell` (two `&mut` of one object), `ref-twice` (a null-able parameter never named once), `ref-threads` (references in a program that starts threads: refused by the pins), `ref-effect` (an effect in a place not seen), `ref-place` (a parameter found by its place among the
 named ones), `--mutants` (five minutes, by hand) changes the text of refs.ae, a guard a time (test/core/c2r-refs-mutants.edn). `ref-long` (a slice of one element too many: the program runs on where it must stop).
+
+#### 15.7.3 cgo's printing of the reference rungs, as built (refs-go-1222, 2026-12-22)
+
+**The switch.** `CGO_REFS=1` (or a fault `CGO_FAULT=ref-...`) turns it on; off, the default, cgo prints what it printed before, byte
+for byte (judged by raising the same programs with the tree before it and after it). The code is `arbace.kernel.cgo.refs` (what is
+asked of cfacts, and settled) and the places in `arbace.kernel.cgo` that read `*refs*` or a value's `:gptr`.
+
+**Step 1, `:ref` and `:ref-mut` to a structure** (`*refs*`'s `step-shapes`). A parameter with one of them whose target is a
+structure with a Go struct (`agg-g`, not frame-only) is printed as Go's `*S`, the function's Go value: `p->m` and `(*p).m` are
+`p.m`, `*p` whole and `p[0]` are `*p`, a member's address passed on is `&p.m`, null tested is `p == nil`. A call gives `&x`, `&x.m`, `&a[k]`
+(and `&a[0]` for an array decayed) of a Go variable, the caller's own `p`, or `(*S)(nil)` for null (`:null` given); the object so
+given stays a Go variable (its address taken only by such calls lets nothing out: `refs/filtered-uses` drops those consumers
+before cgo's fates), read again after every call that may change it. Neither the function's tier nor its argument's is a second
+analysis: cfacts' answer is taken whole, and what cgo then finds it cannot print declines the parameter and cfacts is asked again
+with `:decline`, until nothing more is declined:
+- an argument that is no Go variable (an object in crt's memory, the frame's: its address also taken by something else) or no
+  pointer cgo can print (declined at the raising, `ref-address`, `ref-args`);
+- a parameter of a function left machine (cf2g's): first of those that call none of the others left machine, for a caller may
+  be machine by such a call alone (the review rv-refs-go-2's L1); then, in a round that left none of them, of a function a machine
+  function calls (a caller left machine by such a callee alone is plain again); a function reading a member through a pointer
+  loaded from a printed one (`n->next->v`, one operation of two steps) is left machine, and so is one through `(&n->in)->c`,
+  which Go could print `n.in.c` (L2: a limit, declined and safe);
+- a shape not printed (`:unused`), a slice of one object (`&x`), or a target of no Go value a pointer can name (a union, a structure of no Go
+  struct, a pointer, `_Bool`, `long double`): declined before the raising (`refs/printable`).
+**Step 2, `:out`, and every printed shape to a scalar** (`step-shapes` with `:out`; cgo's `target-ok?` takes an integer or a
+floating type beside a structure). `:out` is printed as `:ref-mut` is, a `*T` to the caller's Go variable, `*p = v` its store: Go's
+pointer form, never the result form (the function's type changed, its stores returned). The pointer form is right on every path,
+the ways that do not return too (longjmp, exit: the review of cfacts-1222's H5, where `:out` was claimed for a store such a way
+follows); the result form is a printer's rewrite of a later slice, when cfacts' `:out` holds on those ways. A scalar target
+(`int *`, `long *`, `double *`) is a Go `*int32`, `*int64`, `*float64`: `*p` read and written, the caller's `&x`, `&a[k]`.
+**Step 3, `:slice` and `:slice-mut`** (`step-shapes` with both). The parameter is Go's `[]T` of its element's Go type (a structure
+of a Go struct, or a scalar as above); `p[i]` is the slice's element, `*p` its element 0, `p->m` element 0's member, `p + k` passed
+on the slice from k (`p[k:]`), `&p[i]` given to a `:ref` the element's address, `p == nil` with `:null`. A call gives the caller's
+Go array from an element on: `a[:]` for the array decayed, `a[k:]` for `a + k` or `&a[k]`, `m[1][:]` for a row, the caller's own
+slice or `p[k:]` of it, `[]T(nil)` for null. An object of one (`&x` to a slice) is declined: Go would need it declared as an array
+of one. **The length parameter stays, always**: `:length` names the bound of the function's loops, not the object's length (a call
+may give fewer than the object holds, `sum(a, 2)` of six), so `len(p)` would change what C computes; the slice's own length is the
+object's (PP2 (b)), so an index past it panics in Go where C was undefined. The faults: `ref-slice-offset` (the slice from the array's
+start, the element's index dropped) and `ref-slice-long` (a slice one element longer than its array, `a[:][k:len(a)+1]`, a panic
+where it is made). cfacts gives no slice of a row of a two-dimensional array (`:row-of-array`): `m[1]` stays crt's.
+
+*Who else calls it* (the review of step 1, H1). cfacts is asked with `:reserved?` the names something outside the unit calls all
+the same: the builder's library names and every name musl defines (`arbace.c.runtime/library`'s `:by-name`), for musl's own code
+calls them by name (alarm calls setitimer, sleep nanosleep): a program's own definition of one keeps its signature
+(`:library-name`).
+
+*The rounds* (H2). Before each raise, every parameter given an object that stays in crt's memory (its address also goes to what
+is no printed parameter's argument: cfacts' `place-fate` over the uses less those, as cgo's fates read them) is declined at once,
+and so, in the same closure, every parameter given an object a declined parameter was given (`refs/crt-declines`): a chain of
+them settles in one round, not one round a link. The row says `refs rounds: N`. Past 16 rounds, or cfacts asked 32 times by
+`refs/settle`, nothing is printed: the program is raised as with the switch off, never with the last round's declines pending.
+*cfacts failing* (M2): the same, nothing printed, and the row says `Go pointers: off; refs off: cfacts failed: MESSAGE`; so does a
+failure of what is read off its answer (the arguments, `crt-declines`): the faults ref-cfacts-throw and ref-refs-throw plant them.
+
+*The census.* With the switch on, `arbace.kernel.cgo sample` writes OUT/refs.tsv beside cgo.tsv: a line a pointer parameter, ID,
+FUNCTION.PARAM and what became of it: `printed SHAPE`; `cfacts CAUSE [DETAIL]` (cfacts' first cause, by its names, the source's
+why beside `:source`); `cgo WHY` (a shape cgo declined: a shape or a target not printed yet, an argument no Go pointer names, an
+object in crt's memory, its function or a caller left machine); or, for a program printed with nothing, `- off WHY`.
+
+*Through a units' store* (§39.6). A raise with printed parameters goes past the store (`*through*` only with no `:refs` in the
+context). Through it, cgostore's own side raises each function again in its own numbers: there every call's operation misses
+`:args` (`(get (:args (:refs *ctx*)) r)`, keyed by the program's numbers), so ref-args declines the call's parameters ("an
+argument of ... no Go pointer") on the round's own `:declined` atom, which the store's asked map hands over as it is; that raise
+is thrown away, its declines are not (the review rv-refs-go-2's F2: cgo-refs-out.c printed seven of its twelve, rv-unnamed.c lost
+u1.p; the runs ci's, precision lost). The store keeps entries that read `:params` and `:args`, data both. The control:
+cgo-refs.txt's `ref-store` rows (cgo_refs_store), cgo-refs-out.c and cgo-refs-unnamed.c raised through a store of their own, cold
+and warm, each list the recorded one; with the guard dropped, cgo-refs-out.c's is seven.
+
+A function with a printed parameter keeps its adapter's name in the program's table, its body a panic: no code of ci's calls it (the
+shapes promise every call is the unit's own). The detail column says `Go pointers: FN.PARAM ...` with the switch on.
+
+**What C has no answer for.** A null given to a parameter without `:null` cannot be: cfacts gives `:null` to every parameter a call
+may give null. A `*p` of a nil `p` is undefined in C and a fault in ci; Go panics (a nil dereference), the status not ci's: such a
+program has no answer.
+
+**The controls**: cgo-controls' refs rows (test/core/kernel/cgo-refs.txt: each fixture raised with the switch on, goi 0, built,
+its run ci's, its `Go pointers:` recorded): cgo-refs-struct.c; cgo-refs-out.c (twelve parameters printed: `:ref` and `:ref-mut`
+of int, long and double, swap's two, `:out` of int, float and a structure, passed on by both; read_g's not, a static object
+given); cgo-refs-order.c (an object read beside a call that writes it through a printed parameter, in the caller and in a callee:
+the reads bound before the call, `:refw`) and cgo-refs-nested.c (nested members, a member array's element, an array member and a
+row decayed), both from the review of step 1; cgo-refs-libc-setitimer.c and cgo-refs-libc-nanosleep.c (a
+program's own libc function musl calls: none printed); cgo-refs-chain.c (twenty links: none, in two rounds); cgo-refs-huge-index.c
+and cgo-refs-size-max.c (cfacts failing on them today: their runs judged, whatever is printed); cgo-refs-list.c (cfacts' re-check's form,
+`f(&p->a->b, &gi.b)`, and a list walked through `&p->next->v`: a pointer loaded on the way is crt's, whatever cfacts answers,
+`ref-address` giving a Go pointer to a Go place alone; and a printed parameter's own chain, `n->next->v`, which had printed `n.v`,
+with its kin (an arrow then a dot into an embedded structure, an array member indexed, the chain stored to and under `&`): each
+leaves its function machine, so getv's `n->v` alone is printed); cgo-refs-slice.c (step 3: sums, fills,
+scales and sorts of a Go array from an element on, an array of structures, a slice passed on as `p[k:]`, `swap(&base[i],
+&base[j])` a `:ref-mut` of a slice's elements, null as `[]int32(nil)`; rowsum's row of a two-dimensional array crt's) and
+cgo-refs-effects.c (an outer index's effect once: `m[i++][0]--`, `&m[nx()][1]` to a Go pointer, `&a[nx() + 1]` to a Go slice);
+cgo-refs-store.c (a parameter declined in the round); cgo-refs-unnamed.c (printed parameters beside unnamed ones, found by their
+place in the declarator's list, cfacts' `:i`: the review rv-refs-go-2's rv-unnamed.c, F1; numbered among the named ones they
+fail goi); cgo-refs-callee.c (f machine in the first round only by its call of g, printed again: L1); the `ref-store` rows
+(below); cgo-refs-struct.c again with the
+faults ref-cfacts-throw and ref-refs-throw (off), and cgo-refs-slice.c with ref-slice-offset and ref-slice-long, whose runs must
+differ from ci's (the rows' `!`). test/core/kernel/cgo-refs-struct.c (cgo-sample's list) has ten functions of `struct box` and `struct pt`: seven
+printed (area, norm1, span, tagged's `:null`, whole; grow and twice `:ref-mut`), keep (`:stored`), perim (`:address-taken`) and peek
+(its argument also kept: declined by cgo, the object in crt's frame) not. Printed with the switch on, built and run, its output and
+status are ci's. The fault `ref-null` (cgo_faults) gives a zero object where null was given: the run differs from ci's.
+
+*What still differs from the hand-written form* (doc/core/RUNGS-BY-HAND.md's Go):
+
+| what | printed | hand-written | why |
+|---|---|---|---|
+| `:ref` of a small structure | `*S` | `*S`, or `S` by value | one form for `:ref` and `:ref-mut`; a copy is no rung of this slice |
+| a null argument | `(*S)(nil)` | `nil` | cgo's argument values carry their type; Go accepts both |
+| an argument evaluated before a later call | `t1 := f(&b)` | in place | cgo keeps C's order (§14.3), binding what a later call may change |
+| an object any other part of the program reaches by its address | crt's frame (P1), its callees' parameters declined | a Go variable | its address goes where cgo prints no Go pointer (a static, a call through a pointer) |
+| `printf` and every libc call | through ci (`cfN`) | `fmt.Printf` | cgo's tier, not a rung |
+| `:out` | `*T`, the caller's `&x` | a result (r3's `scan` returns two; `halvings` keeps its pointer) | the result form waits for an `:out` sound on the ways that do not return |
+| a slice's length parameter | kept, the slice the object's rest (`a[k:]`) | folded into the slice (`c[:5]`, `range c`) | cfacts' `:length` bounds the indices used, not the object (§15.7.1): `sum(a, 2)` of six reads two |
+| a slice of one object | crt's (declined) | `x[:]` of an array of one | the object would be declared an array of one: a later step |
+| a row of a two-dimensional array | crt's (cfacts' `:row-of-array`) | `m[1][:]` | cfacts gives no shape |
+| a `:ref` written | the same `*S` | `*S` | Go's pointer has no `const`: cfacts' `:ref` and `:ref-mut` differ only for Rust (the mutant "a written parameter taken as `:ref`" fails no Go row) |
 
 ### 15.8 The proof and the sample
 
@@ -13013,6 +13128,10 @@ routes run no code it touched.
 managedrun's measure on (`MANAGEDRUN_MEASURE=1`: `probe-measure`, and `watchdog` redefined for `gen.sps`, the live heap after
 two collections as an "M heap=" line), `RETAIN_M` resumes (default 100,000):
 
+(core-lists-1223, §37.6: the managedrun switches the sample runs, `force-overwrite keep-used leak-word no-pool pool-share
+drop-winds cross-ok wind-up kill-stop`, are held to tools/managedrun's `MANAGEDRUN_CONTROL` switch both ways and each to a run;
+`managed-sample --controls-list-only` alone.)
+
 | row | judged | its control |
 |---|---|---|
 | retention, the evaluator's route (no flag): gen-core.py switch | under 16 B kept a resume: 0.0 B | `MANAGEDRUN_CONTROL=keep-used` (704-4's bug: a used `:one` continuation keeps its frames) must keep over 256 B: 672 B, found |
@@ -14702,6 +14821,11 @@ and `managed-sample` on linux-amd64.
   building fns; a letfn in a loop, its two fns mutually recursive and over the loop's variable; a closure over an outer let
   the loop shadows; a fn made by a fn made in a loop. The reference: the forms evaluated by the closure compiler over c2j's
   target (CR9-41 (a)). In every namespace of the twelve, 7 of 7 equal (`loops.txt`).
+- **An eighth probe, a loop of no variables** (2026-12-23, branch j2g-order-cure-1223): `(loop [] ... (recur))`, a fn over its
+  turn's let. The twin told a loop by its argument slots not being nil, and a loop of no arguments had nil there: it refused
+  the loop's plain `scf.continue` ("scf.continue outside a loop"), and would have kept the live frame for a closure made in
+  it. corejrt.ae was right. Found when the twin first ran `bin/j2g-check order-interp core-plain` (FxContinueHeld); load.ae's
+  `block` now gives a loop's cx slots that are never nil. The tables below are of the seven.
 - **The control live-frame**: load-unit's mode `:live-frame` (`:private`, the closure over the live frame, as before this
   queue; both evaluators), or `ARBACE_CORE_CONTROL=live-frame` whatever the mode (java-check's controls' variable; it makes
   the Java lambdas' captures the live frame too). In every namespace 7 of 7 loop probes differ (found); at java-check's core
@@ -16321,7 +16445,9 @@ only an executable's own code has one (§31). So in flatrun's native run, each a
 **gc: the design** (CR11-W45, not built). The question was whether gc's objects can be the managed units' objects, so that no
 second heap comes to be. They can, and only one way keeps it to one heap:
 - **One heap means Go's.** Every managed world's objects are Go objects under one collector (§36.1). Wasm's gc objects already
-  are too: wai's `Struct` and `Array`, used by corewasm's evaluator (§22.6) and by w2g's programs.
+  are Go objects: wai's `Struct` and `Array`, used by corewasm's evaluator (§22.6) and by w2g's programs. (Corrected by
+  §22.19, CR11-W47: wai's store holds every object it made, a reference being an index into it, so one heap holds them and
+  nothing collects them.)
 - **The flat world cannot hold them.** A flat world holds no Go pointer in its memory (CR4b-Q7). It holds a managed object
   only by a handle of §20.5's table, and that table is a root. So a gc reference in flat code would be a cell, a lookup and a
   drop for each value. A cycle through such cells is never collected (§36.4), and gc programs make cycles of references.
@@ -16392,8 +16518,8 @@ are now deep#2, 3 and simd#12, 13, 24.
 
 **CR11-W45: gc's objects.**
 - (a) **The managed units' objects.** A module that holds a gc value is compiled by §32's compiler, its target over wai's
-  machine, so its objects are wai's under Go's one collector, and it is stored by `managedstore`. Flat and managed modules link
-  through §20's boundary. Large: a target, a rule for splitting a script, and the boundary.
+  machine, so its objects are wai's on Go's one heap (collected or not: CR11-W47), and it is stored by `managedstore`. Flat
+  and managed modules link through §20's boundary. Large: a target, a rule for splitting a script, and the boundary.
 - (b) A heap in linear memory with a collector of our own: a second heap, its own collector, and stack maps in both ISAs.
 - (c) Objects bump-allocated in linear memory and never freed: contained, but a second heap that only grows.
 - *Recommended: (a). Not built (not contained). (b) and (c) are rejected because each makes a second heap.*
@@ -16401,6 +16527,134 @@ are now deep#2, 3 and simd#12, 13, 24.
 **CR11-W46: the imports.** (a) **Both kinds stay refused, each reason saying which it is**: of nothing (a definition, never
 linked), or of a module refused (that module's class). (b) Run a definition's other rows by linking nothing: no row of those
 modules runs anyway. *Recommended: (a).*
+
+### 22.19 gc as managed units (wasm-gc-1223, 2026-12-23): the split, the evaluator's own steps, the compiled side
+
+CR11-W45 (a) as designed in §22.17, built in steps. A module that holds a gc value is a managed unit: the flat program does not
+take it, and its rows are the managed side's, run by the core's evaluator over wai's machine (§22.6) and judged as the flat
+rows are.
+
+**What wai's objects are** (CR11-W47). §22.17 said wai's objects were under Go's one collector. They are on Go's one heap, but
+nothing collects them. A reference in wai's `V` is an index into `Store.Objs`, a slice that only grows (`addObj`,
+go/arbace/wai/store.ae), so the store is a root of every struct, array and exception a program made. That is how wai and w2g
+behave today. There is no second heap: the objects are Go's, not linear memory's. The §36.4 argument against a handle table
+holds for this index table too.
+
+**The split** (CR11-W48). A script is one flat program, as before (§22.10), with these exceptions:
+- **A module that holds a gc value.** The flat program refuses such a module as `gc`, as before (a struct, an array, i31, any,
+  eq, an exact type, among its locals, parameters, results, globals, tables or imports). That refusal now means "a managed
+  unit". **A flat module that imports something of a gc type holds a gc value, so it is managed too**, by this rule and not
+  by a refusal of its own: only a managed unit can export a thing of a gc type, so its refusal is the next case's.
+- **A module that imports from a module refused for gc.** It is refused `import` ("…, whose module is refused (gc)", §22.17)
+  and is managed too: it links with a managed unit, so it is one.
+- **The managed side's run.** Every script that holds such a module also runs whole on the managed side (`bin/lib/core/wasm-flat`'s
+  `flat_managed`: wasm-run's `wasm_prepare` and `wasm_twin` with corewasm's waicore). The judge
+  (`arbace.kernel.wasmflat.run judge WORK SIDE RECORD MANAGED`) takes each row the flat program refused so from that run,
+  with its message's row beside it.
+- **What the flat program keeps.** The rows of the script's flat modules stay the flat program's. A flat module that a managed
+  one never links with has its rows judged where it runs.
+- **A managed unit that imports from a module the flat program instantiated** (a gc module, or one that imports from one).
+  The managed side runs the whole script, the provider included, so the managed unit's rows are right there, and they are
+  taken from it. What goes wrong is the flat program's copy of the provider: the managed unit's writes to its memory, tables or
+  globals are not in it. So from that point on, the provider's rows are refused by name, `gc-link`, and so are the rows of any
+  module that links with the provider afterwards (CR11-W50). Its earlier rows stay the flat program's, and so do the rows of
+  every module a managed unit never links with. This holds until §20's boundary is built between the two.
+  - *Refused, rather than taken from the managed side:* a provider's later rows taken from the managed side would make one
+    instance judged half by each program. The refusal names the managed unit and the import, so the count of rows the boundary
+    would bring is in the census.
+  - *Step 1 had it otherwise* (the reader's M1 and M2, wasm-gc's review): step 1 refused the gc module's own rows, which were
+    right, and kept its provider's, which were wrong. It also missed a module importing from a gc module and from a flat one.
+    Two probes are now fixtures, each failing first at 49a868b5a3:
+    - wasm-flat-gc.wast's #9: `got 0000000000000000, not i32:0000002a`;
+    - wasm-flat-gc-link.wast's #5: the same failure.
+    
+    `bin/core-kernel wasm-flat --gc` (in `--controls` too) holds every row of both to test/core/kernel/wasm-flat-gc.rows. Its
+    controls are the harness's mutants:
+    - `no-gc-link` (the provider's rows kept) fails both rows;
+    - `gc-link-gc-only` (only a gc module's links count) fails #9 alone.
+
+**The evaluator's own steps for gc** (CR11-W49).
+- **Before, leaves.** Until now these instructions were the evaluator's leaves: one-instruction codes run by wai's
+  interpreter.
+- **Now, own steps calling one body.** Each is now the evaluator's own step (go/arbace/corewasm/gc.ae), and the step calls
+  one body per instruction in wai's twin surface (go/arbace/wai/twin.ae). The compiled side calls the same bodies, so the core
+  has one text of each. wai has two more of its own, written separately: its interpreter's cases (go/arbace/wai/exec.ae, from
+  `struct.new` on) and w2g's cases generated from them (go/arbace/wai/w2gcases.ae). Nothing yet makes them call the twin's.
+  One text in wai too is a later step: exec calling twin.ae's bodies moves wai's interpreter, and with it its key and its
+  records (the reader's L2).
+  - `StructNew`, `StructNewDefault`, `StructGet` (`_s`'s sign extension), `StructSet`;
+  - `ArrayNew`, `ArrayNewDefault`, `ArrayNewFixed`, `ArrayGet`, `ArraySet`, `ArrayLen`;
+  - `RefI31`, `I31Get`, `RefTest`, `RefCast`.
+- **Type ids.** A type index is read as its canonical id from the running instance's module, once per module.
+- **What stays a leaf.** A descriptor's operations (custom descriptors), `array.copy`, `fill` and `init`, `array.new_data` and
+  `_elem`, `ref.eq`, `ref.is_null`, `ref.as_non_null`, and the conversions between any and extern.
+- **The check.** wasm-run-sample's own-steps check now fails when one of gc's own instructions runs as a leaf.
+- **The keys** (the reader's L3). twin.ae is under `go/arbace/wai/`, which the groups `:wai`, `:wai-go`, `:wasm`,
+  `:wasm-web`, `:jsi-shim` and `:jsi-bun` hold. So every step that declares one of those groups runs again:
+  - wasm's crop fragment (test/gate/crops/wasm.edn): wai-check, wai-go, wai-go-aot, wai-aot, wasm-essential, wasm-wast,
+    wasm-roundtrip and wasm-rt-judges;
+  - the core's: core-wasm, core-wasm-sample, core-wasm-run-sample, core-wasm-flat, core-attach, core-inventory,
+    core-js-run-shim and core-js-run-hosts;
+  - jsi's: jsi-shim, jsi-page, jsi-page-essential, jsi-programs, jsi-fma-check and the jsi-bun steps.
+
+  It is outside `gate_key` and the runtime's key. No record of wai's has to be made again: exec is unchanged, and the twin's
+  bodies run only in corewasm.
+- **A managed side that does not build or run** fails by name (`FAIL managed: ...` and `core.wasm flat managed: FAILED`). Its
+  rows would otherwise stand as refused (gc), which the judge counts as no difference (the reader's L1).
+
+**Judged** (this host, arm64, stage 0; `bin/core-kernel wasm-flat --only` the 15 core gc scripts that need no import:
+array, array_copy, array_fill, array_init_data, array_init_elem, array_new_data, array_new_elem, br_on_cast, br_on_cast_fail,
+extern, ref_cast, ref_eq, ref_null, ref_test, struct):
+- **Failing first** (at ef1ebed3eb): 2 verdicts equal to wai's record and 584 refused, all `gc`. 45 modules (222 of core gc's 248
+  functions) are refused.
+- **After, on the evaluator:** 700 equal, 0 different, 0 refused. 698 of them are the managed side's; 0 modules were refused by
+  its loader.
+- **The four core gc scripts with imports, after the cure of CR11-W50** (`--only` i31, table_init, table_init64, type-rec):
+  2854 equal, 0 different, 0 refused, 78 of them the managed side's. i31.wast's gc module imports a global of a flat module
+  that has no rows after it, so nothing is refused gc-link there.
+- **`bin/core-kernel wasm --run` on the same scripts:** 700 equal to wai's record and to wai's run here. The leaves left are
+  the ones named above.
+- **wasm-run-sample.wast:** its ninth module (command 274: a subtype's struct cast to its supertype, a test of the subtype,
+  i31's two signs, a packed array read signed, a cast that must fail) gives 8 rows, each passing on the evaluator and on wai.
+  Two controls more in wasm-run-controls.txt, each a unit's text changed, each failing its row:
+
+| Control | Change | Fails |
+|---|---|---|
+| cast-any | the failing cast's target `(ref null 0)` made `(ref null any)`: ref.cast no longer traps on the wrong type | #275 |
+| i31-unsigned | i31.get_s's `:signed true` made `false`: the sign extension dropped | #276 |
+
+### 22.20 Decisions wasm-gc adds (CR11-W47 to CR11-W50), not ruled: what is built carries the recommended option
+
+**CR11-W47: wai's store.**
+- (a) **As it is, built.** One heap (Go's), nothing collected: a reference is an index into a store that only grows, as in
+  wai and w2g today.
+- (b) References as Go pointers in `V`, so Go's collector reclaims what no root reaches. This changes wai's value type, its
+  machine, w2g and the twin, and moves wai's key and records.
+- *Recommended: (a) now, (b) as a task of its own.*
+
+**CR11-W48: the split of a script.**
+- (a) **By module, built.** A module that holds a gc value (an import of a gc type included), or that imports from such a
+  module, is a managed unit. Its rows come from the script's run on the managed side; every other row is the flat program's.
+- (b) By script: every module of a script that holds one gc module is managed. This is simpler, but flat modules that never
+  meet gc would leave the flat side.
+- *Recommended: (a).*
+
+**CR11-W49: gc's instructions on the managed side.**
+- (a) **The evaluator's own steps, one body each in wai's twin surface, built.** The compiled side calls the same bodies, so
+  the core has one text of each instruction. wai's interpreter and w2g keep their own until exec calls the twin's, a later
+  step.
+- (b) Leaves, as before: wai's interpreter runs each as a code of one instruction. A compiled program would still call the
+  interpreter.
+- *Recommended: (a).*
+
+**CR11-W50: a managed unit that imports from a flat module.**
+- (a) **The provider's later rows refused by name, `gc-link`, built** (and the rows of what links with it after). Its state
+  would otherwise exist twice, and the flat program's copy would miss the managed unit's writes. The managed unit's own rows
+  are the managed side's, which runs the whole script. (Step 1 refused the managed unit itself, and only a gc module: the
+  reader's M1 and M2.)
+- (b) §20's boundary between the flat program and the managed side: the import reached through an adapter, a reference by
+  the handle table. The table is a root, and a cycle through it is never collected (§36.4).
+- *Recommended: (a) until (b) is built.*
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
@@ -19084,7 +19338,9 @@ none, at the end of the run: no program runs).
 bridge member suid serial enum defaults annotations synthetic republish enum-values serial-site serial-kind`), each found, its
 first difference named; `klass:permits` on t03218's sealed Shape, skipped by name on a host without `permits`; and
 `klass-refuse:enum`, two enums counted interp's by name. `bridge` and `republish` were not found by the first probes: Sib got a
-lambda of an interface with two erased descriptors, and a form between two `defclass`es.
+lambda of an interface with two erased descriptors, and a form between two `defclass`es. The list is held to the maker's
+`ctl?` calls both ways, with the three `jvm-eval` runs (`klass:pkg-private conflict forname`, its controls map's), each of its
+own to a result (§37.6; `java-klass --controls-list-only` alone).
 
 ### 24.24 The probes
 
@@ -19242,7 +19498,9 @@ emitter. Each of these builds or runs a corpus: Owed, by night.
 
 - `arbace.kernel.javaemit`: a region of a `unit.java`, read back from its text, as Go forms: methods, constructors, `<clinit>`,
   lambdas, serializable lambdas; its docstring says how.
-- `arbace.kernel.javaemit-check`, `bin/core-kernel java-emit judge | mutants | controls`: §24.26's judge.
+- `arbace.kernel.javaemit-check`, `bin/core-kernel java-emit judge | mutants | controls`: §24.26's judge. The faults the verbs
+  run (controls', world's, run's and compiled's lists, 18 in all) are held to the emitter's `ctl?` calls and its j2g's and
+  check's tests of `*control*` both ways (§37.6; `java-emit --controls-list-only` alone).
 - `arbace.kernel.javaemit-j2g`: j2g's own run with the emitter's bodies. `J2G_SOURCES="arbace.classes.analyze
   arbace.kernel.javaemit-j2g" J2G_CORE=all bin/j2g ...` (or a list of binary-name prefixes): the declarations, the reach, the
   files and the pools are j2g's, each reached body of a chosen class is lowered from the analysis j2g loaded
@@ -26015,6 +26273,10 @@ and the depth each with its refusal off; a side left to its reference machine; a
 an own handle kept until its drop; and the static ones of the check (a callee neither world defines, a type not built, an adapter
 not the signature's, a stale lowering).
 
+The controls bound-sample sets `CORE_BOUND_CONTROL` to, a list a part (`bound_ctls_cross`, `_duo`, `_trio`, `_quartet`,
+`_quintet`, `_compiled`), are held to tools/boundrun's tests of the variable both ways whatever the parts, and each part's to a
+verdict (core-lists-1223, §37.6; `bound-sample --controls-list-only` alone).
+
 ### 36.10 The next world: JavaScript or Python
 
 What each needs is one implementation of `corebound.Managed` in `go/arbace/coreworlds`, its side's lowering and definitions in
@@ -27841,8 +28103,9 @@ reads no accessor, CR8-T8), which the count shows function by function.
 
 **DECISION CR8-J19: the compiler's fault the rows must find on JavaScript's side.**
 - (a) `drop-edge` (the graph walk's: an error inside a `try` dropped), which the rows' `caught` find wherever a boundary trap meets
-  a compiled `try`. `skip-handler`, the first chosen, does not build for JavaScript's target (its handler's line is jsi's op index,
-  and the mutant writes -1): a fault of the mutant, not of the target, left as it is.
+  a compiled `try`. `skip-handler`, the first chosen, did not build for JavaScript's target (its handler's line is jsi's op index,
+  and the mutant writes -1): a fault of the mutant, not of the target, cured since (small-rows-2-1223: JavaScript's `:line` takes
+  no index below 0; `managed-js sample` finds the mutant at `bigmix`).
 - (b) A new JavaScript fault of the boundary's own.
 - *Recommended: (a).*
 
@@ -27886,7 +28149,7 @@ reads no accessor, CR8-T8), which the count shows function by function.
   target yet: mc-js-1222)`; against the record's `:js [124 132]` and `[27 27]` that is the control `js-evaluator`'s failure, and
   `skip-js` is the base's way run inside the new executable (JavaScript on corejs's evaluator, 1 elsewhere): both fail the judge.
 - **Not built**: the speed of JavaScript's crossings compiled (CR8-C8's loops are Scheme-OCaml and Python's); the mutant
-  `skip-handler` for JavaScript's target (CR8-J19); quintet's sides compiled (Haskell's, §36.25; built since, §36.34:
+  `skip-handler` for JavaScript's target (CR8-J19; built since, small-rows-2-1223); quintet's sides compiled (Haskell's, §36.25; built since, §36.34:
   mc-bound-hs-1223); amd64, not run.
 
 ### 36.34 Haskell's side compiled (mc-bound-hs-1223)
@@ -28142,6 +28405,60 @@ small on stubs:
   directory (F1). :core-tables goes where the kernel reads the tables (F2). test/c/ref-gcc15.edn goes where c_list reads it
   (F3). test/bin/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
   test/gate/core-inputs-exceptions.edn's reasons (F4). It found seven more steps declaring fixtures by name.
+
+### 37.6 Each verb's control list against its source, both ways (core-lists-1223)
+
+A10b's last look found fourteen controls of jvm-eval defined in `arbace.kernel.jvmeval` and never run, and the step passed: a
+check that could pass without judging. crs23-a10b-1223 cured jvm-eval alone; four more verbs wrote their control lists by
+hand in bash, apart from what their source defines. One helper now judges them, `bin/lib/core/control-list.bash`
+(root-guarded): given a verb's listed controls and the controls its source defines, a FAIL line by name for each defined and
+not listed (`FAIL control NAME: defined in SOURCE but not in VERB's list`), each listed and not defined, and, in a whole run,
+each listed and run to no result. Its planted control, `VERB-list`, runs with every comparison: the list with its first
+defined control left out, and with `ctl-planted-nowhere` added, must each fail by that name. A source's family (a prefix the
+source completes at run time) is held by any listed member and holds them.
+
+| verb | its list | the source's controls, read so | the results |
+|---|---|---|---|
+| java-klass | `klass_ctls` (17), `klass:permits`, `klass-refuse:enum`, and the `klass:` keys of `arbace.kernel.jvmeval`'s `controls` map (`pkg-private conflict forname`: jvm-eval runs them, its own list held to that map there) | `(ctl? "WHAT")` of arbace/kernel/javaklass.ae, `klass:WHAT`; java.ae's `(ctl? (str "klass-refuse:" KIND))`, the family `klass-refuse:*`: 22 with the family | `controls`: each of its own reached its verdict |
+| java-emit | `emit_controls` (controls' table, 12), `emit_world` (3) and `emit_world_store` (`store door store-name`), `emit_run_faults` (`late-read widen new-init`), `emit_compiled_fault`: 18 | `(ctl? "WHAT")` of javaemit.ae, `(= "WHAT" je/*control*)` of javaemit_j2g.ae, `(= je/*control* "WHAT")` of javaemit_check.ae: 18 | `controls` and `world` each theirs; `run` and `compiled` as before (a fault not found is a FAIL by name) |
+| bound-sample | `bound_ctls_PART` for cross, duo, trio, quartet, quintet and compiled; the parts' loops take their lists from them | tools/boundrun's Go: `VAR == "NAME"` and `!=` (ctl, c, s.what, the variable's `os.Getenv`), the case labels of a `switch ctl`, the families `os.Getenv(...) == "skip-"+side` and `strings.CutPrefix(ctl, "depth-")`: 23 with 2 families | each part's controls a verdict (`control NAME: ...`) |
+| managed-sample | `managed_ctls` (9) | tools/managedrun's `switch c := os.Getenv("MANAGEDRUN_CONTROL")`, its case labels: 9 | each a run (mrun, grid and the re-entrant force's write it down: they run in subshells) |
+| jvm-eval | `ctl_list` (40, crs23-a10b-1223's) | `arbace.kernel.jvmeval/controls`'s keys, the namespace loaded as its judge loads it (one tool run, seconds): 40 | each a `control NAME: ...` line in the run's outputs, as the judge reads them |
+
+The controls that are only arms of a source (a `ctl?` call, a switch's case, a comparison of the control's variable) are read by
+a fixed pattern, with the reader's own test: every line of the source that mentions the control (the variable, the `ctl?`
+call) must have as many reads as mentions once its bindings and a switch's head are taken out, else `FAIL VERB's reader:
+FILE:LINE`. bound-sample and java-emit have no single source of truth; managed-sample's is the switch, java-klass's the `ctl?`
+calls.
+
+`bin/core-kernel VERB --controls-list-only` runs the comparison and its planted control alone, nothing built or run (each
+verb's help names it; jvm-eval's loads its namespace, one tool run, no program run). jvm-eval's comparison was its judge's
+(crs23-a10b-1223's cd4289e492, a `controls-listed` line the driver wrote); at the merge of A10b it moved onto the helper, the
+judge's block gone, the same three failures by name and `jvm-eval-list` the helper's planted control (the list without
+`jvm-stack-map`, and with `ctl-planted-nowhere`). java-klass's and java-emit's `controls`, every bound-sample run (whatever the parts, before any build:
+a failure stops it, as a world without its `.expect` does) and every managed-sample run do it too. test/gate/control-lists-test.bash
+(bin/gate-tests, seconds, a stub host) runs the four on the checkout, then on a scratch copy each mutant fails by its name: an
+arm added to the source, a name dropped from the list, a listed name the source lacks, a mention no pattern reads (alone on its
+line or beside a read), a jvm-eval `klass:` key dropped, bound's `depth-*` family unheld; and the helper's own: a listed
+control with no result, and the planted control under a comparison that judges nothing.
+
+At 1605af66e7 the four lists are their sources' both ways, and at 6f92987ea0 jvm-eval's 40 too: no gap found.
+
+Not this shape, and left as they are: c2r's controls (bin/lib/core/c2r) and ocaml-o24's name each control inline, one by one,
+its check beside it, no list apart from them to fall behind. Not held by this helper: the managed compilers' faults
+(`MANAGEDC_MUTANT`, bound-build's and managed-compile's lists against arbace/kernel/managedc/*.ae), boundrun's runtime controls
+(`--controls`, a count a world: 8, 9, 14 or 21), managed-sample's mutated samples (`twice no-after force-value set-immutable`,
+the driver's own `mutate`), and arbace.kernel.java's `ctl?` controls, java-check's.
+
+Decisions, not ruled (built as recommended):
+- **CL1 the reader of a source with no table**: a fixed pattern with its own test (above); (b) a table of controls in each
+  source, read by the judge (a change to tools/boundrun and the emitter, more than this slice). *Recommended (a).*
+- **CL2 the controls another verb runs**: java-klass's three run by jvm-eval are counted listed by reading jvm-eval's source
+  (its `controls` map's `klass:` keys); (b) java-klass running them too. *Recommended (a)*: run once, held both ways.
+- **CL3 where java-emit's list is judged**: java-emit has no gate step; its comparison runs in gate-tests (control-lists-test,
+  its inputs the drivers and the sources) rather than in a new step. *Recommended.*
+- **CL4 a result**: a verdict line where the verb prints one by the control's name (java-klass, java-emit, bound-sample), a
+  run where it does not (managed-sample's messages name the fault in words).
 
 ## 38. Provenance across the stages (core-prov-1222)
 
@@ -31012,8 +31329,8 @@ every annotation.
 
 The driver's list of the controls is judged against `arbace.kernel.jvmeval`'s `controls` both ways (A10b's last look: fourteen
 defined controls were never run): a control defined and not listed, listed and not defined, or listed without a result fails by
-name, and the driver's control `jvm-eval-list` (the same lines judged with the list's first control left out) must fail by that
-name. The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
+name, and the driver's control `jvm-eval-list` (the list with its first control left out) must fail by that name. Since
+core-lists-1223 the comparison is the shared helper's, bin/lib/core/control-list.bash (§37.6), not the judge's. The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
 failed at its pin's check on every run until the review: test/jvm/bytecode-classes.sha256 names bare files, now checked from the
 classes' directory as bin/repr-jvm's bytecode-check does); `core-jvm-eval-b2j` the fixtures (`--b2j-fixtures`) and
 `core-jvm-eval-jar-calls` the frozen jar's calls (`--jar-calls`, the jar by its pin), which no step ran, though four of the review's
