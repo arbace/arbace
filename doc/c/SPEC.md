@@ -2387,11 +2387,13 @@ argument was not converted, answered as for 0 (`fpclassify (1.0L / 3)` FP_ZERO).
 denormal-operand flag (0x02, not in FE_ALL_EXCEPT) is not modelled.
 
 **`__builtin_issignaling`** (llvm-direct-cures-1223; arbace.cpp.lower's is.fpclass of a signaling NaN calls it, and ci had built
-none, C's link refusing it by name; test/c/run/builtin-issignaling.c): by the value's bits as gcc 15.2 expands it
-(gcc/builtins.cc, expand_builtin_issignaling): float, double and _Float16 on the double ci holds (crt's widening keeps a
-signaling NaN signaling), `((b ^ quiet bit) & ~sign) >u (exponent and quiet bit)`; x87's extended an exponent all ones and its
-mantissa xor bit 62 above 0xC000000000000000 (the integer bit set: a pseudo-NaN is not signaling); binary128 by its high and low
-words; a decimal's six bits below the sign. The operand is evaluated once and nothing is raised; a constant folds
+none, C's link refusing it by name; test/c/run/builtin-issignaling.c): by the value's bits as gcc 15.2 answers. float, double and
+_Float16 as gcc/builtins.cc's expand_builtin_issignaling reads them, on the double ci holds (crt's widening keeps a signaling
+NaN signaling), `((b ^ quiet bit) & ~sign) >u (exponent and quiet bit)`; binary128 by its high and low words; a decimal's six
+bits below the sign. x87's extended by the pinned gcc 15.2's runs at -O0 and -O2 over 60 encodings (the row holds them all), not
+by that source's generic expansion: an exponent other than 0 with the integer bit clear is signaling (a pseudo-NaN, a
+pseudo-infinity, an unnormal: x87's invalid operands), and so is a NaN with the integer bit set, the quiet bit clear and another
+mantissa bit set; an exponent of 0 never is. The operand is evaluated once and nothing is raised; a constant folds
 (fold-const-call.cc), so a static initializer takes it. Built as recommended, not ruled by the user.
 
 ### 11.2 Derived by a consumer (the checker, `arbace.c.check`, C4)
