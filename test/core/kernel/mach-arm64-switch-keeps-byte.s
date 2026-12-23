@@ -1,6 +1,6 @@
 # arm64 on the flat dialect (doc/core/SPEC.md §47.5; CRS23 mach-real-arm64): mach-arm64-switch-keeps with clang's -O2 table of bytes (ldrb by the index, no shift),
 # the case an add of the entry shifted by lsl #2 to an adr's base. x9 kept over a call of the function that holds the switch; a function
-# called through a register leaves x9 without a value (mrs of fpsr, §47.1): the switch, a jump through one, does not go there (the
+# called through a register leaves x9 without a value (mrs of cntvct_el0, §47.1): the switch, a jump through one, does not go there (the
 # control :switch-anywhere: refused).
 # exit: 25
 # judge: cpu
@@ -37,7 +37,7 @@ picked:	cmp	w0, #1
 	.size	picked, .-picked
 	.globl	ask
 	.type	ask,@function
-ask:	mrs	x9, fpsr
+ask:	mrs	x9, cntvct_el0
 	ret
 	.size	ask, .-ask
 	.section .rodata
