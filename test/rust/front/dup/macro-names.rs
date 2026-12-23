@@ -35,8 +35,8 @@ extern crate std; fn main() {} //~ E0259
 mod core {} fn main() {} //~ E0260
 //# e22_std2015_nostd_ok
 // rf: edition 2015
-#![no_std] #![crate_type = "lib"]
-mod std {}
+#![no_std]
+mod std {} #[panic_handler] fn p(_: &core::panic::PanicInfo) -> ! { loop {} } fn main() {}
 //# e23_core2015_ok
 // rf: edition 2015
 mod core {} fn main() {}
