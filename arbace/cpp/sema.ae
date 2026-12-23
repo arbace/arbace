@@ -4273,6 +4273,8 @@
     (declare-enum!* scope n)))
 
 (declare user-conv)
+(defn- gnu-packed? [n] (boolean (some #(and (= "NativeAttr" (:kind %)) (#{"packed" "__packed__"} (:_gnu %))) (:inner n))))
+
 (defn- declare-enum!* [scope n]
   (let [;; (queue 492, the checker: an enumeration defined by a qualified name is the named class's or namespace's member,
         ;; its enumerators too, [dcl.enum]/1, [class.mem]: `enum A::B : int { x };` then A::x)
@@ -4327,6 +4329,8 @@
     ;; (cpp-s4: an enumerator's initializer sees the earlier enumerators, of the underlying type before the closing brace,
     ;; [dcl.enum]/5 and [basic.scope.enum]: a scoped enumeration's too, <charconv>'s `general = fixed | scientific`)
     (let [neg (atom false)
+          fixed? (boolean (or scoped (get-in n [:fixedUnderlyingType :qualType])))
+          ety (atom under)
           ;; (cpp-read, 2026-11-24: the enumerators' values for [dcl.enum]/7 below)
           vals (atom [])]
       (loop [[c & more] (filter #(= "EnumConstantDecl" (:kind %)) (kids n)) v 0 bs (new-scope :enum scope :path (:path scope))]
@@ -4473,7 +4477,14 @@
             ;; `enum E { e, e };`, DRs/dr2530.C; g++'s "redefinition of", at the second)
             (when (and (checking?) (seq (.get ^java.util.HashMap (:names es) (ucn-name (:name c)))))
               (*on-refusal* (ex-info (str "codegen: redefinition of enumerator '" (:name c) "'") {:codegen/refused :redecl}) c))
-            (enter! bs (:name c) (assoc e :ty under))
+            ;; ([dcl.enum]/5: before the closing brace an enumerator has its initializer's type, the next one's too: `a = 0x100000000,
+            ;; b = a + 1`; fault-classes-1223)
+            (when (and x (not fixed?))
+              (reset! ety (or (let [t (or xt (try (some-> (binding [*unevaluated* true] (analyze {:scope bs} x)) :ty abi/non-ref abi/unq)
+                                                 (catch arbace.lang.ExceptionInfo _ nil)))]
+                                (when (and (map? t) (abi/integral? t)) t))
+                              under)))
+            (enter! bs (:name c) (assoc e :ty @ety))
             (enter! es (:name c) e)
             (when-not scoped (enter! scope (:name c) (cond-> e (#{:private :protected} eacc) (assoc :cx-access eacc :cx-cls (:cls scope)))))
             ;; (round 54: the next enumerator's implicit value past the last one; LONG_MAX's successor, underlying_type7.C's
@@ -4506,6 +4517,17 @@
       ;; `_Align _M_align : 2` held _Align_right, 2, read back as -2, and "{:>6}" padded on the left's other side)
       (when (and (not scoped) (not (get-in n [:fixedUnderlyingType :qualType])) (not @neg))
         (swap! abi/*enums* assoc-in [id :nonneg] true))
+      ;; (fault-classes-1223: [dcl.enum]/7, the underlying type is not larger than int only when int or unsigned int holds every
+      ;; enumerator's value: `enum E { a = 0x100000000 }` had been an int, a's value lost; GCC's choice, the first of int, unsigned int,
+      ;; long and unsigned long that does, and of the narrower ones too under GNU's packed)
+      (when (and (not fixed?) (:_body n))
+        (let [xs (map #(cond (true? %) 1N (false? %) 0N :else (bigint %)) (filter #(or (integer? %) (boolean? %)) @vals))
+              lo (apply min 0N xs) hi (apply max 0N xs)
+              fits (fn [t] (let [b (* 8 (abi/size-of t)) p (fn [k] (bigint (.shiftLeft java.math.BigInteger/ONE (int k))))]
+                             (if (abi/signed? t) (and (>= lo (- (p (dec b)))) (< hi (p (dec b)))) (and (>= lo 0) (< hi (p b))))))
+              ts (map abi/b (concat (when (gnu-packed? n) (if (neg? lo) [:schar :short] [:uchar :ushort])) [:int :uint :long :ulong]))]
+          (when-let [t (first (filter fits ts))]
+            (when (not= t abi/int*) (swap! abi/*enums* assoc-in [id :under] t)))))
       ;; (cpp-read, 2026-11-24, the checker: [dcl.enum]/7, an enumeration without a fixed underlying type whose enumerators' values
       ;; no standard integer type represents -- a negative one beside one above long long's maximum, or one past unsigned long
       ;; long's -- is ill-formed (D342-4 (a): the standard's rule, no extended integer type): GCC's "no integral type can represent all
