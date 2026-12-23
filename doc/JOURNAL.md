@@ -2448,3 +2448,23 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Open, no case today:** an alias record that is also a SeparateAlias would be skipped by the generator; none of gcc's eight files has one that matters.
 - **Looked at:** no header of musl branches on __OPTIMIZE__ or __SSP__; three of libstdc++ do (istream, bits/cow_string.h, c++config.h).
 - **Next:** the same for C++ (c-options-cpp-1223).
+
+## 2026-12-23 20:16 UTC: The control :signal-floats-unseen names what it leaves out (2026-12-23)
+
+- What: arbace/kernel/asm/flat.ae's control :signal-floats-unseen drops the float unit's exceptions alone from a signal handler's
+  context, no longer every float cell. Since crs23-fpcr-1223 (main b5e6d55fdf) arm64's FPCR is one of those cells, and the control
+  took it out of a state that still named it: the check of arm64's whole mach-flat table ended in a NullPointerException on main and
+  judged none of its rows. Found by the author of mach-signals-1223, whose commit f74c1c238d this is, alone.
+- Why it was not seen: that landing ran only the rows it touched. The working rule from now on: a change to arbace/kernel/asm/ or
+  arbace/kernel/flat.ae runs the whole table of every processor it can reach after its last merge of main.
+- Checked at the merged head, on the evaluator: arm64's whole table (the only one that has this control), 205 judged, 0 failed, and
+  the rows of signals with their controls on amd64 (54) and riscv64 (26), 0 failed.
+
+## 2026-12-23 20:19 UTC: Scheme displays conditions as Chez does, and flvector is a type of its own (scheme-display-1223)
+
+- **Now:** `display-condition` writes what Chez's REPL reports ("Exception in WHO: MESSAGE"). A runtime's own error carries a new `&format` part, and only a condition with that part has its message formatted; any other writes it as it stands, then its irritants. `display` and `~a` abbreviate quote forms; `~x`, `~o`, `~b`, `~r` abbreviate them outside vectors; `pretty-print` on its one line.
+- **flvector** was a vector and is a type of its own: read, written, compared and copied as Chez's. The copies' errors use Chez's words. `utf8->string` takes a byte F5 to FF as no sequence.
+- **Goldens** are Chez 10.3.0's own runs at its pin (queue data/scheme-display-1223, edges-row, display-probe, range-words, flvector-type), never si's.
+- **Judged** by the Mac at 910a46692f: `bin/si unit`, the essential subset with no regression, the four new rows interpreted and compiled, all 37 files of the mats (two verdicts moved, both now passing). Two non-authors read it; the `&format` part once more by itself.
+- **Limits, in SPEC §14:** `pretty-print` breaks no lines; `~?` and `~( ~)` missing in the runtime's own format, and `errorf`, `warningf` that format before they raise, are scheme-format-1223's.
+- Built as recommended, not ruled by the user.
