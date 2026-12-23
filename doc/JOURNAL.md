@@ -1734,3 +1734,48 @@ Decisions CRS23-A7-C1 to C5 are built as recommended, not ruled.
 - **Class.forName** of a name the program builds while it runs finds the class by the caller's loader, lifts it then, and initializes it or not as asked.
 - **Judged by Java 26 on the same class files:** both programs' lines are equal byte for byte, the order of an annotation's defaults included. 32 programs on the core's route, 44 controls listed both ways, four new ones caught by name; one mutant survives on this route and is said to be equivalent there, with the reason.
 - **Read by the main session:** no finding. **Owed at the final head:** b2j's whole fixtures, its units and corpus (every lifted `forName` takes the new way), the calls from jars.
+
+## 2026-12-23 07:12 UTC: C to Go: faster printing, and a bound on the store of units (cgo-speed-1223)
+
+- **The names a package uses are gathered once,** not looked for by a walk of the package per symbol: five programs of the sample together 163.2 s to 144.6 s, the printed text byte for byte the same.
+- **A guard where a filter was:** a function printed as plain cannot turn into one that needs the machine once the threads are settled; the code that dropped such a function in silence stops the run by name now. A program and a mutant show that the guard fires.
+- **The store of units has a bound:** ARBACE_UNIT_STORE_MAX_GIB, 2 by default; at most once an hour the files longest unused go, down to three quarters. My reading found that the first version counted and removed every file under the directory it was given, whoever wrote it: cured, only files in the shape the store writes are touched and no link is followed, with a control that plants others' files beside a store.
+- **Owed at the final head:** cgo's whole sample and its controls.
+
+## 2026-12-23 07:22 UTC: MLIR's async dialect on the core (mlir-async-2-1223)
+
+- **The five async tests that were refused run,** with LLVM's own checks satisfied: a coroutine (the body of `async.execute`, an `async.func`) is a function on a thread of its own; tokens, values and groups are a small runtime written after LLVM's AsyncRuntime.cpp (llvmorg-23.1.5) over musl's threads, and the core's scheduler makes each run the same, thread numbers included.
+- **An error travels as MLIR's:** a failed assertion in a coroutine puts its results into the error state; awaiting such a result outside a coroutine ends the run with MLIR's text.
+- **The order of a called async function:** the first version started it beside its caller; MLIR runs it in the caller up to its first wait. No listed test told the two apart. Cured, with a program that prints 1, 2, 3 and 2, 1, 3 under the old start.
+- **Read by the main session:** no finding. Named: a coroutine's closure is never freed. **Left of MLIR's integration tests:** 15 runs of the evaluator's list and 4 of the runner's, each refused by name.
+- **Owed at the final head:** the whole census (624 of 639 and 31 of 35 lowered, written by hand), the sample with its new lines.
+
+## 2026-12-23 07:26 UTC: A unit's operations are read straight from its text (unit-load-1223)
+
+- **What a start read:** every operation of a unit as lists, vectors and maps first, then the operation made from them. The kernel's own print is read straight into operations now; a form written any other way goes to the reader as before, and so does every error.
+- **Best of seven on amd64, to the unit loaded:** a program of C++'s input and output (51 MB of text) 1,948 ms to 463, with a sealed image 532 to 207; the smallest C program 46 to 9. The disassembler of amd64 reads its tables when the first instruction is decoded: 42 to 67 ms less at every other start.
+- **The two readings are held to each other** on every form of the sample's unit and on forty edited copies of each (a byte changed, a piece cut or doubled): an operation taken straight is the reader's, a refused one is refused for the same reason; two mutants are caught.
+- **No binary form of a unit was made:** the text stays the only one (CR12-P123, built as recommended, not ruled). Images sealed before are sealed again at their next use.
+- **Read by the main session:** no finding. **Left, with numbers:** the managed programs' loader keeps a copy of the old reader, 300 to 380 ms of a 600 ms run.
+- **Owed at the final head:** the rest of the disassembler's own check (1 of its 36 programs run).
+
+## 2026-12-23 07:31 UTC: Wasm's garbage-collected modules compiled, and an owned allocation as a Rust reference (wasm-gc-1223 steps 2 and 3, refs-rust-2-1223)
+
+- **Wasm's managed side compiled to Go:** a module's functions become Go functions over the same store as the evaluator's; an operation with no code of its own runs the evaluator's step, and the SPEC names which (doc/core/SPEC.md §32.50, §32.51). 1,205 rows equal to the evaluator's. Of the 2,514 valid modules of Wasm's core tests 2,226 compile and build as one program; 288 are refused by name, 276 for a 128-bit vector constant, 12 for a handler or a throw (wasm-managed-exc-1223, in work).
+- **Its reader found two HIGHs that no row had:** an `if` without `else` and without results did not compile, and stopped the whole build; the targets of a `br_table` inside nested blocks were one label too far out, a wrong value in silence. Both cured with programs of their own, and four mutants that the author's rows had let through are controls now.
+- **Measured:** on a program that makes a million objects the compiled side was slower than the evaluator (2.81 s against 2.60); its cure is in work.
+- **C to Rust, rule A of the references:** a pointer that is the only path to a fresh allocation is lent as a slice or a reference. The slice's length is bound where the block is made, from the bytes asked for; one object is lent whole only where its size is known to suffice before the run. Three readings: four HIGHs in the first, one in the last (a byte count that a conversion narrows), all cured; ten mutants caught.
+- **rustc 1.99.1 and gcc 15.2 agree** on the fixture, debug and -O. One of its values had two right answers, since a compiler may drop an allocation nobody sees: gcc's own -O2 gave the other one. The program prints what both must print now.
+- **Owed at the final head:** the managed Wasm sample with its new programs, core-wasm's steps, `c2r-refs` whole with rustc.
+
+## 2026-12-23 07:36 UTC: arm64's real objects on the core: 97.8% of Alpine's libc lowered (crs23-rows-arm64-2-1223)
+
+- **Alpine's aarch64 libc.a:** all its members link, 2,126 functions, 2,079 lower (97.8%; 1,838 of 2,111 before). 26 are refused in the function itself, mostly vector instructions without a row; 21 in a callee.
+- **Run by hand against the arm64 processor:** a program over sixteen of libc's functions, `strtod`, `qsort` with a callback and `snprintf` of long doubles among them, byte for byte the same.
+- **A register that may hold no value** is followed over calls, as the flags were: what a function may return undefined is undefined in its caller, and a read of it is refused by name. libgcc reads a status register and throws the answer away: that read costs nothing now.
+- **A call through a register** compares with the functions whose address the program takes, found in its data and in its code; the check for undefined registers uses the same set, so an address missed traps by name and never gives a wrong value.
+- **Switches** as gcc and clang write them for arm64 (a table of bytes, halves or words, times four) find their cases. The rounding mode's register reads as zero while every write of it is refused.
+- **Judged:** arm64's lowered programs 47 of 47, amd64's 19 of 19 on the merged head, RISC-V's that call through a register 34 of 34; the new rows 0 differ from the processor.
+- **Left:** `printf` straight to standard output is refused, since no calling convention is taken for granted; the programs over libc.a are no committed fixture until its package has a pin.
+
+Decisions CRS23-A8-B21 to B23 are built as recommended, not ruled.
