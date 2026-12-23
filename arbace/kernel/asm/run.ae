@@ -545,6 +545,8 @@
                              ;; rt_sigreturn: the state as it was, the context's registers in it, the context's mask
                              (cp '(g 0) '(fp 0) size)]
                             back
+                            ;; the frame is the stack's again: what is read there next is no context
+                            (when-not (= flat/*mutant* :holes-outlive) [(hole '(il 7) (:size fr) 1) (when (= crop :asm-amd64) (hole '(il 10) 512 1))])
                             [(when-do (list 'cmp "ne" "u64" (ld (plus '(il 8) pc)) (ld (cell :pc)))
                                       (trap-why "a handler that moves the context's pc"))
                              (eff (list 'is 12 (ld tail)))
@@ -596,6 +598,15 @@
              (st tail '(il 8))]
      :insys insys}))
 
+(defn- written
+  "What a system call that succeeds writes into its program's memory, [[NUMBER ARGUMENT BYTES] ...], by x86-64's numbers; BYTES a number, [ARGUMENT] or :result. ioctl
+  is TIOCGWINSZ's; what a call not here writes keeps the marks that stood there, and a read of it traps (§46.9)."
+  [crop]
+  (let [stat (if (= crop :asm-amd64) 144 128)]
+    [[0 1 :result] [17 1 :result] [45 1 :result] [318 0 :result] [79 0 :result] [89 1 :result] [267 2 :result] [217 1 :result]
+     [4 1 stat] [5 1 stat] [6 1 stat] [262 2 stat] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8]
+     [228 1 16] [229 1 16] [96 0 16] [63 0 390] [22 0 8] [293 0 8] [97 1 16] [302 3 16] [98 1 144] [131 1 24] [61 1 4]]))
+
 (def ^:dynamic *arguments*
   "Whether the program takes its command line from the evaluator's (CRS23 mach-real-arm64): main(argc, argv) copies each argument's
   string and its pointer onto the machine's stack, below its top as Linux puts them, the environment and the auxiliary vector empty; else
@@ -611,10 +622,11 @@
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
         code (flat/code-of isa u)
-        p0 (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep)
+        stack-size 8388608
+        p0 (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep :stack [stack stack-size])
         ;; a program that installs a signal's handler (§44.10): every cell of the context handed over at its system calls, its functions' addresses taken
         signals (:signals p0)
-        p (if signals (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop (context t)) :kept keep :through true :holes true) p0)
+        p (if signals (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop (context t)) :kept keep :through true :holes true :stack [stack stack-size]) p0)
         calls (if signals (merge calls (:calls (signal-machines crop))) calls)
         ;; the program may change what its memory permits (mprotect): its code's pages, by whole pages
         protects (:protects p) code-pages (vec (for [s (:sections o) :let [a (long (:addr s)) n (long (:size s))] :when (and (= 6 (bit-and 6 (long (:flags s)))) (pos? n))] [(down a) (up (+ a n))]))
@@ -624,7 +636,7 @@
         statics (map-indexed (fn [i s] [(inc (long i)) s]) (filter #(seq (:data %)) loaded))
         ;; the kernel's own limit; argc 1, a name, no environment and an empty auxiliary vector stand 4096 bytes below its top
         ;; with *arguments*, 64 KiB below it: the pointers from its bottom, the strings from 16 KiB above it
-        stack-size 8388608 top (- stack-size (if *arguments* 65536 4096)) name-at (+ top 64) strings (+ top 16384)
+        top (- stack-size (if *arguments* 65536 4096)) name-at (+ top 64) strings (+ top 16384)
         sig (inc (count statics)) sc (when signals (signal-code crop p sig sys t-fn d-fn))]
     (assoc p :commands
            ;; ci takes a static and a function by its number, declared before its use and in order
@@ -682,13 +694,21 @@
                                                                                       (list 'if '(bin "or" "u64" (cmp "eq" "i64" (il 1) (i 9)) (cmp "eq" "i64" (il 1) (i 10))) '(i 3) v)
                                                                                       v))))]
                                           (let [read-in (when-let [h (get (:fn p) :holes)]
-                                                          (when-do (list 'bin "and" "u64" '(cmp "eq" "i64" (il 1) (i 0)) (list 'cmp "gt" "i64" (ld (cell result)) '(i 0)))
-                                                                   (eff (list 'call (list 'fnref h) [(list 'ai (ld (cell (nth args 1)))) (list 'ai (ld (cell result))) '(ai (i 1)) (list 'ai (cell :holes))]))))
-                                                g (if read-in (list 'do [g read-in]) g)]
+                                                          (let [arg #(ld (cell (nth args %))) res (ld (cell result)) k (if signals 10 2)
+                                                                gives (fn [a n] (eff (list 'call (list 'fnref h) [(list 'ai a) (list 'ai n) '(ai (i 1)) (list 'ai (cell :holes))])))
+                                                                is? (fn [nr] (list 'cmp "eq" "i64" '(il 1) (list 'i nr))) iov (list 'adds (arg 1) (list 'il k) 16)]
+                                                            (when-do (list 'cmp "ge" "i64" res '(i 0))
+                                                                     (list 'do (vec (for [[nr at n] (if (= flat/*mutant* :written-unseen) [[0 1 :result]] (written crop))]
+                                                                                      (when-do (is? nr) (gives (arg at) (cond (= n :result) res (vector? n) (arg (first n)) :else (list 'i n)))))))
+                                                                     ;; readv: each of its places whole, as far as what came goes
+                                                                     (when-do (is? 19) (eff (list 'is k '(i 0)))
+                                                                              (list 'loop (list 'cmp "lt" "u64" (list 'il k) (arg 2)) nil
+                                                                                    (list 'do [(gives (ld iov) (ld (plus iov 8))) (eff (list 'is k (u64 "add" (list 'il k) '(i 1))))]) 0)))))
+                                                ]
                                           ;; with a handler: rt_sigaction and rt_sigreturn its own, the signals kept for the call's end delivered after its result
                                           (if signals
-                                            (concat (:sigaction sc) [((:insys sc) 1) (when-do (quote (cmp "ne" "i64" (il 1) (i 13))) g) ((:insys sc) 0)] (:drain sc))
-                                            [g])))))))
+                                            (concat (:sigaction sc) [((:insys sc) 1) (when-do (quote (cmp "ne" "i64" (il 1) (i 13))) g) ((:insys sc) 0) read-in] (:drain sc))
+                                            [g read-in])))))))
                   (list 'code main (if *arguments* 7 1) 0 0 0 0 (if *arguments* ['(pi 1) '(pi 2) '(pi 6)] [])
                         (list 'do (vec (concat
                                         (for [{:keys [from to]} loaded]
@@ -717,6 +737,7 @@
                                            ;; "program"
                                            (st (list 'adds '(il 0) (list 'i name-at) 1) '(i 0x6d6172676f7270))])
                                         [(st (cell stack) (list 'adds '(il 0) (list 'i top) 1))]
+                                        (when (get (:fn p) :holes) [(st (plus (cell :holes) 8) '(il 0))])
                                         ;; how floats round, and which of their exceptions trap, as a program finds it
                                         (for [[c v] (:mode (:float t)) :when (and (not= 0 v) (get (:offset p) c))] (st (cell c) (list 'i v)))
                                         [(list 'x (list 'ecall (list 'fnref (get (:fn p) entry)) []))

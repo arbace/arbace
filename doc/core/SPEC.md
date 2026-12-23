@@ -32324,8 +32324,11 @@ inexact, DE left out, a comparison quiet for a NaN. The step's own run with thes
 **Bytes with no value** (CRS23-A7-X17). `st-undef` stores no number: `fnstenv`'s and `fnsave`'s last instruction and operand, and what a signal's frame holds that no cell does (§44.10). The lowering left what
 stood there until 2026-12-23. A program that can make such bytes now has `mach$holes`, asked at each load and after each store; every other program's text is what it was. `fldenv` and `frstor`
 read the words that have a value and pass over the others, which stay without one. Handed to a system call other than `write` and `writev`, they are not asked about.
+They have a value again (what memory holds, as in any other place) once written, by a store or by a system call that `run.ae`'s `written` lists, and once the stack they stood in is gone: at a
+function's return those below its stack's pointer, at a handler's its frame. Without that `strlen`, which reads eight bytes at a time, trapped in the stack a handler had used (a review's finding).
+A read of eight bytes of which one has no value traps still, and so does the copy of a struct laid over such bytes in the same function.
 
-**Programs**: `mach-amd64-envread.s` and `mach-amd64-envwrite.s` trap, `mach-amd64-envkeep.s` stores over such bytes, part by part, and sets the environment again. `mach-amd64-mxcsr.s`, twelve checks in the four modes, the status naming the one that fails; four faults in the table are each found at their own. `mach-amd64-ssemask.s` divides by zero
+**Programs**: `mach-amd64-envread.s` and `mach-amd64-envwrite.s` trap, `mach-amd64-envkeep.s` stores over such bytes, part by part, and sets the environment again, `mach-amd64-envdead.s` uses the stack again where they stood and lets system calls write there. `mach-amd64-mxcsr.s`, twelve checks in the four modes, the status naming the one that fails; four faults in the table are each found at their own. `mach-amd64-ssemask.s` divides by zero
 unmasked (the processor: SIGFPE) and `mach-amd64-flush.s` sets FTZ (the processor goes on): both trap by name. By hand, on this AMD processor: a program that sets each mode by musl's
 `fesetround`, which sets both units, then divides in `float`, `double` and `long double`, converts by `cvtsd2si`, `cvttsd2si` and `fistp`, prints with `%.0f`, `%.3g`, `%.0Lf` and `%.25Lf`, and
 saves, resets and raises by the rest of `fenv`: 575 bytes, the processor's.

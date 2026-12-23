@@ -926,8 +926,8 @@
 ;; and a read of one traps by name (§46.9, CRS23-A7-X17)
 (def ^:private hole-blocks "How many blocks of 64 bytes with such bytes a program may have at once." 64)
 (defn- hole-function
-  "The command of number N: of BYTES at A by K 0 a read, 1 a store, 2 such bytes made; A again. T: how many blocks are in use, and from 16 on each one's address
-  and a bit a byte."
+  "The command of number N: of BYTES at A by K 0 a read, 1 a store, 2 such bytes made; A again. K 3: the stack, of N bytes, ends at A now, and what stands below
+  it has gone with the functions whose it was. T: how many blocks are in use, at 8 the stack's lowest address, and from 16 on each one's address and a bit a byte."
   [n]
   (let [slot (fn [i] (list 'add 'u64 't (list 'add 'u64 16 (list 'mul 'u64 i 16)))) mask '(add u64 s 8)
         ;; W: the bits of the block B that the bytes touch, when any
@@ -935,7 +935,16 @@
                   (let w (shl u64 (shr u64 -1 (sub u64 64 (sub u64 hi lo))) lo))]]
     (made-function n '[a n k t]
       [(list 'let 'e '(add u64 a n)) '(let h (ld u64 t)) '(let i 0)
-       (list* 'when '(ne u64 n 0)
+       (list 'when '(eq u64 k 3)
+             '(let low (ld u64 (add u64 t 8))) '(let left 0)
+             (list 'when '(lt u64 (sub u64 a low) n)
+                   (list 'while '(lt u64 i h)
+                         (list 'let 's (slot 'i)) '(let b (ld u64 s)) (list 'let 'm (list 'ld 'u64 mask))
+                         '(when (and u64 (lt u64 (sub u64 b low) n) (lt u64 b a)) (let m (if (lt u64 (sub u64 a b) 64) (and u64 m (shl u64 -1 (sub u64 a b))) 0)))
+                         (list 'st 'u64 mask 'm) '(let left (or u64 left m)) '(let i (add u64 i 1)))
+                   ;; none left: a load asks nothing again
+                   '(when (eq u64 left 0) (st u64 t 0))))
+       (list* 'when '(and u64 (ne u64 n 0) (lt u64 k 3))
               [(list 'while '(lt u64 i h)
                      (list 'let 's (slot 'i)) '(let b (ld u64 s))
                      (list* 'when '(and u64 (lt u64 b e) (lt u64 a (add u64 b 64)))
@@ -1129,6 +1138,10 @@
                                (concat (for [g (:local x)] (list 'when (list 'cmp "eq" "u64" (raw x1) (list 'i g)) (list 'do (vec (go g nil))))) (if kind (tail :any x1) [(trap "a jump to an address that is no function's, nor a case of its switch's")])))
                         br (cons (list 'when (if (= *mutant* :branch-swapped) (list 'lnot (raw x1)) (raw x1)) (list 'do (vec (go x2 nil)))) (go next f))
                         ret (concat [(list 'when (list 'cmp "ne" "u64" (raw x1) (list 'il ra)) (list 'do [(trap "the return address is not the call's")]))]
+                                    ;; the bytes with no value that stood in this function's part of the stack
+                                    (when-let [[sp size] (when (and (number :holes) (not= *mutant* :holes-outlive)) (:stack *g*))]
+                                      (when (cell sp)
+                                        [(list 'when (list 'cmp "ne" "u64" (list 'ld "u64" (state :holes)) '(i 0)) (list 'do [(list 'x (eff (list 'call (list 'fnref (number :holes)) [(list 'ai (list 'il (cell sp))) (list 'ai (list 'i size)) '(ai (i 3)) (list 'ai (state :holes))])))]))]))
                                     (give mine) ['(ret)])
                         call (let [g (if (integer? x1) x1 :any)
                                    back (not (ends-in-call? fs entry x))
@@ -1326,11 +1339,12 @@
   "A machine unit's program from ROOTS, the addresses it is entered at, in ci's commands: {:commands [...] :fn {ADDRESS|HOST NUMBER} :offset {CELL
   BYTES} :next-fn N ...}, :protects when the program may change what its memory permits (mprotect, the hooks' :takes; §44.6), whose memory crt keeps,
   :signals when it may install a signal's handler (the hooks' :signals; §44.10). THROUGH, the program read as one that jumps through a register: a signal's handler, entered with the table's :stack empty.
-  HOLES, that the harness makes bytes with no value (`hole-function`, the :fn :holes, its table at the :offset :holes).
+  HOLES, that the harness makes bytes with no value (`hole-function`, the :fn :holes, its table at the :offset :holes). STACK, [CELL BYTES], the stack's pointer and its size:
+  the harness puts its lowest address into the table's second word.
   T the meaning table; HOOKS, `decoded`'s; PLACES, addresses that a register may hold though no symbol says so; CODE, `code-of`'s of U when it is there;
   KEPT, [LOW HIGH) ranges of addresses that a store traps in: the code itself, which this program cannot see changed, and what else is not to be written; FIRST-FN and STATE, the first number of its functions and its state's
   static. A function's caller puts the cells it reads and :ra, the address to return to, in the state."
-  [isa t u roots & {:keys [hooks first-fn state places code kept through holes] :or {first-fn 1 state 0}}]
+  [isa t u roots & {:keys [hooks first-fn state places code kept through holes stack] :or {first-fn 1 state 0}}]
   (binding [*cells* (:cells t) *through* (or through *through*) *sticky* (set (:sticky (:float t)))]
     (let [{:keys [names] :as code} (assoc (or code (code-of isa u)) :places places)
           _ (when-not (and (seq roots) (every? #(get (:insns code) %) roots)) (refuse :root "no instruction at an entry: " (k/pr-data (vec roots))))
@@ -1384,7 +1398,7 @@
               hole-fn (+ own-end (count fmas) (count softs))
               number (merge (zipmap (concat es hosts) (iterate inc first-fn)) {:at at} (zipmap own (iterate inc after)) (zipmap (map #(vector :fma %) fmas) (iterate inc own-end))
                             (zipmap softs (iterate inc (+ own-end (count fmas)))) (when holes {:holes hole-fn}))]
-          (binding [*g* {:state state :offset offset :fn number :kept kept}]
+          (binding [*g* {:state state :offset offset :fn number :kept kept :stack stack}]
             (let [us (undefined-summaries insn fs flows sums)
                   flows (with-traps insn flows (reduce into #{} (for [e es] (:sites (undefined-at insn fs (flows e) sums us e true)))))
                   codes (vec (for [e es] (function t insn fs sums (flows e) e)))]
