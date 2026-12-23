@@ -334,6 +334,21 @@ so `&dbl == &twice` was 0, and an alias of an alias faulted when its fnalias cam
 `(fn ID NAME)` line, undefined, and C's link refuses it by its name alone. An object's alias was its target's address already
 (`alias IDX TARGET 0`). Rows in test/c/judge/884-run/ (`alias-*`).
 
+**One symbol, several files** (c-real-1223; gcc 15.2's and ld's answers at -O0 and -O2, test/c/judge/link-symbols.edn). The link
+takes one definition of a symbol, by one rule for objects, functions and aliases (`link-takes?`): a strong one over a common one,
+over a weak one, over an inline one gcc emits no body of (`inline-only`), whatever the order of the files; of several weak ones the
+first; of common ones the largest and the most aligned. Two strong definitions in two of the program's files are refused, class
+`link-multiple`, with their names (ld's `multiple definition of`), a tentative definition counted as the definition it is at its
+file's end (C23 6.9.3; gcc's default is `-fno-common`); it is a common one under the attribute `common` or the option `-fcommon`.
+Any declaration of the file makes its definition weak, before it or after. The object taken gives the symbol its size, so another
+file's `extern long wk[]` reads all of it. The program's own definition, a weak or a tentative one too, is taken over musl's, as an
+executable's over its shared library's; musl's weak aliases beside its own definitions are as they were. A call of an
+`always_inline` function gcc emits no body of takes the file's own body, its address the symbol's function. An inline definition
+under a library builtin's name (`toupper`, not `random`) is emitted: gcc's own declaration of it is not inline. Before, an object's
+weakness was not read, the first initialized definition was taken (a reader of a longer one went past its end), two strong ones
+linked without a word, and musl's `int optind = 1` replaced a program's `int optind;`. Other layers' links of several units
+(C++'s, Rust's and LLVM's runtimes) take the same rule without the refusal.
+
 **An alias of nothing the unit defines** (item 281's follow-up and item 407; gcc 15.2's and clang 23's answers data/c282,
 alias-undefined-target.c and chk2's alias-undeclared-target.c and alias-external-target.c, 2026-12-22). A file-scope function
 whose `alias ("T")` attribute (not `weakref`'s) names a T the unit does not define (a function or an object), whether the unit

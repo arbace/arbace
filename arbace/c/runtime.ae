@@ -307,25 +307,38 @@
                         {:ci/refused :link-unresolved})))
       text)))
 
+(defn- unit-names
+  "The symbols a unit of the program defines for the link: not those it has inline alone (arbace.c.build/inline-names), which gcc
+  -O0 asks of the library."
+  [u]
+  (remove (build/inline-names u) (keys (musl/unit-defs (:forms (:rd u))))))
+
+(defn- own-units
+  "Whether the link's Nth unit is one of the program's own (arbace.c.build/link-text's :own): not a layer's (:link-layer), nor one
+  of musl's, which come after `units`."
+  [units]
+  (let [us (vec units)] (fn [i] (let [u (get us i)] (boolean (and u (not (:link-layer u))))))))
+
 (defn link-text
   "The node program's text of the program's units linked with what they need of musl: the program's units built into
   fragments, musl's prebuilt (lib-fragment). CI_PREBUILT=0: every unit checked and built together, as before
   (arbace.c.build/build-program-direct); CI_LINK_CHECK=1: both, their texts required equal. Either refuses a function the
   program references and nothing defines (check-unresolved)."
   ^String [lib units]
-  (let [pdefs (set (mapcat #(keys (musl/unit-defs (:forms (:rd %)))) units))
+  (let [pdefs (set (mapcat unit-names units))
         prefs (set (mapcat #(musl/refs (concat (:forms (:rd %)) (mapcat :forms (vals (:units (:rd %)))))) units))
         ;; a builtin's library function (__builtin_memset is memset's call)
         prefs (into prefs (keep #(when (str/starts-with? % "__builtin_") (build/builtin-lib %)) prefs))
         srcs (musl/closure lib pdefs prefs)
         _ (when (System/getenv "CI_TRACE") (binding [*out* *err*] (println "musl: linked" (count srcs) srcs)))
         pfrags (delay (mapv build/unit-fragment units))
+        own? (own-units units)
         direct #(check-unresolved lib units @pfrags
                                   (build/program-text (build/build-program-direct (into (vec units) (map (fn [s] (musl/checked-unit lib s)) srcs))
-                                                                                  :libc-start true)))
+                                                                                  :libc-start true :own own?)))
         linked #(check-unresolved lib units @pfrags
                                   (build/link-text (into @pfrags (map (fn [s] (lib-fragment lib s)) srcs))
-                                                   :libc-start true))]
+                                                   :libc-start true :own own?))]
     (cond
       (= "0" (System/getenv "CI_PREBUILT")) (direct)
       (System/getenv "CI_LINK_CHECK")
@@ -345,7 +358,7 @@
   parallel to the link's fragments, [lib unit] for a library unit's, nil for a program's (arbace.c.aotlib's prebuilt
   translation). It refuses as link-text does (check-unresolved)."
   [lib units]
-  (let [pdefs (set (mapcat #(keys (musl/unit-defs (:forms (:rd %)))) units))
+  (let [pdefs (set (mapcat unit-names units))
         prefs (set (mapcat #(musl/refs (concat (:forms (:rd %)) (mapcat :forms (vals (:units (:rd %)))))) units))
         prefs (into prefs (keep #(when (str/starts-with? % "__builtin_") (build/builtin-lib %)) prefs))
         srcs (musl/closure lib pdefs prefs)
@@ -353,7 +366,7 @@
         pfrags (mapv build/unit-fragment units)
         text (binding [build/*link-trace* tr]
                (build/link-text (into pfrags (map (fn [s] (lib-fragment lib s)) srcs))
-                                :libc-start true))]
+                                :libc-start true :own (own-units units)))]
     {:text (check-unresolved lib units pfrags text) :trace @tr :frag-libs (into (vec (repeat (count units) nil)) (map (fn [s] [lib s]) srcs))}))
 
 (defn build-linked
