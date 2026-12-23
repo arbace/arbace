@@ -1,5 +1,5 @@
 #!/bin/bash
-# bin/core-kernel java-klass [judge [PACKAGE...] | controls | units MAIN...]: the core's own Java classes (CR9b-1 (b);
+# bin/core-kernel java-klass [judge [PACKAGE...] | controls | units MAIN... | --controls-list-only]: the core's own Java classes (CR9b-1 (b);
 # doc/core/SPEC.md §24.22 to §24.25), made from a unit.java's declarations by arbace.kernel.javaklass.
 #   judge     each class of the packages (the default: test/core/kernel/java_probes' and the 8 jls programs' of
 #             test/java/core.txt) defined by arbace.classes.interp and by the core, compared member by member
@@ -8,11 +8,41 @@
 #             refused (klass-refuse:enum) must be counted interp's, by name
 #   units     MAIN (p5k.Kinds, p5k.Sib, p748.Des by default) run at core with its units written, then again from the units alone, the
 #             analyzer and interp's define! made to throw: each output its .out
+#   --controls-list-only
+#             the controls' list (controls' own and those jvm-eval runs, klass:pkg-private, conflict and forname) against
+#             arbace.kernel.javaklass's ctl? calls and arbace.kernel.java's klass-refuse:KIND, both ways, and its planted control
+#             java-klass-list (bin/lib/core/control-list.bash, SPEC §37.6); no tool run. controls does it too, and holds each of its
+#             controls to a result
 # Work in a new directory of TMPDIR a run, removed at exit when all passed, kept (and named) on a failure. Exit 1 on a failure.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/core/control-list.bash" || exit 1
+# the controls (SPEC §37.6): controls' faults klass:WHAT, the sealed list's klass:permits and the refused kind; and those of
+# arbace.kernel.javaklass that jvm-eval runs, its controls map's klass: keys (arbace.kernel.jvmeval's, held to jvm-eval's list there)
+klass_ctls="vtable const capture implicit dispatch bridge member suid serial enum defaults annotations synthetic republish enum-values serial-site serial-kind"
+klass_listed() {
+  printf 'klass:%s ' $klass_ctls permits; printf 'klass-refuse:enum '
+  ctl_strings '^[[:space:]]*"(klass:[a-z0-9-]+)" \[' "$root/arbace/kernel/jvmeval.ae" | tr '\n' ' '
+}
+klass_src="arbace.kernel.javaklass's ctl? (and arbace.kernel.java's klass-refuse:KIND)"
+# the source's controls: (ctl? "WHAT") of javaklass.ae, klass:WHAT; java.ae's (ctl? (str "klass-refuse:" KIND)), a family. The
+# reader's own test: every ctl? call of javaklass.ae, every klass-refuse of java.ae, every "klass: string of jvmeval.ae read
+klass_defined() {
+  ctl_strings '\(ctl\? "([a-z0-9-]+)"\)' "$root/arbace/kernel/javaklass.ae" | sed 's/^/klass:/'
+  ctl_strings '\(ctl\? \(str "(klass-refuse:)"' "$root/arbace/kernel/java.ae" | sed 's/$/*/'
+}
+klass_list() { # the comparison, the reader's test and the planted control
+  local st=0
+  ctl_unread java-klass '\(ctl\? |\(= control |[( ]control\)|\(case control' '\(ctl\? "[a-z0-9-]+"\)' \
+    '^\(defn- ctl\? \[what\] \(= control \(str "klass:" what\)\)\)$' "$root/arbace/kernel/javaklass.ae" || st=1
+  ctl_unread java-klass 'klass-refuse' '\(ctl\? \(str "klass-refuse:"' 'the control klass-refuse:KIND\.' "$root/arbace/kernel/java.ae" || st=1
+  ctl_unread java-klass '"klass:' '^[[:space:]]*"klass:[a-z0-9-]+" \[' '' "$root/arbace/kernel/jvmeval.ae" || st=1
+  ctl_check java-klass "$klass_src" "$(klass_listed)" "$(klass_defined | tr '\n' ' ')" || st=1
+  return $st
+}
+if [ "${1:-}" = --controls-list-only ]; then klass_list; exit; fi
 # 6 GiB alone; under the gate capped at the step's :mem-gib (bin/gate-policy mem, GD4), as the lanes admit it
 export GOMEMLIMIT=${GOMEMLIMIT:-$("$root/bin/gate-policy" mem 6GiB)}
 probes=$root/test/core/kernel/java_probes
@@ -41,11 +71,13 @@ case $cmd in
     fi
     judge "$work/judge.txt" "$path" "$@"; st=$? ;;
   controls)
-    for c in vtable const capture implicit dispatch bridge member suid serial enum defaults annotations synthetic republish enum-values serial-site serial-kind; do
+    klass_list || st=1; ran=""
+    for c in $klass_ctls; do
       if ARBACE_CORE_CONTROL=klass:$c judge "$work/$c.txt" "$probes" p5k p748 > "$work/$c.log" 2>&1; then
         echo "FAIL klass:$c: not found"; st=1
       elif grep -aq '^DIFFERENT' "$work/$c.txt" 2>/dev/null; then echo "ok   klass:$c: $(grep -am1 '^DIFFERENT' "$work/$c.txt" | cut -c1-150)"
       else echo "FAIL klass:$c: no difference named: $(tail -1 "$work/$c.log" | cut -c1-200)"; st=1; fi
+      ran+=" klass:$c"
     done
     # a sealed class's list: t03218's Shape, on a host that has permits
     if ARBACE_CORE_CONTROL=klass:permits judge "$work/permits.txt" "$probes:$root/test/java/forms/t03218" t03218 > "$work/permits.log" 2>&1; then
@@ -53,9 +85,13 @@ case $cmd in
       else echo "FAIL klass:permits: not found"; st=1; fi
     elif grep -aq '^DIFFERENT.*:sealed' "$work/permits.txt"; then echo "ok   klass:permits: $(grep -am1 '^DIFFERENT' "$work/permits.txt" | cut -c1-150)"
     else echo "FAIL klass:permits: no difference named: $(tail -1 "$work/permits.log" | cut -c1-200)"; st=1; fi
+    ran+=" klass:permits"
     if ARBACE_CORE_CONTROL=klass-refuse:enum judge "$work/refuse.txt" "$probes" p5k > "$work/refuse.log" 2>&1 \
        && [ "$(grep -c '^interp enum p5k/Kinds\$' "$work/refuse.txt")" = 2 ]; then echo "ok   klass-refuse:enum: 2 enums interp's, by name"
-    else echo "FAIL klass-refuse:enum: $(tail -1 "$work/refuse.log" | cut -c1-200)"; st=1; fi ;;
+    else echo "FAIL klass-refuse:enum: $(tail -1 "$work/refuse.log" | cut -c1-200)"; st=1; fi
+    ran+=" klass-refuse:enum"
+    # each of the list's own a result (jvm-eval's klass: controls are its)
+    ctl_results java-klass "$(printf 'klass:%s ' $klass_ctls permits) klass-refuse:enum" "$ran" || st=1 ;;
   units)
     [ $# -gt 0 ] || set -- p5k.Kinds p5k.Sib p748.Des
     for m in "$@"; do
@@ -70,6 +106,6 @@ case $cmd in
         echo "ok   $m: at core, and from its $(ls "$work/$m/units" | wc -l) units alone"
       else echo "FAIL $m: status $a at core, $b from its units ($work/$m)"; st=1; fi
     done ;;
-  *) echo "usage: bin/core-kernel java-klass [judge [PACKAGE...] | controls | units MAIN...]" >&2; exit 2 ;;
+  *) echo "usage: bin/core-kernel java-klass [judge [PACKAGE...] | controls | units MAIN... | --controls-list-only]" >&2; exit 2 ;;
 esac
 exit $st
