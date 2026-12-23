@@ -29919,7 +29919,7 @@ so the lowering to that dialect is a renaming and the evaluator, the compiler an
 |---|---|
 | `:cells` | `[[TYPE [NAME ...]] ...]`: the machine's state. `u64` a register's 64 bits, `u128` a vector register's, `flag` a bit, 0 or 1 |
 | `:arrays` | `{NAME [CELL ...]}`: cells taken by a number, `(nth NAME n)`, an expression and a place (§46.4) |
-| `:unlowered` | `{WHY [CELL ...]}`: cells the lowering has nothing for; it refuses an instruction that touches one (§46.4) |
+| `:stack` | `{:of ARRAY :top CELL :full CELL}`: an array that is a stack: the number of the one on top, and a bit for each that holds something (§46.4) |
 | `:views` | a register that is part of a cell: `[CELL AT WIDTH HOW]`, `HOW` `:zero` when a write clears the rest of the cell and `:keep` when it leaves it. `:zero` alone: always 0, a write dropped. `:next` alone: the next instruction's address, only read (`RIP`). `[:number N]`: a register's name that is the number N to a row (x87's `ST3`) |
 | `:calls` | `:stack`, the stack pointer |
 | `:float` | `:mode {CELL DEFAULT}`, the cells that say how floats round; `:sticky [CELL ...]`, those where their exceptions accrue (§44.6) |
@@ -30447,7 +30447,7 @@ Alpine's musl `libc.a` has 3,123 x87 instructions of 69 records in 87 members, a
 
 They are cells of numbers and no flags, so they stay through calls.
 
-**How TOP is held** (what this section had open): (a), a cell, the registers an array indexed by it. (b), a TOP known when the unit is made, is a pass that may come later over
+**How TOP is held** (what this section had open): (a), a cell, the registers an array indexed by it. (b), a TOP known when the unit is made, is the lowering's, over
 the same rows: it changes no meaning.
 
 **What the form needed**, all of it usable by any table:
@@ -30460,7 +30460,7 @@ the same rows: it changes no meaning.
 | `(prec BITS E)` | the word `E` of `f80`, one of `fadd fsub fmul fdiv fsqrt`, with so many bits of significand and `f80`'s exponents, rounded once: PC's meaning. `(round MODE (prec BITS E))` has both |
 | `(scalb F a b)`, `(frem F a b)`, `(fquo F a b)` | `a` times 2 to the whole part of `b`, rounded once; what is left of `a` by `b`, exact; the low 64 bits of that quotient |
 | `(st-undef p n)` | bytes with no defined value: a read of one is refused |
-| `:unlowered {WHY [CELL ...]}` | cells the lowering has nothing for: an instruction that touches one is refused there with WHY |
+| `:stack {:of FPR :top TOP :full FTW}` | the array is a stack, for a lowering that works out ahead which one is on top |
 
 `arbace.kernel.asm.float` has one rounding for the three formats: exact whole numbers, cut once, to the format's bits or to fewer.
 
@@ -30492,8 +30492,25 @@ near 1, near either end of the exponents, or anywhere; often two NaNs, two denor
 many bits a partial `fprem` leaves, and C0 and C3 where it has no quotient. PC's reserved value (01) is 64 bits here. That C0, C2 and C3 stay after an instruction that the manual says leaves them
 undefined is this processor's too (CRS23-A7-X6). No other has been asked.
 
-**The lowering has none of it**: a unit with an x87 instruction is refused by name (`x87: its registers have no lowering yet`; `mach-amd64-x87.s`), `fnstcw` too, whose cell would otherwise read as 0. What it takes: the
-array in the state, §44.6's functions in whole numbers for a format of 64 bits, whose products and quotients need more than their 128, and PC.
+**The lowering** (`arbace.kernel.asm.flat`, `stacked`; `arbace.kernel.asm.x87`). The cells are cells as any other: slots of a function's frame, the state between functions.
+
+- **Which register is on top is worked out ahead**, over the whole program: TOP and FTW at each address, where every way to it agrees, from the program's entry, where the stack is empty. After a
+  call they are as its function's returns leave them. Then `(nth FPR n)` is one slot, and whether a register is empty is decided there: what a compiler writes costs nothing for the stack.
+- **Where a function's returns do not agree**, as those of all that a register may hold do not, the call is taken to leave the stack as it was, or with one register more, or two (a complex
+  `long double`): the first of these with which what follows, up to the next call, reads no empty register. **The instruction it comes back to asks**, and traps by name when the stack is another
+  (`the call before it leaves the stack of registers otherwise than what follows takes`). A function that ends without having touched the stack passes on what is not known.
+- **Where nothing is known** (a loop that pushes as often as a number says) TOP and FTW are read as the program runs, and `(nth FPR n)` asks for each of the eight. Nothing is refused for it.
+- **The operations are the flat dialect's `long double`** (`q80`), which has x87's rounding by RC, tininess after rounding and NaNs already. To nearest and with no exception asked for it is
+  the operation itself, in place; else a function of the program's own (`mach$x87$fadd`) sets the mode, clears the exceptions, does it, reads them and sets the mode back. A root, a remainder
+  and its quotient, a rounding to a whole number and `scalb`, which the dialect has none of for it, are the same functions, in whole numbers of 128 bits.
+- **FCW is a number while nothing sets it to another** (the table's `:mode`), and what is in it at the start of a program else. FEX and C0 to C3 are kept only in a program that reads
+  them (`:sticky`); `fldcw` reads FEX, since it may unmask what waits.
+- **PC of 24 or 53 bits traps** when an operation meets it: `x87's precision control of fewer than 64 bits has no lowering yet`. A Linux program starts with 64.
+- The bytes of `fnstenv` and `fnsave` that have no value (`st-undef`) are left as they are.
+
+**Judged**: `mach-amd64-float.s`, a program whose output is this processor's (`mach-amd64-float.txt`): 23 operations, each called through a register, over all pairs of 34 numbers (both zeros,
+halves, the limits of integers and of the narrower formats, denormals, an unnormal, a pseudo-denormal, infinities, NaNs) in the four modes, result and status word; comparisons and codes; `fxtract`'s two
+registers; a loop that pushes 0 to 7; `fnsave`, `frstor`, `fnstenv` and `fldenv`. The two agree in every byte.
 
 **The templates of our own emitter** (test/core/templates/amd64.edn, what its judge leaves out): 121 stand there because the table had no x87 record. Every x87 instruction they are made of has a row now, so all
 121 can be judged once that judge gives x87's state to the statements and to the processor, which is not done here.
@@ -30516,6 +30533,10 @@ array in the state, §44.6's functions in whole numbers for a format of 64 bits,
 | CRS23-A7-X7 | the last instruction's address and its operand's, which `fnstenv` and `fnsave` store, have no value | the addresses; zeros | AMD writes them only when an exception waits; nothing here has them |
 | CRS23-A7-X8 | the transcendental instructions, and decimal numbers, are refused by name | this processor's answers in a table; a series of ours | the manual bounds their error and gives no value, so two processors differ; our emitter writes none of them |
 | CRS23-A7-X9 | the processor judges x87 alone | x87 in x86i | x86i has none; an x87 of ours beside this one would be the same hand twice. x86i's is a slice of its own |
+| CRS23-A7-X10 | the lowering works out TOP and FTW ahead for the whole program, and reads the cells where ways do not agree | the cells always; a refusal where it is not known | registers are plain slots in what compilers write, and nothing is refused: a loop that pushes is right too |
+| CRS23-A7-X11 | after a call through a register the stack is what the code that follows takes, 0, 1 or 2 registers more, and a trap asks | not known, so the cells; the convention's word taken unasked | with the cells everything after one such call is slow; unasked, a wrong guess is a wrong number |
+| CRS23-A7-X12 | x87's operations are the flat dialect's `long double` in its mode and with its flags | §44.6's functions in whole numbers for 80 bits | one arithmetic for C's `long double` and for x87's machine code, judged by both; products and quotients of 64 bits need more than 128 |
+| CRS23-A7-X13 | PC of 24 or 53 bits is a trap by name in the lowering, though the table has it | a rounding of what 64 bits give, by a last bit kept | nothing met needs it; a second rounding wants a judge of its own |
 | CRS23-A7-C1 | packed integers of 8 and 16 bits are worked out 64 bits at a time, each lane's carry kept from the next | a lane at a time, 16 or 8 of each operation | a row of `paddb` is a few operations and not a hundred, and has no condition that a state must meet; the processor judges it all the same |
 | CRS23-A7-C2 | a `when` whose condition is a number known in the instruction defines what it sets | a row for each count, or the flags refused | a jump on ZF after a shift by 3 is what compilers write; a count from CL stays refused. Control `:when-open` |
 | CRS23-A7-C3 | `asm judge` fails when a refused section is not stated in its list, or a stated one is not refused | refused sections only printed | it left with 0 when sections were refused, so nothing held their number |
@@ -30533,8 +30554,10 @@ array in the state, §44.6's functions in whole numbers for a format of 64 bits,
   floats, counted zeros, a carry kept through a loop, and numbers written in decimal and hexadecimal. That printer is the fixture's own: musl's is inside
   `printf_core`, which reaches x87 and so is refused.
 - **`mach-amd64-hello.s`**: a static program that sorts with musl's `qsort`, writes what it sorted and exits.
-- **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`); x87 (`mach-amd64-x87.s`, §46.4). A system call
+- **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`); a sine by x87 (`mach-amd64-x87.s`, §46.4). A system call
   leaves the address after it in RCX, and in R11 the flags, which have no defined value here.
+- **`mach-amd64-float.s`** and **`mach-amd64-x87few.s`**: x87 (§46.4), the second a few results that the program holds to their values itself, for the controls. Three more trap by name: a call that
+  leaves two registers where what follows takes one, a precision of 53 bits, a division by 0 that is not masked, where the processor stops too (at the next wait).
 - **`mach-amd64-shift.s`**: jumps on ZF and SF after shifts by a constant, whose row sets the flags inside a `when` (CRS23-A7-C2).
 - **`mach-amd64-switch.s`**: two of a compiler's switches in code for any address, `lea table, movslq, add, jmp`, whose cases no symbol names once the
   file is linked. The addresses a word of 64 bits holds were places already (§44.7); now so are those a table of 32-bit differences leads to: from each
@@ -30544,7 +30567,8 @@ array in the state, §44.6's functions in whole numbers for a format of 64 bits,
 - **An object with a compressed debug section links** (`:compressed`), and one whose compressed section is loaded is refused by name.
 - **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
   bare number for 128 bits, a register's part no known number (the program's length, `:lines`), a shift's flags taken for perhaps not set,
-  a table of differences not read.
+  a table of differences not read; of x87's, another control word at the start, always to nearest, no exceptions, a root cut off, a remainder left as it comes, a scaling
+  past the least normal number, the top as the first way has it, no register more after any call, and a call's stack not asked about.
 
 **The breadth** (2026-12-23, stage 0, `arbace.kernel.asm.run census`, by hand, four lists of members, 14 minutes on a host loaded to 30): all 1,350 members of Alpine's
 `libc.a` as it is shipped (musl 1.2.6-r7, the archive whose sum stands in `mach-amd64-musl.s`), each linked with a stub for every symbol it lacks and each function of it

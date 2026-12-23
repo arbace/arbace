@@ -88,7 +88,7 @@
 (defn- in-mode "STEPS with the mode K, and FL the exceptions they raised: x86's bits as the table's." [& steps]
   (concat [['do (list 'native "__fesetround" (if (= *mutant* :x87-to-nearest) 0 mode))] ['do '(native "feclearexcept" 63)]]
           steps
-          [['x '(native "fetestexcept" 63)] ['do '(native "__fesetround" 0)]
+          [['x (if (= *mutant* :x87-no-exceptions) 0 '(native "fetestexcept" 63))] ['do '(native "__fesetround" 0)]
            ['fl '(or u64 (or u64 (shl u64 (and u64 x 1) 4) (shl u64 (and u64 x 4) 1))
                      (or u64 (shr u64 (and u64 x 8) 1) (or u64 (shr u64 (and u64 x 16) 3) (shr u64 (and u64 x 32) 5))))]]))
 (defn- given [c r fl] [['fl (list 'if c fl 'fl)] ['r (list 'if c r 'r)]])
@@ -96,16 +96,17 @@
   [[e (list 'if (no (field x)) 1 (field x))] ['sh (list 'if (no (list 'lo x)) 0 (list 'clz 'u64 (list 'lo x)))]
    [m (list 'shl 'u64 (list 'lo x) 'sh)] [e (list 'sub 'i64 e 'sh)]])
 
-(def ^:private root
+(defn- root
   "A's: the significand times 2^63 or 2^64, whichever leaves an exponent that is even, has a root of 64 bits, found a bit at a time; what is left of it says how
   to round. A half is never left."
+  []
   (concat
    (normal 'a 'm 'e)
    [['x '(sub i64 e 16446)] ['t '(if (and u64 x 1) 63 64)] ['n '(shl u128 (wide u64 m) t)] ['q 0] ['i 63]
     '(while (ge i64 i 0) (let u (or u64 q (shl u64 1 i))) (when (le u128 (mul u128 (wide u64 u) (wide u64 u)) n) (let q u)) (let i (sub i64 i 1)))
     ['n '(sub u128 n (mul u128 (wide u64 q) (wide u64 q)))]
     ['up '(if (eq u64 (and u64 k 3) 0) (gt u128 n (wide u64 q)) (if (eq u64 (and u64 k 3) 3) (ne u128 n (wide u64 0)) 0))]
-    ['q '(add u64 q up)] ['e '(add i64 (div i64 (sub i64 x t) 2) 16446)] ['e '(add i64 e (eq u64 q 0))] ['q (list 'if '(eq u64 q 0) one-bit 'q)]
+    ['q (if (= *mutant* :x87-root-cut) 'q '(add u64 q up))] ['e '(add i64 (div i64 (sub i64 x t) 2) 16446)] ['e '(add i64 e (eq u64 q 0))] ['q (list 'if '(eq u64 q 0) one-bit 'q)]
     ['r '(join e q)] ['fl '(ne u128 n (wide u64 0))]]
    (given (any (special? 'a) (unsupported? 'a) (naught? 'a) (sign-of 'a)) 'a
           (list 'if (any (signals? 'a) (both (list 'ne 'u64 (sign-of 'a) 0) (no (nan? 'a)) (no (naught? 'a)))) 16 0))))
@@ -124,20 +125,21 @@
       ['q '(if below 0 (lo (div u128 n (wide u64 mb))))]
       ['m '(if below (lo a) (lo (rem u128 n (wide u64 mb))))]
       ;; its first bit on top, or as near as the exponent allows
-      ['sh '(if (eq u64 m 0) 0 (clz u64 m))] ['sh '(if (ge i64 sh eb) (sub i64 eb 1) sh)] ['m '(shl u64 m sh)]
+      ['sh '(if (eq u64 m 0) 0 (clz u64 m))] ['sh (if (= *mutant* :x87-rest-as-it-is) 0 '(if (ge i64 sh eb) (sub i64 eb 1) sh))] ['m '(shl u64 m sh)]
       ['r (list 'join (list 'or 'u64 (sign-of 'a) '(if (lt i64 m 0) (sub i64 eb sh) 0)) 'm)]
       ['r '(if numbers r a)]
       ['fl (list 'if (any (signals? 'a) (signals? 'b) (both (no (any (nan? 'a) (nan? 'b))) (any (special? 'a) (naught? 'b)))) 16 0)]]
      (when quotient? [['r '(wide u64 (if numbers q 0))]]))))
 
-(def ^:private scaling
+(defn- scaling
   "A times 2 to the whole part of B, rounded once: the exponents added, and where the sum is none of a normal number's the last 200 of it by a multiplication."
+  []
   (concat
    (normal 'a 'm 'e)
    [['s (sign-of 'a)] ['eb (field 'b)]
     ['n '(if (lt i64 eb 0x3FFF) 0 (if (gt i64 eb 0x400F) 131072 (shr u64 (lo b) (sub i64 0x403E eb))))]
     ['e (list 'add 'i64 'e (list 'if (sign-of 'b) '(neg i64 n) 'n))]
-    ['low '(lt i64 e 1)] ['high (list 'ge 'i64 'e top)]
+    ['low (if (= *mutant* :x87-scale-normal) 0 '(lt i64 e 1))] ['high (list 'ge 'i64 'e top)]
     ['v '(if low (join (or u64 s (add i64 (if (lt i64 e -100) -100 e) 200)) m) (if high (join (or u64 s 0x7FFE) m) (join (or u64 s e) m)))]
     ['w (list 'if 'low (power -200) (list 'if 'high (power 200) (power 0)))]]
    (in-mode ['r '(fmul f80 v w)])
@@ -161,8 +163,8 @@
                   [['r (list 'join (list 'or 'u64 (field 'r) 's) '(lo r))] ['fl '(ne u128 r a)]]
                   (given (list 'ge 'u64 (field 'a) 0x403E) 'a 0)
                   (given (signals? 'a) 'a 16))
-     fsqrt root
+     fsqrt (root)
      frem (division false)
      fquo (division true)
-     scalb scaling)
+     scalb (scaling))
    [['r '(if (ne u64 (and u64 k 8) 0) (wide u64 fl) r)]]))
