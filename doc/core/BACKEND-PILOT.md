@@ -4464,6 +4464,7 @@ small program.
 | C++'s runtime and the part of musl it can ask for, whole | 15,143 | about 1.2 GB by the reached parts' rate |
 | Rust's, whole | 36,904 | about 3 GB |
 | a small C++ program (classes, uncaught, coroutine) | 540 to 570 | 45 MB |
+| `<iostream>` (samples/io) | 2,611 | 319 MB |
 | a Rust program (eval/panics) | 4,235 | 268 MB |
 
 So the reached part. What makes it emitted **once** is the store of functions (§28.4, CR12-P76), which gave little there because a function's
@@ -4513,10 +4514,11 @@ output). An uncaught exception's or panic's way out is held by its error output 
 | gxx-dg-run eh/ctor-fntry1, eh/uncaught4, inherit/virtual15, init/array66, ubsan/vptr-1 | a rethrow, uncaught_exception, virtual bases, a throwing array new, RTTI | 0 | 91 to 391 |
 | Rust eval/panics | panics caught with their payloads, a hook, exit(3) | 3 | 823 |
 | Rust eval/unwind | drops while unwinding, a panic out of main | 101 | 1,009 |
-| Rust synthetic/strings, fmt | String, Vec, format! | 0 | 1,665, 1,052 |
-@MORE@
+| samples/io | `<iostream>`, std::vector, `<algorithm>` | 0 | 486 |
+| Rust synthetic/strings, fmt, errors | String, Vec, format!, Result and the errors' Display | 0 | 1,665, 1,052, 952 |
 
-A small program's load costs the native side about 1 s more than the evaluator's (45 MB of image checked and mapped); atomics and threads
+A program's load costs the native side more than the evaluator's: about 1 s for a small one (45 MB of image checked and mapped), 3 to 6 s for
+io's and Rust's (8.0 s against 3.4 for io, 4.6 against 1.5 for eval/panics). Of the programs that run for longer, atomics and threads
 take 0.6 and 0.8 of the evaluator's time, most of theirs being atomic operations, steps still (12.9 million in threads; §31's templates,
 landed since this branch's base, are for them).
 
@@ -4537,7 +4539,7 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 |---|---|---|
 | a landing pad's cleanup skipped | the module's emission with `drop-cleanup` | llvm-rt-eh: "destructor 5" missing, status 0 |
 | a runtime function swapped for another of its type | the link: runtime_error's constructor from a char pointer, by the one from a string | llvm-rt-eh: another exception caught, one line for another |
-| the runtime's constructors left out | the link without its `:cdtors` | samples/io @CTORS@ |
+| the runtime's constructors left out | the link without its `:cdtors` | samples/io: a segmentation fault in `ostream::operator<<`, no line printed |
 
 `vlist-area` (llvm-direct's, on llvm-va) gives the v* functions the overflow area again: a segmentation fault in vprintf.
 
@@ -4560,4 +4562,11 @@ gives such a run as `refused by the function: ...`, never as passed. Fixture llv
 
 ### 34.8 Left
 
-@LEFT@
+- The default list has not been run whole by its driver, nor the libraries made cold by the last commit's sources: the runs of §34.4 are
+  the driver's road (`arbace.kernel.llvm.native units`, then `flatrun`) program by program, over directories whose contents earlier commits of the branch made.
+  Not run at all: C++ runtime/library; Rust eval/std, threads, vectors, intrinsics, synthetic/collections, drops. (runtime/hello: see the report.)
+- The other recorded programs that name a runtime: 17 of gxx-dg-run's 23, and 60 of rsi's 73.
+- arm64: a run.
+- A program's unit is raised, printed and read back whole: at 2 GiB a Rust program's emission is mostly the collector's (505 to 960 s; its new functions' own time far
+  less). Raised and emitted by function, from the store when it has them, nothing of a runtime would be made twice.
+- The images are text, 80 KB and more a function: P112 (a), or a binary form.
