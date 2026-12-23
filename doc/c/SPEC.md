@@ -2440,11 +2440,11 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   reaches the handler once (one route, `Mem.segv`). A fault where the signal is blocked (inside its own handler:
   segv-in-handler-run), its action `SIG_DFL` (after `SA_RESETHAND`'s one run: segv-resethand-run) or `SIG_IGN` ends the run with
   status 139. A store across two pages writes nothing before its fault.
-- **A system call's buffer** that runs into an unmapped byte is no SIGSEGV (syscall-efault-run): a call that moved a part first
-  answers the short count (`read`, `readv` and `pread` fill the writable prefix and answer its length, `write` and `pwrite`
-  send the readable prefix), and one that moved nothing answers `-EFAULT`, as does a call with a fixed output (`uname`,
-  `stat`, `getcwd`, ...). "In a system call" is each thread's own: one thread waiting in `read(2)` leaves another's fault its
-  SIGSEGV (syscall-fault-thread-run). A `readv` whose later iovec is not mapped answers the earlier ones' bytes
+- **A system call's buffer** that runs into an unmapped byte is no SIGSEGV (syscall-efault-run): a call that moved a part
+  first answers the short count (`read`, `readv` and `pread` fill the writable prefix and answer its length, `write` and
+  `pwrite` send the readable prefix), and one that moved nothing answers `-EFAULT`, as does a call with a fixed output
+  (`uname`, `stat`, `getcwd`, ...). "In a system call" is each thread's own: one thread waiting in `read(2)` leaves another's
+  fault its SIGSEGV (syscall-fault-thread-run). A `readv` whose later iovec is not mapped answers the earlier ones' bytes
   (`/dev/zero`'s, and a pipe's whose chunks the earlier iovecs hold whole); of a descriptor whose read may block it is one
   read into all its iovecs, answering what the descriptor holds as Linux's pipe_read does, never a second read that would wait
   (readv-pipe-once-run). A read fills the program's own bytes when one mapping holds the buffer, or takes at most 64 KiB from
@@ -2465,8 +2465,10 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   hold a mapping kept for all), so that Linux's pipe_write answers by its own rule: the iovecs one stream, a page copied whole
   or counted not, and first, when the pipe holds bytes, the write's `total_len & 4095` bytes merged into its last page (10
   bytes before the fault: `EFAULT`; 5000: 4096; 10 bytes held and 4500 readable, a write of 5000: 904; pipe-write-fault-run,
-  pipe-write-merge-run, the review of 52a10acebd). The limits: more than 1 MiB readable before the fault, and where TamaGo has
-  no raw descriptor, crt sends the whole pages of the buffer (pipeFault). A `writev` gathers at most `MAX_RW_COUNT`
+  pipe-write-merge-run, the review of 52a10acebd). On a full pipe that write waits for room, as pipe_write does, unless the
+  description is `O_NONBLOCK` (`EAGAIN`): the host's descriptor is itself `O_NONBLOCK`, so its `EAGAIN` waits on Go's poller
+  (pipe-write-full-run, the review of ccdadab15a, H1). The limits: more than 1 MiB readable before the fault, and where TamaGo
+  has no raw descriptor, crt sends the whole pages of the buffer (pipeFault). A `writev` gathers at most `MAX_RW_COUNT`
   (0x7ffff000) bytes, Linux's cap of a write's total (no row: two GiB).
 - **A read at end of file and O_NONBLOCK**: a read at end of file answers 0 before it looks at its buffer, one with no writable
   byte too (a pipe with no writer, `/dev/null`; read-eof-no-room-run); with no writable byte and bytes to give, a pipe's read

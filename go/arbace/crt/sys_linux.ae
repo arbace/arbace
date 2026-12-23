@@ -206,8 +206,10 @@ descriptor.
 and whose next byte is not mapped: b copied so that it ends at a host page mapped PROT_NONE, so that the host's write meets the
 program's fault where the program's buffer does, and Linux's pipe_write answers by its own rule (the review of 52a10acebd's
 pfault.c: 10 bytes held and 4500 readable, 5000 asked, 904, its merge into the last page first; 4096 for an empty pipe; EFAULT
-when no page is whole). Its count, or the host's errno.
-" [^{:tag (* os/File)} f ^{:tag (slice byte)} b ^int total] :results [int error]
+when no page is whole). Its count, or the host's errno. With wait (a description without O_NONBLOCK) an EAGAIN of the host's
+(its descriptor is O_NONBLOCK, os.Pipe's) waits on the poller for room and writes again, as Linux's pipe_write waits on a full
+pipe (the review of ccdadab15a, H1: the program got EAGAIN, its bytes lost).
+" [^{:tag (* os/File)} f ^{:tag (slice byte)} b ^int total ^bool wait] :results [int error]
   (let [size (* (+ (/ (+ (len b) 4095) 4096) 1) 4096)
         (values m err) (syscall/Mmap -1 0 size (bit-or syscall/PROT_READ syscall/PROT_WRITE) (bit-or syscall/MAP_PRIVATE syscall/MAP_ANON))]
     (when (!= err nil)
@@ -227,6 +229,8 @@ when no page is whole). Its count, or the host's errno.
       (copy (subslice m start) b)
       (when [e (.Write rc (fn ^bool [^uintptr fd]
                             (let [(values r _ en) (syscall/Syscall syscall/SYS_WRITE fd (conv uintptr (conv unsafe/Pointer (addr (aget m start)))) (conv uintptr total))]
+                              (when (and wait (== en syscall/EAGAIN))
+                                (return false))
                               (if (!= en 0)
                                 (set! werr en)
                                 (set! n (conv int r))))
