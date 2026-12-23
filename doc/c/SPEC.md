@@ -2444,8 +2444,16 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   first answers the short count (`read`, `readv` and `pread` fill the writable prefix and answer its length, `write` and
   `pwrite` send the readable prefix), and one that moved nothing answers `-EFAULT`, as does a call with a fixed output
   (`uname`, `stat`, `getcwd`, ...). "In a system call" is each thread's own: one thread waiting in `read(2)` leaves another's
-  fault its SIGSEGV (syscall-fault-thread-run). The limit: Linux's pipe moves all of a chunk or none, its partial chunk
-  `EFAULT`, where crt answers the short count.
+  fault its SIGSEGV (syscall-fault-thread-run). A `readv` whose later iovec is not mapped answers the earlier ones' bytes.
+  A read fills the program's own bytes when one mapping holds the buffer, so its memory does not grow with the count asked
+  (read-big-count-run, its peak bounded by `getrusage`'s `ru_maxrss`); across adjacent mappings it reads through a buffer
+  of at most 64 KiB a turn, turn after turn while the descriptor's read cannot block. The limits: Linux's pipe moves all of
+  a chunk or none, its partial chunk `EFAULT`, where crt answers the short count; and a read across adjacent mappings from a
+  descriptor whose read may block (a pipe, a terminal, a socket, a device) answers at most 64 KiB, where a device or a
+  socket may give Linux more (a pipe never holds more).
+- **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
+  (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
+  mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
 - **Page protections are not kept**: crt keeps no page protections; `mprotect` answers 0 and does nothing; `mmap`'s `prot`
   is not read; so a store into a `PROT_READ` page and any access to a `PROT_NONE` page succeed where Linux raises SIGSEGV
   (the c-left-rows review's medium, leftovers row 53). Only the static read-only storage above (`.rodata`, sealed) traps
