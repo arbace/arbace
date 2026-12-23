@@ -58,6 +58,8 @@
   an earlier parameter, [basic.scope.param], DR 2082; the parser declares them with the body)."
   #{})
 
+(def ^:dynamic *unjudged* "diagnose's atom: the static_asserts the checker does not judge, arbace.cpp.sema's *unjudged* (fault-classes-1223)." nil)
+
 (def ^:dynamic *walk-cache*
   "queue 567: an atom diagnose binds for a unit, {:root the unit's :nodes, :list its walk once made}: each node with its parent
   and *params* in walk order, so that every check's walk of the unit's whole tree replays it."
@@ -1111,6 +1113,8 @@
         at-var (resolve 'arbace.cpp.sema/*at*)
         on-var (resolve 'arbace.cpp.sema/*on-refusal*)
         dts (resolve 'arbace.cpp.sema/*decltypes*)
+        uj (resolve 'arbace.cpp.sema/*unjudged*)
+        pks (resolve 'arbace.cpp.sema/*packs*) pst (resolve 'arbace.cpp.sema/pack-states)
         mn (resolve 'arbace.cpp.sema/*main-name*)
         md (resolve 'arbace.cpp.sema/*main-dir*)
         yr (resolve 'arbace.cpp.sema/*cxx-year*)
@@ -1245,7 +1249,7 @@
                                               (when-let [nm (declined-name (subs src (long b) (inc (long e))))] (.add acc nm))))))
                                       (:nodes u) nil)
                           (into (set (remove #(.contains named %) acc)) cls)))
-                      at-var (atom nil) on-var h dts (:decltypes u) mn main md (:dir u) yr (cxx-year (:std u)) pe (boolean (some #{"-pedantic-errors"} (:args u)))
+                      at-var (atom nil) on-var h dts (:decltypes u) pks (update-vals (:packs u) pst) uj *unjudged* mn main md (:dir u) yr (cxx-year (:std u)) pe (boolean (some #{"-pedantic-errors"} (:args u)))
                       icw (boolean (some #{"-Winvalid-constexpr"} (concat (:args u) *driver-args*)))
                       ice (boolean (and (some #{"-pedantic-errors" "-Werror=invalid-constexpr" "-Werror"} (concat (:args u) *driver-args*))
                                         (not (some #{"-Wno-invalid-constexpr" "-Wno-error=invalid-constexpr"} (concat (:args u) *driver-args*))))) pd (boolean (some #{"-pedantic" "-Wpedantic" "-pedantic-errors"} (:args u))) nrt (boolean (some #{"-fno-rtti"} (concat (:args u) *driver-args*)))
@@ -10070,10 +10074,11 @@
 
 (defn diagnose
   "The diagnostics of the C++ file at `path` (named `main`, as the oracle names it), read at the standard `std` with the
-  options `args`: {:diags [...] :other n (errors outside the main file) :declines n} or {:refused why :message m}."
+  options `args`: {:diags [...] :other n (errors outside the main file) :declines n :unjudged [{:line :col :msg} ...]} or
+  {:refused why :message m}; :unjudged, the static_asserts it does not judge, each with its reason (fault-classes-1223)."
   [^String path ^String main ^String std args]
   (try
-    (binding [*walk-cache* (atom nil)]
+    (binding [*walk-cache* (atom nil) *unjudged* (atom [])]
     (let [sema? (not= "0" (System/getenv "REPR_CPP_DIAG_SEMA"))
           u (assoc (binding [ps/*full-headers* sema? native/*gnu-floats* true lit/*gnu-floats* true
                              ;; (queue 577: the tokens' spellings, for atomic-builtin-args, in a file that calls an __atomic built-in)
@@ -10197,7 +10202,10 @@
       ;; (cpp-gnu: a check's error with no line, :line 0, an implicit declaration's, counted with those outside the main file)
       (let [ds (incomplete-qualifier-bodies-silent (declined-names-silent ds u src starts main) src starts)]
       {:diags (vec (remove #(= 0 (:line %)) ds))
-       :other (+ (long other) (count (driver-errors *driver-args*)) (count (filter #(= 0 (:line %)) ds))) :declines (:declines u)})))
+       :other (+ (long other) (count (driver-errors *driver-args*)) (count (filter #(= 0 (:line %)) ds))) :declines (:declines u)
+       :unjudged (vec (distinct (for [[n why] @*unjudged* :let [o (get-in n [:range :begin :offset])] :when (and o (= main (or (get-in n [:range :begin :file]) main)))
+                                      :let [[l c] (line-col starts (long o))]]
+                                  {:line l :col c :msg (str "static assertion not judged: " why)})))})))
     (catch arbace.lang.ExceptionInfo e
       (if-let [g (or (:cpp/gap (ex-data e)) (when (:cpp/parse (ex-data e)) :parse))]
         {:refused g :message (ex-message e)}

@@ -68,15 +68,25 @@
 ;; ---------------------------------------------------------------------------------------------
 ;; Constants
 
-(defn- parse-int [^String s]
+(defn- parse-int
+  "Misc.Int_literal_converter over the runtime's parse_intnat: the literal s in a type of `bits` bits. A decimal one goes up to
+  max_int + 1, which is min_int (PR#4210), another radix's up to the unsigned maximum, negated in the type's width when signed;
+  past them OCaml's error, never a wrapped value."
+  [^String s bits type-name]
   (let [s (str/replace s "_" "")
         neg (str/starts-with? s "-") s (if neg (subs s 1) s)
         [radix digits] (cond (or (str/starts-with? s "0x") (str/starts-with? s "0X")) [16 (subs s 2)]
                              (or (str/starts-with? s "0o") (str/starts-with? s "0O")) [8 (subs s 2)]
                              (or (str/starts-with? s "0b") (str/starts-with? s "0B")) [2 (subs s 2)]
                              :else [10 s])
-        n (.longValue (java.math.BigInteger. ^String digits (int radix)))]
-    (if neg (- n) n)))
+        n (java.math.BigInteger. ^String digits (int radix))
+        bits (long bits)
+        most (if (= radix 10) (.shiftLeft java.math.BigInteger/ONE (int (dec bits)))
+                 (.subtract (.shiftLeft java.math.BigInteger/ONE (int bits)) java.math.BigInteger/ONE))
+        sh (- 64 bits)]
+    (when (pos? (.compareTo n most))
+      (type-error (str "Integer literal exceeds the range of representable integers of type " type-name)))
+    (bit-shift-right (bit-shift-left (.longValue (if neg (.negate n) n)) sh) sh)))
 
 (defn constant
   "Typecore.constant: [const type-fn]"
@@ -84,11 +94,11 @@
   (let [d (:pconst_desc c)]
     (case (d 0)
       :Pconst_integer (case (let [x (d 2)] (cond (nil? x) nil (number? x) (char x) (string? x) (first x) :else x))
-                        nil [[:int (let [n (parse-int (d 1))] (bit-shift-right (bit-shift-left n 1) 1))] ty/type-int]
-                        \l [[:int32 (long (unchecked-int (parse-int (d 1))))] ty/type-int32]
-                        \L [[:int64 (parse-int (d 1))] ty/type-int64]
-                        \n [[:nativeint (parse-int (d 1))] ty/type-nativeint]
-                        [[:int (parse-int (d 1))] ty/type-int])
+                        nil [[:int (parse-int (d 1) 63 "int")] ty/type-int]
+                        \l [[:int32 (parse-int (d 1) 32 "int32")] ty/type-int32]
+                        \L [[:int64 (parse-int (d 1) 64 "int64")] ty/type-int64]
+                        \n [[:nativeint (parse-int (d 1) 64 "nativeint")] ty/type-nativeint]
+                        (type-error (str "Unknown modifier " (d 2) " for literal " (d 1) (d 2))))
       :Pconst_char [[:char (int (d 1))] ty/type-char]
       :Pconst_string [[:string (d 1)] ty/type-string]
       :Pconst_float [[:float (d 1)] ty/type-float])))

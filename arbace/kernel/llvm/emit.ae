@@ -292,6 +292,28 @@
 
 (declare gep-parts fill! byte-stores set-stmt)
 
+(defn- cast-bits
+  "A bitcast's operand R (fold's, of type T1) as its type T2 holds the same bits: a float's own four bytes, not the double fold
+  keeps it as (fault-classes-1223: `bitcast (float 1.0 to i32)` had been the double's eight bytes, `bitcast (i64 N to double)`
+  an integer where a double is meant)."
+  [r t1 t2 v]
+  (let [fl '#{float double} f1 (fl t1) f2 (fl t2)]
+    (cond
+      (= t1 t2) r
+      (and f1 (= :float (first r)) (int-bits t2))
+      [:int (if (= t1 'float)
+              (biginteger (bit-and (Float/floatToRawIntBits (.floatValue (Double/valueOf (Double/longBitsToDouble (long (second r)))))) 0xffffffff))
+              (.mod (biginteger (second r)) (.shiftLeft BigInteger/ONE 64)))]
+      (and f2 (= :int (first r)))
+      (if (= t2 'double)
+        [:float (.longValue ^BigInteger (second r))]
+        (let [i (.intValue ^BigInteger (second r)) x (Float/intBitsToFloat i)]
+          ;; (a signaling NaN is quieted on its way through a double)
+          (when (and (Float/isNaN x) (zero? (bit-and i 0x400000))) (no :float "a signaling NaN's bits: " (pr-str v)))
+          [:float (Double/doubleToRawLongBits (double x))]))
+      (or f1 f2 (= :f80 (first r))) (no :const "the constant " (pr-str v))
+      :else r)))
+
 (defn- fold
   "A scalar constant folded: [:int BigInteger], [:float bits], [:obj NAME OFF] (a global's address plus OFF), [:fn NAME]; or
   refused."
@@ -317,7 +339,7 @@
                           :obj [:obj (second b) (+ (long (nth b 2)) (long c))]
                           :int [:int (.add ^BigInteger (second b) (biginteger c))]
                           (no :const "a getelementptr of " (pr-str b))))
-        (bitcast addrspacecast ptrtoint inttoptr) (let [[t1 x t2] args r (fold x t1)]
+        (bitcast addrspacecast ptrtoint inttoptr) (let [[t1 x t2] args r (fold x t1) r (if (= h 'bitcast) (cast-bits r t1 t2 v) r)]
                                                     (when (and (= h 'ptrtoint) (not= :int (first r)) (not= 64 (int-bits t2)))
                                                       (no :const "an address truncated: " (pr-str v)))
                                                     r)

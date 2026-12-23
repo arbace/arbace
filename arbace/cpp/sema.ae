@@ -74,6 +74,10 @@
   must capture (capture-field)."
   nil)
 
+(def ^:dynamic *in-requirement*
+  "cpp-diff-1223, the code generator: true in a requirement's expression, and in a decltype's operand (fault-classes-1223), where an
+  ill-formed expression is a value the program sees, not only an error; judging?."
+  false)
 (def ^:dynamic *cx-uneval-operand*
   "cpp-sema-rest3 (the checker): true inside a decltype's, sizeof's or noexcept's operand, an unevaluated operand
   ([expr.context]/1) as the program writes it (not the analysis' own probes that bind *unevaluated*)."
@@ -729,6 +733,8 @@
 
 (declare analyze)
 
+(declare own-error?)
+
 ;; (cpp-s2) an atom a caller binds to learn that a decltype's operand did not analyze and was kept as a dependent stand-in:
 ;; with every argument bound that is a substitution failure ([temp.deduct.general]/8), which a partial specialization's match
 ;; reads as no match (libstdc++'s __shared_ptr::__has_esft_base<_Yp, __void_t<__esft_base_t<_Yp>>>, whose __void_t drops it)
@@ -965,7 +971,10 @@
     (let [outer *decltype-failed*
           ;; (the failures of the decltypes the operand's analysis meets on the way, overload candidates' signatures, are
           ;; theirs: only this decltype's own is its caller's, cpp-s2)
-          x (try (let [x (binding [*decltype-failed* nil *unevaluated* true *cx-uneval-operand* true] (analyze {:scope scope :statics (atom [])} n))]
+          ;; (fault-classes-1223, the code generator: the operand judged as a requirement's expression is, *in-requirement*: a program
+          ;; sees by substitution whether it is well-formed, and `decltype(f(1.5))` of a deleted f(double), `decltype(++dv<int>())` had
+          ;; been taken as well-formed)
+          x (try (let [x (binding [*decltype-failed* nil *unevaluated* true *cx-uneval-operand* true *in-requirement* (not (checking?))] (analyze {:scope scope :statics (atom [])} n))]
                    ;; (cpp-sema-inst (5), the checker: [temp.inst]/8 with [expr.const]/21, an immediate subexpression of a
                    ;; braced-init-list is potentially constant evaluated, unevaluated operand or not: a constexpr function
                    ;; template's specialization it names is needed for constant evaluation, its definition instantiated (an
@@ -1066,7 +1075,9 @@
                            (cond (and (checking?) (or (sure-failure? e)
                                                       (re-find #"^codegen: '[^']*' is a member of '[^']*', an inaccessible base of" (str (ex-message e)))))
                                  (reset! outer :sure)
-                                 (= :name (:codegen/refused (ex-data e))) (reset! outer true)
+                                 ;; (fault-classes-1223: the code generator too, beside an unknown name: `dv<N>().m` of an N without m had
+                                 ;; matched in `template <class A> struct H<A, V<decltype(dv<A>().m)>>`, V an alias to void, without a word)
+                                 (or (= :name (:codegen/refused (ex-data e))) (own-error? e)) (reset! outer true)
                                  :else nil))
                          {:dependent-decltype t})
                      (throw e))))]
@@ -2463,6 +2474,90 @@
         (merge (abi/b n) (select-keys t [:c :v]))))
     t))
 
+(declare typedef-align)
+(defn- attr-align
+  "The alignment the attribute nodes of declaration `n` give: the strictest of its alignas ([dcl.align]: a type's or a constant's) and
+  GNU's aligned (without an argument the target's largest alignment, 16 on x86-64, as GCC documents it and clang's TargetInfo's
+  getDefaultAlignForAttributeAligned), or nil. A pack expansion's is not taken."
+  [scope n]
+  (when-let [as (seq (concat (keep :_arg (remove #(re-find #"\.\.\.\s*$" (str (:_arg %))) (filter #(= "AlignedAttr" (:kind %)) (:inner n))))
+                             (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"aligned" "__aligned__"} (:_gnu a)))]
+                               (let [x (some-> (:_arg a) str/trim)] (if (seq x) x "16")))))]
+    (apply max (for [a as]
+                 (long (or (parse-long (str/trim a))
+                           (try (let [t (resolve-type scope a)] (max (abi/align-of t) (long (or (typedef-align scope a) 1)))) (catch arbace.lang.ExceptionInfo _ nil))
+                           ((:const-bound @hooks) scope a)))))))
+
+(defn- typedef-align
+  "The alignment a typedef's own aligned attribute gives the type written `qt` (GNU's: the type has none, the name does), or nil."
+  [scope qt]
+  (let [s (str/trim (str/replace (str qt) #"\b(const|volatile|mutable)\b" ""))]
+    (when (re-matches #"(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)*" s)
+      (let [ps (vec (remove str/blank? (str/split s #"::")))]
+        (some :talign (try (if (= 1 (count ps)) (lookup scope (first ps)) (lookup-qualified scope ps)) (catch arbace.lang.ExceptionInfo _ nil)))))))
+
+(defn- var-attr-align "The alignment variable declaration `n` gives its object: its own, its typedef's, or nil." [scope n]
+  (let [a (attr-align scope n) t (typedef-align scope (get-in n [:type :qualType]))] (if (and a t) (max (long a) (long t)) (or a t))))
+
+(defn- gnu-packed? [n] (boolean (some #(and (= "NativeAttr" (:kind %)) (#{"packed" "__packed__"} (:_gnu %))) (:inner n))))
+
+(def ^:dynamic *layout-doubt* "An atom a static_assert's check binds: the first type whose size or alignment it asks and whose layout is not surely known." nil)
+
+(defn- sure-layout?
+  "Whether the checker knows the size and alignment of `t` as GCC does: scalars, pointers, enumerations complete, arrays of known bound,
+  and complete classes none of whose members was left out and whose members and bases are such; not a header's class, whose dropped
+  declarations are not all marked, nor a closure's."
+  [t]
+  (let [t (abi/unq t)]
+    (case (:k t)
+      :b (some? (try (abi/size-align t) (catch arbace.lang.ExceptionInfo _ nil)))
+      (:ptr :mptr :vec) true
+      :complex (sure-layout? (:of t))
+      :enum (let [e (abi/enm (:id t))] (boolean (and e (not (:defining e)))))
+      :arr (and (integer? (:n t)) (not (:vla t)) (sure-layout? (:of t)))
+      :class (let [c (abi/cls (:id t))]
+               (boolean (and c (:complete c) (not (:defining c)) (not (:cx-dropped-field c)) (not (:lambda c)) (not (:header c)) (not (:cx-erroneous c))
+                             (every? #(and (not (:cx-vla %)) (map? (:ty %)) (or (abi/ref? (abi/unq (:ty %))) (sure-layout? (:ty %)))) (:fields c))
+                             (every? #(and (:cls %) (sure-layout? {:k :class :id (:cls %)})) (:bases c)))))
+      false)))
+
+(def ^:dynamic *packs*
+  "The unit's #pragma pack directives, {FILE [[OFFSET ALIGNMENT-or-nil] ...]} in order (pack-states'), the main file's under nil."
+  nil)
+
+(defn pack-states
+  "`#pragma pack`'s state after each directive of a file, [[OFFSET ALIGNMENT-or-nil] ...], from [[OFFSET TEXT] ...] (the GCC manual's
+  \"Structure-Layout Pragmas\": pack(n), pack(), pack(push), pack(push, n), pack(pop))."
+  [ds]
+  (first (reduce (fn [[out cur st] [off text]]
+                   (if-let [[_ a] (re-find #"^\s*#?\s*(?:pragma)?\s*pack\s*\(([^)]*)\)" (str text))]
+                     (let [xs (vec (remove str/blank? (map str/trim (str/split a #",")))) n (some parse-long xs)
+                           n (when (and n (pos? (long n))) n)
+                           [cur st] (cond (= "push" (first xs)) [(or n cur) (conj st cur)]
+                                          (= "pop" (first xs)) (if (seq st) [(or n (peek st)) (pop st)] [(or n cur) st])
+                                          :else [n st])]
+                       [(conj out [off cur]) cur st])
+                     [out cur st]))
+                 [[] nil ()] ds)))
+
+(defn- pack-at "The #pragma pack alignment in force at the end of class node `n`, or nil." [n]
+  (when (seq *packs*)
+    (let [e (get-in n [:range :end]) f (or (:file e) (get-in n [:range :begin :file])) off (:offset e)]
+      (when off (second (last (take-while #(< (long (first %)) (long off)) (or (get *packs* f) (when-not (header-node? n) (get *packs* nil))))))))))
+
+(defn- member-align
+  "Member `k`'s facts for abi's layout ({} when it has none): :align its own, :talign its typedef's, :packed, :pack #pragma pack's
+  (`cp` and `pk` the class's); :strict in the code generator, whose loads and stores take a type's alignment, so that a member less
+  aligned than its type is refused where the class's layout is asked."
+  [scope k cp pk]
+  (let [al (attr-align scope k) ta (typedef-align scope (get-in k [:type :qualType])) pa (or cp (gnu-packed? k))]
+    (cond-> {}
+      al (assoc :align al)
+      ta (assoc :talign ta)
+      pa (assoc :packed true)
+      pk (assoc :pack pk)
+      (and (or pa pk) (not (checking?))) (assoc :strict true))))
+
 (defn- init-kid
   "A variable declaration's initializer node: its first child that is not an attribute (__attribute__((init_priority(N)))
   comes first in the tree; G5)."
@@ -2831,6 +2926,14 @@
   [scope]
   (loop [s scope] (cond (nil? s) false (or (:cls s) (= :class (:kind s))) true :else (recur (:parent s)))))
 
+(defn- own-error?
+  "Whether the refusal `e` is by its message surely the program's own error, sure-failure?'s list, whoever analyzes."
+  [e]
+  (let [m (str (ex-message e))]
+    (boolean (and (or (and (not (checking?)) (re-find #"^codegen: (\+\+ of an rvalue|& of an rvalue|assignment to an rvalue|assignment of a const object|no default constructor)" m))
+                      (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|narrowing conversion of '[^']*' to the template parameter's type|incomplete type '[^']+' used in nested name specifier|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template|invalid operands of types '[^']*' and '[^']*' to binary 'operator|cannot index an empty pack|pointer of type 'void \*' used in arithmetic|pack index is out of range|pack index is negative|too few arguments to function '__builtin_speculation_safe_value'|operand type '[^']*' is incompatible with argument 1 of '__builtin_speculation_safe_value')" m))
+                  (not (re-find #":k :(auto|dep|tparam)" m))))))
+
 (defn sure-failure?
   "n-cpp-concepts (the checker): whether the refusal `e`, met while a constraint or a requirement was substituted or analyzed,
   is the program's own error ([temp.constr.atomic]/3, [expr.prim.req.simple]/1: a substitution failure, so not satisfied, with
@@ -2848,10 +2951,7 @@
   `t + u + v` of nullptr); never over a type
   the slice left dependent or undeduced."
   [e]
-  (let [m (str (ex-message e))]
-    (boolean (and (checking?)
-                  (re-find #"^codegen: (\* of a non-pointer|member of a non-class|no member |'[^']*' is a (private|protected) member of|call to a deleted function|no viable function among [1-9]|ambiguous call|no match for 'operator|use of undeclared identifier|call of a non-function|missing argument|narrowing conversion from|narrowing conversion of '[^']*' to the template parameter's type|incomplete type '[^']+' used in nested name specifier|unknown name \S+: no member of the complete class|template constraint failure for|cannot call member function '[^']*' without object|invalid use of non-static member function|ordered comparison of pointer with integer zero|wrong type argument to unary|'[^']*' is not a class, struct, or union type|too many arguments \(a call through a pointer to function\)|cannot convert \{.*\} to \{.*\} implicitly|(forming|creating) .* \(a constraint's substitution\)|use of '[^']*' before deduction of 'auto' \(a constraint's substitution\)|too many initializers$|assignment of read-only (location|variable|member)|unknown type .*: no type named '[^']*' in the complete class|cannot create pointer to reference member|size of array is negative \(a new-expression's constant bound|missing template arguments after the variable template|invalid operands of types '[^']*' and '[^']*' to binary 'operator|cannot index an empty pack|pointer of type 'void \*' used in arithmetic|pack index is out of range|pack index is negative|too few arguments to function '__builtin_speculation_safe_value'|operand type '[^']*' is incompatible with argument 1 of '__builtin_speculation_safe_value')" m)
-                  (not (re-find #":k :(auto|dep|tparam)" m))))))
+  (and (checking?) (own-error? e)))
 
 (declare const-int analyze)
 
@@ -4238,6 +4338,8 @@
         (when-let [pv (when (and old (= st :global) (not (:cls home))) (var* old))]
           (when (and (:extern pv) (not (:internal pv)) (not (:internal-l pv)))
             (swap! *vars* update id assoc :linkage (:linkage pv) :internal false :internal-l false)))
+        ;; (fault-classes-1223: its alignment, or its earlier declaration's)
+        (when-let [a (or (var-attr-align home n) (when old (:align (var* old))))] (swap! *vars* update id assoc :align a))
         (enter! home (:name n) {:e :var :id id :pos (:pos v)})
         (when (:cls home) (abi/update-cls! (:cls home) update :statics (fnil conj []) id))
         (swap! *order* conj [:var id])
@@ -4283,8 +4385,6 @@
     (declare-enum!* scope n)))
 
 (declare user-conv)
-(defn- gnu-packed? [n] (boolean (some #(and (= "NativeAttr" (:kind %)) (#{"packed" "__packed__"} (:_gnu %))) (:inner n))))
-
 (defn- declare-enum!* [scope n]
   (let [;; (queue 492, the checker: an enumeration defined by a qualified name is the named class's or namespace's member,
         ;; its enumerators too, [dcl.enum]/1, [class.mem]: `enum A::B : int { x };` then A::x)
@@ -4845,15 +4945,9 @@
                                            (distinct (re-seq #"[A-Za-z_]\w*" x))))]
                 :when (> (count lens) 1)]
           (*on-refusal* (ex-info "codegen: mismatched argument pack lengths while expanding an alignment-specifier" {:codegen/refused :pack :cx/node n}) n)))
-      (when-let [as (seq (concat (keep :_arg (remove #(re-find #"\.\.\.\s*$" (str (:_arg %))) (filter #(= "AlignedAttr" (:kind %)) (:inner n))))
-                                 (for [a (:inner n) :when (and (= "NativeAttr" (:kind a)) (#{"aligned" "__aligned__"} (:_gnu a)))]
-                                   (let [x (some-> (:_arg a) str/trim)] (if (seq x) x "16")))))]
-        (abi/update-cls! id assoc :align-attr
-                         (apply max (for [a as]
-                                      (long (or (parse-long (str/trim a))
-                                                (try (abi/align-of (resolve-type scope a)) (catch arbace.lang.ExceptionInfo _ nil))
-                                                ((:const-bound @hooks) scope a)))))))
-      (let [access (atom (if (= "class" (:tagUsed n)) :private :public))]
+      (when-let [a (attr-align scope n)] (abi/update-cls! id assoc :align-attr a))
+      (let [cls-packed (gnu-packed? n) cls-pack (pack-at n)
+            access (atom (if (= "class" (:tagUsed n)) :private :public))]
         ;; (cpp-s5: the unnamed class an anonymous member's type names is this body's last one: a class the members'
         ;; declarations instantiate meanwhile declares its own unnamed ones, which took its place; <format>'s
         ;; _Arg_value's union, after basic_format_args' had been declared in between)
@@ -5061,6 +5155,7 @@
                                                                      (checking?) (assoc :node k)
                                                                      ;; (queue 570-1 (a): kept with GNU's VLA type, abi's layout's no bytes)
                                                                      (and (checking?) (cx-vm? ft)) (assoc :cx-vla true)
+                                                                     true (merge (member-align cs k cls-packed cls-pack))
                                                                      ;; [[no_unique_address]] on a member of class type: potentially
                                                                      ;; overlapping ([intro.object]/8, Itanium §1.1; cpp-gatefix)
                                                                      (and (not bits) (abi/class? (abi/unq ft))
@@ -5584,7 +5679,11 @@
                 ;; non-returning function (the GCC 15.2 manual's "Attribute Syntax"; template.ae's *noret-param*))
                 (and (checking?) (= "TypedefDecl" (:kind n))
                      (some #(and (= "NativeAttr" (:kind %)) (#{"noreturn" "__noreturn__"} (:_gnu %))) (:inner n)))
-                (assoc :gnu-noreturn true))))
+                (assoc :gnu-noreturn true)
+                ;; (fault-classes-1223: the alignment GNU's aligned gives the name, a member's or variable's declared with it;
+                ;; a typedef of the name has it too)
+                (seq (:inner n)) (as-> e (if-let [a (attr-align scope n)] (assoc e :talign a) e))
+                true (as-> e (if-let [a (when-not (:talign e) (typedef-align scope qt))] (assoc e :talign a) e)))))
       (cx-typedef-redecl! scope n))
     "NamespaceAliasDecl" (let [t (node-text n)
                                [_ target] (re-find #"=\s*([^;]+);?\s*$" (or t ""))
@@ -10119,7 +10218,6 @@
 
 ;; cpp-diff-1223: the code generator had judged few operands, so that a requirement, `requires { x++; }` of a const int or `x % 2` of
 ;; a double, was satisfied that is not, and the wrong branch or overload taken
-(def ^:dynamic *in-requirement* false)
 (defn- requirement-enum!
   "cpp-diff-1223, the code generator: in a requirement's expression, the implicit conversion from the type `ft` to `tt` when an
   enumeration takes part, refused where there is none: a scoped one's to anything else, and any other type's to an enumeration
@@ -10130,7 +10228,65 @@
       (when (and (not= ft tt) (abi/scalar? tt) (or (abi/enum? ft) (abi/arith? ft))
                  (or (abi/enum? tt) (and (abi/enum? ft) (:scoped (abi/enm (:id ft))))))
         (fail :conversion "no implicit conversion of an enumeration")))))
-(defn- judging? "Whether an ill-formed initialization is to be refused: the checker's unit, a requirement's expression." [] (or (checking?) *in-requirement*))
+(defn- judging? "Whether an ill-formed initialization is to be refused: the checker's unit, a requirement's expression, a decltype's operand." [] (or (checking?) *in-requirement*))
+(declare gone?)
+
+(defn- defined-deleted?
+  "fault-classes-1223, the code generator: whether the implicit or defaulted special member `f` of class `id` is defined as deleted
+  ([class.default.ctor]/2, [class.copy.ctor]/10, [class.copy.assign]/7, [class.dtor]/7, [expr.prim.lambda.closure]/16). A
+  subobject's member that access or an ambiguity takes away is not judged."
+  [f id]
+  (let [c (abi/cls id)
+        kind (cond (= :dtor (:kind f)) :dtor (and (= :ctor (:kind f)) (empty? (:ps (:ty f)))) :default
+                   (copy-ctor? f id) :copy (move-ctor? f id) :move (copy-assign? f id) :assign (move-assign? f id) :massign)
+        fields (remove :static (:fields c))
+        elem (fn [t] (loop [t t] (if (abi/arr? t) (recur (:of t)) t)))
+        sub (fn [t] (let [t (elem t)] (when (and (not (abi/ref? t)) (abi/class? (abi/unq t))) (:id (abi/unq t)))))
+        ctors #(map fnd (:ctors (abi/cls %))) methods #(map fnd (:methods (abi/cls %)))
+        dtor #(some-> (:dtor (abi/cls %)) fnd)
+        moved? (fn [k] (some #(and (not (:implicit %)) (or (move-ctor? % k) (move-assign? % k))) (concat (ctors k) (methods k))))
+        ;; the members that would copy, or move, an object of the class k: a defaulted move defined as deleted is no candidate
+        copies (fn [k ctor?] (if ctor? (filter #(copy-ctor? % k) (ctors k)) (filter #(copy-assign? % k) (methods k))))
+        moves (fn [k ctor?] (remove #(and (or (:implicit %) (:defaulted %)) (gone? %))
+                                    (if ctor? (filter #(move-ctor? % k) (ctors k)) (filter #(move-assign? % k) (methods k)))))
+        no-copy? (fn [k ctor?] (let [cs (copies k ctor?)] (and (seq cs) (every? gone? cs))))
+        ;; (a move that falls to a copy takes a const one: `P(P &)` alone binds no xvalue)
+        movers (fn [k ctor?] (or (seq (moves k ctor?)) (filter #(:c (:to (first (:ps (:ty %))))) (copies k ctor?))))
+        no-move? (fn [k ctor?] (let [ms (movers k ctor?)] (and (or (seq ms) (seq (copies k ctor?))) (every? gone? ms))))
+        no-default? (fn [k] (let [cs (filter #(<= (count (:ps (:ty %))) (count (filter some? (:defaults %)))) (ctors k))]
+                              (if (seq cs) (every? gone? cs) (and (seq (ctors k)) (empty? (:ctor-tmpls (abi/cls k))) (empty? (:inherits-ctors (abi/cls k)))))))
+        sub-bad? (fn [k] (or (and (#{:dtor :default :copy :move} kind) (boolean (some-> (dtor k) gone?)))
+                             (case kind :default (no-default? k) :copy (no-copy? k true) :move (no-move? k true)
+                                   :assign (no-copy? k false) :massign (no-move? k false) false)))
+        ;; a variant member whose own special member is not trivial ([class.copy.ctor]/10.3 and the others')
+        variant-bad? (fn [k] (or (and (#{:dtor :default :copy :move} kind) (not (trivial-dtor? k)))
+                                 (case kind :default (not-any? #(and (empty? (:ps (:ty %))) (:trivial %)) (ctors k))
+                                       :copy (not-every? :trivial (copies k true)) :assign (not-every? :trivial (copies k false))
+                                       :move (not-every? :trivial (movers k true)) :massign (not-every? :trivial (movers k false)) false)))]
+    (boolean
+      (and kind c (or (:complete c) (:lambda c))
+           (or (and (#{:copy :assign} kind) (:implicit f) (moved? id))
+               (and (:lambda c) (= :default kind) (or (< (long *cxx-year*) 20) (seq fields)))
+               (and (:lambda c) (#{:assign :massign} kind) (or (< (long *cxx-year*) 20) (seq fields)))
+               (some #(sub-bad? (:cls %)) (:bases c))
+               (some (fn [fl] (let [t (:ty fl) k (sub t) e (elem t)]
+                                (cond k (and (not (and (= :default kind) (:init fl)))
+                                             (or (sub-bad? k) (and (:union c) (not (and (= :default kind) (some :init fields))) (variant-bad? k))))
+                                      (abi/ref? t) (or (#{:assign :massign} kind) (and (= :default kind) (not (:init fl))) (and (= :copy kind) (= :rref (:k t))))
+                                      (:c e) (or (#{:assign :massign} kind) (and (= :default kind) (not (:init fl)) (not (:union c))))
+                                      :else false)))
+                     fields))))))
+
+(defn- gone?
+  "Whether the function `f` is deleted: by the program ([dcl.fct.def.delete]/1), or defined so (defined-deleted?)."
+  [f]
+  (boolean (or (and (:deleted f) (map? (:node f)) (:explicitlyDeleted (:node f)))
+               (and (or (:implicit f) (and (:defaulted f) (not (:ool-defaulted f)) (not (:out-of-line-default f)))) (:cls f)
+                    (defined-deleted? f (:cls f))))))
+
+(defn- asks?
+  "Whether the program asks here if an expression is well-formed, and the code generator answers (*in-requirement*)." []
+  (and *in-requirement* (not (checking?))))
 
 ;; Implicit conversion sequences: {:rank 0 exact, 1 promotion, 2 conversion, 3 user-defined, 4 ellipsis, :sub n}
 
@@ -10969,7 +11125,8 @@
         ;; default argument the declarations give differently is GCC's "call to 'void f(int)' uses the default argument for
         ;; parameter 1, which is not yet defined"/"default argument mismatch": overload/extern-C-1.C)
         cs (if-not (checking?)
-             cs
+             ;; (fault-classes-1223: a defaulted move assignment defined as deleted is no candidate, [class.copy.assign]/7's note)
+             (if (asks?) (remove (fn [[cid]] (let [f (fnd cid)] (and (:cls f) (or (:implicit f) (:defaulted f)) (move-assign? f (:cls f)) (gone? f)))) cs) cs)
              (let [key (fn [[cid]] (let [f (fnd cid)]
                                      (when (and (= :c (:linkage f)) (nil? (:cls f)) (:name f))
                                        [(:name f) (mapv abi/unq (:ps (:ty f))) (boolean (:va (:ty f)))])))
@@ -11085,6 +11242,9 @@
                            ;; (queue 460: or when each of its conversions is exact, [over.ics.scs]/3's Exact Match rank, which
                            ;; no other candidate's betters: the others lost by a worse conversion or by [over.match.best]/2's
                            ;; tie-breakers)
+                           ;; (fault-classes-1223: the code generator's, where the program asks whether a call is well-formed)
+                           (when (and (asks?) (gone? f))
+                             (fail :overload "call to a deleted function " (:name f)))
                            (when (and (checking?) (:deleted-sure f)
                                       (or (= 1 (count viable)) (every? #(zero? (long (:rank %))) (second (first best)))))
                              (cx-deleted-implicit! f)
@@ -11239,6 +11399,8 @@
     ;; deleted conversion function template's specialization an exact match beside a non-template's promotion, template/conv12.C
     ;; -- when its standard conversion's rank is better than every other candidate's)
     ;; (and GNU's unavailable attribute on it, GCC's "'Foo::operator int()' is unavailable", ext/attr-unavailable-3.C)
+    (when (and (asks?) (gone? (fnd fid)))
+      (fail :overload "call to a deleted function " (:name (fnd fid))))
     (when (and (checking?) (or (and (:deleted (fnd fid)) (:deleted-sure (fnd fid))) (:unavailable (fnd fid)))
                ;; (to a non-class type alone: a class's initialization takes its constructors, the conversion function only
                ;; through a copy constructor's parameter, which another constructor may beat, overload/conv-op2.C)
@@ -11276,7 +11438,8 @@
   [id]
   (if (checking?)
     (remove #(let [f (fnd %)] (and (:deleted f) (or (:cx-move f) (not (:deleted-sure f))))) (:ctors (abi/cls id)))
-    (remove #(:deleted (fnd %)) (:ctors (abi/cls id)))))
+    ;; (where the program asks, a deleted one is chosen and is the answer; a defaulted move defined as deleted is none, [class.copy.ctor]/11)
+    (remove #(let [f (fnd %)] (if (asks?) (and (or (:implicit f) (:defaulted f)) (move-ctor? f id) (gone? f)) (:deleted f))) (:ctors (abi/cls id)))))
 
 (def ^:dynamic *cx-default-active* #{})
 
@@ -12457,6 +12620,8 @@
 (defn- ctor-init*
   [id args ctx nested]
   ;; (cpp-tzdb: copy-initialization, *copy-init-ctors*, takes no explicit constructor among the hooks' candidates)
+  ;; (fault-classes-1223: where the program asks, a temporary's destructor is potentially invoked, [class.dtor]/15)
+  (when (and (asks?) (some-> (:dtor (abi/cls id)) fnd gone?)) (fail :overload "call to a deleted function ~" (:name (abi/cls id))))
   (let [copy? *copy-init-ctors*]
   (binding [*copy-init-ctors* nil]
   (let [hc (when-let [h (:ctor-candidates @hooks)] (cond->> (h id args) copy? (remove #(:explicit (fnd %)))))
@@ -12639,6 +12804,8 @@
                                  fid (ctor-candidates (:cls b)) :when (and (zero? fid) (empty? (:ps (:ty (fnd fid)))))]
                              fid)))))
         fid (first cands)
+        ;; (fault-classes-1223: where the program asks, [dcl.fct.def.delete]/2)
+        _ (when (and fid (asks?) (gone? (fnd fid))) (fail :overload "call to a deleted function " (:name (fnd fid))))
         fid (if (and fid (not= id (:cls (fnd fid)))) (inherit-through! id fid) fid)]
     (if (and (nil? fid) (checking?)
              (or (:cx-inst-refused (abi/cls id))
@@ -14283,7 +14450,7 @@
               (when (and *in-requirement* (not (checking?)) (:c (:ty l))) (fail :assign "assignment of a const object"))
               ;; (queue 602, the checker: [expr.assign]/1, a built-in assignment's left operand a modifiable lvalue: an xvalue
               ;; of scalar type none, GCC's "using rvalue as lvalue", cpp0x/rv-lvalue-req.C's declval<int>() = ...)
-              (when (and (checking?) (= :xv (:cat l)) (not (abi/class? (abi/unq (:ty l))))) (fail :assign "assignment to an rvalue (an xvalue)"))
+              (when (and (judging?) (= :xv (:cat l)) (not (abi/class? (abi/unq (:ty l))))) (fail :assign "assignment to an rvalue (an xvalue)"))
               ;; (queue 412, round 7, the checker: [expr.assign]/1 with [basic.lval]/7, an array is no modifiable lvalue; GCC's
               ;; "invalid array assignment", from a braced list its "assigning to an array from an initializer list")
               (when (and (checking?) (abi/arr? (abi/unq (:ty l))))
@@ -14334,7 +14501,7 @@
 (defn- compound-node [o l r & [ctx]]
   ;; (queue 602, the checker: [expr.assign]/1, a compound assignment's left operand a modifiable lvalue: a prvalue or an xvalue
   ;; of scalar type none, GCC's "using rvalue as lvalue", cpp0x/rv-lvalue-req.C's `declval<int>() += 1`)
-  (when (and (checking?) (#{:xv :pr} (:cat l)) (some? (:ty l)) (not (abi/class? (abi/unq (:ty l)))))
+  (when (and (judging?) (#{:xv :pr} (:cat l)) (some? (:ty l)) (not (abi/class? (abi/unq (:ty l)))))
     (fail :assign "assignment to an rvalue (a compound assignment's)"))
   (cx-read-only! l nil ctx)
   (gen-operands! o l r true)
@@ -18367,7 +18534,7 @@
                                              (and (checking?) (empty? (:tmpls e)) (= 1 (count (distinct (:fns e))))) (assoc :one true)))
                       ;; (queue 602, the checker: [expr.unary.op]/3, the operand an lvalue: an xvalue none, GCC's "taking address
                       ;; of rvalue", cpp0x/rv-lvalue-req.C's &declval<int>())
-                      (and (checking?) (= :xv (:cat e))) (fail :addr "& of an rvalue (an xvalue)")
+                      (and (judging?) (= :xv (:cat e))) (fail :addr "& of an rvalue (an xvalue)")
                       ;; (cpp-sema-types, the checker: [class.bit]/3, the address-of operator is not applied to a bit-field, a
                       ;; structured binding's to one too ([dcl.struct.bind]/5): GCC's "attempt to take address of bit-field";
                       ;; cpp1z/decomp-bitfield1.C)
@@ -18379,7 +18546,7 @@
                             (when *in-requirement* (gen-operands! "+" e {:op :int :v 1 :ty abi/int* :cat :pr} true)) ; ([expr.pre.incr]/1: x += 1)
                             ;; (queue 602, the checker: [expr.pre.incr]/1, [expr.post.incr]/1, a modifiable lvalue: an xvalue none,
                             ;; GCC's "using rvalue as lvalue")
-                            (when (and (checking?) (= :xv (:cat e))) (fail :incdec "++ of an rvalue (an xvalue)"))
+                            (when (and (judging?) (= :xv (:cat e))) (fail :incdec "++ of an rvalue (an xvalue)"))
                             (cx-read-only! e (if (= o "++") "increment" "decrement") ctx)
                             ;; (cpp-diag-b, 2026-11-22: [expr.pre.incr]/1, [expr.post.incr]/1: the operand of ++ is no bool since
                             ;; C++17 (deprecated before), of -- never: GCC's "use of an operand of type 'bool' in 'operator--' is
@@ -19331,13 +19498,20 @@
               (fail :sizeof-operand "invalid application of '" (:name n) "' to a bit-field"))
           _ (when (and (checking?) x *pedantic-errors* (some-> (:ty x) abi/unq ((fn [t] (or (abi/fn? t) (= :overload (:k t)))))))
               (fail :sizeof-operand "ISO C++ forbids applying '" (:name n) "' to an expression of function type"))]
+      (when (and *layout-doubt* (not (sure-layout? t))) (compare-and-set! *layout-doubt* nil (try (gcc-type-str t) (catch Exception _ (pr-str t)))))
       (case (:name n)
         "sizeof" (if-let [vid (and (checking?) (:vla (abi/unq t)) (= :var (:op x)) (:vla-n (var* (:id x))) (:id x))]
                    ;; (queue 569, the checker: sizeof of a GNU variable-length array, evaluated where it is, the GCC manual's
                    ;; "Variable Length": its elements' count, known when its declaration was evaluated, times an element's size)
                    {:op :vla-sizeof :var vid :esize (abi/size-of (:of (abi/unq t))) :ty abi/ulong* :cat :pr}
                    {:op :int :v (abi/size-of t) :ty abi/ulong* :cat :pr})
-        "alignof" {:op :int :v (abi/align-of t) :ty abi/ulong* :cat :pr}
+        ;; (GNU's alignof of a name: its declaration's alignment, a typedef's too; fault-classes-1223)
+        "alignof" {:op :int :ty abi/ulong* :cat :pr
+                   :v (cond at (or (typedef-align (:scope ctx) at) (abi/align-of t))
+                            (and (= :var (:op x)) (:align (var* (:id x)))) (abi/var-align (var* (:id x)))
+                            (and (= :field (:op x)) (integer? (:i x)) (:cls x))
+                            (let [f (nth (:fields (abi/cls (:cls x))) (:i x) nil)] (max (abi/align-of t) (long (or (:align f) 1)) (long (or (:talign f) 1))))
+                            :else (abi/align-of t))}
         ;; GNU's __alignof__: the preferred alignment, x86-64's the ABI's for every type the slice lays out
         "__alignof" {:op :int :v (abi/align-of t) :ty abi/ulong* :cat :pr}
         (fail :trait (:name n))))
@@ -19819,7 +19993,7 @@
               (*on-refusal* (ex-info (str "codegen: conflicting declaration of '" (:name n) "' (a block-scope extern declaration of another type)")
                                      {:codegen/refused :redecl :cx/node n})
                             n)))]
-    (swap! *vars* assoc id v)
+    (swap! *vars* assoc id (if-let [a (var-attr-align (:scope ctx) n)] (assoc v :align a) v))
     id))
 
 (defn- has-auto? [t] (cond (= :auto (:k t)) true
@@ -20359,10 +20533,12 @@
                          (do (swap! (:statics ctx) conj id)
                              (let [c (count (filter #(= (:name (var* %)) (:name v)) @(:statics ctx)))]
                                (upd-var! id assoc :disc (dec c) :init-node (first (kids d))))
-                             (let [init (decl-init ctx id d)]
+                             (let [;; (the point of declaration before the initializer, as below: `static node n = {&n};`)
+                                   pre (when (and (:name d) (not (has-auto? (:ty (var* id))))) (enter! (:scope ctx) (:name d) {:e :var :id id}) true)
+                                   init (decl-init ctx id d)]
                                (cx-dtor-access! ctx (:ty (var* id)))
                                (cx-check-constant! (var* id) init)
-                               (enter! (:scope ctx) (or (:name d) "") {:e :var :id id})
+                               (when-not pre (enter! (:scope ctx) (or (:name d) "") {:e :var :id id}))
                                (upd-var! id assoc :sinit init)
                                ;; (queue 584, the checker: a block-scope extern declaration defines no variable, [basic.def]/2.3,
                                ;; so no static or thread_local definition the constant evaluation passes through, [expr.const]/5
@@ -20373,7 +20549,9 @@
                          (let [;; (cpp-sema-rest4, the checker: [basic.scope.pdecl]/1, the variable's point of declaration is
                                ;; before its initializer, which names it: `constexpr A a1 = { 0, a1.ar[0] };`, cpp0x/constexpr-array12.C;
                                ;; no placeholder type's, whose initializer may not name it, [dcl.spec.auto.general]/11)
-                               pre (when (and (checking?) (:name d) (not (has-auto? (:ty (var* id)))))
+                               ;; (fault-classes-1223: the code generator too: `void *p = &p;` beside an outer p had taken the outer's
+                               ;; address, `int x = x = 2;` written the outer x, without a word)
+                               pre (when (and (:name d) (not (has-auto? (:ty (var* id)))))
                                      (enter! (:scope ctx) (:name d) {:e :var :id id})
                                      true)
                                ;; (queue 492, the checker: a variable whose initialization is refused is declared all the
@@ -21028,6 +21206,9 @@
                        [init ks] (if (:hasInit n) [(first ks) (subvec ks 1)] [nil ks])
                        _ (when (:hasVar n) (cx-decomp-condition! c (first ks) :switch))
                        _ (when (:hasVar n) (fail :stmt "a switch condition's declaration"))
+                       ;; (fault-classes-1223: before the condition, which names what it declares ([stmt.switch]/7): analyzed after
+                       ;; it, `switch (int s = 2; s)` read and wrote an outer s without a word)
+                       init (when init (stmt c init))
                        e (rv (class->scalar c (analyze c (first ks))))
                        ;; (queue 602, the checker: [stmt.switch]/2, a condition of class type is contextually implicitly converted
                        ;; to an integral or enumeration type: no explicit conversion function takes part, cpp0x/explicit3.C's
@@ -21037,7 +21218,7 @@
                            (fail :decomp "switch quantity not an integer"))
                        e (bf-operand e)
                        pt (promote-type (:ty e))]
-                   {:s :block :items (vec (concat (when init [(stmt c init)])
+                   {:s :block :items (vec (concat (when init [init])
                                                   [{:s :switch :e (convert-scalar e pt false) :ty pt :body (stmt (block-ctx c) (second ks))}]))})
     "CaseStmt" (let [[v body] (kids n)
                      _ (cx-cce-type! (:scope ctx) v "a case label" false)]
@@ -22582,10 +22763,10 @@
                                  (:kind (strip %))) args))))))))
 
 (defn- sassert-unsure-node?
-  "Whether a static_assert's condition holds a node whose value the slice approximates: a type trait, sizeof or alignof
-  (the layouts of the slice's types), a call through the trait hook's text."
+  "Whether a static_assert's condition holds a node whose value the slice approximates: a type trait, offsetof, a call through the
+  trait hook's text. (sizeof and alignof are judged where the operand's layout is known: *layout-doubt*, fault-classes-1223.)"
   [n]
-  (boolean (some #(and (map? %) (#{"TypeTraitExpr" "UnaryExprOrTypeTraitExpr" "CXXNoexceptExpr" "OffsetOfExpr"} (:kind %))
+  (boolean (some #(and (map? %) (#{"TypeTraitExpr" "CXXNoexceptExpr" "OffsetOfExpr"} (:kind %))
                        ;; (cpp-sema-const: __is_same, which compares two types, no layout: judged, cpp2a/lambda-uneval12.C;
                        ;; cpp-sema-rest4: __is_empty too, [meta.unary.prop]'s is_empty a property of the class's declaration alone
                        ;; -- no non-static data member but zero-size ones, no virtual function or base, no non-empty base --
@@ -22681,11 +22862,16 @@
                                            (sure! ex (str "constexpr string 'data()[" k "]' must be a constant expression")))))
                             (distinct (concat (when (pos? n) [(dec n)]) (range (min n 4096))))))))))))))))
 
+(def ^:dynamic *unjudged*
+  "The checker's caller's atom, or nil: [NODE WHY] of each static_assert whose condition it does not judge, said by name
+  (fault-classes-1223: a false one had been accepted without a word)."
+  nil)
+
 (defn check-static-assert!
   "CX12 (the checker): a static_assert-declaration ([dcl.pre]/10): its condition analyzed (a refusal of the analysis
   is reported as its own error) and, when it evaluates with no doubt to false, \"static assertion failed\" at the
-  declaration (clang's err_static_assert_failed). A condition with a type trait, sizeof or alignof, or a constraint
-  the slice doubted, judges nothing."
+  declaration (clang's err_static_assert_failed). A condition with a type trait, sizeof or alignof of a type whose layout is not
+  surely known (sure-layout?), or a constraint the slice doubted, judges nothing, and is named in *unjudged*."
   [ctx n]
   (when (checking?)
     (let [c (first (kids n))]
@@ -22693,7 +22879,9 @@
         (let [d (atom false)
               ;; (cpp-tpl2: a concept's atoms' errors, GCC's explanations of the assertion's failure)
               ex (atom [])
-              e (binding [*cutoff* Long/MAX_VALUE *constraint-doubt* d *cx-constraint-explain* ex] (rv (analyze ctx c)))
+              ld (atom nil)
+              e (binding [*cutoff* Long/MAX_VALUE *constraint-doubt* d *cx-constraint-explain* ex *layout-doubt* ld] (rv (analyze ctx c)))
+              _ (when @ld (reset! d true))
               sure (atom nil)
               ;; (cpp-sema-rest: the condition is a contextually converted constant expression of type bool, [dcl.pre]/10 with
               ;; [expr.const]/12 and [conv]/4: an object of class type by its conversion function, as an if constexpr's
@@ -22713,6 +22901,11 @@
                               (catch RuntimeException _ (ev false))))
                        (catch arbace.lang.ExceptionInfo x
                          (when (:cx/sure (ex-data x)) (reset! sure x)) nil)))]
+          (when (and *unjudged* (or @d (not (number? v))) (not @sure) (not (header-node? n)))
+            (swap! *unjudged* conj [n (cond @ld (str "the layout of '" @ld "' is not surely known")
+                                            (sassert-unsure-node? c) "its condition asks a type trait, noexcept or offsetof"
+                                            @d "a constraint of its condition is not judged"
+                                            :else "its condition is not evaluated")]))
           ;; (h-cpp-consteval: a condition [expr.const]/5 makes surely not constant, GCC's "non-constant condition for static
           ;; assertion" at the declaration, and the operation's own error where it is, [dcl.pre]/10)
           (when-let [x (when-not @d @sure)]
