@@ -2,7 +2,8 @@
 # ci's reference runs (doc/C23-SURVEY.md §8.1, CS14 (a)): gcc 15.2's runs of the C run corpora recorded as data,
 # test/c/ref-gcc15.edn. Each single-file run corpus's files (the lists of bin/lib/repr-c/roundtrip's level 3,
 # arbace.repr.c.ppcheck's `lists`) are compiled in their own directory as the round trip compiles the original
-# (gcc -std=STD ARGS -isystem GI -O0 -fno-stack-protector -fpermissive -w READNAME -lm, the fixed epoch) and again
+# (gcc -std=STD ARGS -isystem GI -O0 -fno-stack-protector -fpermissive -w READNAME -lm, the fixed epoch; -O0
+# -fno-stack-protector arbace.repr.c.host/judge-tail, which the run route reads with too) and again
 # at -O2; each binary runs in a fresh scratch directory, an empty standard input, no arguments, 10 s. gcc at -O0
 # is the judge, -O2 the witness. One line of Clojure-reader data per file, sorted by :id:
 #   {:id "CORPUS/NAME" :status N :stdout "SHA256" :bytes N :first "first line, at most 80 chars" :o2 :same|:differ|:no-build}
@@ -40,6 +41,11 @@ gowhim=$(gowhim_dir)
 modcache=$(GOFLAGS= "${ARBACE_GOROOT:-/root/tamago-go}/bin/go" env GOMODCACHE)
 gi=$(gcc -print-file-name=include)
 epoch=$(sed -n 's/^ *:epoch \([0-9]*\).*/\1/p' test/c/host/host.edn)
+# a300 C3: the judge's tail after ARGS from arbace.repr.c.host/judge-tail, the run route's too (arbace.c.run/run-options), so
+# the two cannot drift; the -O2 witness the same with -O2
+tail0=$(arbace_tool -e "(require (quote arbace.repr.c.host)) (print (apply str (interpose \" \" arbace.repr.c.host/judge-tail)))") || exit 1
+case " $tail0 " in *" -O0 "*) ;; *) echo "record-ref: the judge's tail has no -O0: $tail0" >&2; exit 1 ;; esac
+tail2=${tail0/-O0/-O2}
 gccroot=
 case ,$corpora, in *,gcc-*) gccroot=$(bin/repr-c gcc-tests) || exit 1 ;; esac
 roots="{:gomodcache \"$modcache\" :go-whim \"$gowhim\" :gcc-15.2.0 \"$gccroot\" :checkout \"$root\"}"
@@ -57,7 +63,7 @@ run1() { # DIR NAME STD ARGS BASE READ
   id=$(basename "$d")/$f
   s=$(mktemp -d "$d/s.XXXXXX")
   # shellcheck disable=SC2086
-  (cd "$base" && SOURCE_DATE_EPOCH=$epoch LC_ALL=C timeout 120 gcc -std=$gstd $args -isystem "$gi" -O0 -fno-stack-protector -fpermissive -w "$rd" -o "$s/o0" -lm) > "$s/err0" 2>&1
+  (cd "$base" && SOURCE_DATE_EPOCH=$epoch LC_ALL=C timeout 120 gcc -std=$gstd $args -isystem "$gi" $tail0 -fpermissive -w "$rd" -o "$s/o0" -lm) > "$s/err0" 2>&1
   if [ $? != 0 ]; then
     err=$(grep -m1 -E 'error|undefined reference' "$s/err0" || grep -m1 . "$s/err0")
     # CSP5 (doc/CROPS-SCORE.md): no host path in the record: the checkout as ${root}, the Alpine builder's tree the
@@ -72,7 +78,7 @@ run1() { # DIR NAME STD ARGS BASE READ
   budget_run rs --cd "$s/r0" 10 "$s/errout0" ../o0 < "$work/empty-stdin" > "$s/out0"
   rm -f "$s/o0"
   # shellcheck disable=SC2086
-  (cd "$base" && SOURCE_DATE_EPOCH=$epoch LC_ALL=C timeout 120 gcc -std=$gstd $args -isystem "$gi" -O2 -fno-stack-protector -fpermissive -w "$rd" -o "$s/o2" -lm) > "$s/err2" 2>&1
+  (cd "$base" && SOURCE_DATE_EPOCH=$epoch LC_ALL=C timeout 120 gcc -std=$gstd $args -isystem "$gi" $tail2 -fpermissive -w "$rd" -o "$s/o2" -lm) > "$s/err2" 2>&1
   if [ $? != 0 ]; then o2s=:no-build; else
     mkdir -p "$s/r2"
     budget_run rs2 --cd "$s/r2" 10 "$s/errout2" ../o2 < "$work/empty-stdin" > "$s/out2"
@@ -85,7 +91,7 @@ run1() { # DIR NAME STD ARGS BASE READ
   rm -rf "$s"
 }
 mainroot=$(cd "$(git -C "$root" rev-parse --git-common-dir)/.." && pwd) # a worktree's corpora may be the main checkout's
-export -f run1 esc budget_run; export epoch gi work root mainroot
+export -f run1 esc budget_run; export epoch gi work root mainroot tail0 tail2
 
 for id in "${ids[@]}"; do
   d=$work/$id

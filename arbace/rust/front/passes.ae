@@ -208,6 +208,16 @@
 
 (defn- elem-tc [t] (second t))
 
+(defn- array-len "An array type's length, a number, or nil" [t]
+  (when (= :array (first t)) (let [l (nth t 2 nil)] (when (and (vector? l) (= :cval (first l))) (parse-long (str (second l)))))))
+
+(defn subslice-tc
+  "PlaceTy::projection_ty's of a subslice E of T: a slice's own, an array's [T; to - from] (or its length's less both from the end)"
+  [t e]
+  (if-let [n (array-len t)]
+    (let [[_ from to end] e] [:array (second t) [:cval (str (if end (- n from to) (- to from)))]])
+    t))
+
 (defn place-tc
   "The typeck type of a place form in BODY"
   [body p]
@@ -216,7 +226,7 @@
               "deref" (deref-tc t)
               "field" (tc-of (nth e 2))
               ("index" "cindex") (elem-tc t)
-              "subslice" t
+              "subslice" (subslice-tc t e)
               "downcast" t
               t))
           (nth (:local-tys body) (place-local p)) (place-proj p)))
@@ -237,8 +247,22 @@
               "deref" (deref-form f)
               "field" (nth e 2)
               ("index" "cindex") (second (nth f 2))
+              ;; (an array's subslice is an array of the elements left)
+              "subslice" (if (= "array" (k (nth f 2)))
+                           (let [[_ el len] (nth f 2) [_ from to end] e n (str (if end (- (parse-long (str len)) from to) (- to from)))]
+                             (with-meta (list 'ty (str "[" (second el) "; " n "]") (list 'array el n))
+                               (when-let [t (:tc (meta f))] {:tc (subslice-tc t e)})))
+                           f)
               f))
           (:ty (nth (:locals body) (place-local p))) (place-proj p)))
+
+(defn run-ty-forms
+  "rust-diff-1223: the type forms of the runs of an array's elements body B's places name (open_drop_for_array's `[T; n]`), which no
+  local need have: their layouts codegen's too"
+  [b]
+  (distinct (for [x (tree-seq coll? seq (:blocks b)) :when (and (seq? x) (= 'place (first x)))
+                  :let [n (some (fn [[i e]] (when (and (seq? e) (= 'subslice (first e))) i)) (map-indexed vector x))] :when n]
+              (place-ty-form b (take (inc n) x)))))
 
 (defn- ty-form-of [t] (build/ty-form t))
 
@@ -1320,6 +1344,7 @@
     "deref" (deref-tc t)
     "field" (tc-of (nth e 2))
     ("index" "cindex") (elem-tc t)
+    "subslice" (subslice-tc t e)
     t))
 
 (defn- new-path! [md parent place]
@@ -1342,7 +1367,7 @@
           (cond
             (= :skip res) (recur (rest ps) base union-path)
             (= :stop res) nil
-            (= :subslice (first res)) nil   ; a subslice of an array moved: not in the corpus
+            (= :subslice (first res)) nil   ; (a subslice of an array moved: gather-moves gives its elements one by one)
             :else
             (let [[_ key] res
                   stop? (case (first key)
@@ -1373,7 +1398,7 @@
         (let [res (subpath-of e)]
           (if (= :skip res)
             (recur (rest ps) r)
-            (let [sub (when (= :one (first res)) (get (:projections md) [r (second res)]))]
+            (let [sub (when (and (vector? res) (= :one (first res))) (get (:projections md) [r (second res)]))]
               (if sub (recur (rest ps) sub) [:parent r]))))
         [:exact r]))
     [:parent nil]))
@@ -1387,7 +1412,13 @@
                         (when (and (not (:deref-temp l)) (build/needs-drop? (nth (:local-tys body) i)))
                           (new-path! md nil (mk-place i []))))))
         loc (atom [0 0])
-        gather-move (fn [p] (move-path-for body md p (fn [mpi] (swap! md update-in [:moves @loc] (fnil conj []) mpi))))
+        ;; (rust-diff-1223: gather_move's split of an array's subslice, `let [x, r @ ..] = a`, into its elements' paths, so that all
+        ;; paths are disjoint)
+        gather-move (fn [p]
+                      (let [e (peek (vec (place-proj p))) bp (when (and e (= "subslice" (k e))) (mk-place (place-local p) (pop (vec (place-proj p)))))
+                            n (when (and bp (not (nth e 3))) (array-len (place-tc body bp)))]
+                        (doseq [q (if n (for [i (range (nth e 1) (nth e 2))] (mk-place (place-local p) (conj (vec (place-proj bp)) (list 'cindex i n false)))) [p])]
+                          (move-path-for body md q (fn [mpi] (swap! md update-in [:moves @loc] (fnil conj []) mpi))))))
         gather-op (fn [o] (when (= "move" (k o)) (gather-move (second o))))
         create (fn [p] (move-path-for body md p (fn [_] nil)))
         gather-init (fn [p kind]
@@ -1865,10 +1896,21 @@
                                    [(list 'assign (mk-place len []) (list 'unop "PtrMetadata" (list 'copy (mk-place (place-local (:place d)) []))))
                                     (list 'assign (mk-place cur []) (list 'use (list 'const "const 0_usize" (build/ty-form usize) '(scalar 0 8))))])]
                 (drop-flag-test-block d (drop-flag-reset-block d :deep db unwind) (:succ d) unwind)))
-            ;; open_drop_for_array with no element moved out (rust-front-left-1223, a drop shim's): the array as a slice, its loops
+            ;; open_drop_for_array: with no element moved out (rust-front-left-1223, a drop shim's) the array as a slice, its loops;
+            ;; else (rust-diff-1223) a ladder of the elements with paths and the runs between them, each a subslice, the last first
             (open-drop-for-array [d t]
-              (when (get-in md [:paths (:path d) :first-child])
-                (throw (ex-info "passes: an open drop of" {:what "an open drop of an array with an element moved out"})))
+              (if-let [parts (when-not shim? (seq (array-parts d (array-len t))))]
+                (let [[succ unwind] (ladder-bottom d)] (first (drop-ladder d (if (= tc/*fault* "rf-array-order") (vec parts) (vec (reverse parts))) succ unwind)))
+                (array-as-slice d t)))
+            (array-parts [d n]
+              (when (and n (get-in md [:paths (:path d) :first-child]))
+                (let [at (fn [e] (mk-place (place-local (:place d)) (conj (vec (place-proj (:place d))) e)))
+                      run (fn [a b] (when (< a b) [[(at (list 'subslice a b false)) nil]]))
+                      kids (for [i (range n) :let [c (child-matching (:path d) #(and (= "cindex" (k %)) (= i (second %))))] :when c] [i c])]
+                  (when (seq kids)
+                    (vec (concat (mapcat (fn [[p _] [i c]] (concat (run (inc p) i) [[(at (list 'cindex i n false)) c]])) (cons [-1 nil] kids) kids)
+                                 (run (inc (first (last kids))) n)))))))
+            (array-as-slice [d t]
               (let [apt [:ptr true t] spt [:ptr true [:slice (second t)]]
                     ap (new-temp! apt) sp (new-temp! spt)
                     sb (open-drop-for-slice (assoc d :place (mk-place sp [(list 'deref)])) (second t))]

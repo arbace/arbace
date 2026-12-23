@@ -15,7 +15,7 @@
           *fuzz* cfl~= equivalent-expansion? windows? embedded? pb? mkfile $record->vector patch-exec-path $cat_flush find-source retry-for-spurious)
   (import (except (rnrs) with-output-to-file) (rnrs mutable-pairs) (only (psyntax system $all) watchdog r7rs-write)
           (only (chezscheme) cfl-real-part cfl-imag-part gensym? box? unbox pretty-print with-output-to-file machine-type
-                csv7:record-type-field-names csv7:record-field-accessor source-directories))
+                csv7:record-type-field-names csv7:record-field-accessor source-directories fxvector? flvector?))
 
   (define == eqv?)
   (define fl~=
@@ -63,6 +63,10 @@
               ((bytevector? x) (and (bytevector? y) (bytevector=? x y)))
               ((vector? x) (and (vector? y) (= (vector-length x) (vector-length y))
                                 (let loop ((i 0)) (or (= i (vector-length x)) (and (e? (vector-ref x i) (vector-ref y i)) (loop (+ i 1)))))))
+              ;; scheme-display-1223: fxvectors and flvectors, types of their own, element by element as eqv? (Chez's mat.ss;
+              ;; cptypes.ms's cptypes-null-vectors 12 to 14: #vfl(+nan.0) equivalent to itself, #vfl(0.0) not to #vfl(-0.0))
+              ((fxvector? x) (and (fxvector? y) (equal? x y)))
+              ((flvector? x) (and (flvector? y) (equal? x y)))
               ((box? x) (and (box? y) (e? (unbox x) (unbox y))))
               (else #f)))
       (or (e? x y)

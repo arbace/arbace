@@ -90,6 +90,10 @@
   [ln]
   (presumed-line (cx :line-map) ln))
 
+(def ^:dynamic *unjudged*
+  "An atom of a vector where a caller asks which static assertions were not judged (each the file, the line and the reason), or nil."
+  nil)
+
 (defn- err!
   "An error of the reference's that the checker diagnoses, at the presumed line of a main-file form (item 406: a `#line`
   applied, as gcc's diagnostics are; *line* itself stays raw, as the forms' lines and the __extension__ lines are)."
@@ -1552,6 +1556,12 @@
                            (vm-recover t))
                        t)
                    bits (when (contains? mm :c/bits) (:v (binding [*line* (or (:line mm) *line*)] (exi (:c/bits mm)))))
+                   ;; F1 (crops-silent-2-1223): -funsigned-bitfields makes a bit-field of an integer type unsigned unless its
+                   ;; specifiers say signed or name a typedef declared signed (the read's :c/signed); _BitInt, _Bool and enumerations keep
+                   ;; theirs (gcc 15.2's c-decl.cc, grokdeclarator: INTEGER_TYPE alone)
+                   t (if (and (some? bits) (cx :unsigned-bitfields) (not (:c/signed mm)) (#{:int :long :llong :int128 :char :schar :short} (:k t)))
+                       (let [u (unsigned-of (unq t))] (if (:q t) (assoc u :q (:q t)) u))
+                       t)
                    as (attrs-of mm :c/attrs :c/after-attrs :c/decl-attrs)
                    ;; K3-D5: packed after an enumeration's `}` is the enumeration's (*enum-post*), not the member's
                    ep (and (enum-def-form? (spec-base (if (= 'c/base (:tag mm)) *base-form* (:tag mm))))
@@ -1936,10 +1946,13 @@
                (not (#{:dec32 :dec64 :dec128 :dec64x} (:k at))) (not (converted-effect? a {:k k})))
       (let [x (double v)
             [rv rld] (case k
-                       :float [(Math/rint (double (float (if (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld) x)))) nil]
+                       ;; (an integer is converted once to the parameter's type, never by way of a double: fault-classes-1223)
+                       :float [(Math/rint (double (float (cond (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld)
+                                                               (integer? v) (.floatValue (biginteger v)) :else x)))) nil]
                        :ldouble (if (or (Double/isNaN x) (Double/isInfinite x))
                                   [x nil]
-                                  (let [^java.math.BigDecimal bd (if (instance? java.math.BigDecimal ld) ld (java.math.BigDecimal. x))
+                                  (let [^java.math.BigDecimal bd (cond (instance? java.math.BigDecimal ld) ld (integer? v) (java.math.BigDecimal. (biginteger v))
+                                                                       :else (java.math.BigDecimal. x))
                                         q (.setScale bd 0 java.math.RoundingMode/HALF_EVEN)]
                                     [(if (zero? (.signum q)) (Math/copySign 0.0 x) (.doubleValue q)) q]))
                        [(Math/rint x) nil])]
@@ -4025,10 +4038,8 @@
           (catch Exception _ nil))))))
 
 (defn- check-init
-  "An initializer's expressions checked (its values' types are the object's, converted). `et`, the element type of a
-  one-dimensional array of scalars, has the plain elements converted as an initialization (nullptr_t's rules, CS141)."
-  ([init] (check-init init nil))
-  ([init et]
+  "An initializer's expressions checked, each one's result put in *init-results*; list-conv! converts them to what they initialize."
+  [init]
   (cond
     (and (seq? init) (= 'init (first init)))
     (doseq [e (rest init)]
@@ -4044,10 +4055,9 @@
                                              (cond (keyword? d) nil
                                                    (vector? d) (doseq [x d] (idx! x))
                                                    :else (idx! d))))
-        (and et (not (seq? e))) (let [r (ex e)] (ptr-conv! et r "initialization") (when *init-results* (.put ^IdentityHashMap *init-results* e r)) r)
         :else (check-init e)))
     (and (seq? init) (= 'c/embed (first init))) nil
-    :else (let [r (ex init)] (when *init-results* (.put ^IdentityHashMap *init-results* init r)) r))))
+    :else (let [r (ex init)] (when *init-results* (.put ^IdentityHashMap *init-results* init r)) r)))
 
 (defn- unq*
   "A type without the qualifiers at its top (and, for an array, on its elements)."
@@ -4074,14 +4084,40 @@
     (= ctx "return") (str "returning " (tstr st) " from a function with return type " (tstr dt))
     :else ctx))
 
+(defn- misfit
+  "gcc's words where no conversion as assignment is from the type `st` (decayed) to `dt` in `ctx`, neither a qualified type (6.5.17.2p1;
+  convert_for_assignment's end): a structure or union to or from anything but its own type, a pointer to or from a floating type, a
+  void value; nil where there is one, or where the types are not told apart here (a vector's, nullptr_t's)."
+  [^String ctx dt st rs]
+  (let [kd (:k dt) ks (:k st)
+        no? (cond
+              (or (#{:invalid :vector :void :fn} kd) (#{:invalid :vector :nullptr nil} ks)) false
+              (= :void ks) :void
+              (or (record-type? dt) (record-type? st))
+              (not (or (and (record-type? dt) (:builtin-call rs) (int-type? st)) ; a builtin whose type is not known here
+                       (and (record-type? dt) (record-type? st) (compatible? dt st))
+                       ;; an argument for a transparent union: a member's (GNU)
+                       (and (= :union kd) (or (:transparent dt) (some-> ^HashMap (:rec dt) (.get :transparent))))))
+              :else (or (and (ptr-type? dt) (or (float-type? st) (complex-type? st)))
+                        (and (ptr-type? st) (or (float-type? dt) (complex-type? dt)))))]
+    (cond
+      (= :void no?) "void value not ignored as it ought to be"
+      (not no?) nil
+      (= ctx "initialization") (if (record-type? dt) "invalid initializer"
+                                 (str "incompatible types when initializing type '" (tstr dt) "' using type '" (tstr st) "'"))
+      (= ctx "assignment") (str "incompatible types when assigning to type '" (tstr dt) "' from type '" (tstr st) "'")
+      (= ctx "return") (str "incompatible types when returning type '" (tstr st) "' but '" (tstr dt) "' was expected")
+      :else (str/replace ctx #"^passing argument" "incompatible type for argument"))))
+
 (defn- ptr-conv!
-  "6.5.17.2 / 6.5.2.2 / 6.8.7.4: the pointer result `rs` converted to the pointer type `dst` in `ctx` (assignment,
-  initialization, argument or return): gcc 14+ gives an error for pointee types that are not compatible (types of
+  "6.5.17.2 / 6.5.2.2 / 6.8.7.4: the result `rs` converted to the type `dst` in `ctx` (assignment,
+  initialization, argument or return): no conversion at all (misfit) is an error; of a pointer's to a pointer type gcc 14+ gives an error for pointee types that are not compatible (types of
   one integer class differing in signedness are only a warning), and a pedwarn for a discarded qualifier."
   [dst rs ctx]
   (let [dt (unq dst) st (decay (unq (:t rs)))]
     ;; C23 6.3.2.4 (nullptr_t): to a pointer or bool from nullptr_t, to nullptr_t from nullptr_t or a null pointer constant only
     (cond
+      (misfit ctx dt st rs) (err! (misfit ctx dt st rs))
       (and (= :nullptr (:k st)) (not (#{:ptr :nullptr :bool :invalid :vector} (if (= :enum (:k dt)) (:k (enum-under dt)) (:k dt)))))
       (err! (str "incompatible types when converting nullptr_t to " (tstr dt) " in " ctx))
       (and (= :nullptr (:k dt)) (not (#{:nullptr :invalid} (:k st))) (not (null-const-npc? rs)))
@@ -4114,6 +4150,38 @@
           ;; pointers to tagged types of one tag with other contents: gcc's pedwarn of C23's tag compatibility
           (cx :permissive) nil
           :else (err! (str ctx ": incompatible pointer type " (tstr st) " to " (tstr dt))))))))
+
+(defn- only-arith?
+  "Whether every scalar in the type t is arithmetic."
+  [t]
+  (let [t (unq t)]
+    (case (:k t)
+      (:array :vector) (only-arith? (:of t))
+      (:struct :union) (every? #(only-arith? (:t %)) (when (:rec t) (.get ^HashMap (:rec t) :members)))
+      (arith-type? t))))
+
+(defn- list-conv!
+  "Each value of the braced initializer `init` converted to the type of the scalar it initializes in an object of type t (C23
+  6.7.11p13 and p23: as by assignment), by the walker: `{ u }` of a structure's own type u gives its first member the whole u, which
+  no int takes (c-static-init-1223: the member had u's address). rs has check-init's results. A list whose values and scalars are all
+  arithmetic has nothing to ask, and one the walker cannot follow, or with a range past 65,536 elements, is left to the builder."
+  [t init ^IdentityHashMap rs]
+  (letfn [(plain? [e] (not (or (keyword? e) (and (seq? e) (#{'at 'init 'c/embed} (first e))))))
+          (any [f x] (some (fn [e] (cond (plain? e) (f e) (and (seq? e) (= 'init (first e))) (any f e))) (rest x)))
+          (iv [x] (let [v (:v (exi x))] (when (integer? v) v)))
+          (wide? [x] (some (fn [e] (when (seq? e)
+                                     (case (first e)
+                                       at (some #(and (vector? %) (let [a (iv (first %)) b (iv (second %))] (or (nil? a) (nil? b) (< 65536 (- b a))))) (rest e))
+                                       init (wide? e)
+                                       nil)))
+                           (rest x)))]
+    (when (and (any (fn [e] (when-let [r (.get rs e)] (or (not (arith-type? (unq (:t r)))) (not (only-arith? t))))) init)
+               (not (wide? init)))
+      (doseq [[op _ dt v] (try (first (init-walk t init {:vtype (fn [x] (:t (.get rs x))) :ival iv :flex (atom 0)}))
+                               (catch arbace.lang.ExceptionInfo e (when-not (:c/iw (ex-data e)) (throw e))))
+              :when (#{:store :bits} op)
+              :let [r (.get rs v)] :when r]
+        (binding [*line* (or (:line (meta v)) *line*)] (ptr-conv! dt r "initialization"))))))
 
 (defn- assign-check [rl rr]
   (when (and (:lv rl) (contains? (quals (:t rl)) :const) (not (:init rl)))
@@ -4483,7 +4551,7 @@
                                cx? (:constexpr (meta f))
                                t (binding [*tag-context* (if cx? "'constexpr' compound literal" *tag-context*)] (parse-type tf))
                                _ (when cx? (constexpr-object-check! t))
-                               rs (when cx? (IdentityHashMap.))
+                               rs (if cx? (IdentityHashMap.) (or *init-results* (IdentityHashMap.)))
                                _ (when (and (empty? els) (= :array (:k t)) (nil? (:n t)) (not (:vla t)))
                                    (err! "array of unknown size with empty initializer"))
                                t (if (and (= :array (:k t)) (nil? (:n t)))
@@ -4493,10 +4561,12 @@
                                               (not (and (seq? (first els)) ('#{init at c/embed} (first (first els))))))
                                      (first els))
                                ;; queue 854: c-parser.cc's start_init of a compound literal (global_bindings_p (), static or constexpr)
-                               r1 (binding [*auto-init* (if cx? true *auto-init*) *init-results* (or rs *init-results*)
+                               r1 (binding [*auto-init* (if cx? true *auto-init*) *init-results* rs
                                             *in-init* (boolean (or (file-scope?) (:static (meta f)) cx?))]
                                     (if one (check-init one) (do (check-init (apply list 'init els)) nil)))
-                               _ (when rs (when (and one r1) (.put rs one r1)) (constexpr-walk! t (apply list 'init els) rs))]
+                               _ (when (and one r1) (.put rs one r1))
+                               _ (list-conv! t (apply list 'init els) rs)
+                               _ (when cx? (constexpr-walk! t (apply list 'init els) rs))]
                            (when (vla? t) (err! "compound literal has variable size"))
                            ;; queue 884 (after-tag 271, g-complit.c): a compound literal in a block is automatic, its flexible array
                            ;; member given an initializer refused as an object's is (gcc 15.2's run)
@@ -4983,10 +5053,8 @@
                       ;; brace elision: an expression for an array of scalars initializes its first element (`{ v115.c }`)
                       (let [mt (unq (:t m))]
                         (when (and (= :array (:k mt)) (not (#{:struct :union :array} (:k (unq (:of mt))))) (not (string? e)))
-                          (ptr-conv! (:of mt) (.get rs e) "initialization")
                           (constexpr-scalar! (:of mt) e (.get rs e))))
-                      (do (ptr-conv! (:t m) (.get rs e) "initialization")
-                          (constexpr-walk! (:t m) e rs)
+                      (do (constexpr-walk! (:t m) e rs)
                           (recur (next els) (if (= :union (:k ut)) (count ms) (inc i)))))))))))
         :array
         (when-not (#{:struct :union :array} (:k (unq (:of ut))))
@@ -5350,16 +5418,14 @@
         (when (and (:static m) (not (file-scope?)) (not= :fn (:k (unq t))))
           (inline-static! n (if (:constexpr m) (qual t :const) t)))
         (when has-init
-          (let [rs (when (:constexpr m) (IdentityHashMap.))
+          (let [rs (IdentityHashMap.)
                 r (binding [*auto-init* (if (:constexpr m) true *auto-init*) *underspec* (if (:constexpr m) n *underspec*)
-                            *init-results* (or rs *init-results*)
+                            *init-results* rs
                             ;; queue 854: c-parser.cc's start_init (TREE_STATIC (d) || constexpr): gcc's in_init
                             *in-init* (boolean (or (file-scope?) (:static m) (:constexpr m)))
                             ;; queue 814 (review 814's H1, ported at the merge): gcc's require_constant, static storage or constexpr
                             *static-init* (boolean (or (file-scope?) (:static m) (:thread_local m) (:constexpr m)))]
-                    (if (and (seq? init) (= 'init (first init))) (do (check-init init (let [ut (unq t)]
-                                                                                        (when (and (= :array (:k ut)) (let [k (:k (unq (:of ut)))] (or (int-type? (unq (:of ut))) (#{:float :double :ptr :nullptr} k))))
-                                                                                          (unq (:of ut))))) nil) (ex init)))
+                    (if (and (seq? init) (= 'init (first init))) (do (check-init init) (list-conv! t init rs) nil) (ex init)))
                 _ (when r (binding [*line* (or (and (seq? init) (:line (meta init))) (:c/init-line (meta f)) *line*)] (ptr-conv! t r "initialization")))
                 ;; item 382 (decision 86, gcc 15.2's answers data/885w v99, v100): a static or file-scope object's initializer
                 ;; whose value hides a side effect (:eff, `__imag__ vd` of a volatile vd: build_unary_op's omit_one_operand keeps
@@ -5388,7 +5454,7 @@
                     (when (and (not (file-scope?)) (:static m) (not (:constexpr m)) (auto-complit-address? t init))
                       (err! "initializer element is not constant")))
                 _ (when (:constexpr m) (constexpr-check! t init r))
-                _ (when rs (when r (.put rs init r)) (constexpr-walk! t init rs))
+                _ (when (:constexpr m) (when r (.put rs init r)) (constexpr-walk! t init rs))
                 ;; c-tails: a constexpr union's initialized member, the only one a constant expression may read
                 _ (when (and (:constexpr m) (= :union (:k (unq t))) (:rec (unq t)))
                     (let [ms (.get ^HashMap (:rec (unq t)) :members)
@@ -5634,7 +5700,10 @@
                                                  "underspecified object declaration" *tag-context*)]
                          (with-post tf (let [d (first ds)] (when (and (seq? d) (next d)) (meta (second d)))) (parse-type tf)))]
                 (binding [*base* bt] (doseq [d ds] (check-decl d))))
-      c/static-assert (let [[_ e] f r (exi e)]
+      c/static-assert (let [[_ e] f errs (.size ^ArrayList (cx :errors)) r (exi e)]
+                        ;; (fault-classes-1223: one whose value this reading does not compute had been taken as true without a word)
+                        (when (and *unjudged* (nil? (:v r)) (= errs (.size ^ArrayList (cx :errors))))
+                          (swap! *unjudged* conj (str (cx :file-name) ":" (if *unit* *line* (presumed *line*)) ": static assertion not judged: its condition has no value here")))
                         (if (and (integer? (:v r)) (zero? (:v r)) (not= :nullptr (:k (unq (:t r)))) (not (cx :exec-charset))) (err! "static assertion failed")))
       c/declare-specs (do (when (:c/bad-specs (meta f)) (err! (bad-specs-msg (meta f))))
                           (when (:constexpr (meta f)) (err! "'constexpr' in empty declaration"))
@@ -5952,19 +6021,19 @@
   {:std std :scopes (ArrayList.) :errors (ArrayList.) :annot nil :annotating (atom false)
    :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :obj-defined (HashSet.)
    :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :asm-names (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
-   :unsigned-char (:unsigned-char opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
+   :unsigned-char (:unsigned-char opts) :unsigned-bitfields (:unsigned-bitfields opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
    :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)})
 
 (defn check-unit
   "Checks a read (arbace.repr.c/read-c's {:forms :units}) at the standard `std` (a keyword), the
   builtins' forms `builtins` declared first: {:errors [...] :items [[line [annotation...]] ...]} (the
   items when `annotate`)."
-  [rd std builtins & {:keys [annotate ldouble-size unsigned-char results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive no-implicit-int compile]}]
+  [rd std builtins & {:keys [annotate ldouble-size unsigned-char unsigned-bitfields results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive no-implicit-int compile]}]
   (let [rd (update rd :forms scope-labels) ; a block's own labels by name (ci's check-read did it: the same forms again)
-        c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
+        c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :unsigned-bitfields unsigned-bitfields :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
                                       :permissive permissive :no-implicit-int no-implicit-int :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset :results results})
                  :units (into {} (for [[k u] (:units rd)] [(str k) u]))
-                 :line-map (:line-map rd)
+                 :line-map (:line-map rd) :file-name (second (:file-form rd))
                  :results (when results (IdentityHashMap.)))
         items (ArrayList.)]
     (binding [*cx* c]

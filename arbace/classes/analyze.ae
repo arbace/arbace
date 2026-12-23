@@ -1852,15 +1852,13 @@
                   :neg (- a) :inc (inc a) :dec (dec a) nil)))
     (catch ArithmeticException _ nil)))
 
-(defn- analyze-arith [actx opname arg-nodes]
+(defn- analyze-arith* [actx opname arg-nodes]
   (let [[family op] (arith-ops opname)
         nodes (mapv unboxed arg-nodes)
         types (map :type nodes)
         unary? (#{:neg :inc :dec :not} op)
         _ (when-not (= (count nodes) (if unary? 1 2))
-            (if (and (= family :exact) (#{:add :mul} op) (not= 2 (count nodes)))
-              nil
-              (fail (str opname " takes " (if unary? 1 2) " operand(s) in class bodies"))))
+            (fail (str opname " takes " (if unary? 1 2) " operand(s) in class bodies")))
         _ (doseq [n nodes]
             (when-not (t/numeric? (:type n))
               (fail (str "Operand of " opname " has non-primitive type " (pr-str (:type n))
@@ -1892,10 +1890,20 @@
     (when (and (= family :exact) (#{:div :rem} op) (= t "D"))
       (fail (str opname " on doubles is not Java arithmetic; use unchecked-divide/remainder")))
     (if (every? #(= :const (:op %)) ops)
-      (if-let [v (and (not= family :exact) (fold-arith t op (:val (first ops)) (:val (second ops))))]
+      ;; (fault-classes-1223: a double's `+`, `-` and `*` too, which never overflow: left to the Go build, `(+ 0.1 0.2)` was two untyped
+      ;; constants, added exactly, 0.3)
+      (if-let [v (and (or (not= family :exact) (= t "D")) (fold-arith t op (:val (first ops)) (:val (second ops))))]
         (const-node t v)
         {:op :arith :family family :o op :args ops :type t})
       {:op :arith :family family :o op :args ops :type t})))
+
+(defn- analyze-arith
+  "An arithmetic operation's node; `+` and `*` of more than two operands nested to the left, as Clojure's (fault-classes-1223: the third
+  operand and those after it had been dropped without a word)."
+  [actx opname arg-nodes]
+  (if (and (#{"+" "*"} opname) (> (count arg-nodes) 2))
+    (reduce #(analyze-arith* actx opname [%1 %2]) arg-nodes)
+    (analyze-arith* actx opname arg-nodes)))
 
 (defn- analyze-conversion [actx to arg checked? & [node]]
   (let [n (unboxed (or node (analyze actx arg)))

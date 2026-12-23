@@ -1103,6 +1103,54 @@ Read and printed (the whole language but named-module interfaces, CP1) and not e
 - **Reflection, contracts, `std::execution`** (GCC 15 has none) and C++26 features beyond what `-std=c++2c` of the
   oracle accepts: the dialect is data.
 
+### 15.1 Answered wrongly in compiled C++, without a word
+
+**Access in a substitution** ([temp.deduct.general]/8, [class.access.general]/4; fault-classes-1223, not cured). Where a program asks by a
+decltype or a trait whether an expression is well-formed, the code generator does not judge access, so a private or protected member
+counts as usable. g++ 15.2 prints 8 for this program, the compiled one 1:
+
+```cpp
+class P { P(int) {} public: P() {} };
+template <class A, class = decltype(A(1))> char f(int);   // P(int) is private: a substitution failure
+template <class A> long f(...);
+int main() { printf("%d\n", (int)sizeof(f<P>(0))); }
+```
+
+The checker (`arbace.repr.cpp.diag`) judges it; it alone keeps the friend declarations the judgment needs. Deleted functions,
+missing members, rvalues and const operands are judged in both.
+
+**Other operands of a substitution** (the review of fault-classes-2-1223: 308 rows, `X` over a type `A` in `decltype(X)`; 48 answered
+wrongly, the 260 right ones `test/cpp/codegen/expression-operands.cpp`). Eleven are access, above. Counted as well-formed and not so:
+
+- a type formed of `A` that does not exist: `A *` and `A[2]` of a reference, `A &` of void, a function returning a function or an array,
+  `A *` and `A &` of a function type with a cv-qualifier, `int A::*` of a type that is no class;
+- `sizeof` of void, of an incomplete class, of a function and of an array of unknown bound;
+- `(A)0`, `static_cast<A>(0)`, `A(1)` and `A{1}` for `A` = `int &`, `A{1}` for a pointer and for an unscoped enumeration, `new A` of a
+  const int and of an array of unknown bound, `A{}` of a class with a reference or const member left without an initializer;
+- `static_cast` from a pointer to an integer or to an unrelated pointer, `reinterpret_cast` to an integer from an integer type or a
+  double, `const_cast` to a reference to another type;
+- `x[0]` of an int, of a `void *` and of a pointer to an incomplete class, `+ 1` to the last, `++` of an array, `&x.b` of a bit-field,
+  `delete` of a pointer to function;
+- a call that returns a class by value, its result discarded in a requirement, where the class is incomplete or its destructor deleted;
+- a cast that drops a qualifier: `static_cast<int (*)[3]>` of a `const int (*)[3]`, and a non-const member called on
+  `static_cast<const B &>(d)` of a derived `d`, whose const is lost; `new H{t}` and `new H(1)` of an aggregate `H` whose member's
+  destructor is deleted;
+- three `new` of a `T` whose destructor is deleted, where a temporary `T` or an array is made: `new T{x}` with a constructor of
+  `std::initializer_list<T>`, `new T({x})` with a constructor template, `new T[2]{c, c}` where `c` converts to `T` by a function.
+
+What only names a reference or a pointer to a class makes no object of it, and is judged so (`test/cpp/codegen/named-types.cpp`).
+
+The reverse, `A{1}` of an array type, counts as ill-formed and is not. `__is_constructible(D, B)`, where D inherits the constructors
+of its base B, is 1 and should be 0 ([over.match.funcs.general]/8): D's implicit copy constructor is chosen.
+Traits still wrong, as they were (`<type_traits>` against g++ 15.2): `__is_trivially_copyable` is 0 for a class whose copy constructor
+is deleted and whose move is defaulted, and for one with a deleted destructor (g++: 1); `__is_constructible(T)` is 1 for a class with a
+deleted destructor, and `__is_constructible(int[2], int)`, C++20's parenthesized aggregate, is 0.
+
+**Alignments.** A `#pragma pack` written in a header is not seen, in the header or after it (`pack(push, 1)` in one header and
+`pack(pop)` in another: 8 bytes for g++'s 5); one written in the main file holds in the headers it includes. A member less aligned than its
+type, by packed, `#pragma pack` or a typedef's lower `aligned`, is refused by name, as is an enumeration with an alignment of its own;
+`__attribute__((packed))` is refused so even where every member lies at a multiple of its alignment.
+
 ## 16. Coverage
 
 The language, clause by clause (ISO/IEC 14882:2024 clause 5 to 15 and annex A), against the forms; "form" means §6-§9 of

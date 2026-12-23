@@ -1,0 +1,62 @@
+# hs-prim-1223: hsi's primops against GHC 9.14.1's primops.txt.pp (compiler/GHC/Builtin/primops.txt.pp, the crop's pinned source tree)
+# Columns: family, operation, corner, GHC's rule (primops.txt.pp:LINE), hsi's line (go/arbace/hs/FILE.ae:LINE, the same in the printed .go), verdict.
+# Verdicts: agree (the rule is defined and hsi computes it); judge (a defined answer the docs leave to the code generator, or one
+# constant folding may give otherwise: judged by main's -O0 and -O1 lines of the program named); unasked (undefined or unspecified
+# by primops.txt.pp: no program asks it, hsi's answer is recorded only).
+# The compiled road: aot.ae's aotInline writes +# -# *# andI# orI# xorI#, the Int#/Word#/Double# comparisons, plusWord# minusWord#
+# timesWord# and# or# xor#, +## -## *## /##, negateInt#, chr#, ord#, negateDouble#, int2Double# inline (Go's wrapping and IEEE
+# operations: the same answers as prim_scalar.ae's); every other primop runs prim_*.ae's function there too (PrimE.Pure). The one
+# second rule of a primop is compile.ae:374's for min/maxDouble#/Float#: a literal operand put second, as GHC's NCG's minsd. Cmm
+# (cmm.ae's MachOps, for the libraries' and the RTS's hand-written Cmm) has its own: MO_S_MulMayOflo exact 0/1 at any width,
+# MO_S_Quot/Rem of -1 defined (wrap, 0), MO_F_Min/Max minsd's, MO_FS_Truncate cvttsd2si's indefinite integer.
+family	operation	corner	GHC's rule	hsi	verdict
+int	mulIntMayOflo#	the value returned	735: "non-zero if there is any possibility"; zero only when sure; only zero/non-zero promised	prim_scalar.ae:204: exactly 0 or 1 (bits.Mul64's high word against the low's sign)	zero against non-zero asked; the value is not (735 promises none; GHC prints -1, hsi 1: built as recommended, not ruled by the user)
+int	mulIntMayOflo#	small operands, product fits	735: "make an effort to create the correct answer for small args"	204: 0	agree if GHC prints 0 (PrimInt.hs)
+int	timesInt2#	(# needed, hi, lo #)	728: needed 0# when hi is lo's sign extension, else 1#	prim_scalar.ae:220: 0/1, bits.Mul64 signed	agree (PrimInt.hs "timesInt2")
+int	addIntC#, subIntC#	overflow flag	802, 811: "nonzero on overflow"	186, 195: 0 or 1	zero against non-zero asked; the value is not (802, 811)
+int	quotInt#, remInt#, quotRemInt#	signs	759, 775: truncation (C's)	156, 182: Go's / and %, truncation	agree (PrimInt.hs "quotRem")
+int	quotInt#	divisor 0; minBound by -1	759: "undefined if the second argument is zero"; minBound/-1 overflows	156: Go panics on 0 (hsi's own raise); MinInt64/-1 = MinInt64	unasked
+int	negateInt#	minBound	796: no rule (two's complement)	Go's -x: minBound	agree (PrimInt.hs "negate min")
+int	uncheckedIShiftL#, RA#, RL#	shift 0..63	865: defined in 0..word size-1	161-163: y&63, Go's shifts	agree (PrimInt.hs "shifts")
+int	uncheckedIShiftL# and kin	shift outside 0..63	865: "undefined"	161: masked by 63	unasked
+word	addWordC#, subWordC#	carry	885, 892: "nonzero on overflow"	275, 279: 0 or 1	zero against non-zero asked; the value is not (885, 892)
+word	plusWord2#, timesWord2#	(# hi, lo #)	898, 911	283, 287: bits.Add64, bits.Mul64	agree (PrimInt.hs)
+word	quotRemWord2#	high < divisor	928: "Requires that high word < divisor"	295: bits.Div64 (panics otherwise)	agree inside the rule (PrimInt.hs); outside unasked
+word	word2Double#, word2Float#, int2Double#, int2Float#	rounding of 2^63+1, 2^64-1, 2^24+1	860, 847: IEEE round to nearest	Go's conversions (round to nearest)	agree (PrimInt.hs "conv")
+sized	intToInt8#..intToInt32#, wordToWord8#..	an Int#/Word# outside the width	284 ff.: the low bits (narrowing)	prim_scalar.ae:338-436: sext/zext of every result and operand	agree (PrimSized.hs)
+sized	plusInt8# etc.	wrap	298 ff.	338-436: results narrowed	agree (PrimSized.hs)
+sized	quotInt8#, remInt8# etc.	signs; minBound by -1	298: CanFail; by zero and minBound/-1 as Int#'s	inputs narrowed, Go's / %	agree (PrimSized.hs, -1 divisor left out); by zero unasked
+sized	uncheckedShiftRLInt8# etc.	a negative IntN shifted right logically	316: logical within the width	371-372: zext to the width, then >>, then sext	judge (PrimSized.hs "i8 (-1,2,63)", "lit Int8 shiftRL -1 1")
+sized	shifts at or past the width	-	316: undefined	&63 then narrowed	unasked
+bits	popCnt8#/16#/32#	bits above the width	963 ff.: "in the lower 8 bits"	prim_scalar.ae:307: zext then OnesCount64	agree (PrimBits.hs)
+bits	clz8#..clz#, ctz8#..ctz#	zero; bits above	1045, 1056: "in the lower 8 bits"; of 0 the width (Data.Bits)	308, 311: zext; width for 0	agree (PrimBits.hs)
+bits	pdep8#..pdep#	bits above in source and mask	974: "deposit bits to lower 8 bits"	318: zext(pdep(src, mask)) (= pdep(src, mask&0xff))	agree (PrimBits.hs)
+bits	pext8#..pext#	bits above in the mask	1010: "extract bits from lower 8 bits"	319: pext(src, zext(mask))	agree (PrimBits.hs)
+bits	byteSwap16#, byteSwap32#	result's bits above the width	1067, 1070: "The higher bytes are undefined" (defined_bits)	320-327: zero	unasked (PrimBits.hs masks them)
+bits	byteSwap16#/32#	the low bytes	1067: swap the lower 16 bits	320: ReverseBytes64(zext)>>(64-bw)	agree (PrimBits.hs)
+bits	bitReverse8#/16#/32#	result's bits above the width	1078-1084: defined_bits 8/16/32: undefined	322: bitReverse16# = hsBitrev16 (gcc's hs_bitrev16's upper bits), the others zero	unasked (PrimBits.hs masks them)
+bits	bitReverse64#, bitReverse#, byteSwap64#, byteSwap#	full word	1087 ff.	Reverse64, ReverseBytes64	agree (PrimBits.hs)
+float	double2Int#, float2Int#	in Int#'s range	1171, 1349: truncation	prim_scalar.ae:518, 601: f2i, cvttsd2si's	agree (PrimFloat.hs)
+float	double2Int#, float2Int#	NaN, infinities, out of range	1171: "Results are undefined"	518: minBound (cvttsd2si's indefinite integer)	unasked
+float	decodeDouble_2Int#	0.0, -0.0	1273: sign -1 or 1, mantissa hi/lo, exponent	522: (1, 0, 0, 0) for both zeros	the sign not asked: undefined (GHC printed a different word each run, 1273 says nothing of a zero); the rest (0, 0, 0) asked
+float	decodeDouble_2Int#, decodeDouble_Int64#, decodeFloat_Int#	denormals, the largest, Inf, NaN	1273, 1281, 1450: "Convert to integer(s)"	522, 526, 605: denormals normalised; Inf/NaN as their bits (exponent 972, the implicit bit set)	judge (PrimFloat.hs)
+float	float2Double#	NaN payload, signalling NaN	1448: no rule	602: Go's conversion (the hardware's, quieting)	judge (PrimFloat.hs "float2Double"; -O1 folding)
+float	double2Float#	ties, overflow, underflow, NaN	1176: no rule (IEEE round to nearest even)	519: Go's float32(x)	judge (PrimFloat.hs "double2Float")
+float	fmaddDouble# .. fnmsubDouble#, Float's	signed zeros; fused rounding	1468-1529: fmadd x*y+z, fmsub x*y-z, fnmadd -x*y+z, fnmsub -x*y-z, one rounding	530-533, 610-613: math.FMA(-x, y, ±z), fmaf	judge (PrimFloat.hs "fma": fnmadd's zero signs)
+float	minDouble#, maxDouble#, Float's	NaN or equal zeros	1133, 1141, 1315: "it is unspecified which one is returned"	481: minsd's (the second operand), compile.ae:374 a literal second	unasked
+float	minDouble# etc.	ordinary operands	1133: the minimum	481	agree
+float	negateDouble#, fabsDouble#, sqrtDouble#	zeros, NaN signs	1167, 1169: none	499-500: Go's -x, math.Abs, math.Sqrt	judge (PrimFloat.hs "negate/fabs/sqrt")
+char	chr#	above 0x10FFFF, negative	841: no rule	prim_scalar.ae:172: identity (no check)	judge (PrimChar.hs)
+char	gtChar# etc.	such a Char#	259: none	436: unsigned comparison of the words	judge (PrimChar.hs)
+char	writeWideCharArray#, writeCharArray#	such a Char#	AccessOps: 32 bits, 8 bits	prim_mem.ae's elems: 4 bytes, 1 byte, little endian	judge (PrimChar.hs "wide/narrow")
+bytes	copyMutableByteArray#	overlapping, both ways	2133: "The regions are allowed to overlap"	prim_mem.ae:174: Go's copy (memmove)	agree (PrimBytes.hs)
+bytes	copyByteArray#, copyMutableByteArrayNonOverlapping#	overlap	2118, 2148: must not overlap	174: memmove	unasked
+bytes	compareByteArrays#	the value	2102: "less than, equal to, or greater than zero"	prim_mem.ae:217: bytes.Compare, -1/0/1	the sign asked; the value is not (2102)
+bytes	compareByteArrays#	n = 0	2102	217: 0	agree (PrimBytes.hs)
+bytes	indexWord8ArrayAs*#	unaligned offsets	AccessOps: byte offsets, any alignment	prim_mem.ae:85: little endian by byte offset	agree (PrimBytes.hs)
+bytes	casIntArray#, casInt8..64Array#	the value returned	2273, 2284: "Returns the value of the element before the operation"	prim_mem.ae:225, 241: the old value (sign-extended per element)	agree (PrimBytes.hs)
+bytes	fetchAdd..NandIntArray#	the value returned	2328: "the value of the element before"	250-262: the old value	agree (PrimBytes.hs)
+bytes	shrinkMutableByteArray#	the size after, the content kept	2025: new size <= old	prim_mem.ae:138: sliced in place	agree (PrimBytes.hs)
+bytes	shrinkMutableByteArray#	a larger size	2025: must not (CanFail)	138	unasked
+bytes	resizeMutableByteArray#	grown: old content kept, size; the new bytes	2041: content copied over; the new bytes not promised	143: in place within capacity (new bytes zeroed) or a copy	agree for size and content (PrimBytes.hs); the new bytes unasked
+bytes	resizeMutableByteArray#	the old array after	2041: "shall not be accessed anymore"	143	unasked

@@ -1,11 +1,11 @@
 # arm64 on the flat dialect (undef-any-1223, doc/core/SPEC.md §47.5): musl's libc_start_init's shape, calls through a register to
-# functions of no argument while x1 has no defined value (FPSR read into it), beside an address-taken function of two (two, which
+# functions of no argument while x1 has no defined value (CNTVCT_EL0 read into it), beside an address-taken function of two (two, which
 # reads x1). The call is settled per target: init0 and init1 go on, two would trap by its name; nothing is refused.
 # exit: 7
 # judge: cpu
 	.text
 	.globl	_start
-_start:	mrs	x1, fpsr
+_start:	mrs	x1, cntvct_el0
 	bl	pickt
 	bl	pick0
 	mov	x9, x0
