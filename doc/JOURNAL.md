@@ -1974,3 +1974,28 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Proof:** amd64's step at the merged head on this processor: 107 judged, 0 failed; seven linked programs give 0 on it, three runs each. arm64 on its processor and riscv64 on its interpreter: every signal row and control, 0 failed. A program without signals lowers to the same text as before.
 - **Named limits:** a signal raised again carries `kill`'s siginfo (every signal there is one today); a handler sees x87's state as at its start, not the interrupted code's (to be refused by name or made right in the next slice).
 - **Owed for the final proofs:** asm-flat-arm64 and asm-flat-sample whole, once after threads (crs23-clone-1223) are in too.
+
+## 2026-12-23 12:05 UTC: Real programs as machine code, part 1 (mach-real-arm64-1223), and a reader's guide to the core (spec-guide-1223)
+
+- **Lua 5.4.4 and zlib as machine code on the core's evaluator** is the aim; this part is what the first try taught. A call that is its function's last instruction is taken not to come back (a compiler's call of a function that never returns, also before padding), and one that does come back traps by that name. Twelve records of arm64 got meanings; switch tables of bytes and halfwords are found.
+- **`bin/lib/core/mach-real`** runs a real executable's cases on the processor and on the evaluator and compares output, errors, status and the files left; it counts the reference bytes it compared, and a missing program or an empty reference is a fault. Its own processor side had never run the program: found by a second reader.
+- **Found at the merge:** the x87 program that fell through a call into another function now traps by name; its row says so.
+- **Proof:** arm64 on its processor 0 failed; amd64 at the merged head 110 judged, the two rows of that program cured and judged again (12 judged, 0 failed); riscv64's sample at the merged head 0 failed.
+- **Open, on their own branches:** arm64's FPSR as state (Lua's next refusal), the lowering written function by function (Lua's needs more than 8 GB), amd64's Lua and zlib.
+- **doc/core/GUIDE.md**, 182 lines: what the core is, a map of the SPEC, where the code lies, ten commands to run by hand, its words. Overtaken statements of SPEC.md and BACKEND-PILOT.md are marked "(since ...)", none rewritten.
+- **The guide's reader found main red in three light checks** (core-python-sample's record, one unit not canonical, one arm64 row): being cured on main-red-1223; the light ones will run at each landing from then on.
+
+## 2026-12-23 12:25 UTC: The native templates of both processors judged by the machines' tables (crs23-a9b-1223), and one unsafe block back (c2r-e0133-1223)
+
+- **Every template of the native emitters is a unit of machine code** whose instructions are given their meaning by the machine dialect's tables (SPEC §48): amd64 812 of 916 templates judged and arm64 869 of 944, 0 wrong; the rest listed with a reason. 32 of 32 planted faults found on each.
+- **Found by it:** arm64's executables made a signaling float NaN quiet at every load, store and argument in memory, where gcc's moves keep the bits. Cured (CRS23-A9-B13): only what computes may change a NaN's bits; `floatmoves.c` gives gcc's 60 lines on both processors.
+- **Left as is, named:** a float widened to a double keeps a signaling NaN, where gcc's conversion quiets it: it has no node of its own (given to op-corners-1223).
+- **c2r:** the pass that tidies printed Rust dropped the `unsafe` round `&raw mut page.0`, an over-aligned static's field (rustc's E0133); `c2r-objects-judge path` passes again, every planted fault refused.
+- **Owed for the final proofs:** the templates' whole run on both processors (weekly), `native-exe-sample` whole.
+
+## 2026-12-23 12:27 UTC: Random Clojure programs over every Clojure road (clj-diff-1223)
+
+- **What runs:** a generator of Clojure programs and a judge that holds four roads (the evaluator, the core, c2j's forms, the core emitter's) to the frozen jar's recorded lines: `bin/core-kernel clojure-diff`, a step of its own (`core-clojure-diff`, full tier, 3 GiB, 2 min 26 s). 42 kept programs: 39 equal, 3 known by name, 0 faults; 34 of 34 planted faults caught.
+- **Cured here:** a reify whose code stands twice in a unit is one class again (each object holds its own copy's bodies); a reify of an analysis the compiler gave up is no longer emitted; an integer constant past 64 bits is no `int`; a NaN constant reads back.
+- **Held for the user's word (clj-long-1223, 9d082878f7):** a primitive hint's conversions as the JVM's, in the three places together, as ruled for after the goal; it also makes the evaluator refuse a mismatched `recur`.
+- **Not run at the merge:** `clojure-sample` and `clojure-emit` whole: the first builds the runtime again (12 GB, over 20 minutes) and stands on the final proofs' list; c2j's text of 13 namespaces is main's byte for byte.
