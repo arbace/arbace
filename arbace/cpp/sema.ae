@@ -1114,6 +1114,11 @@
         ;; (cpp-read-tail3, the checker: [dcl.type.decltype]/1.2, an unparenthesized name of a non-type template parameter, its
         ;; type after deduction: a reference parameter's reference type, name-expr's :cx-nttp-ty)
         (and (checking?) (= "DeclRefExpr" (:kind n)) (:cx-nttp-ty x)) (:cx-nttp-ty x)
+        ;; (cpp-diff-1223, the code generator: an unparenthesized structured binding, its referenced type, [dcl.struct.bind]/3 and /5: the
+        ;; member's declared type when that is a reference, else the lvalue's own, qualifiers with it)
+        (and (not (checking?)) (= "DeclRefExpr" (:kind n)) (empty? (:qualifier n))
+             (= :binding (:e (first (lookup scope (str (get-in n [:referencedDecl :name])))))))
+        (let [mt (:mty (first (lookup scope (str (get-in n [:referencedDecl :name])))))] (if (abi/ref? mt) mt (abi/non-ref (:ty x))))
         (and (= "DeclRefExpr" (:kind n)) (= :var (:op x))) (:ty (var* (:id x)))
         ;; (cpp-tzdb: and a reference's, its declared reference type, not the referred object's -- var-node's deref of the
         ;; raw reference: a generic lambda's `auto&& __lhs` deduced from an lvalue, ranges' __make_comp_proj, `using _TL =
@@ -10048,7 +10053,7 @@
       (and (abi/ptr? to) (null-constant? e)) 2
       ;; (queue 518, the checker: [conv.ptr]/1, an integral null pointer constant to std::nullptr_t, a null pointer conversion
       ;; as to a pointer's, so `k(0)` for k(char*) and k(nullptr_t) is ambiguous: cpp0x/nullptr19.C)
-      (and (checking?) (= :nullptr (abi/bn to)) (abi/integral? from) (null-constant? e)) 2
+      (and (= :nullptr (abi/bn to)) (abi/integral? from) (null-constant? e)) 2 ; (the generator's too: cpp-diff-1223)
       (and (abi/ptr? to) (abi/ptr? from))
       (let [ft (:to from) tt (:to to)]
         (cond
@@ -10072,8 +10077,38 @@
       (and (= :bool (abi/bn to)) (abi/mptr? from)) 2
       :else nil)))
 
+(defn- merge-cv "`t` with the qualifiers of `a` and `b`." [t a b]
+  (cond-> (dissoc t :c :v) (or (:c a) (:c b)) (assoc :c true) (or (:v a) (:v b)) (assoc :v true)))
+
+(defn- similar-merge
+  "cpp-diff-1223: of two pointees that differ in qualifiers alone ([conv.qual]/2-3, similar types) their cv-combined type, const at
+  every level above one that differs; nil when they are not similar."
+  [a b]
+  (let [ua (abi/unq a) ub (abi/unq b)]
+    (cond (= ua ub) (merge-cv a a b)
+          (and (abi/ptr? ua) (abi/ptr? ub))
+          (when-let [m (similar-merge (:to ua) (:to ub))]
+            (cond-> (merge-cv (assoc ua :to m) a b) (or (not= m (:to ua)) (not= m (:to ub))) (assoc :c true)))
+          :else nil)))
+
+(defn- composite-ptr
+  "cpp-diff-1223: the composite pointer type of two pointer types ([expr.type]/4): one to void, one's class derived from the other's,
+  or similar ones; nil for none."
+  [a b]
+  (let [x (:to (abi/unq a)) y (:to (abi/unq b)) cx (class-id x) cy (class-id y)]
+    (cond (similar-merge x y) (abi/ptr (similar-merge x y))
+          (or (abi/void? (abi/unq x)) (abi/void? (abi/unq y)))
+          (when-not (or (abi/fn? x) (abi/fn? y)) (abi/ptr (merge-cv (if (abi/void? (abi/unq x)) x y) x y)))
+          (and cx cy (abi/derived-from? cx cy)) (abi/ptr (merge-cv y x y))
+          (and cx cy (abi/derived-from? cy cx)) (abi/ptr (merge-cv x x y))
+          :else nil)))
+
 (defn- arr-unq "A type without its cv-qualifiers, an array's at its elements ([basic.type.qualifier]/3)." [t]
   (if (abi/arr? t) (assoc (abi/unq t) :of (arr-unq (:of t))) (abi/unq t)))
+(defn- arr-push-cv "An array type's own cv-qualifiers put at its elements ([basic.type.qualifier]/3); another type as it is." [t]
+  (if (and (abi/arr? t) (or (:c t) (:v t)) (not (checking?)))
+    (assoc (abi/unq t) :of (arr-push-cv (cond-> (:of t) (:c t) (assoc :c true) (:v t) (assoc :v true))))
+    t))
 (defn- arr-cv "The type whose qualifiers are the type's (an array's elements')." [t] (if (abi/arr? t) (arr-cv (:of t)) t))
 
 (defn conv-fns
@@ -13000,7 +13035,8 @@
               ;; (cpp-ce2: a union's designated member, the list's :field, [dcl.init.aggr]/5; else its first)
               ;; (cpp-ce2, the checker: an empty list for a union with a default member initializer initializes that member,
               ;; [dcl.init.aggr]/5.4 with [class.union.general]/? -- at most one variant member has one)
-              nsdmi-u (when (and (checking?) (:union c) (empty? items)) (first (filter #(and (:field %) (:init (:field %))) subs)))
+              nsdmi-u (when (and (:union c) (empty? items)) ; (the code generator's too: cpp-diff-1223)
+                        (first (filter #(and (:field %) (:init (:field %))) subs)))
               subs (if (:union c)
                      (or (when-let [fname (:field src)] (seq (filter #(= fname (:name (:field %))) subs))) (when nsdmi-u [nsdmi-u]) (take 1 subs))
                      subs)]
@@ -17248,10 +17284,14 @@
                                        (abi/ptr (cond-> bt (:c ft) (assoc :c true) (:v ft) (assoc :v true)))))
                 _ (when (and (checking?) ca cb (not= ca cb) (not (abi/derived-from? ca cb)) (not (abi/derived-from? cb ca)))
                     (fail :conversion "cannot convert between distinct pointer types implicitly (conditional expression between distinct pointer types lacks a cast)"))
+                cp (when (and (not (checking?)) (abi/ptr? (:ty a)) (abi/ptr? (:ty b)) (not= (abi/unq (:ty a)) (abi/unq (:ty b)))) (composite-ptr (:ty a) (:ty b)))
                 _ (doseq [[x y] [[a b] [b a]] :when (and (abi/enum? (abi/unq (:ty x))) (:scoped (abi/enm (:id (abi/unq (:ty x))))))]
                     (requirement-enum! (:ty x) (:ty y)))
                 t (cond (= (abi/unq (:ty a)) (abi/unq (:ty b))) (abi/unq (:ty a))
                         (and (abi/arith? (:ty a)) (abi/arith? (:ty b))) (arith-common (:ty a) (:ty b))
+                        ;; (cpp-diff-1223, the code generator: the composite pointer type, [expr.type]/4: `c ? p : cp` is a const T *, it had been
+                        ;; the first operand's)
+                        cp cp
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? ca cb)) (cvp (:ty b) (:ty a))
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? cb ca)) (cvp (:ty a) (:ty b))
                         ;; (cpp-sema-ovl, the checker: [expr.type]/4.4, a pointer to noexcept function and one to the function
@@ -19869,11 +19909,13 @@
             (throw (ex-info "codegen: cannot decompose an array of unknown bound: its type is incomplete"
                             {:codegen/refused :decomp :cx/node d})))
         [t init] (if (and (= :auto (:k t)) (abi/arr? pu))
-                   (let [at (cond-> pu (:c t) (assoc :c true) (:v t) (assoc :v true))
+                   (let [at (arr-push-cv (cond-> pu (:c t) (assoc :c true) (:v t) (assoc :v true))) ; (at the elements: cpp-diff-1223)
                          ;; (n-cpp-concepts: a constrained placeholder's T, the array type, [dcl.type.auto.deduct]/2)
                          _ (placeholder-check! (:scope ctx) t pu "initializer" d)]
                      [at (array-copy-init ctx at pre :copy)])
-                   (let [t (deduce-auto t pre (:scope ctx) "initializer" d)] [t (init-for t pre ctx :copy)]))
+                   (let [t (deduce-auto t pre (:scope ctx) "initializer" d)
+                         ;; (the elements const in `const auto &[a, b] = arr`: cpp-diff-1223)
+                         t (if (and (abi/ref? t) (abi/arr? (:to t))) (update t :to arr-push-cv) t)] [t (init-for t pre ctx :copy)]))
         _ (upd-var! eid assoc :ty t)
         hn (str "__binding" eid)
         _ (enter! (:scope ctx) hn {:e :var :id eid})
@@ -19881,7 +19923,7 @@
         ecv (abi/non-ref t)
         E (abi/unq ecv)
         n (count bs)
-        bind! (fn [b x] (enter! (:scope ctx) (:name b) {:e :binding :expr x :fn (:fn-id ctx) :sto (:storage (var* eid))}))
+        bind! (fn [b x & [mt]] (enter! (:scope ctx) (:name b) {:e :binding :expr x :mty mt :fn (:fn-id ctx) :sto (:storage (var* eid))}))
         tuple-n (when (abi/class? E)
                   (let [tn (str "__bindingE" eid)]
                     (enter! (:scope ctx) tn {:e :type :ty ecv})
@@ -19952,7 +19994,7 @@
                  (when-not (= n (count fs)) (fail :decl "a structured binding of " n " names for " (count fs) " members"))
                  (when (some #(or (:anon %) (nil? (:name %))) fs) (fail :decl "a structured binding of an anonymous member"))
                  (doseq [[f b] (map vector fs bs)]
-                   (bind! b (analyze ctx {:kind "MemberExpr" :name (:name f) :isArrow false :inner [ref]})))
+                   (bind! b (analyze ctx {:kind "MemberExpr" :name (:name f) :isArrow false :inner [ref]}) (:ty f)))
                  [])
                ;; (queue 584, the checker: E neither an array, nor tuple-like, nor a class, [dcl.struct.bind]/3-5: GCC's "cannot
                ;; decompose non-array non-class type 'int'"; cpp2a/decomp4.C's `auto [y] = x;` for x an int)
@@ -21349,8 +21391,8 @@
             _ (when body (cx-user-dtor-subs! f cls))
             ;; a constructor's or destructor's function-try-block: control reaching a handler's end rethrows the exception
             ;; ([except.handle]/15; clang's ExitCXXTryStmt, doImplicitRethrow); another function's handler falls through to its end
-            ;; ([except.handle]/16). The mem-initializers stay before the try (cpp-90: an exception of theirs is not caught by the
-            ;; handlers yet, clang's EmitConstructorBody enters the try before the prologue)
+            ;; ([except.handle]/16). A constructor's try is entered before its mem-initializers (cpp-diff-1223, codegen.ae), as in
+            ;; clang's EmitConstructorBody
             body (if (and body (= "CXXTryStmt" (:kind (:body f))) (contains? #{:ctor :dtor} (:kind f)) (= :try (:s body)))
                    (update body :handlers (fn [hs] (mapv (fn [h] (update h :body (fn [b] {:s :block :items [b {:s :expr :e {:op :throw :ty abi/void :cat :pr}}]}))) hs)))
                    body)]
