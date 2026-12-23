@@ -31830,7 +31830,7 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
     `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's). `readv`'s buffers are each held off what
     the program may not write, as `read`'s one is (`mach-riscv64-readvtext`; control `:calls-anywhere`).
 - **What stops the next programs**: `longjmp` ends by "the return address is not the call's", since a lowered function returns only to its caller; Lua's errors and coroutines need it.
-- **Floats**, which zlib has none of: a C program of our own (not kept: 69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
+- **Floats**, which zlib has none of: `test/core/real/floats.c` (69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
   thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
   and run on this host's processor its lines differ only where the instruction sets do (a conversion out of range, a NaN's sign, `long double`'s format).
 - **Every instruction set's judge**: the auxiliary vector's 70 lines are in every program's text, so the lengths `:lines` holds moved by as much (arm64's `mach-arm64-identity`), riscv64's by 369
