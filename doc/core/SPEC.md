@@ -28172,7 +28172,7 @@ source completes at run time) is held by any listed member and holds them.
 | java-emit | `emit_controls` (controls' table, 12), `emit_world` (3) and `emit_world_store` (`store door store-name`), `emit_run_faults` (`late-read widen new-init`), `emit_compiled_fault`: 18 | `(ctl? "WHAT")` of javaemit.ae, `(= "WHAT" je/*control*)` of javaemit_j2g.ae, `(= je/*control* "WHAT")` of javaemit_check.ae: 18 | `controls` and `world` each theirs; `run` and `compiled` as before (a fault not found is a FAIL by name) |
 | bound-sample | `bound_ctls_PART` for cross, duo, trio, quartet, quintet and compiled; the parts' loops take their lists from them | tools/boundrun's Go: `VAR == "NAME"` and `!=` (ctl, c, s.what, the variable's `os.Getenv`), the case labels of a `switch ctl`, the families `os.Getenv(...) == "skip-"+side` and `strings.CutPrefix(ctl, "depth-")`: 23 with 2 families | each part's controls a verdict (`control NAME: ...`) |
 | managed-sample | `managed_ctls` (9) | tools/managedrun's `switch c := os.Getenv("MANAGEDRUN_CONTROL")`, its case labels: 9 | each a run (mrun, grid and the re-entrant force's write it down: they run in subshells) |
-| jvm-eval | `ctl_list` (crs23-a10b-1223) | `arbace.kernel.jvmeval`'s `controls`, read by its judge | its judge's, unchanged; moved onto the helper when A10b lands |
+| jvm-eval | `ctl_list` (40, crs23-a10b-1223's) | `arbace.kernel.jvmeval/controls`'s keys, the namespace loaded as its judge loads it (one tool run, seconds): 40 | each a `control NAME: ...` line in the run's outputs, as the judge reads them |
 
 The controls that are only arms of a source (a `ctl?` call, a switch's case, a comparison of the control's variable) are read by
 a fixed pattern, with the reader's own test: every line of the source that mentions the control (the variable, the `ctl?`
@@ -28181,14 +28181,17 @@ FILE:LINE`. bound-sample and java-emit have no single source of truth; managed-s
 calls.
 
 `bin/core-kernel VERB --controls-list-only` runs the comparison and its planted control alone, nothing built or run (each
-verb's help names it). java-klass's and java-emit's `controls`, every bound-sample run (whatever the parts, before any build:
+verb's help names it; jvm-eval's loads its namespace, one tool run, no program run). jvm-eval's comparison was its judge's
+(crs23-a10b-1223's cd4289e492, a `controls-listed` line the driver wrote); at the merge of A10b it moved onto the helper, the
+judge's block gone, the same three failures by name and `jvm-eval-list` the helper's planted control (the list without
+`jvm-stack-map`, and with `ctl-planted-nowhere`). java-klass's and java-emit's `controls`, every bound-sample run (whatever the parts, before any build:
 a failure stops it, as a world without its `.expect` does) and every managed-sample run do it too. test/gate/control-lists-test.bash
 (bin/gate-tests, seconds, a stub host) runs the four on the checkout, then on a scratch copy each mutant fails by its name: an
 arm added to the source, a name dropped from the list, a listed name the source lacks, a mention no pattern reads (alone on its
 line or beside a read), a jvm-eval `klass:` key dropped, bound's `depth-*` family unheld; and the helper's own: a listed
 control with no result, and the planted control under a comparison that judges nothing.
 
-At 1605af66e7 the four lists are their sources' both ways: no gap found.
+At 1605af66e7 the four lists are their sources' both ways, and at 6f92987ea0 jvm-eval's 40 too: no gap found.
 
 Not this shape, and left as they are: c2r's controls (bin/lib/core/c2r) and ocaml-o24's name each control inline, one by one,
 its check beside it, no list apart from them to fall behind. Not held by this helper: the managed compilers' faults
@@ -30962,8 +30965,8 @@ every annotation.
 
 The driver's list of the controls is judged against `arbace.kernel.jvmeval`'s `controls` both ways (A10b's last look: fourteen
 defined controls were never run): a control defined and not listed, listed and not defined, or listed without a result fails by
-name, and the driver's control `jvm-eval-list` (the same lines judged with the list's first control left out) must fail by that
-name. The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
+name, and the driver's control `jvm-eval-list` (the list with its first control left out) must fail by that name. Since
+core-lists-1223 the comparison is the shared helper's, bin/lib/core/control-list.bash (§37.6), not the judge's. The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
 failed at its pin's check on every run until the review: test/jvm/bytecode-classes.sha256 names bare files, now checked from the
 classes' directory as bin/repr-jvm's bytecode-check does); `core-jvm-eval-b2j` the fixtures (`--b2j-fixtures`) and
 `core-jvm-eval-jar-calls` the frozen jar's calls (`--jar-calls`, the jar by its pin), which no step ran, though four of the review's

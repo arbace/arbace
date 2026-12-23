@@ -3,7 +3,8 @@
 # never run while the step passed (crs23-a10b-1223's cd4289e492): a control defined and not listed, listed and not defined,
 # or listed and run to no result now fails by its name, and each verb's planted control (the list with its first control
 # left out, and with a made-up one added) must fail by those names. Sourced by bin/lib/core/java-klass, java-emit,
-# bound-sample and managed-sample (root-guarded: set $root to the checkout's absolute path before sourcing it by hand).
+# bound-sample, managed-sample and jvm-eval (whose judge compared its list until A10b landed; root-guarded: set $root to the
+# checkout's absolute path before sourcing it by hand).
 #
 # Each verb reads "the controls its source defines" as its judge does, here by a fixed pattern where the controls are only
 # arms of the source (a ctl? call, a switch's case, a comparison of the control's variable), with that pattern's own test
