@@ -2501,3 +2501,19 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Limits, named in doc/c/SPEC.md §12 and doc/core/SPEC.md §57.1:** a native's own widths aren't known at the link, so its calls stay as they were; an unsigned value of 2^31 or more through a pointer of another type arrives sign-extended (row r4).
 - **Judged** by the Mac at 709522d093: ten rows against gcc 15.2 and lli (test/c/call-types, step `c-call-types` in --full, 2 minutes), ci-run 188 of 188 at no measurable cost, Lua 17 of 17 on LLVM's lowered road, compile check of 52 sources, 0 failed. A non-author read it twice; its second reading found the aliases.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 20:56 UTC: A goto finds its label in one lookup, and Lua's numbers as machine code (ci-label-index-1223, mach-lua-spec-1223)
+
+- **What:** a statement list's label set keeps the index of the first statement with each label (go/arbace/ci/stmt.ae, used by ci and by the core's evaluator). A goto, and a switch entering its body, no longer walks the list from its start. No set grew.
+- **Why:** Lua lowered from amd64 machine code (875 functions, 4,597,019 lines) spent about half of its time in those walks: `fib(18)` less the start-up from 8.8 to 4.8 s. A loop of far gotos (test/c/run/goto-far.c, 512 labels) 698 to 519 ms; fannkuchredux, without gotos, the same.
+- **Judged:** ci-run 189 of 189 on the branch, goto-far interpreted and ahead of time (its row recorded here); a non-author's 20 programs (Duff's device, computed gotos, jumps out of statement expressions, setjmp among labels, four threads in one list) equal gcc on ci and on the evaluator.
+- **Lua's numbers** are in doc/core/SPEC.md §44.14; the 435 MB text is gone, the commands, results and checksums are kept outside git. What remains of the slowness is calls and their allocation, not measured further.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:00 UTC: Every driver that takes a list of names fails by name for one it does not have (judges-named-2-1223)
+
+- **What:** the rule of judges-named-1223 (SPEC §37.7) in the crops' own drivers too: ci, cppi, pyi, jsi, si, oi, hsi, llvmi, wai, jvmi, goi's net/http, repr-clojure and nine options of the other bin/repr-* tools. A name that the run does not have fails by name, and so does a run of none; many passed in silence before. The worst was `repr-asm object-verdict --only` on amd64, which was not judged at all: it is a partial judge now, as strict as the whole on the rows it has.
+- **Found by the reading, cured before landing:** the helper took a line's first word, and C's essential list has two file names with spaces (`cxgo/main no args.c`): the essential gate's C step would have failed.
+- **Judged:** core-cures-test 242 checks, each new row failing on the code before; a non-author held the lists that the gate's steps and rotations pass to the scripts against their universes (168 names of C's list among them) and found no false alarm.
+- **Open, named in SPEC §37.7:** repr-haskell lib-check, repr-mlir's eval, synth, runner and bytecode, repr-ocaml native-check; `pyi check --only` compares a method's first word (43 of 48,139 ids have a space).
+- Built as recommended, not ruled by the user.
