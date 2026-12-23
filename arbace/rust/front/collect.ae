@@ -1060,10 +1060,10 @@
 (declare inherent-const-defs)
 
 (defn- base-type-def
-  "rust-diff-1223: the res-def of the type that PATH's first segment names, resolution's at the path's place (a block's own S before the
+  "rust-diff-1223: the res-def of the type that PATH names before its last segment (`S::N`, `a::b::S::N`), resolution's at the path's place (a block's own S before the
   module's), else by its name"
   [path]
-  (let [res (:res (:base (:scope path))) p1 (assoc path :segs [(first (:segs path))] :span nil)]
+  (let [res (:res (:base (:scope path))) p1 (assoc path :segs (pop (vec (:segs path))) :span nil)]
     (or (when res (let [r (try (res-def (assoc p1 :res [res])) (catch Throwable _ nil))] (when-not (= :unresolved (first r)) r)))
         (try (res-def (assoc p1 :res nil)) (catch Throwable _ nil)))))
 
@@ -1094,7 +1094,7 @@
                         :local (def-int-name (def-of (second r)))
                         :ext (try (ty-int-name (sty->ty (:ty (get (:consts *si*) (second r))))) (catch Throwable _ nil))
                         nil)))
-                  (when (= 2 (count segs))
+                  (when (<= 2 (count segs))
                     (let [ts (distinct (map def-int-name (inherent-const-defs (:path x))))] (when (= 1 (count ts)) (first ts))))))
       nil)))
 
@@ -1344,10 +1344,10 @@
           ;; names, evaluated in that impl (Self its self type: `WIDTH = mem::size_of::<Self>()`); the resolver leaves the
           ;; type-relative path unresolved, so the type alone is resolved
           (let [segs (:segs (:path x))]
-            (when (and (= 2 (count segs)) (< (long *const-depth*) 16) (nil? (:args (second segs))))
+            (when (and (<= 2 (count segs)) (< (long *const-depth*) 16) (nil? (:args (peek (vec segs)))))
               (let [r (base-type-def (:path x))]
                 (when (and (= :local (first r)) (#{"Struct" "Enum" "Union"} (str (nth r 2))))
-                  (let [nm (str (:ident (second segs)))
+                  (let [nm (str (:ident (peek (vec segs))))
                         cands (for [d @*defs*
                                     :when (and (= [:value nm] (:data d)) (str/starts-with? (str (:kind d)) "AssocConst"))
                                     :let [pd (some-> (:parent d) def-of)]
@@ -1380,11 +1380,12 @@
     nil))
 
 (defn const-int-value* "const-int-value, a negative one too" [x] (eval-int* x))
+
 (defn- inherent-const-defs
-  "The associated constants of the inherent impls that the path PATH, TYPE::NAME, may name, as eval-int*'s :path finds
+  "The associated constants of the inherent impls that the path PATH, TYPE::NAME (TYPE through its modules too), may name, as eval-int*'s :path finds
   them: every one of the name for Self or a primitive, those of the struct, enum or union TYPE else."
   [path]
-  (let [segs (:segs path) nm (str (:ident (second segs))) t1 (str (:ident (first segs)))
+  (let [segs (vec (:segs path)) nm (str (:ident (peek segs))) t1 (if (= 2 (count segs)) (str (:ident (first segs))) "")
         ds (for [d @*defs* :when (and (= [:value nm] (:data d)) (str/starts-with? (str (:kind d)) "AssocConst"))
                  :let [pd (some-> (:parent d) def-of)]
                  :when (and pd (str/starts-with? (str (:kind pd)) "Impl") (nil? (:of-trait (:node pd))))]
@@ -1458,8 +1459,50 @@
 
 (declare lower-const-arg)
 
+;; rust-traits-2-1223: `b::<{ 1 > 2 }>()`, the review of rust-diff-1223
+(defn- eval-bool
+  "The value of the boolean expression X, a comparison of integers eval-int* knows, of booleans, and their !, &&, ||, &, | and ^, literals and
+  constants of type bool; nil when it is not known."
+  [x]
+  (let [bool? (fn [t] (and (= :path (:kind t)) (= ["bool"] (mapv (comp str :ident) (:segs (:path t))))))]
+    (case (:kind x)
+      :lit (get {"true" true "false" false} (str (or (:symbol (:lit x)) (:text (:lit x)) (:lit x))))
+      (:paren :group :drop-temps) (some-> (:expr x) eval-bool)
+      :block (when (empty? (:stmts (:block x))) (some-> (:expr (:block x)) eval-bool))
+      :unary (when (= "!" (:op x)) (some-> (eval-bool (:expr x)) not))
+      :binary
+      (let [op (:op x)]
+        (if (#{"<" "<=" ">" ">=" "==" "!="} op)
+          ;; (both operands of one integer type: the one either names, i32 when both are literals)
+          (let [tl (int-ty-of (:lhs x)) tr (int-ty-of (:rhs x)) t (cond (string? tl) tl (string? tr) tr :else nil)
+                v (fn [e] (binding [*int-ty* t *int-place* (nil? t)] (eval-int* e)))
+                a (v (:lhs x)) b (when (some? a) (v (:rhs x)))]
+            (cond (and (some? a) (some? b))
+                  (case op "<" (< a b) "<=" (<= a b) ">" (> a b) ">=" (>= a b) "==" (== a b) "!=" (not (== a b)))
+                  (#{"==" "!="} op)
+                  (let [a (eval-bool (:lhs x)) b (eval-bool (:rhs x))] (when (and (some? a) (some? b)) (if (= "==" op) (= a b) (not= a b))))
+                  :else nil))
+          (let [a (when (#{"&&" "||" "&" "|" "^"} op) (eval-bool (:lhs x)))]
+            ;; (rustc evaluates the right side only where the left leaves it open)
+            (cond (nil? a) nil
+                  (and (= "&&" op) (not a)) false
+                  (and (= "||" op) a) true
+                  :else (when-some [b (eval-bool (:rhs x))]
+                          (case op ("&&" "&") (and a b) ("||" "|") (or a b) "^" (not= a b)))))))
+      :path (let [segs (:segs (:path x))]
+              (when-not (and (= 1 (count segs)) (scope-param (:ident (first segs))))
+                (let [r (try (res-def (:path x)) (catch Throwable _ nil)) d (when (= :local (first r)) (def-of (second r)))]
+                  (when (and d (str/starts-with? (str (nth r 2 nil)) "Const") (bool? (:ty (:node d))) (< (long *const-depth*) 16))
+                    (binding [*const-depth* (inc (long *const-depth*)) *scope* (scope-of (:id d)) *module* (module-of (:id d)) *body* nil]
+                      (some-> (:expr (:node d)) eval-bool))))))
+      nil)))
+
 (defn const-arg-for "The const argument X given to (or the default of) the const parameter P of generics-of's, evaluated in P's type." [p x]
-  (binding [*int-ty* (prim-int-name (:ty (:hir p))) *int-place* false] (lower-const-arg x)))
+  (let [t (:ty (:hir p))
+        b (when (and (map? x) (= :path (:kind t)) (= ["bool"] (mapv (comp str :ident) (:segs (:path t))))) (eval-bool x))]
+    (if (some? b)
+      [:cval (str b)]
+      (binding [*int-ty* (prim-int-name t) *int-place* false] (lower-const-arg x)))))
 
 (defn array-len-arg "An array's written length X, a usize, as a const argument." [x]
   (binding [*int-ty* "usize" *int-place* false] (lower-const-arg x)))
@@ -1557,7 +1600,7 @@
           (if-let [a (first others)]
             (recur (rest ps) lts (rest others)
                    (conj args (cond (= :const (:kind p)) (if (:const a) (const-arg-for p (:const a))
-                                                             (let [t (:ty a)] (if (= :path (:kind t)) (lower-const-arg {:kind :path :path (:path t)}) [:cexpr "?"])))
+                                                             (let [t (:ty a)] (if (= :path (:kind t)) (const-arg-for p {:kind :path :path (:path t)}) [:cexpr "?"])))
                                     (:ty a) (lower-ty (:ty a))
                                     (:const a) (lower-const-arg (:const a))
                                     :else [:err "arg"])))
