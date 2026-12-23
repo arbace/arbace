@@ -2046,7 +2046,7 @@ their class (1). So no C-pack fragment moves, and §13.8's and §13.9's runs and
 Three defects found by 820 and its review, each with a fixture that fails on the base (390f780ff) and passes here, and a mutant
 of the fix that the fixture's judge catches.
 
-**44. The bar keys both sides by the builder's C name.** The direct emitter keys an external global by its asm name (`ti.A`, the
+**44. The bar keys both sides by one name.** (As 833 built it; since c-static-init-1223 below.) The direct emitter keys an external global by its asm name (`ti.A`, the
 name the link resolves), and C's builder keys it by the C name the lowering gives it (`g$ti$_A`, its asm label kept). The bar
 then saw `object "ti.A": only the direct emission's` beside `object "g$ti$_A": only the composed path's`, and a relocation to
 it differed in name only. `emit-module` gives its fragment the metadata `:c-keys`, each module name the emitter keys by its asm
@@ -2059,6 +2059,10 @@ so its link, are unchanged. 820's fixtures name their type infos `@ti.A` ... `@t
   (`bin/core-kernel llvm-direct`).
 - **The control** (llvm-sample's `dotted-c-keys`): the fragment's `:c-keys` dropped, the bar refuses
   (`object "ti.A": only the direct emission's`, ...).
+- **Since 2026-12-23** (c-static-init-1223) there is no `:c-keys`: C's builder keys a name by its asm label too (680b1a8fba, doc/c/SPEC.md
+  §7.9, "The label is the symbol"), so both sides have the symbol, and the map made them differ (llvm-sample red). The control is
+  `dotted-label`: `ext.B`'s label made `ext.C` in the composed path's C, the bar refuses (`object "ext.B": only the direct
+  emission's`).
 
 **46. An invoke that cannot unwind takes its normal edge on the composed path.** arbace/cpp/lower.ae's `call-stmts` returned
 an intrinsic's statements, and nothing for an empty asm, before an `invoke`'s edges, so `invoke void @llvm.donothing() to label

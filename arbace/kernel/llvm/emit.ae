@@ -1988,16 +1988,10 @@
                                                    (list 'do [(list 'x (list 'ei (list 'is 3 (list 'cv "i32" (list 'call (list 'fnref (fn-ref "main")) args)))))
                                                               (pend-check)
                                                               '(ret (reti (il 3)))]))))}))]
-            ;; the metadata's :c-keys: each external name the fragment keys by its asm name, to the builder's C name the
-            ;; lowering gives it (`c-name`: g$ and its escape, the asm label kept) for the bar, which keys both sides by the
-            ;; builder's (after-tag 44, queue 833)
-            (with-meta
-              (cond-> (array-map :fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
-                                 :fcands (vec (concat defs aliases structor-defs (when main-def [main-def]))))
-                (seq cdtors) (assoc :cdtors cdtors))
-              {:c-keys (into {} (for [[s {:keys [key form]}] globals
-                                      :when (and form (= key s) (second (c-name s true unw)))]
-                                  [key (first (c-name s true unw))]))})))))))
+            ;; an external name is keyed by its symbol, the asm name, as C's builder keys it by its asm label (680b1a8fba)
+            (cond-> (array-map :fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
+                               :fcands (vec (concat defs aliases structor-defs (when main-def [main-def]))))
+              (seq cdtors) (assoc :cdtors cdtors))))))))
 
 (defn unwinds?
   "Whether the module uses the exception machinery (arbace.llvm.run's test)."
@@ -2011,16 +2005,14 @@
 
 (defn- image
   "An object's initializer as data: {OFFSET BYTE-or-[:reloc TARGET ADDEND]} from its init command's stores, or {:unknown NODE}.
-  sts: the fragment's statics (?sL's specs), fns its functions, self the object's own placeholder; kf (default identity)
-  each target's key as the bar keys it."
-  [cmd sts fns & [kf]]
+  sts: the fragment's statics (?sL's specs), fns its functions, self the object's own placeholder."
+  [cmd sts fns]
   (let [m (java.util.TreeMap.) bad (atom nil)
-        kf (or kf identity)
         target (fn [x]
                  (let [x (str x)]
                    (if (str/starts-with? x "?s")
-                     (let [sp (nth sts (Long/parseLong (subs x 2)))] (if (= :obj (first sp)) [:obj (kf (second sp))] sp))
-                     [:fn (kf (first (nth fns (Long/parseLong (subs x 2)))))])))
+                     (let [sp (nth sts (Long/parseLong (subs x 2)))] (if (= :obj (first sp)) [:obj (second sp)] sp))
+                     [:fn (first (nth fns (Long/parseLong (subs x 2))))])))
         addr (fn addr [a]
                (cond (and (seq? a) (= 'g (first a))) [(target (second a)) 0]
                      (and (seq? a) (= 'adds (first a)) (seq? (nth a 2)) (= 'i (first (nth a 2))))
@@ -2077,18 +2069,14 @@
 
 (defn bar
   "The bar's comparison of the direct fragment `df` with the composed path's `cf`, the layer's keys (`layer-keys`, the composed
-  fragment's own copy of the layer) left out: [PROBLEMS COUNTS]. Both sides keyed by the builder's C name: a key of df its
-  metadata's :c-keys names (an external name the emitter keys by its asm name, `emit-module`) is taken as its C name, in the
-  candidates' keys and in the images' relocations (after-tag 44, queue 833)."
+  fragment's own copy of the layer) left out: [PROBLEMS COUNTS]. Both sides key an external name by its symbol (the asm label's)."
   [df cf layer-keys]
-  (let [ck (or (:c-keys (meta df)) {})
-        dk (fn [k] (if (string? k) (get ck k k) k))
-        objs (fn [fr kf] (into {} (for [o (:objs fr) :when (not (layer-keys (:k o)))]
-                                    [(kf (:k o)) (assoc (select-keys o [:size :align :ro :init :def])
-                                                        :bytes (when-let [it (:item o)] (image (read1 (:text it)) (:sts fr) (:fns fr) kf)))])))
-        fns (fn [fr kf] (into {} (for [c (:fcands fr) :when (not (layer-keys (:k c)))]
-                                   [(kf (:k c)) (merge {:weak (:weak c) :alias (:alias c)} (when-let [it (:item c)] (code-shape (:text it))))])))
-        od (objs df dk) oc (objs cf identity) fd (fns df dk) fc (fns cf identity)
+  (let [objs (fn [fr] (into {} (for [o (:objs fr) :when (not (layer-keys (:k o)))]
+                                    [(:k o) (assoc (select-keys o [:size :align :ro :init :def])
+                                                        :bytes (when-let [it (:item o)] (image (read1 (:text it)) (:sts fr) (:fns fr))))])))
+        fns (fn [fr] (into {} (for [c (:fcands fr) :when (not (layer-keys (:k c)))]
+                                   [(:k c) (merge {:weak (:weak c) :alias (:alias c)} (when-let [it (:item c)] (code-shape (:text it))))])))
+        od (objs df) oc (objs cf) fd (fns df) fc (fns cf)
         probs (concat
                (for [kk (sort-by pr-str (distinct (concat (keys od) (keys oc))))
                      :let [a (get od kk) b (get oc kk)] :when (not= a b)]
