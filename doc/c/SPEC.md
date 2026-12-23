@@ -950,8 +950,13 @@ locals and compound literals (test/c/run/init-override.c, init-range-once.c):
   its own (`constexpr-static`; before, `constexpr struct q c = {5, 6}; static struct w s = {.q = c};` gave zeros in silence). The link runs the constexpr objects'
   initializers first, as declared (`init-order`): in its map's order `static struct n a = {.q = cq};` copied cq before cq had its bytes.
 
-Not gcc's yet: the order among the values that are left. gcc evaluates them in the members' order (`{.t = f (1), .h = f (2)}` calls f (2)
-first), ci in the list's; C allows both, and it is not ruled. gcc refuses a range of non-constant braced lists for an array's elements
+**The values left are evaluated in the order of their places** (cfacts-3-1223), a member's or an element's, a bit-field's by its bits, not
+in the list's: `{.t = f (1), .h = f (2)}` calls f (2) first, `{[2] = y++, [0] = y++}` gives [0] the smaller. C leaves it open (6.7.11p23);
+gcc 15.2 has this one rule at -O0 to -O3 and -Os for calls, reads, stores, struct values, elided braces, unions, ranges (at their first
+element) and compound literals alike (`output_pending_init_elements` keeps its CONSTRUCTOR sorted; test/c/run/init-order.c, which fails
+in the list's order). `init-walk` gives its events so. Rust's and Go's literals evaluate their values in the same order.
+
+gcc refuses a range of non-constant braced lists for an array's elements
 ("array initialized from non-constant array expression"); ci takes it.
 
 The walks differ in one input, the type of a value that is not braced, which decides whether an expression writes an
@@ -1808,8 +1813,8 @@ emits no body of is no constructor. A priority that is no integer constant from 
 identifier too (`constructor (E)`; `((E))` is the constant). The checker keeps the attributes over a function's
 declarations (`note-fn-decl!`, `cdtors-key`), a fragment holds the unit's (`:cdtors`; the fragments' format 3), and a
 constructor counts as called for the unimplemented builtins above. A program linked without musl (no start code) is
-refused, class `no-libc`. arbace.cpp.run and arbace.rust.run still run their lowered `llvm.global_ctors` by a `_init` of
-their own, before the array. test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's
+refused, class `no-libc`. arbace.rust.run still runs its lowered `llvm.global_ctors` by a `_init` of its own, before the
+array (arbace.cpp.run did until llvm-composed-1223). test/c/run/ctor-dtor-order.c, ctor-exit.c and dtor-none-exit.c, and judge_test's
 `cdtor-arrays-over-units`. gcc's run of ctor-dtor-order.c on the main host (2026-12-20) gives the same trace, the
 order's two quirks with it.
 
@@ -2664,7 +2669,16 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   budget every 1024 (ci's `EdgeTurns`): a tight loop of 2e7 turns on the interpreter, 10 runs each on a host at load 11, took
   43.6 ns a turn before and 45.7 after with no thread or timer, 44.4 and 46.7 with `Watch` set (+5% both; counting each turn
   against the budget had cost +17%), accepted for the interpreter (the coordinator, 2026-12-23); compiled by cf2g with a
-  thread (its Go counts), 1.01 ns a turn without the count and 0.97 with it (no difference past the noise). The limits:
+  thread (its Go counts), 1.01 ns a turn without the count and 0.97 with it (no difference past the noise). The native code
+  of the core's emitter (flatrun --native) counts too: a back edge's poll that runs out yields to Go (CR12-P9), and that yield is
+  its `pollBudget` back edges (16384), each counted against the budget as the interpreter counts its own (`ci.BackEdges`), so a
+  native spin is preempted after as many back edges as an interpreted one (atomic-spin-1223: a C11 spin on `atomic_load` and an
+  `atomic_flag` lock held across a call ended on every route but the native one). `CI_BACKEDGES=off` counts none, the control:
+  test/core/kernel/spin-atomic.c's spins (`bin/core-kernel native-sample --only spin`, on the evaluator and natively) end under
+  the count; without it, `CI_BACKEDGES_FAULT=N` ends a run by a named fault once N times `EdgeTurns` back edges went uncounted
+  while a thread or a timer could run (SIGALRM's 142, "a spin past its budget: M back edges uncounted"), so each control says why
+  it ended rather than meeting a timeout; every case that waits on another thread or a signal is controlled on both routes (a
+  leaf's spin has its call, an uncontended CAS loop nothing to wait for). The limits:
   `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt counts no process time; Linux keeps them); a signal reaches a
   computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
   (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the deadlock fault, 134 (one thread with no timer
@@ -2904,6 +2918,11 @@ and `FistU64`), which cf2g's programs, the core's evaluator (the flat table's `w
 | `unsigned short` | 32, its low 16 bits | 32, its low 16 bits |
 | `signed char`, `unsigned char` | 32, its low 8 bits | 16, its low 8 bits |
 | `_Bool` | `x != 0` | `x != 0` |
+| `_BitInt(N)`, N at most 64 | its container's row (`char` to 8, `short` to 16, `int` to 32, `long` above), its low N bits | the same (a `_Float128`: 64 bits for every N, below) |
+
+`_BitInt(N)`'s row since op-corners-1223: the table answered 32 for each of them, and `(_BitInt(40))1e10`, a value it holds,
+was `INT_MIN` (test/c/run/bitint-of-float.c). Past N bits gcc leaves the container's bits (`(_BitInt(5))1000.0` is -24), ci wraps
+to N; C defines neither.
 
 So `(short)40000.0L` is -32768 where `(short)40000.0` is -25536, `(long long)-9223372036854775809.0L` and `(long long)1e4000L`
 are `LONG_MIN`, `(int)9223372036854774784.0L` is `INT_MIN`. Until then a long double's conversion was crt's `Uint64` (the

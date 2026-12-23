@@ -2261,14 +2261,14 @@
                    (keep-indexed (fn [i a] (when-not (synth? i) a)) (nth t 2))
                    (nth t 2))
             own (vec (take-last (count tys) (remove c/region? args)))]
-        (doseq [[v a] (map vector own tys)]
+        (doseq [[v a p] (map vector own tys (concat (take-last (count tys) (keep-indexed (fn [i p] (when-not (or (synth? i) (= :lifetime (:kind p))) p)) ps)) (repeat nil)))]
           (cond
             ;; queue 600c (slice 27c): a type path that names a constant is a const argument (the parser's ambiguity:
             ;; swap_nonoverlapping_bytes' `swap_nonoverlapping_chunks::<CHUNK_SIZE>`, a local `const CHUNK_SIZE`), its value as a
             ;; const argument's
             (const-path-ty? (:ty a)) (unify v (c/lower-const-arg {:kind :path :path (:path (:ty a))}))
             (:ty a) (unify v (body-ty (:ty a)))
-            :else (unify v (c/lower-const-arg (:const a)))))))
+            :else (unify v (c/const-arg-for p (:const a)))))))
     ;; RF15: a unit variant's or unit struct's path with arguments on its last segment (`None::<u8>`: instantiate_value_path
     ;; gives a variant's segment's arguments to its enum): the ADT's arguments
     (when (and tys (= :adt (first t)))
@@ -3161,7 +3161,7 @@
                                                 (let [r (c/res-def (:path t))]
                                                   (when (str/starts-with? (str (nth r 2 nil)) "Const")
                                                     (when-let [v (case (first r)
-                                                                   :local (some-> (:expr (:node (c/def-of (second r)))) c/const-int-value)
+                                                                   :local (c/const-def-value (c/def-of (second r)))
                                                                    :ext (let [v (:value (get (:consts c/*si*) (second r)))] (when (integer? v) v))
                                                                    nil)]
                                                       [:cval (str v)])))))
@@ -3326,7 +3326,7 @@
                     ;; queue 600 (Decision 600-11 (b)): an inferred count (`[ptr::null(); _]`, generic_arg_infer) takes the
                     ;; expected array's length (panic_unwind's `_Unwind_Exception { private: [core::ptr::null(); _], .. }`:
                     ;; `[*const u8; _]` had no layout)
-                    (let [n (c/lower-const-arg (:count e))]
+                    (let [n (c/array-len-arg (:count e))]
                       [:array elt (if (and (= [:cexpr "_"] n) (= :array (first ex)) (some? (nth ex 2 nil))) (nth ex 2) n)]))
           :assign (let [lt (binding [*mutable-place* true] (check-expr (:lhs e) nil)) _ (field-derefs-mutable! (:lhs e))] (let [rt (check-expr (:rhs e) lt)] (coerce! (:rhs e) rt lt)) unit)
           ;; check_overloaded_binop with IsAssign: the left side a mutated place (its derefs DerefMut), the right
@@ -3557,7 +3557,7 @@
         (when (and (= :local (first rd)) (= :path (:kind p)) (str/starts-with? (str (nth rd 2)) "Const"))
           (let [d (c/def-of (second rd)) t (erase (c/type-of (second rd)))]
             (unify ex t)
-            (when-let [v (and (#{:int :uint} (first (shallow t))) (some-> (:expr (:node d)) c/const-int-value))]
+            (when-let [v (and (#{:int :uint} (first (shallow t))) (c/const-def-value d))]
               (note! p :const-value v))
             ;; queue 600b (C6, gimli): a newtype struct's constant of an integer literal (dw!'s `DW_UT_compile: DwUt =
             ;; DwUt(0x01)`): const_to_pat's valtree, a leaf of the field's constant
@@ -3593,7 +3593,7 @@
               (when-let [[d] @*assoc-const*]
                 (unify ex t)
                 (when-let [v (and (number? d) (#{:int :uint} (first (shallow t)))
-                                  (some-> (:expr (:node (c/def-of d))) c/const-int-value))]
+                                  (c/const-def-value (c/def-of d)))]
                   (note! p :const-value v))))))
         (when (and (= :local (first rd)) (not (and (= :path (:kind p)) (str/starts-with? (str (nth rd 2)) "Const"))))
           (let [[_ id k] rd d (c/def-of id)

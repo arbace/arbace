@@ -21,6 +21,7 @@
 #     budgets are fixed, on the 124s alone) on those stubs; the error output as the program wrote it; and every runner that
 #     read 124 for a timeout (the core's and llvmi, pyi, rsi, cppi --aot, ci's record-ref, rv64i-torture) through budget_run
 #     (and core-kernel's nat_live, native-exe's volsig runs, rv64i-torture's eval runs: a program's own 124 not a stop)
+#  K1 (sealed-read-1223) core-kernel flat-build: a source written during the build is refused, never kept under the key asked before it
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -84,11 +85,18 @@ wasm_record_hold "$(wasm_record_body "$t/w0.tsv")" "$rec" > "$t/o" && no "P2: no
 # change to the record kept the step's key): the step's declaration, its {:name line and its continuation lines (three spaces in),
 # names the record. One awk, no pipe (the review of gate-rows-1222, finding 3: busybox awk writes a line at a time, so `awk | grep
 # -q` under pipefail failed when grep's early exit killed awk; the range also ran on to the next step's name, the file's rest)
+step_reads() { # STEPS STEP PATH: STEP of STEPS names PATH among its strings, or a directory ("DIR/") that holds it (as core-wasm has)
+  awk -v s="$2" -v r="$3" '/^  \{:name / { on = ($2 == s) } on && !/^  \{:name / && !/^   / { on = 0 }
+    on { n = split($0, q, "\""); for (i = 2; i <= n; i += 2) if (q[i] == r || (q[i] ~ /\/$/ && index(r, q[i]) == 1)) f = 1 } END { exit !f }' "$1"
+}
 for sr in core-wasm:test/core/kernel/wasm-results.edn core-kernel-flat:test/core/kernel/flat-results.edn; do
-  awk -v s="${sr%%:*}" -v r="\"${sr#*:}\"" '/^  \{:name / { on = ($2 == s) } on && !/^  \{:name / && !/^   / { on = 0 }
-    on && index($0, r) { f = 1 } END { exit !f }' "$here/test/gate/steps.edn" \
+  step_reads "$here/test/gate/steps.edn" "${sr%%:*}" "${sr#*:}" \
     && ok "P2: ${sr%%:*}'s inputs hold ${sr#*:}" || no "P2: ${sr%%:*}'s inputs lack its record ${sr#*:}"
 done
+# its controls: another directory, the directory without its slash, the record in the next step alone
+printf '  {:name a :phase :full\n   :inputs ["bin/" "test/x/y"]}\n  {:name b :inputs ["test/x/y/"]}\n' > "$t/steps.edn"
+step_reads "$t/steps.edn" a test/x/y/r.edn && no "P2: a step without its record passed" || ok "P2: a step whose inputs lack its record fails"
+step_reads "$t/steps.edn" b test/x/y/r.edn && ok "P2: a step whose input is the record's directory passes" || no "P2: the record's directory not taken"
 
 # ---- P3: core-managed-compile-python's essential (bin/lib/core/managed-python)
 eval "$(fn mp_judged "$here/bin/lib/core/managed-python")"
@@ -261,6 +269,23 @@ for f in bin/core-kernel bin/lib/core/cgo bin/lib/core/c2r bin/lib/core/llvm-dir
   if grep -q 'budget_run ' "$here/$f" && ! grep -Eq '\$(st|rc|rs) = 124 \] *&& *(st|rc|rs)=timeout|124\) c=timeout|grep -q .\^timeout: sending signal' "$here/$f"
   then ok "R33: $f: budget_run's answer, no 124 read for a timeout"; else no "R33: $f reads a status 124 (or timeout's line in the program's output) for a timeout"; fi
 done
+
+# ---- K1 (sealed-read-1223): core-kernel flat-build, a source written during the build. The key is asked before the sources are printed,
+# so the evaluator made of the new text stood under the old text's key: the edit taken back, --ensure kept a program of no source here.
+# A made-up root: repr-go and go are stubs, the first writing a source while it prints
+fb=$t/fb; mkdir -p "$fb/bin/lib/core" "$fb/go/arbace" "$fb/arbace/repr/go" "$fb/tools/flatrun" "$fb/goroot/bin" "$fb/.tmp/tmp"
+cp "$here/bin/lib/core/flat-build" "$fb/bin/lib/core/"; cp "$here/bin/lib/tmpdir.bash" "$here/bin/lib/root-guard.bash" "$fb/bin/lib/"
+echo v > "$fb/VERSION"; : > "$fb/bin/lib/repr-go-host.bash"; : > "$fb/arbace/repr/go.ae"; echo m > "$fb/tools/flatrun/main.go"; echo v > "$fb/goroot/VERSION"
+for p in $(sed -n 's/^pkgs="\(.*\)"$/\1/p' "$here/bin/lib/core/flat-build"); do mkdir "$fb/go/arbace/$p"; echo "old $p" > "$fb/go/arbace/$p.ae"; done
+printf '#!/bin/bash\n%s\n' '[ ! -e "$FB/edit" ] || [ "${5##*/}" != ci.ae ] || echo "new ci" > "$FB/go/arbace/ci.ae"; cp "$5" "$6/p.go"' > "$fb/bin/repr-go"
+printf '#!/bin/bash\n%s\n' 'while [ $# != 0 ]; do [ "$1" != -o ] || o=$2; shift; done; { echo "#!/bin/sh"; cat ci/p.go; } > "$o"; chmod +x "$o"' > "$fb/goroot/bin/go"
+chmod +x "$fb/bin/repr-go" "$fb/goroot/bin/go"
+fbuild() { FB=$fb ARBACE_GOROOT=$fb/goroot TMPDIR=$fb/.tmp/tmp bash "$fb/bin/lib/core/flat-build" "$@" > "$t/o" 2>&1; }
+fbuild && fbuild --ensure && grep -q '^kept ' "$t/o" && ok "K1: flat-build builds, and keeps what it built" || no "K1: flat-build on the made-up root: $(tail -1 "$t/o")"
+: > "$fb/edit"; fbuild; st=$?; rm "$fb/edit"; said=$(tail -1 "$t/o"); echo "old ci" > "$fb/go/arbace/ci.ae"
+fbuild --ensure; [ $st != 0 ] && grep -q 'changed during the build' <<< "$said" && grep -q 'old ci' "$fb/.tmp/core-flat/flatrun" \
+  && ok "K1: a source written during the build: refused, nothing kept ($said)" \
+  || no "K1: a source written during the build: status $st, then --ensure: $(tail -1 "$t/o"), its program of '$(tail -1 "$fb/.tmp/core-flat/flatrun")'"
 
 echo "core-cures-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail
