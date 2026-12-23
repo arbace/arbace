@@ -6,7 +6,7 @@
 typedef signed char sc; typedef unsigned char uc; typedef unsigned short us;
 struct b { unsigned u : 5; signed s : 5; uc c : 3; };
 
-static int sw(sc c) { switch (c) { case 255: return 1; case -1: return 2; case 1: return 3; } return 4; }
+static int sw(sc c) { switch (c) { case 255: return 1; case 1: return 3; } return 4; }
 static int uw(uc c) { switch (c) { case -1: return 1; case 3: return 2; } return 3; }
 static int rw(sc c) { switch (c) { case 100 ... 130: return 1; case 200: return 2; default: return 3; } }
 static int hw(us c) { switch (c + 1) { case 65536: return 1; case 0: return 2; } return 3; }

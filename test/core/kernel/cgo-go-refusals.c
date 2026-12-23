@@ -1,5 +1,6 @@
 /* C that Go's compiler refused as cgo raised it (core-diff-1223, SPEC §50): a shift's 128-bit count; a switch over an unsigned
-   long constant past an int; a variable whose declaration, or every statement, stands in code a goto leaves dead. */
+   long constant past an int; a variable whose declaration, or every statement, stands in code a goto leaves dead; a char's
+   switch with two cases that are one of its type's. */
 #include <stdio.h>
 static int g = 3;
 static unsigned __int128 w = 4;
@@ -45,7 +46,9 @@ out:
   return a;
 }
 
+static int narrow(signed char c) { switch (c) { case 255: return 1; case -1: return 2; } return 3; }
+
 int main(void) {
-  printf("%d %d %d %d %d %d\n", shifts(40), constant(5), dead(1), dead(6), only_set(2), only_set(8));
+  printf("%d %d %d %d %d %d %d\n", shifts(40), constant(5), dead(1), dead(6), only_set(2), only_set(8), narrow(-1));
   return g - 3;
 }
