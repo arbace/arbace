@@ -392,18 +392,35 @@
       (free-rest! d [ra])
       {:r d :t :bool :own true})))
 
+(defn- signed-at
+  "The constant v's bits at the signed width whose minimum is m, sign-extended (ci's signedAt)."
+  ^long [^long v ^long m]
+  (let [k (- 63 (Long/numberOfTrailingZeros m))] (bit-shift-right (bit-shift-left v k) k)))
+
+(defn- signed-at!
+  "The register r's, in place."
+  [r ^long m]
+  (let [k (- 63 (Long/numberOfTrailingZeros m))]
+    (case k
+      0 nil
+      32 (canon! :i32 r)
+      48 (canon! :i16 r)
+      56 (canon! :i8 r)
+      (do (ins! (list 'lsl (X r) (X r) (imm k))) (ins! (list 'asr (X r) (X r) (imm k)))))))
+
 (defn- gen-div
   "ci's SDiv, SRem (min: the width's minimum) and UDiv, URem (mask): the traps' tests exit to the evaluator's step."
   [h a b z]
   (let [signed (#{'ci/SDiv 'ci/SRem} h)
         rem? (#{'ci/SRem 'ci/URem} h)
         ;; a constant divisor neither 0 nor -1, with the allocator: no trap to test for (§32)
-        safe (and (regs?) (:c b) (not (#{0 -1} (:c b))) (or signed (not (zero? (bit-and (long (:c b)) (long (:c z)))))))
+        safe (and (regs?) (:c b) (if signed (not (#{0 -1} (signed-at (:c b) (:c z)))) (not (zero? (bit-and (long (:c b)) (long (:c z)))))))
         ra (reg! a) rb (reg! b)
         own (fn [[r o]] (if o r (let [n (alloc!)] (ins! (list 'mov (X n) (X r))) n)))
         x (own ra) y (own rb)
         slow (when-not safe (slow-label!))]
     (when *exe* (swap! *isa-state* assoc :trap :de))
+    (when signed (signed-at! x (:c z)) (signed-at! y (:c z)))
     (if signed
       (when-not safe
       (let [ok (label!) m (alloc!)]

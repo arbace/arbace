@@ -1071,20 +1071,29 @@ statement, every statement operation ci's own statement (`ci.Label`, `ci.Jump`, 
 switches find the label among their statements by `Has` and run from it by `Enter`, at any depth (a jump into a scope, a branch
 or a loop; a switch entering its body at its case's label). So the evaluator keeps ci's protocol, not plain structured
 evaluation. A value region (`scf.and`, `scf.or`, `scf.elvis`, `scf.if` with a result, `scf.seq`, `scf.stmt-expr`) runs its
-steps in order and gives its `scf.yield`'s register; a statement inside one has its control ignored, as ci's `IStmt` ignores it
-(a jump out of a statement expression is not followed: ci's behaviour, inherited).
+steps in order and gives its `scf.yield`'s register. A jump a statement inside one takes (a return, break, continue or goto out of
+a statement expression) leaves the expression at once, as ci's `IStmt` has it since queue 680 (`ci.SxJump`): the operation holding
+the region stands as a statement of its own in a `ci.SxCatch`, whose control is the jump, so the operations after it, the rest of
+the C statement, do not run. Until c-left-3-1223 the evaluator ignored it: a scalar's was lost in silence, an aggregate's read the
+address the jump had left unset (ci-run/stmt-expr-jumps.c, stmt-expr-aggregate.c). Native code refuses a function that has one by
+name, and the evaluator runs it.
 
 ### 12.4 Numerics (CRS9 (b))
 
 Every operation has one defined result or traps, and here it is ci's (CS10 (a)): integers wrap to their `:ty` (ci's `Norm`),
-shift counts are masked, an integer division by zero or MIN / -1 raises SIGFPE (an unsigned division's divisor zero at its
-width: a `u8` divisor of 256 is 0, rv-crs23-a9's find; a signed division reads its operands as they are, so a unit's constant
-outside its `:ty`, as the kernel's folds-unit's at `i8`, is the unit's own fault, its answer ci's, the evaluator's and the
-fold's alike; C never divides below `int`, gcc 15.2's answers agreeing), a float is rounded to float after each operation when
-`:f32` says so, conversions are cvttsd2si's, the wide types (`__int128`, `_BitInt`, x87's extended, `_Float128`, the decimal
+shift counts are masked, an integer division by zero or MIN / -1 raises SIGFPE (a division reads its operands' bits at its
+width, sign-extended when signed: a `u8` or `i8` divisor of 256 is 0, rv-crs23-a9's find and c-left-3-1223's; on ci, the evaluator,
+the fold and the native templates alike; C never divides below `int`; test/core/kernel/udiv/ and sdiv/), a float is rounded to
+float after each operation when `:f32` says so, conversions are cvttsd2si's, the wide types (`__int128`, `_BitInt`, x87's extended, `_Float128`, the decimal
 types) are crt's. The flat dialect carries no licence to assume (no `nsw`, `nuw`, `inbounds`): C's node program holds none, so
 the checked mode CRS9 (b) describes has nothing to check yet. It comes with the first dialect that carries one (LLVM IR's, CR5):
 the licence an attribute, the evaluator's checked mode a trap where it is violated, the compiler ignoring it (Q3).
+
+*A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
+their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,
+at the width 1, and `lt` at `i8` of 256 and 1 is 0, at the width 1; ci and the evaluator agree. Every operation leaves its result
+extended to its `:ty`, so only a hand-written unit or an importer that stores an unextended word can tell. The cure touches the
+table's bodies, their native templates and cf2g's text, for every shift and comparison.
 
 *Ruled since (the user, 2026-12-22):* FL5 (a) and CR5-Q3 (a), which drop the licences at the import, stand in the place of CRS9 (b)'s
 checked mode in this plan; the mode, a tool that finds undefined behaviour, is a later item.
@@ -7349,6 +7358,7 @@ that the judges refuse.
    ieee/20041213-1.c: `extern double sqrt (double) __asm ("sqrtf")`.
    - c2r ignores the label, and so does ci: its builder reads no :c/asm-label, so both call sqrt.
    - c2r's run is therefore ci's. The gap is ci's (gcc calls sqrtf) and is left to the C crop.
+   - Closed since (c-left-3-1223): ci links by the label's symbol (doc/c/SPEC.md); c2r and cgo refuse such a use by name.
 
 **Decisions** (each built on its recommended option; 226-D1 to D3 confirmed as built by the user, 2026-12-22 19:30 to 19:44 UTC):
 
@@ -7681,8 +7691,12 @@ Faults found beside other slices; each printed right or refused by name:
   looked through, and one literal is given its C type. Fixture c2r-lit-ops.c; controls `lit-ops`, `lit-bare`.
 - **A symbol that is not the name's.** Refused c2r-symbol: a use of an extern under an asm label (`extern int y __asm__("x")`), a
   use of the name a definition's label takes, a weak object or function that neither the unit nor musl defines (`&w ? .. : ..`), an
-  external definition under a label in a linked unit. ci reads no label. A weak declaration of a name musl defines prints as a
-  plain extern. Fixture c2r-link-names.c; controls `asm-label`, `weak-ref`.
+  external definition under a label in a linked unit. ci reads the label since c-left-3-1223. A weak declaration of a name musl defines prints as a
+  plain extern. Fixture c2r-link-names.c; controls `asm-label`, `weak-ref`. cgo leaves to ci, by name, a function that names such a
+  function or object or is one (`strnlen of the asm label my_strnlen`): it finds them by the C name, and called another. Fixture
+  test/c/run/asm-label.c, whose run differs with CGO_FAULT=asm-label.
+  The address of a weak function the link finds nowhere is 0 in cgo's text as in ci's program (it was its id's, so `if (f)` was folded
+  true and the call died): test/c/run/weak-undefined.c, CGO_FAULT=weak-null.
 - **A definition musl's own members call** (a program's `setitimer`, which musl's `alarm` calls). By ELF's rule in a static link the
   program's definition is the one the archive's member reaches, and gcc -static and ci both answer so; a private Rust item left it musl's.
   c2r reads musl's index (`libc-takes`): such a definition is `extern "C"` under its symbol and the program is linked statically
@@ -26522,7 +26536,7 @@ A block is worked on as its expression trees: each value's operation under the o
 | `forward` | a slot's known value (a constant, or a copy of another slot) at its reads, followed through the structured regions in the order they run: both arms meet, a loop starts from what it does not write, a label from nothing; a loop or a switch with a label a jump outside it may reach starts from nothing too, and in a function with a `goto *` every label may be reached |
 | `sink` | a slot written once and read once: the value at its read, when nothing evaluated between conflicts with it and the read is not in a branch or a loop |
 | `dead` | a value nothing uses, an operand kept for its effect alone, a store to a slot nothing reads, a store written over before it is read, empty branches, scopes in scopes |
-| `inline` | a call by index of a *leaf*: a function with no frame, memory, trap, unknown call, label, wide value or setjmp, at most 64 operations, its returns a value of nested `scf.if`s. Its slots are new ones of the caller, the parameters stored right to left as the call evaluates them, an `f32` rounded, a slot read before it is written zeroed, as a frame is. Every call that stays is counted by its reason |
+| `inline` | a call by index of a *leaf*: a function with no frame, memory, trap, unknown call, label, wide value or setjmp, at most 64 operations, its returns a value of nested `scf.if`s, none inside a returned value or a condition (a statement expression's: it would be the caller's, sx-inline.core; c-left-3-1223). Its slots are new ones of the caller, the parameters stored right to left as the call evaluates them, an `f32` rounded, a slot read before it is written zeroed, as a frame is. Every call that stays is counted by its reason |
 
 The first step's list: inline, dead, forward, fold, dead, sink, forward, fold, dead, sink. The second step adds `promote`, `cse` and
 `inline-untraced` (§34.9) and gives the default list its present form (§34.10).

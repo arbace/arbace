@@ -677,6 +677,14 @@
   (let [m (meta (second f)) r (when ('#{c/defn c/declare} (first f)) (:tag (meta (nth f 2 nil))))]
     (if r (assoc m :c/ret-type r) m)))
 
+(defn asm-label
+  "The symbol a declaration's asm label gives its name (GNU's `int foo (void) __asm__ (\"bar\")`, the metadata's :c/asm-label), or
+  nil: gcc's set_user_assembler_name. A register variable's names a register, no symbol."
+  [m]
+  (when-let [^String l (and (not (:register m)) (:c/asm-label m))]
+    (let [s (apply str (map second (re-seq #"\"((?:[^\"\\]|\\.)*)\"" l)))]
+      (when-not (or (= "" s) (str/includes? s "\\")) s))))
+
 (defn paren-decl-attrs
   "The attribute forms inside the declarator of a declared name's metadata `m` (decl-meta's) that are the declaration's: after a
   `*`, then after a `(`."
@@ -3465,10 +3473,16 @@
 ;;   [:string off t v]    the string literal v into the character array t (its rest zeroed)
 ;;   [:zero off n]        n bytes zeroed (a braced value's subobject, a union given another member)
 ;;   [:embed v]           an #embed among the elements
+;; What a later initializer overrides is not evaluated (c-left-3-1223, the user's ruling of 2026-12-22 that ci follows gcc where C
+;; leaves it open; C23 6.7.11p20): its events are not given (iw-overridden). An event of a range designator's value has the
+;; metadata :range, a token of the range: the events of one token whose value is the same (identical) form are its value for each
+;; element of the range, evaluated ONCE, at the first of them, and copied (gcc's manual; c-typeck.cc's c_save_expr).
 ;; *iw* holds the caller's parts: :vtype (a value's type, nil when unknown), :ival (a designator's index), :refuse (an
 ;; element past an array's bound), :desig (the initializer holds a designator), :ulast (each union's last member), :top
 ;; (an atom: the outermost array's highest index plus one), :flex (an atom, when asked for: the bytes the initializer gives the
-;; flexible array member, after-tag 264), :untold-whole (a value of unknown type for an aggregate taken
+;; flexible array member, after-tag 264), :const (whether a value is constant, asked of a range's braced list; without it none is
+;; saved), :static (the object has static storage: its initializer's values are constants, none saved, and a compound literal's
+;; members stay when a part of it is written after it), :untold-whole (a value of unknown type for an aggregate taken
 ;; whole: the count's, high rather than low).
 
 (def ^:dynamic *iw* nil)
@@ -3526,6 +3540,71 @@
       (if (and (some? old) (not= old j)) [[:zero off (iw-size t)]] []))
     []))
 
+(def ^:private ^:dynamic *iw-range*
+  "The value of the range designator being walked, [FORM TOKEN SAVED], or nil: SAVED (a delay) whether it is a braced list that is
+  not constant, one saved value to gcc (c_save_expr of its CONSTRUCTOR)."
+  nil)
+
+(defn- iw-range-of
+  "*iw-range* for the range lo to hi given the value v: an outer path's own when v is its value (`[0 ... 1][0 ... 1] = v`)."
+  [lo hi v]
+  (cond (and *iw-range* (identical? v (first *iw-range*))) *iw-range*
+        (< (long lo) (long hi)) [v (Object.) (delay (boolean (and (iw-init? v) (not (:static *iw*)) (:const *iw*) (not ((:const *iw*) v)))))]
+        :else nil))
+
+(defn- iw-mark
+  "The events evs of the value x given the subobject of type t at off, marked when x is the range's value: :range its token (an
+  outer range's in an inner one's place), and for a saved braced list :whole [off size], the subobject."
+  [evs x t off]
+  (if (and *iw-range* (identical? x (first *iw-range*)))
+    (let [[_ token saved] *iw-range* whole (when @saved [off (iw-size t)])]
+      (mapv #(vary-meta % (fn [m] (cond-> (assoc m :range token) whole (assoc :whole whole)))) evs))
+    evs))
+
+(defn- iw-overridden
+  "The events evs less those a later one overrides (output_init_element, push_init_level and find_init_member of gcc's
+  c-typeck.cc): one whose bytes (a bit-field's bits) are written whole after it, zeroes included; and a value given whole that is
+  no braced list (:copy), or a range's saved one (:whole), a part of which is written after it: the rest of its subobject is
+  zero then, as gcc's is (`{.q = g (), .q.x = 5}` calls no g, and q.y is 0)."
+  [evs]
+  (let [v (vec evs)
+        written (java.util.TreeMap.)     ; the bits written after the event looked at: [start end), disjoint, by start
+        add! (fn [a b]
+               (let [e (.floorEntry written a)
+                     a2 (if (and e (>= (long (.getValue e)) (long a))) (.getKey e) a)]
+                 (loop [b (long b)]
+                   (let [e (.ceilingEntry written a2)]
+                     (if (and e (<= (long (.getKey e)) b))
+                       (do (.remove written (.getKey e)) (recur (max b (long (.getValue e)))))
+                       (.put written a2 b))))))
+        covered? (fn [a b] (let [e (.floorEntry written a)] (and e (>= (long (.getValue e)) (long b)))))
+        touched? (fn [a b] (let [e (.lowerEntry written b)] (and e (> (long (.getValue e)) (long a)))))
+        bits (fn [off size] (let [a (* 8 (long off))] [a (+ a (* 8 (long size)))]))
+        span (fn [[k off x _ m]]
+               (case k
+                 :bits (let [a (+ (* 8 (+ (long off) (long (or (:off m) 0)))) (long (or (:bitoff m) 0)))] [a (+ a (long (:bits m)))])
+                 :zero (bits off x)
+                 (bits off (iw-size x))))]
+    (if (or (< (count v) 2) (some #(= :embed (first %)) v))
+      v
+      ;; from the last event back; kept: the saved value whose events are being passed, none of its parts written after it
+      (loop [i (dec (count v)) kept nil out ()]
+        (if (neg? i)
+          (vec out)
+          (let [e (nth v i)
+                [a b] (span e)
+                id (when-let [w (:whole (meta e))] [w (:range (meta e))])
+                ;; (a compound literal in a static object's initializer is its list to gcc, whose other members stay)
+                w (or (first id) (when (and (= :copy (first e))
+                                            (not (and (:static *iw*) (let [x (nth e 3)] (and (seq? x) (= 'compound-lit (first x)))))))
+                                   [(second e) (iw-size (nth e 2))]))
+                [wa wb] (when w (bits (first w) (second w)))]
+            (cond
+              (and (< a b) (covered? a b)) (recur (dec i) kept out)
+              (and w (not (and id (= id kept))) (touched? wa wb))
+              (do (add! wa wb) (recur (dec i) nil (cons [:zero (first w) (second w)] out)))
+              :else (do (add! a b) (recur (dec i) id (cons e out))))))))))
+
 (defn- iw-whole?
   "Whether the value v given the subobject of type t writes all of it: a scalar's, a braced list's, a string's for a character
   array. An expression for an aggregate's first scalar (brace elision) writes a part, as gcc's push_init_level takes the
@@ -3580,6 +3659,8 @@
             ;; a member's designator ends an array whose braces are elided, short of its last element too (`{.a[1] = 1, .b = 2}`)
             (and (not bd) (keyword? (first els))) [(out) els]
             (and n (>= i (long n)) (not (and bd (or (keyword? (first els)) (iw-at? (first els)))))) [(out) els]
+            ;; a member's designator is of a level outside (`.s[1] = 'u', .n = 3`: it ended the path's level)
+            (and (not bd) (keyword? (first els))) [(out) els]
             :else
             (let [e (first els)]
               (if (iw-at? e)
@@ -3590,18 +3671,19 @@
                         [lo hi] (iw-range d)
                         _ (when (and n (>= hi (long n))) ((:refuse *iw*) "initializer element past the counted size"))
                         _ (seen! hi)
-                        bd2 (if (= bd :path) false bd)]
+                        bd2 (if (= bd :path) false bd)
+                        rng (iw-range-of lo hi v)]
                     (if (seq more)
                       ;; the range's elements but the last given the value alone; the last's path goes on in it
                       (do (doseq [j (range lo hi)]
-                            (put! nil (first (iw-designated et (+ off (* j es)) more v))))
-                          (let [[evs rst] (iw-list et (+ off (* hi es)) (cons (cons 'at more) (next els)) :path false)]
+                            (put! nil (binding [*iw-range* rng] (first (iw-designated et (+ off (* j es)) more v)))))
+                          (let [[evs rst] (binding [*iw-range* rng] (iw-list et (+ off (* hi es)) (cons (cons 'at more) (next els)) :path false))]
                             (put! nil evs)
                             (recur rst (inc hi) bd2)))
                       (let [w (iw-whole? et v)]
                         (doseq [j (range lo hi)]
-                          (put! (when w j) (first (iw-fill et (+ off (* j es)) [v] true))))
-                        (let [[evs rst] (iw-fill et (+ off (* hi es)) (next els) false)]
+                          (put! (when w j) (binding [*iw-range* rng] (first (iw-fill et (+ off (* j es)) [v] true)))))
+                        (let [[evs rst] (binding [*iw-range* rng] (iw-fill et (+ off (* hi es)) (next els) false))]
                           (put! (when w hi) evs)
                           (recur rst (inc hi) bd2))))))
                 (let [[evs rst] (iw-fill et (+ off (* i es)) els false)]
@@ -3649,7 +3731,7 @@
                                       (let [[evs rst] (iw-list st sa (cons (cons 'at (rest desig)) (next els)) :path false)]
                                         (put! nil (into uz evs))
                                         rst)
-                                      (:bits mm) (do (put! (if union? 0 j) (conj uz [:bits off st v mm])) (nnext els))
+                                      (:bits mm) (do (put! (if union? 0 j) (into uz (iw-mark [[:bits off st v mm]] v st off))) (nnext els))
                                       ;; the value, and for an aggregate's first scalar its brace elision's next ones (p20)
                                       :else (let [[evs rst] (iw-fill st sa (next els) false)]
                                               (put! (when (iw-whole? st v) (if union? 0 j)) (into uz evs))
@@ -3676,14 +3758,18 @@
     (cond
       (empty? ds) (iw-fill t off [v] true)
       (keyword? d) (let [subs (iw-subs t)
-                         direct (first (filter #(= (first %) d) subs))
-                         anon (when-not direct (first (filter #(and (= (first %) (keyword "")) (some (fn [x] (= (first x) d)) (iw-anon-members (second %)))) subs)))
-                         [_ st moff mm] (or direct anon ((:refuse *iw*) "no member " d))]
-                     (if anon
-                       (iw-designated st (+ off (long moff)) ds v)
-                       (if (and (:bits mm) (= 1 (count ds)))
-                         [[[:bits off st v mm]]]
-                         (iw-designated st (+ off (long moff)) (rest ds) v))))
+                         at (fn [f] (first (keep-indexed (fn [j s] (when (f s) j)) subs)))
+                         direct (at #(= (first %) d))
+                         anon (when-not direct (at #(and (= (first %) (keyword "")) (some (fn [x] (= (first x) d)) (iw-anon-members (second %))))))
+                         j (or direct anon ((:refuse *iw*) "no member " d))
+                         [_ st moff mm] (nth subs j)
+                         ;; a union's other member zeroes it first, in each of the range's elements as in the last (iw-list)
+                         uz (if (= :union (:k t)) (iw-union-member t off j) [])
+                         [evs] (cond
+                                 anon (iw-designated st (+ off (long moff)) ds v)
+                                 (and (:bits mm) (= 1 (count ds))) [(iw-mark [[:bits off st v mm]] v st off)]
+                                 :else (iw-designated st (+ off (long moff)) (rest ds) v))]
+                     [(into uz evs)])
       :else (let [es (iw-size (:of t))
                   [lo hi] (iw-range d)]
               [(vec (mapcat (fn [j] (first (iw-designated (:of t) (+ off (* j es)) (rest ds) v))) (range lo (inc hi))))]))))
@@ -3706,18 +3792,19 @@
     (when-let [nx (and s (nil? (:n t)) (iw-string? s) (some #{:array} *iw-levels*) (:flex-nested *iw*))]
       (reset! nx true))
     (cond
-      (and (iw-init? x) (= 2 (count x)) (iw-char-array? t) (iw-string? (second x))) [[[:string off t (second x)]] (rest els)]
+      (and (iw-init? x) (= 2 (count x)) (iw-char-array? t) (iw-string? (second x))) [(iw-mark [[:string off t (second x)]] x t off) (rest els)]
       (iw-init? x)
       (if (iw-agg? t)
         ;; explicit braces take no earlier value of the subobject (gcc's push_init_level calls find_init_member only for an
         ;; implicit level, c-typeck.cc; 6.7.9p19): zeroed first where a designator may have written it (queue 826's review, F2)
-        [(cond->> (first (iw-list t off (rest x) true false))
-           (:desig *iw*) (into [[:zero off (iw-size t)]]))
+        [(iw-mark (cond->> (first (iw-list t off (rest x) true false))
+                    (:desig *iw*) (into [[:zero off (iw-size t)]]))
+                  x t off)
          (rest els)]
-        [(if (next x) (first (iw-fill t off (rest x) true)) []) (rest els)])
-      (and (iw-char-array? t) (iw-string? x)) [[[:string off t x]] (rest els)]
+        [(iw-mark (if (next x) (first (iw-fill t off (rest x) true)) []) x t off) (rest els)])
+      (and (iw-char-array? t) (iw-string? x)) [(iw-mark [[:string off t x]] x t off) (rest els)]
       (and (seq? x) (= 'c/embed (first x))) [[[:embed x]] (rest els)]
-      (iw-complex? t) [[[:store off t x]] (rest els)]
+      (iw-complex? t) [(iw-mark [[:store off t x]] x t off) (rest els)]
       (iw-agg? t)
       (let [xt (some-> ((:vtype *iw*) x) unq)]
         (if (or (and (#{:struct :union} (:k xt)) (compatible? xt t))
@@ -3726,9 +3813,9 @@
                 ;; a string literal never writes a structure, union or vector whole: it starts its brace elision (6.7.9p20;
                 ;; queue 830's review, H1)
                 (and (nil? xt) (:untold-whole *iw*) (not (iw-string? x))))
-          [[[:copy off t x]] (rest els)]
+          [(iw-mark [[:copy off t x]] x t off) (rest els)]
           (iw-list t off els false false)))
-      :else [[[:store off t x]] (rest els)])))
+      :else [(iw-mark [[:store off t x]] x t off) (rest els)])))
 
 (defn init-walk
   "The events of the initializer init into the object of type t (the walker's, above), with the caller's parts p (*iw*'s
@@ -3738,9 +3825,10 @@
     (binding [*iw* (merge {:refuse (fn [& msg] (throw (ex-info (apply str msg) {:c/iw true})))
                            :desig desig :ulast (when desig (HashMap.)) :top (atom 0)}
                           p)]
-      (if (and (iw-init? init) (iw-agg? t) (not (iw-complex? t)))
-        (iw-list t 0 (rest init) true (= :array (:k (unq t))))
-        (iw-fill t 0 (if (iw-init? init) (rest init) [init]) true)))))
+      (let [[evs rst] (if (and (iw-init? init) (iw-agg? t) (not (iw-complex? t)))
+                        (iw-list t 0 (rest init) true (= :array (:k (unq t))))
+                        (iw-fill t 0 (if (iw-init? init) (rest init) [init]) true))]
+        [(if desig (iw-overridden evs) evs) rst]))))
 
 (defn- init-count
   "The number of elements an initializer gives an array of element type `et` (6.7.11): a braced list's the walker's highest
@@ -4574,6 +4662,9 @@
     (when (and fn? (not param) (= :i lk) (file-scope?) (not (.containsKey ^HashMap (cx :fn-decl-at) n)))
       (.put ^HashMap (cx :fn-decl-at) n [(or (:line m) *line*) *unit* *unit-line?* *system-unit* *unit-info* (:inline m)
                                          (boolean (some #(#{"alias" "weakref" "ifunc"} (first %)) (apply attrs-of m all-attr-keys)))]))
+    ;; the C name of an asm label's symbol, the first the identifier gets (an alias's target is a symbol)
+    (when-let [l (and (not param) (#{:x :i} lk) (asm-label m))]
+      (let [^HashMap an (cx :asm-names)] (when-not (or (.containsKey an l) (.containsValue an n)) (.put an l n))))
     ;; item 281's follow-up: a file-scope function's alias attribute (not weakref's), its target and where it stands
     (when (and fn? (not param) (file-scope?) (not (.containsKey ^HashMap (cx :fn-alias-at) n)))
       (let [as (decl-attr-items m)
@@ -4826,6 +4917,89 @@
 (defn- note-vm-decl! [t]
   (when (and *decl-vm* (not (file-scope?)) (vm-type? (unq t))) (vreset! *decl-vm* true)))
 
+;; ---------------------------------------------------------------------------------------------
+;; GNU's local labels, a block's own (c-left-3-1223)
+
+(def label-names-key
+  "The key of a function definition's metadata that maps a local label's name as scope-labels wrote it to the source's."
+  :arbace.c.check/label-names)
+
+(defn- local-label-decls
+  "The local labels a block's form declares itself (`(let [(c/local-labels :x) ..] ..)`), a vector."
+  [x]
+  (if (and (seq? x) (= 'let (first x)) (vector? (second x)))
+    (vec (mapcat #(when (and (seq? %) (= 'c/local-labels (first %))) (rest %)) (second x)))
+    []))
+
+(defn- scope-labels-fn
+  "scope-labels of one file-scope definition."
+  [f]
+  (let [decls (HashMap.)                ; label -> the blocks (one each) that declare it
+        plain (HashSet.)                ; the labels of a function's own: defined, or named by a goto, where no block declares them
+        all (HashSet.)
+        locals (volatile! false)
+        look (fn look [x env]
+               (cond
+                 (seq? x) (let [ls (local-label-decls x) env (into env ls)]
+                            (doseq [l (distinct ls)] (vreset! locals true) (.put decls l (inc (long (or (.get decls l) 0)))))
+                            (case (first x)
+                              (label goto label-addr) (let [l (second x)] (.add all l) (when-not (contains? env l) (.add plain l)))
+                              nil)
+                            (doseq [y x] (look y env)))
+                 (vector? x) (doseq [y x] (look y env))
+                 :else nil))]
+    (look f #{})
+    (let [twice (when @locals (set (for [[l n] decls :when (or (> (long n) 1) (.contains plain l))] l)))]
+      (if (empty? twice)
+        f
+        (let [names (HashMap.)
+              fresh (fn [l] (loop [i 1]
+                              (let [k (keyword (str (name l) "__" i))]
+                                (if (or (.containsKey names k) (.contains all k) (.containsKey decls k))
+                                  (recur (inc i))
+                                  (do (.put names k l) k)))))
+              ;; an asm goto's template names its labels too: %l[x]
+              asm-labels (fn [x env]
+                           (let [ls (:goto (apply hash-map (drop 2 x)))]
+                             (if-let [ch (seq (filter (fn [[a b]] (not= a b)) (map (fn [l] [l (get env l l)]) ls)))]
+                               (let [tmpl (reduce (fn [^String t [a b]] (.replace t (str "%l[" (name a) "]") (str "%l[" (name b) "]")))
+                                                  (second x) ch)]
+                                 (apply list (first x) tmpl
+                                        (mapcat (fn [[k v]] [k (if (= :goto k) (with-meta (mapv #(get env % %) v) (meta v)) v)])
+                                                (partition 2 (drop 2 x)))))
+                               x)))
+              same (fn [x ys] (every? true? (map identical? x ys)))
+              walk (fn walk [x env]
+                     (cond
+                       (seq? x)
+                       (let [mine (into {} (for [l (distinct (local-label-decls x)) :when (contains? twice l)] [l (fresh l)]))
+                             env (into env mine)
+                             x2 (cond
+                                  (and (#{'label 'goto 'label-addr} (first x)) (contains? env (second x)))
+                                  (apply list (first x) (env (second x)) (drop 2 x))
+                                  (= 'c/local-labels (first x)) (apply list (first x) (map #(get env % %) (rest x)))
+                                  (and (= 'c/asm (first x)) (string? (second x)) (odd? (count (rest x)))) (asm-labels x env)
+                                  :else x)
+                             ys (doall (map #(walk % env) x2))]
+                         (if (and (identical? x x2) (same x ys)) x (with-meta (apply list ys) (meta x))))
+                       (vector? x) (let [ys (mapv #(walk % env) x)] (if (same x ys) x (with-meta ys (meta x))))
+                       :else x))
+              g (walk f {})]
+          (vary-meta g assoc label-names-key (into {} names)))))))
+
+(defn scope-labels
+  "The forms with each `__label__` (c-parser.cc's c_parser_label_declaration) that shares its name with another block's, or with
+  a label of a function's own, given a name of its own, in its block and where that block sees it: a statement expression and a
+  nested function (its nonlocal goto) too, as c-decl.cc's bindings scope it. The checker and the builder know a function's labels
+  by name. A definition with none such is kept identical, so the forms once made are made again the same."
+  [forms]
+  (mapv (fn [f] (if (and (seq? f) (= 'c/defn (first f))) (scope-labels-fn f) f)) forms))
+
+(defn- label-name
+  "A label as the source wrote it, in a message."
+  [l]
+  (name (get (cx :label-names) l l)))
+
 (defn- check-jumps!
   "A function body's gotos into the scope of a variably modified identifier (gcc's c_check_switch_jump_warnings' goto twin,
   check_earlier_gotos / c_release_switch_bindings: an error), and into a GNU statement expression (queue 680). Item 352 (gcc
@@ -4841,8 +5015,9 @@
               (binding [*line* ln] (err! "jump into scope of identifier with variably modified type")))
             (when (some #(not (contains? gx %)) lx)
               (binding [*line* ln] (err! "jump into statement expression"))))
-        (when (and asm (.add undefined l))
-          (binding [*line* ln] (err! (str "label '" (name l) "' used but not defined"))))))))
+        ;; and a goto's to a label only a block it is not in declares, which the reader takes (scope-labels gave that one its name)
+        (when (and (or asm (some #(= l %) (vals (cx :label-names)))) (.add undefined l))
+          (binding [*line* ln] (err! (str "label '" (label-name l) "' used but not defined"))))))))
 
 (def cleanups-key
   "The key of a check's :results that is true when a declaration of the unit has a cleanup handler (cleanup!)."
@@ -4890,7 +5065,7 @@
     ;; item 389 (decision 86, gcc 15.2's answer data/885b b23, line 2): a label the block declares again is c-decl.cc's
     ;; declare_label "duplicate label declaration 'L'"
     (binding [*line* (line-of f)]
-      (reduce (fn [seen l] (when (contains? seen l) (err! (str "duplicate label declaration '" (name l) "'"))) (conj seen l))
+      (reduce (fn [seen l] (when (contains? seen l) (err! (str "duplicate label declaration '" (label-name l) "'"))) (conj seen l))
               (or (:labels sc) #{}) (rest f)))
     ;; item 389: the declaring function's set kept beside the labels (:label-owner), where a nested function's goto marks
     ;; one used ([:used L]), and each label's line ([:line L N]) for labels-check!
@@ -4933,7 +5108,7 @@
                     (and (seq? x) (= 'label (first x)))
                     (let [l (second x)]
                       (when (or (not (.add seen l)) (and (contains? enc l) (not (some-> own (.contains l)))))
-                        (binding [*line* (line-of x)] (err! (str "duplicate label '" (name l) "'"))))
+                        (binding [*line* (line-of x)] (err! (str "duplicate label '" (label-name l) "'"))))
                       (doseq [y (drop 2 x)] (walk y)))
                     (or (seq? x) (vector? x)) (doseq [y x] (walk y))
                     :else nil))]
@@ -4943,7 +5118,7 @@
               :when (and (not (.containsKey labels l))
                          (or (.contains own [:used l]) (some #(= l (second %)) gotos)))]
         (binding [*line* (or (some #(when (and (vector? %) (= :line (first %)) (= l (second %))) (nth % 2)) (seq own)) *line*)]
-          (err! (str "label '" (name l) "' used but not defined")))))))
+          (err! (str "label '" (label-name l) "' used but not defined")))))))
 
 (declare check-var*)
 
@@ -5271,7 +5446,8 @@
                        (declare-object! pn pt pm :obj nil true)))))
         (record! ps ft)
         (let [labels (HashMap.) gotos (ArrayList.)]
-          (binding [*cx* (assoc *cx* :fn-name n :fn-ret (:ret ft) :fn-inline-ext @inline-ext :labels labels :gotos gotos :declared-labels (HashSet.))
+          (binding [*cx* (assoc *cx* :fn-name n :fn-ret (:ret ft) :fn-inline-ext @inline-ext :labels labels :gotos gotos :declared-labels (HashSet.)
+                                 :label-names (or (get (meta f) label-names-key) (cx :label-names)))
                     *vm-scope* #{}]
             (check-block-items body)
             (labels-check! body labels gotos)
@@ -5686,7 +5862,7 @@
 (defn- new-cx [std opts]
   {:std std :scopes (ArrayList.) :errors (ArrayList.) :annot nil :annotating (atom false)
    :done-units (HashSet.) :defs (IdentityHashMap.) :inline-statics (ArrayList.) :fn-extdef (HashSet.) :obj-defined (HashSet.)
-   :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
+   :fn-attrs (when (:results opts) (atom {:i 0 :fns {}})) :used-fns (HashSet.) :fn-defined (HashSet.) :fn-decl-at (HashMap.) :fn-alias-at (java.util.LinkedHashMap.) :asm-names (HashMap.) :units {} :pack-state (atom {}) :ldouble-size (:ldouble-size opts 16)
    :unsigned-char (:unsigned-char opts) :pedantic (:pedantic opts) :ext-lines (:ext-lines opts) :sys-dirs (:sys-dirs opts) :base (:base opts)
    :permissive (:permissive opts) :no-implicit-int (:no-implicit-int opts) :no-c2y-compat (:no-c2y-compat opts) :no-c23-compat (:no-c23-compat opts) :exec-charset (:exec-charset opts)})
 
@@ -5695,7 +5871,8 @@
   builtins' forms `builtins` declared first: {:errors [...] :items [[line [annotation...]] ...]} (the
   items when `annotate`)."
   [rd std builtins & {:keys [annotate ldouble-size unsigned-char results pedantic ext-lines sys-dirs base notes no-c2y-compat no-c23-compat exec-charset permissive no-implicit-int compile]}]
-  (let [c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
+  (let [rd (update rd :forms scope-labels) ; a block's own labels by name (ci's check-read did it: the same forms again)
+        c (assoc (new-cx std {:ldouble-size (or ldouble-size 16) :unsigned-char unsigned-char :pedantic pedantic :ext-lines ext-lines :sys-dirs sys-dirs :base base
                                       :permissive permissive :no-implicit-int no-implicit-int :no-c2y-compat no-c2y-compat :no-c23-compat no-c23-compat :exec-charset exec-charset :results results})
                  :units (into {} (for [[k u] (:units rd)] [(str k) u]))
                  :line-map (:line-map rd)
@@ -5729,7 +5906,7 @@
       ;; (handle_alias_pairs, cgraphunit.cc:1567; clang: "alias must point to a defined variable or function"); a target that
       ;; is itself a function's alias is its symbol (alias-chain.c, gcc's "chain 42 1 1"), refused, if at all, as that alias
       (when (or compile results)
-        (doseq [[n [tg ln u ul su ui]] (cx :fn-alias-at)]
+        (doseq [[n [tg ln u ul su ui]] (cx :fn-alias-at) :let [tg (get (cx :asm-names) tg tg)]]
           (when-not (or (.contains ^HashSet (cx :fn-defined) tg) (.contains ^HashSet (cx :obj-defined) tg)
                         (.containsKey ^HashMap (cx :fn-alias-at) tg))
             (binding [*line* ln *unit* u *unit-line?* ul *system-unit* su *unit-info* ui]
