@@ -83,6 +83,18 @@
   (let [(values _ ok) (aget x86Atomic n)]
     (return ok)))
 
+(go/var ^{:tag (map string bool) :doc "x86Base are the registers an atomic access's address may be based on (x86Atomic): the general 64-bit ones, not RIP (the\ntemplates' address is the host's, a register's), and not none (an absolute address).\n"} x86Base
+  (lit (map string bool) ["RAX" true] ["RBX" true] ["RCX" true] ["RDX" true] ["RSI" true] ["RDI" true] ["RBP" true] ["RSP" true]
+    ["R8" true] ["R9" true] ["R10" true] ["R11" true] ["R12" true] ["R13" true] ["R14" true] ["R15" true]))
+
+(go/func atomicAddr "atomicAddr is whether the memory operand of the decoded instruction d (its MCInst operands BASE SCALE INDEX DISP SEGMENT, the\nscale the first number, an absent register \"\") is the templates': a base of x86Base alone, scale 1, no index, displacement 0, no segment.\n" ^bool [^{:tag (* x86i/Inst)} d]
+  (let [mi (.-MI d)]
+    (range [j m mi]
+      (when [(values _ err) (strconv/Atoi m)] (== err nil)
+        (return (and (>= j 1) (<= (+ j 4) (len mi)) (aget x86Base (aget mi (- j 1))) (== m "1") (== (aget mi (+ j 1)) "")
+                     (== (aget mi (+ j 2)) "0") (== (aget mi (+ j 3)) "")))))
+    (return false)))
+
 (go/func x86Whitelist "x86Whitelist is the instruction's refusal by the whitelist, \"\" when it may run natively.\n" ^string [^{:tag (* x86i/Inst)} d]
   (when [(values _ fp) (aget x86X87 (.-Name d))] (and (not fp) (not (aget x86Allowed (.-Name d))) (not (atomicX86 (.-Name d))))
     (return (fmt/Sprintf "%s is not a template's instruction" (.-Name d))))
@@ -91,7 +103,7 @@
       (if lk
         (return (fmt/Sprintf "%s without its lock prefix" (.-Name d)))
         (return (fmt/Sprintf "%s with a lock prefix" (.-Name d)))))
-    (when (and (!= (.-Name d) "MFENCE") (not (strings/Contains (.Text d) " 1 - 0 -")))
+    (when (and (!= (.-Name d) "MFENCE") (not (atomicAddr d)))
       (return (fmt/Sprintf "%s: its address is not the templates' (a base alone, no index, no displacement)" (.Text d)))))
   (when (or (and (.-Lock d) (not (aget x86Atomic (.-Name d)))) (!= (.-Rep d) 0))
     (return (fmt/Sprintf "%s with a lock or rep prefix" (.-Name d))))
