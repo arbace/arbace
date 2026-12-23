@@ -1,8 +1,9 @@
 # mach-real-clang-1223 (doc/core/SPEC.md §44.13; clang's -Os zlib example on arm64, whose gzopen's open was no call passed on): the calls
 # musl's fopen, fread, fclose and remove make, Linux's generic numbers as riscv64's: a file created by openat and written, opened again, read
 # by readv into two buffers, unlinked by unlinkat, and gone: openat's ENOENT. arm64's own flags, which are not x86-64's: O_DIRECTORY (040000)
-# on the file is ENOTDIR, and F_GETFL holds O_LARGEFILE (0400000), which Linux forces on a 64-bit open. The exit's status is the first that is
-# wrong.
+# on the file is ENOTDIR, and F_GETFL holds O_LARGEFILE (0400000), which Linux forces on a 64-bit open; F_SETFL of arm64's O_DIRECT
+# (0200000), which F_GETFL gives back with O_LARGEFILE; clock_gettime's nanoseconds below 10^9; a page mremap made two, its word kept
+# and its new end written. The exit's status is the first that is wrong.
 # exit: 0
 # stdout: "hello"
 	.text
@@ -69,6 +70,58 @@ _start:	mov	x0, #-100
 	mov	x2, #5
 	mov	x8, #64
 	svc	#0
+	mov	x0, x19
+	mov	x1, #4
+	mov	x2, #0x10000
+	mov	x8, #25
+	svc	#0
+	mov	x20, #9
+	cbnz	x0, out
+	mov	x0, x19
+	mov	x1, #3
+	mov	x8, #25
+	svc	#0
+	mov	x20, #10
+	and	x0, x0, #0x3c000
+	cmp	x0, #0x30000
+	b.ne	out
+	mov	x0, #1
+	adrp	x1, ts
+	add	x1, x1, :lo12:ts
+	mov	x8, #113
+	svc	#0
+	mov	x20, #11
+	cbnz	x0, out
+	adrp	x1, ts
+	add	x1, x1, :lo12:ts
+	ldr	x2, [x1, #8]
+	mov	x3, #0xca00
+	movk	x3, #0x3b9a, lsl #16
+	cmp	x2, x3
+	b.hs	out
+	mov	x0, #0
+	mov	x1, #4096
+	mov	x2, #3
+	mov	x3, #0x22
+	mov	x4, #-1
+	mov	x5, #0
+	mov	x8, #222
+	svc	#0
+	mov	x21, x0
+	mov	x2, #0x6b
+	str	x2, [x21, #8]
+	mov	x1, #4096
+	mov	x2, #8192
+	mov	x3, #1
+	mov	x8, #216
+	svc	#0
+	mov	x20, #12
+	tbnz	x0, #63, out
+	ldr	x2, [x0, #8]
+	str	x2, [x0, #8184]
+	ldr	x3, [x0, #8184]
+	cmp	x3, #0x6b
+	b.ne	out
 	mov	x0, #-100
 	adrp	x1, path
 	add	x1, x1, :lo12:path
@@ -98,3 +151,4 @@ text:	.ascii	"hello"
 iov:	.dword	one, 2
 	.dword	one+2, 14
 one:	.zero	16
+ts:	.zero	16
