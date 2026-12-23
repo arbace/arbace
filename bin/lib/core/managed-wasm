@@ -9,9 +9,11 @@
 #                                      (waicore): each row's verdict the same, else status 1; MANAGEDC_MUTANT=NAME a fault
 #   managed-wasm sample                run, then the controls: the mutant wasm-k32 (an i32 constant one more) over
 #                                      wasm-run-sample.wast, wasm-any-tag and wasm-ref-bare over managed-wasm-exc.wast and
-#                                      wasm-direct-base over managed-wasm-call.wast, wasm-load-sign over managed-wasm-own.wast
-#                                      must each give other verdicts (the compiled units are what runs, their handlers, their
-#                                      direct calls, their own code)
+#                                      wasm-direct-base over managed-wasm-call.wast, wasm-load-sign over managed-wasm-own.wast,
+#                                      wasm-func-arity over managed-wasm-exc-func.wast, wasm-catch-order over managed-wasm-exc.wast,
+#                                      and wai's own wai-direct-ge and wai-direct-leak (wai.Machine.Direct's depth, the build's
+#                                      printed twin.go changed) over managed-wasm-call.wast must each give other verdicts (the
+#                                      compiled units are what runs, their handlers, their direct calls, their own code)
 #   managed-wasm census [--only LIST]  each unit of LIST's scripts: compiled, or refused by name (nothing built)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -45,6 +47,14 @@ mw_build() {
   "$root/bin/lib/core/wasm-build" --ensure >&2 || mw_die "the evaluator's driver not built"
   "$root/bin/build-go" --print-only --module arbace --layout lines --work "$w/print" "$w/src" > "$w/print.log" 2>&1 || mw_die "the Go forms do not print" "$w/print.log"
   rm -rf "$mod"; cp -R "$root/.tmp/core-wasm/mod" "$mod"
+  # wai's own mutants (wai-*: a fault of wai.Machine.Direct, not the compiler's): the printed twin.go of the build's copy changed
+  case ${mw_go_mut:-} in
+    '') ;;
+    wai-direct-ge) sed -i '/^func (m \*Machine) Direct(/,/^}/ s/if m\.depth > MaxDepth {/if m.depth >= MaxDepth {/' "$mod/wai/twin.go" ;;
+    wai-direct-leak) sed -i '/^func (m \*Machine) Direct(/,/^}/ { /^\tm\.depth--$/d }' "$mod/wai/twin.go" ;;
+    *) mw_die "no mutant $mw_go_mut" ;;
+  esac
+  [ -z "${mw_go_mut:-}" ] || ! cmp -s "$mod/wai/twin.go" "$root/.tmp/core-wasm/mod/wai/twin.go" || mw_die "the mutant $mw_go_mut changes nothing"
   mkdir -p "$mod/mcwasm"; [ -d "$w/print/mod/mcwasm" ] && cp -r "$w/print/mod/mcwasm/." "$mod/mcwasm/"
   names=$(awk -F'\t' '$3 == "ok" { print $1 }' "$w"/src/*.unit 2>/dev/null || true)
   { printf 'package main\n\n// the compiled units (bin/lib/core/managed-wasm)\nimport (\n'
@@ -61,10 +71,11 @@ mw_build() {
 # mw_run W ONLY [MUTANT]: ONLY's scripts in .tmp/core-mcwasm/W, compiled (MUTANT the compiler's fault) and run by both drivers;
 # the number of rows of the compiled driver's not the evaluator's in W/bad
 mw_run() {
-  local w=$out/$1 only=$2 mut=${3:-} c e n ok ref bad
+  local w=$out/$1 only=$2 mut=${3:-} c e n ok ref bad emut=${3:-}
+  case $mut in wai-*) emut= mw_go_mut=$mut ;; *) mw_go_mut= ;; esac
   rm -rf "$w"; mkdir -p "$w/src"
   mw_scripts "$only" "$w" || exit 1
-  MANAGEDC_MUTANT=$mut mw_tool emit "$root" "$w/src" arbace/mcwasm "$w/emit.list" > "$w/emit.log" || mw_die "the units not emitted" "$w/emit.log"
+  MANAGEDC_MUTANT=$emut mw_tool emit "$root" "$w/src" arbace/mcwasm "$w/emit.list" > "$w/emit.log" || mw_die "the units not emitted" "$w/emit.log"
   cat "$w/emit.log"
   mw_build "$w"
   # the compiled driver: the refused units given to the evaluator; the evaluator's driver: every unit
@@ -118,9 +129,13 @@ wasm-any-tag managed-wasm-exc.wast a catch takes another tag's exception
 wasm-ref-bare managed-wasm-exc.wast throw_ref drops the payload
 wasm-direct-base managed-wasm-call.wast a direct call runs its callee off its arguments
 wasm-load-sign managed-wasm-own.wast a signed narrow load reads unsigned
+wasm-func-arity managed-wasm-exc-func.wast a catch to the function's label gives none of its values
+wai-direct-ge managed-wasm-call.wast a direct call exhausts the depth one call early
+wai-direct-leak managed-wasm-call.wast a direct call does not give its depth back
+wasm-catch-order managed-wasm-exc.wast a try_table's catches tested last to first
 CONTROLS
     [ $rc = 0 ] && echo "managed-wasm sample: passed" || echo "managed-wasm sample: FAILED"
     exit $rc ;;
   census) shift; mw_census "$@" ;;
-  *) sed -n '2,15p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,17p' "$0" >&2; exit 2 ;;
 esac

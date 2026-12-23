@@ -30,3 +30,29 @@
 (assert_trap (invoke "trap" (i32.const 1)) "unreachable")
 (assert_return (invoke "trap" (i32.const 0)) (i32.const 4))
 (assert_return (invoke "caught" (i32.const 13)) (i32.const 13))
+;; the call depth at its boundary (the reading's finding 2): wai.Machine.Direct counts each direct call as run counts a call, and
+;; gives it back when the callee returns: rec(19998) the deepest that returns, rec(19999) exhausting; even and odd recurse one way
+;; directly, the other through the table. The mutants wai-direct-ge (exhaustion one call early) and wai-direct-leak (the count
+;; not given back) fail them.
+(module
+  (type $ii (func (param i32) (result i32)))
+  (table 1 funcref)
+  (elem (i32.const 0) $odd)
+  (func $rec (param i32) (result i32)
+    (if (result i32) (i32.eqz (local.get 0)) (then (i32.const 0))
+      (else (i32.add (call $rec (i32.sub (local.get 0) (i32.const 1))) (i32.const 1)))))
+  (func (export "rec") (param i32) (result i32) (call $rec (local.get 0)))
+  (func $even (param i32) (result i32)
+    (if (result i32) (i32.eqz (local.get 0)) (then (i32.const 1))
+      (else (call_indirect (type $ii) (i32.sub (local.get 0) (i32.const 1)) (i32.const 0)))))
+  (func $odd (param i32) (result i32)
+    (if (result i32) (i32.eqz (local.get 0)) (then (i32.const 0))
+      (else (call $even (i32.sub (local.get 0) (i32.const 1))))))
+  (func (export "even") (param i32) (result i32) (call $even (local.get 0))))
+(assert_return (invoke "rec" (i32.const 1000)) (i32.const 1000))
+(assert_return (invoke "rec" (i32.const 19998)) (i32.const 19998))
+(assert_exhaustion (invoke "rec" (i32.const 19999)) "call stack exhausted")
+(assert_return (invoke "rec" (i32.const 19998)) (i32.const 19998))
+(assert_return (invoke "even" (i32.const 19998)) (i32.const 1))
+(assert_exhaustion (invoke "even" (i32.const 19999)) "call stack exhausted")
+(assert_return (invoke "even" (i32.const 19997)) (i32.const 0))

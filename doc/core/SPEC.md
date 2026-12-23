@@ -25163,6 +25163,21 @@ provider is an immutable non-reference global (the reading). It stays unbuilt (m
   evaluator's (22 units compiled, 1 refused for a `v128` constant). test/core/kernel/managed-wasm-exc.wast's two cases
   (a `catch_ref` thrown on by `throw_ref`, two catches of two tags) catch the target's mutants `wasm-ref-bare` and
   `wasm-any-tag`, each in `managed-wasm sample`.
+- **A catch to the function's own label** (the reading's finding 1): its arity is the function's results (`*fr*`'s `:nr`), as
+  a block's is its variables; the function's label has none, so before the cure such a catch gave none of the exception's
+  values and the function returned what its slots held (with `catch_ref`, the exnref in slot 0).
+  test/core/kernel/managed-wasm-exc-func.wast holds it by `catch`, `catch_ref`, `catch_all` and `catch_all_ref` of 0, 1 and
+  2 values (10 rows; 5 of them the compiled side's other before the cure), and the mutant `wasm-func-arity`, the old count,
+  is a control of `managed-wasm sample`.
+- **The catches' order** (the reading's finding 3): the first catch that takes the exception wins. managed-wasm-exc.wast's
+  second module (af98's mx-exc2.wast: `catch` before `catch_all`, and after it) holds it, and the mutant `wasm-catch-order`,
+  the catches tested last to first, is a control of `managed-wasm sample`.
+- **Read sound by the reading** (af98, 2026-12-23; its probes in the reading's data): the order of effects (a dropped trapping
+  load, `table.get` or `ref.as_non_null` still traps; a load before a call traps first; loads are not moved past stores, nor
+  `table.get` past `table.set`); the loads at every width and sign at the bound and at wrapping offsets, memory64 included;
+  the floats (zero's sign, subnormals, no fused product, the canonical NaN); the tables at their bounds, across instances,
+  table64. A signed narrow i32 load is left sign-extended to 64 bits in its `V` (the reading's L1), which no i32 consumer
+  sees. wai itself keeps a NaN's payload where CR11-W19 (c) rules it canonical (3 rows): wai's own, not the compiled side's.
 
 **CR11-W52: an operation the compiled side writes no code for.**
 - (a) **The evaluator's step, loaded from the operation's text by corewasm's loader and run in a scratch frame, built.** One
@@ -25206,6 +25221,11 @@ provider is an immutable non-reference global (the reading). It stays unbuilt (m
   results, exhaustion, a 100,000-turn countdown by `return_call`, a tail call to a host function, a trap's text and an
   exception across a direct call. The mutant `wasm-direct-base`, the callee's frame one slot above its arguments, gives 5
   other verdicts, a control of `managed-wasm sample`.
+- **The depth's boundary** (the reading's finding 2): managed-wasm-call.wast's second module recurses by direct calls to the
+  last depth that returns and the first that exhausts (`rec` 19998 and 19999, after 1,000 and after an exhaustion; `even`
+  and `odd`, one way direct and the other through the table, 19998 and 19999). wai's own mutants of `Direct`, made in the
+  build's printed twin.go by `managed-wasm`'s harness, fail them: `wai-direct-ge` (`>=` for `>`, exhaustion one call early)
+  and `wai-direct-leak` (the depth not given back after the callee), each a control of `managed-wasm sample`.
 - *Recommended: (b).*
 
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
