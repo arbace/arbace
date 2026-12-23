@@ -1839,3 +1839,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Three programs that rustc refuses are still taken** (`t09`, `r07`, `u03`), named in SPEC §15.5; none gives a wrong value.
 - **Checks at the head:** the host's compile check (63 sources), `rust-front essential` with the 827, and the probes b45 to b53b.
 - **Next:** rust-traits-1223, the trait bounds that a program must hold.
+
+## 2026-12-23 09:48 UTC: Random C programs as machine code, against this processor (crs23-diff-1223)
+
+- **What it does:** a generator writes C programs of nine kinds (arithmetic, switches, 128-bit numbers, function pointers, recursion, flags over blocks, vectors, musl's library); gcc and clang compile them at every level; the core lowers the machine code, runs it, and the output is held to the processor's.
+- **950 programs for amd64 and 192 for riscv64 are equal.** Faults found and cured: a switch's case that gcc moved into the function's cold part, a function's address in a packed structure, labels kept as distances, and a register made 0 by itself taken for a read of it. Each had ended in a trap or a refusal.
+- **One wrong value in silence, found by hand while the last cure was written, on main too:** a register with no defined value (R11 after a system call) read in *another* function that a conditional jump, a fall through, a call's return or a system call's return goes on to. The walk asked only calls and plain jumps what the other function reads. All ten kinds of edges are asked or refused now, two fixtures and a control each.
+- **The judge had holes of the kind that wasm-diff's had:** a lowering that threw counted as a refusal. Four mutants of the judge itself hold it now.
+- **Checks at the merge:** `asm-flat-amd64` whole, 50 judged, 0 failed (its first run had begun before the last cure was merged, so it was made again); riscv64's sample, 85 judged, 0 failed.
+- **Owed:** arm64's step whole, amd64's and arm64's meaning runs, since the fold of a register with itself is in all three tables.
+- **Next:** the bits of a register that have no defined value instead of the whole register (crs23-undef-bits-1223): a signed 128-bit division after a print is still refused.
