@@ -1910,3 +1910,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The kept check:** four programs with a control each, 6 s.
 - **Two readers** made 14 programs of their own. What they found, cured: a case also reached by falling through; a place reached from another function (gcc's cold parts); a pair load that overwrites the table's register. Two rows now hold on arm64 what crs23-diff-1223 cured on amd64, a jump into another function that reads an undefined register.
 - **Owed for the final proofs:** `asm-flat-arm64`, `asm-flat-amd64` and `asm-flat-sample` whole, the meaning run of arm64.
+
+## 2026-12-23 10:45 UTC: Random MLIR modules over the interpreter, the evaluator and native code (mlir-diff-1223)
+
+- **2,400 modules in seven families** (int, scf, cf, memref, vector, linalg, float), each run by mliri, by the core's evaluator and as native code: one fault, and it was in the interpreter that served as the reference. `arith.mulsi_extended` and `mului_extended` gave a wrong high half for widths between 33 and 63 bits. Cured, and shown right at seven widths with 154 rows written by hand.
+- **The generator writes nothing whose result MLIR leaves open:** divisors, shifts and conversions stay in range; the sign of a zero from `maxnumf` and of a NaN in `copysign` is fixed before use. mliri answers silently where MLIR leaves the result open (a shift by the width gives 0), so these guards are the only defence; the reviewer checked them over 13,000 operations with a checker of their own.
+- **The kept check:** one module that shows the cured fault, 14 s in `core-mlir-flat`, with a fault planted on each of the three routes.
+- **Owed for the final proofs:** `core-mlir-flat` whole and `core-mlir-native`'s sample.
