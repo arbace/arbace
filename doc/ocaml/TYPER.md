@@ -1101,8 +1101,10 @@ Named limits:
   - variance: an annotation (`type +'a t = { mutable x : 'a }`, a class's, a signature's) is never checked, and a record or variant without a
     mutable field is taken covariant whatever its fields' types, so a weak variable is generalized (`type 'a r = { c : 'a list ref }`, `let x = g ()
     in x.c := [ 1 ]; x.c := [ "s" ]`);
-- wrong programs accepted that were not seen to crash: a private abbreviation used as its manifest without a coercion (`private int` as an
-  `int`, `type t = private < x : int >  let f (x : t) = x#x`); a method whose whole type is a variable against `'a. 'a` (`(object method m = x end : < m :
+- wrong programs accepted that were not seen to crash: a private record built (`type u = private { u : int }
+  let v = { u = 3 }`); a polymorphic parameter taken as a monomorphic one, for its definition and its arguments alike (`let p : ('a. 'a -> 'a) -> int =
+  fun id -> id 3`, `p (fun x -> x + 1)`); a private abbreviation used as its manifest without a coercion (`private int` as an `int`,
+  `type t = private < x : int >  let f (x : t) = x#x`); a method whose whole type is a variable against `'a. 'a` (`(object method m = x end : < m :
   'a. 'a >)`: the variable is bound to the polytype, and its uses are then refused); a class's parameter that only its class type's own arguments name
   (`class type ['a] s = object method t : 'a s end  class ['a] l = object (self) method t = (self :> 'a s) end`: OCaml, which unifies the two `s`
   expanded, finds `'b s` with `'b` unbound);
