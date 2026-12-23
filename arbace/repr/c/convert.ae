@@ -910,6 +910,11 @@
       (when (seq tat) (.put m :c/type-attrs (vec tat)))
       {:type (wrap-quals (or b 'int) (vec quals))
        :implicit-int (nil? b)
+       ;; F1 (crops-silent-2-1223, a51b's second reading): signed written, or a typedef name whose declaration said so (gcc's
+       ;; C_TYPEDEF_EXPLICITLY_SIGNED, set in grokdeclarator and read back by declspecs_add_type: a chain of typedefs keeps it)
+       :explicit-signed (or (has? :TypeSpecifierSigned)
+                            (boolean (when-let [st (cx :signed-typedefs)]
+                                       (some #(and (= (cs %) :TypeSpecifierTypeName) (contains? @st (ident-tok (g % :Token)))) tspecs))))
        :typedef (boolean typedef)
        :meta (into {} m)})))
 
@@ -1066,7 +1071,10 @@
                :StructDeclarationDecl
                (if (and (nil? (g sd :SpecifierQualifierList)) (nil? (g sd :StructDeclaratorList)) (nil? (g sd :AttributeSpecifierList)))
                  []
-               (let [{type :type sm :meta} (specifiers (g sd :SpecifierQualifierList))
+               (let [{type :type sm :meta sig :explicit-signed} (specifiers (g sd :SpecifierQualifierList))
+                     ;; F1 (crops-silent-2-1223): under -funsigned-bitfields a bit-field written signed, or of a typedef declared signed (a chain of them too), keeps its sign (the
+                     ;; checker makes the others unsigned, gcc's grokdeclarator: explicit_signed_p), so it is marked :c/signed
+                     sm (if (and sig (:unsigned-bitfields *cx*)) (assoc sm :c/signed true) sm)
                      decls (chain (g sd :StructDeclaratorList) :StructDeclaratorList)
                      after (attrs (g sd :AttributeSpecifierList))
                      group (and (> (count decls) 1) (defines-type? type))
@@ -1500,6 +1508,9 @@
         nm (ident-tok nt)]
     (cond
       typedef (do (when (symbol? nm) (swap! (cx :typedefs) assoc nm t))
+                  ;; F1: a typedef declared explicitly signed, which its uses keep under -funsigned-bitfields (a later one of the same
+                  ;; name without it takes it back; a block's typedef is not undone at the block's end)
+                  (when-let [st (and (symbol? nm) (cx :signed-typedefs))] (swap! st (if (:explicit-signed spec) conj disj) nm))
                   (addm (L 'c/typedef (addm nm (dissoc m :tag)) t) {}))
       ;; a function's asm label (GNU's `void *memcpy (...) __asm ("my_memcpy")`, the name its calls link to) as a variable's:
       ;; :c/asm-label on the declared name, printed after the declarator (decl-tail); it was dropped (torture-execute's
@@ -2754,9 +2765,9 @@
       (when (and (not *include-inside*) (not arbace.repr.c.pp/*reentry*)
                  (some #(and (= (:directive %) "enter") (= (:path %) main-name)) (:layer r)))
         (refuse :self-include "the main file includes itself: its tokens are the main file's twice"))
-      (binding [*cx* {:ranges ranges :main-file main-file :main-name main-name :main-bytes main-bytes :std std :unsigned-char (boolean (:unsigned-char opts)) :raw-strings (:raw-strings opts)
+      (binding [*cx* {:ranges ranges :main-file main-file :main-name main-name :main-bytes main-bytes :std std :unsigned-char (boolean (:unsigned-char opts)) :unsigned-bitfields (boolean (:unsigned-bitfields opts)) :raw-strings (:raw-strings opts)
                       :pieces parse/strlit-pieces :piece-toks parse/strlit-toks
-                      :fn-macros (macro-table (:layer r) main-name) :typedefs (atom {}) :claimed (HashSet.)
+                      :fn-macros (macro-table (:layer r) main-name) :typedefs (atom {}) :signed-typedefs (atom #{}) :claimed (HashSet.)
                       ;; queue 371: the main file's extents of the invocations whose arguments hold a directive line (compute-groups!)
                       :macro-spans (java.util.TreeMap.) :invocations (java.util.TreeMap.) :tree-toks (ArrayList.)
                       :span-dirs (ArrayList.)
