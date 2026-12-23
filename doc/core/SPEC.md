@@ -4594,6 +4594,24 @@ took 18 minutes, all of them the bodies.
 pays the pass once. (a) As built; (b) paths relative to core's tree, and the cache in the main checkout's `.tmp/` beside the packs. Recommended: (b), when
 the next worktree needs an export.
 
+#### 15.6.9 Function items called through the Fn traits, with no record (rust-tools-1222)
+
+`Option::map(self, f)` calls `f(x)`: FnOnce::call_once at f's type. For a closure that is the closure's body; for a function item or a
+function pointer it is an FnPtrShim, a body rustc makes (build_call_shim) and core does not have. A run with a record takes the shims it
+needs from the rounds; the run without one, K2's, refused the program ("a local instance not collected", by "no native body of
+FnOnce::call_once"). native-core-plan now closes over such a call as over a body (`*fnptr-shim*`, mono/fnptr-shim-instance): the shim is
+entered under its own symbol, and what it calls follows, a body of core's or the program's own function (which the collector finds in
+the calls' type arguments, `*fn-item-calls?*`). A tuple constructor as a function (`map(Some)`, `map(Meters)`) is build_ctor's body, entered so too.
+Only a run without a record does this; what changes in the others is that a call of core's constructor is no longer refused for its lack of attributes.
+
+Probe h4 (test/core/k2/probes, one of `c2r-controls`' unsafety batch): as_deref, as_deref_mut, map at a local, a generic and a core
+function, both constructors, a pointer from a variable, and the program's own generic functions at FnOnce, FnMut and Fn. Refused before; status 0
+now, as rustc 1.99.1's at debug and -O. §15.7.2's probe of the reference rungs' methods the same.
+
+**Not covered:** `&F` or `&mut F` where an FnOnce or FnMut is wanted: core's own impls (core::ops::function::impls), whose five bodies the pack
+does not hold; a program with one is refused. **Decision RT-4 (not ruled):** (a) as built, the keys added with the next export; (b) an export for them
+now. Recommended: (a), for c2r prints no such call.
+
 ### 15.7 What c2r shares with CR4b, and the move
 
 Both raisers read the same unit and decide the same facts. What is target-neutral:

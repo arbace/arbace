@@ -1804,6 +1804,12 @@
   (mono/resolve-call), else nil; nil outside a run"
   nil)
 
+(def ^:dynamic *fnptr-shim*
+  "rust-tools-1222: within a run without a record, the shim a call [DEF ARGS] resolves to that is no body of core: a function item's or
+  pointer's FnPtrShim (mono/fnptr-shim-of), a tuple constructor's (mono/ctor-shim-instance): {:def :args :body :kind :sym},
+  else nil; nil outside such a run (a record's shims are judged against it: the rounds)"
+  nil)
+
 (def ^:dynamic *resolve-const*
   "queue 600c: within a run, a library trait's associated constant [DEF ARGS] at concrete arguments resolved by mono
   (mono/resolve-assoc-const: the impl's constant, or DEF itself for the trait's default); nil outside a run"
@@ -4257,8 +4263,21 @@
         unreached (java.util.TreeMap.)
         close (fn close [def args seen]
                 ;; [instances] of DEF at ARGS and what it reaches natively, or throws why it cannot be taken
-                (let [e (get nc def)]
+                (let [e (get nc def)
+                      shim (when (and (nil? e) *record-less* *fnptr-shim*) (*fnptr-shim* def args))]
                   (cond
+                    ;; rust-tools-1222: a shim, no body of core's: `Option::map`'s `f(x)` at a function item, FnOnce::call_once's
+                    ;; FnPtrShim; what it calls is a function item's (the shim's receiver, `move _1`): entered as any callee, the
+                    ;; program's own function apart (the collector's: mono/*fn-item-calls?*); a pointer's callee is its value
+                    shim (if (contains? seen [def args]) []
+                           (let [seen (conj seen [def args])
+                                 [k d0 a0] (first (filter vector? args))
+                                 [cd cargs] (when (and (= :fndef k) (= "fnptr-shim" (:kind shim)) (string? d0))
+                                              (or (when *resolve-call* (*resolve-call* d0 a0)) [d0 a0]))
+                                 ;; (`map(Meters)`: a tuple constructor of the program's, no body of it either)
+                                 ctor (when (and (= :fndef k) (number? d0)) (*fnptr-shim* d0 a0))]
+                             (concat [shim] (when ctor [ctor])
+                                     (when (and (string? cd) (not (mono/intrinsic? cd))) (close cd (vec cargs) seen)))))
                     (nil? e) (throw (ex-info (str "no native body of " def) {}))
                     ;; queue 443: alloc's and std's bodies (:judge :instance, no built-MIR oracle) are judged against the record's
                     ;; instance (a root against its own; a callee below against the record's bodies of its def, the one whose
@@ -4791,7 +4810,7 @@
                                         (.add acc [(second st) (nth st 2) d sym]))))
                                   (vec acc)))
                     ;; queue 600g (board item 5): a warm probe's facts its kept state's, else the collection's (kept for later probes)
-                    facts (or (:facts warm) (probe-state-write! pstate (mono/program-facts n bodies std-calls std-fn-syms rec-targets)))
+                    facts (or (:facts warm) (probe-state-write! pstate (binding [mono/*fn-item-calls?* record-less?] (mono/program-facts n bodies std-calls std-fn-syms rec-targets))))
                     closure-form (closure-form-fn rec-bodies)
                     _ (mem-mark (str n " facts"))
                     _ (when (seq rec-targets)
@@ -4841,6 +4860,12 @@
                                          ;; queue 600h (slice 33): whether the record holds a callee's own instance, by its symbol (the
                                          ;; callees' upstream-check alone, the host's review batch I, 2; no decision input)
                                          *rec-instance?* (rec-instance-fn n (set (keep :symbol rec-bodies)))
+                                         *fnptr-shim* (when record-less?
+                                                        (fn [d args]
+                                                          (if (mono/ctor-def? d)
+                                                            (assoc (mono/ctor-shim-instance n d args) :def d :args (vec args) :kind "ctor-shim"
+                                                                   :sym (mono/fn-ptr-symbol n [:fndef d (vec args)]))
+                                                            (mono/fnptr-shim-of n d args))))
                                          *resolve-const* (fn [d args] (mono/resolve-assoc-const n d args))
                                          ;; queue 600c (board item 7): the program's own constants a library constant resolves to
                                          *program-consts* (into {} (for [[_ b _] bodies :when (and b (= :const (:kind b)) (number? (:id (:def b))))]
@@ -4871,7 +4896,7 @@
                                   ;; (callee facts :external) and the lang items its Asserts call (panic_const_add_overflow ..)
                                   (binding [*record-less* true]
                                     (plan-run (let [nc (native-core-map) seen (java.util.HashSet.)
-                                                    ext (for [x (:ext-items facts) :when (and (not (glue-item? x)) (string? (:def x)) (get nc (:def x)) (string? (:symbol x)))]
+                                                    ext (for [x (:ext-items facts) :when (and (not (glue-item? x)) (string? (:def x)) (or (get nc (:def x)) (= "fnptr-shim" (:shim x))) (string? (:symbol x)))]
                                                           [(:def x) (:args x) (:symbol x)])
                                                     ups (for [[_ c] (:callees facts) :when (and (map? c) (not (mono/error? c)) (:external c) (string? (:def c)) (string? (:symbol c))
                                                                                                  (= 0 (:generics (get nc (:def c)))))]
@@ -4904,6 +4929,9 @@
                     _ (when (and (System/getenv "RF_PROBE") core-plan (not (System/getenv "RF_PROBE_ROUNDS"))) (probe-exit! n core-plan))
                     core-insts (when core-plan
                                  (vals (into {} (for [i (concat (vals (:taken core-plan)) (:extra core-plan))] [[(:def i) (:args i)] i]))))
+                    ;; rust-tools-1222: the plan's shims (a run without a record: *fnptr-shim*), entered as the rounds' are
+                    plan-shims (vec (for [i core-insts :when (:kind i)] (assoc i :plan true :rec {:name (str (:def i) (pr-str (:args i))) :symbol (:sym i)})))
+                    core-insts (seq (remove :kind core-insts))
                     ;; RF12-P6: drop glue's shims the program's types need, built natively when the glue is the type's Drop::drop alone
                     ;; queue 448b: and the drop glue instances mono collected through the record's library bodies (:rec-items whose
                     ;; def is drop_glue: the record's shim of each by its symbol), each type once
@@ -5127,7 +5155,7 @@
                                        (recur insts glues shims plines front' (inc k))))))))
                     core-insts (or (:insts rounds) core-insts)
                     glue-shims (into (vec glue-shims) (:glues rounds))
-                    shim-items (vec (:shims rounds))
+                    shim-items (into plan-shims (:shims rounds))
                     core-f (when (or (seq core-insts) (seq glue-shims))
                              (binding [mono/*closure-upvars* (merge mono/*closure-upvars* (:closure-upvars facts)) mono/*coroutine-layouts* (merge mono/*coroutine-layouts* (:coroutine-layouts facts))
                                        mono/*closure-kinds* (atom (merge (some-> mono/*closure-kinds* deref) (:closure-kinds facts)))
@@ -5506,13 +5534,19 @@
                                              ;; (queue 600e (C2, shims): a shim's header its own too: mono's symbol, the def printed, the
                                              ;; instance written by its kind and arguments)
                                              shim-es (doall (for [g shim-items]
+                                                              ;; (rust-tools-1222: a constructor's shim is a runtime body already)
+                                                              (if (= "ctor-shim" (:kind g))
+                                                                {:symbol (:sym g) :name (:name (:rec g)) :twin? false :shim-kind (:kind g)
+                                                                 :body (assoc (:body g) :symbol (:sym g) :name (:name (:rec g)) :instance (str "Shim(Ctor(" (:def g) "))"))}
                                                               (assoc (entry (assoc (:rec g) :native-header
                                                                                    {:def (or (try (binding [c/*in-value* true] (c/print-def-path (:def g) [])) (catch Throwable _ nil)) (str (:def g)))
                                                                                     :def-id (str "native core " (:def g))
                                                                                     :instance (str "Shim(" (:kind g) " " (pr-str (:args g)) ")")
+                                                                                    ;; (the plan's: its "rust-call" ABI, `_2` spread)
+                                                                                    :spread-arg (when (:plan g) (:spread-arg (:body g)))
                                                                                     :symbol (:sym g) :name (:name (:rec g)) :kind :fn})
                                                                             (:body g) "a shim failed at run time")
-                                                     :shim-kind (:kind g))))
+                                                     :shim-kind (:kind g)))))
                                              {:keys [kept] fl :lines} (native-fallback (concat core-es glue-es shim-es))]
                                          (doseq [l fl] (swap! lines conj l))
                                          (doall (for [e kept]
