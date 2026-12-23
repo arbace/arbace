@@ -2755,7 +2755,7 @@ unwinding as itself (deliver's passthru unwrapped, as Syscall does for one in th
         at (addr (.-call s))]
     (when (!= t nil)
       (set! at (addr (.-call t)))
-      (when (== (bit-and-not (bit-or (.-pending s) (.-sigpend t)) (.-mask s)) 0)
+      (when (== (bit-and-not (bit-or (.shared s) (.-sigpend t)) (.-mask s)) 0)
         (set! (.-Intr t) false)))
     (let [old @at]
       (set! @at (lit sigCall :in true))
@@ -2933,20 +2933,21 @@ posted to the process (post); true when the running thread takes it.
     (return (.post s SIGALRM 0x80))))
 
 (go/method post "post makes sig pending in the process (ITIMER_REAL's SIGALRM, a child's SIGCHLD; code its si_code) as
-Linux's complete_signal chooses its thread: the running
-one when it does not block sig, else another that does not, whose wait is interrupted (Interrupt); true when the running thread
-takes it. A signal ignored and not blocked is dropped (ignoredFor).
+Linux's complete_signal chooses its thread: the main one when it does not block sig (the timer's signal is the group leader's:
+it_real_fn; crt-fifo-1223: it was the running one's, so a second thread ran the handler of a main thread's timeout), else the running
+one, else another that does not, whose wait is interrupted (Interrupt); true when the running thread takes it. A signal ignored and not blocked is dropped (ignoredFor).
 " ^bool [^{:tag (* Sys)} s ^int sig ^int32 code]
   (let [bit (<< (conv uint64 1) (- sig 1))]
     (when (.ignoredFor s (.curTask s) sig)
       (return false))
     (.enqueue s (addr (.-pending s)) (addr (.-sigcode s)) (addr (.-sigents s)) (lit sigEnt :sig sig :code code) false)
-    (when (and (== (.waiting s (.curTask s)) nil) (== (bit-and (.-mask s) bit) 0))
-      (when [t (.curTask s)] (!= t nil)
-        (.Interrupt s t))
-      (return true))
-    (when [t (.takerOf s bit)] (!= t nil)
-      (.Interrupt s t))
+    (let [t (.takerOf s bit)] ; the main thread first, never the running one
+      (when (and (== (.waiting s (.curTask s)) nil) (== (bit-and (.-mask s) bit) 0) (or (== t nil) (!= t (.-Main (.-Sched s)))))
+        (when [c (.curTask s)] (!= c nil)
+          (.Interrupt s c))
+        (return true))
+      (when (!= t nil)
+        (.Interrupt s t)))
     (return false)))
 
 (go/method Tick "Tick is ci's look at the end of a preemption budget (calls, and back edges of loops without a call, while Watch): a fired
@@ -3188,9 +3189,21 @@ signal it unblocks delivered): the mask it replaced, and whether a signal was de
 (go/method pendingHere "pendingHere is the signals pending for the running thread: the process's and its own (rt_sigpending).
 " ^uint64 [^{:tag (* Sys)} s]
   (when [t (.curTask s)] (!= t nil)
-    (return (bit-or (.-pending s) (.-sigpend t))))
+    (return (bit-or (.shared s) (.-sigpend t))))
 
   (bit-or (.-pending s) (.-ownpend s)))
+
+
+(go/method shared "shared is the process's pending signals that the running thread may take: not one the main thread does not block, which is
+that one's, woken for it (Linux's complete_signal gives a process's signal to the group leader first, and only the thread it chose is told;
+crt-fifo-1223). All of them for the main thread, when it has ended, and where it is a vfork child's.
+" ^uint64 [^{:tag (* Sys)} s]
+  (when [t (.curTask s)] (!= t nil)
+    (let [m (.-Main (.-Sched s))]
+      (when (and (!= t m) (not (.-exited m)) (== (.procOf s m) (.-proc s)))
+        (return (bit-and (.-pending s) (.-sigmask m))))))
+
+  (.-pending s))
 
 
 (go/method deliverPending "deliverPending delivers the pending signals the running thread does not block, in the order Linux's get_signal
@@ -3315,6 +3328,14 @@ nil: sender's).
         (when (and (!= t nil) (!= (.-Handler s) nil))
           (.Interrupt s t)))
       (return 0))
+
+    ;; a thread's kill of its own process: the main thread takes it when it does not block it, not the sender (complete_signal looks
+    ;; at the group leader first; crt-fifo-1223)
+    (when (and (!= (.-Handler s) nil) (> (aget (aget (.-actions s) sig) 0) 1) (!= sig SIGKILL) (!= sig sigSTOP))
+      (when [t (.takerOf s bit)] (and (!= t nil) (== t (.-Main (.-Sched s))))
+        (.enqueue s (addr (.-pending s)) (addr (.-sigcode s)) (addr (.-sigents s)) ent (!= info nil))
+        (.Interrupt s t)
+        (return 0)))
 
     (.deliver s sig (.-code ent) (.-info ent))
     0))

@@ -2652,15 +2652,17 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   (resethand-flags-run, the reading of crs23-signals, S2; crt cleared the bit, for a fault too); the pending signals that mask
   leaves deliverable are delivered before it runs, as the kernel sets up each frame on the last, so of signals pending
   together the lowest is taken first and the highest's handler runs first; at the handler's return the mask before it again,
-  the pending signals it unblocks delivered; a handler left by `longjmp` leaves the mask as it was, as on Linux (an interval
+  the pending signals it unblocks delivered; a handler left by `longjmp` leaves the mask as it was, as on Linux, and one left by `siglongjmp` has the mask that
+  `sigsetjmp` saved, when it was asked to (handler-leaves-run; ci saved none, and a handler that a wait's end ran could not leave at all:
+  status 70) (an interval
   timer's expiries during a long handler coalesce, never nested: handler-mask-run, resethand-async-run). A signal generated
   while its action ignores it (`SIG_IGN`, or a default that ignores it: `SIGCHLD`, `SIGURG`, `SIGWINCH`) is discarded only
   when its thread neither blocks it nor blocked it before a `sigtimedwait` it is in (Linux's sig_ignored, `blocked` and
   `real_blocked`: a blocked signal is never ignored, and the set waited for does not count: waitset-unblocked-run), and
   setting such an action discards the signal pending, the process's and every thread's, blocked or not (sigwait-ignored-run;
-  F4, O2). The limits (the reviews of 52a10acebd): a `kill` of the process by a thread that does not block it runs its handler
-  on the sender's thread, where Linux's complete_signal gives it to the main thread whenever the main thread does not block
-  it; a new thread's mask taken from its creator at `clone` is seen by no program through musl, whose `pthread_create` blocks
+  F4, O2). A signal of the process is the main thread's while that one does not block it, whichever thread sends it or runs (complete_signal;
+  handler-leaves-run; crt gave it to the sender, a named limit till crt-fifo-1223): no other thread takes it from the process's queue then.
+  The limits (the reviews of 52a10acebd): a new thread's mask taken from its creator at `clone` is seen by no program through musl, whose `pthread_create` blocks
   the application's signals around `clone` and whose new thread sets its creator's mask itself before any signal can reach it
   (thread-create-pending-run passes with the task's mask left empty: f5b); rv64i's and a64i's threads keep their own mask in
   their CPU (`SigMask`), per thread already. `rt_sigpending` answers the pending signals the caller blocks, as Linux's
@@ -2670,8 +2672,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   `setitimer` and `getitimer` as Linux answers them (`EINVAL` for a timeval past its range or another `which`; `NULL` disarms;
   the old value written, its time left at least 1 µs while armed, which no row checks: a timer within 1 µs of its expiry),
   `alarm` its seconds left rounded as alarm_setitimer (musl's `alarm` calls `setitimer` and rounds the old value up: 1.5 s,
-  1.3 s and 0.2 s left give 2, 2 and 1; alarm-round-run), and at its expiry `SIGALRM` for the process, given to the running
-  thread when it does not block it, else to one that does not (complete_signal), the timer reloaded by its interval
+  1.3 s and 0.2 s left give 2, 2 and 1; alarm-round-run), and at its expiry `SIGALRM` for the process, given to the main
+  thread when it does not block it, else to the running one, else to one that does not (complete_signal), the timer reloaded by its interval
   (itimer-real-run). `sigwait`, `sigwaitinfo` and `sigtimedwait` (rt_sigtimedwait) take the lowest pending signal of their
   set, the thread's own first (dequeue_signal), its siginfo's `si_code` `SI_USER` for `kill`, `SI_TKILL` for `tkill` and
   `raise`, `SI_KERNEL` for `ITIMER_REAL`'s, `SI_USER` for a write's `SIGPIPE`; crt keeps Linux's two queues, the thread's own

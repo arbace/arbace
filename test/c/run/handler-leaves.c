@@ -1,6 +1,7 @@
 /* ci-run verdict: exit 0. A handler that a wait's end runs leaves by siglongjmp, or by exit: the classic timeout of a pause, a read, an
    open. Before crt-fifo-1223 ci ended with an internal error (status 70): the handler ran at the system call's end, outside what carries
-   its longjmp or exit through crt. Checks itself. */
+   its longjmp or exit through crt; sigsetjmp kept no mask, so a second timeout never came; and with a second thread the last to run, that one
+   ran the handler, not the main thread. Checks itself. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -43,6 +45,14 @@ static int waits(int how) {
   close(p[0]), close(p[1]);
   return r;
 }
+static volatile int who;
+static void notes(int s) { who = syscall(SYS_gettid); }
+static void *kills(void *a) {
+  usleep(20000);
+  who = 0;
+  kill(getpid(), SIGALRM);
+  return 0;
+}
 static void *thread(void *a) {
   while (1) pause();
 }
@@ -63,6 +73,13 @@ int main(void) {
   for (int i = 0; i < 5; i++) { /* with a second thread, which blocks nothing: the main thread takes it (kernel/signal.c) */
     CK(waits(i) == SIGALRM);
   }
+  /* the main thread takes the process's signal first, whichever thread runs or sends it */
+  signal(SIGALRM, notes);
+  soon();
+  CK(usleep(300000) == -1 && who == getpid());
+  pthread_create(&t, 0, kills, 0);
+  CK(usleep(300000) == -1 && who == getpid());
+  pthread_join(t, 0);
   signal(SIGALRM, ends);
   soon();
   pause();
