@@ -3610,6 +3610,9 @@ breaks to the case's block (c2rust's shape), C's `break` a `break` to the switch
 so the comma operator, a statement expression and an assignment used as a value print as block expressions (`{ x = v; x }`):
 no hoisting into statements as Go needs.
 
+**Decided and shown** (k2-idiom-1222): the rung above is the one c2r decides by; the rung the printed Rust shows, which §15.6's
+counts use, is read off the forms by §15.6.1's rule, and the two may differ (§15.6.1).
+
 ### 15.3 C's semantics in Rust
 
 - **Integer arithmetic (K2-Q3, taken).** Every `+ - *`, unary `-` and shift of the unit's arithmetic types prints as the
@@ -3644,7 +3647,7 @@ no hoisting into statements as Go needs.
   the checker's numbers (KDS §4.1). At check time the judge compares rust-front's own layout of each type (mono's layouts are
   native, §15.5) with the unit's `type.layout`; rustc checks the assertions in the oracle tier.
 - **Bit-fields**: one private integer field per storage unit at the checker's offset, read and written by `#[inline(always)]`
-  accessors `get_NAME` and `set_NAME` that mask and sign-extend; unnamed padding explicit `_pad` fields (KDS §4.1).
+  accessors `get_NAME` and `set_NAME` that mask and sign-extend; unnamed padding explicit `c2r_pad_N` fields (KDS §4.1).
 - **Anonymous members** (C11 6.7.2.1 p13; K3-S3, queue 816): a struct or union member of no name is a field `__anon_N` (N in
   order, past every name C can write for a member of the record, its anonymous members' members' too) of the anonymous type's
   own `#[repr(C)]` struct or union, named by its container and field (`outer__anon_0`, nested `outer__anon_0__anon_1`: from
@@ -3662,12 +3665,12 @@ no hoisting into statements as Go needs.
   static array's first element, and the statics so named are printed too); one whose value is an address
   as an integer (`(long)&x + 4`) is not const-evaluable: the static is set by an initializer function in `.init_array` (musl
   runs it before `main`), or classed (KDS's R7) until then. String literals are private statics `[u8; N]` with their NUL, a
-  pointer to one `&raw const STR_n as *const c_char`; a wide one (`L"..."`, `u"..."`, `U"..."`) a static of its element type,
+  pointer to one `&raw const c2r_str_N as *const c_char`; a wide one (`L"..."`, `u"..."`, `U"..."`) a static of its element type,
   `[i32; N]` for wchar_t; a string literal indexed (`"abc"[i]`) through that pointer. A block-scope static's initializer is
   constant as a file-scope one's (numbers, string literals, a whole static's or a function's address, lists of them).
 - **`__func__`** (C11 6.4.2.2; K3-S2, queue 816; gcc's `__FUNCTION__` and, in C, `__PRETTY_FUNCTION__` the same name, repr/c's
   macros for it): the function's C name as a string
-  literal's static, `STR_n`, so `&raw const STR_n as *mut c_char` where it decays, indexed, compared as an address, `sizeof` the
+  literal's static, `c2r_str_N`, so `&raw const c2r_str_N as *mut c_char` where it decays, indexed, compared as an address, `sizeof` the
   checker's constant. It shares the static of a string literal of the same bytes: C makes `__func__` an object of its own,
   so `__func__ == "main"` in `main` is 1 here, where gcc gives 1 or 0 as its linker merges string constants or not.
   `&__func__` (the array's address) is not yet ("an address of no place").
@@ -3713,11 +3716,11 @@ no hoisting into statements as Go needs.
   programs hold wider ones too); `_Float128` a second format of the same port (binary128). Fixtures:
   test/core/kernel/c2r-int128.c, c2r-ldouble.c, c2r-ldouble-refusals.c, c2r-complex.c.
 - **GNU vectors** (round 8; ci's builder's CS320 (a): `vec-binary`, `vec-unary`, `vec-shuffle`, `vec-as-array`). A vector
-  type is `#[repr(C, align(N))] #[derive(Clone, Copy)] struct VecT { v: [T; L] }` (`VecI32x4`, one a lane type and count), N the
+  type is `#[repr(C, align(N))] #[derive(Clone, Copy)] struct c2r_Vec_T { v: [T; L] }` (`c2r_Vec_i32x4`, one a lane type and count), N the
   checker's size and its alignment (GCC's: a vector is aligned to its size), held by its layout line `size_of == N &&
   align_of == N && offset_of!(VecT, v) == 0`; a vector is a Rust value, passed, returned, copied and held in structs, unions
-  and statics as one. Each operator is a safe helper printed once a program, `fn vec_i32x4_add(a: VecI32x4, b: VecI32x4) ->
-  VecI32x4`, its lanes set in a `while` loop over the lane index, as ci's builder computes each lane: `+ - *` the lane type's
+  and statics as one. Each operator is a safe helper printed once a program, `fn c2r_vec_i32x4__add(c2r_a: c2r_Vec_i32x4, ..)
+  -> c2r_Vec_i32x4`, its lanes set in a `while` loop over the lane index, as ci's builder computes each lane: `+ - *` the lane type's
   `wrapping_*` (ci computes them in the promoted type and truncates: the same bits); `/` and `%` `c2r_rt`'s `sdiv`, `srem`,
   `udiv`, `urem` on the promoted lanes (`c2r_rt::sdiv_i32(a.v[i] as i32, b.v[i] as i32) as i8`: SIGFPE on a zero divisor
   and on MIN / -1 of `int` and wider, none for a narrower lane, as ci); `<<` and `>>` `wrapping_shl`/`wrapping_shr` on the
@@ -3725,7 +3728,7 @@ no hoisting into statements as Go needs.
   `wrapping_neg` (a float lane's `-`); float lanes `+ - * /`. A scalar operand is converted to the lane type and broadcast,
   `VecT { v: [x; L] }` (x evaluated once), as ci's builder takes it (cstruct's implicit conversion of a scalar to the vector
   type, a `num.conv` with no cast's head, is that broadcast). A comparison gives each lane `-1` where it holds, else `0`, in
-  the signed integer of the lane's size (`VecI64x2` for `VecF64x2`'s). A lane `v[i]` is the place `v.v[i]` of the vector's
+  the signed integer of the lane's size (`c2r_Vec_i64x2` for `c2r_Vec_f64x2`'s). A lane `v[i]` is the place `v.v[i]` of the vector's
   place (cstruct's `place.index` over the vector's `flat.load`, that load's only use), read, assigned and updated as any
   array element's; a vector value's lane is read as `(..).v[i]`. A cast between vector types of the same size, or between a
   vector and a scalar of its size, is the bits (§15.3's `reinterp`, raw pointers only), as ci copies the bytes; a vector's
@@ -4516,6 +4519,291 @@ program's row is the class `c2r-judge-gap` with the gap named (G1 ... G7) as its
   unsafe operation, a cast to the same type, an unused label, `0 as *const T`, a needless `return`, a reference to a `static
   mut`), recorded beside clippy's counts and never claimed equal to them.
 
+#### 15.6.1 The counts, as built (k2-idiom-1222; K2-Q10 (a)'s check-time part)
+
+`arbace.kernel.c2r.idiom` (`arbace/kernel/c2r/idiom.ae`) counts §15.6's measures on Rust forms alone (doc/rust/SPEC.md): c2r's
+(translate-program's or translate-pair's `:forms`) or any file repr/rust's native reader reads (`-main files`). It prints
+nothing and changes no c2r printing. The definitions below are the namespace's; three functions counted by hand by them are
+`test/core/k2/idiom/hand.rs` with `hand.edn`, the lint's cases `lint.rs` with `lint.edn`, and §15.6.3 lists the rest.
+
+**The reader's path** (review F1, F1b). repr/rust's converter gives a literal, a keyword (a field's name) or a string (an
+ABI's `"C"`) as its literal record (`arbace.repr.rust.syntax.Lit`, the value with its line); the reader's forms pass once
+through `plain`, which makes each record its value everywhere in the tree, as c2r's own forms and the text round trip give
+them, and a record left anywhere fails the read by its class's name (`records-left`). Every rule below then reads one kind of
+form. The verb counts each program on both paths, c2r's forms and their printed text read back, and the two must agree
+(§15.6.3).
+
+**A function** is an `fn` item with a body, at any depth of `mod`s (an `impl`'s too), named by its module path (`tu/f`,
+`c2r_rt/sdiv_i32`); a foreign function (an extern block's) is no function, only a callee. It is unsafe when `unsafe` stands
+before `fn`. For c2r's programs a function is **C's** when it is one of the raiser's reached functions (its name without
+`r#`), else a **helper** (c2r_rt's functions, bit-field accessors, vector helpers, the panic handler). Items inside a body are
+not walked (c2r prints none).
+
+**An operation** is one of these forms in a function's body (a closure's body is its function's), each counted once:
+- an operator of doc/rust/SPEC.md §5.2: a binary one (`+ - * / % & | << >> bit-xor == != < <= > >= && ||`) with n operands
+  counts n−1 (`(+ a b c)` is `a + b + c`, two, so the count is the text's whatever the nesting); the unary `- ! *` (`*` the
+  deref); the address operators `& &mut &raw const &raw mut`; `=` and every compound assignment;
+- a cast `(as e T)`; an index `(:index a i)`;
+- a call `(f args...)` (a path, or an expression as the callee; a turbofish's), a method call `(.m recv args...)` and a macro
+  call `(m! ...)`.
+Not operations: atoms (literals and `(:lit ...)`, `(:bytes ...)`, names, paths, field chains `a.x`), a field access
+`(. e f)`, constructions (a struct literal `(S (:braces ...))`, `Some`, `Ok`, `Err` and a tuple struct of the file
+applied, arrays, tuples, `(:repeat ...)`), blocks, `unsafe` blocks, `let`, `(:semi ...)`, `(:paren ...)` and control (`if`,
+`match`, `loop`, `while`, `for`, `break`, `continue`, `return`). Their operands are walked and counted.
+
+**Inside unsafe**: an operation standing inside an `(unsafe ...)` block of its function (the `unsafe fn` qualifier is not a
+block: edition 2024's `unsafe_op_in_unsafe_fn`, so the share counts operations, not functions, §15.2's V). **The unsafe
+share** is operations inside unsafe over operations, and unsafe fns over functions.
+
+**An unsafe operation** (Rust's E0133 kinds, read off the forms): a deref `(* e)` of a raw-typed e, except one standing directly
+under `&raw const` or `&raw mut` (`&raw const *p`); a use of a `static mut`'s name, or of an extern block's static (rustc's
+"use of extern static"), read or written, a member's too, except the name itself directly under `&raw const` or `&raw mut`
+(`&raw const S`, `&raw const EXT`; `&raw const S.f` and `&raw const SA[1]` are one); `core::ptr::addr_of!(P)` and
+`addr_of_mut!(P)` are `&raw const P` and `&raw mut P`; a call of a function declared `unsafe fn` in the file (an `impl`'s
+method too, by its name) or of a foreign function (not `safe fn`); a call of core's `ptr::read write copy copy_nonoverlapping write_bytes read_volatile
+write_volatile read_unaligned write_unaligned swap replace drop_in_place`, `mem::transmute zeroed`,
+`hint::unreachable_unchecked`; a method `read write read_unaligned write_unaligned read_volatile write_volatile add sub
+offset byte_add byte_sub byte_offset as_ref as_mut offset_from copy_from copy_to copy_from_nonoverlapping
+copy_to_nonoverlapping write_bytes replace drop_in_place swap` on a raw-typed receiver (`swap` on any other receiver is the
+atomics', safe); `next_arg` on any receiver (`VaList`'s, rustc's E0133); a read of a member of a union-typed value
+(a plain `=`'s write to the member, or to a place under it reached by fields alone, and `&raw` of the member itself are none; `&raw` of a place under it, by a field or an index,
+reads it; with an
+index anywhere between the member and the write, and under a compound assignment, the member is read); `asm!`. **Under `&raw`, as the pinned rustc 1.99.1 (58cf8f9c3,
+edition 2024) answered** (main's run, 2026-12-22, of the slice's probes: E0133 outside `unsafe`, `deny(unused_unsafe)` inside):
+directly under `&raw`, a static mut's name or one deref of a raw pointer is safe (`&raw const S`, `&raw mut S`,
+`&raw const *p`: clean, and `unsafe { &raw const *p }` an unnecessary block); with a field or an index between, it is unsafe
+(`&raw const Q.f` E0133, use of mutable static; `&raw const (*p).f`, `&raw const (*p).a[1]`, `&raw mut (*p).i` E0133,
+dereference of raw pointer); a union member's read is E0133, its write and `&raw mut u.i` clean. **A write under a union
+member, as the same rustc answered** (main's run of the probe `union-index-write.rs` and four more, 2026-12-22): a place
+reached from the member by fields alone is clean (`u.s.f = 7`, `u.a = 7`: `unsafe` around either unused); an index anywhere
+between is E0133, access to union field (`u.b[1] = 7`, `u.b[i] = 7`, `w.u.s.p[i] = 7`); a compound assignment is E0133
+(`u.b[1] += 7`); through a raw pointer the block is needed (`(*u).b[1] = 7`). **`&raw` under a union member, as the same
+rustc answered** (main's run of `raw.rs`, 2026-12-22): only the member itself is clean (`&raw mut u.i`); any projection under
+it is E0133, access to union field, a field as an index (`&raw mut u.b[1]`, `&raw mut u.b[i]`, `&raw mut u.s.f`,
+`&raw mut u.s.p[i]`), unlike a plain `=`. Each is a row of
+`test/core/k2/idiom/lint.rs` with rustc's answer beside it. A union's member is found through a reference too (`u: &mut U`:
+the record looked up through `&` and `&mut`, review F5), as rustc's own probes `rustc-raw.rs`, `rustc-more.rs` and
+`rustc-union-index-write.rs` show, copied unchanged with its answers beside them. **The review's questions, as the same rustc
+answered** (main's run, 2026-12-22, of `idiom-q.rs`, `idiom-q-bare.rs` and `idiom-q-refs.rs`, copied unchanged as
+`rustc-q.rs`, `rustc-q-bare.rs`, `rustc-q-refs.rs` with rustc's answers in their `.edn`): `VaList`'s `next_arg` is unsafe and a
+method of the file's own `impl` safe by its signature (Q2); `&raw const *s.p` clean, `&raw const *(*q).h` E0133 (Q3);
+`addr_of!(S)` and `addr_of_mut!(S)` clean, `addr_of!((*p).f)` E0133 (Q4); a non-mut extern static's use E0133, `&raw const
+EXT` clean, a `safe fn` clean, `labs` unsafe (Q5); a union member's method (`u.a.wrapping_add(1)`, `u.b.len()`) E0133 (Q6);
+`*p += 1` and `u.a += 1` unsafe (Q7); `&raw const SA[1]`, `&raw mut SA[i]` E0133 (Q8); `p.swap(q)` and `p.add(1)` on a raw
+pointer E0133 (Q9). **Of unknown safety**: a call whose callee is none of the file's functions, no
+foreign function and none of core's paths named above or `ptr::null_mut null`, `mem::size_of align_of swap`,
+`sync::atomic::fence compiler_fence`, `hint::black_box` (a function pointer's call: c2r's `Some(g) => unsafe { g(..) }`); a
+deref of an untyped operand; a method outside the safe set (the `wrapping_*`, `rotate_*`, `swap_bytes`, `reverse_bits`,
+`clone`, `abs`, `wrapping_offset`, `wrapping_byte_add/sub`, `is_null`, `addr`, `cast cast_mut cast_const`, the bit counts,
+the atomics' `load store fetch_* swap compare_exchange`, `to_bits from_bits`) on a receiver that is no primitive (untyped, or
+of a type the file does not say and no method of the file's own `impl`; fixture `uu_method`, Option's `unwrap_unchecked`). A
+primitive's method (an integer's, a float's, `bool`'s, `char`'s) is safe, but for the unchecked ones (`unchecked_*`,
+`*_unchecked`), unsafe operations (fixtures `prim_unchecked`, `prim_safe`). An unsafe operation in no unsafe block is
+**bare** (in an unsafe fn: rustc's `unsafe_op_in_unsafe_fn`; in a safe one: E0133).
+
+**Types** (no checker runs on the forms; an operation no rule types is **untyped**, counted apart, so the raw share is a lower
+bound by that count, printed beside it): a name's is its `let`'s declared type, else its initializer's; a parameter's, a static's (of the
+module, then the crate root) declared; a field chain's and `(. e f)`'s the struct's or union's member (the file's `struct`
+and `union` items); `(:lit v T)` T; `true`, `false` bool; `(as e T)` T; `(&raw mut p)` `(*mut Tp)`, `(&raw const p)`
+`(*const Tp)`, `(& p)` `(& Tp)`; `(* e)` e's pointee; a comparison, `&&`, `||` bool; another binary operator its first typed
+operand's (a shift its left's); unary `-` and `!` the operand's; an assignment `()`; `(:index a i)` a's element; a call the
+callee's return type (the file's functions and foreign functions; `ptr::null_mut::<T>()` `(*mut T)`, `null` `(*const T)`,
+`mem::size_of` and `align_of` usize); a method of the same-type set above the receiver's, `read*` its pointee, `write*` `()`;
+a block's its tail's; a function without `-> T` returns `()`, so its call is typed `()` (review F6); `add sub offset byte_add
+byte_sub byte_offset` on a raw receiver the receiver's type (`*p.add(1)` a raw pointer's deref, rustc's q9); a method of the
+file's own `impl` its return type. A match arm's and a `for`'s pattern names are bound untyped for the arm or the body (they
+shadow an outer name: `Some(x) => x as i64`, review F9). Unsuffixed literals are untyped (Rust infers them). An unsuffixed
+negative literal (`-1`, `-0.5`) is one literal atom on both paths (repr/rust's reader and c2r fold it), no operation; `-1i32`
+is the negation of the literal `1i32`, one operation typed i32, as `-x` is (review F7; `text.rs`'s `neg_lit`, `neg_suffixed`).
+**Raw** is `(*mut T)` or `(*const T)`.
+
+**The raw-pointer share**: operations of a raw type over operations; parameters (a C-variadic definition's `c2r_va: ...` one,
+of no raw type, review F12), locals (a `let` binding a name, `x` or
+`(mut x)`; patterns of `match` and `for` not) and statics (every `static` item, an extern block's too) of a raw type over all.
+
+**Statics, labels, dispatch**: `static mut`s over statics; `as` casts; labelled blocks `(do 'L ...)` and loops (`loop`, `while`,
+`for` with a label), those **made for goto** named `'go_L` (c2r's spelling of goto's tiers 1 and 2, §15.2; c2r's other labels
+are `'lN`, `'cN`, `'sN`, `'gN` and the dispatch's `'d`) counted apart; a **dispatch loop** is `(loop 'L (match NAME arms...))`,
+the match on a name its loop's only form, a `(continue 'L)` inside it (§15.2's D, c2r's `'d: loop { match st { ... } }`).
+
+**A function's two rungs** (main's word, 2026-12-22, on IDM-D5; §15.2 refers here). **The decided rung** is census's, through
+c2r's ladder (§15.2): what c2r decides by, a function's place before anything is printed (S, V, U, D, C the C share,
+refused, not yet: a function with a cause that is no refusal class), counted for the functions main reaches. **The shown
+rung** is read off the printed forms: D when the function holds a dispatch loop; else S when it is safe; else U when it takes
+`&raw` (or `&`) of an own object (a place standing on a parameter or a `let` local, never through a deref); else V. The
+shown rung is what the Rust shows, and every count of §15.6 uses it; both are recorded. A printed C function whose shown rung
+is not its decided one is printed by the verb with their number, never failing. Measured at the record's run (main 84344c22b0): 49 of 655
+printed C functions. Decided U, shown V or S: the escape is census's (a `va_list`'s, alloca's, an address the C takes that
+c2r prints otherwise), no `&raw` of an own object in the Rust (c2r-alloca's six, c2r-variadic's four, c2r-va-narrow's two,
+some mains). Decided V, shown U: c2r takes `&raw mut` of its own temporaries or of an outlined asm operand's object
+(c2r-asm-outline, c2r-asm-goto, the held types, c2r-complex, the VLA functions' slots, fannkuchredux).
+
+#### 15.6.2 The lint, as built (k2-idiom-1222)
+
+**The lint** (§15.6's census of six rules, recorded beside clippy's counts and never claimed equal to them), each a finding
+with its form:
+1. **unused-unsafe** (rustc's `unused_unsafe`, as rustc 1.99.1's unsafety check builds it, review F8 and Q1): an unsafe
+   operation, or one of unknown safety, credits its innermost `unsafe` block alone. A block no operation credits is a finding,
+   and the used blocks within it are passed to its parent; a used block makes each used block within it a finding ("nested
+   under this `unsafe` block") and is itself one of its parent's. So `unsafe { let a = *p; a + unsafe { g() } }` finds the
+   inner block, `unsafe { unsafe { g() } }` the outer (`rustc-q.rs`'s q1 rows; `shapes.rs`'s `nested_two`);
+2. **same-cast** (clippy's `unnecessary_cast`): `(as e T)` whose operand's type is T (an unsuffixed literal untyped, never);
+3. **unused-label** (rustc's `unused_labels`): a labelled block or loop whose label no `break` or `continue` inside it names;
+4. **zero-ptr** (clippy's `zero_ptr`): `(as 0 T)` or `(as (:lit 0 X) T)`, in parentheses too (`(0) as *mut T`), T raw;
+5. **needless-return** (clippy's `needless_return`): a `return` in the body's tail position: its last form (through a
+   `(:semi ...)`), through unlabelled blocks, unsafe blocks, `if`'s branches and `match`'s arms;
+6. **static-mut-ref** (rustc's `static_mut_refs`, as rustc 1.99.1 answered `rustc-q-refs.rs`): `(& p)` or `(&mut p)` whose
+   place stands on a `static mut` by fields alone (`&S`, `&SP.f`, `&(S)`; `&SA[1]`, an index, none), and a method call whose
+   receiver is such a place of a type no primitive and no raw pointer (the autoref: `SA.len()`, `SA.iter()`).
+
+#### 15.6.3 The fixtures, the verb and the record (k2-idiom-1222)
+
+**The fixtures and their controls.** `hand.rs`'s three functions (add3 S, bump V, walk D) carry every count of a function by
+hand with each operation's reason (`hand.edn`), and the program's sums; `lint.rs` a positive and a negative case a rule, and rustc's rows of unused-unsafe: a block holding only a union's member
+read, only `asm!`, only `&raw const Q.f`, `&raw const (*p).f` or `&raw const (*p).a[1]` (each an unsafe operation, no
+finding), and one holding only `&raw const S`, `&raw mut S`, `&raw const *p`, a union member's write or `&raw mut u.a`
+(each empty: a finding); the writes under a union member (`ui_index`, `ui_var_index`, `ui_nested`, `ui_compound`, `ui_raw`
+no finding, `ui_field`, `ui_direct` a finding); `&raw mut` under a union member (`raw_u_index`, `raw_u_var_index`,
+`raw_u_field`, `raw_u_nested_index`: each an unsafe operation, no finding); a block holding only a method of unknown safety (`o.unwrap_unchecked()`) or a primitive's unchecked
+one (no finding), and one holding only a primitive's safe one (a finding). rustc's own probes, copied unchanged with rustc 1.99.1's answers
+beside them (§15.6.1): `rustc-raw.rs`, `rustc-more.rs`, `rustc-union-index-write.rs` (through `u: &mut U`), `rustc-q.rs`,
+`rustc-q-bare.rs` (the same operations in a block and in none), `rustc-q-refs.rs` (static_mut_refs), and the second read's
+`rustc-raw-deref-operand.rs` (`&raw mut *E` with a block or a method call as E: an unnecessary block each, rustc 1.99.1 in
+editions 2021 and 2024, main's run 2026-12-23; the record's 14 such blocks). `core.rs`: core's unsafe paths (`ptr::read`,
+`ptr::write_volatile`, `mem::transmute::<..>`, each an unsafe operation) and a safe one (`ptr::null_mut`, its block unused),
+which c2r's texts call none of (the second read's M3). The review's hand counts
+`rv-mine.rs` and `rv-mine2.rs`, copied unchanged, the round's rulings applied and named. `text.rs`: rows read from text
+(an `extern "C" fn`, `bool`'s same-cast, field names, `p as *mut [u8; 8]`, a function pointer's cast, `(0) as *mut T`, a unit
+call, a variadic parameter, `-1` and `-1i32`, two shadowing patterns). `shapes.rs`: a shape each for the review's F4 (a bare
+operation, rung U, c2r's `(&raw mut S).write((&raw const S).read()..)`, a match arm's and an unsafe block's tail return,
+`&mut S`, a `safe fn` callee, a raw static, a labelled `loop { match }` with no `continue`, an untyped and a typed cast, two
+used blocks in an empty one). The verb counts them first; every count must agree (471), the reader's check must name a
+planted record, and the judge's and the two paths' controls (below) must hold on the fixtures taken as programs; each of 50
+mutants (`*fault*`) must fail a row or one of those controls:
+- the first rounds' sixteen: a chain counted once, an unsafe fn's body counted inside unsafe, the receiver's type not carried
+  through `wrapping_add`, a typed receiver's method taken as safe, a static mut's use not an unsafe operation, a union's
+  member read none, an index under a written union member no read, a projection under `&raw`'s union member no read, `asm!`
+  none, a deref directly under `&raw` unsafe, a static's field under `&raw` safe, a cast's type compared by its head alone,
+  `continue` no use of a label, any literal a zero pointer, any return needless, `&raw mut S` a reference;
+- the review's twelve, by their names (mu1-mu12, `.tmp/rv-idm/mut/`): no operation bare, no own address, a cast typed as its
+  operand, a raw pointer's `read` and `write` safe, any labelled `loop { match }` a dispatch, a match's arms never a tail, no
+  raw static, nothing untyped, a `safe fn` unsafe, static-mut-ref on `&` alone, every enclosing block credited (mu11's
+  inverse: its innermost credit is now the rule), a tail through `unsafe` never;
+- this round's thirteen: no plain pass, no reference peeled, a unit call untyped, no variadic parameter, `addr_of!` a value,
+  an extern static safe, a raw `swap` safe, `add` untyped, `next_arg` unknown, the own `impl`'s methods unknown,
+  static-mut-ref through an index, no autoref finding, the patterns' names unbound;
+- the second read's three (rv-k2-idiom-2, M1-M3: mA, mB, mC): `unsafe-fns` dropped from the judge's keys (caught by the
+  per-key control), the two paths compared on `ops` alone (caught by the two paths' control), core's unsafe paths none
+  (caught by `core.rs`). The reader's mA, mB, mC and mD, applied literally to the file, each fail the fixtures' run too;
+- the third read's six (rv-k2-idiom-3), one a control of the lists and of the held errors: `:ops-untyped` added to the
+  judge's list (the lists' control), `:bare` dropped from both lists (SPEC's list), the judge's line naming another key (the
+  per-key control), `casts` judged outside the list (the unruled control), L1's cure undone (the accepted control), a held
+  error's class not compared (the held errors' control). The reader's mU, mLb, mLAb, mP3, mP4 and mP5, applied literally,
+  each fail the fixtures' run: a mutant of a control leaves its fault uncaught.
+
+**The verb and its record** (IDM-D1). `bin/core-kernel c2r-idiom [--record [--accept ID]...] [--only LIST] [--jobs N]`
+(`bin/lib/core/c2r-idiom`):
+the fixtures, then c2r's own fixtures (`test/core/kernel/c2r-*.c` but the `.main.c` harnesses, each pair as c2r-sample takes
+it: c2r-sample's fixtures and four more, abort-plain, controls, tu-dupdef, tu-weak) and cgo-sample.txt's programs (c2r-sample's
+corpus part), each read, raised and translated by c2r's translate-program or translate-pair (no rust-front, no run: c2r's
+first stage only) and counted twice: on c2r's forms, and on their text (c2r's printer, `$work/c2r-idiom/rs/`) read back by
+repr/rust's reader through `plain`; a function's count differing between the two, or a record left in c2r's forms, makes the
+program an **error** by name (its control: a count planted on one side is named). Rows: `$work/c2r-idiom/fns.tsv` a
+function, `programs.tsv` a program; the record `test/core/kernel/c2r-idiom.edn` a program a line with its corpus's and the
+total's sums. Against the record (IDM-D4, main's rulings 2026-12-22 on the review's F2 and F3): each count of a program is
+judged on its own, and a rise of any of operations inside unsafe, unsafe operations, bare ones, unsafe blocks, unsafe fns,
+raw-pointer operations, parameters, locals and statics (each part), static muts, or any one lint rule's findings **fails**
+(more unsafe than recorded); sums are only printed. A program whose state leaves `ok`, an error, or a recorded program
+missing from the run **fails by name**, and `--record` refuses to write while one does unless each is named (`--accept
+ID`). A program whose counts fell, or whose other counts changed, or a program new, prints its difference and **asks for a
+new record** (`--record`), not failing. `--record` writes nothing when the fixtures or the judge's controls fail (F11). A
+slice that raises a count on purpose makes the record again in its own commit and says why. `--only LIST` judges its
+programs alone against the record and says so; with `--record` it writes their lines alone, the record's others kept and
+its sums made again, so a slice that moves only its own programs remakes only their lines. The judge's controls, each a record planted against the
+run: each ruled unsafe count (the sixteen above, written in the control apart from the judge's list, so a key dropped from
+the list fails by name; the second read's M1) risen alone fails naming it; the namespace's ruled list and the judge's list
+are the same set, and the ruled list is the same as SPEC's (**The ruled keys**, read by the control:
+`ops-unsafe unsafe-ops bare unsafe-blocks unsafe-fns ops-raw params-raw locals-raw statics-raw statics-mut lint/unused-unsafe lint/same-cast lint/unused-label lint/zero-ptr lint/needless-return lint/static-mut-ref`;
+the third read); every count of the program outside the ruled list risen alone asks; one operation inside unsafe fewer fails, one more asks; a raw part
+risen under the same sum fails; a lint rule risen under the same total fails; ok to error, ok to not-yet, a program missing
+each fail by name; a program recorded as an error (with `--accept ID`) and the same error now passes (the second read's
+L1): the record keeps an error's class (stable text: the exception's class, `two paths differ` or `c2r's forms hold
+records`, never its message), and another class, or a held error's counts changing, fails by name, so `--record` writes
+neither without `--accept ID` (the third read's two cases: a crash become another crash; a two paths' error with counts
+become a crash with none); a part of one program passes. The two paths' control plants every count of a function (a number one more, the rung
+another, a lint rule one more) and the statics, each alone, and each must be named (M2). The controls run in the verb's
+run on its programs and in the fixtures' check on the fixtures as programs. An option without its value prints the
+usage line with status 2, and so does `--jobs` with a value that is no number (`--jobs --record`) (L2 and the third read;
+rows of `test/gate/core-kernel-help-test.bash`).
+
+**Measured** (the record's run, 2026-12-23 03:18 UTC, c2r at main 84344c22b0, the review's round built): 172 programs, 125
+translated, every one equal on both paths; 1,314 functions (659 c2r's helpers); shown rungs S/V/U/D 132/419/94/10, decided
+S/V/U/D/C/refused/not yet 149/493/96/10/23/69/5; 34,206 operations, 20,231 inside unsafe (59.1%), 913 untyped (the first
+record's 147 programs, at main 08ed060e0, fell from 829 to 360: a unit call typed `()`, F6, and `add` typed); 4,409 unsafe operations, none bare, in 3,230 unsafe
+blocks; 520 unsafe fns (39.6%); 5,835 raw-pointer operations (17.1%; at most the 913 untyped more, were each raw), raw
+parameters 271 of 1,876, locals 354 of 3,966, statics 46 of 1,483; 267 static muts; 6,156 casts; 174 labels, goto's 23
+blocks and 5 loops; 10 dispatch loops. The lint: unused-unsafe 89 (36 `&raw mut` of a local or a static mut, most cast; 25
+calls of c2r_rt's safe `vla` and `vla_size`; 14 writes to a union member by fields alone; 14 `&raw mut *(..)` of an update's
+temporary or a pointer, rustc's clean `&raw const *p`), same-cast 32 (13 `c2r_rt::alloca(..) as *mut u8`, 9 `f80_fist(..) as
+i64` and `f80_fistu64(..) as u64` of the long double, 6 bit-fields' `(..) as u64`, 3 int128's, one vector's lane),
+needless-return 9 (a tail `if` of returns, a tail `return;`), unused-label, zero-ptr and static-mut-ref 0; each to the
+slice that prints the reference rungs (main's word, 2026-12-22), no change to c2r's printing here. The record's rises from
+the first record (147 programs) are rustc's answers (`next_arg`, `add` typed) and c2r's printing since (c2r-481's long
+double and `_Complex`, c-order-core's update order), each named in the record's commit.
+
+#### 15.6.4 cgo's side
+
+**cgo's side.** §14 asks for gofmt's and vet's counts per program (§14.7's judge 6: counted by `bin/lib/core/go-idiom` in
+cgo-sample's rows, not counted again here) and the fallback share (machine functions and operations: census's
+`:fn-by-rung` and `:ops-by-rung`, recorded in `test/core/kernel/cgo-census.edn` over the torture lists, and cgo-sample's
+P3/P2/P1/M per program). Every count §14 asks for exists; nothing is added. (cgo-sample's rows are printed, not recorded: a
+record of them would need cgo-sample's gc builds, the main host's.)
+
+#### 15.6.5 Decisions (k2-idiom-1222; not ruled, each built on its recommendation, for the user)
+
+- **IDM-D1, where the verb lives.** (a) `bin/core-kernel c2r-idiom`, its own driver `bin/lib/core/c2r-idiom`, translating
+  with c2r's public functions alone; (b) inside c2r-sample (its rows already carry unsafe blocks and raw types): the count
+  would wait for rust-front's batch and the runs (15 to 25 minutes on the VM) and share a driver other branches edit; (c) a
+  `bin/c2r`. *Recommended and taken: (a)*: c2r's verbs stand in bin/core-kernel (K2-Q12 (a)), the count needs c2r's first
+  stage only, and its own file conflicts with no slice on c2r.
+- **IDM-D2, the operation.** (a) As above: operators (a chain n−1), casts, indexes, calls, methods and macro calls; field
+  accesses, constructions, blocks and control none; (b) every expression node (atoms, fields, blocks too): the share then
+  moves with the printer's layout of names; (c) statements (Laertes's and CRustS's lines): the printer's line breaks again.
+  *Recommended and taken: (a)*: a hand count from the Rust text gives it, and it is the same on c2r's forms and on the
+  reader's (a chain's nesting does not change it).
+- **IDM-D3, the types.** (a) The local rules above, the untyped counted apart; (b) c2r's own C types beside its forms (exact,
+  but c2r's units only, not any Rust unit read by repr/rust); (c) rust-front's front's types (exact, the front's pipeline at
+  every count: minutes a program). *Recommended and taken: (a)*, with the untyped count recorded so a rule added later shows
+  as a rise of the typed.
+- **IDM-D4, what fails.** (a) A rise of any unsafe count or of the lint's findings fails, any other change asks for a new
+  record; (b) the unsafe counts alone, the lint's findings a change that asks (the brief's words); (c) shares, not counts (a
+  program printed larger with the same share passing). *Recommended and taken: (a)*: the lint's rules are unsafety's or
+  idiom's regressions too, and a count is reproducible where a share hides which function rose.
+- **IDM-D5, the forms' rungs and c2r's.** (a) Both recorded, a difference printed, not failing; (b) a difference failing.
+  *Recommended and taken: (a)*; main's word (2026-12-22): both kept, the decided rung c2r's, the shown rung the counts'
+  (§15.6.1), the differences printed with their number, never failing.
+- **IDM-D6, helpers.** (a) Counted among functions, operations and every share (they are the crate's Rust), the rungs of the
+  forms over C's functions alone; (b) left out of every count (the shares C's functions' alone). *Recommended and taken: (a)*,
+  the helpers' count printed beside.
+
+**The review's LOW findings** (rv-k2-idiom, 2026-12-22), each built or named:
+- **F8, nesting** (built): unused-unsafe credits the innermost block, rustc's rule (§15.6.2, rustc's q1 answers). c2r prints no
+  nested `unsafe` blocks today (none in the record's texts), so the record is the same under either rule; the rule matters for
+  a file read from text.
+- **F9, the shapes where idiom and rustc or clippy could disagree** (built, each a row): a raw pointer's `swap` (Q9), a
+  non-mut extern static's use (Q5), `addr_of!` (Q4), the own `impl`'s methods (Q2), the autoref of a static mut (refs),
+  `(0) as *mut T`, a pattern shadowing a typed name, `add`/`sub`/`offset` typed as their raw receiver (q9's `p.add(1)`).
+  Left: a static's name in a pattern (`Some(S) =>`) is rustc's E0530, no program, not modelled.
+- **F12, the variadic parameter** (built): `c2r_va: ...` is a parameter, of no raw type (§15.6.1).
+- **F13, records by bare name** (named, not built): the file's structs and unions are found by their name without the
+  module, so two of one name in two modules would share one record. In the record's 111 texts no struct or union with
+  fields stands in a module and no name is printed twice in one file (c2r prints them at the crate root; c2r_rt's tuple
+  struct `Align64` the one record in a module), so the fix (a module path at every field lookup) waits for a unit that
+  needs it.
+
+**Not now** (K2-Q10 (a)'s oracle part): rustfmt's and clippy's pins need a download; the apks and the command are in the
+slice's report for the main host to fetch by hand (`tools/rsdump/rustc-apks.sha256`, beside rustc's).
+
 ### 15.7 What c2r shares with CR4b, and the move
 
 Both raisers read the same unit and decide the same facts. What is target-neutral:
@@ -5134,8 +5422,8 @@ test/core/c2r-divergences.edn).
    copied into a `long double`), the C share growing by each such call, is the alternative for the user, not built. Fixtures:
    test/core/kernel/c2r-ldouble.c (equal to ci), c2r-ldouble-refusals.c (each refusal by name); controls `f80-round` (a tie
    rounded up: c2r-ldouble.c's `even` line) and `f80-fold` (below; back since item 481's fix round, §15.23 (7)).
-2. **818-D2, `_Complex`.** (a) `#[repr(C)] #[derive(Clone, Copy)] struct CplxT { re: T, im: T }`, one a part type (`CplxF64`,
-   `CplxF32`, `CplxLd` of 818-D1's parts, `CplxI32` and the other integer parts of GNU's complex integer types, CS105), its
+2. **818-D2, `_Complex`.** (a) `#[repr(C)] #[derive(Clone, Copy)] struct c2r_Cplx_T { re: T, im: T }`, one a part type (`c2r_Cplx_f64`,
+   `c2r_Cplx_f32`, `c2r_Cplx_ld` of 818-D1's parts, `c2r_Cplx_i32` and the other integer parts of GNU's complex integer types, CS105), its
    operators ci's builder's (carith, icarith, wcarith: + and - by parts, * as (ac - bd) + (ad + bc)i, / of floating parts as
    ((ac + bd) + (bc - ad)i) / (cc + dd), gcc -O0's formulas without __muldc3's and __divdc3's care for infinities, SPEC §13's
    complex-edge class on ci's side), each part's arithmetic its type's (float's in f32, an integer part's wrapping), == and !=
@@ -5380,7 +5668,7 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
    it); (c) an alias as a Rust function calling its target (another address and another symbol: code comparing the two
    addresses, or a table of them, sees two). *Recommended and taken: (a)*, KDS §4.7's. **Changed by 831's fix round (H1),
    item 11:** `.weak NAME` before a no_mangle definition of NAME is an error in rustc's LLVM, so a weak function is now
-   defined under `__c2r_weak_NAME` and NAME is `.weak NAME` with `.set NAME, __c2r_weak_NAME`.
+   defined under `NAME.c2r_weak` (§15.24) and NAME is `.weak NAME` with `.set NAME, NAME.c2r_weak`.
 3. **831-D2, the attributes judge.** One run cannot see a section or a binding, so a judge reads what the link would: c2r
    writes each attribute's fact from the C alone (pN/attrs.tsv: section, used, weak, alias, fnattr, noreturn, and since
    the fix round (item 11) bind and fnattrs, for unattributed items too; what the
@@ -5489,8 +5777,8 @@ attribute, and `export_name` kept the mangled symbol (828's review, L4).
      binding to STB_GLOBAL", .local included). So item 2's `.weak hook` before a no_mangle `hook` is refused by rustc's LLVM.
      The skeleton now has LLVM's order (asm, functions, globals, aliases); Arbace's assembler refuses `.globl` of a symbol
      bound weak or local, as MC does (arbace/asm/obj.ae; test/asm/obj-err/weak-globl.s and local-globl.s, their
-     diagnostics hand-derived); a weak function is defined under `__c2r_weak_NAME` (`#[unsafe(export_name = ...)]`) and
-     NAME is `.weak NAME` with `.set NAME, __c2r_weak_NAME`; an alias of a weak function `.set`s to its definition, as gcc's
+     diagnostics hand-derived); a weak function is defined under `NAME.c2r_weak` (`#[unsafe(export_name = ...)]`) and
+     NAME is `.weak NAME` with `.set NAME, NAME.c2r_weak`; an alias of a weak function `.set`s to its definition, as gcc's
      alias of a weak function binds to that definition. A call inside the unit names the Rust function, so it binds to the
      unit's own definition even when another unit's strong one overrides NAME (gcc calls through the symbol); routing those
      calls through NAME is proposed. A weak object is not yet (ci's lowering takes an alias of a function alone). Control
@@ -5642,7 +5930,7 @@ the task's, and each construct has its fixture, refused at the base and equal to
 6. **864-D6, D1's option (f): a long double or complex value through a C function's `...`** (printf's `%Lf`, `%La`).
    **Not built** (the user ruled (h), below). What it would be: each call of a C variadic function whose `...` holds a long
    double or complex value made a call of a per-unit C shim (K3-S6's machinery, rung C), the shim's parameters the call's
-   fixed ones and, for each such value, a pointer to its bytes (`*const u128`, `*const CplxLd`, ...), the shim copying them
+   fixed ones and, for each such value, a pointer to its bytes (`*const u128`, `*const c2r_Cplx_ld`, ...), the shim copying them
    into a `long double` (x87's 10 bytes of the u128, memcpy: exact) and calling the function, e.g.
    `int c2r_shim_3(const char *f, const unsigned char *x) { long double v; memcpy(&v, x, 10); return printf(f, v); }`.
    Its cost: a shim a call site's signature (the census's programs: test/core/kernel/cgo-ops-builtins.c, 19 calls with `%La`
@@ -6173,7 +6461,7 @@ handler and, for a unit built `-ffreestanding` or `-fno-builtin`, `#![no_builtin
 | kernel/panic.c | 111 | 23 | 71 | 7 | 10 | 6 | 15 | 1814 / 1336 |
 
 Each object defines the reference object's global symbols, none missing; `kernel/panic.c`'s has three more, c2r's
-`__c2r_weak_NAME` (its weak functions' bodies). A folded builtin differs where gcc's inlining sees a constant c2r does not
+`NAME.c2r_weak` (its weak functions' bodies). A folded builtin differs where gcc's inlining sees a constant c2r does not
 (K3-BRIEF's R8): `kmalloc` of a constant size calls `__kmalloc_noprof`, not the cache's; `udelay` calls `__udelay`.
 
 Refused by name: none, of 413. So of the reasons §15.18 waits a count for: an operand of a type a function's definition declares
@@ -6300,7 +6588,7 @@ back as ci's own mark. c2r prints a drop guard; cgo has no rule for the operatio
     functions, of which c2r reached a hundred after reading them all.
 14. *A weak function used in its own unit* (o) (`weak-own`): every call and address of it names an extern function NAME, which the
     linker binds to another unit's strong definition where there is one; its body is a Rust item of its own name under
-    `__c2r_weak_NAME` (§15.3's symbols). It was called directly, so init/main.c ran its own empty `trap_init`: found by
+    `NAME.c2r_weak` (§15.3's symbols). It was called directly, so init/main.c ran its own empty `trap_init`: found by
     k3-boot-1222's boot, by no check of this slice.
 15. *A compile-time assertion on a local's constant* (o): K3-D27, ruled by the user 2026-12-22 (`sure-asserts`; `assert-fold-all`).
 
@@ -6718,6 +7006,114 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    `acc-names`.
    (f) *gz+gf* (finding 6, LOW, ci's): c2r-complex-order.c keeps the row at ci's 5 4, where gcc prints 14 22: ci's
    reads-late? asks the right operand's part type too, which c2r ports.
+
+### 15.24 C's names in Rust, one-to-one (c2r-left-1222)
+
+`rust-name` mapped `self` and `self_` both to `self_`. As two locals that was silent, Rust's shadowing being legal: `int self = 1,
+self_ = 2; self++; self_++;` printed 4 4 for gcc's 2 3 (rust-dup-1222's audit, 32 shapes; f35d7f086's review, three more). Two rules
+hold for the whole text:
+
+1. *A C name is printed by `rust-name`*, one-to-one over every name a C program can have (C23's identifiers with `$` and universal
+   character names): a name in c2r's own prefix, `c2r_` or `_c2r_`, is `c2r_c_NAME`, one that begins `C2R_` (§15.22's arrays of
+   entries, `C2R_INIT`) `C2R_C_NAME`; a word no raw identifier spells or the
+   text needs (self, Self, super, crate, main, core, std, alloc, `_`, c2r_rt and its like, and the prelude's Some, None, Ok, Err),
+   or one with underscores after it, gets one `_` more (self self_, self_ self__); a name with a character other than Rust's
+   ASCII ones is `c2r_u_` and its spelling (`_` as `__`, any other as `_HEX_`: Rust has no `$` and reads two spellings of a letter
+   as one); any other keyword is a raw identifier. A local over a static of its name is `c2r_l_NAME`, a dispatch function's second
+   local of one name `c2r_l_NAME_N`. `part-name`, a C name inside a made one, is one-to-one by itself (the labels `x$` and
+   `c2r_u_x_24_` were both `'go_c2r_u_x_24_`, of which rustc only warns).
+2. *A name c2r makes is in the prefix `c2r_`*, which no C name is printed with but as above. A declared one is made by one function,
+   `own-name`, c2r_KIND_PART__PART: the string statics `c2r_str_N`, the accessors `c2r_get_S__f` and `c2r_set_S__f`, the vector helpers
+   `c2r_vec_T__OP`, the types `c2r_Vec_T` and `c2r_Cplx_T`, a block static's and a captured object's `c2r_static_F__NAME`, the fields
+   `c2r_bf_N` and `c2r_pad_N`, a constructor's and a destructor's entry `c2r_init_NAME` and `c2r_fini_NAME` (§15.22), a record without its C name `c2r_tag_..` (untagged; a second one of a tag; `struct i32`, a type the
+   text writes). Each part goes through `part-name` in own-name itself, and one that begins or ends with `_` or holds `__`, the
+   separator, has its length before it (`4q__bf0`), so a made name is one-to-one of its parts, whatever the order a unit meets them in;
+   where the parts are one (two block statics `n` of one function) the second takes `2x`. No two of these meet: read from the left, a piece that begins with a letter is a
+   name (no C name begins with a digit), and one that begins with digits is told by what follows them, `q_` a length and exactly so many
+   characters, `x` a repeat, nothing a number; an anonymous record's 8 hex digits stand first after `c2r_anon_` alone. Names are compared bare (`r#match_1` is `match_1`). Temporaries are `c2r_XN` and `_c2r_gN`.
+
+What is not a declared name of the text, and why it meets none of C's: labels are a namespace of their own, C's `'go_NAME`, c2r's
+`'l1`, `'c2`, `'d`; the dispatch tier's own states are keywords where C's labels are strings (`$1` was both, and a state never
+reached); `c2r$goto` and `c2r$call`, marks inside the translator, hold a `$` no printed name has; the reasons' keys (`(structs)`,
+`(NAME)`, `tu/NAME`) hold a character no C name has; an anonymous member's `__anon_N` is chosen free of the record's C members before
+rust-name prints it; the shims' symbols `c2r_stmt_U_..`, `c2r_asm_U_..`, `c2r_imm_U_..`, `c2r_obj_U_..` hold U, 8 digits of the unit's
+path's hash, and gcc or the linker refuses a second definition; a weak function's body is the symbol `NAME.c2r_weak`; section names are C's
+own; the TU's module `tu` shares its namespace with the tags alone, and `struct tu` is c2r_tag_tu.
+
+`stray-name` holds the class: each name a text declares (item, parameter, `let`, member, label) is `[A-Za-z0-9_]+`, bare, and in the prefix or
+a C name of the unit's, else the program is refused c2r-shape, `(names)`. rustc's run in the judge denies `unused_labels` and
+`unreachable_patterns` and refuses the warning of a label shadowed, which is no lint.
+
+A symbol of another object is printed under its Rust name with `#[link_name = "NAME"]` where the two differ, an external
+definition with `#[unsafe(export_name = "NAME")]` (it was refused before), and a local over any extern item is renamed (`c2r_l_`: E0530; only the kernel's
+objects had it). cgo's `go-name` had the same map at package level and among members and labels (two functions func and func_ both
+func_, refused by Go, so never silent; its locals are made unique a function); it takes the family rule, and `$`, U+A7A9 its escape
+and that letter itself are three names.
+
+**cgo's own names**, the same two rules. *Package level*: a block's static is `own-name`'s `cgo_static_F__NAME`, each part by `go-chars`,
+in the prefix `cgo_`, a C name of which is `cgo_c_NAME`; f's `a_b` and f_a's `b` were both `f_a_b`, and a static `x$` was printed raw
+(Go refused both). A record's type and its helpers (`S`, `S_load`, `S_store`, `anonN`) are chosen by one set that holds every function,
+object and other record of the package, so none is another's (a C function `S_load` keeps its name). `cfN`, `CCN`, `inN`, `DN`, `WT..`,
+`vecNx..` and `cplx_..` are shapes `go-taken?` reserves: a C name of one gets `_`. *In a function*: every local, parameter, temporary
+(`t1`, `i`, `j`, `mark`, `va`, `exit`, `first`, `result`), closure and size goes through `fresh-name`, one set a function that begins
+with the package's functions, objects and records; the package's own words are `go-reserved`. *Labels* made by cgo (`done`, `top`,
+`case0`) go through the same set, which now holds C's labels too: a C label `done` beside one left the function machine, "a label
+twice". *Members* are C's alone, by go-name; `re` and `im` stand in cgo's own type. The builder's key of a nested function,
+`PARENT$NAME$N`, can be a C name with `$`: two of them, and the function is refused by name.
+Fixture cgo-own-names.c; controls `static-join`, `static-raw`, `own-labels` (cgo_names_faults: refused before a run).
+
+Proof: test/core/c2r_names.ae, the made names of every one to three parts of a list that imitates the marks (`_2x`, `q_a`, `a__2x`), first
+and repeated, in both raisers (static-join and part-raw fail it), and every pair of about 30,400 names for Rust and 25,800 for Go (the escaped words, their images and
+images of images, with prefixes, suffixes and C23's characters): no two of one image, none an invalid name, none of the
+printer's own. Fixtures c2r-names.c (the silent two), c2r-names-words.c, c2r-names-own.c, c2r-names-chars.c, c2r-tu-names.c, cgo-c-names.c,
+c2r-names-labels.c;
+controls `names-suffix` (the old map, in both raisers), `names-upper`, `names-own` (the prefix left out: stray-name), `part-prefix`, `own-label`,
+`own-suffix`, `part-raw` (a raw `$`), `names-extern`, `names-export`.
+A cleanup guard's name `_c2r_g2` beside a C local of it is object-path.c's (mutant names-suffix): rust-front refuses every hosted
+program with a cleanup handler (the drop glue of `c2r_rt::Cleanup`, an unknown global at rsi's lowering), so no fixture of c2r-sample has one.
+
+### 15.25 What did not build, link or answer (c2r-left-1222)
+
+Faults found beside other slices; each printed right or refused by name:
+
+- **An effect in a parameter's array size** (`int f(int i, int a[i++])`, `int a[g()]`, a volatile read): C evaluates it at the
+  function's entry; c2r and cgo both lost it in silence. Refused by name in both (c2r-vla; cgo's machine refusal), from one rule,
+  cfacts' `param-size-effect`: "an effect in the array size of parameter P, evaluated at the function's entry: not yet". A size
+  without an effect stays dropped, the parameter a pointer. So is a *type of variable size defined in a block* (`typedef int T[n++]`, a
+  tag's), which c2r lost too; cgo already refused it. Fixtures c-param-size.c (both samples) and c2r-vla-refusals.c; controls
+  `param-size` (both raisers), `vla-typedef`.
+- **A parameter with no name** (C23, `int f(int, int b)`) was dropped from the signature and not from the calls. Both print
+  it `_`, from cfacts' `param-slots`, a nested function's and a captured one's too. Fixture c-unnamed-params.c (both
+  samples); control `unnamed-param` (c2r's).
+- **A value of bare numbers only** (`(c ? 3 : 1) << 6 >> n`): rustc has no type for a method's receiver or an untyped `let` of
+  one (E0689), or guesses i32 or f64 where C's type is another. A conditional's ends, a block's last and an operator's operands are
+  looked through, and one literal is given its C type. Fixture c2r-lit-ops.c; controls `lit-ops`, `lit-bare`.
+- **A symbol that is not the name's.** Refused c2r-symbol: a use of an extern under an asm label (`extern int y __asm__("x")`), a
+  use of the name a definition's label takes, a weak object or function that neither the unit nor musl defines (`&w ? .. : ..`), an
+  external definition under a label in a linked unit. ci reads no label. A weak declaration of a name musl defines prints as a
+  plain extern. Fixture c2r-link-names.c; controls `asm-label`, `weak-ref`.
+- **A definition musl's own members call** (a program's `setitimer`, which musl's `alarm` calls). By ELF's rule in a static link the
+  program's definition is the one the archive's member reaches, and gcc -static and ci both answer so; a private Rust item left it musl's.
+  c2r reads musl's index (`libc-takes`): such a definition is `extern "C"` under its symbol and the program is linked statically
+  (`crt-static`); every other stays private. Refused where that cannot be right: raise, malloc and free (c2r-reserved: c2r_rt calls them
+  by symbol), and a function LLVM makes loops calls of (memcpy, strlen ...) that has effects of its own (c2r-symbol). A
+  dynamically linked gcc answers otherwise, libc.so binding its own. Fixture c2r-libc-takes.c; control `libc-private`.
+- **A compound literal of static storage** (C23's `(static int){7}` in a function). C has one object, set before the program starts;
+  c2r made a new one at each evaluation, in silence, and so did cgo where the function's frame had room for it (else machine). c2r prints it as the module's static `c2r_literal_FUNCTION` (own-name), its
+  initializer constant as a block static's; a literal only read is still its value. cgo leaves a function that uses one as an object
+  machine, by name, so cf2g's function reads ci's static; one of thread storage the same, which c2r refuses. Fixture
+  c-static-literal.c (both samples); control `static-literal-auto` (both raisers).
+- **`__real__` and `__imag__` of a real operand**, refused c2r-wide before: the operand itself, and 0 with the operand evaluated for
+  its effects, as gcc and ci (cgo had it). Fixture c-real-part.c (both samples); control `imag-effect`.
+- **A weak function printed with its unit alone** (rk): a call goes to the unit's own body, not through the symbol. Control `weak-own`.
+- **A store to a union's member** through members alone, its value reading none, needs no `unsafe` (the Reference, "Unions"), nor does its address, and a
+  function that only writes one is safe. Fixture c2r-union-store.c (its words pinned, `c2r-text:`); control `union-block`.
+- **An effect in an outer index.** `m[i++][0]--` stepped i twice in silence, and an unused `m[nx()][1];` dropped its call: a decayed
+  array consumed by an index alone did not carry the place's effect (`:fx`), on which an update's one evaluation (bind-place) rests.
+  Every place c2r builds from another now does (an index, a lane, a member, a part, an arrow, a dereference, a returned value's
+  array). Fixtures c2r-place-fx.c, c2r-place-fx-ways.c (every way between the effect and the object); control `place-fx`.
+- **What array a string literal initializes**: one rule, cfacts' `char-array?`, for ci, cgo and c2r. `long long` is none of its elements
+  (c2r's own list had it): gcc and ci refuse `long long a[] = "ab"`, so no valid program tells the two apart, and there is no mutant.
 
 ## 16. CR6: the binary encoding and keys per unit
 
@@ -15665,6 +16061,121 @@ instantiation fail for want of resources. (b) Refused by name, as before: the mo
   two different groups are taken for one if 62 bits of SHA-256 agree.
 - (b) A table of types made when the program starts, a type an address in it: no hash, a pass over every module's types then.
 - *Recommended: (a).*
+
+### 22.17 The fourth step (wasm-flat4-1223, 2026-12-23): atomics, gc's design, the imports
+
+§22.15 left 142 modules refused, in three classes: gc (107), import (23) and atomics (12). This step counted what each class would
+free in functions, not modules, by reading each refused module's function section: gc 1,004 functions (core gc 248 in 54
+modules, custom-descriptors 756 in 53), atomics 116 (`atomic.wast` #1 has 64, #249 has 48, #244 has 4, and nine shared memories
+have none), and the two imports whose provider is refused for gc have 7. gc frees the most, but this step was asked to design gc
+first and build it only if it is contained. Atomics are built. gc is designed and not built (below, and CR11-W45). The imports
+follow from those two.
+
+**Atomics** (CR11-W43). These are the operations c-atomics added for C: `flat.atomic-load`, `-store`, `-rmw`, `-cas` and
+`flat.fence`, each at `seq_cst`, every one of Wasm's being sequentially consistent. They use the addresses the flat accesses
+already make.
+- **Alignment.** Each access checks that its effective address, the offset included, is a multiple of its size. If not, it traps
+  with "unaligned atomic". This check comes before the bounds check, which is wai's order.
+- **Sub-word operations.** A sub-word rmw or cmpxchg works at its own width (`u8`, `u16`, `u32`), and its old value comes back
+  zero-extended. cmpxchg compares its expected value cut to the access's size.
+- **wait and notify.** One thread runs, as in wai. notify wakes nobody and gives 0. wait gives 1 when the value is not the one
+  expected, and 2 (timed out) when it is, because no other thread can wake it. wait on a memory that is not shared traps with
+  "expected shared memory".
+- **Shared memories.** A shared memory is that module's ordinary memory: with one thread nothing else can see it move.
+  §22.15's guess that a shared memory must be reserved at its largest size held only for several threads. An import's
+  sharing must equal the export's, or the two have different types. spectest's `shared_memory` (1 to 2 pages, shared) is the
+  layer's, as wai's is.
+- **No new operation of the dialect, and no thread.** The layer's globals stay one program's.
+
+The census of the four threads scripts: 114 modules, all lowered (166 functions; before, 102 modules and 50 functions).
+
+**Natively** (CR11-W44). Each function enters natively. The loader's images have no template for an atomic access, though:
+only an executable's own code has one (§31). So in flatrun's native run, each atomic access is the evaluator's step. Of
+`atomic.wast`'s native run: 78 loads, 42 rmws, 14 cmpxchgs and 7 stores. The verdicts are equal either way.
+
+**gc: the design** (CR11-W45, not built). The question was whether gc's objects can be the managed units' objects, so that no
+second heap comes to be. They can, and only one way keeps it to one heap:
+- **One heap means Go's.** Every managed world's objects are Go objects under one collector (§36.1). Wasm's gc objects already
+  are too: wai's `Struct` and `Array`, used by corewasm's evaluator (§22.6) and by w2g's programs.
+- **The flat world cannot hold them.** A flat world holds no Go pointer in its memory (CR4b-Q7). It holds a managed object
+  only by a handle of §20.5's table, and that table is a root. So a gc reference in flat code would be a cell, a lookup and a
+  drop for each value. A cycle through such cells is never collected (§36.4), and gc programs make cycles of references.
+- **So a module that holds a gc value is a managed unit, not a flat one.** Its functions would be compiled by §32's compiler
+  with a Wasm target over wai's machine, as corewasm runs them now:
+  - `:value` is wai's `V`;
+  - an object is wai's `Struct` or `Array`;
+  - i31 is unboxed in `V`;
+  - casts use W42's identities as the runtime types;
+  - its memory and tables are wai's slices.
+
+  The unit would go through §39's store as the stage `managedc-wasm` (`arbace.kernel.managedstore`). A module without gc values
+  stays flat. Where a flat module and a managed one link, the boundary is §20's: numbers by value, funcref and externref by
+  handle.
+- **Neither of corejrt's places nor jrt's objects.** Those are the JVM's object model. A third model gains nothing over wai's,
+  which already has Wasm's semantics (i31, exact types, descriptors).
+- **The rejected options.** One is a heap in linear memory with a collector of our own: a second heap, plus a collector and
+  stack maps for native code. The other is objects bump-allocated and never freed, as W40's exceptions are: a second heap that
+  grows without end in any program that allocates in a loop.
+
+This is not contained. It is a sixth target of §32, of the size of Python's or JavaScript's (§32.20, §32.40), plus a rule for
+which modules of a script go which way, plus the boundary between them. So nothing of it is built here, and the 107 modules
+stay refused as gc.
+
+**The imports** (CR11-W46). The two modules whose provider is refused for gc, `ref_get_desc.wast` #36 and
+`struct_new_desc.wast` #40, follow their provider: they stay refused, and their reason now names the provider's class ("the
+import "A" "b", whose module is refused (gc)"). A refused module's registered name keeps its class for this. The 21 imports of
+nothing stay refused, and their reason says so ("..., which no module gives"). They are module definitions, read and validated
+and never linked:
+- `memory_max.wast` #2 to 4;
+- `memory_max_i64.wast` #1 to 4;
+- `exact-func-import.wast` #1, 4 and 32;
+- `name.wast` #37 to 41 and 43;
+- `name_annot.wast` #6, 7, 11, 24 and 33.
+
+**Judged** (this host, arm64, stage 0):
+- **Failing first.** Before the change, the four threads scripts gave 206 verdicts equal to wai's record and 301 refused: 258
+  for atomics (all 249 of `atomic.wast`'s, 6 of `exports.wast`'s, 2 of `memory.wast`'s, 1 of `imports.wast`'s) and 43
+  for the link's own checks.
+- **After, on the evaluator and natively.** 511 equal on each side, 0 different, 41 refused. All 41 are `imports.wast`'s link
+  checks. The two unlinkable imports of another sharing are now judged and pass.
+- **Controls.** `test/core/kernel/wasm-flat-atomics.wast`: 35 verdicts on each side, and two mutants:
+
+| Mutant | Rule | Fails |
+|---|---|---|
+| no-align | an atomic access's alignment check left out | atomics#12 to 15, 19, 21, 26 |
+| cas-always | cmpxchg storing whatever value it found | atomics#6, 7 |
+
+**Two stale rows** of wasm-flat-controls.txt, found by this step's controls run and the same at main 84344c22b0 (a clean checkout,
+the two mutants alone): chain-frames no longer fails deep#1, whose line a program that then dies keeps since the harness flushes a
+line a command (88069f9d7d); and no-sat fails simd#24 too, q15mulr's row that 73e7350e3f added, whose product saturates. The rows
+are now deep#2, 3 and simd#12, 13, 24.
+
+### 22.18 Decisions the fourth step adds (CR11-W43 to CR11-W46), not ruled: what is built carries the recommended option
+
+**CR11-W43: Wasm's atomics with one thread.**
+- (a) **c-atomics' operations at `seq_cst`, wai's answers for wait and notify, a shared memory an ordinary one.** The scripts'
+  verdicts are wai's, and nothing is new in the dialect, the evaluator or the layer.
+- (b) Threads: a futex for wait and notify, the layer's globals (`wf$depth`, `wf$exn`, `wf$tail`, `wf$targs`) each thread's
+  own, and a shared memory reserved at its largest size so that it never moves. No script of the testsuite starts a thread.
+- *Recommended: (a); (b) when a program with threads asks.*
+
+**CR11-W44: atomic accesses in the loader's images.**
+- (a) **The evaluator's step for each, as built.** The verdicts are equal, but a loop of atomics runs at the evaluator's pace.
+- (b) Templates for the four operations in both ISAs' tables, through the window as a flat access is, and ldaxr/stlxr and
+  lock cmpxchg as the executables' own code has them (§31). This is the native back end's task, not the lowering's.
+- *Recommended: (a) now, (b) as that task.*
+
+**CR11-W45: gc's objects.**
+- (a) **The managed units' objects.** A module that holds a gc value is compiled by §32's compiler, its target over wai's
+  machine, so its objects are wai's under Go's one collector, and it is stored by `managedstore`. Flat and managed modules link
+  through §20's boundary. Large: a target, a rule for splitting a script, and the boundary.
+- (b) A heap in linear memory with a collector of our own: a second heap, its own collector, and stack maps in both ISAs.
+- (c) Objects bump-allocated in linear memory and never freed: contained, but a second heap that only grows.
+- *Recommended: (a). Not built (not contained). (b) and (c) are rejected because each makes a second heap.*
+
+**CR11-W46: the imports.** (a) **Both kinds stay refused, each reason saying which it is**: of nothing (a definition, never
+linked), or of a module refused (that module's class). (b) Run a definition's other rows by linking nothing: no row of those
+modules runs anyway. *Recommended: (a).*
 
 ## 23. CR11: OCaml's round trip (slice 1, queue 703)
 
@@ -29131,8 +29642,9 @@ NV alone) and of −1; fclass of each special class; fcvt.s.d and fcvt.d.s of a 
 of +inf, a sNaN, −1 and −0; a sum's overflow (OF and NX) and inf − inf; feq, flt and fle both ways and with NaNs; fsw and fsd of an
 unboxed cell; and fflags' accrual: NX then an exact addition (NX stays), DZ then NX (both), and every flag set before an
 instruction of each F and D kind (the flags stay, so each record's `(set F (or F ...))` meets its flag both ways). 60 of the 62 F
-and D records meet 638 corners; six stay unmet, pinned: exact-rm's reserved frm in DYN (FCVT_D_S, FCVT_D_W, FCVT_D_WU), an
-illegal instruction that ends a whole program. FSW and FSD meet no corner (their rows have none). The hook's `exc` takes the word
+and D records meet 638 corners; six stayed unmet, pinned (met since A8b, below): exact-rm's reserved frm in DYN (FCVT_D_S,
+FCVT_D_W, FCVT_D_WU), an illegal instruction that ends a whole program.
+FSW and FSD meet no corner (their rows have none). The hook's `exc` takes the word
 inside a comparison's corner (feq, flt and fle are watched since §47.6): before, under the hook, fp-box, fp-csr-rne and the
 comparisons' loops were refused ("exc takes one float word").
 
@@ -29152,6 +29664,22 @@ anyone thought of. No row of the table differs under it. Controls `cvt-sd-nan-wo
 `(set d r)`). Failing first: without the binding `cvt-sd-nan-word` passes fp-corners, whose sNaN narrows and quiets to 0x7fc00000
 itself; with it, step 71 fails. `cvt-ds-nan-word` was already caught (step 75: the word keeps the payload). The sample: 36 rows,
 0 failed, 60 s, 1.2 GiB.
+
+**After rv-crs23-a8-2's LOW 5** (CRS23 A8b). The six pins of exact-rm's reserved frm were reachable, so they marked a missing
+fixture, not a gap: `test/core/mach/fp-frm-reserved-w.s`, `-wu.s` and `-s.s`, one for each of FCVT_D_W, FCVT_D_WU and FCVT_D_S
+(the illegal instruction ends a program, so one record a program). Each sets frm RMM (4), converts in DYN exactly (the corner's
+false side), writes the reserved 5 with fsrmi (frm holds any three bits; the old 4 returned, frrm reads 5) and converts in DYN
+again: illegal, refused by name at its step 4 as `refused-programs` states (on Linux the instruction is SIGILL; rv64i's run of
+the three is the main host's). Every corner is now met: `riscv64-unmet.edn` holds no pin (`{:gaps {}}`), 60 of 62 records,
+638 corners, 0 unmet. Controls `frm-reserved-legal` (the brief's R16: `(gt u64 FRM 4)` made `(gt u64 FRM 5)`; the fixture is
+not refused and exits 4) and `frm-rmm-illegal` (`> 3`: refused at step 2, not 4). Failing first: with the pins and no fixture,
+`frm-reserved-legal`'s table failed the corners row alone, by the pins' text (their key `(gt u64 FRM 4)` no longer the row's),
+no program run catching it. The sample: 41 rows, 0 failed.
+
+The A8b review's LOW: frm 6 and 7 are reserved too, and only 5 was run. `fp-frm-reserved-wu6.s` (fcvt.d.wu, frm 6) and
+`fp-frm-reserved-s7.s` (fcvt.d.s, frm 7), the same four steps, each refused at step 4. Control `frm-five-only` (`(gt u64 FRM 4)` made
+`(eq u64 FRM 5)`): fp-frm-reserved-s7 is not refused and exits 4. Failing first: that table passes the three fixtures of frm 5 and
+fails the two new ones. The sample: 44 rows, 0 failed.
 
 ### 45.4 Decisions, built as recommended, not ruled
 
@@ -29348,7 +29876,7 @@ it; a register its record by name).
 | adrp | `(and pc -4096)` plus the operand in pages: a number in a linked unit too (its slot is no `ref-pc`, §42.2) |
 
 `run` (§44.1) gains what one thread's atomic accesses need: `atomic-load` and `atomic-store` as plain accesses, and `rmw`'s `max` and `min` by
-the type. The exclusive pairs are not run: the statements hold no reservation.
+the type. The exclusive pairs run on one thread's reservation since A8b (A9's `reserved`, §47.7).
 
 ### 47.3 The judge
 
@@ -29383,7 +29911,8 @@ printed as a note.
   below 16 bytes' size), each in an executable of its own. The first two are compared by their status with the processor and a64i, the
   statements' fault SIGBUS's 135, no fault 0; the third is asked of the statements alone, which must trap by the words processors differ by.
   The probes' corners count with the states' (an aligned SP base is the other way of SP's fault, and the first directed choice takes a
-  probe's operands again for it), and the exclusive records, which no state judges, are judged at their faults.
+  probe's operands again for it), and the exclusive records, which no state of one instruction judges,
+  are judged at their faults (and in pairs, §47.7).
 - **Controls**: thirty-seven faults put in the table. **A control is ok when it changed the operation it names and the processor
   differs in every record it names, one state at least, in the cell named where one is** (main's ruling, 2026-12-23); else it fails the
   step by name. A changed statement must keep its first two words, (set t X) into (set t Y) (`aimed-elsewhere`), and a fault in a
@@ -29403,7 +29932,7 @@ printed as a note.
   default NaN for it), fmadd rounded twice, fcmp's unordered given as less, fcvtzs without its saturation, an S write that keeps the rest
   of its Q register, frintm to nearest. And flat's three (crs23-a8-flat-1223): STPQi's first register stored in place of the second's,
   a byte dup'd into the lower half alone, dc zva zeroing 32 bytes, not 64.
-- Not judged by states: the exclusive pairs and `clrex` (28 records), and `svc`.
+- Not judged by a state of one instruction: the exclusive accesses and `clrex` (25 records, judged in pairs since A8b, §47.7), and `svc`.
 
 Measured 2026-12-22 on this host's processor: 414 records, 1,242 instructions, **9,936 states (V 3, N 8, seed 7): the processor and a64i
 differ from the statements in none**; `brk` and `udf` end with their signals on both. With the corners by rule (2026-12-23), the default
@@ -29426,7 +29955,7 @@ host, 2.1 GiB).
 | CRS23-A8-B2 | LSE's AL and the exclusive pairs' orders as C's (`seq_cst` for AL) | ARMv8's own ordering words | the flat dialect's orders are C's, and RISC-V's aqrl is the same choice |
 | CRS23-A8-B3 | dmb and dsb of stores a release fence | a fence of stores alone | C has none; release is stronger, so a program judged correct stays so |
 | CRS23-A8-B4 | X28 reserved by the judge, never an operand | saving a register through memory addressed by an absolute address | arm64 has no absolute addressing; every record is still judged with the 30 others |
-| CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
+| CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run (**superseded by A8b, §47.7**: `run` holds one thread's reservation and the pairs are judged) | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
 | CRS23-A8-B6 | FEAT_CSSC's abs, cnt, ctz, smax and the rest have no rows | rows judged by a64i alone | this host's processor lacks CSSC, and the judge is the hardware |
 | CRS23-A8-B7 | the floats with FPCR as a program finds it: to nearest even, subnormals kept, a NaN operand propagated (DN 0); FPCR and FPSR refused by name, no flags (`exc` unused) | FPCR's fields as cells | main's rule for the three sets; a program that sets FPCR is refused where it does |
 | CRS23-A8-B8 | frint's directed modes written with `rint` and exact sums (`floor`, `trunc`, `away` in the table's definitions) | float words of A8's own | A8 defines no float word; below 2^52 (2^23) where they differ the sums are exact |
@@ -29572,6 +30101,233 @@ offset, unscaled, register offset, before and after, pairs, the literal). Half p
   judge, 1 4 1: `bound-ulp`, `ubound-ulp` and `nan-down-bit` pass (0 of 64 or 80 states differ); `wbound-ulp` and `nan-up-sign` are
   caught by one or two states. With the turn each is caught (1 to 3 states). fpimm32's constant (0x3e000000) one bit off is caught at
   4 16 2 only: an immediate, which the turn does not draw.
+
+### 47.7 The exclusive pairs (CRS23 A8b)
+
+`run` holds one thread's reservation since A9's `reserved` (crs23-a9-1222's 3972d87f89, taken by hand into A8b as a commit of its own,
+the same text): a reserve-load marks its address (`:reserved`), a reserve-store ends it, done (0) at that address and not done (1)
+otherwise, and `clrex` (`reserve-clear`) ends it. So the exclusive records, which §47.3 left out (B5), are judged
+now, in pairs, on this processor and on a64i (`pairs-judged`, an executable of its own, one block a
+state, each block opened by a `clrex` so that no block's monitor is another's):
+
+- **Each pair at each width**: ldxr/stxr and ldaxr/stlxr of B, H, W and X, ldxp/stxp and ldaxp/stlxp of W and X (12 pairs), each
+  with N states of nine kinds (`between`): nothing between; `clrex` between; the store alone, with no load before it; the
+  store-exclusive twice (the Arm ARM clears the local monitor at every store-exclusive, done or not, so the second is not done); a
+  load between (`ldrb wzr` 8 past the marked address); a write wholly outside the reservation's block (`sturb wzr` 256 below the
+  base); and three writes after which `run` refuses the store by name (below): `strb wzr` at the marked address, 8 past it (`:near`),
+  and `stur xzr` from 4 bytes below the 2 KB block, its last 4 bytes in it (`:straddle`). The kinds `run` does not refuse are compared
+  cell by cell with the processor and a64i, as every state is.
+- **Each kind's outcome pinned** (`pinned-kinds`, the review's finding 2), apart from the processor: the last store-exclusive's
+  status, none 0, clrex 1, alone 1, twice 1, load 0, outside 0, and the three writes refused by name; and every pair drawn N times in
+  every pinned kind. A kind left out of `between`, the store alone given its load, or a done store-exclusive that keeps the
+  reservation each fails the pins (the review's J1, J2 and R2, which the processor's comparison alone let through).
+- **A plain write between** (B18, B20): the Arm ARM's local monitor marks an IMPLEMENTATION DEFINED granule (CTR_EL0.ERG, at most
+  2 KB, aligned), and whether a write of the same PE inside it clears the monitor is IMPLEMENTATION DEFINED. This processor clears it
+  for a write to the marked bytes (48 of 48 blocks, status 1) and mostly for one 8 past them (43 of 48), but keeps it for the
+  straddling write 68 to 132 bytes below (48 of 48 status 0); a64i clears it for the marked bytes alone (`cpu.ae`). A9's `run` kept
+  it. **`run` refuses by name a store-exclusive after any plain write between** (`st`, which dc zva and the pair stores are too,
+  `atomic-store`, `rmw`, `cas`) **any of whose bytes is in the 2 KB-aligned block holding the marked address**: "a store-exclusive
+  after a plain write in its reservation's 2 KB block (implementation defined: whether the monitor clears)". The block is the
+  largest granule's, so the rule holds on every processor; the one place it is written is meaning's `reservation-block` (the simpler
+  rule, any write between, is that function made `true`). A write wholly outside the block keeps the reservation, and this processor
+  and a64i agree (`:outside`, 48 of 48 status 0). A write inside a `when` or a `while`, whose address is not known before it runs, is
+  taken as touching. **A load between keeps the reservation**: this processor and a64i keep the monitor for `ldrb` 8 past the marked
+  address (`:load`, compared, 0 of 48 differ), so loads are left alone; the Arm ARM advises against a load between but does not leave
+  the monitor to the implementation for one (a processor may still fail a store-exclusive spuriously, which no pinned kind meets).
+- **Refused by name, not run** (rv-crs23-a9 phase 2, P2-3): while a reservation is held, a store-exclusive of another size than its
+  load-exclusive (ldxrb/stxrh, ldxrw/stxrx, ldxrx/stxrw, ldaxpx/stlxrx), or to another address (the base 16 past the load's):
+  CONSTRAINED UNPREDICTABLE. A9's `run` succeeded on the same address whatever the size; refused, `run` is exact. The reservation's
+  size is kept beside A9's address (`:reserved-size`), outside A9's hunks, so that A9's merge stays clean.
+- **A zero register's reserve access**: `ldxr wzr, [x]` and `stxr wzr, ...` are `(do (reserve-load ...))` in the rows, which A9's `run`
+  refused ("run: no reserve-load"); `exclusive-exact` takes the value as a temporary's. A9 may prefer to take it into `do` itself. A
+  status register that is the zero register is not drawn, so that every block's status is pinned.
+- **A code page's first fetch between the pair clears the monitor**: the fault's return is an exception return (ClearExclusiveLocal).
+  A block whose load-exclusive and store-exclusive lay on two code pages (0x422ff8 to 0x423008, the page at 0x423000) failed its
+  store on this processor, `run` 0. Each block now begins with `ldr xzr` of its own last word (a literal load, no statement), so the
+  page is mapped before the load-exclusive; with it the block agrees.
+
+Controls (§47.3's mutants, by the processor): `never-set` (ldxrw's and ldaxrx's load an `atomic-load`, which makes no reservation:
+every store-exclusive after it fails) and `never-cleared` (`clrex` of no statement: the store after it done), each caught by its
+pairs. Failing first, at 0699c12ad0 (A9's `run` alone), the pairs of ldxrb, ldaxrh, ldxrw, ldaxrx, ldxpw, ldaxpx, stxrx and clrex at
+1 4 1: no size mismatch refused (the store done), no plain store between refused (0 of 28), and six states with a zero register
+refused by `run` ("no reserve-load", "no reserve-store"); with `exclusive-exact`, all refused as stated and 0 of 132 blocks differ. A
+mutant with the size check off leaves the three size mismatches unrefused.
+
+**After the review** (findings 1 and 2), the pairs of ldxrx, ldxrw, ldxpx and ldaxrb at 1 4 1, each mutant through an overlay of the
+file it changes: at a5245f285e's `run` (the marked bytes alone, its words) 48 blocks fail their pins (`:near` and `:straddle` not
+refused, `:store` by the old words); `reservation-block` made the marked bytes alone, 28 (`:near` 16 of 16 not refused, `:straddle`
+12); R2 (a done store-exclusive keeps the reservation), 16 (`:twice` 0, pinned 1), and the processor differs in 16; J1 (`:alone` out
+of `between`), 4 pairs drawn 0 times in it; J2 (`:alone` given its load), 16 (0, pinned 1). All pairs: 432 blocks, every outcome as
+pinned, 0 differ.
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A8-B18 | a store-exclusive after a plain write between, in its reservation's 2 KB block, refused by name | the reservation kept (A9's), or cleared (this processor's for the marked bytes) | the Arm ARM leaves it to the implementation; refused, `run` says nothing a processor may contradict, and no emitter's loop writes between |
+| CRS23-A8-B19 | the refusals of §47.7 in `exclusive-exact`, a check before each of `run`'s statements, outside A9's hunks; a write inside a `when` or `while` taken as touching | a size beside the address in `reserved` | A9's text kept the same, so its merge is clean; an address a nested write reaches is not known before it runs |
+| CRS23-A8-B20 | the block is 2 KB, aligned: the largest exclusives reservation granule the Arm ARM allows (CTR_EL0.ERG) | this processor's granule, or the marked bytes alone | a processor's granule is its own (this one clears for a write 8 bytes off, a64i only for the marked bytes); the largest is exact on every processor, and a write outside it stays usable (main, 2026-12-23) |
+| CRS23-A8-B21 | each kind's outcome and every pair's draws pinned in the judge, apart from the processor | the processor's comparison alone | a kind whose `run` and processor agree by construction (the store alone made a pair) passes any comparison; the pins catch it |
+
+## 48. The native emitter's templates, judged as units (CRS23 A9)
+
+The core's native back end (`arbace.kernel.native`, its amd64 and arm64 emitters) writes a fixed sequence of instructions, a template, for
+each operation of the flat dialect. Until now a wrong one was found only when a sample happened to run it. This section's check emits each template alone,
+reads its bytes back with the assembly crop's decoder, runs them by the machine's meaning table (§44, §46, §47) and holds the end to what the core's evaluator says the
+operation does. Nothing runs on the processor, so either instruction set is judged on any host. `arbace.kernel.native.template-cases` is the cases,
+`arbace.kernel.native.template-judge` the judge, `bin/core-kernel native-template-meaning` the verb.
+
+### 48.1 What a case is
+
+A case is a small function around one operation: a kind of the emitter's set, a type, an operator, constants where the body tells them apart, and a list of points.
+
+- **The kinds, types and operators are the emitter's own**, read from its accepted set and from the bodies' literals, so a kind added later has cases or is a failure by name.
+- **The points** are 0, 1, -1, the least and the greatest number of the type and their neighbours, equal operands and neighbours, and noise; shift amounts 0, the width less 1, the
+  width and the width plus 1; for floats both zeros, NaNs quiet and signaling with a payload, the infinities, the largest finite and the least denormal; for addresses each memory
+  window, its two ends, the read-only one, and an address of nothing.
+- **Inside a window's end and across it**: every load, store, copy, fill and wide access, for each width and size, also has a range that starts inside a window and ends one
+  byte past it, and one that starts a byte before it, in each window the mode has and, for what is read, the read-only one (what is written has a range inside that one instead). No
+  window holds such a range whole, so an image's template must leave it to the evaluator's step; an executable's has no windows, and is not asked.
+- **Around it**: a value held in a register while another is made, the operation on either side of `and`, as a branch's condition, and in a loop whose slots the register allocator holds.
+  Each of these for one case in three; but **every comparison** of integers, floats and wide numbers, at each type, a float's with 0.0 and the truth of a float and of a wide number, is also the condition of a branch and of a loop's end (the emitter
+  fuses a comparison into the branch after it, and a branch back is the inverse condition over a jump), with equal operands and a NaN on either side and on both.
+- **The modes**: operands held in registers, in slots, by the allocator; entered as Go enters a function and as native code does; emitted for an image and for an executable (whose
+  division traps, whose NaNs are the hardware's and which alone has C's atomic accesses). A case is judged in three of them (one among others in all its own), the kinds with the most points at a third of them in two, and every load and store in the allocator's too, which alone looks in the context's spare windows; `--all` takes every one, and every
+  constant.
+
+The evaluator's answers come from one unit of all the cases, run by `tools/flatrun`; each point at which the operation traps runs alone, and its fault's line is kept.
+
+### 48.2 What a point must show
+
+1. **The result**: the number in its slot, the float's bits, every byte of the memory either side wrote.
+2. **Its writes**: no slot, context word or byte that is not the case's; no register but those the emitter had taken when it wrote that instruction. The judge knows them from
+   the emitter's own free lists: the source is loaded with each emitted form marked with its line, its function, the temporaries free then, the values held and the allocator's variables.
+   A write to a free temporary, to a held value's register or to a variable's is named with the line. A held register may be loaded again from that value's own slot only
+   (a float's: by the emitter's two functions that load float slots). Looser: an executable's own operations (the atomic accesses), before which every value is in its slot, may write any temporary,
+   and a few functions have scratch of their own (`:may-write` in the judge's table). A flag's change is not a clobber: flags are held only from a comparison to its branch, and the branch's outcome is judged.
+3. **Its reads**: no register it was not given, and no flag or cell the table leaves undefined.
+4. **A trap** where the evaluator faults and only there, of the same kind (a division's, a memory access's), with nothing changed before it.
+5. **The evaluator's step**, the exit an image's template takes when it leaves an operation to the evaluator, is judged too: nothing is changed at the exit, the operands are in the slots
+   the step reads, and there is a reason to ask: the evaluator faults there, the result is a NaN (CR12-P65), a copy's ranges lie partly over each other or are past the longest
+   made inline, or a named limit of the instruction set (arm64's division of 128 bits by a large divisor). The step's value and bytes are then put in and the run goes on to its end.
+6. **A return to native code** puts the caller's frame back. A yield is taken only when the countdown is out.
+
+### 48.3 What is not judged, held to a list
+
+A result that is not a judged equal is a failure, or it is counted by name and must stand in `test/core/templates/ISA.edn`, `[[REASON {WHAT N}] ...]`, with exactly that count. An
+entry that no longer occurs fails the check as well. `gaps` prints the present counts. WHAT is one of:
+
+| | |
+|---|---|
+| `template FUNCTION MNEMONIC` | an instruction the emitter's source can write (`arbace.kernel.native.templates` enumerates the same source) that no judged run executed |
+| `record KIND INSN` | a point whose run meets an instruction the meaning table has no record of |
+| `step REASON` | a form that is the evaluator's step alone: the emitter's own refusal |
+| `panic KIND` | a point at which the evaluator itself stops with an internal error (none since narrow unsigned division's cure, 5d09c02070) |
+| `nan KIND` | a NaN whose bits an executable leaves to the processor |
+| `operand KIND` | an operand of a step whose value the judge does not know |
+| `kind KIND` | a kind without a case |
+
+Now (amd64 324 templates of the 879 the enumeration gives, arm64 416 of 882; the points, forms and operands beside them):
+
+| why | amd64 | arm64 |
+|---|---|---|
+| x87's values and their arithmetic in integer registers: no case has an x87 operand yet | - | 251 templates |
+| a call, its arguments, a return of a value: a case is one operation, without a call | 130 templates | 102 templates |
+| x87's: the meaning table has no x87 record (SPEC.md §46.4) | 121 templates | - |
+| a condition the site's own table does not have, the enumeration giving a set instruction every one: each it has is judged | 40 templates | - |
+| the enumeration pairs a load's site with a store's names and the reverse; the pairs the emitter writes are judged | - | 30 templates |
+| a float or a wide value yielded out of a region (a conditional's): no case has one | 8 templates | 4 templates |
+| a condition no caller gives a branch there: back, a comparison's ten alone (no sign or parity); on, no caller asks for jnp | 9 templates | - |
+| a computed goto, a switch: no case's body has one | 4 templates | 3 templates |
+| a slot or a wide register past an instruction's reach: no case has so many | - | 6 templates |
+| written for no operation: no body divides an unsigned number by a constant, no wide type is below 8 bytes, a product goes another way | 5 templates | - |
+| x87's, and one site each never written: a sum's halves paired the other way round, a load of a wide type below 8 bytes | - | 5 templates |
+| a thread-local's address, a static's or a pointer's offset past an instruction's reach | - | 3 templates |
+| the enumeration pairs a sum's two halves the other way round; the pairs the emitter writes are judged | - | 3 templates |
+| written for no operation: no body divides an unsigned number by a constant, no wide operand is another's register | - | 3 templates |
+| a control's, --no-poll's and --wide-nocarry's: never written without its switch | 2 templates | - |
+| a double narrowed inside a body of no kind | 1 templates | 1 templates |
+| after the runtime's long division, whose rcl of memory has no record | 2 templates | - |
+| a condition no caller gives a branch there, but x87's own (b.cc): a comparison's are all judged | - | 2 templates |
+| a thread-local's address; a store's site paired with a load's name by the enumeration | - | 2 templates |
+| a copy's size that is no constant: the kinds' is one | 1 templates | - |
+| a thread-local's address | 1 templates | - |
+| a branch back on a zero: the one branch back is a loop's end, taken on a true condition | - | 1 templates |
+| C's softfp in an executable: the core compiles its C itself, and no run goes into it | 59 forms | 85 forms |
+| a bit-field past its unit, which the emitter leaves to the evaluator | 66 forms | 66 forms |
+| a conversion the emitter leaves to the evaluator | 81 forms | 81 forms |
+| a label's address, which only a computed goto uses | 1 kind | 1 kind |
+| an operation the emitter has not the temporaries for | 4 forms | - |
+| the runtime's long division shifts memory by rcl, which the meaning table has no record of | 389 points | - |
+| the value of a step's operand is another operation's of the case, which the evaluator's record does not have | 60 operands | 60 operands |
+| wide arithmetic past 128 bits the emitter leaves to the evaluator | 16 forms | 24 forms |
+| an executable leaves a NaN's bits to the processor (CR12-P65) | - | 27 NaNs |
+
+The x87 rows of arm64 are integer instructions, so the table could judge them once cases with x87 operands exist; amd64's need x87 records first. The conditions left are not
+reachable, but arm64's b.cc, which x87's code alone writes: a comparison's set instruction is chosen by a `case` of its own, whose every branch is judged, and a branch's condition is a comparison's, all ten of which are judged at
+a branch on, at a branch back of an image and at one of an executable.
+
+Not compared at all: the word in which a template accrues the floating exceptions, the scratch words of the wide values' area, and the C stack's pointer after a native return. Not
+enumerated: the executable's runtime routines, its atomic accesses and its start (`exe.ae`, `exe_arm64.ae`). Their atomic accesses are judged as cases, but a routine of theirs that
+no case calls is not named as a gap.
+
+### 48.4 The controls
+
+Nineteen on amd64 and twenty on arm64, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
+condition, a shift without its width's mask, a sign extension left out, a temporary not taken, a register no template may write, a register read that was not given, a flag with no
+value, a held operand's slot and the result's slot off by 8, a write to a held value's register and to a variable's, the memory windows' tests always failing (the
+template then asks for a step it has no reason to ask for), an emitter that refuses an operation (a step not listed), a division's trap of the wrong kind, the read-only window's end a byte
+late, the test of a range's end left out, a branch on a float `>` taken on equal operands (these three are faults a reviewer made in the source and the check let pass, 2026-12-23,
+until ranges across a window's end and every comparison in a branch were cases); on arm64 an exclusive store of another size than its load; and the runtime's routines of the other instruction
+set, which one process that judges both once gave to an executable's copy. Beside them three changes of the emitter's source were tried by hand on amd64 (2026-12-23): a window's
+branch made unconditional, 76 of 126 `ld` forms wrong; `gen-shift` refusing `<<`, 960 forms not listed; `finish-op!`'s trap always a memory fault, 92 of 4,161 forms wrong.
+
+### 48.5 What it found
+
+- **arm64, an executable's atomic max and min** compared the old value with the operand's whole register, so an i8 operand of 9223372036854775807 (which is -1) won over 91. Cured;
+  no C program reaches it, as the C front end has no `fetch_max`.
+  Seen on hardware (an arm64 host, 2026-12-23): six `seq_cst` operations, max and min at i8 and u8, whose operands have bits above the type, leave 91 128 91 5 127 91 as the evaluator
+  does; the emitter before the cure left 255 91 5 91 127 91. The program is `test/core/exe/atomnarrow.core`, an arm64 row of `native-exe-sample`.
+- **amd64, float results without the register allocator** (`--no-regs`): the table's bodies were refused. Cured.
+
+Measured 2026-12-23 (stage 0, eight threads, a loaded host, GOMEMLIMIT 2 GiB). The whole of both sets in one run: 694 s of wall, 194 minutes of processor time, 2.3 GiB. Its arm64 half was
+judged again after a fault of the judge itself (the last control of §48.4): 321 s, 47 minutes. The last 44 cases (a float compared with 0.0, and the truth of a float and of a wide number in a branch) were
+added after it and judged by themselves; the table has them:
+
+| | cases | forms | points | judged | of them the evaluator faults | through its step | not judged | wrong | templates judged |
+|---|---|---|---|---|---|---|---|---|---|
+| amd64 | 3,534 | 10,413 | 108,534 | 108,145 | 3,937 | 376 | 389 | 0 | 555 of 879 |
+| arm64 | 3,534 | 10,413 | 106,915 | 106,915 | 3,915 | 1,029 | 0 | 0 | 466 of 882 |
+
+It is evidence at the points tried, and as good as the meaning table: a fault the table shares with the emitter is not seen here. `--all` was not run whole.
+
+### 48.6 Decisions, built as recommended, not ruled by the user
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A9-B1 | the meaning table's statements are run directly | A5's lowering to the flat dialect, on the evaluator | an undefined flag stays visible, each cell read or written is seen, and the lowering's own faults stay out of the verdict |
+| CRS23-A9-B2 | the evaluator (`tools/flatrun`) says what an operation means | a second table of the operations | it is the authority every back end is held to already |
+| CRS23-A9-B3 | the clobbers are the emitter's free lists at the instruction | a declared list a template | nothing to keep in step by hand, and it is per instruction, not per template |
+| CRS23-A9-B4 | a step's exit is judged and the run goes on from the step's value | the exit counted as agreement | a template that always asks would otherwise pass |
+| CRS23-A9-B5 | what is not judged is held to a list by count, both ways | a printed number | a template that stops being judged is a failure, not a smaller number |
+| CRS23-A9-B6 | in an executable a NaN's bits are not compared, only that it is one | exact bits | CR12-P65 leaves them to the processor; an image's are compared exactly |
+| CRS23-A9-B7 | `run` holds one thread's reservation | A8-B5's exclusive pairs not run | an atomic's loop is the program A8-B5 asks for, and one thread's store always succeeds |
+| CRS23-A9-B8 | two or three modes a case, in turn | every mode of every case | a third of the time; `--all` has the rest |
+| CRS23-A9-B9 | `:full` has a sample, made from a whole run and kept as data; the whole is `:weekly` | the whole in `:full`; every Nth case | the whole's 47 minutes and more of processor time a set do not belong in `:full`; every Nth case would miss templates, a cover misses none |
+
+### 48.7 The sample and the whole
+
+`core-native-template-meaning` (`:full`) is `native-template-meaning sample`, 2 min 36 s of processor time (66 s of wall with two threads, 2.3 GiB) for both instruction sets; `core-native-template-meaning-whole` (`:weekly`) is the whole.
+The sample is `test/core/templates/ISA-sample.edn`, `[[KIND CASE MODE [POINT ...]] ...]`, written by `native-template-meaning cover` from a whole check that passed. It has:
+
+- **every template** a judged run of the whole executes, and it is held to the same list for them, both ways: one the sample no longer executes is a failure;
+- every kind with each of its operators, and every kind in each mode the whole judges it in;
+- every control, its case at the point where the whole refuses it.
+
+A form has the points that first executed what it is there for, its first and its last, one at which the evaluator faults and one no window holds. Its window, its registers' values and its poll
+are the whole's for that point. Now 375 forms and 738 points of amd64, 352 and 686 of arm64.
+
+**Left to the weekly run**: more than 99 of 100 points: the other numbers of a template (its edges and their pairs, so a fault only one operand shows), the other types of an operator, the constants,
+a template in each mode and beside held values where another form has executed it already, most windows of an access, and the exact counts of what is not judged but the templates' (the sample checks those by name only).
+The sample is a whole run's and the forms of two cases added since. A change that brings a new template has it made again (`cover`, then a commit), or a line added; a sample whose case is gone fails by name.
 
 ## 49. Class files evaluated (CRS23, slice A10)
 
