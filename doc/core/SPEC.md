@@ -27053,7 +27053,8 @@ checking and printing: too slow to be a default for a program with its library.
   overflows the stack does so later. (a) **Accepted: the depth a program faults at is no promise of the dialect**; (b) no
   inlining in a function that may recurse. *Recommended: (a).*
 - **PS6, threads.** ci may switch threads at a call. (a) **A unit that names the thread-starting native (`__clone`) has nothing
-  inlined**; (b) inlining there too, the switch points not being promised. *Recommended: (a) until (b) is asked for.*
+  inlined**; (b) inlining there too, the switch points not being promised. *Recommended: (a) until (b) is asked for.* Narrowed
+  since (§34.14): a unit that reaches `__clone` keeps the calls inside its loops and inlines the rest.
 
 Not built, by name (frame memory to slots and common subexpressions since then: §34.9): `scf.switch` on a constant;
 inlining of a leaf with a label, a loop with a return in it, a frame or memory; loop-invariant code.
@@ -27233,6 +27234,141 @@ dialect's to change, not the pass's: there is no wide slot, and no operation fro
 
 Not built: a wide slot, a bit cast, a parameter in memory made a slot, a copy or clearing of a struct split into its fields (each of
 these keeps functions out of `promote`), values shared between a loop's turns, stores dropped from memory.
+
+### 34.14 The passes held to the random texts (passes-diff-1223)
+
+`bin/core-kernel passes-diff LIST` (bin/lib/core/passes-diff) runs units that already exist through the passes. No generator is used.
+The units are mlir-diff's lowered modules, wasm-diff's units, the arm64 set's lowered executables and c-diff's kept programs.
+`arbace.kernel.passes routes` reads a unit once and writes one text per route. A route is `NAME=P1,P2,...[@MUTANT]`; `NAME=` is the
+empty list. For each route it prints a row with the operations, the milliseconds and what the passes did.
+
+- **The routes.** The reference is the unit run on the evaluator as it is: route `none`, whose text must be the unit's, byte for byte.
+  It is compared with the runs after each pass alone, after the default list (`all`) and after the default list reversed (`lla`).
+  It is also compared with native runs (`arbace.kernel.native`): the unit without passes and with `all` with registers off, and with
+  `all` in the registers' loop mode.
+  - What is compared: status, stdout, the fault line and stderr, each equal everywhere (a51b's R2). stderr is compared by its digest,
+    taken after cutting each fault line's trace at its address.
+  - `inline-untraced`'s rows are compared with the fault line cut after its address (` at 0x... in`, anchored there: a51b's N3), so
+    without the inlined functions' names in the trace (§34.9 L2).
+- **The judge** follows wasm-diff's rules. Each of these is a fault:
+  - a refusal, a tool that crashes, or a route with no row;
+  - a reference that isn't status 0 (unless `--traps`), or doesn't end as its WANT (LIST's fourth column: STATUS:OUTPUT, or
+    STATUS:sha256=HEX);
+  - a run that compared no byte of reference, stdout and stderr together (main's harness rule 5, built as recommended, not ruled
+    by the user; the summary counts the bytes).
+
+  A text silent on both is only a note: its status is still judged (wasm-diff's `wd-mix-0` and `wd-gc-5` print nothing on stdout).
+  A route whose text is byte for byte the unit's ran the reference, since a route's header names its passes. That is a fault too,
+  and is how the judge mutant `replaced` is met.
+- **The WANTs of test/core/kernel/passes-diff.list** pin the evaluator's own digests of the two samples as they ran on
+  2026-12-23. They hold the reference to itself across changes; no other road has verified them (no host compiler runs here).
+- **What a route did.** Each route reports "changed K of N texts": a text counts as changed if it has another count of operations or
+  any counted act. With `--require-acts`, a pass's route that changed no text is a fault. The passes' mutant `noop`, where every pass
+  hands its unit back, must be caught by that rule.
+- **The judge's own controls** (`--judge-check`).
+  - LIST's first text, with its WANT, must pass with no mutant.
+  - It must fail under each judge mutant: `replaced`, `dropped`, `trap`, `stderr` (a route's stderr changed), `ref-missing` and
+    `ref-line`.
+  - It must also fail under `ref-refused`: the text is made a unit the evaluator refuses (its entry taken out, status 70) and its
+    routes are passed from that unit too, under `--traps`. Without the WANT this same run passes, and the check requires that, so
+    the WANT alone is shown to catch it (a51b's F1: before, the routes came from the real unit and caught it by themselves).
+  - It must fail under `noop` with `--require-acts`.
+- **Plants** (`--plants FILE`, lines `MUTANT PASS`). Each plant is a route: its pass under its mutant.
+  - It must differ on at least one text. With `--plant-status N`, only a run that ends with N counts, for a named fault rather than
+    any timeout (a51b's N1).
+  - `noop` alone may be caught by changing no text. Any other plant that changes none is a fault: "unexercised" (a51b's N2).
+
+**The thread rule for inline (inline version 5, inline-untraced 3; PS6's (a) narrowed).**
+- (i) A unit starts threads when it reaches a thread maker (`__clone`, by name or native). Reach counts from the unit's entries, its
+  static initializers, and every function whose address a reached function takes. A call by an address reaches every function whose
+  address is taken. This walk over-reaches (taken addresses from every reached function), which is the safe side.
+  - A lowered machine unit counts too. Lowered with threads, it names ci's own `__clone`, which `mach$ecall`'s code calls at the
+    clone number (arbace.kernel.asm.run's `clone-statements`), so it is reached through the system-call gate even in a stripped
+    executable.
+  - Lowered without threads, a clone whose number was not known at lowering traps by name. Its backward branches also yield by
+    themselves (the machine road's ticks).
+- (ii) In a unit that reaches `__clone`, no call inside a loop is inlined, whatever other calls the loop keeps. A loop here is any
+  `scf.loop` at any depth, and any function with a `cf.label`, since cf's cycles go through labels.
+- **What this guarantees:** after inline, a loop that could give way to another thread before still does.
+- **Where the rule matters.** Since crt-signals-1223, the evaluator, ci and cf2g count a loop's back edges against the preemption
+  budget, and since atomic-spin-1223 native code does too (`ci.BackEdges`). So on those routes an `scf.loop` that loses its call
+  still switches threads. Rule (ii) still guards the routes where calls are the only switch points: loops built of `goto`s and the
+  loops of a library unit compiled once (doc/c/SPEC.md's limits), and any route that counts no back edges. `CI_BACKEDGES=off` is
+  that semantics, and the kept check runs under it.
+- **Mutants:**
+  - `loop-inline` drops (ii);
+  - `label-inline` drops only (ii)'s labeled arm;
+  - `loop-other-call` inlines when the loop keeps another call, one its turns may not take;
+  - `clone-unreached` takes no unit for threaded.
+- **test/core/kernel/pass-spin.c** exercises them; each case prints its letter and 1:
+  - a: the spin's one call is a leaf, `ready`;
+  - b: the loop keeps another call, on a branch never taken;
+  - c: a volatile global flag and an empty leaf `relax()` (a073's ps3);
+  - d: a loop of `goto`s whose one call is `ready` (a51b's F2).
+- **Under `CI_BACKEDGES=off CI_BACKEDGES_FAULT=20000`:**
+  - the fixed routes end on all four;
+  - `loop-inline` and `clone-unreached` end by the named fault (142) on a, b and c;
+  - `loop-other-call` ends that way on b alone.
+- **d needs no setting.** ci takes a `goto`'s back edge without `BackEdge` (go/arbace/ci/stmt.ae, `Seq`'s jump), so d is held with
+  the count on. Under `label-inline` d never ends, and its run's budget ends it (status `timeout`).
+
+**The kept check** is part of `passes-sample` (bin/lib/core/passes):
+- test/core/kernel/passes-diff.list (pass2-sample, frame-sample, each with its WANT) through every pass alone, `all` and `lla`, with
+  `--require-acts`; every pass changes one of the two texts.
+- One plant per pass on pass2-sample: drop-store, stale-copy, store-over-load, promote-escape, cse-store and param-order, plus noop.
+- The judge's controls.
+- Then the slower row, named as such:
+  - pass-spin.c is built (about 30 s);
+  - its four spins are run after inline, inline-untraced and `all` under the control's semantics;
+  - a, b and c must catch the three call mutants with status 142 (`--plant-status 142`);
+  - d must catch `label-inline` with the count on, with status `timeout`.
+
+The families' runs, plants and measures (2026-12-23, arm64, a shared host):
+- **The families.** Every row of every route was equal. The bytes are those of reference compared, stdout and stderr together. Texts
+  run before the count existed show none.
+
+  | family | texts | routes | bytes compared |
+  |---|---|---|---|
+  | mlir-diff's lowered modules | 6 | 11 evaluator and 3 native routes each | vector-1 27026, linalg-1 13284; int-1, scf-1, cf-1, memref-1 run before the count |
+  | wasm-diff's units | 4 | 14 routes each; wd-all-0 and wd-mix-0 also through every plant | 33519 (stdout only, before R2) |
+  | c-diff's kept program | 1 | 14 routes | run before the count |
+  | the arm64 set's lowered executables | 53 | 11 evaluator routes | run before the count |
+  | the arm64 set, native subset | 18 | `all` and the 3 native routes | 2756 (stdout only) |
+  | pass-spin.c | 3, then 4 (d) | 4 routes under the control | 12 for a, b, c |
+
+  - **The sample of six, rerun with the cured harness** (built as recommended, not ruled by the user): arm64 all.cO0.2, all.cO3.6,
+    allmach.cO1.3 and allmach.cO3.4 compared 189, 563, 64 and 106 bytes. mlir int-1 and scf-1 compared 6218 and 12980. Each
+    compared what its text prints, and every row was equal. So the earlier runs' silence comes from the missing column, not from an
+    empty comparison, and the rest are not rerun.
+  - **wasm's run ended "4 texts, 1 faults".** The fault is `--require-acts` on `promote`: `promote` alone changed none of the four
+    units. That is what `--require-acts` reports, not a difference: every row was equal.
+  - **mlir's float-1 has no verdict.** It was stopped by hand at 13:30 to free the lock; its reference had compared 8112 bytes,
+    and its routes had not run. int-301 was not started. The family stopped at 6 because it was clean.
+  - On every family, `promote` alone changed no text. It acts after `forward` and `fold` have run.
+- **The plants the random set caught.**
+  - dead: drop-store.
+  - forward: stale-copy, loop-kill, label-keep.
+  - promote: promote-escape.
+  - cse: cse-arm, cse-call, cse-home, cse-slot, cse-store.
+  - inline: param-order and the thread rule's three.
+- **The plants it missed** are each caught by passes-sample's hand-written shapes (its controls). Among them are all of fold's
+  (lost-wrap, fold-trap: the folds unit) and sink's (store-over-load: pass-sample). The kept check holds one of each pass.
+- **The measures** (best of 3, wall ms, a shared host, load about 10):
+
+  | program | operations before → after `all` | evaluator, none → all | native, none → all |
+  |---|---|---|---|
+  | mlir-int-1 | 162212 → 108951 | 131 → 193 | 1235 → 941 |
+  | c-diff's kept program | 38780 → 26379 | 27 → 24 | 387 → 330 |
+  | arm64 all.cO0.6 | 19624 → 15619 | 24 → 12 | 258 → 275 |
+
+  - Each run takes milliseconds, so the evaluator's times are mostly reading the text.
+  - Natively, the passes win 24 % and 15 % on the first two and nothing on the third. The native run leaves the same evaluator
+    steps either way (19, 14, 1031).
+  - §34's passes stay off by default (the user's ruling, until the final proofs); a longer program is the measure for that
+    decision.
+
+`passes-diff` draws no programs, so it draws no signaling NaN into a conversion (op-fcv-1223). Its texts are whatever their families
+drew.
 
 ## 35. MLIR's standard dialects on the flat dialect
 
@@ -30702,8 +30838,8 @@ module), the passes' flow (one command).
       component is the unit of recomputation;
     - cgo's plain loop as it stands (A2): its inputs are not a summary until `raise-fn` records `:plain-cond` (CR6-S14); until then
       the whole fallback;
-    - a fact of the whole program that no unit owns: the thread flag (PS6: a program naming `__clone` inlines nothing) and the
-      executable's handlers (`__restore_rt`): a summary bit OR'd over the reached units, recomposed;
+    - a fact of the whole program that no unit owns: the thread flag (PS6, §34.14: a program reaching `__clone` inlines no call in
+      a loop) and the executable's handlers (`__restore_rt`): a summary bit OR'd over the reached units, recomposed;
     - order: the layout's addresses and the link's indices (CR6-S17, CR6-S22);
     - Clojure's late binding and macros (doc/CORE-SURVEY.md, "What Arbace has to add"): a var's value and a macro's expansion are
       read across units; their summaries are the read sets (the edge a compiled use needs), not in this plan;
