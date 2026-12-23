@@ -1577,3 +1577,16 @@ What CRS23's step A5 had left refused is lowered (doc/core/SPEC.md §44.9).
 - **Checks at the tip:** asm-fp-sample 49, asm-flat-sample 82, asm-flat-amd64 12, none failed; the templates' meaning on both machines, 0 wrong. asm-flat-arm64 and asm-arm64-meaning run once on the arm64 host at this head.
 
 Decisions CRS23-A5-B18 to B21 are built as recommended, not ruled.
+
+## 2026-12-23 05:17 UTC: Java's order of evaluation in the Go that j2g writes (j2g-order-1222, java-for-finally-2-1222, java-left-1222)
+
+Go leaves open what Java fixes: when an operand is read against a call beside it, when a class is initialized, when a null receiver is found. j2g now writes Java's order (JLS 15.7) into temporaries wherever a program could tell the difference (doc/go/J2G-SPEC.md §7.2), and the same rows hold the interpreter and the core's evaluator.
+
+- **What was wrong,** found by fixtures whose answers are Java 26's: an operand read after a later call had changed it; `new` initializing its class after its arguments; a null receiver found before the arguments ran; a loop's next value assigned before a `finally`; a `for`'s update run inside the `try` that a `continue` leaves (the converter's own fault, in forms too); a compound store reading its array after the index; a class's simple name cut at a dollar sign of its own.
+- **The order fixtures: 323 steps.** The interpreter, the core's evaluator and its units' plain route give Java's answer in all 323; j2g's Go in all but 4 that are recorded as known. 14 controls, each an old rule planted back, each fail exactly the steps written for them. They run in the essential step j2g-edge.
+- **The cost,** counted when the rule was first built: 2,526 of 162,691 functions of the world change, 0.18% more text.
+- **A whole build with it passed** (4,231 s, largest process 28.7 GiB) at fceb8ae56, on a base some hours older than this head. An earlier build of the branch failed for its stack: CodeNodes.compile's frame had grown from 2,056 to 7,360 bytes, since the new temporaries stood side by side in one function; they are scoped now and the frame is 2,040. The reader's and printer's nested smoke pass.
+- **The four writers** were run again with the converter's new text (jrt-convert, javac-vendor convert, java-check --forms, clojure-tests --java-fixtures). javac's forms on main were stale before this: `-s`, `-h` and `-Xstdout` had been added to its wrapper's source and not converted.
+- **Owed at the final head:** the fixpoint; java-check and its judges, suite-aot-essential; javac's own tool (44 GiB) with test/repr/java/javac-operands.bash; gate-tests; the core's Go twin (corejrt-build passed 16 GiB of memory and is being measured); and one `bin/j2g-edge update`: since 75e0bbeaf0 arbace/build/running.ae names two JDK classes, LinkOption and FileTime, that jdk/edge.edn has no answer for, and other branches of tonight name more.
+
+Decisions J2G-O1 to O5 and java-left's are built as recommended, not ruled.
