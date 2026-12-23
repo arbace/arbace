@@ -324,16 +324,27 @@
   code that a number in its statements names (adr; adrp and add, folded; lea), but for the assembler's own (.L...) and for the cases of a
   function's own switch (a jump's :local): a jump to a place that is none traps, and an address taken that no number shows is such a place. ENTRIES: where a jump is a call that does not come back."
   [insn {:keys [insns names places] :as code} roots]
-  (let [step (fn [entries starts]
+  (let [read-body (fn [entries e]
+                    (let [asked (atom {}) entry? (fn [a] (let [y (contains? entries a)] (swap! asked assoc a y) y)) b (body-of insn entry? e)
+                          cs (for [a b :let [x (insn a) t (second (:end x))] :when (and (= 'call (first (:end x))) (integer? t))] t)
+                          ;; the place after a call that may make a thread is where the new one starts: a function of its own (§44.11)
+                          cs (concat cs (for [a b :let [x (insn a)] :when (:clones x)] (:next x)))
+                          js (for [a b n (goes-to (insn a)) :when (elsewhere? {:entries entry?} e n)] n)]
+                      {:body b :calls (vec cs) :jumps (vec js) :asked @asked}))
+        ;; a body is read again only when a place it asked about has become an entry since, or is none any more: the rounds below are many, and a
+        ;; round changes few (mach-read-1223)
+        kept (atom {})
+        body (fn [entries e]
+               (let [{:keys [asked] :as r} (@kept e)]
+                 (if (and r (or (= *mutant* :bodies-unasked) (every? (fn [[a y]] (= y (contains? entries a))) asked)))
+                   r
+                   (let [r (read-body entries e)] (swap! kept assoc e r) r))))
+        step (fn [entries starts]
                (loop [entries entries bodies {} todo (vec starts)]
                  (if-let [e (peek todo)]
                    (if (bodies e)
                      (recur entries bodies (pop todo))
-                     (let [b (body-of insn entries e)
-                           cs (for [a b :let [x (insn a) t (second (:end x))] :when (and (= 'call (first (:end x))) (integer? t))] t)
-                           ;; the place after a call that may make a thread is where the new one starts: a function of its own (§44.11)
-                           cs (concat cs (for [a b :let [x (insn a)] :when (:clones x)] (:next x)))
-                           js (for [a b n (goes-to (insn a)) :when (elsewhere? {:entries entries} e n)] n)]
+                     (let [{b :body cs :calls js :jumps} (body entries e)]
                        (recur (into entries cs) (assoc bodies e b) (into (pop todo) (concat cs js)))))
                    [entries bodies])))
         ;; an entry found late cuts the bodies found before it: again, until no more is found
@@ -341,9 +352,14 @@
         [es bs] (settle roots)
         through? (fn [a] (let [[w x switch] (:end (insn a))] (and ('#{goto call} w) (not (integer? x)) (not switch))))]
     (if (or *through* (some through? (mapcat val bs)))
-      (let [named (set (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a))]
+      (let [named (set (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a))
+            taken (case *mutant* :any-all-named (into (set places) named) :places-untaken #{} (set places))
+            ;; the cases of the functions that symbols name, first: a table's places are not known for cases yet, and each taken for a function would be read
+            ;; with all that its switch's loop holds (an interpreter's 85 times). The rounds after it are the same with or without it (mach-read-1223)
+            [_ bs] (settle (into (set roots) (filter #(and (insns %) ((:functions code) %))) taken))
+            cases (if (= *mutant* :cases-copied) #{} (into #{} (mapcat #(:local (insn %))) (mapcat val bs)))]
         ;; a case that were an entry too would have a copy of all it reaches; the addresses taken grow with the bodies found
-        (loop [cases #{} taken (case *mutant* :any-all-named (into (set places) named) :places-untaken #{} (set places))]
+        (loop [cases cases taken taken]
           (let [cands (set (filter #(and (insns %) (not (cases %))) taken))
                 [es bs] (settle (into (set roots) cands))
                 found (into cases (mapcat #(:local (insn %))) (mapcat val bs))
@@ -1325,6 +1341,20 @@
   (let [[st passed] (reduce (fn [[st ps] s] (let [[st p] (checks-step st s)] [st (conj ps p)])) [{:facts facts :done #{} :lets {}} []] ss)]
     [passed (if (and ('#{call host} (first (:end x))) (not= *mutant* :checks-through-calls)) #{} (:facts st))]))
 
+(defn- must-walk
+  "What holds before each instruction of B, a function's in order, on every path to it: {ADDRESS FACTS}, the largest solution, whatever the order.
+  PREDS {ADDRESS [ADDRESS ...]}, the paths in; (START A) the facts at A when the paths in do not say them, else :all, which is every fact; (STEP
+  FACTS A) those after A. An instruction is walked again only when one before it lets others through; a place no path reaches has none."
+  [b preds start step]
+  (let [after (reduce (fn [m [g as]] (reduce #(update %1 %2 (fnil conj []) g) m as)) {} (select-keys preds b))
+        meet (fn [outs] (let [known (remove #{:all} outs)] (if (seq known) (reduce set/intersection known) :all)))]
+    (loop [in {} out {} todo (into (sorted-set) b)]
+      (if-let [a (first todo)]
+        (let [s (start a) i (if (= s :all) (meet (map #(get out % :all) (preds a))) s)
+              same (and (contains? out a) (= i (get in a))) o (cond same (get out a) (= i :all) :all :else (step i a))]
+          (recur (assoc in a i) (assoc out a o) (if (or same (= o (get out a))) (disj todo a) (into (disj todo a) (get after a)))))
+        (into {} (for [[a f] in] [a (if (= f :all) #{} f)]))))))
+
 (defn- passed-checks
   "The checks known passed before each instruction of ENTRY's function, {ADDRESS FACTS}: a must walk, from nothing at the entry, at each place a
   jump through a register may land on (whose paths in the walk cannot all see) and at one no instruction of the function goes to."
@@ -1334,17 +1364,8 @@
         landings (into #{entry} (when-not (= *mutant* :checks-landing)
                                   (for [a b :let [x (insn a) [w g] (:end x)] :when (and (= 'goto w) (not (integer? g))) l (:local x)] l)))
         ;; the paths in as goes-on says them: a place of its own function (one it goes on to as another function is no path in)
-        preds (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (concat (for [[g f] (goes-on fs entry (insn a)) :when (nil? f)] g) (lands fs entry (insn a))))) {} b)
-        after (reduce (fn [m [g as]] (reduce #(update %1 %2 (fnil conj []) g) m as)) {} (select-keys preds b))
-        out-of (fn [in a] (let [f (get in a)] (if (= f :all) :all (second (checks-walk f (insn a) (:ss (flows a)))))))
-        meet (fn [outs] (let [known (remove #{:all} outs)] (if (seq known) (reduce set/intersection known) :all)))]
-    ;; an instruction is walked again only when one before it lets other checks through; the largest solution, whatever the order
-    (loop [in {} out {} todo (into (sorted-set) b)]
-      (if-let [a (first todo)]
-        (let [i (if (or (landings a) (empty? (preds a))) #{} (meet (map #(get out % :all) (preds a))))
-              same (and (contains? out a) (= i (get in a))) o (if same (get out a) (out-of {a i} a))]
-          (recur (assoc in a i) (assoc out a o) (if (or same (= o (get out a))) (disj todo a) (into (disj todo a) (get after a)))))
-        (into {} (for [[a f] in] [a (if (= f :all) #{} f)]))))))
+        preds (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (concat (for [[g f] (goes-on fs entry (insn a)) :when (nil? f)] g) (lands fs entry (insn a))))) {} b)]
+    (must-walk b preds (fn [a] (if (or (landings a) (empty? (preds a))) #{} :all)) (fn [f a] (second (checks-walk f (insn a) (:ss (flows a))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the cells the state already holds (mach-speed-1223): a give before a call, a host call, a return or a tail call of a cell that every path
@@ -1378,12 +1399,8 @@
         start (fn [a] (cond (landings a) #{}
                             (= a entry) (if (empty? (preds a)) (set/intersection cells (set (:in (sums entry)))) #{})
                             (empty? (preds a)) #{}
-                            :else :all))
-        meet (fn [outs] (let [known (remove #{:all} outs)] (if (seq known) (reduce set/intersection known) :all)))]
-    (loop [in (into {} (for [a b] [a (start a)]))]
-      (let [outs (into {} (for [a b :let [h (get in a)]] [a (if (= h :all) :all (held-step fs sums flows entry cells mine h a (insn a)))]))
-            in' (into {} (for [a b :let [s (start a)]] [a (if (= s :all) (meet (map outs (preds a))) s)]))]
-        (if (= in in') (into {} (for [[a h] in] [a (if (= h :all) #{} h)])) (recur in'))))))
+                            :else :all))]
+    (must-walk b preds start (fn [h a] (held-step fs sums flows entry cells mine h a (insn a))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a function's command
