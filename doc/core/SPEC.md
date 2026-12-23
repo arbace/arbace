@@ -30003,7 +30003,7 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: 56 faults put in the table, 19 of them in x87's rows, each of which the processor must contradict, in the cell named where one is; five more in the lists by
+- **Controls**: 57 faults put in the table, 20 of them in x87's rows, each of which the processor must contradict, in the cell named where one is; five more in the lists by
   name (a record and a corner left out, a record and a corner listed wrongly, another vendor's processor), in the gate's own command. **Each means of the judge
   was taken out in turn and a control or the step itself failed**, but for one: the random upper half of an address register of 32 bits, which no
   fault of the table shows, since every such register is read through its 32-bit view.
@@ -30079,9 +30079,11 @@ that waits (CRS23-A7-X5). Underflow not masked is raised for a denormal result t
 Measured on this AMD processor (2026-12-23, seed 1, the step's own run, x86i's records with it): the whole table 1,036 records, 2,761 instructions, 11,044 states and 410 that trap, **the processor
 differs from the statements in none**; 61 controls held; 18 minutes on a loaded host (load 42), 3.1 GiB. x87's own 124 records are 1,300 of the states. 41 corners of 19 of
 its records are never met both ways and are pinned: an integer from memory is no NaN, a root has one operand, `fisttp` rounds nothing up.
-**The controls**, 19 faults in x87's rows: the precision (one bit more, not read), the rounding (halves away from zero, the directed modes exchanged, always to the nearest), C1, which of two
+**The controls**, 20 faults in x87's rows: the precision (one bit more, not read), the rounding (halves away from zero, the directed modes exchanged, always to the nearest), C1, which of two
 NaNs comes out, an unnormal taken as a number, DE, an empty register, the pop, the push, pi cut off, what `fprem` and `fprem1` leave, a tag, two exceptions not masked.
 Halves between two numbers are drawn by rule: the control `ties` was not contradicted in 800 states before.
+**States given, not drawn** (`given-states`): `fprem` and `fprem1` with one of their two registers empty, a denormal left of what the two still hold, and underflow alone not masked. The
+processor goes on, with IE and SF; the table trapped there until the review of 2026-12-23, and no draw had met it (the control `empty and tiny`).
 The numbers drawn are x87's edges (zeros, infinities, NaNs of both kinds, denormals, unnormals, halves of each format's last bit, the limits of integers and of the narrower formats) and any
 near 1, near either end of the exponents, or anywhere; often two NaNs, two denormals, or a number and its opposite are on top.
 
