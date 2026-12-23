@@ -37,8 +37,40 @@ template <class T> struct arr1 { static constexpr int v = 0; }; template <class 
 template <class T> struct arr2 : arr1<T> {}; template <class T> struct arr2<T[]> { static constexpr int v = 9; }; template <class T, unsigned long N> struct arr2<T[N]> { static constexpr int v = 20 + (int)N; };
 template <class T, unsigned long N> int bound(T (*)[N]) { return (int)N; } template <class T> int bound(T (*)[]) { return 77; }
 template <class V> int whole(const ::n::bag<V> &b) { return (int)b.v; } template <class V> ::n::bag<V> make(V v) { return ::n::bag<V>{v}; }
+// which of several declarations: by the parameter types where the last names are equal (n1::X, n2::X; A::it through an alias), by the constraints,
+// the kind and type of the template parameters and the return type; two members of one signature are two functions, a member that is no template a third.
+namespace n1 { struct X { int v = 1; }; } namespace n2 { struct X { int v = 2; }; } typedef n1::X A1; struct A { struct it { int v = 3; }; }; struct B { struct it { int v = 4; }; }; using It = A::it;
+template <class T> concept Big = sizeof(T) > 4;
+template <class V> struct which {
+  template <class T> int f(T, A1); template <class T> int f(T, n2::X); template <class T> int g(T, A1); template <class T> int g(T, n2::X x) { return 20 + x.v; }
+  template <class T> int h(T, It); template <class T> int h(T, B::it); template <Big T> int c(T); template <class T> int c(T);
+  template <class T> requires Big<T> int d(T); template <class T> requires(!Big<T>) int d(T); template <class T> int e(T) requires Big<T>; template <class T> int e(T) requires(!Big<T>);
+  template <class T, typename n::en<(sizeof(T) > 4), bool>::type = true> int k(T); template <class T, typename n::en<(sizeof(T) <= 4), bool>::type = false> int k(T);
+  template <class T> typename n::en<(sizeof(T) > 4), int>::type r(n::bag<T>); template <class T> typename n::en<(sizeof(T) <= 4), int>::type r(n::bag<T>);
+  template <class T> int q(T) &; template <class T> int q(T) &&; template <class T> int q(T) const &; template <class T> operator T *() const; template <class T> operator n::bag<T>() const;
+};
+template <class V> template <class T> int which<V>::f(T, n1::X x) { return 10 + x.v; } template <class V> template <class T> int which<V>::f(T, n2::X x) { return 20 + x.v; }
+template <class V> template <class T> int which<V>::g(T, n1::X x) { return 10 + x.v; }
+template <class V> template <class T> int which<V>::h(T, A::it x) { return 30 + x.v; } template <class V> template <class T> int which<V>::h(T, B::it x) { return 40 + x.v; }
+template <class V> template <Big Q> int which<V>::c(Q) { return 1; } template <class V> template <class Q> int which<V>::c(Q) { return 2; }
+template <class V> template <class Q> requires Big<Q> int which<V>::d(Q) { return 3; } template <class V> template <class Q> requires(!Big<Q>) int which<V>::d(Q) { return 4; }
+template <class V> template <class Q> int which<V>::e(Q) requires Big<Q> { return 5; } template <class V> template <class Q> int which<V>::e(Q) requires(!Big<Q>) { return 6; }
+template <class V> template <class T, typename n::en<(sizeof(T) > 4), bool>::type> int which<V>::k(T) { return 1; } template <class V> template <class T, typename n::en<(sizeof(T) <= 4), bool>::type> int which<V>::k(T) { return 2; }
+template <class V> template <class Q> typename n::en<(sizeof(Q) > 4), int>::type which<V>::r(::n::bag<Q>) { return 3; } template <class V> template <class Q> typename n::en<(sizeof(Q) <= 4), int>::type which<V>::r(::n::bag<Q>) { return 4; }
+template <class V> template <class T> int which<V>::q(T) & { return 5; } template <class V> template <class T> int which<V>::q(T) && { return 6; } template <class V> template <class T> int which<V>::q(T) const & { return 7; }
+template <class V> template <class Q> which<V>::operator Q *() const { return (Q *)0; } template <class V> template <class Q> which<V>::operator n::bag<Q>() const { return n::bag<Q>{Q(9)}; }
+struct two { template <Big T> int h(T); template <class T> int h(T); int k(long); template <class T> int k(T); template <class T> int m(T); int m(long); };
+template <class T> int two::h(T) { return 2; } template <Big T> int two::h(T) { return 1; } int two::k(long) { return 3; } template <class T> int two::k(T) { return 4; } template <class T> int two::m(T) { return 5; } int two::m(long) { return 6; }
+void more() {
+  which<int> w; const which<int> cw{}; two t;
+  printf("%d %d %d %d %d %d\n", w.f(0, n1::X{}), w.f(0, n2::X{}), w.g(0, n1::X{}), w.g(0, n2::X{}), w.h(0, A::it{}), w.h(0, B::it{}));
+  printf("%d%d%d%d%d%d %d%d%d%d\n", w.c(1L), w.c(1), w.d(1L), w.d(1), w.e(1L), w.e(1), w.k(1L), w.k(1), w.r(n::bag<long>{}), w.r(n::bag<int>{}));
+  printf("%d%d%d %d %d\n", w.q(1), which<int>().q(1), cw.q(1), (char *)w == 0, (int)n::bag<long>(w).v);
+  printf("%d%d %d%d%d %d%d%d\n", t.h(1L), t.h(1), t.k(1L), t.k<long>(1L), t.k(1), t.m(1L), t.m<long>(1L), t.m(1));
+}
 extern int e[];
 int main() {
+  more();
   int i = 7; long l = 8; n::bag<int> b{4}; n::bag<long> bl{5};
   n::sp<int> p(&i), q{n::box<long>(&l)}, r(b, 3); const n::sp<int> k(&l);
   printf("%d %ld %d %ld %d %ld %d %ld\n", p.how, p.val, q.how, q.val, r.how, r.val, k.how, k.val);

@@ -2759,8 +2759,10 @@
 
 (defn- find-redecl [scope f]
   (let [^java.util.HashMap m (:names scope)
+        ;; (cpp-shared-ptr-1223: nor is a specialization one of another template's, `<Big T> int h(T)` and `<class T> int h(T)` both with
+        ;; h<long>, nor of a function that is no template's, [temp.fct]/2: both defined outside their class, the one had the other's body)
         other-spec? (fn [g] (when-let [{:keys [tid args]} *instantiating*]
-                              (let [ti (:tinst g)] (and ti (= tid (:tid ti)) (not= args (:args ti))))))]
+                              (let [ti (:tinst g)] (or (nil? ti) (not= tid (:tid ti)) (not= args (:args ti))))))]
     (some (fn [e] (when (and (= :fn (:e e)) (same-sig? (fnd (:id e)) f) (not (other-spec? (fnd (:id e))))
                              ;; (cpp-decl2, the checker: a base's member a using-declaration names is no declaration the class's
                              ;; own member redeclares: it hides it or overloads it, [namespace.udecl]/14, cx-udecl-hide!)
@@ -3265,9 +3267,9 @@
   block scope over it with the parameters ([basic.scope.param]: a trailing return type's decltype names them, `->
   decltype(make_move_iterator(__it.base()))`, G4), each with its index (:fpi, a dependent decltype's fp_ in the mangling,
   CP391 (a))."
-  [rs n]
+  [rs n & [always?]]
   (let [qt (get-in n [:type :qualType])]
-    (if (and qt (or (str/includes? qt "decltype") (str/includes? qt "noexcept(")))
+    (if (and qt (or always? (str/includes? qt "decltype") (str/includes? qt "noexcept(")))
       (let [ps (new-scope :block rs :fn-type true)
             pns (vec (param-nodes n))
             packed (mapv #(boolean (re-find #"\.\.\.\s*$" (or (get-in % [:type :qualType]) ""))) pns)
@@ -3417,11 +3419,18 @@
   (let [rc (:trailingRequiresClause n)
         ;; (its parameters in scope: requires { __lhs.base() == __rhs.base(); }, G4)
         rps (when rc (let [ps (new-scope :block scope)]
-                       (doseq [pn (param-nodes n) :when (:name pn)]
-                         (when-let [t (try (resolve-type scope (get-in pn [:type :qualType])) (catch arbace.lang.ExceptionInfo _ nil))]
+                       (doseq [pn (param-nodes n) :when (:name pn)
+                               :let [qt (str (get-in pn [:type :qualType]))
+                                     ;; (cpp-shared-ptr-1223: a function parameter pack, `(T... x) requires (sizeof...(x) > 1)`, its name standing
+                                     ;; for the expanded parameters, as a requires-expression's: the clause had been "not satisfied", x unbound)
+                                     fty (when (re-find #"\.\.\.\s*$" qt) (try (resolve-type scope (str "void (" qt ")")) (catch arbace.lang.ExceptionInfo _ nil)))
+                                     pk (when (and (= :fn (:k fty)) (not-any? #(= :pack-exp (:k %)) (:ps fty))) (:ps fty))]]
+                         (if pk
+                           (enter! ps (:name pn) {:e :varpack :ids (mapv (fn [t] (let [id (next-id)] (swap! *vars* assoc id {:id id :name nil :ty t :storage :param}) id)) pk)})
+                         (when-let [t (try (resolve-type scope qt) (catch arbace.lang.ExceptionInfo _ nil))]
                            (let [id (next-id)]
                              (swap! *vars* assoc id {:id id :name (:name pn) :ty t :storage :param})
-                             (enter! ps (:name pn) {:e :var :id id}))))
+                             (enter! ps (:name pn) {:e :var :id id})))))
                        ps))
         ;; (cpp-s11: a member of a class template's specialization whose arguments name a class not finished yet, the
         ;; derived class of a CRTP base being instantiated for it -- view_interface<subrange<...>>'s `empty() requires
@@ -17660,6 +17669,23 @@
              :when (and (map? x) (#{"VarDecl" "ParmVarDecl" "BindingDecl" "DecompositionDecl"} (:kind x)) (:name x))]
          (:name x))))
 
+(defn- placeholder-concept
+  "cpp-shared-ptr-1223, [dcl.spec.auto]/1: the type-constraint written before a parameter's `auto`, with its template arguments, in
+  brackets that nest (`n::Pr<n::pair<int, int>> auto x`, whose call operator had dropped out), or nil."
+  [^String qt]
+  (when-let [[_ before] (re-find #"(?s)^(.*?)\s*\bauto\b" qt)]
+    (let [before (str/trimr before)
+          open (if (str/ends-with? before ">")
+                 (loop [i (dec (count before)) d 0]
+                   (when (>= i 0)
+                     (let [c (.charAt ^String before i)
+                           d (cond (#{\> \) \]} c) (inc d) (#{\< \( \[} c) (dec d) :else d)]
+                       (if (zero? d) i (recur (dec i) d)))))
+                 (count before))]
+      (when open
+        (when-let [nm (re-find #"(?:::\s*)?(?:[A-Za-z_]\w*\s*::\s*)*[A-Za-z_]\w*\s*$" (subs before 0 open))]
+          (str nm (subs before open)))))))
+
 (defn- generic-lambda-expr
   "CP290 (a): a generic lambda ([expr.prim.lambda.closure]/3-4: a parameter declared `auto` or a template-parameter-list):
   its closure's function call operator is a member function template, one invented type template parameter for each
@@ -17689,7 +17715,7 @@
                              ;; (cpp-tpl2: a constrained placeholder, `False auto t`: the type-constraint the invented
                              ;; parameter's, [dcl.fct]/22, its spelling taken out of the parameter's type; cpp-shared-ptr-1223: the
                              ;; code generator's too, `Small __lambda_auto_1` had named no type and the call operator dropped out)
-                             [_ tc] (re-find #"((?:[A-Za-z_]\w*::)*[A-Za-z_]\w*(?:\s*<[^<>]*>)?)\s+auto\b" qt)
+                             tc (placeholder-concept qt)
                              tc (when (and tc (not (#{"const" "volatile" "signed" "unsigned"} tc))) tc)
                              qt (if tc (str/replace-first qt (re-pattern (str (java.util.regex.Pattern/quote tc) "\\s+(?=auto\\b)")) "") qt)]
                          (assoc-in (cond-> (assoc p :_inv nm :_invpack (boolean (re-find #"\.\.\.\s*$" qt)))
