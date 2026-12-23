@@ -69,8 +69,8 @@ inputs=$(echo "$inputs" | grep -vx "LICENSE.md")
 undeclared=$(awk -F'\t' '$1 == "R" || $1 == "X" || $1 == "H" { print $2 }' "$trace.paths" | grep "^$src/" | sed "s|^$src/||" \
   | grep -v '^\.tmp/\|^\.git\|^target/' | LC_ALL=C sort -u | while read -r f; do
     ok=
-    for i in $inputs; do
-      case $i in */) case $f in "$i"*) ok=1 ;; esac ;; *) [ "$f" = "$i" ] && ok=1 ;; esac
+    set -f; for i in $inputs; do   # (a rule may be a glob: test/**-test.bash)
+      case $i in */) case $f in "$i"*) ok=1 ;; esac ;; *) case $f in $i) ok=1 ;; esac ;; esac
       [ "$f/" = "$i" ] && ok=1 # a declared directory's own listing
     done
     [ -n "$ok" ] || echo "$f"

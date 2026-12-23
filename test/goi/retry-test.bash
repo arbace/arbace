@@ -4,7 +4,7 @@
 # by the hooks GOI_CHECK_FAIL_ONCE and GOI_CHECK_FAIL (check_one), each a real check of one program (about a minute warm):
 #   - its first run forced to fail: the retry runs it, it passes, the check passes, the forced row kept in first-fails.tsv;
 #   - the control: every run forced to fail: the retry fails too and the check reports the regression and fails.
-# By hand (needs goi's executable: GOI_RUN_EXE, or the build's): bash test/goi/retry-test.bash
+# The weekly step goi-retry, or by hand (needs goi's executable: GOI_RUN_EXE, or the build's): bash test/goi/retry-test.bash
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$root/.tmp/tmp}; mkdir -p "$TMPDIR"

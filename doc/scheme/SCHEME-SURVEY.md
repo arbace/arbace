@@ -3583,7 +3583,8 @@ a program without a golden); `test/scheme/si/ref-chez.edn` is `bin/si own`'s, by
   (`hello.sch` in the corpus's directory, where the check runs), `("grabbag.sch")`, -947 (`(fxior (fxarithmetic-shift-left -1 10) 77)`),
   `1.0`, 2^100+1, 11 (`hashtable-update!` then `sqrt` of 121).
 - `exceptions` (status 255, `Exception in +: four is not a number`): R6RS libraries 7.1's examples: the conditions of `(+ 1 2 3 'four 5 6)`,
-  `&assertion &who &message &irritants` (si's R6RS conditions, §5.3: Chez adds `&format` and `&continuation`, the class
+  `&assertion &format &who &message &irritants` (si's R6RS conditions, §5.3: Chez adds `&continuation` (`&format` listed since
+  scheme-format-1223, SPEC §14), the class
   `chez-conditions` SCS3 had, now no item: the golden states si's), `I am error:` then `error`, `should be a number` then 65 (42 + 23),
   the conditions again and the uncaught re-raise, a non-continuable exception ending the program with a non-zero status.
 - `cpoint` (status 255, `[:library-not-found "(err5rs records inspection)"]`): ERR5RS's records library is Larceny's, no R6RS library.

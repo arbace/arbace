@@ -406,7 +406,8 @@
       :schar 'i8 :uchar 'u8 :short 'i16 :ushort 'u16 :int 'i32 :uint 'u32
       (:long :llong) 'i64
       (:ulong :ullong) 'u64
-      :float 'f32 :double 'f64
+      ;; and C23's names of the two formats (c-snan-conv.c)
+      (:float :float32) 'f32 (:double :float64 :float32x) 'f64
       :int128 'i128 :uint128 'u128
       ;; long double and _Float64x (818-D1): x87's extended in software, ci's q80, its bits a u128 (c2r_rt's f80_*)
       (:ldouble :float64x) 'f80
@@ -896,9 +897,10 @@
 
 (defn- typed-lit
   "A constant's form with its type's suffix (a variadic argument, a method's receiver); a conditional whose every value is a
-  bare constant (`(HUGE ? 1021 : 23) - 21`) the same on each (rustc's E0689; C2R_FAULT cond-lit)."
+  bare constant (`(HUGE ? 1021 : 23) - 21`) the same on each (rustc's E0689; C2R_FAULT cond-lit). A NaN constant's own form, its
+  bits (nan-const; C2R_FAULT nan-lit: the default NaN)."
   [v]
-  (if (and (some? (:c v)) (not= 'bool (:t v)))
+  (if (and (some? (:c v)) (not= 'bool (:t v)) (or (nil? (:nanb v)) (fault? "nan-lit")))
     (let [c (:c v) t (:t v)
           neg (if (float-t? t) (neg? (Math/copySign 1.0 (double c))) (neg? (compare c 0)))
           m (if (float-t? t) (Math/abs (double c)) (let [b (.abs (biginteger c))] (if (< (.bitLength b) 64) (.longValue b) (bigint b))))]
@@ -998,6 +1000,29 @@
     :else (list '!= (guess-e v) 0))) ; (`(c ? -0x800000000000021 : 1) != 0`: rustc takes the bare numbers for i32s)
 
 (defn- const-of [v] (:c v))
+
+;; A NaN constant with a payload or signaling (__builtin_nan and __builtin_nans of a string, c-real-1223): its exact bits in its
+;; format, :nanb, beside its value :c, which folds comparisons and starts a static but cannot hold them.
+(def ^:private nan-frac "The bits of each format's fraction (x87's without its integer bit)." '{f32 23 f64 52 f80 63})
+
+(defn- nan-const
+  "The NaN of type t whose sign is neg? and whose fraction is frac; one of 0 (__builtin_nans (\"\")) is encoded with the bit under the
+  quiet one, as gcc's encode_ieee_* do, and converts as 0."
+  [t neg? frac]
+  (let [w (long (nan-frac t)) f0 (biginteger frac) sig (if (zero? (.signum f0)) (.setBit f0 (int (- w 2))) f0)
+        head (biginteger (+ (case t f32 0xff f64 0x7ff f80 0x7fff) (if neg? (case t f32 0x100 f64 0x800 f80 0x8000) 0)))
+        nb {:neg? neg? :frac f0}]
+    (if (= 'f80 t)
+      (assoc (f80-lit (.or (.shiftLeft head 64) (.setBit sig 63))) :nanb nb)
+      {:e (list (symbol (str t) "from_bits") (list :lit (bigint (.or (.shiftLeft head (int w)) sig)) (if (= 'f32 t) 'u32 'u64))) :t t :c Double/NaN :nanb nb})))
+
+(defn- nan-conv
+  "The constant NaN v in floating type t: itself at its own; else its fraction from the top, quiet, as gcc folds it (no flag)."
+  [v t]
+  (if (= t (:t v))
+    v
+    (let [d (- (long (nan-frac t)) (long (nan-frac (:t v)))) f (.shiftLeft (biginteger (:frac (:nanb v))) (int d))]
+      (nan-const t (:neg? (:nanb v)) (.setBit f (int (dec (long (nan-frac t)))))))))
 
 (declare conv binary negate)
 
@@ -1370,6 +1395,7 @@
        (:str v) (if (ptr-t? t) (str-ptr v t) (machine! :pointer "a string converted to no pointer"))
        (or (vec-t? s) (vec-t? t)) (conv-vec v s t)
        (or (cplx-t? s) (cplx-t? t)) (conv-cplx v s t bool-target)
+       (and (:nanb v) (nan-frac t) (not bool-target)) (nan-conv v t)
        (or (f80-t? s) (f80-t? t)) (conv-f80 v s t bool-target)
        (and bool-target (or (ptr-t? s) (fnp-t? s))) {:e (list 'as (cnd v) 'u8) :t 'u8 :fx (:fx v)}
        (or (ptr-t? t) (ptr-t? s) (fnp-t? t) (fnp-t? s) (struct-t? t) (struct-t? s)) (conv-ptr v s t)
@@ -1554,6 +1580,8 @@
 
 (defn- negate [v t]
   (cond
+    ;; a NaN constant with its bits: its sign's alone (gcc folds it, no flag)
+    (and (:nanb v) (= t (:t v))) (nan-const t (not (:neg? (:nanb v))) (:frac (:nanb v)))
     ;; long double: its sign flipped (crt's Neg), a constant's at compile time
     (and (f80-t? t) (:c80 v)) (f80-lit (.flipBit ^BigInteger (:c80 v) 79))
     (f80-t? t) {:e (list (rt! "f80_neg") (:e v)) :t t :fx (:fx v)}
@@ -2279,7 +2307,9 @@
                       (ptr-t? (:t arr)) (let [pe (offset-form arr i '+)] (lowered {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true} (or (:c.type (attrs op)) (operand-to op 0)) (:ptr (:t arr))))
                       (ptr-t? (:t i)) (let [pe (offset-form i arr '+)] (lowered {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true} (or (:c.type (attrs op)) (operand-to op 1)) (:ptr (:t i))))
                       :else (machine! :pointer "an index of no array or pointer")))
-    "flat.deref" (let [[v] args]
+    "flat.deref" (let [[v] args
+                       ;; a string literal dereferenced (Lua's *LUA_PATH_SEP), as one indexed: its static's pointer
+                       v (if (and (:str v) (not (fault? "str-deref"))) (str-ptr v (str-type v)) v)]
                    (cond (:fnval v) v
                          (fnp-t? (:t v)) (assoc v :fnval true)
                          (ptr-t? (:t v)) (lowered {:p (list '* (:e v)) :pe (:e v) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true} (or (:c.type (attrs op)) (operand-to op 0)) (:ptr (:t v)))
@@ -2459,7 +2489,7 @@
           e (if (and (some? (:c v)) (or (int-t? (:t v)) (float-t? (:t v)))) (typed-lit v) (:e v))]
       ;; no constant of any kind: a fold would lose the statements. C2R_FAULT (test/core/kernel/c2r-effects.c) const-effect: a long
       ;; double's and a complex's kept
-      (assoc (if (fault? "const-effect") v (dissoc v :c80 :cconst :parts :str :et :caddr :lstate))
+      (assoc (if (fault? "const-effect") v (dissoc v :c80 :nanb :cconst :parts :str :et :caddr :lstate))
              :e (apply list 'do (concat stmts [e])) :c nil :fx true))))
 
 (defn- mark-mut! [p]
@@ -3153,6 +3183,17 @@
       (machine! :va (str "va_arg of " (pr-str (ty-form r)) " (VaList's next_arg reads i32, u32, i64, u64, f64 and pointers)")))))
 
 (declare overflow-value float-class f80-class)
+(defn- nan-of
+  "__builtin_nan's or __builtin_nans's constant (b, of float, double or long double) of the string literal a: real_nan's
+  payload (arbace.c.build's nan-payload; none, 0) in the format's fraction, the quiet bit set or cleared. C2R_FAULT nan-payload: the default NaN."
+  [b a]
+  (when-not (string? (:str a)) (machine! :builtin (str b " of no string literal")))
+  (let [t (case (subs b (count (re-find #"^__builtin_nans?" b))) "" 'f64 "f" 'f32 "l" 'f80)
+        w (int (nan-frac t))
+        p (or (when-not (fault? "nan-payload") (#'build/nan-payload (#'build/nan-arg (:str a)))) BigInteger/ZERO)
+        f (.and ^BigInteger p (.subtract (.shiftLeft BigInteger/ONE w) BigInteger/ONE))]
+    (nan-const t false (if (str/starts-with? b "__builtin_nans") (.clearBit f (dec w)) (.setBit f (dec w))))))
+
 (defn- builtin-value [op args]
   (let [b (or (get-in (attrs op) [:c.sub [0] :builtin]) (some-> (un (:c.head (attrs op))) name))]
     (case b
@@ -3209,18 +3250,22 @@
       (let [w ({"__builtin_bswap16" 'u16 "__builtin_bswap32" 'u32 "__builtin_bswap64" 'u64} b) x (conv (first args) w)]
         {:e (list '.swap_bytes (typed-lit x)) :t w :fx (:fx x)})
       ;; NaN and infinity by their bits (§15.3)
+      ;; one of a payload, or signaling: ci's builder's fraction (real_nan's parse of the string), its exact bits kept
+      ("__builtin_nans" "__builtin_nansf" "__builtin_nansl") (nan-of b (first args))
       ("__builtin_nan" "__builtin_nanf" "__builtin_inf" "__builtin_inff" "__builtin_huge_val" "__builtin_huge_valf")
       (let [f? (if (fault? "inf-f32") (str/ends-with? b "f") (contains? #{"__builtin_nanf" "__builtin_inff" "__builtin_huge_valf"} b))
             t (if f? 'f32 'f64)
             nan? (str/includes? b "nan")
-            _ (when (and nan? (not (and (:str (first args)) (= "" (:str (first args)))))) (machine! :builtin (str b " of a payload")))
             bits (if f? (if nan? 0x7fc00000 0x7f800000) (if nan? 0x7ff8000000000000 0x7ff0000000000000))]
         ;; their value kept (818: a static's initializer, `-__builtin_inff ()`)
-        {:e (list (symbol (str t) "from_bits") (list :lit bits (if f? 'u32 'u64))) :t t :c (if nan? Double/NaN Double/POSITIVE_INFINITY)})
+        (if (and nan? (not= "" (:str (first args))))
+          (nan-of b (first args))
+        {:e (list (symbol (str t) "from_bits") (list :lit bits (if f? 'u32 'u64))) :t t :c (if nan? Double/NaN Double/POSITIVE_INFINITY)}))
       ;; 818-D1: long double's infinity and quiet NaN, ci's constants' bits (q128-hex)
       ("__builtin_infl" "__builtin_huge_vall" "__builtin_nanl")
-      (do (when (and (= b "__builtin_nanl") (not (and (:str (first args)) (= "" (:str (first args)))))) (machine! :builtin (str b " of a payload")))
-          (f80-of (if (= b "__builtin_nanl") Double/NaN Double/POSITIVE_INFINITY) nil))
+      (if (and (= b "__builtin_nanl") (not= "" (:str (first args))))
+        (nan-of b (first args))
+        (f80-of (if (= b "__builtin_nanl") Double/NaN Double/POSITIVE_INFINITY) nil))
       ;; alloca (§15.3, queue 767): c2r_rt's scoped allocator, the block 16-aligned and freed at the function's exit, as the
       ;; frame's in C
       "__builtin_alloca"
@@ -3362,8 +3407,13 @@
             "__builtin_isless" (list '< a c)
             "__builtin_islessequal" (list '<= a c)
             "__builtin_islessgreater" (list '|| (list '< a c) (list '> a c)))]
+    ;; of a NaN constant's bits (nan-const): folded, as gcc folds it, a signaling one raising no flag
+    (if (or (and (:nanb x) (or (not two?) (some? (:c y)))) (and two? (:nanb y) (some? (:c x))))
+      (lit (case b ("__builtin_isnan" "__builtin_isnanf" "__builtin_isunordered") 1
+                 ("__builtin_signbit" "__builtin_signbitf") (if (:neg? (:nanb x)) 1 0)
+                 0) 'i32)
     {:e (apply list 'do (concat [(list 'let a (untyped-e (if own32? x (conv x 'f64))))] (when two? [(list 'let c (untyped-e (conv y 'f64)))]) [r]))
-     :t 'bool :fx (fx x y)}))
+     :t 'bool :fx (fx x y)})))
 
 (defn- overflow-value
   "__builtin_OP_overflow(a, b, res) as ci's builder (build.ae's overflow-call; gcc's \"Integer Overflow Builtins\"): the
@@ -3430,11 +3480,13 @@
 (defn- f80-folded
   "818-D3 (the review's H1): an operation of a long double operand the checker folded (a comparison, a conversion, `!`: its
   :value, a long double result's exact :ld where it has one, res-ld), the checker's value as a constant of the operation's
-  type, as ci's builder's const-node takes it; nil where it holds none or a long double takes no part. C2R_FAULT f80-fold-cmp: the exact value at run time (no
+  type, as ci's builder's const-node takes it; nil where it holds none or a long double takes no part, and for a NaN of one operand that
+  is a constant with its bits (:nanb; the checker's value has lost them: conv and negate fold it; C2R_FAULT nan-fold). C2R_FAULT f80-fold-cmp: the exact value at run time (no
   control since item 481: the exact fold and the run time agree)."
   [a args]
   (let [v (cs/undatum (:value a))]
-    (when (and (number? v) (some #(f80-t? (:t %)) args) (not (fault? "f80-fold-cmp")))
+    (when (and (number? v) (some #(f80-t? (:t %)) args) (not (fault? "f80-fold-cmp"))
+               (not (and (float? v) (Double/isNaN (double v)) (= 1 (count args)) (:nanb (first args)) (not (fault? "nan-fold")))))
       (let [t (scalar-t (:c.type a))]
         (cond (f80-t? t) (f80-of v (res-ld a))
               (float-t? t) (lit (double v) t)
@@ -3464,10 +3516,13 @@
       (cplx-t? ot) (cplx-cmp h x y ot)
       (f80-t? ot) (f80-rel h (conv x ot) (conv y ot))
       :else
+    ;; a NaN's bits (nan-const) against a constant: folded, as gcc folds it, a signaling one raising no flag
+    (if (and (or (:nanb x) (:nanb y)) (some? (:c x)) (some? (:c y)))
+      (lit (if (= '!= h) 1 0) 'i32)
     (if (and (some? (:c x)) (some? (:c y)) (not (some #(and (float? %) (Double/isNaN (double %))) [(:c x) (:c y)])))
       (let [r (compare (:c x) (:c y))]
         (lit (if (case h < (neg? r) > (pos? r) <= (<= r 0) >= (>= r 0) == (zero? r) != (not (zero? r))) 1 0) 'i32))
-      {:e (apply list h (pair-e x y)) :t 'bool :fx (fx x y)}))))
+      {:e (apply list h (pair-e x y)) :t 'bool :fx (fx x y)})))))
 
 (defn- vla-sizeof
   "sizeof of a variable length array (queue 799): its operand's region a reference to one (vla-decl), decayed or not: the
@@ -3575,7 +3630,8 @@
                                                   :t (if (va-t? (:r p)) va-ptr-t (rtype (:c.type a))) :fx (:fx p)}
                                            (and (:sbase p) (or (:static p) (:sstatic p)) (not (:fx p))) (assoc :caddr true)))))
                           :else (machine! :pointer "an address of no place")))
-      "flat.offset" (let [[x y] args
+      "flat.offset" (let [;; a string literal stepped: its static's pointer, a constant address
+                          [x y] (mapv #(if (and (:str %) (not (fault? "str-deref"))) (assoc (str-ptr % (str-type %)) :caddr true) %) args)
                           h (or (un (:c.head a)) (get (:folds @*f*) (:id (k/op-opts op))) '+)
                           [p i] (if (ptr-t? (:t x)) [x y] [y x])]
                       (when-not (ptr-t? (:t p)) (machine! :pointer "an offset of no pointer"))
@@ -3728,7 +3784,9 @@
                                 ;; the member the block's (`{ ..; t }.x`), a value's
                                 v (if (and (:p v) (not (contains? v :e))
                                            ;; (K3-S7: no consumer, the value of the statement expression it ends: read)
-                                           (or (and (empty? cs) (not (fault? "nested-stmt-expr"))) (not (every? pl cs)) (and (seq (into stmts s)) (seq cs) (every? #{["place.member" 0]} cs))))
+                                           (or (and (empty? cs) (not (fault? "nested-stmt-expr"))) (not (every? pl cs))
+                                               ;; an arrow through it (`({ struct S *t = ..; t; })->n`): the pointer's value
+                                               (and (some #{["place.arrow" 0]} cs) (not (fault? "stmt-expr-arrow"))) (and (seq (into stmts s)) (seq cs) (every? #{["place.member" 0]} cs))))
                                     (read-place v) v)]
                             (block-expr (into stmts s) v))
                           {:stmts (enclose (into stmts (effect-region (last rs)))) :void true}))

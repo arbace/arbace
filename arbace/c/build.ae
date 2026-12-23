@@ -6337,12 +6337,13 @@
       (let [ds (or (seq (filter :def cs)) cs)] (or (first (remove :open ds)) (first ds)))))
 
 (defn- link-objects
-  "The program's objects: {KEY CANDIDATE}, of `objs` (every unit's candidates, in link order) the ones the link takes, those of
+  "The program's objects: {KEY CANDIDATE} in the link's order (a LinkedHashMap, each key where its first candidate is: c-static-order-1223,
+  a HashMap's order numbered them before), of `objs` (every unit's candidates, in link order) the ones the link takes, those of
   common ones with the :commons of the symbol; a symbol an alias or a function of `chosen` (the functions' and the aliases', a
   map this updates) takes is the alias's, and one an object takes leaves `chosen`. Each unit's own goes into `mine` ({[UNIT KEY]
   CANDIDATE})."
   ^HashMap [objs ^HashMap chosen ^HashMap mine]
-  (let [defs (HashMap.)]
+  (let [defs (java.util.LinkedHashMap.)]
     (doseq [cs (partition-by :u objs)
             :let [by (group-by :k cs)]
             k (distinct (map :k cs))]
@@ -6373,9 +6374,10 @@
 
 (defn- link-aliases!
   "The aliases `chosen` takes: a function's key into fn-alias (item 281: it is its target's function, fn-target), an object's target's
-  key into the candidate's :to."
+  key into the candidate's :to. In the link's order (each candidate's unit, then its :j, its place among them; c-static-order-1223:
+  an object alias-target! keeps for an alias goes into `defs`, its static numbered as it comes there, not by `chosen`'s hash order)."
   [mine ^HashMap chosen defs te]
-  (doseq [[k c] (vec chosen) :when (:alias c) :let [t (alias-target! mine chosen defs te c)]]
+  (doseq [[k c] (sort-by (fn [[_ c]] [(:u c) (:j c)]) (filter #(:alias (val %)) (vec chosen))) :let [t (alias-target! mine chosen defs te c)]]
     (if (:fn c)
       (.put ^HashMap (:fn-alias *p*) k (or t [(:alias c) (:alias c)]))
       (.put chosen k (assoc c :to (first t))))))
@@ -6751,7 +6753,7 @@
                                                          (when (pos? (count hx)) (emit! (list 'data ix 0 hx)))
                                                          ix)))))))))))
                      (subst i (:text item))))
-          defs (HashMap.)
+          defs (java.util.LinkedHashMap.) ; the objects in the link's order (link-objects): their statics numbered by it
           linked (ArrayList.)         ; the functions' and the aliases' candidates, for link-twice!
           ^HashMap chosen (:chosen *p*)
           tr-items (HashMap.)         ; *link-trace*'s: line -> [frag kind j]
@@ -6869,14 +6871,17 @@
                                                :when (and (seq? d) ('#{c/defn c/var c/declare} (first d)))] d)]
                                   (assoc u :own-bodies (own-bodies (inline-only ds (:std u)) ds)))))
                       units)
-          defs (HashMap.)
+          defs (java.util.LinkedHashMap.) ; the objects in the link's order (link-objects): their statics numbered by it
           linked (ArrayList.) oc (ArrayList.) ; the functions' and the aliases' candidates; the objects'
           own-unit? (fn [u] (or (nil? own) (boolean (own (:idx u)))))
           spare (memoize (fn [i] (when (and own pulled (not (own i))) (delay (not (contains? @pulled i))))))
           mine (HashMap.)
-          take! (fn [c] (when own (.add linked c))
-                  (when (link-takes? (.get mine [(:u c) (:k c)]) c) (.put mine [(:u c) (:k c)] c))
-                  (when (link-takes? (.get ^HashMap (:chosen *p*) (:k c)) c) (.put ^HashMap (:chosen *p*) (:k c) c)))
+          taken (volatile! -1)       ; the candidates' places in the link's order (:j, link-aliases!'s; link-text's are per fragment)
+          take! (fn [c]
+                  (let [c (assoc c :j (vswap! taken inc))]
+                    (when own (.add linked c))
+                    (when (link-takes? (.get mine [(:u c) (:k c)]) c) (.put mine [(:u c) (:k c)] c))
+                    (when (link-takes? (.get ^HashMap (:chosen *p*) (:k c)) c) (.put ^HashMap (:chosen *p*) (:k c) c))))
           ^HashMap chosen (:chosen *p*)      ; the functions the link takes, by key
           dcands (ArrayList.)                ; unimplemented-builtin's candidates
           decls (fn [u] (for [f (:forms u) :when (seq? f)
