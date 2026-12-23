@@ -11,7 +11,6 @@
 /* c2r-tidy: 0 as *mut u8 as *mut i8 */
 /* c2r-tidy: 0 & 1099511627775u64) as u64 */
 /* c2r-tidy: 1 let v: *mut i32 = c2r_rt::vla( */
-/* c2r-tidy: 1 u.f = f; */
 /* c2r-tidy: 1 let c2r_r2 = c2r_e1; */
 struct B { unsigned long lo : 3, mid : 40; long hi : 21; };
 struct P { int x, y; int v[4]; };
