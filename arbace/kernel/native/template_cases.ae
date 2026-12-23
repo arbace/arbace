@@ -1,0 +1,395 @@
+(ns arbace.kernel.native.template-cases
+  "The cases the native emitter's templates are judged on (CRS23 A9; doc/core/SPEC.md §48): each a small function of the flat dialect,
+  written as ci's nodes, over a few numbers, and the points it is run at. The same function goes two ways: arbace.kernel.native.template-judge
+  emits it and runs its code by the machine's meaning table; a unit holding them all (unit) is run by the core's evaluator
+  (tools/flatrun), whose record of each point is the answer.
+
+  The kinds are the emitter's own (arbace.kernel.native/accepted), their operands' classes the table's (arbace.kernel.c/kinds), and their
+  types and operators the literals of the bodies' own static cases; so a kind the emitter comes to take is here unasked. The numbers
+  an attribute may be are chosen here, and the shapes of the operands; what they leave out is not hidden, it is a site of the emitter's
+  source that no judged run reached (template-judge's gaps)."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.c :as c]
+            [arbace.kernel.flat :as flat]
+            [arbace.kernel.native :as n]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the function's frame: integer slots 0 1 2 the operands, 3 the result, 4 the record's address (the evaluator's alone), 5 to 7 its own;
+;; float slots 0 1 2 the operands, 3 the result
+
+(def ni 8)
+(def nf 4)
+(def result 3)
+(def buffer-size "The bytes the cases read and write, all of them recorded for a case that writes." 2304)
+(def buffer-static 1)
+(def wides-static "The wide operands, read-only: each type's `wide-values`." 2)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the numbers
+
+(def ^:private bits (fn [x] (Double/doubleToRawLongBits (double x))))
+(def float-edges
+  "The float operands: the zeros, the ends of binary32 and binary64 and of the integers' ranges, NaNs quiet and signaling of either sign, the
+  infinities."
+  (into (mapv bits [0.0 -0.0 1.0 -3.0 0.1 1.7976931348623157E308 -1.7976931348623157E308 4.9E-324 2.2250738585072014E-308 3.4028234663852886E38
+                    3.402823669209385E38 1.401298464324817E-45 7.006492321624085E-46 1.1754943508222875E-38 2147483647.0 -2147483648.5 2147483648.0 4294967296.0
+                    9.223372036854775807E18 -9.223372036854775808E18 1.8446744073709551615E19 127.5 255.9 -128.9 32768.0 65535.5 -0.5])
+        [0x7ff0000000000000 -0x10000000000000 0x7ff8000000000000 -0x8000000000000 0x7ff0000000000001 0x7ff4000020000000 -0xffffff0000000]))
+
+(def ^:private type-bits {"b" 8 "p" 64})
+(defn width-of ^long [t] (or (type-bits t) (Long/parseLong (subs t 1))))
+(defn- signed? [t] (or (.startsWith ^String t "i") (.startsWith ^String t "s")))
+(defn- ends
+  "The least and greatest numbers of the type T, as a slot holds them."
+  [t]
+  (let [w (width-of t)]
+    (cond (= w 64) [Long/MIN_VALUE Long/MAX_VALUE]
+          (signed? t) [(- (bit-shift-left 1 (dec w))) (unchecked-dec (bit-shift-left 1 (dec w)))]
+          :else [(bit-shift-left 1 (dec w)) (unchecked-dec (bit-shift-left 1 w))])))
+(defn- int-edges "The integer operands of the type T: its edges, and numbers no slot of T holds." [t]
+  (vec (distinct (concat [0 1 -1] (ends t) [7 -13 Long/MIN_VALUE Long/MAX_VALUE 4294967303 -2147483648]))))
+(defn- counts "Shift counts for the type T." [t] (let [w (width-of t)] (vec (distinct [0 1 (dec w) w (inc w) 31 32 63 64 65 -1]))))
+
+(defn- wide-type [t] (n/wtype t))
+(defn- wide-values
+  "The wide operands of T, as BigIntegers: its edges, limbs of one kind, neighbours."
+  [t]
+  (let [{w :n :keys [signed]} (wide-type t) one BigInteger/ONE p (fn [^long i] (.shiftLeft one (int i))) w (long w)
+        top (if signed (dec w) w)]
+    (vec (distinct [BigInteger/ZERO one (biginteger -1) (.subtract (p top) one) (if signed (.negate (p top)) (p (dec w))) (biginteger 7) (biginteger -13)
+                    (p 64) (.subtract (p 64) one) (.subtract (p top) (p 63)) (.add (.multiply (p (- w 9)) (biginteger 5)) (biginteger 0x123456789)) (p (min 63 (dec w)))]))))
+;; binary128's operands, by their halves [HIGH LOW]: the zeros, ones, NaNs quiet and signaling, infinities, neighbours
+(def ^:private quads
+  (mapv (fn [[h l]] (vec (for [v [l h] i (range 8)] (bit-and 0xff (bit-shift-right (long v) (* 8 (long i)))))))
+        [[0 0] [Long/MIN_VALUE 0] [0x3fff000000000000 0] [-0x4001000000000000 0] [0x3fff000000000000 1] [0 1] [Long/MIN_VALUE 1] [0x7fff000000000000 0] [-0x1000000000000 0]
+         [0x7fff800000000000 0] [0x7fff000000000000 1] [-0x800000000000 5] [0x7ffeffffffffffff -1]]))
+(defn- wide-bytes "V as T's memory holds it: normalized, extended through its size." [t v]
+  (let [{w :n :keys [signed size]} (wide-type t) m (.shiftLeft BigInteger/ONE (int w)) v (.mod (biginteger v) m)
+        v (if (and signed (.testBit v (dec (int w)))) (.subtract v m) v)]
+    (mapv (fn [i] (.intValue (.and (.shiftRight v (int (* 8 (long i)))) (biginteger 255)))) (range size))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; what the bodies distinguish
+
+(defn- literals
+  "The strings the static cases of the body X choose by the attribute KEY, in their order."
+  [key x]
+  (vec (distinct (mapcat (fn [y] (when (and (seq? y) (= 'static-case (first y)) (= (list '$s key) (second y)))
+                                   (filter string? (mapcat #(when (vector? %) %) (nnext y)))))
+                         (tree-seq coll? seq x)))))
+(def ^:private body (memoize (fn [kd] (flat/expand (get flat/bodies kd)))))
+(defn types-of
+  "The integer types a kind is judged at: those its body names, and the others it takes as one: 64 bits, a pointer, _BitInt's. What is
+  in memory is no _BitInt here: ci's own load of one is no template's."
+  [kd]
+  (vec (distinct (concat (literals :ty (body kd)) ["i32" "u32" "i64" "u64" "p"] (when-not ('#{ld st bld bst} kd) ["s5" "u63"])))))
+(defn- ops-of [kd] (literals :op (body kd)))
+(def wide-types ["s128" "u128" "s100" "u65" "s40" "s192" "u256" "s200" "u1024"])
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a case: {:kd KIND :title :body [STATEMENT] :frame BYTES :points [{:i [..] :f [..] :mem BYTES-OR-NIL}] :mem BOOLEAN}; an integer operand of a point is a
+;; number, or [:at OFFSET], an address in the buffer. A point the operation is known to trap at, or to fault, has :traps
+
+(defn- at [off] [:at off])
+(def ^:private spare "What an operand's slot a case gives no number holds." 0x1111222233334444)
+(defn- keep! "The statement that leaves the value NODE of the class CLS in the result." [cls node]
+  (case cls :i (list 'x (list 'ei (list 'is result node))) :f (list 'x (list 'ef (list 'fs result node)))))
+(defn- eff [node] (list 'x (list 'ei node)))
+(defn- pt [is & [fs]] {:i (vec (take 3 (concat is (repeat spare)))) :f (vec (take 3 (concat fs (repeat (bits 2.5)))))})
+(defn- traps [p] (assoc p :traps true))
+
+(defn- a-case [kd title stmts points & {:as more}] (merge {:kd kd :title (str kd " " title) :body (vec stmts) :frame 0 :points (vec points) :mem false} more))
+
+(defn- pick "N of XS, another choice for each I." [i ^long n xs]
+  (let [xs (vec xs) c (count xs)] (if (<= c n) xs (let [step (max 1 (quot c n))] (mapv #(xs (rem (+ (long i) (* step (long %))) c)) (range n))))))
+
+(def ^:private constants [1 -1 0 3 8 2147483647 -2147483648 2147483648 0x123456789abcdef -8 Long/MIN_VALUE 256])
+
+(defn- traps?
+  "Whether an integer division of the type T has no value at X and Y."
+  [t x y]
+  (let [w (width-of t) cut (fn [v] (if (= w 64) (long v) (bit-and (long v) (unchecked-dec (bit-shift-left 1 w)))))]
+    (if (signed? t)
+      (or (zero? (long y)) (and (= -1 (long y)) (= (long x) (long (first (ends t))))))
+      (zero? (long (cut y))))))
+
+(defn- few-traps "The points PS with N of those that trap." [n ps] (concat (remove :traps ps) (take n (filter :traps ps))))
+
+(defn- two-int
+  "The cases of a kind of two integers: NODE gives its node for two operand nodes; XS and YS their numbers; the shapes: both in slots, one
+  slot twice, a constant on either side, both."
+  [i kd title node xs ys {:keys [cs all bad]}]
+  (let [p (fn [x y] (cond-> (pt [x y]) (and bad (bad x y)) traps)) limit (if all 1000 4)
+        a '(il 0) b '(il 1)]
+    (concat
+     [(a-case kd title [(keep! :i (node a b))] (few-traps 3 (for [[j x] (map-indexed vector xs) y (if all ys (pick (+ (long i) (long j)) 4 ys))] (p x y))))
+      (a-case kd (str title " twice") [(keep! :i (node a a))] (few-traps 1 (for [x xs] (p x x))))]
+     (for [c (pick i limit cs)]
+       (a-case kd (str title " by " c) [(keep! :i (node a (list 'i c)))] (few-traps 1 (for [x xs] (p x c)))))
+     (for [c (pick (* 3 (long i)) (if all 1000 1) cs)]
+       (a-case kd (str title " of " c) [(keep! :i (node (list 'i c) b))] (few-traps 1 (for [y ys] (p c y)))))
+     (let [x (first (pick i 1 xs)) y (first (pick i 1 (remove #(and bad (bad x %)) ys)))]
+       [(a-case kd (str title " of " x " by " y) [(keep! :i (node (list 'i x) (list 'i y)))] [(pt [0 0])])]))))
+
+(defn- one-int [kd title node xs]
+  [(a-case kd title [(keep! :i (node '(il 0)))] (for [x xs] (pt [x])))
+   (a-case kd (str title " of a constant") [(keep! :i (node (list 'i (first (drop 5 (cycle xs))))))] [(pt [])])])
+
+(def ^:private sizes "The sizes of copies and fills: each tail, the inline limits' both sides." [0 1 2 3 4 5 7 8 9 15 16 17 24 31 33 128 129 1024 1025])
+(def ^:private offsets "Offsets in the buffer: aligned, not aligned." [0 8 13 255])
+(def ^:private nowhere "An address in no window." 16)
+
+(defn- addresses "An access's address nodes, with the points' operands: [WHAT NODE [OPERAND ...]]." []
+  [["" '(il 0) (map at offsets)]
+   [" past" '(adds (il 0) (i 8) 1) (map at [0 5])]
+   [" indexed" '(adds (il 0) (il 2) 8) [(at 0)]]
+   [" static" (list 'adds (list 'g buffer-static) '(i 24) 1) [0]]])
+
+(defn- fields "The bit-fields [OFFSET WIDTH] of a unit of W bits judged: at either end, whole, inside, and one past the unit (a step)." [^long w]
+  (distinct (concat [[0 1] [0 w] [(dec w) 1] [3 (- w 5)] [1 (dec w)] [2 3]] [[(- w 2) 7]])))
+
+(defn- stored "A point of a store: its address, its value, an index." [int? a x] (if int? (pt [a x 2]) (pt [a spare 2] [x])))
+
+;; the wide operands' places: [TYPE N] -> [:wide OFFSET]
+(def wides "[[TYPE BYTES OFFSET] ...], and the table by type." 
+  (delay (loop [ts (concat wide-types ["q128"]) off 0 out []]
+           (if-let [t (first ts)]
+             (let [vs (if (= t "q128") quads (distinct (map #(wide-bytes t %) (wide-values t)))) z (long (:size (wide-type t)))]
+               (recur (rest ts) (+ off (* z (count vs))) (into out (map-indexed (fn [i b] [t b (+ off (* z (long i)))]) vs))))
+             out))))
+(def ^:private wide-places (delay (update-vals (group-by first @wides) (fn [xs] (mapv (fn [[_ _ o]] [:wide o]) xs)))))
+(defn- wide-pairs "Pairs of T's operands: every one with some of the others." [all i t]
+  (let [ps (@wide-places t)] (for [[j a] (map-indexed vector ps) b (pick (+ (long i) (long j)) (if all 100 4) ps)] [a b])))
+(defn- kept-wide "The statement that leaves the wide value NODE of T in the buffer at the third operand." [t node] (list 'x (list 'ew (list 'wst t '(il 2) node))))
+
+(defn- wide-cases [all i kd]
+  (let [i (long i) idx (fn [xs] (map-indexed vector xs)) out (at 16)
+        a (fn [t] (list 'wld t '(il 0))) b (fn [t] (list 'wld t '(il 1)))]
+    (case (str kd)
+      "w" (for [t wide-types v (pick 0 (if all 20 5) (wide-values t))] (a-case kd (str t " " v) [(kept-wide t (list 'w t (str v)))] [(pt [0 0 out])] :mem true))
+      "wld" (concat (for [t (conj wide-types "q128")] (a-case kd t [(kept-wide t (a t))] (for [p (@wide-places t)] (pt [p 0 out])) :mem true))
+                    [(a-case kd "s128 nowhere" [(kept-wide "s128" (a "s128"))] [(traps (pt [nowhere 0 out]))] :mem true)])
+      "wst" (concat (for [t (conj wide-types "q128")] (a-case kd t [(kept-wide t (a t))] (for [o [0 8 1000] p (take 2 (@wide-places t))] (pt [p 0 (at o)])) :mem true))
+                    [(a-case kd "s128 nowhere" [(kept-wide "s128" (a "s128"))] [(traps (pt [(first (@wide-places "s128")) 0 nowhere]))] :mem true)])
+      "wbin" (mapcat (fn [[j [o t]]]
+                       (let [div (#{"div" "rem"} o) zero (first (@wide-places t))
+                             ps (concat (for [[x y] (wide-pairs all j t) :when (not (and div (= y zero)))] (pt [x y out]))
+                                        (when div [(traps (pt [(second (@wide-places t)) zero out]))]))]
+                         [(a-case kd (str o " " t) [(kept-wide t (list 'wbin o t (a t) (b t)))] ps :mem true)]))
+                     (idx (for [t wide-types o (ops-of kd)] [o t])))
+      "wsh" (mapcat (fn [[j [o t]]]
+                      (let [w (width-of t)]
+                        [(a-case kd (str o " " t) [(kept-wide t (list 'wsh o t (a t) '(il 1)))]
+                                 (for [x (pick j (if all 100 5) (@wide-places t)) n (distinct [0 1 13 63 64 65 (dec w) w (inc w) -1])] (pt [x n out])) :mem true)
+                         (a-case kd (str o " " t " by a constant") [(kept-wide t (list 'wsh o t (a t) (list 'i (nth [1 64 33 (dec w)] (rem (long j) 4)))))]
+                                 (for [x (@wide-places t)] (pt [x 0 out])) :mem true)]))
+                    (idx (for [t wide-types o ["shl" "shr"]] [o t])))
+      ("wneg" "wnot") (for [t (if (= 'wneg kd) (conj wide-types "q128") wide-types)] (a-case kd t [(kept-wide t (list kd t (a t)))] (for [x (@wide-places t)] (pt [x 0 out])) :mem true))
+      "wcmp" (for [[j [o t]] (idx (for [t (conj wide-types "q128") o ["eq" "ne" "lt" "le" "gt" "ge"]] [o t]))]
+               (a-case kd (str o " " t) [(keep! :i (list 'wcmp o t (a t) (b t)))] (for [[x y] (wide-pairs (or all (= t "q128")) j t)] (pt [x y]))))
+      "wtest" (for [t (conj wide-types "q128")] (a-case kd t [(keep! :i (list 'wtest t (a t)))] (for [x (@wide-places t)] (pt [x]))))
+      "i2w" (for [[j [t f]] (idx (for [t wide-types f ["i32" "u32" "i64" "u64" "p"]] [t f]))]
+              (a-case kd (str t " from " f) [(kept-wide t (list 'i2w t f '(il 0)))] (for [x (pick j (if all 100 6) (int-edges f))] (pt [x 0 out])) :mem true))
+      "w2i" (for [[j [t f]] (idx (for [f wide-types t (types-of kd)] [t f]))]
+              (a-case kd (str t " from " f) [(keep! :i (list 'w2i t f (a f)))] (for [x (pick j (if all 100 4) (@wide-places f))] (pt [x]))))
+      "w2f" (for [[j [f m]] (idx (for [f wide-types m [0 1]] [f m]))]
+              (a-case kd (str "from " f " mode " m) [(keep! :f (list 'w2f f m (a f)))] (for [x (@wide-places f)] (pt [x]))))
+      "w2w" (for [[j [t f]] (idx (for [t wide-types f wide-types :when (not= t f)] [t f]))]
+              (a-case kd (str t " from " f) [(kept-wide t (list 'w2w t f (a f)))] (for [x (pick j (if all 100 5) (@wide-places f))] (pt [x 0 out])) :mem true))
+      "f2w" (for [t wide-types] (a-case kd t [(kept-wide t (list 'f2w t '(fl 0)))] (for [x float-edges] (pt [0 0 out] [x])) :mem true))
+      nil)))
+
+(defn- cases-of
+  "The cases of a kind; I its place, for the choice of constants."
+  [all i kd]
+  (let [i (long i) tys (types-of kd) idx (fn [xs] (map-indexed vector xs))]
+    (case (str kd)
+      "i" (for [v (distinct (concat constants (int-edges "i64")))] (a-case kd (str v) [(keep! :i (list 'i v))] [(pt [])]))
+      "f" (for [v (pick 0 (if all 100 9) float-edges)] (a-case kd (format "%x" v) [(keep! :f (list 'f v))] [(pt [])]))
+      "il" [(a-case kd "" [(keep! :i '(il 1))] (for [x (int-edges "i64")] (pt [0 x])))]
+      "is" [(a-case kd "" [(keep! :i '(is 5 (il 0)))] (for [x (int-edges "i64")] (pt [x])))
+            (a-case kd "twice" [(eff '(is 5 (il 0))) (eff '(is 5 (bin "add" "i64" (il 5) (il 1)))) (keep! :i '(il 5))] (for [x (int-edges "i64")] (pt [x 5])))]
+      "fl" [(a-case kd "" [(keep! :f '(fl 1))] (for [x float-edges] (pt [] [0 x])))]
+      "fs" [(a-case kd "" [(keep! :f '(fs 2 (fl 0)))] (for [x float-edges] (pt [] [x])))]
+      "fp" (for [o [0 8 48 200]] (a-case kd (str o) [(keep! :i (list 'fp o))] [(pt [])] :frame 256))
+      "g" [(a-case kd "" [(keep! :i (list 'g buffer-static))] [(pt [])])]
+      "fa" (for [f [0 1 7]] (a-case kd (str f) [(keep! :i (list 'fa f))] [(pt [])]))
+      "nop" [(a-case kd "" ['(x (nop)) (keep! :i '(il 0))] [(pt [5])])]
+      "labaddr" []
+      "cv" (mapcat (fn [t] (one-int kd t #(list 'cv t %) (int-edges t))) tys)
+      ("neg" "bnot") (mapcat (fn [t] (one-int kd t #(list kd t %) (int-edges t))) tys)
+      "lnot" (one-int kd "" #(list 'lnot %) (int-edges "i64"))
+      "bin" (mapcat (fn [[j [o t]]]
+                      (let [shift (#{"shl" "shr"} o) div (#{"div" "rem"} o) xs (int-edges t) w (width-of t)]
+                        (two-int j kd (str o " " t) (fn [a b] (list 'bin o t a b)) xs (if shift (counts t) xs)
+                                 {:all all :cs (if shift [0 1 (dec w) w 63 31] (distinct (concat constants (ends t)))) :bad (when div (fn [x y] (traps? t x y)))})))
+                    (idx (for [t tys o (ops-of kd)] [o t])))
+      "cmp" (mapcat (fn [[j [o t]]] (two-int j kd (str o " " t) (fn [a b] (list 'cmp o t a b)) (int-edges t) (int-edges t) {:all all :cs constants}))
+                    (idx (for [t ["i32" "u32" "i64" "u64" "p"] o (ops-of kd)] [o t])))
+      "adds" (mapcat (fn [[j s]] (two-int j kd (str "scale " s) (fn [a b] (list 'adds a b s)) (int-edges "i64") (int-edges "i64") {:all all :cs constants}))
+                     (idx [0 1 2 4 8 -1 -8 12 24 4096 2147483648]))
+      "pdiff" (mapcat (fn [[j s]] (two-int j kd (str "size " s) (fn [a b] (list 'pdiff a b s)) (int-edges "i64") (int-edges "i64") {:all all :cs constants}))
+                      (idx [0 1 4 8 12 24 -1 -8 2147483648]))
+      "f2i" (for [t tys] (a-case kd t [(keep! :i (list 'f2i t '(fl 0)))] (for [x float-edges] (pt [] [x]))))
+      "i2f" (mapcat (fn [[t f]] [(a-case kd (str t " f32 " f) [(keep! :f (list 'i2f t f '(il 0)))] (for [x (into (int-edges t) [16777217 -16777217 9007199254740993 0x7fffffffffffff00])] (pt [x])))
+                                 (a-case kd (str t " f32 " f " of a constant") [(keep! :f (list 'i2f t f '(i 16777219)))] [(pt [])])])
+                    (for [t tys f [0 1]] [t f]))
+      "r32" [(a-case kd "" [(keep! :f '(r32 (fl 0)))] (for [x float-edges] (pt [] [x])))]
+      "fneg" [(a-case kd "" [(keep! :f '(fneg (fl 0)))] (for [x float-edges] (pt [] [x])))
+              (a-case kd "of a constant" [(keep! :f (list 'fneg (list 'f (float-edges 3))))] [(pt [])])]
+      "ftest" [(a-case kd "" [(keep! :i '(ftest (fl 0)))] (for [x float-edges] (pt [] [x])))]
+      ("fbin" "fcmp")
+      (mapcat (fn [[j [o f]]]
+                (let [cls (if (= 'fbin kd) :f :i) node (fn [a b] (if (= 'fbin kd) (list 'fbin o f a b) (list 'fcmp o a b)))
+                      title (str o (when f (str " f32 " f))) xs (pick j (if all 100 12) float-edges)]
+                  [(a-case kd title [(keep! cls (node '(fl 0) '(fl 1)))] (concat (for [x xs y (pick (inc (long j)) (if all 100 6) float-edges)] (pt [] [x y])) (for [x float-edges] (pt [] [x x]))))
+                   (a-case kd (str title " twice") [(keep! cls (node '(fl 0) '(fl 0)))] (for [x xs] (pt [] [x])))
+                   (a-case kd (str title " by a constant") [(keep! cls (node '(fl 0) (list 'f (float-edges (+ 2 (rem (long j) 3))))))] (for [x xs] (pt [] [x])))
+                   (a-case kd (str title " of a constant") [(keep! cls (node (list 'f (float-edges (rem (long j) 4))) '(fl 1)))] (for [y xs] (pt [] [0 y])))]))
+              (idx (if (= 'fbin kd) (for [o ["add" "sub" "mul" "div"] f [0 1]] [o f]) (for [o (ops-of kd)] [o nil]))))
+      ("ld" "fld")
+      (mapcat (fn [[j t]]
+                (for [[what a ps] (if (or all (zero? (rem (long j) 3))) (addresses) (take 2 (addresses)))]
+                  (a-case kd (str t what) [(keep! (if (= 'ld kd) :i :f) (list kd t a))]
+                          (concat (for [p ps] (pt [p 0 2])) (when (= what "") [(traps (pt [nowhere]))])))))
+              (idx (if (= 'ld kd) (distinct (concat tys ["b" "p"])) ["f32" "f64"])))
+      ("st" "fst")
+      (mapcat (fn [[j t]]
+                (let [int? (= 'st kd) xs (if int? (int-edges t) float-edges)
+                      go (fn [what v ps mk]
+                           (for [[wh a as] ps] (a-case kd (str t wh what) [(keep! (if int? :i :f) (list kd t a v))] (concat (mk as) (when (= "" wh) [(traps (stored int? nowhere (first xs)))])) :mem true)))]
+                  (concat (go "" (if int? '(il 1) '(fl 0)) (if (or all (zero? (rem (long j) 3))) (addresses) (take 2 (addresses)))
+                              (fn [as] (for [[k a] (map-indexed vector as) x (if (zero? (long k)) xs (take 2 (drop k xs)))] (stored int? a x))))
+                          (go " a constant" (if int? (list 'i (nth constants (rem (long j) 12))) (list 'f (float-edges 4))) (take 1 (addresses)) (fn [as] [(stored int? (first as) 0)])))))
+              (idx (if (= 'st kd) (distinct (concat tys ["b" "p"])) ["f32" "f64"])))
+      ("bld" "bst")
+      (for [t (filter #(re-matches #"[iu](8|16|32|64)" %) (distinct (concat ["i8" "u8" "i16" "u16"] tys))) [o w] (fields (width-of t)) sg [0 1]
+            :when (or all (= sg (if (signed? t) 1 0)))]
+        (a-case kd (str t " " o "+" w (when (= 1 sg) " signed"))
+                [(keep! :i (if (= 'bld kd) (list 'bld t '(il 0) o w sg) (list 'bst t '(il 0) '(il 1) o w sg)))]
+                (concat (if (= 'bld kd) (for [p offsets] (pt [(at p)])) (for [x (int-edges t)] (pt [(at 8) x])))
+                        (when (= [0 1] [o w]) [(traps (pt [nowhere 1]))]))
+                :mem (= 'bst kd)))
+      "copy" (concat
+              (for [s sizes] (a-case kd (str s) [(keep! :i (list 'copy '(il 0) '(il 1) s))]
+                                     (concat (for [[d f] [[0 1100] [1100 0] [0 0] [40 40]] :when (<= (+ (long (max d f)) (long s)) buffer-size)] (pt [(at d) (at f)]))
+                                             ;; the ranges one over the other, either way
+                                             (when (> (long s) 1) [(pt [(at 1) (at 0)]) (pt [(at 0) (at 1)]) (pt [(at (dec (long s))) (at 0)])])
+                                             (when (#{8 24} s) [(traps (pt [nowhere (at 0)])) (traps (pt [(at 0) nowhere]))])) :mem true))
+              [(a-case kd "of a static" [(keep! :i (list 'copy '(il 0) (list 'g buffer-static) 12))] [(pt [(at 100)])] :mem true)])
+      "zero" (for [s sizes] (a-case kd (str s) [(keep! :i (list 'zero '(il 0) s))] (concat [(pt [(at 0)]) (pt [(at 13)])] (when (#{8 24} s) [(traps (pt [nowhere]))])) :mem true))
+      "va" [(a-case kd "" [(keep! :i '(va))] [(pt [])] :frame 48)]
+      "vastart" [(a-case kd "" ['(x (vastart (il 0)))] [(pt [(at 0)]) (pt [(at 13)]) (traps (pt [nowhere]))] :frame 48 :mem true)]
+      "vaarg" (for [s [0 1 8 9 16 40]] (a-case kd (str s) [(keep! :i (list 'vaarg '(il 0) s))] (concat [(pt [(at 0)]) (pt [(at 13)])] (when (= s 8) [(traps (pt [nowhere]))])) :mem true))
+      "alloca" [(a-case kd "" [(keep! :i '(alloca (il 0)))] (concat (for [x [0 1 15 16 17 100]] (pt [x])) [(traps (pt [0x100000000]))]) :sp true)
+                (a-case kd "twice" [(eff '(alloca (il 0))) (keep! :i '(alloca (i 24)))] (for [x [0 1 33]] (pt [x])) :sp true)]
+      "vlalloc" [(a-case kd "" [(keep! :i '(vlalloc 5 6 7 (il 0)))] (concat (for [x [0 1 16 100]] (pt [x])) [(traps (pt [0x100000000]))]) :sp true)
+                 (a-case kd "again" [(eff '(vlalloc 5 6 7 (il 0))) (keep! :i '(vlalloc 5 6 7 (il 1)))] (for [x [1 40] y [8 100]] (pt [x y])) :sp true)
+                 (a-case kd "after an alloca" [(eff '(vlalloc 5 6 7 (il 0))) (eff '(alloca (i 32))) (keep! :i '(vlalloc 5 6 7 (il 1)))] (for [x [1 40] y [8 100]] (pt [x y])) :sp true)]
+      "vlamark" [(a-case kd "" [(eff '(vlamark 5 7)) (keep! :i '(il 5))] [(pt [])] :sp true)
+                 (a-case kd "again" [(eff '(vlamark 5 7)) (eff '(vlalloc 1 6 7 (il 0))) (eff '(vlamark 5 7)) (keep! :i '(il 5))] [(pt [40 0])] :sp true)
+                 (a-case kd "after an alloca" [(eff '(vlamark 5 7)) (eff '(alloca (il 0))) (eff '(vlamark 5 7)) (keep! :i '(il 5))] [(pt [40 0])] :sp true)]
+      "vlarestore" [(a-case kd "" [(eff '(vlamark 5 7)) (eff '(alloca (il 0))) (keep! :i '(vlarestore 5))] [(pt [40])] :sp true)
+                    (a-case kd "of none" [(eff '(alloca (il 0))) (keep! :i '(vlarestore 6))] [(pt [40])] :sp true)]
+      (wide-cases all i kd))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; an operation among others: its value held while another is made, tested by the branch after it, made in a loop
+
+(def ^:private contexts
+  "[NAME (fn [CLASS NODE] BODY-OR-NIL)]: NODE's value beside two held ones; as a condition; in a loop whose slots the allocator holds."
+  [["beside held values"
+    (fn [cls node]
+      (if (= :i cls)
+        [(keep! :i (list 'bin "xor" "i64" (list 'bin "add" "i64" '(il 2) '(i 77)) (list 'bin "sub" "i64" (list 'bin "mul" "i64" '(il 2) '(i 5)) node)))]
+        [(keep! :f (list 'fbin "sub" 0 '(fneg (fl 2)) node))]))]
+   ["tested" (fn [cls node] (when (= :i cls) [(list 'when node (list 'do [(keep! :i '(i 1))]) (list 'do [(keep! :i '(i 2))]))]))]
+   ["in a loop"
+    (fn [cls node]
+      [(list 'loop '(cmp "lt" "i64" (il 5) (i 3)) '(ei (is 5 (adds (il 5) (i 1) 1)))
+             (list 'do [(if (= :i cls) (keep! :i (list 'bin "add" "i64" '(bin "mul" "i64" (il 3) (i 31)) node)) (keep! :f (list 'fbin "add" 0 '(fl 3) node)))]) 0)])]
+   ["the right side of and" (fn [cls node] (when (= :i cls) [(keep! :i (list 'and '(il 2) node))]))]
+   ["the left side of or" (fn [cls node] (when (= :i cls) [(keep! :i (list 'or node '(lnot (il 2))))]))]])
+
+(defn- in-context
+  "The case CS, of one value in slots, in the context CONTEXT, at a few of its points; nil when it has no such one."
+  [i {:keys [kd title body points] :as cs} [nm f]]
+  (let [[s & more] body [_ [_ [st slot node]]] (when (seq? s) s) cls ('{is :i fs :f} st)]
+    (when (and cls (= slot result) (nil? more))
+      (when-let [b (f cls node)] (assoc cs :title (str title ", " nm) :body b :among true :points (vec (pick i 4 (remove :traps points))))))))
+
+(defn cases
+  "Every case, numbered: ALL, every constant and context, else a choice of them. Each kind of the emitter's set has some."
+  [all]
+  (let [kinds (sort-by str (map first (filter #(n/accepted (first %)) c/kinds)))
+        base (vec (mapcat (fn [i kd] (or (seq (cases-of all i kd)) (throw (ex-info (str "no case of the kind " kd ", which the emitter takes") {}))))
+                          (range) (remove '#{labaddr} kinds)))
+        among (mapcat (fn [i cs] (when (or all (zero? (rem (long i) 3))) (keep #(in-context i cs %) (if all contexts (pick (quot (long i) 3) 1 contexts))))) (range) base)]
+    (vec (map-indexed (fn [i cs] (assoc cs :id i)) (concat base among)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the unit: the cases' functions, the points' rows, and a main that runs the rows from A to B, two numbers of its standard input
+
+(def ^:private read-fn 1) (def ^:private main-fn 0) (def first-fn 16)
+(defn pattern "The buffer's bytes before every point." [] (mapv (fn [i] (bit-and 0xff (+ 0x5b (* 37 (long i)) (quot (* (long i) (long i)) 7)))) (range buffer-size)))
+(defn- hex [bs] (let [sb (StringBuilder.)] (doseq [b bs] (.append sb (Long/toHexString (+ 256 (bit-and 0xff (long b))))) (.deleteCharAt sb (- (.length sb) 3))) (str sb)))
+(def ^:private word-hex (memoize (fn [v] (str/join (map #(apply str %) (reverse (partition 2 (format "%016x" (long v)))))))))
+(def ^:private row-words 11)
+(def record-bytes "A point's record: the result as an integer, as a float's bits, the frame's address, the stack's pointer after it; then the buffer, when the case writes it." 32)
+
+(defn- row [{:keys [id mem]} {:keys [i f]}]
+  (let [n (fn [x] (if (vector? x) (second x) x)) base (fn [x] (case (when (vector? x) (first x)) nil 0 :at 1 :wide 2))]
+    (concat [(+ 4194304 (* 16 (+ (long first-fn) (long id))))] (map n i) (map base i) f [(if mem 1 0)])))
+
+(defn rows
+  "[[CASE POINT] ...] in the unit's order: those that do not trap, then the others."
+  [cs]
+  (let [all (for [c cs p (:points c)] [c p])] (into (vec (remove (comp :traps second) all)) (filter (comp :traps second) all))))
+
+(defn unit
+  "The unit of the cases CS and its rows' places, [UNIT PLAIN ALL]: the first PLAIN of its ALL rows do not trap."
+  [cs]
+  (let [rs (rows cs) wd (vec (mapcat second @wides)) nrow (count rs)
+        size (reduce + 16 (for [[c _] rs] (+ (long record-bytes) (if (:mem c) (long buffer-size) 0))))
+        g (fn ([s] (list 'g s)) ([s o] (list 'adds (list 'g s) (list 'i o) 1)))
+        ei (fn [n] (list 'x (list 'ei n))) add (fn [a n] (list 'adds a (list 'i n) 1))
+        cell (fn [i] (add '(il 2) (* 8 (long i)))) syscall (fn [& as] (list 'call (list 'fnref read-fn) (mapv #(list 'ai %) as)))
+        int-arg (fn [i] (list 'ai (list 'bin "add" "i64" (list 'ld "i64" (cell (+ 1 (long i)))) (list 'ld "i64" (list 'adds (g 5) (list 'ld "i64" (cell (+ 4 (long i)))) 8)))))
+        main (list 'do [(ei (list 'st "u64" (g 5 8) (g buffer-static))) (ei (list 'st "u64" (g 5 16) (g wides-static)))
+                        (ei (syscall '(i 0) '(i 0) (g 5 32) '(i 16)))
+                        (ei (list 'is 0 (list 'ld "i64" (g 5 32)))) (ei (list 'is 1 (list 'ld "i64" (g 5 40))))
+                        (ei (list 'st "u64" (g 6) (g buffer-static))) (ei (list 'st "u64" (g 6 8) (g wides-static))) (ei (list 'is 3 (g 6 16)))
+                        (list 'loop '(cmp "lt" "i64" (il 0) (il 1)) '(ei (is 0 (adds (il 0) (i 1) 1)))
+                              (list 'do [(ei (list 'is 2 (list 'adds (g 4) '(il 0) (* 8 (long row-words)))))
+                                         (ei (list 'copy (g buffer-static) (g 3) buffer-size))
+                                         (list 'x (list 'ecall '(ld "i64" (il 2)) (vec (concat (map int-arg (range 3)) (for [i (range 3)] (list 'af (list 'fld "f64" (cell (+ 7 (long i)))))) ['(ai (il 3))]))))
+                                         (ei (list 'is 3 (add '(il 3) record-bytes)))
+                                         (list 'when (list 'ld "i64" (cell 10)) (list 'do [(ei (list 'copy '(il 3) (g buffer-static) buffer-size)) (ei (list 'is 3 (add '(il 3) buffer-size)))]))])
+                              0)
+                        (ei (syscall '(i 1) '(i 1) (g 6) (list 'bin "sub" "i64" '(il 3) (g 6))))
+                        '(ret (reti (i 0)))])
+        ;; memory in pieces the text can hold
+        data (fn [s bs-hex] (map-indexed (fn [i h] (list 'data s (* 4096 (long i)) (apply str h))) (partition-all 8192 bs-hex)))]
+    [(c/raise
+      (vec (concat
+            [(list 'static buffer-static buffer-size 64 0 "buffer") (list 'static wides-static (count wd) 64 1 "wides") (list 'static 3 buffer-size 64 1 "pattern")
+             (list 'static 4 (* 8 (long row-words) nrow) 64 1 "rows") (list 'static 5 64 16 0 "words") (list 'static 6 size 64 0 "records")]
+            (data wides-static (hex wd)) (data 3 (hex (pattern))) (data 4 (apply str (for [[c p] rs w (row c p)] (word-hex w))))
+            [(list 'fn main-fn "main") (list 'fn read-fn "__syscall3") (list 'native read-fn "__syscall3" "__syscall3")]
+            (for [{:keys [id]} cs] (list 'fn (+ (long first-fn) (long id)) (str "case_" id)))
+            [(list 'code main-fn 4 0 0 0 0 [] main)]
+            (for [{:keys [id body frame sp]} cs]
+              (list 'code (+ (long first-fn) (long id)) ni nf frame 0 0 '[(pi 0) (pi 1) (pi 2) (pf 0 0) (pf 1 0) (pf 2 0) (pi 4)]
+                    (list 'do (vec (concat body [(ei '(st "u64" (il 4) (il 3))) '(x (ef (fst "f64" (adds (il 4) (i 8) 1) (fl 3)))) (ei '(st "u64" (adds (il 4) (i 16) 1) (fp 0)))
+                                                 (ei (list 'st "u64" '(adds (il 4) (i 24) 1) (if sp '(alloca (i 0)) '(i 0)))) '(ret)])))))
+            [(list 'entry main-fn)]))
+      "templates.nodes" {:crop :c :nodes "templates"})
+     (count (remove (comp :traps second) rs)) nrow]))
+
+(defn code-op
+  "The case's own function for the emitter, a core.code operation without the record's statements."
+  [{:keys [body frame]}]
+  (last (:forms (c/raise [(list 'code 0 ni nf frame 0 0 [] (list 'do (vec body)))] "templates.nodes" nil))))
