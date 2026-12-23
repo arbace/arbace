@@ -32549,9 +32549,15 @@ that `fnstenv` and `fnsave` store, all ones here. The control `vendor's cells` h
 
 - **Which register is on top is worked out ahead**, over the whole program: TOP and FTW at each address, where every way to it agrees, from the program's entry, where the stack is empty. After a
   call they are as its function's returns leave them. Then `(nth FPR n)` is one slot, and whether a register is empty is decided there: what a compiler writes costs nothing for the stack.
+- **A call through a register, or a jump to a function through one, asks whether the stack is empty** (CRS23-A7-X18): System V's convention for amd64 has st0 to st7 empty at a call. One compare, FTW and TOP both 0,
+  where that is not known already, and a trap by name (`a call through a register with something on the stack of registers, or its top moved`): the processor goes on. What may be entered so is
+  lowered with the empty stack, and what follows the call is known from it. A jump to a place of its own function, a switch's or one that memory holds, asks nothing, and a direct call asks nothing: what it
+  finds on the stack is known or read as before. Without it one call after a wrapper whose end is not known made every function in a table of pointers ask for each of the eight registers at each operation.
 - **Where a function's returns do not agree**, as those of all that a register may hold do not, the call is taken to leave the stack as it was, or with one register more, or two (a complex
-  `long double`): the first of these with which what follows, up to the next call, reads no empty register. **The instruction it comes back to asks**, and traps by name when the stack is another
+  `long double`): the first of these with which what follows, up to the next call, reads no empty register (as the instruction would read them were they full: an `fxch` of two empty ones is folded to its answer). **The instruction it comes back to asks**, and traps by name when the stack is another
   (`the call before it leaves the stack of registers otherwise than what follows takes`). A function that ends without having touched the stack passes on what is not known.
+  Two right programs trap by that, neither a compiler's: a function that pushes one number, called through a register and also directly with a number already on the stack (its end is joined from both, so not
+  known, and what follows fits a call that left nothing); and one, called through a register, that leaves more than two.
 - **Where nothing is known** (a loop that pushes as often as a number says) TOP and FTW are read as the program runs, and `(nth FPR n)` asks for each of the eight. Nothing is refused for it.
 - **The operations are the flat dialect's `long double`** (`q80`), which has x87's rounding by RC, tininess after rounding and NaNs already. To nearest and with no exception asked for it is
   the operation itself, in place; else a function of the program's own (`mach$x87$fadd`) sets the mode, clears the exceptions, does it, reads them and sets the mode back. A root, a remainder
@@ -32559,11 +32565,14 @@ that `fnstenv` and `fnsave` store, all ones here. The control `vendor's cells` h
 - **FCW is a number while nothing sets it to another** (the table's `:mode`), and what is in it at the start of a program else. FEX and C0 to C3 are kept only in a program that reads
   them (`:sticky`); `fldcw` reads FEX, since it may unmask what waits.
 - **PC of 24 or 53 bits traps** when an operation meets it: `x87's precision control of fewer than 64 bits has no lowering yet`. A Linux program starts with 64.
-- The bytes of `fnstenv` and `fnsave` that have no value (`st-undef`) are left as they are.
+- The bytes of `fnstenv` and `fnsave` that have no value (`st-undef`) trap where they are read (§46.9).
 
 **Judged**: `mach-amd64-float.s`, a program whose output is this processor's (`mach-amd64-float.txt`): 23 operations, each called through a register, over all pairs of 34 numbers (both zeros,
 halves, the limits of integers and of the narrower formats, denormals, an unnormal, a pseudo-denormal, infinities, NaNs) in the four modes, result and status word; comparisons and codes; `fxtract`'s two
 registers; a loop that pushes 0 to 7; `fnsave`, `frstor`, `fnstenv` and `fldenv`. The two agree in every byte.
+`mach-amd64-x87point.s`: through a pointer a function that returns a `long double`, one that returns nothing, one that jumps on through a register, one that returns two registers, after a loop that lost sight
+of the top; a switch and a jump to a place held in memory with a number on the stack. `mach-amd64-x87kept.s` leaves a number on the stack at such a call: a trap, where the processor ends with 0. Mutants `:stack-kept`
+(the check left out: a wrong number, 248), `:stack-kept-local`, `:stack-read-folded`.
 
 **The templates of our own emitter**: the judge of §48 gives the statements x87's state, and by these rows every x87 template of the emitter but its controls' is judged (§48.3).
 
@@ -32593,6 +32602,7 @@ registers; a loop that pushes 0 to 7; `fnsave`, `frstor`, `fnstenv` and `fldenv`
 | CRS23-A7-X15 | FTZ or DAZ set is a trap by name at the `ldmxcsr`, where the processor goes on | both modes taken | every operation would ask twice more; no C function sets them, only a program built for speed over the last digits. Loud, never another number |
 | CRS23-A7-X16 | the six flags are kept, and only in a program that reads them; the control bits have a place in the state only in a program that sets them (`:apart`) | a refusal of a program that reads them; every program's state with both | riscv64 keeps its own so; programs without `ldmxcsr` keep their text byte for byte |
 | CRS23-A7-X17 | bytes that have no value are kept in a table of the program (64 blocks of 64 bytes, a bit a byte), in programs that can make some alone: a store takes them out, a load, an atomic operation, `write` and `writev` of one trap | 0, or what stood there; zeros and a remark | a wrong value in silence is the one thing not allowed; a copy of an `fenv_t` traps too, as X7 has it |
+| CRS23-A7-X18 | at a call or a jump to a function through a register x87's stack must be empty, its top where a program starts, else a trap by name; what is entered so is lowered with it empty | the stack in the cells, asked for at each operation; the empty stack taken without asking | the convention has it so and every compiler keeps it; a program written by hand that passes numbers there, or that moved the empty stack's top by `fincstp` or `ffree`, traps where it ran before |
 | CRS23-A7-C1 | packed integers of 8 and 16 bits are worked out 64 bits at a time, each lane's carry kept from the next | a lane at a time, 16 or 8 of each operation | a row of `paddb` is a few operations and not a hundred, and has no condition that a state must meet; the processor judges it all the same |
 | CRS23-A7-C2 | a `when` whose condition is a number known in the instruction defines what it sets | a row for each count, or the flags refused | a jump on ZF after a shift by 3 is what compilers write; a count from CL stays refused. Control `:when-open` |
 | CRS23-A7-C3 | `asm judge` fails when a refused section is not stated in its list, or a stated one is not refused | refused sections only printed | it left with 0 when sections were refused, so nothing held their number |
@@ -32800,7 +32810,7 @@ inexact, DE left out, a comparison quiet for a NaN. The step's own run with thes
 stood there until 2026-12-23. A program that can make such bytes now has `mach$holes`, asked at each load and after each store; every other program's text is what it was. `fldenv` and `frstor`
 read the words that have a value and pass over the others, which stay without one. Handed to a system call other than `write` and `writev`, they are not asked about.
 They have a value again (what memory holds, as in any other place) once written, by a store or by a system call that `run.ae`'s `written` lists, and once the stack they stood in is gone: at a
-function's return those below its stack's pointer, at a handler's its frame. `mmap` gives a value to its pages, and `mremap`
+function's return those below its stack's pointer, at a handler's its frame. `mmap` gives a value to its pages (`mach-amd64-envmap.s`: a page mapped again at its address, over itself and after `munmap`), and `mremap`
 to what the mapping grew by; a mapping that it moves with such bytes in it traps by name, as a read of them does (mach-real-riscv64-1223). `brk` gives none: a break lowered and raised again over such bytes leaves them without. Without that `strlen`, which reads eight bytes at a time, trapped in the stack a handler had used (a review's finding).
 A read of eight bytes of which one has no value traps still, and so does the copy of a struct laid over such bytes in the same function.
 **Among threads** (§44.11) the bytes are the memory's, not a thread's: the table stands in the static all threads share, past its word, and `mach$holes` begins with the switch's mark, as every function
