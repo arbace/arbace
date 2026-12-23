@@ -401,9 +401,11 @@
 ;; registers that are a stack: which one is on top, where every way there agrees
 
 (def ^:private stack-why "the call before it leaves the stack of registers otherwise than what follows takes")
+(def ^:private stack-kept-why "a call through a register with something on the stack of registers, or its top moved: the calling convention has it empty there")
 (defn- stacked
   "INSN with what is known of the table's :stack at each address: the number on top and which registers hold something, where every way to it has the same,
-  from the ROOTS, which are entered with it empty. After a call it is as its function's returns leave it. Where these differ, as those of all that a
+  from the ROOTS, which are entered with it empty. A call or a jump to a function through a register asks whether it is empty, as the calling convention has
+  it (System V's: st0 to st7 hold nothing at a call), and what may be entered so is entered with it empty. After a call it is as its function's returns leave it. Where these differ, as those of all that a
   register may hold do, the call is taken to leave the stack as it was, or with one register or two more, whichever what follows does not read past, and
   the instruction it comes back to asks whether it is so; where that is another function's first, which others call too, nothing is taken. What is not known so
   stays in the cells."
@@ -416,9 +418,12 @@
                                     s (:ss (insn a s)))
                             s))
         known? (fn [s] (= 2 (count s)))
+        bare {top 0 full 0}
         holds? (fn [s r] (bit-test (long (s full)) (int r)))
         pushed (fn [s n] (nth (iterate (fn [s] (let [r (mod (dec (long (s top))) size)] {top r full (bit-or (long (s full)) (bit-shift-left 1 r))})) s) n))
-        past? (fn [a s s'] (or (some #(not (holds? s (number %))) (filter number (reduce into #{} (map reads (:ss (insn a s))))))
+        ;; what it would read were every register full but the one a push takes: where one is known to be empty nothing of its read is left
+        filled (fn [s] (if (= *mutant* :stack-read-folded) s (assoc s full (bit-and (dec (bit-shift-left 1 size)) (bit-not (bit-shift-left 1 (long (mod (dec (long (s top))) size))))))))
+        past? (fn [a s s'] (or (some #(not (holds? s (number %))) (filter number (reduce into #{} (map reads (:ss (insn a (filled s)))))))
                                (when (known? s') (some #(and (= (s' top) (mod (+ (long (s top)) (long %)) size)) (not (holds? s (s top)))) [1 2]))))
         ;; what follows, up to a call: :past when it reads a register that is empty, :returns when it leaves the function without having asked
         follow (fn [a s] (loop [a a s s asked false k 0]
@@ -433,9 +438,9 @@
                                 {})))
         join (fn [a b] (cond (nil? a) b (or (nil? b) (= *mutant* :stack-first-way)) a :else (into {} (filter (fn [[k v]] (= v (get b k)))) a)))
         solve (fn [doubted]
-                (let [at (atom (zipmap (if *through* (concat roots taken) roots) (repeat {top 0 full 0}))) ends (atom {}) moved (atom true)
+                (let [at (atom (zipmap (if *through* (concat roots taken) roots) (repeat bare))) ends (atom {}) moved (atom true)
                       arrive (fn [n s] (let [old (get @at n) s (join old s)] (when-not (= old s) (swap! at assoc n s) (reset! moved true))))
-                      enter (fn [f s] (if (= f :any) (run! #(arrive % s) taken) (arrive f s)))
+                      enter (fn [f s] (if (= f :any) (run! #(arrive % bare) taken) (arrive f s)))
                       left (fn [f] (if (= f :any) (reduce join nil (map @ends taken)) (get @ends f)))
                       leave (fn [e s] (let [old (get @ends e) s (join old s)] (when-not (= old s) (swap! ends assoc e s) (reset! moved true))))
                       on (fn [e s x] (doseq [[n f] (goes-on fs e x)] (if f (do (enter f s) (leave e (left f))) (arrive n s))))]
@@ -444,7 +449,7 @@
                     (doseq [e all a (get bodies e) :let [s (get @at a)] :when s]
                       (let [{:keys [end next local] :as x} (insn a s) s' (through a s) [k f] (callee fs e end)]
                         (when-not (stops? x)
-                          (cond (= k :calls) (do (enter f s') (when-let [s (if (doubted a) (expected s' next) (left f))] (on e s x)))
+                          (cond (= k :calls) (do (enter f s') (when-let [s (if (doubted a) (expected (if (= f :any) bare s') next) (left f))] (on e s x)))
                                 (= k :tail) (do (enter f s') (leave e (left f)) (when (= f :any) (on e s' x)))
                                 (= 'ret (first end)) (leave e s')
                                 :else (on e s' x))))))
@@ -453,15 +458,22 @@
       insn
       (loop [doubted #{}]
         (let [[at left] (solve doubted)
-              calls (vec (for [e all a (get bodies e) :let [s (get at a)] :when s :let [x (insn a s) [k f] (callee fs e (:end x))] :when (= k :calls)] [a f (through a s) (first (goes-on fs e x))]))
+              calls (vec (for [e all a (get bodies e) :let [s (get at a)] :when s :let [x (insn a s) [k f] (callee fs e (:end x))] :when (= k :calls)] [a f (if (= f :any) bare (through a s)) (first (goes-on fs e x))]))
               more (into doubted (for [[a f] calls :let [l (left f)] :when (and l (not (known? l)))] a))]
           (if (not= more doubted)
             (recur more)
-            (let [asked (into {} (for [[a _ s [next another]] calls :when (and next (not another) (doubted a) (seq (expected s next)) (not= *mutant* :stack-unasked))] [next (get at next)]))]
+            (let [;; the instructions that go to a function through a register
+                  out (into #{} (for [e all a (get bodies e) :when (= :any (second (callee fs e (:end (insn a)))))] a))
+                  kept (fn [a {:keys [end local]}]
+                         (let [s (through a (get at a {})) both (fn [w v x] (list w 'u64 v x))]
+                           (when (and (out a) (not= s bare) (not= *mutant* :stack-kept))
+                             [(list 'trap (reduce (fn [c l] (both 'and c (both 'ne (second end) l))) (both 'ne (both 'or (get s top top) (get s full full)) 0) (when (and (= 'goto (first end)) (not= *mutant* :stack-kept-local)) local))
+                                    (str "at " (hex a) " " stack-kept-why))])))
+                  asked (into {} (for [[a _ s [next another]] calls :when (and next (not another) (doubted a) (seq (expected s next)) (not= *mutant* :stack-unasked))] [next (get at next)]))]
               (memoize
                (fn [a]
                  (let [x (insn a (get at a {})) bad (for [[c n] (asked a)] (list 'ne 'u64 c n))]
-                   (cond-> x (seq bad) (update :ss #(into [(list 'trap (reduce (fn [a b] (list 'or 'u64 a b)) bad) (str "at " (hex a) " " stack-why))] %)))))))))))))
+                   (cond-> (update x :ss #(into (vec %) (kept a x))) (seq bad) (update :ss #(into [(list 'trap (reduce (fn [a b] (list 'or 'u64 a b)) bad) (str "at " (hex a) " " stack-why))] %)))))))))))))
 (defn- known-value "The number of an instance's condition whose names stand for the numbers KNOWN, {NUMBER-OF-THE-NAME NUMBER}, or nil." [known e]
   (cond (integer? e) e
         (= 'tmp (first (when (seq? e) e))) (get known (second e))

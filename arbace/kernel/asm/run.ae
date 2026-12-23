@@ -712,12 +712,13 @@
                   [0 0]]))))
 
 (defn- written
-  "What a system call that succeeds writes into its program's memory, [[NUMBER ARGUMENT BYTES WHEN] ...], by x86-64's numbers; BYTES a number, [ARGUMENT] or :result; WHEN,
+  "What a system call that succeeds writes into its program's memory, [[NUMBER ARGUMENT BYTES WHEN] ...], by x86-64's numbers; BYTES a number, [ARGUMENT], :result, or :pages, the second argument's by whole pages
+  at the address answered (mmap's new memory, whatever stood there before); WHEN,
   [ARGUMENT NUMBER], what an argument must be: of ioctl's requests TIOCGWINSZ alone. No more than Linux writes, or what stood there would be read; and of the calls passed on
   (:calls) each that writes: one missing here would keep the marks that stood there, and a read of it trap (§46.9)."
   [crop]
-  ;; read, rt_sigprocmask, rt_sigpending, rt_sigaction, ioctl
-  [[0 1 :result] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8 [1 0x5413]]])
+  ;; read, mmap, rt_sigprocmask, rt_sigpending, rt_sigaction, ioctl
+  [[0 1 :result] [9 nil :pages] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8 [1 0x5413]]])
 
 (def ^:dynamic *arguments*
   "Whether the program takes its command line from the evaluator's (CRS23 mach-real-arm64): main(argc, argv) copies each argument's
@@ -822,7 +823,10 @@
                                         (when-let [h (get (:fn p) :holes)]
                                           (let [arg #(ld (cell (nth args %))) k slots ask (fn [a n] (eff (list 'call (list 'fnref h) [(list 'ai a) (list 'ai n) '(ai (i 0)) (list 'ai (:table p))])))
                                                 iov (list 'adds (arg 1) (list 'il k) 16)]
-                                            [(when-do '(cmp "eq" "i64" (il 1) (i 1)) (ask (arg 1) (arg 2)))
+                                            [(if (= result (first args))
+                                               ;; the first argument kept, whose register the result takes
+                                               (list 'do [(eff (list 'is k (arg 0))) (when-do '(cmp "eq" "i64" (il 1) (i 1)) (ask (arg 1) (arg 2)))])
+                                               (when-do '(cmp "eq" "i64" (il 1) (i 1)) (ask (arg 1) (arg 2))))
                                              (when-do '(cmp "eq" "i64" (il 1) (i 20)) (eff (list 'is k '(i 0)))
                                                       (list 'loop (list 'cmp "lt" "u64" (list 'il k) (arg 2)) nil
                                                             (list 'do [(ask (ld iov) (ld (plus iov 8))) (eff (list 'is k (u64 "add" (list 'il k) '(i 1))))]) 0))]))
@@ -832,12 +836,12 @@
                                                                                       (list 'if '(bin "or" "u64" (cmp "eq" "i64" (il 1) (i 9)) (cmp "eq" "i64" (il 1) (i 10))) '(i 3) v)
                                                                                       v))))]
                                           (let [read-in (when-let [h (get (:fn p) :holes)]
-                                                          (let [arg #(ld (cell (nth args %))) res (ld (cell result))
+                                                          (let [arg #(if (and (= % 0) (= result (first args)) (not= flat/*mutant* :written-late)) (list 'il slots) (ld (cell (nth args %)))) res (ld (cell result))
                                                                 gives (fn [a n] (eff (list 'call (list 'fnref h) [(list 'ai a) (list 'ai n) '(ai (i 1)) (list 'ai (:table p))])))
                                                                 is? (fn [nr] (list 'cmp "eq" "i64" '(il 1) (list 'i nr)))]
                                                             (when-do (list 'cmp "ge" "i64" res '(i 0))
                                                                      (list 'do (vec (for [[nr at n [w v]] (if (= flat/*mutant* :written-unseen) [[0 1 :result]] (written crop))]
-                                                                                      (when-do (if w (list 'bin "and" "u64" (is? nr) (list 'cmp "eq" "u64" (arg w) (list 'i v))) (is? nr)) (gives (arg at) (cond (= n :result) res (vector? n) (arg (first n)) :else (list 'i n))))))))))
+                                                                                      (when-do (if w (list 'bin "and" "u64" (is? nr) (list 'cmp "eq" "u64" (arg w) (list 'i v))) (is? nr)) (gives (if at (arg at) res) (cond (= n :result) res (= n :pages) (page-up (arg 1)) (vector? n) (arg (first n)) :else (list 'i n))))))))))
                                                 ]
                                           ;; with a handler: rt_sigaction and rt_sigreturn its own, the signals kept for the call's end delivered after its result
                                           (if signals
