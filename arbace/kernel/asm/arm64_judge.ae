@@ -19,11 +19,12 @@
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the layout: a slot is X0..X30 (X28 the slot's own address), SP, NZCV, TPIDR_EL0, the mark that control did not go away, 256 bytes of
-;; memory. The memory every address points into is at scratch, a page below the code, so that a literal's load reaches it
+;; memory, and Q0..Q31 (§47.5). The memory every address points into is at scratch, a page below the code, so that a literal's load reaches it
 
 (def ^:private xs '[X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 X10 X11 X12 X13 X14 X15 X16 X17 X18 X19 X20 X21 X22 X23 X24 X25 X26 X27 X28 FP LR])
 (def ^:private kept (vec (remove #{'X28} xs)))
 (def ^:private flags '[N Z C V])
+(def ^:private qs (mapv #(symbol (str "Q" %)) (range 32)))
 (def ^:private code-at 0x400000)
 (def ^:private scratch-page 0x3f0000)
 (def ^:private scratch (+ (long scratch-page) 0x800))
@@ -34,9 +35,11 @@
 (def ^:private goes-at 272)
 (def ^:private mem-at 280)
 (def ^:private mem-size 256)
-(def ^:private slot-size (+ (long mem-at) (long mem-size)))
+(def ^:private q-at 544)
+(def ^:private slot-size (+ (long q-at) (* 16 (count qs))))
 (def ^:private NZCV 55824)
 (def ^:private TPIDR 56962)
+(def ^:private DCZID 55303)
 
 (defn- enc [insn & ops] (a/encode-insn insn (vec ops) nil nil))
 (defn- words [& xs] (vec (apply concat xs)))
@@ -48,10 +51,12 @@
   (words (mov-wide 'X28 slot) (mov-wide 'X1 scratch)
          (apply concat (for [i (range (quot (long mem-size) 8))] (concat (ldr 'X0 (+ (long mem-at) (* 8 i))) (enc "STRXui" 'X0 'X1 i))))
          (ldr 'X0 nzcv-at) (enc "MSR" NZCV 'X0) (ldr 'X0 tpidr-at) (enc "MSR" TPIDR 'X0) (ldr 'X0 sp-at) (enc "ADDXri" 'SP 'X0 0)
+         (apply concat (for [[i q] (map-indexed vector qs)] (enc "LDRQui" q 'X28 (+ (quot (long q-at) 16) (long i)))))
          (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (ldr x (* 8 i))))))
 (defn- stay "What runs only when control did not go to the target." [] (str' 'XZR goes-at))
 (defn- tail "The state saved into the slot." []
-  (words (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (str' x (* 8 i))))
+  (words (apply concat (for [[i q] (map-indexed vector qs)] (enc "STRQui" q 'X28 (+ (quot (long q-at) 16) (long i)))))
+         (apply concat (for [[i x] (map-indexed vector xs) :when (not= x 'X28)] (str' x (* 8 i))))
          (enc "MRS" 'X0 NZCV) (str' 'X0 nzcv-at) (enc "MRS" 'X0 TPIDR) (str' 'X0 tpidr-at) (enc "ADDXri" 'X0 'SP 0) (str' 'X0 sp-at)
          (mov-wide 'X1 scratch)
          (apply concat (for [i (range (quot (long mem-size) 8))] (concat (enc "LDRXui" 'X0 'X1 i) (str' 'X0 (+ (long mem-at) (* 8 i))))))))
@@ -70,6 +75,10 @@
   (nth (if (= 32 (long w)) [0 1 0xffffffff 0x80000000 0x7fffffff] [0 1 -1 Long/MIN_VALUE Long/MAX_VALUE]) (mod (quot g (long (reduce * 1 (repeat i 5)))) 5)))
 (defn- number [^Random r]
   (case (.nextInt r 4) 0 (pick r edges) 1 (long (- (.nextInt r 300) 150)) 2 (bit-shift-right (.nextLong r) (.nextInt r 64)) (.nextLong r)))
+(def ^:private two64 (.shiftLeft BigInteger/ONE 64))
+(defn- u64 ^BigInteger [v] (.mod (biginteger v) ^BigInteger two64))
+(defn- vector-number "A vector register's 128 bits, its halves two numbers: not negative, as the statements hold it." [^Random r]
+  (.or (.shiftLeft (u64 (number r)) 64) (u64 (number r))))
 
 (defn- class-of [ty]
   (let [t (d/table) o (get (:operands t) ty)]
@@ -84,9 +93,9 @@
 (defn- access-size
   "The bytes an access moves: a pair's both, a single access's by its record's name."
   [insn]
-  (let [size {"B" 1 "BB" 1 "SB" 1 "H" 2 "HH" 2 "SH" 2 "W" 4 "SW" 4 "X" 8}]
-    (cond (re-find #"^(LD|ST)P(W|SW)" insn) 8 (re-find #"^(LD|ST)PX" insn) 16
-          :else (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(SB|SH|SW|BB|HH|W|X)(W|X)?(ui|i|pre|post|roX|roW|l)$" insn)]
+  (let [size {"B" 1 "BB" 1 "SB" 1 "H" 2 "HH" 2 "SH" 2 "W" 4 "SW" 4 "X" 8 "Q" 16}]
+    (cond (re-find #"^(LD|ST)P(W|SW)" insn) 8 (re-find #"^(LD|ST)PX" insn) 16 (re-find #"^(LD|ST)PQ" insn) 32
+          :else (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(SB|SH|SW|BB|HH|W|X|Q)(W|X)?(ui|i|pre|post|roX|roW|l)$" insn)]
                   (size s)
                   (size (subs insn (dec (count insn))))))))
 (defn- unit "An access's unit, for a scaled offset." [insn] (if (re-find #"^(LD|ST)P" insn) (quot (long (access-size insn)) 2) (access-size insn)))
@@ -108,8 +117,9 @@
       ("imm32_0_15" "imm0_15") (ni 16)
       "ccode" (ni 16)
       "simm9" (if mem (- (long (ni 64)) 32) (- (long (ni 512)) 256))
-      ("simm7s4" "simm7s8") (- (long (ni 16)) 8)
-      ("uimm12s1" "uimm12s2" "uimm12s4" "uimm12s8") (ni 12)
+      ("simm7s4" "simm7s8" "simm7s16") (- (long (ni 16)) 8)
+      ("uimm12s1" "uimm12s2" "uimm12s4" "uimm12s8" "uimm12s16") (ni 12)
+      "VectorIndex0" 0
       ("ro_Wextend8" "ro_Wextend16" "ro_Wextend32" "ro_Wextend64" "ro_Xextend8" "ro_Xextend16" "ro_Xextend32" "ro_Xextend64")
       (ni 4)
       "arith_extendlsl64" (bit-or 0x18 (if (.nextBoolean r) 0x20 0) (long (ni 5)))
@@ -119,7 +129,7 @@
       "am_ldrlit" 0
       "adrlabel" (- (.nextInt r 2000000) 1000000)
       "adrplabel" (- (.nextInt r 2000000) 1000000)
-      "mrs_sysreg_op" (pick r [NZCV TPIDR]) "msr_sysreg_op" (pick r [NZCV TPIDR])
+      "mrs_sysreg_op" (pick r [NZCV TPIDR DCZID]) "msr_sysreg_op" (pick r [NZCV TPIDR])
       (throw (ex-info (str "no operand of the type " ty) {:asm/class :judge :none true})))))
 
 (defn- directed-int
@@ -131,6 +141,9 @@
   "Operands for the record INSN, a tied one its tie's; a shifted register's kind and amount, an extended one's option and amount. DIRECTED:
   nil, or the directed choice's number: its immediates from `directed-int`, and no destination the zero register."
   [^Random r insn directed]
+  (if (= insn "SYSxt")
+    ;; of the system instructions dc zva alone has a row: its register drawn
+    [3 7 4 1 (pick r (vec (remove '#{XZR} (registers "GPR64"))))]
   (let [ni (if directed (directed-int r directed) #(.nextInt r (int %)))
         ss (d/slots-of insn) cls (keep #(class-of (:type %)) ss)
         width (if (and (seq cls) (every? #(str/starts-with? % "GPR32") cls)) 32 64)
@@ -142,7 +155,7 @@
                                   (class-of type) (pick r (if directed (vec (remove '#{XZR WZR} (registers type))) (registers type)))
                                   :else (immediate r ni insn type))))
                    {} ss)]
-    (mapv (fn [{:keys [name tie]}] (if tie (get vs tie) (get vs name))) ss)))
+    (mapv (fn [{:keys [name tie]}] (if tie (get vs tie) (get vs name))) ss))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a state for one instruction
@@ -183,6 +196,7 @@
              (let [w (fn [c] (if (some #(and (= c (cell-of t %)) (str/starts-with? (str %) "W")) ops) 32 64))]
                (reduce (fn [rs [i c]] (assoc rs c (directed-number (w c) g i))) rs (map-indexed vector (read-cells rs ss))))
              rs)
+        rs (into rs (for [q qs] [q (vector-number r)]))
         rs (assoc rs 'SP (+ (long scratch) 128) 'TPIDR_EL0 (number r))
         bs (byte-array mem-size)
         _ (.nextBytes r bs)
@@ -202,6 +216,8 @@
                      (let [v (long (get rs s))] (dotimes [i size] (aset bs (int (+ (- (+ b (long off)) (long scratch)) i)) (unchecked-byte (bit-shift-right v (* 8 i))))))))
                  (assoc rs base b)))
              (#{"BR" "BLR" "RET"} insn) (let [x (cell-of t (first ops))] (when (contains? rs x) (assoc rs x to)))
+             ;; dc zva: an address in the second block of 64 bytes of the state's memory
+             (= "SYSxt" insn) (let [x (cell-of t (last ops))] (when (contains? rs x) (assoc rs x (+ (long scratch) 64 (.nextInt r 64)))))
              :else rs)]
     (when rs
       (merge rs {:memory bs} (into {} (for [f flags] [f (.nextInt r 2)]))))))
@@ -323,7 +339,9 @@
       (.putLong data (reduce (fn [v [f b]] (bit-or (long v) (bit-shift-left (long (get s f)) (long b)))) 0 (map vector flags [31 30 29 28])))
       (.putLong data (long (get s 'TPIDR_EL0)))
       (.putLong data 1)
-      (.put data ^bytes (:memory s)))
+      (.put data ^bytes (:memory s))
+      (.position data (int (+ (.position data) (- (long q-at) (+ (long mem-at) (long mem-size))))))
+      (doseq [q qs :let [v (biginteger (get s q))]] (.putLong data (.longValue v)) (.putLong data (.longValue (.shiftRight v 64)))))
     (.put h (byte-array (map unchecked-byte [0x7f 0x45 0x4c 0x46 2 1 1 0 0 0 0 0 0 0 0 0])))
     (doseq [v [2 183]] (.putShort h (short v)))
     (.putInt h 1) (doseq [v [code-at 64 0]] (.putLong h (long v))) (.putInt h 0)
@@ -346,16 +364,18 @@
     (when (<= (+ p (long slot-size)) (.capacity b))
       (let [fl (.getLong b (int (+ p (long nzcv-at)))) mm (byte-array mem-size)]
         (dotimes [i mem-size] (aset mm i (.get b (int (+ p (long mem-at) i)))))
-        (assoc (into (zipmap xs (map #(.getLong b (int (+ p (* 8 (long %))))) (range)))
+        (into (assoc (into (zipmap xs (map #(.getLong b (int (+ p (* 8 (long %))))) (range)))
                      (map vector flags (map #(if (bit-test fl %) 1 0) [31 30 29 28])))
                'SP (.getLong b (int (+ p (long sp-at)))) 'TPIDR_EL0 (.getLong b (int (+ p (long tpidr-at))))
-               :goes (= 1 (.getLong b (int (+ p (long goes-at))))) :memory mm)))))
+               :goes (= 1 (.getLong b (int (+ p (long goes-at))))) :memory mm)
+              (for [[i q] (map-indexed vector qs) :let [at (+ p (long q-at) (* 16 (long i)))]]
+                [q (.or (.shiftLeft (u64 (.getLong b (int (+ at 8)))) 64) (u64 (.getLong b (int at))))]))))))
 (defn- differs "The cells the statements E and the state GOT give otherwise: [[CELL STATEMENTS GOT] ...]." [e got]
   (cond (nil? got) [[:nothing]]
         (:refused e) [[:refused (:refused e)]]
         :else
       (let [mm ^bytes (:memory got) bs (:bytes e)]
-        (vec (concat (for [c (concat kept '[SP TPIDR_EL0] flags) :let [w (get e c)] :when (not (or (= :undefined w) (= w (get got c))))] [c w (get got c)])
+        (vec (concat (for [c (concat kept '[SP TPIDR_EL0] flags qs) :let [w (get e c)] :when (not (or (= :undefined w) (= w (get got c))))] [c w (get got c)])
                      (when (not= (boolean (:goes e)) (:goes got)) [[:goes (boolean (:goes e)) (:goes got)]])
                      (take 2 (for [i (range mem-size) :let [w (get bs (+ (long scratch) (long i))) g (bit-and 0xff (aget mm i))] :when (not= w g)]
                                [(+ (long scratch) (long i)) w g])))))))
@@ -425,7 +445,11 @@
      ["ui-page" "LDRXui's and LDRWui's offsets times 4096" ["LDRXui" "LDRWui"] #(reduce (fn [t r] (assoc-in t [:rows r 0 :params 'n] 4096)) % ["LDRXui" "LDRWui"]) nil]
      ["index-shift" "an X index shifted by 12 more" ["LDRXroX" "STRXroX"] (definition 'index-x '(shl u64 m (mul u32 (and u32 e 1) (add u32 sh 12)))) nil]
      ["pre-page" "LDRXpre's and STRXpre's offsets times 4096" ["LDRXpre" "STRXpre"]
-      #(-> % (assoc-in [:rows "LDRXpre" 0 :body 1] '(set t (ld T (add u64 b (mul u64 k 4096))))) (assoc-in [:rows "STRXpre" 0 :body 1] '(st T (add u64 b (mul u64 k 4096)) v))) nil]]))
+      #(-> % (assoc-in [:rows "LDRXpre" 0 :body 1] '(set t (ld T (add u64 b (mul u64 k 4096))))) (assoc-in [:rows "STRXpre" 0 :body 1] '(st T (add u64 b (mul u64 k 4096)) v))) nil]
+     ;; the vector registers and dc zva (§47.5)
+     ["qpair" "STPQi's first register stored in place of the second's" ["STPQi"] #(assoc-in % [:rows "STPQi" 0 :body 2] '(st T (add u64 p n) v)) nil]
+     ["dup" "a byte put in the lower half of the vector alone" ["DUPv16i8gpr"] #(assoc-in % [:rows "DUPv16i8gpr" 0 :body 1] '(set d (wide u64 b))) nil]
+     ["zva" "dc zva zeroes 32 bytes, not 64" ["SYSxt"] #(update-in % [:rows "SYSxt" 0 :body] (fn [b] (vec (drop-last 2 b)))) nil]]))
 
 (defn controls "[[NAME WHAT OK DETAIL] ...]: each mutant judged by the processor alone, which must differ, in the cell named." [t opts]
   (vec (for [[nm what insns change cell] mutants
