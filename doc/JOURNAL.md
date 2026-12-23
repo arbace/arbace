@@ -2237,3 +2237,19 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author:** three findings cured; 116 programs held to gcc -static. 130 link cases compiled ahead of time are equal to gcc's.
 - **Lua 5.4** (c-real-2-1223, in work) is byte for byte gcc's on ci, its Go, the core's Go, the flat evaluator, the native image and the amd64 executable.
 - **Owed at the final proofs:** C++'s essential check and Rust's own programs with this link (their runtimes are built once, at the final head).
+
+## 2026-12-23 17:07 UTC: Real programs as riscv64 machine code: zlib, and a program of floats (mach-real-riscv64-1223)
+
+- **What:** zlib 1.2.11's example and minigzip, compiled by the pinned clang, assembled and linked by Arbace's own assembler and linker with musl, lowered to the core and run: 14 cases, 139,192 bytes compared, none different. There is no riscv64 processor here, so the reference is Arbace's RISC-V emulator, which every summary names; the outputs also equal those of the same C on this host's processor. A program of floats (printf, strtod, libm, qsort, rounding modes, 128-bit products) is equal too, 3,305 bytes.
+- **What it needed:** ioctl, openat, readv, unlinkat, mremap, fcntl and clock_gettime handed on, each with its count of arguments and what it writes; an mremap to a fixed place traps by name. Each program that the flat judge runs has a directory of its own, so none leaves files in the checkout.
+- **Read by a non-author** (sixteen programs run): no unseen write and no wrong value.
+- **Judged:** the scoped rows of amd64 and riscv64, 0 failed; the compile check at the landing, 52 sources, 0 failed.
+- **Next:** longjmp, which Lua's errors need (mach-longjmp-1223, in work).
+
+## 2026-12-23 17:17 UTC: arm64's floating-point flags; a name has one spelling; Rust's trait selection (crs23-fpsr-1223, bound-diff-2-1223, rust-traits-1223)
+
+- **FPSR (arm64 machine code):** the cumulative exceptions of every float instruction are held as cells and kept only where the program, or a signal's handler through its frame, reads them; tininess is decided before rounding, as the Arm manual says. The judge now holds them to the processor instruction by instruction. On Lua the text grows by 19.5% where the flags are read. Read by a non-author; two of the reader's probes are rows.
+- **Names:** a name with half of a surrogate pair, or with U+FFFD, was given a spelling by three roads and read differently by two. Every road refuses it by name now: the kernel's reader and printer, the binary form, JavaScript's names, the evaluator's reader.
+- **A NaN with its sign** written by Haskell and read bit for bit by OCaml is among bound-diff's kept programs.
+- **Rust:** the front end assembles the candidates of a method as rustc's probe does: the traits in scope, a bound's or an object's own trait at its step, several bounds of one trait kept until the arguments decide, impls whose where clauses fail left out, std's private and unstable items hidden (`std_hidden.ae`, generated from the pinned rustc's metadata and bound to the interface it was made with). Two non-authors' readings, their findings cured; the known limits are named one by one in SPEC §15.5.
+- **Judged on the branches:** the scoped rows of the three processors, 0 failed; Rust's essential, its core files and the compile checks, 0 failed.
