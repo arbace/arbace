@@ -75,7 +75,7 @@
 ;; function machine by name, the rest raised). Queue 863's, each at its rule: init-designator, literal-room (cgo-inits.c),
 ;; opaque-store (cgo-agg-whole.c), overflow-narrow (cgo-overflow.c), vec-lane (cgo-vectors.c), block-static
 ;; (cgo-block-statics.c), do-continue, step-parallel (cgo-loops.c), classify-float, block-extern (cgo-builtins.c), arrow-step
-;; (cgo-arrows.c), addr-type (cgo-arrow-type.c), label-decl (cgo-local-labels.c), dead-tail (cgo-loops.c), reserved-head (cgo-names.c, the guard's). static-join,
+;; (cgo-arrows.c), nan-payload (c-nan-payload.c), operand-type (cgo-arrow-type.c, c-first-member.c, c-value-type.c), label-decl (cgo-local-labels.c), dead-tail (cgo-loops.c), reserved-head (cgo-names.c, the guard's). static-join,
 ;; static-raw, own-labels (cgo-own-names.c, refused before a run). §14.14's:
 ;; cx-go-mul (Go's own complex *), cx-part (a part written clears the other), cx-div-int (integer parts divided by the floating
 ;; formula), cx-truth (the real part's alone) in cgo-complex.c; case-default (cgo-case-block.c); array-read (cgo-nested.c);
@@ -199,11 +199,11 @@
 
 (defn- wide-const
   "The wide constant of value v at marker g (the checker's exact value ld when it has one), its bits the builder's
-  (const-node's): a package variable WTwty_N, shared by the program's functions."
-  [g v ld]
+  (const-node's; text them when they are at hand): a package variable WTwty_N, shared by the program's functions."
+  [g v ld & [text]]
   (let [w (or (:wide *ctx*) (machine! "a wide constant outside a program"))
         wty (wty-of g)
-        text (wide-text wty v ld)
+        text (or text (wide-text wty v ld))
         sym (or (get-in @w [:consts [wty text]])
                 (let [sy (symbol (str (name (wt-of g)) "_" (count (filter #(= wty (first %)) (keys (:consts @w))))))]
                   (swap! w assoc-in [:consts [wty text]] sy)
@@ -1478,18 +1478,29 @@
         hx (build/hex-of (build/units->bytes units esize))]
     (get (:strings *ctx*) [esize hx])))
 
+(defn- nan-value
+  "The quiet NaN of C type ct with the payload of a string literal's value s (__builtin_nan (\"0x1234\")): the builder's bits
+  (build.ae's nan-node), no constant of Go's folding; nil for a type of no such value. Fault (test/core/kernel/c-nan-payload.c):
+  nan-payload, the payload dropped."
+  [ct s]
+  (let [[units esize] (if (fault? "nan-payload") [[] 1] (:str s))
+        _ (when-not (= 1 esize) (machine! "a NaN of no string literal"))
+        [_ x bits] (#'build/nan-node (chk/unq ct) true (apply str (map #(char (bit-and (long %) 0xff)) units)))]
+    (case (gtype ct)
+      float64 {:e (list 'math/Float64frombits x) :g 'float64 :s []}
+      float32 {:e (list 'math/Float32frombits (bit-or 0x7f800000 (bit-and 0x7fffff (bit-shift-right (long x) 29)))) :g 'float32 :s []}
+      crt/Wide (wide-const 'crt/Wide Double/NaN nil bits)
+      nil)))
+
 (defn- nan-builtin
-  "A call of __builtin_nan, nanf or nanl (musl's NAN is __builtin_nanf (\"\")): the builder's constant, a quiet NaN of the
-  call's type (build.ae's builtin-call), its argument never evaluated (a string literal of no static); nil for another op."
-  [op]
+  "A call of __builtin_nan, nanf or nanl (musl's NAN is __builtin_nanf (\"\")) of the operands' values vs: the builder's constant, a
+  quiet NaN of the call's type with the string's payload (nan-value), its argument never evaluated (a string literal of no static); nil for
+  another op."
+  [op [s]]
   (when (= 'core.call (op-nm op))
     (let [a (attrs op)]
       (when (#{"__builtin_nan" "__builtin_nanf" "__builtin_nanl"} (get-in a [:c.sub [0] :builtin]))
-        (case (gtype (:c.type a))
-          float64 {:e '(math/Float64frombits 9221120237041090560) :g 'float64 :s []}
-          float32 {:e '(math/Float32frombits 2143289344) :g 'float32 :s []}
-          crt/Wide (wide-const 'crt/Wide Double/NaN nil)
-          nil)))))
+        (nan-value (:c.type a) s)))))
 
 (defn- reads-of
   "The symbols Go reads in form x: all but a plain assignment's target (x = e leaves x unused to Go; x += e and x++ read it)
@@ -1879,7 +1890,10 @@
       (#{"__builtin_inf" "__builtin_huge_val" "__builtin_infl" "__builtin_huge_vall" "__builtin_inff" "__builtin_huge_valf"} nm)
       (cond (= 'crt/Wide g) (wide-const g Double/POSITIVE_INFINITY nil) (wide-g? g) (machine! nm " of a wide type") :else (lit-val Double/POSITIVE_INFINITY g))
       (#{"__builtin_nan" "__builtin_nanl" "__builtin_nanf"} nm)
-      (cond (= 'crt/Wide g) (wide-const g Double/NaN nil) (wide-g? g) (machine! nm " of a wide type") :else (lit-val Double/NaN g))
+      (cond (not (contains? '#{float64 float32 crt/Wide} g)) (machine! nm " of a wide type")
+            ;; without a payload a constant, folded as one
+            (and (not= 'crt/Wide g) (zero? (long (or (ffirst (:str (first vs))) 0)))) (lit-val Double/NaN g)
+            :else (nan-value ct (first vs)))
       (= nm "__builtin_constant_p") (lit-val 0 'int32)
       (= nm "__builtin_prefetch") (prefetch-value vs)
       (= nm "__builtin_classify_type") (classify-value (first vs))
@@ -2035,7 +2049,7 @@
   (let [late (boolean (and (:c.late (attrs op)) ('#{num.arith num.cmp} (op-nm op)) (= 2 (count vs))))
         v (try (binding [*late* late]
                  (let [vs (if late (late-first vs) vs)]
-                   (or (nan-builtin op) (wide-folded op vs) (cx-folded op vs) (op-value* op vs))))
+                   (or (nan-builtin op vs) (wide-folded op vs) (cx-folded op vs) (op-value* op vs))))
                (catch arbace.lang.ExceptionInfo e
                  (if (and (:cgo/machine (ex-data e)) (not (:op (ex-data e))))
                    (throw (ex-info (str (.getMessage e) " (" (op-nm op) ")") {:cgo/machine true :op true}))
@@ -2045,7 +2059,10 @@
     (cond-> v
       ;; a real operand made complex: num.conv's alone, for the operator that takes it
       (and (map? v) (::real v) (not= 'num.conv (op-nm op))) (dissoc ::real)
-      (and (map? v) (nil? (:ct v)) ct) (assoc :ct ct))))
+      ;; a value's type is its operation's, never one an operand brought; a place keeps its own. `&u->cl.l` stands at u's own address,
+      ;; and with u's pointer type an arrow's step from it found u's member of the name (Lua's clLvalue(o)->p->is_vararg); `!p + q`,
+      ;; with p's, took !p for the pointer stepped
+      (and (map? v) ct (or (nil? (:ct v)) (not (or (:place v) (fault? "operand-type"))))) (assoc :ct ct))))
 
 (declare dyn-size! dyn-sizeof dyn-copy)
 (defn- var-val "The value of int64 variable sym (or a product of one)." [sym]
@@ -2238,9 +2255,7 @@
       flat.addr (let [p (first vs)]
                   (if-let [k (get (:args (:refs *ctx*)) (first (results op)))] (ref-address k p)
                   (case (:place p)
-                    ;; the pointer's type is the operand's, not that of the pointer its address was made from: &u->cl.l stands at u's
-                    ;; own address, and an arrow's step from it found u's member of the name (Lua's clLvalue(o)->p->is_vararg)
-                    :mem (cond-> (:addr p) (and ct (not (fault? "addr-type"))) (assoc :ct ct))
+                    :mem (:addr p)
                     ;; a function's address: its code's, as a function decayed (&f)
                     nil (if (:fn p) (fn-addr p) (machine! "an address-taken local"))
                     (machine! "an address-taken local"))))

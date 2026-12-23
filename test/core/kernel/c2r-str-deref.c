@@ -1,6 +1,7 @@
 /* A string literal dereferenced or stepped (c-real-1223; Lua 5.4.4's *LUA_PATH_SEP, `*";"`): its static's pointer, as an indexed
    one's, a program of bin/core-kernel c2r-sample, equal to ci's run. Refused by name before (pointer: a dereference of no
-   pointer, an offset of no pointer). C2R_FAULT str-deref: refused again. gcc 15.2.0, -O0 and -O2: the lines below. */
+   pointer, an offset of no pointer). C2R_FAULT str-deref: refused again. gcc 15.2.0, -O0 and -O2: the lines below.
+   c2r-run: equal */
 #include <stdio.h>
 #include <wchar.h>
 
