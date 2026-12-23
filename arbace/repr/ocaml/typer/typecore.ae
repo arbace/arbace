@@ -58,50 +58,57 @@
 (def ^:dynamic *self-coercion* "Typecore.self_coercion: the paths of the classes being defined (self coerced to them)" #{})
 
 (defn unify! [t1 t2 what]
-  (try (ty/unify t1 t2)
-       (catch arbace.lang.ExceptionInfo e
-         (if (:unify (ex-data e))
-           (type-error (str "This " what " has type " (ty/type-scheme-text t1) " but an expression was expected of type "
-                            (ty/type-scheme-text t2)))
-           (throw e)))))
+  (env/unify-else! t1 t2 #(str "This " what " has type " (ty/type-scheme-text t1) " but an expression was expected of type "
+                               (ty/type-scheme-text t2))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Constants
 
-(defn- parse-int
-  "Misc.Int_literal_converter over the runtime's parse_intnat: the literal s in a type of `bits` bits. A decimal one goes up to
-  max_int + 1, which is min_int (PR#4210), another radix's up to the unsigned maximum, negated in the type's width when signed;
-  past them OCaml's error, never a wrapped value."
-  [^String s bits type-name]
+;; An integer literal as ocamlc reads it (ocaml-5.5.0's utils/misc.ml Int_literal_converter over runtime/ints.c's parse_intnat, and
+;; caml_int64_of_string for int64): a literal with its own minus (an expression's or a pattern's -N, the parser's mkuminus) is read
+;; as it is; any other is read as -S and negated, so that max + 1 is allowed and wraps to the minimum (PR#4210). Decimal digits are
+;; signed (a magnitude up to 2^(n-1) behind the minus); 0x, 0o, 0b and 0u are unsigned (up to 2^n - 1, 2 x max + 1, wrapping on
+;; purpose: 0x7fffffffffffffff is -1 of int; int64's and nativeint's bounded by 64 bits alone). The value wrapped to the type's
+;; NBITS bits (int 63, int32 32, int64 and nativeint 64), or nil where ocamlc refuses the literal (Literal_overflow).
+;; OCAML_TYPER_MUTANT=hex-signed (int_literals_test.bash's control): the unsigned prefixes read as signed.
+(defn- int-literal [^String s nbits]
   (let [s (str/replace s "_" "")
-        neg (str/starts-with? s "-") s (if neg (subs s 1) s)
-        [radix digits] (cond (or (str/starts-with? s "0x") (str/starts-with? s "0X")) [16 (subs s 2)]
-                             (or (str/starts-with? s "0o") (str/starts-with? s "0O")) [8 (subs s 2)]
-                             (or (str/starts-with? s "0b") (str/starts-with? s "0B")) [2 (subs s 2)]
-                             :else [10 s])
-        n (java.math.BigInteger. ^String digits (int radix))
-        bits (long bits)
-        most (if (= radix 10) (.shiftLeft java.math.BigInteger/ONE (int (dec bits)))
-                 (.subtract (.shiftLeft java.math.BigInteger/ONE (int bits)) java.math.BigInteger/ONE))
-        sh (- 64 bits)]
-    (when (pos? (.compareTo n most))
-      (type-error (str "Integer literal exceeds the range of representable integers of type " type-name)))
-    (bit-shift-right (bit-shift-left (.longValue (if neg (.negate n) n)) sh) sh)))
+        own-minus (str/starts-with? s "-")
+        body (if own-minus (subs s 1) s)
+        pre (when (and (> (count body) 1) (= \0 (.charAt ^String body 0))) (Character/toLowerCase (.charAt ^String body 1)))
+        [radix digits signed] (case pre \x [16 (subs body 2) false] \o [8 (subs body 2) false] \b [2 (subs body 2) false]
+                                    \u [10 (subs body 2) false] [10 body true])
+        signed (or signed (= "hex-signed" (System/getenv "OCAML_TYPER_MUTANT")))
+        mag (java.math.BigInteger. ^String digits (int radix))
+        two (fn [k] (.shiftLeft java.math.BigInteger/ONE (int k)))]
+    (when (and (<= (.bitLength mag) 64)
+               (if signed (<= (.compareTo mag (two (dec nbits))) 0) (or (= nbits 64) (neg? (.compareTo mag (two nbits))))))
+      (let [m (.mod (if own-minus (.negate mag) mag) (two nbits))]
+        (.longValue (if (neg? (.compareTo m (two (dec nbits)))) m (.subtract m (two nbits))))))))
+
+(defn- int-constant [^String s nbits ty]
+  (or (int-literal s nbits)
+      (type-error (str "Integer literal exceeds the range of representable integers of type " ty))))
+
+;; Typecore.constant's Unknown_literal: a suffix no type has (0x is 0 with x, 1.5l)
+(defn- unknown-modifier [s m]
+  (type-error (str "Unknown modifier " m " for literal " s m)))
 
 (defn constant
   "Typecore.constant: [const type-fn]"
   [c]
-  (let [d (:pconst_desc c)]
+  (let [d (:pconst_desc c)
+        modifier (fn [] (let [x (d 2)] (cond (nil? x) nil (number? x) (char x) (string? x) (first x) :else x)))]
     (case (d 0)
-      :Pconst_integer (case (let [x (d 2)] (cond (nil? x) nil (number? x) (char x) (string? x) (first x) :else x))
-                        nil [[:int (parse-int (d 1) 63 "int")] ty/type-int]
-                        \l [[:int32 (parse-int (d 1) 32 "int32")] ty/type-int32]
-                        \L [[:int64 (parse-int (d 1) 64 "int64")] ty/type-int64]
-                        \n [[:nativeint (parse-int (d 1) 64 "nativeint")] ty/type-nativeint]
-                        (type-error (str "Unknown modifier " (d 2) " for literal " (d 1) (d 2))))
+      :Pconst_integer (case (modifier)
+                        nil [[:int (int-constant (d 1) 63 "int")] ty/type-int]
+                        \l [[:int32 (int-constant (d 1) 32 "int32")] ty/type-int32]
+                        \L [[:int64 (int-constant (d 1) 64 "int64")] ty/type-int64]
+                        \n [[:nativeint (int-constant (d 1) 64 "nativeint")] ty/type-nativeint]
+                        (unknown-modifier (d 1) (modifier)))
       :Pconst_char [[:char (int (d 1))] ty/type-char]
       :Pconst_string [[:string (d 1)] ty/type-string]
-      :Pconst_float [[:float (d 1)] ty/type-float])))
+      :Pconst_float (if (modifier) (unknown-modifier (d 1) (modifier)) [[:float (d 1)] ty/type-float]))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Environment helpers
@@ -380,24 +387,24 @@
       :Tpat_construct (let [c (d 1)
                             tyl (mapv build-as-type (d 2))
                             [targs tres] (instance-constructor c)]
-                        (dorun (map (fn [a t] (ty/unify a t)) targs tyl))
+                        (dorun (map (fn [a t] (unify! t a "pattern")) targs tyl))
                         tres)
       :Tpat_or (if-let [row (get d 3)]
                  ;; a #t pattern's row, open (its name lost as OCaml loses it: the scope check of update_level)
                  (let [r (ty/row-repr row)]
                    (ty/newty [:Tvariant (ty/create-row (:fields r) (ty/newvar) false (:fixed r) nil)]))
-                 (let [t1 (build-as-type (d 1)) t2 (build-as-type (d 2))] (ty/unify t2 t1) t1))
+                 (let [t1 (build-as-type (d 1)) t2 (build-as-type (d 2))] (unify! t2 t1 "pattern") t1))
       :Tpat_variant (ty/newty [:Tvariant (ty/create-row [[(d 1) (ty/rf-present (some-> (d 2) build-as-type))]] (ty/newvar) false nil nil)])
       :Tpat_record (let [ppl (into {} (map (fn [[l q]] [(:pos l) q]) (d 1)))
                          t (ty/newvar)]
                      (doseq [lbl (ty/label-all (first (first (d 1))))]
                        (let [[res arg _] (instance-label lbl)]
-                         (ty/unify t res)
+                         (unify! t res "pattern")
                          (if (and (not (:mut lbl)) (contains? ppl (:pos lbl)))
-                           (ty/unify (build-as-type (ppl (:pos lbl))) arg)
+                           (unify! (build-as-type (ppl (:pos lbl))) arg "pattern")
                            (let [[res' arg' _] (instance-label lbl)]
-                             (ty/unify arg arg')
-                             (ty/unify (:type p) res')))))
+                             (unify! arg arg' "pattern")
+                             (unify! (:type p) res' "pattern")))))
                      t)
       (:type p))))
 
@@ -453,7 +460,9 @@
                     (swap! vars conj [n id tv])
                     (mk [:Tpat_alias p id n tv] (:type p)))
       :Ppat_constant (let [[c tf] (constant (d 1))] (unify! (tf) expected "pattern") (mk [:Tpat_constant c] expected))
-      :Ppat_interval (type-pat env (char-or ((:pconst_desc (d 1)) 1) ((:pconst_desc (d 2)) 1) loc) expected vars)
+      :Ppat_interval (let [a (:pconst_desc (d 1)) b (:pconst_desc (d 2))]
+                       (when-not (= :Pconst_char (a 0) (b 0)) (type-error "Only character intervals are supported in patterns."))
+                       (type-pat env (char-or (a 1) (b 1) loc) expected vars))
       :Ppat_tuple (let [ps (d 1)
                         ts (mapv (fn [_] (ty/newvar)) ps)]
                     (unify! (ty/newty [:Ttuple (mapv (fn [[l _] t] [l t]) ps ts)]) expected "pattern")
