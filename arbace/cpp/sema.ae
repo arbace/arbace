@@ -3363,7 +3363,8 @@
                     (loop [s (:parent scope)] (cond (nil? s) false (identical? (:names s) (:names home)) true :else (recur (:parent s))))))
              scope home)
         k (case (:kind n) "CXXConstructorDecl" :ctor "CXXDestructorDecl" :dtor "CXXConversionDecl" :conv (if cid :method :fn))
-        qt (get-in n [:type :qualType])
+        ;; (cpp-diff-1223: a return type the parser deduced as a closure's is spelled so, no type's name: auto, deduced here)
+        qt (let [q (get-in n [:type :qualType])] (if (checking?) q (some-> q (str/replace #"^\(lambda at [^()]*\)(?=\s*\()" "auto"))))
         ;; (a trailing return type's decltype names the parameters: `-> decltype(make_move_iterator(__it.base()))`;
         ;; they are in its scope, [basic.scope.param]; G4)
         tscope (fn-type-scope rs n)
@@ -9933,7 +9934,7 @@
       (= from to) e
       (abi/void? to) (cast-node e :void to)
       (= :bool (abi/bn to)) (cast-node e :to-bool to)
-      (and (abi/integral? from) (abi/integral? to)) (if (= (abi/llvm-type from) (abi/llvm-type to)) (cast-node e :noop to) (cast-node e :int to))
+      (and (abi/integral? from) (abi/integral? to)) (if (= (abi/llvm-type from true) (abi/llvm-type to true)) (cast-node e :noop to) (cast-node e :int to))
       (and (abi/integral? from) (abi/floating? to)) (cast-node e :int->fp to)
       (and (abi/floating? from) (abi/integral? to)) (cast-node e :fp->int to)
       (and (abi/floating? from) (abi/floating? to)) (do (when-not explicit? (fp-rank-pedwarn! e from to)) (cast-node e :fp to))
@@ -10669,7 +10670,10 @@
                            nreq (- (count ps) (count (filter some? (take-last (count ps) (concat (repeat (count ps) nil) (:defaults f))))))
                            n (count args)]
                      :when (and (>= n nreq) (or (<= n (count ps)) (:va (:ty f))) (trailing-ok? f) (or (not (and obj (:xobj-static f))) xo))
-                     :let [convs (map-indexed (fn [i a] (if (< i (count ps)) (ics a (nth ps i)) {:rank 4})) args)
+                     :let [convs (map-indexed (fn [i a] (cond (< i (count ps)) (ics a (nth ps i))
+                                                              ;; (a braced list has no conversion to the ellipsis, [over.ics.list]/1: cpp-diff-1223)
+                                                              (and (not (checking?)) (= :init-list (:op a))) nil
+                                                              :else {:rank 4})) args)
                            ;; the implicit object parameter: a const method takes a const object, a non-const prefers a non-const one
                            oc (cond
                                 (and obj (:cls f) (not (:static f)) (not= :ctor (:kind f)))
@@ -12888,7 +12892,10 @@
                                                                                (not= :init-list (:op (first items))))))))] (vec (map-indexed (fn [i s]
                                             ;; (the native parser's semantic list holds a default member initializer's
                                             ;; place as CXXDefaultInitExpr, :default-init: the member's own initializer)
-                                            (if (and (< i (count items)) (not= :default-init (:op (nth items i))))
+                                            ;; (cpp-diff-1223: a member with an initializer of its own that a designated list
+                                            ;; passes over takes it, [dcl.init.aggr]/5: `A{.x = 1, .z = 2}`'s y)
+                                            (if (and (< i (count items)) (not= :default-init (:op (nth items i)))
+                                                     (not (and (not (checking?)) (= :value-init (:op (nth items i))) (:init (:field s)))))
                                               (cond-> (do ;; (cpp-diag-b: C++98's braced scalar member, as an array's element)
                                                           (when (and (checking?) (< (long *cxx-year*) 11) (abi/scalar? (abi/unq (:ty s)))
                                                                      (= :init-list (:op (nth items i))))
@@ -13599,7 +13606,7 @@
     (fail :conversion "cannot convert a vector to 'bool' implicitly"))
   ;; (cpp-1123, the checker: a scoped enumeration has no implicit conversion to bool, so no contextual one, [conv.bool],
   ;; [dcl.enum]/10 with [conv]/4: GCC's "could not convert 'y' from 'Col' to 'bool'"; cpp0x/scoped_enum_examples.C)
-  (when (and (checking?) (abi/enum? (abi/unq (:ty e))) (:scoped (abi/enm (:id (abi/unq (:ty e))))))
+  (when (and (abi/enum? (abi/unq (:ty e))) (:scoped (abi/enm (:id (abi/unq (:ty e))))))
     (fail :conversion "cannot convert '" (:name (abi/enm (:id (abi/unq (:ty e))))) "' to 'bool' implicitly"))
   ;; (cpp-rind, the checker: a void expression has no conversion to bool, [conv]/1, [expr.type]: GCC's "could not convert
   ;; '<statement>' from 'void' to 'bool'", a statement expression ending in a statement or a throw-expression as a condition;
@@ -13659,7 +13666,35 @@
       (and (abi/ptr? lt) (abi/ptr? rt)) {:op :cmp3 :l a :r (convert-scalar b lt false) :ct lt :ty (ordering-type "strong_ordering") :cat :pr}
       :else (fail :operator "<=> of " (pr-str lt) " and " (pr-str rt)))))
 
+;; cpp-diff-1223: the code generator had judged few operands, so that a requirement, `requires { x++; }` of a const int or `x % 2` of
+;; a double, was satisfied that is not, and the wrong branch or overload taken
+(def ^:dynamic *in-requirement* false)
+
+(defn- gen-operands!
+  "The operands of types `lt` and `rt` a built-in binary operator takes ([expr.mul] to [expr.or]), or a refusal; `compound`: E1 op= E2's."
+  [o l r compound]
+  (when-not (checking?)
+    (let [r (rv r) l0 l l (rv l) lt (abi/unq (:ty l)) rt (abi/unq (:ty r))
+          kind (fn [t e] (cond (abi/enum? t) (if (:scoped (abi/enm (:id t))) :scoped :int) (abi/ptr? t) :ptr (abi/mptr? t) :mptr (= :nullptr (abi/bn t)) :null
+                               (not (abi/arith? t)) nil (abi/floating? t) :fp :else :int))
+          a (kind lt l) b (kind rt r)
+          num? #{:int :fp} zero? (fn [e] (and (= :int (:op e)) (null-constant? e)))]
+      (when (and a b
+                 (or (not (cond (#{"*" "/"} o) (and (num? a) (num? b))
+                                (#{"%" "&" "|" "^" "<<" ">>"} o) (= :int a b)
+                                (= "+" o) (or (and (num? a) (num? b)) (= [:ptr :int] [a b]) (and (not compound) (= [:int :ptr] [a b])))
+                                (= "-" o) (or (and (num? a) (num? b)) (= [:ptr :int] [a b]) (and (not compound) (= :ptr a b)))
+                                (#{"<" ">" "<=" ">="} o) (or (and (num? a) (num? b)) (= :ptr a b) (and (= :scoped a b) (= lt rt)))
+                                (#{"==" "!="} o) (or (and (num? a) (num? b)) (and (= :scoped a b) (= lt rt))
+                                                     (and (#{:ptr :mptr :null} a) (or (#{:ptr :mptr :null} b) (zero? r)))
+                                                     (and (#{:ptr :mptr :null} b) (zero? l)))
+                                :else true))
+                     (and compound (abi/enum? lt))
+                     (and compound *in-requirement* (:c (:ty l0)))))
+        (fail :type "invalid operands to binary " o)))))
+
 (defn- builtin-binop [o l r]
+  (gen-operands! o l r false)
   (let [lt (:ty (rv l)) rt (:ty (rv r))]
     ;; (cpp-read-indep, the checker: [expr.eq]/2-4 and [expr.arith.conv]: std::nullptr_t takes part in no arithmetic, and is
     ;; compared for equality only with a pointer, a pointer to member, another std::nullptr_t or a null pointer constant: GCC's
@@ -13754,6 +13789,10 @@
                           :else false)]
             (when bad (fail :ptr-cmp "comparison between distinct pointer types lacks a cast"))))
         (cond
+          ;; (cpp-diff-1223: std::nullptr_t against a null pointer constant, [expr.eq]/3, equal)
+          (and (not (checking?)) (#{"==" "!="} o) (not (or (abi/ptr? lt) (abi/ptr? rt) (abi/mptr? lt) (abi/mptr? rt)))
+               (or (= :nullptr (abi/bn (abi/unq lt))) (= :nullptr (abi/bn (abi/unq rt)))))
+          {:op :cmp :o o :l (convert-scalar l (abi/ptr abi/void) false) :r (convert-scalar r (abi/ptr abi/void) false) :ct (abi/ptr abi/void) :ty abi/bool* :cat :pr}
           (or (abi/mptr? lt) (abi/mptr? rt))
           (let [pt (abi/unq (if (abi/mptr? lt) lt rt))
                 ;; (cpp-sema-rest (2), the checker: [expr.eq]/4 with [expr.type]/5, two pointers to members of one member type
@@ -13856,6 +13895,7 @@
   (cond
     (abi/class? (abi/unq (:ty l))) (right-first (operator-call ctx "=" [l r]))
     :else (do (when-not (lv? l) (fail :assign "assignment to an rvalue"))
+              (when (and *in-requirement* (not (checking?)) (:c (:ty l))) (fail :assign "assignment of a const object"))
               ;; (queue 602, the checker: [expr.assign]/1, a built-in assignment's left operand a modifiable lvalue: an xvalue
               ;; of scalar type none, GCC's "using rvalue as lvalue", cpp0x/rv-lvalue-req.C's declval<int>() = ...)
               (when (and (checking?) (= :xv (:cat l)) (not (abi/class? (abi/unq (:ty l))))) (fail :assign "assignment to an rvalue (an xvalue)"))
@@ -13910,6 +13950,7 @@
   (when (and (checking?) (#{:xv :pr} (:cat l)) (some? (:ty l)) (not (abi/class? (abi/unq (:ty l)))))
     (fail :assign "assignment to an rvalue (a compound assignment's)"))
   (cx-read-only! l nil ctx)
+  (gen-operands! o l r true)
   (let [lt (abi/unq (:ty l)) r (rv r)]
     (if (abi/ptr? lt)
       {:op :cassign :o o :l l :r (convert-scalar r abi/long* false) :ct lt :ty (:ty l) :cat :lv :ptr true}
@@ -17433,7 +17474,8 @@
     ;; generator's int kept)
     "CharacterLiteral" {:op :int :v (long (:value n))
                         :ty (let [qt (get-in n [:type :qualType] "char")]
-                              (or (when (checking?) ({"wchar_t" (abi/b :wchar) "char8_t" (abi/b :char8) "char16_t" (abi/b :char16) "char32_t" (abi/b :char32)} qt))
+                              (or ;; ([lex.ccon]/1-5; cpp-diff-1223: the code generator's too, `f(L'a')` had been f(int))
+                                  ({"wchar_t" (abi/b :wchar) "char8_t" (abi/b :char8) "char16_t" (abi/b :char16) "char32_t" (abi/b :char32)} qt)
                                   (int-type-of qt)))
                         :cat :pr}
     ;; a type trait's value (G4: the headers' __is_constructible(T, Args...)), its text evaluated by the templates' hook
@@ -17660,7 +17702,7 @@
                                                                                           (re-find #"^codegen: a scope of a non-class" (str (ex-message e)))))
                                                                    false (throw e))))
                                         "NestedRequirement" (constraint-satisfied? (:scope c) (first (:inner r)))
-                                        (let [x (binding [*cx-requirement* (checking?)] (analyze c (first (:inner r))))]
+                                        (let [x (binding [*cx-requirement* (checking?) *in-requirement* true] (analyze c (first (:inner r))))]
                                           (cond
                                             ;; (CX12, CP281 (a): a compound requirement's return-type-requirement,
                                             ;; [expr.prim.req.compound]/1.3: the type-constraint's immediately-declared
@@ -17829,6 +17871,10 @@
           (when (and (class-operand? e) (= o "&") (not (checking?))) (operator-call ctx o [e]))
           (when (and (class-operand? e) (not= o "&")) (operator-call ctx o (if (and (#{"++" "--"} o) (:isPostfix n)) [e {:op :int :v 0 :ty abi/int* :cat :pr}] [e])))
           (when (class-operand? e) (no-operator! ctx o [e]))
+          ;; (cpp-diff-1223, the code generator: a class operand by its one conversion function, [over.built]: `+[](int x) { ... }`)
+          (when (and (not (checking?)) (#{"+" "-" "~" "*"} o) (abi/class? (abi/unq (:ty e))))
+            (let [x (class->scalar ctx e)]
+              (when-not (abi/class? (abi/unq (:ty x))) (analyze ctx {:kind "UnaryOperator" :opcode o :inner [(typed-node x)]}))))
           (case o
             "&" (cond ;; (cpp-sema-rest5, the checker: [expr.prim.id.general]/2 with [expr.ref]/6.3.2 and [expr.unary.op]/3-4 (C++23):
                       ;; a member function named through an object -- `s.f`, or `f` alone, transformed into (*this).f -- is
@@ -17883,6 +17929,11 @@
                             ;; forbidden")
                             (when (and (checking?) (= :bool (abi/bn (abi/unq (:ty e)))) (or (= o "--") (>= (long *cxx-year*) 17)))
                               (fail :bool-incdec "use of an operand of type 'bool' in 'operator" o "' is forbidden" (when (= o "++") " in C++17")))
+                            (when-not (checking?)
+                              (let [t (abi/unq (:ty e))]
+                                (when (or (abi/enum? t) (abi/class? t) (= :nullptr (abi/bn t)) (and (= :bool (abi/bn t)) (or (= o "--") (>= (long *cxx-year*) 17)))
+                                          (and *in-requirement* (:c (:ty e))))
+                                  (fail :type "wrong type argument to " o))))
                             {:op :incdec :o o :post (boolean (:isPostfix n)) :e e :ty (abi/unq (:ty e)) :cat (if (:isPostfix n) :pr :lv)})
             "!" {:op :not :e (to-bool e) :ty abi/bool* :cat :pr}
             ;; GNU's __real__ and __imag__ of a complex glvalue: the part's glvalue (cpp-s3); of a real operand, the
@@ -17898,7 +17949,9 @@
                             ;; (cpp-diag-b, 2026-11-22: [expr.unary.op]/7-10: unary + takes an arithmetic, unscoped enumeration or
                             ;; pointer operand, unary - an arithmetic or unscoped enumeration one, ~ an integral or unscoped
                             ;; enumeration one: GCC's "wrong type argument to unary minus", "to bit-complement")
-                            (when (checking?)
+                            (do
+                              (when (and (not (checking?)) (abi/enum? (abi/unq (:ty r))) (:scoped (abi/enm (:id (abi/unq (:ty r))))))
+                                (fail :unary-type "wrong type argument to unary " o))
                               (let [t (abi/unq (:ty r)) en (and (abi/enum? t) (not (:scoped (abi/enm (:id t)))))]
                                 (when (and (cx-sure-scalar? t)
                                            (case o
@@ -19510,10 +19563,11 @@
         ;; elements in scalar initializer", a false error: asan/pr117845.C; elements of different types or no <initializer_list>
         ;; left to the deduction below, the refusal over auto unreported as before)
         _ (when (and (checking?) pre (= :init-list (:op pre)) (= :auto (:k t)) (not (header-node? n))) (cx-il-header!))
-        il (when (and (checking?) pre (= :init-list (:op pre)) (= :auto (:k t)) (seq (:items pre)))
+        ;; (cpp-diff-1223: the code generator's too, but not for `auto x{a}`)
+        il (when (and pre (= :init-list (:op pre)) (= :auto (:k t)) (seq (:items pre)) (or (checking?) (not= "list" (:init n))))
              (let [ts (distinct (map #(abi/unq (:ty (rv %))) (:items pre)))
                    te (first (filter #(= :tmpl (:e %)) (lookup-qualified *root* ["std" "initializer_list"] true)))]
-               (when (and (= 1 (count ts)) te (not (abi/class? (first ts))) (not= :init-list (:k (first ts))))
+               (when (and (= 1 (count ts)) te (or (not (checking?)) (not (abi/class? (first ts)))) (not= :init-list (:k (first ts))))
                  (cond-> ((:instantiate-class @hooks) (:id te) [(first ts)]) (:c t) (assoc :c true) (:v t) (assoc :v true)))))
         t0 t
         _ (when (and (checking?) pre (= :init-list (:op pre)) (= :auto (:k t)) (not il)) (cx-il-deduce-mixed! pre))
