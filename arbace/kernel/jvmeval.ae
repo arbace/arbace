@@ -60,6 +60,8 @@
 
 (defn- refuse [fam & msg] (throw (ex-info (apply str msg) {:core/jvm-eval fam})))
 
+(declare box-of)
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the counts: {[FAMILY :lowered|:refused] N}
 
@@ -503,6 +505,48 @@
   (when (and *hier* (not (ctl? "jvm-link")))
     (field-link (owner-of (:member a)) (name-of (:member a)) (:desc a) (boolean (:static a)))))
 
+(defn- simple-type ^String [^String d]
+  (cond (contains? kind-ty d) (external-name d)
+        (= d "V") "void"
+        (str/starts-with? d "[") (str (simple-type (subs d 1)) "[]")
+        :else (let [n (subs d 1 (dec (count d)))] (subs n (inc (.lastIndexOf n "/"))))))
+
+(defn- mh-invoke!
+  "MethodHandle.invoke or invokeExact on handle mh with arguments xs (the stack's values) of the call site's descriptor desc:
+  invokeWithArguments of the arguments in their boxes, its result cast to desc's return type; invoke's handle first asType'd
+  to desc's type (its conversions); invokeExact first requires the handle's type to be desc's, else WrongMethodTypeException (HotSpot's
+  message; the control jvm-mh-exact: no such check). A10's review, a MEDIUM."
+  [mh nm desc xs]
+  (let [[ps r] (parse-desc desc)
+        _ (when-not (= (count ps) (count xs)) (refuse :lower "MethodHandle." nm " of " (count xs) " arguments for " desc))
+        _ (when (and (= nm "invokeExact") (not (ctl? "jvm-mh-exact")))
+            (let [t (call [mh] "java.lang.invoke.MethodHandle/type" "()Ljava/lang/invoke/MethodType;" :virtual)
+                  ok (call [(sconst desc) (call [t] "java.lang.invoke.MethodType/toMethodDescriptorString" "()Ljava/lang/String;" :virtual)]
+                           "java.lang.String/equals" "(Ljava/lang/Object;)Z" :virtual)]
+              (if! ok
+                   (fn [] nil)
+                   (fn [] (term 'dc.abort [(emit 'obj.new [(call [(call [(sconst "handle's method type ")
+                                                                      (call [t] "java.lang.invoke.MethodType/toString" "()Ljava/lang/String;" :virtual)]
+                                                                     "java.lang.String/concat" "(Ljava/lang/String;)Ljava/lang/String;" :virtual)
+                                                               (sconst (str " but found (" (str/join "," (map simple-type ps)) ")" (simple-type r)))]
+                                                              "java.lang.String/concat" "(Ljava/lang/String;)Ljava/lang/String;" :virtual)]
+                                                 :attrs {:member "java.lang.invoke.WrongMethodTypeException/<init>" :desc "(Ljava/lang/String;)V"})]
+                                :attrs {:tag "jvm"})))))
+        ;; invoke: the handle as asType of the call site's type (its conversions: a widening, a box, a cast), as the JVM's invoke
+        mh (if (= nm "invoke")
+             (let [ld (call [(emit 'core.const [] :attrs {:class (:class *m*)})] "java.lang.Class/getClassLoader" "()Ljava/lang/ClassLoader;" :virtual)
+                   t (call [(sconst desc) ld] "java.lang.invoke.MethodType/fromMethodDescriptorString"
+                           "(Ljava/lang/String;Ljava/lang/ClassLoader;)Ljava/lang/invoke/MethodType;" :static)]
+               (call [mh t] "java.lang.invoke.MethodHandle/asType" "(Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/MethodHandle;" :virtual))
+             mh)
+        arr (emit 'obj.array-new (mapv (fn [x d] (to-box x d)) xs ps) :attrs {:class "java.lang.Object"})
+        v (call [mh arr] "java.lang.invoke.MethodHandle/invokeWithArguments" "([Ljava/lang/Object;)Ljava/lang/Object;" :virtual)]
+    (count! (str "MethodHandle." nm) :lowered)
+    (cond (= r "V") nil
+          (contains? kind-ty r) (from-box (emit 'obj.cast [v] :attrs {:class (box-of r)}) r)
+          (= r "Ljava/lang/Object;") v
+          :else (emit 'obj.cast [v] :attrs {:class (if (str/starts-with? r "[") (cname r) (cname (subs r 1 (dec (count r)))))}))))
+
 (defn- lower-op!
   "One operation of a block, not its terminator."
   [o]
@@ -549,6 +593,12 @@
                  (cond
                    (= "<init>" (name-of member))
                    (init! recv member (enum-desc (owner-of member) desc) as)
+                   ;; the signature-polymorphic methods (JVMS 2.9.3): MethodHandle's invoke and invokeExact lowered (mh-invoke!),
+                   ;; VarHandle's refused by name (A10's review, a MEDIUM: an AbstractMethodError at the call)
+                   (and (= "java.lang.invoke.MethodHandle" (owner-of member)) (#{"invoke" "invokeExact"} (name-of member)))
+                   (put! (mh-invoke! (v! recv) (name-of member) desc (mapv v! args)))
+                   (= "java.lang.invoke.VarHandle" (owner-of member))
+                   (refuse :var-handle "VarHandle." (name-of member) ": a signature-polymorphic method")
                    ;; resolution first, from the owner the instruction names (JVMS 5.4.3.3, 5.4.3.4)
                    (and *hier* (contains? *hier* (owner-of member)) (not (resolves? (owner-of member) (str (name-of member) desc))))
                    (when-let [v (no-such-method! (owner-of member) (name-of member) desc)] (put! v))
@@ -667,6 +717,17 @@
       :else (let [v (if (i-kinds f) (norm-i v) v) ft (kind-ty f) tt (kind-ty to)]
               (if (= ft tt) v (emit 'num.conv [v] :attrs {:from ft :ty tt}))))))
 
+(defn- inst-cast
+  "A SAM argument v of erased type sd cast to its instantiated type id, as LambdaMetafactory's class casts it before the
+  implementation's call (a raw call of the wrong type: ClassCastException; A10's review, a MEDIUM): a reference to its class,
+  a primitive's from its box's; v as it is where the two are one or sd is a primitive. The control jvm-lambda-cast: no cast."
+  [v ^String sd ^String id]
+  (if (or (= sd id) (contains? kind-ty sd) (ctl? "jvm-lambda-cast"))
+    v
+    (emit 'obj.cast [v] :attrs {:class (cond (contains? kind-ty id) (box-of id)
+                                             (str/starts-with? id "[") (cname id)
+                                             :else (cname (subs id 1 (dec (count id)))))})))
+
 (defn- lambda!
   "LambdaMetafactory's call site: an obj.closure of a lambda class of the unit's (§24.22), its region calling the
   implementation with the captured values vs and the SAM's arguments."
@@ -686,7 +747,7 @@
         rg (region (into (or cargs []) ps)
                    (fn []
                      (let [actuals (concat (if cargs (map (fn [c cd] [(from-box c cd) cd]) cargs cap-ds) (map vector vs cap-ds))
-                                           (map (fn [p sd id] [(from-box p sd) id]) ps sps ips))
+                                           (map (fn [p sd id] [(inst-cast (from-box p sd) sd id) id]) ps sps ips))
                            recv? (#{5 7 9} (long kind))
                            [recv actuals] (if recv? [(first actuals) (rest actuals)] [nil actuals])
                            _ (when-not (= (count actuals) (count mps)) (refuse :indy "a lambda of arity " (count actuals) " for " mdesc))
@@ -1202,7 +1263,9 @@
    "pkg-private" {:fixture "pk.ae" :entry ["m1.Pk" "run" [] []]}
    "linkage" {:fixture "md.ae" :entry ["Md" "run" [] []]}
    "depth" {:fixture "md.ae" :entry ["Md" "depth" [] []]}
-   "forname" {:fixture "fn.ae" :entry ["Fn" "run" [] []]}})
+   "forname" {:fixture "fn.ae" :entry ["Fn" "run" [] []]}
+   "lambda-cast" {:fixture "lam.ae" :entry ["Lr" "run" [] []]}
+   "method-handles" {:fixture "mh.ae" :entry ["Mr" "run" [] []]}})
 
 (def fixtures-dir "test/core/kernel/jvm_eval")
 
@@ -1542,7 +1605,11 @@
    ;; javaklass: conflicting defaults not noted (JVMS 5.4.6)
    "klass:conflict" ["linkage" "MI1.m,MI1.m"]
    ;; javaklass: no initialization for Class.forName (jrt's ClassInfo.Init unset)
-   "klass:forname" ["forname" "|C"]})
+   "klass:forname" ["forname" "|C"]
+   ;; no cast of a lambda's SAM argument to the instantiated type
+   "jvm-lambda-cast" ["lambda-cast" "body,body,bodyI,bodyI"]
+   ;; invokeExact with no check of the handle's type
+   "jvm-mh-exact" ["method-handles" "42,42,"]})
 
 (defn judge
   "The routes' result lines (\"result PROGRAM ROUTE VALUE\") judged: each program's core result against its expected one and

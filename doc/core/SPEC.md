@@ -26788,6 +26788,14 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
 - **invokeinterface on a receiver not of the interface**: IncompatibleClassChangeError (a null one's NullPointerException first);
 - **a synchronized method** (ACC_SYNCHRONIZED, its flags alone): the receiver's or the class's monitor, entered before the body, exited
   at each return and when an exception leaves (JVMS 2.11.10);
+- **a lambda's argument cast** (A10's review, a MEDIUM): LambdaMetafactory's class casts each SAM argument to the instantiated
+  method type's before calling the implementation, so a raw call with an argument of the wrong type throws ClassCastException
+  (`inst-cast`: a reference to its class, a primitive's from its box's), where the body ran;
+- **MethodHandle's invoke and invokeExact** (JVMS 2.9.3; A10's review, a MEDIUM: an AbstractMethodError at the call): lowered as
+  `invokeWithArguments` of the arguments in their boxes, the result cast to the call site's return type; `invoke`'s handle first
+  `asType`'d to the call site's type (`MethodType.fromMethodDescriptorString` with the class's loader), as the JVM's invoke;
+  `invokeExact` first requires the handle's type to be the call site's, else WrongMethodTypeException (`handle's method type T
+  but found T'`). VarHandle's signature-polymorphic methods are refused by name (`var-handle`);
 - **Class.forName initializes** (JLS 12.4.1; A10's review, H4): jrt's Class.forName runs a class's `ClassInfo.Init`, which the
   host set only through a static field (`addStatic`), so a program's class with a static block and no static field was never
   initialized by it (`Class.forName("P34$Lb")` printed nothing). The class maker sets it for every class (`Compiler$CFGo.setInit`:
@@ -26837,7 +26845,8 @@ Plain49, J; test/bytecode/check.ae's entries), whose results are the JDK's (test
 test/core/kernel/jvm_eval/ (`mon`: an exception out of a synchronized block, `locals`: the local a handler sees, `uninit`: an object of
 the world uninitialized across a branch; `kw`: the frozen compiler's KeywordInvokeSite and ReflectorCallSite sites; `a4-sync`, `a4-bools`,
 `a4-consts`, `a4-five`: A4's review's rows, a4r.ae's comment; `boxes`: a boolean, char, byte or short leaving the stack for a reference,
-box.ae's comment; `int-labels`: typeSwitch's int labels, sw.ae's comment; `pkg-private`: JVMS 5.4.5's selection, pk.ae's comment; `linkage`: classes compiled apart, md.ae's comment; `forname`: Class.forName's initialization, fn.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
+box.ae's comment; `int-labels`: typeSwitch's int labels, sw.ae's comment; `pkg-private`: JVMS 5.4.5's selection, pk.ae's comment; `linkage`: classes compiled apart, md.ae's comment; `forname`: Class.forName's initialization, fn.ae's comment; `lambda-cast`: a raw call of a lambda,
+lam.ae's comment; `method-handles`: MethodHandle's invoke and invokeExact, mh.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
 confirmed by the JDK on the main host (java 26, `-Xverify:all`) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
@@ -26859,6 +26868,8 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-link` | the linkage checks of a call's and a field's instruction left out | linkage | `Ms.f,Mi.g,Mp.h` |
 | `klass:conflict` | javaklass: conflicting defaults not noted (one of them called) | linkage | `MI1.m,MI1.m` |
 | `klass:forname` | javaklass: no initialization for Class.forName | forname | `\|C` |
+| `jvm-lambda-cast` | a lambda's SAM argument not cast to the instantiated type | lambda-cast | `body,body,bodyI,bodyI` |
+| `jvm-mh-exact` | invokeExact with no check of the handle's type | method-handles | `42,42,` |
 | `jvm-jar-calls` | one line of `--jar-calls`' output changed (case 37's) | jar-calls.edn (§49.6) | the case, 37 |
 
 ### 49.4 The judges on stage 0
