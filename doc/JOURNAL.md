@@ -2289,3 +2289,30 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Its limits:** the random programs caught none of fold's and sink's planted faults; hand-written shapes do. A generator with those shapes is the next piece (passes-diff-2).
 - **The measure:** all passes together take a third of the operations off the two longer texts and win 24 % and 15 % natively, nothing on the third. The passes stay off by default until the final proofs.
 - **Read by a non-author,** three findings and three notes cured. Not run on amd64 yet: the kept check is in passes-sample.
+
+## 2026-12-23 18:18 UTC: OCaml's typer refuses what ocamlc refuses (oi-typer-1223)
+
+- **What was wrong:** the typer accepted programs that ocamlc 5.5.0 refuses, and refused some that it accepts: a class against its specification, a functor's classes at its instances, named type variables shared by a definition, the scope of `(type a)`, recursive aliases, a method's own variables. Such a wrong program ran here in silence.
+- **Cured by the rule of OCaml's own typer,** each case judged by ocamlc's verdict and signature. Of the review's 177 programs 9 wrong ones are now refused, 7 right ones accepted, 4 signatures corrected, none lost; of 116 new ones 28, 11 and 3, none lost. What ocamlc still refuses and this typer accepts is named in doc/ocaml/TYPER.md, sections 32 and 33: thirteen cases.
+- **No false refusal seen:** the standard library's 71 units have the same Lambda as before, byte for byte; the other libraries' 131 units build; 79 samples and 257 programs of OCaml's testsuite show no new refusal.
+- **A new weekly step,** ocaml-typer-repros: 69 programs, no toolchain. Its duration in the gate is not measured.
+- **Read by a non-author.** Open, older than this branch: a class whose parameter is its own self type overflows the stack at `new` (a right program refused), and the name `'_a` is accepted. Owed to the final proofs: the opam libraries and ocaml-ppx-expect.
+- **Correction to the entry of 18:14 UTC on passes-diff-1223:** "86 texts" is wrong. 64 texts went through every route, 18 of the 53 arm64 ones also natively, two more units through the planted faults only, and pass-spin adds its four cases.
+
+## 2026-12-23 18:20 UTC: longjmp in machine code as the processor does it; the lowering of a large executable reads its functions once (mach-longjmp-1223, mach-read-1223)
+
+- **What was wrong:** a function that leaves by an address that isn't its own call's (longjmp, a signal handler's exit by siglongjmp) was refused, or in a few shapes lowered wrongly: what the abandoned functions had saved was not taken back, or taken back where nobody had written it.
+- **The rule now:** a landing belongs to the activation that set it, found by the entry's stack pointer. After such an exit only what the callee may have written is taken back, by a mark that the leaving function sets. The exceptions and rounding modes at a landing are those the jump left. The x87 stack is asked for what the landing's text takes; where it isn't there, a trap by name. SPEC §44.14.
+- **Judged:** rows with controls on the three processors, 22 for riscv64, 39 for amd64, 16 for arm64, and 194 rows of signals, x87, flags and read-wrap after the merge. A non-author's 16 programs in 25 builds on amd64: 20 equal the processor, five trap by name. Both of its findings (a crash of the lowering, a silent wrong value) are cured.
+- **A named limit:** a handler's own stack that lies inside a frame of the program traps although the processor goes on.
+- **mach-read:** finding the functions of static Lua (65,104 instructions) read some places eighteen times over. Each is now read once, unless a place it asked about became an entry: 290 s to 121 s. No lowered text changes: 87, 103 and 60 programs are the same. What grows faster than the text in the later phases is not cured yet.
+- **Read by non-authors:** mach-longjmp twice by one agent, mach-read by mach-longjmp's author. Its reviewer asked for Lua lowered whole before the landing; that run has not begun (it waits for memory) and is owed, its result in a later entry. Main traps at the errors of Lua today, so nothing that ran is lost.
+
+## 2026-12-23 18:28 UTC: Native code that gives way to another thread or a handler finds memory and its own state as they are now (native-yield-1223); two small cures
+
+- **Two faults of the native runtime,** in arbace.coreflat/native.ae's `run`, both silent. After a yield the windows on memory were not set again, so another thread's munmap, mprotect or brk was not seen: a spin on a flag never ended, a store landed in a read-only page. And the thread's state wasn't published at a yield, so a signal handler's frame lay over the locals of the function it had interrupted.
+- **A third, found by the non-author on arm64:** a handler run inside a load or store that faults can change the mappings too, and the held windows didn't see it.
+- **One rule now:** the windows are set again whenever the memory's generation moved, after a step, a yield or a call. Every change of a mapping moves it, sealing included.
+- **Judged:** 22 programs on two images with 36 controls, one control for each published value: 80 judged, 0 failed, on amd64 and on arm64. No emitted code changes.
+- **llvm-direct's fixtures were red on main** since c-real-1223 (20edf0a59f): a function candidate's `:weak` had become nil where the direct emission says false. One line; two of the fixtures' emissions show it, the whole step is owed.
+- **goi's order of ci's package variables** (`:init-order` in go/arbace/ci.ae) lacked three variables since a7ce1307a9, and `import decimal` under `bin/pyi run` died at once. It prints now; a second fault at the interpreter's end is being cured by pyi's author.
