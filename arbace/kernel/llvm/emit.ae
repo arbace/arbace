@@ -348,8 +348,8 @@
                           :obj [:obj (second b) (+ (long (nth b 2)) (long c))]
                           :int [:int (.add ^BigInteger (second b) (biginteger c))]
                           (no :const "a getelementptr of " (pr-str b))))
-        (bitcast addrspacecast ptrtoint inttoptr) (let [[t1 x t2] args r (fold x t1) r (if (= h 'bitcast) (cast-bits r t1 t2 v) r)]
-                                                    (when (and (= h 'ptrtoint) (not= :int (first r)) (not= 64 (int-bits t2)))
+        (bitcast addrspacecast ptrtoint ptrtoaddr inttoptr) (let [[t1 x t2] args r (fold x t1) r (if (= h 'bitcast) (cast-bits r t1 t2 v) r)]
+                                                    (when (and ('#{ptrtoint ptrtoaddr} h) (not= :int (first r)) (not= 64 (int-bits t2)))
                                                       (no :const "an address truncated: " (pr-str v)))
                                                     r)
         (trunc zext sext) (let [[t1 x t2] args r (fold x t1) w1 (int-bits t1) w2 (int-bits t2)]
@@ -466,7 +466,7 @@
                           '(do []) 0))))
           out)))
 (declare ^:dynamic *eh-mutant*)
-(def ^:private rt-const-heads '#{ptrtoint trunc zext sext add sub mul and or xor shl lshr ashr})
+(def ^:private rt-const-heads '#{ptrtoint ptrtoaddr trunc zext sext add sub mul and or xor shl lshr ashr})
 
 (defn- opnd
   "The node of an operand v of type t: a slot's read, a constant, an address."
@@ -510,11 +510,14 @@
   (let [c (atom 0) terms (atom [])
         add! (fn [[t v] ^long scale]
                (let [w (or (int-bits t) (no :vector "an index of type " (pr-str t)))]
-                 (if (or (integer? v) (zero-sym? v))
+                 (cond
+                   ;; a lane of a vector index, its node (llvm-direct-real-1223)
+                   (map? v) (do (when const-only (no :const "a variable index")) (swap! terms conj [(sx w (:node v)) scale]))
+                   (or (integer? v) (zero-sym? v))
                    (let [n (.mod (biginteger (if (zero-sym? v) 0 v)) (.shiftLeft BigInteger/ONE (int w)))
                          n (if (.testBit n (int (dec w))) (.subtract n (.shiftLeft BigInteger/ONE (int w))) n)]
                      (swap! c + (* (.longValue n) scale)))
-                   (do (when const-only (no :const "a variable index"))
+                   :else (do (when const-only (no :const "a variable index"))
                        (swap! terms conj [(sx w (ival v t)) scale])))))]
     (when-let [i0 (first idxs)] (add! i0 (first (size-align src))))
     (loop [t src is (rest idxs)]
@@ -767,7 +770,7 @@
       sitofp (cond (= t2 'x86_fp80) (if wide1 (list 'w2w "q80" (swty (wint w1)) (wsx w1 e)) (list 'i2w "q80" "i64" (sx w1 e)))
                    wide1 (do (cls t2) (list 'w2f (swty (wint w1)) (fmode t2) (wsx w1 e)))
                    :else (do (cls t2) (list 'i2f "i64" (fmode t2) (sx w1 e))))
-      ptrtoint (if wide2 (list 'i2w (wint w2) "u64" e) (norm w2 e))
+      (ptrtoint ptrtoaddr) (if wide2 (list 'i2w (wint w2) "u64" e) (norm w2 e))
       inttoptr (if wide1 (list 'w2i "u64" (wint w1) e) e)
       addrspacecast e
       bitcast (cond
@@ -785,7 +788,10 @@
 (def ^:private math-fns
   {"fabs" "fabs" "sqrt" "sqrt" "floor" "floor" "ceil" "ceil" "trunc" "trunc" "round" "round" "rint" "rint" "nearbyint" "nearbyint"
    "copysign" "copysign" "pow" "pow" "exp" "exp" "exp2" "exp2" "log" "log" "log2" "log2" "log10" "log10" "sin" "sin" "cos" "cos"
-   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "minimumnum" "fmin" "maximumnum" "fmax" "roundeven" "roundeven" "tan" "tan"})
+   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "minimumnum" "fmin" "maximumnum" "fmax" "roundeven" "roundeven" "tan" "tan"
+   ;; llvm-direct-real-1223: Lua's math_acos, math_asin and math_atan at -O2 (llvm.acos, llvm.asin, llvm.atan2), and the rest of
+   ;; LLVM's by musl's functions
+   "acos" "acos" "asin" "asin" "atan" "atan" "atan2" "atan2" "sinh" "sinh" "cosh" "cosh" "tanh" "tanh" "exp10" "exp10"})
 
 (defn- byval-type [xs] (some #(when (and (seq? %) (= :byval (first %))) (second %)) xs))
 
@@ -795,7 +801,7 @@
   [v t]
   (let [h (first v) [_ args] (split-with #(or (keyword? %) (and (seq? %) (keyword? (first %)))) (rest v))]
     (case h
-      ptrtoint (let [[t1 x t2] args] (if (= *eh-mutant* :ptrtoint-whole) (opnd x t1) (norm (int-bits t2) (opnd x t1))))
+      (ptrtoint ptrtoaddr) (let [[t1 x t2] args] (if (= *eh-mutant* :ptrtoint-whole) (opnd x t1) (norm (int-bits t2) (opnd x t1))))
       (trunc zext sext) (let [[t1 x t2] args] (when-not (and (int-bits t1) (<= (long (int-bits t1)) 64)) (no :const "the constant " (pr-str v)))
                           (cast-node h t1 (opnd x t1) t2))
       (let [[t1 a b] args w (int-bits t1)]
@@ -824,6 +830,23 @@
         :else (let [w (int-bits rt) c (list 'call callee args)] (if w (norm w c) c))))
 
 (declare lane-read vec-src)
+
+(defn- sat-node
+  "llvm.[su](add|sub).sat of x and y, wd bits up to 64 (queue 867; a vector's lanes each, llvm-direct-real-1223): the wrapped result,
+  or the bound the exact one passed (unsigned: the maximum for add, 0 for sub; signed: by the first operand's sign)."
+  [sg op ^long wd x y]
+  (let [r (int-binop (symbol op) wd x y)
+        neg? (fn [e] (list 'cmp "lt" "i64" e '(i 0)))
+        half (.shiftLeft BigInteger/ONE (int (dec wd)))]
+    (case (str sg op)
+      "uadd" (if (= *eh-mutant* :sat-wraps) r (list 'if (list 'cmp "lt" (ct wd) r x) (list 'i (wrap-int -1 wd)) r))
+      "usub" (list 'if (list 'cmp "lt" (ct wd) x y) '(i 0) r)
+      (let [ovf (neg? (if (= op "add")
+                        (list 'bin "and" "i64" (list 'bin "xor" "i64" (sx wd x) (sx wd r)) (list 'bin "xor" "i64" (sx wd y) (sx wd r)))
+                        (list 'bin "and" "i64" (list 'bin "xor" "i64" (sx wd x) (sx wd y)) (list 'bin "xor" "i64" (sx wd x) (sx wd r)))))]
+        (list 'if ovf
+              (list 'if (neg? (sx wd x)) (list 'i (wrap-int (.negate half) wd)) (list 'i (wrap-int (.subtract half BigInteger/ONE) wd)))
+              r)))))
 
 (defn- vector-intrinsic
   "An intrinsic on vectors (LL5's): llvm.vector.reduce.OP folded over the lanes in order, llvm.experimental.cttz.elts the
@@ -1106,19 +1129,8 @@
       ;; queue 867: the saturating add and sub (LangRef's "Saturation Arithmetic Intrinsics", the lowering's LL6): the wrapped
       ;; result, or the bound the exact one passed (unsigned: the maximum for add, 0 for sub; signed: by the first operand's sign)
       (re-matches #"llvm\.([su])(add|sub)\.sat\.i[0-9]+" nm)
-      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub)\..*" nm) wd (long (w 0)) x (a 0) y (a 1)
-            r (int-binop (symbol op) wd x y)
-            neg? (fn [e] (list 'cmp "lt" "i64" e '(i 0)))
-            half (.shiftLeft BigInteger/ONE (int (dec wd)))]
-        [:value (case (str sg op)
-                  "uadd" (if (= *eh-mutant* :sat-wraps) r (list 'if (list 'cmp "lt" (ct wd) r x) (list 'i (wrap-int -1 wd)) r))
-                  "usub" (list 'if (list 'cmp "lt" (ct wd) x y) '(i 0) r)
-                  (let [ovf (neg? (if (= op "add")
-                                    (list 'bin "and" "i64" (list 'bin "xor" "i64" (sx wd x) (sx wd r)) (list 'bin "xor" "i64" (sx wd y) (sx wd r)))
-                                    (list 'bin "and" "i64" (list 'bin "xor" "i64" (sx wd x) (sx wd y)) (list 'bin "xor" "i64" (sx wd x) (sx wd r)))))]
-                    (list 'if ovf
-                          (list 'if (neg? (sx wd x)) (list 'i (wrap-int (.negate half) wd)) (list 'i (wrap-int (.subtract half BigInteger/ONE) wd)))
-                          r)))])
+      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub)\..*" nm)]
+        [:value (sat-node sg op (long (w 0)) (a 0) (a 1))])
       (re-matches #"llvm\.([su])(add|sub|mul)\.with\.overflow\.i[0-9]+" nm)
       (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|mul)\..*" nm) wd (long (w 0)) x (a 0) y (a 1)
             _ (when (> wd 64) (no :wide nm))
@@ -1165,7 +1177,9 @@
 ;; :sat-wraps (uadd.sat not saturated), :va-overflow-at-0 (ci's va_list written at the va_list's start), :vlist-area (a v*
 ;; function given the va_list's overflow_arg_area), :indirectbr-next (each destination's token one past its own), :ptrtoint-whole (an
 ;; address truncated by ptrtoint kept whole), :odd-container (an i24's or i40's store writing its container's bytes),
-;; :layout-any (another data layout taken whatever the module observes)
+;; :layout-any (another data layout taken whatever the module observes); llvm-direct-real-1223's, on llvm-real.ll: :vlane-first (each
+;; lane of a saturating vector operation or of a vector getelementptr computed from its operands' lane 0); :sj-plain (a call of
+;; setjmp a plain call, no setjmp statement), on llvm-setjmp.ll
 (def ^:dynamic *eh-mutant* nil)
 
 (def ^:private nomatch -2147483647)
@@ -1318,7 +1332,7 @@
                         (vec (concat pa pb (for [i (lanes t)]
                                              (put 'i1 i (if (= h 'icmp) (icmp-node (last fl) et (get t an i) (get t bn i))
                                                             (fcmp-node (last fl) et (get t an i) (get t bn i))))))))))
-      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr addrspacecast)
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr addrspacecast)
       (let [[t1 v t2] args]
         (when (vt? t1)
           (let [[pa an] (vec-src v t1) e1 (vec-et t1) e2 (vec-et t2)]
@@ -1388,6 +1402,27 @@
                           (conj pa (list 'x (list 'ei (list 'st "u64" (list 'fp tmp) (packed-bits t an))))
                                 (list 'x (list 'ei (list 'copy p (list 'fp tmp) nb)))))
                         :else (no :vector "a store of " (pr-str t))))))
+      ;; llvm-direct-real-1223: the saturating add and sub of a vector (zlib's slide_hash at -O2: llvm.usub.sat.v8i32), lane by lane
+      call (let [[_ _ callee cargs] x
+                 gn (when (global-ref? callee) (gname callee))
+                 m (when gn (re-matches #"llvm\.([su])(add|sub)\.sat\.v[0-9]+i[0-9]+" gn))]
+             (when (and m (vt? rt))
+               (let [[[t & ma] [_ & mb]] cargs et (vec-et t) w (int-bits et)
+                     _ (when-not (and w (<= (long w) 64)) (no :vector gn))
+                     [pa an] (vec-src (last ma) t) [pb bn] (vec-src (last mb) t)]
+                 (vec (concat pa pb (for [i (lanes t)] (let [j (if (= *eh-mutant* :vlane-first) 0 i)] (put et i (sat-node (nth m 1) (nth m 2) w (get t an j) (get t bn j))))))))))
+      ;; llvm-direct-real-1223: a vector base or index (Lua's varinfo at -O2, a constant <16 x i64>), an address a lane: a vector
+      ;; operand's lane i, a scalar one each lane's
+      getelementptr (when (vt? rt)
+                      (let [[sty base & idxs] args is (take-while vector? idxs)
+                            src (fn [[t & m]] (if (vt? t) (let [[p a] (vec-src (last m) t)] [p [t a]]) [[] nil]))
+                            [pbase vbase] (src base) srcs (map src is)
+                            lane-of (fn [[t & m] [_ a] i] (if (vt? t) {:node (get t a (if (= *eh-mutant* :vlane-first) 0 i))} (last m)))]
+                        (vec (concat pbase (mapcat first srcs)
+                                     (for [i (lanes rt)]
+                                       (let [b (if vbase (get (first base) (second vbase) i) (tval base))
+                                             [c terms] (gep-parts sty (map (fn [[t & m :as ix] s] [(if (vt? t) (vec-et t) t) (lane-of ix (second s) i)]) is srcs) false)]
+                                         (put 'ptr i (gep-node b c terms))))))))
       nil)))
 
 
@@ -1395,6 +1430,42 @@
   "An instruction's value node e (of the class c): set in its result's slot, or as an effect when it has none."
   [res e c]
   (if res (set-stmt res e) (list 'x (enode c e))))
+
+;; llvm-direct-real-1223: the functions ci's setjmp statement names (go/arbace/ci/natives.ae's setjmp names; C's builder's
+;; setjmp-names), called directly, through a load of a file-scope object initialized with one (C's builder's setjmp-aliases:
+;; `static int (*sj)(jmp_buf) = setjmp;`, the reader's SJ2), or by an invoke (SJ3)
+(def ^:private setjmp-names #{"setjmp" "_setjmp" "sigsetjmp" "__sigsetjmp"})
+
+(def ^:dynamic *sj-aliases* #{}) ; the module's globals initialized with a setjmp-names function, by name
+
+(declare global-parts)
+
+(defn- sj-aliases
+  "The names of FORMS' globals whose initializer is a function of setjmp-names (C's builder's setjmp-aliases)."
+  [forms]
+  (set (for [f forms :when (= (first f) 'llvm/global)
+             :let [[_ init] (global-parts f) init (if (vector? init) (peek init) init)]
+             :when (and (global-ref? init) (contains? setjmp-names (gname init)))]
+         (gname (second f)))))
+
+(defn- sj-regs
+  "The locals of BLOCKS loaded from a global of *sj-aliases*: a call through one is a setjmp's."
+  [blocks]
+  (if (empty? *sj-aliases*)
+    #{}
+    (set (for [b blocks x (nnext b)
+               :when (and (seq? x) (= (first x) '=))
+               :let [[_ r i] x]
+               :when (and (seq? i) (= 'load (first i)))
+               :let [a (first (filter vector? (rest i))) g (when a (peek a))]
+               :when (and (global-ref? g) (contains? *sj-aliases* (gname g)))]
+           r))))
+
+(defn- setjmp-call? [inst]
+  (and (seq? inst) ('#{call invoke} (first inst))
+       (let [callee (nth inst 2 nil)]
+         (or (and (global-ref? callee) (contains? setjmp-names (gname callee)))
+             (and (symbol? callee) (contains? (:sj-regs @*fn*) callee))))))
 
 (defn- call-stmts [x res]
   (let [[_ ty callee args] x
@@ -1521,7 +1592,7 @@
                    :else (no :type h " on " t)))
       icmp (let [[t a b] args] (cls t) (setv (icmp-node (last fl) t (opnd a t) (opnd b t))))
       fcmp (let [[t a b] args] (when-not (or (= t 'x86_fp80) (= :f (cls t))) (no :type h " on " t)) (setv (fcmp-node (last fl) t (opnd a t) (opnd b t))))
-      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast)
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr bitcast addrspacecast)
       (let [[t1 v t2] args] (cls t1) (cls t2) (setv (cast-node h t1 (opnd v t1) t2)))
       alloca (let [[t] args [s a] (size-align t)
                    ;; a place va_start or va_copy writes (queue 867, the lowering's small-tails): at least x86-64's va_list, 24 bytes
@@ -1661,8 +1732,11 @@
     (case h
       (add sub mul udiv sdiv urem srem shl lshr ashr and or xor fadd fsub fmul fdiv frem fneg) (first args)
       (icmp fcmp) (if (vec-t? (first args)) (list 'vector (vec-n (first args)) 'i1) 'i1)
-      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast) (nth args 2)
-      (alloca getelementptr) 'ptr
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr bitcast addrspacecast) (nth args 2)
+      alloca 'ptr
+      ;; a vector index or base makes a vector of addresses (llvm-direct-real-1223: Lua's varinfo at -O2)
+      getelementptr (let [[_ base & idxs] args v (some #(when (and (vector? %) (vec-t? (first %))) (first %)) (cons base idxs))]
+                      (if v (list 'vector (vec-n v) 'ptr) 'ptr))
       load (second x)
       phi (first args)
       select (first (nth args 1))
@@ -1711,6 +1785,8 @@
         variadic (boolean (some #{'&} ps))
         params (vec (remove #{'&} ps))]
     (binding [*fn* (atom {:ni 0 :nf 0 :slots {} :frame 0 :phis {} :labels {} :tmps {} :entry true :rt rt :name (gname (second f))
+                          ;; the locals a call through which is a setjmp's (llvm-direct-real-1223, SJ2)
+                          :sj-regs (sj-regs blocks)
                           ;; the locals passed to llvm.va_start or llvm.va_copy (queue 867)
                           :va-areas (set (for [b blocks x (nnext b)
                                                :let [x (if (= (first x) '=) (nth x 2) x)]
@@ -1782,14 +1858,25 @@
                                           (for [[r _ _] (get-in @*fn* [:phis l])]
                                             (set-stmt r (read-place (get-in @*fn* [:tmps r]))))
                                           (mapcat (fn [x]
-                                                    (let [inst (if (= (first x) '=) (nth x 2) x)]
-                                                      (cond (= 'phi (first inst)) []
-                                                            (= 'invoke (first inst)) (invoke-stmts x)
-                                                            :else (or (term-stmts inst) (inst-stmts x)))))
+                                                    (let [inst (if (= (first x) '=) (nth x 2) x)
+                                                          ss (cond (= 'phi (first inst)) []
+                                                                   (= 'invoke (first inst)) (invoke-stmts x)
+                                                                   :else (or (term-stmts inst) (inst-stmts x)))]
+                                                      ;; llvm-direct-real-1223: a call of setjmp (returns_twice), or an invoke of it, is ci's
+                                                      ;; setjmp statement (SjStmt), its own code past the blocks' labels, which a
+                                                      ;; longjmp re-enters, as C's builder makes it (Lua's luaD_rawrunprotected),
+                                                      ;; an invoke's edges inside it (SJ3)
+                                                      (if (and (setjmp-call? inst) (not= *eh-mutant* :sj-plain))
+                                                        (let [c (+ 16 (count blocks) (count (:sjs @*fn*)))]
+                                                          (swap! *fn* update :sjs (fnil conj []) c)
+                                                          [(list 'sj c (list 'do (vec ss)))])
+                                                        ss)))
                                                   is))))))))
               st @*fn*
               frame (* 8 (quot (+ (long (:frame st)) 7) 8))]
-          (list 'code fid (:ni st) (:nf st) frame (if variadic 1 0) (if (= rt 'float) 1 0) pnodes (list 'do body)))))))
+          ;; a function that calls setjmp: its body recovers the longjmps to its frame (ci's SjBody), as C's builder's sjbody
+          (list 'code fid (:ni st) (:nf st) frame (if variadic 1 0) (if (= rt 'float) 1 0) pnodes
+                (if (seq (:sjs st)) (list 'sjbody (list 'do body)) (list 'do body))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; globals: their bytes
@@ -1940,6 +2027,15 @@
                      (not (try (@#'lower/layout-neutral? forms types dl)
                                (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) false (throw e))))))
             (no :datalayout "the data layout " dl))
+        ;; llvm-direct-real-1223 (a300's D2): address space 0's index width (p[0]:SIZE:ABI[:PREF[:IDX]], IDX the size when absent)
+        ;; other than 64 bits, in a module with a getelementptr or a ptrtoaddr, which LLVM computes at that width (a gep's
+        ;; offset truncated and sign-extended, ptrtoaddr's result that wide) and ci at 64: refused by name
+        _ (when (and dl (not= dl expected-layout) (not= *eh-mutant* :layout-any))
+            (when-let [[_ size _ _ _ idx] (some #(re-matches #"p0?:([0-9]+):([0-9]+)(:([0-9]+))?(?::([0-9]+))?" %) (str/split dl #"-"))]
+              (let [iw (Long/parseLong (or idx size))]
+                (when (and (not= iw 64)
+                           (some #(and (seq? %) ('#{getelementptr ptrtoaddr} (first %))) (tree-seq coll? seq forms)))
+                  (no :datalayout "a pointer's index width of " iw " bits (the data layout " dl ")")))))
         _ (when (some #(= (first %) 'llvm/module-asm) forms) (or-absent :module "" #(no :asm "module asm") (fn [_ _])))
         _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))]
     (binding [*types* types *fr* (new-frag) *blockaddrs* (block-tokens forms)]
@@ -1977,6 +2073,7 @@
             ;; the protocol's entry points (arbace/cpp/rt/eh.c.ae's, queue 820)
             globals (into globals (for [s ["cx$exception" "cx$catches" "cx$spec_catches" "cx$resume"]] [s {:kind :fn :key s :name s}]))]
         (binding [*globals* globals
+                  *sj-aliases* (sj-aliases forms)
                   *eh* unw
                   *typeids* (atom {})
                   *groups* (into {} (for [f forms :when (= (first f) 'llvm/attributes)] [(second f) (nth f 2)]))]
@@ -2265,7 +2362,9 @@
             ;; CR2's judge on a linked program of megabytes (musl's tables) takes minutes and more than the run's memory: such
             ;; a module is counted, not judged (DIRECT_MAX_NODES, default 2,000,000 bytes)
             (> (count nodes) cap)
-            [:heavy (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES: not judged") 0 back]
+            (do ;; DIRECT_HEAVY_NODES (llvm-direct-real-1223): its node program written still, for a run that is not judged (Lua's)
+                (when (System/getenv "DIRECT_HEAVY_NODES") (spit (str work "/nodes/" id ".nodes") nodes))
+                [:heavy (str "the linked program " (count nodes) " bytes, past DIRECT_MAX_NODES: not judged") 0 back])
             :else
             (let [[cv cwhy] ((requiring-resolve 'arbace.kernel.c/judge) nodes (str id ".nodes") {:crop :llvm :nodes id})]
               (spit (str work "/nodes/" id ".nodes") nodes)
@@ -2377,6 +2476,46 @@
     (doseq [w ws] @w)
     (with-meta (mapv #(.get out %) (range (count lines))) {:stale @(:stale ctx)})))
 
+;; the census (llvm-direct-real-1223, doc/core/SPEC.md §59): each module of real programs' IR emitted whole, then each of its
+;; functions alone, the module's other definitions made declarations, so that every refusal is counted and not only the first
+;; (llvm-real-1223's census of the lowering, §57, made for the direct emission). Emission only: nothing raised, linked or run.
+(defn- as-declare [f]
+  (let [[_ n ret params & kv] f
+        ps (mapv (fn [p] (if-not (sequential? p) p (vec (remove #(and (symbol? %) (str/starts-with? (name %) "%")) p)))) params)
+        kv (->> (partition-all 2 kv) (remove #(#{:body :linkage} (first %))) (apply concat))]
+    (apply list 'llvm/declare n ret ps kv)))
+
+(defn- census-outcome
+  "emitted, refused (direct/CLASS): MESSAGE, or crash: MESSAGE (the first 300 characters)."
+  [forms]
+  (let [clip (fn [s] (let [s (str s)] (subs s 0 (min 300 (count s)))))]
+    (try (binding [*out* (java.io.StringWriter.)] (emit-module ((requiring-resolve 'arbace.llvm.run/normalize) forms))) "emitted"
+         (catch arbace.lang.ExceptionInfo e
+           (if-let [c (:direct/class (ex-data e))]
+             (str "refused (direct/" (name c) "): " (clip (.getMessage e)))
+             (str "crash: " (clip (.getMessage e)))))
+         (catch Throwable e (str "crash: " (.getName (class e)) ": " (clip (.getMessage e)))))))
+
+(defn census
+  "LIST's lines PROG MODULE PATH: OUT's lines PROG MODULE FUNCTION OUTCOME MS, the module's own with FUNCTION *."
+  [list out]
+  (with-open [w (java.io.FileWriter. ^String out)]
+    (doseq [line (remove str/blank? (str/split-lines (slurp list)))
+            :let [[prog m path] (str/split line #"\t")
+                  t0 (System/currentTimeMillis)
+                  forms (try ((requiring-resolve 'arbace.repr.llvm/read-ll) path) (catch Throwable e e))]]
+      (if (instance? Throwable forms)
+        (.write w (str prog "\t" m "\t*\tread: " (str/replace (str (.getMessage ^Throwable forms)) #"\s+" " ") "\t0\n"))
+        (let [o (census-outcome forms)]
+          (.write w (str prog "\t" m "\t*\t" (tsv-esc o) "\t" (- (System/currentTimeMillis) t0) "\n"))
+          (let [defs (keep-indexed (fn [i f] (when (= 'llvm/define (first f)) i)) forms)]
+            (doseq [i defs]
+              (let [t1 (System/currentTimeMillis)
+                    fs (vec (map-indexed (fn [j f] (if (and (= 'llvm/define (first f)) (not= i j)) (as-declare f) f)) forms))
+                    o (census-outcome fs)]
+                (.write w (str prog "\t" m "\t" (second (nth forms i)) "\t" (tsv-esc o) "\t" (- (System/currentTimeMillis) t1) "\n")))))))
+      (.flush w))))
+
 (defn -main [& args]
   (case (first args)
     ;; direct ROOT WORK LIST THREADS [RTLIB]: WORK/direct.tsv, a line a module (RTLIB: the modules that unwind linked with C++'s
@@ -2402,4 +2541,6 @@
                (println (str "   refused by class: "
                              (pr-str (into (sorted-map) (frequencies (for [[_ v why] rows :when (= v :refused)] (first (str/split (str why) #":"))))))))
                (System/exit (if (or (some #(#{:fail :throw} (second %)) rows) (seq (:stale (meta rows)))) 1 0)))
-    (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS [RTLIB]") (System/exit 2))))
+    ;; census LIST OUT (llvm-direct-real-1223, §59): LIST's modules emitted whole and function by function, OUT a line each
+    "census" (let [[_ list out] args] (census list out) (System/exit 0))
+    (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS [RTLIB] | census LIST OUT") (System/exit 2))))
