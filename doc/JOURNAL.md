@@ -2642,3 +2642,24 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Open:** a C program that names a function of its own `mach$signal` (gcc accepts it) switches the machine mode on.
 - **Named limits:** the count for RLIMIT_SIGPENDING is this program's, not the user's; rt_sigqueueinfo to a child of a C program is ENOSYS; frames of one batch stand at the same stack pointer.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:04 UTC: Calls between native functions no longer fall back on the evaluator (native-calls-1223)
+
+- **What the native floor had shown:** calls stay steps of the evaluator even where both functions are native. Two causes, cured: a NaN given to a float parameter in memory sent the whole call to the evaluator (add-f32: 73 steps); and the arena of the native frames held about 19,000 frames, past which every call and return was a step.
+- **Now:** the NaN is narrowed by crt's own rule, as an executable always did; the arena holds 128 MiB, enough for a recursion to ci's MaxDepth, mapped outside Go's heap (as a slice of it, it doubled the collector's goal: the review's NC1). wasm-flat-deep: 726,300 steps become 88; native-deep: 679,930 become 6, 0.30 s become 0.01 s (arm64, by the author's runs).
+- **Left, each named with its cost** in SPEC §60: the first entry of each indirect target (two steps a target, once a run), wide parameters over the registers, large aggregates, va packs, prompts.
+- **Rows:** native-calls, native-deep, native-churn (peak resident memory under 80 MB, failing first), a call plan with two registers swapped, and a refused arena.
+- **Read by a non-author** on the Mac up to 020ffb1b3f, its findings NC1 to NC3 cured in 48a4c05b32 and closed by the reader. **Read by nobody but the author:** the merge of main and the three commits after it (records and SPEC).
+- **Run on arm64 at the merged head** (the Mac's report): native-template-meaning 121,252 judged, 0 wrong, 33 of 33 controls; cpp-diff --kept; mlir-flat's emit-sample; the compile check, 77 sources, 0 failed. Two arm64 floor lines renewed by name: complex_add-f32 (a NaN's conversion is a step since op-fcv-1223) and cpp-diff-kept (its unit grew from 152 to 219 lines: calls and returns only).
+- **Not run on amd64 at this head:** native-sample whole, and the floors that this lowers (deep, more): owed once, with native-windows-1223 in.
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:08 UTC: Scheme's conditions, reports and number limits written as Chez writes them (scheme-format-1223)
+
+- **What:** si's format has `~?`, `~@?`, `~( ~)` and their flags; errorf and warningf make &format conditions as Chez lists them; read's errors name who, the port and Chez's position; a report runs under the print limits Chez sets; errorf checks its arguments; the library's formatter guards every raise.
+- **Silent or a crash before, cured with rows that fail first:** a formatter that raises (the report's winds were left), an after thunk that raises while the report winds back (a Go panic), a report inside a report (the outer one no longer cut), the report under print-radix and print-vector-length (a Go panic).
+- **Compared** with Chez 10.3.0's own answers on programs the Mac wrote and this host ran (rows sfmt-*.sps, format-indirect, fmt-edges, scheme-exports); a source file with a read error is reported.
+- **Read by a non-author** on the Mac over several rounds (SFF1, SFF2, SFR1, SFW1, SFW2, cured or named), the last at 62ea61b685: it holds.
+- **Open, cured next on scheme-ports-1223:** SFX1: a continuation captured inside a formatter and entered again leaves the rest of that report without handlers; reached only through the private name `$condition-formatter!`. A continuation captured there is one-shot in what the report's text keeps: named.
+- **Run at 62ea61b685** (the Mac's report): ten rows, and three of them compiled ahead of time. **Not run at the merge:** si's whole check, the mats and the compiled rows (owed to the proofs).
+- Built as recommended, not ruled by the user.

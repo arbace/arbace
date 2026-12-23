@@ -187,3 +187,52 @@
              "Exception in f: x is not a string")
     (cmcheck t (MakeViolation CondAssertion "g" "~s is not a pair" (lit (slice any) (conv int64 3))) "Exception in g: 3 is not a pair")
     (cmcheck t (MakeViolation CondAssertion "g" "no directive" (lit (slice any) (conv int64 3))) "Exception in g: no directive with irritant 3")))
+
+;; scheme-format-1223: the runtime's format has Chez's ~? (a control string and its list) and ~@? (a control string over the
+;; arguments that follow), so the reader's "~? at char ~a of ~s" reads as Chez's
+(go/func fmcheck [^{:tag (* testing/T)} t ^string f ^{:tag (slice any)} args ^string want]
+  (let [got (Format f args)]
+    (when (!= got want)
+      (.Errorf t "Format %q: got %q, want %q" f got want))))
+
+(go/func TestFormatIndirect [^{:tag (* testing/T)} t]
+  (fmcheck t "~? at char ~a of ~s" (lit (slice any) (NewString "invalid syntax #~a") (List (NewString "<foo>")) (conv int64 3) false)
+           "invalid syntax #<foo> at char 3 of #f")
+  (fmcheck t "<~@?> ~a" (lit (slice any) (NewString "~a+~s") (conv int64 1) (NewString "x") (Intern "z")) "<1+\"x\"> z")
+  (fmcheck t "~?" (lit (slice any) (NewString "~?") (List (NewString "~a") (List (Intern "deep")))) "deep")
+  (fmcheck t "~? ~a" (lit (slice any) (Intern "notastring") (conv int64 2)) "notastring 2"))
+
+;; scheme-format-1223 (a80665d's SD1): ~( ~) and its flags, as the i/o errors' "failed for ~a: ~(~a~)" use them
+(go/func TestFormatCase [^{:tag (* testing/T)} t]
+  (fmcheck t "failed for ~a: ~(~a~)" (lit (slice any) (NewString "/x") (NewString "No such file or directory"))
+           "failed for /x: no such file or directory")
+  (fmcheck t "~:(~a~)" (lit (slice any) (NewString "hello big-WORLD 2day")) "Hello Big-World 2day")
+  (fmcheck t "~@(~a~)" (lit (slice any) (NewString "hello BIG world")) "Hello big world")
+  (fmcheck t "~:@(~a~) ~a" (lit (slice any) (NewString "abc") (Intern "z")) "ABC z")
+  (fmcheck t "~(A ~(B~) ~a~)." (lit (slice any) (NewString "C")) "a b c.")
+  ;; ~c, the reader's "invalid sharp-sign prefix #~c" (format-indirect.chez)
+  (fmcheck t "#~c and ~c" (lit (slice any) (conv Char \<) (conv Char \x)) "#< and x"))
+
+;; scheme-format-1223 (sfmt-review.chez): a condition's text cuts long data, `(0 1 2 3 4 5 ...)`, a list or vector nested deeper
+;; than three levels "..."; write elsewhere is whole
+(go/func TestConditionMessageCut [^{:tag (* testing/T)} t]
+  (let [^{:tag (slice any)} xs nil]
+    (for [i 0] (< i 20) (inc! i)
+      (set! xs (append xs (conv int64 i))))
+    (let [l (ListTail xs Null)]
+      (cmcheck t (errorCondition CondError (lit (slice any) (Intern "w") (NewString "m") l)) "Exception in w: m with irritant (0 1 2 3 4 5 ...)")
+      (cmcheck t (errorCondition CondError (lit (slice any) (Intern "w") (NewString "m") (NewVector xs))) "Exception in w: m with irritant #(0 1 2 3 4 5 ...)")
+      (cmcheck t (errorCondition CondError (lit (slice any) (Intern "w") (NewString "m") (List (List (List (List (Intern "a")))))))
+               "Exception in w: m with irritant ((((...))))")
+      (when (!= (WriteValue l false) "(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19)")
+        (.Errorf t "write outside a condition's text cut: %q" (WriteValue l false))))))
+
+;; sfmt-print-limits.chez: display is never cut, an improper tail after the sixth element is kept
+(go/func TestConditionMessageCutDisplay [^{:tag (* testing/T)} t]
+  (let [^{:tag (slice any)} xs nil]
+    (for [i 0] (< i 9) (inc! i)
+      (set! xs (append xs (conv int64 i))))
+    (cmcheck t (errorCondition CondError (lit (slice any) (Intern "w") (NewString "~a ~s") (ListTail xs Null) (ListTail xs Null)) (MakeSimple CondFormat))
+             "Exception in w: (0 1 2 3 4 5 6 7 8) (0 1 2 3 4 5 ...)")
+    (cmcheck t (errorCondition CondError (lit (slice any) (Intern "w") (NewString "m") (ListTail (subslice xs 1 7) (conv int64 7))))
+             "Exception in w: m with irritant (1 2 3 4 5 6 . 7)")))
