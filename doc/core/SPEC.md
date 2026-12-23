@@ -26991,6 +26991,16 @@ the table's interpreter (`meaning/run`) once a vector, the vector at `s0`, and *
 bits and fflags, NaN bits included. A vector is equal, or refused by one of the two rounding names where the loop's mode (or the
 vector's frm) is not RNE; any other refusal fails it. No lowering is used: the table is judged before A5's lowering takes it.
 
+**The hand-written programs run whole** (`run-program`): linked by Arbace's linker with their `# with:` sources, run from `_start` on
+the interpreter, memory of bytes (`run`'s one memory, `:bytes`, A8's judge's too, so rmw and cas see it; a NOBITS section's bytes
+are zeros, and an address no section or store gave a byte is refused by name, never read as 0: the control `unmapped`), `exit` and
+`write` the runner's (the table refuses `ecall`), and
+judged by their headers' exit status and output. `fp-move` (99 instructions) and `fp-box` (109) pass. `fp-csr` is refused by name
+at its step 5, as stated (`refused-programs`): a division in DYN with frm RUP. `test/core/mach/fp-csr-rne.s` is fp-csr without
+the steps in other modes (5 in DYN with frm RNE, 6 a static RNE with frm RDN, 11's addition RNE), so fscsr, the swaps, csrs and
+csrc, feq quiet and flt signalling are judged too; it exits 0 on the table (128 instructions), and rv64i's run of it is the
+main host's (`.tmp/a6/for-main/`).
+
 | program | loops | vectors equal | refused by a rounding name |
 |---|---:|---:|---:|
 | fp-arith-d | 30 | 204 | 816 |
@@ -27003,15 +27013,16 @@ vector's frm) is not RNE; any other refusal fails it. No lowering is used: the t
 
 **Controls**, each a change of the table's text that must fail a vector: `fma-twice` (fmadd as a multiplication, then an addition),
 `nan-word` (the NaN left to the word), `nan-payload` (a canonical NaN's payload changed), `flag-dropped` (UF not accrued),
-`unboxed` (a single written without its box), `quiet-flt` (flt with feq's exceptions), `rtz-as-rne` (fcvt's rtz taken as RNE).
+`unboxed` (a single written without its box), `quiet-flt` (flt with feq's exceptions), `fmv-boxed` (fmv.x.w read through the box:
+fp-box fails), `csr-frm` (fcsr's frm field from the wrong bits: fp-csr-rne fails), `rtz-as-rne` (fcvt's rtz taken as RNE).
 
 ### 45.4 Decisions, built as recommended, not ruled
 
 | | decision | instead of | why |
 |---|---|---|---|
-| CRS23-A6-B1 | the flags are cells, accrued from `exc`, one word for every float word | refused by name, as A7's and A8's form has it | rv64i's programs read fflags after every instruction: refused, no vector would be judged. A row that never reads `exc` (amd64, arm64) leaves it, and liveness drops the cells where no one reads them |
+| CRS23-A6-B1 | **the table says all an instruction does, flags included**, where its author has them (RISC-V now; amd64 and arm64 may add theirs later): the flags are cells, accrued from `exc`. **The lowering keeps a flag's cell only if something in the unit reads it, and refuses by name a reader of the flags or the mode**, since the flat dialect's float operations raise none; likewise a unit that writes frm. So the interpreter judges rv64i's vectors, flags and all | the flags refused by name in the table too | rv64i's programs read fflags after every instruction: refused there, no vector would be judged |
 | CRS23-A6-B2 | NaN boxing a view kind, `:box`, with the table's NaN | the rows reading the upper half | one place, as §44's partial registers |
-| CRS23-A6-B3 | DYN with frm not RNE a trap by name, at run time | refusing every DYN instruction | frm is RNE unless a program writes it; most DYN instructions run in the default mode |
+| CRS23-A6-B3 | in the interpreter, DYN with frm not RNE a trap by name, at run time; in the lowering, a unit that writes frm refused (B1) | refusing every DYN instruction | frm is RNE unless a program writes it; most DYN instructions run in the default mode |
 | CRS23-A6-B4 | a conversion to an integer takes RTZ, its own mode | RNE alone | C's casts are `fcvt ... rtz`; `ftoi` is towards zero, and RNE is `ftoi` of `rint` |
 | CRS23-A6-B5 | the generated programs judged a loop at a time on the interpreter | the whole program on the lowering | the lowering is being written; the programs' own branches are the judge either way |
 
