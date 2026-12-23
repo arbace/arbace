@@ -29,7 +29,7 @@
 #     no program, of no road, a road of none or no family; the helpers named_unjudged and named_rows (bin/lib/core/named.bash), the
 #     one reader of a list, a note after # no part of a name, in every driver's filter (F11); llvm-direct's, llvm-native's census,
 #     llvm-cpp's and llvm-rust's --only; haskell's, haskell --run's, scheme's, go --run's and the corpus driver's (a name of none, one
-#     a step or sample leaves out, one not judged; go --run --only of none; a name with a glob's character itself, F12); managed-wasm's
+#     a step or sample leaves out, one not judged; go --run's and go's --only of none or blanks, F14; a name with a glob's character itself, F12); managed-wasm's
 #     own scripts; managed-js essential's --only, whole IDs, its options in any order and one it does not take refused (F10), and
 #     own's none; mlir-flat run of a missing file or of none
 # Seconds, no build, no gate run.
@@ -524,6 +524,10 @@ lo llvm-native m.a -- --census --corpus c-O0; loj llvm-native && ! grep -q FAIL 
   || no "N8: llvm-native --census --only m.a: $(tail -2 "$t/lo.out")"
 lo llvm-native 'm.a  # a note' -- --census --corpus c-O0; loj llvm-native && ! grep -q FAIL "$t/lo.out" \
   && ok "N8: llvm-native --census --only of a line with a note after # reaches the census (F11)" || no "N8: llvm-native --census 'm.a  # a note': $(tail -2 "$t/lo.out")"
+# llvm-native's run (no --census): a line's note is no part of its name, nor an expectation of its verdict (F11)
+lo llvm-native 'm.a  # a note' -- --corpus c-O0; loj llvm-native && ! grep -q FAIL "$t/lo.out" \
+  && ok "N8: llvm-native --only of a line with a note after # reaches the units' judge, no expectation read from the note" \
+  || no "N8: llvm-native --only 'm.a  # a note': $(grep -m3 FAIL "$t/lo.out" | tr '\n' ' ') $(tail -1 "$t/lo.out")"
 lo llvm-native m.a m.nosuch -- --census --corpus c-O0 && no "N8: llvm-native --census --only of a name of none passed" \
   || { grep -q '^   FAIL core.kernel llvm-native census m.nosuch: named' "$t/lo.out" && ! loj llvm-native \
          && ok "N8: llvm-native --census --only: a name of no module fails by name, nothing counted" || no "N8: llvm-native --census m.nosuch, not by name: $(tail -2 "$t/lo.out")"; }
@@ -536,6 +540,8 @@ echo 0 > "$d/packs/cpp-ir-samples/samples/a.cpp/ir.status"; echo x > "$d/packs/c
 echo 1 > "$d/packs/cpp-ir-samples/samples/b.cpp/ir.status"; echo 'error: no' > "$d/packs/cpp-ir-samples/samples/b.cpp/ir.log"
 lo llvm-cpp samples/a.cpp -- --corpus samples; loj llvm-cpp && ! grep -q FAIL "$t/lo.out" && ok "N8: llvm-cpp --only of a program with its IR reaches the judge" \
   || no "N8: llvm-cpp --only samples/a.cpp: $(tail -2 "$t/lo.out")"
+lo llvm-cpp 'samples/a.cpp  # a note' -- --corpus samples; loj llvm-cpp && ! grep -q FAIL "$t/lo.out" \
+  && ok "N8: llvm-cpp --only of a line with a note after # reaches the judge (F11)" || no "N8: llvm-cpp --only 'samples/a.cpp  # a note': $(tail -2 "$t/lo.out")"
 lo llvm-cpp samples/a.cpp samples/b.cpp samples/nosuch.cpp -- --corpus samples && no "N8: llvm-cpp --only of a program of no IR and a name of none passed" \
   || { grep -q '^   FAIL core.kernel llvm-cpp samples/b.cpp: named' "$t/lo.out" && grep -q '^   FAIL core.kernel llvm-cpp samples/nosuch.cpp: named' "$t/lo.out" && ! loj llvm-cpp \
          && ok "N8: llvm-cpp --only: a program clang gave no IR and a name of none fail by name, nothing judged" || no "N8: llvm-cpp --only, not by name: $(tail -3 "$t/lo.out")"; }
@@ -631,6 +637,14 @@ rg() { # IDS...: run_go --only IDS in $t/gr; the ids its judge was handed in $t/
 }
 rg 'f*' a; [ "$(cat "$t/rg.ids" 2>&1 | tr '\n' ' ')" = "f* a " ] && ok "N9: go's round trip --only 'f*' a hands its judge the names themselves" \
   || no "N9: go's round trip --only 'f*' a handed: $(cat "$t/rg.ids" 2>&1 | tr '\n' ' ')"
+# --only of no name, or of blanks alone, is a usage error, never the whole corpus (judges-named-1223's review, F14: the round trip
+# ran its whole corpus, and held to the record a run that named nothing passed as a whole run)
+rg; s=$?; [ $s = 2 ] && grep -q '^core-kernel go: --only names no program' "$t/rg.out" && [ ! -f "$t/rg.ids" ] \
+  && ok "N9: go's round trip --only of no name: a usage error, status 2, nothing judged" || no "N9: go's round trip --only of no name: status $s: $(tail -2 "$t/rg.out")"
+rg ' '; s=$?; [ $s = 2 ] && grep -q '^core-kernel go: --only names no program' "$t/rg.out" && [ ! -f "$t/rg.ids" ] \
+  && ok "N9: go's round trip --only of a blank: a usage error, status 2, nothing judged" || no "N9: go's round trip --only ' ': status $s: $(tail -2 "$t/rg.out")"
+(cd "$t/gr" && gr ''); s=$?; [ $s = 2 ] && grep -q '^core-kernel go --run: --only names no program' "$t/gr.out" && [ ! -f "$t/gr.lowered" ] \
+  && ok "N9: go --run --only of an empty name: a usage error, status 2, nothing lowered" || no "N9: go --run --only '': status $s: $(tail -2 "$t/gr.out")"
 cdp() { # SAMPLE: cd_prepare of a plan of tx/a.c and tx/b.c, --only both, every SAMPLEth; output in $t/cd.out
   printf 'tx/a.c\ntx/b.c\n' > "$t/cd.only"
   ( eval "$(fn cd_prepare "$here/bin/lib/core/corpus-driver")"; c_list() { mkdir -p "$1"; printf 'tx/a.c\tx\ntx/b.c\tx\n' > "$1/list.tsv"; }

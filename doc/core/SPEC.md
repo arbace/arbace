@@ -30408,8 +30408,9 @@ llvm-native's census, llvm-rust) and N9 (haskell, scheme).
 - **haskell, haskell --run, scheme, go --run** (bin/lib/core's haskell, haskell-run, scheme, go-run): a name of none fails by
   name before the judge (the plan, the lowering), and so does one the step leaves out (haskell's, haskell --run's, scheme's)
   and one not judged: scheme's of no dump, its no-dump row printed; go --run's of no forms, its skipped row printed (the same
-  check fails one of an action not run or of a command, no row of its own). go --run --only of no name is a usage error
-  (status 2). Rows: N9. go --run's names, and those of go's round trip (bin/lib/core/go), are split on blanks and never
+  check fails one of an action not run or of a command, no row of its own). go --run --only of no name, or of blanks alone,
+  is a usage error (status 2), and so is go's round trip's (bin/lib/core/go; the third reading's F14: it ran the whole
+  corpus, and with the record, a run that named nothing passed as a whole run held to it). Rows: N9. go --run's names, and those of go's round trip (bin/lib/core/go), are split on blanks and never
   expanded as a pattern (the second review's F12: an unquoted `$only` made `f*` the files it matched where the run stood). Rows:
   N9.
 - **asm-flat**: a mach-flat table whose `:sample` names a program `:programs` lacks is refused before anything is built.
@@ -30440,7 +30441,10 @@ trip's --only of a script of none, mlir-flat run's two), which replace a row tha
 the only probe. The judges' controls `named-main` and `sample-refused` fail under a mutant each (the names dropped from -main's
 verdict; check's throw removed), and N5's verdict of no program under the review's (the guard's failure made a pass). The rows
 added after the second review (F10 to F13) fail at 89fcfba32c (the branch with main merged, its drivers e76bcbbb44's), 16 of
-17; the one that passes there is named_rows' list of no name, which keeps no row (a guard: the helper did not exist).
+17; the one that passes there is named_rows' list of no name, which keeps no row (a guard: the helper did not exist). The
+third reading's rows (F14: go's round trip --only of no name and of a blank, go --run --only of an empty name) fail at
+f3111176a2; its two rows of a noted line, llvm-cpp's and llvm-native's run, pass there (llvm-cpp always took a line's first
+word), and llvm-native's fails at e76bcbbb44, where its note was read as an expectation.
 
 ## 38. Provenance across the stages (core-prov-1222)
 
