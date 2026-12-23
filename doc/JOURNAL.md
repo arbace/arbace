@@ -1414,3 +1414,11 @@ The unit that A4 reads a class file into, and prints back to its bytes, is lower
 - Its new steps in the gate: core-jvm-eval, core-jvm-eval-b2j, core-jvm-eval-jar-calls.
 
 Reviewed twice by a non-author: one HIGH (Class.forName did not initialize) and its MEDIUMs are cured with rows; the cure of the HIGH broke two fixtures of an initializer that throws, found by the judged run and cured. Decisions CRS23-A10-B1 to B8 are built as recommended, not ruled. Seen in the crops beside it, not cured here: repr/jvm writes no StackMapTable where the form leaves it out; b2j and the JVM crop's runner keep the monitors of a frame that ends by an exception, and the runner names a wrong nest host. Owed with the final proofs: the Java forms' essential check at the interpreted level, since interp.ae changed.
+
+## 2026-12-23 02:39 UTC: crs23-a5b-1223 lands: what the reviews of RISC-V's meaning had left (CRS23 A5)
+
+- A section of code that the file maps for writing is kept as any other: a store into it traps by name (the core ran the old code before, rv64i the new). A read into the code or .rodata, and an mmap at a fixed place or a munmap over it, trap by name too, by whole pages as the calls work.
+- `fma`, single and double, is a function of the program's own in 128-bit whole numbers: no library, no new native. newlib's eleven functions refused for it are lowered now. The reviewer compared 5,720,000 results of the four instructions with rv64i, ties, subnormals and the end of the 128 bits among them: none differs; the row that did not hold the last (sticky) bit now does.
+- Left and named in doc/core/SPEC.md §44.9: the accrued exceptions as a program reads them (2 hours for two functions) and the rounding modes but the default (every float operation in software).
+
+Reviewed by a non-author, three looks in all; no HIGH, no MEDIUM at the end. asm-flat-sample 57 judged and asm-flat-amd64 10, 0 failed, on the branch merged with main. Not run again: asm-flat whole.
