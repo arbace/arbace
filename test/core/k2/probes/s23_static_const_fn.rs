@@ -3,7 +3,7 @@
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
 
-// s23 (rust-pack-2-1223; doc/core/SPEC.md §15.6.10): a static whose initializer calls the program's own const fn: at a const
+// s23 (rust-pack-2-1223; doc/core/SPEC.md §15.6.11): a static whose initializer calls the program's own const fn: at a const
 // argument, over a byte string by a loop (c2r_rt::chars as c2r prints it), one that calls another, one of integers.
 // Each check its own exit status; rustc 1.99.1 (debug and -O): 0
 // expect: status 0

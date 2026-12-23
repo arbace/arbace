@@ -4947,7 +4947,57 @@ does not hold (`ops-function-impls-` and `{impl#0}-call`, `{impl#1}-call_mut`, `
 program with one is refused. **Decision RT-4 (not ruled):** (a) as built, the keys added with the next export; (b) an export for them
 now. Recommended: (a), for c2r prints no such call.
 
-#### 15.6.10 A static's initializer that calls the program's own const fn (rust-pack-2-1223)
+#### 15.6.10 The unsafe operations that involve no raw pointer, and libc's safe functions (idiom-ops-1223)
+
+*The measure* (at main add9d645f8, c2r-idiom's 204 programs, 153 translated; each unsafe operation of §15.6.1's walk given its
+class, a call raw where an argument or its result is of a raw type): 6725 unsafe operations, the record's own total. 5502 involve a
+raw pointer (a dereference 2005; a raw pointer's method 1286, `.read`/`.write` of a static through `&raw` most; libc's calls with a
+raw argument 1237, printf's format 1099 of them; the program's own unsafe fns given a raw argument 974). 1223 (18.2%) involve none:
+
+| class | operations | share of all | programs |
+|---|---|---|---|
+| a call of the program's own unsafe fn, no raw argument or result | 662 | 9.8% | 77 |
+| a call of libc's (or another unit's) function, no raw argument or result | 392 | 5.8% | 153 (abort 225, raise 50, fabs 10, exit 7) |
+| a union member's read | 96 | 1.4% | 14 |
+| a VaList's next_arg | 58 | 0.9% | 8 |
+| a static mut or an extern static by name | 12 | 0.2% | 5 |
+| calls of no type | 3 | | |
+
+*Built* (the second class; built as recommended, not ruled, main's rule of 2026-12-23): libc's functions **defined by C for every
+value of their scalar arguments, writing nothing through a pointer they kept**, are declared `safe fn` in the crate's
+`unsafe extern "C"` block (Rust 2024), and their calls stand in no unsafe block (c2r's `safe-libc`, `safe-extern?`): abort, exit,
+_Exit, quick_exit, raise, and the mathematical functions of doubles and floats that at most set errno (fabs, sqrt, cbrt, hypot, the
+trigonometric, hyperbolic, exponential and logarithmic functions, pow, floor, ceil, round, trunc, rint, nearbyint, fmod, remainder,
+fmin, fmax, fdim, fma, copysign, ldexp, scalbn, erf, erfc, tgamma, each with its `f`), where the unit defines none of them, the
+declaration is a prototype, not variadic, every parameter and the result an integer or floating type. exit and raise come under the
+one rule: each is defined for every int, and the handlers they run (atexit's, at_quick_exit's, signal's) were registered by an
+unsafe call, where that promise is made; exit is defensible under two threads too, musl's exit taking its lock. Not in: abs and
+labs (abs(INT_MIN) is undefined), the ctype functions (undefined outside unsigned char and EOF), rand and srand (no thread-safety),
+any function of another unit. c2r's own abort (`__builtin_trap`'s, the panic handler's) is the same declaration's call; c2r_rt's
+module keeps its own extern block, as it was. The rungs then settle as before (§15.2: V an unsafe block of its own, or a callee
+of V, a fixpoint): a function whose only unsafe operations were these calls is S, and its callers in turn.
+
+
+*Moved* (the record made again; the fixture's own counts left out): unsafe operations 6725 → 6538, unsafe blocks 4709 → 4531,
+unsafe fns 791 → 784; seven functions of five programs moved from V to S (c2r-abort-plain.c 2, 20021127-1.c 2, c2r-abort.c,
+c2r-complex.c, cxgo's `main no args.c` one each), callers by the fixpoint included. 153 programs lose one operation each, the panic
+handler's abort; 16 lose more (bisect 10, fft 9, c2r-complex 4, the rest 2 or 3). The rest of the class stays: raise and abort
+in c2r_rt's own helpers (its module keeps its extern block), and another unit's functions.
+
+*The bound place's address* (built, main's cure of 2026-12-23; rustc 1.99.1's unused_unsafe on bisect.c): a place with effects
+bound once (bind-place: `let q = &raw mut PLACE;`) whose text is a plain dereference `*E` of a pointer's value (flat.deref's, a
+pointer's index) is bound to E itself, with no `&raw mut *` and no unsafe block of its own (a raw borrow of a dereference reads
+nothing: rustc's block was unnecessary), E keeping the blocks of its own parts; a member `(*p).f` and an array's element keep
+their form. A pointer moved by a constant 0 is the pointer (no `.wrapping_add(0usize)`). Every pointer's value is `*mut` (§15.3),
+so no cast.
+
+*Not built* (the first class; main, 2026-12-23): a function of the program is not printed safe on a new promise; an unsafe fn whose
+body could go wrong for some argument or state stays one. No analysis of static muts, no union rule.
+
+*Checks*: test/core/kernel/c2r-safe-libc.c (four functions S, run equal to ci's); the control `safe-decl` (the declarations
+unsafe, the calls bare) refused by the unsafety judge (E0133); the c2r-idiom record made again.
+
+#### 15.6.11 A static's initializer that calls the program's own const fn (rust-pack-2-1223)
 
 In a run without a record a static with a value of its own is evaluated by eval-promoted (K2, G2), which called core's const fns by their exported
 bodies and refused the program's own ("no value for static"): c2r_rt::chars, a string literal lent as `&[i8]` (§15.7.2), stopped c2r-refs.c and
@@ -25071,9 +25121,8 @@ worktree); arm64, not run.
 
 **A boundary's modules** (mc-bound-hs-1223, §36.34): the verb `bound` compiles quintet's Haskell side, its modules as the
 program's text holds them, each closure and thunk counted, registered by `Attach`, a closure refused left by name; the runtime half
-only in the compiled executable's copy of `hs` (CR8-J21). Of the mutants above, `no-update`, `known-arity` and `strict-lazy` are
-found on quintet too; `no-blackhole`, `catch-twice` and `no-depth` are owed there (CR8-J23), found here by `Deadlock`,
-`haskell_managed` and `haskell_steps`.
+only in the compiled executable's copy of `hs` (CR8-J21). Of the mutants above, `no-update`, `known-arity`, `strict-lazy`,
+`no-blackhole`, `catch-twice` and `no-depth` are found on quintet too, the last three since hs-quintet-1223 (§36.34).
 
 ### 32.40 JavaScript, the fifth crop (mc-js-1222; 32.30 to 32.32 are Haskell's)
 
@@ -28685,8 +28734,8 @@ package `hs` copied into the compiled module with hscompiled's file (`go/arbace/
 §32.32), so the evaluators' executable keeps its `hs` as it is (CR8-J21); the primops' kinds asked of that copy
 (`MC_PRIMKINDS=1`, a small program of the module); the closures' shapes printed by hsi's generator over the side's dump in the
 evaluators' executable (`boundrun quintet-aot CORE --libs DIR OUT`, `Machine.GenAOT`, hsi's own: §32.32's shapes, never
-written again); the two modules compiled, `m_main_Bound` 315 closures (907 functions) and `m_main_Quintet` 982 closures (2,575
-functions), none left.
+written again); the two modules compiled, `m_main_Bound` 315 closures (907 functions) and `m_main_Quintet` 1000 closures (2,652
+functions since hs-quintet-1223), none left.
 
 **The run.** In the mode `compiled`, `initHs` calls corehs's `Register` (every closure of the lowered units) and then each
 package's `Attach`, whose registrations replace corehs's for the closures it compiled: a closure the compiler left keeps corehs's,
@@ -28707,14 +28756,8 @@ handles, calls in flight, the lock and its 21 runtime controls' verdicts, the re
 `:js`, `:hs`, and the sets `:scheme-missed`, `:ocaml-missed`, `:js-missed`, `:hs-missed`), and the controls `skip-hs`,
 `hs-evaluator` (the facts' `count hs -`, as the base wrote nothing for quintet), `hs-shifted`, `refuse-one`, `refuse-side` and
 `refused-recorded` with Haskell's side. Haskell's faults of §32.30 on quintet's side (CR8-J23): `no-update`, `known-arity` and
-`strict-lazy` found (hsi's start refuses the side: a carrier not evaluated; a case on a function; a case on a thunk); `no-blackhole`
-and `catch-twice` owed, named by each run: at -O0 GHC leaves no `catch#` in quintet's own modules (the library's `catch` is a
-call, run by hsi), so `catch-twice` changes no package, and no row re-enters a thunk of the module's, which `no-blackhole` needs.
-Their rows need GHC (Quintet.hs's STG is the oracle tier's): written for main (CR8-J24). Both stay found on §32.32's fixtures
-(`Deadlock`, `haskell_managed`). `no-depth` (§32.32: no test before a direct call) is owed too (the review of 204ffd3344, F2): in
-the packages (660 lines), reached by no row, since no row of quintet recurses deep in Haskell alone (`hs_down`'s depth is
-Scheme's calls); `haskell_steps` finds it. The owed mutants' comparison (`hsch`: the packages' printed lines, their heads aside,
-a file only in one a line) has its control: one head changed is absent, a body's line more or a file dropped is found. The
+`strict-lazy` found (hsi's start refuses the side: a carrier not evaluated; a case on a function; a case on a thunk);
+`no-blackhole`, `catch-twice` and `no-depth`, owed until hs-quintet-1223, found each at a row of its own (below). The
 reviewer's sweep of §32.32's other faults on quintet (204ffd3344): `update-few` and `lose-refs` found, `name-refs` refuses the
 side (the record fails), `lose-const` and `no-turn` absent from the packages.
 
@@ -28731,6 +28774,43 @@ a callback does; an asynchronous exception that waits for the call's return). Wi
   Haskell's thread before the value crosses (CR8-H3), the call's error and no half list;
 - the threads at a call out: `hs_map`'s callbacks each call into Haskell twice (`hs_collect`, then `hs_u64`), each call a thread
   of its own run to its end while `hs_map`'s thread is out in Scheme: `#(11 21)`.
+
+**The rows of Haskell's own code** (hs-quintet-1223; Quintet.hs compiled again by the pinned GHC, `bound-hs`). Three exports of
+quintet's, called from Scheme's side, each at both of its arguments; the evaluators' two ways (core, composed) agree, and GHC
+9.14.1 gives the same answers for the same functions with Scheme's part written in Haskell (-O0 -fno-omit-yields: without it
+GHC itself never interrupts a loop that allocates nothing):
+
+| row | what it does | its answer | the fault it finds, and what that gives |
+|---|---|---|---|
+| `hs_itself 0`, `1` | a thunk that needs itself, by its own thread, or by a callback while its evaluation is out in Scheme | `NonTermination: <<loop>>`, both | `no-blackhole`: its code run again, `2` |
+| `hs_handled -1`, `1` | the module's own `catch#`, over an exception and over a value; the handler calls Scheme | the handler's line once, `8`; `2` | `catch-twice`: the addition's frame popped, `7`; `1` |
+| `hs_climb 1000`, `-1` | two functions in tail calls of each other, ten times past the 100 calls compiled code nests on Go's stack; without an end, in a thread that is killed | `500500`; `-1` | `no-depth`: Go's stack overflows (1 GB), the process ends |
+
+The judge holds each of the three faults to its row (`hs_row`): the first line that differs from the expectation is the row's, any
+other line first fails; `no-depth`'s output is lost with its process, so its trace must be of `left` and `right`, by the names
+their package gives them. Its control: a run as the expectation is found at none. The runtime's controls are not run on these three. A bound re-entry (the thunk's code gives 2 when it is run a third time) keeps the faulty run short: without
+it the run went on to hsi's stack limit, 67 s. `left` and `right` are NOINLINE: GHC writes one into the other at -O0 too, and one
+loop calls nothing. `bound-sample compiled:quintet,no-blackhole,catch-twice,no-depth` runs quintet's judge and those
+mutants alone.
+
+**The functions never entered** (hs-quintet-1223, sorted by the package's own text, a function under the top-level name it
+belongs to): 863 of 3,559 (869 of 3,543 before the row below), none of them of the runtime or of base: the two packages hold only
+quintet's and Bound's modules (the library's closures run on hsi and are not counted).
+
+| count | what |
+|---|---|
+| 552 | made by GHC: instances' methods and dictionaries, type descriptions (274 of Bound, 278 of Quintet) |
+| 51 | constructors as functions, and field selectors (17, 34): a saturated constructor or a match enters none, and hsi takes a selector's field at once |
+| 148 | entered by the runtime controls' run (`--controls`: 2,844 of 3,559), which the count of the rows' run does not hold (8, 140) |
+| 19 | Bound's written code: seven selectors of its classes and fields (as above), two dictionaries, the call stack of its `error`s (6), a malformed carrier (2, a fault of the world's), two texts of `nameOf` |
+| 93 | quintet's written code |
+
+Of the 93, 66 are `rows`': the `Show` of a value whose row raises, the call stacks and places of the rows' own `error`s, which no
+text here prints, and the branch a row's outcome does not take; 9 are three exports' type descriptions of `IO`; 17 belong to
+the controls' programs refused or ended by design (`hs_nest` 5, refused at the start; `hs_make` 5, its function let go,
+never called, and its type; `hs_exit_loop` 3, ended while it waits; `hs_cycle` 2; `hs_give_box` 1) and to the fault's own branches (`hs_climb` 1);
+`hs_itself` 1 is a counter's last sum, which nothing reads. Six more were branches a row can take, and one row now does: `mix` with a
+string in its option and `caught` over an exception of Haskell's that is no `ErrorCall`. The record: 2,696 of 3,559 entered.
 
 ### 36.35 Decisions (CR8-J20 to CR8-J24), not ruled: what is built carries the recommended option
 
@@ -28759,7 +28839,8 @@ a callback does; an asynchronous exception that waits for the call's return). Wi
 - (a) `no-blackhole`, `catch-twice` and `no-depth` owed: the sample builds and runs them, names each with what it changed in the packages,
   fails if one is found while owed (so the list is taken down when the rows land), and §32.32's fixtures still find all three.
 - (b) A fixture of the boundary's own beside quintet: a second Haskell side, which needs GHC as quintet's does.
-- *Recommended: (a)* until main runs GHC for the rows written in `.tmp/for-main/mc-bound-hs/`.
+- *Recommended: (a)* until main runs GHC for the rows written in `.tmp/for-main/mc-bound-hs/`. Status (hs-quintet-1223): they are
+  run, the three faults found on quintet, none owed.
 
 **DECISION CR8-J24: the rows of laziness without GHC.**
 - (a) Rows of the other sides (Scheme's) through Haskell's exports, the Haskell rows owed written for main.
@@ -30501,7 +30582,8 @@ A word is added with its flat operation in `expressions` or `statements` of `arb
 | CRS23-A5-B17 | `fma` by whole numbers of 128 bits, written in the table's words | link musl's `fma`; a new function of the evaluator | no library and no new native; the flat program stays whole |
 | CRS23-A5-B18 | the exceptions of floats kept for a whole program, when anything it reaches reads one | for each operation whose exceptions a read may see; always | what a program does without them costs nothing and stays as it was; a write nobody reads falls away all the same (§44.6) |
 | CRS23-A5-B19 | the exceptions, and results in other modes, by functions in whole numbers of 128 bits | error terms by float operations; the processor's own mode and flags | one way for every operation, format and mode, exact at the ends of the range; Go and the evaluator give no access to the processor's |
-| CRS23-A5-B21 | what `mprotect` takes away in a table of ranges, asked at each store of a program that may call it | the evaluator's own page rights; every program | the evaluator keeps no rights and other crops use it; a program without the call costs nothing |
+| CRS23-A5-B21 | (superseded by CRS23-A5-B22, row 12) what `mprotect` takes away in a table of ranges, asked at each store of a program that may call it | the evaluator's own page rights; every program | the evaluator keeps no rights and other crops use it; a program without the call costs nothing |
+| CRS23-A5-B22 | what a program's `mmap` and `mprotect` permit is crt's to keep, as Linux keeps it (crt-four, `Mem.Protect`): the lowering hands every call on unchanged and keeps nothing of its own; it traps by name only an `mprotect` that takes `PROT_EXEC` from a page of the code, in a program that may call it | B21's table, asked at each store; the guards beside crt's | the guards were there only because crt kept no rights; one keeper ends a program as Linux does (139, `ENOMEM`, `EFAULT`) and not by a name of the core's; a program without the call is byte for byte what it was (leftovers' row 12, main 2026-12-23) |
 | CRS23-A5-B14 | (superseded by B18 and B20, §45.4) floats' exceptions and other rounding modes refused in the lowering, the table saying them | drop the flags | a program that reads them would go on with wrong ones |
 
 ### 44.6 Down to the flat dialect
@@ -30538,10 +30620,17 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   file maps without writing, `.rodata`'s too, and every section of instructions, one mapped for writing among them); a store there traps by name, and
   so does a system call that would write there or put other memory in its place (`read`; `mmap` at a fixed place and `munmap`, by whole pages). So does one after an `mprotect` that lets it: the machine would run
   the new instruction, and what was lowered is the old one. `fence.i` is refused already.
-- **What a program's `mprotect` takes away of writing is kept** (CRS23-A5-B21, not ruled): a store or an atomic operation into it traps by the same name, a system call that would write
-  there too. Only in a program whose own text may call it: each system call's hook says by which numbers it does (`:takes`), and one whose number
-  the block does not know counts. A register's part that is written is a known number too (amd64's `movl $60, %eax`), or every amd64 program would be such a one. There the state has up to 1,024 ranges, two functions of the program's own (`mach$touches`, `mach$guards`) ask and change them, by whole pages, and
-  each store asks first, by all its bytes; what is given back, unmapped, mapped anew or below which the heap's end is put (`brk`) is written again, and a protection of no bytes keeps nothing. In every other program there is nothing.
+- **What a program's `mmap` and `mprotect` permit is crt's to keep** (CRS23-A5-B22, leftovers' row 12): the judge hands each call on as it is, and crt keeps
+  the pages' protection as Linux does (crt-four, doc/c/SPEC.md §12.1). A read of a page with no permission and a store or an atomic operation into a
+  read-only one end the program with 139, a segmentation fault, as on the processor; `mprotect` of a page not mapped is `ENOMEM`, the pages before the
+  hole changed all the same; a system call's buffer there is `EFAULT`. Up to row 12 the lowering kept what `mprotect` took away of writing itself, a
+  table of ranges asked at each store (CRS23-A5-B21), which ended such a program by a name of the core's instead.
+- **The code's execution is the lowering's**: the lowered code never fetches from crt's memory, so an `mprotect` that takes `PROT_EXEC` from a page of a
+  section of instructions (from its page's start, for more than no bytes) traps by name ("a system call that takes the execution away from the code"), where
+  Linux faults at the next instruction fetched there. Only in a program whose own text may call `mprotect`: each system call's hook says by which numbers
+  it does (`:takes`), and one whose number the block does not know counts. A register's part that is written is a known number too
+  (amd64's `movl $60, %eax`), or every amd64 program would be such a one. In every other program the unit is what it was, byte for byte. Code made while the program runs
+  (written into a page that `mprotect` then lets run) is no function: a jump to it traps as at any address that is none.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
 - **Atomic accesses** are flat's, 8 bytes at most; 16 bytes of an exclusive pair or a casp are the wide nodes after `(fence "libatomic")` (§47.8,
   CRS23-A8c-B1), and another of 16 is refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
@@ -30589,8 +30678,15 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
   4,000 by chance, among them the rounded product taken away and results below the least normal number, mixed into four numbers held to rv64i's, and one sum
   that only the last bit kept in a shift rounds as it should. `mach-riscv64-flags` keeps exceptions across calls, a jump and a register as a C library's functions do, then takes
   `mach-riscv64-sweep.s`: every operation over the corners of both formats and by chance, each result and its exceptions mixed into four numbers; `mach-riscv64-modes` takes it in each of the five
-  modes, twenty numbers, all rv64i's. Six for `mprotect`: pages given back by parts, by a mapping and by the heap, which passes, and what must trap: a store above what was given back, one that begins below the page, one after a
-  call whose number is read from memory, one above what is mapped anew, and a `read`.
+  modes, twenty numbers, all rv64i's. Six for `mprotect`, each held to rv64i's 139 or 0 since row 12 (crt keeps the pages): pages given back by parts, by a mapping and by the heap, a store above what was given back, one that begins below the page, one after a
+  call whose number is read from memory, one above what is mapped anew, and a `read`. Row 12's eight, each with an amd64 and an arm64 twin
+  (`mach-amd64-NAME.s`, `mach-arm64-NAME.s`, whose processors give the same status): a page `mmap` gives with no permission read (`noneread`), one it
+  gives readable alone written (`rowrite`), one `mprotect` takes every permission from read (`protnone`), `mprotect` of a page given back, alone and after a
+  mapped one (`unmapped`: `ENOMEM`, the page before the hole read-only all the same), the permissions together (`pages`: `write`'s `EFAULT` from a page with
+  none, an atomic addition into a read-only one), each ending with 139; and what traps by name: the code's execution taken away (`noexec`, and `noexecnum`
+  by a number memory holds) and code made while the program runs called (`jit`). On `unmapped` and `pages` rv64i differs from Linux (its kernel layer,
+  go/arbace/emu, changes no page when one is not mapped, and its `write` reads a page with no permission): their headers say Linux's status, the
+  arm64 processor's.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
 successors swapped, a
@@ -30600,8 +30696,8 @@ tail call that forgets what its caller wants, a reservation of any size, an inte
 unwritten, a case copied, a jump to no function that comes back, an unaligned store-conditional, a store into the text; code
 mapped for writing not kept, an atomic store into `.rodata`, places taken for cases that are functions, a mapping over the text, a product
 rounded before the addition, a shift's last bit not kept; exceptions that a call forgets, too small judged before rounding, a quotient's remainder forgotten, exceptions kept where nothing
-reads them (the text's length), down taken for up, what is too great infinite in every mode, a zero sum positive when rounding down, frm not read; a page made read-only written, and those above one given back; a protection of nothing kept, a mapping and a heap's end that give nothing back, a call of an unknown number passed over, a store
-asked by its first byte alone, what is left above a mapping forgotten, and infinity by zero with a NaN added not invalid.
+reads them (the text's length), down taken for up, what is too great infinite in every mode, a zero sum positive when rounding down, frm not read; mmap's and mprotect's permissions not handed on to crt, the code's execution taken away unasked, a call of an unknown number taken for no mprotect,
+and infinity by zero with a NaN added not invalid. Row 12's three are on the amd64 and arm64 files too, held to each program's own verdict.
 
 **The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
 by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20
@@ -30642,14 +30738,16 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
 
 Each is refused by name, or traps by name, until it is built:
 
-- **Several threads** (`mach.reserve`, B13): a call that makes one traps in the judge, and the state, the reservation and the ranges without writing are one thread's.
+- **Several threads** (`mach.reserve`, B13): a call that makes one traps in the judge, and the state and the reservation are one thread's.
 - **16-byte atomics** (`wide-atomic`) other than arm64's exclusive pairs of X and casp, which are the wide nodes since A8c (§47.8): an rmw, an atomic
   load or store of 16 bytes (no row has one), and a compare and swap of 16 bytes whose old value no let takes.
 - An object that is not linked (`reloc`).
-- **Memory's other permissions.** Kept is what a program's `mprotect` takes away of writing (§44.6). Not kept, and not named: a page that may not be read
-  either (`mprotect` or `mmap` with no permission) is read, one that `mmap` gives without writing is written, and `mprotect` of what is not mapped succeeds. rv64i ends each with
-  a fault or an error.
-- **A trap of the core has one status**, so a program that a signal ends has its status only when that is an illegal instruction's; a program's own handler of a signal is never run.
+- **Memory's permissions**, since row 12 crt's (§44.6, CRS23-A5-B22), but for two left as they were, each named: the file's read-only segments are
+  mapped writable in crt and kept by the lowering (`:kept`), so a store there traps by name (132) where Linux ends with 139, and one after an
+  `mprotect` that lets it write traps all the same (mapping them read-only in crt would change every program's unit: not now); and `PROT_EXEC` is
+  read only of the code's pages, as above.
+- **A trap of the core has one status** (132, an illegal instruction's), so a program that a trap by name ends has its status only when that is the signal; a
+  fault crt raises, a page's, ends with its own (139). A program's own handler of a signal is never run.
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
 
@@ -30919,6 +31017,8 @@ registers are empty, and the precision the control word asks for.
   naming function alone (CRS23-A7-C5). musl's `lgammaf_r` jumped to such a place and was trapped as at no function's address; of its 1,350 objects 30
   functions jump through a register, `printf_core` among them.
 - **An object with a compressed debug section links** (`:compressed`), and one whose compressed section is loaded is refused by name.
+- **Memory's permissions** (row 12, §44.6): the eight programs of `mach-riscv64-NAME.s`'s row as `mach-amd64-NAME.s`, with their three controls; on an
+  amd64 host the processor runs the five that pass (139 each) and is the record of the three that trap by name (`noexec`, `noexecnum`: 139; `jit`: 0).
 - **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
   bare number for 128 bits, a register's part no known number (the program's length, `:lines`), a shift's flags taken for perhaps not set,
   a table of differences not read.
@@ -31150,6 +31250,9 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
   convention is taken for granted), FPCR written beside a read (`mach-arm64-fpcr-set.s`, since CRS23-A8-B22; `mach-arm64-fpcr.s` reads 0 and
   passes, exit 7), and `dc civac` (`mach-arm64-cache.s`: "SYSxt has
   no row for the operands [3 7 14 1 X0]").
+- **Memory's permissions** (row 12, §44.6): the eight programs of `mach-riscv64-NAME.s`'s row as `mach-arm64-NAME.s`, with their three controls; this
+  processor runs the five that pass (139 each), and by hand gave 139 for `noexec` and `noexecnum` and 0 for `jit` (a `ret` written, made executable and
+  called), the statuses the headers hold.
 - **Controls**, each found where it names: a number changed in the unit (`ubfx`'s, "fields x9"), a W write that keeps the upper half
   (W3's view, "fields x3"), values read after the instruction (the lowering's `:no-before`: the driver's `blr x30`, which sets LR, goes to
   the new LR, "a jump to an address that is no function's"), two successors swapped (the driver's loop ends at once: "selects x0:
@@ -31529,7 +31632,7 @@ Checks:
 - In the other instruction sets:
   - riscv64's programs that jump through a register are unchanged (34 judged, 0 failed, either set).
   - amd64's hello lowers to 16,472 lines of text, down from 18,674. Its `:lines` bound moves from 19,000 to 17,500, so that
-    `:parts-unknown` (18,663) is still caught.
+    `:parts-unknown` (18,663) is still caught. Since row 12 the control adds the exec check alone (16,538 lines), and the bound is 16,500.
   - amd64's state passes. Over every named function it was refused ("MOV64mr reads R11": syscall's R11, followed from a callee).
 - The dozen of §47.9 (musl's libc.a and libgcc.a, linked by Arbace) is held to the processor byte for byte, exit 7, 197 records:
   - strlen, memcpy, memset, strcmp, strchr, atoi, qsort, strtod, floor, sqrt, fma, lrint, lround and strtol;
