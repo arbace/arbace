@@ -7,7 +7,6 @@ fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
 // h4 (doc/core/SPEC.md §15.6.9): a function item or a function pointer called through a Fn trait in a run without a record: its
 // FnPtrShim is no body of core's, native-core-plan builds it. Each check its own exit status; rustc 1.99.1 (debug and -O): 0
 // expect: status 0
-// (`&F` as an FnOnce or FnMut is core's impl, whose bodies the pack does not hold: not here)
 fn double(x: i32) -> i32 { x.wrapping_mul(2) }
 fn negate(x: i32) -> i32 { 0 - x }
 fn same<T: Copy>(x: T) -> T { x }
@@ -36,6 +35,11 @@ fn run(mut o: Option<&mut [i32]>, sel: i32) -> i32 {
     if twice(double, 3) != 12 || twice(f, 3) != 12 { return 9; }
     if both(&double, 4) != 10 || both(&f, 4) != 10 { return 10; }
     if sum(add) != 42 { return 11; }
+    // a reference to one, core's impls for &F and &mut F: Fn, FnMut and FnOnce through &F, FnMut and FnOnce through &mut F
+    let mut g = f;
+    if Some(8).map(&f).unwrap() != 16 || once(&double, 9) != 18 { return 12; }
+    if twice(&double, 3) != 12 || both(&&double, 4) != 10 { return 13; }
+    if once(&mut g, 9) != 18 || twice(&mut g, 3) != 12 { return 14; }
     0
 }
 #[unsafe(no_mangle)]
