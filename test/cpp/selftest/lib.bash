@@ -21,6 +21,22 @@ bad() { echo "BAD: $*"; nbad=$((nbad+1)); }
 die() { echo "BAD: $*"; exit 1; }
 finish() { [ "$nbad" = 0 ] && echo "selftest $(basename "$0" .sh): ok" || echo "selftest $(basename "$0" .sh): $nbad bad"; [ "$nbad" = 0 ]; }
 
+# tree_copy DIR PATH...: a stand-in checkout in DIR, for a test that changes the checkout's files: each PATH (of the checkout, what the
+# test changes or a tool may write) copied, every other entry of the checkout a link to it, so that no list here goes stale when a
+# script reads one directory more (a copy of bin, arbace and cpp alone lacked VERSION, the mark of a checkout to the libraries' guard,
+# queue 638, and then tools/llvm: runtime-key and pp-shrink failed unseen, selftests-copy-1223). .git, .tmp and target/ are left out
+tree_copy() {
+  local d=$1 p q e; shift
+  mkdir -p "$d" || return 1
+  for p in "$@"; do mkdir -p "$d/$(dirname "$p")" && cp -r "$root/$p" "$d/$p" || return 1; done
+  for q in . $(for p in "$@"; do while p=$(dirname "$p"); [ "$p" != . ]; do echo "$p"; done; done | sort -u); do
+    for e in "$root/$q"/*; do
+      e=${e##*/}
+      [ "$q/$e" = ./target ] || [ -e "$d/$q/$e" ] || ln -s "$root/$q/$e" "$d/$q/$e" || return 1
+    done
+  done
+}
+
 # fake_runtime DIR [TREE]: a runtime at TREE's key (default the checkout) that holds only the pending flag (rt.o) and empty
 # archives: enough for a program that uses no library (min.cpp), without runtime-build's minutes
 fake_runtime() {
@@ -29,8 +45,10 @@ fake_runtime() {
   printf '_Thread_local int cx$pending;\nvoid cx$uncaught(void) { __builtin_abort(); }\n' > "$d/rt.c"
   gcc -c "$d/rt.c" -o "$d/rt.o"
   ar rcs "$d/liblstdc++.a"; ar rcs "$d/liblstdc++exp.a"
-  "$tree/bin/cppi" runtime-key --print > "$d/key.txt" || return 1
-  sha256sum < "$d/key.txt" | cut -d' ' -f1 > "$d/key"
+  # (the key of this OUT, its closure's line in it, cpp-key; and the records' mode's, ORS27, as runtime_build writes both)
+  "$tree/bin/cppi" runtime-key --print "$d" > "$d/key.txt" || return 1
+  ( unset CPPI_LIVE CPPI_GCC; "$tree/bin/cppi" runtime-key --print "$d" ) > "$d/key.records.txt" || return 1
+  sha256sum < "$d/key.txt" | cut -d' ' -f1 > "$d/key"; sha256sum < "$d/key.records.txt" | cut -d' ' -f1 > "$d/key.records"
 }
 
 # min_list FILE [NAME]: a lower-check list of test/cpp/selftest/min.cpp
