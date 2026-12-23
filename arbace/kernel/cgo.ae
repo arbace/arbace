@@ -85,7 +85,8 @@
 ;; address not rounded; cgo-var-struct.c), and cx-real, cx-annex,
 ;; cx-scale, cx-fold, cx-late in C's own fixtures of its complex arithmetic (test/c/judge/complex-*-run.c); §15.7.2's ref-null (a null
 ;; given to a printed parameter made a zero object's address; cgo-refs-struct.c), ref-cfacts-throw (cfacts failing,
-;; arbace.kernel.cgo.refs/answer), ref-refs-throw (refs/crt-declines failing) and ref-on, which plants nothing: each turns *refs* on (cgo-controls' refs-on).
+;; arbace.kernel.cgo.refs/answer), ref-refs-throw (refs/crt-declines failing), ref-slice-offset and ref-slice-long (ref-subslice;
+;; cgo-refs-slice.c), and ref-on, which plants nothing: each turns *refs* on (cgo-controls' refs-on).
 (def ^:private fault (System/getenv "CGO_FAULT"))
 (defn- fault? [nm] (= fault nm))
 
@@ -93,7 +94,8 @@
 ;; cfacts gives a shape the printer takes as Go's own pointers. Off by default; off, no form changes.
 ;; A fault of theirs (CGO_FAULT=ref-...) turns them on.
 (def ^:dynamic *refs* (or (= "1" (System/getenv "CGO_REFS")) (boolean (some-> fault (str/starts-with? "ref-")))))
-(defn- gptr? "Whether value v is a Go pointer (a printed parameter's, an object's address given to one)." [v] (boolean (:gptr v)))
+(defn- gptr? "Whether value v is a Go pointer or slice (a printed parameter's, an object's address given to one)." [v] (boolean (:gptr v)))
+(defn- gslice? "Whether value v is a Go slice (a printed :slice parameter's, :gptr's :slice)." [v] (boolean (:slice (:gptr v))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the unit's operations
@@ -2030,16 +2032,44 @@
   (some-> (:why (:refs *ctx*)) (swap! #(if (contains? % k) % (assoc % k why))))
   (machine! why))
 
-(defn- ref-g "A printed parameter's Go type: a pointer to its target's Go struct or Go scalar." [to]
-  (list '* (or (agg-g to) (place-g to) (machine! "a Go pointer to a target of no Go value"))))
+(defn- ref-g "A printed parameter's Go type: a pointer to its target's Go struct or Go scalar, or a slice of them." [to slice?]
+  (list (if slice? 'slice '*) (or (agg-g to) (place-g to) (machine! "a Go pointer to a target of no Go value"))))
+
+(defn- ref-slice? "Whether printed parameter k is a slice." [k] (boolean (#{:slice :slice-mut} (:shape (get-in (:refs *ctx*) [:params (first k) (second k)])))))
+
+(defn- ref-subslice
+  "The Go slice of the elements from place p on (an element of a Go array or slice, or a Go array whole when whole?) for printed
+  slice parameter k. Faults (cgo-refs-slice.c): ref-slice-offset, the element's index dropped (the slice from the array's start);
+  ref-slice-long, a slice one element longer than the array (a panic where it is made)."
+  [k p whole?]
+  (let [vals (place-vals p) [s es] (seqv vals) q (place-with p es)
+        [base i] (cond
+                   whole? [(if (= :garr (:place q)) (:name q) (place-expr q)) nil]
+                   (= :gelem (:place q)) [(place-expr (update q :idxs pop)) (:e (peek (:idxs q)))]
+                   (and (= :gv (:place q)) (= :i (first (peek (:path q))))) [(place-expr (update q :path pop)) (:e (second (peek (:path q))))]
+                   :else (ref-decline! k "an object of one given to a Go slice"))
+        i (if (fault? "ref-slice-offset") nil i)
+        ;; (of the slice of the array: a bound past an array's constant length is the compiler's to refuse, a slice's the run's)
+        e (cond (fault? "ref-slice-long") (list 'subslice (list 'subslice base) (or i 0) (list '+ (list 'len base) 1))
+                i (list 'subslice base i)
+                :else (list 'subslice base))
+        el (if whole? (:of (chk/unq (:ct p))) (:ct p))]
+    (merge (merge-flags vals) {:e e :g (list 'slice (place-g el)) :s s :gptr {:to el :slice true}})))
+
+(defn- ref-element
+  "Element i (a value) of Go slice value v, of type ct: a place of a Go value any call may change."
+  [v i ct]
+  (when (seq (:s v)) (machine! "a Go slice of statements indexed"))
+  {:place :gelem :arr (:e v) :idxs [i] :ct ct :g (place-g ct) :shared true :refw true})
 
 (defn- ref-address
   "The Go pointer to the object at place p given to printed parameter k: &x of a Go variable, its element or member; an object in
-  crt's memory declines k."
+  crt's memory declines k. A slice parameter's: the slice from that element (ref-subslice)."
   [k p]
   (if (and (#{:local :gelem :gv} (:place p)) (:g p) (not (:bits p)))
+   (if (ref-slice? k) (ref-subslice k p false)
     (let [vals (place-vals p) [s es] (seqv vals)]
-      (merge (merge-flags vals) {:e (list 'addr (place-expr (place-with p es))) :g (list '* (:g p)) :s s :gptr {:to (:ct p)}}))
+      (merge (merge-flags vals) {:e (list 'addr (place-expr (place-with p es))) :g (list '* (:g p)) :s s :gptr {:to (:ct p) :k k}})))
     (ref-decline! k "an object given to a Go pointer, in crt's memory")))
 
 (defn- ref-element0
@@ -2053,10 +2083,12 @@
       (ref-decline! k "an array given to a Go pointer, in crt's memory"))))
 
 (defn- ref-target
-  "*p of Go pointer value v: its target's place, a part of a Go value any call may change."
+  "*p of Go pointer value v: its target's place, a part of a Go value any call may change; of a Go slice, its element 0."
   [v ct]
   (when (seq (:s v)) (machine! "a Go pointer of statements dereferenced"))
-  {:place :gv :root (list 'deref (:e v)) :path [] :ct ct :g (place-g ct) :shared true :refw true})
+  (if (gslice? v)
+    (ref-element v (lit-val 0 'int64) ct)
+    {:place :gv :root (list 'deref (:e v)) :path [] :ct ct :g (place-g ct) :shared true :refw true}))
 
 (defn- ref-compare "h (== or !=) of a Go pointer and null." [h [x y]]
   (let [[p n] (if (gptr? x) [x y] [y x])]
@@ -2071,11 +2103,12 @@
     (do (when-not (contains? (:plain *ctx*) nm) (machine! "a call of " nm ", whose Go pointers' function is machine"))
         (vec (map-indexed (fn [i v]
                             (if-let [p (get ips i)]
-                              (cond (gptr? v) v
+                              (cond (gptr? v) (if (= (gslice? v) (boolean (#{:slice :slice-mut} (:shape p)))) v
+                                                  (ref-decline! [nm i] (str "an argument of " nm " a Go pointer where a slice is (or the other way)")))
                                     (and (go-const? v) (zero? (long (:c v))))
-                                    (let [to (:to (ctype (:t p))) g (ref-g to)]
+                                    (let [to (:to (ctype (:t p))) sl (#{:slice :slice-mut} (:shape p)) g (ref-g to sl)]
                                       ;; Fault (test/core/kernel/cgo-refs-struct.c): ref-null, a null taken for a reference (a zero object's)
-                                      {:e (if (fault? "ref-null") (list 'addr (list 'lit (second g))) (list 'conv g nil)) :g g :s [] :gptr {:to to}})
+                                      {:e (if (and (not sl) (fault? "ref-null")) (list 'addr (list 'lit (second g))) (list 'conv g nil)) :g g :s [] :gptr {:to to :slice (boolean sl)}})
                                     :else (ref-decline! [nm i] (str "an argument of " nm " no Go pointer")))
                               (if (gptr? v) (machine! "a Go pointer given to a parameter of " nm " cgo does not print") v)))
                           vs)))
@@ -2125,9 +2158,17 @@
                      (conv (assoc (if (integer? (:size d)) (lit-val (:size d) 'int64) (var-val (:size d))) :s s) (gtype ct)))
                    :else (machine! "a query of no constant"))
       flat.offset (let [[x y] vs
-                        [pv iv h] (if (= :ptr (:k (ctype (:ct x)))) [x y (:c.head a)] [y x '+])
-                        sc (dsize (:to (ctype ct)) (:vd pv))]
-                    (cond-> (binary h pv (scaled iv sc) 'int64) (:vd pv) (assoc :vd (:vd pv))))
+                        [pv iv h] (if (= :ptr (:k (ctype (:ct x)))) [x y (:c.head a)] [y x '+])]
+                    (cond
+                      ;; a Go slice stepped by k (the reference rungs: passed on): the slice from k
+                      (gslice? pv) (let [iv (conv iv (if (int-g? (:g iv)) (:g iv) 'int64))]
+                                     (when-not (and (= '+ h) (not (gptr? iv))) (machine! "a Go slice stepped back"))
+                                     (let [[s [ex ey]] (seqv [pv iv])
+                                           e (if (and (seq? ex) (= 'subslice (first ex)) (= 2 (count ex))) (list 'subslice (second ex) ey) (list 'subslice ex ey))]
+                                       (merge (merge-flags [pv iv]) {:e e :g (:g pv) :s s :gptr (:gptr pv)})))
+                      (gptr? pv) (if-let [k (:k (:gptr pv))] (ref-decline! k "an object's address stepped for a Go pointer") (machine! "a Go pointer stepped"))
+                      :else (let [sc (dsize (:to (ctype ct)) (:vd pv))]
+                              (cond-> (binary h pv (scaled iv sc) 'int64) (:vd pv) (assoc :vd (:vd pv))))))
       flat.ptr-diff (let [[x y] vs sc (elem-size x)
                           d (binary '- x y 'int64)]
                       (conv (if (= 1 sc) d (binary '/ d (if (integer? sc) (lit-val sc 'int64) (var-val sc)) 'int64)) (gtype ct)))
@@ -2170,8 +2211,13 @@
                         x (if (and (= :mem (:place x)) (= :array (:k (chk/unq (:ct x))))) (assoc (:addr x) :g 'int64 :vd (:el (:vd x))) x)
                         ct (or ct (when (vec-of x) :lane) (when-let [p (:arrplace x)] (:of (chk/unq (:ct p)))) (:to (ctype (:ct x))) (machine! "an element of no type"))]
                     (if (vec-of x) (vec-lane-place x i)
-                    ;; a Go pointer indexed (the reference rungs): p[0] is *p, cfacts' :ref allowing no other index
-                    (if (gptr? x) (if (and (go-const? i) (zero? (long (:c i)))) (ref-target x ct) (machine! "a Go pointer indexed"))
+                    ;; a Go slice indexed (the reference rungs); a Go pointer: p[0] is *p, cfacts' :ref allowing no other index
+                    (if (gslice? x) (if (and (go-const? i) (not (and (integer? (:c i)) (<= 0 (:c i) Long/MAX_VALUE))))
+                                      ;; a constant no Go index is (C's p[(size_t)-1], an address before the slice): left machine
+                                      (machine! "a Go slice indexed by a constant out of an int's range")
+                                      (ref-element x (conv i (if (int-g? (:g i)) (:g i) 'int64)) ct))
+                    (if (gptr? x) (if (and (go-const? i) (zero? (long (:c i)))) (ref-target x ct)
+                                      (if-let [k (:k (:gptr x))] (ref-decline! k "a Go pointer indexed") (machine! "a Go pointer indexed")))
                     (if-let [p (:arrplace x)]
                       (let [iv (conv i (if (int-g? (:g i)) (:g i) 'int64))
                             g (place-g ct) n (:n (chk/unq (:ct p)))]
@@ -2184,20 +2230,21 @@
                       (let [sc (dsize ct (:vd x))]
                         (cond-> {:place :mem :addr (if first-i (binary '+ (scaled first-i sc) x 'int64) (binary '+ x (scaled i sc) 'int64))
                                  :ct ct :g (place-g ct)}
-                          (:vd x) (assoc :vd (:vd x))))))))
+                          (:vd x) (assoc :vd (:vd x)))))))))
       core.init-list {:init-list (vec vs) :els (init-els a vs 1) :ct ct}
       place.compound-lit {:place :clit :init {:init-list (vec vs) :els (init-els a vs 2) :ct ct} :ct ct :g (place-g ct)}
       core.builtin (builtin-value a ct vs)
       core.label-addr (let [c (or (get (:lcodes @*f*) (label-of op)) (machine! "the address of a label of no code"))]
                         (lit-val (+ label-base (long c) (if (fault? "label-code") 1 0)) (if ct (value-g ct) 'int64)))
-      num.arith (if (some vec-of vs) (vec-binary (:c.head a) (first vs) (second vs)) (let [g (gtype ct) h (:c.head a)
+      num.arith (if (some gptr? vs) (machine! "a Go pointer in arithmetic")
+                (if (some vec-of vs) (vec-binary (:c.head a) (first vs) (second vs)) (let [g (gtype ct) h (:c.head a)
                       h (if (= 'core.form h) h h)]
                   (when-not (and (symbol? h) ('#{+ - * / % << >> bit-and bit-or bit-xor} h)) (machine! "an operator " (pr-str h)))
                   (let [[x y] vs]
                     (if ('#{<< >>} h)
                       ;; a wide count read as its low 64 bits (the builder's conv to long)
                       (binary h (conv x g) (if (and (wide-g? (:g y)) (not (wide-g? g))) (conv y 'int64) y) g)
-                      (binary h (cx-operand x g) (cx-operand y g) g)))))
+                      (binary h (cx-operand x g) (cx-operand y g) g))))))
       num.unary (if (vec-of (first vs)) (vec-unary (:c.head a) (first vs)) (let [g (gtype ct) x (dissoc (conv (first vs) g) ::place) h (:c.head a)] ; -D names no variable (cx-late?)
                   (cond
                     (= h '+) x
@@ -2258,7 +2305,7 @@
       flat.string (assoc (if-let [i (string-static a)] {:string i} {:no-static true}) :str (build/string-units (cs/undatum (:c.form a))))
       flat.decay (let [p (first vs) k (get (:args (:refs *ctx*)) (first (results op)))]
                    (cond
-                     k (ref-address k (ref-element0 k p))
+                     k (if (and (ref-slice? k) (#{:garr :gelem :gv} (:place p))) (ref-subslice k p true) (ref-address k (ref-element0 k p)))
                      (:string p) {:e (list 'aget 'G (:string p)) :g 'int64 :s [] :str (:str p)}
                      (:fn p) (fn-addr p)
                      ;; the pointer's type its own: the address's is the enclosing object's (p->carr[0] with no type in the unit)
@@ -3880,7 +3927,8 @@
                           (let [a (attrs o) ct (:c.type a) pv (first (results o))
                                 ;; a printed parameter (the reference rungs): Go's pointer to its target's Go struct
                                 rp (when-not nf (get-in (:refs *ctx*) [:params cname i]))
-                                g (if rp (ref-g (:to (ctype ct))) (value-g ct))
+                                rsl (boolean (#{:slice :slice-mut} (:shape rp)))
+                                g (if rp (ref-g (:to (ctype ct)) rsl) (value-g ct))
                                 sym (fresh-name (go-name (str (:c.name a))))]
                             (if-let [off (get (:frame @*f*) pv)]
                               (let [p (frame-place off ct)]
@@ -3889,7 +3937,7 @@
                                 (swap! *f* update :prologue conj (place-write p sym)))
                               (do (when (not= :ok (get (:fates @*f*) pv)) (machine! "an address-taken parameter"))
                                   (let [p (cond-> {:place :local :name sym :g g :pv pv :ct ct :param true :shared (contains? (:captured @*f*) pv)}
-                                            rp (assoc :gptr {:to (:to (ctype ct))}))]
+                                            rp (assoc :gptr {:to (:to (ctype ct)) :slice rsl}))]
                                     (swap! *f* update :vars assoc pv p)
                                     (swap! *f* assoc-in [:cenv (:c.name a)] p))))
                             (with-meta sym {:tag g}))))

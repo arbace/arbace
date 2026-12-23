@@ -17,8 +17,9 @@
 (set! *warn-on-reflection* true)
 
 (def ^:private step-shapes
-  "The shapes printed (SPEC §15.7.2: (1) :ref, :ref-mut; (2) :out, as a pointer to the caller's Go variable)."
-  #{:ref :ref-mut :out})
+  "The shapes printed (SPEC §15.7.2: (1) :ref, :ref-mut; (2) :out, as a pointer to the caller's Go variable; (3) :slice and
+  :slice-mut, the caller's array or slice from an element on)."
+  #{:ref :ref-mut :out :slice :slice-mut})
 
 (defn- givable?
   "Whether call c's argument is one a Go pointer can name: an object of the caller's own storage (a local, its member or element),
@@ -26,6 +27,9 @@
   [p c]
   (let [f (:from c)]
     (cond (:null f) (boolean (:null p))
+          ;; a slice is made of an array (:n elements, more than one) or of the caller's slice
+          (and (#{:slice :slice-mut} (:shape p)) (:root f))
+          (case (first (:root f)) :auto (and (integer? (:n f)) (< 1 (long (:n f)))) :param true false)
           (:root f) (contains? #{:auto :param} (first (:root f)))
           :else false)))
 
@@ -85,6 +89,10 @@
                                (let [x (when v (.get prod v))]
                                  (cond (nil? x) nil
                                        (and (= 'num.conv (op-nm x)) (< n 8)) (recur (first (operands x)) (inc n))
+                                       ;; a pointer stepped (a + k, k + a): the array's decay or the address it steps from
+                                       (and (= 'flat.offset (op-nm x)) (< n 8))
+                                       (let [ps (for [w (operands x) :let [y (.get prod w)] :when (and y (#{'flat.addr 'flat.decay 'num.conv 'flat.offset} (op-nm y)))] w)]
+                                         (when (= 1 (count ps)) (recur (first ps) (inc n))))
                                        (#{'flat.addr 'flat.decay} (op-nm x)) x
                                        :else nil)))]
                    :when src]
