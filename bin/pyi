@@ -122,7 +122,7 @@
 #                                  of the runtime (go/arbace/py), each module on its loop with its GOCOVERDIR (run: the main
 #                                  host's night); blocks: tools/covsubset's block sets per module; subset: the modules of every
 #                                  covered block, one per class, the controls (bin/cover subset); --write: corpora.edn's :subset
-#   bin/pyi runtime print|read|read-pytls|vet|check|programs|tables|gen-tables
+#   bin/pyi runtime print|read|read-pytls|vet|check|programs|tables|gen-tables|from-source
 #                                  PY5b0, the runtime's sources (doc/python/PYI-SPEC.md §8): go/arbace/py's Go forms (mode :full,
 #                                  lossless) printed as a Go module into .tmp/repr-python/pyi/runtime (print), edited there,
 #                                  read back into go/arbace/py (read; go/arbace/libm, go/arbace/expat and go/arbace/pyexpat,
@@ -137,7 +137,8 @@
 #                                  also the Unicode tables and the CJK codecs' (tools/pyi/unicodedata_table.py and
 #                                  cjkcodecs_table.py --check on the printed files) where the oracle runs live; queue 213: the
 #                                  oracle's runs and sessions from test/python/records/outcomes/{smoke,repl}/ in records mode,
-#                                  PYI_SMOKE_ONLY=REGEX a sample of them; queue 235: a failure prints each side's status (124 a
+#                                  PYI_SMOKE_ONLY=REGEX a sample of them; from-source: _bz2's glue loaded from the
+#                                  checkout as a program on the interpreted runtime loads it; queue 235: a failure prints each side's status (124 a
 #                                  timeout) and stderr's last line after the diff's first lines, and the negative controls of
 #                                  test/python/controls-runtime.edn (a program's and a session's run against another's outcome;
 #                                  their subjects run with every sample; PYI_RUNTIME_CONTROLS another file) end each family;
@@ -844,19 +845,21 @@ cmd_compile_check() {
 }
 
 # stdlib_lib: the pinned tarball's Lib, sys.path's standard library until python/Lib is vendored (PY6; survey §6.6)
-stdlib_lib() { echo "$(pytop)/Lib"; }
+stdlib_lib() { local t; t=$(pytop) || return 1; echo "$t/Lib"; }
 
 # pytop: the pinned CPython tree whose Lib pyi runs and whose Lib/test lib-test reads: 3.14.10's, or 3.15.2's under
 # REPR_PYTHON_VERSION=3.15 (queue 252, PY315-SURVEY P7: the standard library moves with the language, 1.1; 3.14's
-# unchanged), extracted when missing or not whole (no .extracted: queue 481)
+# unchanged), extracted when missing or not whole (no .extracted: queue 481). A program's run (run, repl, python:
+# pyi_tree=--tree) reads no network: the tree from what the host holds, else bin/repr-python's refusal (small-cures-1222);
+# the checks' verbs fetch it by its pin
 pytop() {
-  local top
+  local top how=${pyi_tree:---fetch}
   if [ "${REPR_PYTHON_VERSION:-}" = 3.15 ]; then
     top="$root/.tmp/repr-python/Python-3.15.2"
-    [ -f "$top/.extracted" ] && [ -d "$top/Lib/test" ] || "$root/bin/repr-python" pins --fetch >/dev/null
+    [ -f "$top/.extracted" ] && [ -d "$top/Lib/test" ] || "$root/bin/repr-python" pins "$how" >/dev/null || return 1
   else
     top="$root/.tmp/repr-python/Python-3.14.10"
-    [ -f "$top/.extracted" ] && [ -d "$top/Lib/test" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins --fetch >/dev/null
+    [ -f "$top/.extracted" ] && [ -d "$top/Lib/test" ] || env -u REPR_PYTHON_VERSION "$root/bin/repr-python" pins "$how" >/dev/null || return 1
   fi
   echo "$top"
 }
@@ -874,7 +877,8 @@ pyi_env() { export PYI_ROOT="$root" PYI_WORK="$WORK" PYI_RUN_ID="$$" PYI_EXECUTA
 cmd_repl() {
   if [ "${1:-}" = --check ]; then repl_check; return; fi
   pyi_env
-  pa_arbace repl --lib "$(stdlib_lib)" ${site_args[@]+"${site_args[@]}"}
+  local lib pyi_tree=--tree; lib=$(stdlib_lib) || return 1
+  pa_arbace repl --lib "$lib" ${site_args[@]+"${site_args[@]}"}
 }
 
 # repl_check: test/python/pyi/*.in fed to bin/pyi repl and to the oracle's basic REPL (python3 -q -i): stdout, the
@@ -911,6 +915,7 @@ cmd_run() {
   case $1 in /*) f=$1 ;; *) f=$caller_pwd/$1 ;; esac
   f=$(cd "$(dirname "$f")" && pwd)/$(basename "$f")
   [ -f "$f" ] || die "no file $1"
+  local lib pyi_tree=--tree; lib=$(stdlib_lib) || return 1
   name=$(basename "$f")
   d=$(mktemp -d "$WORK/run.XXXXXX")
   local -a dump=()
@@ -924,7 +929,7 @@ cmd_run() {
   pyi_env
   # in the caller's directory, as python3 runs a program (PY6e's REQUEST 5: lib-test's TESTFN files were made in the
   # checkout's root)
-  (cd "$caller_pwd" && pa_arbace run ${dump[@]+"${dump[@]}"} --file "$f" --lib "$(stdlib_lib)" ${site_args[@]+"${site_args[@]}"} --argv0 "$argv0" -- "$@") || rc=$?
+  (cd "$caller_pwd" && pa_arbace run ${dump[@]+"${dump[@]}"} --file "$f" --lib "$lib" ${site_args[@]+"${site_args[@]}"} --argv0 "$argv0" -- "$@") || rc=$?
   rm -rf "$d"
   return $rc
 }
@@ -1122,7 +1127,7 @@ PYI_SCRIPT
   # (subprocess's timeout, Popen.kill) ends the run. Run as a child, the interpreter outlived the kill with parent 1
   # (test_subprocess's test_call_timeout, test_signal's SiginterruptTest; queue 200, round 7). $d goes with the next
   # bin/pyi python once this pid has ended.
-  local lib; lib=$(stdlib_lib)
+  local lib pyi_tree=--tree; lib=$(stdlib_lib) || return 1
   echo $$ > "$d/pid"
   cd "$caller_pwd"
   # sys.argv's bytes (py-os-1124): the runtime decodes them with surrogateescape, as Py_DecodeLocale does
@@ -2278,6 +2283,8 @@ cmd_runtime() {
       else
         echo "runtime: builtins_cjk_table.go DIFFERS from cjkcodecs_table.py's"; rc=1
       fi
+      # the committed compiled C worlds (pyi's and jsi's) against the translator that made them (small-cures-1222)
+      "$root/bin/pyi-clib" forms-check || rc=1
       pa_arbace runtime-ops || rc=1
       runtime_programs || rc=1
       repl_check || rc=1
@@ -2321,8 +2328,31 @@ cmd_runtime() {
       done
       return $rc ;;
     gen-tables) shift; runtime_gen_tables "$@" ;;
-    *) die "usage: bin/pyi runtime print|read|read-pytls|vet|check|programs|tables|gen-tables" ;;
+    from-source) runtime_glue_from_source ;;
+    *) die "usage: bin/pyi runtime print|read|read-pytls|vet|check|programs|tables|gen-tables|from-source" ;;
   esac
+}
+
+# runtime_glue_from_source (runtime from-source; leftovers-1222 row 42): _bz2's glue, go/arbace/pybz2, loaded as a program on the
+# checkout's runtime loads it at `import _bz2` (arbace.python.run's package loader under ARBACE_GOI_FROM_SOURCE): goi takes it and all it
+# imports from their forms (corebound, coreflat; ci, crt and clib too where the executable's are not the checkout's), and the package
+# loaded is the checkout's, not the executable's compiled one, whose module an interpreted py never sees. go/arbace/py itself stays the
+# executable's (interpreted, a start takes minutes). Its control: a plain require, which makes the compiled package, is found.
+runtime_glue_from_source() {
+  local exe set t=$WORK/runtime-from-source v st rc=0; mkdir -p "$t"
+  exe=$(arbace_exe) || return 1
+  [ "$(exe_lists "$exe" arbace/pybz2)" = true ] || die "runtime from-source: $exe lists no arbace/pybz2: nothing compiled to be told from the checkout's"
+  set=$(runtime_c_from_source "$exe"); v=$(runtime_clib_from_source "$exe" "$set" ""); set=${set:+$set,}${v:+$v,}arbace/pybz2,arbace/corebound,arbace/coreflat
+  for v in "@#'arbace.python.run/require-package!" require; do
+    st=0; ARBACE_GOI_FROM_SOURCE=$set ARBACE_PATH=$root GOMEMLIMIT=${GOMEMLIMIT:-2GiB} "$exe" -e "(require 'arbace.python.run 'arbace.go.repl)" -e "($v 'go.arbace.pybz2)" \
+      -e "(println \"pybz2:\" (if (contains? @@(resolve 'arbace.go.repl/packages) \"arbace/pybz2\") \"the checkout's\" \"the executable's\"))" > "$t/log" 2>&1 || st=$?
+    case $v:$st:$(grep '^pybz2: ' "$t/log") in
+      @*":0:pybz2: the checkout's") echo "runtime from-source: _bz2's glue is the checkout's, interpreted (${set//,/ })" ;;
+      "require:0:pybz2: the executable's") echo "control runtime from-source: a plain require makes the executable's, found" ;;
+      *) echo "FAIL runtime from-source, by $v: status $st, $(grep '^pybz2: ' "$t/log" || grep -A3 -m1 -iE 'error|exception' "$t/log" | tr '\n' ' ')"; rc=1 ;;
+    esac
+  done
+  return $rc
 }
 
 # runtime_programs (runtime check's and runtime programs'): the programs of test/python/pyi run by bin/pyi run against the

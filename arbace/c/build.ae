@@ -772,12 +772,14 @@
 (defn- reads-late?
   "Whether the left operand a of op (+, *, ==), a node, is read after the right one b is evaluated, as gcc 15.2 does a variable
   of the operation's own type (its operands swapped, fold-const.cc's tree_swap_operands_p: a variable last): both complex, or a
-  floating one added to a complex. Any other is read before b's evaluation, which may change it (c-complex-1222, by gcc's runs)."
+  floating one added to a complex. Any other is read before b's evaluation, which may change it (c-complex-1222, by gcc's runs).
+  Only a's type is asked: b's part type need not be the operation's (`z + gf ()`, z a double complex, gf's float complex:
+  review-c2r-481-1222's finding 6, gcc's 44 9; c-order, the user's ruling of 2026-12-22)."
   [op a b ot]
   (let [ft (under (:of (under ot)))
         own? (fn [t] (= (:k (under t)) (:k ft)))]
     (boolean (and (:decl a) (#{'+ '* '==} op) (complex? (:t b))
-                  (if (complex? (:t a)) (and (own? (:of (under (:t a)))) (own? (:of (under (:t b)))))
+                  (if (complex? (:t a)) (own? (:of (under (:t a))))
                       (and (= op '+) (not= :i (kind ft)) (own? (:t a))))))))
 
 (defn- icarith
@@ -1882,7 +1884,38 @@
                      bit-not {:k :i :t pet :n (list 'bnot (ity pet) (:n a))}
                      a))))))
 
+(defn- effect-marked
+  "The node y of the right operand form f, marked :fx when f may have a side effect and names no variable: swap-late? asks it."
+  [f y]
+  (cond-> y (and (not (or (symbol? f) (and (seq? f) (= 'c/id (first f))))) (effects? f)) (assoc :fx true)))
+
+(defn- swap-late?
+  "c-order (the user's ruling, 2026-12-22 21:31 UTC: C's plain scalar operands follow gcc's order): whether the left operand x
+  (a node, :decl when it names a variable) of the scalar operation h is read after the right one y (:fx: it may have a side
+  effect) is evaluated, as gcc 15.2 reads it: fold_binary swaps a commutative operation's operands and a comparison's (its
+  code swapped) when tree_swap_operands_p puts the variable last (fold-const.cc: \"Put variables last\", after STRIP_NOPS), so
+  `g + f ()` reads g after f's call. h is +, *, bit-and, bit-or, bit-xor, ==, !=, <, <=, > or >=; no operand complex (that rule
+  is reads-late?'s) or a vector, no pointer +; x's own type is the operation's operand type up to a conversion that keeps its
+  machine mode (STRIP_NOPS: the same kind and size, a wide one's format too), so a char, short or _Bool variable (promoted to
+  int) or a float against a double is read first, as gcc reads it."
+  [h x y rx ry]
+  (boolean
+    (and (:decl x) (:fx y) (#{'+ '* 'bit-and 'bit-or 'bit-xor '== '!= '< '<= '> '>=} h)
+         (let [tx (chk/decay (unq (:t x))) ty (chk/decay (unq (:t y)))]
+           (and (not (or (vec-type? tx) (vec-type? ty) (complex? tx) (complex? ty)))
+                (if (or (ptr? tx) (ptr? ty))
+                  (and (ptr? tx) (ptr? ty) (not= h '+))
+                  (let [ot (chk/usual (promoted rx) (promoted ry)) k (kind tx)]
+                    (and (= k (kind ot)) (= (size-of tx) (size-of ot)) (or (not= :w k) (= (wty tx) (wty ot)))))))))))
+
+(declare binary*)
+
 (defn- binary [h x y rx ry rt]
+  (if (swap-late? h x y rx ry)
+    (let [[es yv] (held y)] (seq-node es (binary* h x yv rx ry rt)))
+    (binary* h x y rx ry rt)))
+
+(defn- binary* [h x y rx ry rt]
   (let [tx (chk/decay (unq (:t x))) ty (chk/decay (unq (:t y)))]
     (cond
       (or (vec-type? tx) (vec-type? ty)) (vec-binary h x y rt)
@@ -2179,6 +2212,16 @@
        (contains? #{"__builtin_nan" "__builtin_nanf" "__builtin_nanl" "__builtin_nans" "__builtin_nansf" "__builtin_nansl"}
                   (name (first f)))))
 
+(defn- nan-builtin-tree?
+  "Whether f is a NaN builtin's call (nan-builtin-form?) or a negation, unary plus or cast of one (the 12-22 sweep's row 14:
+  `-__builtin_nanl (\"0x123\")` and `(double)__builtin_nanl (\"0x12345678\")` were the checker's constants, a double NaN of
+  payload 0; gcc folds the payload through them: real.cc's real_arithmetic NEGATE_EXPR flips the sign alone, real_convert
+  keeps the significand's top bits), so its node is built, the payload kept by the run's negation and conversion."
+  [f]
+  (or (nan-builtin-form? f)
+      (and (seq? f) (or (and ('#{- +} (first f)) (= 2 (count f))) (= 'conv (first f)))
+           (nan-builtin-tree? (last f)))))
+
 (defn- ex*
   "A form's node: {:k :n :t}."
   [f]
@@ -2204,7 +2247,7 @@
       (if (and (some? (:v r)) (not (#{'set! 'aset 'inc! 'dec! 'pre-inc! 'pre-dec! 'comma 'c/call} h)) (not (and (seq? h) true))
                (not (and (= h 'conv) (vm? t))) ; a cast to a variably modified type evaluates its sizes (queue 165)
                (not (part-effects? f))         ; a part of a complex operand with a side effect (the omit round, v47)
-               (not (nan-builtin-form? f))     ; a NaN builtin's payload (queue 676, nan-node)
+               (not (nan-builtin-tree? f))     ; a NaN builtin's payload (queue 676, nan-node; the 12-22 sweep's row 14)
                (#{:i :f :w} (try (kind t) (catch Exception _ nil)))
                (not (and (symbol? h) (#{'and 'or} h) false)))
         {:k (kind t) :t t :n (const-node (:v r) t (or (:ld r) (:dec r)))}
@@ -2233,11 +2276,12 @@
               :else
               (loop [acc (variable-marked (first args) (with-rtt (first args) (ex (first args)))) racc (res-of (first args)) xs (next args)]
                 (if xs
-                  (let [y (with-rtt (first xs) (ex (first xs))) ry (res-of (first xs))
+                  (let [y (effect-marked (first xs) (with-rtt (first xs) (ex (first xs)))) ry (res-of (first xs))
                         z (binary h acc y racc ry t)]
                     (recur z {:t (:t z)} (next xs)))
                   acc)))
-            (== != < <= > >=) (binary h (variable-marked (first args) (ex (first args))) (ex (second args)) (res-of (first args)) (res-of (second args)) t)
+            (== != < <= > >=) (binary h (variable-marked (first args) (ex (first args))) (effect-marked (second args) (ex (second args)))
+                                      (res-of (first args)) (res-of (second args)) t)
             and (reduce (fn [acc y] {:k :i :t chk/t-int :n (list 'and (:n acc) (truth (ex y)))})
                         {:k :i :t chk/t-int :n (list 'cv "b" (truth (ex (first args))))} (rest args))
             or (reduce (fn [acc y] {:k :i :t chk/t-int :n (list 'or (:n acc) (truth (ex y)))})
@@ -4461,8 +4505,8 @@
   Call). The table of unresolved-fns (queue 837), kept equal to ci's sources by arbace.kernel.llvm/check-sample's row
   \"ci-natives\". The natives other crops' Go packages put in that table (go/arbace/hs, go/arbace/pyctypes) are their
   programs', not C's."
-  #{"__atomic_is_lock_free" "__ci_fmt_fp" "__clone" "__fesetround" "__get_tp" "__restore_rt" "__set_thread_area" "__sigsetjmp"
-    "__syscall0" "__syscall1" "__syscall2" "__syscall3" "__syscall4" "__syscall5" "__syscall6" "__syscall_cp_asm" "__unmapself"
+  #{"__arbace_goto_mark" "__atomic_is_lock_free" "__ci_fmt_fp" "__clone" "__fesetround" "__get_tp" "__restore_rt" "__set_thread_area"
+    "__sigsetjmp" "__syscall0" "__syscall1" "__syscall2" "__syscall3" "__syscall4" "__syscall5" "__syscall6" "__syscall_cp_asm" "__unmapself"
     "_fini" "_init" "_longjmp" "_setjmp" "a_and" "a_and_64" "a_barrier" "a_cas" "a_cas_p" "a_clz_64" "a_crash" "a_ctz_64" "a_dec"
     "a_fetch_add" "a_inc" "a_or" "a_or_64" "a_spin" "a_store" "a_swap" "abort_native" "fabs" "feclearexcept" "fegetenv"
     "fegetround" "feraiseexcept" "fesetenv" "fetestexcept" "longjmp" "setjmp" "siglongjmp" "sigsetjmp" "sqrt" "syscall_cp_asm"})

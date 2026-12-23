@@ -21,6 +21,8 @@
 #  1b. queue 652: the named-absent cases leave the checkout's .tmp/repr-jvm/{rt,classfile,checks,lists} alone (a marker file in each,
 #     present after; the verbs write into a scratch directory and clear their own only past every refusal; a directory the test
 #     made it removes).
+#  5. bin/javad vendor convert with no javac tool is refused before anything is written (small-cures-1222: forms.edn took
+#     :host "arbace-javac stale"), into a scratch OUT.
 #  4. bin/repr-jvm corpus lists, unnamed, nothing present at all (no pack, no made corpus, FROZEN_JAR=<none>): fails with the makers.
 #
 # Usage: test/jvm/absent-corpus-test.bash    (stage 0 as the tools' host: ARBACE_HOST_EXE, else the checkout's)
@@ -105,6 +107,9 @@ must_fail "jvmi aot-b2j --plan (no java-jls)" "no java-jls corpus" env JVMI_JLS=
 must_fail "javad source run nosuch.mod" "no module nosuch.mod" "$jd" source run nosuch.mod
 must_fail "javad source run --only (empty)" "names no class of the modules asked" "$jd" source run --only "$S/empty.txt"
 must_fail "javad source run --only (missing)" "no such file" "$jd" source run --only "$none"
+# (small-cures-1222) a refused javac tool: the vendoring refuses before it writes, into a scratch OUT
+must_fail "javad vendor convert, no javac tool" "javad vendor convert: refused" env -u REPR_JAVA_STALE_OK REPR_JAVA_EXE="$none" "$jd" vendor convert "$S/jconv"
+[ ! -e "$S/jconv" ] && ok "javad vendor convert: nothing written" || no "javad vendor convert wrote $S/jconv"
 # the judges on no row of a named corpus, and their positive halves (one row)
 printf 'frozen-jar/a/B.class\tpass\t-\t10\t\n' > "$S/rt.tsv"
 must_fail "judge.ae (roundtrip), no row" "frozen-jar no class file judged" arbace_tool test/jvm/judge.ae "$S/none.tsv" "$S/none.tsv" test/jvm/roundtrip-results.edn test/jvm/divergences-read.edn "$S/attrs.tsv" frozen-jar

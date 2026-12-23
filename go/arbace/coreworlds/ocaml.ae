@@ -110,12 +110,24 @@ Effect.Unhandled where it is performed, so no continuation of OCaml's ever holds
     (case ["int"]
       (when [(values n ok) (assert int v)] ok
         (return (corebound/LowerInt op (.-Text t) (conv int64 n) (.-Bits t) (.-Signed t)))))
+    ;; an int, never negative (§36.19)
+    (case ["u64"]
+      (when [(values n ok) (assert int v)] (and ok (>= n 0))
+        (return (conv uint64 n))))
     (case ["bool"]
       (when [(values n ok) (assert int v)] (and ok (or (== n 0) (== n 1)))
         (return (== n 1))))
     (case ["float"]
       (when [(values f ok) (assert float64 v)] ok
         (return f)))
+    (case ["f32"]
+      (when [(values f ok) (assert float64 v)] ok
+        (when [(values g ok2) (corebound/F32 f)] ok2
+          (return g))))
+    ;; an int that is a scalar value: Uchar.t's (§36.19)
+    (case ["char"]
+      (when [(values n ok) (assert int v)] (and ok (corebound/Scalar (conv int64 n)))
+        (return (conv rune n))))
     ;; OCaml's strings are bytes: read as WTF-8 here, a lone surrogate the receiving world's matter (§20.6)
     (case ["string"]
       (when [(values x ok) (assert (* oi/Bytes) v)] ok
@@ -142,21 +154,48 @@ Effect.Unhandled where it is performed, so no continuation of OCaml's ever holds
               (set! slow (aget (.-F (assert (* oi/Block) slow)) 1)))
             (when (== l slow)
               (break))))))
-    (case ["tuple"]
-      (when [(values b ok) (assert (* oi/Block) v)] (and ok (== (len (.-F b)) (len (.-A t))))
+    (case ["tuple" "results"]
+      (when [(values b ok) (assert (* oi/Block) v)] (and ok (== (.-Tag b) 0) (== (len (.-F b)) (len (.-A t))))
         (let [out (make (slice any) (len (.-F b)))]
           (range [i y (.-F b)]
             (aset out i (.Lift o op (aget (.-A t) i) y)))
           (return out))))
+    ;; OCaml's own option, result, and a variant of constant constructors in the enum's order (CR8-T4 to CR8-T6)
+    (case ["option"]
+      (when [(values n ok) (assert int v)] (and ok (== n 0))
+        (return (lit corebound/Option)))
+      (when [(values b ok) (assert (* oi/Block) v)] (and ok (== (.-Tag b) 0) (== (len (.-F b)) 1))
+        (return (lit corebound/Option :Some true :V (.Lift o op (aget (.-A t) 0) (aget (.-F b) 0))))))
+    (case ["result"]
+      (when [(values b ok) (assert (* oi/Block) v)] (and ok (<= (.-Tag b) 1) (== (len (.-F b)) 1))
+        (return (lit corebound/Result :Err (== (.-Tag b) 1) :V (.Lift o op (aget (.-A t) (.-Tag b)) (aget (.-F b) 0))))))
+    (case ["record"]
+      (when (corebound/FloatRecord t)
+        (when [(values a ok) (assert (* oi/FloatArray) v)] (and ok (== (len (.-F a)) (len (.-A t))))
+          (let [out (make (slice any) (len (.-F a)))]
+            (range [i y (.-F a)]
+              (aset out i (.Lift o op (aget (.-A t) i) y)))
+            (return out))))
+      (when [(values b ok) (assert (* oi/Block) v)] (and ok (not (corebound/FloatRecord t)) (== (.-Tag b) 0) (== (len (.-F b)) (len (.-A t))))
+        (let [out (make (slice any) (len (.-F b)))]
+          (range [i y (.-F b)]
+            (aset out i (.Lift o op (aget (.-A t) i) y)))
+          (return out))))
+    (case ["enum"]
+      (when [(values n ok) (assert int v)] (and ok (>= n 0) (< n (len (.-Names t))))
+        (return (conv corebound/Case n))))
     (case ["fn"]
       (when [r (refOf v)] (!= r nil)
         (return (.At r op t)))
       (when [(values _ ok) (assert (* oi/Closure) v)] ok
         (return (addr (lit corebound/Ref :Home o :F v :T t)))))
+    ;; a handle; inside another type an object of a resource of OCaml's own (§36.19)
     (case ["own" "borrow"]
       (when [(values c ok) (assert (* oi/Custom) v)] ok
         (when [(values h ok2) (assert corebound/Handle (.-V c))] ok2
-          (return h)))))
+          (return h)))
+      (when (== (.HomeOf (.-j o) (.-Res t)) (.-name o))
+        (return (lit corebound/Native :V v)))))
   (corebound/NoValue op t (.-name o) (oi/Describe v))
   (return nil))
 
@@ -167,8 +206,15 @@ Effect.Unhandled where it is performed, so no continuation of OCaml's ever holds
         (when (or (< n oi/MinInt) (> n oi/MaxInt))
           (corebound/Wrong op "%d has no int of %s, whose int has 63 bits" n (.-name o)))
         (return (oi/BoxInt (conv int n)))))
+    (case ["u64"]
+      (let [n (assert uint64 x)]
+        (when (> n (conv uint64 oi/MaxInt))
+          (corebound/Wrong op "%d has no int of %s, whose int has 63 bits" n (.-name o)))
+        (return (oi/BoxInt (conv int n)))))
     (case ["bool"] (return (oi/Bool (assert bool x))))
     (case ["float"] (return x))
+    (case ["f32"] (return (conv float64 (assert float32 x))))
+    (case ["char"] (return (oi/BoxInt (conv int (assert rune x)))))
     (case ["string"] (return (oi/Str (assert string x))))
     (case ["bytes"] (return (addr (lit oi/Bytes :B (append (lit (slice byte)) (spread (assert (slice byte) x)))))))
     (case ["list"]
@@ -177,12 +223,35 @@ Effect.Unhandled where it is performed, so no continuation of OCaml's ever holds
         (range [i y xs]
           (aset out i (.Lower o op (aget (.-A t) 0) y)))
         (return (oi/List (spread out)))))
-    (case ["tuple"]
+    (case ["tuple" "results"]
       (let [xs (assert (slice any) x)
             out (make (slice oi/Value) (len xs))]
         (range [i y xs]
           (aset out i (.Lower o op (aget (.-A t) i) y)))
         (return (oi/Tuple (spread out)))))
+    (case ["option"]
+      (let [p (assert corebound/Option x)]
+        (when (not (.-Some p))
+          (return (oi/BoxInt 0)))
+        (return (oi/NewBlock 0 (.Lower o op (aget (.-A t) 0) (.-V p))))))
+    (case ["result"]
+      (let [r (assert corebound/Result x)]
+        (when (.-Err r)
+          (return (oi/NewBlock 1 (.Lower o op (aget (.-A t) 1) (.-V r)))))
+        (return (oi/NewBlock 0 (.Lower o op (aget (.-A t) 0) (.-V r))))))
+    (case ["enum"]
+      (return (oi/BoxInt (conv int (assert corebound/Case x)))))
+    (case ["record"]
+      (let [xs (assert (slice any) x)]
+        (when (corebound/FloatRecord t)
+          (let [fs (make (slice float64) (len xs))]
+            (range [i y xs]
+              (aset fs i (assert float64 (.Lower o op (aget (.-A t) i) y))))
+            (return (addr (lit oi/FloatArray :F fs)))))
+        (let [out (make (slice oi/Value) (len xs))]
+          (range [i y xs]
+            (aset out i (.Lower o op (aget (.-A t) i) y)))
+          (return (oi/NewBlock 0 (spread out))))))
     ;; the closure's environment holds the reference: the collector sees it from the closure alone (§36.4)
     (case ["fn"]
       (let [r (assert (* corebound/Ref) x)]
@@ -200,6 +269,8 @@ Effect.Unhandled where it is performed, so no continuation of OCaml's ever holds
           (set! (.-Env c) (lit (slice oi/Value) r))
           (return c))))
     (case ["own" "borrow"]
+      (when [(values n ok) (assert corebound/Native x)] ok
+        (return (.-V n)))
       (return (addr (lit oi/Custom :Name "_handle" :V x)))))
   (corebound/Wrong op "%s: no value of the world %s" (.-Text t) (.-name o))
   (return nil))

@@ -273,9 +273,14 @@ message to fall in the same class as the reader's error; the data before the err
 and offsets of an error are informational (Chez reports positions its own way).
 
 One refusal is Arbace's own, with no class of Chez's (queue 829, after-tag 39; doc/VENDOR-NOTES.md, hand change 40): a datum
-nested deeper than `arbace.repr.scheme.read/max-nest` (10,000 data being read around it) is refused with the class
+nested deeper than `arbace.repr.scheme.read/max-nest` (2,000 data being read around it) is refused with the class
 `:nest-limit`, where the compiled reader recursed until Go's fatal stack overflow (a list about 92,000 deep on stage 0; Chez reads
-it). The deepest text of the corpora nests 49 deep; no record holds the class.
+it). The deepest text of the corpora nests 49 deep; no record holds the class. The bound was 10,000 until leftovers-1222 row 25:
+where stage 0 evaluates the reader's source (a source newer than the seed's), the evaluator's depth (`Evaluator/MAX_DEPTH`, 10,000
+calls, three a level) ended a list of 3,330 from `bin/repr-scheme read` with a StackOverflowError, not `:nest-limit`. **Decision
+(built as recommended, not ruled):** 2,000, a third of that depth left to the callers; the alternative, an explicit stack in
+`read-datum`, `read-datum*` and `read-seq`, keeps 10,000 at the cost of rewriting the reader's recursion. `repr-scheme check`'s
+nest-test reads a list `max-nest` deep and refuses one level more, on whichever reader runs it.
 
 ## 9. The oracle and the check
 
