@@ -158,6 +158,15 @@
 ;; the threads at a call out: hs_map's thread is out in Scheme while each callback calls into Haskell twice, each call a thread of
 ;; its own run to its end (a collection and a yield, then hs_u64); hs_map's thread goes on only when the callback has returned
 (show ((primitive list->vector) ((primitive hs_map) (lambda (x) ((primitive hs_collect)) ((primitive hs_u64) ((primitive *) x 10))) '(1 2))))
+;; what only Haskell's own code reaches, called from here (the faults no-blackhole, catch-twice, no-depth of its compiled side): a
+;; thunk that needs itself; one whose evaluation is out here while the callback needs it; a handler, seen once, with a frame under
+;; it, and none; two functions that call each other past the depth compiled code nests, and without an end in a thread killed
+(show (said (lambda () ((primitive hs_itself) 0))))
+(show (said (lambda () ((primitive hs_itself) 1))))
+(show ((primitive hs_handled) -1))
+(show ((primitive hs_handled) 1))
+(show ((primitive hs_climb) 1000))
+(show ((primitive hs_climb) -1))
 
 ;; a continuation captured under Haskell's frames (in a callback of hs_map's), re-entered after hs_map returned: refused where it
 ;; would re-enter, whose handler is catch's, so the row is shown again

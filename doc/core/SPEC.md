@@ -24843,9 +24843,8 @@ worktree); arm64, not run.
 
 **A boundary's modules** (mc-bound-hs-1223, §36.34): the verb `bound` compiles quintet's Haskell side, its modules as the
 program's text holds them, each closure and thunk counted, registered by `Attach`, a closure refused left by name; the runtime half
-only in the compiled executable's copy of `hs` (CR8-J21). Of the mutants above, `no-update`, `known-arity` and `strict-lazy` are
-found on quintet too; `no-blackhole`, `catch-twice` and `no-depth` are owed there (CR8-J23), found here by `Deadlock`,
-`haskell_managed` and `haskell_steps`.
+only in the compiled executable's copy of `hs` (CR8-J21). Of the mutants above, `no-update`, `known-arity`, `strict-lazy`,
+`no-blackhole`, `catch-twice` and `no-depth` are found on quintet too, the last three since hs-quintet-1223 (§36.34).
 
 ### 32.40 JavaScript, the fifth crop (mc-js-1222; 32.30 to 32.32 are Haskell's)
 
@@ -28240,8 +28239,8 @@ package `hs` copied into the compiled module with hscompiled's file (`go/arbace/
 §32.32), so the evaluators' executable keeps its `hs` as it is (CR8-J21); the primops' kinds asked of that copy
 (`MC_PRIMKINDS=1`, a small program of the module); the closures' shapes printed by hsi's generator over the side's dump in the
 evaluators' executable (`boundrun quintet-aot CORE --libs DIR OUT`, `Machine.GenAOT`, hsi's own: §32.32's shapes, never
-written again); the two modules compiled, `m_main_Bound` 315 closures (907 functions) and `m_main_Quintet` 982 closures (2,575
-functions), none left.
+written again); the two modules compiled, `m_main_Bound` 315 closures (907 functions) and `m_main_Quintet` 1000 closures (2,652
+functions since hs-quintet-1223), none left.
 
 **The run.** In the mode `compiled`, `initHs` calls corehs's `Register` (every closure of the lowered units) and then each
 package's `Attach`, whose registrations replace corehs's for the closures it compiled: a closure the compiler left keeps corehs's,
@@ -28262,14 +28261,8 @@ handles, calls in flight, the lock and its 21 runtime controls' verdicts, the re
 `:js`, `:hs`, and the sets `:scheme-missed`, `:ocaml-missed`, `:js-missed`, `:hs-missed`), and the controls `skip-hs`,
 `hs-evaluator` (the facts' `count hs -`, as the base wrote nothing for quintet), `hs-shifted`, `refuse-one`, `refuse-side` and
 `refused-recorded` with Haskell's side. Haskell's faults of §32.30 on quintet's side (CR8-J23): `no-update`, `known-arity` and
-`strict-lazy` found (hsi's start refuses the side: a carrier not evaluated; a case on a function; a case on a thunk); `no-blackhole`
-and `catch-twice` owed, named by each run: at -O0 GHC leaves no `catch#` in quintet's own modules (the library's `catch` is a
-call, run by hsi), so `catch-twice` changes no package, and no row re-enters a thunk of the module's, which `no-blackhole` needs.
-Their rows need GHC (Quintet.hs's STG is the oracle tier's): written for main (CR8-J24). Both stay found on §32.32's fixtures
-(`Deadlock`, `haskell_managed`). `no-depth` (§32.32: no test before a direct call) is owed too (the review of 204ffd3344, F2): in
-the packages (660 lines), reached by no row, since no row of quintet recurses deep in Haskell alone (`hs_down`'s depth is
-Scheme's calls); `haskell_steps` finds it. The owed mutants' comparison (`hsch`: the packages' printed lines, their heads aside,
-a file only in one a line) has its control: one head changed is absent, a body's line more or a file dropped is found. The
+`strict-lazy` found (hsi's start refuses the side: a carrier not evaluated; a case on a function; a case on a thunk);
+`no-blackhole`, `catch-twice` and `no-depth`, owed until hs-quintet-1223, found each at a row of its own (below). The
 reviewer's sweep of §32.32's other faults on quintet (204ffd3344): `update-few` and `lose-refs` found, `name-refs` refuses the
 side (the record fails), `lose-const` and `no-turn` absent from the packages.
 
@@ -28286,6 +28279,42 @@ a callback does; an asynchronous exception that waits for the call's return). Wi
   Haskell's thread before the value crosses (CR8-H3), the call's error and no half list;
 - the threads at a call out: `hs_map`'s callbacks each call into Haskell twice (`hs_collect`, then `hs_u64`), each call a thread
   of its own run to its end while `hs_map`'s thread is out in Scheme: `#(11 21)`.
+
+**The rows of Haskell's own code** (hs-quintet-1223; Quintet.hs compiled again by the pinned GHC, `bound-hs`). Three exports of
+quintet's, called from Scheme's side, each at both of its arguments; the evaluators' two ways (core, composed) agree, and GHC
+9.14.1 gives the same answers for the same functions with Scheme's part written in Haskell (-O0 -fno-omit-yields: without it
+GHC itself never interrupts a loop that allocates nothing):
+
+| row | what it does | its answer | the fault it finds, and what that gives |
+|---|---|---|---|
+| `hs_itself 0`, `1` | a thunk that needs itself, by its own thread, or by a callback while its evaluation is out in Scheme | `NonTermination: <<loop>>`, both | `no-blackhole`: its code run again, `2` |
+| `hs_handled -1`, `1` | the module's own `catch#`, over an exception and over a value; the handler calls Scheme | the handler's line once, `8`; `2` | `catch-twice`: the addition's frame popped, `7`; `1` |
+| `hs_climb 1000`, `-1` | two functions in tail calls of each other, ten times past the 100 calls compiled code nests on Go's stack; without an end, in a thread that is killed | `500500`; `-1` | `no-depth`: Go's stack overflows (1 GB), the process ends |
+
+The judge holds each of the three faults to its row (`hs_row`): the first line that differs from the expectation is the row's, any
+other line first fails; `no-depth`'s output is lost with its process, so its trace must be of `left` and `right`, by the names
+their package gives them. Its control: a run as the expectation is found at none. The runtime's controls are not run on these three. A bound re-entry (the thunk's code gives 2 when it is run a third time) keeps the faulty run short: without
+it the run went on to hsi's stack limit, 67 s. `left` and `right` are NOINLINE: GHC writes one into the other at -O0 too, and one
+loop calls nothing. `bound-sample compiled:no-blackhole,catch-twice,no-depth` runs those mutants alone.
+
+**The functions never entered** (hs-quintet-1223, sorted by the package's own text, a function under the top-level name it
+belongs to): 863 of 3,559 (869 of 3,543 before the row below), none of them of the runtime or of base: the two packages hold only
+quintet's and Bound's modules (the library's closures run on hsi and are not counted).
+
+| count | what |
+|---|---|
+| 552 | made by GHC: instances' methods and dictionaries, type descriptions (274 of Bound, 278 of Quintet) |
+| 51 | constructors as functions, and field selectors (17, 34): a saturated constructor or a match enters none, and hsi takes a selector's field at once |
+| 148 | entered by the runtime controls' run (`--controls`: 2,844 of 3,559), which the count of the rows' run does not hold (8, 140) |
+| 19 | Bound's written code: seven selectors of its classes and fields (as above), two dictionaries, the call stack of its `error`s (6), a malformed carrier (2, a fault of the world's), two texts of `nameOf` |
+| 93 | quintet's written code |
+
+Of the 93, 66 are `rows`': the `Show` of a value whose row raises, the call stacks and places of the rows' own `error`s, which no
+text here prints, and the branch a row's outcome does not take; 9 are three exports' type descriptions of `IO`; 17 belong to
+the controls' programs refused or ended by design (`hs_nest` 5, refused at the start; `hs_make` 5, its function let go,
+never called, and its type; `hs_exit_loop` 3, ended while it waits; `hs_cycle` 2; `hs_give_box` 1) and to the fault's own branches (`hs_climb` 1);
+`hs_itself` 1 is a counter's last sum, which nothing reads. Six more were branches a row can take, and one row now does: `mix` with a
+string in its option and `caught` over an exception of Haskell's that is no `ErrorCall`. The record: 2,696 of 3,559 entered.
 
 ### 36.35 Decisions (CR8-J20 to CR8-J24), not ruled: what is built carries the recommended option
 
@@ -28314,7 +28343,8 @@ a callback does; an asynchronous exception that waits for the call's return). Wi
 - (a) `no-blackhole`, `catch-twice` and `no-depth` owed: the sample builds and runs them, names each with what it changed in the packages,
   fails if one is found while owed (so the list is taken down when the rows land), and §32.32's fixtures still find all three.
 - (b) A fixture of the boundary's own beside quintet: a second Haskell side, which needs GHC as quintet's does.
-- *Recommended: (a)* until main runs GHC for the rows written in `.tmp/for-main/mc-bound-hs/`.
+- *Recommended: (a)* until main runs GHC for the rows written in `.tmp/for-main/mc-bound-hs/`. Status (hs-quintet-1223): they are
+  run, the three faults found on quintet, none owed.
 
 **DECISION CR8-J24: the rows of laziness without GHC.**
 - (a) Rows of the other sides (Scheme's) through Haskell's exports, the Haskell rows owed written for main.
