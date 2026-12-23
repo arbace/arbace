@@ -1,0 +1,13 @@
+-- numbers: integer and float division, modulo of negatives, overflow wraps, conversions, %.14g and %a, math
+print(7 // 2, -7 // 2, 7 // -2, 7.0 // 2, -7 % 3, 7 % -3, -7.5 % 2, 7 / 2, 1 / 0, -1 / 0, 0/0 ~= 0/0)
+print(math.maxinteger + 1 == math.mininteger, math.maxinteger * 2, math.mininteger // -1, 3 % math.huge, -3 % math.huge)
+print(string.format("%.14g %.14g %.14g %.14g", 0.1, 1/3, 2^53, 1e300 * 10))
+print(string.format("%a %a %a %a", 1.0, 0.1, -2.5, 2^-1074))
+print(string.format("%.3f %e %g %g %g", math.pi, 6.02214076e23, 1e20, 1e-5, 123456789012))
+print(math.type(1), math.type(1.0), math.type("1"), 1 == 1.0, math.tointeger(3.0), math.tointeger(3.5), 3 | 0, 2^63 == math.maxinteger + 1.0)
+print(tonumber("0x10"), tonumber("  12  "), tonumber("1e2"), tonumber("z", 36), tonumber("10", 2), tonumber("abc"), tostring(1e15), tostring(1e16), 2^63, -0.0)
+print(math.floor(-3.5), math.ceil(-3.5), math.fmod(-7, 3), math.fmod(7, -3), math.abs(math.mininteger), math.ult(1, -1))
+print(math.sqrt(2), math.sin(1), math.exp(1), math.log(10), math.log(8, 2), math.atan(1, 2))
+print(5 >> 1, -1 >> 63, 1 << 63, 1 << 64, 0xFF ~ 0x0F, ~0, 3 & 5)
+print(string.format("%5.1f|%-8.2e|%+d", -2.25, 12345.678, 7), 255 // 1.5, 2^0.5)
+local acc = 0.0 for i = 1, 1000 do acc = acc + 1 / i end print(string.format("%.17g", acc))
