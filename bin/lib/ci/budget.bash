@@ -5,3 +5,10 @@ ci_budget() {
   b=$(sed -n "s|^[{ ]*\"$1\" *\\([0-9][0-9]*\\).*|\\1|p" "$f" 2>/dev/null | sed -n 1p)
   echo "${b:-10}"
 }
+# A program's standard input (the review of b0cac56b92, F1): ci_stdin ID DEFAULT prints test/c/run/NAME.stdin for ci-run/NAME.c when
+# that file is there (a row that reads its standard input as a regular file holding bytes), else DEFAULT (the empty file).
+ci_stdin() {
+  local n=${1#ci-run/}
+  case $1 in ci-run/*.c) [ -f "${root:-.}/test/c/run/${n%.c}.stdin" ] && { echo "${root:-.}/test/c/run/${n%.c}.stdin"; return; } ;; esac
+  echo "$2"
+}

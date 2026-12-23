@@ -6,9 +6,10 @@
    a function naming one is outlined, the object the Rust's; shim_t's operand is an expression (a unary plus, which ci's
    lowering of fsqrt takes), so shim_t was refused, the reason naming both. Item 480: since K3-S7 (§15.19 item 10) the shim
    evaluates an operand that is an expression of names as written, `"0" (+*c2r_p1)`, t_cal passed by address and still the
-   Rust's (a plain static, as any thread-local object c2r prints today: ci's one thread), so shim_t is outlined and the
-   program translates and runs as ci runs it. ci prints `8.000`.
-   c2r-run: equal
+   Rust's, so shim_t is outlined. ci prints `8.000`. Since c2r-threads-1223 (§15.27, C2R-T-B1) c2r refuses by name every object
+   of thread storage: it printed t_cal as a plain static, one object for every thread, so main and the statics are refused.
+   c2r-expect: main not-yet static: the object of thread storage t_cal: not yet
+   c2r-expect: (statics) not-yet the object of thread storage t_cal: not yet
    Arbace's own, EPL-1.0. */
 #include <stdio.h>
 
