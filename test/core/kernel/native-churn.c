@@ -1,4 +1,4 @@
-/* native-calls-1223 (SPEC.md §59, the review's NC1): a run that never recurses deeply: one native call, then 400,000 calls through a
+/* native-calls-1223 (SPEC.md §60, the review's NC1): a run that never recurses deeply: one native call, then 400,000 calls through a
    pointer of another type, each always the evaluator's step and a frame of Go's heap. Its peak resident memory must not hold the
    native frames' arena of 128 MiB as Go's live heap (which doubled the collector's goal past it: 141 MB against 47) */
 long __syscall3(long, long, long, long);

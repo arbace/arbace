@@ -1,4 +1,4 @@
-/* A recursion deeper than the native calls' arena held before native-calls-1223 (doc/core/SPEC.md §59; BACKEND-PILOT.md §15):
+/* A recursion deeper than the native calls' arena held before native-calls-1223 (doc/core/SPEC.md §60; BACKEND-PILOT.md §15):
    8 MiB, about 19,000 frames of 55 words, fewer of more; past it every further call was the evaluator's step. down recurses
    200,000 deep through a pointer, ddown by direct calls, each under ci's MaxDepth (1<<18). A C program built without musl
    (CI_NO_MUSL=1 bin/ci nodes) into native-deep.nodes, raised into native-deep.core (arbace.kernel.cstruct/flat-text, unit name

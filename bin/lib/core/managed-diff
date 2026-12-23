@@ -293,7 +293,8 @@ judge() {
   done < "$1" | tee -a "$w/rows.tsv" | grep -v $'\tequal\t' | sed 's/^/   /' | cut -c1-420
 }
 # audit SEEDS: how many of SEEDS' programs (a file, one a line) each road judged. 1 on a difference, a fault, a program with neither a verdict nor its
-# file's refusal on some road, or a road that judged none
+# file's refusal on some road, a file with a part left to the interpreter (native-floor-1223: held at 0 here too), or a road that
+# judged none
 audit() {
   local r bad=0 x
   for r in ${roads//,/ }; do
@@ -305,7 +306,7 @@ audit() {
       $3 == "refused" || $3 == "fault" { f = src $2 ".seeds"; while ((getline l < f) > 0) { k = split(l, q, " "); for (i = 1; i <= k; i++) held[q[i]] = 1 }; close(f) }
       END { for (q in want) if (!(q in seen) && !(q in held)) miss++
         printf "judged %d of %d: %d equal, %d differ, %d files refused, %d faults, %d files with a part left to the interpreter, %d programs missing", j, t, v["equal"], v["differs"], v["refused"], v["fault"], v["left"], miss
-        exit !(j > 0 && !v["differs"] && !v["fault"] && !miss) }' "$1" "$w/rows.tsv") || bad=1
+        exit !(j > 0 && !v["differs"] && !v["fault"] && !v["left"] && !miss) }' "$1" "$w/rows.tsv") || bad=1
     echo "core.kernel managed-diff $lang $r: $x"
   done
   return $bad
@@ -316,7 +317,7 @@ audit() {
 whole() { ! grep $'\trefused\t\|\tleft\t' "$w/rows.tsv"; }
 judge_test() {
   local c n bad=0 lang=judge roads=own,eval,compiled w=$root/.tmp/core-managed-diff/judge r
-  for c in sound one-refused status crash tool-failed not-run cut-short caught-line stray all-refused compiled-ran compiled-none evaluated-none; do
+  for c in sound one-refused status crash tool-failed not-run cut-short caught-line stray all-refused compiled-ran compiled-none evaluated-none left; do
     rm -rf "${w:?}"; mkdir -p "$w"/{src,out/own,out/eval,out/compiled}; : > "$w/rows.tsv"; : > "$w/again"
     printf 'a\nb\n' > "$w/ids"; echo "1 2" > "$w/src/a.seeds"; echo 3 > "$w/src/b.seeds"; printf '1\n2\n3\n' > "$w/seeds"
     for r in own eval compiled; do
@@ -337,13 +338,15 @@ judge_test() {
       compiled-*) mkdir -p "$w/core"; echo 5 > "$w/core/a.emitted"; n=0; [ $c = compiled-ran ] || n=5
         echo "jsi aot: interp-static $n interp-dynamic 0 unit " > "$w/out/compiled/a.err"; js_left compiled a ;;
       evaluated-none) printf 'main:Main f\nmain:Main g\n' > "$w/entered"; : > "$w/evaluated"; haskell_left eval a "$w/entered" "$w/evaluated" ;;
+      # a part left to the interpreter, the output all the same (native-floor-1223): the audit's exit holds the count at 0
+      left) left eval b "2 functions on the crop's interpreter" ;;
     esac
     judge "$w/ids" "$w/out/own" > "$w/judge.log"; n=0; audit "$w/seeds" > "$w/audit.log" || n=1
     # one-refused passes a run over random programs, and check and host (whole) not
     case $c in sound) whole > /dev/null || n=1 ;; one-refused) ! whole > /dev/null || n=1 ;; esac
     case $c in sound|one-refused|compiled-ran) [ $n = 0 ] ;; *) [ $n = 1 ] ;; esac || { bad=1; echo "   FAIL the judge on $c: $(tr '\n' ' ' < "$w/audit.log")"; }
   done
-  [ $bad = 0 ] && echo "   ok   the judge: sound outputs pass, one file refused too; a status, a crash, a tool that failed, a road not run, an output cut short, a caught line, a stray line, a road all refused and a road that ran none of the program's functions fail"
+  [ $bad = 0 ] && echo "   ok   the judge: sound outputs pass, one file refused too; a status, a crash, a tool that failed, a road not run, an output cut short, a caught line, a stray line, a road all refused, a road that ran none of the program's functions and a part left to the interpreter fail"
 }
 
 start() { w=${MANAGED_DIFF_WORK:-$root/.tmp/core-managed-diff}/$1; rm -rf "${w:?}"; mkdir -p "$w"/{src,out,core,exe}; : > "$w/rows.tsv"; "prep_$1"; }

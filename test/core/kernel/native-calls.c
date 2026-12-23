@@ -1,4 +1,4 @@
-/* Native calls (native-calls-1223, doc/core/SPEC.md §59): a C program built without musl (CI_NO_MUSL=1 bin/ci nodes) into
+/* Native calls (native-calls-1223, doc/core/SPEC.md §60): a C program built without musl (CI_NO_MUSL=1 bin/ci nodes) into
    native-calls.nodes, raised into native-calls.core (arbace.kernel.cstruct/flat-text, unit name native-calls); its output
    through write(2). bin/core-kernel native-sample runs it natively against the evaluator and native-calls.out, its steps held
    to its probe row, and its controls (emit --smem-fcvt, --plan-swap) each rejected by the judge.

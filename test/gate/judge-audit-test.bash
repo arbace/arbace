@@ -22,7 +22,7 @@ body() { sed -n "/^$2() {/,/^}/p" "$1"; }
 # ---- the round trips (haskell, ocaml, python, go): a tree of its own, the judge a stub that writes $ROWS and ends 0 as the real
 # one does on refusals
 r=$t/root; mkdir -p "$r/bin" "$r/test/core/kernel" "$r/test/haskell/records" "$r/test/python/samples" "$r/go/test" "$r/packs/a/haskell-stg-libs-O0-ghc-9.14.1/p" "$r/packs/b/haskell-stg-progs"
-ln -s "$src/bin/lib" "$r/bin/lib"
+ln -s "$src/bin/lib" "$r/bin/lib"; : > "$r/VERSION"  # a checkout to the root guard (bin/lib/core/named.bash, which the drivers read)
 printf '#!/bin/bash\nprintf "%%s\\n" "%s" "%s"\n' "$r/packs/a" "$r/packs/b" > "$r/bin/oracle-records"; chmod +x "$r/bin/oracle-records"
 for x in a b; do echo x > "$r/packs/a/haskell-stg-libs-O0-ghc-9.14.1/p/$x.stg.ae"; echo 'x = 1' > "$r/test/python/samples/$x.py"; done
 printf 'ok\ta.go\nok\tb.go\n' > "$r/forms.tsv"; mkdir -p "$r/oi/lib"; printf 'a\nb\n' > "$r/oi/lib/order.txt"
@@ -139,12 +139,14 @@ wdj() { # FLAT-ROWS
 }
 must pass "wasm-diff: a row refused by name" "" wdj '["testsuite/a#1" :pass ""]\n["testsuite/a#2" :refused "gc: x"]\n'
 must fail "wasm-diff: a route that refused every row" "judged nothing" wdj '["testsuite/a#1" :refused "gc: x"]\n["testsuite/a#2" :refused "gc: x"]\n'
-entered() { # REPORT
-  local w=$t/wf rc=0; rm -rf "$w"; mkdir -p "$w/native"; printf "$1" > "$w/native/a.report"
-  eval "$(grep "functions entered, %d refused by the loader" -A1 "$L/wasm-flat" | sed '/report" || rc=1$/q')"; return $rc
+entered() { # REPORT: wasm-flat's own judge of its native reports (native-floor's nf_count and nf_allow)
+  local w=$t/wf rc=0 fl fv; rm -rf "$w"; mkdir -p "$w/native"; printf "$1" > "$w/native/a.report"
+  local root=$here; eval "$(sed -n '/^    \. "\$root\/bin\/lib\/core\/native-floor"/,/no floor}"; rc=1; fi$/p' "$L/wasm-flat")"; return $rc
 }
-must pass "wasm-flat --native: a function entered" "" entered 'a\tf\tnative\t10 bytes; 3 entries\n'
-must fail "wasm-flat --native: none entered" "no function entered" entered 'a\tf\tnative\t10 bytes; 0 entries\n'
+must pass "wasm-flat --native: a function entered" "held" entered '1\tf\tnative\t10 words, 1 exits; 3 entries, 2 steps (core.call 2); 0 yields; 0 nested\n'
+must fail "wasm-flat --native: none entered" "no function entered" entered '1\tf\tnative\t10 words, 1 exits; 0 entries, 0 steps (); 0 yields; 0 nested\n'
+must fail "wasm-flat --native: a kind left that no record allows" "a kind not recorded: num.int" entered '1\tf\tnative\t10 words, 1 exits; 3 entries, 2 steps (num.int 2); 0 yields; 0 nested\n'
+must fail "wasm-flat --native: a function the loader refused" "not native: refused-load 1" entered '1\tf\tnative\t10 words, 1 exits; 3 entries, 0 steps (); 0 yields; 0 nested\n2\tg\trefused-load\tx\n'
 mw() { # UNIT-VERDICT
   local out=$t/mw root=$t; rm -rf "$out"; mkdir -p "$out/run/src"; printf 'u\t1\t%s\n' "$1" > "$out/run/src/u.unit"; echo 0 > "$out/run/bad"
   mw_run() { :; }; set -- run

@@ -1,0 +1,25 @@
+#!/bin/bash
+# ci-call-types-1223 (doc/c/SPEC.md §12): the rows of test/c/call-types/rows.tsv, a C row by `bin/ci run` over its units, an IR row
+# by `bin/llvmi run`, each output held to NAME.out (gcc's or lli's) or, for a named limit, NAME.limit. Prints a line a row and a
+# total; status 1 when any row differs. Writes only under TMPDIR.
+set -u
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+d=$root/test/c/call-types
+work=$(mktemp -d "${TMPDIR:-/tmp}/call-types.XXXXXX")
+n=0 bad=0
+while IFS=$'\t' read -r name std files; do
+  case $name in ''|'#'*) continue ;; esac
+  n=$((n + 1)); paths=(); for f in $files; do paths+=("$d/$f"); done
+  case $files in
+    *.ll) (cd "$work" && "$root/bin/llvmi" run "${paths[@]}") > "$work/$name.got" 2> "$work/$name.err" ;;
+    *) opt=(); [ "$std" = - ] || opt=(--std "$std")
+       (cd "$work" && "$root/bin/ci" run "${opt[@]}" "${paths[@]}") > "$work/$name.got" 2> "$work/$name.err" ;;
+  esac
+  if cmp -s "$work/$name.got" "$d/$name.out"; then echo "pass $name"
+  elif [ -f "$d/$name.limit" ] && cmp -s "$work/$name.got" "$d/$name.limit"; then echo "limit $name"
+  else bad=$((bad + 1)); echo "FAIL $name: got $(tr '\n' ' ' < "$work/$name.got" | cut -c1-120), want $(tr '\n' ' ' < "$d/$name.out")"; fi
+done < "$d/rows.tsv"
+echo "call-types: $((n - bad)) of $n rows hold"
+rm -rf "$work"
+[ "$bad" = 0 ]
