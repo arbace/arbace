@@ -4582,7 +4582,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   it); none, E0599 with the trait or the impl that would give it, or E0624; refused in a run with no record alone. Where a scope is
   not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before.
   Left: `*mut T` has not `*const T`'s methods (E0599); an unstable item found alone is taken where rustc says E0658. The judge: b54,
-  27 modules each telling which method ran, b61, b63 to b68 and b75, taken, b55 to b60, b62, b69 to b74, refused (c2r_mutability_controls);
+  27 modules each telling which method ran, b61, b63 to b68 and b75, taken, b55 to b60, b62, b69 to b74 and b76, refused (c2r_mutability_controls);
   by hand `test/core/k2/probes/callees.bash FILE...`, every body's callees beside rustc's own MIR's.
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
