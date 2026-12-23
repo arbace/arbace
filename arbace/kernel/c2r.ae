@@ -2026,8 +2026,11 @@
   "Pointer p moved by integer i elements, + or - (h): wrapping_add or wrapping_sub of the count as usize (§15.3)."
   [p i h]
   (let [f (if (some? (:c i))
-            (let [c (biginteger (:c i)) neg (neg? (.signum c)) h (if neg (if (= h '+) '- '+) h)]
-              (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list :lit (.abs c) 'usize)))
+            ;; by a constant 0: p itself (no wrapping_add(0usize), idiom-ops-1223)
+            (if (and (zero? (.signum (biginteger (:c i)))) (not (fault? "ptr-scale")))
+              (:e p)
+              (let [c (biginteger (:c i)) neg (neg? (.signum c)) h (if neg (if (= h '+) '- '+) h)]
+                (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list :lit (.abs c) 'usize))))
             (list (if (= h '+) '.wrapping_add '.wrapping_sub) (:e p) (list 'as (:e (to-int i 'i64)) 'usize)))]
     ;; C2R_FAULT: the count in bytes, not scaled by the pointee's size
     (if (fault? "ptr-scale") (list 'as (list (first f) (list 'as (:e p) (ty-form {:ptr 'u8})) (nth f 2)) (ty-form (:t p))) f)))
@@ -2272,13 +2275,13 @@
                           (if (:rvalue (:arr arr))
                             (let [e (assoc e :rvalue true)] (if (some place-cons (get *cons* (first (results op)))) e (read-place e)))
                             e)))
-                      (ptr-t? (:t arr)) {:p (list '* (offset-form arr i '+)) :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true}
-                      (ptr-t? (:t i)) {:p (list '* (offset-form i arr '+)) :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true}
+                      (ptr-t? (:t arr)) (let [pe (offset-form arr i '+)] {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t arr)) :fx (fx arr i) :unsafe true})
+                      (ptr-t? (:t i)) (let [pe (offset-form i arr '+)] {:p (list '* pe) :pe pe :t (:c.type (attrs op)) :r (:ptr (:t i)) :fx (fx arr i) :unsafe true})
                       :else (machine! :pointer "an index of no array or pointer")))
     "flat.deref" (let [[v] args]
                    (cond (:fnval v) v
                          (fnp-t? (:t v)) (assoc v :fnval true)
-                         (ptr-t? (:t v)) {:p (list '* (:e v)) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true}
+                         (ptr-t? (:t v)) {:p (list '* (:e v)) :pe (:e v) :t (:c.type (attrs op)) :r (:ptr (:t v)) :fx (:fx v) :unsafe true}
                          :else (machine! :pointer "a dereference of no pointer")))
     "place.member" (let [[v] args
                          {:keys [f t union bit] mr :r} (member-of op (if (:p v) (place-r v) (:t v)))
@@ -2526,8 +2529,12 @@
     [nil p]
     (or (when (:refs *p*) (refs/bind-place (refs-env) p))
     (let [q (fresh! "q")
-          f (list '&raw 'mut (:p p))]
-      [(list 'let q (if (:unsafe p) (in-unsafe f) f))
+          ;; a plain dereference `*E` of a pointer's value (:pe, flat.deref's and a pointer's index): its address is E itself,
+          ;; bound with no `&raw mut *` and no unsafe block (E's own blocks its own; rustc's unused_unsafe otherwise, idiom-ops-1223);
+          ;; a member `(*p).f` keeps its form
+          pe? (and (:pe p) (= (:p p) (list '* (:pe p))))
+          f (if pe? (:pe p) (list '&raw 'mut (:p p)))]
+      [(list 'let q (if (and (:unsafe p) (not pe?)) (in-unsafe f) f))
        (cond-> {:p (list '* q) :t (:t p) :r (place-r p) :unsafe true} (:bit p) (assoc :bit (:bit p)) (:vol p) (assoc :vol true) (:atomic p) (assoc :atomic true))]))))
 
 (defn- bind-value

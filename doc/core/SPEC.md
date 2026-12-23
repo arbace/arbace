@@ -4842,6 +4842,13 @@ c2r-complex.c, cxgo's `main no args.c` one each), callers by the fixpoint includ
 handler's abort; 16 lose more (bisect 10, fft 9, c2r-complex 4, the rest 2 or 3). The rest of the class stays: raise and abort
 in c2r_rt's own helpers (its module keeps its extern block), and another unit's functions.
 
+*The bound place's address* (built, main's cure of 2026-12-23; rustc 1.99.1's unused_unsafe on bisect.c): a place with effects
+bound once (bind-place: `let q = &raw mut PLACE;`) whose text is a plain dereference `*E` of a pointer's value (flat.deref's, a
+pointer's index) is bound to E itself, with no `&raw mut *` and no unsafe block of its own (a raw borrow of a dereference reads
+nothing: rustc's block was unnecessary), E keeping the blocks of its own parts; a member `(*p).f` and an array's element keep
+their form. A pointer moved by a constant 0 is the pointer (no `.wrapping_add(0usize)`). Every pointer's value is `*mut` (§15.3),
+so no cast.
+
 *Not built* (the first class; main, 2026-12-23): a function of the program is not printed safe on a new promise; an unsafe fn whose
 body could go wrong for some argument or state stays one. No analysis of static muts, no union rule.
 
