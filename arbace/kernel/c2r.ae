@@ -3158,10 +3158,25 @@
                  (every? #(#{"flat.decay" "scf.yield"} (oname %)) (rest ops)))
         {:e (in-unsafe (list (rt! "vla_size") (list 'as (get (:names @*f*) (first (operands r))) '(*mut u8)))) :t 'usize}))))
 
+(declare op-value*)
+
 (defn- op-value
-  "An operation's value from its operands' values."
+  "An operation's value from its operands' values. An operator whose left operand, a variable, gcc reads after its right one's
+  evaluation, or reads its right one, a variable, before its left one's (cstruct's :c.late: arbace.c.build/reads-after? and
+  reads-before?, the rule stated once for ci, cgo and c2r; the user's ruling of 2026-12-22): the right one bound first,
+  `{ let a = f(); g + a }`, as `g + f ()` is gcc's 103, `{ let a = z; gd() + a }` as `gd () + z` is its 4."
   [op]
-  (let [n (oname op) a (attrs op) args (if (= n "place.ref") [] (mapv take-val (operands op)))]
+  (let [n (oname op) a (attrs op) args (if (= n "place.ref") [] (mapv take-val (operands op)))
+        y (second args)]
+    (if (and (#{"num.arith" "num.cmp"} n) (:c.late a) (= 2 (count args)) (or (:fx y) (:fx (first args))) (nil? (:c y)))
+      (let [s (fresh! "a")
+            r (op-value* op [(first args) (assoc y :e s :fx false)])]
+        (assoc r :e (list 'do (list 'let s (:e y)) (:e r)) :fx true))
+      (op-value* op args))))
+
+(defn- op-value*
+  [op args]
+  (let [n (oname op) a (attrs op)]
     (case n
       "core.lit" (let [t (:c.type a) t (if (and (map? (un t)) (:k (un t))) t (:c.lit-type a))
                        c (when-not (cplx-t? (scalar-t t)) (lit-const op))]

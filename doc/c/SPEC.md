@@ -2715,7 +2715,59 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
   variable operand after the other one where fold-const.cc's tree_swap_operands_p puts the variable last (`G + f ()` reads G after
   f's call). ci follows gcc there, for complex operands and for plain scalars (§11.2, "The operands' order"; arbace/c/build.ae's
   `reads-late?` and `swap-late?`): the user's ruling of 2026-12-22 21:28 UTC, built by c-order-1222.
-  The alternative is CS31's.
+  The alternative is CS31's. c-order-core-1222 states the rule once (build.ae's `reads-after?` and `reads-before?`), which the
+  core's raising asks too, so that cgo and c2r follow it (doc/core/SPEC.md, "Operand order (`:c.late`)"), and its review added
+  gcc 15.2's answers to its probes (-O0 and -O2 alike; the review's data/rv-c-order-core/ and the cure round's
+  data/c-order-core-cure/): a right operand that begins with an evaluation of its own, a comma expression's left part or a
+  variably modified type's size (a COMPOUND_EXPR: fold-const.cc's fold_binary_loc hoists its first part before the operation
+  for every binary operator, after STRIP_NOPS, and fold_unary through a conversion), is evaluated before a variable on the
+  left whatever the operator and the mode (`g + sizeof (int[f ()])`, g an int: 112, `g - sizeof (int[f ()])` 88, `g - (f (),
+  0)` 100, `g / (f (), 1)` 100; build.ae's `hoisted-form?`; size-order.c, operand-order.c); a real operand added to or
+  subtracted from a complex variable is evaluated last (`gd () + z` reads z first: 4, `gd () - z` 2; `gd () * z` and `gd () ==
+  z` keep the source's order; operand-order.c); an assignment takes
+  its place before the call on its right (`arr[ix] = fi ()` stores to arr[0]), a compound one after it (`arr[ix] += fi ()`
+  updates arr[2]; place-order.c).
+- **A named limit: gcc regroups first.** Where an operand is itself an operation, gcc's fold may regroup or rewrite the
+  expression before it orders the operands (fold-const.cc's associate and negate folds), and then a variable inside the
+  operand is read after the call. ci orders the operation as written (its left operand, the inner operation, before the
+  call), and so do cgo and c2r. C leaves the order open and the user's ruling speaks of plain operands: not built. gcc 15.2's
+  answers against ci's (g, gu, gl set to 1 and the call setting them to 100 and returning 3; z to 1, g1 returning 3):
+
+  | expression | gcc 15.2 | ci |
+  |---|---|---|
+  | `g * 2 * f ()` | 600 | 6 |
+  | `2 * g * f ()` | 600 | 6 |
+  | `gu + 1u + fu ()` | 104 | 5 |
+  | `1u + gu + fu ()` | 104 | 5 |
+  | `gu * 2u * fu ()` | 600 | 6 |
+  | `gu - 1u + fu ()` | 102 | 3 |
+  | `(gu ^ 1u) ^ fu ()` | 102 | 3 |
+  | `(gu \| 4u) \| fu ()` | 103 | 7 |
+  | `gl * 2 * fl ()` | 600 | 6 |
+  | `-g + f ()` | -97 | 2 |
+  | `creal (z + g1 ())` | 4 | 103 (`__real__ (z + gz ())` is 103 in both) |
+
+  The hoisting is built where the left operand is a variable, the operands are scalars, and the comma's value has no effect;
+  pointers compared are read after it by the swap's rule (`p == (f (), q)`, gcc's 1). gcc's own rule has neither restriction:
+  `a OP (x, y)` is `x, a OP y` for every binary operator, whatever a is (a call, an operation, a pointer, a complex value) and
+  whatever y, applied from the inside out. Not built, a named limit: it needs the comma's left part between the right operand
+  and the left one, which the core's unit cannot order (an `scf.comma` is one operation: a mark of its own and a split in
+  cgo's and c2r's printers, c2r's comma being one Rust block, and in ci's builder). gcc 15.2's answers (the cure round's
+  order-ask2.gcc152.txt; f sets g to 100, p to a + 2 and z to 100 and returns 3, h sets g to 7 and returns 5):
+
+  | expression | gcc 15.2 | ci |
+  |---|---|---|
+  | `p + (f (), 1) - a` (p was a) | 3 | 1 |
+  | `h () + (f (), g)` | 12 | 105 |
+  | `g - (h (), f ())` | 4 | -2 |
+  | `g + 1 - (f (), 0)` | 101 | 2 |
+  | `g * 2 - (f (), 0)` | 200 | 2 |
+  | `__real__ (z - (f (), 1.0))` | 99 | 0 |
+
+  Its agreeing lines are operand-order.c's rows (`g << (f (), 1)` 200, `g < (f (), 50)` 0, `g == (f (), 100)` 1,
+  `g + -(f (), 1)` 99, `g - ({ f (); 0; })` 1; `p == (f (), a + 2)` 1 since the pointer cure, its rows pp == (fpp (), pq) and
+  the like). Where gcc does not regroup, both agree, and operand-order.c holds those lines (`g + 2 + f ()` 6, `(g + 1) * f ()` 6,
+  `(g << 1) + f ()` 5, `g * 2 + f ()` 5, `(gu ^ 1u) + fu ()` 3, `(gu & 6u) & fu ()` 0).
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
 - **Whether two string literals with the same content share storage**: they do within a unit when their
