@@ -78,16 +78,42 @@
         n (.longValue (java.math.BigInteger. ^String digits (int radix)))]
     (if neg (- n) n)))
 
+;; An integer literal as ocamlc reads it (ocaml-5.5.0's utils/misc.ml Int_literal_converter over runtime/ints.c's parse_intnat, and
+;; caml_int64_of_string for int64): a literal with its own minus (an expression's or a pattern's -N, the parser's mkuminus) is read
+;; as it is; any other is read as -S and negated, so that max + 1 is allowed and wraps to the minimum (PR#4210). Decimal digits are
+;; signed (a magnitude up to 2^(n-1) behind the minus); 0x, 0o, 0b and 0u are unsigned (up to 2^n - 1, 2 x max + 1, wrapping on
+;; purpose: 0x7fffffffffffffff is -1 of int; int64's and nativeint's bounded by 64 bits alone). The value wrapped to the type's
+;; NBITS bits (int 63, int32 32, int64 and nativeint 64), or nil where ocamlc refuses the literal (Literal_overflow).
+;; OCAML_TYPER_MUTANT=hex-signed (int_literals_test.bash's control): the unsigned prefixes read as signed.
+(defn- int-literal [^String s nbits]
+  (let [s (str/replace s "_" "")
+        own-minus (str/starts-with? s "-")
+        body (if own-minus (subs s 1) s)
+        pre (when (and (> (count body) 1) (= \0 (.charAt ^String body 0))) (Character/toLowerCase (.charAt ^String body 1)))
+        [radix digits signed] (case pre \x [16 (subs body 2) false] \o [8 (subs body 2) false] \b [2 (subs body 2) false]
+                                    \u [10 (subs body 2) false] [10 body true])
+        signed (or signed (= "hex-signed" (System/getenv "OCAML_TYPER_MUTANT")))
+        mag (java.math.BigInteger. ^String digits (int radix))
+        two (fn [k] (.shiftLeft java.math.BigInteger/ONE (int k)))]
+    (when (and (<= (.bitLength mag) 64)
+               (if signed (<= (.compareTo mag (two (dec nbits))) 0) (or (= nbits 64) (neg? (.compareTo mag (two nbits))))))
+      (let [m (.mod (if own-minus (.negate mag) mag) (two nbits))]
+        (.longValue (if (neg? (.compareTo m (two (dec nbits)))) m (.subtract m (two nbits))))))))
+
+(defn- int-constant [^String s nbits ty]
+  (or (int-literal s nbits)
+      (type-error (str "Integer literal exceeds the range of representable integers of type " ty))))
+
 (defn constant
   "Typecore.constant: [const type-fn]"
   [c]
   (let [d (:pconst_desc c)]
     (case (d 0)
       :Pconst_integer (case (let [x (d 2)] (cond (nil? x) nil (number? x) (char x) (string? x) (first x) :else x))
-                        nil [[:int (let [n (parse-int (d 1))] (bit-shift-right (bit-shift-left n 1) 1))] ty/type-int]
-                        \l [[:int32 (long (unchecked-int (parse-int (d 1))))] ty/type-int32]
-                        \L [[:int64 (parse-int (d 1))] ty/type-int64]
-                        \n [[:nativeint (parse-int (d 1))] ty/type-nativeint]
+                        nil [[:int (int-constant (d 1) 63 "int")] ty/type-int]
+                        \l [[:int32 (int-constant (d 1) 32 "int32")] ty/type-int32]
+                        \L [[:int64 (int-constant (d 1) 64 "int64")] ty/type-int64]
+                        \n [[:nativeint (int-constant (d 1) 64 "nativeint")] ty/type-nativeint]
                         [[:int (parse-int (d 1))] ty/type-int])
       :Pconst_char [[:char (int (d 1))] ty/type-char]
       :Pconst_string [[:string (d 1)] ty/type-string]
