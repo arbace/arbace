@@ -766,7 +766,7 @@
 
 (defn- written
   "What a system call that succeeds writes into its program's memory, [[NUMBER ARGUMENT BYTES WHEN] ...], by x86-64's numbers; ARGUMENT an index or :result;
-  BYTES a number, [ARGUMENT], :result, :iov or :flock; WHEN,
+  BYTES a number, [ARGUMENT], :result, :iov, :flock or :pages; WHEN,
   [ARGUMENT NUMBER], what an argument must be: of ioctl's requests TIOCGWINSZ alone. No more than Linux writes, or what stood there would be read; and of the calls passed on
   (:calls) each that writes: one missing here would keep the marks that stood there, and a read of it trap (§46.9)."
   [crop]
@@ -775,9 +775,9 @@
   ;; a review's findings (12-23): WHEN [ARGUMENT NUMBER] compares the 32 bits Linux reads of an int (ioctl's and fcntl's commands,
   ;; arch_prctl's code); F_GETLK (:flock) writes l_type alone where no lock stands in the way (F_UNLCK, 2), else the whole struct flock;
   ;; arch_prctl's ARCH_GET_FS and ARCH_GET_GS, the judge's own store of 8 bytes; mmap (ARGUMENT :result, its address the result), its pages
-  ;; new, with what the file or zeros give them
+  ;; new, with what the file or zeros give them, whole (:pages, its length rounded up to the page)
   (cond->> [[0 1 :result] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8 [1 0x5413]] [19 1 :iov] [228 1 16] [72 2 :flock [1 5]]
-            [56 2 4 [0 0x100000 :bit]] [158 1 8 [0 0x1003]] [158 1 8 [0 0x1004]] [9 :result [1]]]
+            [56 2 4 [0 0x100000 :bit]] [158 1 8 [0 0x1003]] [158 1 8 [0 0x1004]] [9 :result :pages]]
     ;; the controls' :written-dropped: clock_gettime's entry left out, which the check below names
     (= flat/*mutant* :written-dropped) (remove #(= 228 (first %)))
     true vec))
@@ -828,7 +828,13 @@
                 (if (= mode :hold)
                   (when-do (is? nr) (eff (list 'is k '(i 0)))
                            (list 'loop (and* (list 'cmp "ne" "u64" (arg at) '(i 0)) (list 'cmp "lt" "u64" (arg 2) '(i 1025)) (list 'cmp "lt" "u64" (list 'il k) (arg 2))) nil
-                                 (list 'do [(when-do (meets base len) (eff writes-kept)) (eff (list 'is k (list 'bin "add" "u64" (list 'il k) '(i 1))))]) 0))
+                                 (list 'do (vec (remove nil? [(when-do (meets base len) (eff writes-kept))
+                                             ;; a buffer over its own iovecs: Linux takes them all before it reads, crt one at a time, and its result
+                                             ;; would be another (a review's finding, 12-23): refused by name (the controls' :iov-self-passed, not)
+                                             (when-not (= flat/*mutant* :iov-self-passed)
+                                               (when-do (overlaps base len (arg at) (list 'bin "add" "u64" (arg at) (list 'bin "mul" "u64" (arg 2) '(i 16))))
+                                                        (eff '(trap "readv into its own iovecs, which crt takes one at a time"))))
+                                             (eff (list 'is k (list 'bin "add" "u64" (list 'il k) '(i 1))))]))) 0))
                   (let [n (list 'if (list 'cmp "lt" "u64" len left) len left)]
                     (when-do (is? nr) (eff (list 'is k '(i 0))) (eff (list 'is r res))
                              (list 'loop (and* (list 'cmp "lt" "u64" (list 'il k) (arg 2)) (list 'cmp "ne" "u64" left '(i 0))) nil
@@ -842,7 +848,10 @@
                        (if (= flat/*mutant* :flock-whole)
                          (gives (arg at) '(i 32))
                          (let [t (list 'bin "and" "u64" (ld (arg at)) '(i 0xffff))] (list 'do [(when-do (list 'cmp "eq" "u64" t '(i 2)) (gives (arg at) '(i 2))) (when-do (list 'cmp "ne" "u64" t '(i 2)) (gives (arg at) '(i 32)))])))))
-            (let [size (cond (= n :result) (if (= mode :hold) (arg (inc (long at))) res) (vector? n) (arg (first n)) :else (list 'i n))
+            (let [size (cond (= n :result) (if (= mode :hold) (arg (inc (long at))) res) (vector? n) (arg (first n))
+                              ;; mmap's pages, whole: its length rounded up to the page (the controls' :map-unrounded, the length as given)
+                              (= n :pages) (if (= flat/*mutant* :map-unrounded) (arg 1) (list 'bin "and" "u64" (list 'bin "add" "u64" (arg 1) (list 'i (dec (long page)))) (list 'i (- (long page)))))
+                              :else (list 'i n))
                   a (if (= at :result) res (arg at))]
               (when-do (cond-of nr w) (if (= mode :hold) (when-do (meets a size) (eff writes-kept)) (gives a size)))))))))))
 

@@ -32668,9 +32668,11 @@ rows), and mmap and munmap the same; an argument the table compares is read as L
 commands, arch_prctl's code; `mach-amd64-getlk-textbits.s`); F_GETLK marks l_type alone where no lock stands in the way, which is all crt
 writes there (`mach-amd64-getlk-pid.s`); where the result's register is the first argument's (arm64, riscv64), the marks read the
 arguments as the call found them, kept in six slots of mach$ecall before it (`mach-arm64-sigpending-mark.s`); and every page mmap gives
-has a value (`mach-amd64-map-again.s`). readv's hold reads no iovecs at 0 (crt answers EFAULT). Limits, each a trap and never a value:
-iovecs elsewhere in no memory are read by the hold, a segmentation fault where Linux answers EFAULT; readv over its own iovecs marks by
-what they hold after it; arch_prctl's store to no memory is a segmentation fault (Linux: EFAULT).
+has a value, whole pages whatever the length (`mach-amd64-map-again.s`, `mach-amd64-map-short.s`). readv's hold reads no iovecs at 0 (crt
+answers EFAULT), and refuses by name a buffer over its own iovecs, which Linux takes all before it reads and crt one at a time, a result of
+another value (`mach-amd64-readv-self.s`). Limits, each a trap and never a value:
+iovecs elsewhere in no memory are read by the hold, a segmentation fault where Linux answers EFAULT; arch_prctl's store to no memory is
+a segmentation fault (Linux: EFAULT).
 
 **Programs**: `mach-amd64-envread.s` and `mach-amd64-envwrite.s` trap, `mach-amd64-envkeep.s` stores over such bytes, part by part, and sets the environment again, `mach-amd64-envdead.s` uses the stack again where they stood and lets system calls write there. `mach-amd64-mxcsr.s`, twelve checks in the four modes, the status naming the one that fails; four faults in the table are each found at their own. `mach-amd64-ssemask.s` divides by zero
 unmasked (the processor: SIGFPE) and `mach-amd64-flush.s` sets FTZ (the processor goes on): both trap by name. By hand, on this AMD processor: a program that sets each mode by musl's
