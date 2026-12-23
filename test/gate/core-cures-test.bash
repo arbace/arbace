@@ -34,7 +34,7 @@
 #     own's none; mlir-flat run of a missing file or of none
 #  N12 the drivers left (judges-named-2-1223): python --run's and ocaml --run's, ci's and cppi's lists read by names, jsi's three,
 #     llvmi record-ref's, hsi record-ref's, lib-stg's, jvmi's and java-check's --list, si's srfi and lists of none, goi's net/http
-#     --list, cppi lower-corpus and codegen-gen, pyi check's selection, repr-clojure's corpora and paths, ecraven's list
+#     --list, cppi lower-corpus and codegen-gen, pyi check's selection, repr-clojure's corpora and paths, ecraven's list, bin/repr-*'s selections
 # Seconds, no build, no gate run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
 set -uo pipefail
@@ -840,5 +840,55 @@ grep -q '^   FAIL wai go: .* names no program' "$t/wg.out" && ! grep -q reached 
 mkdir -p "$t/wt/goroot/test"; : > "$t/wt/goroot/test/a.go"; printf 'a.go\nno.go\n' > "$t/wt.go"
 ( eval "$(fn gorun_check "$here/bin/lib/wai/go-run.bash")"; wai_dir=$t/wt/g2 gorun_dir=$t/wt/gd2 gorun_results=r goroot=$t/wt/goroot; light() { echo reached; return 1; }; gorun_check "" "$t/wt.go" ) > "$t/wg.out" 2>&1
 grep -q '^   FAIL wai go no.go: named' "$t/wg.out" && ! grep -q 'wai go a.go' "$t/wg.out" && ! grep -q reached "$t/wg.out" && ok "N12: wai go --list: a name of no program fails by name" || no "N12: wai go --list: $(tail -2 "$t/wg.out")"
+# the bin/repr-* selections (the review of judges-named-2-1223): each dropped a name its run had none of. Each driver's own
+# lines, extracted, on stubs: no driver is run (one not refusing would run its corpus)
+. "$here/bin/lib/core/named.bash"
+printf 'a/x#s\na b/c  # note\n' > "$t/nh.have.list"; printf 'a/x#s\na b/c\nz\n' > "$t/nh.have"
+named_held who "$t/nh.have.list" "$t/nh.have" > "$t/nh.out" 2>&1; rc=$?; printf 'a/x\n' > "$t/nh.cut"; named_held who "$t/nh.cut" "$t/nh.have" >> "$t/nh.out" 2>&1; rc2=$?
+[ $rc = 0 ] && [ $rc2 = 1 ] && grep -q '^   FAIL who a/x:' "$t/nh.out" && ok "N12: named_held: a # and a space inside a name are the name's, a note is not" || no "N12: named_held: $rc $rc2 $(cat "$t/nh.out")"
+named_held who "$t/nc.none" "$t/nh.have" > "$t/nh.out" 2>&1; rc=$?; [ $rc = 1 ] && grep -q 'names nothing' "$t/nh.out" && ok "N12: named_held: a list of none refused" || no "N12: named_held of none: $rc $(cat "$t/nh.out")"
+# picks FILE FROM TO: the lines of FILE from the one holding FROM to the one holding TO (both fixed strings)
+picks() { awk -v a="$2" -v b="$3" 'index($0, a) { on = 1 } on { print } on && index($0, b) { exit }' "$1"; }
+held() { # LABEL NAME-SAID SCRIPT-TEXT: SCRIPT fails and names NAME
+  local out rc
+  out=$( root=$here; set +u; [ -n "$3" ] || exit 0; eval "$3" 2>&1 ); rc=$?
+  [ $rc != 0 ] && printf '%s\n' "$out" | grep -q "FAIL.*$2" && ok "N12: $1 fails a name of none" || no "N12: $1: rc $rc $(printf '%s\n' "$out" | tail -2)"
+}
+sel=$t/sel; mkdir -p "$sel"; printf 'a\nnosuch\n' > "$sel/only"; printf 'a\t/a\tc\nb\t/b\tc\n' > "$sel/lst"
+f=$here/bin/repr-asm
+held "repr-asm lld-check --only" nosuch "lld() { only=a,c/b,nosuch lst=$sel/lst; $(picks "$f" 'named_held "repr-asm lld-check --only"' '|| exit 1')
+ }; . \"$here/bin/lib/core/named.bash\"; lld"
+grep -qF 'objv_only_whole "$only" "$vl" || exit 1   # (judges-named-1223)' "$f" && grep -qF 'objv_rows_whole "$vl" "$work/objverdict.edn" mc-x86-objverdict' "$f" \
+  && [ "$(grep -cF '<(named_lines "$only") "$vl" > "$asm_tmp/only.list"' "$f")" = 2 ] && ok "N12: repr-asm object-verdict --only on amd64 holds its names and rows" || no "N12: repr-asm amd64 object-verdict --only"
+# amd64's judge of a partial run: judged (a recorded row not run is no failure, a lost line is), nothing written
+printf '[\n["c/a" {:stated 1 :met 1 :by {}}]\n["c/b" {:stated 1 :met 1 :by {}}]\n]\n' > "$sel/res.edn"; cp "$sel/res.edn" "$sel/res.was"; printf '[]\n' > "$sel/classes.edn"
+judge() { ( root=$here; . "$here/bin/lib/tools.bash" && arbace_tool -m arbace.asm.amd64.objcheck judge "$sel/res.edn" "$sel" "$sel/classes.edn" "$1" ) > "$sel/judge.out" 2>&1; }
+printf '{"c/a" {:stated 1 :met 1 :by {}}}\n' > "$sel/objverdict.edn"; judge --partial; rc=$?
+printf '{"c/a" {:stated 1 :met 0 :by {}}}\n' > "$sel/objverdict.edn"; judge --partial; rc2=$?
+[ $rc = 0 ] && [ $rc2 != 0 ] && cmp -s "$sel/res.edn" "$sel/res.was" && ok "N12: amd64's object judge judges a partial run and records nothing of it" || no "N12: amd64 partial judge: $rc $rc2 $(tail -3 "$sel/judge.out")"
+# roundtrip-corpus: a list naming one file of the key and one of none
+printf '#list k\nc/a\t/a\nb\t/b\n' > "$sel/cpp.list"; printf 'c/a  # note\nc/nosuch\n' > "$sel/cpp.only"
+held "repr-cpp roundtrip-corpus --only-list" c/nosuch "corpus=c list=$sel/cpp.list only_list=$sel/cpp.only work=$sel; $(picks "$here/bin/lib/repr-cpp/roundtrip-corpus" '. "$root/bin/lib/core/named.bash"' '"$list") || exit 1')"
+printf 'a\nnosuch\n' > "$sel/only"
+held "repr-mlir attrs --only" nosuch "attrs_only=$sel/only attrs_list=$sel/lst attrs_work=$sel; $(picks "$here/bin/lib/repr-mlir/attrs.bash" '. "$root/bin/lib/core/named.bash"' '> "$attrs_work/only.tsv"')"
+mkdir -p "$sel/d"; cp "$sel/lst" "$sel/d/run.tsv"
+held "repr-mlir diag check --only" nosuch "diag_only=$sel/only work=$sel/d; $(picks "$here/bin/lib/repr-mlir/diag.bash" '. "$root/bin/lib/core/named.bash"' '> "$work/list.tsv"')"
+printf 'pkg/src/A.hs\nB.hs\npkg/No.hs\n' > "$sel/hs"
+held "repr-haskell roundtrip --only-list" pkg/No.hs "corpus_plan_raw() { [ \$2 != modules ] || printf 'pkg\td\tf\tsrc/A.hs src/B.hs\n'; }; $(fn haskell_listed_held "$here/bin/repr-haskell")
+ haskell_listed_held c $sel/hs"
+printf 'x/a.py\ny/a.py\n' > "$sel/py"
+held "repr-python --only-list, a corpus of no run," y "$(fn only_held "$here/bin/repr-python")
+ ONLY=$sel/py; only_held x"
+held "repr-ocaml roundtrip --only-list, a corpus of no run," y "f() { local ids=(x); ONLY_LIST=$sel/py; $(awk 'index($0, "# (judges-named-1223) every listed id") { on = 1; next } on { print } on && /^  fi$/ { exit }' "$here/bin/repr-ocaml")
+ }; f"
+# an empty value ran everything: each option refuses it
+miss=
+for g in 'repr-asm|repr-asm object-verdict: --only names nothing|2' 'repr-asm|repr-asm lld-check: --only names nothing|1' 'repr-llvm|repr-llvm check: --only names nothing|1' \
+  'repr-haskell|repr-haskell: --only names nothing|1' 'repr-haskell|repr-haskell: --only-list names nothing|1' 'repr-ocaml|repr-ocaml: --only-list names nothing|1' \
+  'lib/repr-mlir/attrs.bash|repr-mlir attrs: --only names nothing|1' 'lib/repr-mlir/diag.bash|repr-mlir diag check: --only names nothing|1'; do
+  IFS='|' read -r file msg want <<< "$g"
+  [ "$(grep -cF "$msg" "$here/bin/$file")" = "$want" ] || miss="$miss [$msg]"
+done
+[ -z "$miss" ] && ok "N12: the bin/repr-* selections refuse an empty value" || no "N12: no refusal of an empty value:$miss"
 echo "core-cures-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo "FAILED")"
 exit $fail

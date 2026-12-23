@@ -30440,7 +30440,11 @@ nothing while the whole-check passed it). si's --only, wai check's, wai go's and
 After its review: `named_copy` keeps a line whole (only its note and end blanks go), since a name may hold a space
 (`cxgo/main with args.c`); `pyi check --only` judges each listed method, not its module alone; `si ecraven --only` of a list
 of none or of no file is refused, and with `--judge` wipes nothing; `repr-clojure check --roundtrip` fails on a listed path
-its corpus lacks.
+its corpus lacks. The same rule for the `bin/repr-*` selections (`named_held`: each listed line a name the run holds, a `#`
+inside a name the name's): repr-asm's object-verdict (amd64's --only was not judged at all; it is now, as a partial run) and
+lld-check, repr-cpp's roundtrip-corpus, repr-mlir's attrs and diag check, repr-haskell's roundtrip --only-list, repr-python's
+and repr-ocaml's --only-list for a corpus not in the run; an empty value of each, and of repr-llvm check --only, is refused.
+Not looked at: repr-haskell lib-check --only, repr-mlir's eval, synth, runner and bytecode, repr-ocaml native-check --list.
 
 Open: amd64's meaning (arbace.kernel.asm.amd64-judge, its
 lines 482 and 817) goes with main's own cure of that file, mach-read-1223 (653c344093).
