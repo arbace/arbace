@@ -4740,6 +4740,11 @@ All of them load through `flatrun --native` (`OpenNative` takes either form). Se
 > or another unit; it is no signature, and does not find one forged on purpose: as with the store of functions (§28.4), who can write there is trusted.
 > What an image kept from an earlier run then promises: its bytes are the ones sealed, this program's check passed its functions, and it belongs to the unit it runs with. It does not promise that today's
 > emitter would write it: an old emitter's image, or one made with a control's flag, runs. So a store that keeps images must ask the emitter's key, or the text with `--native-of`; the drivers seal again at each run.
+> The emitter's key moves with every namespace the emitting program had loaded, not with the emitter's own alone. So `--native-of` also refuses a kept image whose code would be the same, when another program, or the same
+> one after a change of an unrelated namespace it loads, emitted the text again. That is a rebuild, not a fault: the image is sealed again from its text.
+> `emitter none` does not occur in an ordinary run of the drivers that seal: `llvm-native`, `wasm-flat --native` and `mlir-flat run LIST native` each take the stamp, and each has given a key. It can occur on all three when a source of
+> the checkout changes between the stamp and the end of the emission, or when `ARBACE_PATH` adds a directory whose namespaces the emission loads (the stamp is of the checkout's alone); on the first two also when an
+> `ARBACE_CODE_STAMP` inherited from the caller is not of these sources. The run then goes on, and `--native-of` asks the text alone.
 >
 > **CR12-P120. The check's identity.** (a) flatrun's whole key. (b) The digest of what decides a verdict. Built: (b): a change of ci or crt leaves the seals good.
 >
@@ -4752,5 +4757,5 @@ All of them load through `flatrun --native` (`OpenNative` takes either form). Se
 
 - Of samples/classes' 0.11 s: Go's start 40 ms; the unit about 70: its text is read and hashed whole, its 390 initializers and every function's head are parsed at each load.
 - A seal parses the whole text, checks every function, builds every body of the unit and reads its own text back: 2.3 s and 420 MB for 45 MB. The emission could write the tables itself.
-- Two emissions of one text by different programs (a verb's, a driver's) have different keys, for they load different namespaces: `--native-of` then refuses an image that would be the same.
+- The emitter's key by the emitter's own namespaces, so that an unrelated change does not ask for a rebuild (§35.7, P119).
 - The other thirteen programs of §34.4, `<iostream>`'s and Rust's, were not timed in the binary form but for the one above.
