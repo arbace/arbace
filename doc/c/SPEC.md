@@ -1897,7 +1897,8 @@ an address space for its unit (`unsupported-key`) and the attribute in the name'
 redeclarations); the builder refuses the unit, or the reference. An unused weakref or ifunc name is built. A declaration's asm
 name, silent then, is read since c-left-3-1223 (§7.9, "The label is the symbol"). The `scalar_storage_order` attribute was another:
 **ruled 2026-12-22: refused by name; building it after the tag** (the user, after-tag 419, below and §14). An
-undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's (before, `if (f)` took it for one, and only a
+undefined weak function's address is 0 since c-left-3-1223, as gcc's and as an object's, and one only called links too since
+c-static-init-1223, the call ending the run by its name (gcc's: SIGSEGV) (before, `if (f)` took it for one, and only a
 corpus's link named it); the link decides it, where every definition is known (`weak-undefined?`; a function ci's natives have is
 defined; a unit of a prebuilt AOT library keeps the old address; test/c/run/weak-undefined.c). Loud since: `__start_SEC` and
 `__stop_SEC` (the link names them). Refused by name since

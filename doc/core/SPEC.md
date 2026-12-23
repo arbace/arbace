@@ -2094,8 +2094,8 @@ module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds 
     remove`, as llvm-direct-differs.edn's rows are named when fixed upstream (after-tag 78, retired here).
 - **The fixture:** test/core/kernel/llvm-undef.ll, main calling `not_defined_anywhere`, `__atomic_is_lock_free` and `puts` on a
   path its run never takes, and an extern_weak function behind a test of its address. The base passes it (its runs fault at the
-  weak call). Here `bin/core-kernel llvm-sample` requires the refusal naming exactly `not_defined_anywhere weak_absent`, its two
-  `:refused` rows: a native or a musl function named too fails the row.
+  weak call). Here `bin/core-kernel llvm-sample` requires the refusal naming exactly its `:refused` rows' functions, two as 833 built
+  it, `not_defined_anywhere` alone since 833-5 (b) below: a native or a musl function named too fails the row.
 - **The corpora:** of llvmi's 562 modules, the 536 the emitter takes, the 524 that do not unwind name three such functions, in
   four modules. `__atomic_is_lock_free` (c-O0 and c-O2's run.builtin-lockfree) is ci's native, so it resolves. `link_error`
   (tx-O0.ieee.fp-cmp-7, gcc's torture idiom at -O0) is refused, recorded `:refused`, as lli refuses it (its recorded run: "JIT
@@ -2124,7 +2124,13 @@ module, the layer, musl nor ci's natives define (NAMES)`. A module that unwinds 
   the call. C's link gives it a callable id, so on both paths the test passes and the call faults (`undefined function`).
   (a) Refused with the other names, `direct/unresolved`, recorded like them. (b) Linked as null in the direct link, as LLVM
   does, and run (after-tag 75): the program then passes. **Recommended and built: (a)** until (b) is built; (b) is the faithful
-  one.
+  one. **(b) since 2026-12-23** (c-static-init-1223, built as recommended, not ruled by the user), as C's link since c-left-3-1223
+  (doc/c/SPEC.md §14): the emitter notes in the fragment's `:weak-fns` each extern_weak function whose address it takes, C's builder's
+  own mark, and `link-text` makes the address 0 when no definition of the link nor ci's natives have the name; the unresolved rule does
+  not ask for one. An unguarded call by the name ends the run by it (`undefined function NAME`), one through a pointer by the address
+  (`call of a non-function at 0x0`). An undefined extern_weak object was at address 0 before, as any undefined object of a link.
+  Fixtures of `llvm-direct`: llvm-weak.ll (its lines on the three sides), llvm-weak-call.ll and llvm-weak-ptr.ll (each run must end
+  so). The native backend (`arbace.kernel.llvm.native`) still refuses such a program by the function's name.
 
 **For the main host:**
 - `bin/core-kernel llvm` over all corpora;
@@ -2245,7 +2251,8 @@ the same table, so the two paths agree.
 
 **The controls** (each failing at the base, e7ee0d0b3):
 - llvm-undef.ll on the composed path. At the base, C's link takes it, and its run faults at the weak call. Now it is refused by
-  name, `(not_defined_anywhere weak_absent)`, the direct emission's two names: llvm-sample's row `llvm-undef.ll C's link`.
+  name, `(not_defined_anywhere weak_absent)`, the direct emission's two names (`weak_absent` null on both since 833-5 (b)): llvm-sample's row
+  `llvm-undef.ll C's link`.
 - test/core/kernel/llvm-uncalled.ll (new): main calls `__muldc3` only with more than 100 arguments. Its row is class
   `:compiler-rt-uncalled`. Both links take it under its id, and C's link refuses it with no id: llvm-sample's row `llvm-uncalled.ll
   both links`. llvm-direct runs it on ci, on the evaluator and by the composed path, printing its header's line.
@@ -2325,7 +2332,7 @@ the link: ..."`, llvmi's `:build "refused link-unresolved: the link: ..."`):
 - **837-4. A function declared by Arbace's own headers and defined nowhere** (nbody-4.c's SSE intrinsics). (a) Refused, as the
   header says, class `:intrinsics-declared`. (b) Exempted until ci has SIMD. **Recommended and built: (a).**
 - **837-5. An unresolved extern_weak function on C's link.** It is refused like the others, as 833-5 (a) on the direct path.
-  Linking it as null on both paths is after-tag 75's.
+  Linking it as null on both paths is after-tag 75's: done, C's link by c-left-3-1223, the direct one by 833-5 (b).
 - **837-6. A call gcc -O0 does not emit** (837's review, M2; corrected by queue 869). (a) Count what gcc -O0 keeps of each unit;
   dead code inside a kept function still counts (stated under "Where they differ"). (b) Count every reference and record the
   static case as a class. **Recommended and built: (a)**, confirmed by the user 2026-12-20 as 837 then built it, with a wrong

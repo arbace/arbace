@@ -30,10 +30,10 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the fragment being built (the C builder's shape: arbace.c.build's new-frag, item-ref!, fn-id, frag-static!)
 
-(def ^:dynamic *fr* nil)     ; {:fkeys HashMap :fns ArrayList :skeys HashMap :sts ArrayList}
+(def ^:dynamic *fr* nil)     ; {:fkeys HashMap :fns ArrayList :skeys HashMap :sts ArrayList :weak-fns TreeSet}
 (def ^:dynamic *item* nil)   ; {:ev ArrayList :seen HashSet}: the item's references in the order first made
 
-(defn- new-frag [] {:fkeys (HashMap.) :fns (ArrayList.) :skeys (HashMap.) :sts (ArrayList.)})
+(defn- new-frag [] {:fkeys (HashMap.) :fns (ArrayList.) :skeys (HashMap.) :sts (ArrayList.) :weak-fns (java.util.TreeSet.)})
 
 (defn- ref! [seen-key entry]
   (when-let [{:keys [^ArrayList ev ^HashSet seen]} *item*]
@@ -351,6 +351,14 @@
 
 (defn- fn-ref [^String s] (let [{:keys [key name]} (get *globals* s)] (fn-ph key name)))
 
+(defn- fn-addr
+  "The address of the module's function s: an extern_weak one's noted in the fragment's :weak-fns, as C's builder notes a weak function's
+  (arbace.c.build/fn-addr), for the link to make it null when nothing defines it, as LLVM's and gcc's."
+  [^String s]
+  (let [id (fn-ref s)]
+    (when (:extern-weak (get *globals* s)) (.add ^java.util.TreeSet (:weak-fns *fr*) (Long/parseLong (subs (str id) 2))))
+    (list 'fa id)))
+
 (defn- lib-ref
   "A function of the library or ci's natives, by its link name (a builtin's, as the builder names it)."
   [^String nm]
@@ -461,7 +469,7 @@
         :int (if-let [w (int-bits t)] (list 'i (wrap-int (second r) w)) (list 'i (s64 (second r))))
         :float (do (when-not (#{'float 'double} t) (no :type "a floating constant of type " t)) (list 'f (second r)))
         :obj (obj-node (second r) (nth r 2))
-        :fn (list 'fa (fn-ref (second r))))))))
+        :fn (fn-addr (second r)))))))
 
 (defn- ival [v t] (when-not (= :i (cls t)) (no :type "an integer operand of type " t)) (opnd v t))
 (defn- tval [[t & more]] (opnd (last more) t))
@@ -1799,7 +1807,7 @@
         (if-let [r (.get relocs o)]
           (recur (+ o 8) (conj out (list 'ei (list 'st "p" (at o) (case (first r)
                                                                    :obj (obj-node (second r) (nth r 2))
-                                                                   :fn (list 'fa (fn-ref (second r))))))))
+                                                                   :fn (fn-addr (second r)))))))
           (let [n (first (filter #(and (<= (+ o (long %)) size) (not (reloc-at? o %))) [8 4 2 1]))
                 n (or n (no :init "an initializer's bytes between its addresses"))
                 x (reduce (fn [^BigInteger acc i] (.or acc (.shiftLeft (biginteger (bit-and 255 (aget b (+ o (long i))))) (int (* 8 (long i))))))
@@ -1834,7 +1842,7 @@
 (def ^:dynamic *absent* nil)
 ;; a runtime's functions left out on purpose, {NAME WHY}: each refused so (:left-out), its body then as any refused function's
 (def ^:dynamic *left-out* {})
-;; the extern_weak functions nothing in the link defines, their addresses null (LLVM's; C's link gives an undefined function an id)
+;; a runtime's extern_weak functions nothing in the link defines, their addresses null in its fragments (a module's: fn-addr, at the link)
 (def ^:dynamic *null-weak* #{})
 
 (defn absent-text "What an absent function's body writes." ^String [^String s cls why]
@@ -1918,6 +1926,7 @@
                                      {:kind :var :key key :name c :type t :size (max 1 (long sz))
                                       :align (max (long al) (long (or (:align o) 1))) :tls (boolean (:thread-local o)) :form f})
                                    {:kind :fn :key key :name (if static c key) :form f
+                                    :extern-weak (and (= 'llvm/declare (first f)) (= :extern_weak (:linkage o)))
                                     :weak (boolean (#{:linkonce :linkonce_odr :weak :weak_odr :extern_weak} (:linkage o)))})])))
             ;; a function's alias (queue 867, the lowering's: an alias of a variable or an expression refused, as it refuses it):
             ;; its function candidate the builder's for a declaration with the alias attribute, its calls by its own name
@@ -1989,9 +1998,13 @@
                                                               (pend-check)
                                                               '(ret (reti (il 3)))]))))}))]
             ;; an external name is keyed by its symbol, the asm name, as C's builder keys it by its asm label (680b1a8fba)
-            (cond-> (array-map :fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
-                               :fcands (vec (concat defs aliases structor-defs (when main-def [main-def]))))
-              (seq cdtors) (assoc :cdtors cdtors))))))))
+            ;; the metadata's :extern-weak: the symbols the module declares extern_weak, which a link need not define
+            (with-meta
+              (cond-> (array-map :fns (vec (:fns *fr*)) :sts (vec (:sts *fr*)) :objs objs
+                                 :fcands (vec (concat defs aliases structor-defs (when main-def [main-def]))))
+                (seq (:weak-fns *fr*)) (assoc :weak-fns (vec (:weak-fns *fr*)))
+                (seq cdtors) (assoc :cdtors cdtors))
+              {:extern-weak (set (for [[_ {:keys [key extern-weak]}] globals :when extern-weak] key))})))))))
 
 (defn unwinds?
   "Whether the module uses the exception machinery (arbace.llvm.run's test)."
@@ -2162,10 +2175,10 @@
       (let [back (with-meta (kl/fragment-lower (k/read-unit text)) (meta fr))
             n (count (re-seq #"\(op " text))
             [pd pr :as names] (frag-names back)
-            unres (unresolved ctx names layer-defs)
+            unres (vec (remove (or (:extern-weak (meta fr)) #{}) (unresolved ctx names layer-defs)))
             ;; a function no fragment of the link defines (after-tag 47, queue 833): C's link would give it an id that faults
-            ;; only when called, and CR2's judge would hold the program. An extern_weak one too (833-5): C's link gives it that
-            ;; id, not the null address LLVM gives it. Functions only: an undefined object links as a zero static (after-tag 76).
+            ;; only when called, and CR2's judge would hold the program. Not an extern_weak one (833-5 (b)): its address is null
+            ;; (fn-addr), and a call by its name faults by that name, as C's link has it. Functions only: an undefined object links as a zero static (after-tag 76).
             ;; test/c/link-unresolved.edn's rows for the module (arbace.c.runtime/unresolved-table, C's link's table too): a name of class :refused
             ;; is an expected refusal, of any other class taken; a row whose function the module does not leave unresolved is
             ;; stale (ctx's :stale, the verb names it as the row to remove and fails)
