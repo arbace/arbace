@@ -20,6 +20,9 @@
                                                          status 0, or 1 at the first that differs (its slot 0 the case)
   -main check ROOT                                       the light checks: the bodies' facts against flat.edn, the empty pass
                                                          list the unit's text byte for byte, each pass's contract on the samples
+  -main routes ROOT UNIT OUTDIR ROUTE... [--mutate M]     UNIT read once, each ROUTE (NAME=P1,P2,...[@M], M its own mutant;
+                                                         NAME= none) passed into OUTDIR/NAME.core, a row each (route NAME ok
+                                                         OPS MS, or refused WHY)
   -main mutants                                          the controls' names
   --passes LIST: names joined by commas (default, and `all`: the whole list, `pipeline`). --mutate M: a rule broken
   (`mutants`), a control's."
@@ -78,7 +81,10 @@
    "param-order" "an inlined call's parameters bound in the reverse order"
    "lost-from" "an operation that replaces others does not name them (the log's judge, SPEC §38.5)"
    "first-root" "the first of the ids an operation replaces is said to be the one it stands for (the same)"
-   "lost-copy" "an inlined operation is not said to be a copy of the callee's (the same)"})
+   "lost-copy" "an inlined operation is not said to be a copy of the callee's (the same)"
+   "loop-inline" "a call inside a loop inlined in a unit that reaches __clone: a spin loses its switch point (SPEC §34.14)"
+   "loop-other-call" "a call inside a loop inlined when the loop keeps another call, which a spin's turns may not take"
+   "clone-unreached" "a unit taken to start no thread whatever it reaches: __clone left out of the reach"})
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the definitions
@@ -1134,6 +1140,45 @@
 
 (def thread-makers "ci's natives that start a thread: a call is then a point where another thread may run (ci's preempt)." #{"__clone"})
 
+(def ^:dynamic *entries* nil) ; the unit's entries (unit.entry's :fn), a set; nil: not known, every function an entry
+(def ^:dynamic *in-loop* nil) ; inside a loop: the calls the innermost loop holds (inline's rule, SPEC §34.14), nil: outside
+
+(defn- region-calls
+  "The trees of a region at every depth that name a function: [CALLS REFS INDIRECT?], the functions it calls directly, those
+  whose address it takes (core.fn-ref) and whether it calls by an address."
+  [r]
+  (let [ts (mapcat (fn w [t] (cons t (concat (mapcat w (:in t)) (mapcat #(mapcat w (region-trees %)) (:regions t))))) (region-trees r))]
+    [(set (keep #(when (= 'core.call (:name %)) (some-> (:fn (:attrs %)) lng)) ts))
+     (set (keep #(when (= 'core.fn-ref (:name %)) (some-> (:fn (:attrs %)) lng)) ts))
+     (boolean (some #(= 'core.call-indirect (:name %)) ts))]))
+
+(defn- tree-walk [t] (cons t (concat (mapcat tree-walk (:in t)) (mapcat #(mapcat tree-walk (region-trees %)) (:regions t)))))
+(defn- call-count "The direct calls a tree holds at every depth." [t] (count (filter #(= 'core.call (:name %)) (tree-walk t))))
+(defn- labeled? "Whether a command's region has a label: a cycle may run through it (cf's blocks)." [r]
+  (boolean (some #(= 'cf.label (:name %)) (mapcat tree-walk (region-trees r)))))
+
+(defn- starts-threads?
+  "Whether the unit's commands cs may start a thread: a thread maker (`thread-makers`, by its name or its native) reached from the
+  entries, from the static initializers (unit.init) and from every function whose address a reached one takes; a call by an
+  address reaches every function whose address the unit takes. With no entry known, whether the unit names a thread maker."
+  [cs funcs]
+  (let [makers (set (for [[fid a] funcs :when (or (thread-makers (:sym_name a)) (thread-makers (:native a)))] (lng fid)))]
+    (cond
+      (empty? makers) false
+      (mutant? "clone-unreached") false
+      (nil? *entries*) true
+      :else
+      (let [by (into {} (for [c cs :when (:fn c)] [(lng (:fn c)) (region-calls (:region c))]))
+            inits (map #(region-calls (:region %)) (remove :fn cs))
+            taken (into (set (mapcat second inits)) (mapcat (comp second val) by))
+            next-of (fn [[calls refs ind]] (concat calls refs (when ind taken)))]
+        (loop [seen #{} todo (into (vec *entries*) (mapcat next-of inits))]
+          (if-let [[f & more] (seq todo)]
+            (cond (makers f) true
+                  (seen f) (recur seen more)
+                  :else (recur (conj seen f) (into (vec more) (some-> (by f) next-of))))
+            false))))))
+
 (defn- returns? "Whether a tree may leave its function: a return, a jump to code 1 or to a label." [t]
   (boolean (some #(or (= 'core.return (:name %)) (and (= 'cf.br (:name %)) (not (#{2 3} (lng (:label (:attrs %))))))) (nodes t))))
 
@@ -1226,7 +1271,10 @@
   (let [by-fn (into {} (for [cmd cs :when (:fn cmd)] [(:fn cmd) cmd]))
         done (atom {}) busy (atom #{}) plans (atom {})
         nslots (atom {})
-        frames (atom {})] ; a command's frame size, by its key as nslots
+        frames (atom {}) ; a command's frame size, by its key as nslots
+        ;; in a unit that may start a thread no call inside a loop is inlined (SPEC §34.14): a call is a switch point of ci's
+        threaded (starts-threads? cs funcs)
+        labeled (set (for [c cs :when (labeled? (:region c))] (or (:fn c) [:init (:index c)])))]
     (letfn [(plan [fid]
               (or (@plans fid)
                   (let [cmd (passed fid)
@@ -1245,7 +1293,10 @@
               ;; a call's {:roots :value}, or nil when it stays
               (let [as (:attrs t) p (if (contains? as :args) {:refused "marked arguments"} (plan (lng (:fn as))))
                     params (:params (:attrs p)) cls (map (fn [[_ _ f]] (if f :f :i)) params)
-                    why (cond (:refused p) (:refused p)
+                    why (cond (and threaded (or *in-loop* (labeled cmd)) (not (mutant? "loop-inline"))
+                                   (not (and (mutant? "loop-other-call") (not (labeled cmd)) (> (long (or *in-loop* 0)) 1))))
+                              "a call in a loop of a unit that starts threads"
+                              (:refused p) (:refused p)
                               (contains? as :sret) "an aggregate's result"
                               (not (or *untraced* (mutant? "inline-trace")
                                        (and (:needs p) (every? (fn [[i off size]]
@@ -1281,7 +1332,9 @@
                     {:roots (vec (concat sets zeros before)) :value v :from from}))))
             (expr [cmd t]
               (let [t (update t :in #(mapv (partial expr cmd) %))
-                    t (map-regions #(region cmd t %) t)]
+                    t (if (= 'scf.loop (:name t))
+                        (binding [*in-loop* (call-count t)] (map-regions #(region cmd t %) t))
+                        (map-regions #(region cmd t %) t))]
                 (if-let [{:keys [roots value from]} (when (and (= 'core.call (:name t)) (:rcls t)) (body-of cmd t false))]
                   (if (every? effect? roots)
                     (mk 'scf.seq {} [] (:rt value) :regions [(mk-region roots value)] :from from)
@@ -1301,11 +1354,10 @@
               (let [key (or (:fn cmd) [:init (:index cmd)]) ni (lng (:ni (:attrs cmd) 0)) nf (lng (:nf (:attrs cmd) 0))]
                 (swap! nslots assoc key [ni nf])
                 (swap! frames assoc key (lng (or (:frame (:attrs cmd)) 0)))
-                (let [r (region key nil (:region cmd)) [a b] (@nslots [:max key])]
+                (let [r (binding [*in-loop* nil] (region key nil (:region cmd))) [a b] (@nslots [:max key])]
                   (cond-> (assoc cmd :region r)
                     a (update :attrs assoc :ni (max ni (long a)) :nf (max nf (long b)))))))]
-      (if (some (fn [[_ a]] (or (thread-makers (:sym_name a)) (thread-makers (:native a)))) funcs)
-        (do (did! [:not-inlined "the unit starts threads"]) cs)
+      (do
         (mapv (fn [cmd] (if (:fn cmd) (or (passed (:fn cmd)) cmd) (go cmd))) cs)))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -1316,8 +1368,8 @@
   the functions it names) :run a function of the unit's commands and its functions' attributes}. A change of what a pass gives
   takes a new version."
   (let [each (fn [f] (fn [cs _] (mapv f cs)))]
-    {"inline" {:version 3 :key :content :run inline-pass-unit}
-     "inline-untraced" {:version 1 :key :content :run (fn [cs funcs] (binding [*untraced* true] (inline-pass-unit cs funcs)))}
+    {"inline" {:version 4 :key :content :run inline-pass-unit}
+     "inline-untraced" {:version 2 :key :content :run (fn [cs funcs] (binding [*untraced* true] (inline-pass-unit cs funcs)))}
      "promote" {:version 1 :key :name :run (each promote-pass)}
      "cse" {:version 1 :key :name :run (each cse-pass)}
      "forward" {:version 3 :key :name :run (each forward-pass)}
@@ -1385,7 +1437,8 @@
         ps (mapv #(or (passes %) (refuse "no pass " % ": " (str/join ", " (sort (keys passes))))) names)
         funcs (into {} (for [f forms :when (= 'core.func (k/op-name f)) :let [a (:attrs (k/op-opts f))]] [(lng (:fn a)) a]))]
     (binding [*next* (volatile! (:next-id header)) *first* (:next-id header) *facts* (IdentityHashMap.) *resolved* (HashMap.)
-              *stats* (volatile! {})]
+              *stats* (volatile! {})
+              *entries* (not-empty (set (for [f forms :when (= 'unit.entry (k/op-name f))] (lng (:fn (:attrs (k/op-opts f)))))))]
       (let [cs (vec (keep-indexed
                       (fn [i f]
                         (let [{:keys [attrs regions]} (k/op-opts f)]
@@ -1617,6 +1670,22 @@
         "run-list" (doseq [l (str/split-lines (slurp b)) :let [id (first (str/split l #"\t"))] :when (not (str/blank? id))]
                      (let [f (str a "/" id ".core") [_ st] (pass-file f f (names-of more) (some #{"--log"} more) identity)]
                        (println (str "   " id ": " (summary st)))))
+        ;; passes-diff (SPEC §34.14): UNIT read once, each ROUTE (NAME=P1,P2,...[@MUTANT], NAME= for none; a mutant its own route's)
+        ;; passed from it into OUT/NAME.core, a line each: `route NAME ok OPS-AFTER MS` or `route NAME refused WHY`, a pass's
+        ;; refusal or a throw its row, not the run's end
+        "routes" (let [u (k/read-unit (slurp a)) _ (when (seq (:problems u)) (refuse a ": " (first (:problems u))))]
+                   (doseq [r (drop 4 (remove #{"--mutate" m} args)) :let [[rn ps] (str/split r #"=" 2) [ps rm] (str/split (or ps "") #"@" 2)
+                                                                          names (vec (remove str/blank? (str/split ps #",")))]]
+                     (when (and rm (not (mutants rm))) (refuse "no mutant " rm))
+                     (binding [*mutant* (or rm m)]
+                     (let [t0 (System/nanoTime)
+                           row (try (let [[v st] (if (seq names) (run-passes u names) [u {:after (count-ops (:forms u))}])]
+                                      (spit (str b "/" rn ".core") (k/print-unit v))
+                                      (str "ok\t" (:after st) "\t" (quot (- (System/nanoTime) t0) 1000000) "\t"
+                                           (str/join ", " (for [[w n] (sort-by (comp str key) (:stats st)) :when (keyword? w)] (str (name w) " " n)))))
+                                    (catch Throwable e (str "refused\t" (str/replace (str (.getMessage e)) #"[\t\n]" " "))))]
+                       (println (str "route\t" rn "\t" row))
+                       (flush)))))
         "folds" (let [[u n] (folds-unit)]
                   (spit a (k/print-unit u))
                   (println (str "core.kernel passes folds: " n " constant operations")))

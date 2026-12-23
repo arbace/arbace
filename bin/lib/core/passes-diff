@@ -1,0 +1,176 @@
+#!/bin/bash
+# The core's passes over the random texts that exist (doc/core/SPEC.md §34.14): each text's evaluator run as it is, the reference,
+# against its runs after each pass alone, after the default list in order (all) and reversed (lla), and natively without and with
+# the passes (arbace.kernel.native, registers off) and with all and the registers' loop mode; every status, output and fault line
+# equal. A pass that refuses or throws, a route with no row, a reference that is not status 0, a run of another file than the
+# route's: each a fault. The texts are units already made (mlir-diff's lowered modules, wasm-diff's units, the arm64 set's lowered
+# executables, c-diff's kept programs); no generator.
+# Usage: bin/core-kernel passes-diff LIST [--routes R,...] [--native|--no-native] [--mutate M] [--judge-mutant replaced|dropped|trap]
+#                                    [--traps] [--plants FILE]
+#                                    [--keep] | --judge-check LIST
+#   LIST: lines ID<tab>UNIT[<tab>ARG...] (UNIT a .core, absolute or under the checkout); # begins a comment
+#   --routes: the evaluator's routes by name (default: every pass alone, all, lla); none is always run (the empty list, its text the
+#     unit's byte for byte)
+#   --traps: a reference that ends in a fault is no fault (the samples' runs that trap on purpose)
+#   --mutate M: arbace.kernel.passes's rule M broken (a plant: the set must catch it)
+#   --plants FILE: lines MUTANT PASS (PASS all: the default list): a route a plant, PASS under MUTANT, which must differ on one text
+#     at least (no native run)
+#   --judge-mutant: a fault of the judge's own: a route's run made of the reference's unit (replaced), a route's row left out
+#     (dropped), a route's fault line changed (trap), the reference's unit missing (ref-missing) or its output another line
+#     (ref-line); --judge-check: LIST's first text with none, which must pass, and with each
+#     judge mutant, which must fail
+# Writes $CORE_KERNEL_WORK (default .tmp/core-kernel/passes-diff): rows.tsv (VERDICT ID ROUTE DETAIL), each text's units deleted
+# once judged unless it differs (or --keep). Exit 1 at any fault.
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+. "$root/bin/lib/tools.bash"
+. "$root/bin/lib/budget-run.bash"
+cd "$root" || exit 1
+ulimit -c 0
+export GOMEMLIMIT=${GOMEMLIMIT:-3GiB}
+w=${CORE_KERNEL_WORK:-$root/.tmp/core-kernel/passes-diff} flat_exe=$root/.tmp/core-flat/flatrun
+pipeline='fold forward dead promote inline dead forward fold dead promote forward fold dead cse sink forward fold dead sink'
+singles='fold forward sink dead inline inline-untraced promote cse'
+list= routes= native=1 mutate= judge= keep= jcheck= traps= plants=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --routes) routes=$(tr , ' ' <<< "$2"); shift 2 ;;
+    --native) native=1; shift ;;
+    --no-native) native=; shift ;;
+    --mutate) mutate=$2; shift 2 ;;
+    --judge-mutant) judge=$2; shift 2 ;;
+    --keep) keep=1; shift ;;
+    --traps) traps=1; shift ;;
+    --plants) plants=$(cd "$(dirname "$2")" && pwd)/$(basename "$2"); native=; shift 2 ;;
+    --judge-check) jcheck=1; list=$2; shift 2 ;;
+    -*) sed -n '2,/^set -/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) list=$1; shift ;;
+  esac
+done
+[ -n "$list" ] && [ -f "$list" ] || { echo "core-kernel passes-diff: LIST missing" >&2; exit 2; }
+list=$(cd "$(dirname "$list")" && pwd)/$(basename "$list")
+
+if [ -n "$jcheck" ]; then
+  # the judge's own controls: LIST's first text with none passes, and with each of the judge's mutants fails
+  rc=0; grep -v '^#' "$list" | grep -m1 . > "$TMPDIR/passes-diff-j.list"
+  CORE_KERNEL_WORK=$w/judge-none "$0" "$TMPDIR/passes-diff-j.list" --no-native --routes fold,all > "$TMPDIR/passes-diff-j.out" 2>&1 &&
+    echo "   ok   judge-check none: passes" || { echo "   FAIL judge-check none: $(tail -1 "$TMPDIR/passes-diff-j.out")"; rc=1; }
+  for m in replaced dropped trap ref-missing ref-line; do
+    if CORE_KERNEL_WORK=$w/judge-$m "$0" "$TMPDIR/passes-diff-j.list" --no-native --routes fold,all --judge-mutant $m > "$TMPDIR/passes-diff-j.out" 2>&1
+    then echo "   FAIL judge-check $m: the judge's fault passes"; rc=1
+    else echo "   ok   judge-check $m: caught ($(grep -m1 '^   ' "$TMPDIR/passes-diff-j.out" | cut -c4-120))"; fi
+  done
+  exit $rc
+fi
+
+[ -z "$plants" ] || routes=$(grep -v '^#' "$plants" | awk 'NF { printf "plant-%s ", $1 }')
+[ -n "$routes" ] || routes="$singles all lla"
+rlist() { # the routes' arguments of arbace.kernel.passes routes
+  local r; printf 'none= '
+  for r in $routes; do
+    case $r in
+      all) printf 'all=%s ' "$(tr ' ' , <<< "$pipeline")" ;;
+      lla) printf 'lla=%s ' "$(tr ' ' '\n' <<< "$pipeline" | tac | paste -sd,)" ;;
+      plant-*) m=${r#plant-}; p=$(awk -v m="$m" '$1 == m { print $2 }' "$plants")
+        [ "$p" != all ] || p=$(tr ' ' , <<< "$pipeline"); printf '%s=%s@%s ' "$r" "$p" "$m" ;;
+      *) printf '%s=%s ' "$r" "$r" ;;
+    esac
+  done
+}
+rm -rf "$w"; mkdir -p "$w"; : > "$w/rows.tsv"; t0=$(date +%s)
+row() { printf '%s\t%s\t%s\t%s\n' "$@" >> "$w/rows.tsv"; }
+# run1 UNIT ARG...: status, output's digest, its size, the fault line (nat_one's first four of bin/core-kernel)
+run1() {
+  local rd st; rd=$(mktemp -d "$TMPDIR/pd.XXXXXX"); : > "$rd/in"
+  budget_run st --cd "$rd" 120 "$rd/err" "$flat_exe" "$@" < "$rd/in" > "$rd/out"
+  printf '%s\t%s\t%s\t%s\n' "$st" "$(sha256sum < "$rd/out" | cut -d' ' -f1)" "$(wc -c < "$rd/out")" \
+    "$(grep -m1 '^flatrun: \(fault\|internal\)\|^fatal error: \|^runtime: \|^panic: \|^unexpected \|^SIGILL\|^SIGSEGV' "$rd/err" | cut -c1-200 | tr '\t' ' ')"
+  rm -rf "$rd"
+}
+"$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
+isa=amd64; [ "$(uname -m)" = aarch64 ] && isa=arm64
+n=0
+while IFS=$'\t' read -r id unit args; do
+  [ -n "$id" ] && [ "${id#\#}" = "$id" ] || continue
+  n=$((n + 1)); case $unit in /*) ;; *) unit=$root/$unit ;; esac
+  d=$w/$id; mkdir -p "$d"
+  # the reference's own controls (main's rule 5): the unit missing (ref-missing) or its output another line (ref-line) must fail
+  ru=$unit; [ "$judge" != ref-missing ] || ru=$d/missing.core
+  # shellcheck disable=SC2086
+  ref=$(run1 "$ru" $args); [ "$judge" != ref-line ] || ref=$(awk -F'\t' -v OFS='\t' '{ $2 = "another"; $3 = $3 + 1; print }' <<< "$ref")
+  [ -f "$ru" ] || row fault "$id" reference "no unit to run: $ru"
+  rb=$(cut -f3 <<< "$ref"); [ "${rb:-0}" -gt 0 ] || row fault "$id" reference "the reference printed nothing: 0 bytes to compare"
+  echo "$rb" >> "$w/ref-bytes"
+  [ -n "$traps" ] || [ "$(cut -f1 <<< "$ref")" = 0 ] || row fault "$id" reference "the unit as it is ends with $(cut -f1,4 <<< "$ref" | tr '\t' ' ')"
+  # shellcheck disable=SC2046
+  arbace_tool -m arbace.kernel.passes routes "$root" "$unit" "$d" $(rlist) ${mutate:+--mutate "$mutate"} > "$d/routes.log" 2>&1 ||
+    row fault "$id" routes "the passes' tool ended with $?: $(grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$d/routes.log" | tail -1 | cut -c1-200)"
+  grep '^route	' "$d/routes.log" > "$d/routes.tsv"
+  [ "$judge" != dropped ] || sed -i '2d' "$d/routes.tsv"
+  for r in none $routes; do
+    IFS=$'\t' read -r _ _ v ops ms acts < <(awk -F'\t' -v r="$r" '$2 == r' "$d/routes.tsv")
+    case ${v:-} in
+      ok) f=$d/$r.core; s0=$(sha256sum < "$f" | cut -d' ' -f1); [ "$judge" != replaced ] || f=$unit
+          # the file run must be the route's (a run of another unit, the reference's, would show nothing)
+          [ "$(sha256sum < "$f" | cut -d' ' -f1)" = "$s0" ] || { row fault "$id" "$r" "the run was not of the route's unit"; continue; }
+          [ "$r" != none ] || cmp -s "$unit" "$f" || { row fault "$id" none "the empty list's text is not the unit's"; continue; }
+          # shellcheck disable=SC2086
+          got=$(run1 "$f" $args); [ "$judge" != trap ] || got=$(awk -F'\t' -v OFS='\t' '{ $4 = $4 "(changed)"; print }' <<< "$got")
+          # inline-untraced keeps the fault and its address, not the inlined names of its trace (§34.9, L2)
+          g=$got e=$ref; [ "$r" != inline-untraced ] || { g=$(sed "s/ in [^\t]*$//" <<< "$got"); e=$(sed "s/ in [^\t]*$//" <<< "$ref"); }
+          if [ "$g" = "$e" ]; then row equal "$id" "$r" "$ops ops, $ms ms${acts:+; $acts}"
+          else row differs "$id" "$r" "$(cut -f1,3,4 <<< "$got" | tr '\t' ' '), not $(cut -f1,3,4 <<< "$ref" | tr '\t' ' ')"; fi ;;
+      refused) row fault "$id" "$r" "refused: $ops" ;;
+      *) row fault "$id" "$r" "no row" ;;
+    esac
+    v= ops= ms= acts=
+  done
+  if [ -n "$native" ]; then
+    # natively: the unit as it is and after all, registers off; after all, the registers' loop mode
+    nd=$d/native; mkdir -p "$nd"; cp "$unit" "$nd/none.core"; [ ! -f "$d/all.core" ] || cp "$d/all.core" "$nd/all.core"
+    printf 'none\nall\n' > "$nd/ids"; [ -f "$nd/all.core" ] || printf 'none\n' > "$nd/ids"
+    for rm_ in off loop; do
+      [ $rm_ = off ] || { [ -f "$nd/all.core" ] && printf 'all\n' > "$nd/ids"; } || continue
+      (ARBACE_CODE_STAMP=$(. "$root/bin/lib/code-stamp.bash"; arbace_code_stamp "$root") arbace_tool -m arbace.kernel.native emit-list "$nd" "$nd/ids" --isa $isa --regs $rm_) > "$nd/emit-$rm_.log" 2>&1 ||
+        row fault "$id" "native-$rm_" "the emission ended with $?: $(grep -v 'Reflection warning\|recur arg\|Auto-boxing' "$nd/emit-$rm_.log" | tail -1 | cut -c1-200)"
+      while read -r b; do
+        nm=native-$b; [ $rm_ = off ] || nm=native-$b-regs
+        [ -f "$nd/$b.img" ] || { row fault "$id" "$nm" "no image"; continue; }
+        # shellcheck disable=SC2086
+        got=$(run1 --native "$nd/$b.img" "$nd/$b.core" $args)
+        if [ "$got" = "$ref" ]; then row equal "$id" "$nm" "-"; else row differs "$id" "$nm" "$(cut -f1,3,4 <<< "$got" | tr '\t' ' '), not $(cut -f1,3,4 <<< "$ref" | tr '\t' ' ')"; fi
+        rm -f "$nd/$b.img"
+      done < "$nd/ids"
+    done
+    rm -f "$nd"/*.core
+  fi
+  # what was judged equal goes: a unit can be 20 MB
+  if [ -z "$keep" ] && ! awk -F'\t' -v id="$id" '$2 == id && $1 != "equal"' "$w/rows.tsv" | grep -q .; then rm -rf "$d"; fi
+done < "$list"
+if [ -n "$plants" ]; then
+  # each plant must be caught (another answer, or a refusal) by one text at least; the reference's rows and none's are still faults
+  bad=0
+  for r in $routes; do
+    m=${r#plant-}; c=$(awk -F'\t' -v r="$r" '$3 == r && $1 != "equal" { print $2 }' "$w/rows.tsv" | sort -u | wc -l)
+    by=$(awk -F'\t' -v r="$r" '$3 == r && $1 != "equal" { print $2 }' "$w/rows.tsv" | sort -u | head -3 | paste -sd' ')
+    if [ "$c" -gt 0 ]; then echo "   ok   plant $m ($(awk -v m="$m" '$1 == m { print $2 }' "$plants")): caught by $c of $n texts: $by"
+    else echo "   FAIL plant $m ($(awk -v m="$m" '$1 == m { print $2 }' "$plants")): caught by none of $n texts"; bad=$((bad + 1)); fi
+  done
+  bad=$((bad + $(grep -cE '^(differs|fault)	[^	]*	(reference|routes|none)	' "$w/rows.tsv")))
+  grep -E '^(differs|fault)	[^	]*	(reference|routes|none)	' "$w/rows.tsv" | sed 's/^/   /'
+  echo "core.passes diff: $n texts, $bad plants missed or faults"
+  [ "$bad" = 0 ]; exit
+fi
+faults='^(differs|fault)'
+grep -E "$faults" "$w/rows.tsv" | sed 's/^/   /'
+for r in none $routes native-none native-all native-all-regs; do
+  e=$(awk -F'\t' -v r="$r" '$3 == r && $1 == "equal"' "$w/rows.tsv" | wc -l); a=$(awk -F'\t' -v r="$r" '$3 == r' "$w/rows.tsv" | wc -l)
+  [ "$a" = 0 ] || printf '   route %s: %d of %d equal\n' "$r" "$e" "$a"
+done
+bad=$(grep -cE "$faults" "$w/rows.tsv")
+[ "$n" -gt 0 ] || { echo "   no text judged"; bad=1; }
+jm=; [ -z "$judge" ] || jm=", under the judge's mutant $judge"
+rbytes=$(awk '{ s += $1 } END { print s + 0 }' "$w/ref-bytes" 2>/dev/null || echo 0)
+echo "core.passes diff: $n texts, $bad faults${mutate:+, under the mutant $mutate}$jm ($(($(date +%s) - t0)) s)"
+[ "$bad" = 0 ]
