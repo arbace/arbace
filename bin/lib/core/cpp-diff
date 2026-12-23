@@ -7,6 +7,7 @@
 #   RUN  ci      the crop's interpreter: the IR lowered to C (arbace.cpp.lower), linked with the lowered runtime and musl (arbace.cpp.run), on cirun
 #        eval    the IR emitted directly as a unit with the runtime's (arbace.kernel.llvm.native units), on flatrun's evaluator
 #        native  that unit's machine code, flatrun --native
+#        host    the IR compiled by clang at its pin (own's alone: the front end by itself, cheap; no road of the core)
 # Usage: bin/core-kernel cpp-diff [--roads R,...] [--family F,...] [--seeds LO-HI] [--bundle N] [--jobs N] [--threads N]
 #                                 [--files LIST] [--trace] [--keep] [--census]
 #        bin/core-kernel cpp-diff --controls    the judge's own two mutants, on one road and one program: a row made a crash, a road's rows
@@ -64,7 +65,7 @@ if [ "$fams" = controls ]; then
   exit $bad
 fi
 [[ $seeds =~ ^[0-9]+-[0-9]+$ && $bundle =~ ^[1-9][0-9]*$ ]] || { echo "core-kernel cpp-diff: --seeds LO-HI and --bundle N are numbers" >&2; exit 2; }
-for r in ${roads//,/ }; do case $r in own-gen|own-ci|own-eval|own-native|clang[02]-ci|clang[02]-eval|clang[02]-native) ;; *) echo "core-kernel cpp-diff: no road $r" >&2; exit 2 ;; esac; done
+for r in ${roads//,/ }; do case $r in own-gen|own-host|own-ci|own-eval|own-native|clang[02]-ci|clang[02]-eval|clang[02]-native) ;; *) echo "core-kernel cpp-diff: no road $r" >&2; exit 2 ;; esac; done
 [ "$fams" != each ] || fams=$(python3 -I "$gen" --families | tr ' ' ',')
 want_road() { case ,$roads, in *,"$1",*) return 0 ;; esac; return 1; }
 say() { echo "core.kernel cpp-diff: $* ($(( $(date +%s) - t0 )) s)"; }
@@ -157,7 +158,7 @@ own_ir() {
   while read -r i; do
     [ ! -f "$cw/one/$i.ll" ] || continue
     why=$(own_why "$i"); printf '%s\t%s\n' "$i" "$why" >> "$cw/refused-programs.tsv"
-    for d in ci eval native gen; do want_road own-$d && refused own-$d "$i" "$why"; done
+    for d in ci eval native host gen; do want_road own-$d && refused own-$d "$i" "$why"; done
   done < "$cw/one/ids"
   [ -z "$census" ] || return 0
   if [ -n "$files" ] || [ "$bundle" = 1 ]; then
@@ -176,7 +177,7 @@ own_ir() {
     rm -f "$cw/own/g.exe"
     gen_own "$cw/own" "$l" "$cw/ir/own"
     # (each of its programs was taken: a file refused now is a fault of the front end's)
-    for i in $l; do [ -f "$cw/ir/own/$i.ll" ] || for d in ci eval native; do want_road own-$d && refused own-$d "$i" "its programs taken one by one, not together: $(own_why "$i")"; done; done
+    for i in $l; do [ -f "$cw/ir/own/$i.ll" ] || for d in ci eval native host; do want_road own-$d && refused own-$d "$i" "its programs taken one by one, not together: $(own_why "$i")"; done; done
   fi
   [ -n "$keep" ] || rm -rf "${cw:?}/one"
 }
@@ -274,6 +275,16 @@ do_direct() {
   done < "$l/units.tsv" | xargs -0 -r -P "$jobs" -n 5 bash -c 'case $1 in *-native) run "$1" "$2" "$3" "$4" "$flat_exe" --native "$5.img" "$5.core" ;; *) run "$1" "$2" "$3" "$4" "$flat_exe" "$5.core" ;; esac' _
   [ -n "$keep" ] || rm -rf "${l:?}"
 }
+do_host() {
+  local i
+  want_road own-host || return 0
+  mkdir -p "$cw/host"
+  for i in "$cw"/ir/own/*.ll; do [ -f "$i" ] && basename "$i" .ll; done | xargs -r -P "$jobs" -I{} bash -c '
+    if "$ARBACE_CLANGXX" -w -O0 "$cw/ir/own/$1.ll" -o "$cw/host/$1" 2> "$cw/log/host.$1"; then run own-host "$1" "$cw/own/$1.out" "$(grep -c "^// seed " "$cw/own/$1.cpp" | sed "s/^0$/1/")" "$cw/host/$1"
+    else printf "own-host\t%s\tdiffers\tfault: clang refuses the IR: %s\t0\n" "$1" "$(grep -m1 "error\|undefined" "$cw/log/host.$1" | cut -c1-200)" >> "$cw/rows.tsv"; fi
+    rm -f "$cw/host/$1"' _ {}
+}
+do_host
 do_direct
 do_ci
 

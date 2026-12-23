@@ -9308,7 +9308,9 @@
   (let [t (abi/unq t)]
     (cond
       (abi/enum? t) (let [u (abi/underlying t)] (promote-type u))
-      (#{:bool :char :schar :uchar :short :ushort :char8 :char16} (abi/bn t)) abi/int*
+      ;; (cpp-diff-1223: wchar_t and char32_t too, [conv.prom]/2: int and unsigned int here; `decltype(L'a' & 1)` had been wchar_t)
+      (#{:bool :char :schar :uchar :short :ushort :char8 :char16 :wchar} (abi/bn t)) abi/int*
+      (= :char32 (abi/bn t)) (abi/b :uint)
       :else t)))
 
 (def ^:private unsigned-of {:int :uint :long :ulong :llong :ullong :i128 :u128})
@@ -13805,9 +13807,14 @@
       (when (and (map? t) (:c t) (abi/scalar? (abi/unq t)))
         (fail :assign (or what "assignment") " of read-only location")))))
 
+(defn- right-first
+  "The call of an overloaded assignment operator written as one, its right operand evaluated first ([over.match.oper]/2, C++17)."
+  [c]
+  (if (= :call (:op c)) (assoc c :rtl true) c))
+
 (defn- assign-node [ctx l r]
   (cond
-    (abi/class? (abi/unq (:ty l))) (operator-call ctx "=" [l r])
+    (abi/class? (abi/unq (:ty l))) (right-first (operator-call ctx "=" [l r]))
     :else (do (when-not (lv? l) (fail :assign "assignment to an rvalue"))
               ;; (queue 602, the checker: [expr.assign]/1, a built-in assignment's left operand a modifiable lvalue: an xvalue
               ;; of scalar type none, GCC's "using rvalue as lvalue", cpp0x/rv-lvalue-req.C's declval<int>() = ...)
@@ -17778,7 +17785,9 @@
                              {:op :mptr-fnset :fns [] :ty {:k :overload} :cat :pr :cx-tset (dissoc x :obj)}))))
                nil)))))
     (let [o (:opcode n) e (analyze ctx (first (kids n)))]
-      (or (when (and (class-operand? e) (not= o "&")) (operator-call ctx o (if (and (#{"++" "--"} o) (:isPostfix n)) [e {:op :int :v 0 :ty abi/int* :cat :pr}] [e])))
+      (or ;; (cpp-diff-1223: an overloaded operator&, the built-in one when there is none, [over.match.oper]/9)
+          (when (and (class-operand? e) (= o "&") (not (checking?))) (operator-call ctx o [e]))
+          (when (and (class-operand? e) (not= o "&")) (operator-call ctx o (if (and (#{"++" "--"} o) (:isPostfix n)) [e {:op :int :v 0 :ty abi/int* :cat :pr}] [e])))
           (when (class-operand? e) (no-operator! ctx o [e]))
           (case o
             "&" (cond ;; (cpp-sema-rest5, the checker: [expr.prim.id.general]/2 with [expr.ref]/6.3.2 and [expr.unary.op]/3-4 (C++23):
@@ -17893,7 +17902,9 @@
                                 (or (operator-call ctx o [l r]) (when (checking?) (no-operator! ctx o [l r]))))
                               (builtin-binop o l r))
         :else
-        (or (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (operator-call ctx o [l r]))
+        (or (when (and (or (class-operand? l) (class-operand? r))
+                       ;; (cpp-diff-1223: an overloaded comma, the built-in one when there is none)
+                       (or (not= o ",") (not (or (checking?) (abi/void? (abi/unq (:ty l))) (abi/void? (abi/unq (:ty r))))))) (operator-call ctx o [l r]))
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (no-operator! ctx o [l r]))
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (cx-builtin-amb! o [l r]))
             (when (and (or (class-operand? l) (class-operand? r)) (not= o ",")) (cx-builtin-tmpl-amb! o [l r]))
@@ -17909,7 +17920,7 @@
               (when-not (and (lv? l) (abi/arith? (abi/unq (:ty r))) (#{"+=" "-=" "*=" "/="} o))
                 (fail :complex "a complex compound assignment " o))
               {:op :ccompound :o (subs o 0 1) :l l :r (convert-scalar r et false) :ty (:ty l) :cat :lv}))
-          (when (or (class-operand? l) (class-operand? r)) (operator-call ctx o [l r]))
+          (when (or (class-operand? l) (class-operand? r)) (right-first (operator-call ctx o [l r])))
           (when (or (class-operand? l) (class-operand? r)) (no-operator! ctx o [l r]))
           ;; (cpp-sema-rest (2), the checker: [expr.assign]/7, E1 op= E2 is E1 = E1 op E2 but for E1's single evaluation, so
           ;; its operands are the binary operator's ([expr.add]/1-2, [expr.mul]/2 and the rest), and for += and -= an arithmetic
