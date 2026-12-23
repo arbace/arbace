@@ -401,7 +401,7 @@
   exit, and every return of a function that begins at a landing of one that saves its address, or goes on from it, which returns to a caller that is gone:
   sigsetjmp's), :landings {FUNCTION [ADDRESS ...]}, :again [ADDRESS ...] those landings that are functions, :leavers, the functions, :any among them, that
   may come back with the mark set, and :signalled, whether a system call may. SIGNALS: a handler may run at a system call's end."
-  [insn {:keys [bodies candidates] :as fs} {:keys [exits savers]} again signals]
+  [insn {:keys [bodies candidates] :as fs} {:keys [exits savers]} again signals sp]
   (let [ls (landings insn fs savers) ls (into {} (for [[e as] ls] [e (vec (remove (set again) as))])) ls (into {} (filter (comp seq val)) ls)
         ends (fn [e] (filter #(= 'ret (first (:end (insn %)))) (get bodies e)))
         on (fn [e] (for [a (get bodies e) :let [x (insn a) [k f] (callee fs e (:end x))] g (concat (when (= k :tail) [f]) (keep second (goes-on fs e x)))] g))
@@ -412,7 +412,7 @@
         calls (assoc calls :any (set candidates) :host #{:any})
         may (loop [m (set (for [[e b] bodies :when (some exits b)] e))]
               (let [m' (into m (for [[e fs] calls :when (some m fs)] e))] (if (= m m') m (recur m'))))]
-    (assoc fs :exits exits :landings ls :again (vec again) :leavers (disj may :host) :signalled (contains? may :host))))
+    (assoc fs :sp sp :exits exits :landings ls :again (vec again) :leavers (disj may :host) :signalled (contains? may :host))))
 
 (defn- may-leave? "Whether the call that ends X in the function of ENTRY may come back with the mark set." [{:keys [leavers signalled] :as fs} entry x]
   (when leavers
@@ -434,14 +434,17 @@
   (let [mine (:out (sums entry))
         wanted (fn [in a] (if (elsewhere? fs entry a) (after-tail sums mine a) (get in a #{})))
         ;; a call that may come back with the mark set (§44.14): what its exit gives, and what its landings and the functions it may call then take
-        left (fn [in x f] (if (may-leave? fs entry x)
-                            (set/difference (reduce into mine (concat (map #(wanted in %) (get (:landings fs) entry)) (map #(:in (sums %)) (calls-again fs entry x)))) f)
+        left (fn [in x f] (if (and (may-leave? fs entry x) (not= *mutant* :landings-dead))
+                            (into (set/difference (reduce into mine (concat (map #(wanted in %) (get (:landings fs) entry)) (map #(:in (sums %)) (calls-again fs entry x)))) f)
+                                  ;; the stack pointer at the call is asked there
+                                  (when (get (:landings fs) entry) [(:sp fs)]))
                             #{}))
         one (fn [in a]
               (let [{:keys [ss end next] :as x} (insn a) [kind f] (callee fs entry end)
                     out (cond (stops? x) #{}
                               (= kind :calls) (into (set/difference (if (ends-in-call? fs entry x) #{} (wanted in next)) (:out (sums f))) (concat (:in (sums f)) (left in x (:out (sums f)))))
-                              (= kind :tail) (reduce into (after-tail sums mine f) (map #(wanted in %) (:local x)))
+                              ;; one that leaves (§44.14) gives what every function's callers want
+                              (= kind :tail) (reduce into (after-tail sums mine f) (cons (when (and (contains? (:exits fs) a) (not= *mutant* :exit-dead)) mine) (map #(wanted in %) (:local x))))
                               (= kind :host) (into (set/difference (wanted in next) (set (concat (:writes f) (context-of f)))) (concat (:reads f) (context-of f) (left in x (set (concat (:writes f) (context-of f))))))
                               (= 'ret (first end)) mine
                               :else (reduce into #{} (map #(wanted in %) (goes-to x))))
@@ -1286,9 +1289,9 @@
         out-block (fn []
                     (let [left (list 'ld "u64" (state :left)) s (list 'il (cell sp)) both (fn [x y] (list 'bin "and" "u64" x y)) clear (list 'x (eff (list 'st "u64" (state :left) '(i 0))))
                           ;; this activation's: under its entry's stack pointer, as that is also its caller's own where the call leaves the address in a
-                          ;; register; the same only in one that takes no stack, whose registers are the buffer's all
+                          ;; register; the same only in one that takes no stack, whose registers are the buffer's all (where the call pushes the address, any may have it)
                           below (both (list 'cmp "le" "u64" s (list 'il at-entry))
-                                      (if (= *mutant* :caller-frame) '(i 1) (list 'bin "or" "u64" (list 'cmp "ne" "u64" s (list 'il at-entry)) (list 'cmp "eq" "u64" (list 'il at-call) (list 'il at-entry)))))]
+                                      (if (or (= *mutant* :caller-frame) (not (:link (:frame *g*)))) '(i 1) (list 'bin "or" "u64" (list 'cmp "ne" "u64" s (list 'il at-entry)) (list 'cmp "eq" "u64" (list 'il at-call) (list 'il at-entry)))))]
                       (concat
                        [(list 'lab out-label)]
                        ;; the landing is a function's whose frame is gone (sigsetjmp's): called by the one whose frame the stack pointer is in, it
@@ -1589,7 +1592,7 @@
           leaves (boolean (seq (:exits shape)))
           again (when leaves (vec (sort (distinct (mapcat val (filter #(contains? (:savers shape) (key %)) (landings insn fs (:savers shape))))))))
           [insn fs reads-of mode] (if (seq again) (read-in (into (vec roots) again)) whole-read)
-          fs (if leaves (leaving insn fs (shapes insn fs frame) again signals) fs)
+          fs (if leaves (leaving insn fs (shapes insn fs frame) again signals (:sp frame)) fs)
           ;; the mode's cells that are cells only where a program sets them (:apart): elsewhere the state has no place for them, and is what it is without them
           gone (set (filter #(contains? mode %) (:apart (:float t))))]
       (binding [*pruned* (atom {}) *kept* (case *mutant* :exceptions-local #{} :exceptions-always (set (:sticky (:float t))) reads-of)]
