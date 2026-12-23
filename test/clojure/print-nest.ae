@@ -130,16 +130,19 @@
   (check (refused-by-name? (attempt g (make 1000000)) what (inc bound)) [pname k "1,000,000 deep refused by name"]))
 
 ;; a dispatch of the caller's that recurses through write-out without a block is stopped by write-out's backstop, the
-;; bound and one (a leaf's level)
+;; bound and one (a leaf's level). At a bound of 1,000: the caller's function is evaluated here, and the evaluator stops 10,000
+;; nested calls of its own (Evaluator/MAX_DEPTH, a StackOverflowError) before the printers' bound
 (defn- pp-own [x]
   (with-out-str
     (arbace.pprint/with-pprint-dispatch
       (fn own [x] (if (seq? x) (do (.write ^java.io.Writer *out* "<") (arbace.pprint/write-out (first x))) (pr x)))
       (arbace.pprint/pprint x))))
-(check (= :printed (first (attempt pp-own ((first (shapes :list)) bound))))
-       [:pprint "a dispatch of the caller's at the bound"])
-(check (refused-by-name? (attempt pp-own ((first (shapes :list)) 1000000)) "Pretty printing" (+ bound 2))
-       [:pprint "a dispatch of the caller's, 1,000,000 deep, stopped by name"])
+(with-redefs [arbace.core/print-max-nest 1000]
+  (check (= :printed (first (attempt pp-own ((first (shapes :list)) 1000))))
+         [:pprint "a dispatch of the caller's at a bound of 1,000"])
+  (let [[st t] (attempt pp-own ((first (shapes :list)) 1000000))]
+    (check (and (= st :refused) (= {:depth 1002 :max-nest 1000} (ex-data t)) (.contains (str (.getMessage ^Throwable t)) "Pretty printing nests 1002 deep"))
+           [:pprint "a dispatch of the caller's, 1,000,000 deep, stopped by name"])))
 
 ;; *print-level* still cuts where it did
 (check (= "((#))" (binding [*print-level* 2] (pr-str '(((1)))))) [:pr-str "*print-level*"])

@@ -1400,7 +1400,8 @@ step 4 (2026-10-07); the others came with later work, as each says:
       the bound and past it, through both) and a Java list count a level (a Java list within `pprint` refused by `pr`),
       a map inside lists prints at the bound through both; H1's chains, a meta's meta, a `:tag`'s, a tagged literal's, a
       conditional's, quote, deref, var and unquote, print at the bound through `pr` and are refused one level past and
-      at 1,000,000 through both; a dispatch function of the caller's is stopped by `write-out`'s backstop; `pprint`
+      at 1,000,000 through both; a dispatch function of the caller's is stopped by `write-out`'s backstop (at a bound
+      of 1,000: the function is evaluated, and the evaluator stops at 10,000 calls); `pprint`
       takes under a minute at the bound, `*print-level*` cuts as before, a list 1,000,000 deep is refused by both and
       the process goes on, the bound holds on another thread, both print again after a refusal, `*out*` is the stream it
       was (the checks print on it), and the bound equals `LispReader/MAX_NEST`. An executable without the bound ends at
