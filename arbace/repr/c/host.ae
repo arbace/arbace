@@ -173,7 +173,7 @@
   -mfpmath=sse). Modelled, not here: -funsigned-char and -fsigned-char with their -fno- spellings (CS133),
   -funsigned-bitfields and -fsigned-bitfields with theirs (F1). Not refused although meaning changes: -ftrapv, a named limit
   of doc/c/SPEC.md (gcc.dg/bitint-64.c, a kept pass, gives it)."
-  [["-I-" :include #{:c} "gcc's quote/bracket split of the include search (CS239 (a)); C++'s route has rules of its own"]
+  [["-I-" :include #{:c :cpp} "gcc's quote/bracket split of the include search (CS239 (a)); C++'s route too (a300, built as recommended, not ruled by the user)"]
    ["-mms-bitfields" :layout #{:c :cpp} "Microsoft's bit-field packing"]
    ["-fpack-struct" :layout #{:c :cpp} "every member packed"]
    [#"-fpack-struct=\d+" :layout #{:c :cpp} "every member aligned to at most N"]
@@ -207,86 +207,545 @@
                :arith (str "an arithmetic other than ci's (SSE's precision, FLT_EVAL_METHOD 0), " o))))
          unmodelled-options)))
 
+(defn list-args
+  "The ARGS column of a run list (arbace.repr.c.ppcheck's gcc.list, bin/ci check's and check-aot's list.tsv): `fc`'s :args,
+  from which the run route (arbace.c.run's nodes-list, arbace.c.cf2g's compile-list: list-opts) configures the file's read
+  again, and which the reference is given (bin/lib/ci/record-ref) (c-options-1223, D1)."
+  ^String [fc]
+  (str/join " " (:args fc)))
+
+(defn list-opts
+  "The options a run list's line gives its file's read: -std=STD, then the words of its ARGS column (list-args)."
+  [^String std ^String argstr]
+  (vec (cons (str "-std=" std) (remove str/blank? (str/split (or argstr "") #" ")))))
+
+(def judge-tail
+  "The options the reference's judge gives after a file's ARGS, `gcc -std=STD ARGS -isystem GI -O0 -fno-stack-protector
+  -fpermissive -w` (bin/lib/ci/record-ref reads them here, so the two cannot drift; its -O2 witness the same with -O2): the
+  run route's read ends with them (arbace.c.run/run-options), each family's last spelling theirs (a300's F5 and its reader's
+  C3, built as recommended, not ruled by the user). -fpermissive and -w follow them there and change nothing the read
+  decides (check-read's :permissive is the run route's own)."
+  ["-O0" "-fno-stack-protector"])
+
 (defn unsigned-bitfields?
   "Whether a file's modelled options `args` (file-config's) make a plain bit-field unsigned: -funsigned-bitfields, which
   file-config keeps only when the last of its spellings says so (F1)."
   [args]
   (boolean (some #{"-funsigned-bitfields"} args)))
 
-(defn file-config
-  "A file's configuration from `opts` (a compiler's options) and `default-std`: {:std :pre :inc
-  :embed-dirs :args}, :pre the lines its -D, -U and -O add to the predefined macros, :args the
-  options the reference is given to agree (the modelled ones)."
-  [opts ^String default-std]
-  (loop [os (seq opts) std default-std pre [] incs [] embed [] args []]
+;; ---------------------------------------------------------------------------------------------
+;; The allow-list (c-options-1223, D2, D3, D5; built as recommended, not ruled by the user)
+
+(defn- edn-data
+  "The data file `f` (a path of the checkout's), read: from the working directory (the tools run at the checkout's root),
+  else from each ARBACE_PATH entry's checkout (the entry itself, or its parent for the test/ entry); nil when absent and not
+  `required`."
+  [^String f required]
+  (let [dirs (cons "." (mapcat (fn [^String d] [d (str d "/..")])
+                               (remove str/blank? (str/split (or (System/getenv "ARBACE_PATH") "") #":"))))
+        file (first (filter #(.exists ^java.io.File %) (map #(java.io.File. (str % "/" f)) dirs)))]
+    (cond file (read-string (slurp file))
+          required (throw (ex-info (str f ": missing (the checkout's data; the working directory or ARBACE_PATH names it)")
+                                   {:file f})))))
+
+(def gcc-options
+  "gcc 15.2's option records (test/c/gcc-options.edn, bin/repr-c gcc-options; arbace.repr.c.gccopts): NAME (the option
+  without its first `-`) -> {:class :langs :flags :file :line :alias}, :alias an Alias record's [TARGET POSARG NEGARG]."
+  (delay (into {} (for [[n cls langs flags file line alias] (:options (edn-data "test/c/gcc-options.edn" true))]
+                    [n {:class cls :langs langs :flags flags :file file :line line :alias alias}]))))
+
+(def gcc-macros
+  "gcc 15.2's own answer for the options whose whole effect on what ci computes is a set of predefined macros (D5):
+  test/c/gcc-macros.edn, {:checked #{SPELLING ...} :macros {SPELLING {:define {NAME VALUE} :undef #{NAME}}}}, each spelling's
+  `gcc -dM -E` less the same without it (its header says how it was made). Absent: no option is modelled by it."
+  (delay (or (edn-data "test/c/gcc-macros.edn" false) {})))
+
+(def gxx-macros
+  "g++ 15.2's answer for C++ (D6): test/cpp/gxx-macros.edn, gcc-macros' form, each spelling's `g++ -dM -E` difference;
+  for a spelling it has not checked, C++ takes gcc's."
+  (delay (or (edn-data "test/cpp/gxx-macros.edn" false) {})))
+
+(defn- macro-data
+  "The -dM answers `lang`'s read takes the spelling `o` from: g++'s for :cpp where it checked `o`, else gcc's."
+  [lang ^String o]
+  (let [g @gxx-macros]
+    (if (and (= lang :cpp) (contains? (:checked g) o)) g @gcc-macros)))
+
+(defn gcc-record
+  "The record of gcc 15.2 that the spelling `o` names, as gcc's option lookup finds it: {:name :rec :negative :arg} (:arg a
+  Joined option's text after its name), or nil. The exact name first, then the longest Joined name that begins it; -fno-X,
+  -Wno-X and -mno-X name X's record negated, unless it is RejectNegative."
+  [^String o]
+  (when (.startsWith o "-")
+    (let [db @gcc-options
+          find (fn [^String s]
+                 (if-let [r (db s)]
+                   {:name s :rec r}
+                   (first (for [k (range (dec (count s)) 0 -1)
+                                :let [n (subs s 0 k) r (db n)]
+                                :when (and r (some (:flags r) [:joined :joined-or-missing]))]
+                            {:name n :rec r :arg (subs s k)}))))
+          s (subs o 1)]
+      (or (find s)
+          (when-let [[_ p x] (re-matches #"([fWm])no-(.+)" s)]
+            (when-let [r (find (str p x))]
+              (when-not (contains? (:flags (:rec r)) :reject-negative) (assoc r :negative true))))))))
+
+(def permerror-warnings
+  "gcc 15's permerrors in C (permerror_opt: c/c-decl.cc, c/c-typeck.cc; -Wimplicit names two of them): their -Wno- spellings
+  turn an error off, so they are not warnings alone."
+  #{"implicit" "implicit-int" "implicit-function-declaration" "int-conversion" "incompatible-pointer-types"
+    "declaration-missing-parameter-type" "return-mismatch"})
+
+(def pedwarn-warnings
+  "a300's F2 (built as recommended, not ruled by the user): the options of gcc 15's pedwarns in C (pedwarn, pedwarn_c90, pedwarn_c99,
+  pedwarn_c11 and libcpp's cpp_pedwarning with an OPT_W or CPP_W_ of their own: c/*.cc, c-family/*.cc, libcpp/*.cc of the
+  pinned tarball), errors under -pedantic-errors: their -Wno- takes such an error away, so with -pedantic-errors it is refused
+  (file-config), alone it is a warning's: those on by default or by -pedantic (c.opt's Init and LangEnabledBy), not -Wc++-compat's,
+  off unless given; -Wc11-c23-compat and -Wc23-c2y-compat are modelled (option-rules)."
+  #{"pedantic" "attributes" "main" "pointer-arith" "vla" "pointer-sign" "free-labels" "discarded-qualifiers"
+    "declaration-after-statement" "compare-distinct-pointer-types" "overlength-strings" "overflow" "old-style-definition"
+    "missing-parameter-name" "long-long" "expansion-to-defined" "normalized" "variadic-macros"
+    ;; a300's reader, C2: their -Wno- suppresses every pedwarn_c90 and pedwarn_c99 pedwarn (c/c-errors.cc 145-146, 204-205),
+    ;; whose own option is -Wpedantic
+    "c90-c99-compat" "c99-c11-compat"})
+
+(defn- pedwarn-off?
+  "Whether the spelling `o` turns one of pedwarn-warnings off (-Wno-X, -Wnormalized=none's kin not: only -Wno-)."
+  [^String o]
+  (boolean (when-let [[_ w] (re-matches #"-Wno-([^=]+)" o)] (contains? pedwarn-warnings w))))
+
+(def option-rules
+  "C's allow-list after unmodelled-options' refusals (c-options-1223, D2; doc/c/SPEC.md §9.1): the first row that matches an
+  option's spelling decides. A row is [MATCH VERDICT LANGS WHY]: MATCH a string, a regex over the whole spelling, or one of
+  gcc's classes (test/c/gcc-options.edn: :warning :optimization :param :dump :debug, :isa); VERDICT :modelled (kept in
+  :args: the reference is given it, a read configured again from :args reads it, file-config or ci's routes read its effect),
+  [:taken RULE] (changes nothing ci computes: left out of :args), :macros (D5: modelled by gcc's own -dM difference,
+  gcc-macros; refused while that has none for it) or [:refused KIND]; LANGS the reads it applies to (:c, ci's; :cpp, C++'s
+  own route); WHY its reason and source. A spelling no row matches is refused: \"not on the allow-list\", or \"not an option of
+  gcc 15.2\" when gcc-options has no record for it."
+  [;; modelled, read by file-config or by ci's routes, and given to the reference (D4)
+   ["-fwrapv" :modelled #{:c :cpp} "signed overflow wraps, as ci's own rule (SPEC §13.1)"]
+   ["-fwrapv-pointer" :modelled #{:c :cpp} "pointer overflow wraps, as ci's own rule (SPEC §13.1)"]
+   ["-fno-strict-overflow" :modelled #{:c :cpp} "-fwrapv and -fwrapv-pointer (common.opt), ci's own rule"]
+   ["-ftrapv" :modelled #{:c :cpp} "a named limit (SPEC §13.2): gcc's code aborts on a signed overflow where ci's wraps"]
+   ["-pedantic" :modelled #{:c :cpp} "the checker's pedantic warnings (:pedantic, CS132)"]
+   ["-Wpedantic" :modelled #{:c :cpp} "-pedantic (common.opt's Alias)"]
+   ["-pedantic-errors" :modelled #{:c :cpp} "the checker's pedantic errors (:pedantic, CS132)"]
+   ["-fpermissive" :modelled #{:c :cpp} "the permerrors off (:permissive)"]
+   ["-Wno-implicit-int" :modelled #{:c} "implicit int's permerror off (CS297 (a))"]
+   ["-Wno-error=implicit-int" :modelled #{:c} "implicit int's permerror a warning (CS297 (a))"]
+   [#"-Wno-c11-c(23|2x)-compat" :modelled #{:c} "the C23 features' pedwarns off (c/c-errors.cc pedwarn_c11; -Wc11-c2x-compat its alias)"]
+   ["-Wno-c23-c2y-compat" :modelled #{:c} "the C2y features' pedwarns off (c/c-errors.cc pedwarn_c23)"]
+   ["-fno-builtin" :modelled #{:c :cpp} "no plain builtin (arbace.c.run/read-unit's :no-builtin)"]
+   ["-fbuiltin" :modelled #{:c :cpp} "the default, builtins on"]
+   [#"-f(no-)?common" :modelled #{:c} "tentative definitions common ones or not (arbace.c.run's :common, crops-silent-2-1223)"]
+   [#"-fexec-charset=.+" :modelled #{:c} "the read judges no character constant (:exec-charset); the run route refuses it"]
+   ;; C++'s own route (D6): the options bin/lib/cppi/lists.bash's run lists keep (cppi_opts) and the native parser reads
+   [#"-f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates)"
+    :modelled #{:cpp} "C++'s run lists keep them (cppi_opts): clang's route is given them, ours models -fexceptions, -fno-exceptions
+    and -fstrict-enums (cppi_route_modelled), the macros' recorded deltas (cpp/target/dialect.edn) follow them"]
+   [#"-fconcepts|-fcoroutines|-fmodules-ts|-fmodules" :modelled #{:cpp} "C++'s route: implied by the standard, or the modules' lexer"]
+   ;; refused: the arithmetic (D5: not modelled by macros alone)
+   [#"-ffast-math|-Ofast|-ffinite-math-only|-fno-signed-zeros|-fno-trapping-math|-fassociative-math|-freciprocal-math|-funsafe-math-optimizations|-fno-math-errno|-fcx-limited-range|-fcx-fortran-rules|-fsingle-precision-constant|-fno-fp-int-builtin-inexact"
+    [:refused :fp] #{:c :cpp} "gcc's arithmetic rewritten past IEEE's (common.opt), and its macros (cppbuiltin.cc 108-124)"]
+   [#"-frounding-math|-fsignaling-nans" [:refused :fp] #{:c :cpp}
+    "gcc leaves alone what ci folds: inexact operations, signaling NaNs (SPEC §12.4, op-fcv-1223's rules)"]
+   [#"-fexcess-precision=.*|-fpermitted-flt-eval-methods=.*|-mrecip(=.*)?|-mdaz-ftz|-mno-fancy-math-387|-mno-80387|-msoft-float|-mno-ieee-fp"
+    [:refused :fp] #{:c :cpp} "the evaluation's precision or x87's library of long double changed"]
+   [#"-mno-sse|-mno-sse2|-mgeneral-regs-only" [:refused :layout] #{:c :cpp} "floating values passed without SSE's registers"]
+   ;; refused: instrumentation
+   [#"-finstrument-functions.*|-f(no-)?sanitize.*|-fprofile-arcs|-ftest-coverage|--coverage|-fprofile-generate.*|-fcondition-coverage|-fpath-coverage|-coverage|-pg|-p|-mfentry.*|-mrecord-mcount|-mnop-mcount|-minstrument-return=.*|-mrecord-return"
+    [:refused :instr] #{:c :cpp} "calls the program does not make (__cyg_profile_func_enter, the sanitizers', mcount)"]
+   ;; refused: which diagnostics are errors
+   [#"-Werror|-Werror=.*|-Wno-error=.*|-Wfatal-errors|-fmax-errors=.*" [:refused :status] #{:c :cpp}
+    "the diagnostics an error is made of, or where the read stops"]
+   ;; -Wno- of a permerror (permerror-warnings) turns an error off: not a warning alone (-Wno-implicit-int is modelled above)
+   [(re-pattern (str "-Wno-(" (str/join "|" (sort permerror-warnings)) ")")) [:refused :status] #{:c}
+    "a permerror of gcc 15 turned off (c/c-decl.cc, c/c-typeck.cc: permerror_opt)"]
+   ;; a300's F2 (built as recommended, not ruled by the user): g++'s errors by default (cp/*.cc: permerror_opt, -Wnarrowing's
+   ;; pedwarn and permerror, -Wchanges-meaning's and -Wtemplate-body's permerrors) turned off; no corpus gives one
+   [#"-Wno-(narrowing|changes-meaning|template-body|delete-incomplete)" [:refused :status] #{:cpp}
+    "an error of g++ 15 by default turned off (cp/*.cc: permerror_opt)"]
+   ;; refused: languages, dialects, searches and character sets the read does not read
+   [#"-x|-x.+|--language.*|-fms-extensions|-fplan9-extensions|-fopenmp.*|-fopenacc.*|-fgnu-tm|-fmerge-all-constants|-fleading-underscore|-fstrict-flex-arrays.*|-fwide-exec-charset=.*|-fno-dollars-in-identifiers|-fno-extended-identifiers|-fgnu-keywords|-traditional|-traditional-cpp|-undef|-nostdinc|-include|-include.+|--include.*|-imacros|-imacros.+|--imacros.*|-iprefix.*|-iwithprefix.*|-iwithprefixbefore.*|-isysroot.*|-imultilib.*|-imultiarch.*|--sysroot.*|-fhardened|-fno-zero-initialized-in-bss|-fcanon-prefix-map|-fasm"
+    [:refused :lang] #{:c :cpp} "a language, dialect, search or character set the read does not read (-traditional-cpp: only its #embed rule is modelled, so it is not)"]
+   [#"-finput-charset=(?!(?i)utf-8$).*" [:refused :lang] #{:c :cpp} "a source character set other than UTF-8"]
+   [#"-ftrivial-auto-var-init=(?!uninitialized$).*|-fzero-init-padding-bits=(?!standard$).*" [:refused :lang] #{:c :cpp}
+    "a value for what ci leaves undefined (an uninitialized object, padding bits)"]
+   [#"-fno-builtin-(?!abort$).+|-fbuiltin-.+" [:refused :lang] #{:c :cpp} "one builtin off, which ci does not model alone"]
+   ;; refused: options handed to another tool, or the build's own
+   [#"-W[alp],.*|-Xlinker|-Xassembler|-Xpreprocessor|-l|-l.+|-u|-u.+|-T|-T.+|-e|--entry.*|-nostdlib|-nostdlib\+\+|-nostartfiles|-nodefaultlibs|-nolibc|-specs.*|--specs.*|-wrapper|-fplugin.*|-B|-B.+|-shared|-r|-fsyntax-only|-fpreprocessed-ignored"
+    [:refused :pass] #{:c :cpp} "handed to another tool or changing what is built"]
+   [#"-m(arch|tune|cpu)=native" [:refused :host] #{:c :cpp} "the build host's own processor: no answer of its own to record"]
+   ;; D5: modelled by gcc's -dM difference alone
+   [#"-f(no-)?(pic|PIC|pie|PIE)|-ffreestanding|-fhosted|-pthread|-f(no-)?exceptions|-f(no-)?stack-protector(-all|-strong|-explicit)?|-fcf-protection(=.*)?|-march=.+|-mtune=.+|-f(no-)?dwarf2-cfi-asm|-f(no-)?asynchronous-unwind-tables|-f(no-)?unwind-tables"
+    :macros #{:c :cpp} "their effect on what ci computes is predefined macros (cppbuiltin.cc, c-cppbuiltin.cc, i386-c.cc)"]
+   ;; taken by name: the host's defaults restated (T-V)
+   [#"-m64|-mabi=sysv|-mno-ms-bitfields|-mlong-double-80|-m80387|-mhard-float|-mfancy-math-387|-mieee-fp|-mfpmath=sse|-mpc80|-fno-pack-struct|-fno-short-enums|-fno-short-wchar|-freg-struct-return|-fno-pcc-struct-return|-fsso-struct=(little-endian|native)|-fdollars-in-identifiers|-fextended-identifiers|-fno-asm|-finput-charset=(?i)utf-8|-fno-builtin-abort|-fsigned-bitfields|-fno-unsigned-bitfields|-fno-gnu-tm|-fno-openmp|-fno-ms-extensions|-ftrivial-auto-var-init=uninitialized|-fzero-init-padding-bits=standard"
+    [:taken :T-V] #{:c :cpp} "the default of x86-64 Linux's gcc 15.2 and of ci, restated (-fno-asm: in an ISO standard; file-config refuses it in a GNU one; -fno-builtin-abort: abort is neither folded nor expanded)"]
+   ;; taken by name: code generation no single conforming program sees (T-C), the driver and the link (T-L), the
+   ;; preprocessor's output (T-PP)
+   [#"-m(no-)?(red-zone|omit-leaf-frame-pointer|stv|push-args|accumulate-outgoing-args|stackrealign|cld|vzeroupper|8bit-idiv|align-stringops|inline-all-stringops|inline-stringops-dynamically|avx256-split-unaligned-(load|store)|skip-rax-setup|relax-cmpxchg-loop|dispatch-scheduler|prefer-avx128|partial-vector-fp-math|noreturn-no-callee-saved-registers|direct-extern-access|unroll-only-small-loops|gather|scatter|tls-direct-seg-refs|force-indirect-call|indirect-branch-register|indirect-branch-cs-prefix|manual-endbr|cet-switch|needed)|-m(preferred-stack-boundary|incoming-stack-boundary|branch-cost|memcpy-strategy|memset-strategy|stringop-strategy|prefer-vector-width|move-max|store-max|indirect-branch|function-return|harden-sls|tune-ctrl|align-data|large-data-threshold|veclibabi|tls-dialect|cmodel|stack-protector-guard|stack-protector-guard-reg|stack-protector-guard-offset|stack-protector-guard-symbol|lam|apx-features)=.+"
+    [:taken :T-C] #{:c :cpp} "x86's code generation and tuning (i386.opt), no macro (D5's data says otherwise if it ever does)"]
+   [#"-fvisibility=.+|-ftls-model=.+|-f(no-)?data-sections|-f(no-)?function-sections|-f(no-)?ident|-f(no-)?keep-inline-functions|-f(no-)?keep-static-functions|-f(no-)?keep-static-consts|-f(no-)?merge-constants|-fstack-check(=.+)?|-fno-stack-check|-fstrub=.+|-fzero-call-used-regs=.+|-f(no-)?profile-use(=.+)?|-f(no-)?whole-program|-f(no-)?lto(=.+)?|-f(no-)?fat-lto-objects|-flto-partition=.+|-f(no-)?use-linker-plugin|-f(no-)?checking(=.+)?|-frandom-seed(=.+)?|-f(no-)?show-column|-ftabstop=.+|-ftrack-macro-expansion(=.+)?|-fno-track-macro-expansion|-ffixed-.+|-fcall-used-.+|-fcall-saved-.+|-fsplit-stack|-fstack-limit.*|-fno-stack-limit|-ftrampolines|-fno-trampolines|-ftrampoline-impl=.+|-f(no-)?sync-libcalls|-f(no-)?gnu-unique|-f(no-)?bounds-check|-f(no-)?working-directory|-fprofile-update=.+|-f(no-)?semantic-interposition"
+    [:taken :T-C] #{:c :cpp} "code generation, link-time and diagnostics' presentation no single conforming program sees"]
+   [#"-pipe|-static|-static-libgcc|-shared-libgcc|-pie|-no-pie|-static-pie|-s|-c|-S|-o|-o.+|--output.*|-L|-L.+|--library-directory.*|-fuse-ld=.+|-rdynamic|-export-dynamic|-v|--verbose|-Q|-time|-Wno-psabi|-Wpsabi"
+    [:taken :T-L] #{:c :cpp} "the driver's and the link's, ci's program being its own"]
+   [#"-E|-P|-C|-CC|-H|-M|-MM|-MD|-MMD|-MP|-MG|-MF|-MF.+|-MT|-MT.+|-MQ|-MQ.+|-fdirectives-only|-fno-directives-only"
+    [:taken :T-PP] #{:c :cpp} "the preprocessor's output form; the dg judge compares error lines only (-fdirectives-only drops only diagnostics of text lines' expansion, so a difference is ci's extra error)"]
+   [:isa :macros #{:c :cpp} "an x86 ISA: its predefined macros (i386-c.cc) and builtins (refused by name when ci lacks them)"]
+   ["-w" [:taken :T-W] #{:c :cpp} "no warning (common.opt's inhibit_warnings); errors stay"]
+   ;; taken by gcc's own classes
+   [:warning [:taken :T-W] #{:c :cpp} "a warning (the Warning flag, doc/options.texi): the dg judge compares error lines only (arbace.c.dg/verdict)"]
+   [:optimization [:taken :T-O] #{:c :cpp} "an optimization (the Optimization flag): ci gives -O0's answers, and an optimization changes none of a UB-free program's (CS10 (a), CS14 (a))"]
+   [:param [:taken :T-P] #{:c :cpp} "a parameter (params.opt): tuning"]
+   [:dump [:taken :T-D] #{:c :cpp} "a dump, report or driver output: nothing the program or the error lines depend on"]
+   [:debug [:taken :T-G] #{:c :cpp} "debug information"]])
+
+(defn- rule-matches? [m ^String o rec]
+  (cond (string? m) (= m o)
+        (instance? java.util.regex.Pattern m) (boolean (re-matches m o))
+        (= m :isa) (boolean (some-> rec :rec :flags :isa))
+        :else (= m (some-> rec :rec :class))))
+
+(defn- refusal-words
+  "A refusal's words: KIND's reason, the option spelled."
+  [kind ^String o why]
+  (case kind
+    :include "gcc's quote/bracket split of the include search, -I-"
+    :layout (str "a layout or calling convention other than x86-64's psABI, " o)
+    :arith (str "an arithmetic other than ci's (SSE's precision, FLT_EVAL_METHOD 0), " o)
+    :fp (str "a floating-point semantics ci does not compute, " o)
+    :instr (str "instrumentation the program does not call, " o)
+    :status (str "a change to which diagnostics are errors, " o)
+    :lang (str "a language, dialect, search or character set the read does not read, " o)
+    :pass (str "an option handed to another tool or to the build, " o)
+    :host (str "the build host's processor, " o)
+    :align (str "a largest alignment other than ci's 16 (" why "), " o)
+    :gcc (str "an option gcc 15.2 refuses (" why "), " o)
+    :macros (str "its predefined macros are not recorded (test/c/gcc-macros.edn), " o)
+    :macros-cpp (str "predefined macros C++'s route does not apply yet (c-options-cpp-1223), " o)
+    :isa-pair (str "ISA options whose macros gcc's -dM has not measured together (" why "), " o)
+    :pedantic-off (str "a pedwarn turned off under -pedantic-errors, an error taken away, " o)
+    :std (str "a standard gcc's C has not, " o)
+    :unknown (str "not on the allow-list (arbace.repr.c.host/option-rules), " o)
+    :no-option (str "not an option of gcc 15.2, " o)
+    (str (name kind) ", " o (when why (str " (" why ")")))))
+
+(defn- own-option
+  "file-config's own branches' verdict on the spelling `o` (the standard, the macros, the searches, -O's levels, the char
+  and bit-field signedness, -fpreprocessed), or nil; for :cpp the standard is one of g++'s (arbace.repr.cpp.host)."
+  ([^String o] (own-option o :c))
+  ([^String o lang]
+  (let [m {:verdict :modelled :rule :file-config :why "file-config's own branch"}
+        std? (if (= lang :cpp) (requiring-resolve 'arbace.repr.cpp.host/canonical-std) canonical-std)]
+    (cond (.startsWith o "-std=")
+          (if (std? (subs o 5)) m {:verdict :refused :rule :std :why (refusal-words :std o nil)})
+          (#{"-ansi" "-trigraphs" "-fpreprocessed" "-funsigned-char" "-fno-signed-char" "-fsigned-char" "-fno-unsigned-char"
+             "-funsigned-bitfields" "-fno-signed-bitfields"} o) m
+          ;; C's alone (c.opt's C ObjC): for C++ gcc's record, taken as another language's
+          (and (#{"-fgnu89-inline" "-fno-gnu89-inline"} o) (= lang :c)) m
+          (re-matches #"-[DUI].*|-isystem.*|-iquote.*|-idirafter.*|--?embed-dir(ectory)?(=.+)?|-O([sgz]|[0-9]+)?" o) m))))
+
+(defn- negated
+  "The negation of the spelling `o` as gcc's option lookup reads one (-fX/-fno-X, -WX/-Wno-X, -mX/-mno-X), or nil."
+  [^String o]
+  (when-let [[_ p no x] (re-matches #"-([fWm])(no-)?(.+)" o)] (str "-" p (if no "" "no-") x)))
+
+(defn- named-by-rule?
+  "Whether an option-rules row names the spelling `o` itself (a string row: -pedantic, -Wpedantic)."
+  [^String o]
+  (boolean (some (fn [[m]] (and (string? m) (= m o))) option-rules)))
+
+(defn alias-target
+  "a300's F1 (built as recommended, not ruled by the user): the spelling an Alias record of gcc 15.2 (test/c/gcc-options.edn's ALIAS
+  column) makes `o` stand for, its own target's when that is an alias too (opts-common.cc's lookup: the target, POSARG or a
+  Joined option's text after it; a negation NEGARG, or the target negated), or `o` itself when it names no alias, or is
+  file-config's own spelling or one a string row of option-rules names (--optimize is -O, --pedantic -Wpedantic,
+  -fno-handle-exceptions -fno-exceptions)."
+  [^String o]
+  (loop [o o depth 4]
+    (if (or (zero? depth) (own-option o) (named-by-rule? o))
+      o
+      (let [{:keys [rec arg negative]} (gcc-record o)
+            [t pos neg] (:alias rec)
+            ;; NegativeAlias: the target negated (-freg-struct-return is -fno-pcc-struct-return)
+            negative (if (contains? (:flags rec) :negative-alias) (not negative) negative)
+            t' (when t (if negative (if neg (str "-" t neg) (negated (str "-" t))) (str "-" t (or pos arg ""))))]
+        (if (and t' (not= t' o)) (recur t' (dec depth)) o)))))
+
+(defn option-verdict
+  "The allow-list's verdict on the option spelling `o` (one word; a Separate option's argument apart) for `lang`'s read (:c
+  by default): {:verdict :modelled|:taken|:refused :rule R :why W}, :refused's :why the refusal's words. unmodelled-options
+  first (its rows and words, crops-silent-2's), then file-config's own branches (own-option), then an alias's target's
+  verdict (alias-target, a300's F1), then option-rules; a :macros row is :modelled when gcc-macros (g++'s for :cpp,
+  gxx-macros) records the spelling, taken when it records no change for it, else refused, and for :cpp refused while C++'s
+  route applies no macro (a300's F6). A record of the other language alone is taken (gcc warns and ignores it). A row never
+  takes or models a spelling gcc's records lack (a300: gcc 15 errors on -fno-trivial-auto-var-init)."
+  ([^String o] (option-verdict o :c))
+  ([^String o lang]
+   (or (some (fn [[m kind langs why]]
+               (when (and (contains? langs lang) (if (string? m) (= m o) (re-matches m o)))
+                 {:verdict :refused :rule kind :why (refusal-words kind o why)}))
+             unmodelled-options)
+       (own-option o lang)
+       (let [t (alias-target o)]
+         (when (not= t o) (assoc (option-verdict t lang) :alias t)))
+       (let [rec (gcc-record o)
+             md (macro-data lang o)]
+         (or ;; a record of the other language's alone: gcc warns that it is not this language's, and ignores it
+             (when (and rec (not (contains? (:langs (:rec rec)) lang)))
+               {:verdict :taken :rule :T-X :why "another language's option: gcc warns and ignores it"})
+             (some-> (some (fn [[m v langs why]]
+                     (when (and (contains? langs lang) (rule-matches? m o rec))
+                       (cond (= v :modelled) {:verdict :modelled :rule :modelled :why why}
+                             (= v :macros) (let [e (get (:macros md) o)
+                                                 big (get (:define e) "__BIGGEST_ALIGNMENT__")]
+                                             (cond
+                                               (contains? (:error md) o)
+                                               {:verdict :refused :rule :gcc :why (refusal-words :gcc o (get (:error md) o))}
+                                               ;; the largest alignment (a bare `aligned`'s) ci lays out by is 16 (arbace.c.check)
+                                               big {:verdict :refused :rule :align
+                                                    :why (refusal-words :align o (str "__BIGGEST_ALIGNMENT__ " big))}
+                                               (and e (= lang :cpp))
+                                               {:verdict :refused :rule :macros-cpp :why (refusal-words :macros-cpp o nil)}
+                                               e {:verdict :modelled :rule :macros :why why}
+                                               (contains? (:checked md) o)
+                                               {:verdict :taken :rule :T-M :why "gcc's -dM: no macro changes (test/c/gcc-macros.edn)"}
+                                               :else {:verdict :refused :rule :macros :why (refusal-words :macros o why)}))
+                             (= :taken (first v)) {:verdict :taken :rule (second v) :why why}
+                             :else {:verdict :refused :rule (second v) :why (refusal-words (second v) o why)})))
+                   option-rules)
+                     ;; a row never takes or models a spelling gcc's records lack
+                     (as-> r (if (and (nil? rec) (#{:taken :modelled} (:verdict r))) {:verdict :refused :rule :no-option :why (refusal-words :no-option o nil)} r)))
+             (if rec
+               {:verdict :refused :rule :unknown :why (refusal-words :unknown o nil)}
+               {:verdict :refused :rule :no-option :why (refusal-words :no-option o nil)}))))))
+
+(defn option-refusal
+  "Why `lang`'s read refuses the option spelling `o` (option-verdict's words), or nil when it does not."
+  ([^String o] (option-refusal o :c))
+  ([^String o lang] (let [v (option-verdict o lang)] (when (= :refused (:verdict v)) (:why v)))))
+
+(def ^:private dir-flags ["-isystem" "-iquote" "-idirafter"])
+
+(defn- separate?
+  "Whether the spelling `o` takes the next word as its argument: a Separate record named by `o` itself (gcc-options), or one
+  file-config reads (-D -U -I and the directory flags, --embed-dir, --embed-directory, --param)."
+  [^String o]
+  (or (#{"-D" "-U" "-I" "-isystem" "-iquote" "-idirafter" "--embed-dir" "--embed-directory" "--param" "-x" "-o"} o)
+      ;; file-config's own spellings need no table (the REPL's and musl's reads, outside a checkout too)
+      (when (and (.startsWith o "-") (nil? (own-option o)))
+        (when-let [r (@gcc-options (subs o 1))] (contains? (:flags r) :separate)))))
+
+(defn option-tokens
+  "The options `opts` as gcc's driver reads them: [[SPELLING ARG] ...], ARG a Separate option's next word (nil else)."
+  [opts]
+  (loop [os (seq opts) out []]
     (if-let [^String o (first os)]
-      (let [more (next os)
-            arg (fn [^String flag] (if (= o flag) [(first more) (next more)] [(subs o (count flag)) more]))]
-        (cond
-          (.startsWith o "-std=")
-          (if-let [s (canonical-std (subs o 5))] (recur more s pre incs embed (conj args o)) (recur more std pre incs embed args))
-          (= o "-ansi") (recur more "c89" pre incs embed (conj args o))
-          ;; Arbace (CS50 (a)): phase 1's trigraphs on whatever the standard
-          (= o "-trigraphs") (recur more std (conj pre ::trigraphs) incs embed (conj args o))
-          (.startsWith o "-D")
-          (let [[v more] (arg "-D")
-                [n d] (let [i (.indexOf ^String v "=")] (if (neg? i) [v "1"] [(subs v 0 i) (subs v (inc i))]))]
-            (recur more std (conj pre (str "#define " n " " d)) incs embed (conj args (str "-D" v))))
-          (.startsWith o "-U")
-          (let [[v more] (arg "-U")] (recur more std (conj pre (str "#undef " v)) incs embed (conj args (str "-U" v))))
-          (.startsWith o "-I")
-          (let [[v more] (arg "-I")] (recur more std pre (if (= v "-") incs (conj incs v)) embed (conj args (str "-I" v))))
-          (re-matches #"--?embed-dir(ectory)?(=.*)?" o)
-          (let [[v more] (if-let [[_ _ eq] (re-matches #"--?embed-dir(ectory)?(=.*)" o)]
-                           [(subs eq 1) more]
-                           [(first more) (next more)])]
-            (if v
-              (recur more std pre incs (conj embed v) (conj args (str "--embed-dir=" v)))
-              (recur more std pre incs embed args)))
-          (re-matches #"-O([1-3sgz]|fast)?" o)
-          (recur more std (conj pre "#undef __NO_INLINE__" "#define __OPTIMIZE__ 1") incs embed (conj args o))
-          (= o "-O0") (recur more std pre incs embed (conj args o))
-          ;; Arbace (CS133): the signedness of plain char, for the preprocessor's macro and the checker
-          ;; F2 (crops-silent-2-1223): -fno-signed-char and -fno-unsigned-char are their other spellings (gcc's c.opt), and the
-          ;; last given wins: :args keeps it alone, the one the checker and the builder read
-          (#{"-funsigned-char" "-fno-signed-char"} o)
-          (recur more std (conj pre "#define __CHAR_UNSIGNED__ 1") incs embed (conj (filterv #(not= % "-fsigned-char") args) "-funsigned-char"))
-          (#{"-fsigned-char" "-fno-unsigned-char"} o)
-          (recur more std (conj pre "#undef __CHAR_UNSIGNED__") incs embed (conj (filterv #(not= % "-funsigned-char") args) "-fsigned-char"))
-          ;; F1 (crops-silent-2-1223): a plain bit-field's signedness (unsigned-bitfields?), the last of the spellings winning;
-          ;; gcc defines no macro for it
-          (#{"-funsigned-bitfields" "-fno-signed-bitfields"} o)
-          (recur more std pre incs embed (conj (filterv #(not= % "-fsigned-bitfields") args) "-funsigned-bitfields"))
-          (#{"-fsigned-bitfields" "-fno-unsigned-bitfields"} o)
-          (recur more std pre incs embed (conj (filterv #(not= % "-funsigned-bitfields") args) "-fsigned-bitfields"))
-          ;; -fpreprocessed: modelled (the #embed's gnu::base64 required), so the reference is given it too
-          (= o "-fpreprocessed") (recur more std pre incs embed (conj args o))
-          :else (recur more std pre incs embed args)))
-      {:std std :pre (str/join (map #(str % "\n") (remove #{::trigraphs} pre))) :inc incs :embed-dirs embed :args args
-       ;; CS231: -isystem DIR (or -isystemDIR): searched after -I, and a system directory (gcc ignores -isystem=DIR, a sysroot's)
-       :isystem (dir-opts opts "-isystem")
-       ;; review 079's finding 2: -iquote DIR (quoted includes only, after the including file's directory) and -idirafter DIR
-       ;; (a system directory searched after the others)
-       ;; CS239 (a), K1: an option whose effect is not modelled (unmodelled-option: -I-, the layout options): the read refuses a file that gives it
-       :unsupported (vec (filter unmodelled-option opts))
-       :iquote (dir-opts opts "-iquote")
-       :idirafter (dir-opts opts "-idirafter")
-       :trigraphs (boolean (some #{::trigraphs} pre))
-       ;; -fpreprocessed: the file is already preprocessed, an #embed must carry its bytes (gnu::base64), gcc's error else
-       :preprocessed (boolean (some #{"-fpreprocessed"} opts))
-       ;; c-rows: -traditional-cpp, of which the preprocessor models only that traditional C has no #embed and __has_embed
-       :traditional (boolean (some #{"-traditional-cpp" "-traditional"} opts))
-       ;; Arbace (CS132): the checker's pedantic mode, only what the file's options ask (-pedantic-errors: errors)
-       :pedantic (cond (some #{"-pedantic-errors"} opts) :errors (some #{"-pedantic"} opts) :warn)
-       ;; -Wno-c23-c2y-compat: the pedwarns of C2y features used in C23 mode are off
-       :no-c2y-compat (boolean (some #{"-Wno-c23-c2y-compat"} opts))
-       :permissive (boolean (some #{"-fpermissive"} opts))
-       ;; CS297 (a): -Wno-implicit-int (no diagnostic) and -Wno-error=implicit-int (a warning, not the checker's): implicit int's
-       ;; permerror off, as -fpermissive does
-       :no-implicit-int (boolean (some #{"-Wno-implicit-int" "-Wno-error=implicit-int"} opts))
-       :no-c23-compat (boolean (some #{"-Wno-c11-c23-compat"} opts))
-       ;; the execution character set is not modelled: constants of characters are not judged
-       :exec-charset (boolean (some #(.startsWith ^String % "-fexec-charset=") opts))})))
+      (if (and (separate? o) (next os))
+        (recur (nnext os) (conj out [o (second os)]))
+        (recur (next os) (conj out [o nil])))
+      out)))
+
+(defn- option-family
+  "The family of a spelling whose last spelling wins (D3), or nil when each one counts (-D, -U, -I, -Werror=, -fsanitize=):
+  -O's levels, a Negative() chain of the .opt files (-m16/-m32/-m64/-mx32, the long doubles, -fpic/-fpie/-fPIC/-fPIE), the
+  char and bit-field signedness pairs, -fstack-protector's kinds, -ffreestanding and -fhosted, -fX/-fno-X, -mX/-mno-X and
+  -WX/-Wno-X, and a Joined record of one variable (:single: -mfpmath=, -march=)."
+  [^String o]
+  (cond
+    (re-matches #"-O.*" o) "-O"
+    (or (= o "-ansi") (.startsWith o "-std=")) "-std"
+    (#{"-m16" "-m32" "-m64" "-mx32"} o) "-m64"
+    (#{"-mlong-double-64" "-mlong-double-80" "-mlong-double-128" "-m96bit-long-double" "-m128bit-long-double"} o) "-mlong-double"
+    (re-matches #"-f(no-)?(pic|PIC|pie|PIE)" o) "-fpic"
+    (#{"-funsigned-char" "-fno-signed-char" "-fsigned-char" "-fno-unsigned-char"} o) "-fsigned-char"
+    (#{"-funsigned-bitfields" "-fno-signed-bitfields" "-fsigned-bitfields" "-fno-unsigned-bitfields"} o) "-fsigned-bitfields"
+    (re-matches #"-f(no-)?stack-protector(-all|-strong|-explicit)?" o) "-fstack-protector"
+    (#{"-ffreestanding" "-fhosted"} o) "-fhosted"
+    (re-matches #"-([fmW])(no-)?([^=,]+)" o) (let [[_ p _ n] (re-matches #"-([fmW])(no-)?([^=,]+)" o)] (str "-" p n))
+    :else (when-let [r (and (nil? (own-option o)) (gcc-record o))]
+            (when (and (:arg r) (contains? (:flags (:rec r)) :single)) (str "-" (:name r))))))
+
+(defn last-spellings
+  "The tokens `toks` (option-tokens') with each family's earlier spellings dropped, its last kept in place (D3: gcc's
+  options of one variable, the last given wins); and, judged first on the order given, -ftrapv against -fwrapv and
+  -fno-strict-overflow (a300 and its reader's C1, built as recommended, not ruled by the user: opts.cc 3357-3372, -fwrapv
+  clears flag_trapv, -ftrapv flag_wrapv, -fno-strict-overflow clears flag_trapv and sets flag_wrapv; -fno-wrapv only sets
+  flag_wrapv 0): an -ftrapv with a later -fwrapv or -fno-strict-overflow, and an -fwrapv with a later -ftrapv, are
+  dropped before the families' last spellings are taken, so -ftrapv -fwrapv -fno-wrapv keeps neither, as gcc."
+  [toks]
+  (let [toks (vec toks)
+        later? (fn [i os] (some (fn [[o _]] (contains? os o)) (subvec toks (inc i))))
+        toks (vec (keep-indexed (fn [i [o _ :as t]]
+                                  (when-not (or (and (= o "-ftrapv") (later? i #{"-fwrapv" "-fno-strict-overflow"}))
+                                                (and (= o "-fwrapv") (later? i #{"-ftrapv"})))
+                                    t))
+                                toks))
+        fam (mapv (fn [[o _]] (option-family o)) toks)
+        last-at (into {} (keep-indexed (fn [i f] (when f [f i])) fam))]
+    (vec (keep-indexed (fn [i t] (let [f (nth fam i)] (when (or (nil? f) (= i (last-at f))) t))) toks))))
+
+(def alpine-macros
+  "Macros the pinned gcc's -dM differences show that are Alpine's patches, not GCC's (gcc-macros.edn's header): left out of
+  the model. _FORTIFY_SOURCE 2 from -O1 up (Alpine's gcc defines it; GCC's does not, and ci's libc reads it nowhere)."
+  #{"_FORTIFY_SOURCE"})
+
+(defn- macro-lines
+  "The predefined-macro lines of a spelling gcc-macros records (D5), #undef then #define, Alpine's own (alpine-macros) left out."
+  [^String o]
+  (when-let [{:keys [define undef]} (get (:macros @gcc-macros) o)]
+    (concat (map #(str "#undef " %) (sort (remove alpine-macros undef)))
+            (map (fn [[n v]] (str "#undef " n "\n#define " n " " v)) (sort-by key (remove (comp alpine-macros key) define))))))
+
+(defn file-config
+  "A file's configuration from `opts` (a compiler's options) and `default-std`: {:std :pre :inc :embed-dirs :args
+  :unsupported :refusals :run-unsupported ...}, :pre the lines its -D, -U and -O and the D5 options add to the predefined
+  macros, :args the options the reference is given (the modelled ones, D4) and the refused ones (:unsupported), in the
+  joined spelling, the words a read configured again from them decides by (list-args; D1). Every option is judged by the
+  allow-list (option-verdict, c-options-1223), each family's last spelling alone (last-spellings, D3): modelled, taken
+  (changing nothing ci computes, left out of :args) or refused (:unsupported, the spellings; :refusals, [SPELLING WHY]).
+  :run-unsupported, the options the read models but the run route refuses (-fexec-charset=)."
+  [opts ^String default-std]
+  (let [;; a300's F1: an alias read as its target (alias-target: --optimize is -O; --optimize=2 has no record, refused)
+        toks (last-spellings (mapv (fn [[o a]] [(alias-target o) a]) (option-tokens opts)))
+        final (vec (mapcat (fn [[o a]] (if a [o a] [o])) toks))
+        no-inline (some #{"-fno-inline"} final)
+        ;; a300's F4 (built as recommended, not ruled by the user): gcc-macros.edn measures each ISA option alone, against the
+        ;; baseline, and the deltas of two do not add up (-mavx2 -mno-avx keeps neither __AVX2__ nor __AVX__ in gcc): two ISA
+        ;; options on one line (ix86_isa_flags' records, -march=) are refused by name unless the pair was measured, its key
+        ;; the spellings joined by a space
+        isa? (fn [^String o] (or (.startsWith o "-march=") (some-> (gcc-record o) :rec :flags :isa)))
+        taken? (fn [o] (= :taken (:verdict (option-verdict o))))
+        ;; a300's reader, C4: a taken one (-m64 the default restated, -march=x86-64 no macro changed) is none
+        isa0 (vec (for [[^String o _] toks :when (and (isa? o) (not (taken? o)))] o))
+        ;; C5: a taken -mno-X counts only where another of them has a measured delta defining X's macro (__X__, or what
+        ;; -mX's delta defines where that name is not in it; any, X unmeasured): else it takes nothing back
+        defines (fn [o] (some-> (get-in @gcc-macros [:macros o]) :define keys set))
+        ;; C5's review: of the seven whose delta lacks __X__, -msse4's and -m3dnowa's delta is more than their own macros
+        ;; (gcc's -mno-sse4 is -mno-sse4.1's mask, -mno-3dnowa 3DNow!A's alone); the other five's is exactly theirs
+        own-macros {"sse4" #{"__SSE4_1__"} "3dnowa" #{"__3dNOW_A__"}}
+        ;; C10: -mno-xsave's UNSET mask is AVX2's and every AMX feature's (common/config/i386/i386-common.cc 239-240,
+        ;; 297-301), though -mamx-int8 and the other AMX options but -mamx-tile imply no XSAVE: it always counts
+        always-counts #{"xsave"}
+        x-macros (fn [^String x] (let [d (defines (str "-m" x))
+                                        nm (str "__" (str/upper-case (str/replace x #"[-.]" "_")) "__")]
+                                    (cond (always-counts x) nil (own-macros x) (own-macros x) (nil? d) nil
+                                          (contains? d nm) #{nm} :else d)))
+        takes-back? (fn [^String o] (let [xm (x-macros (subs o 5))]
+                                      (some (fn [p] (let [d (defines p)] (or (nil? xm) (nil? d) (some xm d)))) isa0)))
+        isa (vec (for [[^String o _] toks
+                       :when (or (some #{o} isa0)
+                                 (and (.startsWith o "-mno-") (isa? o) (taken? o) (takes-back? o)))]
+                   o))
+        isa-key (str/join " " isa)
+        isa-pair? (> (count isa) 1)
+        isa-measured (and isa-pair? (contains? (:checked @gcc-macros) isa-key))
+        isa-refused (if (and isa-pair? (not isa-measured)) (set isa) #{})
+        step
+        (fn [s [^String o a]]
+          (let [arg (fn [^String flag] (if (= o flag) a (subs o (count flag))))
+                keep (fn [s & ws] (update s :args into ws))
+                pre+ (fn [s & ls] (update s :pre into ls))
+                refuse (fn [s why] (-> s (update :args into (if a [o a] [o])) (update :refused conj [(if a (str o " " a) o) why])))]
+            (cond
+              ;; a Separate option given last, its argument missing: gcc's error
+              (and (nil? a) (separate? o)) (refuse s (str "its argument missing, " o))
+              (.startsWith o "-std=")
+              (if-let [v (canonical-std (subs o 5))] (keep (assoc s :std v) o) (refuse s (refusal-words :std o nil)))
+              (= o "-ansi") (keep (assoc s :std "c89") o)
+              ;; Arbace (CS50 (a)): phase 1's trigraphs on whatever the standard
+              (= o "-trigraphs") (-> s (assoc :trigraphs true) (keep o))
+              (.startsWith o "-D")
+              (let [v (arg "-D")
+                    [n d] (let [i (.indexOf ^String v "=")] (if (neg? i) [v "1"] [(subs v 0 i) (subs v (inc i))]))]
+                (-> s (pre+ (str "#define " n " " d)) (keep (str "-D" v))))
+              (.startsWith o "-U") (let [v (arg "-U")] (-> s (pre+ (str "#undef " v)) (keep (str "-U" v))))
+              (= [o a] ["-I" "-"]) (refuse s (:why (option-verdict "-I-")))
+              (and (.startsWith o "-I") (not= o "-I-"))
+              (let [v (arg "-I")] (-> s (update :incs conj v) (keep (str "-I" v))))
+              ;; CS231, review 079's finding 2: the directory flags (dir-opts reads them); in :args joined, so the run route has them
+              (some #(and (.startsWith o ^String %) (not (.startsWith o (str % "=")))) dir-flags)
+              (let [f (first (filter #(.startsWith o ^String %) dir-flags))] (keep s (str f (arg f))))
+              (re-matches #"--?embed-dir(ectory)?(=.*)?" o)
+              (let [v (if-let [[_ _ eq] (re-matches #"--?embed-dir(ectory)?(=.*)" o)] (subs eq 1) a)]
+                (-> s (update :embed conj v) (keep (str "--embed-dir=" v))))
+              ;; -O's last level (D3): __OPTIMIZE__ (cppbuiltin.cc:105), __OPTIMIZE_SIZE__ for -Os and -Oz (:103), __NO_INLINE__
+              ;; (c-cppbuiltin.cc:1590) kept only under -fno-inline; -O0 the host's own; -Ofast is the allow-list's (refused)
+              (re-matches #"-O([sgz]|[1-9][0-9]*)?" o)
+              (as-> s s (if no-inline s (pre+ s "#undef __NO_INLINE__")) (pre+ s "#define __OPTIMIZE__ 1")
+                (if (#{"-Os" "-Oz"} o) (pre+ s "#define __OPTIMIZE_SIZE__ 1") s) (keep s o))
+              (re-matches #"-O0+" o) (keep s o)
+              ;; Arbace (CS133): the signedness of plain char, for the preprocessor's macro and the checker; F2: -fno-signed-char
+              ;; and -fno-unsigned-char are their other spellings (gcc's c.opt), the last given wins (last-spellings)
+              (#{"-funsigned-char" "-fno-signed-char"} o) (-> s (pre+ "#define __CHAR_UNSIGNED__ 1") (keep "-funsigned-char"))
+              (#{"-fsigned-char" "-fno-unsigned-char"} o) (-> s (pre+ "#undef __CHAR_UNSIGNED__") (keep "-fsigned-char"))
+              ;; F1 (crops-silent-2-1223): a plain bit-field's signedness (unsigned-bitfields?); gcc defines no macro for it
+              (#{"-funsigned-bitfields" "-fno-signed-bitfields"} o) (keep s "-funsigned-bitfields")
+              ;; -fgnu89-inline (c-options-1223, built as recommended, not ruled by the user): gnu89's inline (the builder's inline-only: an extern inline
+              ;; definition emits no body), and its macros (gcc's -dM: __GNUC_GNU_INLINE__ for __GNUC_STDC_INLINE__)
+              (= o "-fgnu89-inline") (-> s (pre+ "#undef __GNUC_STDC_INLINE__" "#define __GNUC_GNU_INLINE__ 1") (keep o))
+              (= o "-fno-gnu89-inline") (-> s (pre+ "#undef __GNUC_GNU_INLINE__" "#define __GNUC_STDC_INLINE__ 1") (keep o))
+              ;; -fpreprocessed: modelled (the #embed's gnu::base64 required), so the reference is given it too
+              (= o "-fpreprocessed") (keep s o)
+              ;; --param NAME=V: --param=NAME=V's record
+              (= o "--param")
+              (let [v (option-verdict (str "--param=" a))] (if (= :refused (:verdict v)) (refuse s (:why v)) s))
+              :else
+              (let [v (option-verdict o)]
+                (if (and (contains? isa-refused o) (not= :refused (:verdict v)))
+                  (refuse s (refusal-words :isa-pair o isa-key))
+                  (case (:verdict v)
+                    :taken s
+                    :modelled (cond-> (apply keep s (if a [o a] [o]))
+                                ;; a measured pair's macros are the pair's own (below)
+                                (and (= :macros (:rule v)) (not (and isa-measured (some #{o} isa))))
+                                (update :macros into (macro-lines o)))
+                    (refuse s (:why v))))))))
+        s (reduce step {:std default-std :pre [] :incs [] :embed [] :args [] :refused [] :macros []} toks)
+        s (if isa-measured (update s :macros #(vec (concat (macro-lines isa-key) %))) s)
+        ;; a300's F2 (built as recommended, not ruled by the user): under -pedantic-errors a pedwarn's -Wno- takes an error away
+        ;; (pedwarn-warnings); no corpus gives one, so it is refused by name, the dg route's and the run route's alike
+        ped-off (when (some #{"-pedantic-errors"} final) (filter pedwarn-off? final))
+        s (reduce (fn [s o] (-> s (update :args conj o) (update :refused conj [o (refusal-words :pedantic-off o nil)]))) s ped-off)
+        std (:std s)
+        ;; -fno-asm: asm, typeof and inline no keywords in a GNU standard (c.opt fasm); in an ISO one it changes nothing
+        gnu-no-asm (and (some #{"-fno-asm"} final) (.startsWith ^String std "gnu"))
+        refused (cond-> (:refused s) gnu-no-asm (conj ["-fno-asm" (refusal-words :lang "-fno-asm" nil)]))
+        args (cond-> (:args s) gnu-no-asm (conj "-fno-asm"))
+        incs (:incs s) embed (:embed s)]
+    {:std std :pre (str/join (map #(str % "\n") (concat (:macros s) (:pre s)))) :inc incs :embed-dirs embed
+     :args args
+     ;; c-options-1223: the options refused (the read refuses the file), the spellings and with their words
+     :unsupported (mapv first refused)
+     :refusals refused
+     ;; modelled by the read, refused by the run route: the execution character set (no character constant judged)
+     :run-unsupported (vec (filter #(.startsWith ^String % "-fexec-charset=") final))
+     ;; CS231: -isystem DIR (or -isystemDIR): searched after -I, and a system directory (gcc ignores -isystem=DIR, a sysroot's)
+     :isystem (dir-opts final "-isystem")
+     ;; review 079's finding 2: -iquote DIR (quoted includes only, after the including file's directory) and -idirafter DIR
+     ;; (a system directory searched after the others)
+     :iquote (dir-opts final "-iquote")
+     :idirafter (dir-opts final "-idirafter")
+     :trigraphs (boolean (:trigraphs s))
+     ;; -fpreprocessed: the file is already preprocessed, an #embed must carry its bytes (gnu::base64), gcc's error else
+     :preprocessed (boolean (some #{"-fpreprocessed"} final))
+     ;; c-rows: -traditional-cpp (refused since c-options-1223: only this rule of the mode was modelled)
+     :traditional (boolean (some #{"-traditional-cpp" "-traditional"} final))
+     ;; Arbace (CS132): the checker's pedantic mode, only what the file's options ask (-pedantic-errors: errors)
+     :pedantic (cond (some #{"-pedantic-errors"} final) :errors (some #{"-pedantic" "-Wpedantic"} final) :warn)
+     ;; -Wno-c23-c2y-compat: the pedwarns of C2y features used in C23 mode are off
+     :no-c2y-compat (boolean (some #{"-Wno-c23-c2y-compat"} final))
+     :permissive (boolean (some #{"-fpermissive"} final))
+     ;; CS297 (a): -Wno-implicit-int (no diagnostic) and -Wno-error=implicit-int (a warning, not the checker's): implicit int's
+     ;; permerror off, as -fpermissive does
+     :no-implicit-int (boolean (some #{"-Wno-implicit-int" "-Wno-error=implicit-int"} final))
+     :no-c23-compat (boolean (some #{"-Wno-c11-c23-compat" "-Wno-c11-c2x-compat"} final))
+     ;; the execution character set is not modelled: constants of characters are not judged
+     :exec-charset (boolean (some #(.startsWith ^String % "-fexec-charset=") final))}))
+
 
 (def trigraph-stds
   "The standards at which gcc reads trigraphs in phase 1 (the ISO ones before C23)."

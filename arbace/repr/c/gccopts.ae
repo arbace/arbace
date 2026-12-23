@@ -1,0 +1,142 @@
+(ns arbace.repr.c.gccopts
+  "gcc 15.2's option records for C's allow-list (c-options-1223, D2): the .opt files of an x86_64-linux gcc (config.gcc's
+  extra_options for x86_64-*-linux*: common.opt, params.opt, c-family/c.opt, config/i386/i386.opt, config/fused-madd.opt,
+  config/gnu-user.opt, config/linux.opt, config/linux-android.opt), read from the pinned tarball (test/c/corpora.edn's
+  :gcc-15.2.0) and written as test/c/gcc-options.edn: one row a record, [NAME CLASS LANGS FLAGS FILE LINE ALIAS], NAME the option
+  without its first `-`, CLASS gcc's own classification (doc/options.texi: :warning for the Warning flag, :param for Param
+  and params.opt, :optimization for Optimization; by name, :dump for the dump, report and driver-output family and :debug
+  for the debug-information family; an alias without one its target's; nil otherwise), LANGS #{:c :cpp} of its language
+  tags (C, C++, and Common, Target and Driver for both), FLAGS of #{:joined :separate :joined-or-missing :reject-negative :single :isa}: :separate not when the
+  driver gives no argument (NoDriverArg), :single a record of one variable, not deferred, whose later spelling replaces an
+  earlier one, :isa a record of ix86_isa_flags. A record in two files (c.opt's and common.opt's -Wextra) is one row, its
+  languages and flags joined. ALIAS, an Alias record's arguments [TARGET POSARG NEGARG] (as many as given), or nil.
+
+  -main DIR OUT SHA256           the .opt files under DIR (gcc-15.2.0/gcc), OUT written (bin/repr-c gcc-options)
+  -main DIR OUT SHA256 --check   OUT compared with what DIR gives, exit status 1 when it differs"
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def opt-files
+  ["common.opt" "params.opt" "c-family/c.opt" "config/i386/i386.opt" "config/fused-madd.opt" "config/gnu-user.opt"
+   "config/linux.opt" "config/linux-android.opt"])
+
+(def ^:private not-options
+  #{"Language" "Enum" "EnumValue" "Variable" "TargetVariable" "HeaderInclude" "SourceInclude" "TargetSave" "TargetOptionsSaved"
+    "UrlSuffix" "EnumValueSet"})
+
+(defn- props
+  "The words of a record's properties line, a word's parenthesized argument kept with it (Var(x, 1))."
+  [^String s]
+  (loop [cs (seq s) depth 0 cur (StringBuilder.) out []]
+    (if-let [c (first cs)]
+      (cond
+        (= c \() (recur (next cs) (inc depth) (.append cur c) out)
+        (= c \)) (recur (next cs) (dec depth) (.append cur c) out)
+        (and (zero? depth) (Character/isWhitespace (char c)))
+        (recur (next cs) depth (StringBuilder.) (if (pos? (.length cur)) (conj out (.toString cur)) out))
+        :else (recur (next cs) depth (.append cur c) out))
+      (if (pos? (.length cur)) (conj out (.toString cur)) out))))
+
+(defn records
+  "The option records of one .opt file's text: [{:name :props [WORD...] :line N}...] (the file's other records apart)."
+  [^String text]
+  (let [ls (vec (str/split-lines text))]
+    (loop [i 0 st :between rec nil out []]
+      (if (>= i (count ls))
+        out
+        (let [^String l (nth ls i)]
+          (cond
+            (.startsWith l ";") (recur (inc i) st rec out)
+            (str/blank? l) (recur (inc i) :between nil out)
+            (= st :between) (recur (inc i) :props {:name l :line (inc i)} out)
+            (= st :props) (recur (inc i) :help nil (if (contains? not-options (:name rec)) out (conj out (assoc rec :props (props l)))))
+            :else (recur (inc i) st rec out)))))))
+
+(def ^:private dump-re
+  #"fdump-.*|fopt-info.*|fsave-optimization-record|d|dumpbase|dumpbase-ext|dumpdir|save-temps=?|-save-temps=?|fverbose-asm|time=?|-time=?|ftime-report.*|fmem-report.*|fstats|fstack-usage|fcallgraph-info=?|fcompare-debug.*|frecord-gcc-switches|fdiagnostics-.*|fmessage-length=|Q|quiet|v|-verbose|###|-help=?|fhelp=?|ftarget-help|-target-help|fpre-ipa-mem-report|fpost-ipa-mem-report|fprofile-report")
+
+(def ^:private debug-re
+  #"g|g[0-9a-z].*|fvar-tracking.*|fdebug-prefix-map=|fdebug-types-section|fdebug-cpp|feliminate-unused-debug-.*|femit-struct-debug-.*|fmerge-debug-strings|fgnat-encodings=|fdwarf2-cfi-asm")
+
+(defn- record-row [file {:keys [name props line]}]
+  (let [ps (set props)
+        langs (cond-> #{}
+                (some #{"C" "Common" "Target" "Driver"} ps) (conj :c)
+                (some #{"C++" "Common" "Target" "Driver"} ps) (conj :cpp))
+        cls (cond (ps "Warning") :warning
+                  (or (ps "Param") (= file "params.opt")) :param
+                  (re-matches dump-re name) :dump
+                  (and (re-matches debug-re name) (not= name "gen-decls")) :debug
+                  (ps "Optimization") :optimization)
+        flags (cond-> #{}
+                (ps "Joined") (conj :joined)
+                ;; NoDriverArg: the driver gives it no argument (-MD, -MMD: cc1's file is the driver's choice)
+                (and (ps "Separate") (not (ps "NoDriverArg"))) (conj :separate)
+                (ps "JoinedOrMissing") (conj :joined-or-missing)
+                (ps "RejectNegative") (conj :reject-negative)
+                ;; NegativeAlias: the spelling is its Alias target negated (-freg-struct-return, -fno-pcc-struct-return)
+                (ps "NegativeAlias") (conj :negative-alias)
+                ;; one variable, not deferred: a later spelling replaces an earlier one (-mfpmath=, -march=); without it the
+                ;; spellings add up (-Werror=, -fsanitize=, -fdump-)
+                (and (some #(.startsWith ^String % "Var(") props) (not (ps "Defer"))) (conj :single)
+                (some #(.contains ^String % "ix86_isa_flags") props) (conj :isa))]
+    [name cls langs flags file line
+     ;; Alias(TARGET[, POSARG[, NEGARG]]) (doc/options.texi): the record it stands for, its arguments when given, kept as a
+     ;; vector of the words (a300's F1: arbace.repr.c.host/alias-target gives the spelling its target's verdict)
+     (some #(when-let [[_ a] (re-matches #"Alias\((.*)\)" %)] (mapv str/trim (str/split a #","))) props)]))
+
+(defn rows
+  "The rows of the .opt files under `dir`, by name, a record of two files joined (the first file's class, line and name kept)."
+  [^String dir]
+  (let [recs (for [f opt-files
+                   :let [file (java.io.File. (str dir "/" f))]
+                   :when (.exists file)
+                   r (records (slurp file))]
+               [f r])
+        all (for [[f r] recs] (record-row f r))
+        ;; Ignore's records (opth-gen.awk gives them no enum name, as an Alias's)
+        ignored (set (for [[_ r] recs :when (some #{"Ignore"} (:props r))] (:name r)))
+        joined (reduce (fn [m [n cls langs flags file line alias :as row]]
+                         (if-let [[_ c0 l0 f0 file0 line0 a0] (m n)]
+                           (assoc m n [n (or c0 cls) (into l0 langs) (into f0 flags) file0 line0 (or a0 alias)])
+                           (assoc m n row)))
+                       (sorted-map) all)
+        ;; an Alias names its target as opt-functions.awk's opt_enum does (every character not a letter or digit an
+        ;; underscore: Alias(fpcc_struct_return) is fpcc-struct-return's), and only a record with an enum name can be one:
+        ;; opth-gen.awk:538-543 gives an Alias's (not a SeparateAlias's) and an Ignore's none (a300's reader, C12; C8's
+        ;; exact name first was not gcc's rule: Wlarger-than- and Wlarger-than= mangle alike, the first an alias). The
+        ;; record's own name kept; a target no such record has, kept as written
+        mangle (fn [^String s] (str/replace s #"[^A-Za-z0-9]" "_"))
+        by-mangled (into {} (for [[n row] joined :when (and (nil? (nth row 6)) (not (ignored n)))] [(mangle n) n]))
+        joined (into (sorted-map) (for [[n row] joined]
+                                    [n (if-let [[t & more] (nth row 6)] (assoc row 6 (into [(get by-mangled (mangle t) t)] more)) row)]))
+        ;; an alias without a class of its own has its target's (-Wc11-c2x-compat a warning as -Wc11-c23-compat is,
+        ;; -fvect-cost-model an optimization as -fvect-cost-model= is)
+        class-of (fn class-of [n depth]
+                   (when-let [[_ cls _ _ _ _ alias] (joined n)]
+                     (or cls (when (and alias (pos? depth)) (class-of (first alias) (dec depth))))))]
+    (vec (for [[n _ langs :as row] (vals joined) :when (seq langs)]
+           (assoc row 1 (class-of n 3))))))
+
+(defn- sorted-set-str [s] (str "#{" (str/join " " (map pr-str (sort-by str s))) "}"))
+
+(defn edn-text
+  "test/c/gcc-options.edn's text from `rows` and the tarball's `sha256`."
+  ^String [rows ^String sha256]
+  (str ";; gcc 15.2's option records for C's allow-list (arbace.repr.c.host/option-verdict; c-options-1223, D2), generated by\n"
+       ";; bin/repr-c gcc-options (arbace.repr.c.gccopts) from the tarball pinned by test/c/corpora.edn's :gcc-15.2.0, checked by\n"
+       ";; bin/repr-c gcc-options --check. One row a record: [NAME CLASS LANGS FLAGS FILE LINE ALIAS] (arbace.repr.c.gccopts's docstring).\n"
+       "{:gcc \"15.2.0\" :sha256 " (pr-str sha256) "\n :files " (pr-str opt-files) "\n :options\n ["
+       (str/join "\n  " (for [[n cls langs flags file line alias] rows]
+                          (str "[" (pr-str n) " " (pr-str cls) " " (sorted-set-str langs) " " (sorted-set-str flags) " " (pr-str file) " " line " " (pr-str alias) "]")))
+       "]}\n"))
+
+(defn -main [dir out sha256 & [mode]]
+  (let [rs (rows dir)
+        txt (edn-text rs sha256)]
+    (if (= mode "--check")
+      (if (= txt (slurp out))
+        (println (str "gcc-options: " out " is the tarball's (" (count rs) " records)"))
+        (do (println (str "gcc-options: " out " differs from the tarball's records (bin/repr-c gcc-options writes it)")) (System/exit 1)))
+      (do (spit out txt) (println (str "gcc-options: " (count rs) " records written to " out))))))

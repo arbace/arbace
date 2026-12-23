@@ -908,6 +908,11 @@
 (def ^:private fcmp-set
   "A float comparison (ordered, false when unordered as the evaluator's) as ucomisd's flags: [SWAPPED SETCC ...]."
   '{== [false "e" "np" andb] != [false "ne" "p" orb] < [true "a"] <= [true "ae"] > [false "a"] >= [false "ae"]})
+(defn- fcmp-mn
+  "The instruction of a comparison h: an executable's < <= > >= is comisd, invalid for a quiet NaN too, as gcc's (C's Annex F);
+  == and != ucomisd, and an image's every one, whose flags are the evaluator's, which raises none there."
+  [h]
+  (if (and *exe* (not (#{'== '!=} h)) (not (:fcmp-quiet *abi-mutants*))) 'comisd 'ucomisd))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the wide class w (cr12-x87-1222, BACKEND-PILOT.md §24): crt's Wide values of any number of limbs, memory to memory. A wide
@@ -1766,6 +1771,16 @@
         (= h 'math/Float64frombits) (let [v (gen (first as) e env)]
                                       (when-not (:c v) (refuse "native" nil "math/Float64frombits of a value"))
                                       {:fc (.longValue ^Number (:c v)) :t :f64})
+        ;; a conversion of the program (r32): the instructions quiet a signaling NaN and raise invalid, as crt's FConv32; an
+        ;; image's NaN is the step, the evaluator's flag
+        (= h 'crt/FConv32)
+        (let [v (gen (first as) e env) [r own] (freg! v) d (if own r (falloc!))]
+          (nan-check! r :f64)
+          (if (:fcv-move *abi-mutants*)
+            (fmov-rr! d r)
+            (do (ins! (list 'cvtsd2ss (XM d) (XM r)))
+                (ins! (list 'cvtss2sd (XM d) (XM d)))))
+          {:d d :t :f64 :own true})
         (#{'crt/F32ToF64 'crt/F64ToF32} h)
         (let [v (gen (first as) e env) [r own] (freg! v) d (if own r (falloc!))]
           (f32-conv! (= h 'crt/F32ToF64) d r)
@@ -1838,8 +1853,8 @@
               [swap s1 s2 comb] (fcmp-set h)
               d (alloc!)]
           (if swap
-            (ins! (list 'ucomisd (XM xb) (XM (first ra))))
-            (ins! (list 'ucomisd (XM (first ra)) (XM xb))))
+            (ins! (list (fcmp-mn h) (XM xb) (XM (first ra))))
+            (ins! (list (fcmp-mn h) (XM (first ra)) (XM xb))))
           (ins! (list (symbol (str "set" s1)) (R8 'rax)))
           (when s2
             (ins! (list (symbol (str "set" s2)) (R8 'rcx)))
@@ -2076,8 +2091,8 @@
               rb (when-not zero (freg! vb))
               xb (if zero 'xmm15 (first rb))]
           (if (first (fcmp-set h))
-            (ins! (list 'ucomisd (XM xb) (XM (first ra))))
-            (ins! (list 'ucomisd (XM (first ra)) (XM xb))))
+            (ins! (list (fcmp-mn h) (XM xb) (XM (first ra))))
+            (ins! (list (fcmp-mn h) (XM (first ra)) (XM xb))))
           (when (and rb (second rb)) (frelease! (first rb)))
           (when (second ra) (frelease! (first ra)))
           [('{< "hi" > "hi" <= "hs" >= "hs"} h)])
@@ -2624,7 +2639,7 @@
   "amd64's heads of a form (arbace.kernel.native.templates's :ev): x's possible values, nil for a head not amd64's."
   [x asg env ev]
   (when (and (seq? x) ('#{R R32 R16 R8 XM imm ctx M MX MS wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp
-                            xchg-mn xadd-mn cmpxchg-mn logic-mn locked} (first x)))
+                            xchg-mn xadd-mn cmpxchg-mn logic-mn fcmp-mn locked} (first x)))
     (let [ev #(ev % asg env)
           reg (fn [f v reps] (cond (= :? v) (vec (keep #(try (f %) (catch Exception _ nil)) reps))
                                    (symbol? v) (if-let [r (try (f v) (catch Exception _ nil))] (if (nil? (second r)) [] [r]) [])
@@ -2651,6 +2666,8 @@
                         (vec (distinct (mapcat #(if (= :? %) (vals m) (when-let [v (m %)] [v])) (ev (first as))))))
         locked (vec (keep #(when (seq? %) (locked %)) (ev (first as))))
         (bin-mn fbin-mn x87-ops logic-mn) (vec (distinct (vals ({'bin-mn bin-mn 'fbin-mn fbin-mn 'x87-ops x87-ops 'logic-mn logic-mn} h))))
+        ;; a float comparison's: the one that raises for a quiet NaN an executable's alone (fcmp-mn, op-fcv-1223)
+        fcmp-mn (if tpl/*as-exe* '[ucomisd comisd] '[ucomisd])
         symbol (let [[_ p y] (first as)]
                  (vec (for [v (ev y) s (if (string? v) [v] tpl-ccs)] (symbol (str p s)))))
         jmp-form [(jmp-form (first (ev (first as))))]
@@ -2686,7 +2703,7 @@
 (def ^:private tpl-spec
   "amd64's half of the enumeration (arbace.kernel.native.templates/*spec*)."
   {:ctors '#{R R32 R16 R8 XM imm M MX MS ctx wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp
-            xchg-mn xadd-mn cmpxchg-mn logic-mn locked}
+            xchg-mn xadd-mn cmpxchg-mn logic-mn fcmp-mn locked}
    :sym {'x87-cw [x87-cw] 'x87-data [x87-data]}
    :width-heads '#{st-mn ld-mn wreg ld-dst xchg-mn xadd-mn cmpxchg-mn} :widths tpl-widths :ctl-syms '#{*controls*} :ev tpl-ev :imm-ok? tpl-imm-ok?})
 

@@ -1,4 +1,4 @@
-/* The source of mach-ISA-longjmp{,-dead,-below,-sig,-alt,-thread,-x87save}.s (doc/core/SPEC.md §44.14), by PART; bin/lib/core/mach-longjmp-rows compiles them with
+/* The source of mach-ISA-longjmp{,-dead,-below,-sig,-alt,-thread,-x87save,-altin,-altdead,-altagain}.s (doc/core/SPEC.md §44.14), by PART; bin/lib/core/mach-longjmp-rows compiles them with
    the pinned clang. setjmp, longjmp and sigsetjmp are musl 1.2.6's (src/setjmp/ISA, src/signal/ISA; LICENSE.md), by their instructions: the frames
    they leave are what is judged. Each program ends with 0 or the number of the first step that is wrong. */
 typedef unsigned long u64;
@@ -176,7 +176,7 @@ int main(void) {
   return 0;
 }
 
-#elif PART == 5
+#elif PART == 5 || PART == 8 || PART == 9 || PART == 10
 struct act { void (*h)(int, void *, u64 *);
 #if defined(__x86_64__) || defined(__aarch64__)
   u64 fl; void (*re)(void); u64 mask; };
@@ -191,6 +191,67 @@ enum { N_alt = 131 };
 enum { N_alt = 132 };
 #endif
 typedef struct { char *sp; int fl; u64 size; } stack_t;
+#if PART == 8
+/* the handlers' stack is an array of main's own frame, above the frames of the functions that run on both */
+static jmp_buf *volatile to; static volatile int saves;
+NI static void self(int s) { sys(N_kill, sys(N_pid, 0, 0, 0, 0), s, 0, 0); }
+NI static int plain(long k, int deep) { /* the inner one, on the handlers' stack, leaves for the outer one */
+  long m = opaque(k * 11); jmp_buf *b = deep ? &B : &A; int r = setjmp(*b);
+  if (r == 0) { if (deep) longjmp(A, 4); self(10); return -1; }
+  return m == k * 11 ? r : -2;
+}
+NI static int masked(long k, int deep) { /* the same by sigsetjmp, the mask saved */
+  long m = opaque(k * 13); jmp_buf *b = deep ? &B : &A; int r = sigsetjmp(*b, 1);
+  if (r == 0) { if (deep) longjmp(A, 5); self(10); return -1; }
+  return m == k * 13 ? r : -2;
+}
+NI static int inner(long k) { /* a jump that stays on the handlers' stack */
+  long m = opaque(k * 7); int r = setjmp(B); if (r == 0) longjmp(B, 6); return m == k * 7 ? r : -2;
+}
+static volatile int stayed;
+NI static void handler(int s, void *i, u64 *uc) { stayed = inner(3); if (saves) masked(8, 1); else plain(8, 1); }
+int main(void) {
+  char alt[65536] __attribute__((aligned(16))); struct act a = ACT(handler, 0x8000000); stack_t s = { alt, 0, sizeof alt }; u64 none = 0;
+  CHECK(1, sys(N_action, 10, (long)&a, 0, 8) == 0 && sys(N_alt, (long)&s, 0, 0, 0) == 0);
+  CHECK(2, plain(5, 0) == 4); CHECK(3, stayed == 6);
+  CHECK(4, sys(N_mask, 2, (long)&none, 0, 8) == 0);
+  saves = 1; stayed = 0; CHECK(5, masked(5, 0) == 5); CHECK(6, stayed == 6);
+  CHECK(7, masked(6, 0) == 5);
+  return 0;
+}
+#elif PART == 9
+/* the handlers' stack is in the frame of an activation of the very function whose landing a handler left behind there: that frame is gone */
+static void handler(int s, void *i, u64 *uc);
+NI static int both(int deep) {
+  char *alt = __builtin_alloca(opaque(deep ? 16 : 65536));
+  if (!deep) {
+    struct act a = ACT(handler, 0x8000000); stack_t s = { alt, 0, 65536 };
+    CHECK(1, sys(N_action, 10, (long)&a, 0, 8) == 0 && sys(N_alt, (long)&s, 0, 0, 0) == 0);
+    sys(N_kill, sys(N_pid, 0, 0, 0, 0), 10, 0, 0); longjmp(A, 1);
+  }
+  if (setjmp(A) == 0) return 0;
+  sys(N_exit, 3, 0, 0, 0); return 4;
+}
+NI static void handler(int s, void *i, u64 *uc) { both(1); }
+int main(void) { return both(0); }
+#elif PART == 10
+/* one setjmp call filled two buffers in one activation, its stack pointer moved between them; the jump is by the older */
+static char alt[65536] __attribute__((aligned(16)));
+static void handler(int s, void *i, u64 *uc) {}
+NI static int twice(jmp_buf *b) {
+  volatile int n = 0;
+  while (n < 2) {
+    char *p = __builtin_alloca(opaque(64)); p[0] = (char)n; __asm__ volatile("" : : "r"(p) : "memory");
+    int k = n; n = k + 1; if (setjmp(b[k])) return n;
+  }
+  n = 5; longjmp(b[0], 1);
+}
+int main(void) {
+  struct act a = ACT(handler, 0x8000000); stack_t s = { alt, 0, sizeof alt };
+  CHECK(1, sys(N_action, 10, (long)&a, 0, 8) == 0 && sys(N_alt, (long)&s, 0, 0, 0) == 0);
+  static jmp_buf two[2]; int r = twice(two); return two[0]->r[6] == two[1]->r[6] && two[0]->r[12] == two[1]->r[12] && two[0]->r[13] == two[1]->r[13] ? 7 : r == 5 ? 0 : 8;
+}
+#else
 static char alt[65536] __attribute__((aligned(16)));
 static stack_t seen, held; static char *volatile where; static volatile long set, jumps;
 static long altstack(stack_t *n, stack_t *o) { return sys(N_alt, (long)n, (long)o, 0, 0); }
@@ -221,6 +282,7 @@ int main(void) {
   return 0;
 }
 
+#endif
 #elif PART == 6
 /* two threads, each with its buffer, that let one another run between a setjmp and its jump */
 enum { FLAGS = 0x350f00, TURNS = 40 };
