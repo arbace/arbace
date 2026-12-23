@@ -1,0 +1,65 @@
+;; The checkout's class-file loader without a build (jvm-left-1223): arbace/lang/Bytecode*.ae is compiled into the executable, so a
+;; change to it is seen by bin/jvmi run only after a build. This runs a main on a copy of the checkout's text, its classes renamed
+;; Jytecode*, defined in the Java forms' interpreter:
+;;
+;;   EXE test/jvm/loader_copy.ae CLASSDIR MAIN [ARG...]     with ARBACE_PATH the checkout; LOADER_SRC another directory of the four
+;;                                                         files (HEAD's, for a control)
+;;
+;; EXE has to be an executable whose loader takes class files (bin/jvmi run). For a change's own fixtures by hand, not a check: the
+;; copy is interpreted twice (slow), its natives and the world's reflection are the executable's (jrt's reflection asks the
+;; executable's loader, not the copy, about a class), and three texts are replaced, each for a fact of the interpreted copy
+;; (below). The proof of a change is still the fixtures on the build.
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns jvm.loader-copy (:require [arbace.string :as str] [arbace.classes.interp :as interp]))
+(let [[cp main & args] *command-line-args*
+      files ["BytecodeFile" "Bytecode" "BytecodeVerifier" "BytecodeCode"]
+      read-all (fn [f] (let [t (str/replace (slurp (str (or (System/getenv "LOADER_SRC") "arbace/lang") "/" f ".ae")) "Bytecode" "Jytecode")
+                             ;; the copy's own interpreter runs as interpreted frames: the shadow stack's top is theirs
+                             t (str/replace t "(set! (.-top (.-thr f)) f)" "nil")
+                             ;; and its callee's frame must not be the pool's: its release would clear the copy's own live frames
+                             t (str/replace t "(.frame m f)" "(let [_ (.ensure m)] (Compiler$CF$Frame. (.-nr m) (.-np m) m f (.-thr f) (unchecked-inc-int (.-depth f)) true))")
+                             t (str/replace t "(JytecodeBody. t code)" "(JytecodeBody/node t code)")]
+                         (binding [*ns* (create-ns 'arbace.lang)] (read-string (str "[" t "\n]")))))
+      forms (mapcat read-all files)
+      bridge (binding [*ns* (create-ns 'arbace.lang)] (read-string "
+(defclass ^:public ^:final JytecodeBody
+  (constructor ^:public [this])
+  (method ^:static fr ^Compiler$CF$Frame [] (.-caller (.-caller (.-top (Compiler$CF$Rt/enter)))))
+  (method ^:public ^:static rl [^JytecodeCode c]
+    (let [f (JytecodeBody/fr) v (.run c f)] (set! (.-jv f) v) (set! (.-jump f) Compiler$CF$Rt/RETURN) nil))
+  (method ^:public ^:static rj ^long [^JytecodeCode c]
+    (let [f (JytecodeBody/fr)] (.run c f) (set! (.-jump f) Compiler$CF$Rt/RETURN) 0))
+  (method ^:public ^:static rd ^double [^JytecodeCode c]
+    (let [f (JytecodeBody/fr)] (.run c f) (set! (.-jump f) Compiler$CF$Rt/RETURN) 0.0))
+  (method ^:public ^:static node ^Compiler$CF$Node [^char t ^JytecodeCode c]
+    (let [k (cast Compiler$CF$Klass (.invoke (RT/var \"arbace.classes.interp\" \"klass\") \"arbace/lang/JytecodeBody\"))
+          kd (Compiler$CF$Rt/kind t)
+          m (.declared k (java-str (switch kd \\J \"rj\" \\D \"rd\" \"rl\") \"(Larbace/lang/JytecodeCode;)\" (switch kd \\J \"J\" \\D \"D\" \"Ljava/lang/Object;\")))
+          a (new Compiler$CF$Node/1 1)]
+      (aset a 0 (Compiler$CF$Const. \\L c))
+      (Compiler$CF$CallI. t m nil a))))"))
+      classes (concat (remove #(= 'JytecodeBody (second %)) (filter #(and (seq? %) (= 'defclass (first %))) forms)) [bridge])]
+  (binding [*ns* (create-ns 'arbace.lang)]
+    (refer 'arbace.core)
+    (doseq [f forms :when (and (seq? f) (= 'import (first f)))] (eval f))
+    (interp/define! (create-ns 'arbace.lang) (map rest classes) nil))
+  (eval '(defclass ^:public jvm.CopyLoader
+           :extends ClassLoader
+           (field ^java.util.HashMap done) (field ^String dir)
+           (constructor ^:public [this ^ClassLoader p ^String dir] (super. p) (set! (.-dir this) dir) (set! (.-done this) (java.util.HashMap.)))
+           (method ^:protected loadClass ^Class [this ^String name ^boolean resolve]
+             (let [c (.get done name)]
+               (if (some? c) (cast Class c)
+                   (let [f (java.io.File. dir (java-str (.replace name "." "/") ".class"))]
+                     (if (.isFile f)
+                         (let [b (java.nio.file.Files/readAllBytes (.toPath f))
+                               k (arbace.lang.Jytecode/define this name b 0 (alength b) nil)]
+                           (.put done name k) k)
+                         (.loadClass super name resolve))))))))
+  (let [l (eval (list 'jvm.CopyLoader. '(ClassLoader/getSystemClassLoader) cp))
+        c (.loadClass ^ClassLoader l main)]
+    ((eval '(fn [c] (arbace.lang.Jytecode/link (arbace.lang.Jytecode/ofClass c)))) c)
+    (.invoke (.getMethod ^Class c "main" (into-array Class [(class (into-array String []))])) nil (object-array [(into-array String args)]))
+    (.flush System/out)
+    (System/exit 0)))
