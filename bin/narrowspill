@@ -9,7 +9,8 @@
 # Usage: bin/narrowspill [-v] EXE    scan EXE; -v: every hit, not one a function
 #        bin/narrowspill selftest    the tool's test: its fixtures (tools/narrowspill/testdata) built for amd64 and
 #                                    arm64, optimized and with -N -l, each scan's functions checked: the faults hit, by
-#                                    name and shape; right code that resembles them not; the known limit (twin.go) hit
+#                                    name and shape; right code that resembles them not; the known limit (twin.go) hit; a
+#                                    shuffle passed as a variable counted
 # Exit status: 0 when there is no hit, 1 when there is one, 2 on an error (nothing scanned included).
 # Cost: 849 MB (stage 0) in 60 s on two processors (ARBACE_NARROWSPILL_PROCS, default 2), 0.8 GB resident, most of it EXE mapped.
 set -euo pipefail
@@ -67,12 +68,27 @@ expect() {
   fi
 }
 
+# passed FIXTURE ARCH FLAGS: the scan of a fixture says that it passed a shuffle as a variable
+passed() {
+  local exe=$work/selftest/$1-$2-$3 out
+  gobuild GO111MODULE=off GOOS=linux GOARCH="$2" "$go/bin/go" build -trimpath -o "$exe" "$root/tools/narrowspill/testdata/$1.go" \
+    || die "selftest: building the fixture $1 for $2"
+  out=$(scan -v "$exe") || true
+  cases=$((cases + 1))
+  if grep -q '^variable	main\.' <<< "$out" && grep -qE ' [1-9][0-9]* shuffles passed as variables' <<< "$out"; then
+    echo "  $1 $2 $3: $(grep -oE '[0-9]+ shuffles passed as variables' <<< "$out")"
+  else
+    echo "narrowspill selftest: FAIL, $1 $2 $3: no shuffle passed as a variable: $(tail -1 <<< "$out")" >&2; fails=$((fails + 1))
+  fi
+}
+
 selftest() {
   local a
   fails=0 cases=0
   rm -rf "$work/selftest"; mkdir -p "$work/selftest"
-  expect faulty amd64 optimized "shuffle:main.shuffle12 split:main.split16 split:main.split32 split:main.split8"
+  expect faulty amd64 optimized "shuffle:main.shuffle12 shuffle:main.shuffled split:main.split16 split:main.split32 split:main.split8"
   expect faulty arm64 optimized "shuffle:main.shuffle25 shuffle:main.shuffle25x16 sign:main.sign16 sign:main.sign32 sign:main.signcall"
+  passed right arm64 optimized
   for a in amd64 arm64; do
     expect faulty $a plain ""
     expect right $a optimized ""
@@ -82,7 +98,7 @@ selftest() {
   expect twin arm64 optimized "sign:main.twin"
   rm -rf "$work/selftest"
   [ "$fails" = 0 ] || { echo "narrowspill selftest: FAIL, $fails of $cases cases" >&2; exit 1; }
-  echo "narrowspill selftest: ok, $cases cases (the faults hit, right code and -N -l not, the known limit hit on arm64)"
+  echo "narrowspill selftest: ok, $cases cases (the faults hit, right code and -N -l not, the known limit hit on arm64, a shuffle passed as a variable counted)"
 }
 
 case ${1:-} in

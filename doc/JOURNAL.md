@@ -2061,3 +2061,43 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** the thread and signal rows of amd64 on this processor at the merge (15, and 17 of the tip before, 0 failed); arm64's on the Mac's processor and riscv64's on the emulator (the scoped rows, 0 failed). Texts without threads or signals are main's byte for byte. Read by a non-author with probes of its own.
 - **Next, not in this branch:** Linux's auxiliary vector (mach-auxv-1223: musl's pthread_create on arm64 takes the page size from it); a call through a register refused for its target alone, not for all candidates together (undef-any-1223); a spin's budget (atomic-spin-1223).
 - **Owed:** the three flat steps whole, once, when the series is in.
+
+## 2026-12-23 14:16 UTC: The composed LLVM road's two older faults (llvm-left-1223)
+
+- **More than 32 atexit handlers or static objects crashed** (status 139): musl's own `__libc_calloc` is libc_calloc.c, which renames calloc and includes calloc.c, and our index of musl did not read the definitions of an included source. It does now (`arbace.c.musl/read-defs`), so musl's own function is linked. The row atexit-blocks.c (100 handlers, one registered by another) at both levels with its mutant; C++'s own program as the fixture `llvm-rt-atexit.ll`.
+- **`llvm.global_ctors` empty or with a null function:** an empty list is accepted; a null function ends the list, as LLVM's AsmPrinter writes it and clang 23.1.5's own program runs it.
+- **Judged:** the C row by the interpreter and compiled; the composed road's five fixtures and two controls and the C++ row; the direct road's three; the compile check of both namespaces. Read by the main session.
+- **Left:** `go/arbace/clib/ctypestest`'s committed node program still has the old name undefined: `bin/pyi-clib build ctypestest` at the final proofs. No C++ sample in test/cpp/runtime/samples, since the pinned IR pack would have to be recorded again (oracle tier).
+
+## 2026-12-23 14:19 UTC: One reader of the compiled units for every world (unit-reader-1223)
+
+- **What:** the evaluators of the flat dialect, the managed languages, Wasm, Java, Python, Haskell and JavaScript each had a reader of a unit's text of their own, five copies of one and two others, and they differed: a lone surrogate, a number past 64 bits, a key given twice, a set. `go/arbace/coreread` replaces them all; SPEC §2.1 states the grammar and what each world takes of it.
+- **Rules built, not ruled by the user:** a semicolon inside a word ends it, as Clojure reads it; a lone half of a surrogate pair is written `\uD800` and read as such; a set in Python's and Haskell's worlds is refused by name; the printer refuses a name whose text does not read back.
+- **Judged:** the old readers and the new one over 11,299 unit texts, the differences only the stated ones; reading is 8 to 28% faster; a non-author found a check of duplicate keys that was quadratic (16,000 keys in 18 s, now 0.09) and names with a lone surrogate, both cured with controls. On main: the five worlds linked in one program read the same texts and refuse at the same places (`bound-sample read`), the flat sample, the lists of packages, and the Java side type-checked from source against the seed's module (0 errors; an error planted was seen).
+- **Owed at the final proofs:** the Java side's real build (`core-kernel corejrt-build`, 24 GiB, 26 minutes) with its package's own test, and each world's whole run.
+
+## 2026-12-23 14:26 UTC: The scan for Go's narrow spills, sharper (go-scan-sharp-1223)
+
+- **Four places on arm64, two of them in stage 0, had been named** by `bin/narrowspill`; read against their source, none is a miscompile: a variable that lives in memory taken for a spill slot, the constant 1 stored, an unsigned widening. The scan now reads constants as constants and passes a slot whose address the function computes as a variable.
+- **What it can no longer see is counted:** a spill slot at a variable's computed end address, or at the offset of a local of size zero (found by a non-author's reading of gc's frame layout), would pass as a variable. The summary says how many shuffles were passed so, and `-v` lists them.
+- **Judged:** the selftest's 11 cases; stage 0 of amd64: 0 hits, none passed; on the Mac's processor stage 0 of arm64: 0 hits, 1 passed; the newest whole build of go/: 0 hits, 2 passed; both places read and rightly passed (a loop variable captured by a closure).
+- Four of seven mutants of the scan are caught; the other three (the stack pointer's check, one excluded register, a wide constant's width) are named in the report.
+
+## 2026-12-23 14:54 UTC: Machine code: whole programs lowered function by function, and Linux's vector at their start (mach-stream-1223, mach-auxv-1223)
+
+- **A real program's lowering no longer holds its whole text:** `real lower` makes, raises and writes one function at a time. zlib's example: 3.93 GB of memory before, 2.32 GB now, the same 37,761,334 bytes. Judged on 199 lowered units of the three processors, byte for byte the same as before, and 24 refusals equal in class and text (on the Mac).
+- **What a non-author's reading found, cured at the landing:** after a refusal an earlier run's unit stayed at the same place and the command ended with status 0, so that a judge could have taken an old unit for this program's; two lowerings into one place could mix their temporary files; the replacing was not atomic. The place is emptied first, the files have names of their own, a refusal ends with status 3.
+- **The auxiliary vector:** a lowered program that starts with arguments finds after its environment what Linux puts there (page size, program headers, entry, HWCAP masked to what the meaning tables have, ids, the random bytes, the names), in Linux's order. One program an ISA walks it; on amd64 and arm64 the processor prints the same lines as the evaluator. musl's malloc read a page size of 0 before.
+- **Seven moves of a vector's lane 0** (UMOV, SMOV) have their meanings on arm64, judged on 28 and 448 states with 84 controls.
+- **Limits, named:** 2,009 bytes of arguments and environment (2,045 before); riscv64's answers have no processor beside them.
+- **Judged here:** the vector's rows on this processor (8 judged, 0 failed), the lowering refused over an old unit, one compile check of both branches together.
+
+## 2026-12-23 15:02 UTC: Machine code: how floats round and what they flag on amd64, and bytes without a value in a signal's frame (crs23-mxcsr-1223)
+
+- **MXCSR is state now:** the rounding mode and the five flags of SSE's operations, set and read by ldmxcsr and stmxcsr, and x87's environment (fnstenv, fldenv) with its control word; a mode the evaluator has no meaning for (flush to zero, denormals as zero, an unmasked exception) traps by name. Every operation of the rows was judged against this processor (CR11's meaning run, whole, before the reading; no form changed since).
+- **A thread's own:** a new thread starts with its parent's rounding mode, flags and x87 control word, and the parent's stay its own; judged on this processor and the evaluator.
+- **A signal's frame** holds the program's own float state. Bytes that Linux leaves without a defined value there, and r11's word, trap by name when a handler reads them, where they read as 0 before: a table of at most 64 blocks of 64 bytes, one for all threads; a program that has none pays nothing.
+- **A non-author's reading** found no wrong value; its remark on threads was built.
+- **Joined at the landing** with the lowering function by function and the auxiliary vector: the rows where they meet, 27 judged on this processor, 0 failed; the three processors' vector programs lowered in the streamed form.
+- **Decisions, built as recommended, not ruled by the user:** SPEC §46.5's X14 to X17.
+- **Owed:** one whole asm-flat run on each of the three processors at the end of this series; the compile check of the join, taken with the next landing of these files (the branch's own, before the join: 83 sources, 0 failed).

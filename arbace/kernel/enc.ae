@@ -1395,6 +1395,24 @@
                 (str (alength ^bytes bytes) " bytes, decoded to the same texts")])
           ;; back-references: a subtree met thrice is written once, and decoded as one object
           shared (list 'op [] 'flat.load ['%0] :attrs {:ty "i32"} :type (list 'fn ['i64] ['i64]))
+          ;; unit-reader-1223 (main's rows of 12-23): a unit's text as the kernel's printer writes a string of a lone surrogate (the
+          ;; escape \uD800) beside a pair and a string's own backslash, u, D, 8, 0, 0: through .aeb and back the same text, no layer,
+          ;; the string carried by its WTF-8 bytes (the lone surrogate's ED A0 80), decoded to the same string
+          lone (let [v (str "a" (char 0xD800) "b" (char 0xD83D) (char 0xDE00) "\\uD800")
+                     t (k/print-unit {:header {:next-id 2} :forms [(list 'op ['%0] 'core.const [] :attrs {:value v} :id 1)]})
+                     r (file-roundtrip reg "lone.core" t)
+                     {:keys [^bytes bytes units]} (encode-text reg "lone.core" t)
+                     wb (text-bytes v)
+                     got (some #(when (and (string? %) (str/includes? % (str (char 0xD83D)))) %)
+                               (tree-seq coll? seq (:forms (first (:units (decode-file bytes reg))))))
+                     why (cond (not (str/includes? t "\"a\\uD800b")) "the printed text holds no escape \\uD800"
+                               (not (:ok r)) (:note r)
+                               (some :layer units) "a layer: the text is not its forms' printed text"
+                               (neg? (index-of wb (byte-array (map unchecked-byte [0xED 0xA0 0x80])))) "the string's bytes are no WTF-8"
+                               (neg? (index-of bytes wb)) "the .aeb holds not the string's WTF-8 bytes"
+                               (not= got v) (str "decoded to another string: " (pr-str got)))]
+                 [:texts "a lone surrogate's escape through .aeb" (nil? why)
+                  (or why (str (alength bytes) " bytes, the string by its WTF-8 bytes, no layer, the text again byte for byte"))])
           br (let [plain (:bytes (encode-unit {:header nil :forms [shared] :dialects []}))
                    {:keys [bytes]} (encode-unit {:header nil :forms [shared [shared shared]] :dialects []})
                    [a [b c]] (:forms (decode-unit bytes 0 (alength ^bytes bytes) 0 reg))]
@@ -1447,7 +1465,7 @@
                         "test/core/control.edn: dc.prompt has the key python" :table-keys)
                (control "table-unknown-key" (tjudge "test/core/managed.edn" #(str/replace-first % "{:name obj.new " "{:name obj.new :docs true "))
                         "test/core/managed.edn: obj.new has the key :docs" :table-keys)]]
-      (vec (concat rts dps tps [dctl dtrail tr br pp] (varint-edges) cs tcs)))))
+      (vec (concat rts dps tps [dctl dtrail tr lone br pp] (varint-edges) cs tcs)))))
 
 (defn- args-files [xs] (vec (mapcat #(if (str/starts-with? % "@") (remove str/blank? (str/split-lines (slurp (subs % 1)))) [%]) xs)))
 

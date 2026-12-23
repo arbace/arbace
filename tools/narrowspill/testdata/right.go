@@ -2,6 +2,8 @@
 // when the part of the rule it names is taken out.
 package main
 
+import "math/bits"
+
 type pair struct{ a, b, c, d, e uint32 }
 
 var (
@@ -98,6 +100,60 @@ func round(p *[32]uint32, n int) (r uint64) {
 	return r + uint64(v0) + uint64(v1) + uint64(v2) + uint64(v3) + uint64(v4) + uint64(v5) + uint64(v6) + uint64(v7) + uint64(v8) + uint64(v9) + uint64(v10) + uint64(v11)
 }
 
+// a variable a called function writes through its address: in memory, stored and loaded with its extension side by side
+// (jrt's (*CopyOnWriteArrayList_COWSubList).ForEach_Consumer__V has this shape)
+
+//go:noinline
+func take(v uint64) { sink += uint32(v) }
+
+//go:noinline
+func bounds(i, end *int32, n int32) { *i, *end = n-2, n }
+
+//go:noinline
+func addressed(a []uint64) {
+	var i, end int32
+	bounds(&i, &end, int32(len(a)))
+	for i < end {
+		take(a[i])
+		i++
+	}
+}
+
+// a constant stored there on one path: no bit above the width to lose (jrt's (*ConcurrentHashMap).Merge and py's
+// sysconfDynamic). The variable is a structure's field, whose address the code does not take as such
+
+type unit struct {
+	total uint64
+	unit  uint32
+}
+
+//go:noinline
+func (u *unit) fill(k uint64) { u.total = k }
+
+//go:noinline
+func constant(k uint64) uint64 {
+	var u unit
+	u.fill(k)
+	if u.unit == 0 {
+		u.unit = 1
+	}
+	return u.total * uint64(u.unit) / k
+}
+
+// one of two constants or a count, zero-extended after the call (gc's getBFC in cmd/compile/internal/arm): the constant's
+// register holds its sign, but no extension was asked for
+
+//go:noinline
+func either(v uint32) uint64 {
+	l := uint32(0xffffffff)
+	if v != 0 {
+		l = uint32(bits.TrailingZeros32(v))
+	}
+	s32 = l
+	call()
+	return uint64(l)
+}
+
 func main() {
 	v := uint64(1<<40 + 5)
 	w := uint32(7)
@@ -106,4 +162,7 @@ func main() {
 	println(round(&a, 5))
 	masked(1)
 	println(sink)
+	sink = 0
+	addressed([]uint64{1, 2, 3, 4})
+	println(sink, constant(6), either(0), either(8)) // 7 1 4294967295 3
 }
