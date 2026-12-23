@@ -30700,7 +30700,7 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: 63 faults put in the table, 20 of them in x87's rows, each of which the processor must contradict, in the cell named where one is; five more in the lists by
+- **Controls**: 66 faults put in the table, 23 of them in x87's rows, each of which the processor must contradict, in the cell named where one is; six more in the lists by
   name (a record and a corner left out, a record and a corner listed wrongly, another vendor's processor), in the gate's own command. **Each means of the judge
   was taken out in turn and a control or the step itself failed**, but for one: the random upper half of an address register of 32 bits, which no
   fault of the table shows, since every such register is read through its 32-bit view.
@@ -30770,24 +30770,29 @@ the same rows: it changes no meaning.
 - **`fprem` and `fprem1`**: all of the quotient when the exponents are less than 64 apart, else as many bits as leave 32 to 63 to do, and C2.
 - **Constants** (`fldpi` and its like) are rounded by RC.
 
-**An exception that the control word does not mask** ends the program by a trap, "a floating-point exception that is not masked", at the instruction that raises it. The processor ends it at the next one
-that waits (CRS23-A7-X5). Underflow not masked is raised for a denormal result that is exact too.
+**An exception that the control word does not mask** is not held as pending, and is refused by name where it is raised, by a trap that says only that: "x87: an exception that is not masked is left to the
+next waiting instruction, which this table does not model". The processor goes on until such an instruction, and so to the end where none comes (CRS23-A7-X5); the judge puts an `fwait` after each. Underflow not masked is raised for a denormal result that is exact too.
 
 **The judge** is §46.3's step: a state has x87's part besides, set by `frstor` and read by `fnsave`; x87's records run in executables of their own, by **the processor alone: x86i has no x87**.
 Measured on this AMD processor (2026-12-23, seed 1, the step's own run, x86i's records with it): the whole table 1,036 records, 2,761 instructions, 11,044 states and 410 that trap, **the processor
 differs from the statements in none**; 61 controls held; 18 minutes on a loaded host (load 42), 3.1 GiB. x87's own 124 records are 1,300 of the states. 41 corners of 19 of
 its records are never met both ways and are pinned: an integer from memory is no NaN, a root has one operand, `fisttp` rounds nothing up.
-**The controls**, 20 faults in x87's rows: the precision (one bit more, not read), the rounding (halves away from zero, the directed modes exchanged, always to the nearest), C1, which of two
-NaNs comes out, an unnormal taken as a number, DE, an empty register, the pop, the push, pi cut off, what `fprem` and `fprem1` leave, a tag, two exceptions not masked.
+**The controls**, 23 faults in x87's rows: the precision (one bit more, not read), the rounding (halves away from zero, the directed modes exchanged, always to the nearest), C1, which of two
+NaNs comes out, an unnormal taken as a number, DE, an empty register, the pop, the push, pi cut off, what `fprem` and `fprem1` leave, a tag, two exceptions not masked, a precision as a second
+rounding, `fscale` by an infinity, `fprem1`'s tie, an underflow asked of an empty register.
 Halves between two numbers are drawn by rule: the control `ties` was not contradicted in 800 states before.
-**States given, not drawn** (`given-states`): `fprem` and `fprem1` with one of their two registers empty, a denormal left of what the two still hold, and underflow alone not masked. The
-processor goes on, with IE and SF; the table trapped there until the review of 2026-12-23, and no draw had met it (the control `empty and tiny`).
+**States drawn by rule** (`given-states`), which the draws found seldom or never, beside those of each record: numbers whose sum, product, quotient or root is another when it is rounded to 64 bits
+before 53 or 24 (searched for, `doubled`); pseudo-denormals beside the number that each is; a quiet NaN to each comparison; halves just beyond an integer's limits, before and after they are rounded;
+`fscale` of and by infinities and 0; `fprem` and `fprem1` of and by an infinity, and halfway between two quotients; and the two with one of their registers empty, a denormal left of what both still hold
+and underflow alone not masked. There the processor goes on, with IE and SF: the table trapped until the review of 2026-12-23, and no draw had met it. Without these states eight faults that the review
+planted passed.
 The numbers drawn are x87's edges (zeros, infinities, NaNs of both kinds, denormals, unnormals, halves of each format's last bit, the limits of integers and of the narrower formats) and any
 near 1, near either end of the exponents, or anywhere; often two NaNs, two denormals, or a number and its opposite are on top.
 
 **Another vendor's processor may differ** where the manual leaves the choice, and is not asked there (§46.3's list): C1 after `fcomi` and its like, 0 in Intel's manual and left by AMD; C1 after `ffree`; how
-many bits a partial `fprem` leaves, and C0 and C3 where it has no quotient. PC's reserved value (01) is 64 bits here. That C0, C2 and C3 stay after an instruction that the manual says leaves them
-undefined is this processor's too (CRS23-A7-X6). No other has been asked.
+many bits a partial `fprem` leaves, and C0 and C3 where it has no quotient. Of other records it is not asked in some cells alone (`vendors-cells`): C0, C2 and C3 after an instruction that the manual says
+leaves them undefined, which stay here (CRS23-A7-X6); C1 after `fcmov`; anything of a sum, product, quotient or root under PC's reserved value (01), 64 bits here; the upper halves of the first three words
+that `fnstenv` and `fnsave` store, all ones here. The control `vendor's cells` holds the list to it; no other vendor's processor has been asked.
 
 **The lowering has none of it**: a unit with an x87 instruction is refused by name (`x87: its registers have no lowering yet`; `mach-amd64-x87.s`), `fnstcw` too, whose cell would otherwise read as 0. What it takes: the
 array in the state, §44.6's functions in whole numbers for a format of 64 bits, whose products and quotients need more than their 128, and PC.
@@ -30808,9 +30813,9 @@ array in the state, §44.6's functions in whole numbers for a format of 64 bits,
 | CRS23-A7-X2 | a register is a `u128` cell, `f80` a float type of 128 bits | two cells of 64 and 16 bits; a cell type of 80 | every word, view and check of 128 bits serves as it is; the narrower rule, that no width is taken for another, holds it apart from 64 |
 | CRS23-A7-X3 | one bit a register says that it holds something | the tag word of two bits | the other two states follow from the register, and `fldenv` gives only this one to the processor |
 | CRS23-A7-X4 | the precision a word around a word, `prec` | a type for each precision; a second rounding of the result | PC is known when it runs, and a second rounding is another number |
-| CRS23-A7-X5 | an exception that is not masked is a trap at the instruction that raises it | the trap at the next instruction that waits, with the operands as they were | the masked answer would otherwise go on; a program that asks `fnstsw` in between, or never waits, is stopped where the processor would go on |
+| CRS23-A7-X5 | an exception that is not masked is refused by name where it is raised, by a trap whose words no true fault shares | a bit that says that one waits, and the trap at the next instruction that does, with the operands as they were | the masked answer would otherwise go on; a program that asks `fnstsw` in between, or never waits, is stopped where the processor goes on, and the words say so. The bit is a later slice, if a program needs it |
 | CRS23-A7-X6 | a condition code that the manual leaves undefined is what this processor leaves, mostly what it was | undefined, as CRS23-A7-B1 has the flags | `fnstsw` reads all four at once: every one after an addition would be refused |
-| CRS23-A7-X7 | the last instruction's address and its operand's, which `fnstenv` and `fnsave` store, have no value | the addresses; zeros | AMD writes them only when an exception waits; nothing here has them |
+| CRS23-A7-X7 | the last instruction's address and its operand's, which `fnstenv` and `fnsave` store, have no value | the addresses; zeros | a processor writes the address, the selector and the opcode of the last x87 instruction, this one also where nothing was raised, 0 after `fninit`: the statements hold none of them, so the bytes are refused when they are read, a copy of the 28 included |
 | CRS23-A7-X8 | the transcendental instructions, and decimal numbers, are refused by name | this processor's answers in a table; a series of ours | the manual bounds their error and gives no value, so two processors differ; our emitter writes none of them |
 | CRS23-A7-X9 | the processor judges x87 alone | x87 in x86i | x86i has none; an x87 of ours beside this one would be the same hand twice. x86i's is a slice of its own |
 | CRS23-A7-C1 | packed integers of 8 and 16 bits are worked out 64 bits at a time, each lane's carry kept from the next | a lane at a time, 16 or 8 of each operation | a row of `paddb` is a few operations and not a hundred, and has no condition that a state must meet; the processor judges it all the same |
@@ -31527,7 +31532,7 @@ Now (amd64 324 templates of the 879 the enumeration gives, arm64 416 of 882; the
 |---|---|---|
 | x87's values and their arithmetic in integer registers: no case has an x87 operand yet | - | 251 templates |
 | a call, its arguments, a return of a value: a case is one operation, without a call | 130 templates | 102 templates |
-| x87's: the meaning table has no x87 record (SPEC.md §46.4) | 121 templates | - |
+| x87's: the templates' judge gives neither the statements nor the processor x87's state (SPEC.md §46.4) | 121 templates | - |
 | a condition the site's own table does not have, the enumeration giving a set instruction every one: each it has is judged | 40 templates | - |
 | the enumeration pairs a load's site with a store's names and the reverse; the pairs the emitter writes are judged | - | 30 templates |
 | a float or a wide value yielded out of a region (a conditional's): no case has one | 8 templates | 4 templates |
