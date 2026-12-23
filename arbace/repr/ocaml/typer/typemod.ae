@@ -82,6 +82,20 @@
                             item))
                         (reverse items))))))
 
+(defn- check-names
+  "Typemod.Signature_names.check: a structure's or signature's type, module, module type, extension constructor, class or class type may
+  not have the name of an earlier one of its kind, but for an include's (`Shadowable). names {[kind name] :exported or :shadowable},
+  returned with the items its; order the kinds a class's declaration contributes, as Typemod checks them"
+  [names its include? order]
+  (let [group {:type ["type"] :exn ["extension constructor"] :module ["module"] :modtype ["module type"] :class order
+               :class-type (vec (remove #{"class"} order))}]
+    (reduce (fn [names [kind n :as k]]
+              (when (= :exported (names k))
+                (type-error (str "Multiple definition of the " kind " name " n ". Names must be unique in a given structure or signature.")))
+              (assoc names k (if include? :shadowable :exported)))
+            names
+            (for [item its n (if (= :type (item 0)) (map first (item 1)) [(get item 1)]) kind (group (item 0))] [kind n]))))
+
 (defn runtime-ids [items]
   (vec (keep (fn [item]
                (when (env/runtime-item? item)
@@ -352,7 +366,14 @@
 (defn transl-signature
   "[items env'] of a Parsetree signature"
   [env sitems]
+  (let [seen (atom [{} 0 false])
+        ;; the names of the items the signature item before this one added (Signature_names)
+        note! (fn [items sitem]
+                (let [[names n include?] @seen]
+                  (reset! seen [(check-names names (subvec items n) include? ["type" "class" "class type"]) (count items)
+                                (and sitem (= :Psig_include ((:psig_desc sitem) 0)))])))]
   (loop [sitems sitems env env items [] substs []]
+    (note! items (first sitems))
     (if (empty? sitems)
       ;; Typemod.transl_signature's Signature_names.simplify: an item a later one of its kind and name shadows is dropped
       ;; (astring.mli's String.Set: Set.S's min_elt included, then its own min_elt : set -> string option); a local
@@ -456,7 +477,7 @@
           ;; (the substitution of P's path for M's)
           :Psig_modsubst (let [ms (d 1) e (env/lookup-module env (:txt (:pms_manifest ms)))]
                            (recur more (assoc-in env [:modules (:txt (:pms_name ms))] e) items substs))
-          (type-error (str "signature item " (d 0) " outside the slice")))))))
+          (type-error (str "signature item " (d 0) " outside the slice"))))))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Inclusion (includemod.ml): the check that a module type is included in another, and its coercion
@@ -1012,13 +1033,14 @@
 (defn type-structure
   "[items sig env]: the typed items and the signature's items in order (shadowed ones kept: the caller simplifies)"
   [env sitems rootpath]
-  (loop [sitems sitems env env items [] sig []]
+  (loop [sitems sitems env env items [] sig [] names {}]
     (if (empty? sitems)
       [items sig env]
       (let [_ (when (System/getenv "TYPER_TRACE")
                 (binding [*out* *err*] (println "item" (some-> (:pstr_loc (first sitems)) first str))))
             [ti its env'] (type-struct-item env (first sitems) rootpath)]
-        (recur (rest sitems) env' (if ti (conj items ti) items) (into sig its))))))
+        (recur (rest sitems) env' (if ti (conj items ti) items) (into sig its)
+               (check-names names its (= :Pstr_include ((:pstr_desc (first sitems)) 0)) ["class" "class type" "type"]))))))
 
 (defn- unit-root
   "The root path's name of a unit (Out_type.rewrite_double_underscore_paths: Stdlib__List is Stdlib.List; queue 547, any A__b is A.B
