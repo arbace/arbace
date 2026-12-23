@@ -45,7 +45,7 @@ The command, `bin/b2j` (the executable `B2J_EXE`, else `JVMI_EXE`, else `ARBACE_
 bin/b2j lift [-o DIR] PATH...                                   the forms, one a class on stdout; with -o a file a top-level class (below)
 bin/b2j run [--child-first] [-cp CP] [-DNAME=VALUE]... MAIN [ARG...]
 bin/b2j run [--child-first] [-cp CP] --init NS [PRE...]
-bin/b2j units [--only NAME,...]                                 the unit cases (§10)
+bin/b2j units [NAME...]                                         the unit cases (§10)
 ```
 
 A class the run needs that b2j refuses: stderr's one line `b2j: refused KIND CLASS[.METHOD]: WHY` (CLASS dotted, METHOD
@@ -383,6 +383,11 @@ its expectation predates the loader's `KeywordInvokeSite`), 1 refused, classed (
 - Synthetic methods are not synthetic (§4); renamed members (§4).
 - A namespace's parts come from the class path in `init-ns` (§6.4), where `bin/jvmi` takes the executable's.
 - Classes other than a namespace's answer `Class.getClassLoader` with the application loader (§6).
+- The nest and the member classes by reflection (jvm-left-1223; the fixture nests, its `:b2j-differs`): the lifted nest is one
+  `defclass` with member classes, so `getNestMembers` and `getDeclaredClasses` answer by name, not in the attributes' order (their
+  Javadoc gives none), a class file's below version 55 has a nest too (`getNestHost` its outermost class; the JVM reads the nest
+  attributes from version 55 on), and a member class `InnerClasses` names that no file has is left out, where the JVM throws
+  `NoClassDefFoundError`. A class whose `NestHost`'s class does not name it is its own host in both.
 - An operand popped by an instruction that does not fold it (§2) stays in its stack variable until that is written again:
   reachable, where the JVM's popped operand is not (a weak reference's referent kept so is never cleared).
 - A frame's line (jv-loader-1220; **ruled by the user**, 2026-12-21, decision 95 (a): recorded as the fixture's

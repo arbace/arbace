@@ -737,7 +737,9 @@
 ;; classdata.ae, "the member types of a class defined from bytes"): "Y M NAME", "Y C" and "Y F NAME" the descriptors
 ;; of the methods of that name, of the constructors, of the field (a String[], binary names), "R DESC" the class of
 ;; DESC through the defining loader, loaded and not initialized (descClass; NoClassDefFoundError when it cannot be). A
-;; member published before its type was loaded holds Object in its place (memberClass), which jrt resolves so
+;; member published before its type was loaded holds Object in its place (memberClass), which jrt resolves so; and since
+;; jvm-left-1223 its nest and its member classes (JVMS 4.7.28, 4.7.29, 4.7.6), loaded when asked for: "K H" the nest host,
+;; "K M" the members of the nest this class is the host of (itself first), "K D" the member classes InnerClasses names
 (defclass ^:public ^:final BytecodeAnnotations
   :implements [java.util.function.Function]
   (field ^:public ^:final ^BytecodeClass bc)
@@ -765,6 +767,68 @@
         (new Object/1 0)
         (.toArray (.values (sun.reflect.annotation.AnnotationParser/parseAnnotations b (cast jdk.internal.reflect.ConstantPool (.constantPool this)) (.-cls bc))))))
 
+  ;; the class's nest host (JVMS 5.4.4 as jdk26u's InstanceKlass::nest_host): NestHost's class, when it loads, is of the
+  ;; same run-time package and its NestMembers name this class; else the class itself. NestHost and NestMembers are read
+  ;; from version 55 on
+  (method ^:private nestHost ^Class [this]
+    (let [cf (.-cf bc)
+          self (.-cls bc)
+          n (.-nestHost cf)]
+      (if (or (nil? n) (< (.-major cf) 55))
+          self
+          (let [h (BytecodeAnnotations/loadOrNil (.-loader bc) n)
+                hb (if (nil? h) nil (Bytecode/ofClass h))]
+            (if (and (some? hb) (identical? (.-loader hb) (.-loader bc))
+                     (.equals (BytecodeAnnotations/pkg (.-thisName (.-cf hb))) (BytecodeAnnotations/pkg (.-thisName cf)))
+                     (>= (.-major (.-cf hb)) 55)
+                     (some? (.-nestMembers (.-cf hb)))
+                     (.contains (java.util.Arrays/asList (.-nestMembers (.-cf hb))) (.-thisName cf)))
+                h
+                self)))))
+
+  ;; the class of internal name n through l, nil when it cannot be loaded (a VirtualMachineError thrown on, as HotSpot does)
+  (method ^:private ^:static loadOrNil ^Class [^ClassLoader l ^String n]
+    (try
+      (Bytecode/loadClass l n)
+      (catch VirtualMachineError e (throw e))
+      (catch Throwable _ nil)))
+
+  (method ^:private ^:static pkg ^String [^String n]
+    (let [i (.lastIndexOf n "/")] (if (< i 0) "" (.substring n 0 i))))
+
+  ;; the class and the members its NestMembers name that load and have it for their host, in the attribute's order
+  ;; (JVM_GetNestMembers)
+  (method ^:private nestMembers ^Class/1 [this]
+    (let [cf (.-cf bc)
+          self (.-cls bc)
+          out (java.util.ArrayList.)
+          ns (if (< (.-major cf) 55) nil (.-nestMembers cf))]
+      (.add out self)
+      (when (some? ns)
+        (loop [^int i 0]
+          (when (< i (alength ns))
+            (let [c (BytecodeAnnotations/loadOrNil (.-loader bc) (aget ns i))
+                  b (if (nil? c) nil (Bytecode/ofClass c))]
+              (when (and (some? b) (identical? (.nestHost (BytecodeAnnotations. b)) self))
+                (.add out c)))
+            (recur (unchecked-inc-int i)))))
+      (cast Class/1 (.toArray out (new Class/1 0)))))
+
+  ;; the inner classes InnerClasses names with this class for their outer, in the attribute's order
+  ;; (JVM_GetDeclaredClasses); NoClassDefFoundError for one that cannot be loaded
+  (method ^:private declaredClasses ^Class/1 [this]
+    (let [cf (.-cf bc)
+          ics (.-innerClasses cf)
+          out (java.util.ArrayList.)]
+      (when (some? ics)
+        (loop [^int i 0]
+          (when (< i (alength ics))
+            (let [o (aget ics (unchecked-inc-int i))]
+              (when (and (not (== o 0)) (.equals (.className cf o) (.-thisName cf)))
+                (.add out (Bytecode/loadClass (.-loader bc) (.className cf (aget ics i))))))
+            (recur (unchecked-add-int i 4)))))
+      (cast Class/1 (.toArray out (new Class/1 0)))))
+
   (method ^:public apply [this key]
     (let [k (cast String key)
           sp (.split k " ")
@@ -790,6 +854,11 @@
                   (recur (unchecked-inc-int i))))
               (.toArray out (new String/1 0)))
         "R" (Bytecode/descClass (.-loader bc) (aget sp 1))
+        "K" (switch (aget sp 1)
+              "H" (.nestHost this)
+              "M" (.nestMembers this)
+              "D" (.declaredClasses this)
+              nil)
         "D" (let [m (.member this (aget sp 1) (aget sp 2) true)]
               (if (or (nil? m) (nil? (.-annotationDefault m)))
                   nil
