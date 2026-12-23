@@ -30127,8 +30127,8 @@ fails the two new ones. The sample: 44 rows, 0 failed.
 
 ## 46. What amd64's instructions do (CRS23 A7)
 
-`test/core/mach/amd64.edn` in §44's form: 1,051 records, the integer instructions, the vector registers' moves, logic, shuffles and packed
-integers of 32 and 64 bits, and the floating-point instructions of SSE2 that compilers write; x87's 134 are refused by name. The operands are those of
+`test/core/mach/amd64.edn` in §44's form: 1,275 records, the integer instructions, the vector registers' moves, logic, shuffles and packed
+integers, and the floating-point instructions of SSE2 that compilers write; x87's 134 are refused by name. The operands are those of
 §41.1, and `:mods` those of §41.2: a row takes exactly the modifiers it names, and an instruction with others is refused.
 
 ### 46.1 The state
@@ -30179,7 +30179,7 @@ undefined is not compared. The judged bytes must decode to the instruction they 
   has the operands of a choice that met the corner the other way. A trap's side is met by the states that trap. The draw helps: numbers from a few, so
   that two are equal; the least dividend; a quotient too large; zeros of both signs; infinities; NaNs of both
   signs with every bit of their payload; the limits of a conversion.
-  **342 corners of 96 records can never be met both ways and are pinned by name, each with its reason** (`test/core/mach/amd64-unmet.edn`: a shift
+  **472 corners of 148 records can never be met both ways and are pinned by name, each with its reason** (`test/core/mach/amd64-unmet.edn`: a shift
   by 1 has no count of 0, `bsf` asks about 0 before it counts, ...): a side not met and not pinned fails the step, and so does a pin that is met.
   `:static` conditions, which the operands decide, are tried and not required.
 - **A refusal of the statements' run is a difference**, never a state drawn again.
@@ -30187,17 +30187,18 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: 37 faults put in the table, each of which the processor must contradict, in the cell named where one is; five more in the lists by
+- **Controls**: 43 faults put in the table, each of which the processor must contradict, in the cell named where one is; five more in the lists by
   name (a record and a corner left out, a record and a corner listed wrongly, another vendor's processor), in the gate's own command. **Each means of the judge
   was taken out in turn and a control or the step itself failed**, but for one: the random upper half of an address register of 32 bits, which no
   fault of the table shows, since every such register is read through its 32-bit view.
 - **One processor's word**: the step prints the vendor. `bsf` and `bsr` of 0 follow AMD's manual (CRS23-A7-B2); on another vendor's processor those 12 records are
   named as not judged by it, and x86i alone judges them. No Intel processor has been asked.
 
-Measured (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; 1,200
+Measured with the rows of 2026-12-23 (seed 1, the gate step's own run): 1,135 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt`, `int3` and `ud2`,
+which only trap; 3,146 instructions in 12,584 states, and 147 that trap; neither the processor nor x86i differs. Before them (seeds 5, 6 and 7): 912 records, 1,200
 instructions in 6,000 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
 their signals on both.
-The gate step's run is 4,800 states with the controls, 78 s and 2.2 GiB.
+The gate step's run was 4,800 states with the controls then, 78 s and 2.2 GiB; now 813 s on a host loaded to 30, 2.4 GiB.
 
 **The float words give another NaN than x86's while the table is judged** (`arbace.kernel.asm.float/*nan*`), and 0 for an integer out of range:
 the interpreter's own happen to be x86's, so a row that left either to the word would pass by accident. The controls `nan` and `least` do so.
