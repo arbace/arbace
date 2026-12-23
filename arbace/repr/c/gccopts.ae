@@ -89,23 +89,28 @@
 (defn rows
   "The rows of the .opt files under `dir`, by name, a record of two files joined (the first file's class, line and name kept)."
   [^String dir]
-  (let [all (for [f opt-files
-                  :let [file (java.io.File. (str dir "/" f))]
-                  :when (.exists file)
-                  r (records (slurp file))]
-              (record-row f r))
+  (let [recs (for [f opt-files
+                   :let [file (java.io.File. (str dir "/" f))]
+                   :when (.exists file)
+                   r (records (slurp file))]
+               [f r])
+        all (for [[f r] recs] (record-row f r))
+        ;; Ignore's records (opth-gen.awk gives them no enum name, as an Alias's)
+        ignored (set (for [[_ r] recs :when (some #{"Ignore"} (:props r))] (:name r)))
         joined (reduce (fn [m [n cls langs flags file line alias :as row]]
                          (if-let [[_ c0 l0 f0 file0 line0 a0] (m n)]
                            (assoc m n [n (or c0 cls) (into l0 langs) (into f0 flags) file0 line0 (or a0 alias)])
                            (assoc m n row)))
                        (sorted-map) all)
         ;; an Alias names its target as opt-functions.awk's opt_enum does (every character not a letter or digit an
-        ;; underscore: Alias(fpcc_struct_return) is fpcc-struct-return's): the record's own name kept, a record of the exact
-        ;; name first (a300's reader, C8: Wlarger-than- and Wlarger-than= mangle alike)
+        ;; underscore: Alias(fpcc_struct_return) is fpcc-struct-return's), and only a record with an enum name can be one:
+        ;; opth-gen.awk:538-543 gives an Alias's (not a SeparateAlias's) and an Ignore's none (a300's reader, C12; C8's
+        ;; exact name first was not gcc's rule: Wlarger-than- and Wlarger-than= mangle alike, the first an alias). The
+        ;; record's own name kept; a target no such record has, kept as written
         mangle (fn [^String s] (str/replace s #"[^A-Za-z0-9]" "_"))
-        by-mangled (into {} (for [n (keys joined)] [(mangle n) n]))
+        by-mangled (into {} (for [[n row] joined :when (and (nil? (nth row 6)) (not (ignored n)))] [(mangle n) n]))
         joined (into (sorted-map) (for [[n row] joined]
-                                    [n (if-let [[t & more] (nth row 6)] (assoc row 6 (into [(if (contains? joined t) t (get by-mangled (mangle t) t))] more)) row)]))
+                                    [n (if-let [[t & more] (nth row 6)] (assoc row 6 (into [(get by-mangled (mangle t) t)] more)) row)]))
         ;; an alias without a class of its own has its target's (-Wc11-c2x-compat a warning as -Wc11-c23-compat is,
         ;; -fvect-cost-model an optimization as -fvect-cost-model= is)
         class-of (fn class-of [n depth]
