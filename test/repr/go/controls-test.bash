@@ -9,12 +9,15 @@
 #     tree; here a copy of the two packages).
 #  3. the same for the directory tests (check --dirtests, linux/amd64): closure5.dir and ddd2.dir copied as the
 #     candidate, the real dirtest controls hold, a directory test against itself fails the run.
-# Usage: test/repr/go/controls-test.bash        needs: ARBACE_HOST_EXE (stage 0), TamaGo's go
+# Usage: test/repr/go/controls-test.bash        needs: stage 0 (or ARBACE_HOST_EXE), TamaGo's go; the weekly step repr-go-controls
 set -u
 here=$(cd "$(dirname "$0")/../../.." && pwd)
-: "${ARBACE_HOST_EXE:?set ARBACE_HOST_EXE to stage 0 (a tool must not build one here)}"
 cd "$here" || exit 2
-root=$here; . bin/lib/tmpdir.bash || true # (queue 638: tmpdir.bash refuses a $root that is not the checkout)
+root=$here; . bin/lib/tmpdir.bash || exit 2
+# the tools' host: ARBACE_HOST_EXE, else the checkout's stage 0 (the weekly step's; none is built here)
+. bin/lib/host.bash || exit 2
+: "${ARBACE_HOST_EXE:=$here/target/seed/$(arbace_host_arch)/arbace}"; export ARBACE_HOST_EXE
+[ -x "$ARBACE_HOST_EXE" ] || { echo "controls-test: no executable $ARBACE_HOST_EXE (ARBACE_HOST_EXE, or stage 0: bin/seed --build)" >&2; exit 2; }
 t=$here/.tmp/repr-go-controls-test; rm -rf "$t"; mkdir -p "$t"
 fail=0
 check() { # NAME EXPECTED-STATUS ACTUAL
