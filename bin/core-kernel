@@ -249,7 +249,7 @@
 #                                         --sample the gate's: a program a stage
 #        bin/core-kernel native-exe build UNIT OUT | census UNIT ID     the static linux/amd64 executable Arbace compiles alone
 #        bin/core-kernel native-exe-sample   (doc/core/BACKEND-PILOT.md §27; bin/lib/core/native-exe), its fixtures and controls
-#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal]
+#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal|spin]
 #                                         CR12's pilot (doc/core/BACKEND-PILOT.md, arbace.kernel.native): c-sample.core and
 #                                         native-sample.core's code commands emitted as the host's code (arm64, or amd64 on
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
@@ -1527,6 +1527,36 @@ nat_store_rows() {
   done
 }
 
+# nat_spin_rows DIR NW ISA: spins with no call in their loops (doc/c/SPEC.md, ci's preemption budget; atomic-spin-1223; native-sample
+# --only spin runs these alone): test/core/kernel/spin-atomic.c built by `prov build`, each case (its header: an atomic load, a lock,
+# a leaf, a weak CAS, a ticket lock, three threads, a futex wait, a signal) on the evaluator and natively, its line and status 0. The
+# controls: each case that needs the count, with the back edges uncounted (CI_BACKEDGES=off), must end by the fault CI_BACKEDGES_FAULT=20000
+# names (142, "a spin past its budget"), not by its line nor by the 20 s budget (l, k and s natively too)
+nat_spin_rows() {
+  local dir=$1 nw=$2 isa=$3 a want r st
+  nat_spin_n=0 nat_spin_bad=0
+  "$root/bin/core-kernel" prov build "$nw/spin" "$dir/spin-atomic.c" > "$nw/spin.build" 2>&1 || { echo "   FAIL spin: not built: $(tail -1 "$nw/spin.build")"; nat_spin_n=1 nat_spin_bad=1; return 0; }
+  arbace_tool -m arbace.kernel.native emit "$nw/spin.core" "$nw/spin.img" --isa "$isa" > "$nw/spin.emit" 2>&1 || { echo "   FAIL spin: not emitted: $(tail -1 "$nw/spin.emit")"; nat_spin_n=1 nat_spin_bad=1; return 0; }
+  for a in l:42 k:200000 v:7 c:100000 t:60000 3:2_9 f:5 s:1; do
+    want=$(tr _ " " <<< "${a#*:}") a=${a%%:*}
+    for r in evaluator native; do
+      nat_spin_n=$((nat_spin_n + 1))
+      if [ $r = native ]; then st=$(cd "$nw" && timeout 60 "$flat_exe" --native spin.img spin.core $a < /dev/null 2> /dev/null > "spin-$a.$r"; echo $?)
+      else st=$(cd "$nw" && timeout 60 "$flat_exe" spin.core $a < /dev/null 2> /dev/null > "spin-$a.$r"; echo $?); fi
+      if [ "$st" = 0 ] && [ "$(cat "$nw/spin-$a.$r")" = "$want" ]; then echo "   ok   spin $a $r: $want, status 0"
+      else echo "   FAIL spin $a $r: status $st, $(head -c 80 "$nw/spin-$a.$r"), not $want"; nat_spin_bad=$((nat_spin_bad + 1)); fi
+      # the controls: each case that needs the count, on the evaluator; l, k and s natively too
+      case $r:$a in *:v|*:c|native:t|native:3|native:f) continue ;; esac
+      nat_spin_n=$((nat_spin_n + 1))
+      if [ $r = native ]; then st=$(cd "$nw" && CI_BACKEDGES=off CI_BACKEDGES_FAULT=20000 timeout 20 "$flat_exe" --native spin.img spin.core $a < /dev/null > /dev/null 2> "spin-$a.$r.off"; echo $?)
+      else st=$(cd "$nw" && CI_BACKEDGES=off CI_BACKEDGES_FAULT=20000 timeout 20 "$flat_exe" spin.core $a < /dev/null > /dev/null 2> "spin-$a.$r.off"; echo $?); fi
+      if [ "$st" = 142 ] && grep -q "^flatrun: fault: a spin past its budget: " "$nw/spin-$a.$r.off"; then echo "   ok   control spin $a $r, the back edges uncounted: ended by its fault, $(grep -o "a spin past its budget: [0-9]* back edges" "$nw/spin-$a.$r.off")"
+      else echo "   FAIL control spin $a $r, the back edges uncounted: status $st, not 142 by the spin's fault: $(head -c 120 "$nw/spin-$a.$r.off")"; nat_spin_bad=$((nat_spin_bad + 1)); fi
+    done
+  done
+  rm -f "$nw/spin.img"
+}
+
 # nat_seal_rows DIR NW ISA: a native image in its binary form (doc/core/BACKEND-PILOT.md §35; native-sample --only seal runs these alone):
 # native-entry.core's image sealed with its unit. `seal`: its text again byte for byte, its runs (a trap's too) the evaluator's, nothing
 # checked at the load; `seal identity` and `seal text`: whose check, which text and which emitter; `seal word`: a word that is not its form's, refused when sealed, its function the evaluator's; `seal registers`: one
@@ -1949,8 +1979,8 @@ run_native_sample() {
     case $1 in
       --isa) isa=$2; shift 2 ;;
       --decode-only) decode=1; shift ;;
-      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = far ] || [ "$only" = templates ] || [ "$only" = depth ] || [ "$only" = seal ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|far|templates|depth|seal" >&2; return 2; } ;;
-      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal]" >&2; return 2 ;;
+      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = far ] || [ "$only" = templates ] || [ "$only" = depth ] || [ "$only" = spin ] || [ "$only" = seal ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|far|templates|depth|seal|spin" >&2; return 2; } ;;
+      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal|spin]" >&2; return 2 ;;
     esac
   done
   if [ -n "$decode" ]; then run_native_decode "$isa"; return; fi # after the loop: --decode-only --isa ISA checked the host's ISA
@@ -1965,11 +1995,15 @@ run_native_sample() {
   if [ "$isa" != "$native_isa" ]; then echo "core-kernel native-sample: $isa's code runs on its own host (this one runs $native_isa's); --decode-only checks it here" >&2; return 2; fi
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad nat_far_n nat_far_bad nat_seal_n nat_seal_bad
+  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad nat_far_n nat_far_bad nat_seal_n nat_seal_bad nat_spin_n nat_spin_bad
   . "$root/bin/lib/core/regs"
   if [ "$only" = seal ]; then
     nat_seal_rows "$dir" "$nw" $isa || return 1
     echo "core.kernel native sample, the binary images alone: $nat_seal_n judged, $nat_seal_bad failed"; [ $nat_seal_bad = 0 ]; return
+  fi
+  if [ "$only" = spin ]; then
+    nat_spin_rows "$dir" "$nw" $isa || return 1
+    echo "core.kernel native sample, the spins alone: $nat_spin_n judged, $nat_spin_bad failed"; [ $nat_spin_bad = 0 ]; return
   fi
   if [ "$only" = depth ]; then
     nat_depth_rows "$dir" "$nw" $isa || return 1
@@ -2707,6 +2741,9 @@ EOF9
   # the depth of calls (cr12-depth-1222, §33)
   nat_depth_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_depth_n)); bad=$((bad + nat_depth_bad))
+  # the spins without a call (atomic-spin-1223, SPEC §47.9)
+  nat_spin_rows "$dir" "$nw" $isa || return 1
+  n=$((n + nat_spin_n)); bad=$((bad + nat_spin_bad))
   # CR12-P9's probe: native-sample p (kernel's loops, about 2.5 s natively, no exit) beside a GC and a stop of the world every
   # 20 ms and a 1 ms ticker (flatrun --gc-probe): with the poll the stops go on; the same code with the countdown never
   # reaching zero (--native-poll-budget 2^64-1, the control) holds them for the loop's length
