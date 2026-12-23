@@ -28836,8 +28836,8 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   the new instruction, and what was lowered is the old one. `fence.i` is refused already.
 - **What a program's `mprotect` takes away of writing is kept** (CRS23-A5-B21, not ruled): a store or an atomic operation into it traps by the same name, a system call that would write
   there too. Only in a program whose own text may call it: each system call's hook says by which numbers it does (`:takes`), and one whose number
-  the block does not know counts. There the state has up to 1,024 ranges, two functions of the program's own (`mach$touches`, `mach$guards`) ask and change them, by whole pages, and
-  each store asks first; what is given back, unmapped or mapped anew is written again. In every other program there is nothing.
+  the block does not know counts. A register's part that is written is a known number too (amd64's `movl $60, %eax`), or every amd64 program would be such a one. There the state has up to 1,024 ranges, two functions of the program's own (`mach$touches`, `mach$guards`) ask and change them, by whole pages, and
+  each store asks first, by all its bytes; what is given back, unmapped, mapped anew or below which the heap's end is put (`brk`) is written again, and a protection of no bytes keeps nothing. In every other program there is nothing.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
 - **Atomic accesses** are flat's, 8 bytes at most; 16 are refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
   thread, lost at a store-conditional and at a system call.
@@ -28874,7 +28874,7 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
 - **`mach-riscv64-float.s`**: 440 results of float operations in the default mode, bit for bit rv64i's (`mach-riscv64-float.txt`).
 - **rv64i's 44 programs**: 29 end as their header says, those of floats in every mode with their exceptions among them; 4 end by the same trap with the core's one status; 4 use a system
   call that is not handed on (`clone`, `openat`, `futex`, `rt_sigaction`); 2 hold an instruction as data; 1 stores into `.rodata`, a trap here by its name; 4 are refused for D4.
-- twenty-three programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
+- twenty-six programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
   held to a length, `:lines`), a call that is its section's last instruction, whose callee reads the return address, and `mach-riscv64-edges`, thirteen checks
   one after another that no other program makes; and six that must trap by name: a function that returns elsewhere, a section whose last instruction goes on into
   bytes that are no code, a call to a place that is no function's, a store-conditional at an odd address, a store into the text, and one after `mprotect`.
@@ -28884,7 +28884,8 @@ judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others tra
   4,000 by chance, among them the rounded product taken away and results below the least normal number, mixed into four numbers held to rv64i's, and one sum
   that only the last bit kept in a shift rounds as it should. `mach-riscv64-flags` keeps exceptions across calls, a jump and a register as a C library's functions do, then takes
   `mach-riscv64-sweep.s`: every operation over the corners of both formats and by chance, each result and its exceptions mixed into four numbers; `mach-riscv64-modes` takes it in each of the five
-  modes, twenty numbers, all rv64i's. Three for `mprotect`: pages given back by parts, which passes, and a store and a `read` into what was taken away.
+  modes, twenty numbers, all rv64i's. Six for `mprotect`: pages given back by parts, by a mapping and by the heap, which passes, and what must trap: a store above what was given back, one that begins below the page, one after a
+  call whose number is read from memory, one above what is mapped anew, and a `read`.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
 successors swapped, a
@@ -28894,7 +28895,8 @@ tail call that forgets what its caller wants, a reservation of any size, an inte
 unwritten, a case copied, a jump to no function that comes back, an unaligned store-conditional, a store into the text; code
 mapped for writing not kept, an atomic store into `.rodata`, places taken for cases that are functions, a mapping over the text, a product
 rounded before the addition, a shift's last bit not kept; exceptions that a call forgets, too small judged before rounding, a quotient's remainder forgotten, exceptions kept where nothing
-reads them (the text's length), down taken for up, what is too great infinite in every mode, a zero sum positive when rounding down, frm not read; a page made read-only written, and those above one given back.
+reads them (the text's length), down taken for up, what is too great infinite in every mode, a zero sum positive when rounding down, frm not read; a page made read-only written, and those above one given back; a protection of nothing kept, a mapping and a heap's end that give nothing back, a call of an unknown number passed over, a store
+asked by its first byte alone, what is left above a mapping forgotten, and infinity by zero with a NaN added not invalid.
 
 **The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
 by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20
@@ -29184,7 +29186,7 @@ registers are empty, and the precision the control word asks for.
 - **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`). A system call
   leaves the address after it in RCX, and in R11 the flags, which have no defined value here.
 - **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped, a
-  bare number for 128 bits.
+  bare number for 128 bits, a register's part no known number (the program's length, `:lines`).
 
 What it found: the lower or upper half of 128 bits taken of a number that fits a slot, as if it stood in 16 bytes; DF, which was a flag and so had no value in a
 called function that copies a string; and `bsf` of 0 (CRS23-A7-B2). **Eight more changes to the values of 128 bits went out again**: a review found

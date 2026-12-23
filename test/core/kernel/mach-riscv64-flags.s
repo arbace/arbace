@@ -50,6 +50,25 @@ _start:	li	s4, 1
 	bnez	s1, 1b
 	li	t0, 0x08429		# 1/3, 1/2, 1/1, 1/0
 	bne	s2, t0, fail
+	li	s4, 8			# infinity by zero is invalid though a quiet NaN is added
+	li	t0, 0x7ff0000000000000
+	fmv.d.x	fa0, t0
+	fmv.d.x	fa1, zero
+	li	t0, 0x7ff8000000000000
+	fmv.d.x	fa2, t0
+	fsflags	zero
+	fmadd.d	fa3, fa0, fa1, fa2
+	fsflags	a0, zero
+	li	t0, 16
+	bne	a0, t0, fail
+	li	t1, 0x7f800000
+	fmv.w.x	fa0, t1
+	fmv.w.x	fa1, zero
+	li	t1, 0x7fc00000
+	fmv.w.x	fa2, t1
+	fnmsub.s	fa3, fa1, fa0, fa2
+	fsflags	a0, zero
+	bne	a0, t0, fail
 	call	sweep
 	li	a0, 0
 	li	a7, 93
