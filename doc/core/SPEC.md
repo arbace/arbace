@@ -26279,7 +26279,8 @@ reads no accessor, CR8-T8), which the count shows function by function.
   functions; ELSEWHERE the unit left elsewhere and the functions jsi's machine ran (`AOTCounts`, Static and Dynamic: the controls
   `js-static` and `js-dynamic` run a script no package compiled, known at build or made at run time, and must find 2 elsewhere).
 - (b) Each piece (a region entered later, a wait's resumption) counted: a generator's resumption is no new function.
-- *Recommended: (a).* The record holds the set of functions not entered too, not their number alone (`:js-missed`, the facts' `missed
+- *Recommended: (a).* The record holds the set of functions not entered too, not their number alone (`:js-missed`, and since
+  mc-bound-sets-1222 Scheme's and OCaml's `:scheme-missed` and `:ocaml-missed`, trio's and quartet's; the facts' `missed
   js`; the review of mc-bound-js, M2). No function of trio's or quartet's has a later piece (no `codeN_k`), so the rule that the
   first piece marks the entry is exercised by no row: a function long enough to be split would need new rows and expectations,
   not added here.
@@ -26332,7 +26333,11 @@ reads no accessor, CR8-T8), which the count shows function by function.
   functions not entered) for Scheme, OCaml and JavaScript; compiled.edn holds JavaScript's, trio `[15 16 17 18 34 96 107 123]`,
   quartet `[]`, so a package that marks each entry at another function's index (the reviewer's V2) fails though the count is the
   same; the control `js-shifted` (trio's facts with that set shifted by one) differs on js's set alone. Scheme's and OCaml's sets
-  are in the facts, not yet held.
+  are held the same way (mc-bound-sets-1222): `:scheme-missed` and `:ocaml-missed`, trio's and quartet's, recorded from one
+  compiled run (trio: Scheme [23 24 25 26], OCaml [7 8 14 15]; quartet: Scheme [10 11], OCaml [22 26 27]), and the controls `scheme-shifted` and `ocaml-shifted` (that run's facts with the side's set
+  shifted by one), each differing on its own side's set alone. Duo's sets stay in the facts, not held: duo has no JavaScript side
+  and none of the set's controls (main's ask named trio and quartet), and the skip controls' own control rewrites duo's record line
+  by its order.
 - **Failing first at bd7133f45**: the base's mode compiled writes `count js -` and `js the lowered unit on corejs's evaluator (no
   target yet: mc-js-1222)`; against the record's `:js [124 132]` and `[27 27]` that is the control `js-evaluator`'s failure, and
   `skip-js` is the base's way run inside the new executable (JavaScript on corejs's evaluator, 1 elsewhere): both fail the judge.
