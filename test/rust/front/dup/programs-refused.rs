@@ -205,4 +205,4 @@ mod b { use a::f; fn f() {} } //~ E0255
 fn g() {} mod c { use g as h; fn h() {} fn g() {} } //~ E0255
 fn main() {}
 //# y_g05_plain_two
-mod a { pub fn s() {} } mod b { pub static s: u8 = 1; } use b::*; use a::*; fn q() {} fn q() {} fn main() { let s = 1; } //~ E0428
+mod a { pub fn s() {} } mod b { pub static s: u8 = 1; } use b::*; use a::*; fn q() {} fn q() {} fn main() { let s = 1; } //~ E0428 E0659
