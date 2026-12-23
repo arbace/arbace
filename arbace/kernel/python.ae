@@ -264,7 +264,8 @@
 
 (defn- analyse
   "The code object's control: {:n :specs :depth :row :low :succs}, each instruction's depth before it (unreachable code given
-  the least depth its constraints allow, CR11-P5), its handler row, the lowest stack position it changes, its successors."
+  the least depth its constraints allow, CR11-P5, one at which nothing changes the stack below its row's depth when there is one: a
+  handler's cleanup that nothing reaches is as deep as its row says and more, SPEC §32.60), its handler row, the lowest stack position it changes, its successors."
   [co]
   (let [code (:code co) n (count code) hs (:handlers co)
         _ (when-not (and (vector? code) (pos? n)) (refuse :shape "no instructions"))
@@ -286,11 +287,17 @@
                  (case (:shape s)
                    :copy arg :swap arg
                    (let [{:keys [pop peek]} (stack-of s arg)] (+ pop (reduce max 0 peek))))))
+        low-of (fn [i d]
+                 (let [[op arg] (nth code i) s (specs i)]
+                   (case (:shape s)
+                     :copy d :swap (- d arg) :for-iter (dec d)
+                     (- d (:pop (stack-of s arg))))))
         depth (int-array n -1)
         ok? (fn [i d tent]
               (and (< -1 i n) (>= d (need i)) (if-let [h (hrow i)] (>= d (nth h 3)) true)
                    (let [have (get tent i (let [x (aget depth i)] (when (>= x 0) x)))] (or (nil? have) (= have d)))))
-        walk (fn [start d0]
+        above? (fn [i d tent] (and (ok? i d tent) (if-let [h (hrow i)] (>= (low-of i d) (nth h 3)) true)))
+        walk (fn [start d0 ok?]
                ;; a worklist from start at depth d0: the depths it gives, or nil on a conflict
                (loop [tent {start d0} work [start]]
                  (if (empty? work)
@@ -303,18 +310,15 @@
                                                          :else [(assoc t j dj) (conj w j) false]))
                                                  [tent work false] (succs i d))]
                      (when-not bad (recur tent work))))))]
-    (if-let [t (and (ok? 0 0 {}) (walk 0 0))]
+    (if-let [t (and (ok? 0 0 {}) (walk 0 0 ok?))]
       (doseq [[i d] t] (aset depth i (int d)))
       (refuse :depth "the stack's depths conflict (arbace.python.ir/verify)"))
     (doseq [i (range n) :when (neg? (aget depth i))]
-      (if-let [t (some (fn [d] (when (ok? i d {}) (walk i d))) (range 0 64))]
+      (if-let [t (some (fn [ok?] (some (fn [d] (when (ok? i d {}) (walk i d ok?))) (range 0 64))) [above? ok?])]
         (doseq [[j d] t] (aset depth j (int d)))
         (refuse :unreachable "unreachable code at " i " has no depth its constraints allow")))
     (let [low (int-array n)]
-      (doseq [i (range n) :let [[op arg] (nth code i) s (specs i) d (aget depth i)]]
-        (aset low i (int (case (:shape s)
-                           :copy d :swap (- d arg) :for-iter (dec d)
-                           (- d (:pop (stack-of s arg)))))))
+      (doseq [i (range n)] (aset low i (int (low-of i (aget depth i)))))
       {:n n :code code :hs hs :specs specs :depth depth :row row :low low :hrow hrow :lasti? lasti? :succs succs})))
 
 (defn- pieces

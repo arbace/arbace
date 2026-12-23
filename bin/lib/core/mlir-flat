@@ -11,7 +11,7 @@
 #                                evaluator, each program's functions as machine code of the host's ISA (arbace.kernel.native),
 #                                its verdict, output and status those of the evaluator
 #   mlir-flat sample             the fixture and the controls: test/core/kernel/mlir-flat-sample.list on the evaluator, its
-#                                controls' mutants (each must be rejected)
+#                                controls' mutants (each must be rejected), then the diff check (SPEC §35.14)
 #   mlir-flat emit LIST [ISA ...]  the runs of LIST built and emitted as machine code (arbace.kernel.native emit, its flags
 #                                MLIR_FLAT_EMIT_FLAGS) for each ISA (default amd64 arm64), each image through the loader's
 #                                check (flatrun --native-check), not run: a row a function refused (ISA RUN FUNCTION WHY) in
@@ -22,6 +22,10 @@
 #                                reached wrongly faults or changes a lane: the review's F2); then each control of
 #                                mlir-flat-native-controls.list (FLAG ISA CORPUS FILE WANT: emit's flag that breaks a rule, under
 #                                which the ISA's emission must refuse exactly WANT, FUNCTION: WHY lines joined by `; `)
+#   mlir-flat diff-check         the diff check alone (sample's last part; SPEC §35.14)
+#   mlir-flat diff FAMILY SEED N [B]  random modules of arbace.kernel.mlirdiff's FAMILY (seeds SEED..SEED+N-1, B to a file, 25)
+#                                each run by mliri, its output made the module's CHECK lines, then run on the evaluator, held to
+#                                them, and natively, held to the evaluator's (SPEC §35.14); WORK/diff/FAMILY-SEED
 # Environment: REPR_MLIR_SRC mlir/test at the pin (default: the main checkout's), MLIR_FLAT_WORK (default .tmp/core-mlirflat),
 # MLIR_FLAT_BUDGET a run's seconds (120).
 # Memory (emit, emit-sample): an emission of a linked program (a unit of 15-20 MB, musl's closure in it) is one stage-0 process;
@@ -44,6 +48,49 @@ corpora() {
   grep -v '^#\|^$' "$root/test/mlir/synth/files.txt" | sed 's/^/synth\t/'
 }
 flat() { (cd "$root" && arbace_tool -m arbace.kernel.mlirflat "$@"); }
+check_lines() { # mliri's output on stdin as a module's CHECK lines, whole lines, in order (printMemref's `[[` is FileCheck's, a
+  # regex of its own; its base address the runtime's, any)
+  LC_ALL=C awk '{gsub(/\[\[/, "{{\\[\\[}}"); sub(/base@ = 0x[0-9a-f]+/, "base@ = {{0x[0-9a-f]+}}")} NR > 1 && $0 == "" {print "// CHECK-EMPTY:"; next} NR == 1 {print "// CHECK: " $0; next} {print "// CHECK-NEXT: " $0}'
+}
+mliri_runs() { # LIST DIR: LIST's files (@PATH lines) prepared by mliri's harness into DIR; the driver's path printed
+  local mexe; mexe=$("$root/bin/repr-mlir" eval build) || return 1
+  mkdir -p "$2/gen"
+  (cd "$root" && arbace_tool -m arbace.mlir.mliri prepare "$1" "$2/no-src" "$2" "$2/no-controls.edn") > "$2/prepare.log" 2>&1 || { echo "   BAD mliri's prepare: $(tail -1 "$2/prepare.log")" >&2; return 1; }
+  echo "$mexe"
+}
+diff_check() { # the seeds of mlir-flat-diff.list (SPEC §35.14): each regenerated as recorded and read round, mliri's output its
+  # CHECK lines, and mliri under the seed's mutant (MLIRI_MUTANT) told from them; the evaluator's side is the sample's
+  local d=$work/diff-check rc=0 fam seed op f mexe id name args
+  rm -rf "$d"; mkdir -p "$d/gen"; : > "$d/files"
+  while read -r fam seed op; do
+    f=test/core/kernel/mlir-flat/diff-$fam-$seed.mlir
+    if ! (cd "$root" && arbace_tool -m arbace.kernel.mlirdiff gen "$fam" "$seed" 1 "$d/gen") > "$d/gen.log" 2>&1; then echo "   FAIL diff-check $fam $seed: $(tail -1 "$d/gen.log")"; rc=1
+    elif sed '/^\/\/ CHECK/,$d' "$root/$f" | cmp -s - "$d/gen/$fam-$seed.mlir"; then echo "   ok   diff-check $fam $seed: the generator's text as recorded, read round"
+    else echo "   FAIL diff-check $fam $seed: the generator's text is not $f's"; rc=1; fi
+    printf '@%s\n' "$f" >> "$d/files"; printf '%s\t%s\n' "$(printf '%s' "$f" | sed 's|/|__|g; s|\.mlir$||')" "$op" >> "$d/ops"
+  done < <(grep -v '^#' "$root/test/core/kernel/mlir-flat-diff.list")
+  mexe=$(mliri_runs "$d/files" "$d/mliri") || return 1
+  # a row of mliri's runs a seed (a656's R4): prepare drops a file it cannot read and still ends 0
+  if [ "$(wc -l < "$d/mliri/runs.tsv")" != "$(wc -l < "$d/files")" ]; then echo "   FAIL diff-check: $(wc -l < "$d/files") seeds, $(wc -l < "$d/mliri/runs.tsv") run by mliri"; rc=1
+  else echo "   ok   diff-check: $(wc -l < "$d/files") seeds, each run by mliri"; fi
+  # its control: a seed mliri cannot read beside them must be missed by the count
+  printf 'func.func @main( {\n' > "$d/unread.mlir"; { cat "$d/files"; printf '@%s\n' "$d/unread.mlir"; } > "$d/files-ctl"
+  if mliri_runs "$d/files-ctl" "$d/mliri-ctl" > /dev/null && [ "$(wc -l < "$d/mliri-ctl/runs.tsv")" != "$(wc -l < "$d/files-ctl")" ]
+  then echo "   ok   diff-check control: an unreadable seed told by the count"
+  else echo "   FAIL diff-check control: an unreadable seed not told by the count"; rc=1; fi
+  rm -rf "$d/mliri-ctl"
+  while IFS=$'\t' read -r id name args; do
+    f=$(printf '%s' "${id%%#*}" | sed 's/^@//'); op=$(awk -F'\t' -v n="$name" '$1 == n {print $2}' "$d/ops")
+    # shellcheck disable=SC2086
+    timeout 60 "$mexe" run $args "$d/mliri/gen/$name.mlir" < /dev/null 2> "$d/err" | check_lines > "$d/$name.check"
+    # shellcheck disable=SC2086
+    MLIRI_MUTANT=$op timeout 60 "$mexe" run $args "$d/mliri/gen/$name.mlir" < /dev/null 2> "$d/err" | check_lines > "$d/$name.broken"
+    if ! sed -n '/^\/\/ CHECK/,$p' "$root/$f" | cmp -s - "$d/$name.check"; then echo "   FAIL diff-check $f: mliri's output is not its CHECK lines"; rc=1
+    elif cmp -s "$d/$name.check" "$d/$name.broken"; then echo "   FAIL diff-check $f: mliri under its mutant $op not told from its CHECK lines"; rc=1
+    else echo "   ok   diff-check $f: mliri's output its CHECK lines; under its mutant $op, not"; fi
+  done < "$d/mliri/runs.tsv"
+  return $rc
+}
 run_all() { # DIR SUFFIX [MODE]: each program of DIR/runs on the evaluator (or ci), its output beside it
   local d=$1 sfx=$2 mode=${3:-} f b st
   for f in "$d"/runs/*.nodes; do
@@ -135,6 +182,16 @@ case ${1:-} in
       if [ "$st" = "$(cat "$d/runs/$b.code")" ] && cmp -s "$d/runs/$b.out" "$d/runs/$b.native.out" && [ "$m" = native ]; then
         echo "   ok   run $hisa $b: natively as the evaluator (status $st), $n functions native, main native"
       else echo "   FAIL run $hisa $b: native status $st, main ${m:-not native}, the evaluator's $(cat "$d/runs/$b.code"): $(diff "$d/runs/$b.out" "$d/runs/$b.native.out" | head -3 | tr '\n' ' ') $(head -2 "$d/runs/$b.native.err" | tr '\n' ' ')"; rc=1; fi
+      # the diff check's seed (mlir-flat-diff.list, SPEC §35.14): its image with a wrong template in @k, which must be told
+      case $b in *_mlir-flat_diff-*)
+        if (cd "$root" && arbace_tool -m arbace.kernel.native mutate semantic@k "$d/$hisa/$b.img" "$d/$hisa/$b.semantic.img") > "$d/$hisa/$b.semantic.log" 2>&1; then
+          (cd "$d" && timeout "${MLIR_FLAT_BUDGET:-120}" "$exe" --native "$d/$hisa/$b.semantic.img" "$d/runs/$b.core" < /dev/null > "$d/runs/$b.semantic.out" 2> "$d/runs/$b.semantic.err"); st=$?
+          # told: the image runs to 0 and prints another output (a656's R5: a crash or a load's refusal is no telling)
+          if [ "$st" != 0 ] || cmp -s "$d/runs/$b.out" "$d/runs/$b.semantic.out"; then echo "   FAIL control $b: a wrong template in @k not told (status $st)"; rc=1
+          else echo "   ok   control $b: a wrong template in @k told (status $st)"; fi
+        else echo "   FAIL control $b: no wrong template planted: $(tail -1 "$d/$hisa/$b.semantic.log")"; rc=1; fi
+        rm -f "$d/$hisa/$b.semantic.img" ;;
+      esac
       rm -f "$d/$hisa/$b.img"
     done
     # the controls: emit's flag that breaks a rule, the run's emission for the ISA then refusing exactly the functions named
@@ -168,6 +225,30 @@ case ${1:-} in
       elif [ "$m" = attr ] && grep -q '^   BAD .* built.*(expected attr)' "$dm/judge.log"; then echo "   ok   control $m: $f lowered, the judge says so"
       else echo "   FAIL control $m: rejected, not by the CHECK lines"; cat "$dm/judge.log"; rc=1; fi
     done < <(grep -v '^#' "$root/test/core/kernel/mlir-flat-controls.list")
+    diff_check || rc=1
     exit $rc ;;
+  diff-check) diff_check; exit $? ;;
+  diff)
+    # FAMILY SEED N [B]: random modules (arbace.kernel.mlirdiff), B to a file (25), run by mliri, then, held to mliri's output, by
+    # the evaluator and natively (the images and their sealed copies removed once compared: 50 MB and 30 MB each)
+    fam=$2 seed=$3 n=$4 b=${5:-25}; d=$work/diff/$fam-$seed; rm -rf "$d"; mkdir -p "$d/gen" "$d/mliri/gen" "$d/mliri/out" "$d/checked"
+    t0=$(date +%s); st=0
+    (cd "$root" && arbace_tool -m arbace.kernel.mlirdiff gen "$fam" "$seed" "$n" "$d/gen" "$b") || st=1
+    # mliri: its harness's prepare, its driver
+    mexe=$(mliri_runs "$d/gen/list" "$d/mliri") || exit 1
+    : > "$d/list"
+    while IFS=$'\t' read -r id name args; do
+      b=$d/mliri/out/$name rc=0
+      # shellcheck disable=SC2086
+      timeout "${MLIRI_TIMEOUT:-60}" "$mexe" run $args "$d/mliri/gen/$name.mlir" < /dev/null > "$b.out" 2> "$b.err" || rc=$?
+      f=$d/gen/${name##*__}.mlir
+      if [ "$rc" != 0 ]; then echo "   MLIRI $name: status $rc: $(head -c 300 "$b.err" | tr '\n' ' ')"; st=1; continue; fi
+      { cat "$f"; check_lines < "$b.out"; } > "$d/checked/${name##*__}.mlir"
+      printf 'own\t@%s\n' "${d#"$root"/}/checked/${name##*__}.mlir" >> "$d/list"
+    done < "$d/mliri/runs.tsv"
+    MLIR_FLAT_WORK=$d/flat "$0" run "$d/list" native > "$d/flat.log" 2>&1 || st=1; rm -f "$d"/flat/run/runs/*.img "$d"/flat/run/runs/*.bin
+    grep '^   BAD\|^   refused\|THROW' "$d/flat.log"
+    echo "mlir-flat diff $fam $seed $n: $(grep -c . "$d/list") run by mliri, $(grep -c '^   ok ' "$d/flat.log") as mliri's on the evaluator, $(grep -c '^   BAD native' "$d/flat.log") native not the evaluator's, $(grep -c '^   BAD .*:fail recorded' "$d/flat.log") not mliri's, $(grep -c '^   refused' "$d/flat.log") refused; $(( $(date +%s) - t0 )) s"
+    exit $st ;;
   *) sed -n '2,/^set -/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac
