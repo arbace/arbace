@@ -2860,7 +2860,7 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
     bin/lib/repr-c/gcc-macros with the pinned gcc and g++ 15.2.0 (Alpine 15.2.0-r9, the oracle tier's, never at check time);
     Alpine's own `_FORTIFY_SOURCE` 2 from `-O1` up is left out (host's `alpine-macros`; GCC's gcc defines none, as main
     ruled, not ruled by the user), and its baseline holds Alpine's default `-fPIE`'s `__PIE__`;
-  - *modelled for the builder*: `-fgnu89-inline` and `-fno-gnu89-inline` (as main ruled, not ruled by the user): their macros
+  - *modelled for the builder*: `-fgnu89-inline` and `-fno-gnu89-inline` (built as recommended, not ruled by the user): their macros
     (`__GNUC_GNU_INLINE__` or `__GNUC_STDC_INLINE__`) and the unit's `:gnu89-inline`, which arbace.c.build's `inline-only`
     takes over the standard's default (an `extern inline` definition emits no body); `-fcommon` and `-fno-common`, the unit's
     `:common` (crops-silent-2-1223);
@@ -2886,9 +2886,27 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   are not gcc's, and an option of C's alone taken, as gcc warns and ignores it (and the other way round). C++'s run lists
   (bin/lib/cppi/lists.bash's `cppi_opts`) still keep only their named options and drop the rest on both sides: not yet judged
   by the table.
+- **The allow-list after a300's review** (c-options-1223; each built as recommended, not ruled by the user): an alias has its target's
+  verdict, read from gcc's own Alias records (test/c/gcc-options.edn's ALIAS column: `--optimize` is `-O`, `--pedantic` is
+  `-Wpedantic`, `-freg-struct-return` is `-fno-pcc-struct-return` by NegativeAlias), and file-config reads it as its target. A
+  row never takes or models a spelling gcc's records lack (`-fno-trivial-auto-var-init`, an error of gcc 15). Under
+  `-pedantic-errors` a pedwarn's `-Wno-` (`-Wno-pedantic`, `-Wno-vla`, `-Wno-long-long`, ... host's `pedwarn-warnings`: the
+  options of the pedwarns of gcc's C front end and libcpp that are on by default or by `-pedantic`) takes an error away and is
+  refused; alone it is a warning's; no corpus gives one, so the dg route and the run route refuse it alike. For C++,
+  g++'s errors by default turned off (`-Wno-narrowing`, `-Wno-changes-meaning`, `-Wno-template-body`,
+  `-Wno-delete-incomplete`) are refused, `-I-` is refused as for C, and an option modelled by gcc's macros is refused by
+  name until C++'s route applies the macros (c-options-cpp-1223). Two ISA options on one line (ix86_isa_flags' records,
+  `-march=`) are refused by name unless gcc's `-dM` measured that pair (a key of gcc-macros.edn's :checked): the deltas
+  measured alone do not add up (`-mavx2 -mno-avx` keeps neither `__AVX2__` nor `__AVX__` in gcc). `-ftrapv` and `-fwrapv`:
+  the last wins (opts.cc 3357-3365), and a later `-fno-strict-overflow` clears `-ftrapv`. `-ffp-contract=` is taken: the
+  judge is `-O0`'s, which fuses nothing. The run route's read ends with the judge's own `-O0` (arbace.c.run's
+  `run-options`, nodes-list and cf2g's compile-list), so a file whose options say `-O2` is read without `__OPTIMIZE__` as
+  gcc's judge compiles it; the dg route keeps the file's level. C++'s gen-file takes each family's last spelling too.
+  `bin/repr-c gcc-options --check` extracts the option files afresh from the pinned tarball each time, and is the oracle
+  tier's step c-gcc-options.
 - **Two former false passes, now refusals** (c-options-1223's record rows): torture-execute/eeprof-1.c (`-finstrument-functions`:
   the option was dropped on both sides, gcc's code and ci's both abort, status 134, where the test means exit 0 with its option;
-  the reference, given the option now, ends 0, and the file stays refused by name, as main ruled, not ruled by the user) and
+  the reference, given the option now, ends 0, and the file stays refused by name, built as recommended, not ruled by the user) and
   torture-execute/pr39501.c (`-ffast-math`, dropped on both sides).
 - **`-funsigned-bitfields` is modelled** (F1, crops-silent-2-1223, modelled rather than refused as built as recommended, not ruled by
   the user; `-fno-signed-bitfields` its other spelling, the last of it and

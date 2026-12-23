@@ -1647,6 +1647,65 @@
       (is (nil? (refusal ["-DX=1" "-fno-exceptions" "-fstrict-enums"]))))
     (.delete f)))
 
+(deftest option-review-a300
+  ;; c-options-1223, a300's review of D2-D6 (main's rulings, built as recommended, not ruled by the user)
+  (let [v (fn ([o] (let [r (host/option-verdict o)] [(:verdict r) (:rule r)]))
+              ([o lang] (let [r (host/option-verdict o lang)] [(:verdict r) (:rule r)])))
+        fc #(host/file-config % "gnu23")]
+    ;; F1: an alias has its target's verdict, read from the table's Alias record (common.opt's --optimize Alias(O), --pedantic
+    ;; Alias(Wpedantic), c.opt's -fhandle-exceptions Alias(fexceptions)); file-config reads it as its target
+    (is (= [:modelled :file-config] (v "--optimize")))
+    (is (= [:modelled :modelled] (v "--pedantic")))
+    (is (= [:modelled :modelled] (v "-fno-handle-exceptions" :cpp)) "-fno-exceptions's")
+    (is (= ["-O"] (:args (fc ["--optimize"]))))
+    (is (= "#undef __NO_INLINE__\n#define __OPTIMIZE__ 1\n" (:pre (fc ["--optimize"]))))
+    (is (= :warn (:pedantic (fc ["--pedantic"]))))
+    ;; F2: a -Wno- that takes an error away under -pedantic-errors (a pedwarn's option: c/*.cc, c-family, libcpp) is refused
+    ;; with it; alone, a warning's; C++'s errors by default (g++'s permerrors) refused by name
+    (doseq [o ["-Wno-pedantic" "-Wno-long-long" "-Wno-vla" "-Wno-pointer-arith" "-Wno-overlength-strings"
+               "-Wno-declaration-after-statement"]]
+      (is (= [o] (:unsupported (fc ["-pedantic-errors" o]))) o)
+      (is (= [] (:unsupported (fc [o]))) o))
+    (doseq [o ["-Wno-narrowing" "-Wno-changes-meaning" "-Wno-template-body"]]
+      (is (= [:refused :status] (v o :cpp)) o))
+    ;; F3: what changes __BIGGEST_ALIGNMENT__ is refused; -ffp-contract= is taken (the judge is -O0's, which fuses nothing)
+    (doseq [o ["-mavx" "-mfma" "-march=x86-64-v3"]] (is (= [:refused :align] (v o)) o))
+    (is (= [:taken :T-O] (v "-ffp-contract=fast")))
+    ;; F4: two ISA options on one line are refused unless gcc-macros.edn measured the pair
+    (is (= ["-mavx2" "-mno-avx"] (:unsupported (fc ["-mavx2" "-mno-avx"]))))
+    (is (= ["-msse3" "-mno-mmx"] (:unsupported (fc ["-msse3" "-mno-mmx"]))))
+    (is (= [] (:unsupported (fc ["-mno-mmx"]))) "one alone: its own measure")
+    ;; a rule never takes a spelling gcc's records lack (gcc 15 errors on -fno-trivial-auto-var-init)
+    (is (= [:refused :no-option] (v "-fno-trivial-auto-var-init")))
+    ;; -ftrapv and -fwrapv: the last wins (opts.cc 3357-3365), and -fno-strict-overflow clears -ftrapv
+    (is (= ["-fwrapv"] (:args (fc ["-ftrapv" "-fwrapv"]))))
+    (is (= ["-ftrapv"] (:args (fc ["-fwrapv" "-ftrapv"]))))
+    (is (= ["-fno-strict-overflow"] (:args (fc ["-ftrapv" "-fno-strict-overflow"]))))
+    ;; -I- is refused for C++ too; a :macros option is refused by name for C++ until its route applies it (c-options-cpp-1223)
+    (is (= [:refused :include] (v "-I-" :cpp)))
+    (is (= [:refused :macros-cpp] (v "-pthread" :cpp)))
+    (is (= [:modelled :macros] (v "-pthread" :c)))
+    ;; F5: the reference's judge is `gcc ARGS ... -O0`, so the run route's options end in the same -O0 (the last spelling)
+    (let [ro (resolve (quote arbace.c.run/run-options))]
+      (is ro "arbace.c.run/run-options")
+      (when ro (is (= "" (:pre (fc (ro ["-std=gnu23" "-O2"])))))))
+    (let [w (str (System/getProperty "user.dir") "/.tmp/ci-judge-test-a300")
+          h (host/load-host "test/c/host")]
+      (.mkdirs (java.io.File. w))
+      (spit (str w "/o.c") "#ifdef __OPTIMIZE__\n#error the judge is -O0's\n#endif\nint main (void) { return 0; }\n")
+      (is (not= :ok (:status (run/read-unit h ["-std=gnu23" "-O2"] w "o.c"))) "the dg route's read: -O2's __OPTIMIZE__")
+      (when-let [ro (resolve (quote arbace.c.run/run-options))]
+        (is (= :ok (:status (run/read-unit h (ro ["-std=gnu23" "-O2"]) w "o.c"))) "-O2 then the judge's -O0: no __OPTIMIZE__"))))
+  ;; gen-file takes the last spelling of a family (D3), as file-config does
+  (let [f (java.io.File/createTempFile "judge-a300" ".cpp" (java.io.File. (str (System/getProperty "user.dir") "/.tmp")))]
+    (spit f "int main() { return 0; }\n")
+    (let [gen (requiring-resolve 'arbace.cpp.codegen/gen-file)
+          refusal (fn [args] (try (gen (.getPath f) "c++17" args) nil
+                                  (catch Exception e [(:codegen/refused (ex-data e)) (.getMessage e)])))]
+      (is (nil? (refusal ["-mfpmath=387" "-mfpmath=sse"])) "the last -mfpmath= wins")
+      (is (= :option (first (refusal ["-mfpmath=sse" "-mfpmath=387"])))))
+    (.delete f)))
+
 (deftest option-families-and-arity
   ;; c-options-1223, D3: gcc's options of one variable, the last spelling wins; a Separate option takes its next word
   (let [fc #(host/file-config % "gnu23")]
