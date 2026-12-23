@@ -159,7 +159,7 @@ class Gen:
         return "s_p"
 
     def newobj(self, d):
-        if self.sup:  # an object made by the arguments of its own constructor's super(...) never ends, before any tick
+        if self.sup:  # an object made by its own initializers, or by its constructor's super(...), never ends, before any tick
             return "s_p"
         t = self.ch(["C0", "C1", "C2"])
         return "new %s(%s)" % (t, ", ".join(self.ex(x, d - 1) for x in self.ch([["int"], ["int", "long"]])))
@@ -693,11 +693,13 @@ class Gen:
                 out += ["    int x = %s;" % self.lit("int"), "    long y = t_l(%d, %s);" % (self.k(), self.lit("long")), "    byte w = %s;" % self.lit("byte"),
                         "    double g = %s;" % self.lit("double"), "    String n = %s;" % self.lit("String")]
             self.env = list(flds)
+            self.sup = True
             if self.p(.5):
                 self.f("instance-initializer")
                 out += ["    { %s }" % self.effect(2), "    { tr(\"%s{}\"); }" % c]
             own = "int o%s = %s;" % (c, self.e("int", 2))
             out.append("    " + own)
+            self.sup = False
             self.env = [V("a", "int", True, False)]
             out.append("    %s(int a) {" % c)
             self.sup = True

@@ -15,7 +15,12 @@
             [arbace.j2g.model :as m]
             [j2g.check :as check]))
 
-(def java-dir "test/j2g/fixtures/java")
+(def ^:dynamic *fixtures*
+  "The fixtures' directory: NAME.ae, and java/NAME.out beside the Java. With --fixtures DIR another's (bin/core-kernel java-diff
+  --small: random programs), which has no known differences, and whose world has a few functional interfaces more."
+  "test/j2g/fixtures")
+(defn- java-dir [] (str *fixtures* "/java"))
+(defn- own? [] (= "test/j2g/fixtures" *fixtures*))
 (def known-file "test/j2g/order-known.edn")
 
 (defn- off "A rule that answers false." [_] (constantly false))
@@ -64,13 +69,13 @@
    :FxCopied {:class "FxOrderOperands" :vars {#'c/own-temporary? off} :steps [] :copies true}})
 
 (defn- names []
-  (sort (for [^java.io.File f (.listFiles (io/file java-dir)) :when (str/ends-with? (.getName f) ".out")]
+  (sort (for [^java.io.File f (.listFiles (io/file (java-dir))) :when (str/ends-with? (.getName f) ".out")]
           (str/replace (.getName f) ".out" ""))))
 
 (defn- cases-of
   "The recorded steps of fixture cn, of its copy under the name `as`."
   [cn as]
-  (for [l (str/split (slurp (str java-dir "/" cn ".out")) #"\n")
+  (for [l (str/split (slurp (str (java-dir) "/" cn ".out")) #"\n")
         :let [[n v] (str/split l #"\t" 2)]]
     {:op :static :class (str "j2g.fixtures." as) :name n :sig [] :src (str "(" as "/" n ")")
      :result {:type "java.lang.String" :value v}}))
@@ -107,9 +112,11 @@
   (let [in (str dir "/in")]
     (doseq [[cn as] (concat base copies)]
       (io/make-parents (io/file in as))
-      (spit (str in "/" as ".ae") (str/replace (slurp (str "test/j2g/fixtures/" cn ".ae")) cn as)))
+      (spit (str in "/" as ".ae") (str/replace (slurp (str *fixtures* "/" cn ".ae")) cn as)))
     ;; and what a for-each over an Iterable needs
-    (doseq [f ["java/lang/Iterable" "java/util/Iterator" "java/util/function/Consumer"]]
+    (doseq [f (cond-> ["java/lang/Iterable" "java/util/Iterator" "java/util/function/Consumer"]
+                (not (own?)) (into (map #(str "java/util/function/" %)
+                                        ["IntSupplier" "IntFunction" "Function" "BiFunction" "ToIntFunction" "ToLongFunction"])))]
       (io/make-parents (io/file in (str "jdk/" f)))
       (spit (str in "/jdk/" f ".ae") (slurp (str "jdk/forms/" f ".ae"))))
     (when (seq copies) (plant!))
@@ -123,10 +130,21 @@
                                  (check/sh "rm" "-rf" (str f))))
                              (check/write-program! prog-dir cases))))))
 
+(defn- answers
+  "The program's output as java-diff's judge reads it: == CLASS, and a line a step, its answer or what it threw."
+  [out {:keys [cases]}]
+  (let [got (into {} (for [l (str/split-lines out) :when (str/starts-with? l "@@j2g ")] (let [r (check/decode-line l)] [(:i r) r])))]
+    (doseq [[cn cs] (group-by #(second (re-find #"^\(([^/]+)/" (:src %))) cases)]
+      (println (str "== " cn))
+      (doseq [s cs :let [g (get got (:i s)) v (:value (:result g))]]
+        (cond (string? v) (println (str (:name s) "\t" v))
+              g (println (str "threw: " (:name s) " " (pr-str (dissoc g :i))))
+              :else nil)))))
+
 (defn- judge
   "The program's output against the records: the number of failures."
   [dir out {:keys [copies cases]}]
-  (let [known (if (.exists (io/file known-file)) (check/read-expected known-file) {})
+  (let [known (if (and (own?) (.exists (io/file known-file))) (check/read-expected known-file) {})
         got (into {} (for [l (str/split-lines out) :when (str/starts-with? l "@@j2g ")]
                        (let [r (check/decode-line l)] [(:i r) r])))
         value (fn [s] (let [g (get got (:i s))] (or (:value (:result g)) (dissoc g :i))))
@@ -156,9 +174,13 @@
     @bad))
 
 (defn -main [cmd dir & args]
+  ;; the core's bodies in j2g's place, for the classes J2G_CORE names
+  (when (and (= cmd "translate") (System/getenv "J2G_CORE")) (require 'arbace.kernel.javaemit-j2g))
+  (alter-var-root #'*fixtures* #(or (second (drop-while (fn [a] (not= a "--fixtures")) args)) %))
   (let [s (steps (some #{"--controls"} args))
         bad (case cmd
               "translate" (do (translate! dir s) 0)
+              "answers" (do (answers (slurp (str dir "/out.txt")) s) 0)
               "judge" (judge dir (slurp (str dir "/out.txt")) s))]
     (shutdown-agents)
     (System/exit (if (zero? bad) 0 1))))
