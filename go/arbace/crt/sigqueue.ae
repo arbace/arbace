@@ -1,0 +1,155 @@
+;; crt: the queued signals (mach-signals-1223). Linux keeps a queue for the process and one for each thread (struct sigpending: a list and
+;; a set): a standard signal pending there drops a second one, a real-time signal (32 to 64) is queued each time it is sent, with its own
+;; siginfo, and taken in the order sent (kernel/signal.c: __send_signal_locked, legacy_queue, collect_signal). RLIMIT_SIGPENDING bounds them.
+(in-ns 'go.arbace.crt) (go/file "sigqueue.go")
+
+(go/const "sigRTMin is the first real-time signal (the kernel's SIGRTMIN; musl's programs begin at 35), rlimitSigpending RLIMIT_SIGPENDING.\n"
+  [^{:val 32} sigRTMin 32]
+  [^{:val 11} rlimitSigpending 11])
+
+(go/type sigEnt "sigEnt is one queued signal with its siginfo: a real-time one, or a standard one sent with a siginfo of its own
+(rt_sigqueueinfo, rt_tgsigqueueinfo). lost is one the limit left without its siginfo (admit), that Linux only marks in the set.
+"
+  (struct
+    ^{:tag int} sig
+    ^{:tag int32} code
+    ^{:tag (array 4 uint64)} info
+    ^{:tag bool} lost))
+
+(go/method sigQueued "sigQueued is how many signals are queued for the program, the process's and each thread's, its running vfork children's too:
+what RLIMIT_SIGPENDING bounds (Linux counts the user's, all processes together: a named limit).
+" ^uint64 [^{:tag (* Sys)} s]
+  (let [n (conv uint64 0)
+        add (fn [^uint64 set ^{:tag (slice sigEnt)} ents]
+              (for [sig 1] (< sig sigRTMin) (inc! sig)
+                (when (!= (bit-and set (<< (conv uint64 1) (- sig 1))) 0)
+                  (inc! n)))
+              (range [_ e ents]
+                (cond
+                  (and (>= (.-sig e) sigRTMin) (not (.-lost e))) (inc! n)
+                  (and (< (.-sig e) sigRTMin) (.-lost e)) (dec! n))))
+        ^{:tag (slice (* process))} seen (zero (slice (* process)))
+        ;; the processes out of place, p and those it is a vfork child of, and what the threads waiting for them keep (forkState)
+        procs (fn [^{:tag (* process)} p]
+                (for [] (!= p nil) (set! p (.-up p))
+                  (range [_ o seen]
+                    (when (== o p)
+                      (return)))
+                  (set! seen (append seen p))
+                  (when (!= p (.-proc s))
+                    (add (.-pending p) (.-sigents p)))
+                  (when (!= (.-by p) nil)
+                    (add (.-own (.-by p)) (.-ownents (.-by p))))))
+        q (.-Sched s)]
+    (add (.-pending s) (.-sigents s))
+    (procs (.-proc s))
+    (when (== q nil)
+      (add (.-ownpend s) (.-ownents s))
+      (return n))
+    (add (.-sigpend (.-Cur q)) (.-sigents (.-Cur q)))
+    (procs (.procOf s (.-Cur q)))
+    (range [_ t (.-run q)]
+      (procs (.procOf s t))
+      (when (!= t (.-Cur q))
+        (add (.-sigpend t) (.-sigents t))))
+    (range [_ t (.-blocked q)]
+      (procs (.procOf s t))
+      (when (!= t (.-Cur q))
+        (add (.-sigpend t) (.-sigents t))))
+    (return n)))
+
+(go/method admit "admit is what a signal about to be sent carries (its si_code and its siginfo from byte 16 on, info's or sender's), and what
+RLIMIT_SIGPENDING does with it, as __send_signal_locked: nothing below the limit; at it a real-time signal is refused, EAGAIN, unless
+kill sends it (SI_USER), and then, as a standard one a program sends with a negative si_code, it arrives without its siginfo (lost:
+SI_USER, no pid).
+" [^{:tag (* Sys)} s ^int sig ^int32 code ^{:tag (* (array 4 uint64))} info] :results [sigEnt int64]
+  (let [e (lit sigEnt :sig sig :code code :info (.sender s sig code))
+        lim (aget (aget (.-rlims s) rlimitSigpending) 0)]
+    (when (!= info nil)
+      (set! (.-info e) @info))
+    (when (or (== lim (bit-not (conv uint64 0))) (< (.sigQueued s) lim))
+      (return e 0))
+    (when (and (>= sig sigRTMin) (!= code 0))
+      (return e (- eAGAIN)))
+    (when (or (>= sig sigRTMin) (< code 0))
+      (return (lit sigEnt :sig sig :lost true) 0))
+    (return e 0)))
+
+(go/method enqueue "enqueue makes e pending in a queue (its set, its standard signals' si_codes, its entries): a standard signal pending there
+already is dropped, the first one's siginfo kept; a real-time one is queued behind those of its number, but a lost one only marked.
+given says that e has a siginfo of its own.
+" [^{:tag (* Sys)} s ^{:tag (* uint64)} pend ^{:tag (* (array 65 int32))} codes ^{:tag (* (slice sigEnt))} ents ^sigEnt e ^bool given]
+  (let [bit (<< (conv uint64 1) (- (.-sig e) 1))
+        there (!= (bit-and @pend bit) 0)]
+    (when (and there (or (< (.-sig e) sigRTMin) (.-lost e)))
+      (return))
+    (set! @pend bit-or bit)
+    (when (and (< (.-sig e) sigRTMin) (not given) (not (.-lost e)))
+      (aset @codes (.-sig e) (.-code e))
+      (return))
+    ;; a lost one before it is found no more once another is queued (collect_signal looks for an entry)
+    (range [i o @ents]
+      (when (and (== (.-sig o) (.-sig e)) (.-lost o))
+        (aset @ents i e)
+        (return)))
+    (set! @ents (append @ents e))))
+
+(go/method takeSig "takeSig takes the signal sig, pending in a queue, from it: its si_code and its siginfo from byte 16 on, the first sent; sig stays
+pending there while another of its number is queued (collect_signal).
+" [^{:tag (* Sys)} s ^{:tag (* uint64)} pend ^{:tag (* (array 65 int32))} codes ^{:tag (* (slice sigEnt))} ents ^int sig] :results [int32 (array 4 uint64)]
+  (let [bit (<< (conv uint64 1) (- sig 1))
+        at -1
+        more false]
+    (range [i e @ents]
+      (when (== (.-sig e) sig)
+        (if (< at 0)
+          (set! at i)
+          (set! more true))))
+    (when (not more)
+      (set! @pend bit-and-not bit))
+    (when (< at 0)
+      (return (aget @codes sig) (.sender s sig (aget @codes sig))))
+    (let [e (aget @ents at)
+          rest (make (slice sigEnt) 0 (len @ents))]
+      (set! rest (append rest (spread (subslice @ents _ at))))
+      (set! @ents (append rest (spread (subslice @ents (+ at 1)))))
+      (return (.-code e) (.-info e)))))
+
+(go/func dropSig "dropSig is ents without the signals of the set bit (discard).\n" ^{:tag (slice sigEnt)} [^{:tag (slice sigEnt)} ents ^uint64 bit]
+  (let [^{:tag (slice sigEnt)} out (zero (slice sigEnt))]
+    (range [_ e ents]
+      (when (== (bit-and (<< (conv uint64 1) (- (.-sig e) 1)) bit) 0)
+        (set! out (append out e))))
+    (return out)))
+
+(go/method sigInfoAt "sigInfoAt is a siginfo_t's si_code and its 32 bytes from 16 on (si_pid, si_uid and si_value, or what the code gives).
+" [^{:tag (* Sys)} s ^uint64 a] :results [int32 (array 4 uint64)]
+  (let [^{:tag (array 4 uint64)} info (zero (array 4 uint64))
+        code (conv int32 (.Load32 (.-M s) (+ a 8)))]
+    (range [i info]
+      (aset info i (.Load64 (.-M s) (+ a 16 (conv uint64 (* 8 i))))))
+    (return code info)))
+
+(go/const "syncSignals is the kernel's SYNCHRONOUS_MASK: SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV and SIGSYS, taken before the others of a queue.\n"
+  [^{:tag uint64 :val 1073743064} syncSignals 0x400004d8])
+
+(go/method takeNext "takeNext takes the signal of set that Linux's dequeue_signal takes next for the running thread: of the thread's own queue when it has
+one, else of the process's, in each a synchronous one first (next_signal), then the lowest; its si_code and its siginfo from byte 16
+on. 0 when none is pending.
+" [^{:tag (* Sys)} s ^uint64 set] :results [int int32 (array 4 uint64)]
+  (let [(values own codes ents) (.ownQ s nil)
+        ^{:tag (array 4 uint64)} none (zero (array 4 uint64))
+        next (fn ^int [^uint64 x]
+               (when (!= (bit-and x syncSignals) 0)
+                 (set! x bit-and syncSignals))
+               (for [sig 1] (<= sig 64) (inc! sig)
+                 (when (!= (bit-and x (<< (conv uint64 1) (- sig 1))) 0)
+                   (return sig)))
+               (return 0))]
+    (when [sig (next (bit-and @own set))] (> sig 0)
+      (let [(values code info) (.takeSig s own codes ents sig)]
+        (return sig code info)))
+    (when [sig (next (bit-and (.-pending s) set))] (> sig 0)
+      (let [(values code info) (.takeSig s (addr (.-pending s)) (addr (.-sigcode s)) (addr (.-sigents s)) sig)]
+        (return sig code info)))
+    (return 0 0 none)))

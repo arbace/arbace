@@ -21,7 +21,7 @@ typedef enum { g1 } A(8) L1, L2, L3 A(16); enum { g2 } A(8) k1 = g2, k2 = g2, *k
 typedef enum { h1 } [[gnu::aligned(8)]] M1, M2; enum { h2 } [[gnu::aligned(8)]] j1; struct S8 { char c; enum { h3 } [[gnu::aligned(8)]] m; char e; }; struct S9 { char c; enum { h4 } [[gnu::aligned(8)]] m:3; char e; };
 typedef int [[gnu::aligned(16)]] *N1, N2, N3 A(2); typedef enum { k4 } [[gnu::aligned(4)]] *N4; typedef enum { k5 } [[gnu::aligned(4)]] N5 A(1); enum N6 { k6 } [[gnu::packed]]; int [[gnu::aligned(16)]] fn1(void);
 struct T1 { char c; enum { k7 } [[gnu::aligned(16)]] *m; }; struct T2 { char c; enum { k8 = -1 } [[gnu::aligned(4)]] m:1, n:8; char d; }; struct T3 { char c; int [[gnu::aligned(1)]] m; }; struct T4 { char c; int [[gnu::packed]] m; };
-struct T5 { char c; int [[gnu::aligned(8)]] m A(2); }; A(16) struct T6 { char a; }; [[gnu::packed]] struct T7 { char a; int b; }; enum { k9 } [[gnu::aligned(16)]] j2, *j3; int q1 A(1), q2; extern int q3 A(1); extern int q3; extern int q4 A(2); extern int q4 A(1); [[gnu::aligned(1)]] int *q5; int [[gnu::aligned(16)]] q6 A(2); int q3 = 0, q4 = 0;
+struct T5 { char c; int [[gnu::aligned(8)]] m A(2); }; A(16) struct T6 { char a; }; [[gnu::packed]] struct T7 { char a; int b; }; enum { k9 } [[gnu::aligned(16)]] j2, *j3; int q1 A(1), q2; extern int q3 A(1); extern int q3; extern int q4 A(2); extern int q4 A(1); [[gnu::aligned(1)]] int *q5; int [[gnu::aligned(16)]] q6 A(2); int q3 = 0, q4 = 0; extern int q7 A(2); extern int q7 A(1);
 typedef enum { h5 } [[gnu::packed]] M3; typedef enum { h6 } P [[gnu::aligned(8)]] M4;
 enum E5 { e5 } A(8); enum { e6 } A(8) v6; enum { e7 } v7 A(8); static enum { e8 } A(2) v8;
 
@@ -86,7 +86,7 @@ int main(void) {
   AL(N1, 8); AL(N2, 16); AL(N3, 2); AL(typeof(*(N1)0), 16); AL(N4, 8); AL(N5, 1); AL(enum N6, 4); AL(typeof(fn1()), 16); AL(typeof(j2), 16); AL(typeof(j3), 8); AL(typeof(*j3), 16); AL(int [[gnu::aligned(16)]] *, 8);
   AL(struct T1, 8); AL(struct T2, 4); AL(struct T3, 1); AL(struct T4, 4); AL(struct T5, 8); AL(struct T6, 1); AL(struct T7, 4);
   want("C23's spelling on the type", sizeof(struct T1) * 1000000 + sizeof(struct T2) * 10000 + sizeof(struct T3) * 100 + sizeof(struct T5), 16040516);
-  want("__alignof__ of names", __alignof__(q1) * 100000 + __alignof__(q2) * 10000 + __alignof__(q3) * 1000 + __alignof__(q4) * 100 + __alignof__(q5) * 10 + __alignof__(q6), 144412);
+  want("__alignof__ of names", __alignof__(q1) * 100000 + __alignof__(q2) * 10000 + __alignof__(q3) * 1000 + __alignof__(q4) * 100 + __alignof__(q5) * 10 + __alignof__(q6) + __alignof__(q7) * 1000000, 2144412);
   { int l1 A(1), l2 A(2) = 1, *l3 A(4) = &l1; l1 = 1; want("a block's", __alignof__(l1) * 100 + __alignof__(l2) * 10 + __alignof__(l3) + l1 + l2 + *l3 - 3, 124); }
   AL(E1, 4); AL(E2, 8); AL(E3, 8); AL(E4, 8); AL(enum E5, 4); AL(enum E5 A(8), 8);
   AL(v6, 4); AL(v7, 8); AL(v8, 4);
