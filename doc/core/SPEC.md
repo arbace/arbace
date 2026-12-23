@@ -35975,12 +35975,13 @@ The rows: `test/core/kernel/llvm-real-runs.tsv`.
     (`bin/ci run test/core/real/floats.c`) prints the same lines byte for byte, so this is C's class `:fenv`
     (`test/c/divergences.edn`: ci's arithmetic keeps no flags, SPEC §12.5; fesetround refuses a direction ci has not, CS34 (a),
     c-left-3-1223), not a gap of the IR's road.
-- **Lua** on llvmi: 15 of its 17 cases equal (version, strings, tables, closures, coroutines, metatables, numbers, errors,
-  script-stdin, expr, args, args-none, args-empty, uncaught, progname). Left out by name until ci-call-types-1223: `files` and
-  `data-stdin`. Both loop in io.lines: the lowering declares getc_unlocked's i32 as `unsigned`, musl's definition returns int,
-  and ci kept the definition's -1 through the caller's declaration, so EOF (4294967295u) never compared equal. C's own route
-  shows it with two declarations alone (`unsigned getc_unlocked(void *)` loops; `int` stops), the cure is ci's call
-  (ci-call-types-1223), and whichever of it and llvm-direct-real lands second puts the two cases back.
+- **Lua** on llvmi: all 17 cases equal (version, strings, tables, closures, coroutines, metatables, numbers, errors, files,
+  script-stdin, data-stdin, expr, args, args-none, args-empty, uncaught, progname). `files` and `data-stdin` were left out by
+  name until ci-call-types-1223: both looped in io.lines, because the lowering declares getc_unlocked's i32 as `unsigned`,
+  musl's definition returns int, and ci kept the definition's -1 through the caller's declaration, so EOF (4294967295u) never
+  compared equal. C's own route shows it with two declarations alone (`unsigned getc_unlocked(void *)` loops; `int` stops).
+  The cure is ci's call (ci-call-types-1223); since it, both run equal on llvmi (llvm-direct-real-1223's merge, the module
+  lowered again and the two cases run on ci at the merge).
 
 ## 58. The native floor (native-floor-1223)
 
@@ -36142,3 +36143,86 @@ What the templates leave here is a measure for whoever writes them, not a cure o
 (ctl-0's in a loop, 24 at run time against the 5 its pin counts in the table), and mem-2's narrow loads and stores (flat.load-bits
 and flat.store-bits). Failing first: the 20 lines "no record" and both controls (18:19 UTC); after, passed (18:20-18:21), and the
 mutant holding without bin's control to another rise's words (refused-load) fails by that control.
+
+## 59. Real programs' IR through the direct emission (llvm-direct-real-1223)
+
+§57's IR (clang 23.1.5 at the pin, mach-real-clang's flags; floats.c, the three spins, zlib 1.2.11 and Lua 5.4.4) taken by the
+direct emission (`arbace.kernel.llvm.emit`, §13.6), with no C in between, where §57 takes it by llvmi's lowering. Decisions here
+are built as recommended, not ruled by the user.
+
+- **The census** (`bin/core-kernel llvm-direct-census IRDIR`; the verb `arbace.kernel.llvm.emit census`): each module of each
+  configuration emitted whole, then each of its functions alone, the module's other definitions made declarations, so a
+  refusal of one function does not hide another's; emission only. Its limits (a reader's C1 and C2): a refusal of the module's
+  own (a global's constant, its data layout) is charged to every function and hides their own, and of one function's several
+  refusals only the first is counted, as the emission stops at it. The table `test/core/kernel/llvm-direct-census.tsv` holds per
+  configuration the modules and functions and how many were emitted, and every refusal by its text with the functions it names
+  (seconds written, never compared; `--record` writes it). Before this branch, at x86_64 -O2: six modules refused, by four
+  names: `llvm.usub.sat.v8i32` (zlib's fill_window and slide_hash, direct/vector), the result of ptrtoaddr (zlib's gz_avail,
+  inflate_fast and inflate, direct/instruction), a getelementptr's `<16 x i64>` index (Lua's ldebug, varinfo, direct/vector), and
+  llvm.acos, llvm.asin and llvm.atan2 (Lua's lmathlib, direct/intrinsic, also at -O0). After it every x86_64 module is emitted
+  whole at both levels (54 modules; 1251 functions at -O0, 788 at -O2). aarch64's IR is emitted too, its data layout neutral to
+  the module (§13.13's layout-neutral?), but for floats, whose long double is fp128 (direct/wide: the type fp128, refused by name).
+- **Cured, failing first** (`test/core/kernel/llvm-real.ll`, its expected output lli's; the base refuses it,
+  `direct/vector: llvm.usub.sat.v8i32`):
+  - the saturating add and sub, scalar and vector: `uadd`, `usub`, `sadd`, `ssub` of `<N x iK>`, K up to 64, lane by lane, each
+    lane the scalar's rule (`sat-node`: the wrapped result, or the bound the exact one passed);
+  - ptrtoaddr: ptrtoint's value, in instructions and constants (§57's reason: ci's pointers are flat addresses);
+  - a getelementptr with a vector base or a vector index (a constant, or a vector value): a vector of addresses, lane by lane,
+    a scalar operand each lane's;
+  - acos, asin, atan, atan2, sinh, cosh, tanh and exp10 of float and double: musl's functions, as the other math intrinsics.
+  A NaN a math function makes itself has the sign its host keys, as §57's NaN rule says: ci and the evaluator give x86-64's
+  default NaN (negative), right for an x86_64 module, and lli on arm64 a positive one (LangRef leaves the sign unspecified; a300's
+  reading, D1: acos at 1+ulp, -1-ulp, 2 and +inf, asin at -1-ulp, acosf(1+ulp), asinf(2)); the fixture holds no such NaN.
+- **Refused by name: an index width other than 64** (a300's D2, a gap from before this branch). A data layout whose address
+  space 0 indexes pointers at other than 64 bits (`p:64:64:64:32`; the index width is the pointer's size when the spec omits it)
+  in a module with a getelementptr or a ptrtoaddr: LLVM computes a getelementptr's offset at the index width (an i64 index
+  4294967301 is 5: llubi 23.1.5, and instcombine's shl 32 and ashr 32) and ptrtoaddr's result is that wide, where ci computes at
+  64. The emitter took it and gave 4294967301; now it is refused, direct/datalayout (`test/core/kernel/llvm-dl-index32.ll`,
+  required refused, as llvm-dl32-ptr.ll; the control layout-any emits both). llvm-dl32.ll (i686's layout, its index 32 bits
+  wide) has no getelementptr and stays emitted. As LLVM reads a layout, an address space's last spec wins and one with none
+  takes address space 0's; the check takes each address space a getelementptr or a ptrtoaddr names (`ptr` 0, `ptr
+  addrspace(N)` N) at its last spec (a reader's D2a to D2c, each failing first): `p:64:64:64:64-p0:64:64:64:32` was emitted
+  where llubi gives `gi 5`, now refused (`llvm-dl-index-last.ll`); `p0:64:64:64:32-p:64:64:64:64` was refused where llubi
+  gives `gi 4294967301`, now emitted and run on ci and the evaluator to that line (`llvm-dl-index64.ll`); `p1:64:64:64:32`
+  with a getelementptr on `ptr addrspace(1)` was emitted where llubi gives `a1 5`, now refused, "in address space 1"
+  (`llvm-dl-index-as1.ll`). The two refused are required refused, and layout-any emits them.
+- **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
+  llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
+  operands' lane 0); each fails the fixture on ci and on the evaluator.
+
+### 59.1 The direct road's runs
+
+§57.1's linked x86_64 -O2 modules emitted by the direct emission, linked with the layer's and musl's fragments, and run by flat's
+runner (`flatrun --nodes`), each case in a directory of its own holding a copy of the program's data, held to §57.1's
+reference on stdout, stderr, the status and the files. The rows: `test/core/kernel/llvm-direct-runs.tsv`.
+
+- **example**: both cases equal (the module §57.1's composed path could not build, the direct emitter refusing it then).
+- **minigzip**: all 12 cases equal.
+- **floats**: status, stdout, stderr and files byte for byte the composed path's (run beside it) and llvmi's, so §57.1's classes
+  hold: 8 stdout lines, 3 poison-fptoui and 5 fenv.
+- **Lua** (its linked program 4,016,905 bytes, past DIRECT_MAX_NODES: run and not judged by CR2, its node program written under
+  `DIRECT_HEAVY_NODES=1`, which llvm-direct never sets): all 17 cases equal, `files` and `data-stdin` among them. §57.1's
+  crossing (getc_unlocked's int -1 read through the lowering's `unsigned` declaration, until ci-call-types-1223) is not the
+  direct road's: the emitter calls musl's getc_unlocked with the IR's own i32 and compares it as i32, so io.lines stops at EOF.
+  Four cases (`coroutines`, `metatables`, `errors`, `uncaught`) failed first, each with status 139 and `flatrun: fault: longjmp
+  to a frame that returned`: Lua's error recovery (luaD_rawrunprotected) calls setjmp, `returns_twice`, which the emission
+  called as a plain function, where ci's setjmp is a statement of its function (SjStmt, SjBody), so the longjmp found a frame
+  that had returned. **Cured**: a call of setjmp, `_setjmp`, `sigsetjmp` or `__sigsetjmp` is its own `sj` statement (a code
+  past the blocks' labels, which a longjmp re-enters) and the function's body an `sjbody`, as C's builder makes them. The row
+  `test/core/kernel/llvm-setjmp.ll` (a setjmp then a longjmp from two frames down, twice; `_setjmp` taken again in a loop over
+  four longjmps; a longjmp of 0), its expected output lli's, failed first (status 139 on ci and on the evaluator) and now runs
+  its own on both; the control `sj-plain` (setjmp a plain call) fails it.
+- **setjmp other than called directly** (a reader's SJ2 and SJ3). A call through a load of a global whose initializer is one of
+  those functions (C's `static int (*sj)(jmp_buf) = setjmp;`, the rule of C's builder's setjmp-aliases) and an invoke of one
+  are setjmp statements too, the invoke's statements (its call and its edges) inside the `sj`. Before, each was a plain call
+  and its longjmp found a frame that had returned (status 139 on both). The row `test/core/kernel/llvm-setjmp-via.ll` (the
+  alias's setjmp with longjmps of 6 and 0, the invoke's with 9), its expected output lli's, failed first so and now runs its own
+  on both; `sj-plain` fails it. A setjmp called through any other pointer stays a plain call: on ci a longjmp to it ends the
+  program by name (ci-setjmp-plain-1223), never a restart of the function's body. The shapes a reader of this found missed (a
+  bitcast or addrspacecast of @setjmp, an alloca'd local, a select or a phi, a table in a global) are missed by C's rule too and
+  are such pointers; a musttail call of setjmp belongs to the frame that returns, so a later longjmp ends as one to "a frame that
+  returned" (undefined in C).
+- **Cost**, floats' module, which both roads take: the direct emission makes its fragment in 0.10 to 0.17 s (three runs, warm),
+  the composed path (llvmi's lowering to C, C's read and check, C's fragment) in 3.1 to 3.8 s; the linked programs (musl's parts
+  in both) raise to 135,965 operations direct and 139,062 composed (16.3 and 16.6 million characters), the direct module's own
+  fragment 2,402 operations.
