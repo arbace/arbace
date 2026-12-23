@@ -33,6 +33,7 @@
 #      (cgroup v2, the test's own parent), at a floor of 3 (a cap of 1 GiB) a process past it is killed and the job goes on.
 #  16. a signal (TERM, HUP) to a job's process group: heavy-lock exits 143 with its group removed (a fake root); the control
 #      HEAVY_LOCK_TEST_OLD_SIG (the version before, a bin/heavy-lock) leaves it.
+#  17. the command's environment is the caller's (`root` and other names that heavy-lock assigns itself, exported by the caller).
 # The cgroups (cases 2b, 8, 12, 15): never the host's arbace-lock/ (its live jobs' groups): HEAVY_LOCK_CGROUP_ROOT is a parent of
 # the test's own, /sys/fs/cgroup/arbace-lock-test-PID (made with +memory +pids when the root has the memory controller and
 # this runs as root, removed at the end), else a directory with no controller (the real-cgroup cases skipped).
@@ -409,6 +410,15 @@ if [ -n "${HEAVY_LOCK_TEST_OLD_SIG:-}" ]; then
   r=$(sig_case "$HEAVY_LOCK_TEST_OLD_SIG" TERM old)
   [ "$r" = "143 1" ] && ok "16: the control: the version before leaves its group after SIGTERM" || bad "16: control: $r"
 fi
+
+# 17
+for held in "" 1; do
+  mkdir -p "$T/env"
+  r=$(root=/of/the/caller lock=l all=a q='two  words' EMPTY= ARBACE_HEAVY_LOCK=$T/env/l HEAVY_MEM_GIB=1 HEAVY_LOCK_MEMAVAIL_KIB=$((60 * G)) HEAVY_LOCK_CGROUP=0 \
+        ${held:+env ARBACE_HEAVY_HELD=1} "$HL" bash -c 'echo "$root|$lock|$all|$q|${EMPTY-unset}|$ARBACE_HEAVY_HELD|${ARBACE_HEAVY_SLOT:-none}|${slots-unset}"')
+  w="/of/the/caller|l|a|two  words||1|$([ -n "$held" ] && echo none || echo 1)|unset"
+  [ "$r" = "$w" ] && ok "17: the command has the caller's own root, lock, all and q${held:+ (the lock held already)}" || bad "17: ${held:+held }the command's environment: $r, not $w"
+done
 
 [ "$fail" = 0 ] && echo "heavy-lock-test: passed" || echo "heavy-lock-test: FAILED"
 exit "$fail"
