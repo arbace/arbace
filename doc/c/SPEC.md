@@ -2600,7 +2600,13 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 
 Floating-point: `FLT_EVAL_METHOD` 0 (each operation rounds to its type), round to nearest, IEEE 754
 arithmetic (Annex F) for `float`, `double` and `long double` (which is `double`, §12.5).
-The floating environment (`fesetround`, exception flags) is CS34's.
+The floating environment (`fesetround`, exception flags) is CS34's: round to nearest only (CS34 (a)). `fesetround` of another mode,
+and `fesetenv` of an environment with another rounding, answer -1 and change nothing, as C has a mode that cannot be set
+(7.6.4.2; c-left-3-1223: they answered 0, `fegetround` gave the new mode, and `float`, `double`, `rint`, `nearbyint` and `lrint`
+went on to nearest). `feupdateenv` is musl's, which does not look at `fesetenv`'s answer and gives 0. The software formats have all
+four modes in crt; a unit's own fixture turns them by musl's internal `__fesetround`, no program's name. A native executable's
+two units have the four modes, and its `fesetround` answers 0 for each (arbace.kernel.native.exe). test/c/run/fesetround-refused.c;
+gcc.dg/bitint-31.c, which does not read the answer and asks `_BitInt`'s conversions in each mode, is class `fenv`'s.
 
 ### 12.3 Layout
 
