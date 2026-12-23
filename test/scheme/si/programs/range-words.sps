@@ -1,0 +1,8 @@
+(import (chezscheme))
+(define-syntax t (syntax-rules () ((_ e) (begin (write 'e) (display " | ")
+  (guard (c (#t (display-condition c))) (write e)) (newline)))))
+(define v (vector 1 2 3)) (define f (fxvector 1 2 3)) (define l (flvector 1.0 2.0 3.0)) (define s (string #\a #\b #\c)) (define b (bytevector 1 2 3))
+(t (vector-copy! v 2 v 0 2)) (t (vector-copy! v 0 v 2 2)) (t (vector-copy! v -1 v 0 1)) (t (vector-copy! v 0 v 0 -1)) (t (vector-copy! v 0 'x 0 1)) (t (vector-copy! 'x 0 v 0 1))
+(t (fxvector-copy! f 2 f 0 2)) (t (fxvector-copy! f 0 f 2 2)) (t (fxvector-copy! f -1 f 0 1)) (t (fxvector-copy! f 0 v 0 1)) (t (fxvector-copy! v 0 f 0 1))
+(t (flvector-copy! l 2 l 0 2)) (t (flvector-copy! l 0 l 2 2)) (t (flvector-copy! l 0 v 0 1))
+(t (string-copy! s 2 s 0 2)) (t (string-copy! s 0 s 2 2)) (t (bytevector-copy! b 2 b 0 2)) (t (bytevector-copy! b 0 b 2 2))

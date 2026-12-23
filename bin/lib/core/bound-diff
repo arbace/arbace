@@ -33,8 +33,9 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/core/named.bash" || exit 1
 fams=scalars,strings,aggregates,errors,callbacks,handles,depth seeds=1 count=24 roads=core,composed work=$root/.tmp/bound-diff/run plant=""
-batch=40 jobs=3 keep="" kept="" hsdir="" libs=""
+batch=40 jobs=3 keep="" kept="" hsdir="" libs="" all_fams=$fams
 while [ $# -gt 0 ]; do
   case $1 in
     --families) fams=$2; shift 2 ;;
@@ -53,6 +54,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 case $plant in ""|sign-ext|nul-cut|nan-payload|nan-canon|none-default|unchanged-hop) ;; *) echo "bound-diff: no plant $plant (sign-ext, nul-cut, nan-payload, nan-canon, none-default, unchanged-hop)" >&2; exit 2 ;; esac
+# a list of roads that names none, or a road of none, is a usage error before any work (judges-named-1223's review, F5: --roads , made
+# no run and passed)
+[ -n "${roads//,/}" ] || { echo "bound-diff: --roads '$roads' names no road" >&2; exit 2; }
+for r in ${roads//,/ }; do case $r in core|composed|compiled) ;; *) echo "bound-diff: --roads names $r, no road (core, composed, compiled)" >&2; exit 2 ;; esac; done
+# the seeds: A-B, one, or a list A,B,... (the programs a generator's cure changed, §53.5: the others keep their verdict); any other form
+# a usage error before any work (judges-named-1223's review, F13: --seeds 3- ended in seq's error under set -e, status 1)
+[[ $seeds =~ ^[0-9]+(-[0-9]+)?$ || $seeds =~ ^[0-9]+(,[0-9]+)+$ ]] || { echo "bound-diff: --seeds $seeds is not A-B, A or A,B,..." >&2; exit 2; }
+if [[ $seeds == *,* ]]; then seedlist=${seeds//,/ }; else lo=${seeds%-*} hi=${seeds#*-}; seedlist=$(seq "$lo" "$hi"); fi
+# a run names its seeds and families: a run of none would judge nothing, and is refused by name (judges-named-1223: --seeds 2-1 made
+# no program, and the run passed with "0 program(s) ... 0 fault(s)")
+[ -n "${seedlist// /}" ] || { echo "bound-diff: --seeds $seeds names no seed" >&2; exit 2; }
+[ -n "${fams//,/}" ] || { echo "bound-diff: --families '$fams' names no family" >&2; exit 2; }
+for f in ${fams//,/ }; do [[ ,$all_fams, == *",$f,"* ]] || { echo "bound-diff: --families names $f, no family of $all_fams" >&2; exit 2; }; done
 [ "$kept" != record ] || work=$root/.tmp/bound-diff/kept-record
 goroot=${ARBACE_GOROOT:-/root/tamago-go}
 if [ "$kept" = check ]; then out=""
@@ -193,14 +207,19 @@ kept_check() {
   return $bad
 }
 if [ "$kept" = check ]; then kept_check; exit; fi
-# the seeds: A-B, one, or a list A,B,... (the programs a generator's cure changed, §53.5: the others keep their verdict)
-if [[ $seeds == *,* ]]; then seedlist=${seeds//,/ }; else lo=${seeds%-*} hi=${seeds#*-}; seedlist=$(seq "$lo" "$hi"); fi
 # the flat world: the same C for every program, made once
 if [ ! -s "$work/flat.nodes" ]; then
   tool arbace.kernel.bounddiff flat "$work/flat.c"
   (cd "$work" && CI_NO_MUSL=1 "$root/bin/ci" nodes flat.c -o flat.nodes) > "$work/flat.log" 2>&1 || { tail -5 "$work/flat.log" >&2; exit 1; }
 fi
 runs=0 faults=0 nref=0 nprog=0
+# bd_verdict LABEL: the run's summary line, then its verdict: a run that judged no program fails, whatever else it said (judges-named-1223;
+# its review's F1: the guard held by a run of the function, test/gate/core-cures-test.bash's N5), else 1 on a fault
+bd_verdict() {
+  echo "$1: $nprog program(s), $runs run(s), $nref refusal row(s), $faults fault(s)${plant:+ (planted: $plant)}"
+  [ "$nprog" -gt 0 ] || { echo "   FAIL $1: no program judged (families $fams, seeds $seeds)"; return 1; }
+  [ "$faults" = 0 ]
+}
 # one program's sides prepared (by xargs, --jobs at once): Scheme's dump and JavaScript's IR, Python's IR
 side_dumps() {
   local p=$1 d=$work/$1
@@ -417,8 +436,7 @@ if [ -n "$hsdir" ]; then
   [ -d "$libs" ] || { cat "$work/libs.log" >&2; echo "bound-diff --hs: no library's STG (bin/hsi libs-pack)" >&2; exit 1; }
   export libs
   do_batch $(hs_specs)
-  echo "bound-diff --hs: $nprog program(s), $runs run(s), $nref refusal row(s), $faults fault(s)"
-  [ "$faults" = 0 ]; exit
+  bd_verdict "bound-diff --hs"; exit
 fi
 for f in ${fams//,/ }; do
   set -- $seedlist
@@ -427,5 +445,4 @@ for f in ${fams//,/ }; do
     do_batch $(for x in "${chunk[@]}"; do echo "$f:$x:$count"; done)
   done
 done
-echo "bound-diff: $nprog program(s), $runs run(s), $nref refusal row(s), $faults fault(s)${plant:+ (planted: $plant)}"
-[ "$faults" = 0 ]
+bd_verdict bound-diff
