@@ -2671,3 +2671,23 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Read by a non-author** at d84e309bfa: can land; nine mutants over the four tests, each caught; a copy's key equals the checkout's; no expectation bent. One remark: the row of clang's route uses a written list of loaded files, so it proves no real build. The inventory's commit (44d1fa9fae, two lines) was read by the main session.
 - **Not run:** four self-tests that need a compiler (ir-failure, odd-width, stale-levels, stderr-cap), heavy-lock-test, the real copies (the clean run, the seed's), gate-reads-test.
 - **Open:** gate-tests' inputs don't name most drivers that core-cures-test runs, so a change of them leaves an old pass standing: cured next on gate-light-1223.
+
+## 2026-12-23 23:26 UTC: Real C programs over the core's roads: Lua 5.4.4 and zlib 1.2.11 equal gcc's on every road that takes them (c-real-1223, second part)
+
+- **Judged by exit status, output, errors and files** against gcc 15.2's build: ci, ci's compiled Go, the amd64 executable, the evaluator, the emitter's native code and cgo's readable Go give Lua's and zlib's answers; c2r's Rust gives zlib's, and refuses Lua by name (setjmp). By hand (`bin/core-kernel c-real`), no step of a gate: translation alone takes minutes. Times and sizes: SPEC §61.
+- **Silent before, cured with a fixture each:** cgo kept an operand's C type for its operation's value, so an arrow after the address of a first member looked in the wrong structure; cgo dropped a NaN's payload, and a long double's sign was taken by comparisons (`fabsl` of -0 and of a NaN); c2r dropped the effects before a NaN constant with a payload (new on the branch, found by the reader).
+- **Refused before, taken now** (c2r): a string literal dereferenced or stepped, `__builtin_nans` and payloads, `_Float32`, `_Float64` and `_Float32x`.
+- **Read by a non-author** at f05f8ade1c (five faults to cure) and the change of cgo.ae and c2r.ae up to 45a4d0a6d7: cured. The one line of c2r.ae after it was read by the main session. **Read by nobody but the author:** bin/lib/core/c-real, test/core/real, c-nan-cast.c, SPEC §61.
+- **Run at the merged head** (9b88bbc26f): c-snan-conv, c-nan-payload and c-nan-cast by rustc at -O0 and -O2 against gcc; the compile check of cgo and c2r. c2r-sample's 37 before that merge: 34 translated and equal, 3 pinned as not yet or refused.
+- **cgo-sample has no verdict at this head:** stopped after 43 of 102 programs, each slower than the one before (35 s to 160 s); its author measures why (the suspect, by reading: goi's check keeps every program's generic instances). Owed.
+- **Limits named:** the arithmetic of two NaN constants (ci's too), `?:` of pointers to variable length arrays (ci), of two functions (c2r).
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:30 UTC: Statics and aliases numbered in one order by both of C's links, the same at every run (c-static-order-1223)
+
+- **The fault:** the link took a program's objects from a HashMap, so the numbers of statics and of aliases, and the kernel's records made from them, could differ from one build of the tools to another; the two links (with the units linked and built directly) could differ from each other.
+- **Now** both number in the link's order, aliases by their candidate's unit and place; the aliases' own statics stay in the order chosen takes them, which is deterministic (doc/c/SPEC.md). Two rows hold it (statics-order, statics-alias), and the sources part compares both links with musl (CI_LINK_CHECK).
+- **Records renewed:** the kernel's that differ only by numbering, order and names. 23 others are still stale for reasons of other branches; bin/core-kernel's comment names them in seven groups, and kernel-records-1223 renews them together.
+- **Read by a non-author, every commit, up to 896ba37d9c:** no open finding. Three mutants, each caught by the row meant for it.
+- **Run at that head, on arm64:** the sources part; 15 records judged, 0 failed; both links on the ten musl programs; the compile check of 37 sources, 0 failed. Not run there: amd64, ci's run corpus.
+- Built as recommended, not ruled by the user.

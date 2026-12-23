@@ -111,7 +111,9 @@ into exactly this text and lowers it back byte for byte.
 
 **Checks**
 
-- §8: the kernel's own. §30: coverage accounting. §37: the verbs as gate steps. §50: random C programs over the roads. §53: random programs over CR8's boundary.
+- §8: the kernel's own. §30: coverage accounting. §37: the verbs as gate steps. §50: random C programs over the roads. §51: C++. §52: class files against
+  HotSpot. §53: random programs over CR8's boundary. §54: the flat dialect. §55: exception tables that do not nest. §56: LLVM IR.
+  §57: real programs as LLVM IR. §58: the native floor.
 
 Inside a chapter, "As built" subsections are history: each says what was true at its branch. A "(Since ...)" note marks
 what has moved. DECISION blocks say whether the user ruled them.

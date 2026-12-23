@@ -7804,7 +7804,9 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    builder's reads-late? (build.ae, c-complex-1222) as c2r's `reads-late?`: the left operand, a variable's own read
    (place.ref's place: `:decl`, its read `:decl-e`) of the operation's own type under +, *, == or != of two complex operands
    whose parts are the operation's part type, or a floating variable of the part type added to a complex, is bound after
-   the right one (cplx-bin's both paths, cplx-cmp). Fixture c2r-complex-order.c; control `cx-late` (left to right always).
+   the right one (cplx-bin's both paths, cplx-cmp). Fixture c2r-complex-order.c. **Gone since c-silent-2-1223**: cstruct's
+   `:c.late` (c-order-core-1222) binds the right operand before the operator, so the copy moved the text and no output (rustc 1.99.1 over 47
+   shapes of operands, with it and without); the fixture's control is `late-mark@complex`, that mark dropped.
    (d) *Annex G's thresholds pinned* (F4): c2r-complex-annexg.c holds the review's rv481-cx.c (G.5.2.2's boxed zero's sign
    beside a NaN divisor part, now equal with (a)), a ratio in (2^-16382, 2^-63) (`rmin80`) and a dividend part below the
    least normal beside a divisor not below 2^-63 (`small-0`, `small-ab`, `small-ba`: the second scaling); controls `cx-neg`, `cx-rmin80`, `cx-small`, `cx-fold-ld`.
@@ -7836,8 +7838,7 @@ with ci; 818-D1, 818-D2, 818-D3 and 864-D3 (§15.13, §15.16) are amended so:
    on the way, and the zero's sign follows that NaN's, which Rust leaves open; C leaves it open too (Annex G gives the
    zero, not its sign there), so no cure, and no fixture prints it.
    (d) *The order rule's rows*: c2r-complex-order.c gains `!=`, `-` and `/`, a member, a complex of another part type on
-   the right, a real of another type and an integer real; controls `cx-late-ne`, `cx-late-subdiv`, `cx-late-any`,
-   `cx-late-parts`, `cx-late-real`. The re-check's mutant "for integer parts" is equivalent in c2r: an integer real
+   the right, a real of another type and an integer real; its controls `cx-late-..` went with the rule ((c) above). The re-check's mutant "for integer parts" is equivalent in c2r: an integer real
    operand is converted to the complex type before cplx-bin (num.conv keeps `:real-op` for floating parts alone), so the
    rule's integer test never decides.
 9. **The last commit** (main's re-check of 4b3b59094, its finding 1, HIGH, and main's own faults beside it; gcc 15.2 at -O0
@@ -30496,8 +30497,8 @@ lld-check, repr-cpp's roundtrip-corpus, repr-mlir's attrs and diag check, repr-h
 and repr-ocaml's --only-list for a corpus not in the run; an empty value of each, and of repr-llvm check --only, is refused.
 Not looked at: repr-haskell lib-check --only, repr-mlir's eval, synth, runner and bytecode, repr-ocaml native-check --list.
 
-Open: amd64's meaning (arbace.kernel.asm.amd64-judge, its
-lines 482 and 817) goes with main's own cure of that file, mach-read-1223 (653c344093).
+amd64's meaning (arbace.kernel.asm.amd64-judge) has the
+same rule since mach-read-1223: a record that is named and not judged fails by its name.
 
 Every row of N that plants a fault fails at 6475429402 (before this branch) and passes at the branch's tip; the rows that pass
 at both are its positive controls (a run of names it has reaches its judge; a fault fails the verdict). The rows added after
@@ -30556,6 +30557,19 @@ only literals (which hold no metadata) and the forms of headers have none. So th
   the command's length. The raising gives each operation its node's (`arbace.kernel.c/*from*`).
 - By way of the structured dialect the lowering rebuilds C's forms from the operations (§11) and keeps which operation gave which form
   (`arbace.kernel.cstruct/*form-ids*`): the same table then holds the structured operation's id beside the line.
+- **One count, by construction** (prov-origins-1223). A line's table counts the lists the line reads back with. The link may take a
+  list out of a fragment's text after its table was made: ci-call-types-1223's `(cv ?yN X)`, which becomes X alone where the two
+  widths agree (`conv-widths`). It reports each list it takes out, by its line and its index in pre-order (`list-places`), and the
+  link takes the same lists out of that line's table (`origins-without`: each run one shorter, an emptied run gone, two runs of one
+  origin joined). So any text edit the link makes to a fragment must report its lists the same way. Before this, the table was one
+  list longer than its command on every line holding a call to another unit (libc's too) of equal widths, and `attach-origins`
+  refused it: `prov build`
+  of any program calling `puts` failed (found by passes-diff-2's kept set, 2026-12-23).
+- **Its judge: `bin/core-kernel prov origins`** (any host; musl's forms, gate step `core-prov-origins`). Every line with a table of
+  test/core/kernel/prov-libc.c (with prov-libc2.c: calls to libc whose conversion is taken out, and one to another unit whose
+  conversion is kept), prov-sample.c, c-sample.c, pass-sample.c and ops.c has its two counts equal: origins-of's, and the lists of the
+  command read back. The control `origins-whole` (`arbace.c.build/*origins-whole*`, the link's tables kept whole) must make
+  prov-libc's differ, each such line longer than its command. Then `prov build` of the puts program and of prov-libc, kept rows.
 
 ```
 (from 2 KEY [["FILE" SHA] ...])                 ; SHA the source's, so that its text is shown only while it is that text
@@ -32219,7 +32233,7 @@ want of a program not built); each run plants one such control in its own table 
 - **Signals** (§44.10, crs23-signals-1223): `mach-riscv64-sigread`, whose handler of a kill reads a register and the pc through its ucontext, and
   `mach-riscv64-sigwrite`, whose handler changes two registers there, the result of `kill` one of them; each with an amd64 and an arm64 twin, which the
   processor runs where the judge runs on one (arm64's gives 0 for both, as rv64i does).
-  Besides, on each instruction set, `sigdefer`, `sigmask`, `sigreplace`, `sigtwo`, `sigheld` and `siglater`, riscv64's written for its struct (the mask at 16, no restorer), and
+  Besides, on each instruction set, `sigdefer`, `sigmask`, `sigreplace`, `sigtwo`, `sigsetup` (c-silent-2-1223), `sigheld` and `siglater`, riscv64's written for its struct (the mask at 16, no restorer), and
   `sigfcsr`, which traps by name (rv64i gives 0 for all seven); and `mach-riscv64-noasm`, a program the assembler refuses, one named failure.
 
 **Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
@@ -32365,7 +32379,7 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
 - **Named limits**: the flags are no cells of the state, and a
   handler's change of them traps by its name (above), never read back; arm64's FPCR is its rounding mode where a program holds it (§47.13), else 0; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`, `si_pid` and what a sender gave); `sigaltstack` by a number not
   known where it is called traps, any other is the machine's own (§44.14); several signals kept for one call's end run in Linux's order and with its masks (above), but each on a frame of its own from the same stack pointer,
-  where Linux stacks them; a handler that leaves by anything but its return or `siglongjmp` (§44.14) for a place that is no entry traps as any jump to no
+  where Linux stacks them (the action is each one's own at the set-up, `SA_RESETHAND`'s SIG_DFL there too: c-silent-2-1223, row `sigsetup`; its control `:signal-action-late` ends with 4, the other handler run); a handler that leaves by anything but its return or `siglongjmp` (§44.14) for a place that is no entry traps as any jump to no
   function's address (a named label is an entry: below).
 - **Precision notes**: a way out of a handler to a named label is no such jump: the program is read as one that jumps through a register, so its
   named labels are entries, and a handler that puts back the stack pointer and the mask itself (rt_sigprocmask) and branches to one runs on as
@@ -32533,7 +32547,8 @@ on aarch64 and riscv64 `libc.page_size` (PAGE_SIZE there) 0, so pthread_create's
   argc, the two ends, the vector's 272 bytes and the 16: up to 2,009 arguments (before it 2,045; neither is checked).
 - **The entries**, in Linux's order (fs/binfmt_elf.c, create_elf_tables, for a static executable without a vDSO):
   AT_HWCAP, AT_PAGESZ 4096, AT_CLKTCK 100, AT_PHDR, AT_PHENT 56, AT_PHNUM, AT_BASE 0, AT_FLAGS 0, AT_ENTRY e_entry, AT_UID, AT_EUID,
-  AT_GID, AT_EGID (0, crt's getuid and the others), AT_SECURE 0, AT_RANDOM, AT_EXECFN (argv[0]'s string), AT_NULL. Left out:
+  AT_GID, AT_EGID (what crt's getuid, geteuid, getgid and getegid answer, asked at the start: the runner's own, c-silent-2-1223; 0 before), AT_SECURE (1 when
+  an effective one differs, else 0), AT_RANDOM, AT_EXECFN (argv[0]'s string), AT_NULL. Left out:
   AT_SYSINFO_EHDR (no vDSO; musl calls the system), AT_MINSIGSTKSZ (musl falls back to its constant), AT_HWCAP2 to AT_HWCAP4, AT_PLATFORM,
   AT_BASE_PLATFORM, AT_RSEQ_*. Linux's own order for this subset is checked by this processor (below).
 - **AT_HWCAP** holds the bits whose instructions the meaning table has meanings for, Linux's numbering: arm64 FP, ASIMD and ATOMICS
@@ -36400,3 +36415,53 @@ bin/core-kernel native-sample on an amd64 host runs:
   at most 3, core.call-indirect at most 1);
 - the controls smem-fcvt and plan-swap on native-calls;
 - --decode-only --isa amd64, which checks both images here.
+
+## 61. Real C programs over the core's roads (c-real-1223)
+
+The corpora are small tests and the random programs smaller. A real program asks what neither does: a hundred files' worth of
+declarations at once, tables of functions, unions seen through casts, setjmp, its own allocator, a build of several files.
+
+- **The programs**: Lua 5.4.4's interpreter (33 files) and zlib 1.2.11 (its example, its minigzip, and a program of ours that drives
+  every level and strategy and damaged streams), from the Go module cache by pin. Each does a day's work for a user, by a script.
+- **The judge**: exit status, standard output, standard error and the files left, against gcc 15.2.0's static build, whose -O0 and
+  -O2 agree (`test/core/real/expect.tsv`).
+- **By hand** (`bin/core-kernel c-real [lua|zlib] [--roads R,...]`, bin/lib/core/c-real): no step of a gate, since the reading alone
+  is minutes.
+
+What each road gave on 2026-12-23. Single runs on a loaded host, the tools' front end evaluated by stage 0 and not compiled: sizes,
+no benchmark. Translation in seconds of the clock, runs in seconds of the processor; Lua's run is bench.lua at 5, zlib's work.c.
+
+| road | Lua: translate | run | zlib: translate | run | verdict |
+|---|---|---|---|---|---|
+| gcc -O0, -O2 | | 0.17, 0.08 | | 0.83, 0.29 | |
+| ci's node program | 282 to 409 | 29 | 134 | 59 | equal |
+| cf2g's Go, from the nodes | 89 | 2.3 | 40 | 7.7 | equal |
+| flatc's Go | 157 | 2.0 | not run | | equal |
+| the amd64 executable | 661 | 0.37 | 208 | 1.95 | equal |
+| the evaluator, one unit | 457 | 53 | 109 | 97 | equal |
+| the emitter's image in process, from the unit | 280 | 13.9 | 48 | 6.4 | equal |
+| cgo's Go | 928 to 1,216 | 1.25 | 250 | 5.3 | equal, once cured |
+| c2r's Rust, rustc -O0 and -O2 | refused | | 340 | 2.2, 0.28 | equal; Lua refused `c2r-setjmp` |
+
+QuickJS 2025-09-13 and SQLite 3.50.4's shell are read into nodes with no refusal, 478 s and 3.6 GB, 909 s and 5.2 GB; they were not run on any road, and are not kept.
+
+Peak memory 2 to 4 GB, cgo's raise of Lua 4.9. cgo leaves 5 of Lua's 1,094 functions to the machine form, each by name.
+
+What the programs found, each a class cured with its fixture:
+
+- **A value has its operation's type** (cgo): an operand's value passed on kept the operand's C type. The address of a first member
+  stands at its object's address and kept the object's pointer type, so the next arrow looked in the wrong structure: Go that does
+  not type-check in Lua, a wrong member in silence in the reduction. Now `op-value` gives every value but a place its operation's
+  type (cgo-arrow-type.c, c-first-member.c, c-value-type.c; fault `operand-type`).
+- **A string literal is a pointer wherever one stands** (c2r): `*LUA_PATH_SEP` and `"path" + 2` were refused by name, an indexed one
+  was not (c2r-str-deref.c). So was an arrow through a statement expression that ends in a variable (c-value-type.c).
+- **A NaN keeps its payload** (asked beside the slice): c2r refused `__builtin_nans` and a payload, cgo's plain functions dropped the
+  payload in silence (c-nan-payload.c).
+- **After the review** (c-nan-cast.c): c2r dropped the side effects before a NaN with a payload in silence, and its payload with them
+  (fault `nan-lit`); a cast from or to long double and a negation took the checker's NaN, which has no payload, in both
+  (`nan-fold`); cgo took a long double's sign by comparisons, so `__builtin_fabsl` kept that of -0 and of a NaN (`sign-cmp`).
+  Limits, not cured: the arithmetic of two NaN constants gives the default NaN in ci, cgo and c2r, where gcc gives the first operand;
+  a float's NaN that Rust's `as` converts to a double after an effect loses its payload under rustc's optimizer.
+
+Decisions, built as recommended, not ruled: **CR-3** the kept programs are run by hand alone; **CR-4** the answers are kept as
+digests, made by the pinned gcc, so that a check needs no compiler of C.
