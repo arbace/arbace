@@ -2653,3 +2653,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Run on arm64 at the merged head** (the Mac's report): native-template-meaning 121,252 judged, 0 wrong, 33 of 33 controls; cpp-diff --kept; mlir-flat's emit-sample; the compile check, 77 sources, 0 failed. Two arm64 floor lines renewed by name: complex_add-f32 (a NaN's conversion is a step since op-fcv-1223) and cpp-diff-kept (its unit grew from 152 to 219 lines: calls and returns only).
 - **Not run on amd64 at this head:** native-sample whole, and the floors that this lowers (deep, more): owed once, with native-windows-1223 in.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:08 UTC: Scheme's conditions, reports and number limits written as Chez writes them (scheme-format-1223)
+
+- **What:** si's format has `~?`, `~@?`, `~( ~)` and their flags; errorf and warningf make &format conditions as Chez lists them; read's errors name who, the port and Chez's position; a report runs under the print limits Chez sets; errorf checks its arguments; the library's formatter guards every raise.
+- **Silent or a crash before, cured with rows that fail first:** a formatter that raises (the report's winds were left), an after thunk that raises while the report winds back (a Go panic), a report inside a report (the outer one no longer cut), the report under print-radix and print-vector-length (a Go panic).
+- **Compared** with Chez 10.3.0's own answers on programs the Mac wrote and this host ran (rows sfmt-*.sps, format-indirect, fmt-edges, scheme-exports); a source file with a read error is reported.
+- **Read by a non-author** on the Mac over several rounds (SFF1, SFF2, SFR1, SFW1, SFW2, cured or named), the last at 62ea61b685: it holds.
+- **Open, cured next on scheme-ports-1223:** SFX1: a continuation captured inside a formatter and entered again leaves the rest of that report without handlers; reached only through the private name `$condition-formatter!`. A continuation captured there is one-shot in what the report's text keeps: named.
+- **Run at 62ea61b685** (the Mac's report): ten rows, and three of them compiled ahead of time. **Not run at the merge:** si's whole check, the mats and the compiled rows (owed to the proofs).
+- Built as recommended, not ruled by the user.
