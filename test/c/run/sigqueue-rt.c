@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 static int bad;
@@ -66,5 +67,15 @@ int main(void) {
   want("kill", kill(getpid(), a) | kill(getpid(), a) | raise(SIGUSR1), 0);
   sigprocmask(SIG_SETMASK, &o, 0);
   ran("without a siginfo", "10:0:0 0:0:0 ");
+
+  /* a size that is not 8 is refused, whatever it is, and changes nothing after it (the review of mach-signals-1223: crt had one of its own) */
+  char old[64];
+  long sizes[] = {0, 4, 16, 0x46524d68};
+  for (int k = 0; k < 4; k++) {
+    want("rt_sigaction's size", syscall(SYS_rt_sigaction, SIGUSR1, 0, old, sizes[k]) ? errno : 0, EINVAL);
+    want("rt_sigprocmask's size", syscall(SYS_rt_sigprocmask, 0, 0, old, sizes[k]) ? errno : 0, EINVAL);
+  }
+  kill(getpid(), SIGUSR1); kill(getpid(), SIGUSR1);
+  ran("unblocked again", "10:0:1 10:0:1 ");
   return bad;
 }

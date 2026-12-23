@@ -32247,8 +32247,8 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   siginfo, and `mach$ecall` delivers what is kept after the result is in its register (Linux's order: the frame holds the result, and a
   handler's change of it stays). At a synchronous fault there is no context: the lowered code keeps the registers in its frames, not at each
   instruction, so `mach$signal` traps by name there ("a signal at a synchronous fault, whose context the lowered code does not keep").
-- **Several at one call's end** (S1; mach-signals-1223): a signal crt hands over is a frame set up, not a handler run. `mach$ecall`'s rt_sigaction tells crt
-  so by its size (`framed-size`, one Linux refuses, so no program's), and crt's `deliver` then does what the kernel does between two frames: it
+- **Several at one call's end** (S1; mach-signals-1223): a signal crt hands over is a frame set up, not a handler run. ci tells crt so of a program
+  that has `mach$signal` (`Sys.Framed`), and crt's `deliver` then does what the kernel does between two frames: it
   gives `mach$signal` the mask before the frame (its context's), blocks the action's mask and the signal (but with `SA_NODEFER`), makes the action
   SIG_DFL under `SA_RESETHAND`, and goes on with what is pending and not blocked *then*, as get_signal: a signal a frame blocks stays in crt's queue
   until a handler's return unblocks it, and its action, a default one too, is the one that stands at that time. `mach$ecall` runs what was kept after the
@@ -32317,7 +32317,7 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   `sigmask` ends with 3 on arm64, 4 on the others), the old action's mask at the other struct's offset (`:signal-oldact`, `sigreplace` ends
   with 5), two signals of one call's end each set up alone on the mask before them (`:signal-frames-alone`, `sigtwo` ends with 5) and a
   signal noted that crt takes for a handler run (`:signal-not-framed`: `sigheld` ends with 3, `sigreset` by the signal, `sigdefault` without its line, and
-  `sigqueue`).
+  `sigqueue`), and the old action's flags kept where signal 64's action stands, as before mach-signals-1223 (`:signal-flags-over`, `sigqueue` jumps to no function).
 - **The judge**: a program of the file that its assembler or linker refuses is one failure named with build-tests' class ("not built:
   assemble-error, ..."), the others judged all the same, never the end of `check ... all`; riscv64's `mach-riscv64-noasm`,
   `[:refused "assemble-error" ...]`, holds it.

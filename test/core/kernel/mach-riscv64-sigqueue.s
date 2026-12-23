@@ -1,6 +1,6 @@
 # mach-signals-1223 (doc/core/SPEC.md §44.10): a real-time signal is queued each time it is sent, with its siginfo, a standard one once; Linux takes
 # the thread's own first (tkill's 12), then the process's, the lowest number first, each number in its order. Then three of one number under
-# SA_NODEFER: three frames, the last set up runs first. Then rt_sigtimedwait takes them. Exit 0, or the failing step
+# SA_NODEFER: three frames, the last set up runs first. Then rt_sigtimedwait takes them. 64 is the last there is. A size that is not 8 is refused. Exit 0, or the failing step
 # exit: 0
 	.text
 	.globl	_start
@@ -11,7 +11,7 @@ _start:
 	la	t0, mypid
 	sd	a0, 0(t0)
 	li	s6, 2
-	li	a0, 10
+	li	a0, 64
 	la	a1, one
 	li	a2, 0
 	li	a3, 8
@@ -20,7 +20,7 @@ _start:
 	li	t0, 0
 	bne	a0, t0, fail
 	li	s6, 3
-	li	a0, 12
+	li	a0, 10
 	la	a1, one
 	li	a2, 0
 	li	a3, 8
@@ -29,7 +29,7 @@ _start:
 	li	t0, 0
 	bne	a0, t0, fail
 	li	s6, 4
-	li	a0, 34
+	li	a0, 12
 	la	a1, one
 	li	a2, 0
 	li	a3, 8
@@ -38,7 +38,7 @@ _start:
 	li	t0, 0
 	bne	a0, t0, fail
 	li	s6, 5
-	li	a0, 36
+	li	a0, 34
 	la	a1, one
 	li	a2, 0
 	li	a3, 8
@@ -58,7 +58,7 @@ _start:
 	li	s6, 7
 	la	a0, mypid
 	ld	a0, 0(a0)
-	li	a1, 36
+	li	a1, 64
 	la	a2, i1
 	li	a7, 138
 	ecall
@@ -275,7 +275,7 @@ _start:
 	li	s6, 36
 	la	a0, mypid
 	ld	a0, 0(a0)
-	li	a1, 36
+	li	a1, 64
 	la	a2, i1
 	li	a7, 138
 	ecall
@@ -336,7 +336,7 @@ _start:
 	li	a3, 8
 	li	a7, 137
 	ecall
-	li	t0, 36
+	li	t0, 64
 	bne	a0, t0, fail
 	li	s6, 44
 	la	t0, out+24
@@ -354,6 +354,24 @@ _start:
 	li	t0, -11
 	bne	a0, t0, fail
 	li	s6, 46
+	li	a0, 10
+	la	a1, one
+	li	a2, 0
+	li	a3, 4
+	li	a7, 134
+	ecall
+	li	t0, -22
+	bne	a0, t0, fail
+	li	s6, 47
+	li	a0, 0
+	la	a1, set
+	li	a2, 0
+	li	a3, 4
+	li	a7, 135
+	ecall
+	li	t0, -22
+	bne	a0, t0, fail
+	li	s6, 48
 	li	a0, 0
 	li	a7, 93
 	ecall
@@ -400,7 +418,7 @@ i3:	.long	0, 0, -1, 0, 77, 0, 3, 0
 	.zero	96
 got:	.quad	0
 out:	.zero	128
-set:	.quad	0xa00000a00
+set:	.quad	0x8000000200000a00
 zero:	.quad	0, 0
 mypid:	.quad	0
 want:
@@ -409,7 +427,7 @@ want:
 	.quad	0x2ff22
 	.quad	0x3ff22
 	.quad	0x10000000022
-	.quad	0x1ff24
+	.quad	0x1ff40
 	.quad	0x3ff22
 	.quad	0x2ff22
 	.quad	0x1ff22

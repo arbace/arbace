@@ -1,6 +1,6 @@
 # mach-signals-1223 (doc/core/SPEC.md §44.10): a real-time signal is queued each time it is sent, with its siginfo, a standard one once; Linux takes
 # the thread's own first (tkill's 12), then the process's, the lowest number first, each number in its order. Then three of one number under
-# SA_NODEFER: three frames, the last set up runs first. Then rt_sigtimedwait takes them. Exit 0, or the failing step
+# SA_NODEFER: three frames, the last set up runs first. Then rt_sigtimedwait takes them. 64 is the last there is. A size that is not 8 is refused. Exit 0, or the failing step
 # exit: 0
 	.text
 	.globl	_start
@@ -10,7 +10,7 @@ _start:
 	syscall
 	movq	%rax, mypid(%rip)
 	movq	$2, %r14
-	movq	$10, %rdi
+	movq	$64, %rdi
 	leaq	one(%rip), %rsi
 	movq	$0, %rdx
 	movq	$8, %r10
@@ -19,7 +19,7 @@ _start:
 	cmpq	$0, %rax
 	jne	fail
 	movq	$3, %r14
-	movq	$12, %rdi
+	movq	$10, %rdi
 	leaq	one(%rip), %rsi
 	movq	$0, %rdx
 	movq	$8, %r10
@@ -28,7 +28,7 @@ _start:
 	cmpq	$0, %rax
 	jne	fail
 	movq	$4, %r14
-	movq	$34, %rdi
+	movq	$12, %rdi
 	leaq	one(%rip), %rsi
 	movq	$0, %rdx
 	movq	$8, %r10
@@ -37,7 +37,7 @@ _start:
 	cmpq	$0, %rax
 	jne	fail
 	movq	$5, %r14
-	movq	$36, %rdi
+	movq	$34, %rdi
 	leaq	one(%rip), %rsi
 	movq	$0, %rdx
 	movq	$8, %r10
@@ -56,7 +56,7 @@ _start:
 	jne	fail
 	movq	$7, %r14
 	movq	mypid(%rip), %rdi
-	movq	$36, %rsi
+	movq	$64, %rsi
 	leaq	i1(%rip), %rdx
 	movq	$129, %rax
 	syscall
@@ -239,7 +239,7 @@ _start:
 	jne	fail
 	movq	$36, %r14
 	movq	mypid(%rip), %rdi
-	movq	$36, %rsi
+	movq	$64, %rsi
 	leaq	i1(%rip), %rdx
 	movq	$129, %rax
 	syscall
@@ -294,7 +294,7 @@ _start:
 	movq	$8, %r10
 	movq	$128, %rax
 	syscall
-	cmpq	$36, %rax
+	cmpq	$64, %rax
 	jne	fail
 	movq	$44, %r14
 	movq	out+24(%rip), %rax
@@ -310,6 +310,24 @@ _start:
 	cmpq	$-11, %rax
 	jne	fail
 	movq	$46, %r14
+	movq	$10, %rdi
+	leaq	one(%rip), %rsi
+	movq	$0, %rdx
+	movq	$4, %r10
+	movq	$13, %rax
+	syscall
+	cmpq	$-22, %rax
+	jne	fail
+	movq	$47, %r14
+	movq	$0, %rdi
+	leaq	set(%rip), %rsi
+	movq	$0, %rdx
+	movq	$4, %r10
+	movq	$14, %rax
+	syscall
+	cmpq	$-22, %rax
+	jne	fail
+	movq	$48, %r14
 	movq	$0, %rdi
 	movq	$60, %rax
 	syscall
@@ -356,7 +374,7 @@ i3:	.long	0, 0, -1, 0, 77, 0, 3, 0
 	.zero	96
 got:	.quad	0
 out:	.zero	128
-set:	.quad	0xa00000a00
+set:	.quad	0x8000000200000a00
 zero:	.quad	0, 0
 mypid:	.quad	0
 want:
@@ -365,7 +383,7 @@ want:
 	.quad	0x2ff22
 	.quad	0x3ff22
 	.quad	0x10000000022
-	.quad	0x1ff24
+	.quad	0x1ff40
 	.quad	0x3ff22
 	.quad	0x2ff22
 	.quad	0x1ff22

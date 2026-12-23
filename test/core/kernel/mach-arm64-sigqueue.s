@@ -1,6 +1,6 @@
 # mach-signals-1223 (doc/core/SPEC.md §44.10): a real-time signal is queued each time it is sent, with its siginfo, a standard one once; Linux takes
 # the thread's own first (tkill's 12), then the process's, the lowest number first, each number in its order. Then three of one number under
-# SA_NODEFER: three frames, the last set up runs first. Then rt_sigtimedwait takes them. Exit 0, or the failing step
+# SA_NODEFER: three frames, the last set up runs first. Then rt_sigtimedwait takes them. 64 is the last there is. A size that is not 8 is refused. Exit 0, or the failing step
 # exit: 0
 	.text
 	.globl	_start
@@ -11,7 +11,7 @@ _start:
 	adrp	x9, mypid
 	str	x0, [x9, :lo12:mypid]
 	mov	x22, #2
-	mov	x0, #10
+	mov	x0, #64
 	adrp	x1, one
 	add	x1, x1, :lo12:one
 	mov	x2, #0
@@ -21,7 +21,7 @@ _start:
 	cmp	x0, #0
 	b.ne	fail
 	mov	x22, #3
-	mov	x0, #12
+	mov	x0, #10
 	adrp	x1, one
 	add	x1, x1, :lo12:one
 	mov	x2, #0
@@ -31,7 +31,7 @@ _start:
 	cmp	x0, #0
 	b.ne	fail
 	mov	x22, #4
-	mov	x0, #34
+	mov	x0, #12
 	adrp	x1, one
 	add	x1, x1, :lo12:one
 	mov	x2, #0
@@ -41,7 +41,7 @@ _start:
 	cmp	x0, #0
 	b.ne	fail
 	mov	x22, #5
-	mov	x0, #36
+	mov	x0, #34
 	adrp	x1, one
 	add	x1, x1, :lo12:one
 	mov	x2, #0
@@ -63,7 +63,7 @@ _start:
 	mov	x22, #7
 	adrp	x0, mypid
 	ldr	x0, [x0, :lo12:mypid]
-	mov	x1, #36
+	mov	x1, #64
 	adrp	x2, i1
 	add	x2, x2, :lo12:i1
 	mov	x8, #138
@@ -305,7 +305,7 @@ _start:
 	mov	x22, #36
 	adrp	x0, mypid
 	ldr	x0, [x0, :lo12:mypid]
-	mov	x1, #36
+	mov	x1, #64
 	adrp	x2, i1
 	add	x2, x2, :lo12:i1
 	mov	x8, #138
@@ -378,7 +378,7 @@ _start:
 	mov	x3, #8
 	mov	x8, #137
 	svc	#0
-	cmp	x0, #36
+	cmp	x0, #64
 	b.ne	fail
 	mov	x22, #44
 	adrp	x9, out+24
@@ -400,6 +400,26 @@ _start:
 	cmn	x0, #11
 	b.ne	fail
 	mov	x22, #46
+	mov	x0, #10
+	adrp	x1, one
+	add	x1, x1, :lo12:one
+	mov	x2, #0
+	mov	x3, #4
+	mov	x8, #134
+	svc	#0
+	cmn	x0, #22
+	b.ne	fail
+	mov	x22, #47
+	mov	x0, #0
+	adrp	x1, set
+	add	x1, x1, :lo12:set
+	mov	x2, #0
+	mov	x3, #4
+	mov	x8, #135
+	svc	#0
+	cmn	x0, #22
+	b.ne	fail
+	mov	x22, #48
 	mov	x0, #0
 	mov	x8, #93
 	svc	#0
@@ -443,7 +463,7 @@ i3:	.long	0, 0, -1, 0, 77, 0, 3, 0
 	.zero	96
 got:	.quad	0
 out:	.zero	128
-set:	.quad	0xa00000a00
+set:	.quad	0x8000000200000a00
 zero:	.quad	0, 0
 mypid:	.quad	0
 want:
@@ -452,7 +472,7 @@ want:
 	.quad	0x2ff22
 	.quad	0x3ff22
 	.quad	0x10000000022
-	.quad	0x1ff24
+	.quad	0x1ff40
 	.quad	0x3ff22
 	.quad	0x2ff22
 	.quad	0x1ff22

@@ -274,7 +274,7 @@ i2:	.long	0, 0, -1, 0, 77, 0, 2, 0
 	.zero	96
 two:	.quad	2
 lim:	.zero	16
-set:	.quad	0xa00000a00
+set:	.quad	0x8000000200000a00
 zero:	.quad	0
 mypid:	.quad	0
 want:
