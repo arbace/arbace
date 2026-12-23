@@ -2493,3 +2493,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** native-sample on this processor, 309 rows and controls with `f32-fcvt` among them, 0 failed; stopped before its last fixtures, since native-windows-1223 runs it whole on the merged head next. `goi init-order` 67 packages, 0 faults.
 - **Seven conversions** to unsafe.Pointer in go/arbace/corehs and go/arbace/goi were written as calls; the printed Go is the same to the byte.
 - **Lua as amd64 machine code is complete:** 17 of 17 cases equal the processor (mach-longjmp-1223's mark, 875 functions, 4,597,019 lines of text, lowered in 3,647 s with a peak of 6.7 GB). The slowest case, closures, takes 626 s on the evaluator; a goto searches its label from the start of its list, which ci-label-index-1223 cures.
+
+## 2026-12-23 20:49 UTC: A call between units converts narrow integers as gcc's machine code does (ci-call-types-1223)
+
+- **Silent before:** a unit may declare a function with other integer types than its definition has. ci passed the raw 64-bit value, so `unsigned getc_unlocked(void *)` at EOF compared unequal to 4294967295u: Lua's `files` and `data-stdin` looped for ever on LLVM's lowered road.
+- **Now:** the caller reads a narrow result at its own type, the callee a narrow parameter at its own. The link decides it (`call-width`), through aliases to their target, for calls without a prototype and implicit declarations too; where both sides agree, the text is what it was. In a lowered IR module, functions whose address is taken mask their narrow parameters at entry, and a call through a pointer hands an i32 as an int.
+- **Limits, named in doc/c/SPEC.md §12 and doc/core/SPEC.md §57.1:** a native's own widths aren't known at the link, so its calls stay as they were; an unsigned value of 2^31 or more through a pointer of another type arrives sign-extended (row r4).
+- **Judged** by the Mac at 709522d093: ten rows against gcc 15.2 and lli (test/c/call-types, step `c-call-types` in --full, 2 minutes), ci-run 188 of 188 at no measurable cost, Lua 17 of 17 on LLVM's lowered road, compile check of 52 sources, 0 failed. A non-author read it twice; its second reading found the aliases.
+- Built as recommended, not ruled by the user.
