@@ -467,15 +467,15 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
             (return (- eISDIR)))
 
-          (let [(values b ok) (.inOf s a2 (clampCount a3))]
-            (when (not ok)
-              (return (- eFAULT)))
-            (let [(values k err) (.ReadAt (.-f of) b (conv int64 a4))]
-              (when (and (!= err nil) (!= err io/EOF))
-                (return (eno err)))
-
-              (.Put m a2 (subslice b _ k))
-              (return (conv int64 k))))))
+          (let [^int64 off (conv int64 a4)]
+            (return (.fillTo s a2 (clampCount a3)
+                      (fn ^int64 [^{:tag (slice byte)} b]
+                        (let [(values k err) (.ReadAt (.-f of) b off)]
+                          (when (and (!= err nil) (!= err io/EOF))
+                            (return (eno err)))
+                          (set! off + (conv int64 k))
+                          (return (conv int64 k))))
+                      true)))))
       (case [18] ; pwrite64
         (let [of (.getIO s (fdArg a1))]
           (when (== of nil)
@@ -843,6 +843,8 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.Tid s)))
       (case [217] ; getdents64
         (return (.getdents s (fdArg a1) a2 a3)))
+      (case [98] ; getrusage
+        (return (.getrusage s (conv int32 a1) a2)))
       (case [228] ; clock_gettime
         (let [(values sec nsec ok) (.clockNow s (fdArg a1))]
           (when (not ok)
@@ -883,14 +885,12 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
 
             (return 0))))
       (case [318] ; getrandom
-        (let [(values b ok) (.inOf s a1 (clampCount a2))]
-          (when (not ok)
-            (return (- eFAULT)))
-          (when [(values _ err) (rand/Read b)] (!= err nil)
-            (return (eno err)))
-
-          (.Put m a1 b)
-          (return (conv int64 (len b))))))
+        (return (.fillTo s a1 (clampCount a2)
+                  (fn ^int64 [^{:tag (slice byte)} b]
+                    (when [(values _ err) (rand/Read b)] (!= err nil)
+                      (return (eno err)))
+                    (return (conv int64 (len b))))
+                  true))))
 
     (- eNOSYS)))
 
@@ -1101,15 +1101,43 @@ kept for the next read; -ERESTARTSYS when a signal interrupted the wait (the op 
 
 
 
-(go/method inOf "inOf is a buffer of its own for a system call to fill and put at a (Mem.Put: across adjacent mappings too), of the n
-bytes asked those writable slabs hold without a gap: a read whose buffer runs into an unmapped page answers that short count, as
-Linux's read of a file does (filemap_read), and EFAULT (ok false) when not one byte is writable (the c-left-rows review's row 21,
-point 4; a pipe's all-or-nothing chunk is SPEC §12's named limit).
-" [^{:tag (* Sys)} s ^uint64 a ^uint64 n] :results [(slice byte) bool]
-  (let [k (.Writable (.-M s) a n)]
-    (when (and (== k 0) (!= n 0))
-      (return nil false))
-    (return (make (slice byte) k) true)))
+(go/method fillTo "fillTo is a system call's filling of the n bytes at a (read, pread, readv, getrandom) by fill, which fills the
+slice it is given and answers its count or -errno, of those bytes writable slabs hold without a gap: a buffer whose end runs
+into an unmapped page answers that short count, as Linux's read of a file does (filemap_read), and EFAULT when not one byte is
+writable (the c-left-rows review's row 21, point 4; a pipe's all-or-nothing chunk is SPEC §12's named limit). When one slab
+holds the run, fill fills the slab's own bytes, no copy (the re-check's MEDIUM 1: a 64 MiB count on a pipe holding a byte
+cost a 64 MiB buffer); across adjacent slabs, through a buffer of at most readTurn bytes put after each turn (Mem.Put), turn
+after turn while fill fills whole turns and again (a description whose read never blocks: a pipe's second turn would wait).
+" ^int64 [^{:tag (* Sys)} s ^uint64 a ^uint64 n ^{:tag (func [(slice byte)] [int64])} fill ^bool again]
+  (let [m (.-M s)
+        k (.Writable m a n)]
+    (when (== k 0)
+      (when (!= n 0)
+        (return (- eFAULT)))
+      (return (fill (make (slice byte) 0))))
+
+    (when [d (.w m a k)] (!= d nil) ; one slab: its own bytes
+      (return (fill d)))
+
+    (let [buf (make (slice byte) (min k readTurn))
+          ^uint64 done 0]
+      (while (< done k)
+        (let [t (min (- k done) readTurn)
+              r (fill (subslice buf _ t))]
+          (when (<= r 0)
+            (when (> done 0)
+              (return (conv int64 done)))
+            (return r))
+
+          (.Put m (+ a done) (subslice buf _ r))
+          (set! done + (conv uint64 r))
+          (when (or (< (conv uint64 r) t) (not again))
+            (break))))
+
+      (conv int64 done))))
+
+(go/const "readTurn is fillTo's turn across adjacent slabs: the most bytes it reads through a buffer of its own at once.\n"
+  [^{:val 65536} readTurn 65536])
 
 (go/method outOf "outOf is the n bytes at a for a system call to write out, those slabs hold without a gap (across adjacent mappings: R's
 copy): the short count of a write whose buffer runs into an unmapped page, EFAULT (ok false) when not one byte is mapped.
@@ -1119,14 +1147,31 @@ copy): the short count of a write whose buffer runs into an unmapped page, EFAUL
       (return nil false))
     (return (.R (.-M s) a k) true)))
 
-(go/method readInto "readInto is read(2) of n bytes at a from the description: into a buffer of its own (inOf), the bytes read put.\n" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 a ^uint64 n]
-  (let [(values b ok) (.inOf s a n)]
-    (when (not ok)
-      (return (- eFAULT)))
-    (let [r (.doRead s of b)]
-      (when (> r 0)
-        (.Put (.-M s) a (subslice b _ r)))
-      r)))
+(go/method readInto "readInto is read(2) of n bytes at a from the description (fillTo: straight into one slab's bytes, or in turns across\nadjacent ones while the description's read never blocks).\n" ^int64 [^{:tag (* Sys)} s ^{:tag (* sysFile)} of ^uint64 a ^uint64 n]
+  (.fillTo s a n (fn ^int64 [^{:tag (slice byte)} b] (.doRead s of b)) (not (.mayBlock of))))
+
+(go/method getrusage "getrusage is getrusage(2): who RUSAGE_SELF (0) or RUSAGE_THREAD (1) the host process's usage, as the program is
+the process (a thread's own usage not kept apart), RUSAGE_CHILDREN (-1) the host's children's (the processes execve ran), else
+EINVAL; struct rusage's 144 bytes put at a (its times, ru_maxrss in KiB, the counts). It was ENOSYS; the c-left-rows re-check's
+row bounds a read's peak memory by its ru_maxrss.
+" ^int64 [^{:tag (* Sys)} s ^int32 who ^uint64 a]
+  (when (and (!= who 0) (!= who 1) (!= who -1))
+    (return (- eINVAL)))
+
+  (let [^int hw (conv int who)]
+    (when (== who 1)
+      (set! hw 0))
+
+    (let [(values vs err) (hostRusage hw)
+          b (make (slice byte) 144)]
+      (when (!= err nil)
+        (return (eno err)))
+
+      (range [i v vs]
+        (.PutUint64 binary/LittleEndian (subslice b (* 8 i)) (conv uint64 v)))
+
+      (.Put (.-M s) a b)
+      (return 0))))
 
 (go/method putStat "putStat fills a struct stat of its own and puts it at buf (sysPutStat; across adjacent mappings too).\n" [^{:tag (* Sys)} s ^uint64 buf ^os/FileInfo fi]
   (let [b (make (slice byte) 144)]
