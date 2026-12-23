@@ -6824,6 +6824,40 @@ Faults found beside other slices; each printed right or refused by name:
 - **What array a string literal initializes**: one rule, cfacts' `char-array?`, for ci, cgo and c2r. `long long` is none of its elements
   (c2r's own list had it): gcc and ci refuse `long long a[] = "ab"`, so no valid program tells the two apart, and there is no mutant.
 
+### 15.26 Compound literals of static storage, at every scope (static-literal-1223)
+
+Leftovers-1222 row 55 and the review of c2r-left-3's finding 1: c2r printed C23's `(static T){..}` in a function as a local of the
+function, set again at each call (rv3-cl.c: gcc 15 `-std=gnu23` answers `6 7 8`, c2r `6 6 6`). At this slice's base §15.25's bullet
+(118c6c10f7) already prints it as the module's static `c2r_literal_FUNCTION`; the probe's shape is now a row of its own. What was left:
+
+- **At file scope** every compound literal has static storage (C23 6.5.2.5p5): `static struct s *p = &(struct s){1, &v};`,
+  `int *ap = (int[]){1, 2, 3};`. c2r refused the whole unit's statics by name ("a compound literal outside a block"). A static's
+  initializer is now translated knowing its object (static-form's `:sname`), and static-lit makes each literal there the module's
+  `static mut c2r_literal_OBJECT` (own-name, KIND `literal`), set by its constant initializer, the object's initializer naming its
+  address: `static mut p: *mut s = &raw mut c2r_literal_p;`. One object an operation (its value's name caches the place); a nested
+  literal is made first and named after (`&(struct s *){&(struct s){5, 0}}`: `c2r_literal_pp`, then `c2r_literal_pp__2x` holding its
+  address). Two literals of one value are two objects. cgo needs nothing: a file-scope literal is ci's object (`OBJECT.clit.N` in
+  ci's statics), which cf2g's functions read in crt's memory, plain.
+- **In a function**, nested, an array's, the same address at every call, two beside a block static: c2r's `c2r_literal_FUNCTION`
+  statics answer gcc's (c-static-literal-nest.c); cgo leaves each function that uses one as an object machine, by name ("a compound
+  literal of static storage"), so cf2g's function reads ci's static.
+- **Of thread storage** (`(static thread_local int){10}`, a second thread counting from 10 again): c2r refuses the function by name
+  ("a compound literal of thread storage: not yet"), cgo leaves it machine by name, as before; the row pins both.
+
+Fixtures (both samples): c-static-literal-file.c, c-static-literal-nest.c, c-static-literal-thread.c (`c2r-expect:` pins c2r's
+refusal). Controls: c2r's `literal-shared` (one static for file-scope literals of one type and initializer: `one == two`) and
+`literal-zero` (the file-scope literal's static zero, its initializer dropped), both by the run of c-static-literal-file.c; cgo's
+`thread-literal-auto` (a literal of thread storage made an object of the frame, where the frame has room, new at each call), by the run of
+c-static-literal-thread.c. `static-literal-auto` (both raisers) is refused by c-static-literal-nest.c's run too.
+
+Decisions, built as recommended, not ruled:
+
+| | decision | instead of | why |
+|---|---|---|---|
+| SL-D1 | a file-scope literal is named `c2r_literal_OBJECT`, the object whose initializer holds it, KIND `literal` as a function's | a KIND of its own (`fliteral`), or a counter | a function and a file-scope object of one unit never share a name, so the part is one-to-one; own-name's `2x` tells a second literal of one object, and SPEC §15.24's argument holds unchanged |
+| SL-D2 | c2r refuses a literal of thread storage by name | a Rust `#[thread_local]` static (unstable) or `thread_local!` (a closure at every access) | no thread runs on c2r's route (a probe calling `pthread_create`: the Rust run's status 139 against ci's 0), so no row could judge one; c2r prints a `_Thread_local` object as a plain `static mut` too, which one thread cannot tell apart. Both together when threads run |
+| SL-D3 | cgo keeps a function with a block-scope static or thread literal machine | a Go package-level variable a literal, set once | the object is ci's (cf2g's function reads it), one rule with block statics' machine refusal before cgo's statics are its own; a file-scope literal is already plain |
+
 ## 16. CR6: the binary encoding and keys per unit
 
 CR6 of doc/core/PLAN.md §5, after the user's D3 (2026-12-17 06:17 UTC): **CRS20 (b)**, Arbace's own binary encoding after

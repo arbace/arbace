@@ -4217,19 +4217,25 @@
     {:init-list args :els els}))
 
 (defn- static-lit
-  "A function's compound literal of static storage, of C type T and Rust type R, initialized by X (init-list's): its static's name,
-  c2r_literal_FUNCTION, one an operation; nil for an automatic one. A thread's is refused. C2R_FAULT static-literal-auto: nil, a new
-  object at each evaluation."
+  "A compound literal of static storage, of C type T and Rust type R, initialized by X (init-list's): its static's name, one an
+  operation; nil for an automatic one. A function's (C23's `(static T){..}`) c2r_literal_FUNCTION; one at file scope, in a
+  static's initializer (static-form's :sname: C23 6.5.2.5p5, static storage outside a function, `static struct s *p = &(struct
+  s){..}`), c2r_literal_OBJECT (SPEC §15.26; a function and an object of one unit never share a name). A thread's is refused.
+  C2R_FAULT static-literal-auto: nil in a function, a new object at each evaluation; literal-shared: one static for literals at
+  file scope of one type and initializer; literal-zero: the file scope's static zero, its initializer dropped."
   [op t r x]
-  (let [m (cs/undatum (:c.meta (attrs op))) f (:cname @*f*) pv (first (results op))
+  (let [m (cs/undatum (:c.meta (attrs op))) f (:cname @*f*) o (when-not f (:sname @*f*)) pv (first (results op))
         bs @(:bstatics *p*)]
     (when (:thread_local m) (machine! :compound-lit "a compound literal of thread storage: not yet"))
-    (when (and f (:static m) (not (fault? "static-literal-auto")))
+    (when (or (and f (:static m) (not (fault? "static-literal-auto"))) o)
       (or (some #(when (= pv (:pv %)) (:place %)) bs)
           (let [_ (when-not (const-init? x) (machine! :static "a static compound literal's initializer not constant"))
-                s (own-name "literal" [(str f)] (map :sym bs)) al (over-align [] t r) p (if al (field-0 s) s)]
-            (swap! (:bstatics *p*) conj {:sym s :r r :t t :pv pv :al al :ga {} :cname (str s) :place p :init (init-value t r (bare-addrs x))})
-            p)))))
+                init (init-value t r (bare-addrs x))]
+            (or (when (and o (fault? "literal-shared")) (some #(when (and (:file %) (= [r init] [(:r %) (:init %)])) (:place %)) bs))
+                (let [s (own-name "literal" [(str (or f o))] (map :sym bs)) al (over-align [] t r) p (if al (field-0 s) s)]
+                  (swap! (:bstatics *p*) conj {:sym s :r r :t t :pv pv :al al :ga {} :cname (str s) :place p :file (some? o)
+                                               :init (when-not (and o (fault? "literal-zero")) init)})
+                  p)))))))
 
 (defn- compound-lit
   "A compound literal (C23 6.5.2.5; §15.3): an unnamed object of its type, initialized by its list (init-value: designators,
@@ -4237,7 +4243,8 @@
   `return (struct A) {..}`, an assignment from one), its value, the Rust literal; else (its address taken, an array decayed,
   a member written) a Rust local of the enclosing C block (*cblock*), declared zero first in that block (`let mut clN: T =
   ZERO;`), its place `*{ clN = INIT; &raw mut clN }`: set where C evaluates it, its lifetime the block's. One of static storage
-  (C23's `(static T){..}`) a static of the module set once, as a block's static (static-lit); a thread's refused by name."
+  (C23's `(static T){..}`), or one at file scope, a static of the module set once, as a block's static (static-lit); a thread's
+  refused by name."
   [op args]
   (let [a (attrs op)
         t (:c.type a)
@@ -5741,7 +5748,7 @@
         r (rtype t)
         word (static-word nm)
         init (if (seq (regions v))
-               (binding [*f* (atom {:names {} :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0 :decls {} :callees #{} :slocals #{} :folds (fold-heads v)})
+               (binding [*f* (atom {:names {} :mut #{} :n 0 :labels 0 :used #{} :unsafe 0 :raw 0 :decls {} :callees #{} :slocals #{} :folds (fold-heads v) :sname nm})
                          *uses* (function-uses v)
                          *cons* (consumers v)
                          *prod* (producers v)
