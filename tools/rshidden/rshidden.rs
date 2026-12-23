@@ -8,8 +8,9 @@
 // helper's .tmp/repr-rust/sysroot):
 //   RUSTC_BOOTSTRAP=1 R/bin/rustc --edition 2024 --sysroot S -L native=R/lib -C link-arg=-Wl,-rpath,R/lib -o rshidden rshidden.rs
 //   ./rshidden OUT rustc --edition 2024 --crate-type lib --emit=metadata -o empty.rmeta empty.rs
-// OUT is arbace/rust/front/std_hidden.ae's map: (CONTAINER FEATURE NAME ...) lines, FEATURE `-` for the private ones,
-// CONTAINER the impl's or the trait's path as std-iface.edn writes it.
+//   python3 group.py OUT STD-IFACE.edn arbace/rust/front/std_hidden.ae
+// OUT holds (CONTAINER FEATURE NAME ...) lines, FEATURE `-` for the private ones, CONTAINER the impl's or the trait's path as
+// std-iface.edn writes it; group.py writes them as std_hidden.ae's lines.
 #![feature(rustc_private)]
 extern crate rustc_ast;
 extern crate rustc_driver;
