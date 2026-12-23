@@ -1,5 +1,5 @@
 # A reserved frm read in DYN (CRS23 A8b; rv-crs23-a8-2, LOW 5; doc/core/SPEC.md §45.3): fcvt.d.wu is exact in every mode, so the table's
-# row for FCVT_D_WU (exact-rm) refuses only a reserved mode, and DYN's frm of 5 to 7 is one: the ISA manual's F chapter makes the
+# row for FCVT_D_WU (rounding) refuses only a reserved mode, and DYN's frm of 5 to 7 is one: the ISA manual's F chapter makes the
 # instruction illegal. frm itself holds any three bits: fsrmi writes 6 and frrm reads it back. 1: frm RMM (4), the last mode; 2: fcvt.d.wu
 # in DYN with frm RMM, exact; 3: fsrmi writes the reserved 6, the old 4 returned; 4: fcvt.d.wu in DYN with frm 6, an illegal instruction
 # (on Linux SIGILL): the table refuses it by name at step 4, as fpsample's refused-programs states. One record a program: the trap

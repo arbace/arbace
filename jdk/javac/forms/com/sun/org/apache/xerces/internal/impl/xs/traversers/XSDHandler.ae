@@ -690,45 +690,174 @@
                 ^:mutable ^Element newSchemaRoot nil]
             (loop [child (DOMUtil/getFirstChildElement rootNode)]
               (when (some? child)
-                (let [^:mutable ^String schemaNamespace nil
-                      ^:mutable ^String schemaHint nil
-                      localName (DOMUtil/getLocalName child)
-                      ^:mutable ^short refType -1
-                      ^:mutable importCollision false]
-                  (if (.equals localName SchemaSymbols/ELT_ANNOTATION)
-                      (recur (DOMUtil/getNextSiblingElement child))
-                      (do
-                        (cond
-                          (.equals localName SchemaSymbols/ELT_IMPORT)
-                            (do
-                              (set! refType XSDDescription/CONTEXT_IMPORT)
-                              (let [importAttrs (.checkAttributes
-                                                  fAttributeChecker
-                                                  child
-                                                  true
-                                                  currSchemaInfo)]
-                                (set! schemaHint
-                                      (cast String
-                                            (aget
+                (label :for-body
+                  (let [^:mutable ^String schemaNamespace nil
+                        ^:mutable ^String schemaHint nil
+                        localName (DOMUtil/getLocalName child)
+                        ^:mutable ^short refType -1
+                        ^:mutable importCollision false]
+                    (when-not (.equals localName SchemaSymbols/ELT_ANNOTATION)
+                      (cond
+                        (.equals localName SchemaSymbols/ELT_IMPORT)
+                          (do
+                            (set! refType XSDDescription/CONTEXT_IMPORT)
+                            (let [importAttrs (.checkAttributes
+                                                fAttributeChecker
+                                                child
+                                                true
+                                                currSchemaInfo)]
+                              (set! schemaHint
+                                    (cast String
+                                          (aget importAttrs
+                                                XSAttributeChecker/ATTIDX_SCHEMALOCATION)))
+                              (set! schemaNamespace
+                                    (cast String
+                                          (aget importAttrs XSAttributeChecker/ATTIDX_NAMESPACE)))
+                              (when (some? schemaNamespace)
+                                (set! schemaNamespace (.addSymbol fSymbolTable schemaNamespace)))
+                              (let [importChild (DOMUtil/getFirstChildElement child)]
+                                (if (some? importChild)
+                                    (let [importComponentType (DOMUtil/getLocalName importChild)]
+                                      (if (.equals importComponentType SchemaSymbols/ELT_ANNOTATION)
+                                          (.addAnnotation
+                                            sg
+                                            (.traverseAnnotationDecl
+                                              fElementTraverser
+                                              importChild
                                               importAttrs
-                                              XSAttributeChecker/ATTIDX_SCHEMALOCATION)))
-                                (set! schemaNamespace
-                                      (cast String
-                                            (aget importAttrs XSAttributeChecker/ATTIDX_NAMESPACE)))
-                                (when (some? schemaNamespace)
-                                  (set! schemaNamespace (.addSymbol fSymbolTable schemaNamespace)))
-                                (let [importChild (DOMUtil/getFirstChildElement child)]
-                                  (if (some? importChild)
-                                      (let [importComponentType (DOMUtil/getLocalName importChild)]
+                                              true
+                                              currSchemaInfo))
+                                          (.reportSchemaError
+                                            this
+                                            "s4s-elt-must-match.1"
+                                            (new
+                                              Object/1
+                                              [localName "annotation?" importComponentType])
+                                            child))
+                                      (when (some? (DOMUtil/getNextSiblingElement importChild))
+                                        (.reportSchemaError
+                                          this
+                                          "s4s-elt-must-match.1"
+                                          (new Object/1
+                                               [localName
+                                                "annotation?"
+                                                (DOMUtil/getLocalName
+                                                  (DOMUtil/getNextSiblingElement importChild))])
+                                          child)))
+                                    (let [text (DOMUtil/getSyntheticAnnotation child)]
+                                      (when (some? text)
+                                        (.addAnnotation
+                                          sg
+                                          (.traverseSyntheticAnnotation
+                                            fElementTraverser
+                                            child
+                                            text
+                                            importAttrs
+                                            true
+                                            currSchemaInfo)))))
+                                (.returnAttrArray fAttributeChecker importAttrs currSchemaInfo)
+                                (when (identical?
+                                        schemaNamespace
+                                        (.-fTargetNamespace currSchemaInfo))
+                                  (.reportSchemaError
+                                    this
+                                    ^String (if (some? schemaNamespace)
+                                                "src-import.1.1"
+                                                "src-import.1.2")
+                                    (new Object/1 [schemaNamespace])
+                                    child)
+                                  (break :for-body))
+                                (if (.isAllowedNS currSchemaInfo schemaNamespace)
+                                    (when (and (not fHonourAllSchemaLocations)
+                                               (not fNamespaceGrowth))
+                                      (break :for-body))
+                                    (.addAllowedNS currSchemaInfo schemaNamespace))
+                                (let [tns (.null2EmptyString
+                                            this
+                                            (.-fTargetNamespace currSchemaInfo))
+                                      ^:mutable ^{:tag (List String)} ins (cast
+                                                                            List
+                                                                            (.get fImportMap tns))]
+                                  (if (nil? ins)
+                                      (do
+                                        (.add fAllTNSs tns)
+                                        (set! ins (^:diamond ArrayList.))
+                                        (.put fImportMap tns ins)
+                                        (.add ins schemaNamespace))
+                                      (when-not (.contains ins schemaNamespace)
+                                        (.add ins schemaNamespace)))
+                                  (.reset fSchemaGrammarDescription)
+                                  (.setContextType
+                                    fSchemaGrammarDescription
+                                    XSDDescription/CONTEXT_IMPORT)
+                                  (.setBaseSystemId
+                                    fSchemaGrammarDescription
+                                    (.doc2SystemId this schemaRoot))
+                                  (.setLiteralSystemId fSchemaGrammarDescription schemaHint)
+                                  (.setLocationHints
+                                    fSchemaGrammarDescription
+                                    (new String/1 [schemaHint]))
+                                  (.setTargetNamespace fSchemaGrammarDescription schemaNamespace)
+                                  (let [isg (.findGrammar
+                                              this
+                                              fSchemaGrammarDescription
+                                              fNamespaceGrowth)]
+                                    (when (some? isg)
+                                      (cond
+                                        fNamespaceGrowth
+                                          (try
+                                            (if (.contains
+                                                  (.getDocumentLocations isg)
+                                                  (XMLEntityManager/expandSystemId
+                                                    schemaHint
+                                                    (.getBaseSystemId fSchemaGrammarDescription)
+                                                    false))
+                                                (break :for-body)
+                                                (set! importCollision true))
+                                            (catch URI$MalformedURIException e))
+                                        (or (not fHonourAllSchemaLocations)
+                                            (.isExistingGrammar
+                                              this
+                                              fSchemaGrammarDescription
+                                              false))
+                                          (break :for-body)))
+                                    (set! newSchemaRoot
+                                          (.resolveSchema
+                                            this
+                                            fSchemaGrammarDescription
+                                            false
+                                            child
+                                            (nil? isg))))))))
+                        (or (.equals localName SchemaSymbols/ELT_INCLUDE)
+                            (.equals localName SchemaSymbols/ELT_REDEFINE))
+                          (let [includeAttrs (.checkAttributes
+                                               fAttributeChecker
+                                               child
+                                               true
+                                               currSchemaInfo)]
+                            (set! schemaHint
+                                  (cast
+                                    String
+                                    (aget includeAttrs XSAttributeChecker/ATTIDX_SCHEMALOCATION)))
+                            (when (.equals localName SchemaSymbols/ELT_REDEFINE)
+                              (when (nil? fRedefine2NSSupport)
+                                (set! fRedefine2NSSupport (^:diamond HashMap.)))
+                              (.put fRedefine2NSSupport
+                                    child
+                                    (SchemaNamespaceSupport. (.-fNamespaceSupport currSchemaInfo))))
+                            (if (.equals localName SchemaSymbols/ELT_INCLUDE)
+                                (let [includeChild (DOMUtil/getFirstChildElement child)]
+                                  (if (some? includeChild)
+                                      (let [includeComponentType (DOMUtil/getLocalName includeChild)]
                                         (if (.equals
-                                              importComponentType
+                                              includeComponentType
                                               SchemaSymbols/ELT_ANNOTATION)
                                             (.addAnnotation
                                               sg
                                               (.traverseAnnotationDecl
                                                 fElementTraverser
-                                                importChild
-                                                importAttrs
+                                                includeChild
+                                                includeAttrs
                                                 true
                                                 currSchemaInfo))
                                             (.reportSchemaError
@@ -736,9 +865,9 @@
                                               "s4s-elt-must-match.1"
                                               (new
                                                 Object/1
-                                                [localName "annotation?" importComponentType])
+                                                [localName "annotation?" includeComponentType])
                                               child))
-                                        (when (some? (DOMUtil/getNextSiblingElement importChild))
+                                        (when (some? (DOMUtil/getNextSiblingElement includeChild))
                                           (.reportSchemaError
                                             this
                                             "s4s-elt-must-match.1"
@@ -747,7 +876,7 @@
                                               [localName
                                                "annotation?"
                                                (DOMUtil/getLocalName
-                                                 (DOMUtil/getNextSiblingElement importChild))])
+                                                 (DOMUtil/getNextSiblingElement includeChild))])
                                             child)))
                                       (let [text (DOMUtil/getSyntheticAnnotation child)]
                                         (when (some? text)
@@ -757,254 +886,113 @@
                                               fElementTraverser
                                               child
                                               text
-                                              importAttrs
+                                              includeAttrs
                                               true
-                                              currSchemaInfo)))))
-                                  (.returnAttrArray fAttributeChecker importAttrs currSchemaInfo)
-                                  (when (identical?
-                                          schemaNamespace
-                                          (.-fTargetNamespace currSchemaInfo))
-                                    (.reportSchemaError
-                                      this
-                                      ^String (if (some? schemaNamespace)
-                                                  "src-import.1.1"
-                                                  "src-import.1.2")
-                                      (new Object/1 [schemaNamespace])
-                                      child)
-                                    (continue (DOMUtil/getNextSiblingElement child)))
-                                  (if (.isAllowedNS currSchemaInfo schemaNamespace)
-                                      (when (and
-                                              (not fHonourAllSchemaLocations)
-                                              (not fNamespaceGrowth))
-                                        (continue (DOMUtil/getNextSiblingElement child)))
-                                      (.addAllowedNS currSchemaInfo schemaNamespace))
-                                  (let [tns (.null2EmptyString
-                                              this
-                                              (.-fTargetNamespace currSchemaInfo))
-                                        ^:mutable ^{:tag (List String)} ins (cast
-                                                                              List
-                                                                              (.get fImportMap tns))]
-                                    (if (nil? ins)
-                                        (do
-                                          (.add fAllTNSs tns)
-                                          (set! ins (^:diamond ArrayList.))
-                                          (.put fImportMap tns ins)
-                                          (.add ins schemaNamespace))
-                                        (when-not (.contains ins schemaNamespace)
-                                          (.add ins schemaNamespace)))
-                                    (.reset fSchemaGrammarDescription)
-                                    (.setContextType
-                                      fSchemaGrammarDescription
-                                      XSDDescription/CONTEXT_IMPORT)
-                                    (.setBaseSystemId
-                                      fSchemaGrammarDescription
-                                      (.doc2SystemId this schemaRoot))
-                                    (.setLiteralSystemId fSchemaGrammarDescription schemaHint)
-                                    (.setLocationHints
-                                      fSchemaGrammarDescription
-                                      (new String/1 [schemaHint]))
-                                    (.setTargetNamespace fSchemaGrammarDescription schemaNamespace)
-                                    (let [isg (.findGrammar
-                                                this
-                                                fSchemaGrammarDescription
-                                                fNamespaceGrowth)]
-                                      (when (some? isg)
-                                        (cond
-                                          fNamespaceGrowth
-                                            (try
-                                              (if (.contains
-                                                    (.getDocumentLocations isg)
-                                                    (XMLEntityManager/expandSystemId
-                                                      schemaHint
-                                                      (.getBaseSystemId fSchemaGrammarDescription)
-                                                      false))
-                                                  (continue (DOMUtil/getNextSiblingElement child))
-                                                  (set! importCollision true))
-                                              (catch URI$MalformedURIException e))
-                                          (or (not fHonourAllSchemaLocations)
-                                              (.isExistingGrammar
-                                                this
-                                                fSchemaGrammarDescription
-                                                false))
-                                            (continue (DOMUtil/getNextSiblingElement child))))
+                                              currSchemaInfo))))))
+                                (loop [redefinedChild (DOMUtil/getFirstChildElement child)]
+                                  (when (some? redefinedChild)
+                                    (let [redefinedComponentType (DOMUtil/getLocalName
+                                                                   redefinedChild)]
+                                      (if (.equals
+                                            redefinedComponentType
+                                            SchemaSymbols/ELT_ANNOTATION)
+                                          (do
+                                            (.addAnnotation
+                                              sg
+                                              (.traverseAnnotationDecl
+                                                fElementTraverser
+                                                redefinedChild
+                                                includeAttrs
+                                                true
+                                                currSchemaInfo))
+                                            (DOMUtil/setHidden redefinedChild fHiddenNodes)
+                                            (recur (DOMUtil/getNextSiblingElement redefinedChild)))
+                                          (let [text (DOMUtil/getSyntheticAnnotation child)]
+                                            (if (some? text)
+                                                (do
+                                                  (.addAnnotation
+                                                    sg
+                                                    (.traverseSyntheticAnnotation
+                                                      fElementTraverser
+                                                      child
+                                                      text
+                                                      includeAttrs
+                                                      true
+                                                      currSchemaInfo))
+                                                  (recur
+                                                    (DOMUtil/getNextSiblingElement redefinedChild)))
+                                                (recur
+                                                  (DOMUtil/getNextSiblingElement redefinedChild)))))))))
+                            (.returnAttrArray fAttributeChecker includeAttrs currSchemaInfo)
+                            (when (nil? schemaHint)
+                              (.reportSchemaError
+                                this
+                                "s4s-att-must-appear"
+                                (new Object/1 ["<include> or <redefine>" "schemaLocation"])
+                                child))
+                            (let [^:mutable mustResolve false]
+                              (set! refType XSDDescription/CONTEXT_INCLUDE)
+                              (when (.equals localName SchemaSymbols/ELT_REDEFINE)
+                                (set! mustResolve (.nonAnnotationContent this child))
+                                (set! refType XSDDescription/CONTEXT_REDEFINE))
+                              (.reset fSchemaGrammarDescription)
+                              (.setContextType fSchemaGrammarDescription refType)
+                              (.setBaseSystemId fSchemaGrammarDescription
+                                                (.doc2SystemId this schemaRoot))
+                              (.setLocationHints
+                                fSchemaGrammarDescription
+                                (new String/1 [schemaHint]))
+                              (.setTargetNamespace fSchemaGrammarDescription callerTNS)
+                              (let [^:mutable alreadyTraversed false
+                                    schemaSource (.resolveSchemaSource
+                                                   this
+                                                   fSchemaGrammarDescription
+                                                   mustResolve
+                                                   child
+                                                   true)]
+                                (when (and fNamespaceGrowth
+                                           (== refType XSDDescription/CONTEXT_INCLUDE))
+                                  (try
+                                    (let [^:final schemaId (XMLEntityManager/expandSystemId
+                                                             (.getSystemId schemaSource)
+                                                             (.getBaseSystemId schemaSource)
+                                                             false)]
+                                      (set! alreadyTraversed
+                                            (.contains (.getDocumentLocations sg) schemaId)))
+                                    (catch URI$MalformedURIException e)))
+                                (if (not alreadyTraversed)
+                                    (do
                                       (set! newSchemaRoot
                                             (.resolveSchema
                                               this
+                                              schemaSource
                                               fSchemaGrammarDescription
-                                              false
-                                              child
-                                              (nil? isg))))))))
-                          (or (.equals localName SchemaSymbols/ELT_INCLUDE)
-                              (.equals localName SchemaSymbols/ELT_REDEFINE))
-                            (let [includeAttrs (.checkAttributes
-                                                 fAttributeChecker
-                                                 child
-                                                 true
-                                                 currSchemaInfo)]
-                              (set! schemaHint
-                                    (cast String
-                                          (aget includeAttrs
-                                                XSAttributeChecker/ATTIDX_SCHEMALOCATION)))
-                              (when (.equals localName SchemaSymbols/ELT_REDEFINE)
-                                (when (nil? fRedefine2NSSupport)
-                                  (set! fRedefine2NSSupport (^:diamond HashMap.)))
-                                (.put
-                                  fRedefine2NSSupport
-                                  child
-                                  (SchemaNamespaceSupport. (.-fNamespaceSupport currSchemaInfo))))
-                              (if (.equals localName SchemaSymbols/ELT_INCLUDE)
-                                  (let [includeChild (DOMUtil/getFirstChildElement child)]
-                                    (if (some? includeChild)
-                                        (let [includeComponentType (DOMUtil/getLocalName
-                                                                     includeChild)]
-                                          (if (.equals
-                                                includeComponentType
-                                                SchemaSymbols/ELT_ANNOTATION)
-                                              (.addAnnotation
-                                                sg
-                                                (.traverseAnnotationDecl
-                                                  fElementTraverser
-                                                  includeChild
-                                                  includeAttrs
-                                                  true
-                                                  currSchemaInfo))
-                                              (.reportSchemaError
-                                                this
-                                                "s4s-elt-must-match.1"
-                                                (new
-                                                  Object/1
-                                                  [localName "annotation?" includeComponentType])
-                                                child))
-                                          (when (some? (DOMUtil/getNextSiblingElement includeChild))
-                                            (.reportSchemaError
-                                              this
-                                              "s4s-elt-must-match.1"
-                                              (new
-                                                Object/1
-                                                [localName
-                                                 "annotation?"
-                                                 (DOMUtil/getLocalName
-                                                   (DOMUtil/getNextSiblingElement includeChild))])
-                                              child)))
-                                        (let [text (DOMUtil/getSyntheticAnnotation child)]
-                                          (when (some? text)
-                                            (.addAnnotation
-                                              sg
-                                              (.traverseSyntheticAnnotation
-                                                fElementTraverser
-                                                child
-                                                text
-                                                includeAttrs
-                                                true
-                                                currSchemaInfo))))))
-                                  (loop [redefinedChild (DOMUtil/getFirstChildElement child)]
-                                    (when (some? redefinedChild)
-                                      (let [redefinedComponentType (DOMUtil/getLocalName
-                                                                     redefinedChild)]
-                                        (if (.equals
-                                              redefinedComponentType
-                                              SchemaSymbols/ELT_ANNOTATION)
-                                            (do
-                                              (.addAnnotation
-                                                sg
-                                                (.traverseAnnotationDecl
-                                                  fElementTraverser
-                                                  redefinedChild
-                                                  includeAttrs
-                                                  true
-                                                  currSchemaInfo))
-                                              (DOMUtil/setHidden redefinedChild fHiddenNodes)
-                                              (recur (DOMUtil/getNextSiblingElement redefinedChild)))
-                                            (let [text (DOMUtil/getSyntheticAnnotation child)]
-                                              (if (some? text)
-                                                  (do
-                                                    (.addAnnotation
-                                                      sg
-                                                      (.traverseSyntheticAnnotation
-                                                        fElementTraverser
-                                                        child
-                                                        text
-                                                        includeAttrs
-                                                        true
-                                                        currSchemaInfo))
-                                                    (recur
-                                                      (DOMUtil/getNextSiblingElement redefinedChild)))
-                                                  (recur
-                                                    (DOMUtil/getNextSiblingElement redefinedChild)))))))))
-                              (.returnAttrArray fAttributeChecker includeAttrs currSchemaInfo)
-                              (when (nil? schemaHint)
-                                (.reportSchemaError
-                                  this
-                                  "s4s-att-must-appear"
-                                  (new Object/1 ["<include> or <redefine>" "schemaLocation"])
-                                  child))
-                              (let [^:mutable mustResolve false]
-                                (set! refType XSDDescription/CONTEXT_INCLUDE)
-                                (when (.equals localName SchemaSymbols/ELT_REDEFINE)
-                                  (set! mustResolve (.nonAnnotationContent this child))
-                                  (set! refType XSDDescription/CONTEXT_REDEFINE))
-                                (.reset fSchemaGrammarDescription)
-                                (.setContextType fSchemaGrammarDescription refType)
-                                (.setBaseSystemId
-                                  fSchemaGrammarDescription
-                                  (.doc2SystemId this schemaRoot))
-                                (.setLocationHints
-                                  fSchemaGrammarDescription
-                                  (new String/1 [schemaHint]))
-                                (.setTargetNamespace fSchemaGrammarDescription callerTNS)
-                                (let [^:mutable alreadyTraversed false
-                                      schemaSource (.resolveSchemaSource
-                                                     this
-                                                     fSchemaGrammarDescription
-                                                     mustResolve
-                                                     child
-                                                     true)]
-                                  (when (and fNamespaceGrowth
-                                             (== refType XSDDescription/CONTEXT_INCLUDE))
-                                    (try
-                                      (let [^:final schemaId (XMLEntityManager/expandSystemId
-                                                               (.getSystemId schemaSource)
-                                                               (.getBaseSystemId schemaSource)
-                                                               false)]
-                                        (set! alreadyTraversed
-                                              (.contains (.getDocumentLocations sg) schemaId)))
-                                      (catch URI$MalformedURIException e)))
-                                  (if (not alreadyTraversed)
-                                      (do
-                                        (set! newSchemaRoot
-                                              (.resolveSchema
-                                                this
-                                                schemaSource
-                                                fSchemaGrammarDescription
-                                                mustResolve
-                                                child))
-                                        (set! schemaNamespace (.-fTargetNamespace currSchemaInfo)))
-                                      (set! fLastSchemaWasDuplicate true)))))
-                          :else (break))
-                        (let [^:mutable ^XSDocumentInfo newSchemaInfo nil]
-                          (if fLastSchemaWasDuplicate
-                              (set!
-                                newSchemaInfo
-                                (when (some? newSchemaRoot)
-                                  (cast XSDocumentInfo (.get fDoc2XSDocumentMap newSchemaRoot))))
-                              (set! newSchemaInfo
-                                    (.constructTrees
-                                      this
-                                      newSchemaRoot
-                                      schemaHint
-                                      fSchemaGrammarDescription
-                                      importCollision)))
-                          (when (and (.equals localName SchemaSymbols/ELT_REDEFINE)
-                                     (some? newSchemaInfo))
-                            (when (nil? fRedefine2XSDMap)
-                              (set! fRedefine2XSDMap (^:diamond HashMap.)))
-                            (.put fRedefine2XSDMap child newSchemaInfo))
-                          (if (some? newSchemaRoot)
-                              (do
-                                (when (some? newSchemaInfo) (.add dependencies newSchemaInfo))
-                                (set! newSchemaRoot nil)
-                                (recur (DOMUtil/getNextSiblingElement child)))
-                              (recur (DOMUtil/getNextSiblingElement child)))))))))
+                                              mustResolve
+                                              child))
+                                      (set! schemaNamespace (.-fTargetNamespace currSchemaInfo)))
+                                    (set! fLastSchemaWasDuplicate true)))))
+                        :else (break))
+                      (let [^:mutable ^XSDocumentInfo newSchemaInfo nil]
+                        (if fLastSchemaWasDuplicate
+                            (set! newSchemaInfo
+                                  (when (some? newSchemaRoot)
+                                    (cast XSDocumentInfo (.get fDoc2XSDocumentMap newSchemaRoot))))
+                            (set! newSchemaInfo
+                                  (.constructTrees
+                                    this
+                                    newSchemaRoot
+                                    schemaHint
+                                    fSchemaGrammarDescription
+                                    importCollision)))
+                        (when (and (.equals localName SchemaSymbols/ELT_REDEFINE)
+                                   (some? newSchemaInfo))
+                          (when (nil? fRedefine2XSDMap)
+                            (set! fRedefine2XSDMap (^:diamond HashMap.)))
+                          (.put fRedefine2XSDMap child newSchemaInfo))
+                        (when (some? newSchemaRoot)
+                          (when (some? newSchemaInfo) (.add dependencies newSchemaInfo))
+                          (set! newSchemaRoot nil))))))
+                (recur (DOMUtil/getNextSiblingElement child))))
             (.put fDependencyMap currSchemaInfo dependencies)
             currSchemaInfo)))))
 
