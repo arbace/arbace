@@ -10,7 +10,7 @@ import (
 	"arbace/scm"
 )
 
-// The generated programs of bin/core-kernel bound-diff (doc/core/SPEC.md §50): random programs over CR8's boundary, quartet's worlds
+// The generated programs of bin/core-kernel bound-diff (doc/core/SPEC.md §53): random programs over CR8's boundary, quartet's worlds
 // (Scheme, OCaml, JavaScript, Python and C), each a boundary unit whose Go type the bound-diff build adds to a copy of coreunits and
 // registers here by a generated file (bdiff_units.go); the core build registers none. A program runs as quartet does (runQuartet),
 // its unit in quartet's place.
@@ -28,7 +28,7 @@ var bdiffUnits = map[string]func(*corebound.World) joiner{}
 var quartetUnit = func(w *corebound.World) joiner { return coreunits.NewQuartet(w) }
 
 // runBdiff runs the generated program name at path as quartet runs (MODE core, composed or compiled), its unit bdiffUnits'; a
-// program with a Haskell world (bound-diff --hs, doc/core/SPEC.md §50.7) as quintet runs, over the library's STG libs (the road
+// program with a Haskell world (bound-diff --hs, doc/core/SPEC.md §53.7) as quintet runs, over the library's STG libs (the road
 // compiled not for it: its Haskell side has no packages here).
 func runBdiff(name, path, mode, facts, libs string) int {
 	mk := bdiffUnits[name]

@@ -45,9 +45,9 @@ static long long round_(int x) {
   NOTE(r, 99);
   NOTE(rw(write(fd[1], p, 3 * 4096)), 3 * 4096);
   NOTE(rw(read(fd[0], p + 4096, 16)), -EFAULT);
-  { long got = 0, n; while (got < 3 * 4096 && (n = read(fd[0], p, 4096)) > 0) got += n; NOTE(got, 3 * 4096); } /* the pipe drained: crt hands back
-     the 16 bytes the refused read took as a read of their own, 16 first, where Linux reads whole pages (a finding of
-     emu-protect-1223, crt's and not PROT_EXEC's: the same in both rounds) */
+  NOTE(rw(read(fd[0], p, 4096)), 4096); /* the pipe drained by whole pages: the refused read left its bytes (pipe-efault-keep-run) */
+  NOTE(rw(read(fd[0], p, 4096)), 4096);
+  NOTE(rw(read(fd[0], p, 4096)), 4096);
   NOTE(rw(mprotect(p + 4096, 4096, PROT_READ | PROT_WRITE | x)), 0);
   TRY(*(volatile long *)(p + 4092) = 0x0102030405060708, p);
   NOTE(r, 99); NOTE(*(volatile long *)(p + 4092) == 0x0102030405060708, 1);

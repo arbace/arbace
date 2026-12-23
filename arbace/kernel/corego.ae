@@ -871,7 +871,11 @@
   "A scope's statements: an init statement merged into the if, for, switch or type switch it precedes (one statement)."
   [ss]
   (if (and (= 2 (count ss)) (#{:if :for :switch :type-switch} (:op (second ss))) (nil? (:init (second ss))))
-    [(assoc (second ss) :init (first ss))]
+    (do
+      ;; a for's own variables: one an iteration (Go 1.22; the checker's per-iteration!), a captured one renewed before the post
+      (when (and (= :for (:op (second ss))) (= :decl (:op (first ss))) (:lang122 *f*))
+        (doseq [x (:objs (first ss))] (when x (e/oset! x :per-iteration? true))))
+      [(assoc (second ss) :init (first ss))])
     [{:op :block :stmts ss}]))
 
 (defn- switch-stmt [o]
@@ -920,7 +924,9 @@
                          ;; each clause at its own line (its surface's: a trace names the case that panicked)
                          (let [line (or (nth cls i nil) line)
                                r (rgs i) [a bb] (rargs r) ops (rops r)
-                               tg (filterv #(and (#{"place.cell" "place.cell-set"} (oname %)) (:recv (attrs %))) ops)]
+                               tg (filterv #(and (#{"place.cell" "place.cell-set"} (oname %)) (:recv (attrs %))) ops)
+                               ;; a place that is no local variable (:targets [CLAUSE VALUE], a region each after the clauses')
+                               others (into {} (keep-indexed (fn [k [ci j]] (when (= ci i) [j (rgs (+ (count comms) k))])) (:targets at)))]
                            (if (nil? c)
                              {:op :comm :default true :comm nil :body (region-stmts r) :line line}
                              (if (= :send (:op c))
@@ -928,18 +934,24 @@
                                (let [ch (:ch c) et (elem-of (:type ch))
                                      of (fn [op] (let [src (if (= "place.cell" (oname op)) (first (oargs op)) (second (oargs op)))] (cond (= src a) 0 (= src bb) 1)))
                                      by (into {} (map (fn [op] [(of op) op]) tg))
-                                     ok? (contains? by 1)
+                                     ok? (or (contains? by 1) (contains? others 1))
+                                     other (fn [tr] (let [tops (rops tr)
+                                                          st (last (filter #(and (= "place.cell-set" (oname %)) (:recv (attrs %))) tops))
+                                                          _ (when-not st (refuse :shape "a select's target region of no assignment"))
+                                                          ss (region-stmts tr :skip #{st})]
+                                                      (when (seq ss) (refuse :shape "a select's target region of statements"))
+                                                      (place-of (first (oargs st)))))
                                      recv {:op :recv :x ch :type et :mode :value :comma-ok ok? :line line}
                                      comm (cond
-                                            (empty? tg) {:op :expr :x recv}
-                                            (every? #(= "place.cell" (oname %)) tg)
+                                            (and (empty? tg) (empty? others)) {:op :expr :x recv}
+                                            (and (empty? others) (every? #(= "place.cell" (oname %)) tg))
                                             (let [objs (mapv (fn [j T] (if-let [op (by j)]
                                                                          (let [x (local-obj (:name (attrs op)) T (first (ores op)))] (bind! (first (ores op)) {:var x}) x)
                                                                          (e/obj {:kind :var :name "_" :type T :local? true})))
                                                              (if ok? [0 1] [0]) [et :bool])]
                                               {:op :decl :objs objs :init (if ok? [recv {:op :ok :type :bool :mode :value}] [recv]) :short true})
                                             (every? #(= "place.cell-set" (oname %)) tg)
-                                            (let [lhs (mapv (fn [j] (if-let [op (by j)] (place-of (first (oargs op))) :blank)) (if ok? [0 1] [0]))
+                                            (let [lhs (mapv (fn [j] (if-let [op (by j)] (place-of (first (oargs op))) (if-let [tr (others j)] (other tr) :blank))) (if ok? [0 1] [0]))
                                                   rhs (if ok? [recv {:op :ok :type :bool :mode :value}] [recv])]
                                               {:op :assign :lhs lhs :rhs (mapv (fn [v l] (if (map? l) (to-iface v (:type l)) v)) rhs lhs)})
                                             :else (refuse :shape "a select's receive into a declaration and an assignment"))]
@@ -1025,8 +1037,9 @@
                       values (if (= (count values) (count lhs)) (mapv (fn [v l] (if (map? l) (boxed v (:type l)) v)) values lhs) values)]
                   (one {:op :assign :lhs lhs :rhs values}))
         (and (:with at) (:imm at)) (let [p (place-of (vs 0)) op* (assign-op at)]
-                                     (if (#{"+" "-"} op*)
-                                       (one {:op :incdec :inc (= "+" op*) :place p})
+                                     ;; (goi's runtime's inc! and dec!: a type with no num operation, a type parameter's, a complex)
+                                     (if (#{"+" "-" "inc!" "dec!"} op*)
+                                       (one {:op :incdec :inc (contains? #{"+" "inc!"} op*) :place p})
                                        (refuse :op "an increment of " op*)))
         (:with at) (let [p (place-of (vs 0)) v (x 1)]
                      (one {:op :op-assign :place p :value v :go/op (assign-op at) :type (:type p)}))

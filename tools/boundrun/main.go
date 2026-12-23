@@ -58,12 +58,14 @@
 //	                                    hsi's generator (hs.GenAOT) over quintet's Haskell side's modules into OUT, a directory a
 //	                                    module: the shapes bound-build --compiled registers its compiled closures at (§36.34)
 //	boundrun bdiff NAME CORE MODE [--facts FILE] [--libs DIR]
-//	                                    a program of bin/core-kernel bound-diff's (doc/core/SPEC.md §50), quartet's worlds over the
+//	                                    a program of bin/core-kernel bound-diff's (doc/core/SPEC.md §53), quartet's worlds over the
 //	                                    unit NAME its batch's build registers (bdiff.go, its glue bdiff_units.go); MODE core,
 //	                                    composed, or compiled with the sides the batch compiled; a program with a Haskell world
-//	                                    (bound-diff --hs, §50.7) as quintet runs, over the library's STG DIR, core or composed
+//	                                    (bound-diff --hs, §53.7) as quintet runs, over the library's STG DIR, core or composed
 //	boundrun bdiff-dump CORE SCMOUT JSOUT
 //	                                    quartet-dump's of a bound-diff program, its imports from Scheme stood in for by primitives
+//	boundrun read-control [--broken-reference] FILE...
+//	                                    each text read by the five worlds linked here, held to coreread's reading (readcontrol.go)
 //	boundrun expect FILE DIR            the hand-written expectation FILE (test/core/bound/cross.expect: (status N), (out
 //	                                    LINE CAUSE), (err LINE CAUSE), (refused KIND ...)) written as DIR/expect.{out,err,
 //	                                    status,refused}, the texts a run's are compared with
@@ -234,6 +236,8 @@ func main() {
 			}
 		}
 		os.Exit(runCross(os.Args[2], os.Args[3], facts, controls))
+	case "read-control":
+		os.Exit(readControl(os.Args[2:]))
 	case "expect":
 		if len(os.Args) < 4 {
 			fmt.Fprintln(os.Stderr, "boundrun expect FILE DIR")

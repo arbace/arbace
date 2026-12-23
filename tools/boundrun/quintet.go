@@ -88,7 +88,7 @@ func (s swappedHs) Install(j *corebound.Join, im *corebound.Import) {
 }
 
 // quintetSide is the program openQuintet runs: its name (its Haskell units' prefix, NAME/MODULE), its Haskell module beside Bound
-// and its boundary unit; quintet's, or a generated program's with a Haskell world (runBdiff, doc/core/SPEC.md §50.7).
+// and its boundary unit; quintet's, or a generated program's with a Haskell world (runBdiff, doc/core/SPEC.md §53.7).
 var quintetSide = struct {
 	name, module string
 	unit         func(*corebound.World) joiner

@@ -16,7 +16,7 @@
 #             absent, checked against test/jvm/bytecode-classes.sha256)
 #   P         the programs (default hello,t2,plain49,jsr,mon,locals,uninit,kw,a4-sync,a4-bools,a4-consts,a4-five,
 #             boxes,int-labels,pkg-private,linkage,forname,lambda-cast,method-handles,inner-classes,review,reflection,
-#             own-bootstraps,dynamic-constants,method-constants,var-handles,call-site-shapes,javac-enum-switch,linkage-edges,last-look,
+#             own-bootstraps,dynamic-constants,method-constants,var-handles,call-site-shapes,javac-enum-switch,linkage-edges,last-look,class-attrs,
 #             annotations,forname-own; depth measured, not judged; b2j's route judged for annotations and forname-own, SPEC.md §49.9)
 #   R:P       a judge not run on a program (default jvm:t2: stage 0's JVM crop runner exhausts its memory on T2, a 2.5 GB
 #             array of a NoSuchMethodException's trace snapshot, SPEC.md §49.4); its line says so
@@ -46,9 +46,9 @@ ctl_list=(jvm-stack-map jvm-range jvm-switch-default jvm-monitor-exit jvm-sync-e
           jvm-i2c jvm-catch-order jvm-return-count jvm-record-double jvm-intern jvm-negzero jvm-lambda-special jvm-held jvm-mutf8
           jvm-indy-once jvm-indy-target jvm-condy-once jvm-condy-widen jvm-ldc-once jvm-ldc-kind jvm-vh-mode jvm-vh-order
           jvm-lookup jvm-lambda-field jvm-record-getter jvm-enum-label jvm-enum-values jvm-ldc-link jvm-annotations jvm-retention
-          b2j-retention b2j-forname)
+          b2j-retention b2j-forname jvm-class-missing jvm-attrs)
 export GOMEMLIMIT=${GOMEMLIMIT:-$("$root/bin/gate-policy" mem 6GiB)}
-classes=$root/test/bytecode/classes programs=hello,t2,plain49,jsr,mon,locals,uninit,kw,a4-sync,a4-bools,a4-consts,a4-five,boxes,int-labels,pkg-private,linkage,forname,lambda-cast,method-handles,inner-classes,review,reflection,own-bootstraps,dynamic-constants,method-constants,var-handles,call-site-shapes,javac-enum-switch,linkage-edges,last-look,annotations,forname-own judges=1 ctls=1 skips=jvm:t2 list_only=0
+classes=$root/test/bytecode/classes programs=hello,t2,plain49,jsr,mon,locals,uninit,kw,a4-sync,a4-bools,a4-consts,a4-five,boxes,int-labels,pkg-private,linkage,forname,lambda-cast,method-handles,inner-classes,review,reflection,own-bootstraps,dynamic-constants,method-constants,var-handles,call-site-shapes,javac-enum-switch,linkage-edges,last-look,class-attrs,annotations,forname-own judges=1 ctls=1 skips=jvm:t2 list_only=0
 while [ $# -gt 0 ]; do
   case $1 in
     --classes) classes=$2; shift 2 ;;
@@ -90,7 +90,7 @@ case ${only[0]:-} in
     names=${only[1]//,/ }
     [ -n "$names" ] || names=$(cd "$root/test/jvm/fixtures/b2j" && ls *.ae | sed 's/\.ae$//')
     listed=$(sed -n 's/^[{ ]\([a-z0-9-]*\) {:class \(:[a-z]*\).*/\1 \2/p' "$known")
-    pass=0 unspec=0 knownn=0 bad=0
+    pass=0 unspec=0 knownn=0 seed=0 bad=0
     for n in $names; do
       line=$(arbace_tool -m arbace.kernel.jvmeval fixture "$root" "$n" 2> >(quiet) | grep "^fixture $n: " | head -1)
       cls=$(printf '%s\n' "$listed" | awk -v n="$n" '$1 == n {print $2}')
@@ -99,12 +99,17 @@ case ${only[0]:-} in
           if [ -n "$cls" ]; then echo "   FAIL fixture $n: passes, but b2j-known.edn lists it ($cls): stale"; bad=$((bad+1))
           else echo "   ok   fixture $n"; pass=$((pass+1)); fi ;;
         "fixture $n: unspecified"*) echo "   ok   fixture $n: unspecified (expected.edn's :unspecified)"; unspec=$((unspec+1)) ;;
+        # equal only when expected.edn's text is read as the host makes it (arbace.kernel.jvmeval's host-readings): host-seed,
+        # never a pass, counted; a fixture b2j-known.edn lists that is host-seed fails (its class is another)
+        "fixture $n: host-seed"*)
+          if [ -n "$cls" ]; then echo "   FAIL fixture $n: host-seed, but b2j-known.edn lists it ($cls)"; bad=$((bad+1))
+          else echo "   seed   fixture $n: host-seed, equal only when read as the host makes it"; seed=$((seed+1)); fi ;;
         *)
-          if [ -n "$cls" ]; then echo "   ok   fixture $n: $cls (b2j-known.edn)"; knownn=$((knownn+1))
+          if [ -n "$cls" ] && [ -n "$line" ]; then echo "   ok   fixture $n: $cls (b2j-known.edn)"; knownn=$((knownn+1))
           else echo "   FAIL ${line:-fixture $n: no result}" | cut -c1-400; bad=$((bad+1)); fi ;;
       esac
     done
-    echo "jvm-eval: b2j fixtures: $pass pass, $unspec unspecified, $knownn known ($(printf '%s\n' "$listed" | awk '{print $2}' | sort | uniq -c | awk '{printf "%s%s %s", s, $1, $2; s=", "}')), $bad failing"
+    echo "jvm-eval: b2j fixtures: $pass pass, $unspec unspecified, $seed host-seed, $knownn known ($(printf '%s\n' "$listed" | awk '{print $2}' | sort | uniq -c | awk '{printf "%s%s %s", s, $1, $2; s=", "}')), $bad failing"
     [ $bad = 0 ]; exit $? ;;
   jar-calls)
     # judged line for line against the JVM's answers; then the control jvm-jar-calls (one case's line changed) must fail by
@@ -120,7 +125,7 @@ case ${only[0]:-} in
     arbace_tool -m arbace.kernel.jvmeval jar-calls "$root" "${only[1]}" > "$w/core" 2> >(quiet); rc=$?
     cat "$w/core"
     [ $rc = 0 ] || { echo "jvm-eval: jar-calls exited $rc (work kept: $w)" >&2; exit 1; }
-    [ -f "$want" ] || { echo "jvm-eval: jar-calls: no jar-calls-jvm.txt, not judged"; rm -rf "$w"; exit 0; }
+    [ -s "$want" ] || { echo "jvm-eval: jar-calls: FAIL no $want: nothing judged" >&2; rm -rf "$w"; exit 1; }
     judge "$w/core" || { echo "jvm-eval: jar-calls: FAIL (work kept: $w)" >&2; exit 1; }
     echo "jvm-eval: jar-calls: $(wc -l < "$want") cases as the JVM answers them"
     if [ $ctls = 1 ]; then

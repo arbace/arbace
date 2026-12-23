@@ -1,0 +1,80 @@
+;; coreread: the shapes every world reads alike (doc/core/SPEC.md §2.1, §3): an operation's head, (op [RES ...] NAME [ARG ...] KEY VALUE ...),
+;; and a block's arguments, [[NAME TYPE] ...]; what a world does with the keys, its regions and its blocks is its own. A shape that
+;; loses something is refused: an odd key without its value, a key that is no keyword, an argument whose name is no symbol.
+(in-ns 'go.arbace.coreread) (go/file "unit.go" :doc "coreread: the shapes every world reads alike (doc/core/SPEC.md §2.1, §3): an operation's head and a block's arguments.\n" :imports [
+    [fmt "fmt"]])
+
+(go/type OpForm "OpForm is an operation's head: its results' and operands' names, its name, and the keys and values after them, in pairs.\n" (struct
+    ^{:tag (slice string)} Res
+    ^string Name
+    ^{:tag (slice string)} Args
+    ^{:tag (slice any)} KV))
+
+(go/func ReadOp "ReadOp is form x's operation head, or why it is none.\n" [^any x] :results [OpForm error]
+  (let [(values l ok) (assert List x)]
+    (when (or (not ok) (< (len l) 4) (!= (aget l 0) (conv any (conv Sym "op"))))
+      (return (lit OpForm) (fmt/Errorf "not an operation: %s" (keyText x))))
+    (let [(values nm ok2) (assert Sym (aget l 2))]
+      (when (not ok2)
+        (return (lit OpForm) (fmt/Errorf "an operation's name is no symbol: %s" (keyText (aget l 2)))))
+      (let [(values res err) (Names (aget l 1) "results")]
+        (when (!= err nil)
+          (return (lit OpForm) (fmt/Errorf "%s: %v" nm err)))
+        (let [(values args err2) (Names (aget l 3) "operands")
+              kv (subslice l 4)]
+          (when (!= err2 nil)
+            (return (lit OpForm) (fmt/Errorf "%s: %v" nm err2)))
+          (when (!= (% (len kv) 2) 0)
+            (return (lit OpForm) (fmt/Errorf "%s: a key %s of no value" nm (keyText (aget kv (- (len kv) 1))))))
+          (for [i 0] (< i (len kv)) (set! i + 2)
+            (when [(values _ isKw) (assert Kw (aget kv i))] (not isKw)
+              (return (lit OpForm) (fmt/Errorf "%s: a key that is no keyword: %s" nm (keyText (aget kv i))))))
+          (return (lit OpForm :Res res :Name (conv string nm) :Args args :KV kv) nil))))))
+
+(go/func Names "Names is x's names: x a vector of symbols, what its place in a refusal.\n" [^any x ^string what] :results [(slice string) error]
+  (let [(values v ok) (assert Vec x)]
+    (when (not ok)
+      (return nil (fmt/Errorf "%s: not a vector: %s" what (keyText x))))
+    (let [out (make (slice string) (len v))]
+      (range [i e v]
+        (let [(values s ok2) (assert Sym e)]
+          (when (not ok2)
+            (return nil (fmt/Errorf "%s: %s is no value's name" what (keyText e))))
+          (aset out i (conv string s))))
+      (return out nil))))
+
+(go/func BlockArgs "BlockArgs is a block's arguments' names: x a vector of [NAME TYPE], or [NAME TYPE LOC] (a list, the place the printer\nkeeps of an argument from MLIR's text), each NAME a symbol.\n" [^any x] :results [(slice string) error]
+  (let [(values v ok) (assert Vec x)]
+    (when (not ok)
+      (return nil (fmt/Errorf "a block's arguments are no vector: %s" (keyText x))))
+    (let [out (make (slice string) (len v))]
+      (range [i a v]
+        (let [(values p ok2) (assert Vec a)]
+          (when (or (not ok2) (< (len p) 2) (> (len p) 3) (and (== (len p) 3) (not (isList (aget p 2)))))
+            (return nil (fmt/Errorf "a block argument is no [NAME TYPE] or [NAME TYPE LOC]: %s" (keyText a))))
+          (let [(values s ok3) (assert Sym (aget p 0))]
+            (when (not ok3)
+              (return nil (fmt/Errorf "a block argument's name is no symbol: %s" (keyText a))))
+            (aset out i (conv string s)))))
+      (return out nil))))
+
+(go/func Pairs "Pairs is the map of the keys and values kv, in pairs, in their order.\n" ^Map [& ^{:tag (slice any)} kv]
+  (let [m (lit Map :K (make (slice any) 0 (/ (len kv) 2)) :V (make (slice any) 0 (/ (len kv) 2)))]
+    (for [i 0] (< (+ i 1) (len kv)) (set! i + 2)
+      (set! (.-K m) (append (.-K m) (aget kv i)))
+      (set! (.-V m) (append (.-V m) (aget kv (+ i 1)))))
+    (return m)))
+
+(go/method Get "Get is the value of the keyword key name, nil when m has none.\n" ^any [^Map m ^string name]
+  (range [i k (.-K m)]
+    (when (== k (conv any (conv Kw name)))
+      (return (aget (.-V m) i))))
+  (return nil))
+
+(go/method Put "Put adds the key k and its value v at the map's end.\n" [^{:tag (* Map)} m ^any k ^any v]
+  (set! (.-K m) (append (.-K m) k))
+  (set! (.-V m) (append (.-V m) v)))
+
+(go/func isList ^bool [^any x]
+  (let [(values _ ok) (assert List x)]
+    (return ok)))

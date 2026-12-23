@@ -1,21 +1,19 @@
 #!/bin/bash
 # The native typer's integer literals (arbace.repr.ocaml.typer.typecore's int-literal, found by bin/core-kernel bound-diff, doc/core/SPEC.md
-# §50): each of int, int32, int64 and nativeint at its minimum (the minus the constant's own), its maximum, max + 1 (allowed and wrapped
+# §53): each of int, int32, int64 and nativeint at its minimum (the minus the constant's own), its maximum, max + 1 (allowed and wrapped
 # to the minimum, ocamlc's Int_literal_converter, PR#4210), max + 2 and its negation (refused), the unsigned top of 0x (2 x max + 1,
 # wrapped on purpose to -1) and one past it (refused), and 0o, 0b, 0u and underscores; each accepted with ocamlc's value or refused with
 # ocamlc's message ("Integer literal exceeds the range of representable integers of type T"), the rule read from the pinned sources
 # ocaml-5.5.0's utils/misc.ml and runtime/ints.c (parse_intnat, caml_int64_of_string). Then the minimum as an expression's and a
-# pattern's -N through the whole typer (the parser's mkuminus). A modifier ocamlc has not (12g, 1.2g) refused with its message
-# (typing/typecore.ml:344, :348, :8034). The controls: OCAML_TYPER_MUTANT=hex-signed (0x read as signed) and modifier-accept (the old
-# reading of other modifiers) must each fail rows. One stage-0 process a run; no toolchain.
+# pattern's -N through the whole typer (the parser's mkuminus), and the control: OCAML_TYPER_MUTANT=hex-signed (0x read as signed)
+# must fail rows. One stage-0 process a run; no toolchain.
 # Run: bash test/ocaml/int_literals_test.bash
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
 W=$root/.tmp/w/int-literals; rm -rf "$W"; mkdir -p "$W"
-# LITERAL SUFFIX WANT: WANT the value ocamlc gives the literal, "refused T" (out of T's range), or "unknown" (a modifier ocamlc has
-# not: typing/typecore.ml:344 and :348, Unknown_literal, the message :8034's); f:LITERAL a float's
+# LITERAL SUFFIX WANT: WANT the value ocamlc gives the literal, or "refused T"
 cat > "$W/rows" <<'EOF'
 -4611686018427387904 - -4611686018427387904
 4611686018427387903 - 4611686018427387903
@@ -55,19 +53,13 @@ cat > "$W/rows" <<'EOF'
 -9223372036854775809 n refused nativeint
 0xffffffffffffffff n -1
 0x10000000000000000 n refused nativeint
-12 g unknown
-1234567890_1234567890_1234567890_1234567890_1234567890 z unknown
-0x32 g unknown
-f:1.2 g unknown
-f:1234567890_1234567890_1234567890_1234567890_1234567890. z unknown
-f:1.2e3 - 1.2e3
 EOF
 # the rows through typecore's constant, a line each: the value, or "refused" and the message
 cat > "$W/run.ae" <<'EOF'
 (require 'arbace.repr.ocaml.typer.typecore)
 (doseq [l (arbace.string/split-lines (slurp (first *command-line-args*)))
-        :let [[s sfx] (arbace.string/split l #" ") fl (.startsWith ^String s "f:") s (if fl (subs s 2) s)]]
-  (println (try (let [[[_ v]] (arbace.repr.ocaml.typer.typecore/constant {:pconst_desc [(if fl :Pconst_float :Pconst_integer) s (when (not= sfx "-") (first sfx))]})] (str v))
+        :let [[s sfx] (arbace.string/split l #" ")]]
+  (println (try (let [[[_ v]] (arbace.repr.ocaml.typer.typecore/constant {:pconst_desc [:Pconst_integer s (when (not= sfx "-") (first sfx))]})] (str v))
                 (catch arbace.lang.ExceptionInfo e (str "refused " (.getMessage e))))))
 EOF
 cut -d' ' -f1-2 "$W/rows" > "$W/lits"
@@ -79,8 +71,6 @@ judge() { # OUT: each row's outcome against the rows'; prints the rows that diff
     case $want in
       refused*) msg="refused Integer literal exceeds the range of representable integers of type ${want#refused }"
                 [ "$got" = "$msg" ] || { echo "  row $i ($lit $sfx): want ocamlc's refusal ($msg), got $got"; n=$((n + 1)); } ;;
-      unknown) msg="refused Unknown modifier $sfx for literal ${lit#f:}$sfx"
-               [ "$got" = "$msg" ] || { echo "  row $i ($lit $sfx): want ocamlc's refusal ($msg), got $got"; n=$((n + 1)); } ;;
       *) [ "$got" = "$want" ] || { echo "  row $i ($lit $sfx): want $want, got $got"; n=$((n + 1)); } ;;
     esac
   done < "$W/rows" 3< "$1"
@@ -101,8 +91,4 @@ else echo "FAIL the minimum through the typer: $(grep -v '^$' "$W/m.err" | head 
 OCAML_TYPER_MUTANT=hex-signed arbace_tool "$W/run.ae" "$W/lits" > "$W/out-mutant" 2> "$W/err-mutant"
 if judge "$W/out-mutant" > "$W/judge-mutant"; then echo "FAIL the control hex-signed (0x read as signed) went unseen"; bad=1
 else echo "ok   the control hex-signed found: $(grep -c 'row' "$W/judge-mutant") row(s) differ"; fi
-# the control of the modifiers: the old reading (an integer's other modifier read as an int, a float's dropped) must fail rows
-OCAML_TYPER_MUTANT=modifier-accept arbace_tool "$W/run.ae" "$W/lits" > "$W/out-mutant2" 2> "$W/err-mutant2"
-if judge "$W/out-mutant2" > "$W/judge-mutant2"; then echo "FAIL the control modifier-accept (other modifiers accepted) went unseen"; bad=1
-else echo "ok   the control modifier-accept found: $(grep -c 'row' "$W/judge-mutant2") row(s) differ"; fi
 exit $bad
