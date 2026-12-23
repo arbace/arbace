@@ -63,10 +63,10 @@ X
     eval "$(loop test/asm/rv64i/linux_programs.bash 'for c in "linux-signal' 'done')"; echo "bad=$bad" ) > "$t/o4" 2>&1
 }
 lp crash st3
-grep -q '^control linux-signal under nodeliver: fails as it must (status 2, as stated)' "$t/o4" && grep -q '^control linux-clone under notls: fails as it must (status 3, as stated)' "$t/o4" && grep -qx 'bad=0' "$t/o4" \
+grep -q '^control linux-signal under RV64I_LINUX_INJECT=nodeliver: fails as it must (status 2, as stated)' "$t/o4" && grep -q '^control linux-clone under RV64I_LINUX_INJECT=notls: fails as it must (status 3, as stated)' "$t/o4" && grep -qx 'bad=0' "$t/o4" \
   && ok "linux_programs.bash: each control ending with its stated status passes" || no "linux_programs.bash: $(cat "$t/o4")"
 lp hang pass
-grep -q '^FAIL: control linux-signal under nodeliver: status 124, not its stated 2' "$t/o4" && grep -q '^FAIL: control linux-clone under notls: status 0 passes' "$t/o4" && grep -qx 'bad=1' "$t/o4" \
+grep -q '^FAIL: control linux-signal under RV64I_LINUX_INJECT=nodeliver: status 124, not its stated 2' "$t/o4" && grep -q '^FAIL: control linux-clone under RV64I_LINUX_INJECT=notls: status 0 passes' "$t/o4" && grep -qx 'bad=1' "$t/o4" \
   && ok "linux_programs.bash: a hang for its stated 2 fails; the program's own status passes no control" || no "linux_programs.bash: $(cat "$t/o4")"
 # the data: every injected control states an outcome of the vocabulary
 bad=""
@@ -74,7 +74,7 @@ for f in test/asm/controls-rv64i-go.txt test/asm/controls-a64i-go.txt; do
   bad="$bad$(awk '!/^#/ && NF >= 4 && !($5 ~ /^(timeout|exit:[0-9]+)(\|(timeout|exit:[0-9]+))*$/ && NF == 5) { print " " FILENAME ":" FNR }' "$here/$f")"
 done
 [ -z "$bad" ] && ok "the data: each injected control of controls-rv64i-go.txt and controls-a64i-go.txt states its outcome" || no "no outcome stated:$bad"
-[ "$(grep -c '^for c in "linux-signal nodeliver [0-9]*" "linux-clone notls [0-9]*"; do$' "$here/test/asm/rv64i/linux_programs.bash")" = 1 ] \
+[ "$(grep -cE '^for c in ("linux-[a-z-]+ [A-Z0-9_]+=[a-z]+ [0-9]+" ?)+; do$' "$here/test/asm/rv64i/linux_programs.bash")" = 1 ] \
   && ok "the data: linux_programs.bash's controls state their statuses" || no "linux_programs.bash: a control without its status"
 # the two judges of bin/repr-asm's a64i-check and x86i-check (leftovers-1222 row 38), with ARBACE_HOST_EXE: a control's run that ended
 # before it could show the fault's difference (the time limit, a crash of the emulator, a lockstep that did not run) finds nothing,

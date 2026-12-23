@@ -2016,3 +2016,48 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The gate:** repr/go's reader tests run in the essential step repr-go-carry, 22 s, with a control that must fail.
 - **Left, recorded before:** reflect's own view of interface literals and of unnamed structs' embedded fields (GC71, GC127).
 - **Owed at the final proofs:** go-build, then `bin/goi test`, goi-check, repr-go's round trip, j2g-edge verify, seeds 4001 to 4300 without avoided shapes.
+
+## 2026-12-23 12:55 UTC: Lowered machine code: undefined bits are asked for, not guessed (crs23-undef-bits-1223)
+
+- **What it does:** a register or a flag that has no defined value where it is read is refused by name, or traps at the place where what follows needs it, instead of giving 0. The walk follows bits (a mask a cell), calls and returns to a fixpoint, and asks a system call what any function that may be a signal's handler reads.
+- **Limit, named in SPEC:** a handler that reads such a register's word out of its signal frame gets 0. A slice of its own after MXCSR's.
+- **Merged with mach-speed-1223:** one place, `statement`: both kept.
+- **Judged at the merge, on this processor and the emulator:** asm-flat-amd64 137 judged, 0 failed (17 min on a loaded host); riscv64's asm-flat-sample 112 judged, 0 failed; of arm64 the undefined, noreturn and switch rows on the branch, 27 judged, 0 failed. Arm64 whole goes with the end of the series (clone, MXCSR, FPSR, the spin's budget).
+
+## 2026-12-23 12:57 UTC: The composed LLVM road's constructors (llvm-composed-1223), and a scan for Go's narrow spills (go-scan-1223)
+
+- **llvm-composed-1223:** one list of a module's constructors and destructors for both roads (`arbace.cpp.lower/structors`), run by the link's arrays; several modules on `bin/llvmi run A.ll,B.ll`; a C module that calls atexit or `__cxa_atexit` checks; an exception out of a thread_local's destructor is kept; a global of `.init_array` is no longer left out without a word on the direct road. `bin/core-kernel llvm-composed` holds the direct road's fixtures on the composed one. Read by a non-author against clang and g++ on 16 programs: nothing of its own; two older faults given to its author (llvm-left-1223: more than 32 static objects with destructors, null constructor entries). In BACKEND-PILOT.md its decisions are CR12-P126 and P127.
+- **go-scan-1223:** `bin/narrowspill EXE | selftest`, amd64 and arm64: finds the shapes in which Go 1.27.1 miscompiles a narrow reload (P1, P2, P3 of the report go-rules-1223). Stage 0: 0 hits, 48 to 60 s. The 16 places the first scan found in the arm64 build were read: none is a miscompile. Not wired into `bin/seed`: that waits for the user's word on the scan. riscv64's shape (P4) is not covered.
+- **Owed at the final proofs:** `bin/cppi check` by the default route, `bin/llvmi check` with AOT, CR5's judge and cstruct over C's units, rsi's lists, the arm64 run of the new fixture; the Mac's whole arm64 executable under the scan.
+
+## 2026-12-23 13:01 UTC: C's leftovers (c-left-3-1223) and C's facts for initializers (cfacts-3-1223)
+
+- **c-left-3-1223, cured:** a jump out of a statement expression in the core's evaluator (lost without a word before) and the pass `inline` on such a leaf; a signed division of a narrow type read its operands' whole slots (ci, the evaluator, the passes' fold, the templates of both processors); asm labels on functions, objects and blocks' statics; `__label__` and nested functions of sibling blocks; `__real__` as a place; `_Pragma` from a macro; fesetround's answers true; a range designator's value evaluated once, an overridden initializer not evaluated; a constexpr object's value in a static's initializer; the builtins gcc expands in place under a label; an undefined weak function's address 0.
+- **cfacts-3-1223, cured:** the values of an initializer list in the order of their places (gcc's), a range's value bound at its first use when it has effects or is read past another's, the names of dropped values, on cgo's and c2r's roads from one set of facts.
+- **Found at the merge, not by either branch:** the templates' judge had its own copy of the rule when a division traps, on the whole slot. It reads the type's width now; the kept samples were made again by a whole check: arm64 121,252 points judged, 0 wrong, amd64 the same without a wrong one, 32 of 32 controls on each (22 min).
+- **Judged at the merge:** the ten new C rows on the evaluator as recorded, `core-kernel cfacts` ok with its mutants.
+- **Owed at the final proofs:** C's run corpora on every road and flat-results.edn recorded again (the corpus is 165 programs in ci-run now), cgo-sample, c2r-sample, passes-sample whole, a C++ run.
+
+## 2026-12-23 13:35 UTC: Judges that passed without having compared (judge-audit-1223)
+
+- **Why:** two harnesses had said "equal" with nothing compared, so all of the core's judges were read for that fault: no row judged, a crash written as a refusal, a unit missing or judged twice, a control "caught" for another reason than its own.
+- **What:** the round trips of Haskell, OCaml, Python and Go fail on a crash of a lowering, of Go's checker or of its printer, on Python IR that Arbace's own verifier refuses, on a unit without a row and on a unit judged twice; `--record` writes no record over a fault; java-diff's judge refuses a line of no program; the native sample's controls are each held to their own status, line or error words. Each has its plant in `test/gate/judge-audit-test.bash` (87 checks).
+- **Judged by a non-author**, who closed holes beside the author's cures and ran them on real units: OCaml's standard library 72 of 72, Python's 90 of 90, Haskell's 124 of 124, Go's sample 28, the kept Wasm programs; on main the four light checks passed (core-inputs, core-kernel's help, judge-audit 87, core-cures 104).
+- **Open, red on purpose:** `core-kernel ocaml --testsuite` fails on typing-labels/mixin2: our OCaml typer lets an internal `Unify` escape on a program ocamlc accepts; it had counted as a refusal. Cure in work (oi-unify-1223).
+- **Owed:** the native sample's `far` and `depth` rows (stopped at a load of 107 with 301 rows right; its one failure was the row `store broken`, cured here), the native sample on arm64 (its controls' lines are taken over from amd64), the round trips over the whole corpora.
+
+## 2026-12-23 13:38 UTC: Three checks of the core that main had red (main-red-1223)
+
+- **core-python-sample:** its record is written again: 0a10c44fc9 gave the front end other depths, and the new text is right (one needless prompt split is gone). 29 of 29.
+- **core-kernel check:** `managed-wind-rebase.core` in the canonical text, the same forms. 96 samples, 46 controls, 0 failed.
+- **asm-sample:** a3116e1bd1's rows for arm64's `INSvi*lane` are right; the table's own probe never tried numbers in the middle of the operands. 252 of 252.
+- **fail-open-inject-test:** it still looked for the control loop as it stood before f94e1f2a1c.
+- **Why they stood red for hours:** no landing ran them. From now on each landing that touches the core runs `core-kernel check`, control, scheme-sample, wasm-sample and ocaml-sample (35 s together), and python-sample when Python's front end changed.
+
+## 2026-12-23 13:43 UTC: Lowered machine code: threads (crs23-clone-1223)
+
+- **What it does:** a program of machine code that calls clone for a thread runs on the core's evaluator: each thread has its cells, the memory is one, and a thread gives way at system calls and at backward branches; crt's scheduler runs them. The thread's pointer, its exit and the futex it wakes, tkill, tgkill and rt_tgsigqueueinfo (Linux's order of the checks: EINVAL, EPERM, ESRCH), a signal's mask set around the call, and a deadlock of all threads named.
+- **Named limits (SPEC §44.11):** fork, vfork and a clone that makes no thread trap as such; a clone whose number was not known where it was lowered traps by name, as a signal's setter does; setitimer, alarm, timer_create and wait4 are passed on by no table.
+- **Judged:** the thread and signal rows of amd64 on this processor at the merge (15, and 17 of the tip before, 0 failed); arm64's on the Mac's processor and riscv64's on the emulator (the scoped rows, 0 failed). Texts without threads or signals are main's byte for byte. Read by a non-author with probes of its own.
+- **Next, not in this branch:** Linux's auxiliary vector (mach-auxv-1223: musl's pthread_create on arm64 takes the page size from it); a call through a register refused for its target alone, not for all candidates together (undef-any-1223); a spin's budget (atomic-spin-1223).
+- **Owed:** the three flat steps whole, once, when the series is in.
