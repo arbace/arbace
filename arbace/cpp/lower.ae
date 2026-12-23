@@ -1232,10 +1232,20 @@
                                (if dvar
                                  (and (<= (count dps) (count args)) (= dps (subvec (vec (map first args)) 0 (count dps))) (= dbv (subvec (vec (map #(param-attr % :byval) args)) 0 (count dbv))))
                                  (and (= dps (second call-sig)) (= dbv (nth call-sig 3)))))))
+            ;; ci-call-types-1223 (built as recommended by main, 2026-12-23, not ruled by the user): a call through a pointer
+            ;; may reach a C function of ci's library, whose int is signed and which reads its parameter as ci holds it (no ABI's
+            ;; width at a C callee's entry, doc/c/SPEC.md §12's limit): an i32 argument is handed sign-extended, as an int. The IR
+            ;; does not say which (x86-64's clang marks no i32 signext): an unsigned C parameter given 2^31 or more through a
+            ;; pointer reads it sign-extended (call-ptr's second row), named in doc/core/SPEC.md §57.1
+            sx (when (and *ci* (not direct))
+                 (let [fixed (if variadic (count (remove #{'&} (nth ty 2))) (count args))]
+                   (set (keep-indexed (fn [i a] (when (and (< i fixed) (= 'i32 (first a)) (not (param-attr a :byval))) i)) args))))
+            arg-exprs (if (seq sx) (vec (map-indexed (fn [i e] (if (sx i) (list 'conv 'int e) e)) arg-exprs)) arg-exprs)
             fexpr (if direct
                     (:c info)
                     (let [fixed (if variadic (count (remove #{'&} (nth ty 2))) (count args))
                           pts (c-params (take fixed args))
+                          pts (if (seq sx) (vec (map-indexed (fn [i p] (if (sx i) 'int p)) pts)) pts)
                           fty (list 'fn (if (empty? pts) (if variadic ['&] ['void]) (if variadic (conj pts '&) pts)) (ctype rt))]
                       (list 'conv (list '* fty) (value callee 'ptr))))
             reserved '#{init lit conv at sizeof alignof generic real imag comma addr aget aset not and or label-addr bit-cast offsetof deref}
