@@ -84,13 +84,55 @@
                  m ["roW" "roX"]]
              [(str k m) v])))
 
+(defn- arm64-addresses
+  "The addresses that registers hold by adr, or adrp and the add of its low 12 bits, at each instruction of CODE's: {ADDRESS {REGISTER
+  ADDRESS}}, REGISTER a number's name without its width (X14 and W14 are \"14\"). A forward flow over each function's instructions (the edges
+  of a fall through and of a branch's place, within one :in): an address is known at an instruction when every path in agrees on it; a
+  write of the register (its first operand, a pair's second, a written-back base), a call (all but x19 to x29 and SP), or two paths that
+  differ forget it. (CRS23 arm64-diff: clang hoists a switch's adr out of its loop, and a load of its table may follow a call or a join.)"
+  [insns]
+  (let [reg (fn [r] (when (symbol? r) (let [s (str r)] (if (#{"SP" "WSP"} s) "SP" (subs s 1)))))
+        imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))
+        stops #{"B" "BR" "BRAA" "BRAAZ" "BRAB" "BRABZ" "RET" "RETAA" "RETAB" "BRK"}
+        calls #{"BL" "BLR" "BLRAA" "BLRAAZ" "BLRAB" "BLRABZ"}
+        saved (set (concat (map str (range 19 30)) ["SP"]))
+        succs (fn [a]
+                (let [{:keys [insn next to in]} (get insns a)]
+                  (filter #(= in (:in (get insns %))) (concat (when (integer? to) [to]) (when-not (stops insn) [next])))))
+        out (fn [a s]
+              (let [{:keys [insn ops to]} (get insns a) r (reg (first ops))]
+                (cond (calls insn) (select-keys s saved)
+                      (= insn "ADR") (if (integer? to) (assoc s r (long to)) (dissoc s r))
+                      (= insn "ADRP") (assoc s r (+ (bit-and (long a) (bit-not 0xfff)) (* 4096 (long (second ops)))))
+                      (= insn "ADDXri") (if-let [v (get s (reg (second ops)))] (assoc s r (+ (long v) (long (imm (nth ops 2))))) (dissoc s r))
+                      (re-find #"^(ST|CB|TB|B$|Bcc|BR|RET|PRFM|DMB|DSB|ISB|NOP|HINT|SUBS[WX]r.$|ADDS[WX]r.$|ANDS[WX]r.$)" insn)
+                      (let [s (if (re-find #"^ST.*(pre|post)$" insn) (dissoc s (reg (second ops))) s)]
+                        (if (and (re-find #"^(SUBS|ADDS|ANDS)" insn) (not (#{"WZR" "XZR"} (str (first ops))))) (dissoc s r) s))
+                      :else (let [s (dissoc s r) s (if (re-find #"^LDP" insn) (dissoc s (reg (second ops))) s)]
+                              (if (re-find #"(pre|post)$" insn) (dissoc s (reg (nth ops (if (re-find #"^LDP" insn) 2 1)))) s)))))
+        preds (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (succs a))) {} (keys insns))
+        join (fn [ss] (if (empty? ss) {} (reduce (fn [x y] (into {} (filter #(= (val %) (get y (key %)))) x)) ss)))]
+    (loop [ins {} todo (into (sorted-set) (keys insns))]
+      (if-let [a (first todo)]
+        ;; a path not yet followed agrees with every address (the flow starts from the instructions no path in reaches, knowing none,
+        ;; and what is known at an instruction only shrinks); one reached is visited again when what it knows changes
+        (let [ps (preds a) seen (filter #(contains? ins %) ps)]
+          (if (and (seq ps) (empty? seen))
+            (recur ins (disj todo a))
+            (let [i (join (concat (when (contains? ins a) [(ins a)]) (map #(out % (ins %)) seen)))
+                  changed (not= i (get ins a ::none))]
+              (recur (if changed (assoc ins a i) ins) (into (disj todo a) (when changed (succs a)))))))
+        ins))))
+
 (defn- arm64-differences
-  "The cases of O's switches on arm64, as places of its CODE (CRS23 rows-arm64, arm64-diff), as a compiler writes them: the table's address
-  by adrp and the add of its low 12 bits (or one adr, where lld relaxed them), a load of a byte, a half or a word from it by an index
-  register, an add of it to a base that an adr in the same function makes, extended or shifted as the add says (gcc's `add x, base, w,
-  sxtb #2`, clang's `add x, base, x` of byte offsets). The entries read are as many as the compare of the index before the load allows
-  (`cmp w, #K` then `b.hi`, or -O0's `subs` of a copy kept in memory: K + 1), else up to the first that leads out of the function; either way none past one that
-  does. What lies past a table's end is another's or data, so a place too many is one more that a jump is compared with, never a jump."
+  "The cases of O's switches on arm64, as places of its CODE (CRS23 rows-arm64, arm64-diff), as compilers write them: a load of a byte, a
+  half or a word by an index register from a table whose address its base register is known to hold there (`arm64-addresses`: adrp and
+  the add of its low 12 bits, or one adr where lld relaxed them, wherever in the function every path in agrees), then an add of the entry
+  to a base register known to hold an address too, extended or shifted as the add says (gcc's `add x, base, w, sxtb #2`, clang's `add x,
+  base, x` of byte offsets or `add x, base, x, lsl #2`). The entries read are as many as the compare of the index before the load allows
+  (`cmp w, #K` then `b.hi`, or -O0's `subs` of a copy kept in memory that a b.hi follows: K + 1), else up to the first that leads out of the
+  function; either way none past one that does. What lies past a table's end is another's or data, so a place too many is one more that a
+  jump is compared with, never a jump."
   [o {:keys [insns]}]
   (let [data (for [s (:sections o) :when (and (= 2 (bit-and 7 (long (:flags s)))) (pos? (count (:data s))))]
                [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
@@ -102,53 +144,43 @@
                             (if signed v (bit-and v (dec (bit-shift-left 1 (* 8 n))))))))
                       data))
         as (vec (sort (keys insns)))
-        reg (fn [r] (subs (str r) 1))
-        imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))]
-    (for [i (range (count as))
-          :let [a (long (nth as i)) {:keys [insn ops in to]} (get insns a)]
-          :when (#{"ADRP" "ADR"} insn)
-          :let [[r k] ops
-                near (subvec as (inc i) (min (count as) (+ i 9)))
-                ;; the table's address: adrp and the add of its low 12 bits, or one adr where the linker relaxed the two (lld: nop, adr)
-                add (when (= insn "ADRP")
-                      (first (filter #(let [x (get insns %)] (and (= "ADDXri" (:insn x)) (= r (first (:ops x))) (= r (second (:ops x))))) near)))
-                table (if (= insn "ADR")
-                        (when (integer? to) (long to))
-                        (when add (+ (bit-and a (bit-not 0xfff)) (* 4096 (long k)) (long (imm (nth (:ops (get insns add)) 2))))))
-                from (long (or add a))
-                load (when table (first (filter #(let [x (get insns %)] (and (arm64-loads (:insn x)) (= r (second (:ops x))) (> (long %) from))) near)))
-                [n loaded-signed] (when load (arm64-loads (:insn (get insns load))))
-                li (when load (long (.indexOf ^java.util.List as load)))
-                ;; the add that makes the case of the entry loaded: the base and the entry extended (`add x, base, w, sxtb #2`; ldrb and ldrh
-                ;; load without a sign, and sxtb and sxth, the extend's option 4 to 7, give it one) or shifted by lsl (`add x, base, x`)
-                v (when li (reg (first (:ops (get insns load)))))
-                case-add (when li (first (filter #(let [x (get insns %)] (and (#{"ADDXrx" "ADDXrs"} (:insn x)) (= v (reg (nth (:ops x) 2)))))
-                                                 (subvec as (inc li) (min (count as) (+ li 5))))))
+        reg (fn [r] (let [s (str r)] (if (#{"SP" "WSP"} s) "SP" (subs s 1))))
+        imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))
+        known (when (some #(arm64-loads (:insn %)) (vals insns)) (arm64-addresses insns))]
+    (for [li (range (count as))
+          :let [load (long (nth as li)) {:keys [insn ops in]} (get insns load) [n loaded-signed] (arm64-loads insn)]
+          :when n
+          :let [table (if (= flat/*mutant* :adr-nearest)
+                        ;; the control: the adr nearest before the load in the text, whatever the paths
+                        (first (keep #(let [x (get insns (nth as %))] (when (and (= "ADR" (:insn x)) (= (reg (second ops)) (reg (first (:ops x))))) (:to x)))
+                                     (range (dec li) (max -1 (- li 65)) -1)))
+                        (get-in known [load (reg (second ops))]))
+                ;; the add that makes the case of the entry loaded: the base and the entry extended (ldrb and ldrh load without a sign, and
+                ;; sxtb and sxth, the extend's option 4 to 7, give it one) or shifted by lsl
+                v (reg (first ops))
+                case-add (when table
+                           (first (filter #(let [x (get insns %)] (and (#{"ADDXrx" "ADDXrs"} (:insn x)) (= in (:in x)) (= v (reg (nth (:ops x) 2)))))
+                                          (subvec as (inc li) (min (count as) (+ li 5))))))
                 [scale ext-signed] (when case-add
                                      (let [x (get insns case-add) e (long (nth (:ops x) 3))]
                                        (if (= "ADDXrx" (:insn x))
                                          [(bit-and e 7) (<= 4 (bit-shift-right e 3))]
                                          (when (zero? (bit-shift-right e 6)) [(bit-and e 63) false]))))
                 signed (or loaded-signed ext-signed)
-                ;; the base: the adr of the add's register, in the same function, near the load
-                around (when scale (concat (subvec as (inc li) (min (count as) (+ li 9))) (rseq (subvec as (max 0 (- li 8)) li))))
-                at (when scale (reg (second (:ops (get insns case-add)))))
-                base (first (keep #(let [x (get insns %)]
-                                     (when (and (= "ADR" (:insn x)) (= in (:in x)) (= at (reg (first (:ops x)))) (integer? (:to x))) (:to x)))
-                                  around))
-                index (when base (reg (nth (:ops (get insns load)) 2)))
+                base (when scale (get-in known [case-add (reg (second (:ops (get insns case-add))))]))
+                index (when base (reg (nth ops 2)))
                 ;; the bound: a compare of the index (`cmp w, #K`), or, where the index was kept in memory between them (-O0), the subs
                 ;; that a b.hi follows; the nearest before the load, either way K + 1
                 bound (when base
                         (first (keep #(let [x (get insns (nth as %)) y (get insns (nth as (inc (long %))))]
-                                        (when (and (#{"SUBSWri" "SUBSXri"} (:insn x))
+                                        (when (and (#{"SUBSWri" "SUBSXri"} (:insn x)) (= in (:in x))
                                                    (or (and (#{"WZR" "XZR"} (str (first (:ops x)))) (= index (reg (second (:ops x)))))
                                                        (and (= "Bcc" (:insn y)) (= 8 (first (:ops y))))))
                                           (inc (long (imm (nth (:ops x) 2))))))
-                                     (range (dec (long li)) (max -1 (- (long li) 13)) -1))))]
+                                     (range (dec li) (max -1 (- li 13)) -1))))]
           :when base
           j (range (or bound 4096))
-          :let [e (entry (+ table (* (long j) (long n))) n signed)
+          :let [e (entry (+ (long table) (* (long j) (long n))) n signed)
                 to (when e (+ (long base) (bit-shift-left (long e) (if (= flat/*mutant* :switch-times-4) 2 (long scale))))) x (get insns to)]
           :while (and x (= in (:in x)))]
       to)))
