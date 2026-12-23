@@ -2024,9 +2024,8 @@ line (the value is 0 of type T); the printer writes the spelling back.
   double 0.1 rounded again. The converter writes, of the literals that round to the constant's value at
   its type, the shortest: a double when one does (always for `float` and `double`), else a BigDecimal
   with the digits needed, or a ratio for a hexadecimal constant whose decimal expansion is longer than
-  80 characters (Go forms' rule). For `long double` "its type" is the reference's (x87, a 64-bit
-  significand), so the `:lines` print gives gcc the constant it read; a consumer rounds the value once
-  to `double`, which is `long double` in Arbace (§12.5, CS35).
+  80 characters (Go forms' rule). For `long double` "its type" is x87's (a 64-bit significand), the
+  reference's and ci's (§12.5).
 - **A wide type's constant expressions fold in its own format** (decided, queue 814, review 805's P3; carried as
   recommended, a non-author's review to follow). `+`, `-`, `*` and `/` whose evaluation type is `long double` or
   `_Float64x` (x87's extended format on x86-64: a 64-bit significand, exponents to ±16383) or `_Float128` (binary128), on
@@ -2679,17 +2678,41 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   while a thread or a timer could run (SIGALRM's 142, "a spin past its budget: M back edges uncounted"), so each control says why
   it ended rather than meeting a timeout; every case that waits on another thread or a signal is controlled on both routes (a
   leaf's spin has its call, an uncontended CAS loop nothing to wait for). The limits:
-  `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt counts no process time; Linux keeps them); a signal reaches a
+  `ITIMER_VIRTUAL` and `ITIMER_PROF` answer ENOSYS (crt raises nothing by the processor time; Linux
+  keeps them); a signal reaches a
   computing thread within a budget's turn, not at once; a loop built of `goto`s, and a library unit's loops compiled once
   (arbace.c.aotlib), count only at their calls; a `pause` nothing can end is the deadlock fault, 134 (one thread with no timer
-  armed and no child; several, the scheduler's), and with a child alive it waits on, though crt never sends `SIGCHLD`. `wait4`
+  armed and no child; several, the scheduler's), and with a child it waits on. `wait4`
   without `WNOHANG` waits for the host's wait on a goroutine of its own, as a pipe's read does: the other threads run, a
   signal ends the wait (`EINTR` after a handler without `SA_RESTART`, else made again), the host's wait kept for the restarted
   call, and `wait4(-1)` waits for whichever child ends first, as do_wait does, the eldest of those already ended, as do_wait
   walks the children in the order they were made (wait-any-run, where crt waited for one child of its map alone;
   wait-both-ended-run, where it took them in Go's map order; wait4-intr-run; F3: the host's wait held the thread to the
-  child's end); crt never sends `SIGCHLD` and no signal from outside the process reaches the program (a child's `kill` of its
-  parent: `getppid` answers 1).
+  child's end). A child's end is a `SIGCHLD` for the process (crt-silent-1223; sigchld-run), as do_notify_parent sends it: found
+  by a `waitid` that leaves the child to be waited for, raised at the next look as `ITIMER_REAL`'s signal is, before any wait
+  gives the child; `si_code`, `si_pid`, `si_status` and the times the host's; two ends while one is pending one signal, the
+  first's siginfo; the wait that the child itself ends is answered with it and never `EINTR` (do_wait looks at the children
+  again before it looks for a signal); under `SIG_IGN` and `SA_NOCLDWAIT` the child is gone at its end and a wait for it lasts
+  to then and is `ECHILD`. A `vfork` child begins with no pending signal, its parent's kept. The limits: a child's stop and its
+  going on raise none (`wait4` sees them under `WUNTRACED` and `WCONTINUED`), and no signal from outside the process reaches
+  the program (a child's `kill` of its parent: `getppid` answers 1).
+- **Answers of the process and the host** (crt-silent-1223; each was given in silence, the call answering as if done):
+  `CLOCK_PROCESS_CPUTIME_ID`, and so musl's `clock()`, is the host process's processor time, as `getrusage` reports it (the
+  runner's own reading and compiling of the program counted), and `CLOCK_THREAD_CPUTIME_ID` the same, a thread's own time not
+  kept apart (clock-cpu-run; they gave the time since the start plus 1000 s, so a sleep counted). `madvise` checks as Linux
+  does, and `MADV_DONTNEED` makes private anonymous pages read as zeros, keeps a shared mapping's bytes and gives a file's
+  mapping the host's own answer (madvise-dontneed-run); the other advices change no byte. `setrlimit` and `prlimit64` keep a
+  limit that binds nothing a crt program does and `RLIMIT_NOFILE`, which binds the descriptors, and `getrlimit` shows them
+  (rlimit-set-run), a `vfork` child's its own (child-rlimit-run); a hard limit raised is `EPERM`, as for a program that is not root's.
+  `RLIMIT_STACK`'s soft limit from crt's own size up to the hard one is kept and shown, answer 0, since programs raise it before a
+  deep recursion (rlimit-stack-run), and binds nothing: a named limit, ci's own bound of calls stays what ends a run. A handler's `si_pid` and `si_uid` are the program's own for `kill`, `tkill` and a `SIGPIPE`
+  (handler-pid-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
+  closed descriptor's `ioctl` is `EBADF`. What crt cannot do of these is `EOPNOTSUPP`, which Linux gives none of them
+  (crt-refused-run): a soft limit it would not enforce (`RLIMIT_CPU`, `RLIMIT_FSIZE`, `RLIMIT_DATA`, `RLIMIT_AS`, a
+  `RLIMIT_STACK` below crt's own stack), `MADV_DONTNEED` of static data (its first bytes are not kept) or of a file's mapping `mremap` grew (a copy),
+  `MADV_REMOVE` and the memory-failure and guard advices, a `clock_nanosleep` on the process's clock, a child's limits by
+  `prlimit64`. The limits: a child process does not get the program's resource limits; under `ci run` a terminal's size is
+  asked of the standard input and error alone, the output's writer being ci's own buffer; `tcgetattr` is `ENOTTY`.
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.
@@ -2736,17 +2759,17 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
 | `__int128`, `unsigned-__int128` | 16 | 16 | |
 | `(bit-int N)` | 1 for N ≤ 8, 2 ≤ 16, 4 ≤ 32, 8 ≤ 64, else 8·⌈N/64⌉ | as its size up to 8, else 8 | the psABI's: two's complement, the unused high bits of the last unit unspecified on store (gcc 15.2 measured: `_BitInt(129)` is 24 bytes, align 8; `BITINT_MAXWIDTH` 65535) |
 | `float`, `double` | 4, 8 | 4, 8 | IEEE 754 binary32, binary64 |
-| `long-double` | 8 | 8 | IEEE 754 binary64, `double`'s (CS35, §12.5; the reference's is 16 bytes, align 16, x87 80-bit extended) |
+| `long-double` | 16 | 16 | x87's 80-bit extended, as the reference's (§12.5) |
 | `_Float128` | 16 | 16 | IEEE binary128 (out of eval, §14) |
 | `(complex T)` | 2·T | T's | real then imaginary |
 | `_Decimal32/64/128` | 4, 8, 16 | 4, 8, 16 | BID encoding (out of eval, §14) |
 | pointers | 8 | 8 | the address |
 | `wchar_t`, `char16_t`, `char32_t` | 4, 2, 4 | 4, 2, 4 | `int`, `unsigned short`, `unsigned` |
 | `size_t`, `ptrdiff_t`, `intptr_t` | 8 | 8 | `unsigned long`, `long`, `long` |
-| `max_align_t` | 16 | 8 | musl's `struct { long long __ll; long double __ld; }`: with `long double` as `double` (§12.5) its size is 16 and its alignment 8, the reference's 32 and 16; `malloc` still returns 16-byte aligned blocks (mallocng's unit) |
+| `max_align_t` | 32 | 16 | musl's `struct { long long __ll; long double __ld; }`, as the reference's; `malloc` returns 16-byte aligned blocks (mallocng's unit) |
 
 Floating-point: `FLT_EVAL_METHOD` 0 (each operation rounds to its type), round to nearest, IEEE 754
-arithmetic (Annex F) for `float`, `double` and `long double` (which is `double`, §12.5).
+arithmetic (Annex F) for `float` and `double`, x87's in software for `long double` (§12.5).
 The floating environment (`fesetround`, exception flags) is CS34's: round to nearest only (CS34 (a)). `fesetround` of another mode,
 and `fesetenv` of an environment with another rounding, answer -1 and change nothing, as C has a mode that cannot be set
 (7.6.4.2; c-left-3-1223: they answered 0, `fegetround` gave the new mode, and `float`, `double`, `rint`, `nearbyint` and `lrint`
@@ -2802,8 +2825,26 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   bit-fields share a unit of their type's size only while the types' sizes agree and the next one fits; a new unit at the type's
   alignment (1 when packed, capped by `#pragma pack`); an unnamed bit-field's type aligns the record; a zero-width bit-field ends
   the run it follows and aligns the record and the next member to its type, and is ignored after a non-bit-field. `gcc_struct`,
-  the default here, undoes it (of the two, the first written wins); `-mms-bitfields` itself is not read. Measured:
+  the default here, undoes it (of the two, the first written wins); `-mms-bitfields` itself is refused by name (below). Measured:
   `test/c/run/ms-struct.c`.
+- **gcc's options the read does not model are refused by name** (K1, crops-silent-2-1223, and its review's F2; the one table built as
+  recommended, not ruled by the user): one table,
+  arbace.repr.c.host's `unmodelled-options`, a row an option with the crops that refuse it and why. `-mms-bitfields`,
+  `-fpack-struct` (and `=N`), `-fshort-enums`, `-fshort-wchar`, `-mlong-double-64`, `-mlong-double-128`, `-m96bit-long-double`,
+  `-m32`, `-mx32`, `-m16`, `-mabi=ms`, `-fpcc-struct-return` (every aggregate returned in memory) and `-fsso-struct=big-endian`
+  (C only, as gcc's; its attribute's form the checker refuses) change a type's size, its layout or the calling convention, which
+  the forms do not carry; `-mpc32`, `-mpc64` and `-mfpmath=387` (or `both`, `sse+387`) x87's arithmetic, where ci computes in
+  SSE's precision. The read refuses a file given one (`read-refused option`, class `abi`) where it dropped the option and ci ran
+  the program in another meaning. Their defaults are taken. C++'s own route refuses the same rows but `-I-` and
+  `-fsso-struct` (arbace.cpp.codegen's `gen-file`; the auto route gives such a program to clang), and `-funsigned-bitfields`,
+  which it does not model.
+- **`-funsigned-bitfields` is modelled** (F1, crops-silent-2-1223, modelled rather than refused as built as recommended, not ruled by
+  the user; `-fno-signed-bitfields` its other spelling, the last of it and
+  `-fsigned-bitfields`/`-fno-unsigned-bitfields` winning): a bit-field of an integer type is unsigned unless its declaration
+  says `signed`: a typedef of plain `int` gives an unsigned one, a typedef declared `signed` (through a chain of typedefs too) a signed
+  one, as gcc's grokdeclarator (`explicit_signed_p`, `INTEGER_TYPE`; `C_TYPEDEF_EXPLICITLY_SIGNED`, read back by declspecs_add_type);
+  `_BitInt`, `_Bool` and enumerations keep theirs (gcc.dg/bitint-34.c; test/c/judge/unsigned-bitfields-run.c). So are
+  `-fno-signed-char` and `-fno-unsigned-char`, `-funsigned-char`'s and `-fsigned-char`'s other spellings (CS133).
 - Padding bytes' values: zero in static storage; otherwise unspecified (6.2.6.1), and a struct
   assignment copies them (as gcc's `-O0` code does with `rep movs` or moves of the whole object).
 
@@ -2838,40 +2879,16 @@ floating values as `Double` (`long double` included), a pointer as a
 NUL-terminated string out of the program's memory. From Arbace: numbers in range, strings copied into a
 fresh block. The C program's memory is its own: no Arbace object is ever in it.
 
-### 12.5 `long double` is `double` (CS35)
+### 12.5 `long double` is x87's extended
 
-The user's decision (2026-10-28, CS35): no software x87 arithmetic. In eval and AOT `long double` is a
-type of its own for the checker (`long-double`, distinct from `double` in `_Generic`, in compatibility
-and in conversions' ranks, 6.3.1.8) whose representation and arithmetic are `double`'s: 8 bytes,
-alignment 8, binary64, each operation rounded to 53 bits; `(complex long-double)` is 16 bytes, align 8.
-The reference's is the x87's (16 bytes, align 16, a 64-bit significand, exponents to ±16383), so these
-differ from gcc's runs:
+Since queue 522 (CR3 (a), the user's ruling of 2026-11-22, which reversed CS35's) `long double` is the reference's in eval and
+AOT: 16 bytes, alignment 16, x87's 80-bit extended in software (crt's `WType` Float, N 80: a 64-bit significand, exponents to
+±16383; `LDBL_MANT_DIG` 64), `(complex long-double)` 32 bytes, the layout of every struct that holds one gcc's, and musl, ci's
+libc (C5), read in the same configuration. The operations, the constants' folding and what stays outside are §14's.
 
-- `sizeof(long double)`, `alignof(long double)`, and the size, alignment and member offsets of every
-  struct, union or array that holds one (the layout rules of §12.3 applied to 8 and 8);
-  `max_align_t` among them (§12.2), and `_Alignof(max_align_t)`'s users;
-- values and output: the extra 11 bits of precision and the wider exponent range (`1.0L / 3`, `LDBL_MAX`,
-  `LDBL_MIN`, `LDBL_EPSILON`, `printf("%La")`, `%Lf` digits, `strtold`), and the integers a `long double`
-  holds exactly (up to 2^53, not 2^64);
-- the predefined macros and `<float.h>`'s `LDBL_*` of a corpus file: the reader preprocesses a corpus
-  file in the reference's configuration (`__SIZEOF_LONG_DOUBLE__` 16, `__LDBL_MANT_DIG__` 64, musl's
-  x86-64 `bits/float.h`: `LDBL_MANT_DIG` 64), so its `#if` groups and the `:lines` print's object code are
-  gcc's (§3.1's level 3 is unchanged); the constants it reads are x87 values (§8.3) that a consumer
-  rounds to `double` (`LDBL_MAX` to +∞, `LDBL_MIN` to 0, `LDBL_EPSILON` 2^-63 exactly), so a program that
-  tests them sees inconsistent limits, and is in the class;
-- musl itself, as ci's libc (C5), is read in a configuration of Arbace's where `long double` is
-  `double`: `__SIZEOF_LONG_DOUBLE__` 8, `__LDBL_*` as `__DBL_*`, and musl's own `bits/float.h` for a
-  target whose `long double` is `double` (its `arch/arm/bits/float.h`: `LDBL_MANT_DIG` 53), recorded in
-  the host data as a named configuration; musl's `LDBL_MANT_DIG == 53` paths (`frexpl`, `vfprintf`'s
-  `long double` formatting, `strtold`) then compute in `double`, as on such a target.
-
-A program whose status or output differs from the reference's because of it is in the class
-**`long-double`** (by design, citing CS35 and this section) in each level's divergences file (eval and
-AOT; read and print are unaffected, since the reader and the printer keep the reference's values and
-configuration). A run's difference is put in that class when the program declares or converts to a
-`long double` type (the checker records it per program), not by matching outputs; one that uses none and
-still differs is not this class's. The 56 c-torture/execute files that name `long double` are where the
-class is expected.
+Before it (CS35, 2026-10-28: no software x87 arithmetic) it was a type of its own for the checker with `double`'s 8 bytes and
+arithmetic, and a program whose run differed from the reference's because of it was in the class `long-double`. The class stays
+in `test/c/divergences.edn` as a guard: no program is in it.
 
 ## 13. Undefined, unspecified and implementation-defined behaviour
 
@@ -3007,6 +3024,16 @@ an object through a `const`-qualified lvalue that is not in read-only memory. Th
 `ub`; the checked mode (the REPL's default, CS9 (a)) reports the ones its block table sees: a load or
 store outside a live block, a `free` of what was not allocated, a null dereference.
 
+**A named limit: a 32-bit parameter called through a pointer of another type** (6.5.2.2p9, undefined): a function that takes an
+`int` called through a pointer to a function that takes a `long` keeps the caller's 64 bits in its parameter: given
+`0x1ffffffff`, gcc's code reads the low 32 bits (-1) and ci's 8589934591. ci narrows a prototyped parameter of 8 or 16 bits at
+the function's entry, as gcc's callee code does (crops-silent-1223, test/c/run/param-narrow.c), and a 32-bit one is not narrowed.
+
+**A named limit: `-ftrapv`** (crops-silent-2-1223's review; a limit rather than a refusal as built as recommended, not ruled by the
+user): gcc's code aborts on a signed integer overflow (`+`, `-`, `*`, negation); ci's
+wraps, as without it (the overflow is undefined, 6.5p5). The read takes the option rather than refuse it, since a kept pass gives
+it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on the abort runs on.
+
 ### 13.3 Unspecified behaviour
 
 - **The order of evaluation** of operands and arguments (6.5.1). **A call's arguments right to left**, the order gcc 15.2's
@@ -3080,7 +3107,7 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
 The reference's, all fixed by the target: `char` signed; `CHAR_BIT` 8; integers two's complement with
 no padding bits; conversion to a signed type modulo 2^N; `>>` arithmetic; plain `int` bit-fields
 signed; multi-character constants as §8.2; the source and execution character sets UTF-8; `wchar_t`
-`int`; `long double` the reference's x87 type at read and `double` in eval and AOT (§12.5);
+`int`; `long double` the reference's x87 type at read, in eval and in AOT (§12.5);
 `__STDC_IEC_559__` 1; the headers' answers are musl 1.2.6's with gcc's freestanding headers as
 CS32 settles (musl 1.2.6's `<stddef.h>` defines no `nullptr_t` and no `unreachable`, its `<stdarg.h>` no
 one-argument `va_start`, its `<limits.h>` no `BITINT_MAXWIDTH`, and there is no `<stdbit.h>`: measured
@@ -3109,7 +3136,7 @@ CS3 (a): what the reader reads and the printer prints, but ci and cf2g refuse by
 | the `weakref` and `ifunc` attributes | another symbol's, or none's: a reference to the name is refused by name since queue 870 (a call faulted, "undefined function") |
 
 CS35 (decided 2026-10-28): `__int128` and `_BitInt` beyond 64 bits are in (as 64-bit limbs in `crt`);
-`long double` was in as `double` (§12.5), not as x87 extended arithmetic, its differences the class
+`long double` was in as `double` (§12.5, CS35), not as x87 extended arithmetic, its differences the class
 `long-double` (until queue 522, below).
 Since queue 522 (CR3 (a), the user's ruling of 2026-11-22) `long double` (and `_Float64x`) is x87's extended in software
 (crt's WType Float, N 80: 16 bytes, 16-aligned, a 64-bit significand with its integer bit, LDBL_MANT_DIG 64), as c/target's
