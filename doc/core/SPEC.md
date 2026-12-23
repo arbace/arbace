@@ -25666,6 +25666,50 @@ provider is an immutable non-reference global (the reading). It stays unbuilt (m
   and `wai-direct-leak` (the depth not given back after the callee), each a control of `managed-wasm sample`.
 - *Recommended: (b).*
 
+### 32.60 Random programs over the managed languages' roads (managed-diff-1223)
+
+`bin/core-kernel managed-diff` makes random programs in the managed languages, runs each over every road the core has for its language and holds the outputs to each other, program by program:
+
+| road | what runs |
+|---|---|
+| own | the crop's interpreter: si, oi, pyi's loop, jsi's machine, hsi |
+| eval | the core's evaluator over the raised unit (tools/managedrun, oicore, pycore, jscore, hscore); for Haskell the program's own module, the libraries on hsi |
+| compiled | `managed-compile`'s program (32.4 to 32.42) |
+
+No road is right by itself. A difference is decided by the language's definition, and the interpreter may be the one that is wrong (the first fault below was all three roads').
+
+**The generator** (`test/core/diff/managed/gen.py --lang L SEED|LO-HI...`). A program is one typed tree (`tree.py`: ints, floats, booleans, strings, immutable lists, mutable arrays, closures, a variant type) that five
+printers write (`print_L.py`): the skeleton is the same in the five languages, the ints stand at each language's own edges. In it: closures that capture and mutate, recursion, mutual tail calls of bounded depth, exceptions through
+several frames, finalizers that raise, early exits of loops and functions, higher-order functions, matching. Each printer has beside it what only its language has (`EXTRAS`: ten to seventeen constructs a language: Scheme's re-entered continuations, winds, values; OCaml's
+effects, polymorphic variants, 63-bit ints; Python's generators, big ints, `finally` with a return; JavaScript's closures of a loop's turn, accessors, number conversions, async; Haskell's bottoms never forced, sharing, classes, `seq`).
+
+**Deterministic by construction.** Only what the definition, or the crop's stated order, fixes is written: no address, time or hash order; NaN is printed by name; Scheme's `map` never has an effect in its function (the order is open), while an application's operands may
+(R7RS leaves the order open too: the roads are held to si's, left to right). A counter of 3,000 turns bounds a program, a loop may grow nothing past a cut, and at most 120 lines are printed.
+
+**A run.** Many programs in one file, each line beginning with its program's number, so that one build judges a hundred. A road that ends early loses what comes after: those run again without the program it ended in. `reduce.py --lang L --seed N --road R` makes a program that differs smaller: each round prints up to forty smaller trees as one file, one build judges them, and it goes on from the smallest that still differs.
+
+**The judge.** A program is equal when all its lines are the reference's and it ends. A refusal is only one the product makes by name (`refused: managedc: ...`, an evaluator's own line) and is counted; so is a function left to the crop's
+interpreter (`left`), whose program is judged all the same. Everything else fails the run: a difference, a tool that failed, a road that did not run, a status that is not 0, a line that belongs to no program, a program without a verdict on some road, a road that
+judged none, and a road on which none of the program's own functions ran: then the crop's interpreter is judged against itself, and all is equal. What ran is the evaluator's and the compiled program's own log; JavaScript's compiled program has none, and there it is
+the functions emitted less those jsi counts on its machine. Each road's count of judged programs is printed. `managed-diff judge-test` holds the judge to thirteen sets of outputs written by hand, three that must pass and ten that must fail. It was written after the judge had taken a compiler's failure for a refusal, and
+had never reported a difference in Scheme's `(N caught)` lines.
+
+**The committed set.** `test/core/diff/managed/L.EXT` (six or seven programs that between them have every construct of the generator, chosen from seeds 1 to 500, and after them, numbered from 9001, the reductions of the faults found), `L.out` the output, `mutants.txt` the compiler's mutants each set must find.
+`bin/core-kernel managed-diff check [L...]` runs them over every road, with the mutants when asked (`check --mutants`), and fails on a refusal or a function left to an interpreter; it needs no python3.
+
+**Found.**
+
+| fault | roads | found by | cure |
+|---|---|---|---|
+| a `dynamic-wind`'s after (or before) that a continuation runs had the handlers of the place it goes to, so what it raised passed the `guard` around the wind | si, the evaluator, compiled: one machine (`go/arbace/scm`) | Scheme, seed 179 | a wind keeps the handlers of its call (R7RS 6.10); a composable resume puts them on the resumer's with the rest |
+| `except E as e: continue` in a `try` with a `finally`: CPython leaves the cleanup of `e` in the code with no way to it, and the lowering gave that code a depth too small, so the function was refused (`handler-stack`) | the evaluator | Python, 26 of the 440 programs 61 to 500 | such code gets the least depth at which nothing falls below its handler's row, if there is one (`arbace.kernel.python`'s `analyse`) |
+| a program lowered by `arbace.repr.haskell.tostg`: its first line has a comma that the oracle's dumper does not write, `haskell-run` and `managed-haskell` read no module's name from it, and all its own closures stayed on hsi's interpreter with nothing said | the evaluator, compiled | reading why one closure of Haskell's was left | both forms are read, and a line with no name is refused |
+
+The first is program 9001 of `scheme.sps` and, for the resume, `test/core/kernel/managed-wind-rebase.core` (`managed-sample`); the second is program 9001 of `python.py`.
+
+**Decisions, not ruled.** MD-1: Scheme's operands may have effects, the roads held to si's order (recommended: roads that share a stated order should be held to it; the other way is to bind every operand first). MD-2: Haskell's libraries stay on hsi's interpreter on the evaluator's road (recommended: 213
+modules lowered for each run otherwise; the record runs have them). MD-3: `check` without its mutants is what a gate step would run (recommended: a build a mutant is minutes).
+
 ## 33. CR9: the emitter, core to Java forms (`arbace.kernel.cljemit`, c2j's successor)
 
 CR9-2 (a) sends the core back to c2j's output: core to Java forms by a new emitter, j2g unchanged, core to Go the horizon. The
