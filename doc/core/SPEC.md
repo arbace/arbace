@@ -26695,7 +26695,8 @@ that are new on the others are listed here.
 - **The exception table** is `dc.prompt [stack] :succ [HANDLER ...] {:tag "jvm" :rows [R ...] :catch [CLASS-or-nil ...]}`, one for a range,
   nested as the ranges are, in a block of its own named `p12` (`p12.1` one level in). The handler takes the exception. A range entered in its
   middle is cut there: its pieces have the same `:rows`. A branch out of a region goes to a block around it.
-- `:loc [:jvm INDEX LINE]` is the instruction's index in its method and its source line. The way back reads it only where `(uninit INDEX)` names an `obj.new` by it.
+- `:loc [:jvm INDEX LINE]` is the instruction's index in its method and its source line. The way back reads it only where `(uninit INDEX)` names an
+  `obj.new` by it.
 
 ### 43.3 The way back, and what is refused
 
@@ -26705,13 +26706,14 @@ a branch that does not pass the stack, and a fall that is not into the next bloc
 **What a pass answers for.** A unit that a pass or a hand has changed prints the class file it says, or is refused with a reason: nothing in it is
 cut, passed over or printed stale. Whatever a change elsewhere can make wrong is one of three:
 
-- **Derived**, the pass need not touch it: the instructions' encodings, offsets, a switch's padding, jumps' widths (but a stated `:enc` or `:pad`, below);
-  the constant pool; the attributes' lengths; the exception table, from the prompts; a frame's form; the numbers that bootstrap methods, exception table rows, interfaces
-  and exceptions are printed as. `:pins` and `:method-order` are the pool's spelling and no condition: they hold while they fit, and
-  a pin that does not, a method gone or a method more gives way.
-- **Named**, the pass changes it where it stands: instructions by label, locals by `{:local N}` in the tables as in the operations, bootstrap methods and
-  exception table rows by their numbers (taking one out renumbers nothing), methods, interfaces and exceptions by their names. A name that is not there is refused.
-  Who renumbers a local changes `{:local N}` wherever it stands: that a table still names a slot which now holds something else is not seen.
+- **Derived**, the pass need not touch it: the instructions' encodings, offsets, a switch's padding, jumps' widths (but a stated `:enc` or `:pad`,
+  below); the constant pool; the attributes' lengths; the exception table, from the prompts; a frame's form; the numbers that bootstrap methods,
+  exception table rows, interfaces and exceptions are printed as. `:pins` and `:method-order` are the pool's spelling and no condition: they hold
+  while they fit, and a pin that does not, a method gone or a method more gives way.
+- **Named**, the pass changes it where it stands: instructions by label, locals by `{:local N}` in the tables as in the operations, bootstrap methods
+  and exception table rows by their numbers (taking one out renumbers nothing), methods, interfaces and exceptions by their names. A name that is not
+  there is refused. Who renumbers a local changes `{:local N}` wherever it stands: that a table still names a slot which now holds something else is
+  not seen.
 - **Refused** where it no longer fits what the operations say:
   - a number that its field cannot hold (repr/jvm's writers, each field with its range), more than 65535 bytes of code, a branch that does not reach;
   - `:max-stack` and `:max-locals` below what the code needs (above is the file's own choice);
@@ -26724,12 +26726,13 @@ cut, passed over or printed stale. Whatever a change elsewhere can make wrong is
   - a stated `:pad` or frame form that no longer fits; an attribute of unknown bytes when the pool or the instructions have moved;
   - a key, a region, a result or a successor that nothing here knows, on an operation, `:code`, `:classfile` or a declaration.
 
-All of it but what is known only in printing (the numbers' ranges, the reach of a branch, padding) is the kernel's check too: `arbace.kernel.control/unit-problems`
-asks `arbace.kernel.jvm/problems` of a class file's unit. What is held to are kinds: int, long, float, double, reference, uninitialized. Whether a class is
-assignable to another, whether a member exists or may be used, is the JVM's verifier's to say, as is all that a method with `jsr` leaves in its locals.
+All of it but what is known only in printing (the numbers' ranges, the reach of a branch, padding) is the kernel's check too:
+`arbace.kernel.control/unit-problems` asks `arbace.kernel.jvm/problems` of a class file's unit. What is held to are kinds: int, long, float, double,
+reference, uninitialized. Whether a class is assignable to another, whether a member exists or may be used, is the JVM's verifier's to say, as is all
+that a method with `jsr` leaves in its locals.
 
-**Kept as an item.** The lowering holds a file's own code to the same, and a method that does not fit is kept as repr/jvm's forms and printed unchanged. The class says
-what the forms here do not hold; it does not say that the code is wrong: the JVM runs some of it.
+**Kept as an item.** The lowering holds a file's own code to the same, and a method that does not fit is kept as repr/jvm's forms and printed
+unchanged. The class says what the forms here do not hold; it does not say that the code is wrong: the JVM runs some of it.
 
 | class | when | legal code among it (run on the JVM) |
 |---|---|---|
@@ -26758,9 +26761,9 @@ operations are defined, that it lifts and assembles to the same bytes, and that 
 identical (`test/core/kernel/jvm-results.edn`): 24,565 methods, none kept as an item, 1,045,063 operations, 807 prompts; every class needs its pool's
 order kept, none an `:enc`. 27 minutes of one process, in shards (`--shard I/N`, then `--record N`).
 
-The rows of `edits.edn` are the review's of this slice (2026-12-22) and what its cure added. What no check here can see is a meaning wrong in the table itself: the lowering and the
-lift share it, so that `lt` for `ge`, the wrong NaN, `shr` for `ushr`, `i1` for `i8` or a lost `:sat` comes back as the right bytes. For those five the judge
-is evaluation: A10's runs.
+The rows of `edits.edn` are the review's of this slice (2026-12-22) and what its cure added. What no check here can see is a meaning wrong in the
+table itself: the lowering and the lift share it, so that `lt` for `ge`, the wrong NaN, `shr` for `ushr`, `i1` for `i8` or a lost `:sat` comes back as
+the right bytes. For those five the judge is evaluation: A10's runs.
 
 38 controls: 31 edits of a unit's text, among them a branch's successors swapped, a handler taken out, a pool entry moved, an attribute left
 out, and 7 mutants of the lowering (`*fault*`): a table row dropped, successors swapped, a pin dropped, an attribute dropped, no `:enc`, no frame
@@ -26783,8 +26786,8 @@ forms, no pieces. Each must fail with its own reason.
   methods that nest properly. Recommendation: (a).
 - **CRS23-A4-B3: encodings.** (a) `:enc` only where the assembler would choose otherwise (**built**); (b) on every instruction. (b) repeats in
   every line what the operands say. Recommendation: (a).
-- **CRS23-A4-B4: how a bootstrap method is named.** (a) By a number that its row states (**built**); (b) by the row itself on each call site and dynamic constant. (b) says
-  a handle and its arguments again at every `invokedynamic`, and moves what an evaluator reads. Recommendation: (a).
+- **CRS23-A4-B4: how a bootstrap method is named.** (a) By a number that its row states (**built**); (b) by the row itself on each call site and
+  dynamic constant. (b) says a handle and its arguments again at every `invokedynamic`, and moves what an evaluator reads. Recommendation: (a).
 - **CRS23-A4-B5: pins that no longer fit.** (a) They give way (**built**); (b) refused. The order of the pool is the producer's choice, not the class's meaning.
 
 ### 43.7 What an evaluator or a lowering of these units must know
@@ -26814,15 +26817,16 @@ Met in the fixtures and the frozen jar's classes; `NAME` in brackets is the fixt
 - **Monitors need not pair** [monitors.ae]. The jar has more `jvm.monitor-exit` than `jvm.monitor-enter`, the handler's copy of the exit.
 - **Types are descriptors, not proofs.** `"I"` stands for boolean, byte, char and short on the stack; `(ref)` is a reference whose class
   neither a frame nor an instruction states, as where two classes meet in a file with no frames.
-- **A boolean keeps one bit.** `obj.array-set {:ty "i8"}` is `bastore` for a boolean array and a byte array alike: what is stored is the value's lowest bit when the
-  array is a boolean one, which only the array says. `core.return` from a method whose result is `Z`, and `obj.set` of a field `Z`, keep the lowest bit too;
-  of `B`, `C` and `S` the lowest 8 or 16 [repr/jvm's narrow.ae; the array and the return seen on the JVM].
+- **A boolean keeps one bit.** `obj.array-set {:ty "i8"}` is `bastore` for a boolean array and a byte array alike: what is stored is the value's
+  lowest bit when the array is a boolean one, which only the array says. `core.return` from a method whose result is `Z`, and `obj.set` of a field
+  `Z`, keep the lowest bit too; of `B`, `C` and `S` the lowest 8 or 16 [repr/jvm's narrow.ae; the array and the return seen on the JVM].
 - **A static field's first value** is `(ConstantValue ENTRY)` in the field's `:attrs`, set before the class's initializer runs. §24.22's `:const` is not there.
 - **A synchronized method** says so in its `:flags` only (0x0020): no operation takes the monitor.
 - **`:bootstrap I`** is the row of `BootstrapMethods` in `:classfile`'s `:attrs` whose number is I: its handle, then its arguments.
-- **`obj.call :special`** is a constructor, a private method, or a superclass's method looked up from this class's direct superclass, not from the class `:member` names.
+- **`obj.call :special`** is a constructor, a private method, or a superclass's method looked up from this class's direct superclass, not from the
+  class `:member` names.
 - **`invokeExact`, `invoke` and VarHandle's accessors** are `obj.call`s whose `:desc` is the call's own and no method's: signature-polymorphic (JVMS 2.9.3).
 - **A class is initialized** at the first `obj.new`, static `obj.get` or `obj.set`, or static call of it (JVMS 5.5); no operation says so.
 - **A constructor may write its own fields** before the `<init>` call it makes on `this`, `this` being `(uninit-this)` still.
-- **What only the way back needs**: `:enc`, `:ord`, `:pad`, `:count`, `:zero`, `:itf`, `:label` (but where `(uninit L)` names it), the frames, `:pins`, `:starts`. An evaluator may pass
-  over them, `:itf` aside: it says whether the member is looked up in an interface.
+- **What only the way back needs**: `:enc`, `:ord`, `:pad`, `:count`, `:zero`, `:itf`, `:label` (but where `(uninit L)` names it), the frames,
+  `:pins`, `:starts`. An evaluator may pass over them, `:itf` aside: it says whether the member is looked up in an interface.
