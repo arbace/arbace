@@ -126,11 +126,12 @@ a procedure of the control string and the irritants giving a string, or #f when 
   "formatCondition is a &format condition's message ms formatted with its irritants xs: by condFormatter, the library's format
 (every directive of Chez's), when set, and ok false when it refuses them (the message is then written as any other's, Chez's
 `~c with irritant 65`, sfmt-review.chez); without it by the runtime's Format. SFF1: a raise out of the formatter, by no handler of
-the program's (none is current while it runs), is ok false too, the machine's state restored: a report never ends in a panic.\n"
+the program's (none is current while it runs), is ok false too, the machine's state restored, its wind list wound back: a report
+never ends in a panic.\n"
   [^string ms ^{:tag (slice any)} xs] :results [^string res ^bool ok]
   (when (!= condFormatter nil)
     (let [m Cur
-          sk (.-k m) sn (.-n m) se (.-e m) sh (.-H m)]
+          sk (.-k m) sn (.-n m) se (.-e m) sh (.-H m) sw (.-W m)]
       (defer ((fn []
                (let [r (recover)]
                  (when (!= r nil)
@@ -141,6 +142,9 @@ the program's (none is current while it runs), is ok false too, the machine's st
                      (set! (.-k m) sk)
                      (set! (.-n m) sn)
                      (set! (.-e m) se)
+                     (set! (.-H m) sh)
+                     ;; SFR1: the formatter's dynamic-wind and parameterize unwound, their after thunks run now
+                     (.WindBack m sw)
                      (set! res "")
                      (set! ok false)))
                  (set! (.-H m) sh)))))
@@ -424,6 +428,18 @@ tools/psyntax/run.ss records Chez's.\n"
 
 (go/var ^{:tag bool :doc "ReportData makes Report print an uncaught raise as ConditionData (the driver's case mode).\n"} ReportData)
 
+(go/func reportRaise
+  "reportRaise writes an uncaught raise's report on stderr: the output ports flushed before its text is made and again after (what
+a formatter wrote, SFR1), then the text.\n"
+  [^any obj]
+  (FlushAll)
+  (let [^string s ""]
+    (if ReportData
+      (set! s (+ "SI-RAISE " (ConditionData obj)))
+      (set! s (ConditionMessage obj)))
+    (FlushAll)
+    (fmt/Fprintln os/Stderr s)))
+
 (go/func Report
   "Report runs f, the body of a program run: an uncaught raise is reported on stderr as Chez reports it
 (status 255), an exit ends with its status; output is flushed. It gives the exit status.\n"
@@ -433,18 +449,12 @@ tools/psyntax/run.ss records Chez's.\n"
               (when (!= r nil)
                 (type-switch [x r]
                   (case [(* Uncaught)]
-                    (FlushAll)
-                    (if ReportData
-                      (fmt/Fprintln os/Stderr (+ "SI-RAISE " (ConditionData (.-Obj x))))
-                      (fmt/Fprintln os/Stderr (ConditionMessage (.-Obj x))))
+                    (reportRaise (.-Obj x))
                     (set! status 255))
                   ;; scheme-format-1223 (A1): a raise from Go before the machine runs (a read error in the program's own
                   ;; source, ReadProgram) is reported as an uncaught one
                   (case [(* Raise)]
-                    (FlushAll)
-                    (if ReportData
-                      (fmt/Fprintln os/Stderr (+ "SI-RAISE " (ConditionData (.-Obj x))))
-                      (fmt/Fprintln os/Stderr (ConditionMessage (.-Obj x))))
+                    (reportRaise (.-Obj x))
                     (set! status 255))
                   (case [(* ExitPanic)]
                     (FlushAll)

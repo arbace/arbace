@@ -638,3 +638,8 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   row holding si's lines: the report does not honour the user's `print-radix` or `print-vector-length` (whether Chez's does is
   not known); and a warning with no message raised continuably at top level (SFF2) prints `Exception occurred with condition
   components:` and `  0. &warning` on stderr and the program goes on, as si's componentsText makes it, not checked against Chez.
+- A formatter that raises (SFR1, row `si/sfmt-formatter-wind`, a user formatter through `(psyntax system $all)`'s si-own
+  `$condition-formatter!`, so the golden is si's): formatCondition winds the machine back to its wind list before the plain message,
+  so the formatter's `dynamic-wind` after thunks run and its `parameterize` ends at once, not at a later continuation jump; the
+  library's formatter guards every raise, `(guard (e (#t #f)) ...)`; and the report of an uncaught raise flushes the output ports
+  after its text is made, so what a formatter wrote before it raised is written.
