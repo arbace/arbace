@@ -15,12 +15,20 @@
 
 (def machines
   "What the harness knows of an instruction set's Linux: its system call's record, the registers of the number, the arguments and the result,
-  the stack pointer, and its numbers for the calls passed on, to x86-64's, which ci's Linux takes."
-  '{:asm-riscv64 {:record "ECALL" :number X17 :args [X10 X11 X12 X13 X14 X15] :result X10 :stack X2
+  the stack pointer, what the call itself leaves in other registers (flat/decoded's :also), and its numbers for the calls passed on, to
+  x86-64's, which ci's Linux takes. :state names the words a function leaves in the state judge, 32 of memory after them; :host the
+  processor (os.arch) that runs the programs itself, when this one is it."
+  {:asm-amd64 (merge '{:record "SYSCALL" :number RAX :args [RDI RSI RDX R10 R8 R9] :result RAX :also {RCX next R11 undef} :stack RSP :host "amd64"}
+                     {;; read write close lseek mmap mprotect munmap brk writev getpid exit kill gettid set_tid_address exit_group
+                      :calls (into {} (map (juxt identity identity)) [0 1 3 8 9 10 11 12 20 39 60 62 186 218 231])
+                      :state (into '[rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15]
+                                   (for [i (range 16) h ["low" "high"]] (str "xmm" i " " h)))})
+   :asm-riscv64 (assoc '{:record "ECALL" :number X17 :args [X10 X11 X12 X13 X14 X15] :result X10 :stack X2
                   :calls {;; close lseek read write writev mprotect
                           57 3, 62 8, 63 0, 64 1, 66 20, 226 10
                           ;; exit exit_group set_tid_address kill getpid gettid munmap brk mmap
-                          93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9}}})
+                          93 60, 94 231, 96 218, 129 62, 172 39, 178 186, 215 11, 214 12, 222 9}}
+                       :state (vec (for [i (range 1 32)] (str "x" i))))})
 
 (def ^:private page 4096)
 (defn- eff [n] (list 'x (list 'ei n)))
@@ -32,7 +40,7 @@
   "The ELF executable O (arbace.asm.elf/read-object's) of crop CROP as a node program: {:commands :records ...} (flat/program's). TABLE a
   meaning table's form; EDIT a change of the machine unit."
   [crop o table & [edit]]
-  (let [isa (asm/isa-of crop) {:keys [record number args result stack calls]} (machines crop)
+  (let [isa (asm/isa-of crop) {:keys [record number args result also stack calls]} (machines crop)
         t (m/table table)
         u ((or edit identity) (asm/lower crop (asm/sections o)))
         entry (:entry (:header o))
@@ -41,7 +49,7 @@
                    :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)]
                    i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
                (.getLong b (int i)))
-        p (flat/program isa t u [entry] :places said :hooks {record {:host "ecall" :reads (vec (cons number args)) :writes [result]}})
+        p (flat/program isa t u [entry] :places said :hooks {record {:host "ecall" :reads (vec (cons number args)) :writes [result] :also also}})
         n (long (:next-fn p)) main n sys (inc n) mmap (+ 2 n)
         cell (fn [x] (list 'adds '(g 0) (list 'i (get (:offset p) x)) 1))
         loaded (filter #(and (pos? (bit-and 2 (long (:flags %)))) (pos? (long (:size %)))) (:sections o))
@@ -102,24 +110,27 @@
                                  [(update m h (fnil into []) (map #(Long/parseUnsignedLong % 16) (str/split l #" "))) h]))
                  [{} nil] (remove #(or (str/blank? %) (str/starts-with? % "#")) (str/split-lines (text f))))))
 
-(def ^:private state-words "What a function leaves: x1 to x31, then 32 words of memory." 63)
-(defn- compare-state "The first word that is not the record's, \"FUNCTION REGISTER: GOT, not WANT\", or nil." [functions want got]
-  (or (first (for [[n f] (map-indexed vector functions) i (range state-words)
-                   :let [w (get-in want [(str f) i]) g (get got (+ (* (long n) (long state-words)) (long i)))] :when (or (nil? g) (not= w g))]
-               (str f " " (if (< (long i) 31) (str "x" (inc (long i))) (str "memory " (- (long i) 31))) ": "
-                    (if g (format "%x" g) "nothing") ", not " (if w (format "%x" w) "in the record"))))
-      (when-not (= (count got) (* (count functions) (long state-words))) (str (count got) " words"))))
+(defn- state-words "How many words a function leaves in the state judge." [crop] (+ 32 (count (:state (machines crop)))))
+(defn- compare-state "The first word that is not the record's, \"FUNCTION REGISTER: GOT, not WANT\", or nil." [crop functions want got]
+  (let [names (:state (machines crop)) n (count names) size (long (state-words crop))]
+    (or (first (for [[j f] (map-indexed vector functions) i (range size)
+                     :let [w (get-in want [(str f) i]) g (get got (+ (* (long j) size) (long i)))] :when (or (nil? g) (not= w g))]
+                 (str f " " (if (< (long i) n) (nth names i) (str "memory " (- (long i) n))) ": "
+                      (if g (format "%x" g) "nothing") ", not " (if w (format "%x" w) "in the record"))))
+        (when-not (= (count got) (* (count functions) size)) (str (count got) " words")))))
 (defn- compare-values [want got]
   (or (first (for [[i w] (map-indexed vector want) :let [g (get got i)] :when (not= w g)]
                (str "word " i ": " (if g (format "%x" g) "nothing") ", not " (format "%x" w))))
       (when-not (= (count got) (count want)) (str (count got) " words, not " (count want)))))
 
-(defn- run-unit "The unit TEXT run by the evaluator EXE: {:status :fault}, its output in OUT.out." [exe ^String unit ^String out]
-  (spit (str out ".core") unit)
+(defn- run-command "COMMAND run: {:status :fault}, its output in OUT.out." [command ^String out]
   (let [file (fn [x] (java.io.File. (str out x)))
-        p (.start (doto (ProcessBuilder. ^java.util.List ["timeout" "60" exe (str out ".core")])
+        p (.start (doto (ProcessBuilder. ^java.util.List (into ["timeout" "60"] command))
                     (.redirectInput (java.io.File. "/dev/null")) (.redirectOutput ^java.io.File (file ".out")) (.redirectError ^java.io.File (file ".err"))))]
     {:status (.waitFor p) :fault (first (filter #(str/starts-with? % "flatrun:") (str/split-lines (text (str out ".err")))))}))
+(defn- run-unit "The unit TEXT run by the evaluator EXE, as run-command." [exe ^String unit ^String out]
+  (spit (str out ".core") unit)
+  (run-command [exe (str out ".core")] out))
 
 (defn- held "What is wrong with a program's end R, or nil: WANT its verdict, HEADER its own {:exit :stdout}." [want header r out]
   (let [[kind a b] (if (= want :pass) [:pass] want) {:keys [status fault]} (when (vector? r) (first r)) ended (str "ended with " status ", " fault)]
@@ -134,7 +145,7 @@
 
 (defn check
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS] ...], PROBLEM nil when it is as
-  recorded."
+  recorded. Where this processor is the instruction set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
   (let [{:keys [crop state values sample programs controls]} (read-string (text data)) isa (asm/isa-of crop)
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
@@ -142,8 +153,8 @@
         [state-file functions] state
         picked (for [[dir ps] programs [n want] (sort-by key ps) :when (or (not sample?) (some #{n} sample))] [(str n) (str dir n) want])
         lst (str work "/programs.list")
-        _ (spit lst (str/join (for [[n p] (concat [[(base state-file) state-file] [(base values) values]] picked)] (str n "\t" root "/" p ".s\n"))))
-        _ (with-out-str (binding [link/*arch* @(ns-resolve 'arbace.asm.link (symbol (:arch-dir isa)))] (link/build-tests lst work nil (:arch-dir isa))))
+        _ (spit lst (str/join (for [[n p] (concat [[(base state-file) state-file]] (when values [[(base values) values]]) picked)] (str n "\t" root "/" p ".s\n"))))
+        _ (with-out-str (binding [link/*arch* (if-let [v (ns-resolve (quote arbace.asm.link) (symbol (:arch-dir isa)))] @v link/*arch*)] (link/build-tests lst work nil (:arch-dir isa))))
         headers (into {} (for [l (str/split-lines (text (str work "/want.tsv"))) :let [[n e o] (str/split l #"\t" -1)]]
                            [n {:exit (parse-long e) :stdout (String. (byte-array (map unchecked-byte (asm/unhex o))) "ISO-8859-1")}]))
         judged (fn [n table edit judge]
@@ -152,11 +163,17 @@
         written (fn [r out f] (cond (map? r) (:why r)
                                     (not= 0 (:status (first r))) (str "ended with " (:status (first r)) ", " (:fault (first r)))
                                     :else (f (words (str out ".out")))))
-        states (read-words (str root "/" state-file ".txt")) numbers (get (read-words (str root "/" values ".txt")) nil)
-        of {:state [(base state-file) (fn [r out] (written r out #(compare-state functions states %)))]
-            :values [(base values) (fn [r out] (written r out #(compare-values numbers %)))]}]
+        states (read-words (str root "/" state-file ".txt")) numbers (when values (get (read-words (str root "/" values ".txt")) nil))
+        of {:state [(base state-file) (fn [r out] (written r out #(compare-state crop functions states %)))]
+            :values (when values [(base values) (fn [r out] (written r out #(compare-values numbers %)))])}
+        itself (fn [n judge] (let [out (str work "/" n ".cpu") exe (str work "/" n)]
+                               (.setExecutable (java.io.File. exe) true)
+                               [(str "this processor: " n) (judge [(run-command [exe] out) nil] out) nil]))]
     (concat
-     (for [k [:state :values] :let [[n judge] (of k) [p recs] (judged n table nil judge)]] [n p recs])
+     (when (= (:host (machines crop)) (System/getProperty "os.arch"))
+       (concat (for [k [:state :values] :let [[n judge] (of k)] :when n] (itself n judge))
+               (for [[n _ want] picked :when (= want :pass)] (itself n #(held want (headers n) %1 %2)))))
+     (for [k (if values [:state :values] [:state]) :let [[n judge] (of k) [p recs] (judged n table nil judge)]] [n p recs])
      (for [[n _ want] picked :let [[p recs] (judged n table nil #(held want (headers n) %1 %2))]] [n p recs])
      (for [[nm {:keys [mutant] [a b] :table [c d] :unit} k words] controls
            :let [[n judge] (or (of k) [(str k) #(held :pass (headers (str k)) %1 %2)])
@@ -169,7 +186,7 @@
 
 (defn -main
   "check ROOT WORK EVALUATOR DATA [all]: DATA's programs judged, a line for each that is wrong; without all its :sample
-  record state FILE FUNCTION ... | record values FILE: a machine's output as a record's text
+  record state CROP FILE FUNCTION ... | record values FILE: a machine's output as a record's text
   units ROOT CROP LIST OUT: each executable of LIST (NAME<tab>FILE) lowered to OUT/NAME.core, a line a program in OUT/units.tsv: NAME,
   lowered or refused, the class, why."
   [& [verb a b c d e :as args]]
@@ -181,9 +198,9 @@
               (when (= e "all") (println (str "   not met: " (str/join " " (sort (remove recs (keys rows)))))))
               (shutdown-agents)
               (when (seq bad) (System/exit 1)))
-    "record" (let [ws (words b)]
-               (if (= a "state")
-                 (doseq [[f p] (map vector (drop 3 args) (partition state-words ws))] (println (str f ":")) (run! println (lines p)))
+    "record" (let [state? (= a "state") ws (words (if state? c b))]
+               (if state?
+                 (doseq [[f p] (map vector (drop 4 args) (partition (state-words (keyword b)) ws))] (println (str f ":")) (run! println (lines p)))
                  (run! println (lines ws))))
     "units" (let [isa (asm/isa-of (keyword b)) form (read-string (text (str a "/test/core/mach/" (:arch-dir isa) ".edn")))]
               (spit (str d "/units.tsv")

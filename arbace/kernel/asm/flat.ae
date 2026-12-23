@@ -126,7 +126,8 @@
 
 (defn- decoded
   "The instructions with their statements, made when asked for: (fn [ADDRESS] {:ss STATEMENTS :end TRANSFER :next N :insn ...}). HOOKS: records
-  whose statement is the harness's, INSN -> {:host NAME :reads [CELL ...] :writes [CELL ...]}. A cell that the instructions before in the
+  whose statement is the harness's, INSN -> {:host NAME :reads [CELL ...] :writes [CELL ...] :also {CELL next | undef}}, :also what it does to
+  other cells: the address after it, or no defined value. A cell that the instructions before in the
   block set to a number is that number (an address made in two steps, and so a jump through a register that is a direct one), but at
   an ENTERED address, which is reached from elsewhere too, and after a call."
   [t hooks insns entered]
@@ -161,7 +162,7 @@
        (cond
          ;; what stands after a call that does not come back, or is no code: a trap where a machine would run whatever is there
          (nil? x) {:insn nil :ss [(list 'trap 1 (str "nothing is decoded at " (hex a)))]}
-         h (assoc x :ss [] :end (list 'host h))
+         h (assoc x :ss (vec (for [[c v] (:also h)] (if (= v 'next) (list 'set c (:next x)) (list 'undef c)))) :end (list 'host h))
          :else (let [ss (instance a (known-at a))
                e (last ss)
                e (when ('#{goto br call ret refuse} (first e)) e)]
@@ -296,6 +297,9 @@
 (def ^:private flat-type "A type's name in ci's nodes."
   '{i8 "i8" u8 "u8" i16 "i16" u16 "u16" i32 "i32" u32 "u32" i64 "i64" u64 "u64" i128 "s128" u128 "u128"})
 (defn- wide-type? [t] ('#{i128 u128} t))
+(declare fits?)
+(defn- both "The type of a value that is of FROM or of TO." [from to]
+  (cond (= from to) from (or (wide-type? from) (wide-type? to)) 'u128 (fits? from to) to (fits? to from) from :else 'u64))
 (defn- fits? "Whether every value of type FROM is one of TO as ci holds it, a 64-bit number." [from to]
   (or (= from to) (= from 'u1) ('#{i64 u64} to)
       (let [[w s] (m/types from) [w' s'] (m/types to)] (and (< (long w) (long w')) (or (not s) s')))))
@@ -304,16 +308,23 @@
 (defn- eff [n] (list 'ei n))
 (defn- mem "The frame's memory at a PLACE, and BYTES past it." [[off] bytes] (list 'fp (+ (long off) (long bytes))))
 
-(declare node)
+(declare node as)
 (defn- raw [e] (first (node e)))
+(defn- widened "The node N of a value of type FROM as one of 128 bits." [[n from]]
+  (if (wide-type? from) n (list 'i2w "u128" (flat-type (if (= from 'u1) 'u64 from)) n)))
 (defn- as "The expression E as a value of the type T." [t e]
-  (cond (wide-type? t) (raw e)
+  (cond (wide-type? t)
+        (if (integer? e)
+          (let [^BigInteger v (.mod (biginteger e) (.shiftLeft BigInteger/ONE 128))
+                part (fn [^BigInteger v] (list 'i2w "u128" "u64" (list 'i (.longValue v)))) high (.shiftRight v 64)]
+            (if (zero? (.signum high)) (part v) (list 'wbin "or" "u128" (list 'wsh "shl" "u128" (part high) '(i 64)) (part v))))
+          (widened (node e)))
         (integer? e) (list 'i (m/norm t e))
         :else (let [[n from] (node e)] (if (fits? from t) n (list 'cv (flat-type t) n)))))
 (defn- half "The lower (0) or upper (8) 64 bits of a value of 128." [e bytes]
-  (if-let [p (cond (symbol? e) (or (get (:saved *s*) e) (get (:cell *s*) e)) (= 'tmp (first e)) (get (:tmp *s*) (second e)))]
+  (if-let [p (let [p (cond (symbol? e) (or (get (:saved *s*) e) (get (:cell *s*) e)) (and (seq? e) (= 'tmp (first e))) (get (:tmp *s*) (second e)))] (when (vector? p) p))]
     [(list 'ld "u64" (mem p bytes)) 'u64]
-    [(list 'w2i "u64" "u128" (if (zero? (long bytes)) (raw e) (list 'wsh "shr" "u128" (raw e) '(i 64)))) 'u64]))
+    [(list 'w2i "u64" "u128" (if (zero? (long bytes)) (as 'u128 e) (list 'wsh "shr" "u128" (as 'u128 e) '(i 64)))) 'u64]))
 (defn- from-place [p t] (if (vector? p) [(list 'wld "u128" (mem p 0)) 'u128] [(list 'il p) t]))
 
 ;; a float is its bits (SPEC §45.1), an integer in a slot; an operation takes it through the frame's :bits
@@ -332,6 +343,16 @@
   (let [[w s] (m/types t) w (long w) bits (fn [x] (if (= f 'f32) (Integer/toUnsignedLong (Float/floatToRawIntBits (float x))) (Double/doubleToRawLongBits (double x))))
         two (fn [n] (Math/scalb 1.0 (int n))) lo (if s (- (double (two (dec w)))) 0.0) near? (or (not s) (and (= f 'f64) (= w 32)))]
     (list 'and 'u64 (if near? (list 'flt f (bits (dec lo)) e) (list 'fle f (bits lo) e)) (list 'flt f e (bits (two (if s (dec w) w)))))))
+
+(def ^:private natives "The words that are functions of the evaluator's by their names there; the native emitter has them too, but for popcnt's." '{fsqrt "sqrt" ctz "a_ctz_64" clz "a_clz_64" popcnt "__builtin_popcountll"})
+(defn- bits-node
+  "clz, ctz and popcnt of the T that B is, as 64-bit ones: a one put above a narrower number for ctz, the zeros above it taken off for clz."
+  [w t b]
+  (when (wide-type? t) (refuse :word "no node for " w " of 128 bits"))
+  (let [bits (long (first (m/types t))) u (symbol (str "u" bits)) n (as u b)
+        n (if (and (= w 'ctz) (< bits 64)) (list 'bin "or" "u64" n (list 'i (bit-shift-left 1 bits))) n)
+        c (list 'call (list 'fnref (get (:fn *g*) (natives w))) [(list 'ai n)])]
+    [(if (and (= w 'clz) (< bits 64)) (list 'bin "sub" "i64" c (list 'i (- 64 bits))) c) 'i64]))
 
 (defn- float-node
   "The words of §45.1. The two exceptions a row needs for its own value are made here: a conversion's to an integer, and those of rounding to one."
@@ -360,7 +381,7 @@
 (defn- node [e]
   (cond
     (integer? e) [(list 'i e) 'i64]
-    (symbol? e) (from-place (or (get (:saved *s*) e) (get (:cell *s*) e)) (if (flag? e) 'u1 'u64))
+    (symbol? e) (from-place (or (get (:saved *s*) e) (get (:cell *s*) e)) (cond (flag? e) 'u1 (wide-cell? e) 'u128 :else 'u64))
     :else
     (let [[w a b c d x] e t (flat-type a)]
       (case w
@@ -375,8 +396,10 @@
         join [(list 'wbin "or" "u128" (list 'wsh "shl" "u128" (list 'i2w "u128" "u64" (raw a)) '(i 64)) (list 'i2w "u128" "u64" (raw b))) 'u128]
         lo (half a 0)
         hi (half a 8)
-        if (let [[y ty] (node b) [z tz] (node c)] [(list (if (wide-type? ty) 'wif 'if) (raw a) y z) (cond (= ty tz) ty (fits? ty tz) tz (fits? tz ty) ty :else 'u64)])
+        if (let [[y ty :as yn] (node b) [z tz :as zn] (node c) t (both ty tz) wide (fn [e n] (if (integer? e) (as t e) (widened n)))]
+             (if (wide-type? t) [(list 'wif (raw a) (wide b yn) (wide c zn)) t] [(list 'if (raw a) y z) t]))
         ld [(list (if (wide-type? a) 'wld 'ld) t (raw b)) a]
+        (clz ctz popcnt) (bits-node w a b)
         (fadd fsub fmul fdiv fsqrt fma feq flt fle fcv itof ftoi rint exc) (float-node e)
         (atomic-load rmw cas reserve-load reserve-store)
         (let [ty (if (= w 'rmw) b a) t (flat-type ty)]
@@ -407,14 +430,14 @@
 (defn- statement [s]
   (let [[w a b c d] s]
     (case w
-      set [(to-place (get (:cell *s*) a) (raw b))]
+      set (let [p (get (:cell *s*) a)] [(to-place p (if (vector? p) (as 'u128 b) (raw b)))])
       put (let [p (get (:cell *s*) a) at (long b) t (symbol (str "u" c))]
             (if (vector? p)
               [(list 'x (eff (list 'st (flat-type t) (mem p (quot at 8)) (as t d))))]
               [(to-place p (list 'bin "or" "u64" (list 'bin "and" "u64" (list 'il p) (list 'i (bit-not (bit-shift-left (dec (bit-shift-left 1 (long c))) at))))
                                  (if (zero? at) (as t d) (list 'bin "shl" "u64" (as t d) (list 'i at)))))]))
-      let [(to-place (get (:tmp *s*) (second a)) (raw b))]
-      st [(list 'x (if (wide-type? a) (list 'ew (list 'wst "u128" (raw b) (raw c))) (eff (list 'st (flat-type a) (raw b) (as a c)))))]
+      let (let [p (get (:tmp *s*) (second a))] [(to-place p (if (vector? p) (as 'u128 b) (raw b)))])
+      st [(list 'x (if (wide-type? a) (list 'ew (list 'wst "u128" (raw b) (as a c))) (eff (list 'st (flat-type a) (raw b) (as a c)))))]
       atomic-store (do (when (wide-type? a) (refuse :wide-atomic (k/pr-data s) ": no atomic operation of 128 bits below this"))
                        [(list 'x (eff (list 'ast (flat-type a) (raw c) (as a d) (name b))))])
       do [(let [[n t] (node a)] (list 'x (if (wide-type? t) (list 'ew n) (eff n))))]
@@ -429,7 +452,7 @@
 (defn- temp-types "The type of each name of an instruction's statements, u64 when it is given values of several." [ss]
   (reduce (fn [m s] (if (and (seq? s) (= 'let (first s)))
                       (let [n (second (second s)) t (second (binding [*s* (assoc *s* :types m)] (node (nth s 2))))]
-                        (assoc m n (if (or (not (contains? m n)) (= t (m n))) t 'u64)))
+                        (assoc m n (cond (or (not (contains? m n)) (= t (m n))) t (or (wide-type? t) (wide-type? (m n))) 'u128 :else 'u64)))
                       m))
           {} (mapcat tree ss)))
 
@@ -515,19 +538,19 @@
                          (reductions + 0 (map #(if (and (symbol? %) (wide-cell? %)) 16 8) (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv]))))
           hosts (sort (set (map :host (vals hooks))))
           at (+ (long first-fn) (count es) (count hosts))
-          root? (some #(and (seq? %) (= 'fsqrt (first %))) (for [[_ b] (:bodies fs) a b s (:ss (insn a)) x (tree s)] x))
-          sqrt (if (:indirect fs) (inc at) at)
-          number (assoc (zipmap (concat es hosts) (iterate inc first-fn)) :at at "sqrt" sqrt)]
+          own (sort (distinct (keep #(when (seq? %) (natives (first %))) (for [[_ b] (:bodies fs) a b s (:ss (insn a)) x (tree s)] x))))
+          after (if (:indirect fs) (inc at) at)
+          number (merge (zipmap (concat es hosts) (iterate inc first-fn)) {:at at} (zipmap own (iterate inc after)))]
       (binding [*g* {:state state :offset offset :fn number}]
         (let [codes (vec (for [e es :let [fl (flow insn fs sums e)]] (do (defined! insn fs fl e) (function t insn fs sums fl e))))]
           {:commands (vec (concat [(list 'static state (+ 8 (long (offset :resv-size))) 16 0)]
                                   (for [e es] (list 'fn (number e) (or (names e) (str "at_" (hex e)))))
                                   (when (:indirect fs) [(list 'fn at "mach$at")])
-                                  (when root? [(list 'fn sqrt "sqrt")])
+                                  (for [n own] (list 'fn (number n) n))
                                   codes
                                   (when (:indirect fs)
                                     [(list 'code at 1 0 0 0 0 ['(pi 0)]
                                            (list 'do (conj (vec (for [e es] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))]))))
                                                            (trap "a jump to an address that is no function's"))))])))
-           :fn number :offset offset :next-fn (if root? (inc sqrt) sqrt) :entries es :sums sums
+           :fn number :offset offset :next-fn (+ after (count own)) :entries es :sums sums
            :records (into (sorted-set) (for [[_ b] (:bodies fs) a b :let [i (:insn (insn a))] :when i] i))})))))

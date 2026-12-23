@@ -27132,7 +27132,9 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   mode's and no exception is kept, so the mode's cells are their default, an instruction that sets one is refused (`float-mode`), and one that
   reads an accrued exception for more than to accrue in it is refused (`float-flags`). A row's own use of a conversion's exceptions (in range or
   not, exact or not) is worked out by comparisons. `fma` is refused (`word`): the C library's is not linked here.
-- Refused besides: an instruction with a relocation (`reloc`: link the object first), `clz ctz popcnt` (`word`), what the table refuses.
+- **`clz`, `ctz`, `popcnt`** are the evaluator's functions `a_clz_64`, `a_ctz_64` and `__builtin_popcountll` (the native emitter has not the last), a narrower
+  number made one of 64 bits first.
+- Refused besides: an instruction with a relocation (`reloc`: link the object first), what the table refuses.
 
 ### 44.7 The judge
 
@@ -27243,9 +27245,9 @@ integers of 32 and 64 bits, and the floating-point instructions of SSE2 that com
   instruction's direction, a cell of 64 bits, 0 or 1: it is no result's flag, and stays through calls until `cld` or `std`. The segments CS, DS, ES and SS read as 0, as they do in 64-bit mode.
 - **Flags are cells set like any other.** A lowering drops the sets nobody reads; no row says "lazy".
 - **What the manual leaves undefined is `undef`**: AF after a logical operation, OF after a shift by other than 1, CF after a `shl` or `shr` by the
-  operand's width or more, four flags after a product, all six after a quotient, a `bsf`'s register when its source is 0. A program that reads one
+  operand's width or more, four flags after a product, all six after a quotient. A program that reads one
   is refused, though each processor gives it some value: §44's `run` by the cell's name (`undefined: ZF is read`), §44.6's lowering by the
-  instruction and its cells. A register of which a part is undefined is so whole (`bsf ax, cx` of 0).
+  instruction and its cells.
 - **16 vector registers** of 128 bits. A move of a part from memory clears the rest, one from a register leaves it. An operand of 16 bytes
   in memory must be aligned, but for `movups` and its like: a trap otherwise, as the processor's.
 - **Floats** (§45.1's words) in the default rounding mode. A row says which NaN comes out: the first operand's that is one, made quiet, or the
@@ -27324,10 +27326,28 @@ registers are empty, and the precision the control word asks for.
 | | decision | instead of | why |
 |---|---|---|---|
 | CRS23-A7-B1 | a flag the manual calls undefined has no value | the value this processor gives | two processors differ, and a compiler that reads one is wrong; x86i and the judge mask the same |
-| CRS23-A7-B2 | `bsf` and `bsr` of 0 leave their register undefined | unchanged, as AMD's manual says | Intel's Volume 2, the table's source; to be changed if a compiled program is refused for it |
+| CRS23-A7-B2 | `bsf` and `bsr` of 0 leave their register as it was, AMD's manual | undefined, as Intel's Volume 2 has it and this table had it at first | musl's `qsort` reads the register after a `bsf` that may be of 0 (`pntz`), and was refused; the processor and x86i keep it |
 | CRS23-A7-B3 | the records are judged one at a time with states from a seed, not only in programs | the design's functions alone | programs reach a part of the records, and seldom an edge |
 | CRS23-A7-B5 | a plain load or store is a plain one | acquire and release, which x86's memory order gives each | every access would be an atomic one, and no pass could move it. Machine code of several threads that relies on the order without a `lock` or a fence is not held by the table |
 | CRS23-A7-B4 | an instruction whose bytes decode to another is not judged | the encoder's word for it | `xchg eax, eax` is `90`, which is `nop` |
+
+### 46.6 Programs on the flat dialect
+
+`bin/core-kernel asm-flat-amd64` (the gate's `core-asm-flat-amd64`, `:full`): §44.6's lowering and §44.7's judge on amd64, by
+`test/core/kernel/mach-flat-amd64.edn`. On an amd64 host **the processor runs the same executables**, held to the same.
+
+- **`mach-amd64-state.s`**: eleven functions, each called with every register seeded; the 16 registers, the 16 vector registers and 32 words of memory each leaves
+  are held to the processor's (`mach-amd64-state.txt`), a difference named by function and register. Five of them call musl's `strlen`,
+  `memcpy`, `memset`, `atoi` and `qsort`, their bytes as they stand in Alpine's `libc.a` (`mach-amd64-musl.s`); the others are parts of registers, 128 bits,
+  floats, counted zeros, a carry kept through a loop, and numbers written in decimal and hexadecimal. That printer is the fixture's own: musl's is inside
+  `printf_core`, which reaches x87 and so is refused.
+- **`mach-amd64-hello.s`**: a static program that sorts with musl's `qsort`, writes what it sorted and exits.
+- **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`). A system call
+  leaves the address after it in RCX, and in R11 the flags, which have no defined value here.
+- **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped.
+
+What it found: the lowering's values of 128 bits, which no riscv64 program has (a slot taken for 16 bytes, a narrow number where a wide one stands); DF,
+which was a flag and so had no value in a called function that copies a string; and `bsf` of 0 (CRS23-A7-B2).
 
 ## 47. What arm64's instructions do (CRS23 A8)
 
