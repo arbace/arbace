@@ -1134,6 +1134,9 @@ wrongly, the 260 right ones `test/cpp/codegen/expression-operands.cpp`). Eleven 
 
 The reverse, `A{1}` of an array type, counts as ill-formed and is not. `__is_constructible(D, B)`, where D inherits the constructors
 of its base B, is 1 and should be 0 ([over.match.funcs.general]/8): D's implicit copy constructor is chosen.
+Traits still wrong, as they were (`<type_traits>` against g++ 15.2): `__is_trivially_copyable` is 0 for a class whose copy constructor
+is deleted and whose move is defaulted, and for one with a deleted destructor (g++: 1); `__is_constructible(T)` is 1 for a class with a
+deleted destructor, and `__is_constructible(int[2], int)`, C++20's parenthesized aggregate, is 0.
 
 **Alignments.** A `#pragma pack` written in a header is not seen, in the header or after it (`pack(push, 1)` in one header and
 `pack(pop)` in another: 8 bytes for g++'s 5); one written in the main file holds in the headers it includes. A member less aligned than its
