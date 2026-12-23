@@ -1,0 +1,526 @@
+(ns arbace.kernel.mlirdiff
+  "Random modules of MLIR's standard dialects, typed by construction and seeded (a seed gives one module's text, byte for byte),
+  for three routes compared: mliri, the core's evaluator and its native code (bin/lib/core/mlir-flat diff; doc/core/SPEC.md
+  §35.14). A module computes from values it cannot fold (a function's arguments) and from constants (the same body inlined),
+  and prints every value it made with vector.print. No poison and no undefined operation: a divisor is made nonzero (and not
+  -1 under the signed minimum), a shift amount is taken modulo the width, an exponent kept small and positive.
+
+  Verbs (the tools' host):
+    gen FAMILY SEED N DIR [B] modules of seeds SEED..SEED+N-1, B to a file (module-text) DIR/FAMILY-S[+B].mlir, their list DIR/list (paths
+                              under the checkout, `@` before each); each read, printed generically and read again by repr/mlir,
+                              the two prints and their forms equal (a difference printed as `ROUNDTRIP`, the status 1). The
+                              source's own forms differ from the print's by what the generic print names (a block's label)
+    families                  the families' names"
+  (:require [arbace.repr.mlir :as m]
+            [arbace.repr.mlir.print :as p]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the generator's randomness: splitmix64, its first state the seed's (state-of)
+
+(def ^:dynamic *rng* nil)
+(defn- next! ^long []
+  (let [s (unchecked-add (long @*rng*) -7046029254386353131)]
+    (reset! *rng* s)
+    (let [z (unchecked-multiply (bit-xor s (unsigned-bit-shift-right s 30)) -4658895280553007687)
+          z (unchecked-multiply (bit-xor z (unsigned-bit-shift-right z 27)) -7723592293110705685)]
+      (bit-xor z (unsigned-bit-shift-right z 31)))))
+(defn- state-of
+  "A seed's first state: the seed mixed (splitmix's own output of it), so that seeds next to each other start their streams far
+  apart (a state of seed times the step, the first cut's, made seed S+1's stream seed S's one draw on)."
+  ^long [^long seed]
+  (binding [*rng* (atom seed)] (next!)))
+(defn- rint "0 <= r < n" ^long [^long n] (Long/remainderUnsigned (next!) n))
+(defn- pick "An element of xs, nil when there is none." [xs] (let [xs (vec xs)] (when (seq xs) (nth xs (rint (count xs))))))
+(defn- chance [^long pct] (< (rint 100) pct))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the text being written: lines of a function's body, fresh names
+
+(def ^:dynamic *lines* nil)
+(def ^:dynamic *n* nil)
+(defn- fresh [] (str "%v" (:n (swap! *n* update :n inc))))
+(defn- emit! [& xs] (swap! *lines* conj (apply str xs)))
+(defn- op! "A line defining a fresh value: its name." [& xs] (let [v (fresh)] (apply emit! v " = " xs) v))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; integers: arith over i1 to i64 and two odd widths, index, math's integer operations
+
+(def int-types ["i1" "i8" "i16" "i32" "i64" "i7" "i33"])
+(defn- width ^long [t] (if (= t "index") 64 (Long/parseLong (subs t 1))))
+(defn- smin [t] (let [w (width t)] (if (= w 64) Long/MIN_VALUE (- (bit-shift-left 1 (dec w))))))
+(defn- smax [t] (let [w (width t)] (if (= w 64) Long/MAX_VALUE (dec (bit-shift-left 1 (dec w))))))
+(defn- wrap "x as the signed value of t's width." [t ^long x]
+  (let [w (width t)] (if (= w 64) x (let [m (bit-shift-left 1 w) v (bit-and x (dec m))] (if (>= v (bit-shift-left 1 (dec w))) (- v m) v)))))
+(defn- rand-int-of "A value of t, its edges likely." [t]
+  (wrap t (case (rint 9)
+            0 0 1 1 2 -1 3 (smin t) 4 (smax t) 5 (inc (smin t)) 6 (rint 16)
+            (next!))))
+(defn- iconst [t ^long x]
+  (cond (= t "i1") (op! "arith.constant " (if (zero? (bit-and x 1)) "false" "true"))
+        (= t "index") (op! "arith.constant " x " : index")
+        :else (op! "arith.constant " (wrap t x) " : " t)))
+
+(defn- nonzero! "d as a divisor: 1 where it is 0; signed? also 1 where a is the minimum and d is -1." [t a d signed?]
+  (let [z (iconst t 0) one (iconst t 1) isz (op! "arith.cmpi eq, " d ", " z " : " t) d1 (op! "arith.select " isz ", " one ", " d " : " t)]
+    (if-not signed? d1
+      (let [mn (iconst t (smin t)) m1 (iconst t -1) a? (op! "arith.cmpi eq, " a ", " mn " : " t) d? (op! "arith.cmpi eq, " d1 ", " m1 " : " t)
+            both (op! "arith.andi " a? ", " d? " : i1")]
+        (op! "arith.select " both ", " one ", " d1 " : " t)))))
+(defn- in-width! "b modulo t's width: a shift's amount." [t b] (op! "arith.remui " b ", " (iconst t (width t)) " : " t))
+
+(defn- int-step!
+  "One operation on the pool's values {TYPE [NAME ...]}: the pool with its results."
+  [pool]
+  (let [t (pick (vec (filter #(seq (pool %)) (concat int-types ["index"])))) a (pick (pool t)) b (pick (pool t))
+        add (fn [pool t v] (update pool t (fnil conj []) v))]
+    (if (= t "index")
+      (case (rint 6)
+        0 (add pool t (op! (pick ["index.add" "index.sub" "index.mul" "index.and" "index.or" "index.xor" "index.maxs" "index.maxu" "index.mins" "index.minu"]) " " a ", " b))
+        1 (add pool t (op! (pick ["index.shl" "index.shrs" "index.shru"]) " " a ", " (op! "index.remu " b ", " (op! "index.constant 64"))))
+        2 (let [k (pick ["divs" "divu" "rems" "remu" "ceildivs" "ceildivu" "floordivs"]) s? (#{"divs" "rems" "ceildivs" "floordivs"} k)]
+            (add pool t (op! "index." k " " a ", " (nonzero! "index" a b s?))))
+        3 (add pool "i1" (op! "index.cmp " (pick ["eq" "ne" "slt" "sle" "sgt" "sge" "ult" "ule" "ugt" "uge"]) "(" a ", " b ")"))
+        4 (let [u (pick ["i8" "i16" "i32" "i64" "i33"])] (add pool u (op! "index.cast" (pick ["s" "u"]) " " a " : index to " u)))
+        (let [u (pick ["i8" "i32" "i64" "i7"])] (add pool u (op! "arith.index_cast" (pick ["" "ui"]) " " a " : index to " u))))
+      (let [w (width t)]
+        (case (rint 12)
+          (0 1) (add pool t (op! "arith." (pick ["addi" "subi" "muli" "andi" "ori" "xori" "maxsi" "maxui" "minsi" "minui"]) " " a ", " b " : " t))
+          2 (if (= w 1) pool
+                (let [k (pick ["divsi" "divui" "remsi" "remui" "ceildivsi" "ceildivui" "floordivsi"]) s? (#{"divsi" "remsi" "ceildivsi" "floordivsi"} k)]
+                  (add pool t (op! "arith." k " " a ", " (nonzero! t a b s?) " : " t))))
+          3 (add pool t (op! "arith." (pick ["shli" "shrsi" "shrui"]) " " a ", " (in-width! t b) " : " t))
+          4 (add pool "i1" (op! "arith.cmpi " (pick ["eq" "ne" "slt" "sle" "sgt" "sge" "ult" "ule" "ugt" "uge"]) ", " a ", " b " : " t))
+          5 (let [c (pick (or (pool "i1") [(iconst "i1" 1)]))] (add pool t (op! "arith.select " c ", " a ", " b " : " t)))
+          6 (let [u (pick (filter #(> (width %) w) int-types))]
+              (if u (add pool u (op! "arith.ext" (pick ["si" "ui"]) " " a " : " t " to " u)) pool))
+          7 (let [u (pick (filter #(< (width %) w) int-types))]
+              (if u (add pool u (op! "arith.trunci " a " : " t " to " u)) pool))
+          8 (if (= w 1) pool
+                (let [k (pick ["addui_extended" "mulsi_extended" "mului_extended"]) x (fresh) y (fresh)]
+                  (emit! x ", " y " = arith." k " " a ", " b " : " t (when (= k "addui_extended") ", i1"))
+                  (-> pool (add t x) (add (if (= k "addui_extended") "i1" t) y))))
+          9 (add pool t (op! "math." (pick ["absi" "ctlz" "cttz" "ctpop"]) " " a " : " t))
+          10 (if (< w 4) pool (add pool t (op! "math.ipowi " a ", " (op! "arith.andi " b ", " (iconst t 7) " : " t) " : " t)))
+          (add pool "index" (op! "arith.index_cast" (pick ["" "ui"]) " " a " : " t " to index")))))))
+
+(defn- int-body!
+  "The operations on the values of ARGS ([NAME TYPE] ...): every value printed, in order."
+  [args ^long steps]
+  (let [pool (reduce (fn [p [v t]] (update p t (fnil conj []) v)) {} args)
+        pool (reduce (fn [p _] (int-step! p)) pool (range steps))]
+    (doseq [t (concat int-types ["index"]) v (pool t)] (emit! "vector.print " v " : " t))))
+
+(def ^:dynamic *tag* "")
+(defn- two-ways
+  "A module: @k(ARGS) runs (BODY! ARGS); main calls it on constants, then runs the same body again on the constants themselves
+  (the lowering's folds), the generator's draws replayed. ARG-TYPES the arguments' types."
+  [arg-types body!]
+  (let [args (vec (map-indexed (fn [k t] [(str "%a" k) t]) arg-types))
+        vals (mapv (fn [[_ t]] (rand-int-of t)) args)
+        st @*rng*
+        body (binding [*lines* (atom []) *n* (atom {:n 0})] (body! args) @*lines*)
+        main (binding [*lines* (atom []) *n* (atom {:n 100000})]
+               (let [cs (mapv (fn [[_ t] x] (iconst t x)) args vals)]
+                 (emit! "func.call @k" *tag* "(" (str/join ", " cs) ") : (" (str/join ", " (map second args)) ") -> ()")
+                 (reset! *rng* st)
+                 (let [lines @*lines*]
+                   (reset! *lines* [])
+                   (body! (mapv (fn [c [_ t]] [c t]) cs args))
+                   (concat lines @*lines*))))]
+    (str "func.func @k" *tag* "(" (str/join ", " (map (fn [[v t]] (str v ": " t)) args)) ") {\n"
+         (apply str (map #(str "  " % "\n") body)) "  return\n}\n"
+         "func.func @" (if (= *tag* "") "main" (str "m" *tag*)) "() {\n" (apply str (map #(str "  " % "\n") main)) "  return\n}\n")))
+(defn- int-module []
+  (let [ts (vec (for [_ (range (+ 3 (rint 5)))] (pick (concat int-types ["index"])))) steps (+ 8 (rint 24))]
+    (two-ways ts #(int-body! % steps))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; scf: for with iter_args, while, if with results, index_switch, nested
+
+(def ^:private flow-types ["i32" "i64" "index"])
+(defn- padd [pool t v] (update pool t (fnil conj []) v))
+(defn- of-type [pool t] (or (pick (pool t)) (iconst t (rand-int-of t))))
+(defn- small-index! "An index value of the pool below N (nonnegative)." [pool ^long n]
+  (op! "index.remu " (of-type pool "index") ", " (op! "index.constant " n)))
+(defn- yield-of [pool ts] (mapv #(of-type pool %) ts))
+(defn- results! "Names for N results: [NAMES-TEXT NAMES]." [^long n] (let [vs (vec (repeatedly n fresh))] [(str/join ", " vs) vs]))
+
+(declare scf-block!)
+(defn- scf-op!
+  "One structured operation, its regions DEPTH deep at most: the pool with its results."
+  [pool ^long depth]
+  (let [ts (vec (repeatedly (inc (rint 2)) #(pick flow-types))) tys (str/join ", " ts)]
+    (case (if (zero? depth) 0 (rint 5))
+      0 (int-step! pool)
+      1 (let [lb (op! "index.constant " (rint 3)) ub (small-index! pool 7) step (op! "index.add " (small-index! pool 3) ", " (op! "index.constant 1"))
+              inits (yield-of pool ts) iv (fresh) its (vec (repeatedly (count ts) fresh)) [rt rs] (results! (count ts))]
+          (emit! rt " = scf.for " iv " = " lb " to " ub " step " step " iter_args(" (str/join ", " (map #(str %1 " = " %2) its inits)) ") -> (" tys ") {")
+          (let [inner (scf-block! (reduce (fn [p [v t]] (padd p t v)) (padd pool "index" iv) (map vector its ts)) (dec depth))]
+            (emit! "vector.print " (of-type inner "i64") " : i64")
+            (emit! "scf.yield " (str/join ", " (yield-of inner ts)) " : " tys))
+          (emit! "}")
+          (reduce (fn [p [v t]] (padd p t v)) pool (map vector rs ts)))
+      2 (let [lim (small-index! pool 6) c0 (op! "index.constant 0") inits (yield-of pool ts)
+              bs (vec (repeatedly (inc (count ts)) fresh)) as (vec (repeatedly (inc (count ts)) fresh)) [rt rs] (results! (inc (count ts)))
+              all (into ["index"] ts) atys (str/join ", " all)]
+          (emit! rt " = scf.while (" (str/join ", " (map #(str %1 " = " %2) bs (into [c0] inits))) ") : (" atys ") -> (" atys ") {")
+          (let [c (op! "arith.cmpi ult, " (first bs) ", " lim " : index")]
+            (emit! "scf.condition(" c ") " (str/join ", " bs) " : " atys))
+          (emit! "} do {")
+          (emit! "^bb0(" (str/join ", " (map #(str %1 ": " %2) as all)) "):")
+          (let [inner (scf-block! (reduce (fn [p [v t]] (padd p t v)) pool (map vector (rest as) ts)) (dec depth))
+                nx (op! "index.add " (first as) ", " (op! "index.constant 1"))]
+            (emit! "vector.print " (of-type inner "i32") " : i32")
+            (emit! "scf.yield " (str/join ", " (into [nx] (yield-of inner ts))) " : " atys))
+          (emit! "}")
+          (reduce (fn [p [v t]] (padd p t v)) pool (map vector (rest rs) ts)))
+      3 (let [c (op! "arith.cmpi " (pick ["slt" "ult" "eq" "ne"]) ", " (of-type pool "i32") ", " (of-type pool "i32") " : i32") [rt rs] (results! (count ts))]
+          (emit! rt " = scf.if " c " -> (" tys ") {")
+          (let [inner (scf-block! pool (dec depth))] (emit! "scf.yield " (str/join ", " (yield-of inner ts)) " : " tys))
+          (emit! "} else {")
+          (let [inner (scf-block! pool (dec depth))] (emit! "scf.yield " (str/join ", " (yield-of inner ts)) " : " tys))
+          (emit! "}")
+          (reduce (fn [p [v t]] (padd p t v)) pool (map vector rs ts)))
+      (let [sel (small-index! pool 5) cases (vec (sort (distinct (repeatedly (inc (rint 3)) #(rint 5))))) [rt rs] (results! (count ts))]
+        (emit! rt " = scf.index_switch " sel " -> " tys)
+        (doseq [k cases]
+          (emit! "case " k " {")
+          (let [inner (scf-block! pool (dec depth))] (emit! "scf.yield " (str/join ", " (yield-of inner ts)) " : " tys))
+          (emit! "}"))
+        (emit! "default {")
+        (let [inner (scf-block! pool (dec depth))] (emit! "scf.yield " (str/join ", " (yield-of inner ts)) " : " tys))
+        (emit! "}")
+        (reduce (fn [p [v t]] (padd p t v)) pool (map vector rs ts))))))
+(defn- scf-block! "A region's operations on POOL: the pool after them." [pool ^long depth]
+  (reduce (fn [p _] (scf-op! p depth)) pool (range (inc (rint 4)))))
+
+(defn- scf-module []
+  (let [ts (vec (concat ["i32" "i64" "index"] (repeatedly (rint 3) #(pick flow-types))))]
+    (two-ways ts (fn [args]
+                   (let [pool (scf-block! (reduce (fn [p [v t]] (padd p t v)) {} args) 3)]
+                     (doseq [t flow-types v (take-last 4 (pool t))] (emit! "vector.print " v " : " t)))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; cf: blocks with arguments, conditional branches forward, a counted loop, a switch
+
+(defn- cf-module []
+  (let [n (+ 3 (rint 4)) blk (fn [k] (str "^b" k)) tys " : i32, i64, index"]
+    (two-ways ["i32" "i64" "index"]
+              (fn [[[x _] [y _] [z _]]]
+                ;; every block after the entry takes (i32, i64, index): two values and its loop's counter, 0 on entering
+                (emit! "cf.br " (blk 1) "(" x ", " y ", " (op! "index.constant 0") tys ")")
+                (doseq [k (range 1 (inc n))]
+                  (let [a (fresh) b (fresh) c (fresh) loop? (and (< k n) (chance 30))
+                        to (fn [j a b cnt] (str (blk j) "(" a ", " b ", " cnt tys ")"))
+                        fwd (fn [] (+ k 1 (rint (- n k))))]
+                    (emit! (blk k) "(" a ": i32, " b ": i64, " c ": index):")
+                    (let [pool (-> {} (padd "i32" a) (padd "i64" b) (padd "index" z) (padd "index" c))
+                          pool (reduce (fn [p _] (int-step! p)) pool (range (+ 2 (rint 5))))
+                          a2 (of-type pool "i32") b2 (of-type pool "i64") zero (op! "index.constant 0")]
+                      (emit! "vector.print " a2 " : i32")
+                      (cond
+                        (= k n) (do (emit! "vector.print " b2 " : i64") (emit! "cf.br ^done"))
+                        loop? (let [c2 (op! "index.add " c ", " (op! "index.constant 1"))
+                                    go (op! "arith.cmpi ult, " c2 ", " (op! "index.constant " (+ 2 (rint 4))) " : index")]
+                                (emit! "cf.cond_br " go ", " (to k a2 b2 c2) ", " (to (fwd) a2 b2 zero)))
+                        (chance 25) (let [s (op! "arith.remui " a2 ", " (iconst "i32" 4) " : i32")]
+                                      (emit! "cf.switch " s " : i32, [default: " (to (fwd) a2 b2 zero) ", " (rint 4) ": " (to (fwd) a2 b2 c) "]"))
+                        :else (let [cnd (op! "arith.cmpi " (pick ["slt" "ugt" "eq" "ne" "sge"]) ", " a2 ", " (of-type pool "i32") " : i32")]
+                                (emit! "cf.cond_br " cnd ", " (to (fwd) a2 b2 zero) ", " (to (fwd) a2 b2 zero)))))))
+                (emit! "^done:")))))
+;; ---------------------------------------------------------------------------------------------------------------
+;; memref: a buffer of static or dynamic rows, filled; subviews with offsets and strides, views of views, a transpose; each
+;; printed whole (printMemrefI32) and some of its elements loaded. A view is {:v NAME :sizes [N|:dyn] :strides [N|:dyn]
+;; :offset N|:dyn :hi [N ...]} (:hi the least extent each dimension has at run time)
+
+(defn- dim-text [x] (if (= x :dyn) "?" (str x)))
+(defn- mtype [{:keys [sizes strides offset]}]
+  (str "memref<" (str/join "x" (map dim-text sizes)) "xi32, strided<[" (str/join ", " (map dim-text strides)) "], offset: " (dim-text offset) ">>"))
+(defn- dmul [a b] (if (or (= a :dyn) (= b :dyn)) :dyn (* (long a) (long b))))
+(defn- dadd [a b] (if (or (= a :dyn) (= b :dyn)) :dyn (+ (long a) (long b))))
+
+(defn- subview! [m]
+  (let [offs (mapv (fn [h] (rint (max 1 (dec (long h))))) (:hi m))
+        steps (mapv (fn [_] (inc (rint 2))) (:hi m))
+        szs (mapv (fn [h o s] (inc (rint (inc (quot (- (long h) (long o) 1) (long s)))))) (:hi m) offs steps)
+        doff? (chance 30) dsz? (chance 30)
+        r {:sizes (if dsz? (mapv (constantly :dyn) szs) szs) :hi szs :strides (mapv dmul (:strides m) steps)
+           :offset (if doff? :dyn (reduce dadd (:offset m) (map dmul offs (:strides m))))}
+        ;; offsets or sizes as values: the result's type names them ?
+        ix (fn [xs] (str/join ", " (map #(op! "arith.constant " % " : index") xs)))
+        v (op! "memref.subview " (:v m) "[" (if doff? (ix offs) (str/join ", " offs)) "] [" (if dsz? (ix szs) (str/join ", " szs)) "] ["
+               (str/join ", " steps) "] : " (mtype m) " to " (mtype r))]
+    (assoc r :v v)))
+(defn- transpose! [m]
+  (if (not= 2 (count (:sizes m))) m
+      (let [r {:sizes (vec (reverse (:sizes m))) :hi (vec (reverse (:hi m))) :strides (vec (reverse (:strides m))) :offset (:offset m)}]
+        (assoc r :v (op! "memref.transpose " (:v m) " (d0, d1) -> (d1, d0) : " (mtype m) " to " (mtype r))))))
+(defn- show! [m]
+  (let [u (op! "memref.cast " (:v m) " : " (mtype m) " to memref<*xi32>")]
+    (emit! "func.call @printMemrefI32(" u ") : (memref<*xi32>) -> ()")
+    (dotimes [_ (inc (rint 3))]
+      (let [ix (mapv (fn [h] (op! "arith.constant " (rint h) " : index")) (:hi m))]
+        (emit! "vector.print " (op! "memref.load " (:v m) "[" (str/join ", " ix) "] : " (mtype m)) " : i32")))))
+
+(defn- memref-module []
+  (let [rows (+ 2 (rint 5)) cols (+ 2 (rint 5)) dyn? (chance 50)]
+    (two-ways ["i32" "index"]
+              (fn [[[x _] [n _]]]
+                (let [nr (if dyn? (op! "index.add " (op! "index.remu " n ", " (op! "index.constant 3")) ", " (op! "index.constant " rows)) nil)
+                      base (op! "memref.alloc(" (or nr "") ") : memref<" (if dyn? "?" rows) "x" cols "xi32>")
+                      m0 {:v base :sizes [(if dyn? :dyn rows) cols] :hi [rows cols] :strides [cols 1] :offset 0}
+                      m0 (assoc m0 :v (op! "memref.cast " base " : memref<" (if dyn? "?" rows) "x" cols "xi32> to " (mtype m0)))
+                      c0 (op! "arith.constant 0 : index") c1 (op! "arith.constant 1 : index")
+                      ub (if dyn? (op! "memref.dim " base ", " c0 " : memref<?x" cols "xi32>") (op! "arith.constant " rows " : index"))
+                      uc (op! "arith.constant " cols " : index") i (fresh) j (fresh)]
+                  ;; every element: i * 100 + j + x
+                  (emit! "scf.for " i " = " c0 " to " ub " step " c1 " {")
+                  (emit! "scf.for " j " = " c0 " to " uc " step " c1 " {")
+                  (let [k (op! "arith.addi " (op! "arith.muli " i ", " (op! "arith.constant 100 : index") " : index") ", " j " : index")
+                        e (op! "arith.addi " (op! "arith.index_cast " k " : index to i32") ", " x " : i32")]
+                    (emit! "memref.store " e ", " (:v m0) "[" i ", " j "] : " (mtype m0)))
+                  (emit! "}") (emit! "}")
+                  (show! m0)
+                  (loop [m m0 k (+ 1 (rint 3))]
+                    (when (pos? k)
+                      (let [m2 (if (chance 25) (transpose! m) (subview! m))]
+                        (show! m2)
+                        ;; a store through the view, seen by the buffer
+                        (let [ix (mapv (fn [h] (op! "arith.constant " (rint h) " : index")) (:hi m2))]
+                          (emit! "memref.store " x ", " (:v m2) "[" (str/join ", " ix) "] : " (mtype m2)))
+                        (recur m2 (dec k)))))
+                  (show! m0)
+                  (emit! "memref.dealloc " base " : memref<" (if dyn? "?" rows) "x" cols "xi32>"))))))
+(defn- show-mem!
+  "MEM printed whole by printMemref of its element type; of i8 (printMemrefI8 writes each element as a byte, a character) its
+  first two dimensions' elements one by one."
+  [mem mt t]
+  (if (= t "i8")
+    (let [dims (mapv #(Long/parseLong %) (re-seq #"\d+" (second (re-find #"memref<((?:\d+x)+)" mt))))]
+      (doseq [ix (if (= 1 (count dims)) (map vector (range (first dims))) (for [a (range (first dims)) b (range (second dims))] [a b]))]
+        (emit! "vector.print " (op! "memref.load " mem "[" (str/join ", " (map #(op! "arith.constant " % " : index") ix)) "] : " mt) " : i8")))
+    (let [u (op! "memref.cast " mem " : " mt " to memref<*x" t ">")]
+      (emit! "func.call @printMemref" (str/upper-case t) "(" u ") : (memref<*x" t ">) -> ()"))))
+
+(defn- am* "The identity map of N dimensions." [m]
+  (let [ds (map #(str "d" %) (range (count m)))] (str "affine_map<(" (str/join ", " ds) ") -> (" (str/join ", " ds) ")>")))
+
+(defn- int-mix! "A few operations of type T on VALS, no undefined one: the last." [t vals]
+  (loop [vs (vec vals) k (inc (rint 4))]
+    (if (zero? k) (peek vs)
+        (let [a (pick vs) b (pick vs)
+              r (case (rint 4)
+                  0 (op! "arith." (pick ["divsi" "remsi" "divui" "remui"]) " " a ", " (nonzero! t a b true) " : " t)
+                  1 (op! "arith." (pick ["shli" "shrsi" "shrui"]) " " a ", " (in-width! t b) " : " t)
+                  (op! "arith." (pick ["addi" "subi" "muli" "andi" "ori" "xori" "maxsi" "minui"]) " " a ", " b " : " t))]
+          (recur (conj vs r) (dec k))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; vector: elementwise operations, shuffles, extracts and inserts, masks (create_mask, maskedload, select), transfers with
+;; permutation maps and out-of-bounds dimensions (their padding), reductions
+
+(defn- vty [^long n t] (str "vector<" n "x" t ">"))
+(defn- vector-module []
+  (let [t (pick ["i32" "i64" "i8" "i16"]) n (pick [2 3 4 5 8]) rows (+ 2 (rint 4)) cols (+ 2 (rint 4))]
+    (two-ways [t t "index"]
+              (fn [[[x _] [y _] [z _]]]
+                (let [vt (vty n t)
+                      mem (op! "memref.alloc() : memref<" rows "x" cols "x" t ">")
+                      mt (str "memref<" rows "x" cols "x" t ">")
+                      c0 (op! "arith.constant 0 : index") c1 (op! "arith.constant 1 : index")
+                      i (fresh) j (fresh)]
+                  ;; the buffer: i * 16 + j + x
+                  (emit! "scf.for " i " = " c0 " to " (op! "arith.constant " rows " : index") " step " c1 " {")
+                  (emit! "scf.for " j " = " c0 " to " (op! "arith.constant " cols " : index") " step " c1 " {")
+                  (let [k (op! "arith.addi " (op! "arith.muli " i ", " (op! "arith.constant 16 : index") " : index") ", " j " : index")]
+                    (emit! "memref.store " (op! "arith.addi " (op! "arith.index_cast " k " : index to " t) ", " x " : " t) ", " mem "[" i ", " j "] : " mt))
+                  (emit! "}") (emit! "}")
+                  (let [vs (atom [(op! "vector.broadcast " x " : " t " to " vt)
+                                  (op! "vector.from_elements " (str/join ", " (for [k (range n)] (if (even? k) y (iconst t (rand-int-of t))))) " : " vt)])
+                        v (fn [] (pick @vs)) add! (fn [x] (swap! vs conj x) x)
+                        idx (fn [^long hi] (op! "arith.constant " (rint hi) " : index"))]
+                    (dotimes [_ (+ 4 (rint 8))]
+                      (case (rint 10)
+                        0 (add! (op! "arith." (pick ["addi" "subi" "muli" "andi" "ori" "xori" "maxsi" "minui"]) " " (v) ", " (v) " : " vt))
+                        1 (add! (op! "vector.shuffle " (v) ", " (v) " [" (str/join ", " (repeatedly n #(rint (* 2 n)))) "] : " vt ", " vt))
+                        2 (add! (op! "vector.insert " (op! "vector.extract " (v) "[" (rint n) "] : " t " from " vt) ", " (v) " [" (rint n) "] : " t " into " vt))
+                        3 (let [m (op! "vector.create_mask " (op! "index.remu " z ", " (op! "index.constant " (inc n))) " : " (vty n "i1"))]
+                            (add! (op! "arith.select " m ", " (v) ", " (v) " : " (vty n "i1") ", " vt)))
+                        4 (let [m (op! "vector.constant_mask [" (rint (inc n)) "] : " (vty n "i1"))
+                                r (idx rows) c (idx cols)]
+                            ;; a masked load: its lanes past the mask from the pass-through, the mask within the row
+                            (if (<= n cols)
+                              (add! (op! "vector.maskedload " mem "[" r ", " (op! "arith.constant " (rint (inc (- cols n))) " : index") "], " m ", " (v) " : " mt ", " (vty n "i1") ", " vt " into " vt))
+                              (add! (op! "arith.addi " (v) ", " (v) " : " vt))))
+                        5 (let [r (idx rows) c (idx cols) pad (iconst t (rand-int-of t))
+                                perm (pick ["(d0, d1) -> (d1)" "(d0, d1) -> (d0)"])
+                                inb (pick ["false" "false" "true"])
+                                lim (if (= perm "(d0, d1) -> (d1)") cols rows)
+                                ;; in bounds promised only where it holds
+                                inb (if (and (= inb "true") (> n lim)) "false" inb)
+                                [r c] (if (= inb "true")
+                                        (if (= perm "(d0, d1) -> (d1)") [r (op! "arith.constant " (rint (inc (- cols n))) " : index")] [(op! "arith.constant " (rint (inc (- rows n))) " : index") c])
+                                        [r c])]
+                            (add! (op! "vector.transfer_read " mem "[" r ", " c "], " pad " {permutation_map = affine_map<" perm ">, in_bounds = [" inb "]} : " mt ", " vt)))
+                        6 (emit! "vector.print " (op! "vector.reduction <" (pick ["add" "mul" "minsi" "maxsi" "minui" "maxui" "and" "or" "xor"]) ">, " (v) " : " vt " into " t) " : " t)
+                        9 (let [a (+ 1 (rint 4)) b (+ 1 (rint 4)) tr? (chance 50) vt2 (str "vector<" a "x" b "x" t ">")
+                                ;; a 2-d transfer, transposed or not, its dimensions past the buffer padded
+                                rd (op! "vector.transfer_read " mem "[" (idx rows) ", " (idx cols) "], " (iconst t (rand-int-of t)) " {permutation_map = affine_map<"
+                                        (if tr? "(d0, d1) -> (d1, d0)" "(d0, d1) -> (d0, d1)") ">, in_bounds = [false, false]} : " mt ", " vt2)]
+                            (emit! "vector.print " rd " : " vt2)
+                            (when (chance 50) (emit! "vector.transfer_write " rd ", " mem "[" (idx rows) ", " (idx cols) "] {permutation_map = affine_map<"
+                                                     (if (chance 50) "(d0, d1) -> (d1, d0)" "(d0, d1) -> (d0, d1)") ">, in_bounds = [false, false]} : " vt2 ", " mt)))
+                        7 (let [r (idx rows) c (idx cols)]
+                            (emit! "vector.transfer_write " (v) ", " mem "[" r ", " c "] {permutation_map = affine_map<" (pick ["(d0, d1) -> (d1)" "(d0, d1) -> (d0)"]) ">, in_bounds = [false]} : " vt ", " mt))
+                        (add! (op! "vector.broadcast " (op! "vector.extract " (v) "[" (rint n) "] : " t " from " vt) " : " t " to " vt))))
+                    (doseq [x @vs] (emit! "vector.print " x " : " vt))
+                    (show-mem! mem mt t)
+                    (emit! "memref.dealloc " mem " : " mt)))))))
+
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; linalg.generic over random indexing maps: two inputs, one output, parallel and reduction loops, the body's operations
+;; random; the output printed whole
+
+(defn- linalg-module []
+  (let [t (pick ["i32" "i64"]) nd (pick [2 2 3]) ext (vec (repeatedly nd #(+ 2 (rint 3))))
+        ds (mapv #(str "d" %) (range nd))
+        ;; a map: a few of the loops' dimensions, distinct, in some order (a permutation, a projection, a broadcast)
+        rand-map (fn [] (let [k (inc (rint nd))] (vec (take k (sort-by (fn [_] (next!)) (range nd))))))
+        out-dims (let [m (rand-map)] (if (chance 50) (vec (sort m)) m))
+        iters (mapv (fn [d] (if (some #{d} out-dims) "parallel" "reduction")) (range nd))
+        in-maps (let [m0 (rand-map) m1 (rand-map) seen (set (concat m0 m1 out-dims))]
+                  [(into m0 (remove seen (range nd))) m1])
+        mt (fn [m] (str "memref<" (str/join "x" (map ext m)) "x" t ">"))
+        am (fn [m] (str "affine_map<(" (str/join ", " ds) ") -> (" (str/join ", " (map ds m)) ")>"))]
+    (two-ways [t t]
+              (fn [[[x _] [y _]]]
+                (let [bufs (mapv (fn [m] (op! "memref.alloc() : " (mt m))) (conj in-maps out-dims))
+                      fill! (fn [b m base]
+                              (let [fz (op! "arith.constant " (rint 50) " : " t)]
+                                (emit! "linalg.generic {indexing_maps = [" (am* m) "], iterator_types = [" (str/join ", " (repeat (count m) "\"parallel\"")) "]} outs(" b " : " (mt m) ") {")
+                                (let [o (fresh)]
+                                  (emit! "^bb0(" o ": " t "):")
+                                  (let [ix (mapv (fn [k] (op! "linalg.index " k " : index")) (range (count m)))
+                                        lin (reduce (fn [acc i] (op! "arith.addi " (op! "arith.muli " acc ", " (op! "arith.constant 7 : index") " : index") ", " i " : index")) ix)
+                                        e (op! "arith.addi " (op! "arith.index_cast " lin " : index to " t) ", " base " : " t)]
+                                    (emit! "linalg.yield " (op! "arith.addi " e ", " fz " : " t) " : " t)))
+                                (emit! "}")))]
+                  (fill! (bufs 0) (in-maps 0) x) (fill! (bufs 1) (in-maps 1) y) (fill! (bufs 2) out-dims x)
+                  (emit! "linalg.generic {indexing_maps = [" (str/join ", " (map am (conj in-maps out-dims))) "], iterator_types = ["
+                         (str/join ", " (map #(str "\"" % "\"") iters)) "]} ins(" (bufs 0) ", " (bufs 1) " : " (mt (in-maps 0)) ", " (mt (in-maps 1))
+                         ") outs(" (bufs 2) " : " (mt out-dims) ") {")
+                  (let [a (fresh) b (fresh) o (fresh)]
+                    (emit! "^bb0(" a ": " t ", " b ": " t ", " o ": " t "):")
+                    (let [pool (int-mix! t [a b o])]
+                      (emit! "linalg.yield " (op! "arith.addi " o ", " pool " : " t) " : " t)))
+                  (emit! "}")
+                  (show-mem! (bufs 2) (mt out-dims) t)
+                  (doseq [[b m] (map vector bufs (conj in-maps out-dims))] (emit! "memref.dealloc " b " : " (mt m))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; floats, fastmath absent: f32 and f64 arithmetic, comparisons, conversions (to an integer only from a value made finite and in
+;; range first: fptosi of NaN or of one too large is poison), min and max of both kinds, math's exact operations
+
+(def ^:private float-types ["f32" "f64"])
+(defn- rand-float-text []
+  (pick ["0.0" "-0.0" "1.0" "-1.0" "0.5" "1.5" "-2.5" "3.0" "0.1" "1.0e+10" "-3.0e+38" "1.0e-30" "7.0" "1.0e-45" "123456.789"
+         "0x7F800000" "0xFF800000" "0x7FC00000" (str (- (rint 2000) 1000) ".25")]))
+(defn- fconst [t s]
+  (if (str/starts-with? s "0x")
+    (op! "arith.constant " (if (= t "f32") s (case s "0x7F800000" "0x7FF0000000000000" "0xFF800000" "0xFFF0000000000000" "0x7FF8000000000000")) " : " t)
+    (op! "arith.constant " s " : " t)))
+(declare of-type-f zero+ signed-num)
+(defn- float-step! [pool]
+  (let [t (pick float-types) a (of-type-f pool t) b (of-type-f pool t)]
+    (case (rint 9)
+      (0 1 2) (let [k (pick ["addf" "subf" "mulf" "divf" "remf" "maximumf" "minimumf" "maxnumf" "minnumf"])
+                    ;; maxnumf and minnumf of -0.0 and +0.0 give "either of them" (ArithOps.td): the zeros made one sign first
+                    [a b] (if (#{"maxnumf" "minnumf"} k) [(zero+ a t) (zero+ b t)] [a b])]
+                (padd pool t (op! "arith." k " " a ", " b " : " t)))
+      3 (padd pool t (op! "arith.negf " a " : " t))
+      4 (padd pool "i1" (op! "arith.cmpf " (pick ["oeq" "one" "olt" "ole" "ogt" "oge" "ueq" "une" "ult" "ule" "ugt" "uge" "ord" "uno" "true" "false"]) ", " a ", " b " : " t))
+      5 (if (= t "f32") (padd pool "f64" (op! "arith.extf " a " : f32 to f64")) (padd pool "f32" (op! "arith.truncf " a " : f64 to f32")))
+      6 (let [u (pick ["i8" "i32" "i64"])] (padd pool t (op! "arith." (pick ["sitofp" "uitofp"]) " " (iconst u (rand-int-of u)) " : " u " to " t)))
+      7 (let [;; finite and within (-1000, 1000): NaN to 0, then clamped
+              ok (op! "arith.cmpf ord, " a ", " a " : " t) z (fconst t "0.0") a1 (op! "arith.select " ok ", " a ", " z " : " t)
+              a2 (op! "arith.minimumf " (op! "arith.maximumf " a1 ", " (fconst t "-1000.0") " : " t) ", " (fconst t "1000.0") " : " t)]
+          (padd pool "i32" (op! "arith.fptosi " a2 " : " t " to i32")))
+      (let [k (pick ["absf" "floor" "ceil" "round" "roundeven" "trunc" "copysign" "sqrt"])]
+        (padd pool t (op! "math." k " " a (when (= k "copysign") (str ", " (signed-num b t))) " : " t))))))
+(defn- of-type-f "A value of type t: one of the pool's, or a third of the time a constant of the edges (rand-float-text)." [pool t]
+  (or (when-not (chance 33) (pick (pool t))) (fconst t (rand-float-text))))
+(defn- zero+ "x, a zero of either sign made +0.0." [x t] (op! "arith.select " (op! "arith.cmpf oeq, " x ", " (fconst t "0.0") " : " t) ", " (fconst t "0.0") ", " x " : " t))
+(defn- signed-num "x, a NaN made 1.0 (a NaN's sign from an operation is not promised)." [x t]
+  (op! "arith.select " (op! "arith.cmpf uno, " x ", " x " : " t) ", " (fconst t "1.0") ", " x " : " t))
+(defn- print-float! "V printed, a NaN as the one quiet NaN (a NaN's sign and payload are not the operations' to promise)." [v t]
+  (let [nan? (op! "arith.cmpf uno, " v ", " v " : " t)]
+    (emit! "vector.print " (op! "arith.select " nan? ", " (fconst t "0x7FC00000") ", " v " : " t) " : " t)))
+
+(defn- float-module []
+  (let [steps (+ 8 (rint 24))]
+    (two-ways ["i32" "i64"]
+              (fn [[[x _] [y _]]]
+                (let [pool (-> {} (padd "i32" x) (padd "i64" y)
+                               (padd "f32" (op! "arith.sitofp " x " : i32 to f32")) (padd "f64" (op! "arith.sitofp " y " : i64 to f64"))
+                               (padd "f64" (op! "arith.uitofp " x " : i32 to f64")))
+                      pool (reduce (fn [p _] (float-step! p)) pool (range steps))]
+                  (doseq [t float-types v (pool t)] (print-float! v t))
+                  (doseq [t ["i1" "i32"] v (pool t)] (emit! "vector.print " v " : " t)))))))
+;; ---------------------------------------------------------------------------------------------------------------
+;; the families, the modules' files
+
+(def families {"int" int-module "scf" scf-module "cf" cf-module "memref" memref-module "vector" vector-module "linalg" linalg-module "float" float-module})
+
+(def ^:private decls
+  (apply str (for [t ["I16" "I32" "I64"]] (str "func.func private @printMemref" t "(memref<*x" (str/lower-case t) ">) attributes { llvm.emit_c_interface }\n"))))
+(def ^:private run-line
+  "// RUN: mlir-runner %s -e main -entry-point-result=void -shared-libs=%mlir_c_runner_utils,%mlir_runner_utils | FileCheck %s --match-full-lines\n")
+(defn- functions "FAMILY's functions of SEED, named by TAG." ^String [fam ^long seed tag]
+  (binding [*rng* (atom (state-of seed)) *tag* tag] ((families fam))))
+
+(defn module-text
+  "FAMILY's module of SEED, its RUN line first; with N, the modules of SEED to SEED+N-1 in one, each a pair @kS, @mS, main
+  calling each @mS in turn (one image for many: what the native route costs is the image's)."
+  (^String [fam ^long seed] (str "// mlir-diff " fam " " seed " (arbace.kernel.mlirdiff)\n" run-line (functions fam seed "") decls))
+  (^String [fam ^long seed ^long n]
+   (if (= n 1) (module-text fam seed)
+       (let [ss (range seed (+ seed n))]
+         (str "// mlir-diff " fam " " seed " " n " (arbace.kernel.mlirdiff)\n" run-line
+              (apply str (for [s ss] (functions fam s (str "_" s))))
+              "func.func @main() {\n" (apply str (for [s ss] (str "  func.call @m_" s "() : () -> ()\n"))) "  return\n}\n" decls)))))
+
+(defn- roundtrip "Nil, or what differs between the module's generic prints read once and twice." [^String text]
+  (let [r1 (m/read-section text)]
+    (if-not (:forms r1) (str "not read: " (pr-str (or (:error r1) (:custom r1))))
+      (let [t1 (p/section-text (:forms r1)) r2 (m/read-section t1)]
+        (if-not (:forms r2) (str "its print not read: " (pr-str (or (:error r2) (:custom r2))))
+          (let [t2 (p/section-text (:forms r2)) r3 (m/read-section t2)]
+            (cond (not= t1 t2) "the print of the print's forms differs"
+                  (not= (:forms r2) (:forms r3))
+                  (str "the forms read from the print differ: "
+                       (let [d (fn d [a b] (if (and (sequential? a) (sequential? b) (= (count a) (count b)))
+                                             (some identity (map d a b))
+                                             (if (and (map? a) (map? b) (= (set (keys a)) (set (keys b)))) (some (fn [k] (d (a k) (b k))) (keys a))
+                                                 (when (not= a b) [a b]))))
+                             [a b] (d (:forms r2) (:forms r3))]
+                         (str (pr-str a) " / " (pr-str b))))
+                  :else nil)))))))
+
+(defn -main [& args]
+  (case (first args)
+    "families" (doseq [f (sort (keys families))] (println f))
+    "gen" (let [[_ fam s n dir b] args s (Long/parseLong s) n (Long/parseLong n) b (if b (Long/parseLong b) 1) bad (atom 0)
+                root (.getCanonicalPath (java.io.File. "."))
+                files (vec (for [k (range 0 n b) :let [seed (+ s k) m (min b (- n k))
+                                                       f (str dir "/" fam "-" seed (when (> m 1) (str "+" m)) ".mlir") text (module-text fam seed m)]]
+                             (do (spit f text)
+                                 (when-let [why (roundtrip text)] (swap! bad inc) (println "ROUNDTRIP" f why))
+                                 f)))]
+            (spit (str dir "/list") (apply str (for [f files] (str "@" (subs (.getCanonicalPath (java.io.File. ^String f)) (inc (count root))) "\n"))))
+            (println (str "mlir-diff gen: " n " modules of " fam " from seed " s " in " (count files) " files, " @bad " not round"))
+            (when (pos? (long @bad)) (System/exit 1)))
+    (do (println "arbace.kernel.mlirdiff: gen FAMILY SEED N DIR [B] | families") (System/exit 2))))

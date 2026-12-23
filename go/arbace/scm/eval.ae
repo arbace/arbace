@@ -35,8 +35,9 @@ tail transfer), having pushed the frames that wait for it.\n"
 (go/type Closure "Closure is a Scheme procedure: its code and the environment it closes over.\n"
   (struct ^{:tag (* Lambda)} L ^{:tag (* Env)} E))
 
-(go/type Wind "Wind is an entry of the wind list (dynamic-wind's before and after thunks).\n"
-  (struct ^any Before ^any After ^{:tag (* Wind)} Up ^int Depth))
+(go/type Wind "Wind is an entry of the wind list: dynamic-wind's before and after thunks and the handler stack of its call,
+under which both run (R7RS 6.10: in the dynamic environment of the call to dynamic-wind).\n"
+  (struct ^any Before ^any After ^{:tag (* Wind)} Up ^int Depth ^{:tag (* Hs)} H))
 
 (go/type Hs "Hs is an entry of the handler stack (with-exception-handler).\n"
   (struct ^any H ^{:tag (* Hs)} Up))
@@ -371,26 +372,31 @@ the machine's loop. Either way the value goes to the same frames.\n"
 
 (go/method windTo
   "windTo runs the after thunks from the current wind list up to the common one, then the before thunks
-down to target, then then.\n"
+down to target, each under its wind's handlers, then then under the machine's.\n"
   [^{:tag (* M)} m ^{:tag (* Wind)} target ^{:tag (func [(* M)] [any bool])} then] :results [any bool]
   (let [c (commonWind (.-W m) target)
+        h (.-H m)
         ^{:tag (slice (* Wind))} outs nil
         ^{:tag (slice (* Wind))} ins nil]
     (for [w (.-W m)] (!= w c) (set! w (.-Up w))
       (set! outs (append outs w)))
     (for [w target] (!= w c) (set! w (.-Up w))
       (set! ins (append ins w)))
-    (return (.windSteps m outs ins then))))
+    (return (.windSteps m outs ins (fn [^{:tag (* M)} m2] :results [any bool]
+                                     (set! (.-H m2) h)
+                                     (return (then m2)))))))
 
 (go/method windSteps [^{:tag (* M)} m ^{:tag (slice (* Wind))} outs ^{:tag (slice (* Wind))} ins ^{:tag (func [(* M)] [any bool])} then] :results [any bool]
   (when (> (len outs) 0)
     (let [w (aget outs 0)]
       (set! (.-W m) (.-Up w))
+      (set! (.-H m) (.-H w))
       (.PushGo m (fn [^{:tag (* M)} m2 ^any _] :results [any bool] (return (.windSteps m2 (subslice outs 1) ins then))))
       (return (.Apply m (.-After w) nil))))
   (when (> (len ins) 0)
     (let [w (aget ins (- (len ins) 1))]
       (set! (.-W m) (.-Up w))
+      (set! (.-H m) (.-H w))
       (.PushGo m (fn [^{:tag (* M)} m2 ^any _] :results [any bool]
                    (set! (.-W m2) w)
                    (return (.windSteps m2 nil (subslice ins 0 (- (len ins) 1)) then))))
@@ -406,7 +412,7 @@ for a negative control (bin/core-kernel managed-sample's grid: a resumed copy's 
                (let [d 1]
                  (when (!= (.-W m2) nil)
                    (set! d (+ (.-Depth (.-W m2)) 1)))
-                 (let [w (addr (lit Wind :Before before :After after :Up (.-W m2) :Depth d))]
+                 (let [w (addr (lit Wind :Before before :After after :Up (.-W m2) :Depth d :H (.-H m2)))]
                    (set! (.-W m2) w)
                    ;; the thunk returned normally: the list's top entry left, w itself or, in a continuation's frames
                    ;; resumed with its winds put on another list (coremanaged's composable resume), w's copy there,

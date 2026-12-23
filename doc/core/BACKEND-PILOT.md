@@ -1229,6 +1229,14 @@ out, and the mul made an add (taken). On 737's merge (§18): 548 sites, 16887 fo
 register's limb, `limb-mem`, area!'s state at emission, taken as its base x17 or a page's temporary and its offsets' bounds,
 0 to 32760 by 8); the whitelist 83 names (adcs, b.cc, csel, ngcs and tbnz added: the x87 routines' and the wide values'),
 the kept set unchanged (x15, the routines' return, and x17, the area's base, are the templates' own), and the heads 22.
+A float slot's operand, `fmem` (mlir-native-1222, SPEC.md §35.11), is a form of the same kind and learnt the same way
+(native-tmpl-arm64-1223): x17 and the slot's offset, taken at the bounds of a d register's scaled reach (0, 8, 4088, 4096,
+32752, 32760), or past the reach x16 at offset 0, the address its add made; the slot itself is not followed. Until then its
+seven sites (the float load and store, the spill and reload, a variadic float argument, a native call's float result, the
+entry's zeroing) were unresolved and the arm64 templates' row failed; the landing ran the far rows and the templates' row of
+amd64 alone, and core-native-decode (arm64's templates on an amd64 host) is a `:full` step it did not run. The far rows
+(`native-sample --only far`) now hold the enumeration: every site resolved, a far slot's ldr through x16 and str at x17's
+32760 among its forms.
 
 ### 17.4 Decisions (CR12-A13 to CR12-A19; none ruled; each carried as recommended)
 
