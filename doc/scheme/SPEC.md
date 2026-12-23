@@ -581,13 +581,28 @@ The review's cases (sfmt-review.chez, Chez 10.3.0; row `si/sfmt-review`), built 
   a string, `~c` of no character) the message is written as any other's, then its irritants: `Exception in w: ~c with irritant
   65`. Without `(chezscheme)` (si's own errors in an `(rnrs)` program) the runtime's format above.
 - `errorf`, `warningf` and `assertion-violationf` check their arguments as Chez's `errorf`: `invalid message argument 5 (who = w,
-  irritants = ())` and `invalid who argument 5 (message = "x", irritants = ())`, an `&assertion` of the procedure itself (the
-  message checked first when both are wrong; warningf's and assertion-violationf's as errorf's, not probed).
-- A condition's text cuts long data as Chez's report: a list or vector past six elements ends in ` ...`, `(0 1 2 3 4 5 ...)`, in
-  a formatted message and after `with irritant` alike; one nested deeper than three levels is `...` (Chez's print-level 3, not
-  probed). Unit row TestConditionMessageCut. `write` elsewhere is whole.
+  irritants = ())` and `invalid who argument 5 (message = "x", irritants = ())`, an `&assertion` of the procedure itself under
+  its own name (the who checked first when both are wrong, sfmt-cure.chez; sfmt-print-limits.chez probes warningf's and
+  assertion-violationf's).
+- A condition's text cuts what it writes, never what it displays, as Chez's report (sfmt-print-limits.chez, row
+  `si/sfmt-print-limits`): `~s` and the irritants after `with irritant` are cut, `~a`, `~d` and `~{~a~}` whole. A list or vector
+  past six elements ends in ` ...`, `(0 1 2 3 4 5 ...)`, an improper tail after the sixth kept, `(1 2 3 4 5 6 . 7)`; one nested
+  deeper than three levels is its opener, `...` and its closer, `(1 (2 (3 (...))))`, `#(#(#(...)))` (the irritants' list the first
+  level of `with irritants`); strings are whole. si's own errors' texts too: `10 is not a valid index for
+  `#(0 0 0 0 0 0 ...)`. Unit rows TestConditionMessageCut, TestConditionMessageCutDisplay. `write` elsewhere is whole. Named
+  limit: a box is a record of si's, written `#[box-type 1]`, where Chez's `#&1`, cut `#&#&#&#&...`; the row holds si's line.
+- A read error in a program's own source (`ReadProgram`, before the program runs) is reported as an uncaught condition, status
+  255, never a Go panic (row `si/source-read-error`): no `&who` and `#f`, the position counted from the end of the datum before it
+  (Chez's `at line L, char C of FILE`, its load's form, a named limit).
+- `(scheme)`'s exports are `(chezscheme)`'s, in their order: `scheme/lib/scheme.sls` is `tools/scheme/gen-scheme-sls.sps`'s
+  output (run from the checkout, `.tmp/si/si-light --pp .tmp/si/psyntax.pp.ss --lib scheme/lib tools/scheme/gen-scheme-sls.sps >
+  scheme/lib/scheme.sls`), and the row `si/scheme-exports` checks the two lists agree; it gained `assertion-violationf`,
+  `make-format-condition`, `format-condition?`, `display-condition`, `get-string-some!`, `get-bytevector-some!` and
+  `bytevector-truncate!`.
 - A warning raised with no handler (`warningf` at top level) is reported on stderr, `Warning in w: top 1`, and the raise returns:
-  the program goes on, status 0.
+  the program goes on, status 0. A warning raised non-continuably is reported the same, and its return then raises
+  `&non-continuable`, uncaught: `Exception occurred with condition components:` and `  0. &non-continuable`, status 255 (a
+  condition with no message is reported by its components, numbered).
 - `read`'s positions count from the port's start (each text port counts the characters read, `unget-char` one back,
   `set-port-position!` sets it): the second read of `(a) (1 2` fails at char 4. A quote's or a `#;` comment's end of file is at
   its own start (`reading quote`, `reading s-expression comment`); an invalid number at its `#`; `#q` and `#qq` are `invalid
@@ -599,3 +614,20 @@ The review's cases (sfmt-review.chez, Chez 10.3.0; row `si/sfmt-review`), built 
   Chez's `before file-position 6 of #<input port F>; the character position might differ`, si's `at char 4` (characters, not
   bytes after the token), and `load`'s `at line 2, char 1 of F` (Chez's `$&src` part), si's the port's form `at char 13 of
   #<input port F>`.
+
+The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as recommended, not ruled by the user:
+
+- The report binds its own limits, six and three, over the user's: under `print-length` 2 or 10 and `print-level` 1 or 5 alike
+  `(0 1 2 3 4 5 ...)`; the library's format runs with both unset, and only format's own refusals (who `format`) fall back to
+  the plain message, never another error (SFC1). A bytevector is cut as a list, `#vu8(7 7 7 7 7 7 ...)`; a circular list is cut,
+  `(1 2 1 2 1 2 ...)`, with no graph marks; a quote form written long, `(quote (a b c d e f ...))`.
+- `errorf`'s who is checked before its message: `(errorf 5 6)` is `invalid who argument 5 (message = 6, irritants = ())`.
+- A boolean after `#` folds case: `#Fo` is `invalid boolean #fo`, `#Tr` at the end of the text `reading boolean`, `#tru x`
+  `invalid boolean #tru ` (the delimiter); after a whole boolean, `#t1` and `#true1`, `invalid delimiter 1 for boolean`; `#abc`
+  `invalid sharp-sign prefix #a`. Positions after `unget-char`, `peek-char`, `set-port-position!`, `get-line`, `get-string-n`, a
+  `#;` comment and non-ASCII text are Chez's.
+- Named limits, the row holding si's line: `#&1` (Chez's box syntax; si's boxes are records), and `read` of a `transcoded-port`
+  over a bytevector port, which si refuses as `not permitted on closed port` (Chez reads it and names its file position; si's
+  `transcoded-port` closes the port it wraps and its reads find it closed, a fault of its own, left for later). With the earlier
+  ones: `&continuation`, Chez's `warning` procedure (si's `(chezscheme)` has none), the fasl texts, and a file's and `load`'s
+  positions.

@@ -324,19 +324,24 @@
   ;; Chez's errorf and warningf: &format conditions, the control string their message and the arguments their irritants, formatted
   ;; when displayed (fmt-edges.chez; scheme-format-1223); warningf's raise continuable
   ;; their arguments checked as Chez's errorf checks them, the error its own (sfmt-review.chez: "invalid message argument 5 (who = w,
-  ;; irritants = ())", "invalid who argument 5 (message = "x", irritants = ())"; the message before the who when both are wrong,
-  ;; and warningf's and assertion-violationf's checks the same, built as recommended, not ruled by the user)
+  ;; irritants = ())", "invalid who argument 5 (message = "x", irritants = ())"; the who before the message when both are wrong,
+  ;; warningf's and assertion-violationf's under their own names, sfmt-print-limits.chez; built as recommended, not ruled by the user)
   (define (format-args-check name who msg args)
-    (unless (string? msg)
-      ($assertion-violationf name "invalid message argument ~s (who = ~s, irritants = ~s)" msg who args))
     (unless (or (not who) (symbol? who) (string? who))
-      ($assertion-violationf name "invalid who argument ~s (message = ~s, irritants = ~s)" who msg args)))
+      ($assertion-violationf name "invalid who argument ~s (message = ~s, irritants = ~s)" who msg args))
+    (unless (string? msg)
+      ($assertion-violationf name "invalid message argument ~s (who = ~s, irritants = ~s)" msg who args)))
   (define (errorf who msg . args) (format-args-check 'errorf who msg args) (apply $errorf who msg args))
   (define (warningf who msg . args) (format-args-check 'warningf who msg args) (apply $warningf who msg args))
   ;; SF1 (scheme-format-1223): a &format condition's text made by this format, every directive of Chez's (errorf's control
-  ;; string as the user wrote it); #f, the runtime's own, when format refuses the control string or its arguments
+  ;; string as the user wrote it); #f, the plain message, when format refuses the control string or its arguments (its own
+  ;; errors, who format, alone: SFC1). The report's own limits hold, not the user's print-length or print-level (the runtime's cut;
+  ;; built as recommended, not ruled by the user)
   (define $condition-formatter-set
-    ($condition-formatter! (lambda (s xs) (guard (e (#t #f)) (apply format s xs)))))
+    ($condition-formatter!
+      (lambda (s xs)
+        (guard (e ((and (who-condition? e) (eq? (condition-who e) 'format)) #f))
+          (parameterize ((print-length #f) (print-level #f)) (apply format s xs))))))
   (define (open-input-string s) (open-string-input-port s))
   (define string-ports (make-eq-hashtable))
   (define (open-output-string)

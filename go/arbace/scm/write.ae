@@ -30,31 +30,31 @@
         (case ["unsyntax-splicing"] (return "#,@" (.-Car rest) true)))
       (return "" nil false))))
 
-;; scheme-format-1223 (sfmt-review.chez): a condition's text cuts long data as Chez's report does, `(0 1 2 3 4 5 ...)`: while
-;; condText is set (ConditionMessage), a list or vector past condLength elements ends in "...", and one nested deeper than
-;; condLevel is "..." (Chez's print-length 6 and print-level 3 in its report; the level unprobed, built as recommended, not ruled
-;; by the user). Every other writer is unchanged.
+;; scheme-format-1223 (sfmt-review.chez, sfmt-print-limits.chez): a condition's text cuts what it writes (never what it displays:
+;; ~a, ~d) as Chez's report does: while condText is set (ConditionMessage), a list or vector past condLength elements ends in
+;; " ..." (an improper tail after the last one kept, `(1 2 3 4 5 6 . 7)`), and one nested deeper than condLevel is its opener,
+;; "..." and its closer, `(1 (2 (3 (...))))`, `#(#(#(...)))`. Every other writer is unchanged.
 (go/var ^bool condText)
 (go/var ^int condDepth)
 (go/const condLength 6)
 (go/const condLevel 3)
 
-(go/func condEnter "condEnter is whether a list or vector at the next depth is written whole or as \"...\" (written here).\n"
-  ^bool [^{:tag (* strings/Builder)} b]
-  (when (not condText)
+(go/func condEnter "condEnter is whether a list or vector (open, close) at the next depth is written whole; else open...close is written.\n"
+  ^bool [^{:tag (* strings/Builder)} b ^bool display ^string open ^string close]
+  (when (or (not condText) display)
     (return true))
   (inc! condDepth)
   (when (> condDepth condLevel)
     (dec! condDepth)
-    (.WriteString b "...")
+    (.WriteString b (+ open "..." close))
     (return false))
   true)
 
-(go/func condLeave [] (when condText (dec! condDepth)))
+(go/func condLeave [^bool display] (when (and condText (not display)) (dec! condDepth)))
 
 (go/func condCut "condCut is whether the element after n written ones is cut (\" ...\" written).\n"
-  ^bool [^{:tag (* strings/Builder)} b ^int n]
-  (when (and condText (>= n condLength))
+  ^bool [^{:tag (* strings/Builder)} b ^bool display ^int n]
+  (when (and condText (not display) (>= n condLength))
     (.WriteString b " ...")
     (return true))
   false)
@@ -82,7 +82,7 @@
             (.WriteString b pre)
             (WriteTo b e display)
             (return))))
-      (when (not (condEnter b))
+      (when (not (condEnter b display "(" ")"))
         (return))
       (.WriteString b "(")
       (WriteTo b (.-Car x) display)
@@ -92,7 +92,7 @@
           (watchdogTick)
           (let [(values p ok) (assert (* Pair) t)]
             (if ok
-              (do (when (condCut b n)
+              (do (when (condCut b display n)
                     (break))
                   (.WriteString b " ")
                   (WriteTo b (.-Car p) display)
@@ -103,21 +103,24 @@
                     (WriteTo b t display))
                   (break))))))
       (.WriteString b ")")
-      (condLeave))
+      (condLeave display))
     (case [(* Vector)]
-      (when (not (condEnter b))
+      (when (not (condEnter b display "#(" ")"))
         (return))
       (.WriteString b "#(")
       (range [i e (.-V x)]
-        (when (condCut b i)
+        (when (condCut b display i)
           (break))
         (when (> i 0) (.WriteString b " "))
         (WriteTo b e display))
       (.WriteString b ")")
-      (condLeave))
+      (condLeave display))
     (case [(* Bytevector)]
       (.WriteString b "#vu8(")
       (range [i e (.-B x)]
+        ;; a condition's text cuts a bytevector as a list (sfmt-cure.chez, #vu8(7 7 7 7 7 7 ...))
+        (when (condCut b display i)
+          (break))
         (when (> i 0) (.WriteString b " "))
         (.WriteString b (strconv/Itoa (conv int e))))
       (.WriteString b ")"))
