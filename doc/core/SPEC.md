@@ -31812,7 +31812,7 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   restorer: amd64's must have one (`SA_RESTORER`, as Linux requires), arm64's without one and riscv64's return to the kernel's, which no address of
   the program's is (0 in the link register). The return is rt_sigreturn: the stack pointer must be its frame's; what no cell of the state holds
   and the frame wrote must be as written, else a trap by its name ("a handler that changes the context's FPCR, which no cell of the state
-  holds"; amd64's eflags but DF and MXCSR, arm64's pstate, FPSR and FPCR, riscv64's `fcsr`), where Linux would give the program the handler's
+  holds"; amd64's eflags but DF, arm64's pstate, FPSR and FPCR), where Linux would give the program the handler's
   value; then the state is again as it was, the context's registers are read into it, a pc that the handler moved traps by name, and the
   context's mask is the mask.
 - **The siginfo and the arguments, by Linux 7.3.8's source**: riscv64's `setup_rt_frame` (arch/riscv/kernel/signal.c:467-474) always copies the
@@ -31829,8 +31829,13 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
     end); x0 the signal, x1 and x2 the siginfo and the ucontext under `SA_SIGINFO` alone, x29 the record, x30 the restorer.
   - riscv64: 1,088 bytes below, 16-aligned: the siginfo, the ucontext at 128 (`uc_sigmask` at 40, the pc at 176, x1 to x31 after it, f0 to f31 at
     432, `fcsr` at 688); a0, a1, a2 as the others, ra the restorer.
-- **Named limits**: the flags are no cells of the state, so amd64's eflags are 0x202 with DF alone, arm64's pstate, FPSR and FPCR 0 and riscv64's `fcsr` 0, and a
-  handler's change of them traps by its name (above), never read back; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`; one raised again after a return, `kill`'s, `SI_USER`); `sigaltstack` is not handed on,
+- **The floats' state** (§46.9) is the interrupted code's, and what the handler leaves is the program's: on amd64 x87's control and status words, its tags, its eight registers and MXCSR, beside the XMM
+  registers, and the handler starts with the first state of both units; on riscv64 `fcsr`, which the handler shares. A program that installs a handler therefore keeps its flags and
+  rounds by the cells throughout. A handler that changes x87's top or its tags, leaves an unmasked exception raised, sets FTZ, DAZ or a reserved bit, or moves `fpregs` or the segments traps by name.
+- **What Linux has there and this machine does not** is a trap by name where it is read ("bytes that have no defined value here are read", §46.9): amd64's eflags, x87's last instruction and
+  operand, MXCSR's mask and what stands after the XMM registers; arm64's pstate and FPSR; the siginfo that Linux does not write without `SA_SIGINFO`.
+- **Named limits**: the flags are no cells of the state, and a
+  handler's change of them traps by its name (above), never read back; arm64's FPCR is 0, as no program lowered sets it; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`; one raised again after a return, `kill`'s, `SI_USER`); `sigaltstack` is not handed on,
   so `SA_ONSTACK` has no stack to use; several signals kept for one call's end run in Linux's order and with its masks (above), but each on a frame of its own from the same stack pointer,
   where Linux stacks them, and `SA_RESETHAND` applies when each runs, not when all are set up; a handler that leaves by anything but its return (`siglongjmp`) for a place that is no entry traps as any jump to no
   function's address (a named label is an entry: below).
@@ -31846,7 +31851,8 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   flags kept), `sigtwo` (SIGUSR1 and SIGUSR2 unblocked together: SIGUSR2's handler first, SIGUSR1 blocked in it, SIGUSR1's after, the mask
   empty again), `sigheld` and `siglater` (a signal the first's `sa_mask` blocks: never run where the handler keeps it blocked, run after it
   where not); arm64's `sigx1` (x1 the program's without `SA_SIGINFO`); `sigfpcr`, `sigfcsr` and `sigmxcsr`, a handler that changes the floats'
-  mode in its context, which traps by its name. Controls on each file: a signal delivered before its system call's result (`:signal-early`,
+  mode in its context: arm64's traps by its name, the two others' programs go on in it; amd64's `sigfloat` (all of the state above, read and changed, the processor's too),
+  amd64's `sigraised` (the flags of a program that reads none itself; 3 before 2026-12-23), riscv64's `sigfloat` (mode and flags) and amd64's `sigfip` (x87's last instruction read: a trap). Controls on each file: a signal delivered before its system call's result (`:signal-early`,
   `sigwrite` ends with 2), a handler's change of its context not read back (`:signal-unread`, the same), the context's pc not kept
   (`:signal-no-pc`, `sigread` ends with 4), the signal not blocked in its handler (`:signal-nodefer-gone`, `sigdefer` ends with 3), the signal
   blocked under `SA_NODEFER` (`:signal-nodefer-ignored`, ends with 6), the context's `uc_sigmask` not read back (`:signal-mask-unread`,
@@ -31937,6 +31943,10 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
   evaluator end with 6, the last thread's status) with the control `:start-first` (`mach$thread` always at the first place: ended with 5), and
   `mach-arm64-threads-notls` (a clone without `CLONE_SETTLS` keeps the parent's `TPIDR_EL0`) with `:tls-always` (ended with 5);
   `mach-amd64-threads-einval` (F2 in x86-64's order: 9 before it; amd64's processor run is the landing's).
+- **The floats' mode and flags** (§46.9) are cells of the state, so each thread's own and at its start its parent's, as Linux's `fpu_clone` copies them. `mach-amd64-threads-fp`: the parent rounds up in MXCSR and in
+  x87's control word with the inexact flag raised, the child finds both, then rounds down in both; the parent's stay, its flag too; and a word that x87's environment left with no value,
+  written by the child, is read by the parent. 0 on this processor (AMD) and on the evaluator. Controls: `:thread-mode-fresh` (the child starts with a program's first MXCSR: ended with 2), `:state-shared` (never ends: 124),
+  `:holes-own` (each thread its own table of such bytes: the parent's read traps).
 - **A pause-like hint's yield** has no control: a hint that the processor runs at once is never late enough to be seen, so it is held by the unit's text,
   one call of `mach$yield` at each hint.
 - **Named limits**: a threaded row must be race-free, its output the same whatever the order of the threads. crt's schedule is not the processor's
@@ -32050,7 +32060,7 @@ status, stdout, stderr and files of the reference, 139,192 bytes compared, none 
     the same time from another program; its vector (§44.12) is the one here.
   - *system calls not handed on*, a trap by name: `ioctl` (`mach-riscv64-ioctl`), `openat`, `readv` and `unlinkat` (`mach-riscv64-files`); and, for the program below, `mremap`, `fcntl` and
     `clock_gettime` (`mach-riscv64-remap`, `mach-riscv64-remaptext`; `rv64i` answers every `mremap` ENOMEM, so their statuses are Linux's rule and no run's). `readv`'s buffers are each held off what
-    the program may not write, as `read`'s one is (`mach-riscv64-readvtext`; control `:calls-anywhere`).
+    the program may not write, as `read`'s one is, in every instruction set that passes it on (`mach-riscv64-readvtext`; control `:calls-anywhere`). amd64 passes on the same calls, but `unlinkat` and `openat` by its own numbers.
 - **What stops the next programs**: `longjmp` ends by "the return address is not the call's", since a lowered function returns only to its caller; Lua's errors and coroutines need it.
 - **Floats**, which zlib has none of: `test/core/real/floats.c` (69 lines of output, 3,230 bytes) with musl's `printf`, `strtod`, `strtold` and `libm`, `qsort`, variable arguments,
   thread-local storage, the four rounding modes, conversions out of range, 128-bit products and `realloc`, 173 functions lowered: equal to `rv64i` byte for byte. Compiled for amd64
@@ -32199,7 +32209,7 @@ fails the two new ones. The sample: 44 rows, 0 failed.
 ## 46. What amd64's instructions do (CRS23 A7)
 
 `test/core/mach/amd64.edn` in §44's form: 1,275 records, the integer instructions, the vector registers' moves, logic, shuffles and packed
-integers, the floating-point instructions of SSE2 that compilers write, and x87's (§46.4). The operands are those of
+integers, the floating-point instructions of SSE2 that compilers write with MXCSR (§46.9), and x87's (§46.4). The operands are those of
 §41.1, and `:mods` those of §41.2: a row takes exactly the modifiers it names, and an instruction with others is refused.
 
 ### 46.1 The state
@@ -32214,10 +32224,9 @@ integers, the floating-point instructions of SSE2 that compilers write, and x87'
 - **x87's** registers, their top and tags, the control and the status word: §46.4.
 - **16 vector registers** of 128 bits. A move of a part from memory clears the rest, one from a register leaves it. An operand of 16 bytes
   in memory must be aligned, but for `movups` and its like: a trap otherwise, as the processor's.
-- **Floats** (§45.1's words) in the default rounding mode. A row says which NaN comes out: the first operand's that is one, made quiet, or the
+- **Floats** (§45.1's words) in MXCSR's rounding mode and with its flags (§46.9). A row says which NaN comes out: the first operand's that is one, made quiet, or the
   negative default one (`settled`); a conversion to an integer gives the least number for what does not fit.
-- **Not held, so refused**: MXCSR, the rounding mode and the sticky flags of floating-point operations (`ldmxcsr`, `stmxcsr`), so that no
-  program sees that they are not kept; the interrupt and trap flags (`pushf`, `popf`), a system call; `adc`, `sbb`, `neg`, `not` and
+- **Not held, so refused**: denormal numbers taken for zero and results flushed to it (MXCSR's DAZ and FTZ); the interrupt and trap flags (`pushf`, `popf`), a system call; `adc`, `sbb`, `neg`, `not` and
   `bts` and its like by a register under a lock.
 - **No row yet, so refused by the record's name**: SSE3 and all after it (`pshufb`, `pmulld`, AES), AVX;
   `loop`, `jecxz`, `enter`, `xlat`, `lahf`, `sahf`; `cmpxchg` on registers of 32 bits (§46.3) and `cmpxchg16b`; `shld` and `bt` by a register
@@ -32259,7 +32268,7 @@ undefined is not compared. The judged bytes must decode to the instruction they 
 - A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
   signal is compared.
 - §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
-- **Controls**: 66 faults put in the table, 23 of them in x87's rows, each of which the processor must contradict, in the cell named where one is; six more in the lists by
+- **Controls**: 74 faults put in the table, 23 of them in x87's rows and 8 in MXCSR's, each of which the processor must contradict, in the cell named where one is; six more in the lists by
   name (a record and a corner left out, a record and a corner listed wrongly, another vendor's processor), in the gate's own command. **Each means of the judge
   was taken out in turn and a control or the step itself failed**, but for one: the random upper half of an address register of 32 bits, which no
   fault of the table shows, since every such register is read through its 32-bit view.
@@ -32333,8 +32342,7 @@ the same rows: it changes no meaning.
 next waiting instruction, which this table does not model". The processor goes on until such an instruction, and so to the end where none comes (CRS23-A7-X5); the judge puts an `fwait` after each. Underflow not masked is raised for a denormal result that is exact too.
 
 **The judge** is §46.3's step: a state has x87's part besides, set by `frstor` and read by `fnsave`; x87's records run in executables of their own, by **the processor alone: x86i has no x87**.
-Measured on this AMD processor (2026-12-23, seed 1, the step's own run, x86i's records with it): the whole table 1,259 records, 3,550 instructions, 14,200 states and 472 that trap; 72 controls held;
-20 minutes on a loaded host (load 52 to 64), 3.6 GiB. **The processor differed from the statements in none**; the run's two differences were `int3`'s, whose signal, 133, the judge's list did not
+Measured on this AMD processor (2026-12-23, seed 1, the step's own run, before MXCSR's rows, §46.9): the whole table 1,259 records, 3,550 instructions, 14,200 states and 472 that trap; 72 controls held. **The processor differed from the statements in none**; the run's two differences were `int3`'s, whose signal, 133, the judge's list did not
 have: added since, and `int3` judged again by both. x87's own 124 records were 1,300 of the states before the states given by rule. 41 corners of 19 of
 its records are never met both ways and are pinned: an integer from memory is no NaN, a root has one operand, `fisttp` rounds nothing up.
 **The controls**, 23 faults in x87's rows: the precision (one bit more, not read), the rounding (halves away from zero, the directed modes exchanged, always to the nearest), C1, which of two
@@ -32391,13 +32399,17 @@ registers; a loop that pushes 0 to 7; `fnsave`, `frstor`, `fnstenv` and `fldenv`
 | CRS23-A7-X4 | the precision a word around a word, `prec` | a type for each precision; a second rounding of the result | PC is known when it runs, and a second rounding is another number |
 | CRS23-A7-X5 | an exception that is not masked is refused by name where it is raised, by a trap whose words no true fault shares | a bit that says that one waits, and the trap at the next instruction that does, with the operands as they were | the masked answer would otherwise go on; a program that asks `fnstsw` in between, or never waits, is stopped where the processor goes on, and the words say so. The bit is a later slice, if a program needs it |
 | CRS23-A7-X6 | a condition code that the manual leaves undefined is what this processor leaves, mostly what it was | undefined, as CRS23-A7-B1 has the flags | `fnstsw` reads all four at once: every one after an addition would be refused |
-| CRS23-A7-X7 | the last instruction's address and its operand's, which `fnstenv` and `fnsave` store, have no value | the addresses; zeros | a processor writes the address, the selector and the opcode of the last x87 instruction, this one also where nothing was raised, 0 after `fninit`: the statements hold none of them, so the bytes are refused when they are read, a copy of the 28 included |
+| CRS23-A7-X7 | the last instruction's address and its operand's, which `fnstenv` and `fnsave` store, have no value (lowered: X17) | the addresses; zeros | a processor writes the address, the selector and the opcode of the last x87 instruction, this one also where nothing was raised, 0 after `fninit`: the statements hold none of them, so the bytes are refused when they are read, a copy of the 28 included |
 | CRS23-A7-X8 | the transcendental instructions, and decimal numbers, are refused by name | this processor's answers in a table; a series of ours | the manual bounds their error and gives no value, so two processors differ; our emitter writes none of them |
 | CRS23-A7-X9 | the processor judges x87 alone | x87 in x86i | x86i has none; an x87 of ours beside this one would be the same hand twice. x86i's is a slice of its own |
 | CRS23-A7-X10 | the lowering works out TOP and FTW ahead for the whole program, and reads the cells where ways do not agree | the cells always; a refusal where it is not known | registers are plain slots in what compilers write, and nothing is refused: a loop that pushes is right too |
 | CRS23-A7-X11 | after a call through a register the stack is what the code that follows takes, 0, 1 or 2 registers more, and a trap asks | not known, so the cells; the convention's word taken unasked | with the cells everything after one such call is slow; unasked, a wrong guess is a wrong number. Where the call is the last instruction before another function, which others call too, nothing is guessed (`mach-amd64-x87on.s`; the review of 2026-12-23: a wrong number until then) (Since mach-real-arm64-1223 a call that is its function's last instruction is taken not to come back, and one that does traps by that name, so nothing is guessed there: mach-amd64-x87on.) |
 | CRS23-A7-X12 | x87's operations are the flat dialect's `long double` in its mode and with its flags | §44.6's functions in whole numbers for 80 bits | one arithmetic for C's `long double` and for x87's machine code, judged by both; products and quotients of 64 bits need more than 128 |
 | CRS23-A7-X13 | PC of 24 or 53 bits is a trap by name in the lowering, though the table has it | a rounding of what 64 bits give, by a last bit kept | nothing met needs it; a second rounding wants a judge of its own |
+| CRS23-A7-X14 | an SSE exception that MXCSR does not mask is a trap by name at the instruction, before it writes anything | a signal | the processor raises SIGFPE there; as X5 has x87's, but nothing waits: SSE's faults are the instruction's own |
+| CRS23-A7-X15 | FTZ or DAZ set is a trap by name at the `ldmxcsr`, where the processor goes on | both modes taken | every operation would ask twice more; no C function sets them, only a program built for speed over the last digits. Loud, never another number |
+| CRS23-A7-X16 | the six flags are kept, and only in a program that reads them; the control bits have a place in the state only in a program that sets them (`:apart`) | a refusal of a program that reads them; every program's state with both | riscv64 keeps its own so; programs without `ldmxcsr` keep their text byte for byte |
+| CRS23-A7-X17 | bytes that have no value are kept in a table of the program (64 blocks of 64 bytes, a bit a byte), in programs that can make some alone: a store takes them out, a load, an atomic operation, `write` and `writev` of one trap | 0, or what stood there; zeros and a remark | a wrong value in silence is the one thing not allowed; a copy of an `fenv_t` traps too, as X7 has it |
 | CRS23-A7-C1 | packed integers of 8 and 16 bits are worked out 64 bits at a time, each lane's carry kept from the next | a lane at a time, 16 or 8 of each operation | a row of `paddb` is a few operations and not a hundred, and has no condition that a state must meet; the processor judges it all the same |
 | CRS23-A7-C2 | a `when` whose condition is a number known in the instruction defines what it sets | a row for each count, or the flags refused | a jump on ZF after a shift by 3 is what compilers write; a count from CL stays refused. Control `:when-open` |
 | CRS23-A7-C3 | `asm judge` fails when a refused section is not stated in its list, or a stated one is not refused | refused sections only printed | it left with 0 when sections were refused, so nothing held their number |
@@ -32441,18 +32453,17 @@ registers; a loop that pushes 0 to 7; `fnsave`, `frstor`, `fnstenv` and `fldenv`
   a table of differences not read, a switch taken for a jump to any function; of x87's, another control word at the start, always to nearest, no exceptions, a root cut off, a remainder left as it comes, a scaling
   past the least normal number, the top as the first way has it, no register more after any call, a call's stack not asked about, and one guessed where another function follows.
 
-**The breadth** (2026-12-23, stage 0, `arbace.kernel.asm.run census`, by hand, four lists of members, 398 to 996 s each on a host loaded to 49): all 1,350 members of Alpine's
+**The breadth** (2026-12-23, stage 0, `arbace.kernel.asm.run census`, by hand, four lists of members, 277 to 801 s each on a host loaded to 60): all 1,350 members of Alpine's
 `libc.a` as it is shipped (musl 1.2.6-r7, the archive whose sum stands in `mach-amd64-musl.s`), each linked with a stub for every symbol it lacks and each function of it
 lowered as an entry. No member is refused by the linker or the lifter; 33 hold no function.
 
 | | functions |
 |---|---|
-| linked, in 1,317 members | 2,132 |
-| lowered | 2,114 (99.2%); every function of 1,306 members |
+| linked, in 1,317 members | 2,131 |
+| lowered | 2,120 (99.5%); every function of 1,307 members |
 | refused at a transcendental instruction of x87 | 11: `acosl` `asinl` `atan2l` `atanl` (`fpatan`), `exp2l` `expm1l` `expl` (`f2xm1`), `logl` `log2l` `log10l` (`fyl2x`), `log1pl` (`fyl2xp1`) |
-| refused at `stmxcsr` or `ldmxcsr` | 7, `fenv`'s |
 
-Before x87 was lowered (§46.4) 2,019 of 2,131 were, 100 refused in themselves and 12 in a function they call. No record is without a row there. Lowered is not run: `lgammaf_r` was lowered and trapped (CRS23-A7-C5).
+`fenv`'s seven came with MXCSR (§46.9). Before x87 was lowered (§46.4) 2,019 were, 100 refused in themselves and 12 in a function they call. No record is without a row there. Lowered is not run: `lgammaf_r` was lowered and trapped (CRS23-A7-C5).
 
 **Run** (by hand; each program's output is the processor's, byte for byte): four programs linked statically by the host's gcc with that `libc.a`, which call 107 of its functions and
 write 1,621 lines: 26 string functions (`memmove`, `strstr`, `strtok_r`, ...); `qsort`, `bsearch`, `atoi`, `ldiv` and the character classes; the `double` and the `float`
@@ -32548,11 +32559,47 @@ stores one as it finds it: refused), `-sigundef-after.s` (one a handler needs af
 
 **Limits**: a system call is taken to need all six of its argument registers, whatever its number; a value of 128 bits is all or nothing; a product by the constant 0 is undefined where its
 other factor is (`imul $0`), though it is 0: refused, by name; bytes that a row stores without a value (`st-undef`,
-x87's environment), and the words of a signal's frame that hold an undefined register, are not followed through memory: a handler that reads r11's word there gets 0, not the processor's flags.
+x87's environment) are followed through memory since §46.9, but not the words of a signal's frame that hold an undefined register: a handler that reads one gets 0. amd64's r11 alone, which every system call leaves with its flags, traps by name there (`mach-amd64-sigr11`, §46.9).
 
 **By hand** (2026-12-23): the 28 programs of the seven executables refused before are equal, 0 refused, with the bits 0 and with them 1; 144 more of twelve families, `int128`, `wide`,
 `fnptr`, `recurse` and `musl` among them, at six levels, with the bits 1: all equal, 0 refused. On a program with 17 KB of text, musl's
 among it, the walks took 1.4 s where they had taken 2.8 s (one run each, on a loaded host).
+
+### 46.9 MXCSR: SSE's rounding and its exceptions
+
+Two cells: `MXCSR`, the control bits (RC, the six masks), 0x1F80 where a program starts, and `MXE`, the six flags IE DE ZE OE UE PE. `stmxcsr` stores both together; `ldmxcsr` sets
+both, traps on a reserved bit as the processor does (SIGSEGV), and by name on FTZ or DAZ (CRS23-A7-X15).
+
+- **What rounds by RC**: sums, differences, products, quotients, roots, scalar and packed; a whole number to a float, a double to a float; `cvtsd2si` and its like. `cvttsd2si` and its like
+  cut off in every mode. A float made a double, a number of 32 bits made a double, comparisons, `min` and `max` are exact.
+- **What raises which**: the words' own exceptions (§45.2), as for x87. DE where an operand is denormal, none is a NaN and nothing graver is raised; a conversion to a whole number does not say it.
+  `comisd`, `min`, `max` and the comparisons less, less or equal and their contraries are invalid for every NaN; `ucomisd` and the others for one that signals. A packed operation raises what
+  all its lanes do.
+- **Not masked**: a trap by name (CRS23-A7-X14). Underflow that is not masked needs no loss: an exact denormal result is enough.
+- **The lowering**: where nothing in a program sets MXCSR its bits are the numbers they start as, and the statements fold to those without a mode; where nothing reads the flags nothing keeps them.
+
+**The judge** (§46.3): with MXCSR 0x1F80, by the processor and x86i, as before; then every record that has to do with MXCSR once more, with its mode, its masks and what it has raised drawn, and with
+operands denormal or so near that a product or a quotient is, by the processor alone, as x86i rounds to nearest only. The signal is compared for one state or more of each record that can trap.
+Eight controls: the mode ignored by one operation, by one conversion, two modes exchanged, flags that do not stay, an exception not masked passed over, underflow only where
+inexact, DE left out, a comparison quiet for a NaN. The step's own run with these (seed 1): 1,261 records, 3,842 instructions, 15,368 states and 701 that trap, 80 controls, none differs;
+26 minutes on a loaded host (load 60 to 70), 3.7 GiB.
+
+**Bytes with no value** (CRS23-A7-X17). `st-undef` stores no number: `fnstenv`'s and `fnsave`'s last instruction and operand, and what a signal's frame holds that no cell does (§44.10). The lowering left what
+stood there until 2026-12-23. A program that can make such bytes now has `mach$holes`, asked at each load and after each store; every other program's text is what it was. `fldenv` and `frstor`
+read the words that have a value and pass over the others, which stay without one. Handed to a system call other than `write` and `writev`, they are not asked about.
+They have a value again (what memory holds, as in any other place) once written, by a store or by a system call that `run.ae`'s `written` lists, and once the stack they stood in is gone: at a
+function's return those below its stack's pointer, at a handler's its frame. Every call that a program's harness passes on is in `written` or in `writes-nothing`; one in neither stops the
+lowering by its number (mach-real-riscv64-1223). `readv` gives a value to as many bytes of its buffers as it read, `mmap` to its pages, `clock_gettime` to its 16 bytes, `mremap` to what the
+mapping grew by; a mapping that it moves with such bytes in it traps by name, as a read of them does. `brk` is not in it: a break lowered and raised again over such bytes leaves them without. Without that `strlen`, which reads eight bytes at a time, trapped in the stack a handler had used (a review's finding).
+A read of eight bytes of which one has no value traps still, and so does the copy of a struct laid over such bytes in the same function.
+**Among threads** (§44.11) the bytes are the memory's, not a thread's: the table stands in the static all threads share, past its word, and `mach$holes` begins with the switch's mark, as every function
+there. Two limits, both a trap and never a value: only the main thread's stack is cleared at a return, and what clone and a thread's exit write at the id words counts as no store.
+
+**Programs**: `mach-amd64-envread.s` and `mach-amd64-envwrite.s` trap, `mach-amd64-envkeep.s` stores over such bytes, part by part, and sets the environment again, `mach-amd64-envdead.s` uses the stack again where they stood and lets system calls write there, `mach-amd64-callwrites.s` the calls above (each left out is a control),
+`mach-amd64-callshort.s` reads what a `readv` of nothing left as it was, and `mach-amd64-remaphole.s` moves such bytes: both trap. `mach-amd64-mxcsr.s`, twelve checks in the four modes, the status naming the one that fails; four faults in the table are each found at their own. `mach-amd64-ssemask.s` divides by zero
+unmasked (the processor: SIGFPE) and `mach-amd64-flush.s` sets FTZ (the processor goes on): both trap by name. By hand, on this AMD processor: a program that sets each mode by musl's
+`fesetround`, which sets both units, then divides in `float`, `double` and `long double`, converts by `cvtsd2si`, `cvttsd2si` and `fistp`, prints with `%.0f`, `%.3g`, `%.0Lf` and `%.25Lf`, and
+saves, resets and raises by the rest of `fenv`: 575 bytes, the processor's.
 
 ## 47. What arm64's instructions do (CRS23 A8)
 
