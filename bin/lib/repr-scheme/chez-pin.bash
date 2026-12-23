@@ -23,6 +23,7 @@
 #   chez_pin_take         the tree from the store's apk (bin/repr-scheme chez take); chez_pin_fetch downloads it first
 
 . "${BASH_SOURCE[0]%/*}/../root-guard.bash" && arbace_root_guard || return 1 # queue 638: refuses a $root that is not the checkout
+. "${BASH_SOURCE[0]%/*}/../tmpdir.bash" || return 1 # its errors go to $TMPDIR: unset, the checkout's .tmp/tmp, never / (as root-guard for $root)
 . "$root/bin/lib/crops/apk-pin.bash"
 chez_pin_file=${ARBACE_CHEZ_PIN:-$root/tools/schemedump/chez-apks.sha256}
 chez_pin_absent=chez-not-at-the-pin

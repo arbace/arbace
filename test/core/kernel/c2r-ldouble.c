@@ -1,17 +1,20 @@
 /* c2r's long double (queue 818, 818-D1): x87's 80-bit extended in software, as ci's q80 (crt's wide.ae), its bits a u128.
    Arithmetic rounded once to 64 bits, conversions to and from the integers and the binary formats, comparisons with NaN,
    infinities, subnormals, the classification builtins inline, a struct's and an array's member, a static's constant, a
-   constant expression the checker folds (through a double, as ci's builder takes it), and the program's own variadic
-   function reading one through `...` as words; musl's fabsl and copysignl inline as their bit operations. Each line prints
-   through double or an integer: printf's %Lf would hand a long double to C's `...`, refused c2r-wide by name
-   (c2r-ldouble-refusals.c). */
+   constant expression the checker folds (in x87's format, exact and rounded once, as gcc and ci's builder fold it: item
+   481), and the program's own variadic function reading one through `...` as words; musl's fabsl and copysignl inline as
+   their bit operations, gcc's fabs and signbit builtins too (the sign bit cleared or read: -0's). Each line prints through
+   double or an integer: printf's %Lf would hand a long double to C's `...`, refused c2r-wide by name
+   (c2r-ldouble-refusals.c). gcc 15.2 on x86-64 prints this file's lines at -O0 and -O2 (item 481, the queue's
+   data/c481), but for `class`: __builtin_signbit's nonzero value is 512 at -O0 (x87's sign read from fxam's status word), 1
+   at -O2 and in ci, so the line prints its truth (!!). */
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 
 struct acc { int n; long double sum; long double hist[3]; };
 
-static long double third = 1.0L / 3;        /* the checker's value, a double */
+static long double third = 1.0L / 3;        /* the checker's value, in x87's format: aaaaaaaaaaaaaaab 3ffd (item 481) */
 static long double tenth = 0.1L;            /* the decimal rounded once to 64 bits */
 static const long double neg = -2.5L;
 
@@ -56,6 +59,10 @@ int main(void) {
   show("ll", ll);
   show("ull", ull);
   show("big", big);
+  /* (int)(h * 1e6L) and huge's conversions are out of range: undefined in C (C17 6.3.1.4p1), but the kernel's and libm's
+     code meets them, and gcc 15.2 gives x87's answer at -O0 and -O2 alike (fistp's integer indefinite -2^(w-1); the unsigned
+     64-bit sequence's 0 past 2^64), as ci's (doc/c/SPEC.md, "Floating to integer conversions"): pinned so (main's default,
+     item 481; built, not ruled by the user) */
   long double h = 12345.75L;
   printf("to int %lld %llu %d %d\n", (long long)-h, (unsigned long long)h, (int)(h * 1e6L), (signed char)h);
   long double huge = 1e30L;
@@ -87,7 +94,7 @@ int main(void) {
   show("max*2", 1.18973149535723176502e+4932L * 2);
   printf("cmp %d %d %d %d %d %d\n", nan == nan, nan != nan, nan < 1, z == nz, inf > 1e4000L, -inf < neg);
   printf("class %d %d %d %d %d %d\n", __builtin_isinfl(inf), __builtin_isnanl(nan), __builtin_isinf(-inf),
-         __builtin_signbitl(nz), __builtin_signbit(neg), __builtin_isnormal(tiny));
+         !!__builtin_signbitl(nz), !!__builtin_signbit(neg), __builtin_isnormal(tiny));
   show("fabs", __builtin_fabsl(neg));
   show("fabs nz", __builtin_fabsl(nz));
   show("fabsl", fabsl(nz));                 /* musl's: the sign bit cleared */
@@ -103,8 +110,8 @@ int main(void) {
   show("fp", fp(u));
   show("total", total(3, 1.5L, a.sum, -0.25L));
 
-  /* the checker's folds of a comparison, a conversion and `!` of long double constants (through double, as ci's builder
-     takes them: 818's review, H1) */
+  /* the checker's folds of a comparison, a conversion and `!` of long double constants (as ci's builder takes them: 818's
+     review, H1); an out-of-range conversion of a constant is folded by none (-ftrapping-math, queue 814): it runs, as huge's */
   printf("c cmp %d %d %d %d %d %d\n", 0.1L * 1 == 0.1L, 1.0L / 3 * 3 == 1.0L, (0.1L + 0) != 0.1L, 0.1L * 1 < 0.1L,
          (long double)0.1 == 0.1L, 0.1L == 0.1);
   printf("c int %d %lld %llu %d %d\n", (int)1e30L, (long long)1e30L, (unsigned long long)-1.0L, (int)(0.1L * 30),

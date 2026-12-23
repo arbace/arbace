@@ -421,6 +421,10 @@ code. Three kinds of things live here:
   report_use_of_moved_or_uninitialized, report_use_of_uninitialized's words, is_init_reachable and ConditionVisitor, the
   places after `rustc_mir_build/src/builder/` (as_operand, expr_into_pattern, lower_scrutinee, build_binary_op), as a flow
   over THIR's structured control; doc/core/SPEC.md §15.5 (E0381) its rules.
+  rust-dup-1222 (2026-12-22) adds to `resolve.ae` rustc 1.99.1's refusals of a name given twice, by hand from the same sources:
+  `rustc_resolve/src/{build_reduced_graph,imports,late}.rs`, `diagnostics/impls.rs`' report_conflict,
+  `rustc_hir_analysis/src/collect.rs`' check_field_decl and `coherence/inherent_impls_overlap.rs`' duplicate items of one impl;
+  LICENSE.md names the files (MIT OR Apache-2.0); doc/core/SPEC.md §15.5 (E0428) its rules; the judge `dup_check.ae` is Arbace's.
   `arbace/rust/front/build.ae` (THIR and MIR building after `rustc_mir_build/src/{thir,builder}/`, the region scope tree after
   `rustc_hir_analysis/src/check/region.rs`) and `build_run.ae` (CleanupPostBorrowck's changes, the layouts of scalars and scalar pairs
   after `rustc_abi`) port rustc 1.99.1, the same revision and sources, by hand on 2026-11-08 (RF10's first slice,

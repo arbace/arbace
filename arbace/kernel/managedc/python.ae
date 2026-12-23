@@ -11,6 +11,7 @@
             [arbace.kernel.managedc :as mc]
             [arbace.kernel.managedc.emit :as em :refer [refuse mutant?]]
             [arbace.kernel.managedc.graph :as gr]
+            [arbace.kernel.managedstore :as ms]
             [arbace.kernel.munits :as mu]
             [arbace.kernel.python :as kp]
             [arbace.string :as str]))
@@ -300,9 +301,19 @@
            (gr/function target (first (:regions (k/op-opts o)))))))
 
 (defn- codes [forms] (vec (filter k/op? forms)))
-(defn- funcs "The Go functions of the module U's code objects; a refusal names both." [u]
+(defn- stored-func
+  "Code object O, the I-th of the module named UNIT, as its Go function codeI through the units' store (§39.12): the code object in its own
+  numbers, the function's name and the mutant its parts (the judge's controls run this one)."
+  [unit i o]
+  (let [nm (symbol (str "code" i))]
+    (ms/through-own [unit i] o [["name" (str nm)] (ms/mutant-part)] #(code-func % nm))))
+
+(defn- funcs
+  "The Go functions of the module U's code objects; a refusal names both. Each through the units' store (§39.12): the code object in its own
+  numbers, its function's name and the mutant its parts."
+  [u]
   (vec (map-indexed (fn [i o]
-                      (try (code-func o (symbol (str "code" i)))
+                      (try (stored-func (get-in u [:header :source :unit]) i o)
                            (catch arbace.lang.ExceptionInfo e
                              (if (:core/managedc (ex-data e))
                                (refuse (get-in u [:header :source :unit] "a module") ", code object " i " (" (:qualname (attrs o)) "): " (str/replace-first (.getMessage e) "managedc: " ""))
@@ -313,6 +324,9 @@
 (defn- lines [f] (map #(str/split % #"\t") (remove str/blank? (str/split-lines (slurp f)))))
 (defn- why "nil, or the reason F is refused." [f]
   (try (f) nil (catch arbace.lang.ExceptionInfo e (if (:core/managedc (ex-data e)) (.getMessage e) (throw e)))))
+
+(defn- digest "The compiler's digest (§32.7), its files and the tables: in each module's name." [root]
+  (mc/digest root ["arbace/kernel/managedc/graph.ae" "arbace/kernel/managedc/python.ae" "arbace/kernel/python.ae"]))
 
 (defn- emit "A module's package written, and its line." [dig src [ir core] fs]
   (let [n (count fs)
@@ -329,14 +343,15 @@
              (try
                (when-not (or (nil? em/*mutant*) (em/mutants em/*mutant*)) (refuse "no mutant " em/*mutant*))
                (case cmd
-                 "emit" (let [[root src lst] args dig (mc/digest root ["arbace/kernel/managedc/graph.ae" "arbace/kernel/managedc/python.ae" "arbace/kernel/python.ae"])]
-                          ;; a module refused is named and left out, the others go on
-                          (doseq [[_ core :as r] (lines lst)]
-                            (let [fs (volatile! nil)]
-                              (if-let [w (why #(vreset! fs (funcs (unit-of core))))] (println (str "refused\t" w)) (emit dig src r @fs)))) 0)
+                 "emit" (ms/with-store "python"
+                          (let [[root src lst] args dig (digest root)]
+                            ;; a module refused is named and left out, the others go on
+                            (doseq [[_ core :as r] (lines lst)]
+                              (let [fs (volatile! nil)]
+                                (if-let [w (why #(vreset! fs (funcs (unit-of core))))] (println (str "refused\t" w)) (emit dig src r @fs)))) 0))
                  "bound" (binding [em/*count* true]
                            ;; a boundary program's Python side (doc/core/SPEC.md §36.22): emit's, its code objects counted (corepy.Counted)
-                           (let [[root src lst] args dig (mc/digest root ["arbace/kernel/managedc/graph.ae" "arbace/kernel/managedc/python.ae" "arbace/kernel/python.ae"])]
+                           (let [[root src lst] args dig (digest root)]
                              (doseq [[_ core :as r] (lines lst)]
                                (let [fs (volatile! nil)]
                                  (if-let [w (why #(vreset! fs (funcs (unit-of core))))] (println (str "refused\t" w)) (emit dig src r @fs)))) 0))

@@ -6,6 +6,8 @@ src=$(cd "$(dirname "$0")/../.." && pwd)
 scratch=${1:-$src/.tmp/frozen-test.$$}
 rm -rf "$scratch"; mkdir -p "$scratch"
 export TMPDIR=$scratch/tmp; mkdir -p "$TMPDIR"
+# offline or not is the cases' own (offline-builds sets it), never the caller's: an ARBACE_SEED_OFFLINE=1 caller refused its file:// fetch
+unset ARBACE_SEED_OFFLINE
 fails=0
 ok() { echo "ok:   $1"; }
 bad() { echo "FAIL: $1"; fails=$((fails + 1)); }
