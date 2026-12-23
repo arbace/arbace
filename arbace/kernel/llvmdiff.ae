@@ -10,7 +10,8 @@
     round DIR FAMILIES FROM COUNT BUNDLE  the seeds FROM..FROM+COUNT-1 of each family (all: every one), BUNDLE seeds a module:
                                           DIR/ID.ll, its predicted lines DIR/ID.want, DIR/ids.tsv (ID FAMILY SEEDS), ID FAMILY.LO_HI
     seeds DIR FAMILY SEED,...             each seed a module of its own, ID FAMILY.s.SEED, its line appended to DIR/split.tsv
-    plant FAMILY IN OUT                   IN with the family's planted fault (`plants`) in OUT; exit 1 when no rule changes it
+    plant FAMILY IN OUT [RULE]            IN with the family's planted fault (`plants`, its rule RULE) in OUT; exit 1 when it changes nothing
+    plant-rules FAMILY                    the number of the family's rules
     families                              the families' names"
   (:require [arbace.string :as str]))
 
@@ -223,7 +224,7 @@
 
 (defn- fam-intrin []
   (dotimes [_ (+ 4 (rint 6))]
-    (let [w (long (pick [8 16 32 64 128 24 33 7])) a (operand! w) b (operand! w) ty (str "i" w) sfx (str "." ty)
+    (let [w (long (pick [8 16 32 64 128 24 33 7 1 2 12 48 63 65 100 127])) a (operand! w) b (operand! w) ty (str "i" w) sfx (str "." ty)
           ^java.math.BigInteger av (:v a) ^java.math.BigInteger bv (:v b) sa (sval av w) sb (sval bv w)
           clamp-s (fn [^java.math.BigInteger x] (wrap (.max (smin w) (.min (smax w) x)) w))
           clamp-u (fn [^java.math.BigInteger x] (.max ZERO (.min (.subtract (p2 w) ONE) x)))
@@ -357,14 +358,21 @@
       (dotimes [_ (+ 4 (rint 8))]
         ;; a width a whole number of bytes: its store size is its own, no bits past it
         (let [w (long (pick [8 16 32 64 128 24 40])) n (quot w 8) o (rint (- size n -1))
-              lanes (long (pick [2 3 4 5 6 7])) lw (long (pick [8 16 32 64])) vn (quot (* lanes lw) 8) vo (rint (- size vn -1))
-              vty (str "<" lanes " x i" lw ">")]
+              lanes (long (pick [2 3 4 5 6 7]))
+              ;; a lane: an integer, a float, a double or a pointer (a80665d's F1), its bits an integer's of LW
+              [lt lw] (pick [["i8" 8] ["i16" 16] ["i32" 32] ["i64" 64] ["float" 32] ["double" 64] ["ptr" 64]])
+              lw (long lw) vn (quot (* lanes lw) 8) vo (rint (- size vn -1))
+              vty (str "<" lanes " x " lt ">")
+              in (fn [x] (case lt ("float" "double") (let [r (tmp)] (emit! r " = bitcast i" lw " " x " to " lt) r)
+                           "ptr" (let [r (tmp)] (emit! r " = inttoptr i64 " x " to ptr") r) x))
+              out (fn [e] (case lt ("float" "double") (let [r (tmp)] (emit! r " = bitcast " lt " " e " to i" lw) r)
+                            "ptr" (let [r (tmp)] (emit! r " = ptrtoint ptr " e " to i64") r) e))]
           (cond
             ;; a vector, its lanes' count a power of two or not: its store size is lanes times a lane's, no padding (LangRef's store)
             (chance 25)
             (if (chance 50)
               (let [xs (vec (repeatedly lanes #(operand! lw)))
-                    v (reduce (fn [acc [i x]] (let [r (tmp)] (emit! r " = insertelement " vty " " acc ", i" lw " " (:name x) ", i64 " i) r))
+                    v (reduce (fn [acc [i x]] (let [y (in (:name x)) r (tmp)] (emit! r " = insertelement " vty " " acc ", " lt " " y ", i64 " i) r))
                               "poison" (map-indexed vector xs))
                     p (at vo)]
                 (emit! "store " vty " " v ", ptr " p ", align " (align-of vo (quot lw 8)))
@@ -375,7 +383,7 @@
                 (dotimes [i lanes]
                   (let [e (tmp) b0 (+ vo (* i (quot lw 8)))]
                     (emit! e " = extractelement " vty " " v ", i64 " i)
-                    (print-int! {:name e :w lw :v (reduce (fn [^java.math.BigInteger r j] (.or (.shiftLeft r 8) (big (aget bytes (+ b0 j))))) ZERO (range (dec (quot lw 8)) -1 -1))})))))
+                    (print-int! {:name (out e) :w lw :v (reduce (fn [^java.math.BigInteger r j] (.or (.shiftLeft r 8) (big (aget bytes (+ b0 j))))) ZERO (range (dec (quot lw 8)) -1 -1))})))))
             (chance 55)
             (let [x (operand! w) p (at o)]
               (emit! "store i" w " " (:name x) ", ptr " p ", align " (align-of o (min 16 n)))
@@ -633,18 +641,27 @@
 
 (def plants
   {"int" [[" ashr " " lshr "] [" sdiv " " udiv "] [" = sub " " = add "]]
-   "freeze" [["(= xor i[0-9]+ (%v[0-9]+)), %v[0-9]+" "$1, 1"] ["icmp eq" "icmp ne"]]
+   ;; a planted fault must leave a program whose lines are defined: `xor x, x` of a freeze as `xor x, 1` printed the frozen choice itself,
+   ;; any value (a80665d's F4 round), so the freeze family's rule is the comparison's
+   "freeze" [["icmp eq" "icmp ne"] ["icmp ult" "icmp uge"]]
    "intrin" [["@llvm\\.umax\\." "@llvm.umin."] ["@llvm\\.smax\\." "@llvm.smin."] ["@llvm\\.ctlz\\." "@llvm.cttz."]]
    "vector" [["shufflevector (<[^>]+>) (%v[0-9]+), (<[^>]+>) (%v[0-9]+)" "shufflevector $1 $4, $3 $2"] [" = add <" " = sub <"] ["(extractelement <[^>]+> %v[0-9]+), i64 0" "$1, i64 1"]]
-   "aggregate" [["(insertvalue [^\n]*), 3, 0\n" "$1, 3, 2\n"]]
+   ;; the inserted value another (not another index, which left the first one's undefined)
+   "aggregate" [["(insertvalue [^\n]*, i16) %v[0-9]+, 3, 0\n" "$1 7, 3, 0\n"]]
    "memory" [["i8 -?[0-9]+, i64 64, i1 false" "i8 113, i64 64, i1 false"]]
    "fcmp" [[" olt (float|double)" " ogt $1"] [" ueq (float|double)" " une $1"] [" oge (float|double)" " ult $1"]]
-   "float" [[" = fsub " " = fadd "] [" = fmul " " = fadd "] [" = fdiv " " = fmul "]]
+   ;; fdiv as fsub, not fmul: a division by one or of an infinity is its product too (the first round's)
+   "float" [[" = fsub " " = fadd "] [" = fmul " " = fadd "] [" = fdiv " " = fsub "]]
    "constexpr" [["i64 add \\(i64 sub" "i64 sub (i64 sub"] ["trunc \\(i64 xor" "trunc (i64 add"]]
-   "control" [["icmp ult i([0-9]+) (%v[0-9]+), " "icmp ule i$1 $2, "] ["indirectbr ptr (%v[0-9]+), \\[label (%b[0-9]+), label (%b[0-9]+)\\]" "indirectbr ptr $1, [label $2, label $3]"]]})
+   "control" [["icmp ult i([0-9]+) (%v[0-9]+), " "icmp ule i$1 $2, "]
+              ;; the select of the indirectbr's address its operands swapped: the other block taken (a80665d's F4 (d))
+              ["select i1 (%v[0-9]+), ptr blockaddress\\((@p_[0-9]+), (%b[0-9]+)\\), ptr blockaddress\\((@p_[0-9]+), (%b[0-9]+)\\)"
+               "select i1 $1, ptr blockaddress($4, $5), ptr blockaddress($2, $3)"]]})
 
-(defn- plant "TEXT with FAMILY's planted fault, or nil when no rule of it changes the text." [family ^String text]
-  (first (for [[re to] (plants family) :let [t (.replaceAll text ^String re ^String to)] :when (not= t text)] t)))
+(defn- plant "TEXT with FAMILY's planted fault by its rule RULE (else the first rule that changes it), or nil when it changes nothing."
+  [family ^String text rule]
+  (first (for [[i [re to]] (map-indexed vector (plants family)) :when (or (nil? rule) (= rule i))
+               :let [t (.replaceAll text ^String re ^String to)] :when (not= t text)] t)))
 
 (defn- write-module! [dir id family seeds]
   (let [[text want] (module family seeds)]
@@ -668,6 +685,8 @@
               (spit (str dir "/split.tsv") (str/join (for [s (str/split ss #",")] (write-module! dir (str family ".s." s) family [(Long/parseLong s)]))) :append true)
               (System/exit 0))
     ;; plant FAMILY IN OUT: IN's text with the family's planted fault in OUT; exit 1 when no rule changes it
-    "plant" (let [[_ family in out] args t (plant family (slurp in))]
+    ;; plant-rules FAMILY: how many rules the family's plant has
+    "plant-rules" (do (println (count (plants (second args)))) (System/exit 0))
+    "plant" (let [[_ family in out rule] args t (plant family (slurp in) (when rule (Long/parseLong rule)))]
               (if t (do (spit out t) (System/exit 0)) (do (println (str "llvm-diff: no plant of " family " changes " in)) (System/exit 1))))
     (do (println "llvm-diff: round DIR FAMILIES FROM COUNT BUNDLE | seeds DIR FAMILY SEED,... | plant FAMILY IN OUT | families") (System/exit 2))))

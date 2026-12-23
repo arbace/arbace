@@ -433,6 +433,27 @@
     (> w 128) e ; a _BitInt(w) wraps at exactly w bits
     :else (list 'bit-and e (int-lit (.subtract (.shiftLeft BigInteger/ONE (int w)) BigInteger/ONE) (cond (<= w 32) 32 (<= w 64) 64 :else 128)))))
 
+(defn- overflowing
+  "OP (:add :sub :mul :shl) of the W-bit operands A and B (W up to 128), signed when SGN, for a statement expression that has
+  declared cx, the operation's result at W's wide type: [VALUE OVERFLOW INIT], VALUE the result's W bits (masked; at the wide unsigned
+  type), OVERFLOW whether the exact result is past W's range (an int, which sets cx), INIT cx's initializer or nil. One rule for
+  every width: the operation at the wide type (C's overflow builtins, or the shift and its inverse), then whether its result is a W-bit one."
+  [op sgn ^long w a b]
+  (let [ww (wide-bits w) sh (- ww w) ut (utype ww) st (stype ww)
+        v (fn [x] (if sgn (sval x w) (uval x w)))
+        ;; cx read back as a W-bit value: zero- or sign-extended from W
+        back (cond (zero? sh) 'cx
+                   sgn (list '>> (list 'conv st (list '<< (list 'conv ut 'cx) sh)) sh)
+                   :else (list 'bit-and (list 'conv ut 'cx) (int-lit (.subtract (.shiftLeft BigInteger/ONE (int w)) BigInteger/ONE) ww)))
+        fits (if (zero? sh) 0 (list '!= back 'cx))
+        ovf (if (= op :shl)
+              ;; the shift at the wide type, its amount below W (else poison); past W's range when shifting back loses bits
+              (list 'or (list '!= (list '>> (if sgn (list 'conv st back) back) (uval b w)) (v a)) (list '!= back 'cx))
+              (list 'or (list (symbol (str "__builtin_" (name op) "_overflow")) (v a) (v b) '(addr cx)) fits))]
+    [(mask (list 'conv ut 'cx) w) ovf
+     ;; cx's initializer: the shift (the builtins set cx themselves)
+     (when (= op :shl) (list 'conv (if sgn st ut) (list '<< (list 'conv ut (v a)) (uval b w))))]))
+
 (defn- store-bytes
   "An integer type's store size in bytes when it is smaller than its container's (i24: 3 of 4, i40: 5 of 8), else nil:
   LLVM's load and store of the type read and write those bytes only (review 007's finding 4)."
@@ -442,10 +463,12 @@
 (defn- vector-store-bytes
   "A vector's store size in bytes when it is smaller than its C struct's (size-align pads a vector to a power of two: <3 x i32>
   12 of 16), else nil: LLVM's load and store of the vector read and write those bytes only (LangRef's store size; a51b's
-  llvm-diff rows of 12-23). A bit-packed vector (<N x i1>) is packed-bytes', not this."
+  llvm-diff rows of 12-23). A bit-packed vector (<N x i1>) is packed-bytes', not this; a lane's size is size-align's."
   [t]
   (let [t (resolve-type t)]
-    (when (and (seq? t) (= 'vector (first t)) (#{8 16 32 64 128} (int-bits (nth t 2))))
+    ;; every lane whose size in memory is its own (integers of 8 to 128 bits, half, bfloat, float, double, fp128, ptr; a80665d's F1):
+    ;; not a bit-packed vector's (packed-bytes'), nor x86_fp80's, whose 10 bytes are padded to 16
+    (when (and (seq? t) (= 'vector (first t)) (not (packed-vector? t)) (not= 'x86_fp80 (nth t 2)))
       (let [ss (* (long (nth t 1)) (long (first (size-align (nth t 2)))))] (when (< ss (long (first (size-align t)))) ss)))))
 
 (declare value gep-expr const-expr splat-value)
@@ -900,26 +923,29 @@
       (and *ci* (:dyn @*fn*) (re-matches #"llvm\.stackrestore.*" nm)) [(list 'cx$dyn_restore '(addr cx$dyn) (a 0))]
       (re-matches #"llvm\.stacksave.*" nm) (set-res '(conv (* void) 0))
       (re-matches #"llvm\.stackrestore.*" nm) []
+      ;; LL6, and llvm-diff-1223 at every width up to 128 by one rule (`overflowing`): the six with.overflow intrinsics, the four
+      ;; saturating adds and subs and the two saturating shifts (LangRef "Arithmetic with Overflow Intrinsics", "Saturation
+      ;; Arithmetic Intrinsics")
       (re-matches #"llvm\.([su])(add|sub|mul)\.with\.overflow\.i[0-9]+" nm)
-      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|mul)\..*" nm)
-            wd (w 0) sgn (= sg "s")
-            v #(if sgn (sval (a %) wd) (uval (a %) wd))
-            outp (if sgn (list 'conv (list '* (stype (container-bits wd))) (list 'addr (list '.-f0 res))) (list 'addr (list '.-f0 res)))]
-        (when-not (#{8 16 32 64 128} wd) (refuse :intrinsic nm))
-        [(list 'set! (list '.-f1 res) (list (symbol (str "__builtin_" op "_overflow")) (v 0) (v 1) outp))])
-      ;; LL6: the saturating add and sub (LangRef "Saturation Arithmetic Intrinsics"): the overflow builtins' result, or the bound the
-      ;; exact result passed (unsigned: the maximum for add, 0 for sub; signed: by the first operand's sign, the only one possible)
-      (re-matches #"llvm\.([su])(add|sub)\.sat\.i[0-9]+" nm)
-      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub)\..*" nm)
-            wd (w 0) sgn (= sg "s") ut (utype wd) st (stype wd)
-            _ (when-not (#{8 16 32 64 128} wd) (refuse :intrinsic nm))
-            umax (list 'conv ut -1)
-            smax (list 'conv st (list '>> umax 1))
-            bound (cond (not sgn) (if (= op "add") umax (list 'conv ut 0))
-                        :else (list '? (list '< (sval (a 0) wd) 0) (list 'conv ut (list '- (list '- smax) 1)) (list 'conv ut smax)))
-            v #(if sgn (sval (a %) wd) (uval (a %) wd))]
-        (set-res (list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx {:tag (if sgn st ut)}))]
-                                        (list '? (list (symbol (str "__builtin_" op "_overflow")) (v 0) (v 1) '(addr cx)) bound (list 'conv ut 'cx))))))
+      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|mul)\..*" nm) wd (w 0)
+            _ (when (> wd 128) (refuse :intrinsic nm))
+            [vexp oexp] (overflowing (keyword op) (= sg "s") wd (a 0) (a 1))]
+        [(list 'stmt-expr (list 'let [(list 'c/var (with-meta 'cx {:tag (if (= sg "s") (stype (wide-bits wd)) (utype (wide-bits wd)))}))
+                                      (list 'c/var (with-meta 'cx$o {:tag 'int}) oexp)]
+                                (list 'set! (list '.-f0 res) (list 'conv (utype (container-bits wd)) vexp))
+                                (list 'set! (list '.-f1 res) (list 'conv (utype 8) 'cx$o))))])
+      (re-matches #"llvm\.([su])(add|sub|shl)\.sat\.i[0-9]+" nm)
+      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|shl)\..*" nm) wd (w 0) sgn (= sg "s")
+            _ (when (> wd 128) (refuse :intrinsic nm))
+            [vexp oexp init] (overflowing (keyword op) sgn wd (a 0) (a 1))
+            ones (.subtract (.shiftLeft BigInteger/ONE (int wd)) BigInteger/ONE)
+            smax (.subtract (.shiftLeft BigInteger/ONE (int (dec wd))) BigInteger/ONE)
+            smin (.shiftLeft BigInteger/ONE (int (dec wd)))
+            bound (cond (not sgn) (int-lit (if (= op "sub") BigInteger/ZERO ones) wd)
+                        :else (list '? (list '< (sval (a 0) wd) 0) (int-lit smin wd) (int-lit smax wd)))]
+        (set-res (list 'stmt-expr (list 'let [(apply list 'c/var (with-meta 'cx {:tag (if sgn (stype (wide-bits wd)) (utype (wide-bits wd)))}) (when init [init]))
+                                              (list 'c/var (with-meta 'cx$o {:tag 'int}) oexp)]
+                                        (list '? 'cx$o bound (list 'conv (utype (container-bits wd)) vexp))))))
       (re-matches #"llvm\.(smax|smin|umax|umin)\..*" nm)
       (let [op (subs (second (re-matches #"llvm\.([a-z]+)\..*" nm)) 1) sgn (str/starts-with? (subs nm 5) "s") wd (w 0)
             v #(if sgn (sval (a %) wd) (uval (a %) wd))]

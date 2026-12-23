@@ -34397,31 +34397,58 @@ memory of mixed types. LLVM 23.1.5's lli at its pin (`bin/repr-llvm llvm which`)
   evaluates what it writes and predicts every line (half and bfloat, `?`, are lli's alone): a flag is kept only where the operands
   drawn do not make the operation poison, a freeze is printed only through a use whose answer is every choice's, and no poison
   reaches a print, a branch, an index or a divisor. BUNDLE seeds are one module, whose `main` calls them in turn.
-- **The run** (`bin/core-kernel llvm-diff`, by hand; bin/lib/core/llvm-diff's header): lli first. Its status must be 0 and every
-  predicted line its own, else the seed is the generator's (or lli's), dropped from every road's judgement and listed. A road that
-  refuses a module by the product's own class (llvmi's `refused (CLASS)`, the emitter's `direct/CLASS`, the composed path's
-  lowering by its note) has the module's seeds run a module each, so one refused construct hides no other program, and a refusal
-  is counted by its reason. Anything else that is not lli's lines is a fault, unless `test/core/kernel/llvm-diff-known.tsv` names
-  its road, family and seed with a class in cure elsewhere (llvmi's bare NullPointerException on an operand is such a class by its
-  output: fault-classes-2-1223).
-- **Rule 5, the controls.** The reference has its own: one equal row's reference with a line changed must differ. Each family has
-  a planted fault (`plants`: the module's text changed as a road that got the construct wrong would run it, `ashr` as `lshr`, a
-  shuffle's operands swapped, `olt` as `ogt`, ...), run on the evaluator, which must differ from lli. Each road states how many of
-  the reference's lines and bytes it compared equal; a road that judged no program fails the run.
-- **The kept outcomes** (`--kept`, `--record`; `test/core/kernel/llvm-diff-kept.tsv`): the default round (all families, seeds
-  1..20, bundles of 10, every road), outcome for outcome: road, family, seed and verdict, a refusal with its reason, a seed
-  dropped with its cause. A cure or a regression shows as the outcomes it changes.
+- **The run** (`bin/core-kernel llvm-diff`, by hand; bin/lib/core/llvm-diff's header): lli first. A bundle lli does not run has its
+  seeds run a module each, and a seed lli does not run alone is dropped. lli's lines are joined to the generator's by `SEED.STEP`:
+  a predicted line lli lacks or prints otherwise drops that seed alone, listed (the generator's or lli's to answer for; a `?` line's
+  key is asked, its value lli's), and a line lli prints that the generator did not write fails the run by name.
+- **What counts as a refusal**: the product's own, by name only: llvmi's lowering's `refused (CLASS): lower: ...`, the emitter's
+  `direct/CLASS`, the composed path's lowering by the emitter's note. Anything else that is not lli's lines is a fault: ci's builder
+  or checker refusing C the lowering wrote (`refused (builder)`, as the constexpr family's float bitcasts in a global's
+  initializer met it, cured on fault-classes-2-1223 by 067708da8b), a crash, a status. A known fault is one
+  `test/core/kernel/llvm-diff-known.tsv` names by road, family and seed with its class, or llvmi's bare NullPointerException in the
+  lowering by its line (`^Execution error (NullPointerException) at arbace.cpp.lower... (lower.ae:N).$`, fault-classes-2-1223's
+  class). A known row is reported and not judged.
+- **No program hides another**: a bundle a road does not answer equal on every seed (a refusal, a fault, a known fault) has its seeds
+  run a module each on that road (the direct roads' emission made once for all of them), each judged alone.
+- **The verdict**, a road at a time: no row that differs, an equal row, and a line of the reference compared, stated in lines and
+  bytes; a road of known rows alone, or of none, fails.
+- **Rule 5, the controls.**
+  - The reference's own: an equal row judged again by the judge itself against its reference with one line changed must be
+    `differs` and fail the verdict. `LLVM_DIFF_MUTANT=self-judge`, a judge that holds the reference to itself, makes the control
+    fail.
+  - The planted faults, every rule of every family (`plants`: the module's text changed as a road that got the construct wrong
+    would run it, `ashr` as `lshr`, a shuffle's operands swapped, `olt` as `ogt`, the select of an indirectbr's address swapped,
+    ...): each on a module a road answered equal (the evaluator, else llvmi: the direct emission refuses the constexpr family's
+    globals); the planted module must be another program to lli (status 0, lines not the module's own) and that road's run of it
+    lli's, status 0. A rule no module of the round takes so fails the run. A plant must leave a program whose lines are defined:
+    the first round's freeze rule (`xor x, x` of a freeze as `xor x, 1`, which printed the frozen choice) and aggregate rule (an
+    insertvalue at another index, which left the first undefined) gave runs that differ from lli's by right, and were replaced.
+  - The refusals kept (`test/core/kernel/llvm-diff-refused/`): modules lli runs, each refused by llvmi by the name its first line
+    gives, constructs once lowered to something else.
+- **The kept outcomes** (`--kept`, `--record`; `test/core/kernel/llvm-diff-kept.tsv`, `LLVM_DIFF_KEPT` another): the default round
+  (all families, seeds 1..20, bundles of 10, every road), outcome for outcome: road, family, seed and verdict, a refusal with its
+  reason, a seed dropped with its cause; a missing kept file fails by name. Its header says when, at which commit and on what it
+  was recorded; it is recorded after this branch's merge of fault-classes-2-1223, whose cures change the outcomes.
 - **Faults found and cured on this branch**:
-  - a vector store whose lane count is no power of two (`<3 x i32>`, `<3 x i8>`, `<3 x float>`, `<3 x i64>`) wrote its padded C
-    struct, `size-align`'s power of two, and so clobbered the bytes past its store size (a51b's probes, then the memory family's
-    vector rows: 6 seeds of 20 on llvmi and composed, none on the direct emission). `vector-store-bytes`: the store writes its store
-    size by memcpy from a variable, the load reads it into a zeroed struct. A `load <3 x i8>` at an object's end (an alloca, a
-    global, malloc(3)) read past it before the cure without a fault on ci, its values right;
+  - a vector store whose lane count is no power of two wrote its padded C struct, `size-align`'s power of two, and so clobbered the
+    bytes past its store size (a51b's probes, then the memory family's vector rows: 6 seeds of 20 on llvmi and composed, none on the
+    direct emission). `vector-store-bytes`: the store writes its store size by memcpy from a variable, the load reads it into a
+    zeroed struct. The first cure took integer lanes alone (a80665d's F1): float, double and ptr lanes, which the memory family
+    now draws too, failed first on one seed of 20, and every lane whose size in memory is its own is now taken (not a bit-packed
+    vector's, nor x86_fp80's). A `load <3 x i8>` at an object's end (an alloca, a global, malloc(3)) read past it before the cure
+    without a fault on ci, its values right;
+  - the six with.overflow intrinsics, the four saturating adds and subs and the two saturating shifts, refused at every width but
+    8, 16, 32, 64 and 128 (and the shifts at every width), now lowered at every width up to 128 by one rule (`overflowing`): the
+    operation at the wide type (C's overflow builtins, or the shift and the shift back), then whether its result is a W-bit one.
+    The intrin family draws the widths 1, 2, 7, 8, 12, 16, 24, 32, 33, 48, 63, 64, 65, 100, 127 and 128: 18 of its 20 seeds were
+    refused on llvmi before;
   - frem on half, bfloat and fp128 lowered to a call of nothing, `(nil a b)`, which ci refused as "called object is not a
     function": now refused by name, `:float-type "frem of TYPE"`;
   - atomicrmw's fadd, fsub, fmax and fmin on a vector of floats (LLVM 23's) lowered to an addition of two structs, which ci's checker
     refused as invalid operands: now refused by name, `:atomic "atomicrmw OP of a vector"`. The two refusals are kept as modules
     lli runs (`test/core/kernel/llvm-diff-refused/`), each refused by llvmi by the name its first line gives.
+- **Not on arm64**: lli 23.1.5 on arm64 has no x86_fp80 arithmetic ("do not know how to soften fp_extend", "unsupported library
+  call operation"), so x86_fp80 rows are amd64's (LD-1).
 - **Not the lowering's**: a C compound literal of a struct initialized by a struct value, `&(struct S){(struct S){{1u, 2u, 3u}}}`,
   is miscopied by ci (`feffffc0 0 0` for `1 2 3`), met by a first form of the store's cure; handed to ci's owner.
 
