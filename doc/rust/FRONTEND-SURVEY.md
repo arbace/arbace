@@ -9467,8 +9467,9 @@ A silent fault is cured with a row that failed first (b90 to b111); the review o
 refused is cured or outside the pack. The rule was to end a family at 300 cases with nothing new: **none has 300**, so the search is not
 finished. With a fault planted (`RUST_DIFF_FAULT=rf-array-order`) 8 of 20 cases of arrays and assoc differ.
 **The road `front` at first had no answer**: of 28 cases with std (formatting, strings, floats, integers' edges, iterators) `lower`
-gave rustc's in all and `front` in none, stopping by name (instances not collected, an unsupported Unsize cast); rust-front-diff-1223
-cured the first causes and left that road to confirm what the next one finds.
+gave rustc's in all and `front` in none, stopping by name (instances not collected, an unsupported Unsize cast); after the cures
+of rust-front-diff-1223 and rust-front-diff-2-1223 two programs of eight cases end there, seven cases equal to rustc's and one refused (a pattern
+`u8::MAX`, an unevaluated constant). A static whose initializer calls a const fn still stops it at the link.
 
 **`bin/rust-front mir-diff` (rust-front-diff-1223).** The search over programs with std: each body of ours, built as build-run builds it,
 against rustc's MIR of the same body after SimplifyCfg-pre-optimizations. **Nothing is run and no output is compared**: a program whose
