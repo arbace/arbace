@@ -128,6 +128,16 @@
 
 
 
+(go/method running "running is the thread whose goroutine holds the baton: the main thread's until the first clone.\n" ^{:tag (* Thread)} [^{:tag (* Prog)} p]
+  (let [q (.-Sched (.-Sys p))]
+    (when (or (== q nil) (== (.-Cur q) (.-Main q)))
+      (return (.-Main p)))
+    (when [t (aget (.-threads p) (.-Cur q))] (!= t nil)
+      (return t))
+    (return (.-Main p))))
+
+
+
 (go/type Init "Init is a static initializer: its statement and its frame's slots.\n" (struct
     ^{:line 125 :tag int} NI ^int NF
     ^{:line 126 :tag Stmt} S))
@@ -142,6 +152,7 @@
     ^{:line 135 :tag (slice uint64)} Statics ; the static objects' addresses, by the builder's index
     ^{:line 136 :tag (slice Init)} Inits ; the static initializers, run before the entry
     ^{:line 137 :tag (* Thread)} Main
+    ^{:tag (map (* crt/Task) (* Thread)) :doc "threads is each clone's Thread by its task (running: a handler runs on the thread a signal is for).\n"} threads
     ^{:line 138 :tag int} MaxDepth
     ^{:line 139 :tag (map uint64 (* jmpTarget))} jmps
     ^{:line 140 :tag uint64} nextJmp
@@ -160,17 +171,29 @@
     (set! (.-Main p) (addr (lit Thread :P p :M (.-M p) :SP crt/StackTop :Lo (- crt/StackTop crt/StackSize))))
     ;; queue 600g (45g, decision 600-11): the handler gets the signal's siginfo_t as an SA_SIGINFO handler takes it (its
     ;; second argument; the third, the ucontext, null): si_signo, si_code (a fault's SEGV_MAPERR or FPE_INTDIV, 1; a kill's
-    ;; SI_USER, 0) and a fault's si_addr at offset 16, 128 bytes below the main thread's stack pointer. A handler of one
+    ;; SI_USER, 0) and a fault's si_addr at offset 16, 128 bytes below the running thread's stack pointer (the main thread's
+    ;; before crt-signals-1223: another thread's signal ran its handler on the main thread's stack, leftovers-1223 row 3). A handler of one
     ;; parameter ignores the rest. Before, it got no siginfo, and std's stack_overflow handler read si_addr through a null
     ;; pointer (a fault at 0x10) whatever the program's real fault was.
     (let [^{:tag uint64} faultAddr (zero uint64)
           ^{:tag int} faultCode (zero int)
           ^{:tag bool} faulting false]
       (set! (.-Handler sys) ^{:go/breaks [3] :go/end 150} (fn ^bool [^int sig ^uint64 h]
-          (let [t (.-Main p)
+          ;; the running thread's stack (crt-signals-1223), or its alternate signal stack under SA_ONSTACK (sigaltstack), its
+          ;; lowest address the thread's while the handler runs there (Enter's overflow check)
+          (let [t (.running p)
                 m (.-M p)
                 sp (.-SP t)
-                info (bit-and-not (- sp 128) 15)
+                lo (.-Lo t)
+                (values abase asize) (.AltEnter sys sig)
+                top sp]
+            (when (!= asize 0)
+              (set! top (+ abase asize))
+              (set! (.-Lo t) abase)
+              (defer ((fn []
+                  (set! (.-Lo t) lo)
+                  (.AltLeave sys)))))
+            (let [info (bit-and-not (- top 128) 15)
                 ^{:tag uint32} code (zero uint32)]
             (for [i 0] (< i 16) (inc! i)
               (.Store64 m (+ info (conv uint64 (* 8 i))) 0))
@@ -189,7 +212,7 @@
               (set! (.-Kernel m) false)
               (.CallAddr p t h (lit (slice Arg) (lit _ :K \i :I (conv int64 sig)) (lit _ :K \i :I (conv int64 info)) (lit _ :K \i :I 0)))
               (set! (.-Kernel m) k))
-            (set! (.-SP t) sp))
+            (set! (.-SP t) sp)))
           true))
       ;; a synchronous fault delivered to the program's handler where it is raised (review 006's signals), its address kept
       ;; for the handler's siginfo

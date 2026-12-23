@@ -49,6 +49,8 @@ returns (-EINTR, -ERESTARTSYS), which consumes it; the machine clears it when it
     ^{:tag uint64 :doc "sigmask is the thread's signal mask while it does not run (Sys.mask is the running thread's: pass swaps them; F5, the
 review of b0cac56b92); a new thread's is its creator's (NewTask).
 "} sigmask
+    ^{:tag sigCall :doc "call is the system call the thread is in, for signals' sake (SyscallSig).\n"} call
+    ^{:tag altStack :doc "alt is the thread's alternate signal stack (sigaltstack).\n"} alt
     ^{:tag uint64 :doc "sigpend is the signals pending in the thread alone (tkill and tgkill of a signal it blocks; a kill that another
 thread than the sender takes), delivered when it no longer blocks them: at its sigprocmask, or at its next turn (wait).
 "} sigpend))
@@ -71,7 +73,7 @@ thread than the sender takes), delivered when it no longer blocks them: at its s
 
 (go/method Threads "Threads is the scheduler, made with the main thread as its first task at the first clone.\n" ^{:tag (* Sched)} [^{:tag (* Sys)} s]
   (when (== (.-Sched s) nil)
-    (let [m (addr (lit Task :Tid sysPid :ClearTid (.-tidAddr s) :baton (make (chan bool) 1)))]
+    (let [m (addr (lit Task :Tid sysPid :ClearTid (.-tidAddr s) :baton (make (chan bool) 1) :alt (.-alt s) :call (.-call s)))]
       (set! (.-Sched s) (addr (lit Sched :Cur m :Main m :live 1 :nextTid (+ sysPid 1))))))
   (.-Sched s))
 
@@ -131,8 +133,10 @@ wait's restart block, nanosleep's, epoll's), else -ERESTARTSYS.
     (when (and (== t (.-Main q)) (!= (.-Over q) nil))
       (panic (.-Over q)))
 
-    (when (!= (bit-and-not (.-sigpend t) (.-mask s)) 0) ; a signal another thread routed here (raise, raiseTask)
-      (.deliverPending s))))
+    ;; a signal another thread routed here (raise, raiseTask), unless t is in a system call SyscallSig made: its end delivers it
+    (when (and (!= (bit-and-not (.-sigpend t) (.-mask s)) 0) (not (.-in (.-call t))))
+      (.deliverPending s)
+      (set! (.-Intr t) false))))
 
 (go/method pass "pass gives the baton to next (from the running thread): its thread pointer, its signal mask (Sys.mask) and,\nthrough OnSwitch, its thread-local storage in place.\n" [^{:tag (* Sys)} s ^{:tag (* Task)} next]
   (let [q (.-Sched s)

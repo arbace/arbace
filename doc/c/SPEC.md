@@ -2493,42 +2493,47 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   host's `F_GETFL` only to set it again: the review of b291726ef9); bytes left by an `EFAULT` are crt's own, which a child
   process sharing the pipe does not see; a standard stream crt holds as a reader or a writer (not a host file) still waits;
   and where TamaGo has no raw descriptor the flag is not kept.
-- **poll, ppoll, select and pselect** (poll-pipe-run) ask the host of each descriptor whose host I/O may block (its host file's
-  own descriptor, a poll that does not wait): `POLLIN`, `POLLOUT`, `POLLHUP` when the writer is gone, `POLLERR` on a write end
-  with no reader; a read's pending bytes (kept by an `EFAULT`, or a thread's read that has ended) are readable at once, a read
-  still under way owns the host's next bytes; any other descriptor (a file, `/dev/null`, a standard stream crt holds, where
-  TamaGo has no raw descriptor) is ready to read and to write, and an unknown one `POLLNVAL`. Nothing ready, they wait up to the
-  timeout (`poll`'s milliseconds, below 0 none; `ppoll`'s timespec, NULL none, a `tv_nsec` past 999999999 `EINVAL`; select's
-  timeval written back as what remains of it), looking again between the other threads' turns and real waits of 0.2 to 5 ms;
-  with nothing that may become ready the wait is `nanosleep`'s (`poll(NULL, 0, ms)` sleeps). `ppoll`'s and `pselect6`'s mask is
-  the thread's for the wait, a pending signal it unblocks delivered (its handler run, `-1` `EINTR`), the mask given back after.
-  A signal during the wait answers `EINTR`, never restarted. The limits: a ci program's signal sent to another thread runs its
-  handler on the sender's (crt's `tkill`), so no ci row interrupts a wait from another thread (rv64i's and a64i's `Interrupt`
-  does); `ppoll`'s timespec is not written back, as musl's and glibc's copy it. An `O_PATH` descriptor is `POLLNVAL` to `poll`
-  and ready in each of select's three sets it is in (3 for one in all three; gcc 15.2 on Linux 7.3.9). A write end with no
-  reader is writable, not exceptional; its write raises SIGPIPE before `-1` `EPIPE` (`write`, `writev`), its default action the
-  end of the run, status 141, as Linux's pipe_write sends it (pipe-epipe-run).
+- **poll, ppoll, select and pselect** (poll-pipe-run) ask the host of each descriptor whose host I/O may block (its host
+  file's own descriptor, a poll that does not wait): `POLLIN`, `POLLOUT`, `POLLHUP` when the writer is gone, `POLLERR` on a
+  write end with no reader; a read's pending bytes (kept by an `EFAULT`, or a thread's read that has ended) are readable at
+  once, a read still under way owns the host's next bytes; any other descriptor (a file, `/dev/null`, a standard stream crt
+  holds, where TamaGo has no raw descriptor) is ready to read and to write, and an unknown one `POLLNVAL`. Nothing ready, they
+  wait up to the timeout (`poll`'s milliseconds, below 0 none; `ppoll`'s timespec, NULL none, a `tv_nsec` past 999999999
+  `EINVAL`; select's timeval written back as what remains of it), looking again between the other threads' turns and real
+  waits of 0.2 to 5 ms; with nothing that may become ready the wait is `nanosleep`'s (`poll(NULL, 0, ms)` sleeps). `ppoll`'s
+  and `pselect6`'s mask is the thread's for the wait, a pending signal it unblocks delivered (its handler run, `-1` `EINTR`),
+  the mask given back after. A signal during the wait answers `EINTR`, never restarted. The limit: `ppoll`'s timespec is not
+  written back, as musl's and glibc's copy it. An `O_PATH` descriptor is `POLLNVAL` to `poll` and ready in each of select's
+  three sets it is in (3 for one in all three; gcc 15.2 on Linux 7.3.9). A write end with no reader is writable, not
+  exceptional; its write raises SIGPIPE before `-1` `EPIPE` (`write`, `writev`), its default action the end of the run, status
+  141, as Linux's pipe_write sends it (pipe-epipe-run).
 - **A signal mask is each thread's** (the review of b0cac56b92, F5; crt held one for the program): the running thread's is
-  `Sys.mask`, the others' kept in their tasks, swapped where the scheduler passes the baton (`pass`); `pthread_create`'s thread
-  starts with its creator's, `sigprocmask` and `pthread_sigmask` change the caller's alone, `execve` and `posix_spawn` hand the
-  caller's to the child, and `ppoll`'s and `pselect6`'s mask is the polling thread's alone (thread-mask-ppoll-run). A signal
-  sent to a thread (`tkill`, `tgkill`, `pthread_kill`) that blocks it stays pending in that thread (`rt_sigpending`: the
-  process's and the thread's own), delivered when the thread unblocks it; a signal of the process (`kill`) the running thread
-  blocks goes to a thread that does not block it, the main thread first (Linux's complete_signal), delivered at that thread's
-  next turn; one every thread blocks stays pending in the process, delivered to the first thread that unblocks it
-  (thread-sigmask-run). The limits (the reviews of 52a10acebd): a signal to another thread that does not block it still runs
-  its handler on the sender's thread, and so does a `kill` of the process by a thread that does not block it, where Linux's
-  complete_signal gives it to the main thread whenever the main thread does not block it (its wait then interrupted); a signal
-  routed to another thread does not interrupt its wait (it runs at the thread's next turn, which a futex wait with no timeout
-  may never reach), and no ci thread's `nanosleep` or timed wait answers `EINTR` for a signal another thread sends (a program
-  that waits for that `EINTR` runs on to its timeout); a new thread's mask taken from its creator at `clone` is seen by no
-  program through musl, whose `pthread_create` blocks the application's signals around `clone` and whose new thread sets its
-  creator's mask itself before any signal can reach it (thread-create-pending-run passes with the task's mask left empty:
-  f5b); `sigsuspend`, `sigwait` and `sigtimedwait` are not crt's (ENOSYS: a `sigsuspend` loop spins to its timeout), nor is
-  `pause` (system call 34); ci's handler builds its siginfo below the main thread's stack pointer whichever thread runs it,
-  and `SA_NODEFER`'s rule is not modelled (both older than F5); rv64i's and a64i's threads keep their own mask in their CPU
-  (`SigMask`), per thread already. `rt_sigpending` answers the pending signals the caller blocks, as Linux's do_sigpending (no
-  row tells: crt delivers an unblocked pending signal before the call).
+  `Sys.mask`, the others' kept in their tasks, swapped where the scheduler passes the baton (`pass`); `pthread_create`'s
+  thread starts with its creator's, `sigprocmask` and `pthread_sigmask` change the caller's alone, `execve` and `posix_spawn`
+  hand the caller's to the child, and `ppoll`'s and `pselect6`'s mask is the polling thread's alone (thread-mask-ppoll-run). A
+  signal sent to a thread (`tkill`, `tgkill`, `pthread_kill`) that blocks it stays pending in that thread (`rt_sigpending`:
+  the process's and the thread's own), delivered when the thread unblocks it; a signal of the process (`kill`) the running
+  thread blocks goes to a thread that does not block it, the main thread first (Linux's complete_signal), delivered at that
+  thread's next turn; one every thread blocks stays pending in the process, delivered to the first thread that unblocks it
+  (thread-sigmask-run). A signal for another thread that does not block it (`tkill`, `tgkill`, `pthread_kill`, and a `kill`
+  routed there) is pending in that thread and interrupts its wait (crt's `Interrupt`, as Linux's signal_wake_up): its handler
+  runs on that thread, on its stack, and ci's system calls (`Sys.SyscallSig`) deliver a thread's pending signals at each
+  call's end, as Linux's exit_to_user_mode, a call a signal interrupted (`-ERESTARTSYS`: a read, a write, a futex wait with no
+  timeout) made again when every handler that ran has `SA_RESTART`, else `EINTR`; a call Linux never restarts after a handler
+  (`nanosleep`, a timed futex wait, `poll` and its kin) answers `EINTR` (thread-signal-target-run, futex-signal-restart-run;
+  leftovers-1223 row 3, where the handler ran on the sender's thread, on the main thread's stack, and the target's read went
+  on waiting). Each thread has its own `sigaltstack` (none at a new thread's start, as Linux's clone with `CLONE_VM` gives
+  it), a handler under `SA_ONSTACK` runs on it, and `sigaltstack` answers as Linux's do_sigaltstack (`EPERM` on it, `EINVAL`,
+  `ENOMEM` below `MINSIGSTKSZ`; sigaltstack-edges-run; it answered 0 and kept nothing). The limits (the reviews of
+  52a10acebd): a `kill` of the process by a thread that does not block it runs its handler on the sender's thread, where
+  Linux's complete_signal gives it to the main thread whenever the main thread does not block it; a new thread's mask taken
+  from its creator at `clone` is seen by no program through musl, whose `pthread_create` blocks the application's signals
+  around `clone` and whose new thread sets its creator's mask itself before any signal can reach it (thread-create-pending-run
+  passes with the task's mask left empty: f5b); `sigsuspend`, `sigwait` and `sigtimedwait` are not crt's (ENOSYS: a
+  `sigsuspend` loop spins to its timeout), nor is `pause` (system call 34); `SA_NODEFER`'s rule is not modelled (older
+  than F5); rv64i's and a64i's threads keep their own mask in their CPU (`SigMask`), per thread already. `rt_sigpending`
+  answers the pending signals the caller blocks, as Linux's do_sigpending (no row tells: crt delivers an unblocked pending
+  signal before the call).
 - **Zeroing across adjacent mappings**: crt's `Fill` across them is reached by a system call's fixed output alone
   (gettimeofday's timezone: struct-across-run); ci's zero node writes only an automatic or a static object, each in one
   mapping, and musl's `memset` is the program's own stores. `nanosleep` writes `rem` only when interrupted, as Linux does.

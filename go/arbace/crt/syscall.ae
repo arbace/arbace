@@ -143,6 +143,8 @@ thread stopped): its bytes, the count done and the error, done closed at its end
 signal for the machine (emu's WatchSignals) sends on it, so a sleep, a timed futex wait or a host I/O wait returns interrupted and
 the machine delivers the signal at the call's end. ci never sets it.
 "} Wake
+    ^{:tag sigCall :doc "call is the system call the running thread is in when no scheduler is (sigCall; a thread's is its Task.call).\n"} call
+    ^{:tag altStack :doc "alt is the running thread's alternate signal stack when no scheduler is (a thread's is its Task.alt).\n"} alt
     ^{:tag (map int (* childProc))} procs
     ^{:tag int} nextFake
     ^{:line 99 :tag time/Time} start))
@@ -873,7 +875,7 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
       (case [110] ; getppid
         (return 1))
       (case [131] ; sigaltstack
-        (return 0))
+        (return (.sigaltstack s a1 a2)))
       (case [158] ; arch_prctl
         (switch a1
           (case [0x1002]
@@ -2324,6 +2326,129 @@ Where the host has no file mapping (TamaGo) the file's bytes from off are copied
 
 ;; Signals.
 
+(go/type sigCall "sigCall is a system call in progress for signals' sake (SyscallSig): whether the thread is in one, whether a handler
+ran during it and whether one that ran lacks SA_RESTART.
+" (struct ^bool in ^bool ran ^bool norestart))
+
+(go/const "SA_RESTART (asm-generic/signal-defs.h): a call a handler interrupted is made again.\n"
+  [^{:val 268435456} saRestart 0x10000000])
+
+(go/method SyscallSig "SyscallSig is Syscall for a machine whose handlers crt runs (ci): the signals pending for the thread that it does not
+block are delivered at the call's end, as Linux's exit_to_user_mode delivers them, and a call that answers -ERESTARTSYS (a wait a
+signal interrupted: Interrupt) is then made again when no handler ran or every one that ran has SA_RESTART, else answers -EINTR,
+as handle_signal does with ERESTARTSYS (leftovers-1223 row 3). A thread's interrupt mark is dropped at a call's start when no
+signal it does not block is pending for it: one delivered already interrupts nothing.
+" ^int64 [^{:tag (* Sys)} s ^int64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6]
+  (while true
+    (let [(values r c) (.syscallIn s n a1 a2 a3 a4 a5 a6)]
+      (when (!= r (- ERestartSys))
+        (return r))
+      (when (and (.-ran c) (.-norestart c))
+        (return (- eINTR)))))
+  0)
+
+
+(go/method syscallIn "syscallIn is one try of SyscallSig's: the call made with the thread's call state in (its old one back, a panic's
+too: exit, a longjmp out of a handler), the pending signals delivered at its end, and that state.
+" [^{:tag (* Sys)} s ^int64 n ^uint64 a1 ^uint64 a2 ^uint64 a3 ^uint64 a4 ^uint64 a5 ^uint64 a6] :results [int64 sigCall]
+  (let [t (.curTask s)
+        at (addr (.-call s))]
+    (when (!= t nil)
+      (set! at (addr (.-call t)))
+      (when (== (bit-and-not (bit-or (.-pending s) (.-sigpend t)) (.-mask s)) 0)
+        (set! (.-Intr t) false)))
+    (let [old @at]
+      (set! @at (lit sigCall :in true))
+      (defer ((fn [] (set! @at old))))
+      (let [r (.Syscall s n a1 a2 a3 a4 a5 a6)]
+        (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
+          (.deliverPending s))
+        (when (!= t nil)
+          (set! (.-Intr t) false))
+        (return r @at)))))
+
+
+(go/method handled "handled notes that the handler of sig ran during the running thread's system call (SyscallSig), and whether its
+action has SA_RESTART.
+" [^{:tag (* Sys)} s ^int sig]
+  (let [c (addr (.-call s))]
+    (when [t (.curTask s)] (!= t nil)
+      (set! c (addr (.-call t))))
+    (when (.-in c)
+      (set! (.-ran c) true)
+      (when (== (bit-and (aget (aget (.-actions s) sig) 1) saRestart) 0)
+        (set! (.-norestart c) true)))))
+
+
+(go/type altStack "altStack is a thread's alternate signal stack (sigaltstack): its base and size (0: none, SS_DISABLE's, a new thread's as
+Linux's clone with CLONE_VM gives it), and the handlers running on it.
+" (struct ^uint64 sp ^uint64 size ^int depth))
+
+(go/const "SA_ONSTACK (asm-generic/signal-defs.h): the handler runs on the thread's alternate signal stack.\n"
+  [^{:val 134217728} saOnstack 0x08000000])
+
+(go/method altOf "altOf is the running thread's alternate signal stack.\n" ^{:tag (* altStack)} [^{:tag (* Sys)} s]
+  (when [t (.curTask s)] (!= t nil)
+    (return (addr (.-alt t))))
+  (addr (.-alt s)))
+
+(go/method sigaltstack "sigaltstack is sigaltstack(2) as Linux's do_sigaltstack answers it: the old stack_t (ss_sp, ss_flags SS_DISABLE or
+SS_ONSTACK, ss_size) written when the call succeeds; EPERM while a handler runs on the stack, EINVAL for a mode other than 0,
+SS_ONSTACK or SS_DISABLE (SS_AUTODISARM aside), ENOMEM below MINSIGSTKSZ (2048). Before crt-signals-1223 it answered 0 and kept
+nothing, ci's handlers all on the main thread's stack.
+" ^int64 [^{:tag (* Sys)} s ^uint64 ss ^uint64 old]
+  (let [a (.altOf s)
+        m (.-M s)
+        osp (.-sp a)
+        osize (.-size a)
+        ^uint32 ofl 0]
+    (cond
+      (> (.-depth a) 0) (set! ofl 1)
+      (== (.-size a) 0) (set! ofl 2))
+    (when (!= ss 0)
+      (let [sp (.Load64 m ss)
+            fl (bit-and-not (.Load32 m (+ ss 8)) 0x80000000)
+            size (.Load64 m (+ ss 16))]
+        (when (> (.-depth a) 0)
+          (return (- ePERM)))
+        (when (and (!= fl 0) (!= fl 1) (!= fl 2))
+          (return (- eINVAL)))
+        (if (== fl 2)
+          (do
+            (set! (.-sp a) 0)
+            (set! (.-size a) 0))
+          (do
+            (when (< size 2048)
+              (return (- eNOMEM)))
+            (set! (.-sp a) sp)
+            (set! (.-size a) size)))))
+    (when (!= old 0)
+      (.Store64 m old osp)
+      (.Store64 m (+ old 8) (conv uint64 ofl))
+      (.Store64 m (+ old 16) osize))
+    (return 0)))
+
+(go/method AltEnter "AltEnter is the alternate signal stack a handler of sig runs on (ci's Handler): its base and size when the action has
+SA_ONSTACK and the running thread has a stack it is not on already, counted as in use until AltLeave; else 0, 0.
+" [^{:tag (* Sys)} s ^int sig] :results [uint64 uint64]
+  (let [a (.altOf s)]
+    (when (or (< sig 1) (> sig 64) (== (bit-and (aget (aget (.-actions s) sig) 1) saOnstack) 0) (== (.-size a) 0) (> (.-depth a) 0))
+      (return 0 0))
+    (inc! (.-depth a))
+    (return (.-sp a) (.-size a))))
+
+(go/method AltLeave "AltLeave ends a handler's use of the alternate signal stack AltEnter gave.\n" [^{:tag (* Sys)} s]
+  (let [a (.altOf s)]
+    (when (> (.-depth a) 0)
+      (dec! (.-depth a)))))
+
+
+(go/method InCall "InCall is whether the running thread is in a system call SyscallSig made (its signals wait for the call's end).\n" ^bool [^{:tag (* Sys)} s]
+  (when [t (.curTask s)] (!= t nil)
+    (return (.-in (.-call t))))
+  (.-in (.-call s)))
+
+
 ^{:go/breaks [[7 962]] :go/end 963} (go/method sigaction ^int64 [^{:tag (* Sys)} s ^int sig ^uint64 act ^uint64 old]
   (when (or (< sig 1) (> sig 64))
     (return (- eINVAL)))
@@ -2435,8 +2560,11 @@ process's (Linux's dequeue_signal), lowest first.
       (return 0)) ; discarded, blocked or not
 
     (when (and (!= (bit-and (.-mask s) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
-      (if [t (.takerOf s bit)] (!= t nil) ; another thread that does not block it, at its next turn (F5)
-        (set! (.-sigpend t) bit-or bit)
+      (if [t (.takerOf s bit)] (!= t nil) ; another thread that does not block it, at its next turn (F5), its wait interrupted
+        (do
+          (set! (.-sigpend t) bit-or bit)
+          (when (!= (.-Handler s) nil)
+            (.Interrupt s t)))
         (set! (.-pending s) bit-or bit))
       (return 0))
 
@@ -2445,7 +2573,10 @@ process's (Linux's dequeue_signal), lowest first.
 
 
 (go/method raiseTask "raiseTask generates sig for the thread t (tkill, tgkill; nil: the running thread, SIGPIPE's): pending in t when t
-blocks it, else delivered now, on the running thread (a ci program's signal to another thread runs its handler on the sender's).
+blocks it; else delivered now when t is the running thread, and for another thread, where crt runs the handlers (ci's Handler),
+pending in t and its wait interrupted (Interrupt): t runs the handler at its next turn, on its own stack, and a wait it is in
+answers -ERESTARTSYS (SyscallSig: restarted or -EINTR), as Linux's signal_wake_up (leftovers-1223 row 3: ci ran the handler on
+the sender and left the target's read waiting).
 " ^int64 [^{:tag (* Sys)} s ^{:tag (* Task)} t ^int sig]
   (when (or (< sig 0) (> sig 64))
     (return (- eINVAL)))
@@ -2460,6 +2591,11 @@ blocks it, else delivered now, on the running thread (a ci program's signal to a
 
     (when (and (!= (bit-and (.maskOf s t) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
       (set! (.-sigpend t) bit-or bit)
+      (return 0))
+
+    (when (and (!= t (.curTask s)) (!= (.-Handler s) nil) (> (aget (aget (.-actions s) sig) 0) 1))
+      (set! (.-sigpend t) bit-or bit)
+      (.Interrupt s t)
       (return 0))
 
     (.deliver s sig)
@@ -2503,6 +2639,7 @@ blocks it, else delivered now, on the running thread (a ci program's signal to a
                 (set! ran ((.-Handler s) sig h))))
 
             (when ran
+              (.handled s sig)
               (return)))))
 
 
