@@ -30,8 +30,8 @@ link_flags() {
 # aot_key: what the compiled namespaces' tree is a function of (standalone S6, SA144, SA157):
 # the runtime key (bin/lib/version.bash; the program that compiles them has that runtime) and
 # Arbace's sources (the namespaces compiled and the back end, arbace.c2j, which compiles them):
-# bin/lib/version.bash's arbace_aot_key, the embedded ones since GT2 (doc/GATE-SURVEY.md, GTS5 (a))
-aot_key() { arbace_aot_key "$root"; }
+# bin/lib/version.bash's arbace_aot_key, the embedded ones since GT2 (doc/GATE-SURVEY.md, GTS5 (a)); and c2j's switches when one is set
+aot_key() { arbace_switched "$(arbace_aot_key "$root")" aot; }
 
 # aot_key_write DIR: records the key of the tree DIR just made, in DIR.key, and beside it the runtime
 # key it was made with, in DIR.runtime (JCS76 (a): aot_key hashes the runtime with Arbace's
