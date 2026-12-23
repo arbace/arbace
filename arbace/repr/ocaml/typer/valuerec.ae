@@ -35,6 +35,8 @@
   all syntactic functions: dynamic bindings let-bound, static blocks pre-allocated by caml_alloc_dummy* and
   backpatched by caml_update_dummy*, non-syntactic functions lifted with their context's block)."
   (:require [arbace.repr.ocaml.typer.types :as ty]
+            [arbace.repr.ocaml.typer.parmatch :as pm]
+            [arbace.repr.ocaml.typer.env :as env]
             [arbace.repr.ocaml.typer.lambda :as l]
             [arbace.repr.ocaml.typer.simplif :as simplif]
             [arbace.string :as str]))
@@ -108,11 +110,201 @@
   [e]
   (classify* {} e))
 
-(defn rec-kind
-  "Value_rec_check.is_valid_recursive_expression's kind for an accepted binding (the validity check itself, which
-  rejects programs, is not ported: the oracle judges rejected programs)"
+;; Value_rec_check's judgments: a term_judg is a function of a mode, how the value of the term is used, to an environment
+;; {identifier mode}, how the term uses each of its identifiers; 0 Ignore 1 Delay 2 Guard 3 Return 4 Dereference
+(def ^:private Ignore 0) (def ^:private Delay 1) (def ^:private Guard 2) (def ^:private Return 3) (def ^:private Dereference 4)
+
+(defn- compose
+  "Mode.compose: a term used with mode m inside one used with mode m'"
+  [m' m]
+  (cond (or (= Ignore m') (= Ignore m)) Ignore
+        (or (= Dereference m') (= Delay m')) m'
+        (= Return m) m'
+        :else m))
+(defn- join-envs [envs] (reduce #(merge-with max %1 %2) {} envs))
+(defn- join-judgs [js] (fn [m] (join-envs (map #(% m) js))))
+(defn- within "Value_rec_check's f << mode" [f inner] (fn [m] (f (compose m inner))))
+(defn- no-use [_] {})
+(defn- pat-ids [p] (map first (pm/bound-idents-full p)))
+(defn- without [env ids] (reduce dissoc env ids))
+
+(defn- destructuring?
+  "Value_rec_check.is_destructuring_pattern"
+  [p]
+  (let [d (:desc p)]
+    (case (d 0)
+      (:Tpat_any :Tpat_var :Tpat_exception) false
+      :Tpat_alias (recur (d 1))
+      :Tpat_or (or (destructuring? (d 1)) (destructuring? (d 2)))
+      true)))
+
+(defn- pattern-mode
+  "Value_rec_check.pattern: how a value matched with p is used, env the uses of p's variables"
+  [p env]
+  (reduce max (if (destructuring? p) Dereference Guard) (map #(get env % Ignore) (pat-ids p))))
+
+(declare expression class-expr modexp structure-item)
+
+(defn- path-use [p]
+  (case (p 0)
+    :Pident (fn [m] {(p 1) m})
+    :Pdot (within (path-use (p 1)) Dereference)
+    :Papply (join-judgs [(within (path-use (p 1)) Dereference) (within (path-use (p 2)) Dereference)])
+    no-use))
+
+(defn- case-use
+  "Value_rec_check.case: [the case's uses, the mode of the value it matches]"
+  [c m]
+  (let [env ((join-judgs [(if (:guard c) (within (expression (:guard c)) Dereference) no-use) (expression (:rhs c))]) m)]
+    [(without env (pat-ids (:lhs c))) (compose m (pattern-mode (:lhs c) env))]))
+
+(defn- value-bindings
+  "Value_rec_check.value_bindings: the uses of bindings vbs whose scope uses env"
+  [rec vbs m env]
+  (let [ids (mapcat #(pat-ids (:pat %)) vbs) outer (without env ids)
+        uses (if (not= :Recursive rec)
+               (map (fn [{p :pat e :expr}] (without ((expression e) (compose m (pattern-mode p env))) (pat-ids p))) vbs)
+               (let [rhs (mapv (fn [{p :pat e :expr}] ((expression e) (compose m (pattern-mode p env)))) vbs)
+                     mdef (mapv (fn [r] (mapv #(pattern-mode (:pat %) r) vbs)) rhs)]
+                 (loop [envs (mapv #(without % ids) rhs)]
+                   (let [envs' (mapv (fn [e ms] (join-envs (cons e (map (fn [m e] (update-vals e #(compose m %))) ms envs)))) envs mdef)]
+                     (if (= envs envs') envs (recur envs'))))))]
+    (join-envs (conj (vec uses) outer))))
+
+(defn- class-field-use [f]
+  (let [body (fn [k] (if (= :concrete (k 0)) (within (expression (k 1)) Dereference) no-use))]
+    (case (f 0)
+      :Tcf_inherit (within (class-expr (f 2)) Dereference)
+      :Tcf_val (body (f 4))
+      :Tcf_method (body (f 3))
+      :Tcf_initializer (within (expression (f 1)) Dereference)
+      no-use)))
+
+(defn- class-expr
+  "Value_rec_check.class_expr"
+  [cl]
+  (let [d (:desc cl)]
+    (case (d 0)
+      :Tcl_ident (within (path-use (d 1)) Dereference)
+      :Tcl_structure (join-judgs (map class-field-use (:fields (d 1))))
+      :Tcl_fun (let [f (within (class-expr (d 3)) Delay)] (fn [m] (without (f m) (pat-ids (d 1)))))
+      :Tcl_apply (join-judgs (cons (within (class-expr (d 1)) Dereference)
+                                   (keep (fn [[_ a]] (when a (within (expression a) Dereference))) (d 2))))
+      :Tcl_let (fn [m] (value-bindings (d 1) (d 2) m ((class-expr (d 4)) m)))
+      :Tcl_constraint (class-expr (d 1))
+      :Tcl_open (class-expr (d 2)))))
+
+(defn- expression
+  "Value_rec_check.expression"
   [e]
-  (if (= :Texp_function ((:desc e) 0)) :static (classify-expression e)))
+  (let [d (:desc e) in (fn [mode es] (map #(within (expression %) mode) es))]
+    (case (d 0)
+      :Texp_ident (path-use (d 1))
+      :Texp_let (fn [m] (value-bindings (d 1) (d 2) m ((expression (d 3)) m)))
+      (:Texp_match :Texp_try)
+      (let [match? (= :Texp_match (d 0)) eff (get d (if match? 4 3))]
+        (fn [m]
+          (let [cs (map #(case-use % m) (d 2)) es (map #(case-use % m) eff)
+                scrut (fn [cs] ((expression (d 1)) (if match? (reduce max Ignore (map second cs)) m)))]
+            (join-envs (concat [(scrut cs) (scrut es)] (map first cs) (map first es))))))
+      :Texp_for (join-judgs (concat (in Dereference [(d 2) (d 3)]) (in Guard [(d 5)])))
+      (:Texp_constant :Texp_unreachable) no-use
+      :Texp_new (within (path-use (:path (d 1))) Dereference)
+      :Texp_instvar (within (path-use (d 1)) Dereference)
+      :Texp_apply (let [f (d 1) args (map second (d 2))]
+                    (if (and (= :Texp_ident ((:desc f) 0)) (ref-vdesc? ((:desc f) 2)) (= 1 (count args)) (first args))
+                      (within (expression (first args)) Guard)
+                      (let [applied (take-while some? args) delayed (remove nil? (drop-while some? args))]
+                        (join-judgs (concat (in (if (empty? applied) Guard Dereference) [f]) (in Dereference applied) (in Guard delayed))))))
+      :Texp_tuple (join-judgs (in Guard (map second (d 1))))
+      :Texp_atomic_loc (within (expression (d 1)) Guard)
+      :Texp_array (join-judgs (in (if (#{"gen" "float"} (ty/array-kind (:type e))) Dereference Guard) (d 1)))
+      :Texp_construct (let [c (d 1) tag (:tag c)]
+                        (join-judgs (concat (when (= :Cstr_extension (first tag)) [(within (path-use (second tag)) Dereference)])
+                                            (in (if (:unboxed c) Return Guard) (d 2)))))
+      :Texp_variant (if (d 2) (within (expression (d 2)) Guard) no-use)
+      :Texp_record (join-judgs (concat (in (case (d 2) :float Dereference :unboxed Return Guard)
+                                           (keep (fn [[_ df]] (when (= :overridden (df 0)) (df 1))) (d 1)))
+                                       (when (d 3) (in Dereference [(d 3)]))))
+      :Texp_ifthenelse (join-judgs (concat (in Dereference [(d 1)]) (in Return (remove nil? [(d 2) (d 3)]))))
+      :Texp_setfield (join-judgs (in Dereference [(d 1) (d 3)]))
+      :Texp_sequence (join-judgs (concat (in Guard [(d 1)]) (in Return [(d 2)])))
+      :Texp_while (join-judgs (concat (in Dereference [(d 1)]) (in Guard [(d 2)])))
+      (:Texp_send :Texp_field :Texp_assert) (within (expression (d 1)) Dereference)
+      :Texp_setinstvar (join-judgs (cons (within (path-use (d 1)) Dereference) (in Dereference [(d 3)])))
+      :Texp_pack (modexp (d 1))
+      :Texp_object (join-judgs (map class-field-use (:fields (d 1))))
+      :Texp_override (join-judgs (cons (within (path-use (d 1)) Dereference) (in Dereference (map #(nth % 2) (d 2)))))
+      :Texp_function (let [kinds (map :kind (d 1)) b (d 2)
+                           body (if (= :body (b 0)) (expression (b 1)) (join-judgs (map (fn [c] #(first (case-use c %))) (b 1))))
+                           f (within (join-judgs (cons body (map #(expression (% 2)) (filter #(= :opt (% 0)) kinds)))) Delay)]
+                       (fn [m] (without (f m) (mapcat #(pat-ids (% 1)) kinds))))
+      :Texp_lazy (let [a (d 1) ad (:desc a)]
+                   (within (expression a)
+                           (if (or (#{:Texp_constant :Texp_function :Texp_ident} (ad 0)) (and (= :Texp_construct (ad 0)) (zero? (:arity (ad 1)))))
+                             Return Delay)))
+      :Texp_letop (join-judgs (concat (in Dereference (concat [(d 1) (d 2)] (mapcat identity (d 3))))
+                                      [(within #(first (case-use (d 5) %)) Delay)]))
+      :Texp_extension_constructor (within (path-use (d 1)) Dereference)
+      :Texp_struct_item (fn [m] ((structure-item (d 1)) m ((expression (d 2)) m)))
+      (throw (ex-info (str "Value_rec_check.expression: " (d 0)) {})))))
+
+(defn- modexp
+  "Value_rec_check.modexp"
+  [me]
+  (let [d (:desc me)]
+    (case (d 0)
+      :Tmod_ident (path-use (d 1))
+      :Tmod_structure (fn [m] (reduce (fn [env it] ((structure-item it) m env)) {} (reverse (d 1))))
+      :Tmod_functor (within (modexp (d 3)) Delay)
+      :Tmod_apply (join-judgs [(within (modexp (d 1)) Dereference) (within (modexp (d 2)) Dereference)])
+      :Tmod_apply_unit (within (modexp (d 1)) Dereference)
+      :Tmod_constraint (loop [cc (d 3) k #(within (modexp (d 1)) %)]
+                         (case (when cc (cc 0))
+                           nil (k Return)
+                           (:structure :functor) (k Dereference)
+                           :primitive (k Ignore)
+                           :alias (let [p (cc 1)] (recur (cc 2) #(within (path-use p) %)))))
+      :Tmod_unpack (expression (d 1)))))
+
+(defn- structure-item
+  "Value_rec_check.structure_item: (fn [mode env] env'), env the uses of the items after it"
+  [it]
+  (fn [m env]
+    (case (when it (it 0))
+      :Tstr_eval (join-envs [((within (expression (it 1)) Guard) m) env])
+      :Tstr_value (value-bindings (it 1) (it 2) m env)
+      :Tstr_module (join-envs [((within (modexp (it 2)) (max Guard (get env (it 1) Ignore))) m) (dissoc env (it 1))])
+      :Tstr_recmodule (let [ids (map first (it 1))]
+                        (without (join-envs (cons env (map (fn [[id me]] ((within (modexp me) (max Guard (get env id Ignore))) m)) (it 1)))) ids))
+      :Tstr_exception (join-envs [(if (it 4) ((path-use (it 4)) m) {}) (dissoc env (it 1))])
+      :Tstr_typext (join-envs (cons (without env (map first (it 1))) (keep (fn [[_ _ p]] (when p ((path-use p) m))) (it 1))))
+      (:Tstr_open :Tstr_include) (if (it 1) (join-envs [((modexp (it 1)) m) (without env (it 2))]) env)
+      :Tstr_class (let [ids (map :id (it 1))]
+                    (without (join-envs (cons env (map #((class-expr (:expr %)) m) (it 1)))) ids))
+      env)))
+
+(defn rec-kind
+  "Value_rec_check.is_valid_recursive_expression: the kind of the binding of a `let rec` that binds ids, :static or :dynamic; nil when it
+  uses them otherwise than under a function, a constructor or the like"
+  [ids e]
+  (if (= :Texp_function ((:desc e) 0))
+    :static
+    (let [kind (classify-expression e) uses (vals (select-keys ((expression e) Return) ids))]
+      (when (every? #(<= % (if (= :static kind) Guard Ignore)) uses) kind))))
+
+(defn valid-class-expr?
+  "Value_rec_check.is_valid_class_expr: whether the class expression cl uses the classes ids of its own definition only in its body, not
+  in a `let` before it"
+  [ids cl]
+  (letfn [(go [cl m]
+            (let [d (:desc cl)]
+              (case (d 0)
+                :Tcl_let (value-bindings (d 1) (d 2) m (go (d 4) m))
+                :Tcl_constraint (recur (d 1) m)
+                :Tcl_open (recur (d 2) m)
+                {})))]
+    (every? #(<= % Guard) (vals (select-keys (go cl Return) ids)))))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Value_rec_compiler: sizing

@@ -607,9 +607,9 @@
   (atom {}))
 
 (def ^:private fresh-memo
-  "In a fresh scope, the expansions made since the outermost unification under way began, by [path args]: a class type's own name below
-  itself is that type again within one unification, which had no end otherwise (OCaml's abbreviations memorized in the nodes the
-  expansion copies); nil outside of one"
+  "The expansions that are not memorized for longer (in a fresh scope) made since the outermost unification
+  under way began, by [path args]: a class type's own name below itself is that type again within one unification, which had no end
+  otherwise (OCaml's abbreviations memorized in the nodes the expansion copies); nil outside of one"
   (atom nil))
 
 (defn- expand-head-with
@@ -778,8 +778,8 @@
 
 (defn update-level
   "Ctype.update_level: the levels of t's nodes lowered to lv; an abbreviation whose path is scoped deeper than lv
-  replaced by its expansion (linked to it), as a local module's type leaving its scope is; a locally abstract type (its
-  identifier's :scope) that no equation expands there escapes (Escape {kind = Constructor}: a unification error). An abbreviation
+  replaced by its expansion (linked to it), as a local module's type leaving its scope is; a type that has none there, a local
+  module's own or a locally abstract one, escapes (Escape {kind = Constructor}: a unification error). An abbreviation
   with such a type among its arguments is expanded, for one its expansion does not mention (update_level's second pass). The self type
   of a class being typed does not leave it (its dummy method's :scope; Escape {kind = Self})"
   [lv t]
@@ -796,7 +796,7 @@
           (and (= :Tfield (d 0)) (= "*dummy method*" (d 1)) (< lv (:scope @(repr (d 3)) lv)))
           (throw (ex-info "Unify" {:unify :escape-self}))
           (and (= :Tunivar (d 0)) (< lv (:scope @t lv))) (throw (ex-info "Unify" {:unify :escape-univar}))
-          (and (:scope id) (< lv sc)) (escape-error (d 1))
+          (and sc (< lv sc)) (escape-error (d 1))
           (and con? (seq (d 2)))
           ;; its level first, as set_level (): `'a it as 'a` is among its own arguments
           (let [lt (level t)]
@@ -807,6 +807,12 @@
                    (if-let [e (when (#{:escape :escape-self} (:unify (ex-data x))) (expansion))]
                      (do (link! t e) (update-level lv e))
                      (throw x)))))
+          ;; the name of a row or of an object, scoped deeper, dropped
+          (let [[np] (case (d 0) :Tvariant (row-name (d 1)) :Tobject (d 2) nil) i (when np (path-head np)) s (when i (or (:scope i) (ident-scope i)))]
+            (and s (< lv s)))
+          (do (log-change! t)
+              (swap! t assoc :desc (if (= :Tvariant (d 0)) [:Tvariant (set-row-name (d 1) nil)] [:Tobject (d 1) nil]))
+              (update-level lv t))
           :else (do (set-level! t lv)
                     (run! #(update-level lv %) (children d))))))))
 
