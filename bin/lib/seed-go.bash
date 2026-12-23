@@ -24,8 +24,13 @@
 #                           is not 1, fetched from the .url file's places in order (a mirror line, the Mac's bare repository's
 #                           orphan branch seeds; a URL line, a GitHub release asset), only bytes of the pinned SHA-256 kept
 #   seed_go_exes_write, seed_go_exes_check, seed_go_exes_whole
-#                           the digests of the executables a stage 0's or a gate build's directory holds (DIR/exes.sha256)
+#                           the digests of the executables a stage 0's or a gate build's directory holds, and of what else a
+#                           gate build is used for (DIR/exes.sha256)
 #   seed_go_host_whole EXE  the same, whole, of the directory EXE (DIR/ARCH/arbace) stands in, when it has them
+#   seed_go_list DIR PREFIX [real]
+#                           every directory and file of DIR with its kind, mode and SHA-256; a link or another kind refused by name
+#   seed_go_archive_list DIR OVERLAY
+#                           that list of all that bin/seed --make packs of the build DIR: the fixpoint writes it (DIR/seed.list)
 #   seed_go_env_clear       env's words that take the caller's GO* and CGO_* variables from a call of the pinned toolchain
 #   seed_go_tools_check GOROOT PIN
 #                           the toolchain's own executables unchanged on this host since they were first seen under this pin
@@ -56,20 +61,29 @@ seed_go_goroot() { echo "${ARBACE_GOROOT:-/root/tamago-go}"; }
 
 # seed_go_pins PIN ARCHS: the identity of a stage 0 built from the seed PIN pins (its .sha256 file) for ARCHS (A[,B]), the line
 # bin/seed --build writes into DIR/pins and keeps DIR by (GT3, GTS12 (a), GTS53 (a)): the seed's SHA-256, seed/goroot.sha256's,
-# the digest of the scripts that build it (bin/seed, this file), the toolchain's root, the architectures. No archive is read:
+# the digest of the scripts that build it (bin/seed, this file, bin/lib/written-env.bash), the toolchain's root, the architectures. No archive is read:
 # a kept stage 0 needs none (GG1, GGS6 (a))
 seed_go_pins() {
-  echo "$(seed_go_want "$1") $(sha256sum < "$root/seed/goroot.sha256" | cut -c1-64) $(cat "$root/bin/seed" "$root/bin/lib/seed-go.bash" | sha256sum | cut -c1-64) $(seed_go_goroot) $2"
+  echo "$(seed_go_want "$1") $(sha256sum < "$root/seed/goroot.sha256" | cut -c1-64) $(cat "$root/bin/seed" "$root/bin/lib/seed-go.bash" "$root/bin/lib/written-env.bash" | sha256sum | cut -c1-64) $(seed_go_goroot) $2"
 }
 
 # ---- the executables' digests (seed-audit-1223): DIR/exes.sha256, written when DIR's executables are made, beside the line DIR is
-# kept by (a stage 0's pins, a gate build's key): "of LINE", then a line per executable, "SHA-256 SIZE FILE". Until then a cut or
-# overwritten executable under a right pins line was kept, and everything built by it
+# kept by (a stage 0's pins, a gate build's key): "of LINE", then a line per file, "SHA-256 SIZE FILE", and "end N", their number.
+# Until then a cut or overwritten executable under a right pins line was kept, and everything built by it. FILE may be a directory,
+# "NAME/": the SHA-256 of its list (seed_go_list) and its files' bytes (a gate build's compiled namespaces and j2g's program)
+seed_go_exe_size() { # DIR/FILE: its bytes
+  case $1 in */) [ -d "$1" ] && find "$1" -type f -printf '%s\n' | awk '{s += $1} END {print s + 0}' ;; *) stat -L -c %s "$1" 2>&1 ;; esac
+}
+seed_go_exe_hash() { # DIR/FILE: its SHA-256
+  local h
+  case $1 in */) h=$(seed_go_list "${1%/}" .) && h=$(sha256sum <<< "$h") ;; *) h=$(sha256sum < "$1") ;; esac && echo "${h%% *}"
+}
 # seed_go_exes_write DIR LINE FILE...: FILE relative to DIR; through a temporary name; status 1 when one is not there to hash
 seed_go_exes_write() {
   local d=$1 of=$2 f h; shift 2
   { echo "of $of"
-    for f in "$@"; do h=$(sha256sum < "$d/$f") && echo "${h%% *} $(stat -c %s "$d/$f") $f" || { rm -f "$d/exes.sha256.new"; return 1; }; done
+    for f in "$@"; do h=$(seed_go_exe_hash "$d/$f") && echo "$h $(seed_go_exe_size "$d/$f") $f" || { rm -f "$d/exes.sha256.new"; return 1; }; done
+    echo "end $#"
   } > "$d/exes.sha256.new" && mv -f "$d/exes.sha256.new" "$d/exes.sha256" || { echo "bin/seed: $d/exes.sha256 could not be written" >&2; return 1; }
 }
 
@@ -83,22 +97,25 @@ seed_go_exes_check() {
   for f in "$@"; do
     size=$(awk -v f="$f" 'NR > 1 && $3 == f {print $2}' "$d/exes.sha256")
     [ -n "$size" ] || { echo "$d/exes.sha256 does not name $f"; return 1; }
-    have=$(stat -L -c %s "$d/$f" 2>&1)
+    have=$(seed_go_exe_size "$d/$f")
     [ "$have" = "$size" ] || { echo "$d/$f is $have bytes, $size when it was made"; return 1; }
   done
 }
 
-# seed_go_exes_whole DIR: every executable DIR/exes.sha256 names hashed (about 1 s a GB): once at the start of what its result
-# vouches for (bin/arbace-go --gate-build and --fixpoint, bin/seed --make and --verify, a gate run), not at a tool's; prints why, 1
+# seed_go_exes_whole DIR [FILE...]: every file DIR/exes.sha256 names hashed (about 1 s a GB), each FILE among them: once at the start
+# of what its result vouches for (bin/arbace-go --gate-build and --fixpoint, bin/seed --make and --verify, a gate run), not at a
+# tool's; prints why, 1. A list cut short (its last line, or a byte of it) names fewer files than it says: refused
 seed_go_exes_whole() {
-  local d=$1 h size f n=0 got
+  local d=$1 h size f n=0 got end= names=" "; shift
   [ -f "$d/exes.sha256" ] || { echo "$d has no exes.sha256 (its executables' digests)"; return 1; }
-  while read -r h size f; do
-    [ "$h" = of ] && continue
-    n=$((n + 1)); got=$(sha256sum < "$d/$f") || { echo "$d/$f cannot be read"; return 1; }
-    [ "${got%% *}" = "$h" ] || { echo "$d/$f is not the executable that was made there: SHA-256 ${got%% *}, $h when it was made"; return 1; }
+  while read -r h size f || [ -n "$h" ]; do
+    case $h in of) continue ;; end) end=$size; continue ;; esac
+    n=$((n + 1)); names+="$f "; got=$(seed_go_exe_hash "$d/$f") || { echo "$d/$f cannot be read"; return 1; }
+    [ "$got" = "$h" ] || { echo "$d/$f is not the $(case $f in */arbace|*/arbace-tests) echo executable ;; *) echo one ;; esac) that was made there: SHA-256 $got, $h when it was made"; return 1; }
   done < "$d/exes.sha256"
   [ $n -gt 0 ] || { echo "$d/exes.sha256 names no executable"; return 1; }
+  [ "$end" = $n ] || { echo "$d/exes.sha256 is cut: $n files, ${end:-no number at its end}"; return 1; }
+  for f in "$@"; do case $names in *" $f "*) ;; *) echo "$d/exes.sha256 does not name $f"; return 1 ;; esac; done
 }
 
 # seed_go_host_whole EXE: a tools' host about to build what is vouched for: DIR/ARCH/arbace of a directory with exes.sha256 hashed
@@ -106,7 +123,7 @@ seed_go_exes_whole() {
 seed_go_host_whole() {
   local d why; d=$(dirname "$(dirname "$1")")
   [ -f "$d/exes.sha256" ] || { echo "bin/seed: $1 has no digest beside it: taken as it is" >&2; return 0; }
-  why=$(seed_go_exes_whole "$d") || { echo "bin/seed: $why; make it again (bin/seed --build --force for a stage 0)" >&2; return 1; }
+  why=$(seed_go_exes_whole "$d" "$(basename "$(dirname "$1")")/$(basename "$1")") || { echo "bin/seed: $why; make it again (bin/seed --build --force for a stage 0)" >&2; return 1; }
 }
 
 # seed_go_stage0_usable DIR ARCH WANT: bin/lib/host.bash's question in the main checkout, for each tool's start: DIR is a stage 0 of
@@ -276,10 +293,22 @@ seed_go_test_hash() {
   (cd "$g" && find test -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-64)
 }
 
-# seed_go_tools_list GOROOT: sha256sum's lines of what the toolchain runs beside its sources: bin/, pkg/tool/ and pkg/include/ (the
-# assembler's headers)
+# seed_go_tools_list GOROOT: sha256sum's lines of what the toolchain runs and reads beside its sources: bin/, pkg/tool/ and
+# pkg/include/ (the assembler's headers), files and directories alone (a link's target is in no record), and go.env
 seed_go_tools_list() {
-  (cd "$1" && [ -x bin/go ] && find bin $(ls -d pkg/tool pkg/include 2>"$(seed_go_q)/go-tools.err") -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
+  (set -o pipefail; cd "$1" && [ -x bin/go ] || exit 1
+   d=$(ls -d bin pkg/tool pkg/include go.env 2>"$(seed_go_q)/go-tools.err")
+   for f in $d; do seed_go_odd "$f" "$1" || exit 1; done
+   find $d -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum)
+}
+
+# seed_go_env_file_check GOROOT: GOROOT/go.env says nothing a build of ours does not say itself. The go command reads it whatever
+# GOENV is, and an empty variable (GOFLAGS=, GOEXPERIMENT=) leaves its value standing; Go's own has the three names below, of which
+# our builds set GOPROXY and GOTOOLCHAIN and need no GOSUMDB (nothing is fetched)
+seed_go_env_file_check() {
+  [ -e "$1/go.env" ] || return 0
+  local more; more=$(sed 's/^[[:space:]]*//' "$1/go.env" | grep -v '^#' | grep . | grep -vE '^(GOPROXY|GOSUMDB|GOTOOLCHAIN)=')
+  [ -z "$more" ] || { echo "bin/seed: $1/go.env sets what our builds do not take from it: $(tr '\n' ' ' <<< "$more")" >&2; return 1; }
 }
 
 # seed_go_tools_check GOROOT PIN: GOROOT's own executables (seed_go_tools_list) are those first seen on this host under this pin
@@ -292,10 +321,11 @@ seed_go_tools_check() {
   cache=$(seed_go_cache); g=$(cd "$g" && pwd -P) || return 1
   rec=$cache/toolchain-${pin:0:16}-$(printf '%s' "$g" | sha256sum | cut -c1-8).sha256
   mkdir -p "$cache" && new=$(mktemp "$cache/.toolchain.XXXXXX") || { echo "bin/seed: the toolchain's executables cannot be recorded in $cache" >&2; return 1; }
-  seed_go_tools_list "$g" > "$new" && [ -s "$new" ] || { rm -f "$new"; echo "bin/seed: $g/bin/go is not there, or cannot be read" >&2; return 1; }
+  seed_go_env_file_check "$g" || { rm -f "$new"; return 1; }
+  seed_go_tools_list "$g" > "$new" && [ -s "$new" ] || { rm -f "$new"; echo "bin/seed: $g's own executables cannot be listed (bin/go not there, a link, or a file that cannot be read)" >&2; return 1; }
   # (ln, not mv: of two first checks at once one records, the other compares)
   if [ ! -e "$rec" ] && ln "$new" "$rec" 2>"$(seed_go_q)/go-tools.err"; then
-    echo "bin/seed: $g's own executables ($(wc -l < "$rec") files) recorded for this host: $rec" >&2
+    echo "bin/seed: $g's own executables ($(wc -l < "$rec") files) recorded for this host: $rec (as they are now: nothing vouches for what they were before)" >&2
   fi
   if ! cmp -s "$rec" "$new"; then
     echo "bin/seed: $g's own executables changed on this host with the pin seed/goroot.sha256 unchanged: $(diff "$rec" "$new" | sed -n 's/^[<>] [0-9a-f]*  //p' | sort -u | head -4 | tr '\n' ' ')(recorded: $rec; remove it when the toolchain was rebuilt on purpose)" >&2
@@ -360,16 +390,47 @@ seed_go_tar() {
     --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - "$seed_go_top"
 }
 
-# seed_go_mod_hash MOD NAMESPACES: the digest of a printed module and its list of namespaces, but its image.bin, which --make empties:
-# taken by the fixpoint of G3's (fixpoint.edn's :mod-sha256) and again of what --make packs
-seed_go_mod_hash() {
-  local l
-  l=$(cd "$1" && find . -type f ! -path ./cmd/arbace/image.bin -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) && [ -f "$2" ] || return 1
-  { printf '%s\n' "$l"; sha256sum < "$2"; } | sha256sum | cut -c1-64
+# seed_go_odd PATH NAME: PATH and what is under it are files and directories, their names plain; else says which is not, status 1.
+# (Until the review of seed-audit-1223 every digest was of `find -type f`: a link was in the archive and in no digest)
+seed_go_odd() {
+  local o
+  o=$(find "$1" ! -type f ! -type d -print -quit) && [ -z "$o" ] || { echo "bin/seed: $2: ${o:-it} is neither a file nor a directory, or cannot be read" >&2; return 1; }
+  o=$(LC_ALL=C find "$1" -name '*[[:cntrl:]\\]*' -print -quit) && [ -z "$o" ] || { echo "bin/seed: $2: a name with a control character or a backslash: $(printf %q "$o")" >&2; return 1; }
+}
+
+# seed_go_list DIR PREFIX [real]: DIR's directories and files, each PREFIX/path: "d MODE PATH", "f MODE PATH" and "sha256 HASH PATH",
+# sorted; the modes those seed_go_tar gives (755, 644), or with real the ones they have (what an archive unpacked to)
+seed_go_list() {
+  local d=$1 p=$2 dm=755 fm=644
+  [ "${3:-}" = real ] && dm=%m fm=%m
+  [ -d "$d" ] || { echo "bin/seed: no directory $d" >&2; return 1; }
+  seed_go_odd "$d" "$d" || return 1
+  (set -o pipefail; cd "$d" \
+     && { find . -mindepth 1 -type d -printf "d $dm %P\n" && find . -type f -printf "f $fm %P\n" \
+          && find . -type f -print0 | xargs -0 -r sha256sum | sed 's/^\([0-9a-f]*\)  \.\//sha256 \1 /'; } \
+     | awk -v p="$p/" '{h = $1 " " $2 " "; print h p substr($0, length(h) + 1)}' | LC_ALL=C sort)
+}
+
+# seed_go_archive_list DIR OVERLAY: seed_go_list of all that --make packs of the build DIR (its host architecture's module, but the
+# image, which --make empties; OVERLAY/runtime and OVERLAY/reflect; the list of namespaces) and, for SEED.edn, of DIR/printed-by
+# (a "note" line). The fixpoint writes it as G3/seed.list, its SHA-256 in fixpoint.edn; --make takes it again and holds the archive
+# it made, unpacked, to it: what is not in this list is in no seed
+seed_go_archive_list() {
+  local d=$1 ovl=$2 mod l
+  mod=$d/work-$(seed_go_host_arch)/mod
+  l=$(set -o pipefail
+    { echo "d 755 mod" && seed_go_list "$mod" mod | awk -v i=mod/cmd/arbace/image.bin '$3 != i' \
+      && echo "f 644 mod/cmd/arbace/image.bin" && echo "sha256 $(sha256sum < /dev/null | cut -c1-64) mod/cmd/arbace/image.bin" \
+      && echo "d 755 overlay" && echo "d 755 overlay/runtime" && echo "d 755 overlay/reflect" \
+      && seed_go_list "$ovl/runtime" overlay/runtime && seed_go_list "$ovl/reflect" overlay/reflect \
+      && seed_go_odd "$d/j2g/prog/namespaces.txt" "$d" && echo "f 644 namespaces.txt" \
+      && echo "sha256 $(sha256sum < "$d/j2g/prog/namespaces.txt" | cut -c1-64) namespaces.txt"; } | LC_ALL=C sort) || return 1
+  printf '%s\n' "$l"
+  [ ! -e "$d/printed-by" ] || echo "note $(sha256sum < "$d/printed-by" | cut -c1-64) printed-by"
 }
 
 seed_go_make() {
-  local archive=$1 committed=${2:-} host dir mod ovl rt nss version goversion goroothash t files bytes printedby
+  local archive=$1 committed=${2:-} host dir mod ovl nss version goversion goroothash t files bytes printedby want
   host=$(seed_go_host_arch)
   # the build packed: the last bin/arbace-go --build, or ARBACE_SEED_GO_BUILD (the Go-hosted
   # fixpoint's G3, target/arbace-go/fixpoint/g3: bin/arbace-go --fixpoint, S3), whose file
@@ -380,11 +441,16 @@ seed_go_make() {
   [ -f "$mod/go.mod" ] && [ -f "$nss" ] && [ -x "$dir/$host/arbace" ] \
     || { echo "bin/seed: no build in $dir: run bin/arbace-go --build first" >&2; return 1; }
   [ -z "${ARBACE_HOST_EXE:-}" ] || seed_go_host_whole "$ARBACE_HOST_EXE" || return 1
-  # the overlay printed by repr/go, on the packed build's own executable when no host is named
-  ovl=$(cd "$root" && ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$dir/$host/arbace} bin/jrt overlay | tail -1) || return 1
-  rt=$(dirname "$ovl")/runtime
-  [ -d "$rt" ] || { echo "bin/seed: no patched runtime in $rt" >&2; return 1; }
-  [ -d "$(dirname "$ovl")/reflect" ] || { echo "bin/seed: no reflect overlay in $(dirname "$ovl")/reflect" >&2; return 1; }
+  # the overlay the build was compiled with, as the fixpoint keeps it beside G3 (review of seed-audit-1223: printed here again, by
+  # whatever host was named, another one was packed); a build that keeps none: printed by repr/go, on the build's own executable when
+  # no host is named
+  ovl=$dir/overlay
+  if [ ! -d "$ovl" ]; then
+    ovl=$(cd "$root" && ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$dir/$host/arbace} bin/jrt overlay | tail -1) || return 1
+    ovl=$(dirname "$ovl")
+  fi
+  [ -d "$ovl/runtime" ] || { echo "bin/seed: no patched runtime in $ovl/runtime" >&2; return 1; }
+  [ -d "$ovl/reflect" ] || { echo "bin/seed: no reflect overlay in $ovl/reflect" >&2; return 1; }
   . "$root/bin/lib/version.bash"
   version=$(arbace_version "$root") || return 1
   # a seed names the commit it was printed from (queue 037, findings 2 and 7, CS257 (a)): refused outside git, and
@@ -400,12 +466,16 @@ seed_go_make() {
   fi
   # the fixpoint's word for G3 (queue 037, finding 2, CS256 (a)): bin/arbace-go --fixpoint writes fixpoint.edn into
   # g3 only when G2 = G3; a seed to commit (ARCHIVE the committed seed's path) must be such a G3, built at this
-  # checkout's version, its executable the one the fixpoint hashed (COMMITTED: the seed bin/seed --make caches and pins, GG1);
-  # another ARCHIVE packs any build, with a warning
+  # checkout's version, its executable the one the fixpoint hashed and all that is packed the list it wrote (seed.list, by its
+  # SHA-256; until the review of seed-audit-1223 the module alone, its links unseen) (COMMITTED: the seed bin/seed --make caches and
+  # pins, GG1); another ARCHIVE packs any build, with a warning
   local vouch=$dir/fixpoint.edn why=
+  want=$(seed_go_archive_list "$dir" "$ovl") || { echo "bin/seed: --make: $dir cannot be packed: nothing packed" >&2; return 1; }
   if [ ! -f "$vouch" ]; then why="$dir has no fixpoint.edn (not a G3 of a fixpoint that held: bin/arbace-go --fixpoint)"
   elif ! grep -qF ":version $version}" "$vouch"; then why="$vouch is of another version: $(sed -n 's/.*:version //p' "$vouch"), this checkout's $version"
   elif ! grep -qF ":g3-sha256 \"$(sha256sum < "$dir/$host/arbace" | cut -c1-64)\"" "$vouch"; then why="$dir/$host/arbace is not the executable $vouch names"
+  elif ! grep -qF ":list-sha256 \"$(sha256sum <<< "$want" | cut -c1-64)\"" "$vouch"; then
+    why="what is to be packed changed after the fixpoint (not $vouch's :list-sha256): $(diff "$dir/seed.list" - <<< "$want" 2>&1 | sed -n 's/^[<>] //p' | awk '{sub(/^[^ ]* [^ ]* /, ""); if (!s[$0]++ && n++ < 4) printf "%s ", $0}')"
   fi
   if [ -n "$why" ]; then
     if [ -n "$committed" ]; then
@@ -421,18 +491,12 @@ seed_go_make() {
   # every copy is checked (seed-audit-1223): SEED.edn counts the files of the copy, so a cut one was packed and pinned as whole.
   # The image is not carried (SA3): the executable built from the seed prepares it
   { mkdir -p "$t/$seed_go_top/overlay" && cp -r "$mod" "$t/$seed_go_top/mod" && : > "$t/$seed_go_top/mod/cmd/arbace/image.bin" \
-      && cp -r "$rt" "$t/$seed_go_top/overlay/runtime" && cp -r "$(dirname "$ovl")/reflect" "$t/$seed_go_top/overlay/reflect" \
+      && cp -r "$ovl/runtime" "$t/$seed_go_top/overlay/runtime" && cp -r "$ovl/reflect" "$t/$seed_go_top/overlay/reflect" \
       && cp "$nss" "$t/$seed_go_top/namespaces.txt"; } \
     || { rm -rf "$t"; echo "bin/seed: --make: the build could not be copied whole: nothing packed" >&2; return 1; }
-  # the module packed is the one G3 was built from (seed-audit-1223: one changed after the fixpoint was packed under its word, which
-  # held the executable alone)
-  if [ -z "$why" ] && ! grep -qF ":mod-sha256 \"$(seed_go_mod_hash "$t/$seed_go_top/mod" "$t/$seed_go_top/namespaces.txt")\"" "$vouch"; then
-    why="$mod or $nss changed after the fixpoint (not $vouch's :mod-sha256)"
-    if [ -n "$committed" ]; then rm -rf "$t"; echo "bin/seed: --make: refused for the committed seed: $why" >&2; return 1; fi
-    echo "bin/seed: warning: $why; packed into $archive anyway (not the committed seed)" >&2
-  fi
   files=$(find "$t/$seed_go_top" -type f | wc -l)
   bytes=$(find "$t/$seed_go_top" -type f -printf '%s\n' | awk '{s+=$1} END {print s}')
+  [ "$files" = "$(grep -c '^f ' <<< "$want")" ] || { rm -rf "$t"; echo "bin/seed: --make: $files files copied, not those to be packed: nothing packed" >&2; return 1; }
   cat > "$t/$seed_go_top/SEED.edn" <<EOF
 ;; The Go-source seed of Arbace's bootstrap (doc/STANDALONE-NOTES.md, "S4: the Go-source seed"),
 ;; made by bin/seed --make, built into stage 0 by bin/seed --build.
@@ -458,6 +522,15 @@ seed_go_make() {
 EOF
   mkdir -p "$(dirname "$archive")"
   seed_go_tar "$t" | xz -9e -T1 -c > "$archive.new" || { rm -rf "$t"; return 1; }
+  # the archive made, unpacked and listed with the modes it gives: what was to be packed, neither more nor less, whatever cp, tar and
+  # xz were told (review of seed-audit-1223: TAR_OPTIONS=--exclude=main.go packed and pinned a seed without it)
+  local s0; s0=$(sha256sum < "$t/$seed_go_top/SEED.edn")
+  rm -rf "${t:?}/$seed_go_top"
+  if ! { xz -dc "$archive.new" | tar -C "$t" -xpf - && [ "$(sha256sum < "$t/$seed_go_top/SEED.edn")" = "$s0" ] && rm "$t/$seed_go_top/SEED.edn" \
+         && diff <(grep -v '^note ' <<< "$want" | LC_ALL=C sort) <(seed_go_list "$t/$seed_go_top" . real | sed 's| \./| |') > "$TMPDIR/seed-make.diff"; }; then
+    echo "bin/seed: --make: the archive does not hold what was to be packed: nothing kept: $(grep '^[<>]' "$TMPDIR/seed-make.diff" | head -3 | tr '\n' ' ')" >&2
+    rm -rf "$t"; rm -f "$archive.new"; return 1
+  fi
   mv -f "$archive.new" "$archive" || { rm -rf "$t"; return 1; }
   rm -rf "$t"
   echo "bin/seed: $archive ($(stat -c %s "$archive") bytes, $((files + 1)) files, $bytes bytes unpacked; SHA-256 $(sha256sum "$archive" | cut -d' ' -f1))"
@@ -474,6 +547,11 @@ seed_go_build() {
   xz -dc "$archive" | tar -C "$out" -xf - || { echo "bin/seed: cannot unpack $archive" >&2; return 1; }
   mv "$out/$seed_go_top" "$src"
   s=$src/SEED.edn
+  # all of it unpacked, and files alone: as many, and of as many bytes, as SEED.edn says
+  seed_go_odd "$src" "$archive" || return 1
+  have=$(find "$src" -type f ! -path "$s" -printf '%s\n' | awk '{n++; b += $1} END {printf "%d files, %d bytes", n, b}')
+  want="$(seed_go_field "$s" files) files, $(seed_go_field "$s" bytes | tr -d '}') bytes"
+  [ "$have" = "$want" ] || { echo "bin/seed: $archive unpacked to $have; its SEED.edn says $want" >&2; return 1; }
   [ "$(seed_go_field "$s" format)" = "$seed_go_format" ] || { echo "bin/seed: $archive: format $(seed_go_field "$s" format), not $seed_go_format" >&2; return 1; }
   chk=$(seed_go_toolchain_check "$s") || return 1
   version=$(seed_go_field "$s" version)

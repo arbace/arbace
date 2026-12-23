@@ -24,11 +24,15 @@ arbace_host_arch() { case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;;
 arbace_host_exe() {
   if [ -n "${ARBACE_HOST_EXE:-}" ]; then
     [ -x "$ARBACE_HOST_EXE" ] || { echo "ARBACE_HOST_EXE: no executable $ARBACE_HOST_EXE" >&2; return 1; }
-    # (cut, by the size recorded beside a stage 0 or a gate build: seed_go_exes_check's cheap part)
-    local hd=${ARBACE_HOST_EXE%/*} hs
-    if [ -f "$hd/../exes.sha256" ] && hs=$(awk -v f="${hd##*/}/${ARBACE_HOST_EXE##*/}" '$3 == f {print $2}' "$hd/../exes.sha256") \
-       && [ -n "$hs" ] && [ "$(stat -L -c %s "$ARBACE_HOST_EXE")" != "$hs" ]; then
+    # (cut, by the size recorded beside a stage 0 or a gate build: seed_go_exes_check's cheap part; a stage 0 or a gate build, its
+    # pins, seed.sha256 or key beside it, whose record is gone or does not name it: said, and used)
+    local hd hs= hn=${ARBACE_HOST_EXE##*/}
+    hd=$(cd "$(dirname "$ARBACE_HOST_EXE")" && pwd) || return 1
+    [ ! -f "$hd/../exes.sha256" ] || hs=$(awk -v f="${hd##*/}/$hn" '$3 == f {print $2}' "$hd/../exes.sha256")
+    if [ -n "$hs" ] && [ "$(stat -L -c %s "$ARBACE_HOST_EXE")" != "$hs" ]; then
       echo "ARBACE_HOST_EXE: $ARBACE_HOST_EXE is not of the $hs bytes it was made with" >&2; return 1
+    elif [ -z "$hs" ] && { [ -f "$hd/../pins" ] || [ -f "$hd/../seed.sha256" ] || [ -f "$hd/../key" ]; }; then
+      echo "ARBACE_HOST_EXE: no digest of $ARBACE_HOST_EXE beside it (exes.sha256): whether it is whole is not known" >&2
     fi
     echo "$ARBACE_HOST_EXE"; return
   fi

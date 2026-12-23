@@ -196,7 +196,7 @@ program_base() {
     fi
   fi
   echo "== no shipped build of the checkout's compiled namespaces (key ${k:0:12}): --build for $(host_arch) first" >&2
-  (arches=$(host_arch) build) || return 1
+  (arches=$(host_arch) dir_locked build) || return 1
   base_exe=$dir/$(host_arch)/arbace base_aot=$dir/aot
 }
 

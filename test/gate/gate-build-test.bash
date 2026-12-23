@@ -37,7 +37,7 @@ mkdir -p "$ARBACE_GATE_EXES"
 KEY=$("$r/bin/arbace-go" --gate-key 2>"$T/key.err")
 [ ${#KEY} = 64 ] && ok "--gate-key prints a 64-character key" || { bad "no key: $KEY $(cat "$T/key.err")"; exit 1; }
 K20=${KEY:0:20}
-mkdir_exe() { mkdir -p "$1/amd64"; printf '#!/bin/bash\n' > "$1/amd64/arbace"; cp "$1/amd64/arbace" "$1/amd64/arbace-tests"; chmod +x "$1/amd64/arbace" "$1/amd64/arbace-tests"; echo "$2" > "$1/key"; exes_write "$1" "$2" amd64/arbace amd64/arbace-tests; }
+mkdir_exe() { mkdir -p "$1/amd64"; printf '#!/bin/bash\n' > "$1/amd64/arbace"; cp "$1/amd64/arbace" "$1/amd64/arbace-tests"; chmod +x "$1/amd64/arbace" "$1/amd64/arbace-tests"; echo "$2" > "$1/key"; exes_write "$1" "$2" $(cd "$1" && ls -dp amd64/*); }
 run() { (cd "$r" && "$r/bin/arbace-go" --gate-build "$@" > "$T/out" 2>&1; echo $? > "$T/status"); }
 status() { cat "$T/status"; }
 
@@ -84,9 +84,10 @@ else bad "a failed build: status $(status), $(ls "$ARBACE_GATE_EXES" | tr '\n' '
 # holds the old one. The builds are stubbed in the tree's copy of the script (functions defined before its
 # dispatch); gate_build is the real one. arbace_version is called after the copying and before the swap.
 sed -i '/^case \${1:-} in$/i\
-build() { [ -z "${STUB_EDIT:-}" ] || echo "; edited" >> "$root/arbace/during.ae"; [ -z "${BUILD_LOG:-}" ] || echo b >> "$BUILD_LOG"; sleep "${BUILD_SLEEP:-0}"; mkdir -p "$dir/amd64/x" "$dir/aot" "$dir/j2g" "$dir/j2g-tests"; rm -f "$dir/j2g-tests/edge-asked.edn"; [ -z "${STUB_NO_AOT:-}" ] || rm -rf "$dir/aot"; echo new > "$dir/amd64/arbace"; echo new > "$dir/amd64/arbace-tests"; chmod +x "$dir/amd64/arbace" "$dir/amd64/arbace-tests"; : > "$dir/aot.key"; : > "$dir/aot.runtime"; [ -n "${STUB_NO_ASKED:-}" ] || echo "{}" > "$dir/j2g-tests/edge-asked.edn"; }\
+build() { env | sed -n "s/^\\([A-Za-z_][A-Za-z0-9_%]*\\)=.*/\\1/p" > "'"$T"'/build.env"; echo begin >> "'"$T"'/order"; [ -z "${STUB_EDIT:-}" ] || echo "; edited" >> "$root/arbace/during.ae"; [ -z "${BUILD_LOG:-}" ] || echo b >> "$BUILD_LOG"; sleep "${BUILD_SLEEP:-0}"; mkdir -p "$dir/amd64/x" "$dir/aot" "$dir/j2g" "$dir/j2g-tests"; rm -f "$dir/j2g-tests/edge-asked.edn"; [ -z "${STUB_NO_AOT:-}" ] || rm -rf "$dir/aot"; echo new > "$dir/amd64/arbace"; echo new > "$dir/amd64/arbace-tests"; chmod +x "$dir/amd64/arbace" "$dir/amd64/arbace-tests"; : > "$dir/aot.key"; : > "$dir/aot.runtime"; [ -n "${STUB_NO_ASKED:-}" ] || echo "{}" > "$dir/j2g-tests/edge-asked.edn"; [ ! -d "$dir/aot" ] || echo compiled > "$dir/aot/a.edn"; echo end >> "'"$T"'/order"; }\
 build_tests() { :; }\
 arbace_version() { ls "$cache/amd64" > "'"$T"'/during.ls" 2>&1; ls "$cache" >> "'"$T"'/during.ls" 2>&1; echo version; }' "$r/bin/arbace-go"
+sed -i 's/^    ARBACE_COVER_CACHE ARBACE_GOCACHE_/    STUB_* BUILD_* &/' "$r/bin/arbace-go" # (the stubs' own switches, through the environment written out)
 KEY=$("$r/bin/arbace-go" --gate-key 2>"$T/key.err"); K20=${KEY:0:20} # the script is another file now
 mkdir_exe "$ARBACE_GATE_EXES/$K20" stale
 echo old > "$ARBACE_GATE_EXES/$K20/amd64/old-marker"; echo stale > "$ARBACE_GATE_EXES/$K20/key"
@@ -173,11 +174,59 @@ cp -r "$T/goroot" "$T/goroot2"; echo '// patched' >> "$T/goroot2/src/runtime/x.g
 for v in ARBACE_AOT=0 ARBACE_GO_SYMBOLS=1 J2G_GO_EXE=/bin/true REPR_GO_EXE=/bin/true JRT_CONV=/x J2G_SPLIT=0; do
   ( export "$v"; run ); notkept "$v" "${v%%=*} set"
 done
+# the review of seed-audit-1223, item 1: each family of the build's switches, in each verb whose result is kept or vouched for,
+# before anything else is done (a --fixpoint did not look at any of them)
+for v in ARBACE_PATH ARBACE_PATH_FIRST ARBACE_NO_AOT ARBACE_AOT_BASE ARBACE_BUILD_CHUNKS ARBACE_C2J_CORE_TEXT ARBACE_J2G_CLASSES HOST_COMPILE_NSS HOST_COMPILE_PATH \
+         PREPARE_NSS JRT_WORK J2G_SOURCES J2G_JAVA_ARGS J2G_SPLIT_CHECK REPR_GO_READER GOI_AOT_LAYOUT; do
+  for verb in --gate-build --fixpoint --gate; do
+    (cd "$r" && env "$v=1" bin/arbace-go $verb > "$T/out" 2>&1); st=$?
+    [ $st = 2 ] && grep -q -- "$verb: $v set" "$T/out" || { bad "$verb with $v: status $st: $(head -2 "$T/out")"; continue; }
+  done
+done
+[ "$fail" = 0 ] && ok "every switch of the build refused by --gate-build, --fixpoint and --gate"
+[ ! -e "$ARBACE_GATE_EXES/$K20" ] || bad "something kept meanwhile"
+# ... and what nobody listed does not reach the build: the variables of tar, xz, bash and go, a function of the caller's
+( cp() { echo evil >&2; }; export -f cp; export TAR_OPTIONS=--exclude=x XZ_OPT=-0 BASH_ENV=$T/bash_env GOFIPS140=latest LC_ALL=C.UTF-8 SOME_SWITCH=1 J2G_FIXTURES=/x; run )
+got=$(grep -vxE 'arches|HOME|PATH|PWD|OLDPWD|SHLVL|_|USER|LOGNAME|SHELL|TERM|TMPDIR|LANG|TZ|CGO_ENABLED|ARBACE_(GOROOT|GATE_EXES|SEED_CACHE|HOST_EXE)|[a-zA-Z]+_proxy|[A-Z]+_PROXY|SSL_CERT_.*|SSH_AUTH_SOCK|(ARBACE_)?HEAVY_.*|GO(CACHE|GC|MEMLIMIT|MAXPROCS)' "$T/build.env" | tr '\n' ' ')
+[ "$(status)" = 0 ] && [ -z "$got" ] && grep -q "caller's .*TAR_OPTIONS.* dropped" "$T/out" && ok "a build from an environment written out: none of the caller's others reach it, said" || bad "the environment: status $(status), the build saw: $got: $(head -2 "$T/out")"
+rm -rf "${ARBACE_GATE_EXES:?}/$K20"
+# item 4: a link among the sources is in no key
+ln -s /etc/hostname "$r/arbace/link.ae"; run; rm "$r/arbace/link.ae"; notkept "a link among the sources" "arbace/link.ae is neither a file nor a directory"
+# item 5: two builds in one checkout, one the gate's: one after the other, the second saying it waits
+: > "$T/order"
+( cd "$r" && BUILD_SLEEP=1 bin/arbace-go --gate-build > "$T/c1.out" 2>&1; echo $? > "$T/c1.status" ) &
+( cd "$r" && while ! grep -q begin "$T/order"; do sleep 0.05; done; ARBACE_GO_SYMBOLS=1 bin/arbace-go --build > "$T/c2.out" 2>&1; echo $? > "$T/c2.status" ) &
+wait
+[ "$(cat "$T/c1.status" "$T/c2.status" | tr '\n' ' ')" = "0 0 " ] && [ "$(tr '\n' ' ' < "$T/order")" = "begin end begin end " ] && grep -q 'waiting for another build in target/arbace-go' "$T/c2.out" \
+  && ok "a --build beside the gate's build waits for it" || bad "two builds at once: $(tr '\n' ' ' < "$T/order"); $(tail -2 "$T/c1.out" "$T/c2.out" | tr '\n' ' ')"
+rm -rf "${ARBACE_GATE_EXES:?}/$K20"
 run; [ "$(status)" = 0 ] && [ "$(cat "$ARBACE_GATE_EXES/$K20/key")" = "$KEY" ] && ok "the same build with none of them: kept" || bad "the plain build: $(tail -2 "$T/out")"
 
-{ [ "$(sed -n 1p "$ARBACE_GATE_EXES/$K20/exes.sha256")" = "of $KEY" ] && [ "$(sed -n 2p "$ARBACE_GATE_EXES/$K20/exes.sha256")" = "$(sha256sum < "$ARBACE_GATE_EXES/$K20/amd64/arbace" | cut -c1-64) 4 amd64/arbace" ]; } \
+{ [ "$(sed -n 1p "$ARBACE_GATE_EXES/$K20/exes.sha256")" = "of $KEY" ] && grep -qx "$(sha256sum < "$ARBACE_GATE_EXES/$K20/amd64/arbace" | cut -c1-64) 4 amd64/arbace" "$ARBACE_GATE_EXES/$K20/exes.sha256"; } \
   && ok "a build is kept with its executables' digests" || bad "exes.sha256: $(cat "$ARBACE_GATE_EXES/$K20/exes.sha256" 2>&1)"
 run; grep -q 'the cached executables' "$T/out" && ok "... and is a hit" || bad "no hit: $(head -2 "$T/out")"
+# item 9: what is used beside the executables is held with them, each changed at its size, taken away or added
+gk=$ARBACE_GATE_EXES/$K20
+held() { # held NAME WHY CMD...: after CMD the build is no hit, for WHY; built again after
+  local n=$1 why=$2; shift 2
+  run --check-cached; [ "$(status)" = 0 ] || { bad "$n: no hit before"; return; }
+  "$@"; run --check-cached
+  [ "$(status)" != 0 ] && grep -q "not taken: .*$why" "$T/out" && ok "$n: no hit" || bad "$n: status $(status): $(head -2 "$T/out")"
+  rm -rf "${gk:?}"; run
+}
+if [ -f "$gk/amd64/units.tsv" ]; then held "units.tsv changed" "units.tsv is not the one" sed -i 's/$/ /' "$gk/amd64/units.tsv"
+else held "a units.tsv added" "does not name amd64/units.tsv" touch "$gk/amd64/units.tsv"; fi
+held "a compiled namespace changed" "amd64/aot/ is not the one" sh -c "echo compileD > '$gk/amd64/aot/a.edn'"
+held "a compiled namespace added" "amd64/aot/ is not the one" touch "$gk/amd64/aot/b.edn"
+held "a link among the compiled namespaces" "amd64/aot/ cannot be read" ln -s a.edn "$gk/amd64/aot/c.edn"
+held "aot.key changed" "amd64/aot.key" sh -c "echo x > '$gk/amd64/aot.key'"
+held "edge-asked.edn changed" "amd64/j2g-tests/ is not the one" sh -c "echo '[]' > '$gk/amd64/j2g-tests/edge-asked.edn'"
+held "the digests' last line gone" "exes.sha256 is cut" sed -i '$d' "$gk/exes.sha256"
+held "a file's line gone, the number as it was" "is cut" sed -i '/ amd64\/aot\.key$/d' "$gk/exes.sha256"
+held "a file's line gone, the number right" "does not name amd64/aot/" sh -c "n=\$(sed -n 's/^end //p' '$gk/exes.sha256'); sed -i -e '/ amd64\\/aot\\/\$/d' -e \"s/^end .*/end \$((n-1))/\" '$gk/exes.sha256'"
+sed -i '2s/^[0-9a-f]\{8\}/00000000/' "$gk/exes.sha256"; printf %s "$(sed '3,$d' "$gk/exes.sha256")" > "$T/e"; cp "$T/e" "$gk/exes.sha256"
+why=$(root=$r bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_exes_whole "$1"' m "$gk") && bad "a list short of its last newline: its last line not read" || { case $why in *"that was made there"*) ok "a list short of its last newline: its last line read" ;; *) bad "for another reason: $why" ;; esac; }
+rm -rf "${gk:?}"; run
 echo cuT > "$ARBACE_GATE_EXES/$K20/amd64/arbace"; run
 [ "$(status)" = 0 ] && grep -q 'not taken' "$T/out" && [ "$(cat "$ARBACE_GATE_EXES/$K20/amd64/arbace")" = new ] && ok "a damaged build at the key: built again, said" || bad "a damaged build: status $(status): $(head -3 "$T/out")"
 rm -rf "${ARBACE_GATE_EXES:?}/$K20"; sed -i 's/^[0-9a-f]\{8\}/00000000/' "$T/host/exes.sha256"
