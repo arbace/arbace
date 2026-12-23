@@ -32286,9 +32286,14 @@ caller. Built as recommended, not ruled (the table at the end).
   the caller's. The place after a call by a function that itself saves is a function of its own; the activation that holds the stack pointer calls it, and its return, which is not its call's, sets the
   mark again with the caller's landing.
 - **What is known at a landing** is what holds on both ways there: the setjmp's return, and every call after which the function may go on there (`mach-amd64-longjmp-undef`: a register with no value on one of them).
-- **The x87 stack at a landing.** `longjmp` does not restore it, and the lowering has the number on top and which registers hold something as known numbers in the text (`stacked`), at a landing those of
-  `setjmp`'s return, or of an empty stack where the landing is a function. A function left in between may have changed them, so each landing asks the cells for them first: "a jump to 0x... leaves the
-  stack of registers otherwise than what follows takes" (`mach-amd64-longjmp-x87`, used in between and empty again, goes on; `-x87left` and `-x87before` trap, control `:landing-stack`; `-x87save`, a landing that is a function).
+- **The floats' state at a landing** is the one the jump left, as the processor's is: `longjmp` restores none of it.
+  - *Flags and modes* (FPSR's exceptions, `fflags`, MXCSR, FPCR, the x87's control word), where a program keeps them in cells: taken back like any cell the callee may have written. What a function
+    left in between raised is there at the landing (`mach-arm64-longjmp-fpsr`). A read of FPSR in such a function may be used at the landing alone, so §47's cut follows it: a function that may leave by
+    the mark counts as one whose callers are not all known (control `:leavers-known`), and the landings are known before the cut is made.
+  - *The x87 stack*. The text has the number on top and which registers hold something as known numbers (`stacked`), at a landing those of `setjmp`'s return, or of an empty stack where the landing is a
+    function. `longjmp`'s own jump, through a register, traps by name when the stack is not empty with its top at 0 (§46's rule for such a jump: `mach-amd64-longjmp-x87left`); and each landing asks the cells for what its
+    text takes: "a jump to 0x... leaves the stack of registers otherwise than what follows takes" (`-x87before`, `setjmp` called with a number there that is gone at the jump; control `:landing-stack`).
+    A stack used in between and empty again goes on (`-x87`; `-x87save`, a landing that is a function).
 - **Traps by name**: "a jump into a frame that is gone" when the stack pointer is of a frame below the live one, or when the mark is still set at the program's start or a thread's. C leaves such a jump undefined (C23
   7.13.2.1); the processor runs on. A limit: the frames of two stacks are compared by their addresses alone, so a legal jump traps so where the handlers' stack is an array in a frame above the landing's
   and the landing's function runs on both stacks (a reading's finding, 12-23). Another: `sigsetjmp` with the mask in a program that installs no handler, as

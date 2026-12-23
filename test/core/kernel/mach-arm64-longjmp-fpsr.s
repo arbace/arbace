@@ -15,10 +15,11 @@ _start:	adrp	x0, buf
 	cmp	w2, #1
 	b.ne	2f
 	bl	mid
-	brk	#1
+	mov	x0, #99			// never come to; no reader of x9
+	b	3f
 2:	mrs	x10, fpsr
 	add	x0, x10, x9, lsl #4
-	mov	x8, #93
+3:	mov	x8, #93
 	svc	#0
 	brk	#1
 	.size	_start, .-_start
@@ -51,7 +52,7 @@ longjmp:	ldp	x29, x30, [x0, #80]
 	ldr	x2, [x0, #104]
 	mov	sp, x2
 	mov	w0, w1
-	br	x30
+	ret				// not br, as musl's: that is handed every register, and x9 would be read there
 	.size	longjmp, .-longjmp
 
 	.bss

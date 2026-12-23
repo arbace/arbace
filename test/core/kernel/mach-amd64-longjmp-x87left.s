@@ -1,5 +1,5 @@
 # amd64 on the flat dialect (doc/core/SPEC.md §44.14): a function between the two is left with a value on the x87 stack, which longjmp does not restore: at
-# the landing the top is another register than what follows was lowered for, a trap by name (the processor goes on, one register deeper)
+# the landing the top would be another register than what follows was lowered for. longjmp's jump traps by name (the processor goes on, one register deeper)
 # exit: 4
 	.text
 	.globl	_start
