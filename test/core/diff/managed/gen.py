@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Random programs in the managed languages, each fixed by its language's definition (doc/core/SPEC.md §32.60).
 
-Usage: python3 -I gen.py --lang scheme|ocaml|python|js|haskell [--out FILE] [--counts FILE] [--no-extra] SEED|LO-HI...
+Usage: python3 -I gen.py --lang scheme|ocaml|python|js|haskell [--out FILE] [--counts FILE] [--no-extra] [--more] SEED|LO-HI...
 
 One program a seed, all of a call in one file; a line of its output begins with its seed. The program is made as a small typed tree
 (tree.py), the same for every language but for its literals and what only the language has (the extras), and printed by the
-language's printer (print_LANG.py). --counts: the features' counts over the programs, a line each.
+language's printer (print_LANG.py). --more: other programs, whose extras are the second part's (more.py, more_LANG.py) and stand
+more often; a seed without it makes what it made before there was a second part. --counts: the features' counts over the programs, a line each.
 """
 import collections
 import importlib.util
@@ -33,7 +34,7 @@ def seeds(args):
 
 def main(argv):
     opt, rest = {"--lang": None, "--out": None, "--counts": None}, []
-    extra = True
+    extra, more = True, False
     i = 0
     while i < len(argv):
         if argv[i] in opt:
@@ -41,19 +42,24 @@ def main(argv):
             i += 1
         elif argv[i] == "--no-extra":
             extra = False
+        elif argv[i] == "--more":
+            more = True
         else:
             rest.append(argv[i])
         i += 1
     tree = load("tree")
     p = load("print_" + opt["--lang"])
+    if more:
+        q = load("more_" + opt["--lang"])
+        ex, prelude = load("more").load(q), getattr(q, "PRELUDE", "")
     counts, texts = collections.Counter(), []
     for s in seeds(rest):
-        g = tree.Gen(s, opt["--lang"], p.EXTRAS if extra else [])
+        g = tree.Gen(s, opt["--lang"], (ex if more else p.EXTRAS) if extra else [], more)
         prog = g.program()
         for k, n in g.count.items():
             counts[k] += 1
         texts.append(p.Printer(prog).text())
-    text = p.file(texts, [int(s) for s in seeds(rest)])
+    text = p.file(([prelude] if more and prelude else []) + texts, [int(s) for s in seeds(rest)])
     if opt["--out"]:
         with open(opt["--out"], "w") as f:
             f.write(text)
