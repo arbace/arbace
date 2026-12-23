@@ -2025,8 +2025,9 @@ the same table, so the two paths agree.
   M2; queue 869): each unit's functions of external linkage, its static functions, called or not, its objects' initializers,
   and what those reach of the functions gcc emits only when reached (below). The references are the builder's `fn-id`s: a
   call by name, an address taken, a weak declaration's reference, an alias's target. A declaration nothing
-  uses names nothing; a call through a pointer names nothing. musl's own references are not asked. musl leaves some functions undefined (`__libc_calloc`, which atexit.c calls past 32
-  handlers), and only paths these programs never take call them.
+  uses names nothing; a call through a pointer names nothing. musl's own references are not asked: those nothing defines are the natives' (the system calls' stubs,
+  `setjmp`, fenv). (`__libc_calloc`, which atexit.c calls past 32 handlers, was one until llvm-left-1223: libc_calloc.c includes
+  calloc.c, and musl's index did not read an included source's definitions, so the 33rd handler faulted.)
 - **The static functions gcc -O0 emits** (queue 869, read in gcc 15.2's source and seen in its output, test/c/static-kept/README.md:
   s01, a plain static function nothing calls, is in the object, and the link fails on its undefined `roundeven`; s02, the same
   function `static inline`, is not, and the program links). Without optimization, `finalize_function` (gcc/cgraphunit.cc:488-501)
