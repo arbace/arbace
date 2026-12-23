@@ -1721,14 +1721,14 @@
                 (set! evalDirect (Compiler$Evaluator/directOk method))
                 (set! evalPtypes (.getParameterTypes method)))
               (if evalDirect
-                  (Compiler$Evaluator/invokeResolved method evalPtypes t vs)
+                  (Compiler$Evaluator/invokeResolved method evalPtypes t vs (Compiler$Evaluator/unchecked f))
                   (do
                     (when (nil? ms)
                       (set! ms (LinkedList.))
                       (.add ms method)
                       (set! evalMethods ms))
                     (Reflector/invokeMatchingMethod methodName ms t
-                                                    (Compiler$Evaluator/typedArgs evalPtypes vs)))))
+                                                    (Compiler$Evaluator/typedArgs evalPtypes vs (Compiler$Evaluator/unchecked f))))))
           (some? qualifyingClass)
             (Reflector/invokeInstanceMethodOfClass t qualifyingClass methodName vs)
           :else (Reflector/invokeInstanceMethod t methodName vs)))))
@@ -1899,14 +1899,14 @@
                 (set! evalDirect (Compiler$Evaluator/directOk method))
                 (set! evalPtypes ps))
               (if evalDirect
-                  (Compiler$Evaluator/invokeResolved method ps nil vs)
+                  (Compiler$Evaluator/invokeResolved method ps nil vs (Compiler$Evaluator/unchecked f))
                   (let [^:mutable ms evalMethods]
                     (when (nil? ms)
                       (set! ms (LinkedList.))
                       (.add ms method)
                       (set! evalMethods ms))
                     (Reflector/invokeMatchingMethod methodName ms nil
-                                                    (Compiler$Evaluator/typedArgs ps vs)))))
+                                                    (Compiler$Evaluator/typedArgs ps vs (Compiler$Evaluator/unchecked f))))))
             (Reflector/invokeStaticMethod c methodName vs)))))
 
   (defclass ^:static UnresolvedVarExpr
@@ -2465,7 +2465,7 @@
                         (.getConstructor dc (.getParameterTypes ctor)))]
               (try
                 (.newInstance k (Reflector/boxArgs (.getParameterTypes k)
-                                                   (Compiler$Evaluator/typedArgs (.getParameterTypes k) vs)))
+                                                   (Compiler$Evaluator/typedArgs (.getParameterTypes k) vs (Compiler$Evaluator/unchecked f))))
                 (catch Exception e
                   (throw (Util/sneakyThrow (Compiler$Evaluator/unwrap e))))))
             (Reflector/invokeConstructor dc vs)))))
@@ -3084,6 +3084,32 @@
     (method ^:public evalIn [this ^Compiler$Frame f]
       (if (.isInstance (Compiler$Evaluator/destub c) (.evalIn expr f)) RT/T RT/F)))
 
+  ;; the argument arg of a call, for a parameter of primitive type p: its value as the JVM's
+  ;; compiled call passes it (Evaluator.param), boxed
+  (defclass ^:static ParamExpr
+    :implements [Expr]
+
+    (field ^:public ^:final ^Expr arg)
+
+    (field ^:public ^:final ^Class p)
+
+    (field ^:public ^:final ^boolean unchecked)
+
+    (constructor ^:public [this ^Expr arg ^Class p ^boolean unchecked]
+      (set! (.-arg this) arg)
+      (set! (.-p this) p)
+      (set! (.-unchecked this) unchecked))
+
+    (method ^:public eval [this] (Compiler$Evaluator/param p (.eval arg) unchecked))
+
+    (method ^:public evalIn [this ^Compiler$Frame f]
+      (Compiler$Evaluator/param p (.evalIn arg f) unchecked))
+
+    (method ^:public hasJavaClass ^boolean [this] false)
+
+    (method ^:public getJavaClass ^Class [this]
+      (throw (IllegalArgumentException. "an argument converted has no Java class"))))
+
   (defclass ^:static InvokeExpr
     :implements [Expr]
 
@@ -3104,6 +3130,42 @@
     (field ^:public ^boolean isProtocol false)
 
     (field ^:public ^boolean isDirect false)
+
+    ;; the primitive types of the called fn's parameters, by its var's arglist (nil: none is
+    ;; primitive), as Clojure's .invokePrim takes them: the call converts its arguments, by its
+    ;; own unit's *unchecked-math* (CLJE-19, SPEC.md §33.15). None at C.EVAL, as on the JVM
+    (field ^:public ^Class/1 argPrims)
+
+    ;; the ^long and ^double parameters of arglist, by position, or nil when it has none or is
+    ;; one of more than four, which Clojure refuses and the evaluator takes without them
+    (method ^:static primParams ^Class/1 [^IPersistentVector arglist]
+      (let [n (.count arglist)
+            ps (new Class/1 n)
+            ^:mutable any false]
+        (when (<= n 4)
+          (loop [^int i 0]
+            (when (< i n)
+              (let [t (arbace.lang.Compiler/tagOf (.nth arglist i))
+                    c (when (instance? Symbol t) (arbace.lang.Compiler/primClass (cast Symbol t)))]
+                (when (or (identical? c Long/TYPE) (identical? c Double/TYPE))
+                  (aset ps i c)
+                  (set! any true)))
+              (recur (unchecked-inc-int i)))))
+        (if any ps nil)))
+
+    ;; this call with each argument that is not of its primitive parameter's type converted
+    ;; (ParamExpr), for a method of a unit analyzed under *unchecked-math* or not
+    (method converted ^InvokeExpr [this ^boolean unchecked]
+      (let [^:mutable ^IPersistentVector as PersistentVector/EMPTY]
+        (loop [^int i 0]
+          (when (< i (.count args))
+            (let [a (cast Expr (.nth args i))
+                  p (aget argPrims i)]
+              (set! as (.cons as (if (or (nil? p) (identical? p (arbace.lang.Compiler/maybePrimitiveType a)))
+                                     a
+                                     (ParamExpr. a p unchecked)))))
+            (recur (unchecked-inc-int i))))
+        (InvokeExpr. source line column nil fexpr as tailPosition)))
 
     (field ^:public ^int siteIndex -1)
 
@@ -3210,7 +3272,8 @@
       jc)
 
     (method ^:public ^:static parse ^Expr [^:mutable ^C context ^ISeq form]
-      (let [tailPosition (arbace.lang.Compiler/inTailCall context)]
+      (let [tailPosition (arbace.lang.Compiler/inTailCall context)
+            ^:mutable ^Class/1 prims nil]
         (when-not (identical? context C/EVAL) (set! context C/EXPRESSION))
         (let [fexpr (arbace.lang.Compiler/analyze context (.first form))]
           (when (and (and (instance? VarExpr fexpr) (.equals (.-var (cast VarExpr fexpr)) INSTANCE))
@@ -3243,6 +3306,7 @@
                               ;; primitive interface (Q1 (a)): (RT/longCast (f args)), the inner call
                               ;; marked so that it stays a plain invoke
                               primCast (FnMethod/primReturnCast args)]
+                          (set! prims (InvokeExpr/primParams args))
                           (when (some? primc)
                             (return
                               (arbace.lang.Compiler/analyze
@@ -3312,13 +3376,15 @@
                                              tailPosition
                                              args))
                   :else
-                    (InvokeExpr. (cast String (.deref SOURCE))
-                                 (arbace.lang.Compiler/lineDeref)
-                                 (arbace.lang.Compiler/columnDeref)
-                                 (arbace.lang.Compiler/tagOf form)
-                                 fexpr
-                                 args
-                                 tailPosition)))))))
+                    (let [e (InvokeExpr. (cast String (.deref SOURCE))
+                                         (arbace.lang.Compiler/lineDeref)
+                                         (arbace.lang.Compiler/columnDeref)
+                                         (arbace.lang.Compiler/tagOf form)
+                                         fexpr
+                                         args
+                                         tailPosition)]
+                      (when-not (.-isProtocol e) (set! (.-argPrims e) prims))
+                      e)))))))
 
     (method ^:private ^:static toHostExpr ^Expr [^QualifiedMethodExpr qmexpr ^String source
                                                  ^int line ^int column ^Symbol tag
@@ -3374,7 +3440,7 @@
 
     (method ^:public evalIn [this ^Compiler$Frame f]
       (let [fv (cast IFn (.evalIn fexpr f))
-            as args
+            as (if (nil? argPrims) args (.-args (.converted this (Compiler$Evaluator/unchecked f))))
             n (.count as)]
         (Compiler$Evaluator/at f line source)
         (switch n
@@ -3658,6 +3724,9 @@
       ;; the namespace the fn or type is analyzed in: its methods are compiled to closures in it
       ;; (CodeRun.cmethod), so that their tags name its imports, as the JVM emits them at analysis
       (set! evalNs (cast Namespace (.deref RT/CURRENT_NS)))
+      ;; as the JVM's compile reads *unchecked-math* when it emits the methods (SPEC.md §33.15)
+      (set! evalUnchecked (RT/booleanCast (.deref RT/UNCHECKED_MATH)))
+      (.checkRecurs this)
       ;; the closed-over locals as the constructor call loads them (ObjExpr.emit), made here as
       ;; the JVM's compile makes them: their LocalBindingExprs take part in locals clearing (a
       ;; site that is the last use of a local in the creating method clears it, and a later
@@ -3725,6 +3794,29 @@
     (field ^:public ^String evalSource)
 
     (field ^:public ^Namespace evalNs)
+
+    ;; whether the unit it is in was analyzed under *unchecked-math*: how its methods convert an
+    ;; argument for a primitive parameter
+    (field ^:public ^boolean evalUnchecked)
+
+    ;; the recurs of its methods, those of a loop's analysis given up taken out (LetExpr's parse)
+    (field ^{:tag (java.util.ArrayList RecurExpr)} evalRecurs)
+
+    (method addRecur ^void [this ^RecurExpr r]
+      (when (nil? evalRecurs) (set! evalRecurs (java.util.ArrayList.)))
+      (.add evalRecurs r))
+
+    (method recurCount ^int [this] (if (nil? evalRecurs) 0 (.size evalRecurs)))
+
+    (method dropRecurs ^void [this ^int n]
+      (while (> (.recurCount this) n)
+        (.remove evalRecurs (unchecked-dec-int (.recurCount this)))))
+
+    (method checkRecurs ^void [this]
+      (loop [^int i 0]
+        (when (< i (.recurCount this))
+          (.check (cast RecurExpr (.get evalRecurs i)))
+          (recur (unchecked-inc-int i)))))
 
     (field ^:public ^int evalMaxFixed)
 
@@ -4396,6 +4488,7 @@
                   (let [method (cast ObjMethod (.deref METHOD))
                         backupMethodLocals (.-locals method)
                         backupMethodIndexLocals (.-indexlocals method)
+                        recurs (.recurCount (.-objx method))
                         ^:mutable ^IPersistentVector recurMismatches PersistentVector/EMPTY]
                     (loop [^int i 0]
                       (when (< i (unchecked-divide-int (.count bindings) 2))
@@ -4409,6 +4502,7 @@
                                                         (.deref NEXT_LOCAL_NUM))]
                         (set! (.-locals method) backupMethodLocals)
                         (set! (.-indexlocals method) backupMethodIndexLocals)
+                        (.dropRecurs (.-objx method) recurs)
                         (let [looproot (PathNode. PATHTYPE/PATH (cast PathNode (.get CLEAR_PATH)))
                               clearroot (PathNode. PATHTYPE/PATH looproot)
                               clearpath (PathNode. PATHTYPE/PATH looproot)]
@@ -4681,7 +4775,37 @@
                                     (recur (unchecked-inc-int i))))
                               (recur (unchecked-inc-int i))))
                         (recur (unchecked-inc-int i))))))
-              (RecurExpr. loopLocals args line column source))))))
+              (let [r (RecurExpr. loopLocals args line column source)]
+                (.addRecur (.-objx method) r)
+                r))))))
+
+    ;; what the JVM's compiler refuses when it emits a recur (RecurExpr.emit): a value whose type
+    ;; is not the primitive local's, nor one it converts. Asked when the methods of the fn or type
+    ;; are analyzed (ObjExpr.compile), as there
+    (method check ^void [this]
+      (loop [^int i 0]
+        (when (< i (.count loopLocals))
+          (let [lb (cast LocalBinding (.nth loopLocals i))
+                primc (.getPrimitiveType lb)]
+            (when (some? primc)
+              (let [arg (cast Expr (.nth args i))]
+                (when-not (RecurExpr/converts primc (arbace.lang.Compiler/maybePrimitiveType arg))
+                  (throw (IllegalArgumentException.
+                           (java-str " recur arg for primitive local: "
+                                     (.-name lb)
+                                     " is not matching primitive, had: "
+                                     (if (.hasJavaClass arg) (.getName (.getJavaClass arg)) "Object")
+                                     ", needed: "
+                                     (.getName primc))))))))
+          (recur (unchecked-inc-int i)))))
+
+    ;; whether a value of primitive type pc (nil: none) is stored in a local of primitive type p
+    (method ^:static converts ^boolean [^Class p ^Class pc]
+      (or (identical? pc p)
+          (and (identical? p Long/TYPE) (identical? pc Integer/TYPE))
+          (and (identical? p Double/TYPE) (identical? pc Float/TYPE))
+          (and (identical? p Integer/TYPE) (identical? pc Long/TYPE))
+          (and (identical? p Float/TYPE) (identical? pc Double/TYPE))))
 
     (method ^:public canEmitPrimitive ^boolean [this] true)
 
@@ -10982,8 +11106,8 @@
     ;; types and boxArgs' copy of the arguments (m's class is public: EVAL-NOTES.md, "The
     ;; suite's last failures")
     (method ^:public ^:static invokeResolved [^java.lang.reflect.Method m ^Class/1 ps target
-                                              ^Object/1 vs]
-      (Reflector/prepRet (.getReturnType m) (Evaluator/invokeDirect m target (Evaluator/typedArgs ps vs))))
+                                              ^Object/1 vs ^boolean unchecked]
+      (Reflector/prepRet (.getReturnType m) (Evaluator/invokeDirect m target (Evaluator/typedArgs ps vs unchecked))))
 
     ;; whether the hinted calls of m may take invokeResolved's path (Reflector otherwise
     ;; looks for an accessible base's method)
@@ -11143,37 +11267,57 @@
         (identical? c Float/TYPE) (if (instance? Float v) v (Float/valueOf (RT/floatCast v)))
         :else v))
 
+    (method ^:static anyPrimitive ^boolean [^Class/1 ps]
+      (loop [^int i 0]
+        (cond
+          (>= i (alength ps)) false
+          (.isPrimitive (aget ps i)) true
+          :else (recur (unchecked-inc-int i)))))
+
+    ;; whether frame f's unit was analyzed under *unchecked-math*; without a frame (a form
+    ;; evaluated at the top level), whether it is now
+    (method ^:public ^:static unchecked ^boolean [^Frame f]
+      (if (nil? f) (RT/booleanCast (.deref RT/UNCHECKED_MATH)) (.-evalUnchecked (.-objx f))))
+
+    ;; the boxed value v for a parameter of primitive type p, boxed as p (HostExpr.emitUnboxArg):
+    ;; a boolean's or a char's box cast to its class, any other cast to Number, so that a
+    ;; Character is no number there, and converted by RT's checked casts, or under
+    ;; *unchecked-math* its unchecked ones
+    (method ^:public ^:static param [^Class p v ^boolean unchecked]
+      (when (nil? v) (throw (NullPointerException.)))
+      (cond
+        (identical? p Boolean/TYPE) (cast Boolean v)
+        (identical? p Character/TYPE) (cast Character v)
+        :else
+          (let [^Object n (cast Number v)]
+            (cond
+              (identical? p Long/TYPE)
+                (if (instance? Long v) v (Long/valueOf (if unchecked (^[Object] RT/uncheckedLongCast n) (^[Object] RT/longCast n))))
+              (identical? p Double/TYPE)
+                (if (instance? Double v) v (Double/valueOf (if unchecked (^[Object] RT/uncheckedDoubleCast n) (^[Object] RT/doubleCast n))))
+              (identical? p Integer/TYPE)
+                (Integer/valueOf (if unchecked (^[Object] RT/uncheckedIntCast n) (^[Object] RT/intCast n)))
+              (identical? p Float/TYPE)
+                (Float/valueOf (if unchecked (^[Object] RT/uncheckedFloatCast n) (^[Object] RT/floatCast n)))
+              (identical? p Short/TYPE)
+                (Short/valueOf (if unchecked (^[Object] RT/uncheckedShortCast n) (^[Object] RT/shortCast n)))
+              (identical? p Byte/TYPE)
+                (Byte/valueOf (if unchecked (^[Object] RT/uncheckedByteCast n) (^[Object] RT/byteCast n)))
+              :else n))))
+
     ;; the arguments of a resolved method or constructor as the compiled call passes them
     ;; (MethodExpr.emitTypedArgs, HostExpr.emitUnboxArg): a primitive parameter's argument
-    ;; cast to Number (Boolean, Character) and converted by RT's checked casts, a reference
+    ;; converted (param), a reference
     ;; parameter's cast to its class (a fn passed for a functional interface adapted by
     ;; Reflector.boxArg, as the compiled call adapts it): ClassCastException and
-    ;; NullPointerException as compiled code throws them; ready for the method's invoker. (*unchecked-math*'s unchecked casts are not distinguished: EVAL-NOTES.md.)
-    (method ^:public ^:static typedArgs ^Object/1 [^Class/1 ps ^Object/1 vs]
+    ;; NullPointerException as compiled code throws them; ready for the method's invoker
+    (method ^:public ^:static typedArgs ^Object/1 [^Class/1 ps ^Object/1 vs ^boolean unchecked]
       (loop [^int i 0]
         (when (and (< i (alength ps)) (< i (alength vs)))
           (let [p (aget ps i)
                 v (aget vs i)]
             (cond
-              (.isPrimitive p)
-                (do
-                  (when (nil? v) (throw (NullPointerException.)))
-                  (aset vs i
-                        (cond
-                          (identical? p Boolean/TYPE) (cast Boolean v)
-                          (identical? p Character/TYPE) (cast Character v)
-                          :else (let [n (if (instance? Character v)
-                                            ;; a primitive char the bytecode widens
-                                            (Integer/valueOf (int (.charValue (cast Character v))))
-                                            (cast Number v))]
-                                  (cond
-                                    (identical? p Integer/TYPE) (Integer/valueOf (RT/intCast n))
-                                    (identical? p Long/TYPE) (Long/valueOf (RT/longCast n))
-                                    (identical? p Double/TYPE) (Double/valueOf (RT/doubleCast n))
-                                    (identical? p Float/TYPE) (Float/valueOf (RT/floatCast n))
-                                    (identical? p Short/TYPE) (Short/valueOf (RT/shortCast n))
-                                    (identical? p Byte/TYPE) (Byte/valueOf (RT/byteCast n))
-                                    :else n)))))
+              (.isPrimitive p) (aset vs i (Evaluator/param p v unchecked))
               ;; a fn for a functional interface (FISupport's test, as the compiled call
               ;; adapts it); another interface is a checkcast
               (and (instance? IFn v) (.isInterface p) (not (.isInstance p v))
@@ -11518,6 +11662,20 @@
           (Dyn/defineCtor c (cast Class/1 (^[Object/1 int int] Arrays/copyOfRange ps 0 (unchecked-subtract-int n 2)))
                           (new Object/1 [(Integer/valueOf 0) (Integer/valueOf 0)])))))
 
+    ;; v cast to the box class of primitive type p, never nil: how a record's create unboxes a
+    ;; field's value, converting none (ObjExpr.emitStatics)
+    (method ^:static boxOf [^Class p v]
+      (when (nil? v) (throw (NullPointerException.)))
+      (cond
+        (identical? p Long/TYPE) (cast Long v)
+        (identical? p Double/TYPE) (cast Double v)
+        (identical? p Integer/TYPE) (cast Integer v)
+        (identical? p Float/TYPE) (cast Float v)
+        (identical? p Short/TYPE) (cast Short v)
+        (identical? p Byte/TYPE) (cast Byte v)
+        (identical? p Character/TYPE) (cast Character v)
+        :else (cast Boolean v)))
+
     ;; a record's create(IPersistentMap): the basis fields taken from m, the rest its extmap
     ;; (ObjExpr.emitStatics)
     (method ^:static create [^Class c ^IPersistentVector basis ^LocalBinding/1 bs
@@ -11528,7 +11686,9 @@
         (loop [^int i 0]
           (when (< i n)
             (let [k (Keyword/intern (.-name (cast Symbol (.nth basis i))))]
-              (aset vs i (Evaluator/prim (.getPrimitiveType (aget bs i)) (.valAt m k)))
+              (aset vs i (let [p (.getPrimitiveType (aget bs i))
+                                v (.valAt m k)]
+                            (if (nil? p) v (Evaluator/boxOf p v))))
               (set! rest (.without rest k)))
             (recur (unchecked-inc-int i))))
         (aset vs n nil)
@@ -12272,6 +12432,8 @@
     (field ^:public ^Expr bodyExpr)
     (field ^:public ^ObjMethod method)
     (field ^:public ^ObjExpr objx)
+    ;; objx.evalUnchecked: how bind converts an argument for a primitive parameter
+    (field ^:public ^boolean unchecked)
     ;; the frame's slots and prims (0: none)
     (field ^:public ^int nslots)
     (field ^:public ^int nprims)
@@ -12279,7 +12441,7 @@
     (field ^:public ^boolean selfSlot)
     (field ^:public ^boolean compat)
     ;; per parameter (a fn's required ones, a deftype method's): its slot or prims index, and
-    ;; its kind: 0 stored as is, 1 converted by Evaluator.prim(pclass), 2 a long in prims,
+    ;; its kind: 0 stored as is, 1 converted by Evaluator.param(pclass), 2 a long in prims,
     ;; 3 a double in prims
     (field ^:public ^int/1 pidx)
     (field ^:public ^int/1 pkind)
@@ -12457,9 +12619,9 @@
             j (aget (.-pidx cm) i)]
         (cond
           (== k 0) (aset (.-slots f) j v)
-          (== k 1) (aset (.-slots f) j (Evaluator/prim (aget (.-pclass cm) i) v))
-          (== k 2) (aset (.-prims f) j (CodeRun/toLong v))
-          :else (aset (.-prims f) j (Double/doubleToRawLongBits (CodeRun/toDouble v))))))
+          (== k 1) (aset (.-slots f) j (Evaluator/param (aget (.-pclass cm) i) v (.-unchecked cm)))
+          (== k 2) (aset (.-prims f) j (CodeRun/unboxLong v (.-unchecked cm)))
+          :else (aset (.-prims f) j (Double/doubleToRawLongBits (CodeRun/unboxDouble v (.-unchecked cm)))))))
 
     ;; the evaluator's yield (doc/go/BOX-NOTES.md, S1; arbace-2026's BOX-SURVEY R2): counted at every
     ;; method run and every recur, a runtime.Gosched every 65,536 on TamaGo, which has no
@@ -12521,7 +12683,7 @@
         (== k 3) (Double/valueOf (.doubleValue (cast Number v)))
         :else v))
 
-    ;; a long parameter or recur value from a boxed one (Evaluator.prim of long)
+    ;; a long recur value from a boxed one (Evaluator.prim of long)
     (method ^:public ^:static toLong ^long [v]
       (cond
         (instance? Long v) (.longValue (cast Long v))
@@ -12534,46 +12696,41 @@
         (instance? Character v) (double (.charValue (cast Character v)))
         :else (^[Object] RT/doubleCast v)))
 
-    ;; an argument for a primitive parameter as the compiled call unboxes it
-    ;; (Evaluator.typedArgs: HostExpr.emitUnboxArg, a primitive char widened)
-    (method ^:public ^:static unboxLong ^long [v]
-      (when (nil? v) (throw (NullPointerException.)))
-      (if (instance? Character v)
-          (long (.charValue (cast Character v)))
-          (^[Object] RT/longCast (cast Number v))))
+    ;; an argument for a primitive parameter as the compiled call unboxes it (Evaluator.param:
+    ;; HostExpr.emitUnboxArg), by RT's casts of a Number, unchecked under *unchecked-math*
+    (method ^:public ^:static unboxLong ^long [v ^boolean unchecked]
+      (cond
+        (instance? Long v) (.longValue (cast Long v))
+        unchecked (^[Object] RT/uncheckedLongCast (CodeRun/num v))
+        :else (^[Object] RT/longCast (CodeRun/num v))))
 
-    (method ^:public ^:static unboxInt ^int [v]
-      (when (nil? v) (throw (NullPointerException.)))
-      (if (instance? Character v)
-          (int (.charValue (cast Character v)))
-          (^[Object] RT/intCast (cast Number v))))
+    (method ^:public ^:static unboxInt ^int [v ^boolean unchecked]
+      (if unchecked (^[Object] RT/uncheckedIntCast (CodeRun/num v)) (^[Object] RT/intCast (CodeRun/num v))))
 
-    (method ^:public ^:static unboxDouble ^double [v]
-      (when (nil? v) (throw (NullPointerException.)))
-      (if (instance? Character v)
-          (double (.charValue (cast Character v)))
-          (^[Object] RT/doubleCast (cast Number v))))
+    (method ^:public ^:static unboxDouble ^double [v ^boolean unchecked]
+      (cond
+        (instance? Double v) (.doubleValue (cast Double v))
+        unchecked (^[Object] RT/uncheckedDoubleCast (CodeRun/num v))
+        :else (^[Object] RT/doubleCast (CodeRun/num v))))
 
     (method ^:public ^:static unboxBool ^boolean [v]
       (when (nil? v) (throw (NullPointerException.)))
       (.booleanValue (cast Boolean v)))
 
-    ;; the byte, short and float arguments (Evaluator.typedArgs: a Character as its code, else
-    ;; a Number, by RT's checked casts), widened; a char argument's code
+    ;; a value cast to Number (a Character is none), never nil
     (method ^:static num ^Number [v]
       (when (nil? v) (throw (NullPointerException.)))
-      (if (instance? Character v)
-          (Integer/valueOf (int (.charValue (cast Character v))))
-          (cast Number v)))
+      (cast Number v))
 
-    (method ^:public ^:static unboxByte ^long [v]
-      (^[Object] RT/byteCast (CodeRun/num v)))
+    ;; the byte, short and float arguments, widened; a char argument's code
+    (method ^:public ^:static unboxByte ^long [v ^boolean unchecked]
+      (if unchecked (^[Object] RT/uncheckedByteCast (CodeRun/num v)) (^[Object] RT/byteCast (CodeRun/num v))))
 
-    (method ^:public ^:static unboxShort ^long [v]
-      (^[Object] RT/shortCast (CodeRun/num v)))
+    (method ^:public ^:static unboxShort ^long [v ^boolean unchecked]
+      (if unchecked (^[Object] RT/uncheckedShortCast (CodeRun/num v)) (^[Object] RT/shortCast (CodeRun/num v))))
 
-    (method ^:public ^:static unboxFloat ^double [v]
-      (^[Object] RT/floatCast (CodeRun/num v)))
+    (method ^:public ^:static unboxFloat ^double [v ^boolean unchecked]
+      (if unchecked (^[Object] RT/uncheckedFloatCast (CodeRun/num v)) (^[Object] RT/floatCast (CodeRun/num v))))
 
     (method ^:public ^:static unboxChar ^long [v]
       (when (nil? v) (throw (NullPointerException.)))
@@ -12595,8 +12752,8 @@
 
     ;; the arguments of a resolved method or constructor as the compiled call passes them
     ;; (Evaluator.typedArgs, a fn for a functional interface adapted)
-    (method ^:public ^:static directArgs ^Object/1 [^Class/1 ps ^Object/1 vs]
-      (Evaluator/typedArgs ps vs))
+    (method ^:public ^:static directArgs ^Object/1 [^Class/1 ps ^Object/1 vs ^boolean unchecked]
+      (Evaluator/typedArgs ps vs unchecked))
 
     ;; a resolved method's list for Reflector.invokeMatchingMethod
     (method ^:public ^:static one ^List [^java.lang.reflect.Method m]
@@ -12608,10 +12765,10 @@
     ;; evaluated arguments vs: Evaluator.invokeResolved (its invoker directly) when direct
     ;; (Evaluator.directOk), else Reflector's, as the evaluator's evalIn calls it
     (method ^:public ^:static call [^java.lang.reflect.Method m ^Class/1 ps ^List ms
-                                    ^boolean direct target ^Object/1 vs]
+                                    ^boolean direct target ^Object/1 vs ^boolean unchecked]
       (if direct
-          (Evaluator/invokeResolved m ps target vs)
-          (Reflector/invokeMatchingMethod (.getName m) ms target (Evaluator/typedArgs ps vs))))
+          (Evaluator/invokeResolved m ps target vs unchecked)
+          (Reflector/invokeMatchingMethod (.getName m) ms target (Evaluator/typedArgs ps vs unchecked))))
 
     (method ^:public ^:static ^:native construct [^java.lang.reflect.Constructor k ^Object/1 args])
 
@@ -12668,6 +12825,7 @@
         (set! (.-bodyExpr cm) (.-body m))
         (set! (.-method cm) m)
         (set! (.-objx cm) objx)
+        (set! (.-unchecked cm) (.-evalUnchecked objx))
         (set! (.-compat cm) compat)
         (set! (.-selfSlot cm) (and isFn (not (.-canBeDirect objx))))
         ;; the parameters
@@ -12757,22 +12915,23 @@
       (let [c (.compile this e)
             k (arbace.lang.Compiler/maybePrimitiveType e)
             ks (or (identical? k Byte/TYPE) (identical? k Short/TYPE))
+            um (.-evalUnchecked objx)
             kl (or (identical? k Long/TYPE) (identical? k Integer/TYPE) ks)]
         (cond
-          (identical? p Long/TYPE) (if kl c (CodeUnbox. c 0))
+          (identical? p Long/TYPE) (if kl c (CodeUnbox. c 0 um))
           (identical? p Integer/TYPE)
             (cond
               (or (identical? k Integer/TYPE) ks) c
-              (identical? k Long/TYPE) (CodeL2I. c)
-              :else (CodeUnbox. c 1))
+              (identical? k Long/TYPE) (CodeL2I. c um)
+              :else (CodeUnbox. c 1 um))
           (identical? p Double/TYPE)
             (cond
               (or (identical? k Double/TYPE) (identical? k Float/TYPE)) c
               kl (CodeL2D. c)
-              :else (CodeUnbox. c 2))
-          (identical? p Boolean/TYPE) (if (identical? k Boolean/TYPE) c (CodeUnbox. c 3))
-          (identical? p Byte/TYPE) (if (identical? k Byte/TYPE) c (CodeUnbox. c 4))
-          (identical? p Short/TYPE) (if ks c (CodeUnbox. c 5))
+              :else (CodeUnbox. c 2 um))
+          (identical? p Boolean/TYPE) (if (identical? k Boolean/TYPE) c (CodeUnbox. c 3 um))
+          (identical? p Byte/TYPE) (if (identical? k Byte/TYPE) c (CodeUnbox. c 4 um))
+          (identical? p Short/TYPE) (if ks c (CodeUnbox. c 5 um))
           ;; a char's code: a direct call's own runLong (CompilerNodes.ae: a method returning a
           ;; char has the channel), else the boxed Character's
           (identical? p Character/TYPE)
@@ -12781,9 +12940,9 @@
                          (instance? CodeCall0 c) (instance? CodeCall1 c) (instance? CodeCall2 c)
                          (instance? CodeCall3 c)))
                 c
-                (CodeUnbox. c 6))
+                (CodeUnbox. c 6 um))
           (identical? p Float/TYPE)
-            (if (or (identical? k Float/TYPE) (identical? k Double/TYPE)) c (CodeUnbox. c 7))
+            (if (or (identical? k Float/TYPE) (identical? k Double/TYPE)) c (CodeUnbox. c 7 um))
           :else c)))
 
     ;; a recur value for a local stored as store kind k (storeKind): its natural channel
@@ -12799,8 +12958,14 @@
     ;; listed methods, invoke; the others here
     (method ^:public compile ^Code [this ^Expr e]
       (let [p (.compileProto this e)
-            c (if (some? p) p (CodeNodes/compile this e))]
+            c (if (some? p) p (CodeNodes/compile this (.convertArgs this e)))]
         (if (some? c) c (.compileOther this e))))
+
+    ;; e, a call of a fn whose arglist has primitive parameters with its arguments converted
+    (method convertArgs ^Expr [this ^Expr e]
+      (if (and (instance? InvokeExpr e) (some? (.-argPrims (cast InvokeExpr e))))
+          (.converted (cast InvokeExpr e) (.-evalUnchecked objx))
+          e))
 
     ;; a protocol fn's call of a protocol made at run time, of at most 3 arguments after the
     ;; target (CodeProto), else nil
@@ -12822,6 +12987,9 @@
     (method compileOther ^Code [this ^Expr e]
       (cond
         (instance? LocalBindingExpr e) (.localUse this (cast LocalBindingExpr e))
+        (instance? ParamExpr e)
+          (let [pe (cast ParamExpr e)]
+            (CodeParam. (.compile this (.-arg pe)) (.-p pe) (.-unchecked pe)))
         ;; a var's value: a dynamic var's binding or root (deref), another's root, as compiled
         ;; code reads it (getRawRoot: a var that is not dynamic has no binding, pushThreadBindings
         ;; refuses one)
@@ -12852,7 +13020,7 @@
                 t (.compile this (.-target me))
                 as (.compileAll this (.-args me))]
             (if (some? (.-method me))
-                (CodeHostInstance. t (.-method me) as (.-line me))
+                (CodeHostInstance. t (.-method me) as (.-line me) (.-evalUnchecked objx))
                 (CodeHostInstanceReflect. t (.-qualifyingClass me) (.-methodName me) as (.-line me))))
         (instance? LetExpr e) (.compileLet this (cast LetExpr e))
         (instance? RecurExpr e) (.compileRecur this (cast RecurExpr e))
@@ -12889,7 +13057,7 @@
         (instance? AssignExpr e) (.compileAssign this (cast AssignExpr e))
         (instance? NewExpr e)
           (let [ne (cast NewExpr e)]
-            (CodeHostNew. (.-c ne) (.-ctor ne) (.compileAll this (.-args ne))))
+            (CodeHostNew. (.-c ne) (.-ctor ne) (.compileAll this (.-args ne)) (.-evalUnchecked objx)))
         (instance? InstanceFieldExpr e)
           (let [fe (cast InstanceFieldExpr e)]
             (CodeHostField. fe (.compile this (.-target fe))))
@@ -12915,7 +13083,7 @@
       (let [m (.-method se)]
         (if (nil? m)
             (CodeHostStaticReflect. (.-c se) (.-methodName se) (.compileAll this (.-args se)) (.-line se))
-            (CodeHostStatic. m (.compileAll this (.-args se)) (.-line se)))))
+            (CodeHostStatic. m (.compileAll this (.-args se)) (.-line se) (.-evalUnchecked objx)))))
 
     (method compileLet ^Code [this ^LetExpr le]
       (let [bis (.-bindingInits le)
@@ -13170,30 +13338,53 @@
     :extends Code
     ;; a boxed argument for a primitive parameter (CodeCompiler.convert): mode 0 a long, 1 an
     ;; int, 2 a double, 3 a boolean, 4 a byte, 5 a short, 6 a char (runLong its code), 7 a
-    ;; float (runDouble)
+    ;; float (runDouble); unchecked: the unit was analyzed under *unchecked-math*
     (field ^:public ^:final ^Code c)
     (field ^:public ^:final ^int mode)
-    (constructor ^:public [this ^Code c ^int mode] (set! (.-c this) c) (set! (.-mode this) mode))
+    (field ^:public ^:final ^boolean unchecked)
+    (constructor ^:public [this ^Code c ^int mode ^boolean unchecked]
+      (set! (.-c this) c)
+      (set! (.-mode this) mode)
+      (set! (.-unchecked this) unchecked))
     (method ^:public run [this ^Frame f] (.run c f))
     (method ^:public runLong ^long [this ^Frame f]
       (cond
-        (== mode 1) (CodeRun/unboxInt (.run c f))
-        (== mode 4) (CodeRun/unboxByte (.run c f))
-        (== mode 5) (CodeRun/unboxShort (.run c f))
+        (== mode 1) (CodeRun/unboxInt (.run c f) unchecked)
+        (== mode 4) (CodeRun/unboxByte (.run c f) unchecked)
+        (== mode 5) (CodeRun/unboxShort (.run c f) unchecked)
         (== mode 6) (CodeRun/unboxChar (.run c f))
-        :else (CodeRun/unboxLong (.run c f))))
+        :else (CodeRun/unboxLong (.run c f) unchecked)))
     (method ^:public runDouble ^double [this ^Frame f]
       (if (== mode 7)
-          (CodeRun/unboxFloat (.run c f))
-          (CodeRun/unboxDouble (.run c f))))
+          (CodeRun/unboxFloat (.run c f) unchecked)
+          (CodeRun/unboxDouble (.run c f) unchecked)))
     (method ^:public runBool ^boolean [this ^Frame f] (CodeRun/unboxBool (.run c f))))
+
+  ;; the argument c of a call of a fn whose arglist has a parameter of primitive type p there
+  ;; (InvokeExpr.converted), boxed
+  (defclass ^:public ^:static CodeParam
+    :extends Code
+    (field ^:public ^:final ^Code c)
+    (field ^:public ^:final ^Class p)
+    (field ^:public ^:final ^boolean unchecked)
+    (constructor ^:public [this ^Code c ^Class p ^boolean unchecked]
+      (set! (.-c this) c)
+      (set! (.-p this) p)
+      (set! (.-unchecked this) unchecked))
+    (method ^:public run [this ^Frame f] (Evaluator/param p (.run c f) unchecked)))
 
   (defclass ^:public ^:static CodeL2I
     :extends Code
     (field ^:public ^:final ^Code c)
-    (constructor ^:public [this ^Code c] (set! (.-c this) c))
-    (method ^:public run [this ^Frame f] (Integer/valueOf (^[long] RT/intCast (.runLong c f))))
-    (method ^:public runLong ^long [this ^Frame f] (^[long] RT/intCast (.runLong c f))))
+    (field ^:public ^:final ^boolean unchecked)
+    (constructor ^:public [this ^Code c ^boolean unchecked]
+      (set! (.-c this) c)
+      (set! (.-unchecked this) unchecked))
+    (method ^:public run [this ^Frame f] (Integer/valueOf (int (.runLong this f))))
+    (method ^:public runLong ^long [this ^Frame f]
+      (if unchecked
+          (^[long] RT/uncheckedIntCast (.runLong c f))
+          (^[long] RT/intCast (.runLong c f)))))
 
   (defclass ^:public ^:static CodeL2D
     :extends Code
@@ -13901,17 +14092,21 @@
     ;; Evaluator.invokeResolved's path when the method's class is public, else Reflector's
     (field ^:public ^:final ^boolean direct)
     (field ^:public ^:final ^List ms)
-    (constructor ^:public [this ^java.lang.reflect.Method m ^Code/1 args ^int line]
+    ;; the unit was analyzed under *unchecked-math* (Evaluator.param)
+    (field ^:public ^:final ^boolean unchecked)
+    (constructor ^:public [this ^java.lang.reflect.Method m ^Code/1 args ^int line
+                           ^boolean unchecked]
       (set! (.-m this) m)
       (set! (.-ps this) (.getParameterTypes m))
       (set! (.-args this) args)
       (set! (.-line this) line)
+      (set! (.-unchecked this) unchecked)
       (set! (.-direct this) (Evaluator/directOk m))
       (set! (.-ms this) (CodeRun/one m)))
     (method ^:public run [this ^Frame f]
       (let [vs (CodeRun/argsOf args f)]
         (set! (.-line f) line)
-        (CodeRun/call m ps ms direct nil vs))))
+        (CodeRun/call m ps ms direct nil vs unchecked))))
 
   (defclass ^:public ^:static CodeHostStaticReflect
     :extends Code
@@ -13960,13 +14155,20 @@
     (field ^:public ^:final ^List ms)
     (field ^:public ^:final ^String key)
     (field ^:volatile ^CodeImplEntry/1 cache)
-    (constructor ^:public [this ^Code target ^java.lang.reflect.Method m ^Code/1 args ^int line]
+    ;; the unit was analyzed under *unchecked-math* (Evaluator.param)
+    (field ^:public ^:final ^boolean unchecked)
+    ;; a parameter is primitive
+    (field ^:public ^:final ^boolean prims)
+    (constructor ^:public [this ^Code target ^java.lang.reflect.Method m ^Code/1 args ^int line
+                           ^boolean unchecked]
       (set! (.-target this) target)
       (set! (.-m this) m)
       (set! (.-dc this) (.getDeclaringClass m))
       (set! (.-ps this) (.getParameterTypes m))
       (set! (.-args this) args)
       (set! (.-line this) line)
+      (set! (.-unchecked this) unchecked)
+      (set! (.-prims this) (Evaluator/anyPrimitive (.getParameterTypes m)))
       (set! (.-direct this) (Evaluator/directOk m))
       (set! (.-ms this) (CodeRun/one m))
       (set! (.-key this) (if (Evaluator/directOk m) (CodeImplEntry/key m) nil)))
@@ -13983,9 +14185,9 @@
               (set! i (.-impl e))))
           ;; a fn found: t is an instance of dc (CodeImplEntry.lookup), its checkcast passes
           (if (some? i)
-              (CodeImplEntry/call i t vs)
+              (CodeImplEntry/call i t (if prims (Evaluator/typedArgs ps vs unchecked) vs))
               (do (Evaluator/checkCast dc t)
-                  (CodeRun/call m ps ms direct t vs)))))))
+                  (CodeRun/call m ps ms direct t vs unchecked)))))))
 
   (defclass ^:public ^:static CodeHostInstanceReflect
     :extends Code
@@ -14222,10 +14424,14 @@
     (field ^:public ^:final ^boolean stub)
     (field ^:public ^:final ^boolean abstractClass)
     (field ^:public ^:final ^Class/1 ps)
-    (constructor ^:public [this ^Class c ^java.lang.reflect.Constructor ctor ^Code/1 args]
+    ;; the unit was analyzed under *unchecked-math* (Evaluator.param)
+    (field ^:public ^:final ^boolean unchecked)
+    (constructor ^:public [this ^Class c ^java.lang.reflect.Constructor ctor ^Code/1 args
+                           ^boolean unchecked]
       (set! (.-c this) c)
       (set! (.-ctor this) ctor)
       (set! (.-args this) args)
+      (set! (.-unchecked this) unchecked)
       (set! (.-stub this) (.startsWith (.getName c) COMPILE_STUB_PREFIX))
       (set! (.-abstractClass this) (and (some? ctor) (not stub)
                                    (java.lang.reflect.Modifier/isAbstract (.getModifiers c))))
@@ -14243,13 +14449,13 @@
                   (let [k (if (identical? dc c)
                               ctor
                               (.getConstructor dc (.getParameterTypes ctor)))]
-                    (CodeRun/construct k (CodeRun/directArgs (.getParameterTypes k) vs)))
+                    (CodeRun/construct k (CodeRun/directArgs (.getParameterTypes k) vs unchecked)))
                   (Reflector/invokeConstructor dc vs))))
           (do
             (when abstractClass (throw (InstantiationError. (.getName c))))
             (let [vs (CodeRun/argsOf args f)]
               (if (some? ctor)
-                  (CodeRun/construct ctor (CodeRun/directArgs ps vs))
+                  (CodeRun/construct ctor (CodeRun/directArgs ps vs unchecked))
                   (Reflector/invokeConstructor c vs)))))))
 
   (defclass ^:public ^:static CodeFI
