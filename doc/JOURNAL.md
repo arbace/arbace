@@ -1350,3 +1350,28 @@ Reviews by non-authors: A1 twice, A2 with A7 twice, A3 with A6 and A8, A5 twice.
 At the landing, amd64: asm-sample 244 judged, 0 failed, on the tree merged with main; before that merge libc.a whole, the compile check of 17 namespaces, asm-amd64-meaning (9,716 states, 0 differ, 26 controls), asm-flat's sample and asm-flat-amd64, 0 failed in each. Not run: x86i-check whole with --record, and arm64's meaning step on the Mac at this head (owed with the final proofs).
 
 Licenses: test/core/kernel/mach-amd64-musl.s holds the compiled bytes of seven of musl 1.2.6's functions, from the libc.a of Alpine's musl-dev 1.2.6-r7 (SHA-256 35ca98213a94cd3cb48d303ddfc6a784692fdcfc6c4eddf9823e7983f2b01cc8); LICENSE.md's musl section names the file, and Lynn Ochs's notice for qsort.
+
+## 2026-12-23 02:05 UTC: clj-left-3-1222 and store-summaries-design-1222 land
+
+- **clj-left-3-1222** (762ade1fb): pyi's words for two errors are CPython's: `f"{1:zz}"` says "Unknown format code 'z' for object of type 'int'", `int(1, 2, 3)` "int expected at most 2 arguments, got 3" (leftovers row 31). The texts were read in CPython 3.14.10's pinned source; the program was then run under the pinned CPython 3.14.10 here, its ten lines equal and its status 0. Ten rows of go/arbace/py/messages_own_test.ae, five of them failing before, two mutants caught. SPEC §19.3, §19.8 and §23.14 name OCaml's effects as the one exception to 704-1 (b), the user's ruling of 2026-12-22 21:29 UTC. pyi's own whole checks are owed with the final proofs.
+- **store-summaries-design-1222** (b2a054d4a): doc/core/STORE-SUMMARIES.md, a design with measurements for whole-program summaries of the unit store (CR6-S7 to S26); nothing is built. The user placed the building after the present goal: first the final proofs, then the store on, then this. Its main finding: with every function kept, C's stages still walk the unit again and again, so one index a run comes before the summaries. Its decisions (§8, SS-D1 to D5) are the user's, none ruled.
+
+## 2026-12-23 02:15 UTC: crs23-a4-1222 lands: class files on the core and back (CRS23 A4)
+
+A class file is read into one unit of the core and printed back to the same bytes (doc/core/SPEC.md §43, arbace.kernel.jvm, over repr/jvm's symbolic layer): each instruction an operation, jumps and exception tables by label, members by name, the producer's own choices (the constant pool's order, the bootstrap methods' numbers) kept as data. A method that has no form there (subroutines entered in ways a region cannot hold, a frame missing at a branch's target) is kept whole, by name and with its reason.
+
+- Measured by the author on the frozen jar of arbace-for-java-26-v4: 5,781 of 5,781 classes byte for byte, 24,565 methods as regions, 0 kept there. jvm-sample at the landed head: 223 judged, 0 failed (22 methods kept, 38 controls, 112 changed units).
+- The check of a unit (bin/core-kernel, the passes for a class file's unit, the judges) refuses by name what would print a class that lies: a missing key, a local past the frame, parameter attributes that no longer fit the descriptor. What it cannot see is listed in §43.3.
+- The passes ask the class file's check for a class file's unit alone: C's setjmp is a capture without a tag, which control's check refuses, and flat units keep the kernel's (§34.3).
+
+Reviewed twice by a non-author: the first review's findings and the second's three MEDIUM and four LOW are cured with rows, a mutant that had survived now fails. Decisions CRS23-A4-B1 to B5 are built as recommended, not ruled. Not run again after the review's cures: the jar's whole (one shard of 40 was, 145 of 145), passes-sample with its mutants; both owed with the final proofs. Evaluation of class files is A10, which lands next.
+
+## 2026-12-23 02:17 UTC: js-shim-cure-1222 lands: the page shim's silent members made real or refused
+
+The review of js-shim-881-1222 found members of the page's shim that answered without doing what they say. js-shim-cure-1222 (411e34c81) makes each real or refuses it by name, with rows that see it: test/core/kernel/js-run-shim-results.edn has four new rows (js/fs, node-api, node-rejection, wasm-api), each equal on jsi and on its compiled twin.
+
+Run here at the merge with main: bin/jsi shim --check 49 rows pass, 111 controls held; js-run-hosts 13 rows equal; page --check 5 pass, 18 controls, and its samples; wasm --check 113 rows pass, 8 controls (its record gains the row regexp-literals, which main's 3e9371b86 had added to the list and not to the record). bun --check was cut at my 50 minutes: 406 of its 407 rows pass, about 520 of its controls ran and held; it is owed whole with the final proofs.
+
+The one row that failed, own/bun-fetch-backpressure, failed on main's Bun too: at a load of 40 to 60 on 64 processors 4 of 5 runs of main's build and 3 of 5 of the branch's gave "2 connection". The program waited 60 ms from the request for a body that the origin writes in 40 turns; it now waits until the origin has written it, then the 60 ms. 20 of 20 runs pass at the same load, ten on each build.
+
+Decisions D1 to D8 of the branch's report are built as recommended, not ruled.
