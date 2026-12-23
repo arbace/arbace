@@ -26785,6 +26785,13 @@ What the lowering adds of the JVM's linking and its checks, each a meaning the o
 - **invokeinterface on a receiver not of the interface**: IncompatibleClassChangeError (a null one's NullPointerException first);
 - **a synchronized method** (ACC_SYNCHRONIZED, its flags alone): the receiver's or the class's monitor, entered before the body, exited
   at each return and when an exception leaves (JVMS 2.11.10);
+- **a package-private method's selection** (JVMS 5.4.5): a method overrides a package-private one only from its own run-time package,
+  or through an override in between that does, transitively (a public override in between makes it overridable again). javaklass's
+  table by key holds each key's latest declaration; where a class's superclass chain declares a key so that some declaration is not
+  overridden by the ones below it, the class keeps the selection for a call resolved to each declaration (`selections!`), and
+  arbace.kernel.java's virtual call takes it for the method the call resolves to (`jk/resolved`, `jk/select`). This is the Java
+  crop's core route too (its classes are javaklass's). Reflection's `Method.invoke` still selects by key (jrt's table of a class made
+  at run time, `ByKey`, stage 0's); A10's review, H3: `m1.A`'s `pk()` called on an `m1.q.B` with its own `pk()` gave `B.pk`;
 - **typeSwitch's int label** (`case 'a'` on a Character, `case 5` on a Byte or a Short): a Number matches by its `intValue`, a Character
   by its char, anything else not at all (jdk26u baf63fbe42, SwitchBootstraps.java, the Integer label's test), never an Integer equal
   alone (A10's review, H2: `case 'a'` on a Character fell to its type pattern);
@@ -26804,7 +26811,7 @@ Plain49, J; test/bytecode/check.ae's entries), whose results are the JDK's (test
 test/core/kernel/jvm_eval/ (`mon`: an exception out of a synchronized block, `locals`: the local a handler sees, `uninit`: an object of
 the world uninitialized across a branch; `kw`: the frozen compiler's KeywordInvokeSite and ReflectorCallSite sites; `a4-sync`, `a4-bools`,
 `a4-consts`, `a4-five`: A4's review's rows, a4r.ae's comment; `boxes`: a boolean, char, byte or short leaving the stack for a reference,
-box.ae's comment; `int-labels`: typeSwitch's int labels, sw.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
+box.ae's comment; `int-labels`: typeSwitch's int labels, sw.ae's comment; `pkg-private`: JVMS 5.4.5's selection, pk.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
 confirmed by the JDK on the main host (java 26, `-Xverify:all`) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
@@ -26822,6 +26829,7 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-bool-narrow` | a boolean narrowed by any bit, not the low one | a4-bools | `1,1,1` |
 | `jvm-box` | a boolean, char, byte or short handed to a reference as the stack's Integer (no box of its own) | boxes | `java.lang.Integer` |
 | `jvm-int-label` | typeSwitch's int label matched by an Integer equal alone | int-labels | `1,1,1,2,1,1,0,1,1,` |
+| `klass:pkg-private` | javaklass's selection: a package-private method overridden from any package | pkg-private | `B.pk,C.pk,B.pk,Q.pk,P.pk,B.pk,C.pk,B.pk,` |
 | `jvm-jar-calls` | one line of `--jar-calls`' output changed (case 37's) | jar-calls.edn (§49.6) | the case, 37 |
 
 ### 49.4 The judges on stage 0

@@ -61,7 +61,7 @@
 ;; interface's default methods not noted, klass:annotations no reflected attribute, klass:synthetic no lambda$m$N,
 ;; klass:republish a member's type a later form defines left Object, klass:permits no permitted subclasses, klass:enum-values
 ;; the enum's constants from another method, klass:serial-site a serializable lambda registered with its class, late, klass:serial-kind
-;; registered with another kind of implementation
+;; registered with another kind of implementation, klass:pkg-private a package-private method overridden from any package
 (def ^:private control (System/getenv "ARBACE_CORE_CONTROL"))
 (defn- ctl? [what] (= control (str "klass:" what)))
 
@@ -235,9 +235,69 @@
         ^java.lang.reflect.Method m (when c (or (try (.getMethod c nm ps) (catch NoSuchMethodException _ nil)) (own c)))]
     (boolean (and m (not (java.lang.reflect.Modifier/isAbstract (.getModifiers m)))))))
 
+;; JVMS 5.4.5 (A10's review, H3): a method overrides a package-private one only from the same run-time package, or through an
+;; override in between that does (transitively). The table by key (vtable) holds each key's latest declaration; for a key where
+;; a declaration of k's superclasses is not overridden so, the selection for a call resolved to each declaration is k's entry
+;; here: {Klass {KEY {RESOLVED-METH SELECTED-METH}}}, the keys of all in split-keys (a call of another key takes the table's).
+(def ^:private selects (java.util.Collections/synchronizedMap (java.util.WeakHashMap.)))
+(def ^:private split-keys (volatile! #{}))
+
+(def ^:private PUBLIC 0x0001)
+(def ^:private PROTECTED 0x0004)
+
+(defn- run-time-package ^String [^Compiler$CF$Klass k]
+  (let [n (str (.-iname k)) i (.lastIndexOf n "/")] (if (neg? i) "" (subs n 0 i))))
+
+(defn- overrides?
+  "Does m, declared in a subclass of x's class, override x directly (JVMS 5.4.5: x public or protected, or package-private
+  and of m's run-time package; the control klass:pkg-private: any)?"
+  [^Compiler$CF$Meth m ^Compiler$CF$Meth x]
+  (or (ctl? "pkg-private")
+      (has? (.-flags x) (bit-or PUBLIC PROTECTED))
+      (= (run-time-package (.-k m)) (run-time-package (.-k x)))))
+
+(defn- selections!
+  "k's selections where its table by key is not JVMS 5.4.5's (selects): for each key declared twice or more in k's superclass
+  chain, each declaration r's selection is the last declaration below r that overrides r or one of r's overriders."
+  [^Compiler$CF$Klass k]
+  (let [chain (reverse (take-while some? (iterate (fn [^Compiler$CF$Klass c] (.-sup c)) k)))
+        decls (fn [key] (keep (fn [^Compiler$CF$Klass c]
+                                (let [^Compiler$CF$Meth m (.get (.-methods c) key)]
+                                  (when (and m (not (has? (.-flags m) (bit-or STATIC PRIVATE)))) m)))
+                              chain))
+        ks (distinct (mapcat (fn [^Compiler$CF$Klass c] (keys (.-methods c))) chain))
+        t (into {} (for [key ks
+                         :let [ds (vec (decls key))]
+                         :when (> (count ds) 1)
+                         :let [sel (into {} (for [i (range (count ds))]
+                                              [(ds i) (loop [o [(ds i)] s (ds i) j (inc i)]
+                                                        (if (= j (count ds))
+                                                          s
+                                                          (let [m (ds j)]
+                                                            (if (some #(overrides? m %) o) (recur (conj o m) m (inc j)) (recur o s (inc j))))))]))]
+                         :when (some #(not (identical? % (peek ds))) (vals sel))]
+                     [key sel]))]
+    (when (seq t)
+      (.put selects k t)
+      (vswap! split-keys into (keys t)))))
+
+(defn resolved
+  "The method a call of key resolves to from crop class k, its own or a superclass's (JVMS 5.4.3.3), or nil."
+  ^Compiler$CF$Meth [^Compiler$CF$Klass k ^String key]
+  (loop [c k] (when c (or (.get (.-methods c) key) (recur (.-sup c))))))
+
+(defn select
+  "Crop class k's method of key for a call resolved to r: JVMS 5.4.5's selection (selects) where k has one for r, else k's
+  table's (vtable)."
+  ^Compiler$CF$Meth [^Compiler$CF$Klass k ^String key r]
+  (or (when (and r (contains? @split-keys key))
+        (some-> ^java.util.Map (.get selects k) (get key) (get r)))
+      (.virtual k key)))
+
 (defn- vtable!
   "k's virtual methods: its superclass's, its interfaces' where nothing better is there (an abstract method gives way to an
-  interface's, a default to a more specific interface's: JLS 8.4.8, 9.4.1.3), its own neither static nor private."
+  interface's, a default to a more specific interface's: JLS 8.4.8, 9.4.1.3), its own neither static nor private; and
+  where a package-private method is not overridden by key, the selections (selections!)."
   [cx ^Compiler$CF$Klass k]
   (let [vt (.-vtable k)
         wc (when-not (.-iface k) (or (.worldSuper k) Object))]
@@ -254,7 +314,8 @@
       (when-not (has? (.-flags m) (bit-or STATIC PRIVATE)) (.put vt key m)))
     ;; a Clojure fn's variadic arity, found by its name (CF$FnObj)
     (when (.-fnClass k)
-      (doseq [[key m] (vec vt) :when (str/starts-with? key "doInvoke(")] (.put vt "doInvoke" m)))))
+      (doseq [[key m] (vec vt) :when (str/starts-with? key "doInvoke(")] (.put vt "doInvoke" m)))
+    (when-not (.-iface k) (selections! k))))
 
 (defn- serial!
   "The host's allocation of k's objects for deserialization (JCS167) and its default serialVersionUID (JCS168: the
