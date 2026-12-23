@@ -24,6 +24,23 @@ def inline_values_stand_in(name):
         sys.modules.setdefault("_testinternalcapi", m)
 
 
+# Tests CPython marks as its own (@support.cpython_only, which skips them under pyi) that pyi runs and must pass, each with why:
+# the marker says that another implementation may choose otherwise, and pyi has chosen CPython's way.
+RUN_THOUGH_MARKED = {
+    # sum-1223: another algorithm prints other last digits, in silence; pyi's sum() is builtin_sum_impl's, compensated
+    ("test_builtin", "BuiltinTest", "test_sum_accuracy"),
+}
+
+
+def run_though_marked(name, mod):
+    """The skip taken off RUN_THOUGH_MARKED's methods of the module test.NAME: unittest.skip keeps the test as __wrapped__."""
+    for module, cls, method in RUN_THOUGH_MARKED:
+        if name.removeprefix("test.") == module:
+            f = vars(getattr(mod, cls))[method]
+            if getattr(f, "__unittest_skip__", False):
+                setattr(getattr(mod, cls), method, f.__wrapped__)
+
+
 def testinternalcapi_stand_in(name):
     """_testinternalcapi is by design (244-4 (a): CPython's internals, subinterpreters, its compiler's and optimizer's
     state); since queue 594 pyi has a partial one of its own (594-1 (a): the names test_interpreters, test_tracemalloc,
@@ -106,6 +123,7 @@ if __name__ == "__main__":
         inline_values_stand_in(name)
         testinternalcapi_stand_in(name)
         mod = __import__("test." + name, fromlist=["*"])
+        run_though_marked(name, mod)
         import unittest
     except BaseException as e:
         line("IMPORT", type(e).__name__ + ": " + str(e))

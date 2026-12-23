@@ -709,6 +709,11 @@ held = None
 expect("its bytes when it is let go", written(), "held")
 os.unlink(path)
 
+# sum() to its last digit, and where a subclass ends the compensation (sum-1223)
+expect("a sum of floats", sum([0.1] * 10), 1.0)
+expect("a sum of floats and complex numbers", sum([1j, 1, 10E100j, 1j, 1.0, -10E100j]), 2 + 2j)
+expect("a sum with a float's subclass", sum([0.1] * 5 + [type("Own", (float,), {})(0.1)] + [0.1] * 4), 0.9999999999999999)
+
 if cpython_differs:
     for what, got, want in cpython_differs:
         print("not CPython's answer:", what, "is", repr(got), "where CPython gives", repr(want))

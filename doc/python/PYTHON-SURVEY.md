@@ -9838,3 +9838,22 @@ import cost 6.9%). POP_TOP, a rebinding and a dropped list saw nothing.
   the first printed 19 rows, 13 of them wrong, and stopped in bz2 (EOFError); the second 19, all wrong, and stopped (StopIteration); of
   the third's 39 holders none was right. The core's Python road stands on the same runtime: five rows at the end of
   `test/core/kernel/python_run_own.py`.
+
+## As built: sum (2026-12-23, the main host, sum-1223)
+
+`sum([0.1] * 10)` printed 0.9999999999999999 where CPython prints 1.0: since 3.12 CPython's sum() compensates (Neumaier's), and since 3.14 it
+does so for complex numbers. Lib/test marks its test as CPython's own, so the record skipped it, and a program that prints a sum printed other
+last digits in silence. pyi now computes it as CPython does. The choice is the coordinator's, built as recommended, not ruled by the user.
+
+- **The loop** (`go/arbace/py/builtins_sum.ae`) is `builtin_sum_impl` (CPython 3.14.10's Python/bltinmodule.c): exact ints and bools in a machine
+  word, then floats, then complex numbers, each way left for a later one alone, then `+`. An int beside floats is added as a float (its value,
+  no method of a subclass asked); a float's subclass ends the compensation (its `__radd__` may matter), except beside complex numbers. The
+  compensation is left out when it is zero, infinite or NaN, so signed zeros, infinities and an overflowed sum stay what `+` gives. One
+  function serves the interpreted and the compiled programs and the core's road.
+- **Rows.** `test/python/pyi/f-sum.py`: 72 sums across those changes of way, the refusals and which error comes first, and 2,000 drawn sums, with
+  CPython 3.14.10's output beside them (49 of its 126 lines differed before); three rows in `test/core/kernel/python_run_own.py`.
+  `test_builtin`'s `test_sum_accuracy` runs and passes: `RUN_THOUGH_MARKED` in `test/python/libtest.py` takes the skip off that one test, and
+  the class `:cpython-only` says why.
+- **Its kin** needed no change. By reading, `math.fsum`, `hypot`, `dist` (`vector_norm`) and `sumprod` follow Modules/mathmodule.c step by step, and
+  `round(x, n)` rounds the exact decimal value half to even, as dtoa does; `statistics` is CPython's own Lib over them. 300 drawn lists through
+  all of them (`f-sum.py`'s last lines) give CPython's digits.
