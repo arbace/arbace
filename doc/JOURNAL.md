@@ -1809,3 +1809,13 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **rustc 1.99.1 and gcc 15.2** agree on six programs, debug and -O, without a needless unsafe block.
 - **Haskell inside a mixed program:** three planted faults of the compiler (a thunk being entered not marked, a handler's frame popped twice, no test of the depth before a direct call) were owed, since no row reached them. Three small Haskell functions, called from Scheme, reach them now, and each fault is caught at its own row; the compiler needed no cure.
 - **Both read by the main session,** no finding. **Owed at the final head:** the compiled mixed programs whole, and on arm64; c2r's controls whole.
+
+## 2026-12-23 08:37 UTC: The meaning of amd64's x87 instructions (crs23-x87-1223)
+
+- **124 records of the old floating-point unit** in the table that says what amd64's instructions do: numbers of 80 bits, the precision and rounding of the control word, the stack of eight registers with its tags, the flags of the exceptions, the environment as `fnstenv` and `fnsave` write it. Of the 3,123 x87 instructions in Alpine's libc 3,110 have a meaning.
+- **Held to this host's processor (AMD):** all 1,259 records of the table, 14,200 states, 72 controls. The run ended with one row at fault that is no fault of the table: `int3`'s signal was missing in the judge's list, on main too since this morning; cured, and that row judged again alone.
+- **A reader with 238,000 states of their own** found one fault, a false trap: the remainder of an empty register asked about underflow of what the register still held. They also planted 18 faults, and the judge's own states missed 8. States for all eight are drawn by rule now, and three of the faults are controls.
+- **What only AMD's processors decide** is named cell by cell and not judged on another maker's: the condition bits that the manual leaves open, the reserved precision, the reserved halves of the environment.
+- **An exception that the program does not mask** waits in the processor for the next instruction that asks. That is not modelled, so it is refused in words of its own (CRS23-A7-X5; X1 to X9 are built as recommended, not ruled).
+- **amd64's lowered programs at the merge:** 36 judged; hello failed a bound on the length of its text, which any change of the lowering moves. The control asks now for the words of the check it plants, and both hold.
+- **Next:** the lowering of these instructions (crs23-x87-flat-1223), which `printf` waits for.
