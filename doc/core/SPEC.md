@@ -35703,7 +35703,7 @@ The count at run time is native-floor's (§58), and these roads take it when tha
 Two plants of §54.5 were caught by nothing: `regs-no-store` only by a timeout, `regs-no-reload` by no output. The family `regs`
 (arbace.kernel.flatdiff's `regs-family`) has one shape a seed's parity, each a loop whose slots registers hold with an evaluator's
 step in it (r16 of a value below 1024, which keeps it), and the kept list runs each plant on the seed of its shape: regs-0 and
-regs-1, by every road, the plants caught by an output (pinned: `caught`).
+regs-1, by every road: regs-no-store caught by an output, regs-no-reload by the check's refusal (below; both pinned: `caught`).
 
 - **Even, `regs-no-store`**: a loop with a call of a function (`mixer`) whose own loop takes every register the allocator gives; a
   value over the call, stored and read back, a value through both arms of a branch, each arm with its step, the accumulator over
@@ -35724,10 +35724,15 @@ regs-1, by every road, the plants caught by an output (pinned: `caught`).
 The check's blind spot, on both instruction sets: `lostLeaf` (BACKEND-PILOT.md §32.9) knows that the leaf register holds the
 arena's top after a step, and refuses a read of it as a value there. A read as an address's base it lets pass, since the arena's
 records are written through it, and the emitter adds a constant to a slot's register by the same instruction: `leaq 1(%r12), %r12`
-(`LEA64r R12 R12 1 - 1 -`), `add x27, x27, #1`. Tried on the main host on 2026-12-23, not built in: such an instruction whose result
-is the leaf register itself counted as a read of a value. That check refuses regs-1's planted image at that instruction on amd64 and
-on arm64, and passes the four images of regs-0 and regs-1 without a plant. With it in the loader the function runs on the evaluator,
-so no output shows `regs-no-reload` any more: the kept list must then hold the plant by the check's refusal.
+(`LEA64r R12 R12 1 - 1 -`), `add x27, x27, #1`. Built in now (corecheck's `regsA64` and `regsX86`): an `add` of the leaf register
+into itself (arm64, by any operand) and a `lea` whose result and base are both the leaf register (amd64) count as a read of a value.
+The check refuses regs-1's planted image at that instruction on both instruction sets (arm64: `register: x27 is read by word 74`;
+amd64: `r12 is read by instruction 60`, the image decoded on the VM) and regs-0's with `regs-no-reload`, and passes the four images of
+regs-0 and regs-1 without a plant. With the check in the loader the function runs on the evaluator, so no output can show
+`regs-no-reload`: an image whose read after a step the check passes is the only way such a plant shows by an output, so a check that
+is right leaves it none. flat-diff therefore takes a native plant's function the loader's check refused (flatrun's
+`--native-report`, `refused-load`) for a catch (`fd_plant_ok`; a fault `refused by the loader's check`), pinned as `caught
+native-loop+regs-no-reload regs-1 refused-load regs_1`; a timeout is still none.
 
 On the amd64 host (2026-12-23, main 168baa38eb merged): every shared pin is made as pinned, the images' counts and the two catching
 digests too, and both plants are caught by an output, six runs of each planted image one digest: regs-0 differs in the accumulator, the

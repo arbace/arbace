@@ -317,5 +317,13 @@ must fail "llvm-native control: an image refused" "did not end by itself" lnc 'e
 must fail "llvm-native control: a missing image" "no image" lnc 'echo 2' "$t/none.img"
 must fail "llvm-native control: no output of the evaluator's" "no output of the evaluator" lnc 'echo 2' "$t/x.img" 1
 
+# flat-diff's plants (fd_plant_ok, judges-named-3-1223): a native plant's function the loader's check refused is a catch, as an output;
+# a timeout still none
+fdp() { mkdir -p "$t/fdp"; printf "$1" > "$t/fdp/faults.tsv"; eval "$(body "$L/flat-diff" fd_plant_ok)"; fd_plant_ok "$t/fdp" native-loop+p || { echo "not caught"; return 1; }; }
+must pass "flat-diff plant: an output" "" fdp 'native-loop+p\tx-1\toutput differs from ci'"'"'s (8 bytes) \n'
+must pass "flat-diff plant: refused by the loader's check" "" fdp 'native-loop+p\tx-1\trefused by the loader'"'"'s check: f: register: x27 is read\n'
+must fail "flat-diff plant: a timeout" "not caught" fdp 'native-loop+p\tx-1\tstatus timeout, ci'"'"'s 0 \n'
+must fail "flat-diff plant: refused by the emitter" "not caught" fdp 'native-loop+p\tx-1\tthrew: refused\n'
+
 echo "judge-audit-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo FAILED)"
 exit $fail
