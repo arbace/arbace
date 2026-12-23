@@ -4,7 +4,8 @@
 # its versions (arbace.kernel), and MLIR's forms as
 # units and back (arbace.kernel.mlir), on the tools' host, evaluated from the checkout. The full tier's step core-kernel.
 #
-# Usage: bin/core-kernel                  check, mlir, c-sample, enc, then units
+# Usage: bin/core-kernel VERB [ARG...]    without a verb, or with one it does not know: the verbs' names, status 2
+#        bin/core-kernel all              the whole check: check, mlir, c-sample, enc, then units
 #        bin/core-kernel check            the samples test/core/kernel/*.core read and printed back byte for byte, the pairs
 #                                         of versions test/core/kernel/succession.edn, and the negative controls
 #                                         test/core/kernel/controls.edn
@@ -168,6 +169,10 @@
 #                                         (torture-execute and -mirror; --only a file of ids): each function placed on the
 #                                         ladder, its causes; against test/core/kernel/cgo-census.edn (--record writes it, the
 #                                         default lists only). --jobs threads (default 3); minutes, nothing built or run
+#        bin/core-kernel cfacts           the C facts' pointer parameters (SPEC.md §15.7.1; arbace.kernel.cfacts/pointer-params):
+#                                         cfacts-ptr-params.c and cfacts-ptr-rungs.c, each parameter's answer beside it, and
+#                                         cfacts-review's programs, then a mutant a cause and a rule (test/core/cfacts.ae);
+#                                         --mutants [NAME]: each change of the analysis's text (cfacts-mutants.edn) is caught
 #        bin/core-kernel c2r-sample [--only LIST] [--controls]
 #                                         K2's c2r (SPEC.md §15; bin/lib/core/c2r, its header): C printed as Rust from the
 #                                         structured dialect, rungs S, V and U (scalars, raw pointers, structs, unions,
@@ -210,6 +215,9 @@
 #        bin/core-kernel passes-sample    their judge: pass-sample.core, pass2-sample.core, frame-sample.core, rv-*.core and native-sample.core run on the
 #                                         evaluator before and after, the folds against the evaluator's values, each broken rule
 #                                         (passes mutants) caught
+#        bin/core-kernel unit-stores [STAGE... | --sample]   the backends' store of units judged (doc/core/SPEC.md §39; bin/lib/core/unit-stores): the
+#                                         stages flatc, native, cgo and c2r off, cold, warm and after edits, the controls and mutants;
+#                                         --sample the gate's: a program a stage
 #        bin/core-kernel native-exe build UNIT OUT | census UNIT ID     the static linux/amd64 executable Arbace compiles alone
 #        bin/core-kernel native-exe-sample   (doc/core/BACKEND-PILOT.md §27; bin/lib/core/native-exe), its fixtures and controls
 #        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth]
@@ -1375,7 +1383,7 @@ nat_store_rows() {
     case $part in
       context) r=$(ARBACE_NATIVE_STORE_CHECK=1 nat_store_emit "store-$part" "$ed" store-c.img --store-cut $part) ;;
       flags) r=$(ARBACE_NATIVE_STORE_CHECK=1 nat_store_emit "store-$part" "$core" store-c.img --store-cut $part --no-regs) ;;
-      emitter) r=$(ARBACE_NATIVE_STORE_CHECK=1 ARBACE_NATIVE_STORE=$nw/store-$part ARBACE_PATH=$nw/store-mut:$root "$(arbace_host_exe)" -m arbace.kernel.native emit "$core" "$nw/store-c.img" --isa $isa --store-cut $part 2>&1 | grep -o 'store: [^;]*\|the store.s .*' | head -1) ;;
+      emitter) r=$(ARBACE_NATIVE_STORE_CHECK=1 ARBACE_NATIVE_STORE=$nw/store-$part ARBACE_CODE_STAMP=$(. "$root/bin/lib/code-stamp.bash"; arbace_code_stamp "$nw/store-mut:$root") ARBACE_PATH=$nw/store-mut:$root "$(arbace_host_exe)" -m arbace.kernel.native emit "$core" "$nw/store-c.img" --isa $isa --store-cut $part 2>&1 | grep -o 'store: [^;]*\|the store.s .*' | head -1) ;;
     esac
     why=; [[ "$r" = "the store's "*" is not the function's emission"* ]] || why="a stale function taken: $r"
     nat_store_say "control store-cut $part: a stale function refused: $(cut -c1-24 <<< "$r")...${r##*emission}"
@@ -2539,6 +2547,7 @@ case ${1:-} in
   flat-aot-sample) exec "$root/bin/lib/crops/flat-aot-sample" ;;
   flat) shift; run_flat "$@" ;;
   native-sample) shift; run_native_sample "$@" ;;
+  unit-stores) shift; . "$root/bin/lib/core/unit-stores"; run_unit_stores "$@" ;; # SPEC §39
   passes) shift; arbace_tool -p "$root/test" -m arbace.kernel.passes "$@" ;;
   passes-sample) . "$root/bin/lib/core/passes"; run_passes_sample ;;
   where) exec "$root/bin/lib/core/prov" "$@" ;;
@@ -2697,6 +2706,7 @@ case ${1:-} in
   cgo-controls) . "$root/bin/lib/core/cgo"; run_cgo_controls ;;
   cgo) shift; . "$root/bin/lib/core/cgo"; run_cgo "$@" ;;
   cgo-census) shift; . "$root/bin/lib/core/cgo"; run_cgo_census "$@" ;;
+  cfacts) shift; . "$root/bin/lib/core/cgo"; run_cfacts "$@" ;;
   c2r-sample) shift; . "$root/bin/lib/core/c2r"; run_c2r_sample "$@" ;;
   c2r-controls) . "$root/bin/lib/core/c2r"; run_c2r_controls ;;
   c2r) shift; . "$root/bin/lib/core/c2r"; run_c2r "$@" ;;
@@ -2704,9 +2714,10 @@ case ${1:-} in
   c2r-objects) shift; . "$root/bin/lib/core/c2r-objects"; run_c2r_objects "$@" ;;
   c2r-objects-judge) shift; . "$root/bin/lib/core/c2r-objects"; run_c2r_objects_judge "$@" ;;
   -h|--help) sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2 ;;
-  '') rc=0; arbace_tool -m arbace.kernel check "$root" || rc=1; run_mlir || rc=1
+  all) rc=0; arbace_tool -m arbace.kernel check "$root" || rc=1; run_mlir || rc=1
       arbace_tool -p "$root/test" -m arbace.kernel.c sample "$root" || rc=1
       arbace_tool -m arbace.kernel.enc check "$root" || rc=1
       arbace_tool -m arbace.kernel.units sample "$root" || rc=1; exit $rc ;;
-  *) echo "core-kernel: no verb $1 (check, where, prov, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, clojure-emit, flat-sample, flat, passes, passes-sample, native-sample, native, native-exe, native-exe-sample, flat-compile-sample, flat-compile, flat-aot, flat-aot-sample, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-native, llvm-sample, wasm-sample, wasm, wasm-run-sample, wasm-flat, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, bound-hs, shared, cgo-sample, cgo-controls, cgo, cgo-census, c2r-sample, c2r-controls, c2r, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
+  *) [ -n "${1:-}" ] || set -- given
+     echo "core-kernel: no verb $1 (all, check, where, prov, unit-stores, mlir, c-sample, c, cstruct-sample, cstruct, cstruct-musl, flat-gen, flat-build, managed-build, managed-sample, managed-compile, corejrt-build, clojure-sample, java-klass, java-emit, clojure-emit, flat-sample, flat, passes, passes-sample, native-sample, native, native-exe, native-exe-sample, flat-compile-sample, flat-compile, flat-aot, flat-aot-sample, enc, units, attach, control, scheme-sample, scheme, scheme-dumps, llvm, llvm-cpp, llvm-rust, llvm-direct, llvm-native, llvm-sample, wasm-sample, wasm, wasm-run-sample, wasm-flat, mlir-flat, wasm-twin-table, ocaml-sample, ocaml, go-sample, go, python-sample, python, js-sample, js, bound, bound-gen, bound-dump, bound-raise, bound-build, bound-sample, bound-hs, shared, cgo-sample, cgo-controls, cgo, cgo-census, cfacts, c2r-sample, c2r-controls, c2r, c2r-rustc, c2r-objects, c2r-objects-judge, read, print, succession, ocaml-run-sample, ocaml-o24-sample, python-run-sample, haskell-sample, haskell, go-run-sample, haskell-run-sample, js-run, js-run-sample, js-run-hosts, js-run-shim)" >&2; exit 2 ;;
 esac
