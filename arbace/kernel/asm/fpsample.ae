@@ -1,0 +1,351 @@
+(ns arbace.kernel.asm.fpsample
+  "rv64i's float programs judged on RISC-V's meaning table (CRS23 A6; doc/core/SPEC.md §45.5). A generated program
+  (test/asm/rv64i/fp-arith-d.s and its kind) runs one instruction a loop over a table of vectors (a, b, c, result, fflags, rm), each
+  checked by the program's own branches, the result's bits and fflags with them, NaN bits included. Here each loop's body, as
+  Arbace's assembler gives its bytes and the crop's decoder its records, is run on the table's interpreter
+  (arbace.kernel.asm.meaning/run) once a vector, with the vector at s0: a branch the body takes is the vector failing, and an
+  instruction the table refuses, or a trap a row names, is the vector failing too. Nothing of the lowering is used."
+  (:require [arbace.asm.elf :as elf]
+            [arbace.asm.link :as link]
+            [arbace.asm.riscv64.dgen :as dgen]
+            [arbace.asm.riscv64.obj :as obj]
+            [arbace.kernel :as k]
+            [arbace.kernel.asm :as asm]
+            [arbace.kernel.asm.meaning :as m]
+            [arbace.kernel.asm.float :as fl]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private base "Where a vector is put: s0's value." 65536)
+
+(defn instructions
+  "The .text of the assembly file PATH, assembled by Arbace's assembler (RV64GC, rv64i's set), as [{:off :insn :ops :size}]."
+  [^String path]
+  (let [o (obj/assemble-file path {:mattr dgen/mattr})
+        _ (when-not (:bytes o) (throw (ex-info (str "assemble: " path ": " (or (:error o) (:what o))) {:asm/class :assemble})))
+        text (first (filter #(= ".text" (:name %)) (asm/sections (elf/read-object (:bytes o)))))
+        isa @(:asm-riscv64 asm/isas) bs (:bytes text) n (count bs)]
+    (loop [off 0 out []]
+      (if (>= off n)
+        out
+        (let [d ((:decode isa) {:arch (:arch isa) :bytes bs :off off :addr off})]
+          (recur (+ off (long (or (:size d) (:data d)))) (conj out (assoc d :off off))))))))
+
+(defn- number [^String s]
+  (m/norm 'u64 (if (str/starts-with? s "0x") (BigInteger. (subs s 2) 16) (BigInteger. s))))
+
+(defn vectors
+  "The tables of the file's text: {N [[a b c result fflags rm] ...]} from .LvN's .dword lines."
+  [^String text]
+  (loop [ls (str/split-lines text) cur nil out {}]
+    (if-let [l (first ls)]
+      (if-let [[_ n] (re-matches #"\.Lv(\d+):\s*" l)]
+        (recur (rest ls) (Long/parseLong n) out)
+        (if-let [[_ ds] (when cur (re-matches #"\s*\.dword\s+(.*)" l))]
+          (recur (rest ls) cur (update out cur (fnil conj []) (mapv #(number (str/trim %)) (str/split ds #","))))
+          (recur (rest ls) nil out)))
+      out)))
+
+(defn- li? "s4 set to a loop's number: [N] or nil." [{:keys [insn ops]}]
+  (cond (and (= insn "ADDI") (= '[X20 X0] (subvec ops 0 2))) (nth ops 2)
+        (and (= insn "C_LI") (= 'X20 (first ops))) (second ops)))
+(defn- next-vector? [{:keys [insn ops]}] (and (#{"ADDI" "C_ADDI"} insn) (= '[X8 X8 48] ops)))
+
+(defn loops
+  "Each loop's [N BODY]: the instructions after `li s4, N` up to `addi s0, s0, 48`."
+  [insns]
+  (loop [is (seq insns) out []]
+    (if-let [i (first is)]
+      (if-let [n (li? i)]
+        (let [body (vec (take-while (complement next-vector?) (rest is)))]
+          (recur (drop (inc (count body)) is) (conj out [n body])))
+        (recur (next is) out))
+      out)))
+
+(defn- start "The machine's state before a vector: every cell 0, s0 the vector's place." [t v]
+  (merge (zipmap (:order t) (repeat 0)) {'X8 base} {:mem (zipmap (map #(+ base (* 8 (long %))) (range)) v)}))
+
+(declare subject)
+
+(defn run-vector
+  "One vector through a loop's body: [:pass] or [:fail WHY]. CM, an atom or nil: the corners the loop's instruction
+  (subject) meets go to it (meaning/*corners*)."
+  ([t body v] (run-vector t body v nil))
+  ([t body v cm]
+  (loop [is (seq body) st (start t v)]
+    (if-let [{:keys [insn ops off size] :as i} (first is)]
+      (let [watch (when (and cm (identical? i (subject body))) cm)
+            ss (binding [m/*corners* watch]
+                 (try (m/instance t insn ops nil {:pc off :next (+ (long off) (long size))})
+                      (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) (.getMessage e) (throw e)))))]
+        (cond (string? ss) [:fail (str "refused: " ss)]
+              (= 'refuse (first (peek ss))) [:fail (str "refused: " (second (peek ss)))]
+              :else (let [st' (binding [m/*corners* watch] (m/run ss st))]
+                      (cond (:trap st') [:fail (str insn " trapped: " (:trap st'))]
+                            (contains? st' :goes) [:fail (str insn " " (k/pr-data ops) " at " off " taken: x29 " (get st' 'X29) " x28 " (get st' 'X28)
+                                                              " x30 " (get st' 'X30))]
+                            :else (recur (next is) st')))))
+      [:pass]))))
+
+(defn subject "The loop's instruction: the one after fsflags (csrrw zero, fflags, zero)." [body]
+  (second (drop-while #(not (and (= "CSRRW" (:insn %)) (= '[X0 1 X0] (:ops %)))) body)))
+
+(defn judged-record? "The records whose corners are judged: F's and D's." [^String r]
+  (and (str/starts-with? r "F") (not (str/starts-with? r "FENCE"))))
+
+(defn- add-corners! [acc r cm] (when (and acc (judged-record? r) (seq cm)) (swap! acc update r #(merge-with into % cm))))
+
+(defn judge-file
+  "A generated program on the table T: [{:loop N :insn :vectors :pass :fail [[I WHY] ...]}]. ACC, an atom or nil: {RECORD CORNERS} of each loop's instruction, merged in."
+  ([t path] (judge-file t path nil))
+  ([t ^String path acc]
+  (let [vs (vectors (slurp path))]
+    (vec
+     (for [[n body] (loops (instructions path))
+           :let [subj (subject body) cm (when acc (atom {}))
+                 rs (doall (map-indexed (fn [i v] [i (run-vector t body v cm)])
+                                 (get vs n)))
+                 _ (when cm (add-corners! acc (:insn subj) @cm))]]
+       {:loop n :insn [(:insn subj) (:ops subj)] :vectors (count rs)
+        :pass (count (filter #(= :pass (first (second %))) rs))
+        :fail (vec (for [[i [r why]] rs :when (= r :fail)] [i why]))})))))
+
+(defn- illegal
+  "[OK DETAIL]: each instruction of LOOPS (judge-file's) that reads frm, with a reserved mode there (5 to 7) and as its own (5, 6): an illegal instruction.
+  ACC as judge-file's."
+  [t loops acc]
+  (let [is (distinct (for [{[insn ops] :insn} loops :when (= 7 (peek ops))] [insn ops]))
+        ends (fn [insn ops frm] (:trap (m/run (m/instance t insn ops nil {:pc base :next (+ (long base) 4)}) (assoc (start t []) 'FRM frm))))
+        bad (vec (for [[insn ops] is :let [cm (atom {}) ts (binding [m/*corners* cm] (doall (concat (for [frm [5 6 7]] (ends insn ops frm)) (for [rm [5 6]] (ends insn (conj (pop ops) rm) 0)))))
+                                           _ (add-corners! acc insn @cm)] :when (not-every? #(= "illegal instruction" %) ts)] [insn ts]))]
+    [(and (empty? bad) (boolean (seq is))) (str (count is) " instructions, each illegal with frm 5, 6 and 7 and as its own mode 5 and 6" (when (seq bad) (str "; not: " (k/pr-data (first bad)))))]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a whole program: rv64i's hand-written ones (fp-box, fp-csr, fp-move), linked by Arbace's linker, run from _start on the table's
+;; interpreter, memory of bytes; exit and write are this runner's, the table refusing ecall (D4)
+
+(defn executable
+  "The program at PATH with its header's other sources (`# with:`), assembled and linked: [VERDICT ELF]."
+  [^String path]
+  (let [v (link/verdict (slurp path)) dir (.getParent (java.io.File. path))
+        objs (vec (for [s (cons path (map #(str dir "/" %) (:with v)))
+                        :let [o (obj/assemble-file s {:mattr dgen/mattr})]]
+                    (if (:bytes o) [s (:bytes o)] (throw (ex-info (str "assemble: " s ": " (or (:error o) (:what o))) {:asm/class :assemble})))))
+        l (binding [link/*arch* link/riscv64] (link/link objs))]
+    (when-not (:bytes l) (throw (ex-info (str "link: " path ": " (or (:error l) (:what l))) {:asm/class :link})))
+    [v (elf/read-object (:bytes l))]))
+
+
+(defn run-program
+  "The program's run on the table T: {:exit N :stdout S :steps N} or {:refused WHY :pc PC}, at most LIMIT instructions. ACC, an atom or
+  nil: {RECORD CORNERS} of the judged records (judged-record?) run, merged in."
+  ([t elf limit] (run-program t elf limit nil))
+  ([t elf limit acc]
+  (let [isa @(:asm-riscv64 asm/isas)
+        ;; memory is the table's run's own, :bytes (meaning/run): the sections' bytes, a NOBITS one's zeros; an address of no byte is refused
+        bytes (into {} (for [s (:sections elf) :when (and (pos? (bit-and 2 (long (:flags s)))) (pos? (long (:addr s))))
+                             :let [^bytes d (:data s) nobits (= 8 (long (or (:type s) 0)))]
+                             i (range (if nobits (long (or (:size s) 0)) (alength d)))]
+                         [(+ (long (:addr s)) (long i)) (if nobits 0 (long (bit-and 0xff (aget d i))))]))
+        text (first (filter #(= ".text" (:name %)) (:sections elf)))
+        tbs (mapv #(bit-and 0xff (long %)) (:data text)) taddr (long (:addr text))
+        entry (or (:value (first (filter #(= "_start" (:name %)) (:symbols elf)))) taddr)
+        out (StringBuilder.)
+        at (memoize
+            (fn [^long pc]
+              (let [d ((:decode isa) {:arch (:arch isa) :bytes tbs :off (- pc taddr) :addr pc})
+                    {:keys [pc-op]} {:pc-op (:pc ((:flow isa) {:insn (:insn d) :ops (:ops d)}))}
+                    ops (if pc-op (update (:ops d) pc-op #(+ pc (long %))) (:ops d))]
+                (if (:data d)
+                  [nil "no instruction"]
+                  [d (try (m/instance t (:insn d) ops nil {:pc pc :next (+ pc (long (:size d)))})
+                          (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) (.getMessage e) (throw e))))]))))]
+    (loop [pc (long entry) st (merge (zipmap (:order t) (repeat 0)) {'X2 0x7fff0000 :bytes bytes}) n 0]
+      (let [cm (when acc (atom {}))
+            [d ss] (binding [m/*corners* cm] (at pc))]
+        (cond
+          (>= n (long limit)) {:refused "the limit of instructions" :pc pc :step (get st 'X20)}
+          (nil? d) {:refused ss :pc pc :step (get st 'X20)}
+          (string? ss) {:refused ss :pc pc :step (get st 'X20)}
+          (= (peek ss) '(refuse "a system call"))
+          (case (long (get st 'X17))
+            (93 94) {:exit (bit-and 0xff (long (get st 'X10))) :stdout (str out) :steps n}
+            64 (do (dotimes [i (get st 'X12)]
+                     (.append out (char (long (or (get (:bytes st) (+ (long (get st 'X11)) i)) (throw (ex-info (str "write: no byte at " (+ (long (get st 'X11)) i)) {:asm/class :run})))))))
+                   (recur (+ pc (long (:size d))) (assoc st 'X10 (get st 'X12)) (inc n)))
+            {:refused (str "system call " (get st 'X17)) :pc pc :step (get st 'X20)})
+          (= 'refuse (first (peek ss))) {:refused (second (peek ss)) :pc pc :step (get st 'X20)}
+          :else (let [st' (try (binding [m/*corners* cm] (m/run ss st))
+                               (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) {:refused (.getMessage e)} (throw e))))
+                      _ (when cm (add-corners! acc (:insn d) @cm))]
+                  (cond (:refused st') {:refused (:refused st') :pc pc :step (get st 'X20)}
+                        (:trap st') {:refused (:trap st') :pc pc :step (get st 'X20)}
+                        (contains? st' :goes) (recur (long (:goes st')) (dissoc st' :goes) (inc n))
+                        :else (recur (+ pc (long (:size d))) st' (inc n))))))))))
+
+(def refused-programs
+  "The hand-written programs a step of which the table refuses by name: their step (s4) and the name. test/core/mach/fp-frm-reserved-{w,wu,s}.s's 4 is an exact
+  conversion in DYN with the reserved frm 5, illegal (rounding; rv-crs23-a8-2, LOW 5): one each of FCVT_D_W, FCVT_D_WU and FCVT_D_S;
+  fp-frm-reserved-wu6.s and -s7.s the same with frm 6 and 7 (the A8b review's LOW)."
+  {"fp-frm-reserved-w" [4 "illegal instruction"] "fp-frm-reserved-wu" [4 "illegal instruction"]
+   "fp-frm-reserved-s" [4 "illegal instruction"] "fp-frm-reserved-wu6" [4 "illegal instruction"] "fp-frm-reserved-s7" [4 "illegal instruction"]})
+
+(defn judge-program
+  "A hand-written program on T: [OK DETAIL], its run against its header's exit and stdout, or the refusal stated in refused-programs.
+  ACC as run-program's."
+  ([t path] (judge-program t path nil))
+  ([t ^String path acc]
+  (let [[v elf] (executable path) r (run-program t elf 200000 acc)
+        n (str/replace (.getName (java.io.File. path)) #"\.s$" "") [step why :as want] (get refused-programs n)]
+    (cond
+      want [(and (= why (:refused r)) (= step (:step r)))
+            (str (if (:refused r) (str "refused at step " (:step r) ": " (:refused r)) (str "not refused, exit " (:exit r)))
+                 " (stated: refused at step " step ": " why ")")]
+      (:refused r) [false (str "refused at " (format "0x%x" (:pc r)) " (step " (:step r) "): " (:refused r))]
+      :else [(and (= (:exit r) (:exit v)) (= (:stdout r) (:stdout v)))
+             (str "exit " (:exit r) " (stated " (:exit v) "), stdout " (pr-str (:stdout r)) " (stated " (pr-str (:stdout v)) "), " (:steps r) " instructions")]))))
+
+(def programs "The generated programs the sample judges." ["fp-arith-d" "fp-arith-s" "fp-fma-d" "fp-fma-s" "fp-cmp" "fp-cvt-int" "fp-cvt-fp"])
+(def whole "The hand-written programs, run whole: rv64i's, then the table's own." ["fp-move" "fp-box" "fp-csr"
+                                                                                  "../../core/mach/fp-corners" "../../core/mach/fp-frm-reserved-w"
+                                                                                  "../../core/mach/fp-frm-reserved-wu" "../../core/mach/fp-frm-reserved-s"
+                                                                                  "../../core/mach/fp-frm-reserved-wu6" "../../core/mach/fp-frm-reserved-s7"])
+
+(def controls
+  "[NAME WHAT PROGRAM FROM TO]: the table's text with FROM made TO, which must fail some vector of PROGRAM."
+  [["fma-twice" "fmadd as a multiplication, then an addition: two roundings" "fp-fma-d"
+    "(let r (round (mode rm) (fma F p b s))) (let x (exc (round (mode rm) (fma F p b s))))" "(let r (fadd F (fmul F p b) s)) (let x (exc (fadd F (fmul F p b) s)))"]
+   ["nan-word" "the NaN left to the word, the row's canonical one dropped" "fp-arith-d"
+    "(let x (exc (round (mode rm) (op F a b)))) (set d (if (nan? F r) cn r))" "(let x (exc (round (mode rm) (op F a b)))) (set d r)"]
+   ["mode-down-up" "rdn and rup taken for each other" "fp-arith-d" "(mode rm) (if (eq u64 rm 7) FRM rm)" "(mode rm) (if (eq u64 (and u64 (if (eq u64 rm 7) FRM rm) 6) 2) (xor u64 (if (eq u64 rm 7) FRM rm) 1) (if (eq u64 rm 7) FRM rm))"]
+   ["dyn-default" "DYN rounded in the default mode" "fp-arith-s" "(mode rm) (if (eq u64 rm 7) FRM rm)" "(mode rm) (if (eq u64 rm 7) 0 rm)"]
+   ["exc-default" "an operation's exceptions those of the default mode" "fp-arith-d" "(let x (exc (round (mode rm) (op F a b))))" "(let x (exc (op F a b)))"]
+   ["cvt-default" "a conversion to an integer in the default mode" "fp-cvt-int" "(let i (round (mode rm) (rint F a)))" "(let i (rint F a))"]
+   ["cvt-from-default" "a conversion from an integer in the default mode" "fp-cvt-fp" "(set d (round (mode rm) (itof F T a)))" "(set d (itof F T a))"]
+   ["nan-payload" "a canonical NaN's payload changed" "fp-arith-d" "\"FDIV_D\" [fdiv f64 0x7ff8000000000000]" "\"FDIV_D\" [fdiv f64 0x7ff8000000000001]"]
+   ["flag-dropped" "UF dropped from fflags' accrual" "fp-arith-d" "(set UF (or u64 UF (and u64 (shr u64 x 1) 1)))" "(set UF UF)"]
+   ["unboxed" "a single written without its box: the view keeps the upper half" "fp-arith-s" "F3_F [F3_D 0 32 :box 0x7fc00000]" "F3_F [F3_D 0 32 :keep]"]
+   ["quiet-flt" "flt made quiet: feq's exceptions" "fp-cmp" "[rd a b] (let x (exc (op F a b)))" "[rd a b] (let x (exc (feq F a b)))"]
+   ["fmv-boxed" "fmv.x.w read through the box, not the cell's bits" "fp-box" "(set rd (cv i32 (cell a)))" "(set rd (cv i32 a))"]
+   ["unmapped" "a float load a page past its address: memory no section holds is refused by name, never read as 0" "fp-move"
+    "[d base off] (set d (ld T (at base off)))" "[d base off] (set d (ld T (add u64 (at base off) 4096)))"]
+   ["csr-frm" "fcsr's frm field read from the wrong bits" "fp-csr" "(set rd (or u64 (shl u64 FRM 5) (fflags)))" "(set rd (or u64 (shl u64 FRM 4) (fflags)))"]
+   ["rtz-as-rne" "fcvt's static rtz taken as the default mode" "fp-cvt-int" "[rd a 1] (let x (exc (ftoi T F a))) (set rd (saturated F S lo hi a (ftoi T F a) x))"
+    "[rd a 1] (let x (exc (ftoi T F (rint F a)))) (set rd (saturated F S lo hi a (ftoi T F (rint F a)) x))"]
+   ;; A6's review, finding 1: each survived the generated programs; fp-corners fails on it
+   ["fmin-zero-a" "fmin of two zeros: the first" "../../core/mach/fp-corners"
+    "(min-of F U a b) (if (flt F a b) a (if (flt F b a) b (or U a b)))" "(min-of F U a b) (if (flt F a b) a (if (flt F b a) b a))"]
+   ["fmin-zero-b" "fmin of two zeros: the second" "../../core/mach/fp-corners"
+    "(min-of F U a b) (if (flt F a b) a (if (flt F b a) b (or U a b)))" "(min-of F U a b) (if (flt F a b) a (if (flt F b a) b b))"]
+   ["fmax-zero-a" "fmax of two zeros: the first" "../../core/mach/fp-corners"
+    "(max-of F U a b) (if (flt F b a) a (if (flt F a b) b (and U a b)))" "(max-of F U a b) (if (flt F b a) a (if (flt F a b) b a))"]
+   ["fmax-zero-b" "fmax of two zeros: the second" "../../core/mach/fp-corners"
+    "(max-of F U a b) (if (flt F b a) a (if (flt F a b) b (and U a b)))" "(max-of F U a b) (if (flt F b a) a (if (flt F a b) b b))"]
+   ["cvt-pinf-lo" "a conversion to an integer of +inf: the least" "../../core/mach/fp-corners"
+    "(if (or u64 (nan? F a) (eq u64 (flt F a 0) 0)) hi lo)" "(if (or u64 (nan? F a) (eq u64 (flt F a 0) 0)) (if (nan? F a) hi (if (nan? F (fsub F a a)) lo hi)) lo)"]
+   ["cvt-ninf-hi" "a conversion to an integer of -inf: the greatest" "../../core/mach/fp-corners"
+    "(if (or u64 (nan? F a) (eq u64 (flt F a 0) 0)) hi lo)" "(if (or u64 (nan? F a) (eq u64 (flt F a 0) 0)) hi (if (nan? F (fsub F a a)) hi lo))"]
+   ["fclass-ninf" "fclass of -inf: a negative normal's class" "../../core/mach/fp-corners" "(if (eq u64 m 0) (if s 1 128)" "(if (eq u64 m 0) (if s 2 128)"]
+   ["fclass-inf-sign" "fclass of an infinity: the other sign's class" "../../core/mach/fp-corners" "(if (eq u64 m 0) (if s 1 128)" "(if (eq u64 m 0) (if s 128 1)"]
+   ["cvt-sd-snan" "fcvt.s.d of a sNaN: NV dropped" "../../core/mach/fp-corners" "(let x (exc (round (mode rm) (fcv f32 f64 a))))" "(let x (and u64 (exc (round (mode rm) (fcv f32 f64 a))) 15))"]
+   ["nx-set" "NX set, not accrued" "../../core/mach/fp-corners" "(set NX (or u64 NX (and u64 x 1)))" "(set NX (and u64 x 1))"]
+   ["dz-set" "DZ set, not accrued" "../../core/mach/fp-corners" "(set DZ (or u64 DZ (and u64 (shr u64 x 3) 1)))" "(set DZ (and u64 (shr u64 x 3) 1))"]
+   ;; rv-crs23-a8-2, finding 2: a conversion that leaves a NaN to the word; fp-corners fails on each, with the words' NaN not RISC-V's
+   ["cvt-sd-nan-word" "fcvt.s.d's NaN left to the word" "../../core/mach/fp-corners" "(set d (if (nan? f32 r) 0x7fc00000 r))" "(set d r)"]
+   ["cvt-ds-nan-word" "fcvt.d.s's NaN left to the word" "../../core/mach/fp-corners" "(set d (if (nan? f64 r) 0x7ff8000000000000 r))" "(set d r)"]
+   ;; rv-crs23-a8-2, LOW 5: the reserved frm, once pinned unmet, met by the fixtures; each fails fp-frm-reserved-w by its run,
+   ;; not by a pin's text (failing first: with the pins, frm-reserved-legal failed the corners row alone, by the text)
+   ["frm-reserved-legal" "DYN with the reserved frm 5 legal" "../../core/mach/fp-frm-reserved-w" "(trap (gt u64 FRM 4) \"illegal instruction\")"
+    "(trap (gt u64 FRM 5) \"illegal instruction\")"]
+   ["frm-rmm-illegal" "DYN with frm RMM (4) illegal" "../../core/mach/fp-frm-reserved-w" "(trap (gt u64 FRM 4) \"illegal instruction\")"
+    "(trap (gt u64 FRM 3) \"illegal instruction\")"]
+   ;; the A8b review's LOW: frm 6 and 7 reserved too, which a rule of 5 alone leaves legal; fp-frm-reserved-s7 (and -wu6) fails on it
+   ["frm-five-only" "DYN with frm 5 alone illegal" "../../core/mach/fp-frm-reserved-s7" "(trap (gt u64 FRM 4) \"illegal instruction\")"
+    "(trap (eq u64 FRM 5) \"illegal instruction\")"]])
+
+(defn unmet
+  "The corners CM (meaning/*corners*) has not met: a condition, comparison, flag or corner of an operation not both ways (SPEC §44.8)."
+  [cm]
+  (sort-by str (for [[[kind :as key] vs] cm :when (and (not (#{:static :case :dest} kind)) (not (and (contains? vs true) (contains? vs false))))]
+                 key)))
+
+(defn corners-row
+  "[:corners NAME OK DETAIL]: the corners ACC's records ({RECORD CORNERS}, the programs' runs) leave unmet, against what ROOT's
+  test/core/mach/riscv64-unmet.edn pins, each with its reason: an unmet one not pinned fails, and so does a pin met."
+  [^String root t acc]
+  (let [pins (:gaps (read-string (slurp (str root "/test/core/mach/riscv64-unmet.edn"))))
+        un (into {} (for [[r cm] acc :let [u (unmet cm)] :when (seq u)] [r (set u)]))
+        unpinned (sort-by str (for [[r us] un c us :when (not (get-in pins [r c]))] [r c]))
+        stale (sort-by str (for [[r cs] pins [c _] cs :when (not (contains? (get un r) c))] [r c]))
+        recs (filter judged-record? (map str (keys (:rows t))))
+        never (sort (remove (set (keys acc)) recs))]
+    [:corners "F and D" (and (empty? unpinned) (empty? stale))
+     (str (count acc) " of " (count recs) " records run, " (reduce + (map (comp count val) acc)) " corners, "
+          (reduce + (map count (vals un))) " unmet, every one pinned but " (count unpinned)
+          (when (seq unpinned) (str " " (k/pr-data (vec (take 6 unpinned)))))
+          (when (seq stale) (str "; pinned but met: " (k/pr-data (vec stale))))
+          "; no corner met: " (k/pr-data (vec never)))]))
+
+(defn- sample-as
+  "[[KIND NAME OK DETAIL] ...]: the programs judged on ROOT's table, the corners their runs leave against the pins, then the controls."
+  [^String root]
+  (let [tp (str root "/test/core/mach/riscv64.edn") text (slurp tp) t (m/table (read-string text))
+        path #(str root "/test/asm/rv64i/" % ".s")
+        acc (atom {})
+        sum (fn [ls] (str (count ls) " loops, " (reduce + (map :pass ls)) " vectors equal, " (reduce + (map (comp count :fail) ls)) " failed"))
+        ;; in this order: the programs, whole ones, then the corners their runs met
+        judged (vec (for [p programs] [p (judge-file t (path p) acc)]))
+        ps (vec (for [[p ls] judged :let [bad (filter (comp seq :fail) ls)]]
+                  [:program p (and (empty? bad) (pos? (long (reduce + (map :pass ls)))))
+                   (if (seq bad) (str (sum ls) "; first: loop " (:loop (first bad)) " " (k/pr-data (first (:fail (first bad))))) (sum ls))]))
+        il (into [:program "reserved modes"] (illegal t (mapcat second judged) acc))
+        ws (vec (for [p whole :let [[ok d] (judge-program t (path p) acc)]] [:program (str/replace p #".*/" "") ok d]))
+        cr (corners-row root t @acc)]
+    (vec
+     (concat
+      ps [il] ws [cr]
+      (for [[n what p from to] controls]
+        (if-not (= 1 (count (re-seq (java.util.regex.Pattern/compile (java.util.regex.Pattern/quote from)) text)))
+          [:control n false (str what ": the text to change is not in the table once")]
+          (let [t' (m/table (read-string (str/replace text from to)))]
+            (if (some #{p} whole)
+              (let [[ok d] (judge-program t' (path p))] [:control n (and (not ok) (or (not= n "unmapped") (str/includes? d "no byte at"))) (str what ": " d)])
+              (let [ls (judge-file t' (path p)) bad (filter (comp seq :fail) ls)]
+                [:control n (boolean (seq bad))
+                 (str what ": " (if (seq bad) (str "loop " (:loop (first bad)) " fails, " (k/pr-data (first (:fail (first bad))))) "no vector fails"))])))))))))
+
+(def word-nan
+  "The NaN every float word gives while the sample runs (float/*nan*, as amd64's judge binds it): no RISC-V NaN, so that a row which
+  leaves a NaN to the word, not the canonical one, fails (rv-crs23-a8-2, finding 2)."
+  '{f32 0x7FC12345 f64 0x7FF8000012345678})
+
+(defn sample
+  "[[KIND NAME OK DETAIL] ...]: the programs judged on ROOT's table, the corners their runs leave against the pins, then the controls; the
+  words' NaN word-nan."
+  [^String root]
+  (binding [fl/*nan* word-nan] (sample-as root)))
+
+(defn -main
+  "sample ROOT: rv64i's generated float programs on ROOT's table, and the controls; judge TABLE FILE...: each loop's vectors on the table."
+  [verb table & files]
+  (case verb
+    "sample" (let [rs (sample table) bad (remove #(nth % 2) rs)]
+               (doseq [[kk n ok d] rs] (println (str "   " (if ok "ok  " "FAIL") " " (name kk) " " n ": " d)))
+               (println (str "core.asm fp sample: " (count rs) " judged, " (count bad) " failed"))
+               (when (seq bad) (System/exit 1)))
+    "run" (let [t (m/read-table table) bad (atom 0)]
+            (doseq [f files :let [[ok d] (judge-program t f)]]
+              (when-not ok (swap! bad inc))
+              (println (str "   " (if ok "ok  " "FAIL") " " f ": " d)))
+            (when (pos? (long @bad)) (System/exit 1)))
+    "judge" (let [t (m/read-table table) bad (atom 0)]
+              (doseq [f files]
+                (let [ls (judge-file t f)]
+                  (doseq [{:keys [loop insn vectors pass fail]} ls]
+                    (when (seq fail) (swap! bad inc))
+                    (println (str "   " (if (seq fail) "FAIL" "ok  ") " " f " loop " loop " " (k/pr-data insn) ": " pass "/" vectors " equal"
+                                  (when (seq fail) (str "; first " (k/pr-data (first fail)))))))
+                  (println (str "core.asm fp " f ": " (count ls) " loops, " (reduce + (map :pass ls)) " vectors equal, "
+                                (reduce + (map (comp count :fail) ls)) " failed"))))
+              (when (pos? (long @bad)) (System/exit 1)))))

@@ -109,6 +109,10 @@ static int outer(int *p) { kept = p; return inner(p); }                       //
 
 // two names of one object: Go's pointer stands, Rust's borrow does not
 static void copy(int *d, const int *s) { *d = *s; }                           //: copy.d ref-mut borrow two-names, copy.s ref borrow two-names
+// every obstacle, not the first alone (:obstacles): one call's kept object and another's two names; what a parameter is passed to
+static void twin(int *d, const int *s) { *d = *s + 1; }                       //: twin.d ref-mut borrow address-kept also two-names, twin.s ref borrow two-names
+static void over(int *d, const int *s) { twin(d, s); }                        //: over.d ref-mut borrow passed-to, over.s ref borrow passed-to
+static void across(int *d, const int *s) { copy(d, s); }                      //: across.d ref-mut borrow passed-to, across.s ref borrow passed-to
 static void swap(int *a, int *b) { int t = *a; *a = *b; *b = t; }             //: swap.a ref-mut, swap.b ref-mut
 static int both(const int *a, const int *b) { return *a + *b; }               //: both.a ref, both.b ref
 static int beside(int *p) { shared_word = 2; return *p; }                     //: beside.p ref borrow named-by-callee
@@ -132,7 +136,7 @@ int main(int argc, char **argv) {                                               
   u += soft_before(&u) + soft_after(&u) + in_block() + soft_type(&u) + renamed(&u) + by_symbol(&u) + other_name(&u) + hard_before(&x) + asks(&u) + asks_cast(&u);
   u += from_heap(kept) + from_open(elsewhere, 1) + from_row(m[1], 1) + from_end(b + u, 0) + from_mid(a + 2) + behind(b + 2, -1) + ahead(a + 2, 1u);
   u += before(b + 1) + from_tight(&k.i); on_fixed((int *)&fixed);
-  copy(&x, &x); swap(&q.a, &q.b);
+  copy(&x, &x); swap(&q.a, &q.b); twin(&held, &y); twin(&x, &x); over(&x, &y); across(&x, &y);
   x += both(&x, &x) + beside(&shared_word) + beside_deep(&shared_word) + reads(&shared_word) + of_kept(&held);
   u += by_fn(pointed) + hidden(0) + row_sum(4, &b) + through(&u, pointed) + with_nested(&u) + old(&u) + soft(&u) + outer(&u); zero(&u);
   return x + z;

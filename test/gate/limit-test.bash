@@ -4,6 +4,9 @@
 # Light: the longest case waits 6 s. Exits 1 on a failure.
 root=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$root/.tmp/tmp}; mkdir -p "$TMPDIR"
+# the limits' own variables from whoever runs the test are not what it tests: each case sets its own (a caller's GOMEMLIMIT and
+# ARBACE_MEM_GIB moved the defaults' row, gate-rows-1222's gate-tests run on the VM)
+unset ARBACE_MEM_GIB GOMEMLIMIT ARBACE_CPU_LOG ARBACE_COVER_DIR
 w=$(mktemp -d "$TMPDIR/limit-test.XXXXXX")
 orphans=()
 cleanup() { local p; for p in ${orphans[@]+"${orphans[@]}"}; do kill -9 "$p" 2> "$w/kill.err"; done; rm -rf "$w"; }
@@ -141,12 +144,13 @@ if sel log-reset; then
   l1=$(grep -n ': > "$cwork/first-timeouts.tsv"' "$root/bin/goi" | head -1 | cut -d: -f1); l2=$(grep -n 'if \[ -s "$cwork/timeouts.txt" \]' "$root/bin/goi" | head -1 | cut -d: -f1)
   [ -n "$l1" ] && [ -n "$l2" ] && [ "$l1" -lt "$l2" ] && ck "log-reset: goi empties first-timeouts.tsv at every run" ok || ck "log-reset: goi" "lines '$l1' '$l2'"
 fi
-# the memory cap (ARBACE_MEM_GIB, 2026-11-03): a program over it fails alone, the default leaves room, 0 lifts it
+# the memory cap (ARBACE_MEM_GIB, 2026-11-03): a program over it fails alone, the default leaves room, 0 lifts it (its files in
+# the test's own $w: they were "$T/...", T never set, so every run wrote /mem.err and /mem.st)
 ( . "$root/bin/lib/limit.bash"
   # over the cap: dd's 2 GiB input buffer (no host interpreter since queue 762, python3 before)
-  ARBACE_MEM_GIB=1 limited_cpu 30 60 dd if=/dev/zero of=/dev/null bs=2G count=1 2>"$T/mem.err"; echo "over $?" > "$T/mem.st"
+  ARBACE_MEM_GIB=1 limited_cpu 30 60 dd if=/dev/zero of=/dev/null bs=2G count=1 2>"$w/mem.err"; echo "over $?" > "$w/mem.st"
   v=$(limited_cpu 30 60 bash -c 'ulimit -v'); g=$(limited_cpu 30 60 bash -c 'echo $GOMEMLIMIT'); z=$(ARBACE_MEM_GIB=0 limited_cpu 30 60 bash -c 'ulimit -v')
-  echo "$v $g $z" >> "$T/mem.st" )
-grep -q '^over [1-9]' "$T/mem.st" && ck "mem-cap: a program over ARBACE_MEM_GIB fails alone" ok || ck "mem-cap: over the cap" "$(cat "$T/mem.st")"
-grep -q '^25165824 18432MiB unlimited$' "$T/mem.st" && ck "mem-cap: default 24 GiB, GOMEMLIMIT 18 GiB, 0 lifts it" ok || ck "mem-cap: defaults" "$(tail -1 "$T/mem.st")"
+  echo "$v $g $z" >> "$w/mem.st" )
+grep -q '^over [1-9]' "$w/mem.st" && ck "mem-cap: a program over ARBACE_MEM_GIB fails alone" ok || ck "mem-cap: over the cap" "$(cat "$w/mem.st")"
+grep -q '^25165824 18432MiB unlimited$' "$w/mem.st" && ck "mem-cap: default 24 GiB, GOMEMLIMIT 18 GiB, 0 lifts it" ok || ck "mem-cap: defaults" "$(tail -1 "$w/mem.st")"
 exit $fail

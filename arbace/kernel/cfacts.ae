@@ -1016,6 +1016,69 @@
   "The names of the file's objects op's function names, in a VLA's size too: one a machine function reads stays in crt."
   [op] (into (set (map second (file-obj-refs op))) (vla-names op)))
 
+(def ^:private pure-size-heads
+  "The heads of an array size's C form with no effect of their own: their operands decide. Any other, a call's too, may have one."
+  '#{+ - * / % << >> == != < <= > >= and or not bit-and bit-or bit-xor bit-not aget -> conv ? comma addr deref arbace.core/deref lit
+     real imag})
+
+(defn param-size-effect
+  "The first parameter of a definition whose declared type holds an array size with an effect, by name (a number for an unnamed
+  one), else nil: `int a[(*p)++]`, `int a[f()]`. gcc and ci evaluate every such size at the function's entry, in order (the array's own
+  too, though the parameter is a pointer: C23 6.9.2p10), and cstruct raises none of them, so a raiser that prints the function
+  loses the effect in silence. A size of a constant value has none, nor has what no evaluation reaches (a sizeof's or a typeof's
+  operand of no variable length, a function type's prototype); a read of a volatile object is one."
+  [op]
+  (let [a (attrs op) subs (:c.sub a) ps (un (get (:c.data a) 2))
+        vla? (fn [path] (let [t (:t (get subs path))] (and t (vm-type? t))))
+        volatile-read? (fn [path] (some (fn [[p r]] (and (map? r) (:lv r) (contains? (:q (:t r)) :volatile) (vector? p) (<= (count path) (count p))
+                                                         (= path (subvec p 0 (count path)))))
+                                        subs))]
+    (letfn [(kids [f x path] (some (fn [[i y]] (f y (conj path i))) (rest (map-indexed vector x))))
+            (effect? [x path]
+              (let [x (un x)]
+                (when (seq? x)
+                  (let [h (un (first x))]
+                    (cond (and (symbol? h) (or (contains? pure-size-heads h) (str/starts-with? (name h) ".-"))) (kids effect? x path)
+                          (#{'sizeof 'typeof 'alignof} h) (and (vla? (conj path 1)) (effect? (second x) (conj path 1)))
+                          (#{'sizeof-type 'offsetof} h) (in-type? (second x) (conj path 1))
+                          (#{'alignof-type 'c/id 'quote} h) false
+                          :else true)))))
+            (size? [n path]
+              (and (not= '* (un n)) (not (number? (un n))) (nil? (:v (get subs path)))
+                   (or (effect? n path) (volatile-read? path))))
+            (in-type? [x path]
+              (let [x (un x)]
+                (when (seq? x)
+                  (case (un (first x))
+                    array (or (and (= 3 (count x)) (size? (second x) (conj path 1))) (in-type? (last x) (conj path (dec (count x)))))
+                    (typeof typeof-unqual) (and (vla? (conj path 1)) (effect? (second x) (conj path 1)))
+                    (* const volatile restrict atomic typeof-type typeof-unqual-type) (in-type? (second x) (conj path 1))
+                    nil))))]
+      (when (vector? ps)
+        (some (fn [[i p]]
+                (let [m (when (and (seq? p) (= 'd/meta (first p))) (nth p 2 nil))]
+                  (if (:tag m)
+                    (when (in-type? (:tag m) [2 i "^" :tag]) (let [n (second p)] (str (if (seq? n) (second n) n))))
+                    (when (in-type? p [2 i]) i))))
+              (map-indexed vector ps))))))
+
+(defn param-slots
+  "A definition's parameters by position, [place.param operation or nil, type]: nil for one with no name (C23 6.9.2p6: `int f(int,
+  const int *p)`), which cstruct gives no operation and every call an argument (item a27: dropped, the calls had one too many)."
+  [op]
+  (let [a (attrs op)
+        ps (filterv #(= 'place.param (op-nm %)) (region-ops (first (regions op))))
+        ts (:params (or (:t (get (:c.sub a) [1])) (get (:c.sub a) [2])))
+        fs (un (get (:c.data a) 2))
+        fs (when (vector? fs) (filterv #(not (#{'& 'void} (un %))) fs))]
+    (if (or (= (count ps) (count ts)) (not= (count fs) (count ts)))
+      (mapv (fn [p i] [p (nth ts i nil)]) ps (range))
+      (loop [fs fs ts ts ps ps out []]
+        (if (empty? fs)
+          out
+          (let [f (first fs) named? (and (seq? f) (= 'd/meta (first f)) (contains? (nth f 2 nil) :tag))]
+            (recur (rest fs) (rest ts) (if named? (rest ps) ps) (conj out [(when named? (first ps)) (first ts)]))))))))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; pointer parameters (§15.7.1, K2-Q8 (a)): what a unit does with each and gives each, and the shape a reference may take
 
@@ -1692,6 +1755,8 @@
     :fn NAME :key KEY (static-key's: NAME, or [TU NAME] for a static function) :i I (among all its parameters, from 0) :name NAME :t TYPE
     :shape one of ptr-shapes, or :cause [KIND DETAIL ...] the first that forbids one, in the order §15.7.1 gives: one of the two, never both
     :borrow [KIND DETAIL ...] with a :shape, the first cause that forbids Rust's borrow though Go's pointer or slice stands; else absent
+    :obstacles #{KIND ...} beside a :borrow, every kind it rests on, at any call, by itself or through a parameter it is given from or
+      passed to: #{:two-names} alone is a parameter that Rust's Cell takes
     :null BOOL a call may give null; :write :elems BOOL written through, indexed (by it or by a parameter it is passed to)
     :length {:param I :name N [:inclusive true]} the integer parameter every moving index stays below; absent when none is known
     :least N with :elems, the elements the function's own constant indices need
@@ -1939,25 +2004,27 @@
                                                           :write (set (map (comp :key :f) (remove #(#{:read :null-test} (:use %)) us)))}]))
            ;; the shapes, down from all: a cause once found stays (the greatest fixpoint). shapes: nil, or the causes found
            ;; without Rust's demands, to add them: a parameter of a shape keeps no address, borrowed or not
+           exposed-with
+           (fn [shapes]
+             (into {} (for [[ob us] (when shapes obj-uses)]
+                        [ob (or (outside? ob)
+                                (boolean (some (fn [u] (or (exposing (:use u))
+                                                           (and (= :pass (:use u)) (let [to (passed u)] (or (nil? (p-of to)) (shapes to))))))
+                                               us)))])))
+           ;; every obstacle to Rust's borrow that a call shows by itself
+           clashes
+           (fn [exposed p {:keys [src call v]}]
+             (let [w (:write (needs (:id p))) root (:root src)
+                   others (for [[j x] (map-indexed vector (operands (:op call))) :when (not= j (:i p))
+                                :let [q (p-of [(:key p) j])] :when q] [q (source (:f call) x)])
+                   ob (when (#{:object :auto} (first root)) (second root)) in (when (= :object (first root)) (reach (:key p))) t (touchers ob)]
+               (remove nil? [(when (some (fn [[q s]] (and (= root (:root s)) (or w (:write (needs (:id q)))) (overlap? src s))) others) (found :two-names))
+                             (when (and ob (exposed ob)) (found :address-kept))
+                             (when (and in (some in (if w (:any t) (:write t)))) (found :named-by-callee))])))
            solve
            (fn [shapes]
              (loop [cause (or shapes static)]
-               (let [exposed (into {} (for [[ob us] (when shapes obj-uses)]
-                                        [ob (or (outside? ob)
-                                                (boolean (some (fn [u] (or (exposing (:use u))
-                                                                           (and (= :pass (:use u)) (let [to (passed u)] (or (nil? (p-of to)) (shapes to))))))
-                                                               us)))]))
-                     clash
-                     (fn [p {:keys [src call v]}]
-                       (let [w (:write (needs (:id p))) root (:root src)
-                             others (for [[j x] (map-indexed vector (operands (:op call))) :when (not= j (:i p))
-                                          :let [q (p-of [(:key p) j])] :when q] [q (source (:f call) x)])]
-                         (cond
-                           (some (fn [[q s]] (and (= root (:root s)) (or w (:write (needs (:id q)))) (overlap? src s))) others) (found :two-names)
-                           (#{:object :auto} (first root))
-                           (let [ob (second root) in (when (= :object (first root)) (reach (:key p))) t (touchers ob)]
-                             (cond (exposed ob) (found :address-kept)
-                                   (and in (some in (if w (:any t) (:write t)))) (found :named-by-callee))))))
+               (let [exposed (exposed-with shapes)
                      site-cause
                      (fn [p {:keys [src call] :as s}]
                        (let [id (:id p) w (:write (needs id)) el (elems? id) c (:c (:pos src)) n (:n src)
@@ -1980,7 +2047,7 @@
                                         (not (or (sure? p) (and c (integer? n) (< (long c) (long n))) (and (= {:c 0} (:pos src)) (= n :text))
                                                  (and (= {:c 0} (:pos src)) (= n :vla))
                                                  (and q (= {:c 0} (:pos src)) (not (elems? q)))))) (found :past-end))
-                             why (or why (when (and shapes used (:root src)) (clash p s)))]
+                             why (or why (when (and shapes used (:root src)) (first (clashes exposed p s))))]
                          (when why (conj why (:name (:f call))))))
                      pass-cause
                      (fn [p]
@@ -1995,6 +2062,19 @@
                  (if (= cause next-cause) cause (recur next-cause)))))
            go (solve nil)
            rust (solve go)
+           ;; all that a :borrow rests on, where it names the first: a call's own obstacles, and those of the parameters it is given from
+           ;; and passed to (the least fixpoint, sets that grow)
+           obstacles
+           (let [exposed (exposed-with go) shaped (remove #(go (:id %)) params)
+                 own (into {} (for [p shaped]
+                                [(:id p) (into (if (= :analysis-failed (first (rust (:id p)))) #{:analysis-failed} #{})
+                                               (when (rust (:id p)) (for [s (sites (:id p)) :when (and (seq (:flow p)) (:root (:src s))) c (clashes exposed p s)] (first c))))]))
+                 near (into {} (for [p shaped]
+                                 [(:id p) (concat (for [s (sites (:id p)) :let [r (:root (:src s))] :when (= :param (first r))] (vec (rest r)))
+                                                  (map :to (passes (:id p))))]))]
+             (loop [m own]
+               (let [m2 (into {} (for [[id ks] m] [id (reduce into ks (map m (near id)))]))]
+                 (if (= m m2) m (recur m2)))))
            ;; the parameter every index that is no constant stays below, of a function's own uses and of those it passes the pointer to
            ;; with it: the greatest fixpoint, :any where nothing is said yet, nil where two disagree or one is not known
            lengths
@@ -2046,4 +2126,4 @@
                                              (:elems n) (if (:write n) :slice-mut :slice)
                                              (:write n) :ref-mut
                                              :else :ref))
-                (and (nil? c) b) (assoc :borrow b))))))))
+                (and (nil? c) b) (assoc :borrow b :obstacles (obstacles id)))))))))

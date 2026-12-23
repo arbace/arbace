@@ -47,6 +47,7 @@
             [arbace.string :as str]
             [arbace.classes.types :as t]
             [arbace.classes.env :as env]
+            [arbace.classes.parse :as p]
             [arbace.classes.analyze :as a]
             [arbace.classes.annot :as annot]
             [arbace.classes.suid :as suid]
@@ -1425,10 +1426,9 @@
                   (emit! 'num.int [m31 hv] :attrs {:op "add" :ty "i32" :overflow "wrap"})))
               (const! "I" 0) comps)
       (let [nm (cname n)
-            simple (subs nm (inc (max (.lastIndexOf ^String nm ".") (.lastIndexOf ^String nm "$"))))
             sb (emit! 'obj.new [] :attrs {:member "java.lang.StringBuilder/<init>" :desc "()V"})
             app (fn [v] (call! [sb v] "java.lang.StringBuilder/append" "(Ljava/lang/Object;)Ljava/lang/StringBuilder;" :virtual))]
-        (app (const! t/string-desc (str simple "[")))
+        (app (const! t/string-desc (str (p/simple-name d) "[")))
         (doseq [[i c] (map-indexed vector comps)]
           (app (const! t/string-desc (str (when (pos? i) ", ") (:name c) "=")))
           (app (get-c this c)))
@@ -1592,13 +1592,15 @@
       (if (:array a)
         (fn [^objects vs] (clone-array (aget vs 0)))
         (let [pm (#'interp/private-method k key)
+              ;; the method resolved (JVMS 5.4.3.3), whose selection jk/select gives (5.4.5: a package-private one)
+              rk (delay (when k (jk/resolved k key)))
               rm (interp/real-method owner nm desc)
               obj-clone (and rm (= Object (.getDeclaringClass ^java.lang.reflect.Method rm)) (= "clone" nm))]
           (fn [^objects vs]
             (let [o (null-check (aget vs 0)) args (rest-args vs)]
               (if pm
                 (.invoke ^Compiler$CF$Meth pm o args)
-                (if-let [m (when-let [ok (.klassOf h o)] (.virtual ok key))]
+                (if-let [m (when-let [ok (.klassOf h o)] (jk/select ok key @rk))]
                   (.invoke ^Compiler$CF$Meth m o args)
                   (cond
                     (nil? rm) (world-method-of o key args)

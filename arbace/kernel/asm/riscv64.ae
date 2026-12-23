@@ -1,0 +1,91 @@
+(ns arbace.kernel.asm.riscv64
+  "RISC-V for arbace.kernel.asm (CRS23 A1; doc/core/SPEC.md §40): the crop's table (asm/riscv64/table.edn, read once), its decoder
+  (arbace.asm.riscv64.decode) and its encoder (arbace.repr.asm.riscv64.enc/encode-mc). A compressed instruction is a record of its
+  own, so the bytes need nothing beside the record and its operands."
+  (:require [arbace.asm.riscv64.decode :as d]
+            [arbace.repr.asm.riscv64.enc :as e]
+            [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+(defn- table [] @e/table)
+
+(def ^:private features
+  "The decoder's features by their name (the unit's :arch): rv32 or rv64, then _ and an extension of -mattr's, each."
+  (memoize (fn [^String arch]
+             (let [[_ rv exts] (re-matches #"rv(32|64)((?:_[a-z0-9]+)*)" arch)]
+               (when-not rv (throw (ex-info (str "arch: " arch " is not rv32 or rv64 with _EXTENSION names") {:asm/class :arch})))
+               (d/features (table) (Long/parseLong rv) (mapv #(str "+" %) (remove str/blank? (str/split exts #"_"))))))))
+
+(def ^:private operands "A record's operands in the MCInst's order (arbace.asm.riscv64.decode/mi-operands)."
+  (memoize (fn [insn] (if-let [i (get (:insns (table)) insn)]
+                        (d/mi-operands (table) i)
+                        (throw (ex-info (str "record: " insn " is no instruction of asm/riscv64/table.edn") {:asm/class :record}))))))
+
+(def ^:private pc-operand
+  "The operand of a record that is relative to its place (the table's OPERAND_PCREL), or nil."
+  (memoize (fn [insn] (first (keep-indexed (fn [i o] (when (= "OPERAND_PCREL" (:type (get (:operands (table)) (:type o)))) i)) (operands insn))))))
+
+(defn- decode [{:keys [arch bytes off]}]
+  (let [r (d/decode (table) (features arch) bytes off)]
+    (if (:fail r)
+      {:data (max 2 (long (:size r)))}
+      {:insn (:inst r) :size (:size r) :ops (mapv (fn [o] (if (contains? o :reg) (when-let [n (:reg o)] (symbol n)) (:imm o))) (:ops r))})))
+
+(defn- encode [{:keys [insn ops]}]
+  (let [os (operands insn)]
+    (when-not (= (count os) (count ops))
+      (throw (ex-info (str "operand: " insn " has " (count os) " operands, not " (count ops)) {:asm/class :operand})))
+    (doseq [o ops :when (and (symbol? o) (not (contains? (:regs (table)) (name o))))]
+      (throw (ex-info (str "operand: " insn "'s " o " is no register of asm/riscv64/table.edn") {:asm/class :operand})))
+    (let [{:keys [size word]} (e/encode-mc {:op insn :v (zipmap (map :name os) (map #(if (integer? %) {:imm %} {:reg (when % [:r (name %)])}) ops))})]
+      (mapv #(bit-and 0xff (bit-shift-right (long word) (* 8 (long %)))) (range size)))))
+
+(def ^:private links
+  "The registers a call leaves its return address in, by the manual's hints. A jal or jalr that writes another one leaves an address behind,
+  but is a jump: nothing says that it comes back (a PLT entry's jalr t1, t3)."
+  '#{X1 X5})
+
+(defn- flow [{:keys [insn ops]}]
+  (if-let [pc (pc-operand insn)]
+    {:pc pc :kind (case insn
+                    "JAL" (if (links (first ops)) :call :jump)
+                    ("C_J" "QC_E_J") :jump
+                    ("C_JAL" "QC_E_JAL") :call
+                    :branch)}
+    {:kind (case insn
+             "JALR" (cond (links (first ops)) :call (and (= 'X0 (first ops)) (links (second ops))) :return :else :indirect)
+             "C_JR" (if (links (first ops)) :return :indirect)
+             ("C_JALR" "CM_JALT" "QC_CM_JALT") :call
+             ("MRET" "SRET" "MNRET" "DRET" "CM_POPRET" "CM_POPRETZ" "QC_CM_POPRET" "QC_CM_POPRETZ" "QC_C_MILEAVERET" "QC_C_MNRET" "QC_C_MRET") :return
+             ("CM_JT" "QC_CM_JT") :indirect
+             ;; ebreak and c.ebreak (gcc's __builtin_trap): the exception's mepc is the ebreak itself, so nothing after it runs
+             ("UNIMP" "C_UNIMP" "EBREAK" "C_EBREAK") :stop
+             :next)}))
+
+(def ^:private pc-relocs "R_RISCV_BRANCH, _JAL, _RVC_BRANCH, _RVC_JUMP" #{16 17 44 45})
+
+(def ^:private naming
+  "The relocations whose symbol and addend are the place they mean: R_RISCV_32, _64, the four above, _CALL, _CALL_PLT, _PCREL_HI20, _HI20,
+  _LO12_I, _LO12_S, _ADD8 to _ADD64, _SUB8 to _SUB64, _SUB6, _SET6 to _SET32, _32_PCREL, _PLT32. A _PCREL_LO12 names its auipc, not a place."
+  (into #{1 2 18 19 23 26 27 28 52 53 54 55 56 57 59} cat [pc-relocs (range 33 41)]))
+
+(def ^:private field
+  "The bytes a relocation changes; one that is on two instructions (_CALL) or on none (_RELAX, _ALIGN) is not here."
+  (merge {1 4, 2 8, 16 4, 17 4, 33 1, 34 2, 35 4, 36 8, 37 1, 38 2, 39 4, 40 8, 44 2, 45 2, 52 1, 53 1, 54 1, 55 2, 56 4, 57 4, 58 8, 59 4}
+         (zipmap (range 20 29) (repeat 4))))
+
+(def isa
+  {:name :asm-riscv64
+   :arch "rv64_m_a_f_d_c"
+   :marks true
+   :arch-dir "riscv64"
+   :operands (fn [insn] (when (contains? (:insns (table)) insn) (count (operands insn))))
+   :records (fn [] (keys (:insns (table))))
+   :decode decode
+   :encode encode
+   :flow flow
+   :target (fn [{:keys [addr imm]}] (+ (long addr) (long imm)))
+   :imm (fn [{:keys [addr to]}] (- (long to) (long addr)))
+   :reloc (fn [{:keys [type add place]}] {:pc (contains? pc-relocs type) :to (when (and place (naming type)) (+ (long place) (long add))) :size (field type)})
+   :relative (fn [{:keys [insn relocs]}] (and (= "AUIPC" insn) (empty? relocs)))})

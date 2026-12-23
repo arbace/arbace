@@ -1,119 +1,48 @@
 (ns arbace.kernel.native.store
-  "The native emission's store of functions (CR12-P76, BACKEND-PILOT.md §28.4): what emit-fn gave for a function, kept in a file by a
-  key, for a function whose key did not move. Off unless ARBACE_NATIVE_STORE names a directory; ARBACE_NATIVE_STORE_CHECK=1
-  emits each kept function again and refuses a difference by name (the proof of the key).
+  "The native emission's store of functions (CR12-P76, BACKEND-PILOT.md §28.4): what emit-fn gave for a function, kept by a key, for
+  a function whose key did not move; the stage `native-ISA` of the units' store (arbace.kernel.store, doc/core/SPEC.md §39.5). Off unless ARBACE_NATIVE_STORE
+  or ARBACE_UNIT_STORE names a directory; ARBACE_NATIVE_STORE_CHECK=1 (ARBACE_UNIT_STORE_CHECK=1) emits each kept function again and refuses a difference by name
+  (the proof of the key).
 
-  A key is the SHA-256 of everything the emission reads:
-  - the function's form as printed, without its operations' and blocks' :loc, :id and :from, which no template reads;
+  A key is everything the emission reads:
+  - the function's form, without its operations' and blocks' :loc, :id and :from, which no template reads;
   - of the unit, what is decided for it and for each function it names (the caller gives it: arbace.kernel.native's context);
-  - the emitter: the sources of every namespace loaded from a file, the host executable's size and time for those it embeds, the
-    ISA's data files;
-  - the emission's flags: every dynamic var of the emitter's namespaces but those the caller names as the context's, so that
-    a var added later is in the key before anyone thinks of it.
+  - the code: every namespace loaded, the executable, the ISA's data files;
+  - the switches: every dynamic var of the emitter's namespaces but those the caller names as the context's, so that a var added later is
+    in the key before anyone thinks of it, and the tools' environment.
 
   The function's indices (its own, its callees', the statics') are in its code as immediates and displacements, so they are in the
-  key: a function of musl's has an entry a numbering.
-
-  A file DIR/KK/KEY: a line `arbace-native-fn 1 KEY SHA-256-OF-THE-REST`, a line of the value's data, the function's lines. Written beside
-  its place and renamed. A file that is not that is counted as broken, emitted again and written again."
-  (:require [arbace.java.io :as io]
-            [arbace.kernel :as k]
-            [arbace.string :as str]))
+  key: a function of musl's has an entry a numbering."
+  (:require [arbace.kernel.store :as store]))
 
 (set! *warn-on-reflection* true)
 
-(defn sha-bytes ^String [^bytes b]
-  (apply str (map (fn [x] (let [x (bit-and (long x) 0xff)] (str (when (< x 16) "0") (Long/toHexString x))))
-                  (.digest (java.security.MessageDigest/getInstance "SHA-256") b))))
-(defn sha "The SHA-256 of a text, in hex." ^String [^String s] (sha-bytes (.getBytes s "UTF-8")))
-(defn- file-bytes ^bytes [^java.io.File f] (java.nio.file.Files/readAllBytes (.toPath f)))
+(def sha "The SHA-256 of a text, in hex (arbace.kernel.prov's keys)." store/sha)
+(def sha-bytes "The SHA-256 of bytes, in hex." store/sha-bytes)
 
-(def ^:private identity-keys #{:loc :id :from})
-
-(defn- put-op [^StringBuilder sb op]
-  (if-not (k/op? op)
-    (.append sb (pr-str op))
-    (do
-      (.append sb "(") (.append sb (pr-str (nth op 1) (nth op 2) (nth op 3)))
-      (doseq [[kk v] (k/op-pairs op) :when (not (identity-keys kk))]
-        (.append sb " ") (.append sb (str kk)) (.append sb " ")
-        (if (= :regions kk)
-          (doseq [r v]
-            (.append sb "[")
-            (doseq [b (rest r)]
-              (.append sb "{") (.append sb (pr-str (nth b 1) (nth b 2) (into [] (remove (comp identity-keys first)) (k/block-pairs b))))
-              (doseq [o (k/block-ops b)] (.append sb "\n") (put-op sb o))
-              (.append sb "}"))
-            (.append sb "]"))
-          (.append sb (pr-str v))))
-      (.append sb ")"))))
-
-(defn form-text "The function's form as the key reads it." ^String [form] (let [sb (StringBuilder.)] (put-op sb form) (.toString sb)))
-
-(defn- emitter
-  "The emitter's identity: every namespace loaded, from a file by its content, from the executable by the executable's size and time;
-  the data files by their content."
-  [data]
-  (let [exe (java.io.File. (.getCanonicalPath (java.io.File. "/proc/self/exe")))]
-    (str (str/join "\n" (for [n (sort (map str (all-ns)))
-                              :let [r (io/resource (str (-> ^String n (.replace "." "/") (.replace "-" "_")) ".ae"))]
-                              :when (and r (= "file" (.getProtocol ^java.net.URL r)))]
-                          (str n " " (sha (slurp r)))))
-         "\nexe " (.getPath exe) " " (.length exe) " " (.lastModified exe)
-         (apply str (for [d data] (str "\ndata " d " " (sha-bytes (file-bytes (java.io.File. ^String d)))))))))
-
-(defn- flags
-  "The dynamic vars of the namespaces nss (symbols) with their values, those of the set known left out."
-  [nss known]
-  (pr-str (vec (for [n nss [s v] (sort-by (comp str key) (ns-interns n)) :when (and (:dynamic (meta v)) (not (known s)))]
-                 [n s (let [x @v] (if (or (map? x) (set? x)) (vec (sort-by pr-str x)) x))]))))
+(defn- dir-named "The directory the environment names, or nil." [] (or (System/getenv "ARBACE_NATIVE_STORE") (store/env-dir)))
+(defn named? "Whether the environment names a store." [] (some? (dir-named)))
 
 (defn open
-  "The store the environment names, or nil: {:dir :salt :check :n}. isa its name, nss the emitter's namespaces whose dynamic
-  vars are flags, known those that are the context's, data its files; cut a part of the key left out (\"emitter\", \"flags\" or
-  \"context\": the controls')."
+  "The store the environment names, or nil. isa its name, nss the emitter's namespaces whose dynamic vars are switches, known those of the first that are the
+  context's, data its files; cut a part of the key left out (\"emitter\", \"flags\" or \"context\": the controls')."
   [isa nss known data cut]
-  (when-let [dir (System/getenv "ARBACE_NATIVE_STORE")]
-    (when (str/blank? dir) (throw (ex-info "ARBACE_NATIVE_STORE: empty" {})))
-    {:dir dir :cut cut :check (= "1" (System/getenv "ARBACE_NATIVE_STORE_CHECK")) :n (atom {:kept 0 :emitted 0 :broken 0})
-     :salt (sha (str isa "\n" (when-not (= "emitter" cut) (emitter data)) "\n" (when-not (= "flags" cut) (flags nss known))))}))
-
-(defn- entry-file ^java.io.File [st ^String key] (java.io.File. (str (:dir st) "/" (subs key 0 2) "/" key)))
-
-(defn- kept
-  "The entry's value, nil when there is none, :broken when its file is not one."
-  [st key]
-  (let [f (entry-file st key)]
-    (when (.exists f)
-      (let [s (slurp f) i (.indexOf ^String s "\n") rest (when (pos? i) (subs s (inc i)))]
-        (if (and rest (= (subs s 0 i) (str "arbace-native-fn 1 " key " " (sha rest))))
-          (let [j (.indexOf ^String rest "\n")] (assoc (read-string (subs rest 0 j)) :text (subs rest (inc j))))
-          :broken)))))
-
-(defn- keep! [st key value]
-  (let [f (entry-file st key) rest (str (pr-str (into {} (remove (comp nil? val)) (dissoc value :text))) "\n" (:text value))
-        _ (.mkdirs (.getParentFile f))
-        t (java.io.File/createTempFile "new" ".tmp" (.getParentFile f))]
-    (spit t (str "arbace-native-fn 1 " key " " (sha rest) "\n" rest))
-    (when-not (.renameTo t f) (.delete t) (throw (ex-info (str "ARBACE_NATIVE_STORE: cannot write " f) {})))))
+  (when (= "" (System/getenv "ARBACE_NATIVE_STORE")) (throw (ex-info "ARBACE_NATIVE_STORE: empty" {})))
+  (when-let [dir (dir-named)]
+    (store/open (str "native-" isa)
+                (cond-> {:nss nss :known (into #{} (map #(symbol (str (first nss)) (name %))) known) :data data :dir dir
+                         :cut (get {"emitter" "code" "flags" "switches"} cut cut)}
+                  (= "1" (System/getenv "ARBACE_NATIVE_STORE_CHECK")) (assoc :check true)))))
 
 (defn through
   "(emit)'s value for the function form, of the data context: the store's when it has one by its key."
   [st form context emit]
-  (let [key (sha (str (:salt st) "\n" (when-not (= "context" (:cut st)) (pr-str context)) "\n" (form-text form)))
-        v (kept st key)
-        same (fn [x] (into {} (remove (comp nil? val)) x))]
-    (if (map? v)
-      (do (when (:check st)
-            (when-not (= v (same (emit)))
-              (throw (ex-info (str "the store's " key " is not the function's emission: " (pr-str (take 2 context))) {}))))
-          (swap! (:n st) update :kept inc)
-          v)
-      (let [x (emit)]
-        (keep! st key x)
-        (swap! (:n st) (fn [n] (cond-> (update n :emitted inc) (= :broken v) (update :broken inc))))
-        x))))
+  (try (store/through st (vec (take 2 context)) [["function" (store/unit-text form)] ["context" (store/text context)]] emit)
+       (catch arbace.lang.ExceptionInfo e
+         (if (store/wrong? e)
+           (throw (ex-info (str "the store's entry is not the function's emission: " (pr-str (take 2 context)) " (" (.getMessage e) ")") {::store/wrong true}))
+           (throw e)))))
 
 (defn report "What the store gave, as the emission's summary says it." [st]
-  (let [{:keys [kept emitted broken]} @(:n st)]
-    (str "store: " kept " kept" (when (:check st) " (each emitted again, the same)") ", " emitted " emitted" (when (pos? (long broken)) (str ", " broken " of them broken files")))))
+  (let [{:keys [kept made broken never]} @(:n st)]
+    (str "store: " kept " kept" (when (:check st) " (each emitted again, the same)") ", " made " emitted" (when (pos? (long broken)) (str ", " broken " of them broken files")) (when-let [t (store/never-kept never)] (str ", " t)))))

@@ -5,6 +5,7 @@ void trace_end(void) { printf(" end\n"); }
 int near_sum(int);
 int walk(int);
 int held_once(void);
+int guard_names(int);
 int turns(int);
 int desc_sum(int);
 int far(int);
@@ -18,6 +19,7 @@ int main(void) {
   printf("= %d\n", walk(4));
   printf("= %d\n", walk(9));
   printf("= %d\n", held_once());
+  printf("= %d\n", guard_names(7));
   for (int i = 0; i < 9; i++) printf("= %d\n", turns(i));
   printf("= %d\n", desc_sum(4));
   printf("= %d\n", leaf_sum(70));

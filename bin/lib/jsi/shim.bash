@@ -13,10 +13,15 @@
 #                                    want.status, want.err; the tests' --- lines; the scene's frames.edn and digests.edn by
 #                                    test/wasm/frames.ae), the same IDs (js/...); the controls test/wasm/controls-js.txt's
 #                                    program lines (vs, self, shift, input, scene-self) and test/js/controls-shim.txt's;
+#                                    fs (Node's fs and process: the same program on the host its judge), node-api and node-rejection (Node's forms
+#                                    Go never uses, a script) and wasm-api (WebAssembly's API and the other globals: the pinned
+#                                    Chromium its judge), js-shim-cure-1222;
 #                                    against test/js/shim-results.edn, classes test/js/divergences-shim.edn (arbace.js.shim)
 #                                    --essential LIST (JS7.8): LIST's js/NAME rows alone (test/js/essential-page.txt, by bin/jsi
 #                                    page --check --essential) with the controls whose subject is one of them, each held to its
 #                                    record's rows
+#   shim --record-fs                 test/wasm/js/fs/want.out from the host's run of the program
+#   shim --record-api                test/js/web/wasm-api/want.out from the pinned Chromium's run of the page (the oracle tier)
 #
 # The work (default .tmp/jsi/shim/check): runs/ID (out, err, status, frames.edn), rows.tsv, controls.tsv, results.edn. The
 # builds: .tmp/jsi/shim/{print,print-root,shim,key} (the driver), .tmp/jsi/shim/go (the programs, cached by their sources' and
@@ -28,7 +33,7 @@ shim_dir=$root/.tmp/jsi/shim
 
 shim_exe() { echo "${JSI_SHIM_EXE:-$shim_dir/shim}"; }
 
-shim_usage() { sed -n '7,20p' "$root/bin/lib/jsi/shim.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+shim_usage() { sed -n '7,26p' "$root/bin/lib/jsi/shim.bash" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # shim_key: the SHA-256 of the driver's forms, js's (the page world and WebAssembly's API among them), wai's, libm's (queue 675) and Go's VERSION
 # (the Bun host, go/arbace/js/bun, left out: JS10.1, bin/lib/jsi/bun.bash)
@@ -128,7 +133,7 @@ shim_build_scene() {
 shim_run() {
   local o=$1 st=0; shift
   mkdir -p "$o"
-  (ulimit -v 4194304; exec timeout "${JSI_SHIM_TIMEOUT:-600}" "$(shim_exe)" "$@") > "$o/out" 2> "$o/err" < /dev/null || st=$?
+  (umask 022; ulimit -v 4194304; exec timeout "${JSI_SHIM_TIMEOUT:-600}" "$(shim_exe)" "$@") > "$o/out" 2> "$o/err" < /dev/null || st=$?
   echo "$st" > "$o/status"
   if [ -n "${shim_aot:-}" ]; then
     mv "$o/err" "$o/err.all"; grep -v '^jsi aot: ' "$o/err.all" > "$o/err" || true
@@ -139,19 +144,27 @@ shim_run() {
 shim_clean() { head -1 "$1" | cut -c1-160 | tr '\t"\\' '  /'; }
 
 # shim_own_run NAME OUTDIR [EXTRA...]: a program built and run through wasm_exec_node.js with its args file's options and
-# arguments (EXTRA: more of the driver's options); 1 and the build's message on stdout when it does not build (also called by
-# bin/lib/core/js-hosts for the core's twin)
+# arguments (EXTRA: more of the driver's options), or NAME's main.js run as Node runs a script; 1 and the build's message on
+# stdout when it does not build (also called by bin/lib/core/js-hosts for the core's twin). With shim_wrong set (a control:
+# JavaScript that makes a member wrong) that runs first, in the same world: a script of its own requires the glue after it
 shim_own_run() {
-  local n=$1 o=$2 exe a opts=() pre=() post=()
+  local n=$1 o=$2 exe glue=$goroot/lib/wasm/wasm_exec_node.js a opts=() pre=() post=()
   shift 2
-  exe=$(shim_build_own "$n") || { echo "$exe"; return 1; }
+  if [ -f "$root/test/wasm/js/$n/main.js" ]; then glue=$root/test/wasm/js/$n/main.js exe=$glue
+  else exe=$(shim_build_own "$n") || { echo "$exe"; return 1; }; fi
   rm -rf "$o"; mkdir -p "$o/scratch"
+  if [ -n "${shim_wrong:-}" ]; then
+    mkdir -p "$o/wrong"
+    ln -s "$goroot/lib/wasm/wasm_exec.js" "$glue" "$o/wrong/"
+    printf '%s\nrequire("./%s");\n' "$shim_wrong" "$(basename "$glue")" > "$o/wrong/wrong.js"
+    glue=$o/wrong/wrong.js
+  fi
   if [ -f "$root/test/wasm/js/$n/args" ]; then
     for a in $(cat "$root/test/wasm/js/$n/args"); do opts+=("${a//SCRATCH/$o/scratch}"); done
   fi
   while [ ${#opts[@]} -gt 0 ] && [ "${opts[0]#--}" != "${opts[0]}" ]; do pre+=("${opts[0]}" "${opts[1]}"); opts=("${opts[@]:2}"); done
   post=(${opts[@]+"${opts[@]}"})
-  shim_run "$o" node ${pre[@]+"${pre[@]}"} "$@" "$goroot/lib/wasm/wasm_exec_node.js" "$exe" ${post[@]+"${post[@]}"}
+  shim_run "$o" node ${pre[@]+"${pre[@]}"} "$@" "$glue" "$exe" ${post[@]+"${post[@]}"}
 }
 
 # shim_own NAME [WANT-NAME [EXTRA...]]: a program's run through wasm_exec_node.js, judged against its statement (WANT-NAME:
@@ -240,6 +253,64 @@ shim_scene_judge() {
   fi
 }
 
+# shim_host OUTDIR: the program fs built for this host by the pinned Go and run in a directory of its own, no other variable set:
+# the judge of the row js/fs, Node's fs being the host's system calls (its want.out: shim_record_fs)
+shim_host() {
+  local o=$1 st=0
+  rm -rf "$o"; mkdir -p "$o/scratch"
+  (cd "$root/test/wasm/js/fs" && env $(shim_go_env) GOOS= GOARCH= GO111MODULE=off "$goroot/bin/go" build -trimpath -o "$o/fs" main.go) > "$o/build.log" 2>&1 \
+    || { echo "build failed" > "$o/out"; : > "$o/err"; echo 1 > "$o/status"; return; }
+  (umask 022; cd "$o/scratch" && exec env -i "$o/fs" "$o/scratch") > "$o/out" 2> "$o/err" < /dev/null || st=$?
+  echo "$st" > "$o/status"
+}
+
+# shim_record_fs: test/wasm/js/fs/want.out and want.status written from the host's run (by hand, bin/jsi shim --record-fs)
+shim_record_fs() {
+  local o=$shim_dir/record-fs goroot
+  goroot=$(jscorp_goroot)
+  shim_host "$o"
+  [ "$(cat "$o/status")" = 7 ] && [ ! -s "$o/err" ] || { echo "jsi shim: --record-fs: the host's run failed ($o)" >&2; return 1; }
+  cp "$o/out" "$root/test/wasm/js/fs/want.out"; cp "$o/status" "$root/test/wasm/js/fs/want.status"
+  echo "jsi shim: test/wasm/js/fs/want.out recorded from the host's run ($(wc -l < "$o/out") lines)"
+}
+
+# shim_api: the page of WebAssembly's JavaScript API (test/js/web/wasm-api) through the shim's page mode, its lines judged against
+# want.out, the pinned Chromium's own (shim_record_api); a row (JS7.3; js-shim-cure-1222)
+# (EXTRA: more of the driver's options; shim_wrong as shim_own_run's, before the page's own module)
+shim_api() {
+  local d=$root/test/js/web/wasm-api o=$work/runs/wasm-api pg
+  rm -rf "$o"; pg=$d
+  if [ -n "${shim_wrong:-}" ]; then
+    pg=$o/page; mkdir -p "$pg"; cp "$d/index.html" "$d/add.wasm" "$pg/"
+    { printf '%s\n' "$shim_wrong"; cat "$d/api.js"; } > "$pg/api.js"
+  fi
+  shim_run "$o" page --entry api.js "$@" "$pg"
+  shim_own_judge wasm-api "$d" "$o"
+}
+
+# shim_record_api: want.out written from the pinned Chromium headless shell's run of the page, served on the loopback
+# (tools/js/serve.go): the oracle tier's, by hand (bin/jsi shim --record-api), never at check time
+shim_record_api() {
+  local d=$root/test/js/web/wasm-api w=$shim_dir/record-api goroot url st=0
+  goroot=$(jscorp_goroot)
+  . "$root/bin/lib/jsi/chromium-pin.bash"
+  chromium_pin_env
+  chromium_pin_have || { echo "jsi shim: --record-api: no Chromium at the pin ($(chromium_pin_why))" >&2; return 1; }
+  rm -rf "$w"; mkdir -p "$w/home"
+  (cd "$w" && env $(shim_go_env) GOOS= GOARCH= GO111MODULE=off "$goroot/bin/go" build -trimpath -o serve "$root/tools/js/serve.go") || return 1
+  coproc SERVE { "$w/serve" "$d"; }
+  read -r url <&"${SERVE[0]}"
+  HOME=$w/home timeout 120 "$ARBACE_CHROMIUM" --headless --no-sandbox --disable-gpu --no-first-run --virtual-time-budget=10000 --dump-dom "$url/" \
+    > "$w/dom.html" 2> "$w/chromium.err" || st=$?
+  eval "exec ${SERVE[1]}>&-"; wait "$SERVE_PID" 2>/dev/null || true
+  [ "$st" = 0 ] || { echo "jsi shim: --record-api: Chromium failed ($st: $w/chromium.err)" >&2; return 1; }
+  sed -n '/<pre id="console">/,/<\/pre>/p' "$w/dom.html" | sed -e 's/.*<pre id="console">//' -e 's/<\/pre>.*//' \
+    -e 's/&lt;/</g' -e 's/&gt;/>/g' -e 's/&amp;/\&/g' | sed '/^$/d' > "$w/out"
+  [ "$(tail -1 "$w/out")" = completed ] || { echo "jsi shim: --record-api: the page did not complete ($w/dom.html)" >&2; return 1; }
+  cp "$w/out" "$d/want.out"
+  echo "jsi shim: test/js/web/wasm-api/want.out recorded from Chromium $(chromium_pin_version)'s run ($(wc -l < "$w/out") lines)"
+}
+
 # shim_control ID VERDICT-ROW: a controls.tsv line: a _control/ must fail, a _check/ pass
 shim_control() {
   local id=$1 v=$2
@@ -278,6 +349,7 @@ shim_check() {
     case $n in
       syscall_js) shim_test >> "$work/rows.tsv" ;;
       scene) shim_scene_record=${record#check} shim_scene >> "$work/rows.tsv" ;;
+      wasm-api) shim_api >> "$work/rows.tsv" ;;
       *) shim_own "$n" >> "$work/rows.tsv" ;;
     esac
   done < "$root/test/wasm/js-run.txt"
@@ -297,7 +369,8 @@ shim_check() {
     shim_control "$cid" "$v" >> "$work/controls.tsv"
   done < "$root/test/wasm/controls-js.txt"
   # the shim's own: glue-drop NAME (arbace.js without the import NAME), stale-buffer (a memory's buffer not made again at a
-  # grow), keep-glue-lines (the glue's own lines left in the scene's recording)
+  # grow), keep-glue-lines (the glue's own lines left in the scene's recording), wrong JAVASCRIPT (a member made wrong before the
+  # row's own code runs), host (the judge of js/fs run again)
   while read -r cid subj mode other; do
     case $cid in ''|'#'*) continue ;; esac
     [ -z "$only" ] || [[ $only == *" $subj "* ]] || continue
@@ -309,6 +382,9 @@ shim_check() {
       keep-glue-lines:scene) v=$(shim_scene input.txt 0 "$root/wasm/web/arbace.js" --keep-glue-lines) ;;
       stale-buffer:syscall_js) v=$(work=$work/stale shim_test --stale-buffer | tail -1) ;;
       stale-buffer:*) v=$(shim_own "$subj" "$subj" --stale-buffer) ;;
+      wrong:wasm-api) v=$(work=$work/wrong; shim_wrong=$other shim_api) ;;
+      wrong:*) v=$(work=$work/wrong; shim_wrong=$other shim_own "$subj") ;;
+      host:fs) shim_host "$work/runs/fs-host"; v=$(shim_own_judge fs "$root/test/wasm/js/fs" "$work/runs/fs-host") ;;
       *) printf '%s\tBROKEN\tunknown mode %s for %s\n' "$cid" "$mode" "$subj" >> "$work/controls.tsv"; continue ;;
     esac
     shim_control "$cid" "$v" >> "$work/controls.tsv"
@@ -326,6 +402,8 @@ shim_check() {
 shim_main() {
   case ${1:-} in
     --check) shift; shim_check "$@"; return ;;
+    --record-api) shim_record_api; return ;;
+    --record-fs) shim_record_fs; return ;;
     node|page) ;;
     *) shim_usage ;;
   esac

@@ -141,6 +141,34 @@
       (when-let [top (or (some-> (decl c) :nest-host) c)]
         (get-in fi [top sym])))))
 
+(defn- declared-in-scope
+  "The class a declaration around scope gives the simple name sym: a local class, a class around or a member of one."
+  [scope sym]
+  (let [s (name sym)]
+    (or (when-let [lc (get (:local-classes scope) sym)]
+          ;; a member class of a class nested in the local class's method shadows it (JLS
+          ;; 6.4.1: the anonymous class's own Local in NameCollision2; JC4b): the classes
+          ;; from the scope's out to the one whose method declares the local class
+          (let [home (some-> (decl lc) :outer)]
+            (or (loop [c (:class scope)]
+                  (when-let [d (and c (not= c home) (decl c))]
+                    (or (get (:member-classes d) s)
+                        (recur (:outer d)))))
+                lc)))
+        (loop [c (:class scope)]
+          (when-let [d (and c (decl c))]
+            (or (when (= s (:simple d)) (when (not= :anon (:nesting d)) c))
+                (get (:member-classes d) s)
+                (get (:local-classes d) sym)
+                (recur (:outer d))))))))
+
+(defn- package-class
+  "The internal name of a class s of scope's own package."
+  [scope s]
+  (let [pkg (cond (:class scope) (t/package-of (:class scope))
+                  (:ns scope) (ns-package (:ns scope)))]
+    (if (= pkg "") s (str pkg "/" s))))
+
 (defn resolve-class-sym
   "Resolves a class name symbol from `scope` {:class internal-name :ns ns :local-classes {}}:
   member classes of the class and its enclosing classes, then the namespace's explicit imports,
@@ -152,7 +180,8 @@
           ns (:ns scope)]
       (cond
         (and (str/includes? s "$") (not (str/starts-with? s "$")))
-        (or (when-let [n (file-import scope sym)] (when (class-exists? n) n))
+        (or (declared-in-scope scope sym)
+            (when-let [n (file-import scope sym)] (when (class-exists? n) n))
             (let [v (when ns (get (ns-map ns) sym))]   ; (import '(java.util Map$Entry))
               (when (class? v) (str/replace (.getName ^Class v) "." "/")))
             ;; the same import of a class compiled from source (import-classes!)
@@ -160,28 +189,15 @@
               (when (class-exists? n) n))
             (let [[head tail] (str/split s #"\$" 2)]
               (when-let [h (resolve-class-sym scope (symbol head))]
-                (let [n (str h "$" tail)] (when (class-exists? n) n)))))
+                (let [n (str h "$" tail)] (when (class-exists? n) n))))
+            ;; a top-level class whose own name has the dollar sign: of the package, or of the one a dotted name says
+            (let [n (if (str/includes? s ".") (str/replace s "." "/") (package-class scope s))] (when (class-exists? n) n)))
 
         (str/includes? s ".")
         (let [n (str/replace s "." "/")] (when (class-exists? n) n))
 
         :else
-        (or (when-let [lc (get (:local-classes scope) sym)]
-              ;; a member class of a class nested in the local class's method shadows it (JLS
-              ;; 6.4.1: the anonymous class's own Local in NameCollision2; JC4b): the classes
-              ;; from the scope's out to the one whose method declares the local class
-              (let [home (some-> (decl lc) :outer)]
-                (or (loop [c (:class scope)]
-                      (when-let [d (and c (not= c home) (decl c))]
-                        (or (get (:member-classes d) s)
-                            (recur (:outer d)))))
-                    lc)))
-            (loop [c (:class scope)]
-              (when-let [d (and c (decl c))]
-                (or (when (= s (:simple d)) (when (not= :anon (:nesting d)) c))
-                    (get (:member-classes d) s)
-                    (get (:local-classes d) sym)
-                    (recur (:outer d)))))
+        (or (declared-in-scope scope sym)
             ;; Java's order: imports, the class's own package, then the imports on demand
             ;; (java.lang and Clojure's default imports, RT/DEFAULT_IMPORTS); the file's own
             ;; imports first (file-import)
@@ -192,10 +208,7 @@
                   (if (env/from-source? n) (when (class-exists? n) n) n))))
             (when-let [n (when ns (get-in @env/source-imports [(ns-name ns) sym]))]
               (when (class-exists? n) n))
-            (let [pkg (cond (:class scope) (t/package-of (:class scope))
-                            ns (ns-package ns))
-                  n (if (= pkg "") s (str pkg "/" s))]
-              (when (class-exists? n) n))
+            (let [n (package-class scope s)] (when (class-exists? n) n))
             (let [v (when ns (get (ns-map ns) sym))]
               (when (class? v)
                 (let [n (str/replace (.getName ^Class v) "." "/")]

@@ -73,8 +73,28 @@
 (defn uses-of [v] (or (.get (hm :uses) v) []))
 (defn one-use? [v] (= 1 (count (uses-of v))))
 
-(defn- inlined "The call that applies closure V where it is made, its one use (its result), or nil: a let." [v]
-  (when (one-use? v) (.get (hm :inline) v)))
+(declare inlined)
+
+(defn- in-place?
+  "Whether region context C runs in the code of D, a region around it: every region between them does. A closure's own does when the
+  closure is applied where it is made; under :frames a region run later (a thunk's, a wind's) is a procedure of its own, but for one
+  whose whole body is a call without arguments, which is the procedure itself (thunk-of)."
+  [c d]
+  (loop [c c]
+    (cond
+      (identical? c d) true
+      (nil? c) false
+      (and (= 'obj.closure (:op c)) (not (inlined (:res c)))) false
+      (and (contains? '#{lazy.thunk dc.wind} (:op c)) (not (:call-only c))) false
+      :else (recur (:in (:of c))))))
+
+(defn- inlined
+  "The call that applies closure V where it is made, its one use (its result), or nil: a let. Under :frames a call in the code of
+  another closure is not where V is made: V is a closure as any other there."
+  [v]
+  (when (one-use? v)
+    (when-let [r (.get (hm :inline) v)]
+      (when (or (= :direct (:strategy *t*)) (in-place? (:in (first (uses-of v))) (:in (def-of v)))) r))))
 
 (declare parse-op)
 
@@ -82,7 +102,12 @@
   (let [b (second r)
         ps (mapv first (nth b 2))]
     (doseq [[j p] (map-indexed vector ps)] (.put (hm :defs) p {:param p :of owner :region i :j j}))
-    (let [ops (mapv #(parse-op % {:op (:op owner) :res (first (:res owner)) :ress (:res owner) :of owner :i i :n n}) (k/block-ops b))]
+    (let [raws (k/block-ops b)
+          ;; the region's one call, without arguments, and its yield: what thunk-of takes for the procedure itself
+          call-only (and (= 2 (count raws)) (= 'core.call-indirect (k/op-name (first raws))) (= 1 (count (nth (first raws) 3)))
+                         (= (vec (nth (first raws) 1)) (vec (nth (second raws) 3))))
+          ctx {:op (:op owner) :res (first (:res owner)) :ress (:res owner) :of owner :i i :n n :call-only call-only}
+          ops (mapv #(parse-op % ctx) raws)]
       {:params ps :ops ops
        :free (reduce (fn [s o] (reduce disj (into s (:refs o)) (:res o))) #{} (reverse ops))})))
 
@@ -90,7 +115,7 @@
   "Operation RAW in the region CTX: {:op :res :args :attrs :id :regs :refs (the values it and its regions use from outside)}."
   [raw ctx]
   (let [opts (k/op-opts raw)
-        o {:op (k/op-name raw) :res (vec (nth raw 1)) :args (vec (nth raw 3)) :attrs (or (:attrs opts) {}) :id (:id opts) :raw raw}
+        o {:op (k/op-name raw) :res (vec (nth raw 1)) :args (vec (nth raw 3)) :attrs (or (:attrs opts) {}) :id (:id opts) :raw raw :in ctx}
         [ev info] (when (vector? (:loc opts)) (:loc opts))
         o (assoc o :nm (str (:op o) (when (:id o) (str " (id " (:id o) ")"))) :info (when (= :event ev) info))]
     (when-let [a (when-not (or (mutant? "any-attr") (when-let [f (:takes *t*)] (f o))) (tb/untaken (:attrs *t*) (:op o) (:attrs o)))]
@@ -456,11 +481,22 @@
         [(conj ss (if cell (list 'set! c f) [:bind c f])) {:e (kept ((:go-box *t*) n c)) :cls :alloc :fn {:sym c :n n}} env])
       [ss {:e (kept ((:go-closure *t*) n body)) :cls :alloc} env])))
 
+(defn value-order
+  "Value V's place in the order of a closure's free values: %N (with what follows its digits) by N as a number, then by what follows; a
+  value named otherwise (%a) after every numbered one, by its text; the whole text last (%07 and %7). The order of two values never moves with how many digits a number has
+  (by text %10 came before %9): a unit renumbered with as many digits each (the units' store's own numbers, §39.12.3) orders as it stands."
+  [v]
+  (let [s (str v)]
+    (if-let [[_ n r] (re-matches #"%0*(\d+)(.*)" s)] [0 (count n) n r s] [1 0 s "" s])))
+
+(defn- free-order "value-order, or under the mutant free-by-text the values' text (the order before managed-units' cure)." [v]
+  (if (mutant? "free-by-text") (str v) (value-order v)))
+
 (defn- frame-closure
   "Regions RS (a closure's clauses CS, or the regions a wind or a thunk runs later) closed over the values they use from outside:
   [STATEMENTS V ENV]."
   [env o rs cs]
-  (let [free (sort-by str (reduce into #{} (map (fn [r] (reduce disj (:free r) (:params r))) rs)))
+  (let [free (sort-by free-order (reduce into #{} (map (fn [r] (reduce disj (:free r) (:params r))) rs)))
         [ss env] (if (some (set free) (:pend env))
                    (let [lst (last (keep-indexed (fn [i v] (when (some #{v} free) i)) (:pend env)))
                          upto (set (take (inc (long lst)) (:pend env)))]
@@ -514,7 +550,7 @@
   (let [d (def-of v)] (boolean (and (not (:param d)) ((:constant? *t*) d)))))
 
 (defn captured "The values region operations RS use from outside that a function of them is given." [rs]
-  (vec (sort-by str (remove constant? (reduce into #{} (map (fn [r] (reduce disj (:free r) (:params r))) rs))))))
+  (vec (sort-by free-order (remove constant? (reduce into #{} (map (fn [r] (reduce disj (:free r) (:params r))) rs))))))
 
 (defn function-of "Closure or thunk V: {:name :free [VALUE ...] :params [VALUE ...] :n}, V's operation its :op." [v]
   (or (.get (hm :ctl) [:function v])
@@ -831,7 +867,10 @@
            (:set r) {:e (tb/fill f (:body r)) :cls :pure :const true}
            :else {:e (tb/fill f (:body r)) :raw (:raw o) :type (when (= 'cell (:type r)) :cell)
                   :const (symbol? (tb/fill f (:body r)))
-                  :cls (worst [c (cond d :pure (:go r) (:go r) (:type r) :alloc (= 'lit (first (second (:body r)))) :alloc :else :call)])})
+                  :cls (worst [c (cond d :pure (:go r) (:go r) (:type r) :alloc
+                                       ;; a row whose body is no call (a value, a hole) is the tables' only for a pure operation
+                                       (not (seq? (:body r))) (refuse (:nm o) " is not pure by the core's tables, and its row's body " (pr-str (:body r)) " is no call")
+                                       (let [a (second (:body r))] (and (seq? a) (= 'lit (first a)))) :alloc :else :call)])})
      env]))
 
 (defn- own-op "Operation O by the target's own rule: [STATEMENTS FORM CLASS ENV], or nil." [env o]

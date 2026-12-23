@@ -28,7 +28,12 @@ type compiledSide struct {
 	schemeFns, ocamlFns, jsFns []bool
 	py                         bool
 	js                         func()
-	refused                    map[string]string
+	// Haskell's side (quintet's, §36.34): a package a module, each its Attach and its Entered, in the order of the side's
+	// modules; hsLeft the closures the compiler refused, "UNIT:MODULE NAME" each, left to corehs's evaluator by name
+	hs      []func()
+	hsFns   [][]bool
+	hsLeft  []string
+	refused map[string]string
 }
 
 var (
@@ -66,6 +71,23 @@ func ocamlCompiled() bool {
 	return compiledNow != nil && compiledNow.refused["ocaml"] == "" && !skipCompiled("ocaml")
 }
 func pyCompiled() bool { return compiledNow != nil && compiledNow.py && !skipCompiled("py") }
+
+// hsCompiled is the Haskell side's packages' Attach, a module each, when the program runs compiled, else nil.
+func hsCompiled() []func() {
+	if compiledNow == nil || compiledNow.refused["hs"] != "" || skipCompiled("hs") {
+		return nil
+	}
+	return compiledNow.hs
+}
+
+// hsAll is the Haskell side's functions' flags, its modules' packages' in turn: one index a function of the side.
+func (cs *compiledSide) hsAll() []bool {
+	var all []bool
+	for _, f := range cs.hsFns {
+		all = append(all, f...)
+	}
+	return all
+}
 
 // jsCompiled is the JavaScript side's Attach when the program runs compiled, else nil.
 func jsCompiled() func() {
@@ -145,18 +167,22 @@ func runProgram(prog, path, mode, facts string, controls bool, run func(path, mo
 		if err == nil {
 			t := string(raw)
 			t = strings.Replace(t, "mode core\n", "mode compiled\n", 1)
-			side := func(name, evaluator, compiled string, count func() string) {
-				line := "\n" + name + " the lowered unit on " + evaluator + "\n"
+			// side NAME: its machine's line (CORE the core run's text, the lowered unit on its evaluator) said compiled, and its count
+			sideOf := func(name, core, compiled string, count func() string) {
+				line := "\n" + name + " " + core + "\n"
 				if why := cs.refused[name]; why != "" {
-					t = strings.Replace(t, line, "\n"+name+" the lowered unit on "+evaluator+" (the compiler refused it: "+why+")\n", 1)
+					t = strings.Replace(t, line, "\n"+name+" "+core+" (the compiler refused it: "+why+")\n", 1)
 					t += fmt.Sprintf("count %s 0 0 %d refused\n", name, elsewhere[name])
 					return
 				}
 				t = strings.Replace(t, line, "\n"+name+" "+compiled+"\n", 1)
 				t += "count " + name + " " + count() + "\n"
-				if fns, ok := map[string][]bool{"scheme": cs.schemeFns, "ocaml": cs.ocamlFns, "js": cs.jsFns}[name]; ok {
+				if fns, ok := map[string][]bool{"scheme": cs.schemeFns, "ocaml": cs.ocamlFns, "js": cs.jsFns, "hs": cs.hsAll()}[name]; ok {
 					t += "missed " + name + " " + missedOf(fns) + "\n"
 				}
+			}
+			side := func(name, evaluator, compiled string, count func() string) {
+				sideOf(name, "the lowered unit on "+evaluator, compiled, count)
 			}
 			side("scheme", "CR7's evaluator", "the compiled unit on si's machine", func() string {
 				return fmt.Sprintf("%d %d %d", ranOf(cs.schemeFns), len(cs.schemeFns), elsewhere["scheme"])
@@ -169,9 +195,21 @@ func runProgram(prog, path, mode, facts string, controls bool, run func(path, mo
 					return fmt.Sprintf("%d %d %d", ranOf(cs.jsFns), len(cs.jsFns), elsewhere["js"])
 				})
 			}
-			if prog == "quartet" {
+			if prog == "quartet" || prog == "quintet" {
 				side("py", "corepy's evaluator", "the compiled module on pyi's machine", func() string {
 					return fmt.Sprintf("%d %d %d", corepy.Ran(), pyCodes, int(corepy.Left())+elsewhere["py"])
+				})
+			}
+			// Haskell's (§36.34): its modules' closures compiled, the library's on hsi's interpreter as in the core run; ELSEWHERE what
+			// corehs's evaluator took (a closure the compiler left, or the side skipped or refused), what hsi refused to install (another
+			// tree's shape) and what corehs left to hsi's interpreter
+			if prog == "quintet" {
+				for _, l := range cs.hsLeft {
+					t += "left hs " + l + "\n"
+				}
+				sideOf("hs", "the lowered units on corehs's evaluator, the library on hsi", "the compiled units on hsi's machine, the library on hsi", func() string {
+					fns := cs.hsAll()
+					return fmt.Sprintf("%d %d %d", ranOf(fns), len(fns), elsewhere["hs"])
 				})
 			}
 			os.WriteFile(facts, []byte(t), 0o644)

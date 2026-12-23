@@ -30,6 +30,50 @@ type quintet struct {
 	*quartet
 	hs *coreworlds.Haskell
 	m  *hs.Machine
+	// hsAttached: the mode compiled's packages of the side's modules attached over corehs's registration (§36.34)
+	hsAttached bool
+}
+
+// changed is the types ts, copies, with f done to each of kind k at any depth but in a function's.
+func changed(ts []*corebound.Itype, k string, f func(*corebound.Itype)) []*corebound.Itype {
+	var out []*corebound.Itype
+	for _, t := range ts {
+		c := *t
+		c.A = changed(t.A, k, f)
+		if t.K == k {
+			f(&c)
+		}
+		out = append(out, &c)
+	}
+	return out
+}
+
+// wrongHs is the Haskell world told another signature of a function whose type has names in it (doc/core/SPEC.md §36.28), which it
+// holds to the side's as it starts: hs-wrong-field, its import ml_mix's inner record with its fields in the other order;
+// hs-wrong-case, its own hs_mix's enum with a case more.
+type wrongHs struct {
+	*coreworlds.Haskell
+	what string
+}
+
+func (s wrongHs) Install(j *corebound.Join, im *corebound.Import) {
+	if s.what == "hs-wrong-field" && im.Name == "ml_mix" {
+		c := *im
+		c.P = changed(im.P, "record", func(t *corebound.Itype) {
+			if t.Names[0] == "x" {
+				t.Names = []string{"y", "x"}
+			}
+		})
+		im = &c
+	}
+	s.Haskell.Install(j, im)
+}
+
+func (s wrongHs) Expect(name string, p, r []*corebound.Itype) {
+	if s.what == "hs-wrong-case" && name == "hs_mix" {
+		p = changed(p, "enum", func(t *corebound.Itype) { t.Text = strings.Replace(t.Text, "blue", "blue pink", 1) })
+	}
+	s.Haskell.Expect(name, p, r)
 }
 
 // swappedHs is the Haskell world with the two arguments of its import ml_div in the other order: duo's swap-args, here.
@@ -83,9 +127,11 @@ func openQuintet(path string, coreC bool, o quintetRun) (*quintet, error) {
 	}
 	q.hs = coreworlds.NewHaskell("hs", q.m, "main:Quintet", "main:Bound")
 	var h corebound.Managed = q.hs
-	switch os.Getenv("CORE_BOUND_CONTROL") {
+	switch ctl := os.Getenv("CORE_BOUND_CONTROL"); ctl {
 	case "swap-args":
 		h = swappedHs{q.hs}
+	case "hs-wrong-field", "hs-wrong-case":
+		h = wrongHs{q.hs, ctl}
 	case "hs-lost-root":
 		q.hs.Lost = "held"
 	case "hs-lost-export":
@@ -116,9 +162,20 @@ func (q *quintet) initHs(core bool) (st int) {
 			}
 		}
 	}
+	// the program run compiled (doc/core/SPEC.md §36.34): each module's package registers its closures over corehs's, which keeps
+	// those the compiler left (a closure refused, by name), so that what corehs's evaluator takes is counted elsewhere
+	if attach := hsCompiled(); core && attach != nil {
+		for _, a := range attach {
+			a()
+		}
+		q.hsAttached = true
+	}
 	if os.Getenv("CORE_BOUND_CONTROL") == "hs-wrong-width" {
 		s16 := []*corebound.Itype{{K: "int", Text: "s16", Bits: 16, Signed: true}}
 		q.hs.Expect("hs_narrow", s16, s16)
+	}
+	if os.Getenv("CORE_BOUND_CONTROL") == "hs-recursive" {
+		q.hs.Expect("hs_nest", []*corebound.Itype{s64}, []*corebound.Itype{s64})
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -203,10 +260,17 @@ func runQuintet(path, mode string, o quintetRun) int {
 		// what the core run left to a reference machine: quartet's, and the side's closures left to hsi's interpreter (corehs.Taken)
 		ac := q.ag.AOTCountsOf()
 		taken, left := corehs.Taken()
+		jsMachine(ac.Static, ac.Dynamic)
+		// the mode compiled: what corehs's evaluator took, what it left to hsi's interpreter and what hsi refused to install (a tree of
+		// another shape) ran elsewhere than the side's packages (§36.34)
+		hsOwn := hs.AOTInstalled - taken
+		if compiledNow != nil {
+			elsewhere["hs"] += taken + len(left) + hs.AOTRefused
+		}
 		fb := 0
 		if core {
 			fb = scm.Compiles - compiles0 + ac.Static + ac.Dynamic + int(corepy.Left()) + len(left)
-			for _, on := range []bool{d.coreC, d.coreOCaml, q.coreJS, q.corePy, coreHs && taken > 0} {
+			for _, on := range []bool{d.coreC, d.coreOCaml, q.coreJS, q.corePy, coreHs && (taken > 0 || q.hsAttached && hsOwn > 0)} {
 				if !on {
 					fb++
 				}
@@ -229,6 +293,28 @@ func runQuintet(path, mode string, o quintetRun) int {
 		return 1
 	}
 	return q.hs.End(end, q.py.End(status))
+}
+
+// aotQuintet writes hsi's generator's Go of the Haskell side's modules (hs.GenAOT over the side's dump directory, every closure of
+// each) into out, a directory a module: bound-build --compiled reads from it the shape each compiled closure is registered at, the
+// tree's that hsi compiles the closure to (doc/core/SPEC.md §36.34). A closure hsi's generator refuses has no shape, and stays the
+// evaluator's.
+func aotQuintet(path, libs, out string) bool {
+	q, err := openQuintet(path, false, quintetRun{libs: libs})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "boundrun:", err)
+		return false
+	}
+	n, refused, err := q.m.GenAOT(q.root+"/"+attrOf(q.text, "hs", ":dump"), nil, out)
+	for _, r := range refused {
+		fmt.Println("refused\t" + r)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "boundrun quintet-aot:", err)
+		return false
+	}
+	fmt.Printf("quintet-aot: %d closures, %d refused\n", n, len(refused))
+	return true
 }
 
 // dumpQuintet writes the Scheme side's dump and jsi's IR print of the JavaScript side, as dumpTrio does; Python's is pyi's own
@@ -312,6 +398,51 @@ func (q *quintet) controls() bool {
 	r := caught(func() { q.hs.Lift("boundrun", s64, &hs.Thunk{L: &hs.Lambda{Name: "a control's"}}) })
 	_, internal := r.(*corebound.Internal)
 	row("not-forced", internal, fmt.Sprintf("a value not evaluated given to a lift: %v", r))
+	// one object of Haskell's or two (T19): what holds something mutable is itself, in a box made again too, through two boxes too; two
+	// values of two fields over one mutable object are two; an immutable value is no object, whatever it shares
+	c1, _ := q.callHs("hs_new", 1)
+	c2, _ := q.callHs("hs_new", 1)
+	box := hs.Whnf(c1.(*hs.Held).V).(*hs.Con)
+	of := func(f ...hs.Value) *hs.Con { return &hs.Con{DC: box.DC, F: f} }
+	same := func(x, y hs.Value) bool { return q.hs.Same(&hs.Held{V: x}, &hs.Held{V: y}) }
+	five, pair, loop, loop2 := of(int64(5)), of(box, int64(5)), of(int64(0)), of(int64(0))
+	loop.F[0], loop2.F[0] = loop, loop2
+	var bad []string
+	for _, c := range []struct {
+		what string
+		one  bool
+		x, y hs.Value
+	}{{"itself", true, box, box}, {"its box again", true, box, of(box.F...)}, {"through two boxes", true, of(box), of(of(box.F...))},
+		{"a pair with it", true, pair, pair}, {"two counters", false, box, c2.(*hs.Held).V}, {"two pairs with it", false, pair, of(box, int64(6))},
+		{"a number's", false, five, five}, {"a double's", false, of(2.5), of(2.5)}, {"an empty one", false, of(), of()},
+		{"a shared field's", false, of(five), of(five)}, {"one that holds itself", false, loop, loop}, {"two that do", false, loop, loop2}} {
+		if same(c.x, c.y) != c.one {
+			bad = append(bad, c.what)
+		}
+	}
+	row("one-object", bad == nil, fmt.Sprintf("a counter one through its boxes made again, two of anything else; wrong: %q", bad))
+	// carriers that the edge never makes, each refused by the lift: an enum's index out of its range, a result's third tag, a tuple of
+	// another length; and OCaml's int that is no unit
+	num := func(n int64) any { return q.hs.Lower("boundrun", s64, n) }
+	list := func(n ...any) any { return q.hs.Lower("boundrun", &corebound.Itype{K: "list", Text: "(list s64)", A: []*corebound.Itype{s64}}, n) }
+	two := []*corebound.Itype{s64, s64}
+	enum := &corebound.Itype{K: "enum", Text: "(enum [a b])", Names: []string{"a", "b"}}
+	bad = nil
+	for _, c := range []struct {
+		what string
+		w    corebound.Managed
+		t    *corebound.Itype
+		v    any
+	}{{"enum 2", q.hs, enum, num(2)}, {"enum -1", q.hs, enum, num(-1)}, {"result 2", q.hs, &corebound.Itype{K: "result", Text: "(result s64 s64)", A: two}, list(int64(2), int64(0))},
+		{"tuple of 1", q.hs, &corebound.Itype{K: "tuple", Text: "(tuple [s64 s64])", A: two}, list(int64(1))},
+		{"tuple of 3", q.hs, &corebound.Itype{K: "tuple", Text: "(tuple [s64 s64])", A: two}, list(int64(1), int64(2), int64(3))},
+		{"OCaml's unit 1", q.o, &corebound.Itype{K: "tuple", Text: "(tuple [])"}, 1}} {
+		r := caught(func() { c.w.Lift("boundrun", c.t, c.v) })
+		if r == nil || !strings.Contains(fmt.Sprint(r), " is no "+c.t.Text) {
+			bad = append(bad, fmt.Sprintf("%s: %v", c.what, r))
+		}
+	}
+	row("carrier-shape", bad == nil, fmt.Sprintf("an index out of an enum's range, a tag, a length, an int for a unit: refused; not: %q", bad))
 	// what another world holds and lets go: a resource of Haskell's by its object, a function by its reference
 	q.callHs("hs_new", 1) // the export's own root, before the count
 	live := q.m.HeldLive()
