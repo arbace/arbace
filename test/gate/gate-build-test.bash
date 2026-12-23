@@ -86,6 +86,7 @@ else bad "a failed build: status $(status), $(ls "$ARBACE_GATE_EXES" | tr '\n' '
 sed -i '/^case \${1:-} in$/i\
 build() { env | sed -n "s/^\\([A-Za-z_][A-Za-z0-9_%]*\\)=.*/\\1/p" > "'"$T"'/build.env"; echo begin >> "'"$T"'/order"; [ -z "${STUB_EDIT:-}" ] || echo "; edited" >> "$root/arbace/during.ae"; [ -z "${BUILD_LOG:-}" ] || echo b >> "$BUILD_LOG"; sleep "${BUILD_SLEEP:-0}"; mkdir -p "$dir/amd64/x" "$dir/aot" "$dir/j2g" "$dir/j2g-tests"; rm -f "$dir/j2g-tests/edge-asked.edn"; [ -z "${STUB_NO_AOT:-}" ] || rm -rf "$dir/aot"; echo new > "$dir/amd64/arbace"; echo new > "$dir/amd64/arbace-tests"; chmod +x "$dir/amd64/arbace" "$dir/amd64/arbace-tests"; : > "$dir/aot.key"; : > "$dir/aot.runtime"; [ -n "${STUB_NO_ASKED:-}" ] || echo "{}" > "$dir/j2g-tests/edge-asked.edn"; [ ! -d "$dir/aot" ] || echo compiled > "$dir/aot/a.edn"; echo end >> "'"$T"'/order"; }\
 build_tests() { :; }\
+if [ "${1:-}" = --test-base ]; then program_base; exit; fi\
 arbace_version() { ls "$cache/amd64" > "'"$T"'/during.ls" 2>&1; ls "$cache" >> "'"$T"'/during.ls" 2>&1; echo version; }' "$r/bin/arbace-go"
 sed -i 's/^    ARBACE_COVER_CACHE ARBACE_GOCACHE_/    STUB_* BUILD_* &/' "$r/bin/arbace-go" # (the stubs' own switches, through the environment written out)
 KEY=$("$r/bin/arbace-go" --gate-key 2>"$T/key.err"); K20=${KEY:0:20} # the script is another file now
@@ -232,6 +233,39 @@ echo cuT > "$ARBACE_GATE_EXES/$K20/amd64/arbace"; run
 rm -rf "${ARBACE_GATE_EXES:?}/$K20"; sed -i 's/^[0-9a-f]\{8\}/00000000/' "$T/host/exes.sha256"
 run; notkept "a damaged host" "its host is damaged"
 exes_write "$T/host" x amd64/arbace
+# the review of 60a004b7e0: bin/lib/program.bash's program_base with no base there calls the build of whoever sourced it (bin/java-check,
+# bin/jvmi and bin/lib/core/java-emit have their own; it called bin/arbace-go's dir_locked, "command not found"), and in bin/arbace-go
+# that build waits for the one in target/arbace-go
+base() { (cd "$r" && export ARBACE_GATE_CACHE=$T/no-build && rm -rf target/arbace-go && "$@" > "$T/out" 2>&1); }
+base env root="$r" bash -c 'discard=$TMPDIR/d; dir=$root/target/arbace-go; host_arch() { echo amd64; }; build() { echo "its own build, $arches"; }
+  . "$root/bin/lib/version.bash"; . "$root/bin/lib/gate-cache.bash"; . "$root/bin/lib/program.bash"; program_base'
+[ $? = 0 ] && grep -qx 'its own build, amd64' "$T/out" && ok "program_base outside bin/arbace-go: the sourcing script's build" || bad "program_base outside bin/arbace-go: $(tail -2 "$T/out")"
+( exec 7> "$r/.tmp/arbace-go.lock"; flock 7; base timeout 2 bin/arbace-go --test-base 7>&- ); grep -q 'waiting for another build in target/arbace-go' "$T/out" && ok "program_base in bin/arbace-go: its build waits for another" || bad "program_base in bin/arbace-go does not wait: $(tail -2 "$T/out")"
+base bin/arbace-go --test-base && ok "... and builds when there is none" || bad "program_base in bin/arbace-go: $(tail -2 "$T/out")"
+
+# the review of 60a004b7e0, item 11: stage 0 of another seed, named by a variable, builds nothing at the key of the checkout's pin
+# (target/seed is that seed's, whole; ARBACE_HOST_EXE, which the key holds, is not set). Its control: the same seed by the same names
+pin=$r/seed/arbace-seed-go.tar.xz.sha256; cp "$pin" "$T/pin.kept"
+sha=$(printf 'b%.0s' $(seq 64)); osha=$(printf 'a%.0s' $(seq 64)); arch=$(root=$r bash -c '. "$root/bin/lib/seed-go.bash"; seed_go_host_arch')
+echo "$sha  arbace-seed-go.tar.xz" > "$pin"; echo "$osha  x.tar.xz" > "$T/other.pin"; cp "$T/other.pin" "$T/other.tar.xz.sha256"; : > "$T/other.tar.xz"
+stage0() { # stage0 SHA: target/seed as made from that seed
+  local l; l="$1 $(sha256sum < "$r/seed/goroot.sha256" | cut -c1-64) s $T/goroot $arch"
+  mkdir -p "$r/target/seed/$arch"; printf '#!/bin/bash\necho stage 0\n' > "$r/target/seed/$arch/arbace"; chmod +x "$r/target/seed/$arch/arbace"
+  echo "$1" > "$r/target/seed/seed.sha256"; echo "$l" > "$r/target/seed/pins"; exes_write "$r/target/seed" "$l" "$arch/arbace"
+}
+( unset ARBACE_HOST_EXE; rm -rf "$r/.git"; git init -q "$r"
+  KEY=$("$r/bin/arbace-go" --gate-key); K20=${KEY:0:20}; stage0 "$osha"
+  for v in "ARBACE_SEED_PIN=$T/other.pin" "ARBACE_SEED_GO=$T/other.tar.xz"; do
+    ( export "$v"; run ); notkept "${v%%=*} of another seed" "names another seed"
+    ( export "$v"; run --cover ); notkept "${v%%=*} of another seed, --cover" "names another seed"
+  done
+  stage0 "$sha"; echo "$sha  y" > "$T/same.pin"; cp "$T/same.pin" "$T/same.tar.xz.sha256"; : > "$T/same.tar.xz"
+  for v in "ARBACE_SEED_PIN=$T/same.pin" "ARBACE_SEED_GO=$T/same.tar.xz"; do
+    ( export "$v"; run ); [ "$(status)" = 0 ] && [ "$(cat "$ARBACE_GATE_EXES/$K20/key")" = "$KEY" ] && ok "${v%%=*} of the checkout's own seed: kept" || bad "${v%%=*} of the own seed: $(tail -2 "$T/out")"
+    rm -rf "${ARBACE_GATE_EXES:?}/$K20"
+  done
+  exit $fail ) || fail=1
+cp "$T/pin.kept" "$pin"; rm -rf "$r/target/seed"
 echo '# another' >> "$T/goroot/bin/go"; run; notkept "another bin/go under the same pin" "own executables changed on this host"
 printf '#!/bin/sh\n' > "$T/goroot/bin/go"
 
