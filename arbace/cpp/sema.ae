@@ -7408,6 +7408,37 @@
     (when-not (< -9.2e18 d 9.2e18) (not-constant "a floating value out of an integer's range"))
     (long d)))
 
+(defn ldouble-lit-narrowed
+  "cpp-concepts-table-1223: the double that holds a long double literal's value converted to float or double, as clang's
+  ConstantEmitter folds `(double)3.14...L`: the literal's text rounded to x87's 64-bit significand, then once more to the
+  target's (24 or 53 bits), ties to even each time, as fptrunc rounds; nil when `x` is no such literal or `t` no such type.
+  <numbers>' `pi_v<double> = _Enable_if_floating<double>(3.14...L)`: the evaluator's double does not hold the literal, and the
+  initialization had gone to run time, read by `pi = pi_v<double>` before it ran."
+  [x t]
+  (let [bt (abi/bn (abi/underlying (abi/unq t)))]
+    (when (and (= :float (:op x)) (:lit x) (= :ldouble (abi/bn (abi/unq (:ty x)))) (#{:float :double} bt))
+      (when-let [^java.math.BigDecimal bd (try (java.math.BigDecimal. ^String (str/replace (:lit x) #"[lL]$" "")) (catch NumberFormatException _ nil))]
+        (if (zero? (.signum bd))
+          (if (str/starts-with? (str/trim (:lit x)) "-") -0.0 0.0)
+          (let [pow2 (fn ^java.math.BigDecimal [^long k]
+                       (if (neg? k)
+                         (.divide java.math.BigDecimal/ONE (java.math.BigDecimal. (.pow java.math.BigInteger/TWO (int (- k)))))
+                         (java.math.BigDecimal. (.pow java.math.BigInteger/TWO (int k)))))
+                neg (neg? (.signum bd)) a (.abs bd)
+                e (loop [e (long (Math/getExponent (.doubleValue a)))]
+                    (cond (neg? (.compareTo a (pow2 e))) (recur (dec e))
+                          (>= (.compareTo a (pow2 (inc e))) 0) (recur (inc e))
+                          :else e))
+                ;; the value rounded to `bits` significant bits, exactly
+                rnd (fn ^java.math.BigDecimal [^java.math.BigDecimal v ^long bits]
+                      (.multiply (java.math.BigDecimal. (.toBigInteger (.setScale (.multiply v (pow2 (- (dec bits) e))) 0 java.math.RoundingMode/HALF_EVEN)))
+                                 (pow2 (- e (dec bits)))))
+                ;; (a normal value of the target alone: outside, not folded here)
+                [bits emin emax] (if (= :float bt) [24 -126 127] [53 -1022 1023])]
+            (when (<= (long emin) e (dec (long emax)))
+              (let [r (.doubleValue (rnd (rnd a 64) bits))]
+                (if neg (- r) r)))))))))
+
 ;; fault-classes-1223: the evaluator holds a floating value as a double. What a double cannot hold, or would round a second time, is no
 ;; constant for the code generator: the initialization is left to the run, where the type's own arithmetic computes it. The checker,
 ;; whose verdicts need the value's being constant and not its last bits, keeps the double's.
@@ -7599,7 +7630,9 @@
                    ;; (h-cpp-consteval, the checker: [expr.const]/5.15, a reinterpret_cast of any kind)
                    _ (when (and (:cx-reinterpret e) (checking?)) (ub! e "'reinterpret_cast' is not a constant expression"))
                    _ (when (and (:cx-void-cast e) (checking?)) (ub! e "cast from 'void*' is not allowed in a constant expression"))
-                   v (ev (:e e))]
+                   ;; (cpp-concepts-table-1223, the code generator: a long double literal converted to float or double, folded,
+                   ;; ldouble-lit-narrowed's; the checker's double as before)
+                   v (or (when (and (= :fp (:ck e)) (not (checking?))) (ldouble-lit-narrowed (:e e) t)) (ev (:e e)))]
                (case (:ck e)
                  (:noop :int :int->fp :fp :fp->int) (if (ce-gaddr? v)
                                                       (if (= :noop (:ck e)) (ce-wrap t v) (not-constant "an address converted"))

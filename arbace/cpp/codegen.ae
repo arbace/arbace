@@ -3901,6 +3901,11 @@
                   ((if (:internal v) #(swap! *top* assoc-in [:lazy nm] %) add-top!) (apply list 'llvm/global (gsym nm) ct cv (concat link [:align a])))))
               :else
               (do (when (and (:tls v) (:linkonce v)) (fail :tls "a template's thread-local static member with dynamic initialization (" (:name v) ")"))
+                  ;; (cpp-concepts-table-1223: a constexpr variable is constant-initialized, [basic.start.static]/2: one whose
+                  ;; initializer is not folded here is refused by name, not initialized at run time out of the order its users
+                  ;; read it in -- <numbers>' `pi = pi_v<double>` had read pi_v<double> before its initialization ran)
+                  (when (and (or (:constexpr v) (:cg-constexpr v)) (not (abi/ref? t)))
+                    (fail :constexpr "a constexpr variable's initializer not folded (" (:name v) ")"))
                   (add-top! (apply list 'llvm/global (gsym nm) (if (abi/ref? t) 'ptr (list 'array s 'i8)) (if (abi/ref? t) 'null 'zeroinitializer) (concat link [:align a])))
                   ;; a thread-local one: initialized by the unit's __tls_init on its first use in a thread, through its
                   ;; wrapper _ZTW (clang's ItaniumCXXABI::EmitThreadLocalInitFuncs), not by the global constructor
@@ -3928,7 +3933,9 @@
                   ;; a template's static member (linkonce_odr, defined in each unit that uses it): initialized once,
                   ;; behind its guard variable _ZGV..., as clang writes it (CODEGEN.md G3)
                   guard (when (and (= k :init) (:linkonce v))
-                          (let [g (str "_ZGV" (subs (abi/mangle-var v) 2))]
+                          ;; (cpp-concepts-table-1223: a namespace-scope variable of the global namespace, its name unmangled,
+                          ;; `inline int g = f();`: _ZGV1g, clang's, where the guard's name had been cut out of `g` -- a crash)
+                          (let [m (abi/mangle-var v) g (if (str/starts-with? m "_Z") (str "_ZGV" (subs m 2)) (str "_ZGV" (count m) m))]
                             (add-top! (list 'llvm/global (gsym g) 'i64 0 :linkage :linkonce_odr :align 8))
                             g))
                   done (when guard
