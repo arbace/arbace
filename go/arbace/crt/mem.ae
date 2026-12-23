@@ -605,14 +605,16 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
 (go/var ^{:tag bool :doc "MmapApart, set by CI_MMAP_APART=1, maps as before native-windows-1223: each anonymous mapping by itself, a page nothing is\nmapped in after it, so that an access past one's end is a fault even where Linux's next mapping would take it.\n"} MmapApart (== (os/Getenv "CI_MMAP_APART") "1"))
 
 (go/method gap "gap is the lowest free address in the reservation h, below the next one never used, with size bytes free after it, or 0: a\nmapping fills a hole an unmapping left, as Linux's does, or the holes would keep the live mappings apart.\n" ^uint64 [^{:tag (* Mem)} m ^{:tag (* hostMem)} h ^uint64 size]
-  (let [at (.-Base h)]
+  (let [at (.-Base h)
+        ;; no hole reaches past the reservation: a large mapping's may lie beyond its end, or across it
+        end (min (.-mapNext m) (+ (.-Base h) nearSize))]
     (range [_ s (subslice (.-slabs m) (sort/Search (len (.-slabs m)) (fn ^bool [^int i] (> (.End (aget (.-slabs m) i)) at))))]
-      (when (>= (.-Base s) (.-mapNext m))
+      (when (>= (.-Base s) end)
         (break))
       (when (and (> (.-Base s) at) (>= (- (.-Base s) at) size))
         (return at))
       (set! at (.End s)))
-    (when (and (< at (.-mapNext m)) (>= (- (.-mapNext m) at) size) (<= (- (+ at size) (.-Base h)) nearSize))
+    (when (and (< at end) (>= (- end at) size))
       (return at))
     (return 0)))
 
@@ -644,7 +646,7 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
       (inc! (.-Gen m))
       (return at))))
 
-(go/method Join "Join makes one slab of neighbours in and beside [lo, hi) that Mmap mapped side by side and that agree in protection and\nsharing, as Linux merges its VMAs (native-windows-1223): musl's malloc maps each group by itself, and a program's live\nobjects lay in some ninety slabs. The first one's Slab stays, longer. Asked when a mapping has its protection (mmap, mprotect,\nmremap).\n" [^{:tag (* Mem)} m ^uint64 lo ^uint64 hi]
+(go/method Join "Join makes one slab of neighbours in and beside [lo, hi) that Mmap mapped side by side and that agree in protection, as\nLinux merges its VMAs; shared ones stay apart, each an object of its own there (mremap across two is EFAULT) (native-windows-1223): musl's malloc maps each group by itself, and a program's live\nobjects lay in some ninety slabs. The first one's Slab stays, longer. Asked when a mapping has its protection (mmap, mprotect,\nmremap).\n" [^{:tag (* Mem)} m ^uint64 lo ^uint64 hi]
   (let [i (sort/Search (len (.-slabs m)) (fn ^bool [^int i] (>= (.End (aget (.-slabs m) i)) lo)))
         n 0]
     (while (and (< (+ i 1) (len (.-slabs m))) (<= (.-Base (aget (.-slabs m) (+ i 1))) hi))
@@ -652,7 +654,7 @@ own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range
             q (aget (.-slabs m) (+ i 1))
             h (.-host p)]
         (if (or (== h nil) (!= h (.-host q)) (.-file h) (!= (.End p) (.-Base q)) (!= (.-Name p) "mmap") (!= (.-Name q) "mmap")
-                (!= (.-RO p) (.-RO q)) (!= (.-NA p) (.-NA q)) (!= (.-X p) (.-X q)) (!= (.-shared p) (.-shared q)))
+                (!= (.-RO p) (.-RO q)) (!= (.-NA p) (.-NA q)) (!= (.-X p) (.-X q)) (.-shared p) (.-shared q))
           (inc! i)
           (let [b (- (.-Base p) (.-Base h))
                 e (- (.End q) (.-Base h))]

@@ -3262,7 +3262,7 @@ group by itself, and a program's live objects lay in more slabs than there are w
 instruction of the way through an access:
 
 - **Side by side** (crt's `mapNear`, `gap`, `Join`; doc/c/SPEC.md, "Where `mmap` maps"). Small anonymous mappings come from one
-  reservation of the host, 256 MiB, and neighbours that agree in protection and sharing are one slab. The holes are filled first:
+  reservation of the host, 256 MiB, and private neighbours that agree in protection are one slab. The holes are filled first:
   without that the holes themselves kept the slabs apart. `CI_MMAP_APART=1` maps as before.
 - **Kept windows.** `memWindows` is the thread's (`ci.Thread`'s `Windows`), not an entry's: a function entered from Go starts with
   what the last one learned, set again when `Mem.Gen` has moved. Two entries of one thread nest (a handler's, a callback's),

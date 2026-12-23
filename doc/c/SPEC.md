@@ -2736,7 +2736,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   (mprotect-exec-run).
 - **Where `mmap` maps** (native-windows-1223; mmap-side-by-side-run): an anonymous mapping of under 64 MiB with no address
   asked goes beside the one before it, in the lowest hole an unmapping left that holds it, or after the last; its bytes are
-  zeros either way. Neighbours of one protection and one sharing are one slab to crt, as they are one VMA to Linux. So an
+  zeros either way. Private neighbours of one protection are one slab to crt, as they are one VMA to Linux; a shared one stays by itself, as
+  each is an object of its own there (an `mremap` across two is `EFAULT`). So an
   access that overruns one mapping may land in the next, as on Linux, where until then a page nothing was mapped in lay between
   any two and the access was a fault. `CI_MMAP_APART=1` maps as before (each by itself, that page after it), for a run
   that looks for such overruns: the 30 or so programs of test/c/run that map or protect pages answer the same both ways.

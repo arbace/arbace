@@ -38,6 +38,9 @@ int main(void) {
   /* a private and a shared one beside each other: MADV_DONTNEED drops the first's bytes alone */
   char *q = map(2 * P, 3, MAP_PRIVATE), *s = map(2 * P, 3, MAP_SHARED); memset(q, 5, 2 * P); memset(s, 6, 2 * P);
   CHECK(!madvise(q, 2 * P, MADV_DONTNEED) && !madvise(s, 2 * P, MADV_DONTNEED)); CHECK(all(q, 2 * P, 0)); CHECK(all(s, 2 * P, 6));
+  /* two shared ones side by side stay two: an mremap over both is EFAULT on Linux */
+  char *s1 = map(P, 3, MAP_SHARED), *s2 = map(P, 3, MAP_SHARED), *lo = s1 < s2 ? s1 : s2;
+  if (s1 - s2 == P || s2 - s1 == P) CHECK(mremap(lo, 2 * P, 3 * P, MREMAP_MAYMOVE) == MAP_FAILED);
   /* grown: a private one (a shared one's object keeps its size on Linux: SIGBUS past it) */
   memset(q, 6, 2 * P); char *r = mremap(q, 2 * P, 6 * P, MREMAP_MAYMOVE); CHECK(r != MAP_FAILED && all(r, 2 * P, 6) && all(r + 2 * P, 4 * P, 0));
   /* a hole mapped by its address, and one too small for what is asked */
