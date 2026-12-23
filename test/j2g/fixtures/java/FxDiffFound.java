@@ -29,8 +29,31 @@ public class FxDiffFound {
   public static String tNarrowedConstants() {
     return (int) 1e10 + " " + (byte) 1e10 + " " + (short) -1e10f + " " + (int) (char) 1e10 + " " + (int) Double.NaN + " " + (long) (1.0 / 0) + " " + (long) (-1f / 0);
   }
+  static final byte LOW = (byte) 1e10;
+  static final long ENDLESS = (long) (1.0 / 0);
+  static final int NEAR = (int) (float) 9007199791611905L == 0 ? 1 : 2;
+  /** The same of a field's constant, a switch's label and a narrowing the constant's value allows. */
+  public static String tNarrowedLabels() {
+    byte b = (int) -1e10 + Integer.MAX_VALUE + 7;
+    switch (n * 0 + Integer.MAX_VALUE) {
+      case (int) 1e10: return LOW + " " + ENDLESS + " " + NEAR + " " + b + " " + (n < 0 ? (int) 1e10 : 'a');
+      default: return "none";
+    }
+  }
   /** A long constant is rounded to a float once. */
   public static String tLongToFloatConstant() { return (float) 9007199791611905L + " " + (double) (float) 9007199791611905L; }
+
+  static class Drawn { static { t.append("init "); } static int h() { return 9; } static final int K = true ? 65 : h(), L = 3; }
+  /** An operand that is no constant, though it is not taken: no constant expression (JLS 15.29). */
+  public static String tConditionalNoConstant() { return Drawn.L + take() + Drawn.K + take(); }
+
+  static String two(int i, String s) { return i + s; }
+  /** A switch expression in a conditional that is an argument: of its yields' type, alone. */
+  public static String tSwitchInArgument() {
+    String s = "";
+    for (int x = 0; x < 3; x++) s += two(x, x > 1 ? "w" : x > 0 ? switch (x & 3) { case 0 -> ""; default -> s; } : (vc > 0 ? "p" : s));
+    return s;
+  }
 
   /** An update whose right side assigns the variable again. */
   public static String tUpdateAssigns() {
