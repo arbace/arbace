@@ -2676,7 +2676,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   set, the thread's own first (dequeue_signal), its siginfo's `si_code` `SI_USER` for `kill`, `SI_TKILL` for `tkill` and
   `raise`, `SI_KERNEL` for `ITIMER_REAL`'s, `SI_USER` for a write's `SIGPIPE`; crt keeps Linux's two queues, the thread's own
   (`raise`, `tkill`, a write's `SIGPIPE`) and the process's (`kill`, `ITIMER_REAL`), each keeping the first siginfo of a
-  standard signal pending twice (legacy_queue), a signal pending in both taken or delivered twice, the thread's first
+  standard signal pending twice (legacy_queue), every one of a real-time signal's with its value (sigqueue, `RLIMIT_SIGPENDING`'s `EAGAIN`:
+  sigqueue-rt-run, doc/core/SPEC.md §44.10), a signal pending in both taken or delivered twice, the thread's queue first
   (sigcode-first-run, sigqueues-run, where a handler's `si_code` is its queue's; crt held one queue, and a handler's `si_code`
   was 0), else wait with the set unblocked for them (a signal of the set from another thread comes to the waiter), `EAGAIN` at
   the timeout, `EINVAL` for a bad timespec, `EINTR` for a handler's signal outside the set; `sigsuspend` waits under the mask

@@ -14,26 +14,29 @@
   "process is the state a process has of its own (Linux's files, sighand's actions, the shared pending signals, fs, the limits): the
 program's, and a vfork child's while it runs, which its threads point to (Task.proc; c-silent-3-1223: it was one, exchanged for
 the child's whole run, so another thread of the parent that ran meanwhile made its files with the child's umask and descriptors, and its
-exit was the child's). The running thread's is the one in place in Sys, exchanged as the baton passes (enter); up is a child's parent.
+exit was the child's). The running thread's is the one in place in Sys, exchanged as the baton passes (enter); up is a child's parent, by what the thread that made it keeps.
 "
   (struct
     ^{:tag (map int (* sysFd))} fds
     ^{:tag (array 65 (array 4 uint64))} actions
     ^uint64 pending
     ^{:tag (array 65 int32)} sigcode
+    ^{:tag (slice sigEnt)} sigents
     ^string cwd
     ^{:tag (array 16 (array 2 uint64))} rlims
     ^uint32 umask
-    ^{:tag (* process)} up))
+    ^{:tag (* process)} up
+    ^{:tag (* forkState)} by))
 
 (go/type forkState
   "forkState is what a vfork child's thread keeps of the thread that made it, which waits: its process, signal mask, own pending
-signals and their si_codes, alternate stack, and the state of a child it is itself in (up).\n"
+signals, their si_codes and entries, alternate stack, and the state of a child it is itself in (up).\n"
   (struct
     ^{:tag (* process)} of
     ^uint64 mask
     ^uint64 own
     ^{:tag (array 65 int32)} codes
+    ^{:tag (slice sigEnt)} ownents
     ^altStack alt
     ^{:tag (* forkState)} up))
 
@@ -82,7 +85,7 @@ si_code and siginfo from byte 16 on.
 
 (go/method childSignals "childSignals raises SIGCHLD for the children that ended since the last look, in the order they ended, as Linux's
 do_notify_parent: none under SIG_IGN; under it and SA_NOCLDWAIT the child is gone at once, for no wait4 to find. A SIGCHLD pending
-already keeps its siginfo (firstCode). True when the running thread takes one.
+already keeps its siginfo (enqueue). True when the running thread takes one.
 " ^bool [^{:tag (* Sys)} s]
   (.Lock (.-endMu s))
   (let [cs (.-ended s)
@@ -109,10 +112,11 @@ start and end. The host process's umask is the one in place's.
   (let [o (.-proc s)]
     (when (== o p)
       (return))
+    (set! (.-sigents o) (.-sigents s))
     (set! (values (.-fds o) (.-actions o) (.-pending o) (.-sigcode o)) (values (.-fds s) (.-actions s) (.-pending s) (.-sigcode s)))
     (set! (values (.-cwd o) (.-rlims o) (.-umask o)) (values (.-cwd s) (.-rlims s) (.-umask s))))
   (set! (values (.-fds s) (.-actions s) (.-pending s) (.-sigcode s)) (values (.-fds p) (.-actions p) (.-pending p) (.-sigcode p)))
-  (set! (values (.-cwd s) (.-rlims s)) (values (.-cwd p) (.-rlims p)))
+  (set! (values (.-cwd s) (.-rlims s) (.-sigents s)) (values (.-cwd p) (.-rlims p) (.-sigents p)))
   (when (!= (.-umask s) (.-umask p))
     (set! (.-umask s) (.-umask p))
     (hostSetUmask (.-umask s)))
@@ -144,14 +148,14 @@ reference counted once more) and no pending signal, as copy_process: an action t
     (set! (.-prog s) (addr (lit process)))
     (set! (.-proc s) (.-prog s)))
   (let [t (.curTask s)
-        (values own codes) (.ownQ s nil)
-        st (addr (lit forkState :of (.-proc s) :mask (.-mask s) :own @own :codes @codes :alt @(.altOf s)))
+        (values own codes oents) (.ownQ s nil)
+        st (addr (lit forkState :of (.-proc s) :mask (.-mask s) :own @own :codes @codes :ownents @oents :alt @(.altOf s)))
         nf (make (map int (* sysFd)))]
     (range [fd e (.-fds s)]
       (inc! (.-refs (.-of e)))
       (aset nf fd (addr (lit sysFd :of (.-of e) :cloexec (.-cloexec e)))))
-    (set! @own 0)
-    (let [c (addr (lit process :fds nf :actions (.-actions s) :cwd (.-cwd s) :rlims (.-rlims s) :umask (.-umask s) :up (.-proc s)))]
+    (set! (values @own @oents) (values 0 nil))
+    (let [c (addr (lit process :fds nf :actions (.-actions s) :cwd (.-cwd s) :rlims (.-rlims s) :umask (.-umask s) :up (.-proc s) :by st))]
       (when (!= t nil)
         (set! (.-up st) (.-fork t))
         (set! (values (.-fork t) (.-proc t)) (values st c)))
@@ -171,8 +175,8 @@ and the calling thread's own state back.
     (set! (values (.-fork t) (.-proc t)) (values (.-up st) (.-of st))))
   (set! (.-mask s) (.-mask st))
   (set! @(.altOf s) (.-alt st))
-  (let [(values own codes) (.ownQ s nil)]
-    (set! (values @own @codes) (values (.-own st) (.-codes st)))))
+  (let [(values own codes oents) (.ownQ s nil)]
+    (set! (values @own @codes @oents) (values (.-own st) (.-codes st) (.-ownents st)))))
 
 (go/method ChildExited "ChildExited records a vfork child that exited before its exec: a pid wait4 answers with code.\n" ^int [^{:tag (* Sys)} s ^int code]
   (inc! (.-nextFake s))
