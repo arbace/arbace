@@ -2517,3 +2517,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** core-cures-test 242 checks, each new row failing on the code before; a non-author held the lists that the gate's steps and rotations pass to the scripts against their universes (168 names of C's list among them) and found no false alarm.
 - **Open, named in SPEC §37.7:** repr-haskell lib-check, repr-mlir's eval, synth, runner and bytecode, repr-ocaml native-check; `pyi check --only` compares a method's first word (43 of 48,139 ids have a space).
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 21:07 UTC: Random LLVM IR modules on every road beside the pinned lli (llvm-diff-1223)
+
+- **What:** `bin/core-kernel llvm-diff` (by hand, no step): ten families of random modules (integers i1 to i128 with flags, poison and freeze, fcmp under fast-math flags, vectors, aggregates, constant expressions, intrinsics, memory, control) run by llvmi, by the direct emission on the evaluator and on ci, and by the composed path; LLVM 23.1.5's lli is the reference. The kept outcomes: test/core/kernel/llvm-diff-kept.tsv, 800 a round. SPEC §56.
+- **Silent faults found and cured:** a vector store whose lane count is no power of two wrote past its store size (three lanes of i8, float, double, ptr) and clobbered what lay there.
+- **Refused before or refused under a wrong name:** the with.overflow intrinsics, saturating adds, subs and shifts now at every width up to 128 by one rule; frem of half, bfloat and fp128, and atomicrmw fadd/fsub/fmax/fmin of a vector, are refused by name; a vector literal's bitcast and a float in a double's hex are literals.
+- **Judged:** --kept at the merge of fa49945162 on arm64: 200 seeds on four roads, none differs from lli (llvmi 189 equal and 11 refused by name, the three others 149 and 51), every planted fault and the control caught, 1,224 s; two readings by non-authors (F1 to F7, then three more), all closed.
+- **Open, named:** x86_fp80 rows need amd64's lli (LD-1).
+- LD-1 to LD-4: built as recommended, not ruled by the user.
