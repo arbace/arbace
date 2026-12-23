@@ -6,7 +6,7 @@
 #   managed-js [-o NAME] FILE.js...    the driver of these files and the modules they import; MANAGEDC_MUTANT=NAME a control's fault. A unit
 #                                      refused, or a function too large (MC-51), is named and runs on jsi's machine, the others compiled, and the
 #                                      status is 1
-#   managed-js run FILE.js [ARGS...]   built, then run
+#   managed-js run FILE.js [ARGS...]   built, then run (its executable its own, removed with its directory; MANAGED_JS_KEEP=1 keeps both)
 #   managed-js own                     jsi's run cases and QuickJS's four tests (bin/jsi aot-own's list), nothing on jsi's machine
 #   managed-js essential [--only RE | --list FILE]   test/js/essential-aot.txt's runs (or FILE's IDs), each held to jsi's and to what its test expects
 #   managed-js sample [MUTANT...]      managed_js.js against jsi's machine, the refusals, what is left is named (large), the mutants of §32.42 (or these) each
@@ -96,16 +96,19 @@ case $verb in
   build|run)
     name=prog; [ "${1:-}" != -o ] || { name=$2; shift 2; }
     [ $# -ge 1 ] || { sed -n 's/^#   //p' "$0" >&2; exit 2; }
-    w=${work:?}/${name:?}.d; rm -rf "${work:?}/${name:?}.d"
+    # a directory of this run's own, the executable in it, and gone with it (MANAGED_JS_KEEP=1 keeps it): two runs, or two builds of one
+    # name, at once shared NAME.d and NAME, so that one removed the other's units, or ran the other's program (leftovers-1222 row 41)
+    w=$(mktemp -d "$work/$name.d.XXXXXX"); [ -n "${MANAGED_JS_KEEP:-}" ] || trap 'rm -rf "${w:?}"' EXIT
     if [ $verb = build ]; then mj_files "$w" "$@"; else mj_files "$w" "$1"; fi
     mj_units "$w"
-    mj_missing "$w"; mj_link "$w" "$name"
+    mj_missing "$w"; mj_link "$w" "${w##*/}/$name"
     if [ $verb = build ]; then
+      mv -f "$w/$name" "$work/$name"
       echo "built $work/$name ($(wc -l < "$w/index.tsv") units, $(wc -l < "$w/refused") refused, $(wc -l < "$w/large") functions too large)"
       [ ! -s "$w/refused" ] && [ ! -s "$w/large" ] && [ ! -s "$w/unparsed" ] || exit 1
       exit 0
     fi
-    mj_run "$work/$name" "$w/run" "$@"; cat "$w/run.out"; cat "$w/run.err" >&2; exit "$(cat "$w/run.rc")" ;;
+    mj_run "$w/$name" "$w/run" "$@"; cat "$w/run.out"; cat "$w/run.err" >&2; exit "$(cat "$w/run.rc")" ;;
   own|essential)
     only=. list=$root/test/js/essential-aot.txt; [ "${1:-}" != --only ] || only=$2; [ "${1:-}" != --list ] || list=$(realpath "$2")
     w=${work:?}/${verb:?}.d; rm -rf "${work:?}/${verb:?}.d"; mkdir -p "$w/s" "$w/plan" "$w/runs"; t262=$(jscorp_root test262)
