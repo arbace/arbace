@@ -1226,3 +1226,51 @@ ci-atomics-1222 (56c2e9b3d, the Mac; doc/llvm/LOWER.md §11, doc/core/BACKEND-PI
 Reviewed; the round after it holds what the first test could not see: each function's atomic nodes with their orders, for C++'s, Rust's and C's own options (test/cpp/selftest/ci-atomics), so that a dropped order fails. __atomic_is_lock_free has a native template on both instruction sets. 16-byte atomics and the generic forms on under-aligned objects are refused, or named as known.
 
 At the landing, amd64: the self-check whole; the same program as a native executable from the three options, status 0 and every value as recorded, is_lock_free at a size known at run time among them; the executable sample's programs, refusals and controls passed (59 rows; the rest, mutants of code this branch does not touch, was not run). Owed at the final head: the records re-keyed (cppi's reader and closure, rsi's lowered and ci runtimes), cppi's rows through the lowered libstdc++, llvm-rust on threads.rs.
+
+## 2026-12-22 23:45 UTC: cpp-left-1222 lands: files found beside the file as opened after a #line, and four more rows of the sweep
+
+**cpp-left-1222** (fd7243604, the Mac; leftovers rows 22, 6, 8, 46 and 47; reviewed by a non-author, the review's HIGH and gaps cured and shown by rows). After a `#line` that renames the file, a quoted `#include`, `__has_include`, `#embed` and `__has_embed` searched the directory of the presumed name; gcc searches the directory of the file as opened, and so does repr/c's preprocessor now (`real-file`; the review found that the first cure had left out #embed). A header whose own `#line` numbers its lines is parsed anew for each entry, so one entry's numbers are none of another's. A C++ node that begins inside a macro which closes an outer parenthesis keeps its own forms when printed. C++'s `va_list` follows ci's struct of after-tag 276. doc/c/SPEC.md §13.3 says which order operands take, and that the user ruled it.
+
+At the landing, amd64: gcc 15.2 on the two new layouts, which its author could not run: line-nested/n5 and line-embed/e6 print what answers.tsv says, status 0. On the Mac: c.judge-test's two tests 19 pass, 0 fail; host-compile-check of arbace.repr.c.pp 0 failed; five mutants of the review killed. caches-test --coverage rc 0. repr/c's pp-check, ci's check lists and repr/cpp's round trip are owed to the final proofs.
+
+## 2026-12-22 23:47 UTC: mc-bound-js-1222 lands: a mixed program's JavaScript side compiled
+
+**mc-bound-js-1222** (3742badeb, the Mac; doc/core/SPEC.md §36.31 to §36.33, decisions CR8-J17 and CR8-J18, built as recommended). In a program of several languages held by one unit, JavaScript's functions can run compiled by arbace.kernel.managedc.js as Scheme's and OCaml's already do: `bin/core-kernel bound-sample compiled` counts, for each side, the functions entered compiled, those not entered and those that fell back. trio enters 124 of 132 of js's, quartet 27 of 27, none falls back; the eight of trio are named, and each is called only by a mode of its own.
+
+Reviewed by a non-author, whose mutants found that only the number was held, not which functions, and that jsi's own machine was never tested: the record holds the set now (`:js-missed`), and two controls run a script that no package compiled. A first cure held the compiled run's lock to "false" where both runs end holding the baton; the author's own proof failed every row and the second commit is right.
+
+On the Mac, arm64: bound-sample compiled, every case held, every control refused (23:40). At the landing, amd64: caches-test --coverage, core-inputs-test and core-kernel-help-test rc 0; bound-sample compiled on amd64 is owed to the final proofs.
+
+## 2026-12-23 00:14 UTC: refs-own-design-1222 lands: how C's owned pointers would become Rust's Box, a design
+
+**refs-own-design-1222** (f4d35d8e5, the Mac; doc/core/REFS-OWNERSHIP.md). The user ruled on 2026-12-22 that shared references (`&Cell<T>`) belong to this goal and ownership (`Box`) to a later stage; this prepares that stage, and builds nothing. Counted over 69 corpus programs: of the 254 pointer parameters Rust cannot borrow, 69 take an object of the heap or a pointer read from a structure, and one rule (a pointer read from memory) stops them; without it the parameters with a shape go from 40 to 84 of 283. Five slices, about 13 hours; five decisions, OWN-D1 to OWN-D5, none ruled.
+
+Its one real program written by hand in Rust, compcert's binarytrees.c with owned trees, ran here with rustc 1.99.1, optimized and with debug assertions, without a warning: status 0 and gcc 15.2's 254 bytes both times; its negative, one tree with two holders, is refused by rustc (E0382).
+
+## 2026-12-23 00:26 UTC: leftovers-last-1222 lands, part one: tools that start nothing unasked
+
+The sweep of the reports (leftovers-1222) had left nine rows without an owner; four of them (aae51f986, read in full by me before the landing):
+
+- **bin/arbace-go and bin/core-kernel start nothing that was not asked for.** `bin/arbace-go --help`, or a mistyped option, was taken for the program's own argument and built a missing executable for it, outside the heavy lock; `bin/core-kernel` without a verb ran the whole check. Both print their usage with status 2 now, before anything is built; the whole check is `bin/core-kernel all`, the gate's step and the Makefile with it. Two tests, on trees whose tools are stubs.
+- **Two runs of a compiled JavaScript program at once** each have a directory of their own (they shared one, so that a run could remove the other's units, or run the other's program); managed-js-runs-test holds it.
+- **What is loaded is what was meant**: `bin/pyi runtime from-source` loads _bz2's glue from the checkout as an interpreted runtime loads it and tells it from the executable's copy; core-js-sample holds test/core/bound/arity.jsir to jsi's lowering of today; java-judge-test runs a class over arbace.lang.AFn by run.ae (cured on main before, unheld until now).
+
+At the landing: arbace-go-usage-test 19 checks, core-kernel-help-test, managed-js-runs-test, first-build-test and java-judge-test (34 checks) all ok.
+
+## 2026-12-23 00:34 UTC: c-left-1222 and c-order-1222 land: C's scalar operands in gcc's order, and three silent answers of C's cured
+
+**c-order-1222** (8387f9695, the Mac; doc/c/SPEC.md §13.3's neighbour, the complex operands' paragraph). The user ruled on 2026-12-22 21:28 UTC that plain scalar operands follow gcc's order: `g + f()` reads g after the call. gcc 15.2 swaps the operands of a commutative operation or a comparison when the left one is a variable of the operation's own type and the right one is not (fold-const.cc's tree_swap_operands_p, "Put variables last"); C's builder does so now (arbace.c.build's swap-late?) for +, *, &, |, ^ and the six comparisons, when the right side may have an effect. A promoted char, short or _Bool, a float beside a double, -, / and a pointer's + are read first, as gcc reads them. `z + gf()` with parts of two types follows the same rule. test/c/run/operand-order.c holds 30 lines of it. This is C's evaluator and its compiled programs; the core's own raising of C (cgo, c2r) follows in c-order-core-1222.
+
+**c-left-1222** (cfdbbbca5, the Mac; leftovers rows 4, 5 and 14). `(int)1e10F128` gave the value's low bits; a _Float128 converts as libgcc's __fixtfsi and its three siblings do now, saturating, with FE_INVALID (ci's WFix, crt's QFix). A float, double or long double converted out of range raises FE_INVALID, which it did not. A NaN builtin's payload is kept through a negation, a unary plus and a cast.
+
+**Found at the landing** (reviewed by the main session, no author of it): native amd64's new flag took every operand above the range's lower bound for one in range, so a value too large, `(int)1e30`, raised nothing; the author's host is arm64 and could not run it. Cured (33174575f): ci-run/ftoi-invalid.c differed before and is equal after. gcc 15.2 -O0's answers of the four new programs are recorded, those four lines alone.
+
+At the landing, amd64: `core-kernel native` on ftoi-invalid, ftoi-x86, nanl-payload, operand-order and q128-to-int: 5 as the evaluator, 2,171 units native, 0 refused; caches-test --coverage rc 0; host-compile-check of the six other changed namespaces on the Mac (22:14 to 22:44, 0 failed; their texts the landing tree's, arbace.c.build's with leftovers rows 18 and 19 on it), of arbace.kernel.native.amd64 with the cure here (00:33, 0 failed).
+
+## 2026-12-23 00:43 UTC: cfacts-1222 lands: the C facts that both printers share, and what a pointer parameter is
+
+**cfacts-1222** (78d91c1bc; doc/core/SPEC.md §15.7 and §15.7.1; reviewed by a non-author in three rounds, every wrong claim cured). The raisers of C to Go (cgo) and of C to Rust (c2r) read the same facts from a C unit, each partly from copies of its own; nothing held the two alike. arbace.kernel.cfacts holds them now: accessors, types and layout, constants and initializers, the order of evaluation, control. Moved in six steps, each judged by the texts of cgo-sample's 65 programs staying the same bytes.
+
+On it stands the analysis the idiomatic printers need: for each pointer parameter, its shape (one object, an array with its length, a string, an out-parameter), whether it is written, whether it may be null, and what else may name the same object; or no shape, with the first cause. The SPEC says what an answer promises: for every call in an execution with defined behaviour. A shape is claimed from known forms alone; the review found claims that were false (an arrow's chain with an alias, a volatile hand-over, a literal that is one object at every evaluation), and each is a program of test/core/kernel/cfacts-review now, 69 changes of the analysis's text caught (by hand, not in the gate's step). The printers that use it, refs-go-1222 and refs-rust-1222, land next; doc/core/REFS-OWNERSHIP.md counts what it cannot say yet.
+
+At the landing: `bin/core-kernel cfacts` on the merged tree, amd64, ok (00:42); host-compile-check of cfacts, cgo and cgo.census on the Mac, 77 sources, 0 failed (00:33; 15.1 GiB at its peak). Decisions of the slice, built as recommended, not ruled: a program with two threads is outside the promise of §15.7.1 (PP5).

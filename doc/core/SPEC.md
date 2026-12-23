@@ -272,6 +272,9 @@ corrupts. A new key enters by a header line in its table.
 
 ## 8. The checks (`bin/core-kernel`)
 
+`bin/core-kernel all` is the whole check (the step `core-kernel`): `check`, `mlir`, `c-sample`, `enc` and `units`. Without a verb it
+names its verbs and ends with status 2.
+
 - **`check`**: the samples (`test/core/kernel/*.core`) read and print back byte for byte, with no problem; the pairs of versions
   (`test/core/kernel/succession.edn`: `flat-0.core`, a C function as a C import would give it, then `flat.core`, lowered into
   would-be core dialects, then `flat-2.core`, its accumulator's place erased), each later version judged against the earlier
@@ -4554,6 +4557,235 @@ enumeration as its type); `wrap-n`: `wrap-bits`; `fold-int`: the same for + - *,
 `consumers`: `uses`; `label-of`; `case-pats`' cases: `own-cases`; `vla-type?`: `vm-type?`; census's `walk`, `form-head` and
 `census`, cgo's `nbit-uses!`: cfacts', the names kept for them then deleted.
 
+#### 15.7.1 The pointer parameters, for the reference rungs (K2-Q8 (a); cfacts-1222, 2026-12-22)
+
+`arbace.kernel.cfacts/pointer-params` answers, for each named pointer parameter of each function of a raised unit (not of the
+functions nested in one, nor of a parameter without a name, which the function cannot use), what the function does with it, what
+every call of the unit gives it, and one shape or the first cause that forbids one. No address of C becomes a reference by it
+anywhere else: a pointer in a local, a structure or a static stays what it is. Nothing is printed from it yet.
+
+**The interface**, which c2r and cgo read: `(pointer-params UNIT)` or `(pointer-params UNIT OPTIONS)`.
+- UNIT is `cstruct/raise`'s value, `{:forms [...]}`, before a printer changes it (the answers name operations by their `:id`). It is
+  computed once a unit, after the raise and before the first function is printed; it binds what it needs of `*ctx*` itself and keeps
+  nothing.
+- OPTIONS: `:whole?` true when the unit holds every part of the program but its libc, so that an external function is called by the
+  unit's calls alone: cgo's program and c2r's with a `main`. Left out for a unit that is one of several (a kernel's object, a
+  library): then only its static functions can have a shape. `:reserved?`, a predicate on a name: the external functions that
+  something outside may call all the same; the default is the builder's list of library names, and a printer that links a libc
+  passes that libc's names. `:decline`, a function of `{:fn :key :i :name :t}`: a word why the printer cannot print a shape for that
+  parameter (its type tier, a rung it has not built), or nil. A declined parameter has the cause `:declined`, and every parameter
+  passed to it or given from it loses its shape in the same fixpoint: so a printer that leaves a function on another rung declines
+  that function's parameters and asks again, never mixes the answers by hand.
+- The result is a vector, a map a named pointer parameter, in the text's order: `:fn` (the name), `:key` (`static-key`'s: the name,
+  or `[TU NAME]` for a static function, TU the `:c.tu` of its unit.tu), `:i` (its place among all the parameters, from 0, those
+  without a name counted: a call's operand), `:name`, `:t` (the C type); `:shape`, or `:cause [KIND DETAIL ...]`, never both;
+  `:borrow [KIND DETAIL ...]` beside a shape or absent; `:null`, `:write`, `:elems` (booleans); `:length {:param I :name N}`, with
+  `:inclusive true` for `<=`, or absent; `:least` with `:elems`; `:uses` and `:gives` for the counts; and `:calls`, a map a call:
+  `:caller` (a key), `:op` (the core.call's `:id`; the argument is its operand `:i`), `:from` where the argument points.
+- `:from` is `{:null true}`, `{:unknown WHY}` (only under a cause), or `{:root :path :pos :n}`: element `:pos` (`{:c N}`, or `{:var
+  true ..}`, which says only that it varies: a printer prints the index from the argument's own operations) of the `:n` elements (a
+  number; `:param`, as many as the caller's own; `:text`, a literal's with its zero; `:vla`; nil, unknown) at `:path` in `:root`,
+  one of `[:auto K]` (a local or a parameter's own variable), `[:object K]` (static storage), `[:param KEY I]` (the caller's own
+  pointer parameter), `[:string V]`, `[:temp V]` (a compound literal). `:n` 1 with `:pos` 0 is one object. `:path` is pairs,
+  outermost first: `[POS N]`, the element of N the step starts at, then `[:m NAME UNION ALIGN]`, a member (UNION whether of a union,
+  ALIGN its structure's alignment; NAME a number, its place among the members, for a member without a name, which C's text passes
+  over in silence), or `[:arr]`, an array's elements. In `:root`, a local's K is `[TU ID]`, a parameter's `[KEY :param NAME]`; an
+  object with linkage has one K whatever scope declares it and whatever other name it has (an asm label, an alias): its name, or
+  `[TU NAME]` for a static one.
+
+**What an answer promises.** Each statement below reads: *for every call of this function, in any execution of the program with
+defined behaviour* (C23's, or GNU C's where gcc defines it), and says nothing of any other execution, nothing of a call that is not
+made, and nothing beyond its words. *Other threads and signal handlers are part of that execution.* An access to a shared object,
+one volatile or `_Atomic`, a structure or an array with such a part, or a pointer such on an arrow's way, counts as a call of code
+the unit does not show: another thread may wait for it and then use what the pointer points at. So do the builtins `__atomic_*` and
+`__sync_*`, to which C11's generic functions expand, a fence, an asm statement, and every call of a function outside the unit (a
+lock's); so do the kernel's READ_ONCE and WRITE_ONCE, accesses through a pointer to volatile. The rule asks the type alone: a
+volatile local counts too. A shape is claimed only from the forms the analysis knows; every other form is a cause. So a cause says
+that a shape is not known, not that none would do.
+
+**The shapes** (`ptr-shapes`, closed). Each promises that the unit's calls are all the calls, so that the signature may change with
+them; that the pointer is not kept, compared, returned, turned into another type or handed to code the unit does not hold; and that
+every call shows the object it gives.
+
+| shape | Rust | Go | promises beside that | broken by |
+|---|---|---|---|---|
+| `:unused` | dropped, or `*const T` | dropped | neither the body nor the types of the parameters read it | a use, one in a parameter's type (`int a[*p]`) |
+| `:ref` | `&T` | `*T` | only the element pointed at is read, and it is there: the call names it, or the function reads it on entry whatever happens | a write, an index, one past the end |
+| `:ref-mut` | `&mut T` | `*T` | the same, read or written | an index |
+| `:out` | a result, or `&mut T` | a result | its first use stores the whole object, on every way to a return, so it reads only what it wrote; once it has stored, the function leaves by a return alone (nothing after the store may exit, jump out or run code the unit does not show); not indexed, passed on or null; `:borrow` absent | a read or a branch before the store, null, a call after it that may not come back |
+| `:slice` | `&[T]` | `[]T` | elements at indices not negative are read; the call's object has a known length | a pointer into the middle with an index that may be negative, a row of a two-dimensional array, an array of unknown length |
+| `:slice-mut` | `&mut [T]` | `[]T` | the same, read or written | the same |
+
+With a shape: **`:null`** when a call may give null (Rust's `Option`, Go's nil). A function that tests a parameter without `:null`
+tests what is never null: the test is constant. A weak object's address, which may be null, is no source a shape is given for.
+**`:length`** is an upper bound of the indices used, no more: every index of the parameter that is no constant, the function's own
+or of a function it passes the pointer to, is below the integer parameter named (`:inclusive`, at most it), as C compares the two.
+It is a hint. It gives no right to drop a parameter or a check: the object may have more elements than that or fewer, and no index
+may be used at all. **`:least`** is one more than the greatest constant index the function's text has, on any way through it: a call
+that does not go there may give fewer elements, so it is nothing to assert. **The slice's length is the call's**, the object's own
+(`a[k..]`), never `:length` or `:least`.
+
+**`:borrow`** stands beside a shape when Rust's borrow is forbidden though Go's pointer or slice is right: `:two-names` (two
+arguments of one call may name bytes of one object and one of them is written; not two that part at two members of one structure
+with no union above, and two elements of one array are taken to), `:address-kept` (the object's address is kept elsewhere: stored,
+returned, handed out, named by an asm text; or the object is of a named section, which the linker's names of its ends reach, or is
+not defined in the unit, libc's `environ`, or external in a part of a program), `:named-by-callee` (the function or one it may reach
+names the static object itself: any use against a `&mut`, a write against a `&`; a call of code the unit does not show, a builtin
+not known to be quiet among it, reaches every function whose address is taken, whose attributes let others call it, a destructor's,
+or that holds nested ones). **Its absence says nothing of two threads that use two parts of one object**: C defines that with no
+shared access between them, and it breaks Rust's rule for a `&mut T` or a `&mut [T]` of the whole in one thread while the other uses
+another member or element, and for a `&T` or a `&[T]` while the other writes one; what such a Rust program does is not defined. A
+printer to Rust declines (`:decline`) the parameters of a unit whose functions may run in two threads, and a unit that is a part of a
+program may have its threads started elsewhere. Go's shapes ask nothing of it.
+
+**The causes** (`ptr-causes`, closed; one is given, the groups in this order): the printer's `:declined`; `:analysis-failed` with
+the message, a fault of the analysis inside this function, the others answered all the same (the check requires none); the target's
+type (`:function-pointer`, `:void-target`, `:incomplete-target`, `:variable-size`, `:volatile`, `_Atomic` too); who calls the
+function (`:nested-functions`, `:main`, `:defined-twice`, `:variadic`, `:unprototyped`, `:symbol-attribute` (weak, alias,
+constructor, used ..., an asm label, on any declaration of the function the unit holds: before the definition, after it, in a
+block), `:external`, `:library-name` (a name libc's own code or a builtin may call), `:address-taken`, `:call-unseen`); what the
+function does (`:reassigned`, `:own-address`, `:use-unseen`, `:retyped`, `:to-integer`, `:joined` (a conditional's or a comma's
+value), `:compared`, `:difference`, `:pass-indirect`, `:pass-builtin`, `:stored`, `:copied` (into a local), `:returned`, `:flexible`
+(a trailing array read past its structure), `:before-start`, `:may-go-back`, `:passed-out`, `:passed-to`, `:other`); what a call
+gives (`:source` with why it is unknown, `:weak-object` among them, `:from-parameter`, `:misaligned`, `:constant-object`,
+`:length-unknown`, `:row-of-array`, `:past-end`). Of what the function does by itself (`:reassigned` to `:may-go-back`) the first in
+this order is given; of its passes (`:passed-out`, `:passed-to`) and of its calls, the text's first. A cause that rests on another
+parameter's (`:passed-to`, `:from-parameter`) is found a turn after that one, so one that stands alone may be given before it.
+
+**A call the unit shows no operation for.** `sizeof(int[f(p)])` is one `core.query` whose data hold the call; so do an `alignof`, a
+cast's or a local's variably modified type, a cleanup attribute and an asm operand. A function named in an operation's data is
+`:call-unseen` and a parameter named there `:use-unseen`, by the names the checker resolved there (`:c.sub`), and again by cstruct's
+`evaluated-leaves`, the calls C evaluates there; a name only a text holds (asm, an alias's string, another declaration's asm label,
+`#pragma weak`) is read out of the text. Both lose shapes, neither is wrong. And a function whose data hold a function's name, a
+shared object's or a call counts as running unknown code itself, at no known point.
+
+**What is read of each operation** (`ptr-dialect`; cstruct's §11 dialect whole). Operands and regions are operations of their own;
+what an operation holds beside them, in its data, is read as this table says. Of every operation, whatever its row: the names the
+checker resolved in its data (an expression statement's wrapper and a binding vector's metadata too) are uses, and a call or a
+shared object among them unknown code. An operation not in the table is unknown code, its result an unknown source, a pointer in it
+`:other`. The check holds the table to cstruct's text: an operation made there and missing here, or here alone, fails.
+
+| operation | what is read |
+|---|---|
+| `unit.defn`, `place.param` | the name, linkage and attributes of every declaration; the parameters' types: a name in one is a use of it (`int a[(*p)++]`), a call or a shared object there is unknown code |
+| `place.local` | the object; its variable array sizes are regions, what its other types hold is data (below); an asm label's words |
+| `place.init`, `flat.store`, `flat.update` | operand 0 written, operand 1 stored; the update's operator and step from the data, for an index; a shared object: unknown code |
+| `flat.load` | a read; a shared object: unknown code |
+| `place.ref` | the object or function its entry names, one identity whatever the name; its type, an array's as its initializer completes it (`a[] = {1, 2}` is `int[2]`), but not a flexible member's |
+| `place.member` | one member, the checker's; those without a name on the way are steps |
+| `place.arrow` | **every member of the chain**, in the data from 2 on (`p->a->b` is one operation): an array member is gone through inside the structure, a pointer member is a read of the structure there and all after it stands in an unknown object; one that is shared, unknown code |
+| `place.index`, `flat.offset` | both operands, the index by its closed set of forms; the operator's sign |
+| `flat.addr`, `flat.decay`, `flat.deref` | the same place; an array's length from its type |
+| `flat.string` | an object of its own, not to be written |
+| `place.compound-lit` | an object of its own at each evaluation, `constexpr` or not; C23's `(static T){..}`, `thread_local` too, is one object at every evaluation, which a recursion gives twice: `:source :static-literal`. `register` gives no address; a literal at file scope is static without the word, and a call meets it only through a pointer read from memory (`:loaded`). Each operand `:stored` |
+| `core.init-list` | each operand `:stored`; its designators are constants |
+| `flat.ptr-diff`, `num.cmp`, `num.not` | `:difference`, `:compared`; against null, a null test |
+| `num.conv`, `num.bit-cast` | followed when the target's type stays, else `:retyped`, `:to-integer`; the type's own expressions are data |
+| `num.arith`, `num.unary`, `num.part` | values; a part of a complex number is a place in it |
+| `core.lit`, `core.enum-ref`, `core.label-addr` | constants |
+| `core.call` | the callee by the checker's entry; each argument a pass; what the callee may reach |
+| `core.builtin` | by its name: a closed list is quiet, every other unknown code; an argument is `:pass-builtin`; under some no read is certain |
+| `core.call-indirect`, `mach.asm`, `core.form` | unknown code; asm's operands and text, and a form kept as C's, by every name in them: a use of each |
+| `core.va-arg`, `core.hint` | an unknown source; va-arg's operand is a use (`:other`), as an attribute's or an assumption's names are |
+| `core.query`, `core.generic` | an operand of constant value is not evaluated; every branch of a generic is taken as evaluated, though C takes one |
+| `core.return` | `:returned`; a void expression returned stands before it as operations |
+| `scf.if`, `scf.elvis`, `scf.comma`, `scf.stmt-expr`, `scf.and`, `scf.or`, `scf.yield` | a pointer yielded is `:joined`, a condition's a null test; nothing in a region is certain to run |
+| `scf.for`, `scf.scope` | init, condition, step and body apart (the guards); a statement's own value is thrown away |
+| `scf.switch`, `scf.case`, `scf.default`, `cf.label`, `cf.br`, `cf.indirect-br`, `scf.break`, `scf.continue` | ends of the straight line; a label or a case in a loop: its condition says nothing of the body |
+| `scf.cleanup` | unknown code at every way out |
+| `unit.var` | the object; its initializer's operations as a function's |
+| `unit.declare`, `unit.directive`, `unit.group`, `unit.static-assert`, `type.tag`, `type.typedef` | the attributes, labels and names in them; what a type in them evaluates, as data |
+
+**An index known not negative** (a call gives the middle of an array: `:may-go-back` else) is one of a closed set. A constant, each
+conversion C makes applied to it. A value of an unsigned type. An automatic object whose every definition is such a constant or a
+step up (`i++`, `i += c`, c positive, the object of int's rank or more and the addition in a signed type no wider than it, so that C
+has no wrap), whose address is not taken and which no asm operand or type's size may set; a parameter is none, its first value being
+the caller's. Or an object its loop's condition keeps so. **A condition holds in a loop's body** when the loop is a `for` or a
+`while` whose condition sets nothing and calls nothing, the comparison is it or a conjunct of its `&&`, no label or case lets a jump
+into the loop, both sides are compared at their own values (no conversion that changes one), and the object is set neither in the
+condition nor in the body.
+
+**A value no operation takes** is thrown away in a statement; elsewhere it is a use (`:joined`): a statement expression that begins
+with a declaration gives its last value with no operation to show it.
+
+**How it is found.** The needs (written, indexed) rise from the uses through the calls, a least fixpoint; null and the middle of an
+array descend from the calls, another; the causes are the greatest fixpoint, every parameter shaped until a cause, a callee's
+parameter without a shape, or a caller's. The borrow is a second run over the first's answer. A consumer the flow does not know is
+`:other`, never dropped.
+
+*Limits.* Undefined behaviour is not guarded: an index past an array (an unsigned one past every object's size, `(size_t) -1`,
+among them: a constant so is `:may-go-back`, a computed one is taken as in the object), and a race: two threads, or a function
+and a handler, that use one object, one of them writing, with no shared access, fence, lock or other call of unshown code
+between the uses in the function. Two threads on two parts of one object are no race, and no `:borrow` tells of them (above,
+PP5). A program that defines a library function whose name is not in the builder's list (its own `qsort`) and whose libc calls
+it needs `:reserved?` given; a raiser that links musl has musl's names and must pass them. The type is not judged: a union, a
+bit-field's structure or a wide type is the raiser's tier to refuse.
+
+*Choices (cfacts-1222's, not ruled).* **PP1, Rust's demands apart.** (a) One answer for both languages, the stricter; (b) the shape
+with `:borrow` beside it. *Recommended and built: (b)*: Go loses nothing to Rust's aliasing. **PP2, the slice's length.** (a) The
+length parameter; (b) the object the call gives. *Recommended and built: (b)*, above. **PP3, a pointer the call reads from memory**
+(a heap's, a structure's member). (a) Forbidden (`:source`); (b) a reference made of the raw pointer in an `unsafe` block at the
+call when the function reads through it on entry. *Recommended and built: (a)*, (b) being the slice after the next: it needs the
+heap's exclusivity, which nothing here proves. **PP4, a reference to an element that may be one past the end** (`f(a + n)`): (a)
+forbidden unless the function reads or writes it on entry; (b) allowed, the target's own bounds check stopping where C passes.
+*Recommended and built: (a).* **PP5, two threads on two parts of one object.** (a) `:borrow` does not tell, this section says so and
+a printer to Rust declines units that may run in two threads; (b) a `:borrow` for every object that a function of taken address may
+reach, which programs without threads would pay for. *Recommended and built: (a).*
+
+**The check**: `bin/core-kernel cfacts` (test/core/cfacts.ae; the gate's core-kernel-cfacts). cfacts-ptr-params.c, each parameter
+with its answer beside it; cfacts-ptr-rungs.c, the shapes of rungs-by-hand-1222 (eight C programs whose Rust and Go were written by
+hand and run), each with the shape the hand-written form uses, or the cause that keeps it from that shape today; cfacts-ptr-twice.c,
+raised as two units; and test/core/kernel/cfacts-review, the programs of the non-author's review of 2026-12-22 with those added in
+answer, each true to its own `main`, their answers in test/core/cfacts-review.edn. The analysis may fail on no function of them.
+Then a mutant a cause and a rule: turned off, it changes the rows that name it and no other but one resting on it. `bin/core-kernel
+cfacts --mutants` (ten minutes, by hand, not the gate's): each change of the analysis's text in test/core/cfacts-mutants.edn
+changes an answer of these programs.
+
+**The printing, planned** (the reference rungs; c2r after step 3, cgo beside it).
+
+*The function.* `:ref` `*p`, `p->m` as they are; `:slice` `p[i]`, `*p` as `p[0]`, `p + k` passed on as the slice from k; `:out` a
+local of the target's type, returned (a tuple, Go's several results, when the function has a result or a second `:out`); `:null`
+tested with `is_none()` or `== nil`, and read through `unwrap()`, `as_deref_mut().unwrap()` for a `&mut` read twice: C's null there
+is undefined, ci's a fault.
+
+*The call*, by the parameter's shape and `:from`:
+
+| `:from` | Rust, `:ref` / `:ref-mut` | Rust, `:slice` / `:slice-mut` | Go, `:ref` / `:ref-mut` | Go, `:slice` / `:slice-mut` |
+|---|---|---|---|---|
+| one object (`:n` 1, `:pos` 0) | `&x`, `&q.a` / `&mut x`, `&mut q.a` | `std::slice::from_ref(&x)` / `from_mut(&mut x)` | `&x`, `&q.a` | the object declared as an array of one, `x[:]` |
+| element k of an array | `&a[k]` / `&mut a[k]` | `&a[k..]` / `&mut a[k..]` | `&a[k]` | `a[k:]` |
+| the caller's `:ref` | `p` / `&mut *p` | never at `:path` [] (what indexes it makes the caller's a slice) | `p` | never at `:path` [] |
+| the array the caller's `:ref` points at (`int (*q)[3]`, `*q`) | `&q[k]` / `&mut q[k]` | `&q[k..]` / `&mut q[k..]` | `&q[k]` | `q[k:]` |
+| the caller's with `:null` | `p` / `p.as_deref_mut()`, both sides `Option` | the same | `p` | `p` |
+| the caller's `:slice` | `&p[k]` / `&mut p[k]` | `&p[k..]` / `&mut p[k..]` | `&p[k]` | `p[k:]` |
+| a member of what the caller's points at | `&p.m` / `&mut p.m` | `&p.m[k..]` / `&mut p.m[k..]` | `&p.m` | `p.m[k:]` |
+| a string literal | `&S[k]` / none (`:constant-object`) | `&S[k..]`, S its bytes with the zero | `&s[k]`, s a variable of its bytes | `s[k:]` |
+| null | `None`, every other argument in `Some(..)` | the same | `nil` | `nil` |
+
+`:out`: the place evaluated where C evaluates the argument, and the value stored before the function's own result is: `x = f(&x)`
+leaves the result in x, so it is `(o, r) = f(); x = o; x = r`. `:unused`: the argument dropped, evaluated still if it has an effect.
+
+*What Rust's borrow asks beside that.* `:borrow` absent. An argument that reads or writes the borrowed object is computed into a
+temporary first (`f(&mut x, x + 1)` is E0503; C leaves the order open, c2r's is ci's). Two members of one structure are two borrows
+of two places. The caller's own `&mut` is passed on as a reborrow, so that it lives after the call. An object of static storage is
+`unsafe { &mut *addr_of_mut!(X) }` or `&*addr_of!(X)`, the absence of `:named-by-callee`, `:address-kept` and `:two-names` together
+being the promise that the callee reaches it by no other way while it runs. They promise nothing of another thread that uses another
+part of the object meanwhile (`:borrow`, above): no reference of any shape, `&T` and the slices too, is printed in a unit whose
+functions may run in two threads. An object C declares without a value is given a zero
+first (E0381), or is `:out`'s result. A parameter whose `:borrow` is `:two-names` alone may be `&Cell<T>`, as the hand-written swap
+is: a rung of its own, not of this slice.
+
+*What Go asks.* The object must be a Go variable, so an object whose address also reaches crt memory (a parameter without a shape, a
+builtin) keeps its P1 place, and the printer declines the parameters it is given to: the object's rung and the parameter's are
+decided together, by asking again with `:decline` until nothing more is declined. `k` equal to the length is a legal empty slice;
+past it Go panics where C was undefined. A `*T` and a slice share memory, so `:borrow` is not read but for `:out`, which has none.
+
+*In order*: (1) c2r's `:ref`, `:ref-mut` and `:unused`, every other shape declined; (2) the slices; (3) `:out` as a result, last,
+for it changes the function's type and every return; cgo the same three. The control of each: the program of cfacts-ptr-rungs.c
+printed, compiled and run equal to ci's, and the same with one row's cause turned off refused by the compiler or by the run. The
+length parameter stays in the first printing. (4) Then the widenings, in the order of the counts: a local copy (`:copied`), a
+parameter stepped along (`:reassigned`, `:returned`, `:compared`: a slice and an index, as rungs-by-hand's 2, 7 and 8), the memory
+builtins and libc's functions that keep nothing (`:passed-out`, `:pass-builtin`), PP3 (b) for the heap (3 and 4).
 ### 15.8 The proof and the sample
 
 - **The sample of slice 2** is CR4b's `test/core/kernel/cgo-sample.txt` (c-sample.c, cstruct-cases.c by path, and the 23
@@ -25870,9 +26102,10 @@ boundary's executable has none, the review's F5), its frames left to pyi's loop 
 **Left to the evaluator, by name and counted.** A side whose unit the compiler refuses is left whole to its evaluator, its
 refusal printed by the build and named in the run's facts (`scheme refused: MESSAGE: the lowered unit on CR7's evaluator`); there is
 no fallback inside a unit (MC-7 (a)), but Python's, whose module refused is pyi's loop's whole (§32.23) and whose frames a tool
-watches go to the loop, counted. **JavaScript** has no target yet (mc-js-1222, being built on main's host): its side stays the
-core run's, its lowered unit on corejs's evaluator over jsi's machine, said so in the output; when that target lands, JavaScript's
-side joins by the same entry (CR8-C1 (a)), its functions counted as the others'. **C** stays the core run's flat unit on CR3's evaluator (the flat
+watches go to the loop, counted. **JavaScript** had no target when this was written (mc-js-1222, then being built on main's host):
+its side stayed the core run's, its lowered unit on corejs's evaluator over jsi's machine, said so in the output. That target
+landed (`arbace.kernel.managedc.js`, §32.40), and mc-bound-js-1222 joins JavaScript's side by the same entry (CR8-C1 (a)), its
+functions counted as the others' (§36.31). **C** stays the core run's flat unit on CR3's evaluator (the flat
 compiler, §12.5, is not this slice's).
 
 **The build.** `bin/core-kernel bound-build --compiled`: the core run's build first (`--ensure`), then for each program each
@@ -25936,8 +26169,10 @@ Main's review of the design (2026-12-22): build each as recommended; they stand 
 **DECISION CR8-C4: a side the compiler refuses.**
 - (a) Left whole to its evaluator, named by the build and in the run's facts, and the judge fails the row unless the record says so.
 - (b) The build fails.
-- *Recommended: (a)*: the other sides still run compiled and are judged; (b) hides what they would show. JavaScript's side is
-  left so until its target (mc-js-1222) lands, then joins by CR8-C1 (a).
+- *Recommended: (a)*: the other sides still run compiled and are judged; (b) hides what they would show. JavaScript's side was
+  left so until its target (mc-js-1222) landed. Status (mc-bound-js-1222, §36.31): it has joined by CR8-C1 (a), compiled in
+  `trio` and `quartet`, and (a) holds for it too: a JavaScript side `managedc.js` refuses is left to corejs's evaluator, named and
+  counted `count js 0 0 ELSEWHERE refused` (the control `refuse-side`, which refuses JavaScript's sides beside Scheme's).
 
 **DECISION CR8-C5: what is counted.**
 - (a) Each function the compiler made (a closure's clause, a Go function of a closure; a Python code object) marks its first
@@ -26058,7 +26293,8 @@ no new program, nothing the expectations judge changes. (b) A program of its own
   counted 0 elsewhere: ELSEWHERE now follows what pyi attached, the control `aot-loop` (PYI_AOT_LOOP=1: `py 0 of 75 compiled, 1
   elsewhere`). The nit: a refused side must be elsewhere at least once, the control `refused-nowhere`. Run: `bound-sample duo trio
   quartet compiled` 17:03:47 to 17:08:21 UTC rc 0, then `compiled` again with the last control 17:08:32 to 17:09:05, rc 0.
-- **Not built**: JavaScript's side compiled (mc-js-1222); C's flat unit compiled (§12.5's compiler) in the program; amd64, not run.
+- **Not built**: JavaScript's side compiled (mc-js-1222; built since by mc-bound-js-1222, §36.31); C's flat unit compiled (§12.5's
+  compiler) in the program; amd64, not run.
 
 ### 36.25 Haskell, the fifth managed world (cr8-hs-1222): the design
 
@@ -26268,6 +26504,120 @@ beside it, compared by the check. (b) Dumped at check time: a host toolchain in 
 - **Not built**: options, results, records, enums, several results and a handle inside another type at Haskell's edge (cr8-types-1222's,
   refused by name); a Haskell function that takes or gives a `f64`, a string or a handle as C's export (§36.2's exports to C take
   integers and booleans); a cycle across worlds through a weak pointer's key collected (CR8-H6).
+
+### 36.31 JavaScript's side compiled (mc-bound-js-1222)
+
+§36.22 left JavaScript's sides of `trio` and `quartet` on corejs's evaluator, since managed-compile had no JavaScript target; it
+has one now (`arbace.kernel.managedc.js`, §32.40, the functions of a unit as Go functions over jsi's frame, registered under jsi's
+key of the unit and attached by jsi when it makes the unit's code). This section joins it to the mixed programs compiled whole, by
+the same entry as the others (CR8-C1 (a)): the machine is jsi's in every mode, so traps, errors, handles and the collector's view
+are §36.13's unchanged (§36.22's argument: a compiled frame is a frame of the same machine; jsi has no root but Go's, so §36.22's
+rule for a target holds). Decisions CR8-J16 to CR8-J19, none ruled.
+
+**The verb.** `arbace.kernel.managedc.js bound ROOT CORE SRC PATH SOURCE`: the side's unit (the program's `:crop :js` unit, its
+header's `:key` jsi's key of SOURCE) as the package PATH (`arbace/boundc/PROGRAM/js`), made by emit's own functions with
+`em/*count*` bound: each function's first piece (a region entered later is no function of its own) begins by setting its flag in
+the package's `Entered`, one a function of the unit, the script's own included; and the package registers the unit only when its
+`Attach` is called (CR8-J16), never in its `init`. A function too large for the compiler (MC-51) is named in a `left` line and runs
+on jsi's machine; a unit the compiler refuses is the verb's status 3, as the other targets' (CR8-C4 (a)). The control
+`refuse-side` refuses every JavaScript side beside Scheme's.
+
+**The build and the run.** `bound-build --compiled` compiles trio's and quartet's JavaScript sides beside their Scheme and OCaml
+sides; the generated `compiled_sides.go` gives each its `Attach` and `Entered`. In the mode `compiled`, `initJS` calls `Attach`
+in the place of corejs's `Register`, so jsi's `NewUnitCode` attaches the compiled bodies (`rt.aotAttachBodies`); a refused side,
+`skip-js` and `fallback-js` take corejs's or jsi's way as in the core and composed runs, and count 1 elsewhere. The facts' line
+`count js RAN TOTAL ELSEWHERE` replaces `count js -`: ELSEWHERE the unit left elsewhere (1) and the functions jsi's machine ran
+(`AOTCounts`' static and dynamic: a function the compiler left, code made at run time).
+
+**The judge** (`bound-sample compiled`): the record `test/core/bound/compiled.edn` gains `:js [RAN TOTAL]` (trio 124 of 132,
+quartet 27 of 27, each function not entered named there); each compiled run is also held to the evaluator's way, the mode core of
+the evaluators' executable, byte for byte (standard output, standard error, status, refused kinds: CR8-J18), beside its
+expectation; `skip-js` is the count's control for JavaScript's side (every row as the expectation's, found by js's count alone);
+`js-evaluator` holds the record against a run whose JavaScript side stayed on corejs's evaluator as the base wrote it (`count js
+-`); the compiler's fault `drop-edge` (an error raised inside a compiled `try` dropped, not taken to its handler; the graph walk's,
+so Python's side has it too) is found by the rows (CR8-J19).
+
+**The values that cross** (§36.19, cr8-types-1222): every row of trio's `js_rows_scalars`, `js_rows_variants`, `js_rows_records`,
+`js_rows_results` and `js_rows_handles` runs through compiled JavaScript: a `u64` as a BigInt (`scm_u64_succ(18446744073709551614n)`,
+`2n ** 62n` at OCaml's edge) and as a Number, `f32`s and `char`s, options (`undefined`, `null`), results (`{tag, val}`, an
+accessor, a prototype's key, a symbol key), enums, records (an own key missing, one too many, an accessor, a class's instance),
+several results as an Array, and handles inside lists, options and records (OCaml's cells handed out, Scheme's tallies lent in a
+list, one kept and dead after). The three accessors those rows hand the lift are functions of the unit never entered (the lift
+reads no accessor, CR8-T8), which the count shows function by function.
+
+### 36.32 Decisions (CR8-J16 to CR8-J19), not ruled: what is built carries the recommended option
+
+**DECISION CR8-J16: when a compiled JavaScript side is registered.**
+- (a) By the package's `Attach`, called by the mode compiled where corejs's `Register` would be: the evaluators' runs and jsi's
+  alone, in either executable, never find it (CR8-C3's concern for Python, met here without a second executable's reason).
+- (b) In the package's `init`, as `managed-js` drivers do: every run of the compiled executable, the core and composed ones too,
+  would attach the compiled bodies (jsi's registry is by the unit's key alone), and a later `Register` would replace them silently.
+- *Recommended: (a).* A unit compiled outside a boundary keeps its `init`.
+
+**DECISION CR8-J17: what is counted of JavaScript's side.**
+- (a) Each function of the unit (each `js.func`, the script's included) marks its first entry in its first piece; TOTAL the unit's
+  functions; ELSEWHERE the unit left elsewhere and the functions jsi's machine ran (`AOTCounts`, Static and Dynamic: the controls
+  `js-static` and `js-dynamic` run a script no package compiled, known at build or made at run time, and must find 2 elsewhere).
+- (b) Each piece (a region entered later, a wait's resumption) counted: a generator's resumption is no new function.
+- *Recommended: (a).* The record holds the set of functions not entered too, not their number alone (`:js-missed`, the facts' `missed
+  js`; the review of mc-bound-js, M2). No function of trio's or quartet's has a later piece (no `codeN_k`), so the rule that the
+  first piece marks the entry is exercised by no row: a function long enough to be split would need new rows and expectations,
+  not added here.
+
+**DECISION CR8-J18: the evaluator's way as the reference.**
+- (a) Each compiled run held to its expectation (CR8-C6 (a)), and to the mode core's run of the evaluators' executable in what the
+  expectation does not hold: the handles live, the calls in flight and the lock at the end, and the runtime controls' verdicts
+  (ok or FAIL a control). Two runs agreeing judge nothing alone (§36.9, CR8-C6 (b)), and stdout, stderr, status and refused kinds
+  are held to the expectation in both runs already, so comparing those again would find nothing more (the review of
+  mc-bound-js, L2). The lock at the end is the baton that main's thread holds (`locks-held [managed/baton]` in both runs): a lock
+  more or less, or another one, differs from the core run's.
+- (b) The expectation alone, as before.
+- *Recommended: (a)*, one run more a program.
+
+**DECISION CR8-J19: the compiler's fault the rows must find on JavaScript's side.**
+- (a) `drop-edge` (the graph walk's: an error inside a `try` dropped), which the rows' `caught` find wherever a boundary trap meets
+  a compiled `try`. `skip-handler`, the first chosen, does not build for JavaScript's target (its handler's line is jsi's op index,
+  and the mutant writes -1): a fault of the mutant, not of the target, left as it is.
+- (b) A new JavaScript fault of the boundary's own.
+- *Recommended: (a).*
+
+### 36.33 As built (2026-12-22, arm64, stage 0)
+
+- **The verb** compiles trio's JavaScript side whole, 132 functions (none left), and quartet's, 27; `bound-build --compiled` with
+  them, the core build kept: 1 min 44 s at load about 15 (21:12:06 to 21:13:50 UTC, the queue's wait included).
+- **The runs** (`bound-sample cross duo trio quartet quintet compiled`, 2026-12-22 21:27:01 to 21:30:47 UTC, rc 0, 169 checks,
+  none failed): the core and composed runs of every program as before (initJS's evaluator path unchanged); compiled, trio 198
+  lines, status 255, quartet 149 lines, status 3, each its expectation's and the evaluator's way's byte for byte, 0 fallbacks, no
+  handle live; the counts, each the record's: trio Scheme 64 of 68, OCaml 45 of 49, JavaScript 124 of 132; quartet Scheme 37 of
+  39, OCaml 39 of 42, Python 67 of 99, JavaScript 27 of 27; 0 elsewhere everywhere. The runtime's controls on the compiled
+  closures: trio's 9 (`exit-through-js`, `cycle-lift`, `inner-own-unmade`, ... through compiled JavaScript frames), quartet's 14.
+- **trio's 8 functions not entered**, read one by one from the package (`code15` ...): `js_depth` and its arrow `r` (only the
+  runtime's control `exit-through-js` calls them, after the facts are written); `js_make_cycle` and its arrow `mine` (the
+  collector's controls'); the three getters the rows hand the lift (an array's index `1` by `defineProperty`, a result's `get
+  val()`, a record's `get label()`), which the lift refuses without calling (CR8-T8: no code of the sender runs at the lift);
+  `js_tallies_check`, whose one call (`scm_check_tallies`) traps at JavaScript's lower (2^60 past 2^53 − 1) before it is entered.
+  None is a function that ran elsewhere: each would count ELSEWHERE.
+- **The controls, each found**: `skip-js` (trio `js 0 of 132 compiled, 1 elsewhere`, quartet `0 of 27`; rows as the
+  expectation's); `js-evaluator` (the base's facts line `count js -` differs on js's count alone); `drop-edge` (trio's row `caught
+  bound's: bound.import ml_succ: js's 1.5 is no s64` missing, the error taken past its `try`; quartet's rows and two controls);
+  `refuse-side` with JavaScript's sides refused (each program as its expectation, `js the lowered unit on corejs's evaluator (the
+  compiler refused it: ...)`, found by the record), `refused-recorded` with the record's `:js :refused` (trio and quartet pass the
+  judge, their skip-js none). Every earlier control and mutant as in §36.24.
+- **jsi's machine in the mode compiled** (the review of mc-bound-js, M1): `js-static` and `js-dynamic` (`CORE_BOUND_CONTROL`) run, after
+  the side's script, a second script no package compiled, its one function called, on jsi's machine, marked known at build
+  (`AOTKnown`: interp-static) or made at run time (interp-dynamic). In trio and quartet each must give the record's RAN and TOTAL
+  with 2 elsewhere, on js's count alone, the rows as the expectation's: so a `jsMachine` that counts Static alone, that quartet leaves
+  out, or that is gone, fails.
+- **The set, not the number** (the review's M2): the facts give `missed SIDE` (the indices in the package's `Entered` of the
+  functions not entered) for Scheme, OCaml and JavaScript; compiled.edn holds JavaScript's, trio `[15 16 17 18 34 96 107 123]`,
+  quartet `[]`, so a package that marks each entry at another function's index (the reviewer's V2) fails though the count is the
+  same; the control `js-shifted` (trio's facts with that set shifted by one) differs on js's set alone. Scheme's and OCaml's sets
+  are in the facts, not yet held.
+- **Failing first at bd7133f45**: the base's mode compiled writes `count js -` and `js the lowered unit on corejs's evaluator (no
+  target yet: mc-js-1222)`; against the record's `:js [124 132]` and `[27 27]` that is the control `js-evaluator`'s failure, and
+  `skip-js` is the base's way run inside the new executable (JavaScript on corejs's evaluator, 1 elsewhere): both fail the judge.
+- **Not built**: the speed of JavaScript's crossings compiled (CR8-C8's loops are Scheme-OCaml and Python's); the mutant
+  `skip-handler` for JavaScript's target (CR8-J19); quintet's sides compiled (Haskell's, §36.25); amd64, not run.
 
 ## 37. The kernel's verbs as gate steps (core-steps-1222)
 
