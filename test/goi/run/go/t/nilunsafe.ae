@@ -1,8 +1,8 @@
-;; goi's interpreter tests: a nil that is an unsafe.Pointer, wherever one is written: a typed zero, so that its conversion to a uintptr
-;; is 0 and an interface that holds it is not nil (goi-nil-unsafe-1223: pyi's cyTraverse passes one, `f(nil, false, t)`).
+;; goi's interpreter tests: a nil of type unsafe.Pointer, or of a type or an alias of it, wherever one is written: a typed zero, so that
+;; its conversion to a uintptr is 0 and an interface that holds it is not nil (goi-nil-unsafe-1223: pyi's cyTraverse passes one).
 (ns go.t.nilunsafe (:require [arbace.go :as go]))
 (go/package main :path "main")
-(go/file "nilunsafe.go" :imports [[fmt "fmt"] [unsafe "unsafe"]])
+(go/file "nilunsafe.go" :imports [[fmt "fmt"] [atomic "sync/atomic"] [unsafe "unsafe"]])
 (go/type visitor (struct
     ^{:tag (func [^unsafe/Pointer p ^any t])} Ref))
 
@@ -20,6 +20,22 @@
     s))
 
 (go/func two [^{:tag (func [^unsafe/Pointer p ^bool typed ^any t])} f] (f nil false 1))
+
+(go/type named unsafe/Pointer)
+(go/type ^:alias alias unsafe/Pointer)
+(go/type renamed named)
+(go/type ptrs (interface unsafe/Pointer))
+(go/type under (interface (tilde unsafe/Pointer)))
+(go/type pair (struct
+    holder
+    ^{:tag (map string unsafe/Pointer)} m))
+
+(go/func generic :type-params [^ptrs T] ^T [] nil)
+(go/func genericUnder :type-params [^under T] ^T [] nil)
+(go/func genericArg :type-params [^under T] ^uintptr [^T p] (conv uintptr (conv unsafe/Pointer p)))
+(go/func genericNil :type-params [^under T] ^bool [] (let [^any a (conv T nil)] (== a nil)))
+(go/func several [] :results [int unsafe/Pointer error] (return 1 nil nil))
+(go/func bare [] :results [^unsafe/Pointer p] (set! p nil) (return))
 
 (go/func main []
   (let [try (fn [^string name ^{:tag (func [] [uintptr])} f]
@@ -60,7 +76,7 @@
     (try "closed channel" (fn ^uintptr [] (let [c (make (chan unsafe/Pointer))] (close c) (conv uintptr (<! c)))))
     (try "variadic" (fn ^uintptr [] (variadic nil nil)))
     (try "compared" (fn ^uintptr []
-        ^{:go/breaks [[3 71]]} (let [p (result)]
+        ^{:go/breaks [[3 89]]} (let [p (result)]
           (when (and (== p nil) (== nil p))
             (return 0))
 
@@ -73,11 +89,86 @@
 
           (conv uintptr (assert unsafe/Pointer a)))))
 
-    (try "switch" ^{:go/breaks [[3 85]] :go/end 86} (fn ^uintptr []
+    (try "switch" ^{:go/breaks [[3 103]] :go/end 104} (fn ^uintptr []
         (switch [p (result)] p
           (case [nil]
             (return 0)))
 
         1))
 
-    (try "assertion failed" (fn ^uintptr [] (let [^any a 1 (values p _) (assert unsafe/Pointer a)] (conv uintptr p))))))
+    (try "assertion failed" (fn ^uintptr [] (let [^any a 1 (values p _) (assert unsafe/Pointer a)] (conv uintptr p))))
+    (try "named" (fn ^uintptr [] (let [^named p nil] (conv uintptr p))))
+    (try "named, converted" (fn ^uintptr [] (conv uintptr (conv unsafe/Pointer (conv renamed nil)))))
+    (try "named field" (fn ^uintptr [] (let [^{:tag (struct ^named p)} s (zero (struct ^named p))] (set! (.-p s) nil) (let [q (addr (.-p s))] (+ (conv uintptr (.-p s)) (conv uintptr @q) (conv uintptr (conv unsafe/Pointer (.-p s))))))))
+    (try "named, there and back" (fn ^uintptr []
+        (let [x 5
+            p (conv named (conv unsafe/Pointer (addr x)))
+            q (conv renamed p)
+            ^{:tag named} z (zero named)]
+          (when (or (== p nil) (!= z nil) (!= (conv named q) p) (!= (conv uintptr q) (conv uintptr (conv unsafe/Pointer (addr x)))))
+            (return 1))
+
+          (fmt/Printf "%T %T %v %T\n" p q (+ @(conv (* int) p) @(conv (* int) q)) (conv named (conv uintptr 0)))
+          (conv uintptr z))))
+
+    (try "alias" (fn ^uintptr [] (let [^alias p nil] (conv uintptr p))))
+    (try "type parameter" (fn ^uintptr [] (conv uintptr ((inst generic unsafe/Pointer)))))
+    (try "type parameter, approximate" (fn ^uintptr [] (+ (conv uintptr ((inst genericUnder unsafe/Pointer))) (conv uintptr ((inst genericUnder named))))))
+    (try "type parameter, argument" (fn ^uintptr [] (+ ((inst genericArg unsafe/Pointer) nil) ((inst genericArg named) nil))))
+    (try "type parameter, interface" ^{:go/breaks [[3 128]] :go/end 129} (fn ^uintptr []
+        (when (or ((inst genericNil unsafe/Pointer)) ((inst genericNil named)))
+          (return 1))
+
+        0))
+
+    (try "one of several results" (fn ^uintptr [] (let [(values _ p _) (several)] (conv uintptr p))))
+    (try "named result" (fn ^uintptr [] (conv uintptr (bare))))
+    (try "array literal" (fn ^uintptr [] (let [a (lit (array ... unsafe/Pointer) [1 nil])] (+ (conv uintptr (aget a 0)) (conv uintptr (aget a 1))))))
+    (try "nested literals" (fn ^uintptr []
+        (let [p (lit pair (lit holder nil 2) (lit (map string unsafe/Pointer) ["a" nil]))
+            s (lit (slice (* holder)) (lit _ :p nil) (lit _ nil 3))
+            m (lit (map string (slice unsafe/Pointer)) ["a" (lit _ nil)])]
+          (+ (conv uintptr ^{:go/via [holder]} (.-p p)) (conv uintptr (aget (.-m p) "a")) (conv uintptr (.-p (aget s 0))) (conv uintptr (.-p (aget s 1))) (conv uintptr (aget (aget m "a") 0))))))
+
+    (try "map key" (fn ^uintptr [] (let [m (lit (map unsafe/Pointer uintptr) [nil 7])] (inc! (aget m nil)) (+ (aget m nil) (aget m (result))))))
+    (try "select" (fn ^uintptr []
+        (let [c (make (chan unsafe/Pointer) 1)]
+          (select
+            (case (>! c nil)))
+
+          (conv uintptr (<! c)))))
+
+    (try "assigned with others" (fn ^uintptr [] (let [x 1 (values p q) (values (conv unsafe/Pointer (addr x)) 2)] (set! (values p q) (values nil 3)) (+ (conv uintptr p) (conv uintptr q)))))
+    (try "through a pointer" (fn ^uintptr [] (let [x 1 p (conv unsafe/Pointer (addr x)) q (addr p)] (set! @q nil) (conv uintptr p))))
+    (try "element assigned" (fn ^uintptr [] (let [x 1 s (lit (slice unsafe/Pointer) (conv unsafe/Pointer (addr x)))] (aset s 0 nil) (conv uintptr (aget s 0)))))
+    (try "deferred argument" (fn [] :results [^uintptr r] (defer ((fn [^unsafe/Pointer p] (set! r (conv uintptr p))) nil)) 5))
+    (try "deferred arguments of other types" ^{:go/breaks [5] :go/end 158} (fn [] :results [^uintptr r]
+        (defer ^{:go/breaks [[1 156]]} ((fn [^{:tag (slice int)} a ^{:tag (map int int)} m ^{:tag (func [])} f ^error e ^{:tag (* int)} p ^named q ^any c]
+              (when (and (== a nil) (== m nil) (== f nil) (== e nil) (== p nil) (== q nil) (== c nil) (!= (conv any p) nil) (!= (conv any a) nil) (!= (conv any q) nil))
+                (set! r (+ (conv uintptr (len a)) (conv uintptr q)))))
+
+            nil nil nil nil nil nil nil))
+        9))
+
+    (try "go statement" (fn ^uintptr []
+        (let [c (make (chan uintptr))]
+          (go ((fn [^unsafe/Pointer p ^named q] (>! c (+ (conv uintptr p) (conv uintptr q)))) nil nil))
+          (<! c))))
+
+    (try "compiled argument" (fn ^uintptr []
+        (let [x 1
+            p (conv unsafe/Pointer (addr x))]
+          (atomic/StorePointer (addr p) nil)
+          (when (not (atomic/CompareAndSwapPointer (addr p) nil nil))
+            (return 1))
+
+          (conv uintptr (atomic/LoadPointer (addr p))))))
+
+    (try "interfaces compared" (fn ^uintptr []
+        ^{:go/breaks [[3 178]]} (let [(values ^any a ^any b) (values (conv unsafe/Pointer nil) (result))]
+          (when (and (== a b) (!= a (conv any (conv named nil))) (!= a nil))
+            (return 0))
+
+          1)))
+
+    (try "printed" (fn ^uintptr [] (fmt/Printf "%v %T %T %v\n" (result) (result) (conv named nil) (lit holder nil 1)) 0))))
