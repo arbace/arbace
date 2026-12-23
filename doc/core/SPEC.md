@@ -17392,7 +17392,10 @@ A dump is read (Clojure's reader), lowered, printed, and the text judged:
 A dump that is not judged is **refused** and counted by class: `effects` (§23.2), `loc` (a node carrying a location map,
 `--loc`'s dumps), `shape` (a node the table does not know), `lower` (any other refusal of the lowering), `not-read`,
 `not-typed` (the typer's error form), and in the driver `no-dump` (the typer gives no Lambda: an error, no `.ml` source, a
-unit it needs). A refusal is no failure; a failure is any step above.
+unit it needs). A refusal is no failure; a failure is any step above. The driver (bin/lib/core/judged.bash, for Haskell §27.3, Python
+§26 and Go §25 too) fails the run on what is no refusal by name: a row `lower` or `not-read`, a typer stopped by its time limit or by
+an exception not its own type error (`crash`; so is what Go's checker or printer throws and does not name itself), Python's
+`invalid`, a listed unit with no row or two, and a run with no unit equal; --record writes nothing then.
 
 **The sample and the controls** (`bin/core-kernel ocaml-sample`): test/core/kernel/ocaml_sample.ml (variants, floats, curried
 and partial applications, letrec, string and variant matches, a static catch, exceptions, refs, for and while, Int64, Int32 and
@@ -17423,7 +17426,8 @@ boundary programs' keys regenerated (`bin/core-kernel bound-gen`).
   order.txt, then the others with Testing): **72 units, 71 equal byte for byte, 0 failed, 1 refused (effects:
   Stdlib__Effect)**; 61,795 operations; 9.9 s and 11.4 s, peak RSS 0.88 GB and 1.02 GB (GOMEMLIMIT 2GiB, GOMAXPROCS 2).
 - **The testsuite** (the run corpus's plain programs, §23.6 CR11-O13: 271), `bin/core-kernel ocaml --testsuite --step 3`:
-  91 programs, 89 typed (no-dump 2: tool-lexyacc/chars has no `.ml`, typing-labels/mixin2 the typer refuses); **89 units, 77
+  91 programs, 89 typed (no-dump 2: tool-lexyacc/chars has no `.ml`, typing-labels/mixin2 the typer refuses: an escaped `Unify`,
+  a fault of the typer, as ocamlc takes the program; the driver says `crash` since 2026-12-23); **89 units, 77
   equal byte for byte, 0 failed, 12 refused (effects)**; 53,460 operations; 318 s in all (the typer about 3.3 s a program, the
   judge 19 s for the 89), peak RSS 1.24 GB. `--step 10`: 28 programs, 27 units, 24 equal, 3 effects, 1 no-dump, 85 s.
 - The calls of oi's table (`core.fn-ref`): 1,135 of the testsuite slice's 53,460 operations, 1,441 of the stdlib's 61,795.
