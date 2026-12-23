@@ -276,7 +276,7 @@ done
 fb=$t/fb; mkdir -p "$fb/bin/lib/core" "$fb/go/arbace" "$fb/arbace/repr/go" "$fb/tools/flatrun" "$fb/goroot/bin" "$fb/.tmp/tmp"
 cp "$here/bin/lib/core/flat-build" "$fb/bin/lib/core/"; cp "$here/bin/lib/tmpdir.bash" "$here/bin/lib/root-guard.bash" "$fb/bin/lib/"
 echo v > "$fb/VERSION"; : > "$fb/bin/lib/repr-go-host.bash"; : > "$fb/arbace/repr/go.ae"; echo m > "$fb/tools/flatrun/main.go"; echo v > "$fb/goroot/VERSION"
-for p in crt ci emu x86i cix86 a64i coreflat corecheck; do mkdir "$fb/go/arbace/$p"; echo "old $p" > "$fb/go/arbace/$p.ae"; done
+for p in $(sed -n 's/^pkgs="\(.*\)"$/\1/p' "$here/bin/lib/core/flat-build"); do mkdir "$fb/go/arbace/$p"; echo "old $p" > "$fb/go/arbace/$p.ae"; done
 printf '#!/bin/bash\n%s\n' '[ ! -e "$FB/edit" ] || [ "${5##*/}" != ci.ae ] || echo "new ci" > "$FB/go/arbace/ci.ae"; cp "$5" "$6/p.go"' > "$fb/bin/repr-go"
 printf '#!/bin/bash\n%s\n' 'while [ $# != 0 ]; do [ "$1" != -o ] || o=$2; shift; done; { echo "#!/bin/sh"; cat ci/p.go; } > "$o"; chmod +x "$o"' > "$fb/goroot/bin/go"
 chmod +x "$fb/bin/repr-go" "$fb/goroot/bin/go"
