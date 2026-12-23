@@ -7,6 +7,7 @@ for what the product refuses by a class of its own (core-refused, core.jvm-eval 
 says how many programs it judged, and a road that judged none fails the run. judge.py --controls: the judge's own mutants.
 """
 import collections
+import os
 import re
 import sys
 
@@ -78,6 +79,18 @@ def judge(names, want, unread, got, show):
     return rows, out, bad
 
 
+def with_own(of, own):
+    """A road's answers with what its translator left to another (emit's bodies that are j2g's own, own: (NAME WHY)): a crash of
+    the translator is that program's, whatever the program answers; what it refuses by a class of its own is only counted."""
+    of, left = {n: list(ls) for n, ls in of.items()}, collections.Counter()
+    for name, why in own:
+        if re.match(r"[\w$]+(\.[\w$]+)+: ", why):
+            of.setdefault(name, []).append("threw: the translator: " + why)
+        else:
+            left[kind(why)] += 1
+    return of, left
+
+
 def controls():
     """the judge's mutants: outputs no road may pass with, each put into an equal run"""
     names = ["p1", "p2", "p3"]
@@ -94,6 +107,8 @@ def controls():
             "one line wrong": ({**plain, "p3": ["3. a", "3. c"]}, {}, 1),
             "the reader refused one": (two, {"p2": ("refused", "declined :x")}, 0),
             "the reader crashed": (two, {"p2": ("threw", "failed :types")}, 1)}
+    muts["the translator crashed on a body"] = (with_own(plain, [("p1", "java.lang.ClassCastException: x")])[0], {}, 1)
+    muts["the translator refused a body"] = (with_own(plain, [("p1", "enum-switch: x")])[0], {}, 0)
     bad = 0
     for k, (got, unread, faults) in muts.items():
         f = judge(names, want, unread, {"core": got}, 0)[2]
@@ -112,7 +127,14 @@ def main():
     # the native reader declines by a class of its own; what it says "failed" of is its exception
     unread = {r[1]: ("refused" if re.search(r"needed: (declined |a lean on javac's choice)", r[3]) else "threw", r[3]) for r in read}
     names = open(w + "/names").read().split()
-    rows, out, bad = judge(names, programs(w + "/want.txt"), unread, {r: programs("%s/out/%s.txt" % (w, r)) for r in roads}, show)
+    got, left = {}, []
+    for r in roads:
+        own = "%s/out/%s.own" % (w, r)
+        own = [l.rstrip("\n").split("\t", 1) for l in open(own)] if os.path.exists(own) else []
+        got[r], n = with_own(programs("%s/out/%s.txt" % (w, r)), own)
+        left += ["   %s left %d bodies to j2g: %s" % (r, c, k) for k, c in n.most_common()]
+    rows, out, bad = judge(names, programs(w + "/want.txt"), unread, got, show)
+    out += left
     for l in out:
         print(l if l.startswith("   ") else "core.kernel java-diff: " + l)
     with open(w + "/rows.tsv", "w") as f:
