@@ -100,12 +100,14 @@
               (throw e#))))))
 (defn set-level! [t l] (log-change! t) (swap! t assoc :level l))
 (defn link!
-  "Btype.link_type: a variable's name passed to the unnamed variable it is linked to"
+  "Btype.link_type: a variable's name passed to the unnamed variable it is linked to; nothing for two nodes already one (update_level
+  may have linked the second to the first: an unpacked module's `M.t` of manifest 'a, leaving M's scope into 'a)"
   [t to]
-  (let [d (:desc @t) to' (let [x (:desc @to)] (if (= :Tlink (x 0)) nil x))]
-    (when (and (= :Tvar (d 0)) (d 1) to' (= :Tvar (to' 0)) (nil? (to' 1)))
-      (log-change! to) (swap! to assoc :desc [:Tvar (d 1)])))
-  (log-change! t) (swap! t assoc :desc [:Tlink to]))
+  (when-not (identical? (repr t) (repr to))
+    (let [d (:desc @t) to' (let [x (:desc @to)] (if (= :Tlink (x 0)) nil x))]
+      (when (and (= :Tvar (d 0)) (d 1) to' (= :Tvar (to' 0)) (nil? (to' 1)))
+        (log-change! to) (swap! to assoc :desc [:Tvar (d 1)])))
+    (log-change! t) (swap! t assoc :desc [:Tlink to])))
 (defn tvar? [t] (= :Tvar ((desc t) 0)))
 ;; ---------------------------------------------------------------------------------------------
 ;; Rows of polymorphic variants (types.ml's row_desc and row_field, btype.ml): [:Tvariant row], row {:fields [[label
@@ -657,19 +659,34 @@
 
 (declare expand-head)
 
+(defn- escape-error [p] (throw (ex-info "Unify" {:unify :escape :path p})))
+
 (defn update-level
   "Ctype.update_level: the levels of t's nodes lowered to lv; an abbreviation whose path is scoped deeper than lv
-  replaced by its expansion (linked to it), as a local module's type leaving its scope is"
+  replaced by its expansion (linked to it), as a local module's type leaving its scope is; a locally abstract type (its
+  identifier's :scope) that no equation expands there escapes (Escape {kind = Constructor}: a unification error). An abbreviation
+  with such a type among its arguments is expanded, for one its expansion does not mention (update_level's second pass)"
   [lv t]
   (let [t (repr t)]
     (when (> (level t) lv)
       (let [d (desc t)
-            sc (when (= :Tconstr (d 0)) (ident-scope (path-head (d 1))))
-            e (when (and sc (< lv sc)) (let [e (repr (expand-head t))] (when-not (identical? e t) e)))]
-        (if e
-          (do (link! t e) (update-level lv e))
-          (do (set-level! t lv)
-              (run! #(update-level lv %) (children d))))))))
+            con? (= :Tconstr (d 0))
+            id (when con? (path-head (d 1)))
+            sc (when con? (or (:scope id) (ident-scope id)))
+            expansion #(let [e (repr (expand-head t))] (when-not (identical? e t) e))
+            e (when (and sc (< lv sc)) (expansion))]
+        (cond
+          e (do (link! t e) (update-level lv e))
+          (and (:scope id) (< lv sc)) (escape-error (d 1))
+          (and con? (seq (d 2)))
+          (try (run! #(update-level lv %) (d 2))
+               (set-level! t lv)
+               (catch arbace.lang.ExceptionInfo x
+                 (if-let [e (when (= :escape (:unify (ex-data x))) (expansion))]
+                   (do (link! t e) (update-level lv e))
+                   (throw x))))
+          :else (do (set-level! t lv)
+                    (run! #(update-level lv %) (children d))))))))
 
 (def ^:dynamic *normalize-modtype-path*
   "Env.normalize_modtype_path: a module type path through module type abbreviations is its definition's (set by the
