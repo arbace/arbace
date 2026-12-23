@@ -483,8 +483,24 @@
   DIR/linux-dirtest (bin/repr-go read --reader native --forms writes them)."
   nil)
 
+(def ^:dynamic *std-roots*
+  "The corpus arbace's standard library: {GOARCH forms-root} (bin/goi annotations --std GOARCH=DIR:
+  its cache of std converted for linux/GOARCH, linux_forms, the one goi's table is made from)."
+  {})
+
+(defn- arbace-config
+  "The corpus arbace: the checkout's own packages of Go forms (go/arbace.ae and go/arbace/**), their
+  imports from the checkout too, in linux/amd64 and linux/arm64 against each's std."
+  []
+  {:program {:dir *root*}
+   :configs (vec (for [[arch level] [["amd64" {:goamd64 "v1"}] ["arm64" {:goarm64 "v8.0"}]]]
+                   (let [std (or (get *std-roots* arch)
+                                 (throw (ex-info (str "corpus arbace: no std for linux/" arch
+                                                      " (--std " arch "=DIR)") {:arch arch})))]
+                     {:arch arch :roots [{:dir std}] :config (merge {:goos "linux" :goarch arch} level)})))})
+
 (defn corpus-config [corpus]
-  (if-let [f *forms-root*]
+  (if-let [f (when (not= corpus "arbace") *forms-root*)]
     (case corpus
       "tamago-amd64" {:roots [{:dir (str f "/amd64")}] :config {:goos "tamago" :goarch "amd64" :goamd64 "v1"}}
       "tamago-arm64" {:roots [{:dir (str f "/arm64")}] :config {:goos "tamago" :goarch "arm64" :goarm64 "v8.0"}}
@@ -495,6 +511,7 @@
                        :config {:goos "linux" :goarch "amd64" :goamd64 "v1"}}
       (throw (ex-info (str "unknown corpus " corpus) {:corpus corpus})))
   (case corpus
+    "arbace" (arbace-config)
     "tamago-amd64" {:roots [{:dir (str *root* "/tamago/goroot") :overlay (str *root* "/tamago/goroot/arch/amd64")}]
                     :config {:goos "tamago" :goarch "amd64" :goamd64 "v1"}}
     "tamago-arm64" {:roots [{:dir (str *root* "/tamago/goroot") :overlay (str *root* "/tamago/goroot/arch/arm64")}]
@@ -545,17 +562,51 @@
    :forms 0 :decls 0 :generic-forms 0 :generic-decls 0 :present {} :verified {} :unverified {} :generic-present {} :unsupported {}
    :crash true})
 
+(defn- without-tests
+  "src without its _test.go files (go build leaves them out of the package), counted among
+  :excluded (arbace.go.table's)."
+  [src]
+  (when src
+    (let [fs (vec (remove #(str/ends-with? (str (:name %)) "_test.go") (:files src)))]
+      (assoc src :files fs :excluded (+ (or (:excluded src) 0) (- (count (:files src)) (count fs)))))))
+
+(defn- own-path?
+  "Whether import path p is one of the checkout's own packages."
+  [^String p]
+  (or (= p "arbace") (str/starts-with? p "arbace/")))
+
+(defn- check-own
+  "The results of the checkout's packages in each configuration of cc (arbace-config), their paths
+  \"GOARCH path\". A package none of whose files a configuration's build constraints select is skipped."
+  [{:keys [program configs]} jobs]
+  (let [paths (cons "arbace" (map load/package-path-of (load/package-files program "arbace")))]
+    (vec (apply concat
+                (for [{:keys [arch roots config]} configs]
+                  (let [s (session (fn [path _]
+                                     (if (own-path? path)
+                                       (without-tests (load/package-source program path config))
+                                       (some #(load/package-source % path config) roots))))]
+                    (run-parallel jobs
+                                  (fn [path]
+                                    (let [what (str arch " " path)]
+                                      (try (if-let [r (result-of (ensure-package s path nil []))]
+                                             (assoc r :path what)
+                                             {:path what :skipped true})
+                                           (catch Throwable ex (error-result what ex)))))
+                                  paths)))))))
+
 (defn check-corpus
   "Checks every package of a corpus: their results."
   [corpus jobs]
   (let [cc (corpus-config corpus)
-        s (std-session cc)
+        s (when-not (:program cc) (std-session cc))
         ;; the packages of the roots
-        std-pkgs (when-not (or (:programs cc) (:dirtests cc))
+        std-pkgs (when-not (or (:program cc) (:programs cc) (:dirtests cc))
                    (let [root (first (:roots cc))]
                      (vec (for [pf (load/package-files root "")]
                             (load/package-path-of pf)))))]
     (cond
+      (:program cc) (check-own cc jobs)
       std-pkgs
       (run-parallel jobs
                     (fn [path]
@@ -681,7 +732,7 @@
 
 (def corpora
   "The corpora of the annotation check, in order."
-  ["tamago-amd64" "tamago-arm64" "linux-amd64" "linux-test" "linux-dirtest"])
+  ["tamago-amd64" "tamago-arm64" "linux-amd64" "linux-test" "linux-dirtest" "arbace"])
 
 (defn- write-edn [path x]
   (io/make-parents path)
@@ -740,11 +791,105 @@
                      false)
       :else true)))
 
+(defn- init-vars
+  "The names the package variables of files that have an initializer declare, in the order
+  written (a `_` for each blank one), by their forms alone."
+  [files]
+  (vec (for [fi files
+             d (:decls fi)
+             :when (and (seq? d) (= 'go/var (first d)))
+             :let [specs (drop-while string? (rest d))] ; a group's doc comment stands before its specs
+             [pattern & init] (if (vector? (first specs)) specs [specs])
+             :when (seq init)
+             v (if (= "values" (code/head-name pattern)) (rest pattern) [pattern])]
+         v)))
+
+(defn- top-forms
+  "The forms of a file that init-order-faults reads (ns, in-ns, load, go/package, go/file and
+  go/var), each read from the line it starts on at the left margin: reading go/arbace whole
+  takes minutes."
+  [^File f]
+  (let [chunks (vec (str/split (slurp f) #"(?m)^(?=[(^])"))
+        want #"^(?:\^.*? )?\((?:ns|in-ns|load|go/package|go/file|go/var)[\s\n]"
+        forms (fn [^String text]
+                (let [r (java.io.PushbackReader. (java.io.StringReader. text))
+                      eof (Object.)]
+                  (loop [acc []]
+                    (let [x (read r false eof)]
+                      (if (identical? x eof) acc (recur (conj acc x)))))))]
+    (binding [*read-eval* false]
+      (vec (for [i (range (count chunks))
+                 :when (re-find want (nth chunks i))
+                 ;; a string with a line that starts with ( or ^ splits its form: joined again
+                 x (loop [j i text (nth chunks i)]
+                     (let [fs (try (forms text)
+                                   (catch Exception e
+                                     (when (= (inc j) (count chunks)) (throw e))
+                                     nil))]
+                       (or fs (recur (inc j) (str text (nth chunks (inc j)))))))]
+             x)))))
+
+(defn init-order-faults
+  "What the :init-order of the package file pf (under root) lacks and names wrongly, in
+  linux/amd64 and linux/arm64, by the forms alone: the names, not their order, which needs the
+  checker's dependencies. Lines; empty when it names none or all is well. say-of changes the
+  list read (the control)."
+  [^File pf say-of]
+  (let [{:keys [package files]} (arbace.repr.go.print/collect pf top-forms)]
+    (if-let [say (some-> (:init-order package) say-of)]
+      (let [names (fn [xs] (for [x xs
+                                 y (if (and (seq? x) (= "values" (code/head-name x))) (rest x) [x])]
+                             y))
+            blank? (fn [x] (or (= '_ x) (vector? x)))
+            said (names say)
+            all (set (init-vars files))]
+        (distinct
+          (concat
+            (for [x said :when (and (not (blank? x)) (not (all x)))]
+              (str (:path package) ": :init-order names " (pr-str x) ", no package variable with an initializer"))
+            (for [[arch level] [["amd64" {:goamd64 "v1"}] ["arm64" {:goarm64 "v8.0"}]]
+                  :let [config (merge {:lang "go1.27"} (:config package)
+                                      (merge {:goos "linux" :goarch arch} level))
+                        tags (load/tag-set config)
+                        in (filter #(and (not (str/ends-with? (str (:name %)) "_test.go"))
+                                         (load/file-included? (:name %) (:opts %) config tags))
+                                   files)
+                        have (init-vars in)]
+                  x (concat (remove (set said) (remove blank? have))
+                            ;; the blank ones are named by their place: counted
+                            (when (and (= (count in) (count files))
+                                       (not= (count (filter blank? said)) (count (filter blank? have))))
+                              ['_]))]
+              (str (:path package) ": :init-order lacks " (pr-str x)
+                   " (a package variable with an initializer, linux/" arch ")")))))
+      [])))
+
+(defn init-order-names
+  "Holds the names of every :init-order under go/arbace to the package variables, with a
+  control: crt's list without its first name must be reported. True when both are so."
+  []
+  (let [t0 (System/nanoTime)
+        root {:dir *root*}
+        pfs (cons (File. (str *root* "/go/arbace.ae")) (load/package-files root "arbace"))
+        pfs (filter #(str/includes? (slurp %) ":init-order") pfs)
+        faults (vec (mapcat #(init-order-faults % identity) pfs))
+        control (seq (init-order-faults (File. (str *root* "/go/arbace/crt.ae")) #(vec (rest %))))]
+    (doseq [f faults] (println "  " f))
+    (println (str "goi init-order: " (count pfs) " packages of go/arbace name :init-order, "
+                  (count faults) " faults; control (crt's list without its first name): "
+                  (if control "reported" "NOT REPORTED")
+                  (format "; %.1f s" (/ (- (System/nanoTime) t0) 1e9))))
+    (and (empty? faults) (boolean control))))
+
 (defn -main
   "bin/goi's Arbace side: annotations [--record] [--jobs N] [--work DIR] [CORPUS...]."
   [& args]
   (let [[cmd & args] args]
     (case cmd
+      "init-order"
+      (let [ok (init-order-names)]
+        (shutdown-agents)
+        (System/exit (if ok 0 1)))
       "annotations"
       (let [opts (loop [as args o {:jobs 24 :work (str *root* "/.tmp/goi") :corpora []}]
                    (if (empty? as)
@@ -754,10 +899,13 @@
                        "--jobs" (recur (nnext as) (assoc o :jobs (Long/parseLong (second as))))
                        "--work" (recur (nnext as) (assoc o :work (second as)))
                        "--forms" (recur (nnext as) (assoc o :forms (second as)))
+                       "--std" (let [[arch dir] (str/split (second as) #"=" 2)]
+                                 (recur (nnext as) (assoc-in o [:std arch] dir)))
                        "--reference" (recur (nnext as) (assoc o :reference (second as)))
                        (recur (rest as) (update o :corpora conj (first as))))))
             cs (if (seq (:corpora opts)) (:corpora opts) corpora)
             ok (binding [*forms-root* (:forms opts)
+                         *std-roots* (:std opts {})
                          *reference-dir* (:reference opts)]
                  (doall (for [c cs] (annotations c opts))))]
         (shutdown-agents)
