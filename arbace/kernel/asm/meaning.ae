@@ -18,7 +18,7 @@
              i128 [128 true] u128 [128 false]})
 (def orders '#{relaxed acquire release acq_rel seq_cst})
 (def atomics '#{add sub and or xor nand xchg max min})
-(def float-types "A6: a float's value is its bits, a binary32's in the low 32 of the number (arbace.kernel.asm.float)." '#{f32 f64})
+(def float-types "A6: a float's value is its bits, a binary32's in the low 32 of the number, an f80's in the low 80 of 128 (arbace.kernel.asm.float)." '#{f32 f64 f80})
 
 (def expressions
   '{add [T E E] sub [T E E] mul [T E E] div [T E E] rem [T E E] and [T E E] or [T E E] xor [T E E] shl [T E E] shr [T E E]
@@ -28,11 +28,14 @@
     ld [T E] atomic-load [T O E] rmw [A T O E E] cas [T O E E E] reserve-load [T O E] reserve-store [T O E E]
     ;; A6: IEEE 754's operations, in the default rounding mode but in (round MODE E); which NaN comes out is not theirs to say (§44.4), the row's
     fadd [F E E] fsub [F E E] fmul [F E E] fdiv [F E E] fsqrt [F E] fma [F E E E] feq [F E E] flt [F E E] fle [F E E]
-    ftoi [T F E] itof [F T E] fcv [F F E] rint [F E]})
-(def float-words "The words of arbace.kernel.asm.float, whose exceptions (exc E) gives." '#{fadd fsub fmul fdiv fsqrt fma feq flt fle ftoi itof fcv rint})
-(def rounding-words "Those of them that round, in the mode of (round MODE E)." '#{fadd fsub fmul fdiv fsqrt fma itof fcv rint})
+    ftoi [T F E] itof [F T E] fcv [F F E] rint [F E]
+    ;; x87's (§46.4): A * 2^trunc(B); what is left of A by B, exact, of A's sign; the low 64 bits of trunc(|A / B|)
+    scalb [F E E] frem [F E E] fquo [F E E]})
+(def float-words "The words of arbace.kernel.asm.float, whose exceptions (exc E) gives." '#{fadd fsub fmul fdiv fsqrt fma feq flt fle ftoi itof fcv rint scalb frem fquo})
+(def rounding-words "Those of them that round, in the mode of (round MODE E)." '#{fadd fsub fmul fdiv fsqrt fma itof fcv rint scalb prec})
+(def precise-words "Those of an f80 that (prec BITS E) rounds to fewer bits." '#{fadd fsub fmul fdiv fsqrt})
 (def statements
-  '{reserve-clear [] st [T E E] atomic-store [T O E E] do [E] fence [O] trap [E M] br [E E] goto [E] call [E] ret [E] refuse [M]})
+  '{reserve-clear [] st-undef [E E] st [T E E] atomic-store [T O E E] do [E] fence [O] trap [E M] br [E E] goto [E] call [E] ret [E] refuse [M]})
 (def ^:private effects "The expressions with an effect, or that may fault." '#{ld atomic-load rmw cas reserve-load reserve-store})
 (def ^:private transfers '#{br goto call ret refuse})
 
@@ -111,13 +114,16 @@
 
 (defn table
   "A table's form, ready: its cells' types by name, its definitions, its rows by record in their order."
-  [{:keys [isa cells views calls float defs rows]}]
+  [{:keys [isa cells views arrays calls float unlowered defs rows]}]
   {:isa isa :calls calls
    ;; the cells that hold how floats round, {CELL THE-DEFAULT}, and those where their exceptions accrue
    :float (merge {:mode {} :sticky []} float)
    :cells (into {} (for [[t ns] cells n ns] [n t]))
    :order (vec (mapcat second cells))
    :views (or views {})
+   ;; cells with a number each, {NAME [CELL ...]}: (nth NAME N); the cells the lowering has nothing for yet, {WHY [CELL ...]}
+   :arrays (or arrays {})
+   :unlowered (into {} (for [[why cs] unlowered c cs] [c why]))
    :defs (into {} (for [[[n & ps] body] defs] [n [(vec ps) body]]))
    :rows (reduce (fn [m [insn r]] (update m insn (fnil conj []) r)) {} (mapcat rows-of rows))})
 
@@ -184,7 +190,13 @@
           (wide-cell? c) (list 'set c (list 'wide 'u64 (cut)))
           :else (list 'set c (cut)))))
 
+(defn- numbered "The cell of the array NAME that the number I, known with the instruction, has." [name cells i]
+  (or (when (<= 0 (long i) (dec (count cells))) (nth cells i)) (refuse :array name " has no cell " i)))
+
 (declare expr stmts look)
+
+(defn- array-of [env name]
+  (or (get (:arrays *t*) (get env name name)) (refuse :array (k/pr-data name) " is no array of cells")))
 
 (defn- operand-place "The place of an operand that is a register, for the words that ask about the register itself." [env n]
   (let [v (look env n)] (if (and (map? v) (contains? v :loc)) (place (:loc v)) (refuse :case n " is no register"))))
@@ -274,12 +286,20 @@
         ;; the word itself, not the corner the judges' hook wraps a comparison in (feq, flt, fle: watched)
         (= h 'exc) (let [x (when (= 1 (count args)) (expr env (first args)))
                          x (if (and (seq? x) (= 'corner (first x))) (nth x 2) x)]
-                     (when-not (and (seq? x) (or (= 'round (first x)) (float-words (first x)))) (refuse :word "exc takes one float word: " (k/pr-data e)))
+                     (when-not (and (seq? x) (or ('#{round prec} (first x)) (float-words (first x)))) (refuse :word "exc takes one float word: " (k/pr-data e)))
                      (list 'exc x))
         ;; A5: a word that rounds, in a mode: 0 to nearest, ties to even, which is the word itself, 1 towards zero, 2 down, 3 up, 4 to nearest, ties away
         (= h 'round) (let [[m x :as as] (map #(expr env %) args)]
                        (when-not (and (= 2 (count as)) (seq? x) (rounding-words (first x))) (refuse :word "round takes a mode and a float word that rounds: " (k/pr-data e)))
                        (if (= 0 m) x (list 'round m x)))
+        ;; a cell by its number
+        (= h 'nth) (let [cells (array-of env (first args)) i (expr env (second args))]
+                    (when-not (= 2 (count args)) (refuse :word "nth takes an array and a number: " (k/pr-data e)))
+                    (if (integer? i) (read-place (numbered (first args) cells i)) (list 'nth cells i)))
+        ;; an f80's word, its result of so many bits of significand
+        (= h 'prec) (let [[p x :as as] (map #(expr env %) args)]
+                      (when-not (and (= 2 (count as)) (seq? x) (precise-words (first x)) (= 'f80 (second x))) (refuse :word "prec takes a number of bits and an f80's word: " (k/pr-data e)))
+                      (list 'prec p x))
         (contains? expressions h)
         (let [ks (expressions h)]
           (when-not (= (count ks) (count args)) (refuse :word h " takes " (count ks) ", not " (count args) ": " (k/pr-data e)))
@@ -305,6 +325,10 @@
       (= h 'let) (let [[n e] args t (fresh)]
                    (when-not (and (= 2 (count args)) (symbol? n)) (refuse :word "let takes a name and a value: " (k/pr-data s)))
                    [[(list 'let t (expr env e))] (assoc env n t)])
+      (and (= h 'set) (seq? (first args)) (= 'nth (ffirst args)))
+      (let [[[_ a i] e] args cells (array-of env a) i (expr env i) e (expr env e)]
+        (when-not (and (= 2 (count args)) (= 3 (count (first args)))) (refuse :word "set takes a place and a value: " (k/pr-data s)))
+        [[(if (integer? i) (write-place (numbered a cells i) e) (list 'set-at cells i e))] env])
       (= h 'set) (let [[n e] args v (when (symbol? n) (look env n)) e' (expr env e)
                        r (when (and (map? v) (contains? v :loc)) (:loc v))
                        e' (if (and r (= 'flag (get (:cells *t*) r)) (not (integer? e'))) (corner :flag s e') e')]
@@ -342,13 +366,17 @@
     (not (seq? e)) (and (symbol? e) (wide-cell? e))
     (= 'tmp (first e)) (contains? @ts (second e))
     (= 'corner (first e)) (wide? ts (nth e 2))
-    (= 'round (first e)) (if (wide? ts (second e)) (refuse :width "64 bits where 128 are, or 128 where 64: " (k/pr-data e)) (wide? ts (nth e 2)))
-    ;; A6: a float word's operands and value are of 64 bits or fewer
+    (= 'nth (first e)) (if (wide? ts (nth e 2)) (refuse :width "64 bits where 128 are, or 128 where 64: " (k/pr-data e)) (wide-cell? (first (second e))))
+    ('#{round prec} (first e)) (if (wide? ts (second e)) (refuse :width "64 bits where 128 are, or 128 where 64: " (k/pr-data e)) (wide? ts (nth e 2)))
+    ;; A6: a float word's operands and value are of 64 bits or fewer, but for an f80, whose are 128
     (or (= 'exc (first e)) (float-words (first e)))
-    (let [es (if (= 'exc (first e)) [(second e)] (keep (fn [[k x]] (when (= k 'E) x)) (map vector (expressions (first e)) (rest e))))]
-      (doseq [x es] (when (and (not= 'exc (first e)) (wide? ts x)) (refuse :width "64 bits where 128 are, or 128 where 64: " (k/pr-data e))))
-      (when (= 'exc (first e)) (wide? ts (second e)))
-      false)
+    (if (= 'exc (first e))
+      (do (wide? ts (second e)) false)
+      (let [[w a b] e es (keep (fn [[k x]] (when (= k 'E) x)) (map vector (expressions w) (rest e)))
+            f80? (= 'f80 (case w (ftoi fcv) b itof nil a))]
+        (doseq [x es]
+          (when-not (= f80? (wide? ts x)) (refuse :width "64 bits where 128 are, or 128 where 64: " (k/pr-data e))))
+        (and (= a 'f80) (not ('#{feq flt fle fquo} w)))))
     :else
     (let [[h a] e ks (expressions h) t (when (= 'T (first ks)) (= 128 (first (types a))))
           vs (map #(wide? ts %2) (filter #{'E} ks) (keep (fn [[k x]] (when (= k 'E) x)) (map vector ks (rest e))))
@@ -373,6 +401,8 @@
       let (if (wide? ts b) (swap! ts conj (second a)) (when (contains? @ts (second a)) (want true b)))
       set (want (wide-cell? a) b)
       put (want false d)
+      set-at (do (want false b) (want (wide-cell? (first a)) c))
+      st-undef (want false a b)
       st (do (want false b) (want (= 128 (first (types a))) c))
       atomic-store (do (want false c) (want (= 128 (first (types a))) d))
       (when while) (do (want false a) (run! #(widths! ts %) (nnext s)))
@@ -387,7 +417,10 @@
     (reduce (fn [env [p o]]
               (cond (= p '_) env
                     (literal? t p) (if (= p o) env (reduced nil))
-                    :else (assoc env p (cond (= o :target) :target (integer? o) o :else {:loc o}))))
+                    :else (assoc env p (cond (= o :target) :target (integer? o) o
+                                             ;; a register that is a number to its rows (x87's ST3, the third below the top)
+                                             (and (vector? (get (:views t) o)) (= :number (first (get (:views t) o)))) (second (get (:views t) o))
+                                             :else {:loc o}))))
             {} (map vector pattern ops))))
 
 (defn instance
@@ -423,10 +456,14 @@
       (for [c (concat (keys (:mode (:float t))) (:sticky (:float t))) :when (not (contains? (:cells t) c))] (str ":float: " c " is no cell"))
       (for [[v x] (:views t)
             :when (not (or (#{:zero :next} x)
+                           (and (vector? x) (= 2 (count x)) (= :number (first x)) (integer? (second x)))
                            (and (vector? x) (= 4 (count x)) (contains? (:cells t) (first x)) (#{:zero :keep} (nth x 3)))
                            (and (vector? x) (= 5 (count x)) (contains? (:cells t) (first x)) (= :box (nth x 3)) (integer? (nth x 4)))))]
         (str "view " v ": " (k/pr-data x)))
-      (for [n (keys (:defs t)) :when (or (expressions n) (statements n) ('#{let set undef when while seq case bits bitmask width same cell exc round} n))]
+      (for [[n cs] (:arrays t) :when (not (and (vector? cs) (seq cs) (every? #(contains? (:cells t) %) cs) (apply = (map (:cells t) cs)) (not (contains? (:cells t) n))))]
+        (str "array " n ": " (k/pr-data cs)))
+      (for [c (keys (:unlowered t)) :when (not (contains? (:cells t) c))] (str ":unlowered: " c " is no cell"))
+      (for [n (keys (:defs t)) :when (or (expressions n) (statements n) ('#{let set undef when while seq case bits bitmask width same cell exc round prec nth} n))]
         (str "definition " n ": a word already"))
       (mapcat
        (fn [[insn rs]]
@@ -474,25 +511,25 @@
 (defn- unsigned "A 64-bit number's bits, not negative." ^BigInteger [v] (.mod (biginteger v) (.shiftLeft BigInteger/ONE 64)))
 (defn- wide-fold [w t a b]
   (let [as (fn [v] (let [v (biginteger v)] (if (and (second (types t)) (.testBit v 127)) (.subtract v two128) v)))
-        a (as a) b (if ('#{shl shr} w) (biginteger b) (as (or b 0))) n #(.intValue b)]
+        a (as a) b (if ('#{shl shr} w) (biginteger b) (as (or b 0))) n #(.intValue b) bit (fn [x] (if x 1 0)) c (.compareTo ^BigInteger a ^BigInteger b)]
     ;; by 0 it has no meaning, as `fold`'s, refused by name (BigInteger's own exception before)
     (when (and ('#{div rem} w) (zero? (.signum ^BigInteger b))) (refuse :run "no " w " of 128 bits by 0"))
+   (case w eq (bit (zero? c)) ne (bit (not (zero? c))) lt (bit (neg? c)) le (bit (not (pos? c))) gt (bit (pos? c)) ge (bit (not (neg? c)))
     (.mod ^BigInteger (case w add (.add a b) sub (.subtract a b) mul (.multiply a b) and (.and a b) or (.or a b) xor (.xor a b)
                             shl (.shiftLeft a (n)) shr (.shiftRight a (n)) not (.not a) neg (.negate a) div (.divide a b) rem (.remainder a b)
-                            (refuse :run "no " w " of 128 bits")) two128)))
+                            (refuse :run "no " w " of 128 bits")) two128))))
 
 (defn- fetch "The bytes at P, of the byte map :bytes where the state has one, else the whole word of :mem." [st t p]
   (if-let [m (:bytes st)]
-    (if (< (long (first (types t))) 128)
-     (let [m m p (long p)]
-       (loop [i (dec (quot (long (first (types t))) 8)) v 0]
-         (if (neg? i)
-           (if (= t 'u64) v (norm t v))
-           (recur (dec i) (bit-or (bit-shift-left v 8) (long (or (get m (+ p i)) (refuse :run "no byte at " (+ p i)))))))))
-    (let [w 128
-          v (reduce (fn [^BigInteger v i] (.or (.shiftLeft v 8) (biginteger (or (get m (+ (long p) (long i))) (refuse :run "no byte at " (+ (long p) (long i)))))))
-                    BigInteger/ZERO (range (dec (quot w 8)) -1 -1))]
-      v))
+    (let [bits (long (first (types t))) p (long p)
+          byte-at (fn [i] (let [a (+ p (long i)) b (get m a)]
+                            (cond (number? b) b (nil? b) (refuse :run "no byte at " a) :else (refuse :undefined "the byte at " a " is read, and has no defined value"))))]
+     (if (< bits 128)
+      (loop [i (dec (quot bits 8)) v 0]
+        (if (neg? i)
+          (if (= t 'u64) v (norm t v))
+          (recur (dec i) (bit-or (bit-shift-left v 8) (long (byte-at i))))))
+      (reduce (fn [^BigInteger v i] (.or (.shiftLeft v 8) (biginteger (byte-at i)))) BigInteger/ZERO (range 15 -1 -1))))
     (get-in st [:mem p])))
 (defn- store "V written there." [st t p v]
   (if-let [m (:bytes st)]
@@ -514,11 +551,15 @@
   (fn [[r bits] [a n]]
     (let [g (bit-and (long r) -2048)] (and (< (long a) (+ g 2048)) (< g (+ (long a) (long n)))))))
 
+(defn- reserving "The first reserve access in the form X, or nil: looked for in every statement that runs, so without a sequence made." [x]
+  (when (seq? x)
+    (if ('#{reserve-load reserve-store} (first x)) x
+      (loop [xs (seq x)] (when xs (or (reserving (first xs)) (recur (next xs))))))))
 (defn- exclusive-exact
   "CRS23 A8b: what one thread's reservation (A9's `reserved`, :reserved) leaves to the implementation, refused by name so that `run` is
   exact (rv-crs23-a9 phase 2, P2-3). While a reservation is held: a store-exclusive to another address, or of another size than the
   load-exclusive that made it (its bits kept beside it, :reserved-size), the Arm ARM's CONSTRAINED UNPREDICTABLE; and one after a plain
-  write (st, which dc zva and the pair stores are too, atomic-store, rmw, cas) any of whose bytes is in the reservation's block
+  write (st, which dc zva and the pair stores are too, st-undef, atomic-store, rmw, cas) any of whose bytes is in the reservation's block
   (`reservation-block`), :reserved-touched, where whether the monitor clears is IMPLEMENTATION DEFINED; a write inside a when or a
   while, whose address is not known before it runs, is taken as touching. A write wholly outside the block keeps the reservation, and so
   does a load. A store-exclusive with no reservation fails, as `reserved` says. The statement S of the state ST, before `run` takes it:
@@ -528,13 +569,14 @@
   (let [s (if (and (seq? s) (= 'do (first s)) (seq? (second s)) ('#{reserve-load reserve-store} (first (second s))))
             (list 'let (list 'tmp ::zero) (second s))
             s)
-        e (first (filter #(and (seq? %) ('#{reserve-load reserve-store} (first %))) (tree-seq seq? seq s)))
+        e (reserving s)
         held (and (seq? s) (contains? st :reserved) (:reserved-size st))
-        writes? (fn [x] (and (seq? x) ('#{st atomic-store rmw cas} (first x))))
-        ;; a write of a T at an address: [T ADDRESS]; :unknown inside a when or a while
+        writes? (fn [x] (and (seq? x) ('#{st st-undef atomic-store rmw cas} (first x))))
+        ;; a write of a T, or of so many bytes, at an address: [T ADDRESS]; :unknown inside a when or a while
         w (when held
             (case (first s)
               st [(nth s 1) (nth s 2)]
+              st-undef [(ev st (nth s 2)) (nth s 1)]
               atomic-store [(nth s 1) (nth s 3)]
               (when while) (when (some writes? (tree-seq seq? seq (nnext s))) :unknown)
               (some #(when (seq? %) (case (first %) rmw [(nth % 2) (nth % 4)] cas [(nth % 1) (nth % 3)] nil)) (tree-seq seq? seq s))))
@@ -542,7 +584,7 @@
     [(cond (or (:trap st) (:goes st)) st
            (= w :unknown) (assoc st :reserved-touched true)
            w (let [[t p] w]
-               (if (reservation-block [(:reserved st) (:reserved-size st)] [(ev st p) (quot (long (first (types t))) 8)])
+               (if (reservation-block [(:reserved st) (:reserved-size st)] [(ev st p) (if (number? t) t (quot (long (first (types t))) 8))])
                  (assoc st :reserved-touched true)
                  st))
            (= s '(reserve-clear)) (done st)
@@ -562,8 +604,9 @@
 (defn- extreme "An atomic max or min of one thread: the greater or the lesser of A and B as the type T means them." [w t a b]
   (let [c (.compareTo (exact t a) (exact t b))] (norm t (if (= w 'max) (if (neg? c) b a) (if (neg? c) a b)))))
 (defn- ev-float "A float word's [NUMBER FLAGS] on numbers." [ev st e]
-  (if (= 'round (first e))
-   (let [m (ev st (second e))] (binding [fl/*mode* m] (ev-float ev st (nth e 2))))
+  (case (first e)
+   round (let [m (ev st (second e))] (binding [fl/*mode* m] (ev-float ev st (nth e 2))))
+   prec (let [p (ev st (second e))] (binding [fl/*precision* p] (ev-float ev st (nth e 2))))
    (let [ks (expressions (first e)) as (map vector ks (rest e))]
     (fl/op (first e) (vec (keep (fn [[k x]] (when (#{'T 'F} k) x)) as)) (vec (keep (fn [[k x]] (when (= k 'E) (ev st x))) as))))))
 
@@ -611,7 +654,8 @@
                        atomic-load (fetch st a (ev st c))
                        ;; A6
                        exc (second (ev-float ev st a))
-                       (fadd fsub fmul fdiv fsqrt fma feq flt fle ftoi itof fcv rint round) (first (ev-float ev st e))
+                       (fadd fsub fmul fdiv fsqrt fma feq flt fle ftoi itof fcv rint scalb frem fquo round prec) (first (ev-float ev st e))
+                       nth (ev st (numbered 'nth a (ev st b)))
                        (if (= 128 (first (types a)))
                          (wide-fold h a (ev st b) (when c (ev st c)))
                          (or (fold h a (map #(ev st %) (drop 2 e))) (refuse :run "no " h)))))))
@@ -636,6 +680,9 @@
                                      (assoc-in (if (= old e) (store st t (ev st p) (ev st n)) st) [:tmp (second a)] old))
                                (reserve-load reserve-store) (let [[st v] (reserved ev st b)] (assoc-in st [:tmp (second a)] v))
                                (assoc-in st [:tmp (second a)] (ev st b))))
+                       set-at (assoc st (numbered 'nth a (ev st b)) (ev st c))
+                       ;; bytes with no defined value
+                       st-undef (let [p (long (ev st a))] (reduce #(assoc-in %1 [:bytes (+ p (long %2))] :undefined) st (range (ev st b))))
                        put (let [m (.shiftLeft (biginteger (dec (.shiftLeft BigInteger/ONE (int c)))) (int b)) old (.mod (biginteger (get st a)) two128)
                                  v (.or (.andNot old m) (.and (.shiftLeft (unsigned (ev st d)) (int b)) m))]
                              (assoc st a (if (instance? Long (get st a)) (.longValue v) v)))
