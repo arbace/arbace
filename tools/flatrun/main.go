@@ -31,6 +31,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -78,6 +79,9 @@ func main() {
 	if (len(args) == 3 || len(args) == 4) && args[0] == "--native-seal" {
 		seal(args[1], args[2], args[3:])
 	}
+	if len(args) == 3 && args[0] == "--native-of" {
+		imageOf(args[1], args[2])
+	}
 	if len(args) == 2 && args[0] == "--native-text" {
 		b, err := os.ReadFile(args[1])
 		if err != nil {
@@ -101,7 +105,7 @@ func main() {
 		os.Exit(0)
 	}
 	for len(args) > 0 && (args[0] == "--nodes" || args[0] == "--env" || args[0] == "--mutate" || args[0] == "--native" || args[0] == "--native-report" || args[0] == "--native-census" || args[0] == "--native-checks" || args[0] == "--native-ahead" || args[0] == "--native-windows" || args[0] == "--native-sse3" || args[0] == "--native-tls" ||
-		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move" || args[0] == "--native-seal-asked") {
+		args[0] == "--gc-probe" || args[0] == "--native-poll-budget" || args[0] == "--native-yield" || args[0] == "--native-calls" || args[0] == "--native-nwide" || args[0] == "--native-wfree" || args[0] == "--native-wlheap" || args[0] == "--native-stack-move" || args[0] == "--native-seal-asked" || args[0] == "--native-sealed-only") {
 		switch args[0] {
 		case "--gc-probe":
 			gcProbe = true
@@ -181,6 +185,8 @@ func main() {
 			}
 			coreflat.NativeSealAsked = args[1] == "on"
 			args = args[1:]
+		case "--native-sealed-only":
+			coreflat.NativeSealedOnly = true
 		case "--nodes":
 			nodes = true
 		case "--env":
@@ -210,7 +216,7 @@ func main() {
 		args = args[1:]
 	}
 	if len(args) < 1 {
-		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-text BINARY-IMAGE")
+		internal(nil, "usage: flatrun [--nodes] [--env] [--mutate M] [--native IMAGE [--native-report FILE] [--native-census FILE] [--native-checks FILE] [--native-ahead on|off|unchecked] [--native-windows on|off|stale] [--native-tls on|off] [--native-sse3 on|off] [--native-poll-budget N] [--native-yield return|gosched] [--native-calls on|off] [--native-nwide on|off] [--native-wfree on|off] [--native-wlheap on|off] [--native-stack-move on|off] [--native-seal-asked on|off] [--native-sealed-only]] [--gc-probe] FILE [ARG...] | --native-check IMAGE | --native-seal TEXT-IMAGE BINARY-IMAGE [UNIT] | --native-of TEXT-IMAGE BINARY-IMAGE | --native-text BINARY-IMAGE")
 	}
 	text, err := os.ReadFile(args[0])
 	if err != nil {
@@ -306,10 +312,54 @@ func main() {
 	os.Exit(status)
 }
 
+// emitterOf is the key of the emitter of the text image text, of the file IMAGE.key that arbace.kernel.native writes beside it: a
+// line, `arbace-native-key 1 EMITTER TEXT-SHA-256`; "" when there is none. One of another text is refused.
+func emitterOf(image string, text []byte) string {
+	b, err := os.ReadFile(image + ".key")
+	if os.IsNotExist(err) {
+		return ""
+	}
+	if err != nil {
+		internal(nil, "%v", err)
+	}
+	var key, sum string
+	if n, _ := fmt.Sscanf(string(b), "arbace-native-key 1 %s %s\n", &key, &sum); n != 2 || len(key) != 64 {
+		internal(nil, "%s.key: not an emitter's key", image)
+	}
+	if sum != fmt.Sprintf("%x", sha256.Sum256(text)) {
+		internal(nil, "%s.key: the emitter's key of another text", image)
+	}
+	return key
+}
+
+// imageOf asks that the binary image bin was made from the text image in, by the emitter of the key beside it
+// (coreflat.ImageOf), and ends the program.
+func imageOf(in, bin string) {
+	text, err := os.ReadFile(in)
+	if err != nil {
+		internal(nil, "%v", err)
+	}
+	im, err := coreflat.OpenNative(bin, false)
+	if err == nil {
+		err = coreflat.ImageOf(im, text, emitterOf(in, text))
+	}
+	if err != nil {
+		internal(nil, "%s: %v", bin, err)
+	}
+	os.Exit(0)
+}
+
 // seal makes the binary image out of the text image in, every function checked, each refused one told, sealed with the
-// unit's text when one is given (coreflat.Seal; doc/core/BACKEND-PILOT.md §35), and ends the program. The file is written beside its place and renamed: an image a run has open is never
-// written over.
+// unit's text when one is given (coreflat.Seal; doc/core/BACKEND-PILOT.md §35), and ends the program. The file is written
+// beside its place and renamed: an image a run has open is never written over. Its place may not be the text's or the unit's.
 func seal(in, out string, unit []string) {
+	if to, err := os.Stat(out); err == nil {
+		for _, f := range append([]string{in}, unit...) {
+			if st, err := os.Stat(f); err == nil && os.SameFile(st, to) {
+				internal(nil, "%s: the binary image would replace what it is made from", out)
+			}
+		}
+	}
 	text, err := os.ReadFile(in)
 	if err != nil {
 		internal(nil, "%v", err)
@@ -321,7 +371,7 @@ func seal(in, out string, unit []string) {
 		}
 	}
 	p := ci.NewProg(crt.NewSys(crt.NewMem(), os.Stdin, bufio.NewWriter(os.Stdout), os.Stderr))
-	b, report, err := coreflat.Seal(string(text), p, string(utext))
+	b, report, err := coreflat.Seal(string(text), p, string(utext), emitterOf(in, text))
 	if err != nil {
 		internal(nil, "%s: %v", in, err)
 	}

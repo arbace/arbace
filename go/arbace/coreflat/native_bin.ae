@@ -20,15 +20,17 @@
     [ci "arbace/ci"]])
 
 (go/const ^{:doc "binMagic begins a binary image, its format's number and its ISA's name after it.\n"} binMagic "arbace-native-bin ")
-(go/const binFormat "arbace-native-bin 1 ")
+(go/const binFormat "arbace-native-bin 2 ")
 
-(go/const ^{:doc "binHeader is the header's bytes: the format's line (32), the lengths of the seven parts and the callees line's number (8 each),\nthe check's identity (96), the SHA-256 of the unit it was sealed with (zeros for none), the cold part's and, last, that of all before it and of the hot part (32 each).\n"} binHeader 288)
+(go/const ^{:doc "binHeader is the header's bytes: the format's line (32), the lengths of the seven parts and the callees line's number (8 each),\nthe check's identity (96), the SHA-256 of the unit it was sealed with (zeros for none), of the text image it was made from,\nits emitter's key (zeros for none known), the cold part's SHA-256 and, last, that of all before it and of the hot part (32 each).\n"} binHeader 352)
 
 (go/const binParts 32)
 (go/const binChecker 96)
 (go/const binUnit 192)
-(go/const binCold 224)
-(go/const binSeal 256)
+(go/const binText 224)
+(go/const binEmitter 256)
+(go/const binCold 288)
+(go/const binSeal 320)
 
 (go/const ^{:doc "The words of a function's record and of an exit's.\n"} fnWords 23)
 (go/const exitWords 11)
@@ -36,6 +38,22 @@
 (go/var ^{:tag string :doc "Checker names the checks that are linked (arbace/corecheck's init: the digest of their sources and the build's mode), \"\" for\nnone or an unnamed one: no image is then sealed, and no seal taken for a check.\n"} Checker)
 
 (go/var ^{:tag bool :doc "NativeSealAsked: a binary image's SHA-256 compared; tools/flatrun --native-seal-asked off clears it (a control): a changed byte\nthen runs.\n"} NativeSealAsked true)
+
+(go/var ^{:tag bool :doc "NativeSealedOnly: an image that would be checked here, function by function, is refused by name: tools/flatrun --native-sealed-only,\nthe drivers' that seal their images.\n"} NativeSealedOnly)
+
+(go/func ImageOf "ImageOf asks that im, a binary image, was made from the text image text, by the emitter of the key emitter (\"\": none known).\n" ^error [^{:tag (* NativeImage)} im ^{:tag (slice byte)} text ^string emitter]
+  (let [t (sha256/Sum256 text)
+        ts (hex/EncodeToString (subslice t 0))]
+    (when (== emitter "")
+      (set! emitter "none"))
+    (cond
+      (== (.-TextSum im) "")
+      (return (fmt/Errorf "native: a text image, not one sealed of a text"))
+      (!= ts (.-TextSum im))
+      (return (fmt/Errorf "native: the image was made from another text: %s, not %s" (.-TextSum im) ts))
+      (!= emitter (.-Emitter im))
+      (return (fmt/Errorf "native: the image was made by another emitter: the key %s, not %s" (.-Emitter im) emitter))))
+  (return nil))
 
 ;; the parts, in the file's order: the hot ones (fns, exits, wide, strs, code), then the cold (ids, pool). A string is its place and
 ;; its length in strs (hot) or in the pool's own strings.
@@ -92,9 +110,11 @@
     (.-Sj x) (return "sj" 4))
   (return "step" 0))
 
-(go/func Seal "Seal makes the binary image of the text image text: every function checked by its ISA's check, its verdict in the image. It refuses\nan image whose text is not again its own from the binary, and any when the linked check has no name. With the unit's text (unit not\n\"\") the image is sealed with it: the unit is loaded into p with the image, each function's registers and exits compared with its\ncode command's (attach), so that a load with that unit builds a function's evaluator steps at their first need only. Its second\nvalue is the verdicts' lines, a refused function each, and the counts.\n" [^string text ^{:tag (* ci/Prog)} p ^string unit] :results [(slice byte) string error]
+(go/func Seal "Seal makes the binary image of the text image text: every function checked by its ISA's check, its verdict in the image. It refuses\nan image whose text is not again its own from the binary, and any when the linked check has no name. With the unit's text (unit not\n\"\") the image is sealed with it: the unit is loaded into p with the image, each function's registers and exits compared with its\ncode command's (attach), so that a load with that unit builds a function's evaluator steps at their first need only. Its second\nvalue is the verdicts' lines, a refused function each, and the counts. The header names the text (its SHA-256) and the emitter's key,\n64 hex digits, \"\" when none is known.\n" [^string text ^{:tag (* ci/Prog)} p ^string unit ^string emitter] :results [(slice byte) string error]
   (when (or (== Checker "") (> (len Checker) (- binUnit binChecker)))
     (return nil "" (fmt/Errorf "native: no named check of native images is linked (arbace/corecheck.Identity): nothing sealed")))
+  (when [(values k err) (hex/DecodeString emitter)] (or (!= err nil) (and (!= (len k) 0) (!= (len k) 32)))
+    (return nil "" (fmt/Errorf "native: an emitter's key is 64 hex digits, not %q" emitter)))
   (let [(values im err) (ParseNative text)]
     (when (!= err nil)
       (return nil "" err))
@@ -156,7 +176,11 @@
         (copy (subslice out binChecker binUnit) Checker)
         (when (!= unit "")
           (let [u (sha256/Sum256 (conv (slice byte) unit))]
-            (copy (subslice out binUnit binCold) (subslice u 0))))
+            (copy (subslice out binUnit binText) (subslice u 0))))
+        (let [t (sha256/Sum256 (conv (slice byte) text))
+              (values k _) (hex/DecodeString emitter)]
+          (copy (subslice out binText binEmitter) (subslice t 0))
+          (copy (subslice out binEmitter binCold) k))
         (copy (subslice out binCold binSeal) (.Sum cold nil))
         (range [_ p parts]
           (set! out (append out (spread p))))
@@ -346,7 +370,7 @@
         (return err))
       (return (writeText im w)))))
 
-(go/func OpenNative "OpenNative reads the image of the file path, a text one or a binary one. A binary one sealed by this program's check is loaded with\nno instruction read, each function's verdict the seal's; sealed by another, or when whole (the checks asked for again,\ntools/flatrun --native-check), it is read whole, its functions checked here as a text image's are. The report's first line says\nwhich.\n" [^string path ^bool whole] :results [(* NativeImage) error]
+(go/func OpenNative "OpenNative reads the image of the file path, a text one or a binary one. A binary one sealed by this program's check is loaded with\nno instruction read, each function's verdict the seal's; sealed by another, or when whole (the checks asked for again,\ntools/flatrun --native-check), it is read whole, its functions checked here as a text image's are. The report's first line says\nwhich, and of which text and emitter the image is.\n" [^string path ^bool whole] :results [(* NativeImage) error]
   (let [(values f err) (os/Open path)]
     (when (!= err nil)
       (return nil err))
@@ -360,6 +384,8 @@
           (let [(values rest err) (io/ReadAll f)]
             (when (!= err nil)
               (return nil err))
+            (when (and NativeSealedOnly (not whole))
+              (return nil (fmt/Errorf "native: %s: not loaded by its seal: a text image" path)))
             (return (ParseNative (+ (conv string (subslice head 0 n)) (conv string rest))))))
         (let [(values hot ok) (hotSize (subslice head 0 n) (.Size st))]
           (when (not ok)
@@ -380,20 +406,29 @@
                 (when (!= err nil)
                   (return nil err))
                 (.seals im head by sealed)
+                (when (and NativeSealedOnly (not sealed) (not whole))
+                  (return nil (fmt/Errorf "native: %s: not loaded by its seal: the check %q made its verdicts, not this program's" path by)))
                 (return im nil)))))))))
 
 (go/method seals "seals takes the seal's verdicts for the functions' checks when sealed; else it forgets them, each function to be checked here.\n" [^{:tag (* NativeImage)} im ^{:tag (slice byte)} head ^string by ^bool sealed]
   (let [^{:tag (array 32 byte)} none (zero (array 32 byte))
-        u (subslice head binUnit binCold)]
+        u (subslice head binUnit binText)
+        first (fmt/Sprintf "sealed\t%d functions checked when the image was made" (len (.-Fns im)))
+        made "none"]
     (when (!= (conv (array 32 byte) u) none)
-      (set! (.-unit im) u)))
+      (set! (.-unit im) u))
+    (when (!= (conv (array 32 byte) (subslice head binEmitter binCold)) none)
+      (set! made (hex/EncodeToString (subslice head binEmitter binCold))))
+    (set! (values (.-TextSum im) (.-Emitter im)) (values (hex/EncodeToString (subslice head binText binEmitter)) made))
+    (when (not sealed)
+      (set! first (fmt/Sprintf "unsealed\tthe check %q made its verdicts, not this program's: checked here" by)))
+    ;; before the lines of the functions the emitter refused
+    (set! (.-Report im) (append (lit (slice string) (+ "-1\t-\t" first "; text " (.-TextSum im) "; emitter " made)) (spread (.-Report im)))))
   (set! (.-sealed im) sealed)
   (when (not sealed)
     (range [_ f (.-Fns im)]
       (set! (.-why f) ""))
-    (set! (.-Report im) (append (.-Report im) (fmt/Sprintf "-1\t-\tunsealed\tthe check %q made its verdicts, not this program's: checked here" by)))
     (return))
-  (set! (.-Report im) (append (.-Report im) (fmt/Sprintf "-1\t-\tsealed\t%d functions checked when the image was made" (len (.-Fns im)))))
   (range [_ id (.ids im)]
     (let [f (aget (.-Fns im) id)]
       (set! (.-checked f) true)
