@@ -300,16 +300,27 @@
   code that a number in its statements names (adr; adrp and add, folded; lea), but for the assembler's own (.L...) and for the cases of a
   function's own switch (a jump's :local): a jump to a place that is none traps, and an address taken that no number shows is such a place. ENTRIES: where a jump is a call that does not come back."
   [insn {:keys [insns names places] :as code} roots]
-  (let [step (fn [entries starts]
+  (let [read-body (fn [entries e]
+                    (let [asked (atom {}) entry? (fn [a] (let [y (contains? entries a)] (swap! asked assoc a y) y)) b (body-of insn entry? e)
+                          cs (for [a b :let [x (insn a) t (second (:end x))] :when (and (= 'call (first (:end x))) (integer? t))] t)
+                          ;; the place after a call that may make a thread is where the new one starts: a function of its own (§44.11)
+                          cs (concat cs (for [a b :let [x (insn a)] :when (:clones x)] (:next x)))
+                          js (for [a b n (goes-to (insn a)) :when (elsewhere? {:entries entry?} e n)] n)]
+                      {:body b :calls (vec cs) :jumps (vec js) :asked @asked}))
+        ;; a body is read again only when a place it asked about has become an entry since, or is none any more: the rounds below are many, and a
+        ;; round changes few (mach-read-1223)
+        kept (atom {})
+        body (fn [entries e]
+               (let [{:keys [asked] :as r} (@kept e)]
+                 (if (and r (or (= *mutant* :bodies-unasked) (every? (fn [[a y]] (= y (contains? entries a))) asked)))
+                   r
+                   (let [r (read-body entries e)] (swap! kept assoc e r) r))))
+        step (fn [entries starts]
                (loop [entries entries bodies {} todo (vec starts)]
                  (if-let [e (peek todo)]
                    (if (bodies e)
                      (recur entries bodies (pop todo))
-                     (let [b (body-of insn entries e)
-                           cs (for [a b :let [x (insn a) t (second (:end x))] :when (and (= 'call (first (:end x))) (integer? t))] t)
-                           ;; the place after a call that may make a thread is where the new one starts: a function of its own (§44.11)
-                           cs (concat cs (for [a b :let [x (insn a)] :when (:clones x)] (:next x)))
-                           js (for [a b n (goes-to (insn a)) :when (elsewhere? {:entries entries} e n)] n)]
+                     (let [{b :body cs :calls js :jumps} (body entries e)]
                        (recur (into entries cs) (assoc bodies e b) (into (pop todo) (concat cs js)))))
                    [entries bodies])))
         ;; an entry found late cuts the bodies found before it: again, until no more is found
@@ -317,9 +328,14 @@
         [es bs] (settle roots)
         through? (fn [a] (let [[w x switch] (:end (insn a))] (and ('#{goto call} w) (not (integer? x)) (not switch))))]
     (if (or *through* (some through? (mapcat val bs)))
-      (let [named (set (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a))]
+      (let [named (set (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a))
+            taken (case *mutant* :any-all-named (into (set places) named) :places-untaken #{} (set places))
+            ;; the cases of the functions that symbols name, first: a table's places are not known for cases yet, and each taken for a function would be read
+            ;; with all that its switch's loop holds (an interpreter's 85 times). The rounds after it are the same with or without it (mach-read-1223)
+            [_ bs] (settle (into (set roots) (filter #(and (insns %) ((:functions code) %))) taken))
+            cases (if (= *mutant* :cases-copied) #{} (into #{} (mapcat #(:local (insn %))) (mapcat val bs)))]
         ;; a case that were an entry too would have a copy of all it reaches; the addresses taken grow with the bodies found
-        (loop [cases #{} taken (case *mutant* :any-all-named (into (set places) named) :places-untaken #{} (set places))]
+        (loop [cases cases taken taken]
           (let [cands (set (filter #(and (insns %) (not (cases %))) taken))
                 [es bs] (settle (into (set roots) cands))
                 found (into cases (mapcat #(:local (insn %))) (mapcat val bs))
