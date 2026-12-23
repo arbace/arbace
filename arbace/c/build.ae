@@ -6049,7 +6049,8 @@
 (defn- init-order
   "The file's objects `defs` ({KEY {:cx [UNIT N] ...}}) in the order their initializers run in: the constexpr ones first, as
   declared (:cx, on them alone), since another's initializer may copy one whole (`static struct n a = {.q = cq};`) and a constexpr
-  object is declared before its use; the rest, address and arithmetic constants, in the map's order."
+  object is declared before its use; the rest, address and arithmetic constants, in the map's order. An initializer that calls a
+  function, and a copy of such a one's object, the link puts after all these (init-schedule)."
   [defs]
   (concat (sort-by (fn [[_ c]] (:cx c)) (filter (fn [[_ c]] (:cx c)) defs)) (remove (fn [[_ c]] (:cx c)) defs)))
 
@@ -6216,6 +6217,56 @@
         (when-let [[nm caller] (first (sort out))]
           (refuse :builtin caller ": the builtin " nm " (not implemented by ci)"))))))
 
+;; The initializers that call a function (c-static-init-1223). gcc folds `static double x = sqrt (2.0);`; ci calls musl's sqrt when the
+;; program is loaded, so whatever that call reads must hold its value before it: musl's own constants (sqrt's table, floor's toint).
+(defn- command-text ^String [c] (if (string? c) c (binding [*print-length* nil *print-level* nil] (pr-str c))))
+
+(defn- init-calls? "Whether the initializer's command c, its text or its form, calls a function." [c]
+  (if (string? c)
+    (.contains ^String c "call (")
+    (boolean (some #(and (seq? %) ('#{call fcall wcall ecall} (first %))) (tree-seq #(or (seq? %) (vector? %)) seq c)))))
+
+(defn- init-schedule
+  "The indices of the initializers' commands `inits` (texts or forms) in the order they run in: their own where none calls a function.
+  Else those that call one, and those that name an object of one that does (a copy of a constexpr structure), after the others; each of
+  them after the ones among them that what it names, or the functions it reaches name (`out` the program's commands so far, `aliases`
+  its aliases), belong to."
+  [inits out aliases]
+  (if-not (some init-calls? inits)
+    (vec (range (count inits)))
+    (let [refs (fn [t] (for [[_ h n] (re-seq #"\((g|fnref|fa) (\d+)\)" t)] [(if (= h "g") :o :f) (parse-long n)]))
+          named (mapv #(vec (distinct (refs (command-text %)))) inits)
+          own (mapv #(first (filter (fn [r] (= :o (first r))) %)) named) ; the object a command fills: the first it names
+          by (group-by own (range (count inits)))
+          calls (set (filter #(init-calls? (nth inits %)) (range (count inits))))
+          late (loop [late calls]
+                 (let [os (set (keep own late)) more (into late (filter #(some os (nth named %)) (range (count inits))))]
+                   (if (= (count more) (count late)) late (recur more))))
+          code (into {} (for [c out :let [[_ n] (if (string? c) (re-find #"^\(m?code (\d+) " c) (when ('#{code mcode} (first c)) [nil (str (second c))]))]
+                              :when n]
+                          [[:f (parse-long n)] c]))
+          alias (into {} (for [[_ a b] aliases] [[:o a] [[:o b]]]))
+          seen (volatile! #{}) order (volatile! (vec (remove late (range (count inits)))))]
+      (letfn [(see [r] (when-not (@seen r)
+                         (vswap! seen conj r)
+                         (run! see (alias r))
+                         (when-let [c (code r)] (run! see (refs (command-text c))))
+                         (run! place (by r))))
+              (place [i] (when-not (@seen i)
+                           (vswap! seen conj i)
+                           (run! see (nth named i))
+                           (when (late i) (vswap! order conj i))))]
+        (run! place (sort late)))
+      @order)))
+
+(defn- init-flags
+  "The command that clears the floating exceptions the initializers' calls raised, nil where none calls or the program has no function
+  that reads them: gcc's constants raise none. `inits` the commands."
+  [inits]
+  (let [^HashMap fs (:fns *p*) has #(or (.containsKey fs %) (.containsKey ^HashMap (:chosen *p*) %))]
+    (when (and (some init-calls? inits) (some has ["fetestexcept" "fegetenv"]) (not (.containsKey ^HashMap (:chosen *p*) "feclearexcept")))
+      (init-cmd nil [(list 'ei (list 'call (list 'fnref (fn-id "feclearexcept" "feclearexcept")) ['(ai (i 63))]))]))))
+
 ;; The link's provenance (doc/rust/RUST-EVAL-SURVEY.md, "As built: RES34 (write-ahead)"): with *link-trace* bound to an atom,
 ;; link-text puts in it which of the node program's lines are a fragment's item replayed ({:items {LINE [FRAG :f|:o J]}}: a code
 ;; command of the fragment's Jth function candidate, an init of its Jth object) and each fragment's placeholders' numbers
@@ -6346,11 +6397,13 @@
               (doseq [x extra] (.add out x))))))
       (doseq [a undefined] (emit! a))
       (doseq [a aliases] (emit! a))
-      (let [base (.size out)]
-        (doseq [[k i kind j] tr-inits] (.put tr-items (+ base (long k)) [i kind j]))
-        (doseq [[k t] inits-from] (.put lines-from (+ base (long k)) t)))
-      (when *link-from* (reset! *link-from* (into {} lines-from)))
-      (doseq [x inits] (emit! x))
+      (let [clear (init-flags inits) order (init-schedule inits out aliases)
+            base (.size out) at (zipmap order (range))]
+        (doseq [[k i kind j] tr-inits] (.put tr-items (+ base (long (at k))) [i kind j]))
+        (doseq [[k t] inits-from] (.put lines-from (+ base (long (at k))) t))
+        (when *link-from* (reset! *link-from* (into {} lines-from)))
+        (doseq [k order] (emit! (.get inits (int k))))
+        (when clear (emit! clear)))
       (when *link-trace*
         (reset! *link-trace* {:items (into {} tr-items) :fmaps (mapv vec fmaps) :smaps (mapv vec smaps)}))
       ;; queue 854's fix round: an unimplemented builtin the program can reach, refused by name (build-program-direct's the same)
@@ -6506,7 +6559,9 @@
       ;; the undefined weak objects are at address 0
       (doseq [a (:undefined *p*)] (emit! a))
       (doseq [a (:aliases *p*)] (emit! a))
-      (doseq [i (:inits *p*)] (emit! i))
+      (let [^ArrayList inits (:inits *p*) clear (init-flags inits)]
+        (doseq [k (init-schedule inits (:out *p*) (:aliases *p*))] (emit! (.get inits (int k))))
+        (when clear (emit! clear)))
       (let [main (.get ^HashMap (:fns *p*) (first (fn-target "main" "main")))]
         (when-not main (refuse :no-main "no main"))
         (emit! (if libc-start

@@ -922,6 +922,15 @@ locals and compound literals (test/c/run/init-override.c, init-range-once.c):
   its own (`constexpr-static`; before, `constexpr struct q c = {5, 6}; static struct w s = {.q = c};` gave zeros in silence). The link runs the constexpr objects'
   initializers first, as declared (`init-order`): in its map's order `static struct n a = {.q = cq};` copied cq before cq had its bytes.
 
+**An initializer that calls a library function runs last** (c-static-init-1223). gcc folds `static double x = sqrt (2.0) / 2;`, a floating
+builtin or strlen of constants; the checker gives such a call no value, and ci calls musl's function when the program is loaded. musl's own
+constants (sqrt's and sin's tables, floor's `toint`) are initialized by the same commands, and until this branch in the link's map's order,
+a function's block-scope statics after every file-scope object: x was 0.5, `floor (2.5)` 2.5, without a word. `init-schedule` puts those
+commands after all others, with what names their objects (a copy of a constexpr structure), and each after the ones it names or a function
+it reaches names; a program without such a call keeps its order and its text. What the calls raised is cleared when the program reads the
+floating exceptions, gcc's constants raising none (`init-flags`). Every back end runs the commands in the node program's order, the
+prebuilt units' too (`*link-trace*`'s lines follow). The value is musl's, which may differ from gcc's correctly rounded one in the last bit.
+
 **The values left are evaluated in the order of their places** (cfacts-3-1223), a member's or an element's, a bit-field's by its bits, not
 in the list's: `{.t = f (1), .h = f (2)}` calls f (2) first, `{[2] = y++, [0] = y++}` gives [0] the smaller. C leaves it open (6.7.11p23);
 gcc 15.2 has this one rule at -O0 to -O3 and -Os for calls, reads, stores, struct values, elided braces, unions, ranges (at their first
