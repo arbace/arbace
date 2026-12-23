@@ -1404,3 +1404,13 @@ Four more rows of the leftovers list (5067dc4ff; the first half landed on 2026-1
 - The gate's tests declare what those of this branch and of row 27 read. gate-reads-test still finds 513 undeclared reads of other tests (measured on 3417ee57d): gate-reads-1223 is at work on them.
 
 Reviewed by a non-author on the Mac without a finding: programs with a nested closure run never, once, twice and later give the evaluator's output; on the arm64 processor 100 of 100 controls of a64i fail as they must over the 46 programs they name, and bin/jrt test --arch arm64 --package expat passes. Owed with the final proofs: core-wasm-flat and core-managed-compile whole with their controls and mutants, and bin/pyi runtime from-source on the gate's executable.
+
+## 2026-12-23 02:35 UTC: crs23-a10-1222 lands: class files evaluated on the core (CRS23 A10)
+
+The unit that A4 reads a class file into, and prints back to its bytes, is lowered once more onto the managed operations the Java forms run on (corejrt), and run (doc/core/SPEC.md §49, arbace.kernel.jvmeval). So a class file and a Java form meet on one level: blocks as a loop over a switch, exception tables as prompts, call sites through the metafactories the JDK's compilers name, reflection from the declarations.
+
+- **Judged by Java 26 itself** (jdk26u's image, -Xverify:all): the hand-written programs of test/core/kernel/jvm_eval were written out as class files and run here; every expected line is the JVM's. Two of the author's readings of the JVMS were corrected by it: a lambda over a superclass's method by REF_invokeSpecial throws WrongMethodTypeException there, as it does here now; monitors held at an exceptional return are released, as read.
+- 102 calls into the frozen jar's own classes answer as the JVM does. b2j's fixtures: 24 pass, 1 unspecified, 11 known with their reasons (:host 1, :kept 3, :owed 2, :refused 5). 22 programs with 26 controls. All at the merge with A4.
+- Its new steps in the gate: core-jvm-eval, core-jvm-eval-b2j, core-jvm-eval-jar-calls.
+
+Reviewed twice by a non-author: one HIGH (Class.forName did not initialize) and its MEDIUMs are cured with rows; the cure of the HIGH broke two fixtures of an initializer that throws, found by the judged run and cured. Decisions CRS23-A10-B1 to B8 are built as recommended, not ruled. Seen in the crops beside it, not cured here: repr/jvm writes no StackMapTable where the form leaves it out; b2j and the JVM crop's runner keep the monitors of a frame that ends by an exception, and the runner names a wrong nest host. Owed with the final proofs: the Java forms' essential check at the interpreted level, since interp.ae changed.
