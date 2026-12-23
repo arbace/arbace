@@ -1579,10 +1579,13 @@ nat_entry_rows() {
     x="flat.load $(nat_steps "$nw/map-$w.report" flat.load), flat.store $(nat_steps "$nw/map-$w.report" flat.store)"
     [ "$r" = "$ev" ] || why="native $(tr '\t' ' ' <<< "$r"), the evaluator $(tr '\t' ' ' <<< "$ev")"
     [ -n "$w" ] || [ "$(cut -f1,2 <<< "$ev")" = "43	$(sha256sum < "$dir/native-map.out" | cut -d' ' -f1)" ] || why="$why; not native-map.out"
-    case $w in "") t="flat.load 2, flat.store 2" ;; u) t="flat.load 1, flat.store 2" ;; s) t="flat.load 0, flat.store 3" ;; esac
+    case $w in "") t="flat.load 1, flat.store 1" ;; u) t="flat.load 1, flat.store 1" ;; s) t="flat.load 0, flat.store 2" ;; esac
     [ "$x" = "$t" ] || why="$why; steps $x, to be $t"
     nat_entry_say "windows native-map ${w:--}: as the evaluator, status $(cut -f1 <<< "$ev"); steps $x"
-    nat_reject "$nw/native-map.img" "$dir/native-map.core" "${w:--}" line:fresh --native-windows stale; why=$nat_why; nat_entry_n=$((nat_entry_n + 1))
+    # with no argument each mapping by itself: side by side the new mapping has the old one's place and its host bytes, cleared, so that a
+    # window kept past the munmap is right again (native-windows-1223)
+    if [ -z "$w" ]; then CI_MMAP_APART=1 nat_reject "$nw/native-map.img" "$dir/native-map.core" "${w:--}" line:fresh --native-windows stale
+    else nat_reject "$nw/native-map.img" "$dir/native-map.core" "${w:--}" line:fresh --native-windows stale; fi; why=$nat_why; nat_entry_n=$((nat_entry_n + 1))
     nat_entry_say "control windows-stale ${w:--}: rejected by the judge: $nat_got"
   done
 }
@@ -1636,6 +1639,7 @@ nat_store_rows() {
 # a store's step, a call: each natively (the default image and --regs loop's) as the evaluator, whose own line or fault is the
 # case's. A case's controls, DROP=SPEC, run it with one thing left out (--native-yield-state DROP: the windows by Mem.Gen, the
 # stack's pointer, the innermost frame, the depth, the arena's top), which must give that thing's own wrong result (nat_reject);
+# apart.DROP runs with each mapping by itself (CI_MMAP_APART=1): side by side the fault's own step happens to give away the one stale window;
 # the arena's is Go's own fault in the native code, whose wording differs from run to run
 nat_yield_rows() {
   local dir=$1 nw=$2 isa=$3 core=$1/native-yield.core a m w l ev r c k
@@ -1658,9 +1662,14 @@ nat_yield_rows() {
       else echo "   FAIL yield $a --regs $m: $r; the evaluator's $ev"; nat_yield_bad=$((nat_yield_bad + 1)); fi
       for k in $c; do
         w=${k#*=}; case $w in go) w=$go ;; *) w=${w//_/ } ;; esac
-        nat_reject "$nw/yield-$m.img" "$core" $a "$w" --native-yield-state ${k%%=*}; nat_yield_n=$((nat_yield_n + 1))
-        if [ -z "$nat_why" ]; then echo "   ok   control yield $a --regs $m without ${k%%=*}: rejected by the judge ($nat_got)"
-        else echo "   FAIL control yield $a --regs $m without ${k%%=*}: $nat_why"; nat_yield_bad=$((nat_yield_bad + 1)); fi
+        k=${k%%=*}
+        case $k in
+          apart.*) CI_MMAP_APART=1 nat_reject "$nw/yield-$m.img" "$core" $a "$w" --native-yield-state ${k#apart.} ;;
+          *) nat_reject "$nw/yield-$m.img" "$core" $a "$w" --native-yield-state $k ;;
+        esac
+        nat_yield_n=$((nat_yield_n + 1))
+        if [ -z "$nat_why" ]; then echo "   ok   control yield $a --regs $m without $k: rejected by the judge ($nat_got)"
+        else echo "   FAIL control yield $a --regs $m without $k: $nat_why"; nat_yield_bad=$((nat_yield_bad + 1)); fi
       done
     done
   done <<'CASES'
@@ -1678,7 +1687,8 @@ hc|locals 1|sp=line:locals arena=go
 ht|fault segmentation fault at 0x10 in hurt < hurts < wait_flag < main|top=fault:in_hurts_<_main
 hd|fault stack overflow |depth=line:depth
 sb|flag 1|gen=line:flag
-smx|flag 1|gen=line:flag
+sm|flag 1|apart.gen=line:flag
+smx|flag 1|
 srx|store 0|gen=line:store ver=line:store
 sux|load 0|gen=line:load ver=line:load
 sl|locals 1|sp=line:locals
