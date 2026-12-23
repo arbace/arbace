@@ -693,6 +693,8 @@
                                              'cx$u)))
       (refuse :op "the cast " op))))
 
+(declare literal-width)
+
 (defn- literal-bits
   "The bits, a non-negative BigInteger, of the literal `v` of the type `t` (an integer, a float or a double, or a bitcast of one), or
   nil: a NaN by name among them; undef and poison are zero, as value has them."
@@ -711,14 +713,37 @@
               (= fl "double") (.mod (biginteger (Double/doubleToRawLongBits d)) (.shiftLeft BigInteger/ONE 64))
               (Double/isNaN d) (let [d (Double/doubleToRawLongBits d)]
                                  (biginteger (bit-or (bit-and (unsigned-bit-shift-right d 32) 0x80000000) 0x7f800000 (bit-and (unsigned-bit-shift-right d 29) 0x7fffff))))
-              :else (.mod (biginteger (Float/floatToRawIntBits (float d))) (.shiftLeft BigInteger/ONE 32))))
+              ;; unchecked (llvm-diff-1223): a float's infinity or a value past a float's range written as a double's hex
+              ;; (0x7FF0000000000000) rounds as LLVM reads it, no exception
+              :else (.mod (biginteger (Float/floatToRawIntBits (unchecked-float d))) (.shiftLeft BigInteger/ONE 32))))
+      ;; a vector literal's lanes, the first at the low bits (llvm-diff-1223: `bitcast (<2 x i32> <i32 1, i32 0> to i64)`)
+      (and (vec-type? t) (seq? v) (= 'vector (first v)))
+      (let [w (literal-width (vec-et t)) lanes (rest v)]
+        (when (and w (= (count lanes) (vec-n t)))
+          (reduce (fn [^BigInteger acc [i [lt x]]] (if-let [^BigInteger b (literal-bits x lt)] (.or acc (.shiftLeft b (int (* (long i) (long w))))) (reduced nil)))
+                  BigInteger/ZERO (map-indexed vector lanes))))
       (and (seq? v) (= 'bitcast (first v))) (let [[t1 x] (second (split-flags (rest v)))] (literal-bits x t1)))))
+
+(defn- literal-width
+  "The bits of an integer, a float, a double or a vector of them, or nil."
+  [t]
+  (let [nm (when (symbol? t) (name t))]
+    (cond (int-bits t) (int-bits t) (= nm "float") 32 (= nm "double") 64
+          (vec-type? t) (when-let [w (literal-width (vec-et t))] (* (vec-n t) (long w))))))
 
 (defn- literal-bitcast
   "A bitcast of a literal between a float or a double and the integer of its size as the literal it is, or nil. In a global's
   initializer it must be one: the statement-expression cast-expr writes is no constant (fault-classes-1223)."
   [x t1 t2]
   (let [nm #(when (symbol? %) (name %)) n2 (nm t2)]
+    (if (and (or (vec-type? t1) (vec-type? t2)) (literal-width t1) (= (literal-width t1) (literal-width t2)))
+      ;; llvm-diff-1223: a vector literal's bitcast to an integer or to a vector of integers, as the literal it is
+      (when-let [^BigInteger b (literal-bits x t1)]
+        (cond (int-bits t2) (int-lit b (int-bits t2))
+              (and (vec-type? t2) (int-bits (vec-et t2)))
+              (let [et (vec-et t2) w (long (int-bits et)) m (.subtract (.shiftLeft BigInteger/ONE (int w)) BigInteger/ONE)]
+                (value (apply list 'vector (for [i (range (vec-n t2))] [et (.and (.shiftRight b (int (* (long i) w))) m)])) t2))
+              :else nil))
     (when (or (and (#{"float" "double"} (nm t1)) (int-bits t2)) (and (#{"float" "double"} n2) (int-bits t1)) (and (= n2 "x86_fp80") (= 80 (int-bits t1))))
       (when-let [^BigInteger b (literal-bits x t1)]
         (cond (int-bits t2) (int-lit b (int-bits t2))
@@ -726,7 +751,7 @@
               (= n2 "double") (fp-lit (str "0x" (.toString b 16)) t2)
               ;; (a signaling float is left as it was: its bits do not pass a double)
               (Float/isNaN (Float/intBitsToFloat (.intValue b))) nil
-              :else (fp-lit (format "f0x%08x" b) t2))))))
+              :else (fp-lit (format "f0x%08x" b) t2)))))))
 
 (defn const-expr
   "A constant expression's C expression."
