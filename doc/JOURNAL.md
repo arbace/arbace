@@ -2376,3 +2376,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Held once:** a non-author's second look found casts to references of abstract classes answered wrongly by the branch itself. They are judged as g++ does now; in a table of what a type allows, 58 values are cured against main and none is worse.
 - **Found meanwhile, on main as well:** `std::shared_ptr<int> p(new int)` is refused. No sample of ours includes a header like <memory>. The cure and a row of whole standard headers come next (cpp-shared-ptr-1223), and a census of all of C++'s headers.
 - **Owed to the final proofs:** the C++ corpora whole, llvm-direct and llvm-composed whole, j2g's edge.
+
+## 2026-12-23 19:14 UTC: A float conversion quiets a signaling NaN on every road (op-fcv-1223)
+
+- **The rule:** C's Annex F, gcc and Wasm quiet a signaling NaN when a value changes its floating format. Some of our roads kept it signaling, some raised FE_INVALID twice, some folded constants otherwise than gcc. ci, the evaluator, flatc's Go, the native templates of both processors, the executables, c2r and cgo now give one answer. A conversion between two names of one format (float and _Float32) keeps the bits.
+- **The flags:** where a road has the processor's exception flags (native code, executables) they are raised as C asks. ci itself keeps no flags, by design (class :fenv); only the bits are judged there. `isless` and its kin raise nothing for a quiet NaN and evaluate each operand once.
+- **What stays different from gcc -O0,** listed in SPEC after measuring both: some constant signaling NaNs raise FE_INVALID in our executables where gcc raises none. C allows it.
+- **The judge of the native templates was red on main** since crs23-fpsr-1223: it gave arm64's new flag cells no value at entry and refused every float template. It takes the cells from the instruction table now, not by name, with a control on each processor. 125,551 points on amd64 and 121,252 on arm64: 0 wrong, 0 not as listed.
+- **Two rounds of a non-author's reading:** the first cure quieted a constant copied between float and _Float32, and left a negated one signaling; both are rows now.
+- **ci-run whole:** 188 of 188, interpreted and compiled.
