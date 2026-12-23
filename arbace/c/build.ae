@@ -1658,6 +1658,12 @@
   [f]
   (placed (place* f) f))
 
+(defn- generic-chosen
+  "A _Generic form's chosen association, [TYPE EXPR]."
+  [f]
+  (or (some #(when (= :chosen (ex-res %)) %) (drop 2 f))
+      (refuse :checker "_Generic without a chosen association")))
+
 (defn- place* [f]
   (let [r (res-of f)
         t (:t r)]
@@ -1707,6 +1713,8 @@
               (refuse :builder "__real__ or __imag__ of a non-complex place")))
           (string-form? f) {:mode :mem :t t :a (:n (ex f))}
           (= h 'c/expr) (place (first args))
+          ;; _Generic's chosen association, an lvalue when it is one (row 19 of the 12-22 leftovers: gcc's 3)
+          (= h 'generic) (place (second (generic-chosen f)))
           (= h '?) {:mode :mem :t t :a (:n (ex f))} ; GNU's lvalue conditional of aggregates
           (= h 'comma) {:mode :mem :t t :a (:n (ex f))}
           (and (= h 'set!) (= :m (kind t))) {:mode :mem :t t :a (:n (ex f))}
@@ -2168,6 +2176,8 @@
         nv (fn [old]
              (cond
                (ptr? pt) {:k :i :t pt :n (step (:n old))}
+               ;; GNU's ++ and -- of a vector: each lane's (row 18 of the 12-22 leftovers: gcc's 5, the builder's crash)
+               (vec-type? pt) (vec-binary (if (= delta 1) '+ '-) old {:k :i :t chk/t-int :n '(i 1)} pt)
                (= :bool (:k (under pt))) {:k :i :t pt :n (if (= delta 1) '(i 1) (list 'lnot (:n old)))}
                :else (let [ot (promoted pr)]
                        (conv (arith '+ old {:k :i :t chk/t-int :n (list 'i delta)} ot) pt))))
@@ -2467,9 +2477,7 @@
                                                      (recur el (list 'bin "add" "u64" (nd off) (list 'bin "mul" "i64" ix (nd esz))) pre (next ps)))))))]
                               (seq-node (mapv second es) {:k :i :t t :n (nd off)}))
                   (refuse :vla "sizeof of a variably modified type")))
-            generic (let [chosen (or (some #(when (= :chosen (ex-res %)) %) (drop 2 f))
-                                     (refuse :checker "_Generic without a chosen association"))]
-                      (ex (second chosen)))
+            generic (ex (second (generic-chosen f)))
             compound-lit (compound-lit f)
             stmt-expr (stmt-expr f)
             lit (let [[tf v] args]
@@ -4554,6 +4562,8 @@
             (walk-base [a]
               (cond (symbol? a) (.add acc (name a))
                     (and (seq? a) (or (= 'aget (first a)) (str/starts-with? (str (first a)) ".-"))) (walk-base (second a))
+                    ;; _Generic's associations, the chosen one among them (row 19: `&_Generic (1.0, double: g)`)
+                    (and (seq? a) (= 'generic (first a))) (doseq [x (drop 2 a) :when (vector? x)] (walk-base (second x)))
                     :else nil))]
       (walk body))
     (set acc)))
