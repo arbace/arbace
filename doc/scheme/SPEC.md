@@ -655,9 +655,9 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   written through it (the read of a transcoded port named above as a limit is cured; A3). `unget-char` and `unget-u8` step the
   port back over the last item read, the item given unused, as Chez's input index (an end of file pushed back is still read
   first; the console keeps the item given). `port-closed?` is Chez's. A custom port's `read!` error names the caller (`get-char`),
-  and `get-output-string` of another port and the many-values error carry `&format`, their messages Chez's control strings
-  (`~s is not a string output port`, `returned ~s values to single value return context`; `si/complex`'s line of the latter
-  follows, built as recommended, not ruled by the user). Named limits, the row holding si's line: an encoding error under error
+  and `get-output-string` of another port and the many-values error carry `&format`: the first's message Chez's control string
+  (`~s is not a string output port`), the second's made before the condition (`returned 2 values to single value return
+  context`, no irritants; Chez's run of `si/complex`). Named limits, the row holding si's line: an encoding error under error
   mode `raise` comes at `put-string` (Chez buffers and raises at `flush-output-port`), `(eol-style bogus)`'s syntax error carries
   `&who` and `&trace` besides Chez's `&syntax` and `&message`, and `read`'s error on a transcoded port names a character position
   (`at char 3`) where Chez names a byte position (`before file-position 5 ...; the character position might differ`, `si/sfmt-cure`).
@@ -674,3 +674,5 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   `parameterize` does, the parameters it makes still bound by its cells. Named limit: si has no `set-timer`, and its
   `timer-interrupt-handler` is a parameter nothing calls; `watchdog`, psyntax's own name in `(psyntax system $all)` for the mats'
   harness, does not fire in a tight named let whose body sets a variable (it fires in one that does not).
+- `si/complex`'s `(angle 1.0)` stays `0.0` under `(rnrs)` where Chez's run at the pin gives `0`: the user's decision of 2026-11-22
+  (SCS4 (d), doc/scheme/SCHEME-SURVEY.md), R6RS's answers for `(rnrs)`, Chez's exact `0` for `(chezscheme)`'s `angle`.
