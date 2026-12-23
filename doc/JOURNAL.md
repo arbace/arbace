@@ -2037,3 +2037,19 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Found at the merge, not by either branch:** the templates' judge had its own copy of the rule when a division traps, on the whole slot. It reads the type's width now; the kept samples were made again by a whole check: arm64 121,252 points judged, 0 wrong, amd64 the same without a wrong one, 32 of 32 controls on each (22 min).
 - **Judged at the merge:** the ten new C rows on the evaluator as recorded, `core-kernel cfacts` ok with its mutants.
 - **Owed at the final proofs:** C's run corpora on every road and flat-results.edn recorded again (the corpus is 165 programs in ci-run now), cgo-sample, c2r-sample, passes-sample whole, a C++ run.
+
+## 2026-12-23 13:35 UTC: Judges that passed without having compared (judge-audit-1223)
+
+- **Why:** two harnesses had said "equal" with nothing compared, so all of the core's judges were read for that fault: no row judged, a crash written as a refusal, a unit missing or judged twice, a control "caught" for another reason than its own.
+- **What:** the round trips of Haskell, OCaml, Python and Go fail on a crash of a lowering, of Go's checker or of its printer, on Python IR that Arbace's own verifier refuses, on a unit without a row and on a unit judged twice; `--record` writes no record over a fault; java-diff's judge refuses a line of no program; the native sample's controls are each held to their own status, line or error words. Each has its plant in `test/gate/judge-audit-test.bash` (87 checks).
+- **Judged by a non-author**, who closed holes beside the author's cures and ran them on real units: OCaml's standard library 72 of 72, Python's 90 of 90, Haskell's 124 of 124, Go's sample 28, the kept Wasm programs; on main the four light checks passed (core-inputs, core-kernel's help, judge-audit 87, core-cures 104).
+- **Open, red on purpose:** `core-kernel ocaml --testsuite` fails on typing-labels/mixin2: our OCaml typer lets an internal `Unify` escape on a program ocamlc accepts; it had counted as a refusal. Cure in work (oi-unify-1223).
+- **Owed:** the native sample's `far` and `depth` rows (stopped at a load of 107 with 301 rows right; its one failure was the row `store broken`, cured here), the native sample on arm64 (its controls' lines are taken over from amd64), the round trips over the whole corpora.
+
+## 2026-12-23 13:38 UTC: Three checks of the core that main had red (main-red-1223)
+
+- **core-python-sample:** its record is written again: 0a10c44fc9 gave the front end other depths, and the new text is right (one needless prompt split is gone). 29 of 29.
+- **core-kernel check:** `managed-wind-rebase.core` in the canonical text, the same forms. 96 samples, 46 controls, 0 failed.
+- **asm-sample:** a3116e1bd1's rows for arm64's `INSvi*lane` are right; the table's own probe never tried numbers in the middle of the operands. 252 of 252.
+- **fail-open-inject-test:** it still looked for the control loop as it stood before f94e1f2a1c.
+- **Why they stood red for hours:** no landing ran them. From now on each landing that touches the core runs `core-kernel check`, control, scheme-sample, wasm-sample and ocaml-sample (35 s together), and python-sample when Python's front end changed.
