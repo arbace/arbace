@@ -1,4 +1,4 @@
-/* The source of mach-ISA-longjmp{,-dead,-below,-sig}.s (doc/core/SPEC.md §44.14), by PART; bin/lib/core/mach-longjmp-rows compiles them with
+/* The source of mach-ISA-longjmp{,-dead,-below,-sig,-alt,-thread}.s (doc/core/SPEC.md §44.14), by PART; bin/lib/core/mach-longjmp-rows compiles them with
    the pinned clang. setjmp, longjmp and sigsetjmp are musl 1.2.6's (src/setjmp/ISA, src/signal/ISA; LICENSE.md), by their instructions: the frames
    they leave are what is judged. Each program ends with 0 or the number of the first step that is wrong. */
 typedef unsigned long u64;
@@ -173,6 +173,84 @@ int main(void) {
   CHECK(14, r == 12 && ran == 5 && second == 2 && blocked() == both);
   CHECK(15, sys(N_mask, 2, (long)&none, 0, 8) == 0 && second == 2);
   self(10); CHECK(16, second == 3);
+  return 0;
+}
+
+#elif PART == 5
+struct act { void (*h)(int, void *, u64 *);
+#if defined(__x86_64__) || defined(__aarch64__)
+  u64 fl; void (*re)(void); u64 mask; };
+#define ACT(h, f) { h, 0x4000004 | (f), restorer, 0 }
+#else
+  u64 fl; u64 mask; };
+#define ACT(h, f) { h, 4 | (f), 0 }
+#endif
+#if defined(__x86_64__)
+enum { N_alt = 131 };
+#else
+enum { N_alt = 132 };
+#endif
+typedef struct { char *sp; int fl; u64 size; } stack_t;
+static char alt[65536] __attribute__((aligned(16)));
+static stack_t seen, held; static char *volatile where; static volatile long set, jumps;
+static long altstack(stack_t *n, stack_t *o) { return sys(N_alt, (long)n, (long)o, 0, 0); }
+static int in_alt(void) { return where >= alt && where < alt + sizeof alt; }
+NI static void handler(int s, void *i, u64 *uc) {
+  where = __builtin_frame_address(0); altstack(0, &seen); set = altstack(&seen, 0);
+  held.sp = (char *)uc[2]; held.fl = (int)uc[3]; held.size = uc[4];
+  if (jumps) longjmp(A, s);
+}
+NI static void self(int s) { sys(N_kill, sys(N_pid, 0, 0, 0, 0), s, 0, 0); }
+NI static int leave(void) { int r = sigsetjmp(A, 1); if (r == 0) { self(10); return -1; } return r; }
+int main(void) {
+  struct act a = ACT(handler, 0x8000000), b = ACT(handler, 0); stack_t s = { alt, 0, sizeof alt }, o; char *first;
+  CHECK(1, altstack(0, &o) == 0 && o.fl == 2 && o.sp == 0 && o.size == 0);
+  s.size = 100; CHECK(2, altstack(&s, 0) == -12); s.size = sizeof alt;
+  s.fl = 4; CHECK(3, altstack(&s, 0) == -22); s.fl = 0;
+  CHECK(4, altstack(&s, 0) == 0 && altstack(0, &o) == 0 && o.sp == alt && o.fl == 0 && o.size == sizeof alt);
+  CHECK(5, sys(N_action, 10, (long)&a, 0, 8) == 0 && sys(N_action, 12, (long)&b, 0, 8) == 0);
+  self(10); first = where;
+  CHECK(6, in_alt() && seen.fl == 1 && seen.sp == alt && set == -1);   /* on it: no other can be given */
+  CHECK(7, held.fl == 0 && held.sp == alt && held.size == sizeof alt); /* the context's: the program was not on it */
+  jumps = 1; CHECK(8, leave() == 10 && where == first);
+  CHECK(9, altstack(0, &o) == 0 && o.fl == 0);                         /* left by a jump: not on it */
+  CHECK(10, leave() == 10 && where == first);                          /* the next one begins at its top again */
+  jumps = 0; self(12); CHECK(11, !in_alt() && seen.fl == 0 && set == 0);
+  s.fl = 2; CHECK(12, altstack(&s, 0) == 0 && altstack(0, &o) == 0 && o.fl == 2);
+  self(10); CHECK(13, !in_alt() && seen.fl == 2);
+  return 0;
+}
+
+#elif PART == 6
+/* two threads, each with its buffer, that let one another run between a setjmp and its jump */
+enum { FLAGS = 0x350f00, TURNS = 40 };
+int spawn(char *top, int *ptid, int *ctid);
+#if defined(__x86_64__)
+__asm__(".type spawn,@function\nspawn:\n movq %rdx, %r10\n movq %rsi, %rdx\n movq %rdi, %rsi\n movl $0x350f00, %edi\n xorl %r8d, %r8d\n movl $56, %eax\n syscall\n"
+" testl %eax, %eax\n jz 1f\n ret\n1: xorl %ebp, %ebp\n call thread\n xorl %edi, %edi\n movl $60, %eax\n syscall\n ud2\n");
+#elif defined(__aarch64__)
+__asm__(".type spawn,%function\nspawn:\n mov x4, x2\n mov x2, x1\n mov x1, x0\n mov x0, #0x0f00\n movk x0, #0x35, lsl #16\n mov x3, #0\n mov x8, #220\n svc #0\n"
+" cbz w0, 1f\n ret\n1: mov x29, #0\n bl thread\n mov x0, #0\n mov x8, #93\n svc #0\n brk #1\n");
+#else
+__asm__(".type spawn,%function\nspawn:\n mv a4, a2\n mv a2, a1\n mv a1, a0\n li a0, 0x350f00\n li a3, 0\n li a7, 220\n ecall\n beqz a0, 1f\n ret\n"
+"1: call thread\n li a0, 0\n li a7, 93\n ecall\n unimp\n");
+#endif
+static char stack[65536] __attribute__((aligned(16))); static volatile int tid, sum[2];
+NI static void deep(long *b, int n, int v) { volatile long t[3]; t[n % 3] = n; if (n == 0) { sys(N_yield, 0, 0, 0, 0); longjmp((void *)b, v); } deep(b, n - 1, v); sum[0] = -1; t[0]++; }
+NI static int turns(long *b, int id) {
+  volatile int n = 0; long m = opaque(id * 1000);
+  int r = setjmp((void *)b);
+  if (r) { if (r != n + 100 * id || m != id * 1000) return -1; sum[id]++; }
+  if (++n <= TURNS) { sys(N_yield, 0, 0, 0, 0); deep(b, n % 5, n + 100 * id); }
+  return 0;
+}
+__attribute__((used)) void thread(void) { if (turns((long *)B, 1)) sum[1] = -1000; }
+int main(void) {
+  tid = 1;
+  if (spawn(stack + sizeof stack, (int *)&tid, (int *)&tid) < 0) return 1;
+  CHECK(2, turns((long *)A, 0) == 0);
+  while (tid) sys(N_yield, 0, 0, 0, 0);
+  CHECK(3, sum[0] == TURNS); CHECK(4, sum[1] == TURNS);
   return 0;
 }
 #endif

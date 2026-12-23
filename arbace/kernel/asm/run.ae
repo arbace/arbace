@@ -78,10 +78,10 @@
 (def signal-machines
   "What the harness knows of an instruction set's signals: :calls, the numbers passed on in a program that installs a handler, to x86-64's
   (rt_sigaction, rt_sigprocmask, rt_sigreturn, tkill, tgkill, rt_sigpending, rt_tgsigqueueinfo); :act, where rt_sigaction's struct holds the restorer (none: riscv64's has
-  none) and the mask. Linux's frame, as a C handler reading ucontext_t sees it, is `frame`'s."
-  {:asm-amd64 {:calls {13 13, 14 14, 15 15, 200 200, 234 234, 127 127, 297 297} :act {:restorer 16 :mask 24}}
-   :asm-riscv64 {:calls {134 13, 135 14, 139 15, 130 200, 131 234, 136 127, 240 297} :act {:mask 16}}
-   :asm-arm64 {:calls {134 13, 135 14, 139 15, 130 200, 131 234, 136 127, 240 297} :act {:restorer 16 :mask 24}}})
+  none) and the mask; :alt, sigaltstack's number, taken in a program that calls it alone, and the least size it takes (MINSIGSTKSZ). Linux's frame, as a C handler reading ucontext_t sees it, is `frame`'s."
+  {:asm-amd64 {:calls {13 13, 14 14, 15 15, 200 200, 234 234, 127 127, 297 297} :act {:restorer 16 :mask 24} :alt [131 2048]}
+   :asm-riscv64 {:calls {134 13, 135 14, 139 15, 130 200, 131 234, 136 127, 240 297} :act {:mask 16} :alt [132 2048]}
+   :asm-arm64 {:calls {134 13, 135 14, 139 15, 130 200, 131 234, 136 127, 240 297} :act {:restorer 16 :mask 24} :alt [132 5120]}})
 
 (defn- context
   "The cells of TABLE a signal's frame holds or that its handler may change: all but the flags and what the lowering has none of (:unlowered); how floats
@@ -98,6 +98,7 @@
     {record (cond-> {:host "ecall" :reads (vec (cons number args)) :writes [result] :also also :takes [number (set (for [[n x] calls :when (= 10 x)] n))]
                      ;; rt_sigaction, by its number known
                      :signals [number (set (for [[n x] (:calls (signal-machines crop)) :when (= 13 x)] n))]
+                     :alt-stack [number #{(first (:alt (signal-machines crop)))}]
                      ;; clone, and amd64's fork and vfork: a call that makes a task (§44.11)
                      :clones [number (set (for [[n x] (:calls (threads crop)) :when (#{56 57 58} x)] n))]}
               context (assoc :context context :pc true))}))
@@ -374,8 +375,8 @@
 (defn- when-do [c & ss] (list 'when c (list 'do (vec ss))))
 
 (def ^:private sig-flags
-  "sa_flags' bits (asm-generic/signal-defs.h, arch/x86/include/uapi/asm/signal.h): SA_SIGINFO, SA_RESTORER, SA_NODEFER, SA_RESETHAND."
-  {:siginfo 4 :restorer 0x04000000 :nodefer 0x40000000 :resethand 0x80000000})
+  "sa_flags' bits (asm-generic/signal-defs.h, arch/x86/include/uapi/asm/signal.h): SA_SIGINFO, SA_RESTORER, SA_ONSTACK, SA_NODEFER, SA_RESETHAND."
+  {:siginfo 4 :onstack 0x08000000 :restorer 0x04000000 :nodefer 0x40000000 :resethand 0x80000000})
 
 (def ^:private x87-words "The x87 cells and MXCSR's in FXSAVE's words: [CELL BIT] of the status word, and of MXCSR."
   {:status '[[FEX 0] [FC0 8] [FC1 9] [FC2 10] [TOP 11] [FC3 14]] :mxcsr '[[MXCSR 0] [MXE 0]]})
@@ -495,7 +496,8 @@
   signal kept with it: those kept by one call are one batch, whose frames Linux sets up together), at 2160 and 2168 the last of the batch kept,
   its number and its call's, at 2176 sixteen signals kept (and one spare),
   each 160 bytes: the number, the siginfo at 8, the call's number at 136, the context's mask at 144 and at 152 whether it is set (1),
-  delivered by crt after a handler's return (2, raised again: 3) (§44.10, S1)."
+  delivered by crt after a handler's return (2, raised again: 3) (§44.10, S1); in a program that calls sigaltstack, at 4896 and 4904 the handlers' stack and its
+  size, 0 none (§44.14)."
   [crop p sig sys t-fn d-fn & [sigt]]
   (let [{:keys [number args result stack]} (machines crop) {:keys [act]} (signal-machines crop)
         offset (:offset p) cell (fn [x] (list 'adds '(g 0) (list 'i (get offset x)) 1))
@@ -511,6 +513,12 @@
         hole (fn [a n k] (eff (list 'call (list 'fnref (get (:fn p) :holes)) [(list 'ai a) (list 'ai (list 'i n)) (list 'ai (list 'i k)) (list 'ai (:table p))])))
         tab (fn [sig-expr] (list 'adds (s 96) sig-expr 32))
         ;; on with the signals kept, unless a handler was left (§44.14)
+        ;; the handlers' own stack, as Linux keeps it: whether the program is on it is asked of its stack pointer, no flag says it
+        alt? (:alt-stack p) alt-sp (ld (s 4896)) alt-size (ld (s 4904))
+        on-alt (fn [x] (if (= flat/*mutant* :alt-kept-on) (list 'cmp "ne" "u64" (ld (s 4912)) '(i 0))
+                         (u64 "and" (list 'cmp "gt" "u64" x alt-sp) (list 'cmp "le" "u64" (u64 "sub" x alt-sp) alt-size))))
+        alt-flags (fn [x] (list 'if (list 'cmp "eq" "u64" alt-size '(i 0)) '(i 2) (on-alt x)))
+        alt-asked (list 'cmp "ne" "u64" (list 'if (u64 "and" '(il 3) (list 'i (:onstack sig-flags))) alt-size '(i 0)) '(i 0))
         stays (fn [c] (if (:leaves p) (u64 "and" c (list 'cmp "eq" "u64" (ld (cell :left)) '(i 0))) c))
         arg #(ld (cell (nth args %)))
         tramp (list 'fa t-fn)
@@ -603,7 +611,14 @@
                                (when-do (list 'cmp "eq" "u64" (u64 "and" '(il 3) (list 'i (:restorer sig-flags))) '(i 0))
                                         (if (= crop :asm-amd64) (trap-why "a handler with no restorer, which Linux does not run on x86-64") (eff '(is 4 (i 0))))))
                              (eff (list 'is 6 (ld (cell stack))))]
+                            ;; SA_ONSTACK: from the top of the handlers' stack, unless the program is on it (Linux's sigsp; amd64's leaves no red zone there)
+                            (when alt? [(when-do (u64 "and" alt-asked (list 'lnot (on-alt '(il 6)))) (eff (list 'is 6 (u64 "add" (u64 "add" alt-sp alt-size) (if (= crop :asm-amd64) '(i 128) '(i 0))))))])
                             make
+                            (when alt? [(when-do (u64 "and" (u64 "or" alt-asked (on-alt (ld (cell stack)))) (list 'lnot (u64 "and" (list 'cmp "gt" "u64" '(il 7) alt-sp) (list 'cmp "le" "u64" (u64 "sub" '(il 7) alt-sp) alt-size))))
+                                                 (trap-why "a signal's frame for which the handlers' own stack has no room"))
+                                        ;; uc_stack: ss_sp, ss_flags, ss_size
+                                        (st (plus '(il 8) 16) alt-sp) (st (plus '(il 8) 24) (alt-flags (ld (cell stack)))) (st (plus '(il 8) 32) alt-size)
+                                        (if (= flat/*mutant* :alt-kept-on) (when-do alt-asked (st (s 4912) '(i 1))) '(do []))])
                             ;; the siginfo: riscv64's always, the others' under SA_SIGINFO alone (arm64's setup_rt_frame, x86's line 193), else 0
                             [(if (= crop :asm-riscv64) (cp (plus '(il 9) 0) (plus '(il 0) 8) 128)
                                (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 3) (list 'i (:siginfo sig-flags))) '(i 0)) (cp (plus '(il 9) 0) (plus '(il 0) 8) 128)))
@@ -636,6 +651,10 @@
                              (cp '(g 0) '(fp 0) size)
                              (st (cell :resv-size) (if (= flat/*mutant* :signal-resv-kept) '(il 10) '(i 0)))]
                             back
+                            ;; the context's uc_stack is the handlers' again, unless the program was on it (restore_altstack)
+                            (when alt? [(if (= flat/*mutant* :alt-kept-on) (st (s 4912) '(i 0)) '(do []))
+                                        (when-do (list 'lnot (on-alt (ld (cell stack))))
+                                                 (st (s 4896) (ld (plus '(il 8) 16))) (st (s 4904) (list 'if (list 'cmp "eq" "u64" (list 'ld "u32" (plus '(il 8) 24)) '(i 2)) '(i 0) (ld (plus '(il 8) 32)))))])
                             ;; the frame is the stack's again: what is read there next is no context
                             (when-not (= flat/*mutant* :holes-outlive) (cons (hole '(il 7) (:size fr) 1) (when (= crop :asm-amd64) [(hole '(il 10) 512 1)])))
                             [(when-do (list 'cmp "ne" "u64" (ld (plus '(il 8) pc)) (ld (cell :pc)))
@@ -656,6 +675,21 @@
      :sigaction
      [(eff (list 'is 8 (ld tail)))
       (when-do '(cmp "eq" "i64" (il 1) (i 15)) (trap-why "rt_sigreturn, which here only a handler's return to its restorer makes"))
+      ;; sigaltstack: Linux's do_sigaltstack, by the machine's stack pointer, which crt does not know
+      (if-not alt? '(do [])
+        (let [answer (fn [n] [(st (cell result) (list 'i n)) '(ret)]) sp (ld (cell stack))]
+          (when-do '(cmp "eq" "i64" (il 1) (i 131))
+                   (eff (list 'is 2 (arg 0))) (eff (list 'is 3 (arg 1))) (eff (list 'is 4 alt-sp)) (eff (list 'is 5 alt-size)) (eff (list 'is 6 (alt-flags sp)))
+                   (when-do '(cmp "ne" "u64" (il 2) (i 0))
+                            (eff (list 'is 7 (list 'ld "u32" (plus '(il 2) 8))))
+                            (when-do (list 'cmp "ne" "u64" (u64 "and" '(il 7) '(i 0x80000000)) '(i 0)) (trap-why "sigaltstack's SS_AUTODISARM"))
+                            (apply when-do (on-alt sp) (answer -1))
+                            (apply when-do '(cmp "gt" "u64" (il 7) (i 2)) (answer -22))
+                            (apply when-do (u64 "and" '(cmp "ne" "u64" (il 7) (i 2)) (list 'cmp "lt" "u64" (ld (plus '(il 2) 16)) (list 'i (second (:alt (signal-machines crop)))))) (answer -12))
+                            (st (s 4896) (list 'if '(cmp "eq" "u64" (il 7) (i 2)) '(i 0) (ld '(il 2))))
+                            (st (s 4904) (list 'if '(cmp "eq" "u64" (il 7) (i 2)) '(i 0) (ld (plus '(il 2) 16)))))
+                   (when-do '(cmp "ne" "u64" (il 3) (i 0)) (hole '(il 3) 24 1) (st '(il 3) '(il 4)) (st (plus '(il 3) 8) '(il 6)) (st (plus '(il 3) 16) '(il 5)))
+                   (st (cell result) '(i 0)) '(ret))))
       (when-do '(cmp "eq" "i64" (il 1) (i 13))
                (eff (list 'is 2 (arg 0))) (eff (list 'is 3 (arg 1))) (eff (list 'is 4 (arg 2))) (eff '(is 7 (i 0)))
                (st (s 2144) '(i 0))
@@ -779,7 +813,7 @@
               p0)
         ;; a program that may make a thread passes the calls of threads on besides (§44.11)
         threads? (:threads p)
-        calls (cond-> calls signals (merge (:calls (signal-machines crop))) threads? (merge (:calls th)))
+        calls (cond-> calls signals (merge (:calls (signal-machines crop))) (and signals (:alt-stack p)) (assoc (first (:alt (signal-machines crop))) 131) threads? (merge (:calls th)))
         ;; where another thread may have run: mach$ecall's entry and its system call's return, the thread's start, the yield (§44.11)
         sw (when threads? (flat/switch-check 0 shared (get (:offset p) :resv-size)))
         ;; the program may change what its memory permits (mprotect): its code's pages, by whole pages
@@ -805,9 +839,9 @@
                  (mapcat (fn [[i s]] [(list 'static i (count (:data s)) 16 1) (list 'data i 0 (asm/hex (:data s)))]) statics)
                  ;; threads (§44.11): the evaluator's __clone, a new thread's start, the yield
                  (when threads? (into [(list 'fn (+ n 5) "__clone") (list 'fn (+ n 6) "mach$thread") (list 'fn (get (:fn p) "yield") "mach$yield")] (thread-codes p sys (+ n 6) sw)))
-                 (when signals [(list 'static sig 4896 16 0) (list 'fn t-fn "mach$signal") (list 'fn d-fn "mach$deliver")])
+                 (when signals [(list 'static sig (if (:alt-stack p) 4928 4896) 16 0) (list 'fn t-fn "mach$signal") (list 'fn d-fn "mach$deliver")])
                  ;; with threads, what of the signals is a thread's own (§44.11): ci's thread-local
-                 (when (and signals threads?) [(list 'static sigt 4896 16 2)])
+                 (when (and signals threads?) [(list 'static sigt (if (:alt-stack p) 4928 4896) 16 2)])
                  (:functions sc)
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
