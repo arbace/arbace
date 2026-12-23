@@ -253,6 +253,8 @@
 
 
 (defn- res-at [span] (get *res* span))
+(def ^:dynamic *trait-scopes* "resolve's traits in scope by form (its *trait-scopes*), or nil" nil)
+(defn- scope-at [form] (when *trait-scopes* (.get ^java.util.IdentityHashMap *trait-scopes* form)))
 
 ;; a path the expansion generated (a derive's) has no resolution: written out from std's crate, its text is the definition's path
 ;; (a builtin derive's $crate, a root-file span with a mark, is core's: the lookup finds no def at another path)
@@ -269,7 +271,7 @@
 
 (defn- lower-path [p]
   (let [segs (fv p :segments)]
-    {:span (span-of p) :res (res-at (span-of p)) :segs (let [r (or (res-at (span-of p)) (written-std-res segs (let [sp (fv p :span)] (if (and (seq? sp) (= 'span (first sp))) (get *mark-crates* (last sp)) "core")))) n (count segs)] (vec (map-indexed (fn [i s] (lower-seg s (when (= i (dec n)) r))) segs)))
+    {:span (span-of p) :scope (scope-at p) :res (res-at (span-of p)) :segs (let [r (or (res-at (span-of p)) (written-std-res segs (let [sp (fv p :span)] (if (and (seq? sp) (= 'span (first sp))) (get *mark-crates* (last sp)) "core")))) n (count segs)] (vec (map-indexed (fn [i s] (lower-seg s (when (= i (dec n)) r))) segs)))
      ;; a path of std's macros: its file names the crate $crate stands for
      :file (let [s (fv p :span)] (when (and (seq? s) (= 'span (first s))) (second s)))
      :krate (let [s (fv p :span)] (when (and (seq? s) (= 'span (first s))) (let [k (get *mark-crates* (last s))] (when (string? k) k))))}))
@@ -525,7 +527,7 @@
       Lit (ex {:kind :lit :lit (lower-lit (second k))})
       Call (ex {:kind :call :func (lower-expr (second k)) :args (mapv lower-expr (nth k 2))})
       MethodCall (let [m (second k)]
-                   (ex {:kind :method :seg (lower-seg (fv m :seg)) :receiver (lower-expr (fv m :receiver)) :args (mapv lower-expr (fv m :args))}))
+                   (ex {:kind :method :scope (scope-at m) :seg (lower-seg (fv m :seg)) :receiver (lower-expr (fv m :receiver)) :args (mapv lower-expr (fv m :args))}))
       Binary (let [[_ op a b] k] (ex {:kind :binary :op (binops (fv op :node)) :lhs (lower-expr a) :rhs (lower-expr b)}))
       Unary (let [[_ op a] k] (ex {:kind :unary :op (case op Deref "*" Not "!" Neg "-") :expr (lower-expr a)}))
       AddrOf (let [[_ bk m a] k] (ex {:kind :addr-of :raw (= 'Raw bk) :mutbl (= 'Mut m) :expr (lower-expr a)}))
@@ -1022,6 +1024,8 @@
       [])))
 
 (defn- vis-of [it] (let [k (fv (fv it :vis) :kind)] (cond (= 'Public k) :pub (= 'Restricted (head k)) :restricted :else nil)))
+(defn- vis-path "The names of a `pub(in PATH)`, `pub(super)`'s (super); nil of another visibility" [it]
+  (let [k (fv (fv it :vis) :kind)] (when (= 'Restricted (head k)) (mapv #(id-name (fv % :ident)) (fv (fv k :path) :segments)))))
 
 (defn- lower-variant-data [d]
   (case (head d)
@@ -1037,7 +1041,7 @@
 (defn- lower-assoc-item [it]
   (with-owner
     (let [k (fv it :kind) sp (span-of it) attrs (lower-attrs (fv it :attrs))
-          base {:node :assoc :span sp :attrs attrs :hir-id (next-id)}]
+          base (cond-> {:node :assoc :span sp :attrs attrs :vis (vis-of it) :hir-id (next-id)} (vis-path it) (assoc :vis-path (vis-path it)))]
       (case (head k)
         Fn (merge base {:kind :fn} (lower-fn (second k)))
         ;; queue 600c: an associated constant's inline consts indexed as a const item's (const_error!'s `const { &..SimpleMessage
@@ -1089,7 +1093,7 @@
                                  :self-ty (lower-ty (fv i :self_ty))
                                  :items (mapv lower-assoc-item (fv i :items))})))
              Trait (let [t (second k)]
-                     (merge base {:kind :trait :ident (id-name (fv t :ident)) :generics (lower-generics (fv t :generics))
+                     (merge base {:kind :trait :uid (scope-at it) :ident (id-name (fv t :ident)) :generics (lower-generics (fv t :generics))
                                   ;; C4 (2026-11-22): `pub const unsafe trait Allocator`: its methods const (rustc's constness of a
                                   ;; const trait's items), as the impl's
                                   :constness (let [c (fv t :constness)] (when (and c (not= 'No c) (not= 'No (head c))) :const))
@@ -1160,8 +1164,9 @@
              :when (some #(= 'Lifetime (fv % :kind)) (fv (nth k 2) :params))]
          (id-name (second k)))))
 
-(defn lower-crate [crate res & [{:keys [file mark-crates std-generics]}]]
+(defn lower-crate [crate res & [{:keys [file mark-crates std-generics trait-scopes]}]]
   (binding [*owners* (atom -1)
+            *trait-scopes* trait-scopes
             *mark-crates* (or mark-crates {})
             *source-file* (or file "main.rs")
             *res* res

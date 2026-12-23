@@ -11,7 +11,6 @@ import (
 
 	"arbace/corebound"
 	"arbace/corepy"
-	"arbace/coreunits"
 	"arbace/coreworlds"
 	"arbace/oi"
 	"arbace/py"
@@ -22,7 +21,7 @@ import (
 // Python's, on one interpreter of pyi's machine; C the flat world.
 type quartet struct {
 	*trio
-	q      *coreunits.Quartet
+	q      joiner
 	py     *coreworlds.Python
 	in     *py.Interp
 	corePy bool
@@ -51,7 +50,7 @@ func openQuartet(path string, coreC bool) (*quartet, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := &quartet{trio: &trio{duo: d}, q: coreunits.NewQuartet(w)}
+	q := &quartet{trio: &trio{duo: d}, q: quartetUnit(w)}
 	d.s, d.o = coreworlds.NewScheme("scheme"), coreworlds.NewOCaml("ocaml")
 	q.newJS()
 	ctl := os.Getenv("CORE_BOUND_CONTROL")
