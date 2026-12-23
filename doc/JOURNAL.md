@@ -2228,3 +2228,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **JavaScript:** `process.on`'s uncaughtException and unhandledRejection listeners are called, with Node's order, statuses and errors; they had been taken and never called. A reader's six cases are cured.
 - **Scheme:** Chez's print-length, print-level, print-vector-length and print-radix were taken and ignored. They are now refused by name where the printer would act on them, and only there: `display` and `format`'s ~a print in full under the three limits, as Chez does. A program that imports (rnrs) and (chezscheme) together sees one `write`; printing with nothing set costs what it did. Two readings by non-authors, their six findings cured.
 - **Owed at the final proofs:** Rust's UI test abi-sysv64-arg-passing, which should pass now and lose its class (ci-param-width).
+
+## 2026-12-23 17:01 UTC: C: one symbol defined in several files, by the linker's rule; decimal constants; the headers a compiler provides (c-real-1223)
+
+- **The fault:** a program of several files whose names collide ran with whichever definition ci met. Of 49 cases held to gcc 30 were wrong before: a weak definition beside a strong one, a tentative one beside an initialized one, an alias of a definition that lost, a program's own function under one of musl's names.
+- **Now the linker's rule, that of a static link with musl's archive** (a decision built as recommended, not the user's): a strong definition wins over a weak one wherever it stands; a unit of musl's counts only as a static link would pull it in; an alias keeps its own file's definition; two strong ones are refused by name with both files. `int optind;` beside a call of getopt is refused, as gcc -static refuses it.
+- **Beside it:** decimal constants fold in their own format, a decimal NaN is unordered, and a run program for each header that a compiler provides.
+- **Read by a non-author:** three findings cured; 116 programs held to gcc -static. 130 link cases compiled ahead of time are equal to gcc's.
+- **Lua 5.4** (c-real-2-1223, in work) is byte for byte gcc's on ci, its Go, the core's Go, the flat evaluator, the native image and the amd64 executable.
+- **Owed at the final proofs:** C++'s essential check and Rust's own programs with this link (their runtimes are built once, at the final head).
