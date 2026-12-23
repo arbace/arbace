@@ -1501,3 +1501,13 @@ The program of five managed languages and C (quintet: Scheme, OCaml, JavaScript,
 - The closure of what the managed targets load is held by core-inputs-test, whose step names the group :managedc now.
 
 On the Mac at 071fef078 and here, on amd64, at the merge: bound-build --compiled rc 0, bound-sample quintet compiled rc 0, 111 checks, 0 failed. Owed: generated-check, the steps core-bound-compiled and core-bound-worlds. Decisions CR8-J20 to J24 are built as recommended, not ruled.
+
+## 2026-12-23 04:17 UTC: arm64's exclusive pairs are judged on the processor (crs23-a8b-1223)
+
+A load-exclusive and its store-exclusive now run as one block on an arm64 processor and by the meaning table, in nine kinds of what stands between them (nothing, CLREX, no load before, the store twice, a load, a write outside the reservation's block, and three writes inside it); each kind's outcome is pinned apart from the processor (doc/core/SPEC.md §47.7). 432 blocks, 0 differ; asm-flat-arm64 25 of 25; the whole table 557 records, 0 differ, 46 controls, on the Mac.
+
+- What the architecture leaves to an implementation is refused by name: a store-exclusive to another address or of another size than its load's, and one after a plain write in the reservation's 2 KB block, the largest granule. The first rule refused only a write to the marked bytes; a non-author review showed this processor clearing the monitor for a write 8 bytes away. The alternative, refusing any write between, was not needed.
+- The review also found two kinds that no mutant could fail; the pins are the cure.
+- RISC-V's reserved rounding modes 5, 6 and 7 are illegal, held by five programs.
+
+At the merge on amd64: asm-fp-sample 44, asm-sample 251, 0 failed. Owed: asm-arm64-meaning whole at the final head, on arm64. Decisions CRS23-A8-B18 to B21 are built as recommended, not ruled.
