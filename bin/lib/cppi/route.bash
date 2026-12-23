@@ -18,10 +18,11 @@ cppi_route_modelled() { # cppi_route_modelled ARGS: 0 when every option of ARGS 
   done
   return 0
 }
-# c-options-cpp-1223 (main's rulings 4-6, built as recommended, not ruled by the user): the options the run route refuses by
+# c-options-cpp-1223 (main's rulings 4-6 and the four drops, built as recommended, not ruled by the user): the options the run route refuses by
 # name, whatever CPPI_ROUTE: neither our route nor clang's is given the program, its row `option-refused OPTION: WHY`
 # (arbace.cpp.check's ir-row; test/cpp/divergences.edn's permissive and option-refused). ARGS reach here through cppi_opts
-# (bin/lib/cppi/lists.bash), which gives an -fabi-version=, an -fabi-compat-version= or an -O level only when it is refused.
+# (bin/lib/cppi/lists.bash), which gives an -fabi-version=, an -fabi-compat-version=, an -O level, -f(no-)range-for-ext-temps and
+# -fstrong-eval-order's spellings only when they are refused (not the default).
 # The allow-list's C++ column says the same of our own route (arbace.repr.c.host/option-rules).
 cppi_run_refusal() { # cppi_run_refusal ARGS PATH: the first refused option's `OPTION: WHY`, nothing when none
   local o p=$2
@@ -33,6 +34,10 @@ cppi_run_refusal() { # cppi_run_refusal ARGS PATH: the first refused option's `O
       -fnew-ttp-matching|-fno-new-ttp-matching) echo "$o: which template template arguments match (P0522R0) chosen by hand, a change of meaning the run route does not model"; return ;;
       -fno-implicit-templates) echo "$o: no implicit instantiation of the templates a program uses, which may then not link"; return ;;
       -O|-O[0-9]*|-Os|-Og|-Oz|-Ofast) echo "$o: the program names __OPTIMIZE__ or __NO_INLINE__, whose value its -O level sets, and the run judges at -O0"; return ;;
+      -funsigned-bitfields|-fno-signed-bitfields) echo "$o: plain bit-fields unsigned, a layout other than x86-64's psABI (C's table refuses it, :layout)"; return ;;
+      -frange-for-ext-temps|-fno-range-for-ext-temps) echo "$o: the range-based for's temporaries' lifetime other than the standard's default (on from C++23: c-family/c-opts.cc)"; return ;;
+      -fstrong-eval-order|-fno-strong-eval-order|-fstrong-eval-order=*) echo "$o: an evaluation order other than the standard's default (all from C++17, some before: c-family/c-opts.cc)"; return ;;
+      -fsanitize*|-fno-sanitize*) echo "$o: instrumentation the program does not call (C's table, :instr): a run with no report is not the test the option asks for"; return ;;
       -fno-threadsafe-statics)
         if grep -q -E '<thread>|<future>|pthread|std::(j?thread|async)' "$p"; then
           echo "$o: local statics initialised without a guard in a program that starts threads"; return

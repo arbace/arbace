@@ -46,6 +46,21 @@ c compat13.C '// { dg-options "-fabi-compat-version=13" }'
 c opt.C '// { dg-options "-O2 -fno-inline" }' '#if ! __NO_INLINE__' '#endif'
 c optplain.C '// { dg-options "-O2" }'
 c opt0.C '// { dg-options "-O2 -O0" }' '#if __OPTIMIZE__' '#endif'
+# main's second rulings: the four drops (-funsigned-bitfields, -f(no-)range-for-ext-temps, -fstrong-eval-order, -fsanitize=)
+c ubf.C '// { dg-options "-funsigned-bitfields" }'
+c sbf.C '// { dg-options "-fsigned-bitfields -fno-unsigned-bitfields" }'
+{ echo '// { dg-do run { target c++23 } }'; echo '// { dg-additional-options "-frange-for-ext-temps" }'; echo 'int main () {}'; } > "$g/rfe23.C"
+c rfe17.C '// { dg-additional-options "-frange-for-ext-temps" }'
+{ echo '// { dg-do run { target c++23 } }'; echo '// { dg-additional-options "-fno-range-for-ext-temps" }'; echo 'int main () {}'; } > "$g/nrfe23.C"
+c nrfe17.C '// { dg-additional-options "-frange-for-ext-temps -fno-range-for-ext-temps" }'
+c seo17.C '// { dg-options "-fstrong-eval-order" }'
+c seo14.C '// { dg-options "-std=c++14 -fstrong-eval-order" }'
+c seoall14.C '// { dg-options "-std=c++14 -fstrong-eval-order=all" }'
+c nseo.C '// { dg-options "-fno-strong-eval-order" }'
+c seosome14.C '// { dg-options "-std=c++14 -fstrong-eval-order=some" }'
+c seosome17.C '// { dg-options "-fstrong-eval-order=some" }'
+c seolast.C '// { dg-options "-fstrong-eval-order=none -fstrong-eval-order" }'
+c san.C '// { dg-options "-fsanitize=undefined -fno-sanitize-recover=undefined -w" }'
 want() { # NAME STD ARGS
   local got; got=$(awk -F'\t' -v i="gxx-dg-run/$1" '$1 == i { print $2 "|" $3 }' "$t/gxx.tsv")
   [ "$got" = "$2|$3" ] && ok "run list: $1: $2 [$3]" || no "run list: $1: [$got], want [$2|$3]"
@@ -73,6 +88,20 @@ if ( run_list_gxxdg ) > "$t/gxx.tsv" 2> "$t/gxx.err"; then
   want opt.C gnu++17 "-O2 "
   want optplain.C gnu++17 ""
   want opt0.C gnu++17 ""
+  want ubf.C gnu++17 "-funsigned-bitfields "
+  want sbf.C gnu++17 ""
+  want rfe23.C gnu++23 ""
+  want rfe17.C gnu++17 "-frange-for-ext-temps "
+  want nrfe23.C gnu++23 "-fno-range-for-ext-temps "
+  want nrfe17.C gnu++17 ""
+  want seo17.C gnu++17 ""
+  want seo14.C c++14 "-fstrong-eval-order "
+  want seoall14.C c++14 "-fstrong-eval-order=all "
+  want nseo.C gnu++17 "-fno-strong-eval-order "
+  want seosome14.C c++14 ""
+  want seosome17.C gnu++17 "-fstrong-eval-order=some "
+  want seolast.C gnu++17 ""
+  want san.C gnu++17 "-fsanitize=undefined -fno-sanitize-recover=undefined "
 else
   no "run list: the planted tree failed: $(cat "$t/gxx.err")"
 fi
@@ -115,6 +144,13 @@ refusal "-O2 " "$t/plain.C" '^-O2: '
 refusal "-fno-threadsafe-statics " "$t/threads.C" '^-fno-threadsafe-statics: '
 refusal "-fno-threadsafe-statics " "$t/plain.C" ''
 refusal "-DX=1 -fno-exceptions -fstrict-enums -fno-rtti -faligned-new " "$t/plain.C" ''
+refusal "-funsigned-bitfields " "$t/plain.C" '^-funsigned-bitfields: '
+refusal "-frange-for-ext-temps " "$t/plain.C" '^-frange-for-ext-temps: '
+refusal "-fno-range-for-ext-temps " "$t/plain.C" '^-fno-range-for-ext-temps: '
+refusal "-fstrong-eval-order=some " "$t/plain.C" '^-fstrong-eval-order=some: '
+refusal "-fno-strong-eval-order " "$t/plain.C" '^-fno-strong-eval-order: '
+refusal "-DX -fsanitize=undefined " "$t/plain.C" '^-fsanitize=undefined: '
+refusal "-fno-sanitize-recover=undefined " "$t/plain.C" '^-fno-sanitize-recover=undefined: '
 
 # ---- run-judge: a refused program's row and its class
 mkdir -p "$t/j/gxx-dg-run" "$t/j/files/gxx-dg-run/eh/spec5.C" "$t/j/files/gxx-dg-run/abi/m.C"

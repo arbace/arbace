@@ -47,26 +47,50 @@ cppi_extract() {
 }
 
 # the options a test's directives give both compilers (the modelled ones), in their order, each followed by one space (the IR
-# records' keys hold ARGS as written). c-options-cpp-1223 (main's rulings 4 and 5, built as recommended, not ruled by the user):
-# and the ones the run route refuses by name (bin/lib/route.bash's cppi_run_refusal), so that the refusal names them:
+# records' keys hold ARGS as written). c-options-cpp-1223 (main's rulings, built as recommended, not ruled by the user): and the
+# ones the run route refuses by name (bin/lib/cppi/route.bash's cppi_run_refusal), so that the refusal names them:
 # -fpermissive; an -fabi-version= other than g++ 15.2's default (c-family/c-opts.cc: latest_abi_version and default_abi_version
 # 20, 0 the latest, a larger one warned of and 20 used) and an -fabi-compat-version= other than its default 13
 # (abi_compat_default); the last -O level other than -O0 of a program PATH whose text names __OPTIMIZE__ or __NO_INLINE__
-# (neither side is given an -O level: the judge's -O0 is C's rule, so such a program's own text is not the one its test meant).
-# The default ABI's spellings are taken, left out (a300's D4: what changes nothing ci computes is not given).
-cppi_opts() { # cppi_opts [PATH] < OPTIONS
-  local p=${1:-} o out="" lasto="" i=0 at=-1 n
+# (neither side is given an -O level: the judge's -O0 is C's rule, so such a program's own text is not the one its test meant);
+# -funsigned-bitfields and -fno-signed-bitfields (C's table refuses them for C++, :layout); every -f(no-)sanitize spelling (C's
+# table, :instr: a run with no report is not the test the option asks for); the last of -frange-for-ext-temps and
+# -fno-range-for-ext-temps when it is not STD's default (on from C++23, c-opts.cc), and the last of -fstrong-eval-order,
+# -fno-strong-eval-order (none) and -fstrong-eval-order=all|some|none when it is not STD's default (all from C++17, some
+# before: c-opts.cc). What equals the default is taken, left out (a300's D4: what changes nothing ci computes is not given).
+cppi_std_year() { # cppi_std_year STD: its year, C++17's when it names none
+  case $1 in
+    *98|*03) echo 1998 ;; *11|*0x) echo 2011 ;; *14|*1y) echo 2014 ;; *17|*1z) echo 2017 ;; *20|*2a) echo 2020 ;;
+    *23|*2b) echo 2023 ;; *26|*2c) echo 2026 ;; *) echo 2017 ;;
+  esac
+}
+cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
+  local p=${1:-} y o out="" lasto="" i=0 at=-1 n rfe=-1 seo=-1 v
+  y=$(cppi_std_year "${2:-}")
   local -a toks
   read -r -d '' -a toks || true
   for o in ${toks[@]+"${toks[@]}"}; do
-    case $o in -O|-O[0-9]*|-Os|-Og|-Oz|-Ofast) lasto=$o; at=$i ;; esac
+    case $o in
+      -O|-O[0-9]*|-Os|-Og|-Oz|-Ofast) lasto=$o; at=$i ;;
+      -frange-for-ext-temps|-fno-range-for-ext-temps) rfe=$i ;;
+      -fstrong-eval-order|-fno-strong-eval-order|-fstrong-eval-order=*) seo=$i ;;
+    esac
     i=$((i + 1))
   done
   if [ "$lasto" = -O0 ] || [ -z "$p" ] || [ $at -lt 0 ] || ! grep -q -E '__OPTIMIZE|__NO_INLINE__' "$p"; then at=-1; fi
+  if [ $rfe -ge 0 ]; then
+    if [ "${toks[rfe]}" = -frange-for-ext-temps ]; then v=1; else v=0; fi
+    [ $v = $((y >= 2023 ? 1 : 0)) ] && rfe=-1
+  fi
+  if [ $seo -ge 0 ]; then
+    case ${toks[seo]} in -fstrong-eval-order) v=all ;; -fno-strong-eval-order) v=none ;; *) v=${toks[seo]#-fstrong-eval-order=} ;; esac
+    if [ $y -ge 2017 ]; then [ "$v" = all ] && seo=-1; else [ "$v" = some ] && seo=-1; fi
+  fi
   i=0
   for o in ${toks[@]+"${toks[@]}"}; do
     if [[ $o =~ ^-(D|U|f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates)) ]] \
-       || [ "$o" = -fpermissive ] || [ $i = $at ]; then out+="$o "
+       || [[ $o =~ ^-f(no-)?sanitize ]] || [ "$o" = -fpermissive ] || [ "$o" = -funsigned-bitfields ] || [ "$o" = -fno-signed-bitfields ] \
+       || [ $i = $at ] || [ $i = $rfe ] || [ $i = $seo ]; then out+="$o "
     elif [[ $o =~ ^-fabi-version=([0-9]+)$ ]]; then n=$((10#${BASH_REMATCH[1]})); [ $n = 0 ] || [ $n -ge 20 ] || out+="$o "
     elif [[ $o =~ ^-fabi-compat-version=([0-9]+)$ ]]; then [ $((10#${BASH_REMATCH[1]})) = 13 ] || out+="$o "
     fi
@@ -94,9 +118,9 @@ cppi_dg_rows() { # cppi_dg_rows PREFIX < ID STD PATH lines
   atoms=$(cppi_dg_atoms)
   while IFS=$'\037' read -r id s0 f0 s1 f1 words p; do
     if [ "$id" = ERROR ]; then echo "cppi: $s0: $f0" >&2; st=1; continue; fi
-    a0=$(printf '%s' "$f0" | cppi_opts "$p")
+    a0=$(printf '%s' "$f0" | cppi_opts "$p" "$s0")
     if [ -n "$words" ]; then
-      a1=$(printf '%s' "$f1" | cppi_opts "$p")
+      a1=$(printf '%s' "$f1" | cppi_opts "$p" "$s1")
       if [ "$a0|$s0" != "$a1|$s1" ]; then
         echo "cppi: $id: a dg-options or dg-additional-options directive whose selector names $words, which test/cpp/dg-targets.edn and test/c/dg-targets.edn do not decide, changes its options ([$s0 $a0] or [$s1 $a1])" >&2
         st=1; continue
