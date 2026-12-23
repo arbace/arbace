@@ -1852,7 +1852,13 @@
                    ;; (cpp-rt-own: the code generator's too, its template signatures' `_Tp _Class::*`: std::mem_fn(&stat_type::st_nlink),
                    ;; fs_ops.cc's hard_link_count, "mem_fn does not deduce"; mangled M <template-param>, abi's)
                    {:k :mptr :cls (if (= :tparam (:k c)) c (:id c)) :to u})
-      cpp/global (binding [] (resolve-type-form (loop [s scope] (if (:parent s) (recur (:parent s)) s)) (second f)))
+      ;; (cpp-shared-ptr-1223: the leading :: is the first name's alone ([basic.lookup.qual.general]/1): the arguments of `::n::bag<V>` are
+      ;; names of the scope it is written in. They had been looked up in the global one, V unknown, and the template dropped out)
+      cpp/global (let [root (loop [s scope] (if (:parent s) (recur (:parent s)) s))
+                       rooted (fn rooted [x]
+                                (cond (and (seq? x) (= '<> (first x)) (symbol? (second x))) (list* '<> {:name (second x) :root root} (nnext x))
+                                      (and (seq? x) (= 'cpp/scope (first x))) (when-let [y (rooted (second x))] (list* 'cpp/scope y (nnext x)))))]
+                   (if-let [x (rooted (second f))] (resolve-type-form scope x) (resolve-type-form root (second f))))
       (fail :type "type form " (pr-str f)))
     :else (fail :type "type form " (pr-str f))))
 
@@ -14451,7 +14457,11 @@
 
 (defn- assign-node [ctx l r]
   (cond
-    (abi/class? (abi/unq (:ty l))) (right-first (operator-call ctx "=" [l r]))
+    ;; (cpp-shared-ptr-1223, the code generator: no built-in assignment of a class ([over.built]), so none viable is an error. The nil of
+    ;; "the built-in operator then" had counted as an answer: is_assignable<unique_ptr<B> &, D *> true, whose
+    ;; constructor is explicit, and any requirement's `t = u`; a statement's was refused as an "rvalue" of no name)
+    (abi/class? (abi/unq (:ty l))) (or (right-first (operator-call ctx "=" [l r]))
+                                       (when-not (checking?) (fail :assign "no viable operator= of " (:name (abi/cls (class-id (:ty l)))) " from " (pr-str (select-keys (:ty r) [:k :n :id :to])))))
     :else (do (when-not (lv? l) (fail :assign "assignment to an rvalue"))
               (when (and *in-requirement* (not (checking?)) (:c (:ty l))) (fail :assign "assignment of a const object"))
               ;; (queue 602, the checker: [expr.assign]/1, a built-in assignment's left operand a modifiable lvalue: an xvalue
@@ -17468,8 +17478,9 @@
         qt (str (or tr "auto") " (" (str/join ", " (map #(get-in % [:type :qualType]) pn)) ")" (when-not mutable " const"))
         pattern (cond-> {:kind "CXXMethodDecl" :name "operator()" :type {:qualType qt} :inline true
                          :inner (conj (vec (map #(dissoc % :_inv :_invpack :_invtc) pn)) body) :_b (:_b n)}
-                  ;; (cpp-tpl2, the checker: its trailing requires-clause, the parser's :_glam :trc)
-                  (and (checking?) (:trc glam)) (assoc :trailingRequiresClause (:trc glam))
+                  ;; (cpp-tpl2, the checker: its trailing requires-clause, the parser's :_glam :trc; cpp-shared-ptr-1223: the code
+                  ;; generator's too, which had dropped both clauses without a word)
+                  (:trc glam) (assoc :trailingRequiresClause (:trc glam))
                   tr-loc (assoc :_tr-loc tr-loc))
         encl-f (when (:fn-id ctx) (fnd (:fn-id ctx)))
         inline? (boolean (and encl-f (:inline encl-f) (not (:internal encl-f))))
@@ -17487,7 +17498,7 @@
         _ (let [h (or (:declare @hooks) (fail :generic-lambda "a generic lambda without templates"))]
             (h cs (cond-> {:kind "FunctionTemplateDecl" :name "operator()" :inner (conj tps pattern) :_b (:_b n)}
                     ;; (cpp-tpl2, the checker: its template-head's requires-clause, the parser's :_glam :rc)
-                    (and (checking?) (:rc glam)) (assoc :requiresClause (:rc glam)))))
+                    (:rc glam) (assoc :requiresClause (:rc glam)))))
         tid (some #(when (= :tmpl (:e %)) (:id %)) (.get ^java.util.HashMap (:names cs) "operator()"))
         _ (when-not tid (fail :generic-lambda "the call operator template not declared"))
         ;; clang names a closure Ul<the parameters, the template's own>E_ in an inline function's body
