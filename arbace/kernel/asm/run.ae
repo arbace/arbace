@@ -200,6 +200,10 @@
       [(k/print-unit (c/raise commands (str nm ".nodes") {:crop :c :nodes nm})) records])
     (catch arbace.lang.ExceptionInfo e (if-let [c (:asm/class (ex-data e))] {:refused (name c) :why (.getMessage e)} (throw e)))))
 
+(defn- lowered-or-crash "`lowered`, a failure of the lowering's own its result too: the class crash, the exception's text." [crop table file]
+  (try (lowered crop table file)
+       (catch Exception e {:refused "crash" :why (str/replace (str e) #"\s+" " ")})))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the judge
 
@@ -394,7 +398,7 @@
   record state CROP FILE FUNCTION ... | record values FILE: a machine's output as a record's text
   census ROOT WORK CROP LIST OUT: `census`' rows in the file OUT, the counts printed
   units ROOT CROP LIST OUT: each executable of LIST (NAME<tab>FILE) lowered to OUT/NAME.core, a line a program in OUT/units.tsv: NAME,
-  lowered or refused, the class, why."
+  lowered or refused, the class (crash, a failure of the lowering's own), why."
   [& [verb a b c d e :as args]]
   (case verb
     "check" (let [rs (doall (check a b c d (not= e "all"))) bad (filter second rs) recs (into #{} (mapcat #(nth % 2)) rs)
@@ -416,10 +420,11 @@
                (doseq [[k c] (sort-by (fn [[k c]] [(first k) (- (long c)) (str k)]) @n)] (println (str c "\t" (str/join "\t" k))))
                (shutdown-agents))
     "units" (let [isa (asm/isa-of (keyword b)) form (read-string (text (str a "/test/core/mach/" (:arch-dir isa) ".edn")))]
-              (spit (str d "/units.tsv")
-                    (str/join (for [l (str/split-lines (text c)) :when (seq l) :let [[n f] (str/split l #"\t") r (lowered (keyword b) form f)]]
-                                (if (map? r)
-                                  (str n "\trefused\t" (:refused r) "\t" (:why r) "\n")
-                                  (do (spit (str d "/" n ".core") (first r)) (str n "\tlowered\t-\t-\n"))))))
+              (with-open [o (java.io.PrintWriter. (str d "/units.tsv"))]
+                (doseq [l (str/split-lines (text c)) :when (seq l) :let [[n f] (str/split l #"\t") r (lowered-or-crash (keyword b) form f)]]
+                  (.println o ^String (if (map? r)
+                                        (str n "\trefused\t" (:refused r) "\t" (:why r))
+                                        (do (spit (str d "/" n ".core") (first r)) (str n "\tlowered\t-\t-"))))
+                  (.flush o)))
               (shutdown-agents))
     (do (println "usage: arbace.kernel.asm.run check | record | units") (System/exit 2))))
