@@ -312,10 +312,14 @@ lnc() { # NATIVE [IMG] [NO-EVAL]
 }
 must pass "llvm-native control: another output" "" lnc 'echo 2'
 must pass "llvm-native control: a fault's status" "" lnc 'exit 139'
-must pass "llvm-native control: a native fault, flatrun's line" "" lnc 'echo "flatrun: fault: SIGSEGV at 0x10" >&2; exit 139'
-must fail "llvm-native control: a panic of flatrun's" "flatrun itself crashed" lnc 'echo "panic: runtime error: index out of range" >&2; exit 2'
-must fail "llvm-native control: flatrun out of memory" "flatrun itself crashed" lnc 'echo "fatal error: out of memory" >&2; exit 2'
-must fail "llvm-native control: a kill" "flatrun itself crashed" lnc 'exit 137'
+must pass "llvm-native control: a software fault, as ci reports it" "" lnc 'echo "flatrun: fault: SIGSEGV at 0x10" >&2; exit 139'
+must fail "llvm-native control: a panic of flatrun's" "flatrun crashed" lnc 'echo "panic: runtime error: index out of range" >&2; exit 2'
+must fail "llvm-native control: flatrun out of memory" "flatrun crashed" lnc 'echo "fatal error: out of memory" >&2; exit 2'
+must fail "llvm-native control: a kill" "flatrun crashed" lnc 'exit 137'
+# (ad027's second review) a machine fault is no catch, wherever its pc: Go's runtime reports one in the image as one in flatrun
+must fail "llvm-native control: SIGILL" "flatrun crashed" lnc 'echo "SIGILL: illegal instruction" >&2; echo "PC=0x4000a0 m=0 sigcode=2" >&2; exit 2'
+must fail "llvm-native control: a SIGSEGV, fatal error: fault" "flatrun crashed" lnc 'printf "unexpected fault address 0x7f0000001000\nfatal error: fault\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x7f0000001000 pc=0x7f0000000010]\n" >&2; exit 2'
+must fail "llvm-native control: SIGTRAP" "flatrun crashed" lnc 'echo "SIGTRAP: trace trap" >&2; exit 2'
 must fail "llvm-native control: the evaluator's output" "not caught" lnc 'echo 1'
 must fail "llvm-native control: a time limit" "did not end by itself" lnc 'exit 124'
 must fail "llvm-native control: a driver that did not start" "did not end by itself" lnc 'exit 127'
