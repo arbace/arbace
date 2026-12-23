@@ -40,12 +40,17 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; numbers: a word whose operands are all numbers is one
 
-(defn norm "The integer V as type T holds it, a 64-bit number (u64's upper half negative, as a register's bits are)." [t v]
+(defn norm
+  "The integer V as type T holds it, a 64-bit number (u64's upper half negative, as a register's bits are); of 128 bits, its bits, not negative,
+  as a u128 cell holds them (§47.8: casp's compare took the lower 64 here)."
+  [t v]
   (let [[w s] (types t) m (.shiftLeft BigInteger/ONE (int w)) v (.mod (biginteger v) m)]
-    (.longValue ^BigInteger (if (and s (.testBit v (dec (int w)))) (.subtract v m) v))))
+    (if (= 128 (long w)) v (.longValue ^BigInteger (if (and s (.testBit v (dec (int w)))) (.subtract v m) v)))))
 (defn- exact "V as the number T means by it." ^BigInteger [t v]
   (let [[w s] (types t) n (biginteger (norm t v))]
-    (if (and (not s) (= w 64) (neg? (.signum n))) (.add n (.shiftLeft BigInteger/ONE 64)) n)))
+    (cond (and (not s) (= w 64) (neg? (.signum n))) (.add n (.shiftLeft BigInteger/ONE 64))
+          (and s (= w 128) (.testBit n 127)) (.subtract n (.shiftLeft BigInteger/ONE 128))
+          :else n)))
 
 (defn- fold [w t args]
   (when (and (every? integer? args) (< (long (first (types t))) 128))
@@ -545,7 +550,7 @@
                                 (met! kind src (case kind
                                                  (:if :cmp :flag) (not (zero? (long v)))
                                                  :amount (zero? (long (second vs)))
-                                                 :zero (zero? (long (norm t (first vs))))
+                                                 :zero (zero? (norm t (first vs)))
                                                  :sign (neg? (long v))
                                                  :least (= (norm t (first vs)) (norm t (bit-shift-left 1 (dec (long (first (types t)))))))))
                                 v)
@@ -574,10 +579,11 @@
                              (case w
                                rmw (let [old (fetch st t (ev st p))]
                                      (when ('#{max min} x) (met! :rmw (str "(rmw " x " " t ")") (= old (extreme x t old (ev st n)))))
-                                     (assoc-in (store st t (ev st p) (case x xchg (ev st n) (max min) (extreme x t old (ev st n)) (fold x t [old (ev st n)]))) [:tmp (second a)] old))
+                                     (assoc-in (store st t (ev st p) (case x xchg (ev st n) (max min) (extreme x t old (ev st n))
+                                                                    (if (= 128 (long (first (types t)))) (wide-fold x t old (ev st n)) (fold x t [old (ev st n)])))) [:tmp (second a)] old))
                                cas (let [[_ t _ p e n] b old (fetch st t (ev st p))
-                                         ;; compared at the type's width: 128 bits (casp's, §47.8) as fetch gives them, not norm's 64
-                                         e (if (= 128 (long (first (types t)))) (.mod (biginteger (ev st e)) ^BigInteger two128) (norm t (ev st e)))
+                                         ;; compared at the type's width: norm keeps 128 bits whole (casp's, §47.8)
+                                         e (norm t (ev st e))
                                          _ (met! :cas (str "(cas " t ")") (= old e))]
                                      (assoc-in (if (= old e) (store st t (ev st p) (ev st n)) st) [:tmp (second a)] old))
                                (reserve-load reserve-store) (let [[st v] (reserved ev st b)] (assoc-in st [:tmp (second a)] v))
