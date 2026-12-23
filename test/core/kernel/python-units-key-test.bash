@@ -21,9 +21,11 @@ ARBACE_HOST_EXE=$(arbace_host_exe) || exit 2; export ARBACE_HOST_EXE
 files=$(ns_closure_files "$ARBACE_HOST_EXE" "$here" arbace.kernel.python) || exit 2
 r=$T/root
 printf '%s\n' "$files" | while read -r f; do mkdir -p "$r/$(dirname "$f")"; cp "$here/$f" "$r/$f"; done
-mkdir -p "$r/arbace/kernel" "$r/bin/lib/core" "$r/test/core/kernel"; cp "$here/arbace/kernel/haskell.ae" "$r/arbace/kernel/"
+mkdir -p "$r/arbace/kernel" "$r/bin" "$r/test/core/kernel"; cp "$here/arbace/kernel/haskell.ae" "$r/arbace/kernel/"
 touch "$r/VERSION"; mkdir -p "$r/.git"
-cp "$here/bin/lib/core/ns-closure" "$r/bin/lib/core/"; cp "$here/bin/lib/host.bash" "$here/bin/lib/root-guard.bash" "$r/bin/lib/"
+# (bin/lib linked, never written here: the four files copied by name lacked named.bash once python-run sourced it, 665606d539,
+# and every key was empty; a link reads no file the step does not declare)
+ln -s "$here/bin/lib" "$r/bin/lib"
 lib=${PY_KEY_LIB:-$here/bin/lib/core}
 # key S: the store S's key after py_units over an empty list (the store removed and made again when the key moved)
 key() {

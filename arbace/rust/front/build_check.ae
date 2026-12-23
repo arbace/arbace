@@ -15,6 +15,8 @@
 
 (defn- source-file [n]
   (or (some #(let [f (File. (str "test/rust/" % "/" n ".rs"))] (when (.exists f) (.getCanonicalPath f))) ["front" "synthetic" "sample" "eval"])
+      ;; rust-front-diff-1223: bin/rust-front mir-diff's programs, in no directory of the tests
+      (when-let [d (System/getenv "RF_SRC_DIR")] (let [f (File. ^String d (str n ".rs"))] (when (.exists f) (.getCanonicalPath f))))
       ;; RFP45 (a): a UI program of rsi's plan by its file relative to the UI corpus's source root (RF_SRC_ROOT)
       (when-let [r (System/getenv "RF_SRC_ROOT")]
         (when *file-name* (let [f (File. ^String r ^String *file-name*)] (when (.exists f) (.getCanonicalPath f)))))))
@@ -113,8 +115,9 @@
 (def ^:dynamic *virtual-spans*
   "rust-diff-1223: build-run's: the program expanded in the virtual file (expand/*virtual*, core-check's), each macro's output at spans of
   its own. Resolutions, definitions and closures are by span: one macro's two calls had one, and `helper()` in its body, `helper`
-  another function at each call, was the last one's at both. False in the oracles' runs, whose spans are compared with rustc's"
-  false)
+  another function at each call, was the last one's at both. False in the oracles' runs, whose spans are compared with rustc's;
+  bin/rust-front mir-diff's (BUILD_VIRTUAL=1) compare the bodies as build-run has them, but for the closures' spans"
+  (= "1" (System/getenv "BUILD_VIRTUAL")))
 
 (defn with-program
   "The pipeline over one program (the native reader, expansion, resolution, lowering), then F called within
@@ -148,7 +151,7 @@
         rorigin (resolve 'arbace.rust.front.resolve/*origin*)
         _ (with-bindings {rorigin origin} (refuse! ((resolve 'arbace.rust.front.resolve/dup-list) dups) (or *file-name* src-file)))
         res-map (into {} (for [[_ s rs] res] [s rs]))
-        hir (lower/lower-crate crate res-map {:trait-scopes scopes :file src-file :mark-crates @mc :std-generics (lower/load-std-generics std-file)})
+        hir (binding [lower/*fault* tc/*fault*] (lower/lower-crate crate res-map {:trait-scopes scopes :file src-file :mark-crates @mc :std-generics (lower/load-std-generics std-file)}))
         oc (if (contains? *program-opts* :overflow-checks) (boolean (:overflow-checks *program-opts*)) (boolean (re-find #"(?m)^// rf: overflow-checks" src)))]
     (binding [collect/*expansion-span?* (when virtual (fn [sp] (and (= 4 (count sp)) (some? (in-virtual #((ev "virtual-cause") sp))))))
               tc/*root-file* (or *file-name* src-file) build/*root-file* (or *file-name* src-file) build/*expn-sites* @sites
@@ -300,7 +303,8 @@
                                     [nm nil (str (or (:what (ex-data e)) e)) (pr-str (:x (ex-data e)))])))))]
           (binding [build/*unsafety-unit* nil] (then (into (into (into bodies anon) anon-c) inl-c))))))))))
 
-(defn- judge-row [nm w g err detail]
+(defn- judge-row [nm w0 g0 err detail]
+  (let [no-spans (fn [t] (if (and t *virtual-spans*) (str/replace t #"\{closure@[^{}]*\}" "{closure}") t)) w (no-spans w0) g (no-spans g0)]
   (cond err [:refused nm err detail]
         (nil? g) [:not-built nm]
         (= w g) [:equal nm]
@@ -309,7 +313,7 @@
         (= (alloc-ids-normal w) (alloc-ids-normal g)) [:equal-alloc-ids nm]
         (= (strip-allocs w) (strip-allocs g)) [:equal-allocs nm]
         (= (crate-hash-normal w) (crate-hash-normal g)) [:equal-crate-hash nm]
-        :else [:differ nm (first-diff w g)]))
+        :else [:differ nm (first-diff w g)])))
 
 (defn- print-text [b]
   (try (build/print-built b)

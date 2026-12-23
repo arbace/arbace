@@ -30,6 +30,7 @@
 (defn- arg [x i] (when (seq? x) (nth x (inc i) nil)))
 (defn- some-val [x] (when (and (seq? x) (= 'Some (first x))) (second x)))
 (defn- id-name [x] (cond (and (seq? x) (= 'id (first x))) (second x) (string? x) x :else nil))
+(def ^:dynamic *fault* "The planted fault of the controls (typeck's *fault*), else nil" nil)
 (def ^:dynamic *mark-crates* {})    ; our expansion's marks -> the crate $crate stands for, or :derive (arbace.rust.front.expand)
 
 (defn- span-of
@@ -265,16 +266,22 @@
     (when (and (> (count names) 1) (#{"std" "core" "alloc"} (first names)))
       [(list 'def nil (str/join "::" names))])))
 
+;; rust-front-diff-1223: the crate of a path's `$crate`: its span's mark's (*mark-crates*); a span of the virtual file (expand/*virtual*) has
+;; none, its first name has it. `println!`'s `$crate::io::_print` was core's there, and refused
+(defn- mark-crate [p]
+  (let [s (fv p :span) i (fv (first (fv p :segments)) :ident)]
+    (get *mark-crates* (cond (and (seq? s) (= 'span (first s))) (last s) (and (not= *fault* "rf-crate-by-span") (seq? i) (= 'id (first i))) (nth i 2 nil)))))
+
 (defn- lower-seg [s & [res]]
   {:ident (id-name (fv s :ident))
    :args (binding [*seg-res* res] (lower-generic-args (some-val (fv s :args)) (id-name (fv s :ident))))})
 
 (defn- lower-path [p]
   (let [segs (fv p :segments)]
-    {:span (span-of p) :scope (scope-at p) :res (res-at (span-of p)) :segs (let [r (or (res-at (span-of p)) (written-std-res segs (let [sp (fv p :span)] (if (and (seq? sp) (= 'span (first sp))) (get *mark-crates* (last sp)) "core")))) n (count segs)] (vec (map-indexed (fn [i s] (lower-seg s (when (= i (dec n)) r))) segs)))
+    {:span (span-of p) :scope (scope-at p) :res (res-at (span-of p)) :segs (let [r (or (res-at (span-of p)) (written-std-res segs (or (mark-crate p) "core"))) n (count segs)] (vec (map-indexed (fn [i s] (lower-seg s (when (= i (dec n)) r))) segs)))
      ;; a path of std's macros: its file names the crate $crate stands for
      :file (let [s (fv p :span)] (when (and (seq? s) (= 'span (first s))) (second s)))
-     :krate (let [s (fv p :span)] (when (and (seq? s) (= 'span (first s))) (let [k (get *mark-crates* (last s))] (when (string? k) k))))}))
+     :krate (let [k (mark-crate p)] (when (string? k) k))}))
 
 (defn- lang-path [name & [args]] {:segs [{:ident name :args args}] :lang true})
 (defn- lang-path* [names] {:segs (mapv (fn [n] {:ident n}) names) :lang true})
@@ -519,7 +526,14 @@
          (cond-> {:pat (lower-pat (fv p :pat)) :ty (lower-ty (fv p :ty)) :attrs (lower-attrs (fv p :attrs))}
            (= 'CVarArgs (fv (fv p :ty) :kind)) (assoc :c-variadic true)))))
 
-(defn lower-expr [x]
+(declare lower-expr*)
+
+(defn- in-fragment "M, lowered from X, told the macro call it is the output of (expand's of-fragment), for the def collector" [x m]
+  (if-let [n (:rf-fragment (meta x))] (if (number? (:expansion m)) m (assoc m :expansion n)) m))
+
+(defn lower-expr [x] (in-fragment x (lower-expr* x)))
+
+(defn- lower-expr* [x]
   (let [k (fv x :kind) sp (span-of x) attrs (lower-attrs (fv x :attrs))
         ;; RF10: a builtin derive's expression: the derive's path's span (user type annotations' spans)
         dsp (let [s (fv x :span)]
@@ -932,7 +946,13 @@
 
 (declare lower-item)
 
+(declare lower-stmt*)
+
 (defn- lower-stmt [s]
+  ;; (a block's last expression leaves its statement: told itself)
+  (mapv (fn [m] (let [m (in-fragment s m)] (if (map? (:expr m)) (update m :expr #(in-fragment s %)) m))) (lower-stmt* s)))
+
+(defn- lower-stmt* [s]
   (let [k (fv s :kind) sp (span-of s)]
     (case (head k)
       Let (let [l (second k) init (fv l :kind)
@@ -1029,7 +1049,7 @@
   (let [k (fv tree :kind)
         path (into prefix (map lower-seg (fv (fv tree :prefix) :segments)))
         file (or file (let [s (fv (fv tree :prefix) :span)] (when (and (seq? s) (= 'span (first s))) (second s))))
-        krate (let [s (fv (fv tree :prefix) :span)] (when (and (seq? s) (= 'span (first s))) (let [k (get *mark-crates* (last s))] (when (string? k) k))))]
+        krate (let [k (mark-crate (fv tree :prefix))] (when (string? k) k))]
     (case (head k)
       Simple (let [rename (some-val (second k))
                    path (if (= "self" (:ident (peek path))) (pop path) path)]
