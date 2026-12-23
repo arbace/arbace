@@ -32122,27 +32122,32 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   and taken back after it (a call's cost), and the address after the call is kept in the state (`:pc`).
 - **rt_sigaction**: the judge keeps the program's handler, flags, restorer and mask of each signal in a table of its own, and tells crt one handler
   for all, `mach$signal`, by rt_sigaction's struct as crt takes it (riscv64's has no restorer and its mask at 16). The old action is the program's,
-  in its instruction set's struct. `rt_sigprocmask`, `tkill`, `tgkill` and `rt_sigpending` are handed on besides; `rt_sigreturn` itself traps by
+  in its instruction set's struct. `rt_sigprocmask`, `tkill`, `tgkill`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait` and
+  `prlimit64` (for `RLIMIT_SIGPENDING`) are handed on besides; `rt_sigreturn` itself traps by
   name, since only a handler's return to its restorer makes it here.
 - **When**: crt calls `mach$signal` where it delivers (CS11): inside a system call, before its result. `mach$signal` keeps the signal and its
   siginfo, and `mach$ecall` delivers what is kept after the result is in its register (Linux's order: the frame holds the result, and a
   handler's change of it stays). At a synchronous fault there is no context: the lowered code keeps the registers in its frames, not at each
   instruction, so `mach$signal` traps by name there ("a signal at a synchronous fault, whose context the lowered code does not keep").
-- **Several at one call's end** (S1): the signals crt keeps during one of its calls are one batch, which `mach$ecall` delivers after the result in
-  the order crt kept them, then takes off its stack (a handler's own calls deliver only what they keep). crt sets up each frame on top of the
-  last as the kernel does (crt-signals-1223: the lowest dequeued first, the highest kept first), so that order is the order they run in, the highest
-  first. The masks are Linux's: the batch's last frame was set up first, on the mask before the call (B); each frame's context holds B and what
-  the frames set up before it block (their actions' masks and signals but with `SA_NODEFER`); the first to run runs with all of it blocked, and
-  each later one with the mask its predecessor's context gave back, so the mask after the last is B. A signal a frame's mask blocks, which crt
-  delivers only once that handler's call returned, is no frame of the batch: crt's `deliverPending` takes the lowest pending first and
-  sets up each one's own inside it, so a frame of the batch has a lower number than the one before it (the same, where its own mask leaves
-  it unblocked), and one with a higher number came after a return. Linux decides it at that handler's rt_sigreturn, on the mask the context
-  gives back and by the action then: the batch's first raises it again (`kill`, to the process, which has one thread here) once its mask blocks it, and crt delivers it at that
-  return's rt_sigprocmask, or never (rows `sigheld`: the handler adds it to its `uc_sigmask` and it stays pending; `siglater`: it runs after,
-  the first handler's context holding the mask before, Linux's). What a handler's return delivers runs then, before the frames below.
+- **Several at one call's end** (S1; mach-signals-1223): a signal crt hands over is a frame set up, not a handler run. `mach$ecall`'s rt_sigaction tells crt
+  so by its size (`framed-size`, one Linux refuses, so no program's), and crt's `deliver` then does what the kernel does between two frames: it
+  gives `mach$signal` the mask before the frame (its context's), blocks the action's mask and the signal (but with `SA_NODEFER`), makes the action
+  SIG_DFL under `SA_RESETHAND`, and goes on with what is pending and not blocked *then*, as get_signal: a signal a frame blocks stays in crt's queue
+  until a handler's return unblocks it, and its action, a default one too, is the one that stands at that time. `mach$ecall` runs what was kept after the
+  result, the last frame set up first; each is taken off before its rt_sigreturn, whose rt_sigprocmask leaves what it delivers in its place, to
+  run next, before the frames below. Rows `sigtwo`, `sigheld` (the handler adds the signal to its `uc_sigmask` and it stays pending), `siglater`,
+  `sigreset` (the held signal's action has `SA_RESETHAND`: 140 before, crt having reset it when it was noted), `sigdefault` (the held one's action is
+  the default: the program ended before the first handler ran, which nothing said).
+- **The queues** (mach-signals-1223; crt's sigqueue.go, ci's C programs' too: test/c/run/sigqueue-rt.c), Linux's kernel/signal.c: a queue for the
+  process and one for each thread; a standard signal pending in one drops a second there, a real-time one (32 to 64) is queued each time it is sent,
+  with its siginfo (si_code, si_pid, si_uid, si_value) and taken in the order sent. The thread's own queue is taken first, whole, then the process's; in each the
+  synchronous signals, then the lowest number (before, the lowest of both). `RLIMIT_SIGPENDING`: at the limit a real-time signal with a siginfo is
+  refused, `EAGAIN` (rt_sigqueueinfo, tkill); kill's arrives without its siginfo and is only marked, so once; a standard one by tkill loses its siginfo too.
+  Rows `sigqueue` and `siglimit`, on amd64 this processor's own. Named limits: the limit counts this program's signals, where Linux counts all of the
+  user's; it starts unlimited, not at the host's; rt_sigqueueinfo to a child of a C program is ENOSYS; `rt_sigsuspend` is not handed on.
 - **Delivery** (`mach$deliver`): the mask is blocked as the kernel blocks it (the action's mask and the signal but with `SA_NODEFER`; `SA_RESETHAND`
   the handler SIG_DFL again, crt's too, and nothing else: the flags stay as the program gave them, kernel/signal.c's `get_signal` setting only
-  `sa_handler`, so crt is told them without `SA_RESETHAND` and the old action rt_sigaction gives back holds the program's own); the frame is built
+  `sa_handler`), all when the frame is set up, and the action it runs by the one that stood then; the frame is built
   below the stack pointer, what is not written 0; the handler is called through `mach$at` with the instruction set's arguments, and returns to its
   restorer: amd64's must have one (`SA_RESTORER`, as Linux requires), arm64's without one and riscv64's return to the kernel's, which no address of
   the program's is (0 in the link register). The return is rt_sigreturn: the stack pointer must be its frame's; what no cell of the state holds
@@ -32170,9 +32175,9 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
 - **What Linux has there and this machine does not** is a trap by name where it is read ("bytes that have no defined value here are read", §46.9): amd64's eflags, x87's last instruction and
   operand, MXCSR's mask and what stands after the XMM registers; arm64's pstate and FPSR; the siginfo that Linux does not write without `SA_SIGINFO`.
 - **Named limits**: the flags are no cells of the state, and a
-  handler's change of them traps by its name (above), never read back; arm64's FPCR is 0, as no program lowered sets it; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`; no `si_pid`; one raised again after a return, `kill`'s, `SI_USER`); `sigaltstack` by a number not
+  handler's change of them traps by its name (above), never read back; arm64's FPCR is 0, as no program lowered sets it; the siginfo is crt's (`si_signo`, `si_code`, a fault's `si_addr`, `si_pid` and what a sender gave); `sigaltstack` by a number not
   known where it is called traps, any other is the machine's own (§44.14); several signals kept for one call's end run in Linux's order and with its masks (above), but each on a frame of its own from the same stack pointer,
-  where Linux stacks them, and `SA_RESETHAND` applies when each runs, not when all are set up; a handler that leaves by anything but its return or `siglongjmp` (§44.14) for a place that is no entry traps as any jump to no
+  where Linux stacks them; a handler that leaves by anything but its return or `siglongjmp` (§44.14) for a place that is no entry traps as any jump to no
   function's address (a named label is an entry: below).
 - **Precision notes**: a way out of a handler to a named label is no such jump: the program is read as one that jumps through a register, so its
   named labels are entries, and a handler that puts back the stack pointer and the mask itself (rt_sigprocmask) and branches to one runs on as
@@ -32193,7 +32198,8 @@ threads are involved: one thread's state, `clone` still not handed on (§44.9). 
   blocked under `SA_NODEFER` (`:signal-nodefer-ignored`, ends with 6), the context's `uc_sigmask` not read back (`:signal-mask-unread`,
   `sigmask` ends with 3 on arm64, 4 on the others), the old action's mask at the other struct's offset (`:signal-oldact`, `sigreplace` ends
   with 5), two signals of one call's end each set up alone on the mask before them (`:signal-frames-alone`, `sigtwo` ends with 5) and a
-  signal crt delivers after a handler's return set up in its batch (`:signal-later-joins`, `sigheld` ends with 4).
+  signal noted that crt takes for a handler run (`:signal-not-framed`: `sigheld` ends with 3, `sigreset` by the signal, `sigdefault` without its line, and
+  `sigqueue`).
 - **The judge**: a program of the file that its assembler or linker refuses is one failure named with build-tests' class ("not built:
   assemble-error, ..."), the others judged all the same, never the end of `check ... all`; riscv64's `mach-riscv64-noasm`,
   `[:refused "assemble-error" ...]`, holds it.
@@ -32304,16 +32310,13 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
      and `wait4` are passed on by no instruction set's table (`machines`, `threads`, `signal-machines` in run.ae), so each traps as "a system call
      this judge does not pass on"; `fork` and `vfork` (amd64's) trap as "a fork of the process: ci runs one", and a `clone` without CLONE_VM and
      CLONE_THREAD, or with CLONE_VFORK, as "a clone of the process: ci runs one". The rule is crt's, for its C programs.
-  3. A deferred signal (one crt delivers after a handler's return, §44.10's state 2) is raised again at its own thread, never at the process:
-     `rt_tgsigqueueinfo(getpid(), gettid(), sig, its kept siginfo)` (crt's new call 297, Linux's rule: a kernel's, kill's or tkill's si_code to the
-     caller itself alone, else EPERM). A kill would put it in the process's queue, where another thread that does not block it takes it. With
-     threads, what of §44.10's static is a thread's own (whether a system call runs, the stack's end, the batches, the signals kept) is a second
+  3. A signal a handler's mask holds back stays in the queue it was sent to, the thread's own or the process's (since mach-signals-1223, §44.10; before, crt
+     gave it out and it was raised again at its thread by `rt_tgsigqueueinfo`). With
+     threads, what of §44.10's static is a thread's own (whether a system call runs, the stack's end, the signals kept) is a second
      static, ci's thread-local; the actions and rt_sigaction's structs stay the process's. `mach-arm64-threads-sigback` (two threads; the main one
-     tkills itself SIGUSR1 and SIGUSR2, SIGUSR2 deferred: its handler runs on the main thread, gettid's, with SI_TKILL) with the control
-     `:signal-raise-kill` (raised again by kill: ended with 6).
-  4. The raise again keeps the signal's siginfo: its si_code (SI_TKILL, SI_KERNEL, SI_USER) is the kept one, never kill's SI_USER.
-     `mach-arm64-sigtkill` (one thread, both signals by tkill, each handler reads si_code: -6) with `:signal-raise-kill` (ended with 6). crt gives
-     a handler only si_signo, si_code and a fault's si_addr, so the code is all a siginfo carries here; sigqueue's si_value is not passed on.
+     tkills itself SIGUSR1 and SIGUSR2, SIGUSR2 held back: its handler runs on the main thread, gettid's, with SI_TKILL).
+  4. The signal held back keeps its siginfo: its si_code (SI_TKILL, SI_KERNEL, SI_USER).
+     `mach-arm64-sigtkill` (one thread, both signals by tkill, each handler reads si_code: -6).
   5. rt_tgsigqueueinfo's errors in Linux's order (do_rt_tgsigqueueinfo, a51b's reading): a tgid or tid not positive is EINVAL; then, the siginfo
      read, a kernel's, kill's or tkill's si_code to another thread than the caller is EPERM before the thread is looked for; then a tgid not this
      process or a tid not its thread is ESRCH. `mach-arm64-sigqueueinfo` (tid 0: EINVAL; SI_USER to a pid and tid that name nothing: EPERM;
