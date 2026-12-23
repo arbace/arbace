@@ -2653,3 +2653,21 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Run on arm64 at the merged head** (the Mac's report): native-template-meaning 121,252 judged, 0 wrong, 33 of 33 controls; cpp-diff --kept; mlir-flat's emit-sample; the compile check, 77 sources, 0 failed. Two arm64 floor lines renewed by name: complex_add-f32 (a NaN's conversion is a step since op-fcv-1223) and cpp-diff-kept (its unit grew from 152 to 219 lines: calls and returns only).
 - **Not run on amd64 at this head:** native-sample whole, and the floors that this lowers (deep, more): owed once, with native-windows-1223 in.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:08 UTC: Scheme's conditions, reports and number limits written as Chez writes them (scheme-format-1223)
+
+- **What:** si's format has `~?`, `~@?`, `~( ~)` and their flags; errorf and warningf make &format conditions as Chez lists them; read's errors name who, the port and Chez's position; a report runs under the print limits Chez sets; errorf checks its arguments; the library's formatter guards every raise.
+- **Silent or a crash before, cured with rows that fail first:** a formatter that raises (the report's winds were left), an after thunk that raises while the report winds back (a Go panic), a report inside a report (the outer one no longer cut), the report under print-radix and print-vector-length (a Go panic).
+- **Compared** with Chez 10.3.0's own answers on programs the Mac wrote and this host ran (rows sfmt-*.sps, format-indirect, fmt-edges, scheme-exports); a source file with a read error is reported.
+- **Read by a non-author** on the Mac over several rounds (SFF1, SFF2, SFR1, SFW1, SFW2, cured or named), the last at 62ea61b685: it holds.
+- **Open, cured next on scheme-ports-1223:** SFX1: a continuation captured inside a formatter and entered again leaves the rest of that report without handlers; reached only through the private name `$condition-formatter!`. A continuation captured there is one-shot in what the report's text keeps: named.
+- **Run at 62ea61b685** (the Mac's report): ten rows, and three of them compiled ahead of time. **Not run at the merge:** si's whole check, the mats and the compiled rows (owed to the proofs).
+- Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:22 UTC: Self-tests that work on a copy of the checkout run again; two reds of main cured (selftests-copy-1223, one commit of hunt-amd64-1223)
+
+- **The fault class:** 81 self-tests that copy the checkout, or hold an old expectation, were run one at a time; four failed for their own reasons: cppi's runtime-key and pp-shrink (the copy lacked what the root guard and the key read), python-units-key-test (the copy lacked bin/lib's named.bash, so every key was empty: the step core-python-run-sample was red by it), core-cures-test (made-up checkouts without the native floor). fake_runtime wrote a key that was always stale.
+- **core-inventory was red on main:** cx$cxa_thread_atexit, a runtime head since llvm-composed-1223, had no row; the step had never run since.
+- **Read by a non-author** at d84e309bfa: can land; nine mutants over the four tests, each caught; a copy's key equals the checkout's; no expectation bent. One remark: the row of clang's route uses a written list of loaded files, so it proves no real build. The inventory's commit (44d1fa9fae, two lines) was read by the main session.
+- **Not run:** four self-tests that need a compiler (ir-failure, odd-width, stale-levels, stderr-cap), heavy-lock-test, the real copies (the clean run, the seed's), gate-reads-test.
+- **Open:** gate-tests' inputs don't name most drivers that core-cures-test runs, so a change of them leaves an old pass standing: cured next on gate-light-1223.
