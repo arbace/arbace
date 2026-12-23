@@ -523,6 +523,11 @@ scheme-display-1223, built as recommended, not ruled by the user; each golden Ch
   asks only the type and length). Row `si/flvector-type` (Chez's `flvector-probe.sps` less seven lines, below).
 - Named limits. Chez's `read` takes its own lexical syntax on any port, even in an R6RS program; si takes it only in Chez's
   lexical mode, and elsewhere refuses `#vfl(` by its name, `#vfl(...) flvector syntax is not allowed in #!r6rs mode`, as
-  `#vfx(` (row `si/flvector-port-refusal`, its golden si's by design: it holds si's refusal, which Chez does not share). Under
+  `#vfx(` (TestReadChezLexical's row; a program row would need a golden from si, never Chez's). Under
   `print-vector-length` Chez writes `#3vfl(1.0)`; si's printer refuses an fxvector or flvector by the limit's name, as a vector
   and a bytevector (section 13's rule), and carrying the limit is later work.
+
+`utf8->string` (scheme-display-1223): a byte F5 to FF leads no sequence (Unicode 3.9, table 3-7), so it is one U+FFFD and each
+continuation byte after it one more: `61 F5 80 80 80 64` is `a`, four U+FFFD, `d`, as bytevector.ms's refimpl-tests expect of
+Chez; si took F5 to F7 as a four-byte sequence's lead (one U+FFFD). The mat ran once `display-condition` existed; run alone
+with a `syntax-error` of its own, its one failing test was this one (data_test's row `utf8 f5`).
