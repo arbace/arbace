@@ -3,6 +3,7 @@
 # be able to fail). only_filter (roundtrip, lex-check, parse-check) dropped a listed name its corpus's list lacks (the run judged
 # fewer and passed); `records verify` (python-records-verify, the oracle tier) counted a verb's non-zero exit only when its log held
 # one of its markers. only_filter and records' run(), as written, on planted lists and stub verbs; the callers' wiring.
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"

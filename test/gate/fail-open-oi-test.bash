@@ -8,6 +8,7 @@
 #  - their controls: a control whose subject was planned and has no run fails ("control not run"); one outside the plan is left
 # Planted corpus, check.tsv and references, no program run.
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}

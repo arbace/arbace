@@ -5567,3 +5567,20 @@ extracted CPython. On 2026-12-23 no step ran 29 of them. Run again, six failed: 
 Tests: `test/gate/steps-test.bash` runs the whole `bin/gate` in a made-up repository (its own store, Go root and table, stand-ins for the
 builds), a control for each refusal above, and mutants of `bin/gate`, each caught by its control. `test/bin/switches-test.bash`, the full gate's step
 `switches`, holds the written list, with the declared names, to every name the steps' commands use, bin/ requires and the gate exports.
+
+## As built: the light tests in the essential gate (branch `gate-light-1223`, 2026-12-23)
+
+Approved by the user, 2026-12-23. `gate-tests-light` (`bin/gate-tests --light test/core/kernel/run-judging-test.bash`) is an essential step, a chain of
+its own: the tests of `test/gate/` marked `# gate-tests: light`, which plant a fault before the core's and the crops' own judges
+and scripts (`fail-open-*` but ci's and cpp-dg's, `judge-audit`, `control-lists`, `core-kernel-help`), and run-judging-test, until then the
+full step core-run-judging. `gate-tests` runs `--but-light`, so each runs in one step; by hand `bin/gate-tests` runs them all.
+Measured on 2026-12-23 at a load of 33 on 64 cores, under the lock: 134 s with four at once, 5 min 14 s one after another; its largest process 1.22 GiB.
+`core-cures-test` was proposed with them and stays in `gate-tests`: alone it takes more than a minute (82 s).
+
+**A test's names lie in its step's inputs.** `test/gate/test-inputs-test.bash` (in `gate-tests`) reads each test that a step runs, those of `test/gate/`, the
+rows `here` and `untraced` of `test/gate/elsewhere.txt` and every `*-test.bash` a step's command names, for the paths of the checkout in its text,
+and asks the planner whether the step declares each: a rule (`test/gate/test-inputs.ae`, which says what it does not see), not a list, its
+exceptions with their reasons in `test/gate/test-inputs-exceptions.edn`. On its first run five steps besides `gate-tests` lacked a path: `switches`
+(`jdk/`), `pipefail-grep-llvm-rust` (`bin/lib/core/named.bash`), `repr-clojure` (`bin/lib/arbace2026.bash`), `c2j-tests` (`go/arbace/jrt/`,
+`test/core/c2j-core.edn`), `java-runner` (`bin/lib/repr-java/host.bash`, `bin/lib/java26.bash`); `gate-tests` lacked `test/core/bound/` and
+`test/diffcheck/known.edn`. `bin/go-whim test`, which no step ran, is `test/gate/go-whim-test.bash`.

@@ -3,6 +3,7 @@
 # plant below passed the judge as it was; the judge's own code runs, sourced or cut out of its script, over planted rows and
 # stubs of the tools: no tool, no build, seconds. JUDGE_AUDIT_SRC=DIR: another checkout's bin/ judged by the same plants (the
 # base a cure was made on: every "must fail" row passes there).
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd); src=${JUDGE_AUDIT_SRC:-$here}
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"

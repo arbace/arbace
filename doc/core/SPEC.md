@@ -24652,7 +24652,7 @@ a crop's machine; the crop's fragment holds none of them):
 | core-go-run-sample | `bin/core-kernel go-run-sample` | :stage0; seed/goroot-test.sha256 | 2 GiB (1.35) | 103 s |
 | core-python-run-sample | `bin/core-kernel python-run-sample` | :stage0 :go; test/python/corpora.edn | 1.5 GiB (0.76) | 264 s |
 | core-haskell-run-sample | `bin/core-kernel haskell-run-sample` | :stage0 :go; eval-corpora.edn and the STG and native-inputs packs' pins | 2 GiB (1.26) | 133 s |
-| core-run-judging | `test/core/kernel/run-judging-test.bash` | none | 1 GiB (0.01) | 1 s |
+| core-run-judging | `test/core/kernel/run-judging-test.bash`, in the essential step gate-tests-light since gate-light-1223 | none | 1 GiB (0.01) | 1 s |
 
 Measured on this host under strace (bin/gate --audit's tracing, test/gate/audit.awk's reducer), the builds kept (their keys'
 hashing read what a build reads); each trace judged by gate.audit against the step's declared inputs: no undeclared read.
