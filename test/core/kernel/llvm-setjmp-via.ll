@@ -1,4 +1,4 @@
-; setjmp called other than directly on the direct emission (llvm-direct-real-1223, doc/core/SPEC.md §58.1; a reader's SJ2 and
+; setjmp called other than directly on the direct emission (llvm-direct-real-1223, doc/core/SPEC.md §59.1; a reader's SJ2 and
 ; SJ3): through a load of a file-scope object initialized with setjmp (C's `static int (*sj)(jmp_buf) = setjmp;`, mir's
 ; new/setjmp2.c), which C's builder takes for a setjmp statement by its setjmp-aliases rule; and reached by an invoke (a frame
 ; with cleanups). The emitter made a setjmp statement only of a call naming setjmp, so each of these was a plain call and its

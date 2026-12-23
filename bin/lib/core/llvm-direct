@@ -26,6 +26,7 @@ unset DIRECT_EH_MUTANT
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
 . "$root/bin/lib/tools.bash"
+. "$root/bin/lib/core/named.bash" || exit 1
 . "$root/bin/lib/budget-run.bash"   # budget_run: the runs' timeouts (leftovers-1222 row 33)
 cd "$root" || exit 1
 corpora=c-O0,c-O2 only= lw=$root/.tmp/core-kernel/llvm-direct th=${CORE_KERNEL_THREADS:-1} jobs=${CORE_KERNEL_JOBS:-4} rc=0
@@ -43,8 +44,10 @@ export REPR_ASM_TABLE=${REPR_ASM_TABLE:-$root/asm/amd64/table.edn} GOMEMLIMIT=${
 "$root/bin/lib/core/flat-build" --ensure >&2 || exit 1
 rm -rf "${lw:?}"; mkdir -p "$lw"
 "$root/bin/llvmi" modules --corpus "$corpora" "$lw/mods" > "$lw/modules.log" 2>&1 || { cat "$lw/modules.log" >&2; exit 1; }
-if [ -n "$only" ]; then awk -F'\t' 'FILENAME == ARGV[1] { w[$1] = 1; next } ($1 in w)' "$only" "$lw/mods/modules.tsv"
+if [ -n "$only" ]; then named_rows "$only" "$lw/mods/modules.tsv" # read as named_unjudged reads it (judges-named-1223's review, F11)
 else cat "$lw/mods/modules.tsv"; fi > "$lw/modules.tsv"
+# a named run fails each module it did not judge, by its name (judges-named-1223, bin/lib/core/named.bash)
+[ -z "$only" ] || named_unjudged "core.kernel llvm-direct" "$only" <(cut -f1 "$lw/modules.tsv") || exit 1
 t0=$(date +%s)
 (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$lw" "$lw/modules.tsv" "$th") || rc=1
 t1=$(date +%s)
@@ -121,6 +124,10 @@ fx833="llvm-dotted llvm-donothing"
 # queue 837 (§13.11): llvm-uncalled.ll (a function nothing defines, called on no path its run takes, taken by both links under its
 # row of test/c/link-unresolved.edn), on all three sides
 fx833="$fx833 llvm-uncalled"
+# c-static-init-1223 (833-5 (b)): llvm-weak.ll, extern_weak names nothing defines null, on all three; llvm-weak-call.ll and
+# llvm-weak-ptr.ll, an unguarded call of one by its name and through a pointer: each run must end by its words (fx_end)
+fx833="$fx833 llvm-weak"
+fxend="llvm-weak-call llvm-weak-ptr"
 # queue 867 (§13.13): llvm-intrin.ll (frexp, is.fpclass, returnaddress, the saturating add and sub) on ci and the evaluator (the
 # composed path's C builder has no __builtin_frexpf: a finding of 867's report), llvm-va.ll (va_start, va_copy, va_arg, a va_list
 # given to vprintf), llvm-misc.ll (blockaddress and indirectbr, an alias, ptrtoint truncated in a constant, i20, i24 and i40 in
@@ -141,7 +148,7 @@ fx867="$fx867 llvm-setjmp"
 # llvm-direct-real-1223 (the reader's SJ2, SJ3): llvm-setjmp-via.ll (setjmp through a load of a global initialized with it, and
 # by an invoke) on ci and the evaluator
 fx867="$fx867 llvm-setjmp-via"
-for f in llvm-wide llvm-vidx $ehfx $fx833 $fx867 llvm-dl32-ptr llvm-dl-index32 llvm-fp128-const; do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$fx/list.tsv"
+for f in llvm-wide llvm-vidx $ehfx $fx833 $fx867 $fxend llvm-dl32-ptr llvm-dl-index32 llvm-fp128-const; do printf '%s\t%s\n' "$f" "$root/test/core/kernel/$f.ll"; done > "$fx/list.tsv"
 (cd "$root" && arbace_tool -p "$root/test" -m arbace.kernel.llvm.emit direct "$root" "$fx" "$fx/list.tsv" 1) > "$fx/direct.log" 2>&1 || rc=1
 fx_run() { # FIXTURE SIDE EXE ARG...: one run of a fixture, its status, output and error output each judged
   local f=$1 side=$2 st key rec; shift 2
@@ -159,6 +166,21 @@ fx_run() { # FIXTURE SIDE EXE ARG...: one run of a fixture, its status, output a
     echo "   FAIL the fixture $f.ll's run, $side: status $st, error output $(wc -c < "$o.err") bytes, output $(cmp -s "$o.out" "$want" && echo its own || echo "not its own: $(head -c 120 "$o.out" | tr '\n' '|')")${rec:+; the run recorded ${rec#*$'\t'}}"; return 1
   fi
 }
+fx_end() { # FIXTURE SIDE WORDS EXE ARG...: one run of a fixture that must fault, its status SIGSEGV's and its error output's WORDS judged
+  local f=$1 side=$2 words=$3 o=$fx/$1.$2 st; shift 3
+  (cd "$fx" && timeout 60 "$@" > "$o.out" 2> "$o.err" < /dev/null); st=$?
+  if [ $st = 139 ] && grep -qF "fault: $words" "$o.err"; then echo "   ok   the fixture $f.ll's run, $side: ends by its fault, $words"
+  else echo "   FAIL the fixture $f.ll's run, $side: status $st, not the fault \"$words\": $(head -c 200 "$o.err" | tr '\n' '|')"; return 1; fi
+}
+for f in $fxend; do
+  case $f in llvm-weak-call) words="undefined function weak_absent" ;; *) words="call of a non-function at 0x0" ;; esac
+  r=$(awk -F'\t' -v i=$f '$1 == i { print $2 "\t" $4 }' "$fx/direct.tsv" 2>/dev/null)
+  echo "core.kernel llvm-direct: the fixture $f.ll: ${r:-no row}"
+  [ "$r" = "$(printf 'pass\tok')" ] || { grep -v warning "$fx/direct.log" | sed 's/^/   /'; rc=1; }
+  fx_end $f ci "$words" "$flat_exe" --nodes "$fx/nodes/$f.nodes" || rc=1
+  fx_end $f eval "$words" "$flat_exe" "$fx/nodes/$f.core" || rc=1
+  fx_end $f composed "$words" "$flat_exe" --nodes "$fx/composed/$f.nodes" || rc=1
+done
 for f in llvm-wide llvm-vidx $ehfx $fx833 $fx867; do
   r=$(awk -F'\t' -v i=$f '$1 == i { print $2 "\t" $4 }' "$fx/direct.tsv" 2>/dev/null)
   echo "core.kernel llvm-direct: the fixture $f.ll: ${r:-no row}"

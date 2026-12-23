@@ -33,8 +33,9 @@
   (kc/mk-op [] nm [] :attrs attrs :regions (when item-op [(list 'region (kc/mk-block nil [] [item-op]))])))
 
 (def ^:private obj-keys
-  "An object candidate's keys, in the order the builder writes them (pr-str prints an array map in its order)."
-  [:size :align :ro :k :init :def :item])
+  "An object candidate's keys, in the order the builder adds them; from :weak to :cx what its declarations say to the linker, each
+  there only when it holds (c-real-1223); :obj on each of C's, on none of the direct emitters'."
+  [:size :align :ro :k :init :def :weak :obj :tls :common :open :cx :item])
 
 (def ^:private fcand-keys
   "A function candidate's keys; :inline is there only when the builder sets it (queue 869), :unreached only when its code
@@ -44,8 +45,14 @@
   [:k :weak :inline :unreached :item])
 
 (def ^:private optional-keys
-  "The marks a function candidate may lack (an object of no initializer lacks its :item, candidate-op)."
-  #{:inline :unreached})
+  "The marks a candidate may lack, by the order of its keys (an object of no initializer lacks its :item, candidate-op)."
+  {obj-keys #{:weak :obj :tls :common :open :cx} fcand-keys #{:inline :unreached}})
+
+(defn- keyed
+  "The map of the keys order, KEY's value (f KEY), as the builder makes it: key by key, so in its order (an array map's up to eight
+  keys, a hash map's past them: pr-str prints it)."
+  [f order]
+  (reduce (fn [m kk] (assoc m kk (f kk))) {} order))
 
 (def ^:private alias-keys
   "An alias's function candidate's keys (a declaration with the alias attribute: its entity and its target's, no item)."
@@ -55,8 +62,9 @@
   "A candidate's operation. Its keys are the builder's order, :item left out by an object of no initializer (no region then)."
   [nm order m]
   (let [ks (vec (keys m))]
-    (when-not (let [o (vec (remove #(and (optional-keys %) (not (contains? m %))) order))]
-                (or (= ks o) (= ks (vec (remove #{:item} o)))))
+    (when-not (let [o (vec (remove #(and (contains? (optional-keys order) %) (not (contains? m %))) order))
+                    in-order (fn [o] (vec (keys (keyed identity o))))]
+                (or (= ks (in-order o)) (= ks (in-order (remove #{:item} o)))))
       (bad nm ": a candidate's keys " (pr-str ks) ", not " (pr-str order)))
     (when (and (contains? m :item) (not (and (map? (:item m)) (= [:ev :text] (vec (keys (:item m)))))))
       (bad nm ": an item " (pr-str (:item m))))
@@ -64,14 +72,16 @@
 
 (defn fragment-raise
   "A fragment (unit-fragment's data) as a unit: unit.fn-key a function key ([KEY NAME]), unit.static-key a static's spec, unit.cdtor
-  an entry of :cdtors (the unit's constructors and destructors, a key the builder adds only when there are any: queue 870), then
+  an entry of :cdtors (the unit's constructors and destructors, a key the builder adds only when there are any: queue 870), unit.weak-fn
+  the L of a weak function whose address the unit takes (:weak-fns, as :cdtors: null at a link that defines none), then
   unit.object and unit.function each candidate with its item's command raised by CR2; ids in creation order. source: the
   header's :source."
   [fr source]
-  (when-not (and (= [:fns :sts :objs :fcands] (vec (remove #{:cdtors} (keys fr)))) (or (not (contains? fr :cdtors)) (= :cdtors (last (keys fr))))) (bad "a fragment's keys " (pr-str (keys fr))))
+  (when-not (= (vec (keys fr)) (into [:fns :sts :objs :fcands] (filter #(contains? fr %)) [:weak-fns :cdtors])) (bad "a fragment's keys " (pr-str (keys fr))))
   (let [forms (concat (for [[kk n] (:fns fr)] (kc/mk-op [] 'unit.fn-key [] :attrs {:key kk :name n}))
                       (for [s (:sts fr)] (kc/mk-op [] 'unit.static-key [] :attrs {:spec s}))
                       (for [c (:cdtors fr)] (kc/mk-op [] 'unit.cdtor [] :attrs {:spec c}))
+                      (for [l (:weak-fns fr)] (kc/mk-op [] 'unit.weak-fn [] :attrs {:fn l}))
                       (for [o (:objs fr)] (candidate-op 'unit.object obj-keys o))
                       (for [f (:fcands fr)] (candidate-op 'unit.function (if (contains? f :alias) alias-keys fcand-keys) f)))
         [fs n] (k/assign-ids (k/strip-ids (vec forms)) 1)]
@@ -91,16 +101,18 @@
   (let [as (:attrs (k/op-opts op))
         it (item-of op)
         m (dissoc as :ev)
-        order (vec (remove #(and (optional-keys %) (not (contains? m %))) order))]
+        ;; an alias's two entities, their keys in the builder's order (unit-fragment's ent), as read back they are sorted
+        ent (fn [x] (if (map? x) (keyed x (filter #(contains? x %) [:k :name :size :align :err])) x))
+        order (vec (remove #(and (contains? (optional-keys order) %) (not (contains? m %))) order))]
     (when-not (= (set (remove #{:item} order)) (set (keys m)))
       (bad (k/op-name op) " (id " (:id (k/op-opts op)) "): attributes " (pr-str (sort (keys as)))))
-    (apply array-map (mapcat (fn [kk] [kk (if (= kk :item) it (get m kk))]) (if it order (remove #{:item} order))))))
+    (keyed (fn [kk] (case kk :item it (:e :te) (ent (get m kk)) (get m kk))) (if it order (remove #{:item} order)))))
 
 (defn fragment-lower
   "A fragment unit lowered to the builder's fragment: the same data, its maps in the builder's order."
   [{:keys [forms]}]
   (let [by (group-by #(str (k/op-name %)) forms)
-        known #{"unit.fn-key" "unit.static-key" "unit.cdtor" "unit.object" "unit.function"}]
+        known #{"unit.fn-key" "unit.static-key" "unit.cdtor" "unit.weak-fn" "unit.object" "unit.function"}]
     (when-let [o (first (remove #(known (str (k/op-name %))) forms))] (bad "a fragment unit's operation " (k/op-name o)))
     (cond->
      (array-map
@@ -109,6 +121,7 @@
       :objs (vec (for [o (by "unit.object")] (candidate-of o obj-keys)))
       :fcands (vec (for [o (by "unit.function")]
                      (candidate-of o (if (contains? (:attrs (k/op-opts o)) :alias) alias-keys fcand-keys)))))
+      (by "unit.weak-fn") (assoc :weak-fns (vec (for [o (by "unit.weak-fn")] (:fn (:attrs (k/op-opts o))))))
       (by "unit.cdtor") (assoc :cdtors (vec (for [o (by "unit.cdtor")] (:spec (:attrs (k/op-opts o)))))))))
 
 (defn- unit-judge
@@ -302,8 +315,8 @@
           (control! "wide-image" "the composed fragment's long double initializer 0x4000e000000000000000 made 0x4000e000000000000001"
                     #(bar-of back (edit-item wfr "ld" (fn [s] (edit1 s "\"0x4000e000000000000000\"" "\"0x4000e000000000000001\"")))) "object \"ld\": bytes"))))
     ;; (e) queue 833 (SPEC.md §13.11): test/core/kernel/llvm-dotted.ll (after-tag 44), external names C does not take, its bar
-    ;; byte for byte with the composed fragment (both sides keyed by the builder's C name), and its control: the emitted
-    ;; fragment's map from asm names to C names dropped, the bar refuses; test/core/kernel/llvm-undef.ll (after-tag 47), a
+    ;; byte for byte with the composed fragment (both sides keyed by the symbol, C's by the asm label the lowering writes), and its
+    ;; control: one name's label another in the composed fragment, the bar refuses; test/core/kernel/llvm-undef.ll (after-tag 47), a
     ;; function nothing defines, refused by the direct emission's link by name, and no more: its calls of a native and of musl
     ;; resolved (833's review, M1). Their runs are llvm-direct's (llvm-dotted.ll's)
     (let [fid "llvm-dotted" fll (str root "/test/core/kernel/llvm-dotted.ll")
@@ -317,12 +330,18 @@
           [bp bn] (if (and back cfr2) (bar back cfr2 (:layer-keys ctx)) [[(str "no fragment to compare: " (name dv) " " (cut dwhy) " " (cut (:message lc)) (cut (:message tu)))] {}])
           _ (row! "llvm-dotted.ll the bar" (and (= dv :pass) (empty? bp))
                   (if (and (= dv :pass) (empty? bp))
-                    (str (:objects bn) " objects and " (:functions bn) " functions, ti.A, ext.B and f.dot among them, byte for byte with the composed path's, each keyed by its C name")
+                    (str (:objects bn) " objects and " (:functions bn) " functions, ti.A, ext.B and f.dot among them, byte for byte with the composed path's, each keyed by its symbol")
                     (str (name dv) " " (cut dwhy) " " (str/join "; " (take 3 bp)))))]
       (when (and back cfr2)
-        (control! "dotted-c-keys" "the emitted fragment's map from asm names to the builder's C names dropped"
-                  #(let [[ps] (bar (vary-meta back dissoc :c-keys) cfr2 (:layer-keys ctx))] (if (seq ps) [:fail (str/join "; " ps)] [:pass ""]))
-                  "object \"ti.A\": only the direct emission's")))
+        ;; the lowering's C with ext.B's asm label another, read and built again: the object's key, and tab's relocation to it
+        (control! "dotted-label" "ext.B's asm label made ext.C in the composed path's C"
+                  #(let [_ ((requiring-resolve 'arbace.repr.llvm/spit-latin1) (str work "/c/" fid "-label.c")
+                                                                             (str/replace (edit1 (:c lc) "__asm__(\"ext.B\")" "__asm__(\"ext.C\")") "\"ext.B\"" "\"ext.C\""))
+                         tl (read-tu h ["-std=gnu23"] (str work "/c") (str fid "-label.c"))
+                         _ (when-not (= :ok (:status tl)) (bad "the control's C: " (:message tl)))
+                         [ps] (bar back (unit-fragment (:unit tl)) (:layer-keys ctx))]
+                     (if (seq ps) [:fail (str/join "; " ps)] [:pass ""]))
+                  "object \"ext.B\": only the direct emission's")))
     ;; SPEC.md §12.11: test/core/kernel/llvm-volatile.ll, its volatile loads and stores marked on both paths: each function's marked
     ;; nodes, their heads and widths in order, counted from the module by hand, the direct emission's and the composed path's (the
     ;; bar judges no function's code); its control: a mark of the emitted fragment dropped
@@ -350,14 +369,14 @@
           forms ((requiring-resolve 'arbace.llvm.run/normalize) ((requiring-resolve 'arbace.repr.llvm/read-ll) ull))
           dfr (try ((em 'emit-module) forms) (catch arbace.lang.ExceptionInfo e {:refused (.getMessage e)}))
           [dv dwhy] (if (:refused dfr) [:emit (:refused dfr)] (direct-side ctx uid dfr false))
-          want "direct/unresolved: the link: 2 functions that neither the module, the layer, musl nor ci's natives define (not_defined_anywhere weak_absent)"]
+          want "direct/unresolved: the link: 1 function that neither the module, the layer, musl nor ci's natives define (not_defined_anywhere)"]
       (row! "llvm-undef.ll the link" (and (= dv :refused) (= dwhy want))
             (if (and (= dv :refused) (= dwhy want))
-              (str "refused by name as recorded, its calls of __atomic_is_lock_free (ci's native) and puts (musl's) resolved: " dwhy)
-              (str (name dv) ", not refused by exactly its two names: " (cut dwhy)))))
+              (str "refused by name as recorded, its extern_weak function null, its calls of __atomic_is_lock_free (ci's native) and puts (musl's) resolved: " dwhy)
+              (str (name dv) ", not refused by exactly its one name: " (cut dwhy)))))
     ;; (f) queue 837 (after-tag 82; SPEC.md §13.11, §13.12): C's link on the composed path, its rule and table the direct
     ;; emission's (arbace.c.build/unresolved-fns, test/c/link-unresolved.edn), applied under a program's id alone (837's review,
-    ;; H1). llvm-undef.ll lowered by llvmi and linked with musl under its id: refused :link-unresolved by the same two names, by
+    ;; H1). llvm-undef.ll lowered by llvmi and linked with musl under its id: refused :link-unresolved by the same one name, by
     ;; link-text and by link-traced (C's AOT link; 837's review, M1); llvm-addronly.ll's two functions whose addresses alone it
     ;; takes refused by name (L4); llvm-uncalled.ll's uncalled __muldc3 taken by both links under its id (its row, class
     ;; :compiler-rt-uncalled), refused by C's under an id with no row, and linked by C's with no id (no rule: H1);
@@ -385,17 +404,17 @@
                               {:status :refused :class (:ci/refused (ex-data e)) :message (.getMessage e)})))))
           said (fn [r] (if (string? r) (str "linked, " (count r) " bytes") (str (name (:status r)) " " (some-> (:class r) name) ": " (cut (:message r)))))
           refused-as? (fn [r want] (and (map? r) (= :link-unresolved (:class r)) (= want (:message r))))
-          want "the link: 2 functions that neither the program, musl nor ci's natives define (not_defined_anywhere weak_absent)"
+          want "the link: 1 function that neither the program, musl nor ci's natives define (not_defined_anywhere)"
           cu (composed "llvm-undef" "llvm-undef")
           _ (row! "llvm-undef.ll C's link" (refused-as? cu want)
                   (if (refused-as? cu want)
-                    (str "refused by the direct emission's two names, its calls of ci's native and musl's resolved: " (:message cu))
-                    (str "not refused by exactly its two names: " (said cu))))
+                    (str "refused by the direct emission's one name, its calls of ci's native and musl's resolved: " (:message cu))
+                    (str "not refused by exactly its one name: " (said cu))))
           ct (traced "llvm-undef" "llvm-undef")
           _ (row! "llvm-undef.ll C's AOT link" (refused-as? ct want)
                   (if (refused-as? ct want)
                     (str "link-traced (arbace.c.cf2g's compile-list) refuses it as link-text does: " (:message ct))
-                    (str "link-traced does not refuse it by exactly its two names: " (said ct))))
+                    (str "link-traced does not refuse it by exactly its one name: " (said ct))))
           wa "the link: 2 functions that neither the program, musl nor ci's natives define (addr_only_code addr_only_init)"
           ca (composed "llvm-addronly" "llvm-addronly")
           _ (row! "llvm-addronly.ll C's link" (refused-as? ca wa)

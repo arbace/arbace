@@ -1,4 +1,4 @@
-; setjmp and longjmp across frames on the direct emission (llvm-direct-real-1223, doc/core/SPEC.md §58.1): Lua's
+; setjmp and longjmp across frames on the direct emission (llvm-direct-real-1223, doc/core/SPEC.md §59.1): Lua's
 ; luaD_rawrunprotected calls setjmp (returns_twice) and its errors longjmp to it from frames below; the emitter called setjmp as a
 ; plain function, so the longjmp found a frame that had returned (flatrun: fault: longjmp to a frame that returned). A setjmp is
 ; now ci's setjmp statement (SjStmt) and its function's body an sjbody, as C's builder makes them. The rows: a setjmp then a call
