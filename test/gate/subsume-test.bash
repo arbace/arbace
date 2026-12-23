@@ -94,7 +94,7 @@ GATE_CLEAN_INNER=1 plan "$t/p4" full
 # a pass of f1 and of f2.x at their keys: f1 skipped (e1 not covered), f2 half skipped (e2 not covered)
 for x in f1 f2.x; do
   k=$(sha256sum < "$t/p1/plan/$x.inputs" | cut -c1-64); mkdir -p "$store/$x"; cp "$t/p1/plan/$x.inputs" "$store/$x/$k.inputs"
-  printf '{:step "%s" :key "%s" :commit "c0ffee00" :worktree "t" :date "2026-11-17T00:00:00Z" :secs 10}\n' "$x" "$k" > "$store/$x/$k.edn"
+  printf '{:step "%s" :key "%s" :commit "c0ffee00" :worktree "t" :date "2026-11-17T00:00:00Z" :secs 10 :log-sha256 "0000000000000000000000000000000000000000000000000000000000000000"}\n' "$x" "$k" > "$store/$x/$k.edn"
 done
 plan "$t/p5" full
 [ "$(dec "$t/p5" f1 e1 f2.x f2.y e2 e3)" = "f1=skip e1=run f2.x=skip f2.y=run e2=run e3=covered" ] \

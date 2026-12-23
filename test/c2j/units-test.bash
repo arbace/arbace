@@ -26,7 +26,7 @@
 #               loaded, no store is used; a source edited while the units are emitted, nothing is written; a file where the store's
 #               directory should be, nothing is kept: each tree the storeless one
 #   (6) the store's bound (bin/lib/c2j-units.bash): the least recently used out first; its number test/gate/caches.edn's
-# Not a gate step (by hand: test/c2j/units-test.bash); KEEP=1 keeps its directory.
+# The weekly step c2j-tests, or by hand (test/c2j/units-test.bash); KEEP=1 keeps its directory.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$root/.tmp/tmp}; mkdir -p "$TMPDIR"

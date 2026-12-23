@@ -3,7 +3,7 @@
 # driver's build (queue 723), so a change of a file the driver is built from must change it, else bin/si light keeps a stale
 # driver. Since queue 675 (fma-scm-1216) si_print_build links the libm port go/arbace/libm (scm's transcendentals) and
 # go1.27.1's math/cmplx vendored, go/arbace/gomath with gomath/cmplx; the key covered neither. The controls, on a copy of the
-# key's inputs (hard links; a changed file is a new one, the checkout's never written): a file changed under go/arbace/scm,
+# key's inputs (copies, not hard links: a link moves the ctime of the file of the checkout, which the gate reads as a change while a step runs): a file changed under go/arbace/scm,
 # go/arbace/libm, libm.ae, go/arbace/gomath and gomath/cmplx must each change the key (gomath's skipped where the tree has none
 # yet), and a file added outside every input (the negative control) must not. Seconds, no executable, no build.
 # Usage: test/scheme/si-key-test.bash
@@ -24,7 +24,7 @@ for p in go/arbace/scm.ae go/arbace/scm go/arbace/libm.ae go/arbace/libm go/arba
          scheme/psyntax/psyntax.pp.ae arbace/repr/go.ae arbace/repr/go arbace/repr/scheme.ae arbace/repr/scheme bin/lib/build-go \
          bin/build-go bin/repr-scheme; do
   [ -e "$src/$p" ] || continue
-  mkdir -p "$r/$(dirname "$p")"; cp -al "$src/$p" "$r/$p"
+  mkdir -p "$r/$(dirname "$p")"; cp -a "$src/$p" "$r/$p"
 done
 mkdir -p "$w/goroot"; echo go1.27.1 > "$w/goroot/VERSION"
 key() { (root=$r ARBACE_GOROOT=$w/goroot; . "$w/si_key.bash"; si_key); }
