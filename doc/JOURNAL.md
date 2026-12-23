@@ -2156,3 +2156,17 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **To follow on op-fcv-1223:** a conversion between float and double quiets a signaling NaN and raises its flag; `<` on a quiet NaN raises FE_INVALID in executables.
 - **Read by a non-author, clean.** Judged by the author at main 6a2f441221: the passes' sample 49, the flat sample 29, ci's own programs 166, all passing; the compile check of the four namespaces at the join here. ci-run holds 167 programs at the join: both sides had counted 166.
 - **Owed:** cgo's and c2r's samples whole, once op-fcv is in; arm64's rows were run under our own arm64 evaluator, not on hardware.
+
+## 2026-12-23 15:50 UTC: Machine code: two musl programs held to the arm64 processor, riscv64's exit row (mach-arm64-rows-1223); a verb that was named and missing
+
+- **Owed since the auxiliary vector's landing, paid on the Mac:** a program that prints all that Linux gives at the start, and one with a variable of its own in each thread, both linked with musl for arm64, lowered whole (106 and 101 functions) and equal to the processor's run. Both were refused before undef-any-1223, and are again under its first mutant. They stand in SPEC §44.12, not as kept rows: no musl library for arm64 is pinned.
+- **riscv64's row** of an exit as the text's last instruction: the function after it, which nothing calls, is not lowered; a control makes the exit go on.
+- **`bin/core-kernel asm-flat-real`** is a verb now: the driver of whole real programs named it in its usage and nothing answered to it.
+- Judged on the Mac (5 rows and controls, 0 failed); the native emitter's known accesses and sealed images there too, owed since this afternoon: 18 and 14 judged, 0 failed.
+
+## 2026-12-23 16:10 UTC: Machine code: a lowered unit's bound counts the program's own functions (mach-lines-1223)
+
+- **The fault:** the flat samples bound how long a program's lowered text may be, so that a lost cut shows. The count took in the judge's own functions too, which grow with every system call added: arm64's row stood red on main at 813 lines against 718, although the program's lowering was unchanged. Found by the Mac.
+- **The cure:** only the program's functions are counted, and the four bounds are taken again (134, 1,400, 4,800, 920); a row where nothing of its own is counted fails; a mutant that keeps the identity moves is caught at 137 lines.
+- **A control that no longer bites** (`:exceptions-always`, riscv64's fma) is on main since an earlier landing today; the Mac looks for the landing and the reason.
+- Judged on the Mac: arm64 5, riscv64 11 with that one control red; read at the landing.
