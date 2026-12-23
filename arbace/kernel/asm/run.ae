@@ -7,6 +7,7 @@
             [arbace.kernel.asm.flat :as flat]
             [arbace.kernel.asm.meaning :as m]
             [arbace.kernel.c :as c]
+            [arbace.asm.arm64.decode :as d]
             [arbace.asm.elf :as elf]
             [arbace.asm.link :as link]
             [arbace.string :as str]))
@@ -20,8 +21,8 @@
   processor (os.arch) that runs the programs itself, when this one is it; :uname the same processor as `uname -s`/`uname -m` say it, which
   bin/core-kernel hands on (ARBACE_ASM_CPU): there a processor's run that does not happen is a failure, not a silence (CRS23 A8's review)."
   {:asm-amd64 (merge '{:record "SYSCALL" :number RAX :args [RDI RSI RDX R10 R8 R9] :result RAX :also {RCX next R11 undef} :stack RSP :host "amd64" :uname "Linux/x86_64"}
-                     {;; read write close lseek mmap mprotect munmap brk writev getpid exit kill gettid set_tid_address exit_group
-                      :calls (into {} (map (juxt identity identity)) [0 1 3 8 9 10 11 12 20 39 60 62 186 218 231])
+                     {;; read write close lseek mmap mprotect munmap brk writev getpid exit kill gettid set_tid_address exit_group; ioctl, as arm64's below
+                      :calls (into {} (map (juxt identity identity)) [0 1 3 8 9 10 11 12 16 20 39 60 62 186 218 231])
                       :state (into '[rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15]
                                    (for [i (range 16) h ["low" "high"]] (str "xmm" i " " h)))})
    :asm-riscv64 (assoc '{:record "ECALL" :number X17 :args [X10 X11 X12 X13 X14 X15] :result X10 :stack X2
@@ -55,24 +56,36 @@
 (defn- link-arch "The linker's words for ISA; amd64's are its own, arm64's the linker's aarch64." [isa]
   (if-let [v (ns-resolve 'arbace.asm.link (symbol (get {"arm64" "aarch64"} (:arch-dir isa) (:arch-dir isa))))] @v link/*arch*))
 
-(defn- words-of "Every word of 64 bits in O's data, at its boundary." [o]
-  (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
-        :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)]
-        i (range (rem (- 8 (rem (long (:addr s)) 8)) 8) (- (count (:data s)) 7) 8)]
-    (.getLong b (int i))))
+(defn- words-of
+  "Every word of 64 bits in O's data, at its boundary, and those off it that are where a function of CODE begins (its address in a packed struct).
+  No other address there: the last bytes of a double, 120.0, and zeros after it read as 0x405e00."
+  [o {:keys [functions]}]
+  (let [begins (if (= flat/*mutant* :words-aligned) #{} (set functions)) low (long (reduce min Long/MAX_VALUE begins)) high (long (reduce max -1 begins))]
+    (for [s (:sections o) :when (and (pos? (bit-and 2 (long (:flags s)))) (zero? (bit-and 4 (long (:flags s)))) (pos? (count (:data s))))
+          :let [b (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN) at (rem (long (:addr s)) 8)]
+          i (range 0 (- (count (:data s)) 7))
+          :let [w (.getLong b (int i))]
+          :when (or (zero? (rem (+ at (long i)) 8)) (and (<= low w high) (begins w)))]
+      w)))
 
 (defn- amd64-differences
   "The cases of O's tables of differences, as places of its CODE: from each address in data that is not written and that an instruction
-  names, the words of 32 bits, each a distance from that address, as long as they lead to instructions and up to the next address so named; of them those in the
+  names, the words of 32 bits, each a distance from that address, or from an address of the same function's code that it names too (labels' addresses
+  that a program subtracts), as long as they lead to instructions and up to the next address so named; of them those in the
   function that names the table. What lies there may be no table: a place too many is one more that a jump is compared with."
   [o {:keys [insns]}]
   (let [data (for [s (:sections o) :when (and (= 2 (bit-and 7 (long (:flags s)))) (pos? (count (:data s))))]
                [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
         word (fn [^long a] (some (fn [[^long from ^long n ^java.nio.ByteBuffer b]] (when (<= from a (+ from n -4)) (long (.getInt b (int (- a from)))))) data))
-        named (reduce (fn [m [_ {:keys [to in]}]] (if (and (integer? to) (word to)) (update m to (fnil conj #{}) in) m)) (sorted-map) insns)]
+        ;; [ADDRESS FUNCTION] of every number and address that an instruction names, where a jump or a call goes left out
+        said (for [[_ {:keys [insn ops to in]}] insns n (if (re-find #"^(J|CALL|TAILJ)" insn) [] (cons to ops)) :when (integer? n)] [(long n) in])
+        named (reduce (fn [m [n in]] (if (word n) (update m n (fnil conj #{}) in) m)) (sorted-map) said)
+        labels (when-not (= flat/*mutant* :labels-unread)
+                 (reduce (fn [m [n in]] (if (= in (:in (get insns n))) (update m in (fnil conj #{}) n) m)) {} said))]
     (for [[[base in] [end _]] (partition 2 1 [[nil nil]] (seq named))
+          from (cons base (mapcat #(get labels %) in))
           a (take-while #(or (nil? end) (< (long %) (long end))) (iterate #(+ 4 (long %)) base))
-          :let [w (word a) to (when w (+ (long base) (long w))) x (get insns to)]
+          :let [w (word a) to (when w (+ (long from) (long w))) x (get insns to)]
           :while x
           :when (in (:in x))]
       to)))
@@ -84,12 +97,82 @@
                  m ["roW" "roX"]]
              [(str k m) v])))
 
+(defn- arm64-addresses
+  "The addresses that registers hold by adr, or adrp and the add of its low 12 bits, at each instruction of CODE's: {ADDRESS {REGISTER
+  ADDRESS}}, REGISTER a number's name without its width (X14 and W14 are \"14\"). A forward flow over each function's instructions (the edges
+  of a fall through and of a branch's place, within one :in, and from each jump through a register to each place nothing else leads to
+  and to each of CASES, the places its switches were found to have, whatever else leads there): an address is known at an instruction
+  when every path in agrees on it. A write of the register (every general register among the decoder's outs of its record: a load's, a
+  pair's two, a written-back base, a store-exclusive's status, an atomic's old value, CASP's pair; and SVC's x0), a call (all but x19 to x29
+  and SP), or two paths that differ forget it, and a place that another function falls or branches to knows nothing (gcc's .cold
+  parts). (CRS23 arm64-diff: clang hoists a switch's adr out of its loop, and a load of its table may follow a call or a join; the
+  reading of a073 found a case reached by a fall through as well, and a place reached from another function.)"
+  [insns cases]
+  (let [reg (fn [r] (when (symbol? r) (let [s (str r)] (case s ("SP" "WSP") "SP" "FP" "29" "LR" "30" (subs s 1)))))
+        imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))
+        stops #{"B" "BR" "BRAA" "BRAAZ" "BRAB" "BRABZ" "RET" "RETAA" "RETAB" "BRK"}
+        calls #{"BL" "BLR" "BLRAA" "BLRAAZ" "BLRAB" "BLRABZ"}
+        saved (set (concat (map str (range 19 30)) ["SP"]))
+        succs (fn [a]
+                (let [{:keys [insn next to in]} (get insns a)]
+                  (filter #(= in (:in (get insns %))) (concat (when (integer? to) [to]) (when-not (stops insn) [next])))))
+        ;; the general registers an instruction writes: those among its record's outs (the decoder's operands, outs first), a pair
+        ;; (CASP's XSeqPair, a number) both of its registers (the reading of a51b: LDXP's second, CASP's pair); the control :writes-first,
+        ;; its first operand alone
+        written (fn [insn ops]
+                  (let [outs (count (:outs (get (:insns (d/table)) insn))) types (mapv :type (d/slots-of insn))]
+                    (if (= flat/*mutant* :writes-first)
+                      (keep reg (take 1 ops))
+                      (mapcat (fn [o ty] (cond (and (symbol? o) (re-find #"^(X|W|SP$|WSP$|FP$|LR$)" (str o))) [(reg o)]
+                                               (and (integer? o) (re-find #"SeqPair" (str ty))) [(str o) (str (inc (long o)))]))
+                              (take outs ops) types))))
+        out (fn [a s]
+              (let [{:keys [insn ops to]} (get insns a) r (reg (first ops))]
+                (cond (calls insn) (select-keys s saved)
+                      ;; a system call writes x0 (the reading of a073)
+                      (= insn "SVC") (dissoc s "0")
+                      (= insn "ADR") (if (integer? to) (assoc s r (long to)) (dissoc s r))
+                      (= insn "ADRP") (assoc s r (+ (bit-and (long a) (bit-not 0xfff)) (* 4096 (long (second ops)))))
+                      (= insn "ADDXri") (if-let [v (get s (reg (second ops)))] (assoc s r (+ (long v) (long (imm (nth ops 2))))) (dissoc s r))
+                      :else (apply dissoc s (written insn ops)))))
+        direct (reduce (fn [m a] (reduce #(update %1 %2 (fnil conj []) a) m (succs a))) {} (keys insns))
+        foreign (set (for [a (keys insns) :let [{:keys [insn next to in]} (get insns a)]
+                           t (concat (when (integer? to) [to]) (when-not (or (stops insn) (calls insn)) [next]))
+                           :when (and (get insns t) (not= in (:in (get insns t))))]
+                       t))
+        ;; a place no instruction falls or branches to, but the first of its function, is a jump's through a register (a switch's case):
+        ;; what is known there is what every such jump of the function knows
+        firsts (set (vals (reduce (fn [m a] (update m (:in (get insns a)) #(if % (min (long %) (long a)) a))) {} (keys insns))))
+        jumps (group-by #(:in (get insns %)) (filter #(#{"BR" "BRAA" "BRAAZ" "BRAB" "BRABZ"} (:insn (get insns %))) (keys insns)))
+        orphans (set (remove #(or (direct %) (firsts %)) (keys insns)))
+        jumped (into orphans (filter insns cases))
+        cases (group-by #(:in (get insns %)) jumped)
+        preds (fn [a] (concat (direct a) (when (jumped a) (jumps (:in (get insns a))))))
+        succs (fn [a] (if (#{"BR" "BRAA" "BRAAZ" "BRAB" "BRABZ"} (:insn (get insns a))) (cases (:in (get insns a))) (succs a)))
+        ;; the control :join-one-side keeps the first path's addresses whatever the others hold
+        join (fn [ss] (cond (empty? ss) {} (= flat/*mutant* :join-one-side) (first ss) :else (reduce (fn [x y] (into {} (filter #(= (val %) (get y (key %)))) x)) ss)))]
+    (loop [ins {} todo (into (sorted-set) (keys insns))]
+      (if-let [a (first todo)]
+        ;; a path not yet followed agrees with every address (the flow starts from the instructions no path in reaches, knowing none,
+        ;; and what is known at an instruction only shrinks); one reached is visited again when what it knows changes
+        (let [ps (preds a) seen (filter #(contains? ins %) ps)]
+          (if (and (seq ps) (empty? seen))
+            (recur ins (disj todo a))
+            ;; the control :foreign-ignored, a place another function leads to as any other
+            (let [i (if (and (foreign a) (not= flat/*mutant* :foreign-ignored)) {} (join (concat (when (contains? ins a) [(ins a)]) (map #(out % (ins %)) seen))))
+                  changed (not= i (get ins a ::none))]
+              (recur (if changed (assoc ins a i) ins) (into (disj todo a) (when changed (succs a)))))))
+        ins))))
+
 (defn- arm64-differences
-  "The cases of O's switches on arm64, as places of its CODE (CRS23 rows-arm64), as a compiler writes them: the table's address by adrp
-  and the add of its low 12 bits, a load of a byte, a half or a word from it by an index register, an adr of the base in the same function,
-  each case the base and the entry times 4 (`add x, base, w, sxtb #2`). The entries read are as many as the compare of the index before
-  the load allows (`cmp w, #K` then `b.hi`: K + 1), else up to the first that leads out of the function; either way none past one that
-  does. What lies past a table's end is another's or data, so a place too many is one more that a jump is compared with, never a jump."
+  "The cases of O's switches on arm64, as places of its CODE (CRS23 rows-arm64, arm64-diff), as compilers write them: a load of a byte, a
+  half or a word by an index register from a table whose address its base register is known to hold there (`arm64-addresses`: adrp and
+  the add of its low 12 bits, or one adr where lld relaxed them, wherever in the function every path in agrees), then an add of the entry
+  to a base register known to hold an address too, extended or shifted as the add says (gcc's `add x, base, w, sxtb #2`, clang's `add x,
+  base, x` of byte offsets or `add x, base, x, lsl #2`). The entries read are as many as the compare of the index before the load allows
+  (`cmp w, #K` then `b.hi`, or -O0's `subs` of a copy kept in memory that a b.hi follows: K + 1), else up to the first that leads out of the
+  function; either way none past one that does. What lies past a table's end is another's or data, so a place too many is one more that a
+  jump is compared with, never a jump."
   [o {:keys [insns]}]
   (let [data (for [s (:sections o) :when (and (= 2 (bit-and 7 (long (:flags s)))) (pos? (count (:data s))))]
                [(long (:addr s)) (count (:data s)) (.order (java.nio.ByteBuffer/wrap ^bytes (:data s)) java.nio.ByteOrder/LITTLE_ENDIAN)])
@@ -101,35 +184,54 @@
                             (if signed v (bit-and v (dec (bit-shift-left 1 (* 8 n))))))))
                       data))
         as (vec (sort (keys insns)))
-        reg (fn [r] (subs (str r) 1))
-        imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))]
-    (for [i (range (count as))
-          :let [a (long (nth as i)) {:keys [insn ops in]} (get insns a)]
-          :when (= insn "ADRP")
-          :let [[r k] ops
-                near (subvec as (inc i) (min (count as) (+ i 9)))
-                add (first (filter #(let [x (get insns %)] (and (= "ADDXri" (:insn x)) (= r (first (:ops x))) (= r (second (:ops x))))) near))
-                table (when add (+ (bit-and a (bit-not 0xfff)) (* 4096 (long k)) (long (imm (nth (:ops (get insns add)) 2)))))
-                load (when table (first (filter #(let [x (get insns %)] (and (arm64-loads (:insn x)) (= r (second (:ops x))) (> (long %) (long add)))) near)))
-                [n loaded-signed] (when load (arm64-loads (:insn (get insns load))))
-                li (when load (long (.indexOf ^java.util.List as load)))
-                ;; ldrb and ldrh load without a sign, and the add that makes the case extends it: sxtb and sxth (the extend's option, 4 to 7)
-                signed (or loaded-signed
-                           (when li (some #(let [x (get insns %)] (and (= "ADDXrx" (:insn x)) (<= 4 (bit-shift-right (long (nth (:ops x) 3)) 3))))
-                                          (subvec as (inc li) (min (count as) (+ li 5))))))
-                around (when li (concat (subvec as (inc li) (min (count as) (+ li 9))) (rseq (subvec as (max 0 (- li 8)) li))))
-                base (when n (first (keep #(let [x (get insns %)] (when (and (= "ADR" (:insn x)) (= in (:in x)) (integer? (:to x))) (:to x))) around)))
-                index (when base (reg (nth (:ops (get insns load)) 2)))
-                bound (when base
-                        (first (keep #(let [x (get insns %)]
-                                        (when (and (#{"SUBSWri" "SUBSXri"} (:insn x)) (#{"WZR" "XZR"} (str (first (:ops x)))) (= index (reg (second (:ops x)))))
-                                          (inc (long (imm (nth (:ops x) 2))))))
-                                     (rseq (subvec as (max 0 (- li 12)) li)))))]
-          :when base
-          j (range (or bound 4096))
-          :let [e (entry (+ table (* (long j) (long n))) n signed) to (when e (+ (long base) (* 4 (long e)))) x (get insns to)]
-          :while (and x (= in (:in x)))]
-      to)))
+        reg (fn [r] (let [s (str r)] (if (#{"SP" "WSP"} s) "SP" (subs s 1))))
+        imm (fn [k] (bit-shift-left (bit-and (long k) 4095) (* 12 (bit-shift-right (long k) 12))))
+        ;; the cases of the tables whose addresses KNOWN gives
+        cases-of (fn [known]
+          (for [li (range (count as))
+                :let [load (long (nth as li)) {:keys [insn ops in]} (get insns load) [n loaded-signed] (arm64-loads insn)]
+                :when n
+                :let [table (if (= flat/*mutant* :adr-nearest)
+                              ;; the control: the adr nearest before the load in the text, whatever the paths
+                              (first (keep #(let [x (get insns (nth as %))] (when (and (= "ADR" (:insn x)) (= (reg (second ops)) (reg (first (:ops x))))) (:to x)))
+                                           (range (dec li) (max -1 (- li 65)) -1)))
+                              (get-in known [load (reg (second ops))]))
+                      ;; the add that makes the case of the entry loaded: the base and the entry extended (ldrb and ldrh load without a sign, and
+                      ;; sxtb and sxth, the extend's option 4 to 7, give it one) or shifted by lsl
+                      v (reg (first ops))
+                      case-add (when table
+                                 (first (filter #(let [x (get insns %)] (and (#{"ADDXrx" "ADDXrs"} (:insn x)) (= in (:in x)) (= v (reg (nth (:ops x) 2)))))
+                                                (subvec as (inc li) (min (count as) (+ li 5))))))
+                      [scale ext-signed] (when case-add
+                                           (let [x (get insns case-add) e (long (nth (:ops x) 3))]
+                                             (if (= "ADDXrx" (:insn x))
+                                               [(bit-and e 7) (<= 4 (bit-shift-right e 3))]
+                                               (when (zero? (bit-shift-right e 6)) [(bit-and e 63) false]))))
+                      signed (or loaded-signed ext-signed)
+                      base (when scale (get-in known [case-add (reg (second (:ops (get insns case-add))))]))
+                      index (when base (reg (nth ops 2)))
+                      ;; the bound: a compare of the index (`cmp w, #K`), or, where the index was kept in memory between them (-O0), the subs
+                      ;; that a b.hi follows; the nearest before the load, either way K + 1
+                      bound (when base
+                              (first (keep #(let [x (get insns (nth as %)) y (get insns (nth as (inc (long %))))]
+                                              (when (and (#{"SUBSWri" "SUBSXri"} (:insn x)) (= in (:in x))
+                                                         (or (and (#{"WZR" "XZR"} (str (first (:ops x)))) (= index (reg (second (:ops x)))))
+                                                             (and (= "Bcc" (:insn y)) (= 8 (first (:ops y))))))
+                                                (inc (long (imm (nth (:ops x) 2))))))
+                                           (range (dec li) (max -1 (- li 13)) -1))))]
+                :when base
+                j (range (or bound 4096))
+                :let [e (entry (+ (long table) (* (long j) (long n))) n signed)
+                      to (when e (+ (long base) (bit-shift-left (long e) (if (= flat/*mutant* :switch-times-4) 2 (long scale))))) x (get insns to)]
+                :while (and x (= in (:in x)))]
+            to))]
+    ;; the places found are cases that the switch's jump leads to, whatever else does: the flow again with those edges, until no more are
+    ;; found (what is known only shrinks as edges are added)
+    (when (some #(arm64-loads (:insn %)) (vals insns))
+      (loop [cases #{}]
+        (let [tos (set (cases-of (arm64-addresses insns cases)))]
+          ;; the control :cases-once, the first round's alone
+          (if (or (every? cases tos) (= flat/*mutant* :cases-once)) tos (recur (into cases tos))))))))
 
 (def ^:private differences
   "How a compiler's switch in code for any address keeps its cases, by the instruction set's directory: (fn [O CODE]) the addresses that O's tables of
@@ -138,10 +240,10 @@
   {"amd64" amd64-differences "arm64" arm64-differences})
 
 (defn- places-of
-  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits at its boundary, and
+  "The addresses in O's data, of the instruction set ISA, that may be places in the CODE no symbol names: every word of 64 bits (`words-of`), and
   those of its `differences`."
   [isa o code]
-  (concat (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (f o code)) (words-of o)))
+  (concat (when-let [f (when-not (= flat/*mutant* :differences-unread) (differences (:arch-dir isa)))] (f o code)) (when-not (= flat/*mutant* :words-unread) (words-of o code))))
 
 (defn- down "The start of the page of X." [x] (* (long page) (quot (long x) (long page))))
 (defn- up "X, or the next page's start." [x] (down (+ (long x) (dec (long page)))))
@@ -240,8 +342,10 @@
                                          (st (list 'adds '(il 0) (list 'i (+ top 8)) 1) (list 'adds '(il 0) (list 'i name-at) 1))
                                          ;; "program"
                                          (st (list 'adds '(il 0) (list 'i name-at) 1) '(i 0x6d6172676f7270))
-                                         (st (cell stack) (list 'adds '(il 0) (list 'i top) 1))
-                                         (list 'x (list 'ecall (list 'fnref (get (:fn p) entry)) []))
+                                         (st (cell stack) (list 'adds '(il 0) (list 'i top) 1))]
+                                        ;; how floats round, and which of their exceptions trap, as a program finds it
+                                        (for [[c v] (:mode (:float t)) :when (not= 0 v)] (st (cell c) (list 'i v)))
+                                        [                                         (list 'x (list 'ecall (list 'fnref (get (:fn p) entry)) []))
                                          (eff '(trap "the program's entry came back"))]))))
                   (list 'entry main)]))))))
 
@@ -252,6 +356,10 @@
     (let [nm (.getName (java.io.File. file)) {:keys [commands records]} (commands crop (bytes-of file) table edit)]
       [(k/print-unit (c/raise commands (str nm ".nodes") {:crop :c :nodes nm})) records])
     (catch arbace.lang.ExceptionInfo e (if-let [c (:asm/class (ex-data e))] {:refused (name c) :why (.getMessage e)} (throw e)))))
+
+(defn- lowered-or-crash "`lowered`, a failure of the lowering's own its result too: the class crash, the exception's text." [crop table file]
+  (try (lowered crop table file)
+       (catch Exception e {:refused "crash" :why (str/replace (str e) #"\s+" " ")})))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the judge
@@ -325,7 +433,7 @@
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS] ...], PROBLEM nil when it is as
   recorded. Where this processor is the instruction set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
-  (let [{:keys [crop state values sample programs controls compressed] most :lines} (read-string (text data)) isa (asm/isa-of crop)
+  (let [{:keys [crop state values sample programs controls compressed lacks] most :lines} (read-string (text data)) isa (asm/isa-of crop)
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
         base (fn [p] (last (str/split p #"/")))
         [state-file functions] state
@@ -338,6 +446,8 @@
         judged (fn [n table edit judge]
                  (let [out (str work "/" n) r (lowered crop table out edit) r (if (map? r) r [(run-unit exe (first r) out) (second r)])]
                    [(or (when-let [m (get most (symbol n))] (when (vector? r) (let [k (count (str/split-lines (text (str out ".core"))))] (when (> k (long m)) (str k " lines of text, more than " m)))))
+                        ;; a trap the program can never need, asked at none of its places (:lacks)
+                        (when-let [words (get lacks (symbol n))] (when (and (vector? r) (str/includes? (text (str out ".core")) words)) (str "its text holds \"" words "\"")))
                         (judge r out))
                     (when (vector? r) (second r))]))
         written (fn [r out f] (cond (map? r) (:why r)
@@ -447,7 +557,7 @@
   record state CROP FILE FUNCTION ... | record values FILE: a machine's output as a record's text
   census ROOT WORK CROP LIST OUT: `census`' rows in the file OUT, the counts printed
   units ROOT CROP LIST OUT: each executable of LIST (NAME<tab>FILE) lowered to OUT/NAME.core, a line a program in OUT/units.tsv: NAME,
-  lowered or refused, the class, why."
+  lowered or refused, the class (crash, a failure of the lowering's own), why, or the table's records it has."
   [& [verb a b c d e :as args]]
   (case verb
     "check" (let [rs (doall (check a b c d (not= e "all"))) bad (filter second rs) recs (into #{} (mapcat #(nth % 2)) rs)
@@ -469,10 +579,11 @@
                (doseq [[k c] (sort-by (fn [[k c]] [(first k) (- (long c)) (str k)]) @n)] (println (str c "\t" (str/join "\t" k))))
                (shutdown-agents))
     "units" (let [isa (asm/isa-of (keyword b)) form (read-string (text (str a "/test/core/mach/" (:arch-dir isa) ".edn")))]
-              (spit (str d "/units.tsv")
-                    (str/join (for [l (str/split-lines (text c)) :when (seq l) :let [[n f] (str/split l #"\t") r (lowered (keyword b) form f)]]
-                                (if (map? r)
-                                  (str n "\trefused\t" (:refused r) "\t" (:why r) "\n")
-                                  (do (spit (str d "/" n ".core") (first r)) (str n "\tlowered\t-\t-\n"))))))
+              (with-open [o (java.io.PrintWriter. (str d "/units.tsv"))]
+                (doseq [l (str/split-lines (text c)) :when (seq l) :let [[n f] (str/split l #"\t") r (lowered-or-crash (keyword b) form f)]]
+                  (.println o ^String (if (map? r)
+                                        (str n "\trefused\t" (:refused r) "\t" (:why r))
+                                        (do (spit (str d "/" n ".core") (first r)) (str n "\tlowered\t-\t" (str/join " " (second r))))))
+                  (.flush o)))
               (shutdown-agents))
     (do (println "usage: arbace.kernel.asm.run check | record | units") (System/exit 2))))
