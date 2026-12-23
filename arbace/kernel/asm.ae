@@ -35,6 +35,7 @@
   (:require [arbace.kernel :as k]
             [arbace.kernel.control :as ctl]
             [arbace.asm.elf :as elf]
+            [arbace.asm.ar :as ar]
             [arbace.kernel.asm.meaning :as meaning]
             [arbace.string :as str]))
 
@@ -896,6 +897,29 @@
       (same '[[["f" 1 b1] nil] [nil -3]] (vec (for [x (:forms (lower :asm-amd64 [a])) :let [m (:attrs (k/op-opts x))] :when (:from m)] [(:to m) (:add m)])))]
      ["sections-linked" "a linked file's places counted from the section" (same [[0 1] [1] nil] [(mapv :value (:symbols l)) (mapv :offset (:relocs l)) (:refs l)])]]))
 
+(defn- ar-rows
+  "arbace.asm.ar on an archive of its own writer's (CRS23 A8, §47.5): two members whose names are longer than 15 bytes, in the table of
+  names, one of them an ELF file's first bytes, the other text; and a header whose size runs past the end, refused by name: [[NAME WHAT WHY-NOT] ...]."
+  []
+  (let [elf-bytes (byte-array [0x7f 0x45 0x4c 0x46 2 1 1 0 0]) txt (.getBytes "a member of text, no object\n" "ISO-8859-1")
+        n1 "first-member-with-a-long-name.o" n2 "second-member-with-a-long-name.txt"
+        a (ar/write [[n1 elf-bytes] [n2 txt]]) back (ar/members a)
+        f (java.io.File/createTempFile "ar-sample" ".a") p (.getPath f)
+        refused (fn [g] (try (g) nil (catch arbace.lang.ExceptionInfo e (.getMessage e))))
+        got (try (java.nio.file.Files/write (.toPath f) a (make-array java.nio.file.OpenOption 0))
+                 [(mapv first (ar/objects p)) (refused #(ar/objects (str p "(" n2 ")"))) (refused #(ar/objects (str p "(none.o)")))]
+                 (finally (.delete f)))
+        ;; the first member's header, after the magic and the table of names (69 bytes and one of padding): its size, 9 bytes, made 999
+        at (+ 8 60 70 48) bad (aclone ^bytes a)
+        _ (doseq [[i c] (map-indexed vector "999       ")] (aset-byte bad (+ at i) (byte (int c))))
+        same (fn [want got] (when (not= want got) (str (k/pr-data got) ", not " (k/pr-data want))))]
+    [["ar-names" "two members named past 15 bytes, written and read back, names and bytes"
+      (same [[n1 n2] true] [(mapv first back) (and (java.util.Arrays/equals ^bytes elf-bytes ^bytes (second (first back))) (java.util.Arrays/equals ^bytes txt ^bytes (second (second back))))])]
+     ["ar-objects" "FILE.a its ELF members alone, FILE.a(MEMBER) refused when it is text or none"
+      (same [[(str p "(" n1 ")")] (str "ar: " p "(" n2 ") is no ELF file") (str "ar: " p " has no member none.o")] got)]
+     ["ar-size" "control: a header's size past the end, refused by name"
+      (same "ar: the member at 138 is 999 bytes, past the end (98 left)" (refused #(ar/members bad)))]]))
+
 (defn check-sample
   "[[KIND NAME OK DETAIL] ...]: each fixture lowered to the unit beside it and judged; the controls."
   [root]
@@ -925,7 +949,7 @@
                        nm (into {} (for [x (:forms u) :when (= 'core.func (k/op-name x)) :let [o (k/op-opts x)]] [(:id o) (:sym_name (:attrs o))]))
                        got (into {} (for [[id bs] (entered u)] [(nm id) (vec bs)]))]]
              [:entered f (= want got) (k/pr-data got)])
-           (for [[n what why] (file-rows)] [:file n (nil? why) (str what (when why (str ": " why)))])
+           (for [[n what why] (concat (file-rows) (ar-rows))] [:file n (nil? why) (str what (when why (str ": " why)))])
            (for [[n why detail] (flows root)] [:flow n (nil? why) (or why detail)])))))
 
 (defn -main [& args]
@@ -945,15 +969,16 @@
                                                                                         (str kk " [" (str/join "\n              " (map k/pr-data (kk s))) "]"))))
                                                                 "}")))
                               "]}")))
-    "judge" (let [[_ crop out lst arch] args ds (ctl/defs ".") sb (StringBuilder.) tot (atom {}) n (atom 0) undecoded (atom 0)
+    "judge" (let [[_ crop out lst arch] args ds (ctl/defs ".") sb (StringBuilder.) tot (atom {}) n (atom 0) undecoded (atom 0) objs (atom 0)
                   files (remove str/blank? (str/split-lines (slurp lst)))]
-              (doseq [f files s (sections (elf/read-file f))]
+              ;; a line of LIST may be FILE.a, its members that are ELF, or FILE.a(MEMBER) (arbace.asm.ar)
+              (doseq [l files [f bs] (ar/objects l) :let [_ (swap! objs inc)] s (sections (elf/read-object bs))]
                 (let [[r c why k un] (try (judge ds (keyword crop) [s] arch) (catch Throwable e [:fail :crash (str e) 0 0]))]
                   (swap! tot update r (fnil inc 0)) (swap! n + k) (swap! undecoded + un)
                   (when (= r :fail) (println (str "   FAIL " f " " (:name s) ": " why)))
                   (.append sb (str f "\t" (:name s) "\t" (name r) "\t" (name c) "\t" k "\t" un "\t" why "\n"))))
               (spit out (str sb))
-              (println (str "core.asm: " (count files) " files, " (reduce + (vals @tot)) " sections: " (:pass @tot 0) " equal, " (:fail @tot 0)
+              (println (str "core.asm: " @objs " files, " (reduce + (vals @tot)) " sections: " (:pass @tot 0) " equal, " (:fail @tot 0)
                             " failed, " (:refused @tot 0) " refused; " @n " instructions, " @undecoded " bytes undecoded"))
               (when (pos? (long (:fail @tot 0))) (System/exit 1)))
     (do (println "usage: arbace.kernel.asm sample ROOT | lower CROP FILE [ARCH] | fixture CROP FILE | judge CROP OUT LIST [ARCH]") (System/exit 2))))

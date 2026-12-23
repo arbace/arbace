@@ -428,9 +428,10 @@ code. Three kinds of things live here:
   rust-refuse-1223 (2026-12-23) adds, by hand from the same sources: to `resolve.ae` the ambiguous names (`rustc_resolve/src/{lib,ident,
   imports}.rs`), the alternatives' bindings, shadowed lifetimes and items no trait has (`late.rs`); to `typeck.ae` the statics not Sync
   (`rustc_hir_analysis/src/check/wfcheck.rs`' check_static_item) and the inherent impls that overlap (`coherence/inherent_impls_overlap.rs`,
-  `rustc_trait_selection/src/traits/coherence.rs`); §15.5 its rules. rust-front-left-1223 (the same day) adds to `expand.ae` a macro's
-  name by its scopes (`rustc_resolve/src/{macros,ident}.rs`' order) and to `passes.ae` elaborate_drop.rs' open_drop_for_array; to
-  `typeck.ae`'s check-args! what check_argument_types refuses by an input's mutability.
+  `rustc_trait_selection/src/traits/coherence.rs`); §15.5 its rules. Its cure of the review orders the crate's imports as
+  `rustc_resolve/src/imports.rs`' resolve_imports and Determinacy do, written anew. rust-front-left-1223 (the same day) adds to
+  `expand.ae` a macro's name by its scopes (`rustc_resolve/src/{macros,ident}.rs`' order) and to `passes.ae` elaborate_drop.rs'
+  open_drop_for_array; to `typeck.ae`'s check-args! what check_argument_types refuses by an input's mutability.
   `arbace/rust/front/build.ae` (THIR and MIR building after `rustc_mir_build/src/{thir,builder}/`, the region scope tree after
   `rustc_hir_analysis/src/check/region.rs`) and `build_run.ae` (CleanupPostBorrowck's changes, the layouts of scalars and scalar pairs
   after `rustc_abi`) port rustc 1.99.1, the same revision and sources, by hand on 2026-11-08 (RF10's first slice,

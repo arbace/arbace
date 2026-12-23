@@ -160,21 +160,34 @@
                       (into (conj own (by-cpuid n (judge-trace n (str work "/" n ".trace"))))
                             (judge-step n (str work "/" n ".step"))))))))))
 
+(defn- ended
+  "Control KIND's result R (a class, :pass, or nil: nothing to judge) as its verdict: `differs` when it is one of the KIND's own
+  (FOUND) or of the control's stated OUTCOME (a control line's fifth field, classes joined by `|`: an injected fault that ends the run
+  another way than by a wrong answer), `same`, `left`; else how the run ended, which found nothing: a time limit, a file that is not
+  there, a fault of the emulator's own (leftovers-1222, row 38)."
+  [found r outcome]
+  (cond (nil? r) "left" (= r :pass) "same"
+        (or (found r) (some #(= (name r) %) (str/split (or outcome "") #"\|"))) "differs"
+        :else (str "found nothing: the run ended :" (name r))))
+
 (defn control
   "A negative control: `verdict` (SUBJECT's x86i run judged by REFERENCE's verdict), `cpu` (SUBJECT's x86i run against
   REFERENCE's CPU run), `decode` (SUBJECT's decode-text against arbace's decoding of REFERENCE's bytes, line by line) or
   `lockstep` (SUBJECT's lockstep in sys mode under X86I_INJECT=REFERENCE, WORK/SUBJECT.trace-FAMILY-FLAG, which must find a
   difference), `inject` (SUBJECT's run under X86I_INJECT=REFERENCE, WORK/SUBJECT.inject-FAMILY-FLAG.*, against its own CPU run;
   a `# cpu: none` subject's against its verdict alone): `differs` as it must, else `same`;
-  `left` when the subject or the reference is missing."
-  [work lst kind subj ref]
+  `left` when the subject or the reference is missing; how the run ended when it ended before it could show a difference (`ended`,
+  by the control's stated OUTCOME)."
+  [work lst kind subj ref & [outcome]]
   (let [want (wants work lst)
         x (run-of work subj "x86i.")
         r (case kind
             "verdict" (when (and x (want ref)) (first (judge-run x (run-of work subj "") (want ref))))
             "cpu" (let [cpu (run-of work ref "")] (when (and x cpu) (first (judge-run x cpu (want subj)))))
             "lockstep" (let [p (str work "/" subj ".trace-" (str/replace ref ":" "-"))]
-                         (when (.exists (java.io.File. p)) (second (judge-trace subj p))))
+                         (when (.exists (java.io.File. p))
+                           (let [r (second (judge-trace subj p))]
+                             (if (or (= r :pass) (str/includes? (first (str/split-lines (slurp p))) "sys: DIFF")) r :missing))))
             ("step" "bisect") (let [p (str work "/" subj "." kind "-" (str/replace ref ":" "-"))
                                     fam (first (str/split ref #":"))]
                                 (when (.exists (java.io.File. p))
@@ -195,7 +208,7 @@
                                ;; subject's texts beside the reference's bytes
                                mixed (map (fn [x y] (let [[_ _ t] (str/split x #"\t" -1) [ad h] (str/split y #"\t" -1)] (str ad "\t" h "\t" t))) la lb)]
                            (first (judge-decode mixed))))))]
-    (cond (nil? r) "left" (= r :pass) "same" :else "differs")))
+    (ended (case kind "verdict" #{:verdict} "cpu" #{:cpu} "inject" #{:verdict :cpu} "lockstep" #{:lockstep} "decode" #{:decode} #{:differs}) r outcome)))
 
 (defn- names-of
   "The program names of the list (NAME<tab>PATH lines)."
@@ -274,14 +287,14 @@
          names (when (seq partial) (names-of lst))
          tr (traced? work)]
      (doseq [l (str/split-lines (slurp file)) :let [l (str/trim l)] :when (and (seq l) (not (str/starts-with? l "#")))]
-       (let [[id kind subj ref] (str/split l #"\s+")]
+       (let [[id kind subj ref outcome] (str/split l #"\s+")]
          (cond
            (and names (not (and (names subj) (or (not (#{"verdict" "cpu" "decode"} kind)) (names ref)))))
            (swap! skipped inc)
            (and tr (ptrace-kinds kind))
            (swap! traced inc)
            :else
-           (let [v (control work lst kind subj ref)]
+           (let [v (control work lst kind subj ref outcome)]
              (swap! judged inc)
              (if (= v "differs")
                (println (str "control " id ": fails as it must"))

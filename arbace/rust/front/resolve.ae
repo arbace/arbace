@@ -166,7 +166,7 @@
   {})
 
 (defn- new-module [parent kind & [std-path]]
-  {:items (atom {}) :decls (atom {}) :globs (atom []) :imports (atom []) :declared (atom false) :parent parent :kind kind :uid (Object.) :std-path std-path})
+  {:items (atom {}) :decls (atom {}) :globs (atom []) :imports (atom []) :declared (atom false) :waits (atom {}) :open (atom #{}) :parent parent :kind kind :uid (Object.) :std-path std-path})
 
 (def ^:private value-kinds #{"Fn" "Const" "Static" "AssocFn" "AssocConst" "Ctor"})
 (declare ^:dynamic *root*)
@@ -252,7 +252,34 @@
   (or (when *edition-2015* (module-get {:mod *root*} ns nm))
       (when (= ns :type) (get @*extern* nm))))
 
-(declare importable? narrower)
+(declare importable? narrower unresolved-import!)
+
+;; An import not resolved yet, or never, has its name in the module still (rust-refuse-1223, rustc's Determinacy): a module's :waits are
+;; {NAME {UID #{NS..}}}, the namespaces the import UID may yet bring NAME in, :open the globs whose module is not known yet
+
+(def ^:private ^:dynamic *import* nil)   ; the import being resolved: {:uid U :hit ATOM}, what its lookup met: :hard, :soft, a UID waited for
+(def ^:private ^:dynamic *cyclic* #{})   ; the imports that wait for each other in a circle, asked past (settle-imports!)
+
+(defn- waits?
+  "Whether an import of the module M, not the one being resolved, may yet bring NM in NS, or was found to bring nothing"
+  [m ns nm]
+  (when-let [w (get @(:waits m) nm)]
+    (let [me (:uid *import*)]
+      (some (fn [[u nss]] (when (and (not (identical? u me)) (not (contains? *cyclic* u)) (contains? nss ns)) u)) w))))
+
+(defn- wait!
+  "NM of the module M is an import's that waits: the lookup finds nothing, never a glob's NM or an outer one, and what asks waits
+  too; with every import done it is rustc's error, E0432"
+  [m nm uid]
+  (if *import* (swap! (:hit *import*) conj :hard uid) (unresolved-import! m nm))
+  nil)
+
+(defn- open!
+  "NM is in the module M by nothing known: a glob whose module is not known yet may bring it"
+  [m]
+  (when *import*
+    (let [me (:uid *import*)] (when (some #(not (identical? % me)) @(:open m)) (swap! (:hit *import*) conj :soft))))
+  nil)
 
 (defn- glob-get
   "NM by the globs of a module: only what the module may see of each, and no wider than the glob's own visibility (a library's file
@@ -273,10 +300,13 @@
      (let [m (:mod mres)]
        (when-not (contains? seen (:uid m))
          (or (get @(:items m) [ns nm])
-             (glob-get mres ns nm (conj seen (:uid m)))
-             ;; RF12: a name of core's module this file does not define (a macro's item not expanded): std's
-             (when-let [sp (:std-path m)]
-               (some-> (std-module-res sp) (module-get ns nm seen) localize)))))
+             (if-let [uid (waits? m ns nm)]
+               (wait! m nm uid)
+               (or (glob-get mres ns nm (conj seen (:uid m)))
+                   (open! m)
+                   ;; RF12: a name of core's module this file does not define (a macro's item not expanded): std's
+                   (when-let [sp (:std-path m)]
+                     (some-> (std-module-res sp) (module-get ns nm seen) localize)))))))
      (= :def (:t mres))
      (when-let [m (get *std* (:path mres))]
        (when-let [c (first (filter #(and (= ns (:ns %)) (= nm (:name %))) (:children m)))]
@@ -480,6 +510,7 @@
        (let [sees (fn [r] (case (importable? from r) true r :unknown :unsure nil))]
          (if-let [r (get @(:items m) [ns nm])]
            (if (:hyg r) :unsure (sees r))
+           (if (waits? m ns nm) :unsure
            (let [rs (keep (fn [g]
                             (let [r (seen-from m g ns nm (conj seen (:uid m)))]
                               (cond (nil? r) nil
@@ -496,7 +527,7 @@
                    (= 1 (count (distinct (map one rs)))) (one (first rs))
                    ;; two things of one name: the first glob's is there first where every module has its own from the start
                    (every? :first? rs) (assoc (one (first rs)) :ambiguous true)
-                   :else :unsure)))))
+                   :else :unsure))))))
      (module-get mres ns nm))))
 
 ;; Two things of one name by globs (rust-refuse-1223): rustc's AmbiguityKind::GlobVsGlob and, in a `use` path from 2018 on, GlobVsOuter
@@ -526,6 +557,7 @@
              sees? #(or (nil? from) (true? (importable? from {:only %})))]
          (cond (:hyg r) nil
                r (when-let [[im imp] (:imp r)] (import-clash? im imp ns seen))
+               (waits? m ns nm) nil
                :else
                (let [globs (filter #(sees? (:glob-only %)) @(:globs m))
                      sure (for [g globs :let [r (seen-from m g ns nm seen)] :when (and (map? r) (not (:ambiguous r)) (sees? (:only r)))] (thing r))]
@@ -544,14 +576,26 @@
             (when (and f (not (pos? (compare (vec (drop 2 f)) (vec (drop 2 sp)))))) f)))
         sp)))
 
+(declare import-name)
+
+(defn- add-import!
+  "The import IMP of M, its name waiting for it (a library's file alone: as it was, its imports in rounds)"
+  [m imp]
+  (let [uid (Object.) imp (assoc imp :uid uid :ix (count @(:imports m)))]
+    (swap! (:imports m) conj imp)
+    (when-not *crate-path*
+      (if (:glob imp)
+        (swap! (:open m) conj uid)
+        (swap! (:waits m) assoc-in [(import-name imp) uid] #{:type :value :macro})))))
+
 (defn- collect-use [m tree [prefix ats] only]
   (let [path (fv tree :prefix) n (count (segs path))
         p (into prefix (segs path)) ats (into ats (when *dups* (map #(seg-place path %) (range n))))
         k (fv tree :kind)]
     (case (head k)
-      Simple (swap! (:imports m) conj {:path p :ats ats :only only :rename (id-name (some-val (second k))) :span (fv (fv tree :prefix) :span)
+      Simple (add-import! m {:path p :ats ats :only only :rename (id-name (some-val (second k))) :span (fv (fv tree :prefix) :span)
                                        :ident (or (some-val (second k)) (fv (if (and (next p) (= "self" (seg-name (peek p)))) (peek (pop p)) (peek p)) :ident))})
-      Glob (swap! (:imports m) conj {:path p :ats ats :glob true :only only :plain *plain*})
+      Glob (add-import! m {:path p :ats ats :glob true :only only :plain *plain*})
       Nested (doseq [t (fv k :items)] (collect-use m (if (= 'tuple (head t)) (second t) t) [p ats] only))
       nil)))
 
@@ -600,6 +644,9 @@
                (define-item! m :value (fv st :ident) sp {:t :local-def :kind (str "Static { safety: Safe, mutability: " mut ", nested: false }") :span (ident-span-at sp (fv st :ident)) :only (restricted-to m (fv item :vis))}))
       Mod (let [[_ _safety ident mk] k nm (id-name ident) mm (assoc (new-module m "Mod" (when (:std-path m) (str (:std-path m) "::" nm))) :name nm :place sp)]
             (when (and *macro-defs* (attr-on? item "macro_use")) (swap! *macro-defs* conj {:leaks true}))
+            ;; (a module a macro makes: a call in it is written where the macro's is, in no module check-macro-calls! could name)
+            (when (and *macro-defs* (or (not (root-span? sp)) (contains? *decl-marks* [:made sp]))) (swap! *macro-defs* conj {:made true}))
+            (when (and *macro-defs* (not= 'Loaded (head mk))) (swap! *macro-defs* conj {:unread true}))
             (if (and (not= 'Loaded (head mk)) (:std-path m) (std-module-res (:std-path mm)))
               ;; RF12: core's module of another file: std's names
               (define! m :type nm (std-module-res (:std-path mm)))
@@ -774,12 +821,13 @@
                 :else (recur (next ribs))))))))
 
 (defn- check-path!
-  "E0659 for the first segment of PATH that is two things; TRAIL resolve-path's"
-  [path ns trail]
+  "E0659 for the first segment of PATH that is two things; TRAIL resolve-path's; Q its `<T as TRAIT>`, whose trait's segments alone are
+  names of a scope: `<T>::NAME` has none"
+  [path ns trail q]
   (when (and *dups* (not *crate-path*))
-    (let [ss (segs path) n (count ss)]
+    (let [ss (segs path) n (count ss) end (if q (min (count trail) (long (fv q :position))) (count trail))]
       (loop [i 0]
-        (when (< i (count trail))
+        (when (< i end)
           (let [s (nth ss i) nm (seg-name s) cur (nth trail i) c (id-ctxt (fv s :ident)) sns (if (= i (dec n)) ns :type)]
             (if (cond (zero? i) (lexical-clash? sns nm c)
                       (= :root cur) (and *edition-2015* (clash? {:mod *root*} sns nm))
@@ -829,16 +877,16 @@
 
 (defmacro ^:private with-rib [rib & body] `(binding [*ribs* (conj *ribs* ~rib)] ~@body))
 
-(declare binder-rib walk-expr walk-ty walk-pat walk-block walk-item walk-generic-args walk walk-assoc report-use resolve-imports-of declare-imports! check-imports! check-macro-calls! all-modules)
+(declare binder-rib walk-expr walk-ty walk-pat walk-block walk-item walk-generic-args walk walk-assoc report-use settle-imports! declare-imports! check-imports! check-macro-calls! all-modules)
 
 (defn- walk-seg-args [path]
   (doseq [s (segs path)]
     (when-let [a (some-val (fv s :args))] (walk-generic-args a))))
 
-(defn- report-path [path ns]
+(defn- report-path [path ns & [q]]
   (let [ss (segs path)
         {:keys [res resolved trail]} (resolve-path path ns)
-        _ (check-path! path ns trail)
+        _ (check-path! path ns trail q)
         res (if (and (nil? res) (= ns :value) (== 1 (count ss)))
               nil res)]
     (walk-seg-args path)
@@ -881,7 +929,7 @@
   (let [k (fv t :kind)]
     (case (if (seq? k) (head k) k)
       Path (do (when-let [q (some-val (second k))] (walk-ty (fv q :ty)))
-               (report-path (nth k 2) :type))
+               (report-path (nth k 2) :type (some-val (second k))))
       ImplicitSelf (emit! (fv t :span) (lexical :type "Self" 0))
       ;; queue 600 (rust-host-1203b): a fn pointer type's parameter names bind nothing (late.rs's TyKind::FnPtr resolves
       ;; the signature's types alone, resolve_fn_signature): `fn(s: S)` in a parameter's type is not a local `s` of the
@@ -986,7 +1034,7 @@
                                                         (re-find #"^Const" (str (:kind r))) :def-like
                                                         :else nil)))]
               (if path-like?
-                (do (when (and *dups* (not *crate-path*) (lexical-clash? :value nm ctxt)) (ambiguous! ident (binding-span p nm)))
+                (do (when (and *dups* *pat-src* (not *crate-path*) (lexical-clash? :value nm ctxt)) (ambiguous! ident (binding-span p nm)))
                     (emit! (fv p :span) r))
                 (do (when (and *dups* *pat-src*)
                       ;; (whatever the two are, a function too: rustc cannot tell whether the name binds)
@@ -1001,9 +1049,9 @@
                         (when-not (contains? @*bindings* key)
                           (swap! *bindings* assoc key {:t :local :span (binding-span p nm)}))))
                     (when-let [s (some-val sub)] (walk-pat s)))))
-      TupleStruct (let [[_ q path pats] k] (report-path path :value) (doseq [x pats] (walk-pat x)))
-      Path (let [[_ q path] k] (report-path path :value))
-      Struct (let [[_ q path fields] k] (report-path path :type) (doseq [f fields] (walk-pat (fv f :pat))))
+      TupleStruct (let [[_ q path pats] k] (report-path path :value (some-val q)) (doseq [x pats] (walk-pat x)))
+      Path (let [[_ q path] k] (report-path path :value (some-val q)))
+      Struct (let [[_ q path fields] k] (report-path path :type (some-val q)) (doseq [f fields] (walk-pat (fv f :pat))))
       Or (let [alts (second k) sets (atom [])
                alt-pop! (fn [] (when *pat-ctx* (swap! sets conj (second (peek @*pat-ctx*)))) (pat-pop!))]
            (pat-push! :or)
@@ -1047,10 +1095,10 @@
   (let [k (fv e :kind)]
     (case (head k)
       Path (do (when-let [q (some-val (second k))] (walk-ty (fv q :ty)))
-               (report-path (nth k 2) :value))
+               (report-path (nth k 2) :value (some-val (second k))))
       Struct (let [se (second k)]
                (when-let [q (some-val (fv se :qself))] (walk-ty (fv q :ty)))
-               (report-path (fv se :path) :type)
+               (report-path (fv se :path) :type (some-val (fv se :qself)))
                (doseq [f (fv se :fields)] (walk-expr (fv f :expr)))
                (let [r (fv se :rest)] (when (= 'Base (head r)) (walk-expr (second r)))))
       If (let [[_ c then els] k
@@ -1113,7 +1161,7 @@
                     (do (walk k) (go (rest ss)))))))]
       (if m
         ;; (its modules' imports with its own, as the crate's)
-        (do (dotimes [_ (if (next (all-modules m)) 3 1)] (doseq [mm (all-modules m)] (resolve-imports-of mm)))
+        (do (settle-imports! m)
             (doseq [mm (all-modules m)] (declare-imports! mm) (check-imports! mm))
             (with-rib {:module m} (go stmts)))
         (go stmts)))))
@@ -1340,12 +1388,12 @@
         (when-let [p @*prelude*] (module-get p ns nm))
         (when (and (= ns :type) (contains? prims nm)) {:t :prim :name nm}))))
 
-(defn- import-leaf [m imp]
+(defn- import-leaf [m imp & [nss]]
   (let [p (:path imp) n (count p)
         last-nm (seg-name (peek p))
-        in-each (fn [f] (into {} (for [ns [:type :value :macro] :let [r (f ns)] :when r] [ns r])))]
+        in-each (fn [f] (into {} (for [ns (or nss [:type :value :macro]) :let [r (f ns)] :when r] [ns r])))]
     (cond
-      (= "self" last-nm) (when-let [r (resolve-import-path m (pop p))] {:type r})
+      (= "self" last-nm) (when-let [r (when (some #{:type} (or nss [:type])) (resolve-import-path m (pop p)))] {:type r})
       (next p) (when-let [base (resolve-import-path m (pop p))]
                  (in-each #(if (= :root base) (root-get % last-nm) (localize (module-get base % last-nm)))))
       ;; (a library's file alone: as before, the extern prelude and the parent module)
@@ -1467,11 +1515,16 @@
                           (or (next gs) (not-every? #(true? (importable? from {:only (:glob-only %)})) @(:globs m))) :unsure
                           :else (first gs)))))))
 
+(defn- bang-macro?
+  "Whether a macro of the library's is called with `!` (rustc's MacroKinds: 1 function-like, 2 an attribute, 4 a derive)"
+  [r]
+  (when-let [[_ k] (re-matches #"Macro\(MacroKinds\((\d+)\)\)" (str (:kind r)))] (odd? (long (parse-long k)))))
+
 (defn- check-macro-calls!
   "E0659 for the macro calls the text writes (*decl-marks*' [:call PATH]): silent where a macro_rules! of the name, or a block's import,
-  may be the one in scope"
+  may be the one in scope, and in a crate where a macro makes a module"
   [root]
-  (when (and *dups* (not *crate-path*) (not *edition-2015*) (not-any? :leaks @*macro-defs*))
+  (when (and *dups* (not *crate-path*) (not *edition-2015*) (not-any? #(or (:leaks %) (:made %)) @*macro-defs*))
     (let [mods (filter #(root-span? (:place %)) (all-modules root))
           home (fn [at] (or (last (filter (fn [m] (let [[a b c d] (:place m)] (and (not (pos? (compare [a b] at))) (neg? (compare at [c d]))))) mods)) root))]
       (doseq [k *decl-marks* :when (and (vector? k) (= :call (first k)))
@@ -1485,11 +1538,14 @@
               :when (and b (empty? (own-macros b nm #{(:uid b)}))
                          (not-any? #(and (not (:glob %)) (not (:done %)) (= nm (import-name %))) @(:imports b)))]
         (let [gs (glob-macros b nm #{(:uid b)}) sure (remove #{:unsure} gs)
-              ;; (std's macros, and core's in a no_std crate: `#[macro_use] extern crate std`)
-              outer (when one? (module-get {:t :def :path (if (get @*extern* "std") "std" "core")} :macro nm))]
+              ;; (rustc's StdLibPrelude: the prelude module's function-like macros; std's other macros, `hash_map!`, `assert_matches!`,
+              ;; are in no scope: library/std/tests/ambiguous-hash_map.rs)
+              outer (when-let [r (when (and one? @*prelude*) (module-get @*prelude* :macro nm))] (when (bang-macro? r) r))]
           (when (and (some #(= :local (first %)) sure)
                      (or (next sure) (and (= 1 (count gs)) outer)))
             (ambiguous! (fv (peek ss) :ident) (seg-place path (dec (count ss))))))))))
+
+(declare all-modules)
 
 (defn- import-define! [m imp ns r]
   (define! m ns (import-name imp) (cond-> (assoc (dissoc r :plain) :imp [m imp] :only (narrower (:only imp) (:only r)))
@@ -1533,6 +1589,126 @@
 
 (defn- all-modules [m]
   (cons m (mapcat (fn [r] (when-let [mm (:mod r)] (when (= (:parent mm) m) (all-modules mm)))) (vals @(:items m)))))
+
+;; A crate's imports (rust-refuse-1223), after rustc's resolve_imports: each asked again until none changes, each namespace of its own,
+;; so that the order of the modules and of the imports is nothing to the answer. What an import may yet bring waits (waits?): a name
+;; behind it is not taken from a glob or an outer scope meanwhile
+
+(defn- asked
+  "F's answer for the import IMP, and what it met: [R :hard|:soft|nil]"
+  [imp f]
+  (let [hit (atom #{}) r (binding [*import* {:uid (:uid imp) :hit hit}] (f))]
+    [r (cond (:hard @hit) :hard (:soft @hit) :soft)]))
+
+(defn- done!
+  "The import IMP of M after a step: RES what it brings, NSS the namespaces it may yet bring its name in"
+  [m imp res nss]
+  (swap! (:imports m) (fn [v] (mapv #(if (identical? (:uid %) (:uid imp)) (cond-> (assoc % :waits nss) (seq res) (assoc :done true :res res)) %) v)))
+  (let [nm (import-name imp)]
+    (swap! (:waits m) (fn [w] (let [x (if (seq nss) (assoc (get w nm) (:uid imp) nss) (dissoc (get w nm) (:uid imp)))]
+                                (if (seq x) (assoc w nm x) (dissoc w nm)))))))
+
+(defn- step-glob! "A glob import IMP of M asked once; whether it is done" [m imp]
+  (let [[r hit] (asked imp #(resolve-import-path m (:path imp)))]
+    (when (and (not= :hard hit) (module-like? r))
+      ;; (in the order of the text: what is first is asked of the globs, plain-glob?)
+      (swap! (:globs m) (fn [gs] (vec (sort-by :ix (conj gs (assoc r :glob-only (:only imp) :plain (first (asked imp #(plain-glob? m imp))) :ix (:ix imp)))))))
+      (swap! (:imports m) (fn [v] (mapv #(if (identical? (:uid %) (:uid imp)) (assoc % :done true) %) v)))
+      (swap! (:open m) disj (:uid imp))
+      true)))
+
+(defn- step-import! "A single import IMP of M asked once; whether it brings something new" [m imp]
+  (let [all (or (:waits imp) #{:type :value :macro})
+        rs (into {} (for [ns all] [ns (asked imp #(get (import-leaf m imp [ns]) ns))]))
+        new (into {} (for [[ns [r hit]] rs :when (and r (not= :hard hit))] [ns r]))
+        res (merge (:res imp) new)
+        ;; (what it surely does not bring it leaves to the globs, once it brings something)
+        nss (into #{} (for [[ns [r hit]] rs :when (and (not (contains? new ns)) (or hit (empty? res)))] ns))]
+    (doseq [[ns r] new] (import-define! m imp ns r))
+    (when (not= nss (:waits imp)) (done! m imp res nss))
+    (or (boolean (seq new)) (not= nss all))))
+
+(defn- step-imports! "The imports of MODS until none changes" [mods]
+  (loop []
+    (let [changed (atom false)]
+      (doseq [m mods imp @(:imports m)]
+        (when (if (:glob imp) (and (not (:done imp)) (step-glob! m imp)) (and (not= #{} (:waits imp)) (step-import! m imp)))
+          (reset! changed true)))
+      (when @changed (recur)))))
+
+(defn- cyclic-imports
+  "Of the imports LEFT ([M IMP]..) those that wait for each other in a circle alone: not one that surely finds nothing, nor one that
+  waits for such a one"
+  [left]
+  (let [waits (into {} (for [[m imp] left]
+                         [(:uid imp) (let [hit (atom #{})]
+                                       (binding [*import* {:uid (:uid imp) :hit hit}] (import-leaf m imp))
+                                       (disj @hit :hard :soft))]))]
+    (loop [live waits]
+      (let [gone (keep (fn [[u ws]] (when (or (empty? ws) (some #(not (contains? live %)) ws)) u)) live)]
+        (if (seq gone) (recur (apply dissoc live gone)) (into #{} (keys live)))))))
+
+(defn- settle-cycles!
+  "`a` with `use z::*; use b::f`, `b` with `use a::f`: rustc asks past the import in progress, and both are z's `f`. All asked before
+  one is defined, so that their order is nothing; again until no circle brings anything"
+  [mods left?]
+  (loop []
+    (let [left (vec (for [m mods imp @(:imports m) :when (and (left? imp) (empty? (:res imp)))] [m imp]))
+          cyc (if (seq left) (cyclic-imports left) #{})
+          got (vec (for [[m imp] left :when (contains? cyc (:uid imp))
+                         :let [res (binding [*cyclic* cyc] (first (asked imp #(import-leaf m imp))))] :when (seq res)]
+                     [m imp res]))]
+      (when (seq got)
+        (doseq [[m imp res] got] (doseq [[ns r] res] (import-define! m imp ns r)) (done! m imp res #{}))
+        (step-imports! mods)
+        (recur)))))
+
+(defn- settle-imports!
+  "Every import of the module ROOT and of those in it. At the end what still waits for a glob of no module, or for another that waits
+  for it, waits no more; an import that brings nothing keeps its name, an error where the name is used (wait!), but a macro's, which
+  the expansion knows"
+  [root]
+  (if *crate-path*
+    (dotimes [_ (if (or (identical? root *root*) (next (all-modules root))) 3 1)] (doseq [m (all-modules root)] (resolve-imports-of m)))
+    (let [mods (vec (all-modules root))]
+      (when (some #(seq @(:imports %)) mods)
+        (step-imports! mods)
+        (let [names (into #{} (keep :name) @*macro-defs*) left? (fn [imp] (and (not (:glob imp)) (not= #{} (:waits imp))))
+              macro? (fn [m imp] (let [nm (seg-name (peek (:path imp)))]
+                                   (or (contains? names nm) (contains? #{"crate" "$crate" "super"} nm)
+                                       ;; (`use $p;`, $p a path: the expansion leaves its placeholder)
+                                       (some #(str/starts-with? (str (seg-name %)) "__rf_g") (:path imp)) (vector? (first (asked imp #(macro-import m imp #{})))))))
+              release! (fn [] (doseq [m mods imp @(:imports m) :when (and (left? imp) (or (seq (:res imp)) (macro? m imp)))] (done! m imp (:res imp) #{})))]
+          (when (some #(or (seq @(:open %)) (some left? @(:imports %))) mods)
+            (release!)
+            (doseq [m mods] (reset! (:open m) #{}))
+            (step-imports! mods)
+            (release!)
+            (step-imports! mods)
+            (settle-cycles! mods left?)))))))
+
+(defn- unresolved-import!
+  "E0432: the import of M that brings the name NM, which nothing is found for, NM used; where it waits for another's name, that one.
+  Said of what a module of the crate lacks alone: a library's module may have what std-names.edn has not, a crate with a module in
+  a file not read (`mod x;`) anything; the name is then unresolved"
+  [m nm]
+  (when (and *dups* (not-any? :unread @*macro-defs*))
+    (loop [m m nm nm seen #{} first-imp nil]
+      (when-let [imp (some #(when (and (not (:glob %)) (= nm (import-name %)) (seq (:waits %)) (not (contains? seen (:uid %)))) %) @(:imports m))]
+        (let [hit (atom #{}) p (:path imp) n (count p)
+              bad (binding [*import* {:uid (:uid imp) :hit hit}]
+                    (import-leaf m imp)
+                    (first (remove #(resolve-import-path m (subvec p 0 %)) (range 1 n))))
+              k (or bad n)
+              base (when (> k 1) (binding [*import* {:uid (:uid imp) :hit (atom #{})}] (resolve-import-path m (subvec p 0 (dec k)))))
+              at {:sure (or (= 1 n) (= :root base) (boolean (and (:mod base) (nil? (:std-path (:mod base))))))
+                  :ident (fv (nth p (dec k)) :ident) :span (if bad (nth (:ats imp) (dec k)) (:span imp)) :names (map seg-name (subvec p 0 k))}
+              ;; (a circle: the first asked)
+              at (if (some seen @hit) first-imp at) seen (conj seen (:uid imp))
+              [m2 imp2] (first (for [mm (all-modules *root*) i @(:imports mm) :when (and (contains? @hit (:uid i)) (not (contains? seen (:uid i))))] [mm i]))]
+          (if imp2
+            (recur m2 (import-name imp2) seen (or first-imp at))
+            (when (:sure at) (dup! 0 "E0432" (:ident at) (:span at) (str "unresolved import `" (str/join "::" (remove #{"{{root}}"} (:names at))) "`")))))))))
 
 (defn- report-use-tree [m tree prefix]
   (let [p (into prefix (segs (fv tree :prefix)))
@@ -1579,7 +1755,7 @@
    (binding [*edition-2015* (and (not *crate-path*) (= "2015" (str (or edition (prelude-edition crate)))))
              *dups* dups
              *clashes* (when dups (atom {}))
-             *macro-defs* (when dups (atom []))
+             *macro-defs* (when-not *crate-path* (atom []))
              *decl-marks* (or decl-marks #{})
              *std* std-names
              *src* (when source (src-of source))
@@ -1590,7 +1766,7 @@
        (binding [*root* root]
          (collect-items root (fv crate :items))
          ;; the imports of every module, to a fixpoint across modules
-         (dotimes [_ 3] (doseq [m (all-modules root)] (resolve-imports-of m)))
+         (settle-imports! root)
          (doseq [m (all-modules root)] (declare-imports! m) (check-imports! m))
          (binding [*ribs* [{:module root}]]
            (doseq [it (fv crate :items)] (walk-item it)))

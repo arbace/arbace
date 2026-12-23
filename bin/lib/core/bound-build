@@ -8,9 +8,11 @@
 # runtime (arbace/scm) and the boundary between them. Keyed: .tmp/core-bound/key holds the digest of what the build is made from;
 # --ensure keeps the build when the key is the checkout's.
 # --compiled (doc/core/SPEC.md §36.22, CR8-C3): the build above (kept when its key is the checkout's), then each managed side of
-# duo, trio and quartet compiled from its lowered unit in the program's text by managed-compile's own functions (arbace.kernel.managedc
-# .scheme, .ocaml, .python and .js's `bound` verbs: a boundary's unit, its primitives looked up when it runs, its functions counted),
-# printed beside the build's packages (arbace/boundc/PROGRAM/{scheme,ocaml,js}, arbace/pymc/...), and tools/boundrun with one more file
+# duo, trio, quartet and quintet compiled from its lowered unit in the program's text by managed-compile's own functions
+# (arbace.kernel.managedc .scheme, .ocaml, .python, .js and .haskell's `bound` verbs: a boundary's unit, its primitives looked up
+# when it runs, its functions counted; Haskell's modules over a copy of package hs with hscompiled's file, its primops' kinds
+# asked of that copy, its closures' shapes of hsi's generator over the side's dump, boundrun quintet-aot: §36.34), printed beside
+# the build's packages (arbace/boundc/PROGRAM/{scheme,ocaml,js,hs}, arbace/pymc/...), and tools/boundrun with one more file
 # naming them, into .tmp/core-bound/compiled/boundrun (mode `compiled`); MANAGEDC_MUTANT=NAME a compiler's fault in every side, into
 # .tmp/core-bound/compiled-NAME. C's flat unit stays the core run's (CR3's evaluator). Keyed as the build.
 # --compiler-key [DIR]: the digest of the compiler's files (test/gate/steps.edn's :managedc and :core-tables) under DIR, the checkout by
@@ -56,16 +58,23 @@ if [ "${1:-}" = --compiled ]; then
   exec 9>&-
   "$0" --ensure
   . "$root/bin/lib/tools.bash"
-  mut=${MANAGEDC_MUTANT:-} cw=$out/compiled${MANAGEDC_MUTANT:+-$MANAGEDC_MUTANT} b=$root/test/core/bound progs="duo trio quartet"
+  mut=${MANAGEDC_MUTANT:-} cw=$out/compiled${MANAGEDC_MUTANT:+-$MANAGEDC_MUTANT} b=$root/test/core/bound progs="duo trio quartet quintet"
   ckey() {
     { cat "$out/key"; echo "mutant $mut"; compiler_key "$root"
       (cd "$root" && find tools/boundrun bin/build-go bin/lib/build-go bin/repr-go bin/lib/core/bound-build -type f | LC_ALL=C sort | xargs -d '\n' sha256sum)
-      for p in $progs; do sha256sum "$b/$p.core"; done; sha256sum "$b/quartet.pyir"; } | sha256sum | cut -c1-64; }
+      for p in $progs; do sha256sum "$b/$p.core"; done; sha256sum "$b/quartet.pyir" "$b/quintet.pyir"
+      # Haskell's side (§36.34): the dump hsi's generator reads for the shapes, the runtime's half, the library's pack's pin
+      (cd "$root" && find test/core/bound/quintet-hs go/arbace/hscompiled.ae go/arbace/hscompiled test/haskell/records/haskell-stg-libs.sha256 -type f \
+         | LC_ALL=C sort | xargs -d '\n' sha256sum); } | sha256sum | cut -c1-64; }
   k=$(ckey)
   if [ "${1:-}" = --ensure ] && [ -x "$cw/boundrun" ] && [ "$(cat "$cw/key" 2>"$TMPDIR/bound-key.err")" = "$k" ]; then
     echo "kept $cw/boundrun (its key the checkout's)"; exit 0
   fi
   rm -rf "$cw"; mkdir -p "$cw/units" "$cw/src" "$cw/go/boundrun"
+  # the module: the build's packages as they are (links; hsi's package hs a copy, Haskell's side below), the sides' beside them,
+  # boundrun with its glue
+  for d in "$out"/go/*/; do d=${d%/}; [ "${d##*/}" = boundrun ] || ln -s "$d" "$cw/go/${d##*/}"; done
+  cp "$out/go/go.mod" "$cw/go/"
   # PROGRAM CROP: the program's unit of that crop (its header's :source), as its own text
   unit() { awk -v c=":crop :$2 " '/^\(core\/unit /{on = index($0, c) > 0} on' "$b/$1.core"; }
   tool() { arbace_tool -m "$@" 2> >(grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing' >&2); }
@@ -113,27 +122,72 @@ if [ "${1:-}" = --compiled ]; then
     fi
     echo "bound-build --compiled: $p: $said"
   done
-  # Python's side (quartet's): its unit beside the IR text pyi loads, the package registered for that text (pyi's AotRegister); a
-  # module the compiler refuses is left to corepy's evaluator, named
-  unit quartet python > "$cw/units/quartet-python.core"
-  printf '%s\t%s\n' "$b/quartet.pyir" "$cw/units/quartet-python.core" > "$cw/units/python.list"
-  tool arbace.kernel.managedc.python bound "$root" "$cw/src" "$cw/units/python.list" > "$cw/quartet-python.log" 2>&1 \
-    || { echo "bound-build: quartet's Python side not compiled: $(tail -1 "$cw/quartet-python.log")" >&2; exit 3; }
-  if grep -q '^refused' "$cw/quartet-python.log"; then
-    why=$(grep -m1 '^refused' "$cw/quartet-python.log" | cut -f2 | sed 's/\\/\\\\/g; s/"/\\"/g')
-    echo "bound-build --compiled: quartet: Python's side refused, left to corepy's evaluator: $why"
-    glue_body+=$'\t'"compiledSides[\"quartet\"].refused[\"py\"] = \"${why:-refused}\""$'\n'
-  else
-    py=$(cut -f1 "$cw/quartet-python.log" | grep '^arbace/pymc/m'); glue_imports+=$'\t'"_ \"$py\""$'\n'
-    glue_body+=$'\t'"compiledSides[\"quartet\"].py = true"$'\n'
-    echo "bound-build --compiled: quartet: Python's side $py ($(cut -f2 "$cw/quartet-python.log" | head -1) code objects)"
-  fi
+  # Python's side (quartet's and quintet's): its unit beside the IR text pyi loads, the package registered for that text (pyi's
+  # AotRegister); a module the compiler refuses is left to corepy's evaluator, named
+  for p in quartet quintet; do
+    unit $p python > "$cw/units/$p-python.core"
+    printf '%s\t%s\n' "$b/$p.pyir" "$cw/units/$p-python.core" > "$cw/units/$p-python.list"
+    tool arbace.kernel.managedc.python bound "$root" "$cw/src" "$cw/units/$p-python.list" > "$cw/$p-python.log" 2>&1 \
+      || { echo "bound-build: $p's Python side not compiled: $(tail -1 "$cw/$p-python.log")" >&2; exit 3; }
+    if grep -q '^refused' "$cw/$p-python.log"; then
+      why=$(grep -m1 '^refused' "$cw/$p-python.log" | cut -f2 | sed 's/\\/\\\\/g; s/"/\\"/g')
+      echo "bound-build --compiled: $p: Python's side refused, left to corepy's evaluator: $why"
+      glue_body+=$'\t'"compiledSides[\"$p\"].refused[\"py\"] = \"${why:-refused}\""$'\n'
+    else
+      py=$(cut -f1 "$cw/$p-python.log" | grep '^arbace/pymc/m'); glue_imports+=$'\t'"_ \"$py\""$'\n'
+      glue_body+=$'\t'"compiledSides[\"$p\"].py = true"$'\n'
+      echo "bound-build --compiled: $p: Python's side $py ($(cut -f2 "$cw/$p-python.log" | head -1) code objects)"
+    fi
+  done
+  # Haskell's side (quintet's, doc/core/SPEC.md §36.34): hsi's package hs in the module a copy with hscompiled's file beside its own
+  # (the runtime's half, MC-32: the evaluators' executable keeps hsi's package as it is); the primops' kinds that package prints
+  # (MC_PRIMKINDS=1), the shapes hsi's generator gives the side's closures (boundrun quintet-aot over the side's dump, the library
+  # the oracle pack's STG); each module's unit as the program's text holds it compiled by managedc.haskell's bound verb, its
+  # functions counted, its closures registered by its package's Attach; a closure the compiler refuses is left to corehs's
+  # evaluator by name, a side it refuses (status 3) whole (CR8-C4 (a))
+  mkdir -p "$cw/hs"; rm -f "$cw/go/hs"; cp -r "$out/go/hs" "$cw/go/hs"
+  "$root/bin/repr-go" print --layout lines --no-line-directives "$root/go/arbace/hscompiled.ae" "$cw/hs/print" > "$cw/hs/print.log" 2>&1 \
+    || { tail -5 "$cw/hs/print.log" >&2; exit 1; }
+  cp "$cw/hs/print/zcompiled.go" "$cw/go/hs/"; rm -rf "$cw/hs/print"
+  mkdir -p "$cw/go/hskinds"; printf 'package main\n\nimport _ "arbace/hs"\n\nfunc main() {}\n' > "$cw/go/hskinds/main.go"
+  (cd "$cw/go" && CGO_ENABLED=0 GOFLAGS=-mod=mod GOCACHE=$out/gocache GOMAXPROCS=2 "$go" build -p 2 -trimpath -o "$cw/hs/hskinds" ./hskinds) \
+    > "$cw/hs/kinds.log" 2>&1 || { head -30 "$cw/hs/kinds.log" >&2; exit 1; }
+  rm -rf "$cw/go/hskinds"
+  MC_PRIMKINDS=1 "$cw/hs/hskinds" > "$cw/hs/kinds.tsv" 2>> "$cw/hs/kinds.log"; rm -f "$cw/hs/hskinds"
+  [ -s "$cw/hs/kinds.tsv" ] || { echo "bound-build: no primops' kinds (MC_PRIMKINDS=1)" >&2; exit 1; }
+  libs=$("$root/bin/hsi" libs-pack 2> "$cw/hs/libs.log" | tail -1)
+  [ -d "$libs" ] || { cat "$cw/hs/libs.log" >&2; echo "bound-build: no library's STG (bin/hsi libs-pack)" >&2; exit 1; }
+  "$out/boundrun" quintet-aot "$b/quintet.core" --libs "$libs" "$cw/hs/aot" > "$cw/hs/aot.log" 2>&1 < /dev/null \
+    || { tail -5 "$cw/hs/aot.log" >&2; exit 1; }
+  grep -rh 'AOTRegister("' "$cw/hs/aot" | sed 's/.*hs.AOTRegister("\(\([^"\\]\|\\.\)*\)", \(0x[0-9a-f]*\),.*/fn\t\1\t\3/' > "$cw/hs/shapes.tsv"
+  rm -rf "$cw/hs/aot"
+  for m in $(sed -n 's/^(op \[\] bound.world \[\] :attrs {:crop :haskell .*:modules \[\([^]]*\)\].*/\1/p' "$b/quintet.core" | tr -d '"'); do
+    awk -v c=":unit \"quintet/$m\"" '/^\(core\/unit /{on = index($0, c) > 0} on' "$b/quintet.core" > "$cw/units/quintet-hs-$m.core"
+    printf 'main:%s\t%s\n' "$m" "$cw/units/quintet-hs-$m.core"
+  done > "$cw/units/hs.list"
+  st=0; tool arbace.kernel.managedc.haskell bound "$root" "$cw/src" arbace/boundc/quintet/hs "$cw/hs/kinds.tsv" "$cw/hs/shapes.tsv" \
+    "$cw/units/hs.list" > "$cw/quintet-hs.log" 2>&1 || st=$?
+  if [ $st = 0 ]; then
+    i=0 said="" nl=0
+    while IFS=$'\t' read -r nm path n l f; do
+      glue_imports+=$'\t'"quintetH$i \"$path\""$'\n'
+      glue_body+=$'\t'"compiledSides[\"quintet\"].hs = append(compiledSides[\"quintet\"].hs, quintetH$i.Attach)"$'\n'
+      glue_body+=$'\t'"compiledSides[\"quintet\"].hsFns = append(compiledSides[\"quintet\"].hsFns, quintetH$i.Entered)"$'\n'
+      said+="${said:+, }$nm $n closures ($f functions)"; i=$((i + 1))
+    done < <(awk -F'\t' 'NF == 5 && $2 ~ /^arbace\/boundc\//' "$cw/quintet-hs.log")
+    [ $i -gt 0 ] || { echo "bound-build: quintet's Haskell side: no package ($(tail -1 "$cw/quintet-hs.log"))" >&2; exit 3; }
+    while IFS=$'\t' read -r _ key why; do
+      glue_body+=$'\t'"compiledSides[\"quintet\"].hsLeft = append(compiledSides[\"quintet\"].hsLeft, \"$(printf '%s' "$key" | sed 's/\\/\\\\/g; s/"/\\"/g')\")"$'\n'
+      nl=$((nl + 1))
+    done < <(grep '^left' "$cw/quintet-hs.log")
+    echo "bound-build --compiled: quintet: Haskell's side $said$([ $nl = 0 ] || echo "; left to corehs's evaluator: $(grep '^left' "$cw/quintet-hs.log" | cut -f2 | tr '\n' ';')")"
+  elif why=$(refusal "$cw/quintet-hs.log" $st) && [ -n "$why" ]; then
+    glue_body+=$'\t'"compiledSides[\"quintet\"].refused[\"hs\"] = \"$why\""$'\n'
+    echo "bound-build --compiled: quintet: Haskell's side refused, left to corehs's evaluator: $why"
+  else echo "bound-build: quintet's Haskell side not compiled: $(tail -1 "$cw/quintet-hs.log")" >&2; exit 3; fi
   echo "bound-build --compiled: C's flat units stay on CR3's evaluator"
   "$root/bin/build-go" --print-only --module arbace --layout lines --work "$cw/print" "$cw/src" > "$cw/print.log" 2>&1 \
     || { tail -5 "$cw/print.log" >&2; exit 1; }
-  # the module: the build's packages as they are (links), the sides' beside them, boundrun with its glue
-  for d in "$out"/go/*/; do d=${d%/}; [ "${d##*/}" = boundrun ] || ln -s "$d" "$cw/go/${d##*/}"; done
-  cp "$out/go/go.mod" "$cw/go/"
   [ ! -d "$cw/print/mod/boundc" ] || cp -r "$cw/print/mod/boundc" "$cw/go/"
   [ ! -d "$cw/print/mod/pymc" ] || cp -r "$cw/print/mod/pymc" "$cw/go/"
   cp "$root"/tools/boundrun/*.go "$cw/go/boundrun/"
