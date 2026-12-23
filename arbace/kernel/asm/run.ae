@@ -765,19 +765,33 @@
                   [0 0]]))))
 
 (defn- written
-  "What a system call that succeeds writes into its program's memory, [[NUMBER ARGUMENT BYTES WHEN] ...], by x86-64's numbers; BYTES a number, [ARGUMENT] or :result; WHEN,
+  "What a system call that succeeds writes into its program's memory, [[NUMBER ARGUMENT BYTES WHEN] ...], by x86-64's numbers; ARGUMENT an index or :result;
+  BYTES a number, [ARGUMENT], :result, :iov or :flock; WHEN,
   [ARGUMENT NUMBER], what an argument must be: of ioctl's requests TIOCGWINSZ alone. No more than Linux writes, or what stood there would be read; and of the calls passed on
   (:calls) each that writes: one missing here would keep the marks that stood there, and a read of it trap (§46.9)."
   [crop]
   ;; read, rt_sigprocmask, rt_sigpending, rt_sigaction, ioctl; readv (:iov, each buffer as far as the result reaches), clock_gettime,
   ;; fcntl's F_GETLK, clone's ptid under CLONE_PARENT_SETTID (WHEN [ARGUMENT BIT :bit], a bit set) (CRS23 mach-real-amd64, main 12-23)
-  (cond->> [[0 1 :result] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8 [1 0x5413]] [19 1 :iov] [228 1 16] [72 2 32 [1 5]]
-            [56 2 4 [0 0x100000 :bit]]]
+  ;; a review's findings (12-23): WHEN [ARGUMENT NUMBER] compares the 32 bits Linux reads of an int (ioctl's and fcntl's commands,
+  ;; arch_prctl's code); F_GETLK (:flock) writes l_type alone where no lock stands in the way (F_UNLCK, 2), else the whole struct flock;
+  ;; arch_prctl's ARCH_GET_FS and ARCH_GET_GS, the judge's own store of 8 bytes; mmap (ARGUMENT :result, its address the result), its pages
+  ;; new, with what the file or zeros give them
+  (cond->> [[0 1 :result] [14 2 [3]] [127 0 [1]] [13 2 (if (= crop :asm-riscv64) 24 32)] [16 2 8 [1 0x5413]] [19 1 :iov] [228 1 16] [72 2 :flock [1 5]]
+            [56 2 4 [0 0x100000 :bit]] [158 1 8 [0 0x1003]] [158 1 8 [0 0x1004]] [9 :result [1]]]
     ;; the controls' :written-dropped: clock_gettime's entry left out, which the check below names
     (= flat/*mutant* :written-dropped) (remove #(= 228 (first %)))
     true vec))
 
 (def ^:private writes-kept '(trap "a system call that writes what the program may not write, its code among it"))
+
+(defn- overlaps
+  "Whether the N bytes at A meet [LO, HI), unsigned and with no sum that wraps (a review's finding, 12-23: read(fd, _start, -_start) went
+  on, A+N being 0): A below HI, N not 0, and A at LO or past it, or N more than what lies between. The controls' :wrap-summed: A+N above LO."
+  [a n lo hi]
+  (let [u (fn [op x y] (list 'cmp op "u64" x y)) and* (fn [& xs] (reduce #(list 'bin "and" "u64" %1 %2) xs))]
+    (if (= flat/*mutant* :wrap-summed)
+      (and* (u "lt" a hi) (u "gt" (list 'bin "add" "u64" a n) lo))
+      (and* (u "lt" a hi) (u "ne" n '(i 0)) (list 'bin "or" "u64" (u "ge" a lo) (u "gt" n (list 'bin "sub" "u64" lo a)))))))
 
 (defn- written-statements
   "mach$ecall's statements for the entries of `written` whose number NRS holds (the number as x86-64's in (il 1)). MODE :hold, before the
@@ -789,44 +803,64 @@
   (let [is? (fn [nr] (list 'cmp "eq" "i64" '(il 1) (list 'i nr)))
         and* (fn [& xs] (reduce #(list 'bin "and" "u64" %1 %2) xs))
         cond-of (fn [nr w] (if-let [[a v bit] w]
-                             (and* (is? nr) (if bit (list 'cmp "ne" "u64" (list 'bin "and" "u64" (arg a) (list 'i v)) '(i 0)) (list 'cmp "eq" "u64" (arg a) (list 'i v))))
+                             (and* (is? nr) (cond bit (list 'cmp "ne" "u64" (list 'bin "and" "u64" (arg a) (list 'i v)) '(i 0))
+                                                  ;; an int, as Linux reads it: its low 32 bits (the controls' :when-wide, all 64)
+                                                  (= flat/*mutant* :when-wide) (list 'cmp "eq" "u64" (arg a) (list 'i v))
+                                                  :else (list 'cmp "eq" "u64" (list 'bin "and" "u64" (arg a) '(i 0xffffffff)) (list 'i v))))
                              (is? nr)))
         meets (fn [a n] (reduce #(list 'bin "or" "u64" %1 %2) '(i 0)
-                                (for [[lo hi] keep] (and* (list 'cmp "lt" "u64" a (list 'i hi)) (list 'cmp "gt" "u64" (list 'bin "add" "u64" a n) (list 'i lo))))))
+                                (for [[lo hi] keep] (overlaps a n (list 'i lo) (list 'i hi)))))
         gives (fn [a n] (eff (list 'call (list 'fnref h) [(list 'ai a) (list 'ai n) '(ai (i 1)) (list 'ai table)])))]
     (when (case mode :hold (and (seq keep) (not= flat/*mutant* :calls-anywhere)) :mark h)
       (vec (remove nil?
         (for [[nr at n w] (if (and (= mode :mark) (= flat/*mutant* :written-unseen)) [[0 1 :result]] (written crop)) :when (nrs nr)
-              ;; the controls' :hold-dropped: clock_gettime's hold left out
-              :when (not (and (= mode :hold) (= nr 228) (= flat/*mutant* :hold-dropped)))]
-          (if (= n :iov)
-            ;; readv: each iovec's buffer; marked as far as the result reaches (K the iovec, R what is left)
+              ;; the controls' :hold-dropped: clock_gettime's hold left out; :map-unmarked, mmap's pages
+              :when (not (and (= mode :hold) (= nr 228) (= flat/*mutant* :hold-dropped)))
+              :when (not (and (= mode :mark) (= nr 9) (= flat/*mutant* :map-unmarked)))
+              ;; memory of crt's own (mmap) is no memory a program keeps: marked, never held
+              :when (not (and (= mode :hold) (= at :result)))]
+          (case n
+            ;; readv: each iovec's buffer; marked as far as the result reaches (K the iovec, R what is left). No iovecs at 0: crt answers
+            ;; EFAULT, as Linux (a review's finding, 12-23)
+            :iov
             (when (and k (or (= mode :hold) (and r (not= flat/*mutant* :iov-unmarked))))
               (let [iov (list 'adds (arg at) (list 'il k) 16) base (ld iov) len (ld (list 'adds iov '(i 8) 1)) left (list 'il r)]
                 (if (= mode :hold)
                   (when-do (is? nr) (eff (list 'is k '(i 0)))
-                           (list 'loop (and* (list 'cmp "lt" "u64" (arg 2) '(i 1025)) (list 'cmp "lt" "u64" (list 'il k) (arg 2))) nil
+                           (list 'loop (and* (list 'cmp "ne" "u64" (arg at) '(i 0)) (list 'cmp "lt" "u64" (arg 2) '(i 1025)) (list 'cmp "lt" "u64" (list 'il k) (arg 2))) nil
                                  (list 'do [(when-do (meets base len) (eff writes-kept)) (eff (list 'is k (list 'bin "add" "u64" (list 'il k) '(i 1))))]) 0))
                   (let [n (list 'if (list 'cmp "lt" "u64" len left) len left)]
                     (when-do (is? nr) (eff (list 'is k '(i 0))) (eff (list 'is r res))
                              (list 'loop (and* (list 'cmp "lt" "u64" (list 'il k) (arg 2)) (list 'cmp "ne" "u64" left '(i 0))) nil
                                    (list 'do [(gives base n) (eff (list 'is r (list 'bin "sub" "u64" left n))) (eff (list 'is k (list 'bin "add" "u64" (list 'il k) '(i 1))))]) 0))))))
-            (let [size (cond (= n :result) (if (= mode :hold) (arg (inc (long at))) res) (vector? n) (arg (first n)) :else (list 'i n))]
-              (when-do (cond-of nr w) (if (= mode :hold) (when-do (meets (arg at) size) (eff writes-kept)) (gives (arg at) size)))))))))))
+            ;; F_GETLK: struct flock's 32 bytes copied back; with no lock in the way crt writes l_type alone, F_UNLCK (2), and the rest stays
+            ;; as it was (the controls' :flock-whole: all 32 marked)
+            :flock
+            (when-do (cond-of nr w)
+                     (if (= mode :hold)
+                       (when-do (meets (arg at) '(i 32)) (eff writes-kept))
+                       (if (= flat/*mutant* :flock-whole)
+                         (gives (arg at) '(i 32))
+                         (let [t (list 'bin "and" "u64" (ld (arg at)) '(i 0xffff))] (list 'do [(when-do (list 'cmp "eq" "u64" t '(i 2)) (gives (arg at) '(i 2))) (when-do (list 'cmp "ne" "u64" t '(i 2)) (gives (arg at) '(i 32)))])))))
+            (let [size (cond (= n :result) (if (= mode :hold) (arg (inc (long at))) res) (vector? n) (arg (first n)) :else (list 'i n))
+                  a (if (= at :result) res (arg at))]
+              (when-do (cond-of nr w) (if (= mode :hold) (when-do (meets a size) (eff writes-kept)) (gives a size)))))))))))
 
 (def ^:private writes-nothing
   "The calls passed on that write nothing into the program's memory, by x86-64's numbers: write, open, close, lseek, munmap, writev, getpid,
   exit, kill, rmdir, unlink, gettid, set_tid_address, exit_group, sched_yield, futex, tkill, tgkill, set_robust_list, rt_tgsigqueueinfo;
-  mmap, mprotect and brk, memory of their own (crt's); rt_sigreturn, the signal's frame the judge's own; fork and vfork, refused by name.
+  mprotect and brk, memory of crt's own; rt_sigreturn, the signal's frame the judge's own; fork and vfork, refused by name.
   (clone is `written`'s, its ptid; its ctid, cleared at a thread's end, a limit of §46.9.)"
-  #{1 2 3 8 11 20 39 60 62 84 87 186 218 231 24 202 200 234 273 297 9 10 12 15 57 58})
+  #{1 2 3 8 11 20 39 60 62 84 87 186 218 231 24 202 200 234 273 297 10 12 15 57 58})
 
 (defn- calls-written
-  "CROP's calls passed on (machines', threads' and signals' :calls), each written's or writes-nothing's: a call added that writes into the
-  program's memory and is not in `written` would keep the marks that stood there (main, 12-23). A refusal naming the first that is neither."
+  "CROP's calls passed on (machines', threads' and signals' :calls) and those the judge answers itself (arch_prctl, :prctl), each written's or
+  writes-nothing's: a call added that writes into the program's memory and is not in `written` would keep the marks that stood there
+  (main, 12-23). A refusal naming the first that is neither."
   [crop]
   (let [ws (set (map first (written crop)))
-        all (into (sorted-set) (concat (vals (:calls (machines crop))) (vals (:calls (threads crop))) (vals (:calls (signal-machines crop)))))]
+        all (into (sorted-set) (concat (vals (:calls (machines crop))) (vals (:calls (threads crop))) (vals (:calls (signal-machines crop)))
+                                       (keep :number [(prctl-of crop)])))]
     (when-let [n (first (remove #(or (ws %) (writes-nothing %)) all))]
       (throw (ex-info (str "call " n " passed on is neither in what calls write nor in those that write nothing") {:asm/class :written})))))
 
@@ -881,8 +915,15 @@
         ;; to mark (r)
         readv? (some #{19} (vals calls)) holes (get (:fn p) :holes)
         ar (+ (long slots) (if (or holes readv?) 1 0)) r (when (and holes readv?) (inc (long ar)))
-        ws (fn [mode nrs] (written-statements crop mode (every-pred nrs (set (vals calls))) {:arg #(ld (cell (nth args %))) :res (ld (cell result)) :keep keep :h holes :table (:table p)
-                                                             :k (when (or holes readv?) slots) :r r}))]
+        ;; where the result's register is the first argument's (arm64's x0, riscv64's a0), the arguments are kept in six slots of their own
+        ;; before the call, which the marks after it read (a review's finding, 12-23: rt_sigpending's buffer never marked, clone's flags
+        ;; read from the new thread's id); the controls' :args-after, the registers read after the call
+        sv (when (and holes (= result (first args)) (not= flat/*mutant* :args-after)) (+ (long ar) 1 (if r 1 0)))
+        ;; the calls passed on and those the judge answers itself (arch_prctl)
+        passed (set (concat (vals calls) (remove nil? [(:number prctl)])))
+        ws (fn [mode nrs] (written-statements crop mode (every-pred nrs passed)
+                                              {:arg (if (and sv (= mode :mark)) #(list 'il (+ (long sv) (long %))) #(ld (cell (nth args %)))) :res (ld (cell result))
+                                               :keep keep :h holes :table (:table p) :k (when (or holes readv?) slots) :r r}))]
     (assoc p :commands
            ;; ci takes a static and a function by its number, declared before its use and in order
            ;; streamed (flat/*streamed*), :codes stands where the functions' code commands go, :codes of the result makes them
@@ -898,18 +939,26 @@
                  [(list 'fn main "main") (list 'fn (get (:fn p) "ecall") "mach$ecall") (list 'fn sys "__syscall6")
                   ;; the call's number looked up; the reservation is gone after it (Linux's return from a trap)
                   ;; and how many arguments it reads (`arity`), in the slot after the holes': those after them are passed as 0 (undef-any-1223)
-                  (list 'code (get (:fn p) "ecall") (+ (long ar) 1 (if r 1 0)) 0 0 0 0 []
+                  (list 'code (get (:fn p) "ecall") (+ (long ar) 1 (if r 1 0) (if sv 6 0)) 0 0 0 0 []
                         (list 'do (vec (concat
                                         sw [(eff (list 'is 0 (ld (cell number)))) (eff '(is 1 (i -1))) (eff (list 'is ar '(i 6)))]
                                         (for [[a b] (sort calls)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i a))
                                                                         (list 'do [(eff (list 'is 1 (list 'i b))) (eff (list 'is ar (list 'i (arity-of b))))])))
-                                        ;; arch_prctl: the segment's base is a cell, set or stored here, never passed on (machines' :prctl)
+                                        ;; the arguments as the call finds them, for the marks after it
+                                        (when sv (for [i (range 6)] (eff (list 'is (+ (long sv) i) (ld (cell (nth args i)))))))
+                                        ;; arch_prctl: the segment's base is a cell, set or stored here, never passed on (machines' :prctl). Its code an
+                                        ;; int, as Linux reads it; ARCH_SET_FS and ARCH_SET_GS refuse an address past the user's (TASK_SIZE_MAX, EPERM);
+                                        ;; the store of ARCH_GET_FS and ARCH_GET_GS is `written`'s, held and marked (a review's findings, 12-23)
                                         (when prctl
-                                          (let [code (ld (cell (nth args 0))) addr (ld (cell (nth args 1))) back [(st (cell :resv-size) '(i 0)) (st (cell result) '(i 0)) '(ret)]]
+                                          (let [code (list 'bin "and" "u64" (ld (cell (nth args 0))) '(i 0xffffffff)) addr (ld (cell (nth args 1)))
+                                                back [(st (cell :resv-size) '(i 0)) (st (cell result) '(i 0)) '(ret)]
+                                                perm (list 'when (list 'cmp "ge" "u64" addr '(i 0x7ffffffff000)) (list 'do [(st (cell :resv-size) '(i 0)) (st (cell result) '(i -1)) '(ret)]))]
                                             [(list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i (:number prctl)))
                                                    (list 'do (vec (concat
-                                                                   (for [[k c] (sort (:set prctl))] (list 'when (list 'cmp "eq" "u64" code (list 'i k)) (list 'do (into (if (= flat/*mutant* :prctl-unwritten) [] [(st (cell c) addr)]) back))))
-                                                                   (for [[k c] (sort (:get prctl))] (list 'when (list 'cmp "eq" "u64" code (list 'i k)) (list 'do (into [(st addr (ld (cell c)))] back))))
+                                                                   [(eff (list 'is 1 (list 'i 158)))]
+                                                                   (for [[k c] (sort (:set prctl))] (list 'when (list 'cmp "eq" "u64" code (list 'i k)) (list 'do (into (if (= flat/*mutant* :prctl-unwritten) [perm] [perm (st (cell c) addr)]) back))))
+                                                                   (when-not (= flat/*mutant* :prctl-unheld) (ws :hold #{158}))
+                                                                   (for [[k c] (sort (:get prctl))] (list 'when (list 'cmp "eq" "u64" code (list 'i k)) (list 'do (vec (concat [(st addr (ld (cell c)))] (when-not (= flat/*mutant* :prctl-unheld) (ws :mark #{158})) back)))))
                                                                    [(eff '(trap "arch_prctl of a code this judge has no meaning for"))]))))]))
                                         ;; in a program lowered with no thread whose call may be clone's by a number not known there (a :clones hook
                                         ;; takes it for none, as :signals does, §44.11): a clone or a fork there, its own trap by name
@@ -930,11 +979,10 @@
                                                                    :let [arg #(ld (cell (nth args %))) and* #(reduce (fn [a b] (list 'bin "and" "u64" a b)) %&)]]
                                                                (and* (list 'cmp "eq" "i64" '(il 1) (list 'i nr))
                                                                      (if (= nr 9) (list 'cmp "ne" "u64" (list 'bin "and" "u64" (arg 3) '(i 0x10)) '(i 0)) '(i 1))
-                                                                     (list 'cmp "lt" "u64" (arg at) (list 'i hi))
-                                                                     (list 'cmp "gt" "u64" (list 'bin "add" "u64" (arg at) (arg n)) (list 'i lo))))))
+                                                                     (overlaps (arg at) (arg n) (list 'i lo) (list 'i hi))))))
                                                (list 'do [(eff writes-kept)]))]
                                         ;; a call that would write what is kept: each of `written`'s, held off it (main 12-23: one table for both)
-                                        (ws :hold (complement #{56}))
+                                        (ws :hold (complement #{56 158}))
                                         ;; an mprotect that takes PROT_EXEC from a page of the code: Linux faults at the next instruction fetched there, which the
                                         ;; lowered code never fetches (what mmap and mprotect permit otherwise is crt's to keep, §44.6)
                                         (when (and protects (seq code-pages) (not= flat/*mutant* :exec-kept))
@@ -945,8 +993,7 @@
                                                                (list 'cmp "ne" "u64" (arg 1) '(i 0))
                                                                (reduce #(list 'bin "or" "u64" %1 %2)
                                                                        (for [[lo hi] code-pages]
-                                                                         (and* (list 'cmp "lt" "u64" (arg 0) (list 'i hi))
-                                                                               (list 'cmp "gt" "u64" (list 'bin "add" "u64" (arg 0) (page-up (arg 1))) (list 'i lo))))))
+                                                                         (overlaps (arg 0) (page-up (arg 1)) (list 'i lo) (list 'i hi)))))
                                                    (list 'do [(eff '(trap "a system call that takes the execution away from the code"))]))]))
                                         ;; what write and writev hand on must have a value
                                         (when-let [h (get (:fn p) :holes)]
@@ -963,7 +1010,7 @@
                                                                                       (list 'if '(bin "or" "u64" (cmp "eq" "i64" (il 1) (i 9)) (cmp "eq" "i64" (il 1) (i 10))) '(i 3) v)
                                                                                       v))))]
                                           ;; what a call that succeeded wrote has a value (§46.9): each of `written`'s
-                                          (let [read-in (when holes (when-do (list 'cmp "ge" "i64" (ld (cell result)) '(i 0)) (list 'do (ws :mark (complement #{56})))))]
+                                          (let [read-in (when holes (when-do (list 'cmp "ge" "i64" (ld (cell result)) '(i 0)) (list 'do (ws :mark (complement #{56 158})))))]
                                           ;; with a handler: rt_sigaction and rt_sigreturn its own, the signals kept for the call's end delivered after its result
                                           (if signals
                                             (concat (:sigaction sc) [((:insys sc) 1) (when-do (quote (cmp "ne" "i64" (il 1) (i 13))) g) ((:insys sc) 0) read-in] (:drain sc))
