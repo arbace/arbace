@@ -262,7 +262,7 @@
 #                                         --sample the gate's: a program a stage
 #        bin/core-kernel native-exe build UNIT OUT | census UNIT ID     the static linux/amd64 executable Arbace compiles alone
 #        bin/core-kernel native-exe-sample   (doc/core/BACKEND-PILOT.md §27; bin/lib/core/native-exe), its fixtures and controls
-#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal|known|spin]
+#        bin/core-kernel native-sample [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal|known|spin|yield]
 #                                         CR12's pilot (doc/core/BACKEND-PILOT.md, arbace.kernel.native): c-sample.core and
 #                                         native-sample.core's code commands emitted as the host's code (arm64, or amd64 on
 #                                         x86_64; CORE_KERNEL_ISA), each instruction checked by the ISA's decoder (a64i,
@@ -1630,6 +1630,37 @@ nat_store_rows() {
   done
 }
 
+# nat_yield_rows DIR NW ISA: what runs at a poll's yield (native-yield-1223, BACKEND-PILOT.md §25.3; native-sample --only yield runs
+# these alone): native-yield.core, a loop without a call while a thread or a signal's handler moves the heap, maps, unmaps or
+# protects the page the loop uses, each case natively (the default image and --regs loop's) as the evaluator, whose own line or
+# fault is the case's. The controls (--native-yield-state): stale, the windows kept over the yield, which the thread's cases
+# tell; bare, the stack's pointer not published there, so that the handler's frame lies over the interrupted function's locals
+nat_yield_rows() {
+  local dir=$1 nw=$2 isa=$3 core=$1/native-yield.core a m w l ev r c
+  nat_yield_n=0 nat_yield_bad=0
+  { arbace_tool -m arbace.kernel.native emit "$core" "$nw/yield-off.img" --isa "$isa" &&
+    arbace_tool -m arbace.kernel.native emit "$core" "$nw/yield-loop.img" --isa "$isa" --regs loop; } > "$nw/yield.emit" 2>&1 ||
+    { echo "   FAIL yield: not emitted: $(tail -1 "$nw/yield.emit")"; nat_yield_n=1 nat_yield_bad=1; return 0; }
+  for a in tb:flag tm:flag tr:store tu:load tl:locals hb:flag hm:flag hr:store hu:load hl:locals cb:flag cm:flag cr:store cu:load; do
+    l=${a#*:} a=${a%%:*}
+    ev=$(nat_one 60 "$core" $a | cut -f1-4)
+    case $l in store|load) w="139 flatrun: fault: segmentation fault at " ;; *) w="43 $(echo "$l 1" | sha256sum | cut -d' ' -f1) " ;; esac
+    case $l in store|load) r="$(cut -f1,4 <<< "$ev" | tr '\t' ' ')" ;; *) r="$(cut -f1,2 <<< "$ev" | tr '\t' ' ') " ;; esac
+    if [[ "$r" != "$w"* ]]; then nat_yield_n=$((nat_yield_n + 1)) nat_yield_bad=$((nat_yield_bad + 1)); echo "   FAIL yield $a: the evaluator's own run is not its case's: $ev"; continue; fi
+    for m in off loop; do
+      nat_yield_n=$((nat_yield_n + 1))
+      r=$(nat_one 60 --native "$nw/yield-$m.img" "$core" $a | cut -f1-4)
+      if [ "$r" = "$ev" ]; then echo "   ok   yield $a --regs $m: as the evaluator, status $(cut -f1 <<< "$ev")"
+      else echo "   FAIL yield $a --regs $m: $r; the evaluator's $ev"; nat_yield_bad=$((nat_yield_bad + 1)); fi
+      case $a in tb|tm|tr|tu) c=stale ;; hl) c=bare ;; *) continue ;; esac
+      nat_reject "$nw/yield-$m.img" "$core" $a "line:$l" --native-yield-state $c; nat_yield_n=$((nat_yield_n + 1))
+      if [ -z "$nat_why" ]; then echo "   ok   control yield $a --regs $m, --native-yield-state $c: rejected by the judge ($nat_got)"
+      else echo "   FAIL control yield $a --regs $m, --native-yield-state $c: $nat_why"; nat_yield_bad=$((nat_yield_bad + 1)); fi
+    done
+  done
+  rm -f "$nw/yield-off.img" "$nw/yield-loop.img"
+}
+
 # nat_spin_rows DIR NW ISA: spins with no call in their loops (doc/c/SPEC.md, ci's preemption budget; atomic-spin-1223; native-sample
 # --only spin runs these alone): test/core/kernel/spin-atomic.c built by `prov build`, each case (its header: an atomic load, a lock,
 # a leaf, a weak CAS, a ticket lock, three threads, a futex wait, a signal, a signal in a called frame) on the evaluator and natively,
@@ -2168,8 +2199,8 @@ run_native_sample() {
     case $1 in
       --isa) isa=$2; shift 2 ;;
       --decode-only) decode=1; shift ;;
-      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = far ] || [ "$only" = templates ] || [ "$only" = depth ] || [ "$only" = known ] || [ "$only" = spin ] || [ "$only" = seal ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|far|templates|depth|seal|known|spin" >&2; return 2; } ;;
-      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal|known|spin]" >&2; return 2 ;;
+      --only) only=$2; shift 2; [ "$only" = entry ] || [ "$only" = store ] || [ "$only" = regs ] || [ "$only" = temps ] || [ "$only" = far ] || [ "$only" = templates ] || [ "$only" = depth ] || [ "$only" = known ] || [ "$only" = spin ] || [ "$only" = yield ] || [ "$only" = seal ] || { echo "core-kernel native-sample: --only entry|store|regs|temps|far|templates|depth|seal|known|spin" >&2; return 2; } ;;
+      *) echo "core-kernel native-sample: [--isa arm64|amd64] [--decode-only | --only entry|store|regs|temps|far|templates|depth|seal|known|spin|yield]" >&2; return 2 ;;
     esac
   done
   if [ -n "$decode" ]; then run_native_decode "$isa"; return; fi # after the loop: --decode-only --isa ISA checked the host's ISA
@@ -2184,11 +2215,15 @@ run_native_sample() {
   if [ "$isa" != "$native_isa" ]; then echo "core-kernel native-sample: $isa's code runs on its own host (this one runs $native_isa's); --decode-only checks it here" >&2; return 2; fi
   "$root/bin/lib/core/flat-build" --ensure >&2 || return 1
   rm -rf "$nw"; mkdir -p "$nw"
-  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad nat_far_n nat_far_bad nat_seal_n nat_seal_bad nat_spin_n nat_spin_bad nat_known_n nat_known_bad
+  local nat_entry_n nat_entry_bad nat_store_n nat_store_bad nat_regs_n nat_regs_bad nat_temps_n nat_temps_bad nat_depth_n nat_depth_bad nat_far_n nat_far_bad nat_seal_n nat_seal_bad nat_spin_n nat_spin_bad nat_yield_n nat_yield_bad nat_known_n nat_known_bad
   . "$root/bin/lib/core/regs"
   if [ "$only" = seal ]; then
     nat_seal_rows "$dir" "$nw" $isa || return 1
     echo "core.kernel native sample, the binary images alone: $nat_seal_n judged, $nat_seal_bad failed"; [ $nat_seal_bad = 0 ]; return
+  fi
+  if [ "$only" = yield ]; then
+    nat_yield_rows "$dir" "$nw" $isa || return 1
+    echo "core.kernel native sample, what runs at a yield alone: $nat_yield_n judged, $nat_yield_bad failed"; [ $nat_yield_bad = 0 ]; return
   fi
   if [ "$only" = spin ]; then
     nat_spin_rows "$dir" "$nw" $isa || return 1
@@ -2877,6 +2912,9 @@ EOF10
   # the spins without a call (atomic-spin-1223; doc/c/SPEC.md, the preemption budget)
   nat_spin_rows "$dir" "$nw" $isa || return 1
   n=$((n + nat_spin_n)); bad=$((bad + nat_spin_bad))
+  # what a thread or a handler does to the memory while a native loop yields (native-yield-1223)
+  nat_yield_rows "$dir" "$nw" $isa || return 1
+  n=$((n + nat_yield_n)); bad=$((bad + nat_yield_bad))
   # CR12-P9's probe: native-sample p (kernel's loops, about 2.5 s natively, no exit) beside a GC and a stop of the world every
   # 20 ms and a 1 ms ticker (flatrun --gc-probe): with the poll the stops go on; the same code with the countdown never
   # reaching zero (--native-poll-budget 2^64-1, the control) holds them for the loop's length

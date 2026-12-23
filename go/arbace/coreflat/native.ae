@@ -157,6 +157,10 @@
 
 (go/var ^{:tag bool :doc "NativeWindowsStale: tools/flatrun --native-windows stale sets it (a control): a window kept when its slab was unmapped.\n"} NativeWindowsStale false)
 
+(go/var ^{:tag bool :doc "NativeYieldStale: tools/flatrun --native-yield stale sets it (a control): the windows kept over a poll's yield, whatever ran there\n(native-yield-1223).\n"} NativeYieldStale false)
+
+(go/var ^{:tag bool :doc "NativeYieldBare: tools/flatrun --native-yield bare sets it (a control): a poll's yield leaves the thread's frame, stack\npointer, depth and arena top those of the entry from Go (native-yield-1223).\n"} NativeYieldBare false)
+
 (go/var ^{:tag (* NativeImage) :doc "Native, when set (tools/flatrun --native), is the image whose functions replace their commands' bodies.\n"} Native)
 
 (go/const ^{:doc "pollBudget is the back edges a native function runs between two yields to Go (CR12-P9 (a), BACKEND-PILOT.md §14),\nchosen by measurement: at native-sample's kernel (about 9 ns a back edge) a yield every 140 µs (about 35 µs at 2 ns a back\nedge), a runtime.GC() beside it 1.7 ms on average against the poll's 4.4 ms at 65536, the loop 4 % slower than without\nthe poll (2 % the poll's instructions, 2 % the yields).\n"} pollBudget 16384)
@@ -864,8 +868,28 @@
                     (inc! (.-Yields cur))
                     ;; with threads or a timer, a yield is its PollBudget back edges, each counted as the interpreter counts
                     ;; them (ci's BackEdges; crt-signals-1223, atomic-spin-1223): a native loop with no call, spinning on a flag
-                    ;; another thread or a handler sets, lets it run
-                    (ci/BackEdges t (yieldEdges))
+                    ;; another thread or a handler sets, lets it run. What runs there finds the thread as a step's evaluator does:
+                    ;; the innermost frame, the C stack's pointer, the depth and the arena's top (a handler's own native calls
+                    ;; start above this chain's); and it may have mapped, unmapped or protected memory, moved the heap or
+                    ;; started a thread: the windows again, as after a call's step (native-yield-1223)
+                    (when (.-Watch (.-Sys p))
+                      (let [sfr fr
+                            depth (.-Depth t)]
+                        (when (not NativeYieldBare)
+                          (when nested
+                            (set! sfr (nativeFrames (subslice env 0) fr))
+                            (set! (.-Depth t) (+ depth (- (max 0 (- (.-MaxDepth p) depth)) (conv int (aget env 35))))))
+                          (set! (.-Top t) sfr)
+                          (set! (.-SP t) (aget env 22))
+                          (when (!= a0 0)
+                            (set! arenaTop (conv int (/ (- (aget env 20) a0) 8)))))
+                        (ci/BackEdges t (yieldEdges))
+                        (set! (.-Depth t) depth)
+                        (set! (.-Top t) fr)
+                        (when (not NativeYieldStale)
+                          (.set win (subslice env 0) m t (.-Base fr)))
+                        (when (!= (.-Sched (.-Sys p)) nil)
+                          (aset env 21 0))))
                     (when YieldGosched
                       (runtime/Gosched))
                     (when NativeStackMove

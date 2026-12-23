@@ -3161,6 +3161,14 @@ which is such a mapping; but the census's programs hide the larger case, since t
 - After every call's step, the only one that can unmap, each window's slab is looked up again; one that was unmapped, split or
   replaced gives its window back to its first slab (`set`).
 
+- **After a poll's yield too** (native-yield-1223). While a second thread runs or a timer is armed, a yield may run another thread or a
+  signal's handler. `run` then does what it does around a call's step: before, it publishes the innermost frame, the C stack's pointer, the
+  depth and the arena's top; after, it sets the windows again and ends native calls if a thread was started. Until then neither was done. A
+  loop went on over memory another thread had unmapped, protected or (brk past the heap's capacity) moved: a flag set there was never seen, a
+  store into a read-only page landed. And a handler's own native calls and frame lay over those of the function it interrupted: a crash, or
+  its locals overwritten. `native-sample --only yield` (native-yield.c): fourteen cases, two images each, as the evaluator; the
+  controls `--native-yield-state stale` and `bare`, each half left out.
+
 Which slabs the windows cover changes only which accesses step, never what one gives. No instruction changed.
 
 ### 25.4 What it gives (amd64)
