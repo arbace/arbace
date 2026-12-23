@@ -24284,7 +24284,8 @@ every unit is kept stale, and `ARBACE_C2J_UNITS_CHECK` refuses the run.
 ### 33.10 The switch
 
 `ARBACE_C2J_CORE`, read by `arbace.c2j.main`: unset, empty or 0, c2j's own (the default); 1, every source of `arbace/`; else paths or
-their beginnings, separated by commas; any other value fails the run. The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
+their beginnings, separated by commas; any other value fails the run, and so does, by name, a path that takes no source (of the run's
+recorded ones in a run over all of them; in a run over listed ones, a path that names nothing on `ARBACE_PATH`). The emitter is no part of the program: it is loaded from `ARBACE_PATH` once the program's
 units are read, so none of its own is compiled in; not there, the run fails and says so.
 
 - `ARBACE_C2J_CORE_TEXT`, not empty: each unit goes through its printed text on its way to the emitter (§33.12, CLJE-16).
