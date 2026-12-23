@@ -27,7 +27,7 @@
 
 (def ^:dynamic *mutant* "A control's lowering made wrong on purpose: :signed-compare, :loop-step, :stride, :verification, :float-round, :cast, :lane,
   :tensor-alias, :linalg-out, :switch, :attr, :lattice, :listed, :vscale,
-  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d, :runner-status, :ctor-priority, :wide-half, :pool-pad, :async-error." nil)
+  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d, :runner-status, :ctor-priority, :wide-half, :pool-pad, :async-error, :call-thread." nil)
 
 (defn- no [cls & msg] (throw (ex-info (apply str msg) {:mlirflat/class cls})))
 
@@ -2145,11 +2145,12 @@
                  false)))))
 (defn- spawn!
   "The coroutine NM started on a thread of its own, its closure the values VALS of TYPES in a buffer of the heap (the
-  coroutine's frame, as CoroSplit's: never freed here)."
-  [nm types vals]
+  coroutine's frame, as CoroSplit's: never freed here). HOLD?: the caller waits until the coroutine first waits or ends (an
+  async.call: MLIR's coroutine runs in its caller up to its first suspension). Mutant :call-thread: an async.call not held."
+  [nm types vals hold?]
   (let [[offs size] (result-layout types) env (keep! (arun "malloc" (ai (i (max 8 (long size))))))]
     (doseq [[off t v] (map vector offs types vals)] (write-result! (at env (i off) 1) t v))
-    (effect! (rt-call 'ecall "mlirflat_async_spawn" [(ai (list 'fa (self-ref nm))) (ai env)]))))
+    (effect! (rt-call 'ecall "mlirflat_async_spawn" [(ai (list 'fa (self-ref nm))) (ai env) (ai (i (if hold? 1 0)))]))))
 
 (defop async.execute [o]
   (let [[deps opers] (segs o) deps (vals-of deps) opers (vals-of opers) results (mapv async-new! (:outs o)) r (first (:regions o))
@@ -2162,7 +2163,7 @@
                     (doseq [[k v] (map vector free cs)] (def! k v))
                     (coro-body! (vec rs) r (fn [] (doseq [d ds] (await-checked! d))
                                              (mapv (fn [x] (await-checked! x) (read-result! (astore x) (async-vtype (:t x)))) os))))))
-    (spawn! nm types ents)
+    (spawn! nm types ents false)
     (def-results! o results)))
 (defop async.call [o]
   (let [nm (sym-of (attr o :callee)) f (or (get (:afns @*tasks*) nm) (no "symbol" "async.call of @" nm ", no async.func"))
@@ -2172,7 +2173,7 @@
                  (swap! *tasks* assoc-in [:lowered nm] tn)
                  (coroutine! tn types f (fn [vals] (let [[rs as] (split-at (count results) vals)]
                                                      (coro-body! (vec rs) (first (:regions (opts-of f))) (fn [] (vec as))))))))]
-    (spawn! tn types (concat results args))
+    (spawn! tn types (concat results args) (not= *mutant* :call-thread))
     (def-results! o results)))
 (defop [async.yield async.return] [o] (*yield* o))
 (defop async.await [o]

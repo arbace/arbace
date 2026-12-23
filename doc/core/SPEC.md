@@ -26195,16 +26195,23 @@ and AwaitOpLoweringBase):
 
 Outside a coroutine, an await of an object in the error state is cf.assert's failure, with "Awaited async operand is in
 error state". async.runtime.await and async.runtime.is_error are the runtime's own: a wait that does not look at the error
-state, and a read of it. An async.call runs its async.func's coroutine on a thread of its own, the arguments in its closure.
-MLIR starts the coroutine in the caller, up to its first await of something not available. None of the five runs can tell
-the difference, since the caller only waits for its results.
+state, and a read of it.
+
+**An async.call starts its coroutine in the caller.** MLIR runs the coroutine in its caller up to its first suspension: the
+first await of something not available, or the end. So a side effect before that await comes before the caller's next one.
+The call's coroutine runs on a thread of its own, the arguments in its closure, and the caller waits until the coroutine
+first waits or ends: `mlirflat_async_spawn`'s HOLD, released by `mlirflat_async_await` before it blocks and by the thread's
+end. The caller has handed the baton to the coroutine and takes it back at its first wait. An async.execute's body is not
+held: MLIR gives it to the runtime's thread pool. The own program `mlir-flat/async-call.mlir` prints in the callee after a loop
+of calls and before its await, and in the caller after the call: 1, 2, 3. The control `:call-thread` starts the coroutine
+unheld, the caller going on at once, and prints 2, 1, 3.
 
 **Checks.** The five runs pass on ci, each held to mliri's record. The own program `mlir-flat/async.mlir` covers:
 - a closure of an index, a float, a vector and a memref;
 - a value of a vector;
 - a chain of dependencies, each seeing the one before's store;
 - a group's ranks and its error state.
-It is in the sample, with async-func.mlir. The control `:async-error` makes a failed coroutine's results available instead of
+It is in the sample, with async-call.mlir and async-func.mlir. The control `:async-error` makes a failed coroutine's results available instead of
 in error, and it must fail: async-error.mlir's CHECK lines reject it, and so do the own program's.
 
 **Not covered**:
