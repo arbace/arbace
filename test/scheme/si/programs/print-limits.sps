@@ -2,7 +2,9 @@
 ;; printer does not read: a print a limit would change is refused by name (an &assertion whose who is the limit), each caught and
 ;; its who printed; a print the limit leaves alone runs. Chez 10.3.0's own answers beside each line, from its mats (6.ms's mats
 ;; print-parameters and print-radix, misc.ms's print-vector-length) and the pinned Chez's runs of the review's p1.sps. Before
-;; this, si printed every one of them unlimited, and (print-vector-length) was #t.
+;; this, si printed every one of them unlimited, and (print-vector-length) was #t. crops-silent-1223's review, T3 and T4: an empty
+;; vector below print-level is printed, as Chez prints it; a sublist shared by two places, a bytevector, a flonum under print-radix
+;; and a box's content are checked (the check refuses where it cannot tell Chez's answer is the unlimited one).
 (import (chezscheme))
 (define (try name thunk)
   (display name) (display ": ")
@@ -23,4 +25,9 @@
 (try "write under length 1" (lambda () (parameterize ([print-length 1]) (write '(1 2)) "")))                         ; Chez: (1 ...)
 (try "radix 37" (lambda () (parameterize ([print-radix 37]) (format "~s" 35))))                                       ; Chez: refused by print-radix
 (try "length -1" (lambda () (parameterize ([print-length -1]) 1)))                                                    ; Chez: refused by print-length
+(try "level 1, an empty vector" (lambda () (parameterize ([print-level 1]) (format "~s" (list 1 (vector))))))                ; Chez: (1 #())
+(try "level 2, a shared sublist" (lambda () (let ([s (list 1)]) (parameterize ([print-level 2]) (format "~s" (list s (list s)))))))         ; Chez: ((1) (...))
+(try "length 2, a bytevector" (lambda () (parameterize ([print-length 2]) (format "~s" (bytevector 1 2 3)))))       ; Chez: not probed here
+(try "radix 16, a flonum" (lambda () (parameterize ([print-radix 16]) (format "~s" 1.5))))                          ; Chez: not probed here
+(try "length 1, a box" (lambda () (parameterize ([print-length 1]) (format "~s" (box (list 1 2))))))                ; Chez: #&(1 ...)
 (try "no limits" (lambda () (parameterize ([print-length #f] [print-level #f] [print-vector-length #f]) (format "~s" '(1 #(2 2))))))
