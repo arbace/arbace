@@ -92,7 +92,8 @@ mkdir -p "$t/pw"
 (cd "$src" && root=$src && . "$src/bin/lib/tools.bash" && arbace_tool -p "$src/test" -m java.check plan "$root/test/java/ref-jdk26.edn" "$t/pw" --list "$t/list.txt") > "$t/plan.out" 2>&1
 if [ "$(cat "$t/pw/run.list" 2>&1)" = "$(head -2 "$t/jls.ids")" ]; then ok "plan --list: the listed tests alone"; else no "plan --list: $(cat "$t/pw/run.list" "$t/plan.out" 2>&1 | head -3)"; fi
 if grep -q -- '--list) list=$(realpath -m "$2")' "$root/bin/java-check" && grep -q 'pargs+=(--list "$list")' "$root/bin/java-check" \
-   && grep -q 'if \[ -n "$only" \] || \[ -n "$list" \] || \[ -n "$essential" \]; then : > "$save/partial"' "$root/bin/java-check"; then ok "bin/java-check --list: passed to plan, its --save partial"
+   && awk 'index($0, ": > \"$save/partial\"") && index($0, "[ -n \"$list\" ]") && index($0, "[ -n \"$core_partial\" ]") { f = 1 } END { exit !f }' \
+        "$root/bin/java-check"; then ok "bin/java-check --list: passed to plan, its --save partial (a list's run and the core's subset)"
 else no "bin/java-check --list's wiring"; fi
 "$root/bin/java-check" --list "$t/list.txt" --essential > "$t/ess.out" 2>&1
 if [ $? = 2 ] && grep -q 'with --essential' "$t/ess.out"; then ok "--list with --essential refused"; else no "--list with --essential: $(head -2 "$t/ess.out")"; fi
