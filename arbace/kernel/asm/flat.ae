@@ -155,17 +155,21 @@
   block set to a number is that number (an address made in two steps, and so a jump through a register that is a direct one), but at
   an ENTERED address, which is reached from elsewhere too, and after a call. With a second argument, {CELL NUMBER}, more that is known there (`stacked`)."
   [t hooks insns entered local mode]
-  (let [instance (fn [a known]
-                   (let [{:keys [insn ops mods next to]} (get insns a)]
-                     (try (m/instance t insn ops mods {:pc a :next next :target (or to :target) :known (into mode known)})
-                          (catch arbace.lang.ExceptionInfo e (throw (ex-info (str (.getMessage e) " (at " (hex a) ")") (ex-data e)))))))
+  (let [;; asked twice where nothing more is known: for what the instructions after it know, and for itself
+        instance (memoize
+                  (fn [a known]
+                    (let [{:keys [insn ops mods next to]} (get insns a)]
+                      (try (m/instance t insn ops mods {:pc a :next next :target (or to :target) :known (into mode known)})
+                           (catch arbace.lang.ExceptionInfo e (throw (ex-info (str (.getMessage e) " (at " (hex a) ")") (ex-data e))))))))
+        ;; most of a program's x87 instructions are one of a few, their registers' numbers put in
+        simplified (memoize x87/simplified)
         after (fn [known a]
                 (let [h (get hooks (:insn (get insns a))) ss (cond (nil? h) (instance a known) (= *mutant* :no-result) [])]
                   (if (or (nil? ss) (and (not= *mutant* :known-past-calls) (some #(= 'call (first %)) ss)))
                     {}
                     (reduce (fn [m s] (let [m (reduce dissoc m (sets s))] (if-let [n (when (= 'set (first s)) (known-number (nth s 2)))] (assoc m (second s) n) m))) known ss))))
         stackish (when-let [{:keys [of top full]} (:stack t)] (into #{top full} (get (:arrays t) of)))
-        put-in (fn [ss] (if (and stackish (some stackish (tree-seq coll? seq ss))) (x87/simplified ss) ss))
+        put-in (fn [ss] (if (and stackish (some stackish (tree-seq coll? seq ss))) (simplified ss) ss))
         cache (atom {})
         known-at (fn [a]
                    (loop [b a chain ()]
@@ -289,6 +293,8 @@
 (defn- after-tail "The cells wanted when a function goes on as F and does not come back: MINE its own exit's." [sums mine f]
   (if (= *mutant* :tail-forgets-wanted) (:in (sums f)) (into (set/difference mine (:out (sums f))) (:in (sums f)))))
 
+(def ^:private ^:dynamic *pruned* "An atom, {[ADDRESS OUT] {:ss STATEMENTS :in CELLS}}, what `flow` has made of an instruction for the cells wanted after it; made again by one
+  program's own alone." nil)
 (defn- flow
   "A function's instructions by the summaries SUMS {F {:in CELLS :out CELLS}}: {ADDRESS {:ss STATEMENTS :in CELLS}}, the statements without the sets
   nothing reads, :in the cells wanted before it."
@@ -304,11 +310,13 @@
                               (= 'ret (first end)) mine
                               :else (reduce into #{} (map #(wanted in %) (goes-to x))))
                     out (if (and (= *mutant* :flags-in-block) (not= 1 (count (goes-to x)))) (set (remove flag? out)) out)
-                    [ss' _] (if (= *mutant* :keep-dead) [ss nil] (prune ss out (temps end)))
-                    ;; a part set is the rest kept: the cell is wanted before
-                    parts (for [s ss' y (tree s) :when (and (seq? y) (= 'put (first y)))] (second y))]
-                {:ss ss' :in (reduce into (set/difference out (set (mapcat #(case (first %) set [(second %)] undef (rest %) nil) ss')))
-                                     (list* parts (if (= kind :host) #{} (reads end)) (map reads ss')))}))
+                    make (fn []
+                           (let [[ss' _] (if (= *mutant* :keep-dead) [ss nil] (prune ss out (temps end)))
+                                 ;; a part set is the rest kept: the cell is wanted before
+                                 parts (for [s ss' y (tree s) :when (and (seq? y) (= 'put (first y)))] (second y))]
+                             {:ss ss' :in (reduce into (set/difference out (set (mapcat #(case (first %) set [(second %)] undef (rest %) nil) ss')))
+                                                  (list* parts (if (= kind :host) #{} (reads end)) (map reads ss')))}))]
+                (or (get @*pruned* [a out]) (let [r (make)] (swap! *pruned* assoc [a out] r) r))))
         b (reverse (get bodies entry))]
     (loop [in {}]
       (let [[in' r] (reduce (fn [[in r] a] (let [o (one in a)] [(assoc in a (:in o)) (assoc r a o)])) [in {}] b)]
@@ -1124,7 +1132,7 @@
                                  (if (some #(contains? mode %) ms) (recur (reduce dissoc mode ms)) [insn fs cs mode])))
           ;; the mode's cells that are cells only where a program sets them (:apart): elsewhere the state has no place for them, and is what it is without them
           gone (set (filter #(contains? mode %) (:apart (:float t))))]
-      (binding [*kept* (case *mutant* :exceptions-local #{} :exceptions-always (set (:sticky (:float t))) reads-of)]
+      (binding [*pruned* (atom {}) *kept* (case *mutant* :exceptions-local #{} :exceptions-always (set (:sticky (:float t))) reads-of)]
         (let [es (vec (sort (keys (:bodies fs))))
               sums (summaries insn fs)
               protects (boolean (some :takes (for [[_ b] (:bodies fs) a b] (insn a))))
