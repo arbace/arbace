@@ -1777,7 +1777,8 @@ nat_templates_rows() {
   # enumerated from its source (arbace.kernel.native templates), one function each, checked as an image: none refused but its
   # controls, each by its own rule (amd64: the red-zone's, write-r14's and x87-cw-store's templates by the ABI's and the x87's, control-name's pushq by the
   # whitelist's names, control-exe by RSP; arm64: control-name's svc by the names, control-x18, -x28, -x30 and -sp by the registers kept, control-exe's ldur by the names); on
-  # arm64 the whitelist (check_a64.ae's a64Allowed) is the forms' names exactly: none missing, none dead
+  # arm64 the whitelist (check_a64.ae's a64Allowed) is the forms' names exactly: none missing, none dead; a store-exclusive alone in its function
+  # is refused by its pairing (check_a64.ae's a64Exclusive: no load-exclusive of its own before it), as an image's would be
   arbace_tool -m arbace.kernel.native templates "$root/arbace/kernel/native/$isa.ae" "$nw/templates.img" --isa $isa > "$nw/templates.log" \
     || { cat "$nw/templates.log"; return 1; }
   r=$("$flat_exe" --native-check "$nw/templates.img"); nat_tpl_n=$((nat_tpl_n + 1))
@@ -1786,7 +1787,7 @@ nat_templates_rows() {
     why=$(awk -F'\t' '$3 == "refused" && !(($2 == "control-name" && $4 ~ /^whitelist: .*: PUSH64r is not a template.s instruction$/) || ($2 == "control-exe" && $4 ~ /^whitelist: .*: MOV64rr names RSP /) || ($2 ~ /^control-L/ && $4 ~ /^whitelist: .* names (RSP|R14) |^x87: .* reaches the control word.s place$/))' <<< "$r")
   else
     nctl=6
-    why=$(awk -F'\t' '$3 == "refused" && !(($2 == "control-name" && $4 ~ /^whitelist: .*: svc is not a template.s instruction$/) || ($2 == "control-exe" && $4 ~ /^whitelist: .*: ldur is not a template.s instruction$/) || ($2 ~ /^control-(x18|x28|x30|sp)$/ && index($4, "names " substr($2, 9) " ") > 0 && $4 ~ /^whitelist: /))' <<< "$r")
+    why=$(awk -F'\t' '$3 == "refused" && !(($2 == "control-name" && $4 ~ /^whitelist: .*: svc is not a template.s instruction$/) || ($2 == "control-exe" && $4 ~ /^whitelist: .*: ldur is not a template.s instruction$/) || ($2 ~ /^control-(x18|x28|x30|sp)$/ && index($4, "names " substr($2, 9) " ") > 0 && $4 ~ /^whitelist: /) || $4 ~ /^whitelist: word [0-9]+ \(stlxr[bh]? .*: no load-exclusive of its own before it$/)' <<< "$r")
     names=$(sed -n 's/^names: //p' "$nw/templates.log" | tr ' ' '\n' | LC_ALL=C sort)
     wl=$(awk '/} a64Allowed$/ { on = 1; next } on && /^$/ { exit } on' "$root/go/arbace/corecheck/check_a64.ae" | grep -o '\["[^"]*" true\]' | cut -d'"' -f2 | LC_ALL=C sort)
     dead=$(LC_ALL=C comm -23 <(echo "$wl") <(echo "$names") | paste -sd' '); missing=$(LC_ALL=C comm -13 <(echo "$wl") <(echo "$names") | paste -sd' ')
@@ -1830,6 +1831,56 @@ nat_templates_rows() {
   got=$(tpl_own "$nw/own-reg.ae"); nat_tpl_n=$((nat_tpl_n + 1))
   if [ "$got" != "$own" ] && grep -qF -- "$f" <<< "$got"; then echo "   ok   control own-reg: an executable's own form of a register it keeps is not a recorded one: $f..."
   else echo "   FAIL control own-reg: $got"; nat_tpl_bad=$((nat_tpl_bad + 1)); fi
+  nat_atomic_controls "$nw" $isa
+}
+
+# nat_atomic_controls NW ISA: the loader's rules of the atomic accesses (CR11-W44 (b), doc/core/SPEC.md §22.17), by hand-made images
+# checked by flatrun --native-check: the templates' own shapes taken (the check lists a refused function alone); on amd64 a lock prefix on another instruction (a store, a register's
+# add, an xchg), a cmpxchg without its lock and an xchg with a displacement refused; on arm64 a store-exclusive without its own
+# load-exclusive, of another address, whose status no branch reads, and a barrier other than dmb ish refused. Each function is
+# one image's: FN-NAME WANT (ok, or the refusal's words) and its instructions. Adds to nat_tpl_n and nat_tpl_bad.
+nat_atomic_controls() {
+  local nw=$1 isa=$2 img=$1/atomic-controls.img r name want got n=0 bad=0 rows
+  if [ $isa = amd64 ]; then
+    printf 'arbace-native 4 amd64\n' > "$img"
+    rows='templates-cmpxchg|ok|f0490fb138 (cmpxchgq {:prefix ["lock"]} (mem {:base r8}) (reg rdi)) | CMPXCHG64rm R8 1 - 0 - RDI
+templates-xadd|ok|f0490fc138 (xaddq {:prefix ["lock"]} (mem {:base r8}) (reg rdi)) | XADD64rm RDI RDI R8 1 - 0 -
+templates-xchg|ok|498738 (xchgq (mem {:base r8}) (reg rdi)) | XCHG64rm RDI RDI R8 1 - 0 -
+templates-mfence|ok|0faef0 (mfence) | MFENCE
+lock-mov|MOV64mr with a lock or rep prefix|f0498938 (movq {:prefix ["lock"]} (mem {:base r8}) (reg rdi)) | MOV64mr R8 1 - 0 - RDI
+lock-add|ADD64rr with a lock or rep prefix|f04801ca (addq {:prefix ["lock"]} (reg rdx) (reg rcx)) | ADD64rr RDX RDX RCX
+lock-xchg|XCHG64rm with a lock prefix|f0498738 (xchgq {:prefix ["lock"]} (mem {:base r8}) (reg rdi)) | XCHG64rm RDI RDI R8 1 - 0 -
+cmpxchg-unlocked|CMPXCHG64rm without its lock prefix|490fb138 (cmpxchgq (mem {:base r8}) (reg rdi)) | CMPXCHG64rm R8 1 - 0 - RDI
+xchg-displaced|its address is not the templates|49877808 (xchgq (mem {:base r8 :disp 8}) (reg rdi)) | XCHG64rm RDI RDI R8 1 - 8 -'
+    while IFS='|' read -r name want r; do
+      local hex=${r%% *} rest=${r#* }
+      printf 'fn %d 0 %d 0 0 %s\ni 0 %s %s|%s\ni %d c3 (retq) | RET64\nend\n' $n $((${#hex} / 2 + 1)) "$name" "$hex" "${rest%%|*}" "${rest#*|}" $((${#hex} / 2)) >> "$img"
+      n=$((n + 1))
+    done <<< "$rows"
+  else
+    printf 'arbace-native 3 arm64\n' > "$img"
+    # ldaxrb w9, [x15]; stlxrb w17, w9, [x15]; cbnz x17, +8; ret; ret: the templates' shape, and each control one change of it
+    local ld='w 085ffde9 (ldaxrb (reg w9) (mem (reg x15)))' st='w 0811fde9 (stlxrb (reg w17) (reg w9) (mem (reg x15)))'
+    local br='w b5000051 (cbnz (reg x17) (imm 8))' ret='w d65f03c0 (ret)'
+    rows="templates-exclusive|ok|$ld;$st;$br;$ret;$ret
+templates-dmb|ok|w d5033bbf (dmb ish);$ret
+store-alone|no load-exclusive of its own before it|$st;$br;$ret;$ret
+store-elsewhere|of another width or address|$ld;w 0811fd2f (stlxrb (reg w17) (reg w15) (mem (reg x9)));$br;$ret;$ret
+status-unread|its status is not the branch's after it|$ld;$st;$ret
+dmb-ishld|is not the templates' (dmb ish)|w d50339bf (dmb ishld);$ret"
+    while IFS='|' read -r name want r; do
+      printf 'fn %d 0 %d 0 0 %s\n%s\nend\n' $n $(($(tr -cd ';' <<< "$r" | wc -c) + 1)) "$name" "${r//;/$'\n'}" >> "$img"
+      n=$((n + 1))
+    done <<< "$rows"
+  fi
+  r=$("$flat_exe" --native-check "$img" 2>&1)
+  while IFS='|' read -r name want _; do
+    got=$(awk -F'\t' -v f="$name" '$2 == f { print $3 "\t" $4 }' <<< "$r")
+    nat_tpl_n=$((nat_tpl_n + 1))
+    if { [ "$want" = ok ] && [ -z "$got" ]; } || { [ "$want" != ok ] && [ "${got%%$'\t'*}" = refused ] && grep -qF -- "$want" <<< "$got"; }; then
+      echo "   ok   control atomics $name: ${got:-taken}" | cut -c1-200
+    else echo "   FAIL control atomics $name: wanted $want, got ${got:-nothing} $(tail -1 <<< "$r" | cut -c1-80)"; nat_tpl_bad=$((nat_tpl_bad + 1)); fi
+  done <<< "$rows"
 }
 
 # run_native_sample: test/core/kernel/c-sample.core and native-sample.core emitted, each run natively against the evaluator (the

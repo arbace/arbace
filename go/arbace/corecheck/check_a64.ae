@@ -8,7 +8,7 @@
     [a64i "arbace/a64i"]
     [coreflat "arbace/coreflat"]])
 
-(go/var ^{:tag (map string bool) :doc "a64Allowed is arm64's whitelist (queue 756, as x86Allowed is amd64's, CR12-A8 (a)): the instructions arm64's templates\nemit (arbace.kernel.native.arm64), by the form's name, each one the templates' test produces (bin/core-kernel native-sample\n--isa arm64 --decode-only: arbace.kernel.native.arm64-templates). Anything else a64i decodes (svc, bl, blr, msr, mrs, hvc,\nbrk, the exclusives and atomics, the SIMD forms, ...) is refused.\n"} a64Allowed
+(go/var ^{:tag (map string bool) :doc "a64Allowed is arm64's whitelist (queue 756, as x86Allowed is amd64's, CR12-A8 (a)): the instructions arm64's templates\nemit (arbace.kernel.native.arm64), by the form's name, each one the templates' test produces (bin/core-kernel native-sample\n--isa arm64 --decode-only: arbace.kernel.native.arm64-templates); the atomic accesses and dmb ish held to their shape too\n(a64Atomic, CR11-W44 (b)). Anything else a64i decodes (svc, bl, blr, msr, mrs, hvc, brk, the other exclusives and atomics,\nthe SIMD forms, ...) is refused.\n"} a64Allowed
   (lit (map string bool)
     ["adc" true] ["adcs" true] ["add" true] ["adds" true] ["adr" true] ["and" true] ["asr" true] ["b" true] ["b.cc" true]
     ["b.eq" true] ["b.ge" true] ["b.gt" true] ["b.hi" true] ["b.hs" true] ["b.le" true] ["b.lo" true] ["b.ls" true]
@@ -19,18 +19,76 @@
     ["movz" true] ["msub" true] ["mul" true] ["mvn" true] ["neg" true] ["negs" true] ["ngc" true] ["ngcs" true] ["orr" true]
     ["ret" true] ["sbc" true] ["sbcs" true] ["sbfx" true] ["scvtf" true] ["sdiv" true] ["stp" true] ["str" true]
     ["strb" true] ["strh" true] ["sub" true] ["subs" true] ["sxtb" true] ["sxth" true] ["sxtw" true] ["tbnz" true]
-    ["tbz" true] ["tst" true] ["ubfx" true] ["ucvtf" true] ["udiv" true] ["umulh" true] ["uxtb" true] ["uxth" true]))
+    ["tbz" true] ["tst" true] ["ubfx" true] ["ucvtf" true] ["udiv" true] ["umulh" true] ["uxtb" true] ["uxth" true]
+    ;; the atomic accesses (CR11-W44 (b)), each held to its shape (a64AtomicForm) and a store-exclusive to its pairing (a64Exclusive)
+    ["dmb" true] ["ldar" true] ["ldarb" true] ["ldarh" true] ["ldaxr" true] ["ldaxrb" true] ["ldaxrh" true] ["stlr" true]
+    ["stlrb" true] ["stlrh" true] ["stlxr" true] ["stlxrb" true] ["stlxrh" true]))
 
 (go/var ^{:tag (map string bool) :doc "a64Kept are the registers no template names (BACKEND-PILOT.md §9): x18 (the platform's), x28 (Go's g), x29 (the\nframe pointer), x30 (the link register: ret returns through it) and sp, in both widths. x15 (the x87 routines' return, br x15) and x17 (the\nnative area's base) are the templates' own (queue 737).\n"} a64Kept
   (lit (map string bool) ["x18" true] ["w18" true] ["x28" true] ["w28" true] ["x29" true] ["w29" true] ["x30" true] ["w30" true]
     ["sp" true] ["wsp" true]))
 
+(go/var ^{:tag (map string string) :doc "a64Atomic are the atomic accesses' forms (CR11-W44 (b), doc/core/SPEC.md §22.17), by name: the suffix of the width (\"\" a word\nor a doubleword's, b, h) and the kind: ld a load-acquire, st a store-release, lx the load-exclusive, sx the store-exclusive.\nEach is admitted in one shape alone (a64AtomicForm), a store-exclusive only after its own load-exclusive and before the branch\non its status (a64Exclusive).\n"} a64Atomic
+  (lit (map string string)
+    ["ldar" "ld"] ["ldarb" "ldb"] ["ldarh" "ldh"] ["stlr" "st"] ["stlrb" "stb"] ["stlrh" "sth"]
+    ["ldaxr" "lx"] ["ldaxrb" "lxb"] ["ldaxrh" "lxh"] ["stlxr" "sx"] ["stlxrb" "sxb"] ["stlxrh" "sxh"]))
+
+(go/func a64Reg "a64Reg is whether the field s (a register operand's name and its closing parens) names one of the registers of the prefix\np (x or w), its parens exactly close.\n" ^bool [^string s ^string p ^string close]
+  (when (or (not (strings/HasPrefix s p)) (not (strings/HasSuffix s close)))
+    (return false))
+  (let [(values n err) (strconv/Atoi (strings/TrimSuffix (strings/TrimPrefix s p) close))]
+    (return (and (== err nil) (>= n 0) (<= n 30)))))
+
+(go/func a64AtomicForm "a64AtomicForm is the refusal of an atomic access's form by its shape, \"\" when it is the templates' (arbace.kernel.native.arm64's\natomic!): (NAME (reg R) (mem (reg xB))), a store-exclusive (NAME (reg wS) (reg R) (mem (reg xB))), R a w register but\nfor a doubleword's, no offset, no other addressing mode; a fence is (dmb ish) alone.\n" ^string [^string form]
+  (let [f (strings/Fields form)
+        h (strings/TrimPrefix (aget f 0) "(")]
+    (when (== h "dmb")
+      (when (!= form "(dmb ish)")
+        (return (fmt/Sprintf "%s is not the templates' (dmb ish)" form)))
+      (return ""))
+    (let [k (aget a64Atomic h)
+          n 6
+          d 2]
+      (when (strings/HasPrefix k "sx")
+        (set! n 8)
+        (set! d 4))
+      (when (!= (len f) n)
+        (return (fmt/Sprintf "%s is not an atomic access of the templates' shape" form)))
+      (when (and (== n 8) (or (!= (aget f 1) "(reg") (not (a64Reg (aget f 2) "w" ")"))))
+        (return (fmt/Sprintf "%s: its status is no w register" form)))
+      (when (or (!= (aget f (- d 1)) "(reg") (not (or (a64Reg (aget f d) "w" ")") (and (== (len k) 2) (a64Reg (aget f d) "x" ")"))))
+                (!= (aget f (+ d 1)) "(mem") (!= (aget f (+ d 2)) "(reg") (not (a64Reg (aget f (+ d 3)) "x" ")))")))
+        (return (fmt/Sprintf "%s is not an atomic access of the templates' shape" form)))
+      (return ""))))
+
+(go/func a64Exclusive "a64Exclusive is the refusal of the store-exclusive at word i by its pairing, \"\" when it is the templates': the nearest exclusive\nbefore it its own load-exclusive (the same width, the same address register), no store between, and the next word\nthe branch on its status (cbnz of its register).\n" ^string [^{:tag (slice string)} fs ^int i]
+  (let [f (strings/Fields (aget fs i))
+        k (aget a64Atomic (strings/TrimPrefix (aget f 0) "("))
+        st (strings/TrimSuffix (strings/TrimPrefix (aget f 2) "w") ")")]
+    (for [j (- i 1)] (>= j 0) (dec! j)
+      (let [g (strings/Fields (aget fs j))
+            h (strings/TrimPrefix (aget g 0) "(")
+            gk (aget a64Atomic h)]
+        (when (or (strings/HasPrefix gk "sx") (strings/HasPrefix gk "st") (strings/HasPrefix h "st"))
+          (return (fmt/Sprintf "word %d %s: no load-exclusive of its own before it" i (aget fs i))))
+        (when (strings/HasPrefix gk "lx")
+          (when (or (!= (strings/TrimPrefix gk "lx") (strings/TrimPrefix k "sx")) (!= (aget g 5) (aget f 7)))
+            (return (fmt/Sprintf "word %d %s: the load-exclusive before it, %s, is of another width or address" i (aget fs i) (aget fs j))))
+          (when (or (>= (+ i 1) (len fs)) (not (strings/HasPrefix (aget fs (+ i 1)) (+ "(cbnz (reg x" st ") "))))
+            (return (fmt/Sprintf "word %d %s: its status is not the branch's after it" i (aget fs i))))
+          (return ""))))
+    (return (fmt/Sprintf "word %d %s: no load-exclusive of its own before it" i (aget fs i)))))
+
+
 (go/func a64Whitelist "a64Whitelist is the form's refusal by the whitelist, \"\" when it may run natively: its name a template's, no register\nof a64Kept among its operands (the forms are the words, checkWords's decode first; register 31 by the name its operand gives\nit, sp or xzr).\n" ^string [^string form]
   (let [h (strings/TrimPrefix form "(")]
     (when [i (strings/IndexAny h " )")] (>= i 0)
       (set! h (subslice h 0 i)))
-    (when (not (aget a64Allowed h))
-      (return (fmt/Sprintf "%s is not a template's instruction" h)))
+    (cond (or (== h "dmb") (!= (aget a64Atomic h) ""))
+          (when [why (a64AtomicForm form)] (!= why "")
+            (return why))
+          (not (aget a64Allowed h))
+          (return (fmt/Sprintf "%s is not a template's instruction" h)))
     (range [_ p (subslice (strings/Split form "(reg ") 1)]
       (let [r p]
         (when [j (strings/Index p ")")] (>= j 0)
@@ -39,7 +97,7 @@
           (return (fmt/Sprintf "%s names %s (x18, x28-x30 and sp are the platform's and Go's)" h r))))))
   (return ""))
 
-(go/func checkWords "checkWords is the decoder's check: each word decoded by a64i at its offset, the same Inst as its form lowered there,\nthen the form judged by the whitelist (a64Whitelist).\n" ^string [^{:tag (* coreflat/NativeFn)} f]
+(go/func checkWords "checkWords is the decoder's check: each word decoded by a64i at its offset, the same Inst as its form lowered there,\nthen the form judged by the whitelist (a64Whitelist), a store-exclusive by its pairing too (a64Exclusive).\n" ^string [^{:tag (* coreflat/NativeFn)} f]
   (range [i w (.-Words f)]
     (let [pc (conv uint64 (* 4 i))
           (values d dr) (a64i/Decode w pc)
@@ -51,7 +109,10 @@
       (when (!= (.Key d) (.Key g))
         (return (fmt/Sprintf "decode: word %d %08x is not its form %s: %s, the form's %s" i w (aget (.-Forms f) i) (.Key d) (.Key g))))
       (when [why (a64Whitelist (aget (.-Forms f) i))] (!= why "")
-        (return (fmt/Sprintf "whitelist: word %d %08x %s: %s" i w (aget (.-Forms f) i) why)))))
+        (return (fmt/Sprintf "whitelist: word %d %08x %s: %s" i w (aget (.-Forms f) i) why)))
+      (when (strings/HasPrefix (aget a64Atomic (strings/TrimPrefix (aget (strings/Fields (aget (.-Forms f) i)) 0) "(")) "sx")
+        (when [why (a64Exclusive (.-Forms f) i)] (!= why "")
+          (return (+ "whitelist: " why))))))
   (return ""))
 
 (go/func branchOff "branchOff is a direct branch form's offset (b, bl, b.COND, cbz, cbnz, tbz, tbnz: its last operand), ok false for\nany other form.\n" [^string form] :results [int64 bool]

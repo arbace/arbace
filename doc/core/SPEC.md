@@ -16703,9 +16703,92 @@ already make.
 
 The census of the four threads scripts: 114 modules, all lowered (166 functions; before, 102 modules and 50 functions).
 
-**Natively** (CR11-W44). Each function enters natively. The loader's images have no template for an atomic access, though:
-only an executable's own code has one (§31). So in flatrun's native run, each atomic access is the evaluator's step. Of
-`atomic.wast`'s native run: 78 loads, 42 rmws, 14 cmpxchgs and 7 stores. The verdicts are equal either way.
+**Natively** (CR11-W44). Each function enters natively. When this step was built, the loader's images had no template for
+an atomic access: only an executable's own code had one (§31). So in flatrun's native run each atomic access was the
+evaluator's step: 78 loads, 42 rmws, 14 cmpxchgs and 7 stores in `atomic.wast`'s native run. The verdicts were equal either
+way. W44 (b) has since given them templates (wasm-atomics-native-1223, below).
+
+**The atomic accesses' templates** (wasm-atomics-native-1223, CR11-W44 (b), 2026-12-23). The kinds `ald`, `ast`, `armw`, `acas`
+and `fence` are in the template set now (`arbace.kernel.native/accepted`). Each is one access of the host's memory, through the
+window that `host-range!` finds, as a flat access is: a writable window, or for a load the read-only data's too. Outside every
+window, the access is the evaluator's step, as before.
+- **arm64** (`arm64.ae`'s `atomic!`, as exe_arm64.ae has them):
+  - a load is `ldar{b,h}`; a store is `stlr{b,h}`;
+  - a read-modify-write is `ldaxr{b,h}`, then the new value (`add`, `sub`, `and`, `orr`, `eor`, `and` then `mvn` for nand,
+    `cmp` and `csel` for max and min, `mov` for xchg), then `stlxr{b,h}` and `cbnz` on its status;
+  - a cas is `ldaxr`, `cmp` with the expected value cut to the access's size (`uxtb`, `uxth`, a 32-bit `mov`), `b.ne` past the
+    store, then `stlxr` and `cbnz`;
+  - a fence is `dmb ish`.
+- **amd64** (`amd64.ae`'s `atomic!`, as exe.ae has them):
+  - a load is a `mov`, as TSO allows; a store is `xchg`, whose lock is implicit;
+  - add and sub are `lock xadd`, sub after a `neg`; xchg is `xchg`;
+  - and, or, xor, nand, max and min load the old value, make the new one, then `lock cmpxchg`;
+  - a cas is `lock cmpxchg`, which compares only the access's bytes of RAX: the expected value is cut by the instruction;
+  - a fence is `mfence`.
+- **W43's meaning, one thread.**
+  - The old value is zero-extended by the load, then made the type's value (`canon!`).
+  - A sub-word rmw or cas is at its own width.
+  - An address that is not a multiple of the access's size is the evaluator's step on both ISAs. Wasm traps before the access
+    (the lowering's alignment check), but C's access may be misaligned: `ldar` and the exclusives fault there on arm64, while
+    amd64's do not. The step gives both ISAs one answer.
+  - An access of libatomic's order (an object no one instruction reads or writes) is the step, as in an executable.
+- **No retry loop.**
+  - A failed `stlxr`, or on amd64 a failed `cmpxchg` of an operation, branches forward to the operation's slow exit, so the
+    operation becomes the evaluator's step. Nothing has been written, and the operands are where they were.
+  - A backward branch in an image is a poll (§14), and a retry loop would yield with its temporaries live. So there is no back
+    edge and no poll.
+  - With one thread, only a spurious failure takes this branch: an interrupt or a context switch that clears the exclusive
+    monitor. In a loop of 10 million `i32.atomic.rmw.add` run natively on arm64, it was taken once in the first run and never
+    in two more (0.09 s a run natively, 1.4 s on the evaluator).
+  - The open reservation that a failed or skipped `stlxr` leaves is harmless, since every template's `stlxr` follows its own
+    `ldaxr`.
+  - In a judged run the meaning table's reservation always holds, so the template judge (§48) never takes this edge. It was
+    therefore judged by hand, once per ISA, and the two checks are now among the judge's controls:
+    - arm64: a `clrex` before the `stlxr`, so its status is 1;
+    - amd64: RAX changed before the `lock cmpxchg`, so ZF is 0.
+    - Each run reaches the slow exit with memory as it was, and the judge then names the step it did not expect.
+- **The loader's lists** (`go/arbace/corecheck`), built as recommended, not ruled. These lists are what a loaded image is
+  trusted by, so they are on the user's list to confirm.
+  - arm64: `a64Allowed` admits `ldar`, `stlr`, `ldaxr` and `stlxr` (each with its b and h forms) and `dmb`. `a64Atomic` holds
+    each of them to the templates' shape alone:
+    - `(NAME (reg R) (mem (reg xB)))`, with no offset;
+    - a store-exclusive as `(NAME (reg wS) (reg R) (mem (reg xB)))`;
+    - a fence as `(dmb ish)` exactly.
+    A store-exclusive must also be paired (`a64Exclusive`): the nearest exclusive before it is its own load-exclusive (the
+    same width and the same address register, with no store between), and the next word is `cbnz` on its status.
+  - amd64: `x86Atomic` admits `CMPXCHG{8,16,32,64}rm` and `XADD{8,16,32,64}rm` with the lock prefix, which they must carry,
+    and `XCHG{8,16,32,64}rm` and `MFENCE` without it. The lock prefix on any other instruction is refused. Each one's memory
+    operand is a base register alone: no index and no displacement. x86i decodes a lock prefix at an instruction's start as
+    LLVM's `LOCK_PREFIX`, an instruction of its own. The check takes the instruction after it as the prefixed one, as the
+    image and the encoder do.
+  - **The address rule.** The lists ask of an atomic access's address what they ask of a plain store's: no register that is
+    the platform's or Go's. Neither list tests a bound. The window's test before an access is the emitter's (`host-range!`),
+    held by the template judge (§48: "a range's end not tested", and for the atomics "an atomic access past its window's
+    test"). An image is bound to that emitter by its seal (BACKEND-PILOT.md §35.2: the emitter's key and the check's
+    identity).
+  - **Controls** (`native-sample --only templates`, `nat_atomic_controls`):
+    - amd64: the templates' four shapes are taken. Refused: a lock on a store (`MOV64mr`), on a register's add (`ADD64rr`) and
+      on an xchg; a cmpxchg without its lock; an xchg with a displacement.
+    - arm64: the templates' exclusive pair and `dmb ish` are taken. Refused: a store-exclusive with no load-exclusive before
+      it; one after a load-exclusive of another address; one whose status no branch reads; `dmb ishld`.
+    - An old image is refused by its key, not by the list: `atomic.wast`'s image sealed by main's check (112 functions
+      refused there, by the list) does not load under the new check ("not loaded by its seal: the check ... made its
+      verdicts, not this program's"). Sealed again by the new check, its 719 functions are all taken, and its run is the
+      threads run's, byte for byte.
+- **Judged** (this host, arm64, stage 0):
+  - `atomic.wast` natively: 294 verdicts equal, as before. The atomic steps by template went from 78 loads, 42 rmws, 14
+    cmpxchgs and 7 stores to 0; the evaluator's steps went from 996 to 855, all of them calls.
+  - The four threads scripts natively: 511 equal, 0 different, 41 refused (`imports.wast`'s link checks, as before); no
+    atomic step in any script.
+  - The template judge (§48), whole, both ISAs (`cover both`, 08:23-08:48 UTC): 3,534 cases on each and 0 wrong. On amd64,
+    113,822 points: 113,433 judged and 556 through a step; 592 of 916 templates judged; 0 not as listed; 24 of 24
+    controls. On arm64, 112,203 points, all of them judged, and 1,209 through a step; 502 of 918 templates judged; 0 not as
+    listed; 26 of 26 controls. None of the new templates is exempted. The atomics' cases come last, so the other cases keep
+    their numbers. The samples grow from 390 to 422 cases (amd64) and from 369 to 396 (arm64).
+  - Mutants, each a control of the judge: an rmw add made a sub; a sub-word old value sign-extended; on arm64 the alignment
+    test dropped; a cas comparing the whole register; an access past its window's test. On amd64 a dropped alignment test
+    is not a mutant the judge can see, since amd64's atomics give the evaluator's answer at any address.
+  - Owed to main's host: amd64's native run, the core-wasm-* steps and the native gate steps.
 
 **gc: the design** (CR11-W45, not built). The question was whether gc's objects can be the managed units' objects, so that no
 second heap comes to be. They can, and only one way keeps it to one heap:
@@ -16780,6 +16863,8 @@ are now deep#2, 3 and simd#12, 13, 24.
 - (b) Templates for the four operations in both ISAs' tables, through the window as a flat access is, and ldaxr/stlxr and
   lock cmpxchg as the executables' own code has them (§31). This is the native back end's task, not the lowering's.
 - *Recommended: (a) now, (b) as that task.*
+- **Since built: (b)** (wasm-atomics-native-1223, §22.17's "The atomic accesses' templates"), as recommended, not ruled. It
+  widens the loader's lists (`a64Allowed`, `x86Atomic`), which a loaded image is trusted by: on the user's list to confirm.
 
 **CR11-W45: gc's objects.**
 - (a) **The managed units' objects.** A module that holds a gc value is compiled by §32's compiler, its target over wai's
@@ -31819,13 +31904,15 @@ no case calls is not named as a gap.
 
 ### 48.4 The controls
 
-Nineteen on amd64 and twenty on arm64, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
+Twenty-four on amd64 and twenty-six on arm64, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
 condition, a shift without its width's mask, a sign extension left out, a temporary not taken, a register no template may write, a register read that was not given, a flag with no
 value, a held operand's slot and the result's slot off by 8, a write to a held value's register and to a variable's, the memory windows' tests always failing (the
 template then asks for a step it has no reason to ask for), an emitter that refuses an operation (a step not listed), a division's trap of the wrong kind, the read-only window's end a byte
 late, the test of a range's end left out, a branch on a float `>` taken on equal operands (these three are faults a reviewer made in the source and the check let pass, 2026-12-23,
 until ranges across a window's end and every comparison in a branch were cases); on arm64 an exclusive store of another size than its load; and the runtime's routines of the other instruction
-set, which one process that judges both once gave to an executable's copy. Beside them three changes of the emitter's source were tried by hand on amd64 (2026-12-23): a window's
+set, which one process that judges both once gave to an executable's copy. The atomic accesses add five on amd64 and six on arm64
+(CR11-W44 (b), §22.17): an rmw add made a sub, a sub-word old value sign-extended, a cas comparing the whole register, an access
+past its window's test, a failed cmpxchg or store-exclusive (the slow exit, judged so), and on arm64 the alignment test dropped. Beside them three changes of the emitter's source were tried by hand on amd64 (2026-12-23): a window's
 branch made unconditional, 76 of 126 `ld` forms wrong; `gen-shift` refusing `<<`, 960 forms not listed; `finish-op!`'s trap always a memory fault, 92 of 4,161 forms wrong.
 
 ### 48.5 What it found
