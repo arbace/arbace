@@ -24,6 +24,9 @@ static void shift(struct point *p, int d) { p->x += d; (*p).y -= d; }
 static double halve(double d) { return d / 2; }
 struct link { struct link *up; int v; };
 
+/* a null pointer to an array, an argument (its type alone among the generic arguments lost the whole program) */
+static int row(int (*p)[4]) { return p ? (*p)[1] : -1; }
+
 int main(int argc, char **argv) {
   int a[6] = {1, 2, 3, 4, 5, 6}, x = 7, *p = a, *q = &a[5];
   long *lp = table;
@@ -64,5 +67,7 @@ int main(int argc, char **argv) {
   for (i = 0; i < 3; i++) printf("str %c %d\n", "xyz"[i], (int) L"ab\u00e9"[i]);
   double (*hp)() = (double (*)()) halve, (*hq)(double) = halve;
   printf("fnp %d %d %d\n", (void *) hp == (void *) hq, hq != 0, (double (*)(double)) hp == hq);
+  int (*none)[4] = 0;
+  printf("rows %d %d %d\n", row(0), row(&(int[4]){1, 2, 3, 4}), row(none));
   return argv[0] == 0;
 }

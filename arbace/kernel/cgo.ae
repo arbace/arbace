@@ -48,7 +48,7 @@
             [arbace.kernel.cfacts :as facts :refer [attrs regions results operands un op-nm region-ops ops-of evaluated-ops-of
                                                     own-ops-of *ctx* machine! rec-of recs-of defns-of defn-info vm-type? ctype
                                                     dyn-type? csize calign obj-align scalar? rec-key subs-of wide-nbit-field?
-                                                    bit-unit wrap-bits f32 fold-int fold-float imaginary-value lit-value
+                                                    bit-unit wrap-bits f32 const-conv switch-promoted? fold-int fold-float imaginary-value lit-value
                                                     init-els vec-arr init-node init-dropped held-values str-units node-leaves init-leaves effects?
                                                     merge-flags ordered all-ordered bound-args evaluated-walk label-of
                                                     case-label? own-cases case-clauses ends-in-break? cdtor-tops
@@ -295,16 +295,9 @@
       (contains? v :c)
       (let [c (:c v)]
         (cond
-          (int-g? g) (if (float-g? from)
-                       (let [d (double c)]
-                         (if (and (not (Double/isNaN d)) (< (Math/abs d) 9.2E18))
-                           (lit-val (wrap-int (long d) g) g)
-                           (machine! "a float constant out of an integer's range")))
-                       (lit-val (wrap-int c g) g))
-          (= g 'float64) (lit-val (double (if (float-g? from) c (if (instance? Long c) (double (long c)) (.doubleValue (biginteger c))))) g)
-          (= g 'float32) (lit-val (cond (float-g? from) (f32 (double c)) ; an integer rounded once, never through a double (CGO_FAULT f32-twice)
-                                         (fault? "f32-twice") (f32 (.doubleValue (biginteger c)))
-                                         :else (double (.floatValue (biginteger c)))) g)
+          (int-g? g) (lit-val (const-conv c (float-g? from) [(widths g) (not (unsigned-g? g))]) g)
+          (= g 'float64) (lit-val (const-conv c (float-g? from) :f64) g)
+          (= g 'float32) (lit-val (const-conv c (float-g? from) :f32) g)
           :else (machine! "a conversion to " g)))
       (and (int-g? g) (float-g? from))
       (assoc v :e (list 'conv g (list 'ci/F2IConv (ci-names g) (if (= from 'float64) (:e v) (list 'conv 'float64 (:e v))))) :g g :fmul nil)
@@ -3163,10 +3156,8 @@
   the first."
   [v ops]
   (let [g (if (= :bool (:g v)) 'int32 (:g v))
-        ;; C promotes the value: a char's switch with a case no char holds (255) is an int's, else that case would be another's (-1).
-        ;; Fault (c-small-types.c): switch-narrow, the char's
-        g (if (and ('#{int8 uint8 int16 uint16} g) (not (fault? "switch-narrow"))
-                   (some (fn [labs] (some #(and (= 'scf.case (op-nm %)) (not= (case-values % 'int32) (case-values % g))) labs)) (own-cases ops)))
+        g (if (and ('#{int8 uint8 int16 uint16} g)
+                   (switch-promoted? (widths g) (not (unsigned-g? g)) (mapcat #(case-values % 'int32) (filter #(= 'scf.case (op-nm %)) (apply concat (own-cases ops))))))
             'int32 g)
         v (conv v g)
         [s [e]] (seqv [v])
