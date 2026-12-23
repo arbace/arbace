@@ -28061,3 +28061,883 @@ samples keep short; an edit of one unit of a program makes that one again (39.12
 - **The keys' switches** (unit-stores' cure): `:known` names are qualified (`known-of`: the compiler's namespaces' vars of those names, and
   emit's `*mutant*`). The store's own `*mutant*` is a switch.
 
+## 40. The machine level: the assembly crops' instructions on the core (CRS23)
+
+doc/core/CRS23-DESIGN.md is the plan (approved by the user with D1 to D5 as recommended, 2026-12-22) and this section what is built. The
+design's level 1, the machine dialect, is here: a file's code sections as one unit, and back byte for byte. Level 2, an instruction's
+meaning, is A5's. Class files are A4's, not in this section.
+
+### 40.1 The dialect (A1; test/core/mach.edn)
+
+One dialect for the three instruction sets. `arbace.kernel.asm` knows none of them; an instruction set is a map of functions
+(`isas`), a file of its own (`arbace/kernel/asm/riscv64.ae`).
+
+| operation | is |
+|---|---|
+| `mach.insn` | one instruction: `:insn` its record's name in the crop's table, `:ops` the operands as the record lists them |
+| `unit.asm` | what a code section holds beside instructions: `:section` begins one; `:symbol` a symbol at its place; `:data` bytes that are no instruction; `:from` a place in it that another section's relocation names (`:code true`: a code section's) |
+| `core.func` | a function: `:sym_name` and its symbol's `:index :end :size :bind :type :other`; `:anonymous true` for what precedes the first function's symbol. One region, its blocks in the text's order |
+| `cf.br {:fall true}` | a block that runs on into the next one, no instruction (Python's use, §26); with no successor, past its function's end |
+
+The unit's `:source` is `{:crop :asm-riscv64 :arch "rv64_m_a_f_d_c"}`: the crop as test/crops/crops.edn names it, and the features the
+decoder runs under.
+
+- **Operands**: a register is its record's name as a symbol (`X12`), no register `nil`, an immediate an integer, and `:target` the
+  operand that is relative to the instruction's place.
+- **Where it goes**: `:succ` holds blocks of the same function, the target first, then the next block when the instruction may fall
+  through; `:fall :end` says that it falls through past the function's end. A target outside the function, any call's, and what an
+  instruction names without going there (amd64's operand relative to RIP) are `:to`, a place's name.
+- **A place's name** is a block, never a count of bytes, so that an edit before it cannot move it silently: `b2`, a block of the same
+  function; `["second" 3]`, a function of the section by its name and its symbol's `:index` (two static functions may have one name; the
+  index is the symbol's own, not a position in the unit); `["first" 10 b1]`, a block of that function; `:end`, the section's end; an
+  integer, an address outside the section. A symbol's `:end` is one too: left out for a function that ends where the next one begins; `:size`,
+  a number, stands when it is 0 or ends inside an instruction.
+- **Relocations**: `:relocs` on the instruction (or the data) whose bytes they are on: `{:type :sym :name :add :at}`, `:add` and `:at`
+  left out when 0; one that counts bytes from its symbol to another place of this section has that place as `:to`, and no `:add`. An operand that a relocation stands for keeps the number its bytes hold, which the linker overwrites; the
+  successors then come from the relocation's symbol.
+  **The table's order** need not be the places': gas on amd64 writes a branch's relocation after later ones when it relaxed it late (83 of
+  the 3,182 code sections of Alpine's libc.a). The unit has the relocations in the text's order; one that stands elsewhere in the
+  file's table says its number there, `:nth` (dialect version 6). A `:nth` that is the relocation's own number in the text, one past the table and a
+  number said twice are refused, and so is an instruction whose relocations are not by their `:at`. So a relocation put in or taken out before one with
+  a `:nth` is refused by name: a pass that does it leaves out every `:nth` of the section, and the table is then in the places' order.
+- **What else the bytes say.** `:mods` holds what changes what the instruction does and stands in neither the record nor the operands
+  (amd64's `lock`, `rep`): a sorted vector of the crop's names, left out when empty. A lowering reads it or refuses the instruction.
+  `:enc` holds the encoder's choice alone and never a meaning: a pass or a lowering that ignores it is right (A2; dialect version 4; places by name, version 5).
+- **The layout is the text's order.** `:loc [SECTION ADDRESS]` is where the instruction was, and what every number that counts bytes was counted from; the
+  way back reads it for that alone, below. A pass that writes new ones answers for those numbers too.
+- **A block starts** at a function, at a place that anything names (an instruction, a relocation, a symbol's end, another section's table, a
+  global symbol of no type), and after an instruction that ends a block. A call does not end one. `asm/entered` answers which blocks of a
+  function something outside it may enter, computed from the names: there a reader may assume no more than at a function's start.
+
+```
+(op [] mach.insn [] :succ [b2 b1] :attrs {:insn "C_BEQZ" :ops [X11 :target]} :loc [".text" 4] :id 6)
+(op [] mach.insn [] :attrs {:insn "C_LD" :ops [X14 X10 0]} :loc [".text" 6] :id 8)
+```
+
+**The way back** encodes each instruction from its record and operands. A record's size does not depend on where it goes, so one pass gives
+the places and a second the displacements and addends. Each encoding is decoded again and must give the same record and operands: an
+immediate its field does not hold, or a displacement out of range, is refused by name, never cut to the field. A record is never made
+shorter or longer.
+
+**What stays a number is refused once the text has moved** (`moved`): when an instruction is not where its `:loc` says, and the section
+holds a count of bytes that no name replaces. That is a half of a pair without its relocation (RISC-V's `auipc`, arm64's `adrp`), a relocation
+or a `:size` that names a place inside an instruction, a relocation of a type that does not say which place it means (amd64's PC32 in a table:
+a difference from the table's start), another code section's relocation into this one's middle; and any linked section, since other sections
+hold its addresses and are not here. Such a section is refused too when an instruction or data of it has no `:loc`: nothing says whether
+it moved. The rule errs on one side: a pair that moved together with its place is refused as well. **Not seen**: the
+tables that describe the code (`.eh_frame`, `.gcc_except_table`, the debug sections), which are made again after an edit; a difference of two of
+its places that another section holds as a plain number; padding, which is instructions like any others, so that an insertion moves
+what `.p2align` had placed.
+
+**Data among instructions.** Where the object format marks it (the mapping symbols `$x` and `$d` of RISC-V's and arm64's ELF; the instruction
+set's `:marks true`), the bytes marked as data are `unit.asm {:data ...}` items, cut at symbols, at relocations and at named places. Bytes that
+no mark says are data and that decode to nothing are data with `:undecoded true`: never refused, never silent, counted by the judge. A
+relocation on marked data that the instruction set says stands for an operand (`:pc`) is refused by name: data has no operand, so the set
+or the marks misread it.
+
+**The check of every unit** (`asm/problems`, in `arbace.kernel.control/unit-problems`), whoever wrote it: each block ends as its last
+instruction goes (`edges!`): a branch falls into the block that follows it, a jump and a branch have one place, as a successor when it is in
+their function, everything else a `cf.br`; every name, wherever one stands, is a place there is (`names!`); data has a mark, or is `:undecoded` and does not decode; no instruction stands where a mark says
+data (`marks!`).
+
+**Refused by name**, the section never lowered in part: a function, or the place an instruction goes to, inside an instruction (`function`,
+`mid-instruction`); a relocation past the section's end, over the edge of its instruction, or out of the order of places, which nothing would
+bring back (`reloc`); a crop with no instruction set here (`crop`).
+
+### 40.2 What is fixed, and what may still move
+
+| fixed (every slice builds on it) | may move |
+|---|---|
+| the two operations' names, and that nothing of one instruction set is in them | `mach.insn`'s effects: `:unknown` until the meaning table gives each record its own |
+| `:insn`, `:ops`, `:mods`, `:enc` (none of them the other's), `:succ`'s order, `:to` and a place's name, `:relocs`, `:end`, `:fall`, `:loc` | `:enc`'s value and `:mods`' names: each instruction set's own; RISC-V has neither, amd64 both (§41) |
+| the instruction set's map: `:name :arch :decode :encode :flow :target :imm :reloc :records`, `:relative` and `:marks` where it has them; each function takes ONE map, and every place in it is an address | what the map given holds: a key added, none changed; a further kind of `:flow` |
+| the text's order as the layout | |
+
+**To add an instruction set**: `arbace/kernel/asm/ISA.ae` with `isa`, a line in `isas`, and a fixture
+`test/core/kernel/asm-ISA-NAME.edn` with its `.core`; `asm-sample` takes every such fixture.
+
+### 40.3 The judge
+
+`bin/core-kernel asm-sample`: each fixture (a section as data) is lowered to the unit beside it, byte for byte; that unit read, printed, its
+operations defined, and lifted to the same bytes, symbols and relocations; and the controls. `bin/core-kernel asm judge CROP OUT LIST`
+judges ELF files the same way, a row a section with its instructions and its undecoded bytes. `asm lower CROP FILE` prints a file's unit, `asm fixture CROP FILE` its code sections as a
+fixture.
+
+| fixture | holds |
+|---|---|
+| `asm-riscv64-sum128` | the design's example: one function, a loop, a branch out of it |
+| `asm-riscv64-mixed` | `asm-riscv64-mixed.s` assembled by Arbace's assembler: calls and jumps between functions, compressed and full records, data among instructions |
+| `asm-riscv64-relax` | the same source with `+relax`: the branches and calls carry relocations |
+| `asm-riscv64-places` | `asm-riscv64-places.s`: places inside a function named by a table in `.rodata`, a global label, compressed branches' relocations; an IFUNC, padding, both link registers |
+| `asm-riscv64-undecoded` | bytes that decode to nothing |
+| `asm-amd64-places` | operands relative to RIP, relocations against the section, an address whole |
+
+A control changes one thing in the unit's text or in the section and must fail for the reason it names. An edit (`:edits`) is a change that
+is right, an insertion, and must come back as itself: lifted and lowered again, each name still says its place. `:entered` pins a fixture's
+entered blocks, and test/core/kernel/mach-flow.edn where every record of each instruction set goes.
+
+**Measured** (2026-12-22, stage 0, one process; the edits: a nop put before the first instruction of each section, 101 of 101 sections of
+libc.a's first 60 members came back as themselves; 153 of 157 of 30 amd64 objects, the other 4 refused for a table of differences): newlib's rv64gc libc.a (651 members; the pinned riscv-none-elf-gcc 16.2.0's lp64d archive), 1,739 sections and
+89,589 instructions, every one equal, none refused: 4 min 31 s, 1.2 GiB; test/asm/rv64i's 44 linked programs, 45 sections and 9,003
+instructions, every one equal.
+
+### 40.4 Decisions, built as recommended, not ruled (B6 to B9: the main session's agreement, 2026-12-22)
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A1-B1 | an operand is a bare symbol, integer or `:target` | `{:reg X12}` maps | the record's operand classes already say which it is; units half the size |
+| CRS23-A1-B2 | an operand under a relocation keeps the number its bytes hold | a symbolic operand in its place | the bytes come back without knowing each relocation's field; the symbol is on `:relocs` |
+| CRS23-A1-B3 | every encoding is decoded again | trust the encoder | an immediate cut to its field would otherwise be another instruction, silently |
+| CRS23-A1-B4 | data is what the mapping symbols say | guess from what decodes | a `.word 0` decodes as an instruction (`C_UNIMP`) |
+| CRS23-A1-B5 | `mach.insn`'s effects are unknown | effects by record now | nothing moves across an instruction until the meaning table (§44) says what it touches |
+| CRS23-A1-B6 | a place's name is its block's, and every named place starts one | a mark, an operation of its own before the instruction | a jumped-to place starts a block already; one kind of name |
+| CRS23-A1-B7 | an operand relative to RIP is `:target` with `:to`; a half of a pair stays a number | refuse every edit of a section that has one | amd64 has them everywhere: no unit could be edited |
+| CRS23-A1-B8 | a number that counts bytes is refused once the text has moved, by `:loc`, or when a `:loc` is missing; who writes new ones answers for the numbers | a key of its own beside each such number | `:loc` says it already |
+| CRS23-A1-B9 | RISC-V's `jal` and `jalr` that write another register than x1 and x5 are jumps | calls, since they leave an address | the manual's hints; a PLT entry's `jalr t1, t3` does not come back |
+| CRS23-A1-B10 | the file's order of a relocation table is `:nth` on the relocations that stand elsewhere than their places | refuse the section; the whole order on the section's item | ordinary compiler output; most sections say nothing, and an edit that makes a number wrong is refused |
+
+## 41. amd64 in the machine dialect (CRS23 A2)
+
+§40's dialect with x86-64's table (asm/amd64/table.edn), decoder and encoder: `arbace/kernel/asm/amd64.ae`, 64-bit mode alone, no `:arch`.
+What follows is amd64's own: how its operands read, and the values of `:mods` and `:enc`.
+
+### 41.1 The operands, as the table lists them
+
+- **A memory operand is five**: base, scale, index, displacement, segment, `[RDI 1 nil 0 nil]`; a displacement relative to the next
+  instruction has the base `RIP` and is `:target`, its place `:to` (§40.1), unless a relocation stands for it. An index `RIZ` is a SIB byte with no index.
+- **A tied operand stands twice**: `ADD64ri8 [RDI RDI 8]`, the result and the source. Two that differ are refused (`encode`).
+- **A condition is a number**, x86's own (`JCC_1 [:target 4]` is `je`); the target is always operand 0.
+- **The records are the encoding's**: `JCC_1` and `JCC_4`, `ADD64ri8` and `ADD64ri32`, `ADD64rr` and `ADD64rr_REV` are records of
+  their own, so a size never moves.
+
+### 41.2 `:mods`: the prefixes with a meaning
+
+| modifier | when it stands |
+|---|---|
+| `:lock` | the prefix `f0` |
+| `:rep`, `:repne` | `f3`, `f2`, where no record takes them in |
+| `:addr32` | `67`, where no operand is a 32-bit register: an address with neither base nor index is then not sign-extended; on a call it does nothing |
+| `:data16` | `66`, where no record takes it in: `66 d9 /6` stores 14 bytes, not 28; an AMD machine reads a near branch with it otherwise than Intel's |
+| `:fs`, `:gs` | a segment no operand names (`maskmovdqu`'s, whose address no operand is) |
+| `:notrack` | `3e` before an indirect branch; when the target is in memory the operand's segment is then nil, not DS, which LLVM's decoder gives |
+
+They are the decoder's own flags and, beside them, every prefix of these that the encoder's answer does not hold. So the error is on one
+side: a modifier may say nothing (`rep ret`), but a prefix with a meaning is never in `:enc`. What is taken to have none: `66` beside a
+REX.W and in `66 90`, a second one of the same prefix, the segments CS, DS, ES and SS, which 64-bit mode ignores.
+
+**A leading `lock`, `rep` or `repne` belongs to the instruction after it**, though LLVM's decoder reads some of them as instructions of their
+own (`f0` always, `f2` and `f3` before a `lock` or an exchange). `LOCK_PREFIX`, `REP_PREFIX` and `REPNE_PREFIX` stand alone only where they cannot
+be joined: something goes past it (`je 1f; lock; 1: cmpxchg`), or no instruction follows it that takes one (`f0 f0`, undecoded bytes, the
+section's end). Level 2 refuses such a one, or reads it with the instruction it falls into.
+
+### 41.3 `:enc`: the encoder's choice
+
+A map, left out when the encoder's own answer is the bytes; the least that gives them otherwise.
+
+| key | is |
+|---|---|
+| `:prefix` | the prefixes before REX as written, in hexadecimal, when the encoder writes others or in another order (`66 90`, `66 66 2e 0f 1f 84`) |
+| `:ext` | the REX, REX2, VEX, XOP or EVEX bytes as written, when the encoder writes others: a REX that says nothing, a 3-byte VEX, a bit the table says the record ignores |
+| `:disp` | 8 or 32: the displacement's width, when the encoder takes a shorter one |
+| `:reg` | 1 to 7: the ModRM byte's reg field where the record reads none (`setcc`, `nop`) and it is not 0 |
+
+Bytes that no `:enc` gives are refused by name (`enc`), the section never lowered in part. Each encoding is decoded again, so an `:ext` that
+says another register, or a `:prefix` that says a modifier, is refused too.
+
+Of 60,000 strings of random bytes that begin with prefixes or escapes, 11 are refused so and the rest come back (18,522 of them as bytes that
+are no instruction). The 11: the ignored low bits of `lfence`, `mfence` and `sfence`; `mov` between AL and an absolute address under `67`,
+where LLVM's decoder reads 4 bytes and its encoder writes 8; one REX2; one record whose register the decoder names wrongly. Refused so too: a
+register held in an immediate with its low four bits not 0 (`vblendvps`'s fourth). No compiler or assembler writes these.
+
+### 41.4 The judge
+
+`bin/core-kernel asm-sample` takes the fixtures `asm-amd64-*`. A fixture may carry its own controls (`:controls [[NAME WHAT CHANGE REASON]
+...]`, CHANGE a replacement in the unit's text or a byte of the section).
+
+| fixture | holds |
+|---|---|
+| `asm-amd64-sum128` | the function A7 begins with; the controls on instructions, operands, successors |
+| `asm-amd64-enc` | the kinds of `:mods` and `:enc`, a prefix that a branch goes past, relocated calls and branches; the controls on them |
+| `asm-amd64-records` | one instruction of each record busybox and musl's libc use, with each `:mods` and kind of `:enc` it has there (550), and 50 of further kinds: 116 of the table's 291 kinds of record (encoding, form, opcode map) |
+
+Whole files of Alpine, by hand (`bin/core-kernel asm judge asm-amd64 OUT LIST`): each section lifted, checked, printed, read and lowered, and its bytes,
+relocations and symbols compared.
+
+| | sections that come back identical | instructions | bytes undecoded | |
+|---|---|---|---|---|
+| musl's `ld-musl-x86_64.so.1` | 2 of 2 | 92,351 | 0 | 338 s, 3.2 GiB |
+| busybox | 4 of 4 | 176,156 | 0 | 553 s, 4.3 GiB |
+| musl's `libc.a`, 1,350 members | 3,182 of 3,182 | 87,106 | 0 | 264 s, 1.8 GiB |
+
+The first two were run on 3e29c590e, before `:nth` (§40.1) and `:notrack`; `libc.a` on 52f4b44fc4. 83 of its sections, whose relocation tables are out
+of the places' order, were refused until `:nth`.
+
+### 41.5 Decisions (built as recommended, not ruled)
+
+| | decision | instead of |
+|---|---|---|
+| CRS23-A2-B1 | `:enc` is a map of the parts that differ | the whole instruction's bytes: simpler, but it would say everything twice |
+| CRS23-A2-B2 | `:mods`, a key of `mach.insn` for every instruction set, for what has a meaning (the main session's choice) | the decoder's flags inside `:enc`, where a reader of the operation would miss them |
+| CRS23-A2-B3 | A leading `lock` is joined to its instruction, and taken apart only where something goes between | an instruction of its own always, as LLVM has it: an atomic would be two operations |
+| CRS23-A2-B4 | `hlt` runs on (`:next`), `ud1` and `ud2` stop | `hlt` stopping: true of a user program, not of a kernel |
+| CRS23-A2-B5 | A prefix that may have a meaning is a modifier, even where it has none | a list of the records where it has: smaller units, but an omission would be silent |
+
+## 42. arm64 on the machine level (CRS23 A3)
+
+§40's dialect with arm64's table (asm/arm64/table.edn: LLVM 23.1.5's AArch64 records, `[MASK VALUE RUNS]` each, the runs
+arbace.repr.asm.arm64.lenc's `assemble` fills), decoder and encoder: `arbace.kernel.asm.arm64`, a line in `isas`.
+
+### 42.1 The decoder
+
+`arbace.asm.arm64.decode` inverts the records' encodings: a 32-bit word goes to the record whose fixed bits it holds and that
+record's operands; `encode-word` fills the same runs back. A word no record holds has a reason: `:unallocated` (no record has its
+fixed bits) or `:operand` (each record that has them refuses it: a register field with no register of its class at its number, a
+logical immediate that is none, or a decoder method that fails). The judge, `bin/repr-asm --arch arm64 decode-check`: a word of
+each encoding class (test/asm/decode-classes-arm64.edn, 278 classes, 278 words) and nine pinned words decoded to their record and
+operands and encoded back to the same word; every class with a word; twelve controls, each failing by name: a register changed, a
+wrong width (sf flipped: ADDWri, not ADDXri), an immediate cut, a fixed bit flipped (ADRP, not ADDXri), an unallocated word
+claimed, a tie broken, stp's offset as its field's bits (126, not -2), a logical immediate that is none, a logical immediate with
+the bits its element ignores, an immediate beyond its field, a W register in an X record, a class left out. Then a64i judges
+(CRS23-A3-B7): each fixture word's record printed (`arbace.asm.arm64.print`, the table's asm strings filled by LLVM's printer
+methods), read by a64i's `FromForm` and held to a64i's own `Decode` of the word (`Inst.Key`), and the same for a sample of the
+tools' host's code (stage 0's .text, every 997th word). words-check's line names every kind, and they add up to the words: equal,
+different, not lowered (a64i decodes the word but cannot read Arbace's form), not printed (Arbace's printer cannot spell the
+record), a64i has not (a64i calls it undefined; never a pass), and the unallocated words where the two agree or disagree. On
+2026-12-22 the classes' 284 words: 61 equal, 1 not lowered (RPRFM: a64i takes it for a hint and has no `rprfm` form), 222 a64i
+has not, none different or unprinted; stage 0's 64,518 words: all decoded and encoded back to their bytes, all 64,518 equal to
+a64i's (FMOV's immediates among them, printed #%.8f as LLVM does). Its control sets each sampled word against the next one's
+form, and all must differ. The step `asm-arm64-decode` (:full, 32 s, 2.2 GiB).
+
+### 42.2 On the core
+
+Every instruction is a word of 4 bytes; a section's last bytes short of a word are data, and so are the bytes after a `$d` mapping symbol
+until a `$x` (`:marks`). The instruction set's map is §40's, each function taking one map (`isas` `:asm-arm64`; `machines` 183). `:ops`
+are the decoder's. A branch's operand (B, BL, B.cond, BC.cond, CBZ, CBNZ, TBZ, TBNZ and FEAT_CMPBR's CB<cc>, in words) is `:target`,
+`:flow`'s `:pc`; **adr's (bytes) and the literal loads' (ldr, ldrsw and prfm, in words) are `:target` too, `:flow`'s `:ref`**: they name a
+place and go on, and the unit holds the place by name (`:to b3`, a block of the function or `[FUNCTION ...]`). **adrp is a number of pages
+from its own page**, the first half of a pair: with no relocation it is `:relative`, and an edit that moves the text is refused by its
+name, as are the PAuth returns' and AUTI*SPPCi's offsets. `:reloc`: R_AARCH64_LD_PREL_LO19, _ADR_PREL_LO21, _TSTBR14, _CONDBR19,
+_JUMP26 and _CALL26 stand for the relative operand (`:pc`); those and ABS64/32/16, PREL64/32/16, MOVW_UABS_G0 to G3,
+ADR_PREL_PG_HI21 (and _NC), ADD_ABS_LO12_NC, LDST8 to LDST128_ABS_LO12_NC and PLT32 name their symbol's place plus the addend; the
+GOT's and TLS's name an entry. `:flow`: B a jump, BL and BLR (and the PAuth BLRA*) a call, BR (and BRA*) indirect, RET, RETA*, ERET* and
+DRPS a return, UDF and BRK a stop (a breakpoint's exception returns to the brk itself, so `__builtin_trap`'s `brk #0x3e8` falls into
+nothing; HLT, semihosting's, goes on), the branches above a branch, the rest next (test/core/kernel/mach-flow.edn: 7,484 records, 7,410
+next). RISC-V's ebreak and c.ebreak are stops too (mepc is the ebreak's own address; gcc's `__builtin_trap` there), and amd64's int3 goes
+on, its return being behind it.
+
+The fixtures: test/core/kernel/asm-arm64-sum128.edn (sum128 of RISC-V's fixture, and a function that calls it with a frame: 14
+instructions, 2 functions, 5 blocks) with ten controls in `asm-sample`: a register changed, a flag dropped (ADDS made ADD), a wrong width
+(the add of W registers), a W register in an X record, a branch's successors swapped, a call's place moved to a block inside its
+function, an immediate beyond its field, a broken tie, a register and a record the table does not have; and asm-arm64-places.edn
+(adr of its function's end, a literal of its own among its instructions behind `$d`, adrp and add by relocations, an adrp by a number,
+a jump back), whose edits are: a nop before the end that adr, the literal load and cbz name comes back as itself once the bare adrp is
+gone; the same with it kept, and a nop at the front, are refused by adrp's name. Beside them (the 14 mutants of arm64.ae that A3's review,
+rv-crs23-a3, found passing every row, each now failing one): asm-arm64-relocs.edn, a relocation of each family on code and data (CALL26,
+JUMP26, ADR_PREL_LO21, LD_PREL_LO19, ADR_PREL_PG_HI21, ADD_ABS_LO12_NC, LDST8 to LDST128, MOVW_UABS_G0 to G3 with _NC, ABS64/32/16,
+PREL64/32/16, PLT32), ldrsw's and prfm's literals, and an edit that moves the places they name; asm-arm64-field.edn, a place in the middle of
+an ABS64 (no place: a relocated field is one), CALL26 on data, and an ABS32 that ends where an instruction begins; asm-arm64-pauth.edn,
+retabsppc, autiasppc and autibsppc, each refused by name when the text moves; asm-arm64-literal.edn, a literal behind data made 2 bytes
+shorter, **refused by name ("is not a whole number of words"), never truncated**; asm-arm64-brk-end.edn and asm-arm64-brk-lit.edn, brk
+at a function's end before the next one and before its own literal; asm-riscv64-ebreak.edn, ebreak and c.ebreak the same; and the review's own
+rows (lit-other, adr-end, adr-mid, fn-in-data, alias, movw, got, gotrel64, abs64, udf-end, udf-lit), movw's PREL_G0 and got's GOT entry
+refused by name when the text moves, since they count bytes from their symbol.
+
+**Measured** (2026-12-22, stage 0, one process): musl 1.2.6's aarch64 libc.a (Alpine's musl-dev-1.2.6-r7, the host's, sha256 5fcac2cb...
+86c1; 1,350 members, read as bytes), 3,190 code sections, 2,126 functions and 84,192 instructions, every section equal, none refused, no
+byte undecoded: 2 min 7 s, 1.0 GiB. Its 10,052 relocations: CALL26 5,028, ADR_PREL_PG_HI21 2,056, ADD_ABS_LO12_NC 1,435, LDST64 752,
+JUMP26 486, LDST32 110, ADR_GOT_PAGE and LD64_GOT_LO12_NC 64 each, LDST128 40, LDST8 15, CONDBR19 2; and 570 of other sections on the
+code. The edits: a nop before the first instruction of each section came back as itself in 1,853 of 1,853 (the other 1,337 have none):
+1 min 35 s. The round trip found the decoder's one fault there: a 32-bit integer's fixed point scale (scvtf d0, w0, #2, fcvtzs w0, d31, #2;
+bit 15 fixed in the W records) was refused; it is two of the pinned words now. A grep of LLVM 23.1.5's AArch64 .td files for the
+bits a record fixes in an operand (`let OPERAND{BITS} = ...`) finds four: `scale{5} = 1` (the 12 W fixed point records, that cure),
+`CRm{1-0} = 0b11` (DSBnXS: its operand is the barrier's encoding, 3, 7, 11 or 15, and was 0, 4, 8, 12; cured the same way, a pinned
+word, and the printer's printBarriernXSOption), and `imm{3} = 0`, `imm{5} = 0`, which change no value. **The W fixed point records were
+never judged before 72c72d9206**: their class's word was an LDAXPW one while they decoded to nothing, so the classes' check passed without
+them; it is FCVTZSSWDri's now.
+
+### 42.3 Decisions, built as recommended, not ruled
+
+- **CRS23-A3-B1, the operands: what LLVM's MCInst holds** (main's rule, 2026-12-22). In the record's order (its outs, then its
+  ins): a register the register record of its class at the field's number (a symbol: X0, SP, XZR, W3, Q1, Z2, P0, ...; X29 and
+  X30 are FP and LR, the table's names), or the number where the table lists no registers for the class (the tuples: D0_D1,
+  Q0_Q1_Q2_Q3, the SVE multi-vector classes, the sequential pairs); an immediate its field's value as the encoder's method leaves
+  it (an add's 12 bits and shift as one field, a logical immediate's N:immr:imms, a shifter's type<<6 | amount, an extension's
+  option<<3 | amount, a register offset's extension (signed<<1) | S), signed where LLVM's decoder signs it: the operands relative
+  to the instruction's place (OPERAND_PCREL: branches, ldr's literal, adr, adrp, the PAuth returns' offset) and the simm types
+  (simm9, simm7s8, ...), in the field's units (stp's -16 is -2 of simm7s8); the bits an operand's value has from its record's
+  fixed bits where LLVM's decoder puts them in (arith_extendlsl64's UXTX and SXTX, tbz_imm32_63's b5 of TBZX and TBNZX); the
+  value the encoder's method takes where it is not the field's (a fixed point's scale 64 - field, its bit 5 fixed in the W
+  records, so a scale of 32 or fewer; a vector's right shift BITS - field; the SVE inc/dec's field + 1; a vector shifter's amount 8 field; MOVI's and MVNI's
+  msl as 264 + 8 field, LLVM's MSL above the amount); a tied operand its tie's value again; an
+  operand with no field 0; Rm_and_shift and Rm_and_extend (no type in the table) as two, the register first (a shifted one of
+  Rn's class, an extended one GPR32).
+- **CRS23-A3-B2, no features.** Every record is a candidate whatever its predicates; the unit's `:arch` asks nothing yet.
+- **CRS23-A3-B3, an encoding class** is a record's fixed bits' mask with the word's bit runs its fields fill: the records of a
+  class differ in their fixed bits' values alone. The fixture's word of a class is the first of 256 deterministic tries (the
+  class's records' fixed bits, every other bit mixed) that decodes to a record of the class.
+- **CRS23-A3-B4, which record.** The main decoder namespace before LLVM's Fallback one; in each the most specific first (the
+  most fixed bits), then the names' order; a candidate is passed over when a register operand has no register at its number, when
+  its logical immediate is none (isValidDecodeLogicalImmediate), and where LLVM's decoder method can fail (hasCompleteDecoder =
+  0): PRFMroX and PRFMroW with Rt 11xxx (RPRFM's), MSRpstateImm4 and MSRpstateImm1 with a PSTATE field the table's :sysops does
+  not list (PAN, UAO and SSBS with an immediate of 0 or 1), and the reserved encodings LLVM's operand decoders refuse: a shifted
+  register add or sub with shift type 11 or (W) an amount of 32 or more, a shifted register logical of W registers with an amount
+  of 32 or more, an extended register add or sub with an amount above 4 (found by a64i's judge). LLVM's other operand decoders
+  that refuse (an odd register of a pair, ...) are not rebuilt: such words decode here.
+- **CRS23-A3-B5, `:enc` and no `:mods`.** `:enc` is the integer the word's bits make that are neither fixed nor in a field (16
+  records: the Arm ARM's should-be and ignored bits, FCMP's Rm, DUP's imm5 above its lowest set bit) and the bits of a logical
+  immediate's immr its element's size ignores (main's rule, 2026-12-22: the operand holds the immediate without them), only when
+  not zero. They change nothing the instruction does: the encoder's choice, never `:mods`. arm64 has no modifiers: its `:encode`
+  refuses any.
+- **CRS23-A3-B6, which operand is `:target`.** The branches' (am_b_target, am_bl_target, am_brcond, am_tbrcond, am_brcmpcond), and
+  since A1's cure adr's and the literal loads' (adrlabel, am_ldrlit), which answer `:ref`. adrp and the PAuth offsets stay plain
+  numbers in their field's units (pages, words), `:relative`: their place is a page, or a key's, not a place of the unit.
+- **CRS23-A3-B7, a64i as the second judge.** a64i decodes the base instructions alone (no SIMD beyond its own, no SVE, SME or
+  system registers' names): a word a64i calls undefined that Arbace decodes is counted as "a64i has not", never a pass; the
+  system records (MRS, MSR, MRRS, MSRR, SYS*, MSRpstate*) and those with features (`:preds`) are marked so, and a word a64i
+  decodes but Arbace does not is a disagreement that fails. A record the printer cannot spell (`?`, none on 2026-12-22) and a form
+  a64i cannot read (not lowered) are counted by name, not judged.
+
+## 44. What a machine instruction does (CRS23 A5)
+
+The design's level 2 (doc/core/CRS23-DESIGN.md; D1 (a), D2 (a)): one table an instruction set, `test/core/mach/ISA.edn`, gives each record of the
+crop's table its meaning as data. `arbace.kernel.asm.meaning` reads and checks a table and gives one instruction's statements with its
+operands in place; it knows no instruction set. The statements' words are the flat dialect's operations (§10.3), one word an operation or a few,
+so the lowering to that dialect is a renaming and the evaluator, the compiler and the passes need nothing new (§44.6).
+
+### 44.1 The table
+
+| key | holds |
+|---|---|
+| `:cells` | `[[TYPE [NAME ...]] ...]`: the machine's state. `u64` a register's 64 bits, `u128` a vector register's, `flag` a bit, 0 or 1 |
+| `:views` | a register that is part of a cell: `[CELL AT WIDTH HOW]`, `HOW` `:zero` when a write clears the rest of the cell and `:keep` when it leaves it. `:zero` alone: always 0, a write dropped. `:next` alone: the next instruction's address, only read (`RIP`) |
+| `:calls` | `:stack`, the stack pointer |
+| `:float` | `:mode {CELL DEFAULT}`, the cells that say how floats round; `:sticky [CELL ...]`, those where their exceptions accrue (§44.6) |
+| `:defs` | `{(NAME PARAMETER ...) BODY}`: an expression or a statement under a name |
+| `:rows` | the meanings |
+
+```
+(row  [RECORD ...]                      [OPERAND ...] {:mods [...]} STATEMENT ...)
+(rows [P ...] {RECORD [VALUE ...] ...}  [OPERAND ...] {:mods [...]} STATEMENT ...)
+```
+
+`rows` writes one meaning for many records, each putting its own values for `P ...`: a type, an operation, an order, a number, a
+definition's name. **An operand pattern** stands against the instruction's `:ops`, one for one. A register's name, a number and `nil`
+match only themselves, `_` anything, and any other name is bound to the operand. **The first row that matches is the meaning. An
+instruction that no row matches is refused by name.** So is one whose `:mods` (amd64's `lock`, `rep`) are not exactly the row's; a row
+without the map takes none.
+
+**A name is its value before the instruction.** Every operand and cell a row reads is what it was when the instruction began, whatever
+the row has set since: `(set d (add T a b))` and then `(lt T r a)` is right when `d` and `a` are one register. Only a `let` name that is
+`set` again changes, for loops. **A write to a part of a cell goes into the cell as it is then**, not as it was: `xchg %al, %ah` sets
+both. `instance` gives it as a statement of its own, `(put CELL AT WIDTH e)`. **An operand that is no register (`nil`) reads as 0.** Statements happen in their order, so an access that faults does so before the sets after it.
+
+**64 bits and 128 are never taken for each other**: `wide`, `join`, `lo` and `hi` are the only ways between them, and a statement that mixes
+them is refused.
+
+**Expressions.** `T` is `i8 u8 ... i64 u64`, `i128 u128`; a word reads its operands as `T` means their bits, and its value is a `T`.
+
+| words | flat operation |
+|---|---|
+| `(add T a b)` `sub mul div rem and or xor shl shr`, `(neg T a)` `(not T a)` | `num.int`; `shr` of a signed type is arithmetic. A shift by the width or more, a division by 0 and the signed overflow have no meaning here: the row tests or masks first |
+| `(eq T a b)` `ne lt le gt ge` | `num.cmp`: 1 or 0 |
+| `(cv T a)` | `num.conv`: the low bits of `a`, as a `T` |
+| `(wide T a)`, `(join hi lo)`, `(hi w)`, `(lo w)` | `num.conv` and `num.int` on 128 bits |
+| `(if c a b)` | `scf.if`: only the arm taken is evaluated |
+| `(ld T p)` | `flat.load` |
+| `(atomic-load T O p)` `(rmw OP T O p x)` `(cas T O p old new)` | `flat.atomic-*`, `O` C's order; the value found |
+| `(reserve-load T O p)` `(reserve-store T O p x)` | the store's value is 0 when it is done and 1 when it is not, no other number, whatever the instruction set leaves open. A pair (`ldxp`, `stxp`) is one access of `u128` |
+| `pc`, `next` | the instruction's address, and the one after it |
+| `(case n K e ...)`, `(bits T)`, `(width r)`, `(same r s)`, `(bitmask T n)` | known when the instruction is known. `n` is a number by then. `width` is a register operand's own, 0 for none; `same` is 1 when two operands are parts of one cell; `bitmask` is arm64's logical immediate N:immr:imms, its reserved encodings refused |
+
+A word whose operands are all numbers is a number: an immediate costs nothing.
+
+**Statements.** `(let n e)`, `(set PLACE e)`, `(st T p e)`, `(atomic-store T O p e)`, `(do e)`, `(fence O)`, `(when c S ...)`, `(while c S ...)`,
+`(seq S ...)`, `(trap c "why")` (a trap when `c`), `(reserve-clear)`, `(undef CELL ...)` (no defined value: a read of one is refused), and last, at most
+one of `(goto to)`, `(br c to)`, `(call to)`, `(ret address)`, `(refuse "why")`. `to` is the operand `:target` or an address. A row that ends
+otherwise goes on to the next instruction. A `when` whose condition is known with the instruction leaves its statements or nothing, so
+`(when (same t n) (refuse "..."))` refuses some operands and not others.
+
+**The check** (`problems`) tries every row before any program meets it: each word, type, order and name known, each operand used or
+written `_`, as many operands as the crop's record has, no row behind one that takes everything, nothing after a transfer, and no
+effect done twice by a definition that uses its argument twice.
+
+**The statements run on numbers** (`run`): a small interpreter of the words above, apart from any lowering, for what a table's author
+works out by hand from a manual: `[INSTRUCTION STATE WHAT-CHANGES]`. It has no atomic access.
+
+### 44.2 RISC-V's table
+
+`test/core/mach/riscv64.edn`: 196 records, the integer base, M, A with its orders and the compressed ones (the floats' 72: §45). Division by
+zero and its overflow are values, as the manual says. A `lr` with `rl` alone and a `sc` with `aq` alone, which it asks not to write, have the
+strongest order: a load has no release, a store no acquire. `ret` is a jump through X1 or X5, as §40's `flow` has it. `ecall` and `fence.i` are refused (D4).
+
+### 44.3 The same form on amd64 and arm64
+
+`test/core/kernel/mach-meaning-forms.edn` holds these as small tables, checked by `asm-sample`, 30 runs with numbers worked out by hand among it. They
+are not A7's and A8's tables, but what those start from.
+
+amd64's `add`, its four widths in one row. `EAX [RAX 0 32 :zero]`, `AX [RAX 0 16 :keep]`, `AH [RAX 8 8 :keep]` do the partial registers, so the row
+says nothing of them; the flags are cells, set like any other and dropped by the lowering where no one reads them:
+
+```
+(add-flags T a b r) (seq (zsp T r) (set CF (lt T r a)) (set OF (msb T (and T (xor T a r) (xor T b r)))) (set AF ...))
+
+(rows [T] {"ADD8rr" [u8] "ADD16rr" [u16] "ADD32rr" [u32] "ADD64rr" [u64]} [d a b]
+      (let r (add T a b)) (set d r) (add-flags T a b r))
+```
+
+arm64's `adds` of a shifted register; `W0 [X0 0 32 :zero]`, `WZR :zero`:
+
+```
+(rows [T S] {"ADDSWrs" [u32 i32] "ADDSXrs" [u64 i64]} [d a b k]
+      (let y (shifted T S b k)) (let r (add T a y)) (set d r)
+      (nz T r) (set C (lt T r a)) (set V (msb T (and T (xor T a r) (xor T y r)))))
+```
+
+| amd64, arm64 | is written |
+|---|---|
+| a shift by `cl` | the flags' sets in a `when` of the count, `(undef OF)` in a `when` of its own |
+| `jcc`, `setcc`, `cmovcc`, `b.cond`, `csel` | one definition `(cc c)`, a `case` on the condition's number |
+| a memory operand's five parts | five names of the pattern and a definition `(ea base scale index disp)`, which cuts an address of 32-bit registers by `width`. A segment is matched by its name, with its base's cell, or by `nil` |
+| `lock add` | a row of its own with `{:mods [lock]}` and `rmw` |
+| `mul`, `div` through RDX:RAX | the cells by name, `(join RDX RAX)`; the division's error a `trap` before it |
+| `rep movs` | `while` over `let` names, the cells set after |
+| `push`, `call`, `ret` | the stack's cell set, `st` and `ld`; `(ret (ld u64 RSP))` |
+| `movsd` | from a register `(join (hi a) (lo b))`, from memory `(wide u64 (ld u64 p))` |
+| an extended register, option and amount in one number | a `case` over `cv`: `(cv i8 x)` is a negative number for a byte's upper half, whatever reads it |
+| the flags packed (`mrs`, `msr` of NZCV), TPIDR_EL0 | a row for the register's number; `shl`, `or`, `shr`, `and`; a cell |
+| `ldxp`, `stxp`, `casp`, `clrex` | `reserve-load u128` then `lo` and `hi`; `reserve-store u128` of a `join`; `cas u128`; `(reserve-clear)` |
+| `isb`; `svc` | a row with no statement; `(refuse "a system call")` |
+
+**No definition of flags is shared between instruction sets.** After a subtraction amd64's CF is the borrow, `(lt T a b)`, and arm64's C is its
+opposite, `(ge T a b)`.
+
+### 44.4 What is fixed, and what may still move
+
+| fixed (A6, A7 and A8 start from it) | may move |
+|---|---|
+| the table's keys, `row` and `rows`, the pattern's rule, first match, refusal by name, `:mods` exact | a further word where a flat operation has none here (floats: A6; `bswap`, `clz`: A7) |
+| a name is its value before the instruction; a partial write goes into the cell as it is | a further cell type (`f64`: A6) or kind of view (NaN boxing: A6; arm64's register pairs: A8) |
+| `nil` reads as 0; 64 and 128 bits kept apart; a failed `reserve-store` is 1 | |
+| the words above and what they mean | `:calls`: what else the lowering of calls comes to need |
+
+**A word for floats must not say which NaN comes out.** The row says it: x86 gives the first operand's made quiet, or the negative default one;
+RISC-V the positive canonical one.
+
+A word is added with its flat operation in `expressions` or `statements` of `arbace.kernel.asm.meaning` and in the lowering; none is changed.
+
+### 44.5 Decisions, built as recommended, not ruled
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A5-B1 | short words, one a flat operation | the operations' own forms with `:attrs` and `:type` | a row is read by eye against the manual; written out, `add`'s flags are 20 operations |
+| CRS23-A5-B2 | a name is its value before the instruction | values as they change | `d` and `a` are often one register; every flag would need its operands saved by hand |
+| CRS23-A5-B3 | partial registers in `:views`, not in the rows | masks in each row | one place to be wrong in, not one an instruction |
+| CRS23-A5-B4 | patterns and first match | conditions inside a row | a special case (`jalr x0, 0(x1)`) is a row, and what no row takes is refused |
+| CRS23-A5-B6 | `put`, a partial write as a statement | a `set` of the whole cell with the rest masked in | masked in from the value before, the second of two writes undoes the first (found by A7's author) |
+| CRS23-A5-B7 | operands as LLVM's MCInst has them; `bitmask` a word | immediates decoded by each crop | one convention for three decoders; a logical immediate's rule is a loop, which no expression here is |
+| CRS23-A5-B8 | an interpreter of the statements | expected statements alone | those are written by the code they check |
+| CRS23-A5-B5 | the table in `test/core/mach/`, not in `asm/ISA/` | beside the crop's table | a change of a meaning leaves the assembly crops' gate keys as they are |
+| CRS23-A5-B9 | registers go between functions in one static, the state, by summaries over the program | as arguments and results, by the ABI | hand-written code keeps no ABI, and the machine's own rule needs none; a pass may turn a slot into an argument later |
+| CRS23-A5-B10 | a return is held to the call's address, a trap otherwise | trust it | a function that changes its return address would come back to the wrong place, silently |
+| CRS23-A5-B11 | a jump through a register goes through one function that knows the program's entries by address | a table of code addresses | machine code's addresses are numbers in its data; they stay so |
+| CRS23-A5-B12 | a place entered in a function's middle is a function of its own, its code a second time | one body with several entries | a function of the core has one entry; nothing is assumed there (§44.6) |
+| CRS23-A5-B13 | the reservation is two words of the state, no `mach.reserve` | the operation the design foresaw | one thread's reservation needs no operation; a program of several is refused until it has one |
+| CRS23-A5-B15 | a switch's cases are the function's named places, by comparisons one after another | read the table by the instructions before the jump; `scf.switch` | nothing is guessed of a compiler's pattern; the comparisons may become a `scf.switch` when speed asks |
+| CRS23-A5-B16 | a store into the file's read-only segments traps, `mprotect` or not | the evaluator's own page rights; nothing | the evaluator keeps no rights; a program that writes its code would go on with the old one |
+| CRS23-A5-B14 | floats' exceptions and other rounding modes refused in the lowering, the table saying them | drop the flags | a program that reads them would go on with wrong ones |
+
+### 44.6 Down to the flat dialect
+
+`arbace.kernel.asm.flat/program` makes a unit of machine code, from the addresses it is entered at, a program of the flat dialect (ci's commands,
+which `arbace.kernel.c` raises). It knows no instruction set.
+
+- **A function** is what its entry reaches, up to other functions' entries. Going to another function's entry without a call is a call and
+  then the return. Text that an instruction runs into and that is none is a trap there, by name.
+- **The cells** are slots of the function's frame, a `u128` 16 bytes of it. A value from before the instruction that is needed after its cell is
+  set is kept apart first (§44.1's rule).
+- **Between functions they are in the state**, one static: before a call the caller stores the cells the callee may read, and
+  after it takes back those it may have written. Both are least fixed points over the whole program, a callee worked out before its callers;
+  through a register, over every function that may be there. No ABI is taken for granted. A flag is no function's: after a call and at an entry it has no value, and an
+  instruction that reads it there is refused (`undefined`).
+- **A write that nothing reads is not made**, a flag's or a register's, unless its expression loads or may fault.
+- **A number a block's earlier instructions made is known** (`auipc` and `addi`, then `jalr`): the call is then a direct one. Not after a call, and
+  not where the place is entered from elsewhere.
+- **An entry in a function's middle** (`asm/entered`'s, a symbol, a place found through a known number) is on purpose a function of its own: what
+  it wants of its caller is worked out as for any other, and no number is known there. Its code is there twice.
+- **A jump or a call through a register** goes to a function that finds the address among: the functions, the symbols but the assembler's own
+  (`.L...`), and the addresses the caller of `program` adds (the judge: each word of 64 bits in the data that is an instruction's address). Any other
+  address traps by name.
+- **The next instruction** is at the address after this one's own bytes, whatever the unit has next; where none is decoded there, the program
+  traps by name.
+- **A switch** jumps through a table. Before that function is asked, a jump through a register in a function that has a name is compared with the
+  places of its own function that something names: a symbol, the assembler's own among them, `asm/entered`'s, one of the added addresses.
+  Each is a successor, so what it reads is wanted at the jump. The table itself is not read: whatever it holds, differences or
+  addresses, the value is compared where it is used, and one that is no such place traps. A linked file without its local symbols has no such
+  names; its switches trap. Such a place is not a function besides, or each case would have a copy of all that the cases share: a call or
+  another function's jump to it traps. In text that no function's symbol covers, a place may as well be a function's start, so this holds there only for
+  places without a name of their own, and only when the program calls nothing through a register.
+- **The code does not change.** The caller of `program` says which addresses the program may not write (`:kept`: the judge, every segment the
+  file maps without writing, the code's and `.rodata`'s); a store there traps by name. So does one after an `mprotect` that lets it: the machine would run
+  the new instruction, and what was lowered is the old one. `fence.i` is refused already.
+- **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
+- **Atomic accesses** are flat's, 8 bytes at most; 16 are refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
+  thread, lost at a store-conditional and at a system call.
+- **Floats** are §45's words on bits: `num.float`, C's `sqrt`, comparisons, conversions; `rint` by an addition of 2 to the 52nd. Rounding is the default
+  mode's and no exception is kept, so the mode's cells are their default, an instruction that sets one is refused (`float-mode`), and one that
+  reads an accrued exception for more than to accrue in it is refused (`float-flags`). A row's own use of a conversion's exceptions (in range or
+  not, exact or not) is worked out by comparisons. `fma` is refused (`word`): the C library's is not linked here.
+- **`clz`, `ctz`, `popcnt`** are the evaluator's functions `a_clz_64`, `a_ctz_64` and `__builtin_popcountll` (the native emitter has not the last), a narrower
+  number made one of 64 bits first.
+- Refused besides: an instruction with a relocation (`reloc`: link the object first), what the table refuses.
+
+### 44.7 The judge
+
+`bin/core-kernel asm-flat-sample` (`arbace.kernel.asm.run check`; the gate's `core-asm-flat-sample`, `:full`), `asm-flat` for every program. Arbace's assembler
+and linker build each program; the unit is lowered, its segments mapped by whole pages as the kernel maps them (the file's header is there too), CR3's evaluator runs it on a
+stack of 8 MiB with `argc` 1, the name `program`, no environment and an empty auxiliary vector. System calls are the
+judge's hook, not a meaning (D4): a few are handed to ci's Linux, the others trap by name.
+
+`test/core/kernel/mach-flat-riscv64.edn` says what each must give:
+
+- **`mach-riscv64-state.s`**: eight functions, each called with every register seeded; the 31 registers and 32 words of memory each leaves are held to
+  rv64i's (`mach-riscv64-state.txt`), a difference named by function and register.
+- **`mach-riscv64-float.s`**: 440 results of float operations in the default mode, bit for bit rv64i's (`mach-riscv64-float.txt`).
+- **rv64i's 44 programs**: 19 end as their header says; 4 end by the same trap with the core's one status; 3 use a system call that is not handed
+  on (`clone`, `openat`, `futex`); 1 holds an instruction as data; 1 stores into `.rodata`, a trap here by its name; 16 are refused: 13 for the
+  floats' exceptions or modes, 3 for D4.
+- eleven programs of its own: a call through memory, two switches (a table of differences, one of addresses), two more whose cases share what follows (its text
+  held to a length, `:lines`), a call that is its section's last instruction, whose callee reads the return address, and `mach-riscv64-edges`, thirteen checks
+  one after another that no other program makes; and six that must trap by name: a function that returns elsewhere, a section whose last instruction goes on into
+  bytes that are no code, a call to a place that is no function's, a store-conditional at an odd address, a store into the text, and one after `mprotect`.
+
+**Controls**, each a fault that the judge must name where it is: a register, a width, a sign and a link changed (the unit's text or the table's), two
+successors swapped, a
+switch's case unknown, values read after the instruction, a reservation always held, a register not handed to a call through a register, a middle
+entered with the numbers from before it, numbers kept past a call, a conversion without its rounding, a box unread; a
+tail call that forgets what its caller wants, a reservation of any size, an integer rounded twice, the other link register unwritten, a system call's result
+unwritten, a case copied, a jump to no function that comes back, an unaligned store-conditional, a store into the text.
+
+**The breadth** (2026-12-22, stage 0, one process, 17 minutes; `arbace.kernel.asm.run census`): newlib's rv64gc libc.a (§40.3's), each of its 651 members linked
+by Arbace's linker with a stub for each symbol it lacks, each function lowered as a program's entry, **nothing raised and nothing run**. 20
+members have no function. Of 1,092 functions 1,077 are lowered; 11 are refused for `fma` (5 use it, 6 call one that does), 4 because they read or
+set the floats' accrued exceptions or mode (`fpgetround`, `fpgetsticky`, `fpsetround`, `fpsetsticky`).
+Its switches are tables of addresses of 32 bits: at 48 symbols of its data one begins, 4,434 words in all, and every one is among the places the jump is
+compared with. A table of differences is judged by the program above alone.
+
+### 44.8 The judges' hook: what a state must reach (CRS23 A8, the review's finding 1)
+
+A judge that draws states at random meets a record's corners by luck: in A8's first judge, 71 of 414 arm64 records were never run at
+theirs at the step's 1 4 1, and twelve faults at a corner (a quotient by 0, the least number by -1, a Z or V never set, clz of 0, ...)
+passed. Main's rule: corners are reached by rule, in the shared part, one cure for every judge.
+
+- **`meaning/*corners*`**, unbound but by a judge: an atom of `{[KIND SOURCE] #{VALUE ...}}`, SOURCE the table's text. While it is
+  bound, `instance` wraps what the instruction does not decide in `(corner [KIND SOURCE] E)`, which `run` evaluates as E and records:
+  `:if` (an `if`'s, `when`'s, `while`'s, `trap`'s or `br`'s condition), `:cmp` (a comparison's outcome), `:flag` (the value a flag cell
+  is set to), `:amount` (a shift by 0), `:zero` (clz or ctz of 0), `:sign` (a sign extension's sign, `cv` to a signed type below 64 bits),
+  `:least` (neg of the least number), `:rmw` (max or min: the old value kept) and `:cas` (the compared value found), each true or false;
+  `:dest`, a destination operand written, `:zero` for the zero register or `:register`. What the operands decide when the instruction is
+  known is `:static` (a condition folded) and `:case` (the arm taken).
+- **A record is judged when** each recorded corner was met both ways and a destination was a register at least once. `:static` corners
+  the judge tries to meet by its directed immediates; one that stays one way is the row's own (`(cc c)` folds to 1 only for conditions
+  14 and 15) and is not required.
+- **A run's refusal is a difference.** An address of no byte of the state's memory ("no byte at"), a division the row leaves unguarded,
+  any refusal of `run` is the statements' answer, and it differs from whatever the processor leaves: a wrong address is a failure, never
+  a choice drawn again. Only the operands' own refusals draw again.
+- **Memory is one** (main's ruling on A6's merge): `run`'s `:bytes {ADDRESS BYTE}`, which `ld`, `st`, the atomic accesses, `rmw` and
+  `cas` read and write; A6's whole programs run on it too, and an address no section or store gave a byte is refused by name.
+
+## 45. RISC-V's scalar floats (CRS23 A6)
+
+F and D in RISC-V's meaning table (`test/core/mach/riscv64.edn`, §44's form): 268 records with the integer ones. The words are on the
+cells' bits, and nothing of an instruction set is in them; the rows say what RISC-V says.
+
+### 45.1 The words
+
+`F` is `f32` or `f64`. A float's value is its bits, a binary32's in the low 32 of the number; the words are IEEE 754's operations in
+the default rounding mode (to nearest, ties to even), `arbace.kernel.asm.float` on numbers, exact.
+
+| word | value |
+|---|---|
+| `(fadd F a b)` `fsub fmul fdiv`, `(fsqrt F a)`, `(fma F a b c)` | the operation, `fma` with one rounding |
+| `(feq F a b)` `flt fle` | 1 or 0; 0 when either is a NaN |
+| `(fcv TO FROM a)` | a float of one format as the other |
+| `(itof F T a)` | the integer `a` of type `T` (signed or unsigned, 32 or 64 bits) as a float |
+| `(ftoi T F a)` | towards zero, as the integer type `T`; defined in range only |
+| `(rint F a)` | the integral value nearest, ties to even; a zero keeps its sign |
+| `(exc E)` | the exceptions the float word `E` raises: NV 16, DZ 8, OF 4, UF 2, NX 1, underflow detected after rounding |
+| `(cell r)` | the whole cell the register operand `r` is part of, its view aside |
+
+**No word says which NaN comes out** (§44.4), nor what `ftoi` gives out of range. The interpreter's words give the first NaN operand
+made quiet, or the negative default NaN, and the type's least number out of range: x86's, so a RISC-V row that left either to the
+word would show it at once (the control `nan-word`). Their flat lowering is the lowering's (A5's author's): `num.float` for the
+four operations, compositions and the runtime layer's calls for the rest, as Wasm's (§22.10).
+
+### 45.2 RISC-V's rows
+
+- **Cells.** `F0_D` ... `F31_D` (64 bits), `FRM`, and the flags `NV DZ OF UF NX`. **NaN boxing is a view**, `F0_F [F0_D 0 32 :box
+  0x7fc00000]`: a write sets the upper 32 bits to ones, and a read gives the low 32 when they are all ones and the canonical NaN when
+  not. `fmv.x.w` and `fsw` read `(cell a)`, the bits as they are.
+- **NaNs.** Every NaN a result gives is the canonical one, `0x7fc00000` or `0x7ff8000000000000`, the row's `(if (nan? F r) cn r)`;
+  `fmin`/`fmax` choose the operand that is not a NaN, two NaNs the canonical one, -0 below +0; a signalling NaN raises NV (feq's
+  exceptions). `fsgnj*` and `fclass` are integer words on the bits.
+- **Flags.** `fflags` accrues `exc`'s mask, never cleared by an arithmetic instruction; `frflags`, `fsflags`, `frrm`, `fsrm`, `frcsr`
+  and `fscsr` (CSRRW, CSRRS, CSRRC and their immediate forms on CSR 1, 2, 3) read and write the cells. Any other CSR is refused, "a
+  special register" (D4).
+- **Rounding modes.** RNE (0) alone. Another static mode is refused, "a rounding mode other than the default"; DYN (7) reads `FRM`,
+  and a vector with `FRM` not RNE traps, "a dynamic rounding mode other than the default" (a `core.trap` of what is not lowered, as
+  JavaScript's). A conversion that is always exact (`fcvt.d.s`, `fcvt.d.w`, `fcvt.d.wu`) takes every valid mode. **A conversion to an
+  integer takes RTZ (1) as its own**: `ftoi` alone; in RNE it is `ftoi` of `rint`. It saturates, a NaN as the greatest, and raises NV
+  alone when out of range.
+- **fmadd and the negated forms** negate the operands (`xor` of the sign), so an exact zero is +0 in every form.
+
+### 45.3 The judge
+
+`bin/core-kernel asm-fp-sample` (`arbace.kernel.asm.fpsample`; the gate's `core-asm-fp-sample`, `:full`): rv64i's generated
+programs (`fp-arith-d.s` `fp-arith-s.s` `fp-fma-d.s` `fp-fma-s.s` `fp-cmp.s` `fp-cvt-int.s` `fp-cvt-fp.s`), each assembled by
+Arbace's assembler (RV64GC) and decoded by the crop's decoder. Each loop runs one instruction over a table of vectors; its body runs on
+the table's interpreter (`meaning/run`) once a vector, the vector at `s0`, and **the program's own branches judge it**: the result's
+bits and fflags, NaN bits included. A vector is equal, or refused by one of the two rounding names where the loop's mode (or the
+vector's frm) is not RNE; any other refusal fails it. No lowering is used: the table is judged before A5's lowering takes it.
+
+**The hand-written programs run whole** (`run-program`): linked by Arbace's linker with their `# with:` sources, run from `_start` on
+the interpreter, memory of bytes (`run`'s one memory, `:bytes`, A8's judge's too, so rmw and cas see it; a NOBITS section's bytes
+are zeros, and an address no section or store gave a byte is refused by name, never read as 0: the control `unmapped`), `exit` and
+`write` the runner's (the table refuses `ecall`), and
+judged by their headers' exit status and output. `fp-move` (99 instructions) and `fp-box` (109) pass. `fp-csr` is refused by name
+at its step 5, as stated (`refused-programs`): a division in DYN with frm RUP. `test/core/mach/fp-csr-rne.s` is fp-csr without
+the steps in other modes (5 in DYN with frm RNE, 6 a static RNE with frm RDN, 11's addition RNE), so fscsr, the swaps, csrs and
+csrc, feq quiet and flt signalling are judged too; it exits 0 on the table (128 instructions), and rv64i's run of it is the
+main host's (`.tmp/a6/for-main/`).
+
+| program | loops | vectors equal | refused by a rounding name |
+|---|---:|---:|---:|
+| fp-arith-d | 30 | 204 | 816 |
+| fp-arith-s | 30 | 204 | 816 |
+| fp-fma-d | 24 | 184 | 736 |
+| fp-fma-s | 24 | 184 | 736 |
+| fp-cmp | 22 | 696 | 0 |
+| fp-cvt-int | 48 | 288 | 512 |
+| fp-cvt-fp | 60 | 248 | 272 |
+
+**Controls**, each a change of the table's text that must fail a vector: `fma-twice` (fmadd as a multiplication, then an addition),
+`nan-word` (the NaN left to the word), `nan-payload` (a canonical NaN's payload changed), `flag-dropped` (UF not accrued),
+`unboxed` (a single written without its box), `quiet-flt` (flt with feq's exceptions), `fmv-boxed` (fmv.x.w read through the box:
+fp-box fails), `csr-frm` (fcsr's frm field from the wrong bits: fp-csr-rne fails), `rtz-as-rne` (fcvt's rtz taken as RNE).
+
+### 45.4 Decisions, built as recommended, not ruled
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A6-B1 | **the table says all an instruction does, flags included**, where its author has them (RISC-V now; amd64 and arm64 may add theirs later): the flags are cells, accrued from `exc`. **The lowering keeps a flag's cell only if something in the unit reads it, and refuses by name a reader of the flags or the mode**, since the flat dialect's float operations raise none; likewise a unit that writes frm. So the interpreter judges rv64i's vectors, flags and all | the flags refused by name in the table too | rv64i's programs read fflags after every instruction: refused there, no vector would be judged |
+| CRS23-A6-B2 | NaN boxing a view kind, `:box`, with the table's NaN | the rows reading the upper half | one place, as §44's partial registers |
+| CRS23-A6-B3 | in the interpreter, DYN with frm not RNE a trap by name, at run time; in the lowering, a unit that writes frm refused (B1) | refusing every DYN instruction | frm is RNE unless a program writes it; most DYN instructions run in the default mode |
+| CRS23-A6-B4 | a conversion to an integer takes RTZ, its own mode | RNE alone | C's casts are `fcvt ... rtz`; `ftoi` is towards zero, and RNE is `ftoi` of `rint` |
+| CRS23-A6-B5 | the generated programs judged a loop at a time on the interpreter | the whole program on the lowering | the lowering is being written; the programs' own branches are the judge either way |
+
+## 46. What amd64's instructions do (CRS23 A7)
+
+`test/core/mach/amd64.edn` in §44's form: 1,051 records, the integer instructions, the vector registers' moves, logic, shuffles and packed
+integers of 32 and 64 bits, and the floating-point instructions of SSE2 that compilers write; x87's 134 are refused by name. The operands are those of
+§41.1, and `:mods` those of §41.2: a row takes exactly the modifiers it names, and an instruction with others is refused.
+
+### 46.1 The state
+
+- **Cells**: 16 registers of 64 bits; `FS` and `GS`, the segments' base addresses; the flags `CF PF AF ZF SF OF`; `DF`, a string
+  instruction's direction, a cell of 64 bits, 0 or 1: it is no result's flag, and stays through calls until `cld` or `std`. The segments CS, DS, ES and SS read as 0, as they do in 64-bit mode.
+- **Flags are cells set like any other.** A lowering drops the sets nobody reads; no row says "lazy".
+- **What the manual leaves undefined is `undef`**: AF after a logical operation, OF after a shift by other than 1, CF after a `shl` or `shr` by the
+  operand's width or more, four flags after a product, all six after a quotient. A program that reads one
+  is refused, though each processor gives it some value: §44's `run` by the cell's name (`undefined: ZF is read`), §44.6's lowering by the
+  instruction and its cells.
+- **16 vector registers** of 128 bits. A move of a part from memory clears the rest, one from a register leaves it. An operand of 16 bytes
+  in memory must be aligned, but for `movups` and its like: a trap otherwise, as the processor's.
+- **Floats** (§45.1's words) in the default rounding mode. A row says which NaN comes out: the first operand's that is one, made quiet, or the
+  negative default one (`settled`); a conversion to an integer gives the least number for what does not fit.
+- **Not held, so refused**: MXCSR, the rounding mode and the sticky flags of floating-point operations (`ldmxcsr`, `stmxcsr`), so that no
+  program sees that they are not kept; the interrupt and trap flags (`pushf`, `popf`), x87 (§46.4), a system call; `adc`, `sbb`, `neg`, `not` and
+  `bts` and its like by a register under a lock.
+- **No row yet, so refused by the record's name**: packed integers of 8 and 16 bits, `sqrtps`, `minps` and their like; `rcl`, `rcr`, `lods`, `scas` but for
+  bytes, `cmps` without a prefix, `loop`, `jecxz`, `enter`, `xlat`, `lahf`, `sahf`; `cmpxchg` on registers, `cmpxchg8b` and `cmpxchg16b`; `popcnt`, `lzcnt` and `tzcnt`
+  from memory; `push`, `pop`, `shld` and `bt` by a register of 16 bits; `mov` with an absolute address of 64 bits; an address from EIP; a call through
+  `notrack`; AVX and all after it.
+- **Of several threads the table says less than the processor does**: a plain load or store is a plain one (CRS23-A7-B5), without x86's order and
+  without a refusal, so code that relies on that order is given a weaker meaning.
+
+### 46.2 What the form needed
+
+| | |
+|---|---|
+| `(clz T a)` `(ctz T a)` `(popcnt T a)` | words, `num.bits`; of 0, `clz` and `ctz` give the width |
+| `:target` in an address | the address itself. `RIP` beside it reads as 0: `instance` sees to it, and `ea` is one definition for every address |
+| `pc`, `next` in a definition's body | the instruction's own addresses, as in a row |
+| `run` | memory as bytes (`:bytes`), one thread's `rmw` and `cas`, quotients |
+
+`rep` is a `while`; when a store of it faults, the registers do not say how far it came, as the processor's do.
+
+### 46.3 The judge
+
+`bin/core-kernel asm-amd64-meaning` (`arbace.kernel.asm.amd64-judge`) gives every record of the table, with each set of modifiers it has a row for,
+operands and states from a seed, and runs each **three ways: by the statements, by this processor, by x86i**. It writes one static executable: a
+block an instruction that loads a state (32 registers, 7 flags, 256 bytes of memory that every address points into), runs the instruction, and
+writes the state it left. The state is laid out around the address the processor uses: statements that read or write another byte differ. Compared: the registers, the flags, the memory, and whether control went to the target. What the statements call
+undefined is not compared. The judged bytes must decode to the instruction they were made from.
+
+- **Run through, not drawn**: the 16 conditions, the 8 predicates of a scalar comparison, `pop` through RSP and ESP, `ret` with 0x8000, `xadd` of one
+  register.
+- **Every corner both ways** (§44.8's measure): after a record's choices at random come 0, 1, -1 and 32 for its immediate, where one may decide a
+  condition, then up to 16 choices, each of which draws 60 states from the seed and keeps those that meet a side not met before; every second one
+  has the operands of a choice that met the corner the other way. A trap's side is met by the states that trap. The draw helps: numbers from a few, so
+  that two are equal; the least dividend; a quotient too large; zeros of both signs; infinities; the limits of a conversion.
+  **342 corners of 96 records can never be met both ways and are pinned by name, each with its reason** (`test/core/mach/amd64-unmet.edn`: a shift
+  by 1 has no count of 0, `bsf` asks about 0 before it counts, ...): a side not met and not pinned fails the step, and so does a pin that is met.
+  `:static` conditions, which the operands decide, are tried and not required.
+- **A refusal of the statements' run is a difference**, never a state drawn again.
+- **What is not judged is known by name** (`test/core/mach/amd64-unjudged.edn`): another one, or one of these judged, fails the step.
+- A state that traps (a division) is left out of that executable; at least one for each record that can trap runs in an executable of its own, and the
+  signal is compared.
+- §41's function `sum128` runs whole: its instructions by their statements, one after the other, and its 26 bytes by the processor and x86i.
+- **Controls**: 26 faults put in the table (a carry's comparison, a dropped flag, a flag set that stays, a 32-bit write that keeps the upper half, a
+  count not cut, a condition's opposite, one condition and one predicate alone, an exchange that never happens, a lost scale, segment and cut to 32 bits, a bit offset
+  and `ret`'s number with the wrong sign, a wrong push and pop, a direction, a NaN and an integer out of range left to the word, 2^63 in range, the greater of two zeros, an unordered comparison, a ZF never set, `bsf` of 0), each of which the processor must contradict, in the cell named where one is.
+
+Measured (seeds 5, 6 and 7): 912 records, all but x87's, `syscall`, `ldmxcsr`, `stmxcsr`, and `hlt` and `ud2`, which only trap; 1,200
+instructions in 6,000 states a seed. **The processor differs from the statements in none, nor does x86i**; the 62 traps of each seed end with
+their signals on both.
+The gate step's run is 4,800 states with the controls, 78 s and 2.2 GiB.
+
+**The float words give another NaN than x86's while the table is judged** (`arbace.kernel.asm.float/*nan*`), and 0 for an integer out of range:
+the interpreter's own happen to be x86's, so a row that left either to the word would pass by accident. The controls `nan` and `least` do so.
+
+The judge found five faults of x86i, mended with fixtures in x86i's own check (test/asm/x86i/xchg-seg.s, cvt-memory.s, xadd-sqrt.s): `xchg`
+wrote a register before it took the address that register is in; an ignored segment prefix after `fs` undid it; `cvttsd2si` and its like from
+memory raised SIGILL; `xadd` of one register with itself lost the sum; a square root of a denormal over a NaN in its destination panicked.
+The review of it found three more, mended with seg-implicit.s: `xlatb` and `maskmovdqu` left out an `fs` prefix, and `push fs` panicked. One is left to the
+vendors: a `cmpxchg` of two registers of 32 bits that are unequal writes its destination back in Intel's manual and in x86i, so its upper half is 0; an
+AMD EPYC 7763 keeps it. The table has no row for that form.
+
+### 46.4 x87: open, not ruled
+
+Its registers are a stack: `ST0` is the register whose number is in TOP, three bits of the status word, and `fld` and `fstp` move it. Musl and
+busybox use it for `long double`. Every record of it has a row that refuses it by name until one of these is chosen:
+
+| | how TOP is held | it costs |
+|---|---|---|
+| a | **a cell**, the eight registers an array indexed by it | every access is indexed by a number known only when it runs, so no pass sees which register it is, and each `fadd` is a load, a mask and a store more. Nothing is refused, and `fnstsw` and `fnsave` read what they should |
+| b | **known when the unit is made**: a pass gives each instruction its TOP, from 0 at a function's entry, and names the registers R0 to R7 in its operands | an analysis before the lowering. It needs to know whether a called function leaves a value in `ST0`, which the machine code does not say; a function whose paths meet with different TOPs is refused. The registers are then cells like the others |
+| c | **b where it holds, a for the rest** | both of them, and a program's functions agree on the array at every call, so b's registers go to it and back there |
+
+Open beside it, for each: a type of 80 bits for the cells (the flat dialect has it as a wide value, crt's), the tag word, that says which
+registers are empty, and the precision the control word asks for.
+
+### 46.5 Decisions, built as recommended, not ruled
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A7-B1 | a flag the manual calls undefined has no value | the value this processor gives | two processors differ, and a compiler that reads one is wrong; x86i and the judge mask the same |
+| CRS23-A7-B2 | `bsf` and `bsr` of 0 leave their register as it was, AMD's manual | undefined, as Intel's Volume 2 has it and this table had it at first | musl's `qsort` reads the register after a `bsf` that may be of 0 (`pntz`), and was refused; the processor and x86i keep it |
+| CRS23-A7-B3 | the records are judged one at a time with states from a seed, not only in programs | the design's functions alone | programs reach a part of the records, and seldom an edge |
+| CRS23-A7-B5 | a plain load or store is a plain one | acquire and release, which x86's memory order gives each | every access would be an atomic one, and no pass could move it. Machine code of several threads that relies on the order without a `lock` or a fence is not held by the table |
+| CRS23-A7-B4 | an instruction whose bytes decode to another is not judged | the encoder's word for it | `xchg eax, eax` is `90`, which is `nop` |
+
+### 46.6 Programs on the flat dialect
+
+`bin/core-kernel asm-flat-amd64` (the gate's `core-asm-flat-amd64`, `:full`): §44.6's lowering and §44.7's judge on amd64, by
+`test/core/kernel/mach-flat-amd64.edn`. On an amd64 host **the processor runs the same executables**, held to the same.
+
+- **`mach-amd64-state.s`**: eleven functions, each called with every register seeded; the 16 registers, the 16 vector registers and 32 words of memory each leaves
+  are held to the processor's (`mach-amd64-state.txt`), a difference named by function and register. Five of them call musl's `strlen`,
+  `memcpy`, `memset`, `atoi` and `qsort`, their bytes as they stand in Alpine's `libc.a` (`mach-amd64-musl.s`); the others are parts of registers, 128 bits,
+  floats, counted zeros, a carry kept through a loop, and numbers written in decimal and hexadecimal. That printer is the fixture's own: musl's is inside
+  `printf_core`, which reaches x87 and so is refused.
+- **`mach-amd64-hello.s`**: a static program that sorts with musl's `qsort`, writes what it sorted and exits.
+- **Refused by name**: OF read after a shift by 3 (`mach-amd64-undefined.s`), and R11 after a system call (`mach-amd64-r11.s`). A system call
+  leaves the address after it in RCX, and in R11 the flags, which have no defined value here.
+- **Controls**: a number changed in the unit, a write of 8 bits that clears the rest, values read after the instruction, two successors swapped.
+
+What it found: the lowering's values of 128 bits, which no riscv64 program has (a slot taken for 16 bytes, a narrow number where a wide one stands); DF,
+which was a flag and so had no value in a called function that copies a string; and `bsf` of 0 (CRS23-A7-B2).
+
+## 47. What arm64's instructions do (CRS23 A8)
+
+`test/core/mach/arm64.edn` in §44's form: the integer instructions a user program meets, 442 records, over the operands of §42.3 (what
+LLVM's MCInst holds: an immediate in its field's units, signed where LLVM signs it; a register its record by name). The floats wait for A6's
+words, merged with A7's (§45).
+
+### 47.1 The state
+
+- **Cells**: X0 to X28, `FP` and `LR` (X29 and X30, the crop's table's names), `SP`, `TPIDR_EL0`, and the flags `N Z C V`. `W0` to `W30`
+  and `WSP` are views of their X register whose write clears the upper half; `XZR` and `WZR` read 0 and drop a write.
+- **NZCV is cells set like any other.** After a subtraction, `subs`, `cmp`, `sbcs` and `ccmp`, C is 1 when nothing is borrowed, amd64's
+  CF's opposite; a logical operation with flags clears C and V.
+- **What the manual leaves open is refused by name** (constrained unpredictable): a base written back that is also the transfer's register,
+  a pair loaded into one register, an exclusive store whose status register is also stored or the base. A division by 0 is 0, the least
+  number by -1 itself, as the manual says; nothing here traps but `brk` and `udf`.
+- **Refused by name**: `svc`, and MRS and MSR of FPCR and FPSR (the default rounding mode alone, no exception flags: §45's rule for all
+  three sets). A system register other than NZCV and TPIDR_EL0 has no row, so it is refused.
+
+### 47.2 How the rows read
+
+| | is written |
+|---|---|
+| the shifted register (Rm_and_shift) | `(shifted T S x k)`, a `case` on the kind above the amount's six bits; ror's `(ror T x k)` by `(and (sub 0 k) (W - 1))`, so that a rotation by 0 needs no test |
+| the extended register (Rm_and_extend, arith_extendlsl64) | `(extended T x k)`, §44.3's, a `case` over `cv` |
+| a logical immediate | `(bitmask T k)` |
+| sbfm, ubfm, bfm | two shifts, of T and then of S (UBFM's S is T), and BFM's insertion under `(ones T n)`; `lsl`, `asr`, `sxtw`, `ubfx` are aliases of them in the crop's table, not records |
+| rbit, rev, rev16, rev32 | `(swap T x k m)`, a mask's halves exchanged, three to six times |
+| cls | `(clz T (xor T a (shr S a 1)))` less 1 |
+| a register offset (`[x0, w1, sxtw #3]`) | `(index-w m e sh)`: the operand's signed bit and S (§42.3) in a `case`-free `if` known with the instruction |
+| ldxr, stxr, ldxp, stxp | `reserve-load` and `reserve-store`, of `u128` for an X pair (`lo`, `hi`, `join`) and of `u64` for a W pair |
+| LSE's ld<op>, swp, cas | `rmw` (`ldclr` an `and` with `not`, the signed and unsigned max and min by the type) and `cas`; A acquire, L release, AL `seq_cst` as RISC-V's aqrl; the old value zero-extended into Rt |
+| dmb, dsb | by the option: of loads an acquire fence, of stores a release one (stronger than they ask), else `seq_cst` |
+| adr, adrp, a literal | `pc` plus the operand in bytes, pages of 4096 (from `pc`'s page) or words; §40's cure will give adr and the literal a place (`:to`) and leave adrp a number |
+
+`run` (§44.1) gains what one thread's atomic accesses need: `atomic-load` and `atomic-store` as plain accesses, and `rmw`'s `max` and `min` by
+the type. The exclusive pairs are not run: the statements hold no reservation.
+
+### 47.3 The judge
+
+`bin/core-kernel asm-arm64-meaning [V N SEED [RECORD ...]]` (`arbace.kernel.asm.arm64-judge`, A7's judge's shape) gives every record of the
+table V choices of operands and N states from a seed, and runs each three ways: **by the statements, by this processor, by a64i**. It
+writes one static executable, a block a state: X28 points at the state's slot (and is never an operand), the block loads the slot's
+registers, NZCV, TPIDR_EL0, SP and 256 bytes of memory (at a page below the code, so that a literal reaches it), runs the instruction, and
+stores what it left into the same slot, which the end writes out. Compared: the registers, NZCV, TPIDR_EL0, the memory and whether control
+went to the target. The judged bytes must decode to the instruction they were made from. A memory operand's base and index are set so that
+the address falls in the state's memory, SP 16-aligned when it is the base and an atomic access aligned to its size; a branch through a
+register goes to the block's tail; `cas` finds its compared value in memory half the time.
+
+**Corners by rule** (§44.8). The V choices at random come first; while a corner is not met, the record gets directed choices, at most 16
+(4 for its `:static` corners): an even one draws its immediates all 0, all the greatest, all 1, then at random, and no destination the zero
+register; an odd one takes again the operands of a choice that met an unmet corner one way. A directed state's register operands, the
+cells the statements read in the order they read them, are the G-th of every pair of 0, 1, -1, the least and the greatest of their width,
+the first fastest; its NZCV and memory are drawn. What is still not met is printed by record and corner and **pinned by name** in
+`test/core/mach/arm64-unmet.edn`, with the records not judged by states: one not pinned fails the step, and a pin that a whole run meets is
+printed as a note.
+
+- `brk` and `udf` run in an executable of their own, and the signal is compared (SIGTRAP, SIGILL).
+- **Controls**: twenty-five faults put in the table, each of which the processor must contradict, in the cell named where one is: C
+  after a subtraction as amd64's borrow, V not set by an addition, a W write that keeps the upper half, every condition read as its
+  opposite, ror taken for asr, an unsigned offset not scaled, a post-index that moves the base before the access, ldrsw's word taken
+  unsigned, bl's link its own address, a quotient by 0 left at the dividend; the review's (rv-crs23-a8) eleven at a corner, sdiv by 0 the
+  dividend, the least number by -1 0, SUBSXri's Z and ADDSXri's V never set, cbz taken at 1, clz of 0 63, extr by 0 Rn, bfm's s >= r arm
+  the destination, ldsmaxb unsigned, cls of 0 and -1 0, sbcs's C always 1; and its four wrong addresses, which the first judge drew again
+  or printed as not judged: a literal a page off, ui offsets times 4096, an X index shifted by 12 more, pre-index offsets times 4096 (each
+  now a refusal of the run, a difference). Without the directed choices, sdiv-min, subs-z, adds-v and cls pass even at the controls' V 4,
+  N 16.
+- Not judged by states: the exclusive pairs and `clrex` (28 records), and `svc`.
+
+Measured 2026-12-22 on this host's processor: 414 records, 1,242 instructions, **9,936 states (V 3, N 8, seed 7): the processor and a64i
+differ from the statements in none**; `brk` and `udf` end with their signals on both. With the corners by rule (2026-12-23), the default
+1 4 1 gives 414 records 787 instructions (373 directed), 3,148 states, none differing, every corner met, and V 3, N 8, seed 7 1,497
+instructions and 11,976 states, the same (4 min 22 s, 2.6 GiB); the gate step
+`core-asm-arm64-meaning` (with the controls): 2 min 35 s, 1.5 GiB.
+
+### 47.4 Decisions, built as recommended, not ruled
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A8-B1 | what the manual leaves constrained unpredictable is refused by name, under a `when` of `same` | the value this processor gives | a compiler does not emit it, and two processors differ |
+| CRS23-A8-B2 | LSE's AL and the exclusive pairs' orders as C's (`seq_cst` for AL) | ARMv8's own ordering words | the flat dialect's orders are C's, and RISC-V's aqrl is the same choice |
+| CRS23-A8-B3 | dmb and dsb of stores a release fence | a fence of stores alone | C has none; release is stronger, so a program judged correct stays so |
+| CRS23-A8-B4 | X28 reserved by the judge, never an operand | saving a register through memory addressed by an absolute address | arm64 has no absolute addressing; every record is still judged with the 30 others |
+| CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
+| CRS23-A8-B6 | FEAT_CSSC's abs, cnt, ctz, smax and the rest have no rows | rows judged by a64i alone | this host's processor lacks CSSC, and the judge is the hardware |

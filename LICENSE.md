@@ -4278,7 +4278,9 @@ SUCH DAMAGE.
 ## musl: MIT License
 The `COPYRIGHT` of musl 1.2.6 (https://musl.libc.org/releases/musl-1.2.6.tar.gz, test/c/corpora.edn's pin), whole; it
 covers musl's part of the node programs in `go/arbace/clib/` and hsi's libm, `go/arbace/libm` (above; merged at batch 2 with
-haskell-90's section of musl's `COPYRIGHT`, its part for the whole and for `src/math`, the same text):
+haskell-90's section of musl's `COPYRIGHT`, its part for the whole and for `src/math`, the same text). It covers too
+`test/core/kernel/mach-amd64-musl.s` (CRS23 A7): the compiled bytes of musl 1.2.6's `strlen`, `memcpy` (as compiled there from C), `memset`, `atoi`,
+`qsort` and `qsort_r` with its own functions (Copyright (C) 2011 by Lynn Ochs, MIT, below), from the `libc.a` of Alpine's package musl-dev 1.2.6-r7:
 
 ```
 musl as a whole is licensed under the following standard MIT license:

@@ -20,7 +20,7 @@
 
 
 ^{:go/end 24} (go/func usage []
-  (fmt/Fprintln os/Stderr "usage: a64i run [--stats] [--coverage FILE] [--forms FORMS] EXE [ARG...] | a64i decode-text EXE | a64i forms-check EXE FORMS | a64i trace --mode sys|step|bisect EXE [ARG...] | a64i claimed")
+  (fmt/Fprintln os/Stderr "usage: a64i run [--stats] [--coverage FILE] [--forms FORMS] EXE [ARG...] | a64i decode-text EXE | a64i forms-check EXE FORMS | a64i words-check FILE | a64i trace --mode sys|step|bisect EXE [ARG...] | a64i claimed")
   (os/Exit 2))
 
 
@@ -70,6 +70,8 @@
         (usage))
 
       (os/Exit (formsCheck (aget os/Args 2) (aget os/Args 3))))
+    (case ["words-check"]
+      (os/Exit (wordsCheck (aget os/Args 2))))
     (case ["trace"]
       (let [args (subslice os/Args 2)]
         (when (or (< (len args) 3) (!= (aget args 0) "--mode") ^:go/paren (and (!= (aget args 1) "sys") (!= (aget args 1) "step") (!= (aget args 1) "bisect")))
@@ -292,3 +294,72 @@
             (return 1))
 
           0)))))
+
+
+(go/func wordsCheck "wordsCheck: CRS23 A3's judge of arm64's own decoder (doc/core/SPEC.md §42). Each line of FILE, ADDR<tab>WORD<tab>FORM\n(the word in hexadecimal; FORM its record printed by arbace.asm.arm64.print, or !REASON when Arbace's decoder holds no record\nfor it, or ? when its printer has no text for it; ~ before it when the record asks for a feature, whose words a64i may not know): the form lowered at ADDR (FromForm) against the word decoded there\n(Decode), the two Insts equal; a word Arbace calls unallocated a64i must call undefined, and one a64i calls undefined\nArbace must not decode. Prints each difference and a summary; 1 when one differs.\n" ^int [^string path]
+  (let [(values f err) (os/Open path)]
+    (when (!= err nil)
+      (fmt/Fprintln os/Stderr "a64i:" err)
+      (return 2))
+
+    (defer (.Close f))
+    (let [sc (bufio/NewScanner f)
+        (values n same diff unl unimpl noform agree disagree) (values 0 0 0 0 0 0 0 0)]
+      (.Buffer sc (make (slice byte) (<< 1 20)) (<< 1 20))
+      (while (.Scan sc)
+        (let [parts (strings/SplitN (.Text sc) "\t" 3)]
+          (when (!= (len parts) 3)
+            (continue))
+
+          (let [(values pc err1) (strconv/ParseUint (aget parts 0) 16 64)
+              (values w err2) (strconv/ParseUint (aget parts 1) 16 32)
+              form (aget parts 2)
+              opt (strings/HasPrefix form "~")]
+            (when (or (!= err1 nil) (!= err2 nil))
+              (fmt/Fprintf os/Stderr "a64i: words: %q\n" (.Text sc))
+              (return 2))
+
+            (inc! n)
+            (set! form (strings/TrimPrefix form "~"))
+            (let [(values d r) (a64i/Decode (conv uint32 w) pc)
+                undef (strings/HasPrefix r ":undefined")]
+              (switch
+                (case [(strings/HasPrefix form "!")]
+                  (switch
+                    (case [undef]
+                      (inc! agree))
+                    (case [(== r "")]
+                      (fmt/Printf "DISAGREE %x %08x Arbace %s, a64i %s\n" pc w form (.Key d))
+                      (inc! disagree))
+                    (default
+                      (inc! unimpl))))
+                (case [(and undef (not opt))]
+                  (fmt/Printf "DISAGREE %x %08x a64i undefined, Arbace %s\n" pc w form)
+                  (inc! disagree))
+                (case [(!= r "")]
+                  (inc! unimpl))
+                (case [(== form "?")]
+                  (fmt/Printf "NOFORM %x %08x %s\n" pc w (.Key d))
+                  (inc! noform))
+                (default
+                  (let [(values fi fr) (a64i/FromForm form pc)]
+                    (switch
+                      (case [(!= fr "")]
+                        (fmt/Printf "UNLOWERED %x %08x %s %s\n" pc w fr form)
+                        (inc! unl))
+                      (case [(!= (.Key fi) (.Key d))]
+                        (fmt/Printf "DIFF %x %08x %s\n  form:    %s\n  decoded: %s\n" pc w form (.Key fi) (.Key d))
+                        (inc! diff))
+                      (default
+                        (inc! same))))))))))
+
+      (when [err (.Err sc)] (!= err nil)
+        (fmt/Fprintln os/Stderr "a64i:" err)
+        (return 2))
+
+      (fmt/Printf "words-check: %d of %d equal, %d differ, %d not lowered, %d not printed, %d a64i has not; unallocated: %d agree, %d disagree\n"
+        same n diff unl noform unimpl agree disagree)
+      (when (> (+ diff disagree) 0)
+        (return 1))
+
+      0)))
