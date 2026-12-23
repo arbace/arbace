@@ -1602,3 +1602,14 @@ The first reference rungs of c2r (doc/core/SPEC.md §15.7.2). The analysis cfact
 - **Owed at the final head:** the whole c2r-sample with the switch off and on, c2r-controls, the idiom's record with it on, and rust-front's judge after the pack's new functions (rust-tools-1222).
 
 Decisions RR1 to RR7 are built as recommended, not ruled: the length parameter stays; no reference in a program that starts threads; a member written through a Cell keeps its raw pointer.
+
+## 2026-12-23 05:41 UTC: C literals at file scope and threads, printed as Rust (static-literal-1223, c2r-threads-1223)
+
+- **A compound literal outside a function** (`static struct s *p = &(struct s){1};`, C23 6.5.2.5) is the module's own static in the printed Rust, one object an operation; its address moved by a constant (`(int[]){1, 2, 3} + 1`) is an address constant too. c2r refused such a unit's statics before.
+- **An object of thread storage was printed as one object for every thread,** in silence, by c2r always and by cgo for a block's `static thread_local`. Both refuse the function by name now. It stays a named limit in Rust: stable Rust has no thread storage without its standard library (`#[thread_local]` is E0658 at 1.99.1).
+- **Threads run on c2r's route:** a program that calls pthread_create ended 139, the fault of the judge's own stand-in layer, which lacked one renamed function.
+- **Found in rust-front:** a static's pointer into the middle of an allocation lost its offset and pointed at the start. The codegen keeps it now, and the evaluator of constants knows `wrapping_add` of a pointer. The Rust corpora's records may move for it at the final head.
+- **An array of an enumeration with an initializer stopped c2r,** since 2026-12-22 (e2e0c11327); cured with a fixture (found by cfacts' third step).
+- **Judged** by gcc 15.2 and rustc 1.99.1, debug and -O: every fixture's line equal. The idiom's record has three new programs, and c2r-asm-tls.c, whose thread-local object is refused now, recorded as not yet translated; the check had failed that change by name first.
+
+Decisions SL-D1 to D4 and C2R-T-B1 to B3 are built as recommended, not ruled.
