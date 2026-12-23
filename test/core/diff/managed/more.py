@@ -23,6 +23,7 @@ def choose(g, s, i):
 def make(p, name, texts):
     def x(g):
         s = g.r.choice(texts)
+        g.note(f"text:{name}.{texts.index(s)}")
         while "⟦?" in s:
             s = choose(g, s, s.index("⟦?"))
         names = {}

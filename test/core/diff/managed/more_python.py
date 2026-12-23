@@ -10,7 +10,9 @@ def FILL(g, k, vs):
 
 MORE = {
     "send": ["def g($x):\n  $y = 0\n  while True:\n    try:\n      $x = yield ($x, $y)\n      ⟦;loop:$x $y⟧\n    except E1 as e:\n      $y = e.v\n      if $y > 3: return $y\n    except GeneratorExit:\n      out(§, 'ge')\n      ⟦?raise¦return¦yield 1⟧\n    finally:\n      $y += 1\n"
-             "it = g(⟦I⟧)\nout(§, next(it))\nfor v in (⟦I⟧, 5):\n  out(§, it.send(v))\nout(§, it.throw(E1(⟦?1¦9⟧)))\ntry: it.close()\nexcept RuntimeError as e: out(§, str(e))\nout(§, next(it, 'over'))",
+             "it = g(⟦I⟧)\ntry:\n  out(§, next(it))\n  for v in (⟦I⟧, 5):\n    out(§, it.send(v))\n  out(§, it.throw(E1(⟦?1¦9⟧)))\n  try: it.close()\n  except RuntimeError as e: out(§, str(e))\n  out(§, next(it, 'over'))\n"
+             # an abandoned generator's close is at the collector's time: here it is the program's
+             "finally:\n  try: it.close()\n  except RuntimeError: pass",
              "def inner($n):\n  try:\n    $x = yield $n\n    out(§, ('in', $x))\n    yield ⟦I:$x⟧\n  except E1 as e:\n    out(§, ('caught', e.v))\n    return e.v * 2\n  finally:\n    out(§, 'fin')\n  return 5\ndef outer():\n  r = yield from inner(⟦I⟧)\n  s = yield from [r, 1]\n  t = yield from ()\n  return (r, s, t)\n"
              "o = outer()\nnext(o)\ntry:\n  out(§, ⟦?o.send(7)¦o.throw(E1(4))¦o.throw(E2, E2('q'))⟧)\n  while True: out(§, next(o))\nexcept StopIteration as e: out(§, e.value)\nexcept E2 as e: out(§, e.v)\nout(§, list(o))\ntry: o.throw(ValueError('late'))\nexcept ValueError as e: out(§, str(e))",
              "def g():\n  for $i in range(5):\n    if $i == ⟦?1¦3⟧: ⟦?raise StopIteration($i)¦raise E1($i)¦return⟧\n    yield $i\nr = []\ntry:\n  for v in g(): r.append(v)\nexcept Exception as e: out(§, (type(e).__name__, type(e.__cause__).__name__))\nout(§, r)\nc = (lambda: (yield 3))()\nout(§, (next(c), c.gi_frame is None, next(c, None), c.gi_frame is None))"],
