@@ -1023,5 +1023,8 @@ Named limits, each a wrong program accepted that `ocamlc` refuses, found beside 
 - `(module M) = m` where m's package type has variables (`The type of this packed module contains variables`, typemod.ml);
 - a class or class type with a variable it does not bind (`Some type variables are unbound`, typeclass.ml's `closed_class`), and a type
   declaration with a row it does not bind (typedecl.ml's `Unbound_type_var`);
+- a class whose weak variables cannot be generalized (`Non_generalizable_class`, typeclass.ml), a type declaration's constraints against its
+  specification's (`Includecore.type_declarations`: only its name is compared), and an irregular recursive abbreviation (typedecl.ml's
+  `check_regularity`);
 - a method's body less general than its polymorphic annotation (typecore.ml's `check_univars`), and a universal row extended
   (`make_fixed_univars`).
