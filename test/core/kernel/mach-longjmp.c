@@ -1,4 +1,4 @@
-/* The source of mach-ISA-longjmp{,-dead,-below,-sig,-alt,-thread,-x87save,-altin,-altdead}.s (doc/core/SPEC.md §44.14), by PART; bin/lib/core/mach-longjmp-rows compiles them with
+/* The source of mach-ISA-longjmp{,-dead,-below,-sig,-alt,-thread,-x87save,-altin,-altdead,-altagain}.s (doc/core/SPEC.md §44.14), by PART; bin/lib/core/mach-longjmp-rows compiles them with
    the pinned clang. setjmp, longjmp and sigsetjmp are musl 1.2.6's (src/setjmp/ISA, src/signal/ISA; LICENSE.md), by their instructions: the frames
    they leave are what is judged. Each program ends with 0 or the number of the first step that is wrong. */
 typedef unsigned long u64;
@@ -176,7 +176,7 @@ int main(void) {
   return 0;
 }
 
-#elif PART == 5 || PART == 8 || PART == 9
+#elif PART == 5 || PART == 8 || PART == 9 || PART == 10
 struct act { void (*h)(int, void *, u64 *);
 #if defined(__x86_64__) || defined(__aarch64__)
   u64 fl; void (*re)(void); u64 mask; };
@@ -234,6 +234,23 @@ NI static int both(int deep) {
 }
 NI static void handler(int s, void *i, u64 *uc) { both(1); }
 int main(void) { return both(0); }
+#elif PART == 10
+/* one setjmp call filled two buffers in one activation, its stack pointer moved between them; the jump is by the older */
+static char alt[65536] __attribute__((aligned(16)));
+static void handler(int s, void *i, u64 *uc) {}
+NI static int twice(jmp_buf *b) {
+  volatile int n = 0;
+  while (n < 2) {
+    char *p = __builtin_alloca(opaque(64)); p[0] = (char)n; __asm__ volatile("" : : "r"(p) : "memory");
+    int k = n; n = k + 1; if (setjmp(b[k])) return n;
+  }
+  n = 5; longjmp(b[0], 1);
+}
+int main(void) {
+  struct act a = ACT(handler, 0x8000000); stack_t s = { alt, 0, sizeof alt };
+  CHECK(1, sys(N_action, 10, (long)&a, 0, 8) == 0 && sys(N_alt, (long)&s, 0, 0, 0) == 0);
+  static jmp_buf two[2]; int r = twice(two); return two[0]->r[6] == two[1]->r[6] && two[0]->r[12] == two[1]->r[12] && two[0]->r[13] == two[1]->r[13] ? 7 : r == 5 ? 0 : 8;
+}
 #else
 static char alt[65536] __attribute__((aligned(16)));
 static stack_t seen, held; static char *volatile where; static volatile long set, jumps;
