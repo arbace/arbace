@@ -1708,3 +1708,10 @@ Decisions CR11-W48 to W50 are built as recommended, not ruled. Next: the same mo
 - **Owed at the final head:** the runtimes' whole list, llvm-native's default sample, unit-stores' sample, the lists of wasm-flat and mlir-flat by sealed images.
 
 Decisions CR12-P111 to P122 are built as recommended, not ruled.
+
+## 2026-12-23 07:01 UTC: MLIR on the core: the runner's own refusals, global constructors, 128-bit moves, TOSA's max_pool2d (mlir-left-1223)
+
+- **13 more of the pinned integration tests run** with mliri's recorded verdict: ten runs whose expected result is a refusal of `mlir-runner` itself (no entry, an entry with arguments, a result of another type; its text on stderr, status 1) or a module's global constructors and destructors, by priority, as LLVM's JIT runs them; two that load and store 128-bit integers, moved as two halves; one of `tosa.max_pool2d`, lowered as `-tosa-to-linalg-named` does.
+- **The 24 left are refused by a class that says what is missing:** x86's AMX tiles 7, `lli` with x86's own operations 6, async's runtime 5 (mlir-async-1223, in work), a debug build's output 2, inline assembly 2, an AVX2 approximation 1, a variadic call 1.
+- **Judged:** two programs of its own (8 runs), four mutants each rejected by FileCheck or the status, the attribute table without a fault. Read by the main session: no finding.
+- **Owed at the final head:** the whole census. Its record's counts were written by hand from the classes, not by a run, so that run must give them.
