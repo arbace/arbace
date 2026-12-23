@@ -4631,7 +4631,7 @@ refused, not yet: a function with a cause that is no refusal class), counted for
 rung** is read off the printed forms: D when the function holds a dispatch loop; else S when it is safe; else U when it takes
 `&raw` (or `&`) of an own object (a place standing on a parameter or a `let` local, never through a deref); else V. The
 shown rung is what the Rust shows, and every count of §15.6 uses it; both are recorded. A printed C function whose shown rung
-is not its decided one is printed by the verb with their number, never failing. Measured at the slice's run: 49 of 562
+is not its decided one is printed by the verb with their number, never failing. Measured at the record's run (main 84344c22b0): 49 of 655
 printed C functions. Decided U, shown V or S: the escape is census's (a `va_list`'s, alloca's, an address the C takes that
 c2r prints otherwise), no `&raw` of an own object in the Rust (c2r-alloca's six, c2r-variadic's four, c2r-va-narrow's two,
 some mains). Decided V, shown U: c2r takes `&raw mut` of its own temporaries or of an outlined asm operand's object
@@ -4709,15 +4709,20 @@ its sums made again, so a slice that moves only its own programs remakes only th
 run: one operation inside unsafe fewer fails, one more asks; a raw part risen under the same sum fails; a lint rule risen
 under the same total fails; ok to error, ok to not-yet, a program missing each fail by name; a part of one program passes.
 
-**Measured** (the record's run, 2026-12-22, c2r at main 6d4f5aed2): 147 programs, 111 translated; 975 functions (413
-c2r's helpers); shown rungs S/V/U/D 114/359/79/10, decided S/V/U/D/C/refused/not yet 131/413/81/10/23/67/5; 19,268
-operations, 10,839 inside unsafe (56.3%), 829 untyped; 445 unsafe fns (45.6%); 4,335 raw-pointer operations (22.5%, a lower
-bound by the untyped), raw parameters 238 of 1,353, locals 322 of 2,545, statics 37 of 1,129; 208 static muts; 4,779 casts;
-174 labels, goto's 23 blocks and 5 loops; 10 dispatch loops. The lint: unused-unsafe 74 (24 calls of c2r_rt's safe `vla`
-and `vla_size`; 36 `&raw mut` of a local or a static mut, most cast; 14 writes to a union member by fields alone),
-same-cast 23 (`c2r_rt::alloca(..) as *mut u8`, the bit-fields' `(..) as u64`, int128's `as i128`), needless-return 9 (a tail
-`if` of returns, a tail `return;`), unused-label, zero-ptr and static-mut-ref 0; each to the slice that prints the
-reference rungs (main's word, 2026-12-22), no change to c2r's printing here.
+**Measured** (the record's run, 2026-12-23 03:18 UTC, c2r at main 84344c22b0, the review's round built): 172 programs, 125
+translated, every one equal on both paths; 1,314 functions (659 c2r's helpers); shown rungs S/V/U/D 132/419/94/10, decided
+S/V/U/D/C/refused/not yet 149/493/96/10/23/69/5; 34,206 operations, 20,231 inside unsafe (59.1%), 913 untyped (the first
+record's 147 programs, at main 08ed060e0, fell from 829 to 360: a unit call typed `()`, F6, and `add` typed); 4,409 unsafe operations, none bare, in 3,230 unsafe
+blocks; 520 unsafe fns (39.6%); 5,835 raw-pointer operations (17.1%; at most the 913 untyped more, were each raw), raw
+parameters 271 of 1,876, locals 354 of 3,966, statics 46 of 1,483; 267 static muts; 6,156 casts; 174 labels, goto's 23
+blocks and 5 loops; 10 dispatch loops. The lint: unused-unsafe 89 (36 `&raw mut` of a local or a static mut, most cast; 25
+calls of c2r_rt's safe `vla` and `vla_size`; 14 writes to a union member by fields alone; 14 `&raw mut *(..)` of an update's
+temporary or a pointer, rustc's clean `&raw const *p`), same-cast 32 (13 `c2r_rt::alloca(..) as *mut u8`, 9 `f80_fist(..) as
+i64` and `f80_fistu64(..) as u64` of the long double, 6 bit-fields' `(..) as u64`, 3 int128's, one vector's lane),
+needless-return 9 (a tail `if` of returns, a tail `return;`), unused-label, zero-ptr and static-mut-ref 0; each to the
+slice that prints the reference rungs (main's word, 2026-12-22), no change to c2r's printing here. The record's rises from
+the first record (147 programs) are rustc's answers (`next_arg`, `add` typed) and c2r's printing since (c2r-481's long
+double and `_Complex`, c-order-core's update order), each named in the record's commit.
 
 #### 15.6.4 cgo's side
 
