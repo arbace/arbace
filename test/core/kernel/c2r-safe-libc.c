@@ -1,4 +1,4 @@
-// libc's functions c2r declares `safe` in the extern block (idiom-ops-1223, SPEC §15.6.6): defined by C for every value of their
+// libc's functions c2r declares `safe` in the extern block (idiom-ops-1223, SPEC §15.6.10): defined by C for every value of their
 // scalar arguments, writing nothing through a pointer they kept; their calls need no unsafe block, and a function whose only
 // unsafe operations they were is a safe fn (rung S), its callers too. C2R_FAULT safe-decl: the extern block says them unsafe,
 // their calls bare (the unsafety judge's E0133).
