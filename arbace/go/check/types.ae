@@ -162,16 +162,39 @@
 (defn update-info! [t f & args] (vreset! (nth t 1) (apply f @(nth t 1) args)) t)
 
 (defn new-named
-  "A new named type: data {:obj :name :pkg :pkg-name ...}; its underlying is set later. One that is no instance itself holds its
-  instances, should it be generic (:instances, decl/instantiate): they live as long as it, so as long as the session that checked it."
+  "A new named type: data {:obj :name :pkg :pkg-name ...}; its underlying is set later. One that is no instance itself has a table
+  of instances (:instances: those it holds, instance-holder)."
   [data]
   [:named (volatile! (cond-> (assoc data :id (next-id) :methods [])
                        (nil? (:targs data)) (assoc :instances (java.util.concurrent.ConcurrentHashMap.))))])
 
 (defn new-tparam
-  "A new type parameter: data {:name :index :bound (its constraint, set when declared) :obj}."
+  "A new type parameter: data {:name :index :bound (its constraint, set when declared) :obj}, with a table of instances as a named
+  type's (new-named)."
   [data]
-  [:tparam (volatile! (assoc data :id (next-id)))])
+  [:tparam (volatile! (assoc data :id (next-id) :instances (java.util.concurrent.ConcurrentHashMap.)))])
+
+(defn- newest
+  "The one made last of best and the named types and type parameters in x (a type, or a part of one); an instance stands for its
+  generic type and its arguments."
+  [best x]
+  (cond
+    (not (coll? x)) best
+    (map? x) (reduce newest best (vals x))
+    (or (named? x) (tparam? x))
+    (let [i (info x)]
+      (cond (seq (:targs i)) (reduce newest (newest best (:origin i)) (:targs i))
+            (or (nil? best) (> (long (:id i)) (long (:id (info best))))) x
+            :else best))
+    :else (reduce newest best x)))
+
+(defn instance-holder
+  "The type that holds the instance of generic named type g with (canonical) arguments targs in its table: of g and the named types
+  and type parameters in targs the one made last. No type of a package is made before the packages it imports are checked, so an
+  instance of a library's generic type with a program's own type is the program's, and goes with it though the library's session stays
+  (goi-instances-1223). Which one is told by g and targs alone, so an argument list still has one instance."
+  [g targs]
+  (reduce newest g targs))
 
 (def ^:dynamic *resolve-named*
   "A function called with a named type whose underlying type is not known yet (its declaration
