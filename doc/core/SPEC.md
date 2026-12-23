@@ -28983,24 +28983,32 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
 - **`mach-arm64-musl.s`**: musl 1.2.6's strlen, memcpy, memset, atoi, qsort and the `__qsort_r` it calls with qsort's own cycle, sift
   and trinkle, and qsort_nr's wrapper_cmp, the words of Alpine's musl-dev-1.2.6-r7 aarch64 `libc.a` (SHA-256 5fcac2cb...86c1, the one §42
   read), read as bytes by arbace.asm.elf; each of the 14 relocated instructions written as the instruction it is (`bl`, `b`, `adrp`,
-  `add :lo12:`), the others `.inst`. Assembled, the words equal the members' but in the 14 relocated fields, word by word.
+  `add :lo12:`), the others `.inst`. **Compared with Arbace's own tools alone** (round 2, stage 0, no host tool): the members read out of
+  `libc.a` by `arbace.asm.ar` (below), their sections and relocations by arbace.asm.elf, the fixture assembled by arbace.asm.arm64.obj;
+  of the ten functions' 670 words every one equal to its member's, and each of the members' 14 relocations at the same place in the
+  fixture, 5 as a relocation of the same type, symbol and addend (memcpy's two calls, qsort's `adrp` and `add` of wrapper_cmp, its `b`
+  to `__qsort_r`) and 9 as a branch the assembler resolved to the address of the symbol the relocation names (calls of cycle, sift and
+  trinkle). The comparer is scratch (`cmp-musl2.ae`), kept with its log in the queue's data (`data/asm-flat-arm64/`); round 1's
+  comparison was host-free too, with a scratch reader of ar in Arbace, the one `arbace.asm.ar` became.
 
 | function | origin | instructions | what it exercises |
 |---|---|---|---|
-| selects | own | 20 | csel, csinc, csneg, csinv and cset, csetm, cinc, cinv, ccmp, ccmn after signed and unsigned comparisons |
-| fields | own | 20 | ubfx, sbfx, bfi, bfxil, ubfiz, sbfiz, lsl, lsr, asr, sxtb, sxth, uxtb, sxtw (UBFM, SBFM, BFM), extr, ror; a W write over a 64-bit value |
-| chains | own | 20 | a chain of tbz and tbnz on W and X bits 0 to 63, a tbz loop that counts bits |
+| selects | own | 25 | csel, csinc, csneg, csinv and cset, csetm, cinc, cinv, ccmp, ccmn after signed and unsigned comparisons; ccmn's Z and N read where ccmp's differ; gt and le after a comparison of equal numbers |
+| fields | own | 21 | ubfx, sbfx, bfi, bfxil, ubfiz, sbfiz, lsl, lsr, asr, sxtb, sxth, uxtb, sxtw (UBFM, SBFM, BFM), extr (#17 and #0), ror; a W write over a 64-bit value |
+| chains | own | 32 | a chain of tbz and tbnz on W and X bits 0 to 63 (a tbz on bit 35, whose bit 3 differs), a tbz loop that counts bits, a jump through a register (adrp and add) back into the middle of a block |
 | frames | own | 23 + 10 | stp/ldp pre- and post-index prologues and epilogues, a recursion seven deep, ldr/str pre and post |
 | atomics | own | 22 | an ldxr/stxr loop that retries (clrex clears the first reservation), ldaxr/stlxr, LSE's ldadd, swpal, cas and casal (one equal, one not) |
 | switch | own | 14 + 18 (kind and its cases) | a jump table of the cases' addresses reached by adrp and add, `ldr x, [x, w, uxtw #3]`, `br` |
 | strlens | own, musl's strlen | 14 + 23 | strlen from an address no multiple of 8 and one that is |
 | copies | own, musl's memcpy | 45 + 99 | each of memcpy's ways: above 128 bytes (the loop with ldp/stp pre-index), 64 to 96, 32 to 64, 16 to 32, 8 to 16, 4 to 8, 1 to 3, none |
-| fills | own, musl's memset | 39 + 65 | each of memset's ways: dc zva of 64-byte blocks (DCZID_EL0), the loop of stp q pairs, 16 to 96 bytes by str/stur q, 8 to 16, 4 to 8, 1 to 3, none; dup and umov |
+| fills | own, musl's memset | 46 + 65 | each of memset's ways: dc zva of 64-byte blocks (DCZID_EL0), the loop of stp q pairs, 16 to 96 bytes by str/stur q, 8 to 16, 4 to 8, 1 to 3, none; dup and umov; the zero fill's words summed (x20) before anything writes over them |
 | numbers | own, musl's atoi | 26 + 27 | atoi over four texts, signs, spaces, the least int |
 | sorts | own, musl's qsort | 28 + 456 (qsort 4, wrapper_cmp 2, __qsort_r 220, trinkle 128, sift 60, cycle 42) | qsort of 32 words by a signed compare (cset, csinv) and of 25 elements of 10 bytes, through wrapper_cmp's `br` and `blr`; ctz by rbit and clz |
 
 - **`mach-arm64-hello.s`**: a static program that sorts eight numbers with musl's `qsort`, writes each in decimal (udiv, msub, cneg) by
   `svc`, and exits by `svc` with the count its last write returned (15).
+- **`mach-arm64-through.s`** (round 2, riscv64's `mach-riscv64-through.s`): a call through a register to a place only the memory says;
+  what one function there writes (`writes`, x20) and the one called leaves alone is still the caller's (exit 5).
 - **Refused by name**: Z read after a call (`mach-arm64-flags.s`: "Bcc ... reads Z, which may have no defined value there"; no calling
   convention is taken for granted), FPCR read (`mach-arm64-fpcr.s`, the table's refusal), and `dc civac` (`mach-arm64-cache.s`: "SYSxt has
   no row for the operands [3 7 14 1 X0]").
@@ -29012,6 +29020,17 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
   how the judge reads: C as amd64's borrow sends musl's memcpy past the area onto the driver's pointer (a segmentation fault before any
   word is compared), LDP's post-index writeback in depth's epilogue fails the return address's check, and LDR's post-index one stops the
   driver's own loop (the 60 s limit). The controls' texts are A8's rows' (`(sp-base b)` among them): a change of those rows moves them.
+- **Round 2's controls** (the review of fe4efe484a, its MEDIUM and LOWs), each found where it names: DC ZVA that zeroes 48 bytes, not 64
+  ("fills x20"), gt read as ge ("selects x26"), ccmn computed as ccmp ("selects x24", Z), tbz's bit taken below 32 ("chains x9"), extr
+  by 0 taking the first register ("fields x28"), the lowering's `:any-reads` (`mach-arm64-through.s` "ended with 0", not 5) and
+  `:known-everywhere` (the jump back into chains' block: "chains x24", 3, not 13). Fourteen controls in all. `:keep-dead` has none: what
+  it keeps is what no cell reads, so no state shows it (riscv64's and amd64's have none either).
+- **What holds dc zva**: in round 1 fills' second memset (100 bytes of 0xc3 from area+100) wrote over the bytes only dc zva had zeroed
+  before the state was read, so a DC ZVA of 48 bytes survived (the review's MEDIUM). Now fills sums the 23 words from area+56 to
+  area+240 into x20 right after the zero fill, before any other memset: a block's bytes that dc zva leaves change x20.
+- **A processor's run missing is a failure**: `arbace.kernel.asm.run`'s `processor` runs the executables on this processor when os.arch is
+  the machine's `:host`; when it is not, but `uname` (ARBACE_ASM_CPU, which `bin/core-kernel` hands on as `Linux/aarch64`) says the
+  machine's `:uname`, the check fails by name ("this processor: not run: os.arch says ..."), where round 1 dropped the two runs silently.
 
 What the table needed (A8's file, the smallest part): Q0..Q31 as cells of 128 bits; the Q loads and stores beside the X ones (unsigned
 offset, unscaled, pre, post, pairs); `dup` of a byte into sixteen and `umov` of the lower half; MRS of DCZID_EL0 and DC ZVA. The judge of
@@ -29019,7 +29038,9 @@ offset, unscaled, pre, post, pairs); `dup` of a byte into sixteen and `umov` of 
 three more controls (STPQi's second register, dup's upper half, dc zva of 32 bytes). The lowering (`arbace.kernel.asm.flat`) needed
 nothing: every function, the program and the refusals lower as they are. `arbace.kernel.asm.run` gained arm64's system call (X8 the
 number, X0 to X5, the result in X0, nothing else touched: Linux's generic numbers, riscv64's) and the linker's AArch64 target by the
-directory's name.
+directory's name. Round 2 found one thing the table does not yet do on the flat dialect: ADR's row reads its operand as an offset from
+pc, where the lowering hands it as an address whole (§44.6's :target), so `adr` gives pc plus the address (and the literal loads,
+whose operand is the same kind, likely too); chains' jump back takes its address by adrp and add, and the row is A8's to cure.
 
 **Failing first**: on the base (82620de40e) the same data are refused at the link, the arm64 objects taken for x86-64 ones ("not an x86-64
 object", five of five), and the run has no system call for arm64. **Measured** 2026-12-23 on this host (the VM, arm64, stage 0, under
