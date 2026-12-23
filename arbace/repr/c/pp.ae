@@ -348,6 +348,13 @@
   (let [es (remove #(= "" %) elems)]
     (if (empty? es) "" (clean (str/join "/" es)))))
 
+(defn- real-file
+  "The name of the file token t was read from, as it was opened: a quoted #include, __has_include, #embed and __has_embed search its
+  directory, never the presumed name a #line gave (gcc; leftovers-1222 row 22: `#line 500 \"tw2.h\"` then `#include \"tw2.h\"` in
+  another directory; the review of cpp-left-1222: #embed's and __has_embed's)."
+  ^String [^Tok t]
+  (if-let [^CFile f (.-pf t)] (.-name f) ""))
+
 (defn- dir-of
   "filepath.Split's directory, cleaned."
   ^String [^String p]
@@ -550,9 +557,11 @@
               deferred (volatile! false)
               g (binding [*deferred* deferred] (p-group p false))
               r [g (vec errs)]]
-          ;; item 414: a file whose executed directives number its lines is parsed anew for each unit (its own CFile)
-          (when-not @deferred (.put ^java.util.concurrent.ConcurrentHashMap file-cache key r))
-          r))))
+          ;; item 414: a file whose executed directives number its lines is parsed anew for each unit (its own CFile); leftovers-1222
+          ;; row 6: and for each entry (group: its third element true)
+          (if @deferred
+            (conj r true)
+            (do (.put ^java.util.concurrent.ConcurrentHashMap file-cache key r) r))))))
 
 (def ^:dynamic *reentry*
   "Arbace (CS275 (b)): when true (ci's read, arbace.c.run), the main file entered again (#include __FILE__) is read as a file
@@ -579,7 +588,10 @@
                     (parse-file name f (:trigraphs (.-cfg c))))))]
         (when r
           (doseq [e (r 1)] (eh c e))
-          (.put ^HashMap (.-groups c) name (r 0))
+          ;; leftovers-1222 row 6: a file whose executed #line numbers its lines (parse-file's third element) is parsed anew for each
+          ;; entry, its own CFile: a #line one entry executes (inside a conditional group) numbers none of another entry's lines
+          ;; (gcc: data/leftovers/run/y/c4.c's `2 2 501 7`; one CFile for both gave `2 2 501 501`)
+          (when-not (get r 2) (.put ^HashMap (.-groups c) name (r 0)))
           (r 0))))))
 
 ;; ---------------------------------------------------------------------------------------------
@@ -1351,7 +1363,7 @@
     (cond
       (nil? nm) (do (eh c (str (pos-str t) ": invalid argument")) false)
       next (boolean (some #(has-file? c (join % nm)) (include-next-paths c)))
-      quoted (boolean (some (fn [v] (has-file? c (join (if (= v "") (let [f ^String (nth (lex/tok-position t) 0)
+      quoted (boolean (some (fn [v] (has-file? c (join (if (= v "") (let [f (real-file t)
                                                                          i (.lastIndexOf f "/")]
                                                                      (if (neg? i) "" (subs f 0 (inc i))))
                                                              v)
@@ -1722,7 +1734,7 @@
                     paths (cond
                             next (map (fn [v] [(clean v) (clean v) (sys? v)]) (include-next-paths c))
                             quoted (map (fn [v] (let [d (if (or (= v "") (= v "@"))
-                                                          (dir-of (nth (lex/tok-position (line 2)) 0))
+                                                          (dir-of (real-file (line 2)))
                                                           v)]
                                                   [d d (sys? v)]))
                                         (:include-paths (.-cfg c)))
@@ -1827,8 +1839,9 @@
             (if has? (if (zero? (alength ^bytes bs)) 2 1) bs)
             (do (eh c (str (pos-str t) ": 'gnu::base64' argument not valid base64 encoded string"))
                 (if has? 0 :error))))
-        (let [cur (nth (or (lex/tok-position t) ["" 0 0]) 0)
-              ;; gcc's search: a quoted name the current file's directory first, then the --embed-dirs; an
+        (let [cur (real-file t)
+              ;; gcc's search: a quoted name the current file's directory first (the file as opened, never the presumed name a
+              ;; #line gave, as #include's: libcpp's search_path_head; the review of cpp-left-1222), then the --embed-dirs; an
               ;; absolute name itself
               dirs (if (.startsWith nm "/")
                      [""]

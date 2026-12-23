@@ -150,5 +150,28 @@ else
   check "run_actions on that plan: a word differs" "$(ra t00001 'test_max: 77')" "c00002 interp pass t00001 interp differ"
 fi
 
+# ---- Part C (with ARBACE_HOST_EXE; leftovers-1222 row 27): a class of a program's forms that extends arbace.lang.AFn, or implements
+# arbace.lang.IFn, loads by test/java/run.ae with the checkout on ARBACE_PATH, and a run.ae that takes arbace.lang (the runtime's own
+# package, whose forms the checkout holds) for a library to load is refused by the host: it defines IFn again
+if [ -n "${ARBACE_HOST_EXE:-}" ]; then
+  C=$T/c; mkdir -p "$C/fa"
+  echo '(ns fa) (load "fa/B")' > "$C/fa.ae"
+  cat > "$C/fa/B.ae" <<'X'
+(in-ns 'fa)
+(defclass ^:public B
+  (defclass ^:static F :extends arbace.lang.AFn
+    (method ^:public invoke ^Object [this ^Object x] (java-str "extends " x)))
+  (defclass ^:static G :implements [arbace.lang.IFn]
+    (method ^:public invoke ^Object [this ^Object x] (java-str "implements " x)))
+  (method ^:public ^:static main ^void [^String/1 args]
+    (.println System/out (.invoke (B$F.) "x"))
+    (.println System/out (.invoke ^arbace.lang.IFn (B$G.) "x"))))
+X
+  fn_run() { (cd "$R" && ulimit -v 8388608 && ARBACE_PATH=$C:$R timeout 300 "$ARBACE_HOST_EXE" "$1" --load files "$C" fa.B) > "$T/c.log" 2>&1; grep -E '^(extends|implements) x$|duplicate class definition' "$T/c.log" | tr '\n' ';'; }
+  check "run.ae: classes over arbace.lang.AFn and IFn load and run" "$(fn_run test/java/run.ae)" "extends x;implements x;"
+  sed 's/ (= p "arbace.lang"))$/)/' "$R/test/java/run.ae" > "$T/run-mutant.ae"
+  caught "mutant: arbace.lang taken for a library" "$(cmp -s "$R/test/java/run.ae" "$T/run-mutant.ae" && echo "extends x;implements x;" || fn_run "$T/run-mutant.ae")" "extends x;implements x;"
+fi
+
 echo "java-judge-test: $n checks, $fails failed"
 [ "$fails" = 0 ]

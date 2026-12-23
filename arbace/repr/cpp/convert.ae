@@ -115,6 +115,29 @@
               (= c \)) (if (= d 1) (inc k) (recur (inc k) (dec d)))
               :else (recur (inc k) d))))))
 
+(defn- macro-body
+  "The replacement list of macro `name`'s last definition in the main file before offset `before`, its continuations joined, its
+  comments and literals blanked (unbalanced-opens' reading), or nil for a macro the main file does not define."
+  ^String [^String s ^String name ^long before]
+  (let [m (re-matcher (re-pattern (str "(?m)^[ \\t]*#[ \\t]*define[ \\t]+" (java.util.regex.Pattern/quote name) "(\\([^)]*\\))?((?:[^\\n\\\\]|\\\\.)*(?:\\\\\\n(?:[^\\n\\\\]|\\\\.)*)*)"))
+                      (subs s 0 (int before)))
+        body (loop [b nil] (if (.find m) (recur (.group m 2)) b))]
+    (when body
+      (-> ^String body (str/replace #"\\\n" " ") (str/replace #"/\*.*?\*/" " ") (str/replace #"//.*" "")
+          (str/replace #"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)*'" "\"\"")))))
+
+(defn- closes-outer?
+  "leftovers-1222 row 8: whether macro `name`'s replacement list (macro-body) closes a parenthesis it did not open
+  (`#define CL unused) + (2`): its expansion's first tokens end a construct written before the invocation (`__has_attribute(CL)`), so
+  the invocation's text stands for no node that begins inside the expansion; false for a macro the main file does not define."
+  [^String s ^String name ^long before]
+  (boolean (when-let [t (macro-body s name before)]
+             (loop [cs (seq t) d 0]
+               (cond (nil? cs) false
+                     (= \( (first cs)) (recur (next cs) (inc d))
+                     (= \) (first cs)) (if (zero? d) true (recur (next cs) (dec d)))
+                     :else (recur (next cs) d))))))
+
 (defn- unbalanced-opens
   "CP265 (the user, 2026-11-08): the parentheses a macro's replacement list leaves open, its last definition in the main file
   before offset `before` ([cpp.rescan]: an invocation whose expansion ends in `name(` takes the following source text as its
@@ -392,12 +415,29 @@
 
 (def ^:dynamic *in-macro* "true while a macro node's own AST is converted (CP41 (b)): its nodes are not macro texts again" false)
 
-(declare mk)
+(declare mk macro-form*)
 
 (defn macro-form
   "CP41 (b): the node's own forms (`conv`, a thunk, run with the macro check off) with the invocation's text on the first as
   `:cpp/macro` (and `:cpp/line`): the printer writes the text. A conversion that gaps, or forms that cannot carry
   metadata, are the node's text form as before. `semi`: a statement's or a declaration's text, the ; included."
+  [n why semi conv]
+  (let [r (:range n) b (:begin r) s ^String *src*
+        ;; leftovers-1222 row 8: a node that begins inside the expansion of a macro closing an outer parenthesis and ends in the
+        ;; source (`(2)` of `#define CL unused) + (2` in `__has_attribute(CL)`): the invocation's text (`CL)`) is no text of it
+        straddles (when (and s (macro-loc? b) (not (macro-loc? (:end r))))
+                    (when-let [l (exp-loc b)]
+                      (let [o (long (:offset l)) tl (long (:tokLen l))]
+                        (and (<= (+ o tl) (.length s)) (closes-outer? s (subs s (int o) (int (+ o tl))) o)))))
+        fs (when straddles
+             (try (binding [*in-macro* true] (vec (conv)))
+                  (catch arbace.lang.ExceptionInfo e (if (:cpp/gap (ex-data e)) nil (throw e)))))]
+    (if (seq fs)
+      fs ; its own forms, no macro text: the printer writes what they are (`1 + (2)`)
+      (macro-form* n why semi conv))))
+
+(defn- macro-form*
+  "macro-form's body."
   [n why semi conv]
   (let [tf (binding [*texts* nil] (text-form n why semi))
         ;; CP79 (b), CP91 (b): the line the invocation stood at, for an expression too (the printer writes it when the expansion depends on it)

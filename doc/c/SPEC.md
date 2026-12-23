@@ -2637,7 +2637,7 @@ one `__fixtfdi` or `__fixunstfdi`. Those are soft-fp's `_FP_TO_INT`: truncation;
 of the range on the operand's sign (an unsigned conversion's 0 for a negative operand) with FE_INVALID; else FE_INEXACT for
 a fraction dropped. Its place is ci's `WFix` over crt's `QFix`, which W2I, cf2g's programs, the flat table's `w2i` and cgo's
 Go call (the native pilot refuses the conversion, as before; c2r's own translation is its slice's). Control:
-test/c/run/q128-to-int.c (its own verdict; gcc's run owed to the oracle tier). The decimal types keep crt's `Uint64` (gcc
+test/c/run/q128-to-int.c (its own verdict, which gcc 15.2's run gives too). The decimal types keep crt's `Uint64` (gcc
 calls `__bid_fix*`, not modelled), and a narrow `_BitInt` (outside gcc's table) converts as `int` does. The native pilot (doc/core/BACKEND-PILOT.md)
 emits the same table: arm64's `gen-f2i` (CR12-P35) and `gen-x87-fix` (the x87 column, from the value's exponent and
 significand), amd64's wide class its step (CR12-A13). Each conversion that gives its integer
@@ -2646,9 +2646,9 @@ FFlags, set by ci's `cvtt64` and `cvtt32` and crt's `Fist` and `FistU64` (the 12
 `(int)1e30` with `fetestexcept(FE_INVALID)` 0, gcc's 1); a value truncated into range raises none, and FE_INEXACT is not
 raised by these conversions (nor by ci's double arithmetic). The native pilot follows: arm64's `gen-f2i` and `gen-x87-fix`
 raise it on their indefinite paths (fcvtzs never runs there); amd64's `gen-f2i` when cvttsd2si's result is the indefinite
-value and the operand is not above the width's last double below range, and its `x87-to-int!` from the x87's own IE
+value and the operand is a NaN, below the range, or past its upper end, and its `x87-to-int!` from the x87's own IE
 (cleared on the u64 path of 2^63 to 2^64); the control `--f2i-no-invalid` drops it. Control: test/c/run/ftoi-invalid.c
-(its own verdict; gcc's run owed). This is x86-64's rule on every host; an arm64 C target would need its
+(its own verdict, which gcc 15.2's run gives too). This is x86-64's rule on every host; an arm64 C target would need its
 own column (A64's `fcvtzs`/`fcvtzu` saturate, a NaN 0; long double there is binary128, libgcc's `__fixtfdi`); none is made.
 
 **A constant's conversion** (decided, queue 814, review 814's H1; carried as recommended, a non-author's review to follow)
@@ -2709,10 +2709,13 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
 
 ### 13.3 Unspecified behaviour
 
-- **The order of evaluation** of operands and arguments (6.5.1). ci takes the order gcc 15.2's `-O0`
-  code takes on x86-64 where the corpora show it: **a call's arguments right to left**, the operands of
-  an operator left to right (measured: `g(f(1), f(2), f(3))` calls `f(3)`, `f(2)`, `f(1)` under gcc at
-  `-O0` and `-O2`, `f(1)` first under clang 23). The alternative is CS31's.
+- **The order of evaluation** of operands and arguments (6.5.1). **A call's arguments right to left**, the order gcc 15.2's
+  `-O0` code takes on x86-64 (measured: `g(f(1), f(2), f(3))` calls `f(3)`, `f(2)`, `f(1)` under gcc at `-O0` and `-O2`, `f(1)` first
+  under clang 23). **The operands of an operator in gcc's order**, which is left to right but for one case: gcc's `-O0` reads a
+  variable operand after the other one where fold-const.cc's tree_swap_operands_p puts the variable last (`G + f ()` reads G after
+  f's call). ci follows gcc there, for complex operands and for plain scalars (§11.2, "The operands' order"; arbace/c/build.ae's
+  `reads-late?` and `swap-late?`): the user's ruling of 2026-12-22 21:28 UTC, built by c-order-1222.
+  The alternative is CS31's.
 - **Padding values**, the values of unnamed bit-fields, the bytes of a union beyond the member stored:
   §12.3.
 - **Whether two string literals with the same content share storage**: they do within a unit when their
