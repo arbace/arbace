@@ -41,6 +41,15 @@ template <class O> static void run() { T(f({1, 2})); T(g({1, 2})); T(h({1, 2}));
 int run() { run<O>(); return 0; }
 #undef T
 }
+namespace em1 {
+extern "C" int printf(const char *, ...);
+struct A { int x; A(int a = 4) : x(a) {} }; struct C { C(const A &) {} C(const char *) {} }; struct I { I(std::initializer_list<int>) {} I(int) {} }; struct D { D() {} D(int) {} }; struct V { template <class... T> V(T...) {} }; struct H : C { using C::C; }; struct J : D { using D::D; }; struct G { int k = 3; }; class M { int k; public: int g() { return k; } }; struct N { N() = delete; N(int) {} }; struct R { int &r; }; struct K { C c; }; struct L { D d; int e; };
+struct O { static int a(A &&) { return 1; } static int a(C) { return 2; } static int b(C) { return 1; } static int c(const I &) { return 1; } static int d(D) { return 1; } static int e(V) { return 1; } static int f(H) { return 1; } static int g(J) { return 1; } static int h(G) { return 1; } static int i(M) { return 1; } static int j(C) { return 1; } static int j(int) { return 2; } static int l(L) { return 1; } static int m(const C &) { return 1; } static int m(...) { return 2; } };
+#define T(e) if constexpr (requires { O::e; }) printf("%d ", O::e); else printf("- ")
+template <class O> static void run() { T(a({})); T(b({})); T(c({})); T(d({})); T(e({})); T(f({})); T(g({})); T(h({})); T(i({})); T(j({})); T(l({})); T(m({})); printf("\n"); }
+int run() { run<O>(); return 0; }
+#undef T
+}
 namespace cr2 {
 extern "C" int printf(const char *, ...);
 struct X0 { operator int() const { return 4; } }; int f0(const int&) { return 1; } int f0(int&&) { return 2; }
@@ -197,6 +206,7 @@ int main() {
   try { printf("cr1\n"); cr1::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("cr3\n"); cr3::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("lr1\n"); lr1::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
+  try { printf("em1\n"); em1::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("cr2\n"); cr2::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("se1\n"); se1::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
   try { printf("se2\n"); se2::run(); printf("\n"); } catch (...) { printf("escaped\n"); }
