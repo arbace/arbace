@@ -36,7 +36,7 @@
 
 (go/var ^{:tag bool :doc "R7RS is the lexical mode of a source that has none of its own (a string, a port before #!r7rs or #!r6rs): R7RS's lexical syntax beyond R6RS's, #u8( bytevectors, |...| identifiers, the other identifier characters R6RS leaves out and datum labels (SM8; since SM8b set from the program's mode, ReadProgram, SC106 (b)).\n"} R7RS)
 
-(go/var ^{:tag bool :doc "ChezLex is whether the reader takes Chez's own lexical syntaxes the R6RS and R7RS ones leave out (SMR3): #!eof and #!bwp (the end-of-file object and the broken weak pointer, as data), #vfx( and #vfl( (fixnum and flonum vectors, read as vectors). Off; the environment variable SI_CHEZ_LEXICAL turns it on, bin/si mats sets it for the harness, no other run does.\n"} ChezLex)
+(go/var ^{:tag bool :doc "ChezLex is whether the reader takes Chez's own lexical syntaxes the R6RS and R7RS ones leave out (SMR3): #!eof and #!bwp (the end-of-file object and the broken weak pointer, as data), #vfx( and #vfl( (fixnum vectors read as fxvectors since crops-silent-3, flonum vectors read as vectors). Off; the environment variable SI_CHEZ_LEXICAL turns it on, bin/si mats sets it for the harness, no other run does.\n"} ChezLex)
 
 (go/method ahead "ahead is the next k characters without consuming them (fewer at the end of the text).\n"
   ^{:tag (slice rune)} [^{:tag (* reader)} r ^int k]
@@ -109,6 +109,16 @@
 
 ;; ---------------------------------------------------------------------------------------
 ;; Errors
+
+(go/method fxvectorOf "fxvectorOf is the fxvector of items (crops-silent-3: Chez's fxvector, a type of its own), else Chez's read error.\n"
+  ^any [^{:tag (* reader)} r ^{:tag (slice any)} items]
+  (let [v (make (slice int64) 0 (len items))]
+    (range [_ x items]
+      (let [(values n isInt) (assert int64 x)]
+        (when (or (not isInt) (not (IsFixnum n)))
+          (return (.readFail r "invalid value ~s found in fxvector" x)))
+        (set! v (append v n))))
+    (NewFxvector v)))
 
 (go/method readFail "readFail raises Chez's read error: &lexical, &message and &irritants (format, arguments, position, port).\n"
   ^any [^{:tag (* reader)} r ^string format & ^{:tag (slice any)} args]
@@ -652,7 +662,9 @@
                             (return (.readFail r "invalid value ~:[~s~;~a~] found in bytevector" false x)))
                           (set! bs (append bs (conv byte b)))))
                       (return (addr (lit Bytevector :B bs))))
-                    (return (NewVector items))))))
+                    (if (== kind "fx")
+                      (return (.fxvectorOf r items))
+                      (return (NewVector items)))))))
             (case [\r \R]
               (when (not ChezLex)
                 (return (.readFail r "invalid syntax #~a~c" n (conv Char e))))
@@ -729,7 +741,13 @@
                     (return (.readFail r "invalid value ~:[~s~;~a~] found in bytevector" false (aget items i))))
                   (set! bs (append bs (conv byte n)))))
               (return (addr (lit Bytevector :B bs)))))))
-      (when (and ChezLex (or (== l "vfx") (== l "vfl")))
+      ;; crops-silent-3: outside Chez's lexical mode #vfx( is refused with Chez's #!r6rs message (main's run of Chez 10.3.0 at its pin);
+      ;; ReadAOT (gensyms) reads it, a compiled unit's fxvector constant as WriteValue wrote it
+      (when (and (not ChezLex) (not (.-gensyms r)) (== l "vfx"))
+        (let [(values p ok2) (.peek r)]
+          (when (and ok2 (== p \())
+            (return (.readFail r "~a syntax is not allowed in #!r6rs mode" (Str "#vfx(...) fxvector"))))))
+      (when (or (and ChezLex (or (== l "vfx") (== l "vfl"))) (and (.-gensyms r) (== l "vfx")))
         (let [(values p ok2) (.peek r)]
           (when (and ok2 (== p \())
             (.next r)
@@ -742,6 +760,8 @@
                   (let [(values _ isFl) (assert float64 x)]
                     (when (not isFl)
                       (return (.readFail r "invalid value ~s found in flvector" x))))))
+              (when (== l "vfx")
+                (return (.fxvectorOf r items)))
               (return (NewVector items))))))
       (switch l
         (case ["t" "true"] (return true))

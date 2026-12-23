@@ -420,3 +420,47 @@ Named limits, not refused: `print-gensym` and `print-brackets` are parameters si
 with its unique name, `pretty-print` writes parentheses); R7RS's printers ((scheme write)'s `write`, `display`, `write-shared`,
 `write-simple`) do not call the check; a box is printed as si's record of it, not Chez's `#&`; a record's fields are not
 walked. Rows: `si/print-limits` (each limit, Chez's answer beside each line) and `si/chez-rnrs-printers` (the T1 imports).
+
+## 14. Immutable objects and fxvectors (crops-silent-3)
+
+Chez's answers, the facts si follows. Their sources: Chez 10.3.0's mats (`5_1.ms`, `5_4.ms`, `5_5.ms`, `5_6.ms`, `6.ms`, `misc.ms`
+of the corpus `chez-mats`), and main's run of Chez 10.3.0 at its pin (`tools/schemedump/chez-apks.sha256`) on amd64, 2026-12-23,
+`--script` and `--program`:
+
+- Mutable: a string literal (`(string-set! "abc" 0 #\x)` gives `"xbc"`; `string-fill!` gives `"zzz"`), a vector literal
+  (`#(9 2)`), a bytevector literal (`#vu8(9 2)`), a quoted list (`set-car!` gives `(9 2)`), `number->string`'s result (`"x2"`),
+  `string-append`'s (`mutable-string?` is `#t` of `(string-append)` and `(string-append "" "")`). A literal is one object:
+  after `(define (lit) "abc")` and `(string-set! (lit) 0 #\z)`, the next `(lit)` is `"zbc"`.
+- Immutable: `symbol->string`'s result, one object from call to call (`eq?` is `#t`; `mutable-string?` is `#f`), and the results
+  of `string->immutable-string`, `string-append-immutable`, `vector->immutable-vector`, `immutable-vector` and its kin, and
+  `bytevector->immutable-bytevector`. Their mutation raises `Exception in string-set!: "abc" is not a mutable string`
+  (`string-fill!`, `string-truncate!` the same, each with its own name; `vector-set!`: `#(1 2) is not a mutable vector`).
+- fxvector is a type of its own: `(fxvector? (vector 1 2))` and `(vector? (fxvector 1 2))` are `#f`, and it is neither a
+  flvector nor a bytevector (`5_1.ms`); it is never immutable (`misc.ms`'s `fasl-immutable`); the empty one is one object
+  (`(eq? (fxvector) '#vfx())`, `5_6.ms`); it is written `#vfx(9 2)` (`6.ms`; with `print-vector-length` on, `#8vfx(...)` drops a
+  repeated tail), and a literal one may be set. In `--program` (R6RS) mode the reader refuses `#vfx(` with `#vfx(...) fxvector
+  syntax is not allowed in #!r6rs mode`.
+
+As built. The runtime marks an immutable string, vector or bytevector (`RO`; `$immutable!` and `$immutable?`, primitives of
+`(psyntax system $all)` that (chezscheme)'s makers and predicates use), and every mutator checks the mark with Chez's message and
+its own name: `string-set!`, `string-fill!`, `string-truncate!` (now in place, the runtime's), `substring-fill!`, `string-copy!`'s
+destination, `get-string-n!`, `vector-set!`, `vector-fill!`, `vector-sort!`, the bytevector setters, `bytevector-copy!`,
+`bytevector-fill!` and `get-bytevector-n!`. `symbol->string` makes the symbol's string once. Literals stay mutable, one object,
+interpreted and compiled. An fxvector is the runtime's `Fxvector` (fixnums): `fxvector?`, `fxvector`, `make-fxvector`,
+`fxvector-length`, `-ref`, `-set!`, `->list`, `list->fxvector`, `fxvector-copy` and `fxvector-fill!` are primitives, and
+`fxvector-copy!` and `$fxvector-ref-check?` (chezscheme)'s over them; `equal?` compares two element by element; the printer
+writes `#vfx(`; the reader reads `#vfx(` and `#Nvfx(` into one in Chez's lexical mode (`SI_CHEZ_LEXICAL`, the mats) and in
+`ReadAOT` (a compiled unit's constant), and refuses it elsewhere with Chez's `#!r6rs` message; psyntax takes one as
+self-evaluating (a patch of the expander, `scheme/psyntax/patches.edn`, psyntax rebooted). Rows: `si/chez-immutable` and
+`si/chez-fxvector` (interpreted and compiled), the reader's and printer's unit tests; the mats `5_1`, `5_4`, `5_5`, `5_6`, `6`,
+`misc` and `primvars` go from 130 passing mats of 262 to 144 (failing: 53 to 39), with 32 failing clauses gone and none new.
+
+Built as recommended, not ruled by the user: the fxvector procedures' errors take si's shapes (`fxvector-ref: #(1) is not an
+fxvector`, `fxvector: a is not a fixnum`), not probed on Chez; the refusal of `#vfx(` outside Chez's lexical mode covers
+R7RS's mode and string ports too, where Chez, reading a port in its own mode, takes it.
+
+Named limits: flvector is still a vector (`flvector?` is true of a vector of flonums); the printer limits (section 13) do not
+walk an fxvector, and `print-vector-length` does not shorten one; a conversion of an immutable vector
+(`immutable-vector-copy`, `immutable-vector-append`) copies it where Chez returns it, and an empty immutable vector made by
+`vector->immutable-vector` is not `(immutable-vector)`; an immutable string or bytevector compiled as a constant reads back
+mutable (`ReadAOT`); the class `:mats-chez-immutable-typed` holds what remains of the mats.

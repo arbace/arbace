@@ -1,0 +1,21 @@
+;; crops-silent-3: Chez's fxvectors, a type of their own, as 5_1.ms's fxvector?, vector?, flvector? and bytevector? mats and main's
+;; run of Chez 10.3.0 at its pin on amd64 say (doc/scheme/SPEC.md section 13): fxvector? of a vector is #f, vector? of an fxvector
+;; is #f; one is written #vfx(...) (6.ms's print-vector-length mats), may be set, and holds fixnums only.
+(import (chezscheme))
+(define (show x) (write x) (newline))
+(define (try thunk)
+  (guard (c [#t (display (condition-who c)) (display ": ")
+                (display (apply format (condition-message c) (condition-irritants c))) (newline)])
+    (show (thunk))))
+(try (lambda () (list (fxvector? (vector 1 2)) (vector? (fxvector 1 2)) (fxvector? (fxvector 1 2)) (fxvector? (fxvector))
+                      (bytevector? (fxvector 1)) (fxvector? (bytevector 1)) (fxvector? '(1 2)))))
+(try (lambda () (let ([v (fxvector 9 2)]) v)))
+(try (lambda () (let ([v (fxvector 1 2 3)]) (fxvector-set! v 0 9) (list v (fxvector-length v) (fxvector-ref v 2) (fxvector->list v)))))
+(try (lambda () (list (eq? (fxvector) (make-fxvector 0)) (equal? (fxvector 1 2) (list->fxvector '(1 2))) (equal? (fxvector 1 2) (vector 1 2)))))
+(try (lambda () (let ([v (make-fxvector 3 7)] [w (make-fxvector 4 0)]) (fxvector-fill! v 5) (fxvector-copy! (fxvector 1 2) 0 w 1 2) (list v w (fxvector-copy w)))))
+(try (lambda () (fxvector-ref (vector 1) 0)))
+(try (lambda () (fxvector 1 'a)))
+(try (lambda () (fxvector-set! (fxvector 1) 0 1.5)))
+(try (lambda () (fxvector-ref (fxvector 1) 1)))
+(try (lambda () (vector-ref (fxvector 1) 0)))
+(display (fxvector 1 -2)) (newline)
