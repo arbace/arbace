@@ -17,6 +17,7 @@
   (:require [arbace.repr.jvm :as jvm]
             [arbace.repr.jvm.full :as full]
             [arbace.repr.jvm.symbolic :as sym]
+            [arbace.repr.jvm.frames :as frames]
             [arbace.walk]))
 
 (def pool
@@ -247,5 +248,55 @@
   (let [b (jvm/assemble (cls plain '[(CharacterRangeTable [A B 1 2 1] [B C 3 4 1])])) s (jvm/symbolic (full/decode b)) t (pr-str s)]
     (report "CharacterRangeTable by labels" (.contains t "(CharacterRangeTable [L0 L1 1 2 1] [L1 L2 3 4 1])") t)
     (report "CharacterRangeTable by labels: byte for byte" (java.util.Arrays/equals ^bytes b ^bytes (jvm/assemble s)) "")))
+
+;; the frames the assembler makes (doc/jvm/SPEC.md §7.7): each case's frames as JVMS 4.7.4 has them, and what is refused by name
+(let [head {:minor 0 :major 70 :access 0x21 :this "U" :super "java/lang/Object" :interfaces []}
+      own (fn [this super access] (list 'jvm/class (assoc head :this this :super super :access access) '(fields) '(methods) '(attrs)))
+      others [(own "P" "java/lang/Object" 0x21) (own "Q1" "P" 0x21) (own "Q2" "Q1" 0x21) (own "Q3" "P" 0x21) (own "I" "java/lang/Object" 0x601) (own "Lost" "Gone" 0x21)]
+      cls (fn [major mname desc access locals insns handlers attrs]
+            (list 'jvm/class (assoc head :major major) '(fields)
+                  (list 'methods (list 'method {:access access :name mname :desc desc}
+                                       (list 'Code {:max-stack 4 :max-locals locals} (apply list 'insns insns) (apply list 'handlers handlers) (apply list 'attrs attrs))))
+                  '(attrs)))
+      make (fn [form] (try (let [f (frames/with-frames form (frames/default-world (cons form others) nil))]
+                             (jvm/assemble f)
+                             (let [[_ _ _ _ [_ & as]] (nth (second (nth f 3)) 2)] (mapv #(cons (first %) (rest %)) as)))
+                           (catch arbace.lang.ExceptionInfo e (or (:jvm.frames/refused (ex-data e)) (throw e)))))
+      m (fn [desc locals insns & [handlers]] (let [r (make (cls 70 "m" desc 9 locals insns handlers []))] (if (keyword? r) r (vec (rest (first r))))))
+      is (fn [what want got] (report (str "frames: " what) (= want got) (pr-str got)))
+      ;; two arguments of the types a and b meeting in a local, then what
+      meet (fn [a b & then] (m (str "(ZL" a ";L" b ";)V") 4 (concat '[[iload_0] [ifeq X] [aload_1] [goto J] X [aload_2] J] then)))
+      at-j (fn [r] (if (keyword? r) r (first (nth (second r) 2))))]
+  (is "a loop, a long's local one item, no unusable local at the end" '[[T [[:object "java/lang/String"] :long :int] []]]
+      (m "(Ljava/lang/String;J)V" 6 '[[iconst_0] [istore_3] T [iinc 3 1] [iload_3] [istore 4] [iload_3] [bipush 9] [if_icmplt T] [return]]))
+  (is "an unusable local between two" '[[T [:int :top :int] []]] (m "(I)V" 4 '[[iconst_1] [istore_2] T [goto T]]))
+  (is "a handler: the locals its whole range has, its class on the stack" '[[H [:int] [[:object "java/lang/Exception"]]]]
+      (m "(I)V" 2 '[A [iconst_0] [istore_1] [iconst_1] [i2l] [pop2] B [return] H [pop] [return]] '[[A B H "java/lang/Exception"]]))
+  (is "an object between its new and its constructor, over a branch" '[[X [:int] [[:uninit N0] [:uninit N0]]] [J [:int] [[:uninit N0] [:uninit N0] :int]]]
+      (m "(I)V" 1 '[[new "java/lang/Integer"] [dup] [iload_0] [ifeq X] [iconst_1] [goto J] X [iconst_2] J [invokespecial [:method "java/lang/Integer" "<init>" "(I)V"]] [pop] [return]]))
+  (is "a constructor's this before the constructor call" '[[X [:uninit-this :int] [:uninit-this]] [J [:uninit-this :int] [:uninit-this :int]]]
+      (rest (first (make (cls 70 "<init>" "(I)V" 1 2 '[[aload_0] [iload_1] [ifeq X] [iconst_1] [goto J] X [iconst_2] J [pop] [invokespecial [:method "java/lang/Object" "<init>" "()V"]] [return]] [] [])))))
+  (is "two classes: their common superclass" [:object "P"] (at-j (meet "Q2" "Q3" '[pop] '[return])))
+  (is "a class and its superclass" [:object "Q1"] (at-j (meet "Q2" "Q1" '[pop] '[return])))
+  (is "the platform's classes" [:object "java/lang/Number"] (at-j (meet "java/lang/Integer" "java/lang/Long" '[pop] '[return])))
+  (is "an interface: Object" [:object "java/lang/Object"] (at-j (meet "I" "Q1" '[pop] '[return])))
+  (is "two arrays: their components'" '[:object "[LP;"] (first (nth (second (m "(Z[LQ2;[LQ3;)V" 3 '[[iload_0] [ifeq X] [aload_1] [goto J] X [aload_2] J [pop] [return]])) 2)))
+  (is "arrays of a primitive and a class: Object" '[:object "java/lang/Object"] (first (nth (second (m "(Z[I[LQ3;)V" 3 '[[iload_0] [ifeq X] [aload_1] [goto J] X [aload_2] J [pop] [return]])) 2)))
+  (is "null and a class" '[:object "Q1"] (first (nth (second (m "(ZLQ1;)V" 2 '[[iload_0] [ifeq X] [aconst_null] [goto J] X [aload_1] J [pop] [return]])) 2)))
+  (is "refused: a class whose superclass no one has" :class (at-j (meet "Lost" "Q1" '[pop] '[return])))
+  (is "a local of such a join that nothing reads is unusable" '[[X [:int [:object "Lost"] [:object "Q1"]] []] [J [:int [:object "Lost"] [:object "Q1"]] []]]
+      (m "(ZLLost;LQ1;)V" 4 '[[iload_0] [ifeq X] [aload_1] [astore_3] [goto J] X [aload_2] [astore_3] J [return]]))
+  (is "refused: the same local read" :class (m "(ZLLost;LQ1;)V" 4 '[[iload_0] [ifeq X] [aload_1] [astore_3] [goto J] X [aload_2] [astore_3] J [aload_3] [pop] [return]]))
+  (is "refused: code no path reaches" :unreached (m "()V" 0 '[[return] [nop] [return]]))
+  (is "refused: this initialized on one path only" :uninit
+      (make (cls 70 "<init>" "(I)V" 1 2 '[[iload_1] [ifeq J] [aload_0] [invokespecial [:method "java/lang/Object" "<init>" "()V"]] J [return]] [] [])))
+  (is "refused: two stacks of two heights" :stack-height (m "(I)V" 1 '[[iload_0] [ifeq J] [iconst_0] J [return]]))
+  (is "refused: more than max_stack" :verify (m "()V" 0 '[[lconst_0] [lconst_0] [iconst_0] [pop] [pop2] [pop2] [return]]))
+  (is "refused: jsr" :jsr (m "()V" 1 '[[jsr S] [return] S [astore_0] [ret 0]]))
+  (is "a table the text states is kept" '[(StackMapTable [T [] []])] (make (cls 70 "m" "()V" 9 0 '[T [goto T]] [] '[(StackMapTable [T [] []])])))
+  (is "a method without a branch has none" '[] (make (cls 70 "m" "()V" 9 0 '[[return]] [] [])))
+  (is "version 50 is left as it is" '[] (make (cls 50 "m" "()V" 9 0 '[T [goto T]] [] [])))
+  (is "the table before the type annotations, as javac has it" '[LineNumberTable StackMapTable RuntimeVisibleTypeAnnotations]
+      (mapv first (make (cls 70 "m" "()V" 9 0 '[T [goto T]] [] '[(LineNumberTable [T 1]) (RuntimeVisibleTypeAnnotations)])))))
 
 (System/exit (if (zero? @failures) 0 1))

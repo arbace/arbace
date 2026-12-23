@@ -8,7 +8,8 @@
   bin/repr-jvm's read and print."
   (:require [arbace.repr.jvm.full :as full]
             [arbace.repr.jvm.symbolic :as sym]
-            [arbace.repr.jvm.assemble :as asm]))
+            [arbace.repr.jvm.assemble :as asm]
+            [arbace.repr.jvm.frames :as frames]))
 
 (set! *warn-on-reflection* true)
 
@@ -252,7 +253,7 @@
 (defn -main [& args]
   (let [[verb & more] args
         opt (fn [k] (second (drop-while #(not= % k) more)))
-        file (first (remove #(or (= % "-o") (= % (opt "-o")) (.startsWith ^String % "--")) more))]
+        file (loop [xs more] (when-let [^String x (first xs)] (cond (#{"-o" "-cp"} x) (recur (nnext xs)) (.startsWith x "--") (recur (next xs)) :else x)))]
     (case verb
       "read" (let [f (full/decode (slurp-bytes file))
                    s (layout (cond (some #{"--symbolic"} more) (symbolic f)
@@ -261,7 +262,15 @@
                (if-let [o (opt "-o")] (spit-text o s) (print s))
                (flush))
       "print" (let [form (parse (slurp-text file))
+                    ;; --frames: the StackMapTables the text leaves out (doc/jvm/SPEC.md §7.7)
+                    form (if (and (some #{"--frames"} more) (= 'jvm/class (first form)))
+                           (try (frames/with-frames form (frames/default-world [form] (opt "-cp")))
+                                (catch arbace.lang.ExceptionInfo e
+                                  (when-not (:jvm.frames/refused (ex-data e)) (throw e))
+                                  (.println System/err (str file ": " (.getMessage e)))
+                                  (System/exit 3)))
+                           form)
                     bs (if (= 'jvm/class (first form)) (assemble form) (full/encode form))]
                 (if-let [o (opt "-o")] (spit-bytes o bs) (throw (ex-info "repr-jvm print: -o OUT.class" {}))))
-      (do (binding [*out* *err*] (println "repr-jvm: read FILE.class [--symbolic|--bare] [-o OUT.ae] | print FILE.ae -o OUT.class"))
+      (do (binding [*out* *err*] (println "repr-jvm: read FILE.class [--symbolic|--bare] [-o OUT.ae] | print FILE.ae [--frames [-cp CP]] -o OUT.class"))
           (System/exit 2)))))
