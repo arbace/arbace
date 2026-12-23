@@ -32540,8 +32540,31 @@ coordinator's proposal, built as recommended, not ruled by the user): what count
   refused: a function entered with the register defined by one caller and undefined by another; two bsf in a row, of which the first set it; a bsf in a loop; a value needed on one only of the ways after.
 - **A signal's handler** (§44.10; the merge of crs23-signals-1223): its frame holds every register as it is, those of no defined value among them, and asks for none (a trap there would
   stop nearly every such program: r11 has none after any system call). What comes back from the frame is as undefined as before, whatever the handler wrote there. But a handler finds
-  the registers as they are at the system call, so that call is asked what any function whose address is taken reads as it came, as a call through a register is: refused by name, `may run, as a
+  the registers as they are at the system call, so that call is asked what any function whose address is taken reads as it came, as a call through a register was before undef-any-1223 (the union of what they read): refused by name, `may run, as a
   signal's handler, a function that reads RBX`; and with an `asks`, the trap. Without it the two branches merged gave 0 in silence where the processor has the register's bits.
+- **A call through a register** (undef-any-1223): settled per target. A candidate that reads a cell holding bits of the function's own that may have no value at the call is a target the
+  call traps at by its name, compared before the jump that `mach$at` compares with every candidate: `at 0x21016c BLR calls two at 0x2101a4, which reads X1, which may have no defined value
+  there`. The other candidates go on, and those bits are asked of none; bits that hang on the caller's cells are still the union's asks (they may be defined there), and what flows back is
+  the union of what the candidates leave. Before it, one address-taken function that read X1 refused every call through a register with fewer arguments: musl's `libc_start_init`,
+  calling an init_array's functions of none (found lowering spin-lock.arm64). Fixtures `mach-{arm64,amd64}-undef-init.s` (runs), `-undef-wrong.s` (the trap by name); mutants
+  `:any-union` (the union asked, as before), `:any-untrapped` (no trap at the target). The caller's own bits are those as they came and those kept under a condition
+  (`[SITE :own]`, a51b's F2): a target that reads either traps by name at the call, and the caller's kept site no longer traps whatever the target; the trap by name stands even
+  where the condition held and the value is defined (stricter than the processor, by name). The union's `:asks`, kept sites in the callees' own code that trap only when that
+  callee runs, are charged with the cells as they came, the own bits among them (a51b's F1: stripped, a kept value of one candidate was stored as 0). Fixtures
+  `mach-amd64-undef-keep.s` (the callee's kept site traps), `-undef-kept.s` (runs); mutants `:asks-stripped`, `:kept-own-union`.
+- **A system call needs the arguments of its number** (undef-any-1223), where the number is known in its block: run.ae's `arity`, by x86-64's number beside `:calls`, each
+  passed-on number with one (a number without one is a fault of the table's own, `arity-of`), and flat's `arity-read` narrowing the hook's :reads. mach$ecall passes the
+  arguments after them to crt as 0, so no undefined value reaches it. The counts come from two sources on this host, never from memory: Go's prototypes (go1.27.1's
+  src/syscall/syscall_linux*.go `//sys` lines and zsyscall_linux_{amd64,arm64,riscv64}.go, src/runtime/os_linux.go, stubs2.go and sys_linux_arm64.s) and musl 1.2.6's
+  calls (src/); the numbers checked against zsysnum_linux_*.go. Where only one has the call it stays six: writev, set_tid_address, tkill and rt_sigpending (musl's alone),
+  tgkill (Go's alone), and of the threads' calls (§44.11) set_robust_list and fork (musl's), vfork (musl's assembly); futex and clone, where the two part; rt_tgsigqueueinfo, in neither (sched_yield 0,
+  both). exit is one, though musl's src/thread/__unmapself.c calls it with none (passing what the register holds). Found where spin-lock.arm64's __clone
+  child exits after `blr x1` with X1 undefined. Fixtures `mach-{arm64,amd64}-undef-exit.s` (runs), `-undef-write.s` (refused, "reads X2" / "reads RDX"); mutants
+  `:arity-none` (all six, as before), `:arity-short` (write's count one too small).
+- **exit and exit_group do not come back** (undef-any-1223): run.ae's `ends`, beside the arities, by x86-64's numbers (60, 231). Where the number is known in its block,
+  nothing follows the call (flat's :noreturn: no successor, nothing wanted after it), and a trap by name stands after it in the lowered code, `a system call that does not
+  come back (exit, exit_group) came back`, should the judge's call return: nothing falls into the next function. spin-lock.arm64's __clone child ends so; before, its exit
+  SVC went on as the function after it. Fixtures `mach-{arm64,amd64}-undef-exitlast.s` (runs); mutant `:exit-goes-on`.
 - **The bits are 0** in the lowered code, which nothing can see. The mutant `:undef-ones` makes them 1, and no program may differ by it: `asm-flat-diff --mutant undef-ones`.
 
 **Fixtures**, in `asm-flat-amd64`: `mach-amd64-undef-bits.s` (from its `.c`: a division of 128 bits by bsr in r11, the part written, shifts, cuts, a constant's bits, each entered after a
@@ -32550,9 +32573,14 @@ system call), `mach-amd64-r11.s` (r11 stored: refused still), `mach-amd64-undef-
 stores one as it finds it: refused), `-sigundef-after.s` (one a handler needs after a system call of its own, at whose end another may run: refused). Mutants
 `:shift-unmoved`, `:bits-met` (what both ways have, for the union), `:kept-untrapped`, `:origin-lost`, `:carry-unmoved`, `:rest-defined`, `:count-unasked`, `:compared-defined`, `:callee-unasked`, `:context-asked`, `:handler-unasked`, `:context-defined`. arm64's six of FPSR have the verdicts they had; two name X0, which the system call takes, and not X1, from which it was copied.
 
-**Limits**: a system call is taken to need all six of its argument registers, whatever its number; a value of 128 bits is all or nothing; a product by the constant 0 is undefined where its
+**Limits**: a system call whose number is not known in its block, or that has no arity, is taken to need all six of its argument registers; a value of 128 bits is all or nothing; a product by the constant 0 is undefined where its
 other factor is (`imul $0`), though it is 0: refused, by name; bytes that a row stores without a value (`st-undef`,
 x87's environment) are followed through memory since §46.9, but not the words of a signal's frame that hold an undefined register: a handler that reads one gets 0. amd64's r11 alone, which every system call leaves with its flags, traps by name there (`mach-amd64-sigr11`, §46.9).
+**A system call at whose end a handler may run is still asked the union** of what every address-taken function reads (undef-any-1223 settled the call through a register
+per target, not this): a program whose undefined cell one address-taken function reads, and that is no handler, is refused there. The handler is run by crt, not jumped to by the
+lowered code, so there is no comparison at the site to put a trap in. The way considered, a trap at rt_sigaction for a handler that reads a cell the kernel does not give it,
+is stricter than the processor for nearly every compiled handler: a function's :read counts a register stored as it came (`push %rbx`, `stp x19, x20`), so it waits for
+`undefined-at` to tell a register saved and restored from one read.
 
 **By hand** (2026-12-23): the 28 programs of the seven executables refused before are equal, 0 refused, with the bits 0 and with them 1; 144 more of twelve families, `int128`, `wide`,
 `fnptr`, `recurse` and `musl` among them, at six levels, with the bits 1: all equal, 0 refused. On a program with 17 KB of text, musl's
