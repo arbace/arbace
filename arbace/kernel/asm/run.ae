@@ -224,11 +224,25 @@
   (let [{:keys [host uname]} (machines crop)]
     (cond (= host arch) :runs (and uname (= uname cpu)) :missing)))
 
+(defn- compressed-problem
+  "What is wrong with the link of an object whose debug section is compressed, or nil: the section is left out by its flag, SHF_COMPRESSED, set here in
+  an object of our own; without the flag its bytes, which end with no 0, are refused as strings."
+  [isa work]
+  (let [f (str work "/compressed.s")
+        _ (spit f "\t.text\n\t.globl _start\n_start:\tret\n\t.section .debug_str,\"MS\",@progbits,1\n\t.ascii \"abc\"\n")
+        o (:bytes ((requiring-resolve (symbol (str "arbace.asm." (:arch-dir isa) ".obj") "assemble-file")) f {}))
+        i (:index (first (filter #(= ".debug_str" (:name %)) (:sections (elf/read-object o)))))
+        b (.order (java.nio.ByteBuffer/wrap o) java.nio.ByteOrder/LITTLE_ENDIAN) at (int (+ (.getLong b 40) (* 64 (long i)) 8))
+        linked #(binding [link/*arch* (link-arch isa)] (link/link [[f o]])) plain (linked) _ (.putLong b at (bit-or 0x800 (.getLong b at))) r (linked)]
+    (cond (not (str/includes? (str (:error plain)) "not null terminated")) (str "without the flag: " (pr-str (dissoc plain :bytes)))
+          (nil? (:bytes r)) (str (or (:error r) (:what r)))
+          (some #(= ".debug_str" (:name %)) (:sections (elf/read-object (:bytes r)))) "the compressed section is in the executable")))
+
 (defn check
   "The programs of DATA's file, all of them or its :sample, and its controls: [[NAME PROBLEM RECORDS] ...], PROBLEM nil when it is as
   recorded. Where this processor is the instruction set's, it runs each of :state, :values and the programs that must pass itself, held to the same."
   [root work exe data sample?]
-  (let [{:keys [crop state values sample programs controls] most :lines} (read-string (text data)) isa (asm/isa-of crop)
+  (let [{:keys [crop state values sample programs controls compressed] most :lines} (read-string (text data)) isa (asm/isa-of crop)
         table-text (text (str root "/test/core/mach/" (:arch-dir isa) ".edn")) table (read-string table-text)
         base (fn [p] (last (str/split p #"/")))
         [state-file functions] state
@@ -253,6 +267,7 @@
                                (.setExecutable (java.io.File. exe) true)
                                [(str "this processor: " n) (judge [(run-command [exe] out) nil] out) nil]))]
     (concat
+     (when compressed [["an object with a compressed debug section" (compressed-problem isa work) nil]])
      (case (processor crop (System/getProperty "os.arch") (System/getenv "ARBACE_ASM_CPU"))
        :runs (concat (for [k [:state :values] :let [[n judge] (of k)] :when n] (itself n judge))
                      (for [[n _ want] picked :when (= want :pass)] (itself n #(held want (headers n) %1 %2))))
