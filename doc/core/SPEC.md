@@ -31889,7 +31889,10 @@ Leftovers' row 36, the design approved as sent (2026-12-23): threads are the eva
      process or a tid not its thread is ESRCH. `mach-arm64-sigqueueinfo` (tid 0: EINVAL; SI_USER to a pid and tid that name nothing: EPERM;
      SI_QUEUE's -1 to a tid that names nothing: ESRCH; SI_QUEUE's to the caller: delivered, its handler reading -1), its call passed on in a
      program with a handler (`signal-machines`).
-  The four rows are arm64's alone, run by this processor too (exit 0). Named limit: a signal that a thread takes while not in a system call (at
+  6. rt_sigprocmask in a program that makes a thread and installs no handler: passed on to crt (`threads`' :calls), as musl's pthread_create
+     blocks the application's signals around clone and sets the old mask again. `mach-arm64-threads-procmask` (SIGUSR1 and SIGUSR2 blocked, the
+     old mask 0; a thread's mask the parent's at clone; the old mask set again, 0).
+  The five rows are arm64's alone, run by this processor too (exit 0). Named limit: a signal that a thread takes while not in a system call (at
   a yield of a pause-like hint) traps by its name, as any asynchronous one (§44.10).
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
