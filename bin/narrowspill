@@ -1,7 +1,8 @@
 #!/bin/bash
 # The scan for gc's narrow spills over a Go executable: tools/narrowspill reads its machine code (amd64 or arm64, ELF or
 # Mach-O, stripped or not) for a register spilled to the stack narrower than the value it held, reloaded, and read wide,
-# the class of go1.27's miscompiles of narrow types, and fails on one, by function name. The tool's header states the
+# the class of go1.27's miscompiles of narrow types, and fails on one, by function name (shapes shuffle and split; shape
+# sign, which only the source can judge, is printed and does not fail). The tool's header states the
 # rule and what it cannot see; a hit is to be read against the source, and none is no proof. It never runs EXE. The tool
 # is built by the pinned toolchain (ARBACE_GOROOT), with that toolchain's own x86 decoder (cmd/vendor's x86asm, by an
 # overlay: nothing copied), into .tmp/narrowspill/, kept by the digest of its sources and of the toolchain's pin.
@@ -10,7 +11,7 @@
 #        bin/narrowspill selftest    the tool's test: its fixtures (tools/narrowspill/testdata) built for amd64 and
 #                                    arm64, optimized and with -N -l, each scan's functions checked: the faults hit, by
 #                                    name and shape; right code that resembles them not; the known limit (twin.go) hit
-# Exit status: 0 when there is no hit, 1 when there is one, 2 on an error (nothing scanned included).
+# Exit status: 0 when there is no hit but of shape sign, 1 when there is one, 2 on an error (nothing scanned included).
 # Cost: 849 MB (stage 0) in 60 s on two processors (ARBACE_NARROWSPILL_PROCS, default 2), 0.8 GB resident, most of it EXE mapped.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -50,7 +51,7 @@ build() {
 scan() { GOMAXPROCS=${ARBACE_NARROWSPILL_PROCS:-2} "$tool" "$@"; }
 
 # expect FIXTURE ARCH MODE WANT: the scan of the fixture built so finds WANT, "SHAPE:FUNCTION ..." sorted by function,
-# or nothing, its status and summary with it
+# or nothing, its status with it: 1 when a shape other than sign is among them
 expect() {
   local d=$work/selftest exe got st=0 want=$4 flags= out
   exe=$d/$1-$2-$3
@@ -60,8 +61,8 @@ expect() {
   out=$(scan "$exe") || st=$?
   got=$(sed '$d' <<< "$out" | awk -F'\t' '{print $1 ":" $2}' | tr '\n' ' ')
   cases=$((cases + 1))
-  if [ "$got" = "${want:+$want }" ] && [ "$st" = "$([ -n "$want" ] && echo 1 || echo 0)" ]; then
-    echo "  $1 $2 $3: ${want:-no hit}"
+  if [ "$got" = "${want:+$want }" ] && [ "$st" = "$(grep -q 'shuffle:\|split:' <<< "$want" && echo 1 || echo 0)" ]; then
+    echo "  $1 $2 $3: ${want:-no hit}, status $st"
   else
     echo "narrowspill selftest: FAIL, $1 $2 $3: status $st, hits ${got:-none}, want ${want:-none}" >&2; fails=$((fails + 1))
   fi
@@ -82,7 +83,7 @@ selftest() {
   expect twin arm64 optimized "sign:main.twin"
   rm -rf "$work/selftest"
   [ "$fails" = 0 ] || { echo "narrowspill selftest: FAIL, $fails of $cases cases" >&2; exit 1; }
-  echo "narrowspill selftest: ok, $cases cases (the faults hit, right code and -N -l not, the known limit hit on arm64)"
+  echo "narrowspill selftest: ok, $cases cases (the faults hit, right code and -N -l not, the known limit printed on arm64 and not refused)"
 }
 
 case ${1:-} in

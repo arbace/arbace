@@ -1,6 +1,7 @@
 // Command narrowspill finds, in a Go executable, the registers that gc spilled narrower than the value they held and
 // read back wide: the class of miscompiles of go1.27's narrow types (a register whose bits above its SSA type's width
-// are trusted, spilled and restored at the type's width). It fails on one, by function name.
+// are trusted, spilled and restored at the type's width). It fails on shapes shuffle and split, by function name, and
+// prints shape sign, which only the source can judge, without failing.
 //
 //	narrowspill [-v] EXE
 //
@@ -39,10 +40,15 @@
 // code is the same; only the source tells which was meant. In random programs full of conversions one sign hit in 46
 // was a wrong answer. The other two have such twins in narrow variables kept in memory: rare in optimized code, common
 // with -N, for which the scan is not meant. So a hit is to be read, not trusted, and the scan is no proof that a
-// program is right. It does not follow an indirect call or a jump table; how many demands ended there, or in a result
+// program is right. That is why shape sign is printed and never fails. It does not follow an indirect call or a jump table; how many demands ended there, or in a result
 // whose function no direct call names, is in the summary (unfollowed).
 //
-// Exit status 0 when there is no hit, 1 when there is one, 2 on an error (no function, no reload judged included).
+// riscv64 is not covered: the tool reads amd64 and arm64 alone, and refuses another machine's executable (status 2). gc
+// has a fault of this class there too, P4, read in its rules and in the assembly it prints, never run:
+// (Eq64 x y) => (SEQZ (SUB <x.Type> x y)) gives the 64-bit difference the type of x, narrow when x is a bool or a mask
+// gc dropped, and a spill then keeps only its low bits: two values that differ above them compare equal.
+//
+// Exit status 0 when there is no hit of shapes shuffle and split, 1 when there is one, 2 on an error (no function, no reload judged included).
 package main
 
 import (
@@ -809,6 +815,9 @@ func callsOne(e *exe, i int, by map[uint64][]pendret) bool {
 	return false
 }
 
+// refused: the shapes a hit of which fails the scan (P1 and P2). A sign hit (P3) is right code 45 times in 46
+func refused(shape string) bool { return shape != "sign" }
+
 func main() {
 	verbose := flag.Bool("v", false, "print every hit, not one a function")
 	flag.Parse()
@@ -834,25 +843,32 @@ func main() {
 		}
 		return x.use < y.use
 	})
-	names, reloads := map[string]bool{}, map[uint64]bool{}
+	names, reloads, failing := map[string]bool{}, map[uint64]bool{}, map[uint64]bool{}
+	// one line a function, and one more for the hits that fail when its first does not
+	shown := map[string]bool{}
 	for _, h := range hits {
-		if *verbose && !reloads[h.reload] || !names[h.name] {
+		class := h.name
+		if refused(h.shape) {
+			failing[h.reload] = true
+			class += "\x00refused"
+		}
+		if *verbose && !reloads[h.reload] || !shown[class] {
 			fmt.Printf("%s\t%s\tstored %#x, reloaded %#x, %d bits\t%s\n", h.shape, h.name, h.store, h.reload, h.width, h.use)
 		}
-		names[h.name], reloads[h.reload] = true, true
+		names[h.name], reloads[h.reload], shown[class] = true, true, true
 	}
 	st := s.stats
 	verdict := "ok"
-	if len(hits) > 0 {
+	if len(failing) > 0 {
 		verdict = "FAIL"
 	}
-	fmt.Printf("narrowspill: %s, %s: %d hits in %d functions (%d functions, %d reloads judged, %d read wide, %d unfollowed, %d functions with undecoded bytes)\n",
-		verdict, e.arch, len(reloads), len(names), st.funcs, st.reloads, st.demanded, st.unfollowed, st.undecoded)
+	fmt.Printf("narrowspill: %s, %s: %d hits in %d functions, %d of them refused, %d to be read against the source (%d functions, %d reloads judged, %d read wide, %d unfollowed, %d functions with undecoded bytes)\n",
+		verdict, e.arch, len(reloads), len(names), len(failing), len(reloads)-len(failing), st.funcs, st.reloads, st.demanded, st.unfollowed, st.undecoded)
 	if st.reloads == 0 {
 		fmt.Fprintln(os.Stderr, "narrowspill: no reload judged: nothing was scanned")
 		os.Exit(2)
 	}
-	if len(hits) > 0 {
+	if len(failing) > 0 {
 		os.Exit(1)
 	}
 }

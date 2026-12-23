@@ -12,6 +12,8 @@
 #                           stage 0: unpack ARCHIVE into OUT/src and build OUT/<arch>/arbace with
 #                           Go's toolchain ($ARBACE_GOROOT, the version the seed names), as
 #                           bin/arbace-go --build links its executables
+#   seed_go_scan EXE        gc's narrow spills read back wide in EXE (bin/narrowspill): status 1 on a shape that is a
+#                           miscompile (shuffle, split) and when the scan cannot judge; shape sign is printed alone
 #   seed_go_tar DIR         the deterministic tar of DIR's arbace-seed-go/ on standard output
 #   seed_go_pin_file        the seed's pin (one sha256sum line): $ARBACE_SEED_PIN, else ARBACE_SEED_GO's .sha256 beside it
 #                           when that is set and has one, else seed/arbace-seed-go.tar.xz.sha256
@@ -240,6 +242,14 @@ seed_go_env() {
 
 seed_go_host_arch() { case $(uname -m) in aarch64) echo arm64 ;; *) echo amd64 ;; esac; }
 
+# go-scan-seed-1223: EXE scanned before it is pinned (bin/seed --build's executables) or packed (--make's G3); about a minute
+seed_go_scan() {
+  local st=0
+  echo "== the scan for gc's narrow spills: $1" >&2
+  "$root/bin/narrowspill" "$1" >&2 || st=$?
+  [ $st = 0 ] || { echo "bin/seed: $1 refused: $([ $st = 1 ] && echo "a narrow spill read back wide (above, by function)" || echo "the scan did not judge it") (bin/narrowspill, status $st)" >&2; return 1; }
+}
+
 seed_go_tar() {
   local d=$1
   # the setgid, setuid and sticky bits cleared too (queue 037, finding 5): chmod 0755 keeps a directory's setgid,
@@ -297,6 +307,7 @@ seed_go_make() {
   fi
   goversion=$(head -1 "$(seed_go_goroot)/VERSION")
   goroothash=$(seed_go_toolchain_check) || return 1
+  seed_go_scan "$dir/$host/arbace" || return 1
   printedby="bin/arbace-go --build: j2g and repr/go on the host executable"
   [ -s "$dir/printed-by" ] && printedby=$(cat "$dir/printed-by")
   t=$(mktemp -d "$root/.tmp/seed-go-make.XXXXXX") || return 1

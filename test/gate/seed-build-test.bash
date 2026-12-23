@@ -4,6 +4,7 @@
 #   builds, pins and then keeps a stage 0 whose namespaces all prepare (the control);
 #   refuses one of which a namespace does not load ("image: not prepared: ...", exit 0 of the preparing run), leaving no pins and
 #   no seed.sha256, so that nothing keeps it. Until then the line was printed and the stage 0 pinned, kept from then on.
+#   scans each executable it built before it pins any (go-scan-seed-1223), and pins none on a refusal or a scan that failed.
 # No executable, no build, seconds. By hand: test/gate/seed-build-test.bash [CHECKOUT]
 set -uo pipefail
 src=$(cd "${1:-$(dirname "$0")/../..}" && pwd)
@@ -16,6 +17,8 @@ unset ARBACE_SEED_GO ARBACE_SEED_PIN ARBACE_SEED_FORCE SEED_BUILD_LOCKED ARBACE_
 P=$T/root; g=$T/goroot
 mkdir -p "$P/bin/lib" "$P/seed" "$P/.git" "$g/bin" "$g/src/runtime" "$T/cache"
 cp "$src/bin/seed" "$P/bin/"; for f in tmpdir renamed-env seed-go version root-guard; do cp "$src/bin/lib/$f.bash" "$P/bin/lib/"; done
+# bin/narrowspill's stub (seed_go_scan): STUB_SCAN its status, SCANNED the file it notes the executable in
+printf '#!/bin/bash\necho "$1" >> "%s"\n[ "${STUB_SCAN:-0}" = 0 ] || echo "split	main.f	(the stub)"\nexit ${STUB_SCAN:-0}\n' "$T/scanned" > "$P/bin/narrowspill"; chmod +x "$P/bin/narrowspill"
 echo go1.27.1 > "$g/VERSION"; echo 'package runtime' > "$g/src/runtime/x.go"
 # go build ... -o EXE ...: EXE a script that writes the image ARBACE_PREPARE names
 cat > "$g/bin/go" <<'EOT'
@@ -40,6 +43,17 @@ build && kept && ok "a stage 0 whose namespaces prepare: built, pinned, kept" ||
 if STUB_PREPARE=$'image: not prepared: arbace.b no such var\n' build --force; then bad "a stage 0 without a namespace built (exit 0)"
 else grep -q 'a namespace not prepared' "$T/log" && ok "a stage 0 without a namespace: refused" || bad "refused for another reason: $(tail -3 "$T/log" | tr '\n' ' ')"; fi
 kept && bad "the stage 0 without a namespace is kept: $(cat "$T/kept.log")" || ok "... and nothing keeps it: $(cat "$T/kept.log" | cut -c1-80)"
+
+# go-scan-seed-1223: the scan's status 1 (a hit) and 2 (nothing judged) both refuse; the executable scanned is the one built, once
+for st in 1 2; do
+  : > "$T/scanned"
+  if STUB_SCAN=$st build --force; then bad "a stage 0 the scan refuses (status $st) was built, exit 0"
+  else grep -q "refused: .*status $st" "$T/log" && ok "the scan's status $st: refused" || bad "status $st refused for another reason: $(tail -2 "$T/log")"; fi
+  kept && bad "status $st: kept all the same" || ok "... and nothing keeps it"
+  [ "$(cat "$T/scanned")" = "$P/target/seed/$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')/arbace" ] && ok "... the executable built was the one scanned" || bad "scanned: $(cat "$T/scanned")"
+done
+build --force --arch amd64,arm64 && [ "$(tail -2 "$T/scanned" | sed 's|.*/seed/||' | tr '\n' ' ')" = "amd64/arbace arm64/arbace " ] && ok "two architectures: both scanned, then pinned" || bad "two architectures: $(tail -2 "$T/scanned")"
+: > "$T/scanned"; build --arch amd64,arm64 && [ ! -s "$T/scanned" ] && ok "a stage 0 kept is not scanned again" || bad "kept: $(cat "$T/scanned") $(tail -1 "$T/log")"
 
 [ "$fails" = 0 ] && { echo "PASS: seed-build-test"; exit 0; }
 echo "FAIL: seed-build-test ($fails)"; exit 1
