@@ -35,7 +35,7 @@
           ^bool bomDone ^bool le ^bool bomWritten
           ^{:tag (* customPort)} cu
           ^{:tag (slice int)} ug ^rune lastc ^bool rd ^any nb ^bool fold
-          ^int nch ^{:tag (slice int)} back ^{:tag (* Port)} fw))
+          ^int nch ^{:tag (slice int)} back ^{:tag (* Port)} fw ^string dwho))
 
 (go/type customPort "customPort is a custom port's procedures (#f when not given) and its output buffers.\n"
   (struct ^any Rd ^any Wr ^any Gp ^any Sp ^any Cl ^{:tag (slice byte)} obytes ^{:tag (slice rune)} orunes))
@@ -223,10 +223,9 @@
                 (set! n n2)
                 (when (and (== r2 utf8/RuneError) (<= n2 1))
                   (set! bad true)
-                  (set! n 1)
-                  ;; scheme-ports-1223 (ports-look2.chez D8): a sequence the end of the bytes cuts short is one bad character
-                  (when (not (utf8/FullRune (subslice d pos)))
-                    (set! n (- (len d) pos))))))
+                  ;; scheme-ports-1223 (ports-look2.chez D8, ports-q3.chez Q1): a sequence cut short, by the end or by a byte
+                  ;; that cannot follow, is one bad character (its maximal subpart)
+                  (set! n (utf8BadLen (subslice d pos))))))
           :else
           (if (>= (+ pos 1) (len d))
             (do (set! bad true) (set! n (- (len d) pos)))
@@ -243,8 +242,9 @@
           (switch (.-Mode (.-Tr p))
             (case ["ignore"] (set! pos (+ pos n)))
             (case ["raise"]
-              ;; scheme-ports-1223 (ports-look2.chez D10): read-char's decoding error is get-char's, as Chez's
-              (when (== who "read-char") (set! who "get-char"))
+              ;; scheme-ports-1223 (ports-look2.chez D10, ports-q3.chez Q2): the error names the read that first decoded the port
+              ;; (Chez decodes a buffer at once: get-char then read-char's error is get-char's, a first read-char's its own)
+              (when (!= (.-dwho p) "") (set! who (.-dwho p)))
               (if (== c codecUTF8)
                 (portError CondIODecoding p who "invalid utf-8 encoding #x~2,'0x~{, ~a~}" (conv int64 (aget d pos)) Null)
                 (portError CondIODecoding p who "invalid ~a encoding" (Str (.-Name c)))))
@@ -287,11 +287,16 @@
           (return 0 false))
         (if commit (set! (.-rd p) true) (.UnreadRune stdinR))
         (return r true))))
+  (when (== (.-dwho p) "")
+    (set! (.-dwho p) who))
   (checkBOM p)
   (let [(values r n ok) (decodeRaw p who (.-pos p))]
     (when (not ok)
       (when commit
-        (set! (.-pos p) (+ (.-pos p) n)))
+        (set! (.-pos p) (+ (.-pos p) n))
+        ;; PT3 (ports-q3.chez): an end reached past ignored bytes leaves nothing to step back over (Chez: cannot unget)
+        (when (> n 0)
+          (set! (.-back p) nil)))
       (return 0 false))
     (when (!= (.-Eol (.-Tr p)) "none")
       (cond
@@ -542,3 +547,29 @@ pushed-back items stay in ug.\n" ^bool [^{:tag (* Port)} p]
           (if (.-Binary p)
             (set! (.-obytes c) (append (make (slice byte) 0) (spread (subslice (.-obytes c) (conv int n)))))
             (set! (.-orunes c) (append (make (slice rune) 0) (spread (subslice (.-orunes c) (conv int n)))))))))))
+
+(go/func utf8BadLen
+  "utf8BadLen is the length of the bad utf-8 sequence at the start of d (not empty, no valid character there): its lead byte and
+the continuation bytes that may follow it before the sequence is cut short (Unicode's maximal subpart), 1 when the lead byte
+starts no sequence (ports-q3.chez: E2 82 42 is one replacement, E2 82 E2 82 two).\n"
+  ^int [^{:tag (slice byte)} d]
+  (let [b (aget d 0)
+        ^int need 0
+        ^byte lo 0x80
+        ^byte hi 0xBF]
+    (cond (and (>= b 0xC2) (<= b 0xDF)) (set! need 1)
+          (== b 0xE0) (do (set! need 2) (set! lo 0xA0))
+          (== b 0xED) (do (set! need 2) (set! hi 0x9F))
+          (and (>= b 0xE1) (<= b 0xEF)) (set! need 2)
+          (== b 0xF0) (do (set! need 3) (set! lo 0x90))
+          (== b 0xF4) (do (set! need 3) (set! hi 0x8F))
+          (and (>= b 0xF1) (<= b 0xF3)) (set! need 3))
+    (let [i 1]
+      (while (and (<= i need) (< i (len d)))
+        (let [c (aget d i)]
+          (when (or (< c lo) (> c hi))
+            (break))
+          (set! lo 0x80)
+          (set! hi 0xBF)
+          (inc! i)))
+      i)))

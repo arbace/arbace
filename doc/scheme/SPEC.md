@@ -663,7 +663,8 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   (`at char 3`) where Chez names a byte position (`before file-position 5 ...; the character position might differ`, `si/sfmt-cure`).
 - scheme-ports-1223, round 2, row `si/ports-look2` (ports-look2.chez): output through a transcoded port at each eol style,
   positions, transcoded file ports and decoding errors are Chez's; a utf-8 sequence the end of the bytes cuts short is one bad
-  character (one replacement), and `read-char`'s decoding error names `get-char`. Named limits, the row holding si's line: after a
+  character (one replacement), and `read-char`'s decoding error after a `get-char` names `get-char` (below). Named limits,
+  the row holding si's line: after a
   decoding error, `port-position` gives the position before the bad bytes (Chez decodes again and raises the error), and
   `get-string-all` raises again on them (Chez's goes on behind them, `"bc"`).
 - SFX1 (row `si/ports-formatter-handlers`, a user formatter, the golden si's): the formatter runs with no handlers, and a frame
@@ -676,3 +677,11 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   harness, does not fire in a tight named let whose body sets a variable (it fires in one that does not).
 - `si/complex`'s `(angle 1.0)` stays `0.0` under `(rnrs)` where Chez's run at the pin gives `0`: the user's decision of 2026-11-22
   (SCS4 (d), doc/scheme/SCHEME-SURVEY.md), R6RS's answers for `(rnrs)`, Chez's exact `0` for `(chezscheme)`'s `angle`.
+- Row `si/ports-q3` (ports-q3.chez, a80665d's questions run on Chez at the pin): `parameterize` takes its bindings in order on
+  entry and on exit, a made parameter's at its turn, and a swap that raises leaves those before it in place, undoing nothing
+  (`((p 3) (current-output-port 5))` leaves `p` 3, the other order 1; `((current-output-port o4) (current-output-port o5))`
+  writes to `o5`). A utf-8 sequence cut short, at the end or by a byte that cannot follow, is one replacement (its maximal
+  subpart: `E2 82 42` is U+FFFD then `B`, `E2 82 E2 82` two). A decoding error names the read that first decoded the port (Chez
+  decodes its buffer at once: a first `read-char`, `peek-char` or `lookahead-char` names itself, `get-char` then `read-char`
+  names `get-char`). `unget-char` of a character after an ungot end of file drops it and steps back (`"ab"` at its end: `#\b`,
+  then the end); after an end reached past ignored bytes, `unget-char` is `cannot unget`.

@@ -43,27 +43,36 @@
                    (lambda () body ...)))))
 
 ;; scheme-ports-1223: a parameter this library did not make (si's current-input-port, current-output-port and
-;; current-error-port, procedures of no argument and of one) is swapped in and out as Chez's parameterize does
+;; current-error-port, procedures of no argument and of one) is swapped in and out as Chez's parameterize does: every binding in
+;; its order on entry and in the reverse order on exit, a made one's cell put on the dynamic environment at its turn; a swap that
+;; raises leaves the bindings before it in place and undoes nothing (ports-q3.chez, PT1 and PT2)
 (define made (make-eq-hashtable))
 
 (define dynamic-bind
   (lambda (parameters values body)
-    (let loop ((ps parameters) (vs values) (cells '()) (swaps '()))
-      (if (pair? ps)
-          (if (hashtable-ref made (car ps) #f)
-              (loop (cdr ps) (cdr vs) (cons (cons (car ps) ((car ps) (car vs) #f)) cells) swaps)
-              (loop (cdr ps) (cdr vs) cells (cons (cons (car ps) (car vs)) swaps)))
-          (let* ((old-local
-                  (dynamic-env-local-get))
-                 (new-local
-                  (append (reverse cells) old-local))
-                 (swap!
-                  (lambda ()
-                    (for-each (lambda (s) (let ((v ((car s)))) ((car s) (cdr s)) (set-cdr! s v))) swaps))))
-            (dynamic-wind
-              (lambda () (dynamic-env-local-set! new-local) (swap!))
-              body
-              (lambda () (dynamic-env-local-set! old-local) (swap!))))))))
+    (let* ((bs (map (lambda (parameter value)
+                      (if (hashtable-ref made parameter #f)
+                          (cons #t (cons parameter (parameter value #f)))
+                          (cons #f (cons parameter value))))
+                    parameters
+                    values))
+           (old-local
+            (dynamic-env-local-get)))
+      (dynamic-wind
+        (lambda ()
+          (dynamic-env-local-set! old-local)
+          (for-each (lambda (b)
+                      (if (car b)
+                          (dynamic-env-local-set! (cons (cdr b) (dynamic-env-local-get)))
+                          (let* ((s (cdr b)) (v ((car s)))) ((car s) (cdr s)) (set-cdr! s v))))
+                    bs))
+        body
+        (lambda ()
+          (dynamic-env-local-set! old-local)
+          (for-each (lambda (b)
+                      (when (not (car b))
+                        (let* ((s (cdr b)) (v ((car s)))) ((car s) (cdr s)) (set-cdr! s v))))
+                    (reverse bs)))))))
 
 (define dynamic-lookup
   (lambda (parameter global-cell)
