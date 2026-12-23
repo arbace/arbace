@@ -27265,18 +27265,27 @@ empty list. For each route it prints a row with the operations, the milliseconds
   - d must catch `label-inline` with the count on, with status `timeout`.
 
 The families' runs, plants and measures (2026-12-23, arm64, a shared host):
-- **The families** (0 faults; every row equal):
+- **The families.** Every row of every route was equal. The bytes are those of reference compared, stdout and stderr together. Texts
+  run before the count existed show none.
 
-  | family | texts | routes |
-  |---|---|---|
-  | mlir-diff's lowered modules | 6 | 11 evaluator and 3 native routes each |
-  | wasm-diff's units | 4 | 14 routes each; wd-all-0 and wd-mix-0 were also run through every plant |
-  | c-diff's kept program | 1 | 14 routes |
-  | the arm64 set's lowered executables | 53 | 11 evaluator routes |
-  | the arm64 set, native subset | 18 | `all` and the 3 native routes |
-  | pass-spin.c | 3 | 4 routes under the control |
+  | family | texts | routes | bytes compared |
+  |---|---|---|---|
+  | mlir-diff's lowered modules | 6 | 11 evaluator and 3 native routes each | vector-1 27026, linalg-1 13284; int-1, scf-1, cf-1, memref-1 run before the count |
+  | wasm-diff's units | 4 | 14 routes each; wd-all-0 and wd-mix-0 also through every plant | 33519 (stdout only, before R2) |
+  | c-diff's kept program | 1 | 14 routes | run before the count |
+  | the arm64 set's lowered executables | 53 | 11 evaluator routes | run before the count |
+  | the arm64 set, native subset | 18 | `all` and the 3 native routes | 2756 (stdout only) |
+  | pass-spin.c | 3, then 4 (d) | 4 routes under the control | 12 for a, b, c |
 
-  - The mlir family stopped at 6 because it was clean.
+  - **The sample of six, rerun with the cured harness** (built as recommended, not ruled by the user): arm64 all.cO0.2, all.cO3.6,
+    allmach.cO1.3 and allmach.cO3.4 compared 189, 563, 64 and 106 bytes. mlir int-1 and scf-1 compared 6218 and 12980. Each
+    compared what its text prints, and every row was equal. So the earlier runs' silence comes from the missing column, not from an
+    empty comparison, and the rest are not rerun.
+  - **wasm's run ended "4 texts, 1 faults".** The fault is `--require-acts` on `promote`: `promote` alone changed none of the four
+    units. That is what `--require-acts` reports, not a difference: every row was equal.
+  - **mlir's float-1 has no verdict.** It was stopped by hand at 13:30 to free the lock; its reference had compared 8112 bytes,
+    and its routes had
+    not run. int-301 was not started. The family stopped at 6 because it was clean.
   - On every family, `promote` alone changed no text. It acts after `forward` and `fold` have run.
 - **The plants the random set caught.**
   - dead: drop-store.
