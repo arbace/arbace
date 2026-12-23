@@ -47,6 +47,10 @@
                      :state (into (vec (for [i (range 31)] (str "x" i)))
                                   (cons "sp" (for [i (range 32) h ["low" "high"]] (str "q" i " " h)))))})
 
+(def ^:private frames
+  "By crop, the stack pointer and the cell that holds the return address at a function's entry (amd64: none, it is on the stack): flat/program's :frame."
+  '{:asm-amd64 {:sp RSP} :asm-riscv64 {:sp X2 :link X1} :asm-arm64 {:sp SP :link LR}})
+
 (def ^:private threads
   "What a program that may make a thread takes besides (§44.11), by the instruction set: :calls, the numbers passed on in such a program alone,
   to x86-64's (futex, sched_yield, tgkill, set_robust_list, clone, rt_sigprocmask as musl's pthread_create calls it; amd64's fork and vfork,
@@ -367,6 +371,7 @@
     [(list 'code thread-fn 1 0 0 0 0 ['(pi 0)]
            (list 'do (vec (concat [(eff (list 'copy '(g 0) '(il 0) (get (:offset p) :end)))] sw
                                   (for [[a f] (:starts p)] (list 'when (if (= flat/*mutant* :start-first) (list 'i (if (= a (key (first (:starts p)))) 1 0)) (list 'cmp "eq" "u64" (ld (at :after)) (list 'i a))) (list 'do [(list 'x (list 'ecall (list 'fnref f) []))])))
+                                  (when (:leaves p) [(list 'when (list 'cmp "ne" "u64" (ld (at :left)) '(i 0)) (list 'do [(eff '(trap "a jump into a frame that is gone"))]))])
                                   [(eff '(trap "the thread's start came back"))]))))
      (list 'code (get (:fn p) "yield") 1 0 0 0 0 [] (list 'do (vec (concat sw [(eff (call sys '(i 24) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0) '(i 0)))] sw ['(ret)]))))]))
 
@@ -473,6 +478,8 @@
         sys* (fn [& as] (eff (apply call sys as)))
         {:keys [make pc mask enter back fixed] :as fr} (frame crop cell offset)
         tab (fn [sig-expr] (list 'adds (s 96) sig-expr 32))
+        ;; on with the signals kept, unless a handler was left (§44.13)
+        stays (fn [c] (if (:leaves p) (u64 "and" c (list 'cmp "eq" "u64" (ld (cell :left)) '(i 0))) c))
         arg #(ld (cell (nth args %)))
         tramp (list 'fa t-fn)
         ;; what a handler's frame blocks besides the mask before it: sa_mask and the signal itself but with SA_NODEFER; the controls'
@@ -575,6 +582,8 @@
                              ;; the handler's entry, an exception's, drops the reservation (§44.11; the 0 the system call's entry left, said again)
                              (st (cell :resv-size) '(i 0))
                              (list 'x (list 'ecall (list 'call (list 'fnref at) [(list 'ai '(il 2))]) []))
+                             ;; a handler left by siglongjmp (§44.13): its context is not read back, and the signals under it, whose frames it left, never run
+                             ] (when (:leaves p) [(when-do (list 'cmp "ne" "u64" (ld (cell :left)) '(i 0)) '(ret))]) [
                              (when-do (list 'cmp "ne" "u64" (ld (cell stack)) (plus '(il 7) (:at fr)))
                                       (trap-why "a handler that returns with another stack pointer than its frame's"))]
                             ;; what no cell holds and the frame wrote: a handler that changes it traps by its name, never read back silently
@@ -597,7 +606,7 @@
                              (insys 0)
                              ;; what that rt_sigreturn delivers runs now, on top of the frames below it, as Linux's next delivery; then taken off
                              (eff '(is 14 (il 12)))
-                             (list 'loop (list 'cmp "lt" "u64" '(il 14) (ld tail)) nil
+                             (list 'loop (stays (list 'cmp "lt" "u64" '(il 14) (ld tail))) nil
                                    (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) ['(ai (il 14))])) (eff (list 'is 14 (u64 "add" '(il 14) '(i 1))))]) 0)
                              (st tail '(il 12))
                              '(ret)]))))]
@@ -634,7 +643,7 @@
                (st (cell result) '(il 5)))]
      ;; the signals this call kept (from its slot 8, the stack's end before it), each delivered, then taken off
      :drain [(eff '(is 9 (il 8)))
-             (list 'loop (list 'cmp "lt" "u64" '(il 9) (ld tail)) nil
+             (list 'loop (stays (list 'cmp "lt" "u64" '(il 9) (ld tail))) nil
                    (list 'do [(list 'x (list 'ecall (list 'fnref d-fn) ['(ai (il 9))])) (eff (list 'is 9 (u64 "add" '(il 9) '(i 1))))]) 0)
              (st tail '(il 8))]
      :insys insys}))
@@ -658,11 +667,11 @@
         ;; in a program that may make a thread, the static all threads share after the data's (§44.11)
         shared (inc (count (filter #(seq (:data %)) loaded)))
         yields (fn [x] (contains? (get (:yields th) (:insn x)) (vec (:ops x))))
-        p0 (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep :shared shared :yields yields)
+        p0 (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop) :kept keep :shared shared :yields yields :frame (get frames crop))
         ;; a program that installs a signal's handler (§44.10): every cell of the context handed over at its system calls, its functions' addresses taken
         signals (:signals p0)
         p (if signals (flat/program isa t u [entry] :code code :places (places-of isa o code) :hooks (hook crop (context t)) :kept keep :through true
-                                    :shared shared :yields yields)
+                                    :shared shared :yields yields :frame (get frames crop))
               p0)
         ;; a program that may make a thread passes the calls of threads on besides (§44.11)
         threads? (:threads p)
@@ -793,6 +802,7 @@
                                         ;; how floats round, and which of their exceptions trap, as a program finds it
                                         (for [[c v] (:mode (:float t)) :when (not= 0 v)] (st (cell c) (list 'i v)))
                                         [(list 'x (list 'ecall (list 'fnref (get (:fn p) entry)) []))
+                                         ] (when (:leaves p) [(list 'when (list 'cmp "ne" "u64" (ld (cell :left)) '(i 0)) (list 'do [(eff '(trap "a jump into a frame that is gone"))]))]) [
                                          (eff '(trap "the program's entry came back"))]))))
                   (list 'entry main)]))))))
 

@@ -1,0 +1,22 @@
+#!/bin/bash
+# The rows of doc/core/SPEC.md §44.13 from their one source, test/core/kernel/mach-longjmp.c, by the pinned clang 23.1.5: each PART for each
+# instruction set, test/core/kernel/mach-ISA-NAME.s, with its header. Usage: bin/lib/core/mach-longjmp-rows [ISA...]   ARBACE_CLANG the clang
+set -uo pipefail
+root=$(cd "$(dirname "$0")/../../.." && pwd); main=$(dirname "$(cd "$root" && realpath "$(git rev-parse --git-common-dir)")")
+clang=${ARBACE_CLANG:-$main/.tmp/llvm-23.1.5/path/clang}; k=$root/test/core/kernel
+"$clang" --version | grep -q 'clang version 23\.1\.5' || { echo "mach-longjmp-rows: $clang is not clang 23.1.5" >&2; exit 1; }
+[ $# -gt 0 ] || set -- amd64 arm64 riscv64
+flags=(-O2 -S -ffreestanding -fno-stack-protector -fno-pic -fno-pie -fno-asynchronous-unwind-tables -fno-unwind-tables -Wall -Wno-unused -Werror)
+for isa in "$@"; do
+  case $isa in amd64) t=(--target=x86_64-linux-musl) ;; arm64) t=(--target=aarch64-linux-musl) ;; riscv64) t=(--target=riscv64-linux-musl -march=rv64gc -mabi=lp64d) ;; *) echo "mach-longjmp-rows: no instruction set $isa" >&2; exit 2 ;; esac
+  while IFS='|' read -r part name exit out what; do
+    { echo "# mach-longjmp.c's PART $part as clang 23.1.5 -O2 compiles it (bin/lib/core/mach-longjmp-rows; doc/core/SPEC.md §44.13): $what"
+      echo "# exit: $exit"; [ -z "$out" ] || echo "# stdout: $out"
+      "$clang" "${t[@]}" "${flags[@]}" -DPART="$part" "$k/mach-longjmp.c" -o - | grep -v '^[[:space:]]\.\(file\|ident\|addrsig\|addrsig_sym\|attribute\)\|\.note\.GNU-stack'; } > "$k/mach-$isa-$name.s" || exit 1
+  done <<'R'
+1|longjmp|0||a jump over 0, 1 and 5 frames, a value of 0, one buffer three times, six frames' buffers, through a pointer, two landings
+2|longjmp-dead|3|"ok\n"|a jump into a frame that is gone, which C leaves undefined (the amd64 processor runs on and ends with 3): the core names it
+4|longjmp-below|139|"ok\n"|the same where another activation of its function is alive (what a processor does then is its own; none was asked): the core names it
+3|longjmp-sig|0||siglongjmp out of a handler, the mask saved and not, and of two signals of one call's end
+R
+done

@@ -1,0 +1,178 @@
+/* The source of mach-ISA-longjmp{,-dead,-below,-sig}.s (doc/core/SPEC.md §44.13), by PART; bin/lib/core/mach-longjmp-rows compiles them with
+   the pinned clang. setjmp, longjmp and sigsetjmp are musl 1.2.6's (src/setjmp/ISA, src/signal/ISA; LICENSE.md), by their instructions: the frames
+   they leave are what is judged. Each program ends with 0 or the number of the first step that is wrong. */
+typedef unsigned long u64;
+typedef struct { u64 r[32]; u64 fl, pad, ss[16]; } jmp_buf[1];
+#define NI __attribute__((noinline))
+int setjmp(jmp_buf) __attribute__((returns_twice));
+int sigsetjmp(jmp_buf, int) __attribute__((returns_twice));
+void longjmp(jmp_buf, int) __attribute__((noreturn));
+#if defined(__x86_64__)
+enum { N_write = 1, N_mask = 14, N_action = 13, N_kill = 62, N_pid = 39, N_exit = 231, N_gettid = 186, N_yield = 24, N_futex = 202 };
+__asm__(".text\n.globl _start\n_start:\n xorl %ebp, %ebp\n andq $-16, %rsp\n call main\n movl %eax, %edi\n movl $231, %eax\n syscall\n ud2\n"
+".type setjmp,@function\nsetjmp:\n movq %rbx, (%rdi)\n movq %rbp, 8(%rdi)\n movq %r12, 16(%rdi)\n movq %r13, 24(%rdi)\n movq %r14, 32(%rdi)\n movq %r15, 40(%rdi)\n"
+" leaq 8(%rsp), %rdx\n movq %rdx, 48(%rdi)\n movq (%rsp), %rdx\n movq %rdx, 56(%rdi)\n xorl %eax, %eax\n ret\n"
+".type longjmp,@function\nlongjmp:\n xorl %eax, %eax\n cmpl $1, %esi\n adcl %esi, %eax\n movq (%rdi), %rbx\n movq 8(%rdi), %rbp\n movq 16(%rdi), %r12\n movq 24(%rdi), %r13\n"
+" movq 32(%rdi), %r14\n movq 40(%rdi), %r15\n movq 48(%rdi), %rsp\n jmpq *56(%rdi)\n"
+".type sigsetjmp,@function\nsigsetjmp:\n testl %esi, %esi\n jz 1f\n popq 64(%rdi)\n movq %rbx, 80(%rdi)\n movq %rdi, %rbx\n call setjmp\n"
+" pushq 64(%rbx)\n movq %rbx, %rdi\n movl %eax, %esi\n movq 80(%rbx), %rbx\n jmp sigsetjmp_tail\n1: jmp setjmp\n");
+static long sys(long n, long a, long b, long c, long d) {
+  register long r10 __asm__("r10") = d; long r;
+  __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10) : "rcx", "r11", "memory");
+  return r;
+}
+void restorer(void); __asm__(".type restorer,@function\nrestorer:\n movl $15, %eax\n syscall\n ud2\n");
+#elif defined(__aarch64__)
+enum { N_write = 64, N_mask = 135, N_action = 134, N_kill = 129, N_pid = 172, N_exit = 94, N_gettid = 178, N_yield = 124, N_futex = 98 };
+__asm__(".text\n.globl _start\n_start:\n mov x29, #0\n mov x30, #0\n bl main\n mov x8, #94\n svc #0\n brk #1\n"
+".type setjmp,%function\nsetjmp:\n stp x19, x20, [x0,#0]\n stp x21, x22, [x0,#16]\n stp x23, x24, [x0,#32]\n stp x25, x26, [x0,#48]\n stp x27, x28, [x0,#64]\n stp x29, x30, [x0,#80]\n"
+" mov x2, sp\n str x2, [x0,#104]\n stp d8, d9, [x0,#112]\n stp d10, d11, [x0,#128]\n stp d12, d13, [x0,#144]\n stp d14, d15, [x0,#160]\n mov x0, #0\n ret\n"
+".type longjmp,%function\nlongjmp:\n ldp x19, x20, [x0,#0]\n ldp x21, x22, [x0,#16]\n ldp x23, x24, [x0,#32]\n ldp x25, x26, [x0,#48]\n ldp x27, x28, [x0,#64]\n ldp x29, x30, [x0,#80]\n"
+" ldr x2, [x0,#104]\n mov sp, x2\n ldp d8, d9, [x0,#112]\n ldp d10, d11, [x0,#128]\n ldp d12, d13, [x0,#144]\n ldp d14, d15, [x0,#160]\n cmp w1, 0\n csinc w0, w1, wzr, ne\n br x30\n"
+".type sigsetjmp,%function\nsigsetjmp:\n cbz x1, setjmp\n str x30, [x0,#176]\n str x19, [x0,#192]\n mov x19, x0\n bl setjmp\n"
+" mov w1, w0\n mov x0, x19\n ldr x30, [x0,#176]\n ldr x19, [x0,#192]\n b sigsetjmp_tail\n");
+static long sys(long n, long a, long b, long c, long d) {
+  register long x8 __asm__("x8") = n, x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d;
+  __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3) : "memory");
+  return x0;
+}
+void restorer(void); __asm__(".type restorer,%function\nrestorer:\n mov x8, #139\n svc #0\n brk #1\n");
+#else
+enum { N_write = 64, N_mask = 135, N_action = 134, N_kill = 129, N_pid = 172, N_exit = 94, N_gettid = 178, N_yield = 124, N_futex = 98 };
+#define S(i, o) " sd s" #i ", " #o "(a0)\n"
+#define L(i, o) " ld s" #i ", " #o "(a0)\n"
+#define FS(i, o) " fsd fs" #i ", " #o "(a0)\n"
+#define FL(i, o) " fld fs" #i ", " #o "(a0)\n"
+#define ALL(S) S(0, 0) S(1, 8) S(2, 16) S(3, 24) S(4, 32) S(5, 40) S(6, 48) S(7, 56) S(8, 64) S(9, 72) S(10, 80) S(11, 88)
+#define ALLF(S) S(0, 112) S(1, 120) S(2, 128) S(3, 136) S(4, 144) S(5, 152) S(6, 160) S(7, 168) S(8, 176) S(9, 184) S(10, 192) S(11, 200)
+__asm__(".text\n.globl _start\n_start:\n call main\n li a7, 94\n ecall\n unimp\n"
+".type setjmp,%function\nsetjmp:\n" ALL(S) " sd sp, 96(a0)\n sd ra, 104(a0)\n" ALLF(FS) " li a0, 0\n ret\n"
+".type longjmp,%function\nlongjmp:\n" ALL(L) " ld sp, 96(a0)\n ld ra, 104(a0)\n" ALLF(FL) " seqz a0, a1\n add a0, a0, a1\n ret\n"
+".type sigsetjmp,%function\nsigsetjmp:\n bnez a1, 1f\n tail setjmp\n1: sd ra, 208(a0)\n sd s0, 224(a0)\n mv s0, a0\n call setjmp\n mv a1, a0\n mv a0, s0\n ld s0, 224(a0)\n ld ra, 208(a0)\n tail sigsetjmp_tail\n");
+static long sys(long n, long a, long b, long c, long d) {
+  register long a7 __asm__("a7") = n, a0 __asm__("a0") = a, a1 __asm__("a1") = b, a2 __asm__("a2") = c, a3 __asm__("a3") = d;
+  __asm__ volatile("ecall" : "+r"(a0) : "r"(a7), "r"(a1), "r"(a2), "r"(a3) : "memory");
+  return a0;
+}
+#endif
+__attribute__((used)) int sigsetjmp_tail(jmp_buf b, int r) { sys(N_mask, 2, r ? (long)b->ss : 0, r ? 0 : (long)b->ss, 8); return r; }
+static long opaque(long x) { __asm__("" : "+r"(x)); return x; }
+#define CHECK(n, c) do { if (!(c)) return n; } while (0)
+static jmp_buf A, B;
+
+#if PART == 1
+/* frames between the jump and its landing; each changes registers a callee saves, and would do more were it come back to */
+static volatile int came_back;
+NI static long deep(int n, long x, long y, long z) {
+  if (n == 0) longjmp(A, (int)x);
+  long r = deep(n - 1, opaque(x), y * 3 + n, z ^ y) + y * z;
+  came_back++;
+  return r + opaque(y) + x;
+}
+NI static int over(int n, int v, long k) { /* k, m, d held over the jump */
+  long m = opaque(k * 5); double d = (double)opaque(k) / 4; volatile int times = 0; int r = setjmp(A);
+  times++;
+  if (r == 0) { deep(n, v, k + 1, k + 2); return -1; }
+  if (times != 2 || m != k * 5 || d * 4 != (double)k) return -2;
+  return r;
+}
+NI static int twice(void) { /* three jumps through one buffer */
+  volatile int n = 0; int r = setjmp(A);
+  if (r != n) return -1;
+  if (n < 3) { n++; deep(n, n, 7, 9); }
+  return n;
+}
+/* each activation has a buffer of its own; the last jumps to the frame WANT: those above it are gone, those below go on */
+struct link { jmp_buf b; struct link *up; int depth; };
+NI static int nest(struct link *up, int depth, int want) {
+  struct link l; l.up = up; l.depth = depth; int r = setjmp(l.b);
+  if (r) return r + depth * 100;
+  if (depth == 6) { struct link *p = &l; while (p->depth != want) p = p->up; longjmp(p->b, 5); }
+  r = nest(&l, depth + 1, want);
+  return r + 1;
+}
+/* the inner of two buffers first, then the outer, from a function called through a pointer */
+NI static void jump_b(long v) { longjmp(B, (int)v); }
+NI static void jump_a(long v) { longjmp(A, (int)v); }
+static void (*volatile through)(long);
+NI static int inner(void) { int r = setjmp(B); if (r == 0) { through = jump_b; through(3); } through = jump_a; through(r + 1); return 0; }
+NI static int two(void) { int r = setjmp(A); if (r == 0) { inner(); return -1; } return r; }
+NI static int again(void) { /* two landings in one function */
+  volatile int s = 0; int r = setjmp(A);
+  if (r == 0) deep(2, 11, 1, 1);
+  s = s * 10 + (r == 11);
+  r = setjmp(B);
+  if (r == 0) jump_b(12);
+  s = s * 10 + (r == 12);
+  return s;
+}
+int main(void) {
+  CHECK(1, over(0, 4, 21) == 4);
+  CHECK(2, over(1, 6, 22) == 6);
+  CHECK(3, over(5, 7, 23) == 7);
+  CHECK(4, over(1, 0, 24) == 1);
+  CHECK(5, over(3, -9, 25) == -9);
+  CHECK(6, twice() == 3);
+  CHECK(7, nest(0, 1, 6) == 605 + 5);
+  CHECK(8, nest(0, 1, 3) == 305 + 2);
+  CHECK(9, nest(0, 1, 1) == 105);
+  CHECK(10, two() == 4);
+  CHECK(11, again() == 11);
+  CHECK(12, came_back == 0);
+  return 0;
+}
+
+#elif PART == 2
+/* a buffer whose function has returned: C has no such jump (7.13.2.1), and the core names it */
+NI static int gone(void) { return setjmp(A); }
+NI static int other(long x) { volatile long t[8]; t[x & 7] = x; if (t[x & 7] == 2) longjmp(A, 1); return (int)t[0]; }
+int main(void) { if (gone()) return 1; sys(N_write, 1, (long)"ok\n", 3, 0); return 2 + other(opaque(2)); }
+
+#elif PART == 4
+/* the same function's activation above it is alive, the one the buffer names is gone: its stack pointer lies below the live one's own */
+NI static void jump(void) { longjmp(A, 1); }
+NI static int rec(int n) { volatile long t[4]; t[n & 3] = n; if (n) { int r = setjmp(A); return r + (int)t[n & 3] - n; } rec((int)opaque(1)); jump(); return 1; }
+int main(void) { sys(N_write, 1, (long)"ok\n", 3, 0); return rec((int)opaque(0)); }
+
+#elif PART == 3
+struct act { void (*h)(int);
+#if defined(__x86_64__) || defined(__aarch64__)
+  u64 fl; void (*re)(void); u64 mask; };
+#define ACT(h, m) { h, 0x4000000, restorer, m }
+#else
+  u64 fl; u64 mask; };
+#define ACT(h, m) { h, 0, m }
+#endif
+static volatile int ran, second;
+static u64 blocked(void) { u64 m = 0; sys(N_mask, 0, 0, (long)&m, 8); return m; }
+NI static void leave(int s) { ran++; longjmp(A, s); }
+NI static void on_usr1(int s) { leave(s); }
+NI static void on_usr2(int s) { second++; }
+NI static void self(int s) { sys(N_kill, sys(N_pid, 0, 0, 0, 0), s, 0, 0); }
+NI static int out(int save, long k) { long m = opaque(k * 3); int r = sigsetjmp(A, save); if (r == 0) { self(10); return -1; } return m == k * 3 ? r : -2; }
+int main(void) {
+  struct act a = ACT(on_usr1, 0), b = ACT(on_usr2, 0); u64 both = 1ul << 9 | 1ul << 11, none = 0;
+  CHECK(1, sys(N_action, 10, (long)&a, 0, 8) == 0 && sys(N_action, 12, (long)&b, 0, 8) == 0);
+  CHECK(2, out(1, 5) == 10 && ran == 1);  /* the mask saved: SIGUSR1 is not blocked after it */
+  CHECK(3, blocked() == 0);
+  CHECK(4, out(1, 6) == 10 && ran == 2 && blocked() == 0); /* so it runs again */
+  CHECK(5, out(0, 7) == 10 && ran == 3);  /* not saved: it stays as the handler had it */
+  CHECK(6, blocked() == 1ul << 9);
+  CHECK(7, sys(N_mask, 2, (long)&none, 0, 8) == 0 && blocked() == 0);
+  self(12); CHECK(8, second == 1);        /* the next signal runs and comes back */
+  /* both let go at one call's end: SIGUSR2's handler first, whose frame is on top, then SIGUSR1's, which leaves */
+  CHECK(9, sys(N_mask, 2, (long)&both, 0, 8) == 0); self(10); self(12);
+  int r = sigsetjmp(A, 1);
+  if (r == 0) { sys(N_mask, 2, (long)&none, 0, 8); return 10; }
+  CHECK(11, r == 10 && ran == 4 && second == 2 && blocked() == both);
+  /* SIGUSR2's leaves instead: SIGUSR1's, set up under it, never runs */
+  a.h = on_usr2; b.h = on_usr1;
+  CHECK(12, sys(N_action, 10, (long)&a, 0, 8) == 0 && sys(N_action, 12, (long)&b, 0, 8) == 0); self(10); self(12);
+  r = sigsetjmp(A, 1);
+  if (r == 0) { sys(N_mask, 2, (long)&none, 0, 8); return 13; }
+  CHECK(14, r == 12 && ran == 5 && second == 2 && blocked() == both);
+  CHECK(15, sys(N_mask, 2, (long)&none, 0, 8) == 0 && second == 2);
+  self(10); CHECK(16, second == 3);
+  return 0;
+}
+#endif
