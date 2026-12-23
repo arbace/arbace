@@ -337,7 +337,7 @@
    [(re-pattern (str "-Wno-(" (str/join "|" (sort permerror-warnings)) ")")) [:refused :status] #{:c}
     "a permerror of gcc 15 turned off (c/c-decl.cc, c/c-typeck.cc: permerror_opt)"]
    ;; refused: languages, dialects, searches and character sets the read does not read
-   [#"-x|-x.+|--language.*|-fms-extensions|-fplan9-extensions|-f(no-)?gnu89-inline|-fopenmp.*|-fopenacc.*|-fgnu-tm|-fcommon|-fmerge-all-constants|-fleading-underscore|-fstrict-flex-arrays.*|-fwide-exec-charset=.*|-fno-dollars-in-identifiers|-fno-extended-identifiers|-fgnu-keywords|-traditional|-traditional-cpp|-undef|-nostdinc|-include|-include.+|--include.*|-imacros|-imacros.+|--imacros.*|-iprefix.*|-iwithprefix.*|-iwithprefixbefore.*|-isysroot.*|-imultilib.*|-imultiarch.*|--sysroot.*|-fhardened|-fno-zero-initialized-in-bss|-fcanon-prefix-map|-fasm"
+   [#"-x|-x.+|--language.*|-fms-extensions|-fplan9-extensions|-fopenmp.*|-fopenacc.*|-fgnu-tm|-fcommon|-fmerge-all-constants|-fleading-underscore|-fstrict-flex-arrays.*|-fwide-exec-charset=.*|-fno-dollars-in-identifiers|-fno-extended-identifiers|-fgnu-keywords|-traditional|-traditional-cpp|-undef|-nostdinc|-include|-include.+|--include.*|-imacros|-imacros.+|--imacros.*|-iprefix.*|-iwithprefix.*|-iwithprefixbefore.*|-isysroot.*|-imultilib.*|-imultiarch.*|--sysroot.*|-fhardened|-fno-zero-initialized-in-bss|-fcanon-prefix-map|-fasm"
     [:refused :lang] #{:c :cpp} "a language, dialect, search or character set the read does not read (-traditional-cpp: only its #embed rule is modelled, so it is not)"]
    [#"-finput-charset=(?!(?i)utf-8$).*" [:refused :lang] #{:c :cpp} "a source character set other than UTF-8"]
    [#"-ftrivial-auto-var-init=(?!uninitialized$).*|-fzero-init-padding-bits=(?!standard$).*" [:refused :lang] #{:c :cpp}
@@ -391,6 +391,8 @@
     :lang (str "a language, dialect, search or character set the read does not read, " o)
     :pass (str "an option handed to another tool or to the build, " o)
     :host (str "the build host's processor, " o)
+    :align (str "a largest alignment other than ci's 16 (" why "), " o)
+    :gcc (str "an option gcc 15.2 refuses (" why "), " o)
     :macros (str "its predefined macros are not recorded (test/c/gcc-macros.edn), " o)
     :std (str "a standard gcc's C has not, " o)
     :unknown (str "not on the allow-list (arbace.repr.c.host/option-rules), " o)
@@ -407,7 +409,7 @@
     (cond (.startsWith o "-std=")
           (if (std? (subs o 5)) m {:verdict :refused :rule :std :why (refusal-words :std o nil)})
           (#{"-ansi" "-trigraphs" "-fpreprocessed" "-funsigned-char" "-fno-signed-char" "-fsigned-char" "-fno-unsigned-char"
-             "-funsigned-bitfields" "-fno-signed-bitfields"} o) m
+             "-funsigned-bitfields" "-fno-signed-bitfields" "-fgnu89-inline" "-fno-gnu89-inline"} o) m
           (re-matches #"-[DUI].*|-isystem.*|-iquote.*|-idirafter.*|--?embed-dir(ectory)?(=.+)?|-O([sgz]|[0-9]+)?" o) m))))
 
 (defn option-verdict
@@ -431,11 +433,18 @@
              (some (fn [[m v langs why]]
                      (when (and (contains? langs lang) (rule-matches? m o rec))
                        (cond (= v :modelled) {:verdict :modelled :rule :modelled :why why}
-                             (= v :macros) (if (contains? (:macros md) o)
-                                             {:verdict :modelled :rule :macros :why why}
-                                             (if (contains? (:checked md) o)
+                             (= v :macros) (let [e (get (:macros md) o)
+                                                 big (get (:define e) "__BIGGEST_ALIGNMENT__")]
+                                             (cond
+                                               (contains? (:error md) o)
+                                               {:verdict :refused :rule :gcc :why (refusal-words :gcc o (get (:error md) o))}
+                                               ;; the largest alignment (a bare `aligned`'s) ci lays out by is 16 (arbace.c.check)
+                                               big {:verdict :refused :rule :align
+                                                    :why (refusal-words :align o (str "__BIGGEST_ALIGNMENT__ " big))}
+                                               e {:verdict :modelled :rule :macros :why why}
+                                               (contains? (:checked md) o)
                                                {:verdict :taken :rule :T-M :why "gcc's -dM: no macro changes (test/c/gcc-macros.edn)"}
-                                               {:verdict :refused :rule :macros :why (refusal-words :macros o why)}))
+                                               :else {:verdict :refused :rule :macros :why (refusal-words :macros o why)}))
                              (= :taken (first v)) {:verdict :taken :rule (second v) :why why}
                              :else {:verdict :refused :rule (second v) :why (refusal-words (second v) o why)})))
                    option-rules)
@@ -497,12 +506,17 @@
         last-at (into {} (keep-indexed (fn [i f] (when f [f i])) fam))]
     (vec (keep-indexed (fn [i t] (let [f (nth fam i)] (when (or (nil? f) (= i (last-at f))) t))) toks))))
 
+(def alpine-macros
+  "Macros the pinned gcc's -dM differences show that are Alpine's patches, not GCC's (gcc-macros.edn's header): left out of
+  the model. _FORTIFY_SOURCE 2 from -O1 up (Alpine's gcc defines it; GCC's does not, and ci's libc reads it nowhere)."
+  #{"_FORTIFY_SOURCE"})
+
 (defn- macro-lines
-  "The predefined-macro lines of a spelling gcc-macros records (D5), #undef then #define."
+  "The predefined-macro lines of a spelling gcc-macros records (D5), #undef then #define, Alpine's own (alpine-macros) left out."
   [^String o]
   (when-let [{:keys [define undef]} (get (:macros @gcc-macros) o)]
-    (concat (map #(str "#undef " %) (sort undef))
-            (map (fn [[n v]] (str "#undef " n "\n#define " n " " v)) (sort-by key define)))))
+    (concat (map #(str "#undef " %) (sort (remove alpine-macros undef)))
+            (map (fn [[n v]] (str "#undef " n "\n#define " n " " v)) (sort-by key (remove (comp alpine-macros key) define))))))
 
 (defn file-config
   "A file's configuration from `opts` (a compiler's options) and `default-std`: {:std :pre :inc :embed-dirs :args
@@ -556,6 +570,10 @@
               (#{"-fsigned-char" "-fno-unsigned-char"} o) (-> s (pre+ "#undef __CHAR_UNSIGNED__") (keep "-fsigned-char"))
               ;; F1 (crops-silent-2-1223): a plain bit-field's signedness (unsigned-bitfields?); gcc defines no macro for it
               (#{"-funsigned-bitfields" "-fno-signed-bitfields"} o) (keep s "-funsigned-bitfields")
+              ;; -fgnu89-inline (c-options-1223, as main ruled, not ruled by the user): gnu89's inline (the builder's inline-only: an extern inline
+              ;; definition emits no body), and its macros (gcc's -dM: __GNUC_GNU_INLINE__ for __GNUC_STDC_INLINE__)
+              (= o "-fgnu89-inline") (-> s (pre+ "#undef __GNUC_STDC_INLINE__" "#define __GNUC_GNU_INLINE__ 1") (keep o))
+              (= o "-fno-gnu89-inline") (-> s (pre+ "#undef __GNUC_GNU_INLINE__" "#define __GNUC_STDC_INLINE__ 1") (keep o))
               ;; -fpreprocessed: modelled (the #embed's gnu::base64 required), so the reference is given it too
               (= o "-fpreprocessed") (keep s o)
               ;; --param NAME=V: --param=NAME=V's record
