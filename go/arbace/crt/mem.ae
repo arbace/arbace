@@ -35,7 +35,8 @@
     ^{:tag bool :doc "NA is PROT_NONE's: no access, RO set with it (Protect, leftovers row 53)\n"} NA
     ^{:tag bool :doc "X is PROT_EXEC's, kept for the machine emulators' fetch (emu, emu-protect-1223): crt's own accesses never ask it, and a C\nprogram sees its permissions as x86 reads them, PROT_EXEC no part of them\n"} X
     ^{:line 34 :tag string} Name
-    ^{:tag (* hostMem) :doc "host, when set, is the host's mapping the bytes lie in (Reserve, queue 311)\n"} host))
+    ^{:tag (* hostMem) :doc "host, when set, is the host's mapping the bytes lie in (Reserve, queue 311)\n"} host
+    ^{:tag bool :doc "shared is a MAP_SHARED anonymous mapping's: madvise's MADV_DONTNEED keeps its bytes (advise)\n"} shared))
 
 
 (go/type hostMem "hostMem is a host's mapping that backs a reservation's slabs (Reserve, queue 311): its bytes B from the guest's address Base,\nlive the bytes of it still mapped in the guest; the host's mapping is returned when none is.\n" (struct
@@ -104,7 +105,7 @@
     ^{:line 89 :tag uint64} mapNext
     ^{:line 90 :tag (* Slab)} RO ; read-only static data (string literals, const objects)
     ^{:line 91 :tag uint64} roNext
-    ^{:tag uint64 :doc "Gen counts the changes of the slabs' extent and protection (Map, Reserve, MapFile, Unmap, Protect): an emulator's cache of\nthe permissions (emu's TLB) is emptied when it moves (emu-protect-1223).\n"} Gen
+    ^{:tag uint64 :doc "Gen counts the changes of the slabs' extent and protection (Map, Reserve, MapFile, Unmap, Protect, Brk, Rodata, Seal, Unseal: every place that changes one): an emulator's cache of\nthe permissions (emu's TLB) is emptied when it moves (emu-protect-1223).\n"} Gen
     ^{:tag bool :doc "Kernel is the running thread's: true while it is in a system call (Syscall), so that a fault on a system call's\nargument is the call's EFAULT and never a SIGSEGV of the program's handler; each thread has its own, swapped at the\nbaton's pass as its FS is (sched.go: Task.kernel; the c-left-rows review's row 21, main's condition 1).\n"} Kernel))
 
 
@@ -475,6 +476,43 @@
       (clear (subslice b e)))))
 
 
+(go/method advise "advise is madvise's walk of the mapped pages of [a, end), their bytes dropped when drop (MADV_DONTNEED) as each mapping has
+it: a private anonymous one's (mmap's, the heap's, the stack's) read as zeros (Zero), a shared one's are kept, a file's are the host's
+own MADV_DONTNEED's (hostZero). -EOPNOTSUPP, and nothing dropped, when the range has bytes crt cannot give back as they first were
+(static data, a file's mapping mremap copied, a file's page that is no whole page of the host's); -ENOMEM when it has a hole.
+" ^int64 [^{:tag (* Mem)} m ^uint64 a ^uint64 end ^bool drop]
+  (let [^uint64 mapped 0]
+    (for [pass 0] (< pass 2) (inc! pass) ; what cannot be dropped is found before anything is
+      (range [_ s (.-slabs m)]
+        (let [lo (max a (.-Base s))
+              hi (min end (.End s))
+              h (.-host s)
+              file (and (!= h nil) (.-file h))]
+          (when (>= lo hi)
+            (continue))
+
+          (when (== pass 0)
+            (set! mapped + (- hi lo)))
+
+          (when (or (not drop) (.-shared s))
+            (continue))
+
+          (cond
+            (and (== pass 1) file)
+            (hostZero (.-B h) (- lo (.-Base h)) (- hi (.-Base h)))
+            (== pass 1)
+            (.Zero m lo (- hi lo))
+            file
+            (when (!= (% (bit-or (- lo (.-Base h)) (- hi (.-Base h))) hostPage) 0)
+              (return (- eOPNOTSUPP)))
+            (and (!= (.-Name s) "mmap") (!= (.-Name s) "heap") (!= (.-Name s) "stack"))
+            (return (- eOPNOTSUPP))))))
+
+    (when (< mapped (- end a))
+      (return (- eNOMEM)))
+    0))
+
+
 ^{:go/end 261} (go/method Unmap "Unmap removes the pages [base, base+size) from every slab, splitting one that holds them\npartly; it reports whether anything was mapped there.\n" ^bool [^{:tag (* Mem)} m ^uint64 base ^uint64 size]
   (let [end (+ base size)
       ^{:line 240 :tag (slice (* Slab))} out (zero (slice (* Slab)))
@@ -486,10 +524,10 @@
 
       (set! hit true)
       (when (< (.-Base s) base)
-        (set! out (append out (addr (lit Slab :Base (.-Base s) :B (subslice (.-B s) _ (- base (.-Base s)) (- base (.-Base s))) :RO (.-RO s) :NA (.-NA s) :X (.-X s) :Name (.-Name s) :host (.-host s))))))
+        (set! out (append out (addr (lit Slab :Base (.-Base s) :B (subslice (.-B s) _ (- base (.-Base s)) (- base (.-Base s))) :RO (.-RO s) :NA (.-NA s) :X (.-X s) :Name (.-Name s) :host (.-host s) :shared (.-shared s))))))
 
       (when (> (.End s) end)
-        (set! out (append out (addr (lit Slab :Base end :B (subslice (.-B s) (- end (.-Base s))) :RO (.-RO s) :NA (.-NA s) :X (.-X s) :Name (.-Name s) :host (.-host s))))))
+        (set! out (append out (addr (lit Slab :Base end :B (subslice (.-B s) (- end (.-Base s))) :RO (.-RO s) :NA (.-NA s) :X (.-X s) :Name (.-Name s) :host (.-host s) :shared (.-shared s))))))
 
       (.release s (max base (.-Base s)) (min end (.End s)))
 
@@ -506,7 +544,7 @@
   (let [b (subslice (.-B s) (- lo (.-Base s)))]
     (when (< hi (.End s))
       (set! b (subslice (.-B s) (- lo (.-Base s)) (- hi (.-Base s)) (- hi (.-Base s)))))
-    (addr (lit Slab :Base lo :B b :RO ro :NA na :X x :Name (.-Name s) :host (.-host s)))))
+    (addr (lit Slab :Base lo :B b :RO ro :NA na :X x :Name (.-Name s) :host (.-host s) :shared (.-shared s)))))
 
 (go/method Protect "Protect gives the pages [base, base+size) the protection prot (mmap's and mprotect's PROT_READ 1, PROT_WRITE 2, PROT_EXEC 4,\nas x86 keeps them: none of the three no access, no PROT_WRITE read-only, else readable and writable; leftovers row 53; PROT_EXEC\nkept beside them as X, which the emulators' fetch asks and no access of crt's does, emu-protect-1223) from base\nup to the first byte no slab holds, and answers how many bytes that is (mprotect's ENOMEM when short of size: Linux too changes\nthe pages before the hole). A slab it covers in part is split; a slab whose protection changes is a new one, so that a window\nkept on the old one is dropped (coreflat's native windows), and the stack, the heap, the data and the read-only data follow\ntheir pieces (the stack's, the heap's and the data's last, the read-only data's first).\n" ^uint64 [^{:tag (* Mem)} m ^uint64 base ^uint64 size ^uint64 prot]
   (let [na (== (bit-and prot 7) 0)
@@ -671,6 +709,7 @@
 
 ^{:go/end 370} (go/method Seal "Seal makes the read-only data read-only (after the program's static initialization).\n" [^{:tag (* Mem)} m]
   (when (!= (.-RO m) nil)
+    (inc! (.-Gen m))
     (set! (.-RO (.-RO m)) true)))
 
 
@@ -678,6 +717,7 @@
 
 ^{:go/end 377} (go/method Unseal "Unseal makes it writable again (the REPL loading more units).\n" [^{:tag (* Mem)} m]
   (when (!= (.-RO m) nil)
+    (inc! (.-Gen m))
     (set! (.-RO (.-RO m)) false)))
 
 
