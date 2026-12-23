@@ -148,7 +148,7 @@
   places in a function (an instruction's :in) that a register may hold; a jump through one in it has them as its :local. HOOKS: records
   whose statement is the harness's, INSN -> {:host NAME :reads [CELL ...] :writes [CELL ...] :also {CELL next | undef}}, :also what it does to
   other cells: the address after it, or no defined value; :takes [CELL NUMBERS], that it may change what memory permits (mprotect) when the cell holds one of
-  them, or what is not known; :clones [CELL NUMBERS] the same of a call that makes a thread (clone, §44.11); :signals [CELL NUMBERS], that it may
+  them, or what is not known; :clones [CELL NUMBERS], that it makes a thread (clone, §44.11) when the cell is known to hold one of them; :signals [CELL NUMBERS], that it may
   install a signal's handler (rt_sigaction) when the cell is known to hold one of them;
   :context [CELL ...], the cells a handler's frame holds, handed over before and taken back after it besides :reads and :writes, and :pc, that the
   address after it is stored in the state's :pc (a signal's context, §44.10). MODE {CELL NUMBER}: the cells of how floats round that nothing sets, with their
@@ -196,8 +196,9 @@
          ;; what stands after a call that does not come back, or is no code: a trap where a machine would run whatever is there
          (nil? x) {:insn nil :ss [(list 'trap 1 (str "nothing is decoded at " (hex a)))]}
          h (assoc x :takes (when-let [[c ns] (:takes h)] (let [n (get (known-at a) c)] (if (nil? n) (not= *mutant* :number-unasked) (contains? ns n))))
-                  ;; a call that may make a thread (clone, §44.11): by its known number, or any number not known
-                  :clones (when-let [[c ns] (:clones h)] (let [n (get (known-at a) c)] (or (nil? n) (contains? ns n))))
+                  ;; a call that makes a thread (clone, §44.11): by its number known there; one not known is taken for none, as :signals does, and
+                  ;; :clone-unknown says so (mach$ecall traps such a clone by name)
+                  :clones (when-let [[c ns] (:clones h)] (contains? ns (get (known-at a) c))) :clone-unknown (when-let [[c] (:clones h)] (nil? (get (known-at a) c)))
                   :signals (when-let [[c ns] (:signals h)] (contains? ns (get (known-at a) c))) :ss (vec (for [[c v] (:also h)] (if (= v 'next) (list 'set c (:next x)) (list 'undef c)))) :end (list 'host h))
          :else (let [ss (put-in (instance a (into (known-at a) more)))
                e (last ss)
@@ -1390,6 +1391,8 @@
                                                (list 'do (conj (vec (concat (switched) (for [e es :when ((:candidates fs) e)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))])))))
                                                                (if (= *mutant* :any-returns) '(ret) (trap "a jump to an address that is no function's")))))])))
                :fn number :offset offset :next-fn (+ own-end (count fmas) (count softs)) :protects protects :signals signals :entries es :sums sums :threads threads
+               ;; whether a call that may be clone's has a number not known where it is (§44.11)
+               :clone-unknown (boolean (some :clone-unknown (for [[_ b] (:bodies fs) a b] (insn a))))
                ;; where each new thread may start, {ADDRESS FUNCTION}: the instruction after each call that may make one
                :starts (into (sorted-map) (for [[_ b] (:bodies fs) a b :let [x (insn a)] :when (:clones x)] [(:next x) (number (:next x))]))
                :records (into (sorted-set) (for [[_ b] (:bodies fs) a b :let [i (:insn (insn a))] :when i] i))})))))))
