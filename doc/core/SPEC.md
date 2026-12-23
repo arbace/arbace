@@ -32363,6 +32363,10 @@ random programs ask what nobody did. The core gives one answer or the roads diff
   not its type, a switch's value too (`c-small-types.c`, a line a place); an integer constant is rounded to `float` once
   (`c-const-conv.c`); `&a[n]` is an address, no index (`c2r-addr-past.c`).
 
+- **Not the core's**: seed 1951 on cgo's road is a fault of Go's compiler (go1.27.1): in `p1951_f24` an int64 loaded once and kept
+  across a call is spilled as 32 bits, so -1 is read back as 4294967295; `-gcflags=-N` or `-d=ssa/generic_cse/off` gives gcc's
+  answer, and so does the function rewritten in plain Go. cgo's text is right.
+
 Decisions, built as recommended, not ruled: **CD-1** the oracle is gcc at three settings, a disagreement among them the
 generator's; **CD-2** the kept set is text and not seeds, since a change of the generator changes a seed's program; **CD-3** the
 wide run is no step of any tier; **CD-4** an element's address by an index that is no constant below the length is printed by c2r as an
