@@ -1095,7 +1095,11 @@ divisor alone: the least value by -1 is itself, its remainder 0 (crt's `Div`; li
 raise SIGFPE. A floating value to `sN` or `uN` of at most 64 bits converts at N's container, as gcc's machine mode
 (doc/c/SPEC.md §13.1); long double and `_Float128` by the same table on every machine (exe's `sf_fix` where it has no x87).
 The passes fold a floating operation at nearest and drop its inexact, overflow and underflow flags, as gcc does without
-`-frounding-math`; one that makes a NaN or divides by 0 stays. An access that faults: the evaluator writes nothing of a wide
+`-frounding-math`; one that makes a NaN or divides by 0 stays. They take a conversion of an integer to a floating type, and of
+double to float, as pure: shared and dropped, its rounding direction and flag with it. A float's signaling NaN stays signaling
+through a widening to double and a double's through the rounding to float (`F32ToF64`, `F64ToF32`: a float's slot is a double, and
+a conversion has no node of its own), where gcc's cvtss2sd and cvtsd2ss quiet it and raise invalid, and so does c2r's `as`; to
+long double it is quieted everywhere. An access that faults: the evaluator writes nothing of a wide
 store or a copy, an executable the part before the fault (gcc's too, each at its own chunk). An executable's faulting address
 past 2^47 on x86-64 is no address: SI_KERNEL, si_addr 0, the machine's; the evaluator gives the address.
 
