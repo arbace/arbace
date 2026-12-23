@@ -31059,7 +31059,8 @@ A case is a small function around one operation: a kind of the emitter's set, a 
   address, further arguments of a variadic callee and a caller's own passed on, a large frame, a function numbered low and high, through a pointer (one of two, of ten, none), and beside held values and in loops.
   A point may leave no room (`:short`: the arena, the stack, the depth, a callee without an entry): an image must then ask for the step, and an executable end with a memory fault. *The callee's*: a function that
   returns a value of each class, entered from a native caller, from Go, and in an executable; what a caller finds in the result's registers, and the caller's frame put back.
-- **x87's values** (the type `q80`): each kind of a wide number over the format's edges, its NaNs quiet and signaling, its denormals and the encodings the x87 does not support.
+- **x87's values** (the type `q80`): each kind of a wide number over the format's edges, its NaNs quiet and signaling, its denormals and the encodings the x87 does not support. On amd64 the x87 itself is
+  entered empty, with exceptions raised and its top anywhere, and must be left empty, its control word as it was; at some points that word is not Linux's (it rounds to 53 bits, or towards zero).
 
 The evaluator's answers come from one unit of all the cases, run by `tools/flatrun`; each point at which the operation traps runs alone, and its fault's line is kept.
 
@@ -31094,44 +31095,41 @@ entry that no longer occurs fails the check as well. `gaps` prints the present c
 | `operand KIND` | an operand of a step whose value the judge does not know |
 | `kind KIND` | a kind without a case |
 
-Now (amd64 324 templates of the 879 the enumeration gives, arm64 416 of 882; the points, forms and operands beside them):
+Now (amd64 104 templates of the 879 the enumeration gives, arm64 73 of 882; the points, forms and operands beside them):
 
 | why | amd64 | arm64 |
 |---|---|---|
-| x87's values and their arithmetic in integer registers: no case has an x87 operand yet | - | 251 templates |
-| a call, its arguments, a return of a value: a case is one operation, without a call | 130 templates | 102 templates |
-| x87's: the meaning table has no x87 record (SPEC.md §46.4) | 121 templates | - |
-| a condition the site's own table does not have, the enumeration giving a set instruction every one: each it has is judged | 40 templates | - |
+| a condition the site's own table does not have, the enumeration giving a set instruction every one: each it has is judged | 48 templates | - |
 | the enumeration pairs a load's site with a store's names and the reverse; the pairs the emitter writes are judged | - | 30 templates |
+| a control's, --no-poll's, --wide-nocarry's, --agg-byref's, --x87-any-mode's, --x87-tiny-before's and --x87-nan-first's: never written without its switch | 28 templates | - |
+| x87's to an integer by .Uint64: every conversion of an x87 value goes by ci/X87Fix (queue 814) | - | 15 templates |
 | a float or a wide value yielded out of a region (a conditional's): no case has one | 8 templates | 4 templates |
 | a condition no caller gives a branch there: back, a comparison's ten alone (no sign or parity); on, no caller asks for jnp | 9 templates | - |
-| a computed goto, a switch: no case's body has one | 4 templates | 3 templates |
-| a slot or a wide register past an instruction's reach: no case has so many | - | 6 templates |
-| written for no operation: no body divides an unsigned number by a constant, no wide type is below 8 bytes, a product goes another way | 5 templates | - |
-| x87's, and one site each never written: a sum's halves paired the other way round, a load of a wide type below 8 bytes | - | 5 templates |
+| a computed goto, a switch: no case's body has one | 3 templates | 2 templates |
+| a slot or a wide register past an instruction's reach: no case has so many | - | 5 templates |
+| written for no operation: no body divides an unsigned number by a constant, no wide type is below 8 bytes, a product goes another way, a zero's test is only ever negated | 5 templates | - |
 | a thread-local's address, a static's or a pointer's offset past an instruction's reach | - | 3 templates |
 | the enumeration pairs a sum's two halves the other way round; the pairs the emitter writes are judged | - | 3 templates |
 | written for no operation: no body divides an unsigned number by a constant, no wide operand is another's register | - | 3 templates |
-| a control's, --no-poll's and --wide-nocarry's: never written without its switch | 2 templates | - |
-| a double narrowed inside a body of no kind | 1 templates | 1 templates |
-| after the runtime's long division, whose rcl of memory has no record | 2 templates | - |
-| a condition no caller gives a branch there, but x87's own (b.cc): a comparison's are all judged | - | 2 templates |
+| a control's, --agg-byref's and --ldcvt-unsup-value's: never written without its switch | - | 2 templates |
+| a double narrowed inside a body of no kind | 1 template | 1 template |
 | a thread-local's address; a store's site paired with a load's name by the enumeration | - | 2 templates |
-| a copy's size that is no constant: the kinds' is one | 1 templates | - |
-| a thread-local's address | 1 templates | - |
-| a branch back on a zero: the one branch back is a loop's end, taken on a true condition | - | 1 templates |
-| C's softfp in an executable: the core compiles its C itself, and no run goes into it | 59 forms | 85 forms |
+| a branch back on a zero: the one branch back is a loop's end, taken on a true condition | - | 1 template |
+| a condition no caller gives a branch there: a comparison's are all judged | - | 1 template |
+| a copy's size that is no constant: the kinds' is one | 1 template | - |
+| a thread-local's address | 1 template | - |
+| one site never written: a sum's halves paired the other way round | - | 1 template |
+| C's softfp in an executable: the core compiles its C itself, and no run goes into it | 61 forms | 124 forms |
 | a bit-field past its unit, which the emitter leaves to the evaluator | 66 forms | 66 forms |
-| a conversion the emitter leaves to the evaluator | 81 forms | 81 forms |
+| a conversion the emitter leaves to the evaluator | 97 forms | 95 forms |
 | a label's address, which only a computed goto uses | 1 kind | 1 kind |
+| a return's value at Go's exit: it is held to the evaluator's where Go reads it, not as an operand | 20 operands | 20 operands |
+| an executable leaves a NaN's bits to the processor (CR12-P65) | - | 28 NaNs |
 | an operation the emitter has not the temporaries for | 4 forms | - |
-| the runtime's long division shifts memory by rcl, which the meaning table has no record of | 389 points | - |
 | the value of a step's operand is another operation's of the case, which the evaluator's record does not have | 60 operands | 60 operands |
 | wide arithmetic past 128 bits the emitter leaves to the evaluator | 16 forms | 24 forms |
-| an executable leaves a NaN's bits to the processor (CR12-P65) | - | 27 NaNs |
 
-The x87 rows of arm64 are integer instructions, so the table could judge them once cases with x87 operands exist; amd64's need x87 records first. The conditions left are not
-reachable, but arm64's b.cc, which x87's code alone writes: a comparison's set instruction is chosen by a `case` of its own, whose every branch is judged, and a branch's condition is a comparison's, all ten of which are judged at
+The conditions left are not reachable: a comparison's set instruction is chosen by a `case` of its own, whose every branch is judged, and a branch's condition is a comparison's, all ten of which are judged at
 a branch on, at a branch back of an image and at one of an executable.
 
 Not compared at all: the word in which a template accrues the floating exceptions, the scratch words of the wide values' area, and the C stack's pointer after a native return. Not
@@ -31140,12 +31138,13 @@ no case calls is not named as a gap.
 
 ### 48.4 The controls
 
-Nineteen on amd64 and twenty on arm64, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
+Twenty-seven on amd64 and twenty-six on arm64, each of which must be refused for its own reason after the unchanged template has passed: the result in another register, a comparison's
 condition, a shift without its width's mask, a sign extension left out, a temporary not taken, a register no template may write, a register read that was not given, a flag with no
 value, a held operand's slot and the result's slot off by 8, a write to a held value's register and to a variable's, the memory windows' tests always failing (the
 template then asks for a step it has no reason to ask for), an emitter that refuses an operation (a step not listed), a division's trap of the wrong kind, the read-only window's end a byte
 late, the test of a range's end left out, a branch on a float `>` taken on equal operands (these three are faults a reviewer made in the source and the check let pass, 2026-12-23,
-until ranges across a window's end and every comparison in a branch were cases); on arm64 an exclusive store of another size than its load; and the runtime's routines of the other instruction
+until ranges across a window's end and every comparison in a branch were cases); on arm64 an exclusive store of another size than its load; six of a call: a caller's register its callee does not put back, an argument in the place beside its own, a callee's stack
+off by 8, a call the depth does not count, one made with no room for it, a variable not loaded again after it; on amd64 a value left on the x87's stack and its control word not put back; and the runtime's routines of the other instruction
 set, which one process that judges both once gave to an executable's copy. Beside them three changes of the emitter's source were tried by hand on amd64 (2026-12-23): a window's
 branch made unconditional, 76 of 126 `ld` forms wrong; `gen-shift` refusing `<<`, 960 forms not listed; `finish-op!`'s trap always a memory fault, 92 of 4,161 forms wrong.
 
@@ -31157,14 +31156,13 @@ branch made unconditional, 76 of 126 `ld` forms wrong; `gen-shift` refusing `<<`
   does; the emitter before the cure left 255 91 5 91 127 91. The program is `test/core/exe/atomnarrow.core`, an arm64 row of `native-exe-sample`.
 - **amd64, float results without the register allocator** (`--no-regs`): the table's bodies were refused. Cured.
 
-Measured 2026-12-23 (stage 0, eight threads, a loaded host, GOMEMLIMIT 2 GiB). The whole of both sets in one run: 694 s of wall, 194 minutes of processor time, 2.3 GiB. Its arm64 half was
-judged again after a fault of the judge itself (the last control of §48.4): 321 s, 47 minutes. The last 44 cases (a float compared with 0.0, and the truth of a float and of a wide number in a branch) were
-added after it and judged by themselves; the table has them:
+Measured 2026-12-23 (stage 0, eight threads, a loaded host): amd64 6 min 18 s of wall and 46 minutes of processor time, arm64 5 min 32 s and 43 minutes. Calls and x87's values, the last added, found no
+fault of a template.
 
 | | cases | forms | points | judged | of them the evaluator faults | through its step | not judged | wrong | templates judged |
 |---|---|---|---|---|---|---|---|---|---|
-| amd64 | 3,534 | 10,413 | 108,534 | 108,145 | 3,937 | 376 | 389 | 0 | 555 of 879 |
-| arm64 | 3,534 | 10,413 | 106,915 | 106,915 | 3,915 | 1,029 | 0 | 0 | 466 of 882 |
+| amd64 | 3,649 | 10,906 | 120,580 | 120,580 | 4,802 | 448 | 0 | 0 | 775 of 879 |
+| arm64 | 3,649 | 10,906 | 116,281 | 116,281 | 4,780 | 2,151 | 0 | 0 | 809 of 882 |
 
 It is evidence at the points tried, and as good as the meaning table: a fault the table shares with the emitter is not seen here. `--all` was not run whole.
 
@@ -31186,6 +31184,8 @@ It is evidence at the points tried, and as good as the meaning table: a fault th
 | CRS23-A9-B12 | a callee is judged by what its caller finds, the evaluator calling the same function | its `return` as a step | the step is Go's alone; the native return is the template |
 | CRS23-A9-B13 | arm64's executable makes a signaling NaN quiet when it is a float argument in memory; not a fault, counted (`nan call`) | cured as amd64's, which keeps the bits | B6 and CR12-P65: an executable's NaN bits are the processor's |
 | CRS23-A9-B14 | the runtime's x87 routines of arm64 are judged at the sites that call them, their registers their own (`:scratch`) | as routines by themselves | they are written into each function that uses them (`epilogue!`) |
+| CRS23-A9-B15 | an executable's division of more than 64 bits is judged at one of its points in 6, of 1,024 bits in 24 | all of them | its routine goes bit by bit, 300,000 instructions at 1,024 bits |
+| CRS23-A9-B16 | the x87's state between two operations is empty, its control word any and kept | only Linux's word | a template that sets a word must put back the one it found |
 
 ### 48.7 The sample and the whole
 
