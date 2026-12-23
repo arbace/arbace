@@ -1917,3 +1917,14 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The generator writes nothing whose result MLIR leaves open:** divisors, shifts and conversions stay in range; the sign of a zero from `maxnumf` and of a NaN in `copysign` is fixed before use. mliri answers silently where MLIR leaves the result open (a shift by the width gives 0), so these guards are the only defence; the reviewer checked them over 13,000 operations with a checker of their own.
 - **The kept check:** one module that shows the cured fault, 14 s in `core-mlir-flat`, with a fault planted on each of the three routes.
 - **Owed for the final proofs:** `core-mlir-flat` whole and `core-mlir-native`'s sample.
+
+## 2026-12-23 10:49 UTC: C's signals and waits as Linux has them (crt-signals-1223, leftovers' rows 3 and 4)
+
+- **A signal reaches its thread.** A signal sent to another thread ran its handler on the sender, and the target's blocked read slept on. Now the target is woken and runs the handler itself.
+- **Waiting works:** `sigwait`, `sigtimedwait`, `sigsuspend`, `pause`, `setitimer` and `alarm`, which had answered "no such call" or never fired. A blocked call is interrupted with EINTR or taken up again as `SA_RESTART` says; a loop that makes no call is reached too.
+- **Linux's two queues:** a signal for the process and one for a thread are kept apart, the thread's own first; both are delivered, each with its `si_code`.
+- **`SA_RESETHAND` leaves the flags as they were,** and of two children that have ended, `waitpid(-1)` takes the elder: it had been random.
+- **Every rule was asked of Linux first:** 24 new programs, each run with gcc 15.2 on this host at two levels, three times. Two of our own rules were wrong and were corrected by them. The interpreter and the compiled lane give the same answers on arm64 and amd64 (27 of 27 here).
+- **Three readings** found 12 faults on the way; all are cured, each with a row that failed first and a mutant.
+- **A named limit:** two children that end in the same moment while both are being waited for may be taken in either order.
+- **Owed for the final proofs:** the C crop's essential run ahead of time, and every key built from the C runtime.
