@@ -1057,7 +1057,24 @@
     (cond (Double/isNaN v) 0N (= v Double/POSITIVE_INFINITY) hi (= v Double/NEGATIVE_INFINITY) lo
           :else (max lo (min hi (bigint (.toBigInteger (java.math.BigDecimal. v))))))))
 
-(declare inherent-const-defs)
+(declare inherent-const-defs eval-int*)
+
+(defn- variant-discr
+  "rust-traits-2-1223: the discriminant of the crate's unit variant the path X names (`[u8; Kind::Count as usize]`): its own expression's value,
+  else the one before it and 1; nil for anything else, and for an expression with no value here"
+  [x]
+  (case (:kind x)
+    (:paren :group) (variant-discr (:expr x))
+    :path (let [r (when (> (count (:segs (:path x))) 0) (try (res-def (:path x)) (catch Throwable _ nil)))]
+            (when (and (= :local (first r)) (= "Ctor(Variant, Const)" (str (nth r 2 nil))) (< (long *const-depth*) 16))
+              ;; (the resolution's definition is the variant, or its constructor within it)
+              (let [d (def-of (second r)) v (if (= "Variant" (:kind d)) (:id d) (:parent d)) e (:parent (def-of v))]
+                (binding [*const-depth* (inc (long *const-depth*)) *scope* (scope-of e) *module* (module-of e) *body* nil *int-ty* nil *int-place* false]
+                  (loop [ds (filter #(and (= e (:parent %)) (= "Variant" (:kind %))) @*defs*) prev -1N]
+                    (when-let [d (first ds)]
+                      (when-some [n (if-let [q (:disr (:node d))] (eval-int* q) (inc prev))]
+                        (if (= v (:id d)) n (recur (rest ds) (bigint n))))))))))
+    nil))
 
 (defn- base-type-def
   "rust-diff-1223: the res-def of the type that PATH names before its last segment (`S::N`, `a::b::S::N`), resolution's at the path's place (a block's own S before the
@@ -1235,7 +1252,7 @@
     ;; a cast to an integer type, `.ilog10()` of a positive one, and an integer type's MAX and MIN
     ;; (a cast's operand is typed alone, its unsuffixed literals i32; a literal's own value the cast's)
     :cast (let [t (prim-int-name (:ty x)) f (float-lit (:expr x))
-                v (when-not f (binding [*int-ty* nil *int-place* true] (eval-int* (:expr x))))]
+                v (when-not f (or (variant-discr (:expr x)) (binding [*int-ty* nil *int-place* true] (eval-int* (:expr x)))))]
             (cond (and f t) (float->int t f) (and v t) (int-wrap t v)))
     :method (let [m (str (:ident (:seg x)))]
               (cond
