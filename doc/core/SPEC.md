@@ -4397,11 +4397,59 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   `move` through its bars: b40 `||`, b41 `move ||`, b42 two captured, `x` first; n5, n8, n9). b43 (nested labeled blocks,
   a break out of both, `break value`) ready. Each probe's `// expect:` line is rustc's answer (b41 and b42 are n8's and n9's
   shapes in a no_std frame, their places by the same rule).
+- **E0428 and its kin, the names given twice** (rust-dup-1222, 2026-12-22; reviews of 768b, 864 round 15, k2-review-1221 and
+  c2r-ctor-1222 each found by hand a text of c2r's with two items of one name that every judge passed and rustc refuses).
+  arbace.rust.front.resolve kept the first binding of a name silently (`define!`); it now records every declaration beside it
+  and refuses the second, with rustc's code, words and place. One mechanism, a scope's names seen; the rules are rustc 1.99.1's
+  (rust-lang/rust at 58cf8f9c35b355199727627d07ae34a4e2846d67; rustc_resolve's build_reduced_graph.rs, imports.rs
+  try_plant_decl_into_local_module, diagnostics/impls.rs report_conflict, late.rs with_generic_param_rib, fresh_binding and
+  try_resolve_as_non_binding; rustc_hir_analysis' collect.rs and coherence/inherent_impls_overlap.rs):
+  **a module's, a block's, an enum's and a trait's declarations**, the type, value and macro namespaces apart, foreign items
+  their module's: item against item E0428, import against import E0252, import against item E0255, an extern crate against an
+  import E0254, against an extern crate E0259, against an item E0260; **a list of generic parameters**, and an associated item's
+  against its impl's or trait's, E0403; **a parameter list's bindings** E0415 (a function without a body binds nothing), **a
+  pattern's** E0416 (an or-pattern's alternatives bind the same names); **fields** E0124; **an impl's items** E0201 (a trait's)
+  and E0592 (one inherent impl's); and **a binding over a static, a constant or a constructor** E0530. Legal and left alone: `_`,
+  textually scoped macro_rules!, an item over a glob import, a `macro` item's hygienic items, macro_rules! locals of another
+  context, a private constructor beside its type's import, a name of another module's, a derive's own names, an item with
+  #[test], #[bench] or #[test_case] (dropped by the expansion, as rustc's outside a test build).
+  **A false refusal is the worse side:** the check says nothing where it does not decide what a name is. It asks one question of
+  its own (`seen-from`: what a module sees of another by each item's, import's and glob's visibility), answered by an item,
+  by nothing, or by :unsure: a hygienic name, a `pub(in path)` not followed, globs that differ (two things of one name: where
+  every module has its own before any macro is expanded, the first glob's, as rustc takes it for `ref s`, `mut s` and `s @ _`;
+  a plain `s` is its E0659). A binding is looked for in its
+  blocks, its module and the std prelude, never in the crate's root from another module (`scope-value`; the pattern's
+  resolution too); a name an import brings is declared once every import is resolved, and only if surely seen; a name from a std
+  macro's or a derive's text says nothing; where a `macro` item's body calls or defines a macro, every macro's name of the crate
+  is taken as hygienic.
+  **The edition** (review R1): a `use` path of edition 2015 starts at the crate's root, one of 2018 on in its own scope (`own-name`,
+  `root-get`); the resolver takes the edition from its caller, else from the prelude the crate's injected `use` names.
+  **A path's names** (the review's older faults): a glob brings only what its module may see, no wider than the glob; the injected
+  `extern crate std` is no item of the root from 2018 on, so `mod std` there is the root's; `use u8 as byte` names the builtin type;
+  `super` in a module of a block is the module around the block, and such a module's imports are resolved. A library's file
+  alone (*crate-path*) keeps the older reading of globs, its names' visibility not asked. The program is refused in build-check's with-program, before
+  lowering: `E0428: the name `f` is defined multiple times --> FILE:L:C (the value namespace of this module; first at L:C)`,
+  `(and N more)`; c2r's judges give it the verdict `refused`. **The judge:** `bin/rust-front dup-check`, test/rust/front/dup/*.rs
+  against their `//~ CODE` annotations, legal.rs accepted, programs-accepted.rs (small programs, a crate each from a `//# NAME`
+  line on: what must be accepted) and programs-refused.rs (the other side), and programs-resolved.rs, every path's resolution in it rustc's (its `//= ` lines, tools/rsdump's
+  --resolve), in rust-front essential; `--rustc` (the oracle tier) holds the errors'
+  places and words to rustc's. b45 and b46 (c2r_mutability_controls) are the route's.
+  **Decisions (not ruled; the recommended options, built):** (a) the check in the resolver, always on in with-program, not only in
+  a run with no record: a record is of a program rustc accepted, so a refusal there is a fault of the check and must be seen;
+  the library's own modules (core-check, alloc-check) are not checked, as by the other checks. (b) E0530 with them, though it is
+  no name given twice: 768b's M2 was of this kind and the resolution it needs is at hand. (c) **Left**, each named: one name in
+  two inherent impls of one type (E0592 across impls: needs the impls' overlap), a lifetime parameter shadowing an outer one
+  (E0496) and a `for<'a, 'a>` binder's, a binding missing in an alternative (E0408), a macro import against a #[macro_export]
+  macro (E0255), the injected `extern crate std` of edition 2015 (E0260), a glob import's ambiguity (E0659), and two exported
+  symbols of one name (`no_mangle`, `export_name`: rustc's codegen and the linker), a trait alias, a binding in a std macro's text
+  over a static (`assert_eq!` with a `static left_val`, E0530), a binding in a `macro` item's text over a static of its
+  definition's (E0530), and a `ref`, `mut` or `@` binding over two differing globs where the first reaches its static through another
+  import, a macro's text, a derive or an item with an attribute (E0530).
 
 **The judges, a program at a time, in order (K2-Q1, taken):**
 1. the structured unit raised and its judges (§11.5) pass;
 2. c2r's Rust forms printed by repr/rust's printer, read back, printed again: the same bytes;
-3. **rust-front's front** accepts the text: expanded, resolved, lowered, collected, typechecked, its unsafety checked (E0133,
+3. **rust-front's front** accepts the text: expanded, resolved (a name given twice refused: rust-dup-1222), lowered, collected, typechecked, its unsafety checked (E0133,
    unsafe_op_in_unsafe_fn denied: queue 827's verdict `unsafety`), its types compared (E0308 and its kin: queue 875's verdict
    `types`), its places' mutability checked (E0596 and E0594: item 312), its bindings' initialization (E0381: item 424) and built to MIR with no error
    (goi's checker's counterpart in CR4b; there is no borrow checker, §15.2, but item 312's mutability check and item 424's initialization check), and each `#[repr(C)]` type's layout by rust-front's
@@ -4509,6 +4557,235 @@ enumeration as its type); `wrap-n`: `wrap-bits`; `fold-int`: the same for + - *,
 `consumers`: `uses`; `label-of`; `case-pats`' cases: `own-cases`; `vla-type?`: `vm-type?`; census's `walk`, `form-head` and
 `census`, cgo's `nbit-uses!`: cfacts', the names kept for them then deleted.
 
+#### 15.7.1 The pointer parameters, for the reference rungs (K2-Q8 (a); cfacts-1222, 2026-12-22)
+
+`arbace.kernel.cfacts/pointer-params` answers, for each named pointer parameter of each function of a raised unit (not of the
+functions nested in one, nor of a parameter without a name, which the function cannot use), what the function does with it, what
+every call of the unit gives it, and one shape or the first cause that forbids one. No address of C becomes a reference by it
+anywhere else: a pointer in a local, a structure or a static stays what it is. Nothing is printed from it yet.
+
+**The interface**, which c2r and cgo read: `(pointer-params UNIT)` or `(pointer-params UNIT OPTIONS)`.
+- UNIT is `cstruct/raise`'s value, `{:forms [...]}`, before a printer changes it (the answers name operations by their `:id`). It is
+  computed once a unit, after the raise and before the first function is printed; it binds what it needs of `*ctx*` itself and keeps
+  nothing.
+- OPTIONS: `:whole?` true when the unit holds every part of the program but its libc, so that an external function is called by the
+  unit's calls alone: cgo's program and c2r's with a `main`. Left out for a unit that is one of several (a kernel's object, a
+  library): then only its static functions can have a shape. `:reserved?`, a predicate on a name: the external functions that
+  something outside may call all the same; the default is the builder's list of library names, and a printer that links a libc
+  passes that libc's names. `:decline`, a function of `{:fn :key :i :name :t}`: a word why the printer cannot print a shape for that
+  parameter (its type tier, a rung it has not built), or nil. A declined parameter has the cause `:declined`, and every parameter
+  passed to it or given from it loses its shape in the same fixpoint: so a printer that leaves a function on another rung declines
+  that function's parameters and asks again, never mixes the answers by hand.
+- The result is a vector, a map a named pointer parameter, in the text's order: `:fn` (the name), `:key` (`static-key`'s: the name,
+  or `[TU NAME]` for a static function, TU the `:c.tu` of its unit.tu), `:i` (its place among all the parameters, from 0, those
+  without a name counted: a call's operand), `:name`, `:t` (the C type); `:shape`, or `:cause [KIND DETAIL ...]`, never both;
+  `:borrow [KIND DETAIL ...]` beside a shape or absent; `:null`, `:write`, `:elems` (booleans); `:length {:param I :name N}`, with
+  `:inclusive true` for `<=`, or absent; `:least` with `:elems`; `:uses` and `:gives` for the counts; and `:calls`, a map a call:
+  `:caller` (a key), `:op` (the core.call's `:id`; the argument is its operand `:i`), `:from` where the argument points.
+- `:from` is `{:null true}`, `{:unknown WHY}` (only under a cause), or `{:root :path :pos :n}`: element `:pos` (`{:c N}`, or `{:var
+  true ..}`, which says only that it varies: a printer prints the index from the argument's own operations) of the `:n` elements (a
+  number; `:param`, as many as the caller's own; `:text`, a literal's with its zero; `:vla`; nil, unknown) at `:path` in `:root`,
+  one of `[:auto K]` (a local or a parameter's own variable), `[:object K]` (static storage), `[:param KEY I]` (the caller's own
+  pointer parameter), `[:string V]`, `[:temp V]` (a compound literal). `:n` 1 with `:pos` 0 is one object. `:path` is pairs,
+  outermost first: `[POS N]`, the element of N the step starts at, then `[:m NAME UNION ALIGN]`, a member (UNION whether of a union,
+  ALIGN its structure's alignment; NAME a number, its place among the members, for a member without a name, which C's text passes
+  over in silence), or `[:arr]`, an array's elements. In `:root`, a local's K is `[TU ID]`, a parameter's `[KEY :param NAME]`; an
+  object with linkage has one K whatever scope declares it and whatever other name it has (an asm label, an alias): its name, or
+  `[TU NAME]` for a static one.
+
+**What an answer promises.** Each statement below reads: *for every call of this function, in any execution of the program with
+defined behaviour* (C23's, or GNU C's where gcc defines it), and says nothing of any other execution, nothing of a call that is not
+made, and nothing beyond its words. *Other threads and signal handlers are part of that execution.* An access to a shared object,
+one volatile or `_Atomic`, a structure or an array with such a part, or a pointer such on an arrow's way, counts as a call of code
+the unit does not show: another thread may wait for it and then use what the pointer points at. So do the builtins `__atomic_*` and
+`__sync_*`, to which C11's generic functions expand, a fence, an asm statement, and every call of a function outside the unit (a
+lock's); so do the kernel's READ_ONCE and WRITE_ONCE, accesses through a pointer to volatile. The rule asks the type alone: a
+volatile local counts too. A shape is claimed only from the forms the analysis knows; every other form is a cause. So a cause says
+that a shape is not known, not that none would do.
+
+**The shapes** (`ptr-shapes`, closed). Each promises that the unit's calls are all the calls, so that the signature may change with
+them; that the pointer is not kept, compared, returned, turned into another type or handed to code the unit does not hold; and that
+every call shows the object it gives.
+
+| shape | Rust | Go | promises beside that | broken by |
+|---|---|---|---|---|
+| `:unused` | dropped, or `*const T` | dropped | neither the body nor the types of the parameters read it | a use, one in a parameter's type (`int a[*p]`) |
+| `:ref` | `&T` | `*T` | only the element pointed at is read, and it is there: the call names it, or the function reads it on entry whatever happens | a write, an index, one past the end |
+| `:ref-mut` | `&mut T` | `*T` | the same, read or written | an index |
+| `:out` | a result, or `&mut T` | a result | its first use stores the whole object, on every way to a return, so it reads only what it wrote; once it has stored, the function leaves by a return alone (nothing after the store may exit, jump out or run code the unit does not show); not indexed, passed on or null; `:borrow` absent | a read or a branch before the store, null, a call after it that may not come back |
+| `:slice` | `&[T]` | `[]T` | elements at indices not negative are read; the call's object has a known length | a pointer into the middle with an index that may be negative, a row of a two-dimensional array, an array of unknown length |
+| `:slice-mut` | `&mut [T]` | `[]T` | the same, read or written | the same |
+
+With a shape: **`:null`** when a call may give null (Rust's `Option`, Go's nil). A function that tests a parameter without `:null`
+tests what is never null: the test is constant. A weak object's address, which may be null, is no source a shape is given for.
+**`:length`** is an upper bound of the indices used, no more: every index of the parameter that is no constant, the function's own
+or of a function it passes the pointer to, is below the integer parameter named (`:inclusive`, at most it), as C compares the two.
+It is a hint. It gives no right to drop a parameter or a check: the object may have more elements than that or fewer, and no index
+may be used at all. **`:least`** is one more than the greatest constant index the function's text has, on any way through it: a call
+that does not go there may give fewer elements, so it is nothing to assert. **The slice's length is the call's**, the object's own
+(`a[k..]`), never `:length` or `:least`.
+
+**`:borrow`** stands beside a shape when Rust's borrow is forbidden though Go's pointer or slice is right: `:two-names` (two
+arguments of one call may name bytes of one object and one of them is written; not two that part at two members of one structure
+with no union above, and two elements of one array are taken to), `:address-kept` (the object's address is kept elsewhere: stored,
+returned, handed out, named by an asm text; or the object is of a named section, which the linker's names of its ends reach, or is
+not defined in the unit, libc's `environ`, or external in a part of a program), `:named-by-callee` (the function or one it may reach
+names the static object itself: any use against a `&mut`, a write against a `&`; a call of code the unit does not show, a builtin
+not known to be quiet among it, reaches every function whose address is taken, whose attributes let others call it, a destructor's,
+or that holds nested ones). **Its absence says nothing of two threads that use two parts of one object**: C defines that with no
+shared access between them, and it breaks Rust's rule for a `&mut T` or a `&mut [T]` of the whole in one thread while the other uses
+another member or element, and for a `&T` or a `&[T]` while the other writes one; what such a Rust program does is not defined. A
+printer to Rust declines (`:decline`) the parameters of a unit whose functions may run in two threads, and a unit that is a part of a
+program may have its threads started elsewhere. Go's shapes ask nothing of it.
+
+**The causes** (`ptr-causes`, closed; one is given, the groups in this order): the printer's `:declined`; `:analysis-failed` with
+the message, a fault of the analysis inside this function, the others answered all the same (the check requires none); the target's
+type (`:function-pointer`, `:void-target`, `:incomplete-target`, `:variable-size`, `:volatile`, `_Atomic` too); who calls the
+function (`:nested-functions`, `:main`, `:defined-twice`, `:variadic`, `:unprototyped`, `:symbol-attribute` (weak, alias,
+constructor, used ..., an asm label, on any declaration of the function the unit holds: before the definition, after it, in a
+block), `:external`, `:library-name` (a name libc's own code or a builtin may call), `:address-taken`, `:call-unseen`); what the
+function does (`:reassigned`, `:own-address`, `:use-unseen`, `:retyped`, `:to-integer`, `:joined` (a conditional's or a comma's
+value), `:compared`, `:difference`, `:pass-indirect`, `:pass-builtin`, `:stored`, `:copied` (into a local), `:returned`, `:flexible`
+(a trailing array read past its structure), `:before-start`, `:may-go-back`, `:passed-out`, `:passed-to`, `:other`); what a call
+gives (`:source` with why it is unknown, `:weak-object` among them, `:from-parameter`, `:misaligned`, `:constant-object`,
+`:length-unknown`, `:row-of-array`, `:past-end`). Of what the function does by itself (`:reassigned` to `:may-go-back`) the first in
+this order is given; of its passes (`:passed-out`, `:passed-to`) and of its calls, the text's first. A cause that rests on another
+parameter's (`:passed-to`, `:from-parameter`) is found a turn after that one, so one that stands alone may be given before it.
+
+**A call the unit shows no operation for.** `sizeof(int[f(p)])` is one `core.query` whose data hold the call; so do an `alignof`, a
+cast's or a local's variably modified type, a cleanup attribute and an asm operand. A function named in an operation's data is
+`:call-unseen` and a parameter named there `:use-unseen`, by the names the checker resolved there (`:c.sub`), and again by cstruct's
+`evaluated-leaves`, the calls C evaluates there; a name only a text holds (asm, an alias's string, another declaration's asm label,
+`#pragma weak`) is read out of the text. Both lose shapes, neither is wrong. And a function whose data hold a function's name, a
+shared object's or a call counts as running unknown code itself, at no known point.
+
+**What is read of each operation** (`ptr-dialect`; cstruct's §11 dialect whole). Operands and regions are operations of their own;
+what an operation holds beside them, in its data, is read as this table says. Of every operation, whatever its row: the names the
+checker resolved in its data (an expression statement's wrapper and a binding vector's metadata too) are uses, and a call or a
+shared object among them unknown code. An operation not in the table is unknown code, its result an unknown source, a pointer in it
+`:other`. The check holds the table to cstruct's text: an operation made there and missing here, or here alone, fails.
+
+| operation | what is read |
+|---|---|
+| `unit.defn`, `place.param` | the name, linkage and attributes of every declaration; the parameters' types: a name in one is a use of it (`int a[(*p)++]`), a call or a shared object there is unknown code |
+| `place.local` | the object; its variable array sizes are regions, what its other types hold is data (below); an asm label's words |
+| `place.init`, `flat.store`, `flat.update` | operand 0 written, operand 1 stored; the update's operator and step from the data, for an index; a shared object: unknown code |
+| `flat.load` | a read; a shared object: unknown code |
+| `place.ref` | the object or function its entry names, one identity whatever the name; its type, an array's as its initializer completes it (`a[] = {1, 2}` is `int[2]`), but not a flexible member's |
+| `place.member` | one member, the checker's; those without a name on the way are steps |
+| `place.arrow` | **every member of the chain**, in the data from 2 on (`p->a->b` is one operation): an array member is gone through inside the structure, a pointer member is a read of the structure there and all after it stands in an unknown object; one that is shared, unknown code |
+| `place.index`, `flat.offset` | both operands, the index by its closed set of forms; the operator's sign |
+| `flat.addr`, `flat.decay`, `flat.deref` | the same place; an array's length from its type |
+| `flat.string` | an object of its own, not to be written |
+| `place.compound-lit` | an object of its own at each evaluation, `constexpr` or not; C23's `(static T){..}`, `thread_local` too, is one object at every evaluation, which a recursion gives twice: `:source :static-literal`. `register` gives no address; a literal at file scope is static without the word, and a call meets it only through a pointer read from memory (`:loaded`). Each operand `:stored` |
+| `core.init-list` | each operand `:stored`; its designators are constants |
+| `flat.ptr-diff`, `num.cmp`, `num.not` | `:difference`, `:compared`; against null, a null test |
+| `num.conv`, `num.bit-cast` | followed when the target's type stays, else `:retyped`, `:to-integer`; the type's own expressions are data |
+| `num.arith`, `num.unary`, `num.part` | values; a part of a complex number is a place in it |
+| `core.lit`, `core.enum-ref`, `core.label-addr` | constants |
+| `core.call` | the callee by the checker's entry; each argument a pass; what the callee may reach |
+| `core.builtin` | by its name: a closed list is quiet, every other unknown code; an argument is `:pass-builtin`; under some no read is certain |
+| `core.call-indirect`, `mach.asm`, `core.form` | unknown code; asm's operands and text, and a form kept as C's, by every name in them: a use of each |
+| `core.va-arg`, `core.hint` | an unknown source; va-arg's operand is a use (`:other`), as an attribute's or an assumption's names are |
+| `core.query`, `core.generic` | an operand of constant value is not evaluated; every branch of a generic is taken as evaluated, though C takes one |
+| `core.return` | `:returned`; a void expression returned stands before it as operations |
+| `scf.if`, `scf.elvis`, `scf.comma`, `scf.stmt-expr`, `scf.and`, `scf.or`, `scf.yield` | a pointer yielded is `:joined`, a condition's a null test; nothing in a region is certain to run |
+| `scf.for`, `scf.scope` | init, condition, step and body apart (the guards); a statement's own value is thrown away |
+| `scf.switch`, `scf.case`, `scf.default`, `cf.label`, `cf.br`, `cf.indirect-br`, `scf.break`, `scf.continue` | ends of the straight line; a label or a case in a loop: its condition says nothing of the body |
+| `scf.cleanup` | unknown code at every way out |
+| `unit.var` | the object; its initializer's operations as a function's |
+| `unit.declare`, `unit.directive`, `unit.group`, `unit.static-assert`, `type.tag`, `type.typedef` | the attributes, labels and names in them; what a type in them evaluates, as data |
+
+**An index known not negative** (a call gives the middle of an array: `:may-go-back` else) is one of a closed set. A constant, each
+conversion C makes applied to it. A value of an unsigned type. An automatic object whose every definition is such a constant or a
+step up (`i++`, `i += c`, c positive, the object of int's rank or more and the addition in a signed type no wider than it, so that C
+has no wrap), whose address is not taken and which no asm operand or type's size may set; a parameter is none, its first value being
+the caller's. Or an object its loop's condition keeps so. **A condition holds in a loop's body** when the loop is a `for` or a
+`while` whose condition sets nothing and calls nothing, the comparison is it or a conjunct of its `&&`, no label or case lets a jump
+into the loop, both sides are compared at their own values (no conversion that changes one), and the object is set neither in the
+condition nor in the body.
+
+**A value no operation takes** is thrown away in a statement; elsewhere it is a use (`:joined`): a statement expression that begins
+with a declaration gives its last value with no operation to show it.
+
+**How it is found.** The needs (written, indexed) rise from the uses through the calls, a least fixpoint; null and the middle of an
+array descend from the calls, another; the causes are the greatest fixpoint, every parameter shaped until a cause, a callee's
+parameter without a shape, or a caller's. The borrow is a second run over the first's answer. A consumer the flow does not know is
+`:other`, never dropped.
+
+*Limits.* Undefined behaviour is not guarded: an index past an array (an unsigned one past every object's size, `(size_t) -1`,
+among them: a constant so is `:may-go-back`, a computed one is taken as in the object), and a race: two threads, or a function
+and a handler, that use one object, one of them writing, with no shared access, fence, lock or other call of unshown code
+between the uses in the function. Two threads on two parts of one object are no race, and no `:borrow` tells of them (above,
+PP5). A program that defines a library function whose name is not in the builder's list (its own `qsort`) and whose libc calls
+it needs `:reserved?` given; a raiser that links musl has musl's names and must pass them. The type is not judged: a union, a
+bit-field's structure or a wide type is the raiser's tier to refuse.
+
+*Choices (cfacts-1222's, not ruled).* **PP1, Rust's demands apart.** (a) One answer for both languages, the stricter; (b) the shape
+with `:borrow` beside it. *Recommended and built: (b)*: Go loses nothing to Rust's aliasing. **PP2, the slice's length.** (a) The
+length parameter; (b) the object the call gives. *Recommended and built: (b)*, above. **PP3, a pointer the call reads from memory**
+(a heap's, a structure's member). (a) Forbidden (`:source`); (b) a reference made of the raw pointer in an `unsafe` block at the
+call when the function reads through it on entry. *Recommended and built: (a)*, (b) being the slice after the next: it needs the
+heap's exclusivity, which nothing here proves. **PP4, a reference to an element that may be one past the end** (`f(a + n)`): (a)
+forbidden unless the function reads or writes it on entry; (b) allowed, the target's own bounds check stopping where C passes.
+*Recommended and built: (a).* **PP5, two threads on two parts of one object.** (a) `:borrow` does not tell, this section says so and
+a printer to Rust declines units that may run in two threads; (b) a `:borrow` for every object that a function of taken address may
+reach, which programs without threads would pay for. *Recommended and built: (a).*
+
+**The check**: `bin/core-kernel cfacts` (test/core/cfacts.ae; the gate's core-kernel-cfacts). cfacts-ptr-params.c, each parameter
+with its answer beside it; cfacts-ptr-rungs.c, the shapes of rungs-by-hand-1222 (eight C programs whose Rust and Go were written by
+hand and run), each with the shape the hand-written form uses, or the cause that keeps it from that shape today; cfacts-ptr-twice.c,
+raised as two units; and test/core/kernel/cfacts-review, the programs of the non-author's review of 2026-12-22 with those added in
+answer, each true to its own `main`, their answers in test/core/cfacts-review.edn. The analysis may fail on no function of them.
+Then a mutant a cause and a rule: turned off, it changes the rows that name it and no other but one resting on it. `bin/core-kernel
+cfacts --mutants` (ten minutes, by hand, not the gate's): each change of the analysis's text in test/core/cfacts-mutants.edn
+changes an answer of these programs.
+
+**The printing, planned** (the reference rungs; c2r after step 3, cgo beside it).
+
+*The function.* `:ref` `*p`, `p->m` as they are; `:slice` `p[i]`, `*p` as `p[0]`, `p + k` passed on as the slice from k; `:out` a
+local of the target's type, returned (a tuple, Go's several results, when the function has a result or a second `:out`); `:null`
+tested with `is_none()` or `== nil`, and read through `unwrap()`, `as_deref_mut().unwrap()` for a `&mut` read twice: C's null there
+is undefined, ci's a fault.
+
+*The call*, by the parameter's shape and `:from`:
+
+| `:from` | Rust, `:ref` / `:ref-mut` | Rust, `:slice` / `:slice-mut` | Go, `:ref` / `:ref-mut` | Go, `:slice` / `:slice-mut` |
+|---|---|---|---|---|
+| one object (`:n` 1, `:pos` 0) | `&x`, `&q.a` / `&mut x`, `&mut q.a` | `std::slice::from_ref(&x)` / `from_mut(&mut x)` | `&x`, `&q.a` | the object declared as an array of one, `x[:]` |
+| element k of an array | `&a[k]` / `&mut a[k]` | `&a[k..]` / `&mut a[k..]` | `&a[k]` | `a[k:]` |
+| the caller's `:ref` | `p` / `&mut *p` | never at `:path` [] (what indexes it makes the caller's a slice) | `p` | never at `:path` [] |
+| the array the caller's `:ref` points at (`int (*q)[3]`, `*q`) | `&q[k]` / `&mut q[k]` | `&q[k..]` / `&mut q[k..]` | `&q[k]` | `q[k:]` |
+| the caller's with `:null` | `p` / `p.as_deref_mut()`, both sides `Option` | the same | `p` | `p` |
+| the caller's `:slice` | `&p[k]` / `&mut p[k]` | `&p[k..]` / `&mut p[k..]` | `&p[k]` | `p[k:]` |
+| a member of what the caller's points at | `&p.m` / `&mut p.m` | `&p.m[k..]` / `&mut p.m[k..]` | `&p.m` | `p.m[k:]` |
+| a string literal | `&S[k]` / none (`:constant-object`) | `&S[k..]`, S its bytes with the zero | `&s[k]`, s a variable of its bytes | `s[k:]` |
+| null | `None`, every other argument in `Some(..)` | the same | `nil` | `nil` |
+
+`:out`: the place evaluated where C evaluates the argument, and the value stored before the function's own result is: `x = f(&x)`
+leaves the result in x, so it is `(o, r) = f(); x = o; x = r`. `:unused`: the argument dropped, evaluated still if it has an effect.
+
+*What Rust's borrow asks beside that.* `:borrow` absent. An argument that reads or writes the borrowed object is computed into a
+temporary first (`f(&mut x, x + 1)` is E0503; C leaves the order open, c2r's is ci's). Two members of one structure are two borrows
+of two places. The caller's own `&mut` is passed on as a reborrow, so that it lives after the call. An object of static storage is
+`unsafe { &mut *addr_of_mut!(X) }` or `&*addr_of!(X)`, the absence of `:named-by-callee`, `:address-kept` and `:two-names` together
+being the promise that the callee reaches it by no other way while it runs. They promise nothing of another thread that uses another
+part of the object meanwhile (`:borrow`, above): no reference of any shape, `&T` and the slices too, is printed in a unit whose
+functions may run in two threads. An object C declares without a value is given a zero
+first (E0381), or is `:out`'s result. A parameter whose `:borrow` is `:two-names` alone may be `&Cell<T>`, as the hand-written swap
+is: a rung of its own, not of this slice.
+
+*What Go asks.* The object must be a Go variable, so an object whose address also reaches crt memory (a parameter without a shape, a
+builtin) keeps its P1 place, and the printer declines the parameters it is given to: the object's rung and the parameter's are
+decided together, by asking again with `:decline` until nothing more is declined. `k` equal to the length is a legal empty slice;
+past it Go panics where C was undefined. A `*T` and a slice share memory, so `:borrow` is not read but for `:out`, which has none.
+
+*In order*: (1) c2r's `:ref`, `:ref-mut` and `:unused`, every other shape declined; (2) the slices; (3) `:out` as a result, last,
+for it changes the function's type and every return; cgo the same three. The control of each: the program of cfacts-ptr-rungs.c
+printed, compiled and run equal to ci's, and the same with one row's cause turned off refused by the compiler or by the run. The
+length parameter stays in the first printing. (4) Then the widenings, in the order of the counts: a local copy (`:copied`), a
+parameter stepped along (`:reassigned`, `:returned`, `:compared`: a slice and an index, as rungs-by-hand's 2, 7 and 8), the memory
+builtins and libc's functions that keep nothing (`:passed-out`, `:pass-builtin`), PP3 (b) for the heap (3 and 4).
 ### 15.8 The proof and the sample
 
 - **The sample of slice 2** is CR4b's `test/core/kernel/cgo-sample.txt` (c-sample.c, cstruct-cases.c by path, and the 23
