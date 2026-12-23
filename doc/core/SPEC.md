@@ -2517,7 +2517,7 @@ the va_list's 24 bytes (ee.Interpreter.test-interp-variable-arguments's run).
 
 **Known limits, not fixed here.** A float's signaling NaN stays signaling in ci's widened float since op-fcv-1223 (crt's
 F32ToF64 and F64ToF32, the store as f32 among them), so `is.fpclass` on a float sees it as LLVM does (llvm-direct-cures-1223
-corrects this sentence, which said it was quieted; llvm-misc.ll's row holds it, §59); no corpus module asks it
+corrects this sentence, which said it was quieted; llvm-intrin.ll's rows hold it, §59); no corpus module asks it
 (cpp.runtime.library asks 504, the finite classes). An alias has its function's address on both paths since C's link takes an
 alias for its target (item 281, doc/c/SPEC.md; the emission hands it `:alias`), as gcc and LLVM do; before it had an id of its own,
 and llvm-misc.ll, written then, does not compare them.
@@ -36203,14 +36203,16 @@ are built as recommended, not ruled by the user.
   quiet): false since op-fcv-1223, and the sentence is corrected. llubi 23.1.5 and the emission, on ci and the evaluator, agree on
   a float sNaN by bitcast from i32 0x7fa00000, by a load, as a constant argument, through a function's argument, fneg, fabs,
   select, phi, an alloca's store and load and copysign, and on a double's, each asked masks 1, 2 and 3; crt's F32ToF64 and
-  F64ToF32 and the flat road's `fst` f32 (fround) keep a NaN signaling. llvm-misc.ll holds it now (masks 1, 2 and 3 through a
-  load, an argument and a select), its control `fpclass-quiets` (the float stored through crt's FConv32, the old quieting store).
-  Two side findings, cured: LLVM 23 prints a NaN constant by its payload, `+snan(0x200000)` and `+nan(0x1)` (the fraction less
-  the quiet bit), which fp-bits refused (direct/float); it reads them now, a float's as the double ci holds it, and
-  `llvm-fp-spell.ll` holds them with `+qnan`, `-qnan`, `+inf` and `-inf` by their bits on all three roads. And the composed
-  path wrote a float NaN constant as a double's `__builtin_nans` converted to float, which quiets it (the bar named it, "bytes
-  unread", the direct emission's image right); arbace.cpp.lower's fp-lit writes it as the float's own builtin with its payload
-  (llvm-misc.ll's global, quieted at the base: `(float)__builtin_nans("0x4000000000000")`, now `__builtin_nansf("0x200000")`).
+  F64ToF32 and the flat road's `fst` f32 (fround) keep a NaN signaling. llvm-intrin.ll holds it now (each class and union of a
+  float sNaN as a constant argument, by a load and by a select: `f 1 a`), its control `fpclass-quiets` (the float stored through
+  crt's FConv32, the old quieting store); not llvm-misc.ll, whose composed run C's link would refuse (ci implements no
+  `__builtin_issignaling`, the composed path's is.fpclass of masks 1 and 2). Two side findings, cured: LLVM 23 prints a NaN
+  constant by its payload, `+snan(0x200000)` and `+nan(0x1)` (the fraction less the quiet bit), which fp-bits refused
+  (direct/float); it reads them now, a float's as the double ci holds it, and `llvm-fp-spell.ll` holds them with `+qnan`,
+  `-qnan`, `+inf` and `-inf` by their bits on all three roads. And the composed path wrote a float NaN constant as a double's
+  `__builtin_nans` converted to float, which quiets it (the bar named it, "bytes unread", the direct emission's image right);
+  arbace.cpp.lower's fp-lit writes it as the float's own builtin with its payload: llvm-misc.ll's global `@snan`, read back by
+  its bits (`snan 7fa00000`), was `(float)__builtin_nans("0x4000000000000")` at the base, now `__builtin_nansf("0x200000")`.
   The bar's image read a float's bits through the host's conversion, which quiets a signaling NaN, and could not read a NaN's
   negation (C's builder does not fold it): it reads both now, so llvm-misc.ll and llvm-fp-spell.ll pass the bar byte for byte.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
