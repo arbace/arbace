@@ -31776,6 +31776,11 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   of an interpreter's cases was read with the whole loop they share. The two walks above go again only over what a change reaches (`must-walk`).
   Measured on a static -O2 Lua 5.4.4 for amd64 (65,104 instructions, `functions` alone, one run each, a loaded host): places read 1,102,954 to 87,400, 290 s to
   121 s, what is left the first reading of each instruction; the same 959 functions, 223 of them taken.
+  A second round of `functions` (entries grew) keeps the first's decoded instructions (`meanings`), and the walks of x87's stack (`stacked`) and of
+  what a function needs (`flow`) go again only where an answer they asked for has changed (controls `:stack-unreturned`, `:flow-once`). Processor time on
+  the first 100 KB of that text, one run each: the second `functions` 57 to 13 s, `stacked` 32 to 14 s, `summaries` 32 to 27 s, all up to
+  `undefined-summaries` 273 to 191 s. The passes after `functions` are no square of the text: 3.5 to 4.6 times from 48 to 100 KB, where x87 first
+  appears and the calls through a register join the functions into one cycle, and 1.4 to 1.6 times from 100 to 160 KB.
 - **The text's size** (mach-speed-1223, measured, not cut): at the tip, 1.0 to 1.5 KB of text a machine instruction (12 to 18 lines, 10
   to 13 operations; the six of mach-speed's table, 553 to 3,960 instructions); an operation's line is some 100 bytes, of which the
   indentation is 15 to 19%, `:type` 21 to 24% and `:id` 10%, some half of the text (the printer's form, not the lowering's operations),
