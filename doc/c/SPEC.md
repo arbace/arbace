@@ -2915,11 +2915,13 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   `-fabi-compat-version=` other than 13, `-fnew-ttp-matching` and `-fno-new-ttp-matching`, `-fno-implicit-templates`, an `-O`
   level in a program that names `__OPTIMIZE__` or `__NO_INLINE__` (neither side is given an `-O` level, the judge's `-O0` is
   C's rule), `-fno-threadsafe-statics` in a program that starts threads, `-funsigned-bitfields` (a layout, as the table has
-  it), the sanitizers' `-f(no-)sanitize` spellings (as the table has them: a run with no report is not the test the option asks
+  it), the sanitizers' `-f(no-)sanitize` spellings and the rest of the table's instrumentation row (`-fprofile-arcs`,
+  `-ftest-coverage`, `--coverage`, `-fprofile-generate`, ...: a run with no report or profile is not the test the option asks
   for), and the last of `-frange-for-ext-temps` and `-fno-range-for-ext-temps`, or of `-fstrong-eval-order`,
   `-fno-strong-eval-order` and `-fstrong-eval-order=`, when it is not the program's standard's default (range-for temporaries
   extended from C++23, the evaluation order `all` from C++17 and `some` before: c-family/c-opts.cc); one that is the default is
-  taken, left out of ARGS as the default ABI's spellings are. The table's `:cpp` column agrees: those refused
+  taken, left out of ARGS as the default ABI's spellings are. `-Wabi=N` is taken (a warning's): besides its warnings it moves
+  only the default of the ABI compatibility aliases (c-family/c-opts.cc), symbols no program calls. The table's `:cpp` column agrees: those refused
   (`:abi`, `:meaning`, `:link`), `-fstrict-enums`, `-fno-threadsafe-statics`, `-fdelete-null-pointer-checks` and the default ABI's
   spellings taken, `-fconcepts-diagnostics-depth=` a diagnostics' option. An alias whose target takes an argument from it
   (POSARG or NEGARG: `-faligned-new` is `-faligned-new=1`) goes back to the row that names its own spelling, when one does.

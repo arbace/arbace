@@ -26,6 +26,7 @@ cppi_route_modelled() { # cppi_route_modelled ARGS: 0 when every option of ARGS 
 # The allow-list's C++ column says the same of our own route (arbace.repr.c.host/option-rules).
 cppi_run_refusal() { # cppi_run_refusal ARGS PATH: the first refused option's `OPTION: WHY`, nothing when none
   local o p=$2
+  : "${cppi_instr:?cppi_run_refusal: bin/lib/cppi/lists.bash first (cppi_instr)}"
   for o in $1; do
     case $o in
       -fpermissive) echo "$o: g++ makes some errors warnings, and our front end does not know which (the run route judges no warning)"; return ;;
@@ -38,6 +39,9 @@ cppi_run_refusal() { # cppi_run_refusal ARGS PATH: the first refused option's `O
       -frange-for-ext-temps|-fno-range-for-ext-temps) echo "$o: the range-based for's temporaries' lifetime other than the standard's default (on from C++23: c-family/c-opts.cc)"; return ;;
       -fstrong-eval-order|-fno-strong-eval-order|-fstrong-eval-order=*) echo "$o: an evaluation order other than the standard's default (all from C++17, some before: c-family/c-opts.cc)"; return ;;
       -fsanitize*|-fno-sanitize*) echo "$o: instrumentation the program does not call (C's table, :instr): a run with no report is not the test the option asks for"; return ;;
+      *) if [[ $o =~ $cppi_instr ]]; then
+           echo "$o: instrumentation the program does not call, files it does not write (C's table, :instr): a run with no profile is not the test the option asks for"; return
+         fi ;;&
       -fno-threadsafe-statics)
         if grep -q -E '<thread>|<future>|pthread|std::(j?thread|async)' "$p"; then
           echo "$o: local statics initialised without a guard in a program that starts threads"; return

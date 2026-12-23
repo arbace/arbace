@@ -61,6 +61,11 @@ c seosome14.C '// { dg-options "-std=c++14 -fstrong-eval-order=some" }'
 c seosome17.C '// { dg-options "-fstrong-eval-order=some" }'
 c seolast.C '// { dg-options "-fstrong-eval-order=none -fstrong-eval-order" }'
 c san.C '// { dg-options "-fsanitize=undefined -fno-sanitize-recover=undefined -w" }'
+# main's third rulings: C's :instr row's other options, the same class; -Wabi=N taken
+c prof.C '// { dg-options "-fprofile-arcs -ftest-coverage" }'
+c pgen.C '// { dg-options "-fprofile-generate" }'
+c cov.C '// { dg-additional-options "--coverage -fcondition-coverage" }'
+c wabi.C '// { dg-options "-Wabi=11 -fabi-version=0" }'
 want() { # NAME STD ARGS
   local got; got=$(awk -F'\t' -v i="gxx-dg-run/$1" '$1 == i { print $2 "|" $3 }' "$t/gxx.tsv")
   [ "$got" = "$2|$3" ] && ok "run list: $1: $2 [$3]" || no "run list: $1: [$got], want [$2|$3]"
@@ -102,6 +107,10 @@ if ( run_list_gxxdg ) > "$t/gxx.tsv" 2> "$t/gxx.err"; then
   want seosome17.C gnu++17 "-fstrong-eval-order=some "
   want seolast.C gnu++17 ""
   want san.C gnu++17 "-fsanitize=undefined -fno-sanitize-recover=undefined "
+  want prof.C gnu++17 "-fprofile-arcs -ftest-coverage "
+  want pgen.C gnu++17 "-fprofile-generate "
+  want cov.C gnu++17 "--coverage -fcondition-coverage "
+  want wabi.C gnu++17 ""
 else
   no "run list: the planted tree failed: $(cat "$t/gxx.err")"
 fi
@@ -151,6 +160,10 @@ refusal "-fstrong-eval-order=some " "$t/plain.C" '^-fstrong-eval-order=some: '
 refusal "-fno-strong-eval-order " "$t/plain.C" '^-fno-strong-eval-order: '
 refusal "-DX -fsanitize=undefined " "$t/plain.C" '^-fsanitize=undefined: '
 refusal "-fno-sanitize-recover=undefined " "$t/plain.C" '^-fno-sanitize-recover=undefined: '
+refusal "-fprofile-arcs -ftest-coverage " "$t/plain.C" '^-fprofile-arcs: '
+refusal "-ftest-coverage " "$t/plain.C" '^-ftest-coverage: '
+refusal "-fprofile-generate=dir " "$t/plain.C" '^-fprofile-generate=dir: '
+refusal "--coverage " "$t/plain.C" '^--coverage: '
 
 # ---- run-judge: a refused program's row and its class
 mkdir -p "$t/j/gxx-dg-run" "$t/j/files/gxx-dg-run/eh/spec5.C" "$t/j/files/gxx-dg-run/abi/m.C"

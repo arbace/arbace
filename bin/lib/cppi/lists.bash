@@ -53,11 +53,14 @@ cppi_extract() {
 # 20, 0 the latest, a larger one warned of and 20 used) and an -fabi-compat-version= other than its default 13
 # (abi_compat_default); the last -O level other than -O0 of a program PATH whose text names __OPTIMIZE__ or __NO_INLINE__
 # (neither side is given an -O level: the judge's -O0 is C's rule, so such a program's own text is not the one its test meant);
-# -funsigned-bitfields and -fno-signed-bitfields (C's table refuses them for C++, :layout); every -f(no-)sanitize spelling (C's
+# -funsigned-bitfields and -fno-signed-bitfields (C's table refuses them for C++, :layout); C's :instr row (cppi_instr) and every -f(no-)sanitize spelling (C's
 # table, :instr: a run with no report is not the test the option asks for); the last of -frange-for-ext-temps and
 # -fno-range-for-ext-temps when it is not STD's default (on from C++23, c-opts.cc), and the last of -fstrong-eval-order,
 # -fno-strong-eval-order (none) and -fstrong-eval-order=all|some|none when it is not STD's default (all from C++17, some
 # before: c-opts.cc). What equals the default is taken, left out (a300's D4: what changes nothing ci computes is not given).
+# c-options-cpp-1223 (main's third rulings, built as recommended, not ruled by the user): C's table's instrumentation row besides the
+# sanitizers (arbace.repr.c.host/option-rules, :instr: calls the program does not make, files it does not write), refused by name
+cppi_instr='^(-finstrument-functions.*|-fprofile-arcs|-ftest-coverage|--coverage|-coverage|-fprofile-generate.*|-fcondition-coverage|-fpath-coverage|-pg|-p|-mfentry.*|-mrecord-mcount|-mnop-mcount|-minstrument-return=.*|-mrecord-return)$'
 cppi_std_year() { # cppi_std_year STD: its year, C++17's when it names none
   case $1 in
     *98|*03) echo 1998 ;; *11|*0x) echo 2011 ;; *14|*1y) echo 2014 ;; *17|*1z) echo 2017 ;; *20|*2a) echo 2020 ;;
@@ -89,7 +92,7 @@ cppi_opts() { # cppi_opts [PATH [STD]] < OPTIONS
   i=0
   for o in ${toks[@]+"${toks[@]}"}; do
     if [[ $o =~ ^-(D|U|f(no-)?(exceptions|rtti|char8_t|sized-deallocation|aligned-new|elide-constructors|threadsafe-statics|new-ttp-matching|strict-enums|operator-names|access-control|implicit-templates)) ]] \
-       || [[ $o =~ ^-f(no-)?sanitize ]] || [ "$o" = -fpermissive ] || [ "$o" = -funsigned-bitfields ] || [ "$o" = -fno-signed-bitfields ] \
+       || [[ $o =~ ^-f(no-)?sanitize ]] || [[ $o =~ $cppi_instr ]] || [ "$o" = -fpermissive ] || [ "$o" = -funsigned-bitfields ] || [ "$o" = -fno-signed-bitfields ] \
        || [ $i = $at ] || [ $i = $rfe ] || [ $i = $seo ]; then out+="$o "
     elif [[ $o =~ ^-fabi-version=([0-9]+)$ ]]; then n=$((10#${BASH_REMATCH[1]})); [ $n = 0 ] || [ $n -ge 20 ] || out+="$o "
     elif [[ $o =~ ^-fabi-compat-version=([0-9]+)$ ]]; then [ $((10#${BASH_REMATCH[1]})) = 13 ] || out+="$o "
