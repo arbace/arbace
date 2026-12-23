@@ -230,6 +230,13 @@
                                                  ", because it is not an interface"))))
             (aset ifcs i ic))
           (recur (unchecked-inc-int i))))
+      ;; a sealed superclass or superinterface permits it (JVMS 5.3.5 steps 3 and 4): the superclass first, then the interfaces
+      ;; from the last (HotSpot's order)
+      (when (some? sc) (Bytecode/permittedBy l cf cname sc))
+      (loop [^int i (unchecked-dec-int (alength ifcs))]
+        (when (>= i 0)
+          (Bytecode/permittedBy l cf cname (aget ifcs i))
+          (recur (unchecked-dec-int i))))
       (let [bc (BytecodeClass.)
             k (Compiler$CF$Klass. cname)
             sk (Bytecode/klassOf sc)]
@@ -260,6 +267,14 @@
         (let [c (.define h k)]
           (set! (.-cls k) c)
           (set! (.-cls bc) c)
+          ;; Class.isSealed (ClassInfo.Sealed); Class.getPermittedSubclasses asks BytecodeAnnotations ("K P")
+          (when (some? (.-permitted cf))
+            (let [ps (new String/1 (alength (.-permitted cf)))]
+              (loop [^int i 0]
+                (when (< i (alength ps))
+                  (aset ps i (.replace (aget (.-permitted cf) i) \/ \.))
+                  (recur (unchecked-inc-int i))))
+              (.permits h k ps)))
           (locking LOCK
             (.put CLASSES c (java.lang.ref.WeakReference. bc))
             (let [lk (Bytecode/loaderKey l)
@@ -300,6 +315,42 @@
                     (.clearMembers h (.-k w))
                     (Bytecode/publish w))))))
           c))))
+
+  ;; the loader as HotSpot's loader_name_and_id has it: 'app', 'NAME' @ID, CLASS @ID
+  (method ^:private ^:static loaderId ^String [^ClassLoader l]
+    (let [n (Bytecode/loaderName l)]
+      (if (or (nil? l) (nil? (.getName l)) (.equals n "'app'") (.equals n "'platform'"))
+          n
+          (java-str n " @" (Integer/toHexString (System/identityHashCode l))))))
+
+  (method ^:private ^:static packageOf ^String [^String cname]
+    (let [i (.lastIndexOf cname ".")] (if (< i 0) "" (.substring cname 0 i))))
+
+  ;; IncompatibleClassChangeError when s, a superclass or superinterface of the class cname of file cf that l defines, is sealed and
+  ;; does not permit it (jdk26u's InstanceKlass::has_as_permitted_subclass, its texts): both of one module, a class that is not
+  ;; public of s's package, and named by s's attribute. A sealed class of the executable's in no named module, or one made from
+  ;; Java forms, keeps no list of names a class not made yet can be looked up in: not checked
+  (method ^:private ^:static permittedBy ^void [^ClassLoader l ^BytecodeFile cf ^String cname ^Class s]
+    (let [sb (Bytecode/ofClass s)
+          ^Module m (.getModule s)
+          named (and (nil? sb) (some? m) (.isNamed m))]
+      (when (if (some? sb) (some? (.-permitted (.-cf sb))) (and named (.isSealed s)))
+        (let [sl (if (some? sb) (.-loader sb) (.getClassLoader s))
+              sn (.getName s)]
+          (cond
+            (or named (not (identical? sl l)))
+              (throw (Bytecode/error 3 (java-str "Failed same module check: subclass " cname " is in module 'unnamed module' with loader "
+                                                 (Bytecode/loaderId l) ", and sealed class " sn " is in module '"
+                                                 (if named (.getName m) "unnamed module") "' with loader " (Bytecode/loaderId sl))))
+            (and (== 0 (bit-and-int (.-access cf) 1)) (not (.equals (Bytecode/packageOf cname) (Bytecode/packageOf sn))))
+              (let [p (Bytecode/packageOf cname) sp (Bytecode/packageOf sn)]
+                (throw (Bytecode/error 3 (java-str "Failed same package check: non-public subclass " cname " is in package '"
+                                                   (if (.equals p "") "unnamed" p) "' with classloader " (Bytecode/loaderId l)
+                                                   ", and sealed class " sn " is in package '" (if (.equals sp "") "unnamed" sp)
+                                                   "' with classloader " (Bytecode/loaderId sl)))))
+            (not (.contains (java.util.Arrays/asList (.-permitted (.-cf sb))) (.-thisName cf)))
+              (throw (Bytecode/error 3 (java-str "Failed listed permitted subclass check: class " cname
+                                                 " is not a permitted subclass of " sn))))))))
 
   ;; the superclass or interface named n (internal) of the class of file cf being defined by l: loaded through l;
   ;; ClassCircularityError when it is the class itself
@@ -829,6 +880,24 @@
             (recur (unchecked-add-int i 4)))))
       (cast Class/1 (.toArray out (new Class/1 0)))))
 
+  ;; the classes PermittedSubclasses names that load and are direct subtypes, in the attribute's order
+  ;; (JVM_GetPermittedSubclasses, Class.isDirectSubType); nil for a class not sealed
+  (method ^:private permitted ^Class/1 [this]
+    (let [ns (.-permitted (.-cf bc))
+          self (.-cls bc)
+          out (java.util.ArrayList.)]
+      (when (nil? ns) (return nil))
+      (loop [^int i 0]
+        (when (< i (alength ns))
+          (let [c (BytecodeAnnotations/loadOrNil (.-loader bc) (aget ns i))]
+            (when (and (some? c)
+                       (if (.isInterface self)
+                           (.contains (java.util.Arrays/asList (.getInterfaces c)) self)
+                           (identical? (.getSuperclass c) self)))
+              (.add out c)))
+          (recur (unchecked-inc-int i))))
+      (cast Class/1 (.toArray out (new Class/1 0)))))
+
   (method ^:public apply [this key]
     (let [k (cast String key)
           sp (.split k " ")
@@ -858,6 +927,7 @@
               "H" (.nestHost this)
               "M" (.nestMembers this)
               "D" (.declaredClasses this)
+              "P" (.permitted this)
               nil)
         "D" (let [m (.member this (aget sp 1) (aget sp 2) true)]
               (if (or (nil? m) (nil? (.-annotationDefault m)))
