@@ -1630,7 +1630,8 @@ A **fragment unit** is the flat dialect at one translation unit: the C builder's
 `fragment-raise`, `fragment-lower`, `fragment-judge`):
 - `unit.fn-key` `{:key :name}` a function key of `:fns`, `unit.static-key` `{:spec}` a static of `:sts`, `unit.cdtor` `{:spec}` an entry
   of `:cdtors` (`[KEY NAME {:ctor PRIORITY :dtor PRIORITY}]`, queue 870), in their order;
-- `unit.object` an object candidate (its attributes the builder's `:size :align :ro :k :init :def`, and its item's `:ev`),
+- `unit.object` an object candidate (its attributes the builder's `:size :align :ro :k :init :def`, each of
+  `:weak :obj :tls :common :open :cx` that holds, what its declarations say to the linker, and its item's `:ev`),
   `unit.function` a function candidate (`:k :weak :ev`); each holds in its one region's one block the candidate's node
   command (`core.code`, `unit.init`) raised by CR2 (§10), the fragment's holes `?fN` and `?sN` kept as symbols, its location
   line 1. An object of no initializer has no region (its `:item` absent).
