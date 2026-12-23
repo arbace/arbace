@@ -34023,11 +34023,12 @@ family (`refused MAIN FAMILY ROW`): a refused statement's row is `!!refused FAMI
 `!!refused F;...` whole.
 
 The judge (`judge ROOT WANT GOT LIST...`) holds the route's lines to HotSpot's, program by program and row by row. A fault: a
-program either side lacks, a line of either that is no program's (the route's A4 and refusal lines apart), a program twice, a
-crash (`!!`), a row that differs, an A4 failure. The reference has its own control (main's rule 5): a missing or empty
-reference, a line of no program's (an error the JVM printed) or a program it lacks fails by name; each run says how many lines and
-bytes of reference it compared, and none compared is a fault. A refusal by name is no fault, counted by family (whole programs
-and rows apart); a row equal only as the host reads HotSpot's value is **host-seed** (below), counted and never equal.
+program either side lacks, a line of either that is no program's or of no listed one (the route's A4 and refusal lines apart;
+the route's side since a51b's note 4), a program twice, a crash (`!!`), a row that differs, an A4 failure. The reference has
+its own control (main's rule 5): a missing or empty reference, a line of no program's (an error the JVM printed) or a program
+it lacks fails by name; each run says how many lines and bytes of reference it compared, and none compared is a fault. A
+refusal by name is no fault, counted by family (whole programs and rows apart, each with its families); a row equal only as
+the host reads HotSpot's value is **host-seed** (below), counted and never equal.
 
 **The host's readings.** Stage 0, the seed's executable, predates three things the checkout has: `Bytecode/error` makes
 NoSuchFieldError's superclass IncompatibleClassChangeError and BootstrapMethodError's LinkageError (§49.1, `host-error`), and its
@@ -34040,8 +34041,8 @@ round 1's host-seed rows (§51.5).
 
 **The judge's controls** (`controls ROOT WANT GOT DIR LIST...`, and on every kept run): the run as it is passes, comparing lines;
 the reference missing, empty, printing another line, dropping a program, or with a program twice fails; the route changing a
-row, dropping a program, crashing, or refusing a program's row 0 (its other rows still compared) fails; the host answering yes
-(no reading) makes every host-seed row a fault; another seed's pin leaves no reading.
+row, dropping a program, crashing, refusing a program's row 0 (its other rows still compared), or printing a program no list
+names fails; the host answering yes (no reading) makes every host-seed row a fault; another seed's pin leaves no reading.
 
 ### 51.3 The kept check
 

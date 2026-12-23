@@ -218,8 +218,9 @@
 
 (defn judge
   "GOT's lines (the core's, or a route's) held to WANT's (HotSpot's), for the programs of the lists (MAIN CLASS... a line): [OK
-  LINES COUNTS]. A fault: a program WANT or GOT lacks, a line of either that is no program's (a route's lines of A4 and of
-  refusals apart), a program twice, a crash on the route (!!), a row that differs, WANT missing or comparing nothing. A program
+  LINES COUNTS]. A fault: a program WANT or GOT lacks, a line of either that is no program's or of no listed one (a route's
+  lines of A4 and of refusals apart), a program twice, a crash on the route (!!), a row that differs, WANT missing or comparing
+  nothing. A program
   HotSpot does not run (!!, or a row of a VerifyError or a ClassFormatError) is the generator's fault, failing the run as much. A
   program the route refuses by name (A10's !!refused FAMILY) is counted by family, no fault. COUNTS holds, under :programs, each
   program's outcome: :pass, or a map of what else it was ({:host-seed [ROW ...]}, {:refused FAMILIES}, {:refused-rows {ROW
@@ -253,6 +254,8 @@
                   (re-find #"^(a4|refused) " l) nil
                   :else (fault :crash (str "route line " i " is no program's: " (pr-str (cut l 200)))))))
         (doseq [k (:twice got)] (fault :crash (str "route: " k " twice")) (note k :twice true))
+        ;; a program the route ran that no list names (a51b's note 4: the reference's side was checked, the route's not)
+        (doseq [k (sort (remove listed (keys (:values got))))] (fault :crash (str "route: " k " is no program of the lists")))
         (doseq [p order :let [w (get (:values want) p) g (get (:values got) p)]]
           (cond
             (nil? w) (do (fault :reference (str "reference lacks " p)) (note p :reference true))
@@ -276,7 +279,7 @@
                       mapped? (fn [i] (and (get rw i) (= (host-read readings (get rw i)) (get rg i))))
                       bad (remove mapped? differ)
                       refs (filter ref? (range (count rg)))]
-                  (doseq [i refs] (cnt :refused-rows) (cnt [:refused (subs (get rg i) 10)]))
+                  (doseq [i refs] (cnt :refused-rows) (cnt [:refused-row (subs (get rg i) 10)]))
                   (when (seq refs) (note p :refused-rows (into (sorted-map) (for [i refs] [i (subs (get rg i) 10)]))))
                   (doseq [i (filter mapped? differ)]
                     (cnt :host-seed-rows)
@@ -292,14 +295,16 @@
                     :else (cnt :pass)))))))
         (when (zero? (long (get @c :compared 0))) (fault :reference "reference: no line compared"))))
     (let [k @c
-          refused (sort (keep (fn [[x n]] (when (and (vector? x) (= :refused (first x))) (str (second x) " " n))) k))
+          fams (fn [kind] (sort (keep (fn [[x n]] (when (and (vector? x) (= kind (first x))) (str (second x) " " n))) k)))
+          refused (fams :refused) refused-rows (fams :refused-row)
           faults (reduce + 0 (map #(long (get k % 0)) [:reference :missing :crash :faulty :generator :a4]))]
       [(zero? faults)
        (conj @out (str "class-diff: " (count order) " programs; " (get k :compared 0) " lines of reference compared (" @bytes
                        " bytes): " (get k :pass 0) " pass, " (get k :faulty 0) " faulty (" (get k :rows 0) " rows), "
                        (get k :crash 0) " crashed, " (get k :missing 0) " missing, " (get k :refused 0) " refused whole by name"
                        (when (seq refused) (str " (" (str/join ", " refused) ")")) ", " (get k :generator 0) " the generator's, "
-                       (get k :reference 0) " of the reference; " (get k :refused-rows 0) " rows refused by name; " (get k :host-seed 0)
+                       (get k :reference 0) " of the reference; " (get k :refused-rows 0) " rows refused by name"
+                       (when (seq refused-rows) (str " (" (str/join ", " refused-rows) ")")) "; " (get k :host-seed 0)
                        " programs host-seed (" (get k :host-seed-rows 0) " rows), equal only when HotSpot's value is read as the host makes it ("
                        (if (seq readings) (str/join ", " (map first readings)) (or (:note (meta readings)) "the host has no reading: a host-seed row is a fault")) ")"
                        "; A4: " (get k :a4 0) " failed, " (get k :kept 0) " methods kept"))
@@ -314,9 +319,10 @@
   "The judge's own controls over a run's files WANT GOT LISTS (dir a scratch directory) under the host's readings: the run as it
   is must pass, comparing lines; each planted fault must fail it by its name. The reference's side: its file missing, empty, a
   line of no program's (an error the JVM prints), a program's line dropped, a program's line twice. The route's side: a row
-  changed, a line dropped, a crash, its row 0 refused. The host's side: a host answering that it makes the JVM's classes and
-  causes (no reading) must make the run's host-seed rows faults, so that a reading expires by itself at the next seed (none in
-  the run while the host has readings: FAIL, the control holds nothing). Lines a control, ok or FAIL; [OK LINES]."
+  changed, a line dropped, a crash, its row 0 refused, a line of a program no list names. The host's side: a host answering
+  that it makes the JVM's classes and causes (no reading) must make the run's host-seed rows faults, so that a reading expires
+  by itself at the next seed (none in the run while the host has readings: FAIL, the control holds nothing). Lines a control,
+  ok or FAIL; [OK LINES]."
   [want got lists ^String dir readings]
   (.mkdirs (java.io.File. dir))
   (let [wl (str/split-lines (slurp want)) gl (str/split-lines (slurp got))
@@ -338,7 +344,10 @@
                 false (re-pattern (str p0 " crash"))]
                ;; a refusal of row 0 by name: the line starts as a whole refusal does, and its other rows are still judged
                ["route refuses row 0" want (put "got-row0.txt" (map #(if (= p0 (first (program-line %))) (str p0 " !!refused planted|7|planted|") %) gl))
-                false (re-pattern (str "fault " p0 " row 1"))]]
+                false (re-pattern (str "fault " p0 " row 1"))]
+               ;; a line of a program no list names (a51b's note 4)
+               ["route prints another program" want (put "got-other.txt" (concat gl ["CdNoList_0 1|"])) false
+                #"route: CdNoList_0 is no program of the lists"]]
         lines (for [[nm w g ok? re] cases]
                 (let [[ok text] (judge-says w g lists readings)
                       good (and (= ok ok?) (re-find re text) (or ok? (not (re-find #" 0 lines of reference compared" text)) (re-find #"reference" nm)))]
