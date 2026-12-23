@@ -2,8 +2,9 @@
 ;; flow explicitly, with no structuring heuristics (doc/classes/CLASSFILE-CROP-SURVEY.md §8.2): the basic blocks numbered, the
 ;; body a loop over a switch on the block number, every local a typed variable per slot and kind, every operand stack slot a
 ;; typed variable per depth and kind, the exceptions caught around the dispatch and sent to the handler the exception table
-;; names for the current block. The kinds come from an abstract interpretation of the instructions (JVMS 4.10.2.2's, reduced to
-;; the kinds: a reference is held as an Object and cast at each use to the type the use's descriptor states).
+;; names for the current block. The kinds at each block's entry come from repr/jvm's inference (arbace.repr.jvm.infer, JVMS
+;; 4.10.2.2's; two class types joined to an unknown one: a reference is held as an Object and cast at each use to the type the
+;; use's descriptor states); within a block they follow the instructions as they are lifted.
 ;;
 ;; A crop's namespace (arbace_crop_paths), evaluated from the checkout.
 ;;
@@ -11,60 +12,15 @@
 (ns arbace.jvm.b2j.code
   (:require [arbace.string :as str]
             [arbace.classes.env :as env]
+            [arbace.repr.jvm.infer :as infer]
             [arbace.jvm.b2j.types :as t :refer [refuse]]))
-
-;; ---------------------------------------------------------------------------------------------------------------
-;; instructions
-
-(def ^:private short-ops
-  (into {} (for [[base k] '[[iload :i] [lload :l] [fload :f] [dload :d] [aload :a]
-                            [istore :i] [lstore :l] [fstore :f] [dstore :d] [astore :a]]
-                 n (range 4)]
-             [(symbol (str base "_" n)) [base n]])))
-
-(def ^:private const-ops
-  '{iconst_m1 [:I -1] iconst_0 [:I 0] iconst_1 [:I 1] iconst_2 [:I 2] iconst_3 [:I 3] iconst_4 [:I 4] iconst_5 [:I 5]
-    lconst_0 [:J 0] lconst_1 [:J 1]
-    fconst_0 [:F (float 0.0)] fconst_1 [:F (float 1.0)] fconst_2 [:F (float 2.0)]
-    dconst_0 [:D 0.0] dconst_1 [:D 1.0]})
-
-(defn normalize
-  "The instruction list of a symbolic Code (labels and [mnemonic operand ...]) as {:insns [{:op :args :i}] :labels {L i}},
-  the short forms and widths folded (iload_1 as iload 1, ldc_w as ldc, goto_w as goto, wide's instruction as itself)."
-  [items]
-  (loop [xs items i 0 out (transient []) labels (transient {})]
-    (if-let [x (first xs)]
-      (if (symbol? x)
-        (recur (next xs) i out (assoc! labels x i))
-        (let [[op & args] x
-              [op args] (cond (= op 'wide) [(first args) (vec (rest args))]
-                              (short-ops op) (let [[b n] (short-ops op)] [b [n]])
-                              ('#{ldc_w ldc2_w} op) ['ldc (vec args)]
-                              (= op 'goto_w) ['goto (vec args)]
-                              (= op 'jsr_w) ['jsr (vec args)]
-                              :else [op (vec args)])]
-          (recur (next xs) (inc i) (conj! out {:op op :args args :i i}) labels)))
-      {:insns (persistent! out) :labels (persistent! labels)})))
-
-(def ^:private cond-ops '#{ifeq ifne iflt ifge ifgt ifle if_icmpeq if_icmpne if_icmplt if_icmpge if_icmpgt if_icmple
-                           if_acmpeq if_acmpne ifnull ifnonnull})
-(def ^:private end-ops '#{goto jsr ret tableswitch lookupswitch ireturn lreturn freturn dreturn areturn return athrow})
-
-(defn- targets
-  "The instruction indices insn may branch to (lab: label to index)."
-  [{:keys [op args]} lab]
-  (cond (cond-ops op) [(lab (first args))]
-        ('#{goto jsr} op) [(lab (first args))]
-        (= op 'tableswitch) (into [(lab (first args))] (map lab (nth args 3)))
-        (= op 'lookupswitch) (into [(lab (first args))] (map (comp lab second) (second args)))
-        :else []))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the method's context while it is lifted
 
 (def ^:dynamic *m*
   "An atom: {:class own internal name :vars {sym vkind} :temps n :news {insn class} :ctor-calls #{insn} :bsms [...]
-  :ret-locals locals :this? bool :emit? bool}."
+  :this? bool}."
   nil)
 
 (defn- mget [k] (get @*m* k))
@@ -75,6 +31,13 @@
 (defn tvar [vk] (let [n (:temps (swap! *m* update :temps (fnil inc 0)))] (var! (symbol (str "t" n "_" (name vk))) vk)))
 
 (defn- refs? [e s] (cond (symbol? e) (= e s) (seq? e) (boolean (some #(refs? % s) e)) (vector? e) (boolean (some #(refs? % s) e)) :else false))
+
+;; the constants an instruction names
+(def ^:private const-ops
+  '{iconst_m1 [:I -1] iconst_0 [:I 0] iconst_1 [:I 1] iconst_2 [:I 2] iconst_3 [:I 3] iconst_4 [:I 4] iconst_5 [:I 5]
+    lconst_0 [:J 0] lconst_1 [:J 1]
+    fconst_0 [:F (float 0.0)] fconst_1 [:F (float 1.0)] fconst_2 [:F (float 2.0)]
+    dconst_0 [:D 0.0] dconst_1 [:D 1.0]})
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the simulation: {:locals [kind ...] :stack [{:k kind :e expr} ...] :code [stmt ...] :term {...}}
@@ -816,7 +779,7 @@
         (assoc sim :term {:kind :if :cond (list (if (= op 'ifnull) 'nil? 'some?) (:e a)) :target (lab (first args))}))
       goto (assoc sim :term {:kind :goto :target (lab (first args))})
       jsr (assoc sim :term {:kind :jsr :target (lab (first args))})
-      ret (assoc sim :term {:kind :ret :e (lvar (first args) :r) :locals (:locals sim)})
+      ret (assoc sim :term {:kind :ret :e (lvar (first args) :r)})
       tableswitch (let [[x sim] (pop1 sim) [[x] sim] (fold sim [x]) [d lo hi ts] args]
                     (assoc sim :term {:kind :switch :key (:e x) :default (lab d)
                                       :cases (mapv (fn [i l] [(long i) (lab l)]) (range lo (inc hi)) ts)}))
@@ -831,7 +794,7 @@
       (getstatic putstatic getfield putfield) (field-op sim op (first args))
       (invokevirtual invokespecial invokestatic invokeinterface) (invoke sim op (first args))
       invokedynamic (lift-indy sim (first args) i)
-      new (do (swap! *m* update :news assoc i (first args)) (push sim [:U i] nil))
+      new (push sim [:U i] nil)
       newarray (let [[n sim] (pop1 sim) d (or (newarray-types (first args)) (refuse :newarray "atype " (first args)))]
                  (push-val sim [:A d] (list 'new (t/desc-sym d) (:e n))))
       anewarray (let [[n sim] (pop1 sim) d (str "[" (t/internal->desc (first args)))]
@@ -1201,35 +1164,6 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; blocks
 
-(defn- leaders
-  "The instruction indices that start a block: the first, every branch target, every instruction after a jump, a return,
-  a throw or a constructor call, every handler and every handler range's start and end (so that each block lies wholly
-  inside or outside each range: the block number names the handlers of the instruction that raised)."
-  [insns lab handlers ctor?]
-  (let [n (count insns)
-        s (java.util.TreeSet.)]
-    (.add s (long 0))
-    (doseq [{:keys [op args i] :as insn} insns]
-      (doseq [x (targets insn lab)] (.add s (long x)))
-      (when (or (cond-ops op) (end-ops op)
-                (and ctor? (= op 'invokespecial) (= "<init>" (nth (first args) 2))))
-        (.add s (long (inc i)))))
-    (doseq [[a b h] handlers] (.add s (long (lab a))) (.add s (long (lab b))) (.add s (long (lab h))))
-    (vec (filter #(< (long %) n) s))))
-
-(defn- join-locals [a b] (mapv t/join-kind a b))
-
-(defn- join-state [a b]
-  (cond (nil? a) b
-        (nil? b) a
-        :else (do (when (not= (count (:stack a)) (count (:stack b)))
-                    (refuse :stack-height "two paths reach a block with stacks of " (count (:stack a)) " and " (count (:stack b))))
-                  {:locals (join-locals (:locals a) (:locals b))
-                   :stack (mapv (fn [x y] (let [k (t/join-kind x y)]
-                                            (when (= k :top) (refuse :stack-kinds "two paths reach a block with " (pr-str x) " and " (pr-str y)))
-                                            k))
-                                (:stack a) (:stack b))})))
-
 (defn- entry-sim [{:keys [locals stack]}]
   {:locals locals
    :stack (vec (map-indexed (fn [d k] {:k k :e (when-not (t/uninit? k) (svar d (t/vkind k)))}) stack))
@@ -1237,7 +1171,7 @@
 
 (defn- spill
   "The block's stack left in the variables of its depths (a parallel assignment: what another assignment reads first kept
-  in temporaries). [sim' kinds]."
+  in temporaries)."
   [sim]
   (let [moves (keep-indexed (fn [d {:keys [k e]}]
                               (when-not (t/uninit? k)
@@ -1249,9 +1183,8 @@
                                 (let [tv (tvar (t/vkind (get-in sim [:stack d :k])))]
                                   [(emit sim (list 'set! tv e)) (conj out [d v tv])])
                                 [sim (conj out [d v e])]))
-                            [sim []] moves)
-        sim (reduce (fn [sim [d v e]] (-> (emit sim (list 'set! v e)) (assoc-in [:stack d :e] v))) sim moves)]
-    [sim (mapv :k (:stack sim))]))
+                            [sim []] moves)]
+    (reduce (fn [sim [d v e]] (-> (emit sim (list 'set! v e)) (assoc-in [:stack d :e] v))) sim moves)))
 
 (defn- safe
   "Expression e evaluated into a temporary of kind vk when it reads a variable the spill of sim writes."
@@ -1282,48 +1215,36 @@
       (cast-ref x rd))))
 
 (defn- finish
-  "The end of block b's simulation: [code successors] (successors [[block state] ...])."
+  "The end of block b's simulation: [sim successors] (successors blocks)."
   [sim b {:keys [block-of n start-of rd clinit? ret-of mon?]}]
   (let [term (:term sim)
-        goto (fn [sim target]
-               (let [[sim ks] (spill sim)]
-                 [(emit sim (list 'set! 'pc (long target))) [[target {:locals (:locals sim) :stack ks}]]]))]
+        goto (fn [sim target] [(emit (spill sim) (list 'set! 'pc (long target))) [target]])]
     (case (:kind term)
       nil (let [nx (:next sim)]
             (when (>= nx n) (refuse :falls-off "the code falls off its end"))
             (goto sim (block-of nx)))
       :goto (goto sim (block-of (:target term)))
       :if (let [[sim c] (safe sim (:cond term) :z)
-                [sim ks] (spill sim)
-                st {:locals (:locals sim) :stack ks}
+                sim (spill sim)
                 tb (block-of (:target term))
                 nb (block-of (:next sim))]
             (when (>= (:next sim) n) (refuse :falls-off "a branch falls off the code's end"))
-            [(emit sim (list 'if c (list 'set! 'pc (long tb)) (list 'set! 'pc (long nb)))) [[tb st] [nb st]]])
+            [(emit sim (list 'if c (list 'set! 'pc (long tb)) (list 'set! 'pc (long nb)))) [tb nb]])
       :switch (let [[sim key] (safe sim (:key term) :i)
-                    [sim ks] (spill sim)
-                    st {:locals (:locals sim) :stack ks}
+                    sim (spill sim)
                     groups (reduce (fn [m [v l]] (update m (block-of l) (fnil conj []) v)) (sorted-map) (:cases term))
                     db (block-of (:default term))
                     sw (concat ['switch key]
                                (mapcat (fn [[bk vs]] [(if (next vs) (apply list vs) (first vs)) (long bk)]) groups)
                                [(long db)])]
                 [(emit sim (list 'set! 'pc (apply list sw)))
-                 (map (fn [bk] [bk st]) (distinct (cons db (keys groups))))])
+                 (distinct (cons db (keys groups)))])
       :jsr (let [rb (block-of (:next sim))
-                 [sim ks] (spill sim)
-                 st {:locals (:locals sim) :stack ks}
-                 tb (block-of (:target term))
-                 sim2 (push sim :R (long rb))
-                 [sim2 ks2] (spill sim2)]
+                 sim (spill sim)
+                 tb (block-of (:target term))]
              (when (>= (:next sim) n) (refuse :falls-off "a jsr at the code's end"))
-             (swap! *m* update :jsr-returns (fnil conj #{}) rb)
-             [(emit sim2 (list 'set! 'pc (long tb)))
-              [[tb {:locals (:locals sim2) :stack ks2}]
-               [rb (update st :locals #(if-let [rl (mget :ret-locals)] (join-locals % rl) %))]]])
-      :ret (let [[sim _] (spill sim)]
-             (swap! *m* update :ret-locals #(if % (join-locals % (:locals term)) (:locals term)))
-             [(emit sim (list 'set! 'pc (:e term))) []])
+             [(emit (spill (push sim :R (long rb))) (list 'set! 'pc (long tb))) [tb rb]])
+      :ret [(emit (spill sim) (list 'set! 'pc (:e term))) []]
       :return [(let [ret (cond (and mon? (:x term)) '(return b2j$ret)
                                (:x term) (list 'return (return-expr (:x term) rd))
                                clinit? '(break :b2j)
@@ -1352,70 +1273,37 @@
         ctor? (= mname "<init>")
         clinit? (= mname "<clinit>")
         [ps rd] (t/method-desc desc)
-        {:keys [insns labels]} (normalize items)
-        n (count insns)
-        lab (fn [l] (or (labels l) (if (= l :end) n (refuse :labels "no label " l))))
-        hs (mapv (fn [[a b h c]] {:from (lab a) :to (lab b) :handler (lab h) :type c}) handlers)
-        starts (leaders insns lab handlers ctor?)
+        {:keys [insns lab n starts block-of end-of] hs :handlers :as bs} (infer/blocks items handlers ctor? refuse)
         nb (count starts)
-        block-of (let [a (int-array (inc n))]
-                   (doseq [[bi s] (map-indexed vector starts)]
-                     (let [e (if (< (inc bi) nb) (nth starts (inc bi)) n)]
-                       (doseq [i (range s e)] (aset a (int i) (int bi)))))
-                   (aset a (int n) (int nb))
-                   (fn [i] (aget a (int i))))
-        end-of (fn [bi] (if (< (inc bi) nb) (nth starts (inc bi)) n))
         stores0? (some #(and (= 0 (first (:args %))) ('#{astore istore lstore fstore dstore iinc} (:op %))) insns)
         mon-ops '#{monitorenter monitorexit}
         mon? (boolean (some #(mon-ops (:op %)) insns))
         ctx {:block-of block-of :n n :rd rd :clinit? clinit? :mon? mon?}
-        m (atom {:class own :super super :bsms bsms :news {} :this? (and (not static?) (not stores0?)) :site (str mname desc)})
+        m (atom {:class own :super super :bsms bsms :this? (and (not static?) (not stores0?)) :site (str mname desc)
+                 :news (into {} (keep (fn [{:keys [op args i]}] (when (= op 'new) [i (first args)]))) insns)})
         handlers-of (fn [i] (filter #(and (<= (:from %) i) (< i (:to %))) hs))
-        simulate (fn [bi st on-insn]
+        simulate (fn [bi st]
                    (loop [sim (assoc (entry-sim st) :next (nth starts bi)) i (nth starts bi)]
                      (if (and (< i (end-of bi)) (nil? (:term sim)))
-                       (do (on-insn i sim)
-                           (let [sim (exec sim (nth insns i) lab)]
-                             ;; JVMS 4.10.1: the operand stack within max_stack (a long or a double two of it)
-                             (when (> (reduce + 0 (map #(if (t/wide? (:k %)) 2 1) (:stack sim))) (long max-stack))
-                               (refuse :verify "operand stack overflow at instruction " i))
-                             (recur (assoc sim :next (inc i)) (inc i))))
+                       (recur (assoc (exec sim (nth insns i) lab) :next (inc i)) (inc i))
                        sim)))]
     (when (zero? n) (refuse :empty "a Code attribute without instructions"))
     ;; JVMS 4.9.1 (4.10.1, the type checker): a class file of version 51 or later holds no jsr, jsr_w or ret
     (when (and major (>= (long major) 51) (some #(#{(quote jsr) (quote ret)} (:op %)) insns))
       (refuse :verify "jsr is not allowed with a StackMapTable (version " major ")"))
     (binding [*m* m]
-      (let [;; the kinds at each block's entry (a worklist to the fixpoint)
-            entries (object-array nb)
-            hentry (fn [h st] (let [bi (block-of (:handler h))
-                                    hs {:locals (:locals st) :stack [[:A (t/internal->desc (or (:type h) "java/lang/Throwable"))]]}
-                                    old (aget entries bi) nw (join-state old hs)]
-                                (when (not= old nw) (aset entries bi nw) bi)))
-            _ (aset entries 0 {:locals (initial-locals static? ctor? own desc max-locals) :stack []})
-            _ (loop [work (sorted-set 0) rounds 0]
-                (when (> rounds 200000) (refuse :dataflow "no fixpoint"))
-                (when-let [bi (first work)]
-                  (let [work (disj work bi)
-                        changed (atom #{})
-                        sim (simulate bi (aget entries bi)
-                                      (fn [i sim] (doseq [h (handlers-of i)]
-                                                    (when-let [hb (hentry h sim)] (swap! changed conj hb)))))
-                        rl (mget :ret-locals)
-                        [_ succs] (finish sim bi ctx)]
-                    (doseq [[sb st] succs]
-                      (let [old (aget entries sb) nw (join-state old st)]
-                        (when (not= old nw) (aset entries sb nw) (swap! changed conj sb))))
-                    (when (not= rl (mget :ret-locals)) (swap! changed into (mget :jsr-returns)))
-                    (recur (into work @changed) (inc rounds)))))
+      (let [;; the kinds at each block's entry; a new of a class no one has is its instruction's NoClassDefFoundError, its value a
+            ;; reference at once (missing-site)
+            ^objects entries (infer/infer bs {:own own :max-stack max-stack :fail refuse :join (fn [_ _ _] nil)
+                                              :locals (initial-locals static? ctor? own desc max-locals)
+                                              :new-kind (fn [i c] (if (missing-class 'new [c]) [:A (t/internal->desc c)] [:U i]))})
             ;; the code
-            _ (swap! m assoc :vars {} :temps 0)
             gen (into {} (for [bi (range nb) :let [st (aget entries bi)] :when st]
-                           (let [sim (simulate bi st (fn [_ _]))
+                           (let [sim (simulate bi st)
                                  call (:ctor-call sim)
                                  pre (count (:code sim))
                                  [sim succs] (finish sim bi ctx)]
-                             [bi {:code (:code sim) :pre pre :call call :succs (mapv first succs)}])))
+                             [bi {:code (:code sim) :pre pre :call call :succs (vec succs)}])))
             calls (mget :ctor-calls)
             _ (when (and ctor? (not= own "java/lang/Object") (not= 1 (count calls)))
                 (refuse :ctor (if (empty? calls) "no constructor call of this" "more than one constructor call of this")))

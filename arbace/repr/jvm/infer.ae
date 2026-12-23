@@ -1,0 +1,356 @@
+;; repr/jvm's inference of a method's types (doc/jvm/SPEC.md §7.7; jvm-left-1223): the kinds of the locals and of the operand
+;; stack at the entry of each basic block, by abstract interpretation of the symbolic instructions to a fixpoint (JVMS
+;; 4.10.2.2's data-flow analysis). One inference for its two clients in the checkout: arbace.repr.jvm.frames makes the
+;; StackMapTable a class file's text leaves out, arbace.jvm.b2j.code types the lifted variables. The runtime's verifier
+;; (arbace.lang.BytecodeVerifier, embedded in the executable) has its own, a judge of this one's frames.
+;;
+;; A kind:
+;;   :I :J :F :D       int (boolean, byte, char and short too), long, float, double
+;;   [:A DESC]         a reference of static type DESC (a descriptor), of the null type (:null), or of a type not known (nil:
+;;                     only where the client's :join says so)
+;;   [:X WHY]          a local holding references of two classes that :join cannot join, with its reason: no value may be read
+;;                     from it (:fail then), and a frame has it unusable
+;;   [:U I]            the object of the new at instruction I, before its constructor
+;;   :UT               a constructor's this before the constructor call
+;;   :R                a jsr's return address
+;;   :top              unusable
+;; A long's or double's second local is :top; on the stack it is one entry.
+;;
+;; A crop's namespace (arbace_crop_paths), evaluated from the checkout.
+;;
+;; Copyright (c) the Arbace authors; Eclipse Public License 1.0.
+(ns arbace.repr.jvm.infer
+  (:require [arbace.string :as str]))
+
+(set! *warn-on-reflection* true)
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; instructions
+
+(def ^:private short-ops
+  (into {} (for [[base k] '[[iload :i] [lload :l] [fload :f] [dload :d] [aload :a]
+                            [istore :i] [lstore :l] [fstore :f] [dstore :d] [astore :a]]
+                 n (range 4)]
+             [(symbol (str base "_" n)) [base n]])))
+
+(defn normalize
+  "The instruction list of a symbolic Code (labels and [mnemonic operand ...]) as {:insns [{:op :args :i}] :labels {L i}},
+  the short forms and widths folded (iload_1 as iload 1, ldc_w as ldc, goto_w as goto, wide's instruction as itself)."
+  [items]
+  (loop [xs items i 0 out (transient []) labels (transient {})]
+    (if-let [x (first xs)]
+      (if (symbol? x)
+        (recur (next xs) i out (assoc! labels x i))
+        (let [[op & args] x
+              [op args] (cond (= op 'wide) [(first args) (vec (rest args))]
+                              (short-ops op) (let [[b n] (short-ops op)] [b [n]])
+                              ('#{ldc_w ldc2_w} op) ['ldc (vec args)]
+                              (= op 'goto_w) ['goto (vec args)]
+                              (= op 'jsr_w) ['jsr (vec args)]
+                              :else [op (vec args)])]
+          (recur (next xs) (inc i) (conj! out {:op op :args args :i i}) labels)))
+      {:insns (persistent! out) :labels (persistent! labels)})))
+
+(def cond-ops '#{ifeq ifne iflt ifge ifgt ifle if_icmpeq if_icmpne if_icmplt if_icmpge if_icmpgt if_icmple
+                 if_acmpeq if_acmpne ifnull ifnonnull})
+(def end-ops '#{goto jsr ret tableswitch lookupswitch ireturn lreturn freturn dreturn areturn return athrow})
+
+(defn targets
+  "The instruction indices insn may branch to (lab: label to index)."
+  [{:keys [op args]} lab]
+  (cond (cond-ops op) [(lab (first args))]
+        ('#{goto jsr} op) [(lab (first args))]
+        (= op 'tableswitch) (into [(lab (first args))] (map lab (nth args 3)))
+        (= op 'lookupswitch) (into [(lab (first args))] (map (comp lab second) (second args)))
+        :else []))
+
+(defn- leaders
+  "The instruction indices that start a block: the first, every branch target, every instruction after a jump, a return,
+  a throw or a constructor call, every handler and every handler range's start and end (so that each block lies wholly
+  inside or outside each range)."
+  [insns lab handlers ctor?]
+  (let [n (count insns)
+        s (java.util.TreeSet.)]
+    (.add s (long 0))
+    (doseq [{:keys [op args i] :as insn} insns]
+      (doseq [x (targets insn lab)] (.add s (long x)))
+      (when (or (cond-ops op) (end-ops op)
+                (and ctor? (= op 'invokespecial) (= "<init>" (nth (first args) 2))))
+        (.add s (long (inc (long i))))))
+    (doseq [[a b h] handlers] (.add s (long (lab a))) (.add s (long (lab b))) (.add s (long (lab h))))
+    (vec (filter #(< (long %) n) s))))
+
+(defn blocks
+  "The basic blocks of a symbolic Code's instructions items and handler rows: {:insns :lab :n :handlers :starts :block-of
+  :end-of}: lab a label's instruction index (n for the end), handlers [{:from :to :handler :type}] in the table's order,
+  starts the blocks' first instructions, block-of an instruction's block (n's the count of blocks), end-of a block's end."
+  [items handlers ctor? fail]
+  (let [{:keys [insns labels]} (normalize items)
+        n (count insns)
+        lab (fn [l] (or (labels l) (if (= l :end) n (fail :labels "no label " l))))
+        starts (leaders insns lab handlers ctor?)
+        nb (count starts)
+        end-of (fn [bi] (if (< (inc (long bi)) nb) (nth starts (inc (long bi))) n))
+        a (int-array (inc n))]
+    (dotimes [bi nb]
+      (loop [i (long (nth starts bi))] (when (< i (long (end-of bi))) (aset a (int i) (int bi)) (recur (inc i)))))
+    (aset a (int n) (int nb))
+    {:insns insns :labels labels :lab lab :n n :starts starts :end-of end-of
+     :handlers (mapv (fn [[a b h c]] {:from (lab a) :to (lab b) :handler (lab h) :type c}) handlers)
+     :block-of (fn [i] (aget a (int i)))}))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; kinds
+
+(defn method-desc
+  "[[param-desc ...] return-desc] of method descriptor d."
+  [^String d fail]
+  (let [end (fn [^long i]
+              (loop [i i]
+                (let [c (if (< i (.length d)) (.charAt d (int i)) \space)]
+                  (case c
+                    \[ (recur (inc i))
+                    \L (let [j (.indexOf d ";" (int i))] (if (neg? j) (fail :descriptor "bad method descriptor " d) (inc j)))
+                    (\B \C \D \F \I \J \S \Z) (inc i)
+                    (fail :descriptor "bad method descriptor " d)))))]
+    (if-not (str/starts-with? d "(")
+      (fail :descriptor "bad method descriptor " d)
+      (loop [i 1 out []]
+        (if (= \) (if (< i (.length d)) (.charAt d (int i)) \space))
+          [out (subs d (inc i))]
+          (let [e (long (end i))] (recur e (conj out (subs d i e)))))))))
+
+(defn- internal->desc [^String n] (if (str/starts-with? n "[") n (str "L" n ";")))
+
+(defn- desc-kind [^String d fail]
+  (case (.charAt d 0)
+    (\Z \B \C \S \I) :I
+    \J :J \F :F \D :D
+    (\L \[) [:A d]
+    (fail :descriptor "bad descriptor " d)))
+
+(defn- tagged? [k t] (and (vector? k) (= t (first k))))
+(defn- ref? [k] (tagged? k :A))
+(defn- wide? [k] (or (= k :J) (= k :D)))
+(defn- uninit? [k] (or (= k :UT) (tagged? k :U)))
+
+(defn- join-kind
+  "The kind of a value that is a on one path and b on another; join the client's class join: (join x y) a descriptor, nil (not
+  known) or [:X WHY]."
+  [a b join]
+  (cond (= a b) a
+        (and (ref? a) (ref? b))
+        (let [x (second a) y (second b)]
+          (cond (= x :null) b
+                (= y :null) a
+                :else (let [j (join x y)] (if (vector? j) j [:A j]))))
+        (and (tagged? a :X) (or (ref? b) (tagged? b :X))) a
+        (and (tagged? b :X) (ref? a)) b
+        :else :top))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; one instruction: a state is {:locals [KIND ...] :stack [KIND ...]}
+
+(def ^:private results
+  "The kinds each simple instruction pops (their count) and pushes (nil: nothing)."
+  (merge
+    (into {} (for [[op k] '{iadd :I isub :I imul :I idiv :I irem :I ishl :I ishr :I iushr :I iand :I ior :I ixor :I
+                            ladd :J lsub :J lmul :J ldiv :J lrem :J lshl :J lshr :J lushr :J land :J lor :J lxor :J
+                            fadd :F fsub :F fmul :F fdiv :F frem :F dadd :D dsub :D dmul :D ddiv :D drem :D
+                            lcmp :I fcmpl :I fcmpg :I dcmpl :I dcmpg :I
+                            iaload :I laload :J faload :F daload :D baload :I caload :I saload :I}]
+               [op [2 k]]))
+    (into {} (for [[op k] '{ineg :I lneg :J fneg :F dneg :D i2l :J i2f :F i2d :D l2i :I l2f :F l2d :D f2i :I f2l :J f2d :D
+                            d2i :I d2l :J d2f :F i2b :I i2c :I i2s :I arraylength :I instanceof :I}]
+               [op [1 k]]))
+    (into {} (for [[op k] '{iconst_m1 :I iconst_0 :I iconst_1 :I iconst_2 :I iconst_3 :I iconst_4 :I iconst_5 :I bipush :I
+                            sipush :I lconst_0 :J lconst_1 :J fconst_0 :F fconst_1 :F fconst_2 :F dconst_0 :D dconst_1 :D
+                            aconst_null [:A :null]}]
+               [op [0 k]]))
+    (into {} (for [op '[iastore lastore fastore dastore aastore bastore castore sastore]] [op [3 nil]]))
+    (into {} (for [op '[pop monitorenter monitorexit ifeq ifne iflt ifge ifgt ifle ifnull ifnonnull tableswitch lookupswitch
+                        ireturn lreturn freturn dreturn areturn athrow]]
+               [op [1 nil]]))
+    (into {} (for [op '[if_icmpeq if_icmpne if_icmplt if_icmpge if_icmpgt if_icmple if_acmpeq if_acmpne]] [op [2 nil]]))
+    '{nop [0 nil] goto [0 nil] return [0 nil] ret [0 nil] jsr [0 nil]}))
+
+(def ^:private newarray-types {4 "[Z" 5 "[C" 6 "[F" 7 "[D" 8 "[B" 9 "[S" 10 "[I" 11 "[J"})
+
+(defn- set-local [locals ^long n k fail]
+  (when (>= (if (wide? k) (inc n) n) (count locals)) (fail :locals "local " n " beyond max_locals"))
+  (let [locals (assoc locals n k)
+        locals (if (and (pos? n) (wide? (get locals (dec n)))) (assoc locals (dec n) :top) locals)]
+    (if (wide? k) (assoc locals (inc n) :top) locals)))
+
+(defn- initialized [st k k2]
+  (let [f (fn [xs] (mapv #(if (= k %) k2 %) xs))] {:locals (f (:locals st)) :stack (f (:stack st))}))
+
+(defn- initialized-locals [st k k2] (update st :locals (fn [xs] (if (some #(= k %) xs) (mapv #(if (= k %) k2 %) xs) xs))))
+
+(defn- step
+  "The state after instruction insn on state st."
+  [{:keys [own news new-kind fail strict?]} st {:keys [op args i]}]
+  (let [stack (:stack st)
+        depth (count stack)
+        need (fn [^long k] (when (< depth k) (fail :stack "pop of an empty stack")))
+        popn (fn [^long k] (need k) (subvec stack 0 (- depth k)))
+        at (fn [^long k] (need (inc k)) (nth stack (- depth k 1)))
+        put (fn [^long k & ks] (assoc st :stack (into (popn k) ks)))
+        dk #(desc-kind % fail)
+        call (fn [st desc ^long recv]
+               (let [[ps r] (method-desc desc fail)
+                     s (:stack st) n (+ recv (count ps))]
+                 (when (< (count s) n) (fail :stack "pop of an empty stack"))
+                 (let [s (subvec s 0 (- (count s) n))] (assoc st :stack (if (= r "V") s (conj s (dk r)))))))]
+    (if-let [[n k] (results op)]
+      (if (nil? k) (assoc st :stack (popn n)) (put n k))
+      (case op
+        ldc (let [[h :as e] (first args)]
+              (put 0 (case h
+                       :int :I :long :J :float :F :double :D
+                       :string [:A "Ljava/lang/String;"]
+                       :class [:A "Ljava/lang/Class;"]
+                       :mtype [:A "Ljava/lang/invoke/MethodType;"]
+                       :mh [:A "Ljava/lang/invoke/MethodHandle;"]
+                       :dynamic (dk (nth e 3))
+                       (fail :ldc "ldc of " (pr-str h)))))
+        (iload lload fload dload aload)
+        (let [n (first args) k (get-in st [:locals n])]
+          (when (nil? k) (fail :locals "local " n " beyond max_locals"))
+          (when (tagged? k :X) (fail :class (second k)))
+          (put 0 (case op
+                   aload (if (or (ref? k) (uninit? k) (= k :R)) k
+                             (if strict? (fail :kinds "aload of local " n " at instruction " i ", which holds no reference") [:A nil]))
+                   (let [w ('{iload :I lload :J fload :F dload :D} op)]
+                     (when (and strict? (not= k w)) (fail :kinds op " of local " n " at instruction " i ", which holds " (pr-str k)))
+                     w))))
+        (istore lstore fstore dstore astore)
+        (let [k (case op astore (at 0) istore :I lstore :J fstore :F dstore :D)]
+          {:stack (popn 1) :locals (set-local (:locals st) (first args) k fail)})
+        iinc (assoc st :locals (set-local (:locals st) (first args) :I fail))
+        aaload (let [a (second (at 1))]
+                 (put 2 (cond (= a :null) [:A :null]
+                              (and (string? a) (str/starts-with? a "[")) (dk (subs a 1))
+                              strict? (fail :kinds "aaload at instruction " i " of " (pr-str a) ", no array")
+                              :else [:A nil])))
+        pop2 (assoc st :stack (popn (if (wide? (at 0)) 1 2)))
+        dup (put 0 (at 0))
+        dup_x1 (let [a (at 0) b (at 1)] (put 2 a b a))
+        dup_x2 (let [a (at 0) b (at 1)] (if (wide? b) (put 2 a b a) (let [c (at 2)] (put 3 a c b a))))
+        dup2 (let [a (at 0)] (if (wide? a) (put 0 a) (put 0 (at 1) a)))
+        dup2_x1 (let [a (at 0) b (at 1)] (if (wide? a) (put 2 a b a) (let [c (at 2)] (put 3 b a c b a))))
+        dup2_x2 (let [a (at 0) b (at 1)]
+                  (if (wide? a)
+                    (if (wide? b) (put 2 a b a) (let [c (at 2)] (put 3 a c b a)))
+                    (let [c (at 2)] (if (wide? c) (put 3 b a c b a) (let [d (at 3)] (put 4 b a d c b a))))))
+        swap (put 2 (at 0) (at 1))
+        getstatic (put 0 (dk (nth (first args) 3)))
+        putstatic (assoc st :stack (popn 1))
+        getfield (put 1 (dk (nth (first args) 3)))
+        putfield (assoc st :stack (popn 2))
+        invokestatic (call st (nth (first args) 3) 0)
+        (invokevirtual invokeinterface) (call st (nth (first args) 3) 1)
+        invokedynamic (call st (nth (first args) 3) 0)
+        invokespecial
+        (let [[_ owner name desc] (first args)]
+          (if (not= name "<init>")
+            (call st desc 1)
+            (let [r (at (count (first (method-desc desc fail))))
+                  st (call st desc 1)]
+              (cond (= r :UT) (initialized st r [:A (internal->desc own)])
+                    (tagged? r :U)
+                    (let [cls (news (second r))]
+                      (when (not= cls owner) (fail :uninit "new " cls " initialized by " owner "'s constructor"))
+                      (initialized st r [:A (internal->desc owner)]))
+                    strict? (fail :uninit "a constructor called on an initialized object at instruction " i)
+                    :else st))))
+        ;; JVMS 4.10.1.9 (new): what this instruction made before and no constructor finished is unusable from here
+        new (let [k (new-kind i (first args)) st (if (tagged? k :U) (initialized-locals st k :top) st)]
+              (when (and strict? (some #(= k %) stack)) (fail :uninit "the new at instruction " i " again, its last object uninitialized on the stack"))
+              (assoc st :stack (conj stack k)))
+        newarray (put 1 [:A (or (newarray-types (first args)) (fail :newarray "atype " (first args)))])
+        anewarray (put 1 [:A (str "[" (internal->desc (first args)))])
+        multianewarray (put (second args) [:A (first args)])
+        checkcast (put 1 [:A (internal->desc (first args))])
+        (fail :opcode "the instruction " op)))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the fixpoint
+
+(defn infer
+  "The kinds at each block's entry of a method: an array of {:locals [KIND ...] :stack [KIND ...]} by block, nil for a block no
+  path reaches. bs is blocks' map. opts:
+    :own CLASS         the method's class (internal name)
+    :locals [KIND ..]  the locals at the start, max_locals of them
+    :max-stack N       the operand stack's limit (JVMS 4.10.1: a long or double two of it)
+    :join (fn [d1 d2 block])  the join of two reference types (join-kind), at the block
+    :fail (fn [KIND & words]) throws the client's refusal
+    :new-kind (fn [i class])  the kind a new pushes (default [:U i])
+    :strict? BOOL      refuse what no verified code does: a local read as another kind, a constructor called on an initialized
+                       object, a block reached with this initialized on one path only (no frame states it)
+  A jsr's return block starts from the jsr's state, its locals joined with those at the rets seen (b2j's jsr; a class file with
+  frames has none)."
+  [{:keys [insns lab n handlers starts block-of end-of]} {:keys [join fail max-stack strict?] :as opts}]
+  (let [nb (count starts)
+        ^objects entries (object-array nb)
+        news (fn [i] (first (:args (nth insns i))))
+        ctx (merge {:new-kind (fn [i _] [:U i])} opts {:news news})
+        size (fn [stack] (reduce (fn [^long a k] (+ a (if (wide? k) 2 1))) 0 stack))
+        join-locals (fn [a b bi] (mapv (fn [x y] (join-kind x y #(join %1 %2 bi))) a b))
+        this? (fn [st] (or (some #(= :UT %) (:locals st)) (some #(= :UT %) (:stack st))))
+        join-state (fn [a b bi]
+                     (if (nil? a)
+                       b
+                       (do (when (not= (count (:stack a)) (count (:stack b)))
+                             (fail :stack-height "two paths reach a block with stacks of " (count (:stack a)) " and " (count (:stack b))))
+                           (when (and strict? (not= (boolean (this? a)) (boolean (this? b))))
+                             (fail :uninit "two paths reach instruction " (nth starts bi) ", this initialized on one only"))
+                           {:locals (join-locals (:locals a) (:locals b) bi)
+                            :stack (mapv (fn [x y] (let [k (join-kind x y #(join %1 %2 bi))]
+                                                     (when (= k :top) (fail :stack-kinds "two paths reach a block with " (pr-str x) " and " (pr-str y)))
+                                                     (when (tagged? k :X) (fail :class (second k)))
+                                                     k))
+                                         (:stack a) (:stack b))})))
+        changed (java.util.TreeSet.)
+        reach! (fn [bi st]
+                 (let [old (aget entries (int bi)) nw (join-state old st bi)]
+                   (when (not= old nw) (aset entries (int bi) nw) (.add changed (long bi)))))
+        ;; jsr: the locals at the rets seen, joined, and the return blocks
+        ret-locals (volatile! nil)
+        jsr-returns (volatile! #{})]
+    (reach! 0 {:locals (:locals opts) :stack []})
+    (loop [rounds 0]
+      (when (> rounds 200000) (fail :dataflow "no fixpoint"))
+      (when-let [bi (.pollFirst changed)]
+        (let [end (long (end-of bi))
+              start (long (nth starts bi))
+              hs (filterv #(and (<= (long (:from %)) start) (< start (long (:to %)))) handlers)
+              ;; the state at the block's end, each instruction's before it given to its handlers
+              st (loop [i start st (aget entries (int bi))]
+                   (if (< i end)
+                     (do (doseq [h hs]
+                           (reach! (block-of (:handler h))
+                                   {:locals (:locals st) :stack [[:A (internal->desc (or (:type h) "java/lang/Throwable"))]]}))
+                         (let [st (step ctx st (nth insns i))]
+                           (when (> (long (size (:stack st))) (long max-stack)) (fail :verify "operand stack overflow at instruction " i))
+                           (recur (inc i) st)))
+                     st))
+              {:keys [op args] :as insn} (nth insns (dec end))
+              next! (fn [st what] (if (>= end (long n)) (fail :falls-off what) (reach! (block-of end) st)))]
+          (cond
+            (= op 'jsr)
+            (let [rb (block-of end)]
+              (when (>= end (long n)) (fail :falls-off "a jsr at the code's end"))
+              (vswap! jsr-returns conj rb)
+              (let [st2 (update st :stack conj :R)]
+                (when (> (long (size (:stack st2))) (long max-stack)) (fail :verify "operand stack overflow at instruction " (dec end)))
+                (reach! (block-of (lab (first args))) st2))
+              (reach! rb (update st :locals #(if-let [rl @ret-locals] (join-locals % rl rb) %))))
+            (= op 'ret)
+            (let [old @ret-locals nw (if old (join-locals old (:locals st) bi) (:locals st))]
+              (when (not= old nw) (vreset! ret-locals nw) (doseq [b @jsr-returns] (.add changed (long b)))))
+            (cond-ops op) (do (reach! (block-of (first (targets insn lab))) st) (next! st "a branch falls off the code's end"))
+            (end-ops op) (doseq [x (distinct (map block-of (targets insn lab)))] (reach! x st))
+            :else (next! st "the code falls off its end")))
+        (recur (inc rounds))))
+    entries))
