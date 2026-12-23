@@ -28950,7 +28950,8 @@ which `arbace.kernel.c` raises). It knows no instruction set.
   so does a system call that would write there or put other memory in its place (`read`; `mmap` at a fixed place and `munmap`, by whole pages). So does one after an `mprotect` that lets it: the machine would run
   the new instruction, and what was lowered is the old one. `fence.i` is refused already.
 - **A return** traps when the address is not the one the call left. One to a number that its block has made is a jump (`la t0, f; jr t0`).
-- **Atomic accesses** are flat's, 8 bytes at most; 16 are refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
+- **Atomic accesses** are flat's, 8 bytes at most; 16 bytes of an exclusive pair or a casp are the wide nodes after `(fence "libatomic")` (§47.8,
+  CRS23-A8c-B1), and another of 16 is refused (`wide-atomic`). A reservation is an address and a size in the state: kept for one
   thread, lost at a store-conditional and at a system call.
 - **Floats** are §45's words on bits: `num.float`, C's `sqrt`, comparisons, conversions; `rint` by an addition of 2 to the 52nd. Rounding is the default
   mode's and no exception is kept, so the mode's cells are their default, an instruction that sets one is refused (`float-mode`), and one that
@@ -29036,7 +29037,7 @@ Each is refused by name, or traps by name, until it is built:
 - **The floats' accrued exceptions** (`float-flags`): 4 of newlib's 1,092 functions. `fpgetsticky` and `fpsetsticky` need every float operation's exceptions kept, estimated at
   about two hours' work; `fpgetround` and `fpsetround` need the rounding mode as well.
 - **Another rounding mode** (`float-mode`): every float operation in software for it.
-- Several threads (`mach.reserve`, B13), 16-byte atomics (`wide-atomic`), an object that is not linked (`reloc`).
+- Several threads (`mach.reserve`, B13), a 16-byte atomic that is no exclusive pair or casp (`wide-atomic`, §47.8), an object that is not linked (`reloc`).
 - What a program's own `mprotect` takes away is not kept: a page made read-only is still written.
 
 ## 45. RISC-V's scalar floats (CRS23 A6)
@@ -29455,7 +29456,8 @@ host, 2.1 GiB).
 `test/core/kernel/mach-flat-arm64.edn`, the twin of §46.6. **The processor is one of its judges**: on another host the verb refuses by
 name (as `asm-arm64-meaning` does), and on this one the processor runs the same executables, held to the same record.
 
-- **`mach-arm64-state.s`**: eleven functions, each called with every register seeded (the vector registers from the area); the 31 general
+- **`mach-arm64-state.s`**: twelve functions (`wide` since A8c, §47.8), each called with every register seeded
+  (the vector registers from the area); the 31 general
   registers, SP, the 32 vector registers and 32 words of memory each leaves are held to the processor's (`mach-arm64-state.txt`, 1,024
   bytes a function), a difference named by function and register. The driver itself sets SP to its own stack, loads Q0..Q31 by `ldur`,
   stores them by `stp` of pairs, and writes and leaves by `svc`.
@@ -29726,6 +29728,26 @@ bytes (`(atomic u64 b)`, `(atomic u128 b)`), stores Rt:Rt+1 when equal, and puts
   what it has not (a comparison, a conversion), so no row of 128 bits was silently wrong but `cas`.
 - **Controls**: `casp-halves` (the old pair into Rs and Rs+1 swapped; CASPX and CASPALW: 141 of 144 states differ) and `casp-low` (the
   pair compared by its lower half alone; CASPALX and CASPW: 43 of 144, in memory).
+
+**On the flat dialect** (B1 (d)), `node` and `statement` in arbace.kernel.asm.flat:
+
+- **reserve-load of 128 bits** (ldxp, ldaxp of X): the reservation's address and size into the state as at 8 bytes, then `(fence
+  "libatomic")` and `wld` of the 16 bytes, a `wseq`. **reserve-store of 128 bits** (stxp, stlxp of X): the reservation compared as at 8
+  bytes; when held, the fence and `wst` of the pair, status 0; either way the reservation ends.
+- **casp of X** (`wide-cas`, the let that takes the compare and swap's old value): the fence, the 16 bytes read into the let's place,
+  then `wst` of Rt:Rt+1 when `wcmp` finds them equal to Rs:Rs+1; a store the program may not make traps before it, as every atomic store.
+  casp of W is 8 bytes, flat's `acas` already. An rmw, atomic load or atomic store of 16 bytes, which no row has, is refused by name
+  (`wide-atomic`), and so is a 16-byte compare and swap whose old value no let takes.
+- **`mach-arm64-state.s`'s `wide`**: ldxp and stxp of a pair (done, status 0), ldaxp of what was stored and stlxp of it swapped back
+  (0), a stxp with no reservation (1), casp of X equal (stored), caspal of X whose lower half alone is equal (kept), caspa of W equal and
+  caspl of W whose lower word alone is (kept). The processor's record was taken again (`run record state`): the eleven functions'
+  words differ from the old record only by addresses, 0x80 later in data and 0x70 in the text after `wide`.
+- **Failing first**: at 064ffde1de's lowering the state program is refused, "wide-atomic: (reserve-load u128 relaxed X9): no atomic
+  operation of 128 bits below this" (0 of the table's 593 records met, the state alone); with A8c, the processor and the evaluator both
+  hold to the record (122 met, the state alone).
+- **Controls** (mach-flat-arm64.edn, each caught at the cell it names): `:wide-halves` (ldxp's halves swapped: wide x10),
+  `:wide-store-low` (stxp's lower 8 bytes alone: wide x14), `:wide-cas-low` (casp compared by its lower half: wide memory 10) and
+  `:wide-cas-old` (casp's old pair read after its store: wide x20).
 
 Built as recommended, not ruled: (d) over (c), the coordinator's choice of 2026-12-23.
 

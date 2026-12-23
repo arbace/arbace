@@ -409,6 +409,15 @@
             (refuse :float-flags "the exceptions of " (k/pr-data (second e)) " are read, and none is kept")))
     (refuse :word "no node for " (k/pr-data e))))
 
+;; the 16-byte atomics (§47.8, CRS23-A8c-B1): the wide nodes, after the fence that marks an access of a size the machine has no instruction
+;; for in the evaluator's terms (CS-atomics-2: ci runs it, the native executable refuses it by name)
+(def ^:private libatomic '(fence "libatomic"))
+(defn- wide-load "16 bytes at the address node A; the controls' :wide-halves swaps them." [a]
+  (let [n (list 'wld "u128" a)]
+    (if (= *mutant* :wide-halves) (list 'wbin "or" "u128" (list 'wsh "shl" "u128" n '(i 64)) (list 'wsh "shr" "u128" n '(i 64))) n)))
+(defn- wide-store "The effect of 16 bytes V stored at A; the controls' :wide-store-low stores the lower 8." [a v]
+  (if (= *mutant* :wide-store-low) (eff (list 'st "u64" a (list 'w2i "u64" "u128" v))) (list 'ew (list 'wst "u128" a v))))
+
 (defn- guarded "The node N of a type, a trap before it when K holds." [k [n t :as node]]
   (if k [(list 'seq [(eff (list 'if k (list 'trap kept-why) '(i 0)))] n) t] node))
 
@@ -436,8 +445,11 @@
         (fadd fsub fmul fdiv fsqrt fma feq flt fle fcv itof ftoi rint exc) (float-node e)
         (atomic-load rmw cas reserve-load reserve-store)
         (let [ty (if (= w 'rmw) b a) t (flat-type ty)]
-          ;; ci's atomic operations are of 8 bytes at most
-          (when (wide-type? ty) (refuse :wide-atomic (k/pr-data e) ": no atomic operation of 128 bits below this"))
+          ;; ci's atomic operations are of 8 bytes at most; 16 bytes are the wide nodes after (fence "libatomic") (§47.8, CRS23-A8c-B1): one
+          ;; access under the baton, which no other thread passes within an instruction, and refused by name by the native executable
+          (when (and (wide-type? ty) (not ('#{reserve-load reserve-store} w)))
+            (refuse :wide-atomic (k/pr-data e) ": " (if (= w 'cas) "a compare and swap of 128 bits whose old value no let takes"
+                                                        "no row of 128 bits has it (the exclusive pairs and casp, §47.8)")))
           (when (contains? ('{atomic-load #{release acq_rel} reserve-load #{release acq_rel} reserve-store #{acquire acq_rel}} w #{}) b)
             (refuse :order (k/pr-data e) ": no such order of a " (if (= w 'reserve-store) "store" "load")))
           (guarded (when-not (or ('#{atomic-load reserve-load} w) (= *mutant* :atomics-anywhere)) (kept? (case w rmw d c) (type-bytes ty)))
@@ -446,14 +458,15 @@
             rmw [(list 'armw (name a) t (raw d) (as b x) (name c)) b]
             cas [(list 'acas t (raw c) (as a d) (as a x) 0 (name b) (name b)) a]
             ;; the reservation is the address and the size of the last load that made one, in the state: one thread's, as the state is
-            reserve-load [(list 'seq [(eff (list 'st "u64" (state :resv) (raw c))) (eff (list 'st "u64" (state :resv-size) (list 'i (first (m/types a)))))]
-                                (list 'ald t (raw c) (name b))) a]
+            reserve-load [(list (if (wide-type? a) 'wseq 'seq) (cond-> [(eff (list 'st "u64" (state :resv) (raw c))) (eff (list 'st "u64" (state :resv-size) (list 'i (first (m/types a)))))]
+                                       (wide-type? a) (into [libatomic]))
+                                (if (wide-type? a) (wide-load (raw c)) (list 'ald t (raw c) (name b)))) a]
             reserve-store
             (let [clear (eff (list 'st "u64" (state :resv-size) '(i 0)))
                   held (list 'bin "and" "u64" (list 'cmp "eq" "u64" (list 'ld "u64" (state :resv)) (raw c))
                              (list 'cmp (if (= *mutant* :any-size) "ne" "eq") "u64" (list 'ld "u64" (state :resv-size)) (list 'i (if (= *mutant* :any-size) 0 (first (m/types a))))))]
               [(list 'if (if (= *mutant* :always-reserved) '(i 1) held)
-                     (list 'seq [(eff (list 'ast t (raw c) (as a d) (name b))) clear] '(i 0))
+                     (list 'seq (if (wide-type? a) [libatomic (wide-store (raw c) (raw d)) clear] [(eff (list 'ast t (raw c) (as a d) (name b))) clear]) '(i 0))
                      (list 'seq [clear] '(i 1))) 'u1]))))
         (refuse :word "no node for " (k/pr-data e))))))
 
@@ -462,6 +475,22 @@
 (defn- trap [why] (list 'x (eff (list 'trap why))))
 (defn- keeping "The statement S that stores a T at A, a trap before it when that is kept." [t a s]
   (if-let [k (kept? a (type-bytes t))] [(list 'when k (list 'do [(trap kept-why)])) s] [s]))
+
+(defn- wide-cas
+  "casp's 16 bytes (§47.8): the old pair into the let's place P, read before the store, and the new one stored when it equals. The controls'
+  :wide-cas-low compares the lower halves alone, :wide-cas-old reads the old pair after the store."
+  [p [_ t _ a e n]]
+  (when-not (vector? p) (refuse :wide-atomic "a compare and swap of 128 bits into a place of 64"))
+  (let [old (fn [] (list 'wld "u128" (mem p 0)))
+        k (when-not (= *mutant* :atomics-anywhere) (kept? a (type-bytes t)))
+        same (fn [x] (if (= *mutant* :wide-cas-low)
+                       (list 'cmp "eq" "u64" (list 'w2i "u64" "u128" x) (list 'w2i "u64" "u128" (raw e)))
+                       (list 'wcmp "eq" "u128" x (raw e))))
+        load (to-place p (list 'wld "u128" (raw a)))
+        store (fn [x] (list 'when (same x) (list 'do [(list 'x (wide-store (raw a) (raw n)))])))]
+    (vec (concat (when k [(list 'when k (list 'do [(trap kept-why)]))])
+                 [(list 'x libatomic)]
+                 (if (= *mutant* :wide-cas-old) [(store (list 'wld "u128" (raw a))) load] [load (store (old))])))))
 
 (defn- statement [s]
   (let [[w a b c d] s]
@@ -472,9 +501,11 @@
               [(list 'x (eff (list 'st (flat-type t) (mem p (quot at 8)) (as t d))))]
               [(to-place p (list 'bin "or" "u64" (list 'bin "and" "u64" (list 'il p) (list 'i (bit-not (bit-shift-left (dec (bit-shift-left 1 (long c))) at))))
                                  (if (zero? at) (as t d) (list 'bin "shl" "u64" (as t d) (list 'i at)))))]))
-      let [(to-place (get (:tmp *s*) (second a)) (raw b))]
+      let (if (and (seq? b) (= 'cas (first b)) (wide-type? (second b)))
+            (wide-cas (get (:tmp *s*) (second a)) b)
+            [(to-place (get (:tmp *s*) (second a)) (raw b))])
       st (keeping a b (list 'x (if (wide-type? a) (list 'ew (list 'wst "u128" (raw b) (as a c))) (eff (list 'st (flat-type a) (raw b) (as a c))))))
-      atomic-store (do (when (wide-type? a) (refuse :wide-atomic (k/pr-data s) ": no atomic operation of 128 bits below this"))
+      atomic-store (do (when (wide-type? a) (refuse :wide-atomic (k/pr-data s) ": no row of 128 bits has it (the exclusive pairs and casp, §47.8)"))
                        (keeping a c (list 'x (eff (list 'ast (flat-type a) (raw c) (as a d) (name b))))))
       do [(let [[n t] (node a)] (list 'x (if (wide-type? t) (list 'ew n) (eff n))))]
       fence [(list 'x (list 'fence (name a)))]
@@ -487,7 +518,9 @@
 
 (defn- temp-types "The type of each name of an instruction's statements, u64 when it is given values of several." [ss]
   (reduce (fn [m s] (if (and (seq? s) (= 'let (first s)))
-                      (let [n (second (second s)) t (second (binding [*s* (assoc *s* :types m)] (node (nth s 2))))]
+                      (let [n (second (second s)) e (nth s 2)
+                            ;; casp's wide cas is the let's own statements (`wide-cas`), no node: its type is its own
+                            t (if (and (seq? e) (= 'cas (first e)) (wide-type? (second e))) (second e) (second (binding [*s* (assoc *s* :types m)] (node e))))]
                         (assoc m n (if (or (not (contains? m n)) (= t (m n))) t 'u64)))
                       m))
           {} (mapcat tree ss)))
