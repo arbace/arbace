@@ -8,8 +8,9 @@
 ;;   :I :J :F :D       int (boolean, byte, char and short too), long, float, double
 ;;   [:A DESC]         a reference of static type DESC (a descriptor), of the null type (:null), or of a type not known (nil:
 ;;                     only where the client's :join says so)
-;;   [:X WHY]          a local holding references of two classes that :join cannot join, with its reason: no value may be read
-;;                     from it (:fail then), and a frame has it unusable
+;;   [:X WHY TYPES]    a reference of one of TYPES (a sorted set of descriptors), no two of which :join can join, with a reason:
+;;                     a local whose value is read, or an operand of a block's entry, so at the fixpoint is refused (:fail);
+;;                     in a frame another such local is unusable
 ;;   [:U I]            the object of the new at instruction I, before its constructor
 ;;   :UT               a constructor's this before the constructor call
 ;;   :R                a jsr's return address
@@ -136,16 +137,30 @@
 
 (defn- join-kind
   "The kind of a value that is a on one path and b on another; join the client's class join: (join x y) a descriptor, nil (not
-  known) or [:X WHY]."
+  known) or [:X WHY] (not to be joined)."
   [a b join]
   (cond (= a b) a
         (and (ref? a) (ref? b))
         (let [x (second a) y (second b)]
           (cond (= x :null) b
                 (= y :null) a
-                :else (let [j (join x y)] (if (vector? j) j [:A j]))))
-        (and (tagged? a :X) (or (ref? b) (tagged? b :X))) a
-        (and (tagged? b :X) (ref? a)) b
+                :else (let [j (join x y)] (if (vector? j) [:X (second j) (sorted-set x y)] [:A j]))))
+        (and (tagged? a :X) (= b [:A :null])) a
+        (and (tagged? b :X) (= a [:A :null])) b
+        ;; the types of both, every two that join joined: the same whatever the order of the paths
+        (and (or (tagged? a :X) (tagged? b :X)) (or (tagged? a :X) (ref? a)) (or (tagged? b :X) (ref? b)))
+        (let [types #(if (tagged? % :X) (nth % 2) #{(second %)})
+              add (fn add [s d]
+                    (if (contains? s d)
+                      s
+                      (if-let [[e j] (some (fn [e] (let [j (join e d)] (when-not (vector? j) [e j]))) s)]
+                        (add (disj s e) j)
+                        (conj s d))))
+              s (reduce add (if (tagged? a :X) (nth a 2) (sorted-set (second a))) (types b))]
+          (cond (= 1 (count s)) [:A (first s)]
+                (and (tagged? a :X) (= s (nth a 2))) a
+                (and (tagged? b :X) (= s (nth b 2))) b
+                :else [:X (second (join (first s) (second s))) s]))
         :else :top))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -188,8 +203,8 @@
 (defn- initialized-locals [st k k2] (update st :locals (fn [xs] (if (some #(= k %) xs) (mapv #(if (= k %) k2 %) xs) xs))))
 
 (defn- step
-  "The state after instruction insn on state st."
-  [{:keys [own news new-kind fail strict?]} st {:keys [op args i]}]
+  "The state after instruction insn on state st. final?: at the fixpoint, where a value of types not joined is refused."
+  [{:keys [own news new-kind fail strict? final?]} st {:keys [op args i]}]
   (let [stack (:stack st)
         depth (count stack)
         need (fn [^long k] (when (< depth k) (fail :stack "pop of an empty stack")))
@@ -217,9 +232,9 @@
         (iload lload fload dload aload)
         (let [n (first args) k (get-in st [:locals n])]
           (when (nil? k) (fail :locals "local " n " beyond max_locals"))
-          (when (tagged? k :X) (fail :class (second k)))
+          (when (and final? (tagged? k :X)) (fail :class (second k)))
           (put 0 (case op
-                   aload (if (or (ref? k) (uninit? k) (= k :R)) k
+                   aload (if (or (ref? k) (tagged? k :X) (uninit? k) (= k :R)) k
                              (if strict? (fail :kinds "aload of local " n " at instruction " i ", which holds no reference") [:A nil]))
                    (let [w ('{iload :I lload :J fload :F dload :D} op)]
                      (when (and strict? (not= k w)) (fail :kinds op " of local " n " at instruction " i ", which holds " (pr-str k)))
@@ -229,7 +244,7 @@
           {:stack (popn 1) :locals (set-local (:locals st) (first args) k fail)})
         iinc (assoc st :locals (set-local (:locals st) (first args) :I fail))
         aaload (let [a (second (at 1))]
-                 (put 2 (cond (= a :null) [:A :null]
+                 (put 2 (cond (or (= a :null) (tagged? (at 1) :X)) [:A :null]
                               (and (string? a) (str/starts-with? a "[")) (dk (subs a 1))
                               strict? (fail :kinds "aaload at instruction " i " of " (pr-str a) ", no array")
                               :else [:A nil])))
@@ -308,13 +323,14 @@
                            {:locals (join-locals (:locals a) (:locals b) bi)
                             :stack (mapv (fn [x y] (let [k (join-kind x y #(join %1 %2 bi))]
                                                      (when (= k :top) (fail :stack-kinds "two paths reach a block with " (pr-str x) " and " (pr-str y)))
-                                                     (when (tagged? k :X) (fail :class (second k)))
                                                      k))
                                          (:stack a) (:stack b))})))
         changed (java.util.TreeSet.)
         reach! (fn [bi st]
                  (let [old (aget entries (int bi)) nw (join-state old st bi)]
                    (when (not= old nw) (aset entries (int bi) nw) (.add changed (long bi)))))
+        caught! (fn [h st] (reach! (block-of (:handler h))
+                                   {:locals (:locals st) :stack [[:A (internal->desc (or (:type h) "java/lang/Throwable"))]]}))
         ;; jsr: the locals at the rets seen, joined, and the return blocks
         ret-locals (volatile! nil)
         jsr-returns (volatile! #{})]
@@ -329,9 +345,12 @@
               st (loop [i start st (aget entries (int bi))]
                    (if (< i end)
                      (do (doseq [h hs]
-                           (reach! (block-of (:handler h))
-                                   {:locals (:locals st) :stack [[:A (internal->desc (or (:type h) "java/lang/Throwable"))]]}))
-                         (let [st (step ctx st (nth insns i))]
+                           (caught! h st))
+                         (let [before st st (step ctx st (nth insns i))]
+                           ;; a constructor call as a range's last instruction: its handler may see the object made (HotSpot's
+                           ;; verifier holds the handler to the locals after each instruction too)
+                           (when (and strict? (= 'invokespecial (:op (nth insns i))) (not= (:locals before) (:locals st)))
+                             (doseq [h hs] (caught! h st)))
                            (when (> (long (size (:stack st))) (long max-stack)) (fail :verify "operand stack overflow at instruction " i))
                            (recur (inc i) st)))
                      st))
@@ -353,4 +372,10 @@
             (end-ops op) (doseq [x (distinct (map block-of (targets insn lab)))] (reach! x st))
             :else (next! st "the code falls off its end")))
         (recur (inc rounds))))
+    ;; the values whose types never joined
+    (dotimes [bi nb]
+      (when-let [st (aget entries bi)]
+        (doseq [k (:stack st)] (when (tagged? k :X) (fail :class (second k))))
+        (when (some #(tagged? % :X) (:locals st))
+          (reduce (fn [st i] (step (assoc ctx :final? true) st (nth insns i))) st (range (nth starts bi) (end-of bi))))))
     entries))

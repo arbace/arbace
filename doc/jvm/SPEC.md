@@ -367,6 +367,8 @@ version before 51, whose verifier infers.
   unusable locals at the end are not stated, the kind is the shortest (§7.4). The table comes after the debug tables and before the
   type annotations, as javac has it. An object between its `new` and its constructor is `[:uninit L]`; where no label stands at the
   `new`, one is added (`N` and the instruction's number).
+- **A handler** has the locals that every instruction of its range has before it, and after a constructor call: a range that ends
+  with one shows its handler the object made and not made, a local no frame can use.
 - **Two classes that meet** become their common superclass; one with an interface is `Object`, which the verifier takes for any
   interface (JVMS 4.10.1.2); two arrays meet by their components, a primitive's with another in `Object`; null gives the other.
   The superclasses are read, in this order, from the class itself, `-cp`'s directories (`NAME.class`, or `NAME.ae` of symbolic forms)
@@ -375,9 +377,10 @@ version before 51, whose verifier infers.
 
 | kind | what |
 |---|---|
-| `:class` | two classes meet in a value that is read, and a superclass of one is in none of the places above. A local of such a meeting that nothing reads is unusable in the frame, which is no guess |
-| `:unreached` | code no path reaches: a frame would have to be invented for it. One shape has its frame, no local and a `Throwable` on the stack: nops and an `athrow` outside every handler's range, what ASM leaves in such code's place |
-| `:uninit` | a block reached with `this` initialized on one path only; a `new` run again with its last object on the stack; a constructor called on an initialized object |
+| `:class` | two classes meet in a value that is read, and a superclass of one is in none of the places above. A local of such a meeting that nothing reads is unusable in the frame, which is no guess; one where a third path brings what joins them all (`Object`) is that, whatever the order of the paths |
+| `:unreached` | code no path reaches: a frame would have to be invented for it. One shape has its frame, no local and a `Throwable` on the stack: nops and an `athrow` outside every handler's range, what ASM leaves in such code's place (`:verify` where max_stack is 0, which no frame fits) |
+| `:text` | text that is not symbolic (`bin/repr-jvm read` without `--symbolic`): its tables are not made |
+| `:uninit` | a block reached with `this` initialized on one path only (a handler over the constructor's own call too); a `new` run again with its last object on the stack; a constructor called on an initialized object |
 | `:jsr` | `jsr` or `ret`, which such a class file cannot hold |
 | `:stack-height`, `:stack-kinds`, `:kinds`, `:stack`, `:locals`, `:verify`, ... | code no frame makes valid (two stacks at one place, a local read as another kind, `max_stack` or `max_locals` passed) |
 
