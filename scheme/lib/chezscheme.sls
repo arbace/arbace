@@ -793,12 +793,22 @@
   (define enable-unsafe-application (make-parameter #f))
   (define enable-unsafe-variable-reference (make-parameter #f))
   (define enable-type-recovery (make-parameter #t))
-  (define print-radix (make-parameter 10))
+  ;; crops-silent-1223 (main's silent-limits report, ten 8): si's printer reads none of Chez's printer limits, so a value it would
+  ;; not honour is refused by name rather than taken and ignored: print-radix 10 alone (Chez's 2 to 36), print-length and print-level
+  ;; #f alone (Chez's a fixnum), print-vector-length #f alone (Chez's default, misc.ms's mat print-vector-length; it was #t here
+  ;; though si prints no length). Chez's own errors (a radix past 36, a negative length) stay its errors.
+  (define (print-limit who ok? chez? what)
+    (make-parameter (if (eq? who 'print-radix) 10 #f)
+      (lambda (x)
+        (unless (chez? x) (assertion-violation who "invalid argument" x))
+        (unless (ok? x) (assertion-violation who (string-append "si's printer does not carry it: " what) x))
+        x)))
+  (define print-radix (print-limit 'print-radix (lambda (x) (eqv? x 10)) (lambda (x) (and (fixnum? x) (<= 2 x 36))) "10 alone"))
   (define print-gensym (make-parameter #t))
-  (define print-length (make-parameter #f))
-  (define print-level (make-parameter #f))
+  (define print-length (print-limit 'print-length not (lambda (x) (or (not x) (and (fixnum? x) (>= x 0)))) "#f alone"))
+  (define print-level (print-limit 'print-level not (lambda (x) (or (not x) (and (fixnum? x) (>= x 0)))) "#f alone"))
   (define print-brackets (make-parameter #t))
-  (define print-vector-length (make-parameter #t))
+  (define print-vector-length (print-limit 'print-vector-length not (lambda (x) #t) "#f alone"))
 ;; SMR7: Chez's cflonum operations (the User's Guide, 8.5): a cflonum is a flonum or an inexact complex number whose parts are
   ;; flonums; each operation takes cflonums only
   (define (cflonum? x) (or (flonum? x) (and (number? x) (not (real? x)) (inexact? x))))
