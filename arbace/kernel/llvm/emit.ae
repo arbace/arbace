@@ -2409,6 +2409,46 @@
     (doseq [w ws] @w)
     (with-meta (mapv #(.get out %) (range (count lines))) {:stale @(:stale ctx)})))
 
+;; the census (llvm-direct-real-1223, doc/core/SPEC.md §58): each module of real programs' IR emitted whole, then each of its
+;; functions alone, the module's other definitions made declarations, so that every refusal is counted and not only the first
+;; (llvm-real-1223's census of the lowering, §57, made for the direct emission). Emission only: nothing raised, linked or run.
+(defn- as-declare [f]
+  (let [[_ n ret params & kv] f
+        ps (mapv (fn [p] (if-not (sequential? p) p (vec (remove #(and (symbol? %) (str/starts-with? (name %) "%")) p)))) params)
+        kv (->> (partition-all 2 kv) (remove #(#{:body :linkage} (first %))) (apply concat))]
+    (apply list 'llvm/declare n ret ps kv)))
+
+(defn- census-outcome
+  "emitted, refused (direct/CLASS): MESSAGE, or crash: MESSAGE (the first 300 characters)."
+  [forms]
+  (let [clip (fn [s] (let [s (str s)] (subs s 0 (min 300 (count s)))))]
+    (try (binding [*out* (java.io.StringWriter.)] (emit-module ((requiring-resolve 'arbace.llvm.run/normalize) forms))) "emitted"
+         (catch arbace.lang.ExceptionInfo e
+           (if-let [c (:direct/class (ex-data e))]
+             (str "refused (direct/" (name c) "): " (clip (.getMessage e)))
+             (str "crash: " (clip (.getMessage e)))))
+         (catch Throwable e (str "crash: " (.getName (class e)) ": " (clip (.getMessage e)))))))
+
+(defn census
+  "LIST's lines PROG MODULE PATH: OUT's lines PROG MODULE FUNCTION OUTCOME MS, the module's own with FUNCTION *."
+  [list out]
+  (with-open [w (java.io.FileWriter. ^String out)]
+    (doseq [line (remove str/blank? (str/split-lines (slurp list)))
+            :let [[prog m path] (str/split line #"\t")
+                  t0 (System/currentTimeMillis)
+                  forms (try ((requiring-resolve 'arbace.repr.llvm/read-ll) path) (catch Throwable e e))]]
+      (if (instance? Throwable forms)
+        (.write w (str prog "\t" m "\t*\tread: " (str/replace (str (.getMessage ^Throwable forms)) #"\s+" " ") "\t0\n"))
+        (let [o (census-outcome forms)]
+          (.write w (str prog "\t" m "\t*\t" (tsv-esc o) "\t" (- (System/currentTimeMillis) t0) "\n"))
+          (let [defs (keep-indexed (fn [i f] (when (= 'llvm/define (first f)) i)) forms)]
+            (doseq [i defs]
+              (let [t1 (System/currentTimeMillis)
+                    fs (vec (map-indexed (fn [j f] (if (and (= 'llvm/define (first f)) (not= i j)) (as-declare f) f)) forms))
+                    o (census-outcome fs)]
+                (.write w (str prog "\t" m "\t" (second (nth forms i)) "\t" (tsv-esc o) "\t" (- (System/currentTimeMillis) t1) "\n")))))))
+      (.flush w))))
+
 (defn -main [& args]
   (case (first args)
     ;; direct ROOT WORK LIST THREADS [RTLIB]: WORK/direct.tsv, a line a module (RTLIB: the modules that unwind linked with C++'s
@@ -2434,4 +2474,6 @@
                (println (str "   refused by class: "
                              (pr-str (into (sorted-map) (frequencies (for [[_ v why] rows :when (= v :refused)] (first (str/split (str why) #":"))))))))
                (System/exit (if (or (some #(#{:fail :throw} (second %)) rows) (seq (:stale (meta rows)))) 1 0)))
-    (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS [RTLIB]") (System/exit 2))))
+    ;; census LIST OUT (llvm-direct-real-1223, §58): LIST's modules emitted whole and function by function, OUT a line each
+    "census" (let [[_ list out] args] (census list out) (System/exit 0))
+    (do (println "arbace.kernel.llvm.emit: direct ROOT WORK LIST THREADS [RTLIB] | census LIST OUT") (System/exit 2))))
