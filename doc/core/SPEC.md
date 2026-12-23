@@ -34606,7 +34606,8 @@ Limits, each refused by name: the condition of `if constexpr` with a new-express
 constexpr object of a class read as a constant; a goto out of a scope with destructors; template parameters of class type and `auto`
 ones; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
-`std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1).
+`std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
+an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.
 
 **Some limits are silent**, in a requirement, a `decltype` of a substitution and the traits; outside them the program is refused, or it is
 ill-formed and no compiler takes it. `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With
