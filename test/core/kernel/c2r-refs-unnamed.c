@@ -1,6 +1,5 @@
 // Parameters without a name in front of a pointer and around it (C23 6.9.2p6): a fact's place counts them, the printed body has no
 // operation for them (SPEC.md §15.7.2). From refs-go-1222.
-// c2r-refs: unbuilt E0061 c2r drops a parameter without a name from the signature and not from the calls (c2r-left-1222's e2e0c1132)
 // c2r-ref: second.p ref-mut
 // c2r-ref: around.v slice
 // c2r-ref: behind.q ref-mut
