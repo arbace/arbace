@@ -26,9 +26,16 @@
 #                              checked at test/c/corpora.edn's commit and tree, no local change), cc's
 #                              package given tools/ccdump/overlay/export.go by -overlay, the
 #                              dependencies from Go's module cache (GOPROXY=off), TamaGo's go, no cgo
-#   bin/repr-c gcc-tests       gcc 15.2's tarball (.tmp/repr-c/gcc-15.2.0.tar.xz, fetched when absent,
-#                              REPR_C_GCC_TARBALL another copy) checked against the pin and its
+#   bin/repr-c gcc-tests       gcc 15.2's tarball (gcc-tarball's) checked against the pin and its
 #                              testsuite extracted into .tmp/repr-c/gcc-15.2.0/
+#   bin/repr-c gcc-tarball     the tarball's path: REPR_C_GCC_TARBALL, else the pin's :fetched-into (.tmp/c1/gcc/) here or in
+#                              the main checkout, else .tmp/repr-c/ here or there, else fetched by its pin into the
+#                              main checkout's :fetched-into (a300's reader, C9 and C11); checked against the pin
+#   bin/repr-c gcc-options [--check]
+#                              the same tarball's option files (arbace.repr.c.gccopts's list) extracted afresh, the
+#                              tarball checked against its pin each time, and their records written to
+#                              test/c/gcc-options.edn, C's allow-list's names (c-options-1223, D2); --check compares instead
+#                              (the tarball never fetched: absent, it fails naming its pin and bin/repr-c gcc-tarball)
 #   bin/repr-c lex FILE...     the port's lexer's tokens of each FILE, ccdump's mode lex
 #   bin/repr-c pp [--std S] [--text] [OPTION...] FILE...
 #                              the port's preprocessed stream of each FILE (ccdump's mode pp; --text:
@@ -101,7 +108,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 gcc_include() { echo "${REPR_C_GCC_INCLUDE:-$(gcc -print-file-name=include 2>"$TMPDIR/repr-c-gcc.err" || true)}"; }
 # the target (c/README.md): Arbace's c/target and sysroot by default, gcc's test/c/host under ARBACE_C_TARGET=gcc
 . "$root/bin/lib/repr-c/sysroot.bash"
-case "${1:-}" in host|target|gcc|gcc-tests|ccdump-build|corpus-dedup|-h|--help|"") ;; *) c_sysroot || exit 1 ;; esac
+case "${1:-}" in host|target|gcc|gcc-tests|gcc-options|ccdump-build|corpus-dedup|-h|--help|"") ;; *) c_sysroot || exit 1 ;; esac
 EPOCH=1793145600 # 2026-10-28 00:00:00 UTC (CS43 (a))
 host_dir=$root/test/c/host
 . "$root/bin/lib/crops/gowhim.bash" # go-whim by its pin (bin/go-whim; GOWHIM first)
@@ -155,13 +162,56 @@ ccdump_build() {
   echo "$out/ccdump"
 }
 
-gcc_tests() {
-  local tb=${REPR_C_GCC_TARBALL:-$root/.tmp/repr-c/gcc-15.2.0.tar.xz} dir=$root/.tmp/repr-c/gcc-15.2.0 want url
+gcc_tarball() { # WHO [--fetch]: the pinned gcc 15.2 tarball's path, checked against the pin; fetched by its pin when absent
+  # only with --fetch, the verbs whose job is fetching (gcc-tarball, gcc-tests). C11 (built as recommended, not ruled by the
+  # user): a check never fetches: without --fetch an absent tarball fails by the pin's name, the command to run printed.
+  # Its places, the first that holds it: REPR_C_GCC_TARBALL; the pin's :fetched-into (test/c/corpora.edn, .tmp/c1/gcc/,
+  # where bin/cppi and repr-cpp take it too) in this checkout, then in the main checkout; the place gcc-tests used before,
+  # .tmp/repr-c/, in each. None: fetched by its pin into the main checkout's :fetched-into (a300's reader, C9 and C11)
+  local who=$1 fetch=${2:-} tb= want url cmain into p
   want=$(pin '[:pins :gcc-15.2.0 :sha256]')
-  # a worktree's or the clean run's clone's first use takes the main checkout's copy (checked against the pin below) before fetching
+  into=$(pin '[:pins :gcc-15.2.0 :fetched-into]')
   # the main checkout: a worktree's (.tmp/worktrees/NAME) or the clean run's clone's (.tmp/gate-clean/SHA, also of a worktree), else this one (queue 150)
-  local cmain; cmain=${root%%/.tmp/gate-clean/*}; cmain=${cmain%%/.tmp/worktrees/*}
-  [ -n "${REPR_C_GCC_TARBALL:-}" ] || [ -f "$tb" ] || [ ! -f "$cmain/.tmp/repr-c/gcc-15.2.0.tar.xz" ] || tb=$cmain/.tmp/repr-c/gcc-15.2.0.tar.xz
+  cmain=${root%%/.tmp/gate-clean/*}; cmain=${cmain%%/.tmp/worktrees/*}
+  if [ -n "${REPR_C_GCC_TARBALL:-}" ]; then
+    tb=$REPR_C_GCC_TARBALL
+  else
+    for p in "$root/$into" "$cmain/$into" "$root/.tmp/repr-c/gcc-15.2.0.tar.xz" "$cmain/.tmp/repr-c/gcc-15.2.0.tar.xz"; do
+      [ -f "$p" ] && { tb=$p; break; }
+    done
+    [ -n "$tb" ] || tb=$cmain/$into
+  fi
+  if [ ! -f "$tb" ] && [ "$fetch" != --fetch ]; then
+    echo "$who: no gcc-15.2.0 tarball (test/c/corpora.edn's pin :gcc-15.2.0) at $tb; a check never fetches: run bin/repr-c gcc-tarball" >&2
+    return 1
+  fi
+  if [ ! -f "$tb" ]; then
+    mkdir -p "${tb%/*}"
+    # one fetch at a time (its own lock: gcc-tests holds gcc-tests.lock around its call)
+    (
+      flock 9
+      if [ ! -f "$tb" ]; then
+        url=$(pin '[:pins :gcc-15.2.0 :url]')
+        echo "== fetching $url" >&2
+        # C13 (a300's reader): the part's digest checked before it takes the place, and the part removed on any failure
+        # (a transfer failing midway, a download of another digest): nothing but the pinned tarball is left there
+        if curl -fsSL -o "$tb.part" "$url" && [ "$(sha256sum "$tb.part" | cut -d' ' -f1)" = "$want" ]; then
+          mv "$tb.part" "$tb"
+        else
+          echo "$who: the fetch of $url failed, or is not the pinned tarball" >&2
+          rm -f "$tb.part"
+        fi
+      fi
+    ) 9> "${tb%/*}/gcc-tarball.lock" || : # its failure is the check's below
+  fi
+  [ -f "$tb" ] || { echo "$1: no tarball at $tb (its fetch failed)" >&2; return 1; }
+  [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$want" ] || { echo "$1: $tb is not the pinned tarball" >&2; return 1; }
+  echo "$tb"
+}
+
+gcc_tests() {
+  local dir=$root/.tmp/repr-c/gcc-15.2.0 want tb
+  want=$(pin '[:pins :gcc-15.2.0 :sha256]')
   if [ -f "$dir/.sha256" ] && [ "$(cat "$dir/.sha256")" = "$want" ]; then echo "$dir"; return; fi
   mkdir -p "$root/.tmp/repr-c"
   # one unpacking at a time (2026-12-16: two callers at once, bin/core-kernel's c and flat, each removed the other's tree
@@ -169,17 +219,30 @@ gcc_tests() {
   # own process), the tree checked again once it is ours
   exec 8> "$root/.tmp/repr-c/gcc-tests.lock"; flock 8
   if [ -f "$dir/.sha256" ] && [ "$(cat "$dir/.sha256")" = "$want" ]; then echo "$dir"; return; fi
-  if [ ! -f "$tb" ]; then
-    url=$(pin '[:pins :gcc-15.2.0 :url]')
-    echo "== fetching $url" >&2
-    curl -fsSL -o "$tb.part" "$url" && mv "$tb.part" "$tb"
-  fi
-  [ "$(sha256sum "$tb" | cut -d' ' -f1)" = "$want" ] || { echo "gcc-tests: $tb is not the pinned tarball" >&2; return 1; }
+  tb=$(gcc_tarball gcc-tests --fetch) || return 1
   rm -rf "$dir"; mkdir -p "$dir.x"
   tar -xJf "$tb" -C "$dir.x" gcc-15.2.0/gcc/testsuite
   mv "$dir.x/gcc-15.2.0" "$dir"; rmdir "$dir.x"
   echo "$want" > "$dir/.sha256"
   echo "$dir"
+}
+
+gcc_options() { # [--check]: test/c/gcc-options.edn from the pinned tarball's option files (c-options-1223, D2)
+  # a300 (2026-12-23): the files are extracted afresh from the tarball, its digest checked against the pin, on every run, into
+  # a directory of this run's own (removed after): an extracted tree is never trusted on a marker of its own; the tarball
+  # found at its pin's place (gcc_tarball, a300's reader C9 and C11): never fetched here, a check's tool
+  local tb dir want f files=() rc
+  want=$(pin '[:pins :gcc-15.2.0 :sha256]')
+  tb=$(gcc_tarball gcc-options) || return 1
+  for f in $(arbace_tool -e "(require 'arbace.repr.c.gccopts) (run! println arbace.repr.c.gccopts/opt-files)"); do
+    files+=("gcc-15.2.0/gcc/$f")
+  done
+  mkdir -p "$root/.tmp/tmp"
+  dir=$(mktemp -d "$root/.tmp/tmp/gcc-options.XXXXXX") || return 1
+  tar -xJf "$tb" -C "$dir" "${files[@]}" || { rm -rf "$dir"; return 1; }
+  (cd "$root" && arbace_tool -m arbace.repr.c.gccopts "$dir/gcc-15.2.0/gcc" test/c/gcc-options.edn "$want" "$@"); rc=$?
+  rm -rf "$dir"
+  return $rc
 }
 
 host_record() {
@@ -315,6 +378,8 @@ case $cmd in
     esac ;;
   ccdump-build) ccdump_build "$@" ;;
   gcc-tests) gcc_tests ;;
+  gcc-options) gcc_options "$@" ;;
+  gcc-tarball) gcc_tarball gcc-tarball --fetch ;;
   lex) arbace_tool -m arbace.repr.c.lex "$@" ;;
   pp) arbace_tool -m arbace.repr.c.ppcheck pp "$host_dir" "$@" ;;
   parse) arbace_tool -m arbace.repr.c.parse "$host_dir" "$@" ;;

@@ -230,7 +230,7 @@ which is what CS23 (a) compares with cemit (on the files cemit prints).
 |---|---|
 | the first argument | the file's base name, as written to disk by the printer |
 | `:std` | `:c89` `:c99` `:c11` `:c17` `:c23`, or GNU's `:gnu89` ... `:gnu23` (CS3 (a)): the standard the file is read and checked at, from its corpus' action (§15.3) |
-| `:args` | the reference's options that change the read or the program (`-D`, `-U`, `-I`, `-include`, `-fpermissive`, `-funsigned-char`, `-fwrapv`...), verbatim, in order; absent when none |
+| `:args` | the reference's options that change the read or the program (`-D`, `-U`, `-I`, `-fpermissive`, `-funsigned-char`, `-fwrapv`..., the allow-list's modelled ones, §12.3), in order, the last of one variable alone; absent when none |
 | `:name` | the path the namespace came from, when it is not NAME's plain image (§4.1) |
 | `:host` | the digest of the host data the read used (§9.1: the reference's predefined macros, include paths and `__has_*` answers), so a read is reproducible from its record |
 | `:positions` | `:full` when the unit was read in mode `:full` (§10.2); absent for `:lines` |
@@ -2839,6 +2839,86 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   the program in another meaning. Their defaults are taken. C++'s own route refuses the same rows but `-I-` and
   `-fsso-struct` (arbace.cpp.codegen's `gen-file`; the auto route gives such a program to clang), and `-funsigned-bitfields`,
   which it does not model.
+- **Every option is judged by an allow-list** (c-options-1223, D1-D7; built as recommended, not ruled by the user): no option
+  is dropped. arbace.repr.c.host's `option-verdict` reads gcc 15.2's own option records (test/c/gcc-options.edn, generated
+  from the pinned tarball's x86_64-linux `.opt` files by `bin/repr-c gcc-options`, checked by `--check`: a record's class,
+  Warning, Optimization, Param, its arity and whether it is one variable) and gives each spelling one of three verdicts, the
+  first row that matches deciding (`unmodelled-options` above, then file-config's own branches, then `option-rules`):
+  - *modelled*: kept in `:args`, so the reference is given it (bin/lib/ci/record-ref) and a read configured again from the run
+    list's line (`list-args`, `list-opts`: arbace.c.run's nodes-list, cf2g's compile-list) is the read's (D1): the standard,
+    `-D`, `-U`, `-I` and the directory flags, `--embed-dir`, `-O`'s levels (`__OPTIMIZE__`, `__OPTIMIZE_SIZE__` for `-Os` and
+    `-Oz`, `__NO_INLINE__` kept under `-fno-inline`), the char and bit-field signedness, `-trigraphs`, `-fpreprocessed`,
+    `-pedantic`, `-Wpedantic`, `-pedantic-errors`, `-fpermissive`, `-Wno-implicit-int`, the `-Wno-` of the C23 and C2y
+    compatibility pedwarns, `-fno-builtin` (and `-fbuiltin`), `-fwrapv`, `-fwrapv-pointer`, `-fno-strict-overflow` (ci's own
+    rule), `-ftrapv` (a named limit, §13.2: the reference is given it too), and `-fexec-charset=` (the read judges no character constant; a run refuses it);
+  - *modelled by gcc's macros* (D5): an option whose whole effect on what ci computes is a set of predefined macros, plus
+    effects ci already has (no builtins, inlining off), given its macros by gcc's own `-dM -E` difference
+    (test/c/gcc-macros.edn): `-ffreestanding`, `-fpic` and its kin, `-pthread`, `-fexceptions`, `-fstack-protector*`,
+    `-fcf-protection`, `-march=` and `-mtune=`, and the x86 ISA options (a builtin ci lacks is refused by name when called).
+    While that file records no answer for a spelling, the spelling is refused; one recorded without a change is taken; one gcc
+    refuses (`-mtune=i686` on x86-64) is refused with gcc's words; one that changes `__BIGGEST_ALIGNMENT__` (`-mavx`'s 32,
+    `-mavx512f`'s 64) is refused as a layout, since a bare `aligned` is ci's 16. The file is main's run of
+    bin/lib/repr-c/gcc-macros with the pinned gcc and g++ 15.2.0 (Alpine 15.2.0-r9, the oracle tier's, never at check time);
+    Alpine's own `_FORTIFY_SOURCE` 2 from `-O1` up is left out (host's `alpine-macros`; GCC's gcc defines none, as main
+    ruled, not ruled by the user), and its baseline holds Alpine's default `-fPIE`'s `__PIE__`;
+  - *modelled for the builder*: `-fgnu89-inline` and `-fno-gnu89-inline` (built as recommended, not ruled by the user): their macros
+    (`__GNUC_GNU_INLINE__` or `__GNUC_STDC_INLINE__`) and the unit's `:gnu89-inline`, which arbace.c.build's `inline-only`
+    takes over the standard's default (an `extern inline` definition emits no body); `-fcommon` and `-fno-common`, the unit's
+    `:common` (crops-silent-2-1223);
+  - *taken*: changes nothing a UB-free program computes or the dg judge compares, so left out of `:args` and the reference's
+    arguments: gcc's Warning class (the dg judge compares error lines only), Optimization class (ci gives `-O0`'s answers),
+    Param class, dumps, reports and debug information, the defaults of x86-64 Linux restated (`-m64`, `-mlong-double-80`,
+    `-mfpmath=sse`, ...), code generation and the link (`-mno-stv`, `-flto`, `-Wno-psabi`, ...), and the preprocessor's output
+    form (`-P`, `-M`, `-fdirectives-only`);
+  - *refused by name*, the file a refusal of class `option` with the option and its kind: gcc's arithmetic past IEEE's
+    (`-ffast-math` and its parts, `-Ofast`, `-fexcess-precision=`); `-frounding-math` and `-fsignaling-nans`, since ci folds
+    what gcc then leaves to run time (an inexact `long double` operation's `FE_INEXACT`, a signaling NaN constant folded
+    quiet: op-fcv-1223's rules); instrumentation (`-finstrument-functions*`, `-fsanitize=`, `-pg`, coverage); which diagnostics
+    are errors (`-Werror*`, `-Wno-error=`, the `-Wno-` of gcc 15's permerrors but implicit int's); a language, dialect, search or
+    character set the read does not read (`-traditional-cpp`, of which only the C23 directives' absence was modelled;
+    `-include`, `-imacros`, `-nostdinc`, `-undef`, `-x`, an input character set other than UTF-8); options handed
+    to another tool (`-Wl,`, `-Xlinker`, ...); the build host's processor (`-march=native`); a standard gcc's C has not
+    (`-std=c++20`); a Separate option without its argument; an option no row names, or not gcc's.
+  The last spelling of one variable wins (D3: `-O2 -O0` is `-O0`, `-mfpmath=387 -mfpmath=sse` is SSE's, `-fwrapv -fno-wrapv`
+  is neither), each spelling of an accumulating one counts (`-D`, `-Werror=`); a Separate option takes its next word (`-isystem
+  DIR`, `-MF FILE`, `--param N=V`). The dg route's preprocess tests refuse as its compile tests do. C++'s code generator
+  (arbace.cpp.codegen's `gen-file`, D6) refuses by the same table's `:cpp` column: g++'s standards, C++'s own options
+  (`-fno-rtti`, `-fstrict-enums`, ... the ones its run lists keep), g++'s `-dM` differences (test/cpp/gxx-macros.edn) where they
+  are not gcc's, and an option of C's alone taken, as gcc warns and ignores it (and the other way round). C++'s run lists
+  (bin/lib/cppi/lists.bash's `cppi_opts`) still keep only their named options and drop the rest on both sides: not yet judged
+  by the table.
+- **The allow-list after a300's review** (c-options-1223; each built as recommended, not ruled by the user): an alias
+  has its target's verdict, read from gcc's own Alias records (test/c/gcc-options.edn's ALIAS column, a target the one
+  record of its opt_enum name, mangled, that has an enum name, neither an Alias nor an Ignore, as opth-gen.awk gives them:
+  `--optimize` is `-O`, `--pedantic` is `-Wpedantic`, `-freg-struct-return` is `-fno-pcc-struct-return` by NegativeAlias), and
+  file-config reads it as its target. A row never takes or models a spelling gcc's records lack (`-fno-trivial-auto-var-init`,
+  an error of gcc 15). Under `-pedantic-errors` a pedwarn's `-Wno-` (`-Wno-pedantic`, `-Wno-vla`, `-Wno-long-long`, ... host's
+  `pedwarn-warnings`: the options of the pedwarns of gcc's C front end and libcpp that are on by default or by `-pedantic`,
+  and `-Wno-c90-c99-compat` and `-Wno-c99-c11-compat`, which suppress every pedwarn_c90 and pedwarn_c99 pedwarn) takes
+  an error away and is refused; alone it is a warning's; no corpus gives one, so the dg route and the run route refuse
+  it alike. For C++, g++'s errors by default turned off (`-Wno-narrowing`, `-Wno-changes-meaning`, `-Wno-template-body`,
+  `-Wno-delete-incomplete`) are refused, `-I-` is refused as for C, and an option modelled by gcc's macros is refused by
+  name until C++'s route applies the macros (c-options-cpp-1223). Two ISA options on one line (ix86_isa_flags' records,
+  `-march=`; one taken, as `-m64` or `-march=x86-64`, the host's defaults restated, is none, a taken `-mno-X` one only
+  where another's measured delta defines X's macro, `__X__` (`-mno-sse4`'s `__SSE4_1__`, `-mno-3dnowa`'s `__3dNOW_A__`,
+  else the whole delta of `-mX` where it lacks `__X__`), which it takes back, or where X or the other is unmeasured;
+  `-mno-xsave` always one, its UNSET mask every AMX feature's while only `-mamx-tile` implies XSAVE) are refused by name
+  unless gcc's `-dM` measured that pair (a key of gcc-macros.edn's :checked): the deltas measured alone do not add up
+  (`-mavx2 -mno-avx` keeps neither `__AVX2__` nor `__AVX__` in gcc). `-ftrapv` and `-fwrapv`: judged on the order given
+  before the families' last spellings (opts.cc 3357-3372: a later `-fwrapv` or `-fno-strict-overflow` clears `-ftrapv`,
+  whatever follows in their families, and a later `-ftrapv` clears `-fwrapv`). `-ffp-contract=` is taken: the judge is
+  `-O0`'s, which fuses nothing. The run route's read ends with the judge's own tail after ARGS, `-O0 -fno-stack-protector`
+  (arbace.repr.c.host's `judge-tail`, which bin/lib/ci/record-ref gives gcc too; arbace.c.run's `run-options`, nodes-list
+  and cf2g's compile-list), so a file whose options say `-O2` or `-fstack-protector-all` is read without `__OPTIMIZE__` or
+  `__SSP_ALL__` as gcc's judge compiles it; the dg route keeps the file's level. C++'s gen-file takes each family's last
+  spelling too. `bin/repr-c gcc-options --check` extracts the option files afresh from the pinned tarball each time, found
+  at its pin's place (test/c/corpora.edn's :fetched-into, the main checkout's too) and never fetched: a check never fetches,
+  and an absent tarball fails by the pin's name, naming `bin/repr-c gcc-tarball`, the verb that fetches, which checks the
+  download's digest before it takes the place and leaves no part; and is the oracle tier's step c-gcc-options.
+- **Two former false passes, now refusals** (c-options-1223's record rows): torture-execute/eeprof-1.c (`-finstrument-functions`:
+  the option was dropped on both sides, gcc's code and ci's both abort, status 134, where the test means exit 0 with its option;
+  the reference, given the option now, ends 0, and the file stays refused by name, built as recommended, not ruled by the user) and
+  torture-execute/pr39501.c (`-ffast-math`, dropped on both sides).
 - **`-funsigned-bitfields` is modelled** (F1, crops-silent-2-1223, modelled rather than refused as built as recommended, not ruled by
   the user; `-fno-signed-bitfields` its other spelling, the last of it and
   `-fsigned-bitfields`/`-fno-unsigned-bitfields` winning): a bit-field of an integer type is unsigned unless its declaration
