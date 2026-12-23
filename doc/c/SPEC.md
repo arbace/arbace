@@ -2776,7 +2776,8 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   the run it follows and aligns the record and the next member to its type, and is ignored after a non-bit-field. `gcc_struct`,
   the default here, undoes it (of the two, the first written wins); `-mms-bitfields` itself is refused by name (below). Measured:
   `test/c/run/ms-struct.c`.
-- **gcc's options the read does not model are refused by name** (K1, crops-silent-2-1223, and its review's F2): one table,
+- **gcc's options the read does not model are refused by name** (K1, crops-silent-2-1223, and its review's F2; the one table built as
+  recommended, not ruled by the user): one table,
   arbace.repr.c.host's `unmodelled-options`, a row an option with the crops that refuse it and why. `-mms-bitfields`,
   `-fpack-struct` (and `=N`), `-fshort-enums`, `-fshort-wchar`, `-mlong-double-64`, `-mlong-double-128`, `-m96bit-long-double`,
   `-m32`, `-mx32`, `-m16`, `-mabi=ms`, `-fpcc-struct-return` (every aggregate returned in memory) and `-fsso-struct=big-endian`
@@ -2786,9 +2787,11 @@ The SysV x86-64 psABI's, which gcc follows (cc's `abi.go` holds the same tables 
   the program in another meaning. Their defaults are taken. C++'s own route refuses the same rows but `-I-` and
   `-fsso-struct` (arbace.cpp.codegen's `gen-file`; the auto route gives such a program to clang), and `-funsigned-bitfields`,
   which it does not model.
-- **`-funsigned-bitfields` is modelled** (F1, crops-silent-2-1223; `-fno-signed-bitfields` its other spelling, the last of it and
-  `-fsigned-bitfields`/`-fno-unsigned-bitfields` winning): a bit-field of an integer type is unsigned unless its own specifiers
-  say `signed`, a typedef's type too (a signed one included), as gcc's grokdeclarator (`explicit_signed_p`, `INTEGER_TYPE`);
+- **`-funsigned-bitfields` is modelled** (F1, crops-silent-2-1223, modelled rather than refused as built as recommended, not ruled by
+  the user; `-fno-signed-bitfields` its other spelling, the last of it and
+  `-fsigned-bitfields`/`-fno-unsigned-bitfields` winning): a bit-field of an integer type is unsigned unless its declaration
+  says `signed`: a typedef of plain `int` gives an unsigned one, a typedef declared `signed` (through a chain of typedefs too) a signed
+  one, as gcc's grokdeclarator (`explicit_signed_p`, `INTEGER_TYPE`; `C_TYPEDEF_EXPLICITLY_SIGNED`, read back by declspecs_add_type);
   `_BitInt`, `_Bool` and enumerations keep theirs (gcc.dg/bitint-34.c; test/c/judge/unsigned-bitfields-run.c). So are
   `-fno-signed-char` and `-fno-unsigned-char`, `-funsigned-char`'s and `-fsigned-char`'s other spellings (CS133).
 - Padding bytes' values: zero in static storage; otherwise unspecified (6.2.6.1), and a struct
@@ -2999,7 +3002,8 @@ store outside a live block, a `free` of what was not allocated, a null dereferen
 `0x1ffffffff`, gcc's code reads the low 32 bits (-1) and ci's 8589934591. ci narrows a prototyped parameter of 8 or 16 bits at
 the function's entry, as gcc's callee code does (crops-silent-1223, test/c/run/param-narrow.c), and a 32-bit one is not narrowed.
 
-**A named limit: `-ftrapv`** (crops-silent-2-1223's review): gcc's code aborts on a signed integer overflow (`+`, `-`, `*`, negation); ci's
+**A named limit: `-ftrapv`** (crops-silent-2-1223's review; a limit rather than a refusal as built as recommended, not ruled by the
+user): gcc's code aborts on a signed integer overflow (`+`, `-`, `*`, negation); ci's
 wraps, as without it (the overflow is undefined, 6.5p5). The read takes the option rather than refuse it, since a kept pass gives
 it (gcc.dg/bitint-64.c, a compile test of check-dg); a program that relies on the abort runs on.
 
