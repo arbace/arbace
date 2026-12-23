@@ -112,7 +112,7 @@
     fprintf format pretty-print andmap ormap most-positive-fixnum most-negative-fixnum eq-hashtable? fxsra fxsll
     fxsrl fxlogand fxlogor fxlogxor fxlognot fxquotient fxremainder fxmodulo fxabs integer-length bignum? ratnum? box
     unbox set-box! box? append! reverse! list-copy fluid-let module import real-time cpu-time make-parameter parameterize
-    atom? exact-nonnegative-integer? char- string-truncate! bytevector-truncate! get-string-some! get-bytevector-some! enumerate
+    atom? exact-nonnegative-integer? char- string-truncate! bytevector-truncate! get-string-some! get-bytevector-some! display-condition enumerate
     fxnonnegative? fxnonpositive? subst substq substv subst! substq! substv! remq! remv! remove! call/1cc
     exclusive-cond define-values interaction-environment transcoder?
     ;; SC180 (b): Chez's port procedures (go/arbace/scm/prim_io.ae)
@@ -163,7 +163,8 @@
           (only (psyntax system $all) $print-check!)
           ;; crops-silent-3: Chez's fxvectors, the immutable objects' mark, string-truncate! (go/arbace/scm/prim_vector.ae)
           (only (psyntax system $all) fxvector? fxvector make-fxvector fxvector-length fxvector-ref fxvector-set! fxvector->list list->fxvector
-                fxvector-copy fxvector-fill! $immutable! $immutable? string-truncate! bytevector-truncate! $vector-copy-into!)
+                fxvector-copy fxvector-fill! $immutable! $immutable? string-truncate! bytevector-truncate! $vector-copy-into! $condition-text
+                flvector? flvector make-flvector flvector-length flvector-ref flvector-set! flvector->list list->flvector flvector-copy flvector-fill!)
           (rename (only (rnrs) string->number number->string record-constructor hashtable-keys hashtable-entries) (string->number r6-string->number) (number->string r6-number->string)
                   (record-constructor r6-record-constructor) (hashtable-keys r6-hashtable-keys) (hashtable-entries r6-hashtable-entries))
           (rename (only (rnrs) fx+ fx* fx- for-each dynamic-wind open-output-file call-with-output-file with-output-to-file)
@@ -673,11 +674,11 @@
   (define vector-copy
     (case-lambda
       ((v)
-       (unless (vector? v) (assertion-violation 'vector-copy "not a vector" v))
+       (unless (vector? v) (assertion-violation 'vector-copy "~s is not a vector" v)) ; Chez's words (flvector-type.chez)
        (if (and (fx=? (vector-length v) 0) (not ($immutable? v))) v (vector-copy v 0 (vector-length v))))
       ;; Chez 10.3's: the start and the count, not an end
       ((v start n)
-       (unless (vector? v) (assertion-violation 'vector-copy "not a vector" v))
+       (unless (vector? v) (assertion-violation 'vector-copy "~s is not a vector" v)) ; Chez's words (flvector-type.chez)
        (unless (and (fixnum? start) (fx>=? start 0)) (assertion-violation 'vector-copy "invalid start index" start))
        (unless (and (fixnum? n) (fx>=? n 0)) (assertion-violation 'vector-copy "invalid count" n))
        (unless (fx<=? (fx+ start n) (vector-length v)) (assertion-violation 'vector-copy "index + count is beyond the end" start n v))
@@ -698,6 +699,11 @@
     (unless (fixnum? x) (assertion-violation 'vector-set-fixnum! "~s is not a fixnum" x))
     (unless (mutable-vector? v) (assertion-violation 'vector-set-fixnum! "~s is not a mutable vector" v))
     (vector-set! v i x))
+  ;; Chez's display-condition (CSUG 12.1): the condition's report as the REPL writes it, "Exception in WHO: MESSAGE", the message
+  ;; formatted with its irritants when it holds a directive, else followed by "with irritants (...)" (the runtime's $condition-text,
+  ;; the top level's report); onto the current output port by default (scheme-display-1223, range-words.chez)
+  (define display-condition
+    (case-lambda ((c) (display-condition c (current-output-port))) ((c p) (display ($condition-text c) p))))
   ;; Chez's get-string-some! and get-bytevector-some!: at least one character (byte) when any is ready, at most n; si's are
   ;; get-string-n!'s and get-bytevector-n!'s, the same on a string or bytevector port (a console port waits for n) (immut-table; built as
   ;; recommended, not ruled by the user). Like Chez's, they write into an immutable string (bytevector) too
@@ -707,8 +713,7 @@
     (unless (string? src) (assertion-violation 'string-copy! "not a string" src))
     (unless (string? dst) (assertion-violation 'string-copy! "not a string" dst))
     (unless (mutable-string? dst) (assertion-violation 'string-copy! "~s is not a mutable string" dst))
-    (for-each (lambda (i) (unless (and (fixnum? i) (fx>=? i 0)) (assertion-violation 'string-copy! "invalid index or count" i))) (list s d n))
-    (unless (and (fx<=? (fx+ s n) (string-length src)) (fx<=? (fx+ d n) (string-length dst))) (assertion-violation 'string-copy! "range is beyond the end" s d n))
+    (copy-ranges-check 'string-copy! src s dst d n string-length) ; Chez's words (range-words.chez)
     (if (and (eq? src dst) (< s d))
         (do ((i (- n 1) (- i 1))) ((< i 0)) (string-set! dst (+ d i) (string-ref src (+ s i))))
         (do ((i 0 (+ i 1))) ((= i n)) (string-set! dst (+ d i) (string-ref src (+ s i))))))
@@ -740,21 +745,7 @@
   (define (bytevector-u48-set! b i v e) (bv-mutable 'bytevector-u48-set! b) (bytevector-uint-set! b i v e 6))
   (define (bytevector-s56-set! b i v e) (bv-mutable 'bytevector-s56-set! b) (bytevector-sint-set! b i v e 7))
   (define (bytevector-u56-set! b i v e) (bv-mutable 'bytevector-u56-set! b) (bytevector-uint-set! b i v e 7))
-  ;; flonum vectors are vectors here (si's reader reads #vfl( as a vector, SMR3; fxvectors are a type of their own since crops-silent-3,
-  ;; go/arbace/scm/prim_vector.ae): the element type is checked on
-  ;; making and setting, flvector? is true of a vector of flonums
-  (define (check-all who ok? what l) (for-each (lambda (x) (unless (ok? x) (assertion-violation who what x))) l))
-  (define (flvector . l) (check-all 'flvector flonum? "not a flonum" l) (list->vector l))
-  (define make-flvector
-    (case-lambda ((n) (make-vector n 0.0)) ((n x) (unless (flonum? x) (assertion-violation 'make-flvector "not a flonum" x)) (make-vector n x))))
-  (define (flvector? x) (and (vector? x) (for-all flonum? (vector->list x))))
-  (define (list->flvector l) (check-all 'list->flvector flonum? "not a flonum" l) (list->vector l))
-  (define flvector-length vector-length)
-  (define flvector-ref vector-ref)
-  (define (flvector-set! v i x) (unless (flonum? x) (assertion-violation 'flvector-set! "not a flonum" x)) (vector-set! v i x))
-  (define flvector->list vector->list)
-  (define flvector-copy vector-copy)
-  (define flvector-fill! vector-fill!)
+  ;; scheme-display-1223: flvector is a type of its own, its procedures the runtime's (go/arbace/scm/prim_vector.ae, flvector-probe.chez)
   ;; the interaction environment's variables
   (define top-level-bound?
     (case-lambda
@@ -862,6 +853,14 @@
                  (when vlen (print-refuse 'print-vector-length vlen))   ; F2: Chez writes #2vu8(1) for (bytevector 1 1)
                  (when (and len (> n len)) (print-refuse 'print-length len))
                  (when (and (not (eqv? radix 10)) (exists radix-differs? (bytevector->u8-list x))) (print-refuse 'print-radix radix)))]
+              ;; scheme-display-1223: an fxvector or flvector as a vector (Chez's #3vfl(1.0) under print-vector-length; the radix reaches
+              ;; an fxvector's fixnums and every flonum)
+              [(or (fxvector? x) (flvector? x))
+               (let ([l (if (fxvector? x) (fxvector->list x) (flvector->list x))])
+                 (when (and deep? (pair? l)) (print-refuse 'print-level lev))
+                 (when vlen (print-refuse 'print-vector-length vlen))
+                 (when (and len (> (length l) len)) (print-refuse 'print-length len))
+                 (when (and (not (eqv? radix 10)) (exists (lambda (n) (or (inexact? n) (radix-differs? n))) l)) (print-refuse 'print-radix radix)))]
               [(box? x) (when (first-time? x) (walk (unbox x) (+ depth 1)))]
               [(and (number? x) (not (eqv? radix 10)) (or (inexact? x) (radix-differs? x))) (print-refuse 'print-radix radix)])))))))
 ;; SMR7: Chez's cflonum operations (the User's Guide, 8.5): a cflonum is a flonum or an inexact complex number whose parts are
@@ -918,24 +917,30 @@
     (unless (and (fixnum? i) (fx<=? 0 i) (fx<? i (vector-length v))) (assertion-violation 'vector-cas! "invalid index" i))
     (and (eq? (vector-ref v i) old) (begin (vector-set! v i new) #t)))
   (define (list-assuming-immutable? x) (list? x))
-  ;; Chez's vector-copy!: (vector-copy! src src-start dest dest-start n), the ranges checked first ("index ~s + count ~s is beyond the
-  ;; end of ~s"), overlapping copies as if through a copy; Chez's writes into an immutable destination too (crops-silent-3's
-  ;; immut-table: it refuses none), so vector-copy!'s copy is the runtime's $vector-copy-into!, which never asks for the mark
-  (define (copy!-checker who ok? len ref set)
+  ;; Chez's copies (vector-copy!, fxvector-copy!, flvector-copy!, string-copy!, bytevector-copy!: (C! src src-start dest dest-start n)):
+  ;; each start "invalid start value ~s", the count "invalid count ~s", then the ranges, source first ("index ~s + count ~s is beyond
+  ;; the end of ~s"; scheme-display-1223's range-words.chez, Chez 10.3.0); overlapping copies as if through a copy. Chez's
+  ;; vector-copy! writes into an immutable destination too (crops-silent-3's immut-table: it refuses none), so its copy is the
+  ;; runtime's $vector-copy-into!, which never asks for the mark
+  (define (copy-ranges-check who src ss dst ds n len)
+    (for-each (lambda (k) (unless (and (fixnum? k) (fx>=? k 0)) (assertion-violation who "invalid start value ~s" k))) (list ss ds))
+    (unless (and (fixnum? n) (fx>=? n 0)) (assertion-violation who "invalid count ~s" n))
+    (unless (<= (+ ss n) (len src)) (assertion-violation who "index ~s + count ~s is beyond the end of ~s" ss n src))
+    (unless (<= (+ ds n) (len dst)) (assertion-violation who "index ~s + count ~s is beyond the end of ~s" ds n dst)))
+  ;; the types' words are Chez's, "an vector" its own spelling
+  (define (copy!-checker who ok? type-msg len ref set)
     (lambda (src ss dst ds n)
-      (unless (ok? src) (assertion-violation who "invalid source" src))
-      (unless (ok? dst) (assertion-violation who "invalid destination" dst))
-      (for-each (lambda (k) (unless (and (fixnum? k) (fx>=? k 0)) (assertion-violation who "invalid index or count" k))) (list ss ds n))
-      (unless (<= (+ ss n) (len src)) (assertion-violation who "index ~s + count ~s is beyond the end of ~s" ss n src))
-      (unless (<= (+ ds n) (len dst)) (assertion-violation who "index ~s + count ~s is beyond the end of ~s" ds n dst))
+      (unless (ok? src) (assertion-violation who type-msg src))
+      (unless (ok? dst) (assertion-violation who type-msg dst))
+      (copy-ranges-check who src ss dst ds n len)
       (if set
           (if (and (eq? src dst) (< ss ds))
               (let loop ((k (- n 1))) (when (>= k 0) (set dst (+ ds k) (ref src (+ ss k))) (loop (- k 1))))
               (let loop ((k 0)) (when (< k n) (set dst (+ ds k) (ref src (+ ss k))) (loop (+ k 1)))))
           (ref src ss dst ds n))))
-  (define vector-copy! (copy!-checker 'vector-copy! vector? vector-length $vector-copy-into! #f))
-  (define fxvector-copy! (copy!-checker 'fxvector-copy! fxvector? fxvector-length fxvector-ref fxvector-set!))
-  (define flvector-copy! (copy!-checker 'flvector-copy! vector? vector-length vector-ref vector-set!))
+  (define vector-copy! (copy!-checker 'vector-copy! vector? "~s is not an vector" vector-length $vector-copy-into! #f))
+  (define fxvector-copy! (copy!-checker 'fxvector-copy! fxvector? "~s is not an fxvector" fxvector-length fxvector-ref fxvector-set!))
+  (define flvector-copy! (copy!-checker 'flvector-copy! flvector? "~s is not an flvector" flvector-length flvector-ref flvector-set!))
   (define subset-mode (make-parameter #f (lambda (x) (unless (memq x '(#f system)) (assertion-violation 'subset-mode "invalid mode" x)) x)))
   (define ($quotient-remainder x y) (cons (quotient x y) (remainder x y)))
   ;; (expt-mod x y z): x^y mod z by squaring, y a nonnegative exact integer, z a nonzero exact integer
@@ -992,7 +997,7 @@
   (define $string-ref-check? (ref-check string? string-length))
   (define $vector-ref-check? (ref-check vector? vector-length))
   (define $fxvector-ref-check? (ref-check fxvector? fxvector-length))
-  (define $flvector-ref-check? (ref-check vector? vector-length))
+  (define $flvector-ref-check? (ref-check flvector? flvector-length))
   (define $bytevector-ref-check?
     (case-lambda
       ((bits x i) (and (bytevector? x) (fixnum? i) (fx>=? i 0) (fx<=? (fx+ i (fxquotient bits 8)) (bytevector-length x))))
