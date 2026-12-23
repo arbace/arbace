@@ -4647,7 +4647,7 @@ The evaluator's own load is the 310 without the image's part: 156 of them read t
 
 | part | what | read at a load |
 |---|---|---|
-| header, 288 bytes | the format and the ISA, the parts' lengths, the check's identity, the SHA-256 of the unit, of the cold part, and of all the rest | yes |
+| header, 352 bytes | the format and the ISA, the parts' lengths, the check's identity, the SHA-256 of the unit and of the text image, the emitter's key, the SHA-256 of the cold part and of all the rest | yes |
 | functions, exits, their wide registers, strings | tables of 32-bit words; a function's record has its verdict and its command's place in the unit | yes |
 | code | the functions' bytes laid out as they are mapped (the self-test first, amd64's at 16 bytes) | yes |
 | instructions | each one's entry in a pool of (length, form, MCInst text) | only to check again, or for the text |
@@ -4658,7 +4658,14 @@ entries are filled at once, with no armed entry (§25) on the way.
 
 **Whose check.** The identity is the digest of the printed Go of the decoders, the checks and coreflat, and of the toolchain
 (`arbace/corecheck.Identity`, set by `flat-build`), with the build's mode (R15's rule asks it). A program whose check has another identity reads the instructions' part too and checks each function at its first entry, as a text image's; one with no named check seals nothing and takes no seal. The
-report's first line says which: `sealed`, or `unsealed` with the other's name.
+report's first line says which: `sealed`, or `unsealed` with the other's name. The drivers that seal run with `--native-sealed-only`: an image that would be checked again,
+or a text one, is refused by name.
+
+**Which text, which emitter.** `arbace.kernel.native` writes `IMAGE.key` beside a text image: the emitter's key and the text's SHA-256. The emitter's key is the SHA-256 of what
+the units' store begins its keys with (SPEC.md §39: the code loaded, the environment's switches), of the ISA's data files and of every dynamic var of the emission, so an
+image emitted with a control's flag has another. There is none when the program was not told its sources' stamp (`ARBACE_CODE_STAMP`; the drivers give it). A seal takes both into the header, and
+refuses a key that is of another text. The report's first line ends with them (`; text SHA-256; emitter KEY`, or `emitter none`), and `flatrun --native-of TEXT-IMAGE BINARY-IMAGE` asks that
+the image is that text's, by the key beside it: another is refused by name. The drivers ask it of each image they seal.
 
 **The text again.** `flatrun --native-text BINARY-IMAGE` writes the text image. A seal reads its own bytes back and holds that text to the one it was made from, byte
 for byte; an image whose text would not come back is not sealed. So the text stays what people and tools read, and may be dropped and made again.
@@ -4709,13 +4716,16 @@ All of them load through `flatrun --native` (`OpenNative` takes either form). Se
 
 | row | result |
 |---|---|
-| sealed; its text; its run and its trap; what the load checked | the text byte for byte, the evaluator's runs, nothing checked |
+| sealed; its text; its run and its trap; what the load checked | the text byte for byte, the evaluator's runs, nothing checked, no more steps than on the text (an alias's entry) |
 | a word that is not its form's | refused when sealed, by the decoder's reason; at a load refused by it, the evaluator's body run |
 | a function with one integer register more than its command | refused when sealed: "registers" |
-| sealed by a check of another name | 23 functions checked at first entries, the bad one refused there |
+| the check's identity in the header | the digest of the sources in `.tmp/core-flat/go`, computed again; a byte more in any of the four packages gives another |
+| the text's SHA-256 and the emitter's key | in the report's line; another text, another key, none, and a key of another text each refused by name; the key the same when emitted again, another with a flag, none with no stamp |
+| sealed by a check of another name | 23 functions checked at first entries, the bad one refused there; `--native-sealed-only` refuses the image, and a text one |
 | a byte of the code changed under the seal | refused by name; with the seal not asked (`--native-seal-asked off`) it runs, and the judge rejects the run |
 | a byte of the instructions' part changed | refused where that part is read |
-| a file one byte short; another unit; an image sealed with a unit not its own; a text that would not come back; no check linked | each refused by name, nothing written |
+| a byte changed in each of the header's six fields after the lengths, in the functions' table (its first record and its last), in the strings (first and last) | each refused by name |
+| a file one byte short or one long; an image sealed into its own text; another unit; an image sealed with a unit not its own; a text that would not come back; no check linked | each refused by name, nothing written |
 
 ### 35.7 Decisions (CR12-P117 to CR12-P122; none ruled)
 
@@ -4728,6 +4738,8 @@ All of them load through `flatrun --native` (`OpenNative` takes either form). Se
 > **CR12-P119. The check at each load, or at each making.** (a) Each load, at first entries: 108 ms here, and the instructions' part read. (b) At the making, the verdict trusted by a hash of the whole at each
 > load. (c) By a hash a page or a function, asked at first entry. Built: (b): the whole is 3.5 MB; (c) saves a few ms and adds a table. The hash finds a file changed or cut, and an answer of another check
 > or another unit; it is no signature, and does not find one forged on purpose: as with the store of functions (§28.4), who can write there is trusted.
+> What an image kept from an earlier run then promises: its bytes are the ones sealed, this program's check passed its functions, and it belongs to the unit it runs with. It does not promise that today's
+> emitter would write it: an old emitter's image, or one made with a control's flag, runs. So a store that keeps images must ask the emitter's key, or the text with `--native-of`; the drivers seal again at each run.
 >
 > **CR12-P120. The check's identity.** (a) flatrun's whole key. (b) The digest of what decides a verdict. Built: (b): a change of ci or crt leaves the seals good.
 >
@@ -4740,5 +4752,5 @@ All of them load through `flatrun --native` (`OpenNative` takes either form). Se
 
 - Of samples/classes' 0.11 s: Go's start 40 ms; the unit about 70: its text is read and hashed whole, its 390 initializers and every function's head are parsed at each load.
 - A seal parses the whole text, checks every function, builds every body of the unit and reads its own text back: 2.3 s and 420 MB for 45 MB. The emission could write the tables itself.
-- arm64: sealed, read back and checked here; run on the Mac: `bin/core-kernel native-sample --only seal`.
+- Two emissions of one text by different programs (a verb's, a driver's) have different keys, for they load different namespaces: `--native-of` then refuses an image that would be the same.
 - The other thirteen programs of §34.4, `<iostream>`'s and Rust's, were not timed in the binary form but for the one above.
