@@ -2798,6 +2798,35 @@
            (let [old '(go/method CloneShallow [t] (panic (jrt/CloneNotSupported t)))]
              (not (has old '(set! (.-Self c) (addr c))))))))
 
+;; fault-classes-1223: two double literals of a checked `+` had been left to Go, which adds untyped constants exactly (0.3), and a `+` or
+;; `*` of three operands had lost the third, in the Go forms and in the evaluator
+(defn test-const-arith []
+  (let [e (edge/read-edge "jdk/edge.edn")
+        world (binding [m/*run* true env/*declared* (:classes e) edge/*edge* e a/*source-lookup* false]
+                (w/load-world [{:root "test/j2g/unit/constfold" :tree true}] :variant-files []))
+        mw {:T (set (keys @(:compile-set world))) :jrt-classes {} :jrt {} :vmethods-cache (atom {}) :trivial-cache (atom {})}
+        mw (assoc mw :subclass-index (m/make-subclass-index mw))
+        value (fn [nme]
+                (w/with-world world
+                  (binding [m/*w* mw env/*declared* (:classes e)
+                            code/*pkgstate* {:lits (atom {}) :ups (atom #{}) :lambdas (atom #{}) :cuts (atom #{})}]
+                    (try (let [ms (:methods (a/decl "k/Consts"))]
+                           (binding [decls/*reached* (set (for [mm ms] ["k/Consts" (:name mm) (:desc mm)]))]
+                             (let [f (first (doall (decls/method-forms (m/pkg "k/Consts") "k/Consts" (first (filter #(= nme (:name %)) ms)))))]
+                               (second (last f)))))
+                         (catch Throwable t (str "threw: " t))))))]
+    (check "const-arith: the fixture analyzes" (empty? (:failed world)) (pr-str (:failed world)))
+    (doseq [[nme want] '[["sum" 0.30000000000000004] ["difference" 0.19999999999999998] ["product" 0.30000000000000004] ["inc1" 1.1]
+                         ["three" 0.6000000000000001] ["less" false] ["threeof" (+ (+ a b) c)]
+                         ["threelongs" (jrt/Math_AddExact_J_J__J (jrt/Math_AddExact_J_J__J 1 2) 3)]]]
+      (check (str "const-arith: " nme " returns " (pr-str want)) (= want (value nme)) (pr-str (value nme))))
+    (check "const-arith: a long literal to a float is rounded once" (= 9007200328482816.0 (code/prim-convert 9007199791611905 "J" "F")))
+    (let [T (eval '(do (defclass ^:public j2gunit.Three
+                         (method ^:public ^:static ds ^double [^double a ^double b ^double c] (+ a b c))
+                         (method ^:public ^:static ls ^long [^long a] (* a 2 3 4)))
+                       [(j2gunit.Three/ds 1.0 2.0 3.0) (j2gunit.Three/ls 5)]))]
+      (check "const-arith: the evaluator's `+` and `*` of three and four operands" (= [6.0 120] T) (pr-str T)))))
+
 ;; java-small-1128: a synchronized method whose body is empty still enters and exits its monitor (decls/method-forms'
 ;; empty branch; TestSynchronization's sync_shouldnt_be_tested, t04668 compiled: its caller never BLOCKED). The fixture
 ;; test/j2g/unit/syncempty/se/S.java (its forms): m synchronized, s static synchronized, n neither (the control).
@@ -4471,6 +4500,7 @@
   (test-b2j-forms)
   (test-class-literal)
   (test-fma)
+  (test-const-arith)
   (println (str "j2g.unit: " (if (zero? @failures) "all passed" (str @failures " failed"))))
   (shutdown-agents)
   (System/exit (if (zero? @failures) 0 1)))

@@ -652,6 +652,24 @@
       (when (some? v)
         (with-types (chk/fix-val v (if *fix-bits* {:k :bitint :n (long *fix-bits*) :u (not (second (chk/int-bits ut)))} ut) true))))))
 
+(defn- snan-quieted
+  "The floating node n, converted to another format: a constant signaling NaN quieted, a negated one too, as gcc folds it (no
+  flag; no fraction but encode_ieee's bit for a zero one is the payload 0, unless nan-node marked it as the source's), any other
+  node itself."
+  [n]
+  (let [[h b] n x (if (= 'f h) (long b) 0) frac (bit-and x 0xfffffffffffff)]
+    (cond
+      (= 'fneg h) (let [q (snan-quieted b)] (if (identical? q b) n (list 'fneg q)))
+      (and (= 0x7ff (bit-and (unsigned-bit-shift-right x 52) 0x7ff)) (pos? frac) (not (bit-test x 51)))
+      (list 'f (bit-set (if (and (= frac 0x4000000000000) (not (:payload (meta n)))) (bit-clear x 50) x) 51))
+      :else n)))
+
+(defn- may-signal?
+  "Whether the value of the floating node n may be a signaling NaN: not a constant (snan-quieted has it), a conversion's or an
+  operation's result (each quiets its own)."
+  [n]
+  (let [[h a] n] (case h (f r32 r16 i2f w2f fbin) false fneg (may-signal? a) true)))
+
 (defn conv
   "The node x converted to type t."
   [x t]
@@ -676,15 +694,21 @@
         ;; to _Float16 through the double, exact for every integer whose binary16 is finite (|x| < 65520 < 2^53)
         [:i :f] {:k :f :t t :n (if (f16? t) (list 'r16 (list 'i2f (ity ft) 0 n)) (list 'i2f (ity ft) (if (f32? t) 1 0) n))}
         [:f :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'f2i (ity t) n)})
-        [:f :f] {:k :f :t t :n (cond (and (f16? t) (not (f16? ft))) (list 'r16 n)
+        [:f :f] {:k :f :t t :n (cond (and (not= (fty t) (fty ft)) (not (identical? n (snan-quieted n)))) ; two names of one format: no conversion
+                                     (:n (conv (assoc x :n (snan-quieted n)) t))
+                                     (and (f16? t) (not (f16? ft))) (list 'r16 n)
                                      (and (f32? t) (not (f32? ft)) (not (f16? ft))) (list 'r32 n)
+                                     ;; to a wider format the value is the slot's; the conversion quiets a signaling NaN (Annex F,
+                                     ;; gcc's cvtss2sd), where the node may hold one
+                                     (and (f32? ft) (not (f32? t)) (may-signal? n)) (list 'r32 n)
+                                     (and (f16? ft) (not (f16? t)) (may-signal? n)) (list 'r16 n)
                                      :else n)}
         [:i :w] {:k :w :t t :n (list 'i2w (wty t) (ity ft) n)}
         [:w :i] (if-some [c (static-fix x t)] {:k :i :t t :n (int-const c t)} {:k :i :t t :n (list 'w2i (ity t) (wty ft) n)})
         [:w :w] {:k :w :t t :n (if (= (wty t) (wty ft)) n (list 'w2w (wty t) (wty ft) n))}
         ;; rounded once (queue 522): mode 0 double, 1 float, 2 _Float16
         [:w :f] {:k :f :t t :n (list 'w2f (wty ft) (cond (f32? t) 1 (f16? t) 2 :else 0) n)}
-        [:f :w] {:k :w :t t :n (list 'f2w (wty t) n)}
+        [:f :w] {:k :w :t t :n (list 'f2w (wty t) (snan-quieted n))}
         ;; a vector cast to a vector or a scalar of its size, or a scalar to a vector: its bits (GNU's rule)
         [:m :m] (assoc x :t t)
         [:m :i] (if (vec-type? ft)
@@ -708,6 +732,15 @@
                     {:k :m :t t :n (list 'seq [(list 'ei (list 'zero tmp (size-of t))) (list 'ef (list 'fst (fty (:t m)) tmp n))] tmp)})
                   (refuse :conversion "a conversion from " (chk/tstr ft) " to " (chk/tstr t)))
         (refuse :conversion "a conversion from " (chk/tstr ft) " to " (chk/tstr t))))))
+
+(declare native-call)
+
+(defn- operand
+  "The floating node x converted to the type t of an operation that quiets its operands itself (an arithmetic one) or looks at
+  the value alone (a comparison, which raises FE_INVALID of a signaling NaN in an executable; ci's raises none, SPEC §12.4's named
+  limit): no node for a conversion to a wider format."
+  [x t]
+  (let [c (conv x t)] (if (and (= :f (:k x) (:k c)) (or (f32? (:t x)) (f16? (:t x))) (not (f32? t)) (not (f16? t))) (assoc c :n (:n x)) c)))
 
 (defn- complex? [t] (= :complex (:k (under t))))
 
@@ -1903,7 +1936,7 @@
   [op a b ot]
   (if (complex? ot)
     (carith op a b ot)
-  (let [a (conv a ot) b (conv b ot) o (op-sym op)]
+  (let [a (operand a ot) b (operand b ot) o (op-sym op)]
     (case (kind ot)
       :i {:k :i :t ot :n (list 'bin o (ity ot) (:n a) (:n b))}
       :f (if (#{"add" "sub" "mul" "div"} o)
@@ -1931,7 +1964,7 @@
               [pa ar ai] (cparts (conv a ot)) [pb br bi] (cparts (conv b ot))
               eq (list 'and (part-eq ar br) (part-eq ai bi))]
           {:k :i :t chk/t-int :n (list 'seq (vec (concat pa pb)) (if (= o "eq") eq (list 'lnot eq)))})
-       (let [a (conv a ot) b (conv b ot)]
+       (let [a (operand a ot) b (operand b ot)]
         {:k :i :t chk/t-int
          :n (case (kind ot)
               :i (list 'cmp o (ity ot) (:n a) (:n b))
@@ -2997,7 +3030,9 @@
       (q128? t) (list 'w "q128" (hex (.or (.shiftLeft (biginteger 0x7fff) 112) (frac 112))))
       ;; float's and _Float16's NaN as the double whose fraction's top bits are theirs (crt's narrowing keeps them)
       :else (let [[f sh] (cond (f32? t) [23 29] (f16? t) [10 42] :else [52 0])]
-              (list 'f (.longValue (.or (.shiftLeft (biginteger 0x7ff) 52) (.shiftLeft ^BigInteger (frac f) (int sh)))))))))
+              ;; :payload: its bits may be those of a payload 0 (snan-quieted)
+              (with-meta (list 'f (.longValue (.or (.shiftLeft (biginteger 0x7ff) 52) (.shiftLeft ^BigInteger (frac f) (int sh)))))
+                         {:payload (pos? (.signum (.and ^BigInteger p (.subtract (.shiftLeft BigInteger/ONE (int (dec f))) BigInteger/ONE))))})))))
 
 (defn- builtin-return?
   "Whether the statement s is a call of __builtin_return (one argument)."
@@ -3121,6 +3156,13 @@
          :n (seq-node-eff (into pre (concat (mapv #(effect (ex %)) (rest (rest args)))
                                             [(list 'ei (list 'st "u64" a (list 'i va-offsets)))]))
                           (list 'vastart (va-cursor a)))})
+      ;; the sign bit alone, of any value: the operand of a float type as it stands, no conversion that raises for a signaling NaN
+      ("__builtin_signbit" "__builtin_signbitf")
+      (let [x (ex (first args)) ft (= nm "__builtin_signbitf")
+            x (cond (and (= :f (:k x)) (or (f32? (:t x)) (f16? (:t x)))) x
+                    ft (conv x chk/t-float)
+                    :else (conv x chk/t-double))]
+        (native-call nm [(list 'af (:n x))] chk/t-int))
       "__builtin_va_end" {:k :v :t chk/t-void :n (effect (ex (first args)))}
       ;; the 24 bytes of s's tag to d's: into a va_list parameter, the caller's va_list (va4.c)
       "__builtin_va_copy" (let [d (ex-as (first args) :i) s (ex-as (second args) :i)]
@@ -3194,9 +3236,7 @@
        "__builtin_isunordered")
       (let [[a b] args
             ot (with-types (chk/usual (promoted (res-of a)) (promoted (res-of b))))]
-       (when-not (and (= nm "__builtin_isunordered") (not= :w (kind ot))) ; of doubles: the native
-      (let [xa (ex a) xb (ex b)
-            fa (:n (conv xa ot)) fb (:n (conv xb ot))]
+      (let [xa (ex a) xb (ex b)]
        (if (= :w (kind ot))
         ;; a software format (queue 522): quiet, so ordered only after both compare equal to themselves (== raises nothing)
         (let [[ea ha] (held (conv xa ot)) [eb hb] (held (conv xb ot))
@@ -3211,13 +3251,19 @@
                                      "__builtin_isgreater" (c "gt") "__builtin_isgreaterequal" (c "ge")
                                      "__builtin_isless" (c "lt") "__builtin_islessequal" (c "le")
                                      (c "ne")))))})
-        {:k :i :t chk/t-int
-         :n (case nm
-              "__builtin_isgreater" (list 'fcmp "gt" fa fb)
-              "__builtin_isgreaterequal" (list 'fcmp "ge" fa fb)
-              "__builtin_isless" (list 'fcmp "lt" fa fb)
-              "__builtin_islessequal" (list 'fcmp "le" fa fb)
-              (list 'or (list 'fcmp "lt" fa fb) (list 'fcmp "gt" fa fb)))}))))
+        ;; ordered only after both compare equal to themselves: an executable's < raises FE_INVALID for a quiet NaN, == none; each
+        ;; operand held, evaluated once (islessgreater's stood twice)
+        (let [[ea ha] (held (conv xa ot)) [eb hb] (held (conv xb ot))
+              A (:n ha) B (:n hb) c (fn [o] (list 'fcmp o A B))
+              ord (list 'and (list 'fcmp "eq" A A) (list 'fcmp "eq" B B))]
+          {:k :i :t chk/t-int
+           :n (list 'seq (vec (concat ea eb))
+                    (if (= nm "__builtin_isunordered") (list 'lnot ord)
+                      (list 'and ord
+                            (case nm
+                              "__builtin_isgreater" (c "gt") "__builtin_isgreaterequal" (c "ge")
+                              "__builtin_isless" (c "lt") "__builtin_islessequal" (c "le")
+                              (c "ne")))))}))))
       nil)))))))
 
 (defn- seq-node-eff [es e] (if (empty? es) e (list 'ei (list 'seq (vec (conj es e)) '(i 0)))))
@@ -3508,10 +3554,12 @@
                (not (chk/converted-effect? (if (and (not (identical? g a)) (effects? a)) (assoc ar :eff true) ar) t)))
       (let [x (double v)
             [rv rld] (case nm
-                       "__builtin_roundevenf" [(Math/rint (double (float (if (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld) x)))) nil]
+                       "__builtin_roundevenf" [(Math/rint (double (float (cond (instance? java.math.BigDecimal ld) (.floatValue ^java.math.BigDecimal ld)
+                                                                               (integer? v) (.floatValue (biginteger v)) :else x)))) nil]
                        "__builtin_roundevenl" (if (or (Double/isNaN x) (Double/isInfinite x))
                                                 [x nil]
-                                                (let [^java.math.BigDecimal b (if (instance? java.math.BigDecimal ld) ld (java.math.BigDecimal. x))
+                                                (let [^java.math.BigDecimal b (cond (instance? java.math.BigDecimal ld) ld (integer? v) (java.math.BigDecimal. (biginteger v))
+                                                                                    :else (java.math.BigDecimal. x))
                                                       q (.setScale b 0 java.math.RoundingMode/HALF_EVEN)]
                                                   [(if (zero? (.signum q)) (Math/copySign 0.0 x) (.doubleValue q)) q]))
                        [(Math/rint x) nil])]
