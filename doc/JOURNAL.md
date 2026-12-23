@@ -1444,3 +1444,16 @@ Reviewed by a non-author, three looks in all; no HIGH, no MEDIUM at the end. asm
 - Rows 26, 44 and 46 had been cured on main already; row 29 (javac's -version, --help, -X) is cured on java-left-1222, which lands after the Java build.
 
 Read by the main session. Owed: core-units-test whole (about ten minutes).
+
+## 2026-12-23 02:51 UTC: arm64 programs on the flat dialect land (CRS23 A8, crs23-a8-flat-1223)
+
+arm64's machine code goes the same way down as RISC-V's and amd64's: read into a unit, lowered by the table of meanings to the flat dialect, run there, and held, register by register and word by word, to what the processor leaves (doc/core/SPEC.md §47.5; bin/core-kernel asm-flat-arm64, which only an arm64 host can run). Eleven functions of our own and of musl: conditional selects and compares, bit fields, a retrying ldxr/stxr loop, LSE's atomics, a jump table, strlen, memcpy, memset with dc zva, atoi, qsort.
+
+- arbace.asm.ar reads and writes ar archives, and `bin/core-kernel asm judge` takes FILE.a and FILE.a(MEMBER): musl's aarch64 libc.a judged straight from the archive, 1,350 files, 3,190 sections equal, 84,192 instructions, as §42 had them from extracted members. The fixture's 670 words and 14 relocations of musl's functions were compared with that archive by our own tools alone.
+- A processor's run that is missing on an arm64 Linux host is a failure by name.
+
+Reviewed by a non-author: one MEDIUM (a store of dc zva that nothing held: a mutant that zeroed 48 of 64 bytes survived) and its LOWs cured, seven new controls, 14 in all, each found where it names. While working on it its author found that ADR and the literal loads gave twice the address under this lowering; that is cured in A8's own branch, which lands next.
+
+The Mac's run at the branch's head: 23 judged, 0 failed. Here at the merge: asm-sample 251 judged, 0 failed. Owed: asm-flat-arm64 at the merged head, run on the Mac with A8's landing. Decisions CRS23-A8-B11 to B16 are built as recommended, not ruled.
+
+Licenses: test/core/kernel/mach-arm64-musl.s holds the code of musl 1.2.6's functions from the aarch64 libc.a of Alpine's musl-dev 1.2.6-r7 (SHA-256 5fcac2cb074583d30cb0374e5c3bf13c1b7aa75e911a72eb1ebec1b6b23e86c1); LICENSE.md's musl section names it, with Arm's notice for memcpy and memset.
