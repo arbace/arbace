@@ -972,6 +972,9 @@ From OCaml 5.5.0's typing/ctype.ml, typetexp.ml, typedecl.ml, typecore.ml and ty
   instantiated and unified at the current level. When a class is translated its instance variables' types name the class's own
   parameter, a generic node of its declaration: the unification lowered that node to level 0 and bound it, and the next use of the
   class at another type failed (typing-labels/mixin2; `typer-repros/c39_expand_level`). Never in pattern mode, as Ctype's `in_subst`.
+  An unconstrained one is substituted at that level too: at the current level its new nodes over a generic argument were shared by
+  `copy-with`, a class's parameter bound once for every object, and ill-typed programs accepted (`c41_class_abbreviation`,
+  `refused/class_abbreviation*`).
 - **Two head expansions, as Ctype has**: `expand-head` never fails (`try_expand_safe`: the attempt undone, the abbreviation kept) and
   is what the rest of the typer and the translation call; `expand-head-unif`, private to `unify`, raises. `subtype` and
   `build-subtype` expand under `safe_abbrev`; `unify-row` puts both rows' `more` back on a failure.
@@ -1017,7 +1020,7 @@ its rows in `test/ocaml/typer-repros/` (c42 to c47, and thirteen programs of `re
 Named limits, each a wrong program accepted that `ocamlc` refuses, found beside these and not ported:
 
 - an equation's type that leaves its case (`This instance of int is ambiguous`): `update_level`'s `get_scope` of a node;
-- `(module M) = m` where m's package type has variables (`The type of this packed module contains variables`, typecore.ml);
+- `(module M) = m` where m's package type has variables (`The type of this packed module contains variables`, typemod.ml);
 - a class or class type with a variable it does not bind (`Some type variables are unbound`, typeclass.ml's `closed_class`), and a type
   declaration with a row it does not bind (typedecl.ml's `Unbound_type_var`);
 - a method's body less general than its polymorphic annotation (typecore.ml's `check_univars`), and a universal row extended
