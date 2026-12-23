@@ -16578,13 +16578,18 @@ holds for this index table too.
   interpreter.
 - **Now, own steps calling one body.** Each is now the evaluator's own step (go/arbace/corewasm/gc.ae), and the step calls
   one body per instruction in wai's twin surface (go/arbace/wai/twin.ae). The compiled side calls the same bodies, so the core
-  has one text of each. wai has two more of its own, written separately: its interpreter's cases (go/arbace/wai/exec.ae, from
-  `struct.new` on) and w2g's cases generated from them (go/arbace/wai/w2gcases.ae). Nothing yet makes them call the twin's.
-  One text in wai too is a later step: exec calling twin.ae's bodies moves wai's interpreter, and with it its key and its
-  records (the reader's L2).
+  has one text of each. Since wasm-managed-exc-1223 wai has it too: its interpreter's cases (go/arbace/wai/exec.ae) call the
+  same bodies, and w2g's cases, generated from them (go/arbace/wai/w2gcases.ae, `bin/wai w2g gen`), call them too. The
+  condition was wai's speed: no more than 2 % lost on core-wasm-run-sample's scripts, best of 5 interleaved rounds (below).
   - `StructNew`, `StructNewDefault`, `StructGet` (`_s`'s sign extension), `StructSet`;
   - `ArrayNew`, `ArrayNewDefault`, `ArrayNewFixed`, `ArrayGet`, `ArraySet`, `ArrayLen`;
   - `RefI31`, `I31Get`, `RefTest`, `RefCast`.
+- **wai's one text, the measure** (2026-12-23, load about 12, wai's light driver before and after, each script alone, 5
+  interleaved rounds, the best): wasm-run-sample.wast 0.011 s and 0.011 s, wasm-run-speed.wast 0.721 s and 0.701 s; a gc
+  script, managed-wasm-bt.wast, 1.951 s and 1.997 s (+2.4 %) in the first 5 rounds, 2.101 s and 2.079 s (−1.0 %) in 5 more,
+  the noise's own size at that load. The rows are the same before and after. The proofs: `bin/wai w2g check` (w2gcases.go's 301
+  entries and w2gexports.go's 50 the regenerated ones; `X_rI31` and `X_unpackS` are no longer exported, as exec no longer uses
+  them), its control (an entry changed, `OpStructGet`, caught), and wai's rows of the gc scripts of managed-wasm.txt.
 - **Type ids.** A type index is read as its canonical id from the running instance's module, once per module.
 - **What stays a leaf.** A descriptor's operations (custom descriptors), `array.copy`, `fill` and `init`, `array.new_data` and
   `_elem`, `ref.eq`, `ref.is_null`, `ref.as_non_null`, and the conversions between any and extern.
