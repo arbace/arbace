@@ -900,6 +900,27 @@ Before, the count walked apart, by a count of scalars (`per`), and counted a vec
 v4si v; int z; } a[] = { 0, 1, 2, 3, 4, 5, 6 }`: 3 elements where gcc gives 2) and a union as one (`union { struct { int a,
 b; } s; int c; } c[] = { [0].s.a = 1, 2, 3 }`: 3 where gcc gives 2); `test/c/run/init-count.c`.
 
+**What a later initializer overrides is not evaluated, and a range's value is evaluated once** (c-left-3-1223; built as recommended,
+CL3-4 and CL3-5). C lets both go either way (6.7.11p20: it is unspecified whether an overridden initializer's side effects occur; ranges are GNU's),
+and the user ruled on 2026-12-22 that ci follows gcc where C leaves the order open. gcc 15.2's answers, the same at -O0 and -O2, for
+locals and compound literals (test/c/run/init-override.c, init-range-once.c):
+- An event is dropped when a later one writes all its bytes (a bit-field's bits): `{[0] = f (), [0] = 2}`, `{.q = {f (), g ()}, .q.x = 3}`
+  (g is called), `{.q.x = f (), .q = {4, 5}}`, a union's other member (`{.l = f (), .b = 2}`).
+- **A value given whole that is no braced list goes whole when a later designator writes a part of it**, the rest of its subobject zero:
+  `{.q = g (), .q.x = 5}` calls no g and gives q.y 0; an object's value and a compound literal's alike. (`find_init_member` gives
+  `push_init_level` an earlier value only when it is a CONSTRUCTOR; a string's characters are made one, so `{.s = "hello", .s[1] = 'u'}`
+  is "hullo".) By C's text q.y would be g's; the alternative, keeping the value and its call, is Q826-D2 (a)'s for a braced list, and gcc's
+  there alone.
+- **A range's value is one value**, evaluated at the first element that still takes it and copied (`c_save_expr`); evaluated not at all
+  when none does. A braced list that is not constant is saved whole too, so a part of an element written later overrides the
+  element's whole list: `{[0 ... 2] = {f (), 2}, [1].y = 9}` gives [1].x 0, where `{[0 ... 2] = {5, 2}, [1].y = 9}` gives 5.
+- The events carry it: `init-walk` gives no overridden event, and a range's have the metadata `:range`, the range's token: those of one
+  token with the same value form are one evaluation. A reader that ignores the token evaluates once an element.
+
+Not gcc's yet: the order among the values that are left. gcc evaluates them in the members' order (`{.t = f (1), .h = f (2)}` calls f (2)
+first), ci in the list's; C allows both, and it is not ruled. gcc refuses a range of non-constant braced lists for an array's elements
+("array initialized from non-constant array expression"); ci takes it.
+
 The walks differ in one input, the type of a value that is not braced, which decides whether an expression writes an
 aggregate whole (6.7.9p13) or starts its brace elision: the builder takes it from the checked expression, the count, which
 the checker needs before it checks the initializer against the completed type, from the form (`probe-type`): names, calls,
