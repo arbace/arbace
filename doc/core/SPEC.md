@@ -32711,6 +32711,8 @@ __clone at the thread's end, where no call of the program stands to hang it on) 
 write, the parent's ptid under CLONE_PARENT_SETTID, is `written`'s (CRS23 mach-real-amd64, 12-23). The same table holds every call's writes off what the program keeps, its code among
 it: a buffer there traps by name ("a system call that writes what the program may not write"; Linux: EFAULT), `mach-amd64-readv-code.s` and `mach-amd64-written-code.s`; and
 every call passed on is in `written` or in `writes-nothing`, else the lowering refuses naming it.
+ioctl is there by its request: TIOCGWINSZ's 8 bytes and FIONREAD's 4 (crt answers both since crt-silent-1223), `mach-amd64-fionread.s` and
+`mach-amd64-fionread-code.s`; a request crt comes to answer with memory needs its entry, which the check by the call's number does not see.
 The judge's own calls are in it too: arch_prctl's ARCH_GET_FS and ARCH_GET_GS store 8 bytes, held and marked as any call's. A review of
 2026-12-23 found five more ways, each now a row: a hold compares without a sum that wraps (N bytes at A meet [LO, HI) when A is below HI, N
 is not 0, and A is at LO or N is more than LO - A; read(fd, _start, -_start) went on, `mach-amd64-read-wrap.s` and its arm64 and riscv64
