@@ -1,0 +1,95 @@
+#!/bin/bash
+# The scan for gc's narrow spills over a Go executable: tools/narrowspill reads its machine code (amd64 or arm64, ELF or
+# Mach-O, stripped or not) for a register spilled to the stack narrower than the value it held, reloaded, and read wide,
+# the class of go1.27's miscompiles of narrow types, and fails on one, by function name. The tool's header states the
+# rule and what it cannot see; a hit is to be read against the source, and none is no proof. It never runs EXE. The tool
+# is built by the pinned toolchain (ARBACE_GOROOT), with that toolchain's own x86 decoder (cmd/vendor's x86asm, by an
+# overlay: nothing copied), into .tmp/narrowspill/, kept by the digest of its sources and of the toolchain's pin.
+#
+# Usage: bin/narrowspill [-v] EXE    scan EXE; -v: every hit, not one a function
+#        bin/narrowspill selftest    the tool's test: its fixtures (tools/narrowspill/testdata) built for amd64 and
+#                                    arm64, optimized and with -N -l, each scan's functions checked: the faults hit, by
+#                                    name and shape; right code that resembles them not; the known limit (twin.go) hit
+# Exit status: 0 when there is no hit, 1 when there is one, 2 on an error (nothing scanned included).
+# Cost: 849 MB (stage 0) in 60 s on two processors (ARBACE_NARROWSPILL_PROCS, default 2), 0.8 GB resident, most of it EXE mapped.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+. "$root/bin/lib/tmpdir.bash"
+go=${ARBACE_GOROOT:-/root/tamago-go}
+work=$root/.tmp/narrowspill
+
+die() { echo "narrowspill: $*" >&2; exit 2; }
+
+gobuild() { # gobuild [GOOS=... GOARCH=...] ARGS: the pinned toolchain's build, nothing of the host's
+  env GOROOT="$go" GOCACHE="$work/gocache" CGO_ENABLED=0 GOTOOLCHAIN=local GOENV=off GOFLAGS= GOPROXY=off "$@"
+}
+
+# build: the tool at its sources' digest, its path printed
+build() {
+  local key exe src=$root/tools/narrowspill x86=$go/src/cmd/vendor/golang.org/x/arch/x86/x86asm f sep=
+  key=$(cat "$src/go.mod" "$src"/*.go "$0" "$root/seed/goroot.sha256" | sha256sum | cut -c1-16)
+  exe=$work/bin/narrowspill-$key
+  if [ ! -x "$exe" ]; then
+    mkdir -p "$work/bin"
+    {
+      printf '{"Replace":{'
+      for f in "$x86"/*.go; do
+        [ -f "$f" ] || die "no x86 decoder in $x86"
+        case $f in *_test.go) continue ;; esac
+        printf '%s"%s/x86asm/%s":"%s"' "$sep" "$src" "${f##*/}" "$f"; sep=,
+      done
+      printf '}}\n'
+    } > "$work/overlay-$key.json"
+    (cd "$src" && gobuild GO111MODULE=on GOWORK=off "$go/bin/go" build -trimpath -overlay "$work/overlay-$key.json" -o "$exe.new.$$" .) >&2 \
+      || die "building tools/narrowspill"
+    mv -f "$exe.new.$$" "$exe"
+  fi
+  echo "$exe"
+}
+
+scan() { GOMAXPROCS=${ARBACE_NARROWSPILL_PROCS:-2} "$tool" "$@"; }
+
+# expect FIXTURE ARCH MODE WANT: the scan of the fixture built so finds WANT, "SHAPE:FUNCTION ..." sorted by function,
+# or nothing, its status and summary with it
+expect() {
+  local d=$work/selftest exe got st=0 want=$4 flags= out
+  exe=$d/$1-$2-$3
+  [ "$3" = plain ] && flags='all=-N -l'
+  gobuild GO111MODULE=off GOOS=linux GOARCH="$2" "$go/bin/go" build -trimpath -gcflags="$flags" -o "$exe" \
+    "$root/tools/narrowspill/testdata/$1.go" || die "selftest: building the fixture $1 for $2"
+  out=$(scan "$exe") || st=$?
+  got=$(sed '$d' <<< "$out" | awk -F'\t' '{print $1 ":" $2}' | tr '\n' ' ')
+  cases=$((cases + 1))
+  if [ "$got" = "${want:+$want }" ] && [ "$st" = "$([ -n "$want" ] && echo 1 || echo 0)" ]; then
+    echo "  $1 $2 $3: ${want:-no hit}"
+  else
+    echo "narrowspill selftest: FAIL, $1 $2 $3: status $st, hits ${got:-none}, want ${want:-none}" >&2; fails=$((fails + 1))
+  fi
+}
+
+selftest() {
+  local a
+  fails=0 cases=0
+  rm -rf "$work/selftest"; mkdir -p "$work/selftest"
+  expect faulty amd64 optimized "shuffle:main.shuffle12 split:main.split16 split:main.split32 split:main.split8"
+  expect faulty arm64 optimized "shuffle:main.shuffle25 shuffle:main.shuffle25x16 sign:main.sign16 sign:main.sign32 sign:main.signcall"
+  for a in amd64 arm64; do
+    expect faulty $a plain ""
+    expect right $a optimized ""
+    expect right $a plain ""
+  done
+  expect twin amd64 optimized ""
+  expect twin arm64 optimized "sign:main.twin"
+  rm -rf "$work/selftest"
+  [ "$fails" = 0 ] || { echo "narrowspill selftest: FAIL, $fails of $cases cases" >&2; exit 1; }
+  echo "narrowspill selftest: ok, $cases cases (the faults hit, right code and -N -l not, the known limit hit on arm64)"
+}
+
+case ${1:-} in
+  -h|--help|"") sed -n '2,/^set -/p' "$0" | sed '$d; s/^# \{0,1\}//'; [ -n "${1:-}" ]; exit $? ;;
+esac
+tool=$(build)
+case $1 in
+  selftest) selftest ;;
+  *) scan "$@" ;;
+esac
