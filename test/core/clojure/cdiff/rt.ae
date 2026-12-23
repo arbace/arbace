@@ -1,0 +1,81 @@
+;; What every program of cdiff.gen runs on (doc/core/SPEC.md §33.15): each observation one line, the same on every road of Clojure
+;; and on the frozen JVM Arbace. Nothing here is under test: the lines hold no hash order, identity, time or name made at run time.
+(ns cdiff.rt)
+
+(def log "What the running observation traced (tr), in order." (atom []))
+(def n "The running observation's counter (nx): the order its parts are evaluated in, as values." (atom 0))
+
+(defn- clean
+  "Text s without what each host or run names its own way: identities, numbers of names made at compile time."
+  [s]
+  (reduce (fn [^String s [re to]] (.replaceAll s re to)) (str s)
+          [["\\(\\S*\\.\\w+:[0-9]+:[0-9]+\\)" "(FILE)"] ["#object\\[[^\\]]*\\]" "#object"] ["@[0-9a-f]+" "@"] ["(__|--|eval)[0-9]+" "$1N"]]))
+
+(declare canon)
+
+(defn- items [xs] (let [v (into [] (take 41) xs)] (apply str (interpose " " (concat (map canon (take 40 v)) (when (> (count v) 40) ["..."]))))))
+
+(defn- text [^String s] (if (> (.length s) 300) (str (pr-str (subs s 0 300)) "+" (.length s) "h" (.hashCode s)) (pr-str s)))
+
+(defn- entries [m] (let [es (map (fn [e] (str (canon (key e)) " " (canon (val e)))) m)] (apply str (interpose ", " (if (sorted? m) es (sort es))))))
+
+(defn fault "An exception as text: its class, its message (a NullPointerException's is each host's own), its data, its cause." [^Throwable e]
+  (str "!" (.getName (class e))
+       (when-not (instance? NullPointerException e) (str " " (pr-str (clean (.getMessage e)))))
+       (when-let [d (ex-data e)] (when-not (:arbace.error/phase d) (str " " (canon d))))
+       (when-let [c (.getCause e)] (str " <- " (fault c)))))
+
+(defn message "An exception's message, a NullPointerException's nil." [^Throwable e] (when-not (instance? NullPointerException e) (clean (.getMessage e))))
+
+(defn canon
+  "Value x as text: its class where Clojure's = or its printer would hide it, a hashed collection's elements sorted, metadata but the
+  reader's positions."
+  [x]
+  (let [m (when (and (instance? arbace.lang.IObj x) (not (fn? x))) (not-empty (dissoc (meta x) :line :column :end-line :end-column :file)))]
+    (str (when m (str "^" (canon m)))
+         (cond
+           (nil? x) "nil"
+           (string? x) (text x)
+           (or (instance? Long x) (instance? Double x) (instance? Boolean x) (char? x) (keyword? x) (symbol? x)
+               (ratio? x) (instance? arbace.lang.BigInt x) (decimal? x)) (clean (pr-str x))
+           (number? x) (str (.getSimpleName (class x)) ":" x)
+           (record? x) (str "#" (.getSimpleName (class x)) "{" (entries x) "}")
+           (map-entry? x) (str "<" (canon (key x)) " " (canon (val x)) ">")
+           (map? x) (str (when (sorted? x) "sorted") "{" (entries x) "}")
+           (set? x) (if (sorted? x) (str "sorted#{" (items x) "}") (str "#{" (apply str (interpose " " (sort (map canon x)))) "}"))
+           (vector? x) (str "[" (items x) "]")
+           (sequential? x) (str "(" (items x) ")")
+           (instance? arbace.lang.PersistentQueue x) (str "queue(" (items x) ")")
+           (var? x) (str x)
+           (class? x) (str "class:" (clean (.getName ^Class x)))
+           (instance? java.util.regex.Pattern x) (str "#" (pr-str (str x)))
+           (instance? Throwable x) (fault x)
+           (instance? arbace.lang.Volatile x) (str "volatile:" (canon @x))
+           (instance? arbace.lang.Atom x) (str "atom:" (canon @x))
+           (reduced? x) (str "reduced:" (canon @x))
+           (fn? x) "fn"
+           (.isArray (class x)) (str (.getSimpleName (class x)) "[" (items x) "]")
+           :else (str "a:" (clean (.getName (class x))))))))
+
+(defn tr "Traces value v at place k; v." [k v] (swap! log conj (str k "=" (canon v))) v)
+(defn nx "The next of the running observation's numbers, 1 first." [] (swap! n inc))
+(defn say "Prints v; nil." [v] (print (canon v) "") nil)
+
+(def out* "Where the lines go." (atom *out*))
+(defn line [& xs] (let [^java.io.Writer w @out*] (.write w (str (apply str xs) "\n")) (.flush w)))
+
+(defn ob "Observation k of the program: f's value or its exception, what it printed, what it traced; one line." [k f]
+  (reset! log []) (reset! n 0)
+  (let [o (java.io.StringWriter.)
+        v (binding [*out* o] (try (canon (f)) (catch Throwable e (fault e))))]
+    (line k " " v (when (pos? (count (str o))) (str " out " (text (str o)))) (when (seq @log) (str " log " (apply str (interpose "; " @log)))))))
+
+(defn run-main "The lines of program NAME's -main (a namespace loaded by load!, a fn), or of the load that failed." [name load!]
+  (let [w (java.io.StringWriter.) o @out*]
+    (reset! out* w)
+    (try
+      (let [r (binding [*out* (java.io.StringWriter.) *err* (java.io.StringWriter.)] (try (load!) nil (catch Throwable e (fault e))))]
+        (if r (line "load " r) ((var-get (find-var (symbol (str name) "-main"))))))
+      (catch Throwable e (line "main " (fault e)))
+      (finally (reset! out* o)))
+    (str w)))
