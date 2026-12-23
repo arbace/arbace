@@ -32732,3 +32732,257 @@ hashCode, IncompleteAnnotationException) are unchanged; what is new is the data 
   and JVM results stay the judge's own lines). The JVM crop's runner on stage 0 gives AnnotationFormatError for every annotation
   of `annotations`, its own line. Controls: `jvm-annotations` (no line carried), `jvm-retention` (every visible one kept), and on
   b2j's route (a control's third element `:b2j`, read by b2j's code) `b2j-retention` and `b2j-forname` (forName lifted as it is).
+
+## 50. Random programs over the boundary (bound-diff-1223)
+
+CR8's boundary (§20, §36) was held by hand-written programs (cross, duo, trio, quartet, quintet) and their expectations.
+`bin/core-kernel bound-diff` (bin/lib/core/bound-diff) adds random programs: the generator `arbace.kernel.bounddiff` draws them and
+is their reference, as wasm-diff's generator is for WebAssembly's modules. Scheme, OCaml, JavaScript and Python hand values to
+each other; C is the flat world beside them, as in quartet. Haskell's sides come as `.hs` files, dumped by the oracle tier's GHC
+(bin/lib/core/bound-hs-stg) before they can join (§50.7).
+
+### 50.1 A program
+
+A program is COUNT chains, each a list of two to five managed worlds and one interface type. Scheme's main enters chain K, through
+an import `bdK_0` from Scheme where the first world is another. Each world then does four things:
+- it checks the argument against a literal of its own (`K I arg ok`, else `BAD`);
+- it changes the value by a known function of the type (`fv`: an integer's lowest bit flipped within its width, a float's
+  negation, a string reversed, a list's elements in turn, an option and a result inside, an enum's next case);
+- it passes the value to the next world's import `bdK_I+1`;
+- it checks what comes back against its literal of the value it expects (`K I ret ok`), and returns it changed again.
+
+The values are those of the brief:
+- every integer width at its extremes, their neighbours, 0 and ±1; for a 64-bit width also the worlds' own bounds and one past
+  each (OCaml's int, ±2^62; JavaScript's exact Number, ±(2^53 − 1)). OCaml's literal of an int is ocamlc's: the minimum with its
+  minus the constant's own, max + 1 as written (ocamlc reads it as the minimum, PR#4210; §50.5 (a)), and past those, where the
+  reference traps before OCaml could hold the value, `(assert false)`;
+- f32 and f64 with ±0.0, the infinities and one quiet NaN (payload 1, the worlds' own; an f32 NaN crosses as payload 0, CR8-T20);
+- chars, and strings with NUL, non-ASCII, astral and empty;
+- bytes;
+- lists, tuples, records, options, results and enums, nested to depth 3.
+
+The generator writes the four sides (NAME.scm, .ml, .js, .py), the C (flat.c, the same for every program) and the boundary unit
+NAME.core, with a `bound.import` an import and a world each. The program's text and its Go unit are made from them as bound-gen
+makes quartet's, in the batch's own copy of coreunits; the checkout's units.ae is untouched. The rows are the reference
+(NAME.expect) and the chains (NAME.chains).
+
+**The families**, by shape: scalars, strings, aggregates, errors, callbacks, handles, depth.
+- **errors**: the last world raises its own error (Scheme a raise of a pair, OCaml `Boom`, JavaScript an Error, Python a
+  ValueError). The middle world's frames unwind (`K I unwound`, its own handler run). The first world catches it:
+  - another world's error, as §36.5 gives it (`K caught W ~ bdK boom`, the world and its message);
+  - or, when the raiser is the catcher's own world, its own error back as itself (`K caught home`).
+- **callbacks**: the first world passes a function of its own with the value. The last world calls it back across every world
+  between (`K cb ok`), and checks what it gave (`K N cbret ok`).
+- **handles**: world 1 is the home of a resource rK. World 0 gets an own handle (`bdK_new`), reads it through a borrow
+  (`bdK_get`, `K got ok`) and drops it (the home's free, `K freed`). Then it makes the misuse:
+  - uses the handle again: "own handle N (rK) used after it was freed", trapped at `bound.import bdK_get`;
+  - or drops it twice: "freed twice", at `bound.handle :drop rK`.
+- **depth**: two worlds recurse into each other through `bdK_b` and `bdK_a` to a drawn depth D within two of the bound of 10,000
+  calls in flight (Join.Enter's). At or below the bound the row is `K depth ok`; past it, the import of the 10,001st call traps:
+  "a call into W nested N calls deep across the boundary: refused".
+
+### 50.2 The reference, the refusals and the faults
+
+The generator computes every row, the traps included. A trap's row is `K trap HEAD ~ TEXT`: the route's row must begin
+`K trap HEAD: ` and contain TEXT. HEAD is what traps: the import (`bound.import NAME`), or the handle's drop
+(`bound.handle :drop R`). The traps the reference names:
+- OCaml's int has 63 bits: a value past them at OCaml's lift, "has no int of ocaml";
+- JavaScript's Number is exact to 2^53 − 1: "no Number of js's holds it exactly";
+- JavaScript holds an integer it got as a Number, so a Number its own change carries past 2^53 − 1 is no integer of the boundary's
+  at its lift (CR8-J1): "js's N is no T", at the import it crosses (`unsent`; −(2^53 − 1) with its lowest bit flipped is −2^53;
+  §50.5 (c));
+- the handles' and the depth's above.
+
+A chain whose type a world of it has no form for (§36.19's world-forms) is drawn apart, refused by the SPEC's name: an option of an
+option where JavaScript (CR8-T4) or Python (CR8-T13) is a side; in the Haskell programs (§50.7) also a list of chars (CR8-H18)
+and a tuple of a size Haskell's edge does not have (CR8-H15). The table is the reference's own (`spec-forms`), not the check's.
+The check (bound's boundary-problems over NAME-refused.core) must give each import whose signature holds the type one problem a
+world of the import and a type that world has no form for, its text the SPEC's (NAME.refusals). Everything else is a fault:
+- a row that differs from the reference's, a missing row, an extra row;
+- a crash (a status other than 0);
+- a throw (an error no world was meant to raise);
+- a check's problem in a program that is not refused.
+
+**The judge**, bin/lib/core/bound-diff-judge, as wasm-diff's RULES: row by row; `--unordered` for the refusals, whose order is
+the check's.
+
+### 50.3 The roads
+
+- **core**: the lowered units on the core's evaluators (CR7's, CR11's, corejs's, corepy's; CR3's for C).
+- **composed**: the machines (si, oi's compiler, jsi, pyi's loop, ci).
+- **compiled**: the managed sides compiled by managedc's bound verbs, as bound-build --compiled compiles the hand-written programs'
+  (§36.22). A side the compiler refuses is left to its evaluator by name.
+- **mixtures**: every program is one already, each chain crossing the worlds in a drawn order.
+
+### 50.4 The plants, the judge's mutants and the kept check
+
+**The planted faults** (`--plant P`): each must make the set report a fault. The four in the boundary patch the batch's own copy
+of coreworlds' print, never the checkout:
+
+| Plant | Where | What it does |
+|---|---|---|
+| sign-ext | Scheme's lift of a narrow signed int | zero-extends it |
+| nul-cut | JavaScript's lift of a string | cuts it at its first NUL |
+| nan-payload | Python's lower of an f64 NaN | cuts its payload through float32 |
+| none-default | Python's lower of an option's none | gives the int 0 |
+| unchanged-hop | the generator | a chain's last hop hands its argument back unchanged, its literal right: the check on the way back must find it |
+
+**The judge's mutants** (BOUND_DIFF_JUDGE_MUTANT): each must be seen.
+- ref-rows: the route's rows replaced by the reference's;
+- drop-row: a missing row not counted;
+- refusal-text: a trap's or a refusal's text not compared.
+
+**The kept check**: `bin/core-kernel bound-sample bdiff`, in core-bound's step (`bound-diff --kept`). It takes one seed a family
+(test/core/bound/bdiff/kept.tsv) and has no build and no run. Its parts:
+- the generator draws the programs again, each file the digest kept.sha256 holds;
+- the rows a run of each road recorded (P.core.out, P.composed.out, P.refusals.out) are judged against the reference again;
+- the controls, each a fault: every plant's recorded rows (P.PLANT.out, by `--kept --record`); a clean run's last row dropped;
+  a trap's text changed;
+- the reference side's own controls (main's harness rule 5): a reference with a row no route prints, a missing reference and an
+  empty one, each a fault, the last two named as the reference's; and a route's two rows joined by a NUL (nul-row, §50.5 (f)),
+  named as a NUL;
+- each judge mutant must pass some control.
+
+Every verdict says how many of the reference's rows it compared; a reference missing, unread or empty compares nothing and is a
+fault by name, never "equal". The kept check takes about 4 s (11:55:58–11:56:02 UTC, 2026-12-23: 7 programs, 15 judged runs, 24
+controls, 3 mutants).
+
+`--kept --record` makes the fixtures: the kept set run on both roads must be clean, then under each plant. Each plant must be
+caught by some kept program; the seeds of kept.tsv are chosen so (aggregates at seed 2: seed 1 has no none through Python).
+
+### 50.5 The findings and their cures
+
+Silent wrong values first, class before instance (the brief's order). Each finding has its failing-first and its control.
+
+(a) **The OCaml typer's integer literals** (arbace/repr/ocaml/typer/typecore.ae; commit a4d353c510, a commit of its own). Found by
+the scalars family: an OCaml hop's literal of s64's minimum, `(-9223372036854775808)`, crashed the typer (an ArithmeticException).
+Read against ocamlc's own source (ocaml-5.5.0, utils/misc.ml's Int_literal_converter, runtime/ints.c's parse_intnat and
+caml_int64_of_string), the typer was wrong in the whole class, silently:
+- a literal past max + 1 was taken modulo the width, where ocamlc refuses it (4611686018427387905 gave −4611686018427387903;
+  2147483649l gave −2147483647; −2147483649l gave 2147483647);
+- a hex literal past 2^n was taken modulo 2^n, where ocamlc refuses it (0x8000000000000000 and 0x100000000l gave 0);
+- `0u` literals were refused (a NumberFormatException).
+
+The cure is ocamlc's rule (`int-literal`):
+- a literal without its own minus is read as −S and negated, so max + 1 is accepted and is the minimum (PR#4210);
+- decimal is signed, its magnitude at most 2^(n−1) behind the minus;
+- 0x, 0o, 0b and 0u are unsigned, below 2^n;
+- int has 63 bits, int32 32, int64 and nativeint 64;
+- what falls outside is a type error with ocamlc's message ("Integer literal exceeds the range of representable integers of type
+  T").
+
+test/ocaml/int_literals_test.bash holds rows for each of the four types at min, max, max + 1 and the hex top, each accepted or
+refused as ocamlc does, and a program's minimum as an expression's and a pattern's −N. Its control, OCAML_TYPER_MUTANT=hex-signed
+(the hex literals bounded as signed), fails five rows. It runs in oi's judges' fixtures (bin/oi).
+
+(b) **The reference's refusal rows** (bounddiff's refusal-rows): a refused chain's entry import (Scheme's main into hop 0, its
+signature `(fn [s64] [bool])`) was counted among the imports that must have a problem. Found at aggregates seed 4 (a refusal row
+`bd7_0` the check rightly did not give). Cure: only the imports whose signature holds the type.
+
+(c) **The reference's JavaScript lift** (bounddiff's `unsent`). Found when the draw gained the 2^53 edges: JavaScript got
+−(2^53 − 1), a safe Number, and its change gave −2^53, a Number the lift refuses (CR8-J1, coreworlds/js.ae's intOf). Both roads
+trapped (`bound.import bd2_2: js's -9007199254740992 is no s64`, aggregates seed 2, chain 2), and the reference expected the
+value back. The boundary was right; the reference now models the lift of a value a world changed and hands on, at the import it
+crosses. The failing-first is the kept set's ag2, which both roads judged a fault before the cure and equal after. Only the plain
+chain draws 64-bit ints; callbacks, errors and handles do not.
+
+(d) **The plant nan-payload missed** (the generator). Early seeds drew few NaNs, and no f64 NaN crossed through Python's lower, so
+the plant passed unseen. Not a fault of the boundary; the cure is the float draw's bias toward its edges (±0.0, the infinities,
+the NaN), and the kept set catches it (callbacks at seed 1).
+
+(e) **The judge's reference side** (main's harness rule 5, 2026-12-23): bound-diff-judge said how many rows were equal but did not
+fault a reference that was missing or empty. Cure: such a reference is a fault by name; every verdict says how many of the
+reference's rows it compared; the kept check carries a control of each (§50.4).
+
+(f) **A NUL through busybox's awk** (the driver and the judge). On the compiled road's first sample (strings seed 3), OCaml's
+compiled strings lost their NUL bytes: `1 1 arg BAD` and `1 3 arg BAD` in a chain ocaml → py → ocaml → scheme → py of "\x00".
+Hop 2's own check passed, because its literal had lost the NUL too: an expectation built through the road it judges. The cause
+was the driver's, not the compiler's. `unitof` cut each crop's unit out of NAME.core with awk, which reads a NUL as a line's end,
+and only the compiled road reads that copy. k/pr-data, oi's reader and repr/go's print each keep the NUL (probed). Cure: grep -a
+and GNU sed. The failing-first is a probe of old against new on a synthetic NAME.core, and the compiled road's run again. The
+OCaml unit's name, read with grep from a NAME.ae grep took for binary, came back empty: now grep -a.
+
+Main's question that followed (does any other expectation go through such a tool?) found the judge itself. Its awk would read two
+rows joined by a NUL as two equal rows: sc1's rows so joined were judged "41 … all equal" before the cure. A NUL in either file
+is now a fault by name, held by the kept control nul-row. Long rows are safe (a 3 MB row probed). The reference never goes
+through a road. Each world's check of its own literal does, so the cure of that class is structural: every value a world makes
+is checked by another world.
+
+(g) **The OCaml typer's literal modifiers** (typecore.ae's `constant`; commit d605b58c42, a commit of its own). Found by
+reading for a second copy of (a)'s rule (main's question). The same function's fallback read any other modifier on an integer
+literal (`12g`) as an int, and dropped a float literal's modifier (`1.2g`). ocamlc refuses both where no ppx rewrote the literal
+(typing/typecore.ml:344 and :348, with :8034's message "Unknown modifier g for literal 12g"). The cure refuses both with that
+message. int_literals_test gains six rows; its control OCAML_TYPER_MUTANT=modifier-accept, the old reading, fails five. No
+generator writes such a literal, so no program of this diff reached the error.
+
+(h) **The boundary unit's scm_say for a world in no chain** (the generator's boundary-text). Found by the depth family's scale:
+43 of seeds 10–309 faulted on both roads (`py: ImportError: cannot import name 'scm_say' from 'bound'`), and 7 batches faulted at
+the check (`bound.world py: imports scm_say from bound, which the program does not import for it`). Reduced: de13, three chains
+js↔ocaml, scheme↔js and scheme↔ocaml, and no Python chain. The texts of Python's, OCaml's and JavaScript's sides always name
+scm_say (their helpers). The boundary declared it only for a world some chain passed through. The check and the run were both
+right. Only depth draws so few chains that a world is left out. The cure is to declare scm_say for every side whose text names
+it (Haskell only where it is a side). The failing-first is de10 and de13, which faulted before the cure and are clean after it.
+By the redundancy rule (main, 12-23), a program whose texts the cure leaves byte-equal keeps its verdict. Generating seeds
+10–309 before and after the cure, with paths normalized, gave 114 changed programs and 186 byte-equal ones, each byte-equal one
+with both runs ok. Only the 114 ran again. The driver's `--seeds` takes a list A,B,... for that.
+
+No silent wrong value was found in the boundary itself: no row a route printed differed from the reference except where the
+reference was wrong ((b), (c)), and every plant was caught.
+
+**The counts** (UTC 2026-12-23; core and composed roads; COUNT 24 chains a program, depth's 3):
+
+| family | programs (seeds 10–309) | runs (core + composed) | faults | refused chains | refusal rows |
+|---|---|---|---|---|---|
+| scalars | 300 | 600 | 0 | 0 | 0 |
+| strings | 300 | 600 | 0 | 0 | 0 |
+| aggregates | 300 | 600 | 0 | 237 (CR8-T4 126, CR8-T13 111) | 743 (CR8-T4 386, CR8-T13 357) |
+| errors | 300 | 600 | 0 | 0 | 0 |
+| callbacks | 300 | 600 | 0 | 0 | 0 |
+| handles | 300 | 600 | 0 | 0 | 0 |
+| depth | 300 | 600 + 228 again | 93 before (h), 0 after | 0 | 0 |
+
+Each family ran 300 programs on the roads core and composed, with seeds 10–309 (11:56–14:53). Depth first gave (h)'s 93
+faults: 43 programs on both roads and 7 batches at the check. After the cure, the 114 programs whose texts changed ran again with
+0 faults (228 runs, 13:08–13:41). The other 186 were byte-equal and keep their verdicts. Every family ended clean, so each stopped
+at 300. Refusals come from the aggregates family only: an option of an option through JavaScript (CR8-T4) or Python (CR8-T13). A
+refused chain is not run; its rows, one for each import whose signature holds the type, are judged unordered against the check's
+problems. No Haskell refusal is counted here, because Haskell runs on the main host (§50.7).
+
+The compiled road was sampled. Seeds 3 and 4 of strings, errors, callbacks and handles gave 8 programs, all equal after (f)
+(12:17–12:41). Seed 5 of scalars, strings, aggregates and depth gave 4 programs, all equal (13:41–14:06): 137, 149, 103 and 4 of
+the reference's rows. Every side was compiled (Scheme on si, OCaml on oi, JavaScript on jsi, Python's module on pyi) with 0
+fallbacks. The compiled sides' counts are in each program's compiled.facts. de5's facts name one refusal
+(`refused depth`): the boundary's bound refused chain 3's call 10,000 deep, a trap the reference expects.
+
+### 50.6 Decisions not ruled
+
+- The kept check is fixture-based: it draws the programs again (their digests), judges the recorded rows of each road and the
+  plants' recorded rows, and runs no boundary, so that it fits in core-bound's step in a few seconds. The runs themselves are
+  `bound-diff` and `--kept --record`'s. A change of the boundary that changes a kept program's rows shows only when the fixtures
+  are recorded again; the kept digests catch a change of the generator.
+- The plants are run on the core road only (the boundary's print is shared by the roads).
+- A refused chain is drawn apart, its program judged by the check alone (P.refusals) and never run.
+- The reference's trap text is a part of the route's message (`~`): the route's row must begin with the trap's head and contain
+  the text; the messages' other words are the worlds' own.
+- Depth draws at most 3 chains a program (each 10,000 calls in flight).
+- The compiled road (§50.3) is run on a sample, not at scale (the managed compilers take minutes a program); a side a compiler
+  refuses is left to its evaluator by name, as bound-build --compiled does.
+
+### 50.7 Haskell
+
+Haskell's sides need the pinned GHC to be dumped to STG (bin/lib/core/bound-hs-stg, the oracle tier), so the generator writes
+them, and the dumps are made by the host that may run GHC. `bounddiff gen-hs ROOT FAMILY SEED COUNT DIR NAME AT` puts Haskell at
+hop AT of every chain (the program's `hs` world beside the five), and writes DIR/NAME-hs/{Bound.hs, Name.hs}. The module is
+written over Bound.hs's typed edge (§36.25):
+- each type at its Haskell type: Int8..Int64, Word8..Word64, Bool, Float, Double, Char, String, ByteArray, lists, tuples,
+  Maybe, Either; records and enums as data with Generic, `named` mapping the field and case names;
+- Haskell's own changes the same `fv`; its checks `same` (Object.is's sense for floats);
+- its errors a `Boom` exception, caught with ForeignError's world and text;
+- its resources IORef objects (`Obj "rK"`) given and lent (Give, Lend);
+- other worlds' handles Own and Borrow.
+
+The forms Haskell has no form for are refused by name (CR8-H18, CR8-H15; §50.2). Two seeds a family (seed 1 with Haskell at hop
+1, seed 2 at hop 0; 24 chains, depth's 3) carry every interface type through Haskell both ways (`bounddiff hs-coverage`: s8..u64,
+bool, f32, f64, char, string, bytes, list, tuple, record, option, result, enum, own, borrow, fn). The fourteen programs went to
+main for their dumps once the five other worlds were clean; the dumps come back as fixtures, and Haskell's traps are expected
+rows named by the import that traps.

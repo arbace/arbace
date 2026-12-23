@@ -1,0 +1,1184 @@
+(ns arbace.kernel.bounddiff
+  "Random programs over CR8's boundary (doc/core/SPEC.md §50, bound-diff-1223): chains of managed worlds (Scheme, OCaml, JavaScript,
+  Python; C the flat world beside them) that hand one value of a drawn interface type along, each world checking what it receives
+  against a literal of its own, changing it by a known function and passing it on, and checking what comes back on the way out.
+  The generator is the reference: it computes every line the program must print, and where the SPEC says a value cannot be held
+  by the receiving world (OCaml's int past 63 bits, JavaScript's Number past 2^53 - 1), the trap, named by the import that traps;
+  a chain whose type a world of it has no form for (an option of an option where JavaScript or Python is a side, §36.19) is apart,
+  refused by the SPEC's name, the check's problems of its imports its rows (NAME.refusals).
+
+  The families (shapes): scalars (every integer width at its extremes and the worlds' own bounds, bool, f32 and f64 with -0.0, the
+  infinities and one quiet NaN, char), strings (string with NUL, non-ASCII and empty, bytes), aggregates (list, tuple, record,
+  option, result, enum, nested to depth 3 over the others), errors (an error raised two boundaries down, unwinding the middle
+  world, caught by the first: another world's error, or its own back as itself), callbacks (a function of the first world called
+  from the last, back across every world between), handles (an own handle of the home's resource, got through a borrow, dropped,
+  then used again or dropped twice: the named trap), depth (two worlds recursing into each other near the bound of 10,000 calls in
+  flight, past it the named trap).
+
+  -main gen ROOT FAMILY SEED COUNT DIR NAME   a program of COUNT chains of FAMILY drawn from SEED into DIR (NAME.scm, .ml, .js,
+                                              .py, flat.c, the boundary unit NAME.core before bound-gen's lowering, NAME.expect,
+                                              NAME.chains, NAME.refused, NAME-refused.core, NAME.refusals)
+  -main gen-batch ROOT FAMILY LO HI COUNT WORK   seeds LO to HI, into WORK/PREFIXSEED
+  -main gen-list ROOT WORK FAMILY:SEED:COUNT...  those programs, into WORK/PREFIXSEED
+  -main units ROOT DIR NAME UNITS [KNOWN...]  the program's text regenerated as bound-gen does (its sides lowered from their dumps,
+                                              its keys current) into DIR/NAME.core, and the Go forms of its unit (the adapters and
+                                              the unit coreunits' units.ae and KNOWN lack) into UNITS; its static problems on stdout,
+                                              each a line `problem TEXT`
+  -main prep ROOT STDLIB WORK NAME...         each program's OCaml side typed (NAME.ae), then units
+  -main merge OUT UNITS...                    the units' Go forms as one file of package coreunits, each form once
+  -main refusals ROOT DIR NAME                the check's problems of NAME-refused.core's imports
+  -main flat FILE                             the flat world's C
+  -main families                              the families' names
+
+  BOUND_DIFF_PLANT=unchanged-hop (bin/core-kernel bound-diff --plant): the last hop of a chain hands its value on unchanged and
+  prints the right literal, a fault of the program the check on the way back must find."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.bound :as bound]
+            [arbace.kernel.enc :as enc]
+            [arbace.string :as str]))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the draw: a 31-bit LCG, so that a seed is the same program on every host
+
+(defn rng [seed] (atom (mod (+ (* (mod seed 1000003) 7919) 12345) 2147483648)))
+(defn- nxt [r] (swap! r (fn [x] (mod (+ (* x 1103515245) 12345) 2147483648))))
+(defn- ri "0 to n - 1." [r n] (mod (quot (nxt r) 16) n))
+(defn- pick [r xs] (nth xs (ri r (count xs))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; interface types (§20.2, §36.2) and their values as the generator holds them: an integer, a boolean, a double (an f32 one that
+;; is a float32's value), a char's code point, a string's code points, bytes, a vector (list, tuple, record), an option nil or
+;; [v], a result [:ok v] or [:err v], an enum's index
+
+(def int-bits '{s8 [8 true] s16 [16 true] s32 [32 true] s64 [64 true] u8 [8 false] u16 [16 false] u32 [32 false] u64 [64 false]})
+
+(defn kind [t]
+  (cond (int-bits t) :int (= t 'bool) :bool (#{'f32 'f64} t) :float (= t 'char) :char (= t 'string) :string (= t 'bytes) :bytes
+        (seq? t) (keyword (name (first t)))
+        :else (throw (ex-info (str "bounddiff: no interface type " (pr-str t)) {}))))
+
+(defn- pow2 [n] (reduce *' 1 (repeat n 2)))
+(defn int-range [t] (let [[b s] (int-bits t)] (if s [(-' (pow2 (dec b))) (dec' (pow2 (dec b)))] [0 (dec' (pow2 b))])))
+
+;; No signaling NaN is drawn: an f32 crosses as f64 and back, and a conversion between double and float quiets a signaling NaN on
+;; every executor (main's op-corners finding, the slice op-fcv-1223, not landed at this writing). The NaNs are this quiet one and, at
+;; f32, float32's quiet NaN (0x7FC00000); draw a signaling one only once op-fcv-1223 has ruled what the conversion keeps.
+(def qnan "The one quiet NaN: payload 1, the worlds' own (Go's math.NaN(), jsi's NaN, OCaml's nan; CR8-T20)." (Double/longBitsToDouble 0x7FF8000000000001))
+(def ^:private f64s [0.0 -0.0 Double/POSITIVE_INFINITY Double/NEGATIVE_INFINITY qnan 1.5 -2.75 Double/MAX_VALUE
+                     (- Double/MAX_VALUE) Double/MIN_VALUE (- Double/MIN_VALUE) 2.2250738585072014E-308 1.0E300 -1.0E-300 0.1 1.0])
+(def ^:private f32s [0.0 -0.0 Double/POSITIVE_INFINITY Double/NEGATIVE_INFINITY qnan 1.5 -2.75 3.4028234663852886E38
+                     -3.4028234663852886E38 1.401298464324817E-45 -1.401298464324817E-45 1.1754943508222875E-38
+                     0.10000000149011612 16777216.0 -16777215.0])
+(def ^:private cps [0 1 0x41 0x7E 0x7F 0x80 0xE9 0x7FF 0x800 0x20AC 0xD7FF 0xD7FE 0xE000 0xFFFD 0xFFFF 0x10000 0x1F600 0x10FFFE 0x10FFFF])
+(def ^:private strings [[] [0] [0x61 0 0x62] [0x68 0x69] [0xE9] [0x20AC 0x41] [0x1F600] [0 0 0] [0x10FFFF 0] [0xD7FF 0xE000 0xFFFF]
+                        [0x61 0x1F600 0x62 0xE9] [0x7F 0x80 0x7FF 0x800]])
+(def ^:private byteses [[] [0] [255] [0 255 0] [1 2 3 4 5] [0x80 0xC3 0x28] [0xFF 0xFE 0 0]])
+
+(defn draw-int-value
+  "An int of type t: its extremes, their neighbours, 0 and the ones; and for a 64-bit width the worlds' own bounds and one past
+  each (OCaml's 63-bit int: max + 1 the literal ocamlc wraps; JavaScript's exact Number, 2^53 - 1), within the type's range."
+  [r t]
+  (let [[lo hi] (int-range t)
+        own (when (= 64 (first (int-bits t)))
+              (filter #(<= lo % hi) [(dec' (pow2 62)) (pow2 62) (-' (pow2 62)) (dec' (-' (pow2 62))) (dec' (pow2 53)) (pow2 53) (inc' (-' (pow2 53))) (-' (pow2 53))]))]
+    (pick r (into [lo hi 0 (inc' lo) (dec' hi) (if (neg? lo) -1 1) 1 (quot hi 2) (if (neg? lo) (quot lo 2) 2)] own))))
+
+(defn draw-value [r t]
+  (case (kind t)
+    :int (draw-int-value r t)
+    :bool (pick r [true false])
+    ;; the edges (the zeros, the infinities, the NaN) half the time
+    :float (pick r (if (zero? (ri r 2)) (subvec (if (= t 'f32) f32s f64s) 0 5) (if (= t 'f32) f32s f64s)))
+    :char (pick r cps)
+    :string (pick r strings)
+    :bytes (pick r byteses)
+    :list (vec (repeatedly (ri r 4) #(draw-value r (second t))))
+    :tuple (mapv #(draw-value r %) (second t))
+    :record (mapv #(draw-value r (second %)) (second t))
+    :option (when (pos? (ri r 3)) [(draw-value r (second t))])
+    :result (if (zero? (ri r 2)) [:ok (draw-value r (second t))] [:err (draw-value r (nth t 2))])
+    :enum (ri r (count (second t)))))
+
+(def scalar-types '[s8 s16 s32 s64 u8 u16 u32 u64 bool f32 f64 char])
+
+(defn draw-type [r family depth]
+  (case family
+    :scalars (pick r scalar-types)
+    :strings (pick r '[string bytes string char])
+    :aggregates
+    (if (or (>= depth 3) (and (pos? depth) (zero? (ri r 3))))
+      (pick r (into scalar-types '[string bytes string]))
+      (let [sub #(draw-type r :aggregates (inc depth))]
+        (case (ri r 6)
+          0 (list 'list (sub))
+          1 (list 'tuple (vec (repeatedly (+ 2 (ri r 2)) sub)))
+          2 (list 'record (vec (for [i (range (+ 1 (ri r 3)))] [(symbol (str "x" i)) (sub)])))
+          ;; an option of an option has no form in JavaScript and Python (CR8-T4, CR8-T13): a chain through either the refusal's case
+          3 (list 'option (sub))
+          4 (list 'result (sub) (sub))
+          5 (list 'enum (vec (for [i (range (+ 1 (ri r 4)))] (symbol (str "c" i))))))))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the known function every world applies, and what a world can hold (the reference)
+
+(defn xor1 [v] (if (even? v) (inc' v) (dec' v)))
+
+(defn fv "The known function at type t: an integer's or a char's lowest bit flipped, a bool negated, a float negated (a NaN kept),
+  a string with U+00E9 appended, bytes with 0 appended, a list's elements changed and reversed, an aggregate's parts changed, an
+  enum's next case."
+  [t v]
+  (case (kind t)
+    :int (xor1 v)
+    :bool (not v)
+    :float (if (Double/isNaN v) v (- v))
+    :char (bit-xor v 1)
+    :string (conj v 0xE9)
+    :bytes (conj v 0)
+    :list (vec (reverse (map #(fv (second t) %) v)))
+    :tuple (mapv fv (second t) v)
+    :record (mapv #(fv (second %1) %2) (second t) v)
+    :option (when v [(fv (second t) (first v))])
+    :result (let [[tag x] v] [tag (fv (if (= tag :ok) (second t) (nth t 2)) x)])
+    :enum (mod (inc v) (count (second t)))))
+
+(def ^:private ocaml-int [(-' (pow2 62)) (dec' (pow2 62))])
+(def ^:private js-int [(-' (dec' (pow2 53))) (dec' (pow2 53))])
+
+(defn misfit "Why world w cannot hold value v of type t at its lower (§36.2's table), as the trap's text says it, or nil: OCaml's int
+  has 63 bits, JavaScript's Number is exact to 2^53 - 1."
+  [w t v]
+  (case (kind t)
+    :int (let [[lo hi] (case w "ocaml" ocaml-int "js" js-int nil)]
+           (when (and lo (not (<= lo v hi))) (if (= w "ocaml") "has no int of ocaml" "no Number of js's holds it exactly")))
+    (:list :tuple) (some identity (map #(misfit w %1 %2) (if (= :list (kind t)) (repeat (second t)) (second t)) v))
+    :record (some identity (map #(misfit w (second %1) %2) (second t) v))
+    :option (when v (misfit w (second t) (first v)))
+    :result (let [[tag x] v] (misfit w (if (= tag :ok) (second t) (nth t 2)) x))
+    nil))
+
+(defn fits? [w t v] (nil? (misfit w t v)))
+
+(defn unsent "Why world w cannot hand on value v of type t, one its own change made (its lift, §36.2), as the trap's text says it, or
+  nil: a JavaScript Number past 2^53 - 1 is no integer of the boundary's (CR8-J1; JavaScript holds what it got as a Number, and
+  -(2^53 - 1) with its lowest bit flipped is -2^53)."
+  [w t v]
+  (case (kind t)
+    :int (let [[lo hi] js-int] (when (and (= w "js") (not (<= lo v hi))) (str "js's " v " is no " t)))
+    (:list :tuple) (some identity (map #(unsent w %1 %2) (if (= :list (kind t)) (repeat (second t)) (second t)) v))
+    :record (some identity (map #(unsent w (second %1) %2) (second t) v))
+    :option (when v (unsent w (second t) (first v)))
+    :result (let [[tag x] v] (unsent w (if (= tag :ok) (second t) (nth t 2)) x))
+    nil))
+
+(defn writes? "Whether world w writes value v of type t as a literal of its own: JavaScript writes a BigInt past 2^53 - 1." [w t v]
+  (or (= w "js") (fits? w t v)))
+
+
+(defn cross "Value v of type t as a world holds it after a crossing: an f32's NaN float32's quiet NaN, of payload 0 as a float64
+  (CR8-T20: the ordinary NaN crosses as what the conversion gives)." [t v]
+  (case (kind t)
+    :float (if (and (= t 'f32) (Double/isNaN v)) (Double/longBitsToDouble 0x7FF8000000000000) v)
+    :list (mapv #(cross (second t) %) v)
+    :tuple (mapv cross (second t) v)
+    :record (mapv #(cross (second %1) %2) (second t) v)
+    :option (when v [(cross (second t) (first v))])
+    :result (let [[tag x] v] [tag (cross (if (= tag :ok) (second t) (nth t 2)) x)])
+    v))
+
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; texts
+
+(defn- hex [n w] (let [s (Long/toHexString n)] (str (apply str (repeat (- w (count s)) "0")) s)))
+(defn utf8 [cp]
+  (cond (< cp 0x80) [cp]
+        (< cp 0x800) [(bit-or 0xC0 (bit-shift-right cp 6)) (bit-or 0x80 (bit-and cp 0x3F))]
+        (< cp 0x10000) [(bit-or 0xE0 (bit-shift-right cp 12)) (bit-or 0x80 (bit-and (bit-shift-right cp 6) 0x3F)) (bit-or 0x80 (bit-and cp 0x3F))]
+        :else [(bit-or 0xF0 (bit-shift-right cp 18)) (bit-or 0x80 (bit-and (bit-shift-right cp 12) 0x3F))
+               (bit-or 0x80 (bit-and (bit-shift-right cp 6) 0x3F)) (bit-or 0x80 (bit-and cp 0x3F))]))
+(defn utf16 [cp] (if (< cp 0x10000) [cp] (let [c (- cp 0x10000)] [(+ 0xD800 (bit-shift-right c 10)) (+ 0xDC00 (bit-and c 0x3FF))])))
+(defn- plain? [c] (and (<= 0x20 c 0x7E) (not= c 0x22) (not= c 0x5C)))
+(defn- ddigits "A double's text: Java's shortest repr, lower case." [v] (str/lower-case (str v)))
+
+;; ---- Scheme (si's core forms: no macro, each primitive written (primitive NAME))
+(defn- p [nm] (str "(primitive " nm ")"))
+(defn lit-scm [t v]
+  (case (kind t)
+    :int (str v)
+    :bool (if v "#t" "#f")
+    :float (cond (Double/isNaN v) (str "(" (p "bytevector-ieee-double-ref") " (" (p "bytevector") (apply str (map #(str " " (bit-and 255 (bit-shift-right (Double/doubleToRawLongBits v) (* 8 %)))) (range 8))) ") 0 'little)") (= v Double/POSITIVE_INFINITY) "+inf.0" (= v Double/NEGATIVE_INFINITY) "-inf.0" :else (ddigits v))
+    :char (str "#\\x" (Integer/toHexString v))
+    :string (str "\"" (apply str (map #(if (plain? %) (str (char %)) (str "\\x" (Integer/toHexString %) ";")) v)) "\"")
+    :bytes (str "(" (p "bytevector") (apply str (map #(str " " %) v)) ")")
+    :list (if (empty? v) "'()" (str "(" (p "list") " " (str/join " " (map #(lit-scm (second t) %) v)) ")"))
+    :tuple (str "(" (p "vector") " " (str/join " " (map lit-scm (second t) v)) ")")
+    :record (str "(" (p "list") " " (str/join " " (map (fn [[n ft] x] (str "(" (p "cons") " '" n " " (lit-scm ft x) ")")) (second t) v)) ")")
+    :option (if v (str "(" (p "list") " " (lit-scm (second t) (first v)) ")") "'()")
+    :result (let [[tag x] v] (str "(" (p "cons") " '" (name tag) " " (lit-scm (if (= tag :ok) (second t) (nth t 2)) x) ")"))
+    :enum (str "'" (nth (second t) v))))
+
+;; ---- OCaml (typed by the native typer against duo-stdlib)
+;; an int as OCaml's literal (the reference traps before OCaml would hold a value past its range, so such a literal is never
+;; reached): the minimum with its minus the constant's own, max + 1 written as it is (ocamlc reads it as the minimum, PR#4210); past
+;; those ocamlc refuses the literal (Literal_overflow), so an expression that fails if it is ever reached
+(defn ml-int [v] (cond (or (< v (first ocaml-int)) (> v (inc' (second ocaml-int)))) "(assert false)" (neg? v) (str "(" v ")") :else (str v)))
+(defn- ml-bytes [bs] (str "\"" (apply str (map #(if (plain? %) (str (char %)) (str "\\x" (hex % 2))) bs)) "\""))
+(defn lit-ml [tid t v]
+  (case (kind t)
+    :int (ml-int v)
+    :bool (if v "true" "false")
+    :float (str "(float_of_bits 0x" (Long/toHexString (Double/doubleToRawLongBits v)) "L)")
+    :char (str v)
+    :string (ml-bytes (mapcat utf8 v))
+    :bytes (ml-bytes v)
+    :list (str "[" (str/join "; " (map #(lit-ml tid (second t) %) v)) "]")
+    :tuple (str "(" (str/join ", " (map #(lit-ml tid %1 %2) (second t) v)) ")")
+    :record (str "{ " (str/join "; " (map-indexed (fn [i [[_ ft] x]] (str "r" (tid t) "_" i " = " (lit-ml tid ft x))) (map vector (second t) v))) " }")
+    :option (if v (str "(Some " (lit-ml tid (second t) (first v)) ")") "None")
+    :result (let [[tag x] v] (str "(" (if (= tag :ok) "Ok " "Error ") (lit-ml tid (if (= tag :ok) (second t) (nth t 2)) x) ")"))
+    :enum (str "E" (tid t) "_" v)))
+(defn ty-ml [tid t]
+  (case (kind t)
+    (:int :char) "int" :bool "bool" :float "float" (:string :bytes) "string"
+    :list (str "(" (ty-ml tid (second t)) " list)")
+    :tuple (str "(" (str/join " * " (map #(ty-ml tid %) (second t))) ")")
+    :option (str "(" (ty-ml tid (second t)) " option)")
+    :result (str "((" (ty-ml tid (second t)) ", " (ty-ml tid (nth t 2)) ") result)")
+    :enum (str "e" (tid t))
+    :record (str "r" (tid t))))
+
+;; ---- JavaScript
+(defn- js-units [cps] (apply str (map #(let [u %] (if (plain? u) (str (char u)) (str "\\u" (hex u 4)))) (mapcat utf16 cps))))
+(defn lit-js [t v]
+  (case (kind t)
+    :int (if (fits? "js" t v) (str v) (str v "n"))
+    :bool (if v "true" "false")
+    :float (cond (Double/isNaN v) "NaN" (= v Double/POSITIVE_INFINITY) "Infinity" (= v Double/NEGATIVE_INFINITY) "-Infinity"
+                 (= (Double/doubleToRawLongBits v) (Double/doubleToRawLongBits -0.0)) "-0" :else (ddigits v))
+    :char (str "\"" (js-units [v]) "\"")
+    :string (str "\"" (js-units v) "\"")
+    :bytes (str "new Uint8Array([" (str/join ", " v) "])")
+    :list (str "[" (str/join ", " (map #(lit-js (second t) %) v)) "]")
+    :tuple (str "[" (str/join ", " (map lit-js (second t) v)) "]")
+    :record (str "{" (str/join ", " (map (fn [[n ft] x] (str n ": " (lit-js ft x))) (second t) v)) "}")
+    :option (if v (lit-js (second t) (first v)) "undefined")
+    :result (let [[tag x] v] (str "{tag: \"" (name tag) "\", val: " (lit-js (if (= tag :ok) (second t) (nth t 2)) x) "}"))
+    :enum (str "\"" (nth (second t) v) "\"")))
+
+;; ---- Python
+(defn- py-str [cps] (apply str (map #(if (plain? %) (str (char %)) (str "\\U" (hex % 8))) cps)))
+(defn lit-py [t v]
+  (case (kind t)
+    :int (str v)
+    :bool (if v "True" "False")
+    :float (cond (Double/isNaN v) (str "memoryview(bytearray((" (Double/doubleToRawLongBits v) ").to_bytes(8, \"little\"))).cast(\"d\")[0]") (= v Double/POSITIVE_INFINITY) "float(\"inf\")" (= v Double/NEGATIVE_INFINITY) "float(\"-inf\")"
+                 :else (ddigits v))
+    :char (str "\"" (py-str [v]) "\"")
+    :string (str "\"" (py-str v) "\"")
+    :bytes (str "b\"" (apply str (map #(str "\\x" (hex % 2)) v)) "\"")
+    :list (str "[" (str/join ", " (map #(lit-py (second t) %) v)) "]")
+    :tuple (str "(" (str/join ", " (map lit-py (second t) v)) ")")
+    :record (str "{" (str/join ", " (map (fn [[n ft] x] (str "\"" n "\": " (lit-py ft x))) (second t) v)) "}")
+    :option (if v (lit-py (second t) (first v)) "None")
+    :result (let [[tag x] v] (str "(\"" (name tag) "\", " (lit-py (if (= tag :ok) (second t) (nth t 2)) x) ")"))
+    :enum (str "\"" (nth (second t) v) "\"")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; a program: chains, the types they name (each with an id, its parts first), each world's text
+
+(defn- parts [t]
+  (case (kind t)
+    (:list :option) [(second t)]
+    :tuple (second t)
+    :record (map second (second t))
+    :result [(second t) (nth t 2)]
+    []))
+
+(defn type-table "The types of the chains, each once, a type's parts before it: [[T ID] ...]." [ts]
+  (let [seen (java.util.LinkedHashMap.)]
+    (letfn [(add [t] (when-not (.containsKey seen t) (doseq [x (parts t)] (add x)) (.put seen t (.size seen))))]
+      (doseq [t ts] (add t)))
+    (vec (map (fn [e] [(key e) (val e)]) seen))))
+
+(defn- nm [c i] (str "bd" (:k c) "_" i))
+(defn- unchanged? "The plant unchanged-hop (BOUND_DIFF_PLANT, the harness's control, §50): a chain's last hop hands its argument back
+  unchanged, its own check printed right; the check of the hop before it on the way back must see it." []
+  (= "unchanged-hop" (System/getenv "BOUND_DIFF_PLANT")))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the shapes: each chain's hops, their roles and the values each sees
+
+(defn roles
+  "Hop i's role in chain c: :entry (Scheme's main calls it), :mid (checks, calls on, checks the result), :last (checks, hands back);
+  errors: :catcher (catches what comes back from two boundaries away), :middle (unwinds), :raiser; callbacks: :cb-entry (makes the
+  callback), :cb-mid, :cb-last (calls the callback, home two or more worlds down the stack)."
+  [{:keys [shape ws]} i]
+  (let [n (dec (count ws))]
+    (case shape
+      :chain (cond (zero? i) :entry (= i n) :last :else :mid)
+      :errors (let [c (- n 2)]
+                (cond (= i n) :raiser (= i (dec n)) :middle (= i c) (if (zero? i) :entry-catcher :catcher) (zero? i) :entry :else :mid))
+      :callbacks (cond (zero? i) :cb-entry (= i n) :cb-last :else :cb-mid))))
+
+(defn values-of
+  "The values chain c's hops see: :as (A_i, hop i's argument, i >= 1; A_0 the literal hop 0 sends), :rs (R_i, what bdK_i gives back
+  to hop i - 1), :cb and :cbret (callbacks: the callback's argument, and what hop n gets back from it). Each crossed value as the
+  receiver holds it (cross: an f32's NaN is float32's quiet NaN, CR8-T20)."
+  [{:keys [shape ws t a0]}]
+  (let [n (dec (count ws))
+        f #(fv t %) x #(cross t %)
+        as (vec (cons a0 (take n (iterate (comp x f) (x a0)))))
+        top (case shape :errors (- n 2) n)
+        cb (x (f (as n))) cbret (x (f cb))
+        rtop (case shape :callbacks (x (f cbret)) (x (f (as top))))
+        rs (loop [j top r rtop acc {}] (if (<= j 1) (assoc acc j r) (recur (dec j) (x (f r)) (assoc acc j r))))]
+    {:as as :rs rs :cb cb :cbret cbret :top top}))
+
+(defn chain-imports
+  "Chain c's imports: [{:sym :from :to :sig}], hop i's import bdK_I from world i - 1, the entry's from Scheme's main where hop 0 is
+  not Scheme's; handles: the home's new and get; depth: each of the two worlds' recursion."
+  [{:keys [shape ws t k] :as c}]
+  (let [entry (when (not= "scheme" (ws 0)) [{:sym (nm c 0) :from "scheme" :to (ws 0) :sig '(fn [s64] [bool])}])]
+    (case shape
+      (:chain :errors) (concat (for [i (range 1 (count ws))] {:sym (nm c i) :from (ws (dec i)) :to (ws i) :sig (list 'fn [t] [t])}) entry)
+      :callbacks (concat (for [i (range 1 (count ws))] {:sym (nm c i) :from (ws (dec i)) :to (ws i) :sig (list 'fn [(list 'fn [t] [t]) t] [t])}) entry)
+      :handles (concat [{:sym (str "bd" k "_new") :from (ws 0) :to (ws 1) :sig (list 'fn [t] [(list 'own (str "r" k))])}
+                        {:sym (str "bd" k "_get") :from (ws 0) :to (ws 1) :sig (list 'fn [(list 'borrow (str "r" k))] [t])}]
+                       entry)
+      :depth (concat [{:sym (str "bd" k "_b") :from (ws 0) :to (ws 1) :sig '(fn [s64] [s64])}
+                      {:sym (str "bd" k "_a") :from (ws 1) :to (ws 0) :sig '(fn [s64] [s64])}]
+                     entry))))
+
+(defn- trap-row [k op why] (str k " trap " op " ~ " why))
+
+(defn expect-chain
+  "The lines chain c prints, the reference: each world's check of its argument on the way in (K I arg ok), of the result on the way
+  out (K I ret ok), or the trap where a world cannot hold a value (K trap bound.import bdK_I ~ TEXT: the import whose lower traps,
+  and what its message must say); errors: the middle hop's unwinding and the catcher's row (K caught WORLD ~ TEXT, or home, the
+  raiser's own object back); callbacks: the callback's check and hop n's of what it gave back; handles: the got row, the home's
+  drop, the trap of the handle's misuse; depth: the result, or the depth trap at the import the 10,001st call in flight is."
+  [{:keys [k ws t shape] :as c}]
+  (let [n (dec (count ws))
+        {:keys [as rs top]} (values-of c)
+        trap (fn [i w v] (trap-row k (str "bound.import " (nm c i)) (misfit w t v)))
+        ;; the lift of a value world w changed and hands on, at the import it crosses (unsent)
+        untrap (fn [i why] (trap-row k (str "bound.import " (nm c i)) why))
+        rets (fn [out] (loop [j top out out]
+                         (cond (< j 1) out
+                               (unsent (ws j) t (rs j)) (conj out (untrap j (unsent (ws j) t (rs j))))
+                               (not (fits? (ws (dec j)) t (rs j))) (conj out (trap j (ws (dec j)) (rs j)))
+                               :else (recur (dec j) (conj out (str k " " (dec j) " ret ok"))))))]
+    (case shape
+      :chain (loop [i 1 out []]
+               (cond (> i n) (rets out)
+                     (and (> i 1) (unsent (ws (dec i)) t (as i))) (conj out (untrap i (unsent (ws (dec i)) t (as i))))
+                     (not (fits? (ws i) t (as i))) (conj out (trap i (ws i) (as i)))
+                     :else (recur (inc i) (conj out (str k " " i " arg ok")))))
+      :errors (rets (conj (vec (for [i (range 1 (inc n))] (str k " " i " arg ok")))
+                          (str k " " (dec n) " unwound")
+                          (if (= (ws top) (ws n)) (str k " caught home ~ bd" k " boom") (str k " caught " (ws n) " ~ bd" k " boom"))))
+      :callbacks (rets (conj (vec (for [i (range 1 (inc n))] (str k " " i " arg ok"))) (str k " cb ok") (str k " " n " cbret ok")))
+      :handles [(str k " got ok") (str k " freed")
+                (if (= :twice (:misuse c))
+                  (trap-row k (str "bound.handle :drop r" k) "freed twice")
+                  (trap-row k (str "bound.import bd" k "_get") "used after it was freed"))]
+      :depth (let [e (if (= "scheme" (ws 0)) 0 1)
+                   d (:d c)
+                   j (- 10001 e)]
+               ;; the calls of the recursion: the jth (bdK_b for odd j, bdK_a for even) the (j + e)th in flight
+               (if (<= (+ d 1 e) 10000)
+                 [(str k " depth ok")]
+                 [(trap-row k (str "bound.import bd" k (if (odd? j) "_b" "_a")) "calls deep across the boundary: refused")])))))
+
+
+(defn- say-check "A world's check of x against its literal: the text of the row's two forms." [k what] [(str k " " what " ok") (str k " " what " BAD")])
+
+;; ---- Haskell (§36.25: a module over Bound.hs's typed edge, dumped to STG by the oracle tier's GHC, bin/lib/core/bound-hs-stg)
+(def ^:dynamic *hs-at* "Where a chain of the Haskell programs puts Haskell: hop 1 (in and out: a mid hop, a home, a raiser's
+  middle), or hop 0 (the entry, the catcher, the callback's maker, the handle's user)." nil)
+
+(defn hs-module "A program's Haskell module's name: its name's first letter large." [nm] (str (str/upper-case (subs nm 0 1)) (subs nm 1)))
+
+(defn ty-hs [tid t]
+  (case (kind t)
+    :int (let [[b s] (int-bits t)] (str (if s "Int" "Word") b))
+    :bool "Bool" :float (if (= t 'f32) "Float" "Double") :char "Char" :string "String" :bytes "ByteArray"
+    :list (str "[" (ty-hs tid (second t)) "]")
+    :tuple (str "(" (str/join ", " (map #(ty-hs tid %) (second t))) ")")
+    :option (str "(Maybe " (ty-hs tid (second t)) ")")
+    :result (str "(Either " (ty-hs tid (nth t 2)) " " (ty-hs tid (second t)) ")")
+    :enum (str "E" (tid t))
+    :record (str "R" (tid t))))
+
+(defn- hs-str [cps] (str "\"" (apply str (map #(if (plain? %) (str (char %)) (str "\\" % "\\&")) cps)) "\""))
+
+(defn lit-hs [tid t v]
+  (case (kind t)
+    :int (str "(fromInteger (" v ") :: " (ty-hs tid t) ")")
+    :bool (if v "True" "False")
+    :float (if (= t 'f32)
+             (str "(castWord32ToFloat 0x" (hex (if (Double/isNaN v) 0x7fc00000 (bit-and 0xffffffff (Float/floatToRawIntBits (.floatValue (Double/valueOf (double v)))))) 8) ")")
+             (str "(castWord64ToDouble 0x" (hex (Double/doubleToRawLongBits v) 16) ")"))
+    :char (str "(toEnum " v " :: Char)")
+    :string (str "(" (hs-str v) " :: String)")
+    :bytes (str "(fromList [" (str/join ", " v) "] :: ByteArray)")
+    :list (str "([" (str/join ", " (map #(lit-hs tid (second t) %) v)) "] :: " (ty-hs tid t) ")")
+    :tuple (str "(" (str/join ", " (map #(lit-hs tid %1 %2) (second t) v)) ")")
+    :record (str "(R" (tid t) " " (str/join " " (map (fn [[_ ft] x] (lit-hs tid ft x)) (second t) v)) ")")
+    :option (if v (str "(Just " (lit-hs tid (second t) (first v)) ")") (str "(Nothing :: " (ty-hs tid t) ")"))
+    :result (let [[tag x] v] (if (= tag :ok) (str "(Right " (lit-hs tid (second t) x) " :: " (ty-hs tid t) ")")
+                                 (str "(Left " (lit-hs tid (nth t 2) x) " :: " (ty-hs tid t) ")")))
+    :enum (str "E" (tid t) "c" v)))
+
+(defn hs-text
+  "The Haskell side: module MOD over Bound, a declaration a type of its own (an enum's cases, a record's fields, named as the
+  interface names them), the known function and the bitwise sameness a type, the imports at their Haskell types, the hops'
+  exports."
+  [cs tid tt modname]
+  (let [sb (StringBuilder.) l (fn [& xs] (.append sb (apply str xs)) (.append sb "\n"))
+        chk (fn [v lit k what] (let [[ok bad] (say-check k what)] (str "scm_say (if same " v " " lit " then \"" ok "\" else \"" bad "\")")))
+        ty #(ty-hs tid %)
+        ;; a signature at its Haskell types; home: the export of a resource's home, its handles Give and Lend (its own objects)
+        sig (fn [s & [home]] (let [[_ ps [r]] s
+                          one (fn one [p] (case (and (seq? p) (first p))
+                                            fn (str "(" (str/join " -> " (concat (map one (second p)) [(str "IO " (one (first (nth p 2))))])) ")")
+                                            own (str "(" (if home "Give" "Own") " \"" (second p) "\")") borrow (str "(" (if home "Lend" "Borrow") " \"" (second p) "\")")
+                                            (if (= p 's64) "Int64" (ty p))))]
+                      (str/join " -> " (concat (map one ps) [(str "IO " (if r (one r) "()"))]))))
+        homes (set (for [c cs :when (and (= :handles (:shape c)) (= "hs" ((:ws c) 1)))] (:k c)))
+        imports (distinct (concat [{:sym "scm_say" :sig '(fn [string] [])}]
+                                  (for [c cs im (chain-imports c) :when (= "hs" (:from im))] im)
+                                  (for [c cs :when (and (= :handles (:shape c)) (= "hs" ((:ws c) 0)))]
+                                    {:sym (str "drop_r" (:k c)) :sig (list 'fn [(list 'own (str "r" (:k c)))] [])})))
+        exported (fn [name s body & [home]] (l name " = exported ((" body ") :: " (sig s home) ")"))]
+    (l "{-# LANGUAGE DataKinds, DeriveGeneric, GHCForeignImportPrim, MagicHash, ScopedTypeVariables, TypeFamilies, UnboxedTuples, UnliftedFFITypes #-}")
+    (l "{-# OPTIONS_GHC -Wno-missing-signatures -Wno-unused-imports #-}")
+    (l "-- | GENERATED by arbace.kernel.bounddiff (doc/core/SPEC.md §50): the Haskell side of bound-diff's program, over Bound.hs's edge.")
+    (l "module " modname " where")
+    (l "")
+    (l "import Bound")
+    (l "import Control.Exception")
+    (l "import Control.Monad (void)")
+    (l "import Data.Array.Byte (ByteArray)")
+    (l "import Data.Bits (xor)")
+    (l "import Data.IORef")
+    (l "import Data.Int (Int8, Int16, Int32, Int64)")
+    (l "import Data.Word (Word8, Word16, Word32, Word64)")
+    (l "import GHC.Exts (fromList)")
+    (l "import GHC.Float (castDoubleToWord64, castFloatToWord32, castWord32ToFloat, castWord64ToDouble)")
+    (l "import GHC.Generics (Generic)")
+    (l "")
+    (l "-- | Two values the same, a float's bits and all.")
+    (l "class Same a where same :: a -> a -> Bool")
+    (doseq [t ["Int8" "Int16" "Int32" "Int64" "Word8" "Word16" "Word32" "Word64" "Bool" "Char" "ByteArray"]] (l "instance Same " t " where same = (==)"))
+    (l "instance Same Double where same a b = castDoubleToWord64 a == castDoubleToWord64 b")
+    (l "instance Same Float where same a b = castFloatToWord32 a == castFloatToWord32 b")
+    (l "instance Same a => Same [a] where same a b = length a == length b && and (zipWith same a b)")
+    (l "instance Same a => Same (Maybe a) where { same Nothing Nothing = True; same (Just a) (Just b) = same a b; same _ _ = False }")
+    (l "instance (Same a, Same b) => Same (Either a b) where { same (Left a) (Left b) = same a b; same (Right a) (Right b) = same a b; same _ _ = False }")
+    (l "instance (Same a, Same b) => Same (a, b) where same (a, b) (c, d) = same a c && same b d")
+    (l "instance (Same a, Same b, Same c) => Same (a, b, c) where same (a, b, c) (d, e, f) = same a d && same b e && same c f")
+    (l "")
+    (l "-- | A world's own error, raised to another: its text the message.")
+    (l "newtype Boom = Boom String")
+    (l "instance Show Boom where show (Boom m) = m")
+    (l "instance Exception Boom where displayException (Boom m) = m")
+    (l "")
+    (l "fneg :: RealFloat a => a -> a")
+    (l "fneg x = if isNaN x then x else negate x")
+    (l "")
+    (l "caught :: String -> IO () -> IO ()")
+    (l "caught k io = io `catches` [Handler (\\(e :: ForeignError) -> scm_say (k ++ \" caught \" ++ foreignWorld e ++ \": \" ++ foreignText e)),")
+    (l "                            Handler (\\(Boom m) -> scm_say (k ++ \" caught home: \" ++ m))]")
+    (doseq [[t id] tt :let [sub #(str "f" (tid %))]]
+      (l "")
+      (case (kind t)
+        :record (let [fs (second t) r (str "R" id)]
+                  (l "data " r " = " r " { " (str/join ", " (map (fn [[n ft]] (str "r" id n " :: " (ty ft))) fs)) " } deriving Generic")
+                  (l "instance Edge " r " where named = drop " (count (str "r" id)))
+                  (l "instance Same " r " where same (" r " " (str/join " " (map #(str "a" %) (range (count fs)))) ") (" r " "
+                     (str/join " " (map #(str "b" %) (range (count fs)))) ") = "
+                     (str/join " && " (map #(str "same a" % " b" %) (range (count fs))))))
+        :enum (let [e (str "E" id)]
+                (l "data " e " = " (str/join " | " (map #(str e %) (second t))) " deriving (Eq, Generic)")
+                (l "instance Edge " e " where named = drop " (count e))
+                (l "instance Same " e " where same = (==)"))
+        nil)
+      (l "f" id " :: " (ty t) " -> " (ty t))
+      (l "f" id " x = "
+         (case (kind t)
+           :int "x `xor` 1" :bool "not x" :float "fneg x" :char "toEnum (fromEnum x `xor` 1)" :string "x ++ \"\\233\""
+           :bytes "x <> fromList [0]"
+           :list (str "reverse (map " (sub (second t)) " x)")
+           :tuple (let [n (count (second t)) vs (map #(str "a" %) (range n))]
+                    (str "case x of (" (str/join ", " vs) ") -> (" (str/join ", " (map (fn [v ft] (str (sub ft) " " v)) vs (second t))) ")"))
+           :record (let [fs (second t) vs (map #(str "a" %) (range (count fs)))]
+                     (str "case x of R" id " " (str/join " " vs) " -> R" id " " (str/join " " (map (fn [v [_ ft]] (str "(" (sub ft) " " v ")")) vs fs))))
+           :option (str "fmap " (sub (second t)) " x")
+           :result (str "either (Left . " (sub (nth t 2)) ") (Right . " (sub (second t)) ") x")
+           :enum (let [cs (second t)] (str "case x of { " (str/join "; " (map-indexed (fn [i c] (str "E" id c " -> E" id (nth cs (mod (inc i) (count cs))))) cs)) " }")))))
+    (doseq [k homes] (l "") (l "type instance Obj \"r" k "\" = IORef " (ty (:t (first (filter #(= k (:k %)) cs))))))
+    (l "")
+    (l "-- the imports, each at its Haskell type")
+    (doseq [{s :sym g :sig} imports]
+      (l "foreign import prim \"bound." s "\" " s "# :: Prim")
+      (l s " :: " (sig g))
+      (l s " = imported " s "#"))
+    (doseq [c cs :when (#{:chain :errors :callbacks} (:shape c))
+            :let [{:keys [t ws a0 k]} c n (dec (count ws)) {:keys [as rs cb cbret]} (values-of c) id (tid t) lit #(lit-hs tid t %)
+                  me (fn [i] (first (filter #(= (nm c i) (:sym %)) (chain-imports c))))
+                  call (fn [i & xs] (str (nm c i) " " (str/join " " xs)))
+                  argchk #(chk "x" (lit (as %)) k (str % " arg"))]
+            i (range (inc n)) :when (= "hs" (ws i))]
+      (l "")
+      (case (roles c i)
+        :entry (exported (nm c 0) '(fn [s64] [bool]) (str "\\_ -> do { r <- " (call 1 (lit a0)) "; " (chk "r" (lit (rs 1)) k "0 ret") "; pure True }"))
+        :mid (exported (nm c i) (:sig (me i)) (str "\\x -> do { " (argchk i) "; r <- " (call (inc i) (str "(f" id " x)")) "; " (chk "r" (lit (rs (inc i))) k (str i " ret")) "; pure (f" id " r) }"))
+        :last (exported (nm c i) (:sig (me i)) (str "\\x -> do { " (argchk i) "; pure " (if (unchanged?) "x" (str "(f" id " x)")) " }"))
+        :raiser (exported (nm c i) (:sig (me i)) (str "\\x -> do { " (argchk i) "; throwIO (Boom \"bd" k " boom\") }"))
+        :middle (exported (nm c i) (:sig (me i)) (str "\\x -> do { " (argchk i) "; " (call (inc i) (str "(f" id " x)")) " `finally` scm_say \"" k " " i " unwound\" }"))
+        :catcher (exported (nm c i) (:sig (me i)) (str "\\x -> do { " (argchk i) "; let { y = f" id " x }; caught \"" k "\" (void (" (call (inc i) "y") ")); pure y }"))
+        :entry-catcher (exported (nm c 0) '(fn [s64] [bool]) (str "\\_ -> do { caught \"" k "\" (void (" (call 1 (lit a0)) ")); pure True }"))
+        :cb-entry (exported (nm c 0) '(fn [s64] [bool])
+                            (str "\\_ -> do { let { g v = do { " (chk "v" (lit cb) k "cb") "; pure (f" id " v) } }; r <- " (call 1 "g" (lit a0)) "; " (chk "r" (lit (rs 1)) k "0 ret") "; pure True }"))
+        :cb-mid (exported (nm c i) (:sig (me i)) (str "\\g x -> do { " (argchk i) "; r <- " (call (inc i) "g" (str "(f" id " x)")) "; " (chk "r" (lit (rs (inc i))) k (str i " ret")) "; pure (f" id " r) }"))
+        :cb-last (exported (nm c i) (:sig (me i)) (str "\\g x -> do { " (argchk i) "; r <- g (f" id " x); " (chk "r" (lit cbret) k (str i " cbret")) "; pure (f" id " r) }"))))
+    (doseq [c cs :when (= :handles (:shape c)) :let [{:keys [t ws a0 k]} c lit (lit-hs tid t a0) ims (chain-imports c)]]
+      (when (= "hs" (ws 1))
+        (l "")
+        (exported (str "bd" k "_new") (:sig (first ims)) "\\v -> Give <$> newIORef v" true)
+        (exported (str "bd" k "_get") (:sig (second ims)) "\\(Lend r) -> readIORef r" true)
+        (exported (str "bd" k "_free") (list 'fn [(list 'borrow (str "r" k))] []) (str "\\_ -> scm_say \"" k " freed\"") true)))
+    (doseq [c cs :when (= :depth (:shape c)) :let [{:keys [ws k d]} c]
+            [w me other] [[(ws 0) "a" "b"] [(ws 1) "b" "a"]] :when (= "hs" w)]
+      (l "")
+      (exported (str "bd" k "_" me) '(fn [s64] [s64]) (str "\\d -> if d == 0 then pure 0 else (1 +) <$> bd" k "_" other " (d - 1)"))
+      (when (= me "a")
+        (exported (nm c 0) '(fn [s64] [bool]) (str "\\_ -> do { r <- bd" k "_b " d "; scm_say (if r == " d " then \"" k " depth ok\" else \"" k " depth BAD\"); pure True }"))))
+    (doseq [c cs :when (and (= :handles (:shape c)) (= "hs" ((:ws c) 0))) :let [{:keys [t a0 k]} c lit (lit-hs tid t a0)]]
+      (l "")
+      (exported (nm c 0) '(fn [s64] [bool])
+                (str "\\_ -> do { h <- bd" k "_new " lit "; v <- bd" k "_get (borrow h); " (chk "v" lit k "got") "; drop_r" k " h; "
+                     (if (= :twice (:misuse c)) (str "drop_r" k " h") (str "void (bd" k "_get (borrow h))")) "; pure True }")))
+    (.toString sb)))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the worlds' texts
+
+
+(defn scheme-text [cs tid tt]
+  (let [sb (StringBuilder.) l (fn [& xs] (.append sb (apply str xs)) (.append sb "\n"))
+        call (fn [c i & xs] (str "(" (if (= "scheme" ((:ws c) i)) (nm c i) (str "(primitive " (nm c i) ")")) " " (str/join " " xs) ")"))
+        chk (fn [v lit k what] (let [[ok bad] (say-check k what)] (str "(say (if (same " v " " lit ") \"" ok "\" \"" bad "\"))")))]
+    (l ";; GENERATED by arbace.kernel.bounddiff (doc/core/SPEC.md §50): the Scheme side, si's core forms; it is the program.")
+    (l "(define say (lambda (s) (" (p "display") " s) (" (p "newline") ")))")
+    (l "(define scm_say (lambda (s) (say s)))")
+    (l "(define xor1 (lambda (x) (if (" (p "even?") " x) (" (p "+") " x 1) (" (p "-") " x 1))))")
+    (l "(define fneg (lambda (x) (if (" (p "nan?") " x) x (" (p "*") " -1.0 x))))")
+    (l "(define bapp (lambda (b) ((lambda (n) ((lambda (r) (" (p "bytevector-copy!") " b 0 r 0 n) r) (" (p "make-bytevector") " (" (p "+") " n 1) 0))) (" (p "bytevector-length") " b))))")
+    (l "(define rev (lambda (l a) (if (" (p "null?") " l) a (rev (" (p "cdr") " l) (" (p "cons") " (" (p "car") " l) a)))))")
+    (l "(define map1 (lambda (f l) (if (" (p "null?") " l) '() (" (p "cons") " (f (" (p "car") " l)) (map1 f (" (p "cdr") " l))))))")
+    (l "(define fbits (lambda (x) ((lambda (b) (" (p "bytevector-ieee-double-set!") " b 0 x 'little) b) (" (p "make-bytevector") " 8 0))))")
+    (l "(define field (lambda (x n) (" (p "cdr") " (" (p "assq") " n x))))")
+    (l "(define same (lambda (a b)")
+    (l "  (if (" (p "pair?") " a) (if (" (p "pair?") " b) (if (same (" (p "car") " a) (" (p "car") " b)) (same (" (p "cdr") " a) (" (p "cdr") " b)) #f) #f)")
+    (l "  (if (" (p "vector?") " a) (if (" (p "vector?") " b) (same (" (p "vector->list") " a) (" (p "vector->list") " b)) #f)")
+    (l "  (if (" (p "string?") " a) (if (" (p "string?") " b) (" (p "string=?") " a b) #f)")
+    (l "  (if (" (p "bytevector?") " a) (if (" (p "bytevector?") " b) (" (p "equal?") " a b) #f)")
+    (l "  (if (" (p "flonum?") " a) (if (" (p "flonum?") " b) (" (p "equal?") " (fbits a) (fbits b)) #f)")
+    (l "  (" (p "eqv?") " a b))))))))")
+    (l "(define catch (lambda (thunk) (" (p "call/cc") " (lambda (k) (" (p "with-exception-handler") " (lambda (e) (k (" (p "list") " e))) thunk)))))")
+    (l "(define trycall (lambda (thunk h) (" (p "call/cc") " (lambda (k) (" (p "with-exception-handler") " (lambda (e) (k (h e))) thunk)))))")
+    (l "(define caught (lambda (k e) (say (" (p "string-append") " (" (p "number->string") " k)"
+       " (if (" (p "condition?") " e) (" (p "string-append") " \" caught \" (" (p "foreign-condition-world") " e) \": \" (" (p "condition-message") " e))"
+       " (if (" (p "pair?") " e) (" (p "string-append") " \" caught home: \" (" (p "cdr") " e)) \" caught ?\"))))))")
+    (l "(define report (lambda (k r) (if (" (p "pair?") " r) (if (" (p "condition?") " (" (p "car") " r)) (say (" (p "string-append") " (" (p "number->string") " k) \" trap \" (" (p "condition-message") " (" (p "car") " r)))) (say (" (p "string-append") " (" (p "number->string") " k) \" raised\"))) #t)))")
+    (doseq [[t id] tt]
+      (l "(define f" id " (lambda (x) "
+         (case (kind t)
+           :int "(xor1 x)"
+           :bool (str "(" (p "not") " x)")
+           :float "(fneg x)"
+           :char (str "(" (p "integer->char") " (xor1 (" (p "char->integer") " x)))")
+           :string (str "(" (p "string-append") " x \"\\xe9;\")")
+           :bytes "(bapp x)"
+           :list (str "(rev (map1 f" (tid (second t)) " x) '())")
+           :tuple (str "(" (p "vector") " " (str/join " " (map-indexed (fn [i x] (str "(f" (tid x) " (" (p "vector-ref") " x " i "))")) (second t))) ")")
+           :record (str "(" (p "list") " " (str/join " " (map (fn [[n ft]] (str "(" (p "cons") " '" n " (f" (tid ft) " (field x '" n ")))")) (second t))) ")")
+           :option (str "(if (" (p "null?") " x) x (" (p "list") " (f" (tid (second t)) " (" (p "car") " x))))")
+           :result (str "(if (" (p "eq?") " (" (p "car") " x) 'ok) (" (p "cons") " 'ok (f" (tid (second t)) " (" (p "cdr") " x))) (" (p "cons") " 'err (f" (tid (nth t 2)) " (" (p "cdr") " x))))")
+           :enum (let [cs (second t)]
+                   (reduce (fn [acc i] (str "(if (" (p "eq?") " x '" (nth cs i) ") '" (nth cs (mod (inc i) (count cs))) " " acc ")")) "'error" (range (count cs)))))
+         "))"))
+    (doseq [c cs :when (#{:chain :errors :callbacks} (:shape c))
+            :let [{:keys [t ws a0 k]} c n (dec (count ws)) {:keys [as rs cb cbret]} (values-of c) id (tid t) lit #(lit-scm t %)]
+            i (range (inc n)) :when (= "scheme" (ws i))]
+      (l (case (roles c i)
+           :entry (str "(define " (nm c 0) " (lambda (k) ((lambda (r) " (chk "r" (lit (rs 1)) k "0 ret") " #t) " (call c 1 (lit a0)) ")))")
+           :mid (str "(define " (nm c i) " (lambda (x) " (chk "x" (lit (as i)) k (str i " arg")) " ((lambda (y) ((lambda (r) "
+                     (chk "r" (lit (rs (inc i))) k (str i " ret")) " (f" id " r)) " (call c (inc i) "y") ")) (f" id " x))))")
+           :last (str "(define " (nm c i) " (lambda (x) " (chk "x" (lit (as i)) k (str i " arg")) " ((lambda (y) " (if (unchanged?) "x" "y") ") (f" id " x))))")
+           :raiser (str "(define " (nm c i) " (lambda (x) " (chk "x" (lit (as i)) k (str i " arg")) " (" (p "raise") " (" (p "cons") " 'bdboom \"bd" k " boom\"))))")
+           :middle (str "(define " (nm c i) " (lambda (x) " (chk "x" (lit (as i)) k (str i " arg")) " (" (p "dynamic-wind") " (lambda () #f) (lambda () "
+                        (call c (inc i) (str "(f" id " x)")) ") (lambda () (say \"" k " " i " unwound\")))))")
+           :catcher (str "(define " (nm c i) " (lambda (x) " (chk "x" (lit (as i)) k (str i " arg")) " ((lambda (y) (trycall (lambda () "
+                         (call c (inc i) "y") " y) (lambda (e) (caught " k " e) y))) (f" id " x))))")
+           :entry-catcher (str "(define " (nm c 0) " (lambda (k) (trycall (lambda () " (call c 1 (lit a0)) " #t) (lambda (e) (caught " k " e) #t))))")
+           :cb-entry (str "(define " (nm c 0) " (lambda (k) ((lambda (r) " (chk "r" (lit (rs 1)) k "0 ret") " #t) "
+                          (call c 1 (str "(lambda (v) " (chk "v" (lit cb) k "cb") " (f" id " v))") (lit a0)) ")))")
+           :cb-mid (str "(define " (nm c i) " (lambda (g x) " (chk "x" (lit (as i)) k (str i " arg")) " ((lambda (y) ((lambda (r) "
+                        (chk "r" (lit (rs (inc i))) k (str i " ret")) " (f" id " r)) " (call c (inc i) "g" "y") ")) (f" id " x))))")
+           :cb-last (str "(define " (nm c i) " (lambda (g x) " (chk "x" (lit (as i)) k (str i " arg")) " ((lambda (r) "
+                         (chk "r" (lit cbret) k (str i " cbret")) " (f" id " r)) (g (f" id " x)))))"))))
+    ;; handles: the user (world 0) and the home (world 1); depth: the two worlds' recursion
+    (doseq [c cs :when (= :handles (:shape c)) :let [{:keys [t ws a0 k]} c lit #(lit-scm t %) pr (fn [s] (if (= "scheme" (ws 0)) s (str "(primitive " s ")")))]]
+      (when (= "scheme" (ws 1))
+        (l "(define bd" k "_new (lambda (v) (" (p "vector") " v)))")
+        (l "(define bd" k "_get (lambda (h) (" (p "vector-ref") " h 0)))")
+        (l "(define bd" k "_free (lambda (h) (say \"" k " freed\")))"))
+      (when (= "scheme" (ws 0))
+        (l "(define " (nm c 0) " (lambda (k) ((lambda (h) " (chk (str "((primitive bd" k "_get) h)") (lit a0) k "got") " ((primitive drop_r" k ") h) "
+           (if (= :twice (:misuse c)) (str "((primitive drop_r" k ") h)") (str "((primitive bd" k "_get) h)")) " #t) ((primitive bd" k "_new) " (lit a0) "))))")))
+    (doseq [c cs :when (= :depth (:shape c)) :let [{:keys [ws k d]} c]
+            [w me other] [[(ws 0) "a" "b"] [(ws 1) "b" "a"]] :when (= "scheme" w)]
+      (l "(define bd" k "_" me " (lambda (d) (if (" (p "=") " d 0) 0 (" (p "+") " 1 ((primitive bd" k "_" other ") (" (p "-") " d 1))))))")
+      (when (= me "a")
+        (l "(define " (nm c 0) " (lambda (k) (say (if (" (p "=") " ((primitive bd" k "_b) " d ") " d ") \"" k " depth ok\" \"" k " depth BAD\")) #t))")))
+    (l "(say (if (" (p "=") " (" (p "bd_c") " 41) 42) \"c ok\" \"c BAD\"))")
+    (doseq [c cs]
+      (l "(report " (:k c) " (catch (lambda () " (if (= "scheme" ((:ws c) 0)) (str "(" (nm c 0) " " (:k c) ")") (str "((primitive " (nm c 0) ") " (:k c) ")")) ")))"))
+    (.toString sb)))
+
+(defn ocaml-text [cs tid tt]
+  (let [sb (StringBuilder.) l (fn [& xs] (.append sb (apply str xs)) (.append sb "\n"))
+        chk (fn [eq v lit k what] (let [[ok bad] (say-check k what)] (str "scm_say (if " eq " " v " " lit " then \"" ok "\" else \"" bad "\")")))]
+    (l "(* GENERATED by arbace.kernel.bounddiff (doc/core/SPEC.md §50): the OCaml side, typed against duo-stdlib. *)")
+    (l "external register : string -> 'a -> unit = \"caml_register_named_value\"")
+    (l "external magic : 'a -> 'b = \"%identity\"")
+    (l "external raise : exn -> 'a = \"%raise\"")
+    (l "external length : string -> int = \"%string_length\"")
+    (l "external create : int -> bytes = \"caml_create_bytes\"")
+    (l "external blit : string -> int -> bytes -> int -> int -> unit = \"caml_blit_string\" [@@noalloc]")
+    (l "external to_string : bytes -> string = \"%bytes_to_string\"")
+    (l "let ( ^ ) a b = let r = create (length a + length b) in blit a 0 r 0 (length a); blit b 0 r (length a) (length b); to_string r")
+    (l "external not : bool -> bool = \"%boolnot\"")
+    (l "external ( mod ) : int -> int -> int = \"%modint\"")
+    (l "external ( <> ) : 'a -> 'a -> bool = \"%notequal\"")
+    (l "external ( && ) : bool -> bool -> bool = \"%sequand\"")
+    (l "external ( ~-. ) : float -> float = \"%negfloat\"")
+    (l "external bits : float -> int64 = \"caml_int64_bits_of_float\"")
+    (l "external float_of_bits : int64 -> float = \"caml_int64_float_of_bits\"")
+    (l "external scm_say : string -> unit = \"scm_say\"")
+    (l "type foreign")
+    (l "exception Foreign of string * string * foreign")
+    (l "let () = register \"arbace.foreign\" (Foreign (\"\", \"\", magic 0))")
+    (l "exception Boom of string")
+    (l "type ('a, 'b) result = Ok of 'a | Error of 'b")
+    (l "type 'a cell = { cv : 'a }")
+    (l "let xor1 x = if x mod 2 = 0 then x + 1 else x - 1")
+    (l "let fneg x = if x <> x then x else ~-. x")
+    (l "let feq a b = if b <> b then a <> a && bits a = bits b else bits a = bits b")
+    (l "let rec map f = function [] -> [] | x :: r -> let y = f x in y :: map f r")
+    (l "let rec rev a = function [] -> a | x :: r -> rev (x :: a) r")
+    (l "let rec eql e a b = match a, b with [], [] -> true | x :: r, y :: s -> e x y && eql e r s | _ -> false")
+    (doseq [[t id] tt]
+      (case (kind t)
+        :enum (l "type e" id " = " (str/join " | " (map #(str "E" id "_" %) (range (count (second t))))))
+        :record (l "type r" id " = { " (str/join "; " (map-indexed (fn [i [_ ft]] (str "r" id "_" i " : " (ty-ml tid ft))) (second t))) " }")
+        nil)
+      (let [ty (ty-ml tid t)
+            sub #(str "f" (tid %))
+            eq #(str "eq" (tid %))]
+        (l "let f" id " (x : " ty ") : " ty " = "
+           (case (kind t)
+             (:int :char) "xor1 x" :bool "not x" :float "fneg x" :string "x ^ \"\\xc3\\xa9\"" :bytes "x ^ \"\\000\""
+             :list (str "rev [] (map " (sub (second t)) " x)")
+             :tuple (let [n (count (second t)) vs (map #(str "a" %) (range n))]
+                      (str "match x with (" (str/join ", " vs) ") -> (" (str/join ", " (map #(str (sub %1) " " %2) (second t) vs)) ")"))
+             :record (str "{ " (str/join "; " (map-indexed (fn [i [_ ft]] (str "r" id "_" i " = " (sub ft) " x.r" id "_" i)) (second t))) " }")
+             :option (str "match x with None -> None | Some v -> Some (" (sub (second t)) " v)")
+             :result (str "match x with Ok v -> Ok (" (sub (second t)) " v) | Error e -> Error (" (sub (nth t 2)) " e)")
+             :enum (let [n (count (second t))] (str "match x with " (str/join " | " (map #(str "E" id "_" % " -> E" id "_" (mod (inc %) n)) (range n)))))))
+        (l "let eq" id " (a : " ty ") (b : " ty ") : bool = "
+           (case (kind t)
+             (:int :char :bool :string :bytes :enum) "a = b"
+             :float "feq a b"
+             :list (str "eql " (eq (second t)) " a b")
+             :tuple (let [n (count (second t))]
+                      (str "match a, b with (" (str/join ", " (map #(str "a" %) (range n))) "), (" (str/join ", " (map #(str "b" %) (range n))) ") -> "
+                           (str/join " && " (map-indexed (fn [i ft] (str (eq ft) " a" i " b" i)) (second t)))))
+             :record (str/join " && " (map-indexed (fn [i [_ ft]] (str (eq ft) " a.r" id "_" i " b.r" id "_" i)) (second t)))
+             :option (str "match a, b with None, None -> true | Some x, Some y -> " (eq (second t)) " x y | _ -> false")
+             :result (str "match a, b with Ok x, Ok y -> " (eq (second t)) " x y | Error x, Error y -> " (eq (nth t 2)) " x y | _ -> false")))))
+    (doseq [c cs :when (and (= :handles (:shape c)) (= "ocaml" ((:ws c) 0)))]
+      (l "type h" (:k c))
+      (l "external drop_r" (:k c) " : h" (:k c) " -> unit = \"drop_r" (:k c) "\""))
+    ;; the externals: each import OCaml calls, at its type
+    (doseq [c cs :let [{:keys [t k shape]} c] im (chain-imports c) :when (= "ocaml" (:from im))]
+      (let [ty (when (not= :depth shape) (ty-ml tid t))]
+        (l "external " (:sym im) " : "
+           (case shape
+             (:chain :errors) (str ty " -> " ty)
+             :callbacks (str "(" ty " -> " ty ") -> " ty " -> " ty)
+             :handles (if (str/ends-with? (:sym im) "_new") (str ty " -> h" k) (str "h" k " -> " ty))
+             :depth "int -> int")
+           " = \"" (:sym im) "\"")))
+    (doseq [c cs :when (#{:chain :errors :callbacks} (:shape c))
+            :let [{:keys [t ws a0 k]} c n (dec (count ws)) {:keys [as rs cb cbret]} (values-of c) id (tid t) ty (ty-ml tid t)
+                  lit #(lit-ml tid t %) e (str "eq" id) call (fn [i & xs] (str (nm c i) " " (str/join " " xs)))]
+            i (range (inc n)) :when (= "ocaml" (ws i))]
+      (l (case (roles c i)
+           :entry (str "let () = register \"" (nm c 0) "\" (fun (k : int) -> let r = " (call 1 (lit a0)) " in " (chk e "r" (lit (rs 1)) k "0 ret") "; true)")
+           :mid (str "let () = register \"" (nm c i) "\" (fun (x : " ty ") -> " (chk e "x" (lit (as i)) k (str i " arg")) "; let y = f" id " x in let r = "
+                     (call (inc i) "y") " in " (chk e "r" (lit (rs (inc i))) k (str i " ret")) "; f" id " r)")
+           :last (str "let () = register \"" (nm c i) "\" (fun (x : " ty ") -> " (chk e "x" (lit (as i)) k (str i " arg")) "; let y = f" id " x in " (if (unchanged?) "x)" "y)"))
+           :raiser (str "let () = register \"" (nm c i) "\" (fun (x : " ty ") -> " (chk e "x" (lit (as i)) k (str i " arg")) "; (raise (Boom \"bd" k " boom\") : " ty "))")
+           :middle (str "let () = register \"" (nm c i) "\" (fun (x : " ty ") -> " (chk e "x" (lit (as i)) k (str i " arg")) "; try " (call (inc i) (str "(f" id " x)"))
+                        " with ex -> scm_say \"" k " " i " unwound\"; raise ex)")
+           :catcher (str "let () = register \"" (nm c i) "\" (fun (x : " ty ") -> " (chk e "x" (lit (as i)) k (str i " arg")) "; let y = f" id " x in (try let _ = "
+                         (call (inc i) "y") " in () with Foreign (w, m, _) -> scm_say (\"" k " caught \" ^ w ^ \": \" ^ m) | Boom s -> scm_say (\"" k " caught home: \" ^ s)); y)")
+           :entry-catcher (str "let () = register \"" (nm c 0) "\" (fun (k : int) -> (try let _ = " (call 1 (lit a0)) " in () with Foreign (w, m, _) -> scm_say (\""
+                               k " caught \" ^ w ^ \": \" ^ m) | Boom s -> scm_say (\"" k " caught home: \" ^ s)); true)")
+           :cb-entry (str "let () = register \"" (nm c 0) "\" (fun (k : int) -> let r = " (call 1 (str "(fun (v : " ty ") -> " (chk e "v" (lit cb) k "cb") "; f" id " v)") (lit a0))
+                          " in " (chk e "r" (lit (rs 1)) k "0 ret") "; true)")
+           :cb-mid (str "let () = register \"" (nm c i) "\" (fun (g : " ty " -> " ty ") (x : " ty ") -> " (chk e "x" (lit (as i)) k (str i " arg")) "; let y = f" id " x in let r = "
+                        (call (inc i) "g" "y") " in " (chk e "r" (lit (rs (inc i))) k (str i " ret")) "; f" id " r)")
+           :cb-last (str "let () = register \"" (nm c i) "\" (fun (g : " ty " -> " ty ") (x : " ty ") -> " (chk e "x" (lit (as i)) k (str i " arg")) "; let r = g (f" id " x) in "
+                         (chk e "r" (lit cbret) k (str i " cbret")) "; f" id " r)"))))
+    (doseq [c cs :when (= :handles (:shape c)) :let [{:keys [t ws a0 k]} c id (tid t) ty (ty-ml tid t) lit (lit-ml tid t a0)]]
+      (when (= "ocaml" (ws 1))
+        (l "let () = register \"bd" k "_new\" (fun (v : " ty ") -> { cv = v })")
+        (l "let () = register \"bd" k "_get\" (fun (h : " ty " cell) -> h.cv)")
+        (l "let () = register \"bd" k "_free\" (fun (h : " ty " cell) -> scm_say \"" k " freed\")"))
+      (when (= "ocaml" (ws 0))
+        (l "let () = register \"" (nm c 0) "\" (fun (k : int) -> let h = bd" k "_new " lit " in " (chk (str "eq" id) (str "(bd" k "_get h)") lit k "got")
+           "; drop_r" k " h; " (if (= :twice (:misuse c)) (str "drop_r" k " h") (str "let _ = bd" k "_get h in ()")) "; true)")))
+    (doseq [c cs :when (= :depth (:shape c)) :let [{:keys [ws k d]} c]
+            [w me other] [[(ws 0) "a" "b"] [(ws 1) "b" "a"]] :when (= "ocaml" w)]
+      (l "let () = register \"bd" k "_" me "\" (fun (d : int) -> if d = 0 then 0 else 1 + bd" k "_" other " (d - 1))")
+      (when (= me "a")
+        (l "let () = register \"" (nm c 0) "\" (fun (k : int) -> scm_say (if bd" k "_b " d " = " d " then \"" k " depth ok\" else \"" k " depth BAD\"); true)")))
+    (.toString sb)))
+
+(defn js-text [cs tid tt]
+  (let [sb (StringBuilder.) l (fn [& xs] (.append sb (apply str xs)) (.append sb "\n"))
+        chk (fn [v lit k what] (let [[ok bad] (say-check k what)] (str "scm_say(same(" v ", " lit ") ? \"" ok "\" : \"" bad "\");")))]
+    (l "// GENERATED by arbace.kernel.bounddiff (doc/core/SPEC.md §50): the JavaScript side.")
+    (l "\"use strict\";")
+    (l "function xor1(x) { return x % 2 === 0 ? x + 1 : x - 1; }")
+    (l "function fneg(x) { return x !== x ? x : -x; }")
+    (l "function bapp(b) { const r = new Uint8Array(b.length + 1); r.set(b); return r; }")
+    (l "function same(a, b) {")
+    (l "  if (typeof a === \"number\") return typeof b === \"number\" && Object.is(a, b);")
+    (l "  if (a instanceof Uint8Array) return b instanceof Uint8Array && a.length === b.length && a.every((x, i) => x === b[i]);")
+    (l "  if (Array.isArray(a)) return Array.isArray(b) && a.length === b.length && a.every((x, i) => same(x, b[i]));")
+    (l "  if (a !== null && typeof a === \"object\") {")
+    (l "    if (b === null || typeof b !== \"object\" || Array.isArray(b) || b instanceof Uint8Array) return false;")
+    (l "    for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) if (!same(a[k], b[k])) return false;")
+    (l "    return true;")
+    (l "  }")
+    (l "  return a === b;")
+    (l "}")
+    (l "function caught(k, e) { scm_say(e instanceof ForeignError ? k + \" caught \" + e.world + \": \" + e.message : k + \" caught home: \" + e.message); }")
+    (doseq [[t id] tt]
+      (let [sub #(str "f" (tid %))]
+        (l "function f" id "(x) { return "
+           (case (kind t)
+             :int "xor1(x)" :bool "!x" :float "fneg(x)" :char "String.fromCodePoint(xor1(x.codePointAt(0)))" :string "x + \"\\u00e9\"" :bytes "bapp(x)"
+             :list (str "x.map(" (sub (second t)) ").reverse()")
+             :tuple (str "[" (str/join ", " (map-indexed (fn [i ft] (str (sub ft) "(x[" i "])")) (second t))) "]")
+             :record (str "{" (str/join ", " (map (fn [[n ft]] (str n ": " (sub ft) "(x." n ")")) (second t))) "}")
+             :option (str "x === undefined ? x : " (sub (second t)) "(x)")
+             :result (str "x.tag === \"ok\" ? {tag: \"ok\", val: " (sub (second t)) "(x.val)} : {tag: \"err\", val: " (sub (nth t 2)) "(x.val)}")
+             :enum (let [cs (second t)] (str "({" (str/join ", " (map-indexed (fn [i c] (str c ": \"" (nth cs (mod (inc i) (count cs))) "\"")) cs)) "})[x]")))
+           "; }")))
+    (doseq [c cs :when (#{:chain :errors :callbacks} (:shape c))
+            :let [{:keys [t ws a0 k]} c n (dec (count ws)) {:keys [as rs cb cbret]} (values-of c) id (tid t) lit #(lit-js t %)
+                  call (fn [i & xs] (str (nm c i) "(" (str/join ", " xs) ")"))]
+            i (range (inc n)) :when (= "js" (ws i))]
+      (l (case (roles c i)
+           :entry (str "function " (nm c 0) "(k) { const r = " (call 1 (lit a0)) "; " (chk "r" (lit (rs 1)) k "0 ret") " return true; }")
+           :mid (str "function " (nm c i) "(x) { " (chk "x" (lit (as i)) k (str i " arg")) " const y = f" id "(x); const r = " (call (inc i) "y") "; "
+                     (chk "r" (lit (rs (inc i))) k (str i " ret")) " return f" id "(r); }")
+           :last (str "function " (nm c i) "(x) { " (chk "x" (lit (as i)) k (str i " arg")) " const y = f" id "(x); " (if (unchanged?) "return x; }" "return y; }"))
+           :raiser (str "function " (nm c i) "(x) { " (chk "x" (lit (as i)) k (str i " arg")) " throw new Error(\"bd" k " boom\"); }")
+           :middle (str "function " (nm c i) "(x) { " (chk "x" (lit (as i)) k (str i " arg")) " try { return " (call (inc i) (str "f" id "(x)")) "; } finally { scm_say(\"" k " " i " unwound\"); } }")
+           :catcher (str "function " (nm c i) "(x) { " (chk "x" (lit (as i)) k (str i " arg")) " const y = f" id "(x); try { " (call (inc i) "y") "; } catch (e) { caught(\"" k "\", e); } return y; }")
+           :entry-catcher (str "function " (nm c 0) "(k) { try { " (call 1 (lit a0)) "; } catch (e) { caught(\"" k "\", e); } return true; }")
+           :cb-entry (str "function " (nm c 0) "(k) { const r = " (call 1 (str "(v) => { " (chk "v" (lit cb) k "cb") " return f" id "(v); }") (lit a0)) "; "
+                          (chk "r" (lit (rs 1)) k "0 ret") " return true; }")
+           :cb-mid (str "function " (nm c i) "(g, x) { " (chk "x" (lit (as i)) k (str i " arg")) " const y = f" id "(x); const r = " (call (inc i) "g" "y") "; "
+                        (chk "r" (lit (rs (inc i))) k (str i " ret")) " return f" id "(r); }")
+           :cb-last (str "function " (nm c i) "(g, x) { " (chk "x" (lit (as i)) k (str i " arg")) " const r = g(f" id "(x)); "
+                         (chk "r" (lit cbret) k (str i " cbret")) " return f" id "(r); }"))))
+    (doseq [c cs :when (= :handles (:shape c)) :let [{:keys [t ws a0 k]} c lit (lit-js t a0)]]
+      (when (= "js" (ws 1))
+        (l "function bd" k "_new(v) { return {v: v}; }")
+        (l "function bd" k "_get(h) { return h.v; }")
+        (l "function bd" k "_free(h) { scm_say(\"" k " freed\"); }"))
+      (when (= "js" (ws 0))
+        (l "function " (nm c 0) "(k) { const h = bd" k "_new(" lit "); " (chk (str "bd" k "_get(h)") lit k "got") " drop_r" k "(h); "
+           (if (= :twice (:misuse c)) (str "drop_r" k "(h);") (str "bd" k "_get(h);")) " return true; }")))
+    (doseq [c cs :when (= :depth (:shape c)) :let [{:keys [ws k d]} c]
+            [w me other] [[(ws 0) "a" "b"] [(ws 1) "b" "a"]] :when (= "js" w)]
+      (l "function bd" k "_" me "(d) { return d === 0 ? 0 : 1 + bd" k "_" other "(d - 1); }")
+      (when (= me "a")
+        (l "function " (nm c 0) "(k) { scm_say(bd" k "_b(" d ") === " d " ? \"" k " depth ok\" : \"" k " depth BAD\"); return true; }")))
+    (.toString sb)))
+
+(defn py-text [cs tid tt]
+  (let [sb (StringBuilder.) l (fn [& xs] (.append sb (apply str xs)) (.append sb "\n"))
+        chk (fn [v lit k what] (let [[ok bad] (say-check k what)] (str "scm_say(\"" ok "\" if same(" v ", " lit ") else \"" bad "\")")))
+        imports (distinct (concat ["scm_say" "ForeignError"]
+                                  (for [c cs im (chain-imports c) :when (= "py" (:from im))] (:sym im))
+                                  (for [c cs :when (and (= :handles (:shape c)) (= "py" ((:ws c) 0)))] (str "drop_r" (:k c)))))]
+    (l "# GENERATED by arbace.kernel.bounddiff (doc/core/SPEC.md §50): the Python side, a module of defs.")
+    (l "from bound import (" (str/join ", " imports) ")")
+    (l "")
+    (l "def fneg(x):")
+    (l "    return x if x != x else -x")
+    (l "")
+    (l "def fbits(x):")
+    (l "    b = bytearray(8)")
+    (l "    memoryview(b).cast(\"d\")[0] = x")
+    (l "    return bytes(b)")
+    (l "")
+    (l "def same(a, b):")
+    (l "    if type(a) is not type(b):")
+    (l "        return False")
+    (l "    if type(a) is float:")
+    (l "        return fbits(a) == fbits(b)")
+    (l "    if type(a) is list or type(a) is tuple:")
+    (l "        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))")
+    (l "    if type(a) is dict:")
+    (l "        return all(same(a.get(k), b.get(k)) for k in set(a) | set(b))")
+    (l "    return a == b")
+    (l "")
+    (l "def caught(k, e):")
+    (l "    if isinstance(e, ForeignError):")
+    (l "        scm_say(k + \" caught \" + e.world + \": \" + str(e))")
+    (l "    else:")
+    (l "        scm_say(k + \" caught home: \" + str(e))")
+    (doseq [[t id] tt]
+      (let [sub #(str "f" (tid %))]
+        (l "")
+        (l "def f" id "(x):")
+        (l "    return "
+           (case (kind t)
+             :int "x ^ 1" :bool "not x" :float "fneg(x)" :char "chr(ord(x) ^ 1)" :string "x + \"\\u00e9\"" :bytes "x + b\"\\x00\""
+             :list (str "[" (sub (second t)) "(e) for e in x][::-1]")
+             :tuple (str "(" (str/join ", " (map-indexed (fn [i ft] (str (sub ft) "(x[" i "])")) (second t))) (if (= 1 (count (second t))) "," "") ")")
+             :record (str "{" (str/join ", " (map (fn [[n ft]] (str "\"" n "\": " (sub ft) "(x.get(\"" n "\"))")) (second t))) "}")
+             :option (str "None if x is None else " (sub (second t)) "(x)")
+             :result (str "(\"ok\", " (sub (second t)) "(x[1])) if x[0] == \"ok\" else (\"err\", " (sub (nth t 2)) "(x[1]))")
+             :enum (let [cs (second t)] (str "{" (str/join ", " (map-indexed (fn [i c] (str "\"" c "\": \"" (nth cs (mod (inc i) (count cs))) "\"")) cs)) "}[x]"))))))
+    (doseq [c cs :when (#{:chain :errors :callbacks} (:shape c))
+            :let [{:keys [t ws a0 k]} c n (dec (count ws)) {:keys [as rs cb cbret]} (values-of c) id (tid t) lit #(lit-py t %)
+                  call (fn [i & xs] (str (nm c i) "(" (str/join ", " xs) ")"))
+                  argchk #(l "    " (chk "x" (lit (as %)) k (str % " arg")))]
+            i (range (inc n)) :when (= "py" (ws i))]
+      (l "")
+      (case (roles c i)
+        :entry (do (l "def " (nm c 0) "(k):")
+                   (l "    r = " (call 1 (lit a0)))
+                   (l "    " (chk "r" (lit (rs 1)) k "0 ret"))
+                   (l "    return True"))
+        :mid (do (l "def " (nm c i) "(x):") (argchk i)
+                 (l "    y = f" id "(x)")
+                 (l "    r = " (call (inc i) "y"))
+                 (l "    " (chk "r" (lit (rs (inc i))) k (str i " ret")))
+                 (l "    return f" id "(r)"))
+        :last (do (l "def " (nm c i) "(x):") (argchk i)
+                  (l "    y = f" id "(x)")
+                  (l "    return " (if (unchanged?) "x" "y")))
+        :raiser (do (l "def " (nm c i) "(x):") (argchk i)
+                    (l "    raise ValueError(\"bd" k " boom\")"))
+        :middle (do (l "def " (nm c i) "(x):") (argchk i)
+                    (l "    try:")
+                    (l "        return " (call (inc i) (str "f" id "(x)")))
+                    (l "    finally:")
+                    (l "        scm_say(\"" k " " i " unwound\")"))
+        :catcher (do (l "def " (nm c i) "(x):") (argchk i)
+                     (l "    y = f" id "(x)")
+                     (l "    try:")
+                     (l "        " (call (inc i) "y"))
+                     (l "    except Exception as e:")
+                     (l "        caught(\"" k "\", e)")
+                     (l "    return y"))
+        :entry-catcher (do (l "def " (nm c 0) "(k):")
+                           (l "    try:")
+                           (l "        " (call 1 (lit a0)))
+                           (l "    except Exception as e:")
+                           (l "        caught(\"" k "\", e)")
+                           (l "    return True"))
+        :cb-entry (do (l "def " (nm c 0) "(k):")
+                      (l "    def g(v):")
+                      (l "        " (chk "v" (lit cb) k "cb"))
+                      (l "        return f" id "(v)")
+                      (l "    r = " (call 1 "g" (lit a0)))
+                      (l "    " (chk "r" (lit (rs 1)) k "0 ret"))
+                      (l "    return True"))
+        :cb-mid (do (l "def " (nm c i) "(g, x):") (argchk i)
+                    (l "    y = f" id "(x)")
+                    (l "    r = " (call (inc i) "g" "y"))
+                    (l "    " (chk "r" (lit (rs (inc i))) k (str i " ret")))
+                    (l "    return f" id "(r)"))
+        :cb-last (do (l "def " (nm c i) "(g, x):") (argchk i)
+                     (l "    r = g(f" id "(x))")
+                     (l "    " (chk "r" (lit cbret) k (str i " cbret")))
+                     (l "    return f" id "(r)"))))
+    (doseq [c cs :when (= :handles (:shape c)) :let [{:keys [t ws a0 k]} c lit (lit-py t a0)]]
+      (when (= "py" (ws 1))
+        (l "")
+        (l "def bd" k "_new(v):")
+        (l "    return [v]")
+        (l "")
+        (l "def bd" k "_get(h):")
+        (l "    return h[0]")
+        (l "")
+        (l "def bd" k "_free(h):")
+        (l "    scm_say(\"" k " freed\")"))
+      (when (= "py" (ws 0))
+        (l "")
+        (l "def " (nm c 0) "(k):")
+        (l "    h = bd" k "_new(" lit ")")
+        (l "    " (chk (str "bd" k "_get(h)") lit k "got"))
+        (l "    drop_r" k "(h)")
+        (l "    " (if (= :twice (:misuse c)) (str "drop_r" k "(h)") (str "bd" k "_get(h)")))
+        (l "    return True")))
+    (doseq [c cs :when (= :depth (:shape c)) :let [{:keys [ws k d]} c]
+            [w me other] [[(ws 0) "a" "b"] [(ws 1) "b" "a"]] :when (= "py" w)]
+      (l "")
+      (l "def bd" k "_" me "(d):")
+      (l "    return 0 if d == 0 else 1 + bd" k "_" other "(d - 1)")
+      (when (= me "a")
+        (l "")
+        (l "def " (nm c 0) "(k):")
+        (l "    scm_say(\"" k " depth ok\" if bd" k "_b(" d ") == " d " else \"" k " depth BAD\")")
+        (l "    return True")))
+    (.toString sb)))
+
+(def c-text
+  (str "/* GENERATED by arbace.kernel.bounddiff (doc/core/SPEC.md §50): the flat world, built without musl (CI_NO_MUSL=1 bin/ci nodes). */\n\n"
+       "/* (fn [s64] [s64]) */\nlong bd_c(long x)\n{\n    return x + 1;\n}\n\n"
+       "/* the builder links a program; the boundary calls its functions, never main */\nint main(void) { return 0; }\n"))
+
+(defn boundary-text "The boundary unit, before bound-gen: its worlds, locks, resources, the chains' imports, C's import." [dir pn cs]
+  (let [rel (fn [ext] (str dir "/" pn ext))
+        held {:enter [] :exit [] :held ["managed/baton"]}
+        imp (fn [{:keys [sym from to sig]}] {:adapter (bound/managed-adapter-name sig from to) :from from :locks held :sig sig :sym_name sym :world to})
+        ims (concat
+              (for [c cs im (chain-imports c)] (imp im))
+              ;; scm_say for each side that names it: OCaml's, JavaScript's and Python's texts always do (their helpers), a chain
+              ;; through them or not (a program of no Python chain: depth's, §50.5 (h)); Haskell's module only where Haskell is a side
+              (for [w ["ocaml" "js" "py" "hs"] :when (or (not= w "hs") (some (fn [c] (some #{w} (:ws c))) cs))] (imp {:sym "scm_say" :from w :to "scheme" :sig '(fn [string] [])})))
+        ops (remove nil? (concat
+              [['bound.world {:crop :c :keep true :nodes (str dir "/flat.nodes") :strings :bytes :sym_name "c" :threads 1}]
+               ['bound.world {:crop :scheme :dump (rel ".dump") :keep true :side (rel ".scm") :strings :scalar :sym_name "scheme" :threads 1}]
+               ['bound.world {:crop :ocaml :dump (rel ".ae") :keep true :side (rel ".ml") :strings :bytes :sym_name "ocaml" :threads 1}]
+               ['bound.world {:crop :js :dump (rel ".jsir") :keep true :side (rel ".js") :strings :utf16 :sym_name "js" :threads 1}]
+               ['bound.world {:crop :python :dump (rel ".pyir") :keep true :side (rel ".py") :strings :wtf8 :sym_name "py" :threads 1}]
+               ;; the Haskell programs' (§50.7): the side a directory, its modules Bound.hs and the program's, their STG dumps beside them
+               (when (some (fn [c] (some #{"hs"} (:ws c))) cs)
+                 ['bound.world {:crop :haskell :dump (rel "-hs") :keep true :modules ["Bound" (hs-module pn)] :side (rel "-hs") :strings :wtf8 :sym_name "hs" :threads 1}])
+               ['bound.lock {:order 1 :sym_name "managed/baton"}]
+               ['bound.lock {:order 2 :sym_name "c/thread" :world "c"}]]
+              (for [c cs :when (= :handles (:shape c))] ['bound.resource {:drop (str "bd" (:k c) "_free") :sym_name (str "r" (:k c)) :world ((:ws c) 1)}])
+              [['bound.import {:adapter "imp_s64__s64" :c.types "long bd_c(long)" :decl [:fn "bd_c"] :decl-key "" :from "scheme"
+                               :locks {:enter [[:acquire "c/thread"]] :exit [[:release "c/thread"]] :held ["managed/baton"]}
+                               :sig '(fn [s64] [s64]) :sym_name "bd_c" :world "c"}]]
+              (for [im ims] ['bound.import im])))]
+    (str "(core/unit {:next-id " (inc (count ops)) " :source {:crop :bound :unit \"" pn "\"}})\n"
+         (apply str (map-indexed (fn [i [op at]] (str "(op [] " op " [] :attrs " (k/pr-data at) " :id " (inc i) ")\n")) ops)))))
+
+(def families "The families, by shape (§50)." [:scalars :strings :aggregates :errors :callbacks :handles :depth])
+
+(defn- draw-ws "n + 1 worlds, no two neighbours the same; in the Haskell programs Haskell at hop *hs-at*." [r n]
+  (let [worlds ["scheme" "ocaml" "js" "py"]
+        ws (loop [ws [(pick r worlds)]]
+             (if (> (count ws) n) ws (recur (conj ws (pick r (vec (remove #{(peek ws)} worlds)))))))]
+    (if *hs-at* (assoc ws *hs-at* "hs") ws)))
+
+(defn draw-chain [r family k]
+  (let [value (fn [t ws] (loop [v (draw-value r t)] (if (writes? (ws 0) t v) v (recur (draw-value r t)))))]
+    (case family
+      (:scalars :strings :aggregates)
+      (let [t (draw-type r family 0) ws (draw-ws r (+ 1 (ri r 4)))] {:k k :shape :chain :t t :ws ws :a0 (value t ws)})
+      ;; an error raised two boundaries below the hop that catches it, unwinding the hop between
+      :errors (let [t (pick r '[s32 string bool f64]) ws (draw-ws r (+ 2 (ri r 3)))] {:k k :shape :errors :t t :ws ws :a0 (value t ws)})
+      ;; a callback made by the entry's world, handed along, called by the last hop: into a world already on the stack
+      :callbacks (let [t (pick r '[s32 string f64 bool (list s32)]) ws (draw-ws r (+ 1 (ri r 3)))] {:k k :shape :callbacks :t t :ws ws :a0 (value t ws)})
+      ;; an own handle of the home's (world 1) used by world 0, dropped, then used again or dropped again: the named trap
+      :handles (let [t (pick r '[s32 string f64 (list s32)]) ws (draw-ws r 1)]
+                 {:k k :shape :handles :t t :ws ws :a0 (value t ws) :misuse (pick r [:after :twice])})
+      ;; a mutual recursion between two worlds near the depth bound: 10,000 calls in flight
+      :depth (let [ws (draw-ws r 1) e (if (= "scheme" (ws 0)) 0 1)]
+               {:k k :shape :depth :t 's64 :ws ws :a0 0 :d (+ (- 10000 1 e) (pick r [-2 -1 0 1 2]))}))))
+
+(def spec-forms
+  "What a world has no form for, by the SPEC's name (§36.19, the reference's own table, not the check's): [[PRED TEXT NAME] ...] a
+  world, PRED of a type; TEXT what the check's problem must say."
+  (let [oo #(and (= :option (kind %)) (= :option (kind (second %))))]
+    {"js" [[oo "an option of an option, which JavaScript has no form for" "CR8-T4"]]
+     "py" [[oo "an option of an option, which Python has no form for" "CR8-T13"]]
+     "hs" [[#(= '(list char) %) "a list of chars, which Haskell has no form for" "CR8-H18"]
+           [#(and (= :tuple (kind %)) (not (#{0 2 3 4} (count (second %))))) "a tuple of a size that Haskell's edge does not have" "CR8-H15"]]}))
+
+(defn- subtypes "Type t and its parts, all the way down." [t] (cons t (mapcat subtypes (parts t))))
+
+(defn refused-by-name "The SPEC's refusal of chain c's type at its worlds, by name, or nil (spec-forms)." [{:keys [t ws]}]
+  (first (for [w (distinct ws) [p _ why] (spec-forms w) :when (some p (subtypes t))] (str why ": " w))))
+
+(defn refusal-rows "The check's problems a refused chain's imports must have, as the judge reads rows (bound.import NAME ~ TEXT): one at
+  each import whose signature holds the type (not the entry's), a world of it and a distinct type the world has no form for." [c]
+  (for [im (chain-imports c) :when (some #{(:t c)} (tree-seq coll? seq (:sig im)))
+        w (distinct [(:from im) (:to im)]) [p text] (spec-forms w) _ (distinct (filter p (subtypes (:t c))))]
+    (str "bound.import " (:sym im) " ~ " text)))
+
+(defn program "COUNT chains of family drawn from seed (depth's at most 3, each 10,000 calls deep): {:chains :refused}, the refused
+  (by the SPEC's name) apart." [family seed cnt]
+  (let [r (rng seed)
+        all (mapv #(draw-chain r family %) (range 1 (inc (if (= family :depth) (min cnt 3) cnt))))]
+    {:chains (vec (remove refused-by-name all)) :refused (vec (filter refused-by-name all))}))
+
+(defn write-program [root family seed cnt dir nm]
+  (let [{:keys [chains refused]} (program (keyword family) seed cnt)
+        tt (type-table (map :t chains))
+        ids (into {} tt)
+        tid #(or (ids %) (throw (ex-info (str "bounddiff: no id for " (pr-str %)) {})))
+        absd (str root "/" dir)
+        show (fn [c] (k/pr-data (cond-> c (contains? c :a0) (update :a0 #(cross 'f64 (if (and (double? %) (Double/isNaN %)) 'NaN %))))))]
+    (.mkdirs (java.io.File. absd))
+    (spit (str absd "/" nm ".scm") (scheme-text chains tid tt))
+    (spit (str absd "/" nm ".ml") (ocaml-text chains tid tt))
+    (spit (str absd "/" nm ".js") (js-text chains tid tt))
+    (spit (str absd "/" nm ".py") (py-text chains tid tt))
+    (when (some (fn [c] (some #{"hs"} (:ws c))) chains)
+      (let [hd (str absd "/" nm "-hs")]
+        (.mkdirs (java.io.File. hd))
+        (spit (str hd "/" (hs-module nm) ".hs") (hs-text chains tid tt (hs-module nm)))
+        (spit (str hd "/Bound.hs") (slurp (str root "/test/core/bound/quintet-hs/Bound.hs")))))
+    (spit (str absd "/flat.c") c-text)
+    (spit (str absd "/" nm ".core") (boundary-text dir nm chains))
+    (spit (str absd "/" nm ".expect") (str "c ok\n" (apply str (for [c chains l (expect-chain c)] (str l "\n")))))
+    (spit (str absd "/" nm ".chains") (apply str (for [c chains] (str (show c) "\n"))))
+    ;; the refused: their chains, a boundary unit of their imports alone (no side: the check reads the signatures), the rows the
+    ;; check's problems must give
+    (spit (str absd "/" nm ".refused") (apply str (for [c refused] (str (show c) "\t" (refused-by-name c) "\n"))))
+    (spit (str absd "/" nm "-refused.core")
+          (str/replace (boundary-text dir (str nm "-refused") refused) #":dump \"[^\"]*\" |:side \"[^\"]*\" " ""))
+    (spit (str absd "/" nm ".refusals") (apply str (for [c refused l (refusal-rows c)] (str l "\n"))))
+    (println (str "bounddiff: " nm ": " (count chains) " chains, " (count refused) " refused by name, "
+                  (count tt) " types"))))
+
+(defn refusals "The check's problems of the refused chains' boundary unit DIR/NAME-refused.core, one a line." [root dir nm]
+  (let [reg (enc/registry root)
+        b (bound/parse (bound/boundary-unit (k/read-units (slurp (str root "/" dir "/" nm "-refused.core")))))]
+    (doseq [x (bound/boundary-problems reg b nil nil)] (println x))))
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; the program's unit: bound-gen's texts for one program outside test/core/bound
+
+(defn- top-forms "Go forms' text split at its top-level forms (a blank line before each)." [text]
+  (str/split text #"\n\n(?=\()"))
+
+(defn- defined-name "A top-level form's name; nil for a method, the unit's own (its receiver a new type)." [form] (second (re-find #"^\(go/(?:func|var|type|const) (?:\^\{[^}]*\}\s+)?([^\s^]\S*)" form)))
+
+(defn units [root dir nm out others]
+  (let [reg (enc/registry root)
+        p {:name nm :file (str dir "/" nm ".core")}
+        l (bound/load-program root reg p)
+        _ (when (seq (:problems l)) (doseq [x (:problems l)] (println "problem" x)))
+        text (bound/regen-text reg l)
+        b (assoc (bound/parse (bound/boundary-unit (k/read-units text))) :as (update-vals (:defs l) (comp :as meta)))
+        bp (bound/boundary-problems reg b (:wus l) (:defs l))
+        _ (doseq [x bp] (println "problem" x))
+        au (bound/adapter-unit b)
+        mine (bound/adapters-text root :coreunits [b] [au])
+        have (apply str (slurp (str root "/go/arbace/coreunits/units.ae")) (map #(str "\n\n" (slurp %)) others))
+        known (set (keep defined-name (top-forms have)))
+        forms (top-forms mine)
+        head (first forms)
+        keep (remove #(contains? known (defined-name %)) (rest forms))]
+    (spit (str root "/" dir "/" nm ".core") text)
+    (spit out (let [body (str/join "\n\n" keep)
+                    ;; an import the unit's own forms do not use dropped (Go refuses it)
+                    used (fn [s pkg] (if (str/includes? (str/replace body #"\(go/file [^\n]*\n[^\n]*\n[^\n]*" "") (str pkg "/")) s (str/replace s (str " [" pkg " \"arbace/" pkg "\"]") "")))]
+                (-> (str head "\n\n" body) (str/replace "(go/file \"units.go\"" (str "(go/file \"bdiff_" nm ".go\" :package \"coreunits\"")) (used "scm") (used "ci"))))
+    (println (str "bounddiff: " nm ": its text (" (count text) " chars), " (count keep) " Go forms of its own"))))
+
+
+;; ---------------------------------------------------------------------------------------------------------------
+;; batches: many programs a process (bin/core-kernel bound-diff's scale)
+
+(defn prefix "A family's programs' prefix: its first two letters." [family] (subs (name family) 0 2))
+
+(defn gen-batch "The programs of family for seeds lo to hi, COUNT chains each, into WORK/PREFIXSEED." [root family lo hi cnt work]
+  (doseq [s (range lo (inc hi)) :let [p (str (prefix family) s)]]
+    (write-program root family s cnt (str work "/" p) p)))
+
+(def hs-interface-types
+  "What Haskell's programs must carry both ways (main's ask, §50.7): each scalar, string and bytes, each aggregate's kind, the
+  handles and the functions."
+  '[s8 s16 s32 s64 u8 u16 u32 u64 bool f32 f64 char string bytes list tuple record option result enum own borrow fn])
+
+(defn hs-coverage
+  "Specs FAMILY:SEED:COUNT:AT, the Haskell programs: the interface types a chain through Haskell carries in and out of it (a
+  raiser's type in alone), and those of hs-interface-types none carries both ways."
+  [specs]
+  (let [seen (for [s specs :let [[f seed cnt at] (str/split s #":")]
+                   c (:chains (binding [*hs-at* (Long/parseLong at)] (program (keyword f) (Long/parseLong seed) (Long/parseLong cnt))))
+                   :let [i (.indexOf ^java.util.List (:ws c) "hs")] :when (>= i 0)
+                   :let [dirs (if (and (#{:chain :errors :callbacks} (:shape c)) (= :raiser (roles c i))) [:in] [:in :out])]
+                   x (concat (map #(if (#{:int :bool :float :char :string :bytes} (kind %)) % (symbol (name (kind %)))) (subtypes (:t c)))
+                             (case (:shape c) :handles '[own borrow] :callbacks '[fn] :depth '[s64] nil))
+                   d dirs]
+               [x d])
+        both (set (for [[x d] seen :when (and (= d :in) (some #{[x :out]} seen))] x))]
+    (println (str "both ways: " (str/join " " (filter both hs-interface-types))))
+    (println (str "missing: " (str/join " " (remove both hs-interface-types))))))
+
+(defn gen-list "Programs FAMILY:SEED:COUNT each, into WORK/PREFIXSEED (the kept check's, one process)." [root work specs]
+  (doseq [s specs :let [[f seed cnt] (str/split s #":") p (str (prefix f) seed)]]
+    (write-program root (keyword f) (Long/parseLong seed) (Long/parseLong cnt) (str work "/" p) p)))
+
+(defn prep
+  "Each program NAME of DIR (its sides dumped): its OCaml side typed by the native typer against STDLIB (NAME.ae), then its text and
+  its Go forms (units)."
+  [root stdlib work names]
+  (let [lam (requiring-resolve 'arbace.repr.ocaml.typer/-main)]
+    (doseq [p names :let [d (str root "/" work "/" p)]]
+      (with-open [w (java.io.FileWriter. (str d "/" p ".ae"))]
+        (binding [*out* w] (lam "lambda" "--simplify" "--stdlib" stdlib "--file" (str p ".ml") (str d "/" p ".ml"))))
+      (units root (str work "/" p) p (str d "/units.ae") nil))))
+
+(defn merge-units
+  "The Go forms of several programs' units (units' files) as one file of package coreunits (bdiff_units.go): each form once by
+  its name (an adapter or a type's variable two programs share), the imports its forms use."
+  [out files]
+  (let [texts (map slurp files)
+        head (first (top-forms (first texts)))
+        seen (java.util.HashSet.)
+        body (str/join "\n\n" (for [t texts f (rest (top-forms t))
+                                    :when (not (str/starts-with? f "(go/file"))
+                                    :let [n (defined-name f)]
+                                    :when (or (nil? n) (.add seen n))]
+                                f))
+        imps (str/join " " (for [pkg ["ci" "corebound" "scm"] :when (str/includes? body (str pkg "/"))] (str "[" pkg " \"arbace/" pkg "\"]")))]
+    (spit out (str head "\n\n(go/file \"bdiff_units.go\" :package \"coreunits\"\n  :doc \"GENERATED by arbace.kernel.bounddiff: the units of bin/core-kernel bound-diff's programs (doc/core/SPEC.md §50).\\n\"\n  :imports [" imps "])\n\n" body "\n"))))
+
+(defn -main [& args]
+  (let [[verb & more] args]
+    (case verb
+      "gen" (let [[root family seed cnt dir nm] more] (write-program root family (Long/parseLong seed) (Long/parseLong cnt) dir nm))
+      "units" (let [[root dir nm out & others] more] (units root dir nm out others))
+      "flat" (spit (first more) c-text)
+      "refusals" (let [[root dir nm] more] (refusals root dir nm))
+      "gen-batch" (let [[root family lo hi cnt work] more] (gen-batch root (keyword family) (Long/parseLong lo) (Long/parseLong hi) (Long/parseLong cnt) work))
+      "prep" (let [[root stdlib work & names] more] (prep root stdlib work names))
+      "gen-list" (let [[root work & specs] more] (gen-list root work specs))
+      "hs-coverage" (hs-coverage more)
+      "gen-hs" (let [[root family seed cnt dir nm at] more] (binding [*hs-at* (Long/parseLong at)] (write-program root family (Long/parseLong seed) (Long/parseLong cnt) dir nm)))
+      "merge" (let [[out & files] more] (merge-units out files))
+      "families" (println (str/join " " (map name families)))
+      (do (println "arbace.kernel.bounddiff: gen ROOT FAMILY SEED COUNT DIR NAME | gen-batch ROOT FAMILY LO HI COUNT WORK | gen-list ROOT WORK SPEC... | units ROOT DIR NAME UNITS [KNOWN...] | prep ROOT STDLIB WORK NAME... | merge OUT UNITS... | refusals ROOT DIR NAME | flat FILE | families") (System/exit 2)))))
