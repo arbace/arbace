@@ -10037,6 +10037,10 @@
       (and (abi/ptr? to) (abi/ptr? from))
       (let [ft (:to from) tt (:to to)]
         (cond
+          ;; (cpp-diff-1223, the code generator: a volatile pointee loses its qualifier by no conversion, [conv.qual]/3, and a pointer
+          ;; to function is no pointer to object, so none to void*, [conv.ptr]/2: `f(+fp)` had taken f(const void *))
+          (and (not (checking?)) (:v ft) (not (:v tt))) nil
+          (and (not (checking?)) (abi/fn? ft) (abi/void? tt)) nil
           (and (= (abi/unq ft) (abi/unq tt)) (or (:c tt) (not (:c ft)))) (if (= ft tt) 0 0)
           ;; (cpp-sema-ovl, the checker: [conv.fctptr]/1, a pointer to noexcept function to a pointer to the function type without
           ;; noexcept, an Exact Match, [over.ics.scs]/3; ics marks it :fnptr)
@@ -10340,13 +10344,18 @@
       (and (not (checking?)) (= :fnset (:op e)) (empty? (:tmpls e)) (#{:ref :rref} (:k p)) (abi/fn? (abi/unq pt)))
       (when (some #(let [t (unspelled-fn (abi/unq pt)) g (unspelled-fn (:ty (fnd %)))] (or (= t g) (and (:nx g) (not (:nx t)) (= t (dissoc g :nx))))) (:fns e))
         {:rank 0 :sub (if (= :rref (:k p)) 1 -1)})
+      ;; (cpp-diff-1223, the code generator: one function's name to bool, the pointer's boolean conversion, [conv.bool])
+      (and (not (checking?)) (= :fnset (:op e)) (empty? (:tmpls e)) (= 1 (count (:fns e))) (= :bool (abi/bn (abi/unq pt)))
+           (not (= :ref (:k p))) (nil? (:cls (fnd (first (:fns e))))))
+      {:rank 2 :ptr-bool true}
       ;; an overload set converts to a pointer to function only ([over.over]; G5: std::endl among operator<<'s candidates)
       (and (= :fnset (:op e)) (not (and (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt)))))) nil
       ;; (queue 423: a braced list for a reference to a class, [over.ics.list]/9 with [dcl.init.list]/3.10: one element of a
       ;; reference-related class binds the reference to it, its own conversion; else the reference binds the list's temporary,
       ;; an rvalue, so that [over.ics.rank]/3.2.3 prefers the rvalue reference: `s = {}` of an aggregate had ranked the
       ;; implicit copy and move assignments equal, "ambiguous call (2 viable)")
-      (and (= :init-list (:op e)) (abi/ref? p) (abi/class? pt)
+      ;; (cpp-diff-1223, the code generator: by value too, [over.ics.list]/2 and /7: `f({b})` of f(A) with b an A's or a derived class's)
+      (and (= :init-list (:op e)) (or (abi/ref? p) (not (checking?))) (abi/class? pt)
            (= 1 (count (:items e))) (:ty (first (:items e))) (class-id (:ty (first (:items e))))
            (or (= (class-id (:ty (first (:items e)))) (:id pt)) (abi/derived-from? (class-id (:ty (first (:items e)))) (:id pt))))
       (ics (first (:items e)) p)
@@ -10370,7 +10379,8 @@
             ;; (cpp-sema-misc, the checker: [over.ics.list]/6, an array of N elements (or of unknown bound) from no more items, its
             ;; worst element conversion; a const array's reference binding the list's temporary: cpp0x/initlist-array11.C's
             ;; f({1, 2}) of f(const int (&)[2]), f({1, "foo"}) none)
-            (and (checking?) (abi/arr? pt) (not (some :desigs (:items e)))
+            ;; (the code generator's too: cpp-diff-1223)
+            (and (abi/arr? pt) (not (some :desigs (:items e)))
                  (or (not= :ref (:k p)) (and (:c (arr-cv pt)) (not (:v (arr-cv pt)))))
                  (or (nil? (:n pt)) (and (number? (:n pt)) (<= (count (:items e)) (long (:n pt))))))
             (let [rs (map #(ics % (:of pt)) (:items e))]
@@ -10393,8 +10403,10 @@
             derived (and (class-id at) (class-id pt) (abi/derived-from? (class-id at) (class-id pt)))
             cv-ok (and (or (:c (arr-cv pt)) (not (:c (arr-cv at))))
                        ;; CX12 (the checker): volatile too ([dcl.init.ref]/4-5, reference-compatible: cv1 >= cv2)
-                       (or (not (checking?)) (:v (arr-cv pt)) (not (:v (arr-cv at)))))
-            cv-sup (or (not (checking?)) (not (or same derived))
+                       ;; (the code generator's too, and cv-sup but for a scalar prvalue, which has no qualifiers, [expr.type]/2:
+                       ;; cpp-diff-1223)
+                       (or (:v (arr-cv pt)) (not (:v (arr-cv at)))))
+            cv-sup (or (not (or same derived)) (and (not (checking?)) (= :pr (:cat e)) (not (abi/class? (abi/unq at))))
                        (and (or (:c (arr-cv pt)) (not (:c (arr-cv at)))) (or (:v (arr-cv pt)) (not (:v (arr-cv at))))))]
         (cond
           (and (= :ref (:k p)) (lv? e) (= :lv (:cat e)) (or same derived) cv-ok)
@@ -10404,7 +10416,7 @@
             (and (checking?) (abi/arr? pt) (nil? (:n pt)) (abi/arr? at) (some? (:n at))) (assoc :unb true)
             derived (assoc :d2b [(class-id at) (class-id pt)])
             ;; (CX12, the checker: [over.ics.rank]/3.2.6 orders two such bindings by their cv-qualifiers' inclusion)
-            (checking?) (assoc :cvq (cond-> #{} (:c (arr-cv pt)) (conj :c) (:v (arr-cv pt)) (conj :v))))
+            true (assoc :cvq (cond-> #{} (:c (arr-cv pt)) (conj :c) (:v (arr-cv pt)) (conj :v)))) ; (the code generator's too: cpp-diff-1223)
           ;; (cpp-rt-own: with the cv-qualifiers it binds, [over.ics.rank]/3.2.6: std::get<0>(std::move(p)) of a pair, get(pair&&)
           ;; before get(const pair&&), memory_resource.cc's, the latter taken before)
           (and (= :rref (:k p)) (not= :lv (:cat e)) (or same derived) cv-sup) (cond-> {:rank (if derived 2 0) :sub -1
@@ -10419,7 +10431,7 @@
           ;; [dcl.init.ref]/5.4.4)
           (not cv-sup) nil
           ;; (CX12, the checker: an lvalue reference to volatile binds no rvalue, [dcl.init.ref]/5.4)
-          (and (checking?) (= :ref (:k p)) (:v (arr-cv pt))) nil
+          (and (= :ref (:k p)) (:v (arr-cv pt))) nil
           (and (= :ref (:k p)) (lv? e) (not (:c pt))) nil
           (and (= :ref (:k p)) (not (:c pt))) nil
           ;; a const lvalue reference or an rvalue reference to a temporary
@@ -10520,6 +10532,8 @@
               (when r (cond-> {:rank r :sub (if (and (abi/ptr? ft) (abi/ptr? tt)
                                                      (or (and (:c (:to tt)) (not (:c (:to ft)))) (and (:v (:to tt)) (not (:v (:to ft))))))
                                               1 0)}
+                        (and (not (checking?)) (abi/ptr? ft) (abi/ptr? tt) (or (= (abi/unq (:to ft)) (abi/unq (:to tt))) (abi/void? (:to tt))))
+                        (assoc :ptrq (cond-> #{} (:c (:to tt)) (conj :c) (:v (:to tt)) (conj :v)))
                         ;; (cpp-rt-own: what [over.ics.rank]/4 orders among conversions of one rank, better-ics?'s: a pointer's to bool,
                         ;; to cv void*, to a base class's pointer)
                         (and (or (abi/ptr? ft) (abi/mptr? ft)) (= :bool (abi/bn tt))) (assoc :ptr-bool true)
@@ -10599,6 +10613,10 @@
              ;; (cpp-sema-ovl: a binding to an array of unknown bound behind one to the bound's, [over.ics.rank]/3.2.5)
              (and (:unb b) (not (:unb a)) (= (:cvq a) (:cvq b))) true
              (and (:unb a) (not (:unb b)) (= (:cvq a) (:cvq b))) false
+             ;; (cpp-diff-1223, the code generator: and two pointers by the qualifiers added, /3.2.5: f(const int *) before
+             ;; f(const volatile int *) for an int *)
+             (and (:ptrq a) (:ptrq b) (not (:refb a)) (not (:refb b)))
+             (let [x (:ptrq a) y (:ptrq b)] (and (not= x y) (every? y x)))
              (and (:cvq a) (:cvq b))
              (let [x (:cvq a) y (:cvq b)] (and (not= x y) (every? y x)))
              ;; (cpp-rt-own: a reference binding's :sub against another's alone; a pointer's qualification adjustment's against
@@ -12649,7 +12667,7 @@
                                 (let [r (ref-conv-for (class-id at) t (:c at))] (and r (not= :ambiguous r)))))))))
       ;; (cpp-sema-misc, the checker: a const array's qualifier its elements', [basic.type.qualifier]/3: `const int (&r)[2] = {1, 2};`
       ;; binds; cpp0x/initlist-array11.C)
-      (do (when-not (or (:c (:to t)) (= :rref (:k t)) (and (checking?) (:c (arr-cv (:to t))) (not (:v (arr-cv (:to t))))))
+      (do (when-not (or (:c (:to t)) (= :rref (:k t)) (and (:c (arr-cv (:to t))) (not (:v (arr-cv (:to t))))))
             (fail :init "a non-const reference to a list's temporary"))
           ;; (cpp-read-tail, the checker: CWG 2267, the prvalue initializes its result object by copy-list-initialization
           ;; whatever the reference's own initialization, so an explicit constructor chosen is ill-formed and an explicit

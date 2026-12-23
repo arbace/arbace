@@ -127,6 +127,8 @@
                                             (as-> m (let [t (str (node-text k)) i (str/last-index-of t ">")
                                                           d (when i (second (re-find #"=\s*([A-Za-z_:][A-Za-z0-9_:\s]*?)\s*$" (subs t (inc (long i))))))]
                                                       (cond-> m (and d (not (str/blank? d))) (assoc :default d))))
+                                            ;; (cpp-diff-1223, the code generator: their kinds and packs alone, for a deduction, ttp-takes?)
+                                            (and (not (sema/checking?)) (:_tparams k)) (assoc :kinds (mapv (juxt :kind (comp boolean :pack)) (tparams {:inner (:_tparams k)})))
                                             (and (sema/checking?) (:_tparams k)) (assoc :ttparams (tparams {:inner (:_tparams k)}))
                                             ;; (cpp-tpl2: its own requires-clause, cx-ttp-constraint-mismatch?)
                                             (and (sema/checking?) (:_treq k)) (assoc :treq (:_treq k))))
@@ -183,7 +185,7 @@
               (if sym-tid
                 (case (:kind p)
                   :type {:e :type :ty (cond-> {:k :tparam :i i :tid sym-tid :name (:name p)} (:pack p) (assoc :pack true)) :pos -1}
-                  :template {:e :ttp :i i :tid sym-tid :pos -1}
+                  :template (cond-> {:e :ttp :i i :tid sym-tid :pos -1} (:kinds p) (assoc :kinds (:kinds p)))
                   {:e :nttp :i i :tid sym-tid :ty (param-type s p) :pack (:pack p) :pos -1})
                 (arg-entity p (nth args i)))))
     ;; (cpp-sema-tmpl: the parameters a pack expansion of an enclosing template's pack became, cx-expand-pexp, name that pack's
@@ -3065,6 +3067,20 @@
            (not (and *partial-ordering* (sema/checking?) (some pack-expansion-arg? as)))
            (every? true? (map #(match-arg b tid %1 %2) ps as))))))
 
+(defn- ttp-takes?
+  "Whether a template of the parameters `as` is an argument of a template template parameter of the parameters `ps` ([kind pack?]
+  each), [temp.arg.template]/3 with P0522: kind by kind, a pack any number of its kind, what A has more by default (cpp-diff-1223:
+  `template <template <class...> class U, class... A> struct X<U<A...>>` had matched a template <class T, int N>'s class)."
+  [ps as]
+  (loop [ps (seq ps) as (seq as)]
+    (let [[k pack] (first ps) a (first as)]
+      (cond (nil? ps) (every? #(or (:pack %) (:default %)) as)
+            pack (every? #(= k (:kind %)) as)
+            (nil? as) false
+            (not= k (:kind a)) false
+            (:pack a) (every? #(= k (first %)) ps)
+            :else (recur (next ps) (next as))))))
+
 (defn- cx-ttp-args
   "Queue 518 (the checker): the arguments of the class `c` (A, a specialization of a class template) as P, a template-id of the
   template template parameter of `tid` (`TT<T>`), sees them ([temp.deduct.type]/9 with P0522's [temp.arg.template]/3-4, GCC's
@@ -3077,7 +3093,7 @@
   (let [as (vec (:targs c))
         ps (vec (:args P))
         t (some-> (:tmpl c) tmpl)]
-    (if (or (not (sema/checking?)) (nil? t) (some #(or (pack-pattern? % tid) (and (map? %) (contains? %  :pack))) ps))
+    (if (or (nil? t) (and (sema/checking?) (some #(or (pack-pattern? % tid) (and (map? %) (contains? %  :pack))) ps)))
       as
       (let [sp (if (and (seq as) (:pack (last (:params t))) (map? (peek as)) (contains? (peek as) :pack) (not (:k (peek as))))
                  (into (pop as) (:pack (peek as)))
@@ -3086,7 +3102,8 @@
        ;; (cpp-sema-inst (5): without P0522's matching too, [temp.deduct.type]/9 compares P's arguments with A's template argument
        ;; list as written, its trailing pack's arguments spliced, an empty one none: cpp0x/variadic85.C's T<0, 1> against
        ;; B1<0, 1> of `template<int, int, int...>`)
-       (if (not (sema/new-ttp-matching?))
+       ;; (cpp-diff-1223: the code generator's too: `U<X...>` had matched no `D<int, int>` of a template <class... T>)
+       (if (or (not (sema/new-ttp-matching?)) (and (not (sema/checking?)) (some #(pack-pattern? % tid) ps)))
         sp
         (cond
           (not= sp as) (if (<= (count sp) k) sp as)
@@ -3110,7 +3127,7 @@
               (let [c (if (= :tspec (:k A)) {:tmpl (:tmpl A) :targs (:args A)} (abi/cls-peek (:id A))) snap @b ; (identity alone, cpp-read-tail4)
                     ;; P's template a template template parameter of tid: deduced as A's template
                     ttp-ok (if-let [tt (:ttp P)]
-                             (and (= tid (:tid tt)) (:tmpl c) (bind-arg! b (:i tt) (let [t (tmpl (:tmpl c))] {:tmpl (:tmpl c) :name (:name t) :path (:path t)})))
+                             (and (= tid (:tid tt)) (:tmpl c) (or (nil? (:kinds tt)) (ttp-takes? (:kinds tt) (:params (tmpl (:tmpl c))))) (bind-arg! b (:i tt) (let [t (tmpl (:tmpl c))] {:tmpl (:tmpl c) :name (:name t) :path (:path t)})))
                              (= (:tmpl c) (:tmpl P)))
                     ;; (queue 518, the checker: A's arguments as the template template parameter sees them, cx-ttp-args)
                     as (if (and ttp-ok (:ttp P) (not= :tspec (:k A))) (cx-ttp-args tid P c) (:targs c))]
@@ -5153,14 +5170,14 @@
         ttp (first (filter #(= :ttp (:e %)) es))]
     (if (and ttp (not (tmpl-of-entity (take-while #(not= :ttp (:e %)) es))))
       ;; TT<args> in a signature: a dependent template-id whose template is a parameter
-      {:k :tspec :ttp {:k :ttp :i (:i ttp) :tid (:tid ttp)} :name (name nm) :path []
+      {:k :tspec :ttp (cond-> {:k :ttp :i (:i ttp) :tid (:tid ttp)} (:kinds ttp) (assoc :kinds (:kinds ttp))) :name (name nm) :path []
        ;; (CP338 (a): a pack expansion among them, Op<A...> of a partial specialization's __void_t<_Op<_Args...>>, pr77550:
        ;; the pack's elements, or the dependent {:k :pack-exp})
        :args (vec (mapcat #(cond (number? %) [{:val (long %) :ty abi/int*}]
                                  ;; (cpp-tmpl-a, the checker: a non-type parameter's name, `T<U>` of `template<template<int> class T,
                                  ;; int U>`, the value it stands for, [temp.arg.nontype]/1 -- not a type: a partial specialization's
                                  ;; arguments, cpp2a/nontype-class51.C's is_specialize_value_v<T<Ts>, T>)
-                                 (and (sema/checking?) (symbol? %) (nil? (namespace %))
+                                 (and (symbol? %) (nil? (namespace %)) ; (the code generator's too: cpp-diff-1223)
                                       (= :nttp (:e (first (try (sema/lookup scope (name %)) (catch arbace.lang.ExceptionInfo _ nil))))))
                                  [(const-entity scope [(name %)])]
                                  (and (seq? %) (= 'cpp/text (first %))) [(sema/resolve-type scope (second %))]
@@ -5821,7 +5838,7 @@
                                (enter! s (:name p)
                                        (case (:kind p)
                                          :type {:e :type :ty (cond-> {:k :tparam :i i :tid tid :name (:name p) :depth d} (:pack p) (assoc :pack true)) :pos -1}
-                                         :template {:e :ttp :i i :tid tid :pos -1}
+                                         :template (cond-> {:e :ttp :i i :tid tid :pos -1} (:kinds p) (assoc :kinds (:kinds p)))
                                          {:e :nttp :i i :tid tid :ty (try (param-type s p) (catch arbace.lang.ExceptionInfo _ abi/int*)) :pack (:pack p) :pos -1})))
                              ;; (the class template's member typedefs as its pattern declares them, resolved over its parameters here:
                              ;; span's `is_const_v<element_type>`, element_type its _Type, clang's T_, not the specialization's char)
@@ -6286,7 +6303,7 @@
                                (arg-entity p (nth ex i))
                                (case (:kind p)
                                  :type {:e :type :ty {:k :tparam :i i :tid (:id t) :name (:name p)} :pos -1}
-                                 :template {:e :ttp :i i :tid (:id t) :pos -1}
+                                 :template (cond-> {:e :ttp :i i :tid (:id t) :pos -1} (:kinds p) (assoc :kinds (:kinds p)))
                                  {:e :nttp :i i :tid (:id t) :ty (param-type s p) :pos -1}))))
                    (binding [sema/*cutoff* (max (long sema/*cutoff*) (long (or (:pos t) 0)))]
                      (sema/resolve-type (sema/fn-type-scope s (:pattern t)) qt)))
