@@ -1849,3 +1849,55 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Checks at the merge:** `asm-flat-amd64` whole, 50 judged, 0 failed (its first run had begun before the last cure was merged, so it was made again); riscv64's sample, 85 judged, 0 failed.
 - **Owed:** arm64's step whole, amd64's and arm64's meaning runs, since the fold of a register with itself is in all three tables.
 - **Next:** the bits of a register that have no defined value instead of the whole register (crs23-undef-bits-1223): a signed 128-bit division after a print is still refused.
+
+## 2026-12-23 09:54 UTC: Wasm's exceptions compiled on the managed side, and calls between a module's functions made directly (wasm-managed-exc-1223)
+
+- **`try_table`, `throw` and `throw_ref` are compiled** instead of handed to the interpreter: an exception is a status that every call inside a handler's reach is asked for, so a module without handlers pays nothing.
+- **Speed:** a function calls another of its module directly, null tests and loads are a few lines of Go of their own by one rule, loads through a window tested once. The binary-trees benchmark takes 0.73 s against the interpreter's 1.93 s.
+- **What its reader found, all cured and pinned:** a catch whose label is the function itself returned none of the exception's values (a silent wrong result; every fixture had caught into a block); the depth at which recursion is exhausted was held by no row; the order of a handler's clauses by none either. Each has a fixture that failed first and a mutant.
+- **Checks at the head, on the Mac:** 24 scripts, 1,342 rows, 0 other than the evaluator's, 11 controls; the compile check. The sample is now part of the step `core-wasm`.
+- **Owed for the final proofs:** `core-wasm`, `core-wasm-run-sample`, and Wasm's own steps, since the interpreter's generated cases moved.
+- **Known and next:** random modules (wasm-diff-1223) found that this compiled code may evaluate an operand after the call or select that uses it, so that another trap wins. It is older than this branch, and its cure, for the whole class, comes on top of it.
+
+## 2026-12-23 10:00 UTC: Wasm's atomic accesses as machine code (wasm-atomics-native-1223)
+
+- **The five operations** (load, store, read-modify-write, compare-exchange, fence) have templates on amd64 and arm64. Before, each was a step of the evaluator; now none is.
+- **A failed exclusive store has no loop of its own:** it goes to the slow exit, and the evaluator does that operation. On arm64 that happened once in 30 million; on amd64 it cannot with one thread.
+- **The loader admits the new instructions by their exact shape,** since its list is what keeps a damaged image from running: a store-exclusive only after its own load-exclusive, of the same width and address, with nothing between that writes the address register; a lock prefix only where a template writes one; an address in one register, not RIP and not none.
+- **Its reader made images by hand** and got three past the first version (a 4-byte load paired with an 8-byte store, a status register that is also the address, an address relative to RIP). All are refused now, and the images are rows of the check. What the list cannot prove, as for every plain store, is the emitter's to get right, and SPEC §22.17 says so. Built as recommended, not ruled.
+- **Checks:** the template judge on both instruction sets, 3,534 cases each, 0 wrong, 24 and 26 controls; natively on arm64 511 verdicts equal, on this amd64 host 546 equal, 0 different, 0 functions refused by the loader.
+- **Owed for the final proofs:** the native steps and Wasm's flat steps.
+
+## 2026-12-23 10:03 UTC: C's values in Go and in Rust: five wrong ones cured, found by random programs (core-diff-1223, its first part); the arm64 templates' enumeration (native-tmpl-arm64-1223)
+
+- **Random C programs, printed as Go and as Rust and run, against gcc.** What they found on main was silent each time: a constant converted to `float` rounded twice (through `double`); a compound assignment to a `_Bool` kept other values than 0 and 1; a `_Bool` in an initializer took the low byte; a bit-field was promoted by its type and not by its width (`x.u > -1` with `u:5` compared as unsigned); a `char`'s `switch` with a case that no `char` holds matched another case.
+- **Two classes closed, not five spots:** every road into a `_Bool`, and every place where C promotes, each a line of a fixture that agrees with gcc.
+- **An index that may be one past an array's end** is printed as an offset in Rust, where indexing would panic. That moved 21 programs of the idiom's record; 9 of 158 lose an index.
+- **Six controls, each failing on its own row.** One control's label is wrong at this head and is corrected in the second part, which brings the generator, its judge and a step of kept programs, and one more silent fault's cure (a `break` out of a constant branch).
+- **arm64's templates:** seven sites of the enumeration were unresolved on main since the MLIR landing of 12-22, seen on an arm64 host alone. The form is taught, and the rows for far slots, which run on any host, hold the enumeration now.
+
+## 2026-12-23 10:05 UTC: A write of the program's choosing may cross two mappings, in every runtime (mem-w-1223, leftovers' row 31)
+
+- **The fault:** the C runtime's `W` gives a slice of one mapping's bytes, so a copy that runs over the seam of two adjacent mappings faulted where the processor goes on. crt itself was cured before (crt-prot-1223). This branch takes the other callers: the core's writers, OCaml's C interface, Haskell's runtime and Python's `ctypes` write through `Put` and `Move`, which cross a seam.
+- **What keeps `W`** is a fixed small size (a word, a struct of the kernel's) and three views that Python's buffer protocol writes in place, one slice by nature.
+- **The control** of Haskell's part: five functions, each writing over the seam of two one-page mappings, all fault on the old code and pass now.
+- **Haskell's runtime forms** are again what a fresh read of their own print gives, byte for byte, and `hsi-essential` checks it: five files had been edited by hand and differed.
+- **Python's `ctypes` tests, 621 methods:** 560 pass, 61 in their recorded classes, 0 failing, 0 regressions, with the compiled driver. A first run with the interpreted runtime had shown 334 failures: 332 were its hour running out, for each start of its driver took 15 to 18 minutes, and two were the memory cap. None was the branch's. The final proofs take the compiled driver for this module (`bin/pyi lib-test --aot`, 12 minutes).
+
+## 2026-12-23 10:36 UTC: Random C programs over the core's roads (core-diff-1223, its second part)
+
+- **What it is:** `bin/core-kernel c-diff` writes C programs from a seed and runs each on every road the core has for C (the interpreter, the evaluator, Go, Rust, LLVM, native code), beside gcc's answer. A judge counts what each road judged: a crash, a missing row or a tool's own failure is a fault and never a refusal, and two changes of the judge itself prove that. A reducer makes a program that differs small.
+- **Its run:** 1,037 programs through Go, 700 through the interpreter and the evaluator, 100 to 297 through the others; the last 300 brought nothing new.
+- **One more silent wrong value on main, cured:** in the printed Go, `if (1) break;` at the end of a `case` fell into the next case.
+- **Refusals cured:** texts that Go refused (a variable read only by a value that a later designator replaces, an array named only in a dropped branch) and three that rustc refused.
+- **A kept file of 75 lines of output** is the step `core-kernel-c-diff` (`--full`), with a control a road. It took 151 s here in a fresh worktree on a loaded host; its time on a quiet one is still to be measured.
+- **Found on the way, not ours:** Go 1.27.1, our pinned compiler, compiles one valid program wrongly on amd64. When it splits a comparison with memory into a load and a comparison (`AMD64splitload.rules`), the load gets the type of the other operand, which may be a 32-bit value whose widening was left out; kept over a call, the 64-bit value is then stored and read back as 32 bits. Reproduced in 28 lines. Whether any code of ours has the pattern is being looked at with a compiler that reports it; the pinned toolchain is unchanged, and nothing was reported to Go.
+
+## 2026-12-23 10:39 UTC: Random programs in the five managed languages over the core's roads (managed-diff-1223)
+
+- **What it is:** `bin/core-kernel managed-diff` writes Scheme, OCaml, Python, JavaScript and Haskell programs from a seed and holds three roads to each other: the crop's own interpreter, the core's evaluator, and the compiled program. Its judge counts what each road judged, and a road on which none of the program's own functions ran is a fault, since the interpreter would then be compared with itself.
+- **Cured, Scheme on all three roads:** an `after` thunk of `dynamic-wind` that a continuation runs now runs under the handlers of the `dynamic-wind` call, as R7RS says; before, what it raised passed the guard around the wind.
+- **Cured, Python on the evaluator:** `continue` in an `except` clause inside a `try` with a `finally` was left to the interpreter; a handler's cleanup that nothing reaches is now given its depth.
+- **Cured, Haskell's run of a program lowered here:** the module's name came out empty, and all its own closures stayed on the interpreter without a word.
+- **Equal on all three roads:** Scheme, JavaScript and Haskell 200 programs each, OCaml and Python 500. Part of the last two was judged before the judge saw every line; it is taken again. JavaScript has no reference outside, so a fault common to its three roads would not show.
+- **The committed programs** (one file a language) take about 200 s together on the loaded host; their two steps of the gate come in the next branch, measured. Decisions built as recommended, not ruled: SPEC §32.60, MD-1 to MD-3.
