@@ -1078,11 +1078,17 @@ steps in order and gives its `scf.yield`'s register; a statement inside one has 
 Every operation has one defined result or traps, and here it is ci's (CS10 (a)): integers wrap to their `:ty` (ci's `Norm`),
 shift counts are masked, an integer division by zero or MIN / -1 raises SIGFPE (a division reads its operands' bits at its
 width, sign-extended when signed: a `u8` or `i8` divisor of 256 is 0, rv-crs23-a9's find and c-left-3-1223's; on ci, the evaluator,
-the fold and the native templates alike; C never divides below `int`; test/core/kernel/udiv/ and sdiv/), a float is rounded to float after each operation when
-`:f32` says so, conversions are cvttsd2si's, the wide types (`__int128`, `_BitInt`, x87's extended, `_Float128`, the decimal
+the fold and the native templates alike; C never divides below `int`; test/core/kernel/udiv/ and sdiv/), a float is rounded to
+float after each operation when `:f32` says so, conversions are cvttsd2si's, the wide types (`__int128`, `_BitInt`, x87's extended, `_Float128`, the decimal
 types) are crt's. The flat dialect carries no licence to assume (no `nsw`, `nuw`, `inbounds`): C's node program holds none, so
 the checked mode CRS9 (b) describes has nothing to check yet. It comes with the first dialect that carries one (LLVM IR's, CR5):
 the licence an attribute, the evaluator's checked mode a trap where it is violated, the compiler ignoring it (Q3).
+
+*A narrow operand read whole (CL3-3, c-left-3-1223, found and left).* A signed right shift and every comparison below 64 bits read
+their operands' whole slots, not the bits at their width (an unsigned right shift reads its bits): `shr` at `i8` of 258 by 1 is 129,
+at the width 1, and `lt` at `i8` of 256 and 1 is 0, at the width 1; ci and the evaluator agree. Every operation leaves its result
+extended to its `:ty`, so only a hand-written unit or an importer that stores an unextended word can tell. The cure touches the
+table's bodies, their native templates and cf2g's text, for every shift and comparison.
 
 *Ruled since (the user, 2026-12-22):* FL5 (a) and CR5-Q3 (a), which drop the licences at the import, stand in the place of CRS9 (b)'s
 checked mode in this plan; the mode, a tool that finds undefined behaviour, is a later item.

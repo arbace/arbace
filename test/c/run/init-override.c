@@ -53,6 +53,7 @@ static int run(void) {
   T(struct an, E(1, {f(2), 3}, .b = f(7)), B(7), 1, 7, 3, 0);
   T(struct bf, E(.a = f(1), .b = f(2), .a = 3), B(2), 3 | 2 << 3, 0);
   T(struct bf, E(f(1), f(2), f(3), .b = f(4), f(5)), B(1) | B(4) | B(5), 1 | 4 << 3, 5);
+  T(struct bf, E(.b = f(1), .a = 3, .c = 4), B(1), 3 | 1 << 3, 4);
   /* a union's other member, and the same one's part */
   T(union anon, E(.l = f(1), .b = 2), 0, 2, 0);
   T(union u, E(.l = f(1), .s.x = 2), 0, 2, 0);
