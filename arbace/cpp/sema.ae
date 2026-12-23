@@ -4551,12 +4551,6 @@
                                               (str/trim (str (or (get-in n [:fixedUnderlyingType :qualType]) "int"))) "'")
                                          {:codegen/refused :enum})
                                 c))))
-            (when (neg? (long v)) (reset! neg true))
-            ;; (an unsigned long or unsigned long long initializer's value past long's, held as a negative long)
-            (swap! vals conj (cond @wide :wide
-                                   (and (integer? v) (neg? (long v)) x (re-find #"^unsigned long( long)?( int)?$" (str/trim (str (get-in x [:type :qualType])))))
-                                   (+ (bigint v) (bigint (.shiftLeft java.math.BigInteger/ONE 64)))
-                                   :else v))
             ;; (queue 484, the checker: [basic.scope.declarative]/5, [dcl.enum]: two enumerators of one name in an enumeration,
             ;; `enum E { e, e };`, DRs/dr2530.C; g++'s "redefinition of", at the second)
             (when (and (checking?) (seq (.get ^java.util.HashMap (:names es) (ucn-name (:name c)))))
@@ -4568,6 +4562,13 @@
                                                  (catch arbace.lang.ExceptionInfo _ nil)))]
                                 (when (and (map? t) (abi/integral? t)) t))
                               under)))
+            ;; (an unsigned long's or unsigned long long's value past long's, held as a negative long; its type the initializer's or, with
+            ;; none, the enumerator's before: `a = ~0ul`, `b = (X)-1`)
+            (let [big (and (integer? v) (neg? (long v))
+                           (or (contains? #{:ulong :ullong} (abi/bn (abi/unq (abi/underlying (abi/unq @ety)))))
+                               (and x (re-find #"^unsigned long( long)?( int)?$" (str/trim (str (get-in x [:type :qualType])))))))]
+              (when (and (neg? (long v)) (not big)) (reset! neg true))
+              (swap! vals conj (cond @wide :wide big (+ (bigint v) (bigint (.shiftLeft java.math.BigInteger/ONE 64))) :else v)))
             (enter! bs (:name c) (assoc e :ty @ety))
             (enter! es (:name c) e)
             (when-not scoped (enter! scope (:name c) (cond-> e (#{:private :protected} eacc) (assoc :cx-access eacc :cx-cls (:cls scope)))))
@@ -10203,9 +10204,9 @@
       (= from to) 0
       (and (abi/arith? to) (or (abi/arith? from) (and (abi/enum? from) (not (:scoped (abi/enm (:id from)))))))
       (if (or (= (promote-type from) to)
-              ;; (cpp-rind, the checker: [conv.prom]/4, an unscoped enumeration with a fixed underlying type promotes to that type
+              ;; (cpp-rind: [conv.prom]/4, an unscoped enumeration with a fixed underlying type promotes to that type
               ;; too, not only to its promoted type: cpp0x/scoped_enum11.C's f4(e2) for f4(short) and f4(long))
-              (and (checking?) (abi/enum? from) (:fixed (abi/enm (:id from))) (= (abi/unq (abi/underlying from)) to)))
+              (and (abi/enum? from) (:fixed (abi/enm (:id from))) (= (abi/unq (abi/underlying from)) to)))
         (if (or (abi/enum? from) (contains? abi/int-ranks (abi/bn from))) 1 2)
         (if (and (= :float (abi/bn from)) (= :double (abi/bn to))) 1 2))
       (and (= :bool (abi/bn to)) (or (abi/ptr? from) (abi/arith? from))) 2
@@ -10696,9 +10697,9 @@
                         (and (checking?) (or (and (abi/ptr? ft) (abi/ptr? tt)) (and (abi/mptr? ft) (abi/mptr? tt)))
                              (:nx (:to ft)) (abi/fn? (:to tt)) (not (:nx (:to tt))))
                         (assoc :fnptr true)
-                        ;; (cpp-rind, the checker: [over.ics.rank]/4.2 (DR 1601), the promotion of an enumeration with a fixed
+                        ;; (cpp-rind: [over.ics.rank]/4.2 (DR 1601), the promotion of an enumeration with a fixed
                         ;; underlying type to that type before its promotion to the promoted type)
-                        (and (checking?) (= 1 r) (abi/enum? ft) (:fixed (abi/enm (:id ft))) (= (abi/unq (abi/underlying ft)) tt))
+                        (and (= 1 r) (abi/enum? ft) (:fixed (abi/enm (:id ft))) (= (abi/unq (abi/underlying ft)) tt))
                         (assoc :enum-under true)
                         (and (abi/ptr? ft) (abi/ptr? tt) (abi/void? (:to tt)) (not (abi/void? (:to ft)))) (assoc :ptr-void true)
                         (and (abi/ptr? ft) (abi/ptr? tt) (class-id (:to ft)) (class-id (:to tt))
@@ -13719,6 +13720,16 @@
         (assoc e :targs-text tt :targs-scope (:scope ctx))
         e))))
 
+(defn- bf-operand
+  "The operand `e` of a built-in operator; a bit-field of an integral type whose values int holds, promoted to int ([conv.prom]/5:
+  `unsigned a : 4`, `b.a - 8 < 0`), one of a wider type whose values unsigned int holds, to that; an enumeration's is not."
+  [e]
+  (let [t (abi/unq (:ty e)) w (when (and (= :field (:op e)) (integer? (:i e)) (:cls e)) (some-> (abi/cls (:cls e)) :fields (nth (:i e) nil) :bits))]
+    (if (and (integer? w) (abi/integral? t) (not (abi/enum? t)) (not= :bool (abi/bn t)))
+      (let [s (abi/signed? t) pt (cond (<= (long w) (if s 32 31)) abi/int* (= 32 (long w)) abi/uint* :else nil)]
+        (if (and pt (not= pt (promote-type t))) (convert-scalar (rv e) pt false) e))
+      e)))
+
 (defn- arith-binop [o l r]
   (let [l (rv l) r (rv r)
         lv (abi/unq (:ty l)) rv' (abi/unq (:ty r))]
@@ -13796,7 +13807,7 @@
   "The built-in three-way comparison ([expr.spaceship]): the operands' common type, its category's class prvalue
   ({:op :cmp3}, the code generator's -1, 0, 1 or partial_ordering's unordered 2)."
   [l r]
-  (let [a (rv l) b (rv r) lt (:ty a) rt (:ty b)]
+  (let [a (rv (bf-operand l)) b (rv (bf-operand r)) lt (:ty a) rt (:ty b)]
     (cond
       (and (abi/arith? lt) (abi/arith? rt))
       (let [ct (arith-common lt rt)]
@@ -13806,7 +13817,7 @@
       :else (fail :operator "<=> of " (pr-str lt) " and " (pr-str rt)))))
 
 (defn- builtin-binop [o l r]
-  (let [lt (:ty (rv l)) rt (:ty (rv r))]
+  (let [l (bf-operand l) r (bf-operand r) lt (:ty (rv l)) rt (:ty (rv r))]
     ;; (cpp-read-indep, the checker: [expr.eq]/2-4 and [expr.arith.conv]: std::nullptr_t takes part in no arithmetic, and is
     ;; compared for equality only with a pointer, a pointer to member, another std::nullptr_t or a null pointer constant: GCC's
     ;; "invalid operands of types 'int' and 'std::nullptr_t' to binary 'operator=='", cpp0x/nullptr07.C, nullptr10.C)
@@ -14051,10 +14062,10 @@
   (when (and (checking?) (#{:xv :pr} (:cat l)) (some? (:ty l)) (not (abi/class? (abi/unq (:ty l)))))
     (fail :assign "assignment to an rvalue (a compound assignment's)"))
   (cx-read-only! l nil ctx)
-  (let [lt (abi/unq (:ty l)) r (rv r)]
+  (let [lt (abi/unq (:ty l)) r (rv (bf-operand r))]
     (if (abi/ptr? lt)
       {:op :cassign :o o :l l :r (convert-scalar r abi/long* false) :ct lt :ty (:ty l) :cat :lv :ptr true}
-      (let [ct (if (#{"<<" ">>"} o) (promote-type lt) (arith-common lt (:ty r)))]
+      (let [lp (:ty (bf-operand l)) ct (if (#{"<<" ">>"} o) (promote-type lp) (arith-common lp (:ty r)))]
         {:op :cassign :o o :l l :r (convert-scalar r (if (#{"<<" ">>"} o) ct ct) false) :ct ct :ty (:ty l) :cat :lv}))))
 
 (defn- cx-reinterpret-cast?
@@ -17110,7 +17121,7 @@
                 _ (when (and (checking?) ca cb (not= ca cb) (not (abi/derived-from? ca cb)) (not (abi/derived-from? cb ca)))
                     (fail :conversion "cannot convert between distinct pointer types implicitly (conditional expression between distinct pointer types lacks a cast)"))
                 t (cond (= (abi/unq (:ty a)) (abi/unq (:ty b))) (abi/unq (:ty a))
-                        (and (abi/arith? (:ty a)) (abi/arith? (:ty b))) (arith-common (:ty a) (:ty b))
+                        (and (abi/arith? (:ty a)) (abi/arith? (:ty b))) (arith-common (:ty (bf-operand a)) (:ty (bf-operand b)))
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? ca cb)) (cvp (:ty b) (:ty a))
                         (and (checking?) ca cb (not= ca cb) (abi/derived-from? cb ca)) (cvp (:ty a) (:ty b))
                         ;; (cpp-sema-ovl, the checker: [expr.type]/4.4, a pointer to noexcept function and one to the function
@@ -17522,7 +17533,9 @@
     ;; (cpp-read-indep, the checker: a wide or UTF character literal of its own type, [lex.ccon]/3-6 -- wchar_t, char8_t, char16_t
     ;; or char32_t -- so L'\0' is no integer literal and no null pointer constant since C++11, cpp0x/nullptr37.C; the code
     ;; generator's int kept)
-    "CharacterLiteral" {:op :int :v (long (:value n))
+    ;; (fault-classes-1223: the dump's value is the 32 bits without a sign: a char's, an int's and a wchar_t's has one, '\xff' -1)
+    "CharacterLiteral" {:op :int :v (let [v (long (:value n))]
+                                      (case (get-in n [:type :qualType] "char") "char" (long (unchecked-byte v)) ("int" "wchar_t") (long (unchecked-int v)) v))
                         :ty (let [qt (get-in n [:type :qualType] "char")]
                               (or (when (checking?) ({"wchar_t" (abi/b :wchar) "char8_t" (abi/b :char8) "char16_t" (abi/b :char16) "char32_t" (abi/b :char32)} qt))
                                   (int-type-of qt)))
@@ -17984,7 +17997,7 @@
                     (abi/arith? t) (cond (= o "__real") e (abi/floating? t) {:op :float :v 0.0 :ty t :cat :pr} :else {:op :int :v 0 :ty t :cat :pr})
                     :else (fail :operator "unary " o)))
             "__extension__" e
-            ("-" "+" "~") (let [r (rv e) pt (promote-type (:ty r))]
+            ("-" "+" "~") (let [r (rv (bf-operand e)) pt (promote-type (:ty r))]
                             ;; (cpp-diag-b, 2026-11-22: [expr.unary.op]/7-10: unary + takes an arithmetic, unscoped enumeration or
                             ;; pointer operand, unary - an arithmetic or unscoped enumeration one, ~ an integral or unscoped
                             ;; enumeration one: GCC's "wrong type argument to unary minus", "to bit-complement")
@@ -20605,6 +20618,7 @@
                        _ (when (and (checking?) (abi/class? (abi/unq (:ty e))) (empty? (conv-tmpls (class-id (:ty e))))
                                     (every? #(let [g (fnd %)] (and (:explicit g) (:explicit-sure g))) (conv-fns (class-id (:ty e)))))
                            (fail :decomp "switch quantity not an integer"))
+                       e (bf-operand e)
                        pt (promote-type (:ty e))]
                    {:s :block :items (vec (concat (when init [(stmt c init)])
                                                   [{:s :switch :e (convert-scalar e pt false) :ty pt :body (stmt (block-ctx c) (second ks))}]))})
