@@ -32932,3 +32932,188 @@ Decisions, built as recommended, not ruled: **CD-1** the oracle is gcc at three 
 generator's; **CD-2** the kept set is text and not seeds, since a change of the generator changes a seed's program; **CD-3** the
 wide run is no step of any tier; **CD-4** an element's address by an index that is no constant below the length is printed by c2r as an
 offset from the first element's, for every such index: whether one can reach the length is not asked.
+
+## 51. Random class files against HotSpot (class-diff-1223)
+
+The class files A10 (§49) evaluates come from javac, b2j's fixtures and the frozen jar: shapes a compiler writes. The JVMS allows
+much more, and a verifier-correct class file nobody wrote is where a lowering's assumption breaks. class-diff writes such files at
+random, runs them on the core (A10, and A4's round trip of each file, §43) and holds every row to HotSpot's (java 26 on the main
+host). As in wasm-diff, the generator keeps the types itself and its own check comes first, every family has a planted fault, a
+shrinker cuts a program to the statement that differs, and the judge throws nothing away.
+
+### 51.1 The generator and its own check
+
+`arbace.kernel.classdiff` (ours): a family and a seed give one program, byte for byte (splitmix64, each node of the program its
+own seed, its parent's and its number, so that a node made a leaf changes no other choice). A program is a class `CdFAMILY_SEED`
+(major 70; the frames made by repr/jvm, `arbace.repr.jvm.frames`) whose `static String run()` calls one method a statement, each
+in a range of its own; a statement writes one row ended by `|`: its value (an int or a long as it is, a float or a double by its
+bits, so a NaN's payload is no difference; a string) or the class of the throwable that ended it, `!NAME` (and `/CAUSE`). A
+statement uses classes, fields and methods of its own, so it is independent of the others: the program cut to statements KEEP
+(`one FAMILY SEED DIR KEEP`, `text FAMILY SEED KEEP`) prints those rows in that order.
+
+The families (`families`): stack (values across branches and back edges, dup_x2 and its kin over long and double), flow
+(irreducible loops, goto webs, one local of several kinds by turns), exc (ranges nested, crossing, covering their own handler,
+entered in their middle, starting in the middle of an expression; a handler reached by falling in), switch (tableswitch and
+lookupswitch with shared targets and corner keys), invoke (default methods, diamonds, private interface methods, nestmates,
+invokespecial of a superclass's and a superinterface's method, hidden fields, the linkage errors), init (class initialization by
+each of its causes, and failing in one), mon (monitors on a path only), num (conversions, shifts and divisions at their corners;
+wide; the encodings no assembler chooses), const (ldc of every kind: numbers, strings, classes, method types and handles, dynamic
+constants), array (arrays of arrays), mix (all of them).
+
+The generator's own check comes first: it types the stack and the locals while it writes, checks each branch's and handler's
+state where it meets, and every program runs on the JVM crop's runner (`stand`: `arbace.lang.Bytecode`, defined, linked, verified
+and interpreted) before a round leaves; a class the runner's verifier refuses is the generator's fault. HotSpot's own word on it:
+a row of `VerifyError` or `ClassFormatError`, or a program that does not load, is counted as the generator's and fails the run.
+The shrinker (`shrink ROOT FAMILY SEED ROW`) cuts a statement's nodes to leaves one by one while the core's value differs from
+the runner's.
+
+### 51.2 The routes and the judge
+
+`arbace.kernel.classdiff-judge` (apart from the generator, so that a long run never loads a generator being changed). `core
+ROOT DIR LIST...` runs each program on the core (A10: `jvmeval/load-classes!`, then `run()`), A4's round trip of each class file
+before it (a line a file that does not pass, a line a method kept as repr/jvm's forms), and names each method A10 refuses by its
+family (`refused MAIN FAMILY ROW`): a refused statement's row is `!!refused FAMILY`, a program whose `run()` is refused is
+`!!refused F;...` whole.
+
+The judge (`judge ROOT WANT GOT LIST...`) holds the route's lines to HotSpot's, program by program and row by row. A fault: a
+program either side lacks, a line of either that is no program's (the route's A4 and refusal lines apart), a program twice, a
+crash (`!!`), a row that differs, an A4 failure. The reference has its own control (main's rule 5): a missing or empty
+reference, a line of no program's (an error the JVM printed) or a program it lacks fails by name; each run says how many lines and
+bytes of reference it compared, and none compared is a fault. A refusal by name is no fault, counted by family (whole programs
+and rows apart); a row equal only as the host reads HotSpot's value is **host-seed** (below), counted and never equal.
+
+**The host's readings.** Stage 0, the seed's executable, predates three things the checkout has: `Bytecode/error` makes
+NoSuchFieldError's superclass IncompatibleClassChangeError and BootstrapMethodError's LinkageError (§49.1, `host-error`), and its
+Klass.init gives a later use of a class whose initialization failed no cause (fault 2 below, cured in Compiler.ae, compiled into
+the executable). `host-readings` asks the host once (the error kinds by `host-error`; the cause by two class files of its own,
+`CdHostQ` whose initializer throws and `CdHostP` that uses it twice) and only under the seed they were found on
+(`arbace.kernel.jvmeval/host-seed-pin`, c8aea39087ca, one pin for both judges): a host that answers as the JVM does has no
+reading, another seed's pin has none, and a host-seed row is then a fault. The rows that must turn equal at the next seed are
+round 1's host-seed rows (§51.5).
+
+**The judge's controls** (`controls ROOT WANT GOT DIR LIST...`, and on every kept run): the run as it is passes, comparing lines;
+the reference missing, empty, printing another line, dropping a program, or with a program twice fails; the route changing a
+row, dropping a program, crashing, or refusing a program's row 0 (its other rows still compared) fails; the host answering yes
+(no reading) makes every host-seed row a fault; another seed's pin leaves no reading.
+
+### 51.3 The kept check
+
+`bin/core-kernel class-diff --kept` (the step `core-kernel-class-diff`, `:full`): test/core/kernel/class-diff-kept.ae, eleven
+programs of round 1, a family each, cut to the one or two statements that hold what the round found: each family's planted
+fault (§51.4), the host-seed rows (Cdinvoke_0's NoSuchFieldError, Cdinit_0's NoClassDefFoundError with its cause, Cdmix_0's
+BootstrapMethodError) and fault 1's row (Cdconst_2). The programs are text, repr/jvm's symbolic forms with their frames (the
+generator's `text`; CD-2: a change of the generator changes a seed's program), assembled by the check to the bytes the generator
+writes (all 25 class files compared). They run on the core and through A4, judged against class-diff-kept.hotspot under the
+host's readings, then the judge's controls on that run, then test/core/kernel/class-diff-klass-init.ae (fault 2's cure, read
+from Compiler.ae, §51.5). On stage 0: 11 programs, 8 pass, 3 host-seed (3 rows), every control as it must be; 20 s on the
+loaded host (load 20, 34 s at 30). class-diff-kept.hotspot is round 1's HotSpot rows KEEP of each program, which the statements'
+independence makes theirs, and HotSpot's own line for these very files: java 26.0.2.1 on the main host, -Xverify:all and -Xint,
+printed it byte for byte (2026-12-23; q, data/class-diff-1223/for-vm/kept1/ at 1778e4a16f).
+
+### 51.4 The planted faults
+
+`bin/core-kernel class-diff --planted` (the step `core-kernel-class-diff-planted`, `:full`): for each family a negative control
+of A10's (test/core/kernel/class-diff-planted.edn) runs on its kept program alone, a process each (`ARBACE_CORE_CONTROL` is read
+as the namespaces load), and each row listed must be a fault and none a crash; every family of the kept file has one; and the
+check without a control must fail. Found by round 1's exploration, seeds 0 to 11 of each family under each control that touches
+it:
+
+| family | control | what it breaks |
+|---|---|---|
+| stack, flow, mix | `jvm-stack-map` | an int block argument checked as a float: a wrong stack-map type |
+| exc | `jvm-range` | a range one block short |
+| switch | `jvm-switch-default` | `jvm.switch`'s default dropped |
+| invoke | `jvm-link` | the linkage checks of a call's and a field's instruction left out |
+| init | `klass:defaults` | javaklass: an interface's non-abstract methods not noted, so a class's initialization skips the superinterfaces that declare them (JVMS 5.5 step 7) |
+| mon | `jvm-monitor-exit` | `monitor-exit` skipped on the exceptional edge |
+| num | `jvm-i2b` | i2b shifting by 16, as i2s |
+| const | `jvm-class-missing` | fault 1 again: a class literal of a class no loader defines taken as known |
+| array | `jvm-bool-narrow` | a boolean narrowed by any bit, not the low one |
+
+Not caught by their families in those seeds: `jvm-range` by flow, `jvm-catch-order` by exc, `jvm-sync-exit` by mon, `jvm-negzero`
+by num (and `jvm-i2c` there only once, Cdnum_3), `jvm-i2b` and `jvm-i2c` by array and mix, `klass:forname` by init (the
+programs' Class.forName goes through A10's own call, not the host's `ClassInfo.Init`).
+
+### 51.5 Round 1 (the 3,300)
+
+Seeds 0 to 299 of each family, written at ac567d6e4d (q's for-main class-diff/round1, its README and SHA256SUMS). HotSpot's side:
+java 26 on the main host, `-Xverify:all`, status 0, hotspot.err empty, 3300 lines, none a `VerifyError` or `ClassFormatError`;
+the same run with `-Xint` gave the same lines byte for byte (the reference's own control). The core's side: stage 0
+(c8aea39087ca), three families at a time under heavy-lock, 12:13 to 15:15 UTC (2026-12-23) on the loaded host (flow the
+slowest, 102 min; num 11); jvmeval.ae as the checkout had it at each family's start (CF-8): init, invoke and mix c772b2e53aa8
+(49c5ecef54's lowering, before the control jvm-class-missing's entry), the others ba34f3a8e5ae (f9d1439340's); corejrt.ae
+1029e0fd84ee throughout.
+
+The judge on all eleven: 3300 programs, 3300 lines of reference compared (830730 bytes); 2670 pass, 0 faulty, 0 crashed, 0
+missing, 0 the generator's, 0 of the reference; 469 rows refused by name; 630 programs host-seed (923 rows); A4: 0 failed, 469
+methods kept. Its twelve controls on the whole round as they must be (the host answering yes: the 923 host-seed rows faults).
+
+| family | programs | pass | host-seed (programs, rows) | faulty | rows A10 refuses (`kept`) | A4: methods kept |
+|---|---|---|---|---|---|---|
+| array | 300 | 300 | 0 | 0 | 0 | 0 |
+| const | 300 | 150 | 150, 215 | 0 | 0 | 0 |
+| exc | 300 | 300 | 0 | 0 | 391 | 391 (200 row-order, 191 crossing) |
+| flow | 300 | 300 | 0 | 0 | 0 | 0 |
+| init | 300 | 66 | 234, 400 | 0 | 0 | 0 |
+| invoke | 300 | 185 | 115, 139 | 0 | 0 | 0 |
+| mix | 300 | 169 | 131, 169 | 0 | 78 | 78 (47 row-order, 31 crossing) |
+| mon | 300 | 300 | 0 | 0 | 0 | 0 |
+| num | 300 | 300 | 0 | 0 | 0 | 0 |
+| stack | 300 | 300 | 0 | 0 | 0 | 0 |
+| switch | 300 | 300 | 0 | 0 | 0 | 0 |
+| all | 3300 | 2670 | 630, 923 | 0 | 469 | 469 |
+
+**Fault 1** (138 rows of round 1 before its cure): an `ldc` of a class no loader defines was lowered to `core.const :class`,
+whose evaluation threw interp's "Class not found" as arbace.lang.ExceptionInfo where HotSpot throws NoClassDefFoundError (its cause
+ClassNotFoundException). Cured in A10's lowering (49c5ecef54, ruling 3): a class literal is a constant only when the lowering knows
+the class, any other is resolved at the `ldc`'s run through the caller's loader, once. Its fixture is linkage-edges' row noClass,
+its control `jvm-class-missing` (§49.3).
+
+**Fault 2** (691 rows of round 1 before its cure): a later use of a class whose initialization failed threw
+NoClassDefFoundError with no cause; HotSpot's cause is an ExceptionInInitializerError "Exception C: M [in thread "T"]" carrying the
+failure's stack trace. Cured in Compiler.ae's Klass (f2bfe567f2, cure (A)): `init` keeps `failureError`'s error and `couldNot`
+gives it as the cause; held by test/core/kernel/class-diff-klass-init.ae on the Java forms' interpreter. Interpreted gives
+HotSpot's cause, compiled the raw exception, cured by jrt-init-cause-1223 (jrt's ClassInit.Run, go/arbace/jrt/class.ae, which the
+compiled road's class initialization runs). Klass is compiled into the executable, so stage 0 shows the cure at the next seed only.
+
+**The rows that must turn equal at the next seed** (host-seed, by reading; the judge prints each by name): 487
+NoClassDefFoundError without its cause (init 400, mix 87), 264 BootstrapMethodError (const 215, mix 49), 172 NoSuchFieldError
+(invoke 139, mix 33). Under a seed other than c8aea39087ca there is no reading, and each is then a fault until it is equal.
+
+**A10's refusals**: one family, `kept`, 469 rows (exc 391, mix 78; no program refused whole): the
+methods A4 keeps as repr/jvm's forms because their exception table has no block form (`arbace.kernel.jvm/groups-of`): two
+ranges that cross (222), or a row of an outer range standing before a row of a range inside it (247), where the outer
+catches first. The one worth curing, both at once: cut the code at every range's ends into intervals, each with the rows that
+cover it in the table's order (HotSpot's rule: the first row whose range holds the pc and whose class matches), one handler list a
+block, no nesting asked; class files of other compilers and of the JDK's own tests (jvm.ae's kept fixtures `interleaved`,
+`outer-inner-outer`, `lateinner`) have such tables. Main's ruling (2026-12-23): the cure is a branch of its own,
+class-kept-1223, after this one; it keeps a handler that covers itself (javac writes such rows for finally) and copies no code
+for a method of many ranges, only its tables; its rows jvm.ae's kept fixtures first, then these 469 as the judge (exc and mix
+alone). Until then a kept method is refused by name, and nothing waits on it.
+
+Planted faults (§51.4) and the kept check (§51.3) were made from this round; each family stops at its 300: none has a fault
+left.
+
+### 51.6 Decisions (built as recommended, not ruled)
+
+The rulings (main's, 2026-12-23) are named where they apply: rule 5 (the reference's own control), ruling 2 (a host's stand-in
+is no equality: host-seed), ruling 3 (fault 1's cure), cure (A) of fault 2 in Compiler.ae, and the two `:full` steps. What no
+ruling covered was built as recommended:
+
+- **CF-1** The generator's own check is the JVM crop's runner (`arbace.lang.Bytecode`: define, link, verify, interpret), not a
+  verifier of class-diff's own: it is the checkout's, it runs where the core runs, and HotSpot's `VerifyError` or
+  `ClassFormatError` on a program the runner passed is still counted the generator's and fails the round.
+- **CF-2** A row holds a throwable's class and its cause's class, never a message: HotSpot's messages are its own text (fault
+  2's "Could not initialize class X" is held by class-diff-klass-init.ae, not by the rows).
+- **CF-3** A4's round trip runs on every class file of every program; a file it fails is a fault, a method it keeps as repr/jvm's
+  forms (an exception table it does not read back as blocks) is counted (`kept`), as A10 refuses the same methods by the family
+  `kept`.
+- **CF-4** The kept programs are text (the generator's `text` cut by KEEP), assembled by the check and compared to the generator's
+  bytes: a change of the generator that moves a seed's program fails the kept check by name rather than changing what it holds.
+- **CF-5** The host's readings hold under one pin, jvmeval's `host-seed-pin`, for both judges (class-diff's and jvm-eval's).
+- **CF-6** A planted fault is one of A10's own negative controls, chosen per family on its kept program by round 1's exploration
+  (§51.4), not a fault class-diff plants in its own code: the controls are what a family can catch.
+- **CF-7** The judge's control "the route refuses row 0" (its other rows still compared) stays, because round 1 had that hole
+  (Cdexc_1, 5021fed679).
+- **CF-8** Round 1's core run read jvmeval.ae as the checkout had it at each family's start: init, invoke and mix before
+  f9d1439340's judge-only change, the others after it (§51.5); the lowering is the same in both.
