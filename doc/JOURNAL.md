@@ -1284,3 +1284,11 @@ At the landing: `bin/core-kernel cfacts` on the merged tree, amd64, ok (00:42); 
 **Named limits:** E0530 over two differing globs stays silent when the first glob reaches its static through another import, a macro's text, a derive or an item with an attribute; a library file built alone keeps globs without visibility.
 
 At the landing: host-compile-check of the five changed namespaces on the Mac, 60 sources, 0 failed (00:43); `bin/rust-front essential` here, amd64, passed (00:26).
+
+## 2026-12-23 01:04 UTC: cr8-hstypes-1222 lands: every interface type crosses Haskell's edge
+
+**cr8-hstypes-1222** (8de86a78a; doc/core/SPEC.md §36.28 to §36.30, decisions CR8-H13 to CR8-H18, built as recommended). A program of several languages in one unit is typed at its seams (§36.2); cr8-types-1222 had given Scheme, OCaml, JavaScript and Python u64, f32, char, options, results, enums, records, several results and handles inside them, while Haskell's edge still refused each by name. It takes them all now, by classes of its own (Maybe, Either, Word64, Float, Char, records and enums by an instance), and Haskell's counters go into the other languages' lists, options and records, are lent back and dropped.
+
+Reviewed by a non-author: the edge had called two values over one unchanging field one object, which GHC may turn into two or one as it likes; only what holds something mutable (an IORef, an MVar, a TVar) is one object now, and the SPEC says why. An enum's index and a result's tag are held to their range where they are lifted. Eleven new mutants, all caught, seven of them by the two new runtime controls alone.
+
+At the landing, amd64, on the tree merged with mc-bound-js-1222: `bin/core-kernel bound` 123 judged, 0 failed; bound-sample duo, trio, quartet and quintet, every case held, every control refused; bound-build --compiled and bound-sample compiled the same (00:58), JavaScript's compiled side among them. Owed to arm64: this tip there.
