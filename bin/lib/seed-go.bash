@@ -300,13 +300,12 @@ seed_go_make() {
   printedby="bin/arbace-go --build: j2g and repr/go on the host executable"
   [ -s "$dir/printed-by" ] && printedby=$(cat "$dir/printed-by")
   t=$(mktemp -d "$root/.tmp/seed-go-make.XXXXXX") || return 1
-  mkdir -p "$t/$seed_go_top/overlay"
-  cp -r "$mod" "$t/$seed_go_top/mod"
-  # the image is not carried (SA3): the executable built from the seed prepares it
-  : > "$t/$seed_go_top/mod/cmd/arbace/image.bin"
-  cp -r "$rt" "$t/$seed_go_top/overlay/runtime"
-  cp -r "$(dirname "$ovl")/reflect" "$t/$seed_go_top/overlay/reflect"
-  cp "$nss" "$t/$seed_go_top/namespaces.txt"
+  # every copy is checked (seed-audit-1223): SEED.edn counts the files of the copy, so a cut one was packed and pinned as whole.
+  # The image is not carried (SA3): the executable built from the seed prepares it
+  { mkdir -p "$t/$seed_go_top/overlay" && cp -r "$mod" "$t/$seed_go_top/mod" && : > "$t/$seed_go_top/mod/cmd/arbace/image.bin" \
+      && cp -r "$rt" "$t/$seed_go_top/overlay/runtime" && cp -r "$(dirname "$ovl")/reflect" "$t/$seed_go_top/overlay/reflect" \
+      && cp "$nss" "$t/$seed_go_top/namespaces.txt"; } \
+    || { rm -rf "$t"; echo "bin/seed: --make: the build could not be copied whole: nothing packed" >&2; return 1; }
   files=$(find "$t/$seed_go_top" -type f | wc -l)
   bytes=$(find "$t/$seed_go_top" -type f -printf '%s\n' | awk '{s+=$1} END {print s}')
   cat > "$t/$seed_go_top/SEED.edn" <<EOF
@@ -334,7 +333,7 @@ seed_go_make() {
 EOF
   mkdir -p "$(dirname "$archive")"
   seed_go_tar "$t" | xz -9e -T1 -c > "$archive.new" || { rm -rf "$t"; return 1; }
-  mv -f "$archive.new" "$archive"
+  mv -f "$archive.new" "$archive" || { rm -rf "$t"; return 1; }
   rm -rf "$t"
   echo "bin/seed: $archive ($(stat -c %s "$archive") bytes, $((files + 1)) files, $bytes bytes unpacked; SHA-256 $(sha256sum "$archive" | cut -d' ' -f1))"
 }
@@ -386,7 +385,8 @@ seed_go_build() {
     GOGC=${GOGC:-400} ARBACE_PREPARE=$image "$exe0" "$out/prepare.ae" > "$out/prepare.log" 2>&1 \
       || { tail -20 "$out/prepare.log" >&2; echo "bin/seed: prepare failed ($out/prepare.log)" >&2; return 1; }
     [ -s "$image" ] || { echo "bin/seed: prepare wrote no image ($out/prepare.log)" >&2; return 1; }
-    ! grep '^image:' "$out/prepare.log" >&2
+    # a namespace not prepared is an incomplete stage 0 (seed-audit-1223, as bin/arbace-go's prepare refuses it): never pinned
+    ! grep '^image:' "$out/prepare.log" >&2 || { echo "bin/seed: prepare failed: a namespace not prepared ($out/prepare.log)" >&2; return 1; }
     rm -rf "$out/prepare"
   fi
   for a in "$@"; do

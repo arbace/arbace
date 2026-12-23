@@ -4,6 +4,7 @@
 #   refuses a G3 the fixpoint did not vouch for (no fixpoint.edn, or one of another version or executable) when it
 #   writes the committed seed, and packs it into another archive with a warning;
 #   refuses a checkout that is not clean (an untracked file, a modified one) or not a git checkout;
+#   refuses a build it cannot copy whole (seed-audit-1223: a cut copy was packed, counted from itself, and pinned);
 #   packs the same tar from a setgid .tmp (directories' special bits cleared);
 # bin/arbace-go's fixpoint (extracted, its build stubbed) writes g3's printed-by and fixpoint.edn only when G2 = G3; and
 # bin/lib/version.bash's arbace_version abbreviates the describe to 12 and honours ARBACE_VERSION only for its commit,
@@ -81,6 +82,23 @@ rm "$P/doc/extra.md"; echo more >> "$P/doc/n.md"
 make && bad "--make on a modified file outside the runtime" || { grep -q 'not clean' "$T/make.log" && ok "a modified file outside the runtime refused as not clean" || bad "refused for another reason: $(tail -2 "$T/make.log")"; }
 git -C "$P" checkout -q doc/n.md
 
+# seed-audit-1223: each copy into the archive's tree that fails (a full disk: cp's shim fails on that one, the others run) packs and
+# pins nothing; until then the cut tree was packed with :files counted from itself, pinned, exit 0
+mkdir -p "$T/shim"
+for part in "/mod /mod" "runtime /overlay/runtime" "reflect /overlay/reflect" "namespaces.txt /namespaces.txt"; do
+  set -- $part
+  printf '#!/bin/bash\ncase "${*: -1}" in */arbace-seed-go%s) echo "cp: No space left on device" >&2; exit 1 ;; esac\nexec /bin/cp "$@"\n' "$2" > "$T/shim/cp"; chmod +x "$T/shim/cp"
+  if (PATH=$T/shim:$PATH; make) || [ -e "$P/seed/arbace-seed-go.tar.xz.sha256" ] || ! grep -q 'could not be copied whole' "$T/make.log"; then
+    bad "a failed copy of $2 packed: $(tail -c 300 "$T/make.log" | tr '\n' ' '); its files: $(xz -dc "$T"/cache/*.tar.xz 2>&1 | tar -tf - 2>&1 | tr '\n' ' ')"
+  else ok "a failed copy of $2: nothing packed or pinned"; fi
+  rm -rf "$T/cache"; git -C "$P" clean -qfd seed
+done
+
+# seed-audit-1223: a pin that cannot be written (a directory in its place, which git status does not list) fails --make
+mkdir "$P/seed/arbace-seed-go.tar.xz.sha256"
+make && bad "--make passed with its pin not written: $(grep -c 'pinned in' "$T/make.log") line says it is" || { grep -q 'pin or its places could not be written' "$T/make.log" && ok "a pin that cannot be written: refused" || bad "refused for another reason: $(tail -2 "$T/make.log")"; }
+rmdir "$P/seed/arbace-seed-go.tar.xz.sha256"; rm -rf "$T/cache"; git -C "$P" clean -qfd seed
+
 # a vouched G3 of a clean checkout: the seed to pin (GG1): packed into the cache by its SHA-256, pinned, its places written, the
 # publishing printed and not run
 sha=
@@ -110,13 +128,14 @@ printf 'target/\n' > "$F/.gitignore"
 git -C "$F" init -q && git -C "$F" add -A && git -C "$F" -c user.name=t -c user.email=t@t commit -qm fp || bad "git of the fixpoint's checkout"
 sed -n '/^fixpoint() {/,/^}/p' "$src/bin/arbace-go" > "$T/fixpoint.bash"
 grep -q '^fixpoint() {' "$T/fixpoint.bash" || bad "no fixpoint() in $src/bin/arbace-go"
-fp_run() { # SAME: G3 the same as G2 (1) or not (0), LATE (1): a file appears in the checkout while the builds run, (2): the untracked bin/lib/extra.bash goes; prints g3's files after the run
+fp_run() { # SAME: G3 the same as G2 (1) or not (0), LATE (3): the checkout moves to another commit; (1): a file appears in the checkout while the builds run, (2): the untracked bin/lib/extra.bash goes; prints g3's files after the run
   (root=$F discard=$T/discard same=$1 late=${2:-0}
    host_arch() { echo amd64; }; gate_key() { echo k; }; since() { echo 0s; }
    arbace_version() { echo '{:describe "x" :commit "c" :dirty false :runtime "r"}'; }
    build() { mkdir -p "$dir/amd64" "$dir/j2g"; echo r > "$dir/j2g/report.edn"
              case $dir in */g3) [ "$same" = 1 ] && echo g > "$dir/amd64/arbace" || echo g3 > "$dir/amd64/arbace" ;; *) echo g > "$dir/amd64/arbace" ;; esac
              [ "$late" = 1 ] && echo x > "$F/late.txt"; [ "$late" = 2 ] && rm -f "$F/bin/lib/extra.bash"
+             case $late$dir in 3*/g2) git -C "$F" -c user.name=t -c user.email=t@t commit -q --allow-empty -m moved ;; esac
              echo "bin/arbace-go --build: j2g and repr/go on the host executable" > "$dir/printed-by"; }
    . "$T/fixpoint.bash"; fixpoint > "$T/fp.log" 2>&1
    ls "$F/target/arbace-go/fixpoint/g3"; grep -c 'Go-hosted fixpoint' "$F/target/arbace-go/fixpoint/g3/printed-by")
@@ -140,6 +159,19 @@ rm "$F/bin/lib/extra.bash"
 # queue 139: a change made while the builds run (clean at the start, not at the end) vouches for nothing either
 out=$(fp_run 1 1 2>&1); rm -f "$F/late.txt"
 case $out in *fixpoint.edn*) bad "a fixpoint that held on a checkout changed during the builds wrote fixpoint.edn" ;; *) ok "a fixpoint that held on a checkout changed during the builds: no fixpoint.edn" ;; esac
+# seed-audit-1223: a commit during the builds: clean at both ends, but the version taken at the end is not the one G3 was built from
+out=$(fp_run 1 3 2>&1)
+case $out in *fixpoint.edn*) bad "a fixpoint whose checkout moved to another commit during the builds wrote fixpoint.edn" ;; *) ok "a fixpoint whose checkout moved to another commit during the builds: no fixpoint.edn" ;; esac
+grep -q 'HEAD moved during the builds' "$T/fp.log" && ok "the fixpoint says HEAD moved" || bad "no word of the moved HEAD: $(tail -1 "$T/fp.log")"
+out=$(fp_run 1 2>&1); case $out in *fixpoint.edn*) ok "the same fixpoint with HEAD still: vouched" ;; *) bad "the still checkout: $(tail -1 "$T/fp.log")" ;; esac
+
+# seed-audit-1223: --verify's comparison (its lines run as they stand, the archives fabricated): two archives that do not unpack
+# (a full disk) are no equal trees; its control, two that do
+sed -n '/xz -dc "$goseed" > "$TMPDIR\/seed-verify.a.tar"/,/^    rm -f "$TMPDIR\/seed-verify.a.tar"/p' "$src/bin/seed" > "$T/verify.bash"
+echo tree | xz -c > "$T/good.xz"; : > "$T/cut.xz"; printf 'not xz' > "$T/cut.xz"
+verify() { (TMPDIR=$T goseed=$1 again=$1 same=unset; wt_remove() { :; }; . "$T/verify.bash"; echo "same=$same") 2>&1; }
+[ "$(verify "$T/good.xz")" = same=0 ] && ok "--verify compares two archives that unpack" || bad "--verify's comparison: $(verify "$T/good.xz")"
+case $(verify "$T/cut.xz") in *same=0*) bad "--verify took two archives that do not unpack for the same tree" ;; *"nothing compared"*) ok "--verify: archives that do not unpack: nothing compared" ;; *) bad "--verify: $(verify "$T/cut.xz")" ;; esac
 
 [ "$fails" = 0 ] && { echo "PASS: seed-make-test"; exit 0; }
 echo "FAIL: seed-make-test ($fails)"; exit 1
