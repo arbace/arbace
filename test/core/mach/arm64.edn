@@ -464,7 +464,7 @@
   (row ["SYSxt"] [3 7 4 1 a] (let p (and u64 a -64)) (let z (wide u64 0))
         (st u128 p z) (st u128 (add u64 p 16) z) (st u128 (add u64 p 32) z) (st u128 (add u64 p 48) z))
   ;; FPCR read is 0, as Linux starts a program, while every write of it is refused by name: no lowered program can hold another value
-  ;; (CRS23-A8-B21, amending B7). The day MSR of FPCR is lowered, this row must read the cell
+  ;; (CRS23-A8-B22, amending B7). The day MSR of FPCR is lowered, this row must read the cell
   (row ["MRS"] [d 55840] (set d 0))
   (row ["MSR"] [55840 _] (refuse "FPCR: the default rounding mode alone"))
   ;; ---- floats (§47.2): FPCR as a program finds it; FPCR and FPSR are not read nor written
@@ -499,6 +499,12 @@
   (rows [F T] {"SCVTFUWSri" [f32 i32] "SCVTFUWDri" [f64 i32] "SCVTFUXSri" [f32 i64] "SCVTFUXDri" [f64 i64]
                "UCVTFUWSri" [f32 u32] "UCVTFUWDri" [f64 u32] "UCVTFUXSri" [f32 u64] "UCVTFUXDri" [f64 u64]} [d a]
         (set d (itof F T a)))
+  ;; the fixed-point forms (CRS23 rows-arm64: musl's decfloat): K fraction bits, 1 to the width. scvtf and ucvtf round the integer and
+  ;; then scale it by 2^-K, fcvtzs and fcvtzu scale by 2^K and then convert: a power of two scales a float exactly, so either order is the
+  ;; manual's one rounding (FixedToFP, FPToFixed); the power's bits: (BIAS -/+ K) above the M bits of the fraction
+  (rows [F T U b m] {"SCVTFSWSri" [f32 i32 u32 127 23] "SCVTFSWDri" [f64 i32 u64 1023 52] "SCVTFSXSri" [f32 i64 u32 127 23] "SCVTFSXDri" [f64 i64 u64 1023 52]
+                     "UCVTFSWSri" [f32 u32 u32 127 23] "UCVTFSWDri" [f64 u32 u64 1023 52] "UCVTFSXSri" [f32 u64 u32 127 23] "UCVTFSXDri" [f64 u64 u64 1023 52]}
+        [d a k] (set d (fmul F (itof F T a) (shl U (sub U b k) m))))
   (rows [F T hi lo mx mn] {"FCVTZSUWSr" [f32 i32 0x4f000000 0xcf000000 0x7fffffff -0x80000000]
                            "FCVTZSUWDr" [f64 i32 0x41e0000000000000 -0x3e20000000000000 0x7fffffff -0x80000000]
                            "FCVTZSUXSr" [f32 i64 0x5f000000 0xdf000000 0x7fffffffffffffff -0x8000000000000000]
@@ -508,6 +514,15 @@
                            "FCVTZUUXSr" [f32 u64 0x5f800000 0xbf800000 -1 0]
                            "FCVTZUUXDr" [f64 u64 0x43f0000000000000 -0x4010000000000000 -1 0]} [d a]
         (set d (to-int F T a hi lo mx mn)))
+  (rows [F T U b m hi lo mx mn] {"FCVTZSSWSri" [f32 i32 u32 127 23 0x4f000000 0xcf000000 0x7fffffff -0x80000000]
+                                 "FCVTZSSWDri" [f64 i32 u64 1023 52 0x41e0000000000000 -0x3e20000000000000 0x7fffffff -0x80000000]
+                                 "FCVTZSSXSri" [f32 i64 u32 127 23 0x5f000000 0xdf000000 0x7fffffffffffffff -0x8000000000000000]
+                                 "FCVTZSSXDri" [f64 i64 u64 1023 52 0x43e0000000000000 -0x3c20000000000000 0x7fffffffffffffff -0x8000000000000000]
+                                 "FCVTZUSWSri" [f32 u32 u32 127 23 0x4f800000 0xbf800000 0xffffffff 0]
+                                 "FCVTZUSWDri" [f64 u32 u64 1023 52 0x41f0000000000000 -0x4010000000000000 0xffffffff 0]
+                                 "FCVTZUSXSri" [f32 u64 u32 127 23 0x5f800000 0xbf800000 -1 0]
+                                 "FCVTZUSXDri" [f64 u64 u64 1023 52 0x43f0000000000000 -0x4010000000000000 -1 0]} [d a k]
+        (set d (to-int F T (fmul F a (shl U (add U b k) m)) hi lo mx mn)))
   ;; fcvtas: to the nearest, ties away from zero (FPRounding_TIEAWAY), then as fcvtzs (CRS23 rows-arm64: lround and its kin)
   (rows [F U T hi lo mx mn] {"FCVTASUWSr" [f32 u32 i32 0x4f000000 0xcf000000 0x7fffffff -0x80000000]
                              "FCVTASUWDr" [f64 u64 i32 0x41e0000000000000 -0x3e20000000000000 0x7fffffff -0x80000000]
@@ -549,7 +564,9 @@
         (let p (add u64 b (mul u64 k n))) (st T p v) (st T (add u64 p n) x) (set w p))
   (rows [T n] {"STPSpost" [u32 4] "STPDpost" [u64 8]} [w v x b k] (sp-base b) (st T b v) (st T (add u64 b n) x) (set w (add u64 b (mul u64 k n))))
 
-  (row ["MRS"] [_ 55841] (refuse "FPSR: no exception flags are held"))
+  ;; FPSR read: no flags are held, so its value is none (`undef`): a function that reads it, returns it to a caller that does or calls one
+  ;; that does is refused; where it is dead it lowers to nothing (libgcc's __sfp_handle_exceptions reads it only to wait; CRS23-A8-B23)
+  (row ["MRS"] [d 55841] (undef d))
   (row ["MSR"] [55841 _] (refuse "FPSR: no exception flags are held"))
   (row ["SVC"] [_] (refuse "a system call"))
   (row ["BRK"] [_] (trap 1 "a breakpoint"))

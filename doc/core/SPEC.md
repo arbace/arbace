@@ -30518,10 +30518,11 @@ it; a register its record by name).
   | LDXRH | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 135 |
   | LDAXRW | 0 | 0 | 0 | 0 | 0 | 0 | 135 | 135 |
   | LDXRX, STXRX, LDARX, CASX | 0 | 0 | 0 | 0 | 0 | 135 | 135 | 135 |
-- **Refused by name**: `svc`, MSR of FPCR and FPSR, and MRS of FPSR (the default rounding mode alone, no exception flags: §45's rule
-  for all three sets). **MRS of FPCR reads 0** (CRS23-A8-B21, §47.9): as long as every MSR of FPCR is refused by name, no lowered program
+- **Refused by name**: `svc`, and MSR of FPCR and FPSR (the default rounding mode alone, no exception flags: §45's rule
+  for all three sets). **MRS of FPCR reads 0** (CRS23-A8-B22, §47.9): as long as every MSR of FPCR is refused by name, no lowered program
   can hold another value than the 0 Linux starts it with; the day MSR of FPCR is lowered, that row must read the cell. A system register
-  other than NZCV, TPIDR_EL0, DCZID_EL0 and FPCR has no row, so it is refused.
+  other than NZCV, TPIDR_EL0, DCZID_EL0, FPCR and FPSR has no row, so it is refused. **MRS of FPSR is `undef`** (CRS23-A8-B23,
+  §47.9): a function that reads its value, or leaves it to a reader, is refused by name; where nothing reads it, it lowers to nothing.
 
 ### 47.2 How the rows read
 
@@ -30622,7 +30623,7 @@ host, 2.1 GiB).
 | CRS23-A8-B4 | X28 reserved by the judge, never an operand | saving a register through memory addressed by an absolute address | arm64 has no absolute addressing; every record is still judged with the 30 others |
 | CRS23-A8-B5 | the exclusive pairs are checked by the table's check but not run (**superseded by A8b, §47.7**: `run` holds one thread's reservation and the pairs are judged) | a reservation in `run` | one thread's states cannot show what a reservation does; their judge is a program's (a lock's loop), after the units of §40's cure |
 | CRS23-A8-B6 | FEAT_CSSC's abs, cnt, ctz, smax and the rest have no rows | rows judged by a64i alone | this host's processor lacks CSSC, and the judge is the hardware |
-| CRS23-A8-B7 | the floats with FPCR as a program finds it: to nearest even, subnormals kept, a NaN operand propagated (DN 0); FPCR and FPSR refused by name, no flags (`exc` unused) (**amended by B21, §47.9**: MRS of FPCR reads 0) | FPCR's fields as cells | main's rule for the three sets; a program that sets FPCR is refused where it does |
+| CRS23-A8-B7 | the floats with FPCR as a program finds it: to nearest even, subnormals kept, a NaN operand propagated (DN 0); FPCR and FPSR refused by name, no flags (`exc` unused) (**amended by B22, §47.9**: MRS of FPCR reads 0) | FPCR's fields as cells | main's rule for the three sets; a program that sets FPCR is refused where it does |
 | CRS23-A8-B8 | frint's directed modes written with `rint` and exact sums (`floor`, `trunc`, `away` in the table's definitions) | float words of A8's own | A8 defines no float word; below 2^52 (2^23) where they differ the sums are exact |
 | CRS23-A8-B9 | fcmpe as fcmp | a row that raises on a quiet NaN | no flags are held, so the two leave the same state |
 | CRS23-A8-B10 | Q0 to Q31 whole are cells, D and S views of them that clear the rest | D cells alone | a scalar write clears bits 64 to 127, and the judge sees all 128 |
@@ -30683,7 +30684,7 @@ name (as `asm-arm64-meaning` does), and on this one the processor runs the same 
   - Failing first: without the arm the run ends with 132, "a jump to an address that is no function's at 0x0". The ldrh table's -2
     read without the add's sign (0xfffe) ended the same way. The control is `:differences-unread`, the same mutant as amd64's.
 - **Refused by name**: Z read after a call (`mach-arm64-flags.s`: "Bcc ... reads Z, which may have no defined value there"; no calling
-  convention is taken for granted), FPCR written beside a read (`mach-arm64-fpcr-set.s`, since CRS23-A8-B21; `mach-arm64-fpcr.s` reads 0 and
+  convention is taken for granted), FPCR written beside a read (`mach-arm64-fpcr-set.s`, since CRS23-A8-B22; `mach-arm64-fpcr.s` reads 0 and
   passes, exit 7), and `dc civac` (`mach-arm64-cache.s`: "SYSxt has
   no row for the operands [3 7 14 1 X0]").
 - **Controls**, each found where it names: a number changed in the unit (`ubfx`'s, "fields x9"), a W write that keeps the upper half
@@ -30975,6 +30976,9 @@ counted by the record that refused first, were all vector moves, FPCR and a few 
 - **SHLd and SHLv2i32_shift**; **REV32v16i8**, the bytes of each word in both halves.
 - **FCVTAS** (W and X from S and D): the nearest integer, ties away from zero (`away`, FRINTA's), then the saturation and the NaN's 0
   of FCVTZS.
+- **The fixed-point forms** (scvtf, ucvtf, fcvtzs and fcvtzu with a scale; musl's decfloat): K fraction bits, from 1 to the width. The
+  integer's float is scaled by 2^-K, or the float is scaled by 2^K before the conversion. A power of two scales a float exactly, so either
+  order is the manual's single rounding. That makes 16 records, judged at 1 4 1 with 0 differences.
 - **LDRBroW** loads a byte into B, the new view of 8 bits; **STRQroX** stores Q with the index shifted by 4.
 
 The judge draws the new operand types:
@@ -31004,7 +31008,42 @@ operation on long double, and every printf of %f, %e and %g goes through it. Its
 
 | | decision | instead of | why |
 |---|---|---|---|
-| CRS23-A8-B21 | MRS of FPCR is 0; MSR of FPCR stays refused. This amends B7, where both were refused | FPCR's fields as cells | while no write is lowered, 0 is the only value a program can find; the day MSR is lowered, the row reads the cell |
+| CRS23-A8-B22 | MRS of FPCR is 0; MSR of FPCR stays refused. This amends B7, where both were refused | FPCR's fields as cells | while no write is lowered, 0 is the only value a program can find; the day MSR is lowered, the row reads the cell |
+
+**`undef` and FPSR** (CRS23-A8-B23, main's word of 2026-12-23, built as recommended, not ruled by the user). `(undef CELL ...)` is a
+statement of the table's language. It says the cells hold no value after the instruction: the manual leaves them unpredictable, or the
+meaning keeps no state that could give one. amd64's flags have used it since A7. In the judge the processor's value of an `undef` cell
+is not compared, and in the flat dialect it writes nothing.
+
+MRS of FPSR is `(undef d)`: no flags are held, so the value it reads is none. A read of an undefined cell is refused by name, the same
+rule as for the flags, now over every cell (flat's `undefined-at`, which replaces `defined!`):
+- **Per function, a summary**, computed by one walk from two starts:
+  - from the flags alone: :undef, the cells that may be undefined at its returns;
+  - from every cell: :keeps, the cells it may leave as they came, and :read, the cells it may read before writing them.
+- **After a call**, a cell is undefined if it was undefined before and the callee may keep it, or if the callee may return it undefined.
+  A tail call gives the same to the function's own returns.
+- **At a call**, a cell undefined there that the callee may read is refused at the call.
+- **Recursion** is settled to its fixpoint (`settled`); a call through a register takes the union over its candidates.
+- **At the program's own entry**, only the flags are undefined, as before.
+- An `undef` counts as a write for liveness and for what a function may write, so a dead one is pruned and a live one is kept.
+
+libgcc's `__sfp_handle_exceptions` reads FPSR only to wait for the operation it raised, and lowers.
+
+Checks:
+- `mach-arm64-undef-dead.s` passes.
+- These are refused by name:
+  - `mach-arm64-undef-live.s`: FPSR returned to a caller that reads it;
+  - `mach-arm64-undef-onepath.s`: a callee that defines the cell on one path only;
+  - `mach-arm64-undef-cycle.s`: f and g call each other, and only the fixpoint finds the read.
+- Controls, each caught:
+  - `:undefined-unsummed`: the summary dropped, so the program runs with a wrong value ("not refused", each program judged by its own verdict);
+  - `:undefined-once`: the fixpoint cut after one round, "not refused".
+- Census (§47.9): 2,079 of 2,126 functions lowered, 26 refused in themselves and 21 in a callee. Its two new refusals by the rule are
+  real reads: fetestexcept reads FPSR's value, and fegetenv stores it.
+
+| | decision | instead of | why |
+|---|---|---|---|
+| CRS23-A8-B23 | MRS of FPSR is `undef`; reads of undefined cells refused across calls by per-function summaries | refusing every MRS of FPSR; taking the calling convention for granted | soft float reads FPSR only to wait; no calling convention is assumed (§47.5), so a value returned undefined is followed to its reader |
 
 The census's stubs: a symbol that the member lacks, reached by no branch or call relocation, is a datum in .data. It is 8 bytes aligned to
 8, or 16 aligned to 16 when a 16-byte access reaches it; every other stub is a function's `ret`. Before this, 10 members failed to link,
