@@ -2246,11 +2246,29 @@
        (let [r (try (c/res-def (:path t)) (catch Throwable _ nil))]
          (and (#{:local :ext} (first r)) (str/starts-with? (str (nth r 2 nil)) "Const")))))
 
+(def ^:dynamic *fault*
+  "rust-diff-1223: a fault planted in the type checker for a control (RF_FAULTS, build-run's rf-fault), else nil: rf-written-args, a path's
+  written arguments left out where a constant is among them or the segment is an enum's or a library struct's" nil)
+
+(defn- written-arg
+  "A path's written generic argument A as its type or constant; a type path that names a constant is a const argument (the parser's
+  ambiguity: queue 600c's `swap_nonoverlapping_chunks::<CHUNK_SIZE>`)"
+  [a]
+  (cond (const-path-ty? (:ty a)) (c/lower-const-arg {:kind :path :path (:path (:ty a))})
+        (:ty a) (body-ty (:ty a))
+        :else (c/lower-const-arg (:const a))))
+
 (defn- apply-turbofish
   "A value path's explicit generic arguments (`size_of::<T>`): its own parameters' variables unified with them"
   [e t]
-  (let [ga (:args (peek (:segs (:path e))))
-        tys (seq (filter #(or (:ty %) (map? (:const %))) (:args ga)))]
+  (let [segs (:segs (:path e))
+        written (fn [seg] (seq (filter #(or (:ty %) (map? (:const %))) (:args (:args seg)))))
+        ;; rust-diff-1223: a variant's arguments on its enum's segment (`Option::<u8>::Some(200)`, `E::<u8, 3>::C`), else left out: the
+        ;; literal fell back to i32
+        tys (or (written (peek segs))
+                (when (and (> (count segs) 1) (#{:fndef :adt} (first t)) (not= *fault* "rf-written-args")
+                           (#{"Variant" "Ctor(Variant, Fn)" "Ctor(Variant, Const)"} (nth (try (c/res-def (:path e)) (catch Throwable _ nil)) 2 nil)))
+                  (written (nth segs (- (count segs) 2)))))]
     (when (and tys (= :fndef (first t)))
       ;; the explicit type and const arguments, in order, for the item's own non-lifetime parameters
       ;; (RF13d: an impl Trait argument's synthetic parameter takes no explicit argument: `from_raw_parts::<U>`'s U is T's)
@@ -2262,18 +2280,12 @@
                    (nth t 2))
             own (vec (take-last (count tys) (remove c/region? args)))]
         (doseq [[v a] (map vector own tys)]
-          (cond
-            ;; queue 600c (slice 27c): a type path that names a constant is a const argument (the parser's ambiguity:
-            ;; swap_nonoverlapping_bytes' `swap_nonoverlapping_chunks::<CHUNK_SIZE>`, a local `const CHUNK_SIZE`), its value as a
-            ;; const argument's
-            (const-path-ty? (:ty a)) (unify v (c/lower-const-arg {:kind :path :path (:path (:ty a))}))
-            (:ty a) (unify v (body-ty (:ty a)))
-            :else (unify v (c/lower-const-arg (:const a)))))))
+          (unify v (written-arg a)))))
     ;; RF15: a unit variant's or unit struct's path with arguments on its last segment (`None::<u8>`: instantiate_value_path
     ;; gives a variant's segment's arguments to its enum): the ADT's arguments
     (when (and tys (= :adt (first t)))
       (doseq [[v a] (map vector (take-last (count tys) (remove c/region? (nth t 2))) tys)]
-        (if (:ty a) (unify v (body-ty (:ty a))) (unify v (c/lower-const-arg (:const a))))))
+        (unify v (written-arg a))))
     t))
 
 (defn- path-ty
@@ -2941,15 +2953,17 @@
 
 (defn- unify-written-args!
   "queue 600 H4: a struct's or variant's path's written type arguments (`St4::<()> { .. }`, `Foo::<i32>(a, b)`; a variant's on
-  its own segment or on its enum's): instantiate_value_path's, the ADT's type parameters ARGS (regions apart) unified with them;
-  a written argument this typeck cannot lower, or that does not unify, left out"
+  its own segment or on its enum's): instantiate_value_path's, the ADT's type and const parameters ARGS (regions apart) unified with
+  them; a written argument this typeck cannot lower, or that does not unify, left out.
+  (rust-diff-1223: a const argument among them, `W::<u8, 2> { a: [88, 16] }`: with the types alone the counts differed and all were
+  left out, and the literals fell back to i32)"
   [path args]
-  (when-let [ga (some (fn [seg] (seq (filter :ty (:args (:args seg))))) (reverse (take-last 2 (:segs path))))]
+  (when-let [ga (some (fn [seg] (seq (filter #(or (:ty %) (map? (:const %))) (:args (:args seg))))) (reverse (take-last 2 (:segs path))))]
     (let [vs (remove c/region? args)]
-      (when (= (count vs) (count ga))
+      (when (and (= (count vs) (count ga)) (not (and (= *fault* "rf-written-args") (some #(map? (:const %)) ga))))
         (doseq [[v a] (map vector vs ga)]
           (let [sn (snapshot)]
-            (when-not (try (unify v (body-ty (:ty a))) (catch Throwable _ false)) (rollback! sn))))))))
+            (when-not (try (unify v (written-arg a)) (catch Throwable _ false)) (rollback! sn))))))))
 
 (defn- struct-ty [e]
   (let [rd (if (:lang (:path e)) (when-let [p (c/lang (:ident (first (:segs (:path e)))))] [:ext p "Struct"]) (c/res-def (:path e)))
@@ -2960,7 +2974,10 @@
              rd)]
     (case (first rd)
       :self-adt (let [[_ [_ id args]] rd] [[:adt id args] id args])
-      :ext (std-struct-ty (let [p (second rd)] (if (re-find #"\{constructor#\d+\}$" p) (c/path-parent p) p)))
+      ;; (rust-diff-1223: a library struct's written arguments too, `Range::<u8> { start: 1, end: 9 }`)
+      :ext (let [t (std-struct-ty (let [p (second rd)] (if (re-find #"\{constructor#\d+\}$" p) (c/path-parent p) p)))]
+             (when (and t (not= *fault* "rf-written-args")) (unify-written-args! (:path e) (nth t 2)))
+             t)
       :local (let [[_ id k] rd d (c/def-of id)]
                (cond (#{"Struct" "Union"} k) (let [args (fresh-args id)] (unify-written-args! (:path e) args) [[:adt id args] id args])
                      (= "Variant" k) (let [args (fresh-args (:parent d))] (unify-written-args! (:path e) args) [[:adt (:parent d) args] id args])
@@ -3075,8 +3092,11 @@
                    (or (when-let [[def k] (and tr (trait-item tr nm))]
                          (let [fresh (vec (drop 1 (fresh-args tr)))
                                ;; RF12: the trait's written arguments (`<T as AsRef<U>>`), else fresh variables
-                               written (vec (for [a (:args (:args (last (butlast segs)))) :when (:ty a)] (body-ty (:ty a))))
-                               targs (vec (cons bt (if (= (count written) (count fresh)) written fresh)))]
+                               ;; rust-diff-1223: its const arguments too (`<A as Tr<3, u8>>::t`), each in its parameter's place, the
+                               ;; regions' left fresh: where the counts differed, all were
+                               written (vec (for [a (:args (:args (last (butlast segs)))) :when (or (:ty a) (map? (:const a)))] (written-arg a)))
+                               slots (vec (keep-indexed (fn [i v] (when-not (c/region? v) i)) fresh))
+                               targs (vec (cons bt (if (<= (count written) (count slots)) (reduce (fn [f [i w]] (assoc f i w)) fresh (map vector slots written)) fresh)))]
                            (when *obligations* (swap! *obligations* conj [:trait [tr targs]]))
                            (cond (= "AssocFn" (str k)) (let [t [:fndef def (into targs (drop (count targs) (fresh-args def)))]]
                                                          ;; RF12: the path's user type annotation (instantiate_value_path: TypeOf(def, args))
@@ -3112,13 +3132,13 @@
                             ;; trait's own parameters after Self (lower_generic_args of the trait's segment)
                             _ (let [segs (:segs (:path e))]
                                 (when (and (= :fndef (first t)) (>= (count segs) 2))
-                                  (let [ga (seq (filter :ty (:args (:args (nth segs (- (count segs) 2))))))
+                                  (let [ga (seq (filter #(or (:ty %) (map? (:const %))) (:args (:args (nth segs (- (count segs) 2))))))
                                         d (second t)
                                         tr (if (number? d)
                                              (let [p (c/def-of (:parent (c/def-of d)))] (when (= "Trait" (:kind p)) (:id p)))
                                              (let [p (c/path-parent d)] (when (get (:traits c/*si*) p) p)))]
                                     (when (and ga tr)
-                                      (doseq [[v a] (map vector (remove c/region? (rest (nth t 2))) ga)] (unify v (body-ty (:ty a))))))))]
+                                      (doseq [[v a] (map vector (remove c/region? (rest (nth t 2))) ga)] (unify v (written-arg a)))))))]
                         (when (and *extra* @*assoc-const*) (note! e :named-const @*assoc-const*)
                           ;; RF13c: a trait's constant through a type-relative path: TypeOf(<T as Trait>::C)
                           (when (= :trait (nth @*assoc-const* 2 nil))
@@ -3545,6 +3565,7 @@
           (let [vp (let [x (second rd)] (if (re-find #"\{constructor#\d+\}$" x) (c/path-parent x) x))]
             (when-let [[t vk args] (std-struct-ty vp)]
               (unify ex t)
+              (unify-written-args! (:path p) args)
               (let [fs (adt-fields vk args)]
                 (case (:kind p)
                   :tuple-struct (doseq [[sp [_ ft]] (map vector (:pats p) fs)] (check-pat sp ft env dbm))
