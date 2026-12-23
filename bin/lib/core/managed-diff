@@ -9,10 +9,12 @@
 #          No road is right by itself: a difference is read by the language's definition. A road's run that ends early loses the
 #          programs after the one it ended in: they run again without it. A refusal by name is counted, no fault,
 #          as is a function left to the crop's interpreter (left).
-#        bin/core-kernel managed-diff check [LANG...]
-#          the committed programs (test/core/diff/managed/LANG.EXT) over every road against their recorded output (LANG.out), and
-#          each language's mutants (MANAGEDC_MUTANT) found
-# Writes .tmp/core-managed-diff/LANG (MANAGED_DIFF_WORK another place, for a run beside another): src/ID.EXT, out/ROAD/ID.{out,err,st}, rows.tsv (ROAD SEED VERDICT DETAIL). 1 on a difference.
+#        bin/core-kernel managed-diff check [--mutants] [LANG...]
+#          the judge's own test, then the committed programs (test/core/diff/managed/LANG.EXT) over every road against their recorded
+#          output (LANG.out); --mutants: each language's compiler faults (mutants.txt) found, too, a build each
+# Writes .tmp/core-managed-diff/LANG (MANAGED_DIFF_WORK another place, for a run beside another): src/ID.EXT, out/ROAD/ID.{out,err,st}, rows.tsv (ROAD SEED VERDICT DETAIL). 1 on a difference, a fault (a road that
+# did not run to its end), a program some road never judged, or a road that judged none.
+#        bin/core-kernel managed-diff judge-test      the judge itself on outputs written by hand
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/tmpdir.bash"
@@ -20,7 +22,9 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 . "$root/bin/lib/host.bash"
 gen=$root/test/core/diff/managed/gen.py
 lang= seeds=1-100 bundle=25 jobs=2 roads=own,eval,compiled files= extra= check=
-[ "${1:-}" != check ] || { check=1; shift; }
+mutants=
+[ "${1:-}" != check ] || { check=1; shift; [ "${1:-}" != --mutants ] || { mutants=1; shift; }; }
+[ "${1:-}" != judge-test ] || check=judge
 while [ -z "$check" ] && [ $# -gt 0 ]; do
   case $1 in
     --lang) lang=$2; shift 2 ;;
@@ -44,7 +48,14 @@ go() {
   (ulimit -v $((48 << 20)); GOMEMLIMIT=1500MiB timeout "${MANAGED_DIFF_SECONDS:-120}" "$@" < /dev/null > "$o.out" 2> "$o.err") || st=$?
   echo "$st" > "$o.st"
 }
+# refused ROAD ID WHY: a refusal the product makes by name; fault: anything else that kept a road from running (a tool that failed, no output of a step)
 refused() { mkdir -p "$w/out/$1"; rm -f "$w/out/$1/$2.st"; tr '\n\t' '  ' <<< "$3" | cut -c1-300 > "$w/out/$1/$2.refused"; }
+fault() { refused "$@"; mv "$w/out/$1/$2.refused" "$w/out/$1/$2.fault"; }
+# not_built ROAD ID LOG: a compiler that gave no program refused it only when its log says so
+not_built() {
+  local x; x=$(grep -m1 '^refused: ' "$3") && { refused "$1" "$2" "$x"; return; }
+  fault "$1" "$2" "$(grep -v '^$' "$3" | tail -1)"
+}
 # left ROAD ID WHY: a part of the program ran on the crop's interpreter; its output is judged all the same
 left() { mkdir -p "$w/out/$1"; tr '\n\t' '  ' <<< "$3" | cut -c1-300 > "$w/out/$1/$2.left"; }
 # each FN: FN ID for every id, $jobs at once
@@ -59,13 +70,13 @@ prep_scheme() {
 scheme_own() { cd "$w/src" && go own "$1" "$root/.tmp/si/si-light" "${sl[@]}" "$1.sps"; }
 scheme_dump() {
   (cd "$w/src" && GOMEMLIMIT=1500MiB "$root/.tmp/si/si-light" "${sl[@]}" --aot-dump "$w/core/$1.dump" "$1.sps" < /dev/null > "$w/core/$1.log" 2>&1) ||
-    { refused eval "$1" "no dump: $(tail -1 "$w/core/$1.log")"; refused compiled "$1" "no dump"; }
+    { fault eval "$1" "no dump: $(tail -1 "$w/core/$1.log")"; fault compiled "$1" "no dump"; }
 }
 scheme_eval() { [ ! -f "$w/core/$1.core" ] || (cd "$w/src" && go eval "$1" "$root/.tmp/core-managed/managedrun" "${sl[@]}" "$w/core/$1.core" "$1.sps"); }
 scheme_compiled() {
   [ -f "$w/core/$1.core" ] || return 0
   if "$root/bin/lib/core/managed-compile" -o "$w/exe/d_$1" --name "$1.sps" "$w/core/$1.core" > "$w/exe/$1.log" 2>&1; then go compiled "$1" "$w/exe/d_$1"; rm -f "$w/exe/d_$1"
-  else refused compiled "$1" "$(grep -v '^$' "$w/exe/$1.log" | tail -1)"; fi
+  else not_built compiled "$1" "$w/exe/$1.log"; fi
 }
 run_scheme() {
   sl=(--pp "$root/.tmp/si/psyntax.pp.ss" --lib "$root/scheme/lib")
@@ -86,19 +97,19 @@ ocaml_type() {
   mkdir -p "$w/core/$1"; cp "$w/src/$1.ml" "$w/core/$1/"
   (cd "$w/core/$1" && ARBACE_PATH=$root GOMEMLIMIT=1500MiB GOMAXPROCS=3 "$(arbace_host_exe)" -m arbace.repr.ocaml.typer lambda --simplify --stdlib "$oi/stdlib-native-build" --file "$1.ml" "$1.ml" \
     > "${1^}.ae" 2> typer.err) && [ -s "$w/core/$1/${1^}.ae" ] && ! grep -q '^(ocaml/error' "$w/core/$1/${1^}.ae" ||
-    { refused own "$1" "not typed: $(cat "$w/core/$1/typer.err" "$w/core/$1/${1^}.ae" | grep -v '^$' | head -3 | cut -c1-200)"; rm -f "$w/core/$1/${1^}.ae"; }
+    { fault own "$1" "not typed: $(cat "$w/core/$1/typer.err" "$w/core/$1/${1^}.ae" | grep -v '^$' | head -3 | cut -c1-200)"; rm -f "$w/core/$1/${1^}.ae"; }
 }
 ocaml_own() { [ ! -f "$w/core/$1/${1^}.ae" ] || (cd "$w/core/$1" && go own "$1" "$root/.tmp/core-ocaml/oicore" run "$oi/lib" "${1^}.ae" --); }
 ocaml_eval() {
   local d=$w/core/$1 fb; [ -f "$d/${1^}.ae" ] || return 0
   { cat "$w/lib.list"; awk -F'\t' -v OFS='\t' -v u="${1^}" '$1 == u { if ($2 != "-") print $1, $2; else print $1, $2, $3, $4, $5 }' "$w/units.raw"; } > "$d/units.list"
   (cd "$d" && export CORE_OCAML_UNITS=$d/units.list CORE_OCAML_LOG=$d/core.log && go eval "$1" "$root/.tmp/core-ocaml/oicore" run "$oi/lib" "${1^}.ae" --)
-  fb=$(grep '^oi ' "$d/core.log" | head -1); grep -qx "core ${1^}" "$d/core.log" && [ -z "$fb" ] || refused eval "$1" "$fb"
+  fb=$(grep '^oi ' "$d/core.log" | head -1); if [ -n "$fb" ]; then refused eval "$1" "$fb"; elif ! grep -qx "core ${1^}" "$d/core.log"; then fault eval "$1" "the evaluator did not take the unit"; fi
 }
 ocaml_compiled() {
   local d=$w/core/$1; [ -f "$d/${1^}.ae" ] || return 0
   if "$root/bin/lib/core/managed-ocaml" -o "$w/exe/d_$1" "$d/${1^}.ae" > "$w/exe/$1.log" 2>&1; then go compiled "$1" "$w/exe/d_$1"; rm -f "$w/exe/d_$1"
-  else refused compiled "$1" "$(grep -v '^$' "$w/exe/$1.log" | tail -1)"; fi
+  else not_built compiled "$1" "$w/exe/$1.log"; fi
 }
 run_ocaml() {
   oi=$root/.tmp/oi
@@ -120,19 +131,22 @@ prep_python() {
 }
 python_side() { # ROAD ID INDEX
   local ir; ir=$(cut -f2 "$w/core/$2.d/ir.tsv"); mkdir -p "$w/out/$1"
-  [ -s "$ir" ] || { refused "$1" "$2" "no IR"; return; }
+  [ -s "$ir" ] || { fault "$1" "$2" "no IR"; return; }
   py_side "$w/out/$1" "$2" "$3" "$ir" "$w/src/$2.py"; cp "$w/out/$1/$2.rc" "$w/out/$1/$2.st"
 }
 python_own() { python_side own "$1" ""; }
 python_eval() {
-  local f; grep -q $'\tunit$' "$w/core/$1.d/index.tsv" || { refused eval "$1" "$(cut -f3 "$w/core/$1.d/index.tsv" | head -1)"; return; }
+  local f; if ! grep -q $'\tunit$' "$w/core/$1.d/index.tsv"; then
+    f=$(awk -F'\t' '$3 !~ /^attach:/ { print $3; exit }' "$w/core/$1.d/index.tsv")
+    if [ -n "$f" ]; then refused eval "$1" "$f"; else fault eval "$1" "no unit"; fi; return
+  fi
   python_side eval "$1" "$(py_store_index "$1" "$w/core/$1.d/index.tsv")"
   f=$(awk '$1 == "pyi" || $1 == "nounit"' "$w/out/eval/$1.log" | head -1); [ -z "$f" ] || left eval "$1" "$f"
 }
 python_compiled() {
   local e=$root/.tmp/core-python/mc/d_$1
   if "$root/bin/lib/core/managed-python" -o "d_$1" "$w/src/$1.py" > "$w/exe/$1.log" 2>&1; then PY_DRIVER=$e python_side compiled "$1" ""
-  else refused compiled "$1" "$(grep -v '^$' "$w/exe/$1.log" | tail -1)"; fi
+  else not_built compiled "$1" "$w/exe/$1.log"; fi
   rm -rf "${e:?}" "${e:?}.d"
 }
 run_python() {
@@ -154,7 +168,7 @@ prep_js() {
 }
 js_own() { go own "$1" "$jsi" run --zone utc "$w/src/$1.js"; }
 js_eval() {
-  local x; x=$(cat "$w/core/$1.index" 2> /dev/null); [ -n "$x" ] || { refused eval "$1" "no index"; return; }
+  local x; x=$(cat "$w/core/$1.index" 2> /dev/null); [ -n "$x" ] || { fault eval "$1" "no index"; return; }
   ! grep -q $'\t-\t' <<< "$x" || { refused eval "$1" "$(cut -f4- <<< "$x" | tail -1)"; return; }
   (export CORE_JS_UNITS=$w/core/$1.index CORE_JS_LOG=$w/core/$1.log; go eval "$1" "$root/.tmp/core-js/jscore" run --zone utc "$w/src/$1.js")
   js_left eval "$1"
@@ -165,7 +179,7 @@ js_compiled() {
   local m=$root/.tmp/core-js/mc d st=0; mkdir -p "$m"; rm -rf "${m:?}/d_$1".d.*
   MANAGED_JS_KEEP=1 "$root/bin/lib/core/managed-js" -o "d_$1" "$w/src/$1.js" > "$w/exe/$1.log" 2>&1 || st=$?
   for d in "$m/d_$1".d.*; do [ ! -s "$d/index.tsv" ] || { rm -rf "$w/core/$1.units"; cp -r "$d/core" "$w/core/$1.units"; sed "s#$d/core/#$w/core/$1.units/#" "$d/index.tsv" > "$w/core/$1.index"; }; done
-  if [ $st = 0 ]; then go compiled "$1" "$m/d_$1" run --zone utc "$w/src/$1.js"; js_left compiled "$1"; else refused compiled "$1" "$(grep -v '^$' "$w/exe/$1.log" | tail -1)"; fi
+  if [ $st = 0 ]; then go compiled "$1" "$m/d_$1" run --zone utc "$w/src/$1.js"; js_left compiled "$1"; else not_built compiled "$1" "$w/exe/$1.log"; fi
   rm -rf "${m:?}/d_$1".d.* "${m:?}/d_$1"
 }
 run_js() {
@@ -203,7 +217,7 @@ haskell_compiled() {
     haskell_run compiled "$1" "$w/exe/d_$1" MC_INSTALLED="$o/installed" HSI_AOT_MODULES="$o/entered.mc"; rm -f "$w/exe/d_$1"
     x=$(LC_ALL=C comm -23 <(grep '^main:Main ' "$o/entered.mc" | LC_ALL=C sort -u) <(LC_ALL=C sort -u "$o/installed") | head -1)
     [ -z "$x" ] || left compiled "$1" "$x on hsi's interpreter"
-  else refused compiled "$1" "$(grep -v '^$' "$w/exe/$1.log" | tail -1)"; fi
+  else not_built compiled "$1" "$w/exe/$1.log"; fi
 }
 run_haskell() {
   local i fs=()
@@ -211,7 +225,7 @@ run_haskell() {
   (export GOMEMLIMIT=2500MiB; tool arbace.repr.haskell.front build --ifaces "$hsif" --libs "$HS_LIBS" -o "$w/front" "${fs[@]}") > "$w/front.log"
   while read -r i; do
     if [ -s "$w/front/stg/$i/Main.stg.ae" ]; then mkdir -p "$w/core/$i"; mv "$w/front/stg/$i" "$w/core/$i/stg"
-    else refused own "$i" "no STG: $(grep -m1 "^$i " "$w/front.log")"; fi
+    else fault own "$i" "no STG: $(grep -m1 "^$i " "$w/front.log")"; fi
   done < "$1"
   ! want own || each haskell_own < "$1"
   if want eval; then
@@ -222,46 +236,102 @@ run_haskell() {
   ! want compiled || while read -r i; do haskell_compiled "$i" < /dev/null; done < "$1"
 }
 
-# judge IDS REF: each road's programs against REF's (a road, or a directory of recorded outputs), into rows.tsv; again: the seeds after the one a run ended in
+# judge IDS REF: each road's programs against REF's (a road, or a directory of recorded outputs), into rows.tsv; again: the seeds after the one a run ended in.
+# Besides a program's equal, differs and a file's refused, left: fault, a road that did not run to its end (a tool's failure, no run, a status that is not 0)
+# or whose output differs where no program's lines do
 judge() {
-  local i r ref=$2 st
+  local i r ref=$2 st d
   while read -r i; do
     for r in own eval compiled; do
       want $r || continue
+      if [ -f "$w/out/$r/$i.fault" ]; then printf '%s\t%s\tfault\t%s\n' $r "$i" "$(cat "$w/out/$r/$i.fault")"; continue; fi
       if [ -f "$w/out/$r/$i.refused" ]; then printf '%s\t%s\trefused\t%s\n' $r "$i" "$(cat "$w/out/$r/$i.refused")"; continue; fi
       [ ! -f "$w/out/$r/$i.left" ] || printf '%s\t%s\tleft\t%s\n' $r "$i" "$(cat "$w/out/$r/$i.left")"
-      [ -f "$w/out/$r/$i.st" ] || { printf '%s\t%s\tnot-run\t\n' $r "$i"; continue; }
-      st=$(cat "$w/out/$r/$i.st"); [ "$ref" != "$w/out/$r" ] || [ "$st" != 0 ] || continue
-      awk -v road=$r -v st="$st" -v again="$w/again" -v why="$(grep -m1 . "$w/out/$r/$i.err" | tr '\t' ' ' | cut -c1-160)" -v seeds="$(cat "$w/src/$i.seeds")" -v OFS='\t' '
-        FNR == 1 { f++ }
-        f == 1 { n[$1]++; a[$1, n[$1]] = $0; next }
-        { m[$1]++; if (!($1 in bad) && a[$1, m[$1]] != $0) bad[$1] = "line " m[$1] ": " substr($0, 1, 120) " | reference: " substr(a[$1, m[$1]], 1, 120); if (/^[0-9]+ end/) end[$1] = 1 }
+      [ -f "$w/out/$r/$i.st" ] || { printf '%s\t%s\tfault\tnot run\n' $r "$i"; continue; }
+      [ -f "$ref/$i.out" ] || { printf '%s\t%s\tfault\tthe reference has no output\n' $r "$i"; continue; }
+      st=$(cat "$w/out/$r/$i.st")
+      # a line "(N caught) ..." of Scheme's is program N's as "N ..." is
+      d=$(awk -v road=$r -v st="$st" -v again="$w/again" -v why="$(grep -m1 . "$w/out/$r/$i.err" | tr '\t' ' ' | cut -c1-160)" -v seeds="$(cat "$w/src/$i.seeds")" -v OFS='\t' '
+        { q = $1; sub(/^\(/, "", q) }
+        FILENAME == ARGV[1] { n[q]++; a[q, n[q]] = $0; next }
+        { m[q]++; if (!(q in bad) && a[q, m[q]] != $0) bad[q] = "line " m[q] ": " substr($0, 1, 120) " | reference: " substr(a[q, m[q]], 1, 120); if ($0 ~ /^[0-9]+ end/) end[q] = 1 }
         END { k = split(seeds, s, " ")
           for (i = 1; i <= k; i++) { q = s[i]
             if (q in bad) print road, q, "differs", bad[q]
             else if (lost) print q > again
             else if (!(q in end)) print road, q, "differs", "the run ended in it: status " st " " why
+            else if (m[q] != n[q]) print road, q, "differs", m[q] " lines | reference: " n[q]
             else print road, q, "equal", ""
-            if (!(q in end)) lost = 1 } }' "$ref/$i.out" "$w/out/$r/$i.out"
+            if (!(q in end)) lost = 1 } }' "$ref/$i.out" "$w/out/$r/./$i.out")
+      printf '%s\n' "$d"
+      [ "$st" = 0 ] || printf '%s\t%s\tfault\tstatus %s %s\n' $r "$i" "$st" "$(grep -m1 . "$w/out/$r/$i.err" | tr '\t' ' ' | cut -c1-160)"
+      grep -q $'\tdiffers\t' <<< "$d" || cmp -s "$ref/$i.out" "$w/out/$r/$i.out" || printf '%s\t%s\tfault\tthe output differs outside the programs\n' $r "$i"
     done
   done < "$1" | tee -a "$w/rows.tsv" | grep -v $'\tequal\t' | sed 's/^/   /' | cut -c1-420
+}
+# audit SEEDS: how many of SEEDS' programs (a file, one a line) each road judged. 1 on a difference, a fault, a program with neither a verdict nor its
+# file's refusal on some road, or a road that judged none
+audit() {
+  local r bad=0 x
+  for r in ${roads//,/ }; do
+    x=$(awk -F'\t' -v r=$r -v src="$w/src/" '
+      FILENAME == ARGV[1] { want[$1] = 1; t++; next }
+      $1 != r { next }
+      { v[$3]++ }
+      $3 == "equal" || $3 == "differs" { if (($2 in want) && !($2 in seen)) { seen[$2] = 1; j++ } }
+      $3 == "refused" || $3 == "fault" { f = src $2 ".seeds"; while ((getline l < f) > 0) { k = split(l, q, " "); for (i = 1; i <= k; i++) held[q[i]] = 1 }; close(f) }
+      END { for (q in want) if (!(q in seen) && !(q in held)) miss++
+        printf "judged %d of %d: %d equal, %d differ, %d files refused, %d faults, %d files with a part left to the interpreter, %d programs missing", j, t, v["equal"], v["differs"], v["refused"], v["fault"], v["left"], miss
+        exit !(j > 0 && !v["differs"] && !v["fault"] && !miss) }' "$1" "$w/rows.tsv") || bad=1
+    echo "core.kernel managed-diff $lang $r: $x"
+  done
+  return $bad
+}
+
+# judge_test: the judge and the audit on outputs written by hand: sound ones, and each fault that must fail the run
+judge_test() {
+  local c n bad=0 lang=judge roads=own,eval,compiled w=$root/.tmp/core-managed-diff/judge r
+  for c in sound one-refused status crash tool-failed not-run cut-short caught-line stray all-refused; do
+    rm -rf "${w:?}"; mkdir -p "$w"/{src,out/own,out/eval,out/compiled}; : > "$w/rows.tsv"; : > "$w/again"
+    printf 'a\nb\n' > "$w/ids"; echo "1 2" > "$w/src/a.seeds"; echo 3 > "$w/src/b.seeds"; printf '1\n2\n3\n' > "$w/seeds"
+    for r in own eval compiled; do
+      printf '1 x\n(1 caught) (e1 5)\n1 end\n2 y\n2 end\n' > "$w/out/$r/a.out"; printf '3 z\n3 end\n' > "$w/out/$r/b.out"
+      for n in a b; do echo 0 > "$w/out/$r/$n.st"; : > "$w/out/$r/$n.err"; done
+    done
+    case $c in
+      one-refused) echo 'refused: managedc: a named class' > "$w/log"; not_built compiled b "$w/log" ;;
+      status) echo 2 > "$w/out/eval/b.st" ;;
+      crash) echo '1 x' > "$w/out/compiled/a.out"; echo 2 > "$w/out/compiled/a.st"; echo 'panic: index out of range' > "$w/out/compiled/a.err" ;;
+      tool-failed) echo 'managed-python: nothing compiled' > "$w/log"; not_built compiled a "$w/log" ;;
+      not-run) rm "$w/out/eval/b.st" ;;
+      cut-short) printf '1 x\n(1 caught) (e1 5)\n1 end\n' > "$w/out/compiled/a.out" ;;
+      caught-line) sed -i 's/e1 5/e1 6/' "$w/out/compiled/a.out" ;;
+      stray) echo 'left over' >> "$w/out/eval/b.out" ;;
+      all-refused) echo 'refused: managedc: a named class' > "$w/log"; for n in a b; do not_built compiled $n "$w/log"; done ;;
+    esac
+    judge "$w/ids" "$w/out/own" > "$w/judge.log"; n=0; audit "$w/seeds" > "$w/audit.log" || n=1
+    case $c in sound|one-refused) [ $n = 0 ] ;; *) [ $n = 1 ] ;; esac || { bad=1; echo "   FAIL the judge on $c: $(tr '\n' ' ' < "$w/audit.log")"; }
+  done
+  [ $bad = 0 ] && echo "   ok   the judge: sound outputs pass, one file refused too; a status, a crash, a tool that failed, a road not run, an output cut short, a caught line, a stray line and a road all refused fail"
 }
 
 start() { w=${MANAGED_DIFF_WORK:-$root/.tmp/core-managed-diff}/$1; rm -rf "${w:?}"; mkdir -p "$w"/{src,out,core,exe}; : > "$w/rows.tsv"; "prep_$1"; }
 seeds_of() { grep -o "\bprogram[ (][0-9][0-9]*" "$1" | sed "s/[^0-9]*//" | awk "!s[\$0]++" | tr "\n" " "; }
 
+if [ "$check" = judge ]; then judge_test; exit; fi
 if [ -n "$check" ]; then
-  bad=0; [ $# -gt 0 ] || set -- scheme ocaml python js haskell
+  bad=0; judge_test || bad=1; [ $# -gt 0 ] || set -- scheme ocaml python js haskell
   for lang; do
     d=$root/test/core/diff/managed e=${ext[$lang]:-}; [ -n "$e" ] && [ -f "$d/$lang.$e" ] || { echo "   FAIL $lang: no committed programs"; bad=1; continue; }
-    start "$lang"; cp "$d/$lang.$e" "$w/src/$lang.$e"; cp "$d/$lang.out" "$w/$lang.out"; echo "$lang" > "$w/ids"
+    t0=$(date +%s); start "$lang"; cp "$d/$lang.$e" "$w/src/$lang.$e"; cp "$d/$lang.out" "$w/$lang.out"; echo "$lang" > "$w/ids"
     awk '/ end(ed .*)?$/ && $1 ~ /^[0-9]+$/ { printf "%s ", $1 }' "$w/$lang.out" > "$w/src/$lang.seeds"
     "run_$lang" "$w/ids"; judge "$w/ids" "$w"
-    awk -F'\t' '{ v[$3]++ } $3 != "equal" { b = 1 } END { exit b || !NR }' "$w/rows.tsv" || bad=1
-    echo "   $lang: $(cut -f1,3 "$w/rows.tsv" | sort | uniq -c | awk '{ printf "%s%s %s %s", (NR > 1 ? ", " : ""), $2, $1, $3 }')"
+    tr ' ' '\n' < "$w/src/$lang.seeds" | grep . > "$w/all"; audit "$w/all" > "$w/audit" || bad=1; sed 's/^core.kernel managed-diff/  /' "$w/audit"
+    ! grep $'\trefused\t\|\tleft\t' "$w/rows.tsv" || bad=1  # the committed programs run whole on every road
+    echo "   $lang: $(($(date +%s) - t0)) s"; [ -n "$mutants" ] || continue
     for m in $(sed -n "s/^$lang //p" "$d/mutants.txt"); do
       rm -rf "$w/out/compiled"; : > "$w/rows.tsv"
-      (case $lang in ocaml) export MO_MUTANT=$m ;; haskell) export MH_MUTANT=$m ;; *) export MANAGEDC_MUTANT=$m ;; esac; echo "$lang" > "$w/one"; "${lang}_compiled" "$lang" < /dev/null)
+      (case $lang in ocaml) export MO_MUTANT=$m ;; haskell) export MH_MUTANT=$m ;; *) export MANAGEDC_MUTANT=$m ;; esac; "${lang}_compiled" "$lang" < /dev/null)
       roads=compiled judge "$w/ids" "$w" > "$w/mutant.log"
       if grep -q $'\tdiffers\t' "$w/rows.tsv"; then echo "   ok   $lang: mutant $m found: $(grep -c differs "$w/mutant.log") programs, $(head -1 "$w/mutant.log" | cut -c1-150)"
       else bad=1; echo "   FAIL $lang: mutant $m not found: $(head -1 "$w/mutant.log" | cut -c1-200)"; fi
@@ -287,6 +357,7 @@ while :; do
       echo "$i"
     done > "$w/ids"
   fi
+  [ $round -gt 1 ] || cat "$w"/src/*.seeds | tr ' ' '\n' | grep . > "$w/all"
   "run_$lang" "$w/ids"
   ref=own; want own || ref=${roads%%,*}
   judge "$w/ids" "$w/out/$ref"
@@ -294,8 +365,6 @@ while :; do
   sort -un "$w/again" > "$w/todo"
 done
 cat "$w"/src/*.counts 2> /dev/null | awk -F'\t' '{ c[$1] += $2 } END { for (k in c) print k "\t" c[k] }' | sort > "$w/counts.tsv"
-for r in ${roads//,/ }; do
-  echo "core.kernel managed-diff $lang $r: $(awk -F'\t' -v r=$r '$1 == r { v[$3]++ } END { for (k in v) printf "%d %s, ", v[k], k }' "$w/rows.tsv")$([ $r != "${ref:-own}" ] || echo "the reference")"
-done
-echo "core.kernel managed-diff $lang: $(( $(date +%s) - t0 )) s, $(sort -un "$w/again" | wc -l) programs not reached"
-! grep -q $'\tdiffers\t' "$w/rows.tsv"
+st=0; audit "$w/all" || st=1
+echo "core.kernel managed-diff $lang: $(( $(date +%s) - t0 )) s, the reference $ref"
+exit $st

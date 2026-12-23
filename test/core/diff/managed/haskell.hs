@@ -93,7 +93,7 @@ instance (Shape a, Shape b) => Shape (a, b) where { area (a, b) = area a - twice
 data Any = forall a. Shape a => Any a
 newtype St s a = St { runSt :: s -> (a, s) }
 instance Functor (St s) where { fmap = liftM }
-instance Applicative (St s) where { pure a = St (\s -> (a, s)); (<*>) = ap }
+instance Applicative (St s) where { pure a = St (\s -> (a, s)); mf <*> mx = do { f <- mf; x <- mx; return (f x) } }
 instance Monad (St s) where { m >>= f = St (\s -> let { (a, t) = runSt m s } in runSt (f a) t) }
 v1_1 :: IORef Int
 v1_1 = unsafePerformIO (newIORef ((-1 :: Int)))
