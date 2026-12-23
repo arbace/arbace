@@ -520,6 +520,9 @@
       (scf.loop cf.label cf.br cf.indirect-br core.return scf.switch dc.capture dc.prompt) false
       (passes-call? e))))
 
+(defn- labels? "Whether a region defines a label (in a statement expression): its statements can stand in the Go once only." [r]
+  (boolean (some (fn [[_ o]] (contains? '#{cf.label dc.capture} (k/op-name o))) (k/all-ops (region-block r)))))
+
 (defn- loop-stmt [e]
   (let [[rc rs rb] (:regions e)
         c (when-not (empty-region? rc) (the-value e rc))
@@ -528,7 +531,9 @@
         top (label!) cont (label!) brk (label!)
         cond-stmts (fn [] (if (nil? c) []
                               (let [[s x] (cx c)] (conj (vec s) (list 'when (list 'not (cnd x)) (goto! brk))))))
-        first-check (if (or (not= 0 (lng do?)) (nil? c)) [] (cond-stmts))
+        ;; the condition stands twice, before the loop and at its end; one that defines a label once, the loop entered at it
+        chk (when (and c (= 0 (lng do?)) (labels? rc)) (label!))
+        first-check (cond (or (not= 0 (lng do?)) (nil? c)) [] chk [(goto! chk)] :else (cond-stmts))
         inner (binding [*jumps* {:brk brk :cont cont}] (stmt (the-root e rb)))
         stepper (if (nil? step) [] (effect step))
         ;; a local's count each turn, ci.BackEdge every 1024 (ci.EdgeTurns)
@@ -544,6 +549,7 @@
         (conj (deflabel! cont))
         (into edge)
         (into stepper)
+        (into (if chk [(deflabel! chk)] []))
         (into (cond-stmts))
         (conj (goto! top) (deflabel! brk)))))
 

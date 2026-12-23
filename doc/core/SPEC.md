@@ -1466,7 +1466,9 @@ with the count and the control without it.
 One difference is meant, a fault of cf2g: it takes a call anywhere in a GNU statement expression for one every turn makes, so `for (n = 0; ({ if
 (verbose) tick(); !flag; }); n++) ;` is spared the count, and the spin never ends compiled by cf2g (timeout; gcc's ends). This route reads the
 statement as it reads a loop's body, and its program ends; so too where a `goto` in the expression goes round the call. cf2g is left as it is, being retired (a change there moves the key of every
-prebuilt library); the row (ci-run's loop-call-stmt.c) comes with the retirement, and the comparison below counts such a program apart, named.
+prebuilt library); the row (ci-run's loop-call-stmt.c) comes with the retirement, and the comparison below counts such a program apart, named. A second one: a loop's condition stands in the Go twice, before the loop and at its
+end, so one that defines a label (that `goto`'s) defined it twice, which Go refuses; cf2g still does, and `flatc` enters such a loop at
+its condition, written once.
 
 **What takes the old route's place in its other users, at the retirement.** `arbace.kernel.flatdiff` (`translate!`, flat-diff's Go road)
 puts `flataot/checked-translate` and `flataot/program-pre` in cf2g's place: it will call `cf2g/translate` with `aotlib/program-pre` as they
