@@ -110,15 +110,55 @@
 ;; ---------------------------------------------------------------------------------------
 ;; Errors
 
-(go/method fxvectorOf "fxvectorOf is the fxvector of items (crops-silent-3: Chez's fxvector, a type of its own), else Chez's read error.\n"
-  ^any [^{:tag (* reader)} r ^{:tag (slice any)} items]
-  (let [v (make (slice int64) 0 (len items))]
-    (range [_ x items]
-      (let [(values n isInt) (assert int64 x)]
-        (when (or (not isInt) (not (IsFixnum n)))
-          (return (.readFail r "invalid value ~s found in fxvector" x)))
-        (set! v (append v n))))
-    (NewFxvector v)))
+(go/func elemKind "elemKind is the name Chez's reader gives the elements' container of kind (vector, u8, fx, fl).\n" ^string [^string kind]
+  (switch kind
+    (case ["u8"] (return "bytevector"))
+    (case ["fx"] (return "fxvector"))
+    (case ["fl"] (return "flvector")))
+  "vector")
+
+(go/method elemsOf
+  "elemsOf is items as a vector, bytevector, fxvector or flvector (kind vector, u8, fx, fl) of length n (n < 0: as many as
+items, else padded with the last element), each element checked as Chez's reader checks it while it reads: first its type
+(\"non-fixnum found in fxvector\", \"non-flonum found in flvector\", a bytevector's \"invalid value\"), then the count
+(\"too many fxvector elements supplied\"), element by element (6.ms's reader mats, crops-silent-3's review S3).\n"
+  ^any [^{:tag (* reader)} r ^string kind ^{:tag (slice any)} items ^int64 n]
+  (range [i x items]
+    (switch kind
+      (case ["fx"]
+        (let [(values k isInt) (assert int64 x)]
+          (when (or (not isInt) (not (IsFixnum k)))
+            (return (.readFail r "non-fixnum found in fxvector")))))
+      (case ["fl"]
+        (let [(values _ isFl) (assert float64 x)]
+          (when (not isFl)
+            (return (.readFail r "non-flonum found in flvector")))))
+      (case ["u8"]
+        (let [(values b isInt) (assert int64 x)]
+          (when (or (not isInt) (< b 0) (> b 255))
+            (return (.readFail r "invalid value ~:[~s~;~a~] found in bytevector" false x))))))
+    (when (and (>= n 0) (>= (conv int64 i) n))
+      (return (.readFail r (+ "too many " (elemKind kind) " elements supplied")))))
+  (when (>= n 0)
+    (let [^any fill (conv any (conv int64 0))]
+      (when (== kind "fl")
+        (set! fill (conv any (conv float64 0))))
+      (when (> (len items) 0)
+        (set! fill (aget items (- (len items) 1))))
+      (while (< (conv int64 (len items)) n)
+        (set! items (append items fill)))))
+  (switch kind
+    (case ["u8"]
+      (let [bs (make (slice byte) 0 (len items))]
+        (range [_ x items]
+          (set! bs (append bs (conv byte ((inst As int64) x)))))
+        (return (addr (lit Bytevector :B bs)))))
+    (case ["fx"]
+      (let [v (make (slice int64) 0 (len items))]
+        (range [_ x items]
+          (set! v (append v ((inst As int64) x))))
+        (return (NewFxvector v)))))
+  (NewVector items))
 
 (go/method readFail "readFail raises Chez's read error: &lexical, &message and &irritants (format, arguments, position, port).\n"
   ^any [^{:tag (* reader)} r ^string format & ^{:tag (slice any)} args]
@@ -645,26 +685,7 @@
                       (when (not (and ok3 (== p \()))
                         (return (.readFail r "invalid syntax #~av~a" n (Str t)))))))
                 (let [(values items _) (.seq r true "vector" \))]
-                  (when (> (conv int64 (len items)) n)
-                    (return (.readFail r "too many vector elements supplied" )))
-                  (let [^any fill (conv any (conv int64 0))]
-                    (when (== kind "fl")
-                      (set! fill (conv any (conv float64 0))))
-                    (when (> (len items) 0)
-                      (set! fill (aget items (- (len items) 1))))
-                    (while (< (conv int64 (len items)) n)
-                      (set! items (append items fill))))
-                  (if (== kind "u8")
-                    (let [bs (make (slice byte) 0 (len items))]
-                      (range [_ x items]
-                        (let [(values b isInt) (assert int64 x)]
-                          (when (or (not isInt) (< b 0) (> b 255))
-                            (return (.readFail r "invalid value ~:[~s~;~a~] found in bytevector" false x)))
-                          (set! bs (append bs (conv byte b)))))
-                      (return (addr (lit Bytevector :B bs))))
-                    (if (== kind "fx")
-                      (return (.fxvectorOf r items))
-                      (return (NewVector items)))))))
+                  (return (.elemsOf r kind items n)))))
             (case [\r \R]
               (when (not ChezLex)
                 (return (.readFail r "invalid syntax #~a~c" n (conv Char e))))
@@ -752,17 +773,7 @@
           (when (and ok2 (== p \())
             (.next r)
             (let [(values items _) (.seq r true "vector" \))]
-              (range [_ x items]
-                (if (== l "vfx")
-                  (let [(values _ isInt) (assert int64 x)]
-                    (when (not isInt)
-                      (return (.readFail r "invalid value ~s found in fxvector" x))))
-                  (let [(values _ isFl) (assert float64 x)]
-                    (when (not isFl)
-                      (return (.readFail r "invalid value ~s found in flvector" x))))))
-              (when (== l "vfx")
-                (return (.fxvectorOf r items)))
-              (return (NewVector items))))))
+              (return (.elemsOf r (strings/TrimPrefix l "v") items -1))))))
       (switch l
         (case ["t" "true"] (return true))
         (case ["f" "false"] (return false)))

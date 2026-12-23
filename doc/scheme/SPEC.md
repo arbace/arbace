@@ -461,6 +461,20 @@ R7RS's mode and string ports too, where Chez, reading a port in its own mode, ta
 
 Named limits: flvector is still a vector (`flvector?` is true of a vector of flonums); the printer limits (section 13) do not
 walk an fxvector, and `print-vector-length` does not shorten one; a conversion of an immutable vector
-(`immutable-vector-copy`, `immutable-vector-append`) copies it where Chez returns it, and an empty immutable vector made by
-`vector->immutable-vector` is not `(immutable-vector)`; an immutable string or bytevector compiled as a constant reads back
-mutable (`ReadAOT`); the class `:mats-chez-immutable-typed` holds what remains of the mats.
+(`immutable-vector-copy`, `immutable-vector-append`) copies it where Chez returns it; an immutable string or bytevector
+compiled as a constant reads back mutable (`ReadAOT`); the class `:mats-chez-immutable-typed` holds what remains of the mats.
+
+The review of crops-silent-3 (S1 to S4), built as recommended, not ruled by the user, from 5_6.ms, bytevector.ms and 6.ms's
+mats: `vector->immutable-vector` of an empty mutable vector returns the empty immutable one and leaves its argument (and the
+empty literal `'#()`) mutable, where it marked the argument itself; `vector-copy!` refuses an immutable destination under its
+own name, as `string-copy!`, even with nothing to copy; `vector-set-fixnum!`, `vector-cas!` and the 24- to 56-bit bytevector
+setters refuse an immutable object with Chez's `~s is not a mutable vector` (bytevector) under their own names (`vector-cas!`'s
+message was not a format string); the reader's `#vfx(`, `#vfl(`, `#Nvu8(` and `#N(` errors are Chez's words, `non-fixnum found
+in fxvector`, `non-flonum found in flvector`, `too many fxvector elements supplied` (flvector, bytevector, vector), each
+element's type checked before the count (6.ms:1916-1926, 1953). Rows: `si/chez-mutators` (interpreted and compiled) and
+TestReadChezLexical. The mats record (`bin/si mats` of `5_1`, `5_4`, `5_5`, `5_6`, `6`, `misc`, `primvars`, `bytevector`, `5_7`
+and `3`, one run) leaves out a gensym's counter (`#{x g8583}` is recorded `#{x g*}`: the counter moves with every change to how
+many gensyms are made before; `regress-test`'s row). Over the seven files the mats go from 130 passing of 262 to 146 (failing:
+53 to 37) across crops-silent-3 and its review; over the ten, from 208 of 370 to 226 (failing: 59 to 41). The class
+`:mats-chez-immutable-typed` holds 24 items, named in its why. The earlier sentence's 144 and 39 were the seven files before
+the review, with bytevector.ms and 5_7.ms (which crops-silent-3 moved, 34 clauses) left unrecorded.
