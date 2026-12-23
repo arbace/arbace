@@ -374,21 +374,36 @@
                (fn [a]
                  (let [x (insn a (get at a {})) bad (for [[c n] (asked a)] (list 'ne 'u64 c n))]
                    (cond-> x (seq bad) (update :ss #(into [(list 'trap (reduce (fn [a b] (list 'or 'u64 a b)) bad) (str "at " (hex a) " " stack-why))] %)))))))))))))
+(defn- known-value "The number of an instance's condition whose names stand for the numbers KNOWN, {NUMBER-OF-THE-NAME NUMBER}, or nil." [known e]
+  (cond (integer? e) e
+        (= 'tmp (first (when (seq? e) e))) (get known (second e))
+        (and (seq? e) (= 'E (first (rest (m/expressions (first e))))) (= 'T (first (m/expressions (first e)))))
+        (let [as (map #(known-value known %) (nnext e))] (when (every? some? as) (m/fold (first e) (second e) as)))))
 
 (defn- defined!
   "Refuses a function that reads a cell which may have no defined value there: one a row says so of, or a flag from before its entry or a
   call."
   [insn {:keys [bodies]} flows entry]
   (let [flags (set (filter flag? (keys *cells*)))
-        after (fn after [u ss]
-                (reduce (fn [u s] (case (first s) set (disj u (second s)) undef (into u (rest s)) (when while) (into u (after u (nnext s))) u)) u ss))
+        ;; a `when` counts as its condition says where a number of the instruction settles it: a shift by a constant sets its flags or does not
+        lets (fn lets [ss] (mapcat (fn [[h a :as s]] (case h let [(second a)] (when while) (lets (nnext s)) nil)) ss))
+        after (fn after [u known ss]
+                (first (reduce (fn [[u known] [h a b :as s]]
+                                 (case h
+                                   let [u (assoc known (second a) (known-value known b))]
+                                   set [(disj u a) known] undef [(into u (rest s)) known]
+                                   (when while) (let [n (when (and (= h 'when) (not= *mutant* :when-open)) (known-value known a)) own (reduce dissoc known (lets (nnext s)))]
+                                                  (if (= n 0) [u known]
+                                                    (let [v (after u (if (= h 'when) known own) (nnext s))] [(if n v (into u v)) own])))
+                                   [u known]))
+                               [u known] ss)))
         b (get bodies entry)]
     (loop [in {entry flags} todo [entry]]
       (when-let [a (peek todo)]
         (let [{:keys [end] :as x} (insn a) {:keys [ss]} (get flows a) u (get in a)
               bad (set/intersection u (reduce into (if (= 'host (first end)) #{} (reads end)) (map reads ss)))
               _ (when (seq bad) (refuse :undefined (:insn x) " at " (hex a) " reads " (str/join ", " (sort bad)) ", which may have no defined value there"))
-              u (after u ss) u (if ('#{call host} (first end)) (into u flags) u)
+              u (after u {} ss) u (if ('#{call host} (first end)) (into u flags) u)
               [in todo] (reduce (fn [[in todo] n] (let [v (into (get in n #{}) u)] (if (= v (get in n)) [in todo] [(assoc in n v) (conj todo n)])))
                                 [in (pop todo)] (filter b (goes-to x)))]
           (recur in todo))))))

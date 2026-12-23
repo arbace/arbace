@@ -27,7 +27,7 @@
 
 (def ^:dynamic *mutant* "A control's lowering made wrong on purpose: :signed-compare, :loop-step, :stride, :verification, :float-round, :cast, :lane,
   :tensor-alias, :linalg-out, :switch, :attr, :lattice, :listed, :vscale,
-  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d." nil)
+  :kernel-fill, :kernel-zeros, :sme-mask, :segment, :width, :mask-0d, :runner-status, :ctor-priority, :wide-half, :pool-pad." nil)
 
 (defn- no [cls & msg] (throw (ex-info (apply str msg) {:mlirflat/class cls})))
 
@@ -104,6 +104,9 @@
         (no (if (= "llvm" (second t)) "llvm.type" (str (second t))) "a value of type " (pr-str t))
         :else (no "type" "a value of type " (pr-str t))))
 
+(defn- i128? "An integer of 128 bits: memory's element and a vector's lane, 16 bytes moved whole and nothing else (SPEC §35.12)." [t]
+  (and (symbol? t) (some? (re-matches #"[su]?i128" (name t)))))
+
 (defn- kind
   "A value's kind: :i, :f, :v (lanes in memory), :m (a ranked memref), :u (an unranked one)."
   [t]
@@ -111,7 +114,7 @@
         (or (ptr-t? t) (head? 'fn t) (sparse-t? t)) :i
         (= t 'none) (foreign t)
         (float-t? t) :f
-        (vec-t? t) (do (when (#{:v :m :u} (kind (velem t))) (no "vector.elem" "a vector of " (pr-str (velem t)))) :v)
+        (vec-t? t) (do (when (and (not (i128? (velem t))) (#{:v :m :u} (kind (velem t)))) (no "vector.elem" "a vector of " (pr-str (velem t)))) :v)
         (unranked? t) :u
         (memref-t? t) :m
         :else (foreign t)))
@@ -127,7 +130,8 @@
 (defn- esize
   "The bytes of an element of type t: a lane's, a memref's (a vector there padded to its alignment, as LLVM's data layout has it)."
   ^long [t]
-  (case (kind t)
+  (case (if (i128? t) :w (kind t))
+    :w 16
     :i (let [w (long (or (int-w t) 64))] (cond (<= w 8) 1 (<= w 16) 2 (<= w 32) 4 :else 8))
     :f (cond (= t 'f32) 4 (= t 'f64) 8 (> (long (nth (narrow t) 3)) 8) (if (> (long (nth (narrow t) 3)) 16) 4 2) :else 1)
     :v (if (head? 'complex t) (* 2 (esize (velem t))) (pow2 (* (prod (vshape t)) (esize (velem t)))))
@@ -594,7 +598,7 @@
   {:t t :p [:m {:al (slot! :i al) :ap (slot! :i ap) :off (slot! :i off) :sz (mapv #(slot! :i %) szs) :st (mapv #(slot! :i %) sts)}]})
 (defn- ident-strides "The identity layout's strides of the sizes (nodes)." [szs]
   (loop [r (reverse szs) s '(i 1) out ()] (if (empty? r) (vec out) (recur (rest r) (let [n (imul s (first r))] (if (or (const? n) (empty? (rest r))) n (keep! n))) (cons s out)))))
-(defn- check-bits [t] (when (= :v (kind (elem t))) (let [et (velem (elem t)) w (int-w et)] (when (and w (not (#{8 16 32 64} w))) (no "memref.elem" "a memref of vectors of " et)))))
+(defn- check-bits [t] (when (and (not (i128? (elem t))) (= :v (kind (elem t)))) (let [et (velem (elem t)) w (int-w et)] (when (and w (not (#{8 16 32 64} w))) (no "memref.elem" "a memref of vectors of " et)))))
 
 (defn- sizes-nodes "A memref type's sizes, its dynamic ones from the nodes dyns in order." [t dyns]
   (first (reduce (fn [[out ds] d] (if (= d '?) [(conj out (first ds)) (rest ds)] [(conj out (i d)) ds])) [[] dyns] (second t))))
@@ -924,6 +928,10 @@
                 (when (some #(head? 'complex %) (concat (:ins o) (:outs o))) (no "op" n " of a complex"))
                 (elementwise! o true (fn [[a]] (g ti to a))))
               (let [d (first (str/split n #"\."))]
+                ;; the target's own assembly text: the core assembles none, and no operation of the flat dialect is a host instruction
+                (when (= n "llvm.inline_asm") (no "asm" "llvm.inline_asm " (pr-str (attr o :asm_string)) ": inline assembly in the target's text, which the core does not assemble"))
+                ;; async's runtime (mlir_async_runtime: its tokens, values, groups and worker threads) is not on the core yet
+                (when (= d "async") (no "async" "the operation " n ": async's runtime (tokens, values, groups, worker threads) is not on the core"))
                 (no (if (#{"func" "cf" "scf" "affine" "arith" "index" "math" "memref" "vector" "llvm" "linalg" "ub" "builtin" "tensor" "bufferization"} d) (str "op:" n) d) "the operation " n))))
     (guard! n (:props o) (:attrs o) @(:seen o))))
 
@@ -1040,6 +1048,8 @@
 (defop func.call [o] (call-sym! o (sym-of (attr o :callee)) (vals-of (:args o))))
 (defop llvm.call [o]
   (when (seq (second (segs o))) (no "op:llvm.call" "an llvm.call with operand bundles"))
+  ;; a variadic callee (var_callee_type): C's va_list in the callee and the ABI's variadic convention, which the lowering lacks
+  (when-let [t (attr o :var_callee_type)] (no "varargs" "a call of a variadic function " (pr-str t) ": the variadic convention and va_list are not lowered"))
   (if-let [c (attr o :callee)] (call-sym! o (sym-of c) (vals-of (:args o))) (no "op:llvm.call" "an indirect llvm.call")))
 (defop func.constant [o]
   (let [nm (sym-of (attr o :value)) info (sym-info nm)] (when-not (:body info) (no "symbol" "the address of @" nm ", which has no body"))
@@ -1349,6 +1359,43 @@
     (payload! [c a w] [(nth maps 2) (nth maps 0) (nth maps 1)]
               (fn [pt] (let [x (keep! (operand-at a (nth maps 0) pt)) z (keep! (operand-at c (nth maps 2) pt))] (wr-elem! t z (f (rd (slot! cl (rd-elem t z))) (rd (slot! cl (rd-elem t x))))))))))
 
+;; ---- tosa
+(defop tosa.max_pool2d [o]
+  ;; as -tosa-to-linalg-named lowers it at llvmorg-23.1.5 (TosaToLinalgNamed.cpp's MaxPool2dConverter), and mliri runs it
+  ;; (go/arbace/mliri/ops_tosa.ae): the NHWC input padded by `pad` [top, bottom, left, right] with the initial value, each output
+  ;; element the maximum (arith.maximumf, NaN propagating; maxsi, maxui for an unsigned integer) of the initial value and its
+  ;; `kernel` [KH, KW] window at `stride` [SY, SX], in the window's order. The initial value: the lowest finite float, the signed
+  ;; minimum, 0 unsigned. A pad's element is the initial value, which leaves the maximum as it is, so it is not visited. Mutant
+  ;; :pool-pad: the padding left out of the window's position.
+  (let [a (val-of (first (:args o))) t (first (:outs o)) et (elem t) cl (kind et)
+        [kh kw :as k] (int-list (attr o :kernel)) [sy sx :as st] (int-list (attr o :stride)) [pt pb pl pr :as pad] (int-list (attr o :pad))
+        nan (attr o :nan_mode) uns (and (= :i cl) (str/starts-with? (name et) "ui"))
+        init (if (= :f cl)
+               (list 'f (Double/doubleToRawLongBits (- (double (or ({'f32 Float/MAX_VALUE 'f64 Double/MAX_VALUE 'f16 65504.0 'bf16 3.3895313892515355E38} et)
+                                                                 (no "tosa" "tosa.max_pool2d of " et))))))
+               (i (if uns 0 (bit-shift-left -1 (dec (long (int-w et)))))))
+        mx (binops (if (= :f cl) 'arith.maximumf (if uns 'arith.maxui 'arith.maxsi)))
+        _ (do (when-not (and (= 2 (count k) (count st)) (= 4 (count pad)) (= 4 (count (second (:t a))))) (no "tosa" "tosa.max_pool2d: an NHWC input with kernel, stride and pad expected"))
+              (when-not (= et (elem (:t a))) (no "tosa" "tosa.max_pool2d of mixed types"))
+              (when (and nan (str/includes? (pr-str nan) "IGNORE")) (no "tosa" "tosa.max_pool2d's nan_mode IGNORE")))
+        [ot ol] (if (= *mutant* :pool-pad) [0 0] [pt pl])
+        [n ih iw c] (mapv rd (:sz (mem-of a)))
+        size (fn [in p kk s] (keep! (iadd (list 'bin "div" "u64" (isub (iadd in (i p)) (i kk)) (i s)) '(i 1))))
+        oh (size ih (+ pt pb) kh sy) ow (size iw (+ pl pr) kw sx)
+        out (heap! t [n oh ow c] 0)]
+    (nest! [n oh ow c]
+           (fn [[b y x ch]]
+             (let [acc [cl (new-slot! cl)]]
+               (put-place! acc init)
+               (nest! [(i kh) (i kw)]
+                      (fn [[ky kx]]
+                        (let [iy (keep! (isub (iadd (imul y (i sy)) ky) (i ot))) jx (keep! (isub (iadd (imul x (i sx)) kx) (i ol)))]
+                          ;; a negative position is past the end as an unsigned one
+                          (when! (list 'and (list 'cmp "lt" "u64" iy ih) (list 'cmp "lt" "u64" jx iw))
+                                 #(put-place! acc (mx et (rd acc) (rd (slot! cl (rd-elem et (eaddr a [b iy jx ch]))))))))))
+               (wr-elem! et (eaddr out [b y x ch]) (rd acc)))))
+    (def-results! o [out])))
+
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; vector
 
@@ -1554,14 +1601,23 @@
 (defn- vec-mem-addr "vector.load's or store's lane address: the vector's dimensions are the memref's last." [m base ix]
   (let [lead (- (count base) (count ix))] (eaddr m (map-indexed (fn [j b] (if (< j lead) b (iadd b (nth ix (- j lead))))) base))))
 (defn- same-elem! [m t] (when-not (= (elem (:t m)) (velem t)) (no "vector.memory" "a vector " (pr-str t) " of the memref " (pr-str (:t m)))))
+(defn- copy-elem!
+  "An element of type T copied from the address FROM to TO: an i128 as its two 8-byte halves (i128?), any other through its node.
+  Mutant :wide-half: an i128's high half left out."
+  [t to from]
+  (if (i128? t)
+    (doseq [h (if (= *mutant* :wide-half) [0] [0 8])]
+      (effect! (list 'ei (list 'st "u64" (iadd to (i h)) (list 'ld "u64" (iadd from (i h)))))))
+    (wr-elem! t to (rd-elem t from))))
 (defop vector.load [o]
   (let [[m & ix] (:args o) m (val-of m) t (first (:outs o)) base (held-elems (nodes-of ix)) rs (vshape t)]
     (if (= t (elem (:t m))) (result1! o (load-val! t (eaddr m base)))
-        (let [r (new-val t)] (same-elem! m t) (nest-shape! rs (fn [ix] (wr-elem! (velem t) (lane-addr r (lin ix rs)) (rd-elem (velem t) (vec-mem-addr m base ix))))) (result1! o r)))))
+        (let [r (new-val t)] (same-elem! m t) (nest-shape! rs (fn [ix] (copy-elem! (velem t) (lane-addr r (lin ix rs)) (vec-mem-addr m base ix)))) (result1! o r)))))
 (defop vector.store [o]
   (let [[x m & ix] (:args o) x (val-of x) m (val-of m) t (:t x) base (held-elems (nodes-of ix)) rs (vshape t)]
     (if (= t (elem (:t m))) (store-val! t (eaddr m base) x)
-        (do (same-elem! m t) (nest-shape! rs (fn [ix] (wr-elem! (velem t) (vec-mem-addr m base ix) (lane x (lin ix rs)))))))))
+        (do (same-elem! m t) (nest-shape! rs (fn [ix] (if (i128? (velem t)) (copy-elem! (velem t) (vec-mem-addr m base ix) (lane-addr x (lin ix rs)))
+                                                          (wr-elem! (velem t) (vec-mem-addr m base ix) (lane x (lin ix rs))))))))))
 (defop vector.maskedload [o]
   (let [[m & more] (:args o) m (val-of m) t (first (:outs o)) base (held-elems (nodes-of (drop-last 2 more))) [mk pt] (vals-of (take-last 2 more)) r (copied pt)]
     (same-elem! m t) (loop! (i (lanes-of t)) (fn [ix] (when! (lane mk ix) #(set-lane! r ix (rd-elem (velem t) (vec-mem-addr m base [ix])))))) (result1! o r)))
@@ -2026,6 +2082,56 @@
                             st (byte-stores b (HashMap.) (alength b) at)]
                         (list 'init 0 0 (list 'x (list 'ei (list 'seq (if (empty? st) [(list 'ei (list 'st "u8" (at 0) '(i 0)))] (vec st)) '(i 0))))))))})
 
+(defn- runner-error
+  "mlir-runner's own refusal of the run before it translates anything (mlir/lib/ExecutionEngine/JitRunner.cpp at llvmorg-23.1.5),
+  its stderr's text, or nil: parseMLIRInput's symbol table (--no-implicit-module: the top-level op must be one), then
+  compileAndExecute{VoidFunction,SingleReturnFunction}'s checks of the entry ENTRY among the module's OPS for the result RESULT:
+  a function with a body, no arguments, the result's type (an integer of 32 or 64 bits, f32, none). A func.func entry is the
+  llvm.func func-to-llvm makes of it: its name, and without arguments its results."
+  [forms ops ^String entry ^String result opts]
+  (let [tops (filter #(head? 'op %) forms) err #(str "Error: " % "\n")
+        f (first (filter #(and (#{"func.func" "llvm.func"} (str (nth % 2))) (= entry (str (:sym_name (:props (opts-of %)))))) ops))
+        body? (boolean (and f (some #(seq (blocks-of %)) (:regions (opts-of f)))))
+        [_ ins outs] (when body? (func-type (:function_type (:props (opts-of f)))))
+        one (fn [ok?] (and (= 1 (count outs)) (ok? (str (first outs)))))
+        width (fn [n] (fn [^String t] (when-let [[_ w] (re-matches #"[su]?i(\d+)" t)] (= n (Long/parseLong w)))))]
+    (cond
+      (and (:no-implicit-module opts) (not= 1 (count tops))) (no "run" "--no-implicit-module with " (count tops) " top-level operations")
+      (and (:no-implicit-module opts) (not= "builtin.module" (str (nth (first tops) 2))))
+      "Error: top-level op must be a symbol table.\ncould not parse the input IR\n"
+      (not (#{"void" "i32" "i64" "f32"} result)) (err "unsupported function type")
+      (not body?) (err "entry point not found")
+      (seq ins) (err "JIT can't invoke a main function expecting arguments")
+      (= result "void") (when (seq outs) (err "expected void function"))
+      (= result "i32") (when-not (one (width 32)) (err "only single i32 function result supported"))
+      (= result "i64") (when-not (one (width 64)) (err "only single i64 function result supported"))
+      :else (when-not (one #{"f32"}) (err "only single f32 function result supported")))))
+
+(defn- runner-error-program
+  "A run mlir-runner refuses (runner-error): a C `main` that writes its TEXT to stderr and returns the runner's status 1. Mutant
+  :runner-status: status 0."
+  [^String text]
+  (binding [emit/*fr* (new-frag) *consts* (atom {:objs [] :by {}})]
+    (let [main {:k "main" :weak false
+                :item (item #(list 'code (fn-ph "main" "main") 0 0 0 0 0 []
+                                   (list 'do [(list 'x (list 'ecall (list 'fnref (lib-ref "mlirflat_runner_error")) [(ai (string! text))])) (list 'ret (list 'reti (i (if (= *mutant* :runner-status) 0 1))))])))}
+          consts (vec (for [[nm b] (:objs @*consts*)] (object! [:self nm] b 16)))]
+      {:fns (vec (:fns emit/*fr*)) :sts (vec (:sts emit/*fr*)) :objs consts :fcands [main]})))
+
+(defn- ctor-dtor-lists
+  "The module's llvm.mlir.global_ctors and global_dtors (LLVMOps.td's GlobalCtorsOp, GlobalDtorsOp) as ORC's GlobalCtorDtorScraper
+  runs them (llvm/lib/ExecutionEngine/Orc/LLJIT.cpp): {:ctors [NAME ...] :dtors [NAME ...]}, each by priority, a stable order; a
+  data entry other than #llvm.zero is refused. Mutant :ctor-priority: the module's order."
+  [ops]
+  (let [order (fn [k]
+                (let [es (for [o ops :when (= (str "llvm.mlir.global_" (name k)) (str (nth o 2)))
+                               :let [p (:props (opts-of o))]
+                               [s prio d] (map vector (get p k) (:priorities p) (concat (:data p) (repeat nil)))]
+                           (do (when-not (or (nil? d) (and (head? 'dialect-attr d) (= "zero" (nth d 2)))) (no "llvm" "global_" (name k) "'s data " (pr-str d) ": only #llvm.zero"))
+                               [(str (sym-of s)) (int-attr prio)]))]
+                  (mapv first (if (= *mutant* :ctor-priority) es (sort-by second es)))))]
+    {:ctors (order :ctors) :dtors (order :dtors)}))
+
 (defn lower-module
   "A module's operations (repr/mlir's forms, aliases resolved) as its fragment, with a C `main` that calls ENTRY and prints its
   RESULT (\"void\", \"i32\", \"i64\", \"f32\") as mlir-runner's -entry-point-result does. Refuses with {:mlirflat/class CLASS}."
@@ -2042,11 +2148,15 @@
              (let [m (java.util.IdentityHashMap.) walk (vec (mapcat (requiring-resolve 'arbace.mlir.mliri/op-walk) (filter #(head? 'op %) forms)))]
                (doseq [[ix nm text loc] (:rv opts)] (when-not (= nm (str (nth (walk ix) 2))) (no "run" "the runtime verification's table names " nm " at operation " ix)) (.put m (walk ix) [text loc])) m))
         syms (into {} (for [[n s] syms] [n (if (= :var (:kind s)) (assoc s :size (let [t (:type s)] (when-not (= :m (kind t)) (foreign t)) (* (prod (second t)) (esize (elem t))))) s)]))]
+    (if-let [err (runner-error forms ops* entry result opts)]
+     (runner-error-program err)
+     (do
     ;; the module's, its functions' and its globals' own attributes, read above and in lower-func
-    (doseq [op (concat (when-not (identical? ops* top) top) ops*) :let [n (str (nth op 2)) o (opts-of op)] :when (#{"builtin.module" "func.func" "llvm.func" "memref.global"} n)]
+    (doseq [op (concat (when-not (identical? ops* top) top) ops*) :let [n (str (nth op 2)) o (opts-of op)] :when (#{"builtin.module" "func.func" "llvm.func" "memref.global" "llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n)]
       (guard! n (:props o) (:attrs o) (constantly true)))
     (doseq [op ops* :let [n (str (nth op 2))]]
-      (when-not (#{"func.func" "memref.global" "llvm.func"} n) (no (first (str/split n #"\.")) "the operation " n " at the module's level")))
+      (when (str/starts-with? n "async.") (no "async" "the operation " n " at the module's level: async's runtime (tokens, values, groups, worker threads) is not on the core"))
+      (when-not (#{"func.func" "memref.global" "llvm.func" "llvm.mlir.global_ctors" "llvm.mlir.global_dtors"} n) (no (first (str/split n #"\.")) "the operation " n " at the module's level")))
     (when-not (:body (syms entry)) (no "entry" "no function @" entry))
     (binding [emit/*fr* (new-frag) *syms* syms *consts* (atom {:objs [] :by {}}) *opts* opts *rv* rv]
      (let [bodies (into {} (for [op ops* :let [nm (str (:sym_name (:props (opts-of op))))] :when (:body (syms nm))] [nm op])) [dep sets] (length-dependent bodies)]
@@ -2058,13 +2168,20 @@
             fns (vec (for [op ops* :let [nm (str (:sym_name (:props (opts-of op))))] :when (and (:body (syms nm)) (not (contains? dep nm)))]
                        {:k [:self nm] :weak false :item (item #(lower-func op nm))}))
             entry (first (version! entry []))
+            {:keys [ctors dtors]} (ctor-dtor-lists ops*)
+            _ (when (and (seq dtors) (not= "void" (str result))) (no "llvm" "global_dtors beside an entry's result " result ": the result printed after the destructors"))
+            [ctors dtors] [(mapv #(first (version! % [])) ctors) (mapv #(first (version! % [])) dtors)]
             fns (into fns (for [v (sort-by :nm (vals @(:done *versions*)))] {:k [:self (:nm v)] :weak false :item (:item v)}))
             main {:k "main" :weak false
                   :item (item #(let [callee (list 'fnref (self-ref entry)) pr (fn [nm a] (list 'x (list 'ecall (list 'fnref (lib-ref nm)) [a])))
+                                     calls (fn [fs] (mapv (fn [f] (list 'x (list 'ecall (list 'fnref (self-ref f)) []))) fs))
                                      body (case (str result)
                                             "i32" [(pr "_mlir_runner_print_i32" (ai (list 'call callee [])))] "i64" [(pr "_mlir_runner_print_i64" (ai (list 'call callee [])))]
                                             "f32" [(pr "_mlir_runner_print_f32" (af (list 'fcall callee [])))]
-                                            "void" [(list 'x (list 'ecall callee []))] (no "entry" "the entry's result " result))]
+                                            "void" [(list 'x (list 'ecall callee []))] (no "entry" "the entry's result " result))
+                                     ;; ORC's GlobalCtorDtorScraper: the constructors by priority, the entry, the destructors (the
+                                     ;; ExecutionEngine's end, before the result is printed: none beside a result, above)
+                                     body (vec (concat (calls ctors) body (calls dtors)))]
                                  (list 'code (fn-ph "main" "main") 0 0 0 0 0 [] (list 'do (conj body '(ret (reti (i 0))))))))}
             globals (vec (for [[nm s] syms :when (= :var (:kind s))]
                            (let [t (:type s) n (prod (second t)) v (:value s) et (elem t)
@@ -2073,7 +2190,7 @@
                              (when-not (or (nil? v) (= v 'unit)) (let [^bytes x (lanes-bytes (dense-lanes v n et (vec (second t))) et)] (System/arraycopy x 0 b 0 (min (alength x) (alength b)))))
                              (object! [:self nm] b (:align s)))))
             consts (vec (for [[nm b] (:objs @*consts*)] (object! [:self nm] b 16)))]
-        {:fns (vec (:fns emit/*fr*)) :sts (vec (:sts emit/*fr*)) :objs (into globals consts) :fcands (conj fns main)}))))))
+        {:fns (vec (:fns emit/*fr*)) :sts (vec (:sts emit/*fr*)) :objs (into globals consts) :fcands (conj fns main)}))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; a run: its module lowered, linked and judged by CR2; its output judged as mliri's
@@ -2128,6 +2245,14 @@
   (let [un #(str/replace % #"\\\\(.)" (fn [[_ c]] (case c "t" "\t" "n" "\n" c))) t ((requiring-resolve 'arbace.mlir.mliri/rv-table) forms text path)]
     (when-not t (no "run" "the runtime verification's table: the walk is not the generic print's"))
     (mapv (fn [l] (let [[ix nm op loc] (str/split l #"\t")] [(Long/parseLong ix) nm (when verbose? (un op)) (un loc)])) (str/split-lines t))))
+(defn- no-implicit-module?
+  "Whether the RUN command at LINE (1-based) of TEXT, its continuation lines with it, gives mlir-runner --no-implicit-module:
+  the driver's option the run's plan does not carry (JitRunner.cpp's parseMLIRInput)."
+  [^String text line]
+  (when line
+    (let [ls (drop (dec (long line)) (str/split-lines text))
+          cmd (loop [[l & more] ls acc []] (if (and l (str/ends-with? (str/trim l) "\\")) (recur more (conj acc l)) (conj acc (str l))))]
+      (boolean (some #(re-find #"(^|\s)--?no-implicit-module(\s|$)" %) cmd)))))
 (defn runs-of
   "FILE's runs (arbace.mlir.mliri/plan-runs) with their forms (the math passes a run names applied, as mliri's driver has them):
   [{:id :run :forms}], or {:unread WHY}."
@@ -2139,7 +2264,7 @@
       (let [forms (memoize (fn [ms] ((requiring-resolve 'arbace.repr.mlir.asmprinter/resolve-aliases) (if (seq ms) ((requiring-resolve 'arbace.mlir.mliri/run-math-passes) (:forms r) ms) (:forms r)))))]
         (mapv (fn [run] {:id (str file "#" (:line run)) :corpus corpus :file file :path path
                           ;; a check file %t is the test's own copy (cp %s %t)
-                          :run (cond-> (update run :filecheck (fn [a] (when a (mapv #(if (= "%t" %) "%s" %) a)))) (re-find #"REQUIRES:.*asserts" text) (assoc :asserts true)) :forms #(forms (:math run))
+                          :run (cond-> (update run :filecheck (fn [a] (when a (mapv #(if (= "%t" %) "%s" %) a)))) (re-find #"REQUIRES:.*asserts" text) (assoc :asserts true) (no-implicit-module? text (:line run)) (assoc :no-implicit-module true)) :forms #(forms (:math run))
                           :rv (when (:rv-verbose run) (delay (rv-rows (:forms r) text (if (str/starts-with? file "@") (subs file 1) path) (= 1 (:rv-verbose run)))))})
               ((requiring-resolve 'arbace.mlir.mliri/plan-runs) text))))))
 
@@ -2147,14 +2272,23 @@
   "A run's module lowered: {:fragment FR} or {:refused WHY}."
   [{:keys [run forms rv]}]
   (try {:fragment (lower-module (forms) {:entry (str (or (:entry run) "main")) :result (str (or (:result run) "f32"))
-                                         :assert-no-abort (boolean (some #(= "--assert-no-abort" %) (:options run))) :arm-sme (boolean (some #(= "--arm-sme" %) (:options run))) :env (:env run) :sparse-codegen (boolean (some #(= "--sparse-codegen" %) (:options run))) :matrix-row-major (boolean (some #(= "--matrix-row-major" %) (:options run))) :rv (some-> rv deref)})}
+                                         :assert-no-abort (boolean (some #(= "--assert-no-abort" %) (:options run))) :arm-sme (boolean (some #(= "--arm-sme" %) (:options run))) :env (:env run) :sparse-codegen (boolean (some #(= "--sparse-codegen" %) (:options run))) :matrix-row-major (boolean (some #(= "--matrix-row-major" %) (:options run))) :no-implicit-module (boolean (:no-implicit-module run)) :rv (some-> rv deref)})}
        (catch arbace.lang.ExceptionInfo e (if-let [c (:mlirflat/class (ex-data e))] {:refused (str c ": " (.getMessage e))} (throw e)))))
 
-(defn- run-refusal "What a run asks of its driver that the lowering does not give, or nil." [run]
-  (let [opts (set (:options run))]
-    (cond (:asserts run) "run: a test of the JIT's debug output (REQUIRES: asserts)"
-          (= "lli" (:result run)) "run: lli's module"
+(defn- run-refusal
+  "What a run R asks of its driver that the lowering does not give, or nil: each class says what is missing (SPEC §35.12)."
+  [r]
+  (let [run (:run r)
+        x86 (fn [] (try (into (sorted-set) (for [o (op-seq ((:forms r))) :let [n (str (nth o 2))] :when (str/starts-with? n "x86.")] n)) (catch Throwable _ #{})))]
+    (cond (:asserts run) "asserts: a test of the JIT's debug output (REQUIRES: asserts), which only LLVM's build with assertions prints"
+          (= "lli" (:result run))
+          (let [xs (x86)]
+            (if (some #(str/starts-with? % "x86.amx.") xs)
+              (str "amx: x86's AMX tiles (" (str/join ", " xs) "), which mliri does not run either")
+              (str "lli-x86: lli's module (mlir-translate --mlir-to-llvmir | lli --entry-function) and x86's own operations"
+                   (when (seq xs) (str " (" (str/join ", " xs) ")")) ", neither lowered")))
           (sequential? (:math run)) nil
+          (re-find #"enable-avx2" (str (:refused (:math run)))) (str "cpu-approx: " (:refused (:math run)))
           (:refused (:math run)) (str "run: " (:refused (:math run))))))
 
 (defn- list-runs
@@ -2171,7 +2305,7 @@
 (defn- lowered [r]
   (cond (:none r) {:throw "the list's line names no run"}
         (:unread r) {:refused (str "unread: " (:unread r))}
-        (run-refusal (:run r)) {:refused (run-refusal (:run r))}
+        (run-refusal r) {:refused (run-refusal r)}
         :else (try (lower-run r) (catch Throwable e {:throw (str (.getName (class e)) ": " (.getMessage e))}))))
 
 (defn recorded
@@ -2241,7 +2375,7 @@
               (System/exit (if (or (seq off) (empty? rows)) 1 0)))
     ;; the attribute table held to the pinned .td files (mlir/ods.edn) and to the operations lowered; its controls
     "attrs" (let [[_ root] args ods (:ops (read-string (slurp (str root "/mlir/ods.edn")))) t attrs/table wo attrs/ops-without
-                  low (into (sorted-set) (concat (keys @ops) (map str (concat (keys binops) (keys libm))) unop-names ["llvm.func"] (filter #(str/starts-with? % "sparse_tensor.") (keys sp-rules))))
+                  low (into (sorted-set) (concat (keys @ops) (map str (concat (keys binops) (keys libm))) unop-names ["llvm.func" "llvm.mlir.global_ctors" "llvm.mlir.global_dtors"] (filter #(str/starts-with? % "sparse_tensor.") (keys sp-rules))))
                   fs (table-faults low ods t wo)
                   ctl {"an attribute left out" (table-faults low ods (update t 'arith.addf dissoc 'roundingmode) wo)
                        "an operation left out" (table-faults low ods (dissoc t 'linalg.matmul) wo)

@@ -1635,3 +1635,109 @@ Decisions CRS23-A10b-B1 to B4 are built as recommended, not ruled.
 - Reviewed by a non-author: one medium finding (those rows), cured.
 
 Decision CRS23-A8c-B1 is built as recommended, not ruled.
+
+## 2026-12-23 05:49 UTC: the JVM crop's own leftovers: monitors, lambdas, nests, sealed classes, frames (jvm-left-1223)
+
+- **A frame's monitors** are kept as HotSpot's interpreter keeps them (JVMS 2.11.10): a method that returns or throws with one held, or releases one it does not hold, gets IllegalMonitorStateException and the monitors are released, so no thread waits for a frame that ended. In the class-file interpreter and in b2j alike.
+- **Lambdas of `super::m` and of private methods,** nest hosts and members, `Class.isSealed` with its permitted subclasses, and the error when a class extends a sealed one that does not name it.
+- **`bin/repr-jvm print --frames`** writes the StackMapTable of a class the text has none for. Java 26 links 176 of the 178 classes it wrote for the review; the other two are ill-typed on purpose.
+- **The review** (non-author) found that isSealed answered false without a word, by the loader even in a build, where the document said the opposite; a synchronized method that released its own monitor and then took another failed; and a frame that Java refuses. All cured. An executable whose runtime cannot record a sealed class now refuses it by name.
+- **Owed at a build,** named so in their rows: the fixtures monitor-held, lambda-special, nests, sealed and class-attributes; the records of stack traces may move, since a class file's frames name their source file now.
+
+Decisions JVL-1 to JVL-9 are built as recommended, not ruled.
+
+## 2026-12-23 06:00 UTC: every hand-written list of controls is compared with its source (core-lists-1223)
+
+- crs23-a10b found fourteen controls of jvm-eval that were defined and never run while its step passed. One helper (`bin/lib/core/control-list.bash`) now compares the list of each verb that writes one by hand with what its source defines, in both directions, and holds each listed control to a result: java-klass, java-emit, bound-sample, managed-sample and jvm-eval.
+- **No gap was found in any of the five.** Listed and defined: 22 and 22, 18 and 18, 27 and 23 (with families), 9 and 9, 40 and 40.
+- `--controls-list-only` of each verb compares the lists alone and builds nothing. `test/gate/control-lists-test.bash` (17 s) plants faults in the sources, in the lists and in the helper itself, and each must fail by its name.
+- Where the controls are only arms of the source's code, a pattern reads them, and every mention of a control that no pattern reads fails by file and line.
+- **Owed at the final head:** the five verbs' whole steps, java-emit's controls and world by hand.
+
+Decisions CL1 to CL4 are built as recommended, not ruled.
+
+## 2026-12-23 06:21 UTC: the C runtime's edges of pages, pipes and stacks (crt-four-1223)
+
+- **A read or write that runs into a page it may not touch** moves what Linux moves, by whole pages for a pipe and by bytes for a file, waits where Linux waits (a full pipe drained by another thread or by a child), and gives EFAULT where nothing was moved. `pipe` and `pipe2` into a bad buffer leave no descriptor open.
+- **`mremap` moves a page's protection with it** and refuses a range of two protections; **`mprotect`** checks its arguments in Linux's order.
+- **A thread's stack** may lie over several adjacent mappings and ends at its guard page: the program's own SIGSEGV handler runs there, where crt ended the program before.
+- Every row was run by gcc on Linux on this host and gave the same lines; both of ci's routes on the Mac: 128 of 128, 77 compiled. Reviewed by a non-author in three rounds, each mutant that lived given its row; the last cures read by the main session.
+- **Not in it:** a signal that interrupts a waiting write, `signalfd` and the thread a signal goes to (crt-signals-1223), and a system call's span over two mappings in the other runtimes (mem-w-1223).
+
+## 2026-12-23 06:22 UTC: the core's Go twin, built whole again, and a loop with no variables (j2g-order-cure-1223)
+
+- `bin/core-kernel corejrt-build` ran once since the runtime grew: 1,556 s, the largest process 22.4 GiB (arbace/jrt's compile, then arbace/lang's). Its header says so now; two earlier tries at 10 and 13 GiB were killed. No gate step builds the twin.
+- The check of Java's order over the core found an old fault there: the twin refused a `continue` in a loop with no variables, Clojure's `(loop [] … (recur))` too, by name and not in silence. Cured in `go/arbace/corejrt/load.ae`, with a loop probe in clojure-check that failed before.
+- On the cured twin: 322 of 323 rows of Java's order; the one left is the seed's own `getSimpleName`, right in a build of main, so it waits for the next seed.
+
+## 2026-12-23 06:26 UTC: C printed as Go passes Go pointers where the facts allow it (refs-go-1222)
+
+- **A pointer parameter that every caller fills with the address of an object or an array's element** is printed as a Go pointer or a slice, by the use maps of cfacts, which c2r shares (doc/core/SPEC.md §15.7.3). A program's parameters are tried in rounds: a call that cannot give a Go pointer declines the parameter, and the rounds end when none is declined. The switch is `CGO_REFS`, off by default.
+- **20 rows** with their recorded lists; each printed program runs as ci does.
+- **The review** (a non-author, twice) found that a parameter without a name took another one's place, that the units' store declined parameters it had not asked about, and that the SPEC called the guard against that redundant. Each has its row now, the store's one raised cold and warm. A parameter declined only for its caller's sake is tried again (one more printed); `(&n->in)->c` stays a named limit.
+- **Owed at the final head:** cgo-sample with its controls, the whole sample with the switch off, and the records of the rungs and the idiom with the switch off and on.
+- The census over the 78 programs of the rungs follows the landing; before slices it printed 7 of 140 parameters.
+
+The choices of §15.7.3 are built as recommended, not ruled.
+
+## 2026-12-23 06:33 UTC: small rows of the second sweep (small-rows-2-1223)
+
+- **Refusals that ended well:** `bin/clojure-tests --java-fixtures verify`, `bin/java-check`'s forms and `bin/javad vendor convert` ask for the converter's tool once, before anything is read or written, and refuse by name; a tool gone stale in the middle left an empty `:host` in a provenance.
+- **JavaScript's page shim:** `Response.text()`, `json()` and `Blob.text()` decode as the Encoding standard says: one byte order mark left out, one U+FFFD for each malformed part. Four rows failed before; `jsi shim --check` 49 pass, 113 of 113 controls held.
+- **A control that proved nothing:** managed-js's `skip-handler` never built for JavaScript's target; it builds now and is found at `bigmix`.
+- The prune of kept builds knows directories named by 32 hex digits too; stale sentences of three documents corrected, the JVM's monitors among them.
+- **Left:** test/gate/loads.edn lacks three files until an audited run (`bin/gate --loads-update`). Owed: core-js-run-shim's record, one rebuild of C++'s runtime for ci (its key moved by a comment).
+
+## 2026-12-23 06:37 UTC: WebAssembly's garbage-collected objects run on the core (wasm-gc-1223, step 1)
+
+- **A module that holds a struct, an array or an i31** is a managed unit: the flat program does not take it, and the core's evaluator runs it over wai's machine (doc/core/SPEC.md §22.19). `struct`, `array`, `i31`, `ref.test` and `ref.cast` are the evaluator's own steps, each over one body in `go/arbace/wai/twin.ae`; descriptors, `array.copy` and its like stay leaves.
+- **The specification's gc scripts:** 2,854 rows equal to wai's record, none different, none refused; the flat sample 9,194 equal. On the Mac.
+- **A managed unit and a flat module that share state** hold two copies of it. The review found that the wrong side's rows were refused and the stale ones kept. Now the provider's rows after that point are refused by name (`gc-link`); two scripts that failed before are fixtures, with a control for each half of the rule. Joining the two needs the boundary of §20.
+- A managed side that does not build fails by name, where its rows were counted as refused before.
+- **Said as it is:** nothing collects those objects yet; wai's interpreter and its generated cases hold their own two texts of the same instructions.
+
+Decisions CR11-W48 to W50 are built as recommended, not ruled. Next: the same modules compiled (managedc-wasm).
+
+## 2026-12-23 06:55 UTC: C++'s and Rust's runtimes as native code, and native images loaded by their seal (native-runtime-1222, native-load-1223)
+
+- **The runtime libraries are the core's own native units.** libstdc++, libc++abi and libunwind for C++, core, alloc and std for Rust are lowered from their LLVM modules, printed once and kept by their bytes (doc/core/BACKEND-PILOT.md §34); a program links them, so an exception thrown in native code is caught in native code. On arm64: 198 and 120 units, four programs 4 of 4, 1,957 functions native, none refused.
+- **Every module's constructors and destructors** run in the link's order, by the arrays and their priorities; a destructor of a `thread_local` that throws ends the program as clang's does.
+- **A native image is checked once.** The check's verdicts, the text's SHA-256 and the emitter's key are sealed into a binary form, loaded without reading an instruction (§35). An image of another text, another emitter or another check is refused by name; so is a changed byte anywhere. A kept image whose key moved is made again. 13 of 13 rows on amd64 and on arm64.
+- **The reviews** (non-authors, twice each) found two HIGHs in the first: a library whose key missed a unit's failure, and only one module's constructors run. In the second none; its findings on what a seal promises are cured.
+- **Named and left:** on the composed road only one module's constructors run (llvm-composed-1223, in work); Rust's uncaught panic that crosses a cleanup; what a start still reads of a unit's text (unit-load-1223, in work).
+- **Owed at the final head:** the runtimes' whole list, llvm-native's default sample, unit-stores' sample, the lists of wasm-flat and mlir-flat by sealed images.
+
+Decisions CR12-P111 to P122 are built as recommended, not ruled.
+
+## 2026-12-23 07:01 UTC: MLIR on the core: the runner's own refusals, global constructors, 128-bit moves, TOSA's max_pool2d (mlir-left-1223)
+
+- **13 more of the pinned integration tests run** with mliri's recorded verdict: ten runs whose expected result is a refusal of `mlir-runner` itself (no entry, an entry with arguments, a result of another type; its text on stderr, status 1) or a module's global constructors and destructors, by priority, as LLVM's JIT runs them; two that load and store 128-bit integers, moved as two halves; one of `tosa.max_pool2d`, lowered as `-tosa-to-linalg-named` does.
+- **The 24 left are refused by a class that says what is missing:** x86's AMX tiles 7, `lli` with x86's own operations 6, async's runtime 5 (mlir-async-1223, in work), a debug build's output 2, inline assembly 2, an AVX2 approximation 1, a variadic call 1.
+- **Judged:** two programs of its own (8 runs), four mutants each rejected by FileCheck or the status, the attribute table without a fault. Read by the main session: no finding.
+- **Owed at the final head:** the whole census. Its record's counts were written by hand from the classes, not by a run, so that run must give them.
+
+## 2026-12-23 07:06 UTC: amd64's real objects on the core: 94.7% of Alpine's libc lowered (crs23-rows-1223)
+
+- **Rows judged by the processor:** 1,135 records over 12,584 states and 147 that trap, 0 differ; 48 controls caught. New: `rcl`, `rcr` and rotations of memory, packed integers of 8 and 16 bits, shifts by a register's count, packed minimum, maximum, square root and compares, `lods`, `scas`, `cmps`, `cmpxchg` on registers, `cmpxchg8b`, bit counts from memory, 16-bit pushes and pops, `int3`.
+- **Alpine's libc.a, all 1,350 members:** 2,131 functions link, 2,019 lower (94.7%). 100 are refused in the function itself, every one at an x87 instruction (crs23-x87-1223 and its lowering, in work), 12 in a callee.
+- **Run by hand:** four programs that call 107 of libc's string, math and sorting functions print what the processor prints, 1,621 lines, byte for byte.
+- **Two faults found by running, not by the rows:** a switch in position-independent code keeps its cases as 32-bit differences, which the lowering did not follow and so trapped; and five controls of main's asm-flat-sample that judged by a status which crt-four-1223 made real, red on main from 5a0c85cb0b to this landing. A control is judged by its program's own verdict now.
+- **Also:** a condition on an instruction's own number settles what a shift leaves undefined; a compressed debug section is left out by its flag; a refused section of the assembly's judge is counted against a stated number; 12,000 random strings decode without a fault.
+- **Read by the main session:** no finding. **Owed at the final head:** arm64's two judges (the meaning table's probe and the controls' rule reach them), and a time for asm-amd64-meaning on a quiet host: 813 s on this loaded one against 78 s before; crs23-x87-1223's faster search comes next.
+
+Decisions CRS23-A7-C1 to C5 are built as recommended, not ruled.
+
+## 2026-12-23 07:10 UTC: Class files on the core: annotations and Class.forName (crs23-a10c-1223)
+
+- **Annotations are reflected from the class file:** those of classes, methods, constructors, fields and parameters, an annotation type's defaults, and type annotations outside code; only the ones whose type is kept at run time, as the JDK's own parser has it. Every kind of element value is covered. Not carried: a record's components.
+- **b2j had two faults there, cured:** an annotation of a type that is not kept at run time was visible, and an empty array element came out as an array of Object.
+- **Class.forName** of a name the program builds while it runs finds the class by the caller's loader, lifts it then, and initializes it or not as asked.
+- **Judged by Java 26 on the same class files:** both programs' lines are equal byte for byte, the order of an annotation's defaults included. 32 programs on the core's route, 44 controls listed both ways, four new ones caught by name; one mutant survives on this route and is said to be equivalent there, with the reason.
+- **Read by the main session:** no finding. **Owed at the final head:** b2j's whole fixtures, its units and corpus (every lifted `forName` takes the new way), the calls from jars.
+
+## 2026-12-23 07:12 UTC: C to Go: faster printing, and a bound on the store of units (cgo-speed-1223)
+
+- **The names a package uses are gathered once,** not looked for by a walk of the package per symbol: five programs of the sample together 163.2 s to 144.6 s, the printed text byte for byte the same.
+- **A guard where a filter was:** a function printed as plain cannot turn into one that needs the machine once the threads are settled; the code that dropped such a function in silence stops the run by name now. A program and a mutant show that the guard fires.
+- **The store of units has a bound:** ARBACE_UNIT_STORE_MAX_GIB, 2 by default; at most once an hour the files longest unused go, down to three quarters. My reading found that the first version counted and removed every file under the directory it was given, whoever wrote it: cured, only files in the shape the store writes are touched and no link is followed, with a control that plants others' files beside a store.
+- **Owed at the final head:** cgo's whole sample and its controls.

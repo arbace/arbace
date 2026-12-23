@@ -491,3 +491,28 @@
 (assert_trap (invoke "tcopy64" (i64.const -1) (i64.const 0) (i64.const 2)) "out of bounds table access")
 (assert_trap (invoke "tcopy64" (i64.const 0) (i64.const -1) (i64.const 2)) "out of bounds table access")
 (assert_trap (invoke "tinit64" (i64.const -1) (i32.const 0) (i32.const 2)) "out of bounds table access")
+
+;; CR11-W49 (doc/core/SPEC.md §22.19): gc's structs, arrays, i31 and casts as the evaluator's own steps over wai's objects: a
+;; subtype's struct cast to its supertype, a test of the subtype, i31's two signs, a packed array read signed; the controls
+;; i31-unsigned and cast-any (wasm-run-controls.txt) each change one of them
+(module
+  (type $s (sub (struct (field i32))))
+  (type $t (sub $s (struct (field i32) (field i64))))
+  (type $a (array (mut i32)))
+  (type $b (array (mut i8)))
+  (func (export "castnull") (param i32) (result i32) (ref.is_null (ref.cast (ref null $s) (ref.i31 (local.get 0)))))
+  (func (export "i31s") (param i32) (result i32) (i31.get_s (ref.i31 (local.get 0))))
+  (func (export "i31u") (param i32) (result i32) (i31.get_u (ref.i31 (local.get 0))))
+  (func (export "cast") (result i32) (struct.get $s 0 (ref.cast (ref $s) (struct.new $t (i32.const 7) (i64.const 1)))))
+  (func (export "test") (param i32) (result i32)
+    (ref.test (ref $t) (if (result anyref) (local.get 0) (then (struct.new $t (i32.const 1) (i64.const 2))) (else (struct.new $s (i32.const 1))))))
+  (func (export "len") (result i32) (array.len (array.new_fixed $a 3 (i32.const 1) (i32.const 2) (i32.const 3))))
+  (func (export "packed") (result i32) (array.get_s $b (array.new $b (i32.const 255) (i32.const 1)) (i32.const 0))))
+(assert_trap (invoke "castnull" (i32.const 3)) "cast failure")
+(assert_return (invoke "i31s" (i32.const 0x7fffffff)) (i32.const -1))
+(assert_return (invoke "i31u" (i32.const 0x7fffffff)) (i32.const 0x7fffffff))
+(assert_return (invoke "cast") (i32.const 7))
+(assert_return (invoke "test" (i32.const 1)) (i32.const 1))
+(assert_return (invoke "test" (i32.const 0)) (i32.const 0))
+(assert_return (invoke "len") (i32.const 3))
+(assert_return (invoke "packed") (i32.const -1))
