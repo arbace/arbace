@@ -649,3 +649,15 @@ The cure's review (sfmt-cure.chez, Chez 10.3.0; row `si/sfmt-cure`), built as re
   formatter's `display-condition`) saves and restores the outer one's cut, so both are cut. Named limit: a continuation captured
   inside a formatter is one-shot as every nested run's is (re-entering it after the report has given its text loses that
   report's text).
+- scheme-ports-1223, row `si/ports-look` (ports-look.chez, Chez 10.3.0's run of a systematic look at ports): `transcoded-port`
+  gives a new port over the bytes of the one it wraps and closes that one, as Chez's (`port-closed?` of it `#t`), so reads,
+  `read`, positions and every eol style and error mode work through it, and a bytevector output port's extractor gives what was
+  written through it (the read of a transcoded port named above as a limit is cured; A3). `unget-char` and `unget-u8` step the
+  port back over the last item read, the item given unused, as Chez's input index (an end of file pushed back is still read
+  first; the console keeps the item given). `port-closed?` is Chez's. A custom port's `read!` error names the caller (`get-char`),
+  and `get-output-string` of another port and the many-values error carry `&format`, their messages Chez's control strings
+  (`~s is not a string output port`, `returned ~s values to single value return context`; `si/complex`'s line of the latter
+  follows, built as recommended, not ruled by the user). Named limits, the row holding si's line: an encoding error under error
+  mode `raise` comes at `put-string` (Chez buffers and raises at `flush-output-port`), `(eol-style bogus)`'s syntax error carries
+  `&who` and `&trace` besides Chez's `&syntax` and `&message`, and `read`'s error on a transcoded port names a character position
+  (`at char 3`) where Chez names a byte position (`before file-position 5 ...; the character position might differ`, `si/sfmt-cure`).
