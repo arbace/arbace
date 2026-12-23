@@ -4668,7 +4668,15 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   where rustc refuses: two macro_rules! of one name both from macros' output (E0659, the review's t09); a macro of
   std's name, `vec`, by the glob of a module that a macro made (E0659, r07); a #[macro_export] macro of a macro's output named by its
   absolute path (rustc's lint macro_expanded_macro_exports_accessed_by_absolute_paths, denied by default, u03). The judge: macros.rs (127 programs, the
-  macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls).
+  macro told by its type), ambiguous.rs, b51, each call's value, b52, b53 and b53b, refused (c2r_mutability_controls);
+  rust-diff-1223's b90 to b111, what random programs against rustc and its review found (doc/rust/FRONTEND-SURVEY.md, "As built: random Rust programs
+  over the roads"): written generic arguments with a constant among them, associated constants, items of one name in two blocks, elements
+  moved out of an array, a macro's calls, constants in patterns and lengths, constructors through an alias, constants of no scalar,
+  closures as function pointers, a program's const fn in a constant, a variant before a trait's
+  item of its name, defaulted parameters not written, line!() in a macro, a length by a trait's constant, a trait shadowed in a block,
+  items a macro writes at the crate's level, structs named as type parameters, closures and expressions of a macro used twice,
+  closures by name to an FnOnce bound, lengths by the place, a macro's name for a type by each call's imports; an x or a y in the name plants a fault whose wrong
+  output must show.
 - **A method by the traits in scope** (rust-traits-1223; rustc_hir_typeck's method/probe.rs, rustc_resolve's traits_in_scope): typeck
   took every trait of the crate as in scope, so of two that give a type one method name it could call another one than rustc, with no
   word. resolve now notes, at each method call and each type-relative path, the traits its place sees (`note-traits!`): the module's
@@ -4693,11 +4701,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   not known whole (`:unsure`), every trait is asked, and two that apply stop the run. A library's file asks every trait, as before.
   That file's names are std's impls by number, so it holds the digest of the std-iface.edn it was made with, and a program is refused by
   name under another (`check-pin!`; dup-check's control).
-  **Limits.** Silent, another function called: a macro called twice in one function, a type's name in it meaning another type at each
-  call by a block's import, takes the last call's for both, the name written in the macro or passed to it. With
-  `macro_rules! mm { ($t:ident) => { $t::v() } }`, `use a::S;` and `a::S::v` 1, `a::b::S::v` 2, `mm!(S) * 10 + { use a::b::S; mm!(S) }` is
-  12 and 22 here. A trait's import differing so is told apart.
-  A wrong program taken: an unstable item of std found alone (E0658); a bound's argument of the wrong type (`X::put(&x, 5u32)` under
+  **Limits.** A wrong program taken: an unstable item of std found alone (E0658); a bound's argument of the wrong type (`X::put(&x, 5u32)` under
   `X: Put<u8>`, E0308), which is the types check's to refuse (t39), so taken where that is off, as every E0308; two bounds of one trait
   apart by lifetimes only (E0283); `d.sz()` on a `&dyn D` where `sz` has `where Self: Sized`; a call whose arguments' count or
   clauses are wrong once its function is found (`St::mf()`, E0061; `x.sort()` of a `Vec<St>`, `St` not Ord, E0277).
