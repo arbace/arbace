@@ -3,7 +3,8 @@
 
 (ns arbace.rust.front.body-check
   "A body's expressions rustc refuses for what they are (doc/core/SPEC.md §15.5), beside the types check (arbace.rust.front.types):
-  E0061, E0060 a call's number of arguments; E0277 a repeated value that is not Copy; E0015 a function not `const` called in a constant's, a static's or a `const fn`'s body; E0040 Drop::drop called; E0070, E0067 an
+  E0061, E0060 a call's number of arguments; E0277 a repeated value that is not Copy; E0525, E0593 a closure that
+  is not what the callee's bound asks; E0015 a function not `const` called in a constant's, a static's or a `const fn`'s body; E0040 Drop::drop called; E0070, E0067 an
   assignment to no place; E0616, E0451 a field private to another module, in an expression and a pattern
 
     (check THIR PARAMS CONST?)   [{:code :words :span}], CONST? whether the body is evaluated at compile time"
@@ -35,7 +36,10 @@
 
 (def ^:private skipped #{:ty :user-ty :span :fn-span :scope :hir-id :region :init-scope :remainder :tsi})
 
-(defn check [thir params const?]
+(def ^:private kind-order {:fn 0 :fn-mut 1 :fn-once 2})
+(def ^:private fn-kinds {"core::ops::function::Fn" 0 "core::ops::function::FnMut" 1 "core::ops::function::FnOnce" 2})
+
+(defn check [thir params const? & [closure-kinds]]
   (let [found (atom []) say! (fn [code sp & ws] (swap! found conj {:code code :span sp :words (apply str ws)}))
         bare (fn [x] (if (= :scope (:k x)) (recur (:value x)) x))
         seen! (fn [code adt nm sp] (when (hidden-field? adt nm) (say! code sp "field `" (if (number? nm) (first (nth (tc/all-fields-of-variant adt) nm)) nm) "` of `" (name-of adt) "` is private")))]
@@ -43,8 +47,17 @@
        (cond (map? x)
              (let [sp (if (vector? (:span x)) (:span x) near)]
                (case (:k x)
-                 :call (let [ft (:ty (:fun x)) d (when (and (vector? ft) (= :fndef (first ft))) (second ft))]
+                 :call (let [ft (:ty (:fun x)) d (when (and (vector? ft) (= :fndef (first ft))) (second ft))
+                             ;; the clauses `F: Fn(A)` of the callee whose F is a closure of the body: [KIND WANTED PARAMETERS ARGUMENTS]
+                             asked (when (and d (seq closure-kinds))
+                                     (for [cl (tc/callee-clauses d (nth ft 2 nil)) :when (and (string? (first cl)) (fn-kinds (first cl)))
+                                           :let [[self tup] (second cl)] :when (and (vector? self) (= :closure (first self)) (get closure-kinds (second self)))]
+                                       [(kind-order (get closure-kinds (second self))) (fn-kinds (first cl)) (when (map? (nth self 2 nil)) (count (:inputs (nth self 2)))) (when (and (vector? tup) (= :tuple (first tup))) (count (second tup)))]))]
                          (cond (nil? d) nil
+                               (some (fn [[_ _ n m]] (and n m (not= n m))) asked)
+                               (say! "E0593" sp "closure is expected to take " (nth (first (filter (fn [[_ _ n m]] (and n m (not= n m))) asked)) 3) " arguments, but it takes another number")
+                               (some (fn [[k w]] (and k (> (long k) (long w)))) asked)
+                               (say! "E0525" sp "expected a closure that implements `Fn` or `FnMut`, but this one only implements what asks less")
                                (= d (some-> (c/lang "drop") (str "::drop"))) (say! "E0040" sp "explicit use of destructor method `" (name-of d) "`")
                                ;; (the types check's too, where it is on)
                                (when-let [[ins variadic] (types/callee-sig ft)] ((if variadic < not=) (count (:args x)) (count ins)))

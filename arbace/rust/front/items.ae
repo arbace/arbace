@@ -8,13 +8,13 @@
 
     an impl of a trait   E0046 an item missing; E0049 the number of a function's type parameters, E0050 of its parameters, E0053 a type
                          of its signature; E0185, E0186 `self`; E0323, E0324, E0325 an item of another kind; E0276, E0277, E0326 what a function
-                         asks beyond its trait's, a supertrait or an associated type's bound not met, a constant's type; E0199, E0200 `unsafe`
+                         asks beyond its trait's, a supertrait or an associated type's bound not met, a constant's type; E0379 `const`, E0449 `pub`; E0199, E0200 `unsafe`
     an impl              E0116, E0118, E0390 of a type not the crate's; E0117, E0210 of a trait not the crate's for one; E0120 Drop of
                          no ADT; E0184 Copy beside Drop; E0204, E0206 Copy; E0207 a parameter nothing determines; E0366, E0367 a Drop impl narrower
                          than its type
     a type               E0072 a value inside itself; E0081 a discriminant twice; E0106 a lifetime not written; E0392 a parameter unused; E0128 a default
                          that names a later one; E0084; E0044 a foreign function's type parameters
-    a type written       E0404, E0405, E0411, E0412 its name, a trait's; E0107 the number of its arguments; E0109 arguments of a primitive; E0121 `_` in a signature; E0038, E0191, E0225 of a trait object; E0658 `!` or an unstable item of a library; E0015 a length's call of a
+    a type written       E0404, E0405, E0411, E0425 its name, a trait's; E0401 an outer function's parameter; E0107 the number of its arguments; E0109 arguments of a primitive; E0121 `_` in a signature; E0038, E0191, E0225 of a trait object; E0658 `!` or an unstable item of a library; E0015 a length's call of a
                          function not `const`
 
   What is not surely wrong is taken: an unknown or an opaque type, a library's item its interface does not tell of
@@ -111,13 +111,22 @@
                  (tc/with-solver f (fn [] (let [a (tc/normalize-deep (tc/erase-ty (c/type-of (:id f)))) b (tc/normalize-deep (tc/erase-ty (c/subst (c/type-of def) targs)))]
                                             (when (and (not (has-part? #{:err :unknown :proj :opaque :infer :cexpr :cpath} [a b])) (not (types/same? a b)))
                                               [(err f "E0326" "`" (nm-of f) "` has an incompatible type for its trait: expected `" (show b) "`, found `" (show a) "`")]))))
-                 (and (= :fn kind) (= "AssocFn" (kind-of f)))
+                 (and (= :fn kind) (= "AssocFn" (kind-of f)) (number? def))
                  (let [names (fn [id] (set (mapcat (fn [c] (when (= :trait (first c)) (super-closure (first (second c))))) (c/explicit-clauses id))))
                        own (set (map :index (own-params (:id f)))) told (into (names (:id d)) (names def))]
                    (when-let [c (first (for [c (c/explicit-clauses (:id f)) :when (and (= :trait (first c)) (number? def))
                                              :let [[t as] (second c)] :when (and (= :param (first (first as))) (own (second (first as))) (not (told t)) (not (#{"core::marker::Sized" "core::marker::MetaSized" "core::marker::PointeeSized"} t)))] (second c)))]
                      [(err f "E0276" "impl has stricter requirements than trait: `" (show (first (second c))) ": " (def-name (first c)) "`")])))))
            (get *kids* (:id d)))))
+
+(defn- member-errors
+  "E0379 a trait's function, or its impl's, that is `const`; E0449 a visibility written on an item of a trait's impl"
+  [d]
+  (let [p (c/def-of (:parent d)) n (:node d) of-trait? (and (impl? p) (:of-trait (:node p)))]
+    (concat
+     (when (and (= "AssocFn" (kind-of d)) (or of-trait? (= "Trait" (kind-of p))) (= :const (:constness (:header n))) (not (:constness (:node p))) (not (tc/has-feature?)))
+       [(err d "E0379" "functions in " (if of-trait? "trait impls" "traits") " cannot be declared const")])
+     (when (and of-trait? (word-kind (kind-of d)) (:vis n)) [(err d "E0449" "visibility qualifiers are not permitted here: `" (nm-of d) "`")]))))
 
 (defn- drop-errors
   "E0366, E0367: a Drop impl D narrower than its type SELF"
@@ -367,7 +376,7 @@
             (let [ga (:args (peek (vec (:segs (:trait b))))) given (set (map :ident (:constraints ga)))
                   set-by (fn [n] (some (fn [u] (when (number? u) (some #(= n (second (:data (when (number? (second %)) (c/def-of (second %)))) )) (filter #(= :proj (first %)) (c/explicit-clauses u))))) (super-closure t)))
                   need (when-not (:paren ga)
-                         (for [u (super-closure t) :when (number? u) k (kids u "AssocTy") :when (not (or (where-sized? (:node k)) (contains? given (nm-of k)) (set-by (nm-of k))))] (nm-of k)))]
+                         (for [u (super-closure t) :when (number? u) k (kids (c/def-of u) "AssocTy") :when (not (or (where-sized? (:node k)) (contains? given (nm-of k)) (set-by (nm-of k))))] (nm-of k)))]
               (when (seq need) [(at d x "E0191" "the value of the associated type `" (first need) "` in `" (def-name t) "` must be specified")])))))))
 
 (defn- argument-errors
@@ -388,7 +397,8 @@
                    (doseq [[p tr?] [(when (and (= :ty (:node x)) (= :path (:kind x))) [(:path x) false]) (when (map? (:trait x)) [(:trait x) true]) (when (:of-trait x) [(:path (:of-trait x)) true])]
                            :when (and p (not (:lang p)) (nil? (:krate p)) (vector? (:span p)) (not (and c/*expansion-span?* (c/*expansion-span?* (:span p)))))]
                      (let [[k t kd] (try (c/res-def p) (catch Exception _ [:none])) nm (str/join "::" (map :ident (:segs p)))]
-                       (cond (and (= :unresolved k) (= 1 (count (:segs p)))) (say! p (cond (= "Self" nm) "E0411" tr? "E0405" :else "E0412") "cannot find " (if tr? "trait" "type") " `" nm "` in this scope")
+                       (cond (and (= :param k) (nil? t)) (say! p "E0401" "can't use generic parameter `" nm "` from outer item")
+                             (and (= :unresolved k) (= 1 (count (:segs p)))) (say! p (cond (= "Self" nm) "E0411" tr? "E0405" :else "E0425") "cannot find " (if tr? "trait" "type") " `" nm "` in this scope")
                              (and tr? (or (= :prim k) (and (#{:local :ext} k) (#{"Struct" "Enum" "Union" "TyAlias"} (str kd))))) (say! p "E0404" "expected trait, found `" nm "`"))))
                    (when (and (= :ty (:node x)) (= :path (:kind x)) (not (:lang (:path x))))
                      (let [segs (:segs (:path x)) ga (:args (peek segs)) [k t kd] (try (c/res-def (:path x)) (catch Exception _ nil))
@@ -426,7 +436,7 @@
 ;; ---------------------------------------------------------------------------------------------
 
 (defn errors []
-  (let [ds (c/defs) safe (fn [f & args] (try (doall (apply f args)) (catch Exception e (when (System/getenv "RF_ITEMS_TRACE") (binding [*out* *err*] (println "items:" e))) nil)))
+  (let [ds (c/defs) safe (fn [f & args] (try (doall (apply f args)) (catch Exception e (when (System/getenv "RF_ITEMS_TRACE") (binding [*out* *err*] (println "items:" (str e)))) nil)))
         adts (fn [tr] (set (for [d ds :when (impl? d) :let [[self tref] (try (c/impl-header (:id d)) (catch Exception _ nil))] :when (and tref (= tr (first tref)) (= :adt (first self)))] (second self))))]
     (binding [*kids* (group-by :parent ds)]
       (let [drops (adts (c/lang "drop"))]
@@ -434,6 +444,7 @@
               (mapcat (fn [d] (when (impl? d) (concat (safe impl-errors d) (safe coherence-errors d) (safe copy-errors d drops) (safe unconstrained-errors d)))) ds)
               (mapcat (fn [d] (when (#{"Struct" "Union" "Enum"} (kind-of d)) (safe type-errors d))) ds)
               (mapcat (fn [d] (when-not (:foreign (:node d)) (concat (safe lifetime-errors d) (safe placeholder-errors d)))) ds)
+              (mapcat (fn [d] (when (word-kind (kind-of d)) (safe member-errors d))) ds)
               (mapcat (fn [d] (when (and (#{"Fn" "AssocFn" "Struct" "Union" "Enum"} (kind-of d)) (not (:foreign (:node d)))) (safe written-errors d))) ds)
               (mapcat (fn [d] (when (and (:foreign (:node d)) (= "Fn" (kind-of d)))
                                 (safe (fn [d] (when (seq (own-params (:id d))) [(err d "E0044" "foreign items may not have type parameters")])) d))) ds)
