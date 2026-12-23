@@ -86,11 +86,18 @@ wasm_record_hold "$(wasm_record_body "$t/w0.tsv")" "$rec" > "$t/o" && no "P2: no
 # change to the record kept the step's key): the step's declaration, its {:name line and its continuation lines (three spaces in),
 # names the record. One awk, no pipe (the review of gate-rows-1222, finding 3: busybox awk writes a line at a time, so `awk | grep
 # -q` under pipefail failed when grep's early exit killed awk; the range also ran on to the next step's name, the file's rest)
+step_reads() { # STEPS STEP PATH: STEP of STEPS names PATH among its strings, or a directory ("DIR/") that holds it (as core-wasm has)
+  awk -v s="$2" -v r="$3" '/^  \{:name / { on = ($2 == s) } on && !/^  \{:name / && !/^   / { on = 0 }
+    on { n = split($0, q, "\""); for (i = 2; i <= n; i += 2) if (q[i] == r || (q[i] ~ /\/$/ && index(r, q[i]) == 1)) f = 1 } END { exit !f }' "$1"
+}
 for sr in core-wasm:test/core/kernel/wasm-results.edn core-kernel-flat:test/core/kernel/flat-results.edn; do
-  awk -v s="${sr%%:*}" -v r="\"${sr#*:}\"" '/^  \{:name / { on = ($2 == s) } on && !/^  \{:name / && !/^   / { on = 0 }
-    on && index($0, r) { f = 1 } END { exit !f }' "$here/test/gate/steps.edn" \
+  step_reads "$here/test/gate/steps.edn" "${sr%%:*}" "${sr#*:}" \
     && ok "P2: ${sr%%:*}'s inputs hold ${sr#*:}" || no "P2: ${sr%%:*}'s inputs lack its record ${sr#*:}"
 done
+# its controls: another directory, the directory without its slash, the record in the next step alone
+printf '  {:name a :phase :full\n   :inputs ["bin/" "test/x/y"]}\n  {:name b :inputs ["test/x/y/"]}\n' > "$t/steps.edn"
+step_reads "$t/steps.edn" a test/x/y/r.edn && no "P2: a step without its record passed" || ok "P2: a step whose inputs lack its record fails"
+step_reads "$t/steps.edn" b test/x/y/r.edn && ok "P2: a step whose input is the record's directory passes" || no "P2: the record's directory not taken"
 
 # ---- P3: core-managed-compile-python's essential (bin/lib/core/managed-python)
 eval "$(fn mp_judged "$here/bin/lib/core/managed-python")"

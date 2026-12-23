@@ -69,6 +69,7 @@
    "cse-call" "a shared load kept over a call"
    "cse-arm" "a value shared after a branch that computed it in one arm"
    "inline-trace" "a leaf that may trap inlined, its name lost from the fault's line"
+   "inner-return" "a return inside a leaf's returned value taken for the leaf's alone, the caller left by it"
    "shared-slots" "every inlined call of a caller in the same slots"
    "atomic-weak" "an atomic access taken for a load that cannot fault, a fence for nothing"
    "volatile-drop" "an unused volatile read dropped as a read that cannot fault is"
@@ -484,8 +485,11 @@
         fail (fn [] (throw (ex-info "no value" {::none true})))
         bool (fn [x] (if (= 'bool (first x)) (second x) (fail)))]
     (letfn [(join [a b] (or (first a) (first b)))
+            ;; v's bits at the signed width whose minimum is m, sign-extended (ci's signedAt)
+            (at [^long v ^long m] (let [k (- 63 (Long/numberOfTrailingZeros m))] (bit-shift-right (bit-shift-left v k) k)))
             (div [f a b m]
-              (let [x (long (second a)) y (long (second b))]
+              (let [signed ('#{ci/SDiv ci/SRem} f)
+                    x (long (if signed (at (second a) (second m)) (second a))) y (long (if signed (at (second b) (second m)) (second b)))]
                 (case f
                   (ci/SDiv ci/SRem) (cond (zero? y) (if (mutant? "fold-trap") 0 (fail))
                                           (and (= y -1) (= x (long (second m)))) (fail)
@@ -1186,6 +1190,8 @@
       {:before roots :value nil}
       (let [before (subvec roots 0 i) t (roots i) after (subvec roots (inc i))]
         (cond
+          ;; a return inside the returned value or the condition (`return 1 + ({ if (n < 0) return -100; n; })`) would be the caller's
+          (and (some returns? (:in t)) (not (mutant? "inner-return"))) {:refused "a return inside a loop or a statement expression"}
           (= 'core.return (:name t)) {:before before :value (first (:in t))}
           (and (= 'scf.if (:name t)) (nil? (:rcls t)))
           (let [[a b] (map #(when % (flat-roots (:roots %))) (:regions t))
@@ -1316,8 +1322,8 @@
   the functions it names) :run a function of the unit's commands and its functions' attributes}. A change of what a pass gives
   takes a new version."
   (let [each (fn [f] (fn [cs _] (mapv f cs)))]
-    {"inline" {:version 3 :key :content :run inline-pass-unit}
-     "inline-untraced" {:version 1 :key :content :run (fn [cs funcs] (binding [*untraced* true] (inline-pass-unit cs funcs)))}
+    {"inline" {:version 4 :key :content :run inline-pass-unit}
+     "inline-untraced" {:version 2 :key :content :run (fn [cs funcs] (binding [*untraced* true] (inline-pass-unit cs funcs)))}
      "promote" {:version 1 :key :name :run (each promote-pass)}
      "cse" {:version 1 :key :name :run (each cse-pass)}
      "forward" {:version 3 :key :name :run (each forward-pass)}
