@@ -1,8 +1,8 @@
 # The assembly crops and the class files on the core (CRS23): the design
 
 CRS23 (a), ruled 2026-12-17, puts the assembly crops last on the core; doc/JOURNAL.md puts them and the JVM's class files after
-the present goal, as the plan's next stage. This document prepares that stage. Nothing of it is built. The decisions in §8 are
-recommendations, not rulings. Measured on 2026-12-22, on the amd64 host with stage 0, on main at a762fd571; a time is one run on a
+the present goal, as the plan's next stage. This document prepares that stage. **The user approved it on 2026-12-22 (21:29 UTC), D1 to
+D5 as recommended, and made it part of the present goal**; what is built is told in SPEC.md, a section a slice. Measured on 2026-12-22, on the amd64 host with stage 0, on main at a762fd571; a time is one run on a
 shared host.
 
 ## 1. The recommendation
@@ -235,7 +235,7 @@ members of newlib's libc.a. **Controls**: a register changed; `C_ADD` made `ADD`
 instruction left out; a branch into the middle of an instruction. **Done** when every byte of these comes back and each control
 fails by name.
 
-## 8. Decisions for the user (none ruled)
+## 8. Decisions (each ruled as recommended, the user, 2026-12-22)
 
 **D1. What "on the core" means for a machine.**
 - (a) Two levels: a lossless machine dialect, and its meaning by lowering to the flat dialect.

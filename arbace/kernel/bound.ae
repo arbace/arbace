@@ -1247,6 +1247,24 @@
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the check and its controls
 
+(def ^:private ref-pins
+  "The oracle tier's reference of cross (tools/boundref/run, doc/core/SPEC.md §20.12, CR8-M7 (c)): its record's pins, the digests
+  of the seven files it was made from (cross.c, cross.scm, cross.expect, tools/boundref's four), gcc's and Chez's identities and
+  the status besides."
+  "test/core/bound/cross.ref.pins")
+
+(defn- ref-pins-problems
+  "mixed-ref-cure-1222: each \"SHA256 PATH\" line of the pins (text) against the bytes (read PATH) gives: nil when its seven agree,
+  else the paths that do not (missing or another digest), or how many files the pins name when not seven. SHA-256 alone, no
+  toolchain: the record (cross.ref.out, .err) holds only while the files it was made from are the tree's."
+  [text read]
+  (let [ls (keep #(when-let [[_ d f] (re-matches #"([0-9a-f]{64}) (.+)" %)] [d f]) (str/split-lines text))
+        hex (fn [^bytes b] (apply str (map #(let [x (bit-and (long %) 0xff)] (str (when (< x 16) "0") (Long/toHexString x)))
+                                           (.digest (java.security.MessageDigest/getInstance "SHA-256") b))))
+        bad (vec (for [[d f] ls :let [b (read f)] :when (not (and b (= d (hex b))))] f))]
+    (cond (not= 7 (count ls)) [(str "the pins name " (count ls) " files, not 7")]
+          (seq bad) bad)))
+
 (defn- swap-op "units us with every operation of name nm whose :sym_name is s changed by f (its attributes)." [us nm s f]
   (mapv (fn [u] (update u :forms (fn [fs] (mapv (fn [op] (if (and (= nm (k/op-name op)) (= s (:sym_name (attrs op))))
                                                          (apply list (map #(if (and (map? %) (contains? % :sym_name)) (f %) %) op))
@@ -1485,6 +1503,22 @@
                (if (not= text' have)
                  "BZ2_bzCompress's action declared s64: another adapter (imp_bbz_stream_s64__s32, its lowering s64), so the committed adapters.ae is stale"
                  "BZ2_bzCompress's action declared s64: the same adapters.ae")))))
+    ;; mixed-ref-cure-1222: the reference's pins the tree's, and their control (a byte of cross.scm changed)
+    (let [pins (java.io.File. (str root "/" ref-pins))
+          text (when (.exists pins) (slurp pins))
+          read (fn [f] (let [x (java.io.File. (str root "/" f))] (when (.isFile x) (java.nio.file.Files/readAllBytes (.toPath x)))))
+          ps (when text (ref-pins-problems text read))]
+      (row ref-pins (and text (nil? ps))
+           (cond (nil? text) "missing: tools/boundref/run record (the oracle tier's)"
+                 ps (str "not the tree's: " (str/join ", " ps) " (tools/boundref/run record, the oracle tier's, after its judge passes)")
+                 :else "its 7 digests the tree's: cross.c, cross.scm, cross.expect and tools/boundref's four files"))
+      (when text
+        (let [ps' (ref-pins-problems text (fn [f] (let [b (read f)]
+                                                    (if (and b (= f "test/core/bound/cross.scm"))
+                                                      (let [b' (aclone ^bytes b)] (aset-byte b' 0 (unchecked-byte (bit-xor 1 (long (aget b' 0))))) b')
+                                                      b))))]
+          (row "control ref-pins-byte" (= ps' ["test/core/bound/cross.scm"])
+               (str "a byte of cross.scm changed: " (if ps' (str "found, " (str/join ", " ps')) "not found"))))))
     (vec rows)))
 
 (defn- report [rows what]
