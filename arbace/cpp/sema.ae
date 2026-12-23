@@ -10002,6 +10002,10 @@
       (cast-node e :noop to)
       :else (fail :conversion "conversion from " (pr-str from) " to " (pr-str to)))))
 
+;; cpp-diff-1223: the code generator had judged few operands, so that a requirement, `requires { x++; }` of a const int or `x % 2` of
+;; a double, was satisfied that is not, and the wrong branch or overload taken
+(def ^:dynamic *in-requirement* false)
+
 ;; Implicit conversion sequences: {:rank 0 exact, 1 promotion, 2 conversion, 3 user-defined, 4 ellipsis, :sub n}
 
 (declare ctor-candidates resolve-overload analyze-implicit!)
@@ -10386,6 +10390,15 @@
             (let [rs (map #(ics % (:of pt)) (:items e))]
               (when (every? some? rs) {:rank (reduce max 0 (map #(long (:rank %)) rs))}))
             ;; (a non-const lvalue reference binds no list's temporary, [over.ics.list]/9 with [dcl.init.ref]/5)
+            ;; (cpp-diff-1223, the code generator: one element to a scalar, or a reference to one, is its own conversion, none when it
+            ;; has none, [over.ics.list]/9-10: `f({b})` of f(int &&) and f(unsigned long) for an object of `operator int`)
+            (and (not (checking?)) (abi/scalar? pt) (= 1 (count (:items e))) (not= :init-list (:op (first (:items e))))
+                 (or (:ty (first (:items e))) (= :fnset (:op (first (:items e))))))
+            ;; (an rvalue reference to the type of an lvalue element is chosen, the call then ill-formed, init-for)
+            (or (ics (first (:items e)) p)
+                (when (and (= :rref (:k p)) (= :lv (:cat (first (:items e)))) (= (abi/unq (:ty (first (:items e)))) (abi/unq pt)))
+                  {:rank 0 :sub -1 :refb true}))
+            (and (not (checking?)) (abi/scalar? pt) (some #(= :init-list (:op %)) (:items e))) nil
             (and (= :ref (:k p)) (not (:c pt)) (not (and (= 1 (count (:items e))) (lv? (first (:items e)))))) nil
             (and (abi/scalar? pt) (<= (count (:items e)) 1)) {:rank (if (seq (:items e)) (or (std-rank (rv (first (:items e))) (:ty (rv (first (:items e)))) pt) 9) 0)}
             :else nil))
@@ -12681,6 +12694,8 @@
             pt (:to t)
             at (:ty e)
             same (= (arr-unq at) (arr-unq pt))
+            _ (when (and *in-requirement* (not (checking?)) same (= :init-list (:op src)) (= :rref (:k t)) (= :lv (:cat e)) (abi/scalar? (abi/unq pt)))
+                (fail :init "an rvalue reference to a list's lvalue element"))
             ;; (cpp-rind, the checker: [dcl.init.ref]/4 with [conv.qual]/3 (DR 330), an array type reference-compatible with
             ;; another whose pointer converts to a pointer to it by a qualification conversion, `const int *const (&r)[4] = ar;`
             ;; for `int *ar[4]`: bound directly; it had bound a temporary and refused the non-const array reference, a false
@@ -13684,9 +13699,6 @@
       (and (abi/ptr? lt) (abi/ptr? rt)) {:op :cmp3 :l a :r (convert-scalar b lt false) :ct lt :ty (ordering-type "strong_ordering") :cat :pr}
       :else (fail :operator "<=> of " (pr-str lt) " and " (pr-str rt)))))
 
-;; cpp-diff-1223: the code generator had judged few operands, so that a requirement, `requires { x++; }` of a const int or `x % 2` of
-;; a double, was satisfied that is not, and the wrong branch or overload taken
-(def ^:dynamic *in-requirement* false)
 
 (defn- gen-operands!
   "The operands of types `lt` and `rt` a built-in binary operator takes ([expr.mul] to [expr.or]), or a refusal; `compound`: E1 op= E2's."

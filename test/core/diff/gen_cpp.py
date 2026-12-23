@@ -129,8 +129,10 @@ class Gen:
         self.seed, self.family, self.out, self.ind = seed, family, [], 1
         self.k, self.pn, self.classes, self.vars, self.funs, self.lab = 0, 0, [], [], [], 0
         self.excs, self.depth, self.loops, self.budget = [], 0, 0, 0
-        # what Arbace's front end refuses by name (doc/core/SPEC.md has the list) is in one program of eight, that the others be judged
-        self.gaps = {g for g in ("cxobj", "arrowstar", "nestlam", "plusfp", "packcap", "mpdown", "nttpcls", "gotodtor", "revint", "ctxbool", "bindcap", "bindarr", "autolist", "nttpauto") if self.pc(12)}
+        # what Arbace's front end refuses by name (doc/core/SPEC.md has the list) is in few programs, that the others be judged; what it
+        # had refused and takes now is in all
+        self.gaps = {g for g in ("cxobj", "nestlam", "packcap", "nttpcls", "gotodtor", "bindcap", "nttpauto") if self.pc(5)}
+        self.gaps |= {"arrowstar", "plusfp", "mpdown", "revint", "ctxbool", "bindarr", "autolist"}
 
     # ---------------------------------------------------------------------------------------------------------- output
     def p(self, s):
