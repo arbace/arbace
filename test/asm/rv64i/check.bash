@@ -41,10 +41,13 @@ grep -h -v 'recur arg\|Auto-boxing' "$work/build-aot.log" "$work/build-eval.log"
 exe=${RV64I_EXE:-$root/.tmp/rv64i/rv64i}
 # every run's /tmp is a directory of its own, WORK/tmp/NAME.TAG (RV64I_TMPDIR, emu.MapTmp: RV7's torture triage), unless the run's
 # environment names another
+# each run's standard input an empty file (emu-protect-1223: control c1's injected alu-imm reads its descriptor 0, and the runs of the
+# controls after it, read from the controls' list on the loop's standard input, were lost: left)
+: > "$work/empty.stdin"
 run() { # run NAME TAG [ENV...] -- ARGS...: WORK/NAME.TAG.{out,err,status}
   local n=$1 tag=$2 st=0; shift 2
   mkdir -p "$work/tmp/$n.$tag"
-  (cd "$work" && env RV64I_TMPDIR="$work/tmp/$n.$tag" "$@" > "$n.$tag.out" 2> "$n.$tag.err") || st=$?
+  (cd "$work" && env RV64I_TMPDIR="$work/tmp/$n.$tag" "$@" < "$work/empty.stdin" > "$n.$tag.out" 2> "$n.$tag.err") || st=$?
   echo "$st" > "$work/$n.$tag.status"
 }
 # linux-tmp's confinement (RV7's torture triage): its file in the run's own directory and none in the host's /tmp, else status 99
