@@ -13013,6 +13013,10 @@ routes run no code it touched.
 managedrun's measure on (`MANAGEDRUN_MEASURE=1`: `probe-measure`, and `watchdog` redefined for `gen.sps`, the live heap after
 two collections as an "M heap=" line), `RETAIN_M` resumes (default 100,000):
 
+(core-lists-1223, §37.6: the managedrun switches the sample runs, `force-overwrite keep-used leak-word no-pool pool-share
+drop-winds cross-ok wind-up kill-stop`, are held to tools/managedrun's `MANAGEDRUN_CONTROL` switch both ways and each to a run;
+`managed-sample --controls-list-only` alone.)
+
 | row | judged | its control |
 |---|---|---|
 | retention, the evaluator's route (no flag): gen-core.py switch | under 16 B kept a resume: 0.0 B | `MANAGEDRUN_CONTROL=keep-used` (704-4's bug: a used `:one` continuation keeps its frames) must keep over 256 B: 672 B, found |
@@ -19084,7 +19088,9 @@ none, at the end of the run: no program runs).
 bridge member suid serial enum defaults annotations synthetic republish enum-values serial-site serial-kind`), each found, its
 first difference named; `klass:permits` on t03218's sealed Shape, skipped by name on a host without `permits`; and
 `klass-refuse:enum`, two enums counted interp's by name. `bridge` and `republish` were not found by the first probes: Sib got a
-lambda of an interface with two erased descriptors, and a form between two `defclass`es.
+lambda of an interface with two erased descriptors, and a form between two `defclass`es. The list is held to the maker's
+`ctl?` calls both ways, with the three `jvm-eval` runs (`klass:pkg-private conflict forname`, its controls map's), each of its
+own to a result (§37.6; `java-klass --controls-list-only` alone).
 
 ### 24.24 The probes
 
@@ -19242,7 +19248,9 @@ emitter. Each of these builds or runs a corpus: Owed, by night.
 
 - `arbace.kernel.javaemit`: a region of a `unit.java`, read back from its text, as Go forms: methods, constructors, `<clinit>`,
   lambdas, serializable lambdas; its docstring says how.
-- `arbace.kernel.javaemit-check`, `bin/core-kernel java-emit judge | mutants | controls`: §24.26's judge.
+- `arbace.kernel.javaemit-check`, `bin/core-kernel java-emit judge | mutants | controls`: §24.26's judge. The faults the verbs
+  run (controls', world's, run's and compiled's lists, 18 in all) are held to the emitter's `ctl?` calls and its j2g's and
+  check's tests of `*control*` both ways (§37.6; `java-emit --controls-list-only` alone).
 - `arbace.kernel.javaemit-j2g`: j2g's own run with the emitter's bodies. `J2G_SOURCES="arbace.classes.analyze
   arbace.kernel.javaemit-j2g" J2G_CORE=all bin/j2g ...` (or a list of binary-name prefixes): the declarations, the reach, the
   files and the pools are j2g's, each reached body of a chosen class is lowered from the analysis j2g loaded
@@ -26015,6 +26023,10 @@ and the depth each with its refusal off; a side left to its reference machine; a
 an own handle kept until its drop; and the static ones of the check (a callee neither world defines, a type not built, an adapter
 not the signature's, a stale lowering).
 
+The controls bound-sample sets `CORE_BOUND_CONTROL` to, a list a part (`bound_ctls_cross`, `_duo`, `_trio`, `_quartet`,
+`_quintet`, `_compiled`), are held to tools/boundrun's tests of the variable both ways whatever the parts, and each part's to a
+verdict (core-lists-1223, §37.6; `bound-sample --controls-list-only` alone).
+
 ### 36.10 The next world: JavaScript or Python
 
 What each needs is one implementation of `corebound.Managed` in `go/arbace/coreworlds`, its side's lowering and definitions in
@@ -28142,6 +28154,60 @@ small on stubs:
   directory (F1). :core-tables goes where the kernel reads the tables (F2). test/c/ref-gcc15.edn goes where c_list reads it
   (F3). test/bin/core-inputs-test.bash holds each core step's drivers' literal test/ and tools/ paths to its inputs, with
   test/gate/core-inputs-exceptions.edn's reasons (F4). It found seven more steps declaring fixtures by name.
+
+### 37.6 Each verb's control list against its source, both ways (core-lists-1223)
+
+A10b's last look found fourteen controls of jvm-eval defined in `arbace.kernel.jvmeval` and never run, and the step passed: a
+check that could pass without judging. crs23-a10b-1223 cured jvm-eval alone; four more verbs wrote their control lists by
+hand in bash, apart from what their source defines. One helper now judges them, `bin/lib/core/control-list.bash`
+(root-guarded): given a verb's listed controls and the controls its source defines, a FAIL line by name for each defined and
+not listed (`FAIL control NAME: defined in SOURCE but not in VERB's list`), each listed and not defined, and, in a whole run,
+each listed and run to no result. Its planted control, `VERB-list`, runs with every comparison: the list with its first
+defined control left out, and with `ctl-planted-nowhere` added, must each fail by that name. A source's family (a prefix the
+source completes at run time) is held by any listed member and holds them.
+
+| verb | its list | the source's controls, read so | the results |
+|---|---|---|---|
+| java-klass | `klass_ctls` (17), `klass:permits`, `klass-refuse:enum`, and the `klass:` keys of `arbace.kernel.jvmeval`'s `controls` map (`pkg-private conflict forname`: jvm-eval runs them, its own list held to that map there) | `(ctl? "WHAT")` of arbace/kernel/javaklass.ae, `klass:WHAT`; java.ae's `(ctl? (str "klass-refuse:" KIND))`, the family `klass-refuse:*`: 22 with the family | `controls`: each of its own reached its verdict |
+| java-emit | `emit_controls` (controls' table, 12), `emit_world` (3) and `emit_world_store` (`store door store-name`), `emit_run_faults` (`late-read widen new-init`), `emit_compiled_fault`: 18 | `(ctl? "WHAT")` of javaemit.ae, `(= "WHAT" je/*control*)` of javaemit_j2g.ae, `(= je/*control* "WHAT")` of javaemit_check.ae: 18 | `controls` and `world` each theirs; `run` and `compiled` as before (a fault not found is a FAIL by name) |
+| bound-sample | `bound_ctls_PART` for cross, duo, trio, quartet, quintet and compiled; the parts' loops take their lists from them | tools/boundrun's Go: `VAR == "NAME"` and `!=` (ctl, c, s.what, the variable's `os.Getenv`), the case labels of a `switch ctl`, the families `os.Getenv(...) == "skip-"+side` and `strings.CutPrefix(ctl, "depth-")`: 23 with 2 families | each part's controls a verdict (`control NAME: ...`) |
+| managed-sample | `managed_ctls` (9) | tools/managedrun's `switch c := os.Getenv("MANAGEDRUN_CONTROL")`, its case labels: 9 | each a run (mrun, grid and the re-entrant force's write it down: they run in subshells) |
+| jvm-eval | `ctl_list` (40, crs23-a10b-1223's) | `arbace.kernel.jvmeval/controls`'s keys, the namespace loaded as its judge loads it (one tool run, seconds): 40 | each a `control NAME: ...` line in the run's outputs, as the judge reads them |
+
+The controls that are only arms of a source (a `ctl?` call, a switch's case, a comparison of the control's variable) are read by
+a fixed pattern, with the reader's own test: every line of the source that mentions the control (the variable, the `ctl?`
+call) must have as many reads as mentions once its bindings and a switch's head are taken out, else `FAIL VERB's reader:
+FILE:LINE`. bound-sample and java-emit have no single source of truth; managed-sample's is the switch, java-klass's the `ctl?`
+calls.
+
+`bin/core-kernel VERB --controls-list-only` runs the comparison and its planted control alone, nothing built or run (each
+verb's help names it; jvm-eval's loads its namespace, one tool run, no program run). jvm-eval's comparison was its judge's
+(crs23-a10b-1223's cd4289e492, a `controls-listed` line the driver wrote); at the merge of A10b it moved onto the helper, the
+judge's block gone, the same three failures by name and `jvm-eval-list` the helper's planted control (the list without
+`jvm-stack-map`, and with `ctl-planted-nowhere`). java-klass's and java-emit's `controls`, every bound-sample run (whatever the parts, before any build:
+a failure stops it, as a world without its `.expect` does) and every managed-sample run do it too. test/gate/control-lists-test.bash
+(bin/gate-tests, seconds, a stub host) runs the four on the checkout, then on a scratch copy each mutant fails by its name: an
+arm added to the source, a name dropped from the list, a listed name the source lacks, a mention no pattern reads (alone on its
+line or beside a read), a jvm-eval `klass:` key dropped, bound's `depth-*` family unheld; and the helper's own: a listed
+control with no result, and the planted control under a comparison that judges nothing.
+
+At 1605af66e7 the four lists are their sources' both ways, and at 6f92987ea0 jvm-eval's 40 too: no gap found.
+
+Not this shape, and left as they are: c2r's controls (bin/lib/core/c2r) and ocaml-o24's name each control inline, one by one,
+its check beside it, no list apart from them to fall behind. Not held by this helper: the managed compilers' faults
+(`MANAGEDC_MUTANT`, bound-build's and managed-compile's lists against arbace/kernel/managedc/*.ae), boundrun's runtime controls
+(`--controls`, a count a world: 8, 9, 14 or 21), managed-sample's mutated samples (`twice no-after force-value set-immutable`,
+the driver's own `mutate`), and arbace.kernel.java's `ctl?` controls, java-check's.
+
+Decisions, not ruled (built as recommended):
+- **CL1 the reader of a source with no table**: a fixed pattern with its own test (above); (b) a table of controls in each
+  source, read by the judge (a change to tools/boundrun and the emitter, more than this slice). *Recommended (a).*
+- **CL2 the controls another verb runs**: java-klass's three run by jvm-eval are counted listed by reading jvm-eval's source
+  (its `controls` map's `klass:` keys); (b) java-klass running them too. *Recommended (a)*: run once, held both ways.
+- **CL3 where java-emit's list is judged**: java-emit has no gate step; its comparison runs in gate-tests (control-lists-test,
+  its inputs the drivers and the sources) rather than in a new step. *Recommended.*
+- **CL4 a result**: a verdict line where the verb prints one by the control's name (java-klass, java-emit, bound-sample), a
+  run where it does not (managed-sample's messages name the fault in words).
 
 ## 38. Provenance across the stages (core-prov-1222)
 
@@ -31012,8 +31078,8 @@ every annotation.
 
 The driver's list of the controls is judged against `arbace.kernel.jvmeval`'s `controls` both ways (A10b's last look: fourteen
 defined controls were never run): a control defined and not listed, listed and not defined, or listed without a result fails by
-name, and the driver's control `jvm-eval-list` (the same lines judged with the list's first control left out) must fail by that
-name. The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
+name, and the driver's control `jvm-eval-list` (the list with its first control left out) must fail by that name. Since
+core-lists-1223 the comparison is the shared helper's, bin/lib/core/control-list.bash (§37.6), not the judge's. The gate (A10's review, H5): `core-jvm-eval` runs the programs, their judges and the controls (`bin/core-kernel jvm-eval`, which
 failed at its pin's check on every run until the review: test/jvm/bytecode-classes.sha256 names bare files, now checked from the
 classes' directory as bin/repr-jvm's bytecode-check does); `core-jvm-eval-b2j` the fixtures (`--b2j-fixtures`) and
 `core-jvm-eval-jar-calls` the frozen jar's calls (`--jar-calls`, the jar by its pin), which no step ran, though four of the review's
