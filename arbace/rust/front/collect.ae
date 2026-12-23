@@ -1027,6 +1027,24 @@
   (let [n (if (str/ends-with? t "size") 64 (parse-long (subs t 1))) m (bigint (.shiftLeft java.math.BigInteger/ONE (int n))) x (mod (bigint v) m)]
     (if (and (str/starts-with? t "i") (>= (* 2 x) m)) (- x m) x)))
 
+(defn- float-lit
+  "The value of the float literal X (`300f32`, `2.5`, `-1f64`), rounded to its type and kept in a double; nil for any other expression
+  and for an f16 or f128."
+  [x]
+  (cond (and (= :unary (:kind x)) (= "-" (:op x))) (some-> (float-lit (:expr x)) double -)
+        (= :lit (:kind x))
+        (let [l (:lit x) s (str (or (:symbol l) (:text l) l)) sfx (or (when-not (str/starts-with? s "0x") (re-find #"f16$|f32$|f64$|f128$" s)) (str (:suffix l)))
+              t (str/replace (str/replace s #"f(16|32|64|128)$" "") "_" "")]
+          (when (and (re-matches #"[0-9]+(\.[0-9]*)?([eE][-+]?[0-9]+)?" t) (or (= "f32" sfx) (= "f64" sfx) (and (= "" sfx) (re-find #"[.eE]" t))))
+            (if (= "f32" sfx) (double (Float/parseFloat t)) (Double/parseDouble t))))
+        :else nil))
+
+(defn- float->int "The double V converted to the integer type named T as Rust's `as` does: toward zero, saturating, a NaN 0." [t v]
+  (let [v (double v) n (if (str/ends-with? t "size") 64 (parse-long (subs t 1))) s (str/starts-with? t "i")
+        p (fn [k] (bigint (.shiftLeft java.math.BigInteger/ONE (int k)))) hi (- (p (if s (dec (long n)) n)) 1) lo (if s (- (p (dec (long n)))) 0N)]
+    (cond (Double/isNaN v) 0N (= v Double/POSITIVE_INFINITY) hi (= v Double/NEGATIVE_INFINITY) lo
+          :else (max lo (min hi (bigint (.toBigInteger (java.math.BigDecimal. v))))))))
+
 (declare inherent-const-defs)
 
 (defn- int-ty-of
@@ -1074,7 +1092,8 @@
     :lit (let [t (str (or (:symbol (:lit x)) (:text (:lit x)) (:lit x)))
                t (str/replace (str/replace t "_" "") #"(u|i)(8|16|32|64|128|size)$" "")]
            ;; (RF20: a hexadecimal, octal or binary literal too: `0x80`, `0b1110_0000`)
-           (cond (re-matches #"[0-9]+" t) (bigint t)
+           (cond (str/starts-with? (str (:suffix (:lit x))) "f") nil ; a float: `300f32`
+                 (re-matches #"[0-9]+" t) (bigint t)
                  (re-matches #"0x[0-9a-fA-F]+" t) (bigint (java.math.BigInteger. (subs t 2) 16))
                  (re-matches #"0o[0-7]+" t) (bigint (java.math.BigInteger. (subs t 2) 8))
                  (re-matches #"0b[01]+" t) (bigint (java.math.BigInteger. (subs t 2) 2))
@@ -1134,8 +1153,9 @@
     ;; C4 (2026-11-22): num_buffer's `$signed::MAX.ilog10() as usize + 2` (the helper's Buf `[MaybeUninit<u8>; 20]` for isize):
     ;; a cast to an integer type, `.ilog10()` of a positive one, and an integer type's MAX and MIN
     ;; (a cast's operand is typed alone, its unsuffixed literals i32; a literal's own value the cast's)
-    :cast (let [v (binding [*int-ty* nil *int-place* true] (eval-int* (:expr x))) t (prim-int-name (:ty x))]
-            (when (and v t) (int-wrap t v)))
+    :cast (let [t (prim-int-name (:ty x)) f (float-lit (:expr x))
+                v (when-not f (binding [*int-ty* nil *int-place* true] (eval-int* (:expr x))))]
+            (cond (and f t) (float->int t f) (and v t) (int-wrap t v)))
     :method (let [m (str (:ident (:seg x)))]
               (cond
                 (and (= "ilog10" m) (empty? (:args x)))

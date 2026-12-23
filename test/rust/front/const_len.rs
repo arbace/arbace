@@ -41,4 +41,9 @@ struct Z<const N: u8>;
 struct Y<const N: u64>;
 static L25: [Z<{ 0xF1 << 4 }>; 1] = [Z; 1]; //= 1, Z<16>
 static L26: [Y<{ 1 << 40 }>; 1] = [Y; 1]; //= 1, Y<1099511627776>
+static L27: [u8; 300f32 as u8 as usize] = [0; 300f32 as u8 as usize]; //= 255
+static L28: [u8; -1f32 as u8 as usize] = [0; -1f32 as u8 as usize]; //= 0
+static L29: [u8; 2.75 as usize] = [0; 2.75 as usize]; //= 2
+static L30: [u8; -200f64 as i8 as u8 as usize] = [0; -200f64 as i8 as u8 as usize]; //= 128
+static L31: [u8; (16777217f32 as u32 - 16777210) as usize] = [0; (16777217f32 as u32 - 16777210) as usize]; //= 6
 fn main() {}

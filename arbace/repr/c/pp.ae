@@ -1268,12 +1268,19 @@
 
 (declare expression conditional-expression)
 
+(defn- u8-unsigned?
+  "Whether the character constant's text `s` is a u8 one of an unsigned type: C23's char8_t, and C++'s where char8_t is a keyword (from
+  C++20, or -fchar8_t: __cpp_char8_t is defined); C++17's is a char."
+  [^Cpp c ^String s]
+  (and (.startsWith s "u8") (or (not (:cxx (.-cfg c))) (some? (.get ^HashMap (.-macros c) (mkey "__cpp_char8_t"))))))
+
 (defn- char-const-value
   "charConstValue: a character constant's value (char signed, as on linux/amd64)."
   ^long [^Cpp c ^Tok t]
   (let [s (.-src t)
         long? (= (.-ch t) :LONGCHARCONST)
-        u8? (.startsWith ^String s "u8") ; Arbace (CS143): a u8 character constant is unsigned (char8_t, C23 6.4.4.5)
+        ;; Arbace (CS143): a u8 character constant is unsigned (char8_t, C23 6.4.4.5; C++ from C++20 on, a char before)
+        u8? (u8-unsigned? c s)
         s (cond long? (subs s 1) (.startsWith ^String s "u8") (subs s 2) :else s)
         s (subs s 1 (dec (count s)))
         byte? (not long?)
@@ -1386,7 +1393,7 @@
                                         ;; Arbace (CS143): a u8 character constant is unsigned in #if (C23 6.4.4.5), and a u or U one
                                         ;; (queue 874); an L one is the target's wchar_t, an int: from 0x80000000 negative (libcpp's
                                         ;; wide_str_to_charconst)
-                                        (cond (= (ch t) :CHARCONST) (if (.startsWith ^String (src t) "u8") (UVal. v) v)
+                                        (cond (= (ch t) :CHARCONST) (if (u8-unsigned? c (src t)) (UVal. v) v)
                                               (.startsWith ^String (src t) "L") (if (>= (long v) 0x80000000) (- (long v) 0x100000000) v)
                                               :else (UVal. v))))
       :IDENTIFIER
@@ -1484,7 +1491,7 @@
                               (if (and eval (typed? e)) (if (u? e) (UVal. (bit-not (uv e))) (bit-not (long e))) e))))
       \! (do (ts-shift s) (if (no-right-operand? c s t) 0
                             (let [e (unary-expression c s eval)]
-                              (if eval (if (and (typed? e) (zero? (uv e))) 1 0) e))))
+                              (if (and eval (typed? e) (zero? (uv e))) 1 0)))) ; an int, evaluated or not
       (primary-expression c s eval))))
 
 (defn- left-assoc

@@ -12,6 +12,12 @@ enum U64 { u64 = 0xffffffffffffffffu };
 template <long N> struct I { static constexpr long v = N; };
 template <bool B> struct T { static constexpr int v = B; };
 template <E M> struct P { static constexpr long v = I<(M + 1)>::v; };
+enum { chr = '\xff' };
+enum UL { ul1 = ~0ul, ul2 = 1 };
+template <class X> struct SM { enum M { a = sizeof(X), b = (X)-1 }; };
+enum Sh : short { sh = 1 };
+int f(short) { return 1; }
+int f(int) { return 2; }
 constexpr long outside = big + 1;
 static E stored = big;
 int main() {
@@ -20,5 +26,7 @@ int main() {
   printf("%d %d %ld %d\n", T<(el < 0u)>::v, T<(s2 < 0u)>::v, I<(s2 / 2)>::v, T<(u64 > 0)>::v);
   printf("%ld %lld %lld %lld\n", outside, (long long)stored, (long long)n2, (long long)n3);
   printf("%zu %zu %zu %zu %zu %zu\n", sizeof(E), sizeof(UB), sizeof(EL), sizeof(Next), sizeof(Small), sizeof(U64));
+  printf("%d %d %lu %d %zu\n", chr + 0 < 0, ul1 > 0, (unsigned long)(ul1 / 2), ul2 > -1, sizeof(UL));
+  printf("%zu %zu %d %d\n", sizeof(SM<unsigned long>::M), sizeof(SM<int>::M), f(sh), f(s1));
   return 0;
 }

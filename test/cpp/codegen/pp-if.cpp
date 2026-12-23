@@ -31,4 +31,9 @@
 #else
 #define F 0
 #endif
-int main() { printf("%d %d %d %d %d %d\n", A, B, C, D, E, F); }
+#if (1 ? -1 : !1u) < 0 && (1 ? -1 : !0u) < 0
+#define G 1
+#else
+#define G 0
+#endif
+int main() { printf("%d %d %d %d %d %d %d\n", A, B, C, D, E, F, G); }
