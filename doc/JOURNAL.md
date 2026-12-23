@@ -2101,3 +2101,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Joined at the landing** with the lowering function by function and the auxiliary vector: the rows where they meet, 27 judged on this processor, 0 failed; the three processors' vector programs lowered in the streamed form.
 - **Decisions, built as recommended, not ruled by the user:** SPEC §46.5's X14 to X17.
 - **Owed:** one whole asm-flat run on each of the three processors at the end of this series; the compile check of the join, taken with the next landing of these files (the branch's own, before the join: 83 sources, 0 failed).
+
+## 2026-12-23 15:18 UTC: C printed as Rust: a pointee of lowered alignment; two rules of C one text for both raisers (cfacts-4-1223); two small ones
+
+- **A pointer to a type whose alignment a typedef lowers** (`aligned(1)`): c2r printed the plain `*p`, at which rustc's debug build aborts and on which no optimized one may rely. What it points at, its members and elements are now read and written as the one field of a packed `c2r_rt::Unaligned<T>`; the fixture's program equals gcc's, the control prints the plain access.
+- **A constant's conversion and the type a switch compares in** were written twice, in c2r and in cgo, and each had been cured alone: one text in cfacts now. `f(0)` for a pointer to an array prints. The analysis's 98 mutants run with its step, all caught, in half its former time.
+- **c2r's reference rungs in the gate** (decision built as recommended, not ruled): a full-gate step reads the pins and texts alone, 489 s; an oracle step runs the whole with rustc.
+- **main-red-2-1223, part 1:** core-kernel, ocaml-run, go-run and python-run are green on main; two of b2j's fixtures (indy-fail, nests) differ only because stage 0's runtime is older, and are pending by name, each by the whole of what it shows.
+- **native-arm64-lines-1223** (the Mac): the whole native sample on arm64 at main's head: 370 judged; one control's expected fault was amd64's, and has arm64's own now.
+- Read at the landing by a non-author, and the compile check of cfacts-4 with main merged: 0 failed. Owed at the final proofs: c2r-refs with rustc, the unit stores, j2g's edge (IdentityHashMap), cgo and c2r whole.
