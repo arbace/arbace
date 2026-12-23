@@ -41,6 +41,8 @@ static int run(void) {
   T(i4, E([3] = f(1) ? f(2) : f(3), [1] = f(4) && f(5), [0] = (f(6), f(7))), 674512, 7, 1, 0, 2);
   struct n r = ret(), s;
   if (r.h != 3 || r.q.x != 2 || r.t != 1) return __LINE__;
+  static struct { int n; char s[]; } x = {.s = "abc", .n = 3};   /* a flexible array's string stands, a member before it given after */
+  if (x.n != 3 || x.s[0] != 'a' || x.s[2] != 'c' || x.s[3]) return __LINE__;
   trace = 0; s = (struct n){.t = f(1), .q = g(3), .h = f(2)};
   if (trace != 231 || s.q.y != 4) return __LINE__;
   z = 1; int a[3] = {[2] = z, [1] = (z = 4), [0] = z};
