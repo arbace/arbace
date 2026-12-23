@@ -53,10 +53,19 @@
 (defn- out ^ByteArrayOutputStream [] (ByteArrayOutputStream.))
 (defn- bytes-of ^bytes [^ByteArrayOutputStream o] (.toByteArray o))
 
-(defn- check-u [^long v ^long bits what]
-  (when (or (neg? v) (>= v (bit-shift-left 1 bits)))
-    (throw (ex-info (str "repr/jvm: " what " " v " does not fit in " bits " bits") {:value v})))
-  v)
+(defn- in-range
+  "V when it is a whole number LO to HI, else refused by name (WHAT the field): a number is never cut to its field."
+  ^long [v lo hi what]
+  (if (and (integer? v) (<= lo v hi))
+    (long v)
+    (throw (ex-info (str "repr/jvm: " what " " (pr-str v) " is no whole number of " lo " to " hi) {:value v}))))
+;; the fields: u1, u2 and u4 unsigned, s1, s2 and s4 signed, WHAT the field's name
+(defn- u1 [o v what] (w1 o (in-range v 0 0xff what)))
+(defn- u2 [o v what] (w2 o (in-range v 0 0xffff what)))
+(defn- u4 [o v what] (w4 o (in-range v 0 0xffffffff what)))
+(defn- s1 [o v what] (w1 o (in-range v -128 127 what)))
+(defn- s2 [o v what] (w2 o (in-range v -32768 32767 what)))
+(defn- s4 [o v what] (w4 o (in-range v Integer/MIN_VALUE Integer/MAX_VALUE what)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; modified UTF-8 (JVMS 4.4.7)
@@ -148,7 +157,7 @@
   (let [n (if (seq entries)
             (let [[k form] (peek (vec entries))] (+ k (if ('#{Long Double} (first form)) 2 1)))
             1)]
-    (w2 o (check-u n 16 "the constant pool's count"))
+    (u2 o n "the constant pool's count")
     (loop [expect 1 es (seq entries)]
       (when es
         (let [[k form] (first es) head (first form)
@@ -159,16 +168,16 @@
           (case w
             :utf8 (let [x (second form)
                         bs (if (string? x) (mutf8-encode x) (unhex x))]
-                    (w2 o (check-u (alength bs) 16 "a Utf8's length")) (wb o bs))
-            :8 (let [v (long (if (= head 'Long) (second form) (bits-value (second form))))]
+                    (u2 o (alength bs) "a Utf8's length") (wb o bs))
+            :8 (let [v (if (= head 'Long) (in-range (second form) Long/MIN_VALUE Long/MAX_VALUE "a Long") (bits-value (second form)))]
                  (w4 o (unsigned-bit-shift-right v 32)) (w4 o v))
             (let [ops (case head
-                        Integer [(bit-and (long (second form)) 0xffffffff)]
+                        Integer [(bit-and (in-range (second form) Integer/MIN_VALUE Integer/MAX_VALUE "an Integer") 0xffffffff)]
                         Float [(bits-value (second form))]
                         (rest form))]
               (when (not= (count ops) (count w)) (throw (ex-info (str "repr/jvm: " head " takes " (count w) " operands") {:form form})))
               (doseq [[width v] (map vector w ops)]
-                (case (int width) 1 (w1 o (check-u v 8 (str head))) 2 (w2 o (check-u v 16 (str head))) 4 (w4 o v)))))
+                (case (int width) 1 (u1 o v head) 2 (u2 o v head) 4 (u4 o v head)))))
           (recur (+ (long k) (if (#{:8} w) 2 1)) (next es)))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -230,29 +239,37 @@
   (let [o (out)]
     (doseq [[pc nm & xs :as insn] insns]
       (let [[op kind] (or (ops/by-name nm) (throw (ex-info (str "repr/jvm: no instruction " nm) {:insn insn})))
-            here (.size o)]
+            here (.size o) x (first xs) y (second xs)]
         (when (not= pc here) (throw (ex-info (str "repr/jvm: instruction at " pc " where the code is at " here) {:insn insn})))
         (w1 o op)
         (case kind
           :none nil
-          (:s1 :cp1 :local :newarray) (w1 o (first xs))
-          (:s2 :cp2 :br2) (w2 o (first xs))
-          :br4 (w4 o (first xs))
-          :iinc (do (w1 o (first xs)) (w1 o (second xs)))
-          :multianewarray (do (w2 o (first xs)) (w1 o (second xs)))
-          :invokeinterface (do (w2 o (first xs)) (w1 o (second xs)) (w1 o (if (> (count xs) 2) (nth xs 2) 0)))
-          :invokedynamic (do (w2 o (first xs)) (w1 o (if (> (count xs) 1) (nth xs 1) 0)) (w1 o (if (> (count xs) 2) (nth xs 2) 0)))
+          :s1 (s1 o x nm)
+          (:cp1 :local :newarray) (u1 o x nm)
+          (:s2 :br2) (s2 o x nm)
+          :cp2 (u2 o x nm)
+          :br4 (s4 o x nm)
+          :iinc (do (u1 o x nm) (s1 o y nm))
+          :multianewarray (do (u2 o x nm) (u1 o y nm))
+          :invokeinterface (do (u2 o x nm) (u1 o y nm) (u1 o (if (> (count xs) 2) (nth xs 2) 0) nm))
+          :invokedynamic (do (u2 o x nm) (u1 o (if (> (count xs) 1) y 0) nm) (u1 o (if (> (count xs) 2) (nth xs 2) 0) nm))
           (:tableswitch :lookupswitch)
           (let [n (mod (- 4 (mod (inc (long pc)) 4)) 4)
                 pads (if (= kind :tableswitch) (nth xs 4 nil) (nth xs 2 nil))]
             (when (and pads (not= n (count pads)))
               (throw (ex-info (str "repr/jvm: a switch's padding of " (count pads) " bytes where its pc gives " n) {:insn insn})))
-            (dotimes [k n] (w1 o (if pads (nth pads k) 0)))
+            (dotimes [k n] (u1 o (if pads (nth pads k) 0) "a switch's padding"))
             (if (= kind :tableswitch)
-                (let [[d lo hi offs] xs] (w4 o d) (w4 o lo) (w4 o hi) (doseq [x offs] (w4 o x)))
-                (let [[d pairs] xs] (w4 o d) (w4 o (count pairs)) (doseq [[m x] pairs] (w4 o m) (w4 o x)))))
+                (let [[d lo hi offs] xs]
+                  (s4 o d nm) (s4 o lo "tableswitch's low") (s4 o hi "tableswitch's high")
+                  (when-not (= (count offs) (inc (- (long hi) (long lo))))
+                    (throw (ex-info (str "repr/jvm: a tableswitch of " lo " to " hi " with " (count offs) " targets") {:insn insn})))
+                  (doseq [x offs] (s4 o x nm)))
+                (let [[d pairs] xs]
+                  (s4 o d nm) (s4 o (count pairs) nm)
+                  (doseq [[m x] pairs] (s4 o m "lookupswitch's case") (s4 o x nm)))))
           :wide (let [[nm2 x c] xs [op2 _] (ops/by-name nm2)]
-                  (w1 o op2) (w2 o x) (when (= nm2 'iinc) (w2 o c))))))
+                  (w1 o op2) (u2 o x nm2) (when (= nm2 'iinc) (s2 o c nm2))))))
     (bytes-of o)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -278,14 +295,14 @@
 (defn- write-ev [^ByteArrayOutputStream o [t & xs]]
   (w1 o (int (.charAt ^String t 0)))
   (case t
-    "e" (do (w2 o (first xs)) (w2 o (second xs)))
+    "e" (do (u2 o (first xs) "an element value") (u2 o (second xs) "an element value"))
     "@" (write-annotation o (first xs))
-    "[" (do (w2 o (count xs)) (doseq [x xs] (write-ev o x)))
-    (w2 o (first xs))))
+    "[" (do (u2 o (count xs) "an element value's count") (doseq [x xs] (write-ev o x)))
+    (u2 o (first xs) "an element value")))
 
 (defn- write-annotation [^ByteArrayOutputStream o [t & pairs]]
-  (w2 o t) (w2 o (count pairs))
-  (doseq [[n v] pairs] (w2 o n) (write-ev o v)))
+  (u2 o t "an index") (u2 o (count pairs) "an annotation's count")
+  (doseq [[n v] pairs] (u2 o n "an index") (write-ev o v)))
 
 ;; type annotations (JVMS 4.7.20)
 (defn- read-type-annotation [^bytes b ^longs p]
@@ -302,15 +319,16 @@
     [tt info path (read-annotation b p)]))
 
 (defn- write-type-annotation [^ByteArrayOutputStream o [tt info path ann]]
-  (w1 o tt)
-  (case (int tt)
-    (0x00 0x01 0x16) (w1 o (first info))
-    (0x10 0x17 0x42 0x43 0x44 0x45 0x46) (w2 o (first info))
-    (0x11 0x12) (do (w1 o (first info)) (w1 o (second info)))
-    (0x13 0x14 0x15) nil
-    (0x40 0x41) (do (w2 o (count info)) (doseq [[s l i] info] (w2 o s) (w2 o l) (w2 o i)))
-    (0x47 0x48 0x49 0x4a 0x4b) (do (w2 o (first info)) (w1 o (second info))))
-  (w1 o (count path)) (doseq [[k a] path] (w1 o k) (w1 o a))
+  (let [w "a type annotation's number"]
+    (u1 o tt w)
+    (case (int tt)
+      (0x00 0x01 0x16) (u1 o (first info) w)
+      (0x10 0x17 0x42 0x43 0x44 0x45 0x46) (u2 o (first info) w)
+      (0x11 0x12) (do (u1 o (first info) w) (u1 o (second info) w))
+      (0x13 0x14 0x15) nil
+      (0x40 0x41) (do (u2 o (count info) w) (doseq [[s l i] info] (u2 o s w) (u2 o l w) (u2 o i w)))
+      (0x47 0x48 0x49 0x4a 0x4b) (do (u2 o (first info) w) (u1 o (second info) w)))
+    (u1 o (count path) w) (doseq [[k a] path] (u1 o k w) (u1 o a w)))
   (write-annotation o ann))
 
 ;; StackMapTable (JVMS 4.7.4)
@@ -326,8 +344,8 @@
 
 (defn- write-vt [^ByteArrayOutputStream o vt]
   (if (vector? vt)
-    (do (w1 o (case (first vt) :object 7 :uninit 8)) (w2 o (second vt)))
-    (w1 o (vt-codes vt))))
+    (do (w1 o (case (first vt) :object 7 :uninit 8)) (u2 o (second vt) "a verification type's number"))
+    (w1 o (or (vt-codes vt) (throw (ex-info (str "repr/jvm: no verification type " (pr-str vt)) {}))))))
 
 (defn- read-frame [^bytes b ^longs p]
   (let [t (u1! b p)]
@@ -342,47 +360,49 @@
       :else (let [d (u2! b p) ls (rep (u2! b p) #(read-vt b p))] [:full d ls (rep (u2! b p) #(read-vt b p))]))))
 
 (defn- write-frame [^ByteArrayOutputStream o [k & xs]]
-  (case k
-    :same (w1 o (first xs))
-    :same1 (do (w1 o (first xs)) (write-vt o (second xs)))
-    :same1x (do (w1 o 247) (w2 o (first xs)) (write-vt o (second xs)))
-    :chop (do (w1 o (first xs)) (w2 o (second xs)))
-    :samex (do (w1 o 251) (w2 o (first xs)))
-    :append (let [[t d & vts] xs]
-              (when (not= (count vts) (- t 251)) (throw (ex-info "repr/jvm: an append frame's locals" {})))
-              (w1 o t) (w2 o d) (doseq [v vts] (write-vt o v)))
-    :full (let [[d ls st] xs]
-            (w1 o 255) (w2 o d) (w2 o (count ls)) (doseq [v ls] (write-vt o v)) (w2 o (count st)) (doseq [v st] (write-vt o v)))))
+  (let [delta #(u2 o % "a frame's offset") kind (fn [t lo hi] (w1 o (in-range t lo hi (str "the type of a frame " k))))]
+    (case k
+      :same (kind (first xs) 0 63)
+      :same1 (do (kind (first xs) 64 127) (write-vt o (second xs)))
+      :same1x (do (w1 o 247) (delta (first xs)) (write-vt o (second xs)))
+      :chop (do (kind (first xs) 248 250) (delta (second xs)))
+      :samex (do (w1 o 251) (delta (first xs)))
+      :append (let [[t d & vts] xs]
+                (when (not= (count vts) (- t 251)) (throw (ex-info "repr/jvm: an append frame's locals" {})))
+                (kind t 252 254) (delta d) (doseq [v vts] (write-vt o v)))
+      :full (let [[d ls st] xs]
+              (w1 o 255) (delta d)
+              (doseq [vts [ls st]] (u2 o (count vts) "a frame's count") (doseq [v vts] (write-vt o v)))))))
 
 ;; tables of fixed-width rows
 (defn- read-rows [^bytes b ^longs p ^long count-width widths]
   (rep (if (= count-width 1) (u1! b p) (u2! b p))
        (fn [] (mapv (fn [w] (case (int w) 1 (u1! b p) 2 (u2! b p) 4 (u4! b p))) widths))))
 (defn- write-rows [^ByteArrayOutputStream o ^long count-width widths rows]
-  (if (= count-width 1) (w1 o (check-u (count rows) 8 "a table's count")) (w2 o (check-u (count rows) 16 "a table's count")))
+  ((if (= count-width 1) u1 u2) o (count rows) "a table's count")
   (doseq [r rows]
     (when (not= (count r) (count widths)) (throw (ex-info "repr/jvm: a table row's width" {:row r})))
-    (doseq [[w v] (map vector widths r)] (case (int w) 1 (w1 o (check-u v 8 "a u1")) 2 (w2 o (check-u v 16 "a u2")) 4 (w4 o v)))))
+    (doseq [[w v] (map vector widths r)] (case (int w) 1 (u1 o v "a table's number") 2 (u2 o v "a table's number") 4 (u4 o v "a table's number")))))
 
 (defn- read-u2s [^bytes b ^longs p] (rep (u2! b p) #(u2! b p)))
-(defn- write-u2s [^ByteArrayOutputStream o xs] (w2 o (count xs)) (doseq [x xs] (w2 o (check-u x 16 "an index"))))
+(defn- write-u2s [^ByteArrayOutputStream o xs] (u2 o (count xs) "a list's count") (doseq [x xs] (u2 o x "an index")))
 
 ;; each attribute's payload: (read b p end names) -> the items after the name index; (write o items)
-(def ^:private one-u2 {:read (fn [b p _ _] [(u2! b p)]) :write (fn [o [x]] (w2 o (check-u x 16 "an index")))})
+(def ^:private one-u2 {:read (fn [b p _ _] [(u2! b p)]) :write (fn [o [x]] (u2 o x "an index"))})
 (def ^:private empty-attr {:read (fn [_ _ _ _] []) :write (fn [_ _] nil)})
 (def ^:private u2-list {:read (fn [b p _ _] (read-u2s b p)) :write (fn [o xs] (write-u2s o xs))})
 (defn- rows-attr [cw widths]
   {:read (fn [b p _ _] (read-rows b p cw widths)) :write (fn [o rows] (write-rows o cw widths rows))})
 (def ^:private annotations-attr
   {:read (fn [b p _ _] (rep (u2! b p) #(read-annotation b p)))
-   :write (fn [o xs] (w2 o (count xs)) (doseq [a xs] (write-annotation o a)))})
+   :write (fn [o xs] (u2 o (count xs) "the annotations' count") (doseq [a xs] (write-annotation o a)))})
 (def ^:private param-annotations-attr
   {:read (fn [b p _ _] (rep (u1! b p) (fn [] (rep (u2! b p) #(read-annotation b p)))))
-   :write (fn [o ps] (w1 o (check-u (count ps) 8 "the parameters' count"))
-            (doseq [xs ps] (w2 o (count xs)) (doseq [a xs] (write-annotation o a))))})
+   :write (fn [o ps] (u1 o (count ps) "the parameters' count")
+            (doseq [xs ps] (u2 o (count xs) "the annotations' count") (doseq [a xs] (write-annotation o a))))})
 (def ^:private type-annotations-attr
   {:read (fn [b p _ _] (rep (u2! b p) #(read-type-annotation b p)))
-   :write (fn [o xs] (w2 o (count xs)) (doseq [a xs] (write-type-annotation o a)))})
+   :write (fn [o xs] (u2 o (count xs) "the annotations' count") (doseq [a xs] (write-type-annotation o a)))})
 
 (def attributes
   "The 36 attributes java.lang.classfile.Attributes knows, by name: how their payload reads and writes."
@@ -391,7 +411,7 @@
    "Synthetic" empty-attr "Deprecated" empty-attr
    "Exceptions" u2-list "NestMembers" u2-list "PermittedSubclasses" u2-list "ModulePackages" u2-list
    "InnerClasses" (rows-attr 2 [2 2 2 2])
-   "EnclosingMethod" {:read (fn [b p _ _] (let [c (u2! b p)] [c (u2! b p)])) :write (fn [o [c m]] (w2 o c) (w2 o m))}
+   "EnclosingMethod" {:read (fn [b p _ _] (let [c (u2! b p)] [c (u2! b p)])) :write (fn [o [c m]] (u2 o c "an index") (u2 o m "an index"))}
    "MethodParameters" (rows-attr 1 [2 2])
    "LineNumberTable" (rows-attr 2 [2 2])
    "LocalVariableTable" (rows-attr 2 [2 2 2 2 2])
@@ -404,15 +424,15 @@
    "AnnotationDefault" {:read (fn [b p _ _] [(read-ev b p)]) :write (fn [o [v]] (write-ev o v))}
    "BootstrapMethods"
    {:read (fn [b p _ _] (rep (u2! b p) (fn [] (let [m (u2! b p)] [m (read-u2s b p)]))))
-    :write (fn [o xs] (w2 o (count xs)) (doseq [[m args] xs] (w2 o m) (write-u2s o args)))}
+    :write (fn [o xs] (u2 o (count xs) "the bootstrap methods' count") (doseq [[m args] xs] (u2 o m "an index") (write-u2s o args)))}
    "StackMapTable"
    {:read (fn [b p _ _] (rep (u2! b p) #(read-frame b p)))
-    :write (fn [o fs] (w2 o (count fs)) (doseq [f fs] (write-frame o f)))}
+    :write (fn [o fs] (u2 o (count fs) "the frames' count") (doseq [f fs] (write-frame o f)))}
    "ModuleHashes"
    {:read (fn [b p _ _] (let [alg (u2! b p)]
                           (into [alg] (rep (u2! b p) (fn [] (let [m (u2! b p)] [m (hex! b p (u2! b p))]))))))
-    :write (fn [o [alg & hs]] (w2 o alg) (w2 o (count hs))
-             (doseq [[m h] hs] (let [bs (unhex h)] (w2 o m) (w2 o (alength bs)) (wb o bs))))}
+    :write (fn [o [alg & hs]] (u2 o alg "an index") (u2 o (count hs) "the hashes' count")
+             (doseq [[m h] hs] (let [bs (unhex h)] (u2 o m "an index") (u2 o (alength bs) "a hash's length") (wb o bs))))}
    "Module"
    {:read (fn [b p _ _]
             (let [nm (u2! b p) fl (u2! b p) v (u2! b p)
@@ -425,30 +445,31 @@
               [{:name nm :flags fl :version v} (apply list 'requires req) (apply list 'exports exps) (apply list 'opens opens)
                (apply list 'uses uses) (apply list 'provides provides)]))
     :write (fn [o [{:keys [name flags version]} [_ & req] [_ & exps] [_ & opens] [_ & uses] [_ & provides]]]
-             (w2 o name) (w2 o flags) (w2 o version)
+             (u2 o name "an index") (u2 o flags "a module's flags") (u2 o version "an index")
              (write-rows o 2 [2 2 2] req)
-             (doseq [xs [exps opens]] (w2 o (count xs)) (doseq [[x f to] xs] (w2 o x) (w2 o f) (write-u2s o to)))
+             (doseq [xs [exps opens]] (u2 o (count xs) "a list's count") (doseq [[x f to] xs] (u2 o x "an index") (u2 o f "a package's flags") (write-u2s o to)))
              (write-u2s o uses)
-             (w2 o (count provides)) (doseq [[c ws] provides] (w2 o c) (write-u2s o ws)))}
+             (u2 o (count provides) "a list's count") (doseq [[c ws] provides] (u2 o c "an index") (write-u2s o ws)))}
    "Record"
    {:read (fn [b p _ names]
             (rep (u2! b p) (fn [] (let [nm (u2! b p) d (u2! b p)]
                                     (apply list 'component {:name nm :desc d} (read-attrs b p names))))))
-    :write (fn [o cs] (w2 o (count cs))
-             (doseq [[_ {:keys [name desc]} & as] cs] (w2 o name) (w2 o desc) (write-attrs o as)))}
+    :write (fn [o cs] (u2 o (count cs) "the components' count")
+             (doseq [[_ {:keys [name desc]} & as] cs] (u2 o name "an index") (u2 o desc "an index") (write-attrs o as)))}
    "Code"
    {:read (fn [^bytes b p _ names]
             (let [ms (u2! b p) ml (u2! b p) n (u4! b p) i (at p)
                   _ (when (> (+ i n) (alength b)) (throw (ex-info "repr/jvm: code past the end" {})))
                   insns (decode-code b i n)
-                  code (if (and insns (bytes= (encode-code insns) (slice b i n))) (apply list 'insns insns) (hex b i n))]
+                  code (if (and insns (< n 0x10000) (bytes= (encode-code insns) (slice b i n))) (apply list 'insns insns) (hex b i n))]
               (skip! p n)
               (let [hs (read-rows b p 2 [2 2 2 2])]
                 [{:max-stack ms :max-locals ml} code (apply list 'handlers hs) (apply list 'attrs (read-attrs b p names))])))
     :write (fn [o [{:keys [max-stack max-locals]} code [_ & hs] [_ & as]]]
-             (w2 o max-stack) (w2 o max-locals)
-             (let [bs (if (= 'insns (first code)) (encode-code (rest code)) (unhex code))]
-               (w4 o (alength bs)) (wb o bs))
+             (u2 o max-stack ":max-stack") (u2 o max-locals ":max-locals")
+             ;; instructions are of less than 65536 bytes (JVMS 4.7.3); a file's own longer array stays (hex ...)
+             (let [insns? (= 'insns (first code)) bs (if insns? (encode-code (rest code)) (unhex code))]
+               (w4 o (if insns? (in-range (alength bs) 0 0xffff "the code's length") (alength bs))) (wb o bs))
              (write-rows o 2 [2 2 2 2] hs)
              (write-attrs o as))}})
 
@@ -459,7 +480,7 @@
                   (let [w (or (:write (attributes (name head))) (throw (ex-info (str "repr/jvm: no attribute " head) {:form form})))
                         o2 (out)]
                     (w o2 (vec items)) (bytes-of o2)))]
-    (w2 o (check-u n 16 "an attribute's name")) (w4 o (alength payload)) (wb o payload)))
+    (u2 o n "an attribute's name") (w4 o (alength payload)) (wb o payload)))
 
 (defn- read-attr
   "One attribute at p: (Name n item ...) when its name is known and its structure gives its bytes back, else (attr n (hex))."
@@ -485,7 +506,7 @@
     form))
 
 (defn- read-attrs [^bytes b ^longs p ^objects names] (rep (u2! b p) #(read-attr b p names)))
-(defn- write-attrs [^ByteArrayOutputStream o as] (w2 o (count as)) (doseq [a as] (write-attr o a)))
+(defn- write-attrs [^ByteArrayOutputStream o as] (u2 o (count as) "the attributes' count") (doseq [a as] (write-attr o a)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the class file (JVMS 4.1)
@@ -531,12 +552,12 @@
          [_ & attrs] trailing] form
         o (out)]
     (when (not= head 'jvm/class-file) (throw (ex-info (str "repr/jvm: not a (jvm/class-file ...) form: " head) {})))
-    (w4 o (or magic 0xCAFEBABE)) (w2 o minor) (w2 o major)
+    (u4 o (or magic 0xCAFEBABE) ":magic") (u2 o minor ":minor") (u2 o major ":major")
     (write-pool o pool)
-    (w2 o access) (w2 o this) (w2 o super) (write-u2s o interfaces)
+    (u2 o access "the class's flags") (u2 o this "an index") (u2 o super "an index") (write-u2s o interfaces)
     (doseq [ms [fields methods]]
-      (w2 o (count ms))
-      (doseq [[_ {:keys [access name desc]} & as] ms] (w2 o access) (w2 o name) (w2 o desc) (write-attrs o as)))
+      (u2 o (count ms) "the members' count")
+      (doseq [[_ {:keys [access name desc]} & as] ms] (u2 o access "a member's flags") (u2 o name "an index") (u2 o desc "an index") (write-attrs o as)))
     (write-attrs o attrs)
     (when trailing (wb o (unhex (second trailing))))
     (bytes-of o)))

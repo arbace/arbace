@@ -145,8 +145,8 @@
 
 (defn- code-pcs
   "Every offset a :full Code attribute refers to: branch and switch targets, handlers' ranges, the debug tables', frames',
-  uninitialized types' (new's) and type annotations'."
-  [insns handlers attrs]
+  uninitialized types' (new's) and type annotations'; a CharacterRangeTable's when (RANGES? ITEMS) says that they are instructions'."
+  [insns handlers attrs ranges?]
   (let [acc (java.util.TreeSet.)
         add (fn [x] (.add acc (long x)))]
     (doseq [[pc nm & xs] insns]
@@ -160,6 +160,7 @@
       (case h
         LineNumberTable (doseq [[pc] items] (add pc))
         (LocalVariableTable LocalVariableTypeTable) (doseq [[s l] items] (add s) (add (+ (long s) (long l))))
+        CharacterRangeTable (when (ranges? items) (doseq [[s e] items] (add s) (add (inc (long e)))))
         StackMapTable (do (doseq [pc (frame-pcs items)] (add pc))
                           (doseq [f items x (tree-seq coll? seq f) :when (and (vector? x) (= :uninit (first x)))] (add (second x))))
         (RuntimeVisibleTypeAnnotations RuntimeInvisibleTypeAnnotations)
@@ -243,11 +244,13 @@
                               (+ (long pc) (ops/insn-length i)))
                 0)
         starts (into #{len} (map first) insns)
-        pcs (code-pcs insns handlers attrs)
+        ;; a CharacterRangeTable's rows (their end their last byte): labels when each is of whole instructions, else its numbers
+        ranges? (fn [items] (every? (fn [[s e]] (and (starts s) (starts (inc (long e))))) items))
+        pcs (code-pcs insns handlers attrs ranges?)
         _ (doseq [pc pcs] (when-not (starts pc) (fail "offset " pc " is no instruction's start")))
         labels (into {} (map-indexed (fn [i pc] [pc (label-symbol i)])) pcs)
         lab (fn [pc] (or (labels pc) (fail "no label at " pc)))
-        cx (assoc ctx :lab lab)
+        cx (assoc ctx :lab lab :ranges? ranges?)
         body (loop [is insns out (transient ['insns])]
                (if-let [[pc nm & xs] (first is)]
                  (let [out (if-let [l (labels pc)] (conj! out l) out)
@@ -290,7 +293,7 @@
       (LocalVariableTable LocalVariableTypeTable)
       (if lab (mapv (fn [[s l n d i]] [(lab s) (lab (+ (long s) (long l))) (u8 n) (u8 d) i]) items)
           (mapv (fn [[s l n d i]] [s l (u8 n) (u8 d) i]) items))
-      CharacterRangeTable items
+      CharacterRangeTable (if (and lab ((:ranges? ctx) items)) (mapv (fn [[s e & xs]] (into [(lab s) (lab (inc (long e)))] xs)) items) items)
       (RuntimeVisibleAnnotations RuntimeInvisibleAnnotations) (mapv #(lift-annotation ent %) items)
       (RuntimeVisibleParameterAnnotations RuntimeInvisibleParameterAnnotations) (mapv (fn [as] (mapv #(lift-annotation ent %) as)) items)
       (RuntimeVisibleTypeAnnotations RuntimeInvisibleTypeAnnotations) (mapv #(lift-type-annotation ent lab %) items)
@@ -311,7 +314,7 @@
                 (apply list 'uses (map cl uses))
                 (apply list 'provides (map (fn [[c ws]] [(cl c) (mapv cl ws)]) provides))])
       Record (mapv (fn [[_ {:keys [name desc]} & as]]
-                     (apply list 'component {:name (u8 name) :desc (u8 desc)} (lift-attrs ent (dissoc ctx :lab) as)))
+                     (apply list 'component {:name (u8 name) :desc (u8 desc)} (lift-attrs ent (dissoc ctx :lab :ranges?) as)))
                    items)
       Code (lift-code ent ctx items))))
 

@@ -294,6 +294,14 @@
 #                                                    test/asm/decode-results-riscv64.edn, classes test/asm/divergences-decode-riscv64.edn,
 #                                                    the negative controls test/asm/controls-decode-riscv64.txt (WORK
 #                                                    .tmp/repr-asm/decode-riscv64, its unmet cases in WORK/{dis,enc}-fails.txt)
+#   bin/repr-asm --arch arm64 decode-check [--record]
+#                                                    CRS23 A3 (doc/core/SPEC.md §42): arbace.asm.arm64.decode, asm/arm64/table.edn's
+#                                                    encodings inverted, judged on its own table: a word of each encoding class
+#                                                    (test/asm/decode-classes-arm64.edn) decoded to its record and operands and
+#                                                    encoded back to the same word, every class with a word, and the negative
+#                                                    controls (a register, a width, an immediate, a fixed bit, a tie, a class
+#                                                    left out) each failing by name; --record writes the fixture again
+#   bin/repr-asm --arch arm64 decode HEX...          each 32-bit word (hexadecimal) decoded to its record and operands
 #   bin/repr-asm --arch riscv64 print-check [--record]
 #                                                    RVS107 (a) (doc/asm/RISCV64-SURVEY.md, "As built: RV9+, the print level"):
 #                                                    decode-check enc's cases (MC/RISCV's stated encodings with the text the run
@@ -999,7 +1007,7 @@ rows() {
 
 case ${1:-} in
   decode|decode-check)
-    [ "$arch" = amd64 ] || [ "$arch" = riscv64 ] || { echo "repr-asm: $1 is amd64's and riscv64's" >&2; exit 2; } ;;
+    [ "$arch" = amd64 ] || [ "$arch" = riscv64 ] || [ "$arch" = arm64 ] || { echo "repr-asm: $1 is amd64's, arm64's and riscv64's" >&2; exit 2; } ;;
   decode-cross)
     [ "$arch" = riscv64 ] || { echo "repr-asm: $1 is riscv64's (--arch riscv64)" >&2; exit 2; } ;;
   print-oracle|link-oracle|decode-object|x86i|x86i-check|x86i-decode-check)
@@ -1011,6 +1019,8 @@ case ${1:-} in
 esac
 # riscv64's decode-check is its own verb below (RV4)
 if [ "$arch" = riscv64 ] && [ "${1:-}" = decode-check ]; then shift; set -- decode-check-riscv64 "$@"; fi
+# arm64's decode-check and decode (CRS23 A3)
+if [ "$arch" = arm64 ] && [ "${1:-}" = decode-check ]; then shift; set -- decode-check-arm64 "$@"; fi
 case ${1:-} in
   read|print) v=$1; shift; arbace_tool -m arbace.repr.asm "$v" --arch "$arch" "$@" ;;
   rvgo)
@@ -1759,6 +1769,7 @@ WRAP
       arbace_tool -m arbace.asm.link compare "$work/$n" "$o/$n.ref"
     done < "$o/objects.tsv" ;;
   decode) shift
+    if [ "$arch" = arm64 ]; then arbace_tool -m arbace.asm.arm64.decode-check decode "$@"; exit; fi
     if [ "$arch" = riscv64 ]; then
       export REPR_ASM_TABLE=$root/asm/riscv64/table.edn; arbace_tool -m arbace.asm.riscv64.decode-check decode "$@"; exit
     fi
@@ -1814,6 +1825,36 @@ WRAP
     lldd=$src/llvm-project-23.1.5.src/lld/test/ELF
     PATH=${REPR_ASM_LLVM_BIN:-${REPR_LLVM_BIN:-/usr/lib/llvm23/bin}}:$PATH python3 -I "$root/test/asm/lld_objects.py" "$lldd" "$2"
     PATH=${REPR_ASM_LLVM_BIN:-${REPR_LLVM_BIN:-/usr/lib/llvm23/bin}}:$PATH python3 -I "$root/test/asm/lld_objects.py" "$root/test/asm/lld-riscv64" "$2-own" ;;
+  decode-check-arm64)
+    # CRS23 A3 (doc/core/SPEC.md §42): the table's classes (arbace.asm.arm64.decode-check check), their words and a sample of
+    # the tools' host's own code (stage 0's: every STEP-th word, ARM64_DECODE_STEP, default 997) judged by a64i (words-check:
+    # Arbace's record printed and lowered by a64i against a64i's own decode of the word); WORK .tmp/repr-asm/decode-arm64
+    shift; fx=$root/test/asm/decode-classes-arm64.edn
+    case ${1:-} in
+      --record) arbace_tool -m arbace.asm.arm64.decode-check record "$fx"; exit ;;
+      '') ;;
+      *) echo "repr-asm --arch arm64 decode-check [--record]" >&2; exit 2 ;;
+    esac
+    work=$root/.tmp/repr-asm/decode-arm64; rm -rf "$work"; mkdir -p "$work"
+    . "$root/bin/lib/host.bash"
+    host=$(arbace_host_exe) || exit 1
+    st=0
+    arbace_tool -m arbace.asm.arm64.decode-check check "$fx" || st=1
+    a64i_ensure || { echo "repr-asm: a64i's light build failed" >&2; exit 1; }
+    arbace_tool -m arbace.asm.arm64.decode-check words "$fx" "$work/classes.tsv" || st=1
+    "$a64i_exe" words-check "$work/classes.tsv" > "$work/classes.out" || st=1
+    awk '!/^(NOFORM|words-check)/ && n++ < 20' "$work/classes.out"; tail -1 "$work/classes.out"
+    arbace_tool -m arbace.asm.arm64.decode-check corpus "$host" "$work/stage0.tsv" "${ARM64_DECODE_STEP:-997}" || st=1
+    "$a64i_exe" words-check "$work/stage0.tsv" > "$work/stage0.out" || st=1
+    awk '!/^(NOFORM|words-check)/ && n++ < 20' "$work/stage0.out"; tail -1 "$work/stage0.out"
+    # the judge's control: the sample's words, each one's form set against the next word's, must differ
+    awk -F'\t' 'NR>1 && p != "" && $3 !~ /^[~!?]/ && p !~ /^[~!?]/ && $3 != p && n++ < 200 {print $1 "\t" $2 "\t" p} {p=$3}' "$work/stage0.tsv" > "$work/control.tsv"
+    if "$a64i_exe" words-check "$work/control.tsv" > "$work/control.out"; then
+      echo "FAIL control a64i-shifted: each word against the next one's form, all equal: $(tail -1 "$work/control.out")"; st=1
+    else
+      echo "   ok   control a64i-shifted: each word against the next one's form: $(tail -1 "$work/control.out")"
+    fi
+    exit $st ;;
   decode-check-riscv64)
     # RV4 (doc/asm/RISCV64-SURVEY.md, "As built: RV4"): dis, MC/Disassembler/RISCV by its CHECK lines; enc, MC/RISCV's stated
     # encodings against the texts their runs state
@@ -1920,7 +1961,7 @@ WRAP
     case ${2:-} in
       light) [ -n "${A64I_EXE:-}" ] || light_force a64i "$a64i_dir" "$a64i_exe" a64i_light "${a64i_srcs[@]}" ;;
       table-check) a64i_table_check ;;
-      run|decode-text|forms-check|trace|claimed) v=$2; shift 2; a64i_ensure; rm -rf "$asm_tmp"; exec "$a64i_exe" "$v" "$@" ;;
+      run|decode-text|forms-check|words-check|trace|claimed) v=$2; shift 2; a64i_ensure; rm -rf "$asm_tmp"; exec "$a64i_exe" "$v" "$@" ;;
       synth) shift 2; [ $# -ge 1 ] || { echo "repr-asm --arch arm64 a64i synth DIR [--record]" >&2; exit 2; }
         # AR6, ARS42 (b): a64i's synthetic programs (test/asm/a64i/gen.ae, seeded, self-checking against its model), written into
         # DIR, their digests held to test/asm/a64i/synth-digests.edn; --record first assembles and links them (arbace.asm.link) and
