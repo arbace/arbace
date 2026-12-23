@@ -126,7 +126,7 @@
     make-weak-eq-hashtable
     make-weak-eqv-hashtable make-ephemeron-eq-hashtable make-ephemeron-eqv-hashtable make-weak-hashtable make-ephemeron-hashtable hashtable-weak? hashtable-ephemeron? eq-hashtable-ref
     eq-hashtable-set! eq-hashtable-contains? eq-hashtable-delete! eq-hashtable-update! eq-hashtable-weak? eq-hashtable-ephemeron? putprop getprop
-    remprop merge! format-condition? immutable-string? mutable-string? immutable-vector? mutable-vector? immutable-bytevector? mutable-bytevector?
+    remprop merge! format-condition? make-format-condition assertion-violationf immutable-string? mutable-string? immutable-vector? mutable-vector? immutable-bytevector? mutable-bytevector?
     string->immutable-string vector->immutable-vector bytevector->immutable-bytevector string-append-immutable immutable-vector immutable-vector-copy vector-copy vector-append
     immutable-vector-append vector-set/copy immutable-vector-set/copy vector-set-fixnum! string-copy! substring-fill! bytevector->s8-list s8-list->bytevector
     bytevector-s24-ref bytevector-u24-ref bytevector-s40-ref bytevector-u40-ref bytevector-s48-ref bytevector-u48-ref bytevector-s56-ref bytevector-u56-ref
@@ -164,6 +164,7 @@
           ;; crops-silent-3: Chez's fxvectors, the immutable objects' mark, string-truncate! (go/arbace/scm/prim_vector.ae)
           (only (psyntax system $all) fxvector? fxvector make-fxvector fxvector-length fxvector-ref fxvector-set! fxvector->list list->fxvector
                 fxvector-copy fxvector-fill! $immutable! $immutable? string-truncate! bytevector-truncate! $vector-copy-into! $condition-text $assertion-violationf $format-condition?
+                $make-format-condition $errorf $warningf
                 flvector? flvector make-flvector flvector-length flvector-ref flvector-set! flvector->list list->flvector flvector-copy flvector-fill!)
           (rename (only (rnrs) string->number number->string record-constructor hashtable-keys hashtable-entries) (string->number r6-string->number) (number->string r6-number->string)
                   (record-constructor r6-record-constructor) (hashtable-keys r6-hashtable-keys) (hashtable-entries r6-hashtable-entries))
@@ -320,9 +321,10 @@
   (define make-list
     (case-lambda ((n) (make-list n (if #f #f)))
                  ((n x) (let loop ((n n) (acc '())) (if (= n 0) acc (loop (- n 1) (cons x acc)))))))
-  (define (errorf who fmt . args) (error who (apply format fmt args)))
-  (define (warningf who fmt . args)
-    (raise-continuable (condition (make-warning) (make-who-condition who) (make-message-condition (apply format fmt args)))))
+  ;; Chez's errorf and warningf: &format conditions, the control string their message and the arguments their irritants, formatted
+  ;; when displayed (fmt-edges.chez; scheme-format-1223); warningf's raise continuable
+  (define errorf $errorf)
+  (define warningf $warningf)
   (define (open-input-string s) (open-string-input-port s))
   (define string-ports (make-eq-hashtable))
   (define (open-output-string)
@@ -676,6 +678,8 @@
   ;; Chez's &format conditions: its own errors', whose message is format's string over the irritants (the runtime's &format part:
   ;; si's primitives' and $assertion-violationf's; scheme-display-1223, edges.chez)
   (define format-condition? $format-condition?)
+  (define make-format-condition $make-format-condition)
+  (define assertion-violationf $assertion-violationf)
   (define (mutable-string? x) (and (string? x) (not ($immutable? x))))
   (define (immutable-vector? x) (and (vector? x) ($immutable? x)))
   (define (mutable-vector? x) (and (vector? x) (not ($immutable? x))))

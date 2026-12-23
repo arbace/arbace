@@ -505,7 +505,8 @@ scheme-display-1223, built as recommended, not ruled by the user; each golden Ch
 - `display-condition` (CSUG 12.1) writes a condition as Chez's REPL reports it, `Exception in WHO: MESSAGE` (the runtime's
   `$condition-text`, the top level's report). A reader error's message is Chez's `~? at char ~a of ~s`; the runtime's format had
   no `~?` then (a named limit), and has since scheme-format-1223 (`~?` and `~@?`, unit row TestFormatIndirect): `unexpected close
-  parenthesis at char 0 of #f`. The mats' items hold the message unformatted, as `condition-message` gives it.
+  parenthesis at char 0 of #<input port string>` from a port since scheme-format-1223 (below). The mats' items hold the message
+  unformatted, as `condition-message` gives it.
 - `display` and `format`'s `~a` abbreviate a proper list of exactly two elements whose first is `quote`, `quasiquote`, `unquote`,
   `unquote-splicing`, `syntax`, `quasisyntax`, `unsyntax` or `unsyntax-splicing` (`'a`, `` `a ``, `,a`, `,@a`, `#'a`, `` #`a ``,
   `#,a`, `#,@a`), at every depth, in lists and vectors; `(quote)`, `(quote a b)` and `(quote . a)` stay long; `write` and `~s`
@@ -538,8 +539,8 @@ a box's printing, a record's uid, `equal-hash`'s value), built as recommended, n
 
 - `display-condition` formats a message only of a `&format` condition, Chez's own errors' (`errorf`, `assertion-violationf`):
   si's primitives' conditions carry the runtime's `&format` part when their message holds a directive, and the library's own
-  errors are raised by `$assertion-violationf`; `format-condition?` asks for the part, and `simple-conditions` does not list it
-  (larceny/exceptions' golden, Chez's). Any other condition, `(error who msg
+  errors are raised by `$assertion-violationf`; `format-condition?` asks for the part, and `simple-conditions` lists it since
+  scheme-format-1223 (below). Any other condition, `(error who msg
   irritant ...)`'s, has its message written as it stands, then ` with irritant X` for one irritant and ` with irritants (X ...)`
   for more, each written (never abbreviated): `(error 'f "bad ~a" ''x)` is `Exception in f: bad ~a with irritant (quote x)`.
   Unit row TestConditionMessageFormat. si's missing library, `cannot locate library in library-path with irritant (x y)` since,
@@ -552,3 +553,22 @@ a box's printing, a record's uid, `equal-hash`'s value), built as recommended, n
   + count ~s is beyond the end of ~s`.
 - `utf8->string`: one U+FFFD a whole ill-formed sequence (`E0 80 80` one, `F0 80 80 80` one, `FF 80` two, `F8` and four
   continuation bytes five), as Chez's, not Unicode's maximal subparts (which bytevector.ms leaves to the implementation).
+
+scheme-format-1223, built as recommended, not ruled by the user; each golden Chez 10.3.0's run at its pin (main, `--program`):
+
+- The runtime's format (the text `display-condition` writes) takes `~a`, `~s`, `~d`, `~c`, `~%`, `~n`, `~~`, `~?` (a control
+  string and its list of arguments), `~@?` (a control string over the arguments that follow) and `~(` `~)`: the text between
+  lower-cased, `~:(` each word capitalized, `~@(` the first word, `~:@(` upper-cased (CSUG's format), so an i/o error reads `failed
+  for /x: no such file or directory`. Unit rows TestFormatIndirect, TestFormatCase.
+- `&format` sits after a condition's kind, as Chez's (`&assertion &format &who &message &irritants`), and `simple-conditions`
+  lists it: `(apply condition (simple-conditions e))` keeps it and displays formatted. larceny/exceptions' golden lists it too.
+  `errorf` and `warningf` raise `&format` conditions, the control string their message and the arguments their irritants
+  (`Exception in w: a 1`, `Warning in w: a 1`, the warning continuable); `assertion-violationf` and `make-format-condition` are
+  bound in `(chezscheme)`. A user's own message condition without the part stays written, `Exception: n ~s with irritant 7`.
+- `read` from a port raises `&i/o-port &lexical &i/o-read &format &who` with `read`, the port the message's last argument
+  (`#<input port string>`); an end-of-file error is at the position where the list, string, symbol or character began, an invalid
+  character name and `#!` directive at their `#`, and a `#` before a character that starts no syntax `invalid sharp-sign prefix
+  #<` (a letter's token stays `invalid syntax`). From text that is no port (a program's source), no `&who` and `#f`.
+- Rows `si/format-indirect` (format-indirect.chez) and `si/fmt-edges` (fmt-edges.chez). Named limits, the goldens holding si's
+  line: si has no `&continuation` (Chez lists it after `&irritants`); si's reader takes no `|...|` inside a symbol, Chez's
+  extension, so `abc|def` reads as one symbol where Chez's read ends in its escape (`unexpected end-of-file reading symbol`).

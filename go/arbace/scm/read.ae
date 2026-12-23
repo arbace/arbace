@@ -3,7 +3,7 @@
 (in-ns 'go.arbace.scm)
 
 (go/file "read.go"
-  :imports [[os "os"] [strconv "strconv"] [strings "strings"]])
+  :imports [[os "os"] [strconv "strconv"] [strings "strings"] [unicode "unicode"]])
 
 (go/type CharSource "CharSource is what the reader reads: characters, false at the end.\n"
   (interface (ReadChar [] :results [rune bool]) (PeekChar [] :results [rune bool])))
@@ -64,8 +64,9 @@
 (go/type ModeState "ModeState is what a CharSource may also implement to keep its lexical mode (#!r7rs, #!r6rs) between reads (SC106 (b)).\n"
   (interface (R7RSMode [] :results [bool]) (SetR7RSMode [^bool b])))
 
-(go/type reader "reader is the state of one read.\n"
-  (struct ^CharSource src ^{:tag (slice rune)} buf ^int pos ^bool fold ^FoldState fs ^bool gensyms
+(go/type reader "reader is the state of one read; start: where the datum or directive being read began (Chez's position of an end-of-file
+or invalid-token error, format-indirect.chez; scheme-format-1223).\n"
+  (struct ^CharSource src ^{:tag (slice rune)} buf ^int pos ^int start ^bool fold ^FoldState fs ^bool gensyms
           ^bool r7rs ^ModeState ms ^{:tag (map int64 (* labelRef))} labels))
 
 (go/type labelRef "labelRef is datum label N of one read (R7RS 2.4, #N= and #N#): its datum once read, a placeholder until then.\n"
@@ -181,15 +182,24 @@ items, else padded with the last element), each element checked as Chez's reader
   "unexpected close parenthesis")
 
 (go/method readFailAt
+  "readFailAt raises Chez's read error at position at, its parts in Chez's order: from a port &i/o-port, &lexical, &i/o-read,
+&format, &who read, the port the last irritant (format-indirect.chez, fmt-edges.chez; scheme-format-1223); from text &lexical and
+&format, no &who, #f.\n"
   ^any [^{:tag (* reader)} r ^int at ^string format ^{:tag (slice any)} args]
-  (RaiseObj (addr (lit Compound :Parts (lit (slice (* Record))
-                                          (MakeSimple CondLexical)
-                                          (MakeSimple CondMessage (Str "~? at char ~a of ~s")) (MakeSimple CondFormat)
-                                          (MakeSimple CondIrritants (List (Str format) (ListTail args Null) (conv int64 at) false))))))
+  (let [^any port false
+        cs (lit (slice (* Record)) (MakeSimple CondLexical) (MakeSimple CondFormat))]
+    (let [(values p ok) (assert (* Port) (.-src r))]
+      (when ok
+        (set! port p)
+        (set! cs (lit (slice (* Record)) (MakeSimple CondIOPort p) (MakeSimple CondLexical) (MakeSimple CondIORead)
+                      (MakeSimple CondFormat) (MakeSimple CondWho (Intern "read"))))))
+    (set! cs (append cs (MakeSimple CondMessage (Str "~? at char ~a of ~s"))
+                     (MakeSimple CondIrritants (List (Str format) (ListTail args Null) (conv int64 at) port))))
+    (RaiseObj (addr (lit Compound :Parts cs))))
   nil)
 
-(go/method readEof ^any [^{:tag (* reader)} r ^string what]
-  (.readFail r "unexpected end-of-file reading ~a" (Str what)))
+(go/method readEof "readEof raises the end-of-file error of what, at where it began (Chez's position).\n" ^any [^{:tag (* reader)} r ^string what]
+  (.readFailAt r (.-start r) "unexpected end-of-file reading ~a" (lit (slice any) (Str what))))
 
 ;; ---------------------------------------------------------------------------------------
 ;; Characters
@@ -286,6 +296,7 @@ items, else padded with the last element), each element checked as Chez's reader
             (.next r)))
         (== c \#)
         (let [(values d ok2) (.peek2 r)]
+          (set! (.-start r) (.-pos r))
           (when (not ok2)
             (return))
           (cond
@@ -304,7 +315,7 @@ items, else padded with the last element), each element checked as Chez's reader
                       (case ["r7rs" "chezscheme"] (.setR7RS r true))
                       (case ["fold-case"] (.setFold r true))
                       (case ["no-fold-case"] (.setFold r false))
-                      (default (.readFail r "invalid syntax #!~a" (Str name)))))))
+                      (default (.readFailAt r (.-start r) "invalid syntax #!~a" (lit (slice any) (Str name))))))))
             :else (return)))
         :else (return)))))
 
@@ -440,7 +451,7 @@ items, else padded with the last element), each element checked as Chez's reader
               (let [(values v good) (hexValue tail)]
                 (when good
                   (return (conv Char (conv rune v))))))))
-        (.readFail r "invalid character name #\\~a" (Str name))))))
+        (.readFailAt r (.-start r) "invalid character name #\\~a" (lit (slice any) (Str name)))))))
 
 (go/func isOctal ^bool [^rune c] (and (>= c \0) (<= c \7)))
 
@@ -568,12 +579,14 @@ items, else padded with the last element), each element checked as Chez's reader
   [^{:tag (* reader)} r ^bool vector ^string what ^rune end] :results [(slice any) any]
   (let [^{:tag (slice any)} items nil
         ^any tail nil
-        seen false]
+        seen false
+        ;; the list's own start, for its end-of-file error (its items' reads move the reader's)
+        at (.-start r)]
     (while true
       (.skipAtmosphere r)
       (let [(values c ok) (.peek r)]
         (when (not ok)
-          (.readEof r what))
+          (.readFailAt r at "unexpected end-of-file reading ~a" (lit (slice any) (Str what))))
         (when (or (== c \)) (== c \]))
           ;; R6RS 4.2.1: a list ends by the closer of its opener; the other one is Chez's error, at the closer
           (when (!= c end)
@@ -606,7 +619,7 @@ items, else padded with the last element), each element checked as Chez's reader
               (.skipAtmosphere r)
               (let [(values c2 ok3) (.peek r)]
                 (when (not ok3)
-                  (.readEof r what))
+                  (.readFailAt r at "unexpected end-of-file reading ~a" (lit (slice any) (Str what))))
                 (when (or (== c2 \)) (== c2 \]))
                   (when (!= c2 end)
                     (.failPast r (closeError c2)))
@@ -787,10 +800,21 @@ items, else padded with the last element), each element checked as Chez's reader
       (switch l
         (case ["t" "true"] (return true))
         (case ["f" "false"] (return false)))
-      (.readFail r "invalid syntax #~a" (Str tok)))))
+      ;; scheme-format-1223 (format-indirect.chez, #<foo>): Chez names a # before a character that starts no syntax of its by that
+      ;; character, at the #; a letter's token stays "invalid syntax" (built as recommended, not ruled by the user)
+      (let [rs (conv (slice rune) tok)]
+        (when (or (== (len rs) 0) (not (or (unicode/IsLetter (aget rs 0)) (unicode/IsDigit (aget rs 0)))))
+          (let [^rune c 0]
+            (if (> (len rs) 0)
+              (set! c (aget rs 0))
+              (let [(values p ok2) (.peek r)]
+                (when ok2 (set! c p))))
+            (return (.readFailAt r (.-start r) "invalid sharp-sign prefix #~c" (lit (slice any) (conv Char c)))))))
+      (.readFailAt r (.-start r) "invalid syntax #~a" (lit (slice any) (Str tok))))))
 
 (go/method datum "datum reads one datum, end of text an error (reading what).\n" ^any [^{:tag (* reader)} r ^string what]
   (.skipAtmosphere r)
+  (set! (.-start r) (.-pos r))
   (let [(values c ok) (.peek r)]
     (when (not ok)
       (return (.readEof r what)))
