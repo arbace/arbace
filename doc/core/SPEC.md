@@ -28659,7 +28659,7 @@ passed. Main's rule: corners are reached by rule, in the shared part, one cure f
 
 Each is refused by name, or traps by name, until it is built:
 
-- **The floats' accrued exceptions** (`float-flags`): 4 of them. `fpgetsticky` and `fpsetsticky` need every float operation's exceptions kept, estimated at
+- **The floats' accrued exceptions** (`float-flags`): 4 of newlib's 1,092 functions. `fpgetsticky` and `fpsetsticky` need every float operation's exceptions kept, estimated at
   about two hours' work; `fpgetround` and `fpsetround` need the rounding mode as well.
 - **Another rounding mode** (`float-mode`): every float operation in software for it.
 - Several threads (`mach.reserve`, B13), 16-byte atomics (`wide-atomic`), an object that is not linked (`reloc`).
