@@ -2197,3 +2197,12 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Cured after ctype.ml:** the level, the rows given back when a unification fails, twelve places where an inner failure escaped as a crash; a method named twice in an object type.
 - **Judged:** the stdlib's 71 units as before byte for byte, the 79 typer samples, 45 of the testsuite's programs, fifteen new rows, twelve of them programs that must be refused; a non-author held 177 programs to ocamlc: 11 verdicts corrected, none lost, and found the same fault in the case beside it, cured with three rows.
 - **To follow, oi-typer-1223:** what the reader found beside it (a functor's classes, named type variables, class signatures, types that leave their scope).
+
+## 2026-12-23 16:38 UTC: Real programs on amd64: what each call to Linux writes, one table; a unit is bound to its executable (mach-real-amd64-1223, mach-unit-sha-1223)
+
+- **What:** zlib's example and minigzip and Lua, as gcc's own amd64 executables, lowered to the core and held to the processor case by case (`bin/lib/core/mach-real`, test/core/real/*.cases): status, output, errors and the files written. What the kernel writes into a program's memory is now one table, read by the marks and by the guard that keeps a call off the code; open, readv, fcntl, unlink, clock_gettime, rmdir and arch_prctl are passed on or answered by the judge.
+- **Findings of a non-author, cured:** six (a store of the judge's own unmarked, ends that wrap round the top, ints compared by 64 bits, F_GETLK, saved arguments), each a row that failed first; then two small ones (mmap marks whole pages; readv into its own iovecs is refused by name).
+- **A unit names its executable's sha256** in its header, read as the evaluator reads it, and mach-real refuses a unit of another executable or of none before any case runs. Every unit lowered earlier is lowered again at the end of the series.
+- **The records of this processor** were made again on this host (34 cases: Lua 17, minigzip 12, example 2, the three spin programs 1 each); every status, output and file equals the earlier record, the inputs alone name more.
+- **Judged on the branch:** scoped rows of the three processors, 0 failed; the compile check, 53 sources, 0 failed.
+- **Owed at the end of the machine-code series:** one whole run of the flat rows on each processor, and Lua, zlib and the spins lowered once more there.
