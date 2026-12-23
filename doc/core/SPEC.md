@@ -4556,7 +4556,7 @@ arithmetic; overflow checks fire when on. **What is missing** (each a widening o
   these scopes (`new-node`) grows with the items macros make, and a `macro` item's text is looked up first among the names it gives
   itself, which nothing else sees, then where the item is. A name not found where macro calls still wait is looked up again after
   them (`after-calls`), as rustc defers such a call; one found nowhere then is refused, `cannot find macro`, in a program (a library's
-  file takes the last of the name, as before). One that a macro's output gives beside an outer one is E0659 (`check-outer!`), and so is
+  file takes the last of the name, as before; where a module's file is not read, std's of the name, else the gap by its own words). One that a macro's output gives beside an outer one is E0659 (`check-outer!`), and so is
   a call whose macro would be another with the whole crate expanded (`check-asked!`, rustc's finalize_macro_resolutions). Left, taken
   where rustc refuses: two macro_rules! of one name both from macros' output (E0659, the review's t09); a macro of
   std's name, `vec`, by the glob of a module that a macro made (E0659, r07); a #[macro_export] macro of a macro's output named by its
