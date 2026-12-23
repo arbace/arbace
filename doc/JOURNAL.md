@@ -1809,3 +1809,33 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **rustc 1.99.1 and gcc 15.2** agree on six programs, debug and -O, without a needless unsafe block.
 - **Haskell inside a mixed program:** three planted faults of the compiler (a thunk being entered not marked, a handler's frame popped twice, no test of the depth before a direct call) were owed, since no row reached them. Three small Haskell functions, called from Scheme, reach them now, and each fault is caught at its own row; the compiler needed no cure.
 - **Both read by the main session,** no finding. **Owed at the final head:** the compiled mixed programs whole, and on arm64; c2r's controls whole.
+
+## 2026-12-23 08:37 UTC: The meaning of amd64's x87 instructions (crs23-x87-1223)
+
+- **124 records of the old floating-point unit** in the table that says what amd64's instructions do: numbers of 80 bits, the precision and rounding of the control word, the stack of eight registers with its tags, the flags of the exceptions, the environment as `fnstenv` and `fnsave` write it. Of the 3,123 x87 instructions in Alpine's libc 3,110 have a meaning.
+- **Held to this host's processor (AMD):** all 1,259 records of the table, 14,200 states, 72 controls. The run ended with one row at fault that is no fault of the table: `int3`'s signal was missing in the judge's list, on main too since this morning; cured, and that row judged again alone.
+- **A reader with 238,000 states of their own** found one fault, a false trap: the remainder of an empty register asked about underflow of what the register still held. They also planted 18 faults, and the judge's own states missed 8. States for all eight are drawn by rule now, and three of the faults are controls.
+- **What only AMD's processors decide** is named cell by cell and not judged on another maker's: the condition bits that the manual leaves open, the reserved precision, the reserved halves of the environment.
+- **An exception that the program does not mask** waits in the processor for the next instruction that asks. That is not modelled, so it is refused in words of its own (CRS23-A7-X5; X1 to X9 are built as recommended, not ruled).
+- **amd64's lowered programs at the merge:** 36 judged; hello failed a bound on the length of its text, which any change of the lowering moves. The control asks now for the words of the check it plants, and both hold.
+- **Next:** the lowering of these instructions (crs23-x87-flat-1223), which `printf` waits for.
+
+## 2026-12-23 09:22 UTC: One keeper of the pages' protection for the machine emulators (emu-protect-1223)
+
+- **The C runtime's memory alone says what a page permits.** The emulators of riscv64, arm64 and x86 kept permissions of their own beside it, and the two could differ: a program that touched a page it had just closed ran on. Now an emulator keeps only the extent of its mappings, and its fast table of pages is a cached answer, emptied whenever the runtime's memory changes.
+- **Two of Linux's rules came with it:** `mprotect` over a range with a hole changes the pages before the hole and then answers ENOMEM; and a system call given a buffer the program may not touch answers EFAULT, for the kernel's own copies too (`wait4`, `waitid`, `readlinkat`).
+- **The cost** on emulated speed is 1.3 %, measured over 15 interleaved runs. It was 2.6 % before the table's miss path was moved out of the hit path.
+- **Checks:** riscv64's Linux programs 5 of 5 with 4 controls; arm64's whole check on an arm64 host 140 of 140; x86's whole check on this host at the merge, 53 of 53 programs equal to the processor's runs and in step with it.
+- **Found on the way:** in riscv64's check a control's program read the list of controls from its standard input, so every injected fault after it was skipped, on main too. Each run has an empty input now.
+- **Also found, not cured here:** a read from a pipe refused with EFAULT keeps the 16 bytes it had taken. It goes to crt-signals-1223.
+- **Next:** signals in lowered machine code (crs23-signals-1223), then threads.
+
+## 2026-12-23 09:38 UTC: Rust's front refuses what rustc refuses, and finds a macro as rustc finds it (rust-refuse-1223, rust-front-left-1223)
+
+- **Refused now, as rustc does:** two definitions of one name, implementations that overlap, a `static` whose type is not `Sync`, patterns and lifetimes that contradict, a name that two globs bring, macros found nowhere or ambiguous. 827 small programs, each with rustc 1.99.1's own answer and its place in the text, agree.
+- **A silent fault found on the way, older than the work:** a name imported through four or more re-exports could resolve to another module's function, because imports were settled in three rounds and what was left fell to the globs. The rounds go on now until nothing changes.
+- **Macros by their scopes.** The first version took the one macro of a name wherever the scopes did not tell. Its reader showed a program that used a macro not in scope without a word, and legal programs refused. Now a name not found while macro calls wait is asked again after them, and every call is asked once more when the whole crate is expanded, as rustc finishes.
+- **Two readers and an author who changed places:** the first version had five causes of refusing right programs, one of them a test of the standard library; the reader's own cure was then read by the author. Cleanup of values on two paths (drop glue) and two shapes of `drop` in loops were cured in the same branch.
+- **Three programs that rustc refuses are still taken** (`t09`, `r07`, `u03`), named in SPEC §15.5; none gives a wrong value.
+- **Checks at the head:** the host's compile check (63 sources), `rust-front essential` with the 827, and the probes b45 to b53b.
+- **Next:** rust-traits-1223, the trait bounds that a program must hold.

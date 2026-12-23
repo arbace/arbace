@@ -1,4 +1,4 @@
-# CRS23 row 12 (doc/core/SPEC.md §44.6): the permissions together: a page made read-only and read, one with none answers write's EFAULT and is given them back, one given back that mprotect answers ENOMEM, the page before it read-only after all, an atomic addition into it: Linux ends with 139, as the arm64 processor does with mach-arm64-pages.s. rv64i ends with 2: its kernel layer (go/arbace/emu) lets write(2) read a page with no permission, and its mprotect changes nothing before a hole
+# CRS23 row 12 (doc/core/SPEC.md §44.6): the permissions together: a page made read-only and read, one with none answers write's EFAULT and is given them back, one given back that mprotect answers ENOMEM, the page before it read-only after all, an atomic addition into it: Linux ends with 139, as the arm64 processor does with mach-arm64-pages.s.
 # exit: 139
 	.text
 	.globl	_start
