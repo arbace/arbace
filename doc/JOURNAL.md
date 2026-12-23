@@ -2316,3 +2316,45 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** 22 programs on two images with 36 controls, one control for each published value: 80 judged, 0 failed, on amd64 and on arm64. No emitted code changes.
 - **llvm-direct's fixtures were red on main** since c-real-1223 (20edf0a59f): a function candidate's `:weak` had become nil where the direct emission says false. One line; two of the fixtures' emissions show it, the whole step is owed.
 - **goi's order of ci's package variables** (`:init-order` in go/arbace/ci.ae) lacked three variables since a7ce1307a9, and `import decimal` under `bin/pyi run` died at once. It prints now; a second fault at the interpreter's end is being cured by pyi's author.
+
+## 2026-12-23 18:34 UTC: clang's programs as machine code, and arm64's file calls (mach-real-clang-1223)
+
+- **What it adds:** arm64 machine code passes on the calls on files (open, fcntl, ftruncate, readv, mremap and their kin) with arm64's own open flags, which differ from x86-64's; before, clang's zlib example was refused at its first open. Seven vector records that Lua takes at -Os.
+- **Judged:** clang 23.1.5's zlib example at -Os on arm64 and amd64, `floats.c` at -Os and -O2 on amd64: all equal to the processor in output, status and files. floats at -Os on arm64 is refused by name at its write of the rounding mode, the next branch (crs23-fpcr-1223). minigzip at -Os was not lowered.
+- **What the lowering costs today:** 5.5 to 9 minutes and 2.4 to 3.3 GB for a static program of 15,000 to 20,000 instructions.
+- **Read by two non-authors:** one asked for rows of the calls that only the program had exercised, the other that a clock's result be shown to have been written. Both are rows with controls now.
+- **ci-run whole,** owed by the landings since 17:20: 188 of 188 programs pass, interpreted and compiled, on main 901c0d2442 with class-kept, crops-silent-2, flat-diff and op-fcv-1223 (which is not on main yet).
+
+## 2026-12-23 18:36 UTC: OCaml: a class whose parameter is its own self type; the type variable name '_a (oi-self-1223)
+
+- **A right program refused:** `new` of a class `['self] it = object (self : 'self) ... end` overflowed the typer's stack: the copy of a type went round the self type's cycle through the class's parameter. This is the shape of the `visitors` library's classes. The copy now keeps the abbreviation it is in, as ocamlc's does.
+- **A wrong one accepted:** a type variable named `'_a` is refused with ocamlc's message.
+- **Judged by ocamlc 5.5.0:** 24 programs of its own, 293 earlier ones as before, 79 samples and the standard library's 71 units with an equal Lambda. A non-author judged 30 more and 133 cut from OCaml's own tests: one answer changes, a stack overflow that becomes the right refusal.
+- **Still different from ocamlc, on main before it as well:** 27 of those 133: 7 right programs refused, 19 wrong ones accepted, one warning made an error; the list is with the branch's report, for a later branch.
+- **Beside it, undef-fpsr-1223:** core-asm-flat-arm64 was red on main since crs23-fpsr-1223: five rows that need a register of no defined value read it from FPSR, which has a value since. They read the counter CNTVCT_EL0 now. On the evaluator 36 rows and controls judged, 0 failed; the run on an arm64 processor follows on main.
+
+## 2026-12-23 18:38 UTC: Random Rust programs, judged by rustc, against our own front (rust-diff-1223)
+
+- **What it is:** `bin/rust-front rust-diff` draws programs that have one right answer, runs them on our roads for Rust and compares every case with the pinned rustc 1.99.1 at -O0 and -O. A program is dropped when rustc's two levels differ. A road that threw, left a case out or judged nothing fails; a planted fault must show.
+- **What it found on main:** some ten classes of silently wrong answers in the front: written generic arguments with a constant left out, two items of one name in two blocks taken for one, a macro's second call given the first call's names, a trait's default constant in place of the impl's, an array length read from the first digits of its text, a cast in a constant that did not wrap. All cured, each with a row that failed first (b90 to b111).
+- **What the reader found:** a non-author judged 198 more programs: 12 that main got silently wrong are equal now, and four regressions of the branch itself (`line!()` in a macro, a macro's inherent impl, a default parameter, a trait's constant for a primitive type's own) were cured before this landing. Of those 198, 131 are equal and 66 refused by name; the last one was equal on a later commit.
+- **Where the search stands:** the last two chunks, 319 cases, are all equal, but no family has reached the 300 cases without a find that the plan asks for (45 to 75 each). **Programs with the standard library are not judged yet:** on that road our front stopped by name in all 28 cases, so floats, formatting, strings and iterators say nothing of the front so far.
+- **Where it runs:** the search by hand only, since it needs rustc and gcc; its rows in the full gate's core-kernel-c2r-sample, without either.
+
+## 2026-12-23 18:47 UTC: Scheme's immutable objects as Chez has them (crops-silent-3-1223)
+
+- **Silent before:** si had no immutable vectors or bytevectors, and most mutators wrote into an immutable string or answered under another procedure's name. fxvectors were plain vectors: `(vector? (fxvector 1 2))` was true and they printed as `#(1 2)`.
+- **Now, as Chez 10.3.0:** strings, vectors and bytevectors made immutable refuse each mutator under its own name; the string of a symbol is one immutable object; fxvector is a type of its own, written `#vfx(1 2)`; the reader's errors on fxvector literals are Chez's words. New: `get-string-some!`, `get-bytevector-some!`, `bytevector-truncate!`, `format-condition?`.
+- **Chez's own silent writes kept:** a table of every mutator on immutable objects, 68 lines, run under Chez itself, shows that five procedures write into an immutable object without a word (`vector-copy!`, `get-string-n!`, `get-string-some!`, `get-bytevector-n!`, `get-bytevector-some!`). si does the same (built as recommended, not ruled by the user: this crop's measure is Chez).
+- **A golden that was ours:** the expected output of `chez-mutators` had been si's own and differed from Chez's. All four new programs' outputs were compared with Chez's run today: equal to the byte, interpreted and compiled.
+- **A trap in the reference:** Chez's optimizer folds an immutable vector of constants into one shared object, so an earlier line of the first table changed the later ones; the table now computes one element at run time.
+- **Mats:** bytevector.ms 65 to 67 passing; 5_6.ms 32 to 31, one timing clause over its 20 s on a loaded host, already in the timing class.
+- **Found beside it, next:** Chez's `display` writes `'a` for `(quote a)`, si writes the long form (`write` is right); si's flvector procedures take a plain vector, Chez refuses it.
+
+## 2026-12-23 18:53 UTC: Haskell's primitive operations held to GHC's own answers (hs-prim-1223)
+
+- **What it asks:** six programs ask every corner that GHC's primop list defines for the integers, sized integers, bit operations, floats, byte arrays and characters, each corner twice: through a function the compiler can't see into, and on literals that it folds. The expected lines are GHC 9.14.1's own runs at -O0 and -O1.
+- **Result:** hsi's interpreter equals GHC in all twelve runs, on arm64 and on amd64; its compiled route in all six (arm64). Nothing had to be cured in hsi: this time the search found no fault.
+- **Four values are open** by the primops' own text, and the judge allows what the text allows: "may overflow" and carries only as zero or not, a comparison's sign, the sign word of zero's decoding (built as recommended, not ruled by the user).
+- **Twelve controls** change one of GHC's lines each and must be caught by name. They found two faults of the judge itself before it was committed: an error of awk counted as a caught control, and two integers near -2^63 taken for equal because awk compares numbers as doubles.
+- **Where it runs:** interpreted in Haskell's essential subset (2 s), compiled in the full gate (hsi-prim-aot). 17 primops that hsi lacks are refused by name and listed.
