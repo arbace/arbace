@@ -3483,7 +3483,9 @@
 ;; flexible array member, after-tag 264), :const (whether a value is constant, asked of a range's braced list; without it none is
 ;; saved), :static (the object has static storage: its initializer's values are constants, none saved, and a compound literal's
 ;; members stay when a part of it is written after it), :untold-whole (a value of unknown type for an aggregate taken
-;; whole: the count's, high rather than low).
+;; whole: the count's, high rather than low), :paths (the raisers', arbace.kernel.cfacts' init-node: an event's place is [BYTE PATH],
+;; PATH its subobject's from the object, a vector of elements' indices and members' positions among iw-subs, in place of BYTE alone; a
+;; bit-field's PATH its own), :whole? (whether value V given an aggregate of type T is the whole of it, asked in place of their types).
 
 (def ^:dynamic *iw* nil)
 (def ^:dynamic *iw-levels*
@@ -3518,6 +3520,16 @@
     (when (#{:struct :union} (:k t))
       (vec (for [m (.get ^HashMap (:rec t) :members) :when (not (and (:bits m) (nil? (:name m))))]
              [(keyword (or (:name m) "")) (:t m) (long (or (:off m) 0)) m])))))
+
+;; where a subobject stands: its byte, or (:paths) [BYTE PATH]
+(defn- iw-byte ^long [off] (long (if (vector? off) (nth off 0) off)))
+(defn- iw-at0 [off] (if (vector? off) off (long off)))
+(defn- iw-step [[b path] n j] [(+ (long b) (long n)) (conj path (long j))])
+(defn- iw-elem "Element j, of es bytes, of the array at off." [off j es]
+  (let [n (* (long j) (long es))] (if (vector? off) (iw-step off n j) (+ (long off) n))))
+(defn- iw-memb "The j-th of a record's subobjects, moff bytes in it, of the record at off." [off j moff]
+  (if (vector? off) (iw-step off moff j) (+ (long off) (long moff))))
+(defn- iw-bits "The place an event names bit-field j of the record at off by: the record's own byte." [off j] (if (vector? off) (iw-step off 0 j) off))
 
 (defn- iw-anon-members [t]
   (let [t (unq t)]
@@ -3561,6 +3573,19 @@
       (mapv #(vary-meta % (fn [m] (cond-> (assoc m :range token) whole (assoc :whole whole)))) evs))
     evs))
 
+(defn- iw-span "The bits the event e writes: [start end)." [[k off x _ m]]
+  (let [a (* 8 (iw-byte off))]
+    (if (= k :bits)
+      (let [a (+ a (* 8 (long (or (:off m) 0))) (long (or (:bitoff m) 0)))] [a (+ a (long (:bits m)))])
+      [a (+ a (* 8 (long (if (= k :zero) x (iw-size x)))))])))
+
+(defn- iw-placed
+  "The events evs in the order of their places, a zeroing before what is written in it: C leaves the order of an initializer list's
+  values open (C23 6.7.11p23), and gcc evaluates them as its CONSTRUCTOR holds them, by index and bit position, not as the list
+  names them (output_pending_init_elements, c-typeck.cc; gcc 15.2, -O0 to -O3 and -Os: test/c/run/init-order.c)."
+  [evs]
+  (if (some #(= :embed (first %)) evs) evs (vec (sort-by #(long (first (iw-span %))) evs))))
+
 (defn- iw-overridden
   "The events evs less those a later one overrides (output_init_element, push_init_level and find_init_member of gcc's
   c-typeck.cc): one whose bytes (a bit-field's bits) are written whole after it, zeroes included; and a value given whole that is
@@ -3578,13 +3603,7 @@
                        (do (.remove written (.getKey e)) (recur (max b (long (.getValue e)))))
                        (.put written a2 b))))))
         covered? (fn [a b] (let [e (.floorEntry written a)] (and e (>= (long (.getValue e)) (long b)))))
-        touched? (fn [a b] (let [e (.lowerEntry written b)] (and e (> (long (.getValue e)) (long a)))))
-        bits (fn [off size] (let [a (* 8 (long off))] [a (+ a (* 8 (long size)))]))
-        span (fn [[k off x _ m]]
-               (case k
-                 :bits (let [a (+ (* 8 (+ (long off) (long (or (:off m) 0)))) (long (or (:bitoff m) 0)))] [a (+ a (long (:bits m)))])
-                 :zero (bits off x)
-                 (bits off (iw-size x))))]
+        touched? (fn [a b] (let [e (.lowerEntry written b)] (and e (> (long (.getValue e)) (long a)))))]
     (if (or (< (count v) 2) (some #(= :embed (first %)) v))
       v
       ;; from the last event back; kept: the saved value whose events are being passed, none of its parts written after it
@@ -3592,14 +3611,15 @@
         (if (neg? i)
           (vec out)
           (let [e (nth v i)
-                [a b] (span e)
+                [a b] (iw-span e)
                 id (when-let [w (:whole (meta e))] [w (:range (meta e))])
                 ;; (a compound literal in a static object's initializer is its list to gcc, whose other members stay)
                 w (or (first id) (when (and (= :copy (first e))
                                             (not (and (:static *iw*) (let [x (nth e 3)] (and (seq? x) (= 'compound-lit (first x)))))))
                                    [(second e) (iw-size (nth e 2))]))
-                [wa wb] (when w (bits (first w) (second w)))]
+                [wa wb] (when w (iw-span [:zero (first w) (second w)]))]
             (cond
+              ;; (nothing covers what the type gives no bytes: a flexible array's string)
               (and (< a b) (covered? a b)) (recur (dec i) kept out)
               (and w (not (and id (= id kept))) (touched? wa wb))
               (do (add! wa wb) (recur (dec i) nil (cons [:zero (first w) (second w)] out)))
@@ -3628,7 +3648,7 @@
   [t off els braced top]
   (binding [*iw-levels* (conj *iw-levels* (:k (iw-as-array t)))]
   (let [t (iw-as-array t)
-        off (long off)
+        off (iw-at0 off)
         ;; each subobject's events as one entry [key events] (key: the element's index, the member's, a union's 0; nil for a
         ;; write into a part of it): a later whole write of the same subobject drops the earlier entry, its side effects
         ;; with it, as gcc's c-typeck.cc does (output_init_element's "initialized field with side-effects overwritten";
@@ -3676,17 +3696,17 @@
                     (if (seq more)
                       ;; the range's elements but the last given the value alone; the last's path goes on in it
                       (do (doseq [j (range lo hi)]
-                            (put! nil (binding [*iw-range* rng] (first (iw-designated et (+ off (* j es)) more v)))))
-                          (let [[evs rst] (binding [*iw-range* rng] (iw-list et (+ off (* hi es)) (cons (cons 'at more) (next els)) :path false))]
+                            (put! nil (binding [*iw-range* rng] (first (iw-designated et (iw-elem off j es) more v)))))
+                          (let [[evs rst] (binding [*iw-range* rng] (iw-list et (iw-elem off hi es) (cons (cons 'at more) (next els)) :path false))]
                             (put! nil evs)
                             (recur rst (inc hi) bd2)))
                       (let [w (iw-whole? et v)]
                         (doseq [j (range lo hi)]
-                          (put! (when w j) (binding [*iw-range* rng] (first (iw-fill et (+ off (* j es)) [v] true)))))
-                        (let [[evs rst] (binding [*iw-range* rng] (iw-fill et (+ off (* hi es)) (next els) false))]
+                          (put! (when w j) (binding [*iw-range* rng] (first (iw-fill et (iw-elem off j es) [v] true)))))
+                        (let [[evs rst] (binding [*iw-range* rng] (iw-fill et (iw-elem off hi es) (next els) false))]
                           (put! (when w hi) evs)
                           (recur rst (inc hi) bd2))))))
-                (let [[evs rst] (iw-fill et (+ off (* i es)) els false)]
+                (let [[evs rst] (iw-fill et (iw-elem off i es) els false)]
                   (seen! i)
                   ;; a value that only starts its element's brace elision writes a part (queue 830's review, M2)
                   (put! (when (iw-whole? et e) i) evs)
@@ -3719,11 +3739,11 @@
                           ;; the elements after go on in the anonymous member (gcc: {.b = 1, 2} gives c 2)
                           (let [[_ st moff] (nth subs anon)
                                 uz (if union? (iw-union-member t off anon) [])
-                                [evs rst] (iw-list st (+ off (long moff)) els :anon false)]
+                                [evs rst] (iw-list st (iw-memb off anon moff) els :anon false)]
                             (put! nil (into uz evs))
                             (recur rst (if union? (count subs) (inc anon)) bd2))
                           (let [[_ st moff mm] (nth subs j)
-                                sa (+ off (long moff))
+                                sa (iw-memb off j moff)
                                 uz (if union? (iw-union-member t off j) [])
                                 rst (cond
                                       ;; the path's rest: it goes on in the member (6.7.9p17)
@@ -3731,7 +3751,7 @@
                                       (let [[evs rst] (iw-list st sa (cons (cons 'at (rest desig)) (next els)) :path false)]
                                         (put! nil (into uz evs))
                                         rst)
-                                      (:bits mm) (do (put! (if union? 0 j) (into uz (iw-mark [[:bits off st v mm]] v st off))) (nnext els))
+                                      (:bits mm) (do (put! (if union? 0 j) (into uz (iw-mark [[:bits (iw-bits off j) st v mm]] v st off))) (nnext els))
                                       ;; the value, and for an aggregate's first scalar its brace elision's next ones (p20)
                                       :else (let [[evs rst] (iw-fill st sa (next els) false)]
                                               (put! (when (iw-whole? st v) (if union? 0 j)) (into uz evs))
@@ -3743,9 +3763,9 @@
                         (if (:bits mm)
                           (let [x (first els)
                                 x (if (iw-init? x) (second x) x)]
-                            (put! (if union? 0 i) (conj uz [:bits off st x mm]))
+                            (put! (if union? 0 i) (conj uz [:bits (iw-bits off i) st x mm]))
                             (recur (next els) (inc i) bd))
-                          (let [[evs rst] (iw-fill st (+ off (long moff)) els false)]
+                          (let [[evs rst] (iw-fill st (iw-memb off i moff) els false)]
                             (put! (when (iw-whole? st (first els)) (if union? 0 i)) (into uz evs))
                             (recur rst (inc i) bd)))))))))
       ;; a scalar in braces: its first element
@@ -3754,7 +3774,7 @@
 (defn- iw-designated
   "A designator path's rest ds into the object of type t at off, given the value v: [events]."
   [t off ds v]
-  (let [d (first ds) t (iw-as-array t) off (long off)]
+  (let [d (first ds) t (iw-as-array t) off (iw-at0 off)]
     (cond
       (empty? ds) (iw-fill t off [v] true)
       (keyword? d) (let [subs (iw-subs t)
@@ -3766,13 +3786,13 @@
                          ;; a union's other member zeroes it first, in each of the range's elements as in the last (iw-list)
                          uz (if (= :union (:k t)) (iw-union-member t off j) [])
                          [evs] (cond
-                                 anon (iw-designated st (+ off (long moff)) ds v)
-                                 (and (:bits mm) (= 1 (count ds))) [(iw-mark [[:bits off st v mm]] v st off)]
-                                 :else (iw-designated st (+ off (long moff)) (rest ds) v))]
+                                 anon (iw-designated st (iw-memb off j moff) ds v)
+                                 (and (:bits mm) (= 1 (count ds))) [(iw-mark [[:bits (iw-bits off j) st v mm]] v st off)]
+                                 :else (iw-designated st (iw-memb off j moff) (rest ds) v))]
                      [(into uz evs)])
       :else (let [es (iw-size (:of t))
                   [lo hi] (iw-range d)]
-              [(vec (mapcat (fn [j] (first (iw-designated (:of t) (+ off (* j es)) (rest ds) v))) (range lo (inc hi))))]))))
+              [(vec (mapcat (fn [j] (first (iw-designated (:of t) (iw-elem off j es) (rest ds) v))) (range lo (inc hi))))]))))
 
 (defn- iw-fill
   "The events of the initializer elements els (their first, or for an aggregate as many as it takes) into the object of type
@@ -3780,7 +3800,7 @@
   [t off els braced]
   (let [x (first els)
         t (unq t)
-        off (long off)
+        off (iw-at0 off)
         s (when (iw-char-array? t) (if (and (iw-init? x) (= 2 (count x))) (second x) x))]
     ;; queue 884 (after-tag 271, d-empty.c): a flexible array member given an initializer, `{}` too (gcc's process_init_element
     ;; refuses any for an automatic object, "non-static initialization of a flexible array member")
@@ -3807,7 +3827,8 @@
       (iw-complex? t) [(iw-mark [[:store off t x]] x t off) (rest els)]
       (iw-agg? t)
       (let [xt (some-> ((:vtype *iw*) x) unq)]
-        (if (or (and (#{:struct :union} (:k xt)) (compatible? xt t))
+        (if (or (when-let [w (:whole? *iw*)] (w t x))
+                (and (#{:struct :union} (:k xt)) (compatible? xt t))
                 ;; a vector from a vector expression (CS320 (a)): its bits
                 (and (= :vector (:k t)) (= :vector (:k xt)))
                 ;; a string literal never writes a structure, union or vector whole: it starts its brace elision (6.7.9p20;
@@ -3825,10 +3846,11 @@
     (binding [*iw* (merge {:refuse (fn [& msg] (throw (ex-info (apply str msg) {:c/iw true})))
                            :desig desig :ulast (when desig (HashMap.)) :top (atom 0)}
                           p)]
-      (let [[evs rst] (if (and (iw-init? init) (iw-agg? t) (not (iw-complex? t)))
-                        (iw-list t 0 (rest init) true (= :array (:k (unq t))))
-                        (iw-fill t 0 (if (iw-init? init) (rest init) [init]) true))]
-        [(if desig (iw-overridden evs) evs) rst]))))
+      (let [at (if (:paths p) [0 []] 0)
+            [evs rst] (if (and (iw-init? init) (iw-agg? t) (not (iw-complex? t)))
+                        (iw-list t at (rest init) true (= :array (:k (unq t))))
+                        (iw-fill t at (if (iw-init? init) (rest init) [init]) true))]
+        [(if desig (iw-placed (iw-overridden evs)) evs) rst]))))
 
 (defn- init-count
   "The number of elements an initializer gives an array of element type `et` (6.7.11): a braced list's the walker's highest

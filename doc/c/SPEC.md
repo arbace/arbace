@@ -922,8 +922,13 @@ locals and compound literals (test/c/run/init-override.c, init-range-once.c):
   its own (`constexpr-static`; before, `constexpr struct q c = {5, 6}; static struct w s = {.q = c};` gave zeros in silence). The link runs the constexpr objects'
   initializers first, as declared (`init-order`): in its map's order `static struct n a = {.q = cq};` copied cq before cq had its bytes.
 
-Not gcc's yet: the order among the values that are left. gcc evaluates them in the members' order (`{.t = f (1), .h = f (2)}` calls f (2)
-first), ci in the list's; C allows both, and it is not ruled. gcc refuses a range of non-constant braced lists for an array's elements
+**The values left are evaluated in the order of their places** (cfacts-3-1223), a member's or an element's, a bit-field's by its bits, not
+in the list's: `{.t = f (1), .h = f (2)}` calls f (2) first, `{[2] = y++, [0] = y++}` gives [0] the smaller. C leaves it open (6.7.11p23);
+gcc 15.2 has this one rule at -O0 to -O3 and -Os for calls, reads, stores, struct values, elided braces, unions, ranges (at their first
+element) and compound literals alike (`output_pending_init_elements` keeps its CONSTRUCTOR sorted; test/c/run/init-order.c, which fails
+in the list's order). `init-walk` gives its events so. Rust's and Go's literals evaluate their values in the same order.
+
+gcc refuses a range of non-constant braced lists for an array's elements
 ("array initialized from non-constant array expression"); ci takes it.
 
 The walks differ in one input, the type of a value that is not braced, which decides whether an expression writes an
