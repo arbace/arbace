@@ -22,12 +22,12 @@ static void *reader(void *x) {
 }
 int main(void) {
   pg = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  munmap(pg, 4096);
   struct sigaction a = {0}; a.sa_sigaction = cure; a.sa_flags = SA_SIGINFO; sigaction(SIGSEGV, &a, 0);
   pipe(fd);
   pthread_t t; pthread_create(&t, 0, reader, 0);
   while (!started) sched_yield();
   usleep(20000); /* the reader waits in read(2) */
+  munmap(pg, 4096); /* here, not before pthread_create: the new thread's stack may be given the freed page */
   *(volatile char *)pg = 5;
   want("the store, cured by its own thread's handler", *pg, 5);
   want("the handler's calls", hits, 1);
