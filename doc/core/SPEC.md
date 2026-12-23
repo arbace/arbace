@@ -26627,17 +26627,35 @@ What the lowering takes from the unit is its operations alone: the locals are th
 
 A method whose lowering meets what it has none for is refused by name: its region throws `UnsupportedOperationException` ("core.jvm-eval
 refused FAMILY: WHY"), and the count line (`core.jvm-eval counts (lowered/refused): FAMILY L/R, ...`) counts it under its family. The
-families refused: `condy` (`core.const {:dynamic}`), `ldc-method-type`, `ldc-handle`, `jvm.call-site BOOTSTRAP` (a bootstrap of none of
-B6's), `kept` (a method §43 kept as repr/jvm's forms), `native`, `uninit` (an object of the world used before its `<init>`), `indy` (a
-call site's shape B6 does not take: a lambda's implementation of another kind, a record's getter not a field's, another typeSwitch label).
+families refused: `condy BOOTSTRAP` (a dynamic constant of none of ConstantBootstraps' nullConstant, primitiveClass, enumConstant and
+getStaticFinal: `invoke`, a class file's own), `ldc-method-type`, `ldc-handle`, `jvm.call-site BOOTSTRAP` (a bootstrap of none of B6's),
+`kept` (a method §43 kept as repr/jvm's forms), `native`, `uninit` (an object of the world used before its `<init>`), `indy` (a call
+site's shape B6 does not take: a lambda's implementation of another kind, a record's getter not a field's, another typeSwitch label).
+
+What the lowering adds of the JVM's linking and its checks, each a meaning the operations of a call do not say themselves:
+
+- **resolution before selection** (JVMS 5.4.3.3, 5.4.3.4): a call whose owner is one of the program's classes is resolved from that
+  owner (its superclasses and superinterfaces; an interface's, Object's; a class of the world's by reflection, or, for a method its
+  reflection does not list, the host's `superCall` as the JVM crop's runner asks); unresolved, NoSuchMethodError at the call with
+  HotSpot's message (`'void Prot.nope()'`), never a subclass's method selected;
+- **invokespecial of a superclass's method** selects from the current class's direct superclass (ACC_SUPER, taken as set since SE 8);
+- **invokeinterface on a receiver not of the interface**: IncompatibleClassChangeError (a null one's NullPointerException first);
+- **a synchronized method** (ACC_SYNCHRONIZED, its flags alone): the receiver's or the class's monitor, entered before the body, exited
+  at each return and when an exception leaves (JVMS 2.11.10);
+- **boolean narrowing**: a boolean stored (bastore into a boolean[], putfield, putstatic) or returned keeps the low bit (JVMS 6.5);
+- **ConstantValue** initializes a static field only (JVMS 4.7.2);
+- **jsr and ret in a class file of version 51 or later**: VerifyError at the load (JVMS 4.9.1);
+- **a serializable lambda** (altMetafactory's FLAG_SERIALIZABLE): javaklass's `:serial` declaration, its body an entry of the unit,
+  its captured values its fields: writeReplace's SerializedLambda and the reading back are jrt's SerialLambdas'.
 
 ### 49.3 The judge and its controls
 
 `bin/core-kernel jvm-eval [--classes DIR] [--programs P,...] [--skip-judges R:P,...]`: the programs are test/bytecode's four (Hello, T2,
 Plain49, J; test/bytecode/check.ae's entries), whose results are the JDK's (test/bytecode/expected.edn), and the fixtures of
 test/core/kernel/jvm_eval/ (`mon`: an exception out of a synchronized block, `locals`: the local a handler sees, `uninit`: an object of
-the world uninitialized across a branch; `kw`: the frozen compiler's KeywordInvokeSite and ReflectorCallSite sites), whose results the JVMS
-states (kw's the sites' own fallback meaning) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
+the world uninitialized across a branch; `kw`: the frozen compiler's KeywordInvokeSite and ReflectorCallSite sites; `a4-sync`, `a4-bools`,
+`a4-consts`, `a4-five`: A4's review's rows, a4r.ae's comment), whose results the JVMS states (kw's the sites' own fallback meaning), each
+confirmed by the JDK on the main host (java 26, `-Xverify:all`) (expected.edn there). Each program runs on the core, all in one process; then by its two judges, each in a process of its own (the
 classes have the same names): b2j's route (`arbace.jvm.b2j/define-path`, the lifted classes on the Java forms' interpreter) and the JVM
 crop's runner (`arbace.lang.Bytecode`: defined, linked, verified, interpreted). A program passes when the core's result is the expected
 one; each judge's line says whether it agrees, and a judge's own failure is named, not counted.
@@ -26650,6 +26668,8 @@ The negative controls (`ARBACE_CORE_CONTROL`), each of which must fail for its r
 | `jvm-range` | a range one block short: its last block outside its prompt | hello | `NullPointerException` |
 | `jvm-switch-default` | `jvm.switch`'s default dropped | plain49 (`switch (4)`, its default) | `no case` |
 | `jvm-monitor-exit` | `monitor-exit` skipped on the exceptional edge (a handler's block) | mon | `IllegalMonitorStateException` |
+| `jvm-sync-exit` | a synchronized method's monitor never exited | a4-sync | `true,true` |
+| `jvm-bool-narrow` | a boolean narrowed by any bit, not the low one | a4-bools | `1,1,1` |
 | `jvm-jar-calls` | one line of `--jar-calls`' output changed (case 37's) | jar-calls.edn (§49.6) | the case, 37 |
 
 ### 49.4 The judges on stage 0
@@ -26708,3 +26728,14 @@ Two measures over the frozen jar (arbace-for-java-26-v4.jar, test/oracle/frozen-
   jar-calls-jvm.txt there (java 26, `-Xverify:all`, on the main host 2026-12-22: byte for byte the core's 102 lines); the run is
   judged line for line against them, and the control `jvm-jar-calls` must fail by its case. A count of lowered methods says nothing of their meaning;
   this does.
+
+### 49.7 b2j's fixtures on the core
+
+`bin/core-kernel jvm-eval --b2j-fixtures [NAME,...]`: b2j's 36 fixtures (test/jvm/fixtures/b2j/, JV8: the shapes javac does not write and
+the bootstraps it does, their results the JVMS's in expected.edn there), each main run on the core in a process of its own, System.out and
+System.err captured, judged by `:status`, `:stdout` and `:stderr-first-line`; a class file the JVM rejects (`:rejects`) must be rejected at
+the load by the same error, and what expected.edn leaves `:unspecified` is not judged. Every fixture that does not pass is in
+test/core/kernel/jvm_eval/b2j-known.edn with its class (`:refused` by name, `:kept` by §43, `:owed`) and its reason; a listed one that passes
+is stale. 2026-12-23: 23 pass, 1 unspecified (monitor-held), 12 known: 5 refused (condy invoke twice, a class file's own bootstrap three
+times), 2 kept (the handlers' rows against their nesting, A4's review H2), 5 owed (line numbers, a caller-sensitive lookup, type
+annotations, an uninitialized object in a local twice).

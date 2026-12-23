@@ -1,7 +1,7 @@
 #!/bin/bash
 # bin/core-kernel jvm-eval [--classes DIR] [--programs P,...] [--skip-judges R:P,...] [--no-judges] [--no-controls]
 #                         | --write-classes PROGRAM OUT | --jar-lower JAR SHARD N OUT | --jar-calls JAR
-#                         | --jar-calls-java OUT: CRS23's class files evaluated
+#                         | --jar-calls-java OUT | --b2j-fixtures [NAME,...]: CRS23's class files evaluated
 # (doc/core/SPEC.md §49, arbace.kernel.jvmeval): each program's class files lowered by arbace.kernel.jvm (§43), lowered again
 # onto the managed operations and run by corejrt, its classes made by arbace.kernel.javaklass; judged against its expected
 # result (test/bytecode/expected.edn, the JDK's; test/core/kernel/jvm_eval/expected.edn, the JVMS's) and beside the two judges
@@ -22,6 +22,9 @@
 #             one line a case; judged line for line against jar-calls-jvm.txt there (the JVM's answers, java 26 with the jar),
 #             then the control jvm-jar-calls (case 37's line changed) must fail by that case (not with --no-controls)
 #   --jar-calls-java OUT   the same cases as a Java program, OUT (JarCalls.java), for the JVM on the main host
+#   --b2j-fixtures [NAME,...]   b2j's fixtures (test/jvm/fixtures/b2j/, default all) run on the core, a process each, judged
+#             by their expected.edn: each must pass (or be unspecified there) unless test/core/kernel/jvm_eval/b2j-known.edn
+#             lists it with its class; a listed one that passes is stale (SPEC.md §49.7)
 # Work in a new directory of TMPDIR, removed at exit when all passed, kept (and named) on a failure. Exit 1 on a failure.
 set -uo pipefail
 root=$(cd "$(dirname "$0")/../../.." && pwd)
@@ -42,14 +45,36 @@ while [ $# -gt 0 ]; do
                  only=(jar-lower "$2" "$3" "$4" "$5"); shift 5 ;;
     --jar-calls) [ $# -ge 2 ] || { echo "core-kernel jvm-eval: --jar-calls JAR" >&2; exit 2; }
                  only=(jar-calls "$2"); shift 2 ;;
+    --b2j-fixtures) if [ $# -ge 2 ] && [ "${2#--}" = "$2" ]; then only=(b2j-fixtures "$2"); shift 2; else only=(b2j-fixtures ""); shift; fi ;;
     --jar-calls-java) [ $# -ge 2 ] || { echo "core-kernel jvm-eval: --jar-calls-java OUT" >&2; exit 2; }
                       only=(jar-calls-java "$2"); shift 2 ;;
-    *) echo "core-kernel jvm-eval: [--classes DIR] [--programs P,...] [--skip-judges R:P,...] [--no-judges] [--no-controls] | --write-classes PROGRAM OUT | --jar-lower JAR SHARD N OUT | --jar-calls JAR | --jar-calls-java OUT" >&2; exit 2 ;;
+    *) echo "core-kernel jvm-eval: [--classes DIR] [--programs P,...] [--skip-judges R:P,...] [--no-judges] [--no-controls] | --write-classes PROGRAM OUT | --jar-lower JAR SHARD N OUT | --jar-calls JAR | --jar-calls-java OUT | --b2j-fixtures [NAME,...]" >&2; exit 2 ;;
   esac
 done
 quiet() { grep -v 'Reflection warning\|recur arg for primitive\|Auto-boxing\|Boxed math' >&2; }
 case ${only[0]:-} in
   jar-lower|jar-calls-java) arbace_tool -m arbace.kernel.jvmeval "${only[0]}" "$root" "${only[@]:1}" 2> >(quiet); exit $? ;;
+  b2j-fixtures)
+    known=$root/test/core/kernel/jvm_eval/b2j-known.edn
+    names=${only[1]//,/ }
+    [ -n "$names" ] || names=$(cd "$root/test/jvm/fixtures/b2j" && ls *.ae | sed 's/\.ae$//')
+    listed=$(sed -n 's/^[{ ]\([a-z0-9-]*\) {:class \(:[a-z]*\).*/\1 \2/p' "$known")
+    pass=0 unspec=0 knownn=0 bad=0
+    for n in $names; do
+      line=$(arbace_tool -m arbace.kernel.jvmeval fixture "$root" "$n" 2> >(quiet) | grep "^fixture $n: " | head -1)
+      cls=$(printf '%s\n' "$listed" | awk -v n="$n" '$1 == n {print $2}')
+      case $line in
+        "fixture $n: pass")
+          if [ -n "$cls" ]; then echo "   FAIL fixture $n: passes, but b2j-known.edn lists it ($cls): stale"; bad=$((bad+1))
+          else echo "   ok   fixture $n"; pass=$((pass+1)); fi ;;
+        "fixture $n: unspecified"*) echo "   ok   fixture $n: unspecified (expected.edn's :unspecified)"; unspec=$((unspec+1)) ;;
+        *)
+          if [ -n "$cls" ]; then echo "   ok   fixture $n: $cls (b2j-known.edn)"; knownn=$((knownn+1))
+          else echo "   FAIL ${line:-fixture $n: no result}" | cut -c1-400; bad=$((bad+1)); fi ;;
+      esac
+    done
+    echo "jvm-eval: b2j fixtures: $pass pass, $unspec unspecified, $knownn known ($(printf '%s\n' "$listed" | awk '{print $2}' | sort | uniq -c | awk '{printf "%s%s %s", s, $1, $2; s=", "}')), $bad failing"
+    [ $bad = 0 ]; exit $? ;;
   jar-calls)
     # judged line for line against the JVM's answers; then the control jvm-jar-calls (one case's line changed) must fail by
     # that case
