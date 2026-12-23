@@ -104,9 +104,13 @@
         enum? (and (has? access 0x4000) (= super "java/lang/Enum"))
         record (attr attrs 'Record)
         record? (and record (= super "java/lang/Record"))
+        ;; read from version 61 on; the forms name the classes that are there and are direct subtypes, as getPermittedSubclasses
+        subtype? (fn [n] (if-let [[_ p] (code/peer n)] (if iface? (some #{this} (:interfaces p)) (= this (:super p))) true))
+        sealed? (and (some? (attr attrs 'PermittedSubclasses)) (>= (long major) 61))
+        permits (when sealed? (vec (filter subtype? (present (attr attrs 'PermittedSubclasses)))))
         ctx {:own this :super super :bsms (vec (attr attrs (quote BootstrapMethods))) :major major
              :iface? iface?}
-        info (class-info c)
+        info (assoc (class-info c) :sealed? sealed? :permits permits)
         ia (or (:inner-access info) access)
         meta (cond-> (flag-meta access class-bits)
                (:nested? info) (-> (dissoc :public) (merge (flag-meta ia [[0x0001 :public] [0x0002 :private] [0x0004 :protected]]))
@@ -116,7 +120,7 @@
                record? (-> (assoc :record true) (dissoc :final))
                ;; a PermittedSubclasses attribute (JVMS 4.7.31) is what sealed is in a class file: the forms' ^:sealed, so that
                ;; the interpreter gives Class.isSealed and getPermittedSubclasses (arbace.classes.interp/permitted, :permits)
-               (seq (attr attrs 'PermittedSubclasses)) (assoc :sealed true))
+               sealed? (assoc :sealed true))
         ;; a record's components are its fields' (the Record attribute)
         comps (when record? (mapv (fn [[_ {:keys [name desc]}]] (with-meta (symbol (t/member-name name)) {:tag (t/desc-sym desc)}))
                                   record))
@@ -135,7 +139,7 @@
                        :else (concat (when-not (or record? (= super "java/lang/Object") (nil? super))
                                        [:extends (t/class-sym super)])
                                      (when (seq interfaces) [:implements (mapv t/class-sym interfaces)])))
-                     (when-let [ps (seq (present (attr attrs 'PermittedSubclasses)))] [:permits (mapv t/class-sym ps)]))
+                     (when-let [ps (when sealed? (seq permits))] [:permits (mapv t/class-sym ps)]))
         helpers (atom {})
         members (binding [code/*super-helpers* helpers]
                   (doall (concat (map (fn [[_ f & fattrs]] (lift-field f fattrs)) fields)

@@ -195,14 +195,14 @@
   "Whether the interpreter's host records a sealed class's permitted subclasses (JBS54): the seed's runtime does not."
   (delay (boolean (some #(= "permits" (.getName ^java.lang.reflect.Method %)) (.getMethods (class (interp/host)))))))
 
-(defn- unsealed
-  "Class form f as the host can define it: on a host without permits (host-permits?) neither it nor its member classes sealed.
-  Such a host's Class.isSealed answers false for every class and it has no Class.getPermittedSubclasses (NoSuchMethodError at
-  the call), as for the loader's classes there (doc/jvm/B2J.md §11); bin/b2j lift's forms keep it."
-  [f]
-  (if (or @host-permits? (not (seq? f)) (not= (quote defclass) (first f)))
-    f
-    (let [[h n & more] f] (list* h (vary-meta n dissoc :sealed) (map unsealed more)))))
+(defn- hosted
+  "Lifted class r (lift-symbolic's) as the interpreter's host can define it: a sealed one on a host without permits
+  (host-permits?) a refusal, since its Class.isSealed would answer false (doc/jvm/B2J.md §8; bin/b2j lift's forms keep it)."
+  [r]
+  (if (and (:sealed? (:info r)) (not @host-permits?))
+    {:refused :sealed :class (:name (:info r))
+     :why "a sealed class, which this executable's runtime cannot record (its Class.isSealed would answer false): owed at a build"}
+    r))
 
 (defn define-lifted
   "Defines lifted classes (lift-closure's, no refusal among them) in the Java forms' interpreter as one compilation:
@@ -227,7 +227,7 @@
       (swap! env/source-imports assoc (ns-name ns) names))
     (binding [*ns* ns]
       (refer (quote arbace.core))
-      (interp/define! ns (map (comp rest unsealed) forms) (seq (map (comp rest unsealed) sibs))))
+      (interp/define! ns (map rest forms) (seq (map rest sibs))))
     (let [reg @interp/registry
           host (interp/host)
           classes (into {} (for [n (keys lifted) :let [k (get reg n)] :when k] [n (.-cls ^arbace.lang.Compiler$CF$Klass k)]))]
@@ -262,7 +262,7 @@
   "Lifts the classes of class path cp that roots (internal or dotted names) need and defines them: {:classes {internal-name
   Class} :refused [refusal ...]} (nothing defined when a class is refused)."
   [cp roots]
-  (let [lifted (lift-closure (path-bytes cp) (map #(str/replace % "." "/") roots))
+  (let [lifted (into {} (map (fn [[n r]] [n (hosted r)])) (lift-closure (path-bytes cp) (map #(str/replace % "." "/") roots)))
         refused (keep (fn [[_ r]] (when (:refused r) r)) lifted)]
     (if (seq refused)
       {:refused (vec refused) :classes {}}
@@ -450,8 +450,8 @@
 
 (defn verify!
   "Class n of loader l through the executable's own loader and verifier (arbace.lang.Bytecode's define and link: JVMS 4.10,
-  5.3.5, 5.4.1), as the class files' run takes it: its VerifyError, ClassFormatError or own NoClassDefFoundError thrown as the JVM
-  throws it, where the class is loaded; any other failure left to b2j's own checks."
+  5.3.5, 5.4.1), as the class files' run takes it: its VerifyError, ClassFormatError, own NoClassDefFoundError or a sealed
+  supertype's IncompatibleClassChangeError thrown as the JVM throws it, where the class is loaded; any other failure left to b2j's own checks."
   [^ClassLoader l ^String n]
   (let [^arbace.jvm.run.Loader v (finder-of l)]
     (set! (.-childFirst v) (boolean (child-first? l)))
@@ -463,6 +463,11 @@
       ;; arbace/asm/ClassTooLargeException's AbstractMethodError: not this class's error)
       (catch VerifyError e (throw e))
       (catch ClassFormatError e (throw e))
+      ;; a sealed superclass or superinterface that does not permit it (Bytecode/permittedBy, JVMS 5.3.5)
+      ;; its text names the class's loader: l, not the finder
+      (catch IncompatibleClassChangeError e
+        (let [m (str (.getMessage e)) id (fn [x] (arbace.lang.Bytecode/loaderName x))]
+          (when (str/starts-with? m "Failed ") (throw (arbace.lang.Bytecode/error 3 (str/replace m (id v) (id l)))))))
       ;; this class's own (its file names another class: "C/C (wrong name: C50)")
       (catch NoClassDefFoundError e (when (str/includes? (str (.getMessage e)) n) (throw e)))
       (catch Throwable _ nil))))
@@ -601,7 +606,7 @@
                 (load (mapcat #(mapcat (fn [x] (map second (re-seq #"\[+L([^;\[\]]+);" x))) (strings-in (sym-of l %))) nest))
                 (or (get-in @st [:defined n])
                     (let [lifted (binding [code/*peers* (peers-of l) code/*missing-name* #(or (unloadable l %) %)]
-                                   (into {} (for [m nest] [m (lift-symbolic (sym-of l m))])))]
+                                   (into {} (for [m nest] [m (hosted (lift-symbolic (sym-of l m)))])))]
                       (when-let [r (some #(when (:refused %) %) (vals lifted))] (refuse-exit r))
                       (let [classes (binding [*defining* true] (define-lifted lifted (siblings l nest)))
                             reg @interp/registry]
@@ -622,6 +627,8 @@
                         ;; the classes their reflected data names (annotation types, signatures' classes): reflection
                         ;; finds a class by its name
                         (load (mapcat #(mapcat (fn [x] (map second (re-seq #"L([\w$/.]+)[;<]" x))) (strings-in (:data %))) (vals lifted)))
+                        ;; a sealed class's permitted subclasses: Class.getPermittedSubclasses finds them by name
+                        (load (mapcat #(when (:sealed? (:info %)) (:permits (:info %))) (vals lifted)))
                         (get classes n))))
                 (finally (swap! st update :loading #(reduce disj % nest))))))))))
 

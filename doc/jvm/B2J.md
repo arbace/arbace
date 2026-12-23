@@ -156,7 +156,7 @@ its `<init>` call becomes `(C. args)` into a temporary that replaces every copy 
 ## 4. The class
 
 - One `defclass` a class file: its flags (a member class's access from its `InnerClasses` entry), superclass, interfaces,
-  `PermittedSubclasses` (`:permits`), its fields with their flags and a static field's `ConstantValue`, its methods with
+  `PermittedSubclasses` (`^:sealed`, `:permits`: from version 61 on, the direct subtypes), its fields with their flags and a static field's `ConstantValue`, its methods with
   their flags and `Exceptions` (`:throws`), varargs (`&`), records (`^:record` with the `Record` attribute's components, the
   fields, accessors and methods all written, so the forms derive nothing).
 - **Nests.** The forms' private access is the nest's, by the top-level `defclass` (env/accessible?): a class whose outer
@@ -291,6 +291,7 @@ A refusal is `{:refused KIND :class C :method M :why S}`; a class is lifted whol
 | `:world` | a superclass of the world the Java forms cannot extend, or a superclass or interface in neither the class path nor the world (the eager path; the lazy loader throws the JVM's `NoClassDefFoundError`, §7) |
 | `:verify` | b2j's own dataflow finds what the verifier rejects (the operand stack past max_stack, jsr in a class with frames); the lazy loader's `verify!` throws the JVM's `VerifyError` first |
 | `:indy`, `:condy` | a bootstrap method the loader does not resolve, or a switch label of one; `ConstantBootstraps.invoke` of a field's handle or with a handle among its arguments |
+| `:sealed` | a sealed class on an executable whose runtime cannot record it (stage 0 since before JBS54): its `Class.isSealed` would answer false. At the definition alone: `bin/b2j lift`'s forms are sealed on every host |
 | `:invokespecial` | `invokespecial` of a method on another receiver than `this` that the class neither declares private nor inherits (§4) |
 | `:ctor` | a constructor's prologue the forms cannot hold (§3) |
 | `:uninit` | an uninitialized object used other than by its `<init>`, `putfield` before the call and copies |
@@ -383,10 +384,12 @@ its expectation predates the loader's `KeywordInvokeSite`), 1 refused, classed (
 - Synthetic methods are not synthetic (§4); renamed members (§4).
 - A namespace's parts come from the class path in `init-ns` (§6.4), where `bin/jvmi` takes the executable's.
 - Classes other than a namespace's answer `Class.getClassLoader` with the application loader (§6).
-- A sealed class on an executable whose runtime does not record the permitted subclasses (stage 0 since before JBS54;
-  jvm-left-1223, the case sealed): defined unsealed (`define-lifted`), where it was a load failure (`No matching method permits`).
-  `Class.isSealed` answers false there, for the loader's classes too, and `Class.getPermittedSubclasses` is no method there
-  (`NoSuchMethodError` at the call). On a build both answer as the JVM does; `bin/b2j lift`'s forms are sealed on every host.
+- Sealed classes (jvm-left-1223; the fixture sealed, **owed at a build**: no executable of 2026-12-23 shows it whole). The
+  loader reads `PermittedSubclasses` from version 61 on and gives jrt the names (`Class.isSealed`, `getPermittedSubclasses`),
+  and a class a sealed supertype does not permit is the JVM's `IncompatibleClassChangeError` at its load; b2j takes that error
+  from the loader (`verify!`). The executables before it answer `isSealed` false for every class the loader defines, in silence. b2j
+  refuses a sealed class where the runtime cannot record it (stage 0; §8, `:sealed`). A sealed class's permitted subclasses are
+  loaded with it, where the JVM loads them at `getPermittedSubclasses`: one that b2j refuses ends the run there.
 - The nest and the member classes by reflection (jvm-left-1223; the fixture nests, its `:b2j-differs`): the lifted nest is one
   `defclass` with member classes, so `getNestMembers` and `getDeclaredClasses` answer by name, not in the attributes' order (their
   Javadoc gives none), a class file's below version 55 has a nest too (`getNestHost` its outermost class; the JVM reads the nest
@@ -436,6 +439,6 @@ Each is built as recommended; the user has ruled none.
 - **JVL-3. The nest by reflection.** (a) The loader answers from `NestHost`, `NestMembers` and `InnerClasses` as the JVM; b2j,
   whose nest is one `defclass`, differs where §11 says; (b) b2j's lift keeps the attributes beside the forms and jrt reads them.
   Recommended and built: (a); (b) if a program is found that reads the order.
-- **JVL-4. A sealed class on stage 0.** (a) Defined unsealed, `isSealed` false there (§11), as the loader's own class answers
-  there; (b) refused by name. Recommended and built: (a): the class runs, both routes of one executable agree, and a build has
-  the JVM's answer.
+- **JVL-4. A sealed class on stage 0.** (a) Refused by name (§8, `:sealed`), so that no `isSealed` is false in silence; (b)
+  defined unsealed, `isSealed` false there, as the loader's own class answers there. (b) was built first and withdrawn at the
+  review. Recommended and built: (a).
