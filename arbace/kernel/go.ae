@@ -1301,6 +1301,13 @@
   (let [base (.getCanonicalPath (File. (str dir))) c (.getCanonicalPath (File. p))]
     (if (str/starts-with? c base) (.getPath (File. (str dir "/" (subs c (inc (count base)))))) (.getPath (File. p)))))
 
+(defn thrown-class
+  "The class of an exception the reader, the checker or the printer let out: cls when each of its causes is one they throw
+  themselves (an ExceptionInfo, their words), :crash when one is not (a null, a cast, a stack's end): a fault, never a refusal
+  (bin/lib/core/judged.bash)."
+  [^Throwable e cls]
+  (if (every? #(instance? arbace.lang.ExceptionInfo %) (take-while some? (iterate #(.getCause ^Throwable %) e))) cls :crash))
+
 (defn check-program
   "Program pf (a package file under dir's go/) checked: {:src :result :files [[PATH FORMS] ...]}; refused :not-checked when the
   checker reports an error or leaves a declaration unchecked."
@@ -1309,7 +1316,7 @@
         src (or (ld/package-source {:dir dir} nil *cfg* pf) (refuse :not-read "no package file " pf))
         _ (when (pos? (long (or (:excluded src) 0))) (refuse :not-checked "a file its build constraints leave out"))
         pkg (try (ck/check-package src (#'ck/resolver s src []) :keep-trees true)
-                 (catch Throwable ex (refuse :not-checked "the checker: " (.getMessage ex))))
+                 (catch Throwable ex (refuse (thrown-class ex :not-checked) "the checker: " (or (.getMessage ex) (str (class ex))))))
         r (e/o pkg :result)]
     (when (seq (:errors r)) (let [x (first (:errors r))] (refuse :not-checked (:file x) ":" (:line x) ": " (:msg x))))
     (when-let [d (first (filter :unsupported (:decl-infos r)))] (refuse :not-checked "not checked: " (pr-str (:unsupported d))))
@@ -1602,13 +1609,13 @@
   (let [pf (File. (str pf))]
     (try
       (let [chk (try (check-program dir pf)
-                     (catch Throwable e (if-let [c (:core/go (ex-data e))] [c (msg e)] [:not-checked (msg e)])))]
+                     (catch Throwable e (if-let [c (:core/go (ex-data e))] [c (msg e)] [(thrown-class e :not-checked) (msg e)])))]
         (if (vector? chk)
           [:refused (first chk) (second chk) nil]
-          (let [tx (try (print-program dir pf) (catch Throwable e (msg e)))
-                bd (if (string? tx) (str "the printer: " tx) (bytes-differ tx src-dir))]
+          (let [tx (try (print-program dir pf) (catch Throwable e [(thrown-class e :print) (str "the printer: " (msg e)) nil]))
+                bd (if (vector? tx) tx (when-let [d (bytes-differ tx src-dir)] [(if (str/ends-with? d ": no source") :not-read :print) d nil]))]
             (if bd
-              [:refused :print bd nil]
+              (into [:refused] bd)
               (let [u (try (lower-program dir chk id)
                            (catch Throwable e (if-let [c (:core/go (ex-data e))] [c (msg e)] [:lower (msg e)])))]
                 (if (vector? u)

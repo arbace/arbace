@@ -2,16 +2,18 @@
 # alone; test/gate/judge-audit-test.bash holds each on planted rows.
 
 # typer_verdict ST DUMP ERR: a program OCaml's typer gave no Lambda: no-dump, refused by the typer's own type error or its error
-# form, or crash (a time limit, an exception of another kind), with the status
+# form, or crash (a time limit, an exception of another kind); its two throwers of a type error: env.ae and fmt.ae (formats)
 typer_verdict() {
-  if [ "$1" != 124 ] && { grep -q '^(ocaml/error' "$2" 2> /dev/null || grep -q 'arbace\.repr\.ocaml\.typer\.env/type-error ' "$3" 2> /dev/null; }; then echo no-dump
+  if [ "$1" != 124 ] && { grep -q '^(ocaml/error' "$2" 2> /dev/null || grep -q 'arbace\.repr\.ocaml\.typer\.\(env/type-error\|fmt/fail\) ' "$3" 2> /dev/null; }; then echo no-dump
   else echo crash; fi
 }
 
 # round_trip_whole CROP ROWS LIST [REC]: a round trip's rows (ID RESULT CLASS MS DETAIL) after its judge, whose status is 1 on a
 # `fail` alone: 1 when
-# - a unit of LIST (its first field) has no row, or no unit is listed;
-# - a row is refused as `lower` (the lowering threw, no class of its own), `not-read` or `crash`: a fault, not a refusal by name;
+# - a unit of LIST (its first field) has no row, or two, or no unit is listed;
+# - a row is refused as `lower` (the lowering threw, no class of its own), `not-read` or `crash` (the checker, the
+#   printer or the typer threw), or `invalid` (python: the IR Arbace's own compiler made, refused by its own verifier): a fault, not
+#   a refusal by name;
 # - no unit passed;
 # - REC (the record of a whole run, given for a whole run alone) counts other units, passes or refusals of a class
 round_trip_whole() {
@@ -22,8 +24,9 @@ round_trip_whole() {
     function fail(s) { if (++bad <= 40) print "   FAIL core." crop ": " s }
     FILENAME == ARGV[1] { if ($1 != "" && !($1 in want)) { want[$1] = 1; n++ } next }
     { if (!($1 in want)) { fail("a row of no unit listed: " $1); next }
+      if ($1 in got) { fail("a second row of " $1); next }
       got[$1] = 1; v[$2]++
-      if ($2 == "refused") { c[$3]++; if ($3 == "lower" || $3 == "not-read" || $3 == "crash") fail($1 ": " $3 ", no refusal by name: " substr($5, 1, 160)) }
+      if ($2 == "refused") { c[$3]++; if ($3 == "lower" || $3 == "not-read" || $3 == "crash" || $3 == "invalid") fail($1 ": " $3 ", no refusal by name: " substr($5, 1, 160)) }
       else if ($2 != "pass" && $2 != "fail") fail($1 ": a row of no result: " $2) }
     END {
       for (i in want) if (!(i in got)) miss[++m] = i
