@@ -2027,15 +2027,29 @@
                      (not (try (@#'lower/layout-neutral? forms types dl)
                                (catch arbace.lang.ExceptionInfo e (if (:lower/refused (ex-data e)) false (throw e))))))
             (no :datalayout "the data layout " dl))
-        ;; llvm-direct-real-1223 (a300's D2): address space 0's index width (p[0]:SIZE:ABI[:PREF[:IDX]], IDX the size when absent)
-        ;; other than 64 bits, in a module with a getelementptr or a ptrtoaddr, which LLVM computes at that width (a gep's
-        ;; offset truncated and sign-extended, ptrtoaddr's result that wide) and ci at 64: refused by name
+        ;; llvm-direct-real-1223 (a300's D2): an address space's index width (pN:SIZE:ABI[:PREF[:IDX]], p and p0 address space 0's,
+        ;; IDX the size when absent; the last spec of an address space wins, as LLVM's; one with none takes address space 0's)
+        ;; other than 64 bits, for an address space a getelementptr or a ptrtoaddr of the module uses, which LLVM computes at that
+        ;; width (a gep's offset truncated and sign-extended, ptrtoaddr's result that wide) and ci at 64: refused by name
         _ (when (and dl (not= dl expected-layout) (not= *eh-mutant* :layout-any))
-            (when-let [[_ size _ _ _ idx] (some #(re-matches #"p0?:([0-9]+):([0-9]+)(:([0-9]+))?(?::([0-9]+))?" %) (str/split dl #"-"))]
-              (let [iw (Long/parseLong (or idx size))]
-                (when (and (not= iw 64)
-                           (some #(and (seq? %) ('#{getelementptr ptrtoaddr} (first %))) (tree-seq coll? seq forms)))
-                  (no :datalayout "a pointer's index width of " iw " bits (the data layout " dl ")")))))
+            (let [specs (reduce (fn [m s]
+                                  (if-let [[_ as size _ _ _ idx] (re-matches #"p([0-9]*):([0-9]+):([0-9]+)(:([0-9]+))?(?::([0-9]+))?" s)]
+                                    (assoc m (if (= "" as) 0 (Long/parseLong as)) (Long/parseLong (or idx size)))
+                                    m))
+                                {} (str/split dl #"-"))
+                  width (fn [as] (get specs as (get specs 0 64)))
+                  ;; the address spaces a form's pointer types name: ptr is 0's, (ptr N) N's
+                  spaces (fn spaces [x] (cond (= 'ptr x) #{0}
+                                              (and (seq? x) (= 'ptr (first x)) (integer? (second x))) #{(long (second x))}
+                                              (coll? x) (reduce into #{} (map spaces x))
+                                              :else #{}))
+                  used (reduce into (sorted-set)
+                               (for [x (tree-seq coll? seq forms)
+                                     :when (and (seq? x) ('#{getelementptr ptrtoaddr} (first x)))]
+                                 (spaces (rest x))))]
+              (when-let [as (first (filter #(not= 64 (long (width %))) used))]
+                (no :datalayout "a pointer's index width of " (width as) " bits"
+                    (when-not (zero? (long as)) (str " in address space " as)) " (the data layout " dl ")"))))
         _ (when (some #(= (first %) 'llvm/module-asm) forms) (or-absent :module "" #(no :asm "module asm") (fn [_ _])))
         _ (when (some #(and (= (first %) 'llvm/ifunc)) forms) (no :alias "an ifunc"))]
     (binding [*types* types *fr* (new-frag) *blockaddrs* (block-tokens forms)]
@@ -2477,8 +2491,10 @@
     (with-meta (mapv #(.get out %) (range (count lines))) {:stale @(:stale ctx)})))
 
 ;; the census (llvm-direct-real-1223, doc/core/SPEC.md §59): each module of real programs' IR emitted whole, then each of its
-;; functions alone, the module's other definitions made declarations, so that every refusal is counted and not only the first
+;; functions alone, the module's other definitions made declarations, so that a refusal of one function does not hide another's
 ;; (llvm-real-1223's census of the lowering, §57, made for the direct emission). Emission only: nothing raised, linked or run.
+;; Its limits (a reader's C1, C2; §59): a refusal of the module's own (a global's constant, the data layout) is charged to every
+;; function and hides their own, and of one function's several refusals only the first is counted (emit-module stops at it).
 (defn- as-declare [f]
   (let [[_ n ret params & kv] f
         ps (mapv (fn [p] (if-not (sequential? p) p (vec (remove #(and (symbol? %) (str/starts-with? (name %) "%")) p)))) params)

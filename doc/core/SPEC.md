@@ -35942,8 +35942,10 @@ direct emission (`arbace.kernel.llvm.emit`, §13.6), with no C in between, where
 are built as recommended, not ruled by the user.
 
 - **The census** (`bin/core-kernel llvm-direct-census IRDIR`; the verb `arbace.kernel.llvm.emit census`): each module of each
-  configuration emitted whole, then each of its functions alone, the module's other definitions made declarations, so every
-  refusal is counted and not only the first; emission only. The table `test/core/kernel/llvm-direct-census.tsv` holds per
+  configuration emitted whole, then each of its functions alone, the module's other definitions made declarations, so a
+  refusal of one function does not hide another's; emission only. Its limits (a reader's C1 and C2): a refusal of the module's
+  own (a global's constant, its data layout) is charged to every function and hides their own, and of one function's several
+  refusals only the first is counted, as the emission stops at it. The table `test/core/kernel/llvm-direct-census.tsv` holds per
   configuration the modules and functions and how many were emitted, and every refusal by its text with the functions it names
   (seconds written, never compared; `--record` writes it). Before this branch, at x86_64 -O2: six modules refused, by four
   names: `llvm.usub.sat.v8i32` (zlib's fill_window and slide_hash, direct/vector), the result of ptrtoaddr (zlib's gz_avail,
@@ -35968,7 +35970,13 @@ are built as recommended, not ruled by the user.
   4294967301 is 5: llubi 23.1.5, and instcombine's shl 32 and ashr 32) and ptrtoaddr's result is that wide, where ci computes at
   64. The emitter took it and gave 4294967301; now it is refused, direct/datalayout (`test/core/kernel/llvm-dl-index32.ll`,
   required refused, as llvm-dl32-ptr.ll; the control layout-any emits both). llvm-dl32.ll (i686's layout, its index 32 bits
-  wide) has no getelementptr and stays emitted.
+  wide) has no getelementptr and stays emitted. As LLVM reads a layout, an address space's last spec wins and one with none
+  takes address space 0's; the check takes each address space a getelementptr or a ptrtoaddr names (`ptr` 0, `ptr
+  addrspace(N)` N) at its last spec (a reader's D2a to D2c, each failing first): `p:64:64:64:64-p0:64:64:64:32` was emitted
+  where llubi gives `gi 5`, now refused (`llvm-dl-index-last.ll`); `p0:64:64:64:32-p:64:64:64:64` was refused where llubi
+  gives `gi 4294967301`, now emitted and run on ci and the evaluator to that line (`llvm-dl-index64.ll`); `p1:64:64:64:32`
+  with a getelementptr on `ptr addrspace(1)` was emitted where llubi gives `a1 5`, now refused, "in address space 1"
+  (`llvm-dl-index-as1.ll`). The two refused are required refused, and layout-any emits them.
 - **The controls** (bin/core-kernel llvm-direct, §13.13's loop; `sj-plain` on llvm-setjmp.ll and llvm-setjmp-via.ll, §59.1): `sat-wraps` (uadd.sat not saturated) on llvm-real.ll as on
   llvm-intrin.ll, and `vlane-first` (every lane of a saturating vector operation or of a vector getelementptr computed from its
   operands' lane 0); each fails the fixture on ci and on the evaluator.
