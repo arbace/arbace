@@ -7145,7 +7145,7 @@ Decisions, built as recommended, not ruled:
 | | decision | instead of | why |
 |---|---|---|---|
 | SL-D1 | a file-scope literal is named `c2r_literal_OBJECT`, the object whose initializer holds it, KIND `literal` as a function's | a KIND of its own (`fliteral`), or a counter | a function and a file-scope object of one unit never share a name, so the part is one-to-one; own-name's `2x` tells a second literal of one object, and SPEC §15.24's argument holds unchanged |
-| SL-D2 | c2r refuses a literal of thread storage by name | a Rust `#[thread_local]` static (unstable) or `thread_local!` (a closure at every access) | no thread runs on c2r's route (a probe calling `pthread_create`: the Rust run's status 139 against ci's 0), so no row could judge one; c2r prints a `_Thread_local` object as a plain `static mut` too, which one thread cannot tell apart. Both together when threads run |
+| SL-D2 | c2r refuses a literal of thread storage by name (since §15.27's C2R-T-B3, the named limit of every object of thread storage) | a Rust `#[thread_local]` static (unstable) or `thread_local!` (a closure at every access) | at static-literal-1223 no thread ran on c2r's route (a probe calling `pthread_create`: the Rust run's status 139 against ci's 0), and c2r printed a `_Thread_local` object as a plain `static mut`; §15.27 cured the route (C2R-T-B2) and refuses every object of thread storage by name (C2R-T-B1), stable Rust having none in no_std (C2R-T-B3) |
 | SL-D3 | cgo keeps a function with a block-scope static or thread literal machine | a Go package-level variable a literal, set once | the object is ci's (cf2g's function reads it), one rule with block statics' machine refusal before cgo's statics are its own; a file-scope literal is already plain |
 | SL-D4 | a constant address moved by a constant (`(int[]){10, 20, 30} + 1`, `a3 + 1`) is an address constant: `wrapping_add` of the static's address, in the static's initializer | the refusal "not constant" (the review of static-literal's LOW) | C23 6.6p9 counts it as one, gcc and ci accept it; `wrapping_add` of a raw pointer is a const fn, and C's pointer arithmetic beyond the object is undefined anyway. rust-front needed two cures: its CTFE runs a thin pointer's `wrapping_add` and `wrapping_sub` (build-run, arith_offset's rule), and its codegen keeps a static's pointer's offset into its allocation (`getelementptr inbounds (i8, ptr @a, i64 OFF)`, as const_alloc_to_llvm; it dropped it before, the pointer its allocation's start). Row c-static-literal-file.c (`21 30 10 2 3 1`); controls `caddr-offset` (c2r: the count dropped) and `rf-ptr-offset` (codegen: the offset dropped), both by the run |
 
@@ -7174,6 +7174,30 @@ arbace/rust/rt/native.c.ae) defined the exit-time handlers' renames and not that
 called as native.c.ae's does. Fixture c2r-threads.c (two threads adding under a mutex, each telling it runs on a thread of its
 own, both joined before the line is printed: `25150 200 400 1 1`), both samples; control `driver-thread` (the routine run on the
 calling thread: the run differs). Two threads through one structure in c2r are held for the user, not widened here.
+
+**3. Thread storage itself: the named limit (C2R-T-B3).** An object of thread storage stays refused by name (step 1's words, "the
+object of thread storage N: not yet"; a compound literal's "a compound literal of thread storage: not yet"). The ways weighed, a row
+each (two threads see their own copy; the address differs between threads and stays in one; the initializer a thread's; an
+address taken in one thread and passed to another):
+- (a) `#[thread_local]` on a `static mut`: rustc 1.99.1 refuses it, E0658 ("the `thread_local` attribute is an experimental
+  feature"), on a `static mut` of a no_std crate and on a static of an `unsafe extern "C"` block alike (main's host). No stable form.
+- (b) a per-thread block behind c2r_rt: one pthread key made once (pthread_once), a thread's block of every such object made at
+  its first access (malloc's, copied from a template of the initializers, freed by the key's destructor at the thread's exit),
+  each access `(*c2r_tls_get()).st`. Its address, initializer and lifetime would be C's, but every access is a call of
+  pthread_getspecific, and the text reads a run time's mechanism where C reads an object. Drafted, not built (the main session,
+  2026-12-23: not worth it).
+- (c) the object left to C, an accessor the Rust calls: the program is no longer the Rust alone, and every access a call too.
+- (d) **the refusal as the named limit**: built. cgo's is the same (machine by name, ci's object a thread).
+
+The decisions, built as recommended, not ruled:
+
+| | decision | instead of | why |
+|---|---|---|---|
+| C2R-T-B1 | every object of thread storage refused by name in c2r, and a block static of thread storage machine in cgo | printing it a plain static (one object for every thread) | a silent wrong answer once a second thread runs |
+| C2R-T-B2 | the judge's layer defines `cx$pthread_create`, musl's called | refusing a program that makes a thread | the 139 was the harness's, not the Rust's; rustc's route never renames |
+| C2R-T-B3 | thread storage stays the named limit (d) | (b) a pthread key behind each access, (c) a C accessor | stable Rust has no thread storage in no_std (`#[thread_local]` E0658); (b) and (c) print a run time's call where C reads an object |
+
+static-literal's SL-D2 follows C2R-T-B3: a compound literal of thread storage stays refused by name.
 
 ## 16. CR6: the binary encoding and keys per unit
 
