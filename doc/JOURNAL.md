@@ -2479,3 +2479,9 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Judged:** llvm-sample 33 rows, 0 failed; all 23 fixtures of llvm-direct as expected; three rows of the run corpora with the link check; compile check of 59 sources, 0 failed.
 - **Limits, in SPEC:** the schedule follows names, not pointers; the list check skips vectors and ranges past 65,536 elements; llvm-direct's comparison does not see `:weak`, `:tls` or `:common` of an object.
 - **Owed to the final proofs:** judge-test whole on the landed head; C++'s and Rust's lowered programs through the new checker (49 units of the C++ runtime are accepted).
+
+## 2026-12-23 20:27 UTC: The arm64 template sample is green again: two sites of fcmpe that no case reaches (templates-fcmp-2-1223)
+
+- **Red on main since templates-fcmp-1223 (61a7c7eef2):** the enumeration learned `fcmpe`, and `native-template-meaning sample arm64` then found two templates neither judged nor listed: `fcmpe` with the instruction's own zero, in `gen` and in `flags!` (native/arm64.ae 2292 and 2881). The Mac's reading of native-calls-1223 found it.
+- **Why listed, not judged:** only a body's literal 0 goes there, and the one body that has it beside a float is `ftest`'s `!=`, which is always `fcmp`. A program's 0.0 goes through a register, and `fcmpe` of two registers is judged at both places. Two entries in test/core/templates/arm64.edn with that reason; SPEC §48.3's table brought back in step with both lists.
+- **Judged:** the arm64 sample, 0 not as listed, 33 of 33 controls. Neither emitter chooses another mnemonic by the executable's switch. Built as recommended, not ruled by the user.
