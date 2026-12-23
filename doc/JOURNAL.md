@@ -1867,3 +1867,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Its reader made images by hand** and got three past the first version (a 4-byte load paired with an 8-byte store, a status register that is also the address, an address relative to RIP). All are refused now, and the images are rows of the check. What the list cannot prove, as for every plain store, is the emitter's to get right, and SPEC §22.17 says so. Built as recommended, not ruled.
 - **Checks:** the template judge on both instruction sets, 3,534 cases each, 0 wrong, 24 and 26 controls; natively on arm64 511 verdicts equal, on this amd64 host 546 equal, 0 different, 0 functions refused by the loader.
 - **Owed for the final proofs:** the native steps and Wasm's flat steps.
+
+## 2026-12-23 10:03 UTC: C's values in Go and in Rust: five wrong ones cured, found by random programs (core-diff-1223, its first part); the arm64 templates' enumeration (native-tmpl-arm64-1223)
+
+- **Random C programs, printed as Go and as Rust and run, against gcc.** What they found on main was silent each time: a constant converted to `float` rounded twice (through `double`); a compound assignment to a `_Bool` kept other values than 0 and 1; a `_Bool` in an initializer took the low byte; a bit-field was promoted by its type and not by its width (`x.u > -1` with `u:5` compared as unsigned); a `char`'s `switch` with a case that no `char` holds matched another case.
+- **Two classes closed, not five spots:** every road into a `_Bool`, and every place where C promotes, each a line of a fixture that agrees with gcc.
+- **An index that may be one past an array's end** is printed as an offset in Rust, where indexing would panic. That moved 21 programs of the idiom's record; 9 of 158 lose an index.
+- **Six controls, each failing on its own row.** One control's label is wrong at this head and is corrected in the second part, which brings the generator, its judge and a step of kept programs, and one more silent fault's cure (a `break` out of a constant branch).
+- **arm64's templates:** seven sites of the enumeration were unresolved on main since the MLIR landing of 12-22, seen on an arm64 host alone. The form is taught, and the rows for far slots, which run on any host, hold the enumeration now.
