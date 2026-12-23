@@ -159,6 +159,9 @@ the host timer, itGen the count of its arms and itFired the arm whose timer fire
     ^{:tag (* time/Timer)} itTimer
     ^{:tag int64} itGen
     ^{:tag atomic/Int64} itFired
+    ^{:tag (array 65 int32) :doc "sigcode is each pending signal's si_code for sigtimedwait's siginfo: SI_USER (0, kill), SI_TKILL (-6, tkill
+and tgkill), SI_KERNEL (0x80, ITIMER_REAL's), the last made pending.
+"} sigcode
     ^{:tag bool :doc "ownWake says Wake is crt's own, made for ITIMER_REAL (ci's), not a machine's (rv64i's, a64i's).\n"} ownWake
     ^{:tag (map int (* childProc))} procs
     ^{:tag int} nextFake
@@ -897,6 +900,10 @@ with ok false for any other call or descriptor.\n" [^{:tag (* Sys)} s ^int64 n ^
         (return (.alarm s (conv uint32 a1))))
       (case [38] ; setitimer
         (return (.setitimer s (conv int32 a1) a2 a3)))
+      (case [128] ; rt_sigtimedwait: sigwait, sigwaitinfo, sigtimedwait
+        (return (.sigtimedwait s a1 a2 a3 a4)))
+      (case [130] ; rt_sigsuspend
+        (return (.sigsuspend s a1 a2)))
       (case [131] ; sigaltstack
         (return (.sigaltstack s a1 a2)))
       (case [158] ; arch_prctl
@@ -2566,6 +2573,7 @@ takes it. A signal ignored is dropped.
     (when (or (== h 1) (and (== h 0) (ignoredByDefault sig)))
       (return false))
     (set! (.-pending s) bit-or bit)
+    (aset (.-sigcode s) sig 0x80)
     (when (== (bit-and (.-mask s) bit) 0)
       (when [t (.curTask s)] (!= t nil)
         (.Interrupt s t))
@@ -2655,29 +2663,127 @@ as timeval_valid (EINVAL), armed, and the old one written (its value the time le
   (.putTimeval s (+ cur 16) (.realLeft s))
   (return 0))
 
+(go/method waitRound "waitRound is one turn of a wait for a signal (pause, sigsuspend, sigtimedwait; to deadline when timed): with several threads
+the thread blocks until Interrupt or its deadline; with one, a real wait to the deadline or ITIMER_REAL's expiry (a child alive:
+10 ms at most). A wait nothing can end is the deadlock fault (SIGABRT, 134): one thread, no deadline, no timer armed, no child;
+several, the scheduler's.
+" [^{:tag (* Sys)} s ^bool timed ^time/Time deadline]
+  (if (.threaded s)
+    (let [cur (.-Cur (.-Sched s))]
+      (.interrupted s)
+      (set! (.-timed cur) timed)
+      (set! (.-deadline cur) deadline)
+      (set! (.-woken cur) false)
+      (.block s)
+      (set! (.-timed cur) false)
+      (.interrupted s))
+    (let [armed (not (.IsZero (.-itEnd s)))
+          ^time/Duration d (* 10 time/Millisecond)]
+      (when (and (not timed) (not armed) (== (len (.-procs s)) 0))
+        (panic (addr (lit Fault :Sig SIGABRT :Msg "deadlock: a wait for a signal nothing can send (no interval timer, no other thread, no child)"))))
+      (when timed
+        (set! d (time/Until deadline)))
+      (when (and armed (or (not timed) (.Before (.-itEnd s) deadline)))
+        (set! d (time/Until (.-itEnd s))))
+      (when (< d (* 20 time/Microsecond))
+        (set! d (* 20 time/Microsecond)))
+      (.nap s d))))
+
 (go/method pause "pause is pause(2): the thread waits for a signal it does not block (-ERESTARTNOHAND: EINTR once its handler ran, SyscallSig).
-A wait nothing can end is the deadlock fault (SIGABRT, 134): with one thread, no ITIMER_REAL armed and no child; with several, the
-scheduler's. A child can end it on Linux (SIGCHLD, or its kill of its parent), which crt never sends: a child alive makes the
-wait go on, to its end only if another signal comes (a named limit).
+A child can end it on Linux (SIGCHLD, or its kill of its parent), which crt never sends: a child alive makes the wait go on, to its
+end only if another signal comes (a named limit; waitRound).
 " ^int64 [^{:tag (* Sys)} s]
-  (while true
-    (when (!= (.-itGen s) 0)
-      (.fireTimer s))
-    (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
-      (return (- eRestartNoHand)))
-    (if (.threaded s)
-      (do
-        (.interrupted s)
-        (.block s))
-      (let [armed (not (.IsZero (.-itEnd s)))
-            ^time/Duration d (* 10 time/Millisecond)]
-        (when (and (not armed) (== (len (.-procs s)) 0))
-          (panic (addr (lit Fault :Sig SIGABRT :Msg "deadlock: pause with no signal to come (no interval timer, no other thread, no child)"))))
-        (when armed
-          (set! d (time/Until (.-itEnd s)))
-          (when (< d (* 20 time/Microsecond))
-            (set! d (* 20 time/Microsecond))))
-        (.nap s d))))
+  (let [^time/Time never (zero time/Time)]
+    (while true
+      (when (!= (.-itGen s) 0)
+        (.fireTimer s))
+      (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
+        (return (- eRestartNoHand)))
+      (.waitRound s false never)))
+  0)
+
+(go/method sigsuspend "sigsuspend is rt_sigsuspend(2): the thread's mask the one given (SIGKILL and SIGSTOP never blocked) until a signal it
+does not block comes, delivered under it, then the old mask back (Linux restores it at the handler's return; crt, whose handlers
+run within the call, once they ran): -ERESTARTNOHAND, EINTR (SyscallSig). EINVAL for a size other than 8.
+" ^int64 [^{:tag (* Sys)} s ^uint64 setp ^uint64 size]
+  (when (!= size 8)
+    (return (- eINVAL)))
+  (let [old (.-mask s)
+        ^time/Time never (zero time/Time)]
+    (set! (.-mask s) (bit-and-not (.Load64 (.-M s) setp) (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1)))))
+    (while true
+      (when (!= (.-itGen s) 0)
+        (.fireTimer s))
+      (when (!= (bit-and-not (.pendingHere s) (.-mask s)) 0)
+        (.deliverPending s)
+        (set! (.-mask s) old)
+        (return (- eRestartNoHand)))
+      (.waitRound s false never)))
+  0)
+
+(go/method dequeue "dequeue takes the lowest signal of set pending for the running thread, its own first, then the process's (Linux's
+dequeue_signal), its siginfo written at info when not 0 (128 bytes: si_signo, si_code, and for kill's and tkill's si_pid and
+si_uid); 0 when none is.
+" ^int [^{:tag (* Sys)} s ^uint64 set ^uint64 info]
+  (let [t (.curTask s)]
+    (for [sig 1] (<= sig 64) (inc! sig)
+      (let [bit (<< (conv uint64 1) (- sig 1))
+            found false]
+        (when (!= (bit-and set bit) 0)
+          (cond
+            (and (!= t nil) (!= (bit-and (.-sigpend t) bit) 0))
+            (do
+              (set! (.-sigpend t) bit-and-not bit)
+              (set! found true))
+
+            (!= (bit-and (.-pending s) bit) 0)
+            (do
+              (set! (.-pending s) bit-and-not bit)
+              (set! found true))))
+        (when found
+          (when (!= info 0)
+            (let [m (.-M s)
+                  code (aget (.-sigcode s) sig)]
+              (.Put m info (make (slice byte) 128))
+              (.Store32 m info (conv uint32 sig))
+              (.Store32 m (+ info 8) (conv uint32 code))
+              (when (or (== code 0) (== code -6))
+                (.Store32 m (+ info 16) (conv uint32 sysPid)))))
+          (return sig))))
+    (return 0)))
+
+(go/method sigtimedwait "sigtimedwait is rt_sigtimedwait(2) (sigwait, sigwaitinfo, sigtimedwait): the lowest signal of the set pending taken
+(dequeue), else a wait with the set unblocked for it (the mask counts as mask &^ set, so a signal of the set comes to this thread),
+to the timeout (EAGAIN; a timeout of 0 looks once); a signal outside the set that the thread does not block ends it, EINTR, its
+handler run at the call's end. EINVAL for a size other than 8 or a bad timespec. SIGKILL and SIGSTOP are never taken.
+" ^int64 [^{:tag (* Sys)} s ^uint64 setp ^uint64 info ^uint64 tsp ^uint64 size]
+  (when (!= size 8)
+    (return (- eINVAL)))
+  (let [m (.-M s)
+        set (bit-and-not (.Load64 m setp) (bit-or (<< 1 (- SIGKILL 1)) (<< 1 (- sigSTOP 1))))
+        timed (!= tsp 0)
+        ^time/Time deadline (zero time/Time)
+        old (.-mask s)]
+    (when timed
+      (let [(values d e) (readTimespec m tsp)]
+        (when (!= e 0)
+          (return e))
+        (set! deadline (.Add (time/Now) d))))
+    (while true
+      (when (!= (.-itGen s) 0)
+        (.fireTimer s))
+      (when [sig (.dequeue s set info)] (> sig 0)
+        (set! (.-mask s) old)
+        (return (conv int64 sig)))
+      (when (!= (bit-and-not (.pendingHere s) (bit-or old set)) 0)
+        (set! (.-mask s) old)
+        (return (- eINTR)))
+      (when (and timed (not (.Before (time/Now) deadline)))
+        (set! (.-mask s) old)
+        (return (- eAGAIN)))
+      (set! (.-mask s) (bit-and-not old set))
+      (.waitRound s timed deadline)
+      (set! (.-mask s) old)))
   0)
 
 
@@ -2798,6 +2904,7 @@ process's (Linux's dequeue_signal), lowest first.
       (return 0)) ; discarded, blocked or not
 
     (when (and (!= (bit-and (.-mask s) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
+      (aset (.-sigcode s) sig 0)
       (if [t (.takerOf s bit)] (!= t nil) ; another thread that does not block it, at its next turn (F5), its wait interrupted
         (do
           (set! (.-sigpend t) bit-or bit)
@@ -2820,18 +2927,24 @@ the sender and left the target's read waiting).
     (return (- eINVAL)))
 
   (when (or (== sig 0) (== t nil) (.-exited t) (== (.-Sched s) nil))
-    (return (.raise s sig)))
+    (let [r (.raise s sig)]
+      (when (and (> sig 0) (!= (bit-and (.-pending s) (<< (conv uint64 1) (- sig 1))) 0))
+        (aset (.-sigcode s) sig -6))
+      (return r)))
 
   (let [bit (<< (conv uint64 1) (- sig 1))
       h (aget (aget (.-actions s) sig) 0)]
     (when (or (== h 1) ^:go/paren (and (== h 0) (ignoredByDefault sig)))
       (return 0)) ; discarded, blocked or not
 
+    (aset (.-sigcode s) sig -6)
     (when (and (!= (bit-and (.maskOf s t) bit) 0) (!= sig SIGKILL) (!= sig sigSTOP))
       (set! (.-sigpend t) bit-or bit)
       (return 0))
 
-    (when (and (!= t (.curTask s)) (!= (.-Handler s) nil) (> (aget (aget (.-actions s) sig) 0) 1))
+    ;; any action but SIGKILL's and SIGSTOP's: a default one ends the program from the target too, and a signal the target waits
+    ;; for in sigwait is taken there (Linux's complete_signal spares one in real_blocked)
+    (when (and (!= t (.curTask s)) (!= (.-Handler s) nil) (!= sig SIGKILL) (!= sig sigSTOP))
       (set! (.-sigpend t) bit-or bit)
       (.Interrupt s t)
       (return 0))
