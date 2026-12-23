@@ -544,6 +544,75 @@
     (deflabel! ok)
     h)))
 
+;; Wasm's and C's atomic accesses in the loader's images (CR11-W44 (b), doc/core/SPEC.md §22.17): ci's AtomicLoad,
+;; AtomicStore, AtomicRMW and AtomicCAS as one access each of the host's memory, through the window host-range! finds (the writable ones, the read-only data's
+;; too for a load), as an executable's own (exe.ae's atomic!): mov for a load (TSO's), xchg for a store, lock xadd for add and
+;; sub, xchg for xchg, lock cmpxchg for a cas and for the other operations, the old value loaded before it. An address not a
+;; multiple of the access's size is the step, as arm64's (whose ldar and exclusives fault there): one answer on both ISAs. A
+;; cmpxchg of an operation that fails (another writer's alone: one thread runs) branches forward to the slow exit, the operation
+;; then the evaluator's step: nothing was written and the operands are where they were. No back edge, so no poll.
+(def ^:private atomic-widths "An atomic type's [BYTES TYPE]."
+  {"i8" [1 :i8] "u8" [1 :u8] "i16" [2 :i16] "u16" [2 :u16] "i32" [4 :i32] "u32" [4 :u32] "i64" [8 :i64] "u64" [8 :u64] "p" [8 :u64]})
+;; by bytes, one table an instruction, so that the templates' enumeration has each site's own
+(def ^:private xchg-mn '{1 xchgb 2 xchgw 4 xchgl 8 xchgq})
+(def ^:private xadd-mn '{1 xaddb 2 xaddw 4 xaddl 8 xaddq})
+(def ^:private cmpxchg-mn '{1 cmpxchgb 2 cmpxchgw 4 cmpxchgl 8 cmpxchgq})
+(def ^:private logic-mn "An operation's instruction of the new value, by cmpxchg." '{"and" andq "or" orq "xor" xorq "nand" andq})
+(defn- locked "The form f with the lock prefix." [f] (let [[mn & as] f] (list* mn {:prefix ["lock"]} as)))
+
+(defn- atomic!
+  "ci's atomic access h (its operation op for AtomicRMW) of the type ty at the guest address value a, its operands' values vs: its
+  result as the evaluator's (the old value, or the value stored, as the type has it)."
+  [h op ty a vs]
+  (let [[w t] (or (atomic-widths ty) (refuse "native" nil h " of the type " ty))
+        signed (#{:i8 :i16 :i32 :i64} t)
+        [ar aown] (address! a)
+        slow (slow-label!)
+        _ (when (> w 1) (ins! (list 'testl (R32 ar) (imm (dec w)))) (jcc! "ne" slow))
+        hp (host-range! ar w (not= h 'ci/AtomicLoad))
+        _ (when aown (release! ar))
+        m (M hp 0)
+        regs (mapv reg! vs)
+        d (alloc!)
+        copy! (fn [r v] (ins! (list 'movq (R r) (R v))))]
+    (case h
+      ci/AtomicLoad (ins! (list (ld-mn w) (ld-dst w d) m))
+      ;; RCX the value xchg takes (a scratch register of the convention), as the new value of an operation by cmpxchg
+      ci/AtomicStore (let [[[v]] regs x 'rcx]
+                       (copy! x v) (ins! (list (xchg-mn w) m (wreg w x)))
+                       (copy! d v))
+      ci/AtomicRMW (let [[[v]] regs]
+                     (case op
+                       ("add" "sub") (do (copy! d v) (when (= op "sub") (ins! (list 'negq (R d)))) (ins! (locked (list (xadd-mn w) m (wreg w d)))))
+                       "xchg" (do (copy! d v) (ins! (list (xchg-mn w) m (wreg w d))))
+                       ("and" "or" "xor" "nand" "max" "min")
+                       (let [nv 'rcx]
+                         (ins! (list (ld-mn w) (ld-dst w 'rax) m))
+                         (copy! nv 'rax)
+                         (case op
+                           ("max" "min") (let [keep (label!)]
+                                           ;; the old value and the operand (RDX) as the type has them: a compare of whole registers
+                                           (canon! t 'rax) (copy! 'rdx v) (canon! t 'rdx)
+                                           (ins! (list 'cmpq (R 'rax) (R 'rdx)))
+                                           (jcc! (if (= op "max") (if signed "ge" "ae") (if signed "le" "be")) keep)
+                                           (copy! nv 'rdx)
+                                           (deflabel! keep))
+                           (do (ins! (list (logic-mn op) (R nv) (R v)))
+                               (when (= op "nand") (ins! (list 'notq (R nv))))))
+                         (ins! (locked (list (cmpxchg-mn w) m (wreg w nv))))
+                         (jcc! "ne" slow)
+                         (copy! d 'rax))
+                       (refuse "native" nil "no atomic operation " op)))
+      ;; cmpxchg compares the access's bytes of RAX alone: the expected value cut to its size
+      ci/AtomicCAS (let [[[ev] [nv]] regs]
+                     (copy! 'rax ev)
+                     (ins! (locked (list (cmpxchg-mn w) m (wreg w nv))))
+                     (copy! d 'rax)))
+    (doseq [[r own] regs] (when own (release! r)))
+    (release! hp)
+    (canon! t d)
+    {:r d :t t :own true}))
+
 (def ^:private rt-inline "The largest copy or fill an executable makes inline: past it the runtime's rep movsb or rep stosb." 128)
 
 (defn- rt-args!
@@ -1829,6 +1898,16 @@
           (when *va-store* (ins! (list 'movq (M hp 0) (R 'rax))))
           (release! hp)
           {:r d :t :i64 :own true})
+        (#{'ci/AtomicLoad 'ci/AtomicStore 'ci/AtomicRMW 'ci/AtomicCAS} h)
+        (let [[m & more] as
+              _ (when-not (= '($M) m) (refuse "native" nil h " of another memory"))
+              s (fn [x] (if (and (seq? x) (= '$s (first x))) (hole-attr (:as e) x) x)) ; the type and the operation, attributes
+              ;; libatomic's order: an access the machine makes by no one instruction (gcc's lock), the evaluator's step as an executable's
+              _ (when (= "libatomic" (some-> (get (:as e) :order) nm)) (refuse "native" nil h " of an object no one instruction reads or writes (libatomic)"))
+              [op more] (if (= h 'ci/AtomicRMW) [(s (first more)) (rest more)] [nil more])
+              [ty ax & vx] more
+              a (gen ax e env)]
+          (atomic! h op (s ty) a (mapv #(gen % e env) vx)))
         (load-widths h)
         (let [[w t] (load-widths h)
               _ (when-not (= '($M) (first as)) (refuse "native" nil h " of another memory"))
@@ -1893,6 +1972,8 @@
         (gen-move! (gen a e env) (gen b e env) (gen n e env))
         (gen-fill! (gen a e env) (gen b e env) (gen n e env))))
     (and (seq? x) (= 'effect (first x))) (doseq [s (rest x)] (gen-stmt! s e env))
+    ;; ci's AtomicFence (CR11-W44 (b)): a full barrier, as an executable's own fence (exe.ae)
+    (= x '(ci/AtomicFence)) (ins! '(mfence))
     :else (let [v (gen x e env)] (done! v) (fdone! v))))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -2502,7 +2583,8 @@
 (defn- tpl-ev
   "amd64's heads of a form (arbace.kernel.native.templates's :ev): x's possible values, nil for a head not amd64's."
   [x asg env ev]
-  (when (and (seq? x) ('#{R R32 R16 R8 XM imm ctx M MX MS wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp} (first x)))
+  (when (and (seq? x) ('#{R R32 R16 R8 XM imm ctx M MX MS wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp
+                            xchg-mn xadd-mn cmpxchg-mn logic-mn locked} (first x)))
     (let [ev #(ev % asg env)
           reg (fn [f v reps] (cond (= :? v) (vec (keep #(try (f %) (catch Exception _ nil)) reps))
                                    (symbol? v) (if-let [r (try (f v) (catch Exception _ nil))] (if (nil? (second r)) [] [r]) [])
@@ -2524,9 +2606,11 @@
         (wreg ld-dst) (vec (for [w (ev (first as)) w (if (= :? w) tpl-widths [w]) :when (number? w)
                                  r (ev (second as)) o (reg #((if (= 'wreg h) wreg ld-dst) w %) r tpl-regs)]
                              o))
-        (st-mn ld-mn) (let [m ({'st-mn st-mn 'ld-mn ld-mn} h)]
+        (st-mn ld-mn xchg-mn xadd-mn cmpxchg-mn)
+        (let [m ({'st-mn st-mn 'ld-mn ld-mn 'xchg-mn xchg-mn 'xadd-mn xadd-mn 'cmpxchg-mn cmpxchg-mn} h)]
                         (vec (distinct (mapcat #(if (= :? %) (vals m) (when-let [v (m %)] [v])) (ev (first as))))))
-        (bin-mn fbin-mn x87-ops) (vec (vals ({'bin-mn bin-mn 'fbin-mn fbin-mn 'x87-ops x87-ops} h)))
+        locked (vec (keep #(when (seq? %) (locked %)) (ev (first as))))
+        (bin-mn fbin-mn x87-ops logic-mn) (vec (distinct (vals ({'bin-mn bin-mn 'fbin-mn fbin-mn 'x87-ops x87-ops 'logic-mn logic-mn} h))))
         symbol (let [[_ p y] (first as)]
                  (vec (for [v (ev y) s (if (string? v) [v] tpl-ccs)] (symbol (str p s)))))
         jmp-form [(jmp-form (first (ev (first as))))]
@@ -2561,9 +2645,10 @@
 
 (def ^:private tpl-spec
   "amd64's half of the enumeration (arbace.kernel.native.templates/*spec*)."
-  {:ctors '#{R R32 R16 R8 XM imm M MX MS ctx wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp}
+  {:ctors '#{R R32 R16 R8 XM imm M MX MS ctx wreg ld-dst st-mn ld-mn bin-mn fbin-mn x87-ops symbol jmp-form jcc-form csp
+            xchg-mn xadd-mn cmpxchg-mn logic-mn locked}
    :sym {'x87-cw [x87-cw] 'x87-data [x87-data]}
-   :width-heads '#{st-mn ld-mn wreg ld-dst} :widths tpl-widths :ctl-syms '#{*controls*} :ev tpl-ev :imm-ok? tpl-imm-ok?})
+   :width-heads '#{st-mn ld-mn wreg ld-dst xchg-mn xadd-mn cmpxchg-mn} :widths tpl-widths :ctl-syms '#{*controls*} :ev tpl-ev :imm-ok? tpl-imm-ok?})
 
 (defn templates
   "The templates' image (queue 745): [IMAGE-TEXT {:sites :forms :unencodable :functions :unresolved [LINE ...]}], each form of

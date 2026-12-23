@@ -17,6 +17,9 @@
 
 (def refuse m/refuse)
 (def ^:dynamic *mutant* "A deliberate fault of the lowering (the controls'), a keyword, or nil." nil)
+(def ^:dynamic *through*
+  "Whether the program is read as one that jumps through a register, its functions' addresses taken (`functions`): a program with signal handlers, which
+  the judge calls through `mach$at`." false)
 (defn- hex [a] (format "0x%x" (long a)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
@@ -42,7 +45,10 @@
         ;; a function whose seldom gone paths a compiler has put into one of their own, NAME.cold, is one with it: a switch's cases may be in both
         apart #"\.cold(\.\d+)?$" name-of (fn [f] (:sym_name (:attrs (opts f))))
         parted (if (= *mutant* :cold-apart) #{} (set (for [f fs :let [n (name-of f)] :when (and n (re-find apart n))] (str/replace n apart ""))))
-        whole (into {} (for [f fs :let [n (some-> (name-of f) (str/replace apart ""))]] [(:id (opts f)) (if (parted n) n (:id (opts f)))]))
+        ;; the function that the part is named after may be known by another of its names
+        aliases (first (reduce (fn [[m pending] [_ _ o]]
+                                 (let [n (:symbol (:attrs (opts o)))] (cond n [m (conj pending n)] (and (at o) (seq pending)) [(update m (at o) into pending) []] :else [m pending]))) [{} []] all))
+        whole (into {} (for [f fs :let [n (some-> (name-of f) (str/replace apart ""))]] [(:id (opts f)) (or (some parted (cons n (when-not (= *mutant* :cold-by-one-name) (get aliases (starts (fn-key f)))))) (:id (opts f)))]))
         before (let [m (java.util.IdentityHashMap.)]
                  (doseq [[[f b o] [f' b' o']] (map vector located (rest located))]
                    (when (and (= b b') (identical? f f') (= 'mach.insn (k/op-name o))) (.put m o' (at o))))
@@ -61,6 +67,8 @@
                                        :else [m pending])))
                              [{} []] all))]
     {:functions (set (for [f fs :when (:sym_name (:attrs (opts f)))] (starts (fn-key f))))
+     ;; where such parts begin: each is a function's start and may be a case too
+     :parts (set (for [f fs :let [n (name-of f)] :when (and n (re-find apart n) (not= *mutant* :cold-start-no-case))] (starts (fn-key f))))
      :names (into names (for [f fs :let [a (:attrs (opts f))] :when (:sym_name a)] [(starts (fn-key f)) (:sym_name a)]))
      :entered (set (for [[id bs] (asm/entered u) b bs] (blocks [id b])))
      :insns (into (sorted-map)
@@ -83,6 +91,8 @@
 (def ^:private ^:dynamic *sticky* "The exceptions' cells, of the table's :float." #{})
 (defn- flag? [c] (and (or (= 'flag (*cells* c)) (*sticky* c)) (not (*kept* c))))
 (defn- wide-cell? [c] (= 'u128 (*cells* c)))
+(defn- context-of "A hook's :context, but the cells the state keeps no word of (`flag?`): the sticky exceptions a program never reads (x87's), as the flags."
+  [h] (remove flag? (:context h)))
 (defn- reads "The cells an expression reads, or a statement but for the places it sets." [x]
   (cond (symbol? x) (if (contains? *cells* x) #{x} #{})
         (seq? x) (case (first x)
@@ -138,7 +148,9 @@
   places in a function (an instruction's :in) that a register may hold; a jump through one in it has them as its :local. HOOKS: records
   whose statement is the harness's, INSN -> {:host NAME :reads [CELL ...] :writes [CELL ...] :also {CELL next | undef}}, :also what it does to
   other cells: the address after it, or no defined value; :takes [CELL NUMBERS], that it may change what memory permits (mprotect) when the cell holds one of
-  them, or what is not known. MODE {CELL NUMBER}: the cells of how floats round that nothing sets, with their
+  them, or what is not known; :signals [CELL NUMBERS], that it may install a signal's handler (rt_sigaction) when the cell is known to hold one of them;
+  :context [CELL ...], the cells a handler's frame holds, handed over before and taken back after it besides :reads and :writes, and :pc, that the
+  address after it is stored in the state's :pc (a signal's context, §44.10). MODE {CELL NUMBER}: the cells of how floats round that nothing sets, with their
   defaults. A cell that the instructions before in the
   block set to a number is that number (an address made in two steps, and so a jump through a register that is a direct one), but at
   an ENTERED address, which is reached from elsewhere too, and after a call. With a second argument, {CELL NUMBER}, more that is known there (`stacked`)."
@@ -182,7 +194,8 @@
        (cond
          ;; what stands after a call that does not come back, or is no code: a trap where a machine would run whatever is there
          (nil? x) {:insn nil :ss [(list 'trap 1 (str "nothing is decoded at " (hex a)))]}
-         h (assoc x :takes (when-let [[c ns] (:takes h)] (let [n (get (known-at a) c)] (if (nil? n) (not= *mutant* :number-unasked) (contains? ns n)))) :ss (vec (for [[c v] (:also h)] (if (= v 'next) (list 'set c (:next x)) (list 'undef c)))) :end (list 'host h))
+         h (assoc x :takes (when-let [[c ns] (:takes h)] (let [n (get (known-at a) c)] (if (nil? n) (not= *mutant* :number-unasked) (contains? ns n))))
+                  :signals (when-let [[c ns] (:signals h)] (contains? ns (get (known-at a) c))) :ss (vec (for [[c v] (:also h)] (if (= v 'next) (list 'set c (:next x)) (list 'undef c)))) :end (list 'host h))
          :else (let [ss (put-in (instance a (into (known-at a) more)))
                e (last ss)
                e (when ('#{goto br call ret refuse} (first e)) e)
@@ -251,7 +264,7 @@
         settle (fn [starts] (loop [e (into (set (filter insns (:functions code))) roots)] (let [[e' b] (step e starts)] (if (= e e') [e' b] (recur e')))))
         [es bs] (settle roots)
         through? (fn [a] (let [[w x switch] (:end (insn a))] (and ('#{goto call} w) (not (integer? x)) (not switch))))]
-    (if (some through? (mapcat val bs))
+    (if (or *through* (some through? (mapcat val bs)))
       (let [named (set (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a))]
         ;; a case that were an entry too would have a copy of all it reaches; the addresses taken grow with the bodies found
         (loop [cases #{} taken (case *mutant* :any-all-named (into (set places) named) :places-untaken #{} (set places))]
@@ -287,7 +300,7 @@
                     out (cond (stops? x) #{}
                               (= kind :calls) (into (set/difference (wanted in next) (:out (sums f))) (:in (sums f)))
                               (= kind :tail) (reduce into (after-tail sums mine f) (map #(wanted in %) (:local x)))
-                              (= kind :host) (into (set/difference (wanted in next) (set (:writes f))) (:reads f))
+                              (= kind :host) (into (set/difference (wanted in next) (set (concat (:writes f) (context-of f)))) (concat (:reads f) (context-of f)))
                               (= 'ret (first end)) mine
                               :else (reduce into #{} (map #(wanted in %) (goes-to x))))
                     out (if (and (= *mutant* :flags-in-block) (not= 1 (count (goes-to x)))) (set (remove flag? out)) out)
@@ -332,7 +345,7 @@
   (let [calls (calls-of insn fs)
         own (into {:any #{}}
                   (for [[e b] bodies]
-                    [e (set (remove flag? (mapcat (fn [a] (let [{:keys [ss end]} (insn a)] (concat (mapcat sets ss) (when (= 'host (first end)) (:writes (second end)))))) b)))]))
+                    [e (set (remove flag? (mapcat (fn [a] (let [{:keys [ss end]} (insn a)] (concat (mapcat sets ss) (when (= 'host (first end)) (concat (:writes (second end)) (context-of (second end))))))) b)))]))
         outs (settled calls own (fn [o e] (reduce into (o e) (map o (calls e)))))]
     (settled calls (into {} (for [[e o] outs] [e {:in #{} :out o}]))
              (fn [sums e]
@@ -520,8 +533,8 @@
 (defn- undefined-at
   "What the function of ENTRY makes of undefined bits, by the summaries US {F ...} of those it calls or goes on as, themselves these: {:tracked CELLS :out
   {CELL BITS} :read CELLS :asks {CELL SITES} :sites SITES}: at its returns the bits of the cells it TRACKs that may have no value, the others left as they came;
-  the cells whose bits as the caller left them something needs, an address, a stored value, a condition, a flag read, a system call's argument or a callee's
-  :read; and the sites where a value is kept under a condition and needed after: those that hang on the caller's cell, and the function's own. With REFUSE?,
+  the cells whose bits as the caller left them something needs, an address, a stored value, a condition, a flag read, a system call's argument, a callee's
+  :read or, where a signal's handler may run (a hook's :context), a handler's; and the sites where a value is kept under a condition and needed after: those that hang on the caller's cell, and the function's own. With REFUSE?,
   a function that needs a bit of its :own is refused, and its caller's cells are taken for defined: its caller is asked (US' :read). A flag has no value at
   the entry or after a call; at the program's entry every other cell has one (CRS23 rows-arm64)."
   [insn {:keys [bodies] :as fs} flows sums us entry refuse?]
@@ -557,16 +570,19 @@
               ;; an instruction that has to do with no undefined cell leaves them as they are
               [u' tmps known] (if (or (touch 'undef) (some #(contains? u %) touch)) (bits-after a use u ss) [u {} {}])
               _ (if host
-                  (doseq [c (:reads host)] (use (get u' c {})))
+                  ;; what a signal's handler finds in its frame is written there as it is, and asks for nothing
+                  (doseq [c (if (= *mutant* :context-asked) (concat (:reads host) (context-of host)) (:reads host))] (use (get u' c {})))
                   (doseq [e (rest end)] (use (undefined-bits #(get u % {}) tmps known use e))))
               st (charge st @needed
                          (fn [] (let [bad (filter #(contains? u %) (reduce into (if host (set (:reads host)) (reads end)) (map reads ss)))]
                                   (refuse :undefined (:insn x) " at " (hex a) " reads " (str/join ", " (sort bad)) ", which may have no defined value there"))))
-              u' (if host (into (reduce dissoc u' (:writes host)) flags) u')
+              u' (if host (into (reduce dissoc u' (if (= *mutant* :context-defined) (concat (:writes host) (context-of host)) (:writes host))) flags) u')
               [kind f] (callee fs entry end)
               away (if (= *mutant* :away-unasked) [] (keep second (goes-on fs entry x)))
               gone (concat (when (= kind :tail) [f]) (when-not (or (= kind :calls) (and (= kind :tail) (integer? (second end)))) away))
-              st (cond-> st (= kind :calls) (enter x a u' f "calls"))
+              ;; a handler may run at a system call's end, and finds the registers as they are there: any function whose address is taken may be one
+              st (cond-> st (= kind :calls) (enter x a u' f "calls")
+                         (and (:context host) (not= *mutant* :handler-unasked)) (enter x a u' :any "may run, as a signal's handler,"))
               u' (if (= kind :calls) (into (left-by u' (get us f)) flags) u')
               gone (concat gone (when (= kind :calls) away))
               st (reduce #(enter %1 x a u' %2 (if (= kind :tail) "calls" "goes on as")) st gone)
@@ -581,8 +597,11 @@
   "`undefined-at` of each function, over the whole program, recursion to its fixpoint; :any, a call through a register, the union over its candidates
   (`functions`), the same set its jump is compared with."
   [insn {:keys [bodies candidates] :as fs} flows sums]
-  (let [taken (filter (or candidates #{}) (keys bodies)) none (fn [cells] {:read #{} :asks {} :sites #{} :tracked cells :out {}})]
-    (settled (calls-of insn fs) (into {:any (none (reduce into #{} (map #(tracks sums %) taken)))} (for [e (keys bodies)] [e (none (tracks sums e))]))
+  (let [taken (filter (or candidates #{}) (keys bodies)) none (fn [cells] {:read #{} :asks {} :sites #{} :tracked cells :out {}})
+        ;; a system call at whose end a signal's handler may run asks what any candidate reads
+        may-signal? (fn [a] (let [[w h] (:end (insn a))] (and (= w 'host) (:context h))))]
+    (settled (into {} (for [[e to] (calls-of insn fs)] [e (cond-> to (some may-signal? (get bodies e)) (conj :any))]))
+             (into {:any (none (reduce into #{} (map #(tracks sums %) taken)))} (for [e (keys bodies)] [e (none (tracks sums e))]))
              (fn [us e] (if (= e :any)
                           (let [all (map us taken) tracked (:tracked (us :any))]
                             {:read (reduce into #{} (map :read all)) :asks (reduce #(merge-with into %1 %2) {} (map :asks all)) :sites #{} :tracked tracked
@@ -974,7 +993,9 @@
                                    wanted (if (elsewhere? fs entry next) (after-tail sums mine next) (:in (flows next)))]
                                (concat (give (:in (sums g))) [(keep-word :ra (list 'i next)) (list 'x (list 'ecall (target g x1) []))]
                                        (take-back (set/intersection (set wanted) (:out (sums g)))) (go next f)))
-                        host (concat (give (:reads x1)) [(list 'x (list 'ecall (list 'fnref (number (:host x1))) []))] (take-back (:writes x1)) (go next f)))))))))]
+                        host (concat (when (and (:pc x1) (not= *mutant* :signal-no-pc)) [(keep-word :pc (list 'i next))])
+                                     (give (concat (:reads x1) (context-of x1))) [(list 'x (list 'ecall (list 'fnref (number (:host x1))) []))]
+                                     (take-back (distinct (concat (:writes x1) (context-of x1)))) (go next f)))))))))]
         (let [made (vec (mapcat (fn [a] (try (one a)
                                              (catch arbace.lang.ExceptionInfo e
                                                (throw (if (str/includes? (str (.getMessage e)) "at 0x") e (ex-info (str (.getMessage e) " (at " (hex a) ")") (ex-data e)))))))
@@ -1159,17 +1180,18 @@
 
 (defn program
   "A machine unit's program from ROOTS, the addresses it is entered at, in ci's commands: {:commands [...] :fn {ADDRESS|HOST NUMBER} :offset {CELL
-  BYTES} :next-fn N ...}, :protects when the program may change what its memory permits (mprotect, the hooks' :takes; §44.6), whose memory crt keeps.
+  BYTES} :next-fn N ...}, :protects when the program may change what its memory permits (mprotect, the hooks' :takes; §44.6), whose memory crt keeps,
+  :signals when it may install a signal's handler (the hooks' :signals; §44.10). THROUGH, the program read as one that jumps through a register.
   T the meaning table; HOOKS, `decoded`'s; PLACES, addresses that a register may hold though no symbol says so; CODE, `code-of`'s of U when it is there;
   KEPT, [LOW HIGH) ranges of addresses that a store traps in: the code itself, which this program cannot see changed, and what else is not to be written; FIRST-FN and STATE, the first number of its functions and its state's
   static. A function's caller puts the cells it reads and :ra, the address to return to, in the state."
-  [isa t u roots & {:keys [hooks first-fn state places code kept] :or {first-fn 1 state 0}}]
-  (binding [*cells* (:cells t) *sticky* (set (:sticky (:float t)))]
+  [isa t u roots & {:keys [hooks first-fn state places code kept through] :or {first-fn 1 state 0}}]
+  (binding [*cells* (:cells t) *through* (or through *through*) *sticky* (set (:sticky (:float t)))]
     (let [{:keys [names] :as code} (assoc (or code (code-of isa u)) :places places)
           _ (when-not (and (seq roots) (every? #(get (:insns code) %) roots)) (refuse :root "no instruction at an entry: " (k/pr-data (vec roots))))
           ;; a symbol's place is entered, and a function's; one found by a cell known to be a number may be a place nothing named
           local (into {} (for [[f as] (group-by #(:in (get (:insns code) %)) (filter (:insns code) (distinct (concat (keys names) places (:entered code)))))
-                               :let [as (vec (remove (:functions code) (sort as)))]]
+                               :let [as (vec (remove #(and ((:functions code) %) (not ((:parts code) %))) (sort as)))]]
                            [f (if (= *mutant* :no-first-case) (subvec as (min 2 (count as))) as)]))
           named (into {} (filter #(:named (get (:insns code) (first (val %))))) local)
           ;; text that no function's symbol covers may hold several: its places are one switch's cases only when nothing is called through a register
@@ -1191,8 +1213,10 @@
         (let [es (vec (sort (keys (:bodies fs))))
               sums (summaries insn fs)
               protects (boolean (some :takes (for [[_ b] (:bodies fs) a b] (insn a))))
-              offset (zipmap (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv :resv-size :end])
-                             (reductions + 0 (map #(if (and (symbol? %) (wide-cell? %)) 16 8) (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv :resv-size]))))
+              signals (boolean (some :signals (for [[_ b] (:bodies fs) a b] (insn a))))
+              ;; the state: the cells but flags, the address to return to, the reservation, and the address after a system call where a hook keeps it
+              kept-words (concat (sort-by (complement wide-cell?) (remove flag? (:order t))) [:ra :resv :resv-size] (when (some :pc (vals hooks)) [:pc]))
+              offset (zipmap (concat kept-words [:end]) (reductions + 0 (map #(if (and (symbol? %) (wide-cell? %)) 16 8) kept-words)))
               hosts (sort (set (map :host (vals hooks))))
               at (+ (long first-fn) (count es) (count hosts))
               words (filter seq? (for [[_ b] (:bodies fs) a b s (:ss (insn a)) x (tree s)] x))
@@ -1224,5 +1248,5 @@
                                         [(list 'code at 1 0 0 0 0 ['(pi 0)]
                                                (list 'do (conj (vec (for [e es :when ((:candidates fs) e)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))]))))
                                                                (if (= *mutant* :any-returns) '(ret) (trap "a jump to an address that is no function's")))))])))
-               :fn number :offset offset :next-fn (+ own-end (count fmas) (count softs)) :protects protects :entries es :sums sums
+               :fn number :offset offset :next-fn (+ own-end (count fmas) (count softs)) :protects protects :signals signals :entries es :sums sums
                :records (into (sorted-set) (for [[_ b] (:bodies fs) a b :let [i (:insn (insn a))] :when i] i))})))))))
