@@ -1,0 +1,343 @@
+;; coreread: a unit's text read (doc/core/SPEC.md §2.1): lists, vectors, maps (keyword keys, each once), sets, symbols, keywords,
+;; strings with the Clojure printer's escapes and \uXXXX (a lone surrogate in WTF-8, a pair one scalar value), integers of 64 bits,
+;; a number beyond them its token, true, false and nil; whitespace and commas between forms, ; a comment to the end of the line.
+;; What the text cannot give without a loss is refused, by the world's name, the offset and the same words in every world.
+(in-ns 'go.arbace.coreread) (go/file "read.go" :doc "coreread: a unit's text read (doc/core/SPEC.md §2.1): lists, vectors, maps of keyword keys, sets, symbols, keywords, strings,\nintegers of 64 bits, a number beyond them as its token, true, false and nil; a loss refused by name.\n" :imports [
+    [fmt "fmt"]
+    [strconv "strconv"]
+    [strings "strings"]
+    [utf8 "unicode/utf8"]])
+
+(go/type Sym "Sym is a symbol.\n" string)
+(go/type Kw "Kw is a keyword, without its colon.\n" string)
+(go/type Num "Num is a number's token that is no integer of 64 bits (a big integer, a ratio, a float): a world takes the class it\nknows or refuses it.\n" string)
+(go/type List "List is a list.\n" (slice any))
+(go/type Vec "Vec is a vector.\n" (slice any))
+(go/type Set "Set is a set.\n" (slice any))
+(go/type Map "Map is a map: its keys, each once, and values in the text's order.\n" (struct
+    ^{:tag (slice any)} K
+    ^{:tag (slice any)} V))
+
+(go/type TextError "TextError is a text refused: the world reading it, the offset in bytes, why.\n" (struct
+    ^string World
+    ^int Off
+    ^string Why))
+
+(go/method Error ^string [^{:tag (* TextError)} e]
+  (fmt/Sprintf "%s: offset %d: %s" (.-World e) (.-Off e) (.-Why e)))
+
+(go/type Cursor "Cursor is a place in a text being read: the text S, the offset I of what comes next; the world's name and options for its\nrefusals and forms. A reader that takes some forms straight from the text (coreflat's operations, ops.go) moves it by Skip, Open,\nWord and Value, and leaves the rest to Form.\n" (struct
+    ^{:tag string} S
+    ^{:tag int} I
+    ^{:tag string} w
+    ^{:tag bool} kwk
+    ^{:tag bool} tok
+    ^{:tag bool} ints
+    ^{:tag bool} nosets))
+
+(go/func NewCursor "NewCursor is a cursor at the start of s, by the grammar's default, refusals named world.\n" ^Cursor [^string world ^string s]
+  (return (lit Cursor :S s :w world)))
+
+(go/var ^{:doc "wordEnd is the bytes that end a word.\n"} wordEnd (lit (array 256 bool) [\space true] [\newline true] [\tab true] [\return true] [\, true] [\( true] [\) true] [\[ true] [\] true] [\{ true] [\} true] [\" true] [\; true]))
+
+(go/method fail "fail is the text refused at offset off.\n" ^error [^{:tag (* Cursor)} r ^int off ^string format & ^{:tag (slice any)} a]
+  (addr (lit TextError :World (.-w r) :Off off :Why (fmt/Sprintf format (spread a)))))
+
+(go/type Opts "Opts is what a world's maps and numbers hold beyond the grammar's default (doc/core/SPEC.md §2.1): KeywordKeys, a map's\nkeys keywords alone, another key refused by name (corepy's and corehs's maps, keyword-only); Tokens, a number that is no\ninteger of 64 bits kept as its token, a Num (corepy's and corehs's big integers, floats and ratios); Ints, an integer of 64\nbits alone, of a digit or a minus sign and a digit, another refused by name and a word of a leading + a symbol (corejs's, as its own\nreader took them before the one reader); NoSets, a set refused by name (corepy's and corehs's: a vector would misread it, a\nset their code does not take; main, 12-23). By default a key is of any form, as unit.wasm's :layer ({:widths {2 [37]}}, {:flags {[:data 0] 2}}) and the C, Go and flat units' data maps\n(test/core/kernel/c-sample-units.core's :c.data {1 ...}, go_sample.core's :go/apos {1 ...}, test/core/bound/shared/shared.core's\n:access {\"c\" ...}) need, and such a number refused by name.\n" (struct
+    ^bool KeywordKeys
+    ^bool Tokens
+    ^bool Ints
+    ^bool NoSets))
+
+(go/func Read "Read is every form of the text s by the grammar's default, world the reader's name in a refusal.\n" [^string world ^string s] :results [(slice any) error]
+  (return (readAll (addr (lit Cursor :S s :w world)))))
+
+(go/func ReadWith "ReadWith is every form of the text s under o.\n" [^string world ^Opts o ^string s] :results [(slice any) error]
+  (return (readAll (addr (lit Cursor :S s :w world :kwk (.-KeywordKeys o) :tok (.-Tokens o) :ints (.-Ints o) :nosets (.-NoSets o))))))
+
+(go/func readAll [^{:tag (* Cursor)} r] :results [(slice any) error]
+  (let [out (lit (slice any))]
+    (while true
+      (.Skip r)
+      (when (>= (.-I r) (len (.-S r)))
+        (return out nil))
+      (let [(values x err) (.Form r)]
+        (when (!= err nil)
+          (return nil err))
+        (set! out (append out x))))))
+
+(go/method Skip "Skip passes whitespace, commas and comments.\n" [^{:tag (* Cursor)} r]
+  (while (< (.-I r) (len (.-S r)))
+    (let [c (aget (.-S r) (.-I r))]
+      (switch
+        (case [(or (== c \space) (== c \newline) (== c \tab) (== c \return) (== c \,))]
+          (inc! (.-I r)))
+        (case [(== c \;)]
+          (while (and (< (.-I r) (len (.-S r))) (!= (aget (.-S r) (.-I r)) \newline))
+            (inc! (.-I r))))
+        (default
+          (return))))))
+
+(go/method items "items reads the forms up to the closing byte end, what the form opened at open." [^{:tag (* Cursor)} r ^byte end ^int open ^string what] :results [(slice any) error]
+  (let [l (lit (slice any))]
+    (while true
+      (.Skip r)
+      (when (>= (.-I r) (len (.-S r)))
+        (return nil (.fail r open "an unclosed %s" what)))
+      (when (== (aget (.-S r) (.-I r)) end)
+        (inc! (.-I r))
+        (return l nil))
+      (let [(values x err) (.Form r)]
+        (when (!= err nil)
+          (return nil err))
+        (set! l (append l x))))))
+
+(go/var ^{:doc "linearKeys is the keys a map's twice compares one by one: past them it keeps their texts in a Go map, so that a map of\nmany keys is read in time linear in them (abfc's reading of d4c04d0a8e: 16,000 integer keys took 18.2 s).\n"} linearKeys 8)
+
+(go/method kmap "kmap reads a map's keys and values up to its }, the map opened at open: a key of any form (a keyword under\nKeywordKeys), each once: keys equal when their texts are (a vector's too, never by a pointer).\n" [^{:tag (* Cursor)} r ^int open] :results [any error]
+  (let [m (lit Map)
+        ^{:tag (map string bool)} seen nil]
+    (while true
+      (.Skip r)
+      (when (>= (.-I r) (len (.-S r)))
+        (return nil (.fail r open "an unclosed map")))
+      (when (== (aget (.-S r) (.-I r)) \})
+        (inc! (.-I r))
+        (return m nil))
+      (let [at (.-I r)
+            (values k err) (.Form r)]
+        (when (!= err nil)
+          (return nil err))
+        (when (.-kwk r)
+          (when [(values _ ok) (assert Kw k)] (not ok)
+            (return nil (.fail r at "a map's key that is no keyword: %s" (subslice (.-S r) at (.-I r))))))
+        (if (< (len (.-K m)) linearKeys)
+          (when (.twice r m k)
+            (return nil (.fail r at "a map's key %s twice" (subslice (.-S r) at (.-I r)))))
+          (do
+            (when (== seen nil)
+              (set! seen (make (map string bool) (* 2 linearKeys)))
+              (range [_ x (.-K m)]
+                (aset seen (keyText x) true)))
+            (let [kt (keyText k)]
+              (when (aget seen kt)
+                (return nil (.fail r at "a map's key %s twice" (subslice (.-S r) at (.-I r)))))
+              (aset seen kt true))))
+        (.Skip r)
+        (when (>= (.-I r) (len (.-S r)))
+          (return nil (.fail r open "an unclosed map")))
+        (when (== (aget (.-S r) (.-I r)) \})
+          (return nil (.fail r (.-I r) "a map of an odd number of forms")))
+        (let [(values v err2) (.Form r)]
+          (when (!= err2 nil)
+            (return nil err2))
+          (set! (.-K m) (append (.-K m) k))
+          (set! (.-V m) (append (.-V m) v)))))))
+
+(go/method twice "twice is whether m has the key k already: a keyword compared as itself (no text made), another by its canonical\ntext, which no keyword's equals.\n" ^bool [^{:tag (* Cursor)} r ^Map m ^any k]
+  (when [(values _ isKw) (assert Kw k)] isKw
+    (range [_ x (.-K m)]
+      (when (== x k)
+        (return true)))
+    (return false))
+  (let [kt (keyText k)]
+    (range [_ x (.-K m)]
+      (when [(values _ xKw) (assert Kw x)] (and (not xKw) (== (keyText x) kt))
+        (return true))))
+  (return false))
+
+(go/method Form "Form is the next form: Skip passed, a form must come next.\n" [^{:tag (* Cursor)} r] :results [any error]
+  (let [c (aget (.-S r) (.-I r))
+        at (.-I r)]
+    (switch
+      (case [(== c \()]
+        (inc! (.-I r))
+        (let [(values l err) (.items r \) at "list")]
+          (return (conv List l) err)))
+      (case [(== c \[)]
+        (inc! (.-I r))
+        (let [(values l err) (.items r \] at "vector")]
+          (return (conv Vec l) err)))
+      (case [(== c \{)]
+        (inc! (.-I r))
+        (return (.kmap r at)))
+      (case [(and (== c \#) (< (+ (.-I r) 1) (len (.-S r))) (== (aget (.-S r) (+ (.-I r) 1)) \{))]
+        (when (.-nosets r)
+          (return nil (.fail r at "a set, which this world reads none of")))
+        (set! (.-I r) + 2)
+        (let [(values l err) (.items r \} at "set")]
+          (return (conv Set l) err)))
+      (case [(== c \")]
+        (return (.str r))))
+    (let [j (.-I r)]
+      (while (and (< j (len (.-S r))) (not (aget wordEnd (aget (.-S r) j))))
+        (inc! j))
+      (let [w (subslice (.-S r) (.-I r) j)]
+        (when (== w "")
+          (return nil (.fail r at "an unexpected %q" (conv string c))))
+        (set! (.-I r) j)
+        (return (.atom r w))))))
+
+(go/method atom "atom is a word's value: nil, a boolean, a keyword, an integer of 64 bits (by default also one of 64 unsigned, wrapped, and either with N;\nwith Ints neither, nor one of a leading +), a number's token (refused without Tokens) or a symbol.\n" [^{:tag (* Cursor)} r ^string w] :results [any error]
+  (switch w
+    (case ["nil"]
+      (return nil nil))
+    (case ["true"]
+      (return true nil))
+    (case ["false"]
+      (return false nil)))
+  (let [c (aget w 0)]
+    (when (== c \:)
+      (return (conv Kw (subslice w 1)) nil))
+    (when (or (and (>= c \0) (<= c \9)) (and (or (== c \-) (and (== c \+) (not (.-ints r)))) (> (len w) 1) (>= (aget w 1) \0) (<= (aget w 1) \9)))
+      (when [(values v err) (strconv/ParseInt w 10 64)] (== err nil)
+        (return v nil))
+      (when (.-tok r)
+        (return (conv Num w) nil))
+      (when (.-ints r)
+        (return nil (.fail r (- (.-I r) (len w)) "a number that is no integer of 64 bits: %s" w)))
+      ;; by default (the flat worlds' grammar) a big integer's N is dropped and one of 64 bits unsigned is wrapped, as ci's loader wraps a node's
+      (let [d (strings/TrimSuffix w "N")]
+        (when [(values v err) (strconv/ParseInt d 10 64)] (== err nil)
+          (return v nil))
+        (when [(values v err) (strconv/ParseUint d 10 64)] (== err nil)
+          (return (conv int64 v) nil)))
+      (return nil (.fail r (- (.-I r) (len w)) "a number that is no integer of 64 bits: %s" w))))
+  (return (conv Sym w) nil))
+
+(go/method str "str reads a string with the Clojure printer's escapes and \\uXXXX: a pair of surrogates one scalar value in UTF-8, a\nlone one in WTF-8 (as Clojure's reader keeps it, a char of its own).\n" [^{:tag (* Cursor)} r] :results [any error]
+  (let [open (.-I r)
+        s (.-S r)
+        i (+ open 1)]
+    ;; no escape: the text's own bytes
+    (let [j i]
+      (while (and (< j (len s)) (!= (aget s j) \") (!= (aget s j) \\))
+        (inc! j))
+      (when (and (< j (len s)) (== (aget s j) \"))
+        (set! (.-I r) (+ j 1))
+        (return (subslice s i j) nil)))
+    (let [^{:tag strings/Builder} b (zero strings/Builder)]
+      (while (< i (len s))
+        (let [c (aget s i)]
+          (when (== c \")
+            (set! (.-I r) (+ i 1))
+            (return (.String b) nil))
+          (if (== c \\)
+            (do
+              (when (>= (+ i 1) (len s))
+                (break))
+              (switch (aget s (+ i 1))
+                (case [\n]
+                  (.WriteByte b \newline))
+                (case [\t]
+                  (.WriteByte b \tab))
+                (case [\r]
+                  (.WriteByte b \return))
+                (case [\b]
+                  (.WriteByte b 8))
+                (case [\f]
+                  (.WriteByte b 12))
+                (case [\"]
+                  (.WriteByte b \"))
+                (case [\\]
+                  (.WriteByte b \\))
+                (case [\u]
+                  (let [(values v err) (.hex4 r i)]
+                    (when (!= err nil)
+                      (return nil err))
+                    (set! i + 4)
+                    (when (and (>= v 0xD800) (<= v 0xDBFF) (< (+ i 7) (len s)) (== (aget s (+ i 2)) \\) (== (aget s (+ i 3)) \u))
+                      (when [(values lo err2) (.hex4 r (+ i 2))] (and (== err2 nil) (>= lo 0xDC00) (<= lo 0xDFFF))
+                        (.WriteRune b (conv rune (+ 0x10000 (<< (- v 0xD800) 10) (- lo 0xDC00))))
+                        (set! i + 8)
+                        (continue)))
+                    (if (and (>= v 0xD800) (<= v 0xDFFF))
+                      (do
+                        (.WriteByte b (conv byte (bit-or 0xE0 (>> v 12))))
+                        (.WriteByte b (conv byte (bit-or 0x80 (bit-and (>> v 6) 0x3F))))
+                        (.WriteByte b (conv byte (bit-or 0x80 (bit-and v 0x3F)))))
+                      (.WriteRune b (conv rune v)))))
+                (default
+                  (let [(values e _) (utf8/DecodeRuneInString (subslice s (+ i 1)))]
+                    (return nil (.fail r i "an escape \\%c" e)))))
+              (set! i + 2))
+            (do
+              (.WriteByte b c)
+              (inc! i))))))
+    (return nil (.fail r open "an unclosed string"))))
+
+(go/method hex4 "hex4 is the \\u escape's four hex digits at the backslash at.\n" [^{:tag (* Cursor)} r ^int at] :results [uint32 error]
+  (when (> (+ at 6) (len (.-S r)))
+    (return 0 (.fail r at "a short \\u escape")))
+  (let [^uint32 v 0]
+    (for [k 2] (< k 6) (inc! k)
+      (let [c (aget (.-S r) (+ at k))]
+      (switch
+        (case [(and (>= c \0) (<= c \9))]
+          (set! v (bit-or (<< v 4) (conv uint32 (- c \0)))))
+        (case [(and (>= c \a) (<= c \f))]
+          (set! v (bit-or (<< v 4) (conv uint32 (+ (- c \a) 10)))))
+        (case [(and (>= c \A) (<= c \F))]
+          (set! v (bit-or (<< v 4) (conv uint32 (+ (- c \A) 10)))))
+        (default
+          (return 0 (.fail r at "a \\u escape of no four hex digits: %q" (subslice (.-S r) at (+ at 6))))))))
+    (return v nil)))
+
+(go/func keyText "keyText is a map key's text as the printer writes it (doc/core/SPEC.md §2): the keys' equality, a vector's by its\nmembers, never by a pointer.\n" ^string [^any k]
+  (when [(values kw ok) (assert Kw k)] ok
+    (return (+ ":" (conv string kw))))
+  (let [^{:tag strings/Builder} b (zero strings/Builder)]
+    (writeForm (addr b) k)
+    (.String b)))
+
+(go/func writeForm "writeForm writes form x's canonical text to b.\n" [^{:tag (* strings/Builder)} b ^any x]
+  (let [items (fn [^string open ^string close ^{:tag (slice any)} xs]
+                (.WriteString b open)
+                (range [i y xs]
+                  (when (> i 0)
+                    (.WriteByte b \space))
+                  (writeForm b y))
+                (.WriteString b close))]
+    (type-switch [v x]
+      (case [nil] (.WriteString b "nil"))
+      (case [bool] (.WriteString b (strconv/FormatBool v)))
+      (case [int64] (.WriteString b (strconv/FormatInt v 10)))
+      (case [Num] (.WriteString b (conv string v)))
+      (case [Sym] (.WriteString b (conv string v)))
+      (case [Kw] (.WriteString b (+ ":" (conv string v))))
+      (case [string] (.WriteString b (strconv/Quote v)))
+      (case [List] (items "(" ")" v))
+      (case [Vec] (items "[" "]" v))
+      (case [Set] (items "#{" "}" v))
+      (case [Map]
+        (.WriteByte b \{)
+        (range [i y (.-K v)]
+          (when (> i 0)
+            (.WriteByte b \space))
+          (writeForm b y)
+          (.WriteByte b \space)
+          (writeForm b (aget (.-V v) i)))
+        (.WriteByte b \})))))
+
+(go/method Open "Open takes the byte c when it is what comes next (Skip passed).\n" ^bool [^{:tag (* Cursor)} r ^byte c]
+  (.Skip r)
+  (when (or (>= (.-I r) (len (.-S r))) (!= (aget (.-S r) (.-I r)) c))
+    (return false))
+  (inc! (.-I r))
+  (return true))
+
+(go/method Word "Word takes the next word (Skip passed), \"\" when a word is not what comes next.\n" ^string [^{:tag (* Cursor)} r]
+  (.Skip r)
+  (let [at (.-I r)
+        j at]
+    (while (and (< j (len (.-S r))) (not (aget wordEnd (aget (.-S r) j))))
+      (inc! j))
+    (set! (.-I r) j)
+    (return (subslice (.-S r) at j))))
+
+(go/method Value "Value takes the next form as Form reads it (Skip passed): false when there is none or it is refused.\n" [^{:tag (* Cursor)} r] :results [any bool]
+  (.Skip r)
+  (when (>= (.-I r) (len (.-S r)))
+    (return nil false))
+  (let [(values x err) (.Form r)]
+    (return x (== err nil))))

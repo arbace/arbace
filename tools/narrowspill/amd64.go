@@ -134,6 +134,15 @@ func (c *amd64) writes(i int) (slot, bool) {
 	return spslot(in.Args[0], n)
 }
 
+func (c *amd64) address(i int) (int64, bool) {
+	in := &c.in[i]
+	if in.Op != x86asm.LEA {
+		return 0, false
+	}
+	s, ok := spslot(in.Args[1], 0)
+	return s.off, ok
+}
+
 func (c *amd64) move(i int) (int, bool) {
 	in := &c.in[i]
 	switch in.Op {
@@ -447,7 +456,7 @@ func (c *amd64) def(i, reg int) (state, []int, bool) {
 				if in.Op == x86asm.CDQ && reg == 0 {
 					return wide, nil, false
 				}
-				return state{32, 65, 0}, nil, true
+				return state{zx: 32, sx: 65}, nil, true
 			}
 			return wide, nil, true
 		}
@@ -455,7 +464,7 @@ func (c *amd64) def(i, reg int) (state, []int, bool) {
 	case x86asm.XCHG, x86asm.XADD:
 		if r, bits, _, ok := gpr(in.Args[1]); ok && r == reg {
 			if bits == 32 {
-				return state{32, 65, 0}, nil, true
+				return state{zx: 32, sx: 65}, nil, true
 			}
 			return wide, nil, true
 		}
@@ -474,28 +483,28 @@ func (c *amd64) def(i, reg int) (state, []int, bool) {
 		if _, b, _, ok := gpr(in.Args[1]); ok {
 			n = b
 		}
-		return state{n, n + 1, loadBits(in)}, nil, true
+		return state{zx: n, sx: n + 1, load: loadBits(in)}, nil, true
 	case x86asm.MOVSX, x86asm.MOVSXD:
 		n := 8 * in.MemBytes
 		if _, b, _, ok := gpr(in.Args[1]); ok {
 			n = b
 		}
 		if bits == 64 {
-			return state{65, n, 0}, nil, true
+			return state{zx: 65, sx: n}, nil, true
 		}
-		return state{32, 65, 0}, nil, true
+		return state{zx: 32, sx: 65}, nil, true
 	case x86asm.MOV:
 		if s, sb, _, ok := gpr(in.Args[1]); ok && bits >= 32 && sb == bits {
 			if bits == 64 {
 				return wide, []int{s}, true
 			}
-			return state{32, 65, 0}, nil, true
+			return state{zx: 32, sx: 65}, nil, true
 		}
 		if n := loadBits(in); n >= 32 {
 			if n == 32 {
-				return state{32, 65, n}, nil, true
+				return state{zx: 32, sx: 65, load: n}, nil, true
 			}
-			return state{65, 65, n}, nil, true
+			return state{zx: 65, sx: 65, load: n}, nil, true
 		}
 		if k, ok := in.Args[1].(x86asm.Imm); ok && bits >= 32 {
 			v, n := uint64(k), 0
@@ -508,11 +517,11 @@ func (c *amd64) def(i, reg int) (state, []int, bool) {
 			if n == 64 {
 				n = 65
 			}
-			return state{n, 65, 0}, nil, true
+			return state{zx: n, sx: 65}, nil, true
 		}
 	case x86asm.XOR:
 		if in.Args[0] == in.Args[1] && bits >= 32 {
-			return state{0, 1, 0}, nil, true
+			return state{zx: 0, sx: 1}, nil, true
 		}
 	case x86asm.AND:
 		if k, ok := in.Args[1].(x86asm.Imm); ok && bits >= 32 && k >= 0 {
@@ -520,16 +529,16 @@ func (c *amd64) def(i, reg int) (state, []int, bool) {
 			for uint64(k)>>n != 0 {
 				n++
 			}
-			return state{n, n + 1, 0}, nil, true
+			return state{zx: n, sx: n + 1}, nil, true
 		}
 	case x86asm.BSF, x86asm.BSR, x86asm.LZCNT, x86asm.TZCNT, x86asm.POPCNT:
-		return state{7, 8, 0}, nil, true
+		return state{zx: 7, sx: 8}, nil, true
 	}
 	if bits < 32 { // the rest of the register is as it was
 		return wide, nil, true
 	}
 	if bits == 32 {
-		return state{32, 65, 0}, nil, true
+		return state{zx: 32, sx: 65}, nil, true
 	}
 	if in.Op == x86asm.CMOVE || in.Op == x86asm.CMOVNE {
 		if s, _, _, ok := gpr(in.Args[1]); ok {
