@@ -317,8 +317,8 @@
                           :obj [:obj (second b) (+ (long (nth b 2)) (long c))]
                           :int [:int (.add ^BigInteger (second b) (biginteger c))]
                           (no :const "a getelementptr of " (pr-str b))))
-        (bitcast addrspacecast ptrtoint inttoptr) (let [[t1 x t2] args r (fold x t1)]
-                                                    (when (and (= h 'ptrtoint) (not= :int (first r)) (not= 64 (int-bits t2)))
+        (bitcast addrspacecast ptrtoint ptrtoaddr inttoptr) (let [[t1 x t2] args r (fold x t1)]
+                                                    (when (and ('#{ptrtoint ptrtoaddr} h) (not= :int (first r)) (not= 64 (int-bits t2)))
                                                       (no :const "an address truncated: " (pr-str v)))
                                                     r)
         (trunc zext sext) (let [[t1 x t2] args r (fold x t1) w1 (int-bits t1) w2 (int-bits t2)]
@@ -427,7 +427,7 @@
                           '(do []) 0))))
           out)))
 (declare ^:dynamic *eh-mutant*)
-(def ^:private rt-const-heads '#{ptrtoint trunc zext sext add sub mul and or xor shl lshr ashr})
+(def ^:private rt-const-heads '#{ptrtoint ptrtoaddr trunc zext sext add sub mul and or xor shl lshr ashr})
 
 (defn- opnd
   "The node of an operand v of type t: a slot's read, a constant, an address."
@@ -471,11 +471,14 @@
   (let [c (atom 0) terms (atom [])
         add! (fn [[t v] ^long scale]
                (let [w (or (int-bits t) (no :vector "an index of type " (pr-str t)))]
-                 (if (or (integer? v) (zero-sym? v))
+                 (cond
+                   ;; a lane of a vector index, its node (llvm-direct-real-1223)
+                   (map? v) (do (when const-only (no :const "a variable index")) (swap! terms conj [(sx w (:node v)) scale]))
+                   (or (integer? v) (zero-sym? v))
                    (let [n (.mod (biginteger (if (zero-sym? v) 0 v)) (.shiftLeft BigInteger/ONE (int w)))
                          n (if (.testBit n (int (dec w))) (.subtract n (.shiftLeft BigInteger/ONE (int w))) n)]
                      (swap! c + (* (.longValue n) scale)))
-                   (do (when const-only (no :const "a variable index"))
+                   :else (do (when const-only (no :const "a variable index"))
                        (swap! terms conj [(sx w (ival v t)) scale])))))]
     (when-let [i0 (first idxs)] (add! i0 (first (size-align src))))
     (loop [t src is (rest idxs)]
@@ -728,7 +731,7 @@
       sitofp (cond (= t2 'x86_fp80) (if wide1 (list 'w2w "q80" (swty (wint w1)) (wsx w1 e)) (list 'i2w "q80" "i64" (sx w1 e)))
                    wide1 (do (cls t2) (list 'w2f (swty (wint w1)) (fmode t2) (wsx w1 e)))
                    :else (do (cls t2) (list 'i2f "i64" (fmode t2) (sx w1 e))))
-      ptrtoint (if wide2 (list 'i2w (wint w2) "u64" e) (norm w2 e))
+      (ptrtoint ptrtoaddr) (if wide2 (list 'i2w (wint w2) "u64" e) (norm w2 e))
       inttoptr (if wide1 (list 'w2i "u64" (wint w1) e) e)
       addrspacecast e
       bitcast (cond
@@ -746,7 +749,10 @@
 (def ^:private math-fns
   {"fabs" "fabs" "sqrt" "sqrt" "floor" "floor" "ceil" "ceil" "trunc" "trunc" "round" "round" "rint" "rint" "nearbyint" "nearbyint"
    "copysign" "copysign" "pow" "pow" "exp" "exp" "exp2" "exp2" "log" "log" "log2" "log2" "log10" "log10" "sin" "sin" "cos" "cos"
-   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "minimumnum" "fmin" "maximumnum" "fmax" "roundeven" "roundeven" "tan" "tan"})
+   "fma" "fma" "minnum" "fmin" "maxnum" "fmax" "minimumnum" "fmin" "maximumnum" "fmax" "roundeven" "roundeven" "tan" "tan"
+   ;; llvm-direct-real-1223: Lua's math_acos, math_asin and math_atan at -O2, and the rest of LLVM's by musl's functions (the lowering's
+   ;; llvm-real-1223 list)
+   "acos" "acos" "asin" "asin" "atan" "atan" "atan2" "atan2" "sinh" "sinh" "cosh" "cosh" "tanh" "tanh" "exp10" "exp10"})
 
 (defn- byval-type [xs] (some #(when (and (seq? %) (= :byval (first %))) (second %)) xs))
 
@@ -756,7 +762,7 @@
   [v t]
   (let [h (first v) [_ args] (split-with #(or (keyword? %) (and (seq? %) (keyword? (first %)))) (rest v))]
     (case h
-      ptrtoint (let [[t1 x t2] args] (if (= *eh-mutant* :ptrtoint-whole) (opnd x t1) (norm (int-bits t2) (opnd x t1))))
+      (ptrtoint ptrtoaddr) (let [[t1 x t2] args] (if (= *eh-mutant* :ptrtoint-whole) (opnd x t1) (norm (int-bits t2) (opnd x t1))))
       (trunc zext sext) (let [[t1 x t2] args] (when-not (and (int-bits t1) (<= (long (int-bits t1)) 64)) (no :const "the constant " (pr-str v)))
                           (cast-node h t1 (opnd x t1) t2))
       (let [[t1 a b] args w (int-bits t1)]
@@ -785,6 +791,23 @@
         :else (let [w (int-bits rt) c (list 'call callee args)] (if w (norm w c) c))))
 
 (declare lane-read vec-src)
+
+(defn- sat-node
+  "llvm.[su](add|sub).sat of x and y, wd bits up to 64 (queue 867; a vector's lanes each, llvm-direct-real-1223): the wrapped result,
+  or the bound the exact one passed (unsigned: the maximum for add, 0 for sub; signed: by the first operand's sign)."
+  [sg op ^long wd x y]
+  (let [r (int-binop (symbol op) wd x y)
+        neg? (fn [e] (list 'cmp "lt" "i64" e '(i 0)))
+        half (.shiftLeft BigInteger/ONE (int (dec wd)))]
+    (case (str sg op)
+      "uadd" (if (= *eh-mutant* :sat-wraps) r (list 'if (list 'cmp "lt" (ct wd) r x) (list 'i (wrap-int -1 wd)) r))
+      "usub" (list 'if (list 'cmp "lt" (ct wd) x y) '(i 0) r)
+      (let [ovf (neg? (if (= op "add")
+                        (list 'bin "and" "i64" (list 'bin "xor" "i64" (sx wd x) (sx wd r)) (list 'bin "xor" "i64" (sx wd y) (sx wd r)))
+                        (list 'bin "and" "i64" (list 'bin "xor" "i64" (sx wd x) (sx wd y)) (list 'bin "xor" "i64" (sx wd x) (sx wd r)))))]
+        (list 'if ovf
+              (list 'if (neg? (sx wd x)) (list 'i (wrap-int (.negate half) wd)) (list 'i (wrap-int (.subtract half BigInteger/ONE) wd)))
+              r)))))
 
 (defn- vector-intrinsic
   "An intrinsic on vectors (LL5's): llvm.vector.reduce.OP folded over the lanes in order, llvm.experimental.cttz.elts the
@@ -1067,19 +1090,8 @@
       ;; queue 867: the saturating add and sub (LangRef's "Saturation Arithmetic Intrinsics", the lowering's LL6): the wrapped
       ;; result, or the bound the exact one passed (unsigned: the maximum for add, 0 for sub; signed: by the first operand's sign)
       (re-matches #"llvm\.([su])(add|sub)\.sat\.i[0-9]+" nm)
-      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub)\..*" nm) wd (long (w 0)) x (a 0) y (a 1)
-            r (int-binop (symbol op) wd x y)
-            neg? (fn [e] (list 'cmp "lt" "i64" e '(i 0)))
-            half (.shiftLeft BigInteger/ONE (int (dec wd)))]
-        [:value (case (str sg op)
-                  "uadd" (if (= *eh-mutant* :sat-wraps) r (list 'if (list 'cmp "lt" (ct wd) r x) (list 'i (wrap-int -1 wd)) r))
-                  "usub" (list 'if (list 'cmp "lt" (ct wd) x y) '(i 0) r)
-                  (let [ovf (neg? (if (= op "add")
-                                    (list 'bin "and" "i64" (list 'bin "xor" "i64" (sx wd x) (sx wd r)) (list 'bin "xor" "i64" (sx wd y) (sx wd r)))
-                                    (list 'bin "and" "i64" (list 'bin "xor" "i64" (sx wd x) (sx wd y)) (list 'bin "xor" "i64" (sx wd x) (sx wd r)))))]
-                    (list 'if ovf
-                          (list 'if (neg? (sx wd x)) (list 'i (wrap-int (.negate half) wd)) (list 'i (wrap-int (.subtract half BigInteger/ONE) wd)))
-                          r)))])
+      (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub)\..*" nm)]
+        [:value (sat-node sg op (long (w 0)) (a 0) (a 1))])
       (re-matches #"llvm\.([su])(add|sub|mul)\.with\.overflow\.i[0-9]+" nm)
       (let [[_ sg op] (re-matches #"llvm\.([su])(add|sub|mul)\..*" nm) wd (long (w 0)) x (a 0) y (a 1)
             _ (when (> wd 64) (no :wide nm))
@@ -1279,7 +1291,7 @@
                         (vec (concat pa pb (for [i (lanes t)]
                                              (put 'i1 i (if (= h 'icmp) (icmp-node (last fl) et (get t an i) (get t bn i))
                                                             (fcmp-node (last fl) et (get t an i) (get t bn i))))))))))
-      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr addrspacecast)
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr addrspacecast)
       (let [[t1 v t2] args]
         (when (vt? t1)
           (let [[pa an] (vec-src v t1) e1 (vec-et t1) e2 (vec-et t2)]
@@ -1349,6 +1361,27 @@
                           (conj pa (list 'x (list 'ei (list 'st "u64" (list 'fp tmp) (packed-bits t an))))
                                 (list 'x (list 'ei (list 'copy p (list 'fp tmp) nb)))))
                         :else (no :vector "a store of " (pr-str t))))))
+      ;; llvm-direct-real-1223: the saturating add and sub of a vector (zlib's slide_hash at -O2: llvm.usub.sat.v8i32), lane by lane
+      call (let [[_ _ callee cargs] x
+                 gn (when (global-ref? callee) (gname callee))
+                 m (when gn (re-matches #"llvm\.([su])(add|sub)\.sat\.v[0-9]+i[0-9]+" gn))]
+             (when (and m (vt? rt))
+               (let [[[t & ma] [_ & mb]] cargs et (vec-et t) w (int-bits et)
+                     _ (when-not (and w (<= (long w) 64)) (no :vector gn))
+                     [pa an] (vec-src (last ma) t) [pb bn] (vec-src (last mb) t)]
+                 (vec (concat pa pb (for [i (lanes t)] (put et i (sat-node (nth m 1) (nth m 2) w (get t an i) (get t bn i)))))))))
+      ;; llvm-direct-real-1223: a vector base or index (Lua's varinfo at -O2, a constant <16 x i64>), an address a lane: a vector
+      ;; operand's lane i, a scalar one each lane's
+      getelementptr (when (vt? rt)
+                      (let [[sty base & idxs] args is (take-while vector? idxs)
+                            src (fn [[t & m]] (if (vt? t) (let [[p a] (vec-src (last m) t)] [p [t a]]) [[] nil]))
+                            [pbase vbase] (src base) srcs (map src is)
+                            lane-of (fn [[t & m] [_ a] i] (if (vt? t) {:node (get t a i)} (last m)))]
+                        (vec (concat pbase (mapcat first srcs)
+                                     (for [i (lanes rt)]
+                                       (let [b (if vbase (get (first base) (second vbase) i) (tval base))
+                                             [c terms] (gep-parts sty (map (fn [[t & m :as ix] s] [(if (vt? t) (vec-et t) t) (lane-of ix (second s) i)]) is srcs) false)]
+                                         (put 'ptr i (gep-node b c terms))))))))
       nil)))
 
 
@@ -1482,7 +1515,7 @@
                    :else (no :type h " on " t)))
       icmp (let [[t a b] args] (cls t) (setv (icmp-node (last fl) t (opnd a t) (opnd b t))))
       fcmp (let [[t a b] args] (when-not (or (= t 'x86_fp80) (= :f (cls t))) (no :type h " on " t)) (setv (fcmp-node (last fl) t (opnd a t) (opnd b t))))
-      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast)
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr bitcast addrspacecast)
       (let [[t1 v t2] args] (cls t1) (cls t2) (setv (cast-node h t1 (opnd v t1) t2)))
       alloca (let [[t] args [s a] (size-align t)
                    ;; a place va_start or va_copy writes (queue 867, the lowering's small-tails): at least x86-64's va_list, 24 bytes
@@ -1622,8 +1655,11 @@
     (case h
       (add sub mul udiv sdiv urem srem shl lshr ashr and or xor fadd fsub fmul fdiv frem fneg) (first args)
       (icmp fcmp) (if (vec-t? (first args)) (list 'vector (vec-n (first args)) 'i1) 'i1)
-      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint inttoptr bitcast addrspacecast) (nth args 2)
-      (alloca getelementptr) 'ptr
+      (trunc zext sext fptrunc fpext fptoui fptosi uitofp sitofp ptrtoint ptrtoaddr inttoptr bitcast addrspacecast) (nth args 2)
+      alloca 'ptr
+      ;; a vector index or base makes a vector of addresses (llvm-direct-real-1223: Lua's varinfo at -O2)
+      getelementptr (let [[_ base & idxs] args v (some #(when (and (vector? %) (vec-t? (first %))) (first %)) (cons base idxs))]
+                      (if v (list 'vector (vec-n v) 'ptr) 'ptr))
       load (second x)
       phi (first args)
       select (first (nth args 1))
