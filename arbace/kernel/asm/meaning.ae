@@ -44,15 +44,37 @@
   "The integer V as type T holds it, a 64-bit number (u64's upper half negative, as a register's bits are); of 128 bits, its bits, not negative,
   as a u128 cell holds them (§47.8: casp's compare took the lower 64 here)."
   [t v]
-  (let [[w s] (types t) m (.shiftLeft BigInteger/ONE (int w)) v (.mod (biginteger v) m)]
-    (if (= 128 (long w)) v (.longValue ^BigInteger (if (and s (.testBit v (dec (int w)))) (.subtract v m) v)))))
+  (let [[w s] (types t)]
+    (if (and (instance? Long v) (<= (long w) 64))
+      (let [v (long v) k (- 64 (long w))]
+        (cond (zero? k) v s (bit-shift-right (bit-shift-left v k) k) :else (unsigned-bit-shift-right (bit-shift-left v k) k)))
+      (let [m (.shiftLeft BigInteger/ONE (int w)) v (.mod (biginteger v) m)]
+        (if (= 128 (long w)) v (.longValue ^BigInteger (if (and s (.testBit v (dec (int w)))) (.subtract v m) v)))))))
 (defn- exact "V as the number T means by it." ^BigInteger [t v]
   (let [[w s] (types t) n (biginteger (norm t v))]
     (cond (and (not s) (= w 64) (neg? (.signum n))) (.add n (.shiftLeft BigInteger/ONE 64))
           (and s (= w 128) (.testBit n 127)) (.subtract n (.shiftLeft BigInteger/ONE 128))
           :else n)))
 
-(defn- fold [w t args]
+(defn- fold-longs
+  "`fold` of W for 64-bit numbers A and B (nil: W takes one), in 64-bit arithmetic: a result's low bits are its operands' low bits' alone, an
+  order is that of the numbers T means. nil for the words left to `fold`, and a shift by the width or more."
+  [w t a b]
+  (let [a (long a) [bits s] (types t) bits (long bits)]
+    (if (nil? b)
+      (case w cv (norm t a) not (norm t (bit-not a)) neg (norm t (unchecked-negate a)) nil)
+      (let [b (long b) order (fn [] (let [a (long (norm t a)) b (long (norm t b))] (if (and (= bits 64) (not s)) (Long/compareUnsigned a b) (Long/compare a b))))
+            bit (fn [x] (if x 1 0))]
+        (case w
+          add (norm t (unchecked-add a b)) sub (norm t (unchecked-subtract a b)) mul (norm t (unchecked-multiply a b))
+          and (norm t (bit-and a b)) or (norm t (bit-or a b)) xor (norm t (bit-xor a b))
+          shl (when (and (< -1 b) (< b bits)) (norm t (bit-shift-left a b)))
+          shr (when (and (< -1 b) (< b bits)) (norm t (if s (bit-shift-right (long (norm t a)) b) (unsigned-bit-shift-right (long (norm t a)) b))))
+          eq (bit (= (norm t a) (norm t b))) ne (bit (not= (norm t a) (norm t b)))
+          lt (bit (neg? (long (order)))) le (bit (not (pos? (long (order))))) gt (bit (pos? (long (order)))) ge (bit (not (neg? (long (order)))))
+          nil)))))
+
+(defn- fold* [w t args]
   (when (and (every? integer? args) (< (long (first (types t))) 128))
     (let [[^BigInteger a ^BigInteger b] (map #(exact t %) args) bit (fn [x] (if x 1 0))
           n (fn [^BigInteger x]
@@ -69,6 +91,10 @@
         ctz (min (long (first (types t))) (let [z (.getLowestSetBit a)] (if (neg? z) 64 z)))
         cv (norm t a) eq (bit (= a b)) ne (bit (not= a b)) lt (bit (neg? (.compareTo a b)))
         le (bit (not (pos? (.compareTo a b)))) gt (bit (pos? (.compareTo a b))) ge (bit (not (neg? (.compareTo a b)))) nil))))
+
+(defn- fold [w t [a b & more :as args]]
+  (or (when (and (instance? Long a) (or (nil? b) (instance? Long b)) (nil? more) (< (long (first (types t))) 128)) (fold-longs w t a b))
+      (fold* w t args)))
 
 ;; ---------------------------------------------------------------------------------------------------------------
 ;; the table
@@ -446,16 +472,25 @@
 
 (defn- fetch "The bytes at P, of the byte map :bytes where the state has one, else the whole word of :mem." [st t p]
   (if-let [m (:bytes st)]
-    (let [w (long (first (types t)))
+    (if (< (long (first (types t))) 128)
+     (let [m m p (long p)]
+       (loop [i (dec (quot (long (first (types t))) 8)) v 0]
+         (if (neg? i)
+           (if (= t 'u64) v (norm t v))
+           (recur (dec i) (bit-or (bit-shift-left v 8) (long (or (get m (+ p i)) (refuse :run "no byte at " (+ p i)))))))))
+    (let [w 128
           v (reduce (fn [^BigInteger v i] (.or (.shiftLeft v 8) (biginteger (or (get m (+ (long p) (long i))) (refuse :run "no byte at " (+ (long p) (long i)))))))
                     BigInteger/ZERO (range (dec (quot w 8)) -1 -1))]
-      (if (= w 128) v (norm t v)))
+      v))
     (get-in st [:mem p])))
 (defn- store "V written there." [st t p v]
-  (if (:bytes st)
+  (if-let [m (:bytes st)]
+    (if (instance? Long v)
+     (let [n (quot (long (first (types t))) 8) p (long p) v (long v)]
+       (assoc st :bytes (loop [i 0 m m] (if (= i n) m (recur (inc i) (assoc m (+ p i) (bit-and 255 (bit-shift-right v (min 63 (* 8 i))))))))))
     (let [v (biginteger v)]
       (reduce (fn [st i] (assoc-in st [:bytes (+ (long p) (long i))] (.intValue (.and (.shiftRight v (int (* 8 (long i)))) (biginteger 255)))))
-              st (range (quot (long (first (types t))) 8))))
+              st (range (quot (long (first (types t))) 8)))))
     (assoc-in st [:mem p] (norm t v))))
 
 (def ^:private reservation-block
