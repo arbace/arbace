@@ -19997,8 +19997,9 @@ these. A whole j2g run was not made.
 | emit, `--small` | 1-60 | 59 | 59 | the build failed first: operations of constants |
 | emit, `--small` | 61-140 | 76 | 76 | 4 bodies first left to j2g by an exception of the emitter; none after |
 | emit, `--small` | 141-220 | 78 | 78 | no body left to j2g |
+| j2g, emit with the JDK | 1001-1040, `--families collections` | 40 | 40 on each | one program and build, 22 minutes; gc's compiler held 11.4 GB |
 
-The refusals, by class: `read`, 1 of the 821 programs read (seed 160: a cycle in the reader's inference, cured since); `class`,
+The refusals, by class: `read`, 1 of the 861 programs read (seed 160: a cycle in the reader's inference, cured since); `class`,
 3 of 51, `a typeSwitch label [:dynamic N]` of `core.jvm-eval`: a record pattern's component of a primitive type under a guard, whose
 label javac writes as the dynamic constant `ConstantBootstraps.primitiveClass`; the reader's own probes met `a lean on javac's
 choice` for a switch expression that is the argument of an overloaded method. `StackOverflowError` is not compared: Go's program ends there (J2G-SPEC's V1), and the generator
