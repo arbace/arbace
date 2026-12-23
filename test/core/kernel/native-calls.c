@@ -4,7 +4,7 @@
    to its probe row, and its controls (emit --smem-fcvt, --plan-swap) each rejected by the judge.
    - fbits: a float parameter in memory (its address taken), called natively with NaNs, quiet and signaling, of both signs:
      ci's storeArg rounds the double to a float by crt's F64ToF32, which keeps a NaN's sign and the payload's top 23 bits, a
-     signaling one signaling (before native-calls-1223 each such call was its step);
+     signaling one signaling when those 23 bits are not all zero, else quiet 0x400000 (before native-calls-1223 each such call was its step);
    - twice, thrice: calls through a table of pointers, each target's first call its step (its first entry, which Go checks);
    - other: a function called through a pointer of another type (a double one as a long one), which no candidate takes: the
      call's step, as the evaluator runs it;

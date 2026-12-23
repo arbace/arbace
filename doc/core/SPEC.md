@@ -35635,7 +35635,9 @@ bench has 1.7 million such steps.
 (a) **A NaN argument to a float parameter in memory.** This is ci's storeArg, for a parameter whose address the callee takes.
 `scalar-arg!` used to send an image's NaN to the slow path, so the whole call was the evaluator's step. In add-f32 that made 73
 steps of printF32 and 73 entries of neg_nan32. Cured (ba32b6cac6): the double is narrowed by crt's F64ToF32 bits, as an
-executable always did (`f32-move!`, `f32-conv!`), and a signaling NaN stays signaling.
+executable always did (`f32-move!`, `f32-conv!`). A signaling NaN stays signaling when its payload's top 23 bits are not all
+zero; else it is crt's quiet 0x400000 (measured by the review on arm64, natively as on the evaluator: 0x7ff0000000000001 gives
+0x7fc00000, 0xfff0000010000000 gives 0xffc00000, 0x7ff4000020000000 gives 0x7fa00001).
 - Row native-calls: its 21 calls of fbits.
 - Control --smem-fcvt: line fbits.
 - The template judge's case "call of a scalar in memory f32" may no longer ask for the step.
@@ -35656,10 +35658,20 @@ What it costs in resident memory (arm64, 18:32 UTC, two runs each, peak RSS by `
 | wasm-flat-more | 147 and 143 MB | 147 and 172 MB |
 
 The 1<<20 runs used a flatrun built from the same printed Go with arenaWords 1<<20 alone. The evaluator's frames, which past the
-old arena carried every further call, cost far more than native frames. The arena's own pages count only when written, so a
-program that never recurses deeply pays nothing for the larger arena in resident memory, only 120 MiB more of address space (a
-run under `ulimit -v` sees it). The most it can take is its whole 128 MiB, when MaxDepth's
-frames all have 64 words.
+old arena carried every further call, cost far more than native frames.
+
+The arena itself (the review's NC1, cured in this branch). As a slice of Go's heap, as first built, it counted as live heap: the
+collector's goal doubled past it, and a run whose steps make garbage kept up to the arena's size of it resident, though the
+arena's own pages were never written. native-churn (one native call, then 400,000 calls through a pointer of another type, each
+the evaluator's step), arm64, 20:04 UTC: 141,100, 143,164 and 141,112 KB natively, against 31,936 and 44,532 KB on the evaluator;
+the review measured 36,588 to 49,220 KB with the arena of 1<<20 words. Now the arena is an anonymous mapping outside Go's heap
+(`mapArena`, MAP_NORESERVE, a guard page of no access below and above it), which the collector neither counts nor scans (its
+words hold no Go pointer). The guard pages are a second bound only: each native call asks for its frame's room below the
+arena's end before it writes it, and an activation starts at least 4096 words below it. native-churn at 20:11 UTC: 26,104, 40,660 and 34,536 KB natively; native-deep 80,152 and 80,472 KB, as
+before. A program that never recurses deeply now pays nothing for it in resident memory, only 128 MiB more of address space; when
+the kernel refuses the mapping, the arena is the old 8 MiB of Go's heap (`arenaSmall`). It is the main thread's alone, mapped
+once and never unmapped: no native call runs once a second thread exists. The row: native-churn's peak resident under 80 MB.
+The most the arena can take is its whole 128 MiB, when MaxDepth's frames all have 64 words.
 
 (c) **What remains: the kinds a native call does not take.** For each, what adding it would cost:
 
