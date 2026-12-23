@@ -73,6 +73,15 @@ noverb() { # WHAT ARG...
   else bad "$what: status $st, $([ -e "$T/ran" ] && echo "$(wc -l < "$T/ran") tools run" || echo "no tool run"): $(head -c 200 "$T/out")"; fi
 }
 noverb "no verb"; noverb "an empty verb" ""; noverb "an unknown verb" zz-none
+# c2r-idiom's options without their value (rv-k2-idiom-2's L2): its usage line, status 2, no tool run (not `$2: unbound`)
+usage() { # ARG...
+  local st; rm -f "$T/ran"
+  ARBACE_HOST_EXE=$T/host REPR_MLIR_SRC=$T/none bash "$F/bin/core-kernel" c2r-idiom "$@" > "$T/out" 2>&1
+  st=$?
+  if [ $st = 2 ] && [ ! -e "$T/ran" ] && grep -q '^core-kernel c2r-idiom: \[--record' "$T/out"; then ok "c2r-idiom $*: the usage line, status 2"
+  else bad "c2r-idiom $*: status $st: $(head -c 200 "$T/out")"; fi
+}
+usage --jobs; usage --only; usage --accept; usage --record --accept; usage --jobs 2 --only
 rm -f "$T/ran"; ARBACE_HOST_EXE=$T/host REPR_MLIR_SRC=$T/none bash "$F/bin/core-kernel" all > "$T/out" 2>&1
 [ "$(wc -l 2>&1 < "$T/ran")" = 4 ] && ok "all runs the whole check's tools (4 on the stub, MLIR's sources absent)" || bad "all: $(cat "$T/ran" "$T/out" 2>&1 | head -5)"
 

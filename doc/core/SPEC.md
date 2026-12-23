@@ -4666,14 +4666,19 @@ no finding, `ui_field`, `ui_direct` a finding); `&raw mut` under a union member 
 `raw_u_field`, `raw_u_nested_index`: each an unsafe operation, no finding); a block holding only a method of unknown safety (`o.unwrap_unchecked()`) or a primitive's unchecked
 one (no finding), and one holding only a primitive's safe one (a finding). rustc's own probes, copied unchanged with rustc 1.99.1's answers
 beside them (§15.6.1): `rustc-raw.rs`, `rustc-more.rs`, `rustc-union-index-write.rs` (through `u: &mut U`), `rustc-q.rs`,
-`rustc-q-bare.rs` (the same operations in a block and in none), `rustc-q-refs.rs` (static_mut_refs). The review's hand counts
+`rustc-q-bare.rs` (the same operations in a block and in none), `rustc-q-refs.rs` (static_mut_refs), and the second read's
+`rustc-raw-deref-operand.rs` (`&raw mut *E` with a block or a method call as E: an unnecessary block each, rustc 1.99.1 in
+editions 2021 and 2024, main's run 2026-12-23; the record's 14 such blocks). `core.rs`: core's unsafe paths (`ptr::read`,
+`ptr::write_volatile`, `mem::transmute::<..>`, each an unsafe operation) and a safe one (`ptr::null_mut`, its block unused),
+which c2r's texts call none of (the second read's M3). The review's hand counts
 `rv-mine.rs` and `rv-mine2.rs`, copied unchanged, the round's rulings applied and named. `text.rs`: rows read from text
 (an `extern "C" fn`, `bool`'s same-cast, field names, `p as *mut [u8; 8]`, a function pointer's cast, `(0) as *mut T`, a unit
 call, a variadic parameter, `-1` and `-1i32`, two shadowing patterns). `shapes.rs`: a shape each for the review's F4 (a bare
 operation, rung U, c2r's `(&raw mut S).write((&raw const S).read()..)`, a match arm's and an unsafe block's tail return,
 `&mut S`, a `safe fn` callee, a raw static, a labelled `loop { match }` with no `continue`, an untyped and a typed cast, two
-used blocks in an empty one). The verb counts them first; every count must agree (426), the reader's check must name a
-planted record, and each of 41 mutants (`*fault*`) must fail a row:
+used blocks in an empty one). The verb counts them first; every count must agree (471), the reader's check must name a
+planted record, and the judge's and the two paths' controls (below) must hold on the fixtures taken as programs; each of 44
+mutants (`*fault*`) must fail a row or one of those controls:
 - the first rounds' sixteen: a chain counted once, an unsafe fn's body counted inside unsafe, the receiver's type not carried
   through `wrapping_add`, a typed receiver's method taken as safe, a static mut's use not an unsafe operation, a union's
   member read none, an index under a written union member no read, a projection under `&raw`'s union member no read, `asm!`
@@ -4685,7 +4690,10 @@ planted record, and each of 41 mutants (`*fault*`) must fail a row:
   inverse: its innermost credit is now the rule), a tail through `unsafe` never;
 - this round's thirteen: no plain pass, no reference peeled, a unit call untyped, no variadic parameter, `addr_of!` a value,
   an extern static safe, a raw `swap` safe, `add` untyped, `next_arg` unknown, the own `impl`'s methods unknown,
-  static-mut-ref through an index, no autoref finding, the patterns' names unbound.
+  static-mut-ref through an index, no autoref finding, the patterns' names unbound;
+- the second read's three (rv-k2-idiom-2, M1-M3: mA, mB, mC): `unsafe-fns` dropped from the judge's keys (caught by the
+  per-key control), the two paths compared on `ops` alone (caught by the two paths' control), core's unsafe paths none
+  (caught by `core.rs`). The reader's mA, mB, mC and mD, applied literally to the file, each fail the fixtures' run too.
 
 **The verb and its record** (IDM-D1). `bin/core-kernel c2r-idiom [--record [--accept ID]...] [--only LIST] [--jobs N]`
 (`bin/lib/core/c2r-idiom`):
@@ -4706,8 +4714,15 @@ new record** (`--record`), not failing. `--record` writes nothing when the fixtu
 slice that raises a count on purpose makes the record again in its own commit and says why. `--only LIST` judges its
 programs alone against the record and says so; with `--record` it writes their lines alone, the record's others kept and
 its sums made again, so a slice that moves only its own programs remakes only their lines. The judge's controls, each a record planted against the
-run: one operation inside unsafe fewer fails, one more asks; a raw part risen under the same sum fails; a lint rule risen
-under the same total fails; ok to error, ok to not-yet, a program missing each fail by name; a part of one program passes.
+run: each ruled unsafe count (the sixteen above, written in the control apart from the judge's list, so a key dropped from
+the list fails by name; the second read's M1) risen alone fails naming it, and five counts no rule judges (operations,
+casts, locals, parameters, functions) risen alone ask; one operation inside unsafe fewer fails, one more asks; a raw part
+risen under the same sum fails; a lint rule risen under the same total fails; ok to error, ok to not-yet, a program missing
+each fail by name; a program recorded as an error (with `--accept ID`) and the same error now passes (the second read's
+L1); a part of one program passes. The two paths' control plants every count of a function (a number one more, the rung
+another, a lint rule one more) and the statics, each alone, and each must be named (M2). The controls run in the verb's
+run on its programs and in the fixtures' check on the fixtures as programs. An option without its value prints the
+usage line with status 2 (L2; rows of `test/gate/core-kernel-help-test.bash`).
 
 **Measured** (the record's run, 2026-12-23 03:18 UTC, c2r at main 84344c22b0, the review's round built): 172 programs, 125
 translated, every one equal on both paths; 1,314 functions (659 c2r's helpers); shown rungs S/V/U/D 132/419/94/10, decided
