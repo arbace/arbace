@@ -2254,7 +2254,15 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Rust:** the front end assembles the candidates of a method as rustc's probe does: the traits in scope, a bound's or an object's own trait at its step, several bounds of one trait kept until the arguments decide, impls whose where clauses fail left out, std's private and unstable items hidden (`std_hidden.ae`, generated from the pinned rustc's metadata and bound to the interface it was made with). Two non-authors' readings, their findings cured; the known limits are named one by one in SPEC §15.5.
 - **Judged on the branches:** the scoped rows of the three processors, 0 failed; Rust's essential, its core files and the compile checks, 0 failed.
 
-## 2026-12-23 17:44 UTC: Class files whose exception table has no nesting run on the core (class-kept-1223)
+## 2026-12-23 17:50 UTC: x87's stack at a call through a register; the C runtime answers as Linux or refuses by name (crs23-x87-indirect-1223, crt-silent-1223)
+
+- **x87 (amd64 machine code):** at a call through a register the x87 stack must be empty, as the calling convention has it, else the program traps by name. Before, one such call after a function whose end isn't known made every function in a table of pointers ask for each of the eight registers at every operation. A non-author measured two programs' texts: 400,859 to 265,499 bytes and 475,794 to 392,970. Two right programs written by hand trap by it, named in the SPEC. Built as recommended (CRS23-A7-X18), not ruled by the user.
+- **A system call's first argument** is asked for before the result takes its register: `mach-arm64-sigpending` with its control `:args-after`.
+- **crt, C's runtime,** read against Linux and gcc's runs for calls answered silently wrong. Now as Linux or refused by name: the limits (a child's too; the stack's soft limit may be raised up to the hard one, our own call bound staying a named limit), the processor clocks, `MADV_DONTNEED`, `SIGCHLD` and its codes, `wait` among threads, a handler's process id, and `FIONREAD` with the four bytes it writes. Ten new programs, each with gcc 15.2's record and a mutant.
+- **A table of machine-code programs is refused as it is read** when a control stands on a program outside its `:sample`: such a control's program was never built, so it could only fail. Main at 675f69938d had 10 on amd64, 2 on arm64 and 1 on riscv64. Every run plants one in its own table and must see it refused.
+- **At the joined head:** ci-run whole, 186 of 186 interpreted and 186 compiled; the rows of the joined branches on amd64 (52 judged) and arm64's judged by record here (57), 0 failed. Two arm64 rows new in the sample are owed on an arm64 processor.
+
+## 2026-12-23 17:54 UTC: Class files whose exception table has no nesting run on the core (class-kept-1223)
 
 - **What was missing:** 469 of round 1's random class programs had a method kept as repr/jvm's forms, not lowered, because two of its handlers' ranges cross or an outer row stands before an inner one. The JDK's own tests and other compilers write such tables; javac doesn't.
 - **What is done now:** the code is cut at every row's start and end, and each interval holds every row that covers it in the table's order, which is the order HotSpot searches (JVMS 2.10). An instruction is lowered once; only rows are copied. A table that nests keeps its form, so javac's units don't move. SPEC §55.
@@ -2263,7 +2271,7 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Mutants:** the tables kept again, an interval holding its first row alone, and an interval's rows in reverse. The kept run doesn't see the second in two of its three programs; A4's own check does.
 - **Read by two non-authors**, their findings cured. Judged on the branch: jvm-sample 267, 0 failed; the kept run; one compile check, 58 sources, 0 failed.
 
-## 2026-12-23 17:44 UTC: Random programs of the flat dialect written as itself; C's options that move a layout; stale classes retired (flat-diff-1223, crops-silent-2-1223)
+## 2026-12-23 17:54 UTC: Random programs of the flat dialect written as itself; C's options that move a layout; stale classes retired (flat-diff-1223, crops-silent-2-1223)
 
 - **flat-diff:** the other random sets reach the flat dialect only through a language's front end: 282 of its operation keys by a census. A generator writes the dialect itself, ten families: odd widths (s7, u33, s48, u63, b), wide integers, and what no front end emits. Six roads judge one another: ci, the evaluator, flatc's Go, and the native emitter off, on and by loop.
 - **Judged:** 3,000 programs by six roads on arm64; on amd64 11 sets of 20 programs by five roads, 0 differ. SPEC §54.
