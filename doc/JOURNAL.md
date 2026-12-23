@@ -2722,3 +2722,15 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Known and open, silent, for the next rounds:** C23's attribute after a pointer's star is dropped (`int * [[gnu::aligned(16)]] p;`) and after a structure's brace; a bit-field wider than int loses its own width in a result (`~s.b`); mkfifo made no file in ci in the reader's program, not looked into. A break lowered and raised in machine code keeps the mark of bytes without a value: a trap by name.
 - **Not run:** ci's whole run corpus at this head (interpreted, it passed at 4f3d4574ad), arm64's processor side.
 - Built as recommended, not ruled by the user.
+
+## 2026-12-23 23:44 UTC: C and C++ read the library headers they need at their pins, never the host's (sysroot-libraries-1223)
+
+- **The fault:** the sysroots took gmp.h, pcre2.h, fortify's headers and three kernel headers from the host's /usr/include when it had them, and left them out without a word when it did not: another host, or an `apk upgrade`, could change what a program means.
+- **Now:** 28 headers, each by its SHA-256, taken from the main checkout's store `.tmp/library-headers/`, the pinned packages or the oracle pack library-headers (7bb7b290dc). A header that is not there leaves a file in its place that says `#error` with its name, so a program that reaches it is refused by name. Under the route auto clang's recorded IR no longer stands in for such a source (status 98).
+- **Three kernel headers** of the record were no longer in any package at hand; they were made again from 7.3.10's sources and have the recorded digests.
+- **Costs once:** the C++ runtime builds again and musl's forms are read again (their keys hold the sysroot's name).
+- **Read by a non-author** twice: at 2fb1a3db14 (four silences found: a list cut short, a copy not checked, clang's IR in place of a hole, musl's copies), then the cures 743189e3f3 and cdae4f09f0: can land. 15 of 17 mutants fail the branch's test; one of the two is equal by design, the other (C's list taken out of the runtime key's hole lines) passes unseen: a row is owed.
+- **Not read by a non-author:** ce8c31fb30, which moves one line of the test. **Not run:** the C++ runtime's build, cppi check, the gate's rows.
+- The pack is on the Mac's branch oracle-packs since 22:29 (the user, 2026-12-23). Not on GitHub.
+- Licenses: no header's text is in git, only its digest and size, so LICENSE.md has no new entry; the packages, versions and licenses are in the first lines of test/c/records/library-headers.tsv (gmp-dev 6.3.0-r4, pcre2-dev 10.49-r0, fortify-headers 3.0.2-r0, linux-headers).
+- Built as recommended, not ruled by the user.
