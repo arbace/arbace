@@ -203,9 +203,10 @@
       seen)))
 
 (defn- functions
-  "{:entries #{ADDRESS} :bodies {ENTRY #{ADDRESS}} :indirect BOOLEAN}: from the roots, every function called; when a call or a jump goes through a
-  register, one from every symbol of the code and each of its :places besides, but for the assembler's own (.L...) and for the cases of a function's
-  own switch (a jump's :local): a jump to a place that is none traps. ENTRIES: where a jump is a call that does not come back."
+  "{:entries #{ADDRESS} :bodies {ENTRY #{ADDRESS}} :indirect BOOLEAN :candidates #{ENTRY}}: from the roots, every function called; when a call or
+  a jump goes through a register, one from each address the program takes (:candidates, CRS23 rows-arm64): its :places, and every symbol of the
+  code that a number in its statements names (adr; adrp and add, folded; lea), but for the assembler's own (.L...) and for the cases of a
+  function's own switch (a jump's :local): a jump to a place that is none traps, and an address taken that no number shows is such a place. ENTRIES: where a jump is a call that does not come back."
   [insn {:keys [insns names places] :as code} roots]
   (let [step (fn [entries starts]
                (loop [entries entries bodies {} todo (vec starts)]
@@ -222,12 +223,16 @@
         [es bs] (settle roots)
         through? (fn [a] (let [[w x] (:end (insn a))] (and ('#{goto call} w) (not (integer? x)))))]
     (if (some through? (mapcat val bs))
-      (let [named (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a)]
-        ;; a case that were an entry too would have a copy of all it reaches
-        (loop [cases #{}]
-          (let [[es bs] (settle (into (into (set roots) (filter #(and (insns %) (not (cases %)))) places) named))
-                found (into cases (mapcat #(:local (insn %))) (mapcat val bs))]
-            (if (or (= cases found) (= *mutant* :cases-copied)) {:entries es :bodies bs :indirect true} (recur found)))))
+      (let [named (set (for [[a n] names :when (and (insns a) (not (str/starts-with? n ".L")))] a))]
+        ;; a case that were an entry too would have a copy of all it reaches; the addresses taken grow with the bodies found
+        (loop [cases #{} taken (case *mutant* :any-all-named (into (set places) named) :places-untaken #{} (set places))]
+          (let [cands (set (filter #(and (insns %) (not (cases %))) taken))
+                [es bs] (settle (into (set roots) cands))
+                found (into cases (mapcat #(:local (insn %))) (mapcat val bs))
+                taken' (into taken (for [[_ b] bs a b s (:ss (insn a)) n (tree s) :when (and (integer? n) (named n))] n))]
+            (if (and (or (= cases found) (= *mutant* :cases-copied)) (= taken taken'))
+              {:entries es :bodies bs :indirect true :candidates (set (filter #(and (bs %) (not (found %))) taken))}
+              (recur found taken')))))
       {:entries es :bodies bs :indirect false})))
 
 (defn- callee
@@ -339,7 +344,7 @@
     (loop [in {entry (into flags init)} todo [entry] out #{} read #{}]
       (if-let [a (peek todo)]
         (let [{:keys [end] :as x} (insn a) {:keys [ss]} (get flows a) u (get in a)
-              bad (set/intersection u (reduce into (if (= 'host (first end)) #{} (reads end)) (map reads ss)))
+              bad (set/intersection u (reduce into (if (= 'host (first end)) (set (:reads (second end))) (reads end)) (map reads ss)))
               _ (when (and refuse? (seq bad)) (refuse :undefined (:insn x) " at " (hex a) " reads " (str/join ", " (sort bad)) ", which may have no defined value there"))
               u (after u {} ss) [kind f] (callee fs entry end)
               ;; a callee's reads of the caller's cells, and what it may return undefined (:any the union of them all)
@@ -358,11 +363,11 @@
 
 (defn- undefined-summaries
   "What each function may return undefined (`undefined-at`), over the whole program, recursion to its fixpoint; :any, a call through a
-  register, the union over every function, each a candidate."
-  [insn {:keys [bodies] :as fs} flows sums]
+  register, the union over its candidates (`functions`), the same set its jump is compared with."
+  [insn {:keys [bodies candidates] :as fs} flows sums]
   (settled (calls-of insn fs) (into {} (for [e (cons :any (keys bodies))] [e {:undef #{} :keeps #{} :read #{}}]))
            (fn [us e] (if (= e :any)
-                        (apply merge-with into {:undef #{} :keeps #{} :read #{}} (map us (keys bodies)))
+                        (apply merge-with into {:undef #{} :keeps #{} :read #{}} (map us (filter (or candidates #{}) (keys bodies))))
                         (let [all (set (remove flag? (keys *cells*)))]
                           (let [{:keys [out read]} (undefined-at insn fs (get flows e) sums us e all false)]
                             {:undef (:out (undefined-at insn fs (get flows e) sums us e #{} false)) :keeps out :read read}))))
@@ -961,7 +966,7 @@
                                       codes
                                       (when (:indirect fs)
                                         [(list 'code at 1 0 0 0 0 ['(pi 0)]
-                                               (list 'do (conj (vec (for [e es] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))]))))
+                                               (list 'do (conj (vec (for [e es :when ((:candidates fs) e)] (list 'when (list 'cmp "eq" "u64" '(il 0) (list 'i e)) (list 'do [(list 'ret (list 'reti (list 'fa (number e))))]))))
                                                                (if (= *mutant* :any-returns) '(ret) (trap "a jump to an address that is no function's")))))])))
                :fn number :offset offset :next-fn (+ own-end (count fmas) (count softs) (if guards 2 0)) :entries es :sums sums
                :records (into (sorted-set) (for [[_ b] (:bodies fs) a b :let [i (:insn (insn a))] :when i] i))})))))))
