@@ -142,6 +142,18 @@ const arbace = async () => {
   const st = await call("fstat", 1);
   line("fstat", st.isDirectory(), st.isFile(), st.isSymbolicLink());
   line("no files", await call("fsync", 1), await call("ftruncate", 1, 0), await call("fchmod", 1, 0), await call("fchown", 1, -1, -1));
+
+  // fetch over the files beside this script; the values by hand from the Encoding standard's "UTF-8 decode" (one byte order mark
+  // left out, each maximal subpart of a malformed run one U+FFFD), which Fetch's text() and json() and File API's Blob.text() are
+  line("== the page's fetch");
+  const units = (s) => [...s].map((c) => c.codePointAt(0).toString(16)).join(" ");
+  // fetch-marks.bin: EF BB BF EF BB BF 78
+  line("text of two marks", units(await (await fetch("fetch-marks.bin")).text()));
+  line("a blob's text of two marks", units(await (await (await fetch("fetch-marks.bin")).blob()).text()));
+  // fetch-malformed.bin: a FF FF b E2 82 c F0 80 80 d ED A0 80 e
+  line("text of malformed bytes", units(await (await fetch("fetch-malformed.bin")).text()));
+  // fetch-json.bin: EF BB BF {"a":"  FF FF  "}
+  line("json after a mark", await (await fetch("fetch-json.bin")).json().then((v) => units(v.a), (e) => e.name));
 };
 
 (async () => {

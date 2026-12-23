@@ -45,7 +45,7 @@ The command, `bin/b2j` (the executable `B2J_EXE`, else `JVMI_EXE`, else `ARBACE_
 bin/b2j lift [-o DIR] PATH...                                   the forms, one a class on stdout; with -o a file a top-level class (below)
 bin/b2j run [--child-first] [-cp CP] [-DNAME=VALUE]... MAIN [ARG...]
 bin/b2j run [--child-first] [-cp CP] --init NS [PRE...]
-bin/b2j units [--only NAME,...]                                 the unit cases (§10)
+bin/b2j units [NAME...]                                         the unit cases (§10)
 ```
 
 A class the run needs that b2j refuses: stderr's one line `b2j: refused KIND CLASS[.METHOD]: WHY` (CLASS dotted, METHOD
@@ -102,9 +102,9 @@ Every method with code is lifted the same way; nothing recognizes javac's shapes
   (`s0_d`), a temporary `tN_K`: the kinds `i` (int, and boolean, byte, char, short), `j`, `f`, `d`, `a` (every reference,
   held as `Object`, cast at each use to the type the use's descriptor names) and `r` (a return address). Only the variables
   a method uses are declared. Parameters are `aN` (N the slot), copied into their locals.
-- **Kinds by dataflow, not frames.** The kinds at each block's entry come from b2j's own abstract interpretation to a
-  fixpoint (JVMS 4.10.2.2's, reduced to the kinds above: two references join to a reference, anything else that differs to
-  unusable), so `StackMapTable` is not read and a version-49 class without frames (jsr/ret) lifts as any other. A reference's
+- **Kinds by dataflow, not frames.** The kinds at each block's entry come from an abstract interpretation to a
+  fixpoint, repr/jvm's (arbace.repr.jvm.infer, SPEC.md §7.7; JVMS 4.10.2.2's, reduced to the kinds above: two references of two
+  classes join to a reference of a class not known, anything else that differs to unusable), so `StackMapTable` is not read and a version-49 class without frames (jsr/ret) lifts as any other. A reference's
   static type is tracked only to choose among `baload` and `bastore`'s two array types and `arraylength`'s; where it is not
   known the choice is made at run time (`instance? boolean/1`, `Array/getLength`).
 - **The stack.** Within a block an entry is an expression: a constant or a local's variable stays one until a store to that
@@ -129,8 +129,17 @@ Every method with code is lifted the same way; nothing recognizes javac's shapes
   0). A value consumed by a consumer that does not fold still stays in its variable until the variable is written again (§11).
 - **Exceptions** (§8.2): one `try` around the dispatch; its `catch` switches on the block that raised to its handlers in the
   table's order (`instance?` of each type, a catch-all last), the exception in `s0_a`, `pc` the handler's block; else rethrows.
-- **Monitors:** `arbace.lang.BytecodeCode/monitorEnter` and `monitorExit`, the loader's (its null check). Unstructured
-  locking runs as the bytecode does.
+- **Monitors** (jvm-left-1223): structured locking as HotSpot enforces it (JVMS 2.11.10 allows it; the fixture monitor-held, java
+  26's answers). A method with a `monitorenter` or `monitorexit` keeps the monitors its frame holds (`Rt$Held`, the variable
+  `b2j$held`): a `monitorexit` of a monitor the frame does not hold throws `IllegalMonitorStateException` and leaves it locked;
+  a return, its value computed, throws it when the frame holds one, at the return instruction, so the method's own handlers
+  over it see it; an exception that leaves the frame with one held is replaced by it; the held ones are released as the frame
+  goes. A synchronized method's own monitor is the forms' method's and stands in the first of the frame's slots: its code may exit
+  it, a later `monitorenter`, of any object, then takes the slot, and the method's end exits what the slot holds, refused when it is
+  empty. When the slot holds another object at the end, the method's own monitor is entered again for the forms' method to exit, where
+  the JVM has it free: a thread that holds it for ever then holds up the end. A method
+  without monitor instructions is lifted as before. A monitor entered or exited before the constructor call is refused
+  (`:ctor`: the forms' `super` cannot be inside a `try`).
 - **jsr/ret:** `jsr` pushes the number of the block after it (kind `r`); `ret` sets `pc` from its local. The return block's
   entry state is the state before the `jsr` joined with the locals at the `ret`s.
 - **Returns:** `(return x)` narrowed by the descriptor (a boolean's low bit, `unchecked-byte` and the like: JVMS 2.11.8 and
@@ -150,7 +159,7 @@ its `<init>` call becomes `(C. args)` into a temporary that replaces every copy 
 ## 4. The class
 
 - One `defclass` a class file: its flags (a member class's access from its `InnerClasses` entry), superclass, interfaces,
-  `PermittedSubclasses` (`:permits`), its fields with their flags and a static field's `ConstantValue`, its methods with
+  `PermittedSubclasses` (`^:sealed`, `:permits`: from version 61 on, the direct subtypes), its fields with their flags and a static field's `ConstantValue`, its methods with
   their flags and `Exceptions` (`:throws`), varargs (`&`), records (`^:record` with the `Record` attribute's components, the
   fields, accessors and methods all written, so the forms derive nothing).
 - **Nests.** The forms' private access is the nest's, by the top-level `defclass` (env/accessible?): a class whose outer
@@ -173,12 +182,16 @@ its `<init>` call becomes `(C. args)` into a temporary that replaces every copy 
   `Exceptions`, `MethodParameters`, RUNTIME-visible annotations of the class, its members and parameters and an annotation
   type's defaults, given to jrt as the data it decodes for an interpreted class (the format `arbace.classes.annot` writes for
   the forms' own classes): generic types, annotations, parameter names, enclosing methods and record components as the
-  loader's class of the same file answers them; the classes they name are loaded with the class.
+  loader's class of the same file answers them; the classes they name are loaded with the class. An annotation of a visible
+  attribute whose type is not RUNTIME-retained is left out, as jdk26u's AnnotationParser leaves it (the type's class file when
+  the class path has it, else reflection; A10c, doc/core/SPEC.md §49.9).
 - **invokespecial on another receiver** (javac's `access$001(o)` for `Outer.super.m()` before nestmates): a private method of
   the class itself is called on the cast receiver (the method resolved is the one selected, JVMS 6.5); a superclass's or a
   superinterface's method becomes the receiver's call of a private helper `b2j$super$N` the class gains, whose body is the
   forms' `super` call (`I/super` for an interface): invokespecial selects from the current class's superclass (ACC_SUPER),
-  as `super` does.
+  as `super` does. The class's own method that a subclass may override (jvm-left-1223; no javac writes it: a private method
+  or `invokevirtual` instead), on `this` too, is called by a private copy `b2j$own$N` of it the class gains, as the forms call
+  an overridable method by the receiver's class.
 
 ## 5. invokedynamic and dynamic constants
 
@@ -188,7 +201,7 @@ forms; any other bootstrap is refused (`:indy`, `:condy`).
 | bootstrap | lifted as |
 |---|---|
 | `StringConcatFactory.makeConcatWithConstants`, `makeConcat` | `(java-str ...)`, the recipe's constants as text, each argument by its descriptor |
-| `LambdaMetafactory.metafactory`, `altMetafactory` | `(let [c0 captured ...] (lambda FI ^R [^P p0 ...] call))`, the implementation called by its kind (static, virtual, interface, special, `new`), LambdaMetafactory's conversions (boxing, unboxing, widening, casts); altMetafactory's marker interfaces and `Serializable` as an intersection type |
+| `LambdaMetafactory.metafactory`, `altMetafactory` | `(let [c0 captured ...] (lambda FI ^R [^P p0 ...] call))`, the implementation called by its kind (static, virtual, interface, special, `new`; a special one of another class than the site's, `WrongMethodTypeException` at the call, `Rt/special`: the handle's receiver is the site's class, jvm-left-1223), LambdaMetafactory's conversions (boxing, unboxing, widening, casts); altMetafactory's marker interfaces and `Serializable` as an intersection type |
 | `ObjectMethods.bootstrap` | `toString`, `hashCode`, `equals` written out (ObjectMethods' rules: `Simple[a=1, b=2]`, `31 * h + hash`, `Float.compare`/`Double.compare`, `Objects.equals`) |
 | `SwitchBootstraps.typeSwitch`, `enumSwitch` | `arbace.jvm.b2j.Rt/typeSwitch`, `enumSwitch` (the loader's switchIndex; a primitive class label by JEP 455's exactness) |
 | `arbace/lang/KeywordInvokeSite.bootstrap` (the frozen jar) | `(RT/get x (RT/keyword ns name))` |
@@ -227,6 +240,11 @@ a class is lifted and defined when the loader is first asked for it (JVMS 5.3), 
   is loaded, b2j's own refusals never standing in for them; only the class's own rejection counts (a class the verifier
   loads that the executable cannot define, `arbace/asm/ClassTooLargeException`'s `AbstractMethodError`, is the executable's
   limit, not this class's error).
+- **Class.forName** (A10c, doc/core/SPEC.md §49.9). `forName(name)` is lifted as `forName(name, true, the caller's loader)`
+  (jdk26u's Class.forName), and both forms call `Rt/forName`: the given loader's class, else, when that loader is the caller's
+  own, the class of the loader b2j lifts with (RT.baseLoader), so a class of the class path that no class names before (a
+  name made at run time) is lifted and defined then. On an executable without the class path definer a lifted class answers
+  getClassLoader with the application loader, whose registry holds the classes defined so far alone.
 - **Names.** A file that holds another class than its name says: HotSpot's `NoClassDefFoundError` `B/B (wrong name: B49)`,
   before its supertypes are resolved. A class the path lacks never reaches the definer (`ClassNotFoundException`).
 - **The lifter's world** (`in-world`). The lifter, the forms' analyzer and interpreter are the executable's namespaces,
@@ -283,6 +301,7 @@ A refusal is `{:refused KIND :class C :method M :why S}`; a class is lifted whol
 | `:world` | a superclass of the world the Java forms cannot extend, or a superclass or interface in neither the class path nor the world (the eager path; the lazy loader throws the JVM's `NoClassDefFoundError`, §7) |
 | `:verify` | b2j's own dataflow finds what the verifier rejects (the operand stack past max_stack, jsr in a class with frames); the lazy loader's `verify!` throws the JVM's `VerifyError` first |
 | `:indy`, `:condy` | a bootstrap method the loader does not resolve, or a switch label of one; `ConstantBootstraps.invoke` of a field's handle or with a handle among its arguments |
+| `:sealed` | a sealed class on an executable whose runtime cannot record it (stage 0 since before JBS54): its `Class.isSealed` would answer false. At the definition alone: `bin/b2j lift`'s forms are sealed on every host |
 | `:invokespecial` | `invokespecial` of a method on another receiver than `this` that the class neither declares private nor inherits (§4) |
 | `:ctor` | a constructor's prologue the forms cannot hold (§3) |
 | `:uninit` | an uninitialized object used other than by its `<init>`, `putfield` before the call and copies |
@@ -373,8 +392,21 @@ its expectation predates the loader's `KeywordInvokeSite`), 1 refused, classed (
 
 - Every member class is `static` in the forms; `Modifier`s read by reflection are the `InnerClasses` flags (§4).
 - Synthetic methods are not synthetic (§4); renamed members (§4).
+- A stack trace's file is made from the class's name (`Attr.java`), not the `SourceFile` attribute's, which the loader gives since
+  jvm-left-1223 (the fixture class-attributes, its `:b2j-differs`; the loader's half owed at a build).
 - A namespace's parts come from the class path in `init-ns` (§6.4), where `bin/jvmi` takes the executable's.
 - Classes other than a namespace's answer `Class.getClassLoader` with the application loader (§6).
+- Sealed classes (jvm-left-1223; the fixture sealed, **owed at a build**: no executable of 2026-12-23 shows it whole). The
+  loader reads `PermittedSubclasses` from version 61 on and gives jrt the names (`Class.isSealed`, `getPermittedSubclasses`),
+  and a class a sealed supertype does not permit is the JVM's `IncompatibleClassChangeError` at its load; b2j takes that error
+  from the loader (`verify!`). The executables before it answer `isSealed` false for every class the loader defines, in silence. b2j
+  refuses a sealed class where the runtime cannot record it (stage 0; §8, `:sealed`). A sealed class's permitted subclasses are
+  loaded with it, where the JVM loads them at `getPermittedSubclasses`: one that b2j refuses ends the run there.
+- The nest and the member classes by reflection (jvm-left-1223; the fixture nests, its `:b2j-differs`): the lifted nest is one
+  `defclass` with member classes, so `getNestMembers` and `getDeclaredClasses` answer by name, not in the attributes' order (their
+  Javadoc gives none), a class file's below version 55 has a nest too (`getNestHost` its outermost class; the JVM reads the nest
+  attributes from version 55 on), and a member class `InnerClasses` names that no file has is left out, where the JVM throws
+  `NoClassDefFoundError`. A class whose `NestHost`'s class does not name it is its own host in both.
 - An operand popped by an instruction that does not fold it (§2) stays in its stack variable until that is written again:
   reachable, where the JVM's popped operand is not (a weak reference's referent kept so is never cleared).
 - A frame's line (jv-loader-1220; **ruled by the user**, 2026-12-21, decision 95 (a): recorded as the fixture's
@@ -391,7 +423,7 @@ its expectation predates the loader's `KeywordInvokeSite`), 1 refused, classed (
 | point | settled |
 |---|---|
 | unstructured control flow, exception ranges inside blocks | one `pc` loop over a `switch`, blocks split at every range boundary, one `try` whose `catch` dispatches on `pc` (§2) |
-| typed locals and stack without frames | b2j's own dataflow to a fixpoint over seven kinds; a variable per slot, depth and kind (§2) |
+| typed locals and stack without frames | repr/jvm's dataflow (arbace.repr.jvm.infer) to a fixpoint over the kinds; a variable per slot, depth and kind (§2) |
 | jsr/ret | return addresses are block numbers in `r` variables; the return block joins the states (§2) |
 | code before `super(...)` | the prologue lifted before the call as straight code or its own labelled loop; refused `:ctor` when the forms cannot hold it (§3) |
 | uninitialized objects | markers, never variables, replaced by the `new` object at its `<init>` (§3) |
@@ -404,3 +436,21 @@ its expectation predates the loader's `KeywordInvokeSite`), 1 refused, classed (
 | the lifter running on the vars the program rebinds | `in-world` (§6) |
 | the namespace's parts and the loading context | `jvm-load`, the defining loader (§6) |
 | memory under the cap | analyzed bodies dropped, folding, `GOMEMLIMIT` from the cap (§9) |
+
+## 13. Decisions of jvm-left-1223, not ruled
+
+Each is built as recommended; the user has ruled none.
+
+- **JVL-1. A frame that ends with monitors held.** (a) Structured locking as HotSpot has it: the monitors released, an
+  `IllegalMonitorStateException`, in the loader and in b2j (§2, "Monitors"); (b) as before, the monitor kept and the return
+  normal, which JVMS 2.11.10 permits. Evidence: java 26's answers in the seventeen arms of the fixture monitor-held. Recommended and
+  built: (a), so that a program sees one behaviour on the JVM and here.
+- **JVL-2. A method handle of kind 7 and `invokespecial` of the class's own overridable method.** (a) The JVM's rule at the call
+  (a receiver that is no instance of the caller's class is a `WrongMethodTypeException`; the class's own method by a private copy,
+  `b2j$own$N`, §4, §5); (b) refused by name. Evidence: the fixture lambda-special's ten arms on java 26. Recommended and built: (a).
+- **JVL-3. The nest by reflection.** (a) The loader answers from `NestHost`, `NestMembers` and `InnerClasses` as the JVM; b2j,
+  whose nest is one `defclass`, differs where §11 says; (b) b2j's lift keeps the attributes beside the forms and jrt reads them.
+  Recommended and built: (a); (b) if a program is found that reads the order.
+- **JVL-4. A sealed class on stage 0.** (a) Refused by name (§8, `:sealed`), so that no `isSealed` is false in silence; (b)
+  defined unsealed, `isSealed` false there, as the loader's own class answers there. (b) was built first and withdrawn at the
+  review. Recommended and built: (a).

@@ -10,6 +10,70 @@
 (defclass ^:public ^:final arbace.jvm.b2j.Rt
   (constructor ^:private [this])
 
+  ;; the monitor slots of a frame (doc/jvm/B2J.md, "Monitors"; jvm-left-1223): a lifted method with monitor instructions keeps one of
+  ;; these, whose rules are arbace.lang.BytecodeAct's (its comment has them and their source in jdk26u). own: a synchronized
+  ;; method's monitor (nil for another method), in the first slot, entered and exited by the forms' method
+  (defclass ^:public ^:static ^:final Held
+    (field ^:private ^:final ^java.util.ArrayList held)
+    (field ^:private ^:final ^Object own)
+    (constructor ^:public [this own]
+      (set! (.-held this) (java.util.ArrayList.))
+      (set! (.-own this) own)
+      (when (some? own) (.add (.-held this) own)))
+
+    (method ^:public enter ^void [this o]
+      (arbace.lang.BytecodeCode/monitorEnter o)
+      (loop [^int i (unchecked-dec-int (.size held)) ^int free -1]
+        (let [x (if (< i 0) nil (.get held i))]
+          (if (or (< i 0) (identical? x o))
+              (if (< free 0) (.add held o) (.set held free o))
+              (recur (unchecked-dec-int i) (if (nil? x) i free))))))
+
+    (method ^:public exit ^void [this o]
+      (when (nil? o) (throw (NullPointerException.)))
+      (loop [^int i (unchecked-dec-int (.size held))]
+        (cond
+          (< i 0) (throw (IllegalMonitorStateException.))
+          (identical? o (.get held i)) (do (.set held i nil) (arbace.lang.BytecodeCode/monitorExit o))
+          :else (recur (unchecked-dec-int i)))))
+
+    ;; the monitors held beside the first slot of a synchronized method, exited when release; whether there was one
+    (method ^:private others ^boolean [this ^boolean release]
+      (loop [^int i (unchecked-dec-int (.size held)) ^boolean any false]
+        (if (< i (if (some? own) 1 0))
+            any
+            (let [x (.get held i)]
+              (when (and release (some? x)) (.set held i nil) (arbace.lang.BytecodeCode/monitorExit x))
+              (recur (unchecked-dec-int i) (or any (some? x)))))))
+
+    ;; a synchronized method's first slot at the end: whether it is empty. What it holds is exited, but for the method's own monitor,
+    ;; which the forms' method exits: entered again when the slot has another's or none
+    (method ^:private last ^boolean [this]
+      (let [x (.get held 0)]
+        (when (not (identical? x own))
+          (when (some? x) (arbace.lang.BytecodeCode/monitorExit x))
+          (arbace.lang.BytecodeCode/monitorEnter own)
+          (.set held 0 own))
+        (nil? x)))
+
+    ;; at a return instruction, its value computed: the first slot of a synchronized method, then the others
+    (method ^:public returning ^void [this]
+      (when (some? held)
+        (when (and (some? own) (nil? (.get held 0))) (throw (IllegalMonitorStateException.)))
+        (when (.others this false)
+          (when (some? own)
+            (let [x (.get held 0)] (.set held 0 nil) (arbace.lang.BytecodeCode/monitorExit x)))
+          (throw (IllegalMonitorStateException.)))
+        (when (some? own) (.last this))))
+
+    ;; what leaves the frame when e does
+    (method ^:public leaving ^Throwable [this ^Throwable e]
+      (if (nil? held)
+          e
+          (let [a (.others this true)
+                b (and (some? own) (.last this))]
+            (if (or a b) (IllegalMonitorStateException.) e)))))
+
   ;; SwitchBootstraps.typeSwitch: the first label from restart that o matches (a Class o is an instance of, a String equal to
   ;; o, an Integer equal to a Character's, Byte's, Short's or Integer's value, else equals), -1 for null, the labels' count
   ;; when none
@@ -231,6 +295,31 @@
       \Z Boolean/FALSE \B (Byte/valueOf (unchecked-byte 0)) \S (Short/valueOf (unchecked-short 0))
       \C (Character/valueOf (unchecked-char 0)) \J (Long/valueOf 0) \F (Float/valueOf (unchecked-float 0))
       \D (Double/valueOf 0.0) (Integer/valueOf 0)))
+
+  ;; the call of a lambda whose implementation is an invokespecial handle of class c that names owner's method of descriptor desc
+  ;; (JVMS 5.4.3.5; the handle's receiver is c, the metafactory's owner): java 26's exception and message
+  (method ^:public ^:static special [^Class c ^Class owner ^String desc]
+    (let [mt (java.lang.invoke.MethodType/fromMethodDescriptorString desc (.getClassLoader c))
+          a (new Class/1 [c])
+          b (new Class/1 [owner])]
+      (throw (java.lang.invoke.WrongMethodTypeException.
+               (java-str "handle's method type " (.toString (.insertParameterTypes mt 0 a))
+                         " but found " (.toString (.insertParameterTypes mt 0 b)))))))
+
+  ;; Class.forName of a lifted class's code (A10c, row 10 of the leftovers; doc/jvm/B2J.md, "Loading"): forName(name) lifted as
+  ;; forName(name, true, the caller's loader) (jdk26u's Class.forName: the caller's defining loader), and forName(name, init,
+  ;; loader): the class of loader; one it does not find, when loader is caller's own, the class of the loader that lifts the
+  ;; classes (RT.baseLoader, bin/b2j run's), which defines a class of the class path no class named before. On an executable
+  ;; without the application loader's class path definer a lifted class answers getClassLoader with the application loader,
+  ;; whose registry holds the classes defined so far alone, and jrt's one-argument forName asks that registry alone.
+  (method ^:public ^:static forName ^Class [^String name ^boolean init ^ClassLoader loader ^Class caller]
+    (try
+      (Class/forName name init loader)
+      (catch ClassNotFoundException e
+        (let [b (arbace.lang.RT/baseLoader)]
+          (if (and (some? b) (not (identical? b loader)) (identical? loader (.getClassLoader caller)))
+            (Class/forName name init b)
+            (throw e))))))
 
   ;; the bootstrap's failure b2j knows when it lifts the constant (a wrong static argument count or kind, a class or member the
   ;; world lacks), thrown when the constant is resolved

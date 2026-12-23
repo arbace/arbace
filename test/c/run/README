@@ -370,9 +370,41 @@ gcc on such a host needs `-isystem $(gcc -print-file-name=include)` (874's pairs
 - thread-create-pending.c: a signal of the process sent between pthread_create and the new thread's first turn, blocked by
   every thread, stays pending in the process (the review of 52a10acebd's f5b.c: a new thread's mask is its creator's).
 - pipe-write-merge.c: a pipe's write across a fault when the pipe holds bytes (Linux merges total_len & 4095 bytes into its
-  last page first: 904), crt's known difference pipe-fault (test/c/check-known.edn; the review of 52a10acebd's pfault.c).
+  last page first: 904), with O_NONBLOCK and with a second thread too; crt gives the host's pipe_write the whole write with the
+  fault in place (the review of 52a10acebd's pfault.c).
 - sigpipe-thread.c: SIGPIPE goes to the writing thread: blocked by it, pending in it alone; not blocked, its handler on it (the
   review of 52a10acebd).
+- page-protect.c: page protections (leftovers row 53): mmap's prot and mprotect(2) kept, so a store into a PROT_READ page and
+  any access to a PROT_NONE page raise SIGSEGV with si_addr the first byte refused and si_code SEGV_ACCERR (an unmapped byte's
+  SEGV_MAPERR); a store across a writable and a read-only mapping writes nothing; mprotect of a mapping's middle page splits it;
+  a handler that cures by mprotect and returns has the access made again (rvclr-a13.c); a system call's buffer in such a page
+  answers EFAULT; mprotect's ENOMEM, and the system call's EINVAL for an address not page-aligned (musl's mprotect rounds it
+  down, glibc's does not). rvclr-adj.c's ro and none cases, where crt kept no protection (mprotect did nothing, mmap's prot
+  unread). Checks itself (gcc's run on x86-64 to confirm).
+- thread-stack-two-maps.c: a thread's stack of two adjacent mappings (pthread_attr_setstack over a 256 KiB mapping whose upper
+  half is mapped again MAP_FIXED), its frames going on from the upper into the lower, as Linux runs them; ci took the upper
+  mapping's base for the stack's end, a SIGSEGV (crt's Mem.StackLo, row 53's round). Checks itself (gcc's run on x86-64 to
+  confirm).
+- pipe-write-full.c: a write across a fault into a full pipe: EAGAIN with O_NONBLOCK; without, it waits for room as Linux's
+  pipe_write does and moves one whole page (4096) while a thread drains the pipe; crt answered EAGAIN to the blocking write,
+  its bytes lost (the review of ccdadab15a, H1; hostWriteGuard's wait). Checks itself (gcc's run on x86-64 to confirm).
+- pipe2-efault-fds.c: pipe2(2) and pipe(2) into a buffer whose second descriptor's bytes are not mapped answer EFAULT and leave
+  no descriptor open, as Linux's do_pipe2 frees both; crt kept both open (row 53's round). Checks itself (gcc's run on x86-64
+  to confirm).
+- mremap-protect.c: mremap(2) moves a mapping's protection with its pages: a PROT_READ page grown by MREMAP_MAYMOVE keeps its
+  bytes and refuses a store (SEGV_ACCERR), a PROT_NONE one so grown refuses a load; a range of two protections fails with
+  EFAULT; a shrink stays in place (the review of ccdadab15a, M1). Checks itself (gcc's run on x86-64 to confirm).
+- mprotect-edges.c: mprotect(2)'s edges by the raw system call: a length of 1 protects the whole page, 0 answers 0, a wrapping
+  end ENOMEM, an unaligned start EINVAL, PROT_SEM accepted, 0x10, 0x20, 0x100 and the GROWS bits EINVAL (the review of
+  ccdadab15a, L1 and M2). Checks itself (gcc's run on x86-64 to confirm).
+- stack-guard-handler.c: a thread's stack overflow into its guard page runs the program's SIGSEGV handler on its sigaltstack,
+  SEGV_ACCERR with si_addr in the guard, as Linux's; ci ended the program as a "stack overflow" (Mem.StackLo stopped at the
+  guard; the review of e2b2989a27, S1). Checks itself (gcc's run on x86-64 to confirm).
+- stack-guard-default.c: a thread's stack overflow into its guard page with no handler ends the program, status 139 (S1's
+  other side). Checks itself (gcc's run on x86-64 to confirm).
+- pipe-write-full-spawn.c: pipe-write-full.c's blocking write with no other thread (faultWrite's direct host write), the full
+  pipe drained by a posix_spawn child (dd): 4096, the pipe then holding them (the review of c9d8fdfc84, h3). Checks itself
+  (gcc's run on x86-64 to confirm).
 - fesetround-refused.c (c-left-3-1223): fesetround's and fesetenv's answers are the truth: 0 only when arithmetic, rint,
   nearbyint and lrint then round so (gcc's), else nonzero with the mode in force kept (ci's, CS34 (a)).
 - real-of-real.c (c-left-3-1223): __real__ of a real object as a place.

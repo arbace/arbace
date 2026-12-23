@@ -40,6 +40,8 @@
 (def ^:private NZCV 55824)
 (def ^:private TPIDR 56962)
 (def ^:private DCZID 55303)
+(def ^:private FPCR 55840)
+(def ^:private mrs-turn "MRS's system registers in turn, so that any four choices read each of the four (FPCR among them, CRS23-A8-B22)." (atom 0))
 
 (defn- enc [insn & ops] (a/encode-insn insn (vec ops) nil nil))
 (defn- words [& xs] (vec (apply concat xs)))
@@ -102,10 +104,11 @@
     (cond (re-find #"^(LD|ST)P(W|SW|S)(i|pre|post)$" insn) 8 (re-find #"^(LD|ST)P(X|D)(i|pre|post)$" insn) 16
           (re-find #"^(LD|ST)PQ" insn) 32
           (re-find #"^(LDA?|STL?)XPW$" insn) 8 (re-find #"^(LDA?|STL?)XPX$" insn) 16
+          (re-find #"^CASPA?L?W$" insn) 8 (re-find #"^CASPA?L?X$" insn) 16
           :else (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(SB|SH|SW|BB|HH|W|X|Q)(W|X)?(ui|i|pre|post|roX|roW|l)$" insn)]
                   (size s)
-                  (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(S|D)(ui|i|pre|post|roX|roW|l)$" insn)]
-                    ({"S" 4 "D" 8} s)
+                  (if-let [[_ _ s] (re-find #"^(LDR|STR|LDUR|STUR)(B|H|S|D)(ui|i|pre|post|roX|roW|l)$" insn)]
+                    ({"B" 1 "H" 2 "S" 4 "D" 8} s)
                     (size (subs insn (dec (count insn)))))))))
 
 ;; floats at their edges, as bits: zeros, ones, halves and ties, infinities, NaNs quiet and signalling of both signs with payloads, the
@@ -186,7 +189,17 @@
       ("simm7s4" "simm7s8" "simm7s16") (- (long (ni 16)) 8)
       ("uimm12s1" "uimm12s2" "uimm12s4" "uimm12s8" "uimm12s16") (ni 12)
       "VectorIndex0" 0
-      ("ro_Wextend8" "ro_Wextend16" "ro_Wextend32" "ro_Wextend64" "ro_Xextend8" "ro_Xextend16" "ro_Xextend32" "ro_Xextend64")
+      ;; the vector moves (CRS23 rows-arm64): MOVI's and MVNI's byte, its shift (by 0 or 8 of a 16-bit element, 0 to 24 of a 32-bit one,
+      ;; LSL as its amount, MSL as the shifter's 264 or 272), the lanes of a D or an S, fmov's upper half (no bits: the decoder's 0), shl's amount
+      ("imm0_255" "simdimmtype10") (ni 256)
+      ("logical_vec_shift" "logical_vec_hw_shift") (* 8 (long (ni (if (= ty "logical_vec_hw_shift") 2 4))))
+      "move_vec_shift" (pick r [264 272])
+      "VectorIndexD" (ni 2) "VectorIndexS" (ni 4) "VectorIndex1" 0
+      "vecshiftL64" (ni 64) "vecshiftL32" (ni 32)
+      ;; the fixed-point conversions' fraction bits, 1 to the integer's width
+      ("fixedpoint_recip_f32_i32" "fixedpoint_recip_f64_i32" "fixedpoint_f32_i32" "fixedpoint_f64_i32") (inc (long (ni 32)))
+      ("fixedpoint_recip_f32_i64" "fixedpoint_recip_f64_i64" "fixedpoint_f32_i64" "fixedpoint_f64_i64") (inc (long (ni 64)))
+      ("ro_Wextend8" "ro_Wextend16" "ro_Wextend32" "ro_Wextend64" "ro_Xextend8" "ro_Xextend16" "ro_Xextend32" "ro_Xextend64" "ro_Xextend128")
       (ni 4)
       "arith_extendlsl64" (bit-or 0x18 (if (.nextBoolean r) 0x20 0) (long (ni 5)))
       "barrier_op" (pick r [1 2 3 5 6 7 9 10 11 13 14 15])
@@ -197,7 +210,7 @@
       "adrlabel" (- (.nextInt r 2000000) 1000000)
       "adrplabel" (- (.nextInt r 2000000) 1000000)
       "prfop" (ni 32)
-      "mrs_sysreg_op" (pick r [NZCV TPIDR DCZID]) "msr_sysreg_op" (pick r [NZCV TPIDR])
+      "mrs_sysreg_op" (nth [NZCV TPIDR DCZID FPCR] (mod (long (swap! mrs-turn inc)) 4)) "msr_sysreg_op" (pick r [NZCV TPIDR])
       (throw (ex-info (str "no operand of the type " ty) {:asm/class :judge :none true})))))
 
 (defn- directed-int
@@ -220,6 +233,10 @@
                             (cond tie ::tie
                                   (and (nil? type) (= name "shift")) (let [kind (.nextInt r (if (re-find #"^(ADD|SUB)" insn) 3 4))] (bit-or (bit-shift-left kind 6) (long (ni width))))
                                   (and (nil? type) (= name "extend")) (bit-or (bit-shift-left (.nextInt r 8) 3) (long (ni 5)))
+                                  ;; CASP's pairs (§47.8): the first register's number, even; not X28's pair (the slot's), nor with
+                                  ;; DIRECTED the zero register's
+                                  (#{"XSeqPairsClass" "WSeqPairsClass"} (class-of type)) (pick r (if directed [0 2 4 6 8 10 12 14 16 18 20 22 24 26]
+                                                                                                    [0 2 4 6 8 10 12 14 16 18 20 22 24 26 30]))
                                   (class-of type) (pick r (if directed (vec (remove '#{XZR WZR} (registers type))) (registers type)))
                                   :else (immediate r ni insn type))))
                    {} ss)]
@@ -298,10 +315,20 @@
                    b (bit-and (- (+ (long scratch) 64 (.nextInt r 64)) (long off)) (- align))
                    rs (if index (assoc rs index (if (re-find #"roW$" insn) (bit-and 0xffffffff (long iv)) iv)) rs)]
                (when (and (not= base index) (contains? rs base))
-                 (let [s (when (re-find #"^CAS" insn) (cell-of t (get named "Rs")))]
-                   (when (and s (contains? rs s) (.nextBoolean r))
-                     ;; the compared value found in memory half the time
-                     (let [v (long (get rs s))] (dotimes [i size] (aset bs (int (+ (- (+ b (long off)) (long scratch)) i)) (unchecked-byte (bit-shift-right v (* 8 i))))))))
+                 (let [s (when (re-find #"^CAS" insn) (get named "Rs"))
+                       ;; CASP's (§47.8): Rs a number, the first of its pair, each half of the size's
+                       pair? (integer? s)
+                       halves (if pair?
+                                [[(get xs s) (quot size 2)] [(get xs (inc (long s)) 'XZR) (quot size 2)]]
+                                (when s [[(cell-of t s) size]]))
+                       ;; the compared value found in memory half the time; a pair's a third of the time, and its lower half alone a
+                       ;; third, so that a comparison of one half is seen
+                       found (when (and halves (every? #(or (and pair? (= 'XZR (first %))) (contains? rs (first %))) halves))
+                               (if pair? (case (long (.nextInt r 3)) 0 nil 1 halves (take 1 halves)) (when (.nextBoolean r) halves)))]
+                   (reduce (fn [at [c n]]
+                             (let [v (long (get rs c 0))] (dotimes [i n] (aset bs (int (+ (- (+ b (long off)) (long scratch)) (long at) i)) (unchecked-byte (bit-shift-right v (* 8 i))))))
+                             (+ (long at) (long n)))
+                           0 found))
                  (assoc rs base b)))
              (#{"BR" "BLR" "RET"} insn) (let [x (cell-of t (first ops))] (when (contains? rs x) (assoc rs x to)))
              ;; dc zva: an address in the second block of 64 bytes of the state's memory
@@ -765,10 +792,26 @@
       #(-> % (replaced "LDXRW" '[set t] '(set t (atomic-load T O b))) (replaced "LDAXRX" '[set t] '(set t (atomic-load T O b)))) nil]
      ["never-cleared" "CLREX that clears nothing: a store-exclusive after it done" ["LDXRW+clrex+STXRW" "LDXPX+clrex+STXPX"]
       #(assoc-in % [:rows "CLREX" 0 :body] []) nil]
+     ;; the 16-byte atomics (§47.8): casp's old pair into its two registers swapped, and the pair compared by its lower half alone
+     ["casp-halves" "casp's old pair into Rs and Rs+1 swapped" ["CASPX" "CASPALW"]
+      #(-> % (replaced "CASPX" '[set-xpair s] '(set-xpair s (join (lo o) (hi o))))
+             (replaced "CASPALW" '[set-wpair s] '(set-wpair s (or u64 (shr u64 o 32) (shl u64 (cv u32 o) 32))))) nil]
+     ["casp-low" "casp's pair compared by its lower half alone" ["CASPALX" "CASPW"]
+      #(-> % (replaced "CASPALX" '[let o] '(let o (cas u128 O b (if (eq u64 (lo (ld u128 b)) (lo (xpair s))) (ld u128 b) (xpair s)) (xpair t))))
+             (replaced "CASPW" '[let o] '(let o (cas u64 O b (if (eq u32 (ld u32 b) (cv u32 (wpair s))) (ld u64 b) (wpair s)) (wpair t))))) nil]
      ;; the vector registers and dc zva (§47.5)
      ["qpair" "STPQi's first register stored in place of the second's" ["STPQi"] #(replaced % "STPQi" '[st T (add u64 p n)] '(st T (add u64 p n) v)) nil]
      ["dup" "a byte put in the lower half of the vector alone" ["DUPv16i8gpr"] #(replaced % "DUPv16i8gpr" '[set d] '(set d (wide u64 b))) nil]
-     ["zva" "dc zva zeroes 32 bytes, not 64" ["SYSxt"] #(update-in % [:rows "SYSxt" 0 :body] (fn [b] (vec (drop-last 2 b)))) nil]]))
+     ["zva" "dc zva zeroes 32 bytes, not 64" ["SYSxt"] #(update-in % [:rows "SYSxt" 0 :body] (fn [b] (vec (drop-last 2 b)))) nil]
+     ;; the vector moves of libc.a (CRS23 rows-arm64): the immediate's two rules apart from the shift, a high half, a lane
+     ["msl-zeros" "MOVI's MSL shifting zeros in, as LSL" ["MOVIv2s_msl"] #(replaced % "MOVIv2s_msl" '[set d] '(set d (rep32 (shl u32 k (and u32 s 31))))) nil]
+     ["bytemask-byte" "MOVID's byte put in every byte, not each bit a byte" ["MOVID"] #(replaced % "MOVID" '[set d] '(set d (mul u64 (cv u8 k) 0x0101010101010101))) nil]
+     ["high-clears" "fmov to the upper half clearing the lower" ["FMOVXDHighr"] #(replaced % "FMOVXDHighr" '[set d] '(set d (join n 0))) nil]
+     ;; FPCR read as 0 (CRS23-A8-B22): the processor's own, by the row that reads it
+     ["fpcr-upward" "FPCR read as rounding upward (RMode 1)" ["MRS"]
+      #(update-in % [:rows "MRS"] (fn [rs] (mapv (fn [r] (if (= 55840 (second (:ops r))) (assoc r :body ['(set d 0x400000)]) r)) rs))) nil]
+     ["ins-lane0" "ins of 32 bits into lane 0 whatever the index" ["INSvi32gpr"]
+      #(replaced % "INSvi32gpr" '[set d] '(set d (join (hi q) (or u64 (and u64 (lo q) 0xffffffff00000000) (cv u32 n))))) nil]]))
 
 (defn aimed-elsewhere
   "The statements of the records INSNS a mutant changed into another operation, T the table and T' the mutant's: [[RECORD WAS NOW] ...].
@@ -805,6 +848,27 @@
      (vec (concat (for [r (keys pn) :when (not (contains? none r))] [:none r])
                   (for [[r cs] pg c (keys cs) :when (not (some #(= c (k/pr-data %)) (get gaps r)))] [:gap r c])))]))
 
+;; ---------------------------------------------------------------------------------------------------------------
+;; `run` at 128 bits on :mem's whole words (§47.8; the review of 5c5f0c2c50): what no row reaches, but norm, exact and wide-fold must hold
+
+(defn wide-run
+  "[[NAME OK GOT] ...]: statements of 128 bits run on :mem, 2^64 + 2 at 16 (2^127, an i128's least, for the signed max), each against the
+  number its operation means; a division by 0 refused by name."
+  []
+  (let [p (fn [hi lo] (.add (.shiftLeft (biginteger hi) 64) (biginteger lo))) big (p 1 2) least (.shiftLeft BigInteger/ONE 127)
+        refused "refused: run: no div of 128 bits by 0"]
+    (vec (for [[nm ss mem want] [["a u128 store of (join 1 2)" '[(st u128 16 (join 1 2))] {} big]
+                                  ["an rmw add of 1" '[(let (tmp 0) (rmw add u128 relaxed 16 (join 0 1)))] {16 big} (p 1 3)]
+                                  ["an rmw xchg of (join 3 4)" '[(let (tmp 0) (rmw xchg u128 relaxed 16 (join 3 4)))] {16 big} (p 3 4)]
+                                  ["an rmw max of u128 with 1" '[(let (tmp 0) (rmw max u128 relaxed 16 (join 0 1)))] {16 big} big]
+                                  ["a cas found equal, (join 5 6) stored" '[(let (tmp 0) (cas u128 relaxed 16 (join 1 2) (join 5 6)))] {16 big} (p 5 6)]
+                                  ["an rmw max of i128 with 1, 2^127 negative" '[(let (tmp 0) (rmw max i128 relaxed 16 (join 0 1)))] {16 least} (p 0 1)]
+                                  ["a u128 div by 0" '[(st u128 16 (div u128 (join 1 2) (join 0 0)))] {} refused]]
+               :let [got (try (get-in (m/run ss {:mem mem}) [:mem 16])
+                              (catch arbace.lang.ExceptionInfo e (if (:asm/class (ex-data e)) (str "refused: " (.getMessage e)) (str "threw: " (.getMessage e))))
+                              (catch Throwable e (str "threw: " (.getMessage e))))]]
+           [nm (= want got) (if (string? got) got (k/pr-data got))]))))
+
 (defn -main
   "ROOT WORK A64I V N SEED [controls] [RECORD ...]"
   [root work a64i v n seed & more]
@@ -816,7 +880,8 @@
         [fresh stale] (pinned root none gaps)
         ;; a run of some records leaves the others' pins unmet: only a whole run says a pin is stale
         stale (when-not (seq insns) stale)
-        cs (when controls? (controls t opts))]
+        ;; with the controls, `run` at 128 bits on :mem (wide-run), each a control of its own
+        cs (when controls? (into (controls t opts) (for [[nm ok got] (wide-run)] ["wide-run" nm ok got])))]
     (doseq [[why xs] (sort-by (comp - count val) (group-by val none))] (println "   not judged:" (count xs) why (k/pr-data (vec (take 8 (map key xs))))))
     (println "   alignment faults:" probed "states, of which" asked "asked of the processor and" (- (long probed) (long asked)) "by name (§47.1)")
     (println "   corners not met:" (count (mapcat val gaps)) "in" (count gaps) "records, every one pinned but" (count fresh))
