@@ -557,7 +557,9 @@
   the cells whose bits as the caller left them something needs, an address, a stored value, a condition, a flag read, a system call's argument, a callee's
   :read or, where a signal's handler may run (a hook's :context), a handler's; and the sites where a value is kept under a condition and needed after: those that hang on the caller's cell, and the function's own. With REFUSE?,
   a function that needs a bit of its :own is refused, and its caller's cells are taken for defined: its caller is asked (US' :read). A flag has no value at
-  the entry or after a call; at the program's entry every other cell has one (CRS23 rows-arm64)."
+  the entry or after a call; at the program's entry every other cell has one (CRS23 rows-arm64). At a call through a register, :targets {SITE {TARGET CELLS}}:
+  the candidates that read a cell with bits of the function's own that may have no value there, which the call traps at by name (`function`), the others going
+  on; those bits are asked of none (undef-any-1223). A system call at whose end a handler may run is still asked the union (SPEC §46.8's limit)."
   [insn {:keys [bodies] :as fs} flows sums us entry refuse?]
   (let [flags (zipmap (filter flag? (keys *cells*)) (repeat {:own -1}))
         tracked (tracks sums entry)
@@ -577,8 +579,17 @@
         cleaned (fn [st u] (reduce-kv (fn [m c v] (let [v' (if (some #(settled? st %) (keys v)) (reduce #(if (settled? st %2) (dissoc %1 %2) %1) v (keys v)) v)]
                                                     (cond (identical? v v') m (empty? v') (dissoc m c) :else (assoc m c v'))))
                                       u u))
+        taken (filter (or (:candidates fs) #{}) (keys bodies))
         enter (fn [st x a u f words]
-                (let [{:keys [read asks]} (get us f) bad (filter read (keys u))
+                (let [;; a call through a register (undef-any-1223): a candidate that reads a cell with bits of this function's own that may
+                      ;; have no defined value here is a target the call traps at by name (`function`, :targets); the others go on, and
+                      ;; those bits are asked of none. Bits that hang on the caller's cells stay the union's (they may be defined there)
+                      per? (and (= f :any) (not (str/starts-with? words "may run")) (not= *mutant* :any-union))
+                      own? (fn [c] (contains? (get u c) :own))
+                      targets (when per? (into (sorted-map) (for [g taken :let [r (:read (get us g)) cs (sort (filter #(and (own? %) (r %)) (keys u)))] :when (seq cs)] [g cs])))
+                      st (if (seq targets) (update st :targets assoc a targets) st)
+                      u (if (seq targets) (into {} (keep (fn [[c v]] (let [v (dissoc v :own)] (when (seq v) [c v])))) u) u)
+                      {:keys [read asks]} (get us f) bad (filter read (keys u))
                       st (reduce #(charge %1 (get u %2) (fn [] (refuse :undefined (:insn x) " at " (hex a) " " words " a function that reads " (str/join ", " (sort bad)) ", which may have no defined value there"))) st bad)]
                   (reduce (fn [st [c ss]] (reduce (fn [st o] (reduce #(charge %1 {[%2 (base-of o)] -1} nil) st ss)) st (keys (get u c)))) st (if (= *mutant* :callee-unasked) {} asks))))
         met (if (= *mutant* :bits-met) (fn [a b] (into {} (for [[c v] a :let [w (get b c)] :when w] [c (into {} (for [[o m] v :let [m (bit-and (long m) (long (get w o 0)))] :when (not (zero? m))] [o m]))])))
@@ -1056,7 +1067,13 @@
         take-back (fn [cs] (mapv (fn [c] (to-place (cell c) (if (wide-cell? c) (list 'wld "u128" (state c)) (list 'ld "u64" (state c))))) (filter (set cs) cells)))
         target (fn [f x] (if (= f :any) (list 'call (list 'fnref (number :at)) [(list 'ai (raw x))]) (list 'fnref (number f))))
         tail (fn [f x] (concat (give (if (= *mutant* :tail-forgets-own) (:in (sums f)) (into mine (:in (sums f))))) [(keep-word :ra (list 'il ra)) (list 'x (list 'ecall (target f x) []))] ['(ret)]))
-        go (fn [a next-in-text] (cond (elsewhere? fs entry a) (tail a nil) (= a next-in-text) [] :else [(list 'jmp (label a))]))]
+        go (fn [a next-in-text] (cond (elsewhere? fs entry a) (tail a nil) (= a next-in-text) [] :else [(list 'jmp (label a))]))
+        ;; a call through a register: a trap by name at each target that reads a cell with no defined value here (undef-any-1223,
+        ;; `undefined-at`'s :targets), before the jump that the candidates are compared with
+        traps-at (fn [a x x1] (for [[g cs] (get-in fs [:targets a])]
+                                (list 'when (list 'cmp "eq" "u64" (raw x1) (list 'i g))
+                                      (list 'do [(trap (str "at " (hex a) " " (:insn x) " calls " (or (get (:names fs) g) "the function") " at " (hex g) ", which reads "
+                                                            (str/join ", " cs) ", which may have no defined value there"))]))))]
     (binding [*s* s]
       (let [one
             (fn [a]
@@ -1075,14 +1092,14 @@
                         ;; through a register: to a place of this function that it may hold, or to a function, but from a switch
                         goto (if (integer? x1)
                                (go x1 f)
-                               (concat (for [g (:local x)] (list 'when (list 'cmp "eq" "u64" (raw x1) (list 'i g)) (list 'do (vec (go g nil))))) (if kind (tail :any x1) [(trap "a jump to an address that is no function's, nor a case of its switch's")])))
+                               (concat (for [g (:local x)] (list 'when (list 'cmp "eq" "u64" (raw x1) (list 'i g)) (list 'do (vec (go g nil))))) (if kind (concat (traps-at a x x1) (tail :any x1)) [(trap "a jump to an address that is no function's, nor a case of its switch's")])))
                         br (cons (list 'when (if (= *mutant* :branch-swapped) (list 'lnot (raw x1)) (raw x1)) (list 'do (vec (go x2 nil)))) (go next f))
                         ret (concat [(list 'when (list 'cmp "ne" "u64" (raw x1) (list 'il ra)) (list 'do [(trap "the return address is not the call's")]))]
                                     (give mine) ['(ret)])
                         call (let [g (if (integer? x1) x1 :any)
                                    back (not (ends-in-call? fs entry x))
                                    wanted (cond (not back) [] (elsewhere? fs entry next) (after-tail sums mine next) :else (:in (flows next)))]
-                               (concat (give (:in (sums g))) [(keep-word :ra (list 'i next)) (list 'x (list 'ecall (target g x1) []))]
+                               (concat (when (= g :any) (traps-at a x x1)) (give (:in (sums g))) [(keep-word :ra (list 'i next)) (list 'x (list 'ecall (target g x1) []))]
                                        (if back
                                          (concat (take-back (set/intersection (set wanted) (:out (sums g)))) (go next f))
                                          [(trap "a call at its function's end came back")])))
@@ -1326,7 +1343,10 @@
                             (zipmap softs (iterate inc (+ own-end (count fmas)))))]
           (binding [*g* {:state state :offset offset :fn number :kept kept}]
             (let [us (undefined-summaries insn fs flows sums)
-                  flows (with-traps insn flows (reduce into #{} (for [e es] (:sites (undefined-at insn fs (flows e) sums us e true)))))
+                  ats (vec (for [e es] (undefined-at insn fs (flows e) sums us e true)))
+                  flows (with-traps insn flows (reduce into #{} (map :sites ats)))
+                  ;; the calls through a register that trap at a target by its name (undef-any-1223): {SITE {TARGET CELLS}}
+                  fs (assoc fs :names names :targets (if (= *mutant* :any-untrapped) {} (reduce #(merge-with merge %1 %2) {} (map :targets ats))))
                   codes (vec (for [e es] (function t insn fs sums (flows e) e)))]
               {:commands (vec (concat [(list 'static state (offset :end) 16 0)]
                                       (for [e es] (list 'fn (number e) (or (names e) (str "at_" (hex e)))))
