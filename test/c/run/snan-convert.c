@@ -56,7 +56,11 @@ int main(void) {
   CHECK(bf(&cf), 0x7fc00000, 0)
   /* two names of one format are no conversion */
   CHECK(bf(&c32), 0x7f801234, 0)
+#ifndef EXE
   CHECK((g = (_Float32)__builtin_nansf("0x1234"), bf(&g)), 0x7f801234, 0)
+#else
+  n++; if (g = (_Float32)__builtin_nansf("0x1234"), bf(&g) != 0x7f801234) return n;
+#endif
   CHECK(bd(c64), 0x7ff0000000001234, 0)
   CHECK(bd((_Float64)__builtin_nans("0x1234")), 0x7ff0000000001234, 0)
   CHECK(bd((_Float32x)__builtin_nans("0x1234")), 0x7ff0000000001234, 0)
