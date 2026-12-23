@@ -1,0 +1,35 @@
+;; bin/core-kernel java-diff's runs of gen.py's programs by evaluation (doc/core/SPEC.md §24, "Random Java programs over the
+;; roads"): each NAME's forms (repr/java's, on ARBACE_PATH) required and its Main run, "== NAME" and what it prints; a program
+;; that does not load is a line "refused: REASON", an error it ends with a line "ended: CLASS", and the next one runs. With
+;; --core CHECKOUT the bodies are lowered onto the core and run by its evaluator, else by the interpreter.
+;;   EXE test/core/javadiff/programs.ae [--core CHECKOUT] NAME...
+(ns java-diff.programs
+  (:require [arbace.string :as str]))
+
+(defn- cause ^Throwable [^Throwable e]
+  (last (take 16 (take-while some? (iterate #(.getCause ^Throwable %) e)))))
+
+(defn- one-line [s] (let [s (str/replace (str s) #"\s+" " ")] (subs s 0 (min 300 (count s)))))
+
+(defn- run [n]
+  (println (str "== " n))
+  (when (try (require (symbol n)) true
+             (catch Throwable e
+               (let [k (some-> (resolve 'arbace.kernel.java/refused-kind) (apply [e])) c (cause e)]
+                 (println (str "refused: " (if k (str "core-refused " (one-line (pr-str k))) (one-line (str (.getName (class c)) ": " (.getMessage c)))))))
+               false))
+    (try (eval (list (symbol (str n ".Main") "main") nil))
+         (catch Throwable e
+           (.println System/out (str "ended: " (.getName (class (cause e))) (let [t (first (.getStackTrace (cause e)))] (when (System/getenv "JAVA_DIFF_TRACE") (.printStackTrace (cause e)) (str " at " t))))))))
+  (flush)
+  (.flush System/out))
+
+(let [[a b & more] *command-line-args*
+      names (if (= a "--core") more *command-line-args*)]
+  (when (= a "--core")
+    (require 'arbace.kernel.java)
+    ((resolve 'arbace.kernel.java/install!) b))
+  (binding [*print-length* nil *print-level* nil]
+    (run! run names))
+  (flush)
+  (System/exit 0))
