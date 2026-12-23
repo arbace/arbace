@@ -1,0 +1,213 @@
+(ns arbace.kernel.cfacts.alloc
+  "The allocations a function holds in a local of its own (doc/core/SPEC.md §15.7.2, refs-rust-2-1223's rule A): facts beside
+  arbace.kernel.cfacts', which says of a pointer a call reads from a local only {:unknown :loaded}.
+
+  A local is an owner when it is a pointer whose address is never taken, every store to it is the value of a call of malloc or
+  calloc (libc's: the unit defines neither), and its value, as it is or converted to another pointer, goes only to an access through
+  it (an index, a dereference, a member, an address of one of them, a comparison, a difference, a test) or to an argument: of a
+  function of the unit (owned's :to: the printer holds each such parameter to a shape, which keeps nothing), or of free, memset,
+  memcpy, memmove or memcmp, which keep nothing. An owner's object is then reached by its name alone: a call that gives it to one
+  parameter lends the only path to an object no other path reaches, a fresh allocation being distinct from every object that lived
+  before it. Not an owner, and so not here: a pointer copied, stored, returned, converted to an integer or given to any other function.
+
+  For each argument of a call that is an owner's value, exactly (no offset), and that names the owner in no other argument:
+    :owner [FN PV] the function's name and the local's place value; :name its C name
+    :len   the allocation's length in elements, the same at every store: {:c N} a constant, {:pv V} a parameter never written or a
+           local written by its initializer alone, not in a loop and in a scope that holds the call; nil unknown
+    :tested whether the call is reached only once a test of the owner against null passed: inside `if (p)`, or after
+           `if (!p) return|exit(..)` in a block that holds it, every store of the owner before the test
+    :callee the function called
+  An argument of an owner that fails a rule is in :no with the rule's reason; a value that is no owner's is in neither."
+  (:require [arbace.kernel :as k]
+            [arbace.kernel.cfacts :as facts])
+  (:import (java.util IdentityHashMap)))
+
+(set! *warn-on-reflection* true)
+
+(def ^:private attrs facts/attrs)
+(def ^:private operands facts/operands)
+(def ^:private results facts/results)
+(def ^:private oname facts/oname)
+(def ^:private un facts/un)
+(defn- op-id [op] (:id (k/op-opts op)))
+
+;; C2R_FAULT's faults of this namespace (the controls, test/core/kernel/c2r-refs-alloc.c): alloc-escape an owner's value that goes
+;; elsewhere kept an owner, alloc-twice an owner named by two arguments of one call given to both, alloc-len a local's length read
+;; though it is written again, alloc-test a call that no test covers taken as tested
+(def ^:private fault (System/getenv "C2R_FAULT"))
+(defn- fault? [nm] (= fault nm))
+
+(def ^:private allocators "libc's functions that give a fresh allocation" #{"malloc" "calloc"})
+(def ^:private keeps-nothing "libc's functions that keep no pointer they are given" #{"free" "memset" "memcpy" "memmove" "memcmp"})
+(def ^:private exits "libc's functions that never return" #{"exit" "abort" "_Exit" "quick_exit"})
+
+(defn- entries
+  "Function d's evaluated operations, walk's entries: none of a nested function's, none in the operand of a sizeof."
+  [d]
+  (vec (remove (fn [[_ ps]] (some #(or (and (= "unit.defn" (oname %)) (not (identical? % d)))
+                                       (and (= "core.query" (oname %)) (some? (:value (attrs %)))))
+                                  ps))
+               (facts/walk d))))
+
+(defn- ptr-to [t] (let [t (un t)] (when (= :ptr (:k t)) (un (:to t)))))
+
+(defn- null-operand? [prod v]
+  (loop [o (get prod v)]
+    (cond (nil? o) false
+          (and (= "num.conv" (oname o)) (ptr-to (:c.type (attrs o))) (= 0 (:value (attrs o)))) true
+          (= :nullptr (:k (un (:c.type (attrs o))))) true
+          (= "num.conv" (oname o)) (recur (get prod (first (operands o))))
+          (= "core.lit" (oname o)) (= 0 (:c.form (attrs o)))
+          :else false)))
+
+(defn- strip "A value through its conversions." [prod v]
+  (loop [v v] (let [o (get prod v)] (if (and o (= "num.conv" (oname o))) (recur (first (operands o))) v))))
+
+(defn- size-of [t] (try (facts/csize t) (catch Exception _ nil)))
+
+(defn- query-size "The bytes a sizeof's value gives, or nil." [prod v]
+  (let [o (get prod (strip prod v))] (when (and o (= "core.query" (oname o)) (integer? (:value (attrs o)))) (long (:value (attrs o))))))
+
+(defn- function-owners
+  "The owners of function d (its walk's entries es) and the calls of their values: {:args {[CALL-ID I] PROOF} :no {[CALL-ID I] WHY}
+  :to {[FN PV] #{[CALLEE I]}}}."
+  [d es defined]
+  (let [fname (:name (facts/defn-info d))
+        prod (into {} (for [[o] es r (results o)] [r o]))
+        ^java.util.HashMap us (facts/uses es)
+        use-of (fn [v] (vec (.get us v)))
+        index (IdentityHashMap.) parents (IdentityHashMap.) blocks (IdentityHashMap.)
+        _ (doseq [[i [o ps bs]] (map-indexed vector es)] (.put index o i) (.put parents o ps) (.put blocks o bs))
+        at (fn ^long [o] (long (.get index o)))
+        jumps? (some (fn [[o]] (.startsWith (oname o) "cf.")) es)
+        ;; a place's value: its place.ref operations, what each does with it
+        refs-of (fn [pv] (keep (fn [[o i]] (when (and (= "place.ref" (oname o)) (= 0 i)) (first (results o)))) (use-of pv)))
+        place-uses (fn [pv] (for [r (refs-of pv) u (use-of r)] u))
+        other-uses (fn [pv] (remove (fn [[o i]] (= "place.ref" (oname o))) (use-of pv)))
+        stores (fn [pv] (concat (for [[o i] (other-uses pv) :when (and (= "place.init" (oname o)) (= 0 i))] [o (second (operands o))])
+                                (for [[o i] (place-uses pv) :when (and (= "flat.store" (oname o)) (= 0 i))] [o (second (operands o))])))
+        ;; whether a place is read alone: no address, no store but its initializer's
+        read-alone? (fn [pv] (and (every? (fn [[o i]] (and (= "place.init" (oname o)) (= 0 i))) (other-uses pv))
+                                  (every? (fn [[o i]] (and (= "flat.load" (oname o)) (= 0 i))) (place-uses pv))))
+        params (into {} (for [[o ps] es :when (and (= "place.param" (oname o)) (= 1 (count ps)))] [(first (results o)) o]))
+        locals (into {} (for [[o] es :when (= "place.local" (oname o))] [(first (results o)) o]))
+        ;; a count of elements as the printer can name it at a call c
+        count-of (fn [v]
+                   (let [v (strip prod v) o (get prod v)]
+                     (cond (nil? o) nil
+                           (and (= "core.lit" (oname o)) (integer? (:c.form (attrs o)))) {:c (long (:c.form (attrs o)))}
+                           (= "flat.load" (oname o))
+                           (let [r (get prod (first (operands o))) x (when (and r (= "place.ref" (oname r))) (first (operands r)))]
+                             (cond (nil? x) nil
+                                   (params x) (when (read-alone? x) {:pv x})
+                                   (locals x) (let [l (locals x)]
+                                                (when (and (not jumps?) (or (fault? "alloc-len") (read-alone? x))
+                                                           (not-any? #(= "scf.for" (oname %)) (.get parents l)))
+                                                  {:pv x :scope (peek (.get parents l))}))
+                                   :else nil))
+                           :else nil)))
+        ;; the length a fresh allocation of value v has in elements of type t, nil unknown; false: v is no allocation
+        alloc-len (fn [v t]
+                    (let [o (get prod (strip prod v)) z (size-of t)]
+                      (if-not (and o (= "core.call" (oname o)) (allocators (facts/callee o)) (not (defined (facts/callee o))))
+                        false
+                        (let [[a b] (operands o)
+                              of-bytes (fn [e] (let [eo (get prod (strip prod e))]
+                                                 (cond (= z (query-size prod e)) {:c 1}
+                                                       (and eo (= "num.arith" (oname eo)) (= '* (un (:c.head (attrs eo)))))
+                                                       (let [[x y] (operands eo)]
+                                                         (cond (= z (query-size prod y)) (count-of x)
+                                                               (= z (query-size prod x)) (count-of y)))
+                                                       :else nil)))]
+                          (when z
+                            (case (facts/callee o)
+                              "malloc" (of-bytes a)
+                              "calloc" (cond (= z (query-size prod b)) (count-of a) (= z (query-size prod a)) (count-of b))))))))
+        ;; tests of an owner's value
+        exact-of (fn [pv v] (let [o (get prod (strip prod v))]
+                              (boolean (and o (= "flat.load" (oname o))
+                                            (let [r (get prod (first (operands o)))] (and r (= "place.ref" (oname r)) (= pv (first (operands r)))))))))
+        cmp (fn [pv v head] (let [o (get prod (strip prod v))]
+                              (and o (= "num.cmp" (oname o)) (= head (un (:c.head (attrs o))))
+                                   (let [[x y] (operands o)] (or (and (exact-of pv x) (null-operand? prod y)) (and (exact-of pv y) (null-operand? prod x)))))))
+        nonnull? (fn nonnull? [pv v] (or (exact-of pv v) (cmp pv v '!=)
+                                         (let [o (get prod v)] (and o (= "num.not" (oname o)) (let [w (first (operands o))] (or (cmp pv w '==) (let [p (get prod w)] (and p (= "num.not" (oname p)) (nonnull? pv (first (operands p)))))))))))
+        isnull? (fn [pv v] (or (cmp pv v '==) (let [o (get prod v)] (and o (= "num.not" (oname o)) (nonnull? pv (first (operands o)))))))
+        then-block (fn [o] (when-let [b (second (first (facts/regions o)))] (:id (k/block-opts b))))
+        leaves? (fn [o] (let [l (last (facts/region-ops (first (facts/regions o))))]
+                          (boolean (and l (or (= "core.return" (oname l)) (and (= "core.call" (oname l)) (exits (facts/callee l)) (not (defined (facts/callee l)))))))))
+        tested? (fn [pv c last-store]
+                  (or (fault? "alloc-test")
+                      (and (not jumps?)
+                           (let [cps (.get parents c) cbs (set (.get blocks c))]
+                             (or (some (fn [a] (and (= "scf.if" (oname a)) (> (at a) last-store) (contains? cbs (then-block a))
+                                                    (nonnull? pv (first (operands a)))))
+                                       cps)
+                                 (some (fn [[t]] (and (= "scf.if" (oname t)) (> (at t) last-store) (< (at t) (at c))
+                                                      (contains? cbs (peek (.get blocks t))) (not-any? #(identical? t %) cps)
+                                                      (isnull? pv (first (operands t))) (leaves? t)))
+                                       es))))))]
+    (reduce
+      (fn [acc [pv l]]
+        (let [t (:c.type (attrs l)) to (ptr-to t) ss (stores pv)
+              lens (map (fn [[_ v]] (alloc-len v to)) ss)]
+          (if (or (nil? to) (empty? ss) (some false? lens))
+            acc
+            (let [why (atom nil) fail! (fn [w] (when-not @why (reset! why w)))
+                  _ (when-not (every? (fn [[o i]] (and (= "place.init" (oname o)) (= 0 i))) (other-uses pv)) (fail! "an allocation whose address is taken"))
+                  _ (when-not (every? (fn [[o i]] (and (#{"flat.load" "flat.store"} (oname o)) (= 0 i))) (place-uses pv))
+                      (fail! "an allocation whose address is taken"))
+                  ;; the values its value flows into: pointers and places that stand in the allocation
+                  loads (for [[o i] (place-uses pv) :when (= "flat.load" (oname o))] (first (results o)))
+                  calls (atom [])
+                  _ (loop [work (vec loads) seen #{}]
+                      (when-let [v (peek work)]
+                        (if (seen v)
+                          (recur (pop work) seen)
+                          (let [more (atom [])]
+                            (doseq [[o i] (use-of v)
+                                    :let [n (oname o) r (first (results o)) escape #(when-not (fault? "alloc-escape") (fail! "an allocation's pointer that goes elsewhere"))]]
+                              (case n
+                                "num.conv" (cond (ptr-to (:c.type (attrs o))) (swap! more conj r)
+                                                 (= :bool (:k (un (:c.type (attrs o))))) nil
+                                                 :else (escape))
+                                ("flat.offset" "place.index" "flat.deref" "place.arrow" "place.member" "flat.addr" "flat.decay") (swap! more conj r)
+                                ("flat.load" "flat.update") (when-not (= 0 i) (escape))
+                                "flat.store" (when-not (= 0 i) (escape))
+                                ("num.cmp" "num.not" "flat.ptr-diff" "scf.if") nil
+                                "core.call" (let [c (facts/callee o)]
+                                              (cond (defined c) (swap! calls conj [o i v])
+                                                    (and (keeps-nothing c) (not (defined c))) nil
+                                                    :else (escape)))
+                                (escape)))
+                            (recur (into (pop work) @more) (conj seen v))))))
+                  len (when (apply = lens) (first lens))
+                  last-store (apply max (map (fn [[o]] (at o)) ss))
+                  owner [fname pv]
+                  nm (str (:c.name (attrs l)))]
+              (reduce (fn [acc [o i v]]
+                        (let [kk [(op-id o) i]
+                              twice (< 1 (count (filter (fn [[o2]] (identical? o o2)) @calls)))
+                              w (or @why
+                                    (when-not (exact-of pv v) "an address inside an allocation passed")
+                                    (when (and twice (not (fault? "alloc-twice"))) "an allocation given twice in one call"))]
+                          (if w
+                            (assoc-in acc [:no kk] w)
+                            (-> acc
+                                (assoc-in [:args kk] {:owner owner :name nm :callee (facts/callee o) :tested (boolean (tested? pv o last-store))
+                                                      :len (when (and len (or (nil? (:scope len)) (some #(identical? (:scope len) %) (.get parents o))))
+                                                             (dissoc len :scope))})
+                                (update-in [:to owner] (fnil conj #{}) [(facts/callee o) i])))))
+                      acc @calls)))))
+      {:args {} :no {} :to {}}
+      locals)))
+
+(defn owned
+  "The owners of every function of unit u, cstruct/raise's value (see the namespace): {:args {[CALL-ID I] PROOF} :no {[CALL-ID I]
+  WHY} :to {[FN PV] #{[CALLEE I]}}}, CALL-ID a core.call's :id as arbace.kernel.cfacts/pointer-params' :calls give it."
+  [u]
+  (binding [facts/*ctx* (assoc facts/*ctx* :recs (facts/recs-of u))]
+    (let [ds (facts/defns-of u)
+          defined (set (map (comp :name facts/defn-info) ds))]
+      (reduce (fn [acc d] (merge-with merge acc (function-owners d (entries d) defined)))
+              {:args {} :no {} :to {}} ds))))
