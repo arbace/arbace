@@ -1928,3 +1928,31 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Three readings** found 12 faults on the way; all are cured, each with a row that failed first and a mutant.
 - **A named limit:** two children that end in the same moment while both are being waited for may be taken in either order.
 - **Owed for the final proofs:** the C crop's essential run ahead of time, and every key built from the C runtime.
+
+## 2026-12-23 10:56 UTC: Random Wasm modules over every road (wasm-diff-1223)
+
+- **The harness:** `bin/core-kernel wasm-diff` writes seeded modules that are valid by construction, in eleven families (control flow, memory, numbers, SIMD, garbage-collected objects, exceptions, growing memory, reads held over calls and their mixtures). Wasm's own machine gives the expected results; the evaluator, the compiled units and the flat dialect, evaluated and native, are judged against them. A crash, a missing row or a route that judged nothing is a fault.
+- **One silent fault, cured:** in compiled units an earlier operand's trap could be overtaken by a later operand's, or by the form's own check: an indirect call, a call through a reference, `select`, and `array.new` with a value. Go orders only the calls of one expression, so these operands are now bound first, in order; the speed is the same (0.615 s and 0.618 s). Four of the 19 forms were wrong; each has a row now.
+- **Also cured:** a list whose units were all refused built no driver and so gave no rows; SIMD constants compile.
+- **3,300 modules in all, 300 a family and more for the collected ones:** 0 faults after the cures. The native road refuses collected objects by name.
+- **Read by a second agent,** which found three blind spots of the judge; each has a control now.
+- **Owed for the final proofs:** core-wasm whole, core-wasm-flat's controls at the merged code, the other crops' compiled samples (their compiler file changed; their output should not).
+
+## 2026-12-23 10:59 UTC: x87 in lowered machine code (crs23-x87-flat-1223)
+
+- **amd64 programs that use x87 lower to the core's flat text and run:** the register stack, its tags, the 80-bit arithmetic, loads, stores, compares and conversions, with the control word's precision and rounding. A stack depth the lowering cannot know is a named trap, never a guess.
+- **Three silent faults found by the second reader, all cured as one rule:** where an instruction goes on is now asked of one helper: a tail call, a function that falls into the next one, a call through a table, a switch whose cases lie in gcc's cold part. A switch's address sum is no longer looked for past a call.
+- **Proof:** amd64's step at the merged head on this processor: 81 judged, 0 failed. The reader's own: 30 random stack programs with tail calls and tables, 26 equal to the processor and 4 stopped by the named trap; long double C from gcc and clang at -O2, equal.
+- **A cost, not a value:** complex long double multiplication lowers slowly (30 s, 4.2 MB of text); its author profiles it.
+- **Owed for the final proofs:** asm-flat-arm64 on arm64's processor (the Mac runs it at this head), asm-flat-sample whole.
+
+## 2026-12-23 11:04 UTC: Random Java programs over every road (java-diff-1223)
+
+- **The harness:** `bin/core-kernel java-diff` writes programs of one right answer by the language's specification (25 families, 241 features) and compares each road's lines with Java 26's: the core's evaluator, javac's class files on the core, j2g's Go, the core's emitter, and the interpreter. A road that throws or judges nothing is a fault, and so is a body the emitter leaves to j2g by an exception of its own.
+- **Five silent faults, cured:** `==`, `^`, `&` and `|` of boolean constants and `==` of constant strings were no constants, so reading such a field initialized its class; `true ? 65 : c` gave 65 for `A`; `true ? 65 : h()` was taken for a constant; `(char) 1e10` gave 58368 for 65535; the reader folded floating constants to narrow types wrongly.
+- **Seven loud ones, cured:** `j = ++j` in a loop's update; a try whose finally returns or throws; a switch expression inside a conditional argument; j2g's switch of null over an enum never made and its adapter's import cycle; the emitter's operations of constants alone and of null.
+- **Numbers after the cures:** 576 programs on the core, 48 on class files, 253 each on j2g and the emitter: no known difference. j2g's text of 794 JDK classes has not changed by a line.
+- **Kept:** 24 random classes and the reduced faults in `j2g-check order`, a package for the emitter, with mutants that see each cure.
+- **Read by me:** the changes to the reader, the analyzer, j2g and the core; a program of my own, 42 lines of conditionals and constants, equals Java 26 on the core and on class files.
+- **Two choices built as recommended, not ruled:** wide runs by hand, not nightly; `1L >>> 3L` is a constant, as the specification says, though javac does not fold it.
+- **Owed for the final proofs:** the interpreter on a build of this tree, `java-emit run jd1` in Go, and the gate's steps over the reader, the analyzer and j2g.
