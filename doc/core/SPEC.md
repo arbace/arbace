@@ -36022,9 +36022,14 @@ recommended (exact lines for kept units, the families' kinds for random ones), n
 | check, road | the floor |
 |---|---|
 | c-diff-kept native-loop | 379 native, 4 entered; 14 steps (core.call 9, core.call-indirect 3, core.return(ret) 2) |
-| cpp-diff-kept native | 459 native, 6 entered; 106 steps (core.call 97, core.call-indirect 5, core.return(ret) 4) |
+| cpp-diff-kept native | 509 native, 8 entered; 146 steps (core.call 133, core.call-indirect 7, core.return(ret) 6) |
 | mlir-flat diff-int-169 (emit-sample) | 2210 native, 4 entered; 13 steps (core.call 8, core.call-indirect 3, core.return(ret) 2) |
-| mlir-flat complex/add-f32 (emit-sample) | 528 native, 78 entered; 946 steps (core.call 422, core.call-indirect 3, core.return(ret) 75, flat.load 224, flat.store 149, num.float 73) |
+| mlir-flat complex/add-f32 (emit-sample) | 528 native, 5 entered; 873 steps (core.call 349, core.call-indirect 3, core.return(ret) 2, flat.load 224, flat.store 149, num.conv 73, num.float 73) |
+
+The two lines' renewals at native-calls-1223 (arm64, 2026-12-23): cpp-diff-kept's because test/cpp/codegen/core-kept.cpp grew from
+152 to 219 lines, only calls and returns risen; complex/add-f32's because `printF32`'s 73 calls of `neg_nan32` are native since
+§60 (entered, core.call and core.return(ret) 73 fewer each) while each NaN it prints is a num.conv step since op-fcv (crt's
+FConv32 an evaluator step for a NaN). The text below is abfc's reading, before both.
 
 Every function is native. What the steps are, read from the census (`flatrun --native-census`) and the units:
 
@@ -36042,8 +36047,8 @@ Every function is native. What the steps are, read from the census (`flatrun --n
 - complex/add-f32's `main`, the list's main of more than 4095 float slots: flat.load 224, flat.store 149 and num.float 73, its far
   float slots' accesses left to the evaluator (the review's F2), kinds of the template set as steps by design.
 
-The controls: emptied, c-diff-kept 359,411 steps, cpp-diff-kept 85,179, diff-int-169 41,746; without bin, 30,019 (num.int
-30,005), 1,881 (num.int 1,775) and 2,885 (num.int 2,872). amd64's lines are main's to record.
+The controls: emptied, c-diff-kept 359,411 steps, cpp-diff-kept 85,179 (141,236 at the 219 lines), diff-int-169 41,746; without bin,
+30,019 (num.int 30,005), 1,881 (num.int 1,775; 2,904 and 2,758 at the 219 lines) and 2,885 (num.int 2,872). amd64's lines are main's to record.
 
 ### 58.3 Wasm's fixtures and random scripts (arm64)
 
