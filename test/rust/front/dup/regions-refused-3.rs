@@ -130,3 +130,20 @@ mod upcasts {
     fn u2<'a, T>(x: Box<dyn Su<T> + 'a>) -> Box<dyn Ev<T>> { x } //~ codeless
     fn u3<'a, 'b, T>(x: &'a (dyn Su<T> + 'a), y: &'b u8) -> &'a (dyn Ev<T> + 'b) { x } //~ codeless
 }
+// each kind of type that holds a signature or a list of its own
+mod kinds {
+    use std::{any::Any, fmt::Debug, rc::Rc};
+    trait Tk { fn t(&self) {} } impl<X> Tk for X {}
+    fn mk<T>() {} fn ml<'a>(x: &'a u8) {} struct Me<T>(T); impl<T> Me<T> { fn m() {} }
+    fn k1<T>(t: T) -> Box<dyn Fn()> { Box::new(move || { let r = &t; }) } //~ E0310
+    fn k2<T>() -> Box<dyn Fn()> { Box::new(mk::<T>) } //~ E0310
+    fn k3<T>(f: fn(T)) -> Box<dyn Fn(T)> { Box::new(f) } //~ E0310
+    fn k4<T>(x: Box<dyn Iterator<Item = T>>) -> Box<dyn Tk> { Box::new(x) } //~ E0310
+    fn k5<T: Clone>(t: T) -> Box<dyn Tk> { Box::new((move || t.clone(), 1u8)) } //~ E0310
+    fn k6<'a>(s: &'a u8) -> Box<dyn Fn()> { Box::new(move || { let r = s; }) } //~ codeless
+    fn k8<T>() -> Box<dyn Fn()> { Box::new(Me::<T>::m) } //~ E0310
+    fn k9<T>(f: fn() -> T) -> Rc<dyn Tk> { Rc::new((f, 1)) } //~ E0310
+    fn l1<T: Debug>(t: T) -> Box<dyn Tk> { let f = move || t; Box::new(Some(f)) } //~ E0310
+    fn l4<T>() -> Box<dyn Tk> { Box::new(mk::<fn(T)>) } //~ E0310
+    fn l5<T: Clone>(t: T) -> Box<dyn Tk> { let f = move || t.clone(); Box::new(move || { let g = &f; }) } //~ E0310
+}

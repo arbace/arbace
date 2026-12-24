@@ -156,4 +156,50 @@ mod members {
     trait Sv<R> { type Rs; type Er: Debug + Send + 'static; type Fu: Future<Output = Result<Self::Rs, Self::Er>>; fn call(&mut self, r: R) -> Self::Fu; } struct Lg<S>(S); impl<S: Sv<R>, R> Sv<R> for Lg<S> where S::Fu: 'static { type Rs = S::Rs; type Er = S::Er; type Fu = Pin<Box<dyn Future<Output = Result<S::Rs, S::Er>>>>; fn call(&mut self, r: R) -> Self::Fu { Box::pin(self.0.call(r)) } }
     trait Pt: Sized { type A: Any; type B: 'static + Clone; const N: usize; } impl<X: Clone + 'static, Y: Pt> Pt for (X, PhantomData<Y>) { type A = (X, Y::A); type B = Y::B; const N: usize = 1 + Y::N; } mod m { pub trait Q<'q> { type Z: ?Sized + 'q; } impl<'q, 'r: 'q, T: ?Sized + 'r> Q<'q> for &'r T { type Z = T; } impl<'q> Q<'q> for () { type Z = dyn Fn(&'q u8) + 'q; } }
 }
+mod closures_boxed {
+    use std::{fmt::Debug, any::Any, rc::Rc, cell::*, collections::*, sync::mpsc, thread};
+    fn a1<T>(x: &T, n: u8) -> Box<dyn Fn() -> u8> { Box::new(move || n) }
+    fn a2<'a, T: Debug>(x: &'a T) -> Box<dyn Fn() -> String + 'a> { Box::new(move || format!("{x:?}")) }
+    fn a3<T: Debug>(x: &T) -> Box<dyn Fn() -> String> { let s = format!("{x:?}"); Box::new(move || s.clone()) }
+    fn a4<T: Debug>(x: T) -> thread::JoinHandle<usize> { let n = format!("{x:?}"); thread::spawn(move || n.len()) }
+    fn a5<T, F: FnOnce(T) -> u8>(x: T, f: F) -> Rc<dyn Fn(u8) -> u8> { let n = f(x); Rc::new(move |y| y + n) }
+    fn a6<'a, T>(v: &'a [T]) -> Box<dyn Fn(usize) -> bool> { let n = v.len(); let g = move |i| i < n; Box::new(move |i| g(i)) }
+    fn a7<'a, T: Clone>(v: &'a [T]) -> impl Iterator<Item = T> + 'a { (0..v.len()).map(move |i| v[i].clone()) }
+    fn a8<T>(v: Vec<T>) -> usize { let c = Rc::new(Cell::new(0)); let d = c.clone(); let f: Box<dyn Fn()> = Box::new(move || d.set(d.get() + 1)); for _ in v { f() } c.get() }
+    struct Rg<T> { v: Vec<T>, l: Vec<Box<dyn Fn(&str) -> bool>> } impl<T: Debug> Rg<T> { fn w(&mut self, s: &str) -> &mut Self { let s = s.to_string(); self.l.push(Box::new(move |x| x == s)); self } fn m<'s>(&'s self) -> Box<dyn Fn(usize) -> &'s T + 's> { Box::new(move |i| &self.v[i]) } fn k(&self) -> Box<dyn FnMut() -> usize> { let mut n = self.v.len(); Box::new(move || { n += 1; n }) } }
+    fn b1<T: Sync>(v: Vec<T>) -> usize { let (t, r) = mpsc::channel(); let n = v.len(); thread::spawn(move || t.send(n).unwrap()); thread::scope(|s| { s.spawn(|| v.len()).join().unwrap() }) + r.recv().unwrap() }
+    fn mk<T: Default>() -> T { T::default() }
+    fn b2<T: Default + 'static>() -> Box<dyn Fn() -> T> { Box::new(mk::<T>) }
+    fn b3<'a, T: Default + 'a>() -> Box<dyn Fn() -> T + 'a> { Box::new(|| mk::<T>()) }
+    fn b4<T: Default>() -> Box<dyn Fn() -> T> { Box::new(|| mk::<T>()) }
+    fn b5<T: Default>() -> Box<dyn Fn() -> T> { Box::new(|| T::default()) }
+    fn b6() -> Box<dyn Fn() -> u8> { Box::new(mk::<u8>) }
+}
+mod boxed_filters {
+    use std::{fmt::Debug, rc::Rc, cell::*, thread};
+    struct Fl<T> { p: Vec<Box<dyn Fn(&T) -> bool>> }
+    impl<T> Default for Fl<T> { fn default() -> Self { Fl { p: vec![Box::new(|_| true)] } } }
+    impl<T: PartialOrd> Fl<T> { fn min(&mut self, n: usize) { self.p.push(Box::new(move |x| std::mem::size_of_val(x) > n)) } }
+    fn c1<T>() -> Rc<dyn Fn(T) -> T> { Rc::new(|x| x) }
+    fn c2<T: Clone>(n: usize) -> Box<dyn Fn(&T) -> Vec<T>> { Box::new(move |x| vec![x.clone(); n]) }
+    fn c3<'b, T: 'static>(s: &'b str) -> Box<dyn Fn(&'b str) -> usize> { Box::new(|x| x.len()) }
+    fn c4<T>(f: impl Fn(&T) -> u8 + 'static) -> Box<dyn Fn(&T) -> u8> { Box::new(f) }
+    fn c5<T: Debug, F: Fn(&T) + 'static>(f: F) -> Box<dyn Fn(&T)> { Box::new(move |x| f(x)) }
+    fn c6<'a, T: 'a>(f: &'a dyn Fn(&T) -> u8) -> Box<dyn Fn(&T) -> u8 + 'a> { Box::new(move |x| f(x)) }
+}
+mod kinds {
+    use std::{any::Any, fmt::Debug, rc::Rc};
+    trait Tk { fn t(&self) {} } impl<X> Tk for X {}
+    fn mk<T>() {} fn ml<'a>(x: &'a u8) {} struct Me<T>(T); impl<T> Me<T> { fn m() {} }
+    fn l2<'a>(f: fn(&'a u8)) -> Box<dyn Tk> { Box::new(f) }
+    fn r2<T: 'static>() -> Box<dyn Fn()> { Box::new(mk::<T>) }
+    fn r3<T>() -> Box<dyn Tk> { Box::new((|x: T| x, 1)) }
+    fn r4<T>() -> Box<dyn Tk> { Box::new(Some(|x: &T| ())) }
+    fn r5<T: 'static>(f: fn(T)) -> Box<dyn Fn(T)> { Box::new(f) }
+    fn r6<T: 'static>(x: Box<dyn Iterator<Item = T>>) -> Box<dyn Tk> { Box::new(x) }
+    fn r7<'a>(s: &'a u8) -> Box<dyn Fn(&'a u8) -> &'a u8> { Box::new(|x| x) }
+    fn r8<T>() -> Box<dyn Tk> { let f = |x: T| x; Box::new(move || { let g = &f; }) }
+    fn r9<'a>() -> Box<dyn Fn(&'a u8)> { Box::new(ml) }
+    fn s1<T>() -> Box<dyn Tk> { let f = |x: T| { mk::<T>() }; Box::new([f, f]) }
+}
 fn main() {}
