@@ -3803,3 +3803,11 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **The cure:** a refused method's refusal at run time names its method, and the judge gives it to that statement's row alone; the other rows are the run's, any other refusal still the whole program's. A new verb of the judge, own-refusal, is its control: four cases, run by --kept.
 - On the branch's tree --kept is green. Its --planted and jvm-eval's defaults were still running at the landing.
 - Read by the main session.
+
+## 2026-12-24 10:56 UTC: C++: long double, __float128 and _Complex passed as the SysV x86-64 psABI classifies them (cpp-abi-2-1224)
+
+- **A silent fault, now cured:** a class, union or complex number holding a long double, a __float128 or a _Complex part went to functions in the wrong registers, or in registers where the psABI has memory; two objects of our own agreed with each other and not with those of g++ or clang++. arbace/cpp/abi.ae classifies them as the psABI and clang do (X87, X87UP, SSEUP, COMPLEX_X87, the post merger at each nested class), and codegen.ae and sema.ae follow for calls, results, and arguments through an ellipsis or a pointer. A va_arg of a _Complex, which had read the wrong save area, is refused by name.
+- **Where g++ and clang++ disagree** (unnamed bit-fields, `union { __float128 a; double p[2]; }`) ours follows g++; a class of unnamed bit-fields alone is neither's and is named in doc/cpp/CODEGEN.md.
+- **Read by a7ac in two rounds** (the first found the nested post merger and the ellipsis). At a3454b407a every program was linked both ways with clang++'s objects: 162 links of hand-written pairs, 10 of them different, all where g++ and clang++ disagree or the class of unnamed bit-fields; the first round's 40 programs, 77 links, none wrong, 3 refused by name; 58 random ones, 116 links, 12 different, all as g++ has them; 39 more types right, but for one.
+- **That one is open and older than the branch:** a class with a flexible array member passed by value goes in registers here and in memory in both compilers. A cure of three lines is written and lands on its own, with a row.
+- Fourteen new samples in test/cpp/codegen. The branch's own record: 330 of 330 samples pass (330 written, 7 of them refusals), the compile check of the three namespaces 0 failed; neither ran again after the merge.
