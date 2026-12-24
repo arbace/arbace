@@ -36976,7 +36976,7 @@ goes on with a default; each suspicion made a small C program and run on ci, cgo
 | `__atomic_test_and_set`, `__atomic_clear` of an int | cgo and c2r read and wrote four bytes, not one | c-void-cond.c, `tas-wide` (both) |
 | `__builtin_OP_overflow_p` with a bit-field as its third operand | ci, the checker's fold and cgo held the result to the declared type (now `:c.result-bits`) | test/c/run/builtin-operands.c, `overflow-bits` |
 | `__builtin_assume_aligned`'s offset | ci and cgo did not evaluate it | the same, `assume-offset` |
-| `__builtin_classify_type` of a _Bool, a vector, the newer floating types | 4, -1, -1 for 1, 19, 8 | the same; c2r-classify.c |
+| `__builtin_classify_type` of a _Bool, a vector, the newer floating types; of a wide bit-field's own type (chk/field-type) | 4, -1, -1 for 1, 19, 8; 18 for 1 | the same; c2r-classify.c |
 | a for's step and a do-while's test, after the body in Rust's one block | c2r: a name the body declares hid the loop's; a cleanup's handler ran after the step | c2r-scopes.c, `loop-scope` |
 | a declaration hoisted over a goto's region, hiding another object of its name | c2r read the inner one's 0; now the dispatch tier's | c2r-scopes.c, `hoist-name` |
 | `__builtin_expect`'s result | c2r kept the argument's type; it is a long. An integer only tested stays as it is | c2r-operand-types.c, `expect-type` |
@@ -36984,8 +36984,8 @@ goes on with a default; each suspicion made a small C program and run on ci, cgo
 | `arr[f ()] = g` | c2r read g before f; gcc at the store. A converted or computed value is read before, in gcc too | c2r-operand-types.c, `store-read` |
 
 Loud, but by rustc or a panic: `T a[1];` at a structure's end indexed past its element through a pointer is reached by its address
-(`trailing-one`); a static `_Bool b = &x;` is 1; an empty case range (`case -1 ... 5` of an unsigned value) is refused by name. The
-checker refuses a _Bool or an enum as the result of the overflow builtins, as gcc does (test/c/refused/overflow-result.c).
+(`trailing-one`); a static `_Bool b = &x;` is 1; an empty case range (`case -1 ... 5` of an unsigned value) is refused by name;
+a compound literal nothing uses is a value, evaluated for its effects (rustc's E0745). The checker refuses a _Bool or an enum as the result of the overflow builtins, as gcc does (test/c/refused/overflow-result.c).
 
 Left: the order of an assignment's place and value (`arr[ix] = fi () + 1`), the builder's (c-assign-order-1224). Built as
 recommended, not ruled: `__atomic_test_and_set` of a char holding neither 0 nor 1 answers 1, where gcc gives the byte.

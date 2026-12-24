@@ -23,6 +23,7 @@ static int w32(long x, long y) { return __builtin_sub_overflow_p(x, y, g.i32); }
 static int w64(unsigned long x, unsigned long y) { return __builtin_add_overflow_p(x, y, g.u64); }
 _Static_assert(__builtin_add_overflow_p(20, 20, k.u5) == 1 && __builtin_add_overflow_p(20, 5, k.u5) == 0 &&
                __builtin_sub_overflow_p(-10, 7, k.i5) == 1, "the folded predicate");
+static int offset(int *p, int i) { int *r = __builtin_assume_aligned(p, 16, i++); return r == p ? i : -1; }
 int main(void) {
   char s[99];
   sprintf(s, "%d %d %d %d %d %d %d %d %d %d %d %d %d", __builtin_classify_type(b), __builtin_classify_type(e), __builtin_classify_type(v),
@@ -31,9 +32,8 @@ int main(void) {
           __builtin_classify_type(g.u40 + 0), __builtin_classify_type(g.b40 + 0));
   is("class", s, "1 1 19 8 8 8 8 18 -1 5 5 1 18");
   _Alignas(16) int x[2] = { 5, 6 };
-  int i = 3, *r = __builtin_assume_aligned(x, 16, i++);
-  sprintf(s, "%d %d", *r, i);
-  is("offset", s, "5 4");
+  sprintf(s, "%d %d", x[1], offset(x + 1, 4));
+  is("offset", s, "6 5");
   sprintf(s, "%d%d %d%d%d %d%d %d%d %d%d", a5(20, 20), a5(20, 5), s5(10, 10), s5(-10, -6), s5(-10, -7), m40(1L << 20, 1L << 20),
           m40(1L << 19, 1L << 20), w32(1L << 31, 0), w32(1L << 31, 1), w64(-1, 1), w64(-1, 0));
   is("width", s, "10 101 10 10 10");
