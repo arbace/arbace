@@ -23,6 +23,7 @@
   (:pp, :syntax, or a Sema rule's keyword)."
   (:require [arbace.repr.cpp.lit :as lit]
             [arbace.repr.cpp.native :as native]
+            [arbace.repr.cpp.convert :as convert]
             [arbace.repr.cpp.parse :as ps]
             [arbace.string :as str]))
 
@@ -508,9 +509,36 @@
                          (when (and (fn-kinds (:kind f)) (or (nil? rq) rt))
                            [:fn-tmpl (fn-def? f) (when (and (every? some? pt) (not (reqs? f)) (not (some #(str/includes? % "requires") pt)))
                                                    (str (str/join "," pt) "|" (get-in f [:type :qualType]) (when rt (str "|requires " rt))))]))))
+        ;; the names the unit's namespaces declare functions by and nothing else
+        fn-only (delay (let [tops (letfn [(tl [ns] (mapcat #(if (#{"NamespaceDecl" "LinkageSpecDecl"} (:kind %)) (tl (:inner %)) [%]) ns))] (tl (:nodes u)))
+                             names (fn [f] (set (keep #(when (f (:kind %)) (:name %)) tops)))]
+                         (reduce disj (names #{"FunctionDecl"}) (names #{"VarDecl" "FunctionTemplateDecl"}))))
+        ;; whether a variable's node may be a function's declaration by a type named: a typedef of a function type or of such a
+        ;; decltype, or a type this check does not know, an alias template's or a member's ([dcl.fct]/16; cpp-checker-own-1224)
+        named-types (delay (let [tops (letfn [(tl [ns] (mapcat #(if (#{"NamespaceDecl" "LinkageSpecDecl"} (:kind %)) (tl (:inner %)) [%]) ns))] (tl (:nodes u)))]
+                             {:aliases (into {} (keep #(when (and (#{"TypedefDecl" "TypeAliasDecl"} (:kind %)) (:name %)) [(:name %) (str (get-in % [:type :qualType]))]) tops))
+                              :tags (set (keep #(when (#{"ClassTemplateDecl" "CXXRecordDecl" "EnumDecl"} (:kind %)) (:name %)) tops))}))
+        maybe-fn? (fn [n] (when (and (= "VarDecl" (:kind n)) (not (contains? n :init)))
+                            (loop [t (str/trim (str (get-in n [:type :qualType]))) k 0]
+                              (let [plain (second (re-matches #"(?:\w+\s*::\s*)*([A-Za-z_]\w*)" t))]
+                                (cond
+                                  (> k 16) false
+                                  (re-matches #"(?s)[^()]+\([^*&]*\)[^()]*(?:noexcept.*)?" t) (if-let [[_ f] (re-matches #"(?:decltype|__typeof__|typeof) ?\(([A-Za-z_]\w*)\)" t)] (contains? @fn-only f) true)
+                                  (contains? (:tags @named-types) plain) false
+                                  (contains? (:aliases @named-types) plain) (recur (str/trim (get (:aliases @named-types) plain)) (inc k))
+                                  (str/includes? t "<") (not (contains? (:tags @named-types) (second (re-matches #"(?s)(?:\w+\s*::\s*)*([A-Za-z_]\w*)\s*<.*>" t))))
+                                  :else (boolean (and plain (str/includes? t "::"))))))))
         dclass (fn [n] (if (= "FunctionTemplateDecl" (:kind n))
                          (tmpl-class n)
-                         (let [dc (decl-class n)] (if (and (= :fn (first dc)) (reqs? n)) (assoc dc 2 nil) dc))))
+                         (let [dc (decl-class n)]
+                           (cond (and (= :fn (first dc)) (reqs? n)) (assoc dc 2 nil)
+                                 ;; (cpp-checker-own-1224: `decltype(f) g;` of a function f declares a function, [dcl.fct]/16, a
+                                 ;; variable's node in the parser's tree; its type, a text, is compared with no other)
+                                 (and (= :var (first dc)) (not (contains? n :init))
+                                      (when-let [[_ f] (re-matches #"(?:decltype|__typeof__|typeof) ?\(([A-Za-z_]\w*)\)" (str (get-in n [:type :qualType])))]
+                                        (contains? @fn-only f)))
+                                 [:fn false nil]
+                                 :else dc))))
         ;; a definition by its path: [path sig-or-kind]
         qdef! (fn [n path]
                 (let [[c def sig] (dclass n)]
@@ -537,8 +565,10 @@
               (let [nm (:name n) off (loff n) dc (when (and off (mine? n)) (dclass n))]
                 (when (and nm (not= "" nm) dc)
                   (if (qualified-name? src (long off))
-                    (if-let [q (qualifier src (long off))]
-                      (qdef! n (str path q "::" nm))
+                    (if-let [q (or (qualifier src (long off)) (:_qpath (if (= "FunctionTemplateDecl" (:kind n)) (last (:inner n)) n)))]
+                      ;; (cpp-checker-own-1224: a class template's member's class by the parser's reading, a partial specialization's
+                      ;; apart from the primary's, every class of the qualifier in it)
+                      (qdef! n (str path q (when-not (str/ends-with? q "::") "::") nm))
                       ;; (cpp-decl2: a class template's member defined out of its class, `template <int N> int Z<N>::var37;`,
                       ;; its template-head non-empty and its arguments identifiers: the pattern's member, "(template)::Z::var37",
                       ;; the class walk's path for the template's own members; cpp1z/inline-var2.C)
@@ -566,7 +596,9 @@
                                                   (or (and (= rk :block) (= "VarDecl" (:kind n)) (nil? (:storageClass n)) (not (:tls n)))
                                                       (and (= rk :class) (= "FieldDecl" (:kind n))))
                                                   (or (re-find #"(?:26|2c)$" (str (:std u))) (not (some #{"-pedantic-errors"} (:args u)))))
-                                     (conflict rk o dc n))]
+                                     (when-not (or (and (= [:var :fn] [(:cls o) (first dc)]) (maybe-fn? (:node o)))
+                                                   (and (= [:fn :var] [(:cls o) (first dc)]) (maybe-fn? n)))
+                                       (conflict rk o dc n)))]
                           (do (report! n m)
                               ;; (cpp-singles: GCC's note at the earlier declaration, which a dg-error's later branch may take,
                               ;; arbace.repr.cpp.dg/alt-hits: cpp0x/override2.C's `has a previous declaration|previously declared
@@ -4058,7 +4090,7 @@
                         :let [in (vec (:inner cs))
                               range? (and (= 3 (count in)) (lit (nth in 1)))
                               lo (lit (first in)) hi (if range? (lit (nth in 1)) lo)]
-                        :when (and lo hi)]
+                        :when (and lo hi (<= (long lo) (long hi)))] ; (an empty range, `5 ... 4`, holds no value: g++ warns)
                   (when (some (fn [[a z]] (and (<= (long a) (long hi)) (<= (long lo) (long z)))) seen)
                     (when-let [o (get-in cs [:range :begin :offset])]
                       (when (= main (or (get-in cs [:range :begin :file]) main))
@@ -4909,7 +4941,11 @@
                 (not (reach? x)) nil
                 (map? x)
                 (let [k (:kind x)
-                      vars (cond (#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "LambdaExpr"} k)
+                      vars (cond (#{"FunctionTemplateDecl" "ClassTemplateDecl" "ClassTemplatePartialSpecializationDecl"} k) (assoc vars ::tmpl true)
+                                 ;; (cpp-checker-own-1224: in a template a requirement whose expression is ill-formed answers false,
+                                 ;; [expr.prim.req.general]/5: `requires { y = 1; }` of a const y)
+                                 (and (= "RequiresExpr" k) (::tmpl vars)) {}
+                                 (#{"FunctionDecl" "CXXMethodDecl" "CXXConstructorDecl" "CXXDestructorDecl" "LambdaExpr"} k)
                                  (into vars (for [pv (:inner x) :when (and (= "ParmVarDecl" (:kind pv)) (string? (:name pv)))] [(:name pv) pv]))
                                  ;; (a for, if, while or switch statement's own variables, its init-statement's or condition's)
                                  (#{"ForStmt" "IfStmt" "WhileStmt" "SwitchStmt" "CXXForRangeStmt" "CXXCatchStmt"} k)
@@ -5869,7 +5905,7 @@
             (when (contains? tmpls x)
               (if-not (defined? x)
                 (at! o (str "invalid use of incomplete type '" x "<" (str/trim args) ">'"))
-                (when-let [r (when (seq parts) (pattern x))]
+                (when-let [r (when (and (seq parts) (not (:_pspec d))) (pattern x))] ; (cpp-checker-own-1224: a partial specialization's member no)
                   (let [nm (first parts)
                         mem (some #(when (= nm (:name %)) %) (:inner r))]
                     (cond
@@ -6078,8 +6114,9 @@
                    "ClassTemplatePartialSpecializationDecl"
                    (when (and (:completeDefinition n) (= main (get-in n [:loc :file])) (get-in n [:loc :offset]) (:_targtext n)
                               (not (:requiresClause n)) (not (some #(= "ConceptSpecializationExpr" (:kind %)) (mapcat :inner (:inner n)))))
-                     (let [;; (cpp-checker-share-1224: a non-type parameter's type too, `R (C::*M)()` beside `R (C::*M)() const` of <M>)
-                           ps (mapv (juxt :kind :name :isParameterPack #(get-in % [:type :qualType])) (filter #(str/ends-with? (str (:kind %)) "ParmDecl") (:inner n)))
+                     ;; (and its values' types, cpp-checker-own-1224: `template <class R, class C, R (C::*M)()> struct X<M>` beside one of const members)
+                     (let [ps (mapv (juxt :kind :name :isParameterPack #(when (= "NonTypeTemplateParmDecl" (:kind %)) (get-in % [:type :qualType])))
+                                    (filter #(str/ends-with? (str (:kind %)) "ParmDecl") (:inner n)))
                            k [path (:name n) (str/replace (str (:_targtext n)) #"\s+" "") ps]]
                        (if (.containsKey seen k)
                          (let [[l c] (line-col starts (long (get-in n [:loc :offset])))]
@@ -7398,7 +7435,16 @@
                                                      (= c \() (recur (inc j) a (inc d))
                                                      (= c \)) (recur (inc j) a (max 0 (dec d)))
                                                      :else (recur (inc j) a d)))))]
-                                 (when (pos? i) [(str/replace (subs qt 0 i) #"\s+" "") (str/replace (subs qt i) #"\s+" "")])))]
+                                 (when (pos? i) [(str/replace (subs qt 0 i) #"\s+" "") (str/replace (subs qt i) #"\s+" "")])))
+        ;; (cpp-checker-own-1224: a member function's trailing requires-clause, a part of its signature, [defns.signature.member])
+        req (fn [n] (when-let [b (mine-at n main)]
+                      (let [e (long (loop [i (long b) d 0]
+                                      (if (>= i (count src)) i
+                                          (let [c (.charAt src (int i))]
+                                            (cond (= c \() (recur (inc i) (inc d)) (= c \)) (recur (inc i) (dec d))
+                                                  (and (<= d 0) (or (= c \;) (= c \{))) i
+                                                  :else (recur (inc i) d))))))]
+                        (some-> (re-find #"(?s)\brequires\b.*" (subs src (long b) e)) (str/replace #"\s+" "")))))]
     (walk-kinds #{"CXXRecordDecl"} (fn [n _]
                   (when (and (= "CXXRecordDecl" (:kind n)) (:completeDefinition n))
                     (let [ms (:inner n)
@@ -7410,7 +7456,7 @@
                           "UsingDecl" (when-let [t (some-> (:_text m) (str/replace #"\s+" ""))]
                                         (when-not (.add seen-u t) (report! m (str "redeclaration of '" (:_text m) "'"))))
                           "CXXMethodDecl" (when-let [[r sg] (and (string? (:name m)) (split (str (get-in m [:type :qualType]))))]
-                                            (let [k [(:name m) sg]]
+                                            (let [k [(:name m) sg (req m)]]
                                               (if-let [r0 (.get seen-f k)]
                                                 (when (and (not= r0 r) (not (re-find #"auto|decltype" (str r0 r))))
                                                   (report! m (str "'" (:name m) "' cannot be overloaded with a function differing only in its return type")))
@@ -8417,6 +8463,10 @@
                 (let [[l c] (line-col starts (long o))]
                   (.add out {:line l :col c :kind :error :rule :decl-spec :msg msg}))))
         n-src (count src)
+        ;; (cpp-checker-own-1224: the specifiers are read off the text without its comments: `// a consteval constructor` before a class was
+        ;; one of its specifiers)
+        ^String src (if (and (or (str/includes? src "consteval") (str/includes? src "constinit")) (or (str/includes? src "//") (str/includes? src "/*")))
+                      (convert/decomment src) src)
         ;; (the decl-specifier's own place, where GCC reports these: the keyword in the declaration's specifiers)
         kw-at! (fn [n ^String w msg]
                  (let [b (get-in n [:range :begin :offset]) e (get-in n [:loc :offset])
@@ -11227,7 +11277,32 @@
   [u starts ^String src ^String main]
   (let [out (java.util.ArrayList.)
         seen (java.util.HashSet.)
-        targ-text (fn [a] (or (get-in a [:type :qualType]) (pr-str (mapv #(or (:value %) (:kind %)) (filter map? (:inner a))))))]
+        ;; (cpp-checker-own-1224: an argument by its type, by its value where the parameter's type is a fundamental one written in its
+        ;; template's head, else by its text: `f<1>` and `f<1u>` of `template <auto V> int f()` are two specializations, and so are
+        ;; `f<x>` and `f<y>` of two enumerators, `f<&a>` and `f<&b>`, which had been one, as `g<-1>` and `g<-2>`)
+        own-type (let [hs (java.util.HashSet.)]
+                   (walk-kinds #{"FunctionTemplateDecl" "VarTemplateDecl"}
+                               (fn [t _] (when (some #(and (= "NonTypeTemplateParmDecl" (:kind %))
+                                                           (not (re-matches #"(?:(?:const|unsigned|signed|char|short|int|long|bool|char8_t|char16_t|char32_t|wchar_t)\s*)+" (str (get-in % [:type :qualType])))))
+                                                     (:inner t))
+                                           (.add hs (:name t))))
+                               (:nodes u) nil)
+                   hs)
+        written (fn [n] ; the template arguments' text after the declarator-id's name
+                  (let [o (long (mine-at n main)) i (+ o (count (str (:name n))))]
+                    (when (and (<= i (count src)) (re-find #"^\s*<" (subs src i)))
+                      (loop [j i a 0 d 0]
+                        (if (>= j (count src)) nil
+                            (let [c (.charAt src (int j))]
+                              (cond (and (= c \<) (zero? d)) (recur (inc j) (inc a) d)
+                                    (and (= c \>) (zero? d)) (if (= a 1) (str/replace (subs src i (inc j)) #"\s+" "") (recur (inc j) (dec a) d))
+                                    (#{\( \[ \{} c) (recur (inc j) a (inc d))
+                                    (#{\) \] \}} c) (recur (inc j) a (dec d))
+                                    :else (recur (inc j) a d))))))))
+        targ-text (fn [a] (or (get-in a [:type :qualType]) (some-> (:value a) str)))
+        targs-key (fn [n targs] (let [ts (mapv targ-text targs)]
+                                  (if (and (every? some? ts) (not (.contains own-type (:name n)))) ts
+                                      (or (written n) [ts (pr-str (mapv #(mapv :kind (filter map? (:inner %))) targs))]))))]
     (letfn [(w [nodes path]
               (doseq [n nodes :when (map? n)]
                 (case (:kind n)
@@ -11244,7 +11319,7 @@
                       (let [b (get-in n [:range :begin :offset]) e (mine-at n main)
                             qual (when (and (integer? b) (integer? e) (<= 0 (long b) (long e) (count src)))
                                    (str/replace (subs src b e) #"\s+" ""))
-                            k [path (:name n) (str (get-in n [:type :qualType])) (mapv targ-text targs) qual]]
+                            k [path (:name n) (str (get-in n [:type :qualType])) (targs-key n targs) qual]]
                         (if (.contains seen k)
                           (let [[l c] (line-col starts (long (mine-at n main)))]
                             (.add out {:line l :col c :kind :error :rule :redefinition :msg (str "redefinition of the explicit specialization '" (:name n) "'")}))

@@ -6213,7 +6213,7 @@
   template-head, its parameters and constraints the same as written: else GCC's \"declaration ... with different
   constraints\", at the member's name."
   [t n]
-  (when-let [h (when (and (sema/checking?) (not (sema/header-node? n))) sema/*on-refusal*)]
+  (when-let [h (when (and (sema/checking?) (not (sema/header-node? n)) (not (some :_pspec (cons n (kids n))))) sema/*on-refusal*)]
     (let [;; (a member template's node starts at its own template-head, its declaration's at the outer one: the longer text)
           text (->> (cons n (kids n)) (map node-text) (filter #(and % (re-find #"^\s*template\b" %))) (sort-by count) last)
           mine (outer-head text)
@@ -6469,6 +6469,8 @@
 
 (declare attach-member-template! ool-partial ool-unmatched!)
 
+(declare ool-partial)
+
 (defn- attach-nested!
   "cpp-sema-misc, the checker: a member of a member class template defined outside both (`template<class T> template<class U>
   void A<T>::B2<U>::f() {...}`, [temp.mem]/1, o from the outer template `otid`'s :ool-nested) given to the specialization
@@ -6477,6 +6479,16 @@
   (let [c (abi/cls cid)
         [oparams oargs] (or pb [(:params (tmpl otid)) (:targs c)])
         mt (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (.get ^java.util.HashMap (:names (:scope c)) (:mt o)))]
+    (if (:pforms o)
+      ;; (cpp-checker-own-1224: a member of a partial specialization of the member template, `A<T>::M<U *>::g`)
+      (let [pt (when (and mt (not (:tmpl? o))) (ool-partial (tmpl mt) (:pnames o) (:pforms o) (or (node-text (:node o)) "")))
+            o2 (assoc (dissoc o :mt :outer-pnames :pforms) :outer [(:outer-pnames o) oparams oargs])]
+        (cond
+          pt (do (upd-tmpl! mt update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool (fnil conj []) o2) %) ps)))
+                 (doseq [[_ icid] (:insts (tmpl mt))]
+                   (when-let [pb (:from-partial (abi/cls icid))] (when (= (:id pt) (first pb)) (attach-one! mt icid o2 (rest pb))))))
+          (not (sema/checking?)) (fail :template "a member of a specialization of the member template " (:mt o) " of " (:name c) ", which is no partial specialization of it declared before")))
+    (do
     (when-not (or (sema/checking?) (and mt (= (count (:pnames o)) (count (:params (tmpl mt))))))
       (fail :template "no member class template " (:mt o) " of " (:name c) " with " (count (:pnames o)) " parameters"))
     (when (and mt (= (count (:pnames o)) (count (:params (tmpl mt)))))
@@ -6486,7 +6498,7 @@
           (do (upd-tmpl! mt update :ool-tmpls (fnil conj []) o2)
               (doseq [[_ icid] (:insts (tmpl mt))] (when (:from-primary (abi/cls icid)) (attach-member-template! icid o2 (:params (tmpl mt))))))
           (do (upd-tmpl! mt update :ool (fnil conj []) o2)
-              (doseq [[_ icid] (:insts (tmpl mt))] (when (:from-primary (abi/cls icid)) (attach-one! mt icid o2)))))))))
+              (doseq [[_ icid] (:insts (tmpl mt))] (when (:from-primary (abi/cls icid)) (attach-one! mt icid o2)))))))))))
 
 (defn- split-qualifier
   "The qualifier `qt` before its last template-id, or nil: `n::A<T>::M<U>` gives `n::A<T>`, `n::A<T>` nil (its rest plain names)."
@@ -6499,6 +6511,13 @@
               (#{\> \)} c) (recur (inc i) (dec d) at)
               (and (zero? d) (= c \:) (str/starts-with? (subs qt i) "::")) (recur (+ i 2) d i)
               :else (recur (inc i) d at))))))
+
+(defn- nested-forms
+  "The arguments of the last template-id of the qualifier `qt`, `<U *>` of `A<T>::M<U *>`, or nil when they are the names `pnames` of the
+  member template's head, the primary's."
+  [qt pnames]
+  (let [f (ct/parse-type (subs qt (+ 2 (count (split-qualifier qt))))) forms (when (and (seq? f) (= '<> (first f))) (nnext f))]
+    (when-not (= (map #(str (if (and (seq? %) (= 'pack-expand (first %))) (second %) %)) forms) (map str pnames)) (or (seq forms) [::none]))))
 
 (defn- ool-nested-def!
   "cpp-headers-3-1224, the code generator: a member of a member class template of a class template, defined outside both, `template <class T>
@@ -6518,9 +6537,10 @@
         forms (args outer)
         pt (ool-partial ot h1 forms text)
         _ (ool-unmatched! ot pt h1 forms on outer)
-        _ (when-not (= (map #(str (if (and (seq? %) (= 'pack-expand (first %))) (second %) %)) (args (subs qt (+ 2 (count outer))))) (map str h2))
-            (fail :template what ", a specialization of the member template " cn))
-        o {:k (if (= "VarDecl" (:kind n)) :var :fn) :node n :outer-pnames (vec h1) :pnames (vec h2) :mt cn :nested nested :tmpl? tmpl?}]
+        o (when-let [fs (nested-forms qt h2)] {:pforms fs})
+        ;; (the parser's mark: such a partial specialization is declared)
+        _ (when (and o (not (some :_pspec (cons n (kids n))))) (fail :template what ", a specialization of the member template " cn " not declared before"))
+        o (merge o {:k (if (= "VarDecl" (:kind n)) :var :fn) :node n :outer-pnames (vec h1) :pnames (vec h2) :mt cn :nested nested :tmpl? tmpl?})]
     (if pt
       (upd-tmpl! otid update :partials (fn [ps] (mapv #(if (= (:id %) (:id pt)) (update % :ool-nested (fnil conj []) o) %) ps)))
       (upd-tmpl! otid update :ool-nested (fnil conj []) o))
@@ -8269,9 +8289,8 @@
   member not the primary template's."
   [t pt pnames forms cn qt]
   (when (and (nil? pt) (not (sema/checking?))
-             (some (fn [f] (let [f (if (and (seq? f) (= 'pack-expand (first f))) (second f) f)]
-                             (not (and (symbol? f) (some #{(str f)} (map str pnames))))))
-                   forms)
+             ;; (the parameters in another order too, `D<U, T>` of `template <class T, class U>`: it was the primary's)
+             (not= (map #(str (if (and (seq? %) (= 'pack-expand (first %))) (second %) %)) forms) (map str pnames))
              (let [own (ool-own-forms t pnames)
                    qa (ool-args t (:params t) (:id t) pnames forms)]
                (not (and qa (= qa (ool-args t (:params t) (:id t) pnames own))))))
@@ -9694,7 +9713,8 @@
               on (second (re-find #"^([A-Za-z_]\w*)<" qt))
               otid (some #(when (and (= :tmpl (:e %)) (= :class (:tk %))) (:id %)) (sema/lookup scope on))
               [h1 h2] (header-param-lists text)
-              o {:k :fn :node n :outer-pnames (vec h1) :pnames (vec h2) :mt cn :nested nested}]
+              pf (when (split-qualifier qt) (nested-forms qt h2))
+              o (cond-> {:k :fn :node n :outer-pnames (vec h1) :pnames (vec h2) :mt cn :nested nested} pf (assoc :pforms pf))]
           (upd-tmpl! otid update :ool-nested (fnil conj []) o)
           (doseq [[_ cid] (:insts (tmpl otid))] (when (:from-primary (abi/cls cid)) (attach-nested! otid cid o)))
           :template)
@@ -9757,7 +9777,7 @@
             ;; ("nested name specifier 'A<N, T>' for declaration does not refer into a class, class template or class template partial
             ;; specialization"), which declares nothing; parse/fused-params1.C)
             (and (sema/checking?) sema/*on-refusal* (not (sema/header-node? n)) (seq pnames) (seq forms) (empty? (:nested o))
-                 (every? #(and (symbol? %) (nil? (namespace %)) (some #{(name %)} (map str pnames))) forms)
+                 (nil? pt) (every? #(and (symbol? %) (nil? (namespace %)) (some #{(name %)} (map str pnames))) forms)
                  (not= (mapv name forms) (mapv str pnames))
                  (not-any? #(str/ends-with? (str %) "...") pnames))
             (do (sema/*on-refusal* (ex-info (str "codegen: nested name specifier '" qt "' for declaration does not refer into a class template or partial specialization")
