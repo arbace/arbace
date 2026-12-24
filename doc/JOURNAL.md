@@ -4115,3 +4115,10 @@ Decision CRS23-A5-B22 is built as recommended, not ruled.
 - **Rows:** test/cpp/selftest/packed/r1.C to r7.C (each line g++ refuses marked, with a control) and eleven rows packed-ref-* of the silent runner, by both compilers' outputs; mutants of the two last rules each fail their row.
 - **Read by** a32a3ed09cf94c3da once and by a99929d97b3e0e0e0 five times, the last at 0db24d7dd1: yes. **Left, all loud:** a packed member whose class has only `X(X&)`, in a class never copied, is refused where g++ takes it; a packed anonymous union, a packed reference and a bit-field with its own packing are refused by name; the checker doesn't yet refuse the implicit copy of a packed member that isn't copied trivially (the generator does). `(const unsigned &)i` of an int, a temporary by g++ and the field by ours, is cpp-implicit-copies-1224's.
 - **At the landing:** the samples of the code generator were not made again on the merged tree; the Mac makes them all once behind this landing.
+
+## 2026-12-24 13:54 UTC: Go's initialization order: three annotations main lacked (land-io)
+
+- **What:** `bin/goi init-order`, the first command of goi-check, named four faults on main: arbace/crt's `:init-order` lacked MmapApart (go/arbace/crt/mem.ae) and arbace/oi's lacked atom0 (go/arbace/oi/ext_array.ae), on both architectures; and crt's constant hostLazy had no `:val`, so a program goi interprets with crt stopped at "Go check errors in package arbace/crt". Found by a99929d97b3e0e0e0 while running Python programs.
+- **Cure:** the two names at their files' places in Go's order, `:val` true on Linux and false elsewhere. The compiled executables were never wrong: gc orders by itself.
+- **Checks:** `bin/goi init-order` 0 faults over 67 packages, its control reported. Not run: goi-check whole.
+- **Why it came through:** the landings' light checks don't run init-order (16 s); from now on they do when go/arbace changed.
