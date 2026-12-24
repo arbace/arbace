@@ -1,5 +1,5 @@
 # bin/core-kernel wasm-flat --controls (doc/core/SPEC.md §22.10, §22.13), sourced by bin/lib/core/wasm-flat: the scripts
-# test/core/kernel/wasm-flat-{controls,reenter,more,deep,simd,exn,types,atomics,diff}.wast pass on the evaluator and natively, no row refused
+# test/core/kernel/wasm-flat-{controls,reenter,more,deep,simd,exn,types,atomics,wait,diff}.wast pass on the evaluator and natively, no row refused
 # and every function native; more's native run leaves the evaluator no more accesses of memory, and no more steps, than its two
 # numbers; each mutant of wasm-flat-controls.txt (MUTANT ROW...) fails exactly the rows it names of the scripts it names, on the evaluator
 # (native:MUTANT: natively; wasm-flat-diff.wast is wasm-diff's seed, doc/core/SPEC.md §22.21);
@@ -12,13 +12,19 @@ flat_steps() { [ -s "$2" ] && awk -F'\t' -v p="$1" '$4 ~ p { s += $5 } END { pri
 run_wasm_flat_controls() {
   local w=$1 t=$root/test/core/kernel isa=arm64 m want got rc=0 d n s side i
   [ "$(uname -m)" = x86_64 ] && isa=amd64
-  printf 'test/core/kernel/wasm-flat-%s.wast\n' controls reenter more deep simd exn types atomics diff > "$w/fixture.txt"
+  printf 'test/core/kernel/wasm-flat-%s.wast\n' controls reenter more deep simd exn types atomics wait diff > "$w/fixture.txt"
   flat_plans "$w/fixture.txt" "$w" || return 1
   flat_tool units "$root" "$w" "$w/plans.list" "$isa" > "$w/units.log" || { cat "$w/units.log"; return 1; }
   n=$(awk -F'\t' '{ s += $7 } END { print s + 0 }' "$w/units.tsv")
   if [ "$n" = 0 ]; then echo "   ok   every function native"; else echo "   FAIL $n functions not native"; rc=1; fi
   flat_side "$w" eval; flat_tool judge "$w" eval - || rc=1
   flat_side "$w" native; flat_tool judge "$w" native - || rc=1
+  # wasm-flat-wait.wast's waits take 200 ms in all (wasm-wait-timeout-1224): a floor of each side's run, no ceiling
+  for side in eval native; do
+    got=$(awk -F'\t' '$1 == "wasm-flat-wait.wast" { print $3 }' "$w/$side/time.tsv")
+    if awk -v t="${got:-0}" 'BEGIN { exit !(t >= 0.2) }'; then echo "   ok   wait: $side took ${got} s, its waits 0.2"
+    else echo "   FAIL wait: $side took ${got:-no time} s, its waits alone take 0.2"; rc=1; fi
+  done
   wasm_floor "$w" "$isa" || rc=1
   wasm_floor_cut "$w/floor-cut" "$isa" || rc=1
   while read -r m want; do
@@ -38,7 +44,7 @@ run_wasm_flat_controls() {
     esac
     side=eval i=-; case $m in native:*) side=native i=$isa ;; esac
     d=$w/${m/:/-}; mkdir -p "$d"
-    for s in controls reenter more deep simd exn types atomics diff; do
+    for s in controls reenter more deep simd exn types atomics wait diff; do
       case " $want" in *" $s#"*) grep "wasm-flat-$s.wast" "$w/plans.list" ;; esac
     done > "$d/plans.list"
     flat_tool units "$root" "$d" "$d/plans.list" "$i" "${m#native:}" > "$d/units.log" || { cat "$d/units.log"; rc=1; continue; }

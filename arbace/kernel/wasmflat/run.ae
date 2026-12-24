@@ -172,20 +172,24 @@
         {:fns (vec (:fns emit/*fr*)) :sts (vec (:sts emit/*fr*)) :objs objs :fcands []}))))
 
 (defn layer-context
-  "The layer's fragment and names with musl's library: what every script links."
+  "The layer's fragment and names with musl's library: what every script links; :wait the fragment one with a wait links too."
   [root ^String work]
   (.mkdirs (java.io.File. (str work "/c")))
   (let [h ((requiring-resolve 'arbace.repr.c.host/load-host) (str root "/test/c/host"))
         lib ((requiring-resolve 'arbace.c.runtime/library) h root)
-        _ (spit (str work "/c/layer.c") ((requiring-resolve 'arbace.cpp.lower/runtime-c) "arbace/kernel/wasmflat/rt.c.ae"))
-        t ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] (str work "/c") "layer.c")
-        _ (when-not (= :ok (:status t)) (throw (ex-info (str "the layer: " (:message t)) {})))]
-    {:lib lib :layer ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit t))}))
+        part (fn [src c]
+               (spit (str work "/c/" c) ((requiring-resolve 'arbace.cpp.lower/runtime-c) src))
+               (let [t ((requiring-resolve 'arbace.kernel.cstruct/read-tu) h ["-std=gnu23"] (str work "/c") c)]
+                 (when-not (= :ok (:status t)) (throw (ex-info (str "the layer: " (:message t)) {})))
+                 ((requiring-resolve 'arbace.c.build/unit-fragment) (:unit t))))]
+    {:lib lib :layer (part "arbace/kernel/wasmflat/rt.c.ae" "layer.c") :wait (part "arbace/kernel/wasmflat/wait.c.ae" "wait.c")}))
 
 (defn link
   "The fragments linked with the layer and the parts of musl they name: the node program's text."
-  ^String [{:keys [lib layer]} frags]
-  (let [all (conj (vec frags) layer) names (map frag-names all)
+  ^String [{:keys [lib layer wait]} frags]
+  (let [all (conj (vec frags) layer)
+        all (cond-> all (some #(contains? (second (frag-names %)) "wf$wait_out") all) (conj wait))
+        names (map frag-names all)
         pd (reduce into #{} (map first names)) pr (reduce into #{} (map second names))
         fks (set (for [fr all [key] (:fns fr) :when (string? key)] key))
         left (filter fks (unresolved {:lib lib} [pd pr] #{"setjmp" "longjmp"})) ; ci's own natives
