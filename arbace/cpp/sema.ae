@@ -15150,7 +15150,6 @@
                (var-node (:id e))))
       ;; a structured binding of an array's element or a data member: the subobject's expression (decomposition!)
       :binding (cond (not (and (:lambda ctx) (not= (:fn e) (:fn-id ctx)))) (:expr e)
-                     (checking?) (fail :decl "a structured binding captured by a lambda")
                      (or *unevaluated* (not (#{:local :param} (:sto e)))) (:expr e)
                      :else (capture-field ctx e))
       :capfield (if-let [sid (and (:xobj-self ctx) (nil? (:this-type ctx)) (:xobj-self ctx))]
@@ -18616,7 +18615,7 @@
                 (fail :lambda "a capture of a generic lambda its definition did not name: " (if (= :this k) "this" (:name (var* k)))))
             mode (or (get (:explicit lam) k) (:default lam))
             ;; (cpp-diff-1223, the code generator: a structured binding, its entity the key, captured as the object it names)
-            v (cond (= :this k) nil (map? k) {:name nil :ty (:ty (:expr k))} :else (var* k))]
+            v (cond (= :this k) nil (map? k) {:name (:cx-name k) :ty (:ty (:expr k))} :else (var* k))]
         ;; (cpp-indep3, the checker: a variable that is not captured is reported where it is named, at the node analyzed, and
         ;; the analysis goes on as if it were captured by reference, so the lambda's type stays what GCC deduces -- its
         ;; return type the variable's, cpp0x/lambda/lambda-err2.C's `[]() { return a(); }` still returning bool)
@@ -18794,24 +18793,22 @@
         (recur (:parent s) inner)))))
 
 (defn- gen-capture-keys
-  "cpp-diff-1223, the code generator: the keys (capture-field's) of a simple-capture `nm` that names no single variable: a function
+  "cpp-diff-1223, cpp-checker-share-1224 the checker too: the keys (capture-field's) of a simple-capture `nm` that names no single variable: a function
   parameter pack's expansion, `x...`, its elements' ([expr.prim.lambda.capture]/17), or a structured binding, itself (/8, C++20's
   P1091 and P1381); nil for another."
   [scope nm]
-  (when-not (checking?)
-    (if-let [[_ x] (re-matches #"(?s)([A-Za-z_][A-Za-z_0-9]*)\s*\.\.\." nm)]
-      (when-let [e (or (first (filter #(= :varpack (:e %)) (lookup scope x))) (pack-in-elements scope x))] (vec (:ids e)))
-      (when (re-matches #"[A-Za-z_][A-Za-z_0-9]*" nm)
-        (let [e (first (lookup scope nm))] (when (= :binding (:e e)) [e]))))))
+  (if-let [[_ x] (re-matches #"(?s)([A-Za-z_][A-Za-z_0-9]*)\s*\.\.\." nm)]
+    (when-let [e (or (first (filter #(= :varpack (:e %)) (lookup scope x))) (pack-in-elements scope x))] (vec (:ids e)))
+    (when (re-matches #"[A-Za-z_][A-Za-z_0-9]*" nm)
+      (let [e (first (lookup scope nm))] (when (= :binding (:e e)) [e])))))
 
 (defn- gen-explicit
   "The explicit captures `explicit` {key mode} with gen-capture-keys' of the lambda-introducer's `items`."
   [explicit scope items]
-  (if (checking?) explicit
-      (into explicit (for [it items :when (not (#{"=" "&" "this" "*this"} it)) :when (not (str/includes? it "="))
-                           :let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]
-                           k (gen-capture-keys scope nm)]
-                       [k (if byref :ref :copy)]))))
+  (into explicit (for [it items :when (not (#{"=" "&" "this" "*this"} it)) :when (not (str/includes? it "="))
+                       :let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]
+                       k (gen-capture-keys scope nm)]
+                   [k (if byref :ref :copy)])))
 
 (defn- lambda-nx?
   "Review CT2: whether a lambda's head (its text before the body) declares the call operator noexcept, by the
@@ -19218,7 +19215,7 @@
                                    (when w (doseq [k (:ids w)] (capture-field lctx k)))
                                    (when-not (and w (not (contains? outside x))) (first (lookup (:scope ctx) x))))]
                       (when (and (not (checking?)) (= :varpack (:e e))) (doseq [k (:ids e)] (capture-field lctx k)))
-                      (when (and (not (checking?)) (= :binding (:e e)) (#{:local :param} (:sto e))) (capture-field lctx e))
+                      (when (and (= :binding (:e e)) (#{:local :param} (:sto e))) (capture-field lctx e)) ; (cpp-checker-share-1224: the checker too)
                       (when (= :var (:e e))
                         (let [v (var* (:id e))]
                           (when (and (#{:local :param} (:storage v)) (:fn v))
@@ -22243,7 +22240,7 @@
         ecv (abi/non-ref t)
         E (abi/unq ecv)
         n (count bs)
-        bind! (fn [b x & [mt]] (enter! (:scope ctx) (:name b) {:e :binding :expr x :mty mt :fn (:fn-id ctx) :sto (:storage (var* eid))}))
+        bind! (fn [b x & [mt]] (enter! (:scope ctx) (:name b) (cond-> {:e :binding :expr x :mty mt :fn (:fn-id ctx) :sto (:storage (var* eid))} (checking?) (assoc :cx-name (:name b)))))
         tuple-n (when (abi/class? E)
                   (let [tn (str "__bindingE" eid)]
                     (enter! (:scope ctx) tn {:e :type :ty ecv})
