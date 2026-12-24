@@ -294,6 +294,36 @@ set-id and sticky ones too, less the host process's umask, which is the program'
       (set! gf bit-or syscall/O_DSYNC)))
   (os/OpenFile path gf (fileMode mode)))
 
+(go/func hostOpenFifo "hostOpenFifo opens a FIFO, never waiting for its other end (Sys.openFifo): O_NONBLOCK on the host's open, where a writer without
+a reader is ENXIO.
+" [^string path ^int gf ^int flags] :results [(* os/File) error]
+  (hostOpen path (bit-or gf syscall/O_NONBLOCK) flags 0 0))
+
+(go/func hostFifoHold "hostFifoHold is a path that names the FIFO at path itself, whatever becomes of that name (an O_PATH descriptor's in /proc; path where
+the host has none), and what ends it.
+" [^string path] :results [string (func [])]
+  (let [(values fd err) (syscall/Open path (bit-or 0x200000 syscall/O_CLOEXEC) 0)] ; O_PATH
+    (when (!= err nil)
+      (return path (fn [])))
+    (let [held (+ "/proc/self/fd/" (strconv/Itoa fd))]
+      (when [(values _ err) (os/Stat held)] (!= err nil)
+        (syscall/Close fd)
+        (return path (fn [])))
+      (return held (fn [] (syscall/Close fd))))))
+
+(go/func hostFifoWriter "hostFifoWriter is whether a writer has opened the FIFO since f, its reader, was (fifo_open's w_counter, which Linux shows to
+a reader opened with O_NONBLOCK): poll's POLLIN, or POLLHUP, which such a reader has only once a writer came and went; else a read's EAGAIN,
+which is 0 with no writer: a byte that comes between the two is b.
+" [^{:tag (* os/File)} f] :results [^bool came ^{:tag (slice byte)} b]
+  (when [(values ev ok) (hostPoll f 1)] (or (not ok) (!= ev 0))
+    (return true nil))
+  (let [b1 (make (slice byte) 1)
+        (values n err) (hostTryIO f true b1)]
+    (return (or (> n 0) (!= err nil)) (subslice b1 _ n))))
+
+(go/func hostMknod "hostMknod is the host's mknod of a file that is no device.\n" ^error [^string path ^uint32 mode]
+  (syscall/Mknod path mode 0))
+
 (go/func hostUmask "hostUmask is the host process's umask, which the program begins with as any process with its caller's: /proc's word for it, since
 umask(2) tells it only by changing it; without /proc (or before Linux 4.7), by umask(2) twice.
 " ^uint32 []
