@@ -18,7 +18,7 @@ extern char **environ;
 static int bad;
 #define CK(x) ((x) ? (void)0 : (void)(fprintf(stderr, "line %d: %s (errno %d)\n", __LINE__, #x, errno), bad++))
 
-static int child(void) {
+static int child(char *self) {
   char b[8] = "";
   struct stat st;
   CK(fcntl(39, F_GETFL) == (O_RDWR | O_APPEND | O_LARGEFILE) || fcntl(39, F_GETFL) == (O_RDWR | O_APPEND | 0100000)), CK(!(fcntl(39, F_GETFD) & FD_CLOEXEC));
@@ -27,12 +27,16 @@ static int child(void) {
   CK(fcntl(41, F_GETFD) == -1 && errno == EBADF);
   CK(write(42, "x", 1) == 1);
   CK(write(1, "ask\n", 4) == 4), CK(read(0, b, 8) == 4 && !memcmp(b, "yes\n", 4));
+  int s, p;
+  char *a[] = {self, "child", "of the child", 0};
+  CK(!fcntl(39, F_SETFD, FD_CLOEXEC)), close(40), CK(!posix_spawn(&p, self, 0, 0, a, environ)), CK(waitpid(p, &s, 0) == p && !s);
   signal(SIGPIPE, SIG_IGN), CK(write(1, "more", 4) == -1 && errno == EPIPE);
   return bad != 0;
 }
 
 int main(int n, char **v) {
-  if (n > 1) return child();
+  if (n > 2) return !(fcntl(39, F_GETFD) == -1 && fcntl(40, F_GETFD) == -1 && fcntl(41, F_GETFD) == -1 && fcntl(42, F_GETFD) == 0);
+  if (n > 1) return child(v[0]);
   int in[2], out[2], other[2], s, p, fd = open(F, O_RDWR | O_CREAT | O_TRUNC | O_APPEND, 0600), d = open(".", O_RDONLY | O_DIRECTORY);
   char *a[] = {v[0], "child", 0}, b[8] = "";
   posix_spawn_file_actions_t f;

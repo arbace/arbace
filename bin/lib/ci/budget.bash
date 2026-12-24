@@ -12,3 +12,12 @@ ci_stdin() {
   case $1 in ci-run/*.c) [ -f "${root:-.}/test/c/run/${n%.c}.stdin" ] && { echo "${root:-.}/test/c/run/${n%.c}.stdin"; return; } ;; esac
   echo "$2"
 }
+# ci_close: the harness's own descriptors above 2 closed (musl's forms lock, the heavy lock's slots), to be called in the subshell that
+# starts a program: since crt-spawn-1224 a program has the descriptors it is started with, as on Linux. 255 is bash's own, close-on-exec.
+ci_close() {
+  local f n
+  for f in /proc/"$BASHPID"/fd/*; do n=${f##*/}
+    case $n in 0|1|2|255|*[!0-9]*) ;; *) eval "exec $n>&-" ;; esac
+  done 2>/dev/null
+  return 0
+}
