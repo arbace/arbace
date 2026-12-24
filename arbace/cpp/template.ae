@@ -283,7 +283,7 @@
   dependent condition kept typed, {:k :elit}."
   nil)
 
-(declare cx-class-targ)
+(declare cx-class-targ call-candidates)
 ;; (cpp-sema-inst (6), the checker) [expr.const]/4-5: a const integral variable is usable in constant expressions only when its
 ;; initializer is a constant expression; an initializer that reads -- an lvalue-to-rvalue conversion, [expr.const]/5.9 -- a
 ;; variable not usable in constant expressions (neither const nor constexpr, not a reference, or a function parameter; or a
@@ -1541,6 +1541,25 @@
                                                (catch Exception _ (fail :template "a character literal " t)))
                                    v (long v)]
                                (if (and (#{"char" "int"} ct) (>= v 2147483648)) (- v 4294967296) v))
+                  ;; (cpp-checker-right-2-1224, the checker: a call of a constexpr function template's specialization deduced from
+                  ;; the constant arguments, [temp.deduct.call], an array bound `static int s[sq(2)]` of a class template's member:
+                  ;; the member had been dropped, "not a constant: sq", then "no member" at `sizeof(A<int>::s)`; constant-tables.cpp)
+                  (and (sema/checking?) (= k :id) (= "(" (peek)) (not= "<" (nth (get ts (inc @pos)) 1 nil))
+                       (let [es (sema/lookup scope t)] (and (some #(and (= :tmpl (:e %)) (= :fn (:tk %))) es) (every? #(#{:tmpl :fn} (:e %)) es))))
+                  (let [_ (next!)
+                        ats (atom [])
+                        args (if (= ")" (peek)) (do (next!) [])
+                               (loop [as []] (let [i @pos a (expr 0) _ (swap! ats conj (binding [sema/*on-refusal* nil] (const-arg-type scope (subvec ts i @pos) @ty))) [_ x] (next!)]
+                                               (if (= x ",") (recur (conj as a)) (conj as a)))))
+                        _ (when-not (and (every? number? args) (every? some? @ats)) (fail :template "constant call " s))
+                        es (sema/lookup scope t)
+                        avs (mapv (fn [v ty] {:op :int :v v :ty ty :cat :pr}) args @ats)
+                        callee {:op :fnset :name t :fns (vec (distinct (keep #(when (= :fn (:e %)) (:id %)) es)))
+                                :tmpls (vec (distinct (keep #(when (= :tmpl (:e %)) (:id %)) es)))}
+                        fids (distinct (concat (:fns callee) (call-candidates {:scope scope} callee avs)))
+                        _ (when (empty? fids) (fail :template "constant call " s))
+                        id (sema/resolve-overload fids avs nil)]
+                    (sema/ce-call-fn id args))
                   ;; a call of a constexpr function (an array bound `int[sq(3)]`) on constant arguments
                   (and (= k :id) (= "(" (peek)) (not (template-name? scope t))
                        (some #(= :fn (:e %)) (sema/lookup scope t)))
