@@ -4612,11 +4612,16 @@
          ;; tzdb.cc's `static const char tzdata_chars[] = R"__libstdcxx__(...)__libstdcxx__";` given to std::size(const
          ;; T (&)[N]), whose N had been nil, the deduction's crash)
          (and (abi/arr? ty) (nil? (:n ty)) (abi/integral? (abi/unq (:of ty))) i
-              (let [s (if (= "InitListExpr" (:kind i)) (when (= 1 (count (kids i))) (first (kids i))) i)]
+              (let [s (if (#{"InitListExpr" "ParenListExpr"} (:kind i)) (when (= 1 (count (kids i))) (first (kids i))) i)]
                 (= "StringLiteral" (:kind s))))
-         (let [s (if (= "InitListExpr" (:kind i)) (first (kids i)) i)
+         (let [s (if (#{"InitListExpr" "ParenListExpr"} (:kind i)) (first (kids i)) i)
                a (analyze {:scope scope :statics (atom [])} s)]
            (if (= :str (:op a)) (assoc ty :n (inc (count (str-units a)))) ty))
+         ;; (cpp-small-1224: by a parenthesized list, an element each, [dcl.init.general]/16.5: `int g[](7, 8);`)
+         (and (abi/arr? ty) (nil? (:n ty)) i (= "call" (:init n)) (>= (long *cxx-year*) 20)
+              (or (not= "ParenListExpr" (:kind i)) (seq (kids i)))
+              (not-any? #(= "PackExpansionExpr" (:kind %)) (cons i (kids i))) (not (abi/arr? (try (resolve-type scope (str (get-in i [:type :qualType]))) (catch arbace.lang.ExceptionInfo _ nil)))))
+         (assoc ty :n (if (= "ParenListExpr" (:kind i)) (count (kids i)) 1))
          :else ty)))
 
 (defn- in-specialization?
@@ -13477,6 +13482,12 @@
                          (= (boolean (:tinst k)) (boolean (:tinst f))))
                 (fail :overload "conversion from " (cx-tyname (:ty a)) " to '" (:name (abi/cls id)) "' is ambiguous (a converting constructor and a conversion function)")))))))))
 
+(defn- by-parens
+  "The initialization `i` of an aggregate from a parenthesized list, marked: a temporary bound to a reference member of it lives until the
+  end of the full-expression, a braced list's alone as long as the aggregate ([class.temporary]/6; codegen's extended-set)."
+  [i]
+  (if (map? i) (assoc i :parens true) i))
+
 (defn- class-init
   "The initialization of an object of class type `t` by the arguments `args` (typed expressions or an init-list)."
   [t args ctx style]
@@ -13562,8 +13573,9 @@
       ;; for the parenthesized arguments, the elements copy-initialized from them in order (CP280 (a); brace elision
       ;; and the narrowing check do not apply: the list's rules, which elide and check more, are not used for a
       ;; refusal -- a list the slice refuses refuses the initialization as before)
+      ;; (an element of several from a braced list too, `A a({1}, 2)`, cpp-small-1224)
       (and (= style :direct) (seq args) (>= (long *cxx-year*) 20) (aggregate? (abi/unq t))
-           (not-any? #(= :init-list (:op %)) args))
+           (or (next args) (not= :init-list (:op (first args)))))
       (try (ctor-init id args ctx)
            (catch arbace.lang.ExceptionInfo x
              (if (and (= :overload (:codegen/refused (ex-data x))) (re-find #"no viable" (str (.getMessage x))))
@@ -13574,7 +13586,7 @@
                  ;; "array must be initialized with a brace-enclosed initializer"; cpp2a/paren-init19.C)
                  (when (checking?)
                    (doseq [[st a] (map vector subs args)]
-                     (when (and (abi/arr? (abi/unq st)) (map? a) (not= :str (:op a)) (some? (:ty a))
+                     (when (and (abi/arr? (abi/unq st)) (map? a) (not (#{:str :init-list} (:op a))) (some? (:ty a))
                                 (not (abi/arr? (abi/unq (abi/non-ref (:ty a))))))
                        (fail :array-init "array must be initialized with a brace-enclosed initializer"))
                      ;; (cpp-sema-ovl: and an element of an aggregate class type copy-initialized from a scalar, which no
@@ -13585,7 +13597,7 @@
                                 (let [at (abi/unq (abi/non-ref (:ty a)))] (or (abi/arith? at) (abi/enum? at) (abi/ptr? at)))
                                 (every? #(:implicit (fnd %)) (ctor-candidates (:id (abi/unq st)))))
                        (fail :conversion "could not convert an expression of a scalar type to the aggregate '" (:name (abi/cls (:id (abi/unq st)))) "' in a parenthesized aggregate initialization"))))
-                 (init-for t {:op :init-list :items (vec args) :paren true} ctx :list))
+                 (by-parens (init-for t {:op :init-list :items (vec args) :paren true} ctx :list)))
                (throw x))))
       ;; (queue 508, the checker: a copy-initialization from another type, by a converting constructor, before C++17
       ;; then copies the prvalue it made, cx-elided-copy!)
@@ -14483,8 +14495,8 @@
         ;; (cpp-sema-rest3, the checker: C++20's parenthesized initialization of an array, [dcl.init.general]/16.5 (P0960R3): the
         ;; elements copy-initialized from the expression-list in order, as a braced list's without brace elision or the
         ;; narrowing check -- a mem-initializer's too: init/array28.C's `x(Foo(4), Foo(5))` of `Foo x[2]`)
-        (and (>= (long *cxx-year*) 20) (abi/arr? tu) (not-any? #(= :init-list (:op %)) src))
-        (init-for t {:op :init-list :items (vec src) :paren true} ctx :list)
+        (and (>= (long *cxx-year*) 20) (abi/arr? tu))
+        (by-parens (init-for t {:op :init-list :items (vec src) :paren true} ctx :list))
         :else (fail :init "several values for a scalar"))
       (nil? src)
       (cond
@@ -22004,8 +22016,10 @@
         init (init-kid n)
         ;; (cpp-sema-inst: not a parenthesized pack expansion, which sizes no array: the branch below judges it)
         t (if (and (abi/arr? t) (nil? (:n t)) init (not (and (checking?) (= "PackExpansionExpr" (:kind init)))))
-            (let [a (analyze ctx init)]
-              (cond (= :init-list (:op a)) (if (and (= 1 (count (:items a))) (= :str (:op (first (:items a))))) (assoc t :n (inc (count (str-units (first (:items a)))))) (assoc t :n (count (:items a))))
+            (let [as (when (and (= "call" (:init n)) (>= (long *cxx-year*) 20)) (if (= "ParenListExpr" (:kind init)) (analyze-args ctx (kids init)) [(analyze ctx init)]))
+                  a (if as (when (= 1 (count as)) (first as)) (analyze ctx init))]
+              (cond (and as (not= :str (:op a)) (not (abi/arr? (abi/unq (abi/non-ref (or (:ty a) {})))))) (assoc t :n (count as)) ; (cpp-small-1224: `S s[](1, 2)`)
+                    (= :init-list (:op a)) (if (and (= 1 (count (:items a))) (= :str (:op (first (:items a))))) (assoc t :n (inc (count (str-units (first (:items a)))))) (assoc t :n (count (:items a))))
                     (= :str (:op a)) (assoc t :n (inc (count (str-units a))))
                     :else t))
             t)
