@@ -518,6 +518,36 @@
             x (binary! h acc (vals i) st attrs)]
         (if last? x (recur x (inc i)))))))
 
+(def ^:dynamic *scope*
+  ;; the function raised, for an assignment's order (arbace.c.build/form-store-order): order-scope's names, and :outer, the ids of
+  ;; the entries of the functions around it
+  nil)
+(def ^:dynamic *hold* nil)  ; the form whose operation is marked :c.hold when it is raised (hold!), an assignment's base
+
+;; store-mark, the control of an assignment's :c.order (bin/lib/core/cgo's cgo_faults and bin/lib/core/c2r's c2r_faults, each with
+;; C's assign-order.c): the store unmarked.
+(def ^:private store-mark-fault? (boolean (some #(= "store-mark" (System/getenv %)) ["CGO_FAULT" "C2R_FAULT"])))
+
+(defn- own? "Whether the entry e is of the function raised, not of one around it." [e] (not (contains? (:outer *scope*) (:id e))))
+
+(defn- store!
+  "The store f of the value form x into the place form pl-f of type pt, ct the type as the raising converts to it, place its raising. Where gcc's order is not the place's and
+  then the value's (the rule is ci's builder's, arbace.c.build/store-order), the value is raised first, and the store is marked
+  :c.order: :value, all of the value before the place; :late, the value's effects first, then the place, then the operation that
+  gives the value (a call, a read, an assignment read again), whose operation is marked :c.hold: what it needs is held before the
+  place (a call's callee first, then its arguments, right to left). cgo and c2r follow the marks."
+  [f pl-f place pt x ct t kids]
+  (let [o (when (and *scope* (not store-mark-fault?))
+            (build/form-store-order *res* *scope* own? pl-f pt x))
+        b (:base o)
+        hold (when (or (:held? o) (#{:call :again} (:how o)))
+               (if (and (seq? b) ('#{real imag} (first b))) (second b) b))]
+    (if o
+      (let [v (binding [*hold* hold] (conv-to (value-of x) ct)) p (place)]
+        [(emit! 'flat.store [p (first v)] (assoc (form-attrs f kids) :c.order (if (= :value (:how o)) :value :late)) t) :value t])
+      (let [p (place) v (conv-to (value-of x) ct)]
+        [(emit! 'flat.store [p (first v)] (form-attrs f kids) t) :value t]))))
+
 (defn- place-of
   "x raised as a place where C wants one (an lvalue), or as a value (a struct returned, a compound literal's ...)."
   [x]
@@ -566,8 +596,19 @@
   [h]
   (and (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (= :fn (:k (chk/unq (or (:t (res-of h)) {}))))))
 
+(declare raise-e*)
+
 (defn raise-e
   "An expression form's operations: [VALUE KIND TYPE], KIND :place (an lvalue) or :value; nil when it gives no value."
+  [f]
+  (if (and *hold* (identical? f *hold*))
+    (let [r (binding [*hold* nil] (raise-e* f)) ^ArrayList ops *ops* i (dec (.size ops))]
+      ;; its operation is the last one raised (store!)
+      (.set ops i (with-attr (.get ops i) :c.hold true))
+      r)
+    (raise-e* f)))
+
+(defn- raise-e*
   [f]
   (let [r (res-of f) t (form-type f)]
     (cond
@@ -576,7 +617,8 @@
         [(emit! 'flat.string [] (leaf-attrs f) :place) :place t]
         (if (and (seq? f) (#{'byte-string 'code-units} (first f)))
           [(emit! 'flat.string [] (leaf-attrs f) :place) :place t]
-          (if (and (seq? f) (= 'lit (first f)) (string? (last f)))
+          ;; (u8"\xff" is a (lit unsigned-char (byte-string 255)): a string too, c2r-silent-1224)
+          (if (and (seq? f) (= 'lit (first f)) (let [s (last f)] (or (string? s) (and (seq? s) (#{'byte-string 'code-units} (first s))))))
             [(emit! 'flat.string [] (leaf-attrs f) :place) :place t]
             [(emit! 'core.lit [] (cond-> (leaf-attrs f) (nil? (res-of f)) (assoc :c.lit-type (enc t))) t) :value t])))
 
@@ -617,10 +659,10 @@
                           (emit! 'scf.comma [(first x)] (form-attrs f (range 1 n)) (when-not (void? t) t) #(for [y (drop 2 f)] (vregion y)))
                           (emit! 'scf.comma [] (form-attrs f (range 1 n)) (when-not (void? t) t) #(for [y (rest f)] (vregion y))))]
                   (when v [v :value t]))
-          set! (let [p (place-of (nth f 1))]
-                 (if (= 3 n)
-                   (let [x (conv-to (value-of (nth f 2)) (nth p 2))]
-                     [(emit! 'flat.store [(first p) (first x)] (form-attrs f [1 2]) t) :value t])
+          set! (if (= 3 n)
+                 (let [pl-f (nth f 1)]
+                   (store! f pl-f #(first (place-of pl-f)) (build/stored-type (res-of pl-f)) (nth f 2) (form-type pl-f) t [1 2]))
+                 (let [p (place-of (nth f 1))]
                    (let [x (operand-of (nth f 3))
                          op (nth f 2)
                          pt (chk/unq (nth p 2)) xt (chk/unq (nth x 2))
@@ -628,12 +670,16 @@
                          ot (cond (shift-heads op) pp
                                   (and (arith? pt) (arith? xt)) (chk/usual pp (promote-of x))
                                   :else pt)
-                         x (if (and (arith? ot) (not (shift-heads op))) (conv-to x ot) x)]
-                     [(emit! 'flat.update [(first p) (first x)] (assoc (form-attrs f [1 3]) :c.op-type (enc ot)) t) :value t])))
-          aset (let [a (value-of (nth f 1)) i (value-of (nth f 2))
-                     p (emit! 'place.index [(first a) (first i)] {:c.part 2} :place)
-                     x (conv-to (value-of (nth f 3)) t)]
-                 [(emit! 'flat.store [p (first x)] (form-attrs f [1 2 3]) t) :value t])
+                         x (if (and (arith? ot) (not (shift-heads op))) (conv-to x ot) x)
+                         ;; the value read after the place's effects (`a[f ()] += g + 1`), or all of it before them
+                         o (when (and *scope* (not store-mark-fault?)) (build/form-update-order *res* *scope* own? (nth f 1) (nth f 3)))]
+                     [(emit! 'flat.update [(first p) (first x)] (cond-> (assoc (form-attrs f [1 3]) :c.op-type (enc ot))
+                                                               o (assoc :c.order o)) t) :value t])))
+          aset (let [[_ a i x] f
+                     ta (chk/decay (chk/unq (form-type a)))]
+                 (store! f (list 'aget a i)
+                         #(let [a (value-of a) i (value-of i)] (emit! 'place.index [(first a) (first i)] {:c.part 2} :place))
+                         (or (:to ta) (:of ta) t) x t t [1 2 3]))
           (inc! dec! pre-inc! pre-dec!) (let [p (place-of (nth f 1))]
                                           [(emit! 'flat.update [(first p)] (form-attrs f [1]) t) :value t])
           addr (let [p (place-of (nth f 1))] [(emit! 'flat.addr [(first p)] (form-attrs f [1]) t) :value t])
@@ -704,7 +750,9 @@
             (and (symbol? h) (let [rh (res-of h)] (or (:builtin rh) (:builtin-call r))))
             (let [kids (vec (remove #(data-pos? (nth f %)) (range 1 n)))
                   as (vec (for [i kids] (first (value-of (nth f i)))))
-                  v (emit! 'core.builtin as (form-attrs f kids) (when-not (void? t) t))]
+                  ;; a bit-field as __builtin_OP_overflow_p's third operand: the width the result is held to, its own (c2r-silent-1224)
+                  pb (when (and (= 4 n) (symbol? h) (.endsWith (name h) "_overflow_p")) (:bits (res-of (nth f 3))))
+                  v (emit! 'core.builtin as (cond-> (form-attrs f kids) pb (assoc :c.result-bits (long pb))) (when-not (void? t) t))]
               (when v [v :value t]))
 
             (direct-callee? h)
@@ -779,12 +827,16 @@
                      (local! (second f) (nth f 2 nil) (> (count f) 2) f))
       (= h 'c/defn) (let [[_ nm ps & body] f
                           ft (:t (res-of ps))
-                          rt (or (:ret (chk/unq (or ft {}))) (:ret (chk/unq (or (:t (res-of nm)) {}))))]
+                          rt (or (:ret (chk/unq (or ft {}))) (:ret (chk/unq (or (:t (res-of nm)) {}))))
+                          outer (java.util.HashSet. (.keySet *env*))]
                       (emit! 'unit.defn [] (form-attrs f (range 3 (count f))) nil
                              #(vector (region (fn []
                                                 (doseq [p ps :when (symbol? p) :let [e (res-of p)] :when (and e (:id e))]
                                                   (.put *env* (:id e) (emit! 'place.param [] {:c.name (name p) :c.type (enc (:t e))} :place)))
-                                                (binding [*ret* rt] (raise-items body)))))))
+                                                (binding [*ret* rt
+                                                          *scope* (assoc (build/order-scope body)
+                                                                         :outer (if *scope* outer (java.util.HashSet.)))]
+                                                  (raise-items body)))))))
       (= h 'c/declare) (emit! 'unit.declare [] (leaf-attrs f) nil)
       (#{'c/struct 'c/union 'c/enum} h) (emit! 'type.tag [] (leaf-attrs f) nil)
       (= h 'c/typedef) (emit! 'type.typedef [] (leaf-attrs f) nil)
@@ -1822,11 +1874,13 @@
                                       i (or (first (keep-indexed (fn [i [x y]] (when (not= x y) i)) (map vector la lb))) (min (count la) (count lb)))]
                                   (str "line " (inc i) ": " (subs (str (nth la i "")) 0 (min 160 (count (str (nth la i ""))))))))
            marks (count (re-seq #":c.late true" (str otext)))
-           ok (and (= ov :pass) (= otext want) (= 3 marks) (not= ctext want))]
+           orders (mapv second (re-seq #":c.order (:[a-z]+)" (str otext)))
+           ok (and (= ov :pass) (= otext want) (= 3 marks) (= [":value" ":late" ":late" ":place" ":value" ":late"] orders) (not= ctext want))]
        ["cstruct-order.c" ok
         (cond (not= ov :pass) (str (name ov) ": " owhy)
               (not= otext want) (str "the raised unit is not the kept cstruct-order.core, at " (first-diff otext want))
               (not= 3 marks) (str marks " steps marked :c.late, not 3")
+              (not= [":value" ":late" ":late" ":place" ":value" ":late"] orders) (str "the assignments' marks :c.order are " (str/join " " orders))
               (= ctext want) "the control (the source's order, the mark kept) is not refused by the kept text"
               :else (str "judged; the raised unit is the kept cstruct-order.core byte for byte, 3 steps marked :c.late (late's, vol's, "
                          "cplx's and none of early); the control, the source's order with the mark kept (" (name cv2) "), differs at "

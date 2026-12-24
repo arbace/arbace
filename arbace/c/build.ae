@@ -26,7 +26,7 @@
 (defmacro ^:private with-types [& body]
   `(binding [chk/*cx* (merge {:ldouble-size 16} *cfg*)] ~@body))
 
-(declare place* build-nested goto-marks cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape)
+(declare type-class place* build-nested goto-marks cparts cmake complex? seq-node temp-i frame-temp new-slot! var-size? vmem-of dyn-member dyn-copy ex-neg vec-type? vec-binary vec-unary held vec-build lane-node vec-shape)
 
 (defn- refuse [cls & msg]
   (throw (ex-info (apply str msg) {:ci/refused cls})))
@@ -2249,20 +2249,296 @@
     :w {:k :w :t t :n (list 'wif c (:n a) (:n b))}
     :v {:k :v :t t :n (list 'ei (list 'if c (list 'seq [(:n a)] '(i 0)) (list 'seq [(:n b)] '(i 0))))}))
 
+;; ---------------------------------------------------------------------------------------------
+;; A plain assignment's order (c-assign-order-1224). C leaves open whether the place or the value is evaluated first; the user's
+;; ruling: C's order follows gcc where the standard leaves it open. gcc 15.2 (gimplify.cc's gimplify_modify_expr: the right side
+;; first, to what a single statement can still hold, a call or a load; then the left; then the statement), measured at -O0 and -O2:
+;; the value first, then the place, but for what stands under conversions that change nothing (plain-value) and is
+;;   a call             its callee and arguments first, then the place, then the call: `a[P ()] = h (V ())` is V P h
+;;   a read             its address first, then the place, then the read: `a[f ()] = g` stores what f left in g
+;;   an assignment      made first, then the place, then what it assigned read again: `a[f ()] = g = 5`
+;;   a comma            its left parts first, then these rules for the last one.
+;; doc/c/SPEC.md §13.3 has the table and the limits; ci-run/assign-order.c the rows.
+
+(declare ident-entry pure-heads)
+
+(def ^:dynamic *split-call* nil)  ; store-split's: a volatile the next call-node leaves its callee's and arguments' effects in
+(def ^:dynamic *kept-place* nil)  ; store-split's: a volatile the next assign or incdec leaves its place in, the address held
+
+(defn- holds-array? [t]
+  (let [t (unq t)]
+    (case (:k t) :array true (:struct :union) (boolean (some #(holds-array? (:t %)) (:members (into {} (:rec t))))) false)))
+
+(defn hidden-local?
+  "Whether no other function can read or write the object of the entry e: an automatic one whose name is not in `addressed` (the names
+  whose address the body takes, addressed-names), not volatile, no array or part an array (whose name is its address)."
+  [e addressed]
+  (boolean
+    (and e (= :obj (:kind e)) (= :n (:linkage e)) (not (:static (:m e))) (not (:thread_local (:m e))) (not (contains? addressed (:name e)))
+         (not (some #{:volatile :atomic} (chk/quals (:t e)))) (not (:vla (unq (:t e)))) (not (holds-array? (:t e))))))
+
+(defn- sight
+  "What evaluating the checked form f does that another evaluation may see: [EFFECT READS], READS whether it reads an object that
+  another one's effect may change (not hidden?'s entries, nor a constant's); with `:place`, of computing the place f names, not its
+  value. Where f is not known to be free of effects it is both."
+  ([hidden? f] (sight hidden? f nil))
+  ([hidden? f how]
+   (let [none [false false] both [true true]
+         join (fn [xs] [(boolean (some first xs)) (boolean (some second xs))])
+         member? (fn [h] (and (symbol? h) (str/starts-with? (name h) ".-")))
+         ty (fn [f] (:t (or (ex-res f) (lit-res f))))
+         elem (fn elem [t] (if (= :array (:k (unq t))) (elem (:of (unq t))) t))
+         ;; the object a chain of members and of an array's elements stands in, when it is a named one no other evaluation changes
+         root (fn root [f]
+                (cond (ident-entry f) (let [e (ident-entry f)] (or (not= :obj (:kind e)) (hidden? e) (contains? (chk/quals (elem (:t e))) :const)))
+                      (and (seq? f) (member? (first f))) (root (second f))
+                      (and (seq? f) (= 'aget (first f)) (= :array (:k (unq (or (ty (second f)) {}))))) (root (second f))
+                      :else false))]
+     (letfn [(place [f]
+               (cond (or (symbol? f) (string? f)) none
+                     (not (seq? f)) (value f)
+                     (= 'c/id (first f)) none
+                     (member? (first f)) (place (second f))
+                     ;; (i[a] too)
+                     (= 'aget (first f)) (join (map #(if (= :array (:k (unq (or (ty %) {})))) (place %) (value %)) (rest f)))
+                     ;; (-> p a b): p->a->b, a pointer read on the way
+                     (= '-> (first f)) (join [(value (second f)) [false (> (count f) 3)]])
+                     (= 'arbace.core/deref (first f)) (value (second f))
+                     ('#{c/expr real imag} (first f)) (place (second f))
+                     :else (value f)))
+             (value [f]
+               (cond
+                 (or (nil? f) (number? f) (char? f) (string? f) (instance? Boolean f)) none
+                 (vector? f) (join (map value f))
+                 (or (symbol? f) (= 'c/id (first f)))
+                 (let [e (ident-entry f)]
+                   (cond (or (nil? e) (not= :obj (:kind e)) (= :array (:k (unq (:t e))))) none
+                         (effects? f) both
+                         :else [false (not (root f))]))
+                 :else
+                 (let [[h & args] f]
+                   (cond
+                     (not (symbol? h)) both
+                     (and ('#{set! inc! dec! pre-inc! pre-dec!} h) (some-> (ident-entry (first args)) hidden?)) (value (last args))
+                     (= h 'addr) (place (first args))
+                     (= h 'conv) (if (some-> (ty f) vm?) both (value (second args)))
+                     (= h 'lit) (value (second args))
+                     (= h 'generic) (if-let [c (some #(when (= :chosen (ex-res %)) %) args)] (value (second c)) both)
+                     (or (member? h) ('#{aget -> arbace.core/deref} h))
+                     (let [t (ty f) [fx rd] (place f)]
+                       (cond (and t (= :array (:k (unq t)))) [fx rd]
+                             (and t (some #{:volatile :atomic} (chk/quals t))) both
+                             :else [fx (or rd (not (root f)))]))
+                     (contains? pure-heads h) (join (map value args))
+                     (not (effects? f)) none
+                     :else both))))]
+       (if (= how :place) (place f) (value f))))))
+
+(defn- value-shape
+  "What gcc's useless_type_conversion_p compares of a type: a conversion between two types of one shape changes nothing."
+  [t]
+  (let [t (unq t) k (:k t)]
+    (cond (#{:ptr :nullptr} k) (if (= :fn (:k (unq (or (:to t) {})))) [:ptr :fn] [:ptr])
+          (= :bool k) [:bool]
+          (chk/int-type? t) (let [[w s] (chk/int-bits t)] [(if (and (= :bitint k) (not (:bitfield t))) :bitint :int) w s])
+          (chk/complex-type? t) [:complex (value-shape (:of t))]
+          (chk/float-type? t) [:float (case k :float32 :float (:float64 :float32x) :double :float64x :ldouble :float128x :float128 k)]
+          (= :vector k) [:vector (value-shape (:of t)) (:n t)]
+          :else [k])))
+
+(defn- same-shape? "Whether a value of type b converted to a is as it was (value-shape); a function pointer's from an object pointer is not." [a b]
+  (let [x (value-shape a) y (value-shape b)] (or (= x y) (and (= [:ptr] x) (= [:ptr :fn] y)))))
+
+(defn- widens?
+  "Whether every value of type b keeps its bits in the intermediate type t, so that gcc's fold drops a conversion through t."
+  [t b]
+  (let [[k w] (value-shape t) [bk bw] (value-shape b)
+        bits (fn [k w] (case k (:int :bitint) w :ptr 64 :bool 1 nil))
+        n (bits k (if (= k :ptr) nil w)) bn (bits bk (if (= bk :ptr) nil bw))]
+    (if (and n bn) (and (not= k :bool) (>= (long n) (long bn))) (same-shape? t b))))
+
+(defn plain-value
+  "The form x, assigned to a place of type pt, without what gcc's fold takes off before it gimplifies: conversions that change nothing,
+  an operation with its identity (`x + 0`, `x * 1`, `+x`, `-(-x)`), a conditional of a constant, _Generic, a statement expression that
+  is one expression, a scalar compound literal, the left parts of a comma: {:base F :pre [the commas' left parts, in order]}; :base
+  nil where the value is converted. res: the checker's results of the unit."
+  [res pt x]
+  (binding [*u* (assoc *u* :results res)]
+    (let [ty (fn [f] (some-> (or (ex-res f) (lit-res f)) :t))
+          pt (unq pt)
+          num (fn [f] (let [v (:v (or (lit-res f) (ex-res f)))] (cond (number? v) v (char? v) (int (char v)) :else nil)))
+          is? (fn [n f] (some-> (num f) (== n)))]
+      (loop [f x through [] pre []]
+        (let [h (when (seq? f) (first f)) n (if (seq? f) (count f) 0) t (or (ty f) {:k :void})
+              ;; a bit-field's own type, read or assigned, for a reader whose results have the declared one (arbace.kernel.cstruct)
+              t (if-let [b (if ('#{set! pre-inc! pre-dec!} h) (:bits (ex-res (second f))) (and (:lv (ex-res f)) (:bits (ex-res f))))] (chk/field-type t b) t)
+              u (unq t) fl? (chk/float-type? u) arith? (or fl? (chk/int-type? u))
+              [a b] (when (seq? f) (rest f))
+              on (fn [g] (conj through t))]
+          (cond
+            (and (= h 'conv) (= 3 n) (not= :void (:k u))) (recur b (on b) pre)
+            (and (#{'c/expr} h) (= 2 n)) (recur a through pre)
+            (and (= h 'generic) (some #(when (= :chosen (ex-res %)) %) (drop 2 f))) (recur (second (some #(when (= :chosen (ex-res %)) %) (drop 2 f))) through pre)
+            (and (= h '+) (= 2 n) arith?) (recur a (on a) pre)
+            ;; -(-x), ~~x
+            (and ('#{- bit-not} h) (= 2 n) arith? (seq? a) (= h (first a)) (= 2 (count a))) (recur (second a) (on a) pre)
+            (and (= 3 n) arith? (or (and (#{'+} h) (not fl?) (is? 0 a)) (and (= h '*) (is? 1 a)) (and ('#{bit-or bit-xor} h) (is? 0 a)) (and (= h 'bit-and) (is? -1 a)))) (recur b (on b) pre)
+            (and (= 3 n) arith? (or (and ('#{+ bit-or bit-xor << >>} h) (not fl?) (is? 0 b)) (and (= h '-) (is? 0 b)) (and ('#{* /} h) (is? 1 b))
+                                    (and (= h 'bit-and) (is? -1 b))))
+            (recur a (on a) pre)
+            (and (= 3 n) ('#{+ -} h) (= :ptr (:k u)) (is? 0 b)) (recur a (on a) pre)
+            ;; &p[0], &*p
+            (and (= h 'addr) (seq? a) (= 'aget (first a)) (is? 0 (nth a 2)) (= :ptr (:k (unq (or (ty (second a)) {}))))) (recur (second a) (on a) pre)
+            (and (= h 'addr) (seq? a) (= 'arbace.core/deref (first a)) (= :ptr (:k (unq (or (ty (second a)) {}))))) (recur (second a) (on a) pre)
+            (and (= h '?) (= 4 n) (num a) (not= :m (kind u))) (recur (if (zero? (num a)) (nth f 3) b) (on b) pre)
+            (and (= h '?) (= 3 n) (num a) (zero? (num a))) (recur b (on b) pre)
+            (and (= h 'stmt-expr) (= 2 n) (ty a) (not (and (seq? a) ('#{let do if while for do-while switch return} (first a))))) (recur a through pre)
+            (and (= h 'compound-lit) (= 3 n) (or arith? (= :ptr (:k u))) (not (and (seq? b) (= 'init (first b))))) (recur b (on b) pre)
+            (and (= h 'comma) (> n 2)) (recur (last f) through (into pre (butlast (rest f))))
+            :else
+            (let [same? (and (not= :void (:k u)) (not= :array (:k u)) (not= :fn (:k u)) (every? #(widens? % u) through) (same-shape? pt u))]
+              {:base (when same? f) :pre pre})))))))
+
+(defn stored-type "The type a store to the lvalue of the checker's result r converts to: a bit-field's own (chk/field-type)." [r]
+  (if-let [b (:bits r)] (chk/field-type (:t r) b) (:t r)))
+
+(defn store-order
+  "How `(set! PLACE X)` (place-sight what computing the place shows: sight's [EFFECT READS]), a store to type pt, is evaluated where
+  its text's order, the place and then the value, is not gcc's: nil when it is, or when neither side can see the other; else
+  {:how HOW :base F :pre PRE}: :value, all of X first; else PRE's effects, then what F needs before it, the place, and F: :call,
+  :read, :again (an assignment, read again). hidden?: hidden-local?'s of the function. res: the checker's results of the unit."
+  [res hidden? place-sight pt x]
+  (binding [*u* (assoc *u* :results res)]
+    (let [[pe pr] place-sight
+          meets? (fn [[ve vr]] (boolean (or (and ve (or pe pr)) (and pe vr))))
+          m? (and (= :m (kind pt)) (not (chk/complex-type? (unq pt))) (not= :vector (:k (unq pt))))]
+      (when (and (meets? (sight hidden? x)) (not (and m? (var-size? pt))))
+        (let [{:keys [base pre]} (plain-value res pt x)
+              h (when (seq? base) (first base))
+              pre? (meets? [(boolean (some #(first (sight hidden? %)) pre)) false])
+              pre (if pre? pre [])
+              lv? (and base (or (symbol? base) (and (seq? base) (or ('#{c/id aget -> arbace.core/deref real imag} h) (and (symbol? h) (str/starts-with? (name h) ".-"))))))
+              qs (chk/quals (or (:t (or (ex-res base) (lit-res base))) {}))
+              plain (when pre? {:how :read :base base :pre pre :held? false})]
+          (cond
+            ;; a store to an _Atomic object takes its value first (c-typeck.cc's build_atomic_assign)
+            (or (nil? base) (contains? (chk/quals pt) :atomic)) {:how :value}
+            ;; a constant, whose reading nothing changes
+            (= [false false] (sight hidden? base)) plain
+            ;; an aggregate's conditional and its initializer are assigned part by part, the place first
+            (and m? ('#{? compound-lit init} h)) (if pre? {:how :read :base base :pre pre :held? false} nil)
+            (contains? qs :atomic) {:how :value}
+            (and lv? (or (:lv (ex-res base)) (and ('#{real imag} h) (:lv (ex-res (second base))))))
+            (if (meets? (sight hidden? base :place)) {:how :read :base base :pre pre :held? true} plain)
+            (and ('#{set! pre-inc! pre-dec!} h) (not (some #{:volatile :atomic} (chk/quals (:t (ex-res (second base)))))))
+            (if pe {:how :again :base base :pre pre} {:how :value})
+            (= h 'va-arg) plain
+            ;; the generic atomics' own type is unsigned: any other is converted to
+            (and (symbol? h) (re-find #"^__(atomic|sync)_" (name h)) (not (let [s (value-shape (:t (ex-res base)))] (or (= [:bool] s) (and (= :int (first s)) (not (peek s)))))))
+            {:how :value}
+            (and h (not (contains? pure-heads h)) (not ('#{stmt-expr set! aset inc! dec! pre-inc! pre-dec! compound-lit init addr and or not generic lit} h)))
+            (let [[f as] (if (= 'c/call h) [(second base) (drop 2 base)] [h (rest base)])
+                  callee (if (and (ident-entry f) (= :fn (:k (unq (or (:t (ex-res f)) {}))))) [false false] (sight hidden? f))
+                  parts (cons callee (map #(sight hidden? %) as))]
+              (if (meets? [(boolean (some first parts)) (boolean (some second parts))]) {:how :call :base base :pre pre} plain))
+            :else {:how :value}))))))
+
+(defn- keep-place
+  "[effects place]: pl, its address held when store-split asks for it (*kept-place*), so that the object is read again."
+  [keep pl]
+  (if-not keep
+    [nil pl]
+    (let [[es pl] (if (= :mem (:mode pl)) (let [s (temp-i)] [[(list 'ei (list 'is s (:a pl)))] (assoc pl :a (list 'il s))]) [nil pl])]
+      (vreset! keep pl)
+      [es pl])))
+
+(defn- held-value
+  "held, of an aggregate or a complex value its bytes, not its address alone."
+  [x]
+  (if (= :m (:k x)) (let [tmp (frame-temp (:t x))] [[(list 'ei (list 'copy tmp (:n x) (size-of (:t x))))] (assoc x :n tmp)]) (held x)))
+
+(defn- held-address "[effects place]: pl with its address in a slot." [pl]
+  (if (= :mem (:mode pl)) (let [s (temp-i)] [[(list 'ei (list 'is s (:a pl)))] (assoc pl :a (list 'il s))]) [nil pl]))
+
+(defn- store-split
+  "The store of the form x into the place (mk) makes, type pt, in gcc's order o (store-order's)."
+  [o mk keep pt x]
+  (let [{:keys [how base pre held?]} o
+        pre (mapv for-effect pre)
+        ;; the place, after the effects es, and v stored in it
+        store (fn [es v] (let [[ps pl] (keep-place keep (mk))] (seq-node (into (vec es) ps) (place-store pl (conv (v) (:t pl))))))]
+    (case how
+      :value (let [[es v] (held-value (conv (ex x) pt))] (store es (fn [] v)))
+      :read (if held?
+              (let [vp (if (= '-> (when (seq? base) (first base))) (arrow-place base) (place base))
+                    [es vp] (held-address vp)]
+                (store (into pre es) #(conv (place-load vp) pt)))
+              (store pre #(conv (ex base) pt)))
+      :again (let [k (volatile! nil)
+                   v (binding [*kept-place* k] (ex base))]
+               (if-let [vp @k]
+                 (store (conj pre (effect v)) #(conv (place-load vp) pt))
+                 (refuse :builder "an assignment assigned without a place")))
+      :call (let [k (volatile! nil)
+                  v (conv (binding [*split-call* k] (ex base)) pt)]
+              (if-let [es @k]
+                (let [[ps pl] (held-address (mk))] (when keep (vreset! keep pl)) (seq-node (into (into pre es) ps) (place-store pl (conv v (:t pl)))))
+                ;; a builtin of the builder's own, whose operands are not a call's: its value first
+                (let [[es v] (held-value v)] (store (into pre es) (fn [] v))))))))
+
+(declare addressed-names nested-names)
+
+(defn order-scope
+  "What form-store-order asks of a function: of its body, the names whose address is taken or that a nested function uses, and those
+  of the latter whose address is not taken."
+  [body]
+  (let [a (addressed-names body) n (nested-names body)] {:addressed (into a n) :captured (reduce disj n a)}))
+
+(defn form-store-order
+  "store-order of the store of the checked form x, to type pt, into the place form pl-f, in the function of order-scope's scope; own?
+  tells whether an entry is of the function's own. Asked by the builder (assign-order) and by the core's raising (arbace.kernel.cstruct)."
+  [res scope own? pl-f pt x]
+  (let [hidden? #(and (own? %) (hidden-local? % (:addressed scope)))
+        hidden-too? #(or (hidden? %) (and (contains? (:captured scope) (:name %)) (own? %) (not= :m (kind (:t %)))))]
+    (store-order res hidden-too? (binding [*u* (assoc *u* :results res)] (sight hidden? pl-f :place)) pt x)))
+
+(defn- assign-order
+  "store-order of the store of x into the place form pl-f (or, `aset`'s, the element [a i])."
+  [pl-f pt x]
+  (when *f* (form-store-order (:results *u*) @*f* local-of pl-f pt x)))
+
+(defn form-update-order
+  "How `(set! pl-f op e)`, whose place's effect may change what e reads (nil else), is evaluated: gcc takes a right side of an effect
+  first, and any for an _Atomic place, :value; any other with the operation, after what computes the place, :place. The arguments
+  are form-store-order's."
+  [res scope own? pl-f e]
+  (binding [*u* (assoc *u* :results res)]
+    (let [hidden? #(and (own? %) (hidden-local? % (:addressed scope)))]
+      (when (and (first (sight hidden? pl-f :place)) (second (sight hidden? e)))
+        (if (or (effects? e) (contains? (chk/quals (:t (ex-res pl-f))) :atomic)) :value :place)))))
+
+(defn- update-late? [pl-f e] (= :place (form-update-order (:results *u*) @*f* local-of pl-f e)))
+
 (defn- assign [f]
   (let [[_ pl-f a b] f
         r (res-of f)
         pr (res-of pl-f)
-        pt (:t pr)
-        pl (if (and (seq? pl-f) (= '-> (first pl-f))) (arrow-place pl-f) (place pl-f))
+        keep *kept-place*
+        o (when (nil? b) (assign-order pl-f (stored-type pr) a))]
+  (binding [*kept-place* nil]
+   (if o
+    (let [mk #(if (and (seq? pl-f) (= '-> (first pl-f))) (arrow-place pl-f) (place pl-f))]
+      (store-split o mk keep (:t pr) a))
+   (let [pl (if (and (seq? pl-f) (= '-> (first pl-f))) (arrow-place pl-f) (place pl-f))
         pt (:t pl)]
     (if (nil? b)
       ;; (set! place e); a structure of variable size copied by its run-time size (CS106)
       (let [v (conv (ex a) pt)
             pl (if (and (= :m (kind pt)) (var-size? pt) (not (:vsize pl)))
                  (assoc pl :vsize (or (:vsize (rtt-of pl-f)) (refuse :vla "the size of a structure of variable size")))
-                 pl)]
-        (place-store pl v))
+                 pl)
+            [ks pl] (keep-place keep pl)]
+        (seq-node ks (place-store pl v)))
       ;; (set! place op e)
       (let [op a e b
             re (res-of e)
@@ -2278,8 +2554,11 @@
                             [(assoc ev0 :n tmp) [(list 'ei (list 'copy tmp (:n ev0) (size-of (:t ev0))))]])
                           [ev0 []]))
             [pl pre] (if (= :mem (:mode pl))
-                       (let [s (temp-i)] [(assoc pl :a (list 'il s)) (conj rpre (list 'ei (list 'is s (:a pl))))])
+                       (let [s (temp-i) ps (list 'ei (list 'is s (:a pl)))]
+                         ;; a value of no effect is read with the place's own, after what computes the place (`a[f ()] += g`)
+                         [(assoc pl :a (list 'il s)) (if (update-late? pl-f e) (into [ps] rpre) (conj rpre ps))])
                        [pl rpre])
+            _ (when keep (vreset! keep pl))
             by (fn [p] (let [i (:n (conv (if (= op '-) (ex-neg (conv ev chk/t-long)) ev) chk/t-long))]
                          (if-let [d (rt-dscale (rtt-of pl-f))] (adds-dyn p i d) (list 'adds p i (ptr-target-size pt)))))
             nv (fn [old]
@@ -2296,9 +2575,9 @@
                                              (and (#{'+ '- 'bit-and 'bit-or 'bit-xor} op) (= :i (kind pt) (:k ev)) (= (ity pt) (atomic-ty pt)))
                                              [(op-sym op) (:n (conv ev pt))])
                                        :new))
-          (seq-node pre (place-store pl (nv (place-load pl)))))))))
+          (seq-node pre (place-store pl (nv (place-load pl))))))))))))
 
-(defn- incdec [f]
+(defn- incdec* [f keep]
   (let [[h pl-f] f
         pr (res-of pl-f)
         pl (if (and (seq? pl-f) (= '-> (first pl-f))) (arrow-place pl-f) (place pl-f))
@@ -2306,6 +2585,7 @@
         [pl pre] (if (= :mem (:mode pl))
                    (let [s (temp-i)] [(assoc pl :a (list 'il s)) [(list 'ei (list 'is s (:a pl)))]])
                    [pl []])
+        _ (when keep (vreset! keep pl))
         delta (if (#{'inc! 'pre-inc!} h) 1 -1)
         dsc (when (ptr? pt) (rt-dscale (rtt-of pl-f)))
         step (fn [p] (if dsc (adds-dyn p (list 'i delta) dsc) (list 'adds p (list 'i delta) (ptr-target-size pt))))
@@ -2342,6 +2622,8 @@
             nv2 (nv {:k k :t pt :n saved})]
         (seq-node (conj pre save (effect (place-store pl nv2)))
                   {:k k :t pt :n saved})))))
+
+(defn- incdec [f] (let [keep *kept-place*] (binding [*kept-place* nil] (incdec* f keep))))
 
 
 ;; building a statement expression's statements (queue 814, review 814's M2; ported at the merge, task 892): a setjmp in one is
@@ -2561,8 +2843,10 @@
                        ;; the place keeps the element's qualifiers: a store into an _Atomic element is atomic (its value is not)
                        etq (cond (vec-type? ta) (unq (:of ta)) (vec-type? ti) (unq (:of ti)) :else (:to (if (ptr? ta) ta ti)))
                        et (unq etq)
-                       pl (aget-place a i etq)]
-                   (assoc (place-store pl (conv (ex v) et)) :t et))
+                       o (assign-order (list 'aget a i) etq v)]
+                   (assoc (if o
+                            (store-split o #(aget-place a i etq) nil etq v)
+                            (let [pl (aget-place a i etq)] (place-store pl (conv (ex v) et)))) :t et))
             (inc! dec! pre-inc! pre-dec!) (incdec f)
             aget (let [pl (place f)
                        x (place-load pl)]
@@ -2788,8 +3072,9 @@
     (if (= :fn (:k t)) t (let [to (unq (:to (chk/decay t)))] (when (= :fn (:k to)) to)))))
 
 (defn- arg-node
-  "An argument converted to the parameter type pt, or default-promoted (pt nil)."
-  [a pt]
+  "An argument converted to the parameter type pt, or default-promoted (pt nil); early (a volatile), its evaluation left there, to be
+  made before the call (store-split)."
+  [a pt & [early]]
   (let [ra (res-of a)
         x (ex a)
         x (if (= :array (:k (unq (:t x)))) (assoc x :k :i :t (chk/decay (unq (:t x)))) x)
@@ -2797,7 +3082,10 @@
                    (cond (f32? t) chk/t-double
                          (= :i (kind t)) (if (ptr? t) t (with-types (chk/promote t (:bits ra))))
                          :else t)))
-        x (conv x t)]
+        x (conv x t)
+        _ (when (and early (= :m (:k x)) (var-size? (:t x))) (refuse :vla "an argument of variable size beside a place of an effect"))
+        ;; (an aggregate's address alone: gcc reads one passed by value at the call)
+        x (if early (let [[es x] ((if (complex? (:t x)) held-value held) x)] (vreset! early es) x) x)]
     (case (if (and (= :m (:k x)) (var-size? (:t x))) :vm (:k x))
       ;; a structure of variable size: passed by reference to a copy, as gcc passes every type of variable size
       ;; (calls.cc's pass_by_reference; va_arg reads the pointer, CS106)
@@ -3198,10 +3486,9 @@
                               "__builtin_signbit" neg))}))
     (case nm
       "__builtin_issignaling" (issignaling-node args)
-      ("__builtin_expect" "__builtin_expect_with_probability")
-      ;; its other arguments evaluated too (pr85156: __builtin_expect(c, z++))
+      ("__builtin_expect" "__builtin_expect_with_probability" "__builtin_assume_aligned")
+      ;; its other arguments evaluated too (pr85156: __builtin_expect(c, z++); assume_aligned's offset: c2r-silent-1224)
       (seq-node (mapv #(effect (ex %)) (rest args)) (conv (ex (first args)) t))
-      ("__builtin_assume_aligned") (conv (ex (first args)) t)
       ;; item 377's round (decision 86): the operand its constant condition chooses (folded-operands), built (ex* builds the
       ;; checker's constant but where the operand has an effect, part-effects?), as gcc's parser takes that operand itself; a
       ;; condition with no value is left to the call, as before
@@ -3229,12 +3516,7 @@
       "__builtin_va_copy" (let [d (ex-as (first args) :i) s (ex-as (second args) :i)]
                             {:k :v :t chk/t-void :n (list 'ei (list 'copy (:n d) (:n s) 24))})
       "__builtin_classify_type"
-      (let [at (chk/decay (unq (:t (res-of (first args)))))
-            at (under at)]
-        {:k :i :t chk/t-int
-         :n (list 'i (case (:k at)
-                       :void 0 :bool 4 (:char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128) 1
-                       :bitint 18 :ptr 5 (:float :double :ldouble :float32 :float64) 8 :complex 9 :struct 12 :union 13 :fn 10 -1))})
+      {:k :i :t chk/t-int :n (list 'i (type-class (:t (res-of (first args)))))}
       ;; __builtin_alloca_with_align's alignment a constant, in bits (a VLA's rule: vla-alloc)
       ("__builtin_alloca" "__builtin_alloca_with_align" "alloca")
       (let [al (if (= "__builtin_alloca_with_align" nm) (quot (int-of (second args)) 8) 16) n (:n (conv (ex (first args)) chk/t-ulong))
@@ -3327,6 +3609,18 @@
                               (c "ne")))))}))))
       nil)))))))
 
+(defn type-class
+  "gcc 15.2's __builtin_classify_type of an operand of type t, promoted as an argument of ... is: a _Bool or an enum an
+  integer's 1 (c2r-silent-1224: 4 and -1 had been answered for a _Bool, and for a vector or a floating type C2y adds).
+  nullptr_t's is -1; a bit-field's own type (chk/field-type) an integer's as its declared one is, 18 for a _BitInt's alone; a
+  type of no class here is refused by name. The rule of the core's printers too."
+  [t]
+  (let [k (:k (chk/declared (chk/unq (chk/decay (chk/unq t)))))]
+    (case k
+      :void 0 (:bool :char :schar :uchar :short :ushort :int :uint :long :ulong :llong :ullong :int128 :uint128 :enum) 1
+      :bitint 18 (:ptr :fn) 5 :complex 9 :struct 12 :union 13 :vector 19 :nullptr -1
+      (if (chk/float-type? {:k k}) 8 (refuse :builder "__builtin_classify_type of an operand of type " (chk/tstr t))))))
+
 (defn- seq-node-eff [es e] (if (empty? es) e (list 'ei (list 'seq (vec (conj es e)) '(i 0)))))
 
 (def ^:private overflow-builtins
@@ -3347,8 +3641,8 @@
 
 (defn- overflow-call
   "__builtin_OP_overflow(a, b, res): the exact result's wrap into *res's type, 1 when it does not fit;
-  __builtin_OP_overflow_p(a, b, c): the same against c's type, nothing stored, c evaluated for its effects
-  alone. The answer is the arithmetic's: *res is written once, a volatile one's store marked, and never read back (a handler or
+  __builtin_OP_overflow_p(a, b, c): the same against c's type (a bit-field's own width, as gcc takes it: c2r-silent-1224),
+  nothing stored, c evaluated for its effects alone. The answer is the arithmetic's: *res is written once, a volatile one's store marked, and never read back (a handler or
   another thread may have written it since, c-volatile-1222). The exact result is computed in a signed type wide enough for it (__int128 when that is, else a
   _BitInt: queue 126, for the wide operands and results)."
   [^String nm args]
@@ -3356,7 +3650,10 @@
         op (cond (str/includes? nm "add") "add" (str/includes? nm "sub") "sub" :else "mul")
         pred (str/ends-with? nm "_overflow_p")
         to (when-not pred (:to (chk/decay (unq (:t (res-of p))))))
-        rt (if pred (under (unq (:t (res-of p)))) (unq to))
+        rt (if pred
+             (let [rp (res-of p) t (under (unq (:t rp)))]
+               (if (and (:bits rp) (not= :bool (:k t))) {:k :bitint :n (long (:bits rp)) :u (not (second (with-types (chk/int-bits t))))} t))
+             (unq to))
         marked (fn [n] (if (contains? (or (:q to) #{}) :volatile) (list 'vol n) n))
         ta (chk/decay (unq (:t (res-of a)))) tb (chk/decay (unq (:t (res-of b))))
         ;; wide enough for the exact result and for every value of rt, so rt's value widened back is exact (queue 154:
@@ -3376,7 +3673,8 @@
     (when-not (with-types (chk/int-type? rt)) (refuse :builder nm " with a result of type " (chk/tstr rt)))
     (if pred
       {:k :i :t chk/t-bool
-       :n (list 'seq [(list 'ew (list 'wst wt tmp (:n v))) (effect (ex p))]
+       ;; c first, as gcc evaluates the three
+       :n (list 'seq [(effect (ex p)) (list 'ew (list 'wst wt tmp (:n v)))]
                 (list 'wcmp "ne" wt (widen (narrow exact)) exact))}
       (let [s (temp-i)
             pa (:n (ex-as p :i))
@@ -3819,7 +4117,12 @@
                      "__builtin_isunordered" (list 'lnot (list 'and ord (list 'wcmp "eq" w (n 1) (n 1)))))]
           (conv {:k :i :t chk/t-int :n (list 'seq es node)} t))))))
 
+(declare call-node*)
+
 (defn call-node [f h args r]
+  (let [split *split-call*] (binding [*split-call* nil] (call-node* f h args r split))))
+
+(defn- call-node* [f h args r split]
   (let [hn (when (or (symbol? h) (and (seq? h) (= 'c/id (first h)))) (if (symbol? h) (name h) (second h)))
         hr (ex-res h)
         e (:entry hr)
@@ -3918,12 +4221,16 @@
             pack? (fn [a] (and (seq? a) (= 1 (count a))
                                (let [x (first a)]
                                  (= "__builtin_va_arg_pack" (cond (symbol? x) (name x) (and (seq? x) (= 'c/id (first x))) (second x))))))
+            early (when split (mapv (fn [_] (volatile! nil)) args))
             argns (vec (map-indexed (fn [i a] (if (and (= i (dec (count args))) (pack? a))
                                                 '(apack)
-                                                (arg-node a (when (and (:proto ft) (< i np)) (nth ps i)))))
+                                                (arg-node a (when (and (:proto ft) (< i np)) (nth ps i)) (when early (nth early i)))))
                                     args))
             callee (or direct (list 'ei (:n (ex-as h :i))))
             callee (if direct callee (:n (ex-as h :i)))
+            ;; what the call needs before the place it is stored to (store-split): the callee, then the arguments, right to left
+            [callee ces] (if (and split (not direct)) (let [s (temp-i)] [(list 'il s) [(list 'ei (list 'is s callee))]]) [callee nil])
+            _ (when split (vreset! split (into (vec ces) (mapcat deref (rseq early)))))
             rk (kind t)
             ;; a nested function's static chain, its parent's frame base, its hidden first argument (CS321 (a); after a hidden
             ;; result's address, which the call itself puts first)
@@ -5946,7 +6253,9 @@
     (try
     (binding [*dead* (dead-forms body)
               *f* (atom {:ni 0 :nf 0 :frame 0 :labels {} :locals {} :fn-ret rt :fn-name (:name e)
-                         :addressed (-> (addressed-names body) (into (nested-names body)) (into (:names cl))) :cleanup-labels (:labels cl) :rtts (IdentityHashMap.) :vmrecs (IdentityHashMap.)})
+                         :addressed (-> (addressed-names body) (into (nested-names body)) (into (:names cl)))
+                         ;; a nested function's names whose address is not taken: a register's to gcc's gimplifier (store-order)
+                         :captured (reduce disj (nested-names body) (addressed-names body)) :cleanup-labels (:labels cl) :rtts (IdentityHashMap.) :vmrecs (IdentityHashMap.)})
               *vm-typedefs* (atom {})]
       (let [;; a nested function's static chain (its parent's frame base) its hidden parameter, kept in its frame, where the
             ;; functions within it find it
