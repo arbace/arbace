@@ -9653,7 +9653,7 @@ road (found by rust-run-takes-1224, with rustc's record; not looked into).
 
 `trait Su: Da {}` with `trait Da<A = Self>` was taken; rustc asks Self to be Sized there (E0277). A table of its neighbours, by the pinned
 rustc, showed that the front asked a type's own clauses in fields and signatures alone, and only of the crate's own types. The programs are
-in test/rust/front/dup/silent.rs (`silent5-*`: 197 lines that rustc refuses, 3 files of right ones), the probes b192 to b199x and t50.
+in test/rust/front/dup/silent.rs (`silent5-*`: 209 lines that rustc refuses, 4 files of right ones), the probes b192 to b199x and t50 to t52.
 
 - **What a type written in a declaration asks** (WfPredicates, typeck's `wf-needs`): an ADT's clauses, Sized of a slice's, an array's and a
   tuple's elements, the trait of an associated type; now in a bound, an impl's header, a supertrait, an associated type's bound, default and
@@ -9668,6 +9668,9 @@ in test/rust/front/dup/silent.rs (`silent5-*`: 197 lines that rustc refuses, 3 f
   closure's parameters and output are Sized; `*p;` of a `&str` is E0161; `Vec::<str>::new()` is E0599. Faults rf-wf-bodies, rf-wf-locals.
 - **A const argument, or default, of another type** (`C<true>` of a usize): E0308; another parameter's, an error without a code. Fault
   rf-const-arg.
+
+- **An associated function or constant that the crate's own type has nowhere** (`S::nope()`, `E::Nope`, `<S>::nope()`): it ended in an exception, and
+  is E0599. Fault rf-no-such-item (t52).
 
 Right programs that were refused, found by the table, by the reader of rust-silent-4-1224 and by std's own sources:
 
@@ -9703,7 +9706,8 @@ DECISIONS (not ruled):
 Left:
 - Two programs of captures that do not live as long as `'static` are still taken; they are the lifetime checks' (rust-regions-1224):
   `let s = String::from("a"); let r = &s; std::thread::spawn(move || r.len());` (E0597) and `std::thread::spawn(|| s.len());` (E0373).
-- An associated function that is nowhere (`Vec::<u8>::nope()`, E0599) stops with an exception, "a type-relative path", not with the code.
+- An associated function that a library's or a built-in type or a parameter has nowhere (`Vec::<u8>::nope()`, `T::nope()`; rustc's E0599) is refused by
+  name, without the code: the interface may lack it, as it lacks alloc's `io::Error::new`, a right program that is refused so too (t51).
 - A blanket impl's clause that fails is told by the impl's bound, not by the clause.
 
 ### As built: the numbers of definitions (rust-numbering-1224)

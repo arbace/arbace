@@ -1155,3 +1155,42 @@ fn main() {}
 fn a() { thread_local! { static T: std::cell::RefCell<i32> = const { std::cell::RefCell::new(1) }; } T.with(|t| *t.borrow_mut() += 1); }
 fn b() -> i32 { const X: i32 = const { 3 }; fn g() -> i32 { const { 4 } } X + g() + const { 5 } }
 fn main() {}
+//# silent5-no-such-item-refused
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S; enum E { A } struct G<T>(T); trait T1 { fn t() -> u8 { 1 } } type Al = S; union U { a: u8 }
+mod m { pub struct P; pub trait Hid { fn hid() {} } impl Hid for P {} }
+fn a1() { S::nope(); } //~ E0599
+fn a2() { E::nope(); } //~ E0599
+fn a3() { E::Nope; } //~ E0599
+fn a4() { G::<u8>::nope(1); } //~ E0599
+fn a5() { Al::nope(); } //~ E0599
+fn a6() { let f = S::nope; } //~ E0599
+fn a7() { m::P::hid(); } //~ E0599
+fn a8() { U::nope(); } //~ E0599
+fn a9() { <S>::nope(); } //~ E0599
+fn b3() { S::NOPE; } //~ E0599
+impl S { fn b4() { Self::nope(); } } //~ E0599
+fn b8() { S::t(); } //~ E0599
+fn main() {}
+//# silent5-items-right
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+struct S; #[derive(Default)] struct G<T>(T); trait T1 { const K: u8 = 2; fn t() -> u8 { 1 } } type Al = S; type Ag<T> = G<T>; enum E { A(u8) } type Ae = E;
+impl T1 for S {} impl<T: Default> T1 for G<T> {} impl S { const C: u8 = 3; fn new() -> S { S } } impl<T: Default> G<T> { fn new() -> Self { Self::mk() } fn mk() -> Self { G(T::default()) } }
+trait N { fn new() -> Self; } impl N for u8 { fn new() -> u8 { 5 } }
+fn a() -> u8 { S::t() + S::K + <S as T1>::t() + T1f::<S>() } fn T1f<T: T1>() -> u8 { T::t() + T::K }
+fn b() -> u8 { Al::new(); Al::t() + Al::C + Ag::<u8>::new().0 + Ag::<u8>::t() }
+fn c<T: N>() -> T { T::new() } fn d() -> u8 { c::<u8>() + u8::new() + <u8>::MAX }
+fn e() { Ae::A(1); let f = E::A; let v = Vec::<u8>::with_capacity(1); }
+fn f() { G::<u8>::default(); S::type_name(); } trait Bl { fn type_name() {} } impl<T: ?Sized> Bl for T {}
+trait T2: T1 { fn g() -> u8 { Self::t() + Self::K } } trait W { type O: N; fn h() -> Self::O { Self::O::new() } }
+#[derive(Clone, PartialEq, Debug)] struct Q(u8); impl From<u8> for Q { fn from(x: u8) -> Q { Q(x) } } impl std::str::FromStr for Q { type Err = (); fn from_str(s: &str) -> Result<Q, ()> { Err(()) } }
+fn g() { let q = Q::from(1); let r = Q::from(Q(2)); Q::clone(&q); Q::to_owned(&q); Q::eq(&q, &r); Q::ne(&q, &r); let s: Result<Q, _> = Q::try_from(3); Q::from_str("a"); let t: Q = u8::into(4); Q::borrow(&q); u8::from_str("1"); let f = Q::clone; }
+use std::str::FromStr; use std::borrow::Borrow; use std::any::Any; fn h() { Q::type_id(&Q(1)); <Q>::from(1); <Q>::clone(&Q(1)); <[u8]>::len(&[1]); <str>::len("a"); String::from("a"); Option::<Q>::is_some(&None); <dyn Any>::is::<u8>(&1u8); f64::MAX; char::from(1u8); }
+macro_rules! mk { ($t:ident, $n:ident) => { impl $t { fn $n() -> u8 { 1 } } } } mk!(Q, made); fn i() -> u8 { fn inner() -> u8 { impl Q { fn deep() -> u8 { 2 } } 3 } Q::made() + Q::deep() }
+trait Sh { fn sh() -> u8 { 1 } } impl Sh for [Q; 2] {} impl Sh for (Q, u8) {} impl Sh for &Q {} impl Sh for fn() {} impl Sh for dyn Sh2 {} trait Sh2 {} fn j() { <[Q; 2]>::sh(); <(Q, u8)>::sh(); <&Q>::sh(); <fn()>::sh(); <dyn Sh2>::sh(); }
+fn k(x: u8) -> u8 { match x { S::C => 1, u8::MAX => 2, _ => 3 } }
+fn main() {}

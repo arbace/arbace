@@ -2841,6 +2841,16 @@
         (when res (let [r (c/res-def (assoc p :res [res]))] (when-not (= :unresolved (first r)) r)))
         (c/res-def (assoc p :res nil)))))
 
+(defn- no-such-item!
+  "rust-silent-5-1224: no impl and no trait gives the type T an item NM: E0599 where T is the crate's own struct, enum or union. A library's
+  or a built-in type's, a parameter's: refused by name, without a code, as its interface may lack the item (io::Error::new's impl is alloc's)"
+  [t nm]
+  (let [st (some-> t shallow)]
+    (when (and *refuse-calls* st (not (tvar? st)) (not (#{:err :unknown :proj :opaque} (first st))) (not= *fault* "rf-no-such-item"))
+      (if (and (= :adt (first st)) (number? (second st)))
+        (refuse-call! (str "E0599: no `" nm "` found for `" (print-fact-ty st) "` in the current scope"))
+        (let [what (str "no item `" nm "` known of `" (print-fact-ty st) "`")] (throw (ex-info what {:what what})))))))
+
 (defn- type-relative-value
   "A value path `Type::name` (its prefix a type): the associated function an inherent impl or a trait gives the type"
   [e]
@@ -2972,7 +2982,8 @@
                                         (when *assoc-const* (reset! *assoc-const* [item targs :trait]))
                                         t))
                                     :else nil)))))
-                          bounds)))))))))))
+                          bounds))))
+              (no-such-item! bty (:ident (peek segs))))))))))
 
 (defn- std-value-ty
   "A std value path's type: a function item, a constructor (a tuple variant's as a function item, a unit one as its ADT)"
@@ -4108,6 +4119,7 @@
                                            (let [v (second rd)]
                                              (if (= "fn" (variant-ctor-kind v)) [:fndef (if (number? v) (:ctor (c/def-of v)) (str v "::{constructor#0}")) (nth st 2)] st))))
                                        (when-not (#{:err :unknown} (first bt)) (binding [*assoc-const* ac] (not-in-scope! (:scope (:path (:qself e))) bt (:ident (:seg e)) #(probe-assoc-fn bt (:ident (:seg e))))))
+                                       (no-such-item! bt (:ident (:seg e)))
                                        [:unknown])]
                              (when (and *extra* @ac (not= :fndef (first t))) (note! e :named-const @ac))
                              (when (and *extra* (= :fndef (first t)))
@@ -4163,7 +4175,7 @@
                              (if (= "fn" (variant-ctor-kind v)) [:fndef (if (number? v) (:ctor (c/def-of v)) (str v "::{constructor#0}")) (nth st 2)] st))))
                        (when (and (nil? tr) (= 1 (count segs)) (not (#{:err :unknown} (first bt))))
                          (binding [*assoc-const* (atom nil)]
-                         (when-let [t (not-in-scope! (:scope path) bt nm #(probe-assoc-fn bt nm))]
+                         (when-let [t (or (not-in-scope! (:scope path) bt nm #(probe-assoc-fn bt nm)) (no-such-item! bt nm))]
                            ;; RF13b: an inherent associated constant (`<$t>::MIN` in Wrapping's impls): NamedConst
                            (when (and *extra* @*assoc-const*) (note! e :named-const @*assoc-const*))
                            (let [t (apply-turbofish {:kind :path :path {:segs segs}} t)]
