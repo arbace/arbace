@@ -35687,9 +35687,12 @@ random programs ask what nobody did. The core gives one answer or the roads diff
   across a call is spilled as 32 bits, so -1 is read back as 4294967295; `-gcflags=-N` or `-d=ssa/generic_cse/off` gives gcc's
   answer, and so does the function rewritten in plain Go. cgo's text is right.
   Seed 118 of the family `unused` is another of the kind: a comparison's wide side, loaded from memory at the narrow side's type, spilled in 16 bits. Since cgo-unused-1224 the judge
-  puts a difference on the roads cgo and aot down to the compiler by evidence alone: `bin/narrowspill` names a function of that very executable, and the same package built with
-  `-N -l` gives gcc's output. The row is then `compiler`, printed and counted apart, no failure; without either it stays a difference. `--controls` holds it on
-  `test/core/diff/narrow-spill.c`: the row as it must be, another answer wanted, a scan that finds nothing. Decision, not ruled: **CD-5** such a file counts as judged.
+  holds a difference on the roads cgo and aot against it by two facts: the same package built with `-N -l` gives gcc's output, and `bin/narrowspill` names, in that very executable, a
+  function of each seed whose lines differ. The row is then `read`, "to be read": counted by itself, no failure, and not put down to the compiler, since a fault of ours in the same
+  function would look the same. Either fact alone is met by a fault of ours that shows in optimized code only, a hit in another seed of the bundle beside it, and the difference stays
+  one; so does a file whose lines or functions carry no seed, and any row on arm64, where the scan hits right code (its detail says "to be read"). `--controls` holds it on
+  `test/core/diff/narrow-spill.c`: the row as it must be, another answer wanted, a scan that finds nothing, a file without seeds, and a fault of ours in a second seed
+  (`stale-stack.go.txt`). Decision, not ruled: **CD-5** a run with such a row passes, its count printed.
 
 Decisions, built as recommended, not ruled: **CD-1** the oracle is gcc at three settings, a disagreement among them the
 generator's; **CD-2** the kept set is text and not seeds, since a change of the generator changes a seed's program; **CD-3** the
