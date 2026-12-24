@@ -1,0 +1,111 @@
+//# regions-accepted-5
+// rf: bodies
+// rf: lines
+#![allow(warnings)]
+mod inner {
+    use std::{fmt::Debug, any::Any};
+    trait Ev<E> { fn e(&self, e: E); } trait Tl<'a>: 'a { } trait Nl<'a> { } trait St: 'static {} trait Tw<'a, T: 'a> {}
+    fn i1<'a, 'b>(f: fn(&'a &'b u8), y: &'b u8) -> &'a u8 { y }
+    fn i2<'a, 'b>(f: fn() -> &'a &'b u8, y: &'b u8) -> &'a u8 { y }
+    fn i3<'a, 'b>(f: &dyn Ev<&'a &'b u8>, y: &'b u8) -> &'a u8 { y }
+    fn i4<'a, 'b>(f: &dyn Fn() -> &'a &'b u8, y: &'b u8) -> &'a u8 { y }
+    fn i6<'a, 'b>(f: Box<dyn Tl<'a> + 'b>, y: &'b u8) -> &'a u8 { y }
+    fn i7<'a, 'b>(f: &'a (dyn Nl<'b> + 'static), y: &'b u8) -> &'a u8 { y }
+    fn i8<'a, T: Debug>(f: fn(&'a T), y: T) -> Box<dyn Debug + 'a> { Box::new(y) }
+    fn i9<'a, T: Debug>(f: Box<dyn Iterator<Item = &'a T>>, y: T) -> Box<dyn Debug + 'a> { Box::new(y) }
+    fn j1<'a, T>(f: Box<dyn Tw<'a, T>>, y: &'a T) -> &'a T { y }
+    fn j3<'a>(f: Box<dyn St + 'a>) -> Box<dyn St> { f }
+    fn j4<'a, 'b>(f: &'a [fn(&'b u8); 2], y: &'b u8) -> &'a u8 { y }
+    struct F1<'a, T>(fn(&'a T)); fn j5<'a, T: Debug>(f: F1<'a, T>, y: T) -> Box<dyn Debug + 'a> { Box::new(y) }
+    fn j6<'a, T: Debug>(f: for<'x> fn(&'x &'a T), y: T) -> Box<dyn Debug + 'a> { Box::new(y) }
+    fn k3<T: 'static>(x: fn(T)) -> Box<dyn Any> { Box::new(x) }
+    fn k5<'a, T>(x: &'a u8, y: Vec<Box<dyn Ev<T> + 'a>>) -> Box<dyn Any + 'a> where T: 'a, 'a: 'static { Box::new(y) }
+}
+mod spelled {
+    use std::{fmt::Debug, any::Any, borrow::Cow, cell::*, collections::*, marker::PhantomData, ops::*, rc::*, slice, sync::*, iter::*};
+    trait Tr { type O; fn mk(&self) -> Self::O; } trait Tl<'a> { type O: 'a; fn mk(&self) -> Self::O; } trait Ts { type O: 'static + Debug; fn mk(self) -> Self::O; } trait Id { type T: ?Sized; } impl<X: ?Sized> Id for X { type T = X; }
+    fn a1<'a, 'b>(x: &'a <Vec<&'b u8> as IntoIterator>::Item) -> &'a u8 { *x }
+    fn a2<'a, 'b>(x: &'a <&'b u8 as Id>::T, y: &'b u8) -> &'a u8 { y }
+    fn a3<'a, 'b, T: Debug>(x: PhantomData<&'a <&'b T as Id>::T>, y: &'b T) -> Box<dyn Debug + 'a> { Box::new(y) }
+    fn a4<'a, 'b>(f: &'a dyn Fn(&'b u8), y: &'b u8) -> &'a u8 { y }
+    fn a5<'a, 'b>(f: &'a fn(&'b u8), y: &'b u8) -> &'a u8 { y }
+    fn a6<'a, 'b>(f: &'a (dyn Debug + 'b), y: &'b u8) -> &'a u8 { y }
+    fn a7<'a, 'b>(f: PhantomData<&'a mut fn() -> &'b u8>, y: &'b u8) -> &'a u8 { y }
+    fn a8<'a, 'b, T: Tl<'b>>(f: &'a T, y: &'b u8) -> T::O { f.mk() }
+    fn a9<T: Ts>(t: T) -> Box<dyn Any> { Box::new(t.mk()) }
+    fn b1<T: Ts>(t: T) -> Box<dyn Debug> { Box::new(t.mk()) }
+    fn b2<'a, 'b, T: Debug>(x: Option<Option<&'a (u8, [&'b T; 2])>>) -> Vec<&'a T> { x.into_iter().flatten().flat_map(|p| p.1.iter().map(|y| *y)).collect() }
+    fn b3<'a, 'b, T: Debug>(x: Rc<Cell<&'a mut &'b T>>, y: &'b T) -> Box<dyn Debug + 'a> { Box::new(y) }
+    fn b4<'a, 'b>(x: Ref<'a, &'b u8>, y: &'b u8) -> &'b u8 { y }
+    fn b5<'a, 'b>(x: Ref<'b, &'a u8>, y: &'a u8) -> &'b u8 { y }
+    fn b6<'a, 'b>(x: slice::Iter<'a, &'b u8>, y: &'b u8) -> &'a u8 { y }
+    fn b7<'a, 'b, T>(x: hash_map::Iter<'a, &'b T, u8>, y: &'b T) -> &'a T { y }
+    fn b8<'a, 'b, T: Debug + ToOwned>(x: Cow<'a, &'b T>, y: &'b T) -> &'a T { y }
+    fn b9<'a, 'b, T>(x: Peekable<vec::Drain<'a, &'b T>>, y: &'b T) -> &'a T { y } mod vec { pub use std::vec::Drain; }
+    fn c1<'a, 'b, T>(x: MutexGuard<'a, Vec<&'b T>>, y: &'b T) -> &'a T { y }
+    fn c2<'a, T: Debug>(x: &'a T) -> impl Debug + use<'a, T> { let v = vec![x]; v }
+    fn c3<'a, 'b>(x: std::str::Split<'a, &'b str>, y: &'a str) -> impl Iterator<Item = &'a str> + use<'a, 'b> { x.chain(once(y)) }
+    trait Ha<'a> { type P: Debug + 'a; fn p(&self) -> Self::P; } fn c4<'a, T>(t: &T) -> Box<dyn Debug + 'a> where T: Ha<'a> { Box::new(t.p()) }
+    fn c5<'a, T>(t: T) -> Box<dyn Debug + 'a> where T: Ha<'a, P = &'a str> { Box::new(t.p()) }
+    fn c6<'a, T: Iterator>(t: T) -> Box<dyn Iterator<Item = T::Item> + 'a> where T: 'a, T::Item: 'a { Box::new(t.filter(|_| true).step_by(2)) }
+    fn c7<T>(t: Vec<T>) -> Box<dyn Iterator<Item = T>> where Vec<T>: 'static { Box::new(t.into_iter()) }
+    fn c8<T>(t: T) -> Box<dyn Any> where (T, u8): 'static { Box::new(t) }
+    fn c9<'a, 'b, T: Debug + 'b>(t: T, y: &'b u8) -> Box<dyn Debug + 'a> where &'b T: 'a, 'b: 'a { Box::new(t) }
+    fn d1<'a, 'b>(y: &'b u8) -> &'a u8 where &'b u8: 'a { y }
+    fn d2<'a, 'b>(y: &'b u8) -> &'a u8 where Vec<&'b u8>: 'a { y }
+    struct Dd<'a, T: Deref>(&'a T::Target, T) where T::Target: 'a; impl<'a, T: Deref<Target = str>> Dd<'a, T> { fn g(&self) -> &'a str { self.0 } fn h(self) -> Box<dyn Debug + 'a> { Box::new(self.0) } }
+    struct Bo<'k, 'v, M>(M, PhantomData<(&'k (), &'v ())>); impl<'k: 'v, 'v, M: Index<&'k str, Output = &'k str>> Bo<'k, 'v, M> { fn g(&self, k: &'k str) -> &'v str { self.0[k] } fn s<'s>(&'s self, k: &'k str) -> &'s str { &self.0[k] } }
+    trait Vi { type R<'x> where Self: 'x; fn v<'x>(&'x mut self) -> Self::R<'x>; fn tw<'x>(&'x mut self) -> Self::R<'x> { self.v() } fn ln(&mut self) -> usize { let _ = self.v(); let _ = self.v(); 1 } } impl<'b, T> Vi for &'b mut [T] { type R<'x> = slice::IterMut<'x, T> where Self: 'x; fn v<'x>(&'x mut self) -> slice::IterMut<'x, T> { self.iter_mut() } } fn d3<'a, V: Vi>(v: &'a mut V) -> V::R<'a> { v.tw() }
+    trait Sy: Sized { fn go<'a>(self, x: &'a u8) -> Box<dyn Fn() -> &'a u8 + 'a> where Self: 'a { Box::new(move || { let _ = &self; x }) } fn sb<'a>(&'a self) -> Box<dyn Debug + 'a> where Self: Debug { Box::new(self) } fn st(self) -> Box<dyn Any> where Self: 'static { Box::new(self) } } impl<'z> Sy for &'z str { fn go<'a>(self, x: &'a u8) -> Box<dyn Fn() -> &'a u8 + 'a> where 'z: 'a { Box::new(move || { let _ = self; x }) } }
+    impl<'a> dyn Ga<'a> + 'a { fn q(&self) -> &'a str { self.n() } } trait Ga<'a> { fn n(&self) -> &'a str; } impl<'a> Ga<'a> for Box<dyn Ga<'a> + 'a> { fn n(&self) -> &'a str { (**self).q() } } fn d4<'a>(v: Vec<Box<dyn Ga<'a> + 'a>>) -> Vec<&'a str> { v.iter().map(|g| g.n()).collect() }
+    macro_rules! mk { ($n:ident, $l:lifetime) => { fn $n<$l>(x: &$l [u8], y: &$l u8) -> &$l u8 { x.first().unwrap_or(y) } } } mk!(d5, 'q); mk!(d6, 'a);
+    fn d7<const N: usize>(x: &[&str; N]) -> [usize; N] { x.map(|s| s.len()) } fn d8<'a, const N: usize>(x: &'a [[u8; N]]) -> &'a [u8; N] { x.last().unwrap() } fn d9<'a, 'b>(x: &'a mut [&'b str], y: &'b str) -> &'a mut &'b str { x[0] = y; &mut x[0] }
+}
+mod objects {
+    use std::{thread::{self, Scope, ScopedJoinHandle}, cell::*, fmt::Debug, rc::Rc, collections::*, marker::PhantomData};
+    fn s1<'s, 'e>(s: &'s Scope<'s, 'e>, v: &'e [u8]) -> ScopedJoinHandle<'s, usize> { s.spawn(move || v.len()) }
+    fn s2<'s, 'e>(s: &'s Scope<'s, 'e>, v: &'e u8) -> &'s u8 { v }
+    fn s3<'s, 'e: 's>(s: &'s Scope<'s, 'e>, v: &'e [u8]) { s.spawn(move || v.len()); }
+    fn s4(v: &[u8]) -> usize { thread::scope(|s| { let h = s.spawn(|| v.len()); h.join().unwrap() }) }
+    fn s5(v: &[u8]) -> usize { thread::scope(|s| s1(s, v).join().unwrap()) }
+    fn c1<'b, T: Debug>(x: Ref<'b, T>) -> Box<dyn Debug + 'b> { Box::new(x) }
+    fn c2<'b, T: Debug>(x: Ref<'b, Vec<T>>, y: T) -> Box<dyn Debug + 'b> { Box::new(y) }
+    fn c3<'b, T: Debug>(x: RefMut<'b, T>, y: T) -> Box<dyn Debug + 'b> { Box::new(y) }
+    fn c4<'b, T>(c: &'b RefCell<Vec<T>>) -> Ref<'b, [T]> { Ref::map(c.borrow(), |v| &v[..]) }
+    fn d1<'a, T: Debug>(f: &'a dyn Fn(&T), x: T) -> Box<dyn Debug + 'a> { f(&x); Box::new(x) }
+    fn d2<'a, T: Debug>(f: &'a fn(T), x: T) -> Box<dyn Debug + 'a> { Box::new(x) }
+    fn d3<'a, T>(f: &'a dyn Fn(T) -> T, x: Vec<T>) -> Box<dyn Iterator<Item = T> + 'a> { Box::new(x.into_iter().map(move |y| f(y))) }
+    struct Vs<'a, T> { f: &'a dyn Fn(&T) -> bool, p: PhantomData<T> } impl<'a, T: Debug> Vs<'a, T> { fn bx(&self, t: T) -> Box<dyn Debug + 'a> { Box::new(t) } }
+    struct Hn<'a, 'b> { f: &'a mut dyn FnMut(&'b str), s: &'b str } impl<'a, 'b> Hn<'a, 'b> { fn go(&mut self) -> &'a str { (self.f)(self.s); self.s } }
+    struct Tb<'a, C> { t: &'a [(&'static str, fn(&mut C) -> u8)] } impl<'a, C> Tb<'a, C> { fn it(&self) -> Box<dyn Iterator<Item = fn(&mut C) -> u8> + 'a> { Box::new(self.t.iter().map(|x| x.1)) } fn b(&self, c: C) -> Box<dyn FnMut() -> u8 + 'a> { let (t, mut c) = (self.t, c); Box::new(move || (t[0].1)(&mut c)) } }
+    trait Ev<E> { fn e(&self, e: E); } fn e1<'a, 'b>(l: &'a [Box<dyn Ev<&'b str> + 'a>], s: &'b str) -> impl Iterator<Item = (&'a str, usize)> { l.iter().enumerate().map(move |(i, x)| { x.e(s); (s, i) }) }
+}
+mod tails {
+    use std::{fmt::Debug, cell::*, rc::Rc, sync::*, pin::Pin, any::Any, borrow::Cow, ops::Deref};
+    fn a1<'a>(c: Cell<&'static dyn Debug>) -> Cell<&'a dyn Debug> { c }
+    fn a2<'a>(c: RefCell<Box<dyn Debug + 'static>>) -> RefCell<Box<dyn Debug + 'a>> { c }
+    fn a3<'a>(p: Pin<Box<dyn Debug>>) -> Pin<Box<dyn Debug + 'a>> { p }
+    fn a4<'a>(x: Rc<RefCell<dyn Debug + 'static>>) -> Rc<RefCell<dyn Debug + 'a>> { x }
+    fn a5<'a>(x: &'a RefCell<u8>) -> &'a RefCell<dyn Debug + 'a> { x }
+    fn a6<'a, T: Debug + 'a>(x: Rc<Cell<T>>, y: Arc<T>) -> (Rc<dyn Any>, Arc<dyn Debug + 'a>) { (Rc::new(1), y) }
+    fn a7<'a>(v: Vec<Box<dyn Fn(&u8) -> u8>>) -> Vec<Box<dyn Fn(&u8) -> u8 + 'a>> { v.into_iter().map(|f| f as Box<dyn Fn(&u8) -> u8 + 'a>).collect() }
+    fn a8<'a>(x: *const (dyn Debug + 'static)) -> *const (dyn Debug + 'a) { x }
+    fn b1<'a>(x: &'a Mutex<dyn Debug + 'static>) -> &'a Mutex<dyn Debug + 'a> { x }
+    fn b2<'a>(x: Arc<Mutex<dyn Debug>>) -> Arc<Mutex<dyn Debug + 'a>> { x }
+    fn b3<'a>(x: &'a mut (dyn Debug + 'static)) -> &'a mut (dyn Debug + 'a) { x }
+    fn b4<'a>(x: Box<RefCell<dyn FnMut(&u8) + 'static>>) -> Box<RefCell<dyn FnMut(&u8) + 'a>> { x }
+    struct St<T: ?Sized> { n: Cell<u8>, t: T } fn b5<'a>(x: &'a St<Cell<&'a u8>>) -> &'a St<dyn Any> where 'a: 'static { x }
+    fn b6<'a>(x: Rc<St<dyn Debug>>) -> Rc<St<dyn Debug + 'a>> { x }
+    fn b7<'a>(x: Rc<RefCell<Vec<&'a u8>>>) -> Rc<RefCell<dyn Debug + 'a>> { x }
+    fn b8<'a>(x: &'a mut Box<dyn Debug>) -> &'a mut (dyn Debug + 'a) { &mut **x }
+    fn b9<'a>(x: Vec<Rc<RefCell<dyn Debug>>>) -> Vec<Rc<RefCell<dyn Debug + 'a>>> { x.into_iter().map(|r| r as Rc<RefCell<dyn Debug + 'a>>).collect() }
+}
+mod guards {
+    use std::{sync::*, thread::{self, LocalKey, Scope}, cell::*, any::Any, fmt::Debug};
+    fn a1<'a, 'b>(x: RwLockReadGuard<'a, &'b u8>, y: &'b u8) -> &'a u8 { y }
+    fn a2<'a, T: Debug>(x: RwLockReadGuard<'a, Vec<T>>, y: T) -> Box<dyn Debug + 'a> { Box::new(y) }
+    fn a3<T>(k: &LocalKey<Cell<T>>, y: T) -> Box<dyn Any> { Box::new(y) }
+    fn a4<'s, 'e>(s: &Scope<'s, 'e>, y: &'e u8) -> &'s u8 { y }
+    fn a5<'a, 'b>(f: &mut std::fmt::DebugStruct<'a, 'b>) { f.finish(); }
+}
+fn main() {}

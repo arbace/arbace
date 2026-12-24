@@ -113,3 +113,13 @@ mod cells {
     fn h3<'a>(c: Pin<&'a mut (dyn Debug + 'a)>) -> Pin<&'a mut (dyn Debug + 'static)> { c } //~ codeless
     fn h4<'a>(c: &Cell<&'static dyn Debug>, d: &'a dyn Debug) { c.set(d) } //~ E0521
 }
+mod inner {
+    use std::{fmt::Debug, any::Any};
+    trait Ev<E> { fn e(&self, e: E); } trait Tl<'a>: 'a { } trait Nl<'a> { } trait St: 'static {} trait Tw<'a, T: 'a> {}
+    fn i5<'a, 'b>(f: Box<dyn Tl<'a> + 'b>, y: &'a u8) -> &'b u8 { y } //~ codeless
+    fn j2<'a, T: Debug>(f: Box<dyn Tw<'a, T>>, y: T) -> Box<dyn Debug + 'a> { Box::new(y) } //~ E0309
+    fn k1<T>(x: fn(T)) -> Box<dyn Any> { Box::new(x) } //~ E0310
+    fn k2<'a, T>(x: fn(T)) -> Box<dyn Fn(T) + 'a> { Box::new(x) } //~ E0309
+    fn k4<T>(x: Box<dyn Ev<T>>) -> Box<dyn Any> { Box::new(x) } //~ E0310
+    fn k6<'a, T>(y: Box<dyn Ev<T> + 'a>) -> Box<dyn Ev<T> + 'a> { Box::new(y) } impl<T, U: Ev<T> + ?Sized> Ev<T> for Box<U> { fn e(&self, e: T) {} } //~ E0309
+}

@@ -877,7 +877,8 @@ carry the notice where they port code):
   - `arbace/rust/front/nll.ae` (rust-regions-1224), the shape followed, no text copied: `rustc_borrowck/src/{lib,places_conflict,path_utils,
     place_ext,borrow_set,dataflow}.rs`, `rustc_borrowck/src/type_check/{mod,relate_tys}.rs`, `rustc_borrowck/src/region_infer/{mod.rs,opaque_types/}`,
     `rustc_borrowck/src/diagnostics/region_errors.rs`. Its table of hashbrown's types is from hashbrown 0.17.1's `map.rs`,
-    `set.rs`, `raw.rs` and `rustc_entry.rs` (library/vendor of the pinned rust-src; MIT OR Apache-2.0).
+    `set.rs`, `raw.rs` and `rustc_entry.rs` (library/vendor of the pinned rust-src; MIT OR Apache-2.0); its table of std's written bounds is
+    from the type declarations of library/{core,alloc,std} of the same rust-src (MIT OR Apache-2.0).
   - `arbace/rust/front/build.ae`, `arbace/rust/front/build_run.ae`, `arbace/rust/front/passes.ae`,
     `arbace/rust/front/capture_check.ae` and the helper's `--captures`: `rustc_hir_analysis/src/check/region.rs`,
     `rustc_middle/src/middle/region.rs`, `rustc_mir_build/src/{thir/cx,thir/pattern,builder}/`,

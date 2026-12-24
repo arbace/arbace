@@ -40,3 +40,15 @@ fn p1<T: Tr>(t: T) -> Box<dyn std::any::Any> { let o = t.mk(); Box::new(o) } //~
 fn p2<'a, T: Tr>(t: T, x: &'a u8) -> Box<dyn Debug + 'a> where T::O: Debug { Box::new(t.mk()) } //~ E0309
 fn q1<'a, 'b>(x: fn(&'a u8), y: &'b u8) -> fn(&'b u8) { x } //~ codeless
 fn q2<'a>(x: fn() -> &'a u8) -> fn() -> &'static u8 { x } //~ codeless
+// the lifetimes in a trait object's arguments
+mod dyn_args {
+    use std::fmt::Debug;
+    trait Ga<'a> { fn n(&self) -> &'a str; } trait Ev<E> { fn e(&self, e: E); fn g(&self) -> E; }
+    fn a1<'a, 'b>(x: Box<dyn Ga<'a>>) -> Box<dyn Ga<'b>> { x } //~ codeless codeless
+    fn a2<'a>(x: &'a dyn Ga<'a>) -> &'a dyn Ga<'static> { x } //~ codeless
+    fn a3<'a>(x: Box<dyn Ev<&'a str>>) -> Box<dyn Ev<&'static str>> { x } //~ codeless
+    fn a4<'a>(x: &dyn Ga<'a>) -> &'static str { x.n() } //~ codeless
+    fn a5<'a>(x: &dyn Ev<&'static str>, s: &'a str) { x.e(s) } //~ E0521
+    fn a7(f: &mut dyn FnMut(&'static str), s: &str) { f(s) } //~ E0521
+    fn a8<'a>(f: Box<dyn Fn(&'static str) + 'a>, s: &'a str) { f(s) } //~ E0521
+}

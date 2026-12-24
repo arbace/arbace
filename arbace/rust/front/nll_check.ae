@@ -93,13 +93,35 @@
 
 (defn- digest [^String t] (subs (format "%064x" (BigInteger. 1 (.digest (java.security.MessageDigest/getInstance "SHA-256") (.getBytes t "UTF-8")))) 0 16))
 
-(defn- hashbrown-check [dir record]
-  (let [now (sources dir) then (into {} (for [l (str/split-lines (slurp record)) :when (not (str/starts-with? l "#"))] (vec (str/split l #" (?=\S+$)"))))
+(defn- params-in "The text of the generic parameters that begins at I of S, after its `<`, split at its commas" [^String s i]
+  (loop [i (long i) d 0 cur "" out []]
+    (let [ch (.charAt s (int i)) prev (.charAt s (int (dec i)))]
+      (cond (and (= 0 d) (= ch \>)) (if (str/blank? cur) out (conj out cur))
+            (and (= 0 d) (= ch \,)) (recur (inc i) 0 "" (conj out cur))
+            :else (recur (inc i) (cond (#{\< \( \[} ch) (inc d) (or (#{\) \]} ch) (and (= ch \>) (not (#{\- \=} prev)))) (dec d) :else d) (str cur ch) out)))))
+
+(defn- written-bounds
+  "What nll/std-bounds was written from, of the library's sources LIB: core's, alloc's and std's types with a bound on a lifetime, std::sys's aside"
+  [lib]
+  (into {} (for [c ["core" "alloc" "std"] :let [src (File. (str lib "/" c "/src")) n (count (str src "/"))]
+                 ^File f (file-seq src) :let [p (str f)] :when (and (str/ends-with? p ".rs") (not (re-find #"/(tests|benches|sys)/" p)))
+                 :let [s (str/replace (slurp f) #"//[^\n]*" "") m (re-matcher #"(?m)^[ \t]*(?:pub(?:\([^)]*\))? )?(?:struct|enum|union) (\w+)\s*<" s)
+                       module (str/join "::" (cons c (remove #{"mod" "lib"} (str/split (subs p n (- (count p) 3)) #"/"))))]
+                 [nm end] (loop [out []] (if (.find m) (recur (conj out [(.group m 1) (.end m)])) out))
+                 :let [ps (mapv #(str/trim (str/replace % #"#\[[^\]]*\]" "")) (params-in s end)) names (mapv #(str/trim (first (str/split % #":"))) ps)
+                       pairs (vec (for [[i q] (map-indexed vector ps) b (str/split (first (str/split (or (second (str/split q #":" 2)) "") #"=")) #"\+") :let [b (str/trim b)] :when (str/starts-with? b "'")]
+                                    [i (if (= "'static" b) :static (.indexOf ^java.util.List names b))]))]
+                 :when (seq pairs)]
+             [(str module "::" nm) pairs])))
+
+(defn- hashbrown-check [^String dir record]
+  (let [lib (.getParentFile (.getParentFile (.getParentFile (File. dir)))) written (written-bounds lib) now (sources dir) then (into {} (for [l (str/split-lines (slurp record)) :when (not (str/starts-with? l "#"))] (vec (str/split l #" (?=\S+$)"))))
         bad (concat (for [[n [_ t]] now :when (or (= "" t) (not= (get then n) (digest t)))] (str n ": declared otherwise than when the table was written"))
                     (for [n (keys then) :when (not (contains? now n))] (str n ": recorded, not asked"))
-                    (for [[k v] nll/hashbrown :let [[_ m n] (str/split k #"::") ps (first (get now (str m ".rs " n)))] :when (not= ps (:params v))] (str k ": parameters " (:params v) ", declared " ps)))]
+                    (for [[k v] nll/hashbrown :let [[_ m n] (str/split k #"::") ps (first (get now (str m ".rs " n)))] :when (not= ps (:params v))] (str k ": parameters " (:params v) ", declared " ps))
+                    (for [k (set (concat (keys written) (keys nll/std-bounds))) :when (not= (get written k) (get nll/std-bounds k))] (str k ": bounds " (get nll/std-bounds k) ", written " (get written k))))]
     (doseq [b bad] (println (str "   FAIL nll hashbrown: " b)))
-    (when (empty? bad) (println (str "   ok   nll hashbrown: " (count nll/hashbrown) " types, " (count now) " declarations as the pinned rust-src has them")))
+    (when (empty? bad) (println (str "   ok   nll hashbrown: " (count nll/hashbrown) " types, " (count now) " declarations as the pinned rust-src has them; the bounds on lifetimes that " (count written) " types of std write")))
     (System/exit (if (seq bad) 1 0))))
 
 (defn -main [& args]
