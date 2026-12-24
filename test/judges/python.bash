@@ -57,4 +57,7 @@ knownc ':own-code-lines {:levels [:code] :what "kept"} :hand {:levels [:ast :cod
 rc=$(cmp_rc "$d/orig" "$d/cand" "$d/oa" "$d/ob-code" --record)
 kept=$(ae -e "(prn (into (sorted-map) (for [[c v] (:classes (read-string (slurp \"$d/known.edn\")))] [c (:levels v)])))" 2>&1 | tail -1)
 judge "(e): record keeps each class's :levels (a scratch known file recorded: $rc $kept)" "$([ "$rc" = 0 ] && [ "$kept" = '{:hand [:ast :code], :own-code-lines [:code]}' ]; echo $?)"
+# memo-sweep-1224: a patched Lib module is compiled patched whatever was compiled before it (its mutant)
+mkdir -p "$scratch/ircache"; PYI_ROOT=$here PYI_WORK=$scratch/ircache ARBACE_PATH=$here/test:$apath "$exe" -m python.libpatch-cache-test > "$scratch/ircache/out" 2>&1; rc=$?; grep '^FAIL' "$scratch/ircache/out"
+judge "pyi's IR cache: a copy of a patched Lib module gives the module no unpatched code (python.libpatch-cache-test)" "$rc"
 judges_end
