@@ -9,15 +9,17 @@
 
 (def ^:private pass "SimplifyCfg-pre-optimizations")
 ;; the choices planted wrong, each with the body that shows it
-(def ^:private faults {"rf-crate-by-span" "main" "rf-no-fragments" "numbers::{closure#0}" "rf-written-impls-alone" "pair"})
+(def ^:private faults {"rf-crate-by-span" "main" "rf-no-fragments" "numbers::{closure#0}" "rf-written-impls-alone" "pair"
+                       "rf-locals-by-name" "hygiene" "rf-first-function" "either" "rf-no-parens" "assertions" "rf-spaces-everywhere" "texts"
+                       "rf-path-node" "paths::c7" "rf-variant-always" "<impl at stdrows.rs:38:56: 38:60>::hash"})
 
-(defn- normal [t] (-> t (str/replace #"impl at [^> ]*/stdrows\.rs" "impl at stdrows.rs") (str/replace #"\{closure@[^{}]*\}" "{closure}") str/trimr))
+(defn- normal [t] (-> t (str/replace #"impl at [^> ]*/stdrows\.rs" "impl at stdrows.rs") (str/replace #"\{closure@[^{}]*\}" "{closure}") (str/replace #"const [^\n]*::promoted\[(\d+)\]" "const promoted[$1]") str/trimr))
 
 (defn- read-rows "{NAME TEXT} of the .mir file" [f]
   (into {} (for [b (rest (str/split (slurp f) #"(?m)^// MIR for `"))] (let [i (str/index-of b "`\n")] [(subs b 0 i) (str/trimr (subs b (+ i 2)))]))))
 
-(defn- ours "{NAME TEXT-OR-ERROR} of the program's bodies and their promoted ones" [front-dir]
-  (binding [bc/*virtual-spans* true]
+(defn- ours "{NAME TEXT-OR-ERROR} of the program's bodies and their promoted ones; ONLY's, one row's, where given" [front-dir & [only]]
+  (binding [bc/*virtual-spans* true bc/*only* (when only (fn [nm] (= only (normal nm))))]
     (into {} (for [[nm b err] (bc/build-program front-dir "stdrows")
                    [k sb] (if b (get (:stages b) pass) {nm nil})]
                [(normal k) (cond err (str "refused: " err) (:error sb) (str "refused: " (:error sb)) sb (normal (#'bc/print-text sb)) :else "not built")]))))
@@ -35,8 +37,8 @@
         (println "FAIL" k)
         (if (str/includes? g "\n") (println "  " (pr-str (#'bc/first-diff (#'bc/alloc-ids-normal w) (#'bc/alloc-ids-normal g)))) (println "  " g)))
       (let [quiet (vec (for [[f row] (sort faults)
-                             :let [w (set (map first (wrong want (binding [tc/*fault* f c/*fault* f] (ours front-dir)))))]
-                             :when (not (w row))]
+                             :let [g (get (binding [tc/*fault* f c/*fault* f] (ours front-dir row)) row)]
+                             :when (or (nil? g) (nil? (get want row)) (empty? (wrong {row (get want row)} {row g})))]
                          f))]
         (doseq [f quiet] (println "FAIL the fault" f "is not seen"))
         (println (str "std-rows: " (if (or (zero? (count want)) (seq bad) (seq quiet)) "FAILED" "passed") ": " (- (count want) (count bad)) " of " (count want)

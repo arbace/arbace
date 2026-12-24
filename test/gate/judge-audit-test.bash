@@ -62,6 +62,16 @@ printf '{:units 2 :pass 1 :fail 0 :refused {:shape 1}\n :failing []}\n' > "$r/te
 must pass "go: the record's counts" "" trip go "" 'a\tpass\t-\t1\t\nb\trefused\tshape\t1\tx\n'
 rm "$r/test/core/kernel/go-results.edn"
 
+# python's ir rows (arbace.kernel.python ir-row, judges-named-3-1223): a crash of the reader or the compiler is its own class, crash,
+# never no-ir; the driver fails it by name (the class itself is held by python-sample's controls ir-crash, ir-text, ir-other)
+pyir() { # RAW: the driver over the two samples, the ir verb's rows RAW, the judge passing what it is given
+  root=$r work=$t/work main=$r; local raw=$1; mkdir -p "$work"
+  arbace_tool() { if [ "$3" = ir ]; then printf "$raw" > "$5"; return; fi; awk -F'\t' '{ print $1 "\tpass\t-\t1\t" }' "$6" > "$5"; }
+  . "$L/python" || return 2; run_python --essential
+}
+must pass "python: a source the reader refuses, no-ir" "" pyir 'samples/a.py\tx\tok\t\nsamples/b.py\t-\tno-ir\tnot read: x\n'
+must fail "python: a crash of the compiler, crash" "no refusal by name" pyir 'samples/a.py\tx\tok\t\nsamples/b.py\t-\tcrash\tjava.lang.NullPointerException\n'
+
 # ocaml's programs without a Lambda: the typer's type error is a refusal, its time limit and any other exception a crash
 verdict() { . "$L/judged.bash"; [ "$(typer_verdict "$1" "$t/none" "$t/err")" = no-dump ] || { echo "a crash"; return 1; }; }
 echo 'Execution error (ExceptionInfo) at arbace.repr.ocaml.typer.env/type-error (env.ae:85).' > "$t/err"
@@ -80,6 +90,20 @@ schemes() {
   run_scheme
 }
 must fail "scheme: no program dumped" "none judged" schemes
+# ---- scheme: one program dumped, the other's expansion failed (STATUS), si's record giving the other VERDICT: the count of programs
+# without a dump was printed and nothing held (judges-named-3-1223)
+schemes2() { # VERDICT STATUS
+  root=$t/si2 work=$t/work2; rm -rf "$root" "$work"; mkdir -p "$root/.tmp/si" "$work"; : > "$root/.tmp/si/psyntax.pp.ss"
+  printf '#!/bin/bash\nfor a; do o=$f; f=$a; done\n[ "$f" = x.sps ] || exit %s\necho dump > "$o"\n' "$2" > "$root/.tmp/si/si-light"; chmod +x "$root/.tmp/si/si-light"
+  printf '[\n{:id "x", :verdict :pass, :items []}\n{:id "y", :verdict :%s, :items []}\n]\n' "$1" > "$t/rec.edn"
+  eval "$(body "$L/scheme" scheme_nodump_held)"; eval "$(body "$L/scheme" run_scheme)"
+  scheme_list() { printf 'x\t%s\tx.sps\tl\t-\ny\t%s\ty.sps\tl\t-\n' "$t" "$t" > "$2/list.tsv"; echo "$t/rec.edn" > "$2/record"; }
+  arbace_tool() { :; }
+  run_scheme
+}
+must pass "scheme: a program si's record rejects too, without a dump" "" schemes2 error 1
+must fail "scheme: a program si runs, without a dump" "si's record gives it pass" schemes2 pass 1
+must fail "scheme: an expansion that took the time limit" "did not end by itself" schemes2 error 124
 
 # ---- go-idiom: gofmt and vet that failed counted 0 findings
 idiom() { # GOFMT VET: stubs of the two (shell text); 1 when either count is 0 though its tool failed
@@ -196,6 +220,15 @@ must pass "cgo-sample's bar: vet ran" "" bar cgo "^  awk .*run=(differs|no-build
 must fail "cgo-sample's bar: vet did not run" "go vet did not run" bar cgo "^  awk .*run=(differs|no-build)" "$(cg -1/3)\n"
 for s in cgo c2r; do n=$((n + 1)); if grep -q "^  rows_whole \"core.kernel $s-sample\" \"\$cw/all.txt\" \"\$cw/rows.tsv\" || rc=1" "$L/$s"; then echo "ok   $s-sample: its list held to its rows"; else fail=1; echo "FAIL $s-sample: its list not held to its rows"; fi; done
 
+# cgo's two runs (cgo_same, judges-named-3-1223): the same run of the program is equal, its own fault included; two equal crashes are not
+cgos() { eval "$(grep '^cgo_same()' "$L/cgo")"; eval "$(body "$L/cgo" cgo_crashed)"; cgo_same "$1" "$2" || { echo "not the same"; return 1; }; }
+must pass "cgo_same: one output" "" cgos $'0\tab\t3\t' $'0\tab\t3\t'
+must pass "cgo_same: one fault of the program's" "" cgos $'139\tab\t3\tciaot: fault: segmentation fault in f' $'139\tab\t3\tcirun: fault: segmentation fault in g'
+must fail "cgo_same: two runs killed" "not the same" cgos $'killed\tab\t0\t' $'killed\tab\t0\t'
+must fail "cgo_same: two runs out of their budget" "not the same" cgos $'timeout\tab\t0\t' $'timeout\tab\t0\t'
+must fail "cgo_same: two equal panics" "not the same" cgos $'2\tab\t0\tpanic: x' $'2\tab\t0\tpanic: x'
+must fail "cgo_same: the runner's internal error twice" "not the same" cgos $'70\tab\t0\tciaot: internal: x' $'70\tab\t0\tcirun: internal: x'
+
 # ---- c2r-refs: no mutant raised
 muts() { root=$t work=$t/cr; eval "$(body "$L/c2r-refs" c2r_refs_mutants)"; arbace_tool() { : > "$work/c2r-refs/mutants/mutants.tsv"; }; c2r_refs_mutants; }
 must fail "c2r-refs --mutants: none raised" "no mutant raised" muts
@@ -224,15 +257,24 @@ must pass "c2r-objects: the same symbols" "" objs '0 T f\n'
 must fail "c2r-objects: nm names nothing" "nothing compared" objs ''
 
 # ---- repr-asm print-oracle without llvm-mc; net-check with both clients dead
-poracle() { # MC
-  local root=$t/po lists=$t/po objns=x arch=amd64; mkdir -p "$root"; make_list() { :; }
-  arbace_tool() { printf 'x86_64\t%s\n' "$t/po/a.s" > "$5/a.run"; printf '\tnop\n' > "$5/a.txt"; }
-  eval "$(grep '^print_oracle_judged()' "$src/bin/repr-asm")"; set -- print-oracle "" "$1"
+poracle() { # MC [B-LINE KNOWN]: a.s printed as llvm-mc prints it; with B-LINE b.s too, printed B-LINE; KNOWN the known list's rows
+  local root=$t/po lists=$t/po objns=x arch=amd64 bl=${2:-} kn=${3:-}; rm -rf "$root"; mkdir -p "$root/test/asm"; make_list() { :; }
+  printf "$kn" > "$root/test/asm/print-oracle-known.tsv"
+  arbace_tool() { printf 'x86_64\t%s\n' "$t/po/a.s" > "$5/a.run"; printf '\tnop\n' > "$5/a.txt"
+    [ -z "$bl" ] || { printf 'x86_64\t%s\n' "$t/po/b.s" > "$5/b.run"; printf "$bl\\n" > "$5/b.txt"; }; }
+  eval "$(grep '^print_oracle_judged()' "$src/bin/repr-asm")"; eval "$(body "$src/bin/repr-asm" print_oracle_known)"; set -- print-oracle "" "$1"
   export REPR_ASM_MC=$3; eval "case print-oracle in $(sed -n '/^  print-oracle)$/,/;;$/p' "$src/bin/repr-asm") esac"
 }
 printf '#!/bin/bash\nprintf "\\tnop\\n"\n' > "$t/mc"; chmod +x "$t/mc"
 must pass "repr-asm print-oracle: llvm-mc's line ours" "" poracle "$t/mc"
 must fail "repr-asm print-oracle: no llvm-mc" "nothing compared" poracle "$t/no-mc"
+# (judges-named-3-1223) the lines that are not llvm-mc's: each file's count held to test/asm/print-oracle-known.tsv
+must fail "repr-asm print-oracle: a line not llvm-mc's, beside a file equal" "no row of the known list" poracle "$t/mc" '\tnopw'
+must pass "repr-asm print-oracle: a line not llvm-mc's, known" "" poracle "$t/mc" '\tnopw' 'mc-x86\tb\t1\twhy\n'
+must fail "repr-asm print-oracle: another count than the known" "2 known" poracle "$t/mc" '\tnopw' 'mc-x86\tb\t2\twhy\n'
+must fail "repr-asm print-oracle: a known row of a file now equal" "a stale row" poracle "$t/mc" '' 'mc-x86\tb\t1\twhy\n'
+# (ad027's review) the known list's rows of another corpus are not this run's: never stale here
+must pass "repr-asm print-oracle: a known row of another corpus" "" poracle "$t/mc" '' 'mc-x86-other\tb\t1\twhy\n'
 netr() { local status=0; eval "$(body "$src/bin/net-check" result)"; printf "$1" > "$t/n1"; printf "$1" > "$t/n2"; result x "$t/n1" "$t/n2"; return $status; }
 must pass "net-check: two equal sessions" "" netr 'hi\n'
 must fail "net-check: two empty sessions" "nothing compared" netr ''
@@ -260,6 +302,63 @@ must fail "native control: a missing image" "no image" natc line:sum 'echo sum 1
 must fail "native control: the evaluator refused" "the evaluator's own run" natc line:sum "$nref" 'echo sum 2'
 must fail "native control: the evaluator's own fault" "its fault is the evaluator's" natc 'fault:segmentation fault' "$nseg" "$nseg"
 
+# ---- llvm-native's controls (bin/lib/core/llvm-native-controls' control): flatrun a stub that runs $NATIVE; a control is caught by a
+# run that ended by itself, never by a time limit, a driver that did not start, a refused image, a missing image or no reference
+lnc() { # NATIVE [IMG] [NO-EVAL]
+  local lw=$t/lnc rc=0 flat_exe=$t/flatrun; rm -rf "$lw"; mkdir -p "$lw/controls" "$lw/nodes" "$lw/eval/out"; export NATIVE=$1
+  [ -n "${3:-}" ] || echo 1 > "$lw/eval/out/c.out"
+  eval "$(awk '/^  control\(\) \{$/ { on = 1 } on { print } on && /^  \}$/ { exit }' "$L/llvm-native-controls")"
+  control x c "${2:-$t/x.img}"; return $rc
+}
+must pass "llvm-native control: another output" "" lnc 'echo 2'
+must pass "llvm-native control: a fault's status" "" lnc 'exit 139'
+must pass "llvm-native control: a software fault, as ci reports it" "" lnc 'echo "flatrun: fault: SIGSEGV at 0x10" >&2; exit 139'
+must fail "llvm-native control: a panic of flatrun's" "flatrun crashed" lnc 'echo "panic: runtime error: index out of range" >&2; exit 2'
+must fail "llvm-native control: flatrun out of memory" "flatrun crashed" lnc 'echo "fatal error: out of memory" >&2; exit 2'
+must fail "llvm-native control: a kill" "flatrun crashed" lnc 'exit 137'
+# (ad027's second review) a machine fault is no catch, wherever its pc: Go's runtime reports one in the image as one in flatrun
+must fail "llvm-native control: SIGILL" "flatrun crashed" lnc 'echo "SIGILL: illegal instruction" >&2; echo "PC=0x4000a0 m=0 sigcode=2" >&2; exit 2'
+must fail "llvm-native control: a SIGSEGV, fatal error: fault" "flatrun crashed" lnc 'printf "unexpected fault address 0x7f0000001000\nfatal error: fault\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x7f0000001000 pc=0x7f0000000010]\n" >&2; exit 2'
+must fail "llvm-native control: SIGTRAP" "flatrun crashed" lnc 'echo "SIGTRAP: trace trap" >&2; exit 2'
+must fail "llvm-native control: the evaluator's output" "not caught" lnc 'echo 1'
+must fail "llvm-native control: a time limit" "did not end by itself" lnc 'exit 124'
+must fail "llvm-native control: a driver that did not start" "did not end by itself" lnc 'exit 127'
+must fail "llvm-native control: an image refused" "did not end by itself" lnc 'echo "flatrun: internal: native: x" >&2; exit 70'
+must fail "llvm-native control: a missing image" "no image" lnc 'echo 2' "$t/none.img"
+must fail "llvm-native control: no output of the evaluator's" "no output of the evaluator" lnc 'echo 2' "$t/x.img" 1
+
+# flat-diff's plants (fd_plant_ok, judges-named-3-1223): a native plant's function the loader's check refused is a catch, as an output;
+# a timeout still none
+fdp() { mkdir -p "$t/fdp"; printf "$1" > "$t/fdp/faults.tsv"; eval "$(body "$L/flat-diff" fd_plant_ok)"; fd_plant_ok "$t/fdp" native-loop+p || { echo "not caught"; return 1; }; }
+must pass "flat-diff plant: an output" "" fdp 'native-loop+p\tx-1\toutput differs from ci'"'"'s (8 bytes) \n'
+must pass "flat-diff plant: refused by the loader's check" "" fdp 'native-loop+p\tx-1\trefused by the loader'"'"'s check: f: register: x27 is read by word 74\n'
+must fail "flat-diff plant: a timeout" "not caught" fdp 'native-loop+p\tx-1\tstatus timeout, ci'"'"'s 0 \n'
+must fail "flat-diff plant: refused by the emitter" "not caught" fdp 'native-loop+p\tx-1\tthrew: refused\n'
+# the loader's other refusals are no catch of a register's plant (a29f's review): decode, poll, a check not linked
+must fail "flat-diff plant: refused by the loader's decoder" "not caught" fdp 'native-loop+p\tx-1\trefused by the loader'"'"'s check: f: decode: word 3\n'
+must fail "flat-diff plant: refused by the loader's poll check" "not caught" fdp 'native-loop+p\tx-1\trefused by the loader'"'"'s check: f: poll: word 3\n'
+must fail "flat-diff plant: no check of native images linked" "not caught" fdp 'native-loop+p\tx-1\trefused by the loader'"'"'s check: f: no check of native images is linked\n'
+
+# flat-diff's judge of a native plant's loader refusal (fd_judge, ad027's review): a catch only where the road without the plant does
+# not refuse the same function; the road without the plant refusing its image is a fault of that road
+fdl() { # CLEAN-REPORT-LINE ROAD
+  local w=$t/fdl; rm -rf "$w"; mkdir -p "$w/g" "$w/native-loop+p" "$w/native-loop"
+  printf 'x-1\tregs\t1\t0\n' > "$w/g/list.tsv"; printf 'x-1\tregs\t1\t0\n' > "$w/raised.tsv"
+  printf 'ci\tx-1\t0\taa\t8\t\t0000000000000001\n' > "$w/ci.tsv"
+  for r in native-loop native-loop+p; do printf '%s\tx-1\t0\taa\t8\t\n' "$r" > "$w/$r.tsv"; printf 'x-1\tok\n' > "$w/$r/emit.tsv"; done
+  printf '4\tf\trefused-load\tregister: x27 is read by word 74\n' > "$w/native-loop+p/x-1.report"
+  printf "$1" > "$w/native-loop/x-1.report"
+  eval "$(body "$L/flat-diff" fd_judge)"; eval "$(body "$L/flat-diff" fd_plant_ok)"
+  ! grep -q '^fd_loader() {' "$L/flat-diff" || eval "$(body "$L/flat-diff" fd_loader)"
+  fd_judge "$w" "$2"
+  case $2 in
+    *+*) fd_plant_ok "$w" "$2" || { echo "not caught: $(cut -f3 "$w/faults.tsv" | head -1)"; return 1; } ;;
+    *) [ ! -s "$w/faults.tsv" ] || { echo "a fault: $(cut -f3 "$w/faults.tsv" | head -1)"; return 1; } ;;
+  esac
+}
+must pass "flat-diff plant: refused by the loader, the road without it not" "" fdl '2\tf\tnative\t-\n' native-loop+p
+must fail "flat-diff plant: refused by the loader as in the road without it" "also refused in native-loop" fdl '2\tf\trefused-load\tregister: x27 is read\n' native-loop+p
+must fail "flat-diff road: its image refused by the loader" "the image refused by the loader" fdl '2\tf\trefused-load\tregister: x27 is read\n' native-loop
 
 echo "judge-audit-test: $n checks, $([ $fail = 0 ] && echo "all ok" || echo FAILED)"
 exit $fail
