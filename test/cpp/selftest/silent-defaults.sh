@@ -9,7 +9,9 @@
 # before and after (the references' too), controls.cpp the cures' other paths (g++'s and clang's output too, the queue's
 # 50911871fb, once its overflow results had statements of their own). SILENT_ONLY="NAME..." runs those alone. No compiler.
 # cpp-inherit-virtual-1224: inherit-virtual (main's probe, g++ 15.2's and clang++ 23's output, clang's definitions as NAME.defs) and
-# inherit-virtual-va (refused by name), constructors inherited through a virtual base.
+# inherit-virtual-va (refused by name), constructors inherited through a virtual base; inherit-virtual-2 (the branch's probe), -byvalue (a
+# class parameter by value handed on as the same object, N's without a virtual base too), -dropped (the arguments a base's call drops),
+# -vbvb, -vbvb-nodef and -two (a58e's reading: a virtual base's virtual base, a double diamond).
 . "$(dirname "$0")/lib.bash"
 d=$root/test/cpp/selftest/silent
 cd "$root" || exit 1
@@ -35,7 +37,7 @@ for n in $names; do
   # NAME.calls: the calls of inheriting constructors (CI1, CI2), each callee and its arguments' types, sorted. Both made from
   # clang++ -O0 -S -emit-llvm's IR by the same functions, defs_of and calls_of: a CI2 that drops its arguments called with none, or with them beyond
   defs_of() { grep '^define' "$1" | grep -v '@main(' | sed -E 's/dso_local //; s/noundef //g; s/ (internal|linkonce_odr|weak_odr) / /; s/ \{$//; s/ nonnull align [0-9]+ dereferenceable\([0-9]+\)//g; s/ unnamed_addr//; s/ #[0-9]+( comdat( align [0-9]+)?)?$//; s/ %[0-9A-Za-z._]+//g' | LC_ALL=C sort; }
-  calls_of() { grep -E '(call|invoke) void @_ZN[^(]*CI[12]' "$1" | sed -E 's/ to label .*$//; s/.*(call|invoke) void (@[^(]*)\((.*)\)$/\2(\3)/; s/getelementptr [^)]*\)//g; s/noundef //g; s/nonnull align [0-9]+ dereferenceable\([0-9]+\) //g; s/ %[A-Za-z0-9._]+//g; s/ -?[0-9]+([,)])/\1/g; s/ptr  */ptr/g' | LC_ALL=C sort; }
+  calls_of() { grep -E '(call|invoke) void @_ZN[^(]*CI[12]' "$1" | sed -E 's/ to label .*$//; s/.*(call|invoke) void (@[^(]*)\((.*)\)$/\2(\3)/; s/getelementptr [^)]*\)//g; s/noundef //g; s/nonnull align [0-9]+ dereferenceable\([0-9]+\) //g; s/align [0-9]+ //g; s/ %[A-Za-z0-9._]+//g; s/ -?[0-9]+([,)])/\1/g; s/ptr  */ptr/g' | LC_ALL=C sort; }
   if [ -f "$d/$n.defs" ]; then
     if [ -f "$w/gen/gen.ll" ] && cmp -s <(defs_of "$w/gen/gen.ll") "$d/$n.defs"
     then ok "$n: clang's definitions"

@@ -1229,7 +1229,26 @@ CI1 calling V2's CI2), by B2's default constructor or its own mem-initializer wh
 base's (`E(int x) : V2(x)`: x dropped, passed beyond CI2's parameters as clang writes the call); test/cpp/selftest/silent/inherit-virtual
 (main's probe, g++ 15.2's and clang++ 23's output and clang's definitions) and test/cpp/codegen/inherit-virtual, -2. A variadic
 constructor so inherited, which clang's CodeGen does not compile, is refused by name ("a variadic constructor of B2 inherited
-through a virtual base", inherit-virtual-va). Of an explicit specialization, the attribute of an earlier declaration holds at its definition
+through a virtual base", inherit-virtual-va). An inheriting constructor hands a parameter of class type by value on to the base
+constructor as the same object, no copy or move (clang's EmitDelegateCallArg; g++'s alike): `N n(K(7), 8)` of `struct N : B { using
+B::B; }`, no virtual base, had printed `K(7) Km(207) B(207,8) ~K(207) ~K(7)` where both print `K(7) B(7,8) ~K(7)`, a silent wrong
+output on main before (silent/inherit-virtual-byvalue: main's byvalue.cpp, the lines both compilers print alike). Where the two
+compilers differ, named and not judged: a base's mem-initializer calling an inherited constructor whose arguments are dropped,
+`E(int n) : V(K(n), n)` with `V : virtual B { using B::B; }`, has its arguments evaluated by clang++ (`B() K(5) ~K(5) E`) and not
+by g++ (`B() E`); ours evaluates and drops them, as clang does (F's alike, `K(7) B(7,2) ~K(7) K(6) ~K(6) F` against g++'s `K(7)
+B(7,2) ~K(7) F`). And an inheriting constructor whose parameters repeat a class, `B(K a, K b)` inherited by V, is mangled
+`_ZN1VCI11BE1KS1_` by g++ and by ours (the base's name B a substitution candidate, abi/unqualified-name) and `_ZN1VCI11BE1KS0_` by
+clang++, which does not count it: ours links with itself, not with clang's objects for that symbol. A virtual base's virtual base
+(a58e's reading of c02d77a581): `struct V : virtual B { using B::B; }; struct W : virtual V { using V::V; }; W w(7);` constructs B
+by B(7) and V by its CI2, the virtual base nearest the class whose constructor is inherited taken (`:inh-vb`), and every virtual
+base between by its CI2 (`:mid`) -- B() had run, or, B without a default constructor, nothing, w.v unset; through a class
+derived from W and in a double diamond alike (silent/inherit-virtual-vbvb, -vbvb-nodef, -two). Where B has no default constructor,
+`struct Y : W { using W::W; }; Y y(8);` is g++'s `B(8)`, ours too; clang++ refuses it ("constructor inherited by 'Y' from base
+class 'B' is implicitly deleted"). Open, for cpp-diff-6 (a58e's reading, older than the branch and without `virtual` too): a
+base constructor inherited through a class whose own constructor of the same parameters hides it one class further down
+(`using B::B;` beside V(int), then `using V::V;`) is refused as ambiguous, the hiding ([namespace.udecl]/15) judged for the class
+constructed alone (loud); `noexcept(V(1L))` of an inherited constructor is always true (silent); and V(1) is taken where another
+base has no default constructor, which g++ and clang++ call deleted (silent). Of an explicit specialization, the attribute of an earlier declaration holds at its definition
 (`template <> int g<int>(int) __attribute__((error(...)));`). A switch whose case labels share a value is refused by g++'s words,
 "duplicate case value" or, the first label in source order that meets an earlier one a GNU range, "duplicate (or overlapping) case
 value". `__builtin_add_overflow` and its

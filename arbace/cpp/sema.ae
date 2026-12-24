@@ -13192,16 +13192,23 @@
   implicit default constructor's, their default member initializers), analyze-implicit!'s :inh-from. Mangled as Itanium
   §5.1.4.3's inheriting constructor (CI1/CI2 and the base's name, abi/unqualified-name), as clang emits it at -O0. It is no
   member of the class's :ctors: the base constructor stays the candidate overload resolution sees.
-  cpp-inherit-virtual-1224: inherited through a virtual base, the first on the way to the class whose constructor it is
+  cpp-inherit-virtual-1224: inherited through a virtual base, the last on the way to the class whose constructor it is
   ([class.inhctor.init]/1, CWG 2504), :inh-vb {:base V :fn g}: V constructed by `g`, V's constructor or V's inheriting one,
   with the arguments, by the complete object's constructor (CI1), as clang's; the base-object one (CI2) takes no arguments
   (clang's CodeGenTypes::inheritingCtorHasParams, Itanium's mangling the same) and a base between calls its own CI2 without
-  them. A variadic constructor so inherited is refused by name: clang's CodeGen does not compile it."
+  them, a virtual one among them named in :mid {V' g'} for the complete object to call. A variadic constructor so inherited is refused by name: clang's CodeGen does not compile it."
   [id bfid]
   (or (get-in (abi/cls id) [:inheriting bfid])
       (let [b (fnd bfid)
             c (abi/cls id)
-            vb (if (some #(and (= (:cls b) (:cls %)) (:virtual %)) (:bases c)) {:base (:cls b) :fn bfid} (:inh-vb b))
+            ;; (the deepest such base: a virtual base's own :inh-vb first -- `W : virtual V { using V::V; }` over `V : virtual B
+            ;; { using B::B; }` constructs B by B(args) and V by its CI2, where V's constructor had been taken and B(7) dropped:
+            ;; a58e's reading of c02d77a581; the virtual bases between, :mid, each by its inheriting constructor's CI2, so that
+            ;; `Y : W { using W::W; }` over them constructs V too, as g++ does, where V has no default constructor)
+            bv (some #(and (= (:cls b) (:cls %)) (:virtual %)) (:bases c))
+            vb (if-let [in (:inh-vb b)]
+                 (cond-> in bv (assoc-in [:mid (:cls b)] bfid))
+                 (when bv {:base (:cls b) :fn bfid}))
             _ (when (and vb (:va (:ty b)) (not (checking?)))
                 (fail :virtual "a variadic constructor of " (:name (abi/cls (:cls b))) " inherited through a virtual base (clang does not compile it)"))
             fid (next-id)
@@ -23210,15 +23217,23 @@
     ;; default constructor initializes them)
     (if-let [bfid (:inh-from f)]
       (let [b (fnd bfid)
-            args (mapv (fn [pid] (let [n (var-node pid)] (if (= :ref (:k (:ty (var* pid)))) n (assoc n :cat :xv)))) pids)
+            ;; (cpp-inherit-virtual-1224: a parameter of class type by value handed on as the same object, no copy or move, as
+            ;; clang's EmitDelegateCallArg and g++ pass it -- `N n(K(7), 8)` had printed K(7) Km(207) B(207,8): forwarded-param)
+            args (mapv (fn [pid] (let [n (forwarded-param pid)]
+                                   (cond (= :param-obj (:op n)) n
+                                         (= :ref (:k (:ty (var* pid)))) n
+                                         :else (assoc n :cat :xv))))
+                       pids)
             bi {:i :ctor :fn bfid :args (call-args b args ctx)}
             ;; (cpp-inherit-virtual-1224: through a virtual base V, :inh-vb, V by its constructor with the arguments, the
             ;; complete object's (ctor-inits' :vbases), and a base between by its inheriting constructor's CI2, no argument)
             vb (:inh-vb f)
+            ;; (the virtual bases between, :mid, by their CI2, no argument too)
             pre (cond (nil? vb) {(:inh-base f) bi}
                       (= (:base vb) (:inh-base f)) {(:inh-base f) bi}
-                      :else {(:base vb) {:i :ctor :fn (:fn vb) :args (call-args (fnd (:fn vb)) args ctx)}
-                             (:inh-base f) {:i :ctor :fn bfid :args []}})]
+                      :else (merge (into {} (for [[m mf] (:mid vb)] [m {:i :ctor :fn mf :args []}]))
+                                   {(:inh-base f) {:i :ctor :fn bfid :args []}
+                                    (:base vb) {:i :ctor :fn (:fn vb) :args (call-args (fnd (:fn vb)) args ctx)}}))]
         (binding [*cutoff* Long/MAX_VALUE]
           (upd-fn! fid assoc :tinits (ctor-inits ctx (assoc f :inits [] :pre-inits pre)))))
     (do
