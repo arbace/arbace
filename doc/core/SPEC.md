@@ -35766,10 +35766,21 @@ clang's at -O0 and -O2 (`clang0`, `clang2`), on ci's interpreter (`ci`), the uni
   An explicit specialization's literal is found as written, `K<5l>`, `K<0xAlu>`, `K<unsigned(3)>` (`nttp-literal-specializations.cpp`).
 - **A pack's name inside an expansion around it is one element** (`T` in `f(box<T>...)`), at any place of an argument list, and a
   fold-expression is evaluated in a template argument (`eif_t<(same<T, U> && ...), int>`; `pack-elements-and-folds.cpp`).
+- **A pointer to member keeps its class, its qualifiers and its null** (cpp-diff-5-1224): `R C::*`, `R (C::*)(X...) const` and `&` or `&&` are patterns of their
+  own, `decltype(&K::f)` too; `&D::b` of an inherited b is a `B::*`, [expr.unary.op]/3 (`member-pointer-classes.cpp`, `member-pointer-decltype.cpp`). `int K::*p = &K::n;`
+  is a static object's constant. A null pointer to data member is -1, so what is zero-initialized
+  is not all zero bits: `S s;` of static storage, `S s = {1};`, `new S()` and `DP a[3] = {0}` had compared unequal to null (`member-pointer-zero.cpp`,
+  `member-pointer-zero-classes.cpp`). Of a virtual base's member g++ 15.2 leaves 0 there; clang++ and we write -1.
+- **A constant expression reads constexpr arrays, objects and pointers** (cpp-diff-5-1224), a function's own too: `f<k[2]>()`, `int a[s.g()]`, `constexpr int n = sum(k, k + 3);`
+  (`constant-tables.cpp`). The objects are read alone: an evaluation that writes one, or reads a mutable member of it, is no constant (`constant-objects-kept.cpp`). The rule is asked where the language demands a constant, not where code that runs would be folded. An argument or a bound that calls a
+  function template is evaluated from its expression, `int a[sq(3)]`.
+- **A pack before other parameters** takes every explicit argument, the rest deduced: `cnt<Ts...>(x)` of `template <class... Ts, class T> int cnt(T &&)`, <variant>'s cast
+  (`pack-patterns.cpp`; two patterns that share a pack, `pack-common-parameters.cpp`).
+- **An array new's initializer** gives the bound left out, `new int[]{1, 2}`; `new int[3](1, 2)` and `new char[8]("abc")` had made zeros (`new-array-init.cpp`). With a
+  bound known when the program runs, `new char[n]("abc")`, g++ 15.2 makes zeros; clang++, the text ([dcl.init.string]) and we copy the string.
 
-Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a static
-constexpr object of a class read as a constant; a goto out of a scope with destructors; a template argument of class type that
-holds a union, a pointer to a function or to a member, or no constant; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
+Limits, each refused by name: the condition of `if constexpr` with a new-expression or a local of a class with a destructor; a goto out of a scope with destructors; a template argument of class type that
+holds a union, a pointer to a function or to a member, or no constant; a parameter pack of an outer pack's types, `template <T... V>` of a class template's T; one of a 16-bit or 128-bit floating type; init-capture packs; a partial specialization `U<T[N]>` of an array of unknown
 bound. Two more are refused as ambiguous where g++ chooses: `f({})` of `f(int (&&)[])` beside a pointer or an int, `f({0})` beside
 `std::nullptr_t`, and lists that differ in an array's length alone ([over.ics.rank]/3.1). Refused too:
 an array's bound or a template argument that makes a class temporary left of a comma, `int a[(L(3), 5)]`, and an assignment to `?:` of bit-fields.
@@ -35793,7 +35804,7 @@ that captures. False though valid: `?:` of an object that converts to a pointer 
 literal for a `char *`, GNU's extension, which outside a requirement is refused by name; `new auto(x)`, likewise refused outside; and
 `decltype((f))` of a function f is a pointer's type, not a reference's.
 
-Silent in any program, for the next branch: `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; a
+Silent in any program, for the next branch: a
 partial specialization for `R(X...) noexcept`, taken for `int(int)` too; a requirement written in a closure's or a local class's body, or in a default
 argument, which does not judge who asks (the first two say yes to any private member, the last no to the class's own).
 

@@ -959,7 +959,7 @@
   ([temp.res.general]/6), no substitution failure."
   false)
 
-(declare var*)
+(declare rv var*)
 (defn- cx-decltype-closure-type
   "cpp-sema-rest5 (the checker): C++11's [expr.prim.lambda]/18 (C++23 [expr.prim.id.unqual]/3): decltype((x)), x an
   id-expression naming a local entity of an enclosing scope that naming it outside an unevaluated operand would make an
@@ -1011,7 +1011,11 @@
           ;; dependent stand-in, and `decltype(sizeof(Beg<T>))` a valid parameter type of SN)
           inner (when-not (checking?) (atom false))
           x (try (let [x (binding [*decltype-failed* nil *dt-own* (when inner [inner *instantiating*]) *unevaluated* true *cx-uneval-operand* true *in-requirement* (not (checking?)) *asker* {:scope scope}] (analyze {:scope scope :statics (atom [])} n))
-                       _ (when (and inner @inner) (fail :decltype "a decltype in the operand of decltype(" t ") failed"))]
+                       _ (when (and inner @inner) (fail :decltype "a decltype in the operand of decltype(" t ") failed"))
+                       ;; (cpp-diff-5-1224, the code generator: &C::f of one member function is its pointer, [over.over]/1; the set's own
+                       ;; type had been no `R (C::*)(X...)`. Of several none is chosen, [dcl.type.decltype]/1)
+                       x (if (and (not (checking?)) (= :mptr-fnset (:op x))) (rv x) x)
+                       _ (when (and (not (checking?)) (= :mptr-fnset (:op x))) (fail :decltype "decltype(" t "), the address of several member functions"))]
                    ;; (cpp-sema-inst (5), the checker: [temp.inst]/8 with [expr.const]/21, an immediate subexpression of a
                    ;; braced-init-list is potentially constant evaluated, unevaluated operand or not: a constexpr function
                    ;; template's specialization it names is needed for constant evaluation, its definition instantiated (an
@@ -1774,7 +1778,7 @@
              ;; type outside a member function's declaration (typeid's operand, a pointer or a reference to it formed))
              (and (checking?) (:const (meta f))) (assoc :cq true)
              (:volatile (meta f)) (assoc :vq true)
-             (and (checking?) (:cpp/ref (meta f))) (assoc :refq (if (= :&& (:cpp/ref (meta f))) "&&" "&")))))
+             (:cpp/ref (meta f)) (assoc :refq (if (= :&& (:cpp/ref (meta f))) "&&" "&")))))
       ;; (cpp-rt-own: an elaborated-type-specifier's name is looked up ignoring the names that are no types, [basic.lookup.elab]/1:
       ;; libcpp's traditional.cc, `struct block *block;` then `block = (struct block *) (exp + macro->count);`, the variable had
       ;; hidden the class, "unknown type block")
@@ -1927,7 +1931,7 @@
                        ;; (CX12, the checker: a volatile member function's type)
                        u (if (and (abi/fn? u) (or (:v u) (:volatile (meta (nth f 2))))) (-> u (dissoc :v) (assoc :vq true)) u)
                        ;; (and its ref-qualifier, [dcl.fct]/4)
-                       u (if-let [r (when (and (checking?) (abi/fn? u)) (:cpp/ref (meta (nth f 2))))] (assoc u :refq (if (= r :&&) "&&" "&")) u)
+                       u (if-let [r (when (abi/fn? u) (:cpp/ref (meta (nth f 2))))] (assoc u :refq (if (= r :&&) "&&" "&")) u)
                        ;; (cpp-rt-own4, the code generator: a non-throwing member function's type, noexcept part of the type since
                        ;; C++17 ([except.spec]/1 with [dcl.fct]/1), as mptr-fn-node's &C::f: <type_traits>' __call_is_nt over `long
                        ;; (Z::*)() const noexcept`, mangled KDoF..E, abi's)
@@ -2581,11 +2585,18 @@
     t))
 
 (declare typedef-align)
+(defn- literals-out
+  "The expression's text `t` with a 0 for each string and character literal; a number's digit separators are none (1'000)."
+  [t]
+  (str/replace t #"(?s)(?:u8|[uUL])?R\"([^(\s]*)\(.*?\)\1\"|\"(?:[^\"\\\n]|\\.)*\"|'(?:[^'\\\n]|\\.)+'|\d(?:'?[\w.])*|[A-Za-z_]\w*"
+               (fn [[^String m]] (if (or (str/ends-with? m "\"") (str/ends-with? m "'")) "0" m))))
+
 (defn outer-pattern
   "cpp-diff-3-1223: the text `t` of a pack expansion's pattern with the expansions inside it left out, `args...` of `Bs(args...)` and
   sizeof...(Bs): the packs it still names are the ones the outer ... expands ([temp.variadic]/5)."
   ^String [^String t]
-  (loop [t (str/replace t #"\bsizeof\s*\.\.\.\s*\([^()]*\)" "0")]
+  (loop [t (-> (if (re-find #"[\"']" t) (literals-out t) t) ; (no name or ellipsis in a literal)
+               (str/replace #"\bsizeof\s*\.\.\.\s*\([^()]*\)" "0"))]
     (let [e (.indexOf ^String t "...")
           ;; (cpp-diff-4-1224: a fold-expression, `(0 + ... + N)`, an operator on its ellipsis's right, left out whole)
           fold? (when-not (neg? e)
@@ -2604,13 +2615,22 @@
           fb (when fold? (out (dec e) -1 \()) fe (when fb (out (+ e 3) 1 \)))]
       (cond (neg? e) t
         fe (recur (str (subs t 0 fb) "0" (subs t (inc (long fe)))))
-        ;; (back from the ellipsis to the comma or the bracket its pattern, an initializer-clause or a template argument, starts after)
+        ;; (back from the ellipsis to the comma or the bracket its pattern, an initializer-clause or a template argument, starts after;
+        ;; a bracketed group is passed over whole, the `>` in `(N > 4)...` an operator there)
         :else
-        (let [b (loop [i (dec e) d 0]
+        (let [open (fn [i] ; the index of the bracket that the one at i closes
+                     (loop [i (dec (long i)) d 1]
+                       (if (neg? i) -1
+                         (let [c (.charAt ^String t (int i))
+                               d (cond (or (= c \)) (= c \]) (= c \})) (inc d) (or (= c \() (= c \[) (= c \{)) (dec d) :else d)]
+                           (if (zero? d) i (recur (dec i) (long d)))))))
+              b (loop [i (dec e) d 0]
                   (if (neg? i) 0
                     (let [c (.charAt ^String t (int i))]
-                      (cond (or (= c \)) (= c \]) (= c \}) (and (= c \>) (pos? i) (not= \- (.charAt ^String t (int (dec i)))))) (recur (dec i) (inc d))
-                            (or (= c \() (= c \[) (= c \{) (= c \<)) (if (zero? d) (inc i) (recur (dec i) (dec d)))
+                      (cond (or (= c \)) (= c \]) (= c \})) (recur (dec (long (open i))) d)
+                            (and (= c \>) (pos? i) (not= \- (.charAt ^String t (int (dec i))))) (recur (dec i) (inc d))
+                            (or (= c \() (= c \[) (= c \{)) (inc i)
+                            (= c \<) (if (zero? d) (inc i) (recur (dec i) (dec d)))
                             (and (= c \,) (zero? d)) (inc i)
                             :else (recur (dec i) d)))))]
           (recur (str (subs t 0 b) (subs t (+ e 3)))))))))
@@ -7552,6 +7572,8 @@
 
 (defn- ce-union-active [x] (first (filter integer? (keys x))))
 
+(declare ce-mutable-member)
+
 (defn- ce-get
   "The value at location `l` (an uninitialized subobject, nil there, is not a constant: [expr.const]/5.9).
   h-cpp-consteval (the checker, sure): a union's member other than its active one ([class.union.general]/2, [expr.const]/5.10),
@@ -7571,10 +7593,13 @@
   (when (and (= ::unknown @(::cell l)) (checking?) (::utemp l))
     (ce-sure! "the value of '<temporary>' that '" (:name (var* (::utemp l))) "' binds is not usable in a constant expression"))
   (when (= ::unknown @(::cell l)) (not-constant "a read of an object of unknown value"))
-  (let [p (::path l) v @(::cell l)
+  (let [p (::path l) v @(::cell l) shared? (::shared (meta (::cell l)))
         x (loop [x v ks (seq p)]
             (if-let [[k & more] ks]
-              (do (when (and (vector? x) (integer? k) (not (< -1 (long k) (count x))))
+              (do ;; (cpp-diff-5-1224: [expr.const]/5.9, a mutable member of a constexpr object, whose lifetime began outside the evaluation)
+                  (when (and shared? (integer? k) (map? x) (::cls x) (:mutable (nth (:fields (abi/cls (::cls x))) k nil)))
+                    (not-constant "a read of a constexpr object's mutable member"))
+                  (when (and (vector? x) (integer? k) (not (< -1 (long k) (count x))))
                     (ce-sure! "array subscript value '" k "' is outside the bounds of array"))
                   (when (and (integer? k) (ce-union? x) (not (contains? x k)))
                     (if-let [a (ce-union-active x)]
@@ -7582,6 +7607,8 @@
                       (ce-sure! "accessing uninitialized member '" (ce-member-name (::cls x) k) "'")))
                   (recur (get x k) more))
               x))]
+    (when (and shared? (some #(and (map? %) (::cls %) (ce-mutable-member (::cls %) 0)) (tree-seq vector? seq x)))
+      (not-constant "a copy of a constexpr object with a mutable member"))
     (when (nil? x)
       (when (System/getenv "CPP_CE_TRACE") (binding [*out* *err*] (println "ce-get" (pr-str p) (pr-str v))))
       (cond (and (seq p) (::cls v)) (ce-sure! "accessing uninitialized member")
@@ -7643,6 +7670,7 @@
                           (and named (or create? (ce-implicit-lifetime? (:ty fl)))) nil
                           a (ub! e "accessing '" (ce-member-name (::cls v) k) "' member instead of initialized '" (ce-member-name (::cls v) a) "' member")
                           :else (ub! e "accessing uninitialized member '" (ce-member-name (::cls v) k) "'"))))
+                (when (::shared (meta (::cell l))) (not-constant "a write to a constexpr object"))
                 (let [u (assoc (if (:union c) (select-keys v [::cls]) v) k (ce-fresh-of (:ty fl)))]
                   (if (seq pre) (swap! (::cell l) assoc-in pre u) (reset! (::cell l) u))))))
           (recur (inc j))))))))
@@ -7659,6 +7687,7 @@
 (defn- ce-put! [l x]
   (let [l (ce-res l)]
   (when (= ::unknown @(::cell l)) (not-constant "a write to an object of unknown value"))
+  (when (::shared (meta (::cell l))) (not-constant "a write to a constexpr object"))
   (let [p (::path l)] (if (seq p) (swap! (::cell l) assoc-in p x) (reset! (::cell l) x)) x)))
 
 ;; cpp-rt-own3 (DECISION cpp-rt-own2-1 (a)): the objects an evaluation names but never reads, clang's ExprConstant: an automatic or
@@ -7877,7 +7906,7 @@
   (when (and (checking?) (not *ce-in-call*) (not *ce-fold*))
     (throw (ex-info (apply str "not a constant: " msg) {:codegen/not-constant true :cx/sure true :cx/top (some-> *ce-pos* deref)}))))
 
-(declare ce-loop-limit! ce-undefined? ce-lv ce-init ce-glvalue ce-store ce-construct ce-args-env ce-not-constexpr? cx-pce-bad? ce-has-label? ce-bit-cast gcc-type-str ce-base-path ce-destroy! ce-explicit-dtor! ce-dyncast ce-new ce-delete ce-heap-end! ce-std-allocator-fn ce-std-allocator-call)
+(declare ce-loop-limit! ce-undefined? ce-lv ce-const-object ce-init ce-glvalue ce-store ce-construct ce-args-env ce-not-constexpr? cx-pce-bad? ce-has-label? ce-bit-cast gcc-type-str ce-base-path ce-destroy! ce-explicit-dtor! ce-dyncast ce-new ce-delete ce-heap-end! ce-std-allocator-fn ce-std-allocator-call)
 
 (def ^:dynamic *ce-analyzing*
   "h-cpp-read: the functions whose bodies a constant evaluation is analyzing (their ids), so that a call of one from within
@@ -8261,7 +8290,9 @@
                      (if (checking?)
                        (ce-sure! "the value of '" (:name v) "' is not usable in a constant expression (used in its own initializer)")
                        (not-constant "a variable in its own initializer")))
-                   (if (and v (:c (:ty v)) init (or (abi/integral? (:ty v)) (:constexpr v) (and *ce-fold* (abi/floating? (:ty v)))))
+                   (if (and v (:c (:ty v)) init (or (abi/integral? (:ty v)) (:constexpr v) (and *ce-fold* (abi/floating? (:ty v)))
+                                               ;; (cpp-diff-5-1224, the code generator: a constexpr pointer or floating variable of namespace or class scope)
+                                               (and (:cg-constexpr v) *ce-manifest* (not *ce-gaddr*) (not (checking?)))))
                      ;; (its initializer manifestly constant-evaluated: the variable is usable in constant expressions, CP378 (a))
                      (ce-wrap (:ty v) (let [ix (rv (binding [*cutoff* Long/MAX_VALUE *vci-active* (conj *vci-active* (:id x))] (analyze {:scope (or (:def-scope v) *root*)} init)))]
                                         ;; (cpp-small, H: a const variable, not constexpr, whose initializer is surely not constant:
@@ -8541,6 +8572,7 @@
                                      ;; invocation returns folds back to it, imm-fold)
                                      {::base (into cs (repeat (max 0 (- n (count cs))) 0)) ::i 0 ::lit a})
                   (and (= :var (:op a)) (contains? env (:id a)) (vector? @(get env (:id a)))) {::base (get env (:id a)) ::i 0}
+                  (and (= :var (:op a)) (not (contains? env (:id a))) (ce-const-object (:id a))) {::base (ce-const-object (:id a)) ::i 0}
                   ;; (cpp-def, the checker: a constexpr array of static storage duration, its elements its initializer's values
                   ;; ([expr.const]/4, usable in constant expressions): ubsan/pr63956.C's fn5 (m1, 4), m1[4] outside its bounds)
                   (and (checking?) (= :var (:op a)) (not (contains? env (:id a)))
@@ -9168,6 +9200,26 @@
   (if (= from to) []
       (some (fn [b] (when-let [p (ce-base-path (:cls b) to)] (into [[:b (:cls b)]] p))) (:bases (abi/cls from)))))
 
+(declare global-init)
+
+(defn- ce-const-object
+  "cpp-diff-5-1224 (the code generator, a manifestly constant-evaluated expression): the cell of the constexpr array or class object `id` ([expr.const]/4: usable in constant expressions), its initializer's value, or nil. One cell a variable, so
+  that two pointers into it are into one object; it is ::shared: never written, nor a mutable member of it read (ce-put!, ce-get)."
+  [id]
+  (when (and *ce-manifest* (not *ce-gaddr*) (not (checking?)))
+    (let [v (var* id)]
+      (when (and (not (abi/ref? (:ty v)))
+                 (or (:ce-linit v) (and (or (:constexpr v) (:cg-constexpr v)) (map? (:sinit v)) (not= :none (:i (:sinit v))))
+                     (and (:cg-constexpr v) (#{:global :member-static} (:storage v)) (or (:ginit v) (:init v)) (not= :none (:i (:ginit v)))))
+                 (let [u (abi/unq (:ty v))] (or (and (abi/arr? u) (:n u)) (abi/class? u))) (not (contains? *vci-active* id)))
+        (let [c (or (:ce-cell v)
+                    (let [i (binding [*vci-active* (conj *vci-active* id)] (or (:ce-linit v) (:sinit v) (:ginit v) (global-init id)))
+                          c (atom (binding [*ce-in-call* true *vci-active* (conj *vci-active* id)] (ce-init (:ty (var* id)) i {})) :meta {::shared true})]
+                      (upd-var! id assoc :ce-cell c)
+                      c))]
+          (when *ce-const* (swap! *ce-const* conj c))
+          c)))))
+
 (defn- ce-lv
   "CP378 (a): the location of the glvalue `e` (a local, a member, a base subobject, an object through a pointer or a
   reference, a temporary)."
@@ -9200,6 +9252,7 @@
                ;; (cpp-rt-own4, the code generator: a constexpr object of class type of namespace or class scope, usable in
                ;; constant expressions ([expr.const]/4), its initializer's value as the checker's: <chrono>'s `inline constexpr
                ;; month January{1}` in tzdb.cc's year::min()/January/1, whose POD local clang initializes from a constant)
+               (ce-const-object (:id e)) {::cell (ce-const-object (:id e)) ::path []}
                (and (not (checking?)) (:cg-constexpr v) (#{:global :member-static} (:storage v)) (map? (:ginit v)) (not= :none (:i (:ginit v)))
                     (not (abi/ref? (:ty v))) (abi/class? (abi/unq (:ty v))))
                (let [c (atom (binding [*ce-in-call* true] (ce-init (:ty v) (:ginit v) {})))]
@@ -9865,6 +9918,7 @@
              v (binding [*ce-manifest* manifest *ce-wide* (boolean (wide? t))] (ce-eval e))]
          (cond (abi/floating? t) {:op :float :v (double v) :ty t :cat :pr}
                (wide-value? v) {:op :int :v (wide-literal v) :ty t :cat :pr}
+               (not (number? v)) nil ; (a pointer into an object: no literal)
                :else {:op :int :v (long v) :ty t :cat :pr}))
        (catch arbace.lang.ExceptionInfo x (when-not (:codegen/not-constant (ex-data x)) (when-not (:codegen/refused (ex-data x)) (throw x))) nil))))
 
@@ -9914,7 +9968,7 @@
 (defn mptr-fn-node [fid]
   (let [f (fnd fid)]
     {:op :mptr-fn :fn fid :ty {:k :mptr :cls (:cls f) :to (cond-> (:ty f) (:cq f) (assoc :cq true) (:vq f) (assoc :vq true)
-                                                              (and (checking?) (:refq f)) (assoc :refq (:refq f))
+                                                              (:refq f) (assoc :refq (:refq f))
                                                               ;; (cpp-rt-own4, the code generator: a noexcept member function's type is
                                                               ;; noexcept since C++17, [except.spec]/1, abi's Do)
                                                               (and (not (checking?)) (:noexcept f) (>= (long *cxx-year*) 17)) (assoc :nx true))} :cat :pr}))
@@ -10704,7 +10758,9 @@
       (cast-node e :noop to)
       (and (abi/mptr? to) (abi/mptr? from) (abi/derived-from? (:cls to) (:cls from)))
       (do (when-not explicit? (asked-bases! to from))
-      {:op :mptr-adj :e e :off (second (abi/base-path (:cls to) (:cls from))) :ty to :cat :pr})
+      (let [off (second (abi/base-path (:cls to) (:cls from)))]
+        ;; (cpp-diff-5-1224: a named member's, `int L::*p = &L::d` of K's d, a constant)
+        (if (= :mptr-data (:op e)) (assoc e :off (+ (long (:off e)) (long off)) :ty to) {:op :mptr-adj :e e :off off :ty to :cat :pr})))
       ;; (cpp-diff-1223: [expr.static.cast]/12, the inverse, D's member pointer to its base B's, B no virtual base)
       (and explicit? (abi/mptr? to) (abi/mptr? from) (abi/derived-from? (:cls from) (:cls to)))
       {:op :mptr-adj :e e :off (- (long (second (abi/base-path (:cls from) (:cls to))))) :ty to :cat :pr}
@@ -15185,7 +15241,7 @@
             mt (abi/unq (:ty m))
             ;; (CX12, the checker: [expr.mptr.oper]/6, a ref-qualified member function's pointer and the object's category;
             ;; C++20's const & taking an rvalue too)
-            _ (when (and (checking?) (abi/fn? (:to mt)))
+            _ (when (and (judging?) (abi/fn? (:to mt)))
                 (let [rq (:refq (:to mt)) lv (= :lv (:cat obj))]
                   ;; (cpp-sema-rest3: const alone, not const volatile, and only from C++20 (P0704R1): [expr.mptr.oper]/6 of C++11-C++17
                   ;; takes no rvalue for any & one; cpp2a/ptrmem1.C)
@@ -17540,10 +17596,15 @@
             (try (analyze ctx (first ks)) (catch arbace.lang.ExceptionInfo _ nil)))]
     (cond ;; (cpp-sema-misc: a pack expansion's elements counted in an instance, [temp.variadic]/5: cpp2a/new-array2.C's new
           ;; int[]{t...})
-          (and (checking?) (some #(= "PackExpansionExpr" (:kind %)) ks) (not-any? #(= "DesignatedInitExpr" (:kind %)) ks))
+          (and (some #(= "PackExpansionExpr" (:kind %)) ks) (not-any? #(= "DesignatedInitExpr" (:kind %)) ks))
           (try (count (analyze-args ctx ks)) (catch arbace.lang.ExceptionInfo _ nil))
           (some #(#{"PackExpansionExpr" "DesignatedInitExpr"} (:kind %)) ks) nil
           s (some-> s :ty abi/unq :n)
+          ;; (the generator: an element's braces elided, [dcl.init.aggr]/15, the count is not the bound: refused)
+          (and (not (checking?)) (or (abi/arr? (abi/unq et)) (and (abi/class? (abi/unq et)) (aggregate? (abi/unq et)))) (= "InitListExpr" (:kind initn))
+               (some #(and (not= "InitListExpr" (:kind %))
+                           (or (abi/arr? (abi/unq et)) (let [t (:ty (analyze ctx %))] (not (and (map? t) (abi/class? (abi/unq (abi/non-ref t)))))))) ks))
+          (fail :new-array "the bound of a new-expression's array of an initializer with braces elided")
           :else (count ks))))
 
 (defn- asked-alloc!
@@ -17582,7 +17643,8 @@
                       [t et n ks])
         ;; (cpp-sema-types, the checker: a noptr-new-declarator whose first bound is omitted, `new char[]("foo")`, writes no
         ;; bound: the parser's node holds the initializer alone, the bound deduced from it, [expr.new]/7)
-        ks (if (and (checking?) (:isArray n) (:sizeOmitted n) (:initStyle n) (seq ks))
+        ;; (cpp-diff-5-1224: the code generator's too, `new int[]{1, 2}`: the initializer had been read as the bound)
+        ks (if (and (:isArray n) (:sizeOmitted n) (:initStyle n) (seq ks))
              (if-let [b (new-deduced-bound ctx (first ks) et)] (cons (new-size-node b) ks) ks)
              ks)
         [nexpr ks] (if (:isArray n) [(first ks) (rest ks)] [nil ks])
@@ -17732,6 +17794,22 @@
      :ty t :et et :n (when nexpr (convert-scalar (rv (analyze ctx nexpr)) abi/ulong* false))
      :init (if nexpr
              (cond (nil? initn) (init-for et nil ctx :default)
+                   ;; (cpp-diff-5-1224, the code generator: an array of characters from a string literal, `new char[8]("abc")` or in
+                   ;; braces, [dcl.init.string]: its code units, the terminating null and zeros; and C++20's `new int[3](1, 2)`,
+                   ;; [dcl.init.general]/16.5: each expression its element, the others value-initialized -- all had been zeros)
+                   (and (not (checking?)) (abi/integral? (abi/unq et))
+                        (let [k (if (#{"ParenListExpr" "InitListExpr"} (:kind initn)) (when (= 1 (count (kids initn))) (first (kids initn))) initn)]
+                          (= "StringLiteral" (:kind k))))
+                   (let [x (analyze ctx (if (= "StringLiteral" (:kind initn)) initn (first (kids initn))))
+                         c (abi/unq et)]
+                     (when-not (= :str (:op x)) (fail :new-array "an array new's string literal"))
+                     (when-let [n (let [v (rv (analyze ctx nexpr))] (when (= :int (:op v)) (:v v)))]
+                       (when (< (long n) (inc (count (str-units x)))) (fail :init "a string literal longer than the array it initializes")))
+                     {:i :list :items (mapv (fn [u] {:i :expr :e {:op :int :v u :ty c :cat :pr}}) (conj (vec (str-units x)) 0)) :fill (init-for et nil ctx :value)})
+                   (and (not (checking?)) (= "call" (:initStyle n))
+                        (or (not (#{"ImplicitValueInitExpr" "ParenListExpr"} (:kind initn))) (seq (kids initn))))
+                   (let [xs (analyze-args ctx (if (= "ParenListExpr" (:kind initn)) (kids initn) [initn]))]
+                     {:i :list :items (mapv #(init-for et % ctx :copy) xs) :fill (init-for et nil ctx :value)})
                    (#{"ImplicitValueInitExpr" "ParenListExpr"} (:kind initn)) {:i :list :items [] :fill (init-for et nil ctx :value)}
                    ;; (the elements past the list's from {} when the count is not the list's, [expr.new]/24)
                    :else (assoc (init-for (abi/arr nil et) (analyze ctx initn) ctx :list)
@@ -19509,12 +19587,19 @@
                         ;; create pointer to reference member 'A<0>::i'", template/ptrmem17.C)
                         (when (and (checking?) (abi/ref? (:ty f)))
                           (fail :mptr-ref "cannot create pointer to reference member '" (:name f) "'"))
-                        (cond-> {:op :mptr-data :off (+ (long (second (abi/base-path qc (:cls e)))) (abi/field-offset (:cls e) (:i e)))
-                                 :ty {:k :mptr :cls qc :to (:ty f)} :cat :pr
+                        ;; (cpp-diff-5-1224, the code generator: [expr.unary.op]/4, the class whose direct member it is, `&L::d` of an
+                        ;; inherited d a K's: `R C::*` had matched with C = L)
+                        (cond-> {:op :mptr-data :off (+ (long (if (checking?) (second (abi/base-path qc (:cls e))) 0)) (abi/field-offset (:cls e) (:i e)))
+                                 :ty {:k :mptr :cls (if (checking?) qc (:cls e)) :to (:ty f)} :cat :pr
                                  ;; (cpp-diff-3-1223: the member, for a template argument's identity, template.ae's nttp-arg)
                                  :member [(:cls e) (:i e)]}
                           ;; (cpp-ce2, the checker: the member for the constant evaluator, ce-eval's :mptr-data)
                           (checking?) (assoc :cx-cls (:cls e) :cx-i (:i e))))
+               ;; (cpp-diff-5-1224, the code generator: a member of an anonymous union, a member of the class around it, [class.union.anon]/1)
+               :indirect (when-not (checking?)
+                           (let [ch (:chain e) [k i] (peek (vec ch))]
+                             {:op :mptr-data :off (reduce + (map (fn [[c i]] (long (abi/field-offset c i))) ch))
+                              :ty {:k :mptr :cls (ffirst ch) :to (:ty (nth (:fields (abi/cls k)) i))} :cat :pr}))
                :fn (let [fs (mapv :id (filter #(= :fn (:e %)) es))
                          ms (filter #(let [f (fnd %)] (and (:cls f) (not (:static f)))) fs)
                          ;; (cpp-tmpl-b, the checker: the set's static member functions beside, [expr.unary.op]/4 with [over.over]/1:
@@ -21722,6 +21807,14 @@
                                       (if-let [c (ce-try (:e init) true)] (assoc init :e c) init)
                                       init)]
                            (when-not pre (enter! (:scope ctx) (or (:name d) "") {:e :var :id id}))
+                           ;; (cpp-diff-5-1224, the code generator: one of a placeholder type is usable in constant expressions as another is,
+                           ;; [expr.const]/4: <variant>'s `constexpr auto __index = __accepted_index<_Tp>; this->emplace<__index>(...)`, "no viable
+                           ;; function among 0"; declare-local!'s :init, its type then not deduced)
+                           (when (and (not (checking?)) (not pre) (init-kid d) (nil? (:init (var* id))) (map? t) (:c t) (abi/integral? (abi/unq t)))
+                             (upd-var! id assoc :init (init-kid d) :def-scope (:scope ctx)))
+                           ;; (and a constexpr array or class object its initializer as analyzed, ce-const-object's: `il<l[1]>`)
+                           (when (and (not (checking?)) (:constexpr d) (map? init) (map? t) (not (abi/ref? t)))
+                             (let [u (abi/unq (:ty (var* id)))] (when (or (abi/arr? u) (abi/class? u)) (upd-var! id assoc :ce-linit init))))
                            (when (and (checking?) (:constexpr d) (map? init) (abi/class? (abi/unq t)))
                              (upd-var! id assoc :cx-linit init))
                            (cond-> {:s :decl :var id :init init} (and (checking?) (:range d)) (assoc :cx-at (:range d))))))
