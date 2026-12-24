@@ -95,6 +95,13 @@ static void sent(int s) {
 }
 static void leaves(int s) { _exit(6); }
 static int faults(void *a) { signal(SIGSEGV, leaves); return *(volatile int *)0; }
+static int fault(void *a) {
+  static volatile int zero;
+  if (a == (void *)SIGSEGV) *(volatile int *)8 = 1;
+  if (a == (void *)SIGFPE) return 1 / zero;
+  if (a == (void *)SIGILL) __builtin_trap();
+  return 0;
+}
 static int ends(void *a) { signal(SIGTERM, SIG_DFL), kill(getpid(), SIGTERM), _exit(1); }
 
 int main(void) {
@@ -108,5 +115,10 @@ int main(void) {
   is("the child ends itself", 0, WIFSIGNALED(st) ? WTERMSIG(st) : -1, SIGTERM);
   st = 0, waitpid(clone(faults, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, 0), &st, 0);
   is("the child's fault, its handler", 0, WIFEXITED(st) ? WEXITSTATUS(st) : -1, 6);
+  static const long f[] = {SIGSEGV, SIGFPE, SIGILL};
+  for (int i = 0; i < 3; i++) {
+    st = 0, waitpid(clone(fault, stack + sizeof stack, CLONE_VM | CLONE_VFORK | SIGCHLD, (void *)f[i]), &st, 0);
+    is("the child's fault ends it", f[i], WIFSIGNALED(st) ? WTERMSIG(st) : -1, f[i]);
+  }
   return bad;
 }

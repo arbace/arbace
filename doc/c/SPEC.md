@@ -2750,7 +2750,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   is its parent's), so a signal it sends its parent, by `kill`, `tgkill` or `sigqueue`, is its parent's: that one's action, mask and queue, taken at the
   child's end, a default action's end of the program too (vfork-signals-run; crt-wait-1224: built as recommended, not ruled). A signal that another thread of the parent sends the child while it runs is the child's,
   and one whose default action ends a process ends the child alone (`WIFSIGNALED`, no core written); a stop sent to it (`SIGSTOP`, or `SIGTSTP`, `SIGTTIN`, `SIGTTOU` by
-  default) is `ENOSYS`, and a fault in it that no handler takes ends the program by name, as what ci does not run does: named limits. A thread in `waitpid(-1)` sees a
+  default) is `ENOSYS`, and what ci does not run, met in
+  the child, ends the program by name: named limits. A fault of the child's own that no handler takes ends the child alone (`WIFSIGNALED`; crt-wait-2-1224: the program ended). A thread in `waitpid(-1)` sees a
   child made after it began to wait (wait-any-new-run). The id, above Linux's largest
   `pid_max`, is the one `clone` returns when the child exits; after an `execve` that is the host process's, another number: a named limit. musl's `raise` and `abort` read the thread's id from its descriptor, which in a
   vfork child is its parent's, as on Linux. A thread made by such a child is refused by name (its `clone` ends the program). The limits: a child's stop and its
@@ -2781,7 +2782,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   a reader, the other threads running, one of which may be the other end's; a signal ends the wait (`EINTR`, or made again under `SA_RESTART`)
   and leaves no end open; with `O_NONBLOCK` a reader is there at once and a writer without a reader is `ENXIO`; `O_RDWR` never waits. The host's own open never
   waits, crt looks again as `poll` does, every 5 ms at most, the other threads running meanwhile (wait-baton-run; a call that waits holds its open file for its length, whoever closes the descriptor,
-  and a read looks its buffer up after the wait: wait-closed-run): a writer that waits is not yet a writer for another process's `O_NONBLOCK`
+  and a read looks its buffer up after the wait: wait-closed-run; a named limit: the bytes that a read took from the host and could not give, `EFAULT` or interrupted, are the next read's
+  alone, a short count where Linux adds what has come since): a writer that waits is not yet a writer for another process's `O_NONBLOCK`
   reader, and does not see a reader that comes and goes between two looks; a reader's open takes bytes that a writer now gone left (another reader
   has the FIFO open) for a writer, where Linux waits for the next one: the host tells a reader opened with `O_NONBLOCK` of neither; the descriptor's number is taken at the open's end, not at its
   start. A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
