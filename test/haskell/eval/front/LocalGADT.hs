@@ -51,6 +51,17 @@ dictionary r a = let go = case r of { RI x -> show x ++ show (a + 1); RB -> show
 applied :: E a -> a
 applied e = id (case e of { I n -> n; B b -> b })
 
+nested :: E a -> E b -> (Int, b)
+nested x y = case x of
+  I n -> let v = case y of { I m -> m; B b -> b } in (n, v)
+  B _ -> let v = case y of { I m -> m; B b -> b } in (0, v)
+
+-- the branches' own types (the literals') are not those of the binding
+branchLocal :: E a -> a -> [a]
+branchLocal e x = let ys = case e of { I n -> [n, 2]; B b -> [b] }
+                      zs = x : ys
+                  in zs
+
 main :: IO ()
 main = do
   print (inLet (I 1), inLet (B True))
@@ -60,3 +71,4 @@ main = do
   print (lists (I 6), lists (B True))
   print (compared (I 7) 7, compared (B True) False, applied (I 8))
   putStrLn (dictionary (RI True) 1 ++ " " ++ dictionary RB False)
+  print (nested (I 9) (B True), nested (B True) (I 10), branchLocal (I 1) 7, branchLocal (B True) False)
