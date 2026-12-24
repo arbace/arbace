@@ -35526,8 +35526,7 @@ template of an `auto` parameter) is written by its name alone; clang 23 adds the
 **Some limits are silent**, in a requirement, a `decltype` of a substitution and the traits; outside them the program is refused, or it is
 ill-formed and no compiler takes it. `noexcept` is part of a function's type since C++17, and the front end keeps it on pointers to members alone. With
 `int (*p)(int); int (*q)(int) noexcept;` the requirement `requires { q = p; }` answers true, `std::is_same` of the two pointers' types too,
-and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: a private member asked for by a
-function template that shares its name with a friend function of the class; a member function's `&` or `&&` against the object's category; `&A::b` of a
+and `if constexpr` or an overload chosen by them takes the wrong branch. Also true though ill-formed: a member function's `&` or `&&` against the object's category; `&A::b` of a
 bit-field; `new int[2]{1, 2, 3}`; `E{1}` of an enumeration with no fixed type; `(D &)1`, and `A(m)` of an ambiguous base; `+` of a lambda
 that captures. False though valid: `?:` of an object that converts to a pointer or a number beside `0` or an unscoped enumeration;
 `int A::*m = &B::x` of an inherited x; `new int[c]` of an object c; `static_cast<const int *>(x)` through an explicit `operator int *`; a string
@@ -35535,8 +35534,8 @@ literal for a `char *`, GNU's extension, which outside a requirement is refused 
 `decltype((f))` of a function f is a pointer's type, not a reference's.
 
 Silent in any program, for the next branch: `R C::*` and `R (C::*)(X...)` as patterns of a type parameter, which match no member function's type; a
-partial specialization for `R(X...) noexcept`, taken for `int(int)` too; a requirement written in a closure's or a local class's body, or in a default
-argument, which does not judge who asks (the first two say yes to any private member, the last no to the class's own).
+partial specialization for `R(X...) noexcept`, taken for `int(int)` too; a requirement written in a closure's or a local class's body, which does not
+judge who asks: it says yes to any private member.
 
 **Members that differ in their requires-clauses alone** (cpp-diff-4-1224) are functions of their own: a call takes the more constrained
 ([over.match.best.general]/2.6), its name the one clang 23 gives, and a definition outside the class is the member's whose clause it repeats; one whose
@@ -35551,7 +35550,27 @@ outside a requirement what g++ builds is built (the sample new-undeletable). g++
   potentially invoked);
 - `requires(X *p) { delete p; }` where X's destructor is virtual and its operator delete private ([class.free]: the access is checked statically);
 - `requires(void *p) { delete p; }` ([expr.delete]/1: a pointer to an object type);
-- a concept that names a private member, asked for first inside the member's class: a concept's answer is one ([temp.constr.atomic]/3).
+- a concept that names a private member, asked for first inside the member's class or by its friend: a concept's answer is one ([temp.constr.atomic]/3).
+
+**A friend is an entity** (cpp-friends-1224), the same for the checker and the code generator, which had matched a friend function by its name alone
+(`n::is` counted as the befriended `::is`) and a friend class by its name. A friend function is known by its scope, the namespace or the class whose
+member it names, by being a template or not, by its parameter types, or for a template its signature with the template parameters by position
+([temp.over.link]/7), and by the specialization a template-id names (`friend bool z<>(A)`, whose `<>` the tree does not keep, read from the text).
+A friend defined in the class is that definition's function, of a class template's specialization that specialization's ([temp.friend]/4). A friend
+class is the class or class template it names, `friend struct D<int>` that specialization alone; an unqualified one, not yet declared, the
+class of that name in the innermost enclosing namespace or in an inline namespace of it ([namespace.memdef]/3, [namespace.def]/7), never
+`m::S`. A friend qualified by `::` alone, `friend int ::is(T)`, whose qualifier the tree does not keep, is read from the text: the global
+namespace's `is`. A requirement in a default argument is asked for the function it belongs to ([class.access]/8), not for the caller, and
+may name the function's earlier parameters ([dcl.fct.default]/9, an unevaluated operand: `bool b = requires { t.p; }` after `T t`, false
+before as an unknown name, the row friend-s15-default-param, g++ 15.2's and clang++ 23's answer). Refused: a friend template that names a member of a specialization with the member's
+template-head alone, `template <class T> friend bool M<int>::ok(T)`, which declares nothing; and a default argument added to a function template
+already declared, by a friend declaration among others ([dcl.fct.default]/4). The text decides where a compiler answers otherwise:
+
+- g++ 15.2 says no, and Arbace and clang++ 23 yes, to a requirement outside a template that names the class's private member: in a non-template
+  friend's body, or in a default argument of a member of a class that is no template (the requirement is checked as written, [expr.prim.req.general]/5,
+  in the function's context, [class.access]/8);
+- clang++ 23 says yes, and Arbace and g++ 15.2 no, to `N::ok` where the friend is the member of every `M<U>`, `template <class U> template <class T>
+  friend ... M<U>::ok(T)`: clang++ does not match a dependent friend member by its class ([temp.friend]/5).
 
 **One rule where g++ and clang++ differ.** `f({b})` with b an object of an aggregate B that has `operator int`, for `f(B)` beside
 `f(std::initializer_list<int>)`: a standard conversion before a user-defined one ([over.ics.rank]/2), so f(B), clang++'s answer and ours; g++
