@@ -27,9 +27,21 @@ def kind(det):
     return re.sub(r"\d+", "N", det)[:140]
 
 
-def verdict(a, b):
+def verdict(a, b, leaves=frozenset()):
+    """a: java's lines, b: the road's; leaves: the programs marked as leaving a thread alive on purpose (families.LEAVES)"""
     if b is None:
         return "missing", "not run"
+    # a thread left over past the class road's wait (programs.ae, after the last program: "left over: THREAD, of OWNER"):
+    # its own class, "left over", never equal and never a fault, when every such thread's owner is marked; a fault when one's
+    # is not (a real hang would hide in the class: main's bound on jvm-load-checks-1224's item 5); the lines before it judged
+    lo = []
+    while b and b[-1].startswith("left over: "):
+        lo.insert(0, b[-1])
+        b = b[:-1]
+    if lo:
+        stray = [x for x in lo if x.rsplit(", of ", 1)[-1] not in leaves]
+        if stray:
+            return "left over unmarked", stray[0][11:]
     threw = next((x for x in b if x.startswith("threw: ")), None)
     if threw:
         return "threw", threw[7:]
@@ -38,12 +50,12 @@ def verdict(a, b):
     if b and b[-1].startswith("refused: "):
         return "refused", b[-1][9:]
     if a == b:
-        return "equal", ""
+        return ("left over", lo[0][11:]) if lo else ("equal", "")
     i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
     return "differs", "line %d: java %r, here %r" % (i + 1, a[i][:160] if i < len(a) else "its end", b[i][:160] if i < len(b) else "its end")
 
 
-def judge(names, want, unread, got, show):
+def judge(names, want, unread, got, show, leaves=frozenset()):
     """names: the programs asked; want: java's; unread: {NAME (VERDICT DETAIL)} of the reader; got: {ROAD {NAME LINES}}.
     -> the rows, the lines to print, the number of faults"""
     out, rows, bad = [], [], 0
@@ -66,19 +78,19 @@ def judge(names, want, unread, got, show):
         for name in names:
             if name in unread or name in lost:
                 continue
-            v, det = verdict(want[name], of.get(name))
+            v, det = verdict(want[name], of.get(name), leaves)
             n[v] += 1
             rows.append([road, name, v, det])
             if v == "refused":
                 why[kind(det)] += 1
-            elif v != "equal":
+            elif v not in ("equal", "left over"):
                 bad += 1
                 shown += 1
                 if shown <= show:
                     out.append("   FAULT %s %s %s %s" % (road, name, v, det))
         judged = n["equal"] + n["differs"]
-        out.append("%-7s %d judged of %d: %d equal, %d differ; %d threw, %d not run, %d refused"
-                   % (road, judged, len(names), n["equal"], n["differs"], n["threw"], n["missing"], n["refused"]))
+        out.append("%-7s %d judged of %d: %d equal, %d differ; %d threw, %d not run, %d refused, %d left over"
+                   % (road, judged, len(names), n["equal"], n["differs"], n["threw"], n["missing"], n["refused"], n["left over"]))
         out += ["   refused %s %d: %s" % (road, c, k) for k, c in why.most_common()]
         if not judged:
             bad += 1
@@ -125,9 +137,18 @@ def controls():
     muts["java 26 silent on one"] = (plain, {}, 1, {**want, "p2": []})
     muts["java 26 without one"] = (plain, {}, 1, two)
     muts["java 26's line before the first program"] = (plain, {}, 1, {**want, None: ["stray"]})
+    # a thread left over past the class road's wait (item 5 of jvm-load-checks-1224): its own class in a program marked as
+    # leaving one (families.LEAVES, the file "leaves"), a fault in one not marked, or of an owner not marked, or after a wrong line
+    lo3 = want["p3"] + ["left over: Thread-7, of p3"]
+    leaves_of = {"a thread left over, its program marked": {"p3"}, "a wrong line, then a thread left over, marked": {"p3"},
+                 "a thread left over of another program, the last one marked": {"p3"}}
+    muts["a thread left over, its program marked"] = ({**plain, "p3": lo3}, {}, 0)
+    muts["a thread left over, its program not marked"] = ({**plain, "p3": lo3}, {}, 1)
+    muts["a wrong line, then a thread left over, marked"] = ({**plain, "p3": ["3. a", "3. c", "left over: Thread-7, of p3"]}, {}, 1)
+    muts["a thread left over of another program, the last one marked"] = ({**plain, "p3": want["p3"] + ["left over: Thread-7, of p1"]}, {}, 1)
     bad = 0
     for k, (got, unread, faults, *broken) in muts.items():
-        f = judge(names, broken[0] if broken else want, unread, {"core": got}, 0)[2]
+        f = judge(names, broken[0] if broken else want, unread, {"core": got}, 0, frozenset(leaves_of.get(k, ())))[2]
         if f != faults:
             bad += 1
             print("core.kernel java-diff: FAIL the judge's control %r: %d faults, not %d" % (k, f, faults))
@@ -149,7 +170,9 @@ def main():
         own = [l.rstrip("\n").split("\t", 1) for l in open(own)] if os.path.exists(own) else []
         got[r], n = with_own(programs("%s/out/%s.txt" % (w, r)), own)
         left += ["   %s left %d bodies to j2g: %s" % (r, c, k) for k, c in n.most_common()]
-    rows, out, bad = judge(names, programs(w + "/want.txt"), unread, got, show)
+    # the programs marked as leaving a thread alive on purpose (bin/lib/core/java-diff's list, from gen.py's marks)
+    leaves = frozenset(open(w + "/leaves").read().split()) if os.path.exists(w + "/leaves") else frozenset()
+    rows, out, bad = judge(names, programs(w + "/want.txt"), unread, got, show, leaves)
     out += left
     for l in out:
         print(l if l.startswith("   ") else "core.kernel java-diff: " + l)
