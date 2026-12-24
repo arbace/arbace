@@ -4,6 +4,7 @@
 # (its own controls' among them) passed unless a judge after it took the same file. c23check, in a planted tree whose round
 # trip, judges and libraries are stubs: a round trip that fails fails the check, in the default mode and the oracle's; one
 # that passes leaves the judges' verdict.
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export TMPDIR=${TMPDIR:-$here/.tmp/tmp}; mkdir -p "$TMPDIR"

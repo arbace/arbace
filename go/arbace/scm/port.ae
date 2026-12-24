@@ -22,6 +22,10 @@
 (go/var ^{:tag (* Codec)} codecLatin1 (addr (lit Codec :Name "latin-1")))
 (go/var ^{:tag (* Codec)} codecUTF16 (addr (lit Codec :Name "utf-16")))
 
+;; chezFill is the characters a decoded port's read counts as one of Chez's buffers: 1024, by ports-q5.chez R5 (a get-char then
+;; read-chars to an error at byte 2000 raise at index 1024, naming read-char; a peek-char at each step at 1024 too)
+(go/const [^int chezFill 1024])
+
 (go/method String ^string [^{:tag (* Codec)} c] (+ "#<codec " (.-Name c) ">"))
 (go/method String ^string [^{:tag (* Transcoder)} t]
   (+ "#<transcoder " (.-Name (.-Codec t)) " " (.-Eol t) " " (.-Mode t) ">"))
@@ -35,7 +39,7 @@
           ^bool bomDone ^bool le ^bool bomWritten
           ^{:tag (* customPort)} cu
           ^{:tag (slice int)} ug ^rune lastc ^bool rd ^any nb ^bool fold
-          ^int nch))
+          ^int nch ^{:tag (slice int)} back ^{:tag (* Port)} fw ^string dwho ^int fleft))
 
 (go/type customPort "customPort is a custom port's procedures (#f when not given) and its output buffers.\n"
   (struct ^any Rd ^any Wr ^any Gp ^any Sp ^any Cl ^{:tag (slice byte)} obytes ^{:tag (slice rune)} orunes))
@@ -203,8 +207,9 @@
     (return (bit-or (conv int (aget d i)) (<< (conv int (aget d (+ i 1))) 8))))
   (bit-or (conv int (aget d (+ i 1))) (<< (conv int (aget d i)) 8)))
 
-(go/func decodeRaw "decodeRaw decodes one character of the port's bytes at pos: rune, bytes consumed, ok false at the end.\n"
-  [^{:tag (* Port)} p ^string who ^int pos] :results [rune int bool]
+(go/func decodeRaw "decodeRaw decodes one character of the port's bytes at pos: rune, bytes consumed, ok false at the end; scan
+finds a decoding error under mode raise without raising it, its rune -1.\n"
+  [^{:tag (* Port)} p ^string who ^int pos ^bool scan] :results [rune int bool]
   (let [d (.-data p)
         start pos]
     (while true
@@ -223,7 +228,9 @@
                 (set! n n2)
                 (when (and (== r2 utf8/RuneError) (<= n2 1))
                   (set! bad true)
-                  (set! n 1))))
+                  ;; scheme-ports-1223 (ports-look2.chez D8, ports-q3.chez Q1): a sequence cut short, by the end or by a byte
+                  ;; that cannot follow, is one bad character (its maximal subpart)
+                  (set! n (utf8BadLen (subslice d pos))))))
           :else
           (if (>= (+ pos 1) (len d))
             (do (set! bad true) (set! n (- (len d) pos)))
@@ -240,6 +247,15 @@
           (switch (.-Mode (.-Tr p))
             (case ["ignore"] (set! pos (+ pos n)))
             (case ["raise"]
+              (when scan (return -1 (+ (- pos start) n) true))
+              ;; scheme-ports-1223 (ports-look2.chez D10, ports-q3.chez Q2, ports-q4.chez E5): the error names the read that began
+              ;; the buffer (nextRune0's chezFill: get-char then read-char's error is get-char's, a first read-char's its own)
+              (when (!= (.-dwho p) "") (set! who (.-dwho p)))
+              ;; ports-q4.chez E6: the reader's error names read-char, as Chez's reader reads with it
+              (when (== who "read") (set! who "read-char"))
+              ;; ports-q4.chez E2 and E7: the bad bytes are consumed, a peek's too, the next read going on after them
+              (when (== start (.-pos p))
+                (set! (.-pos p) (+ pos n)))
               (if (== c codecUTF8)
                 (portError CondIODecoding p who "invalid utf-8 encoding #x~2,'0x~{, ~a~}" (conv int64 (aget d pos)) Null)
                 (portError CondIODecoding p who "invalid ~a encoding" (Str (.-Name c)))))
@@ -268,7 +284,7 @@
   (switch (.-Kind p)
     (case [pString pCustom]
       (when (== (.-Kind p) pCustom)
-        (customFillRunes p))
+        (customFillRunes p who))
       (when (>= (.-rpos p) (len (.-runes p)))
         (return 0 false))
       (let [r (aget (.-runes p) (.-rpos p))]
@@ -283,22 +299,67 @@
         (if commit (set! (.-rd p) true) (.UnreadRune stdinR))
         (return r true))))
   (checkBOM p)
-  (let [(values r n ok) (decodeRaw p who (.-pos p))]
+  ;; scheme-ports-1223 (ports-q4.chez E5 and G9, ports-look2.chez D1 to D5): Chez decodes a buffer of characters at once, and
+  ;; under mode raise a decoding error anywhere in it is raised by the read that fills it, naming that read, the characters
+  ;; before the error dropped and its bad bytes consumed; si counts chezFill characters committed from that read (Chez's size,
+  ;; ports-q5.chez R5) and scans as far for an error; an unget moves pos back without adding to fleft (SPEC §14)
+  (when (<= (.-fleft p) 0)
+    (set! (.-dwho p) who)
+    (set! (.-fleft p) chezFill)
+    (when (== (.-Mode (.-Tr p)) "raise")
+      (let [q (.-pos p)
+            k 0]
+        (while (< k chezFill)
+          (let [(values r n ok) (decodeRaw p who q true)]
+            (when (not ok)
+              (break))
+            (when (< r 0)
+              (set! (.-pos p) q)
+              (set! (.-back p) nil)
+              (set! (.-fleft p) 0)
+              (decodeRaw p who q false))
+            (set! q (+ q n))
+            (inc! k))))))
+  (let [(values r n ok) (decodeRaw p who (.-pos p) false)]
     (when (not ok)
       (when commit
         (set! (.-pos p) (+ (.-pos p) n)))
+      ;; PT3 (ports-q3.chez), ports-q4.chez F3, F5 and F6: an end reached, read or peeked, leaves nothing to step back over
+      ;; (Chez: cannot unget)
+      (set! (.-back p) nil)
       (return 0 false))
     (when (!= (.-Eol (.-Tr p)) "none")
       (cond
         (== r \return)
-        (do (let [(values r2 n2 ok2) (decodeRaw p who (+ (.-pos p) n))]
+        (do (let [(values r2 n2 ok2) (decodeRaw p who (+ (.-pos p) n) false)]
               (when (and ok2 (or (== r2 \newline) (== r2 0x85)))
                 (set! n (+ n n2))))
             (set! r \newline))
         (isNewline r) (set! r \newline)))
     (when commit
-      (set! (.-pos p) (+ (.-pos p) n)))
+      (set! (.-fleft p) (- (.-fleft p) 1))
+      (set! (.-pos p) (+ (.-pos p) n))
+      ;; scheme-ports-1223: the bytes of each character read, so that unget-char steps back over them (Chez's input index)
+      (set! (.-back p) (append (.-back p) n))
+      (when (> (len (.-back p)) 8192)
+        (set! (.-back p) (append (lit (slice int)) (spread (subslice (.-back p) 4096))))))
     (return r true)))
+
+(go/func stepBack "stepBack moves port p back over the last item read, as Chez's unget-char and unget-u8 do (they step back
+in the port's buffer, the item given unused): false when there is nothing to step back over, or for the console, whose
+pushed-back items stay in ug.\n" ^bool [^{:tag (* Port)} p]
+  (cond
+    (.-Binary p) (when (> (.-pos p) 0)
+                   (set! (.-pos p) (- (.-pos p) 1))
+                   (return true))
+    (or (== (.-Kind p) pString) (== (.-Kind p) pCustom)) (when (> (.-rpos p) 0)
+                                                           (set! (.-rpos p) (- (.-rpos p) 1))
+                                                           (return true))
+    (> (len (.-back p)) 0) (let [k (- (len (.-back p)) 1)]
+                             (set! (.-pos p) (- (.-pos p) (aget (.-back p) k)))
+                             (set! (.-back p) (subslice (.-back p) _ k))
+                             (return true)))
+  false)
 
 (go/method ReadChar "ReadChar reads a character (the reader's CharSource).\n" [^{:tag (* Port)} p] :results [rune bool]
   (nextRune p "read" true))
@@ -312,7 +373,7 @@
 (go/method SetFoldCase "SetFoldCase sets it.\n" [^{:tag (* Port)} p ^bool b] (set! (.-fold p) b))
 
 ;; Binary input: a byte or -1 at the end.
-(go/func nextByte ^int [^{:tag (* Port)} p ^bool commit]
+(go/func nextByte ^int [^{:tag (* Port)} p ^string who ^bool commit]
   (when (> (len (.-ug p)) 0)
     (let [x (aget (.-ug p) (- (len (.-ug p)) 1))]
       (when commit
@@ -331,7 +392,7 @@
         (return -1))
       (return (conv int (aget bs 0)))))
   (when (== (.-Kind p) pCustom)
-    (customFillBytes p))
+    (customFillBytes p who))
   (when (>= (.-pos p) (len (.-data p)))
     (return -1))
   (let [b (aget (.-data p) (.-pos p))]
@@ -471,7 +532,7 @@
 ;; Custom ports: input is read in chunks into Data / runes (the position the port reports is the
 ;; user's get-position less what is buffered); output is buffered and written by write! at flush.
 
-(go/func customFillBytes [^{:tag (* Port)} p]
+(go/func customFillBytes [^{:tag (* Port)} p ^string who]
   (let [c (.-cu p)]
     (when (or (< (.-pos p) (len (.-data p))) (== (.-Rd c) (conv any false)))
       (return))
@@ -481,11 +542,11 @@
           r (CallProc (.-Rd c) bv (conv int64 0) (conv int64 4096))
           (values n ok) (assert int64 r)]
       (when (or (not ok) (< n 0) (> n 4096))
-        (AssertionViolation "read!" "invalid result ~s from custom port read!" r))
+        (AssertionViolation who "invalid result ~s from custom port read!" r))
       (set! (.-data p) (subslice (.-B bv) _ (conv int n)))
       (set! (.-pos p) 0))))
 
-(go/func customFillRunes [^{:tag (* Port)} p]
+(go/func customFillRunes [^{:tag (* Port)} p ^string who]
   (let [c (.-cu p)]
     (when (or (< (.-rpos p) (len (.-runes p))) (== (.-Rd c) (conv any false)))
       (return))
@@ -495,7 +556,7 @@
           r (CallProc (.-Rd c) s (conv int64 0) (conv int64 4096))
           (values n ok) (assert int64 r)]
       (when (or (not ok) (< n 0) (> n 4096))
-        (AssertionViolation "read!" "invalid result ~s from custom port read!" r))
+        (AssertionViolation who "invalid result ~s from custom port read!" r))
       (set! (.-runes p) (subslice (.-R s) _ (conv int n)))
       (set! (.-rpos p) 0))))
 
@@ -517,3 +578,23 @@
           (if (.-Binary p)
             (set! (.-obytes c) (append (make (slice byte) 0) (spread (subslice (.-obytes c) (conv int n)))))
             (set! (.-orunes c) (append (make (slice rune) 0) (spread (subslice (.-orunes c) (conv int n)))))))))))
+
+(go/func utf8BadLen
+  "utf8BadLen is the length of the bad utf-8 sequence at the start of d (not empty, no valid character there), as Chez counts
+it: a lead byte C2 to F4 and the continuation bytes (80 to BF) that follow it, up to its length, whether the sequence is cut
+short or whole and refused (an overlong form, a surrogate, past 10FFFF); 1 when the lead byte starts no sequence (ports-q3.chez:
+E2 82 42 is one replacement, E2 82 E2 82 two; ports-q4.chez G1 to G5: E0 80, ED A0 80 and F4 90 80 80 one, C0 80 and F5 80
+two).\n"
+  ^int [^{:tag (slice byte)} d]
+  (let [b (aget d 0)
+        ^int need 0]
+    (cond (and (>= b 0xC2) (<= b 0xDF)) (set! need 1)
+          (and (>= b 0xE0) (<= b 0xEF)) (set! need 2)
+          (and (>= b 0xF0) (<= b 0xF4)) (set! need 3))
+    (let [i 1]
+      (while (and (<= i need) (< i (len d)))
+        (let [c (aget d i)]
+          (when (or (< c 0x80) (> c 0xBF))
+            (break))
+          (inc! i)))
+      i)))

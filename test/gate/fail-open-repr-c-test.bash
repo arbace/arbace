@@ -6,6 +6,7 @@
 # the run, or whose subject a partial run (--only) does not hold, stays left. And c-tokens-ref (REPR_C_PP_JUDGE=own): a known
 # entry's :ref :differs passes by its class only where the reference ran. The judges on planted work directories (stage 0).
 # needs: exe (an Arbace executable: bin/gate-tests passes it as ARBACE_HOST_EXE)
+# gate-tests: light (the essential step gate-tests-light, not gate-tests)
 set -uo pipefail
 here=$(cd "$(dirname "$0")/../.." && pwd)
 export ARBACE_HOST_EXE=${ARBACE_HOST_EXE:-$here/target/seed/amd64/arbace}
