@@ -2412,6 +2412,24 @@ an overflow or an inexact value. ci's natives read a `double`: isunordered raise
 argument was not converted, answered as for 0 (`fpclassify (1.0L / 3)` FP_ZERO). fpclassify evaluates only the class it answers. x87's
 denormal-operand flag (0x02, not in FE_ALL_EXCEPT) is not modelled.
 
+**`__builtin_issignaling`** (llvm-direct-cures-1223; arbace.cpp.lower's is.fpclass of a signaling NaN calls it, and ci had built
+none, C's link refusing it by name; test/c/run/builtin-issignaling.c): by the value's bits as gcc 15.2 answers. float, double and
+_Float16 as gcc/builtins.cc's expand_builtin_issignaling reads them, on the double ci holds (crt's widening keeps a signaling
+NaN signaling), `((b ^ quiet bit) & ~sign) >u (exponent and quiet bit)`; binary128 by its high and low words; a decimal's six
+bits below the sign. x87's extended by the pinned gcc 15.2's runs at -O0 and -O2 over 60 encodings (the row holds them all), not
+by that source's generic expansion: an exponent other than 0 with the integer bit clear is signaling (a pseudo-NaN, a
+pseudo-infinity, an unnormal: x87's invalid operands), and so is a NaN with the integer bit set, the quiet bit clear and another
+mantissa bit set; an exponent of 0 never is. The operand is evaluated once and nothing is raised; a constant folds
+(fold-const-call.cc), so a static initializer takes it. Built as recommended, not ruled by the user.
+The checker folds it too, and the type-generic `__builtin_isnan`, over a constant (ad027's reading of llvm-direct-cures-1223:
+both had no value there, so a file-scope array bounded by either was refused, "variably modified at file scope", where gcc 15.2
+folds them by fold_builtin_classify and fold-const-call.cc): a nans builtin's signaling NaN of a tag real_nan reads (`:snan-const`;
+another tag's call is no constant to gcc, which refuses such a bound: test/c/refused/nans-junk-bound.c, a80665d's F2) is a NaN and
+signaling; cast to another real binary type a quiet one, real_convert quieting it, isnan 1 and issignaling 0, and to its own type
+still signaling (`:snan-conv`, F3: such a cast had no value; test/c/run/builtin-classify-conv.c); a number by its value (the
+checker's NaN values are quiet); an operand hiding a side effect none; test/c/run/builtin-classify-bound.c. Built as
+recommended, not ruled by the user.
+
 ### 11.2 Derived by a consumer (the checker, `arbace.c.check`, C4)
 
 gcc's pedwarns, errors under `-pedantic-errors`, are the checker's `:pedantic :errors` mode: the dg judge's reads
@@ -2749,7 +2767,10 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   ruled). A signal sent meanwhile to the thread that waits is delivered as its `clone` returns. The child has an id of its own (`getpid`, `gettid`; `getppid`
   is its parent's), so a signal it sends its parent, by `kill`, `tgkill` or `sigqueue`, is its parent's: that one's action, mask and queue, taken at the
   child's end, a default action's end of the program too (vfork-signals-run; crt-wait-1224: built as recommended, not ruled). A signal that another thread of the parent sends the child while it runs is the child's,
-  and one whose default action ends a process ends the child alone (`WIFSIGNALED`, no core written); a stop sent to it is `ENOSYS`. The id, above Linux's largest
+  and one whose default action ends a process ends the child alone (`WIFSIGNALED`, no core written); a stop sent to it (`SIGSTOP`, or `SIGTSTP`, `SIGTTIN`, `SIGTTOU` by
+  default) is `ENOSYS`, and what ci does not run, met in
+  the child, ends the program by name: named limits. A fault of the child's own that no handler takes ends the child alone (`WIFSIGNALED`; crt-wait-2-1224: the program ended). A thread in `waitpid(-1)` sees a
+  child made after it began to wait, and one that runs still is a child (`WNOHANG` is 0): wait-any-new-run. The id, above Linux's largest
   `pid_max`, is the one `clone` returns when the child exits; after an `execve` that is the host process's, another number: a named limit. musl's `raise` and `abort` read the thread's id from its descriptor, which in a
   vfork child is its parent's, as on Linux. A thread made by such a child is refused by name (its `clone` ends the program). The limits: a child's stop and its
   going on raise none (`wait4` sees them under `WUNTRACED` and `WCONTINUED`), and no signal from outside the process reaches
@@ -2779,7 +2800,8 @@ states what a program can observe; how ci and `crt` implement it is GOI-SPEC's k
   a reader, the other threads running, one of which may be the other end's; a signal ends the wait (`EINTR`, or made again under `SA_RESTART`)
   and leaves no end open; with `O_NONBLOCK` a reader is there at once and a writer without a reader is `ENXIO`; `O_RDWR` never waits. The host's own open never
   waits, crt looks again as `poll` does, every 5 ms at most, the other threads running meanwhile (wait-baton-run; a call that waits holds its open file for its length, whoever closes the descriptor,
-  and a read looks its buffer up after the wait: wait-closed-run): a writer that waits is not yet a writer for another process's `O_NONBLOCK`
+  and a read looks its buffer up after the wait: wait-closed-run; a named limit: the bytes that a read took from the host and could not give, `EFAULT` or interrupted, are the next read's
+  alone, a short count where Linux adds what has come since): a writer that waits is not yet a writer for another process's `O_NONBLOCK`
   reader, and does not see a reader that comes and goes between two looks; a reader's open takes bytes that a writer now gone left (another reader
   has the FIFO open) for a writer, where Linux waits for the next one: the host tells a reader opened with `O_NONBLOCK` of neither; the descriptor's number is taken at the open's end, not at its
   start. A lowered break unmaps the whole pages above it (brk-again-run). `ioctl`'s `FIONREAD` and `TIOCGWINSZ` are the host's answers for the descriptor (ioctl-fionread-run); a
