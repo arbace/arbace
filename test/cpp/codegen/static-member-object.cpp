@@ -18,4 +18,13 @@ namespace c {
 int n; struct S { int v; static int s(int a) { return a + 1; } static int t; int m() { return v; } ~S() { n += 100; } }; int S::t = 5; S mk() { n++; return S{7}; } S g{3}; S &gr() { n += 10; return g; } S *gp() { n += 1000; return &g; }
 inline void run() { n = 0; int (*f)(int) = mk().s; printf("%d %d\n", f(1), n); }
 }
-int main() { a::run(); b::run(); c::run(); }
+// (the address of a template-id named through an object)
+namespace tid {
+int n; struct S { static int s(int x) { return x; } template <int I> static int g() { return I; } template <class T> static int h(T t) { return t + 40; } static int o(int) { return 5; } static int o(long) { return 6; } }; S gs; S &gr() { n += 10; return gs; } S mk() { n += 100; return S(); } S *gp() { n += 1000; return &gs; }
+#define PT(...) { n = 0; int r = 0; __VA_ARGS__ printf("%d %d\n", r, n); }
+inline void run() {
+  PT(auto f = &gr().g<3>; r = f();) PT(auto f = gr().g<4>; r = f();) PT(int (*f)() = &gr().g<5>; r = f();) PT(auto f = &mk().s; r = f(7);) PT(auto f = &gp()->g<8>; r = f();) PT(auto f = &gs.g<9>; r = f();)
+  PT(auto *f = &gr().h<int>; r = f(1);) PT(int (*f)(int) = &gr().h<int>; r = f(2);)
+}
+}
+int main() { tid::run(); a::run(); b::run(); c::run(); }
