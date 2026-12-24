@@ -682,7 +682,7 @@
 
 (defn- nontrivial-dtor? [cid] (and cid (not (sema/trivial-dtor? cid))))
 
-(declare call-insn! push-cleanup! call!)
+(declare call-insn! push-cleanup! call! elem-class)
 
 (defn- run-cleanup! [c]
   (cond
@@ -712,7 +712,8 @@
           b (val! (list 'icmp :ne 'i8 v 0))]
       (condbr! b l1 l2)
       (begin! l1)
-      (call-dtor! (:cls c) (:addr c) (:vtt c))
+      ;; (cpp-headers-6-1224: an array's entry under its flag too, push-temp-cleanup!'s)
+      (if (:array c) (run-cleanup! (dissoc c :flag)) (call-dtor! (:cls c) (:addr c) (:vtt c)))
       (emit! (list 'store ['i8 0] ['ptr fl] :align 1))
       (begin! l2))
     (if (:array c)
@@ -720,17 +721,29 @@
         (doseq [i (range (dec n) -1 -1)] (call-dtor! cid (offset! (:array c) (* i sz)))))
       (call-dtor! (:cls c) (:addr c) (:vtt c)))))))
 
-(defn- push-temp-cleanup! [cid addr & [x]]
-  (when (nontrivial-dtor? cid)
+(defn- push-temp-cleanup!
+  "A temporary's destruction at the full-expression's end (a lifetime-extended one's at its reference's, a conditional one's under
+  its flag): `cid` a class id, or (cpp-headers-6-1224) an array type, whose innermost elements of a class with a destructor that does
+  something are destroyed last to first, the {:array} entry of a std::initializer_list's array ([class.temporary]/4 with /6: an
+  array temporary from a braced list bound to `T (&&)[N]` or `const T (&)[N]`, a parameter's or a reference variable's, an array
+  prvalue materialized; before, its elements never destroyed: std::to_array({std::string(...), ...}) leaked)."
+  [cid addr & [x]]
+  (when-let [c (if (map? cid)
+                 (when-let [k (elem-class cid)] {:array addr :n (quot (long (abi/size-of cid)) (long (abi/size-of {:k :class :id k}))) :cls k})
+                 (when (nontrivial-dtor? cid) {:addr addr :cls cid}))]
     (cond
-      (and x (extended? x)) (swap! *extend* conj {:addr addr :cls cid})
+      (and x (extended? x)) (swap! *extend* conj c)
       (pos? (long *cond*))
       (let [fl (alloca! 'i8 1)]
         (swap! *f* update :entry-stores conj (list 'store ['i8 0] ['ptr fl] :align 1))
         (emit! (list 'store ['i8 1] ['ptr fl] :align 1))
-        (swap! *temps* conj {:addr addr :cls cid :flag fl}))
-      :else (swap! *temps* conj {:addr addr :cls cid}))))
+        (swap! *temps* conj (assoc c :flag fl)))
+      :else (swap! *temps* conj c))))
 
+(defn- temp-key
+  "cpp-headers-6-1224: push-temp-cleanup!'s `cid` of a temporary of type `t`: an array type itself, a class's id, else nil."
+  [t]
+  (let [u (abi/unq t)] (cond (abi/arr? u) u (abi/class? u) (:id u))))
 (defmacro ^:private with-full
   "Emits a full-expression: its temporaries destroyed at its end, in reverse."
   [& body]
@@ -1031,7 +1044,7 @@
                                    :bind (emit-lv (:e init))
                                    :bind-temp (let [t (slot! (:ty init))]
                                                 (emit-init t (:ty init) (:init init))
-                                                (push-temp-cleanup! (when (abi/class? (:ty init)) (:id (:ty init))) t)
+                                                (push-temp-cleanup! (temp-key (:ty init)) t)
                                                 (if (:to init) (base-addr! t (:id (:ty init)) (:to init)) t)))]
               (= :param-obj (:op (:e init))) ['ptr (emit-lv (:e (:e init)))] ; (a lambda's invoker: its own parameter, destroyed by its caller)
               (abi/class? (abi/unq p)) (let [t (slot! p)]
@@ -1534,7 +1547,7 @@
   [e]
   (let [t (extended-slot! e (:ty e))]
     (emit-into e t)
-    (push-temp-cleanup! (:id (abi/unq (:ty e))) t e)
+    (push-temp-cleanup! (temp-key (:ty e)) t e)
     t))
 
 (declare folds-to short-circuit-branches! cond-branches2! ir-dead switch-dead-items)
@@ -2378,7 +2391,7 @@
                (close-block!) (start! ok)
                r)
     :temp (let [t (extended-slot! e (:ty e))] (emit-init t (:ty e) (:init e))
-                (push-temp-cleanup! (:id (abi/unq (:ty e))) t e) t)
+                (push-temp-cleanup! (temp-key (:ty e)) t e) t)
     :assign (let [v (emit-rv (:r e)) a (emit-lv (:l e))] (store! (:ty e) v a) a)
     ;; GNU complex (cpp-s3): a part's address, a compound assignment by a real value
     :cpart (offset! (emit-lv (:e e)) (* (long (:part e)) (abi/size-of (:ty e))))
@@ -2508,7 +2521,7 @@
       :bind (store! (abi/ptr abi/void) (emit-lv (:e init)) addr)
       :bind-temp (let [tt (:ty init) tmpa (extended-slot! init tt)]
                    (emit-init tmpa tt (:init init))
-                   (push-temp-cleanup! (when (abi/class? tt) (:id tt)) tmpa init)
+                   (push-temp-cleanup! (temp-key tt) tmpa init)
                    (store! (abi/ptr abi/void) (if (:to init)
                                                         ;; (a virtual base's place read from the vtable: cpp-diff-1223, `const B &r = D();`)
                                                         (base-addr! tmpa (:id tt) (:to init)) tmpa) addr))

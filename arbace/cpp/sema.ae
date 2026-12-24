@@ -687,7 +687,7 @@
           (swap! *header-cache* assoc parts es)
           es)))))
 
-(def ^:private builtin-fns
+(def ^:private builtin-fns-c
   ;; the builtins the samples call, as the C functions they stand for (clang writes some as intrinsics)
   {"__builtin_memcpy" ["memcpy" "void *(void *, const void *, unsigned long)"]
    "__builtin_memmove" ["memmove" "void *(void *, const void *, unsigned long)"]
@@ -726,6 +726,22 @@
    "__builtin_copysignl" ["copysignl" "long double (long double, long double)"]
    ;; never reached (clang writes LLVM's unreachable): abort stands for it (G4: the headers' __builtin_unreachable)
    "__builtin_unreachable" ["abort" "void ()"]})
+
+;; (cpp-headers-6-1224: <cmath>'s functions, which call the C library's as `__builtin_NAME` -- `sqrt(float __x) { return
+;; __builtin_sqrtf(__x); }` -- each as the libm function it stands for, of double, float (f) and long double (l), as clang calls
+;; them when -fmath-errno is on, Linux's default: before, "unknown name __builtin_sqrt". The type-generic ones (isnormal),
+;; GCC's powi and the _Float128 and _Float16 ones of <cmath>'s other overloads are not among them)
+(def ^:private builtin-fns
+  (merge builtin-fns-c
+         (into {} (for [[sig stems] {"D (D)" ["acos" "acosh" "asin" "asinh" "atan" "atanh" "cbrt" "cos" "cosh" "erf" "erfc" "exp" "exp2"
+                                               "expm1" "lgamma" "log" "log10" "log1p" "log2" "logb" "sin" "sinh" "sqrt" "tan" "tanh" "tgamma"]
+                                     "D (D, D)" ["atan2" "fdim" "fmax" "fmin" "fmod" "hypot" "nextafter" "pow" "remainder"]
+                                     "D (D, D, D)" ["fma"] "D (D, int)" ["ldexp" "scalbn"] "D (D, long)" ["scalbln"] "int (D)" ["ilogb"]
+                                     "long (D)" ["lrint" "lround"] "long long (D)" ["llrint" "llround"] "D (D, D *)" ["modf"]
+                                     "D (D, D, int *)" ["remquo"] "D (D, long double)" ["nexttoward"]}
+                        stem stems
+                        [sfx d] [["" "double"] ["f" "float"] ["l" "long double"]]]
+                    [(str "__builtin_" stem sfx) [(str stem sfx) (str/replace sig "D" d)]]))))
 
 (defn- builtin-entities [^String nm]
   (when-let [[cn qt] (builtin-fns nm)]
@@ -11663,14 +11679,26 @@
           "&" (or (= :lv cat) (boolean (or (:cq f) (:cq (:ty f)))))
           true))))
 
+(defn- obj-q
+  "cpp-headers-6-1224 (the code generator): an object's qualifiers as the conversion functions' choice takes them (conv-cands'
+  `obj-c`): its const as before, a boolean, or {:c :v} for a volatile one, whose implicit object parameter only a volatile
+  conversion function's binds ([over.match.funcs]/4 with [dcl.init.ref]/5)."
+  [t]
+  (if (and (:v t) (not (checking?))) {:c (boolean (:c t)) :v true} (:c t)))
+
+(defn- oc? [q] (if (map? q) (:c q) q))
+(defn- ov? [q] (and (map? q) (:v q)))
+
 (defn- conv-obj-rank
   "cpp-diff-1223 (the code generator): how well the implicit object parameter of the conversion function `f` binds an object, const
-  when `obj-c`, of the value category `cat`, smaller better: [over.ics.rank]/3.2.3 (a && one an rvalue) and /3.2.6 (the fewer
-  qualifiers)."
+  when `obj-c` (obj-q's), of the value category `cat`, smaller better: [over.ics.rank]/3.2.3 (a && one an rvalue) and /3.2.6 (the
+  fewer qualifiers: cpp-headers-6-1224, volatile's too, `operator int() const` before `operator int() const volatile` for an object
+  that is not volatile, <atomic>'s __atomic_base had been an ambiguous call)."
   [f obj-c cat]
   (let [rq (or (:refq f) (:refq (:ty f)))]
     (+ (if (and rq cat (not= :lv cat) (not= "&&" rq)) 2 0)
-       (if (and (not obj-c) (or (:cq f) (:cq (:ty f)))) 1 0))))
+       (if (and (not (oc? obj-c)) (or (:cq f) (:cq (:ty f)))) 1 0)
+       (if (and (not (ov? obj-c)) (:vq f)) 1 0))))
 
 (defn- void-best
   "cpp-requires-1224, the code generator: of conversion functions' candidates `cs`, [rank fid ...] each, tied for the target `t` a pointer to
@@ -11704,7 +11732,9 @@
                     :let [f (fnd fid)] :when (or explicit? (not (:explicit f)))
                     ;; (CX12: a const object's conversion functions are the const ones, the implicit object parameter's
                     ;; binding, [over.match.funcs]/4-5; the checker's, since CP312 (a) the code generator's too)
-                    :when (or (not obj-c) (:cq f) (:cq (:ty f)))
+                    :when (or (not (oc? obj-c)) (:cq f) (:cq (:ty f)))
+                    ;; (cpp-headers-6-1224: a volatile object's, the volatile ones, as a member call's implicit object parameter)
+                    :when (or (not (ov? obj-c)) (:vq f))
                     ;; (cpp-sema-rest3, the checker: with the object's value category, the implicit object parameter of a
                     ;; ref-qualified conversion function, [over.match.funcs]/4-5: `operator T() &&` binds no lvalue, a non-const
                     ;; `operator T() &` no rvalue)
@@ -11737,7 +11767,8 @@
   (do
     (let [cands (for [fid (distinct (conv-fns id))
                       :let [f (fnd fid)] :when (or explicit? (not (:explicit f)))
-                      :when (or (not obj-c) (:cq f) (:cq (:ty f)))
+                      :when (or (not (oc? obj-c)) (:cq f) (:cq (:ty f)))
+                      :when (or (not (ov? obj-c)) (:vq f))
                       :when (or (checking?) (cx-refq-viable? f obj-cat))
                       :when (or (not explicit?) (not (:explicit f)) (= (abi/unq (abi/non-ref (:ret (:ty f)))) (abi/unq t)))
                       :let [rt (abi/non-ref (:ret (:ty f)))
@@ -11773,7 +11804,7 @@
         tmpl (set (conv-specs id t))
         cands (for [fid (distinct (concat (conv-fns id) (conv-specs id t)))
                     :let [f (fnd fid) r (:ret (:ty f)) rt (:to r)]
-                    :when (and (not (:explicit f)) (or (not obj-c) (:cq f) (:cq (:ty f)))
+                    :when (and (not (:explicit f)) (or (not (oc? obj-c)) (:cq f) (:cq (:ty f))) (or (not (ov? obj-c)) (:vq f))
                                (cx-refq-viable? f obj-cat)
                                (= (if (= :ref (:k t)) :ref :rref) (:k r)))
                     :let [same (= (arr-unq rt) (arr-unq pt))
@@ -11792,7 +11823,14 @@
                       (and (= 1 (:r x) (:r y)) (not= (:cls x) (:cls y)) (abi/derived-from? (:cls y) (:cls x)))
                       (and (= (:r x) (:r y)) (= (:cls x) (:cls y))
                            (or (and (not (:tmpl x)) (:tmpl y))
-                               (and (= (:tmpl x) (:tmpl y)) (not obj-c) (not (:cq x)) (:cq y))))))
+                               (and (= (:tmpl x) (:tmpl y))
+                                    ;; (cpp-headers-6-1224, the code generator, a58e's reading: the implicit object parameter's whole binding,
+                                    ;; conv-obj-rank's, its volatile and its value category too: `r(ff)` of r(const int &) for an F of
+                                    ;; `operator int &() const volatile` beside `operator const int &() const` the second's, [over.ics.rank]/3.2.6;
+                                    ;; before, an ambiguous conversion)
+                                    (if (checking?)
+                                      (and (not (oc? obj-c)) (not (:cq x)) (:cq y))
+                                      (< (long (conv-obj-rank (fnd (:fid x)) obj-c obj-cat)) (long (conv-obj-rank (fnd (:fid y)) obj-c obj-cat)))))))))
         best (filter (fn [x] (every? #(or (= % x) (better? x %)) cands)) cands)]
     (cond (empty? cands) nil
           (= 1 (count best)) (:fid (first best))
@@ -12121,13 +12159,13 @@
                       {:rank 3 :amb true}
                       {:rank 3})
                     {:rank 3}))))
-      (abi/class? at) (when (and (not *no-user*) (conv-for (class-id at) pt false (:c at) (gen-cat e)))
+      (abi/class? at) (when (and (not *no-user*) (conv-for (class-id at) pt false (obj-q at) (gen-cat e)))
                         ;; (queue 518, the checker: an ambiguous conversion sequence, [over.best.ics]/10, resolve-overload*'s :amb)
-                        (cond (cx-conv-ambiguous? (class-id at) pt false (:c at) (gen-cat e)) {:rank 3 :amb true}
+                        (cond (cx-conv-ambiguous? (class-id at) pt false (obj-q at) (gen-cat e)) {:rank 3 :amb true}
                               (checking?) {:rank 3}
                               ;; (cpp-diff-1223, the code generator: with the conversion function and the standard conversion after it,
                               ;; [over.ics.rank]/3.3: f(int) before f(long) for an object of `operator int`)
-                              :else (let [u (conv-for (class-id at) pt false (:c at) (gen-cat e)) rt (:ret (:ty (fnd u)))]
+                              :else (let [u (conv-for (class-id at) pt false (obj-q at) (gen-cat e)) rt (:ret (:ty (fnd u)))]
                                       {:rank 3 :by u :then (ics {:op :call :ty (abi/non-ref rt) :cat (case (:k rt) :ref :lv :rref :xv :pr)} pt)})))
       (= :fnset (:op e)) (when (and (abi/ptr? (abi/unq pt)) (abi/fn? (:to (abi/unq pt))))
                            (when-let [g (fn-matching e (:to (abi/unq pt)))]
@@ -12539,9 +12577,9 @@
         ;; (queue 584: the checker's position, which the conversion function templates' specializations made below move)
         at0 (some-> *at* deref)
         ;; (queue 518, the checker: an ambiguous choice among the conversion functions, cx-conv-ambiguous?)
-        _ (when (cx-conv-ambiguous? cid t explicit? (:c (:ty e)) (gen-cat e))
+        _ (when (cx-conv-ambiguous? cid t explicit? (obj-q (:ty e)) (gen-cat e))
             (fail :overload "ambiguous call (the conversion of '" (:name (abi/cls cid)) "' to " (cx-tyname t) " is ambiguous)"))
-        fid (or (conv-for cid t explicit? (:c (:ty e)) (gen-cat e))
+        fid (or (conv-for cid t explicit? (obj-q (:ty e)) (gen-cat e))
                 ;; (CX12, the checker: copy-initialization from a class none of whose conversion functions is non-explicit,
                 ;; [over.match.conv]/1.1, [dcl.init]/16.7: no candidate at all, clang's err_typecheck_convert_incompatible's
                 ;; "no viable conversion", gcc's "cannot convert")
@@ -15292,11 +15330,15 @@
                      (checking?) (fail :decl "a structured binding captured by a lambda")
                      (or *unevaluated* (not (#{:local :param} (:sto e)))) (:expr e)
                      :else (capture-field ctx e))
+      ;; (cpp-headers-6-1224: an init-capture pack's element, :cls its closure's, named in a nested lambda is refused by name -- the
+      ;; nested lambda's own capture of it is not made -- as the field of another closure it would be)
       :capfield (if-let [sid (and (:xobj-self ctx) (nil? (:this-type ctx)) (:xobj-self ctx))]
                   ;; (cpp-sema-rest5: through the explicit object parameter, its constness the parameter's: `this auto const`,
                   ;; a const lvalue of the closure; cpp23/explicit-obj-lambda7.C)
                   (field-node (var-node sid) (:cls (:lambda ctx)) (:i e))
-                  (field-node (deref-node {:op :this :ty (:this-type ctx) :cat :pr}) (:cls (:lambda ctx)) (:i e)))
+                  (do (when (and (:cls e) (not= (:cls e) (:cls (:lambda ctx))))
+                        (fail :lambda "an init-capture pack named in a nested lambda: " (get-in n [:referencedDecl :name])))
+                      (field-node (deref-node {:op :this :ty (:this-type ctx) :cat :pr}) (:cls (:lambda ctx)) (:i e))))
       :field (let [tc (some-> (:fn-id ctx) fnd :cls)]
                ;; (cpp-rind, the checker: [expr.prim.id.general]/3 (C++23 /4), a non-static data member named outside an
                ;; unevaluated operand only in a member function of its class or of a class derived from it (its implicit this):
@@ -15728,12 +15770,26 @@
 
 (declare operator-call analyze-call analyze-args rewritten-relational)
 
+(defn- conv-binding
+  "Of the conversion functions `fs` of the class object `e`, those whose implicit object parameter binds it; all of them when none does
+  or there is one."
+  [e fs]
+  (if (< (count fs) 2) fs
+      (let [q (obj-q (abi/non-ref (:ty e))) cat (gen-cat e)
+            bind (filter #(let [f (fnd %)] (and (or (not (oc? q)) (:cq f) (:cq (:ty f))) (or (not (ov? q)) (:vq f)) (cx-refq-viable? f cat))) fs)]
+        (if (seq bind) bind fs))))
+
 (defn- class->scalar
   "A class operand of a built-in operator by its conversion function (the one non-explicit, [over.built]'s candidates
   narrowed to it); another operand unchanged."
   [ctx e]
   (if (abi/class? (abi/unq (:ty e)))
-    (let [fs (filter #(not (:explicit (fnd %))) (conv-fns (class-id (:ty e))))]
+    (let [fs (filter #(not (:explicit (fnd %))) (conv-fns (class-id (:ty e))))
+          ;; (cpp-headers-6-1224, the code generator, a58e's reading: several, those whose implicit object parameter binds the
+          ;; object, its const, volatile and value category ([over.match.funcs]/4-5, [over.built]'s candidates through them): `*vj`
+          ;; of a volatile J with `operator int *() const volatile` beside `operator const int *() const` the first's; before, "a class
+          ;; operand with 2 conversion functions")
+          fs (if (checking?) fs (conv-binding e fs))]
       (case (count fs)
         1 (user-conv ctx e (abi/unq (abi/non-ref (:ret (:ty (fnd (first fs)))))) false)
         0 e ; contextually converted later (&&, ||) or refused there
@@ -18447,8 +18503,9 @@
       (fail :new-array "size in array new must have integral type")) ; (g++'s; clang++ converts it)
     (if (or (checking?) (not (abi/class? (abi/unq (or (:ty e) {}))))) e
         (let [ok? (fn [t] (or (and (abi/integral? t) (not (abi/enum? t))) (and (abi/enum? t) (not (:scoped (abi/enm (:id t)))))))
-              ts (distinct (for [fid (conv-fns (class-id (:ty e))) :let [f (fnd fid) t (abi/unq (abi/non-ref (:ret (:ty f))))]
-                                 :when (and (not (:explicit f)) (ok? t))] t))]
+              ;; (cpp-headers-6-1224: of those that bind the object, a volatile one's)
+              ts (distinct (for [fid (conv-binding e (filter #(not (:explicit (fnd %))) (conv-fns (class-id (:ty e)))))
+                                 :let [t (abi/unq (abi/non-ref (:ret (:ty (fnd fid)))))] :when (ok? t)] t))]
           (when-not (= 1 (count ts)) (fail :new-array "an array new's bound of a class with " (count ts) " conversions to an integral type"))
           (user-conv ctx e (first ts) false)))))
 
@@ -18948,6 +19005,19 @@
     (swap! (:inits lam) conj [i (cond pk (packed-bind ft e encl) byref {:i :bind :e e} :else (init-for ft e encl mode))])
     (enter! fs nm {:e :capfield :i i}))))
 
+(defn- init-capture-pack!
+  "cpp-headers-6-1224 (the code generator): an init-capture pack, `...u = e` or `&...u = e` ([expr.prim.lambda.capture]/17 with
+  [temp.variadic]/5): `e` a pattern expanded in the enclosing context, one init-capture of its own for each element, `auto u_i =
+  e_i;` (`auto &u_i = e_i;`), and the name a pack of those members, {:e :cappack}, which the body's expansions, folds and
+  sizeof... take as a function parameter pack's names (template.ae's packs-named and elementwise). Before, \"a variable the lambda
+  does not capture\"."
+  [lctx fs amp nm node]
+  (let [lid (:cls (:lambda lctx)) encl (:encl (:lambda lctx))
+        pe (if (= "PackExpansionExpr" (:kind node)) node {:kind "PackExpansionExpr" :inner [node] :range (:range node)})
+        es (analyze-args encl [pe])
+        is (mapv (fn [e] (let [i (count (:fields (abi/cls lid)))] (init-capture! lctx (new-scope :block fs) amp nm node e :copy) i)) es)]
+    (enter! fs nm {:e :cappack :ents (mapv (fn [i] {:e :capfield :i i :cls lid}) is)})))
+
 ;; (cpp-tmpl-a, the checker) The init-captures the `name = e` form does not cover ([expr.prim.lambda.capture]/1, /6): a
 ;; parenthesized initializer, `ts (args...)`, and an init-capture pack, `...args = e`; a braced one is left to the slice.
 (defn- cx-init-capture-item [it]
@@ -19174,8 +19244,12 @@
         lctx (assoc lctx :lambda lam)
         ;; explicit captures in their order, then init-captures
         _ (doseq [it items :when (not (#{"=" "&"} it))]
-            (if-let [[_ amp nm _] (re-matches #"(?s)(&?)\s*([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)" it)]
-              (init-capture! lctx fs amp nm (nth init-nodes (swap! init-i inc)))
+            (if-let [[_ amp dots nm _] (let [m (re-matches #"(?s)(&?)\s*(\.\.\.)?\s*([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)" it)]
+                                         ;; (cpp-headers-6-1224: an init-capture pack, `...u = e`, the code generator's)
+                                         (when (or (nil? (nth m 2 nil)) (not (checking?))) m))]
+              (if dots
+                (init-capture-pack! lctx fs amp nm (nth init-nodes (swap! init-i inc)))
+                (init-capture! lctx fs amp nm (nth init-nodes (swap! init-i inc))))
               (if-let [ic (cx-init-capture-item it)]
                 (cx-init-capture-other! lctx fs ic (get init-nodes (swap! init-i inc)))
               (let [byref (str/starts-with? it "&") nm (str/trim (str/replace it #"^&" ""))]
@@ -19403,8 +19477,12 @@
         lam (assoc lam :explicit explicit)
         lctx (assoc lctx :lambda lam)
         _ (doseq [it items :when (not (#{"=" "&"} it))]
-            (if-let [[_ amp nm _] (re-matches #"(?s)(&?)\s*([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)" it)]
-              (init-capture! lctx fs amp nm (nth init-nodes (swap! init-i inc)))
+            (if-let [[_ amp dots nm _] (let [m (re-matches #"(?s)(&?)\s*(\.\.\.)?\s*([A-Za-z_][A-Za-z_0-9]*)\s*=\s*(.+)" it)]
+                                         ;; (cpp-headers-6-1224: an init-capture pack, `...u = e`, the code generator's)
+                                         (when (or (nil? (nth m 2 nil)) (not (checking?))) m))]
+              (if dots
+                (init-capture-pack! lctx fs amp nm (nth init-nodes (swap! init-i inc)))
+                (init-capture! lctx fs amp nm (nth init-nodes (swap! init-i inc))))
               (if-let [ic (cx-init-capture-item it)]
                 (cx-init-capture-other! lctx fs ic (get init-nodes (swap! init-i inc)))
               (let [nm (str/trim (str/replace it #"^&" ""))]
@@ -20097,6 +20175,47 @@
     (if (and f (= "__PRETTY_FUNCTION__" which))
       (or (try (gcc-pretty-function f) (catch Exception _ nil)) bare)
       (if f bare ""))))
+
+(defn- surrogate-call
+  "cpp-headers-6-1224 (the code generator): [over.call.object]/2-3, a call of a class object no operator() of its class or bases
+  takes: the candidates are the surrogate call functions of its non-explicit conversion functions, its bases' among them, to a
+  pointer or a reference to function or a reference to a pointer to function (no template), whose implicit object parameter takes
+  the object ([over.match.funcs]/4, its const and volatile), each taking the arguments by the function type's parameters; the one
+  that no argument's conversion makes worse and one makes better than each other ([over.match.best]/2.1, the object's conversion
+  by a conversion function alike in all) is called through the conversion's result, as `(F(o))(args)`. Nil for no class, an
+  incomplete one or no conversion function; another refusal of its own when two are best or none is viable. Before, \"no
+  operator()\". (An operator() member that is viable is called as before: a surrogate's object converts by a conversion function,
+  never better than a member's implicit object parameter, so it is the best or the two are ambiguous, clang++'s answer for l1's
+  m(3), while g++ 15.2 takes the member, as ours does.)"
+  [ctx callee args]
+  ;; (the object's own qualifiers read, not dropped first: a const object's surrogates are its const conversion functions'
+  ;; alone, `const C cc; cc(1)` of `operator F1()` beside `operator F2() const` F2's, a58e's reading of cpp-headers-6)
+  (let [cid (class-id (:ty callee)) c (some-> cid abi/cls) q (obj-q (abi/non-ref (:ty callee)))]
+    (when (and c (:complete c) (not-any? #(#{:pack-exp :init-list} (:op %)) args))
+      (let [fty (fn [g] (let [r (:ret (:ty g)) u (abi/unq (abi/non-ref r))]
+                          (cond (and (abi/ref? r) (abi/fn? u)) u
+                                (and (abi/ptr? u) (abi/fn? (abi/unq (:to u)))) (abi/unq (:to u)))))
+            sur (for [f (distinct (conv-fns cid)) :let [g (fnd f) F (fty g)]
+                      ;; (a ref-qualifier's too, cx-refq-viable?: `operator F1() &` and `operator F1() &&` told apart by the object's value
+                      ;; category, p-a4's Lv; before, an ambiguous call, a58e's reading)
+                      :when (and F (not (:explicit g)) (or (not (oc? q)) (:cq g) (:cq (:ty g))) (or (not (ov? q)) (:vq g)) (cx-refq-viable? g (gen-cat callee)))]
+                  [f F])
+            viable (for [[f F] sur :let [ps (:ps F)]
+                         :when (and (>= (count args) (count ps)) (or (<= (count args) (count ps)) (:va F)))
+                         :let [cs (map-indexed (fn [i a] (if (< i (count ps)) (ics a (nth ps i)) {:rank 4})) args)]
+                         :when (every? some? cs)]
+                     [f cs])
+            best (filter (fn [[_ a]] (every? (fn [[_ b]] (or (identical? a b)
+                                                            (and (every? true? (map #(not (better-ics? %2 %1)) a b)) (some true? (map better-ics? a b)))))
+                                             viable))
+                         viable)]
+        (when (seq sur)
+          (cond (empty? viable)
+                (fail :call-object "no match for call to an object of class '" (:name c) "' (no viable surrogate call function)")
+                (not= 1 (count best))
+                (fail :overload "ambiguous call (" (count viable) " viable surrogate call functions of '" (:name c) "')")
+                :else (let [obj (if (= :pr (:cat callee)) (materialize callee) callee)]
+                        (analyze-call ctx (method-call ctx (first (first best)) obj [] true) args))))))))
 
 (defn- cx-call-refusal-at
   "cpp-last-h (the checker): the call `n` of the main file analyzed by `g`, its overload resolution's own refusal -- \"no viable
@@ -21245,6 +21364,7 @@
           args (analyze-args ctx an)]
       (if (and (abi/class? (abi/unq (:ty callee))) (not= :fnset (:op callee)))
         (or (operator-call ctx "()" (into [callee] args))
+            (when-not (checking?) (surrogate-call ctx callee args))
             ;; (cpp-read-indep, the checker: [over.call.object]/1-2, a call of a class object whose class and bases declare no
             ;; operator() and no non-template conversion function (a conversion function template gives no surrogate call
             ;; function): GCC's "no match for call to '(A) ()'", template/crash93.C's `A()()` of `template<int> operator F();`)
@@ -21688,9 +21808,9 @@
     "PackIndexingExpr" (if-let [h (:pack-index-expr @hooks)] (h ctx n) (fail :expr "expression PackIndexingExpr"))
     "SizeOfPackExpr" (let [e (loop [s (:scope ctx)] ; (inside its own expansion, `(ts + sizeof...(ts))...`, the pack is a scope out)
                                (let [e (first (lookup s (:name n)))]
-                                 (if (or (nil? e) (#{:pack :varpack} (:e e)) (checking?) (nil? (:parent s))) e (recur (:parent s)))))]
-                       (when-not (#{:pack :varpack} (:e e)) (fail :pack "sizeof... of a non-pack " (:name n)))
-                       {:op :int :v (count (or (:elems e) (:ids e))) :ty abi/ulong* :cat :pr})
+                                 (if (or (nil? e) (#{:pack :varpack :cappack} (:e e)) (checking?) (nil? (:parent s))) e (recur (:parent s)))))]
+                       (when-not (#{:pack :varpack :cappack} (:e e)) (fail :pack "sizeof... of a non-pack " (:name n)))
+                       {:op :int :v (count (or (:elems e) (:ids e) (:ents e))) :ty abi/ulong* :cat :pr})
     "UnaryExprOrTypeTraitExpr"
     (let [;; (cpp-sema-types, the checker: [expr.sizeof]/1, [expr.alignof]: a bit-field named by a qualified name, `A::i`, an
           ;; unevaluated operand's non-static member with no object ([expr.prim.id.general]/3): GCC's "invalid application of
