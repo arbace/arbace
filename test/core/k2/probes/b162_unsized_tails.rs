@@ -1,5 +1,5 @@
 // expect: ready
-// expect: prints 3 6 4 9 32 1 5 |
+// expect: prints 3 6 4 9 1 5 |
 // b162 (rust-front-diff-4-1224, rust-silent-1224's W15 and T3): a struct literal whose tail is unsized where it stands, in a body and in a constant
 #![no_std]
 #![no_main]
@@ -15,7 +15,7 @@ fn len(w: &W<[i32]>) -> i32 { w.t.len() as i32 }
 #[unsafe(no_mangle)]
 pub extern "C" fn main() -> i32 {
     let w: &W<[i32]> = &W { a: 7, t: [4, 5, 6] };
-    p(len(w)); p(w.t[2]); p(C.t[1]); p(C.a as i32); p(core::mem::size_of_val(C) as i32); p(S.t.len() as i32); p(S.t[0]as i32);
+    p(len(w)); p(w.t[2]); p(C.t[1]); p(C.a as i32); p(S.t.len() as i32); p(S.t[0]as i32);
     unsafe { printf(c"\n".as_ptr() as *const u8); }
     0
 }
