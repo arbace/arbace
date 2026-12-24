@@ -125,12 +125,17 @@
 
 (defn soft
   "Mode :full: a separator the layout decides: kind :sep (\";\" or \",\" between elements, kept
-  when the next token follows on the line) or :trail (a trailing comma, kept when the closing
-  bracket is on a later line)."
+  when the next token follows on the line), :trail (a trailing comma, kept when the closing
+  bracket is on a later line) or :start (no token: a list's first element begins)."
   [kind ^String s]
   (when-let [fs (:full *p*)]
     (.add ^java.util.ArrayList (:items fs) {:soft kind :s s})
     nil))
+
+(defn elem-sep!
+  "Mode :full: the mark before an element of a list whose elements a line break or a semicolon separates."
+  [first?]
+  (if first? (soft :start "") (soft :sep ";")))
 
 (defn tok
   "Writes a token."
@@ -345,7 +350,7 @@
         same! (fn [] (if first? (sp) (do (when sep (tok sep)) (sp))) false)]
     (when (integer? t) (vswap! (:mark *p*) max (long t)))
     (cond
-      (full?) (do (when (and sep (not first?)) (soft :sep sep)) (vreset! (:ws *p*) \space) false)
+      (full?) (do (when sep (if first? (soft :start "") (soft :sep sep))) (vreset! (:ws *p*) \space) false)
       (bol?) (do (vreset! (:indent *p*) indent) false)
       (not (lines?)) (newline! 1)
       (nil? t) (if (room? 1) (newline! 1) (same!))
@@ -412,6 +417,19 @@
 
 (defn- line-comment? [it] (and (:comment it) (str/starts-with? (:s it) "//")))
 
+(def ^:private closers #{")" "]" "}"})
+(def ^:private openers #{"(" "[" "{"})
+
+(defn- before
+  "Positions for the unpositioned tokens run on the line of the positioned item nxt, just before it."
+  [run nxt]
+  (let [[nl ncol] (:pos nxt)]
+    (loop [i (dec (count run)) c (- (long ncol) (if (:sp nxt) 1 0)) acc ()]
+      (if (neg? i)
+        (vec acc)
+        (let [c (- c (utf8-len (:s (nth run i))))]
+          (recur (dec i) (- c (if (:sp (nth run i)) 1 0)) (cons [nl (max 1 c)] acc)))))))
+
 (defn- place-run
   "Positions for the unpositioned tokens run (each {:s :sp}) after the cursor cur (the end of
   the token before them, prev-item), before the positioned item nxt (or nil)."
@@ -428,12 +446,7 @@
     (cond
       ;; after a line comment: on the next token's line, just before it
       (and (line-comment? prev-item) nxt)
-      (let [[nl ncol] (:pos nxt)]
-        (loop [i (dec n) c (- (long ncol) (if (:sp nxt) 1 0)) acc ()]
-          (if (neg? i)
-            (vec acc)
-            (let [c (- c (long (nth lens i)))]
-              (recur (dec i) (- c (if (:sp (nth run i)) 1 0)) (cons [nl (max 1 c)] acc))))))
+      (before run nxt)
       (or (nil? nxt) (> (long (first (:pos nxt))) (long cl)) (line-comment? prev-item))
       (natural)
       :else
@@ -462,17 +475,40 @@
               (recur (inc i) (+ c (long (nth lens i))) (conj acc [cl c])))
             acc))))))
 
+(defn- word-in-run?
+  "Whether a token, not a separator the layout decides, stands among the items i to j (none of them positioned)."
+  [items i j]
+  (let [j (long j)] (loop [i (long i)] (cond (>= i j) false (nil? (:soft (nth items i))) true :else (recur (inc i))))))
+
+(defn- own-separators
+  "The items of a file whose source's semicolons and trailing commas are recorded (:rec), without the separators there twice, the
+  printer's own and the recorded one: by gap, the items between two positioned tokens. The recorded ones of a gap stay (where none
+  is, the source has a line break), but where the gap has a token without a position, which a form written by hand has, the
+  printer's own stay: the source's were those of the form it replaced."
+  [items]
+  (let [own? (fn [it] (and (nil? (:pos it)) (or (= ";" (:s it)) (and (= "," (:s it)) (or (= :trail (:soft it)) (:trail it))))))
+        word? (fn [it] (and (nil? (:pos it)) (nil? (:soft it)) (not (own? it))))
+        anchor? (fn [it] (and (:pos it) (not (:comment it)) (not (:rec it))))
+        n (count items)]
+    (loop [i 0 acc (transient [])]
+      (if (< i n)
+        (let [j (long (loop [j i] (if (and (< j n) (not (anchor? (nth items j)))) (recur (inc j)) j)))
+              hand? (loop [k i] (cond (>= k j) false (word? (nth items k)) true :else (recur (inc k))))
+              acc (loop [k i acc acc]
+                    (if (< k j)
+                      (let [it (nth items k)]
+                        (recur (inc k) (if (if hand? (:rec it) (own? it)) acc (conj! acc it))))
+                      acc))]
+          (recur (inc j) (if (< j n) (conj! acc (nth items j)) acc)))
+        (persistent! acc)))))
+
 (defn full-result
   "The text of the tokens collected in mode :full, laid out at their positions."
   []
   (let [fs (:full *p*)
-        ;; the source's semicolons are at their positions: the printer's are dropped
-        ;; so are its trailing commas: the printer's are dropped
-        items (if (:semis fs)
-                (into [] (remove #(and (#{";" ","} (:s %)) (nil? (:pos %))
-                                       (or (= ";" (:s %)) (= :trail (:soft %)) (:trail %))))
-                      (:items fs))
-                (vec (:items fs)))
+        ;; the source's semicolons and trailing commas are at their positions: the printer's own are dropped, but for those of
+        ;; a form written by hand (own-separators, print-semicolon-1224)
+        items (vec (:items fs))
         extras (sort-by (fn [[l c]] [l c])
                         (concat (:comments fs) (map (fn [[l c]] [l c ";" :semi]) (:semis fs))
                                 (map (fn [[l c]] [l c "," :semi]) (:trails fs))
@@ -485,13 +521,14 @@
                          pos (:pos it)]
                      (if (and pos (seq cs) (neg? (compare (let [[l c] (first cs)] [l c]) pos)))
                        (let [[l c t semi] (first cs)]
-                         (recur i (next cs) (conj! acc (if semi {:s t :pos [l c]}
+                         (recur i (next cs) (conj! acc (if semi {:s t :pos [l c] :rec t}
                                                            {:s (str t) :pos [l c] :comment true}))))
                        (recur (inc i) cs (conj! acc it))))
                    (persistent! (reduce (fn [a [l c t semi]]
-                                          (conj! a (if semi {:s t :pos [l c]}
+                                          (conj! a (if semi {:s t :pos [l c] :rec t}
                                                        {:s (str t) :pos [l c] :comment true})))
                                         acc cs))))
+        merged (if (:semis fs) (own-separators merged) merged)
         n (count merged)
         space (into {} (map (fn [[l c w]] [[l c] (str w)])) (:space fs))
         sb (StringBuilder.)
@@ -538,18 +575,31 @@
                   tok* (when (< t n) (nth merged t))
                   [cl _] @cur
                   same-line? (and tok* (= (long (first (:pos tok*))) (long cl)))
+                  ;; the tokens after the run's last separator are the first of the element tok* is in, unless tok* closes the
+                  ;; list: with tok* on a later line they go before it on its line (an element of which a part was written
+                  ;; anew), from item lead on
+                  lead (long (if (or (nil? tok*) same-line? (closers (:s tok*))) j
+                                 (let [l (loop [k (dec j)]
+                                           (cond (< k i) (if (openers @last-s) k -1)
+                                                 (let [x (nth merged k)] (or (#{:sep :start} (:soft x)) (and (= "," (:s x)) (nil? (:soft x))))) k
+                                                 :else (recur (dec k))))]
+                                   (if (or (neg? (long l)) (not (word-in-run? merged (inc (long l)) j))) j (inc (long l))))))
                   run (loop [k i ls @last-s acc []]
-                        (if (< k j)
+                        (if (< k lead)
                           (let [x (nth merged k)]
                             (if-let [kind (:soft x)]
                               (let [keep? (case kind
-                                            :sep (and same-line? (semi-after? ls))
+                                            ;; (print-semicolon-1224: kept too when an element without a position follows it, so
+                                            ;; goes on this line: a statement added by hand; it was `} if x {`)
+                                            :sep (and (or same-line? (and (< k ^long lead) (word-in-run? merged (inc k) j))) (semi-after? ls))
+                                            :start false
                                             :trail (and (not same-line?) tok* (not= ls ",") (semi-after? ls)))]
                                 (if keep?
                                   (recur (inc k) (:s x) (conj acc {:s (:s x) :sp false}))
                                   (recur (inc k) ls acc)))
                               (recur (inc k) (:s x) (conj acc x))))
                           acc))
+                  head (into [] (remove :soft) (subvec merged lead j))
                   ;; the comments on the cursor's line between which the run may go: the first
                   ;; gap (before a comment, or before tok) with room for it and a blank
                   obstacles (vec (concat (take-while #(= (long (first (:pos %))) (long cl)) (subvec merged j t))
@@ -568,6 +618,10 @@
               (let [nxt (when (< (+ j k) n) (nth merged (+ j k)))
                     ps (place-run run @cur @prev-item nxt)]
                 (doseq [[x p] (map vector run ps)] (write-at! x p)))
-              (recur (+ j k)))))))
+              (if (seq head)
+                (do (loop [q (+ j k)] (when (< q t) (let [o (nth merged q)] (write-at! o (:pos o))) (recur (inc q))))
+                    (doseq [[x p] (map vector head (before head tok*))] (write-at! x p))
+                    (recur t))
+                (recur (+ j k))))))))
     (.append sb ^String (or (:tail fs) "\n"))
     (.toString sb)))

@@ -249,3 +249,66 @@
                  (#'arbace.repr.go.print-code/lit-list-tok (with-meta (list 'byte-string "i" 250) {:go/text "\"\\x69\\xfa\""}) "S"))))
     (let [x (with-meta (list '< 'c 32) {:go/atext {2 "0x20"}})]
       (is (= "0x20" (:text (nth (arbace.repr.go.print-code/wrap-spelled x) 2)))))))
+
+(def ^:private position-keys
+  #{:go/pos :go/apos :go/cond :go/breaks :go/acolon :go/ops :go/parens :go/tag-pos :go/end :line :column})
+
+(defn- strip-positions
+  "x with no position recorded, as a form written by hand is."
+  [x]
+  (let [y (cond (seq? x) (apply list (map strip-positions x))
+                (vector? x) (mapv strip-positions x)
+                (map? x) (into {} (map (fn [[k v]] [(strip-positions k) (strip-positions v)]) x))
+                :else x)]
+    (if (instance? arbace.lang.IObj y)
+      (with-meta y (not-empty (into {} (for [[k v] (meta x) :when (not (position-keys k))]
+                                         [k (if (= k :tag) (strip-positions v) v)]))))
+      y)))
+
+(defn- strip-at [x p]
+  (if-let [[i & more] (seq p)]
+    (let [y (map-indexed (fn [j c] (if (= i j) (strip-at c more) c)) x)]
+      (with-meta (if (vector? x) (vec y) (apply list y)) (meta x)))
+    (strip-positions x)))
+
+(defn- positioned-paths
+  "The paths under x (at path p) of the forms with recorded positions."
+  [x p]
+  (concat (when (and (instance? arbace.lang.IObj x) (:go/pos (meta x))) [p])
+          (when (or (seq? x) (vector? x)) (mapcat (fn [i c] (positioned-paths c (conj p i))) (range) x))))
+
+(deftest hand-added
+  ;; print-semicolon-1224: in the layout :full a form without positions among positioned ones (one added or changed by hand:
+  ;; a statement, a declaration, an import, a spec, a field, a method, a case clause, an element, an operand) is separated
+  ;; from its neighbours; hand/hand.go has one of each. Each positioned form of it in turn loses its positions, with the
+  ;; source's semicolons and trailing commas recorded and without: gofmt parses each print, and its tokens are the file's
+  ;; but for the separators, so none is lost or moved.
+  (when (or (nil? only) (re-find only "hand-added"))
+    (let [src (str root "/test/repr/go/hand/hand")
+          all (vec (print/read-forms (str src ".ae")))
+          show (fn [fs] (get (print/print-forms (print/collect-forms fs) {:layout :full}) "hand.go"))
+          tokens (fn [s] (-> s (str/replace #"//[^\n]*" "") (str/replace #"[\s;,]+" "")))
+          out (File. (str work "/hand-added"))
+          ;; what the grouping of names or imports adds
+          ungrouped (fn [s] (str/replace s #"import|int|[()]" ""))]
+      (doseq [^File f (reverse (file-seq out))] (.delete f))
+      (.mkdirs out)
+      (is (= (slurp (str src ".go")) (show all)) "the file unchanged")
+      (doseq [[kind forms] {"recorded" all
+                            "unrecorded" (mapv (fn [f] (if (= 'go/file (first f)) (vary-meta f dissoc :go/semis :go/trails) f)) all)}]
+        (let [whole (tokens (show forms))
+              paths (for [[i f] (map-indexed vector forms) :when (not (#{'ns 'go/package} (first f)))
+                          p (positioned-paths f [i]) :when (next p)]
+                      p)
+              paths (concat paths (for [[i f] (map-indexed vector forms) :when (not (#{'ns 'go/package 'go/file} (first f)))] [i]))]
+          (is (< 150 (count paths)))
+          (doseq [[k p] (map-indexed vector paths)]
+            (let [text (show (update forms (first p) strip-at (rest p)))
+                  t (tokens text)]
+              (spit (File. out (str kind k ".go")) text)
+              (is (if (or (= 'go/file (first (nth forms (first p)))) (= 'go/type (first (nth forms (first p)))))
+                    (= (ungrouped t) (ungrouped whole))
+                    (= t whole))
+                  (str kind k " " p))))))
+      (let [[s o] (run (concat [(str goroot "/bin/gofmt") "-e" "-l"] (map #(.getPath ^File %) (.listFiles out))) {})]
+        (is (zero? s) (str "gofmt: " o))))))
