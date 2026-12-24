@@ -1718,6 +1718,12 @@ rule (the mutants `bar-weak` and `bar-weak-2` invert the direct fragment's first
 the bar alone). The road builds of llvm-direct-cures (lua, minigzip, example: "the composed path: lower: the result of
 ptrtoaddr") have no in-tree caller and run under the ID `prog`, shared with other builds: no rows are recorded for them;
 their rows go in when they get an in-tree caller with distinct IDs.
+A CLASS is whole fields (a80665d's N3): a mismatch's `function "NAME"`, `object "NAME"` or `the constructors and destructors`, a
+refusal's `the composed path: WORD...` (its lowering or its C: no fragment, no bar compared) or `the composed path's link: WORD...`
+(its link: the fragment there and the bar compared beside it, so a module refused only by its link whose bar matched counts byte
+for byte), each perhaps followed by `: ` and more; it matches a problem that is it or begins with it and `: `, and a CLASS of no
+such form refuses the list by its line. A tx corpus is whole only under LLVMI_TX_ALL: else `bin/llvmi modules` takes
+tx-sample.txt's modules alone, and a recorded tx module outside the sample would be called stale.
 
 ### 13.7 The questions for the user (ruled as recommended, (a) each: the user, 2026-12-16)
 
